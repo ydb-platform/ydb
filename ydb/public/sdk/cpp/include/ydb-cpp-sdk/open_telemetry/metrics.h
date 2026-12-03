@@ -13,6 +13,8 @@ OPENTELEMETRY_END_NAMESPACE
 
 namespace NYdb::inline Dev::NMetrics {
 
+// The observable gauge capability requires the bundled SDK instrument for
+// synchronous callback removal. Other instruments use the public OTel API.
 std::shared_ptr<IMetricRegistry> CreateOtelMetricRegistry(
     opentelemetry::nostd::shared_ptr<opentelemetry::metrics::MeterProvider> meterProvider);
 

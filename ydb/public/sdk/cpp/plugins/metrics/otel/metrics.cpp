@@ -6,13 +6,17 @@
 #include <opentelemetry/context/runtime_context.h>
 #include <opentelemetry/metrics/meter.h>
 #include <opentelemetry/metrics/meter_provider.h>
+#include <opentelemetry/metrics/async_instruments.h>
 #include <opentelemetry/metrics/sync_instruments.h>
 #include <opentelemetry/sdk/metrics/meter_context.h>
 #include <opentelemetry/sdk/metrics/meter_provider.h>
+#include <opentelemetry/sdk/metrics/async_instruments.h>
 
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace NYdb::inline Dev::NMetrics {
 
@@ -106,7 +110,53 @@ private:
     TLabels Labels_;
 };
 
-class TOtelMetricRegistry : public IMetricRegistry {
+class TOtelObservableGauge final : public IObservableGauge {
+public:
+    TOtelObservableGauge(
+        nostd::shared_ptr<metrics::ObservableInstrument> instrument,
+        IObservableGaugeRegistry::TObservableGaugeCallback callback,
+        const TLabels& labels)
+        : Instrument_(std::move(instrument))
+        , State_(std::make_unique<TState>(TState{std::move(callback), labels}))
+    {}
+
+    ~TOtelObservableGauge() override {
+        if (Registered_) {
+            Instrument_->RemoveCallback(&Observe, State_.get());
+        }
+    }
+
+    void Register() {
+        Instrument_->AddCallback(&Observe, State_.get());
+        Registered_ = true;
+    }
+
+private:
+    struct TState {
+        IObservableGaugeRegistry::TObservableGaugeCallback Callback;
+        TLabels Labels;
+    };
+
+    static void Observe(metrics::ObserverResult result, void* opaque) noexcept {
+        auto& self = *static_cast<TState*>(opaque);
+        try {
+            if (const auto value = self.Callback()) {
+                auto* observer = nostd::get_if<nostd::shared_ptr<metrics::ObserverResultT<double>>>(&result);
+                if (observer && *observer) {
+                    (*observer)->Observe(*value, MakeAttributes(self.Labels));
+                }
+            }
+        } catch (...) {
+        }
+    }
+
+    nostd::shared_ptr<metrics::ObservableInstrument> Instrument_;
+    const std::unique_ptr<TState> State_;
+    bool Registered_ = false;
+};
+
+class TOtelMetricRegistry : public IMetricRegistry,
+                            public IObservableGaugeRegistry {
 public:
     TOtelMetricRegistry(nostd::shared_ptr<metrics::MeterProvider> meterProvider)
         : MeterProvider_(std::move(meterProvider))
@@ -158,6 +208,40 @@ public:
             cached = std::make_shared<TOtelHistogram>(std::move(histogram), labels);
         }
         return cached;
+    }
+
+    std::shared_ptr<IObservableGauge> ObservableGauge(
+        const std::string& name,
+        TObservableGaugeCallback callback,
+        const TLabels& labels,
+        const std::string& description,
+        const std::string& unit) noexcept override
+    {
+        if (!callback) {
+            return {};
+        }
+
+        try {
+            const auto key = MakeKey(name, labels);
+            nostd::shared_ptr<metrics::ObservableInstrument> instrument;
+            {
+                std::lock_guard lock(WrappersLock_);
+                auto& cached = ObservableInstruments_[key];
+                if (!cached) {
+                    cached = Meter_->CreateDoubleObservableGauge(name, description, unit);
+                }
+                instrument = cached;
+            }
+            // Only the SDK instrument guarantees that RemoveCallback waits for collection.
+            if (!dynamic_cast<sdk::metrics::ObservableInstrument*>(instrument.get())) {
+                return {};
+            }
+            auto result = std::make_shared<TOtelObservableGauge>(std::move(instrument), std::move(callback), labels);
+            result->Register();
+            return result;
+        } catch (...) {
+            return {};
+        }
     }
 
 private:
@@ -224,6 +308,7 @@ private:
     std::unordered_map<std::string, std::shared_ptr<ICounter>> Counters_;
     std::unordered_map<std::string, std::shared_ptr<IGauge>> Gauges_;
     std::unordered_map<std::string, std::shared_ptr<IHistogram>> Histograms_;
+    std::unordered_map<std::string, nostd::shared_ptr<metrics::ObservableInstrument>> ObservableInstruments_;
 };
 
 } // namespace

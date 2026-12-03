@@ -4,9 +4,12 @@
 
 #include <ydb/core/external_sources/external_source_factory.h>
 #include <ydb/core/fq/libs/result_formatter/result_formatter.h>
+#include <ydb/core/kqp/expr_nodes/kqp_expr_nodes.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/host/kqp_translate.h>
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
+#include <ydb/core/protos/kqp_lookup_source.pb.h>
+#include <ydb/library/table_digest/aggregate.h>
 #include <ydb/library/yql/dq/expr_nodes/dq_expr_nodes.h>
 #include <ydb/library/yql/providers/dq/expr_nodes/dqs_expr_nodes.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/value/value.h>
@@ -15,9 +18,13 @@
 #include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/providers/common/config/transformer/yql_configuration_transformer.h>
+#include <yql/essentials/providers/common/dq/yql_dq_integration_impl.h>
 #include <yql/essentials/providers/common/provider/yql_data_provider_impl.h>
 #include <yql/essentials/providers/common/provider/yql_provider.h>
+#include <yql/essentials/providers/common/provider/yql_provider_names.h>
 #include <yql/essentials/providers/common/schema/expr/yql_expr_schema.h>
+
+#include <library/cpp/resource/resource.h>
 
 #include <util/generic/is_in.h>
 
@@ -109,10 +116,108 @@ bool IsShowCreate(const TExprNode& read) {
     return !GetShowCreateSetting(*read.Child(TKiReadTable::idx_Settings)).empty();
 }
 
+TExprNode::TPtr BuildChecksum(const TExprNode::TPtr& input, TStringBuf algorithm, const TExprNode::TPtr& prefixes,
+                             TTypeAnnotationContext& types, TExprContext& ctx) {
+    const auto pos = input->Pos();
+    const TString library = "/lib/ydb/digest.sql";
+    auto modules = types.Modules->CreateMutableChild();
+    if (!modules->AddFromMemory(library, NResource::Find(library), ctx, /*syntaxVersion=*/1, /*packageVersion=*/0)
+        || !modules->Link(ctx)) {
+        return nullptr;
+    }
+
+    const auto* exports = modules->GetModule(library);
+    YQL_ENSURE(exports);
+    const auto* symbol = exports->Symbols().FindPtr("$DigestFactory");
+    YQL_ENSURE(symbol);
+    TNodeOnNodeOwnedMap clones;
+    auto factory = ctx.DeepCopy(**symbol, exports->ExprCtx(), clones, /*internStrings=*/true, /*copyTypes=*/false);
+
+    auto row = ctx.NewArgument(pos, "row");
+    auto value = ctx.NewCallable(pos, "RemoveSystemMembers", {row});
+    if (prefixes->ChildrenSize()) {
+        value = ctx.NewCallable(pos, "RemovePrefixMembers", {value, prefixes});
+    }
+    auto extractor = ctx.NewLambda(pos, ctx.NewArguments(pos, {row}),
+                                   ctx.NewCallable(pos, "PersistableRepr", {value}));
+    factory = ctx.NewCallable(pos, "Apply", {factory, ctx.NewCallable(pos, "String", {ctx.NewAtom(pos, algorithm)})});
+    auto itemType = ctx.NewCallable(pos, "ListItemType", {ctx.NewCallable(pos, "TypeOf", {input})});
+    auto traits = ctx.NewCallable(pos, "Apply", {factory, itemType, extractor});
+    auto handler = ctx.NewList(pos, {ctx.NewAtom(pos, "digest"), traits});
+    auto aggregate = ctx.NewCallable(pos, "Aggregate", {
+        input, ctx.NewList(pos, {}), ctx.NewList(pos, {handler}), ctx.NewList(pos, {})
+    });
+
+    auto result = ctx.NewArgument(pos, "row");
+    auto project = ctx.NewLambda(pos, ctx.NewArguments(pos, {result}),
+                                 ctx.NewCallable(pos, "Member", {result, ctx.NewAtom(pos, "digest")}));
+    ctx.Step.Repeat(TExprStep::ExpandApplyForLambdas);
+    return ctx.NewCallable(pos, "Map", {aggregate, project});
+}
+
+TExprNode::TPtr RewriteChecksumTable(const TExprNode::TPtr& input, TTypeAnnotationContext& types, TExprContext& ctx) {
+    if (!EnsureArgsCount(*input, 4, ctx) || !EnsureTuple(*input->Child(3), ctx)) {
+        return nullptr;
+    }
+    const auto pos = input->Pos();
+    auto settings = input->ChildPtr(3);
+    TStringBuf algorithm = "CityHash64";
+    if (const auto option = GetSetting(*settings, "algorithm")) {
+        if (!EnsureTupleSize(*option, 2, ctx) || !EnsureAtom(*option->Child(1), ctx)) {
+            return nullptr;
+        }
+        algorithm = option->Child(1)->Content();
+    }
+    try {
+        NDigest::ParseAlgorithm(algorithm);
+    } catch (const yexception&) {
+        ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder()
+            << "Unsupported CHECKSUM TABLE algorithm: " << algorithm));
+        return nullptr;
+    }
+
+    auto prefixes = ctx.NewList(pos, {});
+    if (const auto option = GetSetting(*settings, "systemcolumnprefixes")) {
+        if (!EnsureTupleSize(*option, 2, ctx) || !EnsureTuple(*option->Child(1), ctx)) {
+            return nullptr;
+        }
+        prefixes = option->ChildPtr(1);
+        for (const auto& prefix : prefixes->Children()) {
+            if (!EnsureAtom(*prefix, ctx)) {
+                return nullptr;
+            }
+        }
+    }
+    settings = RemoveSetting(*RemoveSetting(*settings, "algorithm", ctx), "systemcolumnprefixes", ctx);
+    auto read = ctx.NewCallable(pos, "Read!", {
+        input->ChildPtr(0), input->ChildPtr(1), input->ChildPtr(2), ctx.NewCallable(pos, "Void", {}), settings
+    });
+    auto checksum = BuildChecksum(ctx.NewCallable(pos, "Right!", {read}), algorithm, prefixes, types, ctx);
+    if (!checksum) {
+        return nullptr;
+    }
+    ctx.Step.Repeat(TExprStep::DiscoveryIO)
+            .Repeat(TExprStep::Epochs)
+            .Repeat(TExprStep::Intents)
+            .Repeat(TExprStep::LoadTablesMetadata)
+            .Repeat(TExprStep::RewriteIO);
+    return ctx.NewCallable(pos, "Cons!", {ctx.NewCallable(pos, "Left!", {read}), checksum});
+}
+
 class TKiSourceIntentDeterminationTransformer: public TKiSourceVisitorTransformer {
 public:
-    TKiSourceIntentDeterminationTransformer(TIntrusivePtr<TKikimrSessionContext> sessionCtx)
-        : SessionCtx(sessionCtx) {}
+    TKiSourceIntentDeterminationTransformer(TIntrusivePtr<TKikimrSessionContext> sessionCtx, TTypeAnnotationContext& types)
+        : SessionCtx(sessionCtx)
+        , Types(types)
+    {}
+
+    TStatus DoTransform(TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) override {
+        if (input->IsCallable(TKiChecksumTable::CallableName())) {
+            output = RewriteChecksumTable(input, Types, ctx);
+            return output ? TStatus::Repeat : TStatus::Error;
+        }
+        return TKiSourceVisitorTransformer::DoTransform(input, output, ctx);
+    }
 
 private:
     TStatus HandleKiRead(TKiReadBase node, TExprContext& ctx) override {
@@ -221,6 +326,7 @@ private:
 
 private:
     TIntrusivePtr<TKikimrSessionContext> SessionCtx;
+    TTypeAnnotationContext& Types;
 };
 
 class TKiSourceLoadTableMetadataTransformer : public TGraphTransformerBase {
@@ -566,6 +672,34 @@ private:
     TIntrusivePtr<TKikimrSessionContext> SessionCtx;
 };
 
+class TKikimrDqIntegration : public NYql::TDqIntegrationBase {
+public:
+    explicit TKikimrDqIntegration(TIntrusivePtr<TKikimrSessionContext> sessionCtx)
+    : SessionCtx(std::move(sessionCtx))
+    {
+    }
+
+private:
+
+    void FillLookupSourceSettings(const TExprNode& node, ::google::protobuf::Any& protoSettings, TString& sourceType) override {
+        YQL_ENSURE(SessionCtx->Config().FeatureFlags.GetEnableDqSourceStreamLookupJoinLocalLookups(), "streamlookup() JOIN local table lookups are disabled. Please contact your system administrator to enable it");
+        const TDqLookupSourceWrap wrap(&node);
+        const auto settings = wrap.Settings().Cast<TCoAtomList>();
+        const auto& path = settings.Item(0).StringValue();
+
+        NKqpProto::TDqSourceKikimrLookupSource source;
+        source.SetPath(path);
+        source.SetToken(SessionCtx->GetUserToken() ? SessionCtx->GetUserToken()->SerializeAsString() : "");
+        source.SetDatabase(SessionCtx->GetDatabase());
+
+        // preserve source description for read actor
+        protoSettings.PackFrom(source);
+        sourceType = KikimrProviderName;
+    }
+
+    TIntrusivePtr<TKikimrSessionContext> SessionCtx;
+};
+
 class TKikimrDataSource : public TDataProviderBase {
 public:
     TKikimrDataSource(
@@ -584,7 +718,7 @@ public:
         , GUCSettings(gucSettings)
         , ConfigurationTransformer(new TKikimrConfigurationTransformer(sessionCtx, types))
         , IntentDeterminationTransformer(CreateSqlPathAliasesTransformer(sessionCtx,
-            new TKiSourceIntentDeterminationTransformer(sessionCtx)))
+            new TKiSourceIntentDeterminationTransformer(sessionCtx, types)))
         , LoadTableMetadataTransformer(CreateKiSourceLoadTableMetadataTransformer(gateway, sessionCtx, types, externalSourceFactory, isInternalCall))
         , TypeAnnotationTransformer(CreateKiSourceTypeAnnotationTransformer(sessionCtx, types))
         , CallableExecutionTransformer(CreateKiSourceCallableExecutionTransformer(gateway, sessionCtx, types))
@@ -604,6 +738,8 @@ public:
     }
 
     bool Initialize(TExprContext& ctx) override {
+        KikimrDqIntegration = MakeHolder<TKikimrDqIntegration>(SessionCtx);
+
         TString defaultToken;
         if (auto credential = Types.Credentials->FindCredential(TString("default_") + KikimrProviderName)) {
             if (credential->Category != KikimrProviderName) {
@@ -700,7 +836,8 @@ public:
 
         if (node.IsCallable(TKiReadTable::CallableName()) ||
             node.IsCallable(TKiReadTableScheme::CallableName()) ||
-            node.IsCallable(TKiReadTableList::CallableName()))
+            node.IsCallable(TKiReadTableList::CallableName()) ||
+            node.IsCallable(TKiChecksumTable::CallableName()))
         {
             return TKiDataSource(node.ChildPtr(1)).Category() == KikimrProviderName;
         }
@@ -1004,6 +1141,10 @@ public:
         return TString(KikimrProviderName);
     }
 
+    NYql::IDqIntegration *GetDqIntegration() override {
+        return KikimrDqIntegration.Get();
+    }
+
 private:
     const NKikimr::NMiniKQL::IFunctionRegistry& FunctionRegistry;
     TTypeAnnotationContext& Types;
@@ -1018,6 +1159,7 @@ private:
     TAutoPtr<IGraphTransformer> TypeAnnotationTransformer;
     TAutoPtr<IGraphTransformer> CallableExecutionTransformer;
     const TAutoPtr<IGraphTransformer> ConstraintsTransformer;
+    THolder<IDqIntegration> KikimrDqIntegration;
 };
 
 } // anonymous namespace

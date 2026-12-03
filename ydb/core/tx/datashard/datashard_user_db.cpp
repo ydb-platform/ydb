@@ -351,12 +351,17 @@ void TDataShardUserDb::EraseRow(
 
 bool TDataShardUserDb::PrechargeRow(
     const TTableId& tableId,
-    const TArrayRef<const TRawTypeValue> key)
+    const TArrayRef<const TRawTypeValue> key,
+    bool needsMvccRead)
 {
     auto localTableId = Self.GetLocalTableId(tableId);
     Y_ENSURE(localTableId != 0, "Unexpected PrechargeRow for an unknown table");
 
-    return Db.Precharge(localTableId, key, key, {}, 0, Max<ui64>(), Max<ui64>()).Ready;
+    // Finite version enables precharging history pages that we may need for
+    // reading from a snapshot.
+    const auto version = needsMvccRead ? MvccVersion : TRowVersion::Max();
+    return Db.Precharge(localTableId, key, key, {}, 0, Max<ui64>(), Max<ui64>(),
+        NTable::EDirection::Forward, version).Ready;
 }
 
 void TDataShardUserDb::IncreaseUpdateCounters(
@@ -602,7 +607,14 @@ void TDataShardUserDb::CommitChanges(const TTableId& tableId, ui64 lockId) {
 }
 
 void TDataShardUserDb::AddCommitTxId(const TTableId& tableId, ui64 txId) {
-    auto* dynamicTxMap = static_cast<NTable::TDynamicTransactionMap*>(GetReadTxMap(tableId).Get());
+    auto& txMap = TxMaps[tableId.PathId];
+    if (!txMap) {
+        GetReadTxMap(tableId);
+        if (!txMap) {
+            txMap = new NTable::TDynamicTransactionMap(Self.GetVolatileTxManager().GetTxMap());
+        }
+    }
+    auto* dynamicTxMap = static_cast<NTable::TDynamicTransactionMap*>(txMap.Get());
     dynamicTxMap->Add(txId, TRowVersion::Min());
 }
 
@@ -1044,7 +1056,9 @@ NTable::ITransactionMapPtr TDataShardUserDb::GetReadTxMap(const TTableId& tableI
         // remain in the localdb under their original LockTxId; without a TxMap entry
         // they are only visible at MvccVersion, which may be newer than SnapshotVersion.
         // Mapping them to TRowVersion::Min() makes them visible at any snapshot.
-        LockMode == ELockMode::OptimisticSnapshotIsolation && !CommittedTxIds.empty()
+        LockMode == ELockMode::OptimisticSnapshotIsolation && !CommittedTxIds.empty() ||
+        // Keep transaction IDs added to this table's map visible on later reads.
+        TxMaps.contains(tableId.PathId)
     );
 
     if (!needTxMap) {

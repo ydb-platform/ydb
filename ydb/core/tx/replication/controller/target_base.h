@@ -39,6 +39,7 @@ public:
         ETargetKind GetKind() const override;
         const TString& GetSrcPath() const override;
         const TString& GetDstPath() const override;
+        bool GetSrcIsImpl() const override;
 
     private:
         const ETargetKind Kind;
@@ -59,6 +60,9 @@ public:
     EDstState GetDstState() const override;
     void SetDstState(const EDstState value) override;
 
+    bool IsExpectedDstCreator(const TActorId& actorId) const override;
+    bool IsExpectedDstAlterer(const TActorId& actorId) const override;
+
     const TPathId& GetDstPathId() const override;
     void SetDstPathId(const TPathId& value) override;
 
@@ -77,6 +81,7 @@ public:
     void RemoveWorker(ui64 id) override;
     TVector<ui64> GetWorkers() const override;
     void UpdateLag(ui64 workerId, TDuration lag) override;
+    void InvalidateLag(ui64 workerId) override;
     const std::optional<TDuration> GetLag() const override;
 
     void Progress(const TActorContext& ctx) override;
@@ -84,6 +89,8 @@ public:
     void Reset(TActorId& actorId);
 
     void UpdateConfig(const NKikimrReplication::TReplicationConfig&) override;
+
+    TString GetSrcIndexPath() const override;
 
 private:
     TReplication* const Replication;
@@ -101,6 +108,7 @@ private:
     TActorId DstAlterer;
     TActorId DstRemover;
     TActorId WorkerRegistar;
+    TActorId WorkerRegistarProxy;
     THashMap<ui64, TWorker> Workers;
     bool PendingRemoveWorkers = false;
 

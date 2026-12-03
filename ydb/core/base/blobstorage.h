@@ -622,6 +622,7 @@ struct TEvBlobStorage {
         EvNodeWardenListLocalDDisksResult,
         EvNodeWardenAcquireBlobDepotS3Router,
         EvNodeWardenReleaseBlobDepotS3Router,
+        EvNodeConfigGetSelfHealState,
 
         // Other
         EvRunActor = EvPut + 15 * 512,
@@ -646,8 +647,17 @@ struct TEvBlobStorage {
         EvIncrHugeReadLogResult,
         EvIncrHugeScanResult,
 
+<<<<<<< HEAD
         // Device overestimation sample transport (DDisk/PersistentBuffer -> PDisk)
         EvDeviceOverestimationSamples,
+=======
+        // Skipped during backport
+        // // Device overestimation sample transport (DDisk/PersistentBuffer -> PDisk)
+        // EvDeviceOverestimationSamples,
+
+        EvVRestorePart = EvIncrHugeScanResult + 2,
+        EvVRestorePartResult,
+>>>>>>> nbs-26-3-1
 
         EvEnd
     };

@@ -251,6 +251,13 @@ struct TUtils {
         UNIT_ASSERT_VALUES_EQUAL(join(other.Storage.GetDLQMessages()), join(Storage.GetDLQMessages()));
         UNIT_ASSERT_VALUES_EQUAL(join(other.Storage.GetLockedMessageGroupsId()), join(Storage.GetLockedMessageGroupsId()));
 
+        UNIT_ASSERT_VALUES_EQUAL(other.Storage.GetFirstOffset(), Storage.GetFirstOffset());
+        UNIT_ASSERT_VALUES_EQUAL(other.Storage.GetLastOffset(), Storage.GetLastOffset());
+        // Cursors are rebuilt from statuses. A runtime cursor may already have scanned past
+        // locked messages, so do not require exact equality after BeginSnapshot+WAL.
+        UNIT_ASSERT_VALUES_EQUAL(other.Storage.GetBaseDeadline(), Storage.GetBaseDeadline());
+        UNIT_ASSERT_VALUES_EQUAL(other.Storage.GetBaseWriteTimestamp(), Storage.GetBaseWriteTimestamp());
+
         auto& ometrics = other.Storage.GetMetrics();
         auto& metrics = Storage.GetMetrics();
 
@@ -1610,6 +1617,102 @@ Y_UNIT_TEST(StorageSerialization) {
     }
 }
 
+Y_UNIT_TEST(SnapshotRestoreStopsUncommittedOffsetOnDelayed) {
+    auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
+    NKikimrPQ::TMLPStorageSnapshot snapshot;
+
+    const auto writeTimestamp = timeProvider->Now();
+    const ui64 committedOffset = 3;
+    const ui64 delayedOffset = 4;
+    const ui64 unprocessedOffset = 5;
+
+    {
+        TStorage storage(timeProvider, {});
+        storage.AddMessage(committedOffset, false, 0, writeTimestamp);
+        storage.AddMessage(delayedOffset, false, 0, writeTimestamp, TDuration::Seconds(30));
+        storage.AddMessage(unprocessedOffset, false, 0, writeTimestamp);
+        UNIT_ASSERT(storage.Commit(committedOffset) == EOperationResult::Success);
+
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetFirstUncommittedOffset(), delayedOffset);
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetFirstUnlockedOffset(), delayedOffset);
+
+        storage.SerializeTo(snapshot);
+    }
+
+    {
+        TStorage storage(timeProvider, {});
+        storage.Initialize(snapshot);
+        storage.InitMetrics();
+
+        // Reload must keep the same frontier. Advancing FirstUncommittedOffset past the
+        // delayed message makes Compact fail on FirstUncommittedOffset <= FirstUnlockedOffset.
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetFirstUncommittedOffset(), delayedOffset);
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetFirstUnlockedOffset(), delayedOffset);
+
+        storage.Compact();
+
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetFirstOffset(), delayedOffset);
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetFirstUncommittedOffset(), delayedOffset);
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetFirstUnlockedOffset(), delayedOffset);
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetMessageCount(), 2);
+
+        auto it = storage.begin();
+        UNIT_ASSERT(it != storage.end());
+        UNIT_ASSERT_VALUES_EQUAL((*it).Offset, delayedOffset);
+        UNIT_ASSERT_VALUES_EQUAL((*it).Status, TStorage::EMessageStatus::Delayed);
+        ++it;
+        UNIT_ASSERT(it != storage.end());
+        UNIT_ASSERT_VALUES_EQUAL((*it).Offset, unprocessedOffset);
+        UNIT_ASSERT_VALUES_EQUAL((*it).Status, TStorage::EMessageStatus::Unprocessed);
+        ++it;
+        UNIT_ASSERT(it == storage.end());
+    }
+}
+
+Y_UNIT_TEST(WalUnlockMakesMessageReadableAgain) {
+    auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
+    const auto writeTimestamp = timeProvider->Now();
+    const auto visibilityDeadline = timeProvider->Now() + TDuration::Seconds(30);
+
+    NKikimrPQ::TMLPStorageSnapshot snapshot;
+    NKikimrPQ::TMLPStorageWAL wal;
+
+    {
+        TStorage storage(timeProvider, {});
+        storage.AddMessage(3, false, 0, writeTimestamp);
+        storage.AddMessage(4, false, 0, writeTimestamp);
+
+        TStorage::TPosition position;
+        auto locked = storage.Next(visibilityDeadline, position);
+        UNIT_ASSERT(locked);
+        UNIT_ASSERT_VALUES_EQUAL(locked->Offset, 3);
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetFirstUnlockedOffset(), 4);
+
+        storage.ExtractBatch();
+        storage.SerializeTo(snapshot);
+
+        UNIT_ASSERT(storage.Unlock(3) == EOperationResult::Success);
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetFirstUnlockedOffset(), 3);
+        storage.ExtractBatch().SerializeTo(wal);
+    }
+
+    {
+        TStorage storage(timeProvider, {});
+        storage.Initialize(snapshot);
+        storage.ApplyWAL(wal);
+        storage.InitMetrics();
+
+        // The snapshot still has offset 3 locked, so its unlock cursor is 4.
+        // The WAL returns 3 to the queue; the cursor must follow, or Next skips it.
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetFirstUnlockedOffset(), 3);
+
+        TStorage::TPosition position;
+        auto message = storage.Next(visibilityDeadline, position);
+        UNIT_ASSERT(message);
+        UNIT_ASSERT_VALUES_EQUAL(message->Offset, 3);
+    }
+}
+
 Y_UNIT_TEST(StorageSerialization_WAL_Unlocked) {
     TUtils utils;
 
@@ -2816,11 +2919,17 @@ Y_UNIT_TEST(SkipAddByRetentionPolicy) {
     auto writeTimestamp = utils.TimeProvider->Now() - TDuration::Seconds(13);
 
     utils.Begin();
-    utils.Storage.AddMessage(3, true, 5, writeTimestamp);
+    UNIT_ASSERT(utils.Storage.AddMessage(3, true, 5, writeTimestamp));
     utils.End();
 
     auto it = utils.Storage.begin();
     UNIT_ASSERT(it == utils.Storage.end());
+
+    // Retention skip must advance cursors so the consumer does not re-fetch forever.
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetFirstOffset(), 4);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetLastOffset(), 4);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetFirstUncommittedOffset(), 4);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetFirstUnlockedOffset(), 4);
 
     auto& metrics = utils.Storage.GetMetrics();
     UNIT_ASSERT_VALUES_EQUAL(metrics.InflightMessageCount, 0);
@@ -3933,6 +4042,197 @@ Y_UNIT_TEST(ReadWithZeroVisibilityTimeoutMovesToDLQ) {
 
     const auto afterDlq = utils.ReadMessages(10, {}, TDuration::Zero());
     UNIT_ASSERT_VALUES_EQUAL(afterDlq.size(), 0);
+}
+
+Y_UNIT_TEST(SkipAddByRetentionBatchedAdvancesFirstOffset) {
+    TUtils utils;
+    const auto writeTimestamp = utils.TimeProvider->Now() - TDuration::Seconds(13);
+
+    utils.Begin();
+    UNIT_ASSERT(utils.Storage.AddMessage(10, true, 5, writeTimestamp, TDuration::Zero(), /*logicalMessageCount=*/4));
+    utils.End();
+
+    UNIT_ASSERT(utils.Storage.begin() == utils.Storage.end());
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetFirstOffset(), 14);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetLastOffset(), 14);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetFirstUncommittedOffset(), 14);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetFirstUnlockedOffset(), 14);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetMetrics().TotalDeletedByRetentionMessageCount, 4);
+
+    utils.AssertLoad();
+}
+
+Y_UNIT_TEST(SkipAddByRetentionThenAddFresh) {
+    TUtils utils;
+    const auto expiredTimestamp = utils.TimeProvider->Now() - TDuration::Seconds(13);
+
+    UNIT_ASSERT(utils.Storage.AddMessage(3, true, 5, expiredTimestamp));
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetFirstOffset(), 4);
+
+    utils.Begin();
+    UNIT_ASSERT(utils.Storage.AddMessage(4, true, 7, utils.TimeProvider->Now()));
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetFirstOffset(), 4);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetLastOffset(), 5);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Next(), 4);
+    UNIT_ASSERT(utils.Commit(4));
+    utils.End();
+
+    utils.CheckNoNext();
+    utils.AssertLoad();
+}
+
+Y_UNIT_TEST(RetentionExpiredNotSkippedWhenFastZoneNonEmpty) {
+    // Retention skip applies only when Messages.empty(); otherwise the message is stored
+    // and later removed by Compact / Next retention handling.
+    TUtils utils;
+    utils.Storage.AddMessage(0, true, 1, utils.TimeProvider->Now());
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetMessageCount(), 1);
+
+    const auto expiredTimestamp = utils.TimeProvider->Now() - TDuration::Seconds(13);
+    UNIT_ASSERT(utils.Storage.AddMessage(1, true, 2, expiredTimestamp));
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetMessageCount(), 2);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetMetrics().TotalDeletedByRetentionMessageCount, 0);
+
+    auto expired = utils.GetMessage(1);
+    UNIT_ASSERT(expired.has_value());
+    UNIT_ASSERT_VALUES_EQUAL(expired->Status, TStorage::EMessageStatus::Unprocessed);
+}
+
+Y_UNIT_TEST(PurgeClearsStateAndAdvancesOffsets) {
+    TUtils utils;
+    utils.AddMessage(3);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Next(), 0);
+    UNIT_ASSERT(utils.Unlock(0)); // schedule to DLQ with MaxProcessingCount=1 + MOVE
+    utils.Storage.ProccessDeadlines();
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetDLQMessages().size(), 1);
+
+    utils.Begin();
+    UNIT_ASSERT(utils.Storage.Purge(10));
+    utils.End();
+
+    UNIT_ASSERT(utils.Storage.begin() == utils.Storage.end());
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetDLQMessages().size(), 0);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetLockedMessageGroupsId().size(), 0);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetFirstOffset(), 10);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetLastOffset(), 10);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetFirstUncommittedOffset(), 10);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetFirstUnlockedOffset(), 10);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetMetrics().InflightMessageCount, 0);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetMetrics().UnprocessedMessageCount, 0);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetMetrics().LockedMessageCount, 0);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetMetrics().DLQMessageCount, 0);
+    UNIT_ASSERT_GE(utils.Storage.GetMetrics().TotalPurgedMessageCount, 1u);
+
+    utils.CheckNoNext();
+
+    utils.Storage.AddMessage(10, true, 3, utils.TimeProvider->Now());
+    UNIT_ASSERT_VALUES_EQUAL(utils.Next(), 10);
+
+    // Snapshot after purge must restore empty storage at the purged offset.
+    {
+        TUtils loaded(TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 8, .KeepMessageOrder = true});
+        loaded.LoadSnapshot(utils.EndSnapshot);
+        UNIT_ASSERT_VALUES_EQUAL(loaded.Storage.GetFirstOffset(), 10);
+        UNIT_ASSERT_VALUES_EQUAL(loaded.Storage.GetLastOffset(), 10);
+        UNIT_ASSERT(loaded.Storage.begin() == loaded.Storage.end());
+        UNIT_ASSERT_VALUES_EQUAL(loaded.Storage.GetDLQMessages().size(), 0);
+    }
+}
+
+Y_UNIT_TEST(ProccessDeadlinesVacuumIntervalSkipsWork) {
+    TUtils utils;
+    utils.Storage.SetMaxMessageProcessingCount(100);
+    utils.Storage.SetDeadLetterPolicy(NKikimrPQ::TPQTabletConfig::DEAD_LETTER_POLICY_UNSPECIFIED);
+    utils.Storage.SetRetentionPeriod(std::nullopt);
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 1, utils.TimeProvider->Now()));
+    UNIT_ASSERT(utils.Storage.AddMessage(1, true, 2, utils.TimeProvider->Now()));
+
+    UNIT_ASSERT_VALUES_EQUAL(utils.Next(TDuration::Seconds(1)), 0);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Next(TDuration::Seconds(1)), 1);
+
+    utils.TimeProvider->Tick(TDuration::Seconds(2));
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.ProccessDeadlines(), 2); // unlock both, arm NextVacuumRun
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetMetrics().LockedMessageCount, 0);
+
+    // Re-lock with deadline==now → DeadlineDelta=0 (already expired), but vacuum interval still blocks.
+    UNIT_ASSERT_VALUES_EQUAL(utils.Next(TDuration::Zero()), 0);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Next(TDuration::Zero()), 1);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetMetrics().LockedMessageCount, 2);
+
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.ProccessDeadlines(), 0);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetMetrics().LockedMessageCount, 2);
+
+    utils.TimeProvider->Tick(TDuration::Seconds(1));
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.ProccessDeadlines(), 2);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetMetrics().LockedMessageCount, 0);
+}
+
+Y_UNIT_TEST(MoveBaseDeadlineNoopOnEmpty) {
+    auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
+    TStorage storage(timeProvider, {});
+    const auto baseDeadline = storage.GetBaseDeadline();
+    const auto baseWrite = storage.GetBaseWriteTimestamp();
+
+    storage.MoveBaseDeadline();
+
+    UNIT_ASSERT_VALUES_EQUAL(storage.GetBaseDeadline(), baseDeadline);
+    UNIT_ASSERT_VALUES_EQUAL(storage.GetBaseWriteTimestamp(), baseWrite);
+    UNIT_ASSERT(storage.IsBatchEmpty());
+}
+
+Y_UNIT_TEST(CommitDelayedMessage) {
+    TUtils utils;
+    utils.Begin();
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 1, utils.TimeProvider->Now(), TDuration::Seconds(30)));
+    {
+        auto message = utils.GetMessage(0);
+        UNIT_ASSERT(message.has_value());
+        UNIT_ASSERT_VALUES_EQUAL(message->Status, TStorage::EMessageStatus::Delayed);
+    }
+    UNIT_ASSERT(utils.Storage.Commit(0) == EOperationResult::Success);
+    utils.End();
+
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetMetrics().DelayedMessageCount, 0);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetMetrics().CommittedMessageCount, 1);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetMetrics().TotalCommittedMessageCount, 1);
+    utils.CheckNoNext();
+    utils.AssertLoad();
+}
+
+Y_UNIT_TEST(UnlockDelayedReturnsFailed) {
+    TUtils utils;
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 1, utils.TimeProvider->Now(), TDuration::Seconds(30)));
+    UNIT_ASSERT(utils.Storage.Unlock(0) == EOperationResult::Failed);
+    {
+        auto message = utils.GetMessage(0);
+        UNIT_ASSERT(message.has_value());
+        UNIT_ASSERT_VALUES_EQUAL(message->Status, TStorage::EMessageStatus::Delayed);
+    }
+}
+
+Y_UNIT_TEST(ChangeDeadlineOnDelayedMessage) {
+    TUtils utils;
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 1, utils.TimeProvider->Now(), TDuration::Seconds(30)));
+    const auto newDeadline = utils.TimeProvider->Now() + TDuration::Seconds(5);
+    UNIT_ASSERT(utils.Storage.ChangeMessageDeadline(0, newDeadline) == EOperationResult::Success);
+
+    auto message = utils.GetMessage(0);
+    UNIT_ASSERT(message.has_value());
+    UNIT_ASSERT_VALUES_EQUAL(message->Status, TStorage::EMessageStatus::Delayed);
+    UNIT_ASSERT_VALUES_EQUAL(message->ProcessingDeadline, TInstant::Seconds(newDeadline.Seconds()));
+}
+
+Y_UNIT_TEST(HasRetentionExpiredMessages) {
+    TUtils utils;
+    utils.Storage.AddMessage(0, true, 1, utils.TimeProvider->Now());
+    UNIT_ASSERT(!utils.Storage.HasRetentionExpiredMessages());
+
+    utils.TimeProvider->Tick(TDuration::Seconds(11));
+    UNIT_ASSERT(utils.Storage.HasRetentionExpiredMessages());
+
+    utils.Storage.Compact();
+    UNIT_ASSERT(!utils.Storage.HasRetentionExpiredMessages());
+    UNIT_ASSERT(utils.Storage.begin() == utils.Storage.end());
 }
 
 }

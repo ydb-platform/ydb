@@ -913,6 +913,11 @@ private:
         TQueryCacheRecord published;
 
         try {
+            const auto eraseRejectedSnapshot = [&] {
+                if (compileRequest.SourceSnapshot && ev->Get()->CacheOutput.InputSnapshotInvalidated) {
+                    QueryCache->EraseIfCurrent(compileRequest.Uid, compileRequest.SourceSnapshot->Info);
+                }
+            };
             if (compileResult->Status == Ydb::StatusIds::SUCCESS) {
                 auto waiting = CachePolicy.GetJoinable(RequestsQueue, compileRequest);
                 const auto rule = CachePolicy.ForResponse(compileRequest, waiting, compileResult->AllowCache, isStale, hasTempTablesNameClashes);
@@ -926,9 +931,7 @@ private:
                     for (auto it : waiting) {
                         discardRejectedPlan(*it);
                     }
-                    if (compileRequest.SourceSnapshot && ev->Get()->CacheOutput.InputSnapshotInvalidated) {
-                        QueryCache->EraseIfCurrent(compileRequest.Uid, compileRequest.SourceSnapshot->Info);
-                    }
+                    eraseRejectedSnapshot();
                 }
                 const bool keepSourceSnapshot = compileRequest.BypassSnapshot || (compileRequest.SourceSnapshot
                     && !compileResult->AllowCache && !compileRequest.RevalidatePgCompatibility && !hasTempTablesNameClashes);
@@ -980,11 +983,13 @@ private:
                     EnqueueCompileRequest(std::move(compileRequest), ctx);
                     return;
                 }
+            } else if (compileRequest.SourceSnapshot) {
+                eraseRejectedSnapshot();
             } else {
                 // A stale failure must not erase a fresh entry with the same UID: after the
                 // config change a new compile may have already succeeded under this UID
                 // (e.g. a recompile reuses the UID of the cached query).
-                if (!compileRequest.SourceSnapshot && !isStale && !hasTempTablesNameClashes && !compileRequest.RevalidatePgCompatibility) {
+                if (!isStale && !hasTempTablesNameClashes && !compileRequest.RevalidatePgCompatibility) {
                     const auto current = QueryCache->FindByUid(compileResult->Uid, false);
                     if (current && current->Query->DisablePgCompatibility() == compileRequest.Query.DisablePgCompatibility()) {
                         QueryCache->EraseByUid(compileResult->Uid);

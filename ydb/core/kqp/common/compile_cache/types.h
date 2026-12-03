@@ -52,7 +52,7 @@ struct TOptimizerCacheOutput {
     TPreCboSnapshotPtr CacheSnapshot;
     std::unordered_map<TPeepholeKey, TPeepholeResultPtr> NewPeephole;
 
-    // Restoration found a schema mismatch in the supplied graph.
+    // The optimizer rejected the input graph, or KQP failed to compile with it.
     bool InputSnapshotInvalidated = false;
 
     void Clear() {

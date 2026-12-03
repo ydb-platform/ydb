@@ -47,7 +47,7 @@ TRestoreOidcContextResult THandlerSessionCreate::RestoreOidcContext(const NHttp:
     try {
         signedRequestedAddress = Base64StrictDecode(authFlowCookieValue);
     } catch (std::exception& e) {
-        BLOG_D("Base64Decode auth flow cookie: " << e.what());
+        LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Base64Decode auth flow cookie: " << e.what());
     }
 
     TString requestedAddressContext;
@@ -60,7 +60,7 @@ TRestoreOidcContextResult THandlerSessionCreate::RestoreOidcContext(const NHttp:
             try {
                 requestedAddressContext = Base64StrictDecode(jsonRequestedAddressContext->GetString());
             } catch (std::exception& e) {
-                BLOG_D("Base64Decode requested_address_context from auth flow cookie: " << e.what());
+                LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Base64Decode requested_address_context from auth flow cookie: " << e.what());
             }
         }
         const NJson::TJsonValue* jsonDigest = nullptr;
@@ -68,7 +68,7 @@ TRestoreOidcContextResult THandlerSessionCreate::RestoreOidcContext(const NHttp:
             try {
                 expectedDigest = Base64StrictDecode(jsonDigest->GetString());
             } catch (std::exception& e) {
-                BLOG_D("Base64Decode digest from auth flow cookie: " << e.what());
+                LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Base64Decode digest from auth flow cookie: " << e.what());
             }
         }
     }
@@ -115,7 +115,7 @@ TRestoreOidcContextResult THandlerSessionCreate::RestoreOidcContext(const NHttp:
 }
 
 void THandlerSessionCreate::Bootstrap() {
-    BLOG_D("Restore oidc session");
+    LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Restore oidc session");
     NHttp::TUrlParameters urlParameters(Request->URL);
     TString code = urlParameters["code"];
     TString state = urlParameters["state"];
@@ -130,14 +130,14 @@ void THandlerSessionCreate::Bootstrap() {
     if (checkStateResult.Ok) {
         if (restoreContextResult.IsSuccess()) {
             if (code.empty()) {
-                BLOG_D("Restore oidc session failed: receive empty 'code' parameter");
+                LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Restore oidc session failed: receive empty 'code' parameter");
                 RetryRequestToProtectedResourceAndDie();
             } else {
                 RequestSessionToken(code);
             }
         } else {
             const auto& restoreSessionStatus = restoreContextResult.Status;
-            BLOG_D(restoreSessionStatus.ErrorMessage);
+            LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << restoreSessionStatus.ErrorMessage);
             if (restoreSessionStatus.IsErrorRetryable) {
                 RetryRequestToProtectedResourceAndDie();
             } else {
@@ -145,7 +145,7 @@ void THandlerSessionCreate::Bootstrap() {
             }
         }
     } else {
-        BLOG_D(checkStateResult.ErrorMessage);
+        LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << checkStateResult.ErrorMessage);
         if (restoreContextResult.IsSuccess() || restoreContextResult.Status.IsErrorRetryable) {
             RetryRequestToProtectedResourceAndDie();
         } else {
@@ -166,7 +166,7 @@ void THandlerSessionCreate::ReplyBadRequestAndPassAway(TString errorMessage) {
 void THandlerSessionCreate::Handle(NHttp::TEvHttpProxy::TEvHttpIncomingResponse::TPtr event) {
     if (event->Get()->Error.empty() && event->Get()->Response) {
         NHttp::THttpIncomingResponsePtr response = std::move(event->Get()->Response);
-        BLOG_D("Incoming response from authorization server: " << response->Status);
+        LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Incoming response from authorization server: " << response->Status);
         if (response->Status == "200") {
             NJson::TJsonValue jsonValue;
             NJson::TJsonReaderConfig jsonConfig;

@@ -20,8 +20,11 @@ bool TDataShard::TTxGetS3Upload::Execute(TTransactionContext& txc, const TActorC
     if (const auto* upload = Self->S3Uploads.Find(Ev->Get()->TxId)) {
         Reply.Reset(new TEvDataShard::TEvS3Upload(*upload));
         if (upload->Status == TS3Upload::EStatus::Complete) {
-            if (const auto* op = Self->FindSchemaTx(Ev->Get()->TxId)) {
-                Reply->TableShardDigest = op->TableShardDigest;
+            if (const auto* op = Self->FindSchemaTx(Ev->Get()->TxId); op && !op->Done) {
+                const auto& pending = op->TableShardDigest.GetPending();
+                if (pending.GetUploadId() == upload->Id) {
+                    Reply->TableShardDigest = pending.GetDigest();
+                }
             }
         }
     } else {
@@ -76,13 +79,17 @@ bool TDataShard::TTxChangeS3UploadStatus::Execute(TTransactionContext& txc, cons
     if (auto* op = Self->FindSchemaTx(msg.TxId); op && !op->Done) {
         NIceDb::TNiceDb db(txc.DB);
         auto row = db.Table<Schema::SchemaOperations>().Key(msg.TxId);
-        if (msg.Status == TS3Upload::EStatus::Complete && msg.TableShardDigest) {
-            op->TableShardDigest = std::move(msg.TableShardDigest);
-            row.Update<Schema::SchemaOperations::TableShardDigest>(op->TableShardDigest);
-            Reply->TableShardDigest = op->TableShardDigest;
-        } else if (op->TableShardDigest) {
+        auto& pending = msg.PendingTableShardDigest;
+        if (msg.Status == TS3Upload::EStatus::Complete
+            && pending.GetUploadId() == upload.Id
+            && !pending.GetDigest().empty()) {
+            Reply->TableShardDigest = pending.GetDigest();
+            *op->TableShardDigest.MutablePending() = std::move(pending);
+            row.Update<Schema::SchemaOperations::TableShardDigest>(
+                op->TableShardDigest.SerializeAsString());
+        } else if (op->TableShardDigest.HasPending()) {
             // An abandoned upload must not leave a digest for its replacement
-            op->TableShardDigest.clear();
+            op->TableShardDigest.Clear();
             row.UpdateToNull<Schema::SchemaOperations::TableShardDigest>();
         }
     }

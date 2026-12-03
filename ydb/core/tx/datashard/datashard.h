@@ -1384,7 +1384,7 @@ namespace TEvDataShard {
         EStatus Status;
         TMaybe<TString> Error;
         TVector<TString> Parts;
-        TString TableShardDigest;
+        NKikimrBackup::TTableShardDigestState::TPending PendingTableShardDigest;
 
         explicit TEvChangeS3UploadStatus(const TActorId& replyTo, ui64 txId, EStatus status, TVector<TString>&& parts)
             : ReplyTo(replyTo)

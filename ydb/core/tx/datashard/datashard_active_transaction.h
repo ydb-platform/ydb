@@ -78,7 +78,7 @@ struct TSchemaOperation {
     TString Error;
     ui64 BytesProcessed;
     ui64 RowsProcessed;
-    TString TableShardDigest;
+    NKikimrBackup::TTableShardDigestState TableShardDigest;
 
     TScanState ScanState;
 

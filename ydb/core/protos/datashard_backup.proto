@@ -20,6 +20,20 @@ message TChecksumState {
     }
 }
 
+message TTableShardDigestState {
+    message TPending {
+        optional string UploadId = 1;
+        optional bytes Digest = 2;
+    }
+
+    oneof State {
+        // Saved with the intent to complete this multipart upload.
+        TPending Pending = 1;
+        // Saved with a successful backup or restore result.
+        bytes Confirmed = 2;
+    }
+}
+
 message TS3DownloadState {
     optional bytes EncryptedDeserializerState = 1 [(Ydb.sensitive) = true]; // Contains secure key
 

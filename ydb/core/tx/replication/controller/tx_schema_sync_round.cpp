@@ -384,6 +384,8 @@ void TController::RemoveSchemaObjectTargets(NIceDb::TNiceDb& db, TReplication& r
             continue;
         }
 
+        // Its workers are leaving and its destination is being dropped: the barrier can never finish.
+        EraseSchemaBarrier(db, {rid, tid});
         db.Table<Schema::Targets>().Key(rid, tid).Update(
             NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()));
         db.Table<Schema::SrcStreams>().Key(rid, tid).Update(

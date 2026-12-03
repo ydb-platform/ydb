@@ -49,6 +49,52 @@ ui64 TargetId(const NKikimrReplication::TEvDescribeReplicationResult& desc, cons
 
 const TString CreateKeep = "CREATE TABLE `/Root/src/keep` (key Uint32, value Utf8, PRIMARY KEY (key));";
 
+void ForgeSchemaReport(TSchemaSyncEnv& env, ui64 rid, ui64 tid, ui64 wid) {
+    NKikimrReplication::TSchemaChange schema;
+    schema.MutableVersion()->SetStep(Max<ui32>());
+    schema.MutableVersion()->SetTxId(1);
+    schema.SetSourceSchemaVersion(100);
+    for (const auto& [name, type] : TVector<std::pair<TString, TString>>{{"key", "Uint32"}, {"value", "Utf8"}, {"extra", "Uint64"}}) {
+        auto& column = *schema.AddColumns();
+        column.SetName(name);
+        column.SetType(type);
+    }
+    schema.AddPrimaryKeyColumnNames("key");
+    auto report = MakeHolder<TEvService::TEvSchemaChangeReport>();
+    TWorkerId(rid, tid, wid).Serialize(*report->Record.MutableWorker());
+    report->Record.MutableSchema()->CopyFrom(schema);
+    ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(), report.Release());
+}
+
+std::pair<ui32, bool> DesiredStateAndDeferred(TSchemaSyncEnv& env, ui64 rid) {
+    const auto row = env.LocalQuery(Sprintf(R"((
+        (let key '('('Id (Uint64 '%lu))))
+        (return (AsList (SetResult 'R (SelectRow 'Replications key '('DesiredState 'DeferredAlter)))))
+    ))", rid)).GetValue().GetStruct(0).GetOptional().GetOptional();
+    // Struct members come sorted by name.
+    const auto& deferred = row.GetStruct(0);
+    return {row.GetStruct(1).GetOptional().GetUint32(), deferred.HasOptional() && deferred.GetOptional().GetBool()};
+}
+
+ui32 TargetDstState(TSchemaSyncEnv& env, ui64 rid, ui64 tid) {
+    const auto row = env.LocalQuery(Sprintf(R"((
+        (let key '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+        (return (AsList (SetResult 'R (SelectRow 'Targets key '('DstState)))))
+    ))", rid, tid)).GetValue().GetStruct(0).GetOptional();
+    UNIT_ASSERT_C(row.HasOptional(), "target removed");
+    return row.GetOptional().GetStruct(0).GetOptional().GetUint32();
+}
+
+bool IsDropping(TSchemaSyncEnv& env) {
+    const auto desc = env.Describe();
+    for (const auto& object : desc.GetSchemaSync().GetObjects()) {
+        if (object.GetState() == NKikimrReplication::TSchemaSyncState::OBJECT_STATE_DROPPING) {
+            return true;
+        }
+    }
+    return false;
+}
+
 }
 
 Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
@@ -238,21 +284,8 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
         env.WaitFor([&] { workers = TargetWorkers(env, rid, tid); return workers.size() == 2; }, "two workers");
 
         // Only one worker reports: the barrier stays Collecting.
-        NKikimrReplication::TSchemaChange schema;
-        schema.MutableVersion()->SetStep(Max<ui32>());
-        schema.MutableVersion()->SetTxId(1);
-        schema.SetSourceSchemaVersion(100);
-        for (const auto& [name, type] : TVector<std::pair<TString, TString>>{{"key", "Uint32"}, {"value", "Utf8"}, {"extra", "Uint64"}}) {
-            auto& column = *schema.AddColumns();
-            column.SetName(name);
-            column.SetType(type);
-        }
-        schema.AddPrimaryKeyColumnNames("key");
         env.WaitFor([&] {
-            auto report = MakeHolder<TEvService::TEvSchemaChangeReport>();
-            TWorkerId(rid, tid, workers[0]).Serialize(*report->Record.MutableWorker());
-            report->Record.MutableSchema()->CopyFrom(schema);
-            ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(), report.Release());
+            ForgeSchemaReport(env, rid, tid, workers[0]);
             Sleep(TDuration::MilliSeconds(200));
             return CountBarrierWorkers(env, rid) == 2;
         }, "collecting barrier");
@@ -267,6 +300,55 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
 
         env.RebootController();
         UNIT_ASSERT_C(env.Describe().GetState().HasPaused(), env.Describe().ShortDebugString());
+    }
+
+    Y_UNIT_TEST(RemovalErasesBarrierBeforeDstDrop) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {
+            "CREATE TABLE `/Root/src/t` (key Uint32, value Utf8, PRIMARY KEY (key)) WITH (UNIFORM_PARTITIONS = 2);",
+            CreateKeep});
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 2 && DstExists(env, "/Root/dst/t"); }, "targets");
+        const auto rid = env.GetReplicationId();
+        const auto tid = TargetId(env.Describe(), "/Root/dst/t");
+        TVector<ui64> workers;
+        env.WaitFor([&] { workers = TargetWorkers(env, rid, tid); return workers.size() == 2; }, "two workers");
+        env.WaitFor([&] {
+            ForgeSchemaReport(env, rid, tid, workers[0]);
+            Sleep(TDuration::MilliSeconds(200));
+            return CountBarrierWorkers(env, rid) == 2;
+        }, "collecting barrier");
+        // Rounds far enough apart that none retries the drop before PAUSE stops them.
+        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(3);
+
+        env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
+        // Stream gone, then a failed destination drop: the target stays in Error. Answer as soon as t is Removing.
+        const auto deadline = TInstant::Now() + TDuration::Seconds(60);
+        for (ui32 i = 0;; ++i) {
+            ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
+                new TEvPrivate::TEvDropStreamResult(rid, tid, NYdb::TStatus(NYdb::EStatus::SUCCESS, {})));
+            ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
+                new TEvPrivate::TEvDropDstResult(rid, tid, NKikimrScheme::StatusSchemeError, "injected"));
+            if (i % 20 == 0 && TargetDstState(env, rid, tid) == static_cast<ui32>(TReplication::EDstState::Error)) {
+                break;
+            }
+            UNIT_ASSERT_C(TInstant::Now() < deadline, "Timed out waiting for target in error");
+            Sleep(TDuration::MilliSeconds(5));
+        }
+        UNIT_ASSERT(IsDropping(env));
+
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause, false), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] {
+            return DesiredStateAndDeferred(env, rid).first == static_cast<ui32>(TReplication::EState::Paused);
+        }, "pause accepted");
+        UNIT_ASSERT(!DesiredStateAndDeferred(env, rid).second);
+        UNIT_ASSERT_VALUES_EQUAL(CountBarrierWorkers(env, rid), 0);
+        UNIT_ASSERT_VALUES_EQUAL(TargetDstState(env, rid, tid), static_cast<ui32>(TReplication::EDstState::Error));
+
+        env.RebootController();
+        UNIT_ASSERT_VALUES_EQUAL(CountBarrierWorkers(env, rid), 0);
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        UNIT_ASSERT(!DesiredStateAndDeferred(env, rid).second);
     }
 }
 

@@ -18,6 +18,7 @@ import yatest
 
 from ydb.tests.library.common.wait_for import wait_for
 from ydb.tests.library.common.types import FailDomainType
+from ydb.tests.library.common.msgbus_types import MessageBusStatus
 from . import daemon
 from . import kikimr_config
 from . import kikimr_node_interface
@@ -703,7 +704,7 @@ class KiKiMR(kikimr_cluster_interface.KiKiMRClusterInterface):
 
         if len(pools) > 0:
             logger.info("Binding storage pools to domain %s: %s", self.domain_name, pools)
-            self.client.bind_storage_pools(self.domain_name, pools, token=root_token)
+            self.__bind_storage_pools(pools, token=root_token, timeout_seconds=timeout_seconds)
             default_pool_name = list(pools.keys())[0]
         else:
             default_pool_name = ""
@@ -974,6 +975,65 @@ class KiKiMR(kikimr_cluster_interface.KiKiMRClusterInterface):
                 continue
 
             self.nodes[node_id].format_pdisk(**pdisk)
+
+    def __bind_storage_pools(self, pools, token=None, timeout_seconds=120):
+        # Retry until SchemeShard describe reports the pools. A single ignored
+        # bind_storage_pools failure used to leave the cluster half-initialized.
+        domain_path = "/" + self.domain_name
+        last_bind_response = [None]
+        last_describe_response = [None]
+
+        def described_pools_match():
+            describe_response = self.client.describe(domain_path, token or "")
+            last_describe_response[0] = describe_response
+            if describe_response.Status != MessageBusStatus.MSTATUS_OK:
+                logger.warning(
+                    "describe(%s) after storage pool bind failed: Status=%s ErrorReason=%s",
+                    domain_path,
+                    describe_response.Status,
+                    describe_response.ErrorReason,
+                )
+                return False
+            actual = {
+                pool.Name: pool.Kind
+                for pool in describe_response.PathDescription.DomainDescription.StoragePools
+            }
+            if actual == pools:
+                return True
+            logger.warning(
+                "storage pools on %s not ready yet: expected=%s actual=%s",
+                domain_path,
+                pools,
+                actual,
+            )
+            return False
+
+        def storage_pools_bound():
+            if described_pools_match():
+                return True
+
+            bind_response = self.client.bind_storage_pools(self.domain_name, pools, token=token)
+            last_bind_response[0] = bind_response
+            if bind_response.Status != MessageBusStatus.MSTATUS_OK:
+                logger.warning(
+                    "bind_storage_pools(%s, %s) failed: Status=%s SchemeStatus=%s ErrorReason=%s",
+                    self.domain_name,
+                    pools,
+                    bind_response.Status,
+                    bind_response.SchemeStatus,
+                    bind_response.ErrorReason,
+                )
+                return False
+
+            return described_pools_match()
+
+        if wait_for(storage_pools_bound, timeout_seconds=timeout_seconds, step_seconds=0.5):
+            return
+
+        raise AssertionError(
+            "Failed to bind storage pools to %s within %ss; expected=%s last_bind=%s last_describe=%s"
+            % (domain_path, timeout_seconds, pools, last_bind_response[0], last_describe_response[0])
+        )
 
     def __add_bs_box(self):
         logger.info("Adding bs box")

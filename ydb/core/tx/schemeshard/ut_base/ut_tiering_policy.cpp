@@ -76,8 +76,8 @@ const TString CoolingTable = R"(
     KeyColumnNames: ["key"]
     UniformPartitionsCount: 2
     PartitionConfig {
-        Tiers { Name: "warm" Id: 42 }
-        Tiers { Name: "archive" Id: 7 }
+        Tiers { Family { Name: "warm" Id: 42 } }
+        Tiers { Family { Name: "archive" Id: 7 } }
     }
     TTLSettings { Enabled {
         ColumnName: "created"
@@ -370,7 +370,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardTieringPolicy) {
             Columns { Name: "created" Type: "Timestamp" }
             Columns { Name: "updated" Type: "Timestamp" }
             KeyColumnNames: ["key"]
-            PartitionConfig { Tiers { Name: "archive" Id: 42 } }
+            PartitionConfig { Tiers { Family { Name: "archive" Id: 42 } } }
             TTLSettings { Enabled {
                 ColumnName: "created"
                 Tiers { ApplyAfterSeconds: 3600 MoveToTier { TierName: "archive" } }
@@ -443,11 +443,13 @@ Y_UNIT_TEST_SUITE(TSchemeShardTieringPolicy) {
                     Data { PreferredPoolKind: "pool-kind-1" }
                 } }
                 Tiers {
-                    Name: "warm" Id: 42 Codec: ColumnCodecLZ4
-                    KeyIndexInDescriptor: false GroupIndexesInDescriptor: false
-                    StorageConfig { PreferredPoolKind: "pool-kind-2" AllowOtherKinds: false }
+                    Family {
+                        Name: "warm" Id: 42 ColumnCodec: ColumnCodecLZ4
+                        KeyIndexInDescriptor: false GroupIndexesInDescriptor: false
+                        StorageConfig { Data { PreferredPoolKind: "pool-kind-2" AllowOtherKinds: false } External { PreferredPoolKind: "pool-kind-2" AllowOtherKinds: false } }
+                    }
                 }
-                Tiers { Name: "archive" Id: 7 }
+                Tiers { Family { Name: "archive" Id: 7 } }
             }
             TTLSettings { Enabled {
                 ColumnName: "created"
@@ -534,8 +536,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardTieringPolicy) {
             CheckPolicy(config, expected);
         }
         check();
-        reject(R"(PartitionConfig { Tiers { Name: "replacement" Id: 42 } })");
-        reject(R"(PartitionConfig { Tiers { Name: "extra_tier" Id: 43 } })");
+        reject(R"(PartitionConfig { Tiers { Family { Name: "replacement" Id: 42 } } })");
+        reject(R"(PartitionConfig { Tiers { Family { Name: "extra_tier" Id: 43 } } })");
 
         flags.SetEnableDataTiering(false);
         TestAlterTable(runtime, ++txId, "/MyRoot", R"(
@@ -552,7 +554,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardTieringPolicy) {
         UNIT_ASSERT_VALUES_EQUAL(root.GetPathDescription().GetDomainDescription().GetSchemeLimits().GetMaxTiers(), 2);
         check();
         flags.SetEnableDataTiering(true);
-        reject(R"(PartitionConfig { Tiers { Name: "extra_tier" Id: 43 } })");
+        reject(R"(PartitionConfig { Tiers { Family { Name: "extra_tier" Id: 43 } } })");
     }
 
     Y_UNIT_TEST(CopyPreservesTierPlacementAndPolicyColumnTags) {
@@ -575,11 +577,13 @@ Y_UNIT_TEST_SUITE(TSchemeShardTieringPolicy) {
                     Data { PreferredPoolKind: "pool-kind-1" }
                 } }
                 Tiers {
-                    Name: "warm" Id: 42 Codec: ColumnCodecLZ4
-                    KeyIndexInDescriptor: false GroupIndexesInDescriptor: false
-                    StorageConfig { PreferredPoolKind: "pool-kind-2" AllowOtherKinds: false }
+                    Family {
+                        Name: "warm" Id: 42 ColumnCodec: ColumnCodecLZ4
+                        KeyIndexInDescriptor: false GroupIndexesInDescriptor: false
+                        StorageConfig { Data { PreferredPoolKind: "pool-kind-2" AllowOtherKinds: false } External { PreferredPoolKind: "pool-kind-2" AllowOtherKinds: false } }
+                    }
                 }
-                Tiers { Name: "archive" Id: 7 }
+                Tiers { Family { Name: "archive" Id: 7 } }
             }
             TTLSettings { Enabled {
                 ColumnName: "created"

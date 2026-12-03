@@ -284,8 +284,6 @@ private:
     ui32 NextAutogenId = 0;
 };
 
-void ApplyTierSettingsToFamily(const NKikimrSchemeOp::TTierDescription& tier,
-    NKikimrSchemeOp::TFamilyDescription& family);
 bool ValidateColumnCodecLevel(NKikimrSchemeOp::EColumnCodec codec, i32 level, TString& errDescr);
 
 template <typename TSettings>

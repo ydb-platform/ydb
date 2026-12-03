@@ -19,9 +19,9 @@ Y_UNIT_TEST_SUITE(ExportCommonTest) {
         UNIT_ASSERT(GenYdbScheme(columns, path));
 
         auto tiered = path;
-        auto* tier = tiered.MutableTable()->MutablePartitionConfig()->AddTiers();
-        tier->SetName("archive");
-        tier->SetId(42);
+        auto* family = tiered.MutableTable()->MutablePartitionConfig()->AddTiers()->MutableFamily();
+        family->SetName("archive");
+        family->SetId(42);
         UNIT_ASSERT(!GenYdbScheme(columns, tiered));
 
         auto directPolicy = path;

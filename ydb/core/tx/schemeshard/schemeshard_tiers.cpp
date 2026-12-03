@@ -12,28 +12,6 @@ namespace NKikimr::NSchemeShard {
 
 using namespace NKikimrSchemeOp;
 
-void ApplyTierSettingsToFamily(const TTierDescription& tier, TFamilyDescription& family) {
-    if (tier.HasCodec()) {
-        family.SetColumnCodec(tier.GetCodec());
-        if (tier.GetCodec() != ColumnCodecZSTD) {
-            family.ClearColumnCodecLevel();
-        }
-    }
-    if (tier.HasCodecLevel()) {
-        family.SetColumnCodecLevel(tier.GetCodecLevel());
-    }
-    if (tier.HasCacheMode()) {
-        family.SetColumnCacheMode(tier.GetCacheMode());
-    }
-    if (tier.HasStorageConfig()) {
-        auto* storage = family.MutableStorageConfig();
-        storage->MutableData()->MergeFrom(tier.GetStorageConfig());
-        if (family.GetId() != 0) {
-            storage->MutableExternal()->MergeFrom(tier.GetStorageConfig());
-        }
-    }
-}
-
 bool ValidateColumnCodecLevel(EColumnCodec codec, i32 level, TString& errDescr) {
     if (codec != ColumnCodecZSTD) {
         errDescr = "COMPRESSION_LEVEL is supported only for ZSTD compression";
@@ -99,8 +77,9 @@ bool ResolveTieringPolicy(TTieringPolicySettings& proto, const TPartitionConfig&
     THashMap<TString, ui32> tierIds;
     THashSet<ui32> namedTierIds;
     for (const auto& tier : config.GetTiers()) {
-        tierIds.emplace(tier.GetName(), tier.GetId());
-        namedTierIds.insert(tier.GetId());
+        const auto& family = tier.GetFamily();
+        tierIds.emplace(family.GetName(), family.GetId());
+        namedTierIds.insert(family.GetId());
     }
     THashSet<ui32> boundTierIds;
     for (const auto& generation : config.GetCompactionPolicy().GetGeneration()) {
@@ -140,15 +119,26 @@ bool ResolveTieringPolicy(TTieringPolicySettings& proto, const TPartitionConfig&
     return true;
 }
 
+void MergeTierFamilySettings(const TFamilyDescription& settings, TFamilyDescription& family) {
+    if (settings.HasColumnCodec() && settings.GetColumnCodec() != ColumnCodecZSTD) {
+        family.ClearColumnCodecLevel();
+    }
+    family.MergeFrom(settings);
+}
+
 bool ApplyDefaultTier(TPartitionConfig& result, const TPartitionConfig& changes,
-        const TTierDescription& tier, TString& errDescr) {
-    if (tier.HasId() && tier.GetId() != 0) {
+        const TFamilyDescription& tierFamily, TString& errDescr) {
+    if (tierFamily.HasId() && tierFamily.GetId() != 0) {
         errDescr = "The default tier must have id 0";
         return false;
     }
-    if (!ValidateDefaultTierIndexPlacement(tier, errDescr)) {
+    if (!ValidateDefaultTierIndexPlacement(tierFamily, errDescr)) {
         return false;
     }
+    auto settings = tierFamily;
+    settings.ClearId();
+    settings.ClearName();
+    settings.ClearIsNamedTier();
     for (const auto& family : changes.GetColumnFamilies()) {
         const bool isDefault = family.HasId() ? family.GetId() == 0
             : family.GetName().empty() || family.GetName() == "default";
@@ -158,9 +148,8 @@ bool ApplyDefaultTier(TPartitionConfig& result, const TPartitionConfig& changes,
         // Both spellings address family 0. Applying their explicit settings in
         // either order must give the same result.
         auto combined = family;
-        ApplyTierSettingsToFamily(tier, combined);
-        TFamilyDescription reversed;
-        ApplyTierSettingsToFamily(tier, reversed);
+        MergeTierFamilySettings(settings, combined);
+        auto reversed = settings;
         reversed.MergeFrom(family);
         if (!google::protobuf::util::MessageDifferencer::Equals(combined, reversed)) {
             errDescr = "Conflicting settings for the default tier and the default column family";
@@ -172,7 +161,7 @@ bool ApplyDefaultTier(TPartitionConfig& result, const TPartitionConfig& changes,
     if (!family) {
         return false;
     }
-    ApplyTierSettingsToFamily(tier, *family);
+    MergeTierFamilySettings(settings, *family);
     return !family->HasColumnCodecLevel()
         || ValidateColumnCodecLevel(family->GetColumnCodec(), family->GetColumnCodecLevel(), errDescr);
 }
@@ -245,50 +234,72 @@ bool TPartitionConfigMerger::ApplyChangesInTiers(TPartitionConfig& result, const
     THashMap<TString, size_t> byName;
     THashMap<ui32, size_t> byId;
     THashSet<ui32> usedIds;
-    ui32 lastId = 0;
+    TPartitionConfig allocationConfig;
     for (const auto& family : result.GetColumnFamilies()) {
         usedIds.insert(family.GetId());
-        lastId = Max(lastId, family.GetId());
+        // Reserve ordinary family IDs without importing their separate name space.
+        allocationConfig.AddColumnFamilies()->SetId(family.GetId());
     }
     for (size_t index = 0; index < result.TiersSize(); ++index) {
-        const auto& tier = result.GetTiers(index);
-        byName.emplace(tier.GetName(), index);
-        byId.emplace(tier.GetId(), index);
-        usedIds.insert(tier.GetId());
-        lastId = Max(lastId, tier.GetId());
+        const auto& family = result.GetTiers(index).GetFamily();
+        byName.emplace(family.GetName(), index);
+        byId.emplace(family.GetId(), index);
+        usedIds.insert(family.GetId());
+        auto* reserved = allocationConfig.AddColumnFamilies();
+        reserved->SetId(family.GetId());
+        reserved->SetName(family.GetName());
+        reserved->SetIsNamedTier(true);
     }
-    // Reserve explicit IDs before allocating IDs for name-only definitions.
+    // Use the ordinary family allocator, reserving explicit IDs before any
+    // name-only definition. The temporary families are copied into their tiers.
+    ui32 lastReservedId = 0;
     for (const auto& tier : changes.GetTiers()) {
-        if (tier.HasId() && tier.GetId() != 0 && tier.GetName() != "default") {
-            const ui32 id = tier.GetId();
+        const auto& family = tier.GetFamily();
+        if (family.HasId() && family.GetId() != 0 && family.GetName() != "default") {
+            const ui32 id = family.GetId();
             if (id == Max<ui32>() || (!byId.contains(id) && !usedIds.insert(id).second)) {
-                errDescr = TStringBuilder() << "Invalid or already used tier id " << id << " for tier " << tier.GetName();
+                errDescr = TStringBuilder() << "Invalid or already used tier id " << id << " for tier " << family.GetName();
                 return false;
             }
+            lastReservedId = Max(lastReservedId, id);
         }
     }
+    TColumnFamiliesMerger families(allocationConfig, lastReservedId);
 
     THashSet<ui32> changedIds;
-    for (const auto& change : changes.GetTiers()) {
+    for (const auto& tierChange : changes.GetTiers()) {
+        if (!tierChange.HasFamily()) {
+            errDescr = "Missing tier family";
+            return false;
+        }
+        const auto& change = tierChange.GetFamily();
         const auto& name = change.GetName();
         if (name.empty() && (change.HasName() || !change.HasId())) {
             errDescr = "Missing tier name";
             return false;
         }
-        if ((change.GetCodec() == ColumnCodecZSTD || change.HasCodecLevel()) &&
+        if (change.HasRoom() || change.HasCodec() || change.HasInMemory() || change.HasStorage()) {
+            errDescr = "Deprecated parameters in tier family";
+            return false;
+        }
+        if ((change.GetColumnCodec() == ColumnCodecZSTD || change.HasColumnCodecLevel()) &&
                 !appData->FeatureFlags.GetEnableRowTableZstdCompression()) {
             errDescr = "ZSTD compression for row tables is disabled";
             return false;
         }
-        if (change.HasCacheMode() && !appData->FeatureFlags.GetEnableTableCacheModes()) {
+        if (change.HasColumnCacheMode() && !appData->FeatureFlags.GetEnableTableCacheModes()) {
             errDescr = "Setting cache_mode is not allowed";
             return false;
         }
-        if (isServerlessDomain && change.GetCacheMode() == ColumnCacheModeTryKeepInMemory) {
+        if (isServerlessDomain && change.GetColumnCacheMode() == ColumnCacheModeTryKeepInMemory) {
             errDescr = "CacheMode InMemory is not supported in serverless databases";
             return false;
         }
         if (name == "default" || (name.empty() && change.GetId() == 0)) {
+            if (change.GetIsNamedTier()) {
+                errDescr = "The default tier family cannot be marked IsNamedTier";
+                return false;
+            }
             if (!changedIds.insert(0).second) {
                 errDescr = "Multiple changes for tier default";
                 return false;
@@ -302,6 +313,15 @@ bool TPartitionConfigMerger::ApplyChangesInTiers(TPartitionConfig& result, const
             errDescr = "Tier id 0 is reserved for the default tier";
             return false;
         }
+        if (change.HasIsNamedTier() && !change.GetIsNamedTier()) {
+            errDescr = "A named tier family must be marked IsNamedTier";
+            return false;
+        }
+        if (change.HasStorageConfig() &&
+                (change.GetStorageConfig().HasSysLog() || change.GetStorageConfig().HasLog())) {
+            errDescr = "SysLog and Log storage settings belong to the default tier";
+            return false;
+        }
 
         const auto* nameIndex = byName.FindPtr(name);
         const auto* idIndex = change.HasId() ? byId.FindPtr(change.GetId()) : nullptr;
@@ -313,39 +333,35 @@ bool TPartitionConfigMerger::ApplyChangesInTiers(TPartitionConfig& result, const
         }
 
         const auto* index = nameIndex ? nameIndex : idIndex;
-        TTierDescription* tier;
+        TFamilyDescription* family;
         if (index) {
-            tier = result.MutableTiers(*index);
+            family = result.MutableTiers(*index)->MutableFamily();
         } else {
             if (name.empty()) {
                 errDescr = TStringBuilder() << "Missing name for new tier with id " << change.GetId();
                 return false;
             }
-            ui32 id = change.GetId();
-            if (!change.HasId()) {
-                do {
-                    if (lastId >= Max<ui32>() - 1) {
-                        errDescr = TStringBuilder() << "Tier id overflow at adding tier " << name;
-                        return false;
-                    }
-                    id = ++lastId;
-                } while (!usedIds.insert(id).second);
+            auto* allocated = change.HasId()
+                ? families.AddOrGet(change.GetId(), name, errDescr)
+                : families.AddOrGet(name, errDescr);
+            if (!allocated) {
+                return false;
             }
+            allocated->SetIsNamedTier(true);
+            allocated->SetKeyIndexInDescriptor(true);
+            allocated->SetGroupIndexesInDescriptor(true);
             byName.emplace(name, result.TiersSize());
-            byId.emplace(id, result.TiersSize());
-            tier = result.AddTiers();
-            tier->SetId(id);
-            tier->SetName(name);
+            byId.emplace(allocated->GetId(), result.TiersSize());
+            family = result.AddTiers()->MutableFamily();
+            family->CopyFrom(*allocated);
         }
-        if (!changedIds.insert(tier->GetId()).second) {
-            errDescr = TStringBuilder() << "Multiple changes for tier " << tier->GetName();
+        if (!changedIds.insert(family->GetId()).second) {
+            errDescr = TStringBuilder() << "Multiple changes for tier " << family->GetName();
             return false;
         }
-        if (change.HasCodec() && change.GetCodec() != ColumnCodecZSTD) {
-            tier->ClearCodecLevel();
-        }
-        tier->MergeFrom(change);
-        if (tier->HasCodecLevel() && !ValidateColumnCodecLevel(tier->GetCodec(), tier->GetCodecLevel(), errDescr)) {
+        MergeTierFamilySettings(change, *family);
+        if (family->HasColumnCodecLevel() &&
+                !ValidateColumnCodecLevel(family->GetColumnCodec(), family->GetColumnCodecLevel(), errDescr)) {
             return false;
         }
     }

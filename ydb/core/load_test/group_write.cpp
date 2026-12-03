@@ -777,7 +777,7 @@ class TLogWriterLoadTestActor : public TActorBootstrapped<TLogWriterLoadTestActo
             }
             YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "Going to make initial allocation",
                 {"printMe", PrintMe()},
-                {"initialAllocation", InitialAllocation});
+                {"initialAllocation", InitialAllocation.ToString()});
             while (InitialAllocation.CanSendRequest()) {
                 IssueInitialPut(ctx);
             }

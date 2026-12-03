@@ -611,10 +611,10 @@ namespace NKikimr {
                 // create reply
                 auto result = std::make_unique<TEvBlobStorage::TEvVSyncGuidResult>(NKikimrProto::OK, selfVDisk,
                     TAppData::TimeProvider->Now(), guid, state, nullptr, nullptr, ev->GetChannel());
-                auto* guids = result->Record.MutableFinalGuids();
+                google::protobuf::RepeatedField<ui64>* guids = result->Record.MutableFinalGuids();
                 guids->Resize(GInfo->GetTotalVDisksNum(), 0);
-                for (const auto& peer : *SyncerData->Neighbors) {
-                    const auto& saved = peer.Get().PeerGuidInfo.Info;
+                for (const TSyncNeighbors::TValue& peer : *SyncerData->Neighbors) {
+                    const NKikimrBlobStorage::TSyncGuidInfo& saved = peer.Get().PeerGuidInfo.Info;
                     if (saved.GetState() == NKikimrBlobStorage::TSyncGuidInfo::Final) {
                         guids->Set(peer.OrderNumber, saved.GetGuid());
                     } else if (peer.Myself) {

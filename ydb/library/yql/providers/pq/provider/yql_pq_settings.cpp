@@ -65,6 +65,7 @@ void TPqConfiguration::AddCluster(const NYql::TPqClusterConfig& cluster,
     THashMap<std::pair<TString, NYql::EDatabaseType>, NYql::TDatabaseAuth>& databaseIds, const TCredentials::TPtr& credentials,
     const std::shared_ptr<NYql::IDatabaseAsyncResolver>& dbResolver, const THashMap<TString, TString>& properties)
 {
+    AddValidCluster(cluster.GetName());
     Dispatch(cluster.GetName(), cluster.GetSettings());
     TPqClusterConfigurationSettings& clusterSettings = ClustersConfigurationSettings[cluster.GetName()];
 

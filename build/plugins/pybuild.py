@@ -173,7 +173,7 @@ def mangle(name):
     return ''.join('{}{}'.format(len(s), s) for s in name.split('.'))
 
 
-def parse_pyx_includes(filename, path, source_root, seen=None, py3=True, root_relative=False, resource_cython=False):
+def parse_pyx_includes(filename, path, source_root, seen=None, root_relative=False):
     """
     Yields (root relative name, path) of the files textually included into the cython source.
     Arcadia root relative includes belong to another module and are yielded only on root_relative demand.
@@ -212,44 +212,24 @@ def parse_pyx_includes(filename, path, source_root, seen=None, py3=True, root_re
                 incpath,
                 source_root,
                 seen,
-                py3=py3,
                 root_relative=root_relative,
-                resource_cython=resource_cython,
             ):
                 yield e
-        elif root_relative or not resource_cython:
-            # Root-relative textual includes belong to another project module.
-            # Only legacy mode validates files from the source compiler inventory.
-            include_dirs = [source_root]
-            if not resource_cython:
-                cython_dir = "/contrib/tools/cython/" if py3 else "/contrib/tools/cython_py2/"
-                include_dirs.append(source_root + cython_dir + "Cython/Includes")
-            for base_dir in include_dirs:
-                if os.path.exists(normpath(base_dir, incfile)):
-                    if root_relative and base_dir == source_root:
-                        incname, incpath = os.path.normpath(incfile), '${ARCADIA_ROOT}/' + incfile
-                        yield (incname, incpath)
-                        for e in parse_pyx_includes(
-                            incname,
-                            incpath,
-                            source_root,
-                            seen,
-                            py3=py3,
-                            root_relative=root_relative,
-                            resource_cython=resource_cython,
-                        ):
-                            yield e
-                    break
-            else:
-                if not resource_cython:
-                    ymake.report_configure_error("'{}' includes missing file: {} ({})".format(path, incfile, abs_path))
+        elif root_relative:
+            incname = os.path.normpath(incfile)
+            if os.path.exists(normpath(source_root, incname)):
+                incpath = '${ARCADIA_ROOT}/' + incname
+                yield (incname, incpath)
+                for e in parse_pyx_includes(incname, incpath, source_root, seen, root_relative=True):
+                    yield e
+        # External declarations are resolved by the native graph.
 
 
 def has_pyx(args):
     return any(arg.endswith('.pyx') for arg in args)
 
 
-def is_cython_coverage_enabled(unit, pyxs, py3):
+def is_cython_coverage_enabled(unit, pyxs):
     """
     Tracing slows a module down and changes its uids, so only modules with sources to report get it.
     The report is filtered per file at runtime, that is why sources, textually included ones as well,
@@ -267,9 +247,7 @@ def is_cython_coverage_enabled(unit, pyxs, py3):
             filename,
             path,
             source_root,
-            py3=py3,
             root_relative=True,
-            resource_cython=unit.get('_USE_RESOURCE_CYTHON') == 'yes',
         ):
             if coverage.should_be_covered(unit, filters, include):
                 return True
@@ -586,7 +564,7 @@ def PY_SRCS(unit: ymake.Unit, *args: str):
         include_map = collections.defaultdict(set)
 
         cython_coverage = is_cython_coverage_enabled(
-            unit, pyxs_c + pyxs_c_h + pyxs_c_api_h + pyxs_cpp + pyxs_cpp_h + pyxs_cpp_api_h, py3
+            unit, pyxs_c + pyxs_c_h + pyxs_c_api_h + pyxs_cpp + pyxs_cpp_h + pyxs_cpp_api_h
         )
         if cython_coverage:
             # The last directive wins, so CYTHON_DIRECTIVE linetrace=False still turns tracing off
@@ -611,13 +589,7 @@ def PY_SRCS(unit: ymake.Unit, *args: str):
                 else:
                     cpp_files2res.add((filename + with_ext + out_suffix, path + with_ext + out_suffix))
                 # used includes
-                for entry in parse_pyx_includes(
-                    filename,
-                    path,
-                    unit.resolve('$S'),
-                    py3=py3,
-                    resource_cython=unit.get('_USE_RESOURCE_CYTHON') == 'yes',
-                ):
+                for entry in parse_pyx_includes(filename, path, unit.resolve('$S')):
                     py_files2res.add(entry)
                     include_arc_rel = entry[0]
                     include_map[filename].add(include_arc_rel)

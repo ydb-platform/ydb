@@ -637,7 +637,8 @@ Y_UNIT_TEST_SUITE(KqpOlapSetNotNull) {
         f.Success("DROP TABLE `/Root/t`;", true);
     }
 
-    Y_UNIT_TEST(CancelValidationStopsActiveScanner) {
+    Y_UNIT_TEST(CancelValidationStopsActiveScanner, EFeatureFlag) {
+        const bool allowPings = Arg<0>() == EFeatureFlag::Enabled;
         TFixture f(ETableKind::Column, true, 1);
         f.Success("UPSERT INTO `/Root/t` (k, v) VALUES (1u, 'one'u);");
         auto& runtime = *f.Kikimr.GetTestServer().GetRuntime();
@@ -645,6 +646,7 @@ Y_UNIT_TEST_SUITE(KqpOlapSetNotNull) {
         ui64 operationId = 0;
         TActorId validator;
         TActorId scanner;
+        ui32 pings = 0;
         bool validatorStopped = false;
         bool scannerStopped = false;
         const auto previous = runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
@@ -652,11 +654,18 @@ Y_UNIT_TEST_SUITE(KqpOlapSetNotNull) {
                 const auto& record = ev->Get<TEvColumnShard::TEvValidateRowConditionRequest>()->Record;
                 schemeShardId = record.GetOwnerId();
                 operationId = record.GetId();
-            } else if (ev->GetTypeRewrite() == TEvDataShard::TEvKqpScan::EventType) {
+            } else if (ev->GetTypeRewrite() == TEvDataShard::TEvKqpScan::EventType && operationId &&
+                ev->Get<TEvDataShard::TEvKqpScan>()->Record.GetTxId() == operationId) {
                 validator = ev->Sender;
+            } else if (ev->GetTypeRewrite() == TEvKqpCompute::TEvScanInitActor::EventType && ev->Recipient == validator) {
+                ev->Get<TEvKqpCompute::TEvScanInitActor>()->Record.SetAllowPings(allowPings);
+                runtime.EnableScheduleForActor(validator);
             } else if (ev->GetTypeRewrite() == TEvKqpCompute::TEvScanDataAck::EventType && ev->Sender == validator) {
                 scanner = ev->Recipient;
                 return TTestActorRuntime::EEventAction::DROP;
+            } else if (ev->GetTypeRewrite() == TEvKqpCompute::TEvScanPing::EventType && ev->Sender == validator) {
+                UNIT_ASSERT_VALUES_EQUAL(ev->Recipient, scanner);
+                ++pings;
             } else if (ev->GetTypeRewrite() == TEvents::TEvPoisonPill::EventType && ev->Recipient == validator) {
                 validatorStopped = true;
             } else if (ev->GetTypeRewrite() == TEvents::TEvPoison::EventType && ev->Recipient == scanner) {
@@ -673,6 +682,13 @@ Y_UNIT_TEST_SUITE(KqpOlapSetNotNull) {
         runtime.WaitFor("active validation scanner", [&] { return !!scanner || alter.HasValue(); });
 
         UNIT_ASSERT(scanner);
+        runtime.SimulateSleep(TDuration::Seconds(45));
+        if (allowPings) {
+            UNIT_ASSERT_GE(pings, 2u);
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL(pings, 0u);
+        }
+
         const auto edge = runtime.AllocateEdgeActor();
         runtime.SendToPipe(schemeShardId, edge,
             new NSchemeShard::TEvSetColumnConstraint::TEvCancelRequest(0, "/Root", operationId));

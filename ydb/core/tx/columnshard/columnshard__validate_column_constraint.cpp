@@ -48,6 +48,9 @@ std::unique_ptr<TEvDataShard::TEvKqpScan> MakeValidationScan(
 }
 
 class TColumnConstraintValidator: public TActorBootstrapped<TColumnConstraintValidator> {
+    static constexpr ui64 ScanPingTag = 1;
+    static constexpr TDuration ScanPingInterval = TDuration::Seconds(15);
+
     const TActorId Shard;
     const TActorId ReplyTo;
     const ui64 Cookie;
@@ -127,9 +130,26 @@ class TColumnConstraintValidator: public TActorBootstrapped<TColumnConstraintVal
         }
     }
 
+    void ScheduleScanPing() {
+        Schedule(ScanPingInterval, new TEvents::TEvWakeup(ScanPingTag));
+    }
+
+    void Handle(TEvents::TEvWakeup::TPtr& ev) {
+        if (ev->Get()->Tag == ScanPingTag) {
+            Send(Scanner, new NKqp::TEvKqpCompute::TEvScanPing());
+            ScheduleScanPing();
+        } else {
+            Navigate(TableId);
+        }
+    }
+
     void Handle(NKqp::TEvKqpCompute::TEvScanInitActor::TPtr& ev) {
-        Scanner = ActorIdFromProto(ev->Get()->Record.GetScanActorId());
+        const auto& record = ev->Get()->Record;
+        Scanner = ActorIdFromProto(record.GetScanActorId());
         Ack();
+        if (record.GetAllowPings()) {
+            ScheduleScanPing();
+        }
     }
 
     void Handle(NKqp::TEvKqpCompute::TEvScanData::TPtr& ev) {
@@ -181,13 +201,9 @@ public:
         Become(&TThis::StateWork);
     }
 
-    void ResolveDatabase() {
-        Navigate(TableId);
-    }
-
     STFUNC(StateWork) {
         switch (ev->GetTypeRewrite()) {
-            cFunc(TEvents::TEvWakeup::EventType, ResolveDatabase);
+            hFunc(TEvents::TEvWakeup, Handle);
             hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
             hFunc(NLongTxService::TEvLongTxService::TEvAcquireReadSnapshotResult, Handle);
             hFunc(TEvents::TEvUndelivered, Handle);

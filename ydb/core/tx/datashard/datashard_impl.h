@@ -2259,6 +2259,8 @@ public:
     void OnFollowersCountChanged() override;
     void OnFollowerDataUpdated() override;
     ui64 GetMemoryUsage() const override;
+    void OnTabletCounters(const NKikimrTabletBase::TEvGetCounters& request,
+        NKikimrTabletBase::TEvGetCountersResponse& response) const override;
 
     bool HasPipeServer(const TActorId& pipeServerId);
     bool AddOverloadSubscriber(const TActorId& pipeServerId, const TActorId& actorId, ui64 seqNo, ERejectReasons reasons);

@@ -7,6 +7,7 @@
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/test_tli.h>
+#include <ydb/core/tablet_flat/shared_cache_events.h>
 #include <ydb/core/protos/query_stats.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/long_tx_service/public/lock_handle.h>
@@ -45,6 +46,123 @@ Y_UNIT_TEST_SUITE(DataShardWrite) {
         InitRoot(server, sender);
 
         return {runtime, server, sender};
+    }
+
+    std::pair<ui64, bool> ReadImmediateWriteStatus(TTestActorRuntime& runtime, ui64 shard) {
+        const auto sender = runtime.AllocateEdgeActor();
+        auto request = MakeHolder<TEvTablet::TEvGetCounters>();
+        request->Record.SetIncludeImmediateWrites(true);
+        runtime.SendToPipe(shard, sender, request.Release(), 0, GetPipeConfigWithRetries());
+        const auto response = runtime.GrabEdgeEventRethrow<TEvTablet::TEvGetCountersResponse>(sender);
+        std::optional<ui64> all;
+        for (const auto& counter : response->Get()->Record.GetTabletCounters().GetAppCounters().GetSimpleCounters()) {
+            if (counter.GetName() == "DataShard/ImmediateTxInFly") {
+                all = counter.GetValue();
+            }
+        }
+        UNIT_ASSERT_C(all, "Immediate transaction counter not found");
+        UNIT_ASSERT(response->Get()->Record.HasHasImmediateWrites());
+        return {*all, response->Get()->Record.GetHasImmediateWrites()};
+    }
+
+    Y_UNIT_TEST(ImmediateWriteStatusRequiresOptIn) {
+        auto [runtime, server, sender] = TestCreateServer();
+        const auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "table-1");
+        runtime.SendToPipe(shards.at(0), sender, new TEvTablet::TEvGetCounters(), 0, GetPipeConfigWithRetries());
+        const auto response = runtime.GrabEdgeEventRethrow<TEvTablet::TEvGetCountersResponse>(sender);
+        UNIT_ASSERT(response->Get()->Record.HasTabletCounters());
+        UNIT_ASSERT(!response->Get()->Record.HasHasImmediateWrites());
+    }
+
+    Y_UNIT_TEST(ImmediateWriteStatus) {
+        auto [runtime, server, sender] = TestCreateServer();
+        TShardedTableOptions opts;
+        const auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "table-1", opts);
+        const ui64 shard = shards.at(0);
+
+        auto checkCounters = [&](ui64 expectedAll, bool expectedWrites) {
+            const auto [all, writes] = ReadImmediateWriteStatus(runtime, shard);
+            UNIT_ASSERT_VALUES_EQUAL(all, expectedAll);
+            UNIT_ASSERT_VALUES_EQUAL(writes, expectedWrites);
+        };
+        checkCounters(0, false);
+
+        // Keep writes active after admission to the pipeline, before execution.
+        TBlockOperationsFailPoint::TGuard blockedWrites([shard](ui64 tabletId, ui64 txId) {
+            return tabletId == shard && (txId == 100 || txId == 101);
+        });
+        for (ui64 txId : {100, 101}) {
+            auto request = MakeWriteRequestOneKeyValue(txId,
+                NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE,
+                NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT,
+                tableId, opts.Columns_, txId, txId);
+            runtime.SendToPipe(shard, sender, request.release());
+            runtime.WaitFor("active immediate write", [&] {
+                return blockedWrites.size() == txId - 99;
+            });
+        }
+        checkCounters(2, true);
+
+        blockedWrites.front().Unblock();
+        blockedWrites.pop_front();
+        WaitForWriteCompleted(runtime, sender);
+        checkCounters(1, true);
+
+        blockedWrites.Disable();
+        blockedWrites.Unblock();
+        WaitForWriteCompleted(runtime, sender);
+        checkCounters(0, false);
+
+        // A write that fails during execution must leave no active operation.
+        auto duplicate = MakeWriteRequestOneKeyValue(102,
+            NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE,
+            NKikimrDataEvents::TEvWrite::TOperation::OPERATION_INSERT,
+            tableId, opts.Columns_, 100, 200);
+        Write(runtime, sender, shard, std::move(duplicate),
+            NKikimrDataEvents::TEvWriteResult::STATUS_CONSTRAINT_VIOLATION);
+        checkCounters(0, false);
+
+        // The status must also be present and false after tablet initialization.
+        RebootTablet(runtime, shard, sender);
+        checkCounters(0, false);
+    }
+
+    Y_UNIT_TEST(ImmediateWriteStatusIgnoresReads) {
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        settings.AppConfig->MutableSharedCacheConfig()->SetMemoryLimit(0);
+        auto [runtime, server, sender] = TestCreateServer(settings);
+        TDisableDataShardLogBatching disableLogBatching;
+        const auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "table-1",
+            TShardedTableOptions().ExecutorCacheSize(1));
+        const ui64 shard = shards.at(0);
+        const auto tables = GetTablesByPathId(server, shard).first;
+        const auto description = tables.at(tableId.PathId).GetDescription();
+        ExecSQL(server, sender, "UPSERT INTO `/Root/table-1` (key, value) VALUES (1, 10)");
+        CompactTable(runtime, shard, tableId, false);
+        RebootTablet(runtime, shard, sender);
+        runtime.SimulateSleep(TDuration::Seconds(1));
+
+        // Keep a read active on a page fault. It must not prevent write draining.
+        TBlockEvents<NSharedCache::TEvRequest> pages(runtime);
+        auto read = GetBaseReadRequest(tableId, description, 1, NKikimrDataEvents::FORMAT_CELLVEC);
+        AddKeyQuery(*read, {1});
+        runtime.SendToPipe(shard, sender, read.release());
+        runtime.WaitFor("read page fault", [&] { return !pages.empty(); });
+        {
+            const auto [all, writes] = ReadImmediateWriteStatus(runtime, shard);
+            UNIT_ASSERT_VALUES_EQUAL(all, 1);
+            UNIT_ASSERT_VALUES_EQUAL(writes, false);
+        }
+
+        pages.Stop().Unblock();
+        const auto result = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvReadResult>(sender);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->GetRowsCount(), 1);
+        const auto [all, writes] = ReadImmediateWriteStatus(runtime, shard);
+        UNIT_ASSERT_VALUES_EQUAL(all, 0);
+        UNIT_ASSERT_VALUES_EQUAL(writes, false);
     }
 
     Y_UNIT_TEST(ExecSQLUpsertImmediate) {

@@ -18,6 +18,7 @@
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
 #include <ydb/core/blobstorage/base/bridge_events.h>
 #include "viewer_tabletinfo.h"
+#include "viewer_tabletcounters.h"
 #include "viewer_vdiskinfo.h"
 #include "viewer_pdiskinfo.h"
 #include "query_autocomplete_helper.h"
@@ -52,6 +53,7 @@
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/library/actors/core/interconnect.h>
 #include <util/string/builder.h>
+#include <optional>
 #include <regex>
 #include <unordered_set>
 
@@ -107,6 +109,43 @@ duration_t GetBasePerformance() {
 double BASE_PERF = GetBasePerformance().count();
 
 Y_UNIT_TEST_SUITE(Viewer) {
+    Y_UNIT_TEST(TabletCountersImmediateWrites) {
+        // Include both orders: generic protobuf aggregation keeps the last bool.
+        const std::optional<bool> states[] = {std::nullopt, false, true};
+        for (const auto first : states) {
+            for (const auto second : states) {
+                TMap<NViewer::TTabletId, THolder<TEvTablet::TEvGetCountersResponse>> responses;
+                for (const auto state : {first, second}) {
+                    auto response = MakeHolder<TEvTablet::TEvGetCountersResponse>();
+                    if (state.has_value()) {
+                        response->Record.SetHasImmediateWrites(*state);
+                    }
+                    auto* counter = response->Record.MutableTabletCounters()->MutableAppCounters()->AddSimpleCounters();
+                    counter->SetName("DataShard/ImmediateTxInFly");
+                    counter->SetValue(1);
+                    responses.emplace(responses.size() + 1, std::move(response));
+                }
+                const auto result = AggregateTabletCounters(responses);
+                const bool hasWrites = first.value_or(false) || second.value_or(false);
+                const bool known = hasWrites || (first.has_value() && second.has_value());
+                UNIT_ASSERT_VALUES_EQUAL(result->Record.HasHasImmediateWrites(), known);
+                UNIT_ASSERT_VALUES_EQUAL(result->Record.GetHasImmediateWrites(), hasWrites);
+                UNIT_ASSERT_VALUES_EQUAL(result->Record.GetTabletCounters().GetAppCounters().GetSimpleCounters(0).GetValue(), 2);
+
+                TStringStream stream;
+                TProtoToJson::ProtoToJson(stream, result->Record);
+                NJson::TJsonValue json;
+                UNIT_ASSERT(NJson::ReadJsonTree(stream.Str(), &json));
+                UNIT_ASSERT_VALUES_EQUAL(json.Has("HasImmediateWrites"), known);
+                if (known) {
+                    UNIT_ASSERT_VALUES_EQUAL(json["HasImmediateWrites"].GetBoolean(), hasWrites);
+                }
+            }
+        }
+        TMap<NViewer::TTabletId, THolder<TEvTablet::TEvGetCountersResponse>> empty;
+        UNIT_ASSERT(!AggregateTabletCounters(empty)->Record.HasHasImmediateWrites());
+    }
+
     // Parsing and merging allocate memory; their wall time cannot be calibrated
     // against the unrelated CPU-only BASE_PERF workload.
     Y_UNIT_TEST(TabletMerging) {

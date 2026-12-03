@@ -103,6 +103,7 @@ public:
 
     ui64 ImmediateInFly() const { return ImmediateOps.size(); }
     const THashMap<ui64, TOperation::TPtr> &GetImmediateOps() const { return ImmediateOps; }
+    bool HasImmediateWriteOps() const;
 
     TDependencyTracker &GetDepTracker() { return DepTracker; }
 

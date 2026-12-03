@@ -110,6 +110,16 @@ void TPipeline::UpdateConfig(NIceDb::TNiceDb& db, const NKikimrSchemeOp::TPipeli
     PersistConfig(db);
 }
 
+bool TPipeline::HasImmediateWriteOps() const
+{
+    for (const auto& [_, op] : ImmediateOps) {
+        if (!op->IsReadOnly()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool TPipeline::AddImmediateOp(TOperation::TPtr op)
 {
     auto p = ImmediateOps.emplace(op->GetTxId(), op);

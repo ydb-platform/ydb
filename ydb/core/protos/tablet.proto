@@ -215,10 +215,16 @@ message TEvFollowerRefresh {
 }
 
 message TEvGetCounters {
+    // Callers must opt in to the presence and aggregation semantics of this status.
+    optional bool IncludeImmediateWrites = 1 [default = false];
 }
 
 message TEvGetCountersResponse {
     optional NKikimrTabletBase.TTabletCounters TabletCounters = 1;
+    // On-demand DataShard status, not an exported metric. True if ImmediateOps
+    // contains an operation without ReadOnly. Does not cover queued writes,
+    // pending commits or CDC delivery. Absence means unknown or unsupported.
+    optional bool HasImmediateWrites = 2;
 }
 
 message TEvCutTabletHistory {

@@ -159,6 +159,14 @@ void TDataShard::Handle(TEvDataShard::TEvGetInfoRequest::TPtr& ev) {
     Send(ev->Sender, response);
 }
 
+void TDataShard::OnTabletCounters(const NKikimrTabletBase::TEvGetCounters& request,
+        NKikimrTabletBase::TEvGetCountersResponse& response) const {
+    // A recovering, inactive or follower tablet cannot confirm leader readiness.
+    if (request.GetIncludeImmediateWrites() && !IsFollower() && IsStateNewReadAllowed()) {
+        response.SetHasImmediateWrites(Pipeline.HasImmediateWriteOps());
+    }
+}
+
 void TDataShard::Handle(TEvDataShard::TEvListOperationsRequest::TPtr& ev) {
     auto* response = new TEvDataShard::TEvListOperationsResponse;
     response->Record.MutableStatus()->SetCode(Ydb::StatusIds::SUCCESS);

@@ -5166,6 +5166,7 @@ void TExecutor::GetTabletCounters(TEvTablet::TEvGetCounters::TPtr &ev) {
     if (AppCounters) {
         AppCounters->OutputProto(*response->Record.MutableTabletCounters()->MutableAppCounters());
     }
+    Owner->OnTabletCounters(ev->Get()->Record, response->Record);
     Send(ev->Sender, response.Release(), 0, ev->Cookie);
 }
 

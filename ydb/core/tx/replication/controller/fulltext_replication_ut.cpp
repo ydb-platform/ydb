@@ -30,6 +30,12 @@
 namespace NKikimr::NReplication::NController {
 namespace {
 
+enum class EIndexCreationTiming {
+    AfterBootstrap,
+    BeforeChangefeed,
+    AfterChangefeed,
+};
+
 struct TReplicationSettings {
     TString Kind;
     bool Global = false;
@@ -41,6 +47,7 @@ struct TReplicationSettings {
     bool DropDuringScan = false;
     bool PrefixAndCovering = false;
     bool Attach = false;
+    EIndexCreationTiming IndexCreationTiming = EIndexCreationTiming::AfterBootstrap;
     bool SplitMerge = false;
     bool DropDuringReadiness = false;
     bool PauseBeforeFinish = false;
@@ -50,13 +57,14 @@ struct TReplicationSettings {
 
 void RunReplication(const TReplicationSettings& settings) {
     const auto& [kind, global, initialIndex, jsonDocument, finish, stall, customKey,
-        dropDuringScan, prefixAndCovering, attach, splitMerge, dropDuringReadiness,
+        dropDuringScan, prefixAndCovering, attach, indexCreationTiming, splitMerge, dropDuringReadiness,
         pauseBeforeFinish, finishDuringInitialization, restartDuringCancellation] = settings;
+    const bool indexDuringBootstrap = indexCreationTiming != EIndexCreationTiming::AfterBootstrap;
     NTestHelpers::TFeatureFlags flags;
     flags.FeatureFlags.SetEnableChangeFeedDrivenIndexBuilds(true);
     flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
     flags.FeatureFlags.SetEnableCompactFulltextIndex(true);
-    NTestHelpers::TEnv env(flags, true, stall || finish || splitMerge || dropDuringReadiness || finishDuringInitialization
+    NTestHelpers::TEnv env(flags, true, stall || finish || indexDuringBootstrap || splitMerge || dropDuringReadiness || finishDuringInitialization
         ? NTestHelpers::ERuntimeMode::Simulated : NTestHelpers::ERuntimeMode::RealThreads);
     auto& runtime = env.GetRuntime();
     // These integration cases run several CDC workers alongside the full
@@ -314,10 +322,47 @@ void RunReplication(const TReplicationSettings& settings) {
     auto stoppedObserver = runtime.AddObserver<TEvents::TEvPoison>([&](TEvents::TEvPoison::TPtr& ev) {
         readinessStopped |= readinessActor && ev->Recipient == readinessActor;
     });
+    TAutoPtr<IEventHandle> heldDescribe;
+    auto discoveryObserver = runtime.AddObserver<TEvYdbProxy::TEvDescribeTableResponse>(
+        [&](TEvYdbProxy::TEvDescribeTableResponse::TPtr& ev) {
+            if (indexCreationTiming != EIndexCreationTiming::BeforeChangefeed || heldDescribe
+                || !ev->Get()->Result.IsSuccess()
+                || !ev->Get()->Result.GetTableDescription().GetIndexDescriptions().empty())
+            {
+                return;
+            }
+            const auto* actor = runtime.FindActor(ev->GetRecipientRewrite());
+            if (actor && actor->GetActivityType() == NKikimrServices::TActivity::REPLICATION_CONTROLLER_TARGET_DISCOVERER) {
+                heldDescribe.Reset(ev.Release());
+            }
+        });
+    auto destinationObserver = runtime.AddObserver<TEvYdbProxy::TEvDescribeTableRequest>(
+        [&](TEvYdbProxy::TEvDescribeTableRequest::TPtr& ev) {
+            if (indexCreationTiming != EIndexCreationTiming::AfterChangefeed || heldDescribe) {
+                return;
+            }
+            const auto* actor = runtime.FindActor(ev->Sender);
+            if (actor && actor->GetActivityType() == NKikimrServices::TActivity::REPLICATION_CONTROLLER_DST_CREATOR) {
+                heldDescribe.Reset(ev.Release());
+            }
+        });
     execute(TStringBuilder() << "CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/source` AS `/Root/replica`"
         << (stall ? ", `/Root/other` AS `/Root/other_replica`" : "") << " WITH ("
         << "CONNECTION_STRING='grpc://" << env.GetEndpoint() << "/?database=/Root', TOKEN='root@builtin'"
         << (global ? ", CONSISTENCY_LEVEL='GLOBAL', COMMIT_INTERVAL=Interval('PT1S')" : "") << ");");
+    if (indexDuringBootstrap) {
+        const auto deadline = TInstant::Now() + TDuration::Seconds(90);
+        while (!heldDescribe) {
+            UNIT_ASSERT_C(TInstant::Now() < deadline, "Replication did not describe the source");
+            pause();
+        }
+        const auto streams = env.GetDescription("/Root/source").GetPathDescription().GetTable().CdcStreamsSize();
+        UNIT_ASSERT_VALUES_EQUAL(streams, indexCreationTiming == EIndexCreationTiming::AfterChangefeed ? 1 : 0);
+        execute(TStringBuilder() << "ALTER TABLE `/Root/source` ADD " << index << ";");
+        discoveryObserver.Remove();
+        destinationObserver.Remove();
+        runtime.Send(heldDescribe.Release());
+    }
     if (attach) {
         const auto deadline = TInstant::Now() + TDuration::Seconds(90);
         TVector<TString> paths{"/Root/source"};
@@ -365,7 +410,7 @@ void RunReplication(const TReplicationSettings& settings) {
             pause();
         }
     }
-    if (!initialIndex) {
+    if (!initialIndex && !indexDuringBootstrap) {
         execute(TStringBuilder() << "ALTER TABLE `/Root/source` ADD " << index << ";");
     }
 
@@ -757,6 +802,15 @@ Y_UNIT_TEST_SUITE(FulltextReplication) {
         RunReplication({.Kind = "fulltext_plain", .InitialIndex = true});
         RunReplication({.Kind = "fulltext_relevance", .Global = true, .InitialIndex = true});
         RunReplication({.Kind = "json", .Global = true, .InitialIndex = true});
+    }
+
+    Y_UNIT_TEST(IndexAddedAfterDiscoveryBeforeStream) {
+        RunReplication({.Kind = "fulltext_relevance", .Global = true, .IndexCreationTiming = EIndexCreationTiming::BeforeChangefeed});
+        RunReplication({.Kind = "json", .IndexCreationTiming = EIndexCreationTiming::BeforeChangefeed});
+    }
+
+    Y_UNIT_TEST(IndexAddedAfterDiscoveryAfterStream) {
+        RunReplication({.Kind = "fulltext_plain", .IndexCreationTiming = EIndexCreationTiming::AfterChangefeed});
     }
 
     Y_UNIT_TEST(RecoveryAndCompletion) {

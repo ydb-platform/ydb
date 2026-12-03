@@ -8,6 +8,30 @@ class TController::TTxCreateDstResult: public TTxBase {
     TEvPrivate::TEvCreateDstResult::TPtr Ev;
     TReplication::TPtr Replication;
 
+    void AddBootstrapIndexTargets(NIceDb::TNiceDb& db) {
+        const auto& targets = Ev->Get()->BootstrapIndexTargets;
+        if (targets.empty()) {
+            return;
+        }
+
+        THashSet<TString> existingPaths;
+        for (const auto* target : Replication->GetTargets()) {
+            if (target->GetKind() == TReplication::ETargetKind::IndexTable) {
+                existingPaths.insert(target->GetDstPath());
+            }
+        }
+
+        const auto rid = Replication->GetId();
+        for (const auto& config : targets) {
+            if (!existingPaths.insert(config->GetDstPath()).second) {
+                continue;
+            }
+            Self->PersistNewTarget(db, *Replication,
+                TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry(TReplication::ETargetKind::IndexTable, config));
+        }
+        db.Table<Schema::Replications>().Key(rid).Update<Schema::Replications::NextTargetId>(Replication->GetNextTargetId());
+    }
+
 public:
     explicit TTxCreateDstResult(TController* self, TEvPrivate::TEvCreateDstResult::TPtr& ev)
         : TTxBase("TxCreateDstResult", self)
@@ -63,12 +87,13 @@ public:
             return true;
         }
 
+        NIceDb::TNiceDb db(txc.DB);
         if (Ev->Get()->IsSuccess()) {
+            AddBootstrapIndexTargets(db);
             target->SetIssue({});
             const bool wasAltering = dstState == TReplication::EDstState::Alter;
             target->SetDstPathId(Ev->Get()->DstPathId);
             if (target->GetKind() == TReplication::ETargetKind::Table) {
-                NIceDb::TNiceDb db(txc.DB);
                 if (auto* object = Self->FindSchemaObject(*Replication, *target);
                     object && SetNotReplicatedIndexes(*object, Ev->Get()->NotReplicatedIndexes))
                 {
@@ -119,7 +144,6 @@ public:
 
             if (auto* object = Self->FindSchemaObject(*Replication, *target)) {
                 // A failed join stays with its row; the next round tries again.
-                NIceDb::TNiceDb db(txc.DB);
                 if (const auto& own = Ev->Get()->DstPathId; own && !target->GetDstPathId()) {
                     // Ours by its mark (a create committed before a restart): dropped with the target, never left behind.
                     target->SetDstPathId(own);
@@ -155,7 +179,6 @@ public:
                 {"error", Ev->Get()->Error});
         }
 
-        NIceDb::TNiceDb db(txc.DB);
         db.Table<Schema::Replications>().Key(rid).Update(
             NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
             NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue())

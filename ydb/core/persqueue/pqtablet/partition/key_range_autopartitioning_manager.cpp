@@ -29,18 +29,6 @@ TPartitionKeyRange GetPartitionKeyRange(const NKikimrPQ::TPQTabletConfig& config
     return TPartitionKeyRange::Parse(partition->GetKeyRange());
 }
 
-TString PrintKey(TConstArrayRef<TCell> cells, TConstArrayRef<NScheme::TTypeInfo> types) {
-    TString result = "(";
-    for (size_t i = 0; i < cells.size(); ++i) {
-        if (i) {
-            result += ", ";
-        }
-        DbgPrintValue(result, cells[i], types[i]);
-    }
-    result += ")";
-    return result;
-}
-
 class TKeyRangeAutopartitioningManager : public IAutopartitioningManager, public TLogPrefix {
     static constexpr size_t Precision = 100;
     static constexpr size_t MaxSketchCount = 10;
@@ -146,13 +134,15 @@ private:
             LOG_D("TKeyRangeAutopartitioningManager::FindSplitBoundary no balanced split key among the sampled keys");
             return std::nullopt;
         }
+        const auto cells = splitKey->GetCells();
+        const TDbTupleRef splitKeyTuple(KeyTypes.data(), cells.data(), cells.size());
         if (!splitKey->IsStrictlyInside(Range)) {
             LOG_D("TKeyRangeAutopartitioningManager::FindSplitBoundary split key is not strictly inside the partition range",
-                {"splitKey", PrintKey(splitKey->GetCells(), KeyTypes)});
+                {"splitKey", DbgPrintTuple(splitKeyTuple, *AppData()->TypeRegistry)});
             return std::nullopt;
         }
         LOG_D("TKeyRangeAutopartitioningManager::FindSplitBoundary split at the balanced key",
-            {"splitKey", PrintKey(splitKey->GetCells(), KeyTypes)});
+            {"splitKey", DbgPrintTuple(splitKeyTuple, *AppData()->TypeRegistry)});
         return splitKey->GetBuffer();
     }
 

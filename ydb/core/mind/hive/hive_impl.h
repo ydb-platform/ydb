@@ -116,6 +116,12 @@ inline IOutputStream& operator <<(IOutputStream& out, NKikimr::NHive::TSequencer
 namespace NKikimr {
 namespace NHive {
 
+struct TFindBestNodeOptions {
+    TNodeId SuggestedNodeId = 0;
+    const TNodeFilter* TargetNodeFilter = nullptr;
+    ENodeOverloadPolicy OverloadPolicy = ENodeOverloadPolicy::RespectMoveThreshold;
+};
+
 TResourceRawValues ResourceRawValuesFromMetrics(const NKikimrTabletBase::TMetrics& metrics);
 NKikimrTabletBase::TMetrics MetricsFromResourceRawValues(const TResourceRawValues& values);
 TResourceRawValues ResourceRawValuesFromMetrics(const NKikimrHive::TTabletMetrics& tabletMetrics);
@@ -813,8 +819,8 @@ protected:
     struct TNotEnoughResources {};
     using TBestNodeResult = std::variant<TNodeInfo*, TNoNodeFound, TTooManyTabletsStarting, TNotEnoughResources>;
 
-    // When targetNodeFilter is set, only the nodes matching it are considered
-    TBestNodeResult FindBestNode(const TTabletInfo& tablet, TNodeId suggestedNodeId = 0, const TNodeFilter* targetNodeFilter = nullptr);
+    // TargetNodeFilter restricts the scan after preferred and suggested nodes are checked.
+    TBestNodeResult FindBestNode(const TTabletInfo& tablet, const TFindBestNodeOptions& options = {});
 
     struct TSelectedNode {
         double Usage;

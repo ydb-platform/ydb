@@ -275,7 +275,7 @@ protected:
 
 ////////////////////////////////////////////////////////////////////////////////
 
-//! Creates either TYsonWriter or TBufferedBinaryYsonWriter, depending on #format.
+//! Creates either TBufferedYsonWriter or TBufferedBinaryYsonWriter, depending on #format.
 std::unique_ptr<IFlushableYsonConsumer> CreateYsonWriter(
     IZeroCopyOutput* output,
     EYsonFormat format,

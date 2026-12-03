@@ -2,6 +2,7 @@
 #include "kqp_rbo_compatibility.h"
 
 #include <ydb/core/kqp/common/kqp_yql.h>
+#include <ydb/core/kqp/opt/kqp_opt_impl.h>
 #include <ydb/core/kqp/opt/peephole/kqp_opt_peephole.h>
 #include <ydb/core/kqp/opt/rbo/kqp_operator.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_context.h>
@@ -35,6 +36,22 @@ std::string TraceRootId(const std::string& title) {
         id += (std::isalnum(static_cast<unsigned char>(ch)) ? ch : '-');
     }
     return id;
+}
+
+// A stage is pure when it neither reads nor writes tables, directly or through its inputs.
+bool AreAllStagesKqpPure(const TVector<TExprNode::TPtr>& stages) {
+    bool pure = true;
+    for (const auto& stage : stages) {
+        VisitExpr(stage, [&pure](const TExprNode::TPtr& node) {
+            if (pure) {
+                if (const auto phyStage = TMaybeNode<TDqPhyStage>(node)) {
+                    pure = NOpt::IsKqpPureLambda(phyStage.Cast().Program()) && NOpt::IsKqpPureInputs(phyStage.Cast().Inputs());
+                }
+            }
+            return pure;
+        });
+    }
+    return pure;
 }
 
 std::string ToStdString(TStringBuf value) {
@@ -560,7 +577,7 @@ TExprNode::TPtr TPhysicalQueryBuilder::BuildPhysicalQuery(TVector<TVector<TExprN
         }
         if (!materializeResults.empty()) {
             TKqpPhyTxSettings settings;
-            settings.Type = EPhysicalTxType::Compute;
+            settings.Type = GetPhysicalTxType(materializeStages, /* isPrecompute */ true, /* withEffects */ false);
             transactions.push_back(Build<TKqpPhysicalTx>(ctx, pos)
                 .Stages().Add(materializeStages).Build()
                 .Results().Add(materializeResults).Build()
@@ -570,7 +587,8 @@ TExprNode::TPtr TPhysicalQueryBuilder::BuildPhysicalQuery(TVector<TVector<TExprN
 
         TVector<TExprNode::TPtr> stages;
         TVector<TExprNode::TPtr> results;
-        const auto settings = GetPhysicalTxSettings(begin);
+        TKqpPhyTxSettings settings;
+        settings.WithEffects = Roots[begin]->PlanProps.WithEffects;
         for (size_t i = begin; i < end; ++i) {
             Y_ENSURE(Roots[i]->PlanProps.WithEffects == settings.WithEffects);
             stages.insert(stages.end(), physicalStages[i].begin(), physicalStages[i].end());
@@ -595,6 +613,7 @@ TExprNode::TPtr TPhysicalQueryBuilder::BuildPhysicalQuery(TVector<TVector<TExprN
                     .ResultIndex().Build(ToString(results.size())).Done().Ptr());
             results.push_back(result);
         }
+        settings.Type = GetPhysicalTxType(stages, /* isPrecompute */ false, settings.WithEffects);
         transactions.push_back(Build<TKqpPhysicalTx>(ctx, pos)
             .Stages().Add(stages).Build()
             .Results().Add(results).Build()
@@ -636,30 +655,21 @@ TKqpPhyQuerySettings TPhysicalQueryBuilder::GetPhysicalQuerySettings() const {
     return querySettings;
 }
 
-TKqpPhyTxSettings TPhysicalQueryBuilder::GetPhysicalTxSettings(size_t rootIdx) const {
-    auto& kqpCtx = RBOCtx.KqpCtx;
-    TKqpPhyTxSettings txSettings;
-    const bool withEffects = Roots[rootIdx]->PlanProps.WithEffects;
-    txSettings.WithEffects = withEffects;
+// Same rules as TKqpBuildTxTransformer::GetPhyTxType: only a transaction that touches no tables may be Compute.
+// Executers rely on it, e.g. a data query reading a column table must be rejected with PRECONDITION_FAILED.
+EPhysicalTxType TPhysicalQueryBuilder::GetPhysicalTxType(const TVector<TExprNode::TPtr>& stages, bool isPrecompute, bool withEffects) const {
+    const auto queryType = RBOCtx.KqpCtx.QueryCtx->Type;
+    YQL_ENSURE(queryType == EKikimrQueryType::Dml || queryType == EKikimrQueryType::Query || queryType == EKikimrQueryType::Scan,
+        "Unsupported tx type for NEW RBO " << queryType);
 
-    switch (kqpCtx.QueryCtx->Type) {
-        case EKikimrQueryType::Dml: {
-            txSettings.Type = withEffects ? EPhysicalTxType::Data : EPhysicalTxType::Compute;
-            break;
-        }
-        case EKikimrQueryType::Query: {
-            txSettings.Type = EPhysicalTxType::Generic;
-            break;
-        }
-        case EKikimrQueryType::Scan: {
-            txSettings.Type = EPhysicalTxType::Scan;
-            break;
-        }
-        default: {
-            YQL_ENSURE(false, "Unsupported tx type for NEW RBO " << kqpCtx.QueryCtx->Type);
-        }
+    const bool allStagesArePure = !withEffects && AreAllStagesKqpPure(stages);
+    if (queryType == EKikimrQueryType::Dml) {
+        return allStagesArePure ? EPhysicalTxType::Compute : EPhysicalTxType::Data;
     }
-    return txSettings;
+    if (isPrecompute && allStagesArePure) {
+        return EPhysicalTxType::Compute;
+    }
+    return queryType == EKikimrQueryType::Query ? EPhysicalTxType::Generic : EPhysicalTxType::Scan;
 }
 
 TExprNode::TPtr TPhysicalQueryBuilder::BuildDqPhyStage(const TVector<TExprNode::TPtr>& inputs, const TVector<TExprNode::TPtr>& args,

@@ -4032,11 +4032,11 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
                 Cout << result << Endl;
                 CompareYson(result, R"([[15;0];[15;1]])");
             } else {
-                UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::GENERIC_ERROR, result.GetIssues().ToString());
+                UNIT_ASSERT_VALUES_EQUAL_C(it.GetStatus(), EStatus::PRECONDITION_FAILED, it.GetIssues().ToString());
                 UNIT_ASSERT_C(
-                    result.GetIssues().ToString().contains(
+                    it.GetIssues().ToString().contains(
                         "Data manipulation queries with column-oriented tables are supported only by API QueryService."),
-                    result.GetIssues().ToString());
+                    it.GetIssues().ToString());
             }
         }
     }

@@ -1,7 +1,5 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/metrics/metric_buffer.h>
 
-#include "shared_observable_gauge_registry.h"
-
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -680,8 +678,7 @@ private:
 };
 
 class TBufferedMetricRegistry : public IMetricRegistry,
-                                public NMetrics::IObservableGaugeRegistry,
-                                public NMetrics::ISharedObservableGaugeRegistryProvider {
+                                public NMetrics::IObservableGaugeRegistry {
 public:
     TBufferedMetricRegistry(std::shared_ptr<TMetricBufferCore> core)
         : Core_(std::move(core)) {}
@@ -706,10 +703,6 @@ public:
             return registry->ObservableGauge(name, std::move(callback), labels, description, unit);
         }
         return {};
-    }
-
-    std::shared_ptr<IMetricRegistry> GetSharedObservableGaugeRegistry() noexcept override {
-        return NMetrics::ResolveSharedObservableGaugeRegistry(Core_->Underlying());
     }
 
     std::shared_ptr<ICounter> Counter(const std::string& name,

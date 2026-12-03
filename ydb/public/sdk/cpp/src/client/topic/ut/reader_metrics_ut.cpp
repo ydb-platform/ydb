@@ -359,6 +359,30 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         UNIT_ASSERT(registry->Observe(CommitOffsetLagMaxName, labels) == 0.0);
     }
 
+    Y_UNIT_TEST(TerminalFlushDuringGaugeRegistrationRetiresBothHandles) {
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        const auto settings = TReadSessionSettings().ReaderName("reader").WithoutConsumer();
+        auto reader = TReaderMetrics::Create(registry, "endpoint", "/Root", settings);
+        UNIT_ASSERT(reader);
+        const NMetrics::TLabels labels{
+            {"endpoint", "endpoint"}, {"database", "/Root"}, {"reader.name", "reader"}, {"topic", "orders"},
+        };
+        bool closedDuringRegistration = false;
+        registry->OnGauge = [&](const std::string& name) {
+            if (name == PartitionSessionCountName) {
+                closedDuringRegistration = true;
+                reader->MarkPartitionAssignmentsTerminal();
+                reader->Flush(true);
+            }
+        };
+
+        reader->GetTopic("orders")->StartPartitionAssignment(1, 0);
+        reader->Flush(true);
+        UNIT_ASSERT(closedDuringRegistration);
+        UNIT_ASSERT(!registry->HasGauge(PartitionSessionCountName, labels));
+        UNIT_ASSERT(!registry->HasGauge(CommitOffsetLagMaxName, labels));
+    }
+
     Y_UNIT_TEST(NoPartitionGaugesWithoutRegistryOrReaderName) {
         auto registry = std::make_shared<TRecordingMetricRegistry>();
         UNIT_ASSERT(!TReaderMetrics::Create({}, "endpoint", "/Root", TReadSessionSettings().ReaderName("reader")));

@@ -1,7 +1,6 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/open_telemetry/metrics.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/resources/ydb_resources.h>
 #include <ydb/public/sdk/cpp/src/client/impl/observability/constants.h>
-#include <ydb/public/sdk/cpp/src/client/impl/observability/shared_observable_gauge_registry.h>
 
 #include <opentelemetry/common/key_value_iterable_view.h>
 #include <opentelemetry/context/runtime_context.h>
@@ -157,42 +156,12 @@ private:
 };
 
 class TOtelMetricRegistry : public IMetricRegistry,
-                            public IObservableGaugeRegistry,
-                            public ISharedObservableGaugeRegistryProvider {
+                            public IObservableGaugeRegistry {
 public:
     TOtelMetricRegistry(nostd::shared_ptr<metrics::MeterProvider> meterProvider)
         : MeterProvider_(std::move(meterProvider))
         , Meter_(MeterProvider_->GetMeter(std::string(NObservability::Meter::kSdkName), GetSdkSemver()))
     {}
-
-    std::shared_ptr<IMetricRegistry> GetSharedObservableGaugeRegistry() noexcept override {
-        try {
-            static std::mutex cacheLock;
-            static std::unordered_map<const metrics::MeterProvider*, std::weak_ptr<IMetricRegistry>> registries;
-            const auto* provider = MeterProvider_.get();
-            {
-                std::lock_guard lock(cacheLock);
-                if (const auto it = registries.find(provider); it != registries.end()) {
-                    if (auto existing = it->second.lock()) {
-                        return existing;
-                    }
-                }
-            }
-
-            // GetMeter may call provider code. Keep it outside the cache lock.
-            auto registry = std::make_shared<TOtelMetricRegistry>(MeterProvider_);
-            std::lock_guard lock(cacheLock);
-            std::erase_if(registries, [](const auto& entry) { return entry.second.expired(); });
-            auto& cached = registries[provider];
-            if (auto existing = cached.lock()) {
-                return existing;
-            }
-            cached = registry;
-            return registry;
-        } catch (...) {
-            return {};
-        }
-    }
 
     std::shared_ptr<ICounter> Counter(const std::string& name
         , const TLabels& labels

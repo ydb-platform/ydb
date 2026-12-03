@@ -11,7 +11,6 @@
 #include <library/cpp/threading/future/future.h>
 
 #include <mutex>
-#include <optional>
 
 namespace NYdb::inline Dev {
 
@@ -25,7 +24,7 @@ struct TListEndpointsResult {
 };
 
 using TAsyncListEndpointsResult = NThreading::TFuture<TListEndpointsResult>;
-using TListEndpointsResultProvider = std::function<TAsyncListEndpointsResult(std::string snapshotHash)>;
+using TListEndpointsResultProvider = std::function<TAsyncListEndpointsResult()>;
 
 struct TEndpointUpdateResult {
     std::vector<std::string> Removed;
@@ -39,9 +38,9 @@ public:
     ~TEndpointPool();
     enum class EUpdate { FullRefresh, UserRequest, RenewLongPoll };
     std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> UpdateAsync(
-        EUpdate reason = EUpdate::FullRefresh, std::function<void(const TEndpointUpdateResult&)> onUpdate = {},
-        std::uint64_t renewalId = 0);
-    using TLongPollCallback = std::function<void(TDeadline::TimePoint, std::uint64_t)>;
+        EUpdate reason = EUpdate::FullRefresh, std::function<void(const TEndpointUpdateResult&)> onUpdate = {});
+    std::string GetInFlightSnapshotHash();
+    using TLongPollCallback = std::function<void(TDeadline::TimePoint)>;
     void SetLongPollCallback(TLongPollCallback callback);
     void SetLongPollContext(const NYdbGrpc::IQueueClientContextPtr& context);
     void CancelLongPoll();
@@ -68,20 +67,14 @@ private:
     std::function<void()> PrepareRenewal(TDeadline::TimePoint at);
 
 private:
-    struct TRenewal {
-        TDeadline::TimePoint At;
-        std::uint64_t Id;
-    };
-
     TListEndpointsResultProvider Provider_;
     std::mutex Mutex_;
     std::string SnapshotHash_;
     TLongPollCallback LongPollCallback_;
-    std::optional<TRenewal> PendingRenewal_;
-    std::uint64_t LastRenewalId_ = 0;
+    bool RenewalPending_ = false;
     TDeadline::TimePoint NextPollAt_ = TDeadline::TimePoint::min();
     TDeadline::TimePoint NextProbeAt_ = TDeadline::TimePoint::min();
-    TDeadline::Duration LongPollBackoff_{};
+    bool LongPollFailed_ = false;
     bool LongPollInFlight_ = false;
     bool FullRefreshRequested_ = false;
     std::weak_ptr<NYdbGrpc::IQueueClientContext> LongPollContext_;

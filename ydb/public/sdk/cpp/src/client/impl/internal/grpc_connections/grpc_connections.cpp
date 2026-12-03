@@ -552,9 +552,10 @@ void TGRpcConnectionsImpl::SetGrpcCompressionAlgorithm(NYdbGrpc::TGRpcClientConf
     }
 }
 
-TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr dbState, std::string hash) {
+TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr dbState) {
     Ydb::Discovery::ListEndpointsRequest request;
     request.set_database(TStringType{dbState->Database});
+    const auto hash = dbState->EndpointPool.GetInFlightSnapshotHash();
     request.set_snapshot_hash(hash.data(), hash.size());
     IQueueClientContextPtr poll;
     if (!hash.empty()) {
@@ -590,7 +591,7 @@ TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr d
     std::weak_ptr<TDbDriverState> weakState = dbState;
 
     auto driverScope = DriverScope_;
-    return promise.GetFuture().Apply([this, weakState, driverScope = std::move(driverScope), hash = std::move(hash), poll = std::move(poll)](NThreading::TFuture<TListEndpointsResult> future) mutable {
+    return promise.GetFuture().Apply([this, weakState, driverScope = std::move(driverScope), hash, poll = std::move(poll)](NThreading::TFuture<TListEndpointsResult> future) mutable {
         const bool cancelled = poll && poll->IsCancelled();
         poll.reset();
         auto strong = weakState.lock();

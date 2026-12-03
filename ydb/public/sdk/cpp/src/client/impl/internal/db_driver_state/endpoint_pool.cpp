@@ -5,7 +5,6 @@ namespace NYdb::inline Dev {
 
 namespace {
 constexpr auto LONG_POLL_MIN_INTERVAL = std::chrono::milliseconds(250);
-constexpr auto LONG_POLL_MAX_BACKOFF = std::chrono::minutes(8);
 }
 
 TEndpointPool::TEndpointPool(TListEndpointsResultProvider&& provider, const IInternalClient* client)
@@ -32,11 +31,14 @@ TEndpointPool::~TEndpointPool() {
 }
 
 std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::UpdateAsync(
-    EUpdate reason, std::function<void(const TEndpointUpdateResult&)> onUpdate, std::uint64_t renewalId) {
+    EUpdate reason, std::function<void(const TEndpointUpdateResult&)> onUpdate) {
     NThreading::TFuture<TEndpointUpdateResult> future;
-    std::string hash;
     {
         std::unique_lock guard(Mutex_);
+        const bool renewal = reason == EUpdate::RenewLongPoll;
+        if (renewal) {
+            RenewalPending_ = false;
+        }
         if (DiscoveryPromise_.Initialized()) {
             if (LongPollInFlight_) {
                 if (reason == EUpdate::FullRefresh) {
@@ -52,25 +54,20 @@ std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::Updat
             return {DiscoveryPromise_.GetFuture(), false};
         }
         const auto now = TDeadline::Clock::now();
-        if (reason == EUpdate::RenewLongPoll) {
-            if (!PendingRenewal_ || PendingRenewal_->Id != renewalId) {
-                return {};
-            }
-            if (now < PendingRenewal_->At) {
-                auto reschedule = PrepareRenewal(PendingRenewal_->At);
-                guard.unlock();
-                reschedule();
-                return {};
-            }
-            if (!FullRefreshRequested_ && !NeedsFullRefresh()) {
-                hash = SnapshotHash_;
-            }
-        } else if (reason == EUpdate::UserRequest && !SnapshotHash_.empty() && !FullRefreshRequested_ && !NeedsFullRefresh()) {
+        const bool needsFullRefresh = FullRefreshRequested_ || NeedsFullRefresh();
+        const bool longPoll = renewal && !needsFullRefresh && !SnapshotHash_.empty() && now >= NextProbeAt_;
+        if (longPoll && now < NextPollAt_) {
+            auto reschedule = PrepareRenewal(NextPollAt_);
+            guard.unlock();
+            reschedule();
             return {};
         }
-        PendingRenewal_.reset();
+        if ((renewal && !longPoll && !needsFullRefresh) ||
+            (reason == EUpdate::UserRequest && !SnapshotHash_.empty() && !needsFullRefresh)) {
+            return {};
+        }
         FullRefreshRequested_ = false;
-        LongPollInFlight_ = !hash.empty();
+        LongPollInFlight_ = longPoll;
         if (LongPollInFlight_) {
             NextPollAt_ = now + LONG_POLL_MIN_INTERVAL;
         }
@@ -167,20 +164,17 @@ std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::Updat
                 SnapshotHash_ = result.Result.snapshot_hash();
             }
             const auto now = TDeadline::Clock::now();
-            const bool cancelled = result.Unchanged && result.DiscoveryStatus.Status == EStatus::CLIENT_CANCELLED;
-            if (LongPollInFlight_ && !cancelled) {
-                if (result.DiscoveryStatus.Ok() || result.Unchanged) {
-                    LongPollBackoff_ = TDeadline::Duration::zero();
-                    NextProbeAt_ = TDeadline::TimePoint::min();
-                } else if (LongPollBackoff_ == TDeadline::Duration::zero()) {
-                    // Recover promptly once. A successful full refresh does not reset poll backoff.
-                    LongPollBackoff_ = TDeadline::SafeDurationCast(ENDPOINT_UPDATE_PERIOD);
+            if (LongPollInFlight_) {
+                if (result.Unchanged || result.DiscoveryStatus.Ok()) {
+                    if (result.DiscoveryStatus.Status != EStatus::CLIENT_CANCELLED) {
+                        LongPollFailed_ = false;
+                    }
+                } else if (LongPollFailed_) {
+                    NextProbeAt_ = now + TDeadline::SafeDurationCast(ENDPOINT_UPDATE_PERIOD);
+                } else {
+                    LongPollFailed_ = true;
                     FullRefreshRequested_ = true;
                     LastUpdateTime_ = 0;
-                } else {
-                    NextProbeAt_ = now + LongPollBackoff_;
-                    LongPollBackoff_ = std::min(LongPollBackoff_ * 2,
-                        TDeadline::SafeDurationCast(LONG_POLL_MAX_BACKOFF));
                 }
             }
             LongPollInFlight_ = false;
@@ -199,8 +193,13 @@ std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::Updat
         }
     };
 
-    Provider_(std::move(hash)).Subscribe(handler);
+    Provider_().Subscribe(handler);
     return {future, true};
+}
+
+std::string TEndpointPool::GetInFlightSnapshotHash() {
+    std::lock_guard guard(Mutex_);
+    return LongPollInFlight_ ? SnapshotHash_ : std::string();
 }
 
 bool TEndpointPool::NeedsFullRefresh() {
@@ -210,12 +209,12 @@ bool TEndpointPool::NeedsFullRefresh() {
 }
 
 std::function<void()> TEndpointPool::PrepareRenewal(TDeadline::TimePoint at) {
-    if (!LongPollCallback_) {
+    // Keep ownership with the queued timer until it fires, even across a full refresh.
+    if (RenewalPending_ || !LongPollCallback_) {
         return {};
     }
-    const auto id = ++LastRenewalId_;
-    PendingRenewal_ = TRenewal{at, id};
-    return [callback = LongPollCallback_, at, id] { callback(at, id); };
+    RenewalPending_ = true;
+    return [callback = LongPollCallback_, at] { callback(at); };
 }
 
 void TEndpointPool::SetLongPollCallback(TLongPollCallback callback) {

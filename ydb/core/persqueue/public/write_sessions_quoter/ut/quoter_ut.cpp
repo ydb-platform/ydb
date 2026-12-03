@@ -32,6 +32,7 @@ protected:
     void ExpectReplies(const TActorId& actor, size_t count, ui32 eventType = TEvQuoter::TEvQuotaAcquired::EventType);
     void ExpectDeclined(const TActorId& actor);
     void AdvanceTime(TDuration duration = TDuration::Seconds(1));
+    size_t CountWakeups(TDuration duration = TDuration::Seconds(1));
     void CheckIndependentBucket(const TBucketKey& other);
 
     TTestActorRuntime Runtime;
@@ -105,6 +106,17 @@ void TWriteSessionsQuoterTest::AdvanceTime(TDuration duration) {
     Runtime.SimulateSleep(duration);
 }
 
+size_t TWriteSessionsQuoterTest::CountWakeups(TDuration duration) {
+    size_t count = 0;
+    auto observer = Runtime.AddObserver<TEvents::TEvWakeup>([&](TEvents::TEvWakeup::TPtr& ev) {
+        if (ev->GetRecipientRewrite() == Quoter) {
+            ++count;
+        }
+    });
+    AdvanceTime(duration);
+    return count;
+}
+
 void TWriteSessionsQuoterTest::CheckIndependentBucket(const TBucketKey& other) {
     Notify();
     ExpectReplies(Acquire(), 1);
@@ -122,6 +134,92 @@ Y_UNIT_TEST_SUITE(TWriteSessionsQuoterTests) {
 Y_UNIT_TEST_F(RegistersBucketViaLocalServiceWithoutReply, TWriteSessionsQuoterTest) {
     Notify();
     ExpectReplies(Acquire(), 1);
+}
+
+Y_UNIT_TEST_F(IdleBucketsDoNotWakeUpWithQuotingEnabledOrDisabled, TWriteSessionsQuoterTest) {
+    UNIT_ASSERT_VALUES_EQUAL(CountWakeups(), 0);
+    for (bool enabled : {false, true}) {
+        Runtime.GetAppData().FeatureFlags.SetEnableTopicWriteSessionsInitQuoting(enabled);
+        for (ui32 partition = 0; partition < 10; ++partition) {
+            Notify({.Partition = partition});
+        }
+        UNIT_ASSERT_VALUES_EQUAL(CountWakeups(), 0);
+    }
+}
+
+Y_UNIT_TEST_F(AcquireRefillsQuotaAfterIdleWithoutWakeups, TWriteSessionsQuoterTest) {
+    Runtime.GetAppData().PQConfig.SetWriteSessionsInitRps(2);
+    Notify();
+    ExpectReplies(Acquire(), 1);
+    ExpectReplies(Acquire(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(CountWakeups(TDuration::MilliSeconds(500)), 0);
+    ExpectReplies(Acquire(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(CountWakeups(TDuration::Seconds(10)), 0);
+    ExpectReplies(Acquire(), 1);
+    ExpectReplies(Acquire(), 1);
+    ExpectReplies(Acquire(), 0);
+}
+
+Y_UNIT_TEST_F(WakeupsStopAfterDrainingAndRestartForNewWaiters, TWriteSessionsQuoterTest) {
+    Notify();
+    ExpectReplies(Acquire(), 1);
+    const auto first = Acquire();
+    UNIT_ASSERT(CountWakeups() > 0);
+    ExpectReplies(first, 1);
+    UNIT_ASSERT_VALUES_EQUAL(CountWakeups(), 0);
+
+    ExpectReplies(Acquire(), 1);
+    const auto second = Acquire();
+    UNIT_ASSERT(CountWakeups() > 0);
+    ExpectReplies(second, 1);
+    UNIT_ASSERT_VALUES_EQUAL(CountWakeups(), 0);
+}
+
+Y_UNIT_TEST_F(WakeupsStopAfterCancelOrRemove, TWriteSessionsQuoterTest) {
+    for (bool remove : {false, true}) {
+        Notify();
+        ExpectReplies(Acquire(), 1);
+        const auto pending = Acquire();
+        if (remove) {
+            Remove();
+            ExpectDeclined(pending);
+        } else {
+            Cancel(pending);
+        }
+        // The outstanding wakeup may fire once, but must not schedule another.
+        UNIT_ASSERT_VALUES_EQUAL(CountWakeups(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(CountWakeups(), 0);
+        ExpectReplies(pending, 0);
+    }
+}
+
+Y_UNIT_TEST_F(RequeueBeforeOutstandingWakeupDoesNotDuplicateTimer, TWriteSessionsQuoterTest) {
+    Notify();
+    ExpectReplies(Acquire(), 1);
+    const auto cancelled = Acquire();
+    Cancel(cancelled);
+    const auto pending = Acquire();
+    UNIT_ASSERT_VALUES_EQUAL(CountWakeups(TDuration::MilliSeconds(100)), 1);
+    ExpectReplies(pending, 0);
+    AdvanceTime();
+    ExpectReplies(pending, 1);
+    ExpectReplies(cancelled, 0);
+    UNIT_ASSERT_VALUES_EQUAL(CountWakeups(), 0);
+}
+
+Y_UNIT_TEST_F(AcquireRefillsPendingBeforeServingNewRequest, TWriteSessionsQuoterTest) {
+    Runtime.GetAppData().PQConfig.SetWriteSessionsInitRps(20);
+    Notify();
+    for (size_t i = 0; i < 20; ++i) {
+        ExpectReplies(Acquire(), 1);
+    }
+    const auto pending = Acquire();
+    Runtime.AdvanceCurrentTime(TDuration::MilliSeconds(50));
+    const auto next = Acquire();
+    ExpectReplies(pending, 1);
+    ExpectReplies(next, 0);
+    AdvanceTime();
+    ExpectReplies(next, 1);
 }
 
 Y_UNIT_TEST_F(LimitsInitialBurst, TWriteSessionsQuoterTest) {

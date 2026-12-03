@@ -7,9 +7,54 @@
 
 #include <util/generic/guid.h>
 
+#include <initializer_list>
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
+
 namespace NYdb::inline Dev::NTopic {
 
 static const std::string DRIVER_IS_STOPPING_DESCRIPTION = "Driver is stopping";
+
+namespace {
+
+struct TActiveReaderNames {
+    std::mutex Lock;
+    std::unordered_map<const NMetrics::IMetricRegistry*, std::unordered_set<std::string_view>> Names;
+};
+
+TActiveReaderNames& ActiveReaderNames() {
+    // Sessions owned by static objects can release leases during process shutdown.
+    static auto* const names = new TActiveReaderNames;
+    return *names;
+}
+
+} // namespace
+
+bool TReadSession::TReaderNameLease::TryAcquire(const NMetrics::IMetricRegistry* registry, std::string_view name) {
+    auto& active = ActiveReaderNames();
+    std::lock_guard guard(active.Lock);
+    auto [it, inserted] = active.Names.try_emplace(registry, std::initializer_list<std::string_view>{name});
+    if (!inserted && !it->second.insert(name).second) {
+        return false;
+    }
+
+    Registry = registry;
+    Name = name;
+    return true;
+}
+
+TReadSession::TReaderNameLease::~TReaderNameLease() {
+    if (Registry) {
+        auto& active = ActiveReaderNames();
+        std::lock_guard guard(active.Lock);
+        auto it = active.Names.find(Registry);
+        it->second.erase(Name);
+        if (it->second.empty()) {
+            active.Names.erase(it);
+        }
+    }
+}
 
 void SetReadInTransaction(TReadSessionEvent::TEvent& event)
 {
@@ -28,8 +73,6 @@ TReadSession::TReadSession(const TReadSessionSettings& settings,
     , Client(std::move(client))
     , Connections(std::move(connections))
     , DbDriverState(std::move(dbDriverState))
-    , ReaderMetrics(TReaderMetrics::Create(
-        Connections->GetExternalMetricRegistry(), DbDriverState->DiscoveryEndpoint, DbDriverState->Database, Settings))
 {
     if (!Settings.RetryPolicy_) {
         Settings.RetryPolicy_ = IRetryPolicy::GetDefaultPolicy();
@@ -71,6 +114,9 @@ void TReadSession::Start() {
     if (!ValidateSettings()) {
         return;
     }
+
+    ReaderMetrics = TReaderMetrics::Create(
+        Connections->GetExternalMetricRegistry(), DbDriverState->DiscoveryEndpoint, DbDriverState->Database, Settings);
 
     LOG_LAZY(Log, TLOG_INFO, GetLogPrefix() << "Starting read session");
 
@@ -135,6 +181,15 @@ bool TReadSession::ValidateSettings() {
 
     if (Settings.MaxMemoryUsageBytes_ < 1_MB) {
         issues.AddIssue("Too small max memory usage. Valid values start from 1 megabyte.");
+    }
+
+    if (!issues && !Settings.ReaderName_.empty()) {
+        if (auto registry = Connections->GetExternalMetricRegistry();
+            registry && !ReaderNameLease.TryAcquire(registry.get(), Settings.ReaderName_))
+        {
+            issues.AddIssue(std::string("Reader name '") + Settings.ReaderName_
+                + "' is already in use for this metric registry.");
+        }
     }
 
     if (issues) {

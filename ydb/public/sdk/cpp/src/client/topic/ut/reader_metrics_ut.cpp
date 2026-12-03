@@ -93,10 +93,15 @@ private:
     std::function<void()> OnRecord;
 };
 
-TReadSessionSettings MakeReadSettings(TTopicSdkTestSetup& setup, const std::string& readerName) {
+TReadSessionSettings MakeReadSettings(TTopicSdkTestSetup& setup, const std::string& readerName,
+                                      std::optional<ui64> partitionId = std::nullopt) {
+    TTopicReadSettings topic(setup.GetTopicPath());
+    if (partitionId) {
+        topic.AppendPartitionIds(*partitionId);
+    }
     return TReadSessionSettings()
         .ConsumerName(setup.GetConsumerName())
-        .AppendTopics(setup.GetTopicPath())
+        .AppendTopics(std::move(topic))
         .ReaderName(readerName);
 }
 
@@ -105,6 +110,20 @@ TReadSessionEvent::TEvent NextEvent(IReadSession& reader, TInstant deadline) {
     auto event = reader.GetEvent(false);
     UNIT_ASSERT(event);
     return std::move(*event);
+}
+
+void ExpectPartitionStart(IReadSession& reader) {
+    const auto event = NextEvent(reader, TInstant::Now() + Timeout);
+    UNIT_ASSERT_C(std::holds_alternative<TReadSessionEvent::TStartPartitionSessionEvent>(event), DebugString(event));
+}
+
+void ExpectDuplicateName(IReadSession& reader) {
+    const auto event = NextEvent(reader, TInstant::Now() + Timeout);
+    const auto* closed = std::get_if<TSessionClosedEvent>(&event);
+    UNIT_ASSERT_C(closed, DebugString(event));
+    const auto issues = closed->GetIssues().ToString();
+    UNIT_ASSERT_EQUAL_C(closed->GetStatus(), EStatus::BAD_REQUEST, issues);
+    UNIT_ASSERT_STRING_CONTAINS(issues, std::string(ReaderName));
 }
 
 std::string ConfirmStart(IReadSession& reader, TInstant deadline) {
@@ -417,6 +436,62 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         UNIT_ASSERT_VALUES_EQUAL(samples.size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(samples[0], 0.125);
         UNIT_ASSERT_VALUES_EQUAL(samples[1], 0.5);
+    }
+
+    Y_UNIT_TEST(DuplicateNameOnSharedRegistryIsRejectedAcrossDrivers) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME, TTopicSdkTestSetup::MakeServerSettings(), false);
+        setup.CreateTopic(TEST_TOPIC, TEST_CONSUMER, 2);
+
+        auto registry = std::make_shared<TFakeMetricRegistry>();
+        TDriver firstDriver(setup.MakeDriverConfig().SetMetricRegistry(registry));
+        TDriver secondDriver(setup.MakeDriverConfig().SetMetricRegistry(registry));
+        auto first = TTopicClient(firstDriver).CreateReadSession(MakeReadSettings(setup, std::string(ReaderName), 0));
+        ExpectPartitionStart(*first);
+
+        auto second = TTopicClient(secondDriver).CreateReadSession(MakeReadSettings(setup, std::string(ReaderName), 1));
+        ExpectDuplicateName(*second);
+    }
+
+    Y_UNIT_TEST(NameIsReusableOnlyAfterOwningSessionIsDestroyed) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME);
+        auto registry = std::make_shared<TFakeMetricRegistry>();
+        TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
+        TTopicClient client(driver);
+        const auto settings = MakeReadSettings(setup, std::string(ReaderName));
+        auto first = client.CreateReadSession(settings);
+        ExpectPartitionStart(*first);
+        first->Close(TDuration::Zero());
+
+        auto duplicate = client.CreateReadSession(settings);
+        ExpectDuplicateName(*duplicate);
+        first.reset();
+
+        auto replacement = client.CreateReadSession(settings);
+        ExpectPartitionStart(*replacement);
+    }
+
+    Y_UNIT_TEST(SameNameOnDifferentRegistriesIsAllowed) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME, TTopicSdkTestSetup::MakeServerSettings(), false);
+        setup.CreateTopic(TEST_TOPIC, TEST_CONSUMER, 2);
+
+        TDriver firstDriver(setup.MakeDriverConfig().SetMetricRegistry(std::make_shared<TFakeMetricRegistry>()));
+        TDriver secondDriver(setup.MakeDriverConfig().SetMetricRegistry(std::make_shared<TFakeMetricRegistry>()));
+        auto first = TTopicClient(firstDriver).CreateReadSession(MakeReadSettings(setup, std::string(ReaderName), 0));
+        auto second = TTopicClient(secondDriver).CreateReadSession(MakeReadSettings(setup, std::string(ReaderName), 1));
+        ExpectPartitionStart(*first);
+        ExpectPartitionStart(*second);
+    }
+
+    Y_UNIT_TEST(EmptyNamesOnTheSameRegistryAreAllowed) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME, TTopicSdkTestSetup::MakeServerSettings(), false);
+        setup.CreateTopic(TEST_TOPIC, TEST_CONSUMER, 2);
+
+        TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(std::make_shared<TFakeMetricRegistry>()));
+        TTopicClient client(driver);
+        auto first = client.CreateReadSession(MakeReadSettings(setup, "", 0));
+        auto second = client.CreateReadSession(MakeReadSettings(setup, "", 1));
+        ExpectPartitionStart(*first);
+        ExpectPartitionStart(*second);
     }
 
     Y_UNIT_TEST(DeliveredCounterCanRequestCloseFromAnInlineHandler) {

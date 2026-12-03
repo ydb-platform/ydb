@@ -164,24 +164,33 @@ review showing expected generation, complete exact overlay, before/after states,
 actual endpoint, reasons, pending interaction and alternate synchronized-pile
 availability. All failed piles are disconnected in one failover request;
 abandoned PROMOTED roles are reset explicitly. Unlisted piles retain their exact
-internal state. Failover preserves zero data loss; verify application
-availability after the observed transition.
+internal state. Check database storage coverage in the review and verify
+application availability after the observed transition.
 
 The plan response supplies `alternate_synchronized_pile_names` and the matching
 `alternate_synchronized_piles` count. These exclude the effective primary after
-the action. For switchover that is the proposed target, so the old primary can
-remain an alternate. Other actions exclude the PRIMARY in the after vector.
+the action: a PROMOTED pile in the after vector, otherwise its PRIMARY. For
+switchover that is the proposed target, so the old primary can remain an
+alternate.
 A two-pile takedown leaves no alternate; rejoining a pile does not count it as
 synchronized before YDB observes that transition.
 
-A review expires after 120 seconds. Execute freshly evaluates the inputs in the
-controller turn, consumes the plan even on refusal, persists pending and then
-hands off. `202` acknowledges handoff only. Supporting evidence must meet TTL
-rules at evaluation and immediately before SDK launch. The actor rechecks after
+A review expires after 120 seconds. Execute reevaluates the inputs. Manual
+failover, switchover and take-offline also reread storage status and reevaluate
+the plan when the response arrives. If a concurrent execute returns
+`409 DATABASE_RECHECK_IN_PROGRESS`, wait for the in-flight recheck to finish,
+then retry the identical request with the same `plan_id` and `request_id`.
+A refusal during plan validation consumes the plan. A successful execute consumes
+the plan and persists pending before handoff. `202` acknowledges handoff only.
+Supporting evidence must meet TTL rules at evaluation and immediately
+before SDK launch. The actor rechecks after
 persistence, and the SDK adapter rechecks after token reload. Local expiry
-returns `409 EVIDENCE_EXPIRED`, keeps pending and records no invocation. A pause
+returns `409 EVIDENCE_EXPIRED` and records no invocation. If only database
+evidence expired before the first Manual handoff, Skipper clears the newly
+prepared pending record. Other local expiries preserve pending history. A pause
 after the final launch check or network delay can still outlast the evidence TTL.
-After `409`, read current state and review again. A timeout or
+For other `409` responses, read current state and obtain a new review before
+another attempt. A timeout or
 `504 COMMAND_OUTCOME_UNKNOWN` never means cancelled and must never trigger an
 automatic repost.
 
@@ -209,20 +218,24 @@ work already handed off or establish that a remote request cannot commit.
 POST bodies are JSON, limited to 64 KiB. There is no login or browser auth setup;
 anyone reaching the configured host/port can administer it. No CORS headers are
 emitted. GET/HEAD are read-only and every response uses `Cache-Control: no-store`.
-Generations and revisions are decimal strings; do not convert them through a
-JavaScript floating-point number.
+Keep generations and `mode_revision` as decimal strings to preserve their precision.
+Treat `snapshot_revision` and `database_revision` as opaque strings. When polling
+`/api/state`, send the full `database_revision` value from the last response in
+`X-Skipper-Database-Revision`.
 
 | Route | Contract |
 | --- | --- |
 | `GET /api/state` | Schema 3 canonical controller, eligibility, evidence and pending projection. |
 | `POST /api/mode` | `{mode, expected_boot_id, expected_mode_revision, request_id}`; Auto also supplies `reviewed_snapshot_revision`. |
 | `POST /api/plans` | `{action, snapshot_revision, target_pile?}`; action is `failover`, `switchover`, `take_offline` or `rejoin`. |
-| `POST /api/operations` | `{plan_id, request_id}`; `202 {operation_id}` means one handoff. |
+| `POST /api/operations` | `{plan_id, request_id, acknowledge_database_risk?}`; `202 {operation_id}` means one handoff. |
 | `GET /api/operations/{id}` | Current-boot attempt status. Missing/evicted records do not prove cancellation or that nothing was sent. |
 | `GET /api/history?after=…` | Typed bounded history with coverage-gap metadata. |
 | `GET /api/logs?after=…` | Retained redacted logs with filters and coverage metadata. |
 | `GET /api/logs/export` | Retained-log export with the same filters and UTC/cursor coverage metadata. |
 
+While a Manual storage recheck is pending, a concurrent execute can return
+`409 DATABASE_RECHECK_IN_PROGRESS`. The original command continues.
 Use a fresh unique `request_id` for an intentional mode or execute command. A
 retained identical receipt replays the response; the same ID with a different
 body conflicts. After eviction, consumed plans and mode revisions still prevent
@@ -359,7 +372,7 @@ All updates remain guarded at their decision generation.
 
 | Outcome | Controller behavior |
 | --- | --- |
-| Local `EVIDENCE_EXPIRED` (no RPC) | Preparation outlasted the supporting evidence. Keep pending and wait for fresh evidence; no invocation or `mutation_sent` is recorded. No restart is required. |
+| Local `EVIDENCE_EXPIRED` (no RPC) | Preparation outlasted the supporting evidence. Obtain fresh evidence. A first Manual handoff that expired solely on database evidence clears its newly prepared pending record. Other local expiries retain pending history. No invocation or `mutation_sent` is recorded. No restart is required. |
 | `SUCCESS` / `SUCCESS` outcome | Raise high-water to at least G+1 and clear pending. Success does not establish unique invocation identity. |
 | `ABORTED` / `GENERATION_MOVED` | Raise high-water to at least G+1 and clear pending. Views still at G are stale. distconf also answers ABORTED from a root that lags behind G; the controller then reports `STALE_HISTORY` at G until a fresh view at G+1 or above arrives, which is fail-safe. |
 | Server `UNAVAILABLE` or `PRECONDITION_FAILED` / `NOT_APPLIED_HERE` | Keep pending. Auto may resend the identical failover update at once to another eligible endpoint; Manual needs a new review after local settlement and never resends automatically. Every endpoint that answered this way stays excluded (exclusions accumulate) until the next state poll that follows an evaluation with no selectable endpoint (`NO_MUTATION_ENDPOINT`); then all are eligible again, so Auto resends are bounded to about one per endpoint per state poll. Earlier invocations may remain in flight. |
@@ -408,3 +421,11 @@ forgets later high-water advancement and pending mutations; reconcile all
 activity since it was taken before dispatch. Never run original and restored
 copies concurrently. Keep restored operation manual until history and exclusive
 control have been established.
+
+## Database availability during pile operations
+
+The **Databases** table shows storage mode and synchronization per pile. Serverless databases list their shared storage owner and any pools of their own. An ordinary pool has no bridge synchronization requirement. A synchronized pile can still contain no usable copy of an ordinary database. The report uses the Bridge storage RPC and the CMS database directory. Missing permissions, unavailable services, and stale observations are visible in the report. A failed directory refresh leaves the last successful listing valid until its one-minute expiry. Directory reads prefer a verified endpoint that has served CMS. Owner lookups run serially. After a failed lookup, Skipper keeps the previous result until it expires and tries another eligible endpoint on the next sweep for that database. At expiry the table marks the database incomplete and drops copies inherited from its former owner. A successful lookup resumes normal endpoint rotation. The owner freshness window is at least one minute and allows one complete directory sweep at the configured read deadline plus the directory publication interval. Storage observations use the shorter configured evidence TTL. If the storage RPC returns `PRECONDITION_FAILED`, for example when the full report exceeds the controller limit, periodic retries start at ten seconds and double up to five minutes. The normal polling interval resumes after a successful storage read. A manual execute still requests a fresh report immediately.
+
+Review the database impact before a manual switchover, failover, or take-offline. When the review lists risks or incomplete coverage, the operator must acknowledge them. API clients read `database_impact` from `POST /api/plans` and send `acknowledge_database_risk: true` with that plan ID after confirmation. The preview uses the latest owner lookups. Execute rereads storage, lists the CMS directory and verifies its owner mappings. It spends up to two seconds starting CMS reads, and each outstanding read has its own RPC deadline. If the check cannot reconfirm a previously available directory or all its owners, the next review identifies the incomplete coverage with `CMS_DIRECTORY_UNVERIFIED` or `CMS_OWNERS_UNVERIFIED`. Concurrent CMS or storage changes after verification are outside the pile generation guard. A pile removal also warns for ordinary storage reported only on other piles because a group still draining on the removed pile can be absent from the BSC report. A changed assessment returns `409 DATABASE_IMPACT_CHANGED` and requires a new plan; a different status text for the same kind of missing evidence (`coverage_kind`) does not. A missing acknowledgement returns `409 DATABASE_RISK_ACKNOWLEDGEMENT_REQUIRED`.
+
+An emergency Auto failover proceeds as soon as the existing pile failure and routing checks authorize it, including when database diagnostics are unavailable. Inspect the operation's `database_impact` and the `database_availability_risk` log entry to identify recovery work after failover. Rejoining a pile does not require this acknowledgement.

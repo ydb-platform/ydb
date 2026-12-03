@@ -89,7 +89,6 @@ Y_UNIT_TEST_SUITE(TSchemeShardSecretTest) {
         TestCreateSecret(runtime, ++txId, "/MyRoot", R"(Name: "secret" Value: "initial" Mode: READ_ONLY InheritPermissions: true)");
         env.TestWaitNotification(runtime, txId);
 
-        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
         TestAlterSecret(runtime, ++txId, "/MyRoot", R"(Name: "secret" Value: "")",
             {{EStatus::StatusPreconditionFailed}});
         TestAlterSecret(runtime, ++txId, "/MyRoot", R"(Name: "secret" Mode: READ_ONLY)",
@@ -125,6 +124,39 @@ Y_UNIT_TEST_SUITE(TSchemeShardSecretTest) {
         TestDropSecret(runtime, ++txId, "/MyRoot", "secret");
         env.TestWaitNotification(runtime, txId);
         TestLs(runtime, "/MyRoot/secret", false, NLs::PathNotExist);
+    }
+
+    Y_UNIT_TEST(SecretModeSurvivesReboot) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateSecret(runtime, ++txId, "/MyRoot",
+            R"(Name: "secret" Value: "initial" Mode: READ_ONLY InheritPermissions: false)");
+        env.TestWaitNotification(runtime, txId);
+
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        const auto result = DescribePathWithSecretValue(runtime, "/MyRoot/secret");
+        const auto& secret = result.GetPathDescription().GetSecretDescription();
+        UNIT_ASSERT(secret.HasMode());
+        UNIT_ASSERT(secret.GetMode() == NKikimrSchemeOp::TSecretDescription::READ_ONLY);
+        UNIT_ASSERT_VALUES_EQUAL(secret.GetValue(), "initial");
+
+        TestAlterSecret(runtime, ++txId, "/MyRoot", R"(Name: "secret" Value: "replacement")",
+            {{EStatus::StatusPreconditionFailed}});
+
+        TestAlterSecret(runtime, ++txId, "/MyRoot",
+            R"(Name: "secret" Mode: NONE Value: "unlocked" InheritPermissions: true)");
+        env.TestWaitNotification(runtime, txId);
+
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        const auto unlocked = DescribePathWithSecretValue(runtime, "/MyRoot/secret").GetPathDescription();
+        const auto& updated = unlocked.GetSecretDescription();
+        UNIT_ASSERT(updated.HasMode());
+        UNIT_ASSERT(updated.GetMode() == NKikimrSchemeOp::TSecretDescription::NONE);
+        UNIT_ASSERT_VALUES_EQUAL(updated.GetValue(), "unlocked");
+        UNIT_ASSERT_VALUES_EQUAL(updated.GetVersion(), 1);
+        UNIT_ASSERT(unlocked.GetSelf().GetACL().empty());
     }
 
     Y_UNIT_TEST_TWIN(ReadOnlySecretWithEmptyValue, ExplicitValue) {
@@ -186,7 +218,6 @@ Y_UNIT_TEST_SUITE(TSchemeShardSecretTest) {
             R"(Name: "secret" Mode: NONE Value: "unlocked" InheritPermissions: true)");
         env.TestWaitNotification(runtime, txId);
 
-        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
         const auto path = DescribePathWithSecretValue(runtime, "/MyRoot/secret").GetPathDescription();
         const auto& secret = path.GetSecretDescription();
         UNIT_ASSERT(secret.HasMode());

@@ -66,9 +66,8 @@ def make_config(pile_names=('pile0', 'pile1'), states=None, inline=True, generat
             hosts.append({'Key': {'Fqdn': host, 'IcPort': 19001}, 'HostConfigId': '1', 'EnforcedNodeId': node_id})
             pdisks.append({'NodeID': node_id, 'PDiskID': 1, 'Path': '/dev/disk/by-partlabel/ydb_disk_1',
                            'PDiskGuid': str(1000 + node_id), 'PDiskCategory': '1'})
-            ring = {'FailDomains': [{'VDiskLocations': [{'NodeID': node_id, 'PDiskID': 1, 'VDiskSlotID': 0,
-                                                          'PDiskGuid': str(1000 + node_id)}]}]}
-            part['Rings'].append(ring)
+            location = {'NodeID': node_id, 'PDiskID': 1, 'VDiskSlotID': 0, 'PDiskGuid': str(1000 + node_id)}
+            part['Rings'].append({'FailDomains': [{'VDiskLocations': [location]}]})
             vdisks.append({'VDiskID': {'GroupID': part_ids[p], 'GroupGeneration': 1, 'Ring': dc, 'Domain': 0,
                                        'VDisk': 0},
                            'VDiskLocation': {'NodeID': node_id, 'PDiskID': 1, 'VDiskSlotID': 0,

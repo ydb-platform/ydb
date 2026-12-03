@@ -159,7 +159,10 @@ public:
         TablePathsToCheck.clear();
         for (const auto& result : results) {
             const TString& fullPath = CanonizePath(result.Path);
-            LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] " << LogPrefix() << "Describe table " << fullPath << " status " << result.Status);
+            YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Describe table status",
+                {"logPrefix", LogPrefix()},
+                {"fullPath", fullPath},
+                {"status", result.Status});
 
             std::pair<TString, TString> pathPair;
             if (TString error; !TrySplitPathByDb(fullPath, AppData()->TenantName, pathPair, error)) {
@@ -186,7 +189,9 @@ public:
                     TablesExists = false;
                     break;
                 case EStatus::Ok:
-                    LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] " << LogPrefix() << "Start cleanup for table " << fullPath);
+                    YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Start cleanup for table",
+                        {"logPrefix", LogPrefix()},
+                        {"fullPath", fullPath});
                     CleanupQueriesInFlight++;
                     Register(TCleanupTablesQuery::MakeRetry(SelfId(), fullPath));
                     break;
@@ -199,8 +204,11 @@ public:
         Y_ABORT_UNLESS(CleanupQueriesInFlight);
         CleanupQueriesInFlight--;
 
-        LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] " << LogPrefix() << "Cleanup finished for table " << ev->Get()->Path << ", " << ev->Get()->Status
-                                            << ", issues: " << ev->Get()->Issues.ToOneLineString());
+        YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Cleanup finished for table",
+            {"logPrefix", LogPrefix()},
+            {"path", ev->Get()->Path},
+            {"status", ev->Get()->Status},
+            {"issues", ev->Get()->Issues.ToOneLineString()});
 
         if (ev->Get()->Status != Ydb::StatusIds::SUCCESS) {
             AddError(
@@ -220,7 +228,9 @@ public:
 
 protected:
     void StartRequest() override {
-        LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] " << LogPrefix() << "Start check tables existence, number paths: " << TablePathsToCheck.size());
+        YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Start check tables existence, number",
+            {"logPrefix", LogPrefix()},
+            {"paths", TablePathsToCheck.size()});
         Send(MakeSchemeCacheID(),
             new TEvTxProxySchemeCache::TEvNavigateKeySet(NTableCreator::BuildSchemeCacheNavigateRequest(TablePathsToCheck).Release()),
             IEventHandle::FlagTrackDelivery);
@@ -268,9 +278,12 @@ private:
         }
 
         if (Success) {
-            LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] " << LogPrefix() << "Successfully finished");
+            YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Successfully finished",
+                {"logPrefix", LogPrefix()});
         } else {
-            LOG_ERROR_S(*TlsActivationContext, NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] " << LogPrefix() << "Failed with issues: " << Issues.ToOneLineString());
+            YDB_LOG_ERROR_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Failed with",
+                {"logPrefix", LogPrefix()},
+                {"issues", Issues.ToOneLineString()});
         }
 
         Send(NWorkloadManager::MakeServiceId(SelfId().NodeId()),
@@ -811,7 +824,9 @@ public:
 
         auto& param = params.AddParam("$session_ids").BeginList();
         for (const TString& sessionId : SessionIds) {
-            LOG_TRACE_S(*TlsActivationContext, NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] " << LogPrefix() << "Cleanup request with session id: " << sessionId);
+            YDB_LOG_TRACE_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Cleanup request with session",
+                {"logPrefix", LogPrefix()},
+                {"id", sessionId});
             param.AddListItem().Utf8(sessionId);
         }
         param.EndList().Build();

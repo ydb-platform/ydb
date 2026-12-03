@@ -20,6 +20,7 @@
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/library/testlib/helpers.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
+#include <ydb/public/api/protos/ydb_topic.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 
 #include <contrib/libs/zstd/include/zstd.h>
@@ -35,6 +36,69 @@ namespace NKikimr::NReplication::NController {
 
 Y_UNIT_TEST_SUITE(DstCreator) {
     using namespace NTestHelpers;
+
+    Y_UNIT_TEST_TWIN(TopicRootPartitionCount, EmptyGraph) {
+        TEnv env;
+        auto& runtime = env.GetRuntime();
+        const auto proxy = runtime.AllocateEdgeActor();
+        TTopicMirrorSettings mirror;
+        mirror.Config->SetConsumer("replicator");
+        const auto creator = runtime.Register(CreateDstTopicCreator(
+            env.GetSender(), env.GetSchemeshardId("/Root"), proxy,
+            "/Root", env.GetPathId("/Root"), 1, 1, "/Root/Source", "/Root/Dst",
+            std::move(mirror)));
+        const auto request = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicRequest>(proxy);
+
+        Ydb::Topic::DescribeTopicResult source;
+        source.mutable_retention_period()->set_seconds(TDuration::Days(1).Seconds());
+        auto* settings = source.mutable_partitioning_settings();
+        settings->set_min_active_partitions(3);
+        settings->set_max_active_partitions(8);
+        settings->mutable_auto_partitioning_settings()->set_strategy(
+            Ydb::Topic::AutoPartitioningStrategy::AUTO_PARTITIONING_STRATEGY_SCALE_UP);
+        if (!EmptyGraph) {
+            // Roots 0 and 1; root 0 has already split into 2 and 3.
+            // Neither the active partition count nor min_active_partitions is the root count.
+            auto* root = source.add_partitions();
+            root->set_partition_id(0);
+            root->set_active(false);
+            root->add_child_partition_ids(2);
+            root->add_child_partition_ids(3);
+            auto* otherRoot = source.add_partitions();
+            otherRoot->set_partition_id(1);
+            otherRoot->set_active(true);
+            for (ui32 id : {2, 3}) {
+                auto* child = source.add_partitions();
+                child->set_partition_id(id);
+                child->set_active(true);
+                child->add_parent_partition_ids(0);
+            }
+        }
+        runtime.Send(new IEventHandle(creator, proxy, new TEvYdbProxy::TEvDescribeTopicResponse(
+            NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(source)), 0, request->Cookie));
+
+        const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
+        if (EmptyGraph) {
+            UNIT_ASSERT(!result->Get()->IsSuccess());
+            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "Source topic has no root partitions");
+            return;
+        }
+        UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
+        const auto description = env.GetDescription("/Root/Dst");
+        const auto& topic = description.GetPathDescription().GetPersQueueGroup();
+        UNIT_ASSERT_VALUES_EQUAL(topic.GetTotalGroupCount(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(topic.PartitionsSize(), 2);
+        THashSet<ui32> ids;
+        for (const auto& partition : topic.GetPartitions()) {
+            ids.insert(partition.GetPartitionId());
+            UNIT_ASSERT_VALUES_EQUAL(partition.ParentPartitionIdsSize(), 0);
+        }
+        UNIT_ASSERT(ids.contains(0));
+        UNIT_ASSERT(ids.contains(1));
+        const auto& strategy = topic.GetPQTabletConfig().GetPartitionStrategy();
+        UNIT_ASSERT_VALUES_EQUAL(strategy.GetMinPartitionCount(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(strategy.GetMaxPartitionCount(), 8);
+    }
 
     void SetImportState(TEnv<>& env, const TString& path,
             NKikimrSchemeOp::TTableReplicationConfig::EImportState state,

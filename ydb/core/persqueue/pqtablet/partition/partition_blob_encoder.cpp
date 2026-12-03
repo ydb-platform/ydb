@@ -682,9 +682,9 @@ std::pair<TKey, ui32> TPartitionBlobEncoder::Compact(const TKey& key, bool headC
             // ...
             if (CanWriteOffsetDeltaInKeys()) {
                 YDB_LOG_ENSURE(NewHead.GetOffsetDelta() > 0,
-                    {"#_NewHead.Offset", NewHead.Offset},
-                    {"#_NewHead.Count", NewHead.GetCount()},
-                    {"#_NewHead.TrailingOffsetDelta", NewHead.TrailingOffsetDelta});
+                    {"newHeadOffset", NewHead.Offset},
+                    {"newHeadCount", NewHead.GetCount()},
+                    {"newHeadTrailingOffsetDelta", NewHead.TrailingOffsetDelta});
                 res.first.SetOffsetDelta(NewHead.Offset - res.first.GetOffset() + NewHead.GetOffsetDelta());
             }
 

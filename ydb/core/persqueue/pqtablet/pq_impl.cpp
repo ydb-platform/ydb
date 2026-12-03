@@ -96,7 +96,8 @@ namespace {
 
 void KeepKeyRangeMessageGroups(TEvPQ::TMessageGroups& messageGroups, const NKikimrPQ::TPQTabletConfig& tabletConfig, ui32 partitionId) {
     const auto* partition = GetPartitionConfig(tabletConfig, partitionId);
-    AFL_ENSURE(partition)("partition_id", partitionId);
+    YDB_LOG_ENSURE(partition,
+        {"partitionId", partitionId});
 
     const bool createdByEarlierConfig = partition->GetCreateVersion() && partition->GetCreateVersion() < tabletConfig.GetVersion();
     if (createdByEarlierConfig) {

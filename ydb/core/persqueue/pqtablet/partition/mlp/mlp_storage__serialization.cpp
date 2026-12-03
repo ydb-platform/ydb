@@ -81,8 +81,11 @@ void VarintSerialize(TString& buffer, ui64 value) {
 }
 
 void EnsureAvailable(const char* data, const char* end, size_t size) {
-    AFL_ENSURE(data <= end)("available", std::distance(data, end));
-    AFL_ENSURE(static_cast<size_t>(end - data) >= size)("available", std::distance(data, end))("required", size);
+    YDB_LOG_ENSURE(data <= end,
+        {"available", std::distance(data, end)});
+    YDB_LOG_ENSURE(static_cast<size_t>(end - data) >= size,
+        {"available", std::distance(data, end)},
+        {"required", size});
 }
 
 void VarintDeserialize(const char*& data, const char* end, i64& value) {
@@ -315,14 +318,16 @@ struct TDeserializerWithOffset {
         if (Data == End) {
             return false;
         }
-        AFL_ENSURE(Data < End)("available", std::distance(Data, End));
+        YDB_LOG_ENSURE(Data < End,
+            {"available", std::distance(Data, End)});
 
         ui64 delta;
         VarintDeserialize(Data, End, delta);
         LastOffset += delta;
         offset = LastOffset;
 
-        AFL_ENSURE(Data < End)("reason", "missing item after offset");
+        YDB_LOG_ENSURE(Data < End,
+            {"reason", "missing item after offset"});
         return ItemDeserializer.Deserialize(Data, End, message);
     }
 };

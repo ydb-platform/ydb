@@ -24,7 +24,8 @@ using TSlidingWindow = NSlidingWindow::TSlidingWindow<NSlidingWindow::TSumOperat
 
 TPartitionKeyRange GetPartitionKeyRange(const NKikimrPQ::TPQTabletConfig& config, ui32 partitionId) {
     const auto* partition = GetPartitionConfig(config, partitionId);
-    AFL_ENSURE(partition)("partition_id", partitionId);
+    YDB_LOG_ENSURE(partition,
+        {"partitionId", partitionId});
     return TPartitionKeyRange::Parse(partition->GetKeyRange());
 }
 

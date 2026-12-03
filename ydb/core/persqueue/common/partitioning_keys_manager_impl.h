@@ -13,7 +13,8 @@ TBasicPartitioningKeysManager<TKey>::TBasicPartitioningKeysManager(size_t numSke
       Rng(std::random_device{}()),
       InitialWeight(initialWeight)
 {
-    AFL_ENSURE(numSketches > 0)("reason", "numSketches must be greater than 0");
+    YDB_LOG_ENSURE(numSketches > 0,
+        {"reason", "numSketches must be greater than 0"});
     SketchWindowSize = Max(Min(TDuration::Seconds(1), windowSize), windowSize / numSketches);
 }
 

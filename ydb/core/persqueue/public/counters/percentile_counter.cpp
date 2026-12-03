@@ -19,15 +19,11 @@ TMultiCounter::TMultiCounter(::NMonitoring::TDynamicCounterPtr counters,
                              bool exportCounters)
     : Value(0)
 {
-<<<<<<< HEAD
-    YDB_LOG_ENSURE(counters);
-=======
     if (!exportCounters) {
         return;
     }
 
-    AFL_ENSURE(counters);
->>>>>>> main
+    YDB_LOG_ENSURE(counters);
 
     for (const auto& counter : counter_names) {
         for (ui32 i = 0; i <= labels.size(); ++i) {

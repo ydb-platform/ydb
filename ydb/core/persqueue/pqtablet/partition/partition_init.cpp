@@ -12,7 +12,9 @@
 
 #include <memory>
 
-#define PQ_INIT_ENSURE(condition) AFL_ENSURE(condition)("tablet_id", Partition()->TabletId)("partition_id", Partition()->Partition)
+#define PQ_INIT_ENSURE(condition, ...) YDB_LOG_ENSURE(condition,               \
+            {"tabletId", Partition()->TabletId},                               \
+            {"partitionId", Partition()->Partition})                           \
 
 namespace NKikimr::NPQ {
 
@@ -721,7 +723,9 @@ void TInitDataRangeStep::FillBlobsMetaData(const TActorContext&) {
                 }
                 head.PartNo = 0;
             } else {
-                PQ_INIT_ENSURE(endOffset <= k.GetOffset())("endOffset", endOffset)("key", pair.GetKey());
+                PQ_INIT_ENSURE(endOffset <= k.GetOffset(),
+                    {"endOffset", endOffset},
+                    {"key", pair.GetKey()});
                 if (endOffset < k.GetOffset()) {
                     gapOffsets.push_back(std::make_pair(endOffset, k.GetOffset()));
                     gapSize += k.GetOffset() - endOffset;
@@ -811,12 +815,12 @@ void TInitDataRangeStep::NormalizeOffsetsForEmptyData() {
     // inconsistent (offset range without blobs) until we collapse to endOffset (#49507).
     if (startOffset < endOffset) {
         LOG_W("No data keys during partition init; normalizing empty partition offsets",
-            {"tablet_id", Partition()->TabletId},
+            {"tabletId", Partition()->TabletId},
             {"metaStartOffset", startOffset},
             {"metaEndOffset", endOffset});
     } else {
         LOG_I("No data keys during partition init; normalizing empty partition offsets",
-            {"tablet_id", Partition()->TabletId},
+            {"tabletId", Partition()->TabletId},
             {"metaStartOffset", startOffset},
             {"metaEndOffset", endOffset});
     }
@@ -1109,18 +1113,18 @@ void TInitDataStep::Handle(TEvKeyValue::TEvResponse::TPtr &ev, const TActorConte
                 while (currentLevel + 1 < totalLevels && size < compactLevelBorder[currentLevel + 1]) {
                     ++currentLevel;
                 }
-                PQ_INIT_ENSURE(size < compactLevelBorder[currentLevel])
-                    ("l", size)
-                    ("r", compactLevelBorder[currentLevel])
-                    ("c", currentLevel);
+                PQ_INIT_ENSURE(size < compactLevelBorder[currentLevel],
+                    {"l", size},
+                    {"r", compactLevelBorder[currentLevel]},
+                    {"c", currentLevel});
 
                 dataKeysHead[currentLevel].AddKey(key, size);
-                PQ_INIT_ENSURE(dataKeysHead[currentLevel].KeysCount() < AppData(ctx)->PQConfig.GetMaxBlobsPerLevel())
-                    ("l", dataKeysHead[currentLevel].KeysCount())
-                    ("r", AppData(ctx)->PQConfig.GetMaxBlobsPerLevel())
-                    ("c", currentLevel);
-                PQ_INIT_ENSURE(!dataKeysHead[currentLevel].NeedCompaction())
-                    ("c", currentLevel);
+                PQ_INIT_ENSURE(dataKeysHead[currentLevel].KeysCount() < AppData(ctx)->PQConfig.GetMaxBlobsPerLevel(),
+                    {"l", dataKeysHead[currentLevel].KeysCount()},
+                    {"r", AppData(ctx)->PQConfig.GetMaxBlobsPerLevel()},
+                    {"c", currentLevel});
+                PQ_INIT_ENSURE(!dataKeysHead[currentLevel].NeedCompaction(),
+                    {"c", currentLevel});
 
                 LOG_D("Read res partition offset endOffset key valuesize expected",
                     {"offset", offset},
@@ -1131,9 +1135,12 @@ void TInitDataStep::Handle(TEvKeyValue::TEvResponse::TPtr &ev, const TActorConte
                     {"size", size});
 
                 PQ_INIT_ENSURE(offset + 1 >= Partition()->CompactionBlobEncoder.StartOffset);
-                PQ_INIT_ENSURE(offset < Partition()->CompactionBlobEncoder.EndOffset)
-                    ("offset", offset)("CompactionBlobEncoder.EndOffset", Partition()->CompactionBlobEncoder.EndOffset);
-                PQ_INIT_ENSURE(size == read.GetValue().size())("size", size)("read.GetValue().size()", read.GetValue().size());
+                PQ_INIT_ENSURE(offset < Partition()->CompactionBlobEncoder.EndOffset,
+                    {"offset", offset},
+                    {"compactionBlobEncoderEndOffset", Partition()->CompactionBlobEncoder.EndOffset});
+                PQ_INIT_ENSURE(size == read.GetValue().size(),
+                    {"size", size},
+                    {"readGetValueSize()", read.GetValue().size()});
 
                 for (TBlobIterator it(key, read.GetValue()); it.IsValid(); it.Next()) {
                     LOG_D("Add batch");

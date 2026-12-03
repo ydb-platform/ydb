@@ -96,6 +96,30 @@ TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry> ExpandTableTargets(con
     return result;
 }
 
+TString CheckTopic(bool rowConsistency, const NYdb::NTopic::TTopicDescription& description) {
+    if (!rowConsistency) {
+        return "Topic replication supports row consistency only";
+    }
+    if (description.GetPartitioningSettings().GetAutoPartitioningSettings().GetStrategy()
+        != NYdb::NTopic::EAutoPartitioningStrategy::Disabled)
+    {
+        return "Topic replication requires fixed partitions";
+    }
+
+    const auto& partitions = description.GetPartitions();
+    if (partitions.empty()) {
+        return "Source topic has no partitions";
+    }
+    const auto invalidPartition = FindIf(partitions, [&](const auto& partition) {
+        return !partition.GetActive() || partition.GetPartitionId() >= partitions.size()
+            || !partition.GetParentPartitionIds().empty() || !partition.GetChildPartitionIds().empty();
+    });
+    if (invalidPartition != partitions.end()) {
+        return "Topic replication requires unsplit contiguous partitions";
+    }
+    return {};
+}
+
 class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
     void DescribePath(ui32 idx) {
         Y_ABORT_UNLESS(idx < Paths.size());
@@ -264,8 +288,9 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
                 {"path", path.first});
 
             if (IsReplication()) {
-                TString error;
-                if (!CheckTopic(result.GetTopicDescription(), error)) {
+                const bool row = Config.GetConsistencySettings().GetLevelCase()
+                    == NKikimrReplication::TConsistencySettings::kRow;
+                if (auto error = CheckTopic(row, result.GetTopicDescription())) {
                     return RejectTarget(ev->Cookie, error);
                 }
                 ToAdd.emplace_back(TReplication::ETargetKind::Topic,
@@ -289,32 +314,6 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
 
         Pending.erase(it);
         MaybeReply();
-    }
-
-    bool CheckTopic(const NYdb::NTopic::TTopicDescription& description, TString& error) const {
-        if (Config.GetConsistencySettings().GetLevelCase() != NKikimrReplication::TConsistencySettings::kRow) {
-            error = "Topic replication supports row consistency only";
-            return false;
-        }
-
-        const auto& partitions = description.GetPartitions();
-        if (partitions.empty()) {
-            error = "Source topic has no partitions";
-            return false;
-        }
-        if (IsSwitchover(Config)) {
-            // The creator compares the source graph with the existing destination.
-            return true;
-        }
-        const auto invalidPartition = FindIf(partitions, [&](const auto& partition) {
-            return !partition.GetActive() || partition.GetPartitionId() >= partitions.size()
-                || !partition.GetParentPartitionIds().empty() || !partition.GetChildPartitionIds().empty();
-        });
-        if (invalidPartition != partitions.end()) {
-            error = "Topic replication requires unsplit contiguous partitions";
-            return false;
-        }
-        return true;
     }
 
     void RejectTarget(ui32 idx, const TString& error) {

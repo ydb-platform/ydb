@@ -3,6 +3,7 @@
 #include "replication.h"
 
 #include <ydb/core/base/defs.h>
+#include <ydb/core/protos/replication.pb.h>
 
 #include <util/datetime/base.h>
 #include <util/generic/string.h>
@@ -43,6 +44,10 @@ struct TSchemaRoundRequest {
     std::optional<ui64> KnownVersion;
     bool WalkDue = true;
     ui32 MaxInflight = 32;
+    // Topics are listed only when set (TReplicationConfig.SchemaSync.FollowTopics).
+    bool FollowTopics = false;
+    bool RowConsistency = true;
+    NKikimrReplication::TConnectionParams ConnectionParams;
 };
 
 IActor* CreateSchemaPoller(const TActorId& parent, ui64 rid, ui64 roundId, const TActorId& proxy,

@@ -29,6 +29,8 @@ ydb/core/kqp/ut/scheme KqpConstraints.AlterTableDropDefaultOnPK+EnableCompileTim
 ydb/core/kqp/ut/scheme KqpConstraints.CompileTimeDefaults_Write_Replace-EnableCompileTimeDefaults
 ydb/core/kqp/ut/scheme KqpScheme.ParallelDropStreamingQuery
 ydb/core/kqp/ut/scheme unittest.[*/*] chunk
+ydb/core/kqp/ut/tli KqpTli.BreakerAndVictimInSameTransaction
+ydb/core/kqp/ut/tli KqpTli.ConcurrentUpsertSelect2Node
 ydb/core/kqp/ut/tli KqpTli.DifferentKeys
 ydb/core/kqp/ut/tx KqpSinkMvcc.OlapMultiSinks
 ydb/core/kqp/ut/tx KqpTx.SchemeChangeIsolationOnlineRO
@@ -43,6 +45,7 @@ ydb/core/mind/hive/ut THiveTest.TestLocalLegacyMetricsAckAfterReconnectAndReboot
 ydb/core/mind/hive/ut THiveTest.TestLocalMetricsIopsPendingSurvivesEmptyUpdate
 ydb/core/mind/hive/ut THiveTest.TestLocalMetricsIopsTrafficGroup128
 ydb/core/mind/hive/ut THiveTest.TestLocalMetricsIopsTrafficGroup32
+ydb/core/mind/hive/ut THiveTest.TestLocalMetricsSnapshotRetriesEmptyAck
 ydb/core/mind/hive/ut THiveTest.TestLocalMetricsSnapshotRetriesHiveOverloadAck
 ydb/core/mind/hive/ut THiveTestWithTenants.TestDrain
 ydb/core/mind/hive/ut unittest.[*/*] chunk
@@ -85,6 +88,8 @@ ydb/tests/datashard/set_column_constraint/functional py3test.[test_set_not_null.
 ydb/tests/datashard/truncate/concurrency py3test.[test_truncate_table_concurrency.py */*] chunk
 ydb/tests/datashard/truncate/concurrency test_truncate_table_concurrency.py.TestTruncateTableConcurrency.test_truncate_with_concurrent_rw_operations
 ydb/tests/functional/audit test_canonical_records.py.test_dstool_evict_vdisk_grpc
+ydb/tests/functional/dstool py3test.sole chunk
+ydb/tests/functional/dstool test_canonical_requests.py.Test.test_essential
 ydb/tests/functional/dstool test_canonical_requests.py.Test.test_group_list_legacy_api
 ydb/tests/functional/nbs test_nbs.py.TestNbs.test_nbs_disk_creation_conflict
 ydb/tests/functional/nbs test_nbs.py.TestNbs.test_nbs_multiple_disks_creation

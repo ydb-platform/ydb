@@ -32,7 +32,11 @@ TKikimrSettings MakeSettings(bool compileCacheV2, bool readCommitted, ui32 cache
 struct TSnapshotFixture {
     explicit TSnapshotFixture(bool compileCacheV2, bool readCommitted = true, ui32 cacheSize = 100,
         std::shared_ptr<IQueryReplayBackendFactory> replayFactory = {})
-        : Kikimr(MakeSettings(compileCacheV2, readCommitted, cacheSize, std::move(replayFactory)))
+        : TSnapshotFixture(MakeSettings(compileCacheV2, readCommitted, cacheSize, std::move(replayFactory)))
+    {}
+
+    explicit TSnapshotFixture(const TKikimrSettings& settings)
+        : Kikimr(settings)
         , Runtime(*Kikimr.GetTestServer().GetRuntime())
     {
         UNIT_ASSERT(Kikimr.RunCall([&] {
@@ -238,7 +242,7 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         }
     }
 
-    Y_UNIT_TEST(SnapshotSurvivesCompileErrors) {
+    Y_UNIT_TEST(SnapshotSurvivesErrorsBeforeRestore) {
         TSnapshotFixture f(true, /*readCommitted=*/false);
         f.Output = std::make_shared<NTest::TFakeSnapshot>();
         f.Send();
@@ -258,6 +262,33 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         f.SendByUid(uid);
         UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, uid);
         UNIT_ASSERT_VALUES_EQUAL(f.Row(uid).GetAccessCount(), 3);
+    }
+
+    Y_UNIT_TEST_TWIN(FailedSnapshotCompilationEvictsSource, LegacyFallback) {
+        auto settings = MakeSettings(true, true, 100, {});
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(LegacyFallback);
+        TSnapshotFixture f(settings);
+        f.Output = std::make_shared<NTest::TFakeSnapshot>();
+        f.Send();
+        const TString uid = f.Receive(false)->Uid;
+
+        f.RboHook = [](TRBOContext& ctx) {
+            if (ctx.KqpCtx.OptimizerInput.CacheSnapshot) {
+                ythrow yexception() << "test compilation failure with a cached snapshot";
+            }
+        };
+        f.Send();
+        if (LegacyFallback) {
+            f.Hold();
+            f.ReleaseUncacheable();
+            f.Receive(false);
+        } else {
+            UNIT_ASSERT_UNEQUAL(f.ReceiveStatus(), Ydb::StatusIds::SUCCESS);
+        }
+        f.SendByUid(uid);
+        UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
+        f.Send();
+        UNIT_ASSERT_UNEQUAL(f.Receive(false)->Uid, uid);
     }
 
     Y_UNIT_TEST(DifferentExecutionSettingsPreservePreparedSnapshot) {

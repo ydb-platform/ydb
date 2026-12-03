@@ -173,11 +173,22 @@ public:
 
         context.OnComplete.UnbindMsgFromPipe(OperationId, tabletId, txState->TargetPathId);
 
+        NIceDb::TNiceDb db(context.GetDB());
+        const auto& record = ev->Get()->Record;
+        auto alterData = context.SS->Replications.at(txState->TargetPathId)->AlterData;
+        Y_ABORT_UNLESS(alterData);
+        if (record.HasSchemaSyncEnabled() && !record.GetSchemaSyncEnabled()
+            && alterData->Description.GetConfig().GetSchemaSync().GetEnabled())
+        {
+            // The controller fell back to the fixed set of targets.
+            alterData->Description.MutableConfig()->MutableSchemaSync()->SetEnabled(false);
+            context.SS->PersistReplicationAlter(db, txState->TargetPathId, *alterData);
+        }
+
         if (!txState->ShardsInProgress.empty()) {
             return false;
         }
 
-        NIceDb::TNiceDb db(context.GetDB());
         context.SS->ChangeTxState(db, OperationId, TTxState::Propose);
         context.OnComplete.ActivateTx(OperationId);
 
@@ -338,6 +349,18 @@ private:
             return conf.HasSrcConnectionParams() && conf.GetSrcConnectionParams().HasStaticCredentials() &&
                 conf.GetSrcConnectionParams().GetStaticCredentials().HasUser();
         };
+
+        if (desc.GetConfig().GetSchemaSync().GetEnabled() && newConf.HasSrcConnectionParams()) {
+            const auto& oldParams = desc.GetConfig().GetSrcConnectionParams();
+            const auto& newParams = newConf.GetSrcConnectionParams();
+            if ((newParams.HasEndpoint() && newParams.GetEndpoint() != oldParams.GetEndpoint())
+                || (newParams.HasDatabase() && newParams.GetDatabase() != oldParams.GetDatabase()))
+            {
+                result.SetError(NKikimrScheme::StatusInvalidParameter,
+                    "Cannot change the source endpoint or database of a replication with schema sync");
+                return false;
+            }
+        }
 
         if (newConf.HasSrcConnectionParams() && newConf.GetSrcConnectionParams().HasStaticCredentials()) {
             if (!isUserSet(newConf) && !(desc.HasConfig() && isUserSet(desc.GetConfig()))) {

@@ -10,6 +10,7 @@
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/ydb_convert/replication_description.h>
+#include <ydb/library/aclib/aclib.h>
 #include <ydb/library/testlib/helpers.h>
 #include <ydb/public/api/protos/draft/ydb_replication.pb.h>
 #include <ydb/public/lib/ydb_cli/dump/util/replication_utils.h>
@@ -666,6 +667,134 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
             NLs::PathExist,
             NLs::ReplicationState(NKikimrReplication::TReplicationState::kDone),
         });
+    }
+
+    static TString SchemaSyncScheme(const TString& name, const TString& extra = {},
+            const TString& endpoint = "localhost:1", bool withTarget = true) {
+        const TString endpointField = endpoint ? TString::Join("Endpoint: \"", endpoint, "\" ") : TString();
+        return TStringBuilder() << "Name: \"" << name << "\" Config { "
+            << "SrcConnectionParams { " << endpointField
+            << "Database: \"/Source\" StaticCredentials { User: \"user\" Password: \"pwd\" } } "
+            << "Specific { "
+            << (withTarget ? "Targets { SrcPath: \"/Source/Dir\" DstPath: \"/MyRoot/Dir\" } " : "")
+            << "} " << extra << " }";
+    }
+
+    static NKikimrReplication::TReplicationConfig DescribeReplicationConfig(TTestActorRuntime& runtime, const TString& path) {
+        const auto desc = DescribePath(runtime, path);
+        TestDescribeResult(desc, {NLs::PathExist});
+        return desc.GetPathDescription().GetReplicationDescription().GetConfig();
+    }
+
+    static bool IsSchemaSyncStored(TTestActorRuntime& runtime, const TString& path) {
+        const auto config = DescribeReplicationConfig(runtime, path);
+        UNIT_ASSERT(!config.HasSchemaSync() || config.GetSchemaSync().GetEnabled());
+        return config.GetSchemaSync().GetEnabled();
+    }
+
+    Y_UNIT_TEST(SchemaSyncModeAtCreate) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        auto& flags = runtime.GetAppData().FeatureFlags;
+        flags.SetEnableAsyncReplicationSchemaSync(true);
+        flags.SetEnableAsyncReplicationSchemaChanges(true);
+        runtime.GetAppData().AdministrationAllowedSIDs = {"admin@builtin"};
+        ui64 txId = 100;
+
+        const TString forced = "SchemaSync { Enabled: true }";
+        auto create = [&](const TString& name, const TString& scheme) {
+            TestCreateReplication(runtime, ++txId, "/MyRoot", scheme);
+            env.TestWaitNotification(runtime, txId);
+            return IsSchemaSyncStored(runtime, "/MyRoot/" + name);
+        };
+
+        UNIT_ASSERT(create("Qualified", SchemaSyncScheme("Qualified")));
+        UNIT_ASSERT(create("Scan", SchemaSyncScheme("Scan", "Bootstrap: BOOTSTRAP_MODE_SCAN")));
+        UNIT_ASSERT(create("ScanRow", SchemaSyncScheme("ScanRow", "InitialScan: true ConsistencySettings { Row {} }")));
+
+        UNIT_ASSERT(!create("Global", SchemaSyncScheme("Global", "ConsistencySettings { Global {} } " + forced)));
+        UNIT_ASSERT(!create("NoScan", SchemaSyncScheme("NoScan", "InitialScan: false " + forced)));
+        UNIT_ASSERT(!create("Import", SchemaSyncScheme("Import", "Bootstrap: BOOTSTRAP_MODE_IMPORT " + forced)));
+        {
+            auto* request = CreateReplicationRequest(++txId, "/MyRoot",
+                SchemaSyncScheme("Switchover", "Bootstrap: BOOTSTRAP_MODE_SWITCHOVER " + forced));
+            request->Record.SetUserToken(NACLib::TUserToken("admin@builtin", {}).SerializeAsString());
+            AsyncSend(runtime, TTestTxConfig::SchemeShard, request);
+            TestModificationResults(runtime, txId, {NKikimrScheme::StatusAccepted});
+            env.TestWaitNotification(runtime, txId);
+            UNIT_ASSERT(!IsSchemaSyncStored(runtime, "/MyRoot/Switchover"));
+        }
+        UNIT_ASSERT(!create("Local", SchemaSyncScheme("Local", forced, "")));
+        UNIT_ASSERT(!create("NoTargets", SchemaSyncScheme("NoTargets", forced, "localhost:1", false)));
+        UNIT_ASSERT(!create("Everything", R"(
+            Name: "Everything"
+            Config {
+              SrcConnectionParams { Endpoint: "localhost:1" Database: "/Source" }
+              Everything {}
+              SchemaSync { Enabled: true }
+            }
+        )"));
+
+        flags.SetEnableAsyncReplicationSchemaChanges(false);
+        UNIT_ASSERT(!create("NoSchemaChanges", SchemaSyncScheme("NoSchemaChanges", forced)));
+        flags.SetEnableAsyncReplicationSchemaChanges(true);
+
+        flags.SetEnableAsyncReplicationSchemaSync(false);
+        UNIT_ASSERT(!create("FlagOff", SchemaSyncScheme("FlagOff", forced)));
+
+        // a later flag change does not touch an existing replication
+        UNIT_ASSERT(IsSchemaSyncStored(runtime, "/MyRoot/Qualified"));
+
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        UNIT_ASSERT(IsSchemaSyncStored(runtime, "/MyRoot/Qualified"));
+        UNIT_ASSERT(!IsSchemaSyncStored(runtime, "/MyRoot/Global"));
+    }
+
+    Y_UNIT_TEST(SchemaSyncAlterSource) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        auto& flags = runtime.GetAppData().FeatureFlags;
+        flags.SetEnableAsyncReplicationSchemaSync(true);
+        flags.SetEnableAsyncReplicationSchemaChanges(true);
+        ui64 txId = 100;
+
+        TestCreateReplication(runtime, ++txId, "/MyRoot", SchemaSyncScheme("Synced"));
+        env.TestWaitNotification(runtime, txId);
+        flags.SetEnableAsyncReplicationSchemaSync(false);
+        TestCreateReplication(runtime, ++txId, "/MyRoot", SchemaSyncScheme("Plain"));
+        env.TestWaitNotification(runtime, txId);
+        UNIT_ASSERT(IsSchemaSyncStored(runtime, "/MyRoot/Synced"));
+        UNIT_ASSERT(!IsSchemaSyncStored(runtime, "/MyRoot/Plain"));
+
+        auto alter = [&](const TString& name, const TString& body, TVector<TExpectedResult> expected = {NKikimrScheme::StatusAccepted}) {
+            TestAlterReplication(runtime, ++txId, "/MyRoot", Sprintf("Name: \"%s\" %s", name.c_str(), body.c_str()), expected);
+            env.TestWaitNotification(runtime, txId);
+        };
+
+        for (const auto& name : {"Synced", "Plain"}) {
+            alter(name, "State { Paused {} }");
+        }
+
+        const auto refused = TVector<TExpectedResult>{{NKikimrScheme::StatusInvalidParameter, "schema sync"}};
+        alter("Synced", R"(Config { SrcConnectionParams { Endpoint: "otherhost:1" } })", refused);
+        alter("Synced", R"(Config { SrcConnectionParams { Database: "/Other" } })", refused);
+        alter("Synced", R"(Config { SrcConnectionParams { Endpoint: "localhost:1" Database: "/Source" } })");
+        alter("Synced", R"(Config { SrcConnectionParams { StaticCredentials { Password: "new" } } })");
+        alter("Synced", R"(Config { SrcConnectionParams { OAuthToken { Token: "token" } } SchemaSync { Enabled: false } })");
+        {
+            const auto config = DescribeReplicationConfig(runtime, "/MyRoot/Synced");
+            UNIT_ASSERT(config.GetSchemaSync().GetEnabled());
+            UNIT_ASSERT_VALUES_EQUAL(config.GetSrcConnectionParams().GetEndpoint(), "localhost:1");
+            UNIT_ASSERT_VALUES_EQUAL(config.GetSrcConnectionParams().GetDatabase(), "/Source");
+        }
+
+        alter("Plain", R"(Config { SrcConnectionParams { Endpoint: "otherhost:1" Database: "/Other" } SchemaSync { Enabled: true } })");
+        {
+            const auto config = DescribeReplicationConfig(runtime, "/MyRoot/Plain");
+            UNIT_ASSERT(!config.HasSchemaSync());
+            UNIT_ASSERT_VALUES_EQUAL(config.GetSrcConnectionParams().GetEndpoint(), "otherhost:1");
+            UNIT_ASSERT_VALUES_EQUAL(config.GetSrcConnectionParams().GetDatabase(), "/Other");
+        }
     }
 
     Y_UNIT_TEST(Describe) {

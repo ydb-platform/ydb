@@ -44,7 +44,7 @@ TTableSummary ParseSummary(
     return summary;
 }
 
-std::optional<TTableSummary> ReadReplicaSummary(MainTestCase& testCase, size_t rowsPerTransaction) {
+std::optional<TTableSummary> TryReadReplicaSummary(MainTestCase& testCase, size_t rowsPerTransaction) {
     const auto result = testCase.ExecuteQuery(MakeSummaryQuery(testCase.TableName, KeyChecksumExpression), false);
     if (!result.IsSuccess()) {
         return std::nullopt;
@@ -86,17 +86,12 @@ size_t CountActivePartitions(MainTestCase& testCase, const TString& topicPath) {
 }
 
 void CheckSourceTableShards(MainTestCase& testCase, ESourceTable sourceTable) {
+    const size_t shards = CountSourceTableShards(testCase);
     if (sourceTable == ESourceTable::SingleShard) {
-        UNIT_ASSERT_VALUES_EQUAL(CountSourceTableShards(testCase), 1);
-        return;
+        UNIT_ASSERT_VALUES_EQUAL(shards, 1);
+    } else {
+        UNIT_ASSERT_C(shards > 1, "Source table has " << shards << " shards");
     }
-    for (size_t attempt = 0; attempt < 120; ++attempt) {
-        if (CountSourceTableShards(testCase) > 1) {
-            return;
-        }
-        Sleep(TDuration::Seconds(1));
-    }
-    UNIT_FAIL("Source table has not split into several shards");
 }
 
 TTableSummary ReadSummary(MainTestCase& testCase, const std::string& table, size_t rowsPerTransaction,
@@ -108,7 +103,7 @@ TTableSummary ReadSummary(MainTestCase& testCase, const std::string& table, size
 }
 
 void CheckReplicaTransactions(MainTestCase& testCase, size_t rowsPerTransaction) {
-    ReadReplicaSummary(testCase, rowsPerTransaction);
+    TryReadReplicaSummary(testCase, rowsPerTransaction);
 }
 
 void UpsertTransaction(MainTestCase& testCase, ui64 txId, size_t rows, bool withExtra) {
@@ -140,22 +135,30 @@ void CreateGlobalReplication(MainTestCase& testCase, ESourceTable sourceTable) {
             testCase.ConnectionString.data()));
 }
 
-size_t LoadUntilTopicSplits(MainTestCase& testCase, const TString& topicPath, size_t rowsPerTransaction) {
+size_t LoadUntilSplits(
+    MainTestCase& testCase, const TString& topicPath, size_t rowsPerTransaction, ESourceTable sourceTable)
+{
     constexpr size_t maxTransactions = 600;
-    size_t transactions = 0;
-    for (; transactions < maxTransactions && CountActivePartitions(testCase, topicPath) < 2; ++transactions) {
+    bool tableSplit = sourceTable == ESourceTable::SingleShard;
+    for (size_t transactions = 0;; ++transactions) {
+        const bool topicSplit = CountActivePartitions(testCase, topicPath) > 1;
+        tableSplit = tableSplit || CountSourceTableShards(testCase) > 1;
+        if (topicSplit && tableSplit) {
+            return transactions;
+        }
+        UNIT_ASSERT_C(transactions < maxTransactions,
+            (topicSplit ? "Source table" : "Topic partition") << " has not split under load of "
+            << maxTransactions << " transactions");
         UpsertTransaction(testCase, transactions, rowsPerTransaction);
         CheckReplicaTransactions(testCase, rowsPerTransaction);
     }
-    UNIT_ASSERT_C(transactions < maxTransactions, "Topic partition has not split under load");
-    return transactions;
 }
 
 void WaitReplicaMatches(MainTestCase& testCase, size_t rowsPerTransaction) {
     const auto expected = ReadSummary(testCase, testCase.SourceTableName, rowsPerTransaction);
     std::optional<TTableSummary> actual;
     for (size_t wait = 0; wait < 300; ++wait) {
-        actual = ReadReplicaSummary(testCase, rowsPerTransaction);
+        actual = TryReadReplicaSummary(testCase, rowsPerTransaction);
         if (actual && actual->Rows == expected.Rows && actual->Sum == expected.Sum) {
             return;
         }

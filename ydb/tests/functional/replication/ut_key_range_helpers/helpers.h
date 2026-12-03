@@ -36,7 +36,8 @@ void UpsertTransaction(MainTestCase& testCase, ui64 txId, size_t rows, bool with
 
 void CreateGlobalReplication(MainTestCase& testCase, ESourceTable sourceTable);
 
-size_t LoadUntilTopicSplits(MainTestCase& testCase, const TString& topicPath, size_t rowsPerTransaction);
+size_t LoadUntilSplits(
+    MainTestCase& testCase, const TString& topicPath, size_t rowsPerTransaction, ESourceTable sourceTable);
 
 void WaitReplicaMatches(MainTestCase& testCase, size_t rowsPerTransaction);
 

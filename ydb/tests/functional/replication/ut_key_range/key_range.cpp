@@ -16,7 +16,7 @@ Y_UNIT_TEST_SUITE(ReplicationKeyRange)
         UNIT_ASSERT_VALUES_EQUAL(CountActivePartitions(testCase, topicPath), 1);
 
         // when
-        size_t transactions = LoadUntilTopicSplits(testCase, topicPath, rowsPerTransaction);
+        size_t transactions = LoadUntilSplits(testCase, topicPath, rowsPerTransaction, sourceTable);
         CheckSourceTableShards(testCase, sourceTable);
         for (size_t written = 0; written < transactionsAfterSplit; ++written, ++transactions) {
             UpsertTransaction(testCase, transactions, rowsPerTransaction);

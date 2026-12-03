@@ -13,7 +13,7 @@ Y_UNIT_TEST_SUITE(ReplicationKeyRangeSchemaChanges)
         MainTestCase testCase;
         CreateGlobalReplication(testCase, sourceTable);
         const auto topicPath = WaitReplicationTopicPath(testCase);
-        size_t transactions = LoadUntilTopicSplits(testCase, topicPath, rowsPerTransaction);
+        size_t transactions = LoadUntilSplits(testCase, topicPath, rowsPerTransaction, sourceTable);
         CheckSourceTableShards(testCase, sourceTable);
 
         // when

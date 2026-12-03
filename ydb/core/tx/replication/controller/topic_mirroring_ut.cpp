@@ -333,7 +333,12 @@ public:
         Exec("DROP ASYNC REPLICATION `/Root/replication`;");
         UNIT_ASSERT_VALUES_EQUAL(Destination.GetDescription("/Root/replication").GetSchemeStatus(),
             NKikimrScheme::StatusPathDoesNotExist);
-        UNIT_ASSERT(!Config().GetPartitionConfig().HasMirrorFrom());
+
+        const auto destination = Destination.GetDescription(DestinationTopic);
+        UNIT_ASSERT_VALUES_EQUAL(destination.GetSchemeStatus(), NKikimrScheme::StatusSuccess);
+        const auto& topic = destination.GetPathDescription().GetPersQueueGroup();
+        UNIT_ASSERT(topic.HasPQTabletConfig());
+        UNIT_ASSERT(!topic.GetPQTabletConfig().GetPartitionConfig().HasMirrorFrom());
     }
 
     NYdb::TStatus CommitSourceConsumerOffset(ui64 offset, ui32 partitionId = 0) {

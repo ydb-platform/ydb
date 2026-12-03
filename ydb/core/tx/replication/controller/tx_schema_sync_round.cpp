@@ -150,6 +150,7 @@ private:
                 continue;
             }
             auto error = Replication->ReleaseHeldTarget(tid);
+            db.Table<Schema::Targets>().Key(rid, tid).UpdateToNull<Schema::Targets::HeldError>();
             auto* target = Replication->FindTarget(tid);
             if (target->GetDstState() == TReplication::EDstState::Removing) {
                 continue;
@@ -345,7 +346,9 @@ void TController::RemoveSchemaObjectTargets(NIceDb::TNiceDb& db, TReplication& r
     }
     const auto targets = CollectSchemaObjectTargets(replication, *object);
     for (const auto tid : targets) {
-        replication.ReleaseHeldTarget(tid);
+        if (replication.ReleaseHeldTarget(tid)) {
+            db.Table<Schema::Targets>().Key(rid, tid).UpdateToNull<Schema::Targets::HeldError>();
+        }
     }
 
     for (const auto tid : targets) {

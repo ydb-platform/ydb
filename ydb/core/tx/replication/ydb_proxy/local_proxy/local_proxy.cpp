@@ -113,6 +113,30 @@ void TLocalProxyActor::Handle(TEvYdbProxy::TEvAlterTopicRequest::TPtr& ev) {
     NGRpcService::DoAlterTopicRequest(std::make_unique<TLocalProxyRequest>(path, Database, std::move(request), cb), *this);
 }
 
+template <typename TProto, typename TResponse>
+class TDescribeContext: public TCaptureContext {
+public:
+    using TCaptureContext::TCaptureContext;
+
+    void OnResponse(Ydb::StatusIds::StatusCode statusCode, const google::protobuf::Message* message) override {
+        NYdb::NIssue::TIssues issues;
+        TProto describe;
+        if (statusCode == Ydb::StatusIds::SUCCESS) {
+            const auto* v = dynamic_cast<const TProto*>(message);
+            if (v) {
+                describe = *v;
+            } else {
+                statusCode = Ydb::StatusIds::INTERNAL_ERROR;
+                issues.AddIssue(TStringBuilder() << "Unexpected result type " << (message ? message->GetTypeName() : "null"));
+            }
+        }
+
+        NYdb::TStatus status(static_cast<NYdb::EStatus>(statusCode), std::move(issues));
+        typename TResponse::TResult result(std::move(status), std::move(describe));
+        Send(new TResponse(std::move(result)));
+    }
+};
+
 void TLocalProxyActor::Handle(TEvYdbProxy::TEvDescribeTopicRequest::TPtr& ev) {
     YDB_LOG_TRACE("Handle",
         {"ev", ev->Get()->ToString()});
@@ -123,30 +147,8 @@ void TLocalProxyActor::Handle(TEvYdbProxy::TEvDescribeTopicRequest::TPtr& ev) {
     auto request = std::make_unique<Ydb::Topic::DescribeTopicRequest>();
     request->set_path(TStringBuilder() << Database << "/" << path);
 
-    class TDescribeTopicContext: public TCaptureContext {
-    public:
-        using TCaptureContext::TCaptureContext;
-
-        void OnResponse(Ydb::StatusIds::StatusCode statusCode, const google::protobuf::Message* message) override {
-            NYdb::NIssue::TIssues issues;
-            Ydb::Topic::DescribeTopicResult describe;
-            if (statusCode == Ydb::StatusIds::SUCCESS) {
-                const auto* v = dynamic_cast<const Ydb::Topic::DescribeTopicResult*>(message);
-                if (v) {
-                    describe = *v;
-                } else {
-                    statusCode = Ydb::StatusIds::INTERNAL_ERROR;
-                    issues.AddIssue(TStringBuilder() << "Unexpected result type " << message->GetTypeName());
-                }
-            }
-
-            NYdb::TStatus status(static_cast<NYdb::EStatus>(statusCode), std::move(issues));
-            NYdb::NTopic::TDescribeTopicResult result(std::move(status), std::move(describe));
-            Send(new TEvYdbProxy::TEvDescribeTopicResponse(std::move(result)));
-        }
-    };
-
-    auto cb = CreateCallback(std::make_shared<TDescribeTopicContext>(ev->Sender, ev->Cookie));
+    using TContext = TDescribeContext<Ydb::Topic::DescribeTopicResult, TEvYdbProxy::TEvDescribeTopicResponse>;
+    auto cb = CreateCallback(std::make_shared<TContext>(ev->Sender, ev->Cookie));
     NGRpcService::DoDescribeTopicRequest(std::make_unique<TLocalProxyRequest>(path, Database, std::move(request), cb), *this);
 }
 
@@ -162,30 +164,8 @@ void TLocalProxyActor::Handle(TEvYdbProxy::TEvDescribeConsumerRequest::TPtr& ev)
     request->set_include_stats(settings.IncludeStats_);
     request->set_path(TStringBuilder() << Database << "/" << path);
 
-    class TDescribeConsumerContext: public TCaptureContext {
-    public:
-        using TCaptureContext::TCaptureContext;
-
-        void OnResponse(Ydb::StatusIds::StatusCode statusCode, const google::protobuf::Message* message) override {
-            NYdb::NIssue::TIssues issues;
-            Ydb::Topic::DescribeConsumerResult describe;
-            if (statusCode == Ydb::StatusIds::SUCCESS) {
-                const auto* v = dynamic_cast<const Ydb::Topic::DescribeConsumerResult*>(message);
-                if (v) {
-                    describe = *v;
-                } else {
-                    statusCode = Ydb::StatusIds::INTERNAL_ERROR;
-                    issues.AddIssue(TStringBuilder() << "Unexpected result type " << (message ? message->GetTypeName() : "null"));
-                }
-            }
-
-            NYdb::TStatus status(static_cast<NYdb::EStatus>(statusCode), std::move(issues));
-            NYdb::NTopic::TDescribeConsumerResult result(std::move(status), std::move(describe));
-            Send(new TEvYdbProxy::TEvDescribeConsumerResponse(std::move(result)));
-        }
-    };
-
-    auto cb = CreateCallback(std::make_shared<TDescribeConsumerContext>(ev->Sender, ev->Cookie));
+    using TContext = TDescribeContext<Ydb::Topic::DescribeConsumerResult, TEvYdbProxy::TEvDescribeConsumerResponse>;
+    auto cb = CreateCallback(std::make_shared<TContext>(ev->Sender, ev->Cookie));
     if (settings.Deadline_ != NYdb::TDeadline::Max()) {
         const auto remaining = settings.Deadline_.GetTimePoint() - NYdb::TDeadline::Clock::now();
         if (remaining <= std::chrono::microseconds::zero()) {

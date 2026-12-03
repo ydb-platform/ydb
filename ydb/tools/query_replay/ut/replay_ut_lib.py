@@ -110,7 +110,11 @@ def assert_yt_ok(test_case, query, *options):
 
 
 def assert_guc_imported(test_case, output, *, after=None):
-    """Require Replay GUC log (and optionally only the post-retry host)."""
+    """Require Replay GUC log (and optionally only the post-retry host).
+
+    SerializeToString() emits multi-line JSON, so the marker user is usually not
+    on the same line as the `Replay GUC:` prefix.
+    """
     haystack = output
     if after is not None:
         _, found, haystack = output.partition(after)

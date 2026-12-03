@@ -72,11 +72,10 @@ class TestQueryReplaySmoke(unittest.TestCase):
     def test_local_guc_survives_legacy_fallback_retry(self):
         output = assert_local_compile_ok(self, GUC_FALLBACK_RETRY)
         # OptFallback forces NewRBO→legacy retry → StartCompilation twice.
-        # Each call must re-import recorded settings (Replay GUC log with marker).
-        guc_lines = [line for line in output.splitlines() if 'Replay GUC:' in line]
-        self.assertGreaterEqual(len(guc_lines), 2, output)
-        for line in guc_lines:
-            self.assertIn(GUC_MARKER_USER, line, output)
+        # SerializeToString() is multi-line JSON, so look for the marker in the
+        # full log, not only on the "Replay GUC: {" line.
+        self.assertGreaterEqual(output.count('Replay GUC:'), 2, output)
+        self.assertGreaterEqual(output.count(GUC_MARKER_USER), 2, output)
 
     def test_yt_guc_survives_legacy_fallback_retry(self):
         result = run_replay(YT_BINARY, GUC_FALLBACK_RETRY, '--log-level', 'TRACE')

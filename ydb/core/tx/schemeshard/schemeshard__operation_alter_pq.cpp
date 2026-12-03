@@ -740,7 +740,18 @@ public:
         }
 
 <<<<<<< HEAD
+<<<<<<< HEAD
 =======
+=======
+        if (cdcTopic && alter.MergeSize() && tabletConfig.GetSplitByPartitionKey()
+            && context.SS->CdcStreams.at(streamPath.Base()->PathId)->SchemaChanges)
+        {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                "Partitions of a key range CDC topic with schema changes cannot be merged");
+            return result;
+        }
+
+>>>>>>> 647e3cdf1a5 (feat replication : enable KeyRange CDC streams with schema changes (#61626))
         const auto& oldPartition = tabletConfig.GetPartitionConfig();
         const auto& newPartition = newTabletConfig.GetPartitionConfig();
         const bool stopped = !oldPartition.HasMirrorFrom() && !newPartition.HasMirrorFrom();

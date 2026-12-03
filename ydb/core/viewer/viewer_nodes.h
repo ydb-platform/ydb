@@ -115,7 +115,7 @@ class TJsonNodes : public TViewerPipeClient {
     std::unordered_map<TNodeId, TRequestResponse<TEvWhiteboard::TEvTabletStateResponse>> TabletStateResponse;
     std::unordered_map<TNodeId, TRequestResponse<TEvWhiteboard::TEvNodeStateResponse>> PeersStateResponse;
     std::unordered_map<TNodeId, std::unordered_set<TNodeId>> SystemViewerRequest;
-    std::unordered_set<TNodeId> OffloadedTimedOutNodes; // the nodes a proxy was still waiting for when it answered the request about the system state with no data at all
+    std::unordered_set<TNodeId> OffloadedTimedOutNodes;
     std::unordered_map<TNodeId, TRequestResponse<TEvViewer::TEvViewerResponse>> SystemViewerResponse;
     std::unordered_map<TNodeId, TRequestResponse<TEvViewer::TEvViewerResponse>> VDiskViewerResponse;
     std::unordered_map<TNodeId, TRequestResponse<TEvViewer::TEvViewerResponse>> PDiskViewerResponse;
@@ -232,8 +232,8 @@ class TJsonNodes : public TViewerPipeClient {
         bool Problems = false;
         NKikimrWhiteboard::TNodeStateInfo NetworkStateInfo;
         bool Disconnected = false;
-        bool ResponseTimeout = false; // the node was asked and did not answer in time, so its real state is unknown
-        bool HasSystemStateData = false; // the system state of the node was received through at least one response
+        bool ResponseTimeout = false;
+        bool HasSystemStateData = false;
         bool HasDisks = false;
         bool HasPDiskWhiteboardResponse = false;
         bool GotDatabaseFromDatabaseBoardInfo = false;
@@ -1527,12 +1527,6 @@ public:
         return nullptr;
     }
 
-    void AddStorageFilterNotAppliedProblem() {
-        // The nodes of a storage pool or a group are known only from BSC data. Without it the filter
-        // is dropped and the nodes are returned unfiltered, so the client has to be told about that.
-        AddProblem("filter-not-applied");
-    }
-
     void SetNodeDisconnected(TNodeId nodeId) {
         if (TNode* node = FindNode(nodeId)) {
             node->DisconnectNode();
@@ -1542,9 +1536,6 @@ public:
         }
     }
 
-    // A node that did not answer in time is not necessarily down, so the client is told that
-    // its state is unknown. Nothing else about the node is changed here. The data of a node can
-    // arrive through another response (a retry, another proxy), and then there is nothing to report.
     void SetNodeResponseTimeout(TNodeId nodeId) {
         if (TNode* node = FindNode(nodeId)) {
             if (!node->HasSystemStateData) {
@@ -2563,7 +2554,7 @@ public:
             } else {
                 AddProblem("bsc-storage-pools-no-data");
                 if (!FilterStoragePools.empty()) {
-                    AddStorageFilterNotAppliedProblem();
+                    AddProblem("filter-not-applied");
                 }
                 FilterStorageStage = EFilterStorageStage::None;
             }
@@ -2582,7 +2573,7 @@ public:
                 FilterStorageStage = EFilterStorageStage::VSlots;
             } else {
                 AddProblem("bsc-storage-groups-no-data");
-                AddStorageFilterNotAppliedProblem(); // this stage is reached only with a storage pool filter
+                AddProblem("filter-not-applied");
                 FilterStorageStage = EFilterStorageStage::None;
             }
         }
@@ -2616,7 +2607,7 @@ public:
             } else {
                 AddProblem("bsc-storage-slots-no-data");
                 if (!FilterGroupIds.empty()) {
-                    AddStorageFilterNotAppliedProblem();
+                    AddProblem("filter-not-applied");
                 }
             }
             FilterStorageStage = EFilterStorageStage::None;
@@ -2954,9 +2945,7 @@ public:
             TInstant now = TInstant::Now();
             bool hasMemoryDetailed = false;
             std::unordered_set<TNodeId> removeNodes;
-            // The nodes that were asked, directly or through a proxy, and did not answer before the timeout.
-            // They are marked after all the responses are merged: the data of a node can arrive through
-            // another response, and the result must not depend on the order the responses are processed in.
+            // marked after all responses are merged: the data of a node can arrive through another response
             std::unordered_set<TNodeId> timedOutNodes;
             for (const auto& [responseNodeId, response] : SystemViewerResponse) {
                 if (response.IsOk()) {
@@ -2990,7 +2979,6 @@ public:
                 } else {
                     SetNodeDisconnected(responseNodeId);
                     if (IsTimeoutError(response)) {
-                        // the proxy did not answer at all, so nothing is known about any node of its batch
                         timedOutNodes.insert(responseNodeId);
                         auto itRequest = SystemViewerRequest.find(responseNodeId);
                         if (itRequest != SystemViewerRequest.end()) {
@@ -3024,7 +3012,6 @@ public:
                     }
                 }
             }
-            // the nodes from the proxy replies that had no data to process above
             timedOutNodes.insert(OffloadedTimedOutNodes.begin(), OffloadedTimedOutNodes.end());
             for (TNodeId nodeId : timedOutNodes) {
                 SetNodeResponseTimeout(nodeId);
@@ -3353,24 +3340,12 @@ public:
             default:
                 break;
         }
-        // A proxy answers without any payload when none of the nodes it asked has answered. Such a reply is
-        // handled as a wrong one below and the batch is asked again when it still can be, but the nodes
-        // the proxy was still waiting for at its timeout are kept: without a retry nothing else tells about them.
-        // Only the reply to the request about the system state counts: ResponseTimeout is about that request,
-        // and the same reply to the request about tablets, disks or peers tells nothing about it.
         if (ev->Get()->Record.GetAnsweredRequest() == static_cast<ui32>(NKikimrViewer::TEvViewerRequest::kSystemRequest)) {
             for (TNodeId timedOutNodeId : ev->Get()->Record.GetLocationTimedOut().GetNodeId()) {
                 OffloadedTimedOutNodes.insert(timedOutNodeId);
             }
         }
         TString error("WrongResponse");
-        // A proxy answers every request with a reply of its own, and such a reply names its request. While
-        // the batch is kept, it is asked again as a whole, so every pending request to this proxy is finished
-        // with it: a later answer of the proxy would list the same tablets and disks twice. Once the batch
-        // is released by an answer with data, nothing is asked again, and only the named request is finished:
-        // the others are still to be answered, and the reply about the system state is the only one that
-        // tells which nodes the proxy did not wait for. A proxy of an older version does not name the request,
-        // and all its pending requests are finished, as before.
         if (NodeBatches.count(nodeId) == 0) {
             switch (ev->Get()->Record.GetAnsweredRequest()) {
                 case NKikimrViewer::TEvViewerRequest::kSystemRequest:
@@ -3493,15 +3468,11 @@ public:
         FailViewerRequestsForNode(nodeId, error);
     }
 
-    // Fails the pending BSC requests and adds the reason of the failure to Problems. The reply can be sent
-    // from inside this call (when nothing else is awaited), so the reason is added before a failed request
-    // is processed, not after the call. The requests are listed only here: one that is added to the list
-    // later can not lose the reason.
     bool OnBscError(const TString& error, const TString& problem) {
         bool result = false;
         auto fail = [&](auto& response) {
             if (response && response->Error(error)) {
-                AddProblem(problem);
+                AddProblem(problem); // before ProcessResponses(): the reply can be sent from inside it
                 ProcessResponses();
                 RequestDone();
                 result = true;
@@ -3672,33 +3643,20 @@ public:
         }
     }
 
-    void AddNotAppliedProblems() {
-        // An empty list can be neither unfiltered nor unsorted. It is also what is returned when the information
-        // about the database is not available (no-database-info), and "not applied" would only mislead there.
-        if (NodeView.empty()) {
-            return;
-        }
-        // a flag is still set here when the requested operation could not be applied, usually because
-        // the data it needs was not received, so the response is a page of unfiltered / ungrouped / unsorted data
-        //
-        // NeedFilter does not cover the pre-filters (the database, the role of the peers, the storage pools,
-        // groups and disks): while one of them is pending, ApplyFilter() returns before the other filters
-        // and the nodes are returned as they are
-        if (NeedFilter || !PreFilterDone() || FilterStorageStage != EFilterStorageStage::None) {
-            AddProblem("filter-not-applied");
-        }
-        if (NeedGroup) {
-            AddProblem("group-not-applied");
-        }
-        if (NeedSort) {
-            AddProblem("sort-not-applied");
-        }
-    }
-
     void ReplyAndPassAway() override {
         AddEvent("ReplyAndPassAway");
         ApplyEverything();
-        AddNotAppliedProblems();
+        if (!NodeView.empty()) {
+            if (NeedFilter || !PreFilterDone() || FilterStorageStage != EFilterStorageStage::None) {
+                AddProblem("filter-not-applied");
+            }
+            if (NeedGroup) {
+                AddProblem("group-not-applied");
+            }
+            if (NeedSort) {
+                AddProblem("sort-not-applied");
+            }
+        }
         ApplyLimitForced(); // in case we had a problem and don't want to return too much data
         NKikimrViewer::TNodesInfo json;
         for (const auto& batch : OriginalNodeBatches) {

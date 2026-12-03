@@ -1,0 +1,548 @@
+#!/usr/bin/env python3
+# Tests of bridge_offline_failover.py on synthetic configurations (shaped like the ones of distconf_ut.cpp).
+import base64
+import copy
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+try:
+    import yatest.common
+    # ya make -t: run the built program, load the module from the source file (DATA)
+    COMMAND = [yatest.common.binary_path('ydb/tools/bridge_offline_failover/bridge_offline_failover')]
+    SOURCE = yatest.common.source_path('ydb/tools/bridge_offline_failover/bridge_offline_failover.py')
+except ImportError:
+    # plain python3 ut/test_offline_failover.py
+    SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'bridge_offline_failover.py')
+    COMMAND = [sys.executable, SOURCE]
+
+
+def load_module(path):
+    spec = importlib.util.spec_from_file_location('bridge_offline_failover', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+m = load_module(SOURCE)
+
+
+def make_config(pile_names=('pile0', 'pile1'), states=None, inline=True, generation=5, cs_generation=1,
+                primary=1, promoted=None, prev_style='parent'):
+    """Bridged storage config: per pile 3 nodes in 3 DCs, one PDisk each; static bridge proxy group 0 with a
+    mirror-3-dc part in every pile (group 0 itself is the inline part in the first pile when inline=True).
+    PrevConfig is written as SetStorageConfigParent does (prev_style='parent') or as the whole previous configuration,
+    as older ydbd do (prev_style='full')."""
+    n_piles = len(pile_names)
+    states = list(states or ['SYNCHRONIZED'] * n_piles)
+    nodes = []
+    pdisks = []
+    vdisks = []
+    hosts = []
+    groups = []
+    part_ids = []
+    for p in range(n_piles):
+        part_id = 0 if (inline and p == 0) else (p + 1 if not inline else p)
+        part_ids.append(part_id)
+    proxy = {'GroupID': 0, 'GroupGeneration': 1, 'BridgeGroupState': {'Pile': []}}
+    if inline:
+        proxy.update({'ErasureSpecies': 9, 'Rings': []})
+    groups.append(proxy)
+    for p, name in enumerate(pile_names):
+        part = proxy if (inline and p == 0) else {'GroupID': part_ids[p], 'GroupGeneration': 1, 'ErasureSpecies': 9,
+                                                  'Rings': [], 'BridgeProxyGroupId': 0, 'BridgePileId': p + 1}
+        if part is not proxy:
+            groups.append(part)
+        proxy['BridgeGroupState']['Pile'].append({'GroupId': part_ids[p], 'GroupGeneration': 1, 'Stage': 'SYNCED'})
+        for dc in range(3):
+            node_id = p * 3 + dc + 1
+            host = 'host-%s-%d.example' % (name, dc)
+            nodes.append({'Host': host, 'Port': 19001, 'NodeId': node_id,
+                          'Location': {'BridgePileName': name, 'DataCenter': 'dc-%d' % (dc + 1)}})
+            hosts.append({'Key': {'Fqdn': host, 'IcPort': 19001}, 'HostConfigId': '1', 'EnforcedNodeId': node_id})
+            pdisks.append({'NodeID': node_id, 'PDiskID': 1, 'Path': '/dev/disk/by-partlabel/ydb_disk_1',
+                           'PDiskGuid': str(1000 + node_id), 'PDiskCategory': '1'})
+            ring = {'FailDomains': [{'VDiskLocations': [{'NodeID': node_id, 'PDiskID': 1, 'VDiskSlotID': 0,
+                                                          'PDiskGuid': str(1000 + node_id)}]}]}
+            part['Rings'].append(ring)
+            vdisks.append({'VDiskID': {'GroupID': part_ids[p], 'GroupGeneration': 1, 'Ring': dc, 'Domain': 0,
+                                       'VDisk': 0},
+                           'VDiskLocation': {'NodeID': node_id, 'PDiskID': 1, 'VDiskSlotID': 0,
+                                             'PDiskGuid': str(1000 + node_id)}})
+    cs = m.ClusterState({'PerPileState': states, 'PrimaryPile': primary, 'PromotedPile': promoted or primary})
+    # cluster state history: generation 1 from the initial state, then one change per generation
+    cs.generation = 1
+    cs.guid = 0
+    m.update_cluster_state_guid(cs)
+    history = [{'ClusterState': cs.to_json()}]
+    for g in range(2, cs_generation + 1):
+        cs.generation = g
+        m.update_cluster_state_guid(cs)
+        history.append({'ClusterState': cs.to_json()})
+
+    def state_storage():
+        return {'RingGroups': [{'NToSelect': 3, 'Ring': [{'Node': [p * 3 + i + 1]} for i in range(3)],
+                                'BridgePileId': p + 1, 'PileState': 'SYNCHRONIZED'} for p in range(n_piles)],
+                'ClusterStateGeneration': str(cs.generation), 'ClusterStateGuid': str(cs.guid)}
+
+    config = {
+        'Generation': str(generation),
+        'Fingerprint': base64.b64encode(b'fingerprint-%d' % generation).decode(),
+        'BlobStorageConfig': {
+            'ServiceSet': {'PDisks': pdisks, 'VDisks': vdisks, 'Groups': groups, 'AvailabilityDomains': [1]},
+            'DefineHostConfig': [{'HostConfigId': '1', 'Drive': [{'Path': '/dev/disk/by-partlabel/ydb_disk_1'},
+                                                                 {'Path': '/dev/disk/by-partlabel/ydb_disk_2'}]}],
+            'DefineBox': {'BoxId': '1', 'Host': hosts},
+        },
+        'StateStorageConfig': state_storage(),
+        'StateStorageBoardConfig': state_storage(),
+        'SchemeBoardConfig': state_storage(),
+        'AllNodes': nodes,
+        'ClusterUUID': 'test-cluster',
+        'SelfManagementConfig': {'Enabled': True},
+        'ClusterState': cs.to_json(),
+        'ClusterStateDetails': {
+            'UnsyncedHistory': history,
+            'PileRegistry': {'Piles': [{'Name': n} for n in pile_names]},
+        },
+    }
+    prev = copy.deepcopy(config)
+    prev['Generation'] = str(generation - 1)
+    prev['Fingerprint'] = base64.b64encode(b'fingerprint-%d' % (generation - 1)).decode()
+    if prev_style == 'parent':
+        prev = {'Generation': prev['Generation'], 'Fingerprint': prev['Fingerprint'], 'AllNodes': prev['AllNodes']}
+    if prev_style is not None:
+        config['PrevConfig'] = prev
+    return config
+
+
+def run(*argv):
+    p = subprocess.run(COMMAND + list(argv), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       universal_newlines=True)
+    return p.returncode, p.stdout, p.stderr
+
+
+class TestFailover(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def write(self, name, obj):
+        path = os.path.join(self.tmp, name)
+        with open(path, 'w') as f:
+            json.dump(obj, f)
+        return path
+
+    def failover(self, rec, *argv):
+        meta = self.write('meta.json', rec)
+        out = os.path.join(self.tmp, 'out.json')
+        if os.path.exists(out):
+            os.remove(out)
+        code, stdout, stderr = run('failover', '--metadata', meta, '--out', out, *argv)
+        if code:
+            return code, stderr, None
+        with open(out) as f:
+            return code, stderr, json.load(f)['CommittedStorageConfig']
+
+    def test_reset_keeps_donors(self):
+        # port of ResetStaticGroupPilePartsKeepsDonors (distconf_ut.cpp)
+        def vdisk(gid, gen, slot):
+            return {'VDiskID': {'GroupID': gid, 'GroupGeneration': gen, 'Ring': 0, 'Domain': 0, 'VDisk': 0},
+                    'VDiskLocation': {'NodeID': 1, 'PDiskID': 1, 'VDiskSlotID': slot}}
+        config = {'BlobStorageConfig': {'ServiceSet': {
+            'Groups': [{'GroupID': 0, 'GroupGeneration': 2, 'BridgeGroupState': {'Pile': [
+                {'GroupId': 0, 'GroupGeneration': 2, 'Stage': 'SYNCED'},
+                {'GroupId': 1, 'GroupGeneration': 2, 'Stage': 'SYNCED'}]}},
+                {'GroupID': 1, 'GroupGeneration': 2}],
+            'VDisks': [vdisk(0, 2, 1), vdisk(1, 2, 2), dict(vdisk(0, 1, 3), DonorMode={'ErasureSpecies': 0}),
+                       dict(vdisk(1, 1, 4), EntityStatus='DESTROY')]}}}
+        piles = type('P', (), {'name': lambda self, x: str(x)})()
+        m.reset_static_group_pile_parts(config, [2], 7, piles, lambda s: None)
+        ss = config['BlobStorageConfig']['ServiceSet']
+        self.assertEqual([g['GroupGeneration'] for g in ss['Groups']], [3, 3])
+        state = ss['Groups'][0]['BridgeGroupState']['Pile']
+        self.assertEqual(state[0].get('Stage'), 'SYNCED')
+        self.assertNotIn('Stage', state[1])  # BLOCKS
+        self.assertEqual(state[1]['BecameUnsyncedGeneration'], '7')
+        self.assertEqual([p['GroupGeneration'] for p in state], [3, 3])
+        self.assertEqual([v['VDiskID']['GroupGeneration'] for v in ss['VDisks']], [3, 3, 1, 1])
+
+    def check_common(self, base, new, prev_style='parent'):
+        self.assertEqual(int(new['Generation']), int(base['Generation']) + 1)
+        if prev_style == 'parent':
+            prev = {'Generation': base['Generation'], 'Fingerprint': base['Fingerprint'], 'AllNodes': base['AllNodes']}
+        else:
+            prev = copy.deepcopy(base)
+            prev.pop('PrevConfig', None)
+        self.assertEqual(new['PrevConfig'], prev)
+        self.assertNotIn('Fingerprint', new)
+        old_cs = m.ClusterState(base['ClusterState'])
+        cs = m.ClusterState(new['ClusterState'])
+        self.assertEqual(cs.generation, old_cs.generation + 1)
+        probe = cs.copy()
+        probe.guid = old_cs.guid
+        self.assertEqual(cs.guid, m.xxh3_64bits(probe.serialize()))
+        for key in ('StateStorageConfig', 'StateStorageBoardConfig', 'SchemeBoardConfig'):
+            self.assertEqual(new[key]['ClusterStateGeneration'], str(cs.generation))
+            self.assertEqual(new[key]['ClusterStateGuid'], str(cs.guid))
+        return cs
+
+    def test_primary_pile_down(self):
+        for inline in (True, False):
+            base = make_config(inline=inline, cs_generation=3)
+            code, err, new = self.failover({'CommittedStorageConfig': base}, '--pile', 'pile0',
+                                           '--new-primary', 'pile1')
+            self.assertEqual(code, 0, err)
+            cs = self.check_common(base, new)
+            self.assertEqual(cs.per_pile, [m.DISCONNECTED, m.SYNCHRONIZED])
+            self.assertEqual((cs.primary, cs.promoted), (2, 2))
+            self.assertEqual(new['ClusterStateDetails']['PileSyncState'],
+                             [{'BridgePileId': 1, 'BecameUnsyncedGeneration': '4', 'UnsyncedBSC': True}])
+            ss = new['BlobStorageConfig']['ServiceSet']
+            gens = {g['GroupID']: g['GroupGeneration'] for g in ss['Groups']}
+            self.assertEqual(set(gens.values()), {2})  # every part and the proxy bumped once
+            proxy = [g for g in ss['Groups'] if g['GroupID'] == 0][0]
+            piles = proxy['BridgeGroupState']['Pile']
+            self.assertNotIn('Stage', piles[0])
+            self.assertEqual(piles[0]['BecameUnsyncedGeneration'], '4')
+            self.assertEqual(piles[1]['Stage'], 'SYNCED')
+            self.assertEqual([p['GroupGeneration'] for p in piles], [2, 2])
+            self.assertEqual(proxy['BridgeGroupState']['ClusterStateGeneration'], '4')
+            self.assertEqual({v['VDiskID']['GroupGeneration'] for v in ss['VDisks']}, {2})
+            self.assertEqual([r['PileState'] for r in new['StateStorageConfig']['RingGroups']],
+                             ['DISCONNECTED', 'PRIMARY'])
+            hist = new['ClusterStateDetails']['UnsyncedHistory']
+            self.assertEqual(hist[-1]['ClusterState'], new['ClusterState'])
+            self.assertEqual(hist[-1]['UnsyncedPiles'], [1])  # pile 2 trimmed: in config quorum before and after
+
+    def test_primary_down_without_new_primary(self):
+        code, err, _ = self.failover({'CommittedStorageConfig': make_config()}, '--pile', 'pile0')
+        self.assertEqual(code, 1)
+        self.assertIn('one primary pile', err)
+
+    def test_secondary_down(self):
+        base = make_config()
+        code, err, new = self.failover({'CommittedStorageConfig': base}, '--pile', 'pile1')
+        self.assertEqual(code, 0, err)
+        cs = self.check_common(base, new)
+        self.assertEqual(cs.per_pile, [m.SYNCHRONIZED, m.DISCONNECTED])
+        self.assertEqual((cs.primary, cs.promoted), (1, 1))
+        self.assertEqual([r['PileState'] for r in new['SchemeBoardConfig']['RingGroups']],
+                         ['PRIMARY', 'DISCONNECTED'])
+
+    def test_unknown_pile(self):
+        code, err, _ = self.failover({'CommittedStorageConfig': make_config()}, '--pile', 'nope')
+        self.assertEqual(code, 1)
+        self.assertIn('Invalid pile name', err)
+
+    def test_three_piles_source_lost(self):
+        base = make_config(pile_names=('a', 'b', 'c'), states=['SYNCHRONIZED', 'SYNCHRONIZED', 'NOT_SYNCHRONIZED_2'],
+                           inline=False)
+        base['ClusterStateDetails']['PileSyncState'] = [{'BridgePileId': 3, 'BecameUnsyncedGeneration': '1'}]
+        code, err, new = self.failover({'CommittedStorageConfig': base}, '--pile', 'a', '--new-primary', 'b')
+        self.assertEqual(code, 0, err)
+        cs = self.check_common(base, new)
+        self.assertEqual(cs.per_pile, [m.DISCONNECTED, m.SYNCHRONIZED, m.NOT_SYNCHRONIZED_2])
+        sync = new['ClusterStateDetails']['PileSyncState']
+        self.assertEqual([s['BridgePileId'] for s in sync], [1, 3])  # pile 3 restarts its sync
+        self.assertTrue(all(s['UnsyncedBSC'] for s in sync))
+        piles = [g for g in new['BlobStorageConfig']['ServiceSet']['Groups'] if g['GroupID'] == 0][0][
+            'BridgeGroupState']['Pile']
+        self.assertEqual(['Stage' in p for p in piles], [False, True, False])
+        self.assertEqual([r['PileState'] for r in new['StateStorageConfig']['RingGroups']],
+                         ['DISCONNECTED', 'PRIMARY', 'NOT_SYNCHRONIZED'])
+
+    def test_two_piles_down(self):
+        base = make_config(pile_names=('a', 'b', 'c'))
+        code, err, new = self.failover({'CommittedStorageConfig': base}, '--pile', 'a', '--pile', 'b',
+                                       '--new-primary', 'c')
+        self.assertEqual(code, 0, err)
+        cs = self.check_common(base, new)
+        self.assertEqual(cs.per_pile, [m.DISCONNECTED, m.DISCONNECTED, m.SYNCHRONIZED])
+        self.assertEqual(cs.primary, 3)
+
+    def test_full_prev_config(self):
+        # older ydbd (stable-26-3-1-28-bridge) keep the whole parent configuration in PrevConfig
+        base = make_config(cs_generation=3, prev_style='full')
+        code, err, new = self.failover({'CommittedStorageConfig': base}, '--pile', 'pile0', '--new-primary', 'pile1')
+        self.assertEqual(code, 0, err)
+        cs = self.check_common(base, new, prev_style='full')
+        self.assertEqual(cs.per_pile, [m.DISCONNECTED, m.SYNCHRONIZED])
+        self.assertIn('PrevConfig: the whole base configuration (as in the base configuration)', err)
+        # the same result as with the short PrevConfig, except PrevConfig itself
+        short = make_config(cs_generation=3)
+        code, err, new_short = self.failover({'CommittedStorageConfig': short}, '--pile', 'pile0',
+                                             '--new-primary', 'pile1')
+        self.assertEqual(code, 0, err)
+        self.assertIn('PrevConfig: generation, fingerprint and nodes of the base (as in the base configuration)', err)
+        del new['PrevConfig']
+        del new_short['PrevConfig']
+        self.assertEqual(new, new_short)
+
+    def test_prev_config_option(self):
+        base = make_config(prev_style=None)
+        code, err, _ = self.failover({'CommittedStorageConfig': base}, '--pile', 'pile1')
+        self.assertEqual(code, 1)
+        self.assertIn('--prev-config', err)
+        code, err, new = self.failover({'CommittedStorageConfig': base}, '--pile', 'pile1', '--prev-config', 'parent')
+        self.assertEqual(code, 0, err)
+        self.check_common(base, new)
+        self.assertIn('given by --prev-config', err)
+        code, err, new = self.failover({'CommittedStorageConfig': make_config()}, '--pile', 'pile1',
+                                       '--prev-config', 'full')
+        self.assertEqual(code, 0, err)
+        self.assertIn('ServiceSet', new['PrevConfig']['BlobStorageConfig'])
+
+    def test_hot_standby_pile_stays(self):
+        base = make_config(pile_names=('a', 'b', 'c'), states=['SYNCHRONIZED', 'SYNCHRONIZED', 'HOT_STANDBY'],
+                           inline=False)
+        sync = {'BridgePileId': 3, 'BecameUnsyncedGeneration': '1', 'UnsyncedBSC': True}
+        base['ClusterStateDetails']['PileSyncState'] = [sync]
+        base['ClusterStateDetails']['PileRegistry']['RequiredFeatureLevel'] = 6
+        code, err, new = self.failover({'CommittedStorageConfig': base}, '--pile', 'a', '--new-primary', 'b')
+        self.assertEqual(code, 0, err)
+        cs = self.check_common(base, new)
+        self.assertEqual(cs.per_pile, [m.DISCONNECTED, m.SYNCHRONIZED, m.HOT_STANDBY])
+        self.assertEqual(new['ClusterState']['PerPileState'], ['DISCONNECTED', 'SYNCHRONIZED', 'HOT_STANDBY'])
+        # the standby pile is out of the data quorum already: its sync is not restarted
+        self.assertEqual(new['ClusterStateDetails']['PileSyncState'],
+                         [sync, {'BridgePileId': 1, 'BecameUnsyncedGeneration': '2', 'UnsyncedBSC': True}])
+        self.assertEqual([r['PileState'] for r in new['StateStorageConfig']['RingGroups']],
+                         ['DISCONNECTED', 'PRIMARY', 'DISCONNECTED'])
+        self.assertEqual(new['ClusterStateDetails']['PileRegistry']['RequiredFeatureLevel'], 6)
+        self.assertNotIn('required bridge feature level', err)
+        # neither the down pile nor the standby one takes part in the configuration quorum
+        self.assertEqual(new['ClusterStateDetails']['UnsyncedHistory'][-1]['UnsyncedPiles'], [1, 3])
+
+    def test_hot_standby_feature_level(self):
+        base = make_config(pile_names=('a', 'b', 'c'), states=['SYNCHRONIZED', 'SYNCHRONIZED', 'HOT_STANDBY'])
+        code, err, new = self.failover({'CommittedStorageConfig': base}, '--pile', 'a', '--new-primary', 'b')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(new['ClusterStateDetails']['PileRegistry']['RequiredFeatureLevel'], 6)
+        self.assertIn('required bridge feature level 0 -> 6', err)
+
+    def test_newer_proposal_requires_choice(self):
+        base = make_config()
+        proposed = copy.deepcopy(base)
+        proposed['Generation'] = '6'
+        rec = {'CommittedStorageConfig': base, 'ProposedStorageConfig': proposed}
+        code, err, _ = self.failover(rec, '--pile', 'pile1')
+        self.assertEqual(code, 1)
+        self.assertIn('--base', err)
+        code, err, new = self.failover(rec, '--pile', 'pile1', '--base', 'committed')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(new['Generation'], '7')  # above every generation seen
+
+    def test_min_generation(self):
+        code, err, new = self.failover({'CommittedStorageConfig': make_config()}, '--pile', 'pile1',
+                                       '--min-generation', '100')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(new['Generation'], '100')
+
+    def test_suspended_new_primary(self):
+        base = make_config(pile_names=('a', 'b', 'c'), states=['SYNCHRONIZED', 'SYNCHRONIZED', 'SUSPENDED'])
+        code, err, _ = self.failover({'CommittedStorageConfig': base}, '--pile', 'a', '--new-primary', 'c')
+        self.assertEqual(code, 1)
+        self.assertIn('suspended', err)
+
+    def test_guid_chain_mismatch_detected(self):
+        base = make_config(cs_generation=3)
+        base['ClusterState']['Guid'] = '12345'
+        code, err, _ = self.failover({'CommittedStorageConfig': base}, '--pile', 'pile1')
+        self.assertEqual(code, 1)
+        self.assertIn('Guid check failed', err)
+        # both states and the Guid the script computes are shown, so the admin can hand them over
+        self.assertIn('the script computes', err)
+        self.assertIn('generation 2, ClusterStateDetails.UnsyncedHistory[1].ClusterState: {', err)
+        self.assertIn('generation 3, ClusterState: {', err)
+        self.assertIn('"Guid": "12345"', err)
+        # the developers may go on anyway
+        code, err, new = self.failover({'CommittedStorageConfig': base}, '--pile', 'pile1', '--skip-guid-check')
+        self.assertEqual(code, 0, err)
+        self.assertIn('WARNING: Guid check failed', err)
+        self.assertEqual(new['ClusterState']['Generation'], '4')
+
+    def test_unexpected_changes(self):
+        base = make_config()
+        new = copy.deepcopy(base)
+        new['Generation'] = '6'
+        new['NewTopLevel'] = {'X': 1}
+        new['ClusterStateDetails']['PileRegistry']['Piles'][0]['Name'] = 'renamed'
+        with self.assertRaises(m.Fail) as ctx:
+            m.self_check(base, new, None)
+        text = str(ctx.exception)
+        self.assertIn('--skip-changes-check', text)
+        self.assertIn('/NewTopLevel\n    before: (absent)\n    after:  {"X": 1}', text)
+        self.assertIn('/ClusterStateDetails/PileRegistry/Piles/0/Name\n    before: "pile0"\n    after:  "renamed"',
+                      text)
+        m.self_check(base, new, None, skip_changes_check=True)  # accepted with a warning
+
+    def test_unknown_cluster_state_field(self):
+        base = make_config(cs_generation=3)
+        base['ClusterState']['NewField'] = 7
+        code, err, _ = self.failover({'CommittedStorageConfig': base}, '--pile', 'pile1')
+        self.assertEqual(code, 1)
+        self.assertIn('fields unknown to this script', err)
+        self.assertIn('ClusterState has NewField', err)
+        self.assertNotIn('Guid check failed', err)
+        # with --skip-guid-check the field is kept in the new state and its history entry
+        code, err, new = self.failover({'CommittedStorageConfig': base}, '--pile', 'pile1', '--skip-guid-check')
+        self.assertEqual(code, 0, err)
+        self.assertIn('kept unchanged', err)
+        self.assertEqual(new['ClusterState']['NewField'], 7)
+        self.assertEqual(new['ClusterState']['Generation'], '4')
+        self.assertEqual(new['ClusterStateDetails']['UnsyncedHistory'][-1]['ClusterState']['NewField'], 7)
+
+    def test_plan_and_choose(self):
+        base = make_config(cs_generation=2)
+        older = copy.deepcopy(base)
+        older['Generation'] = '4'
+        older['Fingerprint'] = base64.b64encode(b'older').decode()
+        files = []
+        for n in base['AllNodes']:
+            host = n['Host']
+            rec = {'CommittedStorageConfig': base if n['NodeId'] != 2 else older}
+            if n['NodeId'] in (1, 2, 3, 4, 5):
+                files.append((host, '/dev/disk/by-partlabel/ydb_disk_1', self.write('%s.json' % host, rec)))
+            else:
+                files.append((host, '/dev/disk/by-partlabel/ydb_disk_1', ''))
+        index = os.path.join(self.tmp, 'index.tsv')
+        with open(index, 'w') as f:
+            for row in files:
+                f.write('\t'.join(row) + '\n')
+        code, out, err = run('plan', '--metadata', files[0][2])
+        self.assertEqual(code, 0, err)
+        self.assertIn('static group 0', out)
+        # pile0 down: pile1 has only 2 of 3 static PDisks read -- enough (majority)
+        code, out, err = run('choose', '--index', index, '--pile', 'pile0')
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('generation 5', out)
+        self.assertIn('Chosen: committed', out)
+        # pile1 down: pile0 has 3 of 3 read
+        code, out, err = run('choose', '--index', index, '--pile', 'pile1')
+        self.assertEqual(code, 0, out + err)
+        # nothing down: pile1 still needs a majority, it has 2 of 3
+        with open(index, 'w') as f:
+            for i, row in enumerate(files):
+                f.write('\t'.join(row if i != 4 else (row[0], row[1], '')) + '\n')
+        # an error, but the best choice among the PDisks read is still given
+        code, out, err = run('choose', '--index', index, '--pile', 'pile0')
+        self.assertEqual(code, 1, out + err)
+        self.assertIn('NOT ENOUGH', out)
+        self.assertIn('ERROR: not enough PDisks read', err)
+        self.assertIn('Chosen: committed', out)
+        self.assertIn('Next: bridge_offline_failover.py failover --metadata', out)
+
+    def write_index(self, rows):
+        index = os.path.join(self.tmp, 'index.tsv')
+        with open(index, 'w') as f:
+            for row in rows:
+                f.write('\t'.join(row) + '\n')
+        return index
+
+    def test_plan_lists_only_readable_piles(self):
+        base = make_config(cs_generation=2)
+        f = self.write('first.json', {'CommittedStorageConfig': base})
+        code, out, err = run('plan', '--metadata', f, '--pile', 'pile0', '--tsv')
+        self.assertEqual(code, 0, err)
+        piles = set(line.split('\t')[0] for line in out.splitlines())
+        self.assertEqual(piles, {'pile1'})
+        code, out, err = run('plan', '--metadata', f, '--pile', 'pile0')
+        self.assertEqual(code, 0, err)
+        self.assertIn('down (--pile): do not read its PDisks', out)
+
+    def test_choose_diverged_proposal(self):
+        base = make_config(cs_generation=2)
+        # a proposal of generation 6 that may have been accepted (it is on every PDisk) but follows generation 4
+        proposed = copy.deepcopy(base)
+        proposed['Generation'] = '6'
+        proposed['Fingerprint'] = base64.b64encode(b'diverged').decode()
+        proposed['PrevConfig'] = {'Generation': '4', 'Fingerprint': base64.b64encode(b'gen4').decode()}
+        rows = []
+        for n in base['AllNodes']:
+            host = n['Host']
+            rec = {'CommittedStorageConfig': base, 'ProposedStorageConfig': proposed}
+            rows.append((host, '/dev/disk/by-partlabel/ydb_disk_1', self.write('%s.json' % host, rec)))
+        index = self.write_index(rows)
+        code, out, err = run('choose', '--index', index, '--pile', 'pile0')
+        self.assertEqual(code, 1, out + err)
+        self.assertIn('does not follow the newest committed configuration', err)
+        self.assertIn('--ignore-diverged-proposals', err)
+        code, out, err = run('choose', '--index', index, '--pile', 'pile0', '--ignore-diverged-proposals')
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('ignored (--ignore-diverged-proposals)', err)
+        self.assertIn('Chosen: committed', out)
+        # or go on with that proposal, and failover builds on it by the printed command
+        fp = m.fingerprint_hex(proposed)
+        self.assertIn('--use-proposed-fingerprint %s' % fp, run('choose', '--index', index, '--pile', 'pile0')[2])
+        code, out, err = run('choose', '--index', index, '--pile', 'pile0', '--use-proposed-fingerprint', fp)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('Chosen: proposed', out)
+        self.assertIn('--base proposed', out)
+        meta = [line.split()[4] for line in out.splitlines() if line.startswith('Next:')][0]
+        new_file = os.path.join(self.tmp, 'new.json')
+        code, _, err = run('failover', '--metadata', meta, '--base', 'proposed', '--pile', 'pile0',
+                           '--new-primary', 'pile1', '--out', new_file)
+        self.assertEqual(code, 0, err)
+        with open(new_file) as f:
+            new = json.load(f)['CommittedStorageConfig']
+        self.assertEqual(new['Generation'], '7')
+        self.assertEqual(new['PrevConfig']['Generation'], '6')
+        code, _, err = run('choose', '--index', index, '--pile', 'pile0', '--use-proposed-fingerprint', 'ff')
+        self.assertEqual(code, 1)
+        self.assertIn('no ProposedStorageConfig with fingerprint ff', err)
+
+    def test_self_check_skip(self):
+        base = make_config()
+        new = copy.deepcopy(base)  # the same generation: the server would refuse such an update
+        with self.assertRaises(m.Fail) as ctx:
+            m.self_check(base, new, None)
+        self.assertIn('invalid proposed config generation: 5 after 5', str(ctx.exception))
+        self.assertIn('--skip-self-check', str(ctx.exception))
+        m.self_check(base, new, None, skip_self_check=True)  # accepted with a warning
+
+    def test_choose_ignores_down_pile_disks(self):
+        base = make_config(cs_generation=2)
+        # a newer configuration of the same generation on a disk of the down pile must not take part
+        other = copy.deepcopy(base)
+        other['Fingerprint'] = base64.b64encode(b'split-brain').decode()
+        rows = []
+        for n in base['AllNodes']:
+            host = n['Host']
+            rec = {'CommittedStorageConfig': other if host.startswith('host-pile0') else base}
+            rows.append((host, '/dev/disk/by-partlabel/ydb_disk_1', self.write('%s.json' % host, rec)))
+        index = self.write_index(rows)
+        code, out, err = run('choose', '--index', index, '--pile', 'pile0')
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('used: 3', out)
+        self.assertIn('not used', out)
+        self.assertIn('Chosen: committed', out)
+
+    def test_choose_conflict_and_force(self):
+        base = make_config(cs_generation=2)
+        other = copy.deepcopy(base)
+        other['Fingerprint'] = base64.b64encode(b'other').decode()
+        other['ClusterState']['Generation'] = '7'
+        rows = []
+        for n in base['AllNodes']:
+            host = n['Host']
+            rec = {'CommittedStorageConfig': other if host == 'host-pile1-2.example' else base}
+            rows.append((host, '/dev/disk/by-partlabel/ydb_disk_1', self.write('%s.json' % host, rec)))
+        index = self.write_index(rows)
+        code, out, err = run('choose', '--index', index, '--pile', 'pile0')
+        self.assertEqual(code, 1)
+        self.assertIn('conflicting committed configurations', err)
+        self.assertIn('/ClusterState/Generation', err)
+        self.assertIn('host-pile1-2.example.json', err)
+        fp = base64.b64decode(other['Fingerprint']).hex()
+        code, out, err = run('choose', '--index', index, '--pile', 'pile0', '--force-use-fingerprint', fp)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('host-pile1-2.example.json', out.split('Chosen:')[1])
+        self.assertIn('--force-use-fingerprint', err)
+
+
+if __name__ == '__main__':
+    unittest.main()

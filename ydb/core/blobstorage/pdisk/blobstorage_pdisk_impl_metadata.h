@@ -102,7 +102,8 @@ namespace NKikimr::NPDisk::NMeta {
         TStoredMetadata StoredMetadata; // the one that is persistently stored
         std::deque<std::unique_ptr<TRequestBase>> Requests; // requests pending; the first one is in flight
         bool WriteInFlight = false;
-        bool MetadataStateUncertain = false;
+        bool ScanHasUnknownSequence = false;
+        std::optional<ui64> UnconfirmedSequence;
         ui64 NextSequenceNumber = 1;
     };
 

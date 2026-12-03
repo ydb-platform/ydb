@@ -31,7 +31,7 @@ namespace NKikimr::NPDisk {
 
             void Exec(TActorSystem *actorSystem) override {
                 if (Result != EIoResult::Ok) {
-                    Req->MetadataUnreadable = true;
+                    Req->UnknownSequenceNumber = !Req->Header.has_value();
                     Req->ErrorReason = std::move(ErrorReason);
                     PDisk->InputRequest(Req.release());
                     return Release(actorSystem);
@@ -45,8 +45,15 @@ namespace NKikimr::NPDisk {
                 // obtain the header and decrypt its encrypted part, then validate the hash
                 TMetadataHeader *header = reinterpret_cast<TMetadataHeader*>(GetBuffer());
                 header->Encrypt(cypher);
-                if (header->CheckHash((ui64*)(void*)&PDisk->Format.ChunkKey)) {
-                    Req->MetadataUnreadable = true;
+                const bool validHeader = header->CheckHash((ui64*)(void*)&PDisk->Format.ChunkKey);
+                if (Req->Header && (!validHeader || std::memcmp(&*Req->Header, header, sizeof(*header)) != 0)) {
+                    if (validHeader && header->SequenceNumber > Req->Header->SequenceNumber) {
+                        Req->Header = *header;
+                    }
+                    Req->UnknownSequenceNumber = true;
+                    Req->ErrorReason = "metadata slot header changed between reads";
+                } else if (validHeader) {
+                    Req->Header = *header;
                     const ui64 total = sizeof(TMetadataHeader) + ui64(header->Length);
                     const auto& format = PDisk->Format;
                     const ui32 slotBytes = format.ChunkSize / (2 * format.SectorSize) * format.SectorSize;
@@ -56,9 +63,7 @@ namespace NKikimr::NPDisk {
                         // already have all the buffer
                         header->EncryptData(cypher);
                         if (header->CheckDataHash()) {
-                            Req->MetadataUnreadable = false;
                             Req->ErrorReason = {};
-                            Req->Header = *header;
                             Req->Payload = TRcBuf(TRcBuf::Piece, reinterpret_cast<const char*>(header + 1), header->Length, Buffer);
                         } else {
                             Req->ErrorReason = "metadata slot header passes validation, data does not -- corrupt data on disk";
@@ -410,11 +415,14 @@ namespace NKikimr::NPDisk {
                     {"errorReason", request.ErrorReason},
                     {"payloadSize", request.Payload.size()});
 
-                Meta.MetadataStateUncertain |= request.MetadataUnreadable;
                 if (request.ErrorReason) { // we couldn't read the slot -- mark it as a free one
+                    Meta.ScanHasUnknownSequence |= request.UnknownSequenceNumber;
+                    if (request.Header) {
+                        Meta.UnconfirmedSequence = Max(Meta.UnconfirmedSequence.value_or(0), ui64(request.Header->SequenceNumber));
+                    }
                     it->second = NMeta::ESlotState::FREE;
                 } else {
-                    formatted.Parts.emplace_back(request.Key, request.Header, std::move(request.Payload));
+                    formatted.Parts.emplace_back(request.Key, *request.Header, std::move(request.Payload));
                     it->second = NMeta::ESlotState::PROCESSED;
                 }
 
@@ -433,7 +441,8 @@ namespace NKikimr::NPDisk {
 
         std::sort(formatted.Parts.begin(), formatted.Parts.end());
         Meta.StoredMetadata.emplace<NMeta::TNoMetadata>(); // for the case when we find nothing
-        Meta.NextSequenceNumber = formatted.Parts.empty() ? 1 : formatted.Parts.back().Header.SequenceNumber + 1;
+        const ui64 lastReadableSequence = formatted.Parts.empty() ? 0 : formatted.Parts.back().Header.SequenceNumber;
+        Meta.NextSequenceNumber = Max(lastReadableSequence, Meta.UnconfirmedSequence.value_or(0)) + 1;
 
         auto markSlots = [&](auto begin, auto end, NMeta::ESlotState newState) {
             for (auto it = begin; it != end; ++it) {
@@ -468,6 +477,9 @@ namespace NKikimr::NPDisk {
                 markSlots(it, endIt, NMeta::ESlotState::OCCUPIED);
                 markSlots(endIt, formatted.Parts.rend(), NMeta::ESlotState::FREE);
                 Meta.StoredMetadata.emplace<TRcBuf>(buffer);
+                if (Meta.UnconfirmedSequence && *Meta.UnconfirmedSequence < sequenceNumber) {
+                    Meta.UnconfirmedSequence.reset();
+                }
                 break;
             } else { // no, we have to drop this sequence and proceed with the lower one
                 markSlots(it, endIt, NMeta::ESlotState::FREE);
@@ -584,7 +596,7 @@ namespace NKikimr::NPDisk {
 
         if (write.ExpectedMetadata) {
             const auto *actual = std::get_if<TRcBuf>(&Meta.StoredMetadata);
-            const bool known = !Meta.MetadataStateUncertain &&
+            const bool known = !Meta.ScanHasUnknownSequence && !Meta.UnconfirmedSequence &&
                 (actual || std::holds_alternative<NMeta::TNoMetadata>(Meta.StoredMetadata));
             if (!known || !MetadataMatches(*write.ExpectedMetadata, actual)) {
                 const auto guid = std::holds_alternative<NMeta::TFormatted>(Meta.State)
@@ -747,8 +759,9 @@ namespace NKikimr::NPDisk {
 
         if (request.Success) { // update persisted metadata cache in memory
             Meta.StoredMetadata.emplace<TRcBuf>(std::move(write.Metadata));
+            Meta.UnconfirmedSequence.reset();
         } else {
-            Meta.MetadataStateUncertain = true;
+            Meta.UnconfirmedSequence = Meta.NextSequenceNumber - 1;
         }
 
         PCtx->ActorSystem->Send(write.Sender, new TEvWriteMetadataResult(request.Success ? EPDiskMetadataOutcome::OK :

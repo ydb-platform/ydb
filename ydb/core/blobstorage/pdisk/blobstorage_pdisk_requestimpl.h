@@ -1174,8 +1174,8 @@ class TInitialReadMetadataResult : public TRequestBase {
 public:
     const NMeta::TSlotKey Key;
     std::optional<TString> ErrorReason;
-    bool MetadataUnreadable = false;
-    TMetadataHeader Header;
+    bool UnknownSequenceNumber = false;
+    std::optional<TMetadataHeader> Header;
     TRcBuf Payload;
 
     TInitialReadMetadataResult(NMeta::TSlotKey key, TAtomicBase reqIdx)

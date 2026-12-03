@@ -1910,6 +1910,9 @@ public:
     }
 
     void Handle(NPDisk::TEvWriteMetadata::TPtr& ev) {
+        if (Impl.IsDiskReadOnly) {
+            return ErrorHandle(ev);
+        }
         auto* msg = ev->Get();
         auto& current = *Impl.Metadata;
         if (msg->ExpectedMetadata && !NPDisk::MetadataMatches(*msg->ExpectedMetadata, current ? &*current : nullptr)) {

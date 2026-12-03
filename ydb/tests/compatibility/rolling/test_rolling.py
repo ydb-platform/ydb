@@ -1,8 +1,11 @@
 # -*- coding: utf-8 -*-
+import copy
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
+import grpc
 import pytest
 import requests
 
@@ -11,6 +14,8 @@ import yatest
 from ydb.tests.library.compatibility.fixtures import RollingUpgradeAndDowngradeFixture
 from ydb.tests.library.compatibility import fixtures as compatibility
 from ydb.tests.library.common.types import Erasure
+from ydb.tests.library.common.wait_for import wait_for
+from ydb.tests.library.harness.util import LogLevels
 from ydb.tests.oss.ydb_sdk_import import ydb
 
 
@@ -101,6 +106,96 @@ class TestRolling(RollingUpgradeAndDowngradeFixture):
             time.sleep(5)
 
         run.kill()
+
+
+class TestIamDelegationRolling(RollingUpgradeAndDowngradeFixture):
+    @pytest.fixture(
+        autouse=True, params=[compatibility.inter_stable_binary_path],
+        ids=[f"rolling_{compatibility.inter_stable_name}_to_current"],
+    )
+    def base_setup(self, request, tmp_path):
+        if not compatibility.inter_stable_name.startswith("stable-"):
+            pytest.skip("IAM delegation rollout requires a stable starting release")
+        source_binary = "ydb/apps/ydbd/ydbd"
+        if os.getenv("YDB_DRIVER_BINARY") != source_binary:
+            if compatibility.current_name != "current":
+                pytest.skip("Set YDB_COMPAT_TARGET_REF=current for the IAM rollout with a custom driver")
+            # The compatibility target bundles ydbd from this checkout even with a prebuilt driver.
+            source_binary = "ydb/tests/library/compatibility/binaries/ydbd-target"
+        self.all_binary_paths = [request.param, yatest.common.binary_path(source_binary)]
+        self.positional_config = tmp_path / "startup.pb.txt"
+        self.positional_config.write_text("ChannelProfileConfig {}\n")
+        yield from self.setup_cluster(
+            nodes=3, erasure=Erasure.NONE, separate_node_configs=True,
+            positional_config_path=str(self.positional_config),
+        )
+
+    def _wait_for_readiness(self, *, probe_data=True):
+        super()._wait_for_readiness(probe_data=probe_data)
+        # An SDK session can succeed through a peer while a restarted node is still down.
+        for node in self.cluster.nodes.values():
+            with grpc.insecure_channel(node.endpoint) as channel:
+                grpc.channel_ready_future(channel).result(timeout=60)
+
+    @staticmethod
+    def service_started(log_path, endpoint=b""):
+        with log_path.open("rb") as log:
+            return any(b"Delegation service started" in line and endpoint in line for line in log)
+
+    def test_iam_startup_config(self):
+        nodes = self.cluster.nodes
+        original = nodes[1].read_node_config()
+        original_proto = self.positional_config.read_bytes()
+        steps = self.roll()
+        next(steps)  # All nodes on the previous version, reading both original files.
+        for node in nodes.values():
+            next(steps)
+            assert node.binary_path == self.all_binary_paths[1]
+
+        # Every reader now supports IamConfig. Nodes 2 and 3 use the positional
+        # protobuf, and node 1 overrides its endpoint with explicit YAML.
+        self.positional_config.write_text(
+            'IamConfig { SystemTokenName: "offline-test" ServiceControlEndpoint: "127.0.0.1:1" EnableSsl: false }\n'
+            'ReplicationConfig { IamServiceControl { ServiceId: "ydb" MicroserviceId: "data-plane" '
+            'ResourceType: "resource-manager.cloud" } }\n'
+        )
+        config = copy.deepcopy(original)
+        config.setdefault("auth_config", {}).setdefault("token_manager", {})["enable"] = True
+        config["log_config"]["entry"].append({"component": "IAM_DELEGATION", "level": int(LogLevels.INFO)})
+        yaml_iam = {
+            "service_control_endpoint": "127.0.0.1:2",
+            "system_token_name": "offline-test",
+            "enable_ssl": False,
+        }
+        inactive_logs = []
+        for phase, enabled in (("staged", False), ("enabled", True), ("disabled", False)):
+            config["feature_flags"]["enable_iam_delegation_secrets"] = enabled
+            self.cluster.overwrite_configs(config)
+            self.cluster.overwrite_configs(dict(config, iam_config=yaml_iam), node_ids=[1])
+            for node in nodes.values():
+                self.stop_driver()
+                node.stop()
+                node.set_log_file_prefix(f"logfile_iam_{phase}_")
+                node.start()
+                self._wait_for_readiness()
+                log_path = Path(node.ydbd_log_file_path)
+                if enabled:
+                    endpoint = b"127.0.0.1:2" if node.node_id == 1 else b"127.0.0.1:1"
+                    assert wait_for(
+                        lambda: self.service_started(log_path, endpoint),
+                        timeout_seconds=30,
+                    ), f"Missing IAM service startup with {endpoint!r} in {log_path}"
+                else:
+                    inactive_logs.append(log_path)
+
+        self.cluster.overwrite_configs(original)
+        self.positional_config.write_bytes(original_proto)
+        for node in nodes.values():
+            next(steps)
+            assert node.binary_path == self.all_binary_paths[0]
+        # All staged and disabled processes have exited and flushed their logs.
+        for log_path in inactive_logs:
+            assert not self.service_started(log_path), log_path
 
 
 class TestReplicationForceDropRolling(compatibility.RollingDowngradeAndUpgradeFixture):

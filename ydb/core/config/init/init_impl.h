@@ -6,6 +6,7 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/driver/driver.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/config/config.h>
 
+#include <ydb/core/base/iam_config.h>
 #include <ydb/core/base/location.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/driver_lib/run/config.h>
@@ -1351,6 +1352,13 @@ public:
         Option("incrhuge-file", TCfg::TIncrHugeConfigFieldTag{});
         Option("alloc-file", TCfg::TAllocatorConfigFieldTag{});
         Option("fq-file", TCfg::TFederatedQueryConfigFieldTag{});
+        Option(nullptr, TCfg::TIamConfigFieldTag{});
+        // In positional files only IAM delegation consumes these replication defaults.
+        // A replication section already loaded from YAML or CMS supplies its own defaults at startup.
+        if (AppConfig.HasIamConfig() && !AppConfig.HasReplicationConfig() && BaseConfig.GetReplicationConfig().HasIamServiceControl()) {
+            NIamDelegation::ApplyIamServiceControlDefaults(*AppConfig.MutableIamConfig(), BaseConfig.GetReplicationConfig().GetIamServiceControl());
+            ConfigUpdateTracer.AddUpdate(TCfg::kIamConfigFieldNumber, TConfigItemInfo::EUpdateKind::MutableConfigPartFromBaseConfig);
+        }
         Option(nullptr, TCfg::TTracingConfigFieldTag{});
         Option(nullptr, TCfg::TFailureInjectionConfigFieldTag{});
 

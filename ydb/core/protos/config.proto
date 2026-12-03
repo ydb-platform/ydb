@@ -3741,6 +3741,31 @@ message TUdfStoreConfig {
     optional uint32 WasmCompileWorkerRetentionSeconds = 16 [default = 86400];
 }
 
+// Identity of YDB as a Yandex Cloud service and the IAM endpoints it calls as that service.
+// Used by the IAM delegation secrets (IAM_DELEGATION secrets of external data sources).
+// TokenServiceEndpoint, ServiceId, MicroserviceId and ResourceType fall back to
+// ReplicationConfig.IamServiceControl when left empty here, so a cluster that already has that
+// section configured needs ServiceControlEndpoint and SystemTokenName for delegation.
+message TIamConfig {
+    // IAM Token Service endpoint. The delegation service gets credentials from the token manager.
+    optional string TokenServiceEndpoint = 1;
+    // IAM control plane, serves ServiceControlService and OperationService
+    // (iam.private-api.<env>:4283). A different service from the token service above.
+    optional string ServiceControlEndpoint = 2;
+    optional string ServiceId = 3;          // "ydb"
+    optional string MicroserviceId = 4;     // "data-plane"
+    optional string ResourceType = 5;       // "resource-manager.cloud"
+    // TLS for ServiceControlEndpoint, independent of the replication token-service endpoint.
+    optional bool EnableSsl = 6 [default = true];
+    // Reserved for cloud resolution. The delegation service ignores this endpoint and requires
+    // the caller to supply CloudId for both setup and revoke.
+    optional string ResourceManagerEndpoint = 7;
+    // ID of the token-manager provider for YDB's system service account. Configure the provider
+    // in AuthConfig.TokenManager (VM metadata or the node's token-agent factory). This identity
+    // is independent of AuthConfig.AccessServiceTokenName; it must be selected explicitly.
+    optional string SystemTokenName = 9;
+}
+
 // Local path-prefix aliases. Rules are ordered and take effect on node restart.
 message TPathRewriteConfig {
     message TRule {
@@ -3880,6 +3905,9 @@ message TAppConfig {
     optional TLongTxServiceConfig LongTxServiceConfig = 121;
     optional TSmallBlobsQuotaConfig SmallBlobsQuotaConfig = 122;
     optional TPathRewriteConfig ResourcePathPrefixMapping = 124;
+
+    // YDB's identity as a Yandex Cloud service and the IAM endpoints it calls as that service.
+    optional TIamConfig IamConfig = 125;
 }
 
 message TYdbVersion {

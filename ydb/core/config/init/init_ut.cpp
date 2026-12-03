@@ -7,6 +7,7 @@
 #include <util/stream/output.h>
 #include <ydb/core/config/init/init.h>
 #include <ydb/core/config/validation/validators.h>
+#include <ydb/core/protos/replication.pb.h>
 #include <ydb/public/lib/ydb_cli/common/common.h>
 
 using namespace NKikimr;
@@ -209,6 +210,73 @@ std::unique_ptr<NConfig::IEnv> GetEnvMock(const TString& hostName = "localhost",
 }
 
 } // namespace
+
+Y_UNIT_TEST_SUITE(IamStartupConfig) {
+    const TString PositionalConfig = R"(
+        DomainsConfig { Domain { DomainId: 1 Name: "Root" } }
+        ChannelProfileConfig {}
+        IamConfig {
+            ServiceControlEndpoint: "iam.example:4283"
+            SystemTokenName: "system-account"
+        }
+        ReplicationConfig {
+            RetentionPeriodSeconds: 609
+            IamServiceControl {
+                Endpoint: "token.example:443"
+                ServiceId: "ydb"
+                MicroserviceId: "data-plane"
+                ResourceType: "resource-manager.cloud"
+                EnableSsl: false
+            }
+        }
+    )";
+
+    Y_UNIT_TEST(LoadsIamConfigFromPositionalFile) {
+        auto proto = CreateConfigFile(PositionalConfig);
+        const auto config = TransformConfig({"server", "--node", "1", proto.Name()}, GetEnvMock());
+        UNIT_ASSERT_VALUES_EQUAL(config.GetIamConfig().GetServiceControlEndpoint(), "iam.example:4283");
+        UNIT_ASSERT_VALUES_EQUAL(config.GetIamConfig().GetSystemTokenName(), "system-account");
+        UNIT_ASSERT_VALUES_EQUAL(config.GetIamConfig().GetServiceId(), "ydb");
+        UNIT_ASSERT_VALUES_EQUAL(config.GetIamConfig().GetMicroserviceId(), "data-plane");
+        UNIT_ASSERT_VALUES_EQUAL(config.GetIamConfig().GetResourceType(), "resource-manager.cloud");
+        UNIT_ASSERT_VALUES_EQUAL(config.GetIamConfig().GetTokenServiceEndpoint(), "token.example:443");
+        UNIT_ASSERT(config.GetIamConfig().GetEnableSsl());
+        UNIT_ASSERT(!config.HasReplicationConfig());
+    }
+
+    Y_UNIT_TEST(YamlIamConfigTakesPrecedenceOverPositionalFile) {
+        auto proto = CreateConfigFile(PositionalConfig);
+        auto yaml = CreateConfigFile(R"(
+metadata: {kind: MainConfig, cluster: test, version: 1}
+config:
+  domains_config:
+    domain: [{domain_id: 1, name: Root}]
+  iam_config: {system_token_name: yaml-account, service_id: yaml-service}
+)");
+        const auto config = TransformConfig({"server", "--node", "1", "--yaml-config", yaml.Name(), proto.Name()}, GetEnvMock());
+        UNIT_ASSERT_VALUES_EQUAL(config.GetIamConfig().GetSystemTokenName(), "yaml-account");
+        UNIT_ASSERT_VALUES_EQUAL(config.GetIamConfig().GetServiceId(), "yaml-service");
+        UNIT_ASSERT_VALUES_EQUAL(config.GetIamConfig().GetMicroserviceId(), "data-plane");
+        UNIT_ASSERT(!config.GetIamConfig().HasServiceControlEndpoint());
+    }
+
+    Y_UNIT_TEST(YamlReplicationSectionTakesPrecedenceOverPositionalFallback) {
+        auto proto = CreateConfigFile(PositionalConfig);
+        auto yaml = CreateConfigFile(R"(
+metadata: {kind: MainConfig, cluster: test, version: 1}
+config:
+  domains_config:
+    domain: [{domain_id: 1, name: Root}]
+  replication_config:
+    iam_service_control: {service_id: yaml-service}
+)");
+        const auto config = TransformConfig({"server", "--node", "1", "--yaml-config", yaml.Name(), proto.Name()}, GetEnvMock());
+        UNIT_ASSERT(!config.GetIamConfig().HasServiceId());
+        UNIT_ASSERT(!config.GetIamConfig().HasMicroserviceId());
+        UNIT_ASSERT_VALUES_EQUAL(config.GetReplicationConfig().GetIamServiceControl().GetServiceId(), "yaml-service");
+        UNIT_ASSERT(!config.GetReplicationConfig().GetIamServiceControl().HasMicroserviceId());
+    }
+}
 
 Y_UNIT_TEST_SUITE(InitStructuredErrors) {
     Y_UNIT_TEST(ParseSeedNodesReportsMissingFileError) {

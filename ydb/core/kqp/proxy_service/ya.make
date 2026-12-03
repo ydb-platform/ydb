@@ -10,6 +10,7 @@ SRCS(
 
 PEERDIR(
     library/cpp/cache
+    library/cpp/html/pcdata
     library/cpp/protobuf/interop
     library/cpp/protobuf/json
     library/cpp/string_utils/quote
@@ -33,6 +34,7 @@ PEERDIR(
     ydb/core/mind
     ydb/core/mon
     ydb/core/protos
+    ydb/core/security/iam_delegation
     ydb/core/tx/scheme_cache
     ydb/core/tx/schemeshard
     ydb/core/tx/tx_proxy

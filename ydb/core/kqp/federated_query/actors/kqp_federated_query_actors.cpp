@@ -400,7 +400,7 @@ NActors::IActor* CreateAccessServiceActor() {
     asSettings.GrpcKeepAliveTimeoutMs = authConfig.GetAccessServiceGrpcKeepAliveTimeoutMs();
 
     if (asSettings.EnableSsl) {
-        if(authConfig.GetPathToRootCA()) {
+        if (authConfig.GetPathToRootCA()) {
             TString certificate = TFileInput(authConfig.GetPathToRootCA()).ReadAll();
             asSettings.CertificateRootCA = certificate;
         }

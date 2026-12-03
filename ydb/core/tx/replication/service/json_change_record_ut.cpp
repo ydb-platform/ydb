@@ -622,9 +622,22 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         UNIT_ASSERT_VALUES_EQUAL(first.GetIndexes().GetItems(1).GetType(), "GlobalSync");
     }
 
+    Y_UNIT_TEST(SchemaChangeRejectsEmptyIndexName) {
+        auto makeRecord = [](TStringBuf name) {
+            return MakeIndexSchemaChangeRecord(TStringBuilder()
+                << R"({")" << name << R"(":{"type":"GlobalSync","indexColumns":["key"],"dataColumns":[]}})");
+        };
+
+        NKikimrReplication::TSchemaChange schema;
+        TString error;
+        UNIT_ASSERT_C(makeRecord("idx")->TryGetSchemaChange(schema, error), error);
+        UNIT_ASSERT(!makeRecord("")->TryGetSchemaChange(schema, error));
+        UNIT_ASSERT_STRING_CONTAINS(error, "invalid index");
+    }
+
     Y_UNIT_TEST(SchemaChangeRejectsInvalidIndexes) {
         for (const auto* indexes : {
-            "null", "[]", R"({"":{}})",
+            "null", "[]",
             R"({"idx":{"type":"GlobalSync","indexColumns":[],"dataColumns":[]}})",
             R"({"idx":{"type":"GlobalSync","indexColumns":["missing"],"dataColumns":[]}})",
             R"({"idx":{"type":"GlobalSync","indexColumns":["key","key"],"dataColumns":[]}})",
@@ -994,48 +1007,36 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
     }
 
     Y_UNIT_TEST(SchemaChangeRejectsIncompleteFamilyMetadata) {
-        for (const auto* fragment : {
-            R"json("columnFamilies": {
-                "default": {"compression": "off", "cacheMode": "regular"}
-            })json",
-            R"json("columnFamilies": {
-                "archive": {"compression": "off", "cacheMode": "regular"}
-            })json",
-            R"json("columnFamilies": {
-                "default": {"compression": "unsupported", "cacheMode": "regular"}
-            })json",
-            R"json("columnFamilies": {
-                "default": {"compression": "off", "cacheMode": "unknown"}
-            })json",
-            R"json("columnFamilies": {
-                "default": {
-                    "compression": "off", "cacheMode": "regular", "data": {"media": ""}
-                }
-            })json",
-            R"json("columnFamilies": {
-                "default": {
-                    "compression": "off", "cacheMode": "regular", "unexpected": 1
-                }
-            })json",
-        }) {
-            const TString body = TStringBuilder() << R"json({
-                "ts": [10, 20],
-                "tableChanges": [{
-                    "table": {
-                        "schemaVersion": 3,
-                        "primaryKeyColumnNames": ["key"],
-                        "columns": {"key": {"type": "Uint64", "family": "archive"}},
-                        )json" << fragment << R"json(
-                    }
-                }]
-            })json";
-            auto record = TChangeRecordBuilder()
-                .WithBody(body)
-                .Build();
-            NKikimrReplication::TSchemaChange schema;
-            TString error;
-            UNIT_ASSERT_C(!record->TryGetSchemaChange(schema, error), body);
-            UNIT_ASSERT_C(!error.empty(), body);
+        auto makeRecord = [](TStringBuf columnFamily, TStringBuf families) {
+            const TString body = TStringBuilder() << R"json({"ts":[10,20],"tableChanges":[{"table":{
+                "schemaVersion":3,"primaryKeyColumnNames":["key"],
+                "columns":{"key":{"type":"Uint64","family":")json" << columnFamily << R"json("}},
+                "columnFamilies":)json" << families << "}}]}";
+            return TChangeRecordBuilder().WithBody(body).Build();
+        };
+
+        const TStringBuf validFamilies = R"({"default":{"compression":"off","cacheMode":"regular"}})";
+        NKikimrReplication::TSchemaChange schema;
+        TString error;
+        UNIT_ASSERT_C(makeRecord("default", validFamilies)->TryGetSchemaChange(schema, error), error);
+
+        struct TCase {
+            TStringBuf ColumnFamily;
+            TStringBuf Families;
+            TStringBuf ExpectedError;
+        };
+        const TCase cases[] = {
+            {"archive", validFamilies, "unknown or missing family"},
+            {"archive", R"({"archive":{"compression":"off","cacheMode":"regular"}})", "default family is required"},
+            {"default", R"({"default":{"compression":"unsupported","cacheMode":"regular"}})", "invalid column family: default"},
+            {"default", R"({"default":{"compression":"off","cacheMode":"unknown"}})", "invalid column family: default"},
+            {"default", R"({"default":{"compression":"off","cacheMode":"regular","data":{"media":""}}})", "invalid data setting"},
+            {"default", R"({"default":{"compression":"off","cacheMode":"regular","unexpected":1}})", "unsupported setting 'unexpected'"},
+        };
+        for (const auto& test : cases) {
+            TString parseError;
+            UNIT_ASSERT_C(!makeRecord(test.ColumnFamily, test.Families)->TryGetSchemaChange(schema, parseError), test.Families);
+            UNIT_ASSERT_STRING_CONTAINS(parseError, test.ExpectedError);
         }
     }
 }

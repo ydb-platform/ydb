@@ -142,13 +142,18 @@ Y_UNIT_TEST_SUITE(TOperationServiceTest) {
         return TMonotonic::FromValue(admission->Get()->Tag);
     }
 
+    void CheckCompletionTime(TMonotonic deadline, TMonotonic completedAt) {
+        UNIT_ASSERT_GE(completedAt, deadline);
+        UNIT_ASSERT_LT(completedAt, deadline + TDuration::Seconds(4));
+    }
+
     Y_UNIT_TEST(CallerDeadlineCancelsGetOnPermanentlyUnavailableChannel) {
         TFixture f;
         const TString endpoint = "127.0.0.1:" + ToString(f.PortManager.GetPort());
         const auto deadline = StartQueuedGet(f, NCloud::TOperationServiceSettings(endpoint, "ydb-test"));
         using TResponse = NCloud::TEvOperationService::TEvGetOperationResponse;
         auto reply = f.Runtime->GrabEdgeEvent<TResponse>(f.Sender);
-        UNIT_ASSERT_LT(TMonotonic::Now(), deadline + TDuration::Seconds(4));
+        CheckCompletionTime(deadline, TMonotonic::Now());
         UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, 42u);
         UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Status.GRpcStatusCode, grpc::StatusCode::DEADLINE_EXCEEDED);
     }
@@ -158,6 +163,7 @@ Y_UNIT_TEST_SUITE(TOperationServiceTest) {
         public:
             TManualEvent Started;
             TManualEvent Cancelled;
+            TMonotonic CancelledAt;
             TManualEvent Release;
 
             grpc::Status Get(grpc::ServerContext* context, const yandex::cloud::priv::iam::v1::GetOperationRequest*,
@@ -165,6 +171,7 @@ Y_UNIT_TEST_SUITE(TOperationServiceTest) {
                 Started.Signal();
                 while (!Release.WaitT(TDuration::MilliSeconds(5))) {
                     if (context->IsCancelled()) {
+                        CancelledAt = TMonotonic::Now();
                         Cancelled.Signal();
                         break;
                     }
@@ -182,10 +189,12 @@ Y_UNIT_TEST_SUITE(TOperationServiceTest) {
         Y_DEFER { mock.Release.Signal(); };
         const auto deadline = StartQueuedGet(f, NCloud::TOperationServiceSettings("127.0.0.1:" + ToString(port), "ydb-test"));
         UNIT_ASSERT_C(mock.Started.WaitT(TDuration::Seconds(3)), "Get did not reach the server");
-        UNIT_ASSERT_C(mock.Cancelled.WaitT(deadline + TDuration::Seconds(4) - TMonotonic::Now()),
-            "Caller deadline did not cancel the in-flight RPC");
         using TResponse = NCloud::TEvOperationService::TEvGetOperationResponse;
         auto reply = f.Runtime->GrabEdgeEvent<TResponse>(f.Sender);
+        CheckCompletionTime(deadline, TMonotonic::Now());
+        UNIT_ASSERT_C(mock.Cancelled.WaitT(deadline + TDuration::Seconds(4) - TMonotonic::Now()),
+            "Caller deadline did not cancel the in-flight RPC");
+        CheckCompletionTime(deadline, mock.CancelledAt);
         UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, 42u);
         UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Status.GRpcStatusCode, grpc::StatusCode::DEADLINE_EXCEEDED);
     }

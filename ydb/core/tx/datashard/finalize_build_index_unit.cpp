@@ -38,6 +38,7 @@ public:
         const auto version = params.GetTableSchemaVersion();
         Y_ENSURE(version);
 
+        NIceDb::TNiceDb db(txc.DB);
         TUserTable::TPtr tableInfo;
         bool schemaChanged = false;
         if (params.HasOutcome() && params.GetOutcome().HasApply()) {
@@ -60,11 +61,13 @@ public:
 
             tableInfo = DataShard.AlterTableDropIndex(ctx, txc, pathId, version, indexPathId);
         } else {
-            // Column builds carry no outcome. Successful builds make their columns ready;
-            // cancelled builds have already dropped their columns.
             tableInfo = DataShard.AlterTableSchemaVersion(ctx, txc, pathId, version, false);
-            schemaChanged = tableInfo->FinishColumnBuilding();
-            NIceDb::TNiceDb db(txc.DB);
+            if (const auto columnId = params.GetBuildColumnId()) {
+                schemaChanged = tableInfo->FinishColumnBuilding(columnId, params.GetBuildIndexId(),
+                    params.GetOutcome().HasApplyColumn());
+            } else {
+                schemaChanged = tableInfo->FinishColumnBuilding();
+            }
             DataShard.PersistUserTable(db, pathId.LocalPathId, *tableInfo);
         }
 
@@ -82,7 +85,7 @@ public:
 
         ui64 step = params.GetSnapshotStep();
         ui64 txId = params.GetSnapshotTxId();
-        Y_ENSURE(step != 0);
+        Y_ENSURE(step != 0 || params.GetBuildColumnId());
 
         const ui64 buildIndexId = params.GetBuildIndexId();
         if (const auto* record = DataShard.GetScanManager().Get(buildIndexId)) {
@@ -92,15 +95,16 @@ public:
             DataShard.GetScanManager().Drop(buildIndexId);
         }
 
-        NIceDb::TNiceDb db(txc.DB);
         const auto& scans = DataShard.GetBuildIndexScanManager().GetScans();
         if (const auto* info = scans.FindPtr(buildIndexId)) {
             DataShard.GetBuildIndexScanManager().PersistRemove(db, buildIndexId, info->SeqNoGeneration, info->SeqNoRound);
         }
         DataShard.ClearPendingBuildIndexFinalResponse(buildIndexId);
 
-        const TSnapshotKey key(pathId, step, txId);
-        DataShard.GetSnapshotManager().RemoveSnapshot(txc.DB, key);
+        if (step) {
+            const TSnapshotKey key(pathId, step, txId);
+            DataShard.GetSnapshotManager().RemoveSnapshot(txc.DB, key);
+        }
 
         if (params.HasExtraSnapshotTxId() && params.GetExtraSnapshotStep()) {
             const TSnapshotKey extraKey(pathId, params.GetExtraSnapshotStep(), params.GetExtraSnapshotTxId());

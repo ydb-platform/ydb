@@ -17,6 +17,8 @@ YT_BINARY = 'ydb/tools/query_replay_yt/query_replay_yt'
 # alone is enough. Use this for canaries that must catch new compile_error noise.
 EMPTY_PLAN = json.dumps({'tables': []})
 
+PLAN_MISMATCH_MARKER = 'Found plan mismatch'
+
 TABLE_T1 = {
     'DoesExist': True,
     'Cluster': 'local',
@@ -30,6 +32,25 @@ TABLE_T1 = {
     ],
     # Field name matches TKqpTableMetadataProto (historical typo).
     'KeyColunmNames': ['id'],
+}
+
+GUC_MARKER_USER = 'qr_smoke_guc_user'
+
+GUC_SETTINGS = {
+    'guc_settings': {
+        'settings': {
+            'ydb_database': 'Root',
+            'ydb_user': GUC_MARKER_USER,
+        },
+        'session_settings': {
+            'ydb_database': 'Root',
+            'ydb_user': GUC_MARKER_USER,
+        },
+        'rollback_settings': {
+            'ydb_database': 'Root',
+            'ydb_user': GUC_MARKER_USER,
+        },
+    },
 }
 
 
@@ -62,12 +83,20 @@ def run_replay(binary, query, *options, timeout=60):
         )
 
 
-def assert_local_ok(test_case, query):
+def assert_local_compile_ok(test_case, query):
+    """Local CLI: compile-only success. Plan mismatches still leave Success=true."""
     result = run_replay(LOCAL_BINARY, query)
     test_case.assertEqual(result.returncode, 0, result.stdout)
     test_case.assertIn('Successful queries: 1', result.stdout.splitlines(), result.stdout)
     test_case.assertIn('Failed queries: 0', result.stdout.splitlines(), result.stdout)
     return result.stdout
+
+
+def assert_local_plan_ok(test_case, query):
+    """Local CLI: compile ok AND no plan mismatch diagnostic."""
+    output = assert_local_compile_ok(test_case, query)
+    test_case.assertNotIn(PLAN_MISMATCH_MARKER, output, output)
+    return output
 
 
 def assert_yt_ok(test_case, query, *options):
@@ -76,4 +105,27 @@ def assert_yt_ok(test_case, query, *options):
     test_case.assertEqual(result.returncode, 0, result.stdout)
     test_case.assertIn('unspecified', result.stdout.splitlines(), result.stdout)
     test_case.assertNotIn('compile_error', result.stdout.splitlines(), result.stdout)
+    test_case.assertNotIn(PLAN_MISMATCH_MARKER, result.stdout, result.stdout)
     return result.stdout
+
+
+def assert_guc_imported(test_case, output, *, after=None):
+    """Require Replay GUC log (and optionally only the post-retry host)."""
+    haystack = output
+    if after is not None:
+        _, found, haystack = output.partition(after)
+        test_case.assertTrue(found, output)
+    test_case.assertIn('Replay GUC:', haystack, output)
+    test_case.assertIn(GUC_MARKER_USER, haystack, output)
+
+
+def assert_legacy_retry(test_case, output, first_fail_marker):
+    """Require NewRBO failure then legacy compilation in TRACE output."""
+    _, found, retry_output = output.partition(first_fail_marker)
+    test_case.assertTrue(found, output)
+    test_case.assertIn('YqlTransformer:', retry_output, output)
+    return retry_output
+
+
+# Backwards-compatible alias used by older call sites.
+assert_local_ok = assert_local_compile_ok

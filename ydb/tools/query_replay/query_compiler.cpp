@@ -312,6 +312,9 @@ private:
         });
         auto gucSettings = std::make_shared<TGUCSettings>();
         gucSettings->ImportFromJson(ReplayDetails);
+        // Observable on every StartCompilation (including NewRBO→legacy retry) so UTs
+        // can assert recorded session settings were re-imported into the rebuilt host.
+        Cerr << "Replay GUC: " << gucSettings->SerializeToString() << Endl;
         KqpHost = CreateKqpHost(Gateway, TString(Query->Cluster()), TString(Query->Database()), Config, ModuleResolverState->ModuleResolver,
             federatedQuerySetup, nullptr, gucSettings, NKikimrConfig::TQueryServiceConfig(), Nothing(), FunctionRegistry, false);
 

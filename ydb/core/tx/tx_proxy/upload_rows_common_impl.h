@@ -254,9 +254,11 @@ public:
 
     void Die(const NActors::TActorContext& ctx) override {
         if (WorkloadManagerCleanupRequired) {
+            const auto duration = TAppData::TimeProvider->Now() - StartTime;
+            const auto cpuConsumed = TDuration::Seconds(this->GetElapsedTicksAsSeconds());
             ctx.Send(NWorkloadManager::MakeServiceId(ctx.SelfID.NodeId()),
                 new NWorkloadManager::TEvCleanupRequest(WorkloadManagerContext.DatabaseId, SessionId,
-                    WorkloadManagerContext.PoolId, TDuration::Zero(), TDuration::Zero()));
+                    WorkloadManagerContext.PoolId, duration, cpuConsumed));
         }
         for (auto& pr : ShardUploadRetryStates) {
             if (pr.second.SentOverloadSeqNo) {

@@ -2336,11 +2336,12 @@ private:
             return TStatus::Error;
         }
 
-        if (existingOk && meta->TableType == ETableType::Table && tableDesc.Metadata && tableDesc.DoesExist()
-            && meta->Temporary == tableDesc.Metadata->Temporary && !IsTableRemovedBeforeCreate(create))
-        {
-            SessionCtx->Query().ConditionalCreateMetadata.insert_or_assign(create.Table().Ref().UniqueId(), std::move(meta));
-        } else {
+        // A permanent CREATE leaves an existing temporary table visible in this session.
+        const bool keepVisibleSchema = existingOk && meta->TableType == ETableType::Table && tableDesc.Metadata && tableDesc.DoesExist()
+            && (!meta->Temporary || tableDesc.Metadata->Temporary) && !IsTableRemovedBeforeCreate(create);
+        const auto declarationKey = std::make_tuple(ctx.GetPosition(create.Pos()), cluster, table, meta->Temporary);
+        SessionCtx->Query().CreateTableMetadata.insert_or_assign(declarationKey, meta);
+        if (!keepVisibleSchema) {
             tableDesc.Metadata = std::move(meta);
             YQL_ENSURE(tableDesc.Load(ctx, SessionCtx->Config().SystemColumnsEnabled()));
         }

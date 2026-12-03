@@ -6345,6 +6345,42 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             fixture.Check("SELECT k, a, v FROM Temp;", TempExists ? "[[1;#;[1]]]" : "[[1;10;[11]]]");
         }
 
+        Y_UNIT_TEST_QUAD(AlterAddVirtualColumnAfterPermanentCreateIfNotExistsKeepsTemporaryTarget, CreateTempInBatch, PermanentExists) {
+            auto appConfig = GeneratedColumnsAppConfig();
+            appConfig.MutableTableServiceConfig()->SetEnableTempTablesForUser(true);
+            TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false).SetEnableTempTables(true));
+            auto client = kikimr.GetQueryClient();
+            auto owner = client.GetSession().GetValueSync().GetSession();
+            auto observer = client.GetSession().GetValueSync().GetSession();
+            const auto exec = [](NYdb::NQuery::TSession& session, const std::string& query) {
+                auto result = session.ExecuteQuery(query, TTxControl::NoTx()).GetValueSync();
+                UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+                return result;
+            };
+
+            const std::string seedPermanent = "INSERT INTO Temp (k, a) VALUES (10, 100);";
+            if (PermanentExists) {
+                exec(observer, "CREATE TABLE Temp (k Int32 NOT NULL, a Int32, PRIMARY KEY (k));");
+                exec(observer, seedPermanent);
+            }
+
+            const std::string createTemp = "CREATE TEMP TABLE Temp (k Int32 NOT NULL, a Int32, PRIMARY KEY (k));";
+            if (!CreateTempInBatch) {
+                exec(owner, createTemp);
+            }
+            exec(owner, (CreateTempInBatch ? createTemp : "") + R"(
+                CREATE TABLE IF NOT EXISTS Temp (k Int32 NOT NULL, a Int32, PRIMARY KEY (k));
+                ALTER TABLE Temp ADD COLUMN v Int32 AS (a + 1);
+            )");
+
+            exec(owner, "INSERT INTO Temp (k, a) VALUES (20, 200);");
+            CompareYson("[[20;[200];[201]]]", FormatResultSetYson(exec(owner, "SELECT k, a, v FROM Temp;").GetResultSet(0)));
+            if (!PermanentExists) {
+                exec(observer, seedPermanent);
+            }
+            CompareYson("[[[100];10]]", FormatResultSetYson(exec(observer, "SELECT * FROM Temp;").GetResultSet(0)));
+        }
+
         Y_UNIT_TEST(AlterAddVirtualColumnInfersDependencies) {
             TTestFixture fixture(R"(
                 CREATE TABLE TestTable (k Int32 NOT NULL, a Int32, b Int32, unused Int32, PRIMARY KEY (k));

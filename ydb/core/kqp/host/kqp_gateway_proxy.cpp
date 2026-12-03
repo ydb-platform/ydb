@@ -1576,6 +1576,10 @@ public:
                     } else {
                         auto& expected = *phyTx.MutableSchemeOperation()->MutableExpectedTableSchema();
                         FillExpectedTableSchema(expected, metadata, modifyScheme.GetAlterTable());
+                        if (!expected.HasPathId()) {
+                            const auto& table = sessionCtx->Tables().GetTable(metadata.GetCluster(), metadata.GetName());
+                            expected.SetTemporary(table.Metadata->Temporary);
+                        }
 
                         // The expression was typed before any DDL in the plan runs.
                         if (auto batchError = CheckGeneratedAlterBatch(phyQuery, expected); !batchError.empty()) {

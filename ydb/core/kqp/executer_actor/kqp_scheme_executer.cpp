@@ -393,7 +393,12 @@ public:
     }
 
     const TQueryData::TCreatedTable* FindTableCreatedForAlter(const NKikimrSchemeOp::TTableDescription& expected) const {
-        return !expected.HasPathId() && QueryData ? QueryData->FindCreatedTable(expected.GetName()) : nullptr;
+        if (expected.HasPathId() || !QueryData) {
+            return nullptr;
+        }
+
+        const auto actualPath = expected.GetTemporary() ? GetTempTablePath(Database, TempDirName, expected.GetName()) : expected.GetName();
+        return QueryData->FindCreatedTable(actualPath);
     }
 
     void RequestGeneratedAlterSchema(const NKikimrSchemeOp::TTableDescription& expected) {
@@ -1538,7 +1543,7 @@ public:
 
         const auto logicalPath = CanonizePath(JoinPath({create.GetWorkingDir(), table.GetName()}));
         const auto actualPath = Temporary ? GetTempTablePath(Database, TempDirName, logicalPath) : logicalPath;
-        QueryData->RememberCreatedTable(logicalPath, {actualPath, createTxId});
+        QueryData->RememberCreatedTable({actualPath, createTxId});
     }
 
     void HandleExecute(TEvPrivate::TEvResult::TPtr& ev) {

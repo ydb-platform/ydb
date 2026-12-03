@@ -1913,8 +1913,11 @@ public:
 
             const auto create = maybeCreate.Cast();
             const auto cluster = TString(create.DataSink().Cluster());
-            const auto* declaration = SessionCtx->Query().ConditionalCreateMetadata.FindPtr(create.Table().Ref().UniqueId());
-            const auto& metadata = declaration ? *declaration : SessionCtx->Tables().GetTable(cluster, TString(create.Table())).Metadata;
+            const auto declarationKey = std::make_tuple(ctx.GetPosition(create.Pos()), cluster, TString(create.Table()), create.Temporary().Value() == "true");
+            const auto& declarations = SessionCtx->Query().CreateTableMetadata;
+            const auto declaration = declarations.find(declarationKey);
+            YQL_ENSURE(declaration != declarations.end(), "Missing CREATE TABLE metadata");
+            const auto& metadata = declaration->second;
 
             auto tableTypeItem = metadata->TableType;
             if (tableTypeItem == ETableType::ExternalTable && !SessionCtx->Config().FeatureFlags.GetEnableExternalDataSources()) {

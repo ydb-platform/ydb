@@ -192,7 +192,7 @@ void TKikimrQueryContext::Reset() {
     PreparedQuery.reset();
     QueryData->Clear();
 
-    ConditionalCreateMetadata.clear();
+    CreateTableMetadata.clear();
     Results.clear();
     InProgress.clear();
     ExecutionOrder.clear();

@@ -240,12 +240,13 @@ public:
     void AddTxResults(ui32 txIndex, TVector<TKqpExecuterTxResult>&& results);
     void AddTxHolders(TVector<TKqpPhyTxHolder::TConstPtr>&& holders);
 
-    void RememberCreatedTable(TString canonicalLogicalPath, TCreatedTable table) {
-        CreatedTables.insert_or_assign(std::move(canonicalLogicalPath), std::move(table));
+    void RememberCreatedTable(TCreatedTable table) {
+        auto actualPath = table.ActualPath;
+        CreatedTables.insert_or_assign(std::move(actualPath), std::move(table));
     }
 
-    const TCreatedTable* FindCreatedTable(const TString& logicalPath) const {
-        return CreatedTables.FindPtr(CanonizePath(logicalPath));
+    const TCreatedTable* FindCreatedTable(const TString& actualPath) const {
+        return CreatedTables.FindPtr(CanonizePath(actualPath));
     }
 
     bool AddShardParam(ui64 shardId, const TString& name, NKikimr::NMiniKQL::TType* type, NKikimr::NMiniKQL::TUnboxedValueVector&& value);

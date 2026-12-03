@@ -13,10 +13,13 @@
 #include <util/datetime/base.h>
 #include <util/generic/flags.h>
 #include <util/generic/hash.h>
+#include <util/generic/map.h>
 #include <util/generic/maybe.h>
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
 #include <util/string/builder.h>
+
+#include <tuple>
 
 class ITimeProvider;
 class IRandomProvider;
@@ -166,8 +169,8 @@ struct TKikimrQueryContext : TThrRefBase {
     std::shared_ptr<const NKikimrKqp::TPreparedQuery> PreparedQuery;
     std::shared_ptr<NKikimr::NKqp::TQueryData> QueryData;
 
-    // CREATE IF NOT EXISTS declarations kept apart from the schema visible to later statements.
-    THashMap<ui64, TKikimrTableMetadataPtr> ConditionalCreateMetadata;
+    // Keyed by statement position, cluster, table name and temporary scope.
+    TMap<std::tuple<TPosition, TString, TString, bool>, TKikimrTableMetadataPtr> CreateTableMetadata;
     THashMap<ui64, IKikimrQueryExecutor::TQueryResult> Results;
     THashMap<ui64, TIntrusivePtr<IKikimrQueryExecutor::TAsyncQueryResult>> InProgress;
     TVector<ui64> ExecutionOrder;

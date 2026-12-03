@@ -18,6 +18,7 @@ TSharedBackoff::TSharedBackoff(TDuration initialDelay, TDuration maxDelay)
 
 std::optional<ui64> TSharedBackoff::TryAcquire(NActors::TMonotonic now, TDuration reservation) {
     Y_ABORT_UNLESS(reservation > TDuration::Zero() && reservation != TDuration::Max());
+    ExpireProbe(now);
     if (now < NextAllowedAt) {
         return std::nullopt;
     }
@@ -30,12 +31,21 @@ std::optional<ui64> TSharedBackoff::TryAcquire(NActors::TMonotonic now, TDuratio
     return Version;
 }
 
-bool TSharedBackoff::AcceptsOutcome(ui64 version, NActors::TMonotonic now) const {
-    return version == Version && (State != EState::ProbeInFlight || now < NextAllowedAt);
+void TSharedBackoff::ExpireProbe(NActors::TMonotonic now) {
+    if (State == EState::ProbeInFlight && now >= NextAllowedAt) {
+        StartCooldown(NextAllowedAt);
+    }
+}
+
+void TSharedBackoff::StartCooldown(NActors::TMonotonic failedAt) {
+    State = EState::Cooldown;
+    NextAllowedAt = failedAt + Backoff.Next();
+    ++Version;
 }
 
 bool TSharedBackoff::ReleaseUnused(ui64 version, NActors::TMonotonic now) {
-    if (State != EState::ProbeInFlight || !AcceptsOutcome(version, now)) {
+    ExpireProbe(now);
+    if (State != EState::ProbeInFlight || version != Version) {
         return false;
     }
     State = EState::Cooldown;
@@ -45,17 +55,17 @@ bool TSharedBackoff::ReleaseUnused(ui64 version, NActors::TMonotonic now) {
 }
 
 TSharedBackoff::EUpdate TSharedBackoff::OnFailure(ui64 version, NActors::TMonotonic now) {
-    if (!AcceptsOutcome(version, now)) {
+    ExpireProbe(now);
+    if (version != Version) {
         return EUpdate::Stale;
     }
-    State = EState::Cooldown;
-    NextAllowedAt = now + Backoff.Next();
-    ++Version;
+    StartCooldown(now);
     return EUpdate::Applied;
 }
 
 TSharedBackoff::EUpdate TSharedBackoff::OnSuccess(ui64 version, NActors::TMonotonic now) {
-    if (!AcceptsOutcome(version, now)) {
+    ExpireProbe(now);
+    if (version != Version) {
         return EUpdate::Stale;
     }
     if (State != EState::Healthy) {
@@ -113,7 +123,8 @@ NActors::async<TAsyncBackoff::TAdmission> TAsyncBackoff::Wait(TDuration requestT
     };
     for (;;) {
         // A notified TAsyncEvent resumes even if cancelled in the same mailbox
-        // turn. This synchronous cancellation point unwinds before taking a probe.
+        // turn. TAwaiterProxy unwinds an already-cancelled caller before it starts
+        // this continuation because it has await_cancel and no await_cancelled.
         co_await NActors::WithAsyncContinuation<void>([](auto resume) { resume.Resume(); });
         const auto now = NActors::TActivationContext::Monotonic();
         if (now >= deadline) {

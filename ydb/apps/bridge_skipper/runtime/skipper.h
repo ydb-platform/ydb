@@ -65,6 +65,7 @@ struct TSkipperCounters {
 using TPileActionMap = std::map<TString, std::map<EOperationKind, TDecision>>;
 
 struct TSkipperSnapshot {
+    TDatabaseStatus Databases;
     TString ClusterId;
     EMode Mode = EMode::Observe;
     TString ControllerBootId;

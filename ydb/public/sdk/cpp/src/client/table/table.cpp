@@ -389,6 +389,9 @@ class TTableDescription::TImpl {
             }
             std::optional<TSequenceDescription> sequenceDescription;
             switch (col.default_value_case()) {
+                case Ydb::Table::ColumnMeta::kFromLiteral:
+                    LiteralDefaults_.emplace(col.name(), col.from_literal());
+                    break;
                 case Ydb::Table::ColumnMeta::kFromSequence: {
                     const auto& fromSequence = col.from_sequence();
                     TSequenceDescription currentSequenceDescription;
@@ -679,6 +682,10 @@ public:
         return Columns_;
     }
 
+    const std::unordered_map<std::string, Ydb::TypedValue>& GetLiteralDefaults() const {
+        return LiteralDefaults_;
+    }
+
     const std::vector<TIndexDescription>& GetIndexDescriptions() const {
         return Indexes_;
     }
@@ -785,6 +792,7 @@ private:
     TStorageSettings StorageSettings_;
     std::vector<std::string> PrimaryKey_;
     std::vector<TTableColumn> Columns_;
+    std::unordered_map<std::string, Ydb::TypedValue> LiteralDefaults_;
     std::vector<TIndexDescription> Indexes_;
     std::vector<TMultiColumnStatisticsDescription> MultiColumnStatistics_;
     std::vector<TChangefeedDescription> Changefeeds_;
@@ -1094,6 +1102,7 @@ const Ydb::Table::DescribeTableResult& TTableDescription::GetProto() const {
 }
 
 void TTableDescription::SerializeTo(Ydb::Table::CreateTableRequest& request) const {
+    const auto& literalDefaults = Impl_->GetLiteralDefaults();
     for (const auto& column : Impl_->GetColumns()) {
         auto& protoColumn = *request.add_columns();
         protoColumn.set_name(TStringType{column.Name});
@@ -1102,7 +1111,9 @@ void TTableDescription::SerializeTo(Ydb::Table::CreateTableRequest& request) con
         if (column.NotNull.has_value()) {
             protoColumn.set_not_null(column.NotNull.value());
         }
-        if (column.SequenceDescription.has_value()) {
+        if (const auto it = literalDefaults.find(column.Name); it != literalDefaults.end()) {
+            protoColumn.mutable_from_literal()->CopyFrom(it->second);
+        } else if (column.SequenceDescription.has_value()) {
             const auto& sequence = *column.SequenceDescription;
             auto* fromSequence = protoColumn.mutable_from_sequence();
             fromSequence->set_name(sequence.Name.empty() ? "_serial_column_" + column.Name : sequence.Name);

@@ -54,7 +54,7 @@ class TestCompatibility(RestartToAnotherVersionFixture):
                 column_types.add_column("payload", ydb.PrimitiveType.Utf8)
                 column_types.add_column("income", ydb.DecimalType())
                 self.driver.table_client.bulk_upsert(
-                    "Root/sample_table", rows, column_types
+                    f"{self.database_path}/sample_table", rows, column_types
                 )
 
             query_body = "SELECT SUM(value) as sum_value from `sample_table`"

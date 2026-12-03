@@ -41,7 +41,6 @@ bool IsReplicationSupport(const NKikimrSchemeOp::TCdcStreamDescription& streamDe
 bool ShouldUseKeyRangePartitioning(const NKikimrSchemeOp::TCdcStreamDescription& streamDesc, const TFeatureFlags& featureFlags) {
     return featureFlags.GetEnableCdcKeyRangePartitioning()
         && streamDesc.GetResolvedTimestampsIntervalMs() > 0
-        && !streamDesc.GetSchemaChanges()
         && IsReplicationSupport(streamDesc, "supports_key_range_autopartitioning");
 }
 

@@ -72,7 +72,7 @@ void TLoader::ApplyIndexSelection()
     }
 }
 
-void TLoader::PrepareRoot()
+void TLoader::PrepareRoot(bool preferBTreeIndex)
 {
     if (Stage != EStage::Root) {
         return;
@@ -177,7 +177,7 @@ void TLoader::PrepareRoot()
         // Offline readers of a page collection have no feature flags to consult, and then whatever
         // index the part holds is kept, the V2 root included.
         if (HasAppData()) {
-            if (!AppData()->FeatureFlags.GetEnableLocalDBBtreeIndex() && FlatGroupIndexes) {
+            if (FlatGroupIndexes && !preferBTreeIndex && !AppData()->FeatureFlags.GetEnableLocalDBBtreeIndex()) {
                 BTreeGroupIndexes.clear();
                 BTreeHistoricIndexes.clear();
             }

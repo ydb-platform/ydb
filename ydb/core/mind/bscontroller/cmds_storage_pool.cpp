@@ -952,6 +952,7 @@ namespace NKikimr::NBsController {
 
     void TBlobStorageController::TConfigState::ExecuteStep(const NKikimrBlobStorage::TQueryBaseConfig& cmd, TStatus& status) {
         NKikimrBlobStorage::TBaseConfig *pb = status.MutableBaseConfig();
+        pb->SetSupportsStaticGroupDonorReporting(true);
         pb->SetHasDDiskPools(std::ranges::any_of(StoragePools.Get(), [](const auto& entry) {
             return entry.second.DDisk;
         }));
@@ -1098,6 +1099,17 @@ namespace NKikimr::NBsController {
                     }
                     x->SetStatus(NKikimrBlobStorage::EVDiskStatus_Name(vslot.VDiskStatus.value_or(NKikimrBlobStorage::EVDiskStatus::ERROR)));
                     x->SetReady(vslot.ReadySince <= Mono);
+                    for (const auto& donor : vslot.Donors) {
+                        auto *item = x->AddDonors();
+                        item->MutableVDiskId()->CopyFrom(donor.GetVDiskId());
+                        const auto& location = donor.GetVDiskLocation();
+                        const TVSlotId donorId(location.GetNodeID(), location.GetPDiskID(), location.GetVDiskSlotID());
+                        donorId.Serialize(item->MutableVSlotId());
+                        if (const auto it = StaticVSlots.find(donorId); it != StaticVSlots.end() && it->second.VDiskMetrics) {
+                            item->MutableVDiskMetrics()->CopyFrom(*it->second.VDiskMetrics);
+                            item->MutableVDiskMetrics()->ClearVDiskId();
+                        }
+                    }
                 }
             }
             if (!cmd.GetSuppressGroups()) {

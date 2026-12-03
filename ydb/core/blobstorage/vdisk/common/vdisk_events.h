@@ -2981,6 +2981,10 @@ namespace NKikimr {
             VDiskIDFromVDiskID(sourceVDisk, Record.MutableSourceVDiskID());
             VDiskIDFromVDiskID(targetVDisk, Record.MutableTargetVDiskID());
         }
+
+        TSyncState GetReadCursor() const {
+            return SyncStateFromSyncState(Record.HasReadAfter() ? Record.GetReadAfter() : Record.GetSyncState());
+        }
     };
 
     struct TEvBlobStorage::TEvVSyncResult

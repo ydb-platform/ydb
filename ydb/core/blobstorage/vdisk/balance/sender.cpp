@@ -229,7 +229,7 @@ namespace {
 
         void Handle(TEvBlobStorage::TEvVMultiPutResult::TPtr ev) {
             ++Responses;
-            auto rec = ev->Get()->Record;
+            const auto& rec = ev->Get()->Record;
             if (rec.GetStatus()  != NKikimrProto::OK) {
                 YDB_LOG_WARN(VDISKP(Ctx->VCtx, "MultiPut failed"),
                     {"marker", "BSVB33"},
@@ -237,7 +237,7 @@ namespace {
                 return;
             }
 
-            const auto& items = ev->Get()->Record.GetItems();
+            const auto& items = rec.GetItems();
             for (const auto& item: items) {
                 if (item.GetStatus() != NKikimrProto::OK) {
                     YDB_LOG_WARN(VDISKP(Ctx->VCtx, "MultiPut item failed"),

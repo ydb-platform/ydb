@@ -514,4 +514,13 @@ message TFeatureFlags {
     // ChooseProxy and ListEndpoints route PQConfig.GoodBalancers clients to even node IDs,
     // and all other clients to odd node IDs.
     optional bool EnableBalancerNodeSplit = 411 [default = false];
+    // Enable before CDC enrollment, once all eligible destination SchemeShard and DataShard
+    // hosts have been upgraded and rollback to a version without CDC handoff is ruled out.
+    // A DataShard restarted on an older binary after PREPARED can detach the table
+    // while ignoring ActivateCdcStreams.
+    optional bool EnableCdcHandoff = 412 [default = false];
+    // Decided at CREATE ASYNC REPLICATION; existing replications keep their mode.
+    optional bool EnableAsyncReplicationSchemaSync = 413 [default = false];
+     // Allow PQ tablets to forward mirrored topic configs to PQRB for schema replication.
+    optional bool EnableTopicSchemaReplication = 414 [default = false];
 }

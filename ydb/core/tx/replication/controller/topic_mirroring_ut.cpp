@@ -687,6 +687,26 @@ private:
 };
 
 Y_UNIT_TEST_SUITE(TopicMirroring) {
+    Y_UNIT_TEST(CreatesMissingDestinationParent) {
+        TTopicMirroringFixture test("localhost", false, nullptr, {}, TTopicMirroringFixture::EStart::Deferred);
+        const auto parent = test.Destination.Send<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>(test.SchemeShard,
+            new NSchemeShard::TEvSchemeShard::TEvDescribeScheme("/Root/nested"));
+        UNIT_ASSERT_VALUES_EQUAL(parent->Get()->GetRecord().GetStatus(), NKikimrScheme::StatusPathDoesNotExist);
+
+        test.Exec(Sprintf(R"(CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/src/topic` AS `/Root/nested/topic`
+            WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
+                CONSISTENCY_LEVEL = "ROW", INITIAL_SCAN = TRUE);)", test.Source.GetEndpoint().c_str()));
+
+        test.Wait([&] {
+            const auto result = test.Destination.Send<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>(test.SchemeShard,
+                new NSchemeShard::TEvSchemeShard::TEvDescribeScheme("/Root/nested/topic"));
+            const auto& record = result->Get()->GetRecord();
+            return record.GetStatus() == NKikimrScheme::StatusSuccess
+                && record.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig()
+                    .GetPartitionConfig().HasMirrorFrom();
+        }, "nested destination topic creation and mirroring setup");
+    }
+
     Y_UNIT_TEST(DoesNotInheritSourceWriteMode) {
         for (const auto* mode : {"unavailable", "prohibited"}) {
             TTopicMirroringFixture test("localhost", false, nullptr, mode);

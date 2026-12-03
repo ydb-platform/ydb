@@ -770,7 +770,8 @@ private:
             }
         }
         const size_t estimate = counter.Estimate();
-        return std::min(storage.GetRowCount(), estimate + (estimate + MarginDivisor - 1) / MarginDivisor);
+        // BatchInsert reserves room for a whole batch even when its hashes already exist.
+        return std::min(storage.GetRowCount(), estimate + (estimate + MarginDivisor - 1) / MarginDivisor + PrefetchBatchSize);
     }
 
     bool InsertBlocks() {

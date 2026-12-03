@@ -12,6 +12,7 @@ using namespace NKikimr;
 TServiceControlServiceSettings::TServiceControlServiceSettings(TString endpoint, TStringBuf userAgentHint) {
     Endpoint = std::move(endpoint);
     UserAgentPrefix = BuildUserAgentPrefix(userAgentHint);
+    ResponseLog = NGrpcActorClient::EGrpcResponseLog::StatusCode;
     // Setup and Revoke have no idempotency key. Resolver policies must not replay them.
     Retries = NGrpcActorClient::EGrpcRetries::Disabled;
 }

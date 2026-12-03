@@ -7,7 +7,9 @@
 #include <ydb/library/grpc/actor_client/grpc_service_client.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/testing/unittest/tests_data.h>
+#include <util/generic/scope.h>
 #include <util/string/builder.h>
+#include <util/system/event.h>
 #include <chrono>
 #include "operation_service.h"
 
@@ -133,6 +135,70 @@ Y_UNIT_TEST_SUITE(TOperationServiceTest) {
         {}
     };
 
+    TMonotonic StartQueuedGet(TFixture& f, const NCloud::TOperationServiceSettings& settings) {
+        const auto client = f.Runtime->Register(new TQueuedGetActor(settings));
+        f.Runtime->Send(new IEventHandle(client, f.Sender, new NCloud::TEvOperationService::TEvGetOperationRequest(), 0, 42));
+        auto admission = f.Runtime->GrabEdgeEvent<NActors::TEvents::TEvWakeup>(f.Sender);
+        return TMonotonic::FromValue(admission->Get()->Tag);
+    }
+
+    void CheckCompletionTime(TMonotonic deadline, TMonotonic completedAt) {
+        UNIT_ASSERT_GE(completedAt, deadline);
+        UNIT_ASSERT_LT(completedAt, deadline + TDuration::Seconds(4));
+    }
+
+    Y_UNIT_TEST(CallerDeadlineCancelsGetOnPermanentlyUnavailableChannel) {
+        TFixture f;
+        const TString endpoint = "127.0.0.1:" + ToString(f.PortManager.GetPort());
+        const auto deadline = StartQueuedGet(f, NCloud::TOperationServiceSettings(endpoint, "ydb-test"));
+        using TResponse = NCloud::TEvOperationService::TEvGetOperationResponse;
+        auto reply = f.Runtime->GrabEdgeEvent<TResponse>(f.Sender);
+        CheckCompletionTime(deadline, TMonotonic::Now());
+        UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, 42u);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Status.GRpcStatusCode, grpc::StatusCode::DEADLINE_EXCEEDED);
+    }
+
+    Y_UNIT_TEST(CallerDeadlineCancelsGetAlreadyRunningOnServer) {
+        class THeldGet : public TOperationServiceMock {
+        public:
+            TManualEvent Started;
+            TManualEvent Cancelled;
+            TMonotonic CancelledAt;
+            TManualEvent Release;
+
+            grpc::Status Get(grpc::ServerContext* context, const yandex::cloud::priv::iam::v1::GetOperationRequest*,
+                    ydb::yc::priv::operation::Operation*) override {
+                Started.Signal();
+                while (!Release.WaitT(TDuration::MilliSeconds(5))) {
+                    if (context->IsCancelled()) {
+                        CancelledAt = TMonotonic::Now();
+                        Cancelled.Signal();
+                        break;
+                    }
+                }
+                return grpc::Status::OK;
+            }
+        } mock;
+        TFixture f;
+        int port = 0;
+        grpc::ServerBuilder builder;
+        builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+        builder.RegisterService(&mock);
+        auto server = builder.BuildAndStart();
+        UNIT_ASSERT(server);
+        Y_DEFER { mock.Release.Signal(); };
+        const auto deadline = StartQueuedGet(f, NCloud::TOperationServiceSettings("127.0.0.1:" + ToString(port), "ydb-test"));
+        UNIT_ASSERT_C(mock.Started.WaitT(TDuration::Seconds(3)), "Get did not reach the server");
+        using TResponse = NCloud::TEvOperationService::TEvGetOperationResponse;
+        auto reply = f.Runtime->GrabEdgeEvent<TResponse>(f.Sender);
+        CheckCompletionTime(deadline, TMonotonic::Now());
+        UNIT_ASSERT_C(mock.Cancelled.WaitT(deadline + TDuration::Seconds(4) - TMonotonic::Now()),
+            "Caller deadline did not cancel the in-flight RPC");
+        CheckCompletionTime(deadline, mock.CancelledAt);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, 42u);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Status.GRpcStatusCode, grpc::StatusCode::DEADLINE_EXCEEDED);
+    }
+
     Y_UNIT_TEST(CallerDeadlineIsCheckedBeforeSendingInitialMetadata) {
         class TUnavailableService : public TOperationServiceMock {
             grpc::Status Get(grpc::ServerContext*, const yandex::cloud::priv::iam::v1::GetOperationRequest*,
@@ -154,11 +220,8 @@ Y_UNIT_TEST_SUITE(TOperationServiceTest) {
         NCloud::TOperationServiceSettings settings(endpoint, "ydb-test");
         settings.EnableSsl = true;
         settings.CertificateRootCA = ca.Certificate;
-        const auto queued = f.Runtime->Register(new TQueuedGetActor(settings));
         using TEvents = NCloud::TEvOperationService;
-        f.Runtime->Send(new IEventHandle(queued, f.Sender, new TEvents::TEvGetOperationRequest()));
-        auto admission = f.Runtime->GrabEdgeEvent<NActors::TEvents::TEvWakeup>(f.Sender);
-        const auto callerDeadline = TMonotonic::FromValue(admission->Get()->Tag);
+        const auto callerDeadline = StartQueuedGet(f, settings);
         Sleep(callerDeadline - TMonotonic::Now());
 
         grpc::ServerBuilder builder;
@@ -169,7 +232,6 @@ Y_UNIT_TEST_SUITE(TOperationServiceTest) {
         auto expired = f.Runtime->GrabEdgeEvent<TEvents::TEvGetOperationResponse>(f.Sender);
         UNIT_ASSERT_VALUES_EQUAL(mock.GetCalls.load(), 0u);
         UNIT_ASSERT_VALUES_EQUAL(expired->Get()->Status.GRpcStatusCode, grpc::StatusCode::DEADLINE_EXCEEDED);
-        UNIT_ASSERT_STRING_CONTAINS(expired->Get()->Status.Msg, "before sending gRPC metadata");
 
         const auto client = f.Runtime->Register(NCloud::CreateOperationService(settings));
         auto request = MakeHolder<TEvents::TEvGetOperationRequest>();

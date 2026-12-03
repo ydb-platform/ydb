@@ -6,6 +6,7 @@
 namespace NGrpcActorClient {
 
 enum class EGrpcRetries { ServiceConfig, Disabled };
+enum class EGrpcResponseLog { Payload, StatusCode };
 
 struct TGrpcClientSettings {
     TString Endpoint;
@@ -19,6 +20,7 @@ struct TGrpcClientSettings {
     TString SslTargetNameOverride;
     TString UserAgentPrefix;
     EGrpcRetries Retries = EGrpcRetries::ServiceConfig;
+    EGrpcResponseLog ResponseLog = EGrpcResponseLog::Payload;
 };
 
 } // namespace NGrpcActorClient

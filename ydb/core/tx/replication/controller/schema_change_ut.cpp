@@ -4812,6 +4812,140 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         runtime.RegisterService(MakeTxProxyID(), txProxy);
     }
 
+    bool HasTargetRow(TTestEnv& env, ui64 controllerId, const TWorkerId& worker) {
+        NKikimrMiniKQL::TResult result;
+        UNIT_ASSERT_VALUES_EQUAL(LocalQuery(env.GetRuntime(), controllerId, Sprintf(R"((
+            (let key '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+            (return (AsList (SetResult 'Target (SelectRow 'Targets key '('Id)))))
+        ))", worker.ReplicationId(), worker.TargetId()), result), NKikimrProto::OK);
+        return result.GetValue().GetStruct(0).GetOptional().HasOptional();
+    }
+
+    TEvTxUserProxy::TEvProposeTransaction::TPtr GrabTargetFlush(TTestEnv& env, ui64 writeTxId, const TString& path) {
+        auto flush = env.GetRuntime().GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender());
+        const auto& flushed = flush->Get()->Record.GetTransaction().GetCommitWrites();
+        UNIT_ASSERT_VALUES_EQUAL(flushed.GetWriteTxId(), writeTxId);
+        UNIT_ASSERT_VALUES_EQUAL(flushed.TablesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(flushed.GetTables(0).GetTablePath(), path);
+        return flush;
+    }
+
+    // One of two base workers reports the index drop: the index target and its barrier go while the base keeps collecting.
+    void DropIndexTarget(TTestEnv& env, const TReplicationTestInfo& info, const TWorkerId& base, const TWorkerId& index) {
+        auto drop = MakeSchemaChange(12000, 10, 2, false);
+        drop.MutableIndexes();
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(base, drop));
+        const auto stop = env.GetRuntime().GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender());
+        UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(stop->Get()->Record.GetWorker()), index);
+        SendWorkerStopped(env, info.ControllerId, index);
+        UNIT_ASSERT_C(WaitFor([&] { return !HasTargetRow(env, info.ControllerId, index); }, 300),
+            "Dropped index target was not removed");
+    }
+
+    bool HasCommitProposal(TTestEnv& env, TDuration timeout) {
+        try {
+            return bool(env.GetRuntime().GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender(), timeout));
+        } catch (const NActors::TEmptyEventQueueException&) {
+            return false;
+        }
+    }
+
+    void SendCommitStatus(TTestEnv& env, const TEvTxUserProxy::TEvProposeTransaction::TPtr& proposal, ui64 writeTxId) {
+        auto status = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>();
+        status->Record.SetStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
+        env.GetRuntime().Send(new IEventHandle(proposal->Sender, env.GetSender(), status.Release(), 0, writeTxId));
+    }
+
+    Y_UNIT_TEST(AbandonedTargetFlushHoldsGlobalCommitOfItsTxId) {
+        TEnv env(MakeIndexReplicationFlags());
+        const auto info = StartReplication(env, 1, "root@builtin", true, true);
+        auto& runtime = env.GetRuntime();
+        const auto [base, index] = AttachBaseAndIndexWorkers(env, info);
+        const auto other = RegisterSecondWorkerAndCompleteSet(env, info.ControllerId, base);
+        AttachWorkers(env, info.ControllerId, {base, other, index});
+        env.SendAsync(info.ControllerId, new TEvPrivate::TEvCompleteWorkerSet(index.ReplicationId(), index.TargetId()));
+        DescribeReplication(env, info);
+
+        const auto txProxy = runtime.GetLocalServiceId(MakeTxProxyID());
+        runtime.RegisterService(MakeTxProxyID(), runtime.Register(new TCommitWritesRecorder(txProxy, env.GetSender())));
+        runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
+        const auto assigned = env.Send<TEvService::TEvTxIdResult>(info.ControllerId,
+            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(5000, 0)}));
+        const auto writeTxId = assigned->Get()->Record.GetVersionTxIds(0).GetTxId();
+
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(index, MakeSchemaChange(11000, 10, 2)));
+        const auto flush = GrabTargetFlush(env, writeTxId, "/Root/replica1/by_value/indexImplTable");
+        DropIndexTarget(env, info, base, index);
+
+        SendHeartbeat(env, info.ControllerId, base, TRowVersion(20000, 0));
+        SendHeartbeat(env, info.ControllerId, other, TRowVersion(20000, 0));
+        DescribeReplication(env, info);
+        UNIT_ASSERT_C(!HasCommitProposal(env, TDuration::Seconds(3)),
+            "Global commit proposed while the abandoned flush of its tx id is in flight");
+
+        SendCommitStatus(env, flush, writeTxId);
+        const auto commit = runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT_C(commit, "Global commit not proposed after the abandoned flush result");
+        const auto& committed = commit->Get()->Record.GetTransaction().GetCommitWrites();
+        UNIT_ASSERT_VALUES_EQUAL(committed.GetWriteTxId(), writeTxId);
+        UNIT_ASSERT_VALUES_EQUAL(committed.TablesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(committed.GetTables(0).GetTablePath(), "/Root/replica1");
+
+        runtime.RegisterService(MakeTxProxyID(), txProxy);
+    }
+
+    Y_UNIT_TEST(AbandonedTargetFlushRestartsQueuedTargetFlushes) {
+        TEnv env(MakeIndexReplicationFlags());
+        const auto info = StartReplication(env, 2, "root@builtin", true, true);
+        auto& runtime = env.GetRuntime();
+        THashMap<TPathId, TWorkerId> workers;
+        for (ui32 i = 0; i < 4; ++i) {
+            const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+            workers.emplace(TPathId::FromProto(run->Get()->Record.GetCommand().GetLocalTableWriter().GetPathId()),
+                TWorkerId::Parse(run->Get()->Record.GetWorker()));
+        }
+        const auto base = workers.at(env.GetPathId("/Root/replica1"));
+        const auto index = workers.at(env.GetPathId("/Root/replica1/by_value/indexImplTable"));
+        const auto queued = workers.at(env.GetPathId("/Root/replica2"));
+        const auto queuedIndex = workers.at(env.GetPathId("/Root/replica2/by_value/indexImplTable"));
+        const auto other = RegisterSecondWorkerAndCompleteSet(env, info.ControllerId, base);
+        AttachWorkers(env, info.ControllerId, {base, other, index, queued, queuedIndex});
+        for (const auto& id : {index, queued}) {
+            env.SendAsync(info.ControllerId, new TEvPrivate::TEvCompleteWorkerSet(id.ReplicationId(), id.TargetId()));
+        }
+        DescribeReplication(env, info);
+
+        const auto txProxy = runtime.GetLocalServiceId(MakeTxProxyID());
+        runtime.RegisterService(MakeTxProxyID(), runtime.Register(new TCommitWritesRecorder(txProxy, env.GetSender())));
+        runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
+        const auto assigned = env.Send<TEvService::TEvTxIdResult>(info.ControllerId,
+            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(5000, 0)}));
+        const auto writeTxId = assigned->Get()->Record.GetVersionTxIds(0).GetTxId();
+
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(index, MakeSchemaChange(11000, 10, 2)));
+        const auto flush = GrabTargetFlush(env, writeTxId, "/Root/replica1/by_value/indexImplTable");
+        // Queued behind the index flush.
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(queued, MakeSchemaChange(11000, 10, 2)));
+        DescribeReplication(env, info);
+        DropIndexTarget(env, info, base, index);
+        UNIT_ASSERT_C(!HasCommitProposal(env, TDuration::Seconds(3)),
+            "Target flush reused the tx id of the abandoned flush in flight");
+
+        SendCommitStatus(env, flush, writeTxId);
+        const auto next = runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT_C(next, "Queued target flush was not restarted");
+        const auto& flushed = next->Get()->Record.GetTransaction().GetCommitWrites();
+        UNIT_ASSERT_VALUES_EQUAL(flushed.GetWriteTxId(), writeTxId);
+        UNIT_ASSERT_VALUES_EQUAL(flushed.TablesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(flushed.GetTables(0).GetTablePath(), "/Root/replica2");
+
+        SendCommitStatus(env, next, writeTxId);
+        const auto release = runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
+        UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(release->Get()->Record.GetWorker()), queued);
+
+        runtime.RegisterService(MakeTxProxyID(), txProxy);
+    }
+
     void CheckLegacyIndexMetadataBarrier(bool emptyIndexes, bool legacyFirst) {
         TEnv env(MakeIndexReplicationFlags());
         const auto info = StartReplication(env, 1, "root@builtin", true, true);

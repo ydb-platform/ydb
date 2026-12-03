@@ -423,6 +423,7 @@ private:
     bool ProcessHeartbeatsInFlight = false;
     ui64 CommittingTxId = 0;
     THashMap<ui64, std::pair<ui64, ui64>> SchemaTargetFlushes;
+    THashSet<ui64> AbandonedSchemaTargetFlushes; // in flight for an erased barrier
     std::optional<std::pair<ui64, ui64>> ActiveSchemaTargetFlush;
 
 }; // TController

@@ -8,6 +8,8 @@
 
 #include <library/cpp/string_utils/base64/base64.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT EService::MVP
+
 namespace NMVP::NOIDC {
 
 THandlerSessionCreateNebius::THandlerSessionCreateNebius(const NActors::TActorId& sender,
@@ -64,7 +66,10 @@ void THandlerSessionCreateNebius::ProcessSessionToken(const NJson::TJsonValue& j
     expiresIn = std::min(expiresIn, static_cast<unsigned long long>(TDuration::Days(7).Seconds())); // clean cookies no less than once a week.
     TString sessionCookieName = CreateNameSessionCookie(Settings.ClientId);
     TString sessionCookieValue = Base64Encode(sessionToken);
-    LOG_DEBUG_S(*NActors::TlsActivationContext, EService::MVP, GetLogPrefix() << "Set session cookie: (" << sessionCookieName << ": " << NKikimr::MaskTicket(sessionCookieValue) << ")");
+    YDB_LOG_DEBUG("Set session cookie",
+        {"logPrefix", GetLogPrefix()},
+        {"sessionCookieName", sessionCookieName},
+        {"sessionCookieValue", NKikimr::MaskTicket(sessionCookieValue)});
 
     NHttp::THeadersBuilder responseHeaders;
     SetCORS(Request, &responseHeaders);

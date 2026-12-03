@@ -1,6 +1,8 @@
 #include <ydb/mvp/core/core_ydb_impl.h>
 #include "meta_versions.h"
 
+#define YDB_LOG_THIS_FILE_COMPONENT EService::MVP
+
 namespace NMVP {
 
 using namespace NKikimr;
@@ -42,7 +44,7 @@ public:
     void Handle(TEvPrivate::TEvCreateSessionResult::TPtr event, const NActors::TActorContext& ctx) {
         const NYdb::NTable::TCreateSessionResult& result(event->Get()->Result);
         if (result.IsSuccess()) {
-            LOG_DEBUG_S(ctx, EService::MVP, "MetaVersions: got session, making query");
+            YDB_LOG_DEBUG_CTX(ctx, "MetaVersions: got session, making query");
 
             NActors::TActorSystem* actorSystem = ctx.ActorSystem();
             NActors::TActorId actorId = ctx.SelfID;
@@ -62,7 +64,8 @@ public:
                 actorSystem->Send(actorId, new TEvPrivate::TEvDataQueryResult(res.ExtractValue()));
             });
         } else {
-            LOG_DEBUG_S(ctx, EService::MVP, "MetaVersions: failed to get session: " << static_cast<NYdb::TStatus>(result));
+            YDB_LOG_DEBUG_CTX(ctx, "MetaVersions: failed to get",
+                {"session", static_cast<NYdb::TStatus>(result)});
 
             ctx.Send(Owner, new TEvPrivateMeta::TEvVersionListLoadResult());
             Die(ctx);
@@ -73,7 +76,7 @@ public:
         TVersionInfoCachePtr versionInfoCache;
         NYdb::NTable::TDataQueryResult& result(event->Get()->Result);
         if (result.IsSuccess()) {
-            LOG_DEBUG_S(ctx, EService::MVP, "MetaVersions: got version info data");
+            YDB_LOG_DEBUG_CTX(ctx, "MetaVersions: got version info data");
 
             versionInfoCache = std::make_shared<TVersionInfoCache>();
             auto resultSet = result.GetResultSet(0);
@@ -90,14 +93,14 @@ public:
                 }
             }
         } else {
-            LOG_DEBUG_S(ctx, EService::MVP, "MetaVersions: failed to get version info data");
+            YDB_LOG_DEBUG_CTX(ctx, "MetaVersions: failed to get version info data");
         }
         ctx.Send(Owner, new TEvPrivateMeta::TEvVersionListLoadResult(std::move(versionInfoCache)));
         Die(ctx);
     }
 
     void HandleTimeout(const NActors::TActorContext& ctx) {
-        LOG_ERROR_S(ctx, EService::MVP, "MetaVersions: timeout");
+        YDB_LOG_ERROR_CTX(ctx, "MetaVersions: timeout");
 
         ctx.Send(Owner, new TEvPrivateMeta::TEvVersionListLoadResult());
         Die(ctx);

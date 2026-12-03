@@ -36,8 +36,8 @@ public:
         YDB_LOG_DEBUG_COMP(EService::GRPC, "Connect",
             {"logPrefix", GetLogPrefix()},
             {"prefix", Prefix()},
-            {"#_num_0", ((config.EnableSsl || !config.SslCredentials.pem_root_certs.empty()) ? "grpcs://" : "grpc://")},
-            {"#_config.Locator", config.Locator});
+            {"protocol", ((config.EnableSsl || !config.SslCredentials.pem_root_certs.empty()) ? "grpcs://" : "grpc://")},
+            {"configLocator", config.Locator});
     }
 
     template<typename TRequest, typename TResponse>
@@ -52,7 +52,7 @@ public:
             {"logPrefix", GetLogPrefix()},
             {"prefix", Prefix()},
             {"requestName", requestName},
-            {"#_Trim(SecureShortDebugString(request))", Trim(SecureShortDebugString(request))});
+            {"request", Trim(SecureShortDebugString(request))});
         NActors::TActorSystem* actorSystem = NActors::TlsActivationContext->ActorSystem();
         THPTimer timer;
         NYdbGrpc::TResponseCallback<TResponse> cb =
@@ -61,14 +61,14 @@ public:
                 YDB_LOG_DEBUG_CTX_COMP(*actorSystem, EService::GRPC, "Response",
                     {"logPrefix", GetLogPrefix()},
                     {"prefix", prefix},
-                    {"#_response.GetDescriptor()->name", response.GetDescriptor()->name()},
-                    {"#_Trim(SecureShortDebugString(response))", Trim(SecureShortDebugString(response))});
+                    {"responseDescriptorName", response.GetDescriptor()->name()},
+                    {"response", Trim(SecureShortDebugString(response))});
             } else {
                 YDB_LOG_DEBUG_CTX_COMP(*actorSystem, EService::GRPC, "Status",
                     {"logPrefix", GetLogPrefix()},
                     {"prefix", prefix},
-                    {"#_status.GRpcStatusCode", status.GRpcStatusCode},
-                    {"#_status.Msg", status.Msg});
+                    {"statusCode", status.GRpcStatusCode},
+                    {"statusMsg", status.Msg});
             }
             TMVPAppData* appData = actorSystem->template AppData<TMVPAppData>();
             appData->MetricRegistry->HistogramRate({
@@ -96,7 +96,7 @@ public:
             {"logPrefix", GetLogPrefix()},
             {"prefix", Prefix()},
             {"requestName", requestName},
-            {"#_Trim(SecureShortDebugString(request))", Trim(SecureShortDebugString(request))});
+            {"request", Trim(SecureShortDebugString(request))});
         NActors::TActorSystem* actorSystem = NActors::TlsActivationContext->ActorSystem();
         THPTimer timer;
         NYdbGrpc::TAdvancedResponseCallback<TResponse> cb =
@@ -105,14 +105,14 @@ public:
                 YDB_LOG_DEBUG_CTX_COMP(*actorSystem, EService::GRPC, "Response",
                     {"logPrefix", GetLogPrefix()},
                     {"prefix", prefix},
-                    {"#_response.GetDescriptor()->name", response.GetDescriptor()->name()},
-                    {"#_Trim(SecureShortDebugString(response))", Trim(SecureShortDebugString(response))});
+                    {"responseDescriptorName", response.GetDescriptor()->name()},
+                    {"response", Trim(SecureShortDebugString(response))});
             } else {
                 YDB_LOG_DEBUG_CTX_COMP(*actorSystem, EService::GRPC, "Status",
                     {"logPrefix", GetLogPrefix()},
                     {"prefix", prefix},
-                    {"#_status.GRpcStatusCode", status.GRpcStatusCode},
-                    {"#_status.Msg", status.Msg});
+                    {"statusCode", status.GRpcStatusCode},
+                    {"statusMsg", status.Msg});
             }
             TMVPAppData* appData = actorSystem->template AppData<TMVPAppData>();
             appData->MetricRegistry->HistogramRate({

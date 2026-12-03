@@ -2,6 +2,7 @@
 
 namespace {
     using namespace NSchemeShardUT_Private;
+    using NKikimrScheme::EStatus;
 
     void ExpectEqualSecretDescription(
         const NKikimrScheme::TEvDescribeSchemeResult& describeResult,
@@ -83,6 +84,42 @@ Y_UNIT_TEST_SUITE(TSchemeShardSecretTestReboots) {
                 const auto describeResult = DescribePathWithSecretValue(runtime, "/MyRoot/dir/test-secret");
                 TestDescribeResult(describeResult, {NLs::Finished, NLs::IsSecret});
                 ExpectEqualSecretDescription(describeResult, "test-secret", "test-value-1", 1);
+            }
+        });
+    }
+
+    Y_UNIT_TEST(SecretModeSurvivesReboot) {
+        TTestWithReboots t;
+        t.Run([&](TTestActorRuntime& runtime, bool& activeZone) {
+            TestCreateSecret(runtime, ++t.TxId, "/MyRoot",
+                R"(Name: "secret" Value: "initial" Mode: READ_ONLY InheritPermissions: false)");
+            t.TestEnv->TestWaitNotification(runtime, t.TxId);
+
+            {
+                TInactiveZone inactive(activeZone);
+                const auto result = DescribePathWithSecretValue(runtime, "/MyRoot/secret");
+                const auto& secret = result.GetPathDescription().GetSecretDescription();
+                UNIT_ASSERT(secret.HasMode());
+                UNIT_ASSERT(secret.GetMode() == NKikimrSchemeOp::TSecretDescription::READ_ONLY);
+                UNIT_ASSERT_VALUES_EQUAL(secret.GetValue(), "initial");
+
+                TestAlterSecret(runtime, ++t.TxId, "/MyRoot", R"(Name: "secret" Value: "replacement")",
+                    {{EStatus::StatusPreconditionFailed}});
+            }
+
+            TestAlterSecret(runtime, ++t.TxId, "/MyRoot",
+                R"(Name: "secret" Mode: NONE Value: "unlocked" InheritPermissions: true)");
+            t.TestEnv->TestWaitNotification(runtime, t.TxId);
+
+            {
+                TInactiveZone inactive(activeZone);
+                const auto unlocked = DescribePathWithSecretValue(runtime, "/MyRoot/secret").GetPathDescription();
+                const auto& updated = unlocked.GetSecretDescription();
+                UNIT_ASSERT(updated.HasMode());
+                UNIT_ASSERT(updated.GetMode() == NKikimrSchemeOp::TSecretDescription::NONE);
+                UNIT_ASSERT_VALUES_EQUAL(updated.GetValue(), "unlocked");
+                UNIT_ASSERT_VALUES_EQUAL(updated.GetVersion(), 1);
+                UNIT_ASSERT(unlocked.GetSelf().GetACL().empty());
             }
         });
     }

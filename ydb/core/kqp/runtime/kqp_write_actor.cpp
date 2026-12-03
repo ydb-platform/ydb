@@ -22,7 +22,9 @@
 #include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/persqueue/public/write_id.h>
 #include <ydb/core/protos/kqp_physical.pb.h>
+#include <ydb/core/protos/kqp_physical_types.pb.h>
 #include <ydb/core/protos/kqp_stats.pb.h>
+#include <ydb/core/protos/kqp_table_sink.pb.h>
 #include <ydb/core/protos/query_stats.pb.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
 #include <ydb/core/tx/data_events/events.h>
@@ -3363,7 +3365,7 @@ public:
                 GetOperation(Settings.GetType()),
                 std::move(keyColumnsMetadata),
                 std::move(columnsMetadata),
-                0,
+                Settings.GetDefaultColumnsIds().size(),
                 Settings.GetPriority(),
                 GetOptionalMvccSnapshot(Settings));
             WaitingForTableActor = true;

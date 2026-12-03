@@ -26,6 +26,29 @@ struct TAssignedWriteTx {
     TRowVersion Version;
 };
 
+struct TWriteTxRange {
+    TRowVersion From;
+    TRowVersion To;
+};
+
+struct TWriteTxRangeLess {
+    using is_transparent = void;
+
+    bool operator()(const TWriteTxRange& lhs, const TWriteTxRange& rhs) const {
+        return lhs.To < rhs.To;
+    }
+
+    bool operator()(const TWriteTxRange& range, const TRowVersion& version) const {
+        return range.To < version;
+    }
+
+    bool operator()(const TRowVersion& version, const TWriteTxRange& range) const {
+        return version < range.From;
+    }
+};
+
+using TAssignedTxIds = TMap<TWriteTxRange, ui64, TWriteTxRangeLess>;
+
 enum class EWriteTxAssignStop {
     None,
     TooManyOpenTxIds,
@@ -38,7 +61,7 @@ struct TWriteTxAssignment {
 };
 
 struct TGlobalWriteTxsDiff {
-    TMap<TRowVersion, ui64> Inserted;
+    TAssignedTxIds Inserted;
     TVector<TRowVersion> Deleted;
 };
 
@@ -48,7 +71,7 @@ public:
     TGlobalWriteTxs(
         const TGlobalWriteTxsConfig& config,
         TAllocatedTxIds::TPtr allocatedTxIds,
-        TMap<TRowVersion, ui64> assignedTxIds);
+        TAssignedTxIds assignedTxIds);
 
     TWriteTxAssignment AssignTableWriteTxs(
         const TPendingWriteVersions& pendingVersions,
@@ -62,7 +85,7 @@ public:
     std::optional<TAssignedWriteTx> GetWriteTxToCommit() const;
     void ConfirmWriteTxCommit(ui64 writeTxId);
 
-    const TMap<TRowVersion, ui64>& GetAssignedTxIds() const;
+    const TAssignedTxIds& GetAssignedTxIds() const;
     TGlobalWriteTxsDiff ExtractChanges();
 
 private:
@@ -73,13 +96,14 @@ private:
         const TRowVersion& lastOverflowVersion,
         const TIndexBuilds& indexBuilds);
     std::optional<TAssignedWriteTx> OpenWriteTx(const TRowVersion& version);
+    TAssignedWriteTx ExtendWriteTx(const TRowVersion& to, const TRowVersion& version);
     TAssignedWriteTx ExtendLastWriteTx(const TRowVersion& version);
-    void InsertWriteTx(const TRowVersion& version, ui64 writeTxId);
-    void EraseWriteTx(const TRowVersion& version);
+    void InsertWriteTx(const TWriteTxRange& range, ui64 writeTxId);
+    void EraseWriteTx(TAssignedTxIds::iterator it);
 
     TGlobalWriteTxsConfig Config;
     TAllocatedTxIds::TPtr AllocatedTxIds;
-    TMap<TRowVersion, ui64> AssignedTxIds;
+    TAssignedTxIds AssignedTxIds;
     TGlobalWriteTxsDiff Changes;
 };
 

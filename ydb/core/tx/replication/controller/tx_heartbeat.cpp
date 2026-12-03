@@ -8,6 +8,28 @@
 
 namespace NKikimr::NReplication::NController {
 
+namespace {
+
+bool AllTablesHaveCompleteWorkerSets(const TReplication& replication,
+        const THashSet<std::pair<ui64, ui64>>& completeWorkerSets)
+{
+    for (const auto* target : replication.GetTargets()) {
+        if (target->GetDstState() == TReplication::EDstState::Removing) {
+            continue;
+        }
+        if (target->IsIndexBuild()) {
+            continue;
+        }
+        if (!completeWorkerSets.contains(std::make_pair(replication.GetId(), target->GetId()))) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+} // anonymous namespace
+
 THolder<TEvTxUserProxy::TEvProposeTransaction> MakeCommitProposal(ui64 writeTxId, const TVector<TString>& tables) {
     auto ev = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
     auto& tx = *ev->Record.MutableTransaction()->MutableCommitWrites();
@@ -104,6 +126,7 @@ public:
         YDB_LOG_DEBUG_CTX(ctx, "Execute",
             {"pending", Self->PendingHeartbeats.size()});
 
+        Self->PendingRecheck = false;
         HadHeartbeats = !Self->PendingHeartbeats.empty();
         if (Self->Workers.empty()) {
             YDB_LOG_WARN_CTX(ctx, "There are no workers");
@@ -193,6 +216,10 @@ public:
             return true;
         }
 
+        if (!AllTablesHaveCompleteWorkerSets(*replication, Self->CompleteWorkerSets)) {
+            return true;
+        }
+
         Self->CommittingTxId = nextWriteTx->WriteTxId;
         CommitProposal = MakeCommitProposal(Self->CommittingTxId, Self->GetCommitTablePaths(nextWriteTx->Version));
 
@@ -227,7 +254,11 @@ public:
             }
         }
 
-        if (Self->PendingHeartbeats) {
+        if (HadHeartbeats) {
+            Self->RemoveParentsWithReadyChildren(ctx);
+        }
+
+        if (Self->PendingHeartbeats || Self->PendingRecheck) {
             Self->Execute(new TTxHeartbeat(Self), ctx);
         } else {
             Self->ProcessHeartbeatsInFlight = false;
@@ -237,6 +268,7 @@ public:
 }; // TTxHeartbeat
 
 void TController::RunTxHeartbeat(const TActorContext& ctx) {
+    PendingRecheck = true;
     if (!ProcessHeartbeatsInFlight) {
         ProcessHeartbeatsInFlight = true;
         Execute(new TTxHeartbeat(this), ctx);
@@ -332,6 +364,10 @@ public:
         }
 
         if (!Self->CanCommitIndexBuilds(nextWriteTx->Version)) {
+            return true;
+        }
+
+        if (!AllTablesHaveCompleteWorkerSets(*replication, Self->CompleteWorkerSets)) {
             return true;
         }
 

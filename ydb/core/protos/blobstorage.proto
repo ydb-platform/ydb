@@ -786,11 +786,9 @@ enum ESyncFullStage {
     PhantomFlags = 4;
 }
 
-// Legacy protocol relies on linear order of blobs, barriers and blocks,
-// because it uses new snapshot on every TEvVSyncFull event and so it requires
-// these keys to know, where to continue from.
-// New protocol takes snapshot only once and then sends portions of unordered
-// data until it reaches the end.
+// Both protocols take a fresh Hull snapshot for each TEvVSyncFull request.
+// Legacy takes the scan position from the request. UnorderedData keeps it on
+// the server and also sends phantom flags.
 enum EFullSyncProtocol {
     Legacy = 1;
     UnorderedData = 2;

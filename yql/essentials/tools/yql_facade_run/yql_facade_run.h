@@ -119,6 +119,7 @@ public:
     IOutputStream* ExprStream = nullptr;
     IOutputStream* ResultStream = nullptr;
     IOutputStream* StatStream = nullptr;
+    TString FlexibleStatsFile;
 
     NYql::TUserDataTable DataTable;
     TVector<TString> UdfsPaths;
@@ -246,6 +247,8 @@ protected:
     virtual TProgram::TStatus DoRunProgram(TProgramPtr program);
 
 private:
+    int ExecuteProgram(const TProgramPtr& program);
+
     TString Name_;
     std::vector<std::function<NFS::IDownloaderPtr()>> FsDownloadFactories_;
     std::vector<std::function<TDataProviderInitializer()>> ProviderFactories_;

@@ -339,10 +339,10 @@ class TController::TTxInit: public TTxBase {
             }
 
             if (workers.GetValueOrDefault<Schema::SchemaBarrierWorkers::IndexMetadata>(false)) {
-                it->second.IndexMetadataWorkers.insert(id);
-            }
-            if (workers.GetValueOrDefault<Schema::SchemaBarrierWorkers::FulltextIndexMetadata>(false)) {
-                it->second.FulltextIndexMetadataWorkers.insert(id);
+                it->second.IndexMetadataWorkers[id] =
+                    workers.GetValueOrDefault<Schema::SchemaBarrierWorkers::FulltextIndexMetadata>(false)
+                        ? EIndexMetadataLevel::IndexesWithFulltextSettings
+                        : EIndexMetadataLevel::Indexes;
             }
 
             if (workers.GetValue<Schema::SchemaBarrierWorkers::Applied>()) {

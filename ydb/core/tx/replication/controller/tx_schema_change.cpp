@@ -164,7 +164,8 @@ void SaveSchemaBarrierWorker(NIceDb::TNiceDb& db, const TWorkerId& id) {
             NIceDb::TUpdate<Schema::SchemaBarrierWorkers::Applied>(false),
             NIceDb::TUpdate<Schema::SchemaBarrierWorkers::Completed>(false),
             NIceDb::TUpdate<Schema::SchemaBarrierWorkers::Offset>(0),
-            NIceDb::TUpdate<Schema::SchemaBarrierWorkers::IndexMetadata>(false));
+            NIceDb::TUpdate<Schema::SchemaBarrierWorkers::IndexMetadata>(false),
+            NIceDb::TUpdate<Schema::SchemaBarrierWorkers::FulltextIndexMetadata>(false));
 }
 
 void DeleteSchemaBarrierWorker(NIceDb::TNiceDb& db, const TWorkerId& id) {
@@ -261,6 +262,18 @@ void TController::StartCollectedSchemaBarrier(const std::pair<ui64, ui64>& key, 
     }
 }
 
+void TController::TSchemaBarrier::FilterSchemaForWorker(
+        const TWorkerId& id, NKikimrReplication::TSchemaChange& schema) const
+{
+    const auto metadata = IndexMetadataWorkers.find(id);
+    if (metadata == IndexMetadataWorkers.end()) {
+        // Old workers compare serialized schemas, including unknown fields.
+        schema.ClearIndexes();
+    } else if (metadata->second == EIndexMetadataLevel::Indexes) {
+        ClearFulltextIndexMetadata(schema);
+    }
+}
+
 void TController::SendSchemaChangeResult(
         const TWorkerId& id,
         const NKikimrReplication::TSchemaChange& schema,
@@ -276,13 +289,11 @@ void TController::SendSchemaChangeResult(
 
     auto event = MakeHolder<TEvService::TEvSchemaChangeResult>();
     id.Serialize(*event->Record.MutableWorker());
-    event->Record.MutableSchema()->CopyFrom(schema);
+    auto& resultSchema = *event->Record.MutableSchema();
+    resultSchema.CopyFrom(schema);
     const auto barrier = SchemaBarriers.find({id.ReplicationId(), id.TargetId()});
-    if (barrier != SchemaBarriers.end() && !barrier->second.IndexMetadataWorkers.contains(id)) {
-        // Old workers compare serialized schemas, including unknown fields.
-        event->Record.MutableSchema()->ClearIndexes();
-    } else if (barrier != SchemaBarriers.end() && !barrier->second.FulltextIndexMetadataWorkers.contains(id)) {
-        ClearFulltextIndexMetadata(*event->Record.MutableSchema());
+    if (barrier != SchemaBarriers.end()) {
+        barrier->second.FilterSchemaForWorker(id, resultSchema);
     }
 
     event->Record.SetOffset(offset);
@@ -769,22 +780,21 @@ public:
         auto& barrier = *barrierPtr;
         const auto relation = CompareSchemaChanges(schema, barrier.Schema);
         if (relation == ESchemaChangeRelation::Same && barrier.ExpectedWorkers.contains(id)) {
+            auto level = EIndexMetadataLevel::None;
             if (schema.HasIndexes()) {
-                barrier.IndexMetadataWorkers.insert(id);
+                level = HasFulltextIndexMetadata(schema)
+                    ? EIndexMetadataLevel::IndexesWithFulltextSettings
+                    : EIndexMetadataLevel::Indexes;
+                barrier.IndexMetadataWorkers[id] = level;
             } else {
                 barrier.IndexMetadataWorkers.erase(id);
             }
 
-            const bool hasFulltext = HasFulltextIndexMetadata(schema);
-            if (hasFulltext) {
-                barrier.FulltextIndexMetadataWorkers.insert(id);
-            } else {
-                barrier.FulltextIndexMetadataWorkers.erase(id);
-            }
             db.Table<Schema::SchemaBarrierWorkers>()
                 .Key(id.ReplicationId(), id.TargetId(), id.WorkerId()).Update(
-                    NIceDb::TUpdate<Schema::SchemaBarrierWorkers::IndexMetadata>(schema.HasIndexes()),
-                    NIceDb::TUpdate<Schema::SchemaBarrierWorkers::FulltextIndexMetadata>(hasFulltext));
+                    NIceDb::TUpdate<Schema::SchemaBarrierWorkers::IndexMetadata>(level != EIndexMetadataLevel::None),
+                    NIceDb::TUpdate<Schema::SchemaBarrierWorkers::FulltextIndexMetadata>(
+                        level == EIndexMetadataLevel::IndexesWithFulltextSettings));
 
             const auto phase = barrier.Phase;
             const bool pastCollection = phase != ESchemaBarrierPhase::Collecting && phase != ESchemaBarrierPhase::Error;

@@ -4858,7 +4858,11 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         for (ui32 i = 0; i < 2; ++i) {
             const auto release = runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
             const bool isBase = TWorkerId::Parse(release->Get()->Record.GetWorker()) == base;
-            UNIT_ASSERT_VALUES_EQUAL(release->Get()->Record.GetSchema().HasIndexes(), isBase != legacyFirst);
+            const auto& releasedSchema = release->Get()->Record.GetSchema();
+            UNIT_ASSERT_VALUES_EQUAL(releasedSchema.HasIndexes(), isBase != legacyFirst);
+            if (emptyIndexes) {
+                UNIT_ASSERT_VALUES_EQUAL(releasedSchema.GetIndexes().ItemsSize(), 0);
+            }
         }
 
         UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/replica1").GetPathDescription().GetTable().TableIndexesSize(), !emptyIndexes);
@@ -4889,6 +4893,68 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
 
     Y_UNIT_TEST(MixedWorkersAcceptLegacyReportAfterIndexMetadata) {
         CheckLegacyIndexMetadataBarrier(true, false);
+    }
+
+    Y_UNIT_TEST(MixedWorkerIndexMetadataRepliesAndRecovery) {
+        TEnv env(MakeIndexReplicationFlags());
+        const auto info = StartReplication(env, 1, "root@builtin", true, true);
+        const auto controllerId = info.ControllerId;
+        auto& runtime = env.GetRuntime();
+        const auto [base, index] = AttachBaseAndIndexWorkers(env, info);
+        const TWorkerId legacyWorker(base.ReplicationId(), base.TargetId(), base.WorkerId() + 1);
+        const TWorkerId indexMetadataWorker(base.ReplicationId(), base.TargetId(), base.WorkerId() + 2);
+        for (const auto& worker : {legacyWorker, indexMetadataWorker}) {
+            auto run = MakeHolder<TEvService::TEvRunWorker>();
+            worker.Serialize(*run->Record.MutableWorker());
+            env.SendAsync(controllerId, run.Release());
+        }
+        env.SendAsync(controllerId, new TEvPrivate::TEvCompleteWorkerSet(base.ReplicationId(), base.TargetId()));
+        AttachWorkers(env, controllerId, {base, legacyWorker, indexMetadataWorker, index});
+
+        const auto indexes = MakeSyncIndexSchemaChange();
+        auto fulltext = indexes;
+        // Use the existing index to exercise reply filtering without an index build.
+        fulltext.MutableIndexes()->MutableItems(0)->MutableFulltextSettings();
+        auto legacy = indexes;
+        legacy.ClearIndexes();
+
+        const auto checkReplies = [&](THashMap<TWorkerId, const NKikimrReplication::TSchemaChange*> expected,
+                bool applied) {
+            while (!expected.empty()) {
+                const auto reply = runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
+                const auto& record = reply->Get()->Record;
+                const auto worker = TWorkerId::Parse(record.GetWorker());
+                const auto it = expected.find(worker);
+                UNIT_ASSERT_C(it != expected.end(), record.DebugString());
+                UNIT_ASSERT_VALUES_EQUAL(record.GetApplied(), applied);
+                UNIT_ASSERT_VALUES_EQUAL(record.GetSchema().DebugString(), it->second->DebugString());
+                expected.erase(it);
+            }
+        };
+
+        env.SendAsync(controllerId, MakeSchemaChangeReport(legacyWorker, legacy));
+        env.SendAsync(controllerId, MakeSchemaChangeReport(base, fulltext));
+        env.SendAsync(controllerId, MakeSchemaChangeReport(indexMetadataWorker, indexes));
+        checkReplies({{legacyWorker, &legacy}, {base, &fulltext}, {indexMetadataWorker, &indexes}}, false);
+
+        env.SendAsync(controllerId, MakeSchemaChangeReport(base, fulltext, true));
+        checkReplies({{base, &fulltext}}, true);
+        env.SendAsync(controllerId, MakeSchemaChangeReport(base, indexes, true));
+        env.SendAsync(controllerId, MakeSchemaChangeReport(indexMetadataWorker, indexes, true));
+        checkReplies({{base, &indexes}, {indexMetadataWorker, &indexes}}, true);
+
+        // Simulate a row written before the FulltextIndexMetadata column existed.
+        NKikimrMiniKQL::TResult result;
+        const auto status = LocalQuery(runtime, controllerId, Sprintf(R"((
+            (let key '('('ReplicationId (Uint64 '%lu)) '('TargetId (Uint64 '%lu)) '('WorkerId (Uint64 '%lu))))
+            (return (AsList (UpdateRow 'SchemaBarrierWorkers key '('('FulltextIndexMetadata (Null))))))
+        ))", indexMetadataWorker.ReplicationId(), indexMetadataWorker.TargetId(),
+            indexMetadataWorker.WorkerId()), result);
+        UNIT_ASSERT_VALUES_EQUAL(status, NKikimrProto::OK);
+
+        RestartController(env, controllerId);
+        AttachWorkers(env, controllerId, {base, legacyWorker, indexMetadataWorker, index});
+        checkReplies({{base, &indexes}, {indexMetadataWorker, &indexes}}, true);
     }
 
     Y_UNIT_TEST(RecoversEstablishedLegacyDropIndexBarrier) {

@@ -6,7 +6,6 @@
 #include <ydb/core/discovery/discovery.h>
 #include <ydb/core/engine/minikql/flat_local_tx_factory.h>
 #include <ydb/core/tablet/tablet_counters_protobuf.h>
-#include <ydb/core/tx/replication/common/schema_change.h>
 
 #include <algorithm>
 
@@ -1095,12 +1094,9 @@ void TController::ReplaySchemaChangeRecovery(ui32 nodeId, const TWorkerId& id) {
 
     auto result = MakeHolder<TEvService::TEvSchemaChangeResult>();
     id.Serialize(*result->Record.MutableWorker());
-    result->Record.MutableSchema()->CopyFrom(barrier->second.Schema);
-    if (!barrier->second.IndexMetadataWorkers.contains(id)) {
-        result->Record.MutableSchema()->ClearIndexes();
-    } else if (!barrier->second.FulltextIndexMetadataWorkers.contains(id)) {
-        ClearFulltextIndexMetadata(*result->Record.MutableSchema());
-    }
+    auto& schema = *result->Record.MutableSchema();
+    schema.CopyFrom(state.Schema);
+    state.FilterSchemaForWorker(id, schema);
 
     result->Record.SetOffset(offset->second);
 

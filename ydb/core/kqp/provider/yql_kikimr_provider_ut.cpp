@@ -142,10 +142,10 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
         auto config = MakeIntrusive<TKikimrConfiguration>();
         IModuleResolver::TPtr modules;
 
-        const TVector<TString> expressions = {"RandomNumber(1) * 0ul + 11ul"};
+        const TVector<TString> expressions = {"RandomNumber(1) * 0ul + 11ul -- trailing comment"};
         const TVector<TString> columnNames = {"default_number"};
         const TString query = AssembleDefaultQuery(expressions);
-        UNIT_ASSERT_VALUES_EQUAL(query, "SELECT RandomNumber(1) * 0ul + 11ul;");
+        UNIT_ASSERT_VALUES_EQUAL(query, "SELECT (RandomNumber(1) * 0ul + 11ul -- trailing comment\n);");
 
         TExprContext ctx;
         NKikimr::NKqp::TKqpTranslationSettingsBuilder settings(
@@ -196,10 +196,10 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
         auto config = MakeIntrusive<TKikimrConfiguration>();
         IModuleResolver::TPtr modules;
 
-        const TVector<TString> expressions = {"left_value + 1"};
+        const TVector<TString> expressions = {"left_value + 1 -- trailing comment"};
         const TVector<TString> columnNames = {"generated_value"};
         const TString query = AssembleGeneratedQuery(expressions);
-        UNIT_ASSERT_VALUES_EQUAL(query, "SELECT left_value + 1 FROM `__yql_generated_column_source`;");
+        UNIT_ASSERT_VALUES_EQUAL(query, "SELECT (left_value + 1 -- trailing comment\n) FROM `__yql_generated_column_source`;");
 
         TExprContext ctx;
         NKikimr::NKqp::TKqpTranslationSettingsBuilder settings(

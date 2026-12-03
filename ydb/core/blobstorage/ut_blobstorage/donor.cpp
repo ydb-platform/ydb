@@ -149,7 +149,7 @@ Y_UNIT_TEST_SUITE(Donor) {
         const TActorId edge = runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
         for (ui32 i = 0; i < 100; ++i) {
             const TString buffer = TStringBuilder() << "blob number " << i;
-            TLogoBlobID id(1, 1, 1, 0, buffer.size(), 0);
+            TLogoBlobID id(1, 1, 1, 0, buffer.size(), i);
             runtime->WrapInActorContext(edge, [&] {
                 SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvPut(id, buffer, TInstant::Max()));
             });

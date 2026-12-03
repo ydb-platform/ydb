@@ -12,38 +12,42 @@ using namespace NKikimr::NKqp;
 
 namespace {
 
-enum class EHashJoinColumnSupport {
-    None,
-    Scalar,
-    Block,
-};
+EHashJoinImplementation GetHashJoinColumnSupport(const TTypeAnnotationNode* type, bool allowResourcePayload = false) {
+    // The scalar converter packs a resource directly, with at most one optional layer.
+    bool optional = false;
+    while (true) {
+        if (type->GetKind() == ETypeAnnotationKind::Tagged) {
+            type = type->Cast<TTaggedExprType>()->GetBaseType();
+        } else if (type->GetKind() == ETypeAnnotationKind::Optional) {
+            allowResourcePayload = allowResourcePayload && !optional;
+            optional = true;
+            type = type->Cast<TOptionalExprType>()->GetItemType();
+        } else {
+            break;
+        }
+    }
 
-EHashJoinColumnSupport GetHashJoinColumnSupport(const TTypeAnnotationNode& type) {
-    using enum EHashJoinColumnSupport;
-    switch (type.GetKind()) {
-        case ETypeAnnotationKind::Optional:
-            return GetHashJoinColumnSupport(*type.Cast<TOptionalExprType>()->GetItemType());
-        case ETypeAnnotationKind::Tagged:
-            return GetHashJoinColumnSupport(*type.Cast<TTaggedExprType>()->GetBaseType());
+    using enum EHashJoinImplementation;
+    switch (type->GetKind()) {
         case ETypeAnnotationKind::List:
-            return std::min(Scalar, GetHashJoinColumnSupport(*type.Cast<TListExprType>()->GetItemType()));
+            return std::min(Scalar, GetHashJoinColumnSupport(type->Cast<TListExprType>()->GetItemType()));
         case ETypeAnnotationKind::Dict: {
-            const auto* dict = type.Cast<TDictExprType>();
-            return std::min({Scalar, GetHashJoinColumnSupport(*dict->GetKeyType()), GetHashJoinColumnSupport(*dict->GetPayloadType())});
+            const auto* dict = type->Cast<TDictExprType>();
+            return std::min({Scalar, GetHashJoinColumnSupport(dict->GetKeyType()), GetHashJoinColumnSupport(dict->GetPayloadType())});
         }
         case ETypeAnnotationKind::Variant:
-            return std::min(Scalar, GetHashJoinColumnSupport(*type.Cast<TVariantExprType>()->GetUnderlyingType()));
+            return std::min(Scalar, GetHashJoinColumnSupport(type->Cast<TVariantExprType>()->GetUnderlyingType()));
         case ETypeAnnotationKind::Tuple: {
             auto support = Block;
-            for (const auto* item : type.Cast<TTupleExprType>()->GetItems()) {
-                support = std::min(support, GetHashJoinColumnSupport(*item));
+            for (const auto* item : type->Cast<TTupleExprType>()->GetItems()) {
+                support = std::min(support, GetHashJoinColumnSupport(item));
             }
             return support;
         }
         case ETypeAnnotationKind::Struct: {
             auto support = Block;
-            for (const auto* item : type.Cast<TStructExprType>()->GetItems()) {
-                support = std::min(support, GetHashJoinColumnSupport(*item->GetItemType()));
+            for (const auto* item : type->Cast<TStructExprType>()->GetItems()) {
+                support = std::min(support, GetHashJoinColumnSupport(item->GetItemType()));
             }
             return support;
         }
@@ -53,23 +57,35 @@ EHashJoinColumnSupport GetHashJoinColumnSupport(const TTypeAnnotationNode& type)
         case ETypeAnnotationKind::EmptyList:
         case ETypeAnnotationKind::EmptyDict:
             return Block;
+        case ETypeAnnotationKind::Resource:
+            return allowResourcePayload ? Scalar : None;
         default:
             return None;
     }
 }
 
-EHashJoinColumnSupport GetHashJoinInputSupport(const IOperator& input, const TVector<TInfoUnitId>& columns, TExprContext& ctx) {
-    auto support = EHashJoinColumnSupport::Block;
+EHashJoinImplementation GetHashJoinInputSupport(const IOperator& input, const TUnorderedIUs& columns,
+    const TUnorderedIUs& keys, TExprContext& ctx) {
+    auto support = EHashJoinImplementation::Block;
     for (const auto column : columns) {
         const auto* type = input.GetIUType(column, ctx);
         Y_ENSURE(type, "Missing hash join input column type");
-        support = std::min(support, GetHashJoinColumnSupport(*type));
+        support = std::min(support, GetHashJoinColumnSupport(type, !keys.Contains(column)));
     }
     return support;
 }
 
 }
 
+void NKikimr::NKqp::ResolveHashJoinImplementation(TOpJoin& join, TExprContext& ctx) {
+    if (join.Props.HashJoinImplementation != EHashJoinImplementation::Block) {
+        return;
+    }
+
+    join.Props.HashJoinImplementation = std::min(
+        GetHashJoinInputSupport(*join.GetLeftInput(), GetLiveIn(&join, 0), join.JoinKeys.Left(), ctx),
+        GetHashJoinInputSupport(*join.GetRightInput(), GetLiveIn(&join, 1), join.JoinKeys.Right(), ctx));
+}
 
 TExprNode::TPtr TPhysicalJoinBuilder::BuildCrossJoin(TExprNode::TPtr leftInput, TExprNode::TPtr rightInput) {
     TCoArgument leftArg{Ctx.NewArgument(Pos, "_kqp_left")};
@@ -544,19 +560,13 @@ TExprNode::TPtr TPhysicalJoinBuilder::BuildGraceJoin(const TString& joinType, TE
 }
 
 NPhysicalConvertionUtils::TStageBody TPhysicalJoinBuilder::BuildPhysicalJoin(TExprNode::TPtr leftInput, TExprNode::TPtr rightInput,
-    bool allowBlockHashJoin, const TTypeAnnotationContext& typesCtx) {
+    EHashJoinImplementation implementation, const TTypeAnnotationContext& typesCtx) {
     const TPhysicalOpProps& props = Join.Props;
     const auto leftIUs = NPhysicalConvertionUtils::GetLiveInputIUs(Join, 0);
     const auto rightIUs = NPhysicalConvertionUtils::GetLiveInputIUs(Join, 1);
 
-    bool useBlockHashJoin = allowBlockHashJoin;
-    bool useScalarHashJoinFallback = false;
-    if (allowBlockHashJoin && !Join.JoinKeys.Items().empty()) {
-        const auto support = std::min(GetHashJoinInputSupport(*Join.GetLeftInput(), leftIUs, Ctx),
-            GetHashJoinInputSupport(*Join.GetRightInput(), rightIUs, Ctx));
-        useBlockHashJoin = support == EHashJoinColumnSupport::Block;
-        useScalarHashJoinFallback = support == EHashJoinColumnSupport::Scalar;
-    }
+    const bool useBlockHashJoin = implementation == EHashJoinImplementation::Block;
+    const bool useScalarHashJoinFallback = implementation == EHashJoinImplementation::Scalar;
     const bool useBlockOrScalarHashJoin = useBlockHashJoin || useScalarHashJoinFallback;
 
     const auto joinType = GetValidJoinKind(Join.JoinKind);
@@ -751,9 +761,11 @@ NPhysicalConvertionUtils::TStageBody TPhysicalJoinBuilder::BuildPhysicalJoin(TEx
     return NPhysicalConvertionUtils::BuildLiveWideBody(phyJoin, joinOutputColumns, joinOutputs, Ctx);
 }
 
-NPhysicalConvertionUtils::TStageBody TPhysicalJoinBuilder::BuildPhysicalOp(TExprNode::TPtr leftInput, TExprNode::TPtr rightInput, bool useBlockHashJoin, const TTypeAnnotationContext& typesCtx) {
+NPhysicalConvertionUtils::TStageBody TPhysicalJoinBuilder::BuildPhysicalOp(TExprNode::TPtr leftInput, TExprNode::TPtr rightInput,
+    EHashJoinImplementation implementation, const TTypeAnnotationContext& typesCtx) {
     const auto joinKind = to_lower(Join.JoinKind);
-    if (joinKind == "cross" && !useBlockHashJoin) {
+    if (joinKind == "cross" && implementation == EHashJoinImplementation::None) {
+        Y_ENSURE(Join.JoinFilters.empty(), "Cross join filters require BlockHashJoin or ScalarHashJoin");
         // Cross join is built as a narrow FlatMap over structs.
         return NPhysicalConvertionUtils::TStageBody::Narrow(BuildCrossJoin(leftInput, rightInput));
     }
@@ -761,5 +773,5 @@ NPhysicalConvertionUtils::TStageBody TPhysicalJoinBuilder::BuildPhysicalOp(TExpr
     Y_ENSURE(joinKind == "inner" || joinKind == "left" || joinKind == "leftonly" || joinKind == "leftsemi" ||
              joinKind == "full" || joinKind == "cross");
 
-    return BuildPhysicalJoin(leftInput, rightInput, useBlockHashJoin, typesCtx);
+    return BuildPhysicalJoin(leftInput, rightInput, implementation, typesCtx);
 }

@@ -18,11 +18,11 @@ public:
         , Join(join) {
     }
 
-    NPhysicalConvertionUtils::TStageBody BuildPhysicalOp(TExprNode::TPtr leftInput, TExprNode::TPtr rightInput, bool useBlockHashJoin, const TTypeAnnotationContext& typesCtx) override;
+    NPhysicalConvertionUtils::TStageBody BuildPhysicalOp(TExprNode::TPtr leftInput, TExprNode::TPtr rightInput, EHashJoinImplementation implementation, const TTypeAnnotationContext& typesCtx) override;
 
 private:
     NPhysicalConvertionUtils::TStageBody BuildPhysicalJoin(TExprNode::TPtr leftInput, TExprNode::TPtr rightInput,
-        bool allowBlockHashJoin, const TTypeAnnotationContext& typesCtx);
+        EHashJoinImplementation implementation, const TTypeAnnotationContext& typesCtx);
     TExprNode::TPtr BuildCrossJoin(TExprNode::TPtr leftInput, TExprNode::TPtr rightInput);
     void PrepareJoinKeys(TVector<TString>& leftJoinKeys, TVector<TString>& rightJoinKeys, TModifyKeysList& remapLeft, TModifyKeysList& remapRight,
                          THashMap<TString, TString>& leftColumnRemap, THashMap<TString, TString>& rightColumnRemap, TVector<TString>& leftJoinKeyRenames,

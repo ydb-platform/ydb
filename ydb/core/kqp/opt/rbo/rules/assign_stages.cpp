@@ -31,17 +31,19 @@ void FinalizeJoinPhysicalProps(TOpJoin& join, const TRBOContext& rboCtx) {
 
     const auto joinKind = GetValidJoinKind(join.JoinKind);
     if (joinKind == "Cross") {
-        props.UseBlockHashJoin = config.GetUseBlockHashJoin() && config.GetUseBlockHashJoinForCross();
-        if (props.UseBlockHashJoin) {
+        const bool useBlockHashJoin = config.GetUseBlockHashJoin() && config.GetUseBlockHashJoinForCross();
+        props.HashJoinImplementation = useBlockHashJoin ? EHashJoinImplementation::Block : EHashJoinImplementation::None;
+        if (useBlockHashJoin) {
             props.JoinAlgo = EJoinAlgoType::GraceJoin;
         }
         return;
     }
 
     const auto joinAlgo = *props.JoinAlgo;
-    props.UseBlockHashJoin = config.GetUseBlockHashJoin()
+    const bool useBlockHashJoin = config.GetUseBlockHashJoin()
         && (joinAlgo == EJoinAlgoType::GraceJoin || joinAlgo == EJoinAlgoType::ReverseBlockJoin || joinAlgo == EJoinAlgoType::MapJoin)
         && (joinKind == "Inner" || joinKind == "Left" || joinKind == "LeftSemi" || joinKind == "LeftOnly");
+    props.HashJoinImplementation = useBlockHashJoin ? EHashJoinImplementation::Block : EHashJoinImplementation::None;
 }
 
 // A shared Read feeds a consumer stage through a UnionAll connection, any other

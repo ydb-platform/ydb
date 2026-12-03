@@ -158,6 +158,7 @@ public:
  * we convert it into a final physical representation that directly correpsonds to the execution plan.
  */
 TExprNode::TPtr ConvertToPhysical(const TVector<TIntrusivePtr<TOpRoot>>& roots, TRBOContext& ctx);
+void ResolveHashJoinImplementation(TOpJoin& join, TExprContext& ctx);
 void ComputeRequiredProps(TOpRoot& root, ui32 props, TRBOContext& ctx, TString stageName);
 // Global results may only drive coordinated pruning, never an isolated rewrite.
 // Disabling key pruning requires current metadata and seeds Map/Read keys only.

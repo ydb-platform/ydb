@@ -894,7 +894,7 @@ Y_UNIT_TEST_SUITE(KqpRboIdLowering) {
         auto root = f.Root(MakeIntrusive<TOpJoin>(std::move(left), std::move(right), f.Pos, "Inner",
             TPairedIUs{{leftKey, rightKey}}), {});
         root->GetInput()->Props.JoinAlgo = EJoinAlgoType::GraceJoin;
-        root->GetInput()->Props.UseBlockHashJoin = false;
+        root->GetInput()->Props.HashJoinImplementation = EHashJoinImplementation::None;
         TAssignStagesStage().RunStage(*root, f.RboCtx);
         UNIT_ASSERT_VALUES_EQUAL(GetReplicateOutputIndex(*leftPort).value(), 0);
         UNIT_ASSERT_VALUES_EQUAL(GetReplicateOutputIndex(*rightPort).value(), 1);

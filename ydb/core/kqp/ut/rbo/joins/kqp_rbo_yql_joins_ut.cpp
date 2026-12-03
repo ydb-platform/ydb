@@ -1115,10 +1115,15 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             )" << select << " ORDER BY lid;";
 
             const auto explain = session.ExplainDataQuery(query).GetValueSync();
-            UNIT_ASSERT_C(explain.IsSuccess(), explain.GetIssues().ToString());
+            UNIT_ASSERT_C(explain.IsSuccess(), query << "\n" << explain.GetIssues().ToString());
             const TString ast(explain.GetAst());
             for (const TStringBuf core : {"BlockHashJoinCore", "ScalarHashJoinCore", "GraceJoinCore"}) {
                 UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains(core), core == joinCore, ast);
+            }
+            if (joinCore == "ScalarHashJoinCore") {
+                const TString plan(explain.GetPlan());
+                const auto simplifiedPlan = GetSimplifiedPlan(plan);
+                UNIT_ASSERT_C(FindOperatorByStringField(simplifiedPlan, "JoinAlgo", "ScalarHash"), plan);
             }
 
             const auto data = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx()).GetValueSync();

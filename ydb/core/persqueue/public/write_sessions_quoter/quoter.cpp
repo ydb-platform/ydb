@@ -51,6 +51,7 @@ public:
 
     void Handle(TEvWriteSessionsQuoter::TEvNotify::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvWriteSessionsQuoter::TEvAcquireQuota::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvWriteSessionsQuoter::TEvCancel::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvWriteSessionsQuoter::TEvRemove::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvents::TEvWakeup::TPtr& ev, const TActorContext& ctx);
     void PassAway() override;
@@ -148,6 +149,20 @@ void TWriteSessionsQuoter::Handle(TEvWriteSessionsQuoter::TEvAcquireQuota::TPtr&
     }
 }
 
+void TWriteSessionsQuoter::Handle(TEvWriteSessionsQuoter::TEvCancel::TPtr& ev, const TActorContext&) {
+    const auto item = PendingIndex.find(ev->Sender);
+    if (item == PendingIndex.end()) {
+        return;
+    }
+
+    const auto pending = Pending.find(item->second.Key);
+    pending->second.erase(item->second.Iterator);
+    if (pending->second.empty()) {
+        Pending.erase(pending);
+    }
+    PendingIndex.erase(item);
+}
+
 void TWriteSessionsQuoter::Handle(TEvWriteSessionsQuoter::TEvRemove::TPtr& ev, const TActorContext& ctx) {
     const auto& msg = *ev->Get();
     const auto key = TKey{msg.Database, msg.Topic, msg.Partition, msg.Generation};
@@ -207,6 +222,7 @@ STFUNC(TWriteSessionsQuoter::StateWork) {
     switch (ev->GetTypeRewrite()) {
         HFunc(TEvWriteSessionsQuoter::TEvNotify, Handle);
         HFunc(TEvWriteSessionsQuoter::TEvAcquireQuota, Handle);
+        HFunc(TEvWriteSessionsQuoter::TEvCancel, Handle);
         HFunc(TEvWriteSessionsQuoter::TEvRemove, Handle);
         HFunc(TEvents::TEvWakeup, Handle);
         sFunc(NActors::TEvents::TEvPoison, PassAway);

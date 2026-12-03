@@ -443,22 +443,16 @@ proctype ConsumerProc(unsigned id:2) {
     atomic {
 consumer_proc_retry:
         do
-        :: popped_elements < ELEMENTS && (last_seen_pushed_elements != pushed_elements || last_seen_planned_pushed_elements != planned_pushed_elements)
-        ->
+        :: planned_popped_elements > 0 &&
+           (pushed_elements == ELEMENTS ||
+            last_seen_pushed_elements != pushed_elements ||
+            last_seen_planned_pushed_elements != planned_pushed_elements) ->
             last_seen_pushed_elements = pushed_elements;
             last_seen_planned_pushed_elements = planned_pushed_elements;
             printf("Consumer %d: seen planned_pushed_elements %d and pushed_elements %d\n", id, planned_pushed_elements, pushed_elements);
 
-            if
-            :: planned_popped_elements > 0 ->
-
-                printf("Consumer %d: decrement planned_popped_elements from %d to %d\n", id, planned_popped_elements, planned_popped_elements - 1);
-                planned_popped_elements = planned_popped_elements - 1;
-
-            :: popped_elements == ELEMENTS ->
-                printf("Consumer %d: popped_elements == ELEMENTS, break\n", id);
-                break
-            fi
+            printf("Consumer %d: decrement planned_popped_elements from %d to %d\n", id, planned_popped_elements, planned_popped_elements - 1);
+            planned_popped_elements = planned_popped_elements - 1;
 
             try_pop(id);
             SWITH_CONTEXT(after_try_pop);
@@ -564,4 +558,8 @@ ltl no_overflow {
 
 ltl pushed_slot_always_will_be_popped {
     FOR_ALL(QUEUE_SIZE, PUSHED_SLOT_ALWAYS_WILL_BE_POPPED)
+}
+
+ltl all_pushed_elements_are_popped {
+    [] ((pushed_elements == ELEMENTS) -> <> (popped_elements == ELEMENTS))
 }

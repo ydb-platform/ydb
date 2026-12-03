@@ -52,8 +52,11 @@ TConclusionStatus TSnapshotTilingSettings::Validate() const {
     if (SettleTime == TDuration::Zero()) {
         return TConclusionStatus::Fail("tiling-s: settle_time must be positive");
     }
-    if (DelayTrigger == TDuration::Zero() || DelayOverload <= DelayTrigger) {
-        return TConclusionStatus::Fail("tiling-s: delay_trigger_seconds must be positive and below delay_overload_seconds");
+    if (DelayTrigger && *DelayTrigger == TDuration::Zero()) {
+        return TConclusionStatus::Fail("tiling-s: delay_trigger_seconds must be positive or null");
+    }
+    if (DelayOverload && (!DelayTrigger || *DelayOverload <= *DelayTrigger)) {
+        return TConclusionStatus::Fail("tiling-s: delay_overload_seconds needs delay_trigger_seconds set and below it");
     }
     if (StallRetry == TDuration::Zero()) {
         return TConclusionStatus::Fail("tiling-s: stall_retry_seconds must be positive");
@@ -80,8 +83,12 @@ NJson::TJsonValue TSnapshotTilingSettings::SerializeToJson() const {
     json["portion_expected_size"] = PortionExpectedSize;
     json["min_task_portions_factor"] = static_cast<ui64>(MinTaskPortionsFactor);
     json["settle_time_seconds"] = SettleTime.Seconds();
-    json["delay_trigger_seconds"] = DelayTrigger.Seconds();
-    json["delay_overload_seconds"] = DelayOverload.Seconds();
+    // Not set is written as null: an absent key would read back as the default.
+    const auto optionalSeconds = [](const std::optional<TDuration>& value) {
+        return value ? NJson::TJsonValue(value->Seconds()) : NJson::TJsonValue(NJson::JSON_NULL);
+    };
+    json["delay_trigger_seconds"] = optionalSeconds(DelayTrigger);
+    json["delay_overload_seconds"] = optionalSeconds(DelayOverload);
     json["stall_retry_seconds"] = StallRetry.Seconds();
     json["compaction_threads"] = static_cast<ui64>(CompactionThreads);
     json["max_priority_gap"] = static_cast<ui64>(MaxPriorityGap);
@@ -158,17 +165,13 @@ TConclusionStatus TSnapshotTilingSettings::DeserializeFromJson(const NJson::TJso
             if (status.IsSuccess()) {
                 SettleTime = TDuration::Seconds(seconds);
             }
-        } else if (name == "delay_trigger_seconds") {
+        } else if (name == "delay_trigger_seconds" || name == "delay_overload_seconds") {
+            auto& delay = name == "delay_trigger_seconds" ? DelayTrigger : DelayOverload;
             ui64 seconds = 0;
-            status = readUnsigned(name, value, Max<ui64>() / 1'000'000, seconds);
-            if (status.IsSuccess()) {
-                DelayTrigger = TDuration::Seconds(seconds);
-            }
-        } else if (name == "delay_overload_seconds") {
-            ui64 seconds = 0;
-            status = readUnsigned(name, value, Max<ui64>() / 1'000'000, seconds);
-            if (status.IsSuccess()) {
-                DelayOverload = TDuration::Seconds(seconds);
+            if (value.IsNull()) {
+                delay.reset();
+            } else if (status = readUnsigned(name, value, Max<ui64>() / 1'000'000, seconds); status.IsSuccess()) {
+                delay = TDuration::Seconds(seconds);
             }
         } else if (name == "stall_retry_seconds") {
             ui64 seconds = 0;

@@ -1,6 +1,8 @@
 #include "manager.h"
 
+#include <ydb/core/tx/columnshard/columnshard_impl.h>
 #include <ydb/core/tx/columnshard/columnshard_schema.h>
+#include <ydb/core/tx/columnshard/subscriber/events/write_operation_completed.h>
 
 #include <ydb/library/actors/struct_log/log_stack.h>
 
@@ -135,14 +137,15 @@ bool TOperationsManager::HasWriteOperations(const TInternalPathId pathId) const 
     return false;
 }
 
-bool TOperationsManager::HasWriteOperationsBeforeSchema(const TInternalPathId pathId, ui64 schemaVersion) const {
-    for (const auto& [_, operation] : Operations) {
+THashSet<TOperationWriteId> TOperationsManager::GetWriteOperationIdsBeforeSchema(TInternalPathId pathId, ui64 schemaVersion) const {
+    THashSet<TOperationWriteId> pending;
+    for (const auto& [writeId, operation] : Operations) {
         if (operation->GetPathId().InternalPathId == pathId && operation->GetSchemaVersion() < schemaVersion) {
-            return true;
+            pending.insert(writeId);
         }
     }
 
-    return false;
+    return pending;
 }
 
 void TOperationsManager::BreakConflictingTxs(const TLockFeatures& lock) {
@@ -196,7 +199,7 @@ void TOperationsManager::CommitTransactionOnComplete(TColumnShard& owner, const 
         opPtr->CommitOnComplete(owner, snapshot);
         commited.emplace_back(opPtr);
     }
-    OnTransactionFinishOnComplete(commited, lock, txId);
+    OnTransactionFinishOnComplete(owner, commited, lock, txId);
 }
 
 void TOperationsManager::AbortTransactionOnExecute(
@@ -233,7 +236,7 @@ void TOperationsManager::AbortTransactionOnComplete(TColumnShard& owner, const u
         aborted.emplace_back(opPtr);
     }
 
-    OnTransactionFinishOnComplete(aborted, lock, txId);
+    OnTransactionFinishOnComplete(owner, aborted, lock, txId);
 }
 
 void TOperationsManager::OnTransactionFinishOnExecute(const TVector<TWriteOperation::TPtr>& operations, const TLockFeatures& lock,
@@ -248,16 +251,26 @@ void TOperationsManager::OnTransactionFinishOnExecute(const TVector<TWriteOperat
 }
 
 void TOperationsManager::OnTransactionFinishOnComplete(
-    const TVector<TWriteOperation::TPtr>& operations, const TLockFeatures& lock, const ui64 txId) {
+    TColumnShard& owner, const TVector<TWriteOperation::TPtr>& operations, const TLockFeatures& lock, ui64 txId) {
     {
         lock.RemoveInteractions(InteractionsContext);
         LockFeatures.erase(lock.GetLockId());
     }
+
     if (txId != 0) {
         Tx2Lock.erase(txId);
     }
+
     for (auto&& op : operations) {
         RemoveOperationOnComplete(op);
+    }
+
+    for (const auto& op : operations) {
+        if (!owner.Subscribers->HasSubscribers(NSubscriber::EEventType::WriteOperationCompleted)) {
+            break;
+        }
+
+        owner.Subscribers->OnEvent(std::make_shared<NSubscriber::TEventWriteOperationCompleted>(op->GetWriteId()));
     }
 }
 

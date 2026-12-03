@@ -1,9 +1,13 @@
 #include "columnshard_impl.h"
 
+#include "subscriber/wait_txs.h"
+
+#include <ydb/core/base/path.h>
 #include <ydb/core/formats/arrow/arrow_helpers.h>
 #include <ydb/core/kqp/compute_actor/kqp_compute_events.h>
 #include <ydb/core/protos/set_column_constraint.pb.h>
 #include <ydb/core/tx/long_tx_service/public/events.h>
+#include <ydb/core/tx/scheme_cache/helpers.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 
@@ -16,7 +20,6 @@ class TColumnConstraintValidator: public TActorBootstrapped<TColumnConstraintVal
     const ui64 Cookie;
     const ui64 OperationId;
     const ui64 TabletId;
-    const TString DatabaseName;
     const TTableId TableId;
     NKqp::TSnapshotHandle SnapshotHandle;
     std::unique_ptr<TEvDataShard::TEvKqpScan> Request;
@@ -43,6 +46,41 @@ class TColumnConstraintValidator: public TActorBootstrapped<TColumnConstraintVal
         Send(Scanner, new NKqp::TEvKqpCompute::TEvScanDataAck(1024 * 1024, 0, 1));
     }
 
+    void Navigate(const TTableId& id) {
+        using namespace NSchemeCache;
+        auto request = MakeHolder<TSchemeCacheNavigate>();
+        auto& entry = request->ResultSet.emplace_back(TSchemeCacheHelpers::MakeNavigateEntry(id, TSchemeCacheNavigate::OpPath));
+        entry.RedirectRequired = false;
+        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()), IEventHandle::FlagTrackDelivery);
+    }
+
+    void Start() {
+        Navigate(TableId);
+    }
+
+    void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
+        const auto& entry = ev->Get()->Request->ResultSet.at(0);
+        if (entry.Status != NSchemeCache::TSchemeCacheNavigate::EStatus::Ok) {
+            Finish(false, NKikimrSetColumnConstraint::UNAVAILABLE,
+                TStringBuilder() << "Cannot resolve the database for column constraint validation: " << entry.ToString());
+            return;
+        }
+
+        if (entry.TableId.PathId == TableId.PathId) {
+            if (!entry.DomainInfo) {
+                Finish(false, NKikimrSetColumnConstraint::BAD_REQUEST, "Column table has no domain information");
+                return;
+            }
+
+            Navigate(entry.DomainInfo->DomainKey);
+            return;
+        }
+
+        Send(NLongTxService::MakeLongTxServiceID(SelfId().NodeId()),
+            new NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot(CanonizePath(entry.Path), { TableId }),
+            IEventHandle::FlagTrackDelivery);
+    }
+
     void Handle(NLongTxService::TEvLongTxService::TEvAcquireReadSnapshotResult::TPtr& ev) {
         auto& result = *ev->Get();
         if (result.Status != Ydb::StatusIds::SUCCESS) {
@@ -63,6 +101,8 @@ class TColumnConstraintValidator: public TActorBootstrapped<TColumnConstraintVal
     void Handle(TEvents::TEvUndelivered::TPtr& ev) {
         if (ev->Get()->SourceType == NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot::EventType) {
             Finish(false, NKikimrSetColumnConstraint::UNAVAILABLE, "Cannot acquire column constraint validation snapshot: service unavailable");
+        } else if (ev->Get()->SourceType == TEvTxProxySchemeCache::TEvNavigateKeySet::EventType) {
+            Finish(false, NKikimrSetColumnConstraint::UNAVAILABLE, "Cannot resolve the database: scheme cache unavailable");
         }
     }
 
@@ -104,14 +144,13 @@ class TColumnConstraintValidator: public TActorBootstrapped<TColumnConstraintVal
     }
 
 public:
-    TColumnConstraintValidator(TActorId shard, TActorId replyTo, ui64 cookie, ui64 operationId, ui64 tabletId, const TString& databaseName,
-        TTableId tableId, std::unique_ptr<TEvDataShard::TEvKqpScan> request)
+    TColumnConstraintValidator(TActorId shard, TActorId replyTo, ui64 cookie, ui64 operationId, ui64 tabletId, TTableId tableId,
+        std::unique_ptr<TEvDataShard::TEvKqpScan> request)
         : Shard(shard)
         , ReplyTo(replyTo)
         , Cookie(cookie)
         , OperationId(operationId)
         , TabletId(tabletId)
-        , DatabaseName(databaseName)
         , TableId(tableId)
         , Request(std::move(request))
     {
@@ -119,14 +158,12 @@ public:
 
     void Bootstrap() {
         Become(&TThis::StateWork);
-        // Validation assumes that a fresh MVCC snapshot covers drained writes and
-        // that future compaction or actualization preserves their logical rows.
-        Send(NLongTxService::MakeLongTxServiceID(SelfId().NodeId()),
-            new NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot(DatabaseName, { TableId }), IEventHandle::FlagTrackDelivery);
     }
 
     STFUNC(StateWork) {
         switch (ev->GetTypeRewrite()) {
+            cFunc(TEvents::TEvWakeup::EventType, Start);
+            hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
             hFunc(NLongTxService::TEvLongTxService::TEvAcquireReadSnapshotResult, Handle);
             hFunc(TEvents::TEvUndelivered, Handle);
             hFunc(NKqp::TEvKqpCompute::TEvScanInitActor, Handle);
@@ -138,6 +175,16 @@ public:
 };
 
 }   // namespace
+
+void TColumnShard::TColumnConstraintValidation::Stop(TColumnShard& shard) const {
+    if (auto waiter = WriteWaiter.lock()) {
+        shard.Subscribers->UnregisterSubscriber(waiter);
+    }
+
+    if (ActorId) {
+        shard.Send(ActorId, new TEvents::TEvPoisonPill);
+    }
+}
 
 void TColumnShard::Handle(TEvColumnShard::TEvValidateRowConditionRequest::TPtr& ev, const TActorContext& ctx) {
     const auto& request = ev->Get()->Record;
@@ -167,31 +214,19 @@ void TColumnShard::Handle(TEvColumnShard::TEvValidateRowConditionRequest::TPtr& 
             return;
         }
 
-        scan->Record.AddColumnTags(schema->GetColumnId(name));
+        scan->Record.AddColumnTags(schema->GetIndexInfo().GetColumnIdByIndexVerified(*columnIndex));
     }
 
     const auto seqNo = std::make_pair(request.GetSeqNoGeneration(), request.GetSeqNoRound());
-    auto [it, inserted] = ColumnConstraintValidators.try_emplace(request.GetId(), TColumnConstraintValidation{ pathId, seqNo, {} });
+    auto [it, inserted] = ColumnConstraintValidators.try_emplace(request.GetId(), TColumnConstraintValidation{ pathId, seqNo, {}, {} });
     auto& validation = it->second;
     if (!inserted) {
-        if (seqNo < validation.SeqNo || (seqNo == validation.SeqNo && validation.ScanStarted)) {
+        if (seqNo <= validation.SeqNo) {
             return;
         }
 
-        if (seqNo > validation.SeqNo) {
-            if (validation.ActorId) {
-                ctx.Send(validation.ActorId, new TEvents::TEvPoisonPill);
-            }
-
-            validation = { pathId, seqNo, {} };
-        }
-    }
-
-    // Fence retries before waiting: a local timer may outlive its SchemeShard sender.
-    // After a restart the domain watch and writes accepted before the barrier can both be pending.
-    if (SpaceWatcher->SubDomainPath.empty() || OperationsManager->HasWriteOperationsBeforeSchema(*internalPathId, schema->GetVersion())) {
-        ctx.Schedule(TDuration::MilliSeconds(100), std::make_unique<IEventHandle>(SelfId(), ev->Sender, ev->Release().Release(), 0, ev->Cookie));
-        return;
+        validation.Stop(*this);
+        validation = { pathId, seqNo, {}, {} };
     }
 
     // The scan must apply MVCC and deletions before checking NULL values.
@@ -199,9 +234,20 @@ void TColumnShard::Handle(TEvColumnShard::TEvValidateRowConditionRequest::TPtr& 
     scan->Record.SetTxId(request.GetId());
     scan->Record.SetDataFormat(NKikimrDataEvents::FORMAT_ARROW);
 
-    validation.ActorId = ctx.Register(new TColumnConstraintValidator(SelfId(), ev->Sender, ev->Cookie, request.GetId(), TabletID(),
-        SpaceWatcher->SubDomainPath, TTableId(request.GetOwnerId(), request.GetPathId()), std::move(scan)));
-    validation.ScanStarted = true;
+    validation.ActorId = ctx.Register(new TColumnConstraintValidator(
+        SelfId(), ev->Sender, ev->Cookie, request.GetId(), TabletID(), TTableId(request.GetOwnerId(), request.GetPathId()), std::move(scan)));
+    const auto startScan = [actorId = validation.ActorId](TColumnShard& shard) {
+        shard.Send(actorId, new TEvents::TEvWakeup);
+    };
+
+    auto writes = OperationsManager->GetWriteOperationIdsBeforeSchema(*internalPathId, schema->GetVersion());
+    if (writes.empty()) {
+        startScan(*this);
+    } else {
+        auto waiter = std::make_shared<NSubscriber::TWaitTxs<NSubscriber::TEventWriteOperationCompleted>>(std::move(writes), startScan);
+        validation.WriteWaiter = waiter;
+        Subscribers->RegisterSubscriber(waiter);
+    }
 }
 
 void TColumnShard::Handle(TEvPrivate::TEvColumnConstraintValidationFinished::TPtr& ev, const TActorContext&) {

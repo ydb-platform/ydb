@@ -545,7 +545,9 @@ private:
         TSchemeShardLocalPathId PathId;
         std::pair<ui64, ui64> SeqNo;
         TActorId ActorId;
-        bool ScanStarted = false;
+        std::weak_ptr<NSubscriber::ISubscriber> WriteWaiter;
+
+        void Stop(TColumnShard& shard) const;
     };
 
     THashMap<ui64, TColumnConstraintValidation> ColumnConstraintValidators;

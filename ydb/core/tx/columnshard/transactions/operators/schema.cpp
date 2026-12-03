@@ -3,7 +3,7 @@
 #include <ydb/core/tx/columnshard/data_locks/locks/list.h>
 #include <ydb/core/tx/columnshard/subscriber/abstract/subscriber/subscriber.h>
 #include <ydb/core/tx/columnshard/subscriber/events/tables_erased/event.h>
-#include <ydb/core/tx/columnshard/subscriber/events/tx_completed/event.h>
+#include <ydb/core/tx/columnshard/subscriber/wait_txs.h>
 #include <ydb/core/tx/columnshard/transactions/transactions/tx_finish_async.h>
 
 #include <ydb/library/actors/struct_log/log_stack.h>
@@ -38,6 +38,13 @@ protected:
 
 protected:
     virtual void DoOnEvent(const std::shared_ptr<NSubscriber::ISubscriptionEvent>& ev) = 0;
+
+public:
+    static std::shared_ptr<NSubscriber::ISubscriber> WaitForTxs(ui64 txId, THashSet<ui64> pending) {
+        return std::make_shared<NSubscriber::TWaitTxs<NSubscriber::TEventTxCompleted>>(std::move(pending), [txId](TColumnShard& shard) {
+            shard.Execute(new TTxFinishAsyncTransaction(shard, txId));
+        });
+    }
 };
 
 class TWaitEraseTablesTxSubscriber: public TWaitOnProposeTxSubscriberBase {
@@ -67,38 +74,6 @@ public:
 
     virtual bool IsFinished() const override {
         return WaitTables.empty();
-    }
-};
-
-class TWaitTxs: public TWaitOnProposeTxSubscriberBase {
-    THashSet<ui64> TxIdsToWait;
-
-public:
-    TWaitTxs(const ui64 txId, const THashSet<ui64>&& txIdsToWait)
-        : TWaitOnProposeTxSubscriberBase(txId)
-        , TxIdsToWait(std::move(txIdsToWait))
-    {
-    }
-
-    std::set<NSubscriber::EEventType> GetEventTypes() const override {
-        return { NSubscriber::EEventType::TxCompleted };
-    }
-
-    bool IsFinished() const override {
-        return TxIdsToWait.empty();
-    }
-
-    virtual void DoOnEvent(const std::shared_ptr<NSubscriber::ISubscriptionEvent>& ev) override {
-        YDB_LOG_VERIFY(ev->GetType() == NSubscriber::EEventType::TxCompleted);
-        const auto* evCompleted = static_cast<const NSubscriber::TEventTxCompleted*>(ev.get());
-        // Subscribers receive every TxCompleted on the shard. Wait set is a snapshot from propose
-        // time (GetTxs), so later/unrelated completions must be ignored — otherwise VERIFY fails
-        if (!TxIdsToWait.erase(evCompleted->GetTxId())) {
-            return;
-        }
-        YDB_LOG_DEBUG("",
-            {"completed", evCompleted->GetTxId()},
-            {"remained", JoinSeq(",", TxIdsToWait)});
     }
 };
 
@@ -204,7 +179,7 @@ TTxController::TProposeResult TSchemaTransactionOperator::DoStartProposeOnExecut
                 YDB_LOG_VERIFY(!txIdsToWait.contains(GetTxId()),
                     {"txId", GetTxId()},
                     {"txIds", JoinSeq(",", txIdsToWait)});
-                WaitOnPropose = std::make_shared<TWaitTxs>(GetTxId(), std::move(txIdsToWait));
+                WaitOnPropose = TWaitOnProposeTxSubscriberBase::WaitForTxs(GetTxId(), std::move(txIdsToWait));
             }
             owner.TablesManager.MoveTablePropose(srcSchemeShardLocalPathId);
             break;
@@ -346,7 +321,7 @@ void TSchemaTransactionOperator::DoOnTabletInit(TColumnShard& owner) {
             auto txIdsToWait = owner.GetProgressTxController().GetTxs();
             YDB_LOG_VERIFY(txIdsToWait.erase(GetTxId()));
             if (!txIdsToWait.empty()) {
-                WaitOnPropose = std::make_shared<TWaitTxs>(GetTxId(), std::move(txIdsToWait));
+                WaitOnPropose = TWaitOnProposeTxSubscriberBase::WaitForTxs(GetTxId(), std::move(txIdsToWait));
             }
         } break;
         case NKikimrTxColumnShard::TSchemaTxBody::kCopyTable: {

@@ -419,10 +419,7 @@ void TColumnShard::RunAlterTable(
     const auto& schemeShardLocalPathId = TSchemeShardLocalPathId::FromProto(alterProto);
     for (auto it = ColumnConstraintValidators.begin(); it != ColumnConstraintValidators.end();) {
         if (it->second.PathId == schemeShardLocalPathId) {
-            if (it->second.ActorId) {
-                Send(it->second.ActorId, new TEvents::TEvPoisonPill);
-            }
-
+            it->second.Stop(*this);
             ColumnConstraintValidators.erase(it++);
         } else {
             ++it;

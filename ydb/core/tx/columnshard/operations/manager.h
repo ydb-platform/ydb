@@ -253,7 +253,7 @@ public:
 
     std::vector<ui64> GetLockIdsOfNotProposedTransactions() const;
     bool HasWriteOperations(const TInternalPathId pathId) const;
-    bool HasWriteOperationsBeforeSchema(const TInternalPathId pathId, ui64 schemaVersion) const;
+    THashSet<TOperationWriteId> GetWriteOperationIdsBeforeSchema(TInternalPathId pathId, ui64 schemaVersion) const;
 
     void AddEventForTx(TColumnShard& owner, const ui64 txId, const std::shared_ptr<NOlap::NTxInteractions::ITxEventWriter>& writer);
     void AddEventForLock(TColumnShard& owner, const ui64 lockId, const std::shared_ptr<NOlap::NTxInteractions::ITxEventWriter>& writer);
@@ -354,6 +354,7 @@ private:
     void RemoveOperationOnComplete(const TWriteOperation::TPtr& op);
     void OnTransactionFinishOnExecute(const TVector<TWriteOperation::TPtr>& operations, const TLockFeatures& lock, const ui64 txId,
         NTabletFlatExecutor::TTransactionContext& txc);
-    void OnTransactionFinishOnComplete(const TVector<TWriteOperation::TPtr>& operations, const TLockFeatures& lock, const ui64 txId);
+    void OnTransactionFinishOnComplete(
+        TColumnShard& owner, const TVector<TWriteOperation::TPtr>& operations, const TLockFeatures& lock, ui64 txId);
 };
 }   // namespace NKikimr::NColumnShard

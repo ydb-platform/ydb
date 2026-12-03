@@ -9,6 +9,7 @@ enum class EEventType {
     Undefined,
     TablesErased,
     TxCompleted,
+    WriteOperationCompleted,
 };
 
 class ISubscriptionEvent {

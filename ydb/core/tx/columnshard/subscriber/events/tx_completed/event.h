@@ -10,10 +10,17 @@ private:
     virtual TString DoDebugString() const override;
 
 public:
+    using TId = ui64;
+    static constexpr EEventType EventType = EEventType::TxCompleted;
+
     TEventTxCompleted(const ui64 txId)
-        : TBase(EEventType::TxCompleted)
+        : TBase(EventType)
         , TxId(txId)
     {
+    }
+
+    ui64 GetId() const {
+        return TxId;
     }
 };
 

@@ -42,6 +42,15 @@ private:
     TColumnShard& Owner;
     THashMap<EEventType, THashSet<TSharedPtrHashContainer>> Subscribers;
 
+    void RemoveSubscriber(const TSharedPtrHashContainer& subscriber) {
+        for (const auto type : subscriber->GetEventTypes()) {
+            auto it = Subscribers.find(type);
+            if (it != Subscribers.end() && it->second.erase(subscriber) && it->second.empty()) {
+                Subscribers.erase(it);
+            }
+        }
+    }
+
 public:
     TManager(TColumnShard& owner)
         : Owner(owner)
@@ -52,6 +61,14 @@ public:
         for (auto&& et : s->GetEventTypes()) {
             YDB_LOG_VERIFY(Subscribers[et].emplace(s).second);
         }
+    }
+
+    void UnregisterSubscriber(const std::shared_ptr<ISubscriber>& subscriber) {
+        RemoveSubscriber(subscriber);
+    }
+
+    bool HasSubscribers(EEventType type) const {
+        return Subscribers.contains(type);
     }
 
     void OnEvent(const std::shared_ptr<ISubscriptionEvent>& ev) {
@@ -75,15 +92,9 @@ public:
                 toRemove.emplace_back(i);
             }
         }
+
         for (auto&& i : toRemove) {
-            for (auto&& evType : i->GetEventTypes()) {
-                auto it = Subscribers.find(evType);
-                YDB_LOG_VERIFY(it != Subscribers.end());
-                it->second.erase(i);
-                if (it->second.empty()) {
-                    Subscribers.erase(it);
-                }
-            }
+            RemoveSubscriber(i);
         }
     }
 };

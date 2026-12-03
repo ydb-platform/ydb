@@ -701,7 +701,7 @@ void TGRpcConnectionsImpl::SetGrpcCompressionAlgorithm(NYdbGrpc::TGRpcClientConf
 TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr dbState) {
     Ydb::Discovery::ListEndpointsRequest request;
     request.set_database(TStringType{dbState->Database});
-    const auto hash = dbState->EndpointPool.GetSnapshotHash();
+    const auto hash = dbState->EndpointPool.GetInFlightSnapshotHash();
     request.set_snapshot_hash(hash.data(), hash.size());
     IQueueClientContextPtr poll;
     if (!hash.empty()) {

@@ -897,7 +897,7 @@ private:
                 } while (!QueuedRequests_.compare_exchange_weak(val, newVal));
 
                 // UpdateAsync guarantees one update in progress for state.
-                auto asyncResult = dbState->EndpointPool.UpdateAsync(/*forUserRequest=*/true);
+                auto asyncResult = dbState->EndpointPool.UpdateAsync(TEndpointPool::EUpdate::UserRequest);
                 if (!asyncResult.first.Initialized()) {
                     --QueuedRequests_;
                     dbState->StatCollector.IncReqFailNoEndpoint();

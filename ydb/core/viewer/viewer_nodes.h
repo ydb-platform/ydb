@@ -144,6 +144,7 @@ class TJsonNodes : public TViewerPipeClient {
     std::unordered_set<TNodeId> RestrictedNodeIds; // due to access rights
     bool RestrictToDatabaseNodes = false; // the filter by RestrictedNodeIds is required, even if the set is empty
     std::unordered_set<TNodeId> FilterNodeIds;
+    bool FilterByNodeIds = false; // the filter by FilterNodeIds is required, even if the set is empty
     std::unordered_set<ui32> FilterGroupIds;
     std::optional<std::size_t> Offset;
     std::optional<std::size_t> Limit;
@@ -1269,6 +1270,7 @@ public:
             FilterNodeIds.erase(itZero);
             FilterNodeIds.insert(TlsActivationContext->ActorSystem()->NodeId);
         }
+        FilterByNodeIds = !FilterNodeIds.empty();
         if (Params.Get("with") == "missing") {
             With = EWith::MissingDisks;
             FieldsRequired.set(+ENodeFields::Missing);
@@ -1535,7 +1537,7 @@ public:
     }
 
     bool HasPendingFilters() const {
-        return (With != EWith::Everything) || (Type != EType::Any) || !Filter.empty() || !FilterNodeIds.empty()
+        return (With != EWith::Everything) || (Type != EType::Any) || !Filter.empty() || FilterByNodeIds
             || ProblemNodesOnly || AliveOnly || UptimeSeconds > 0 || !FilterGroup.empty() || RestrictToDatabaseNodes;
     }
 
@@ -1691,7 +1693,7 @@ public:
         if (Type != EType::Any) {
             return;
         }
-        if (!FilterNodeIds.empty() && FieldsAvailable.test(+ENodeFields::NodeId)) {
+        if (FilterByNodeIds && FieldsAvailable.test(+ENodeFields::NodeId)) {
             TNodeView nodeView;
             for (TNode* node : NodeView) {
                 if (FilterNodeIds.count(node->GetNodeId()) > 0) {
@@ -1702,6 +1704,7 @@ public:
             FoundNodes = TotalNodes = NodeView.size();
             InvalidateNodes();
             FilterNodeIds.clear();
+            FilterByNodeIds = false;
             AddEvent("Id Filter Applied");
         }
         if (NeedFilter) {
@@ -2588,6 +2591,9 @@ public:
                             }
                         }
                     }
+                    // no node of the groups (or none of them among the requested nodes) is an empty result,
+                    // not a missing filter
+                    FilterByNodeIds = true;
                 }
                 std::unordered_map<std::pair<TNodeId, ui32>, std::size_t> slotsPerDisk;
                 for (const auto& slotEntry : VSlotsResponse->Get()->Record.GetEntries()) {

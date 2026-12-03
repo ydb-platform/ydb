@@ -5958,6 +5958,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         const std::vector<TNodeId> allNodeIds = {firstNodeId, secondNodeId, nodeWithoutVSlotsId};
         const std::vector<TNodeId> selectedNodeIds = {firstNodeId, secondNodeId};
         const std::vector<TNodeId> groupNodeIds = {firstNodeId};
+        const std::vector<TNodeId> noNodeIds;
         const std::pair<TString, bool> fieldCases[] = {
             {"&fields_required=NodeId,PDisks", false},
             {"&fields_required=NodeId,VDisks", true},
@@ -5979,12 +5980,20 @@ Y_UNIT_TEST_SUITE(Viewer) {
                 CheckNodesStorageFilterCase(runtime, vslotsResponses, vslotsAvailable,
                     TStringBuilder() << fields << filter << "&node_id=" << firstNodeId << ',' << secondNodeId,
                     vslotsAvailable ? groupNodeIds : selectedNodeIds, true);
+                // A requested node outside the groups leaves no nodes, which is not the same as no filter.
+                CheckNodesStorageFilterCase(runtime, vslotsResponses, vslotsAvailable,
+                    TStringBuilder() << fields << filter << "&node_id=" << secondNodeId,
+                    vslotsAvailable ? noNodeIds : std::vector<TNodeId>{secondNodeId}, true);
             }
             // The storage nodes of a database are the nodes of its storage pools, whether disks are requested or not:
             // requesting VSlots for the disks must not replace the pool filter of the database.
             // direct=1: the request is not redirected to a node of the database.
             CheckNodesStorageFilterCase(runtime, vslotsResponses, vslotsAvailable,
                 fields + "&database=/Root&direct=1", vslotsAvailable ? groupNodeIds : allNodeIds, true);
+            // The same for a requested node that is not a node of the pools of the database.
+            CheckNodesStorageFilterCase(runtime, vslotsResponses, vslotsAvailable,
+                TStringBuilder() << fields << "&database=/Root&direct=1&node_id=" << secondNodeId,
+                vslotsAvailable ? noNodeIds : std::vector<TNodeId>{secondNodeId}, true);
         }
 
         // A database without a description or without storage pools has nothing to filter the nodes by:

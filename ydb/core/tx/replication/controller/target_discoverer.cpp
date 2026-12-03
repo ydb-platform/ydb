@@ -285,12 +285,6 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
             error = "Topic replication supports row consistency only";
             return false;
         }
-        if (description.GetPartitioningSettings().GetAutoPartitioningSettings().GetStrategy()
-            != NYdb::NTopic::EAutoPartitioningStrategy::Disabled)
-        {
-            error = "Topic replication requires fixed partitions";
-            return false;
-        }
 
         const auto& partitions = description.GetPartitions();
         if (partitions.empty()) {

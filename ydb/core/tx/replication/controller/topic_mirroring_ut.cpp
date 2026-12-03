@@ -28,7 +28,6 @@
 #include <util/string/printf.h>
 #include <util/system/mutex.h>
 
-#include <atomic>
 #include <optional>
 
 namespace NKikimr::NReplication::NController {
@@ -180,7 +179,7 @@ public:
         Deferred,
     };
 
-    // The simulated runtime installs a process-wide clock, so the DONE test uses one cluster.
+    // The simulated runtime installs a process-wide clock, so simulated tests use one cluster.
     explicit TTopicMirroringFixture(const TString& sourceHost = "localhost", bool stopBeforeCreateResult = false,
             TMirrorReaderFactory* mirrorReaderFactory = nullptr, const TString& sourceWriteMode = {},
             EStart start = EStart::Immediate, ui32 partitionCount = 1)
@@ -691,7 +690,8 @@ private:
 
 Y_UNIT_TEST_SUITE(TopicMirroring) {
     Y_UNIT_TEST(CreatesAllRootsAfterSourceMinimumDecreased) {
-        TTopicMirroringFixture test("localhost", false, nullptr, {},
+        // Use the fixture's single-cluster simulated mode so the proposal observer is invoked.
+        TTopicMirroringFixture test("localhost", true, nullptr, {},
             TTopicMirroringFixture::EStart::Deferred, 3);
         NYdb::NTopic::TTopicClient sourceClient(test.Source.GetDriver());
 
@@ -703,7 +703,9 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
                 .Strategy(NYdb::NTopic::EAutoPartitioningStrategy::ScaleUp)
             .EndAlterAutoPartitioningSettings()
         .EndAlterTopicPartitioningSettings();
-        const auto enabled = sourceClient.AlterTopic("/Root/src/topic", enable).GetValueSync();
+        const auto enabled = test.Source.RunCall([&] {
+            return sourceClient.AlterTopic("/Root/src/topic", enable).GetValueSync();
+        });
         UNIT_ASSERT_C(enabled.IsSuccess(), enabled.GetIssues().ToString());
 
         const auto checkRoots = [](const NYdb::NTopic::TTopicDescription& description, ui64 minimum) {
@@ -725,34 +727,42 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
                 UNIT_ASSERT_VALUES_EQUAL(ids[id], id);
             }
         };
-        const auto initial = sourceClient.DescribeTopic("/Root/src/topic").GetValueSync();
+        const auto initial = test.Source.RunCall([&] {
+            return sourceClient.DescribeTopic("/Root/src/topic").GetValueSync();
+        });
         UNIT_ASSERT_C(initial.IsSuccess(), initial.GetIssues().ToString());
         checkRoots(initial.GetTopicDescription(), 3);
 
         NYdb::NTopic::TAlterTopicSettings decrease;
         decrease.BeginAlterPartitioningSettings().MinActivePartitions(1).EndAlterTopicPartitioningSettings();
-        const auto altered = sourceClient.AlterTopic("/Root/src/topic", decrease).GetValueSync();
+        const auto altered = test.Source.RunCall([&] {
+            return sourceClient.AlterTopic("/Root/src/topic", decrease).GetValueSync();
+        });
         UNIT_ASSERT_C(altered.IsSuccess(), altered.GetIssues().ToString());
-        const auto source = sourceClient.DescribeTopic("/Root/src/topic").GetValueSync();
+        const auto source = test.Source.RunCall([&] {
+            return sourceClient.DescribeTopic("/Root/src/topic").GetValueSync();
+        });
         UNIT_ASSERT_C(source.IsSuccess(), source.GetIssues().ToString());
         checkRoots(source.GetTopicDescription(), 1);
 
         // Check the initial creation too: later graph reconciliation must not hide a wrong root count.
-        std::atomic<ui32> createdRootCount = 0;
+        ui32 createdRootCount = 0;
         auto observer = test.Destination.GetRuntime().AddObserver<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction>(
             [&](auto& ev) {
                 for (const auto& tx : ev->Get()->Record.GetTransaction()) {
                     if (tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpCreatePersQueueGroup
                         && tx.GetWorkingDir() == "/Root" && tx.GetCreatePersQueueGroup().GetName() == "topic") {
-                        createdRootCount.store(tx.GetCreatePersQueueGroup().GetTotalGroupCount());
+                        createdRootCount = tx.GetCreatePersQueueGroup().GetTotalGroupCount();
                     }
                 }
             });
         test.Start("localhost");
-        UNIT_ASSERT_VALUES_EQUAL(createdRootCount.load(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(createdRootCount, 3);
 
         NYdb::NTopic::TTopicClient destinationClient(test.Destination.GetDriver());
-        const auto destination = destinationClient.DescribeTopic("/Root/topic").GetValueSync();
+        const auto destination = test.Destination.RunCall([&] {
+            return destinationClient.DescribeTopic("/Root/topic").GetValueSync();
+        });
         UNIT_ASSERT_C(destination.IsSuccess(), destination.GetIssues().ToString());
         checkRoots(destination.GetTopicDescription(), 1);
     }

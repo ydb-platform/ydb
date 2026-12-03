@@ -466,5 +466,5 @@ message TFeatureFlags {
     optional bool ShareShardedMkqlProgram = 399 [default = false];
     optional bool EnableChecksumTable = 402 [default = false];
     // Allow PQ tablets to forward mirrored topic configs to PQRB for schema replication.
-    optional bool EnableTopicSchemaReplication = 412 [default = false];
+    optional bool EnableTopicSchemaReplication = 413 [default = false];
 }

@@ -2045,6 +2045,31 @@ Y_UNIT_TEST_QUAD(SelectWithFulltextLikeExpressions, RELEVANCE, UTF8) {
     DoSelectWithFulltextLike(RELEVANCE, UTF8, cases, true);
 }
 
+Y_UNIT_TEST(SelectWithFulltextLikeMultisegmentUtf8Literal) {
+    auto kikimr = Kikimr();
+    auto db = kikimr.GetQueryClient();
+    CreateTexts(db, true);
+
+    const auto upsert = db.ExecuteQuery(R"sql(
+        UPSERT INTO `/Root/Texts` (Key, Text) VALUES
+            (0, "обучение"u),
+            (1, "переобучение"u),
+            (2, "нениеобуч"u),
+            (3, "ОБУЧЕНИЕ"u);
+    )sql", NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+    UNIT_ASSERT_VALUES_EQUAL_C(upsert.GetStatus(), EStatus::SUCCESS, upsert.GetIssues().ToString());
+
+    AddIndexNGram(db);
+
+    const auto result = db.ExecuteQuery(R"sql(
+        SELECT Key FROM `/Root/Texts` VIEW fulltext_idx WHERE Text LIKE "%обуч%ние%"u ORDER BY Key;
+        SELECT Key FROM `/Root/Texts` VIEW fulltext_idx WHERE Text ILIKE "%обуч%ние%"u ORDER BY Key;
+    )sql", NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+    UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+    CompareYson("[[[0u]];[[1u]]]", FormatResultSetYson(result.GetResultSet(0)));
+    CompareYson("[[[0u]];[[1u]];[[3u]]]", FormatResultSetYson(result.GetResultSet(1)));
+}
+
 Y_UNIT_TEST_TWIN(SelectWithFulltextLikeEscapedEdgeNgram, UTF8) {
     auto kikimr = Kikimr();
     auto db = kikimr.GetQueryClient();

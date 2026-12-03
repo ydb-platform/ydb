@@ -868,6 +868,12 @@ void CheckAlterAddVirtualColumnSchemaRace(EGeneratedColumnSchemaChange change, b
             for (const auto& tx : record.GetTransaction()) {
                 for (const auto& column : tx.GetAlterTable().GetColumns()) {
                     if (column.HasDefaultFromExpression()) {
+                        const auto& targetId = tx.GetAlterTable().GetPathId();
+                        UNIT_ASSERT_VALUES_EQUAL(tx.ApplyIfSize(), 1);
+                        const auto& guard = tx.GetApplyIf(0);
+                        UNIT_ASSERT_C(guard.HasPathOwnerId(), tx.ShortDebugString());
+                        UNIT_ASSERT_VALUES_EQUAL(guard.GetPathOwnerId(), targetId.GetOwnerId());
+                        UNIT_ASSERT_VALUES_EQUAL(guard.GetPathId(), targetId.GetLocalId());
                         addTxId = record.GetTxId();
                         heldAdd.reset(ev.Release());
                         return TTestActorRuntime::EEventAction::DROP;
@@ -6168,6 +6174,14 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                 ALTER TABLE TestTable ADD COLUMN v Int32 NOT NULL AS (payload + 1);
             )");
             fixture.Check("SELECT k, v FROM TestTable;", "[[1;11]]");
+        }
+
+        Y_UNIT_TEST(AlterAddVirtualColumnAfterCreateWithRepeatedSlash) {
+            TTestFixture fixture(R"(
+                CREATE TABLE `/Root//TestTable` (k Int32 NOT NULL, PRIMARY KEY (k));
+                ALTER TABLE `/Root//TestTable` ADD COLUMN v Int32 NOT NULL AS (k + 1);
+            )", "INSERT INTO TestTable (k) VALUES (10);");
+            fixture.Check("SELECT k, v FROM TestTable;", "[[10;11]]");
         }
 
         Y_UNIT_TEST(AlterAddVirtualColumnAfterTemporaryTableCreation) {

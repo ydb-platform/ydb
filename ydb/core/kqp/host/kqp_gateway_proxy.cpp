@@ -1468,6 +1468,7 @@ public:
                     pathId.ToProto(modifyScheme.MutableAlterTable()->MutablePathId());
                     auto& applyIf = *modifyScheme.AddApplyIf();
                     applyIf.SetPathId(pathId.LocalPathId);
+                    applyIf.SetPathOwnerId(pathId.OwnerId);
                     applyIf.SetPathVersion(metadata.GetSchemaVersion());
                     applyIf.SetCheckEntityVersion(true);
                 } else if (alterReq.has_table_metadata()) {

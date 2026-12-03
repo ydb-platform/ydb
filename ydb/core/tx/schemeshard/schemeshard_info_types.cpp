@@ -999,6 +999,10 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
         }
     }
 
+    const auto* unchangedTtl = source && !op.HasTTLSettings() && source->TTLSettings().HasEnabled()
+        ? &source->TTLSettings().GetEnabled()
+        : nullptr;
+
     // KQP infers the dependencies from SQL. Other producers must supply names matching ExprText.
     for (const auto& column : op.GetColumns()) {
         if (!column.HasDefaultFromExpression() || column.GetDefaultFromExpression().GetWritable()) {
@@ -1029,6 +1033,11 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                     << " references another generated column: " << dependency;
                 return nullptr;
             }
+            if (unchangedTtl && dependency == unchangedTtl->GetColumnName()) {
+                errStr = Sprintf("Cannot enable TTL on column '%s': it is used by generated column '%s'",
+                    dependency.data(), columnName.data());
+                return nullptr;
+            }
         }
     }
 
@@ -1057,14 +1066,6 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
         }
 
         alterData->TableDescriptionFull->MutableTTLSettings()->CopyFrom(ttl);
-    } else if (source && source->TTLSettings().HasEnabled()
-        && AnyOf(op.GetColumns(), [](const auto& column) {
-            return column.HasDefaultFromExpression() && !column.GetDefaultFromExpression().GetWritable();
-        }))
-    {
-        if (!ValidateTtlSettings(source->TTLSettings(), source->Columns, alterData->Columns, colName2Id, subDomain, featureFlags.DisablePgCompatibility, errStr)) {
-            return nullptr;
-        }
     }
 
     // Multi-column statistics.

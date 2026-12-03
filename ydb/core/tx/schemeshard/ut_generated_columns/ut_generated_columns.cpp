@@ -1180,6 +1180,147 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         CheckGeneratedColumn(DescribePath(runtime, "/MyRoot/Table"), "v", "ts", false, {"ts"});
     }
 
+    Y_UNIT_TEST(AlterAddVirtualColumnChecksMigratedTableVersion) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        EnableGeneratedColumns(runtime);
+
+        ui64 txId = 100;
+        TestCreateSubDomain(runtime, ++txId, "/MyRoot", R"(Name: "Tenant")");
+        TestAlterSubDomain(runtime, ++txId, "/MyRoot", R"(
+            Name: "Tenant"
+            PlanResolution: 50
+            Coordinators: 1
+            Mediators: 1
+            TimeCastBucketsPerMediator: 2
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TestCreateTable(runtime, ++txId, "/MyRoot/Tenant", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint64" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TestUpgradeSubDomain(runtime, ++txId, "/MyRoot", "Tenant");
+        env.TestWaitNotification(runtime, txId);
+        TestUpgradeSubDomainDecision(runtime, ++txId, "/MyRoot", "Tenant", NKikimrSchemeOp::TUpgradeSubDomain::Commit);
+        env.TestWaitNotification(runtime, txId);
+
+        ui64 tenantSchemeShard = 0;
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Tenant"), {
+            NLs::IsExternalSubDomain("Tenant"),
+            NLs::ExtractTenantSchemeshard(&tenantSchemeShard),
+        });
+        const auto describe = DescribePath(runtime, tenantSchemeShard, "/MyRoot/Tenant/Table");
+        const auto& table = describe.GetPathDescription().GetTable();
+        const auto& self = describe.GetPathDescription().GetSelf();
+        const TPathId pathId(self.GetSchemeshardId(), self.GetPathId());
+        UNIT_ASSERT_VALUES_EQUAL(pathId.OwnerId, TTestTxConfig::SchemeShard);
+        UNIT_ASSERT_VALUES_UNEQUAL(pathId.OwnerId, tenantSchemeShard);
+
+        const auto sendAlter = [&](ui64 expectedVersion, bool explicitOwner) {
+            auto* request = AlterTableRequest(tenantSchemeShard, ++txId, "/MyRoot/Tenant", R"(
+                Name: "Table"
+                Columns {
+                    Name: "v"
+                    Type: "Uint64"
+                    DefaultFromExpression {
+                        ExprText: "key"
+                        DependencyColumnNames: ["key"]
+                    }
+                }
+            )");
+            auto& tx = *request->Record.MutableTransaction(0);
+            pathId.ToProto(tx.MutableAlterTable()->MutablePathId());
+            auto& applyIf = *tx.AddApplyIf();
+            applyIf.SetPathId(pathId.LocalPathId);
+            if (explicitOwner) {
+                applyIf.SetPathOwnerId(pathId.OwnerId);
+            }
+            applyIf.SetPathVersion(expectedVersion);
+            applyIf.SetCheckEntityVersion(true);
+            AsyncSend(runtime, tenantSchemeShard, request);
+        };
+
+        const auto version = table.GetTableSchemaVersion();
+        sendAlter(version, false);
+        TestModificationResults(runtime, txId, {{NKikimrScheme::StatusPreconditionFailed, "no path with id"}});
+
+        sendAlter(version + 1, true);
+        TestModificationResults(runtime, txId, {{NKikimrScheme::StatusPreconditionFailed, "path version mistmach"}});
+
+        sendAlter(version, true);
+        TestModificationResult(runtime, txId);
+        env.TestWaitNotification(runtime, txId, tenantSchemeShard);
+        CheckGeneratedColumn(DescribePath(runtime, tenantSchemeShard, "/MyRoot/Tenant/Table"), "v", "key", false, {"key"});
+    }
+
+    Y_UNIT_TEST(AlterAddVirtualColumnKeepsExistingTtlAfterQuotaChange) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        EnableGeneratedColumns(runtime);
+
+        ui64 txId = 100;
+        TestCreateSubDomain(runtime, ++txId, "/MyRoot", R"(
+            Name: "Tenant"
+            PlanResolution: 50
+            Coordinators: 1
+            Mediators: 1
+            TimeCastBucketsPerMediator: 2
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TestCreateTable(runtime, ++txId, "/MyRoot/Tenant", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint64" }
+            Columns { Name: "ts" Type: "Timestamp" }
+            KeyColumnNames: ["key"]
+            TTLSettings {
+                Enabled {
+                    ColumnName: "ts"
+                    ExpireAfterSeconds: 3600
+                    SysSettings { RunInterval: 900000000 }
+                }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestAlterSubDomain(runtime, ++txId, "/MyRoot", R"(
+            Name: "Tenant"
+            DatabaseQuotas { ttl_min_run_internal_seconds: 1800 }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestAlterTable(runtime, ++txId, "/MyRoot/Tenant", R"(
+            Name: "Table"
+            TTLSettings {
+                Enabled {
+                    ColumnName: "ts"
+                    ExpireAfterSeconds: 3600
+                    SysSettings { RunInterval: 900000000 }
+                }
+            }
+        )", {{NKikimrScheme::StatusInvalidParameter, "TTL run interval cannot be less than limit: 1800"}});
+
+        TestAlterTable(runtime, ++txId, "/MyRoot/Tenant", R"(
+            Name: "Table"
+            Columns {
+                Name: "v"
+                Type: "Uint64"
+                DefaultFromExpression {
+                    ExprText: "key"
+                    DependencyColumnNames: ["key"]
+                }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const auto describe = DescribePath(runtime, "/MyRoot/Tenant/Table");
+        CheckGeneratedColumn(describe, "v", "key", false, {"key"});
+        const auto& ttl = describe.GetPathDescription().GetTable().GetTTLSettings().GetEnabled();
+        UNIT_ASSERT_VALUES_EQUAL(ttl.GetColumnName(), "ts");
+        UNIT_ASSERT_VALUES_EQUAL(ttl.GetSysSettings().GetRunInterval(), TDuration::Minutes(15).GetValue());
+    }
+
     Y_UNIT_TEST(AlterAddNotNullVirtualColumnSurvivesRestart) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);

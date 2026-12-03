@@ -1500,6 +1500,7 @@ public:
         entry.TableId.PathId.ToProto(BoundGeneratedAlter->MutableAlterTable()->MutablePathId());
         auto& applyIf = *BoundGeneratedAlter->AddApplyIf();
         applyIf.SetPathId(entry.TableId.PathId.LocalPathId);
+        applyIf.SetPathOwnerId(entry.TableId.PathId.OwnerId);
         applyIf.SetPathVersion(entry.TableId.SchemaVersion);
         applyIf.SetCheckEntityVersion(true);
         MakeSchemeOperationRequest();

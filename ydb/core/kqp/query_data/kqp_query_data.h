@@ -1,5 +1,6 @@
 #pragma once
 
+#include <ydb/core/base/path.h>
 #include <ydb/core/kqp/common/result_set_format/settings/settings.h>
 #include <ydb/core/kqp/query_data/kqp_prepared_query.h>
 #include <yql/essentials/core/yql_data_provider.h>
@@ -246,7 +247,7 @@ public:
     }
 
     const TCreatedTable* FindCreatedTable(const TString& logicalPath) const {
-        return CreatedTables.FindPtr(logicalPath);
+        return CreatedTables.FindPtr(CanonizePath(logicalPath));
     }
 
     bool AddShardParam(ui64 shardId, const TString& name, NKikimr::NMiniKQL::TType* type, NKikimr::NMiniKQL::TUnboxedValueVector&& value);

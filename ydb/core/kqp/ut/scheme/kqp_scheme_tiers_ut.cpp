@@ -10,7 +10,7 @@ using namespace NYdb::NTable;
 TKikimrSettings TierTestSettings() {
     TKikimrSettings settings;
     settings.SetWithSampleTables(false);
-    settings.SetStoragePoolTypes({"ssd", "rot"});
+    settings.SetStoragePools({{"ssd", "/Root:ssd"}, {"rot", "/Root:rot"}});
     return settings;
 }
 

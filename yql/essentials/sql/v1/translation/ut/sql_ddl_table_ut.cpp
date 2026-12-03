@@ -597,8 +597,7 @@ Y_UNIT_TEST(SettingTypesMatchColumnFamilies) {
 
 Y_UNIT_TEST(AlterRejectsRepeatedSetting) {
     for (const TString setting : {"DATA \"rot\"", "COMPRESSION \"lz4\"", "COMPRESSION_LEVEL 0", "CACHE_MODE \"regular\""}) {
-        const auto res = SqlToYql("USE ydb; ALTER TABLE documents ALTER TIER cold SET " + setting
-            + ", ALTER TIER cold SET " + setting + ";");
+        const auto res = SqlToYql("USE ydb; ALTER TABLE documents ALTER TIER cold SET " + setting + ", ALTER TIER cold SET " + setting + ";");
         UNIT_ASSERT(!res.IsOk());
         UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "Redefinition of ");
         UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "setting for tier 'cold' in one alter");
@@ -613,10 +612,10 @@ Y_UNIT_TEST(TierNameCannotBeChanged) {
 
 Y_UNIT_TEST(TierRemainsAnIdentifier) {
     for (const TString statement : {
-            "CREATE TABLE tier (tier Uint64, PRIMARY KEY (tier));",
-            "SELECT tier FROM tier;",
-            "ALTER TABLE tier ADD COLUMN tier Uint64;",
-            "CREATE TABLE docs (key Uint64, PRIMARY KEY (key), FAMILY tier (DATA = \"ssd\"));"}) {
+             "CREATE TABLE tier (tier Uint64, PRIMARY KEY (tier));",
+             "SELECT tier FROM tier;",
+             "ALTER TABLE tier ADD COLUMN tier Uint64;",
+             "CREATE TABLE docs (key Uint64, PRIMARY KEY (key), FAMILY tier (DATA = \"ssd\"));"}) {
         const auto res = SqlToYql("USE ydb; " + statement);
         UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
     }

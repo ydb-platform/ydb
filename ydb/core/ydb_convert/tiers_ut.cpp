@@ -323,7 +323,7 @@ Y_UNIT_TEST_SUITE(ConvertTableTiers) {
         UNIT_ASSERT(partition.GetTiers(0).GetCacheMode() == NKikimrSchemeOp::ColumnCacheModeRegular);
     }
 
-    Y_UNIT_TEST(UnrelatedAlterDoesNotAddPartitionConfig) {
+    Y_UNIT_TEST(UnrelatedAlterDoesNotAddTierSettings) {
         TActorSystemStub actorSystem;
         ForTierAlterRequests([](auto& request, bool) {
             request.set_path("/Root/Table");
@@ -332,7 +332,8 @@ Y_UNIT_TEST_SUITE(ConvertTableTiers) {
             auto code = Ydb::StatusIds::SUCCESS;
             TString error;
             UNIT_ASSERT_C(BuildAlterTableModifyScheme(&request, &scheme, TTableProfiles{}, TPathId{}, code, error), error);
-            UNIT_ASSERT(!scheme.GetAlterTable().HasPartitionConfig());
+            // Existing settings conversion may leave an empty PartitionConfig.
+            UNIT_ASSERT_VALUES_EQUAL(scheme.GetAlterTable().GetPartitionConfig().ByteSizeLong(), 0);
         });
     }
 

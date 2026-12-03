@@ -217,6 +217,9 @@ TKikimrRunner::TKikimrRunner(const TKikimrSettings& settings) {
     for (const auto& storagePoolType : settings.StoragePoolTypes) {
         ServerSettings->AddStoragePoolType(storagePoolType);
     }
+    for (const auto& [kind, name] : settings.StoragePools) {
+        ServerSettings->AddStoragePool(kind, name);
+    }
     ServerSettings->SetDynamicNodeCount(settings.DynamicNodeCount);
 
     NKikimrConfig::TAppConfig appConfig = settings.AppConfig;

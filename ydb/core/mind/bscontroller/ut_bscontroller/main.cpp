@@ -3967,6 +3967,9 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
         };
         // Five units are reserved out of 600 / 100; one more group fits.
         check(1, 100);
+        // A retained PDisk without a host location cannot contribute allocatable capacity.
+        state.PDisks.emplace(TPDiskId(nodeId + 1, 1), disk);
+        check(1, 100);
         // Changing the slot counter must not change the reserved capacity.
         disk.SetNumActiveSlots(4);
         check(1, 100);

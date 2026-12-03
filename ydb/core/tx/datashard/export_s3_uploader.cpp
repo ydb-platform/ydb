@@ -538,6 +538,14 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
         this->Send(Client, new TEvExternalStorage::TEvCreateMultipartUploadRequest(request));
     }
 
+    void AbortMultipartUpload() {
+        auto request = Aws::S3::Model::AbortMultipartUploadRequest()
+            .WithKey(CurrentObjectKey)
+            .WithUploadId(*UploadId);
+        this->Send(Client, new TEvExternalStorage::TEvAbortMultipartUploadRequest(request));
+        this->Become(&TThis::StateAbortMultipartUpload);
+    }
+
     void Handle(TEvDataShard::TEvS3Upload::TPtr& ev) {
         auto& upload = ev->Get()->Upload;
 
@@ -572,8 +580,7 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
                 case TS3Upload::EStatus::Complete: {
                     TableShardDigest = std::move(ev->Get()->TableShardDigest);
                     if (ComputeTableShardDigest && TableShardDigest.empty()) {
-                        Error = "Completed multipart upload has no table digest";
-                        return PassAway();
+                        return Finish(false, "Completed multipart upload has no table digest");
                     }
                     CurrentObjectKey = Settings.GetDataKey(DataFormat, CompressionCodec);
                     Parts = std::move(upload->Parts);
@@ -600,11 +607,7 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
                         Error = "<empty>";
                     }
 
-                    auto request = Aws::S3::Model::AbortMultipartUploadRequest()
-                        .WithKey(CurrentObjectKey)
-                        .WithUploadId(*UploadId);
-                    this->Send(Client, new TEvExternalStorage::TEvAbortMultipartUploadRequest(request));
-                    break;
+                    return AbortMultipartUpload();
                 }
             }
         }
@@ -774,7 +777,6 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
             {"key", CurrentObjectKey},
             {"error", error});
         if (CanRetry(error)) {
-            UploadId.Clear(); // force getting info after restart
             Retry();
         } else {
             Y_ENSURE(Error);
@@ -1073,6 +1075,17 @@ public:
             {"actorState", "StateCheckUploadedData"});
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvExternalStorage::TEvListObjectsResponse, Handle);
+        default:
+            return StateBase(ev);
+        }
+    }
+
+    STATEFN(StateAbortMultipartUpload) {
+        YDB_LOG_CREATE_CONTEXT(LogPrefix(),
+            {"actorState", "StateAbortMultipartUpload"});
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvExternalStorage::TEvAbortMultipartUploadResponse, Handle);
+            sFunc(TEvents::TEvWakeup, AbortMultipartUpload);
         default:
             return StateBase(ev);
         }

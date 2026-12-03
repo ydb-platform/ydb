@@ -44,8 +44,10 @@ namespace NKikimr {
         TActorId FullSyncTransport;
 
         const TActorId CommitterId;
+        const EFullSyncPurpose Purpose;
+        bool QuorumCancelled = false;
         bool ReadAfterNegotiated = false;
-        enum class ETailPhase { Copy, Replay, Commit, Handoff };
+        enum class ETailPhase { Copy, WaitQuorum, Replay, Commit, WaitScheduler, Handoff };
         enum class ETailReader { Reading, Appending, Waiting };
         enum class ETailApply { Idle, Reading, Writing };
         struct TTail {
@@ -99,7 +101,7 @@ namespace NKikimr {
                 }
                 // if full sync, notify AnubisRunner about it
 #ifndef USE_MERGE_FULL_SYNC_SCHEME
-                if (Task->IsFullRecoveryTask()) {
+                if (Task->IsFullRecoveryTask() && !QuorumCancelled) {
                     TVDiskIdShort vd = Task->VDiskId;
                     ctx.Send(SyncerCtx->AnubisRunnerId, new TEvFullSyncedWith(vd));
                 }
@@ -380,8 +382,32 @@ namespace NKikimr {
         void BaselineReady(const TActorContext& ctx) {
             // H is finite even when the provider keeps appending. The reader continues beyond H during replay.
             Tail->Cutover = Tail->Staged;
+            if (Purpose == EFullSyncPurpose::LostDataRecovery) {
+                Tail->Phase = ETailPhase::WaitQuorum;
+                ctx.Send(NotifyId, new TEvFullSyncBaselineReady);
+                return;
+            }
             Tail->Phase = ETailPhase::Replay;
             AdvanceTail(ctx);
+        }
+
+        void Handle(TEvDrainFullSyncTail::TPtr&, const TActorContext& ctx) {
+            if (Tail && Tail->Phase == ETailPhase::WaitQuorum && !Stopping) {
+                Tail->Phase = ETailPhase::Replay;
+                AdvanceTail(ctx);
+            }
+        }
+
+        void Handle(TEvAdoptFullSyncTail::TPtr&, const TActorContext& ctx) {
+            if (Tail && Tail->Phase == ETailPhase::WaitScheduler && !Stopping) {
+                Tail->Phase = ETailPhase::Handoff;
+                AdvanceTail(ctx);
+            }
+        }
+
+        void Handle(TEvCancelFullSyncJob::TPtr&, const TActorContext& ctx) {
+            QuorumCancelled = true;
+            Stop(TSyncStatusVal::Error, ctx);
         }
 
         void AdvanceTail(const TActorContext& ctx) {
@@ -389,7 +415,8 @@ namespace NKikimr {
                 return FinishStoppedTail(ctx);
             }
             if (Tail->Apply != ETailApply::Idle || Tail->Phase == ETailPhase::Copy ||
-                    Tail->Phase == ETailPhase::Commit) {
+                    Tail->Phase == ETailPhase::WaitQuorum || Tail->Phase == ETailPhase::Commit ||
+                    Tail->Phase == ETailPhase::WaitScheduler) {
                 return;
             }
             if (Tail->Phase == ETailPhase::Handoff) {
@@ -442,8 +469,8 @@ namespace NKikimr {
                 return AdvanceTail(ctx);
             }
             ReleaseSyncToken(ctx);
-            ctx.Send(NotifyId, new TEvFullSyncTailCommitted(Task->VDiskId));
-            Tail->Phase = ETailPhase::Handoff;
+            Tail->Phase = Purpose == EFullSyncPurpose::LostDataRecovery ? ETailPhase::WaitScheduler : ETailPhase::Handoff;
+            ctx.Send(NotifyId, new TEvFullSyncTailCommitted(Task->VDiskId, Task->GetCurrent()));
             AdvanceTail(ctx);
         }
 
@@ -538,10 +565,13 @@ namespace NKikimr {
             HFunc(TEvBlobStorage::TEvVSyncResult, Handle)
             HFunc(TEvLocalSyncDataResult, Handle)
             HFunc(TEvFullSyncFinished, Handle)
+            HFunc(TEvDrainFullSyncTail, Handle)
+            HFunc(TEvAdoptFullSyncTail, Handle)
             HFunc(TEvSyncerCommitDone, Handle)
             HFunc(TEvTailAppended, Handle)
             HFunc(TEvTailFragment, Handle)
             HFunc(TEvTailSpoolError, Handle)
+            HFunc(TEvCancelFullSyncJob, Handle)
             HFunc(TEvents::TEvPoisonPill, HandlePoison)
             CFunc(TEvents::TSystem::Wakeup, HandleWakeup)
             HFunc(TEvInterconnect::TEvNodeDisconnected, Handle)
@@ -559,6 +589,7 @@ namespace NKikimr {
             IgnoreFunc(TEvTailFragment)
             IgnoreFunc(TEvTailSpoolError)
             HFunc(TEvSyncToken, Handle)
+            HFunc(TEvCancelFullSyncJob, Handle)
             HFunc(TEvents::TEvPoisonPill, HandlePoison)
             CFunc(TEvents::TSystem::Wakeup, HandleWakeup)
             HFunc(TEvInterconnect::TEvNodeDisconnected, Handle)
@@ -571,7 +602,7 @@ namespace NKikimr {
         TSyncerJob(const TIntrusivePtr<TSyncerContext> &sc,
                    std::unique_ptr<TSyncerJobTask> task,
                    const TActorId &notifyId,
-                   TActorId committerId)
+                   TActorId committerId, EFullSyncPurpose purpose)
             : TActorBootstrapped<TSyncerJob>()
             , SyncerCtx(sc)
             , Task(std::move(task))
@@ -579,6 +610,7 @@ namespace NKikimr {
             , NotifyId(notifyId)
             , JobId(TAppData::RandomProvider->GenRand64())
             , CommitterId(committerId)
+            , Purpose(purpose)
         {}
     };
 
@@ -587,8 +619,8 @@ namespace NKikimr {
     ////////////////////////////////////////////////////////////////////////////
     IActor* CreateSyncerJob(const TIntrusivePtr<TSyncerContext> &sc,
                             std::unique_ptr<TSyncerJobTask> task,
-                            const TActorId &notifyId, TActorId committerId) {
-        return new TSyncerJob(sc, std::move(task), notifyId, committerId);
+                            const TActorId &notifyId, TActorId committerId, EFullSyncPurpose purpose) {
+        return new TSyncerJob(sc, std::move(task), notifyId, committerId, purpose);
     }
 
 } // NKikimr

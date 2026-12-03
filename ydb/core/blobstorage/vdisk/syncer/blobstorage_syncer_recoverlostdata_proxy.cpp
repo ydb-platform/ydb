@@ -1,18 +1,14 @@
 #include "blobstorage_syncer_recoverlostdata_proxy.h"
 #include "blobstorage_syncer_committer.h"
 #include "blobstorage_syncer_data.h"
-#include "blobstorage_syncquorum.h"
-#include "index_sst_writer.h"
 #include "syncer_job_actor.h"
 #include "syncer_job_task.h"
-#include <ydb/core/blobstorage/vdisk/anubis_osiris/blobstorage_osiris.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT BS_SYNCER
 
 using namespace NKikimrServices;
 using namespace NKikimr::NSync;
 using namespace NKikimr::NSyncer;
-using namespace std::placeholders;
 
 namespace NKikimr {
 
@@ -39,14 +35,18 @@ namespace NKikimr {
         friend class TActorBootstrapped<TSyncerRLDFullSyncProxyActor>;
 
         TIntrusivePtr<TSyncerContext> SyncerCtx;
-        const NSyncer::TPeerSyncState PeerSyncState;
         const TActorId CommitterId;
         const TActorId NotifyId;
-        TActiveActors ActiveActors;
-        std::shared_ptr<TSjCtx> JobCtx;
-        // Target VDiskId and ActorId are reconfigurable
-        TVDiskID TargetVDiskId;
-        TActorId TargetActorId;
+        TActorId Job;
+        std::unique_ptr<TSyncerJobTask> CompletedBaseline;
+        TActorId Scheduler;
+        bool BaselineReady = false;
+        bool TailCommitted = false;
+        bool Stopping = false;
+        const std::shared_ptr<TSjCtx> JobCtx;
+        const TVDiskID TargetVDiskId;
+        const TActorId TargetActorId;
+        const TPeerSyncState Prior;
 
         void Bootstrap(const TActorContext &ctx) {
             YDB_LOG_DEBUG_CTX(ctx, VDISKP(SyncerCtx->VCtx->VDiskLogPrefix, "TSyncerRLDFullSyncProxyActor(%s): START", TargetVDiskId.ToString().data()));
@@ -60,32 +60,87 @@ namespace NKikimr {
                 TargetVDiskId,
                 TargetActorId,
                 TActorId(),
-                PeerSyncState,
+                Prior,
                 JobCtx);
             // run task
-            const TActorId jobActorId = ctx.Register(CreateSyncerJob(SyncerCtx, std::move(task), ctx.SelfID));
-            ActiveActors.Insert(jobActorId, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
+            Job = ctx.Register(CreateSyncerJob(SyncerCtx, std::move(task), ctx.SelfID, CommitterId,
+                    EFullSyncPurpose::LostDataRecovery));
             // state func
             Become(&TThis::WaitForSyncStateFunc);
         }
 
         void Handle(TEvSyncerJobDone::TPtr &ev, const TActorContext &ctx) {
             YDB_LOG_DEBUG_CTX(ctx, VDISKP(SyncerCtx->VCtx->VDiskLogPrefix, "TSyncerRLDFullSyncProxyActor(%s): TEvSyncerJobDone; Task# %s", TargetVDiskId.ToString().data(), ev->Get()->Task->ToString().data()));
-            ActiveActors.Erase(ev->Sender);
-            auto* msg = ev->Get();
-            std::unique_ptr<TSyncerJobTask> task = std::move(msg->Task);
-            auto syncStatus = task->GetCurrent().LastSyncStatus;
-            if (!TPeerSyncState::Good(syncStatus)) {
+            Y_ABORT_UNLESS(ev->Sender == Job);
+            Job = {};
+            auto task = std::move(ev->Get()->Task);
+            const bool good = TPeerSyncState::Good(task->GetCurrent().LastSyncStatus);
+            if (Scheduler) {
+                ctx.Send(Scheduler, new TEvSyncerJobDone(std::move(task)));
+                Die(ctx);
+            } else if (Stopping) {
+                FinishStopped(ctx);
+            } else if (TailCommitted) {
+                // A disconnected tail can finish before the scheduler takes ownership.
+                CompletedBaseline = std::move(task);
+            } else if (BaselineReady) {
+                FinishStopped(ctx);
+            } else if (!good) {
                 RerunTaskAfterTimeout(ctx);
             } else {
-                Commit(ctx, std::move(task));
+                // A serial peer has no speculative tail. Its complete baseline can join the quorum.
+                CompletedBaseline = std::move(task);
+                ReportBaseline(ctx);
+            }
+        }
+
+        void Handle(TEvFullSyncTailCommitted::TPtr& ev, const TActorContext& ctx) {
+            TailCommitted = true;
+            ctx.Send(NotifyId, new TEvSyncerFullSyncedWithPeer(TargetVDiskId, ev->Get()->State, SelfId()));
+        }
+
+        void Handle(TEvAdoptFullSyncTail::TPtr& ev, const TActorContext& ctx) {
+            Y_ABORT_UNLESS(TailCommitted && !Stopping && !Scheduler);
+            Scheduler = ev->Sender;
+            if (Job) {
+                ctx.Send(Job, new TEvAdoptFullSyncTail);
+            } else {
+                ctx.Send(Scheduler, new TEvSyncerJobDone(std::move(CompletedBaseline)));
+                Die(ctx);
+            }
+        }
+
+        void ReportBaseline(const TActorContext& ctx) {
+            BaselineReady = true;
+            ctx.Send(NotifyId, new TEvFullSyncBaselineReady);
+        }
+
+        void Handle(TEvFullSyncBaselineReady::TPtr& ev, const TActorContext& ctx) {
+            if (!Stopping && ev->Sender == Job) {
+                ReportBaseline(ctx);
+            }
+        }
+
+        void Handle(TEvDrainFullSyncTail::TPtr&, const TActorContext& ctx) {
+            if (Stopping) {
+                return;
+            }
+            if (CompletedBaseline) {
+                Commit(ctx);
+            } else {
+                Y_ABORT_UNLESS(Job && BaselineReady);
+                ctx.Send(Job, new TEvDrainFullSyncTail);
             }
         }
 
         STRICT_STFUNC(WaitForSyncStateFunc,
             HFunc(TEvents::TEvPoisonPill, HandlePoison)
+            HFunc(TEvCancelFullSyncJob, Handle)
             HFunc(TEvSyncerJobDone, Handle)
-            HFunc(TEvVGenerationChange, Handle)
+            HFunc(TEvFullSyncBaselineReady, Handle)
+            HFunc(TEvDrainFullSyncTail, Handle)
+            HFunc(TEvFullSyncTailCommitted, Handle)
+            HFunc(TEvAdoptFullSyncTail, Handle)
         )
 
         ////////////////////////////////////////////////////////////////////////
@@ -106,17 +161,17 @@ namespace NKikimr {
 
         STRICT_STFUNC(WaitForTimeoutStateFunc,
             HFunc(TEvents::TEvPoisonPill, HandlePoison)
+            HFunc(TEvCancelFullSyncJob, Handle)
             HFunc(TEvSyncerRLDWakeup, Handle)
             IgnoreFunc(TEvSyncerJobDone)
-            HFunc(TEvVGenerationChange, Handle)
         )
 
         ////////////////////////////////////////////////////////////////////////
         // COMMIT
         ////////////////////////////////////////////////////////////////////////
-        void Commit(const TActorContext &ctx, std::unique_ptr<TSyncerJobTask> task) {
+        void Commit(const TActorContext &ctx) {
             YDB_LOG_DEBUG_CTX(ctx, VDISKP(SyncerCtx->VCtx->VDiskLogPrefix, "TSyncerRLDFullSyncProxyActor(%s): Commit", TargetVDiskId.ToString().data()));
-            auto msg = TEvSyncerCommit::Remote(task->VDiskId, task->GetCurrent());
+            auto msg = TEvSyncerCommit::Remote(TargetVDiskId, CompletedBaseline->GetCurrent());
             ctx.Send(CommitterId, msg.release());
             Become(&TThis::WaitForCommitStateFunc);
         }
@@ -124,38 +179,40 @@ namespace NKikimr {
         void Handle(TEvSyncerCommitDone::TPtr &ev, const TActorContext &ctx) {
             Y_UNUSED(ev);
             YDB_LOG_DEBUG_CTX(ctx, VDISKP(SyncerCtx->VCtx->VDiskLogPrefix, "TSyncerRLDFullSyncProxyActor(%s): FINISH", TargetVDiskId.ToString().data()));
-            ctx.Send(NotifyId, new TEvSyncerFullSyncedWithPeer(TargetVDiskId));
+            ctx.Send(NotifyId, new TEvSyncerFullSyncedWithPeer(TargetVDiskId, CompletedBaseline->GetCurrent()));
             Die(ctx);
         }
 
         STRICT_STFUNC(WaitForCommitStateFunc,
             HFunc(TEvents::TEvPoisonPill, HandlePoison)
+            IgnoreFunc(TEvCancelFullSyncJob)
             HFunc(TEvSyncerCommitDone, Handle)
-            HFunc(TEvVGenerationChange, Handle)
         )
 
         ////////////////////////////////////////////////////////////////////////
         // HandlePoison
         ////////////////////////////////////////////////////////////////////////
-        void HandlePoison(TEvents::TEvPoisonPill::TPtr &ev, const TActorContext &ctx) {
-            YDB_LOG_DEBUG_CTX(ctx, VDISKP(SyncerCtx->VCtx->VDiskLogPrefix, "TSyncerRLDFullSyncProxyActor(%s): PoisonPill", TargetVDiskId.ToString().data()));
-            Y_UNUSED(ev);
-            ActiveActors.KillAndClear(ctx);
+        void FinishStopped(const TActorContext& ctx) {
+            ctx.Send(NotifyId, new TEvents::TEvGone);
             Die(ctx);
         }
 
-        ////////////////////////////////////////////////////////////////////////
-        // BlobStorage Group reconfiguration
-        ////////////////////////////////////////////////////////////////////////
-        void Handle(TEvVGenerationChange::TPtr &ev, const TActorContext &ctx) {
-            Y_UNUSED(ctx);
-            auto msg = ev->Get();
-            // reconfigure target VDiskId and ActorId
-            auto shortTargetVDiskId = TVDiskIdShort(TargetVDiskId);
-            TargetVDiskId = msg->NewInfo->GetVDiskId(shortTargetVDiskId);
-            TargetActorId = msg->NewInfo->GetActorId(shortTargetVDiskId);
-            // the context holds our own VDiskId; peers reject requests from the previous generation
-            JobCtx = TSjCtx::Create(SyncerCtx, msg->NewInfo);
+        void Handle(TEvCancelFullSyncJob::TPtr&, const TActorContext& ctx) {
+            if (!Stopping) {
+                Stopping = true;
+                if (Job) {
+                    ctx.Send(Job, new TEvCancelFullSyncJob);
+                } else {
+                    FinishStopped(ctx);
+                }
+            }
+        }
+
+        void HandlePoison(TEvents::TEvPoisonPill::TPtr&, const TActorContext& ctx) {
+            if (Job) {
+                ctx.Send(Job, new TEvents::TEvPoisonPill);
+            }
+            Die(ctx);
         }
 
     public:
@@ -164,20 +221,20 @@ namespace NKikimr {
         }
 
         TSyncerRLDFullSyncProxyActor(const TIntrusivePtr<TSyncerContext> &sc,
-                                     const TPeerSyncState& peerSyncState,
                                      const TActorId &committerId,
                                      const TActorId &notifyId,
                                      const std::shared_ptr<TSjCtx> &jobCtx,
                                      const TVDiskID &targetVDiskId,
-                                     const TActorId &targetActorId)
+                                     const TActorId &targetActorId,
+                                     const TPeerSyncState& prior)
             : TActorBootstrapped<TSyncerRLDFullSyncProxyActor>()
             , SyncerCtx(sc)
-            , PeerSyncState(peerSyncState)
             , CommitterId(committerId)
             , NotifyId(notifyId)
             , JobCtx(jobCtx)
             , TargetVDiskId(targetVDiskId)
             , TargetActorId(targetActorId)
+            , Prior(prior)
         {}
     };
 
@@ -186,14 +243,14 @@ namespace NKikimr {
     // TSyncerRLDFullSyncProxyActor CREATOR
     ////////////////////////////////////////////////////////////////////////////
     IActor *CreateProxyForFullSyncWithPeer(const TIntrusivePtr<TSyncerContext> &sc,
-                                           const TPeerSyncState& peerSyncState,
                                            const TActorId &committerId,
                                            const TActorId &notifyId,
                                            const std::shared_ptr<TSjCtx> &jobCtx,
                                            const TVDiskID &targetVDiskId,
-                                           const TActorId &targetActorId) {
-        return new TSyncerRLDFullSyncProxyActor(sc, peerSyncState, committerId, notifyId,
-                                                jobCtx, targetVDiskId, targetActorId);
+                                           const TActorId &targetActorId,
+                                           const TPeerSyncState& prior) {
+        return new TSyncerRLDFullSyncProxyActor(sc, committerId, notifyId,
+                                                jobCtx, targetVDiskId, targetActorId, prior);
     }
 
 } // NKikimr

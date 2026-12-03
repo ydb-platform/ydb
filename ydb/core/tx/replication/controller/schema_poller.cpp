@@ -329,6 +329,11 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             YDB_LOG_INFO("Topic not replicated",
                 {"path", req->SrcPath},
                 {"reason", error});
+            auto& topic = Result->Objects[req->ObjectIdx];
+            if (Known.contains(std::make_pair(topic.SrcPath, topic.Identity))) {
+                topic.Issue = error;
+                return MaybeDone();
+            }
             // A known path is still checked: a topic where a table was is the table gone.
             Ineligible.insert(req->ObjectIdx);
             SeenObjects.erase(req->SrcPath);

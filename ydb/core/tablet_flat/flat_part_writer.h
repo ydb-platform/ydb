@@ -67,9 +67,6 @@ namespace NTable {
                 // Sticky flat index pages would be loaded from page collections in other channels on every part load
                 Y_ENSURE(WriteBTreeIndex && !WriteFlatIndex,
                     "Separate descriptor page collection requires b-tree index only");
-            } else {
-                Y_ENSURE(conf.Layout.KeyIndexInDescriptor && conf.Layout.GroupIndexesInDescriptor,
-                    "Indexes out of the descriptor require a separate descriptor page collection");
             }
             for (ui32 group : xrange(conf.Groups.size())) {
                 Groups.emplace_back(scheme, conf, tags, NPage::TGroupId(group), Slots);
@@ -702,6 +699,7 @@ namespace NTable {
         TString MakeMetaBlob(bool last) const
         {
             NProto::TRoot proto;
+            const auto& layout = Slots.GetLayout();
 
             proto.SetEpoch(Epoch.ToProto());
 
@@ -726,7 +724,7 @@ namespace NTable {
                 if (Current.RowLocks)
                     head = Max(head, ui32(29) /* Persistent row locks present */);
 
-                if (Slots.GetLayout().SeparateDescriptorCollection)
+                if (layout.SeparateDescriptorCollection)
                     head = Max(head, ui32(31) /* Separate descriptor page collection */);
 
                 if (Current.ZstdCompressed)
@@ -774,11 +772,13 @@ namespace NTable {
                 for (TPageId page : Current.FlatHistoricIndexes) {
                     lay->AddHistoricIndexes(page);
                 }
-                if (const auto& layout = Slots.GetLayout(); layout.SeparateDescriptorCollection) {
+                if (layout.SeparateDescriptorCollection)
                     lay->SetSeparateDescriptorCollection(true);
+                // Ordinary parts with both indexes in the leader's collection keep the original wire format.
+                if (layout.SeparateDescriptorCollection || layout.KeyIndexInDescriptor)
                     lay->SetKeyIndexInDescriptor(layout.KeyIndexInDescriptor);
+                if (layout.SeparateDescriptorCollection || layout.GroupIndexesInDescriptor)
                     lay->SetGroupIndexesInDescriptor(layout.GroupIndexesInDescriptor);
-                }
 
                 if (WriteBTreeIndex) {
                     lay->SetBTreeIndexesFormatVersion(NPage::TBtreeIndexNode::FormatVersion);

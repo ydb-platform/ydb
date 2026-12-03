@@ -633,6 +633,7 @@ public:
 
         std::optional<TString> defaultPoolKind = InferDefaultPoolKind(domainInfo->EffectiveStoragePools(), schema.GetPartitionConfig());
         NKikimrSchemeOp::TPartitionConfig compilationPartitionConfig;
+        const bool tieringPolicySpecified = schema.GetPartitionConfig().HasTieringPolicy();
         if (!TPartitionConfigMerger::ApplyChanges(compilationPartitionConfig, TPartitionConfigMerger::DefaultConfig(AppData(), defaultPoolKind),
                 schema.GetPartitionConfig(), schema.GetColumns(), AppData(), isServerless, errStr)
             || !TPartitionConfigMerger::VerifyCreateParams(compilationPartitionConfig, AppData(), IsShadowDataAllowed(), errStr)) {
@@ -661,6 +662,7 @@ public:
             .EnableColumnStatistics = AppData()->FeatureFlags.GetEnableColumnStatistics(),
             .EnableGeneratedStored = AppData()->FeatureFlags.GetEnableGeneratedStored(),
             .EnableGeneratedVirtual = AppData()->FeatureFlags.GetEnableGeneratedVirtual(),
+            .EnableDataTiering = AppData()->FeatureFlags.GetEnableDataTiering(),
             .EnableDefaultFromExpression = AppData()->FeatureFlags.GetEnableDefaultFromExpression(),
         };
         TTableInfo::TAlterDataPtr alterData = TTableInfo::CreateAlterData(
@@ -671,7 +673,7 @@ public:
             *domainInfo,
             featureFlags,
             errStr,
-            LocalSequences);
+            LocalSequences, false, tieringPolicySpecified);
 
         if (!alterData.Get()) {
             result->SetError(NKikimrScheme::StatusSchemeError, errStr);

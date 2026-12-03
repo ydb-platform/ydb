@@ -9,6 +9,7 @@
 
 #include <ydb/core/backup/common/omit_backup.h>
 #include <ydb/core/tx/datashard/export_data_format.h>
+#include <ydb/core/ydb_convert/table_description.h>
 
 #include <ydb/public/api/protos/ydb_export.pb.h>
 #include <ydb/public/api/protos/ydb_issue_message.pb.h>
@@ -286,6 +287,18 @@ struct TSchemeShard::TExport::TTxCreate: public TSchemeShard::TXxport::TTxBase {
                     Ydb::StatusIds::BAD_REQUEST,
                     TStringBuilder() << "Failed item check: " << explain
                 );
+            }
+            if constexpr (std::is_same_v<TSettings, Ydb::Export::ExportToS3Settings>
+                    || std::is_same_v<TSettings, Ydb::Export::ExportToFsSettings>) {
+                for (const auto& item : exportInfo->Items) {
+                    const auto table = Self->Tables.find(item.SourcePathId);
+                    if (table != Self->Tables.end()
+                            && HasDataTieringSettings(table->second->PartitionConfig(), table->second->TTLSettings())) {
+                        return Reply(std::move(response), Ydb::StatusIds::UNSUPPORTED,
+                            TStringBuilder() << "Cannot export table '" << item.SourcePathName
+                                << "': exporting tables with data tiering settings is not supported");
+                    }
+                }
             }
             return false;
         };

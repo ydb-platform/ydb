@@ -11,6 +11,7 @@
 
 #include <optional>
 #include <source_location>
+#include <tuple>
 
 using namespace NKikimr;
 using namespace NSchemeShard;
@@ -101,20 +102,32 @@ Y_UNIT_TEST_SUITE(TSchemeShardInfoTypesTest) {
         UNIT_ASSERT_C(TPartitionConfigMerger::VerifyCreateParams(config, nullptr, false, error), error);
     }
 
-    Y_UNIT_TEST(IndexImplTableDropsTierIdsOfExcludedFamilies) {
+    Y_UNIT_TEST_FLAG(IndexImplTableDropsTierIdsOfExcludedFamilies, NamedTier) {
         auto base = MakeCompactionTierConfig();
-        AddCompactionTierFamily(base);
-        base.MutableCompactionPolicy()->MutableGeneration(0)->SetTierId(0);
+        if constexpr (NamedTier) {
+            base.ClearColumnFamilies();
+            auto* tier = base.AddTiers();
+            tier->SetName("archive");
+            tier->SetId(42);
+        } else {
+            AddCompactionTierFamily(base);
+            base.MutableCompactionPolicy()->MutableGeneration(0)->SetTierId(0);
+        }
         AppendCompactionTierGeneration(base, 42);
+        base.MutableCompactionPolicy()->MutableGeneration(1)->SetCountToCompact(17);
+        const auto original = base.SerializeAsString();
 
         const auto index = NTableIndex::CalcVectorKmeansTreeLevelImplTableDesc(base, {});
         const auto& indexConfig = index.GetPartitionConfig();
-        UNIT_ASSERT_VALUES_EQUAL(indexConfig.ColumnFamiliesSize(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(indexConfig.GetColumnFamilies(0).GetId(), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(indexConfig.TiersSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(indexConfig.ColumnFamiliesSize(), NamedTier ? 0 : 1);
+        if constexpr (!NamedTier) {
+            UNIT_ASSERT_VALUES_EQUAL(indexConfig.GetColumnFamilies(0).GetId(), 0u);
+        }
         auto expected = base.GetCompactionPolicy();
         expected.MutableGeneration(1)->ClearTierId();
         UNIT_ASSERT_VALUES_EQUAL(indexConfig.GetCompactionPolicy().DebugString(), expected.DebugString());
-        UNIT_ASSERT_VALUES_EQUAL(base.GetCompactionPolicy().GetGeneration(1).GetTierId(), 42u);
+        UNIT_ASSERT_VALUES_EQUAL(base.SerializeAsString(), original);
         TString error;
         UNIT_ASSERT_C(TPartitionConfigMerger::VerifyCreateParams(indexConfig, nullptr, false, error), error);
     }
@@ -338,6 +351,667 @@ Y_UNIT_TEST_SUITE(TSchemeShardInfoTypesTest) {
             TString error;
             UNIT_ASSERT_C(TPartitionConfigMerger::VerifyCompactionPolicy(policy, error), error);
         }
+    }
+
+    Y_UNIT_TEST(NamedTiersKeepExistingGenerationBindings) {
+        NKikimrSchemeOp::TPartitionConfig source;
+        source.AddColumnFamilies()->MutableStorageConfig();
+        source.AddColumnFamilies()->SetId(7);
+        auto* tier = source.AddTiers();
+        tier->SetId(42);
+        tier->SetName("archive");
+        auto& policy = *source.MutableCompactionPolicy();
+        policy = CompactionPolicyWithGenerationIds({0, 1, 2});
+        policy.MutableGeneration(1)->SetTierId(7);
+        policy.MutableGeneration(2)->SetTierId(42);
+        TString error;
+        UNIT_ASSERT_C(TPartitionConfigMerger::VerifyCreateParams(source, nullptr, false, error), error);
+
+        auto reordered = source;
+        reordered.MutableCompactionPolicy()->MutableGeneration(1)->SetTierId(42);
+        reordered.MutableCompactionPolicy()->MutableGeneration(2)->SetTierId(7);
+        UNIT_ASSERT(!TPartitionConfigMerger::VerifyAlterParams(source, reordered, nullptr, false, error));
+    }
+
+    Y_UNIT_TEST(AddTierPreservesImplicitAndExplicitlyEmptyCompactionPolicies) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableDataTiering(true);
+        NKikimrSchemeOp::TPartitionConfig changes;
+        auto* tier = changes.AddTiers();
+        tier->SetName("archive");
+        tier->SetId(42);
+        const auto defaults = NLocalDb::CreateDefaultUserTablePolicy();
+        for (bool hasEmptyPolicy : {false, true}) {
+            NKikimrSchemeOp::TPartitionConfig source;
+            if (hasEmptyPolicy) {
+                source.MutableCompactionPolicy();
+            }
+            NKikimrSchemeOp::TPartitionConfig result;
+            TString error;
+            UNIT_ASSERT_C(TPartitionConfigMerger::ApplyChanges(result, source, changes, {},
+                &runtime.GetAppData(), false, error), error);
+            UNIT_ASSERT_C(TPartitionConfigMerger::VerifyAlterParams(source, result,
+                &runtime.GetAppData(), false, error), error);
+            const NLocalDb::TCompactionPolicy policy(result.GetCompactionPolicy());
+            const size_t hotCount = hasEmptyPolicy ? 0 : defaults->Generations.size();
+            UNIT_ASSERT_VALUES_EQUAL(policy.Generations.size(), hotCount + 1);
+            for (size_t i = 0; i < hotCount; ++i) {
+                UNIT_ASSERT(policy.Generations[i] == defaults->Generations[i]);
+            }
+            auto expected = defaults->Generations.back();
+            expected.TierId = 42;
+            UNIT_ASSERT(policy.Generations.back() == expected);
+        }
+    }
+
+    Y_UNIT_TEST(NamedTiersReserveLevelsForFinalParts) {
+        NKikimrSchemeOp::TPartitionConfig config;
+        auto* tier = config.AddTiers();
+        tier->SetId(42);
+        tier->SetName("archive");
+        auto& policy = *config.MutableCompactionPolicy();
+        for (ui32 i = 0; i < 253; ++i) {
+            policy.AddGeneration()->SetGenerationId(i);
+        }
+        policy.MutableGeneration(252)->SetTierId(42);
+        TString error;
+        UNIT_ASSERT_C(TPartitionConfigMerger::VerifyCreateParams(config, nullptr, false, error), error);
+
+        auto* extra = policy.AddGeneration();
+        extra->SetGenerationId(253);
+        extra->SetTierId(42);
+        UNIT_ASSERT(!TPartitionConfigMerger::VerifyCreateParams(config, nullptr, false, error));
+        UNIT_ASSERT_STRING_CONTAINS(error, "final levels");
+    }
+
+    NKikimrSchemeOp::TTableDescription MakeTieringPolicyTable() {
+        NKikimrSchemeOp::TTableDescription table;
+        table.SetName("Table");
+        for (const auto& [id, name, type] : {
+                std::tuple{1u, "key", "Uint64"},
+                std::tuple{2u, "created", "Timestamp"},
+                std::tuple{3u, "updated", "Timestamp"}}) {
+            auto* column = table.AddColumns();
+            column->SetId(id);
+            column->SetName(name);
+            column->SetType(type);
+        }
+        table.AddKeyColumnNames("key");
+        auto& config = *table.MutablePartitionConfig();
+        for (const auto& [id, name] : {std::pair{42u, "warm"}, std::pair{7u, "archive"}}) {
+            auto* tier = config.AddTiers();
+            tier->SetId(id);
+            tier->SetName(name);
+        }
+        auto& policy = *config.MutableTieringPolicy();
+        policy.SetColumnName("created");
+        for (const auto& [name, seconds] : {std::pair{"archive", 604800u}, std::pair{"warm", 86400u}}) {
+            auto* rule = policy.AddRules();
+            rule->SetTierName(name);
+            auto* range = rule->AddRanges();
+            range->MutableTo()->SetRelativeOffsetUs(TDuration::Seconds(seconds).MicroSeconds());
+            range->SetToInclusive(true);
+        }
+        return table;
+    }
+
+    struct TTieringPolicyTestEnv {
+        TTestBasicRuntime Runtime;
+        TTestEnv Env{Runtime};
+        TSubDomainInfo Domain;
+        TSchemeLimits Limits;
+        TString Error;
+        bool Enabled = true;
+
+        TTableInfo::TAlterDataPtr Prepare(NKikimrSchemeOp::TTableDescription table,
+                TTableInfo::TPtr source = nullptr) {
+            Error.clear();
+            Runtime.GetAppData().FeatureFlags.SetEnableDataTiering(Enabled);
+            const auto& config = table.GetPartitionConfig();
+            const bool tieringPolicySpecified = config.HasTieringPolicy();
+            const auto sourceConfig = source ? source->PartitionConfig()
+                : TPartitionConfigMerger::DefaultConfig(&Runtime.GetAppData(), std::nullopt);
+            NKikimrSchemeOp::TPartitionConfig compiled;
+            if (!TPartitionConfigMerger::ApplyChanges(compiled, sourceConfig, config,
+                    table.GetColumns(), &Runtime.GetAppData(), false, Error)) {
+                return nullptr;
+            }
+            const bool valid = source
+                ? TPartitionConfigMerger::VerifyAlterParams(sourceConfig, compiled, &Runtime.GetAppData(), false, Error)
+                : TPartitionConfigMerger::VerifyCreateParams(compiled, &Runtime.GetAppData(), false, Error);
+            if (!valid) {
+                return nullptr;
+            }
+            table.MutablePartitionConfig()->CopyFrom(compiled);
+            return PrepareCompiled(std::move(table), source, tieringPolicySpecified);
+        }
+
+        TTableInfo::TAlterDataPtr PrepareCompiled(NKikimrSchemeOp::TTableDescription table,
+                TTableInfo::TPtr source = nullptr, bool tieringPolicySpecified = false) {
+            Error.clear();
+            TTableInfo::TCreateAlterDataFeatureFlags flags{};
+            flags.EnableDataTiering = Enabled;
+            return TTableInfo::CreateAlterData(source, table, *Runtime.GetAppData().TypeRegistry,
+                Limits, Domain, flags, Error, {}, false, tieringPolicySpecified);
+        }
+    };
+
+    Y_UNIT_TEST(MaxTiersLimitsCreateAndAlter) {
+        TTieringPolicyTestEnv env;
+        const auto limit = env.Limits.MaxTiers;
+        UNIT_ASSERT_VALUES_EQUAL(limit, 36u);
+        auto table = MakeTieringPolicyTable();
+        for (ui32 index = table.GetPartitionConfig().TiersSize(); index < limit; ++index) {
+            auto* tier = table.MutablePartitionConfig()->AddTiers();
+            tier->SetName(TStringBuilder() << "tier" << index);
+            tier->SetId(100 + index);
+        }
+        auto prepared = env.Prepare(table);
+        UNIT_ASSERT_C(prepared, env.Error);
+        UNIT_ASSERT_VALUES_EQUAL(prepared->PartitionConfigFull().TiersSize(), limit);
+        TTableInfo::TPtr source(new TTableInfo(std::move(*prepared)));
+        const auto original = source->PartitionConfig().SerializeAsString();
+
+        auto tooMany = table;
+        auto* extra = tooMany.MutablePartitionConfig()->AddTiers();
+        extra->SetName("extra");
+        extra->SetId(999);
+        UNIT_ASSERT(!env.Prepare(tooMany));
+        UNIT_ASSERT_STRING_CONTAINS(env.Error, "Too many tiers");
+
+        NKikimrSchemeOp::TTableDescription alter;
+        alter.SetName("Table");
+        alter.MutablePartitionConfig()->AddTiers()->CopyFrom(*extra);
+        UNIT_ASSERT(!env.Prepare(alter, source));
+        UNIT_ASSERT_STRING_CONTAINS(env.Error, "Too many tiers");
+        UNIT_ASSERT_VALUES_EQUAL(source->PartitionConfig().SerializeAsString(), original);
+
+        alter.MutablePartitionConfig()->ClearTiers();
+        auto* existing = alter.MutablePartitionConfig()->AddTiers();
+        existing->SetId(7);
+        existing->SetCodec(NKikimrSchemeOp::ColumnCodecLZ4);
+        const auto changed = env.Prepare(alter, source);
+        UNIT_ASSERT_C(changed, env.Error);
+        UNIT_ASSERT_VALUES_EQUAL(changed->PartitionConfigFull().TiersSize(), limit);
+        const auto& archive = changed->PartitionConfigFull().GetTiers(1);
+        UNIT_ASSERT_VALUES_EQUAL(archive.GetId(), 7u);
+        UNIT_ASSERT_VALUES_EQUAL(archive.GetName(), "archive");
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(archive.GetCodec()),
+            static_cast<int>(NKikimrSchemeOp::ColumnCodecLZ4));
+
+        alter.MutablePartitionConfig()->ClearTiers();
+        auto* defaultTier = alter.MutablePartitionConfig()->AddTiers();
+        defaultTier->SetId(0);
+        defaultTier->SetCodec(NKikimrSchemeOp::ColumnCodecLZ4);
+        const auto defaultChanged = env.Prepare(alter, source);
+        UNIT_ASSERT_C(defaultChanged, env.Error);
+        UNIT_ASSERT_VALUES_EQUAL(defaultChanged->PartitionConfigFull().TiersSize(), limit);
+
+        env.Limits.MaxTiers = 0;
+        table.MutablePartitionConfig()->ClearTiers();
+        table.MutablePartitionConfig()->ClearTieringPolicy();
+        table.MutablePartitionConfig()->AddTiers()->CopyFrom(*defaultTier);
+        const auto onlyDefault = env.Prepare(table);
+        UNIT_ASSERT_C(onlyDefault, env.Error);
+        UNIT_ASSERT_VALUES_EQUAL(onlyDefault->PartitionConfigFull().TiersSize(), 0);
+        table.MutablePartitionConfig()->AddTiers()->SetName("new");
+        UNIT_ASSERT(!env.Prepare(table));
+        UNIT_ASSERT_STRING_CONTAINS(env.Error, "Too many tiers");
+    }
+
+    Y_UNIT_TEST(MaxTiersIsInheritedAndCannotBeOverwrittenByLimitUpdates) {
+        const NKikimrSubDomains::TSchemeLimits empty;
+        UNIT_ASSERT_VALUES_EQUAL(TSchemeLimits::FromProto(empty).MaxTiers, 36u);
+
+        TSchemeLimits limits;
+        limits.MaxTiers = 5;
+        limits.MaxTableColumns = 123;
+        const auto proto = limits.AsProto();
+        UNIT_ASSERT(proto.HasMaxTiers());
+        UNIT_ASSERT_VALUES_EQUAL(proto.GetMaxTiers(), 5u);
+        auto restored = TSchemeLimits::FromProto(proto);
+        UNIT_ASSERT_VALUES_EQUAL(restored.AsProto().DebugString(), proto.DebugString());
+
+        NKikimrSubDomains::TSchemeLimits update;
+        update.SetMaxTableColumns(321);
+        restored.MergeFromProto(update);
+        UNIT_ASSERT_VALUES_EQUAL(restored.MaxTiers, 5u);
+        UNIT_ASSERT_VALUES_EQUAL(restored.MaxTableColumns, 321u);
+
+        update.SetMaxTiers(7);
+        update.SetMaxTableColumns(456);
+        restored.MergeFromProto(update);
+        UNIT_ASSERT_VALUES_EQUAL(restored.MaxTiers, 5u);
+        UNIT_ASSERT_VALUES_EQUAL(restored.MaxTableColumns, 456u);
+    }
+
+    Y_UNIT_TEST(TieringRuleLimitFollowsMaxTiersOnCreateAndAlter) {
+        const auto makeTable = [](ui32 ruleCount) {
+            auto table = MakeTieringPolicyTable();
+            auto* policy = table.MutablePartitionConfig()->MutableTieringPolicy();
+            policy->ClearRules();
+            for (ui32 index = 0; index < ruleCount; ++index) {
+                auto* rule = policy->AddRules();
+                rule->SetTierName("warm");
+                auto* range = rule->AddRanges();
+                range->MutableFrom()->SetAbsoluteMicros(2 * index);
+                range->MutableTo()->SetAbsoluteMicros(2 * index + 1);
+            }
+            return table;
+        };
+
+        for (const ui32 maxTiers : {2u, 36u}) {
+            TTieringPolicyTestEnv env;
+            env.Limits.MaxTiers = maxTiers;
+            const ui32 ruleLimit = maxTiers + 1;
+            auto prepared = env.Prepare(makeTable(ruleLimit));
+            UNIT_ASSERT_C(prepared, env.Error);
+            UNIT_ASSERT_VALUES_EQUAL(prepared->PartitionConfigFull().GetTieringPolicy().RulesSize(), ruleLimit);
+            TTableInfo::TPtr source(new TTableInfo(std::move(*prepared)));
+            const auto original = source->PartitionConfig().SerializeAsString();
+
+            auto tooMany = makeTable(ruleLimit + 1);
+            const TString expectedError = TStringBuilder() << "Too many tiering rules: requested: "
+                << ruleLimit + 1 << ". Limit: " << ruleLimit;
+            UNIT_ASSERT(!env.Prepare(tooMany));
+            UNIT_ASSERT_VALUES_EQUAL(env.Error, expectedError);
+
+            NKikimrSchemeOp::TTableDescription alter;
+            alter.SetName("Table");
+            auto* policy = alter.MutablePartitionConfig()->MutableTieringPolicy();
+            policy->CopyFrom(tooMany.GetPartitionConfig().GetTieringPolicy());
+            // The size check must precede parsing and validating the ranges.
+            policy->MutableRules(0)->MutableRanges(0)->MutableFrom()->Clear();
+            UNIT_ASSERT(!env.Prepare(alter, source));
+            UNIT_ASSERT_VALUES_EQUAL(env.Error, expectedError);
+            UNIT_ASSERT_VALUES_EQUAL(source->PartitionConfig().SerializeAsString(), original);
+
+            alter.ClearPartitionConfig();
+            auto* column = alter.AddColumns();
+            column->SetName("extra");
+            column->SetType("Utf8");
+            const auto changed = env.Prepare(alter, source);
+            UNIT_ASSERT_C(changed, env.Error);
+            UNIT_ASSERT_VALUES_EQUAL(changed->PartitionConfigFull().GetTieringPolicy().DebugString(),
+                source->PartitionConfig().GetTieringPolicy().DebugString());
+        }
+    }
+
+    Y_UNIT_TEST(TtlRuleLimitIncludesDeleteAction) {
+        const auto makeTable = [](ui32 moveCount) {
+            auto table = MakeTieringPolicyTable();
+            table.MutablePartitionConfig()->ClearTieringPolicy();
+            auto* ttl = table.MutableTTLSettings()->MutableEnabled();
+            ttl->SetColumnName("created");
+            for (ui32 index = 0; index < moveCount; ++index) {
+                auto* move = ttl->AddTiers();
+                move->SetApplyAfterSeconds(3600 * (index + 1));
+                move->MutableMoveToTier()->SetTierName(index % 2 ? "archive" : "warm");
+            }
+            auto* deletion = ttl->AddTiers();
+            deletion->SetApplyAfterSeconds(3600 * (moveCount + 1));
+            deletion->MutableDelete();
+            return table;
+        };
+
+        TTieringPolicyTestEnv env;
+        env.Limits.MaxTiers = 2;
+        auto prepared = env.Prepare(makeTable(2));
+        UNIT_ASSERT_C(prepared, env.Error);
+        UNIT_ASSERT_VALUES_EQUAL(prepared->TableDescriptionFull->GetTTLSettings().GetEnabled().TiersSize(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(prepared->PartitionConfigFull().GetTieringPolicy().RulesSize(), 2);
+        TTableInfo::TPtr source(new TTableInfo(std::move(*prepared)));
+        const auto originalPolicy = source->PartitionConfig().SerializeAsString();
+        const auto originalTtl = source->TTLSettings().SerializeAsString();
+
+        // A repeated destination is valid, but the total action count is bounded.
+        const auto tooMany = makeTable(3);
+        UNIT_ASSERT(!env.Prepare(tooMany));
+        UNIT_ASSERT_VALUES_EQUAL(env.Error, "Too many TTL rules: requested: 4. Limit: 3");
+
+        NKikimrSchemeOp::TTableDescription alter;
+        alter.SetName("Table");
+        alter.MutableTTLSettings()->CopyFrom(tooMany.GetTTLSettings());
+        UNIT_ASSERT(!env.Prepare(alter, source));
+        UNIT_ASSERT_VALUES_EQUAL(env.Error, "Too many TTL rules: requested: 4. Limit: 3");
+        UNIT_ASSERT_VALUES_EQUAL(source->PartitionConfig().SerializeAsString(), originalPolicy);
+        UNIT_ASSERT_VALUES_EQUAL(source->TTLSettings().SerializeAsString(), originalTtl);
+
+        env.Limits.MaxTiers = 0;
+        auto onlyDeletion = makeTable(0);
+        onlyDeletion.MutablePartitionConfig()->ClearTiers();
+        const auto deletionOnly = env.Prepare(onlyDeletion);
+        UNIT_ASSERT_C(deletionOnly, env.Error);
+        UNIT_ASSERT_VALUES_EQUAL(deletionOnly->TableDescriptionFull->GetTTLSettings().GetEnabled().TiersSize(), 1);
+        UNIT_ASSERT(!deletionOnly->PartitionConfigFull().HasTieringPolicy());
+    }
+
+    Y_UNIT_TEST(TieringPolicyResolvesRelativeNames) {
+        TTieringPolicyTestEnv env;
+        const auto prepared = env.Prepare(MakeTieringPolicyTable());
+        UNIT_ASSERT_C(prepared, env.Error);
+        const auto& policy = prepared->PartitionConfigFull().GetTieringPolicy();
+        UNIT_ASSERT_VALUES_EQUAL(policy.GetColumnTag(), 2u);
+        UNIT_ASSERT(!policy.HasColumnName());
+        UNIT_ASSERT_VALUES_EQUAL(policy.RulesSize(), 2);
+        for (const auto& [index, tierId, seconds] : {
+                std::tuple{0u, 7u, 604800u}, std::tuple{1u, 42u, 86400u}}) {
+            const auto& rule = policy.GetRules(index);
+            UNIT_ASSERT_VALUES_EQUAL(rule.GetTierId(), tierId);
+            UNIT_ASSERT(!rule.HasTierName());
+            UNIT_ASSERT_VALUES_EQUAL(rule.RangesSize(), 1);
+            const auto& range = rule.GetRanges(0);
+            UNIT_ASSERT(!range.HasFrom());
+            UNIT_ASSERT_VALUES_EQUAL(range.GetTo().GetRelativeOffsetUs(), TDuration::Seconds(seconds).MicroSeconds());
+            UNIT_ASSERT(range.GetToInclusive());
+        }
+    }
+
+    Y_UNIT_TEST(TieringPolicyResolvesAbsoluteNamesAndPreservesBounds) {
+        TTieringPolicyTestEnv env;
+        auto table = MakeTieringPolicyTable();
+        auto& input = *table.MutablePartitionConfig()->MutableTieringPolicy();
+        input.SetColumnName("updated");
+        auto* older = input.MutableRules(0)->MutableRanges(0);
+        older->MutableFrom()->SetAbsoluteMicros(-1000000);
+        older->MutableTo()->SetAbsoluteMicros(0);
+        older->SetToInclusive(false);
+        auto* newer = input.MutableRules(1)->MutableRanges(0);
+        newer->MutableFrom()->SetAbsoluteMicros(0);
+        newer->MutableTo()->SetAbsoluteMicros(2000000);
+        newer->SetToInclusive(true);
+
+        const auto prepared = env.Prepare(table);
+        UNIT_ASSERT_C(prepared, env.Error);
+        const auto& actual = prepared->PartitionConfigFull().GetTieringPolicy();
+        auto expected = input;
+        expected.ClearColumnName();
+        expected.SetColumnTag(3);
+        expected.MutableRules(0)->ClearTierName();
+        expected.MutableRules(0)->SetTierId(7);
+        expected.MutableRules(1)->ClearTierName();
+        expected.MutableRules(1)->SetTierId(42);
+        UNIT_ASSERT_VALUES_EQUAL(actual.DebugString(), expected.DebugString());
+    }
+
+    Y_UNIT_TEST(TieringPolicyRejectsMalformedRangesAndReferences) {
+        TTieringPolicyTestEnv env;
+        TVector<std::pair<TString, NKikimrSchemeOp::TTableDescription>> cases;
+        auto addCase = [&](const TString& name, auto change) {
+            auto table = MakeTieringPolicyTable();
+            change(table);
+            cases.emplace_back(name, std::move(table));
+        };
+        addCase("missing bound value", [](auto& table) {
+            table.MutablePartitionConfig()->MutableTieringPolicy()->MutableRules(0)->MutableRanges(0)->MutableFrom();
+        });
+        addCase("unbounded range", [](auto& table) {
+            table.MutablePartitionConfig()->MutableTieringPolicy()->MutableRules(0)->MutableRanges(0)->ClearTo();
+        });
+        addCase("empty rule", [](auto& table) {
+            table.MutablePartitionConfig()->MutableTieringPolicy()->MutableRules(0)->ClearRanges();
+        });
+        addCase("empty policy", [](auto& table) {
+            table.MutablePartitionConfig()->MutableTieringPolicy()->ClearRules();
+        });
+        addCase("mixed relative and absolute ranges", [](auto& table) {
+            table.MutablePartitionConfig()->MutableTieringPolicy()->MutableRules(0)->MutableRanges(0)->MutableTo()->SetAbsoluteMicros(0);
+        });
+        addCase("relative offsets in the wrong order", [](auto& table) {
+            table.MutablePartitionConfig()->MutableTieringPolicy()->MutableRules(0)->MutableRanges(0)->MutableTo()->SetRelativeOffsetUs(1);
+        });
+        addCase("exclusive relative upper bound", [](auto& table) {
+            table.MutablePartitionConfig()->MutableTieringPolicy()->MutableRules(0)->MutableRanges(0)->SetToInclusive(false);
+        });
+        addCase("overlapping absolute ranges", [](auto& table) {
+            for (auto& rule : *table.MutablePartitionConfig()->MutableTieringPolicy()->MutableRules()) {
+                auto* range = rule.MutableRanges(0);
+                range->MutableFrom()->SetAbsoluteMicros(0);
+                range->MutableTo()->SetAbsoluteMicros(1000000);
+            }
+        });
+        addCase("unknown column name", [](auto& table) {
+            table.MutablePartitionConfig()->MutableTieringPolicy()->SetColumnName("missing");
+        });
+        addCase("unknown column id", [](auto& table) {
+            auto* policy = table.MutablePartitionConfig()->MutableTieringPolicy();
+            policy->ClearColumnName();
+            policy->SetColumnTag(999);
+        });
+        addCase("mismatched column name and id", [](auto& table) {
+            table.MutablePartitionConfig()->MutableTieringPolicy()->SetColumnTag(3);
+        });
+        addCase("unsupported column type", [](auto& table) {
+            table.MutableColumns(1)->SetType("String");
+        });
+        addCase("numeric column without a unit", [](auto& table) {
+            table.MutableColumns(1)->SetType("Uint64");
+        });
+        addCase("unit on a timestamp column", [](auto& table) {
+            table.MutablePartitionConfig()->MutableTieringPolicy()->SetUnit(NKikimrSchemeOp::TTTLSettings::UNIT_SECONDS);
+        });
+        addCase("unknown tier name", [](auto& table) {
+            table.MutablePartitionConfig()->MutableTieringPolicy()->MutableRules(0)->SetTierName("missing");
+        });
+        addCase("mismatched tier name and id", [](auto& table) {
+            table.MutablePartitionConfig()->MutableTieringPolicy()->MutableRules(0)->SetTierId(42);
+        });
+        addCase("default tier", [](auto& table) {
+            table.MutablePartitionConfig()->MutableTieringPolicy()->MutableRules(0)->SetTierName("default");
+        });
+        addCase("invalid tier id", [](auto& table) {
+            auto* rule = table.MutablePartitionConfig()->MutableTieringPolicy()->MutableRules(0);
+            rule->ClearTierName();
+            rule->SetTierId(Max<ui32>());
+        });
+        for (const auto& [name, table] : cases) {
+            UNIT_ASSERT_C(!env.Prepare(table), name);
+            UNIT_ASSERT_C(!env.Error.empty(), name);
+        }
+    }
+
+    Y_UNIT_TEST(TieringPolicyAcceptsNumericUnitsAndRejectsOrdinaryFamilyTargets) {
+        TTieringPolicyTestEnv env;
+        auto table = MakeTieringPolicyTable();
+        table.MutableColumns(1)->SetType("Uint64");
+        auto* policy = table.MutablePartitionConfig()->MutableTieringPolicy();
+        policy->SetUnit(NKikimrSchemeOp::TTTLSettings::UNIT_MICROSECONDS);
+        const auto prepared = env.Prepare(table);
+        UNIT_ASSERT_C(prepared, env.Error);
+        UNIT_ASSERT_VALUES_EQUAL(prepared->PartitionConfigFull().GetTieringPolicy().GetUnit(),
+            NKikimrSchemeOp::TTTLSettings::UNIT_MICROSECONDS);
+
+        table.MutablePartitionConfig()->CopyFrom(prepared->PartitionConfigFull());
+        auto* family = table.MutablePartitionConfig()->AddColumnFamilies();
+        family->SetId(99);
+        family->SetName("ordinary");
+        AppendCompactionTierGeneration(*table.MutablePartitionConfig(), 99);
+        table.MutablePartitionConfig()->MutableTieringPolicy()->MutableRules(0)->SetTierId(99);
+        UNIT_ASSERT(!env.PrepareCompiled(table));
+        UNIT_ASSERT(!env.Error.empty());
+    }
+
+    Y_UNIT_TEST(TieringPolicyRequiresBoundGenerations) {
+        TTieringPolicyTestEnv env;
+        auto table = MakeTieringPolicyTable();
+        const auto prepared = env.Prepare(table);
+        UNIT_ASSERT_C(prepared, env.Error);
+        table.MutablePartitionConfig()->CopyFrom(prepared->PartitionConfigFull());
+        auto* policy = table.MutablePartitionConfig()->MutableCompactionPolicy();
+        policy->MutableGeneration()->RemoveLast();
+        UNIT_ASSERT(!env.PrepareCompiled(table));
+        UNIT_ASSERT(!env.Error.empty());
+    }
+
+    Y_UNIT_TEST(TieringPolicyPreservesOmittedAndRejectedPolicies) {
+        TTieringPolicyTestEnv env;
+        auto prepared = env.Prepare(MakeTieringPolicyTable());
+        UNIT_ASSERT_C(prepared, env.Error);
+        TTableInfo::TPtr source(new TTableInfo(std::move(*prepared)));
+        const TString savedConfig = source->PartitionConfig().SerializeAsString();
+
+        NKikimrSchemeOp::TTableDescription alter;
+        alter.SetName("Table");
+        auto* column = alter.AddColumns();
+        column->SetName("extra");
+        column->SetType("Uint64");
+        // Disabling new cooling must still allow unrelated schema changes.
+        env.Enabled = false;
+        const auto unchanged = env.Prepare(alter, source);
+        UNIT_ASSERT_C(unchanged, env.Error);
+        UNIT_ASSERT_VALUES_EQUAL(unchanged->PartitionConfigFull().GetTieringPolicy().DebugString(),
+            source->PartitionConfig().GetTieringPolicy().DebugString());
+
+        env.Enabled = true;
+        auto* invalid = alter.MutablePartitionConfig()->MutableTieringPolicy();
+        invalid->CopyFrom(source->PartitionConfig().GetTieringPolicy());
+        invalid->SetColumnTag(999);
+        UNIT_ASSERT(!env.Prepare(alter, source));
+        UNIT_ASSERT(!env.Error.empty());
+        UNIT_ASSERT_VALUES_EQUAL(source->PartitionConfig().SerializeAsString(), savedConfig);
+    }
+
+    Y_UNIT_TEST(TieringPolicyRequiresFeatureFlag) {
+        TTieringPolicyTestEnv env;
+        auto table = MakeTieringPolicyTable();
+        const auto prepared = env.Prepare(table);
+        UNIT_ASSERT_C(prepared, env.Error);
+        table.MutablePartitionConfig()->CopyFrom(prepared->PartitionConfigFull());
+        env.Enabled = false;
+        UNIT_ASSERT(!env.PrepareCompiled(table));
+        UNIT_ASSERT_STRING_CONTAINS(env.Error, "not enabled");
+    }
+
+    Y_UNIT_TEST(TieringPolicyRejectsConflictingExplicitPolicyAndTtl) {
+        TTieringPolicyTestEnv env;
+        auto prepared = env.Prepare(MakeTieringPolicyTable());
+        UNIT_ASSERT_C(prepared, env.Error);
+        TTableInfo::TPtr source(new TTableInfo(std::move(*prepared)));
+        const auto originalPolicy = source->PartitionConfig().GetTieringPolicy();
+
+        NKikimrSchemeOp::TTableDescription alter;
+        alter.SetName("Table");
+        alter.MutablePartitionConfig()->MutableTieringPolicy()->CopyFrom(originalPolicy);
+        auto* ttl = alter.MutableTTLSettings()->MutableEnabled();
+        ttl->SetColumnName("created");
+        for (const auto& [name, seconds] : {std::pair{"warm", 60u}, std::pair{"archive", 86400u}}) {
+            auto* tier = ttl->AddTiers();
+            tier->MutableMoveToTier()->SetTierName(name);
+            tier->SetApplyAfterSeconds(seconds);
+        }
+        // Explicitly resending the old numeric policy still conflicts with the new TTL policy.
+        UNIT_ASSERT(!env.Prepare(alter, source));
+        UNIT_ASSERT_STRING_CONTAINS(env.Error, "different tiering policies");
+        UNIT_ASSERT_VALUES_EQUAL(source->PartitionConfig().GetTieringPolicy().DebugString(), originalPolicy.DebugString());
+
+        alter.MutablePartitionConfig()->ClearTieringPolicy();
+        const auto replacement = env.Prepare(alter, source);
+        UNIT_ASSERT_C(replacement, env.Error);
+        const auto& policy = replacement->PartitionConfigFull().GetTieringPolicy();
+        UNIT_ASSERT_VALUES_EQUAL(policy.GetRules(0).GetTierId(), 7u);
+        UNIT_ASSERT_VALUES_EQUAL(policy.GetRules(0).GetRanges(0).GetTo().GetRelativeOffsetUs(), TDuration::Days(1).MicroSeconds());
+        UNIT_ASSERT_VALUES_EQUAL(policy.GetRules(1).GetTierId(), 42u);
+        UNIT_ASSERT_VALUES_EQUAL(policy.GetRules(1).GetRanges(0).GetTo().GetRelativeOffsetUs(), TDuration::Seconds(60).MicroSeconds());
+    }
+
+    Y_UNIT_TEST(ReplacingPolicyPreservesTierDefinitionsAndCompaction) {
+        TTieringPolicyTestEnv env;
+        auto prepared = env.Prepare(MakeTieringPolicyTable());
+        UNIT_ASSERT_C(prepared, env.Error);
+        TTableInfo::TPtr source(new TTableInfo(std::move(*prepared)));
+        const auto saved = source->PartitionConfig().SerializeAsString();
+
+        NKikimrSchemeOp::TTableDescription alter;
+        alter.SetName("Table");
+        auto& changes = *alter.MutablePartitionConfig();
+        auto* policy = changes.MutableTieringPolicy();
+        policy->CopyFrom(source->PartitionConfig().GetTieringPolicy());
+        policy->MutableRules()->DeleteSubrange(0, 1);
+        const auto replacement = env.Prepare(alter, source);
+        UNIT_ASSERT_C(replacement, env.Error);
+        const auto& result = replacement->PartitionConfigFull();
+        UNIT_ASSERT_VALUES_EQUAL(result.TiersSize(), source->PartitionConfig().TiersSize());
+        for (size_t i = 0; i < result.TiersSize(); ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(result.GetTiers(i).DebugString(),
+                source->PartitionConfig().GetTiers(i).DebugString());
+        }
+        UNIT_ASSERT_VALUES_EQUAL(result.GetTieringPolicy().DebugString(), policy->DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(result.GetCompactionPolicy().DebugString(),
+            source->PartitionConfig().GetCompactionPolicy().DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(source->PartitionConfig().SerializeAsString(), saved);
+    }
+
+    Y_UNIT_TEST(DropTieringColumnUsesTheFinalPolicyAndPreservesTtlDeletion) {
+        for (bool hasDelete : {false, true}) {
+            TTieringPolicyTestEnv env;
+            auto table = MakeTieringPolicyTable();
+            table.MutablePartitionConfig()->ClearTieringPolicy();
+            auto* ttl = table.MutableTTLSettings()->MutableEnabled();
+            ttl->SetColumnName("created");
+            auto* move = ttl->AddTiers();
+            move->SetApplyAfterSeconds(3600);
+            move->MutableMoveToTier()->SetTierName("warm");
+            if (hasDelete) {
+                auto* deletion = ttl->AddTiers();
+                deletion->SetApplyAfterSeconds(7200);
+                deletion->MutableDelete();
+            }
+            auto prepared = env.Prepare(table);
+            UNIT_ASSERT_C(prepared, env.Error);
+            TTableInfo::TPtr source(new TTableInfo(std::move(*prepared)));
+
+            NKikimrSchemeOp::TTableDescription alter;
+            alter.SetName("Table");
+            alter.AddDropColumns()->SetName("created");
+            auto* replacement = alter.MutablePartitionConfig()->MutableTieringPolicy();
+            replacement->CopyFrom(source->PartitionConfig().GetTieringPolicy());
+            replacement->ClearColumnTag();
+            replacement->SetColumnName("updated");
+            const auto altered = env.Prepare(alter, source);
+            if (hasDelete) {
+                // Moving the cooling policy still leaves DELETE bound to the old column.
+                UNIT_ASSERT(!altered);
+                UNIT_ASSERT(!env.Error.empty());
+                UNIT_ASSERT(!source->Columns.at(2).IsDropped());
+            } else {
+                UNIT_ASSERT_C(altered, env.Error);
+                const auto& policy = altered->PartitionConfigFull().GetTieringPolicy();
+                UNIT_ASSERT_VALUES_EQUAL(policy.GetColumnTag(), 3u);
+                UNIT_ASSERT_VALUES_EQUAL(policy.RulesSize(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(policy.GetRules(0).GetTierId(), 42u);
+                UNIT_ASSERT(altered->Columns.at(2).IsDropped());
+                UNIT_ASSERT(altered->TableDescriptionFull->GetTTLSettings().HasDisabled());
+            }
+        }
+    }
+
+    Y_UNIT_TEST(DisablingIndependentTtlPreservesTieringPolicy) {
+        TTieringPolicyTestEnv env;
+        auto table = MakeTieringPolicyTable();
+        auto* ttl = table.MutableTTLSettings()->MutableEnabled();
+        ttl->SetColumnName("created");
+        auto* deletion = ttl->AddTiers();
+        deletion->SetApplyAfterSeconds(3600);
+        deletion->MutableDelete();
+        auto prepared = env.Prepare(table);
+        UNIT_ASSERT_C(prepared, env.Error);
+        TTableInfo::TPtr source(new TTableInfo(std::move(*prepared)));
+        const auto policy = source->PartitionConfig().GetTieringPolicy();
+        UNIT_ASSERT(source->IsTTLEnabled());
+
+        NKikimrSchemeOp::TTableDescription alter;
+        alter.SetName("Table");
+        alter.MutableTTLSettings()->MutableDisabled();
+        env.Enabled = false;
+        const auto changed = env.Prepare(alter, source);
+        UNIT_ASSERT_C(changed, env.Error);
+        UNIT_ASSERT(changed->TableDescriptionFull->GetTTLSettings().HasDisabled());
+        UNIT_ASSERT_VALUES_EQUAL(changed->PartitionConfigFull().GetTieringPolicy().DebugString(), policy.DebugString());
+        source->PrepareAlter(changed);
+        source->FinishAlter();
+        UNIT_ASSERT(!source->IsTTLEnabled());
+        UNIT_ASSERT_VALUES_EQUAL(source->PartitionConfig().GetTieringPolicy().DebugString(), policy.DebugString());
     }
 
     Y_UNIT_TEST(CreateAndAlterRejectInvalidCompactionGenerationIds) {

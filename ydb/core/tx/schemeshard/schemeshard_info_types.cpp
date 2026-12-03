@@ -26,8 +26,6 @@
 
 #include <yql/essentials/minikql/mkql_type_ops.h>
 
-#include <contrib/libs/zstd/include/zstd.h>
-
 #include <util/generic/algorithm.h>
 
 namespace {
@@ -533,12 +531,23 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
     const TCreateAlterDataFeatureFlags& featureFlags,
     TString& errStr,
     const THashSet<TString>& localSequences,
-    bool allowReplicationMode)
+    bool allowReplicationMode, bool tieringPolicySpecified)
 {
     TAlterDataPtr alterData = new TTableInfo::TAlterTableInfo();
     alterData->TableDescriptionFull = NKikimrSchemeOp::TTableDescription();
+    const TMap<ui32, TColumn> emptyColumns;
+    const auto& sourceColumns = source ? source->Columns : emptyColumns;
 
     alterData->PartitionConfigFull().CopyFrom(op.GetPartitionConfig());
+
+    const bool changesTieringPolicy = op.GetPartitionConfig().HasTieringPolicy()
+        && (!source || !source->PartitionConfig().HasTieringPolicy()
+            || !google::protobuf::util::MessageDifferencer::Equals(
+                op.GetPartitionConfig().GetTieringPolicy(), source->PartitionConfig().GetTieringPolicy()));
+    if ((tieringPolicySpecified || changesTieringPolicy) && !featureFlags.EnableDataTiering) {
+        errStr = "Data tiering is not enabled";
+        return nullptr;
+    }
 
     TColumnFamiliesMerger columnFamilyMerger(alterData->PartitionConfigFull());
 
@@ -948,7 +957,9 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                 errStr = Sprintf("Duplicate drop column: %s", colName.data());
                 return nullptr;
             }
-            if (source->TTLSettings().HasEnabled() && source->TTLSettings().GetEnabled().GetColumnName() == colName) {
+            // Explicit TTL settings are validated against the resulting columns below.
+            if (!op.HasTTLSettings() && source->IsTTLEnabled()
+                && source->TTLSettings().GetEnabled().GetColumnName() == colName) {
                 errStr = Sprintf("Can't drop TTL column: '%s', disable TTL first ", colName.data());
                 return nullptr;
             }
@@ -977,6 +988,14 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
         }
     }
 
+    const ui64 tierCount = alterData->PartitionConfigFull().TiersSize();
+    if (tierCount > limits.MaxTiers) {
+        errStr = TStringBuilder() << "Too many tiers"
+            << ": requested: " << tierCount
+            << ". Limit: " << limits.MaxTiers;
+        return nullptr;
+    }
+
     if ((colName2Id.size() - op.DropColumnsSize()) > limits.MaxTableColumns) {
         errStr = TStringBuilder()
             << "Too many columns"
@@ -988,20 +1007,63 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
     }
 
     if (op.HasTTLSettings()) {
-        for (const auto& indexDescription : op.GetTableIndexes()) {
-            if (!DoesIndexSupportTTL(indexDescription.GetType())) {
-                errStr = TStringBuilder() << "Table with " << indexDescription.GetType() << " index doesn't support TTL";
-                return nullptr;
+        if (static_cast<ui64>(op.GetTTLSettings().GetEnabled().TiersSize()) > limits.GetMaxTieringRules()) {
+            errStr = TStringBuilder() << "Too many TTL rules"
+                << ": requested: " << op.GetTTLSettings().GetEnabled().TiersSize()
+                << ". Limit: " << limits.GetMaxTieringRules();
+            return nullptr;
+        }
+        if (IsDeleteTtlEnabled(op.GetTTLSettings())) {
+            for (const auto& indexDescription : op.GetTableIndexes()) {
+                if (!DoesIndexSupportTTL(indexDescription.GetType())) {
+                    errStr = TStringBuilder() << "Table with " << indexDescription.GetType() << " index doesn't support TTL";
+                    return nullptr;
+                }
             }
         }
 
         const auto& ttl = op.GetTTLSettings();
 
-        if (!ValidateTtlSettings(ttl, source ? source->Columns : TMap<ui32, TColumn>(), alterData->Columns, colName2Id, subDomain, featureFlags.DisablePgCompatibility, errStr)) {
+        if (!ValidateTtlSettings(ttl, sourceColumns, alterData->Columns,
+                colName2Id, subDomain, featureFlags.DisablePgCompatibility, featureFlags.EnableDataTiering, errStr)) {
             return nullptr;
         }
 
+        if (source && source->PartitionConfig().HasTieringPolicy()) {
+            const bool hadMoveActions = AnyOf(source->TTLSettings().GetEnabled().GetTiers(),
+                [](const auto& tier) { return tier.HasMoveToTier(); });
+            const bool hasMoveActions = AnyOf(ttl.GetEnabled().GetTiers(),
+                [](const auto& tier) { return tier.HasMoveToTier(); });
+            if (hadMoveActions && !hasMoveActions && !tieringPolicySpecified && !changesTieringPolicy) {
+                errStr = "Cannot reset an active tiering policy";
+                return nullptr;
+            }
+        }
         alterData->TableDescriptionFull->MutableTTLSettings()->CopyFrom(ttl);
+    }
+
+    if (!PrepareTieringPolicy(alterData->PartitionConfigFull(), op.HasTTLSettings() ? &op.GetTTLSettings() : nullptr,
+            tieringPolicySpecified || changesTieringPolicy, limits, sourceColumns,
+            alterData->Columns, colName2Id, errStr)) {
+        return nullptr;
+    }
+
+    if (source && !op.HasTTLSettings() && (tieringPolicySpecified || changesTieringPolicy)
+        && AnyOf(source->TTLSettings().GetEnabled().GetTiers(), [](const auto& tier) { return tier.HasMoveToTier(); })) {
+        // A direct policy replacement supersedes inherited cooling actions.
+        // Preserve DELETE settings independently from the new tiering column.
+        auto* ttl = alterData->TableDescriptionFull->MutableTTLSettings();
+        ttl->CopyFrom(source->TTLSettings());
+        auto* settings = ttl->MutableEnabled();
+        settings->ClearTiers();
+        for (const auto& tier : source->TTLSettings().GetEnabled().GetTiers()) {
+            if (!tier.HasMoveToTier()) {
+                settings->AddTiers()->CopyFrom(tier);
+            }
+        }
+        if (!settings->TiersSize()) {
+            ttl->MutableDisabled();
+        }
     }
 
     // Multi-column statistics.
@@ -1368,6 +1430,37 @@ inline THashMap<ui32, size_t> DeduplicateRepeatedById(
     return posById;
 }
 
+void AddMissingTierGenerations(NKikimrSchemeOp::TPartitionConfig& config, size_t firstTier) {
+    if (firstTier == config.TiersSize()) {
+        return;
+    }
+
+    // DataShard uses the standard user policy for tables without a saved policy.
+    if (!config.HasCompactionPolicy()) {
+        NLocalDb::CreateDefaultUserTablePolicy()->Serialize(*config.MutableCompactionPolicy());
+    }
+    auto& policy = *config.MutableCompactionPolicy();
+    THashSet<ui32> boundTiers;
+    for (const auto& generation : policy.GetGeneration()) {
+        boundTiers.insert(generation.GetTierId());
+    }
+    for (size_t index = firstTier; index < config.TiersSize(); ++index) {
+        const ui32 tierId = config.GetTiers(index).GetId();
+        if (!boundTiers.insert(tierId).second) {
+            continue;
+        }
+        const ui32 generationId = policy.GenerationSize();
+        auto* generation = policy.AddGeneration();
+        if (generationId) {
+            generation->CopyFrom(policy.GetGeneration(generationId - 1));
+        } else {
+            NLocalDb::CreateDefaultUserTablePolicy()->Generations.back().Serialize(*generation);
+        }
+        generation->SetGenerationId(generationId);
+        generation->SetTierId(tierId);
+    }
+}
+
 }
 
 NKikimrSchemeOp::TPartitionConfig TPartitionConfigMerger::DefaultConfig(const TAppData* appData, const std::optional<TString>& defaultPoolKind) {
@@ -1406,7 +1499,19 @@ bool TPartitionConfigMerger::ApplyChanges(
 
     result.CopyFrom(src); // inherit all data from src
 
+    if (changes.HasTieringPolicy()) {
+        if (!appData || !appData->FeatureFlags.GetEnableDataTiering()) {
+            errDescr = "Data tiering is not enabled";
+            return false;
+        }
+        result.MutableTieringPolicy()->CopyFrom(changes.GetTieringPolicy());
+    }
+
     if (!ApplyChangesInColumnFamilies(result, src, changes, columns, isServerlessDomain, errDescr)) {
+        return false;
+    }
+
+    if (!ApplyChangesInTiers(result, changes, appData, isServerlessDomain, errDescr)) {
         return false;
     }
 
@@ -1452,6 +1557,11 @@ bool TPartitionConfigMerger::ApplyChanges(
         result.MutableCompactionPolicy()->Clear();
         policyPtr->Serialize(*result.MutableCompactionPolicy());
     }
+
+    // A replacement policy must account for existing named tiers. A newly added tier
+    // without an explicit generation inherits the last generation's tuning.
+    const bool replacesPolicy = changes.HasCompactionPolicy() || changes.HasNamedCompactionPolicy();
+    AddMissingTierGenerations(result, replacesPolicy ? src.TiersSize() : 0);
 
     if (changes.FollowerGroupsSize()) {
         // use FollowerGroups
@@ -1672,8 +1782,24 @@ bool TPartitionConfigMerger::ApplyChangesInColumnFamilies(
     TString &errDescr)
 {
     result.MutableColumnFamilies()->CopyFrom(src.GetColumnFamilies());
-    TColumnFamiliesMerger merger(result);
+    ui32 lastReservedId = 0;
+    if (src.TiersSize() || changes.TiersSize()) {
+        // Allocate implicit family IDs after all IDs reserved by this table and request.
+        for (const auto& tier : src.GetTiers()) {
+            lastReservedId = Max(lastReservedId, tier.GetId());
+        }
+        for (const auto& tier : changes.GetTiers()) {
+            lastReservedId = Max(lastReservedId, tier.GetId());
+        }
+        for (const auto& family : changes.GetColumnFamilies()) {
+            lastReservedId = Max(lastReservedId, family.GetId());
+        }
+    }
+    TColumnFamiliesMerger merger(result, lastReservedId);
 
+    const bool updatesDefaultTier = AnyOf(changes.GetTiers(), [](const auto& tier) {
+        return tier.GetName() == "default" || (!tier.HasName() && tier.HasId() && tier.GetId() == 0);
+    });
     THashSet<ui32> changedCFamilies;
 
     for (const auto& changesFamily : changes.GetColumnFamilies()) {
@@ -1695,6 +1821,10 @@ bool TPartitionConfigMerger::ApplyChangesInColumnFamilies(
         auto& dstFamily = *cFamilyPtr;
         const auto& familyId = dstFamily.GetId();
         const auto& familyName = dstFamily.GetName();
+
+        if (!ValidateDefaultTierIndexPlacement(changesFamily, errDescr)) {
+            return false;
+        }
 
         if (!changedCFamilies.insert(familyId).second) {
             errDescr = TStringBuilder()
@@ -1739,16 +1869,10 @@ bool TPartitionConfigMerger::ApplyChangesInColumnFamilies(
             dstFamily.SetColumnCodecLevel(changesFamily.GetColumnCodecLevel());
         }
 
-        if (dstFamily.HasColumnCodecLevel()) {
-            if (dstFamily.GetColumnCodec() != NKikimrSchemeOp::ColumnCodecZSTD) {
-                errDescr = "COMPRESSION_LEVEL is supported only for ZSTD compression";
-                return false;
-            }
-            const auto maxLevel = ZSTD_maxCLevel();
-            if (dstFamily.GetColumnCodecLevel() < 0 || dstFamily.GetColumnCodecLevel() > maxLevel) {
-                errDescr = TStringBuilder() << "COMPRESSION_LEVEL for ZSTD must be in range [0, " << maxLevel << "]";
-                return false;
-            }
+        // If the default tier is also updated, validate family 0 after merging both sets of settings.
+        if (dstFamily.HasColumnCodecLevel() && (familyId != 0 || !updatesDefaultTier) &&
+            !ValidateColumnCodecLevel(dstFamily.GetColumnCodec(), dstFamily.GetColumnCodecLevel(), errDescr)) {
+            return false;
         }
 
         if (changesFamily.HasColumnCache()) {
@@ -1962,6 +2086,9 @@ bool TPartitionConfigMerger::VerifyCreateParams(
     THashSet<ui32> familyIds{0}; // The default family may be implicit.
 
     for (const auto& family : config.GetColumnFamilies()) {
+        if (!ValidateDefaultTierIndexPlacement(family, errDescr)) {
+            return false;
+        }
         ui32 fId = family.GetId();
         familyIds.insert(fId);
         if (fId == 0) {
@@ -1975,6 +2102,42 @@ bool TPartitionConfigMerger::VerifyCreateParams(
         errDescr = TStringBuilder()
                 << "Column families require StorageConfig specification";
         return false;
+    }
+
+    if (config.TiersSize()) {
+        for (const auto& tier : config.GetTiers()) {
+            if (!familyIds.insert(tier.GetId()).second) {
+                errDescr = TStringBuilder() << "Tier '" << tier.GetName()
+                    << "' shares id " << tier.GetId() << " with another tier or column family";
+                return false;
+            }
+            if (tier.HasStorageConfig() && !hasStorageConfig) {
+                errDescr = TStringBuilder() << "A storage pool for tier '" << tier.GetName()
+                    << "' requires StorageConfig on the default column family";
+                return false;
+            }
+        }
+        const auto& policy = config.GetCompactionPolicy();
+        THashSet<ui32> boundTiers{0}; // The default tier always has a final level.
+        for (const auto& generation : policy.GetGeneration()) {
+            const ui32 tierId = generation.GetTierId();
+            if (!familyIds.contains(tierId)) {
+                errDescr = TStringBuilder() << "Compaction generation " << generation.GetGenerationId()
+                    << " refers to unknown tier " << tierId;
+                return false;
+            }
+            boundTiers.insert(tierId);
+        }
+        for (const auto& tier : config.GetTiers()) {
+            if (!boundTiers.contains(tier.GetId())) {
+                errDescr = TStringBuilder() << "Tier '" << tier.GetName() << "' has no compaction generation";
+                return false;
+            }
+        }
+        if (policy.GenerationSize() + boundTiers.size() > Max<ui8>()) {
+            errDescr = "Compaction generations and tier final levels must fit into levels 1..255";
+            return false;
+        }
     }
 
     for (const auto& family : config.GetColumnFamilies()) {
@@ -2147,10 +2310,20 @@ bool TPartitionConfigMerger::VerifyAlterParams(
         if (!VerifyCompactionPolicy(dstConfig.GetCompactionPolicy(), errDescr)) {
             return false;
         }
-        NLocalDb::TCompactionPolicy oldPolicy(srcConfig.GetCompactionPolicy());
+        const auto oldPolicy = !srcConfig.HasCompactionPolicy() && dstConfig.TiersSize()
+            ? NLocalDb::CreateDefaultUserTablePolicy()
+            : MakeIntrusive<NLocalDb::TCompactionPolicy>(srcConfig.GetCompactionPolicy());
         NLocalDb::TCompactionPolicy newPolicy(dstConfig.GetCompactionPolicy());
-        if (!NLocalDb::ValidateCompactionPolicyChange(oldPolicy, newPolicy, errDescr)) {
+        if (!NLocalDb::ValidateCompactionPolicyChange(*oldPolicy, newPolicy, errDescr)) {
             return false;
+        }
+        if (dstConfig.TiersSize()) {
+            for (size_t i = 0; i < oldPolicy->Generations.size(); ++i) {
+                if (oldPolicy->Generations[i].TierId.value_or(0) != newPolicy.Generations[i].TierId.value_or(0)) {
+                    errDescr = TStringBuilder() << "Cannot change TierId of existing compaction generation " << i;
+                    return false;
+                }
+            }
         }
     }
 
@@ -3549,9 +3722,10 @@ bool TImportInfo::IsExcludedFromImport(const TString& path) const {
     return false;
 }
 
-TColumnFamiliesMerger::TColumnFamiliesMerger(NKikimrSchemeOp::TPartitionConfig &container)
+TColumnFamiliesMerger::TColumnFamiliesMerger(NKikimrSchemeOp::TPartitionConfig &container, ui32 lastReservedId)
     : Container(container)
     , DeduplicationById(TPartitionConfigMerger::DeduplicateColumnFamiliesById(Container))
+    , NextAutogenId(lastReservedId)
 {
     IdByName["default"] = 0;
 

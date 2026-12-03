@@ -52,6 +52,13 @@ public:
         using ECodec = NPage::ECodec;
         using ECacheMode = NPage::ECacheMode;
 
+        explicit TFamily(bool isNamedTier = false)
+            : IsNamedTier(isNamedTier)
+            , KeyIndexInDescriptor(isNamedTier)
+            , GroupIndexesInDescriptor(isNamedTier)
+        {
+        }
+
         ui32 Room = DefaultRoom;
         ECache Cache = ECache::None;    /* How to cache data pages      */
         ECodec Codec = ECodec::Plain;   /* How to encode data pages     */
@@ -60,9 +67,11 @@ public:
         ui32 Large = Max<ui32>();       /* When keep values in single blobs */
         ECacheMode CacheMode = ECacheMode::Regular;
 
-        /* Index placement in parts of the family as a tier with a separate descriptor page collection (see TPartLayout) */
-        bool KeyIndexInDescriptor = true;       /* Main group index is in the descriptor page collection */
-        bool GroupIndexesInDescriptor = true;   /* Other groups indexes are in the descriptor page collection */
+        bool IsNamedTier;
+
+        /* Index placement when the family is used as a tier (see TPartLayout) */
+        bool KeyIndexInDescriptor;      /* Main group index is in the descriptor page collection */
+        bool GroupIndexesInDescriptor;  /* Other groups indexes are in the descriptor page collection */
     };
 
     using TColumn = NTable::TColumn;
@@ -252,7 +261,7 @@ public:
             const std::optional<NKikimrProto::TTypeInfo>& typeInfoProto, bool notNull, bool isSensitive, TCell null = { }, bool setNotNullInProgress = false);
     TAlter& DropColumn(ui32 table, ui32 id);
     TAlter& AddColumnToFamily(ui32 table, ui32 column, ui32 family);
-    TAlter& AddFamily(ui32 table, ui32 family, ui32 room);
+    TAlter& AddFamily(ui32 table, ui32 family, ui32 room, bool isNamedTier = false);
     TAlter& AddColumnToKey(ui32 table, ui32 column);
     TAlter& SetFamilyCompression(ui32 table, ui32 family, ECodec codec, ui32 codecLevel = 1);
     TAlter& SetFamilyCacheMode(ui32 table, ui32 family, ECacheMode cacheMode);

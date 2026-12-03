@@ -1978,6 +1978,8 @@ void TCreateTableFormatter::Format(const NKikimrSchemeOp::TColumnDataLifeCycle& 
                 Stream << ", ";
             }
             switch (tier.GetActionCase()) {
+                case NKikimrSchemeOp::TTTLSettings::TTier::ActionCase::kMoveToTier:
+                    ythrow TFormatFail(Ydb::StatusIds::UNSUPPORTED, "MoveToTier is supported only for row tables");
                 case NKikimrSchemeOp::TTTLSettings::TTier::ActionCase::kDelete:
                     Format(tier.GetApplyAfterSeconds());
                     break;

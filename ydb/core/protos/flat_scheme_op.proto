@@ -164,8 +164,23 @@ message TFamilyDescription {
     optional TStorageConfig StorageConfig = 9;
     optional int32 ColumnCodecLevel = 10;
     optional EColumnCacheMode ColumnCacheMode = 11;
-    optional bool KeyIndexInDescriptor = 12 [default = true]; // Main group index of tier parts
-    optional bool GroupIndexesInDescriptor = 13 [default = true]; // Other group indexes of tier parts
+    // All column families of the default tier keep indexes with the leader's data.
+    // SchemeShard sets these fields explicitly when projecting a named tier into a family.
+    optional bool KeyIndexInDescriptor = 12 [default = false];
+    optional bool GroupIndexesInDescriptor = 13 [default = false];
+    optional bool IsNamedTier = 14; // Internal, set by SchemeShard for projected tiers.
+}
+
+message TTierDescription {
+    optional uint32 Id = 1; // Shares the table's column family ID space.
+    optional string Name = 2;
+    optional EColumnCodec Codec = 3;
+    optional int32 CodecLevel = 4;
+    optional EColumnCacheMode CacheMode = 5;
+    optional TStorageSettings StorageConfig = 6;
+    // These defaults apply to named tiers. Both flags are fixed to false for "default".
+    optional bool KeyIndexInDescriptor = 7 [default = true];
+    optional bool GroupIndexesInDescriptor = 8 [default = true];
 }
 
 message TFastSplitSettings {
@@ -233,11 +248,13 @@ message TPartitionConfig {
     // For fulltext indexes - to determine if the table is an impl table of an index
     optional ESpecialTableType SpecialTableType = 30;
 
+    // Named tier definitions. A schema change adds or updates entries by name or id.
+    // A new tier requires a name.
+    // Settings for the default tier are stored in column family 0.
+    repeated TTierDescription Tiers = 31;
     // SchemeShard resolves column and family IDs before sending the policy to DataShard.
     // ALTER replaces the policy when present and preserves it when omitted.
     optional TTieringPolicySettings TieringPolicy = 32;
-    reserved 33;
-    reserved "ResetTieringPolicy";
 }
 
 message TByKeyFilterPrefix {
@@ -278,11 +295,16 @@ message TTTLSettings {
         optional string ObjectKeyPrefix = 2;
     }
 
+    message TMoveToTierSettings {
+        optional string TierName = 1;
+    }
+
     message TTier {
         optional uint32 ApplyAfterSeconds = 1;
         oneof Action {
             google.protobuf.Empty Delete = 2;
             TEvictionToExternalStorageSettings EvictToExternalStorage = 3;
+            TMoveToTierSettings MoveToTier = 4;
         }
     }
 
@@ -321,12 +343,14 @@ message TTierRangeSettings {
 message TTierRuleSettings {
     optional uint32 TierId = 1;
     repeated TTierRangeSettings Ranges = 2;
+    optional string TierName = 3; // Request-only, resolved by SchemeShard.
 }
 
 message TTieringPolicySettings {
     optional uint32 ColumnTag = 1;
     optional TTTLSettings.EUnit Unit = 2;
     repeated TTierRuleSettings Rules = 3;
+    optional string ColumnName = 4; // Request-only, resolved by SchemeShard.
 }
 
 // One async replication changefeed instance. A recreated feed keeps its name, not its version.

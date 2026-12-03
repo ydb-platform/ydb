@@ -11368,7 +11368,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Tiering) {
                 .AddColumn(TableId, "key", KeyColumnId, NScheme::TUint64::TypeId, false, false)
                 .AddColumn(TableId, "created_at", TimeColumnId, NScheme::NTypeIds::Timestamp, false, false)
                 .AddColumnToKey(TableId, KeyColumnId)
-                .AddFamily(TableId, ColdTierId, NTable::TScheme::DefaultRoom)
+                .AddFamily(TableId, ColdTierId, NTable::TScheme::DefaultRoom, /*isNamedTier=*/true)
                 .SetFamilyCompression(TableId, ColdTierId, NTable::NPage::ECodec::LZ4)
                 .SetFamilyIndexPlacement(TableId, ColdTierId, false, false)
                 .SetTieringPolicy(TableId, MakeTieringPolicy());
@@ -11388,6 +11388,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Tiering) {
             UNIT_ASSERT(table);
             const auto* tier = table->Families.FindPtr(ColdTierId);
             UNIT_ASSERT(tier);
+            UNIT_ASSERT(tier->IsNamedTier);
             UNIT_ASSERT(tier->Room == NTable::TScheme::DefaultRoom);
             UNIT_ASSERT(tier->Codec == NTable::NPage::ECodec::LZ4);
             UNIT_ASSERT(!tier->KeyIndexInDescriptor);

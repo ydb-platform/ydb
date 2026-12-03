@@ -88,7 +88,7 @@ struct TSchemeShard::TTxRunConditionalErase: public TSchemeShard::TRwTxBase {
             return;
         }
         if (!tableInfo->IsTTLEnabled()) {
-            YDB_LOG_ERROR_CTX(ctx, "TTL is not enabled for table",
+            YDB_LOG_DEBUG_CTX(ctx, "TTL deletion is not enabled for table",
                 {"pathId", tablePathId},
                 {"schemeshard", Self->TabletID()},
             );

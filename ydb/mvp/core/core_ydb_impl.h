@@ -677,7 +677,8 @@ struct THandlerActorYdb {
             switch (columnProto.default_value_case()) {
                 case Ydb::Table::ColumnMeta::DEFAULT_VALUE_NOT_SET:
                 case Ydb::Table::ColumnMeta::kEmptyDefault:
-                case Ydb::Table::ColumnMeta::kFromExpression:
+                case Ydb::Table::ColumnMeta::kDefaultFromExpression:
+                case Ydb::Table::ColumnMeta::kGeneratedFromExpression:
                     break;
                 case Ydb::Table::ColumnMeta::kFromLiteral:
                     column["defaultValue"] = TypedValueToJsonValue(columnProto.from_literal());

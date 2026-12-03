@@ -866,7 +866,7 @@ public:
                 Y_ABORT_UNLESS(context.SS->CdcStreams.contains(childPathId));
                 const auto& stream = context.SS->CdcStreams.at(childPathId);
                 hasSchemaCdcStream |= stream->SchemaChanges;
-                hasKeyRangeCdcStream |= stream->HeartbeatMode == NKikimrSchemeOp::ECdcStreamHeartbeatModeKeyRange;
+                hasKeyRangeCdcStream |= stream->PartitioningMode == NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange;
 
                 if (!childPath->AsyncReplication.IsDefined()) {
                     continue;

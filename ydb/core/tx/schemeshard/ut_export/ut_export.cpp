@@ -36,6 +36,7 @@
 #include <ydb/library/aws_init/aws.h>
 #include <ydb/public/lib/value/value.h>
 
+#include <yql/essentials/ast/yql_ast_escaping.h>
 #include <yql/essentials/public/issue/protos/issue_severity.pb.h>
 
 #include <library/cpp/json/json_reader.h>
@@ -51,6 +52,7 @@
 #include <util/folder/tempdir.h>
 #include <util/generic/algorithm.h>
 #include <util/stream/file.h>
+#include <util/stream/str.h>
 #include <util/string/cast.h>
 #include <util/string/printf.h>
 #include <util/system/env.h>
@@ -412,6 +414,38 @@ namespace {
                 return it->second;
             }
             return {};
+        }
+
+        NKikimrExport::TCreateExportRequest PrepareSchemaMappingCollisionExport() {
+            Env();
+            Runtime().GetAppData().FeatureFlags.SetEnableEncryptedExport(true);
+            ui64 txId = 100;
+            TestMkDir(Runtime(), ++txId, "/MyRoot", "Tab");
+            Env().TestWaitNotification(Runtime(), txId);
+            TestMkDir(Runtime(), ++txId, "/MyRoot/Tab", "MyRoot");
+            Env().TestWaitNotification(Runtime(), txId);
+            for (const TString& parent : {TString("/MyRoot"), TString("/MyRoot/Tab/MyRoot")}) {
+                TestCreateTable(Runtime(), ++txId, parent, R"(
+                    Name: "Table"
+                    Columns { Name: "key" Type: "Utf8" }
+                    KeyColumnNames: ["key"]
+                )");
+                Env().TestWaitNotification(Runtime(), txId);
+            }
+
+            NKikimrExport::TCreateExportRequest request;
+            auto& settings = *request.MutableExportToS3Settings();
+            settings.set_endpoint(TStringBuilder() << "localhost:" << S3Port());
+            settings.set_scheme(Ydb::Export::ExportToS3Settings::HTTP);
+            settings.set_source_path("/MyRoot/Tab");
+            settings.set_destination_prefix("backup");
+            auto* item = settings.add_items();
+            item->set_source_path("/MyRoot/Table");
+            item->set_destination_prefix("a");
+            item = settings.add_items();
+            item->set_source_path("/MyRoot/Tab/MyRoot/Table");
+            item->set_destination_prefix("b");
+            return request;
         }
 
         ui64 StartCompletionMarkerExport(bool autoDropping = true) {
@@ -2830,12 +2864,13 @@ partitioning_settings {
         for (const auto* name : {"virtual_value", "stored_value"}) {
             const auto column = FindIf(scheme.columns(), [name](const auto& c) { return c.name() == name; });
             UNIT_ASSERT(column != scheme.columns().end());
-            UNIT_ASSERT_C(column->has_from_expression(), column->DebugString());
+            UNIT_ASSERT_C(column->has_generated_from_expression(), column->DebugString());
             const bool stored = column->name() == "stored_value";
-            const auto& expression = column->from_expression();
-            UNIT_ASSERT_VALUES_EQUAL(expression.expr_text(), stored ? "a + 1" : "a + key");
-            UNIT_ASSERT_VALUES_EQUAL(expression.stored(), stored);
-            UNIT_ASSERT(!expression.writable());
+            const auto& expression = column->generated_from_expression();
+            UNIT_ASSERT_VALUES_EQUAL(expression.expression(), stored ? "a + 1" : "a + key");
+            UNIT_ASSERT_VALUES_EQUAL(expression.mode(), stored
+                ? Ydb::Table::GeneratedExpression::MODE_STORED
+                : Ydb::Table::GeneratedExpression::MODE_VIRTUAL);
         }
 
         TestImport(Runtime(), ++txId, "/MyRoot", Sprintf(R"(
@@ -2890,6 +2925,10 @@ partitioning_settings {
         features.SetEnableGeneratedStored(!Writable);
         features.SetEnableDefaultFromExpression(Writable);
 
+        const char* expression = Writable
+            ? R"(default_from_expression { expression: "key + 1u" })"
+            : R"(generated_from_expression { expression: "missing_column + 1u" mode: MODE_STORED })";
+
         auto& data = S3Mock().GetData();
         data["/invalid/metadata.json"] = R"({"version": 0})";
         data["/invalid/scheme.pb"] = Sprintf(R"(
@@ -2900,14 +2939,10 @@ partitioning_settings {
             columns {
               name: "value"
               type { optional_type { item { type_id: UINT32 } } }
-              from_expression {
-                expr_text: "%s"
-                stored: true
-                writable: %s
-              }
+              %s
             }
             primary_key: "key"
-        )", Writable ? "key + 1u" : "missing_column + 1u", Writable ? "true" : "false");
+        )", expression);
 
         const ui64 txId = 100;
         TestImport(Runtime(), txId, "/MyRoot", Sprintf(R"(
@@ -2975,10 +3010,8 @@ partitioning_settings {
         UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(GetS3FileContent("/default_expression/scheme.pb"), &scheme));
         const auto column = FindIf(scheme.columns(), [](const auto& c) { return c.name() == "ts"; });
         UNIT_ASSERT(column != scheme.columns().end());
-        UNIT_ASSERT_C(column->has_from_expression(), column->DebugString());
-        UNIT_ASSERT_VALUES_EQUAL(column->from_expression().expr_text(), "CurrentUtcTimestamp()");
-        UNIT_ASSERT(column->from_expression().stored());
-        UNIT_ASSERT(column->from_expression().writable());
+        UNIT_ASSERT_C(column->has_default_from_expression(), column->DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(column->default_from_expression().expression(), "CurrentUtcTimestamp()");
 
         TestImport(Runtime(), ++txId, "/MyRoot", Sprintf(R"pb(
             ImportFromS3Settings {
@@ -5908,6 +5941,79 @@ state: STATE_ENABLED
         UNIT_ASSERT_STRINGS_EQUAL(GetS3FileContent("/my_export/metadata.json"), "{\"kind\":\"SimpleExportV0\",\"checksum\":\"sha256\"}");
     }
 
+    Y_UNIT_TEST_TWIN(SchemaMappingCollisionRejected, ExplicitDestinations) {
+        auto request = PrepareSchemaMappingCollisionExport();
+        if (!ExplicitDestinations) {
+            for (auto& item : *request.MutableExportToS3Settings()->mutable_items()) {
+                item.clear_destination_prefix();
+            }
+        }
+        AsyncExport(Runtime(), 1000, "/MyRoot", request.DebugString());
+        TAutoPtr<IEventHandle> handle;
+        const auto* response = Runtime().template GrabEdgeEvent<TEvExport::TEvCreateExportResponse>(handle);
+        const auto& entry = response->Record.GetResponse().GetEntry();
+        UNIT_ASSERT_VALUES_EQUAL(entry.GetStatus(), Ydb::StatusIds::BAD_REQUEST);
+        const TString issues = entry.ShortDebugString();
+        UNIT_ASSERT_STRING_CONTAINS(issues, "/MyRoot/Table");
+        UNIT_ASSERT_STRING_CONTAINS(issues, "/MyRoot/Tab/MyRoot/Table");
+        UNIT_ASSERT_STRING_CONTAINS(issues, "both map to backup path");
+        TestGetExport(Runtime(), 1000, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
+        UNIT_ASSERT(S3Mock().GetData().empty());
+    }
+
+    Y_UNIT_TEST(SchemaMappingCollisionWithoutCommonDestination) {
+        auto request = PrepareSchemaMappingCollisionExport();
+        request.MutableExportToS3Settings()->clear_destination_prefix();
+        TestExport(Runtime(), 1000, "/MyRoot", request.DebugString());
+        Env().TestWaitNotification(Runtime(), 1000);
+        TestGetExport(Runtime(), 1000, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT(HasS3File("/a/scheme.pb"));
+        UNIT_ASSERT(HasS3File("/b/scheme.pb"));
+    }
+
+    Y_UNIT_TEST_TWIN(SchemaMappingInvalidPersistedExportCancelled, RootObject) {
+        auto request = PrepareSchemaMappingCollisionExport();
+        Runtime().UpdateCurrentTime(TInstant::Now());
+        auto& settings = *request.MutableExportToS3Settings();
+        if (RootObject) {
+            settings.mutable_items()->RemoveLast();
+        }
+        // Persist a valid export, then replace its settings to model an operation
+        // accepted by an older binary before source-path validation was added.
+        settings.set_source_path("/MyRoot");
+        TBlockEvents<TEvSchemeShard::TEvNotifyTxCompletionResult> completion(Runtime());
+        const ui64 exportId = 1000;
+        TestExport(Runtime(), exportId, "/MyRoot", request.DebugString());
+        Runtime().WaitFor("export directory creation", [&] { return !completion.empty(); });
+
+        settings.set_source_path(RootObject ? "/MyRoot/Table" : "/MyRoot/Tab");
+        TStringStream escapedSettings;
+        NYql::EscapeArbitraryAtom(settings.SerializeAsString(), '"', &escapedSettings);
+        LocalMiniKQL(Runtime(), TTestTxConfig::SchemeShard, Sprintf(R"(
+            (
+                (let key '('('Id (Uint64 '%lu))))
+                (let update '('('Settings (String '%s))))
+                (return (AsList (UpdateRow 'Exports key update)))
+            )
+        )", exportId, escapedSettings.Str().c_str()));
+
+        completion.Stop();
+        RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());
+        Env().TestWaitNotification(Runtime(), exportId);
+        const auto checkCancelled = [&] {
+            const auto response = TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+            const auto& entry = response.GetResponse().GetEntry();
+            UNIT_ASSERT_VALUES_EQUAL(entry.GetProgress(), Ydb::Export::ExportProgress::PROGRESS_CANCELLED);
+            UNIT_ASSERT_STRING_CONTAINS(entry.ShortDebugString(),
+                RootObject ? "equals the export source_path" : "both map to backup path");
+            UNIT_ASSERT(entry.HasEndTime());
+            UNIT_ASSERT(S3Mock().GetData().empty());
+        };
+        checkCancelled();
+        RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());
+        checkCancelled();
+    }
+
     Y_UNIT_TEST(SchemaMappingSourcePathBoundary) {
         const TString sourceRoot = "/MyRoot/Tab";
         const TString objectPath = "MyRoot/Table";
@@ -6622,8 +6728,6 @@ state: STATE_ENABLED
         Env();
         ui64 txId = 100;
 
-        Runtime().GetAppData().FeatureFlags.SetEnableSysViewPermissionsExport(true);
-
         TestLs(Runtime(), "/MyRoot/.sys/partition_stats", false, NLs::PathExist);
 
         NACLib::TDiffACL diffACL;
@@ -6671,6 +6775,36 @@ state: STATE_ENABLED
             }
             %s
         )", InterruptInheritance ? "interrupt_inheritance: true" : "")));
+    }
+
+    Y_UNIT_TEST(SystemViewExportIcb) {
+        Env();
+        ui64 txId = 100;
+
+        auto& controls = Runtime().GetAppData().Icb->BackupControls.S3Controls;
+        UNIT_ASSERT_VALUES_EQUAL(controls.EnableSysViewPermissionsExport.AtomicLoad()->Get(), 1);
+        TControlBoard::SetValue(0, controls.EnableSysViewPermissionsImport);
+
+        const auto request = NDescUT::TExportRequest(S3Port(), {
+            R"(
+                items {
+                    source_path: "/MyRoot/.sys/partition_stats"
+                    destination_prefix: "/partition_stats"
+                }
+            )",
+        });
+
+        TControlBoard::SetValue(0, controls.EnableSysViewPermissionsExport);
+        TestExport(Runtime(), ++txId, "/MyRoot", request.GetRequest(), "", "", Ydb::StatusIds::BAD_REQUEST);
+
+        TControlBoard::SetValue(1, controls.EnableSysViewPermissionsExport);
+        TestExport(Runtime(), ++txId, "/MyRoot", request.GetRequest());
+        Env().TestWaitNotification(Runtime(), txId);
+        TestGetExport(Runtime(), txId, "/MyRoot");
+        UNIT_ASSERT(HasS3File("/partition_stats/system_view.pb"));
+
+        TControlBoard::SetValue(0, controls.EnableSysViewPermissionsExport);
+        TestExport(Runtime(), ++txId, "/MyRoot", request.GetRequest(), "", "", Ydb::StatusIds::BAD_REQUEST);
     }
 
     Y_UNIT_TEST(ExportTableWithUniqueIndex) {

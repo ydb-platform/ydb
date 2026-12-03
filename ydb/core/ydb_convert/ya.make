@@ -16,6 +16,7 @@ SRCS(
 )
 
 PEERDIR(
+    contrib/libs/zstd
     ydb/core/base
     ydb/core/engine
     ydb/core/external_sources

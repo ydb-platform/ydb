@@ -5,6 +5,7 @@
 
 #include <util/generic/hash_set.h>
 #include <util/generic/maybe.h>
+#include <util/generic/vector.h>
 
 namespace NKikimr::NReplication::NController {
 
@@ -36,6 +37,9 @@ public:
     bool IsDataEnded() const;
     void SetDataEnded(bool value);
 
+    const TVector<TWorkerId>& GetChildren() const;
+    void SetChildren(const TVector<TWorkerId>& children);
+
     void SetHeartbeat(const TRowVersion& value);
     void ClearHeartbeat();
     bool HasHeartbeat() const;
@@ -44,6 +48,7 @@ public:
 private:
     TMaybe<ui32> Session;
     bool DataEnded = false;
+    TVector<TWorkerId> Children;
     TMaybe<TRowVersion> Heartbeat;
 };
 

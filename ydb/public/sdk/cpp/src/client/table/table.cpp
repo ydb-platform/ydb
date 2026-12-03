@@ -36,6 +36,7 @@
 
 #include <map>
 #include <utility>
+#include <variant>
 
 namespace NYdb::inline Dev {
 namespace NTable {
@@ -368,6 +369,7 @@ void TExplicitPartitions::SerializeTo(Ydb::Table::ExplicitPartitions& proto) con
 
 class TTableDescription::TImpl {
     using EUnit = TValueSinceUnixEpochModeSettings::EUnit;
+    using TColumnExpression = std::variant<Ydb::Table::DefaultExpression, Ydb::Table::GeneratedExpression>;
 
     template <typename TProto>
     TImpl(const TProto& proto)
@@ -423,8 +425,11 @@ class TTableDescription::TImpl {
                     sequenceDescription = std::move(currentSequenceDescription);
                     break;
                 }
-                case Ydb::Table::ColumnMeta::kFromExpression:
-                    ExpressionDefaults_.emplace(std::string(col.name()), col.from_expression());
+                case Ydb::Table::ColumnMeta::kDefaultFromExpression:
+                    ExpressionDefaults_.emplace(std::string(col.name()), col.default_from_expression());
+                    break;
+                case Ydb::Table::ColumnMeta::kGeneratedFromExpression:
+                    ExpressionDefaults_.emplace(std::string(col.name()), col.generated_from_expression());
                     break;
                 default: break;
             }
@@ -682,7 +687,7 @@ public:
         return Columns_;
     }
 
-    const Ydb::Table::DefaultFromExpression* GetExpressionDefault(const std::string& columnName) const {
+    const TColumnExpression* GetExpressionDefault(const std::string& columnName) const {
         const auto it = ExpressionDefaults_.find(columnName);
         return it == ExpressionDefaults_.end() ? nullptr : &it->second;
     }
@@ -793,7 +798,7 @@ private:
     TStorageSettings StorageSettings_;
     std::vector<std::string> PrimaryKey_;
     std::vector<TTableColumn> Columns_;
-    std::unordered_map<std::string, Ydb::Table::DefaultFromExpression> ExpressionDefaults_;
+    std::unordered_map<std::string, TColumnExpression> ExpressionDefaults_;
     std::vector<TIndexDescription> Indexes_;
     std::vector<TMultiColumnStatisticsDescription> MultiColumnStatistics_;
     std::vector<TChangefeedDescription> Changefeeds_;
@@ -1142,7 +1147,14 @@ void TTableDescription::SerializeTo(Ydb::Table::CreateTableRequest& request) con
                 setVal->set_next_used(sequence.SetVal->NextUsed);
             }
         } else if (const auto* expression = Impl_->GetExpressionDefault(column.Name)) {
-            protoColumn.mutable_from_expression()->CopyFrom(*expression);
+            std::visit(TOverloaded{
+                [&protoColumn](const Ydb::Table::DefaultExpression& value) {
+                    protoColumn.mutable_default_from_expression()->CopyFrom(value);
+                },
+                [&protoColumn](const Ydb::Table::GeneratedExpression& value) {
+                    protoColumn.mutable_generated_from_expression()->CopyFrom(value);
+                },
+            }, *expression);
         }
     }
 
@@ -3857,6 +3869,12 @@ TChangefeedDescription& TChangefeedDescription::WithAwsRegion(const std::string&
     return *this;
 }
 
+TChangefeedDescription& TChangefeedDescription::WithCompression(TChangefeedCompression compression) {
+    Compression_ = std::move(compression);
+    CompressionCodecValid_ = true;
+    return *this;
+}
+
 const std::string& TChangefeedDescription::GetName() const {
     return Name_;
 }
@@ -3903,6 +3921,10 @@ const std::unordered_map<std::string, std::string>& TChangefeedDescription::GetA
 
 const std::string& TChangefeedDescription::GetAwsRegion() const {
     return AwsRegion_;
+}
+
+const TChangefeedCompression& TChangefeedDescription::GetCompression() const {
+    return Compression_;
 }
 
 const std::optional<TChangefeedDescription::TInitialScanProgress>& TChangefeedDescription::GetInitialScanProgress() const {
@@ -3969,6 +3991,24 @@ TChangefeedDescription TChangefeedDescription::FromProto(const TProto& proto) {
     if (!proto.aws_region().empty()) {
         ret.WithAwsRegion(proto.aws_region());
     }
+    if (proto.has_compression()) {
+        const auto& compression = proto.compression();
+        switch (compression.codec_case()) {
+        case Ydb::Table::ChangefeedCompression::kNone:
+            ret.WithCompression(TChangefeedCompressionNone{});
+            break;
+        case Ydb::Table::ChangefeedCompression::kZstd:
+            ret.WithCompression(TChangefeedCompressionZstd{
+                compression.zstd().has_level()
+                    ? std::make_optional(compression.zstd().level())
+                    : std::nullopt
+            });
+            break;
+        case Ydb::Table::ChangefeedCompression::CODEC_NOT_SET:
+            ret.CompressionCodecValid_ = false;
+            break;
+        }
+    }
 
     if constexpr (std::is_same_v<TProto, Ydb::Table::ChangefeedDescription>) {
         switch (proto.state()) {
@@ -4009,6 +4049,21 @@ void TChangefeedDescription::SerializeCommonFields(TProto& proto) const {
     proto.set_aws_region(TStringType{AwsRegion_});
     proto.set_user_sids(UserSIDs_);
     proto.set_trace_ids(TraceIds_);
+
+    proto.clear_compression();
+    if (!CompressionCodecValid_) {
+        proto.mutable_compression();
+    } else {
+        std::visit(TOverloaded{
+            [](const TChangefeedCompressionNone&) {},
+            [&](const TChangefeedCompressionZstd& zstdSettings) {
+                auto& zstd = *proto.mutable_compression()->mutable_zstd();
+                if (zstdSettings.Level) {
+                    zstd.set_level(*zstdSettings.Level);
+                }
+            }
+        }, Compression_);
+    }
 
     switch (Mode_) {
     case EChangefeedMode::KeysOnly:
@@ -4094,6 +4149,13 @@ void TChangefeedDescription::Out(IOutputStream& o) const {
       << ", virtual_timestamps: " << (VirtualTimestamps_ ? "on": "off") << ""
       << ", schema_changes: " << (SchemaChanges_ ? "on": "off") << "";
 
+    if (const auto* zstd = std::get_if<TChangefeedCompressionZstd>(&Compression_)) {
+        o << ", compression: zstd";
+        if (zstd->Level) {
+            o << ", compression_level: " << *zstd->Level;
+        }
+    }
+
     if (ResolvedTimestamps_) {
         o << ", resolved_timestamps: " << *ResolvedTimestamps_;
     }
@@ -4120,7 +4182,9 @@ bool operator==(const TChangefeedDescription& lhs, const TChangefeedDescription&
         && lhs.GetVirtualTimestamps() == rhs.GetVirtualTimestamps()
         && lhs.GetSchemaChanges() == rhs.GetSchemaChanges()
         && lhs.GetResolvedTimestamps() == rhs.GetResolvedTimestamps()
-        && lhs.GetAwsRegion() == rhs.GetAwsRegion();
+        && lhs.GetAwsRegion() == rhs.GetAwsRegion()
+        && lhs.GetCompression() == rhs.GetCompression()
+        && lhs.CompressionCodecValid_ == rhs.CompressionCodecValid_;
 }
 
 bool operator!=(const TChangefeedDescription& lhs, const TChangefeedDescription& rhs) {

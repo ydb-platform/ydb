@@ -35,12 +35,20 @@
 
 #include <library/cpp/protobuf/json/util.h>
 
+#include <contrib/libs/zstd/include/zstd.h>
+
 #include <util/generic/hash_set.h>
 #include <util/generic/hash.h>
 
 #include <optional>
 
 namespace NKikimr {
+
+namespace {
+
+constexpr i32 MinZstdCompressionLevel = 1;
+
+} // anonymous namespace
 
 static NProtoBuf::Timestamp MillisecToProtoTimeStamp(ui64 ms) {
     NProtoBuf::Timestamp timestamp;
@@ -683,14 +691,14 @@ static bool CheckAlterExpressionDefaults(const Ydb::Table::AlterTableRequest& re
     Ydb::StatusIds::StatusCode& status, TString& error)
 {
     for (const auto& column : request.add_columns()) {
-        if (column.has_from_expression()) {
+        if (column.has_default_from_expression() || column.has_generated_from_expression()) {
             status = Ydb::StatusIds::UNSUPPORTED;
             error = "ADD COLUMN with an expression default is not supported by AlterTable";
             return false;
         }
     }
     for (const auto& column : request.alter_columns()) {
-        if (column.has_from_expression()) {
+        if (column.has_default_from_expression() || column.has_generated_from_expression()) {
             status = Ydb::StatusIds::UNSUPPORTED;
             error = "SET DEFAULT with an expression is not supported by AlterTable";
             return false;
@@ -1164,10 +1172,15 @@ Ydb::Type* AddColumn<NKikimrSchemeOp::TColumnDescription>(Ydb::Table::ColumnMeta
         }
         case NKikimrSchemeOp::TColumnDescription::kDefaultFromExpression: {
             const auto& expression = column.GetDefaultFromExpression();
-            auto* generated = newColumn->mutable_from_expression();
-            generated->set_expr_text(expression.GetExprText());
-            generated->set_stored(expression.GetStored());
-            generated->set_writable(expression.GetWritable());
+            if (expression.GetWritable()) {
+                newColumn->mutable_default_from_expression()->set_expression(expression.GetExprText());
+            } else {
+                auto* generated = newColumn->mutable_generated_from_expression();
+                generated->set_expression(expression.GetExprText());
+                generated->set_mode(expression.GetStored()
+                    ? Ydb::Table::GeneratedExpression::MODE_STORED
+                    : Ydb::Table::GeneratedExpression::MODE_VIRTUAL);
+            }
             break;
         }
         default: break;
@@ -1639,13 +1652,36 @@ bool FillColumnDescription(NKikimrSchemeOp::TTableDescription& out,
                 cd->SetEmptyDefault(google::protobuf::NullValue());
                 break;
             }
-            case Ydb::Table::ColumnMeta::kFromExpression: {
-                const auto& expression = column.from_expression();
-                auto* generated = cd->MutableDefaultFromExpression();
-                generated->SetExprText(expression.expr_text());
-                generated->SetStored(expression.stored());
-                generated->SetWritable(expression.writable());
-                generated->SetNeedsValidation(true);
+            case Ydb::Table::ColumnMeta::kDefaultFromExpression: {
+                auto* expression = cd->MutableDefaultFromExpression();
+                expression->SetExprText(column.default_from_expression().expression());
+                expression->SetStored(true);
+                expression->SetWritable(true);
+                expression->SetNeedsValidation(true);
+                break;
+            }
+            case Ydb::Table::ColumnMeta::kGeneratedFromExpression: {
+                const auto& generated = column.generated_from_expression();
+                using TGenerated = Ydb::Table::GeneratedExpression;
+                bool stored = false;
+                switch (generated.mode()) {
+                    case TGenerated::MODE_STORED:
+                        stored = true;
+                        break;
+                    case TGenerated::MODE_UNSPECIFIED:
+                    case TGenerated::MODE_VIRTUAL:
+                        break;
+                    default:
+                        status = Ydb::StatusIds::BAD_REQUEST;
+                        error = TStringBuilder() << "Invalid generated expression mode for column: " << column.name();
+                        return false;
+                }
+
+                auto* expression = cd->MutableDefaultFromExpression();
+                expression->SetExprText(generated.expression());
+                expression->SetStored(stored);
+                expression->SetWritable(false);
+                expression->SetNeedsValidation(true);
                 break;
             }
             default: break;
@@ -1740,7 +1776,7 @@ template <typename TColumnTable>
 bool FillColumnDescriptionImpl(TColumnTable& out, const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& in,
     Ydb::StatusIds::StatusCode& status, TString& error) {
     for (const auto& column : in) {
-        if (column.has_from_expression()) {
+        if (column.has_default_from_expression() || column.has_generated_from_expression()) {
             status = Ydb::StatusIds::UNSUPPORTED;
             error = "Expression defaults are not supported in column tables";
             return false;
@@ -2979,6 +3015,20 @@ void FillChangefeedDescription(Ydb::Table::ChangefeedDescription& out,
     out.set_trace_ids(in.GetTraceIds());
     out.set_aws_region(in.GetAwsRegion());
 
+    switch (in.GetCompression()) {
+    case NKikimrSchemeOp::ECdcStreamCompressionZstd: {
+        auto& zstd = *out.mutable_compression()->mutable_zstd();
+        if (in.HasCompressionLevel()) {
+            zstd.set_level(in.GetCompressionLevel());
+        }
+        break;
+    }
+    case NKikimrSchemeOp::ECdcStreamCompressionNone:
+        break;
+    default:
+        break;
+    }
+
     if (const auto value = in.GetResolvedTimestampsIntervalMs()) {
         out.mutable_resolved_timestamps_interval()->set_seconds(TDuration::MilliSeconds(value).Seconds());
     }
@@ -3046,6 +3096,34 @@ bool FillChangefeedDescriptionCommon(NKikimrSchemeOp::TCdcStreamDescription& out
     out.SetAwsRegion(in.aws_region());
     out.SetUserSIDs(in.user_sids());
     out.SetTraceIds(in.trace_ids());
+
+    if (in.has_compression()) {
+        const auto& compression = in.compression();
+        switch (compression.codec_case()) {
+        case Ydb::Table::ChangefeedCompression::kNone:
+            out.SetCompression(NKikimrSchemeOp::ECdcStreamCompressionNone);
+            break;
+        case Ydb::Table::ChangefeedCompression::kZstd: {
+            out.SetCompression(NKikimrSchemeOp::ECdcStreamCompressionZstd);
+            const auto& zstd = compression.zstd();
+            if (zstd.has_level()) {
+                if (zstd.level() < MinZstdCompressionLevel || zstd.level() > ZSTD_maxCLevel()) {
+                    status = Ydb::StatusIds::BAD_REQUEST;
+                    error = TStringBuilder()
+                        << "Changefeed ZSTD compression level must be in range ["
+                        << MinZstdCompressionLevel << ", " << ZSTD_maxCLevel() << "]";
+                    return false;
+                }
+                out.SetCompressionLevel(zstd.level());
+            }
+            break;
+        }
+        case Ydb::Table::ChangefeedCompression::CODEC_NOT_SET:
+            status = Ydb::StatusIds::BAD_REQUEST;
+            error = "Invalid changefeed compression codec";
+            return false;
+        }
+    }
 
     if (in.has_resolved_timestamps_interval()) {
         if (in.resolved_timestamps_interval().seconds() < 1) {

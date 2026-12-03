@@ -1859,7 +1859,7 @@ TRestoreResult TRestoreClient::RestoreTable(
     }
 
     if (settings.RestoreData_ && std::ranges::any_of(scheme.columns(), [](const auto& column) {
-            return column.has_from_expression();
+            return column.has_default_from_expression() || column.has_generated_from_expression();
         })) {
         return Result<TRestoreResult>(dbPath, EStatus::UNSUPPORTED,
             "Restoring data for tables with column expressions requires server-side import");

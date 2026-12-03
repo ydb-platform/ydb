@@ -25,10 +25,8 @@ namespace NKikimr::NStorage {
         }
     }
 
-    void TInvokeRequestHandlerActor::SwitchBridgeClusterState(const TQuery::TSwitchBridgeClusterState& cmd) {
+    bool TInvokeRequestHandlerActor::ValidateBridgeSwitch(const TQuery::TSwitchBridgeClusterState& cmd) {
         NeedBridgeMode();
-
-        RunCommonChecks(/*requireScepter=*/ false);
 
         // Compare-and-set. It goes before the checks of the new state: a command built from another generation
         // may fail them (for example, the pile count has changed), and it must still be reported as a mismatch.
@@ -124,8 +122,22 @@ namespace NKikimr::NStorage {
                 throw TExError() << "New cluster state generation# " << newClusterState.GetGeneration()
                     << " expected# " << current.GetGeneration() + 1;
             }
+            return numDifferent && onlyDisconnects;
         }
+        return false;
+    }
 
+    void TInvokeRequestHandlerActor::SwitchBridgeClusterState(const TQuery::TSwitchBridgeClusterState& cmd) {
+        RunCommonChecks(/*requireScepter=*/ false);
+        if (BridgeFailover && !cmd.HasExpectedGeneration()) {
+            auto target = cmd.GetNewClusterState();
+            UpdateClusterStateGuid(&target);
+            if (NBridge::IsSameClusterState(target, Self->StorageConfig->GetClusterState())) {
+                return StartCommitConfirmation(Self->StorageConfig.get());
+            }
+        }
+        BridgeFailover = ValidateBridgeSwitch(cmd);
+        const auto& newClusterState = cmd.GetNewClusterState();
         NKikimrBlobStorage::TStorageConfig config = *Self->StorageConfig;
         auto *clusterState = config.MutableClusterState();
         auto *details = config.MutableClusterStateDetails();

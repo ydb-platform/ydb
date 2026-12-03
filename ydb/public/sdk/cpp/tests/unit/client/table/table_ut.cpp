@@ -278,6 +278,71 @@ TEST(TableTest, ColumnFamilyCompressionLevelRoundTrip) {
     }
 }
 
+TEST(TableTest, ChangefeedCompressionRoundTripAndOverwrite) {
+    using namespace NTable;
+
+    Ydb::Table::Changefeed proto;
+    proto.mutable_compression()->mutable_zstd()->set_level(22);
+
+    TChangefeedDescription("feed", EChangefeedMode::Updates, EChangefeedFormat::Json)
+        .WithCompression(TChangefeedCompressionZstd{7})
+        .SerializeTo(proto);
+    ASSERT_TRUE(proto.has_compression());
+    ASSERT_TRUE(proto.compression().has_zstd());
+    ASSERT_TRUE(proto.compression().zstd().has_level());
+    EXPECT_EQ(proto.compression().zstd().level(), 7);
+
+    auto roundTrip = TProtoAccessor::FromProto(proto);
+    const auto* roundTripZstd = std::get_if<TChangefeedCompressionZstd>(&roundTrip.GetCompression());
+    ASSERT_NE(roundTripZstd, nullptr);
+    ASSERT_TRUE(roundTripZstd->Level);
+    EXPECT_EQ(*roundTripZstd->Level, 7);
+    EXPECT_NE(ToString(roundTrip).find("compression: zstd, compression_level: 7"), std::string::npos);
+
+    const auto sameCompression = TChangefeedDescription("feed", EChangefeedMode::Updates, EChangefeedFormat::Json)
+        .WithCompression(TChangefeedCompressionZstd{7});
+    const auto differentCompression = TChangefeedDescription("feed", EChangefeedMode::Updates, EChangefeedFormat::Json)
+        .WithCompression(TChangefeedCompressionZstd{8});
+    EXPECT_EQ(roundTrip, sameCompression);
+    EXPECT_NE(roundTrip, differentCompression);
+
+    TChangefeedDescription("feed", EChangefeedMode::Updates, EChangefeedFormat::Json)
+        .WithCompression(TChangefeedCompressionZstd{})
+        .SerializeTo(proto);
+    ASSERT_TRUE(proto.compression().has_zstd());
+    EXPECT_FALSE(proto.compression().zstd().has_level());
+    roundTrip = TProtoAccessor::FromProto(proto);
+    roundTripZstd = std::get_if<TChangefeedCompressionZstd>(&roundTrip.GetCompression());
+    ASSERT_NE(roundTripZstd, nullptr);
+    EXPECT_FALSE(roundTripZstd->Level);
+    EXPECT_NE(ToString(roundTrip).find("compression: zstd"), std::string::npos);
+    EXPECT_EQ(ToString(roundTrip).find("compression_level"), std::string::npos);
+
+    TChangefeedDescription("feed", EChangefeedMode::Updates, EChangefeedFormat::Json)
+        .WithCompression(TChangefeedCompressionNone{})
+        .SerializeTo(proto);
+    EXPECT_FALSE(proto.has_compression());
+
+    proto.mutable_compression()->mutable_none();
+    roundTrip = TProtoAccessor::FromProto(proto);
+    EXPECT_TRUE(std::holds_alternative<TChangefeedCompressionNone>(roundTrip.GetCompression()));
+    Ydb::Table::Changefeed uncompressedProto;
+    roundTrip.SerializeTo(uncompressedProto);
+    EXPECT_FALSE(uncompressedProto.has_compression());
+
+    proto.mutable_compression()->clear_codec();
+    roundTrip = TProtoAccessor::FromProto(proto);
+    Ydb::Table::Changefeed invalidProto;
+    roundTrip.SerializeTo(invalidProto);
+    ASSERT_TRUE(invalidProto.has_compression());
+    EXPECT_EQ(invalidProto.compression().codec_case(), Ydb::Table::ChangefeedCompression::CODEC_NOT_SET);
+
+    proto.clear_compression();
+    const auto uncompressed = TChangefeedDescription("feed", EChangefeedMode::Updates, EChangefeedFormat::Json);
+    EXPECT_NE(roundTrip, uncompressed);
+    EXPECT_EQ(TProtoAccessor::FromProto(proto), uncompressed);
+}
+
 TEST(TableTest, ZstdColumnFamilyRequests) {
     TMockTableService tableService;
     std::unique_ptr<grpc::Server> grpcServer;
@@ -1502,25 +1567,44 @@ TEST(TTableDescription, SequenceDescriptionRoundTrip) {
     EXPECT_TRUE(result.set_val().next_used());
 }
 
-TEST(TTableDescription, GeneratedColumnRoundTrip) {
-    Ydb::Table::CreateTableRequest request;
-    auto* column = request.add_columns();
-    column->set_name("generated");
-    column->mutable_type()->set_type_id(Ydb::Type::INT32);
-    auto* expression = column->mutable_from_expression();
-    expression->set_expr_text("key + 1");
-    expression->set_stored(true);
-    expression->set_writable(true);
+TEST(TTableDescription, ColumnExpressionsRoundTrip) {
+    using Ydb::Table::GeneratedExpression;
+    const std::pair<const char*, GeneratedExpression::Mode> generatedColumns[] = {
+        {"stored", GeneratedExpression::MODE_STORED},
+        {"virtual", GeneratedExpression::MODE_VIRTUAL},
+        {"unspecified", GeneratedExpression::MODE_UNSPECIFIED},
+    };
 
-    const auto check = [](const NTable::TTableDescription& table) {
+    Ydb::Table::CreateTableRequest request;
+    auto* defaultColumn = request.add_columns();
+    defaultColumn->set_name("defaulted");
+    defaultColumn->mutable_type()->set_type_id(Ydb::Type::TIMESTAMP);
+    defaultColumn->mutable_default_from_expression()->set_expression("CurrentUtcTimestamp()");
+
+    for (const auto& [name, mode] : generatedColumns) {
+        auto* column = request.add_columns();
+        column->set_name(name);
+        column->mutable_type()->set_type_id(Ydb::Type::INT32);
+        auto* expression = column->mutable_generated_from_expression();
+        expression->set_expression("key + 1");
+        expression->set_mode(mode);
+    }
+
+    const auto check = [&](const NTable::TTableDescription& table) {
         Ydb::Table::CreateTableRequest result;
         table.SerializeTo(result);
-        ASSERT_EQ(result.columns_size(), 1);
-        ASSERT_TRUE(result.columns(0).has_from_expression());
-        const auto& expression = result.columns(0).from_expression();
-        EXPECT_EQ(expression.expr_text(), "key + 1");
-        EXPECT_TRUE(expression.stored());
-        EXPECT_TRUE(expression.writable());
+        ASSERT_EQ(result.columns_size(), 4);
+        ASSERT_TRUE(result.columns(0).has_default_from_expression());
+        EXPECT_EQ(result.columns(0).default_from_expression().expression(), "CurrentUtcTimestamp()");
+
+        int index = 1;
+        for (const auto& [name, mode] : generatedColumns) {
+            const auto& column = result.columns(index++);
+            EXPECT_EQ(column.name(), name);
+            ASSERT_TRUE(column.has_generated_from_expression());
+            EXPECT_EQ(column.generated_from_expression().expression(), "key + 1");
+            EXPECT_EQ(column.generated_from_expression().mode(), mode);
+        }
     };
 
     check(TProtoAccessor::FromProto(request));

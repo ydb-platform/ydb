@@ -325,7 +325,31 @@ protected:
                                            TEvTablet::TEvTabletDead::EReason reason);
     ITransaction* CreateBootTablet(TTabletId tabletId);
     ITransaction* CreateKillNode(TNodeId nodeId, const TActorId& local, EHiveEventReason reason, TString reasonDetails);
+    struct TForcedReassignSnapshot {
+        THashMap<ui32, NKikimrBlobStorage::TGroupMetrics::TGroupParameters> Groups;
+        ui64 StoragePoolRefreshRevision = 0;
+        bool Cancelled = false;
+    };
+
+    struct TForcedReassign {
+        std::shared_ptr<const TForcedReassignSnapshot> Snapshot;
+        NKikimrHive::TEvReassignTablet Request;
+        TActorId Requester;
+        bool NotifyOnRestart = false;
+    };
+
+    struct TEvApplyForcedReassign : TEventLocal<TEvApplyForcedReassign, TEvPrivate::EvApplyForcedReassign> {
+        TForcedReassign Reassign;
+
+        explicit TEvApplyForcedReassign(TForcedReassign reassign)
+            : Reassign(std::move(reassign))
+        {}
+    };
+
+    void EnqueueForcedReassign(TForcedReassign reassign);
+    void Handle(TEvApplyForcedReassign::TPtr& ev);
     ITransaction* CreateUpdateTabletGroups(TTabletId tabletId, TVector<NKikimrBlobStorage::TGroupMetrics::TGroupParameters> groups = {});
+    ITransaction* CreateUpdateTabletGroups(TForcedReassign reassign);
     ITransaction* CreateCheckTablets();
     ITransaction* CreateSyncTablets(const TActorId &local, NKikimrLocal::TEvSyncTablets& rec);
     ITransaction* CreateStopTablet(TTabletId tabletId, const TActorId& actorToNotify);
@@ -370,6 +394,7 @@ public:
 
 protected:
     TActorId BSControllerPipeClient;
+    THashSet<ISubActor*> DirectForcedReassigns;
     TActorId RootHivePipeClient;
     TActorId ConsolePipeClient;
     TActorId ShrinkPoolInitiator;
@@ -399,6 +424,14 @@ protected:
     TNamedResourceRegistry NamedResourceRegistry; // configured from CurrentConfig
     size_t NextNamedResourceToCheck = 0; // round robin over named resources in balancer triggers
     std::unordered_map<TString, TStoragePoolInfo> StoragePools;
+    struct TStoragePoolRequest {
+        TVector<TString> Pools;
+        ui64 BackupPileRevision = 0;
+        ui64 ReplyRevision = 0;
+    };
+    std::unordered_map<ui64, TStoragePoolRequest> StoragePoolRequests;
+    ui64 StoragePoolRefreshRevision = 0;
+    ui64 BackupPileRevision = 0;
     std::unordered_map<TSubDomainKey, TDomainInfo> Domains;
     std::unordered_set<TOwnerId> BlockedOwners;
     ui32 ConfigurationGeneration = 0;
@@ -665,6 +698,10 @@ protected:
     void Handle(TEvents::TEvUndelivered::TPtr&);
     void Handle(TEvHive::TEvTabletMetrics::TPtr&);
     void Handle(TEvHive::TEvReassignTablet::TPtr&);
+    bool HasBackupPile() const;
+    bool RequiresForcedReassignValidation(const TLeaderTabletInfo& tablet) const;
+    void StartForcedReassign(TLeaderTabletInfo& tablet, TEvHive::TEvReassignTablet::TPtr& ev);
+    void CancelForcedReassigns(TLeaderTabletInfo& tablet, TSideEffects& sideEffects);
     void Handle(TEvReassignTablets::TEvCreateRequest::TPtr&);
     void Handle(TEvReassignTablets::TEvCancelRequest::TPtr&);
     void Handle(TEvReassignTablets::TEvGetRequest::TPtr&);
@@ -765,7 +802,7 @@ protected:
     STATEFN(StateInit);
     STATEFN(StateWork);
 
-    void SendToBSControllerPipe(IEventBase* payload, bool track);
+    void SendToBSControllerPipe(TEvBlobStorage::TEvControllerSelectGroups* request);
     void SendToRootHivePipe(IEventBase* payload, bool track);
     void SendToConsolePipe(IEventBase* payload, bool track);
     void RestartBSControllerPipe();
@@ -776,7 +813,8 @@ protected:
     struct TNotEnoughResources {};
     using TBestNodeResult = std::variant<TNodeInfo*, TNoNodeFound, TTooManyTabletsStarting, TNotEnoughResources>;
 
-    TBestNodeResult FindBestNode(const TTabletInfo& tablet, TNodeId suggestedNodeId = 0);
+    // When targetNodeFilter is set, only the nodes matching it are considered
+    TBestNodeResult FindBestNode(const TTabletInfo& tablet, TNodeId suggestedNodeId = 0, const TNodeFilter* targetNodeFilter = nullptr);
 
     struct TSelectedNode {
         double Usage;
@@ -903,6 +941,7 @@ public:
     void ProcessPendingResumeTablet();
     bool IsPrimaryPile(TBridgePileId pile) const; // NOTE: this counts promoted pile as primary
     TBridgePileInfo& GetPile(TBridgePileId pileId);
+    const TBridgeInfo::TPile* FindBackupPile(TBridgePileId pileId, ui64 addedGeneration) const;
     const TBridgePileInfo* FindPile(TBridgePileId pileId) const;
     void UpdatePiles();
 
@@ -1203,6 +1242,14 @@ public:
         return CurrentConfig.GetLessSystemTabletsMoves();
     }
 
+    double GetDataCenterImbalanceToBalance() const {
+        return std::max(0.0, CurrentConfig.GetDataCenterImbalanceToBalance());
+    }
+
+    int GetMaxMovementsOnDataCenterBalancer() const {
+        return static_cast<int>(std::min<ui64>(CurrentConfig.GetMaxMovementsOnDataCenterBalancer(), std::numeric_limits<int>::max()));
+    }
+
     ui64 GetMaxPingsInFlight() const {
         return CurrentConfig.GetMaxPingsInFlight();
     }
@@ -1332,6 +1379,20 @@ protected:
     THiveStats GetStats() const;
     template<std::forward_iterator TIter>
     THiveStats GetStats(TIter begin, TIter end) const;
+
+    // Tablet counts per data center among the nodes of one segment. Only nodes which are alive, not down
+    // and have a known data center are considered.
+    template<std::forward_iterator TIter>
+    TDataCenterBalanceStats GetDataCenterBalanceStats(TIter begin, TIter end) const;
+    // Leaders not tied to particular data centers: without data center preferences and not sticking together in one
+    bool IsTabletCountedForDataCenterBalance(const TTabletInfo& tablet) const;
+    // Recounts a running tablet in its node's DataCenterBalanceTablets after its settings changed
+    void UpdateTabletCountedForDataCenterBalance(TTabletInfo& tablet);
+    // If tablet counts in data centers of the segment need balancing, returns settings of the balancer
+    template<std::forward_iterator TIter>
+    std::optional<TBalancerSettings> CheckDataCenterBalance(const TSegmentId& segmentId, TIter begin, TIter end) const;
+    // Max data center imbalance over the segments, for counters
+    double GetMaxDataCenterImbalance() const;
     void RemoveNodeFromSegments(TNodeInfo* node);
     void RemoveNodeFromSegments(TNodeId nodeId);
     void UpdateNodeSegments(TNodeInfo* node);
@@ -1348,11 +1409,14 @@ protected:
             const TMetrics& after,
             const TTabletInfo* tablet);
     static void DivideMetrics(TMetrics& metrics, ui64 divider);
-    TVector<TTabletId> UpdateStoragePools(const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TGroupMetrics::TGroupParameters>& groups);
+    TVector<TTabletId> UpdateStoragePool(TStoragePoolInfo& pool,
+        const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TGroupMetrics::TGroupParameters>& groups,
+        ui64 replyRevision);
     void InitDefaultChannelBind(TChannelBind& bind);
-    void RequestPoolsInformation();
+    void RequestPoolsInformation(bool onlyWaiting = false);
     void RequestFreeSequence();
     void EnqueueIncomingEvent(STATEFN_SIG);
+    void EnqueueStoragePoolResult(STATEFN_SIG);
 
     bool SeenDomain(TSubDomainKey domain);
     void ResolveDomain(TSubDomainKey domain);

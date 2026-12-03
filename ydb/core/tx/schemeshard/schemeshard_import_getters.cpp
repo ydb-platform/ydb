@@ -322,7 +322,7 @@ protected:
 class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
     static bool HasExpressionDefaults(const Ydb::Table::CreateTableRequest& scheme) {
         return std::ranges::any_of(scheme.columns(), [](const auto& column) {
-            return column.has_from_expression();
+            return column.has_default_from_expression() || column.has_generated_from_expression();
         });
     }
 
@@ -467,7 +467,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             case NKikimrSchemeOp::EPathTypeExternalTable:
                 return AppData()->Icb->BackupControls.S3Controls.EnableExternalTableImport.AtomicLoad()->Get();
             case NKikimrSchemeOp::EPathTypeSysView:
-                return AppData()->FeatureFlags.GetEnableSysViewPermissionsExport();
+                return AppData()->Icb->BackupControls.S3Controls.EnableSysViewPermissionsImport.AtomicLoad()->Get();
             case NKikimrSchemeOp::EPathTypeKesus:
                 return AppData()->Icb->BackupControls.S3Controls.EnableKesusImport.AtomicLoad()->Get();
             case NKikimrSchemeOp::EPathTypePersQueueGroup:

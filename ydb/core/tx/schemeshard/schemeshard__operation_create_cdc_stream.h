@@ -45,22 +45,9 @@ void DoCreateStream(
     const bool initialScan,
     const bool internal = false);
 
-std::pair<std::optional<NKikimrSchemeOp::ECdcStreamHeartbeatMode>, TString> ChooseHeartbeatMode(
+std::pair<std::optional<NKikimrSchemeOp::ECdcStreamPartitioningMode>, TString> ChoosePartitioningMode(
     const NKikimrSchemeOp::TCreateCdcStream& op,
     const TFeatureFlags& featureFlags);
-
-TMaybe<TChannelsBindings> CheckCdcAggregatorCanBeCreated(
-    const NKikimrSchemeOp::TCreateCdcStream& op,
-    const TPath& streamPath,
-    TOperationContext& context,
-    const THolder<TProposeResponse>& result);
-
-// Registers the stream's CdcAggregator shard, sets Aggregated mode and makes the stream creation begin with CreateParts.
-void PlanCdcAggregatorCreation(
-    const TOperationId& opId,
-    const TPath& streamPath,
-    const TChannelsBindings& channelsBindings,
-    TProposeContext& context);
 
 class TConfigureParts: public TSubOperationState {
 public:

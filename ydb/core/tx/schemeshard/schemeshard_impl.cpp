@@ -1074,9 +1074,13 @@ void TSchemeShard::ClearDescribePathCaches(const TPathElement::TPtr node, bool f
     } else if (node->PathType == NKikimrSchemeOp::EPathType::EPathTypeTable) {
         Y_ABORT_UNLESS(Tables.contains(node->PathId));
         TTableInfo::TPtr tabletInfo = Tables.at(node->PathId);
-        tabletInfo->PreserializedTablePartitions.clear();
-        tabletInfo->PreserializedTablePartitionsNoKeys.clear();
-        tabletInfo->PreserializedTableSplitBoundaries.clear();
+        tabletInfo->PreserializedTablePartitionsElems.clear();
+        tabletInfo->PreserializedTablePartitionsNoKeysElems.clear();
+        tabletInfo->PreserializedTableSplitBoundariesElems.clear();
+        tabletInfo->PreserializedTablePartitionStatsElems.clear();
+        tabletInfo->PreserializedTablePartitionsCompact.clear();
+        tabletInfo->PreserializedTablePartitionsNoKeysCompact.clear();
+        tabletInfo->PreserializedTableSplitBoundariesCompact.clear();
     }
 }
 
@@ -4443,6 +4447,12 @@ void TSchemeShard::PersistUpdateNextPathId(NIceDb::TNiceDb& db) const {
 void TSchemeShard::PersistUpdateNextShardIdx(NIceDb::TNiceDb& db) const {
     db.Table<Schema::SysParams>().Key(Schema::SysParam_NextShardIdx).Update(
                 NIceDb::TUpdate<Schema::SysParams::Value>(ToString(NextLocalShardIdx)));
+}
+
+void TSchemeShard::BumpDatabaseSchemaVersion(NIceDb::TNiceDb& db) {
+    ++DatabaseSchemaVersion;
+    db.Table<Schema::SysParams>().Key(Schema::SysParam_DatabaseSchemaVersion).Update(
+        NIceDb::TUpdate<Schema::SysParams::Value>(ToString(DatabaseSchemaVersion)));
 }
 
 void TSchemeShard::PersistParentDomain(NIceDb::TNiceDb& db, TPathId parentDomain) const {

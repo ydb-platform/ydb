@@ -20,6 +20,7 @@
 #include <ydb/core/backup/common/fields_wrappers.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/hash.h>
 #include <util/generic/ptr.h>
 #include <util/generic/xrange.h>
 #include <util/string/builder.h>
@@ -72,6 +73,13 @@ using namespace NTabletFlatExecutor;
 using namespace NBackup::NFieldsWrappers;
 namespace {
 
+TString GetExportObjectPath(TString sourcePath, const TString& sourceRoot) {
+    if (sourcePath.StartsWith(sourceRoot + '/')) {
+        sourcePath = sourcePath.substr(sourceRoot.size() + 1);
+    }
+    return NBackup::NormalizeItemPath(sourcePath);
+}
+
 template <typename TSettings>
 bool ValidateExportSourcePaths(const TSettings& settings, const TString& databaseRoot, TString& issues) {
     if (GetCommonDestination(settings).empty()) {
@@ -80,11 +88,21 @@ bool ValidateExportSourcePaths(const TSettings& settings, const TString& databas
     const TString sourceRoot = settings.source_path().empty()
         ? databaseRoot
         : CanonizePath(settings.source_path());
+    THashMap<TString, TString> sourcesByObjectPath;
     for (const auto& item : settings.items()) {
-        if (CanonizePath(item.source_path()) == sourceRoot) {
+        const TString sourcePath = CanonizePath(item.source_path());
+        if (sourcePath == sourceRoot) {
             issues = TStringBuilder() << "Cannot export object " << sourceRoot.Quote()
                 << " because its path equals the export source_path. "
                 << "Set source_path to the object's parent directory and select the object in items.";
+            return false;
+        }
+        const TString objectPath = GetExportObjectPath(sourcePath, sourceRoot);
+        const auto [it, inserted] = sourcesByObjectPath.emplace(objectPath, sourcePath);
+        if (!inserted) {
+            issues = TStringBuilder() << "Cannot export objects " << it->second.Quote()
+                << " and " << sourcePath.Quote() << " because both map to backup path " << objectPath.Quote()
+                << ". Set source_path to a common parent directory of the objects.";
             return false;
         }
     }
@@ -697,12 +715,7 @@ private:
             auto& exportItem = *exportSettings.mutable_items(itemIndex - 1);
             NKikimrSchemeOp::TExportMetadata::TSchemaMappingItem& schemaMappingItem = *exportInfo.ExportMetadata.AddSchemaMapping();
 
-            // remove source path prefix
-            TString exportPath = CanonizePath(exportItem.source_path());
-            if (exportPath.StartsWith(sourcePathRoot + '/')) {
-                exportPath = exportPath.substr(sourcePathRoot.size() + 1); // cut all prefix + '/'
-            }
-            exportPath = NBackup::NormalizeItemPath(exportPath); // Path without leading slash
+            const TString exportPath = GetExportObjectPath(CanonizePath(exportItem.source_path()), sourcePathRoot);
             schemaMappingItem.SetSourcePath(exportPath);
 
             TString destinationPrefix;

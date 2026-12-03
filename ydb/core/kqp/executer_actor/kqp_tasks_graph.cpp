@@ -649,15 +649,8 @@ static bool IsCsWriteAffinitySinkStage(const NKqpProto::TKqpPhyStage& stage) {
         return false;
     }
     const auto& sink = stage.GetSinks(0);
-    if (!sink.HasInternalSink()
-            || !sink.GetInternalSink().GetSettings().Is<NKikimrKqp::TKqpTableSinkSettings>()) {
-        return false;
-    }
-    NKikimrKqp::TKqpTableSinkSettings sinkSettings;
-    if (!sink.GetInternalSink().GetSettings().UnpackTo(&sinkSettings)) {
-        return false;
-    }
-    return sinkSettings.GetType() == NKikimrKqp::TKqpTableSinkSettings::MODE_FILL;
+    return sink.HasInternalSink() && sink.GetInternalSink().HasTableSinkSettings()
+        && sink.GetInternalSink().GetTableSinkSettings().GetType() == NKikimrKqp::TKqpTableSinkSettings::MODE_FILL;
 }
 
 static std::shared_ptr<TVector<NScheme::TTypeInfo>> ReadColumnShardHashV1KeyColumnTypes(
@@ -800,7 +793,7 @@ void TKqpTasksGraph::FillStages() {
 
             meta.IsCsWriteAffinity = IsCsWriteAffinitySinkStage(stage);
 
-            auto fillMetaFromSinkSettings = [&tx, &meta](NKikimrKqp::TKqpTableSinkSettings& settings) {
+            auto fillMetaFromSinkSettings = [&tx, &meta](const NKikimrKqp::TKqpTableSinkSettings& settings) {
                 meta.TablePath = settings.GetTable().GetPath();
                 if (settings.GetType() == NKikimrKqp::TKqpTableSinkSettings::MODE_DELETE) {
                     meta.ShardOperations.insert(TKeyDesc::ERowOperation::Erase);
@@ -832,22 +825,18 @@ void TKqpTasksGraph::FillStages() {
             };
 
             for (const auto& sink : stage.GetSinks()) {
-                if (sink.GetTypeCase() == NKqpProto::TKqpSink::kInternalSink && sink.GetInternalSink().GetSettings().Is<NKikimrKqp::TKqpTableSinkSettings>()) {
-                    NKikimrKqp::TKqpTableSinkSettings settings;
-                    YQL_ENSURE(sink.GetInternalSink().GetSettings().UnpackTo(&settings), "Failed to unpack settings");
+                if (sink.HasInternalSink() && sink.GetInternalSink().HasTableSinkSettings()) {
                     YQL_ENSURE(sink.GetOutputIndex() == 0);
                     YQL_ENSURE(stage.SinksSize() + stage.OutputTransformsSize() == 1);
-                    fillMetaFromSinkSettings(settings);
+                    fillMetaFromSinkSettings(sink.GetInternalSink().GetTableSinkSettings());
                 }
             }
 
             for (const auto& transform : stage.GetOutputTransforms()) {
-                if (transform.GetTypeCase() == NKqpProto::TKqpOutputTransform::kInternalSink && transform.GetInternalSink().GetSettings().Is<NKikimrKqp::TKqpTableSinkSettings>()) {
-                    NKikimrKqp::TKqpTableSinkSettings settings;
-                    YQL_ENSURE(transform.GetInternalSink().GetSettings().UnpackTo(&settings), "Failed to unpack settings");
+                if (transform.HasInternalSink() && transform.GetInternalSink().HasTableSinkSettings()) {
                     YQL_ENSURE(transform.GetOutputIndex() == 0);
                     YQL_ENSURE(stage.SinksSize() + stage.OutputTransformsSize() == 1);
-                    fillMetaFromSinkSettings(settings);
+                    fillMetaFromSinkSettings(transform.GetInternalSink().GetTableSinkSettings());
                 }
             }
 
@@ -3485,6 +3474,14 @@ void TKqpTasksGraph::FillExternalSourceSecureParams(THashMap<TString, TString>& 
     }
 }
 
+static const NKikimrKqp::TKqpTableSinkSettings& GetEffectiveTableSinkSettings(
+    const NKqpProto::TKqpInternalSink& sink, const TStageInfo& stageInfo)
+{
+    YDB_LOG_ENSURE(sink.HasTableSinkSettings());
+    const auto& resolved = stageInfo.Meta.ResolvedSinkSettings;
+    return resolved ? *resolved : sink.GetTableSinkSettings();
+}
+
 bool TKqpTasksGraph::StageNeedsLocalPlacement(const NKqpProto::TKqpPhyStage& stage, const TStageInfo& stageInfo) const {
     for (const auto& transform : stage.GetOutputTransforms()) {
         if (transform.HasInternalSink()) {
@@ -3499,19 +3496,11 @@ bool TKqpTasksGraph::StageNeedsLocalPlacement(const NKqpProto::TKqpPhyStage& sta
         }
 
         const auto& intSink = sink.GetInternalSink();
-        if (intSink.GetType() != NYql::KqpTableSinkName) {
-            continue;
-        }
-        if (!intSink.GetSettings().Is<NKikimrKqp::TKqpTableSinkSettings>()) {
+        if (!intSink.HasTableSinkSettings()) {
             continue;
         }
 
-        NKikimrKqp::TKqpTableSinkSettings settings;
-        if (!stageInfo.Meta.ResolvedSinkSettings) {
-            YQL_ENSURE(intSink.GetSettings().UnpackTo(&settings), "Failed to unpack settings");
-        } else {
-            settings = *stageInfo.Meta.ResolvedSinkSettings;
-        }
+        const auto& settings = GetEffectiveTableSinkSettings(intSink, stageInfo);
 
         // Mirrors FillKqpTableSinkSettings: the buffer actor is attached (and thus the local-node requirement) exactly
         // for consistent-tx, non-OLAP writes.
@@ -3587,30 +3576,20 @@ void TKqpTasksGraph::BuildInternalSinks(const NKqpProto::TKqpSink& sink, const T
     const auto& intSink = sink.GetInternalSink();
     auto& output = task.Outputs[sink.GetOutputIndex()];
     output.Type = TTaskOutputType::Sink;
-    output.SinkType = intSink.GetType();
+    output.SinkType = NYql::KqpTableSinkName;
 
-    if (intSink.GetSettings().Is<NKikimrKqp::TKqpTableSinkSettings>()) {
-        NKikimrKqp::TKqpTableSinkSettings settings;
-        if (!stageInfo.Meta.ResolvedSinkSettings) {
-            YQL_ENSURE(intSink.GetSettings().UnpackTo(&settings), "Failed to unpack settings");
-        } else {
-            settings = *stageInfo.Meta.ResolvedSinkSettings;
-        }
+    auto settings = GetEffectiveTableSinkSettings(intSink, stageInfo);
+    FillKqpTableSinkSettings(settings, internalSinksOrder, task);
+    output.Meta.SinkUsesBufferActor = static_cast<bool>(ActorIdFromProto(settings.GetBufferActorId()));
 
-        FillKqpTableSinkSettings(settings, internalSinksOrder, task);
-
-        if (stageInfo.Meta.IsCsWriteAffinitySink()) {
-            YQL_ENSURE(task.Meta.Writes && task.Meta.Writes->size() == 1,
-                "CS Write Affinity: task has no Writes or multiple Writes (stage "
-                << stageInfo.Id << ")");
-        }
-
-
-        output.SinkSettings.ConstructInPlace();
-        output.SinkSettings->PackFrom(settings);
-    } else {
-        output.SinkSettings = intSink.GetSettings();
+    if (stageInfo.Meta.IsCsWriteAffinitySink()) {
+        YQL_ENSURE(task.Meta.Writes && task.Meta.Writes->size() == 1,
+            "CS Write Affinity: task has no Writes or multiple Writes (stage "
+            << stageInfo.Id << ")");
     }
+
+    output.SinkSettings.ConstructInPlace();
+    output.SinkSettings->PackFrom(settings);
 }
 
 void TKqpTasksGraph::BuildInternalOutputTransform(const NKqpProto::TKqpOutputTransform& transform, const TStageInfo& stageInfo, const std::vector<std::pair<ui64, i64>>& internalSinksOrder, TKqpTasksGraph::TTaskType& task) const {
@@ -3618,15 +3597,7 @@ void TKqpTasksGraph::BuildInternalOutputTransform(const NKqpProto::TKqpOutputTra
     auto& output = task.Outputs[transform.GetOutputIndex()];
     output.Type = TTaskOutputType::Map;
 
-    YDB_LOG_ENSURE(intSink.GetSettings().Is<NKikimrKqp::TKqpTableSinkSettings>());
-
-    NKikimrKqp::TKqpTableSinkSettings settings;
-    if (!stageInfo.Meta.ResolvedSinkSettings) {
-        YQL_ENSURE(intSink.GetSettings().UnpackTo(&settings), "Failed to unpack settings");
-    } else {
-        settings = *stageInfo.Meta.ResolvedSinkSettings;
-    }
-
+    auto settings = GetEffectiveTableSinkSettings(intSink, stageInfo);
     FillKqpTableSinkSettings(settings, internalSinksOrder, task);
 
     TTransform outputTransform;
@@ -4002,14 +3973,7 @@ std::vector<std::pair<ui64, i64>> TKqpTasksGraph::BuildInternalSinksPriorityOrde
             const auto& stageInfo = GetStageInfo(MakeStageId(txIdx, stageIdx));
 
             auto addSink = [&stageInfo, &order, txIdx](const NKqpProto::TKqpInternalSink& intSink) {
-                YDB_LOG_ENSURE(intSink.GetSettings().Is<NKikimrKqp::TKqpTableSinkSettings>());
-                if (!stageInfo.Meta.ResolvedSinkSettings) {
-                    NKikimrKqp::TKqpTableSinkSettings settings;
-                    YQL_ENSURE(intSink.GetSettings().UnpackTo(&settings), "Failed to unpack settings");
-                    order.emplace_back(txIdx, settings.GetPriority());
-                } else {
-                    order.emplace_back(txIdx, stageInfo.Meta.ResolvedSinkSettings->GetPriority());
-                }
+                order.emplace_back(txIdx, GetEffectiveTableSinkSettings(intSink, stageInfo).GetPriority());
             };
 
             if (stage.SinksSize() > 0) {

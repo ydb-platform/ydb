@@ -1,4 +1,5 @@
 #include "read_balancer__balancing.h"
+#include "read_balancer__session_cleanup.h"
 #include "read_balancer_log.h"
 
 #include <ydb/core/persqueue/public/utils.h>
@@ -311,16 +312,12 @@ void TPartitionFamily::Destroy(const TActorContext&) {
         Session->Families.erase(Id);
     }
 
-    // Partitions is not the full set of ids that point here. A releasing family
-    // can UpdatePartitionMapping for partitions that live only in RootPartitions
-    // or WantedPartitions, then Reset(Destroy) skips AfterRelease. Erasing just
-    // Partitions leaves FindFamily pointing at this object after it is freed
-    // (HasSpecialSession in ProccessReadingFinished).
-    for (auto it = Consumer.PartitionMapping.begin(); it != Consumer.PartitionMapping.end(); ) {
-        if (it->second == this) {
-            Consumer.PartitionMapping.erase(it++);
-        } else {
-            ++it;
+    ClearSpecialSessions();
+    for (auto partitionId : MappedPartitions) {
+        auto it = Consumer.PartitionMapping.find(partitionId);
+        Y_DEBUG_ABORT_UNLESS(it != Consumer.PartitionMapping.end() && it->second == this);
+        if (it != Consumer.PartitionMapping.end() && it->second == this) {
+            Consumer.PartitionMapping.erase(it);
         }
     }
 
@@ -333,9 +330,10 @@ void TPartitionFamily::AfterRelease() {
     Consumer.UnreadableFamilies[Id] = this;
     Consumer.FamiliesRequireBalancing.erase(Id);
 
-    for (auto partitionId : Partitions) {
+    for (auto partitionId : MappedPartitions) {
         Consumer.PartitionMapping.erase(partitionId);
     }
+    MappedPartitions.clear();
 
     Partitions.clear();
     Partitions.insert(Partitions.end(), RootPartitions.begin(), RootPartitions.end());
@@ -604,7 +602,8 @@ void TPartitionFamily::AssertInvariants() const {
         Y_DEBUG_ABORT_UNLESS(Session, "family %zu has no session", Id);
         if (Session) {
             auto sit = Consumer.Sessions.find(Session->Pipe);
-            Y_DEBUG_ABORT_UNLESS(sit != Consumer.Sessions.end() && sit->second == Session,
+            Y_DEBUG_ABORT_UNLESS(Session->Disconnecting ||
+                (sit != Consumer.Sessions.end() && sit->second == Session),
                 "family %zu session is not registered", Id);
             auto fit = Session->Families.find(Id);
             Y_DEBUG_ABORT_UNLESS(fit != Session->Families.end() && fit->second == this,
@@ -694,37 +693,59 @@ std::pair<size_t, size_t> TPartitionFamily::ClassifyPartitions(const std::vector
 
 void TPartitionFamily::UpdatePartitionMapping(const std::vector<ui32>& partitions) {
     for (auto partitionId: partitions) {
-        Consumer.PartitionMapping[partitionId] = this;
+        auto [it, inserted] = Consumer.PartitionMapping.try_emplace(partitionId, this);
+        if (!inserted && it->second != this) {
+            it->second->MappedPartitions.erase(partitionId);
+            it->second = this;
+        }
+        MappedPartitions.insert(partitionId);
     }
+}
+
+bool TPartitionFamily::AddSpecialSession(TSession& session) {
+    const auto [_, inserted] = SpecialSessions.try_emplace(session.Pipe, &session);
+    if (inserted) {
+        session.SpecialFamilies.emplace(Id, this);
+    }
+    return inserted;
+}
+
+bool TPartitionFamily::RemoveSpecialSession(TSession& session) {
+    session.SpecialFamilies.erase(Id);
+    return SpecialSessions.erase(session.Pipe) != 0;
+}
+
+void TPartitionFamily::ClearSpecialSessions() {
+    for (auto& [_, session] : SpecialSessions) {
+        session->SpecialFamilies.erase(Id);
+    }
+    SpecialSessions.clear();
 }
 
 void TPartitionFamily::UpdateSpecialSessions() {
     bool hasChanges = false;
-
     if (!IsLonely()) {
-        if (!SpecialSessions.empty()) {
-            SpecialSessions.clear();
-            hasChanges = true;
-        }
+        hasChanges = !SpecialSessions.empty();
+        ClearSpecialSessions();
     } else {
-        std::vector<TActorId> stale;
-        for (const auto& [pipe, session] : SpecialSessions) {
-            if (session->WithGroups()
-                    && session->AllPartitionsReadable(Partitions)
+        for (auto it = SpecialSessions.begin(); it != SpecialSessions.end();) {
+            auto* session = it->second;
+            if (!session->Disconnecting && session->AllPartitionsReadable(Partitions)
                     && session->AllPartitionsReadable(WantedPartitions)) {
-                continue;
+                ++it;
+            } else {
+                session->SpecialFamilies.erase(Id);
+                SpecialSessions.erase(it++);
+                hasChanges = true;
             }
-            stale.push_back(pipe);
         }
-        for (const auto& pipe : stale) {
-            SpecialSessions.erase(pipe);
-            hasChanges = true;
-        }
-        for (auto& [_, session] : Consumer.Sessions) {
-            if (session->WithGroups() && session->AllPartitionsReadable(Partitions) && session->AllPartitionsReadable(WantedPartitions)) {
-                auto [_, inserted] = SpecialSessions.try_emplace(session->Pipe, session);
-                if (inserted) {
-                    hasChanges = true;
+        // A special family has exactly one partition. Only sessions explicitly
+        // subscribed to that partition can become candidates after release.
+        auto candidates = Consumer.SessionsByPartition.find(Partitions.front());
+        if (candidates != Consumer.SessionsByPartition.end()) {
+            for (auto& [_, session] : candidates->second) {
+                if (!session->Disconnecting && session->AllPartitionsReadable(WantedPartitions)) {
+                    hasChanges |= AddSpecialSession(*session);
                 }
             }
         }
@@ -960,7 +981,7 @@ bool TConsumer::BreakUpFamily(TPartitionFamily* family, ui32 partitionId, bool d
                 f->TargetStatus = family->TargetStatus;
                 f->Partitions.insert(f->Partitions.end(), members.begin(), members.end());
                 if (!f->IsLonely()) {
-                    f->SpecialSessions.clear();
+                    f->ClearSpecialSessions();
                 }
                 f->LastPipe = family->LastPipe;
                 f->RootPartitions.assign(f->Partitions.begin(), f->Partitions.end());
@@ -1142,27 +1163,29 @@ TPartitionFamily* TConsumer::FindFamily(ui32 partitionId) {
 void TConsumer::RegisterReadingSession(TSession* session, const TActorContext& ctx) {
     LOG_I("Register reading session", {"debug", session->DebugStr()});
 
-    Sessions[session->Pipe] = session;
-
+    Sessions.try_emplace(session->Pipe, session);
     if (session->WithGroups()) {
-        for (auto& [_, family] : Families) {
-            if (family->IsLonely()
-                    && session->AllPartitionsReadable(family->Partitions)
-                    && session->AllPartitionsReadable(family->WantedPartitions)) {
-                family->SpecialSessions[session->Pipe] = session;
-                FamiliesRequireBalancing[family->Id] = family.get();
-            }
+        UncountCommonSession(*session);
+        for (auto partitionId : session->Partitions) {
+            SessionsByPartition[partitionId][session->Pipe] = session;
         }
-
-        for (auto& partitionId : session->Partitions) {
-            if (!FindFamily(partitionId)) {
+        for (auto partitionId : session->Partitions) {
+            auto* family = FindFamily(partitionId);
+            if (!family) {
                 CreateFamily({partitionId}, ctx);
+            } else if (family->IsLonely() && session->AllPartitionsReadable(family->Partitions)
+                    && session->AllPartitionsReadable(family->WantedPartitions)) {
+                family->AddSpecialSession(*session);
+                FamiliesRequireBalancing[family->Id] = family;
             }
         }
-    } else {
-        OrderedSessions.reset();
+    } else if (!session->CountedAsCommon) {
+        session->CountedAsCommon = true;
+        ++CommonSessionCount;
         WithCommonSessions = true;
     }
+    // The order key (SessionName) and WithGroups() may change on re-register; rebuild lazily.
+    OrderedSessions.reset();
 }
 
 
@@ -1182,74 +1205,20 @@ bool PartitionHasChildren(const TPartitionGraph& graph, ui32 partitionId) {
     return node && !node->DirectChildren.empty();
 }
 
-void TConsumer::UnregisterReadingSession(TSession* session, const TActorContext& ctx) {
-    auto pipe = session->Pipe;
-    Sessions.erase(session->Pipe);
-    if (!session->WithGroups()) {
-        OrderedSessions.reset();
-        WithCommonSessions = AnyOf(Sessions, [](const auto s) {
-            return !s.second->WithGroups();
-        });
+void TConsumer::UncountCommonSession(TSession& session) {
+    if (session.CountedAsCommon) {
+        session.CountedAsCommon = false;
+        Y_ENSURE(CommonSessionCount);
+        --CommonSessionCount;
+        WithCommonSessions = CommonSessionCount != 0;
     }
+}
 
-    std::vector<ui32> parentsToReleaseChildren;
-    for (auto* family : Snapshot(Families)) {
-        if (session != family->Session) {
-            continue;
-        }
-        for (auto partitionId : family->Partitions) {
-            auto* partition = GetPartition(partitionId);
-            if (!partition) {
-                continue;
-            }
-            if (partition->StopReading()) {
-                LOG_D("Finish was reset because the reading session disconnected", {"partitionId", partitionId},
-                    {"session", session->SessionName});
-                parentsToReleaseChildren.push_back(partitionId);
-            }
-        }
-    }
-
-    for (auto partitionId : parentsToReleaseChildren) {
-        GetPartitionGraph().Travers(partitionId, [&](ui32 childId) {
-            auto* childFamily = FindFamily(childId);
-            if (!childFamily || childFamily->Session == session) {
-                return true;
-            }
-            DestroyFamily(childFamily, ctx);
-            return true;
-        });
-    }
-
-    for (auto* family : Snapshot(Families)) {
-        family->SpecialSessions.erase(pipe);
-
-        if (session == family->Session) {
-            std::vector<ui32> roots;
-            roots.reserve(family->RootPartitions.size());
-            roots.insert(roots.end(), family->RootPartitions.begin(), family->RootPartitions.end());
-
-            TPartitionFamily::ETargetStatus targetStatus = family->TargetStatus;
-            if (AnyOf(roots, [&](ui32 rootId) { return !IsReadable(rootId); }) ||
-                    !family->CanAttach(family->WantedPartitions)) {
-                targetStatus = TPartitionFamily::ETargetStatus::Destroy;
-            }
-
-            if (family->Reset(targetStatus, ctx)) {
-                auto live = Families.find(family->Id);
-                if (live != Families.end() && live->second.get() == family) {
-                    UnreadableFamilies[family->Id] = family;
-                    FamiliesRequireBalancing.erase(family->Id);
-                }
-            } else {
-                for (auto& r : roots) {
-                    if (IsReadable(r) && !FindFamily(r)) {
-                        CreateFamily({r}, ctx);
-                    }
-                }
-            }
-        }
-    }
+void TConsumer::BeginUnregisterReadingSession(TSession& session) {
+    session.Disconnecting = true;
+    Sessions.erase(session.Pipe);
+    UncountCommonSession(session);
+    OrderedSessions.reset();
 }
 
 bool TConsumer::Unlock(const TActorId& sender, ui32 partitionId, const TActorContext& ctx) {
@@ -1582,9 +1551,8 @@ TString DebugStr(const absl::flat_hash_map<size_t, TPartitionFamily*>& values) {
     return sb;
 }
 
-std::vector<TPartitionFamily*> OrderFamilies(
-    const absl::flat_hash_map<size_t, TPartitionFamily*>& values
-) {
+template<typename TFamilies>
+std::vector<TPartitionFamily*> OrderFamilies(const TFamilies& values) {
     std::vector<TPartitionFamily*> result;
     result.reserve(values.size());
     for (auto& [_, v] : values) {
@@ -2085,14 +2053,11 @@ void TBalancer::Handle(TEvTabletPipe::TEvServerDisconnected::TPtr& ev, const TAc
 
         auto* consumer = GetConsumer(session->ClientId);
         if (consumer) {
-            consumer->UnregisterReadingSession(session.get(), ctx);
-
-            if (consumer->Sessions.empty()) {
-                Notify(consumer->ConsumerName, NKikimrPQ::TEvBalancingSubscribeNotify::FREE, ctx);
-                Consumers.erase(consumer->ConsumerName);
-            } else {
-                consumer->ScheduleBalance(ctx);
-            }
+            consumer->BeginUnregisterReadingSession(*session);
+            SessionCleanup = std::make_unique<TSessionCleanup>(*consumer, std::move(session));
+            Sessions.erase(it);
+            ScheduleContinuation(ctx);
+            return;
         }
 
         Sessions.erase(it);
@@ -2160,6 +2125,13 @@ void TBalancer::Handle(TEvPersQueue::TEvRegisterReadSession::TPtr& ev, const TAc
     }
 
     auto* session = jt->second.get();
+    if (!session->ClientId.empty() && session->ClientId != consumerName) {
+        auto response = std::make_unique<TEvPersQueue::TEvError>();
+        response->Record.SetCode(NPersQueue::NErrorCode::BAD_REQUEST);
+        response->Record.SetDescription(TStringBuilder() << "pipe is already registered for consumer \"" << session->ClientId << "\"");
+        ctx.Send(ev->Sender, std::move(response));
+        return;
+    }
     session->ClientId = r.GetClientId();
     session->SessionName = r.GetSession();
     session->Sender = ev->Sender;
@@ -2234,7 +2206,7 @@ void TBalancer::Handle(TEvPersQueue::TEvGetReadSessionsInfo::TPtr& ev, const TAc
             pi->SetPartition(partitionId);
 
             auto* family = consumer->FindFamily(partitionId);
-            if (family && family->Session && family->LockedPartitions.contains(partitionId)) {
+            if (family && family->Session && !family->Session->Disconnecting && family->LockedPartitions.contains(partitionId)) {
                 auto* session = family->Session;
 
                 pi->SetClientNode(session->ClientNode);
@@ -2279,18 +2251,33 @@ void TBalancer::Handle(TEvPersQueue::TEvStatusResponse::TPtr& ev, const TActorCo
 }
 
 void TBalancer::ProcessPendingStats(const TActorContext& ctx) {
-    LOG_D("ProcessPendingStats. PendingUpdates size", {"pendingUpdatesSize", PendingUpdates.size()});
+    if (PendingUpdates.empty()) {
+        return;
+    }
+    if (SessionCleanup || !DeferredActions.empty()) {
+        DeferredActions.emplace_back(std::move(PendingUpdates));
+        PendingUpdates.clear();
+        ScheduleContinuation(ctx);
+        return;
+    }
+    ApplyPendingStats(PendingUpdates, ctx);
+}
+
+void TBalancer::ApplyPendingStats(TPendingUpdates& updates, const TActorContext& ctx) {
+    LOG_D("ProcessPendingStats. PendingUpdates size", {"pendingUpdatesSize", updates.size()});
 
     GetPartitionGraph().Travers([&](ui32 id) {
-        for (auto& d : PendingUpdates[id]) {
-            if (d.Commited) {
-                SetCommittedState(d.Consumer, id, d.Generation, d.Cookie, ctx);
+        auto it = updates.find(id);
+        if (it != updates.end()) {
+            for (auto& d : it->second) {
+                if (d.Commited) {
+                    SetCommittedState(d.Consumer, id, d.Generation, d.Cookie, ctx);
+                }
             }
         }
         return true;
     });
-
-    PendingUpdates.clear();
+    updates.clear();
 }
 
 void TBalancer::Handle(TEvPersQueue::TEvBalancingSubscribe::TPtr& ev, const TActorContext& ctx) {

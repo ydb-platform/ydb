@@ -114,6 +114,44 @@ to other sessions.
 
 Finish, Started, and Commit events from an already dead pipe are dropped.
 
+## Disconnect cleanup and responsiveness
+
+A disconnect removes the session from the live session registry immediately.
+The balancer retains ownership of the session until cleanup has removed all
+family references. Read-session descriptions omit that disconnected session,
+even while its families are still being cleaned up.
+
+Cleanup uses the session's owned-family index and the reverse index of its
+eligible families. Explicit subscriptions also have a partition-to-session
+index, so rebuilding a single-partition family's candidates does not scan all
+sessions. Each family tracks all partition mappings pointing to it, including
+roots/wanted partitions during merge, so destruction does not scan the topic.
+
+Cleanup proceeds in separate steps: unlink explicit subscriptions and eligible
+families; clear Finish on owned partitions; release affected descendants; reset
+owned families. Descendant traversal is deduplicated and resumed across batches.
+When the last session disappears, family and partition-state destruction is
+also batched before destroying the consumer.
+
+A continuation processes at most 64 steps and checks a 1 ms time budget between
+steps. Family reset/release remains atomic: a very large family or a large set
+of matching explicit subscribers can exceed that time budget in one step.
+This is a cooperative budget, not a hard handler-duration guarantee.
+
+While cleanup is in progress, read-balancing mutations and configuration changes
+are queued in arrival order. Partition-statistics updates to the balancing state
+are queued at the point where a statistics round completes; metric collection
+and reporting continue. The queue is replayed in arrival order under the same
+budget, stopping early when a replayed disconnect starts the next cleanup.
+The MLP part of a reading-partition status request is applied immediately.
+Locations, topic status, session descriptions, and tablet lifecycle events remain
+serviceable between batches. This preserves the synchronous algorithm's ordering
+without exposing partially cleaned state to subsequent balancing operations.
+
+The continuation and indexes are in-memory state only. A tablet restart discards
+them. Registration after the last session's cleanup creates a fresh consumer,
+with the Finish/Commit semantics described above.
+
 ## Read session
 
 "Auto-partitioning support" for a session in the code is the `ScaleAwareSDK`

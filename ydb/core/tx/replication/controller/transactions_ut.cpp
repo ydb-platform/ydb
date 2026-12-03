@@ -253,7 +253,9 @@ Y_UNIT_TEST_SUITE(ReplicationTransactions) {
     Y_UNIT_TEST(RowConsistencyDoesNotReportGlobalTransactions) {
         TTransactionsEnv env(false);
         auto response = env.Send<TEvController::TEvDescribeReplicationResult>(env.TabletId, env.Request());
-        UNIT_ASSERT(!response->Get()->Record.HasTransactions());
+        const auto& record = response->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(ui32(record.GetStatus()), ui32(NKikimrReplication::TEvDescribeReplicationResult::SUCCESS));
+        UNIT_ASSERT(!record.HasTransactions());
         UNIT_ASSERT(!env.SdkTransactions(false));
         UNIT_ASSERT(!env.SdkTransactions(true));
     }

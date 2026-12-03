@@ -18,6 +18,8 @@
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/testing/unittest/tests_data.h>
 
+#include <util/stream/str.h>
+
 #include <grpcpp/server_builder.h>
 #include <utility>
 
@@ -358,7 +360,9 @@ Y_UNIT_TEST_SUITE(IamDelegationProxyRegistration) {
             Runtime->Send(Proxy, Sender, new NMon::TEvHttpInfo(request));
             auto reply = Runtime->GrabEdgeEvent<NMon::TEvHttpInfoRes>(Sender, TDuration::Seconds(10));
             UNIT_ASSERT(reply);
-            return reply->Get()->Answer;
+            TStringStream output;
+            reply->Get()->Output(output);
+            return output.Str();
         }
     };
 

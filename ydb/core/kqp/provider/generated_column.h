@@ -29,6 +29,8 @@ bool CanEvaluateDefaultAtCompileTime(const TExprNode& expression);
 // Identifies callables that require table, file or session context.
 bool IsNonRowColumnNode(const TExprNode& node);
 
+bool IsColumnReference(const TExprNode& node, const TExprNode* rowArg);
+
 // Collects named reads from a scalar column expression's row argument.
 void CollectColumnRefs(const TExprNode& body, const TExprNode* rowArg, THashSet<TString>& refs);
 

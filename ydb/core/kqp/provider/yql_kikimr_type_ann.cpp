@@ -1,4 +1,5 @@
 #include "generated_column.h"
+#include "row_expression_determinism.h"
 #include "yql_kikimr_provider_impl.h"
 #include "yql_kikimr_settings.h"
 #include "yql_kikimr_type_ann_pg.h"
@@ -388,6 +389,11 @@ IGraphTransformer::TStatus ValidateColumnExprType(const TKikimrColumnMetadata& c
         auto status = TryConvertTo(scratch, columnType, ctx, typeCtx);
         if (status == IGraphTransformer::TStatus::Error) {
             ctx.AddError(TIssue(ctx.GetPosition(lambda.Pos()), typeMismatch()));
+            return IGraphTransformer::TStatus::Error;
+        }
+        if (generated && scratch != lambda.TailPtr()
+            && !ReportGeneratedColumnDeterminism(CheckResolvedRowExpression(*scratch, &typeCtx), column.Name, ctx))
+        {
             return IGraphTransformer::TStatus::Error;
         }
     }
@@ -1027,6 +1033,11 @@ namespace {
                 return IGraphTransformer::TStatus::Error;
             }
 
+            const auto finding = AnalyzeRowExpression(lambda->Tail(), lambda->Head().Head(), &typeCtx);
+            if (!ReportGeneratedColumnDeterminism(finding, columnName, ctx)) {
+                return IGraphTransformer::TStatus::Error;
+            }
+
             THashSet<TString> refs;
             CollectColumnRefs(lambda->Tail(), &lambda->Head().Head(), refs);
 
@@ -1068,6 +1079,10 @@ namespace {
             if (!lambda->GetTypeAnn()) {
                 ctx.AddError(TIssue(ctx.GetPosition(create.Pos()), TStringBuilder()
                     << "Failed to infer the type of generated column " << columnName));
+                return IGraphTransformer::TStatus::Error;
+            }
+
+            if (!ReportGeneratedColumnDeterminism(CheckResolvedRowExpression(lambda->Tail(), &typeCtx), columnName, ctx)) {
                 return IGraphTransformer::TStatus::Error;
             }
 

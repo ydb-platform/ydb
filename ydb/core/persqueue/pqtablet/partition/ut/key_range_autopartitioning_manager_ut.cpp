@@ -3,9 +3,12 @@
 #include <ydb/core/persqueue/pqtablet/partition/key_range_autopartitioning_manager.h>
 #include <ydb/core/persqueue/public/partition_key_range/partition_key_range.h>
 #include <ydb/core/protos/pqconfig.pb.h>
+#include <yql/essentials/parser/pg_wrapper/interface/type_desc.h>
 
 #include <library/cpp/testing/gtest/gtest.h>
 #include <library/cpp/time_provider/time_provider.h>
+
+#include <util/string/cast.h>
 
 #include <optional>
 
@@ -46,6 +49,21 @@ TPartitionKeyRange MakeRange(std::optional<ui64> from, std::optional<ui64> to) {
     return range;
 }
 
+const NPg::ITypeDesc* GetPgNumericTypeDesc() {
+    return NPg::TypeDescFromPgTypeName("pgnumeric");
+}
+
+TSerializedCellVec MakePgKey(const TString& binary) {
+    const TVector<TCell> cells = {TCell(binary.data(), binary.size())};
+    return TSerializedCellVec(TSerializedCellVec::Serialize(cells));
+}
+
+TSerializedCellVec MakePgNumericKey(ui64 value) {
+    const auto binary = NPg::PgNativeBinaryFromNativeText(ToString(value), GetPgNumericTypeDesc());
+    Y_ENSURE(!binary.Error, *binary.Error);
+    return MakePgKey(binary.Str);
+}
+
 class TKeyRangeAutopartitioningManagerTest : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -80,6 +98,18 @@ protected:
     static void WriteKeys(IAutopartitioningManager& manager, ui64 from, ui64 to, ui64 bytesPerKey) {
         for (ui64 key = from; key < to; ++key) {
             manager.OnWrite("ds1", bytesPerKey, 1, MakeKey(key).GetBuffer());
+        }
+    }
+
+    void SetPgNumericKeySchema() {
+        auto* keyComponent = Config.MutablePartitionKeySchema(0);
+        keyComponent->SetTypeId(NScheme::NTypeIds::Pg);
+        keyComponent->MutableTypeInfo()->SetPgTypeId(NPg::PgTypeIdFromTypeDesc(GetPgNumericTypeDesc()));
+    }
+
+    static void WritePgNumericKeys(IAutopartitioningManager& manager, ui64 from, ui64 to, ui64 bytesPerKey) {
+        for (ui64 key = from; key < to; ++key) {
+            manager.OnWrite("ds1", bytesPerKey, 1, MakePgNumericKey(key).GetBuffer());
         }
     }
 
@@ -187,6 +217,22 @@ TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldNotSplitWhenWrittenKeysAreNot
 
     // then
     EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NORMAL);
+}
+
+TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldIgnoreMalformedPgKeyWhenChoosingSplitBoundary) {
+    // given
+    SetPgNumericKeySchema();
+    auto manager = CreateManager();
+    WritePgNumericKeys(*manager, 1, 50, 16);
+    manager->OnWrite("ds1", 1024, 1, MakePgKey("\xff\xff\xff").GetBuffer());
+    WritePgNumericKeys(*manager, 50, 100, 16);
+
+    // when
+    const auto status = manager->GetScaleStatus(NKikimrPQ::EScaleStatus::NORMAL);
+
+    // then
+    EXPECT_EQ(status, NKikimrPQ::EScaleStatus::NEED_SPLIT);
+    EXPECT_EQ(manager->SplitBoundary(), MakePgNumericKey(50).GetBuffer());
 }
 
 TEST_F(TKeyRangeAutopartitioningManagerTest, ShouldNotSplitWhenLoadIsBelowThreshold) {

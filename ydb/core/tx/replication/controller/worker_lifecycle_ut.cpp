@@ -27,6 +27,34 @@ namespace NKikimr::NReplication::NController {
 Y_UNIT_TEST_SUITE(WorkerLifecycle) {
     using namespace NTestHelpers;
 
+    ui32 WaitForControllerGeneration(TTestActorRuntime& runtime, ui64 controllerId, ui32 after) {
+        const auto edge = runtime.AllocateEdgeActor();
+        const auto deadline = TMonotonic::Now() + TDuration::Seconds(30);
+        ui32 generation = 0;
+        for (auto now = TMonotonic::Now(); now < deadline; now = TMonotonic::Now()) {
+            runtime.Send(new IEventHandle(MakeStateStorageProxyID(), edge,
+                new TEvStateStorage::TEvLookup(controllerId, 0)));
+            const auto info = runtime.GrabEdgeEvent<TEvStateStorage::TEvInfo>(edge, deadline - now);
+            if (info && info->Get()->Status == NKikimrProto::OK) {
+                generation = info->Get()->CurrentGeneration;
+                if (generation > after) {
+                    break;
+                }
+            }
+            Sleep(TDuration::MilliSeconds(100));
+        }
+        UNIT_ASSERT_GT_C(generation, after, "Controller " << controllerId);
+        return generation;
+    }
+
+    // RebootTablet waits for TEvBoot through the dispatcher, which is unavailable with real threads.
+    void RebootControllerAndWait(TTestActorRuntime& runtime, ui64 controllerId, const TActorId& sender) {
+        const ui32 before = WaitForControllerGeneration(runtime, controllerId, 0);
+        ForwardToTablet(runtime, controllerId, sender, new TEvents::TEvPoisonPill());
+        WaitForControllerGeneration(runtime, controllerId, before);
+        InvalidateTabletResolverCache(runtime, controllerId);
+    }
+
     struct TTransferErrorCounters {
         std::atomic<ui32> Starts{0};
         std::atomic<ui32> DataErrors{0};
@@ -175,21 +203,7 @@ Y_UNIT_TEST_SUITE(WorkerLifecycle) {
             Sleep(TDuration::Seconds(2));
             checkError();
 
-            const auto lookupEdge = runtime.AllocateEdgeActor();
-            auto generation = [&]() {
-                runtime.Send(new IEventHandle(MakeStateStorageProxyID(), lookupEdge,
-                    new TEvStateStorage::TEvLookup(controllerId, 0)));
-                auto info = runtime.GrabEdgeEvent<TEvStateStorage::TEvInfo>(lookupEdge);
-                return info && info->Get()->Status == NKikimrProto::OK ? info->Get()->CurrentGeneration : 0;
-            };
-            const auto beforeRestart = generation();
-            ForwardToTablet(runtime, controllerId, env.GetSender(), new TEvents::TEvPoisonPill());
-            const auto rebootDeadline = TInstant::Now() + TDuration::Seconds(30);
-            while (TInstant::Now() < rebootDeadline && generation() <= beforeRestart) {
-                Sleep(TDuration::MilliSeconds(100));
-            }
-            UNIT_ASSERT_GT(generation(), beforeRestart);
-            InvalidateTabletResolverCache(runtime, controllerId);
+            RebootControllerAndWait(runtime, controllerId, env.GetSender());
             Sleep(TDuration::Seconds(2));
             checkError();
             Cerr << "KIKIMR-27525 local=" << Local << " internal=" << InternalDecompression
@@ -205,14 +219,12 @@ Y_UNIT_TEST_SUITE(WorkerLifecycle) {
     struct TSetup {
         TEnv<> Env;
         TActorId Service;
-        TActorId LookupEdge;
         ui64 ControllerId = 0;
         TString StreamPath;
         TWorkerId Root{0, 0, 0};
 
         explicit TSetup(bool mockService = true) {
             auto& runtime = Env.GetRuntime();
-            LookupEdge = runtime.AllocateEdgeActor();
             runtime.SetLogPriority(NKikimrServices::REPLICATION_CONTROLLER, NLog::PRI_TRACE);
             runtime.SetLogPriority(NKikimrServices::REPLICATION_SERVICE, NLog::PRI_DEBUG);
 
@@ -304,31 +316,15 @@ Y_UNIT_TEST_SUITE(WorkerLifecycle) {
             return count;
         }
 
-        ui32 Generation() {
-            auto& runtime = Env.GetRuntime();
-            runtime.Send(new IEventHandle(MakeStateStorageProxyID(), LookupEdge, new TEvStateStorage::TEvLookup(ControllerId, 0)));
-            const auto ev = runtime.GrabEdgeEvent<TEvStateStorage::TEvInfo>(LookupEdge);
-            return ev && ev->Get()->Status == NKikimrProto::OK ? ev->Get()->CurrentGeneration : 0;
-        }
-
-        // RebootTablet() waits for TEvBoot via the test dispatcher, which does not work with real threads
         void RebootController() {
-            auto& runtime = Env.GetRuntime();
-            const auto generation = Generation();
-            ForwardToTablet(runtime, ControllerId, Env.GetSender(), new TEvents::TEvPoisonPill());
-            for (int i = 0; i < 300 && Generation() <= generation; ++i) {
-                Sleep(TDuration::MilliSeconds(100));
-            }
-            UNIT_ASSERT_GT(Generation(), generation);
-            InvalidateTabletResolverCache(runtime, ControllerId);
+            RebootControllerAndWait(Env.GetRuntime(), ControllerId, Env.GetSender());
         }
 
         // Takes over the real service's session as if it were the current controller
         // generation, so DataEnd goes to the returned edge instead of the controller.
         TActorId HijackServiceSession() {
             auto& runtime = Env.GetRuntime();
-            const auto generation = Generation();
-            UNIT_ASSERT_GT(generation, 0);
+            const auto generation = WaitForControllerGeneration(runtime, ControllerId, 0);
 
             const auto edge = runtime.AllocateEdgeActor();
             runtime.Send(new IEventHandle(MakeReplicationServiceId(runtime.GetNodeId(0)), edge,

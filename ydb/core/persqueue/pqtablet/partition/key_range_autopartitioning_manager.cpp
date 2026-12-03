@@ -2,7 +2,8 @@
 #include "key_range_partition_key.h"
 
 #include <ydb/core/base/appdata_fwd.h>
-#include <ydb/core/persqueue/common/partitioning_keys_manager.h>
+#include <ydb/core/persqueue/common/partitioning_keys_manager_impl.h>
+#include <ydb/core/persqueue/pqtablet/common/logging.h>
 #include <ydb/core/persqueue/public/partition_key_range/partition_key_range.h>
 #include <ydb/core/persqueue/public/utils.h>
 #include <ydb/library/actors/core/log.h>
@@ -12,6 +13,8 @@
 #include <util/generic/utility.h>
 
 #include <optional>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::PERSQUEUE
 
 namespace NKikimr::NPQ {
 
@@ -25,7 +28,7 @@ TPartitionKeyRange GetPartitionKeyRange(const NKikimrPQ::TPQTabletConfig& config
     return TPartitionKeyRange::Parse(partition->GetKeyRange());
 }
 
-class TKeyRangeAutopartitioningManager : public IAutopartitioningManager {
+class TKeyRangeAutopartitioningManager : public IAutopartitioningManager, public TLogPrefix {
     static constexpr size_t Precision = 100;
     static constexpr size_t MaxSketchCount = 10;
     static constexpr TDuration SplitBoundaryTtl = TDuration::Seconds(1);
@@ -33,10 +36,17 @@ class TKeyRangeAutopartitioningManager : public IAutopartitioningManager {
 public:
     TKeyRangeAutopartitioningManager(const NKikimrPQ::TPQTabletConfig& config, ui32 partitionId)
         : Config(config)
+        , PartitionId(partitionId)
         , KeyTypes(MakePartitionKeyTypes(config))
         , Range(GetPartitionKeyRange(config, partitionId))
     {
         RecreateWindows();
+    }
+
+    TStructuredMessage LogPrefix() const override {
+        return YDB_LOG_CREATE_MESSAGE(
+            {"className", "TKeyRangeAutopartitioningManager"},
+            {"partition", PartitionId});
     }
 
     void OnWrite(const TString&, ui64 bytes, ui64, const TString& key) override {
@@ -52,11 +62,21 @@ public:
     }
 
     void CleanUp() override {
-        WrittenKeys->RemoveOldSketches(TAppData::TimeProvider->Now());
+        WrittenKeys->CleanUp(TAppData::TimeProvider->Now());
     }
 
     NKikimrPQ::EScaleStatus GetScaleStatus(NKikimrPQ::EScaleStatus) override {
-        if (!CanSplit() || !IsOverloaded()) {
+        if (!CanSplit()) {
+            ResetSplitBoundary();
+            return NKikimrPQ::EScaleStatus::NORMAL;
+        }
+        const double writeLoadPercent = GetWriteLoadPercent();
+        const bool overloaded = writeLoadPercent >= Config.GetPartitionStrategy().GetScaleUpPartitionWriteSpeedThresholdPercent();
+        LOG_D("TKeyRangeAutopartitioningManager::GetScaleStatus",
+            {"writeLoadPercent", writeLoadPercent},
+            {"overloaded", overloaded});
+        if (!overloaded) {
+            ResetSplitBoundary();
             return NKikimrPQ::EScaleStatus::NORMAL;
         }
         const auto now = TAppData::TimeProvider->Now();
@@ -94,22 +114,32 @@ private:
             && strategy.GetScaleThresholdSeconds();
     }
 
-    bool IsOverloaded() const {
-        const auto& strategy = Config.GetPartitionStrategy();
-        const double writeLoadPercent = WrittenBytes->GetValue() * 100.0 / strategy.GetScaleThresholdSeconds()
+    double GetWriteLoadPercent() const {
+        return WrittenBytes->GetValue() * 100.0 / Config.GetPartitionStrategy().GetScaleThresholdSeconds()
             / Config.GetPartitionConfig().GetWriteSpeedInBytesPerSecond();
-        return writeLoadPercent >= strategy.GetScaleUpPartitionWriteSpeedThresholdPercent();
     }
 
     std::optional<TString> FindSplitBoundary(TInstant now) {
         if (!WrittenKeys->MoreThanOneKey(now - GetWindow(Config))) {
+            LOG_D("TKeyRangeAutopartitioningManager::FindSplitBoundary fewer than two keys in the window");
             return std::nullopt;
         }
         const auto median = WrittenKeys->GetMedianKey(now);
-        if (median.Key.GetCells().empty() || !median.IsStrictlyInside(Range)) {
+        if (median.GetCells().empty()) {
+            LOG_D("TKeyRangeAutopartitioningManager::FindSplitBoundary no median key in the window");
             return std::nullopt;
         }
-        return median.Key.GetBuffer();
+        if (!median.IsStrictlyInside(Range)) {
+            LOG_D("TKeyRangeAutopartitioningManager::FindSplitBoundary median key is not strictly inside the partition range");
+            return std::nullopt;
+        }
+        LOG_D("TKeyRangeAutopartitioningManager::FindSplitBoundary split at the median key");
+        return median.GetBuffer();
+    }
+
+    void ResetSplitBoundary() {
+        Boundary.reset();
+        BoundaryTime = TInstant::Zero();
     }
 
     void RecreateWindows() {
@@ -119,6 +149,7 @@ private:
     }
 
     const NKikimrPQ::TPQTabletConfig& Config;
+    const ui32 PartitionId;
     const TVector<NScheme::TTypeInfo> KeyTypes;
     const TPartitionKeyRange Range;
 

@@ -162,8 +162,9 @@ struct TControllerSchema: NIceDb::Schema {
         using TColumns = TableColumns<ReplicationId, TargetId, WorkerId, HeartbeatVersionStep, HeartbeatVersionTxId>;
     };
 
-    // Freeze membership at the first schema report until every partition has
-    // crossed the same record. These rows outlive the live Workers rows.
+    // Take membership at the first schema report and follow partition splits
+    // until every partition has crossed the same record. These rows outlive
+    // the live Workers rows.
     struct SchemaBarrierWorkers: Table<8> {
         struct ReplicationId: Column<1, NScheme::NTypeIds::Uint64> {};
         struct TargetId: Column<2, NScheme::NTypeIds::Uint64> {};

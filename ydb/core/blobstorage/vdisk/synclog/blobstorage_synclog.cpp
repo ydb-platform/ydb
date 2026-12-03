@@ -190,6 +190,10 @@ namespace NKikimr {
                 ActiveActors.Insert(aid, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
             }
 
+            void Handle(TEvSyncLogReserveFullSync::TPtr& ev) {
+                Send(ev->Forward(KeeperId));
+            }
+
             void Handle(TEvSyncLogPut::TPtr &ev, const TActorContext &ctx) {
                 ++SlCtx->IFaceMonGroup.SyncPutMsgs();
                 YDB_LOG_DEBUG_CTX(ctx, VDISKP(SlCtx->VCtx->VDiskLogPrefix, "Handle(TEvSyncLogPut): recs# %s", ev->Get()->GetRecs().ToString().data()));
@@ -305,6 +309,7 @@ namespace NKikimr {
             }
 
             STRICT_STFUNC(StateFunc,
+                hFunc(TEvSyncLogReserveFullSync, Handle)
                 HFunc(TEvSyncLogPut, Handle)
                 HFunc(TEvSyncLogPutSst, Handle)
                 HFunc(TEvSyncLogCommitDone, Handle)

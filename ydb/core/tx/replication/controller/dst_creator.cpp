@@ -461,9 +461,6 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         TxBody.SetWorkingDir(path.first);
         TxBody.MutableCreatePersQueueGroup()->SetName(path.second);
 
-        // Initial roots must match the source, independently of its autoscaling minimum.
-        TxBody.MutableCreatePersQueueGroup()->SetTotalGroupCount(rootPartitions);
-
         // Start mirroring only after the controller has persisted the destination id.
         TxBody.MutableCreatePersQueueGroup()->MutablePQTabletConfig()
             ->SetReplicationSourceConsumer(TopicMirror.Config->GetConsumer());

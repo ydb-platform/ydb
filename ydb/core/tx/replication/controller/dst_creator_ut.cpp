@@ -2025,6 +2025,11 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         Ydb::Topic::DescribeTopicResult topic;
         (*topic.mutable_attributes())["_federation_account"] = "account";
         topic.mutable_partitioning_settings()->set_min_active_partitions(2);
+        for (ui32 id = 0; id < 2; ++id) {
+            auto* partition = topic.add_partitions();
+            partition->set_partition_id(id);
+            partition->set_active(true);
+        }
         topic.mutable_retention_period()->set_seconds(3600);
         topic.set_partition_write_speed_bytes_per_second(1048576);
         topic.set_partition_total_read_speed_bytes_per_second(2097152);

@@ -114,6 +114,16 @@ namespace NKikimr::NDataShard {
             TString& error, bool allowEmpty = false,
             const std::atomic<bool>* cancelled = nullptr);
 
+        // MVCC state is private to each tablet view; immutable graph storage
+        // and its memory reservation live until the last view is released.
+        std::unique_ptr<THnswIndex> CreateView(TRowVersion base,
+            std::shared_ptr<THnswIndexChanges> changes,
+            TRowVersion upper = TRowVersion::Max()) const;
+        bool SharesGraphWith(const THnswIndex& other) const;
+        bool HasGraphReservation() const;
+        size_t GraphUseCount() const;
+        void SetGraphReservation(std::shared_ptr<void> reservation, bool deferDeletion = false);
+
         // Portable graph-only snapshot. Journals and transaction-local changes
         // are separate. Loading restores topology without running construction.
         void SaveGraph(std::ostream& output) const;

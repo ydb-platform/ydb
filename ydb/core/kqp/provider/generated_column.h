@@ -11,6 +11,17 @@
 
 namespace NYql {
 
+namespace NGeneratedColumnConstraint {
+
+// SQL emits (context, expression, storage). Type annotation appends dependencies.
+inline constexpr size_t ExpressionIndex = 1;
+inline constexpr size_t StorageIndex = 2;
+inline constexpr size_t ParsedSize = 3;
+inline constexpr size_t DependenciesIndex = ParsedSize;
+inline constexpr size_t AnnotatedSize = ParsedSize + 1;
+
+} // namespace NGeneratedColumnConstraint
+
 // Wraps a raw GENERATED expression body in the SELECT envelope.
 TString AssembleGeneratedQuery(const TString& exprBody);
 

@@ -907,6 +907,40 @@ TConnectionData GetDataFromConnectionString(const std::string& connectionString)
         return PrepareUnsupported<TGenericResult>(#name); \
     }
 
+void FillExpectedTableSchema(NKikimrSchemeOp::TTableDescription& expected, const NKikimrKqp::TKqpTableMetadataProto& metadata,
+    const NKikimrSchemeOp::TTableDescription& alter)
+{
+    // Keep the known table identity, primary key and expression dependencies for revalidation.
+    expected.SetName(metadata.GetName());
+    if (metadata.GetSchemaVersion()) {
+        const auto& id = metadata.GetPathId();
+        TPathId(id.GetOwnerId(), id.GetTableId()).ToProto(expected.MutablePathId());
+    }
+
+    THashSet<TString> dependencies;
+    for (const auto& column : alter.GetColumns()) {
+        for (const auto& name : column.GetDefaultFromExpression().GetDependencyColumnNames()) {
+            dependencies.insert(name);
+        }
+    }
+
+    for (const auto& column : metadata.GetColumns()) {
+        if (!dependencies.contains(column.GetName())) {
+            continue;
+        }
+        auto& copy = *expected.AddColumns();
+        copy.SetName(column.GetName());
+        copy.SetId(column.GetId());
+        copy.SetTypeId(column.GetTypeId());
+        if (column.HasTypeInfo()) {
+            copy.MutableTypeInfo()->CopyFrom(column.GetTypeInfo());
+        }
+        copy.SetNotNull(column.GetNotNull());
+    }
+
+    expected.MutableKeyColumnNames()->CopyFrom(metadata.GetKeyColunmNames());
+}
+
 class TKqpGatewayProxy : public IKikimrGateway {
 public:
     TKqpGatewayProxy(const TIntrusivePtr<IKqpGateway>& gateway,
@@ -1438,19 +1472,17 @@ public:
                     return;
                 }
 
-                auto &phyQuery =
-                    *sessionCtx->Query().PreparingQuery->MutablePhysicalQuery();
-                // Preceding schema transactions may advance the table version before this ALTER.
+                auto& phyQuery = *sessionCtx->Query().PreparingQuery->MutablePhysicalQuery();
+                // Earlier DDL may advance the table version.
                 const bool hasPriorSchemeTx = alterReq.has_table_metadata()
                     && AnyOf(phyQuery.GetTransactions(), [](const auto& prior) {
                         return prior.GetType() == NKqpProto::TKqpPhyTx::TYPE_SCHEME;
                     });
-                auto &phyTx = *phyQuery.AddTransactions();
+
+                auto& phyTx = *phyQuery.AddTransactions();
                 phyTx.SetType(NKqpProto::TKqpPhyTx::TYPE_SCHEME);
 
                 NKikimrSchemeOp::TModifyScheme modifyScheme;
-
-
                 const TPathId invalidPathId;
                 Ydb::StatusIds::StatusCode code;
                 TString error;
@@ -1462,43 +1494,16 @@ public:
                     return;
                 }
 
-                if (alterReq.has_table_metadata() && alterReq.table_metadata().GetSchemaVersion() && !hasPriorSchemeTx) {
+                if (alterReq.has_table_metadata()) {
                     const auto& metadata = alterReq.table_metadata();
-                    const TPathId pathId(metadata.GetPathId().GetOwnerId(), metadata.GetPathId().GetTableId());
-                    pathId.ToProto(modifyScheme.MutableAlterTable()->MutablePathId());
-                    auto& applyIf = *modifyScheme.AddApplyIf();
-                    applyIf.SetPathId(pathId.LocalPathId);
-                    applyIf.SetPathOwnerId(pathId.OwnerId);
-                    applyIf.SetPathVersion(metadata.GetSchemaVersion());
-                    applyIf.SetCheckEntityVersion(true);
-                } else if (alterReq.has_table_metadata()) {
-                    const auto& metadata = alterReq.table_metadata();
-                    auto& expected = *phyTx.MutableSchemeOperation()->MutableExpectedTableSchema();
-                    expected.SetName(metadata.GetName());
-                    if (metadata.GetSchemaVersion()) {
-                        TPathId(metadata.GetPathId().GetOwnerId(), metadata.GetPathId().GetTableId())
-                            .ToProto(expected.MutablePathId());
+                    if (metadata.GetSchemaVersion() && !hasPriorSchemeTx) {
+                        const auto& id = metadata.GetPathId();
+                        const TPathId pathId(id.GetOwnerId(), id.GetTableId());
+                        NSchemeHelpers::SetAlterTableVersionGuard(modifyScheme, pathId, metadata.GetSchemaVersion());
+                    } else {
+                        auto& expected = *phyTx.MutableSchemeOperation()->MutableExpectedTableSchema();
+                        FillExpectedTableSchema(expected, metadata, modifyScheme.GetAlterTable());
                     }
-                    THashSet<TString> dependencies;
-                    for (const auto& column : modifyScheme.GetAlterTable().GetColumns()) {
-                        for (const auto& name : column.GetDefaultFromExpression().GetDependencyColumnNames()) {
-                            dependencies.insert(name);
-                        }
-                    }
-                    for (const auto& column : metadata.GetColumns()) {
-                        if (!dependencies.contains(column.GetName())) {
-                            continue;
-                        }
-                        auto& copy = *expected.AddColumns();
-                        copy.SetName(column.GetName());
-                        copy.SetId(column.GetId());
-                        copy.SetTypeId(column.GetTypeId());
-                        if (column.HasTypeInfo()) {
-                            copy.MutableTypeInfo()->CopyFrom(column.GetTypeInfo());
-                        }
-                        copy.SetNotNull(column.GetNotNull());
-                    }
-                    expected.MutableKeyColumnNames()->CopyFrom(metadata.GetKeyColunmNames());
                 }
 
                 if (buildSettings.has_column_build_operation()) {

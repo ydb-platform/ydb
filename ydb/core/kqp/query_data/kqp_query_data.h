@@ -182,6 +182,14 @@ public:
 };
 
 class TQueryData : NMiniKQL::ITerminator {
+public:
+    using TPtr = std::shared_ptr<TQueryData>;
+
+    struct TCreatedTable {
+        TString ActualPath;
+        ui64 CreateTxId;
+    };
+
 private:
     using TTypedUnboxedValue = std::pair<NKikimr::NMiniKQL::TType*, NUdf::TUnboxedValue>;
     using TNamedUnboxedValue = std::pair<const TString, TTypedUnboxedValue>;
@@ -209,19 +217,9 @@ private:
     TTxAllocatorState::TPtr AllocState;
     THashSet<ui32> BuiltResultIndexes;
     mutable TPartitionedParamMap PartitionedParams;
-
-public:
-    struct TCreatedTable {
-        TString Path;
-        ui64 CreateTxId;
-    };
-
-private:
     THashMap<TString, TCreatedTable> CreatedTables;
 
 public:
-    using TPtr = std::shared_ptr<TQueryData>;
-
     TQueryData(const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry,
         TIntrusivePtr<ITimeProvider> timeProvider, TIntrusivePtr<IRandomProvider> randomProvider);
     TQueryData(TTxAllocatorState::TPtr allocatorState);
@@ -242,8 +240,8 @@ public:
     void AddTxResults(ui32 txIndex, TVector<TKqpExecuterTxResult>&& results);
     void AddTxHolders(TVector<TKqpPhyTxHolder::TConstPtr>&& holders);
 
-    void RememberCreatedTable(TString logicalPath, TCreatedTable table) {
-        CreatedTables.insert_or_assign(std::move(logicalPath), std::move(table));
+    void RememberCreatedTable(TString canonicalLogicalPath, TCreatedTable table) {
+        CreatedTables.insert_or_assign(std::move(canonicalLogicalPath), std::move(table));
     }
 
     const TCreatedTable* FindCreatedTable(const TString& logicalPath) const {

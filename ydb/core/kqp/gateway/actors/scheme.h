@@ -38,13 +38,14 @@ public:
 
     void Bootstrap(const TActorContext& ctx) {
         const auto& scheme = this->Request->Record.GetTransaction().GetModifyScheme();
-        RetryOnSchemaChange = scheme.GetAlterTable().HasPathId()
+        AbortOnSchemaChange = scheme.GetAlterTable().HasPathId()
             && AnyOf(scheme.GetApplyIf(), [](const auto& condition) {
                 return condition.HasPathVersion() && condition.GetCheckEntityVersion();
             })
             && AnyOf(scheme.GetAlterTable().GetColumns(), [](const auto& column) {
                 return column.HasDefaultFromExpression();
             });
+
         TActorId txproxy = MakeTxProxyID();
         ctx.Send(txproxy, this->Request.Release(), 0, 0, NWilson::TTraceId(this->TraceId));
 
@@ -64,6 +65,7 @@ public:
 
         switch (status) {
             case TEvTxUserProxy::TResultStatus::ExecInProgress: {
+                // Use the proposed transaction ID after the completion notification.
                 PathCreateTxId = response.GetTxId();
                 ui64 schemeShardTabletId = response.GetSchemeShardTabletId();
                 IActor* pipeActor = NTabletPipe::CreateClient(ctx.SelfID, schemeShardTabletId);
@@ -111,6 +113,7 @@ public:
                     if (response.HasSchemeShardOperationId()) {
                         result.OperationId = response.GetSchemeShardOperationId();
                     }
+                    // An existing path keeps its original CREATE transaction ID.
                     result.PathCreateTxId = response.HasPathCreateTxId() ? response.GetPathCreateTxId() : response.GetTxId();
                     Promise.SetValue(std::move(result));
 
@@ -137,9 +140,8 @@ public:
                     Promise.SetValue(std::move(result));
                     this->Die(ctx);
                 } else {
-                    Promise.SetValue(NYql::NCommon::ResultFromIssues<TResult>(RetryOnSchemaChange
-                        ? NYql::TIssuesIds::KIKIMR_OPERATION_ABORTED : NYql::TIssuesIds::KIKIMR_SCHEME_ERROR,
-                        response.GetSchemeShardReason(), {}));
+                    const auto issueCode = AbortOnSchemaChange ? NYql::TIssuesIds::KIKIMR_OPERATION_ABORTED : NYql::TIssuesIds::KIKIMR_SCHEME_ERROR;
+                    Promise.SetValue(NYql::NCommon::ResultFromIssues<TResult>(issueCode, response.GetSchemeShardReason(), {}));
                     this->Die(ctx);
                 }
                 return;
@@ -192,13 +194,12 @@ public:
                     }
 
                     case NKikimrScheme::EStatus::StatusPreconditionFailed: {
-                        // Retry schema changes without masking unrelated precondition failures.
-                        const bool schemaChanged = RetryOnSchemaChange
-                            && (response.GetSchemeShardReason().StartsWith("fail user constraint in ApplyIf section:")
-                                || response.GetSchemeShardReason().StartsWith("fail user constraint: ApplyIf section:"));
-                        Promise.SetValue(NYql::NCommon::ResultFromIssues<TResult>(schemaChanged
-                            ? NYql::TIssuesIds::KIKIMR_OPERATION_ABORTED : NYql::TIssuesIds::KIKIMR_PRECONDITION_FAILED,
-                            response.GetSchemeShardReason(), {}));
+                        const auto& reason = response.GetSchemeShardReason();
+                        // SchemeShard emits both ApplyIf prefixes.
+                        const bool schemaChanged = AbortOnSchemaChange
+                            && (reason.StartsWith("fail user constraint in ApplyIf section:") || reason.StartsWith("fail user constraint: ApplyIf section:"));
+                        const auto issueCode = schemaChanged ? NYql::TIssuesIds::KIKIMR_OPERATION_ABORTED : NYql::TIssuesIds::KIKIMR_PRECONDITION_FAILED;
+                        Promise.SetValue(NYql::NCommon::ResultFromIssues<TResult>(issueCode, reason, {}));
                         this->Die(ctx);
                         return;
                     }
@@ -274,7 +275,7 @@ private:
     ui64 PathCreateTxId = 0;
     bool FailedOnAlreadyExists = false;
     bool SuccessOnNotExist = false;
-    bool RetryOnSchemaChange = false;
+    bool AbortOnSchemaChange = false;
 };
 
 } // namespace NKqp

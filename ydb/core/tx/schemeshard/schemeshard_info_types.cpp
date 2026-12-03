@@ -29,6 +29,7 @@
 #include <contrib/libs/zstd/include/zstd.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/is_in.h>
 
 namespace {
 
@@ -524,6 +525,59 @@ ui32 TTableInfo::GetColumnIdByNameSlow(const TString& columnName) const {
     return InvalidColumnId;
 }
 
+namespace {
+
+bool ValidateGeneratedColumnDependencies(
+    const TTableInfo* source,
+    const NKikimrSchemeOp::TTableDescription& op,
+    const TMap<ui32, TTableInfo::TColumn>& alteredColumns,
+    const THashMap<TString, ui32>& colName2Id,
+    TString& errStr)
+{
+    const auto* unchangedTtl = source && !op.HasTTLSettings() && source->TTLSettings().HasEnabled()
+        ? &source->TTLSettings().GetEnabled()
+        : nullptr;
+
+    // KQP infers dependencies from SQL. Other producers must supply names matching ExprText.
+    for (const auto& column : op.GetColumns()) {
+        if (!column.HasDefaultFromExpression() || column.GetDefaultFromExpression().GetWritable()) {
+            continue;
+        }
+
+        const auto& columnName = column.GetName();
+        for (const auto& dependency : column.GetDefaultFromExpression().GetDependencyColumnNames()) {
+            if (dependency == columnName) {
+                errStr = TStringBuilder() << "Generated column " << columnName << " can not reference itself";
+                return false;
+            }
+
+            const TTableInfo::TColumn* dependencyColumn = nullptr;
+            if (const auto* dependencyId = colName2Id.FindPtr(dependency)) {
+                // Pending changes take precedence, including drops.
+                dependencyColumn = alteredColumns.FindPtr(*dependencyId);
+                if (!dependencyColumn && source) {
+                    dependencyColumn = source->Columns.FindPtr(*dependencyId);
+                }
+            }
+            if (!dependencyColumn || dependencyColumn->IsDropped()) {
+                errStr = TStringBuilder() << "Generated column " << columnName << " references an unknown column: " << dependency;
+                return false;
+            }
+            if (dependencyColumn->IsGenerated()) {
+                errStr = TStringBuilder() << "Generated column " << columnName << " references another generated column: " << dependency;
+                return false;
+            }
+            if (unchangedTtl && dependency == unchangedTtl->GetColumnName()) {
+                errStr = Sprintf("Cannot enable TTL on column '%s': it is used by generated column '%s'", dependency.data(), columnName.data());
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+} // namespace
+
 TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
     TPtr source,
     NKikimrSchemeOp::TTableDescription& op,
@@ -717,24 +771,21 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                         continue;
                     }
 
-                    for (const auto& dependency : generatedDesc.GetDependencyColumnNames()) {
-                        if (dependency == colName) {
-                            errStr = Sprintf("Can't change nullability of column '%s': it is used by generated column '%s'", colName.c_str(),
-                                srcCol.Name.data());
-                            return nullptr;
-                        }
+                    if (IsIn(generatedDesc.GetDependencyColumnNames(), colName)) {
+                        errStr = Sprintf("Can't change nullability of column '%s': it is used by generated column '%s'",
+                            colName.c_str(), srcCol.Name.data());
+                        return nullptr;
                     }
                 }
+
                 for (const auto& generatedColumn : op.GetColumns()) {
                     if (!generatedColumn.HasDefaultFromExpression() || generatedColumn.GetDefaultFromExpression().GetWritable()) {
                         continue;
                     }
-                    for (const auto& dependency : generatedColumn.GetDefaultFromExpression().GetDependencyColumnNames()) {
-                        if (dependency == colName) {
-                            errStr = Sprintf("Can't change nullability of column '%s': it is used by generated column '%s'",
-                                colName.c_str(), generatedColumn.GetName().c_str());
-                            return nullptr;
-                        }
+                    if (IsIn(generatedColumn.GetDefaultFromExpression().GetDependencyColumnNames(), colName)) {
+                        errStr = Sprintf("Can't change nullability of column '%s': it is used by generated column '%s'",
+                            colName.c_str(), generatedColumn.GetName().c_str());
+                        return nullptr;
                     }
                 }
             }
@@ -974,23 +1025,20 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                 errStr = Sprintf("Can't drop TTL column: '%s', disable TTL first ", colName.data());
                 return nullptr;
             }
+
             for (const auto& [srcColId, srcCol] : source->Columns) {
                 NKikimrSchemeOp::TDefaultExpressionColumnDescription generatedDesc;
                 if (srcCol.IsDropped() || !srcCol.TryGetDefaultExpression(generatedDesc) || generatedDesc.GetWritable()) {
                     continue;
                 }
 
-                if (auto it = alterData->Columns.find(srcColId);
-                    it != alterData->Columns.end() && it->second.DeleteVersion == alterData->AlterVersion)
-                {
+                if (auto it = alterData->Columns.find(srcColId); it != alterData->Columns.end() && it->second.DeleteVersion == alterData->AlterVersion) {
                     continue;
                 }
 
-                for (const auto& dependency : generatedDesc.GetDependencyColumnNames()) {
-                    if (dependency == colName) {
-                        errStr = Sprintf("Can't drop column '%s': it is used by generated column '%s'", colName.data(), srcCol.Name.data());
-                        return nullptr;
-                    }
+                if (IsIn(generatedDesc.GetDependencyColumnNames(), colName)) {
+                    errStr = Sprintf("Can't drop column '%s': it is used by generated column '%s'", colName.data(), srcCol.Name.data());
+                    return nullptr;
                 }
             }
 
@@ -999,46 +1047,8 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
         }
     }
 
-    const auto* unchangedTtl = source && !op.HasTTLSettings() && source->TTLSettings().HasEnabled()
-        ? &source->TTLSettings().GetEnabled()
-        : nullptr;
-
-    // KQP infers the dependencies from SQL. Other producers must supply names matching ExprText.
-    for (const auto& column : op.GetColumns()) {
-        if (!column.HasDefaultFromExpression() || column.GetDefaultFromExpression().GetWritable()) {
-            continue;
-        }
-
-        const auto& columnName = column.GetName();
-        for (const auto& dependency : column.GetDefaultFromExpression().GetDependencyColumnNames()) {
-            if (dependency == columnName) {
-                errStr = TStringBuilder() << "Generated column " << columnName << " can not reference itself";
-                return nullptr;
-            }
-
-            const TColumn* dependencyColumn = nullptr;
-            if (auto it = colName2Id.find(dependency); it != colName2Id.end()) {
-                dependencyColumn = alterData->Columns.FindPtr(it->second);
-                if (!dependencyColumn && source) {
-                    dependencyColumn = source->Columns.FindPtr(it->second);
-                }
-            }
-            if (!dependencyColumn || dependencyColumn->IsDropped()) {
-                errStr = TStringBuilder() << "Generated column " << columnName
-                    << " references an unknown column: " << dependency;
-                return nullptr;
-            }
-            if (dependencyColumn->IsGenerated()) {
-                errStr = TStringBuilder() << "Generated column " << columnName
-                    << " references another generated column: " << dependency;
-                return nullptr;
-            }
-            if (unchangedTtl && dependency == unchangedTtl->GetColumnName()) {
-                errStr = Sprintf("Cannot enable TTL on column '%s': it is used by generated column '%s'",
-                    dependency.data(), columnName.data());
-                return nullptr;
-            }
-        }
+    if (!ValidateGeneratedColumnDependencies(source.Get(), op, alterData->Columns, colName2Id, errStr)) {
+        return nullptr;
     }
 
     if ((colName2Id.size() - op.DropColumnsSize()) > limits.MaxTableColumns) {

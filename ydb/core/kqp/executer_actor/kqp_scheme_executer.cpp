@@ -79,6 +79,39 @@ bool CheckAlterAccess(const NACLib::TUserToken& userToken, const NSchemeCache::T
     return true;
 }
 
+bool MatchesGeneratedAlterSchema(const NKikimrSchemeOp::TTableDescription& expected, const NSchemeCache::TSchemeCacheNavigate::TEntry& entry) {
+    THashMap<TString, const TSysTables::TTableColumnInfo*> columns;
+    size_t keyCount = 0;
+    for (const auto& [id, column] : entry.Columns) {
+        columns.emplace(column.Name, &column);
+        if (column.KeyOrder >= 0) {
+            if (static_cast<size_t>(column.KeyOrder) >= expected.KeyColumnNamesSize()
+                || expected.GetKeyColumnNames(column.KeyOrder) != column.Name)
+            {
+                return false;
+            }
+            ++keyCount;
+        }
+    }
+    if (keyCount != expected.KeyColumnNamesSize()) {
+        return false;
+    }
+
+    // Compare the dependencies only. Earlier ALTERs may change other columns.
+    for (const auto& column : expected.GetColumns()) {
+        const auto* actual = columns.Value(column.GetName(), nullptr);
+        const auto type = NScheme::TypeInfoModFromProtoColumnType(column.GetTypeId(), column.HasTypeInfo() ? &column.GetTypeInfo() : nullptr);
+        if (!actual || (column.GetId() && actual->Id != column.GetId())
+            || actual->PType != type.TypeInfo || actual->PTypeMod != type.TypeMod
+            || entry.NotNullColumns.contains(column.GetName()) != column.GetNotNull()
+            || (actual->DefaultExpression && actual->DefaultExpression->IsGenerated()))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 class TKqpSchemeExecuter : public TActorBootstrapped<TKqpSchemeExecuter> {
     struct TEvPrivate {
         enum EEv {
@@ -359,27 +392,35 @@ public:
         Become(&TKqpSchemeExecuter::ExecuteState);
     }
 
+    const TQueryData::TCreatedTable* FindTableCreatedForAlter(const NKikimrSchemeOp::TTableDescription& expected) const {
+        return !expected.HasPathId() && QueryData ? QueryData->FindCreatedTable(expected.GetName()) : nullptr;
+    }
+
+    void RequestGeneratedAlterSchema(const NKikimrSchemeOp::TTableDescription& expected) {
+        auto request = MakeHolder<NSchemeCache::TSchemeCacheNavigate>();
+        request->DatabaseName = Database;
+        if (UserToken && !UserToken->GetSerializedToken().empty()) {
+            request->UserToken = UserToken;
+        }
+
+        const auto* created = FindTableCreatedForAlter(expected);
+        const auto& targetPath = created ? created->ActualPath : expected.GetName();
+        auto& entry = request->ResultSet.emplace_back();
+        entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpTable;
+        entry.Path = SplitPath(targetPath);
+        entry.ShowPrivatePath = IsSessionsDirPath(Database, targetPath);
+        entry.SyncVersion = true;
+
+        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()), 0, 0, NWilson::TTraceId(TraceId));
+        Become(&TKqpSchemeExecuter::ExecuteState);
+    }
+
     void MakeSchemeOperationRequest() {
         using TRequest = TEvTxUserProxy::TEvProposeTransaction;
 
         const auto& schemeOp = PhyTx->GetSchemeOperation();
         if (schemeOp.HasExpectedTableSchema() && !BoundGeneratedAlter) {
-            auto request = MakeHolder<NSchemeCache::TSchemeCacheNavigate>();
-            request->DatabaseName = Database;
-            if (UserToken && !UserToken->GetSerializedToken().empty()) {
-                request->UserToken = UserToken;
-            }
-            auto& entry = request->ResultSet.emplace_back();
-            entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpTable;
-            const auto& expected = schemeOp.GetExpectedTableSchema();
-            const auto* created = !expected.HasPathId() && QueryData ? QueryData->FindCreatedTable(expected.GetName()) : nullptr;
-            const auto& targetPath = created ? created->Path : expected.GetName();
-            entry.Path = SplitPath(targetPath);
-            entry.ShowPrivatePath = IsSessionsDirPath(Database, targetPath);
-            entry.SyncVersion = true;
-            Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()),
-                0, 0, NWilson::TTraceId(TraceId));
-            Become(&TKqpSchemeExecuter::ExecuteState);
+            RequestGeneratedAlterSchema(schemeOp.GetExpectedTableSchema());
             return;
         }
 
@@ -1445,6 +1486,7 @@ public:
                 NYql::TIssuesIds::KIKIMR_OPERATION_ABORTED,
                 "Table schema changed while adding a generated column; retry the ALTER TABLE."));
         };
+
         if (navigate.ResultSet.size() != 1) {
             return schemaChanged();
         }
@@ -1452,7 +1494,8 @@ public:
         if (entry.Status == NSchemeCache::TSchemeCacheNavigate::EStatus::AccessDenied) {
             return ReplyErrorAndDie(Ydb::StatusIds::UNAUTHORIZED, NYql::TIssue("Unauthorized"));
         }
-        const auto* created = !expected.HasPathId() && QueryData ? QueryData->FindCreatedTable(expected.GetName()) : nullptr;
+
+        const auto* created = FindTableCreatedForAlter(expected);
         const bool sameTable = expected.HasPathId()
             ? TPathId::FromProto(expected.GetPathId()) == entry.TableId.PathId
             : created && entry.Self && entry.Self->Info.GetCreateTxId() == created->CreateTxId;
@@ -1462,72 +1505,48 @@ public:
             return schemaChanged();
         }
 
-        THashMap<TString, const TSysTables::TTableColumnInfo*> columns;
-        size_t keyCount = 0;
-        for (const auto& [id, column] : entry.Columns) {
-            columns.emplace(column.Name, &column);
-            if (column.KeyOrder >= 0) {
-                if (static_cast<size_t>(column.KeyOrder) >= expected.KeyColumnNamesSize()
-                    || expected.GetKeyColumnNames(column.KeyOrder) != column.Name)
-                {
-                    return schemaChanged();
-                }
-                ++keyCount;
-            }
-        }
-        if (keyCount != expected.KeyColumnNamesSize()) {
+        if (!MatchesGeneratedAlterSchema(expected, entry)) {
             return schemaChanged();
-        }
-        // Earlier ALTERs may change unrelated columns.
-        for (const auto& column : expected.GetColumns()) {
-            const auto* actual = columns.FindPtr(column.GetName());
-            const auto type = NScheme::TypeInfoModFromProtoColumnType(column.GetTypeId(),
-                column.HasTypeInfo() ? &column.GetTypeInfo() : nullptr);
-            if (!actual || (column.GetId() && (*actual)->Id != column.GetId())
-                || (*actual)->PType != type.TypeInfo || (*actual)->PTypeMod != type.TypeMod
-                || entry.NotNullColumns.contains(column.GetName()) != column.GetNotNull()
-                || ((*actual)->DefaultExpression && (*actual)->DefaultExpression->IsGenerated()))
-            {
-                return schemaChanged();
-            }
         }
 
         BoundGeneratedAlter = PhyTx->GetSchemeOperation().GetAlterTable();
-        if (created && created->Path != expected.GetName()) {
-            BoundGeneratedAlter->SetWorkingDir(TString(ExtractParent(created->Path)));
-            BoundGeneratedAlter->MutableAlterTable()->SetName(TString(ExtractBase(created->Path)));
+        if (created && created->ActualPath != expected.GetName()) {
+            BoundGeneratedAlter->SetWorkingDir(TString(ExtractParent(created->ActualPath)));
+            BoundGeneratedAlter->MutableAlterTable()->SetName(TString(ExtractBase(created->ActualPath)));
         }
-        entry.TableId.PathId.ToProto(BoundGeneratedAlter->MutableAlterTable()->MutablePathId());
-        auto& applyIf = *BoundGeneratedAlter->AddApplyIf();
-        applyIf.SetPathId(entry.TableId.PathId.LocalPathId);
-        applyIf.SetPathOwnerId(entry.TableId.PathId.OwnerId);
-        applyIf.SetPathVersion(entry.TableId.SchemaVersion);
-        applyIf.SetCheckEntityVersion(true);
+
+        NSchemeHelpers::SetAlterTableVersionGuard(*BoundGeneratedAlter, entry.TableId.PathId, entry.TableId.SchemaVersion);
         MakeSchemeOperationRequest();
+    }
+
+    void RecordCreatedTable(const NKqpProto::TKqpSchemeOperation& operation, ui64 createTxId) {
+        if (!QueryData || !createTxId || !operation.HasCreateTable()) {
+            return;
+        }
+
+        const auto& create = operation.GetCreateTable();
+        if (!create.HasCreateTable() && !create.HasCreateIndexedTable()) {
+            return;
+        }
+        const auto& table = create.HasCreateTable() ? create.GetCreateTable() : create.GetCreateIndexedTable().GetTableDescription();
+
+        const auto logicalPath = CanonizePath(JoinPath({create.GetWorkingDir(), table.GetName()}));
+        const auto actualPath = Temporary ? GetTempTablePath(Database, TempDirName, logicalPath) : logicalPath;
+        QueryData->RememberCreatedTable(logicalPath, {actualPath, createTxId});
     }
 
     void HandleExecute(TEvPrivate::TEvResult::TPtr& ev) {
         auto& response = *ResponseEv->Record.MutableResponse();
 
-        response.SetStatus(GetYdbStatus(ev->Get()->Result));
-        IssuesToMessage(ev->Get()->Result.Issues(), response.MutableIssues());
+        const auto& result = ev->Get()->Result;
+        response.SetStatus(GetYdbStatus(result));
+        IssuesToMessage(result.Issues(), response.MutableIssues());
 
-        const auto& operation = PhyTx->GetSchemeOperation();
-        if (QueryData && response.GetStatus() == Ydb::StatusIds::SUCCESS && ev->Get()->Result.PathCreateTxId
-            && operation.HasCreateTable())
-        {
-            const auto& create = operation.GetCreateTable();
-            if (create.HasCreateTable() || create.HasCreateIndexedTable()) {
-                const auto& table = create.HasCreateTable()
-                    ? create.GetCreateTable()
-                    : create.GetCreateIndexedTable().GetTableDescription();
-                const auto logicalPath = CanonizePath(JoinPath({create.GetWorkingDir(), table.GetName()}));
-                const auto actualPath = Temporary ? GetTempTablePath(Database, TempDirName, logicalPath) : logicalPath;
-                QueryData->RememberCreatedTable(logicalPath, {actualPath, ev->Get()->Result.PathCreateTxId});
-            }
+        if (response.GetStatus() == Ydb::StatusIds::SUCCESS) {
+            RecordCreatedTable(PhyTx->GetSchemeOperation(), result.PathCreateTxId);
         }
 
-        if (ExpectsResult && GetYdbStatus(ev->Get()->Result) == Ydb::StatusIds::SUCCESS && ev->Get()->Result.OperationId) {
+        if (ExpectsResult && response.GetStatus() == Ydb::StatusIds::SUCCESS && result.OperationId) {
             YQL_ENSURE(TxAlloc);
             auto guard = TxAlloc->TypeEnv.BindAllocator();
 
@@ -1539,7 +1558,7 @@ public:
             auto* structType = NMiniKQL::TStructType::Create(
                 members, 1, TxAlloc->TypeEnv);
 
-            const TString& opIdStr = *ev->Get()->Result.OperationId;
+            const TString& opIdStr = *result.OperationId;
             NUdf::TUnboxedValue* items = nullptr;
             auto row = TxAlloc->HolderFactory.CreateDirectArrayHolder(1, items);
             items[0] = NMiniKQL::MakeString(NUdf::TStringRef(opIdStr.data(), opIdStr.size()));

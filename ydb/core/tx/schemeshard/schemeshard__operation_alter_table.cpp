@@ -318,15 +318,12 @@ TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table,
             return nullptr;
         }
 
-        auto colId = table->GetColumnIdByNameSlow(col.GetName());
-        bool altersExistingColumn = (colId != TTableInfo::InvalidColumnId);
-
+        const auto colId = table->GetColumnIdByNameSlow(col.GetName());
+        const bool altersExistingColumn = colId != TTableInfo::InvalidColumnId;
         const bool isVirtualGenerated = IsVirtualGeneratedColumn(col);
 
-        // Adding a new physical NOT NULL column to an existing table requires a default,
-        // otherwise pre-existing rows would have no value for that column and
-        // would violate the constraint immediately. Altering an existing column (SET NOT NULL way)
-        // is handled separately and may validate existing data instead.
+        // Existing rows need a default for a new physical NOT NULL column.
+        // SET NOT NULL on an existing column may validate its data separately.
         if (col.GetNotNull() && !hasDefault && !altersExistingColumn && !isVirtualGenerated) {
             errStr = Sprintf("Not null columns without defaults are not supported.");
             status = NKikimrScheme::StatusInvalidParameter;
@@ -384,18 +381,7 @@ TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table,
         return nullptr;
     }
 
-    // Changing the SetNotNullInProgress or NotNull to true without the Internal flag set is not
-    // possible through normal API channels. However, there is a known hack that
-    // allows sending an arbitrary ModifyScheme directly to SchemeShard:
-    //
-    //   ./ydbd --server ... db schema exec modify_scheme.txt
-    //
-    // Note that checking the Internal flag is NOT a protection against a
-    // deliberate action by a potential attacker. Rather, it is an extra
-    // guard to prevent accidental ModifyScheme sends that could corrupt
-    // the schema object state.
-    //
-    // In addition, such verification protects against a potential bug on the client side.
+    // The Internal flag guards NOT NULL transitions against accidental ModifyScheme requests and client bugs.
     if (!isInternal) {
         for (auto& col : *copyAlter.MutableColumns()) {
             const bool addsVirtualGenerated = IsVirtualGeneratedColumn(col)
@@ -432,7 +418,6 @@ TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table,
         .EnableDefaultFromExpression = AppData()->FeatureFlags.GetEnableDefaultFromExpression(),
         .EnableAddColumnGeneratedVirtual = AppData()->FeatureFlags.GetEnableAddColumnGeneratedVirtual(),
     };
-
 
     TTableInfo::TAlterDataPtr alterData = TTableInfo::CreateAlterData(
         table, copyAlter, *appData->TypeRegistry, limits, subDomain,
@@ -803,10 +788,10 @@ public:
             return result;
         }
 
-        // A guarded generated ALTER can target a path that was removed after validation.
-        const bool checkGeneratedSchema = pathId && AnyOf(alter.GetColumns(), IsVirtualGeneratedColumn);
+        // A table dropped after validation should fail ApplyIf before path resolution.
+        const bool checkApplyIfBeforePathLookup = pathId && AnyOf(alter.GetColumns(), IsVirtualGeneratedColumn);
         TString errStr;
-        if (checkGeneratedSchema && !context.SS->CheckApplyIf(Transaction, errStr)) {
+        if (checkApplyIfBeforePathLookup && !context.SS->CheckApplyIf(Transaction, errStr)) {
             result->SetError(NKikimrScheme::StatusPreconditionFailed, errStr);
             return result;
         }
@@ -883,7 +868,7 @@ public:
             }
         }
 
-        if (!checkGeneratedSchema && !context.SS->CheckApplyIf(Transaction, errStr)) {
+        if (!checkApplyIfBeforePathLookup && !context.SS->CheckApplyIf(Transaction, errStr)) {
             result->SetError(NKikimrScheme::StatusPreconditionFailed, errStr);
             return result;
         }
@@ -1533,10 +1518,10 @@ TVector<ISubOperation::TPtr> CreateConsistentAlterTable(TOperationId id, const T
         if (path->IsColumnTable()) {
             for (const auto& column : alter.GetColumns()) {
                 if (column.HasDefaultFromExpression()) {
-                    return {CreateReject(id, NKikimrScheme::StatusInvalidParameter,
-                        column.GetDefaultFromExpression().GetWritable()
-                            ? "DEFAULT expressions are not supported in column tables"
-                            : "Generated columns are not supported in column tables")};
+                    const TString error = column.GetDefaultFromExpression().GetWritable()
+                        ? "DEFAULT expressions are not supported in column tables"
+                        : "Generated columns are not supported in column tables";
+                    return {CreateReject(id, NKikimrScheme::StatusInvalidParameter, error)};
                 }
             }
             return {CreateAlterColumnTable(id, tx)};

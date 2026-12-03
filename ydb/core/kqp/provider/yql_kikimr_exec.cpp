@@ -1,3 +1,4 @@
+#include "generated_column.h"
 #include "yql_kikimr_provider_impl.h"
 
 #include <ydb/core/base/fulltext.h>
@@ -2111,24 +2112,27 @@ public:
                                         "Column addition with serial data type is unsupported"));
                                     return SyncError();
                                 } else if (constraint.Name().Value() == "generated") {
+                                    using namespace NGeneratedColumnConstraint;
+
                                     const auto& value = constraint.Value().Cast().Ref();
-                                    if (value.ChildrenSize() != 4) {
+                                    if (value.ChildrenSize() != AnnotatedSize) {
                                         ctx.AddError(YqlIssue(ctx.GetPosition(constraint.Pos()), TIssuesIds::KIKIMR_BAD_REQUEST,
                                             "Missing validated dependencies for the generated column"));
                                         return SyncError();
                                     }
-                                    if (value.Child(2)->Content() == "stored") {
+                                    if (value.Child(StorageIndex)->Content() == "stored") {
                                         ctx.AddError(TIssue(ctx.GetPosition(constraint.Pos()),
                                             "Column addition with a GENERATED ALWAYS AS expression is not supported"));
                                         return SyncError();
                                     }
+
                                     hasGeneratedColumns = true;
                                     add_column->SetDefaultKind(NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_EXPRESSION);
                                     auto& generated = *add_column->MutableDefaultFromExpression();
-                                    generated.SetExprText(TString(value.Child(1)->Content()));
+                                    generated.SetExprText(TString(value.Child(ExpressionIndex)->Content()));
                                     generated.SetStored(false);
                                     generated.SetWritable(false);
-                                    for (const auto& dependency : value.Child(3)->Children()) {
+                                    for (const auto& dependency : value.Child(DependenciesIndex)->Children()) {
                                         generated.AddDependencies(TString(dependency->Content()));
                                     }
                                 } else if (constraint.Name().Value() == "default") {
@@ -3629,16 +3633,17 @@ public:
                 if (!SessionCtx->Query().DocumentApiRestricted) {
                     requestType = NKikimr::NDocApi::RequestType;
                 }
-                if (hasGeneratedColumns && indexBuildSettings.has_column_build_operation()) {
-                    ctx.AddError(TIssue(ctx.GetPosition(input->Pos()),
-                        "Adding VIRTUAL GENERATED columns together with columns requiring a build is not supported"));
-                    return SyncError();
-                }
+
                 if (hasGeneratedColumns) {
+                    if (indexBuildSettings.has_column_build_operation()) {
+                        ctx.AddError(TIssue(ctx.GetPosition(input->Pos()),
+                            "Adding VIRTUAL GENERATED columns together with columns requiring a build is not supported"));
+                        return SyncError();
+                    }
                     table.Metadata->ToMessage(alterTableRequest.mutable_table_metadata());
                 }
-                future = Gateway->AlterTable(cluster, std::move(alterTableRequest), requestType, alterTableFlags,
-                    std::move(indexBuildSettings));
+
+                future = Gateway->AlterTable(cluster, std::move(alterTableRequest), requestType, alterTableFlags, std::move(indexBuildSettings));
             }
 
             return WrapFuture(future,

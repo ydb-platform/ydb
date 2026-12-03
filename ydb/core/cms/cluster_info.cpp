@@ -209,6 +209,22 @@ void TLockableItem::DebugLocksDump(IOutputStream &ss, const TString &prefix) con
         ss << prefix << "Temporary lock at point " << lock.RollbackPoint;
 }
 
+bool TNodeInfo::HasCompleteVDiskState() const
+{
+    if (VDisks.empty()) {
+        return true;
+    }
+    if (!WhiteboardVDisks) {
+        return false;
+    }
+    for (const auto &vdiskId : VDisks) {
+        if (!WhiteboardVDisks->contains(vdiskId)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void TNodeInfo::MigrateOldInfo(const TLockableItem &old)
 {
     TLockableItem::MigrateOldInfo(old);
@@ -473,6 +489,7 @@ void TClusterInfo::ClearNode(ui32 nodeId)
 
     auto &node = NodeRef(nodeId);
     RunningSystemTabletsByNode.erase(nodeId);
+    node.WhiteboardVDisks.reset();
     for (auto tablet : node.Tablets)
         Tablets.erase(tablet);
     node.Tablets.clear();
@@ -580,6 +597,12 @@ void TClusterInfo::UpdatePDiskState(const TPDiskID &id, const NKikimrWhiteboard:
 
 void TClusterInfo::AddVDisk(const NKikimrBlobStorage::TBaseConfig::TVSlot &info)
 {
+    for (const auto &donor : info.GetDonors()) {
+        const ui32 nodeId = donor.GetVSlotId().GetNodeId();
+        if (HasNode(nodeId)) {
+            NodeRef(nodeId).DonorVDisks.insert(VDiskIDFromVDiskID(donor.GetVDiskId()));
+        }
+    }
     ui32 nodeId = info.GetVSlotId().GetNodeId();
     if (!HasNode(nodeId)) {
         YDB_LOG_ERROR("Got VDisk info from BSC base config for unknown node",
@@ -637,6 +660,19 @@ void TClusterInfo::UpdateVDiskState(const TVDiskID &id, const NKikimrWhiteboard:
         vdisk.State = UP;
     else
         vdisk.State = DOWN;
+}
+
+void TClusterInfo::AddNodeVDiskState(ui32 nodeId, const NKikimrWhiteboard::TEvVDiskStateResponse &info)
+{
+    auto &node = NodeRef(nodeId);
+    auto &vdisks = node.WhiteboardVDisks.emplace();
+    for (const auto &state : info.GetVDiskStateInfo()) {
+        const auto id = VDiskIDFromVDiskID(state.GetVDiskId());
+        vdisks.insert(id);
+        if (state.GetDonorMode()) {
+            node.DonorVDisks.insert(id);
+        }
+    }
 }
 
 void TClusterInfo::AddBSGroup(const NKikimrBlobStorage::TBaseConfig::TGroup &info)

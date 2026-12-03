@@ -203,10 +203,14 @@ public:
         if (DesiredState == EState::Done && (State == EState::Ready || State == EState::Paused)) {
             // Forced DONE only needs local destination cleanup. In particular,
             // unresolved source credentials must not prevent it after restart.
-            if (!Database) {
-                ResolveDatabase(ctx);
+            // Consistent DONE falls through: it needs the source proxy to watch
+            // the mirror consumer drain the backlog before detaching.
+            if (DoneFailoverMode == NKikimrReplication::TReplicationState::TDone::FAILOVER_MODE_FORCE) {
+                if (!Database) {
+                    ResolveDatabase(ctx);
+                }
+                return ProgressTargets(ctx);
             }
-            return ProgressTargets(ctx);
         }
 
         if (!YdbProxy && !(State == EState::Removing && !HasSourceStreams())) {
@@ -392,6 +396,7 @@ private:
     EState State = EState::Ready;
     TString Issue;
     EState DesiredState = EState::Ready;
+    ui8 DoneFailoverMode = 0;
     ui64 NextTargetId = 1;
     THashMap<ui64, TTarget> Targets;
     THashSet<ui64> PendingAlterTargets;
@@ -574,6 +579,14 @@ void TReplication::SetDesiredState(EState state) {
         ++Impl->CredentialsRevision;
     }
     Impl->DesiredState = state;
+}
+
+ui8 TReplication::GetDoneFailoverMode() const {
+    return Impl->DoneFailoverMode;
+}
+
+void TReplication::SetDoneFailoverMode(ui8 mode) {
+    Impl->DoneFailoverMode = mode;
 }
 
 void TReplication::SetNextTargetId(ui64 value) {

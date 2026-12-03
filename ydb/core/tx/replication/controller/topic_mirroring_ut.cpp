@@ -1,4 +1,5 @@
 #include "private_events.h"
+#include "public_events.h"
 #include "dst_alterer.h"
 #include "dst_remover.h"
 #include "stream_remover.h"
@@ -46,6 +47,7 @@ class TMirrorReaderFactory : public NPQ::TPersQueueMirrorReaderFactory {
         NThreading::TFuture<void> WaitEvent() override {
             TGuard<TMutex> guard(Factory.Mutex);
             if (Factory.IsPaused(Partition)) {
+                Factory.CountPauseHit();
                 return Factory.Resumed.GetFuture();
             }
             return Session->WaitEvent();
@@ -54,6 +56,7 @@ class TMirrorReaderFactory : public NPQ::TPersQueueMirrorReaderFactory {
         std::optional<TEvent> GetEvent(bool block, size_t maxByteSize) override {
             TGuard<TMutex> guard(Factory.Mutex);
             if (Factory.IsPaused(Partition)) {
+                Factory.CountPauseHit();
                 return std::nullopt;
             }
             return Session->GetEvent(block, maxByteSize);
@@ -117,14 +120,24 @@ public:
         }
     }
 
+    size_t GetPauseHits() const {
+        TGuard<TMutex> guard(Mutex);
+        return PauseHits;
+    }
+
 private:
     bool IsPaused(ui32 partition) const {
         return Resumed.Initialized() && (!PausedPartition || *PausedPartition == partition);
     }
 
+    void CountPauseHit() const {
+        ++PauseHits;
+    }
+
     mutable TMutex Mutex;
     std::optional<ui32> PausedPartition;
     NThreading::TPromise<void> Resumed;
+    mutable size_t PauseHits = 0;
 };
 
 class TTopicMirroringFixture {
@@ -298,7 +311,7 @@ public:
         UNIT_ASSERT_C(dropped.IsSuccess(), dropped.GetIssues().ToString());
         for (const auto state : {TReplication::EState::Ready, TReplication::EState::Done}) {
             Destination.GetRuntime().Register(CreateDstTopicAlterer(Destination.GetSender(), SchemeShard,
-                1, 1, pathId, state, {}));
+                1, 1, pathId, state, {}, {}, NKikimrReplication::TReplicationState::TDone::FAILOVER_MODE_FORCE));
             const auto result = Destination.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvAlterDstResult>(Destination.GetSender());
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, state == TReplication::EState::Ready
                 ? NKikimrScheme::StatusPathDoesNotExist : NKikimrScheme::StatusSuccess);
@@ -432,6 +445,21 @@ public:
     void WriteAndReadBack(const TString& payload, ui64 offset) {
         Write({payload});
         ReadBack({payload}, offset);
+    }
+
+    NKikimrReplication::TReplicationState ControllerState() {
+        const auto controllerId = Destination.GetDescription("/Root/replication")
+            .GetPathDescription().GetReplicationDescription().GetControllerId();
+        const auto pathId = Destination.GetPathId("/Root/replication");
+        auto request = MakeHolder<TEvController::TEvDescribeReplication>();
+        pathId.ToProto(request->Record.MutablePathId());
+        const auto result = Destination.Send<TEvController::TEvDescribeReplicationResult>(
+            controllerId, std::move(request));
+        return result->Get()->Record.GetState();
+    }
+
+    ui64 GetDestinationEndOffset(ui32 partitionId = 0) {
+        return GetOffsets(Destination, DestinationTopic, Consumer, partitionId).End;
     }
 
 private:
@@ -809,6 +837,62 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
 
         test.ReadBack(burst, 1);
         test.WaitForOffsets(end, end);
+    }
+
+    Y_UNIT_TEST(DoneConsistentWaitsForBacklog) {
+        TMirrorReaderFactory mirrorReader;
+        TTopicMirroringFixture test("[::1]", false, &mirrorReader);
+        test.ReplicateFirstMessage();
+
+        mirrorReader.Pause();
+        Y_DEFER { mirrorReader.Resume(); };
+        test.Wait([&] { return mirrorReader.GetPauseHits() > 0; }, "mirror reader pause observed");
+        test.Write({"pending"});
+
+        test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE', FAILOVER_MODE = 'CONSISTENT');");
+        Sleep(TDuration::Seconds(3));
+        UNIT_ASSERT(!test.ControllerState().HasDone());
+        UNIT_ASSERT_VALUES_EQUAL(test.GetDestinationEndOffset(), 1);
+
+        mirrorReader.Resume();
+        test.Wait([&] { return test.ControllerState().HasDone(); }, "consistent DONE completion");
+        test.ReadBack({"pending"}, 1);
+        UNIT_ASSERT(!test.Config().GetPartitionConfig().HasMirrorFrom());
+    }
+
+    Y_UNIT_TEST(DoneDefaultWaitsForBacklog) {
+        TMirrorReaderFactory mirrorReader;
+        TTopicMirroringFixture test("[::1]", false, &mirrorReader);
+        test.ReplicateFirstMessage();
+
+        mirrorReader.Pause();
+        Y_DEFER { mirrorReader.Resume(); };
+        test.Wait([&] { return mirrorReader.GetPauseHits() > 0; }, "mirror reader pause observed");
+        test.Write({"pending"});
+
+        test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE');");
+        Sleep(TDuration::Seconds(3));
+        UNIT_ASSERT(!test.ControllerState().HasDone());
+
+        mirrorReader.Resume();
+        test.Wait([&] { return test.ControllerState().HasDone(); }, "default DONE completion");
+        test.ReadBack({"pending"}, 1);
+    }
+
+    Y_UNIT_TEST(DoneForceCompletesWithBacklog) {
+        TMirrorReaderFactory mirrorReader;
+        TTopicMirroringFixture test("[::1]", false, &mirrorReader);
+        test.ReplicateFirstMessage();
+
+        mirrorReader.Pause();
+        Y_DEFER { mirrorReader.Resume(); };
+        test.Wait([&] { return mirrorReader.GetPauseHits() > 0; }, "mirror reader pause observed");
+        test.Write({"pending"});
+
+        test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
+        test.Wait([&] { return test.ControllerState().HasDone(); }, "forced DONE completion");
+        UNIT_ASSERT_VALUES_EQUAL(test.GetDestinationEndOffset(), 1);
+        UNIT_ASSERT(!test.Config().GetPartitionConfig().HasMirrorFrom());
     }
 }
 }

@@ -184,6 +184,8 @@ public:
     EState GetState() const;
     EState GetDesiredState() const;
     void SetDesiredState(EState state);
+    ui8 GetDoneFailoverMode() const;
+    void SetDoneFailoverMode(ui8 mode);
     const TString& GetIssue() const;
     const std::optional<TDuration> GetLag() const;
     void SetLagChangedCallback(std::function<void()> callback);

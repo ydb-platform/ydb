@@ -34,6 +34,8 @@ struct TControllerSchema: NIceDb::Schema {
         struct CommittedStep: Column<11, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; };
         struct CommittedTxId: Column<12, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; };
 
+        struct DoneFailoverMode: Column<13, NScheme::NTypeIds::Uint8> { static constexpr ui8 Default = 0; };
+
         struct SourceOffsetMismatch: Column<15, NScheme::NTypeIds::Bool> { static constexpr bool Default = false; };
 
         using TKey = TableKey<Id>;
@@ -50,6 +52,7 @@ struct TControllerSchema: NIceDb::Schema {
             DeferredAlter,
             CommittedStep,
             CommittedTxId,
+            DoneFailoverMode,
             SourceOffsetMismatch
         >;
     };

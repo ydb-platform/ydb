@@ -264,6 +264,7 @@ public:
             switch (record.GetSwitchState().GetStateCase()) {
                 case NKikimrReplication::TReplicationState::kDone:
                     desiredState = TReplication::EState::Done;
+                    Replication->SetDoneFailoverMode(record.GetSwitchState().GetDone().GetFailoverMode());
                     alter = true;
                     break;
                 case NKikimrReplication::TReplicationState::kPaused:
@@ -333,6 +334,7 @@ public:
             NIceDb::TUpdate<Schema::Replications::Config>(Replication->GetConfig().SerializeAsString()),
             NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
             NIceDb::TUpdate<Schema::Replications::DesiredState>(desiredState),
+            NIceDb::TUpdate<Schema::Replications::DoneFailoverMode>(Replication->GetDoneFailoverMode()),
             NIceDb::TUpdate<Schema::Replications::Issue>(issue)
         );
 

@@ -302,9 +302,16 @@ void TTargetBase::Progress(const TActorContext& ctx) {
         break;
     }
 
-    if (DstCreator && Replication->GetYdbProxy()) {
+    if (Replication->GetYdbProxy()) {
         // A config-only ALTER can replace the proxy while the creator is running.
-        ctx.Send(DstCreator, new TEvPrivate::TEvUpdateYdbProxy(Replication->GetYdbProxy()));
+        if (DstCreator) {
+            ctx.Send(DstCreator, new TEvPrivate::TEvUpdateYdbProxy(Replication->GetYdbProxy()));
+        }
+        // The DONE alterer may start before the alter's credential reset recreates
+        // the proxy; consistent failover needs it to check the source backlog.
+        if (DstAlterer) {
+            ctx.Send(DstAlterer, new TEvPrivate::TEvUpdateYdbProxy(Replication->GetYdbProxy()));
+        }
     }
 }
 

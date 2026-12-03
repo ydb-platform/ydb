@@ -325,8 +325,7 @@ Y_UNIT_TEST_SUITE(GroupLayoutSanitizer) {
             const TActorId sender = env->Runtime->AllocateEdgeActor(controllerNodeId, __FILE__, __LINE__);
             env->Runtime->SendToPipe(env->TabletId, sender, new TEvInterconnect::TEvNodesInfo(nodes),
                 0, TTestActorSystem::GetPipeConfigWithRetries());
-            env->Sim(TDuration::MilliSeconds(1));
-            env->Runtime->DestroyActor(sender);
+            env->WaitForEdgeActorEvent<TEvTabletPipe::TEvClientDestroyed>(sender);
         };
         const auto allowMultipleRealms = [&](bool allow) {
             NKikimrBlobStorage::TConfigRequest request;

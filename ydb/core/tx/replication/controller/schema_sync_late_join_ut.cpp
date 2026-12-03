@@ -228,6 +228,28 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         UNIT_ASSERT_VALUES_EQUAL(SrcStreams(env, "/Root/src/late/by_value/indexImplTable"), 1);
     }
 
+    // ALTER cannot change credentials together with the state, so the stored config is edited.
+    void SetSourceTokenSecretName(TSchemaSyncEnv& env, const TString& name) {
+        const auto rid = env.GetReplicationId();
+        const auto row = env.LocalQuery(Sprintf(R"((
+            (let key '('('Id (Uint64 '%lu))))
+            (return (AsList (SetResult 'R (SelectRow 'Replications key '('Config)))))
+        ))", rid)).GetValue().GetStruct(0).GetOptional().GetOptional();
+        NKikimrReplication::TReplicationConfig config;
+        UNIT_ASSERT(config.ParseFromString(row.GetStruct(0).GetOptional().GetBytes()));
+        auto& token = *config.MutableSrcConnectionParams()->MutableOAuthToken();
+        token.ClearToken();
+        token.SetTokenSecretName(name);
+        TStringBuilder escaped;
+        for (const unsigned char c : config.SerializeAsString()) {
+            escaped << Sprintf("\\x%02x", c);
+        }
+        env.LocalQuery(Sprintf(R"((
+            (let key '('('Id (Uint64 '%lu))))
+            (return (AsList (UpdateRow 'Replications key '('('Config (String '"%s"))))))
+        ))", rid, escaped.c_str()));
+    }
+
     void BlockJoin(TSchemaSyncEnv& env, bool indexed = true) {
         env.Exec(env.Destination, "CREATE TABLE `/Root/dst/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
         env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
@@ -320,6 +342,40 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
 
     Y_UNIT_TEST(DoneWaitsForIndexStreamCreateOfParkedTableAcrossReboot) {
         DoneWaitsForIndexStreamCreate(true);
+    }
+
+    // After a restart the secret-named source credentials leave DONE without a source connection for that create.
+    Y_UNIT_TEST(DoneWithoutSourceConnectionCancelsIndexStreamCreate) {
+        TSchemaSyncEnv env;
+        BlockJoin(env);
+        InjectTargets(env, {
+            {TReplication::ETargetKind::Table, "/Root/src/late", "/Root/dst/late",
+                TReplication::EDstState::Done, TReplication::EStreamState::Removed},
+            {TReplication::ETargetKind::IndexTable, "/Root/src/late/by_value", "/Root/dst/late/by_value/indexImplTable",
+                TReplication::EDstState::Creating, TReplication::EStreamState::Creating},
+        });
+        env.SetCreateStreamLimit(0);
+        env.RebootController();
+        env.WaitRound();
+
+        env.Exec(env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
+            << "` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
+        Sleep(TDuration::Seconds(3));
+        SetSourceTokenSecretName(env, "missing-secret");
+        auto desc = env.Describe();
+        UNIT_ASSERT_C(!desc.GetState().HasDone(), desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 2, desc.ShortDebugString());
+
+        env.RebootController();
+        env.SetCreateStreamLimit(1);
+        env.PokeCreateStreamQueue();
+        env.WaitFor([&] {
+            desc = env.Describe();
+            return desc.GetState().HasDone();
+        }, "done");
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(desc.GetSchemaSync().GetObjectCount(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(SrcStreams(env, "/Root/src/late/by_value/indexImplTable"), 0);
     }
 
     Y_UNIT_TEST(ForeignTableAtDestinationBlocksJoin) {

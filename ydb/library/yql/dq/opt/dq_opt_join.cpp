@@ -9,6 +9,7 @@
 #include <yql/essentials/core/yql_type_helpers.h>
 #include <yql/essentials/providers/common/provider/yql_provider.h>
 #include <yql/essentials/utils/log/log.h>
+#include <util/generic/algorithm.h>
 
 namespace NYql::NDq {
 
@@ -1564,11 +1565,13 @@ TExprBase DqBuildHashJoin(
     const auto leftStructType = GetSequenceItemType(leftIn, false, ctx)->Cast<TStructExprType>();
     const auto rightStructType = GetSequenceItemType(rightIn, false, ctx)->Cast<TStructExprType>();
 
-    for (const auto* item : leftStructType->GetItems()) {
-        useBlockHashJoin = useBlockHashJoin && !BlocksBlockHashJoin(item->GetItemType());
-    }
-    for (const auto* item : rightStructType->GetItems()) {
-        useBlockHashJoin = useBlockHashJoin && !BlocksBlockHashJoin(item->GetItemType());
+    const auto hasBlockUnsupportedColumn = [](const TStructExprType* type) {
+        return AnyOf(type->GetItems(), [](const TItemExprType* item) { return BlocksBlockHashJoin(item->GetItemType()); });
+    };
+    bool useScalarHashJoinFallback = false;
+    if (useBlockHashJoin && (hasBlockUnsupportedColumn(leftStructType) || hasBlockUnsupportedColumn(rightStructType))) {
+        useScalarHashJoinFallback = DqCanUseScalarHashJoin(join, ctx);
+        useBlockHashJoin = useScalarHashJoinFallback;
     }
 
     const auto& leftItems = leftStructType->GetItems();
@@ -1940,7 +1943,9 @@ TExprBase DqBuildHashJoin(
                         .Add(joinSettings)
                         .Build()
                     .Done().Ptr();
-                if (useScalarHashJoin && DqCanUseScalarHashJoin(join, ctx)) {
+                if (useScalarHashJoinFallback) {
+                    hashJoin = ctx.RenameNode(*hashJoin, TDqPhyScalarHashJoin::CallableName());
+                } else if (useScalarHashJoin && DqCanUseScalarHashJoin(join, ctx)) {
                     hashJoin = ctx.RenameNode(*hashJoin, TDqPhyHashJoin::CallableName());
                 }
                 break;

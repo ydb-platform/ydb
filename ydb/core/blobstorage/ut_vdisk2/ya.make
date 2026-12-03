@@ -16,6 +16,7 @@ SRCS(
     blob_stat.cpp
     huge.cpp
     compaction.cpp
+    config_dispatcher_ut.cpp
     space_report.cpp
 )
 

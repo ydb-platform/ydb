@@ -2825,7 +2825,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
                 ctx.Send(new TEvBlobStorage::TEvAskWardenRestartPDiskResult(1, ctx.MainKey, true, cfg));
                 UNIT_ASSERT_VALUES_EQUAL(ctx.Recv<TEvBlobStorage::TEvNotifyWardenPDiskRestarted>()->Status, NKikimrProto::OK);
             } else {
-                auto cfg = ctx.GetPDiskConfig();
+                auto cfg = MakeIntrusive<TPDiskConfig>(*ctx.GetPDiskConfig());
                 cfg->ReadOnly = true;
                 ctx.UpdateConfigRecreatePDisk(cfg);
             }

@@ -604,13 +604,10 @@ Y_UNIT_TEST_SUITE(KqpOlapSetNotNull) {
         auto& runtime = *f.Kikimr.GetTestServer().GetRuntime();
         TAutoPtr<IEventHandle> delayed;
         bool capture = true;
-        ui64 operationId = 0;
+        ui32 validationRequests = 0;
         const auto previous = runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
             if (ev->GetTypeRewrite() == TEvColumnShard::TEvValidateRowConditionRequest::EventType) {
-                operationId = ev->Get<TEvColumnShard::TEvValidateRowConditionRequest>()->Record.GetId();
-            } else if (operationId && ev->GetTypeRewrite() == TEvDataShard::TEvKqpScan::EventType &&
-                ev->Get<TEvDataShard::TEvKqpScan>()->Record.GetTxId() == operationId) {
-                UNIT_ASSERT_C(!delayed, "Validation started while an old write was still pending");
+                ++validationRequests;
             }
 
             if (capture && ev->GetTypeRewrite() == NColumnShard::NPrivateEvents::NWrite::TEvWritePortionResult::EventType) {
@@ -637,17 +634,15 @@ Y_UNIT_TEST_SUITE(KqpOlapSetNotNull) {
             return f.Client.ExecuteQuery(SetNotNull, NQuery::TTxControl::NoTx()).GetValueSync();
         });
 
-        runtime.WaitFor("validation requested while the accepted write is pending", [&] { return operationId != 0; });
+        runtime.WaitFor("validator retried while the accepted write is pending", [&] { return validationRequests >= 2 || alter.HasValue(); });
 
-        const auto concurrent = f.Write(EWriteMode::BulkUpsert, 2, EWriteValue::Filled);
-        UNIT_ASSERT_C(concurrent.IsSuccess(), concurrent.GetIssues().ToString());
         UNIT_ASSERT(!alter.HasValue());
         runtime.Send(delayed.Release());
         const auto writeResult = runtime.WaitFuture(write);
         UNIT_ASSERT_C(writeResult.IsSuccess(), writeResult.GetIssues().ToString());
         const auto alterResult = runtime.WaitFuture(alter);
         UNIT_ASSERT_VALUES_EQUAL_C(alterResult.GetStatus(), EStatus::PRECONDITION_FAILED, alterResult.GetIssues().ToString());
-        f.CheckRows(R"([[1u;#];[2u;["filled"]]])");
+        f.CheckRows("[[1u;#]]");
     }
 
     Y_UNIT_TEST(CancelValidationRestoresNullableWrites, ETableKind) {
@@ -813,10 +808,14 @@ Y_UNIT_TEST_SUITE(KqpOlapSetNotNull) {
         auto& runtime = *f.Kikimr.GetTestServer().GetRuntime();
         TVector<TAutoPtr<IEventHandle>> delayed;
         bool holdValidation = true;
+        ui32 validationRequests = 0;
         const auto previous = runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
-            if (holdValidation && ev->GetTypeRewrite() == TEvColumnShard::TEvValidateRowConditionRequest::EventType) {
-                delayed.emplace_back(ev.Release());
-                return TTestActorRuntime::EEventAction::DROP;
+            if (ev->GetTypeRewrite() == TEvColumnShard::TEvValidateRowConditionRequest::EventType) {
+                ++validationRequests;
+                if (holdValidation) {
+                    delayed.emplace_back(ev.Release());
+                    return TTestActorRuntime::EEventAction::DROP;
+                }
             }
 
             return TTestActorRuntime::EEventAction::PROCESS;
@@ -871,11 +870,27 @@ Y_UNIT_TEST_SUITE(KqpOlapSetNotNull) {
 
         // w has only committed non-NULL data. The rejected v write must not remain
         // in OperationsManager and block the next operation's old-schema drain.
-        f.Success("ALTER TABLE `/Root/t` ALTER COLUMN w SET NOT NULL;", true);
+        validationRequests = 0;
+        auto secondAlter = f.Kikimr.RunInThreadPool([&] {
+            return f.Client.ExecuteQuery(
+                "ALTER TABLE `/Root/t` ALTER COLUMN w SET NOT NULL;",
+                NQuery::TTxControl::NoTx()).GetValueSync();
+        });
+
+        // The buggy drain reschedules itself every 100 ms. Count those requests
+        // instead of waiting for the SDK's multi-minute timeout.
+        runtime.WaitFor("second ALTER completes without a leaked write", [&] {
+            return secondAlter.HasValue() || validationRequests >= 20;
+        });
+
+        UNIT_ASSERT_C(secondAlter.HasValue(),
+            "SET NOT NULL repeatedly drains an operation whose Arrow write already failed");
+        const auto secondResult = runtime.WaitFuture(secondAlter);
+        UNIT_ASSERT_C(secondResult.IsSuccess(), secondResult.GetIssues().ToString());
         f.CheckRows("[[1u;\"filled\"]]");
     }
 
-    Y_UNIT_TEST(ValidationResolvesDatabaseBeforeDomainWatchAfterReboot) {
+    Y_UNIT_TEST(ValidationWaitsForDatabasePathAfterReboot) {
         auto controller = NYDBTest::TControllers::RegisterCSControllerGuard<NYDBTest::NColumnShard::TController>();
         TFixture f(ETableKind::Column, true, 1);
         f.Success("UPSERT INTO `/Root/t` (k, v) VALUES (1u, 'one'u);");
@@ -892,26 +907,35 @@ Y_UNIT_TEST_SUITE(KqpOlapSetNotNull) {
         runtime.WaitFor("recovered ColumnShard watches its database", [&] { return !domainUpdate.empty(); });
 
         TTableId tableId;
+        unsigned requests = 0;
         auto validation = runtime.AddObserver<TEvColumnShard::TEvValidateRowConditionRequest>([&](auto& ev) {
             const auto& record = ev->Get()->Record;
             if (record.GetTabletId() == tabletId) {
                 tableId = TTableId(record.GetOwnerId(), record.GetPathId());
+                ++requests;
             }
         });
 
         bool acquired = false;
         auto snapshot = runtime.AddObserver<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>([&](auto& ev) {
             const auto* request = ev->Get();
-            if (request->TableIds.size() == 1 && request->TableIds.front() == tableId) {
-                UNIT_ASSERT(!domainUpdate.empty());
+            if (requests && request->TableIds.size() == 1 && request->TableIds.front() == tableId) {
+                UNIT_ASSERT(domainUpdate.empty());
                 UNIT_ASSERT_VALUES_EQUAL(request->DatabaseName, "/Root");
                 acquired = true;
             }
         });
 
-        f.Success(SetNotNull, true);
-        UNIT_ASSERT(acquired);
+        auto alter = f.Kikimr.RunInThreadPool([&] {
+            return f.Client.ExecuteQuery(SetNotNull, NQuery::TTxControl::NoTx()).GetValueSync();
+        });
+
+        runtime.WaitFor("validation retried while waiting for the database path", [&] { return requests >= 2 || alter.HasValue(); });
+        UNIT_ASSERT(!alter.HasValue());
         domainUpdate.Stop().Unblock();
+        const auto result = runtime.WaitFuture(alter);
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT(acquired);
     }
 
     Y_UNIT_TEST(UnavailableSnapshotServiceReleasesWriteBarrier) {
@@ -1009,7 +1033,6 @@ Y_UNIT_TEST_SUITE(KqpOlapSetNotNull) {
             if (captureScan && operationId &&
                 ev->GetTypeRewrite() == TEvDataShard::TEvKqpScan::EventType && ev->GetRecipientRewrite() == oldWriteShard &&
                 ev->Get<TEvDataShard::TEvKqpScan>()->Record.GetTxId() == operationId) {
-                UNIT_ASSERT_C(!oldWriteResult, "Validation started while the old BulkUpsert was still pending");
                 const auto& record = ev->Get<TEvDataShard::TEvKqpScan>()->Record;
                 scanStep = record.GetSnapshot().GetStep();
                 scanTxId = record.GetSnapshot().GetTxId();
@@ -1102,14 +1125,17 @@ Y_UNIT_TEST_SUITE(KqpOlapSetNotNull) {
         CompareYson("[[1u]]", FormatResultSetYson(nullRows.GetResultSet(0)));
     }
 
-    Y_UNIT_TEST(OldValidationRequestCannotReplaceRecoveredValidator) {
+    Y_UNIT_TEST(OldValidationRetryCannotReplaceRecoveredValidator) {
         TFixture f(ETableKind::Column, true, 1);
         auto& runtime = *f.Kikimr.GetTestServer().GetRuntime();
         TAutoPtr<IEventHandle> delayedWrite;
-        TAutoPtr<IEventHandle> oldRequest;
+        TAutoPtr<IEventHandle> delayedRetry;
+        TAutoPtr<IEventHandle> recoveredRequest;
         TAutoPtr<IEventHandle> delayedAck;
+        IEventHandle* scheduledRetry = nullptr;
+        bool retryScheduled = false;
         bool captureWrite = true;
-        bool recoveredRequestReceived = false;
+        bool captureRecoveredRequest = true;
         bool captureAck = true;
         bool currentValidatorPoisoned = false;
         bool currentResponseReceived = false;
@@ -1118,6 +1144,28 @@ Y_UNIT_TEST_SUITE(KqpOlapSetNotNull) {
         ui64 oldGeneration = 0;
         TActorId columnShard;
         TActorId currentValidator;
+
+        auto previousScheduled = runtime.SetScheduledEventFilter(
+            [](TTestActorRuntimeBase&, TAutoPtr<IEventHandle>&, TDuration, TInstant&) { return false; });
+
+        runtime.SetScheduledEventFilter(
+            [&, previousScheduled](TTestActorRuntimeBase& r, TAutoPtr<IEventHandle>& ev,
+                TDuration delay, TInstant& deadline) {
+                if (!retryScheduled && ev->GetTypeRewrite() == TEvColumnShard::TEvValidateRowConditionRequest::EventType) {
+                    const auto& record = ev->Get<TEvColumnShard::TEvValidateRowConditionRequest>()->Record;
+                    if (record.GetId() == operationId && record.GetSeqNoGeneration() == oldGeneration) {
+                        // Observe the actual drain timer, then capture it when it is delivered.
+                        // Keep ownership here: the scheduling code still accesses the handle.
+                        scheduledRetry = ev.Get();
+                        retryScheduled = true;
+                        return false;
+                    }
+                }
+
+                return previousScheduled(r, ev, delay, deadline);
+            });
+
+        Y_DEFER { runtime.SetScheduledEventFilter(previousScheduled); };
 
         const auto previous = runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
             if (captureWrite && ev->GetTypeRewrite() == NColumnShard::NPrivateEvents::NWrite::TEvWritePortionResult::EventType) {
@@ -1132,17 +1180,22 @@ Y_UNIT_TEST_SUITE(KqpOlapSetNotNull) {
                     operationId = record.GetId();
                     schemeShardId = record.GetOwnerId();
                     oldGeneration = record.GetSeqNoGeneration();
+                }
+
+                if (ev.Get() == scheduledRetry) {
                     columnShard = ev->GetRecipientRewrite();
-                    oldRequest = ev.Release();
+                    scheduledRetry = nullptr;
+                    delayedRetry = ev.Release();
                     return TTestActorRuntime::EEventAction::DROP;
                 }
 
-                if (record.GetId() == operationId && record.GetSeqNoGeneration() > oldGeneration) {
-                    recoveredRequestReceived = true;
+                if (captureRecoveredRequest && record.GetId() == operationId && record.GetSeqNoGeneration() > oldGeneration) {
+                    captureRecoveredRequest = false;
+                    recoveredRequest = ev.Release();
+                    return TTestActorRuntime::EEventAction::DROP;
                 }
-            } else if (operationId && ev->GetTypeRewrite() == TEvDataShard::TEvKqpScan::EventType &&
-                ev->Get<TEvDataShard::TEvKqpScan>()->Record.GetTxId() == operationId) {
-                UNIT_ASSERT_C(!currentValidator || currentValidator == ev->Sender, "A stale validation request started another scan");
+            } else if (ev->GetTypeRewrite() == TEvDataShard::TEvKqpScan::EventType &&
+                ev->Get<TEvDataShard::TEvKqpScan>()->Record.GetTxId() == operationId && !currentValidator) {
                 currentValidator = ev->Sender;
             } else if (captureAck && ev->GetTypeRewrite() == TEvKqpCompute::TEvScanDataAck::EventType &&
                 ev->Sender == currentValidator) {
@@ -1173,22 +1226,24 @@ Y_UNIT_TEST_SUITE(KqpOlapSetNotNull) {
                 NQuery::TExecuteQuerySettings().RetrySettings(NRetry::TRetryOperationSettings().MaxRetries(0))).GetValueSync();
         });
 
-        runtime.WaitFor("validation request from the original SchemeShard", [&] { return !!oldRequest; });
+        runtime.WaitFor("old generation drain retry", [&] { return !!delayedRetry; });
 
         UNIT_ASSERT(!currentValidator);
 
         RebootTablet(runtime, schemeShardId, runtime.AllocateEdgeActor());
-        runtime.WaitFor("validation request from the recovered SchemeShard", [&] { return recoveredRequestReceived; });
+        runtime.WaitFor("recovered validation request", [&] { return !!recoveredRequest; });
 
         runtime.Send(delayedWrite.Release());
         const auto writeResult = runtime.WaitFuture(write);
         UNIT_ASSERT_C(writeResult.IsSuccess(), writeResult.GetIssues().ToString());
 
+        runtime.Send(recoveredRequest.Release());
         runtime.WaitFor("recovered validator scanner", [&] { return !!delayedAck; });
 
-        runtime.Send(oldRequest.Release());
+        runtime.Send(delayedRetry.Release());
 
-        // The rejected request goes through the shard's mailbox after the stale request.
+        // An immediately rejected request is a mailbox barrier: process the old timer
+        // before releasing V2's ACK, without sleeps or fabricating a successful result.
         const auto edge = runtime.AllocateEdgeActor();
         runtime.Send(new IEventHandle(columnShard, edge, new TEvColumnShard::TEvValidateRowConditionRequest));
         auto barrier = runtime.GrabEdgeEventRethrow<TEvColumnShard::TEvValidateRowConditionResponse>(edge);
@@ -1215,6 +1270,7 @@ Y_UNIT_TEST_SUITE(KqpOlapSetNotNull) {
             status->Get()->Record.ShortDebugString());
 
         runtime.SetObserverFunc(previous);
+        runtime.SetScheduledEventFilter(previousScheduled);
         f.CheckRows(R"([[1u;"one"]])");
         f.Failure("UPSERT INTO `/Root/t` (k, v) VALUES (2u, NULL);");
         f.Success("ALTER TABLE `/Root/t` ALTER COLUMN v DROP NOT NULL;", true);

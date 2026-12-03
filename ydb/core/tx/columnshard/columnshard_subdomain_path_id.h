@@ -15,6 +15,7 @@ class TSpaceWatcher: public TActorBootstrapped<TSpaceWatcher> {
     NActors::TActorId FindSubDomainPathIdActor;
     std::optional<NKikimr::TLocalPathId> SubDomainPathId;
     std::optional<NKikimr::TLocalPathId> WatchingSubDomainPathId;
+    TString SubDomainPath;
     bool SubDomainOutOfSpace = false;
     bool SubDomainSmallBlobsQuotaExceeded = false;
 

@@ -152,7 +152,7 @@ To distribute load evenly across cluster nodes, subsystems may need a large numb
 
 #### Definition and operating principle {#ring-definition}
 
-A **ring** is a group of replicas from which **no more than one** replica is selected for each specific record. The replica selection within a ring is deterministic and based on a hash function of the record identifier. Thus, different records are served by different replicas within the same ring, ensuring even request distribution.
+A **ring** is a group of replicas from which at most one replica is selected for each record. The selection is deterministic. With `use_ring_index_for_node_selection` enabled for a [ring group](#ring-group), the hash uses both the record key and the zero-based index of the ring within the group. Records that map to the same replica in one ring can then map to different replicas in another. Replacing a replica in place changes the destination only for records assigned to that position. The group setting takes precedence over the per-ring `use_ring_specific_node_selection` setting.
 
 #### Rings and failure domains {#ring-fail-domain}
 
@@ -295,6 +295,8 @@ In clusters with V2 configuration, **Metadata Distribution SelfHeal** automatica
 
 - Moves replicas from failed nodes to healthy ones.
 - Can add new replicas as the cluster expands, subject to the settings and available nodes.
+
+The `EnableStateStorageSelfHealRingIndexSelection` feature flag is disabled by default. After all nodes support selection by ring index, enable this flag to migrate managed groups. SelfHeal detects groups that lack the option and enables it on their replacements during normal reconfiguration.
 
 SelfHeal works through the same ring group mechanism as manual reconfiguration, but performs all steps automatically. For more details, see [Metadata Distribution SelfHeal](../devops/concepts/selfheal-metadata-distribution.md).
 

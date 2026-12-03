@@ -18,6 +18,7 @@ DEPENDS(
 )
 
 PEERDIR(
+    contrib/python/psutil
     contrib/python/requests
     library/python/port_manager
     ydb/tests/library

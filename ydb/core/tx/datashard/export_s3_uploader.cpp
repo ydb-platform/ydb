@@ -679,6 +679,19 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
             {"key", CurrentObjectKey},
             {"error", error});
         if (error.GetErrorType() == Aws::S3::S3Errors::NO_SUCH_UPLOAD) {
+            if (ComputeTableShardDigest) {
+                // An object at this key may belong to a previous export
+                if (Attempt < Retries) {
+                    ForceNewUpload = true;
+                    UploadId.Clear();
+                    return Retry();
+                }
+                Error = TStringBuilder()
+                    << "Cannot verify multipart upload completion after NoSuchUpload: '"
+                    << CurrentObjectKey
+                    << "'";
+                return PassAway();
+            }
             CurrentObjectKey = Settings.GetDataKey(DataFormat, CompressionCodec);
             // ListObjects orders prefix matches lexicographically, so the exact key, if present, is first.
             auto request = Aws::S3::Model::ListObjectsRequest()

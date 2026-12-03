@@ -318,9 +318,11 @@ def _resource_predicate_for(
             return lambda snap: False
         return slot_predicate(baseline)
     if kind is TargetKind.PILE or scope is ImpactScope.PILE:
-        nodes = [n for n in (getattr(inventory, "nodes", {}) or {}).values()
-                 if str(n.bridge_pile_id) == target.group_id]
-        return datacenter_predicate(sorted({n.host for n in nodes}), [n.node_id for n in nodes])
+        # The reporter may query only two endpoints. The cluster-wide HC carries
+        # storage for every node, and FaultEngine checks both piles' viewer state.
+        has_nodes = any(str(n.bridge_pile_id) == target.group_id
+                        for n in (getattr(inventory, "nodes", {}) or {}).values())
+        return lambda snap: has_nodes and snap.fresh
     if kind is TargetKind.DATACENTER or scope is ImpactScope.DATACENTER:
         dc = target.group_id
         dc_hosts = [target.host]

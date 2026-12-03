@@ -403,8 +403,7 @@ def _topology_conditional_entries() -> dict[str, dict[str, Any]]:
                 "planner_factory": _bridge_pile_fanout_planner_factory,
                 "target_kind": TargetKind.PILE,
                 "impact_scope": ImpactScope.PILE,
-                # A pile is not an erasure domain. BYPASS keeps it off the fail-domain budget.
-                "guard_mode": GuardMode.BYPASS,
+                "guard_mode": GuardMode.FULL,
                 "supports_manual": False,
             }
 

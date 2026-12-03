@@ -106,10 +106,11 @@ class Footprint:
     racks: frozenset[str] = frozenset()
     slots: int = 0
     slots_by_pile: tuple[tuple[int, int], ...] = ()
+    whole_piles: frozenset[int] = frozenset()
 
     def __bool__(self) -> bool:
         """True if this represents a real impairment (used to decide fact-based recovery)."""
-        return bool(self.racks) or self.slots > 0
+        return bool(self.whole_piles or self.racks) or self.slots > 0
 
 
 def _footprint_slots_fit(footprint, active, limit, pile_active, pile_limits) -> bool:
@@ -302,12 +303,12 @@ class ClusterTopologyModel:
 
 
 class BudgetView:
-    """Read-only budget snapshot: one lock for a whole menu of candidates.
+    """Detached budget snapshot: one lock for a whole menu of candidates.
 
     Advisory — :meth:`FailureModelGuard.reserve` re-checks atomically before anything is injected.
     """
 
-    __slots__ = ("impaired_racks", "impaired_slots", "touched", "_is_tolerable", "_max_slots", "_pile_slots", "_pile_limits")
+    __slots__ = ("impaired_racks", "impaired_slots", "touched", "whole_piles", "_is_tolerable", "_max_slots", "_pile_slots", "_pile_limits")
 
     def __init__(
         self,
@@ -319,19 +320,36 @@ class BudgetView:
         max_slots: int,
         pile_slots=None,
         pile_limits=None,
+        whole_piles=frozenset(),
     ) -> None:
         self.impaired_racks = impaired_racks
         self.impaired_slots = impaired_slots
         self.touched = touched
+        self.whole_piles = whole_piles
         self._is_tolerable = is_tolerable
         self._max_slots = max_slots
         self._pile_slots = dict(pile_slots or {})
         self._pile_limits = None if pile_limits is None else dict(pile_limits)
 
     def fits(self, footprint: Footprint) -> bool:
+        if self.whole_piles:
+            return False
+        if footprint.whole_piles:
+            return (len(footprint.whole_piles) == 1 and self._pile_limits is not None
+                    and len(self._pile_limits) >= 2 and footprint.whole_piles.issubset(self._pile_limits)
+                    and not self.touched and not self.impaired_racks and not self.impaired_slots)
         return self._is_tolerable(
             set(self.impaired_racks) | set(footprint.racks)
         ) and _footprint_slots_fit(footprint, self.impaired_slots, self._max_slots, self._pile_slots, self._pile_limits)
+
+    def account(self, key: str, footprint: Footprint) -> None:
+        """Simulate a reservation in this detached view while filtering a batch."""
+        self.touched |= {key}
+        self.whole_piles |= footprint.whole_piles
+        self.impaired_racks |= footprint.racks
+        self.impaired_slots += footprint.slots
+        for pile, count in footprint.slots_by_pile:
+            self._pile_slots[pile] = self._pile_slots.get(pile, 0) + count
 
 
 @dataclass
@@ -339,11 +357,9 @@ class _Impairment:
     """One recorded fault; held until release / record_extract (no timer expiry)."""
 
     execution_id: str
-    racks: set[str]
+    footprint: Footprint
     identity_key: str
     identity_keys: frozenset[str] = frozenset()
-    slots: int = 0
-    slots_by_pile: tuple[tuple[int, int], ...] = ()
 
 
 class FailureModelGuard:
@@ -414,6 +430,7 @@ class FailureModelGuard:
     def footprint_for(self, target: ChaosTarget, scope: ImpactScope) -> Footprint:
         racks, counts = self._placement.resolve(target, scope.value)
         return Footprint(
+            whole_piles=frozenset({int(target.group_id)}) if target.kind is TargetKind.PILE else frozenset(),
             racks=racks,
             slots=sum(n for _, n in counts),
             slots_by_pile=counts if self._pile_limits is not None else (),
@@ -424,24 +441,24 @@ class FailureModelGuard:
     def _active_racks(self) -> set[str]:
         active: set[str] = set()
         for imp in self._impairments:
-            active |= imp.racks
+            if not imp.footprint.whole_piles:
+                active |= imp.footprint.racks
         return active
 
     def _active_slots(self) -> int:
-        return sum(imp.slots for imp in self._impairments)
+        return sum(imp.footprint.slots for imp in self._impairments if not imp.footprint.whole_piles)
 
     def _active_slots_by_pile(self) -> dict[int, int]:
         counts = {}
         for imp in self._impairments:
-            for pile, count in imp.slots_by_pile:
+            if imp.footprint.whole_piles:
+                continue
+            for pile, count in imp.footprint.slots_by_pile:
                 counts[pile] = counts.get(pile, 0) + count
         return counts
 
-    def _slots_ok(self, footprint: Footprint) -> bool:
-        return _footprint_slots_fit(
-            footprint, self._active_slots(), self._max_slots,
-            self._active_slots_by_pile(), self._pile_limits,
-        )
+    def _whole_piles(self):
+        return frozenset(p for imp in self._impairments for p in imp.footprint.whole_piles)
 
     def _touched_keys(self) -> set[str]:
         return {key for imp in self._impairments for key in (imp.identity_keys | {imp.identity_key})}
@@ -501,24 +518,16 @@ class FailureModelGuard:
         single-inject ticks that then ``random.choice`` among the result.
         """
         safe: list[ChaosTarget] = []
-        with self._lock:
-            active = self._active_racks()
-            slots = self._active_slots()
-            pile_slots = self._active_slots_by_pile()
-            touched = self._touched_keys()
-            for target in candidates:
-                if target.identity_key() in touched:
-                    continue
-                fp = self.footprint_for(target, scope)
-                if self._is_tolerable(active | set(fp.racks)) and _footprint_slots_fit(
-                    fp, slots, self._max_slots, pile_slots, self._pile_limits,
-                ):
-                    safe.append(target)
-                    if jointly:
-                        active.update(fp.racks)
-                        slots += fp.slots
-                        for pile, count in fp.slots_by_pile:
-                            pile_slots[pile] = pile_slots.get(pile, 0) + count
+        view = self.budget_view()
+        for target in candidates:
+            key = target.identity_key()
+            if key in view.touched:
+                continue
+            fp = self.footprint_for(target, scope)
+            if view.fits(fp):
+                safe.append(target)
+                if jointly:
+                    view.account(key, fp)
         return safe
 
     # -- lease-based budget API ---------------------------------------------
@@ -535,6 +544,8 @@ class FailureModelGuard:
             "tracked_executions": len(self._impairments),
         }
         if self._pile_limits is not None:
+            result["max_pile_faults"] = 1
+            result["impaired_piles"] = sorted(self._whole_piles())
             counts = self._active_slots_by_pile()
             result["piles"] = {
                 str(pile): {
@@ -563,12 +574,8 @@ class FailureModelGuard:
         keys = frozenset(identity_keys) | ({identity_key} if identity_key else set())
         metrics = self._metrics
         with self._lock:
-            if keys & self._touched_keys() or not self._is_tolerable(self._active_racks() | set(footprint.racks)):
-                snap = self._snapshot_unlocked() if metrics is not None else None
-                rejected = True
-                lease_id = None
-                key = identity_key
-            elif not self._slots_ok(footprint):
+            view = self._budget_view_unlocked()
+            if keys & view.touched or not view.fits(footprint):
                 snap = self._snapshot_unlocked() if metrics is not None else None
                 rejected = True
                 lease_id = None
@@ -580,11 +587,9 @@ class FailureModelGuard:
                 self._impairments.append(
                     _Impairment(
                         execution_id=lease_id,
-                        racks=set(footprint.racks),
+                        footprint=footprint,
                         identity_key=key,
                         identity_keys=keys,
-                        slots=footprint.slots,
-                        slots_by_pile=footprint.slots_by_pile,
                     )
                 )
                 snap = self._snapshot_unlocked() if metrics is not None else None
@@ -614,15 +619,19 @@ class FailureModelGuard:
     def budget_view(self) -> BudgetView:
         """Snapshot both budgets and the impaired identities under one lock."""
         with self._lock:
-            return BudgetView(
-                impaired_racks=frozenset(self._active_racks()),
-                impaired_slots=self._active_slots(),
-                touched=frozenset(self._touched_keys()),
-                is_tolerable=self._is_tolerable,
-                max_slots=self._max_slots,
-                pile_slots=self._active_slots_by_pile(),
-                pile_limits=self._pile_limits,
-            )
+            return self._budget_view_unlocked()
+
+    def _budget_view_unlocked(self):
+        return BudgetView(
+            impaired_racks=frozenset(self._active_racks()),
+            impaired_slots=self._active_slots(),
+            whole_piles=self._whole_piles(),
+            touched=frozenset(self._touched_keys()),
+            is_tolerable=self._is_tolerable,
+            max_slots=self._max_slots,
+            pile_slots=self._active_slots_by_pile(),
+            pile_limits=self._pile_limits,
+        )
 
     def release(
         self,
@@ -651,7 +660,7 @@ class FailureModelGuard:
         if metrics is not None:
             metrics.budget_released(
                 lease_id=lease_id,
-                footprint=Footprint(racks=frozenset(removed.racks), slots=removed.slots, slots_by_pile=removed.slots_by_pile),
+                footprint=removed.footprint,
                 identity_key=removed.identity_key,
                 budget_after=snap,
                 reason=reason,
@@ -686,10 +695,8 @@ class FailureModelGuard:
             self._impairments.append(
                 _Impairment(
                     execution_id=execution_id,
-                    racks=set(footprint.racks),
+                    footprint=footprint,
                     identity_key=identity,
-                    slots=footprint.slots,
-                    slots_by_pile=footprint.slots_by_pile,
                 )
             )
             snap = self._snapshot_unlocked() if metrics is not None else None
@@ -744,7 +751,7 @@ class FailureModelGuard:
         if removed is not None and metrics is not None:
             metrics.budget_released(
                 lease_id=removed.execution_id,
-                footprint=Footprint(racks=frozenset(removed.racks), slots=removed.slots, slots_by_pile=removed.slots_by_pile),
+                footprint=removed.footprint,
                 identity_key=removed.identity_key,
                 budget_after=snap,
                 reason=reason,

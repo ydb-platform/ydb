@@ -24,6 +24,7 @@ class NodeInfo:
     rack: str | None
     datacenter: str | None
     bridge_pile_id: int | None = None
+    viewer_url: str | None = None
 
 
 @dataclass(frozen=True)

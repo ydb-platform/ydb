@@ -123,7 +123,8 @@ class ClusterDiscovery:
             if rack is None:
                 raise ValueError(f"Missing rack for node {nid}")
             kind = "node" if nid in static else "slot"
-            record = (NodeInfo(nid, host, port, str(rack), dc, pile) if kind == "node" else
+            viewer = endpoint(host, advertised["http-mon"], urlsplit(base).scheme) if "http-mon" in advertised else None
+            record = (NodeInfo(nid, host, port, str(rack), dc, pile, viewer) if kind == "node" else
                       SlotInfo(port, host, port, nid, str(rack), dc, pile))
             # Runtime IDs may be reused while another slot is still missing.
             key = self.resource_key(record)
@@ -139,8 +140,8 @@ class ClusterDiscovery:
                 )
             if pile is not None:
                 membership[nid] = pile
-            if "http-mon" in advertised:
-                http.append(endpoint(host, advertised["http-mon"], urlsplit(base).scheme))
+            if viewer:
+                http.append(viewer)
             if "grpc" in advertised:
                 grpc.append(endpoint(host, advertised["grpc"], "grpc"))
         if not set(static).issubset(n.node_id for n in records.values() if isinstance(n, NodeInfo)) or not http or not grpc:

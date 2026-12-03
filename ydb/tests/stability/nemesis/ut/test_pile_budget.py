@@ -166,3 +166,22 @@ def test_bridge_rejects_unknown_process_and_missing_slot_inventory(tmp_path):
         guard.footprint_for(ChaosTarget.for_node("localhost", node_id=999), ImpactScope.NODE)
     with pytest.raises(FailureModelConfigError, match="per-slot inventory"):
         FailureModelGuard(ClusterTopologyModel(str(path)), total_slots=30)
+
+
+def test_whole_pile_reserves_the_shared_infrastructure_budget(tmp_path):
+    guard, inventory, _, _ = cluster(tmp_path)
+    piles = [ChaosTarget.for_pile("p%d-n0" % p, p) for p in (0, 1)]
+    slot = slot_target(inventory, 1, 0)
+    active_slot = reserve(guard, slot, ImpactScope.SLOT)
+    assert active_slot and not guard.filter_safe(piles, ImpactScope.PILE)
+    assert reserve(guard, piles[0], ImpactScope.PILE) is None
+    guard.release(active_slot)
+    assert guard.filter_safe(piles, ImpactScope.PILE) == piles[:1]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        leases = list(pool.map(lambda p: reserve(guard, p, ImpactScope.PILE), piles))
+    assert sum(bool(lease) for lease in leases) == 1
+    assert guard.snapshot()["impaired_piles"] == [next(i for i, lease in enumerate(leases) if lease)]
+    assert not guard.filter_safe(piles, ImpactScope.PILE)
+    assert reserve(guard, slot, ImpactScope.SLOT) is None
+    guard.release(next(filter(None, leases)))
+    assert guard.snapshot()["impaired_piles"] == [] and reserve(guard, slot, ImpactScope.SLOT)

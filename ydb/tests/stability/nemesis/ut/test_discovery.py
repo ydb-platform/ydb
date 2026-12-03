@@ -154,3 +154,29 @@ def test_missing_slot_survives_runtime_id_reuse(same_pile):
     d.publish(d._parse(c, v, [], d.http[0]))
     d.check()
     assert not d.missing and len(d._known) == 4
+
+
+def test_bridge_ready_requires_matching_live_views_from_distinct_piles():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from ydb.tests.stability.nemesis.internal.orchestrator.nemesis.runtime_topology import bridge_ready
+
+    inventory = SimpleNamespace(nodes={i: SimpleNamespace(bridge_pile_id=i, viewer_url=f"http://localhost:{i}")
+                                       for i in (0, 1)})
+    names = {0: "r1", 1: "r2"}
+
+    def view(secondary):
+        return {"NodesAlive": 8, "NodesTotal": 8, "BridgeInfo": {
+            "Piles": [{"Name": "r1", "State": "PRIMARY"}, {"Name": "r2", "State": secondary}],
+            "BridgeDatabasesComplete": True, "BridgeDatabases": "1", "DatabaseCountsBySyncStatus": {"SYNCED": "1"}}}
+
+    second = view("NOT_SYNCHRONIZED")
+
+    def get(url, **kwargs):
+        return Mock(json=lambda: second if url.startswith("http://localhost:1/") else view("SYNCHRONIZED"))
+
+    assert not bridge_ready(inventory, names, None, get=get)
+    second = view("SYNCHRONIZED")
+    assert bridge_ready(inventory, names, None, get=get)
+    second["BridgeInfo"]["DatabaseCountsBySyncStatus"] = {"SYNCING": "1"}
+    assert not bridge_ready(inventory, names, None, get=get)

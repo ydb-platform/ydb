@@ -385,3 +385,39 @@ def test_completion_during_health_predicate_requires_new_evidence(tmp_path):
     e.publish(e.membership)
     e.probe.tick()
     assert not e.probe.pending()
+
+
+def test_whole_pile_lease_survives_ticks_and_sync_lag(tmp_path):
+    from ydb.tests.stability.nemesis.internal.orchestrator.nemesis.boundary_scheduler import BoundaryNemesisScheduler
+    from ydb.tests.stability.nemesis.internal.orchestrator.nemesis.chaos_target import ChaosTarget
+
+    finished, synchronized = False, False
+    e = setup_engine(tmp_path, send=lambda cmd: lambda: "finished" if finished else "running")
+    targets = [ChaosTarget.for_pile("localhost", p) for p in (0, 1)]
+    e.inventory.entities = lambda kind: targets
+    e.engine._scope_for = lambda _: ImpactScope.PILE
+    e.engine._kind_for = lambda _: TargetKind.PILE
+    e.engine._bridge_ready = lambda: synchronized
+    scheduler = BoundaryNemesisScheduler(guard=e.guard, inventory=e.inventory, recovery_probe=e.probe, engine=e.engine,
+                                         scope_for=e.engine._scope_for, kind_for=e.engine._kind_for,
+                                         mode_for=e.engine._mode_for, enabled_types=["bridge"])
+    assert scheduler.tick() == 0
+    synchronized = True
+    assert scheduler.tick() == 1
+    e.probe.tick()
+    assert scheduler.tick() == 0
+    finished, synchronized = True, False
+    e.engine.poll_executions()
+    e.publish(e.membership)
+    e.probe.tick()
+    assert scheduler.tick() == 0 and e.engine.operations()[0]["state"] == "recovering"
+    synchronized = True
+    e.probe.tick()
+    assert e.engine.operations()[0]["state"] == "recovering"  # missing storage evidence
+    views = e.probe._hc_source.last_results
+    view = views.pop("localhost")
+    views["single-hc-endpoint"] = view
+    disks = [{"id": f"{nid}-1", "overall": "GREEN"} for nid in e.inventory.nodes]
+    view["database_status"][0]["storage"] = {"pools": [{"groups": [{"vdisks": disks}]}]}
+    e.probe.tick()
+    assert e.engine.operations()[0]["state"] == "recovered" and scheduler.tick() == 1

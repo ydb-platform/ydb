@@ -193,11 +193,12 @@ export default {
               </div>
             </div>
             <div v-if="Object.keys(pileBudgets).length" class="overflow-x-auto pt-2">
+              <div v-if="budget.max_pile_faults">Whole-pile operations: {{ budget.impaired_piles.length }} / {{ budget.max_pile_faults }}</div>
               <table class="table table-xs">
                 <thead><tr><th>Pile</th><th>Storage domains down</th><th>Slots down / budget</th><th>Total slots</th><th>Recovery: tracked / confirm / stuck</th><th>Alive compute</th></tr></thead>
                 <tbody>
                   <tr v-for="(p, id) in pileBudgets" :key="id">
-                    <td>{{ p.name }} ({{ id }})</td>
+                    <td>{{ p.name }} ({{ id }}) <span v-if="budget.impaired_piles?.includes(Number(id))">— whole-pile fault</span></td>
                     <td>{{ p.impaired_racks.length }}</td>
                     <td>{{ p.impaired_slots }} / {{ p.max_slots }}</td>
                     <td>{{ p.total_slots }}</td>

@@ -388,6 +388,14 @@ Writer пишет в один топик, поэтому все его метр�
 
 {% list tabs %}
 
+- C++
+
+  {% include [feature-not-supported](../../../../_includes/feature-not-supported.md) %}
+
+- Go
+
+  {% include [feature-not-supported](../../../../_includes/feature-not-supported.md) %}
+
 - Java
 
   Метрики топиков доступны начиная с версии 2.5.0 и включаются отдельно для каждого Reader и Writer: передайте `Meter` и имя в метод `withMeter(meter, name)` билдера `ReaderSettings` или `WriterSettings`. Имя обязательно, оно публикуется в атрибутах `reader.name` и `writer.name`. Следующий пример является фрагментом: добавьте импорты в начало исходного файла, а создание `Meter` и блок `try (TopicClient ...)` поместите внутрь блока `try` примера Java из раздела [Метрики таблиц](#integration-tables), где доступен `transport`. Вызов `meterProvider.close()` должен оставаться после работы со всеми клиентами.
@@ -423,6 +431,10 @@ Writer пишет в один топик, поэтому все его метр�
 
   Reader и Writer без `withMeter(...)` метрики не публикуют. Метод `withMeter(...)` есть и у билдеров асинхронных клиентов: настройки передаются в `createAsyncReader` и `createAsyncWriter` так же.
 
+- Python
+
+  {% include [feature-not-supported](../../../../_includes/feature-not-supported.md) %}
+
 - C#
 
   Метрики топиков доступны в `Ydb.Sdk` начиная с версии 0.36.0 и публикуются в отдельный `Meter` с именем `Ydb.Sdk.Topic`. Добавьте его в конвейер метрик:
@@ -456,6 +468,18 @@ Writer пишет в один топик, поэтому все его метр�
   ```
 
   Если имя не задано, SDK сгенерирует его в формате `reader-N` или `writer-N`; такое имя меняется при перезапуске приложения, поэтому для дашбордов задавайте имя явно. `WriterName` должно быть уникальным среди активных Writer процесса: создание второго Writer с тем же именем завершается исключением `ArgumentException`.
+
+- JavaScript
+
+  {% include [feature-not-supported](../../../../_includes/feature-not-supported.md) %}
+
+- Rust
+
+  {% include [feature-not-supported](../../../../_includes/feature-not-supported.md) %}
+
+- PHP
+
+  {% include [feature-not-supported](../../../../_includes/feature-not-supported.md) %}
 
 {% endlist %}
 

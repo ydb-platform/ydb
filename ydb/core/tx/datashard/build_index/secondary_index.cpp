@@ -1,5 +1,6 @@
 #include "build_index_scan_manager.h"
 #include "common_helper.h"
+#include "generated_column.h"
 #include "../datashard_impl.h"
 #include "../range_ops.h"
 #include "../scan_common.h"
@@ -31,6 +32,38 @@
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BUILD_INDEX
 
 namespace NKikimr::NDataShard {
+
+namespace {
+
+struct TEvGeneratedColumnCompiled : TEventLocal<TEvGeneratedColumnCompiled, TEvents::ES_PRIVATE> {
+    bool Success = false;
+    NYql::TIssues Issues;
+};
+
+// Compilation is CPU work. Keep it off the DataShard's scan mailbox, while
+// retaining the compiled worker for every row of this scan attempt.
+class TGeneratedColumnCompiler final : public TActorBootstrapped<TGeneratedColumnCompiler> {
+public:
+    TGeneratedColumnCompiler(TActorId owner, IGeneratedColumnProgram::TPtr program)
+        : Owner(owner)
+        , Program(std::move(program))
+    {}
+
+    void Bootstrap() {
+        auto result = MakeHolder<TEvGeneratedColumnCompiled>();
+        result->Success = Program->Compile(result->Issues);
+        if (!Program->IsCancelled()) {
+            Send(Owner, result.Release());
+        }
+        PassAway();
+    }
+
+private:
+    const TActorId Owner;
+    const IGeneratedColumnProgram::TPtr Program;
+};
+
+}
 
 static std::shared_ptr<NTxProxy::TUploadTypes> BuildTypes(const TUserTable& tableInfo, const NKikimrIndexBuilder::TColumnBuildSettings& buildSettings) {
     auto types = GetAllTypes(tableInfo);
@@ -145,6 +178,7 @@ protected:
     TUploadStatus UploadStatus;
 
     const bool DisableChangeCollection;
+    std::optional<NTxProxy::TColumnBuildTarget> ColumnBuild;
 
     TBuildScanUpload(ui64 buildIndexId,
                      const TString& databaseName,
@@ -442,16 +476,13 @@ protected:
             {"lastKey", DebugPrintPoint(KeyTypes, WriteBuf.GetLastKey().GetCells(), *AppData()->TypeRegistry)},
             {"debug", Debug()});
 
-        auto actor = NTxProxy::CreateUploadRowsInternal(
-            this->SelfId(),
-            DatabaseName,
-            TargetTable,
-            UploadColumnsTypes,
-            WriteBuf.GetRowsData(),
-            UploadMode,
-            true /*writeToPrivateTable*/,
-            true /*writeToIndexImplTable*/,
-            DisableChangeCollection);
+        auto actor = ColumnBuild
+            ? NTxProxy::CreateUploadColumnBuild(this->SelfId(), DatabaseName, TargetTable,
+                UploadColumnsTypes, WriteBuf.GetRowsData(), *ColumnBuild)
+            : NTxProxy::CreateUploadRowsInternal(this->SelfId(), DatabaseName, TargetTable,
+                UploadColumnsTypes, WriteBuf.GetRowsData(), UploadMode,
+                true /*writeToPrivateTable*/, true /*writeToIndexImplTable*/,
+                DisableChangeCollection);
 
         Uploader = this->Register(actor, TMailboxType::HTSwap, AppData()->BatchPoolId);
     }
@@ -492,6 +523,8 @@ public:
 };
 
 class TBuildColumnsScan final: public TBuildScanUpload<NKikimrServices::TActivity::BUILD_COLUMNS_SCAN_ACTOR> {
+    IGeneratedColumnProgram::TPtr GeneratedProgram;
+    TActorId CompileActor;
     TVector<TCell> Value;
     TString ValueSerialized;
     ui32 SequenceRetryCount = 0;
@@ -542,6 +575,13 @@ public:
         UploadColumnsTypes = BuildTypes(tableInfo, columnBuildSettings);
         UploadMode = NTxProxy::EUploadRowsMode::UpsertIfExists;
 
+        if (columnBuildSettings.column(0).has_default_from_expression()) {
+            Y_ENSURE(columnBuildSettings.columnSize() == 1);
+            GeneratedProgram = CreateGeneratedColumnProgram(tableInfo, columnBuildSettings.column(0), ScanTags);
+            ColumnBuild = NTxProxy::TColumnBuildTarget{buildIndexId, columnBuildSettings.column(0).GetColumnId()};
+            return;
+        }
+
         TMemoryPool valueDataPool(256);
         TString err;
         Y_ENSURE(BuildExtraColumns(Value, columnBuildSettings, err, valueDataPool));
@@ -564,6 +604,12 @@ public:
 
     TInitialState Prepare(IDriver* driver, TIntrusiveConstPtr<TScheme> scheme) override {
         auto state = TBuildScanUpload::Prepare(driver, scheme);
+        if (GeneratedProgram) {
+            this->Become(&TBuildColumnsScan::SequenceStateFunc);
+            CompileActor = this->Register(new TGeneratedColumnCompiler(this->SelfId(), GeneratedProgram),
+                TMailboxType::HTSwap, AppData()->BatchPoolId);
+            return {EScan::Sleep, {}};
+        }
         if (SequenceColumns.empty()) {
             return state;
         }
@@ -588,6 +634,13 @@ public:
     }
 
     EScan Feed(TArrayRef<const TCell> key, const TRow& row) final {
+        if (GeneratedProgram) {
+            auto serialized = GeneratedProgram->Evaluate(key, *row);
+            const TSerializedCellVec value(serialized);
+            return FeedImpl(key, row, [&] {
+                ReadBuf.AddRow(key, value.GetCells(), std::move(serialized), key);
+            });
+        }
         if (!SequenceColumns.empty()) {
             // Drain any keys deferred from earlier sleeps before processing this row.
             DrainPendingIfReady();
@@ -626,13 +679,39 @@ public:
         });
     }
 
+    TAutoPtr<IDestructable> Finish(EStatus status) override {
+        if (GeneratedProgram) {
+            GeneratedProgram->Cancel();
+        }
+        if (CompileActor) {
+            this->Send(CompileActor, new TEvents::TEvPoisonPill);
+            CompileActor = {};
+        }
+        return TBuildScanUpload::Finish(status);
+    }
+
 private:
     STFUNC(SequenceStateFunc) {
         switch (ev->GetTypeRewrite()) {
+            hFunc(TEvGeneratedColumnCompiled, HandleCompile);
             HFunc(NSequenceProxy::TEvSequenceProxy::TEvNextValResult, HandleNextVal);
             CFunc(TEvents::TSystem::Wakeup, HandleWakeup);
             default:
                 this->StateWork(ev);
+        }
+    }
+
+    void HandleCompile(TEvGeneratedColumnCompiled::TPtr& ev) {
+        if (!Driver || ev->Sender != CompileActor || GeneratedProgram->IsCancelled()) {
+            return;
+        }
+        CompileActor = {};
+        if (!ev->Get()->Success) {
+            UploadStatus.StatusCode = Ydb::StatusIds::BAD_REQUEST;
+            UploadStatus.Issues.AddIssues(ev->Get()->Issues);
+            Driver->Touch(EScan::Final);
+        } else {
+            Driver->Touch(EScan::Feed);
         }
     }
 
@@ -886,7 +965,11 @@ void TDataShard::Handle(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, cons
 void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, const TActorContext& ctx) {
     auto& request = ev->Get()->Record;
     const ui64 id = request.GetId();
-    TRowVersion rowVersion(request.GetSnapshotStep(), request.GetSnapshotTxId());
+    const auto& columns = request.GetColumnBuildSettings();
+    const bool generated = columns.columnSize() == 1 && columns.column(0).has_default_from_expression();
+    const TRowVersion rowVersion = generated
+        ? TRowVersion::Max()
+        : TRowVersion(request.GetSnapshotStep(), request.GetSnapshotTxId());
     TScanRecord::TSeqNo seqNo = {request.GetSeqNoGeneration(), request.GetSeqNoRound()};
 
     try {
@@ -899,7 +982,7 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
             {"rowVersion", rowVersion});
 
         // Note: it's very unlikely that we have volatile txs before this snapshot
-        if (VolatileTxManager.HasVolatileTxsAtSnapshot(rowVersion)) {
+        if (!generated && VolatileTxManager.HasVolatileTxsAtSnapshot(rowVersion)) {
             VolatileTxManager.AttachWaitingSnapshotEvent(rowVersion, std::unique_ptr<IEventHandle>(ev.Release()));
             return;
         }
@@ -940,7 +1023,16 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
         const auto& userTable = *GetUserTables().at(tableId.PathId.LocalPathId);
 
         // 2. Validating request fields
-        if (!request.HasSnapshotStep() || !request.HasSnapshotTxId()) {
+        if (generated) {
+            const ui32 columnId = columns.column(0).GetColumnId();
+            const auto* column = userTable.Columns.FindPtr(columnId);
+            if (!id || columns.GetBuildIndexId() != id || !columnId || !column
+                || !column->IsBuildInProgress || column->BuildIndexId != id
+                || column->Name != columns.column(0).GetColumnName())
+            {
+                badRequest("Generated-column build is no longer active for this column");
+            }
+        } else if (!request.HasSnapshotStep() || !request.HasSnapshotTxId()) {
             badRequest(TStringBuilder() << "Missing snapshot");
         } else {
             const TSnapshotKey snapshotKey(tableId.PathId, rowVersion.Step, rowVersion.TxId);

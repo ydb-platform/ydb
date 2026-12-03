@@ -411,9 +411,15 @@ private:
             RuntimeError(error, NYql::NDqProto::StatusIds::INTERNAL_ERROR);
             return;
         }
-        if (!ReadingChildClustersOf && !FetchedClusters.size()) {
-            // Index is empty
-            EmptyIndex = true;
+        if (FetchedClusters.empty()) {
+            if (!ReadingChildClustersOf) {
+                EmptyIndex = true;
+            } else {
+                // A centroid may have received no rows during the index build.
+                CA_LOG_N("Cluster " << ReadingChildClustersOf << " has no child clusters, skipping it");
+                CurClusters = std::move(clusters);
+                CurClusterIds.clear();
+            }
             ContinueResolveClusters();
             return;
         }

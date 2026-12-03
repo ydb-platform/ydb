@@ -7,7 +7,55 @@
 
 namespace NKikimr::NKMeans {
 
+namespace {
+
+    std::unique_ptr<IClusters> CreateTestClusters() {
+        Ydb::Table::VectorIndexSettings settings;
+        settings.set_metric(Ydb::Table::VectorIndexSettings::DISTANCE_EUCLIDEAN);
+        settings.set_vector_type(Ydb::Table::VectorIndexSettings::VECTOR_TYPE_UINT8);
+        settings.set_vector_dimension(2);
+        TString error;
+        auto clusters = CreateClusters(settings, 1, error);
+        UNIT_ASSERT_C(clusters, error);
+        return clusters;
+    }
+
+} // namespace
+
 Y_UNIT_TEST_SUITE(NKMeans) {
+
+    Y_UNIT_TEST(FindClustersPrefersLowerClusterNumberOnEqualDistance) {
+        auto clusters = CreateTestClusters();
+        const auto embedding = clusters->GetEmptyRow();
+        UNIT_ASSERT(clusters->SetClusters({embedding, embedding}));
+
+        const auto best = clusters->FindCluster(embedding);
+        UNIT_ASSERT(best);
+        UNIT_ASSERT_VALUES_EQUAL(*best, 0u);
+
+        std::vector<std::pair<ui32, double>> found;
+        clusters->FindClusters(embedding, found, 1, 0);
+        UNIT_ASSERT_VALUES_EQUAL(found.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(found[0].first, *best);
+
+        clusters->FindClusters(embedding, found, 2, 0);
+        UNIT_ASSERT_VALUES_EQUAL(found.size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(found[0].first, 0u);
+        UNIT_ASSERT_VALUES_EQUAL(found[1].first, 1u);
+    }
+
+    Y_UNIT_TEST(FindClustersClearsResultForInvalidEmbedding) {
+        auto clusters = CreateTestClusters();
+        const auto embedding = clusters->GetEmptyRow();
+        UNIT_ASSERT(clusters->SetClusters({embedding}));
+
+        std::vector<std::pair<ui32, double>> found;
+        clusters->FindClusters(embedding, found, 1, 0);
+        UNIT_ASSERT_VALUES_EQUAL(found.size(), 1u);
+
+        clusters->FindClusters(TStringBuf{}, found, 1, 0);
+        UNIT_ASSERT(found.empty());
+    }
 
     Y_UNIT_TEST(ValidateSettings) {
         Ydb::Table::KMeansTreeSettings settings;

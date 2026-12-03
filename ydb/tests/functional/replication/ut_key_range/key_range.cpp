@@ -5,30 +5,25 @@ using namespace NReplicationTest::NKeyRange;
 
 Y_UNIT_TEST_SUITE(ReplicationKeyRange)
 {
-    void CheckGlobalTransactionsAcrossTopicPartitionSplit(const TString& tablePartitioning, bool singleTableShard)
+    void CheckGlobalTransactionsAcrossTopicPartitionSplit(ESourceTable sourceTable)
     {
         // given
         constexpr size_t rowsPerTransaction = 40;
         constexpr size_t transactionsAfterSplit = 5;
         MainTestCase testCase;
-        CreateGlobalReplication(testCase, tablePartitioning);
+        CreateGlobalReplication(testCase, sourceTable);
         const auto topicPath = WaitReplicationTopicPath(testCase);
         UNIT_ASSERT_VALUES_EQUAL(CountActivePartitions(testCase, topicPath), 1);
 
         // when
         size_t transactions = LoadUntilTopicSplits(testCase, topicPath, rowsPerTransaction);
-        if (singleTableShard) {
-            UNIT_ASSERT_VALUES_EQUAL(CountSourceTableShards(testCase), 1);
-        } else {
-            WaitSourceTableSplit(testCase);
-        }
-        for (size_t i = 0; i < transactionsAfterSplit; ++i, ++transactions) {
+        WaitSourceTableShards(testCase, sourceTable);
+        for (size_t written = 0; written < transactionsAfterSplit; ++written, ++transactions) {
             UpsertTransaction(testCase, transactions, rowsPerTransaction);
         }
 
         // then
-        UNIT_ASSERT_VALUES_EQUAL(ReadSourceSummary(testCase, rowsPerTransaction).Rows,
-            transactions * rowsPerTransaction);
+        UNIT_ASSERT_VALUES_EQUAL(CountSourceRows(testCase, rowsPerTransaction), transactions * rowsPerTransaction);
         WaitReplicaMatches(testCase, rowsPerTransaction);
         testCase.CheckReplicationState(TReplicationDescription::EState::Running);
         DropReplicationAndTables(testCase);
@@ -36,17 +31,11 @@ Y_UNIT_TEST_SUITE(ReplicationKeyRange)
 
     Y_UNIT_TEST(GlobalKeyRangeKeepsTransactionsWholeAcrossTopicPartitionSplit)
     {
-        CheckGlobalTransactionsAcrossTopicPartitionSplit(R"(
-                AUTO_PARTITIONING_BY_SIZE = ENABLED,
-                AUTO_PARTITIONING_PARTITION_SIZE_MB = 1
-            )", false);
+        CheckGlobalTransactionsAcrossTopicPartitionSplit(ESourceTable::Sharded);
     }
 
     Y_UNIT_TEST(GlobalKeyRangeSplitsTopicPartitionOfSingleShardTable)
     {
-        CheckGlobalTransactionsAcrossTopicPartitionSplit(R"(
-                AUTO_PARTITIONING_BY_SIZE = DISABLED,
-                AUTO_PARTITIONING_BY_LOAD = DISABLED
-            )", true);
+        CheckGlobalTransactionsAcrossTopicPartitionSplit(ESourceTable::SingleShard);
     }
 }

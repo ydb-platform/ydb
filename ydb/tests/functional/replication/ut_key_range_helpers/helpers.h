@@ -6,12 +6,9 @@
 
 namespace NReplicationTest::NKeyRange {
 
-inline constexpr char KeyChecksumExpression[] = "Key % 1000003ul";
-
-struct TTableSummary {
-    ui64 Rows = 0;
-    ui64 Sum = 0;
-    ui64 PartialTransactions = 0;
+enum class ESourceTable {
+    SingleShard,
+    Sharded,
 };
 
 NYdb::NTable::TTableDescription DescribeTable(MainTestCase& testCase, const std::string& table,
@@ -21,21 +18,19 @@ TString WaitReplicationTopicPath(MainTestCase& testCase);
 
 size_t CountActivePartitions(MainTestCase& testCase, const TString& topicPath);
 
-size_t CountSourceTableShards(MainTestCase& testCase);
+void WaitSourceTableShards(MainTestCase& testCase, ESourceTable sourceTable);
 
-void WaitSourceTableSplit(MainTestCase& testCase);
+ui64 CountSourceRows(MainTestCase& testCase, size_t rowsPerTransaction);
 
-TTableSummary ReadSourceSummary(
-    MainTestCase& testCase, size_t rowsPerTransaction, const char* expression = KeyChecksumExpression);
+ui64 ReadReplicaColumnSum(MainTestCase& testCase, size_t rowsPerTransaction, const char* column);
 
 void UpsertTransaction(MainTestCase& testCase, ui64 txId, size_t rows, bool withExtra = false);
 
-void CreateGlobalReplication(MainTestCase& testCase, const TString& tablePartitioning);
+void CreateGlobalReplication(MainTestCase& testCase, ESourceTable sourceTable);
 
 size_t LoadUntilTopicSplits(MainTestCase& testCase, const TString& topicPath, size_t rowsPerTransaction);
 
-void WaitReplicaMatches(
-    MainTestCase& testCase, size_t rowsPerTransaction, const char* expression = KeyChecksumExpression);
+void WaitReplicaMatches(MainTestCase& testCase, size_t rowsPerTransaction);
 
 void DropReplicationAndTables(MainTestCase& testCase);
 

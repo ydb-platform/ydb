@@ -1,29 +1,52 @@
 #include "helpers.h"
 
 #include <util/generic/algorithm.h>
+#include <util/string/cast.h>
 
 namespace NReplicationTest::NKeyRange {
 
 namespace {
 
+constexpr char KeyChecksumExpression[] = "Key % 1000003ul";
+
+struct TTableSummary {
+    ui64 Rows = 0;
+    ui64 Sum = 0;
+};
+
 TString GetTablePath(const std::string& table) {
     return TStringBuilder() << "/" << GetEnv("YDB_DATABASE") << "/" << table;
 }
 
-TString MakeSummaryQuery(const std::string& table, const char* expression) {
-    return Sprintf("SELECT COUNT(*) AS count, SUM(%s) AS sum FROM `%s` GROUP BY TxId;", expression, table.data());
+const char* GetTablePartitioning(ESourceTable sourceTable) {
+    return sourceTable == ESourceTable::Sharded
+        ? "AUTO_PARTITIONING_BY_SIZE = ENABLED, AUTO_PARTITIONING_PARTITION_SIZE_MB = 1"
+        : "AUTO_PARTITIONING_BY_SIZE = DISABLED, AUTO_PARTITIONING_BY_LOAD = DISABLED";
 }
 
-TTableSummary ParseSummary(const NYdb::NQuery::TExecuteQueryResult& result, size_t rowsPerTransaction) {
+size_t CountSourceTableShards(MainTestCase& testCase) {
+    return DescribeTable(testCase, testCase.SourceTableName,
+        NYdb::NTable::TDescribeTableSettings().WithKeyShardBoundary(true)).GetKeyRanges().size();
+}
+
+TString MakeSummaryQuery(const std::string& table, const char* expression) {
+    return Sprintf("SELECT TxId, COUNT(*) AS count, SUM(%s) AS sum FROM `%s` GROUP BY TxId;",
+        expression, table.data());
+}
+
+TTableSummary ParseSummary(
+    const NYdb::NQuery::TExecuteQueryResult& result, const std::string& table, size_t rowsPerTransaction)
+{
     TTableSummary summary;
     auto parser = result.GetResultSetParser(0);
     while (parser.TryNextRow()) {
+        const auto txId = parser.ColumnParser("TxId").GetOptionalUint64();
         const ui64 rows = parser.ColumnParser("count").GetUint64();
+        UNIT_ASSERT_C(rows == rowsPerTransaction, "Table " << table << " shows transaction "
+            << (txId ? ToString(*txId) : TString("NULL")) << " with " << rows << " of " << rowsPerTransaction
+            << " rows");
         summary.Rows += rows;
         summary.Sum += parser.ColumnParser("sum").GetOptionalUint64().value_or(0);
-        if (rows != rowsPerTransaction) {
-            ++summary.PartialTransactions;
-        }
     }
     return summary;
 }
@@ -35,9 +58,13 @@ std::optional<TTableSummary> ReadReplicaSummary(
     if (!result.IsSuccess()) {
         return std::nullopt;
     }
-    const auto summary = ParseSummary(result, rowsPerTransaction);
-    UNIT_ASSERT_VALUES_EQUAL_C(summary.PartialTransactions, 0, "Replica shows partially applied transactions");
-    return summary;
+    return ParseSummary(result, testCase.TableName, rowsPerTransaction);
+}
+
+TTableSummary ReadSourceSummary(MainTestCase& testCase, size_t rowsPerTransaction) {
+    const auto result = testCase.ExecuteQuery(MakeSummaryQuery(testCase.SourceTableName, KeyChecksumExpression));
+    UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    return ParseSummary(result, testCase.SourceTableName, rowsPerTransaction);
 }
 
 }
@@ -73,12 +100,11 @@ size_t CountActivePartitions(MainTestCase& testCase, const TString& topicPath) {
     });
 }
 
-size_t CountSourceTableShards(MainTestCase& testCase) {
-    return DescribeTable(testCase, testCase.SourceTableName,
-        NYdb::NTable::TDescribeTableSettings().WithKeyShardBoundary(true)).GetKeyRanges().size();
-}
-
-void WaitSourceTableSplit(MainTestCase& testCase) {
+void WaitSourceTableShards(MainTestCase& testCase, ESourceTable sourceTable) {
+    if (sourceTable == ESourceTable::SingleShard) {
+        UNIT_ASSERT_VALUES_EQUAL(CountSourceTableShards(testCase), 1);
+        return;
+    }
     for (size_t attempt = 0; attempt < 120; ++attempt) {
         if (CountSourceTableShards(testCase) > 1) {
             return;
@@ -88,34 +114,36 @@ void WaitSourceTableSplit(MainTestCase& testCase) {
     UNIT_FAIL("Source table has not split into several shards");
 }
 
-TTableSummary ReadSourceSummary(MainTestCase& testCase, size_t rowsPerTransaction, const char* expression) {
-    const auto result = testCase.ExecuteQuery(MakeSummaryQuery(testCase.SourceTableName, expression));
-    UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-    const auto summary = ParseSummary(result, rowsPerTransaction);
-    UNIT_ASSERT_VALUES_EQUAL_C(summary.PartialTransactions, 0, "Source table has transactions of unexpected size");
-    return summary;
+ui64 CountSourceRows(MainTestCase& testCase, size_t rowsPerTransaction) {
+    return ReadSourceSummary(testCase, rowsPerTransaction).Rows;
+}
+
+ui64 ReadReplicaColumnSum(MainTestCase& testCase, size_t rowsPerTransaction, const char* column) {
+    const auto summary = ReadReplicaSummary(testCase, rowsPerTransaction, column);
+    UNIT_ASSERT_C(summary, "Replica read of column " << column << " has failed");
+    return summary->Sum;
 }
 
 void UpsertTransaction(MainTestCase& testCase, ui64 txId, size_t rows, bool withExtra) {
     TStringBuilder query;
     query << "$value = ListConcat(ListReplicate(\"x\", 20000));\n";
     query << "UPSERT INTO `" << testCase.SourceTableName << "` (Key, TxId, Value" << (withExtra ? ", Extra" : "") << ") VALUES ";
-    for (size_t i = 0; i < rows; ++i) {
-        query << (i ? ", " : "") << "(" << RandomNumber<ui64>() << "ul, " << txId << "ul, $value" << (withExtra ? ", 1ul" : "") << ")";
+    for (size_t row = 0; row < rows; ++row) {
+        query << (row ? ", " : "") << "(" << RandomNumber<ui64>() << "ul, " << txId << "ul, $value" << (withExtra ? ", 1ul" : "") << ")";
     }
     query << ";";
     auto result = testCase.ExecuteQuery(query);
     UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
 }
 
-void CreateGlobalReplication(MainTestCase& testCase, const TString& tablePartitioning) {
+void CreateGlobalReplication(MainTestCase& testCase, ESourceTable sourceTable) {
     const TString sourceTableDdl = TStringBuilder() << R"(
         CREATE TABLE `%s` (
             Key Uint64 NOT NULL,
             TxId Uint64,
             Value String,
             PRIMARY KEY (Key)
-        ) WITH ()" << tablePartitioning << R"();
+        ) WITH ()" << GetTablePartitioning(sourceTable) << R"();
     )";
     testCase.CreateSourceTable(std::string(sourceTableDdl.data(), sourceTableDdl.size()));
     testCase.ExecuteDDL(Sprintf(R"(
@@ -136,11 +164,11 @@ size_t LoadUntilTopicSplits(MainTestCase& testCase, const TString& topicPath, si
     return transactions;
 }
 
-void WaitReplicaMatches(MainTestCase& testCase, size_t rowsPerTransaction, const char* expression) {
-    const auto expected = ReadSourceSummary(testCase, rowsPerTransaction, expression);
+void WaitReplicaMatches(MainTestCase& testCase, size_t rowsPerTransaction) {
+    const auto expected = ReadSourceSummary(testCase, rowsPerTransaction);
     std::optional<TTableSummary> actual;
     for (size_t wait = 0; wait < 300; ++wait) {
-        actual = ReadReplicaSummary(testCase, rowsPerTransaction, expression);
+        actual = ReadReplicaSummary(testCase, rowsPerTransaction, KeyChecksumExpression);
         if (actual && actual->Rows == expected.Rows && actual->Sum == expected.Sum) {
             return;
         }

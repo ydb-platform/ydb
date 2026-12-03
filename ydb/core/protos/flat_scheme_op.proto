@@ -547,9 +547,8 @@ message TOlapColumnDescription {
     optional uint32 ColumnFamilyId = 14 [deprecated = true];
     optional string ColumnFamilyName = 15 [deprecated = true];
     optional NKikimrColumnShardColumnDefaults.TColumnDefault CreatedDefaultValue = 16;
-    reserved 17;
     // Internal write constraint; reads remain nullable until validation completes.
-    optional bool SetNotNullInProgress = 18 [default = false];
+    optional bool SetNotNullInProgress = 17 [default = false];
 }
 
 message TIndexDataExtractor {

@@ -110,12 +110,10 @@ namespace {
             for (const auto& [childActorId, subtree] : ChildToSubtree) {
                 SendChildEvent(childActorId, subtree);
             }
-            // A live child that is still in StatePrepare/StatePrefill does not handle the
-            // collect/propagate event and silently drops it: the message is delivered (so no
-            // TEvUndelivered) and the node stays connected (so no TEvNodeDisconnected). Without
-            // a timeout this tree — and the leader's UpdateInflight — would wait forever. Bound
-            // the round and mark it incomplete on timeout so propagation keeps the previous
-            // cleanup floor and border while later rounds retry the missing nodes.
+            // A missing child response must not leave this tree and the leader's
+            // UpdateInflight pending forever. Bound the round and mark it incomplete
+            // so propagation keeps the previous cleanup floor and border while later
+            // rounds retry the missing nodes.
             TBase::Schedule(
                 TDuration::Seconds(AppData()->LongTxServiceConfig.GetSnapshotsExchangeTimeoutSeconds()),
                 new TEvents::TEvWakeup());

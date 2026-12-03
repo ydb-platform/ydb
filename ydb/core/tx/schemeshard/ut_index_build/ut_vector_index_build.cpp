@@ -1383,6 +1383,12 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
                   Format: ECdcStreamFormatProto
                 }
             )", {NKikimrScheme::StatusMultipleModifications});
+            TestCreateContinuousBackup(runtime, tenantSchemeShard, ++txId, "/MyRoot/ServerLessDB/Table/" + index, R"(
+                TableName: "indexImplPostingTable"
+                ContinuousBackupDescription {
+                  StreamName: "Backup_continuousBackupImpl"
+                }
+            )", {NKikimrScheme::StatusMultipleModifications});
         }
 
         blockApply.Stop().Unblock();

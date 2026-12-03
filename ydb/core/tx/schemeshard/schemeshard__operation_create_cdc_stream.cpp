@@ -1184,13 +1184,9 @@ TVector<ISubOperation::TPtr> CreateNewCdcStream(TOperationId opId, const TTxTran
         return {CreateReject(opId, NKikimrScheme::StatusMultipleModifications, errStr)};
     }
 
-    if (workingDirPath.IsTableIndex() && streamName.EndsWith("_continuousBackupImpl")) {
-        // This name skips the index alter below, which is what checks the base table lock.
-        auto guarded = tx;
-        NCdcStreamAtTable::MaybeGuardIndexWithBaseCdcScanLock(guarded, workingDirPath, context);
-        if (!context.SS->CheckLocks(workingDirPath.Parent().Base()->PathId, guarded, errStr)) {
-            return {CreateReject(opId, NKikimrScheme::StatusMultipleModifications, errStr)};
-        }
+    // This name skips the index alter below, which is what checks the base table lock.
+    if (streamName.EndsWith("_continuousBackupImpl") && !NCdcStreamAtTable::CheckIndexBaseLock(tx, workingDirPath, context, errStr)) {
+        return {CreateReject(opId, NKikimrScheme::StatusMultipleModifications, errStr)};
     }
 
     const bool initialScan = op.GetStreamDescription().GetState() == NKikimrSchemeOp::ECdcStreamStateScan;

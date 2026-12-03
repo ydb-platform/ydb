@@ -32,6 +32,10 @@ bool IsIndexTypeSupportedForCdc(NKikimrSchemeOp::EIndexType type);
 
 bool HasCdcStreamOnImplTables(const TPath& indexPath);
 
+// A stream on an index impl table not accompanied by an index alter must still respect the base table lock.
+bool CheckIndexBaseLock(const NKikimrSchemeOp::TModifyScheme& tx, const TPath& workingDirPath,
+    TOperationContext& context, TString& errStr);
+
 // Only for the Ready -> Ready index metadata update accompanying a CDC operation.
 void MaybeGuardIndexWithBaseCdcScanLock(
     NKikimrSchemeOp::TModifyScheme& tx,

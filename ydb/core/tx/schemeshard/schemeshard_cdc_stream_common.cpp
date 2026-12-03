@@ -38,6 +38,18 @@ bool HasCdcStreamOnImplTables(const TPath& indexPath) {
     return false;
 }
 
+bool CheckIndexBaseLock(const NKikimrSchemeOp::TModifyScheme& tx, const TPath& workingDirPath,
+    TOperationContext& context, TString& errStr)
+{
+    if (!workingDirPath.IsTableIndex()) {
+        return true;
+    }
+
+    auto guarded = tx;
+    MaybeGuardIndexWithBaseCdcScanLock(guarded, workingDirPath, context);
+    return context.SS->CheckLocks(workingDirPath.Parent().Base()->PathId, guarded, errStr);
+}
+
 void MaybeGuardIndexWithBaseCdcScanLock(
     NKikimrSchemeOp::TModifyScheme& tx,
     const TPath& indexPath,

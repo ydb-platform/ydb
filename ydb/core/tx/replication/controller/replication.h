@@ -216,6 +216,8 @@ public:
     void RequestSchemaRound();
     void OnSchemaRoundTimer();
     void DisableSchemaSync();
+    // Restarts the report of a fallback to SchemeShard: idempotent, nothing persisted.
+    void ReportSchemaSyncFallback(const TActorContext& ctx);
     // A target that joined late stays out of the replication's lag until it reports one.
     void MarkLateTarget(ui64 id);
     void SetVersionCoversScope(bool value);

@@ -2,6 +2,7 @@
 #include "private_events.h"
 #include "replication.h"
 #include "schema_sync.h"
+#include "schema_sync_reporter.h"
 #include "schema_poller.h"
 #include "resource_id_resolver.h"
 #include "secret_resolver.h"
@@ -389,7 +390,7 @@ public:
             target->Shutdown(ctx);
         }
 
-        for (auto* x : TVector<TActorId*>{&SecretResolver, &ResourceIdResolver, &TargetDiscoverer, &SchemaPoller, &YdbProxy}) {
+        for (auto* x : TVector<TActorId*>{&SecretResolver, &ResourceIdResolver, &TargetDiscoverer, &SchemaPoller, &SchemaSyncReporter, &YdbProxy}) {
             if (auto actorId = std::exchange(*x, {})) {
                 ctx.Send(actorId, new TEvents::TEvPoison());
             }
@@ -546,6 +547,7 @@ private:
     TInstant NextSchemaRound;
     bool SchemaRoundScheduled = false;
     bool SchemaRoundRequested = false;
+    TActorId SchemaSyncReporter;
 
 }; // TImpl
 
@@ -879,6 +881,13 @@ std::optional<TString> TReplication::ReleaseHeldTarget(ui64 id) {
 void TReplication::DisableSchemaSync() {
     Impl->Config.MutableSchemaSync()->SetEnabled(false);
     Impl->Config.MutableSchemaSync()->ClearFollowTopics();
+}
+
+void TReplication::ReportSchemaSyncFallback(const TActorContext& ctx) {
+    if (auto actorId = std::exchange(Impl->SchemaSyncReporter, {})) {
+        ctx.Send(actorId, new TEvents::TEvPoison());
+    }
+    Impl->SchemaSyncReporter = ctx.Register(CreateSchemaSyncFallbackReporter(GetId(), GetSchemeShardId(), GetPathId()));
 }
 
 void TReplication::SetDropOp(const TActorId& sender, const std::pair<ui64, ui32>& opId) {

@@ -923,6 +923,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         TActorId Sender;
         TActorId Registrar;
         ui64 ReportedCpuMaximum = 0;
+        std::function<void(NKikimrWhiteboard::TSystemStateInfo&)> AdjustSystemState;
         TVector<TPacket> Packets;
         THashSet<IEventHandle*> InjectedAcks;
         TBlockEvents<TEvLocal::TEvTabletMetricsAck> Acks;
@@ -952,6 +953,9 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                         for (auto& pool : *info.MutablePoolStats()) {
                             pool.set_limit(16);
                             pool.set_usage(0);
+                        }
+                        if (AdjustSystemState) {
+                            AdjustSystemState(info);
                         }
                     }
                 }
@@ -1533,6 +1537,37 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         test.Advance(TDuration::Seconds(12));
         test.CheckCPU(200);
         UNIT_ASSERT_VALUES_EQUAL(test.TabletRecords(), 2);
+    }
+
+    Y_UNIT_TEST(TestLocalNodeCpuUsageDenominator) {
+        TLocalMetricsSnapshotTest test(false, 0, false);
+        auto reported = [&](ui32 numberOfCpus, ui32 coresTotal) {
+            test.AdjustSystemState = [=](NKikimrWhiteboard::TSystemStateInfo& info) {
+                info.SetNumberOfCpus(numberOfCpus);
+                info.ClearPoolStats();
+                if (coresTotal != 0) {
+                    info.SetCoresTotal(coresTotal);
+                    info.SetCoresUsed(12);
+                } else {
+                    info.ClearCoresTotal();
+                    info.ClearCoresUsed();
+                    auto* pool = info.AddPoolStats();
+                    pool->SetUsage(0.5);
+                    pool->SetLimit(24);
+                }
+            };
+            test.Advance(TDuration::Seconds(3));
+            test.Packets.clear();
+            test.Advance(TDuration::Seconds(15));
+            UNIT_ASSERT(!test.Packets.empty());
+            return test.Packets.back().Record.GetTotalNodeCpuUsage();
+        };
+        // no visible cgroup quota: the machine has far more CPUs than the actor system is configured to use
+        UNIT_ASSERT_DOUBLES_EQUAL(reported(384, 24), 0.5, 1e-9);
+        // more threads than CPUs
+        UNIT_ASSERT_DOUBLES_EQUAL(reported(16, 24), 0.75, 1e-9);
+        // no aggregated cores in the whiteboard
+        UNIT_ASSERT_DOUBLES_EQUAL(reported(48, 0), 0.25, 1e-9);
     }
 
     Y_UNIT_TEST(TestLocalMetricsSnapshotKeepsNodeHeartbeat) {

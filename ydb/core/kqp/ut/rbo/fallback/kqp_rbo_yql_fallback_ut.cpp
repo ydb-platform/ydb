@@ -257,6 +257,49 @@ using namespace NYqlTests;
 
 Y_UNIT_TEST_SUITE(KqpRboYql) {
 
+    Y_UNIT_TEST_QUAD(ColumnTableDataQuery, NewRbo, AllowOlapDataQuery) {
+        for (bool fallbackToYql : {false, true}) {
+            NKikimrConfig::TAppConfig appConfig;
+            auto* config = appConfig.MutableTableServiceConfig();
+            config->SetEnableNewRBO(NewRbo);
+            config->SetEnableFallbackToYqlOptimizer(fallbackToYql);
+            config->SetAllowOlapDataQuery(AllowOlapDataQuery);
+            TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+            auto tableSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+            auto schema = tableSession.ExecuteSchemeQuery(R"(
+                CREATE TABLE `/Root/column_table` (
+                    a Int64 NOT NULL,
+                    PRIMARY KEY (a)
+                ) WITH (STORE = COLUMN);
+            )").GetValueSync();
+            UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
+
+            const auto before = GetNewRBOCompileCounters(kikimr);
+            auto result = tableSession.ExecuteDataQuery("SELECT a FROM `/Root/column_table`;",
+                TTxControl::BeginTx(TTxSettings::SerializableRW()).CommitTx()).GetValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(),
+                AllowOlapDataQuery ? EStatus::SUCCESS : EStatus::PRECONDITION_FAILED,
+                result.GetIssues().ToString());
+            if (!AllowOlapDataQuery) {
+                UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(),
+                    "Data manipulation queries with column-oriented tables are supported only by API QueryService.");
+            }
+            const auto after = GetNewRBOCompileCounters(kikimr);
+            UNIT_ASSERT_VALUES_EQUAL(after.first, before.first + (NewRbo && AllowOlapDataQuery ? 1 : 0));
+            UNIT_ASSERT_VALUES_EQUAL(after.second, before.second + (NewRbo && !AllowOlapDataQuery ? 1 : 0));
+
+            // QueryService continues to accept column tables without the DataQuery opt-in.
+            auto querySession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+            auto queryResult = querySession.ExecuteQuery("SELECT a FROM `/Root/column_table`;",
+                NQuery::TTxControl::NoTx()).GetValueSync();
+            UNIT_ASSERT_C(queryResult.IsSuccess(), queryResult.GetIssues().ToString());
+            UNIT_ASSERT_C(!HasFallbackIssue(queryResult.GetIssues()), queryResult.GetIssues().ToString());
+            const auto afterQuery = GetNewRBOCompileCounters(kikimr);
+            UNIT_ASSERT_VALUES_EQUAL(afterQuery.first, after.first + (NewRbo ? 1 : 0));
+            UNIT_ASSERT_VALUES_EQUAL(afterQuery.second, after.second);
+        }
+    }
+
     Y_UNIT_TEST_TWIN(RowTableFallback, FallbackOnRowTables) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);

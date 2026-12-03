@@ -71,6 +71,9 @@ void Serialize(const TPipelineDynamicSpecPatch& value, IYsonConsumer* consumer)
             .Item("changes").Value(value.Changes)
             .Item("comment").Value(value.Comment)
             .Item("timestamp").Value(value.Timestamp)
+            .DoIf(value.ZeroDiff.has_value(), [&] (auto fluent) {
+                fluent.Item("zero_diff").Value(*value.ZeroDiff);
+            })
         .EndMap();
     // clang-format on
 }
@@ -83,6 +86,9 @@ void Deserialize(TPipelineDynamicSpecPatch& value, INodePtr node)
         ? ConvertTo<std::optional<std::string>>(map->FindChild("comment"))
         : std::nullopt;
     value.Timestamp = map->GetChildValueOrThrow<TInstant>("timestamp");
+    value.ZeroDiff = map->FindChild("zero_diff")
+        ? ConvertTo<std::optional<bool>>(map->FindChild("zero_diff"))
+        : std::nullopt;
     value.Changes = map->GetChildValueOrThrow<std::vector<TPipelineDynamicSpecPatchChange>>("changes");
 }
 

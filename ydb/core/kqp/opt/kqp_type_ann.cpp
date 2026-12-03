@@ -870,7 +870,7 @@ TStatus AnnotateFillTable(const TExprNode::TPtr& node, TExprContext& ctx)
 
     const auto* input = node->Child(TKqlFillTable::idx_Input);
 
-    AFL_ENSURE(input->GetTypeAnn());
+    YDB_LOG_ENSURE(input->GetTypeAnn());
 
     const TTypeAnnotationNode* itemType = nullptr;
     bool isStream = false;
@@ -1001,6 +1001,9 @@ TStatus AnnotateUpsertRows(const TExprNode::TPtr& node, TExprContext& ctx, const
             }
 
             if ((meta.NotNull || meta.SetNotNullInProgress) && !rowType->FindItem(name)) {
+                if (table.second->Metadata->IsOlap() && meta.IsDefaultFromLiteral() && !meta.SetNotNullInProgress) {
+                    continue;
+                }
                 if (meta.SetNotNullInProgress) {
                     ctx.AddError(YqlIssue(ctx.GetPosition(node->Pos()), TIssuesIds::KIKIMR_NO_COLUMN_DEFAULT_VALUE, TStringBuilder()
                         << "Missing column in input: " << name
@@ -1090,6 +1093,9 @@ TStatus AnnotateInsertRows(const TExprNode::TPtr& node, TExprContext& ctx, const
         }
 
         if ((meta.NotNull || meta.SetNotNullInProgress) && !rowType->FindItem(name)) {
+            if (table.second->Metadata->IsOlap() && meta.IsDefaultFromLiteral() && !meta.SetNotNullInProgress) {
+                continue;
+            }
             if (meta.SetNotNullInProgress) {
                 ctx.AddError(YqlIssue(ctx.GetPosition(node->Pos()), TIssuesIds::KIKIMR_NO_COLUMN_DEFAULT_VALUE, TStringBuilder()
                     << "Missing column in input: " << name
@@ -1996,6 +2002,21 @@ TStatus AnnotateSequencer(const TExprNode::TPtr& node, TExprContext& ctx, const 
 
     TVector<const TItemExprType *> seqRowTypeItems = rowType->GetItems();
     for (auto &column : columnsToGenerate) {
+        const auto* columnMeta = table->Metadata->Columns.FindPtr(column);
+        if (!columnMeta) {
+            ctx.AddError(YqlIssue(ctx.GetPosition(node->Pos()), TIssuesIds::KIKIMR_BAD_REQUEST,
+                TStringBuilder() << "Cannot generate a default value for unknown column: " << column
+                    << " in table: " << table->Metadata->Name));
+            return TStatus::Error;
+        }
+
+        if (columnMeta->NotNull && columnMeta->IsDefaultFromLiteral() && columnMeta->DefaultFromLiteral.value().has_null_flag_value()) {
+            ctx.AddError(YqlIssue(ctx.GetPosition(node->Pos()), TIssuesIds::KIKIMR_BAD_COLUMN_TYPE,
+                TStringBuilder() << "NULL value violates not null constraint for column: " << column
+                    << " in table: " << table->Metadata->Name));
+            return TStatus::Error;
+        }
+
         auto columnType = table->GetColumnType(column);
         YQL_ENSURE(columnType);
         seqRowTypeItems.push_back(
@@ -2573,7 +2594,7 @@ TStatus AnnotateVectorResolveConnection(const TExprNode::TPtr& node, TExprContex
             TStringBuilder() << "Index does not exist"));
         return TStatus::Error;
     }
-    if (indexDesc->Type != TIndexDescription::EType::GlobalSyncVectorKMeansTree) {
+    if (!TIndexDescription::IsVectorIndex(indexDesc->Type)) {
         ctx.AddError(TIssue(ctx.GetPosition(node->Child(TKqpCnVectorResolve::idx_Index)->Pos()),
             TStringBuilder() << "Index is not a vector index"));
         return TStatus::Error;
@@ -2639,6 +2660,19 @@ TStatus AnnotateVectorResolveConnection(const TExprNode::TPtr& node, TExprContex
     }
 
     if (node->Child(TKqpCnVectorResolve::idx_WithData)->Content() == "true") {
+        const auto& embeddingColumn = indexDesc->KeyColumns.back();
+        if (indexDesc->Type == TIndexDescription::EType::GlobalSyncHnsw
+                && !outputColSet.contains(embeddingColumn)) {
+            auto type = tableDesc->GetColumnType(embeddingColumn);
+            YQL_ENSURE(type, "No embedding column: " << embeddingColumn);
+            auto itemType = ctx.MakeType<TItemExprType>(embeddingColumn, type);
+            if (!itemType->Validate(node->Pos(), ctx)) {
+                return TStatus::Error;
+            }
+            rowItems.push_back(itemType);
+            outputColSet.insert(embeddingColumn);
+        }
+
         // Then index data columns which are not also part of the PK
         for (const auto& dataColumn : indexDesc->DataColumns) {
             YQL_ENSURE(inputColSet.contains(dataColumn), "No data column in input: " << dataColumn);

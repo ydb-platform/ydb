@@ -13,7 +13,8 @@ import yatest.common
 
 from ydb.apps.bridge_skipper.acceptance.lib.harness import (
     BRIDGE_UPDATE, Environment, assert_mutation, http_request, wait)
-from ydb.apps.bridge_skipper.ydbd_mock.lib import model
+from ydb.apps.bridge_skipper.ydbd_mock.lib import model, operations
+from ydb.public.api.protos.draft import ydb_bridge_pb2 as B
 
 
 BINARY = "ydb/apps/bridge_skipper/bridge_skipper"
@@ -39,7 +40,8 @@ def metric(text, name, **labels):
 
 class ExecutableCase(unittest.IsolatedAsyncioTestCase):
     async def make(self, start=True, **options):
-        root = Path(yatest.common.output_path("e2e_" + uuid.uuid4().hex))
+        output_root = yatest.common.output_ram_drive_path() or yatest.common.output_path()
+        root = Path(output_root) / ("e2e_" + uuid.uuid4().hex)
         root.mkdir(mode=0o700)
         environment = Environment(yatest.common.binary_path(BINARY), root, **options)
         self.addAsyncCleanup(environment.close)
@@ -98,7 +100,8 @@ class ExecutableTest(ExecutableCase):
         plan = await e.controller.plan("failover")
         self.assertEqual(plan["plan"]["update"], {"b": "DISCONNECTED"})
         self.assertEqual(plan["plan"]["expected_generation"], str(generation))
-        execute = {"plan_id": plan["plan_id"], "request_id": uuid.uuid4().hex}
+        execute = {"plan_id": plan["plan_id"], "request_id": uuid.uuid4().hex,
+                   "acknowledge_database_risk": plan["database_impact"]["requires_acknowledgement"]}
         first = await e.controller.post("/api/operations", execute, expected=202)
         replay = await e.controller.post("/api/operations", execute, expected=202)
         self.assertEqual(first["operation_id"], replay["operation_id"])
@@ -346,9 +349,21 @@ class ExecutableTest(ExecutableCase):
         await e.quiet(3)
         self.assertEqual(len(e.mutations()), 1)
         state = await e.controller.until(
-            lambda state: int(state["generation_high_water"]) > generation, "committed high-water")
-        self.assertEqual({endpoint["state_generation"] for endpoint in state["endpoints"]
-                          if endpoint["pile"] == "b"}, {str(generation)})
+            lambda state: state["view"] and int(state["view"]["generation"]) > generation,
+            "committed view")
+        self.assertGreater(int(state["generation_high_water"]), generation)
+        self.assertEqual({pile["name"]: pile["state"] for pile in state["view"]["piles"]},
+                         {"a": "PRIMARY", "b": "DISCONNECTED"})
+        self.assertFalse(any(endpoint["pile"] == "b" for endpoint in state["endpoints"]))
+        # Skipper hides the disconnected pile's addresses. Query its public API
+        # directly to prove that the isolated side still has its original view.
+        response = await e.cluster.bridge(e.cluster.label("b")).GetClusterState(
+            B.GetClusterStateRequest(), timeout=5)
+        self.assertEqual(response.operation.status, model.SUCCESS, response)
+        isolated = operations.unpack(response.operation, B.GetClusterStateResult)
+        self.assertEqual(isolated.generation, generation)
+        self.assertEqual({pile.pile_name: pile.state for pile in isolated.pile_states},
+                         {"a": model.public_value("PRIMARY"), "b": model.public_value("SYNCHRONIZED")})
 
     async def test_e18_staggered_failures_batch_at_same_generation(self):
         # B2: c fails while {b}@G is unresolved; the same-primary superset

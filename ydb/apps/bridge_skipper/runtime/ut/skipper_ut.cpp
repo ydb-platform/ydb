@@ -12,6 +12,8 @@
 
 #include <util/folder/tempdir.h>
 
+#include <algorithm>
+
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -22,6 +24,7 @@ const TString A = "grpc://a:1";
 const TString A2 = "grpc://a:2";
 const TString A3 = "grpc://a:3";
 const TString B = "grpc://b:1";
+const TString C = "grpc://c:1";
 const TString FastRounds = "{round_interval_seconds: 1, confirm_seconds: 1, bsc_warmup_seconds: 20, read_timeout_seconds: 5, selfcheck_operation_timeout_seconds: 12, evidence_ttl_seconds: 30}";
 const TString SlowRounds = "{round_interval_seconds: 10, confirm_seconds: 10, bsc_warmup_seconds: 20, read_timeout_seconds: 5, selfcheck_operation_timeout_seconds: 12, evidence_ttl_seconds: 30}";
 
@@ -49,6 +52,12 @@ struct TUpdateCall {
     std::function<void(TUpdateResult)> Completed;
     bool Done = false;
 };
+
+void SetSdkStatus(TRpcResult& rpc, NYdb::EStatus status) {
+    rpc.SdkStatus = status;
+    rpc.Status = SdkStatusName(status);
+    rpc.Success = status == NYdb::EStatus::SUCCESS;
+}
 
 class TFakeClients final : public IYdbClients {
 public:
@@ -88,6 +97,101 @@ public:
         return true;
     }
 
+    std::vector<TDiscoveredEndpoint> Inventory;
+    std::vector<TString> Removed;
+    std::set<TString> FailedInventory;
+    std::vector<TString> InventoryCalls;
+
+    std::optional<TDatabaseStorage> DatabaseStorage;
+    ui64 DatabaseRechecks = 0;
+    ui64 DatabasePolls = 0;
+    std::vector<std::string> DatabasePaths;
+    std::map<TString, TString> SharedOwners;
+    bool HoldOwner = false;
+    std::function<void()> ReleaseOwner;
+    bool FailOwner = false;
+    std::set<TString> FailedOwnerEndpoints;
+    NYdb::EStatus StorageStatus = NYdb::EStatus::SUCCESS;
+    bool FailList = false;
+    std::set<TString> FailedListEndpoints;
+    std::vector<TString> ListEndpoints;
+    std::function<void()> OnOwnerRecheck;
+    std::vector<TString> OwnerEndpoints;
+    bool HoldRecheck = false;
+    std::function<void(TDatabaseResult)> RecheckReply;
+    TDatabaseResult RecheckResult;
+
+    void ReadDatabases(TRpcRequest request, EYdbMethod method, TString database,
+        std::function<void(TDatabaseResult)> completed) override {
+        TDatabaseResult result;
+        result.Rpc.Request = std::move(request);
+        result.Rpc.Method = method;
+        result.Rpc.SentAt = result.Rpc.FinishedAt = Now();
+        SetSdkStatus(result.Rpc, NYdb::EStatus::UNSUPPORTED);
+        result.Database = std::move(database);
+        if (method == EYdbMethod::DatabaseRecheck) {
+            ++DatabaseRechecks;
+        } else if (method == EYdbMethod::DatabaseStorage) {
+            ++DatabasePolls;
+        } else if (method == EYdbMethod::DatabaseOwner) {
+            OwnerEndpoints.push_back(result.Rpc.Request.Endpoint);
+        }
+        if (DatabaseStorage) {
+            SetSdkStatus(result.Rpc, NYdb::EStatus::SUCCESS);
+            if (WireMethod(method) == EYdbMethod::DatabaseStorage) {
+                if (StorageStatus != NYdb::EStatus::SUCCESS) {
+                    SetSdkStatus(result.Rpc, StorageStatus);
+                } else {
+                    result.Storage = std::make_shared<TDatabaseStorage>(*DatabaseStorage);
+                    result.Storage->SentAt = Now();
+                }
+            } else if (WireMethod(method) == EYdbMethod::DatabaseList) {
+                ListEndpoints.push_back(result.Rpc.Request.Endpoint);
+                if (FailList || FailedListEndpoints.contains(result.Rpc.Request.Endpoint)) {
+                    SetSdkStatus(result.Rpc, NYdb::EStatus::UNAVAILABLE);
+                } else {
+                    result.Paths = DatabasePaths;
+                }
+            } else if (FailOwner || FailedOwnerEndpoints.contains(result.Rpc.Request.Endpoint)) {
+                SetSdkStatus(result.Rpc, NYdb::EStatus::UNAVAILABLE);
+            } else {
+                const auto shared = SharedOwners.find(result.Database);
+                result.Owner = shared == SharedOwners.end() ? result.Database : shared->second;
+            }
+        }
+        if (OnOwnerRecheck && method == EYdbMethod::DatabaseOwnerRecheck) {
+            OnOwnerRecheck();
+        }
+        if (HoldOwner && method == EYdbMethod::DatabaseOwner) {
+            ReleaseOwner = [result = std::move(result), completed = std::move(completed)]() mutable {
+                completed(std::move(result));
+            };
+        } else if (HoldRecheck && method == EYdbMethod::DatabaseRecheck) {
+            RecheckResult = std::move(result);
+            RecheckReply = std::move(completed);
+        } else {
+            completed(std::move(result));
+        }
+    }
+
+    void Discover(TRpcRequest request, std::function<void(TInventoryResult)> completed) override {
+        TInventoryResult result;
+        InventoryCalls.push_back(request.Endpoint);
+        const bool failed = FailedInventory.contains(request.Endpoint);
+        result.Rpc.Request = std::move(request);
+        result.Rpc.Method = EYdbMethod::Inventory;
+        result.Rpc.SentAt = result.Rpc.FinishedAt = Now();
+        result.Rpc.Success = !failed;
+        result.Rpc.Status = failed ? "UNSUPPORTED" : "SUCCESS";
+        if (!failed) {
+            result.Endpoints = Inventory;
+        }
+        completed(std::move(result));
+    }
+
+    void AddEndpoint(const TEndpoint&, const TString&) override {}
+    void RemoveEndpoint(const TString& uri) override { Removed.push_back(uri); }
+
     void Stop() override {
     }
 };
@@ -122,6 +226,8 @@ TLoadedCredentials TestCredentials() {
 }
 
 struct THarness {
+    static constexpr ui64 DeferredExecuteCookie = 918;
+
     // The runtime and its logger are destroyed before their captured records.
     std::vector<TString> Records;
     NActors::TTestActorRuntimeBase Runtime;
@@ -138,6 +244,7 @@ struct THarness {
     TNamedPileStates Piles = {{"a", EPileState::Primary}, {"b", EPileState::Synchronized}};
     std::set<std::pair<TString, EYdbMethod>> Held;
     std::map<TString, TString> Identities;
+    std::map<TString, ui32> NodeIds;
     // SelfCheck replies from these endpoints omit location.pile.
     std::set<TString> PileLess;
     std::set<TString> Failed = {"b"};
@@ -162,6 +269,7 @@ struct THarness {
     std::optional<ui64> ConnectivityGeneration;
     // SelfCheck replies arrive this long after they were sent.
     std::optional<TDuration> SelfCheckDelay;
+    std::map<TString, TDuration> StateDelays;
 
     std::shared_ptr<std::atomic<bool>> Shutdown = std::make_shared<std::atomic<bool>>(false);
 
@@ -169,7 +277,8 @@ struct THarness {
         EMode mode = EMode::Auto,
         std::optional<TPersistentState> restored = {},
         size_t survivorEndpoints = 1,
-        const TString& timing = FastRounds)
+        const TString& timing = FastRounds,
+        size_t healthEndpointsPerPile = 2)
     {
         Runtime.SetLogBackend(new TRecordLogBackend(Records));
         Runtime.Initialize();
@@ -187,6 +296,7 @@ struct THarness {
             UNIT_ASSERT_VALUES_EQUAL(File->Write(*restored), "");
         }
         Config = ParseConfig(TString("cluster_id: test\nendpoints: {a: [grpc://a:1], b: [grpc://b:1]}\ntiming: ") + timing + "\n");
+        Config.HealthEndpointsPerPile = healthEndpointsPerPile;
         auto state = File->GetState();
         state.Mode = mode;
         UNIT_ASSERT_VALUES_EQUAL(File->Write(state), "");
@@ -247,12 +357,32 @@ struct THarness {
         return Command(command);
     }
 
-    TCommandResult Execute(const TString& plan, const TString& id) {
+    TCommandResult Execute(const TString& plan, const TString& id, bool acknowledge = true) {
         TControllerCommand command;
         command.Kind = ECommandKind::Execute;
         command.PlanId = plan;
+        command.AcknowledgeDatabaseRisk = acknowledge;
         command.RequestId = id;
         return Command(command);
+    }
+
+    void HoldExecute(const TString& plan, const TString& id, bool acknowledge) {
+        TControllerCommand execute;
+        execute.Kind = ECommandKind::Execute;
+        execute.RequestId = id;
+        execute.PlanId = plan;
+        execute.AcknowledgeDatabaseRisk = acknowledge;
+        Clients->HoldRecheck = true;
+        Runtime.SendAsync(new NActors::IEventHandle(Actor, Edge, new TEvSkipper::TEvCommand(execute), 0, DeferredExecuteCookie));
+        Tick();
+        UNIT_ASSERT(Clients->RecheckReply);
+    }
+
+    TCommandResult FinishRecheck() {
+        Clients->RecheckReply(std::move(Clients->RecheckResult));
+        auto reply = Runtime.GrabEdgeEvent<TEvSkipper::TEvCommandResult>(Edge);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, DeferredExecuteCookie);
+        return reply->Get()->Result;
     }
 
     void Tick() {
@@ -314,6 +444,10 @@ struct THarness {
     void ReplyReads() {
         for (auto& call : Clients->States) {
             if (call.Done || Held.contains({call.Request.Endpoint, call.Method})) {
+                continue;
+            }
+            const auto delay = StateDelays.find(call.Request.Endpoint);
+            if (delay != StateDelays.end() && call.SentAt + delay->second > Runtime.GetCurrentMonotonicTime()) {
                 continue;
             }
             call.Done = true;
@@ -385,7 +519,8 @@ struct THarness {
             }
             reply.Classification = ClassifySelfCheck(proto);
             result.Reply = std::move(reply);
-            result.ResponderNodeId = 42;
+            result.ResponderNodeId = NodeIds.contains(call.Request.Endpoint) ? NodeIds.at(call.Request.Endpoint)
+                : call.Request.Pile == "a" ? 1 : call.Request.Pile == "b" ? 2 : 3;
             call.Completed(std::move(result));
         }
     }
@@ -639,6 +774,514 @@ void VerifyDispatchAtTtlBoundary(EMode mode, bool slowPersistence) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(TSkipperActor) {
+    Y_UNIT_TEST(DatabaseImpactUsesTheActualOverlay) {
+        const auto now = TMonotonic::Seconds(10);
+        TDatabaseStatus status;
+        auto storage = std::make_shared<TDatabaseStorage>();
+        storage->Generation = 7;
+        storage->SentAt = now;
+        storage->Owners["/Root/x"][TString("a")] = {EStorageMode::Ordinary, ESynchronizationStatus::NotRequired};
+        status.Storage = storage;
+        status.Catalog = std::make_shared<TDatabaseDirectory>(TDatabaseCatalog{});
+        status.CatalogSentAt = now;
+        TClusterView view;
+        view.Generation = 7;
+        view.Piles = {{"a", EPileState::Primary}, {"b", EPileState::Synchronized}};
+        auto impact = [&](EOperationKind kind, TExactUpdate update) {
+            return status.Assess({}, view, {7, std::move(update), "endpoint"}, kind, now, TDuration::Seconds(8));
+        };
+        UNIT_ASSERT(impact(EOperationKind::Switchover, {{"b", EPileState::Promoted}}).Warnings.contains("/Root/x"));
+        // The wire report lists A even if a second ordinary group on B is still draining.
+        UNIT_ASSERT(impact(EOperationKind::TakeOffline, {{"b", EPileState::Suspended}}).Warnings.contains("/Root/x"));
+        storage->Owners["/Root/x"][TString("a")] = {EStorageMode::Bridged, ESynchronizationStatus::Synced};
+        UNIT_ASSERT(!impact(EOperationKind::TakeOffline, {{"b", EPileState::Suspended}}).RequiresAcknowledgement());
+        storage->Owners["/Root/x"][TString("a")] = {EStorageMode::Ordinary, ESynchronizationStatus::NotRequired};
+        const TExactUpdate failover{{"a", EPileState::Disconnected}, {"b", EPileState::Primary}};
+        UNIT_ASSERT(impact(EOperationKind::Failover, failover).Warnings.contains("/Root/x"));
+        storage->Owners["/Root/x"] = {{TString("b"), {EStorageMode::Bridged, ESynchronizationStatus::Syncing}}};
+        UNIT_ASSERT(impact(EOperationKind::Failover, failover).Warnings.contains("/Root/x"));
+        storage->Owners["/Root/x"][TString("b")].Sync = ESynchronizationStatus::Synced;
+        UNIT_ASSERT(!impact(EOperationKind::Failover, failover).RequiresAcknowledgement());
+        storage->Owners["/Root/x"][TString("b")].Mode = EStorageMode::Mixed;
+        UNIT_ASSERT(impact(EOperationKind::Failover, failover).RequiresAcknowledgement());
+        // Losing a PROMOTED pile moves the effective primary back to the PRIMARY.
+        storage->Owners["/Root/x"] = {{TString("a"), {EStorageMode::Ordinary, ESynchronizationStatus::NotRequired}}};
+        view.Piles["b"] = EPileState::Promoted;
+        UNIT_ASSERT(!impact(EOperationKind::TakeOffline, {}).RequiresAcknowledgement());
+        storage->Owners["/Root/bridged"][TString("a")] = {EStorageMode::Bridged, ESynchronizationStatus::Synced};
+        const auto demotion = impact(EOperationKind::Failover, {{"b", EPileState::Disconnected}});
+        UNIT_ASSERT(!demotion.Warnings.contains("/Root/bridged"));
+        UNIT_ASSERT(demotion.Warnings.at("/Root/x").contains("/Root/x has ordinary storage on pile [a]; availability after promotion is unverified"));
+        // Promoting the already effective primary still changes its stored role.
+        storage->Owners["/Root/x"] = {{TString("b"), {EStorageMode::Ordinary, ESynchronizationStatus::NotRequired}}};
+        const auto promotion = impact(EOperationKind::Failover, failover);
+        UNIT_ASSERT(promotion.Warnings.at("/Root/x").contains("/Root/x has ordinary storage on pile [b]; availability after promotion is unverified"));
+        // Every independent coverage gap is part of the impact.
+        status.Catalog.reset();
+        status.CatalogError = "list_databases UNAVAILABLE";
+        const auto directoryOnly = impact(EOperationKind::Failover, failover).CoverageKind;
+        UNIT_ASSERT_VALUES_EQUAL(directoryOnly, "DIRECTORY_UNAVAILABLE");
+        storage->Unattributed = true;
+        UNIT_ASSERT_VALUES_EQUAL(impact(EOperationKind::Failover, failover).CoverageKind, "DIRECTORY_UNAVAILABLE,UNATTRIBUTED_POOLS");
+        status.StorageError = "UNAVAILABLE";
+        UNIT_ASSERT(!impact(EOperationKind::Rejoin, {}).RequiresAcknowledgement());
+    }
+
+    Y_UNIT_TEST(DiscoveryKeepsInventoryAccessAfterAllSeedsAreRemoved) {
+        THarness h;
+        h.Failed.clear();
+        h.Run(35);
+        h.Piles["c"] = EPileState::Synchronized;
+        const TString healthOnly = "grpc://c:2";
+        const TString rejectedProbe = "grpc://c:3";
+        const TString inventory = "grpc://c:4";
+        const TString addedLater = "grpc://d:1";
+        h.NodeIds[healthOnly] = 4;
+        h.NodeIds[rejectedProbe] = 6;
+        h.NodeIds[inventory] = 3; // full services on a different port of the first health node
+        h.NodeIds[addedLater] = 5;
+        h.Clients->Inventory = {{ParseEndpoint(C), "c", 3}, {ParseEndpoint(healthOnly), "c", 4},
+            {ParseEndpoint(rejectedProbe), "c", 6}, {ParseEndpoint(inventory), "c", 3}};
+        h.Clients->FailedInventory = {C, healthOnly, rejectedProbe};
+        h.Run(35);
+        UNIT_ASSERT(h.Endpoint(C).Identity == EEndpointIdentity::Verified);
+        UNIT_ASSERT(h.Endpoint(healthOnly).Identity == EEndpointIdentity::Verified);
+        h.Piles = {{"c", EPileState::Primary}};
+        ++h.Generation;
+        h.Clients->FailedInventory.insert(A);
+        h.Clients->FailedInventory.insert(B);
+        h.Run(40);
+        UNIT_ASSERT(h.Endpoint(inventory).Identity == EEndpointIdentity::Verified);
+        UNIT_ASSERT(std::ranges::find(h.Clients->InventoryCalls, rejectedProbe) != h.Clients->InventoryCalls.end());
+        UNIT_ASSERT(std::ranges::find(h.Clients->InventoryCalls, inventory) != h.Clients->InventoryCalls.end());
+        size_t retained = 0;
+        for (const auto& endpoint : h.Store->Read()->Endpoints) {
+            retained += endpoint.Pile == "c";
+        }
+        UNIT_ASSERT_VALUES_EQUAL(retained, h.Config.HealthEndpointsPerPile + 1);
+        // Only the retained full-service address can discover another pile now.
+        h.Piles["d"] = EPileState::Synchronized;
+        ++h.Generation;
+        h.Clients->Inventory.push_back({ParseEndpoint(addedLater), "d", 5});
+        h.Run(35);
+        UNIT_ASSERT(h.Endpoint(addedLater).Identity == EEndpointIdentity::Verified);
+        UNIT_ASSERT(h.Clients->Updates.empty());
+    }
+
+    Y_UNIT_TEST(DiscoveryRecoversFromCachedAddressesAfterEveryViewExpires) {
+        THarness h(EMode::Auto, {}, 1, "{}", 1);
+        h.Failed.clear();
+        h.Piles["c"] = EPileState::Synchronized;
+        const TString replacement = "grpc://c-replacement:1";
+        const TString addedLater = "grpc://d:1";
+        h.NodeIds[replacement] = 4;
+        h.NodeIds[addedLater] = 5;
+        h.Clients->Inventory = {{ParseEndpoint(C), "c", 3}};
+        h.Run(35);
+        UNIT_ASSERT(h.Endpoint(C).Identity == EEndpointIdentity::Verified);
+        // The original seed piles are removed while Skipper keeps running.
+        h.Piles = {{"c", EPileState::Primary}};
+        ++h.Generation;
+        h.Clients->FailedInventory = {A, B};
+        h.Run(35);
+        h.Clients->Inventory.push_back({ParseEndpoint(replacement), "c", 4});
+        h.Run(6);
+        for (const auto& call : h.Clients->States) {
+            UNIT_ASSERT_VALUES_UNEQUAL(call.Request.Endpoint, replacement);
+        }
+        const auto highWater = h.File->GetState().GenerationHighWater;
+        // The selected port still serves Config/Discovery, but both state
+        // variants and Monitoring stop answering. Its retention grace outlasts
+        // the evidence TTL, so the next cached probe must work without a view.
+        for (const auto& uri : {A, B, C}) {
+            for (const auto method : {EYdbMethod::PlainState, EYdbMethod::ConnectivityState, EYdbMethod::SelfCheck}) {
+                h.FailedMethods.insert({uri, method});
+            }
+        }
+        ++h.Generation;
+        h.Held.insert({replacement, EYdbMethod::SelfCheck});
+        h.Run(12);
+        h.Clients->FailedInventory.insert(C);
+        UNIT_ASSERT(!h.Store->Read()->Selection.View);
+        UNIT_ASSERT(h.Store->Read()->Decision.Blocker == EBlockerReason::NoView);
+        UNIT_ASSERT_VALUES_EQUAL(h.File->GetState().GenerationHighWater, highWater);
+        UNIT_ASSERT(h.Clients->Updates.empty());
+        // A cached advertisement and even a fresh Bridge reply are only
+        // bootstrap data until the new locator verifies its advertised identity.
+        UNIT_ASSERT(h.Endpoint(replacement).View);
+        UNIT_ASSERT(h.Endpoint(replacement).Identity == EEndpointIdentity::Unknown);
+        h.Held.clear();
+        h.Run(3);
+        UNIT_ASSERT(h.Store->Read()->Selection.View);
+        UNIT_ASSERT_VALUES_EQUAL(h.Store->Read()->Selection.View->Generation, h.Generation);
+        UNIT_ASSERT(h.Endpoint(replacement).Identity == EEndpointIdentity::Verified);
+        UNIT_ASSERT(h.Store->Read()->Selection.CurrentEndpoints.contains(replacement));
+        // The recovered locator must also resume discovery of future piles.
+        h.Piles["d"] = EPileState::Synchronized;
+        ++h.Generation;
+        h.Clients->Inventory.push_back({ParseEndpoint(addedLater), "d", 5});
+        h.Run(35);
+        UNIT_ASSERT(h.Endpoint(addedLater).Identity == EEndpointIdentity::Verified);
+        UNIT_ASSERT(h.Clients->Updates.empty());
+    }
+
+    Y_UNIT_TEST(DiscoveryPendingAliasReservesItsPhysicalNode) {
+        THarness h;
+        h.Failed.clear();
+        h.Piles["c"] = EPileState::Synchronized;
+        const TString alias = "grpc://192.0.2.3:1";
+        const TString neighbor = "grpc://c-neighbor:1";
+        h.NodeIds[alias] = 3;
+        h.NodeIds[neighbor] = 4;
+        h.Clients->Inventory = {{ParseEndpoint(C), "c", 3}};
+        h.Held.insert({C, EYdbMethod::SelfCheck});
+        h.Run(2);
+        h.Clients->Inventory.push_back({ParseEndpoint(alias), "c", 3});
+        h.Clients->Inventory.push_back({ParseEndpoint(neighbor), "c", 4});
+        h.Run(10); // a second inventory arrives before the first SelfCheck's deadline
+        UNIT_ASSERT(h.Endpoint(neighbor).Identity == EEndpointIdentity::Verified);
+        for (const auto& endpoint : h.Store->Read()->Endpoints) {
+            UNIT_ASSERT_VALUES_UNEQUAL(endpoint.Uri, alias);
+        }
+        h.Held.clear();
+        h.Run(3);
+        UNIT_ASSERT(h.Endpoint(C).Identity == EEndpointIdentity::Verified);
+        for (const auto& uri : {C, alias}) {
+            for (const auto method : {EYdbMethod::PlainState, EYdbMethod::ConnectivityState, EYdbMethod::SelfCheck}) {
+                h.FailedMethods.insert({uri, method});
+            }
+        }
+        h.Run(40);
+        h.Piles["b"] = EPileState::Inactive;
+        ++h.Generation;
+        h.Failed.insert("a");
+        h.Run(3);
+        UNIT_ASSERT_VALUES_EQUAL(h.Clients->Updates.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(h.Clients->Updates.front().Plan.Endpoint, neighbor);
+    }
+
+    Y_UNIT_TEST(DiscoveryRetentionCoversTheFullHealthRotation) {
+        THarness h(EMode::Auto, {}, 2,
+            "{round_interval_seconds: 10, confirm_seconds: 1, bsc_warmup_seconds: 20, "
+            "read_timeout_seconds: 1, selfcheck_operation_timeout_seconds: 4, evidence_ttl_seconds: 17}", 1);
+        h.Failed.clear();
+        h.NodeIds[A2] = 3;
+        const TString learned = "grpc://a-learned:1";
+        h.NodeIds[learned] = 4;
+        h.Clients->Inventory = {{ParseEndpoint(learned), "a", 4}};
+        bool sawStaleHealth = false;
+        for (size_t i = 0; i < 120; ++i) {
+            h.Step();
+            for (const auto& endpoint : h.Store->Read()->Endpoints) {
+                if (endpoint.Uri == learned && endpoint.SelfCheck
+                    && h.Runtime.GetCurrentMonotonicTime() - endpoint.SelfCheck->SentAt >= h.Config.Timing.EvidenceTtl)
+                {
+                    sawStaleHealth = true;
+                }
+            }
+        }
+        UNIT_ASSERT(sawStaleHealth);
+        UNIT_ASSERT(h.Endpoint(learned).Identity == EEndpointIdentity::Verified);
+        UNIT_ASSERT(h.Clients->Removed.empty());
+        UNIT_ASSERT(h.Clients->Updates.empty());
+    }
+
+    Y_UNIT_TEST(DiscoveryRotatesPastPortsWithoutMonitoring) {
+        THarness h;
+        h.Failed.clear();
+        h.Piles["c"] = EPileState::Synchronized;
+        const TString second = "grpc://c:2";
+        const TString reachable = "grpc://c:3";
+        h.Clients->Inventory = {{ParseEndpoint(C), "c", 3}, {ParseEndpoint(second), "c", 4},
+            {ParseEndpoint(reachable), "c", 5}};
+        h.NodeIds[reachable] = 5;
+        // Both state variants keep answering on these Bridge-only ports.
+        h.FailedMethods.insert({C, EYdbMethod::SelfCheck});
+        h.FailedMethods.insert({second, EYdbMethod::SelfCheck});
+        h.Run(50);
+        UNIT_ASSERT(h.Endpoint(reachable).Identity == EEndpointIdentity::Verified);
+        h.Piles["b"] = EPileState::Inactive;
+        ++h.Generation;
+        h.Failed.insert("a");
+        h.Run(3);
+        UNIT_ASSERT_VALUES_EQUAL(h.Clients->Updates.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(h.Clients->Updates.front().Plan.Endpoint, reachable);
+    }
+
+    Y_UNIT_TEST(DiscoveryWaitsForSlowInitialVerification) {
+        THarness h(EMode::Auto, {}, 1,
+            "{round_interval_seconds: 1, confirm_seconds: 1, bsc_warmup_seconds: 20, "
+            "read_timeout_seconds: 7, selfcheck_operation_timeout_seconds: 4, evidence_ttl_seconds: 9}");
+        h.Failed.clear();
+        h.Piles["c"] = EPileState::Synchronized;
+        h.Clients->Inventory = {{ParseEndpoint(C), "c", 3}};
+        h.StateDelays[C] = TDuration::Seconds(6);
+        h.SelfCheckDelay = TDuration::Seconds(5);
+        bool staleViewRetained = false;
+        for (size_t i = 0; i < 40; ++i) {
+            h.Step();
+            const auto snapshot = h.Store->Read();
+            for (const auto& endpoint : snapshot->Endpoints) {
+                if (endpoint.Uri == C && endpoint.View
+                    && h.Runtime.GetCurrentMonotonicTime() - endpoint.View->SentAt >= h.Config.Timing.EvidenceTtl)
+                {
+                    staleViewRetained = true;
+                    // Keeping the client during renewal grants no stale routing authority.
+                    UNIT_ASSERT(!snapshot->Selection.CurrentEndpoints.contains(C));
+                }
+            }
+        }
+        UNIT_ASSERT(staleViewRetained);
+        UNIT_ASSERT(h.Endpoint(C).Identity == EEndpointIdentity::Verified);
+        UNIT_ASSERT(h.Clients->Removed.empty());
+        UNIT_ASSERT(h.Clients->Updates.empty());
+        h.FailedMethods.insert({C, EYdbMethod::SelfCheck});
+        h.Run(30);
+        UNIT_ASSERT(!h.Clients->Removed.empty());
+    }
+
+    Y_UNIT_TEST(DiscoveryReplacesAnAddressWhoseSelfCheckExpired) {
+        THarness h;
+        h.Failed.clear();
+        h.Piles["c"] = EPileState::Synchronized;
+        h.Clients->Inventory = {{ParseEndpoint(C), "c", 3}};
+        h.Run(35);
+        UNIT_ASSERT(h.Endpoint(C).Identity == EEndpointIdentity::Verified);
+        h.FailedMethods.insert({C, EYdbMethod::SelfCheck});
+        const TString replacement = "grpc://c:2";
+        h.Clients->Inventory.push_back({ParseEndpoint(replacement), "c", 3});
+        h.Run(50);
+        UNIT_ASSERT(h.Endpoint(replacement).Identity == EEndpointIdentity::Verified);
+        UNIT_ASSERT(!h.Clients->Removed.empty());
+    }
+
+    Y_UNIT_TEST(DiscoveryReverifiesChangedNodeAtTheSameLearnedAddress) {
+        THarness h;
+        h.Failed.clear();
+        h.Piles["c"] = EPileState::Synchronized;
+        h.Clients->Inventory = {{ParseEndpoint(C), "c", 3}};
+        h.Run(35);
+        UNIT_ASSERT(h.Endpoint(C).Identity == EEndpointIdentity::Verified);
+        h.NodeIds[C] = 4;
+        h.Run(2);
+        UNIT_ASSERT(h.Endpoint(C).Identity == EEndpointIdentity::Mismatch);
+        h.Held.insert({C, EYdbMethod::SelfCheck});
+        h.Run(1);
+        h.Clients->Inventory = {{ParseEndpoint(C), "c", 4}};
+        h.Run(6);
+        UNIT_ASSERT(h.Clients->Removed.empty()); // the old invocation still owns its slot
+        h.Held.clear();
+        h.Run(10);
+        UNIT_ASSERT_VALUES_EQUAL(h.Clients->Removed.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(h.Clients->Removed.front(), C);
+        UNIT_ASSERT(h.Endpoint(C).Identity == EEndpointIdentity::Verified);
+        UNIT_ASSERT(h.Clients->Updates.empty());
+    }
+
+    Y_UNIT_TEST(DiscoveryRecoversANewAddressForAnExpiredSeedNode) {
+        THarness h;
+        h.Failed.clear();
+        h.Run(35);
+        const TString replacement = "grpc://replacement-b:1";
+        h.Clients->Inventory = {{ParseEndpoint(replacement), "b", 2}};
+        for (const auto method : {EYdbMethod::PlainState, EYdbMethod::ConnectivityState, EYdbMethod::SelfCheck}) {
+            h.FailedMethods.insert({B, method});
+        }
+        h.Run(40);
+        UNIT_ASSERT(h.Endpoint(replacement).Identity == EEndpointIdentity::Verified);
+        h.Failed.insert("a");
+        h.Run(3);
+        UNIT_ASSERT_VALUES_EQUAL(h.Clients->Updates.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(h.Clients->Updates.front().Plan.Endpoint, replacement);
+    }
+
+    Y_UNIT_TEST(DiscoveryRotatesPastUnreachableCandidatesInUnchangedOrder) {
+        THarness h;
+        h.Failed.clear();
+        h.Piles["c"] = EPileState::Synchronized;
+        const TString second = "grpc://c:2";
+        const TString reachable = "grpc://c:3";
+        h.Clients->Inventory = {{ParseEndpoint(C), "c", 3}, {ParseEndpoint(second), "c", 4},
+            {ParseEndpoint(reachable), "c", 5}};
+        h.NodeIds[reachable] = 5;
+        for (const auto& uri : {C, second}) {
+            for (const auto method : {EYdbMethod::PlainState, EYdbMethod::ConnectivityState, EYdbMethod::SelfCheck}) {
+                h.FailedMethods.insert({uri, method});
+            }
+        }
+        h.Run(40);
+        UNIT_ASSERT(h.Endpoint(reachable).Identity == EEndpointIdentity::Verified);
+        size_t count = 0;
+        for (const auto& endpoint : h.Store->Read()->Endpoints) {
+            count += endpoint.Pile == "c";
+        }
+        UNIT_ASSERT(count <= h.Config.HealthEndpointsPerPile);
+        UNIT_ASSERT(h.Clients->Updates.empty());
+    }
+
+    Y_UNIT_TEST(DiscoveryBoundsNewAddressesAndDeduplicatesVerifiedNodeAliases) {
+        THarness h;
+        h.Failed.clear();
+        h.Run(35);
+        h.Piles["c"] = EPileState::Synchronized;
+        h.Clients->Inventory = {{ParseEndpoint("grpc://alias-a:1"), "a", 1},
+            {ParseEndpoint(C), "c", 3}, {ParseEndpoint("grpc://c:2"), "c", 4},
+            {ParseEndpoint("grpc://c:3"), "c", 5}};
+        h.NodeIds["grpc://c:2"] = 4;
+        h.NodeIds["grpc://c:3"] = 5;
+        h.Run(35);
+        size_t learned = 0;
+        for (const auto& endpoint : h.Store->Read()->Endpoints) {
+            learned += endpoint.Pile == "c";
+            UNIT_ASSERT_VALUES_UNEQUAL(endpoint.Uri, "grpc://alias-a:1");
+        }
+        UNIT_ASSERT_VALUES_EQUAL(learned, h.Config.HealthEndpointsPerPile);
+        UNIT_ASSERT(h.Clients->Updates.empty());
+    }
+
+    Y_UNIT_TEST(RemovedSeedsCanBeReusedByANewPileAtTheSameAddress) {
+        THarness h;
+        h.Failed.clear();
+        h.Run(35);
+        h.Piles["b"] = EPileState::Inactive;
+        ++h.Generation;
+        h.Run(3);
+        h.Piles.erase("b");
+        h.Piles["c"] = EPileState::Synchronized;
+        h.Clients->Inventory = {{ParseEndpoint(B), "c", 3}};
+        h.Run(35);
+        const auto endpoint = h.Endpoint(B);
+        UNIT_ASSERT_VALUES_EQUAL(endpoint.Pile, "c");
+        UNIT_ASSERT(endpoint.Identity == EEndpointIdentity::Verified);
+        UNIT_ASSERT(h.Clients->Updates.empty());
+    }
+
+    Y_UNIT_TEST(NewPileIsDiscoveredAndCanReceiveGuardedFailover) {
+        THarness h;
+        h.Failed.clear();
+        h.Run(35);
+        h.Piles["c"] = EPileState::Synchronized;
+        ++h.Generation;
+        h.Clients->Inventory = {{ParseEndpoint(C), "c", 3}};
+        h.Run(35);
+        UNIT_ASSERT(h.Endpoint(C).Identity == EEndpointIdentity::Verified);
+        UNIT_ASSERT(h.Clients->Updates.empty());
+        // The original secondary is removed; the new pile is the only survivor.
+        h.Piles["b"] = EPileState::Inactive;
+        ++h.Generation;
+        h.Run(2);
+        h.Piles.erase("b");
+        h.Run(2);
+        h.Held.insert({A, EYdbMethod::PlainState});
+        h.Held.insert({A, EYdbMethod::ConnectivityState});
+        h.Held.insert({A, EYdbMethod::SelfCheck});
+        h.NoQuorum.insert("a");
+        h.Fallback = true;
+        h.FallbackFailed.insert("a");
+        h.Run(35);
+        UNIT_ASSERT_VALUES_EQUAL(h.Clients->Updates.size(), 1);
+        const auto& plan = h.Clients->Updates.front().Plan;
+        UNIT_ASSERT_VALUES_EQUAL(plan.Endpoint, C);
+        UNIT_ASSERT_VALUES_EQUAL(plan.ExpectedGeneration, h.Generation);
+        UNIT_ASSERT((plan.Update == TExactUpdate{{"a", EPileState::Disconnected}, {"c", EPileState::Primary}}));
+    }
+
+    Y_UNIT_TEST(DiscoveryOmissionDoesNotRemoveFreshEvidence) {
+        THarness h;
+        h.Failed.clear();
+        h.Piles["c"] = EPileState::Synchronized;
+        h.Clients->Inventory = {{ParseEndpoint(C), "c", 3}};
+        h.Run(35);
+        h.Clients->Inventory.clear();
+        h.Run(40);
+        UNIT_ASSERT(h.Endpoint(C).Identity == EEndpointIdentity::Verified);
+        UNIT_ASSERT(h.Clients->Removed.empty());
+        UNIT_ASSERT(h.Clients->Updates.empty());
+        UNIT_ASSERT(h.Store->Read()->Decision.Kind == EDecisionKind::Stable);
+    }
+
+    Y_UNIT_TEST(UnverifiedDiscoveredViewCannotAdvanceHistory) {
+        THarness h;
+        h.Failed.clear();
+        h.Piles["c"] = EPileState::Synchronized;
+        h.Clients->Inventory = {{ParseEndpoint(C), "c", 3}};
+        h.NodeIds[C] = 99;
+        h.Run(35);
+        UNIT_ASSERT(h.Endpoint(C).Identity == EEndpointIdentity::Mismatch);
+        h.Generation = 1000;
+        for (const auto& uri : {A, B}) {
+            h.Held.insert({uri, EYdbMethod::PlainState});
+            h.Held.insert({uri, EYdbMethod::ConnectivityState});
+        }
+        h.Run(3);
+        UNIT_ASSERT_VALUES_EQUAL(h.File->GetState().GenerationHighWater, 7);
+        UNIT_ASSERT(h.Clients->Updates.empty());
+    }
+
+    Y_UNIT_TEST(RemovedLearnedEndpointDrainsLateRepliesBeforeClientDeletion) {
+        THarness h;
+        h.Failed.clear();
+        h.Piles["c"] = EPileState::Synchronized;
+        h.Clients->Inventory = {{ParseEndpoint(C), "c", 3}};
+        h.Run(35);
+        h.Held.insert({C, EYdbMethod::SelfCheck});
+        h.Run(1);
+        h.Piles["c"] = EPileState::Inactive;
+        ++h.Generation;
+        h.Run(2);
+        UNIT_ASSERT(h.Clients->Removed.empty());
+        h.Piles.erase("c");
+        h.Held.clear();
+        h.Run(3);
+        UNIT_ASSERT_VALUES_EQUAL(h.Clients->Removed.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(h.Clients->Removed.front(), C);
+        for (const auto& endpoint : h.Store->Read()->Endpoints) {
+            UNIT_ASSERT_VALUES_UNEQUAL(endpoint.Uri, C);
+        }
+        UNIT_ASSERT(h.Clients->Updates.empty());
+    }
+
+    Y_UNIT_TEST(UnreachableHotStandbySeedDoesNotBlockClusterView) {
+        THarness h(EMode::Manual);
+        h.Failed.clear();
+        h.Piles["b"] = static_cast<EPileState>(8);
+        for (const auto method : {EYdbMethod::PlainState, EYdbMethod::ConnectivityState, EYdbMethod::SelfCheck}) {
+            h.FailedMethods.insert({B, method});
+        }
+        h.Run(35);
+        const auto snapshot = h.Store->Read();
+        UNIT_ASSERT(snapshot->Selection.View);
+        UNIT_ASSERT(snapshot->Selection.View->Piles.at("b") == static_cast<EPileState>(8));
+        UNIT_ASSERT(snapshot->Decision.Kind == EDecisionKind::Stable);
+        UNIT_ASSERT(!snapshot->Piles.contains("b"));
+        for (const auto& endpoint : snapshot->Endpoints) {
+            UNIT_ASSERT_VALUES_UNEQUAL(endpoint.Pile, "b");
+        }
+        const size_t healthCalls = h.Clients->Health.size();
+        h.Run(10);
+        for (size_t i = healthCalls; i < h.Clients->Health.size(); ++i) {
+            UNIT_ASSERT_VALUES_UNEQUAL(h.Clients->Health[i].Request.Pile, "b");
+        }
+        UNIT_ASSERT(h.Clients->Updates.empty());
+    }
+
+    Y_UNIT_TEST(RemovedPileEndpointsAreRetiredWithoutRestart) {
+        THarness fixture(EMode::Auto);
+        fixture.Failed.clear();
+        fixture.Run(35);
+        fixture.Piles["b"] = EPileState::Inactive;
+        ++fixture.Generation;
+        fixture.Run(2);
+        for (const auto& endpoint : fixture.Store->Read()->Endpoints) {
+            UNIT_ASSERT(endpoint.Pile != "b");
+        }
+        fixture.Piles.erase("b");
+        fixture.Run(2);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Store->Read()->Selection.View->Piles.size(), 1);
+        UNIT_ASSERT(fixture.Store->Read()->Mode == EMode::Auto);
+        UNIT_ASSERT(fixture.Clients->Updates.empty());
+    }
+
     Y_UNIT_TEST(DefaultTimingConfirmsLostPrimaryWithin20Seconds) {
         THarness fixture(EMode::Auto, {}, 1, "{}");
         fixture.Failed.clear();
@@ -657,6 +1300,35 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         UNIT_ASSERT(update.Plan.Update == TExactUpdate({{"a", EPileState::Disconnected}, {"b", EPileState::Primary}}));
         UNIT_ASSERT_VALUES_EQUAL(update.Plan.ExpectedGeneration, 7);
         UNIT_ASSERT_VALUES_EQUAL(update.Request.Endpoint, B);
+    }
+
+    Y_UNIT_TEST(DelayedFallbackWithLiveQuorumsNeverDisconnectsAndRewarms) {
+        THarness h(EMode::Auto, {}, 3, "{}");
+        h.Failed.clear();
+        h.Run(35);
+        UNIT_ASSERT(h.Store->Read()->Decision.Kind == EDecisionKind::Stable);
+
+        // A busy BSC may miss its half-budget while node quorums remain live.
+        h.SelfCheckDelay = TDuration::MilliSeconds(1500);
+        h.Fallback = true;
+        h.Run(6);
+        const auto fallback = h.Store->Read();
+        for (const TString pile : {"a", "b"}) {
+            const auto& verdict = fallback->Piles.at(pile).Verdict;
+            UNIT_ASSERT(verdict.SelfQuorum);
+            UNIT_ASSERT(verdict.OwnFallback);
+            UNIT_ASSERT(verdict.Verdict == EPileVerdict::Unknown);
+        }
+        UNIT_ASSERT(h.Clients->Updates.empty());
+
+        h.Fallback = false;
+        h.Run(20);
+        UNIT_ASSERT(h.Store->Read()->Piles.at("a").Verdict.Verdict == EPileVerdict::Unknown);
+        UNIT_ASSERT(h.Store->Read()->Piles.at("b").Verdict.Verdict == EPileVerdict::Unknown);
+        UNIT_ASSERT(h.Clients->Updates.empty());
+        h.Run(20);
+        UNIT_ASSERT(h.Store->Read()->Decision.Kind == EDecisionKind::Stable);
+        UNIT_ASSERT(h.Clients->Updates.empty());
     }
 
     Y_UNIT_TEST(DefaultTimingConfirmsBscFailureWithinAFewSeconds) {
@@ -884,6 +1556,581 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
             UNIT_ASSERT_VALUES_EQUAL(fixture.Clients->Updates.size(), 2);
             UNIT_ASSERT_VALUES_EQUAL(fixture.Clients->Updates.back().Plan.Endpoint, capable);
         }
+    }
+
+    Y_UNIT_TEST(ManualDatabaseRecheckOwnsTheObservationUntilItSettles) {
+        THarness f(EMode::Manual);
+        f.Failed = {"a"};
+        auto& storage = f.Clients->DatabaseStorage.emplace();
+        storage.Generation = f.Generation;
+        storage.Owners["/Root/db"][TString("b")] = {EStorageMode::Bridged, ESynchronizationStatus::Synced};
+        f.Run(22);
+        const auto review = f.Review();
+        UNIT_ASSERT(!review.Body["database_impact"]["requires_acknowledgement"].GetBoolean());
+
+        f.HoldExecute(review.Body["plan_id"].GetString(), "delayed", false);
+        const auto polls = f.Clients->DatabasePolls;
+        f.Run(6); // Cross the next periodic storage poll with the command outstanding.
+        UNIT_ASSERT_VALUES_EQUAL(f.Clients->DatabasePolls, polls);
+        auto& reply = f.Clients->RecheckResult;
+        reply.Storage->Owners["/Root/db"] = {{TString("a"), {EStorageMode::Ordinary, ESynchronizationStatus::NotRequired}}};
+        const auto result = f.FinishRecheck();
+        UNIT_ASSERT_VALUES_EQUAL(result.Body["error"].GetString(), "DATABASE_IMPACT_CHANGED");
+        UNIT_ASSERT(f.Clients->Updates.empty());
+    }
+
+    Y_UNIT_TEST(ConcurrentExecuteDuringDatabaseRecheckKeepsItsPlan) {
+        THarness f(EMode::Manual);
+        f.Failed = {"a"};
+        auto& storage = f.Clients->DatabaseStorage.emplace();
+        storage.Generation = f.Generation;
+        storage.Owners["/Root/db"][TString("b")] = {EStorageMode::Bridged, ESynchronizationStatus::Synced};
+        f.Run(22);
+        const auto review = f.Review();
+        const auto plan = review.Body["plan_id"].GetString();
+
+        f.HoldExecute(plan, "first", false);
+        UNIT_ASSERT_VALUES_EQUAL(f.Execute(plan, "first", false).Body["error"].GetString(), "DATABASE_RECHECK_IN_PROGRESS");
+        UNIT_ASSERT_VALUES_EQUAL(f.Execute(plan, "first", true).Body["error"].GetString(), "REQUEST_ID_CONFLICT");
+        UNIT_ASSERT_VALUES_EQUAL(f.Execute(plan, "second", false).Body["error"].GetString(), "DATABASE_RECHECK_IN_PROGRESS");
+        UNIT_ASSERT_VALUES_EQUAL(f.Clients->DatabaseRechecks, 1);
+
+        const auto result = f.FinishRecheck();
+        UNIT_ASSERT_VALUES_EQUAL(result.Status, 202);
+        UNIT_ASSERT_VALUES_EQUAL(f.Clients->Updates.size(), 1);
+        // The refused concurrent request recorded no receipt, so its retry sees the consumed plan.
+        UNIT_ASSERT_VALUES_EQUAL(f.Execute(plan, "second", false).Body["error"].GetString(), "PLAN_CONSUMED");
+    }
+
+    Y_UNIT_TEST(AcknowledgedCoverageIssueSurvivesADifferentRecheckStatus) {
+        THarness f(EMode::Manual);
+        f.Failed = {"a"};
+        f.Run(22);
+        const auto review = f.Review();
+        const auto& impact = review.Body["database_impact"];
+        UNIT_ASSERT(impact["requires_acknowledgement"].GetBoolean());
+        UNIT_ASSERT_STRING_CONTAINS(impact["coverage_issue"].GetString(), "UNSUPPORTED");
+
+        f.HoldExecute(review.Body["plan_id"].GetString(), "acknowledged", true);
+        // The plan endpoint fails differently from the preview's source.
+        auto& reply = f.Clients->RecheckResult;
+        SetSdkStatus(reply.Rpc, NYdb::EStatus::CLIENT_DEADLINE_EXCEEDED);
+        const auto result = f.FinishRecheck();
+        UNIT_ASSERT_VALUES_EQUAL(result.Status, 202);
+        UNIT_ASSERT_VALUES_EQUAL(f.Clients->Updates.size(), 1);
+        const auto operation = f.Store->Read()->Diagnostics->ReadOperation(result.Body["operation_id"].GetString());
+        UNIT_ASSERT(operation);
+        UNIT_ASSERT_STRING_CONTAINS((*operation)["database_impact"]["coverage_issue"].GetString(), "CLIENT_DEADLINE_EXCEEDED");
+    }
+
+    Y_UNIT_TEST(RecheckLosingAllStorageEvidenceChangesTheImpact) {
+        THarness f(EMode::Manual);
+        f.Failed = {"a"};
+        auto& storage = f.Clients->DatabaseStorage.emplace();
+        storage.Generation = f.Generation;
+        storage.Unattributed = true;
+        storage.Owners["/Root/db"][TString("b")] = {EStorageMode::Bridged, ESynchronizationStatus::Synced};
+        f.Run(22);
+        const auto review = f.Review();
+        UNIT_ASSERT_VALUES_EQUAL(review.Body["database_impact"]["coverage_kind"].GetString(), "UNATTRIBUTED_POOLS");
+
+        f.HoldExecute(review.Body["plan_id"].GetString(), "unverified", true);
+        // The retained rows keep the same warnings, but no storage was revalidated.
+        auto& reply = f.Clients->RecheckResult;
+        SetSdkStatus(reply.Rpc, NYdb::EStatus::UNAVAILABLE);
+        reply.Storage.reset();
+        const auto result = f.FinishRecheck();
+        UNIT_ASSERT_VALUES_EQUAL(result.Body["error"].GetString(), "DATABASE_IMPACT_CHANGED");
+        UNIT_ASSERT(f.Clients->Updates.empty());
+    }
+
+    Y_UNIT_TEST(FailedDirectoryRefreshKeepsTheLastListingUntilExpiry) {
+        THarness f(EMode::Manual);
+        auto& storage = f.Clients->DatabaseStorage.emplace();
+        storage.Generation = f.Generation;
+        storage.Owners["/Root/db"][TString("a")] = {EStorageMode::Bridged, ESynchronizationStatus::Synced};
+        f.Clients->DatabasePaths = {"/Root/db"};
+        f.Run(22);
+        const auto sentAt = f.Store->Read()->Databases.CatalogSentAt;
+        const auto expires = sentAt + DatabaseDirectoryTtl;
+        f.Clients->FailList = true;
+        f.Run(22);
+        auto reviewCoverage = [&] {
+            auto review = f.Review();
+            UNIT_ASSERT_VALUES_EQUAL(review.Status, 200);
+            return review.Body["database_impact"]["coverage_kind"].GetString();
+        };
+        UNIT_ASSERT(!f.Store->Read()->Databases.CatalogError.empty());
+        UNIT_ASSERT(reviewCoverage().empty());
+        while (f.Clients->Now() + TDuration::Seconds(1) < expires) {
+            f.Step();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(f.Store->Read()->Databases.CatalogSentAt, sentAt);
+        UNIT_ASSERT(reviewCoverage().empty());
+        f.Step();
+        UNIT_ASSERT_VALUES_EQUAL(reviewCoverage(), "DIRECTORY_UNAVAILABLE");
+        f.Clients->FailList = false;
+        f.Run(21);
+        UNIT_ASSERT(reviewCoverage().empty());
+    }
+
+    Y_UNIT_TEST(OwnerEndpointRotationResumesAfterSuccessfulCmsReply) {
+        for (const bool emptyOwner : {false, true}) {
+            THarness f(EMode::Observe);
+            f.Failed.clear();
+            f.Clients->DatabaseStorage.emplace().Generation = f.Generation;
+            f.Clients->DatabasePaths = {"/Root/db"};
+            if (emptyOwner) {
+                f.Clients->SharedOwners["/Root/db"] = "";
+            }
+            f.Clients->FailedOwnerEndpoints.insert(B);
+            f.Run(100);
+            UNIT_ASSERT(std::find(f.Clients->OwnerEndpoints.begin(), f.Clients->OwnerEndpoints.end(), B)
+                != f.Clients->OwnerEndpoints.end());
+            f.Clients->FailedOwnerEndpoints.clear();
+            f.Clients->OwnerEndpoints.clear();
+            f.Run(100);
+            const auto& endpoints = f.Clients->OwnerEndpoints;
+            UNIT_ASSERT_GE(endpoints.size(), 3u);
+            UNIT_ASSERT(std::adjacent_find(endpoints.begin(), endpoints.end()) == endpoints.end());
+            const auto directory = f.Store->Read()->Databases.Catalog;
+            UNIT_ASSERT(directory);
+            UNIT_ASSERT(directory->Owners.at("/Root/db").FailedEndpoint.empty());
+        }
+    }
+
+    Y_UNIT_TEST(FailedOwnerRefreshKeepsTheObservationUntilItExpires) {
+        THarness f(EMode::Manual);
+        auto& storage = f.Clients->DatabaseStorage.emplace();
+        storage.Generation = f.Generation;
+        storage.Owners["/Root/db"][TString("b")] = {EStorageMode::Bridged, ESynchronizationStatus::Synced};
+        f.Clients->DatabasePaths = {"/Root/db"};
+        f.Run(22);
+        const auto expires = f.Store->Read()->Databases.Catalog->Owners.at("/Root/db").ValidUntil;
+        f.Clients->FailOwner = true;
+        const auto lookups = f.Clients->OwnerEndpoints.size();
+        while (f.Clients->Now() + TDuration::Seconds(2) < expires) {
+            f.Step();
+        }
+        UNIT_ASSERT(f.Clients->OwnerEndpoints.size() > lookups);
+        auto incomplete = [&] {
+            const auto snapshot = f.Store->Read();
+            const auto report = snapshot->Databases.ToJson(f.Generation, f.Clients->Now(), snapshot->EvidenceTtl);
+            return report["databases"][0]["incomplete"].GetBoolean();
+        };
+        UNIT_ASSERT(!incomplete());
+        f.Run(3);
+        UNIT_ASSERT(incomplete());
+    }
+
+    Y_UNIT_TEST(ServerlessDatabaseUsesItsSharedStorageOwner) {
+        THarness f(EMode::Manual);
+        f.Failed = {"a"};
+        auto& storage = f.Clients->DatabaseStorage.emplace();
+        storage.Generation = f.Generation;
+        storage.Owners["/Root/shared"][TString("a")] = {EStorageMode::Ordinary, ESynchronizationStatus::NotRequired};
+        f.Clients->DatabasePaths = {"/Root/shared", "/Root/serverless"};
+        f.Clients->SharedOwners["/Root/serverless"] = "/Root/shared";
+        f.Run(22);
+
+        const auto snapshot = f.Store->Read();
+        const auto report = snapshot->Databases.ToJson(f.Generation, f.Clients->Now(), snapshot->EvidenceTtl);
+        UNIT_ASSERT_VALUES_EQUAL(report["coverage_issue"].GetString(), "");
+        bool found = false;
+        for (const auto& database : report["databases"].GetArray()) {
+            if (database["path"].GetString() != "/Root/serverless") {
+                continue;
+            }
+            found = true;
+            UNIT_ASSERT_VALUES_EQUAL(database["storage_owner"].GetString(), "/Root/shared");
+            UNIT_ASSERT(!database["incomplete"].GetBoolean());
+            UNIT_ASSERT_VALUES_EQUAL(database["copies"].GetArray().size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(database["copies"][0]["owner"].GetString(), "/Root/shared");
+            UNIT_ASSERT_VALUES_EQUAL(database["copies"][0]["pile"].GetString(), "a");
+        }
+        UNIT_ASSERT(found);
+
+        // Disconnecting the pile with the shared ordinary storage affects both databases.
+        const auto review = f.Review();
+        const auto& warnings = review.Body["database_impact"]["warnings"].GetArray();
+        UNIT_ASSERT_VALUES_EQUAL(warnings.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(warnings[0]["path"].GetString(), "/Root/serverless");
+        UNIT_ASSERT_VALUES_EQUAL(warnings[1]["path"].GetString(), "/Root/shared");
+    }
+
+    Y_UNIT_TEST(ManualRecheckIncludesOwnerResolvedSincePreview) {
+        THarness f(EMode::Manual);
+        f.Failed = {"a"};
+        auto& storage = f.Clients->DatabaseStorage.emplace();
+        storage.Generation = f.Generation;
+        storage.Owners["/Root/shared"][TString("a")] = {EStorageMode::Ordinary, ESynchronizationStatus::NotRequired};
+        f.Clients->DatabasePaths = {"/Root/serverless", "/Root/shared"};
+        f.Clients->SharedOwners["/Root/serverless"] = "/Root/shared";
+        f.Clients->HoldOwner = true;
+        f.Run(22);
+        UNIT_ASSERT(f.Clients->ReleaseOwner);
+        const auto review = f.Review();
+        const auto& warnings = review.Body["database_impact"]["warnings"].GetArray();
+        UNIT_ASSERT_VALUES_EQUAL(warnings.at(0)["path"].GetString(), "/Root/serverless");
+        UNIT_ASSERT_STRING_CONTAINS(warnings.at(0)["reasons"][0].GetString(), "incomplete");
+
+        f.HoldExecute(review.Body["plan_id"].GetString(), "owner-resolved", true);
+        // Deliver the first owner before the storage recheck, without another directory publication.
+        f.Clients->ReleaseOwner();
+        const auto result = f.FinishRecheck();
+        UNIT_ASSERT_VALUES_EQUAL(result.Status, 409);
+        UNIT_ASSERT_VALUES_EQUAL(result.Body["error"].GetString(), "DATABASE_IMPACT_CHANGED");
+        UNIT_ASSERT(f.Clients->Updates.empty());
+
+        const auto fresh = f.Review();
+        const auto& warning = fresh.Body["database_impact"]["warnings"][0];
+        UNIT_ASSERT_VALUES_EQUAL(warning["path"].GetString(), "/Root/serverless");
+        UNIT_ASSERT_STRING_CONTAINS(warning["reasons"][0].GetString(), "/Root/shared has ordinary storage");
+    }
+
+    Y_UNIT_TEST(ExecuteRechecksNewAndRecreatedServerlessDatabases) {
+        for (const bool recreate : {false, true}) {
+            THarness f(EMode::Manual);
+            f.Failed = {"a"};
+            auto& storage = f.Clients->DatabaseStorage.emplace();
+            storage.Generation = f.Generation;
+            storage.Owners["/Root/ordinary"][TString("a")] = {EStorageMode::Ordinary, ESynchronizationStatus::NotRequired};
+            storage.Owners["/Root/bridged"][TString("b")] = {EStorageMode::Bridged, ESynchronizationStatus::Synced};
+            if (recreate) {
+                f.Clients->DatabasePaths = {"/Root/tenant"};
+                f.Clients->SharedOwners["/Root/tenant"] = "/Root/bridged";
+            }
+            f.Run(22);
+            const auto review = f.Review();
+            UNIT_ASSERT_VALUES_EQUAL(review.Body["database_impact"]["warnings"].GetArray().size(), 1);
+            f.Clients->DatabasePaths = {"/Root/tenant"};
+            f.Clients->SharedOwners["/Root/tenant"] = "/Root/ordinary";
+            const auto result = f.Execute(review.Body["plan_id"].GetString(), "changed");
+            UNIT_ASSERT_VALUES_EQUAL(result.Body["error"].GetString(), "DATABASE_IMPACT_CHANGED");
+            UNIT_ASSERT(f.Clients->Updates.empty());
+            const auto updated = f.Review();
+            UNIT_ASSERT_VALUES_EQUAL(updated.Body["database_impact"]["warnings"][1]["path"].GetString(), "/Root/tenant");
+            UNIT_ASSERT_VALUES_EQUAL(f.Execute(updated.Body["plan_id"].GetString(), "reviewed").Status, 202);
+        }
+    }
+
+    Y_UNIT_TEST(ManualOwnerSweepBudgetCanBeReviewedAndAcknowledged) {
+        THarness f(EMode::Manual);
+        auto& storage = f.Clients->DatabaseStorage.emplace();
+        storage.Generation = f.Generation;
+        for (const char* path : {"/Root/one", "/Root/two"}) {
+            f.Clients->DatabasePaths.emplace_back(path);
+            storage.Owners[path][TString("a")] = {EStorageMode::Bridged, ESynchronizationStatus::Synced};
+        }
+        f.Run(22);
+        size_t lookups = 0;
+        f.Clients->OnOwnerRecheck = [&] {
+            ++lookups;
+            f.Runtime.AdvanceCurrentTime(TDuration::Seconds(2));
+        };
+        const auto first = f.Review();
+        UNIT_ASSERT(!first.Body["database_impact"]["requires_acknowledgement"].GetBoolean());
+        UNIT_ASSERT_VALUES_EQUAL(f.Execute(first.Body["plan_id"].GetString(), "budget").Body["error"].GetString(), "DATABASE_IMPACT_CHANGED");
+        UNIT_ASSERT_VALUES_EQUAL(lookups, 1u);
+        const auto updated = f.Review();
+        UNIT_ASSERT_STRING_CONTAINS(updated.Body["database_impact"]["coverage_kind"].GetString(), "CMS_OWNERS_UNVERIFIED");
+        UNIT_ASSERT_VALUES_EQUAL(f.Execute(updated.Body["plan_id"].GetString(), "accepted").Status, 202);
+    }
+
+    Y_UNIT_TEST(DirectoryRefreshKeepsUsingTheEndpointWithCms) {
+        THarness f(EMode::Observe, {}, 3, FastRounds, 3);
+        f.Failed.clear();
+        f.Clients->DatabaseStorage.emplace().Generation = f.Generation;
+        f.Clients->FailedListEndpoints = {A, A2, A3};
+        f.Run(180);
+        const auto& endpoints = f.Clients->ListEndpoints;
+        const auto working = std::find(endpoints.begin(), endpoints.end(), B);
+        UNIT_ASSERT(working != endpoints.end());
+        UNIT_ASSERT_GE(std::distance(working, endpoints.end()), 4);
+        UNIT_ASSERT(std::all_of(working, endpoints.end(), [](const auto& uri) { return uri == B; }));
+        UNIT_ASSERT(f.Store->Read()->Databases.CatalogError.empty());
+    }
+
+    Y_UNIT_TEST(FailedCmsRecheckRequiresReviewOfIncompleteCoverage) {
+        THarness f(EMode::Manual);
+        f.Clients->DatabaseStorage.emplace().Generation = f.Generation;
+        f.Run(22);
+        const auto review = f.Review();
+        UNIT_ASSERT(!review.Body["database_impact"]["requires_acknowledgement"].GetBoolean());
+        f.Clients->FailList = true;
+        const auto result = f.Execute(review.Body["plan_id"].GetString(), "unverified");
+        UNIT_ASSERT_VALUES_EQUAL(result.Body["error"].GetString(), "DATABASE_IMPACT_CHANGED");
+        const auto updated = f.Review();
+        UNIT_ASSERT_STRING_CONTAINS(updated.Body["database_impact"]["coverage_kind"].GetString(), "CMS_DIRECTORY_UNVERIFIED");
+        UNIT_ASSERT(f.Clients->Updates.empty());
+        UNIT_ASSERT_VALUES_EQUAL(f.Execute(updated.Body["plan_id"].GetString(), "accepted", true).Status, 202);
+    }
+
+    Y_UNIT_TEST(DatabaseImpactExpiresWithTheLiveOwnerObservation) {
+        const auto now = TMonotonic::Seconds(10);
+        const auto ttl = TDuration::Minutes(1);
+        TDatabaseCatalog owners;
+        auto& owner = owners["/Root/serverless"];
+        owner.Path = "/Root/shared";
+        owner.ValidUntil = now + TDuration::Seconds(2);
+        TDatabaseStatus status;
+        status.Catalog = std::make_shared<TDatabaseDirectory>(owners);
+        status.CatalogSentAt = now;
+
+        // Only the dashboard still has the earlier observation.
+        owner.ValidUntil = now + TDuration::Seconds(5);
+        const auto assessment = status.Assess(owners, {}, {}, EOperationKind::Failover, now, ttl);
+        UNIT_ASSERT(assessment.ValidUntil == owner.ValidUntil);
+        UNIT_ASSERT(status.NextExpiry(now, ttl) == now + TDuration::Seconds(2));
+        auto storage = std::make_shared<TDatabaseStorage>();
+        storage->Owners["/Root/shared"][TString("a")] = {EStorageMode::Ordinary, ESynchronizationStatus::NotRequired};
+        status.Storage = storage;
+        const auto report = status.ToJson(0, now + TDuration::Seconds(2), ttl);
+        const auto& expired = report["databases"][0];
+        UNIT_ASSERT_VALUES_EQUAL(expired["path"].GetString(), "/Root/serverless");
+        UNIT_ASSERT(expired["incomplete"].GetBoolean());
+        UNIT_ASSERT(!expired.Has("storage_owner"));
+        UNIT_ASSERT(expired["copies"].GetArray().empty());
+    }
+
+    Y_UNIT_TEST(ManualDatabaseExpiryReleasesAnUnsentLifecyclePlan) {
+        for (const bool duringWrite : {false, true}) {
+            THarness f(EMode::Manual);
+            f.Failed.clear();
+            auto& storage = f.Clients->DatabaseStorage.emplace();
+            storage.Generation = f.Generation;
+            storage.Owners["/Root/db"][TString("a")] = {EStorageMode::Bridged, ESynchronizationStatus::Synced};
+            f.Clients->DatabasePaths = {"/Root/db"};
+            f.Run(22);
+            const auto expires = f.Store->Read()->Databases.Catalog->Owners.at("/Root/db").ValidUntil;
+            f.Clients->FailOwner = true;
+            const auto first = f.Review(EOperationKind::TakeOffline, TString("b"));
+            UNIT_ASSERT_VALUES_EQUAL(f.Execute(first.Body["plan_id"].GetString(), "unverified").Body["error"].GetString(), "DATABASE_IMPACT_CHANGED");
+            while (f.Clients->Now() + TDuration::Seconds(1) < expires) {
+                f.Step();
+            }
+            f.Runtime.AdvanceCurrentTime(expires - f.Clients->Now() - TDuration::MilliSeconds(1));
+            const auto review = f.Review(EOperationKind::TakeOffline, TString("b"));
+            UNIT_ASSERT_VALUES_EQUAL(review.Status, 200);
+            const auto expire = [&] { f.Runtime.AdvanceCurrentTime(TDuration::MilliSeconds(1)); };
+            if (duringWrite) {
+                f.AfterWrite = [&](const TPersistentState& state) {
+                    if (state.PendingMutation) {
+                        expire();
+                    }
+                };
+            } else {
+                f.Clients->PrepareUpdate = expire;
+            }
+            const auto result = f.Execute(review.Body["plan_id"].GetString(), "expires");
+            UNIT_ASSERT_VALUES_EQUAL(result.Body["error"].GetString(), "EVIDENCE_EXPIRED");
+            UNIT_ASSERT(f.Clients->Updates.empty());
+            UNIT_ASSERT(!f.File->GetState().PendingMutation);
+            f.Step(); // Obtain the current snapshot revision before changing mode.
+            const auto mode = f.Mode(EMode::Auto);
+            UNIT_ASSERT_VALUES_EQUAL_C(mode.Status, 200, mode.Body["error"].GetString());
+        }
+    }
+
+    Y_UNIT_TEST(DirectoryGrowthDoesNotExtendPreviousOwnerObservations) {
+        THarness f(EMode::Manual);
+        auto& storage = f.Clients->DatabaseStorage.emplace();
+        storage.Generation = f.Generation;
+        storage.Owners["/Root/db"][TString("a")] = {EStorageMode::Bridged, ESynchronizationStatus::Synced};
+        f.Clients->DatabasePaths = {"/Root/db"};
+        f.Run(22);
+        f.Clients->HoldOwner = true;
+        const auto expires = f.Store->Read()->Databases.Catalog->Owners.at("/Root/db").ValidUntil;
+        while (f.Clients->Now() + TDuration::Seconds(1) < expires) {
+            f.Step();
+        }
+        f.Runtime.AdvanceCurrentTime(expires - f.Clients->Now() - TDuration::MilliSeconds(1));
+        // Growing the directory changes the budget for new reads only. An
+        // old observation cannot become fresh again without a new owner reply.
+        for (size_t i = 0; i < 10; ++i) {
+            f.Clients->DatabasePaths.push_back("/Root/new" + std::to_string(i));
+        }
+        f.Run(21);
+        const auto snapshot = f.Store->Read();
+        UNIT_ASSERT_VALUES_EQUAL(snapshot->Databases.Catalog->Owners.size(), 11);
+        const auto report = snapshot->Databases.ToJson(f.Generation, f.Clients->Now(), snapshot->EvidenceTtl);
+        const auto& original = report["databases"][0];
+        UNIT_ASSERT_VALUES_EQUAL(original["path"].GetString(), "/Root/db");
+        UNIT_ASSERT(original["incomplete"].GetBoolean());
+    }
+
+    Y_UNIT_TEST(RepeatedDatabaseStorageErrorsKeepThePublishedRevision) {
+        THarness f(EMode::Observe);
+        f.Run(22);
+        const auto failed = f.Store->Read()->Databases;
+        UNIT_ASSERT_STRING_CONTAINS(failed.StorageError, "UNSUPPORTED");
+        const auto polls = f.Clients->DatabasePolls;
+        f.Run(12);
+        UNIT_ASSERT_GT(f.Clients->DatabasePolls, polls);
+        UNIT_ASSERT_VALUES_EQUAL(f.Store->Read()->Databases.Revision, failed.Revision);
+        f.Clients->DatabaseStorage.emplace().Generation = f.Generation;
+        f.Run(5);
+        const auto recovered = f.Store->Read()->Databases;
+        UNIT_ASSERT(recovered.Storage);
+        UNIT_ASSERT(recovered.StorageError.empty());
+        UNIT_ASSERT_GT(recovered.Revision, failed.Revision);
+    }
+
+    Y_UNIT_TEST(DatabaseStorageBackoffAllowsManualRecheckAndRecovers) {
+        THarness f(EMode::Manual);
+        f.Failed = {"a"};
+        f.Clients->DatabaseStorage.emplace().Generation = f.Generation;
+        f.Clients->StorageStatus = NYdb::EStatus::PRECONDITION_FAILED;
+        f.Run(100);
+        UNIT_ASSERT_GE(f.Clients->DatabasePolls, 3u);
+        UNIT_ASSERT_LE(f.Clients->DatabasePolls, 5u);
+        const auto review = f.Review();
+        UNIT_ASSERT_VALUES_EQUAL(review.Status, 200);
+        UNIT_ASSERT_STRING_CONTAINS(review.Body["database_impact"]["coverage_kind"].GetString(), "STORAGE_UNAVAILABLE");
+        f.Clients->StorageStatus = NYdb::EStatus::SUCCESS;
+        const auto refused = f.Execute(review.Body["plan_id"].GetString(), "recovered");
+        UNIT_ASSERT_VALUES_EQUAL(f.Clients->DatabaseRechecks, 1);
+        UNIT_ASSERT_VALUES_EQUAL(refused.Body["error"].GetString(), "DATABASE_IMPACT_CHANGED");
+        UNIT_ASSERT(f.Clients->Updates.empty());
+        const auto before = f.Clients->DatabasePolls;
+        f.Run(12);
+        UNIT_ASSERT_GE(f.Clients->DatabasePolls - before, 2u);
+    }
+
+    Y_UNIT_TEST(DatabaseStoragePeriodicPollingRecoversAtTheRetryCap) {
+        THarness f(EMode::Observe);
+        f.Clients->DatabaseStorage.emplace().Generation = f.Generation;
+        f.Clients->StorageStatus = NYdb::EStatus::PRECONDITION_FAILED;
+        // The seventh periodic poll follows a capped five-minute delay.
+        for (size_t i = 0; i < 700 && f.Clients->DatabasePolls < 7; ++i) {
+            f.Step();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(f.Clients->DatabasePolls, 7);
+        f.Clients->StorageStatus = NYdb::EStatus::SUCCESS;
+        f.Run(299);
+        UNIT_ASSERT_VALUES_EQUAL(f.Clients->DatabasePolls, 7);
+        f.Run(1);
+        UNIT_ASSERT_VALUES_EQUAL(f.Clients->DatabasePolls, 8);
+        f.Run(12);
+        UNIT_ASSERT_GE(f.Clients->DatabasePolls, 10u);
+        UNIT_ASSERT_VALUES_EQUAL(f.Clients->DatabaseRechecks, 0);
+    }
+
+    Y_UNIT_TEST(TransientStorageFailurePreservesTheSizeLimitBackoff) {
+        THarness f(EMode::Observe);
+        f.Clients->DatabaseStorage.emplace().Generation = f.Generation;
+        f.Clients->StorageStatus = NYdb::EStatus::PRECONDITION_FAILED;
+        for (size_t i = 0; i < 50 && f.Clients->DatabasePolls < 2; ++i) {
+            f.Step();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(f.Clients->DatabasePolls, 2u);
+        f.Clients->StorageStatus = NYdb::EStatus::UNAVAILABLE;
+        f.Run(20);
+        UNIT_ASSERT_VALUES_EQUAL(f.Clients->DatabasePolls, 3u);
+        f.Clients->StorageStatus = NYdb::EStatus::PRECONDITION_FAILED;
+        f.Run(19);
+        UNIT_ASSERT_VALUES_EQUAL(f.Clients->DatabasePolls, 3u);
+        f.Run(1);
+        UNIT_ASSERT_VALUES_EQUAL(f.Clients->DatabasePolls, 4u);
+        f.Run(39);
+        UNIT_ASSERT_VALUES_EQUAL(f.Clients->DatabasePolls, 4u);
+        f.Run(1);
+        UNIT_ASSERT_VALUES_EQUAL(f.Clients->DatabasePolls, 5u);
+    }
+
+    void CheckDatabaseOwnerSweep(size_t databaseCount, size_t seconds, bool failedEndpoint) {
+        THarness f(EMode::Manual);
+        f.Failed.clear();
+        if (failedEndpoint) {
+            f.Clients->FailedOwnerEndpoints.insert(B);
+        }
+        auto& storage = f.Clients->DatabaseStorage.emplace();
+        storage.Generation = f.Generation;
+        for (size_t i = 0; i < databaseCount; ++i) {
+            const auto path = "/Root/db" + std::to_string(i);
+            f.Clients->DatabasePaths.push_back(path);
+            storage.Owners[TString(path)][TString("b")] = {EStorageMode::Bridged, ESynchronizationStatus::Synced};
+        }
+        f.Run(seconds);
+        const auto review = f.Review(EOperationKind::Switchover, TString("b"));
+        UNIT_ASSERT_VALUES_EQUAL(review.Status, 200);
+        const auto snapshot = f.Store->Read();
+        const auto report = snapshot->Databases.ToJson(f.Generation, f.Clients->Now(), snapshot->EvidenceTtl);
+        const auto& databases = report["databases"].GetArray();
+        UNIT_ASSERT_VALUES_EQUAL(databases.size(), databaseCount);
+        for (const auto& db : databases) {
+            UNIT_ASSERT_VALUES_EQUAL(db["storage_owner"].GetString(), db["path"].GetString());
+            UNIT_ASSERT(!db["incomplete"].GetBoolean());
+        }
+        UNIT_ASSERT(!review.Body["database_impact"]["requires_acknowledgement"].GetBoolean());
+    }
+
+    Y_UNIT_TEST(LargeHealthyDatabaseDirectoryCompletesItsSweep) {
+        CheckDatabaseOwnerSweep(241, 250, false);
+    }
+
+    Y_UNIT_TEST(DatabaseOwnerLookupsRecoverOnAnEndpointWithCms) {
+        CheckDatabaseOwnerSweep(242, 550, true);
+    }
+
+    Y_UNIT_TEST(OrdinaryDatabasesRequireManualConsentButNeverBlockEmergencyFailover) {
+        for (const auto mode : {EMode::Manual, EMode::Auto}) {
+            THarness f(mode);
+            f.Failed = {"a"};
+            f.Clients->DatabaseStorage.emplace();
+            auto& storage = *f.Clients->DatabaseStorage;
+            storage.Generation = f.Generation;
+            for (const TString& path : {TString("/Root/one"), TString("/Root/two")}) {
+                storage.Owners[path][TString("a")] = {EStorageMode::Ordinary, ESynchronizationStatus::NotRequired};
+            }
+            storage.Owners["/Root/three"][TString("b")] = {EStorageMode::Bridged, ESynchronizationStatus::Synced};
+            f.Run(22);
+            if (mode == EMode::Manual) {
+                auto review = f.Review();
+                UNIT_ASSERT_VALUES_EQUAL(review.Body["database_impact"]["warnings"].GetArray().size(), 2);
+                const auto refused = f.Execute(review.Body["plan_id"].GetString(), "missing-consent", false);
+                UNIT_ASSERT_VALUES_EQUAL(refused.Body["error"].GetString(), "DATABASE_RISK_ACKNOWLEDGEMENT_REQUIRED");
+                UNIT_ASSERT(f.Clients->Updates.empty());
+                review = f.Review();
+                storage.Owners["/Root/three"] = {{TString("a"), {EStorageMode::Ordinary, ESynchronizationStatus::NotRequired}}};
+                const auto changed = f.Execute(review.Body["plan_id"].GetString(), "changed");
+                UNIT_ASSERT_VALUES_EQUAL(changed.Body["error"].GetString(), "DATABASE_IMPACT_CHANGED");
+                UNIT_ASSERT(f.Clients->Updates.empty());
+                review = f.Review();
+                UNIT_ASSERT_VALUES_EQUAL(f.Execute(review.Body["plan_id"].GetString(), "accepted").Status, 202);
+                UNIT_ASSERT_VALUES_EQUAL(f.Clients->DatabaseRechecks, 3);
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(f.Clients->DatabaseRechecks, 0);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(f.Clients->Updates.size(), 1);
+            UNIT_ASSERT(f.Clients->Updates.front().Plan.Update == TExactUpdate({{"a", EPileState::Disconnected}, {"b", EPileState::Primary}}));
+            f.Outcome(0, NYdb::EStatus::SUCCESS);
+            const auto diagnostics = f.Store->Read()->Diagnostics;
+            const auto history = diagnostics->ReadHistory();
+            size_t records = 0;
+            for (const auto& row : history["rows"].GetArray()) {
+                const auto type = row["type"].GetString();
+                if (type == "operation_sent" || type == "operation_outcome") {
+                    ++records;
+                    UNIT_ASSERT(!row.Has("database_impact"));
+                    const auto operation = diagnostics->ReadOperation(row["operation_id"].GetString());
+                    UNIT_ASSERT(operation);
+                    UNIT_ASSERT_VALUES_EQUAL(row["affected_databases"].GetUInteger(),
+                        (*operation)["database_impact"]["warnings"].GetArray().size());
+                }
+            }
+            UNIT_ASSERT_VALUES_EQUAL(records, 2);
+            UNIT_ASSERT_VALUES_EQUAL(f.Logs("database_availability_risk").size(), 1);
+        }
+    }
+
+    Y_UNIT_TEST(AutoFailoverWithUnavailableDatabaseDiagnostics) {
+        THarness f(EMode::Auto);
+        f.Failed = {"a"};
+        f.Run(22);
+        UNIT_ASSERT_VALUES_EQUAL(f.Clients->Updates.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(f.Clients->DatabaseRechecks, 0);
+        UNIT_ASSERT_VALUES_EQUAL(f.Logs("database_availability_risk").size(), 1);
     }
 
     Y_UNIT_TEST(ObserveManualReviewAndReceiptDoNotDoubleSend) {
@@ -1183,6 +2430,18 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         auto review = f.Review();
         UNIT_ASSERT_VALUES_EQUAL(f.Execute(review.Body["plan_id"].GetString(), "first").Status, 202);
         f.Outcome(0, NYdb::EStatus::INTERNAL_ERROR);
+        const auto snapshot = f.Store->Read();
+        UNIT_ASSERT_VALUES_EQUAL(snapshot->LastMutation->Issues, "credential [REDACTED]; remote detail");
+        const auto history = snapshot->Diagnostics->ReadHistory();
+        const auto& rows = history["rows"].GetArray();
+        const auto record = std::find_if(rows.begin(), rows.end(), [](const auto& row) {
+            return row["type"].GetString() == "operation_outcome";
+        });
+        UNIT_ASSERT(record != rows.end());
+        UNIT_ASSERT_STRING_CONTAINS((*record)["summary"].GetString(), snapshot->LastMutation->Issues);
+        const auto operation = snapshot->Diagnostics->ReadOperation((*record)["operation_id"].GetString());
+        UNIT_ASSERT(operation);
+        UNIT_ASSERT_VALUES_EQUAL((*operation)["issues"].GetString(), snapshot->LastMutation->Issues);
         f.Run(40);
         UNIT_ASSERT_VALUES_EQUAL(f.Clients->Updates.size(), 1);
         UNIT_ASSERT(f.Store->Read()->MayApplyElsewhere);

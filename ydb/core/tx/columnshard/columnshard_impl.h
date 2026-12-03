@@ -22,6 +22,7 @@
 #include "data_sharing/source/events/control.h"
 #include "data_sharing/source/events/transfer.h"
 #include "engines/reader/transaction/scan_gate.h"
+#include "loading/deferred_portion_loader.h"
 #include "local_db_backup/events.h"
 #include "maintenance/cut_history/find_empty_history_intervals.h"
 #include "normalizer/abstract/abstract.h"
@@ -156,6 +157,7 @@ class TSharingSessionsInitializer;
 class TInFlightReadsInitializer;
 class TSpecialValuesInitializer;
 class TTablesManagerInitializer;
+class TEssentialStatsInitializer;
 class TTiersManagerInitializer;
 }   // namespace NLoading
 
@@ -199,6 +201,8 @@ class TColumnShard: public TActor<TColumnShard>, public NTabletFlatExecutor::TTa
     friend class TEvWriteCommitSecondaryTransactionOperator;
     friend class TEvWriteCommitPrimaryTransactionOperator;
     friend class TTxInit;
+    friend class TTxLoadPortionsBatch;
+    friend class TTxRecalculateEssentialStats;
     friend class TTxCleanupSchemasWithnoData;
     friend class TTxInitSchema;
     friend class TTxUpdateSchema;
@@ -277,6 +281,7 @@ class TColumnShard: public TActor<TColumnShard>, public NTabletFlatExecutor::TTa
     friend class NLoading::TInFlightReadsInitializer;
     friend class NLoading::TSpecialValuesInitializer;
     friend class NLoading::TTablesManagerInitializer;
+    friend class NLoading::TEssentialStatsInitializer;
     friend class NLoading::TTiersManagerInitializer;
     friend class TWriteTask;
 
@@ -314,7 +319,6 @@ class TColumnShard: public TActor<TColumnShard>, public NTabletFlatExecutor::TTa
     void Handle(NActors::TEvents::TEvWakeup::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvPingSnapshotsUsage::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvPrefetchPortionsMetadata::TPtr& ev);
-    void Handle(TEvPrivate::TEvSetLoadedKeyRanges::TPtr& ev);
 
     void Handle(TEvPrivate::TEvWriteIndex::TPtr& ev, const TActorContext& ctx);
     void Handle(NEvents::TDataEvents::TEvWrite::TPtr& ev, const TActorContext& ctx);
@@ -392,6 +396,11 @@ class TColumnShard: public TActor<TColumnShard>, public NTabletFlatExecutor::TTa
     void CleanupActors(const TActorContext& ctx);
     void BecomeBroken(const TActorContext& ctx);
     void TrySwitchToWork(const TActorContext& ctx);
+
+    void StartDeferredPortionLoading(const TActorContext& ctx);
+    void ContinueDeferredPortionLoading(const TActorContext& ctx);
+    void OnPortionsBatchLoaded(TDeferredPortionLoader::TBatch&& batch, const TActorContext& ctx);
+    void OnAllPortionsLoaded(const TActorContext& ctx);
 
     bool IsAnyChannelYellowStop() const {
         return Executor()->GetStats().IsAnyChannelYellowStop;
@@ -491,6 +500,7 @@ private:
     std::shared_ptr<NOlap::IStoragesManager> StoragesManager;
     std::shared_ptr<NOlap::NBackground::TSessionsManager> BackgroundSessionsManager;
     std::shared_ptr<NOlap::NDataLocks::TManager> DataLocksManager;
+    std::shared_ptr<TShardDataStats> DataStats;
 
     ui64 PrioritizationClientId = 0;
 
@@ -547,8 +557,10 @@ private:
     THashMap<ui64, TInstant> ScanTxInFlight;
     NOlap::NReader::TScanGate ScanGate;
     std::optional<TWriteGate> WriteGate;
+    TDeferredPortionLoader DeferredPortionLoader;
     TBackgroundController BackgroundController;
     std::unique_ptr<TFindEmptyHistoryIntervals> FindEmptyHistoryIntervals;
+    std::optional<ui32> FirstGCBarrierGeneration;
     TSettings Settings;
     TLimits Limits;
     NOlap::TNormalizationController NormalizerController;
@@ -561,16 +573,22 @@ private:
     TActorId StatsReportPipe;
     std::unique_ptr<TEvDataShard::TEvPeriodicTableStats> LastStats;
 
-    // In-flight forced-compaction requests (ALTER TABLE ... COMPACT). Kept in memory only, mirroring
-    // DataShard's CompactionWaiters: on restart/move the SchemeShard's persisted queue re-sends
-    // TEvCompactTable. Each waiter is answered with OK once the table has no intersecting portions.
+    // The held forced compaction request (ALTER TABLE ... COMPACT), at most one: the shard hosts a single standalone
+    // table and a repeated request supersedes the held one. In memory only, the schemeshard re-sends the request after
+    // a restart. Answered OK once nothing is left to compact and, for CASCADE, to rewrite.
     struct TForcedCompactionWaiter {
+        TInternalPathId InternalPathId;
         TActorId Sender;
         ui64 Cookie = 0;
         TPathId SchemePathId;
     };
 
-    THashMap<TInternalPathId, std::vector<TForcedCompactionWaiter>> ForcedCompactionWaiters;
+    std::optional<TForcedCompactionWaiter> ForcedCompactionWaiter;
+    // the forced compaction served (TEvCompactTable::TxId): the same id again is a retry, another one a new forced
+    // compaction; nullopt also for an operation started without an id
+    std::optional<ui64> ForcedCompactionTxId;
+    bool ForcedCompactionActualizeSchema = false;   // its Cascade: the reply also waits for the rewrite
+    void FinishForcedCompactionActualization();
     ui32 JitterIntervalMS = 200;
     ui32 BaseStatsEvInflight = 0;
     ui32 ExecutorStatsEvInflight = 0;
@@ -632,8 +650,8 @@ private:
     void SetupCleanupSchemas();
     void SetupGC();
 
-    void UpdateIndexCounters();
-    void UpdateResourceMetrics(const TActorContext& ctx, const TUsage& usage);
+    void PublishShardCounters();
+    void PublishTabletResourceUsage(const TActorContext& ctx);
     ui64 MemoryUsage() const;
 
     void SendPeriodicStats(bool);
@@ -642,12 +660,6 @@ private:
 
     void FillOlapStats(const TActorContext& ctx, std::unique_ptr<TEvDataShard::TEvPeriodicTableStats>& ev, IExecutor* executor);
     void FillColumnTableStats(const TActorContext& ctx, std::unique_ptr<TEvDataShard::TEvPeriodicTableStats>& ev, IExecutor* executor);
-
-    // We assume that all the blob storage groups for a database have the same layout (erasure, etc.)
-    std::optional<NKikimr::TBlobStorageGroupType> BlobStorageLayout;
-    const std::optional<NKikimr::TBlobStorageGroupType>& GetBlobStorageLayout();
-
-    ui64 NormalizeSmallBlobsCount(const ui64 rawCount);
 
 public:
     ui64 TabletTxCounter = 0;
@@ -661,6 +673,7 @@ public:
     }
 
     void OnFirstGC(ui32 completedBarrierGeneration, const TActorContext& ctx);
+    void TryStartFindEmptyHistoryIntervals(const TActorContext& ctx);
 
     void EnqueueProgressTx(const TActorContext& ctx, const ui64 continueTxId = 0);
 
@@ -702,7 +715,7 @@ public:
     }
 
     const NOlap::IColumnEngine& GetIndexVerified() const {
-        AFL_VERIFY(TablesManager.GetPrimaryIndex());
+        YDB_LOG_VERIFY(TablesManager.GetPrimaryIndex());
         return *TablesManager.GetPrimaryIndex();
     }
 
@@ -712,17 +725,17 @@ public:
     }
 
     TTxController& GetProgressTxController() const {
-        AFL_VERIFY(ProgressTxController);
+        YDB_LOG_VERIFY(ProgressTxController);
         return *ProgressTxController;
     }
 
     TOperationsManager& GetOperationsManager() const {
-        AFL_VERIFY(OperationsManager);
+        YDB_LOG_VERIFY(OperationsManager);
         return *OperationsManager;
     }
 
     TWriteGate& GetWriteGate() {
-        AFL_VERIFY(WriteGate);
+        YDB_LOG_VERIFY(WriteGate);
         return *WriteGate;
     }
 
@@ -743,12 +756,12 @@ public:
     }
 
     const std::shared_ptr<NOlap::IStoragesManager>& GetStoragesManager() const {
-        AFL_VERIFY(StoragesManager);
+        YDB_LOG_VERIFY(StoragesManager);
         return StoragesManager;
     }
 
     const std::shared_ptr<NOlap::NDataLocks::TManager>& GetDataLocksManager() const {
-        AFL_VERIFY(DataLocksManager);
+        YDB_LOG_VERIFY(DataLocksManager);
         return DataLocksManager;
     }
 

@@ -1,7 +1,5 @@
 UNITTEST_FOR(ydb/core/tx/replication/controller)
 
-FORK_SUBTESTS()
-
 SIZE(MEDIUM)
 
 TIMEOUT(600)
@@ -14,7 +12,9 @@ PEERDIR(
 )
 
 SRCS(
+    allocated_tx_ids_ut.cpp
     assign_tx_id_ut.cpp
+    global_write_txs_ut.cpp
     transactions_ut.cpp
 )
 

@@ -101,8 +101,8 @@ class CodecovSuitesTest(unittest.TestCase):
                 ["ydb/public/sdk/cppx", "other/ydb/public/sdk/cpp"],
             ),
             "cli": (
-                ["ydb/apps/ydb", "ydb/apps/ydb/commands", "ydb/public/lib/ydb_cli"],
-                ["ydb/apps/ydbx", "ydb/public/lib/ydb_clix"],
+                ["ydb/apps/ydb", "ydb/apps/ydb/commands", "ydb/apps/ydb/experimental_tools", "ydb/public/lib/ydb_cli"],
+                ["ydb/apps/ydbx", "ydb/public/lib/ydb_clix", "ydb/apps/ydb/experimental", "ydb/apps/ydb/experimental/ydb"],
             ),
             "cli_workload": (
                 ["ydb/library/workload", "ydb/library/workload/tpcc"],
@@ -313,6 +313,7 @@ end_of_record
         }
         common_unowned = [
             "/repo/ydb/core/base/appdata.cpp",
+            "/repo/ydb/apps/ydb/experimental/ydb/main.cpp",
             "/repo/library/cpp/threading/future.cpp",
             "/repo/contrib/libs/abseil/status.cpp",
         ]
@@ -693,6 +694,7 @@ class WorkflowContractTest(unittest.TestCase):
             name: [f"{prefix}**" for prefix in cfg["lcov_prefixes"]]
             for name, cfg in SUITES.items()
         }
+        expected["cli"].append("!ydb/apps/ydb/experimental/**")
         self.assertEqual(flags, expected)
 
         expected_project_thresholds = {
@@ -760,6 +762,7 @@ class WorkflowContractTest(unittest.TestCase):
         expected_paths = [
             "ydb/public/sdk/cpp/**",
             "ydb/apps/ydb/**",
+            "!ydb/apps/ydb/experimental/**",
             "ydb/public/lib/ydb_cli/**",
             "ydb/tests/functional/ydb_cli/**",
             "ydb/library/workload/**",
@@ -771,7 +774,8 @@ class WorkflowContractTest(unittest.TestCase):
             ".github/codecov.yml",
         ]
         triggers = config["true"]
-        self.assertEqual(triggers["pull_request_target"]["paths"], expected_paths)
+        pr_paths = [p for p in expected_paths if p != "!ydb/apps/ydb/experimental/**"]
+        self.assertEqual(triggers["pull_request_target"]["paths"], pr_paths)
         self.assertEqual(triggers["push"]["paths"], expected_paths)
         self.assertEqual(triggers["pull_request_target"]["branches"], ["main"])
         self.assertEqual(triggers["push"]["branches"], ["main"])
@@ -1049,8 +1053,10 @@ new AsyncFunction('github', 'context', 'core', input.script)(
         self.assertNotIn("parent_sha", action)
         self.assertNotIn("PARENT_SHA", action)
         self.assertNotIn("--parent-sha", action)
-        self.assertIn("--disable-search", action)
-        self.assertIn("--plugin noop", action)
+        uploader = (CODECOV_DIR / "upload_coverage.py").read_text(encoding="utf-8")
+        self.assertIn("upload_coverage.py", action)
+        self.assertIn('"--disable-search"', uploader)
+        self.assertIn('"--plugin", "noop"', uploader)
         self.assertIn('--name "${SUITE}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"', action)
         self.assertIn('--mute-file "${MUTED_TESTS_FILE}"', action)
         self.assertNotIn("--test-blacklist-path", action)
@@ -1077,7 +1083,7 @@ new AsyncFunction('github', 'context', 'core', input.script)(
         upload = next(step for step in steps if step.get("name") == "Upload to Codecov")
         receipt = next(step for step in steps if step.get("name") == "Save Codecov upload receipt")
         self.assertGreater(steps.index(receipt), steps.index(upload))
-        self.assertLess(upload["run"].index("codecovcli upload-coverage"),
+        self.assertLess(upload["run"].index("upload_coverage.py"),
                         upload["run"].index("path.write_text"))
         self.assertEqual(receipt["if"], "inputs.pr_number != ''")
         self.assertEqual(receipt["with"]["name"], "codecov-upload-${{ inputs.suite }}-${{ github.run_id }}")
@@ -1096,8 +1102,12 @@ new AsyncFunction('github', 'context', 'core', input.script)(
             for upload_result in (0, 7):
                 with self.subTest(suite=suite, upload_result=upload_result), tempfile.TemporaryDirectory() as tmp:
                     arguments = Path(tmp) / "arguments.txt"
-                    source = SUITES[suite]["lcov_prefixes"][0] + "example.cpp"
-                    (Path(tmp) / "coverage.lcov").write_text(f"TN:\nSF:{Path.cwd()}/{source}\nDA:1,1\nLF:1\nend_of_record\n")
+                    source = {
+                        "cli": "ydb/apps/ydb/main.cpp",
+                        "cpp_sdk": "ydb/public/sdk/cpp/src/client/driver/driver.cpp",
+                        "cli_workload": "ydb/library/workload/tpc_base/tpc_base.cpp",
+                    }[suite]
+                    (Path(tmp) / "coverage.lcov").write_text(f"TN:\nSF:{GITHUB_DIR.parent}/{source}\nDA:1,1\nLF:1\nend_of_record\n")
                     env = {**os.environ, "SUITE": suite, "FLAG": suite,
                            "CODECOV_TOKEN": "test-token", "COMMIT_SHA": "a" * 40,
                            "BRANCH": "test-branch", "PR_NUMBER": "123",
@@ -1105,9 +1115,22 @@ new AsyncFunction('github', 'context', 'core', input.script)(
                            "GITHUB_RUN_ID": "456", "GITHUB_RUN_ATTEMPT": "2",
                            "RUNNER_TEMP": tmp, "UPLOAD_ARGUMENTS": str(arguments),
                            "UPLOAD_RESULT": str(upload_result)}
-                    script = ('codecovcli() { printf "%s\\n" "$@" > "$UPLOAD_ARGUMENTS"; '
-                              'return "$UPLOAD_RESULT"; }\n' + upload["run"])
-                    result = subprocess.run(["bash", "-c", script], env=env,
+                    fake_cli = Path(tmp) / "fake-codecovcli"
+                    fake_cli.write_text(
+                        f"#!{sys.executable}\n"
+                        "import os, sys\nfrom pathlib import Path\n"
+                        "Path(os.environ['UPLOAD_ARGUMENTS']).write_text('\\n'.join(sys.argv[1:]))\n"
+                        "sys.exit(int(os.environ['UPLOAD_RESULT']))\n",
+                        encoding="utf-8",
+                    )
+                    fake_cli.chmod(0o755)
+                    # Replace only the network client; exercise the actual
+                    # staging helper, YAML shell and receipt writer together.
+                    script = upload["run"].replace(
+                        "python3 .github/scripts/codecov/upload_coverage.py",
+                        f"python3 .github/scripts/codecov/upload_coverage.py --cli {fake_cli}",
+                    )
+                    result = subprocess.run(["bash", "-c", script], env=env, cwd=GITHUB_DIR.parent,
                                             text=True, capture_output=True)
                     self.assertEqual(result.returncode, upload_result, result.stderr)
                     receipt_path = Path(tmp) / f"codecov-upload-{suite}.json"
@@ -1118,7 +1141,7 @@ new AsyncFunction('github', 'context', 'core', input.script)(
                         uploaded = arguments.read_text().splitlines()
                         self.assertEqual(uploaded[uploaded.index("--name") + 1], pin.name)
                         report_path = Path(tmp) / f"codecov-upload-{suite}.lcov"
-                        self.assertEqual(uploaded[uploaded.index("--file") + 1], str(report_path))
+                        self.assertEqual(Path(uploaded[uploaded.index("--file") + 1]).resolve(), report_path.resolve())
                         self.assertEqual(set(load_lcov(report_path, pin, suite)), {source})
 
     def test_landing_revalidates_pr_head_before_s3_upload(self) -> None:

@@ -25,7 +25,6 @@
 #include <ydb/core/util/light.h>
 #include <ydb/core/util/max_tracker.h>
 #include <ydb/core/util/queue_inplace.h>
-#include <ydb/core/util/stlog.h>
 #include <ydb/core/base/counters.h>
 #include <ydb/core/base/blobstorage_common.h>
 #include <ydb/library/wilson_ids/wilson.h>
@@ -1435,8 +1434,10 @@ namespace NKikimr {
 
             TExtQueueClass &extQueue = GetExtQueue(extQueueId);
             NBackpressure::TQueueClientId clientId(msgQoS);
-            std::unique_ptr<IEventHandle> event = extQueue.Enqueue(ctx, std::unique_ptr<IEventHandle>(
-                ev->Forward(SkeletonId).Release()), msgId, cost, *this, clientId);
+            // the same handle goes on to Skeleton
+            ev->Rewrite(ev->Type, SkeletonId);
+            std::unique_ptr<IEventHandle> event = extQueue.Enqueue(ctx, std::unique_ptr<IEventHandle>(ev.Release()),
+                msgId, cost, *this, clientId);
             if (event) {
                 std::shared_ptr<TVDiskSkeletonTrace> trace;
 #if VDISK_SKELETON_TRACE
@@ -1907,7 +1908,7 @@ namespace NKikimr {
             if (!GInfo->CheckScope(TKikimrScopeId(ev->OriginScopeId), ctx, true)) {
                 return DatabaseAccessDeniedHandle(ev, ctx);
             }
-            auto aid = Register(CreateVRestorePartActor(SelfVDiskId, SelfId(), SkeletonId, Config, Top, ev));
+            auto aid = Register(CreateVRestorePartActor(SelfVDiskId, SelfId(), SkeletonId, Config, GInfo, ev));
             ActiveActors.Insert(aid, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
         }
 
@@ -1923,9 +1924,6 @@ namespace NKikimr {
             extQueue.Completed(ctx, msgCtx, event);
             TIntQueueClass &intQueue = GetIntQueue(msgCtx.IntQueueId);
             intQueue.Completed(ctx, msgCtx, *this);
-            if (VCtx->CostTracker) {
-                VCtx->CostTracker->CountPDiskResponse();
-            }
             if (!ev->Get()->DoNotResend) {
                 TActivationContext::Send(event.release());
             }
@@ -2288,6 +2286,13 @@ namespace NKikimr {
             std::is_same_v<TEv, TEvBlobStorage::TEvVSyncFull>
         );
 
+        template <typename TEv>
+        static constexpr bool IsClientWrite = std::is_same_v<TEv, TEvBlobStorage::TEvVPut>
+            || std::is_same_v<TEv, TEvBlobStorage::TEvVMultiPut>
+            || std::is_same_v<TEv, TEvBlobStorage::TEvVBlock>
+            || std::is_same_v<TEv, TEvBlobStorage::TEvVCollectGarbage>
+            || IsPatchEvent<TEv>;
+
         template<typename TEventType>
         void CheckExecute(TAutoPtr<TEventHandle<TEventType>>& ev, const TActorContext& ctx) {
             if constexpr (IsPatchEvent<TEventType>) {
@@ -2331,6 +2336,8 @@ namespace NKikimr {
             }
             if (!GInfo->CheckScope(TKikimrScopeId(ev->OriginScopeId), ctx, true)) {
                 DatabaseAccessDeniedHandle(ev, ctx);
+            } else if (IsClientWrite<TEventType> && !GInfo->IsWriteTargetRealm(SelfVDiskId.FailRealm)) {
+                return Reply(ev, ctx, NKikimrProto::ERROR, "realm is not a write target", ctx.Now());
             } else if (Config->BaseInfo.ReadOnly && !IsReadOnlyCompatible<TEventType>) {
                 YDB_LOG_INFO_CTX_COMP(ctx, BS_SKELETON, "Blocking request incompatible with",
                     {"VDiskLogPrefix", VCtx->VDiskLogPrefix},
@@ -2401,7 +2408,7 @@ namespace NKikimr {
             HFunc(TEvGetVDiskSpaceReportRequest, Check)
             HFunc(TEvBlobStorage::TEvMonStreamQuery, HandleRequestWithoutQoS)
             HFunc(TEvBlobStorage::TEvVSync, HandleRequestWithoutQoS)
-            HFunc(TEvBlobStorage::TEvVSyncFull, HandleRequestWithoutQoS)
+            fFunc(TEvBlobStorage::EvVSyncFull, HandleForwardToSkeleton)
             HFunc(TEvBlobStorage::TEvVSyncGuid, HandleRequestWithoutQoS)
             HFunc(TEvBlobStorage::TEvVCheckReadiness, HandleCheckReadiness)
             HFunc(TEvBlobStorage::TEvVCompact, Check)

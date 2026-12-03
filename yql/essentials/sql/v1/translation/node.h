@@ -777,8 +777,14 @@ struct TGeneratedColumn {
     bool Stored = false;
 };
 
+struct TDefaultExpression {
+    TString ContextPrefix;
+    TString ExprText;
+    TNodePtr Expr;
+};
+
 struct TColumnOptions {
-    TNodePtr DefaultExpr;
+    TMaybe<TDefaultExpression> Default;
     TVector<TIdentifier> Families;
     TMaybe<TCompression> Compression;
     bool Nullable = true;
@@ -802,7 +808,7 @@ struct TColumnSchema {
     TString Name;
     TNodePtr Type;
     TVector<TIdentifier> Families;
-    TNodePtr DefaultExpr;
+    TMaybe<TDefaultExpression> Default;
     TMaybe<TCompression> Compression;
     const ETypeOfChange TypeOfChange = ETypeOfChange::Nothing;
     bool Nullable = false;
@@ -1101,6 +1107,10 @@ protected:
 
     // `YqlSelect` aggregation needs a lambda without a `row` parameter
     virtual TNodePtr GetExtractorBody(bool many, TContext& ctx) const = 0;
+
+    virtual TVector<TNodePtr> GetExtractorBodies(bool many, TContext& ctx) const {
+        return {GetExtractorBody(many, ctx)};
+    }
 
     TString Name_;
     TString Func_;

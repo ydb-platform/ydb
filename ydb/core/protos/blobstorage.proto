@@ -786,14 +786,19 @@ enum ESyncFullStage {
     PhantomFlags = 4;
 }
 
-// Legacy protocol relies on linear order of blobs, barriers and blocks,
-// because it uses new snapshot on every TEvVSyncFull event and so it requires
-// these keys to know, where to continue from.
-// New protocol takes snapshot only once and then sends portions of unordered
-// data until it reaches the end.
+// Legacy takes a fresh Hull snapshot and the scan position from each request.
+// UnorderedData scans Hull from one snapshot and also sends phantom flags.
+// If an older requester resumes after idle expiry, its Hull scan starts over.
 enum EFullSyncProtocol {
     Legacy = 1;
     UnorderedData = 2;
+}
+
+enum EFullSyncSessionAction {
+    FullSyncPage = 0;
+    FullSyncOpen = 1;
+    FullSyncAccept = 2;
+    FullSyncClose = 3;
 }
 
 message TEvVSyncFull {
@@ -816,6 +821,10 @@ message TEvVSyncFull {
 
     // If specified use new FullSync protocol, otherwise use the legacy protocol
     optional EFullSyncProtocol Protocol = 20;
+
+    // SessionAttempt is scoped to the requesting sync job actor.
+    optional uint64 SessionAttempt = 21;
+    optional EFullSyncSessionAction SessionAction = 22;
 }
 
 message TEvVSyncFullResult {
@@ -826,6 +835,7 @@ message TEvVSyncFullResult {
     optional bytes Data = 5;
     optional NKikimrBlobStorage.TVDiskID VDiskID = 6;
     optional uint64 Cookie = 7;
+    optional uint32 StatusFlags = 8;
 
     /////////////////////////////////////////////////////////////////////////////////
     // Fields [11, 12, 13, 14] are used in legacy FullSync protocol.
@@ -838,6 +848,9 @@ message TEvVSyncFullResult {
 
     // If specified use new FullSync protocol, otherwise use the legacy protocol
     optional EFullSyncProtocol Protocol = 20;
+
+    // An offer echoes the opening attempt. The first page follows its acceptance.
+    optional uint64 SessionOffer = 21;
 }
 
 message THandoffDelLogoBlob {
@@ -1114,6 +1127,8 @@ message TEvControllerUpdateSyncerState {
         optional uint32 TargetGroupId = 4;
         optional bool Finished = 5; // if set, then the current stage described in group is finished
         optional string ErrorReason = 6;
+        optional bool Reconcile = 7; // the syncer reconciles the part of HOT_STANDBY pile, and its stage stays as it is
+        optional uint64 AssignmentId = 8; // the one of TSyncerInfo the syncer was started with
 
         // progress report
         optional uint64 BytesDone = 10;
@@ -1127,9 +1142,26 @@ message TEvControllerUpdateSyncerState {
         optional uint64 BytesToCopy = 16;
         optional uint64 BytesCopied = 17;
         optional bool ScanFinished = 18;
+        // Metadata entries consumed by the merge scan, including blocks and barriers.
+        optional uint64 ScannedItems = 19;
     }
 
     repeated TSyncer Syncers = 1;
+
+    // the parts of HOT_STANDBY piles that have missed something since the last report
+    message TStandbyDirty {
+        optional uint32 TargetGroupId = 1;
+        optional bool Data = 2; // a blob write may have been lost, not just garbage collection
+    }
+    repeated TStandbyDirty StandbyDirty = 2;
+
+    // the bridge proxies of the node hold no writes to the part of the pile promoted from HOT_STANDBY, issued before its
+    // fence, and have reported every one they have lost (in StandbyDirty of this message or of a previous one)
+    message TStandbySealed {
+        optional uint32 TargetGroupId = 1;
+        optional uint64 SealId = 2;
+    }
+    repeated TStandbySealed StandbySealed = 3;
 }
 
 message TEvControllerRegisterNode {
@@ -1194,6 +1226,10 @@ message TEvControllerNodeServiceSetUpdate {
         optional uint32 BridgeProxyGroupGeneration = 2;
         optional uint32 SourceGroupId = 3;
         optional uint32 TargetGroupId = 4;
+        optional bool Reconcile = 5; // reconcile the part of HOT_STANDBY pile without changing its stage
+        optional bool Thorough = 6; // when reconciling, check the data of every blob, not only of the missing ones
+        // the attempt BSC makes; the syncer that has finished is not started again for the same one
+        optional uint64 AssignmentId = 7;
     }
 
     optional NKikimrProto.EReplyStatus Status = 1;
@@ -1217,6 +1253,18 @@ message TEvControllerNodeServiceSetUpdate {
     // another node comes by another interconnect session, so it may arrive after those of the new instance, and then its
     // syncers and share are ignored
     optional uint32 ControllerGeneration = 15;
+
+    // report when the bridge proxies of the node have resolved their background writes to the part of the pile promoted
+    // from HOT_STANDBY, as they do once they have the group generation given
+    message TStandbySeal {
+        optional uint32 BridgeProxyGroupId = 1;
+        optional uint32 BridgeProxyGroupGeneration = 2;
+        optional uint32 TargetGroupId = 3;
+        optional uint64 SealId = 4;
+        // the background writes to the part whose client writes are over are taken for lost, instead of being waited for
+        optional bool Flush = 5;
+    }
+    repeated TStandbySeal StandbySeals = 16;
 }
 
 message TEvControllerConfigRequest {
@@ -1462,6 +1510,7 @@ message TEvVRestorePart {
     optional TVDiskID VDiskID = 1;
     optional NKikimrProto.TLogoBlobID BlobID = 2;
     optional uint64 Deadline = 3; // microseconds since the epoch
+    optional bool IssueKeepFlag = 4;
 }
 
 message TEvVRestorePartResult {
@@ -1755,6 +1804,7 @@ message TEvControllerDDiskInfoListTabletsResult {
 message TEvControllerDDiskInfoGetTablet {
     optional uint64 TabletId = 1;
     optional uint64 KnownRevision = 2;
+    optional bool IncludeHealth = 3; // enrich in CMS; BSC only supplies layout
 }
 
 message TEvControllerDDiskInfoGetTabletResult {
@@ -1770,6 +1820,9 @@ message TEvControllerDDiskInfoGetTabletResult {
     optional uint64 TabletId = 3;
     optional uint64 Revision = 4;
     repeated TDirectBlockGroup Groups = 5;
+    // Allocated slots referenced by either role, keyed by node, PDisk, and slot.
+    // Included with health so a consumer can display the layout from one snapshot.
+    repeated NKikimrWhiteboard.TDDiskStateInfo Slots = 6;
 }
 
 message TEvControllerDDiskInfoTabletRevisionChanged {
@@ -1809,4 +1862,16 @@ message TEvInterpilePutResult {
     }
 
     repeated TItem Items = 1;
+}
+
+message TEvRunMirror3dcRepair {
+    optional uint32 GroupId = 1;
+    optional uint32 Generation = 2;
+    optional bool Cancel = 3;
+}
+
+message TEvRunMirror3dcRepairResult {
+    optional uint32 GroupId = 1;
+    optional uint32 Generation = 2;
+    optional NKikimrProto.EReplyStatus Status = 3;
 }

@@ -143,8 +143,11 @@ namespace NKikimr {
             auto now = TAppData::TimeProvider->Now();
             Current.LastSyncStatus = status;
             Current.LastTry = now;
-            if (NSyncer::TPeerSyncState::Good(status))
+            if (NSyncer::TPeerSyncState::Good(status)) {
                 Current.LastGood = now;
+            } else if (IsFullRecoveryTask() && status != TSyncStatusVal::FullRecover) {
+                Current.SyncState = OldSyncState;
+            }
 
             // log
             Ctx->SyncerCtx->VCtx->Logger(NActors::NLog::PRI_DEBUG, BS_SYNCER,
@@ -181,9 +184,6 @@ namespace NKikimr {
                     FullRecoverInfo->VSyncFullMsgsReceived, FullRecoverInfo->Stage,
                     FullRecoverInfo->LogoBlobFrom.LogoBlobID(), ReadUnaligned<ui64>(&FullRecoverInfo->BlockTabletFrom.TabletId),
                     FullRecoverInfo->BarrierFrom, FullRecoverInfo->Protocol);
-                Ctx->SyncerCtx->MonGroup.SyncerVSyncFullBytesSent() += msg->GetCachedByteSize();
-                ++Ctx->SyncerCtx->MonGroup.SyncerVSyncFullMessagesSent();
-
                 bool full = EnterFullRecovery;
                 EnterFullRecovery = false;
                 return TSjOutcome::Event(ServiceId, std::move(msg), full);
@@ -206,20 +206,18 @@ namespace NKikimr {
                 return ReplyAndDie(TSyncStatusVal::ProtocolError);
             }
 
-            const TSyncState oldSyncState = GetCurrent().SyncState;
-            SetSyncState(newSyncState);
             EndOfStream = record.GetFinished();
 
             if (!data.empty()) {
                 Phase = EWaitLocal;
+                PendingSyncState = newSyncState;
                 const TVDiskID vdisk(VDiskIDFromVDiskID(record.GetVDiskID()));
-                auto syncState = GetCurrent().SyncState;
-                auto msg = std::make_unique<TEvLocalSyncData>(vdisk, syncState, data);
+                auto msg = std::make_unique<TEvLocalSyncData>(vdisk, newSyncState, data);
 
                 if (Ctx->SyncerCtx->Config->EnableLocalSyncLogDataCutting) {
                     std::unique_ptr<IActor> actor(CreateLocalSyncDataCutter(Ctx->SyncerCtx->Config,
                             Ctx->SyncerCtx->VCtx, Ctx->SyncerCtx->SkeletonId, parentId, std::move(msg),
-                            oldSyncState));
+                            GetCurrent().SyncState));
                     return TSjOutcome::Actor(std::move(actor), true);
                 } else {
 
@@ -240,23 +238,15 @@ namespace NKikimr {
                                   "data.empty() && !EndOfStream"));
                     return ReplyAndDie(TSyncStatusVal::ProtocolError);
                 } else {
+                    SetSyncState(newSyncState);
                     return ReplyAndDie(TSyncStatusVal::SyncDone);
                 }
             }
 
         }
 
-        TSjOutcome TSyncerJobTask::HandleRestart(const TSyncState &newSyncState) {
-            SetSyncState(newSyncState);
-            EndOfStream = false;
-            Phase = EStart;
-            Y_VERIFY_S(Type == EJustSync, Ctx->SyncerCtx->VCtx->VDiskLogPrefix);
-
-            Sublog.Log() << "HandleRestart: newSyncState# " << newSyncState << "\n";
-            return NextRequest();
-        }
-
-        void TSyncerJobTask::HandleStatusFlags(const NKikimrBlobStorage::TEvVSyncResult &record) {
+        template <typename TRecord>
+        void TSyncerJobTask::HandleStatusFlags(const TRecord &record) {
             Y_VERIFY_DEBUG_S(record.GetStatus() == NKikimrProto::OK ||
                 record.GetStatus() == NKikimrProto::ALREADY ||
                 record.GetStatus() == NKikimrProto::NODATA ||
@@ -306,6 +296,7 @@ namespace NKikimr {
                     HandleStatusFlags(record);
                     SetSyncState(newSyncState);
                     return ReplyAndDie(TSyncStatusVal::DisksSynced);
+                case NKikimrProto::RESTART:
                 case NKikimrProto::NODATA:
                     HandleStatusFlags(record);
                     PrepareToFullRecovery(newSyncState);
@@ -314,9 +305,6 @@ namespace NKikimr {
                     return ReplyAndDie(TSyncStatusVal::NotReady);
                 case NKikimrProto::BLOCKED:
                     return ReplyAndDie(TSyncStatusVal::Locked);
-                case NKikimrProto::RESTART:
-                    HandleStatusFlags(record);
-                    return HandleRestart(newSyncState);
                 default: {
                     Ctx->SyncerCtx->VCtx->Logger(NActors::NLog::PRI_ERROR, BS_SYNCER,
                            VDISKP(Ctx->SyncerCtx->VCtx->VDiskLogPrefix,
@@ -436,12 +424,14 @@ namespace NKikimr {
             NKikimrProto::EReplyStatus status = record.GetStatus();
             switch (status) {
                 case NKikimrProto::OK:
+                    HandleStatusFlags(record);
                     return HandleOK(ev, syncState, parentId);
                 case NKikimrProto::RACE:
                     return ReplyAndDie(TSyncStatusVal::Race);
                 case NKikimrProto::ERROR:
                     return ReplyAndDie(TSyncStatusVal::Error);
                 case NKikimrProto::NODATA:
+                    HandleStatusFlags(record);
                     // Disk guid changed (again?) and we need to start from the beginning
                     PrepareToFullRecovery(syncState);
                     return ContinueInFullRecoveryMode();
@@ -473,6 +463,11 @@ namespace NKikimr {
             Y_VERIFY_S(ev->Get()->Status == NKikimrProto::OK,
                 Ctx->SyncerCtx->VCtx->VDiskLogPrefix << "msg# " << ev->Get()->ToString() <<
                 "Phase# " << EPhaseToStr(Phase) << " Log# " << Sublog.Get());
+
+            if (PendingSyncState) {
+                SetSyncState(*PendingSyncState);
+                PendingSyncState.Clear();
+            }
 
             if (EndOfStream) {
                 return ReplyAndDie(TSyncStatusVal::SyncDone);

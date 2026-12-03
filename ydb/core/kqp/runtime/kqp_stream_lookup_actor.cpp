@@ -45,9 +45,9 @@ TKqpStreamLockSettings BuildStreamLockSettings(
     const TString& database,
     ui64 querySpanId)
 {
-    AFL_ENSURE(isolationLevel == NKqpProto::EIsolationLevel::ISOLATION_LEVEL_READ_COMMITTED_RW);
-    AFL_ENSURE(lockMode);
-    AFL_ENSURE(*lockMode == NKikimrDataEvents::ELockMode::PESSIMISTIC_NONE);
+    YDB_LOG_ENSURE(isolationLevel == NKqpProto::EIsolationLevel::ISOLATION_LEVEL_READ_COMMITTED_RW);
+    YDB_LOG_ENSURE(lockMode);
+    YDB_LOG_ENSURE(*lockMode == NKikimrDataEvents::ELockMode::PESSIMISTIC_NONE);
 
     TKqpStreamLockSettings lockSettings(holderFactory);
     lockSettings.Table = settings.GetTable();
@@ -116,7 +116,7 @@ public:
         , Counters(counters)
         , CollectShardMetas(
             // The only consumer of the registered partitioning metadata is the
-            // split/merge handling (MoveShardTo), enabled only under the WriteSeqNum
+            // split/merge handling, enabled only under the WriteSeqNum
             // protocol (pessimistic ReadCommitted locks only): reuse the same
             // feature flag as the write actor's AttachWriteSeqNum.
             LockMode && *LockMode == NKikimrDataEvents::ELockMode::PESSIMISTIC_NONE
@@ -579,7 +579,7 @@ private:
         auto info = LockInfo.GetExtraData();
         for (const auto& [shardId, meta] : ShardMetas) {
             if (meta.IsKnown()) {
-                FillShardPartitioningInfo(*info.AddShardPartitioningInfo(), shardId, meta);
+                FillShardPartitioningInfo(*info.AddShardPartitioningInfo(), shardId, meta, StreamLookupWorker->GetTableId().SchemaVersion);
             }
         }
         google::protobuf::Any result;
@@ -942,7 +942,7 @@ private:
         i64 bytesBefore = allocState->GetAllocated();
         while ((LastFetchStatus = Input.Fetch(row)) == NUdf::EFetchStatus::Ok) {
             if (StreamLockWorker) {
-                AFL_ENSURE(LockMode && (*LockMode == NKikimrDataEvents::ELockMode::PESSIMISTIC_EXCLUSIVE
+                YDB_LOG_ENSURE(LockMode && (*LockMode == NKikimrDataEvents::ELockMode::PESSIMISTIC_EXCLUSIVE
                     || *LockMode == NKikimrDataEvents::ELockMode::PESSIMISTIC_NONE));
                 StreamLockWorker->AddInputRow(std::move(row));
             } else {
@@ -979,7 +979,7 @@ private:
         }
 
         if (StreamLockWorker) {
-            AFL_ENSURE(LockMode
+            YDB_LOG_ENSURE(LockMode
                 && *LockMode == NKikimrDataEvents::ELockMode::PESSIMISTIC_NONE
                 && IsolationLevel == NKqpProto::EIsolationLevel::ISOLATION_LEVEL_READ_COMMITTED_RW);
 
@@ -1026,8 +1026,8 @@ private:
         // Optimistic locks ride inside EvRead requests and their shards are registered
         // by the executer without metas, so repartitioning during an optimistic tx is
         // not verified (not currently supported).
-        // The only consumer of the registered metadata is the split/merge handling
-        // (MoveShardTo), enabled only under the WriteSeqNum protocol, so it is
+        // The only consumer of the registered metadata is the split/merge handling,
+        // enabled only under the WriteSeqNum protocol, so it is
         // collected only then.
         // During a re-resolve Partitioning is reset until the scheme cache replies: a
         // scheduled lock retry may fire here and compute a version-less (unknown) meta
@@ -1035,7 +1035,7 @@ private:
         // Keep the first (correct) one — same pattern as the buffer lock actor.
         if (CollectShardMetas && !ShardMetas.contains(shardId)) {
             ShardMetas.emplace(shardId, MakeShardMeta(
-                StreamLookupWorker->GetTableId(), Partitioning, shardId,
+                StreamLookupWorker->GetTableId().PathId, Partitioning, shardId,
                 StreamLookupWorker->GetKeyColumnTypes().size()));
         }
 
@@ -1162,7 +1162,7 @@ private:
         Counters->LockedRowsCount->Add(record.LockedKeysSize());
 
         for (const auto& lock : record.GetLocks()) {
-            AFL_ENSURE(lock.GetCounter() != NKikimr::TSysTables::TLocksTable::TLock::ErrorAlreadyBroken
+            YDB_LOG_ENSURE(lock.GetCounter() != NKikimr::TSysTables::TLocksTable::TLock::ErrorAlreadyBroken
                     && lock.GetCounter() != NKikimr::TSysTables::TLocksTable::TLock::ErrorBroken);
             LockInfo.Locks.push_back(lock);
         }
@@ -1188,7 +1188,7 @@ private:
                         hasUnmodifiedRows = true;
                     } else {
                         // skipped absent row
-                        AFL_ENSURE(!modified);
+                        YDB_LOG_ENSURE(!modified);
                         hasSkippedRows = true;
                     }
                 });

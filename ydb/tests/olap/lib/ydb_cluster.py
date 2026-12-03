@@ -11,6 +11,9 @@ from copy import deepcopy
 from time import sleep, time
 from typing import List, Optional, Callable, Dict, Any, Union
 from enum import Enum
+from pathlib import Path
+from threading import Lock
+from urllib.parse import urljoin, urlsplit
 
 LOGGER = logging.getLogger()
 
@@ -36,12 +39,12 @@ class YdbCluster:
                 self.count: int = desc.get('Count', 0)
 
         @staticmethod
-        def _load_kafka_port(host: str, mon_port: int) -> int:
+        def _load_kafka_port(host: str, mon_port: int, headers=None) -> int:
             if not host or mon_port <= 0:
                 return 0
             try:
-                url = f'http://{host}:{mon_port}/viewer/json/config'
-                response = requests.get(url, timeout=10)
+                url = YdbCluster._get_service_url(host, mon_port, probe=True) + '/viewer/json/config'
+                response = YdbCluster.monitoring_get(url, headers=headers, timeout=10)
                 response.raise_for_status()
                 config = response.json()
                 kafka_config = config.get('KafkaProxyConfig') or config.get('kafka_proxy_config') or {}
@@ -54,17 +57,22 @@ class YdbCluster:
                 LOGGER.debug(f'Failed to get kafka port from {host}:{mon_port}: {e}')
                 return 0
 
-        def __init__(self, desc: dict, load_kafka_port: bool = False):
+        def __init__(self, desc: dict, load_kafka_port: bool = False, *, headers=None):
             ss = desc.get('SystemState', {})
             self.host: str = ss.get('Host', '')
-            ports = {
-                e.get('Name', ''): int(e.get('Address', '0').split(':')[-1])
-                for e in ss.get('Endpoints', [])
-            }
+            ports = {}
+            self.grpc_ports = {'grpc': set(), 'grpcs': set()}
+            for endpoint in ss.get('Endpoints', []):
+                name = endpoint.get('Name', '')
+                port = int(endpoint.get('Address', '0').split(':')[-1])
+                ports[name] = port
+                if name in self.grpc_ports and port:
+                    self.grpc_ports[name].add(port)
             self.ic_port: int = ports.get('ic', 0)
             self.mon_port: int = ports.get('http-mon', 0)
             self.grpc_port: int = ports.get('grpc', 0)
-            self.kafka_port: int = self._load_kafka_port(self.host, self.mon_port) if load_kafka_port else 0
+            self.grpcs_port: int = ports.get('grpcs', 0)
+            self.kafka_port: int = self._load_kafka_port(self.host, self.mon_port, headers) if load_kafka_port else 0
             self.disconnected: bool = desc.get('Disconnected', False)
             self.version: str = ss.get('Version', '')
             self.start_time: float = 0.001 * int(ss.get('StartTime', time() * 1000))
@@ -92,6 +100,8 @@ class YdbCluster:
     _monitoring_urls: list[YdbCluster.MonitoringUrl] = None
     _dyn_nodes_count: Optional[int] = None
     _client_host: Optional[str] = None
+    _monitoring_scheme = None
+    _monitoring_scheme_lock = Lock()
 
     @classmethod
     def get_client_host(cls) -> str:
@@ -118,8 +128,9 @@ class YdbCluster:
         return subpath if subpath else cls._tables_path
 
     @classmethod
-    def get_full_tables_path(cls, subpath: str = '') -> str:
-        return f'/{cls.ydb_database}/{cls.get_tables_path(subpath)}'
+    def get_full_tables_path(cls, subpath: str = '', *, use_tables_prefix: bool = True) -> str:
+        path = cls.get_tables_path(subpath) if use_tables_prefix else subpath
+        return f"/{cls.ydb_database.strip('/')}/{path}"
 
     @classmethod
     def get_monitoring_urls(cls) -> list[YdbCluster.MonitoringUrl]:
@@ -138,19 +149,93 @@ class YdbCluster:
             ]
         return cls._monitoring_urls
 
+    @staticmethod
+    def _monitoring_authority(host, port):
+        if ':' in host and not host.startswith('['):
+            host = f'[{host}]'
+        return f'{host}:{port}'
+
     @classmethod
-    def _get_service_url(cls):
-        host = cls.ydb_endpoint.split('://', 2)
-        host = host[1 if len(host) > 1 else 0].split('/')[0].split(':')[0]
-        return f'http://{host}:{cls.ydb_mon_port}'
+    def _get_service_url(cls, host=None, port=None, *, probe=False, deadline=None):
+        endpoint = cls.ydb_endpoint
+        seed = urlsplit(endpoint if '://' in endpoint else f'//{endpoint}').hostname
+        seed_authority = cls._monitoring_authority(seed, cls.ydb_mon_port)
+        if probe:
+            with cls._monitoring_scheme_lock:
+                if cls._monitoring_scheme is None or cls._monitoring_scheme[0] != seed_authority:
+                    cls._monitoring_scheme = (seed_authority, cls._probe_monitoring_scheme(seed_authority, deadline=deadline))
+
+        cached = cls._monitoring_scheme
+        scheme = cached[1] if cached and cached[0] == seed_authority else 'http'
+        authority = cls._monitoring_authority(host or seed, cls.ydb_mon_port if port is None else port)
+        return f'{scheme}://{authority}'
+
+    @classmethod
+    def _probe_monitoring_scheme(cls, authority, *, deadline=None):
+        def probe(scheme):
+            timeout = 5 if deadline is None else min(5, deadline - time())
+            if timeout <= 0:
+                raise TimeoutError('Monitoring scheme probe timed out')
+            cls.monitoring_get(f'{scheme}://{authority}/', headers={}, follow_redirects=False, timeout=timeout, stream=True).close()
+
+        try:
+            probe('https')
+            return 'https'
+        except requests.exceptions.SSLError as error:
+            # Only a protocol mismatch can trigger the unauthenticated HTTP probe.
+            if not any(reason in str(error) for reason in ('WRONG_VERSION_NUMBER', 'UNEXPECTED_EOF_WHILE_READING')):
+                raise
+            probe('http')
+            return 'http'
+
+    @classmethod
+    def monitoring_get(cls, url, *, headers=None, follow_redirects=True, **options):
+        origin = urlsplit(url)
+        if origin.scheme == 'https':
+            headers = cls.monitoring_headers() if headers is None else headers
+        else:
+            headers = {key: value for key, value in (headers or {}).items() if key.lower() != 'authorization'}
+        # An explicit auth handler also prevents requests from reading credentials from .netrc.
+        for _ in range(5):
+            response = requests.get(url, headers=headers, auth=lambda request: request, verify=True, allow_redirects=False, **options)
+            if not follow_redirects or not response.is_redirect:
+                return response
+            target = urljoin(url, response.headers['Location'])
+            response.close()
+            destination = urlsplit(target)
+            if (destination.scheme, destination.netloc) != (origin.scheme, origin.netloc):
+                raise ValueError('Monitoring redirect changed the scheme or authority')
+            url = target
+        raise requests.exceptions.TooManyRedirects('Too many monitoring redirects')
+
+    @classmethod
+    def monitoring_headers(cls, token_file=None) -> dict[str, str]:
+        token_file = token_file or get_external_param('ydb-token-file', None)
+        if token_file:
+            return {'Authorization': 'Bearer ' + Path(token_file).read_text().strip()}
+        oauth = os.getenv('OLAP_YDB_OAUTH')
+        if oauth:
+            return {'Authorization': 'OAuth ' + oauth}
+        token = os.getenv('YDB_TOKEN')
+        if token:
+            return {'Authorization': 'Bearer ' + token}
+        if cls.ydb_iam_file:
+            token = Path(cls.ydb_iam_file).read_text().strip()
+            # Some legacy callers use this setting for an access token.
+            # Service-account JSON contains a private key, never an HTTP token.
+            if token and not token.startswith('{'):
+                return {'Authorization': 'Bearer ' + token}
+        return {}
 
     @classmethod
     def get_cluster_nodes(cls, path: Optional[str] = None, db_only: bool = False,
                           role: Optional[YdbCluster.Node.Role] = None,
-                          load_kafka_port: bool = False,
+                          load_kafka_port: bool = False, *, headers=None,
                           ) -> list[YdbCluster.Node]:
         if cls.ydb_mon_port == 0:
             return []
+
+        headers = cls.monitoring_headers() if headers is None else headers
 
         # Получаем таймаут из переменной окружения, как в wait_ydb_alive
         timeout = int(os.getenv('WAIT_CLUSTER_ALIVE_TIMEOUT', 2 * 60))  # По умолчанию 20 минут
@@ -161,19 +246,19 @@ class YdbCluster:
 
         while time() < deadline:
             try:
-                url = f'{cls._get_service_url()}/viewer/json/nodes?'
+                service_url = cls._get_service_url(probe=True, deadline=deadline)
+                url = f'{service_url}/viewer/json/nodes?'
                 if db_only or path is not None:
                     url += f'database=/{cls.ydb_database}'
                 if path is not None:
                     url += f'&path={path}&tablets=true'
 
-                headers = {}
                 # Добавляем таймаут для каждого запроса
                 request_timeout = min(30, deadline - time())
                 if request_timeout <= 0:
                     break
 
-                response = requests.get(url, headers=headers, timeout=request_timeout)
+                response = cls.monitoring_get(url, headers=headers, timeout=request_timeout)
                 response.raise_for_status()
                 data = response.json()
 
@@ -181,7 +266,7 @@ class YdbCluster:
                     raise Exception(f'Incorrect response type: {data}')
 
                 # Create nodes from the response
-                nodes = [YdbCluster.Node(n, load_kafka_port=load_kafka_port) for n in data.get('Nodes', [])]
+                nodes = [YdbCluster.Node(n, load_kafka_port=load_kafka_port, headers=headers) for n in data.get('Nodes', [])]
 
                 # Filter nodes by role if specified
                 if role is not None:
@@ -204,20 +289,24 @@ class YdbCluster:
         return []
 
     @classmethod
-    def get_metrics(cls, metrics: dict[str, dict[str, str]], db_only: bool = False, role: Optional[YdbCluster.Node.Role] = None, counters: str = 'tablets') -> dict[str, dict[str, float]]:
+    def get_metrics(
+        cls, metrics: dict[str, dict[str, str]], db_only: bool = False,
+        role: Optional[YdbCluster.Node.Role] = None, counters: str = 'tablets', *, headers=None,
+    ) -> dict[str, dict[str, float]]:
         def sensor_has_labels(sensor, labels: dict[str, str]) -> bool:
             for k, v in labels.items():
                 if sensor.get('labels', {}).get(k, '') != v:
                     return False
             return True
-        nodes = cls.get_cluster_nodes(db_only=db_only, role=role)
+        headers = cls.monitoring_headers() if headers is None else headers
+        nodes = cls.get_cluster_nodes(db_only=db_only, role=role, headers=headers)
         result = {}
         for node in nodes:
-            url = f'http://{node.host}:{node.mon_port}/counters/'
+            url = cls._get_service_url(node.host, node.mon_port, probe=True) + '/counters/'
             if counters:
                 url += f'counters={counters}/'
             url += 'json'
-            response = requests.get(url)
+            response = cls.monitoring_get(url, headers=headers, timeout=30)
             response.raise_for_status()
             sensor_values = {}
             for name, labels in metrics.items():
@@ -278,12 +367,13 @@ class YdbCluster:
         cls._dyn_nodes_count = dyn_nodes_count
         cls._ydb_driver = None
         cls._client_host = None
+        cls._monitoring_scheme = None
 
     @classmethod
     def get_ydb_driver(cls):
         if cls._ydb_driver is None:
             cls._ydb_driver = cls._create_ydb_driver(
-                cls.ydb_endpoint, cls.ydb_database, oauth=os.getenv('OLAP_YDB_OAUTH', None), iam_file=cls.ydb_iam_file
+                cls.ydb_endpoint, "/" + cls.ydb_database.lstrip("/"), oauth=os.getenv('OLAP_YDB_OAUTH', None), iam_file=cls.ydb_iam_file
             )
         return cls._ydb_driver
 

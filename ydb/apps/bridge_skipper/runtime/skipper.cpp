@@ -8,6 +8,7 @@
 #include <ydb/library/actors/struct_log/create_message.h>
 
 #include <library/cpp/json/json_writer.h>
+#include <library/cpp/openssl/crypto/sha.h>
 
 #include <util/generic/yexception.h>
 #include <util/generic/guid.h>
@@ -49,10 +50,28 @@ NJson::TJsonValue PlanJson(const TPlan& plan) {
 
 namespace {
 
+constexpr auto ControllerTickInterval = TDuration::MilliSeconds(250);
+constexpr auto ManualCmsCheckBudget = TDuration::Seconds(2);
+constexpr auto DatabaseDirectoryPollInterval = TDuration::Seconds(20);
+constexpr auto MaxStorageRetryDelay = TDuration::Minutes(5);
+
 using TSlot = std::pair<TString, EYdbMethod>;
 
 struct TEndpointData {
     TEndpointSnapshot Snapshot;
+    bool Discovered = false;
+    // One extra client can search for Config/Discovery without consuming a
+    // health slot. Its node may also have a separate Bridge/Monitoring port.
+    bool InventoryOnly = false;
+    bool Retiring = false;
+    // A fresh Bridge reply alone cannot keep an unverified address forever.
+    std::optional<TMonotonic> VerificationDeadline;
+    // Mismatching replies cannot renew the last successfully verified identity.
+    std::optional<TMonotonic> VerifiedSelfCheckAt;
+    std::optional<ui32> ExpectedNodeId;
+    std::optional<ui32> NodeId;
+    TMonotonic NextBootstrapPoll;
+
     // Request sequence of Snapshot.View; it orders replies sent at one instant.
     ui64 ViewSequence = 0;
     // The last usable connectivity report, binding or not. A successful but unusable
@@ -66,6 +85,12 @@ struct TEndpointData {
     std::set<EYdbMethod> Due;
     std::map<EYdbMethod, TString> Errors;
 };
+
+bool ShouldPollPile(const TClusterView& view, const TString& name) {
+    const auto pile = view.Piles.find(name);
+    return pile != view.Piles.end() && pile->second != EPileState::Inactive
+        && pile->second != EPileState::Disconnected && pile->second != EPileState::HotStandby;
+}
 
 void SetEndpointError(TEndpointData& endpoint, EYdbMethod method, TString error) {
     if (error.empty()) {
@@ -126,6 +151,16 @@ TString Compact(const NJson::TJsonValue& value) {
     return NJson::WriteJson(value, false, true);
 }
 
+// Coverage text carries raw RPC statuses, which can differ between the preview
+// and the recheck endpoint. A review binds the kind of missing evidence and
+// every per-database warning.
+NOpenSsl::NSha256::TDigest ImpactDigest(const NJson::TJsonValue& impact) {
+    NOpenSsl::NSha256::TCalcer digest;
+    digest.Update(Compact(impact["coverage_kind"]));
+    digest.Update(Compact(impact["warnings"]));
+    return digest.Final();
+}
+
 class TSkipperActor final : public NActors::TActorBootstrapped<TSkipperActor> {
 public:
     static constexpr char ActorName[] = "BridgeSkipper";
@@ -174,7 +209,7 @@ private:
         Evaluate(now);
         Publish(now);
         if (!IsStopping() && Options.ScheduleTicks) {
-            Schedule(TDuration::MilliSeconds(250), new TEvSkipper::TEvTick());
+            Schedule(ControllerTickInterval, new TEvSkipper::TEvTick());
         }
     }
 
@@ -190,7 +225,9 @@ private:
             return false;
         }
         Outstanding.erase(slot);
-        ++Counters.RpcTotal[{rpc.Method, MetricStatus(rpc)}];
+        // Periodic reads and execution-time rechecks invoke the same wire method.
+        const auto method = WireMethod(rpc.Method);
+        ++Counters.RpcTotal[{method, MetricStatus(rpc)}];
         YDB_LOG_DEBUG_CTX_COMP(*NActors::TlsActivationContext, SkipperLogComponent, "RPC result",
             {"event", "rpc_result"}, {"category", "sdk"}, {"method", ToString(rpc.Method)},
             {"endpoint", rpc.Request.Endpoint}, {"sequence", rpc.Request.Sequence},
@@ -201,7 +238,7 @@ private:
     // Starts a read; false when the endpoint's slot for this method is busy.
     bool Start(TEndpointData& endpoint, EYdbMethod method) {
         TRpcRequest request{endpoint.Snapshot.Uri, endpoint.Snapshot.Pile, ++NextSequence};
-        if (IsStopping() || !Begin(request, method)) {
+        if (IsStopping() || endpoint.Retiring || !Begin(request, method)) {
             return false;
         }
         auto* system = NActors::TActivationContext::ActorSystem();
@@ -261,7 +298,478 @@ private:
             Health.Connectivity, excluded, Health.Participation);
     }
 
+    bool HasCalls(const TString& uri) const {
+        const auto it = Outstanding.lower_bound({uri, EYdbMethod::PlainState});
+        return it != Outstanding.end() && it->first.first == uri;
+    }
+
+    void ReapEndpoints() {
+        for (auto it = Endpoints.begin(); it != Endpoints.end();) {
+            auto& endpoint = it->second;
+            if (!endpoint.Retiring || HasCalls(it->first)) {
+                ++it;
+                continue;
+            }
+            const auto uri = it->first;
+            const auto pile = endpoint.Snapshot.Pile;
+            Options.Clients->RemoveEndpoint(uri);
+            auto& configured = Options.Config.Endpoints.at(pile);
+            std::erase_if(configured, [&](const TEndpoint& item) { return item.Uri == uri; });
+            if (configured.empty()) {
+                Options.Config.Endpoints.erase(pile);
+                HealthRotation.erase(pile);
+                ConnectivityRotation.erase(pile);
+            }
+            HealthState.EndpointModes.erase(uri);
+            WarnedAbsent.erase(uri);
+            it = Endpoints.erase(it);
+        }
+    }
+
+    bool IsVerifiedCurrentEndpoint(const TString& uri, const TEndpointData& endpoint) const {
+        return !endpoint.Retiring && !endpoint.Snapshot.Ignored
+            && endpoint.Snapshot.Identity == EEndpointIdentity::Verified
+            && Selection.CurrentEndpoints.contains(uri);
+    }
+
+    TDuration HealthSamplingPeriod(const TString& pile, size_t extra = 0) const {
+        const auto count = Options.Config.Endpoints.at(pile).size() + extra;
+        const auto limit = Options.Config.HealthEndpointsPerPile;
+        return Options.Config.Timing.RoundInterval * ((count + limit - 1) / limit);
+    }
+
+    void ScheduleInventory(TMonotonic now) {
+        if (now < NextInventory || InventoryInFlight || !Selection.View) {
+            return;
+        }
+        std::vector<TString> eligible;
+        std::optional<TString> probe;
+        for (const auto& [uri, endpoint] : Endpoints) {
+            if (IsVerifiedCurrentEndpoint(uri, endpoint)) {
+                eligible.push_back(uri);
+                if (endpoint.InventoryOnly) {
+                    probe = uri;
+                }
+            }
+        }
+        if (eligible.empty()) {
+            return;
+        }
+        // The independent probe must get a turn even when many usable health
+        // ports do not serve either Config or Discovery.
+        const TString uri = probe ? *probe : eligible[InventoryRotation++ % eligible.size()];
+        TRpcRequest request{uri, Endpoints.at(uri).Snapshot.Pile, ++NextSequence};
+        if (!Begin(request, EYdbMethod::Inventory)) {
+            return;
+        }
+        NextInventory = now + TDuration::Seconds(5);
+        InventoryInFlight = true;
+        auto* system = NActors::TActivationContext::ActorSystem();
+        const auto recipient = SelfId();
+        Options.Clients->Discover(std::move(request), [system, recipient](TInventoryResult result) {
+            system->Send(new NActors::IEventHandle(recipient, {}, new TEvSkipper::TEvInventoryReply(std::move(result))));
+        });
+    }
+
+    void AddDiscoveredEndpoint(const TDiscoveredEndpoint& item, bool inventoryOnly, TMonotonic now) {
+        Options.Clients->AddEndpoint(item.Endpoint, item.Pile);
+        auto& endpoint = Endpoints[item.Endpoint.Uri];
+        endpoint.Snapshot.Uri = item.Endpoint.Uri;
+        endpoint.Snapshot.Pile = item.Pile;
+        endpoint.Discovered = true;
+        endpoint.InventoryOnly = inventoryOnly;
+        endpoint.ExpectedNodeId = item.NodeId;
+        Options.Config.Endpoints[item.Pile].push_back(item.Endpoint);
+        const auto& timing = Options.Config.Timing;
+        // Reserve scheduling room for the independent inventory probe too;
+        // adding it later must not shorten this client's first attempt.
+        endpoint.VerificationDeadline = now + std::max(
+            timing.ReadTimeout + timing.StatePollInterval,
+            timing.SelfCheckClientTimeout + HealthSamplingPeriod(item.Pile, inventoryOnly ? 0 : 1));
+        NextStatePoll = TMonotonic::Zero();
+        NextHealthRound = TMonotonic::Zero();
+        YDB_LOG_INFO_CTX_COMP(*NActors::TlsActivationContext, SkipperLogComponent, "Endpoint discovered",
+            {"event", "endpoint_discovered"}, {"pile", item.Pile}, {"endpoint", item.Endpoint.Uri});
+    }
+
+    void RefreshEndpoints(TMonotonic now) {
+        if (now < NextEndpointRefresh || !PreviousView) {
+            return;
+        }
+        // Last accepted membership only scopes bootstrap probes. Requiring a
+        // fresh view here would prevent cached locators from restoring one.
+        // Evidence and mutation authorization still use Selection and its TTL.
+        const auto& view = *PreviousView;
+        NextEndpointRefresh = now + TDuration::Seconds(5);
+        // Keep clients through their complete sampling/renewal period. This
+        // owns addresses only: observation and routing TTLs remain unchanged.
+        for (auto& [uri, endpoint] : Endpoints) {
+            (void)uri;
+            if (!endpoint.Discovered) {
+                continue;
+            }
+            const auto& snapshot = endpoint.Snapshot;
+            const auto& timing = Options.Config.Timing;
+            const auto healthBudget = std::max(timing.EvidenceTtl, HealthSamplingPeriod(snapshot.Pile))
+                + timing.SelfCheckClientTimeout;
+            const bool responsive = snapshot.View
+                && now - snapshot.View->SentAt < timing.EvidenceTtl + timing.ReadTimeout + timing.StatePollInterval
+                && endpoint.VerifiedSelfCheckAt && now - *endpoint.VerifiedSelfCheckAt < healthBudget;
+            if (responsive) {
+                endpoint.VerificationDeadline.reset();
+            } else if (!endpoint.VerificationDeadline || now >= *endpoint.VerificationDeadline) {
+                endpoint.Retiring = true;
+            }
+        }
+        // A URI can be reused by a new node or pile. Discovery supplies the
+        // proposed identity; drain old calls, then verify it through SelfCheck.
+        for (const auto& item : InventoryCandidates) {
+            const auto it = Endpoints.find(item.Endpoint.Uri);
+            if (it == Endpoints.end() || !ShouldPollPile(view, item.Pile)) {
+                continue;
+            }
+            auto& endpoint = it->second;
+            const bool reusedSeed = endpoint.Snapshot.Ignored && endpoint.Snapshot.Pile != item.Pile;
+            const bool replacedLearned = endpoint.Discovered && endpoint.Snapshot.Identity == EEndpointIdentity::Mismatch
+                && (endpoint.Snapshot.Pile != item.Pile || endpoint.ExpectedNodeId != item.NodeId);
+            if (reusedSeed || replacedLearned) {
+                endpoint.Retiring = true;
+            }
+        }
+        ReapEndpoints();
+        if (InventorySource) {
+            const auto it = Endpoints.find(*InventorySource);
+            if (it == Endpoints.end() || !IsVerifiedCurrentEndpoint(it->first, it->second)) {
+                InventorySource.reset();
+            }
+        }
+        bool hasProbe = false;
+        std::map<TString, size_t> learned;
+        std::set<ui32> nodes;
+        for (auto& [uri, endpoint] : Endpoints) {
+            if (endpoint.InventoryOnly) {
+                hasProbe = true; // a retiring invocation still owns the extra slot
+                if (InventorySource && *InventorySource != uri) {
+                    endpoint.Retiring = true;
+                }
+                continue;
+            }
+            learned[endpoint.Snapshot.Pile] += endpoint.Discovered;
+            if (endpoint.Discovered && !endpoint.Retiring && !endpoint.Snapshot.Ignored) {
+                // Reserve the advertised node across refreshes, including the
+                // first pending verification. A failed locator retires above.
+                nodes.insert(*endpoint.ExpectedNodeId);
+            } else if (endpoint.NodeId && IsVerifiedCurrentEndpoint(uri, endpoint)) {
+                nodes.insert(*endpoint.NodeId);
+            }
+        }
+        std::map<TString, std::vector<const TDiscoveredEndpoint*>> candidates;
+        for (const auto& item : InventoryCandidates) {
+            if (ShouldPollPile(view, item.Pile)) {
+                candidates[item.Pile].push_back(&item);
+            }
+        }
+        std::erase_if(DiscoveryRotation, [&](const auto& entry) { return !view.Piles.contains(entry.first); });
+        for (const auto& [pile, choices] : candidates) {
+            auto& rotation = DiscoveryRotation[pile];
+            const size_t start = rotation % choices.size();
+            for (size_t i = 0; i < choices.size() && learned[pile] < Options.Config.HealthEndpointsPerPile
+                && Endpoints.size() < 16384; ++i)
+            {
+                const auto& item = *choices[(start + i) % choices.size()];
+                if (nodes.contains(item.NodeId) || Endpoints.contains(item.Endpoint.Uri)) {
+                    continue;
+                }
+                AddDiscoveredEndpoint(item, false, now);
+                ++learned[pile];
+                nodes.insert(item.NodeId);
+                rotation = (start + i + 1) % choices.size();
+            }
+        }
+        // Advertisements are bootstrap candidates, not evidence. Keep the last
+        // complete bounded list so a failed inventory API cannot prevent trying
+        // a different advertised port after every configured seed is removed.
+        if (!InventorySource && !hasProbe && !InventoryCandidates.empty() && Endpoints.size() < 16384) {
+            const size_t start = InventoryDiscoveryRotation % InventoryCandidates.size();
+            for (size_t i = 0; i < InventoryCandidates.size(); ++i) {
+                const auto& item = InventoryCandidates[(start + i) % InventoryCandidates.size()];
+                if (!ShouldPollPile(view, item.Pile) || Endpoints.contains(item.Endpoint.Uri)) {
+                    continue;
+                }
+                AddDiscoveredEndpoint(item, true, now);
+                InventoryDiscoveryRotation = (start + i + 1) % InventoryCandidates.size();
+                break;
+            }
+        }
+    }
+
+    void HandleInventory(TEvSkipper::TEvInventoryReply::TPtr& ev) {
+        const auto& result = ev->Get()->Result;
+        if (!Settle(result.Rpc)) {
+            return;
+        }
+        InventoryInFlight = false;
+        auto& source = Endpoints.at(result.Rpc.Request.Endpoint);
+        SetEndpointError(source, EYdbMethod::Inventory, !result.Rpc.Success
+            ? result.Rpc.Status + ": " + result.Rpc.Issues : result.Error);
+        if (!result.Rpc.Success || !result.Error.empty()) {
+            NextEndpointRefresh = TMonotonic::Zero();
+            if (InventorySource == result.Rpc.Request.Endpoint) {
+                InventorySource.reset();
+            }
+            if (source.InventoryOnly) {
+                source.Retiring = true;
+            }
+            return;
+        }
+        if (IsStopping() || !Selection.View || !IsVerifiedCurrentEndpoint(result.Rpc.Request.Endpoint, source)
+            || NActors::TActivationContext::Monotonic() >= Selection.ValidUntil)
+        {
+            return;
+        }
+        InventorySource = result.Rpc.Request.Endpoint;
+        InventoryCandidates = result.Endpoints;
+        NextEndpointRefresh = TMonotonic::Zero();
+        RefreshEndpoints(NActors::TActivationContext::Monotonic());
+    }
+
+    void ReadDatabases(TRpcRequest request, EYdbMethod method, TString path) {
+        auto* system = NActors::TActivationContext::ActorSystem();
+        const auto recipient = SelfId();
+        Options.Clients->ReadDatabases(std::move(request), method, std::move(path), [system, recipient](TDatabaseResult result) {
+            system->Send(new NActors::IEventHandle(recipient, {}, new TEvSkipper::TEvDatabaseReply(std::move(result))));
+        });
+    }
+
+    bool ScheduleDatabaseRead(EYdbMethod method, TMonotonic now, TDuration interval, TString path = {},
+        const TString& afterEndpoint = {})
+    {
+        if (IsStopping() || now < NextDatabasePoll[method] || DatabaseCalls.contains(method) || !Selection.View
+            || now >= Selection.ValidUntil) {
+            return false;
+        }
+        auto& cursor = DatabaseSource[method];
+        auto it = Endpoints.upper_bound(afterEndpoint.empty() ? cursor : afterEndpoint);
+        // Prefer a listener that has served CMS. Healthy owner sweeps still rotate normally.
+        const bool preferCms = WireMethod(method) == EYdbMethod::DatabaseList || method == EYdbMethod::DatabaseOwnerRecheck
+            || (method == EYdbMethod::DatabaseOwner && !afterEndpoint.empty());
+        if (preferCms && !CmsEndpoint.empty() && afterEndpoint != CmsEndpoint) {
+            const auto preferred = Endpoints.find(CmsEndpoint);
+            if (preferred != Endpoints.end() && IsVerifiedCurrentEndpoint(preferred->first, preferred->second)) {
+                it = preferred;
+            }
+        }
+        for (size_t i = 0; i < Endpoints.size(); ++i, ++it) {
+            if (it == Endpoints.end()) {
+                it = Endpoints.begin();
+            }
+            if (!IsVerifiedCurrentEndpoint(it->first, it->second)) {
+                continue;
+            }
+            TRpcRequest request{it->first, it->second.Snapshot.Pile, ++NextSequence};
+            if (!Begin(request, method)) {
+                return false;
+            }
+            DatabaseCalls.insert(method);
+            cursor = it->first;
+            NextDatabasePoll[method] = now + interval;
+            ReadDatabases(std::move(request), method, std::move(path));
+            return true;
+        }
+        return false;
+    }
+
+    TDuration DatabaseStoragePollInterval() const {
+        return std::min(TDuration::Seconds(5), Options.Config.Timing.EvidenceTtl / 2);
+    }
+
+    void ScheduleDatabases(TMonotonic now) {
+        // The execution-time read owns the next storage observation until it settles.
+        if (DatabaseRecheck) {
+            return;
+        }
+        ScheduleDatabaseRead(EYdbMethod::DatabaseStorage, now, std::max(DatabaseStoragePollInterval(), StorageRetryDelay));
+        ScheduleDatabaseRead(EYdbMethod::DatabaseList, now, DatabaseDirectoryPollInterval);
+        if (OwnerCatalog.empty() || DatabaseCalls.contains(EYdbMethod::DatabaseOwner)) {
+            return;
+        }
+        auto it = OwnerCatalog.upper_bound(LastDatabasePath);
+        if (it == OwnerCatalog.end()) {
+            it = OwnerCatalog.begin();
+        }
+        if (!it->second.CheckedAt || now >= it->second.CheckedAt + TDuration::Seconds(30)) {
+            if (!ScheduleDatabaseRead(EYdbMethod::DatabaseOwner, now, ControllerTickInterval, it->first, it->second.FailedEndpoint)) {
+                return;
+            }
+        }
+        LastDatabasePath = it->first;
+    }
+
+    TDuration DatabaseOwnerTtl() const {
+        // Allow one complete sweep, even at the SDK read deadline, plus the
+        // interval until the next publication. Small directories retain the one-minute TTL.
+        const auto perOwner = Options.Config.Timing.ReadTimeout + DatabaseRpcDeadlineSlack + ControllerTickInterval * 2;
+        return std::max(DatabaseDirectoryTtl, perOwner * OwnerCatalog.size() + DatabaseDirectoryPollInterval);
+    }
+
+    enum class ECmsVerification { Complete, DirectoryUnavailable, OwnersIncomplete };
+
+    TDatabaseImpact AssessDatabases(const TPlan& plan, EOperationKind kind, TMonotonic now, bool manual) const {
+        auto impact = Databases.Assess(OwnerCatalog, *Selection.View, plan, kind, now, Options.Config.Timing.EvidenceTtl);
+        if (manual && kind != EOperationKind::Rejoin && LastCmsVerification != ECmsVerification::Complete) {
+            if (!impact.CoverageKind.empty()) {
+                impact.CoverageKind += ",";
+                impact.CoverageIssue += "; ";
+            }
+            if (LastCmsVerification == ECmsVerification::DirectoryUnavailable) {
+                impact.CoverageKind += "CMS_DIRECTORY_UNVERIFIED";
+                impact.CoverageIssue += "The execution-time CMS check could not verify the current database directory";
+            } else {
+                impact.CoverageKind += "CMS_OWNERS_UNVERIFIED";
+                impact.CoverageIssue += "The execution-time CMS check could not verify all storage owners in the directory";
+            }
+        }
+        return impact;
+    }
+
+    void PublishDatabaseDirectory() {
+        Databases.Catalog = std::make_shared<const TDatabaseDirectory>(OwnerCatalog);
+        ++Databases.Revision;
+    }
+
+    void ContinueCmsRecheck(TMonotonic now) {
+        auto& pending = *DatabaseRecheck;
+        if (!pending.Paths.empty()) {
+            const TString path(pending.Paths.back());
+            if (now < pending.CmsDeadline && ScheduleDatabaseRead(EYdbMethod::DatabaseOwnerRecheck, now, {},
+                path, OwnerCatalog.at(path).FailedEndpoint)) {
+                pending.Paths.pop_back();
+                return;
+            }
+            pending.Verification = ECmsVerification::OwnersIncomplete;
+        }
+        LastCmsVerification = pending.Verification;
+        if (pending.OwnersChanged) {
+            PublishDatabaseDirectory();
+        }
+        auto completed = std::exchange(DatabaseRecheck, std::nullopt);
+        ProcessCommand(completed->Command, completed->Sender, completed->Cookie, true);
+    }
+
+    void HandleDatabase(TEvSkipper::TEvDatabaseReply::TPtr& ev) {
+        auto& result = ev->Get()->Result;
+        const auto& rpc = result.Rpc;
+        if (!Settle(rpc)) {
+            return;
+        }
+        DatabaseCalls.erase(rpc.Method);
+        const auto now = NActors::TActivationContext::Monotonic();
+        const bool current = Selection.View && now < Selection.ValidUntil
+            && IsVerifiedCurrentEndpoint(rpc.Request.Endpoint, Endpoints.at(rpc.Request.Endpoint));
+        const TString error = !current ? TString("Database report source is no longer current")
+            : rpc.Success ? TString() : ToString(rpc.Method) + " " + rpc.Status;
+        if (WireMethod(rpc.Method) == EYdbMethod::DatabaseStorage) {
+            if (rpc.Request.Sequence > LastStorageSequence) {
+                LastStorageSequence = rpc.Request.Sequence;
+                const bool freshStorage = error.empty() && result.Storage;
+                if (freshStorage) {
+                    Databases.Storage = std::move(result.Storage);
+                    ++Databases.Revision;
+                } else if (error != Databases.StorageError) {
+                    ++Databases.Revision;
+                }
+                Databases.StorageError = error;
+                // An unchanged unfiltered request cannot satisfy a server-side size or scan limit.
+                // Manual execution still makes its own immediate read.
+                if (current && rpc.SdkStatus == NYdb::EStatus::PRECONDITION_FAILED) {
+                    StorageRetryDelay = std::min(MaxStorageRetryDelay, std::max(TDuration::Seconds(10), StorageRetryDelay * 2));
+                    NextDatabasePoll[EYdbMethod::DatabaseStorage] = now + StorageRetryDelay;
+                } else if (freshStorage && StorageRetryDelay) {
+                    StorageRetryDelay = {};
+                    NextDatabasePoll[EYdbMethod::DatabaseStorage] = now + DatabaseStoragePollInterval();
+                }
+            }
+            if (rpc.Method == EYdbMethod::DatabaseRecheck && DatabaseRecheck) {
+                DatabaseRecheck->CmsDeadline = now + ManualCmsCheckBudget;
+                ManualCmsSequence = NextSequence + 1;
+                if (!ScheduleDatabaseRead(EYdbMethod::DatabaseListRecheck, now, {})) {
+                    DatabaseRecheck->Verification = ECmsVerification::DirectoryUnavailable;
+                    ContinueCmsRecheck(now);
+                }
+            }
+            return;
+        }
+        if (rpc.Request.Sequence < ManualCmsSequence) {
+            return; // A periodic read started before the execution-time CMS check.
+        }
+        if (WireMethod(rpc.Method) == EYdbMethod::DatabaseList) {
+            if (error.empty()) {
+                CmsEndpoint = rpc.Request.Endpoint;
+            } else if (CmsEndpoint == rpc.Request.Endpoint) {
+                CmsEndpoint.clear();
+            }
+            if (!error.empty() && rpc.Method == EYdbMethod::DatabaseListRecheck
+                && !DatabaseRecheck->RetriedList && now < DatabaseRecheck->CmsDeadline && Selection.CurrentEndpoints.size() > 1) {
+                DatabaseRecheck->RetriedList = true;
+                if (ScheduleDatabaseRead(rpc.Method, now, {}, {}, rpc.Request.Endpoint)) {
+                    return;
+                }
+            }
+            if (Databases.CatalogError != error) {
+                ++Databases.Revision;
+                Databases.CatalogError = error;
+            }
+            if (error.empty()) {
+                TDatabaseCatalog catalog;
+                for (const auto& name : result.Paths) {
+                    const TString path(name);
+                    const auto previous = OwnerCatalog.find(path);
+                    catalog.emplace(path, previous == OwnerCatalog.end() ? TDatabaseOwner{} : previous->second);
+                }
+                OwnerCatalog.swap(catalog);
+                Databases.CatalogSentAt = rpc.SentAt;
+                PublishDatabaseDirectory();
+                if (rpc.Method == EYdbMethod::DatabaseListRecheck) {
+                    DatabaseRecheck->Paths = std::move(result.Paths);
+                }
+            } else if (rpc.Method == EYdbMethod::DatabaseListRecheck && Databases.Catalog) {
+                // A failed read cannot reconfirm a previously successful directory.
+                DatabaseRecheck->Verification = ECmsVerification::DirectoryUnavailable;
+            }
+        } else if (auto owner = OwnerCatalog.find(result.Database); owner != OwnerCatalog.end()) {
+            owner->second.CheckedAt = rpc.SentAt;
+            // A failed refresh is not evidence of another owner. Like other
+            // evidence, the previous observation lasts until its ValidUntil.
+            if (current && rpc.Success) {
+                owner->second.FailedEndpoint.clear();
+                if (!result.Owner.empty()) {
+                    owner->second.ValidUntil = rpc.SentAt + DatabaseOwnerTtl();
+                    owner->second.Path = result.Owner;
+                }
+            } else if (current) {
+                // Start this path's next lookup after its failed endpoint, independently of other paths.
+                owner->second.FailedEndpoint = rpc.Request.Endpoint;
+            }
+            // Publish a batch on completing a sweep. A list refresh above also
+            // publishes progress during long sweeps.
+            if (rpc.Method == EYdbMethod::DatabaseOwnerRecheck) {
+                DatabaseRecheck->OwnersChanged = true;
+                if (!error.empty() || result.Owner.empty()) {
+                    DatabaseRecheck->Verification = ECmsVerification::OwnersIncomplete;
+                }
+            } else if (std::next(owner) == OwnerCatalog.end()) {
+                PublishDatabaseDirectory();
+            }
+        }
+        if (rpc.Method == EYdbMethod::DatabaseListRecheck || rpc.Method == EYdbMethod::DatabaseOwnerRecheck) {
+            ContinueCmsRecheck(now);
+        }
+    }
+
     void ScheduleCalls(TMonotonic now) {
+        ScheduleDatabases(now);
+        RefreshEndpoints(now);
+        ScheduleInventory(now);
         if (now >= NextStatePoll) {
             NextStatePoll = now + Options.Config.Timing.StatePollInterval;
             // Keep preferring alternatives across this poll; once none was
@@ -274,8 +782,14 @@ private:
             }
             for (auto& [uri, endpoint] : Endpoints) {
                 (void)uri;
+                if (endpoint.Snapshot.Ignored) {
+                    if (endpoint.Discovered || now < endpoint.NextBootstrapPoll) {
+                        continue;
+                    }
+                    endpoint.NextBootstrapPoll = now + TDuration::Seconds(5);
+                }
                 Start(endpoint, EYdbMethod::PlainState);
-                if (endpoint.RepollConnectivity) {
+                if (!endpoint.Snapshot.Ignored && endpoint.RepollConnectivity) {
                     Start(endpoint, EYdbMethod::ConnectivityState);
                 }
             }
@@ -292,7 +806,7 @@ private:
                     Start(endpoint, EYdbMethod::SelfCheck);
                 }
             }
-            if (PreviousView && !PreviousView->Piles.contains(pile)) {
+            if (PreviousView && !ShouldPollPile(*PreviousView, pile)) {
                 continue;
             }
             // A busy slot for one method must not consume another endpoint's
@@ -308,6 +822,9 @@ private:
             return;
         }
         auto& endpoint = Endpoints.at(result.Rpc.Request.Endpoint);
+        if (endpoint.Retiring) {
+            return;
+        }
         if (endpoint.Due.erase(result.Rpc.Method) && !IsStopping()) {
             Start(endpoint, result.Rpc.Method);
         }
@@ -347,6 +864,9 @@ private:
             return;
         }
         auto& endpoint = Endpoints.at(result.Rpc.Request.Endpoint);
+        if (endpoint.Retiring) {
+            return;
+        }
         if (endpoint.Due.erase(EYdbMethod::SelfCheck) && !IsStopping()) {
             Start(endpoint, EYdbMethod::SelfCheck);
         }
@@ -364,7 +884,14 @@ private:
             if (!pile) {
                 error = "ENDPOINT_PILE_UNVERIFIED";
             } else if (*pile == snapshot.Pile) {
-                snapshot.Identity = EEndpointIdentity::Verified;
+                if (endpoint.ExpectedNodeId && result.ResponderNodeId != endpoint.ExpectedNodeId) {
+                    snapshot.Identity = EEndpointIdentity::Mismatch;
+                    error = "ENDPOINT_NODE_MISMATCH";
+                } else {
+                    snapshot.Identity = EEndpointIdentity::Verified;
+                    endpoint.NodeId = result.ResponderNodeId;
+                    endpoint.VerifiedSelfCheckAt = result.Reply->SentAt;
+                }
             } else {
                 snapshot.Identity = EEndpointIdentity::Mismatch;
                 error = "ENDPOINT_PILE_MISMATCH";
@@ -476,6 +1003,7 @@ private:
             Persist(Desired);
         }
         const auto& timing = Options.Config.Timing;
+        ReapEndpoints();
         std::vector<TClusterView> views;
         for (const auto& [uri, endpoint] : Endpoints) {
             (void)uri;
@@ -483,7 +1011,8 @@ private:
             // Exclude known pile mismatches and views missing the configured
             // pile. This attributes piles, not remote cluster identity;
             // independently trusted endpoint inventory is required.
-            if (snapshot.Identity != EEndpointIdentity::Mismatch && snapshot.View
+            if (!endpoint.Retiring && snapshot.Identity != EEndpointIdentity::Mismatch && snapshot.View
+                && (!endpoint.Discovered || snapshot.Identity == EEndpointIdentity::Verified)
                 && snapshot.View->Piles.contains(snapshot.Pile))
             {
                 views.push_back(*snapshot.View);
@@ -520,7 +1049,17 @@ private:
             for (auto& [uri, endpoint] : Endpoints) {
                 auto& snapshot = endpoint.Snapshot;
                 replies.Endpoints.push_back({uri, snapshot.Pile, snapshot.Identity, Selection.CurrentEndpoints.contains(uri)});
-                snapshot.Ignored = !view.Piles.contains(snapshot.Pile);
+                const bool ignored = !ShouldPollPile(view, snapshot.Pile);
+                if (ignored && !snapshot.Ignored && (endpoint.InventoryOnly || InventorySource == uri)) {
+                    NextEndpointRefresh = TMonotonic::Zero();
+                }
+                snapshot.Ignored = ignored;
+                if (snapshot.Ignored && endpoint.Discovered) {
+                    endpoint.Retiring = true;
+                }
+                if (endpoint.Retiring) {
+                    continue;
+                }
                 if (snapshot.Ignored && WarnedAbsent.insert(uri).second) {
                     YDB_LOG_WARN_CTX_COMP(*NActors::TlsActivationContext, SkipperLogComponent, "Configured endpoint ignored",
                         {"event", "configured_endpoint_ignored"}, {"endpoint", uri}, {"pile", snapshot.Pile});
@@ -609,12 +1148,15 @@ private:
         }
     }
 
-    bool Dispatch(TPlan plan, EOperationKind kind, EDispatchOrigin origin) {
+    bool Dispatch(TPlan plan, EOperationKind kind, EDispatchOrigin origin, TMonotonic validUntil = TMonotonic::Max(),
+        NJson::TJsonValue impact = {})
+    {
         if (IsStopping() || Dirty || Outstanding.contains({plan.Endpoint, EYdbMethod::Update})) {
             return false;
         }
         const bool replacing = Desired.PendingMutation && Desired.PendingMutation->Update != plan.Update;
         const bool overlap = HasInFlightAttempt();
+        const bool firstManual = origin == EDispatchOrigin::Manual && !Desired.PendingMutation && !overlap && !MayApplyElsewhere;
         auto next = Desired;
         next.PendingMutation = TPendingMutation{plan.ExpectedGeneration, plan.Update, kind, origin};
         // Dirty was rejected above; an identical record is already durable.
@@ -642,8 +1184,19 @@ private:
         if (IsStopping()) {
             return false; // keep the durable prepared record; shutdown cannot hand it off
         }
-        const TUpdateAuthorization authorization{std::min(Selection.ValidUntil, Health.ValidUntil)};
+        const auto pileDeadline = std::min(Selection.ValidUntil, Health.ValidUntil);
+        const TUpdateAuthorization authorization{std::min(pileDeadline, validUntil)};
         const auto expired = [&] {
+            const auto now = NActors::TActivationContext::Monotonic();
+            if (firstManual && now >= validUntil && now < pileDeadline) {
+                // Both expiry paths run before the first handoff. Only the database evidence expired.
+                auto previous = Desired;
+                previous.PendingMutation.reset();
+                if (!Persist(std::move(previous))) {
+                    Decision = Blocked(EBlockerReason::StateWriteFailed);
+                    return;
+                }
+            }
             Decision = {};
             Decision.Kind = EDecisionKind::Unknown;
             Decision.Reason = "EVIDENCE_EXPIRED";
@@ -692,13 +1245,26 @@ private:
         LastMutation->Origin = origin;
         LastMutation->AmbiguousResends = AmbiguousResends;
         auto operation = PlanJson(plan);
+        if (!impact.IsMap()) {
+            impact = AssessDatabases(plan, kind, sentAt, false).ToJson();
+        }
+        const auto affected = impact["warnings"].GetArray().size();
+        const auto& coverage = impact["coverage_issue"].GetString();
+        if (impact["requires_acknowledgement"].GetBoolean()) {
+            YDB_LOG_WARN_CTX_COMP(*NActors::TlsActivationContext, SkipperLogComponent, "Database availability at risk",
+                {"event", "database_availability_risk"}, {"invocation_id", sequence}, {"origin", ToString(origin)},
+                {"affected_databases", affected}, {"coverage_issue", coverage});
+        }
         operation["kind"] = ToString(kind);
         operation["origin"] = ToString(origin);
         operation["sent_at"] = LastMutation->SentUtc.ToString();
         operation["status"] = "IN_FLIGHT";
         operation["may_still_complete"] = true;
         const auto id = BootId + ":operation:" + ::ToString(sequence);
-        Options.Diagnostics->Operation(id, operation, true);
+        operation["affected_databases"] = static_cast<ui64>(affected);
+        operation["database_coverage_issue"] = coverage;
+        operation["operation_id"] = id;
+        Options.Diagnostics->Operation(id, operation, true, &impact);
         Options.Diagnostics->History("operation_sent", std::move(operation), LastMutation->SentUtc);
         YDB_LOG_INFO_CTX_COMP(*NActors::TlsActivationContext, SkipperLogComponent, "Mutation sent",
             {"event", "mutation_sent"}, {"invocation_id", sequence},
@@ -719,16 +1285,19 @@ private:
         if (LastMutation && LastMutation->Id == sequence) {
             LastMutation->SentAt = result.Rpc.SentAt;
             LastMutation->Status = result.Rpc.Status;
+            LastMutation->Issues = result.Rpc.Issues;
             LastMutation->Outcome = outcome;
         }
-        YDB_LOG_INFO_CTX_COMP(*NActors::TlsActivationContext, SkipperLogComponent, "Mutation completed",
+        const auto priority = outcome == EMutationOutcome::Success ? NActors::NLog::PRI_INFO : NActors::NLog::PRI_ERROR;
+        YDB_LOG_CTX_COMP(*NActors::TlsActivationContext, priority, SkipperLogComponent, "Mutation completed",
             {"event", "mutation_outcome"}, {"invocation_id", sequence},
             {"expected_generation", plan.ExpectedGeneration}, {"endpoint", plan.Endpoint},
             {"status", result.Rpc.Status}, {"outcome", ToString(outcome)}, {"issues", result.Rpc.Issues});
         const auto id = BootId + ":operation:" + ::ToString(sequence);
-        auto operation = Options.Diagnostics->ReadOperation(id).value_or(PlanJson(plan));
+        auto operation = Options.Diagnostics->ReadOperation(id, false).value_or(PlanJson(plan));
         operation["status"] = result.Rpc.Status;
         operation["outcome"] = ToString(outcome);
+        operation["issues"] = result.Rpc.Issues;
         operation["finished_at"] = NActors::TActivationContext::Now().ToString();
         operation["may_still_complete"] = outcome == EMutationOutcome::Ambiguous;
         Options.Diagnostics->Operation(id, operation, false);
@@ -927,7 +1496,10 @@ private:
                 : decision.Blocker == EBlockerReason::PendingMutation ? TString("PENDING_MUTATION") : code, decision.Reason);
         }
         const TString id = BootId + ":plan:" + ::ToString(++NextPlan);
-        Reviews.emplace(id, TReview{command, *decision.Plan, ModeRevision, now + TDuration::Seconds(120)});
+        auto impactJson = AssessDatabases(*decision.Plan, command.Action, now, true).ToJson();
+        // Keep only the reviewed assessment's digest for the lifetime of the plan.
+        Reviews.emplace(id, TReview{command, *decision.Plan, ModeRevision, now + TDuration::Seconds(120),
+            ImpactDigest(impactJson)});
         ReviewOrder.push_back(id);
         while (ReviewOrder.size() > 256) {
             Reviews.erase(ReviewOrder.front());
@@ -935,6 +1507,7 @@ private:
         }
         TCommandResult result;
         result.Body["plan"] = PlanJson(*decision.Plan);
+        result.Body["database_impact"] = std::move(impactJson);
         result.Body["plan_id"] = id;
         result.Body["action"] = ToString(command.Action);
         result.Body["target_pile"] = command.Target ? NJson::TJsonValue(*command.Target) : NJson::TJsonValue();
@@ -948,16 +1521,7 @@ private:
             after[pile] = state;
         }
         result.Body["after"] = UpdateJson(after);
-        std::optional<TString> effectivePrimary;
-        if (command.Action == EOperationKind::Switchover) {
-            effectivePrimary = command.Target;
-        } else {
-            for (const auto& [pile, state] : after) {
-                if (state == EPileState::Primary) {
-                    effectivePrimary = pile;
-                }
-            }
-        }
+        const auto effectivePrimary = EffectivePrimaryAfter(*Selection.View, *decision.Plan);
         NJson::TJsonValue alternates(NJson::JSON_ARRAY);
         for (const auto& [pile, state] : after) {
             if (IsSynchronized(state) && (!effectivePrimary || pile != *effectivePrimary)) {
@@ -982,13 +1546,15 @@ private:
         return result;
     }
 
-    TCommandResult ExecuteReview(const TControllerCommand& command, TMonotonic now) {
-        const auto found = Reviews.find(command.PlanId);
-        if (found == Reviews.end()) {
-            return Error(409, command.PlanId.StartsWith(BootId + ":plan:") ? "PLAN_CONSUMED" : "PLAN_UNKNOWN");
-        }
-        const auto review = found->second;
-        Reviews.erase(found); // refusal also consumes the review
+    struct TReview {
+        TControllerCommand Command;
+        TPlan Plan;
+        ui64 ModeRevision = 0;
+        TMonotonic ExpiresAt;
+        NOpenSsl::NSha256::TDigest ImpactDigest;
+    };
+
+    std::optional<TCommandResult> ReviewError(const TReview& review, TMonotonic now) const {
         const auto decision = Available(review.Command.Action, review.Command.Target.value_or(TString()));
         if (Desired.Mode != EMode::Manual) {
             return Error(409, "MODE_NOT_MANUAL");
@@ -1008,7 +1574,19 @@ private:
         {
             return Error(409, "PLAN_CHANGED", decision.Reason);
         }
-        if (!Dispatch(review.Plan, review.Command.Action, EDispatchOrigin::Manual)) {
+        return {};
+    }
+
+    TCommandResult DispatchReviewed(const TControllerCommand& command, const TReview& review, TMonotonic now) {
+        const auto assessment = AssessDatabases(review.Plan, review.Command.Action, now, true);
+        auto impact = assessment.ToJson();
+        if (ImpactDigest(impact) != review.ImpactDigest) {
+            return Error(409, "DATABASE_IMPACT_CHANGED", "Refresh the plan to review the current database impact");
+        }
+        if (assessment.RequiresAcknowledgement() && !command.AcknowledgeDatabaseRisk) {
+            return Error(409, "DATABASE_RISK_ACKNOWLEDGEMENT_REQUIRED");
+        }
+        if (!Dispatch(review.Plan, review.Command.Action, EDispatchOrigin::Manual, assessment.ValidUntil, std::move(impact))) {
             if (IsStopping()) {
                 return Error(503, "CONTROLLER_UNAVAILABLE");
             }
@@ -1024,12 +1602,17 @@ private:
     }
 
     void HandleCommand(TEvSkipper::TEvCommand::TPtr& ev) {
-        const auto& command = ev->Get()->Command;
+        ProcessCommand(ev->Get()->Command, ev->Sender, ev->Cookie, false);
+    }
+
+    void ProcessCommand(const TControllerCommand& command, NActors::TActorId sender, ui64 cookie, bool rechecked) {
         TCommandResult result;
         const auto receipt = Receipts.find(command.RequestId);
         const bool recorded = command.Kind != ECommandKind::CreatePlan;
         if (IsStopping()) {
             result = Error(503, "CONTROLLER_UNAVAILABLE");
+        } else if (DatabaseRecheck && recorded && DatabaseRecheck->Command.RequestId == command.RequestId) {
+            result = Error(409, DatabaseRecheck->Command == command ? "DATABASE_RECHECK_IN_PROGRESS" : "REQUEST_ID_CONFLICT");
         } else if (recorded && receipt != Receipts.end()) {
             result = receipt->second.first == command ? receipt->second.second : Error(409, "REQUEST_ID_CONFLICT");
         } else {
@@ -1042,7 +1625,34 @@ private:
             } else if (command.Kind == ECommandKind::CreatePlan) {
                 result = CreateReview(command, now);
             } else {
-                result = ExecuteReview(command, now);
+                const auto review = Reviews.find(command.PlanId);
+                if (review == Reviews.end()) {
+                    result = Error(409, command.PlanId.StartsWith(BootId + ":plan:") ? "PLAN_CONSUMED" : "PLAN_UNKNOWN");
+                } else if (const auto error = ReviewError(review->second, now)) {
+                    result = *error;
+                } else if (!rechecked && review->second.Command.Action != EOperationKind::Rejoin) {
+                    if (DatabaseRecheck) {
+                        Send(sender, new TEvSkipper::TEvCommandResult(Error(409, "DATABASE_RECHECK_IN_PROGRESS")), 0, cookie);
+                        return;
+                    }
+                    const auto& uri = review->second.Plan.Endpoint;
+                    const auto endpoint = Endpoints.find(uri);
+                    if (endpoint != Endpoints.end() && IsVerifiedCurrentEndpoint(uri, endpoint->second)) {
+                        TRpcRequest request{uri, endpoint->second.Snapshot.Pile, ++NextSequence};
+                        if (Begin(request, EYdbMethod::DatabaseRecheck)) {
+                            DatabaseRecheck = TDeferredCommand{command, sender, cookie};
+                            ReadDatabases(std::move(request), EYdbMethod::DatabaseRecheck, {});
+                            return;
+                        }
+                    }
+                    // A previously reviewed route cannot authorize an unchecked send.
+                    result = Error(409, "PLAN_CHANGED");
+                } else {
+                    result = DispatchReviewed(command, review->second, now);
+                }
+                if (review != Reviews.end()) {
+                    Reviews.erase(review);
+                }
             }
             if (recorded) {
                 Receipts.emplace(command.RequestId, std::make_pair(command, result));
@@ -1054,7 +1664,7 @@ private:
             }
             Publish(now);
         }
-        Send(ev->Sender, new TEvSkipper::TEvCommandResult(std::move(result)), 0, ev->Cookie);
+        Send(sender, new TEvSkipper::TEvCommandResult(std::move(result)), 0, cookie);
     }
 
     void HandleReady(TEvSkipper::TEvReady::TPtr& ev) {
@@ -1065,6 +1675,7 @@ private:
         auto actions = BuildActionMap();
         RefreshRevision(actions);
         auto snapshot = std::make_shared<TSkipperSnapshot>();
+        snapshot->Databases = Databases;
         snapshot->ClusterId = Options.Config.ClusterId;
         snapshot->Mode = Desired.Mode;
         snapshot->ControllerBootId = BootId;
@@ -1092,7 +1703,9 @@ private:
         snapshot->GenerationHighWater = Desired.GenerationHighWater;
         for (const auto& [uri, endpoint] : Endpoints) {
             (void)uri;
-            snapshot->Endpoints.push_back(endpoint.Snapshot);
+            if (!endpoint.Retiring && !endpoint.Snapshot.Ignored) {
+                snapshot->Endpoints.push_back(endpoint.Snapshot);
+            }
         }
         for (const auto& [pile, verdict] : Health.Piles) {
             auto& item = snapshot->Piles[pile];
@@ -1111,6 +1724,9 @@ private:
             if (pile.Verdict.Verdict != EPileVerdict::Unknown) {
                 LastKnownPiles[name] = pile;
             }
+        }
+        if (Selection.View) {
+            std::erase_if(LastKnownPiles, [&](const auto& entry) { return !Selection.View->Piles.contains(entry.first); });
         }
         snapshot->LastKnownPiles = LastKnownPiles;
         snapshot->Participation = Health.Participation;
@@ -1134,17 +1750,12 @@ private:
         hFunc(TEvSkipper::TEvStateReply, HandleState);
         hFunc(TEvSkipper::TEvSelfCheckReply, HandleHealth);
         hFunc(TEvSkipper::TEvUpdateReply, HandleUpdate);
+        hFunc(TEvSkipper::TEvDatabaseReply, HandleDatabase);
+        hFunc(TEvSkipper::TEvInventoryReply, HandleInventory);
         hFunc(TEvSkipper::TEvStop, HandleStop);
         hFunc(TEvSkipper::TEvCommand, HandleCommand);
         hFunc(TEvSkipper::TEvReady, HandleReady);
     )
-
-    struct TReview {
-        TControllerCommand Command;
-        TPlan Plan;
-        ui64 ModeRevision = 0;
-        TMonotonic ExpiresAt;
-    };
 
     TSkipperOptions Options;
     TString BootId;
@@ -1172,6 +1783,36 @@ private:
     bool Stopping = false;
     TMonotonic NextStatePoll;
     TMonotonic NextHealthRound;
+    struct TDeferredCommand {
+        TControllerCommand Command;
+        NActors::TActorId Sender;
+        ui64 Cookie;
+        TMonotonic CmsDeadline = {};
+        std::vector<std::string> Paths = {};
+        bool RetriedList = false;
+        bool OwnersChanged = false;
+        ECmsVerification Verification = ECmsVerification::Complete;
+    };
+    std::optional<TDeferredCommand> DatabaseRecheck;
+    ui64 ManualCmsSequence = 0;
+    ECmsVerification LastCmsVerification = ECmsVerification::Complete;
+    TString CmsEndpoint;
+    ui64 LastStorageSequence = 0;
+    TDuration StorageRetryDelay;
+    TDatabaseStatus Databases;
+    std::map<EYdbMethod, TMonotonic> NextDatabasePoll;
+    std::map<EYdbMethod, TString> DatabaseSource;
+    std::set<EYdbMethod> DatabaseCalls;
+    TString LastDatabasePath;
+    TDatabaseCatalog OwnerCatalog;
+    TMonotonic NextInventory;
+    size_t InventoryRotation = 0;
+    std::map<TString, size_t> DiscoveryRotation;
+    bool InventoryInFlight = false;
+    std::optional<TString> InventorySource;
+    std::vector<TDiscoveredEndpoint> InventoryCandidates;
+    size_t InventoryDiscoveryRotation = 0;
+    TMonotonic NextEndpointRefresh;
     ui64 NextSequence = 0;
     std::map<TString, TEndpointData> Endpoints;
     std::map<TString, size_t> HealthRotation;

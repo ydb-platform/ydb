@@ -7,7 +7,7 @@
 
 #include <ydb/core/backup/regexp/regexp.h>
 #include <ydb/core/base/appdata.h>
-#include <ydb/core/tablet_flat/bloom_filter_defaults.h>
+#include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
 #include <ydb/core/base/channel_profiles.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/base/tx_processing.h>
@@ -15,7 +15,9 @@
 #include <ydb/core/engine/mkql_proto.h>
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
+#include <ydb/core/protos/flat_tx_scheme.pb.h>
 #include <ydb/core/protos/table_metrics_settings.pb.h>
+#include <ydb/core/protos/table_stats.pb.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
 #include <ydb/core/scheme/scheme_type_info.h>
 #include <ydb/core/tablet/tablet_counters_aggregator.h>
@@ -24,6 +26,8 @@
 
 #include <yql/essentials/minikql/mkql_type_ops.h>
 
+#include <contrib/libs/zstd/include/zstd.h>
+
 #include <util/generic/algorithm.h>
 
 namespace {
@@ -31,16 +35,14 @@ namespace {
 using namespace NKikimr::NSchemeShard;
 using TDiskSpaceQuotas = TSubDomainInfo::TDiskSpaceQuotas;
 using TQuotasPair = TDiskSpaceQuotas::TQuotasPair;
-using TStoragePoolUsage = TSubDomainInfo::TDiskSpaceUsage::TStoragePoolUsage;
 using TSmallBlobsQuotas = TSubDomainInfo::TSmallBlobsQuotas;
 
-EQuotaUsageStatus CheckStoragePoolsQuotas(const THashMap<TString, TStoragePoolUsage>& storagePoolsUsage,
+EQuotaUsageStatus CheckStoragePoolsQuotas(const THashMap<TString, ui64>& storagePoolsUsage,
                                          const THashMap<TString, TQuotasPair>& storagePoolsQuotas
 ) {
     bool softQuotaExceeded = false;
-    for (const auto& [poolKind, usage] : storagePoolsUsage) {
+    for (const auto& [poolKind, totalSize] : storagePoolsUsage) {
         if (const auto* quota = storagePoolsQuotas.FindPtr(poolKind)) {
-            const auto totalSize = usage.DataSize + usage.IndexSize;
             // If a quota is equal to zero, then it sets no limit on the disk space usage.
             if (quota->HardQuota && totalSize > quota->HardQuota) {
                 return EQuotaUsageStatus::AboveHardQuota;
@@ -55,11 +57,30 @@ EQuotaUsageStatus CheckStoragePoolsQuotas(const THashMap<TString, TStoragePoolUs
             : EQuotaUsageStatus::BelowSoftQuota;
 }
 
+EQuotaUsageStatus CalcDiskSpaceQuotaStatus(const TSubDomainInfo::TDiskSpaceQuotaView& view) {
+    if (!view) {
+        return EQuotaUsageStatus::BelowSoftQuota;
+    }
+
+    if (view.Mode == TSubDomainInfo::TDiskSpaceQuotaView::EMode::Overall) {
+        // If a quota is equal to zero, then it sets no limit on the disk space usage.
+        if (view.OverallQuotas.HardQuota && view.OverallUsage > view.OverallQuotas.HardQuota) {
+            return EQuotaUsageStatus::AboveHardQuota;
+        }
+        if (!view.OverallQuotas.SoftQuota || view.OverallUsage < view.OverallQuotas.SoftQuota) {
+            return EQuotaUsageStatus::BelowSoftQuota;
+        }
+        return EQuotaUsageStatus::InBetween;
+    }
+
+    return CheckStoragePoolsQuotas(view.StoragePoolsUsage, view.StoragePoolsQuotas);
+}
+
 /*
 This is a workaround!
 It makes sense only in the specific case where:
     - there are no multiple storage pools of the same kind
-    - all storage pool kinds belong to the set {ssh*, hdd*, rot*, nvme*}
+    - all storage pool kinds belong to the set {ssd*, hdd*, rot*, nvme*}
 */
 EUserFacingStorageType GetUserFacingStorageType(const TString& poolKind) {
     if (poolKind.StartsWith("ssd") || poolKind.StartsWith("nvme")) {
@@ -75,6 +96,53 @@ EUserFacingStorageType GetUserFacingStorageType(const TString& poolKind) {
 
 namespace NKikimr {
 namespace NSchemeShard {
+
+void FillTableStats(NKikimrTableStats::TTableStats* stats, const TPartitionStats& tableStats) {
+    stats->SetRowCount(tableStats.RowCount);
+    stats->SetDataSize(tableStats.DataSize);
+    stats->SetIndexSize(tableStats.IndexSize);
+    stats->SetByKeyFilterSize(tableStats.ByKeyFilterSize);
+    stats->SetLastAccessTime(tableStats.LastAccessTime.MilliSeconds());
+    stats->SetLastUpdateTime(tableStats.LastUpdateTime.MilliSeconds());
+    stats->SetImmediateTxCompleted(tableStats.ImmediateTxCompleted);
+    stats->SetPlannedTxCompleted(tableStats.PlannedTxCompleted);
+    stats->SetTxRejectedByOverload(tableStats.TxRejectedByOverload);
+    stats->SetTxRejectedBySpace(tableStats.TxRejectedBySpace);
+    stats->SetTxCompleteLagMsec(tableStats.TxCompleteLag.MilliSeconds());
+    stats->SetInFlightTxCount(tableStats.InFlightTxCount);
+
+    stats->SetRowUpdates(tableStats.RowUpdates);
+    stats->SetRowDeletes(tableStats.RowDeletes);
+    stats->SetRowReads(tableStats.RowReads);
+    stats->SetRangeReads(tableStats.RangeReads);
+    stats->SetRangeReadRows(tableStats.RangeReadRows);
+
+    stats->SetLocksAcquired(tableStats.LocksAcquired);
+    stats->SetLocksWholeShard(tableStats.LocksWholeShard);
+    stats->SetLocksBroken(tableStats.LocksBroken);
+
+    stats->SetPartCount(tableStats.PartCount);
+    stats->SetHasSchemaChanges(tableStats.HasSchemaChanges);
+
+    auto* storagePoolsStats = stats->MutableStoragePools()->MutablePoolsUsage();
+    for (const auto& [poolKind, stats] : tableStats.StoragePoolsStats) {
+        auto* storagePoolStats = storagePoolsStats->Add();
+        storagePoolStats->SetPoolKind(poolKind);
+        storagePoolStats->SetDataSize(stats.DataSize);
+        storagePoolStats->SetIndexSize(stats.IndexSize);
+    }
+}
+
+void FillTableMetrics(NKikimrTabletBase::TMetrics* metrics, const TPartitionStats& tableStats) {
+    metrics->SetCPU(tableStats.GetCurrentRawCpuUsage());
+    metrics->SetMemory(tableStats.Memory);
+    metrics->SetNetwork(tableStats.Network);
+    metrics->SetStorage(tableStats.Storage);
+    metrics->SetReadThroughput(tableStats.ReadThroughput);
+    metrics->SetWriteThroughput(tableStats.WriteThroughput);
+    metrics->SetReadIops(tableStats.ReadIops);
+    metrics->SetWriteIops(tableStats.WriteIops);
+}
 
 void TSubDomainInfo::ApplyAuditSettings(const TSubDomainInfo::TMaybeAuditSettings& diff) {
     if (diff.Defined()) {
@@ -144,6 +212,24 @@ TDiskSpaceQuotas TSubDomainInfo::GetDiskSpaceQuotas() const {
     return TDiskSpaceQuotas{hardQuota, softQuota, std::move(storagePoolsQuotas)};
 }
 
+TSubDomainInfo::TDiskSpaceQuotaView TSubDomainInfo::GetDiskSpaceQuotaView() const {
+    auto quotas = GetDiskSpaceQuotas();
+
+    TDiskSpaceQuotaView view;
+    // If the feature flag is turned off, then the storage pool quotas are ignored, otherwise the overall quota is ignored:
+    // the ignored quotas are not accounted for when we make a decision to change the state of the subdomain.
+    view.Mode = AppData()->FeatureFlags.GetEnableSeparateDiskSpaceQuotas()
+        ? TDiskSpaceQuotaView::EMode::StoragePoolKinds
+        : TDiskSpaceQuotaView::EMode::Overall;
+    view.OverallQuotas = {.HardQuota = quotas.HardQuota, .SoftQuota = quotas.SoftQuota};
+    view.OverallUsage = TotalDiskSpaceUsage();
+    view.StoragePoolsQuotas = std::move(quotas.StoragePoolsQuotas);
+    for (const auto& [poolKind, usage] : DiskSpaceUsage.StoragePoolsUsage) {
+        view.StoragePoolsUsage.emplace(poolKind, usage.DataSize + usage.IndexSize);
+    }
+    return view;
+}
+
 void TSubDomainInfo::RecomputeSmallBlobsStorageUnits() {
     SmallBlobsStorageUnits = 0;
     if (!DatabaseQuotas) {
@@ -199,50 +285,46 @@ bool TSubDomainInfo::ApplyQuotaExceededStatus(EQuotaUsageStatus status, bool& ex
 }
 
 bool TSubDomainInfo::CheckDiskSpaceQuotas(IQuotaCounters* counters) {
-    const auto changeSubdomainState = [&](EQuotaUsageStatus diskUsage) {
-        return ApplyQuotaExceededStatus(diskUsage, DiskQuotaExceeded, COUNTER_DISK_SPACE_QUOTA_EXCEEDED, counters);
+    return ApplyQuotaExceededStatus(
+        CalcDiskSpaceQuotaStatus(GetDiskSpaceQuotaView()),
+        DiskQuotaExceeded, COUNTER_DISK_SPACE_QUOTA_EXCEEDED, counters
+    );
+}
+
+void TSubDomainInfo::FillDiskSpaceQuotaUsage(NKikimrSubDomains::TDiskSpaceQuotaUsage& out) const {
+    const auto view = GetDiskSpaceQuotaView();
+
+    if (view.Mode == TDiskSpaceQuotaView::EMode::Overall) {
+        out.SetMode(NKikimrSubDomains::TDiskSpaceQuotaUsage::MODE_OVERALL);
+        auto* entry = out.AddEntries();
+        entry->SetPoolKind("");
+        entry->SetUsage(view.OverallUsage);
+        entry->SetSoftQuota(view.OverallQuotas.SoftQuota);
+        entry->SetHardQuota(view.OverallQuotas.HardQuota);
+        return;
+    }
+
+    out.SetMode(NKikimrSubDomains::TDiskSpaceQuotaUsage::MODE_STORAGE_POOL_KINDS);
+    struct TPoolKindEntry {
+        ui64 Usage = 0;
+        TQuotasPair Quotas{.HardQuota = 0, .SoftQuota = 0};
     };
-
-    auto quotas = GetDiskSpaceQuotas();
-    if (!quotas) {
-        return changeSubdomainState(EQuotaUsageStatus::BelowSoftQuota);
+    // sorted by pool kind to keep the output stable
+    TMap<TString, TPoolKindEntry> entries;
+    for (const auto& [poolKind, usage] : view.StoragePoolsUsage) {
+        entries[poolKind].Usage = usage;
     }
-
-    if (!AppData()->FeatureFlags.GetEnableSeparateDiskSpaceQuotas()) {
-        // If the feature flag is turned off, then the storage pool quotas are ignored:
-        // they are not accounted for when we make a decision to change the state of the subdomain.
-        ui64 totalUsage = TotalDiskSpaceUsage();
-
-        // If a quota is equal to zero, then it sets no limit on the disk space usage.
-        const bool isHardQuotaExceeded = quotas.HardQuota && totalUsage > quotas.HardQuota;
-        const bool isTotalUsageBelowSoftQuota = !quotas.SoftQuota || totalUsage < quotas.SoftQuota;
-
-        if (isHardQuotaExceeded) {
-            return changeSubdomainState(EQuotaUsageStatus::AboveHardQuota);
-        }
-        if (isTotalUsageBelowSoftQuota) {
-            return changeSubdomainState(EQuotaUsageStatus::BelowSoftQuota);
-        }
-    } else {
-        // If the feature flag is turned on, then the overall quota is ignored:
-        // it is not accounted for when we make a decision to change the state of the subdomain.
-        const auto storagePoolsUsageStatus = CheckStoragePoolsQuotas(DiskSpaceUsage.StoragePoolsUsage, quotas.StoragePoolsQuotas);
-
-        const bool isSomeStoragePoolHardQuotaExceeded = !quotas.StoragePoolsQuotas.empty()
-                                                            && storagePoolsUsageStatus == EQuotaUsageStatus::AboveHardQuota;
-        const bool isEachStoragePoolUsageBelowSoftQuota = quotas.StoragePoolsQuotas.empty()
-                                                            || storagePoolsUsageStatus == EQuotaUsageStatus::BelowSoftQuota;
-
-        if (isSomeStoragePoolHardQuotaExceeded) {
-            return changeSubdomainState(EQuotaUsageStatus::AboveHardQuota);
-        }
-        if (isEachStoragePoolUsageBelowSoftQuota) {
-            return changeSubdomainState(EQuotaUsageStatus::BelowSoftQuota);
-        }
+    for (const auto& [poolKind, quotas] : view.StoragePoolsQuotas) {
+        entries[poolKind].Quotas = quotas;
     }
-
-    // made no changes to the state of the subdomain
-    return false;
+    for (const auto& [poolKind, e] : entries) {
+        // zeros are set explicitly, so that clients can tell them from missing values
+        auto* entry = out.AddEntries();
+        entry->SetPoolKind(poolKind);
+        entry->SetUsage(e.Usage);
+        entry->SetSoftQuota(e.Quotas.SoftQuota);
+        entry->SetHardQuota(e.Quotas.HardQuota);
+    }
 }
 
 bool TSubDomainInfo::CheckSmallBlobsQuotas(IQuotaCounters* counters) {
@@ -512,6 +594,22 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
             return nullptr;
         }
 
+        if (col.HasDefaultFromExpression() && col.GetDefaultFromExpression().GetWritable()) {
+            const auto& expression = col.GetDefaultFromExpression();
+            if (!expression.GetStored()) {
+                errStr = Sprintf("Writable expression column '%s' must be stored", colName.c_str());
+                return nullptr;
+            }
+            if (!expression.GetDependencyColumnNames().empty()) {
+                errStr = Sprintf("DEFAULT expression column '%s' cannot have dependencies", colName.c_str());
+                return nullptr;
+            }
+            if (expression.GetExprText().find_first_not_of(" \t\r\n\f\v") == TString::npos) {
+                errStr = Sprintf("DEFAULT expression column '%s' must have non-empty expression text", colName.c_str());
+                return nullptr;
+            }
+        }
+
         bool isAlterColumn = (source && colName2Id.contains(colName));
         if (isAlterColumn) {
             if (keys.contains(colName2Id.at(colName)) && columnFamily) {
@@ -525,7 +623,9 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                 return nullptr;
             }
 
-            if (col.HasDefaultFromExpression()) {
+            if (col.HasDefaultFromExpression()
+                && !col.GetDefaultFromExpression().GetWritable())
+            {
                 errStr = Sprintf("Cannot add a generated (GENERATED ALWAYS AS) expression to the existing column '%s'", colName.data());
                 return nullptr;
             }
@@ -538,7 +638,8 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                 && !columnFamily
                 && !col.HasDefaultFromSequence()
                 && !col.HasEmptyDefault()
-                && !col.HasDefaultFromLiteral())
+                && !col.HasDefaultFromLiteral()
+                && !col.HasDefaultFromExpression())
             {
                 errStr = Sprintf("Nothing to alter for column '%s'", colName.data());
                 return nullptr;
@@ -559,6 +660,13 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                     case NKikimrSchemeOp::TColumnDescription::kDefaultFromLiteral: {
                         break;
                     }
+                    case NKikimrSchemeOp::TColumnDescription::kDefaultFromExpression: {
+                        if (!featureFlags.EnableDefaultFromExpression) {
+                            errStr = Sprintf("DEFAULT expressions are disabled. Column: %s", colName.c_str());
+                            return nullptr;
+                        }
+                        break;
+                    }
                     default: {
                         errStr = Sprintf("Cannot set default for column '%s'", colName.c_str());
                         return nullptr;
@@ -569,11 +677,24 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
             ui32 colId = colName2Id[colName];
             const TTableInfo::TColumn& sourceColumn = source->Columns[colId];
 
+            if (featureFlags.DisablePgCompatibility && sourceColumn.PType.GetTypeId() == NScheme::NTypeIds::Pg
+                    && (col.HasDefaultFromSequence() || col.HasDefaultFromLiteral() || col.HasDefaultFromExpression())) {
+                errStr = Sprintf("PostgreSQL compatibility is disabled for column '%s'", colName.c_str());
+                return nullptr;
+            }
+
             if (sourceColumn.DefaultKind == ETableColumnDefaultKind::FromSequence) {
-                if (isChangeSetNotNullInProgress || isChangeNotNullConstraint || columnFamily) {
+                if (isChangeSetNotNullInProgress || isChangeNotNullConstraint || columnFamily || col.HasDefaultFromExpression()) {
                     errStr = Sprintf("Cannot alter serial column '%s'", colName.c_str());
                     return nullptr;
                 }
+            }
+
+            if (sourceColumn.IsGenerated()
+                && col.DefaultValue_case() != NKikimrSchemeOp::TColumnDescription::DEFAULTVALUE_NOT_SET)
+            {
+                errStr = Sprintf("Cannot alter the DEFAULT of generated column '%s'", colName.c_str());
+                return nullptr;
             }
 
             if (sourceColumn.DefaultKind == ETableColumnDefaultKind::FromExpression && columnFamily && columnFamily->GetId() != 0) {
@@ -585,18 +706,14 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
             }
 
             if (isChangeNotNullConstraint || isChangeSetNotNullInProgress) {
-                if (sourceColumn.DefaultKind == ETableColumnDefaultKind::FromExpression) {
+                if (sourceColumn.IsGenerated()) {
                     errStr = Sprintf("Can't change nullability of generated column '%s'", colName.c_str());
                     return nullptr;
                 }
 
                 for (const auto& [_, srcCol] : source->Columns) {
-                    if (srcCol.DefaultKind != ETableColumnDefaultKind::FromExpression || srcCol.IsDropped()) {
-                        continue;
-                    }
-
                     NKikimrSchemeOp::TDefaultExpressionColumnDescription generatedDesc;
-                    if (!generatedDesc.ParseFromString(srcCol.DefaultValue)) {
+                    if (srcCol.IsDropped() || !srcCol.TryGetDefaultExpression(generatedDesc) || generatedDesc.GetWritable()) {
                         continue;
                     }
 
@@ -685,6 +802,11 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                     column.DefaultValue = col.GetDefaultFromLiteral().SerializeAsString();
                     break;
                 }
+                case NKikimrSchemeOp::TColumnDescription::kDefaultFromExpression: {
+                    column.DefaultKind = ETableColumnDefaultKind::FromExpression;
+                    column.DefaultValue = col.GetDefaultFromExpression().SerializeAsString();
+                    break;
+                }
                 default: break;
             }
         } else {
@@ -722,6 +844,10 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                 break;
             }
             case NScheme::NTypeIds::Pg:
+                if (featureFlags.DisablePgCompatibility) {
+                    errStr = Sprintf("PostgreSQL compatibility is disabled for column '%s'", colName.c_str());
+                    return nullptr;
+                }
                 if (!featureFlags.EnableTablePgTypes) {
                     errStr = Sprintf("Type '%s' specified for column '%s', but support for pg types is disabled (EnableTablePgTypes feature flag is off)", col.GetType().data(), colName.data());
                     return nullptr;
@@ -743,13 +869,21 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
             }
 
             if (col.HasDefaultFromExpression()) {
-                const bool stored = col.GetDefaultFromExpression().GetStored();
-                if (stored && !featureFlags.EnableGeneratedStored) {
+                const auto& defaultExpression = col.GetDefaultFromExpression();
+                const bool stored = defaultExpression.GetStored();
+                if (defaultExpression.GetWritable()) {
+                    if (source) {
+                        errStr = "Adding a column with a DEFAULT expression is not supported";
+                        return nullptr;
+                    }
+                    if (!featureFlags.EnableDefaultFromExpression) {
+                        errStr = Sprintf("DEFAULT expressions are disabled. Column: %s", colName.c_str());
+                        return nullptr;
+                    }
+                } else if (stored && !featureFlags.EnableGeneratedStored) {
                     errStr = Sprintf("STORED GENERATED columns are disabled. Column: %s", colName.c_str());
                     return nullptr;
-                }
-
-                if (!stored && !featureFlags.EnableGeneratedVirtual) {
+                } else if (!stored && !featureFlags.EnableGeneratedVirtual) {
                     errStr = Sprintf("VIRTUAL GENERATED columns are disabled. Column: %s", colName.c_str());
                     return nullptr;
                 }
@@ -819,7 +953,8 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                 return nullptr;
             }
             for (const auto& [srcColId, srcCol] : source->Columns) {
-                if (srcCol.DefaultKind != ETableColumnDefaultKind::FromExpression || srcCol.IsDropped()) {
+                NKikimrSchemeOp::TDefaultExpressionColumnDescription generatedDesc;
+                if (srcCol.IsDropped() || !srcCol.TryGetDefaultExpression(generatedDesc) || generatedDesc.GetWritable()) {
                     continue;
                 }
 
@@ -829,13 +964,10 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                     continue;
                 }
 
-                NKikimrSchemeOp::TDefaultExpressionColumnDescription generatedDesc;
-                if (generatedDesc.ParseFromString(srcCol.DefaultValue)) {
-                    for (const auto& dependency : generatedDesc.GetDependencyColumnNames()) {
-                        if (dependency == colName) {
-                            errStr = Sprintf("Can't drop column '%s': it is used by generated column '%s'", colName.data(), srcCol.Name.data());
-                            return nullptr;
-                        }
+                for (const auto& dependency : generatedDesc.GetDependencyColumnNames()) {
+                    if (dependency == colName) {
+                        errStr = Sprintf("Can't drop column '%s': it is used by generated column '%s'", colName.data(), srcCol.Name.data());
+                        return nullptr;
                     }
                 }
             }
@@ -865,7 +997,7 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
 
         const auto& ttl = op.GetTTLSettings();
 
-        if (!ValidateTtlSettings(ttl, source ? source->Columns : TMap<ui32, TColumn>(), alterData->Columns, colName2Id, subDomain, errStr)) {
+        if (!ValidateTtlSettings(ttl, source ? source->Columns : TMap<ui32, TColumn>(), alterData->Columns, colName2Id, subDomain, featureFlags.DisablePgCompatibility, errStr)) {
             return nullptr;
         }
 
@@ -1086,7 +1218,7 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
             errStr = Sprintf("Key column '%s' must belong to the default family", keyName.data());
             return nullptr;
         }
-        if (column.DefaultKind == ETableColumnDefaultKind::FromExpression) {
+        if (column.IsGenerated()) {
             errStr = Sprintf("Generated column '%s' cannot be part of the primary key", keyName.data());
             return nullptr;
         }
@@ -1177,6 +1309,7 @@ TVector<ui32> TTableInfo::FillDescriptionCache(TPathElement::TPtr pathInfo) {
             }
             colDescr->SetNotNull(column.NotNull);
             colDescr->SetSetNotNullInProgress(column.SetNotNullInProgress);
+            colDescr->SetIsBuildInProgress(column.IsBuildInProgress);
             colDescr->SetFamily(column.Family);
             if (column.DefaultKind == ETableColumnDefaultKind::FromSequence) {
                 colDescr->SetDefaultFromSequence(column.DefaultValue);
@@ -1261,6 +1394,16 @@ bool TPartitionConfigMerger::ApplyChanges(
     const ::google::protobuf::RepeatedPtrField<NKikimrSchemeOp::TColumnDescription>& columns,
     const TAppData *appData, const bool isServerlessDomain, TString &errDescr)
 {
+    for (const auto& family : changes.GetColumnFamilies()) {
+        if ((family.GetColumnCodec() == NKikimrSchemeOp::ColumnCodecZSTD
+                || family.HasColumnCodecLevel())
+            && !appData->FeatureFlags.GetEnableRowTableZstdCompression())
+        {
+            errDescr = "ZSTD compression for row tables is disabled";
+            return false;
+        }
+    }
+
     result.CopyFrom(src); // inherit all data from src
 
     if (!ApplyChangesInColumnFamilies(result, src, changes, columns, isServerlessDomain, errDescr)) {
@@ -1309,7 +1452,6 @@ bool TPartitionConfigMerger::ApplyChanges(
         result.MutableCompactionPolicy()->Clear();
         policyPtr->Serialize(*result.MutableCompactionPolicy());
     }
-
 
     if (changes.FollowerGroupsSize()) {
         // use FollowerGroups
@@ -1587,12 +1729,26 @@ bool TPartitionConfigMerger::ApplyChangesInColumnFamilies(
         }
 
         if (changesFamily.HasColumnCodec()) {
-            if (changesFamily.GetColumnCodec() == NKikimrSchemeOp::EColumnCodec::ColumnCodecZSTD) {
-                errDescr = TStringBuilder()
-                    << "Unsupported ColumnCodec. ColumnFamily id: " << familyId << " name: " << familyName;
+            dstFamily.SetColumnCodec(changesFamily.GetColumnCodec());
+            if (changesFamily.GetColumnCodec() != NKikimrSchemeOp::ColumnCodecZSTD) {
+                dstFamily.ClearColumnCodecLevel();
+            }
+        }
+
+        if (changesFamily.HasColumnCodecLevel()) {
+            dstFamily.SetColumnCodecLevel(changesFamily.GetColumnCodecLevel());
+        }
+
+        if (dstFamily.HasColumnCodecLevel()) {
+            if (dstFamily.GetColumnCodec() != NKikimrSchemeOp::ColumnCodecZSTD) {
+                errDescr = "COMPRESSION_LEVEL is supported only for ZSTD compression";
                 return false;
             }
-            dstFamily.SetColumnCodec(changesFamily.GetColumnCodec());
+            const auto maxLevel = ZSTD_maxCLevel();
+            if (dstFamily.GetColumnCodecLevel() < 0 || dstFamily.GetColumnCodecLevel() > maxLevel) {
+                errDescr = TStringBuilder() << "COMPRESSION_LEVEL for ZSTD must be in range [0, " << maxLevel << "]";
+                return false;
+            }
         }
 
         if (changesFamily.HasColumnCache()) {
@@ -1803,9 +1959,11 @@ bool TPartitionConfigMerger::VerifyCreateParams(
 
     bool hasStorageConfig = false;
     bool hasAuxilaryFamilies = false;
+    THashSet<ui32> familyIds{0}; // The default family may be implicit.
 
     for (const auto& family : config.GetColumnFamilies()) {
         ui32 fId = family.GetId();
+        familyIds.insert(fId);
         if (fId == 0) {
             hasStorageConfig = family.HasStorageConfig();
         } else {
@@ -1838,6 +1996,17 @@ bool TPartitionConfigMerger::VerifyCreateParams(
 
     if (!VerifyCompactionPolicy(config.GetCompactionPolicy(), errDescr)) {
         return false;
+    }
+
+    const auto& policy = config.GetCompactionPolicy();
+    for (size_t index = 0; index < policy.GenerationSize(); ++index) {
+        const ui32 tierId = policy.GetGeneration(index).GetTierId();
+        if (!familyIds.contains(tierId)) {
+            errDescr = TStringBuilder()
+                << "Compaction generation " << index << " refers to tier " << tierId
+                << " that is not a column family of the table";
+            return false;
+        }
     }
 
     return true;
@@ -2009,7 +2178,8 @@ bool TPartitionConfigMerger::VerifyCompactionPolicy(const NKikimrCompaction::TCo
         }
     }
 
-    return true;
+    auto parsed = NLocalDb::TryParseCompactionPolicy(policy, err);
+    return parsed && NLocalDb::ValidateCompactionPolicy(*parsed, err);
 }
 
 bool TPartitionConfigMerger::VerifyCommandOnFrozenTable(const NKikimrSchemeOp::TPartitionConfig &srcConfig, const NKikimrSchemeOp::TPartitionConfig &dstConfig)
@@ -2210,9 +2380,13 @@ void TTableInfo::SetPartitioning(TVector<TTableShardInfo>&& newPartitioning) {
     }
     newPartitioning.clear();
 
-    PreserializedTablePartitions.clear();
-    PreserializedTablePartitionsNoKeys.clear();
-    PreserializedTableSplitBoundaries.clear();
+    PreserializedTablePartitionsElems.clear();
+    PreserializedTablePartitionsNoKeysElems.clear();
+    PreserializedTableSplitBoundariesElems.clear();
+    PreserializedTablePartitionStatsElems.clear();
+    PreserializedTablePartitionsCompact.clear();
+    PreserializedTablePartitionsNoKeysCompact.clear();
+    PreserializedTableSplitBoundariesCompact.clear();
 
     // Only schedule TTL sweeps when TTL is actually enabled — non-TTL tables
     // don't need entries in CondEraseSchedule at all.
@@ -2257,9 +2431,14 @@ void TTableInfo::MovePartitioning(TVector<TTableShardInfo>&& newPartitioning) {
         Partitions[i]->Position = i;
     }
 
-    PreserializedTablePartitions.clear();
-    PreserializedTablePartitionsNoKeys.clear();
-    PreserializedTableSplitBoundaries.clear();
+    PreserializedTablePartitionsElems.clear();
+    PreserializedTablePartitionsNoKeysElems.clear();
+    PreserializedTableSplitBoundariesElems.clear();
+    PreserializedTablePartitionsCompact.clear();
+    PreserializedTablePartitionsNoKeysCompact.clear();
+    PreserializedTableSplitBoundariesCompact.clear();
+    // positions may reshuffle at an unchanged count — the size token would not catch it
+    PreserializedTablePartitionStatsElems.clear();
 
     VerifyConsistency();
 }
@@ -2306,9 +2485,14 @@ void TTableInfo::CopyPartitioning(TVector<TTableShardInfo>&& newPartitioning) {
         Partitions[i]->Position = i;
     }
 
-    PreserializedTablePartitions.clear();
-    PreserializedTablePartitionsNoKeys.clear();
-    PreserializedTableSplitBoundaries.clear();
+    PreserializedTablePartitionsElems.clear();
+    PreserializedTablePartitionsNoKeysElems.clear();
+    PreserializedTableSplitBoundariesElems.clear();
+    PreserializedTablePartitionsCompact.clear();
+    PreserializedTablePartitionsNoKeysCompact.clear();
+    PreserializedTableSplitBoundariesCompact.clear();
+    // PartitionStats were re-keyed above; entries are stale even at an unchanged count
+    PreserializedTablePartitionStatsElems.clear();
 
     VerifyConsistency();
 }
@@ -2439,9 +2623,28 @@ void TTableInfo::ApplySplitMerge(
         }
     }
 
-    PreserializedTablePartitions.clear();
-    PreserializedTablePartitionsNoKeys.clear();
-    PreserializedTableSplitBoundaries.clear();
+    // Splice the caches with the partition vector: survivors keep their
+    // entries, touched positions rebuild lazily; a wrong size means a full
+    // lazy rebuild below.
+    const ui64 oldPartitionCount = Partitions.size() + kRemoved - kAdded;
+    auto spliceElems = [oldPartitionCount, splitFirstIdx, kRemoved, kAdded](auto& elems) {
+        using TElem = std::decay_t<decltype(elems[0])>;
+        if (elems.size() != oldPartitionCount) {
+            elems.clear(); // stale/mismatched cache: full lazy rebuild on the next describe
+            return;
+        }
+        elems.erase(elems.begin() + splitFirstIdx, elems.begin() + splitFirstIdx + kRemoved);
+        elems.insert(elems.begin() + splitFirstIdx, kAdded, TElem{});
+    };
+    spliceElems(PreserializedTablePartitionsElems);
+    spliceElems(PreserializedTablePartitionsNoKeysElems);
+    spliceElems(PreserializedTableSplitBoundariesElems);
+    spliceElems(PreserializedTablePartitionStatsElems);
+    // the spliced sections must re-compact before the next warm describe
+    PreserializedTablePartitionsCompact.clear();
+    PreserializedTablePartitionsNoKeysCompact.clear();
+    PreserializedTableSplitBoundariesCompact.clear();
+
 
     VerifyConsistency();
 }
@@ -2575,6 +2778,22 @@ void TTableInfo::RecomputeOldestPendingCandidateAt() {
 }
 
 void TTableInfo::VerifyConsistency() const {
+    // Describe caches are either empty or exactly partition-sized (the size
+    // is the validity token of the lazy build). Always enforced - O(1),
+    // unlike the checks below, and the describe correctness depends on it.
+    Y_ABORT_UNLESS(
+        PreserializedTablePartitionsElems.empty()
+        || PreserializedTablePartitionsElems.size() == Partitions.size());
+    Y_ABORT_UNLESS(
+        PreserializedTablePartitionsNoKeysElems.empty()
+        || PreserializedTablePartitionsNoKeysElems.size() == Partitions.size());
+    Y_ABORT_UNLESS(
+        PreserializedTableSplitBoundariesElems.empty()
+        || PreserializedTableSplitBoundariesElems.size() == Partitions.size());
+    Y_ABORT_UNLESS(
+        PreserializedTablePartitionStatsElems.empty()
+        || PreserializedTablePartitionStatsElems.size() == Partitions.size());
+
     // AppData is absent in lowlevel unit tests
     if (HasAppData() && !AppData()->FeatureFlags.GetEnableTablePartitionsConsistencyCheck()) {
         LastVerifyConsistencyTime = 0;
@@ -2665,21 +2884,23 @@ void TTableAggregatedStats::RemoveShardStats(const TVector<TShardIdx>& keys, TIn
 }
 
 void TTableInfo::UpdateShardStats(TDiskSpaceUsageDelta* diskSpaceUsageDelta, TShardIdx datashardIdx, const TPartitionStats& newStats, TInstant now) {
-    Stats.UpdateShardStats(diskSpaceUsageDelta, datashardIdx, newStats, now);
+    if (Stats.UpdateShardStats(diskSpaceUsageDelta, datashardIdx, newStats, now)) {
+        RenewShardStatsElems(datashardIdx);
+    }
 }
 
-void TTableAggregatedStats::UpdateShardStats(TDiskSpaceUsageDelta* diskSpaceUsageDelta, TShardIdx datashardIdx, const TPartitionStats& newStats, TInstant now) {
+bool TTableAggregatedStats::UpdateShardStats(TDiskSpaceUsageDelta* diskSpaceUsageDelta, TShardIdx datashardIdx, const TPartitionStats& newStats, TInstant now) {
     auto found = PartitionStats.find(datashardIdx);
     // Ignore stats from unknown datashard (it could have been split)
     if (found == PartitionStats.end()) {
-        return;
+        return false;
     }
 
     TPartitionStats& oldStats = found->second;
 
     if (newStats.SeqNo <= oldStats.SeqNo) {
         // Ignore outdated message
-        return;
+        return false;
     }
 
     if (newStats.SeqNo.Generation > oldStats.SeqNo.Generation) {
@@ -2795,6 +3016,8 @@ void TTableAggregatedStats::UpdateShardStats(TDiskSpaceUsageDelta* diskSpaceUsag
     }
 
     UpdatedStats.insert(datashardIdx);
+
+    return true;
 }
 
 void TTableInfo::UpdateShardStatsForFollower(
@@ -2802,6 +3025,8 @@ void TTableInfo::UpdateShardStatsForFollower(
     const TShardIdx& shardIdx,
     const TPartitionStats& newStats
 ) {
+    // No renewal: followers update only TopCpuUsage, which is not serialized
+    // into the elements. Leader reports (UpdateShardStats) renew eagerly.
     Stats.UpdateShardStatsForFollower(followerId, shardIdx, newStats);
 }
 
@@ -2841,6 +3066,35 @@ void TTableAggregatedStats::UpdateShardStatsForFollower(
     // NOTE: See the comment for the TPartitionStats.TopCpuUsage field
     //       for the reasons why this is sufficient
     oldStats.TopCpuUsage.Update(newStats.TopCpuUsage); // The left is new stats now!
+}
+
+void TTableInfo::RenewShardStatsElems(const TShardIdx& shardIdx) {
+    // Wrong size = stale cache; the next describe rebuilds lazily.
+    if (PreserializedTablePartitionStatsElems.size() != Partitions.size()) {
+        return;
+    }
+    const auto* shard = PartitionStore.FindPtr(shardIdx);
+    if (!shard) {
+        return;
+    }
+    const auto* stats = Stats.PartitionStats.FindPtr(shardIdx);
+    // lvalue fallback: a ternary with a prvalue arm would copy *stats
+    static const TPartitionStats emptyStats;
+    const TPartitionStats& s = stats ? *stats : emptyStats;
+    TShardStatsElems& elems = PreserializedTablePartitionStatsElems[shard->Position];
+    // Entries are [tag + len + payload] wire forms of one repeated-field
+    // element, built via a one-element wrapper serialization (see BuildTableDescribe).
+    // Built into locals and assigned together: a failed serialization must
+    // never leave a half-built slot (BuildTableDescribe rebuilds those).
+    NKikimrSchemeOp::TPathDescription wrap;
+    TString statsEntry, metricsEntry;
+    FillTableStats(wrap.AddTablePartitionStats(), s);
+    Y_PROTOBUF_SUPPRESS_NODISCARD wrap.SerializeToString(&statsEntry);
+    wrap.Clear();
+    FillTableMetrics(wrap.AddTablePartitionMetrics(), s);
+    Y_PROTOBUF_SUPPRESS_NODISCARD wrap.SerializeToString(&metricsEntry);
+    elems.Stats = std::move(statsEntry);
+    elems.Metrics = std::move(metricsEntry);
 }
 
 void TAggregatedStats::UpdateTableStats(TShardIdx shardIdx, const TPathId& pathId, const TPartitionStats& newStats, TInstant now) {
@@ -3563,6 +3817,10 @@ std::optional<std::pair<i64, i64>> ValidateSequenceType(const TString& sequenceN
         auto typeDesc = NPg::TypeDescFromPgTypeName(typeName);
         if (!typeDesc) {
             errStr = Sprintf("Type '%s' specified for sequence '%s' is not supported", dataType.data(), sequenceName.c_str());
+            return std::nullopt;
+        }
+        if (AppData()->FeatureFlags.GetDisablePgCompatibility()) {
+            errStr = Sprintf("PostgreSQL compatibility is disabled for sequence '%s'", sequenceName.c_str());
             return std::nullopt;
         }
         if (!pgTypesEnabled) {

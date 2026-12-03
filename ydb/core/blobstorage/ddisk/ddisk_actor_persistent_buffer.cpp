@@ -4,9 +4,7 @@
 #include <ydb/core/base/services/blobstorage_service_id.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_data.h>
-#include <ydb/core/util/hp_timer_helpers.h>
 #include <ydb/core/node_whiteboard/node_whiteboard.h>
-#include <ydb/core/util/stlog.h>
 #include <ydb/core/util/pb.h>
 
 #define XXH_INLINE_ALL
@@ -167,6 +165,10 @@ namespace NKikimr::NDDisk {
     }
 
     void TDDiskActor::Handle(NPDisk::TEvCheckSpaceResult::TPtr ev) {
+        if (IsPDiskOwnerError(ev->Get()->Status)) {
+            CheckPDiskReply(ev->Get()->Status, ev->Get()->ErrorReason, "Handle(TEvCheckSpaceResult)");
+            return;
+        }
         if (ev->Get()->Status == NKikimrProto::EReplyStatus::OK) {
             NormalizedOccupancy = ev->Get()->NormalizedOccupancy;
         }
@@ -185,6 +187,9 @@ namespace NKikimr::NDDisk {
             update->Record.SetAvailableSize(ui64(Min(ev->Get()->FreeChunks, ownerFree)) * ChunkSize);
             update->Record.SetPersistentBufferId(MakeBlobStoragePersistentBufferId(
                 SelfId().NodeId(), BaseInfo.PDiskId, BaseInfo.VDiskSlotId).ToString());
+            if (BaseInfo.StoragePoolName) {
+                update->Record.SetStoragePoolName(BaseInfo.StoragePoolName);
+            }
             if (ev->Get()->Status == NKikimrProto::OK && NormalizedOccupancy >= 0) {
                 update->Record.SetDDiskOccupancy(NormalizedOccupancy);
             }
@@ -248,6 +253,7 @@ namespace NKikimr::NDDisk {
                 {"marker", "BSPB"},
                 {"PBufferId", SelfId()});
             PersistentBufferReady = true;
+            PublishHealth();
             UpdateFreeSpaceInfo();
             *Counters.PersistentBuffer.AllocatedChunks = PersistentBufferSpaceAllocator.OwnedChunks.size();
             *Counters.PersistentBuffer.TotalBytes =
@@ -824,6 +830,7 @@ namespace NKikimr::NDDisk {
                 {"marker", "BSPB"},
                 {"PBufferId", SelfId()});
             PersistentBufferReady = true;
+            PublishHealth();
             UpdateFreeSpaceInfo();
             *Counters.PersistentBuffer.AllocatedChunks = PersistentBufferSpaceAllocator.OwnedChunks.size();
             *Counters.PersistentBuffer.TotalBytes =
@@ -1888,10 +1895,12 @@ namespace NKikimr::NDDisk {
 
     TRope TDDiskActor::TPersistentBufferDiskOperationInFlight::TRecord::JoinData(ui32 sectorSize) {
         Y_ABORT_UNLESS(DataParts.size() == PartsCount && PartsCount > 0);
+        // Part cookies are allocated in the order of the record's Sectors, which is the order of its data,
+        // so appending each next part in cookie order restores the payload.
         while (DataParts.size() > 1) {
             auto first = DataParts.begin();
             auto second = std::next(first);
-            first->second.Insert(first->second.Begin(), std::move(second->second));
+            first->second.Insert(first->second.End(), std::move(second->second));
             DataParts.erase(second);
         }
         PartsCount = 1;
@@ -2417,8 +2426,7 @@ namespace NKikimr::NDDisk {
                 if (it != PersistentBufferDiskOperationInflight.end()) {
                     it->second.Status = NKikimrBlobStorage::NDDisk::TReplyStatus::MISSING_RECORD;
                     it->second.ErrorMessage = "Record is erased during read operation inflight";
-                    ReplyReadPersistentBuffer(readCookie);
-                    PersistentBufferDiskOperationInflight.erase(it);
+                    ReplyReadPersistentBuffer(readCookie); // erases the inflight entry
                 }
             }
 
@@ -2849,10 +2857,18 @@ namespace NKikimr::NDDisk {
 
 
     double TDDiskActor::GetPersistentBufferFreeSpace() {
+        // The buffer may own more chunks than MaxChunks (MaxChunks was lowered across a restart or
+        // InitChunks > MaxChunks), so the capacity is never less than what is already owned and the
+        // unallocated part must not wrap around.
+        const ui64 ownedChunks = PersistentBufferSpaceAllocator.OwnedChunks.size();
+        const ui64 capacityChunks = Max<ui64>(PersistentBufferFormat.MaxChunks, ownedChunks);
+        const double totalSectors = static_cast<double>(capacityChunks) * SectorInChunk;
+        if (totalSectors == 0) {
+            return 0.0;
+        }
         double freeSpace = PersistentBufferSpaceAllocator.GetFreeSpace();
-        ui32 ownedChunks = PersistentBufferSpaceAllocator.OwnedChunks.size();
-        freeSpace += (PersistentBufferFormat.MaxChunks - ownedChunks) * SectorInChunk;
-        freeSpace /= (PersistentBufferFormat.MaxChunks * SectorInChunk);
+        freeSpace += static_cast<double>(capacityChunks - ownedChunks) * SectorInChunk;
+        freeSpace /= totalSectors;
         Y_ABORT_UNLESS(freeSpace >= 0 && freeSpace <= 1);
         return freeSpace;
     }

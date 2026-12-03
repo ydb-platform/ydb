@@ -32,7 +32,7 @@ private:
     YDB_READONLY_DEF(TSerializedCellMatrix, Matrix);
     YDB_READONLY_DEF(TIntrusivePtr<NACLib::TUserContext>, UserCtx);
     YDB_READONLY_DEF(TLockWriteSeqNum, WriteSeqNum);
-    YDB_READONLY_DEF(ui64, OriginalShard);
+    YDB_READONLY_DEF(TVector<ui64>, Ancestors);
 };
 
 class TValidatedWriteTx: TNonCopyable, public TValidatedTx {
@@ -70,6 +70,7 @@ public:
     bool HasWrites() const {
         return TxInfo().HasWrites();
     }
+    bool IsReadOnlyPrepare(const TSysLocks& sysLocks) const;
     bool HasLockedWrites() const {
         return HasWrites() && LockTxId;
     }
@@ -275,6 +276,7 @@ public:
     bool BuildWriteTx(TDataShard* self);
 
     void ClearWriteTx() {
+        KeyedWithoutValidation = HasUserTableKeys();
         WriteTx = nullptr;
     }
 

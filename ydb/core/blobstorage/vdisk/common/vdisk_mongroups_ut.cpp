@@ -1,8 +1,10 @@
 #include "vdisk_histograms.h"
 #include "vdisk_mongroups.h"
+#include "vdisk_response.h"
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/feature_flags.h>
+#include <ydb/core/blobstorage/base/blobstorage_space_color.h>
 #include <ydb/core/protos/feature_flags.pb.h>
 #include <ydb/library/actors/core/actorsystem.h>
 #include <ydb/library/actors/core/executor_thread.h>
@@ -166,7 +168,7 @@ Y_UNIT_TEST_SUITE(TVDiskMonitoring) {
                 UNIT_ASSERT_VALUES_EQUAL(counters->FindCounter("MinHugeBlobInBytes")->Val(), size);
             }
             UNIT_ASSERT(!counters->FindCounter("MinHugeBlobInBytes")->ForDerivative());
-            UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters), extended ? 24 : 1);
+            UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters), extended ? 23 : 1);
             auto old = counters->FindSubgroup("MinHugeBlobInBytes", "131072");
             UNIT_ASSERT_VALUES_EQUAL(old->FindCounter("count")->Val(), 0);
         }
@@ -176,13 +178,16 @@ Y_UNIT_TEST_SUITE(TVDiskMonitoring) {
         for (bool extended : {false, true}) {
             TMonitoringContext context(extended);
             auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
-            TVDiskStateGroup mon(counters);
-            mon.VDiskState(NKikimrWhiteboard::OK);
-            mon.VDiskState(NKikimrWhiteboard::PDiskError);
-            UNIT_ASSERT(mon.VDiskState() == NKikimrWhiteboard::PDiskError);
+            // SkeletonFront and Skeleton keep separate groups on the same counters.
+            TVDiskStateGroup front(counters);
+            TVDiskStateGroup skeleton(counters);
+            front.VDiskState(NKikimrWhiteboard::OK);
+            skeleton.VDiskState(NKikimrWhiteboard::PDiskError);
+            UNIT_ASSERT(front.VDiskState() == NKikimrWhiteboard::PDiskError);
             UNIT_ASSERT_VALUES_EQUAL(counters->FindCounter("VDiskState_OK")->Val(), 0);
             UNIT_ASSERT_VALUES_EQUAL(counters->FindCounter("VDiskState_PDiskError")->Val(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters), extended ? 10 : 8);
+            UNIT_ASSERT(!counters->FindCounter("VDiskState_Initial"));
+            UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters), extended ? 6 : 4);
         }
     }
 
@@ -209,6 +214,32 @@ Y_UNIT_TEST_SUITE(TVDiskMonitoring) {
         }
     }
 
+    Y_UNIT_TEST(OutOfSpaceResponsesCountTheirSpaceColor) {
+        using TColor = NKikimrBlobStorage::TPDiskSpaceColor;
+        const std::pair<TColor::E, TString> cases[] = {
+            {TColor::GREEN, ""},
+            {TColor::CYAN, ""},
+            {TColor::LIGHT_YELLOW, "ResponsesWithDiskSpaceLightYellowMove"},
+            {TColor::YELLOW, "ResponsesWithDiskSpaceYellowStop"},
+            {TColor::LIGHT_ORANGE, "ResponsesWithDiskSpaceLightOrange"},
+            {TColor::PRE_ORANGE, "ResponsesWithDiskSpacePreOrange"},
+            {TColor::ORANGE, "ResponsesWithDiskSpaceOrange"},
+            {TColor::RED, "ResponsesWithDiskSpaceRed"},
+            {TColor::BLACK, "ResponsesWithDiskSpaceRed"},
+        };
+        for (const auto& [color, expected] : cases) {
+            auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
+            auto mon = std::make_shared<TOutOfSpaceGroup>(counters);
+            UpdateMonOOSStatus(SpaceColorToStatusFlag(color), mon);
+            for (const auto& [_, name] : cases) {
+                if (!name.empty()) {
+                    UNIT_ASSERT_VALUES_EQUAL_C(counters->FindCounter(name)->Val(), i64(name == expected),
+                        TColor::E_Name(color) << " " << name);
+                }
+            }
+        }
+    }
+
     Y_UNIT_TEST(EssentialHealthAndCostCountersRemainInRegularExport) {
         TMonitoringContext context(false);
         auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
@@ -222,10 +253,36 @@ Y_UNIT_TEST_SUITE(TVDiskMonitoring) {
                 "ReplTotalBlobsWithProblems", "SyncerUnsyncedDisks", "FreshSatisfactionRankPercent",
                 "LevelSatisfactionRankPercent", "ThrottlingIsActive", "ThrottlingCurrentSpeedLimit",
                 "DiskTimeAvailableCtr", "DiskTimeFairShareNs", "UserDiskCost", "CompactionDiskCost",
-                "ScrubDiskCost", "DefragDiskCost", "InternalDiskCost"}) {
+                "ScrubDiskCost", "DefragDiskCost", "InternalDiskCost", "BurstDetector_greenMs",
+                "BurstDetector_redMs"}) {
             UNIT_ASSERT_C(exported.Contains(TString(name) + "{"), name);
         }
-        UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters), 46);
+        UNIT_ASSERT_VALUES_EQUAL(CountSeries(counters), 38);
+    }
+
+    Y_UNIT_TEST(CapacityAlertRegistersEnteredColorsOnly) {
+        TMonitoringContext context(false);
+        auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
+        // A donor and its acceptor on one PDisk may share these counters.
+        TDskOutOfSpaceGroup donor(counters);
+        TDskOutOfSpaceGroup acceptor(counters);
+        UNIT_ASSERT(!counters->FindCounter("CapacityAlertGreen"));
+        donor.CapacityAlert(NKikimrBlobStorage::TPDiskSpaceColor::GREEN);
+        acceptor.CapacityAlert(NKikimrBlobStorage::TPDiskSpaceColor::YELLOW);
+        UNIT_ASSERT_VALUES_EQUAL(counters->FindCounter("CapacityAlertGreen")->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters->FindCounter("CapacityAlertYellow")->Val(), 1);
+        UNIT_ASSERT(!counters->FindCounter("CapacityAlertCyan"));
+    }
+
+    Y_UNIT_TEST(ThrottlingDetailsRegisterOnFirstWrite) {
+        TMonitoringContext context(true);
+        auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
+        TSkeletonOverloadGroup mon(counters);
+        UNIT_ASSERT(counters->FindCounter("ThrottlingIsActive"));
+        UNIT_ASSERT(counters->FindCounter("ThrottlingCurrentSpeedLimit"));
+        UNIT_ASSERT(!counters->FindCounter("ThrottlingDryRun"));
+        mon.ThrottlingDryRun() = 1;
+        UNIT_ASSERT_VALUES_EQUAL(counters->FindCounter("ThrottlingDryRun")->Val(), 1);
     }
 }
 

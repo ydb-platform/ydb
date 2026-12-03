@@ -712,7 +712,7 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
 
     struct TCdcAttachmentFixture {
         TTestBasicRuntime Runtime;
-        TTestEnv Env{Runtime, TTestEnvOptions().InitYdbDriver(true).EnableProtoSourceIdInfo(true).EnableCdcKeyRangeHeartbeats(true)};
+        TTestEnv Env{Runtime, TTestEnvOptions().InitYdbDriver(true).EnableProtoSourceIdInfo(true).EnableCdcKeyRangePartitioning(true)};
         const ui64 SchemeShard = TTestTxConfig::SchemeShard;
         ui64 TxId = 100;
         NKikimr::TPathId Owner;
@@ -937,7 +937,7 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
             }
         )");
         TestDescribeResult(DescribePrivatePath(test.Runtime, "/MyRoot/Table/Feed"), {
-            NLs::StreamHeartbeatMode(NKikimrSchemeOp::ECdcStreamHeartbeatModeKeyRange),
+            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange),
         });
         test.Attach(NKikimrScheme::StatusPreconditionFailed);
     }

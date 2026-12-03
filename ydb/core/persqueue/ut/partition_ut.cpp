@@ -3794,6 +3794,55 @@ Y_UNIT_TEST_F(WriteWithoutSourceHeartbeatsEmitsNoHeartbeat, TPartitionFixture)
     UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetEndOffset(*partition), 11);
 }
 
+Y_UNIT_TEST_F(ShouldFailDeferredSchemaChangeWriteWhenPartitionBecomesInactive, TPartitionFixture)
+{
+    // given
+    const TPartitionId partition{1};
+    CreatePartition({.Partition = partition});
+
+    auto registerSource = [&](ui64 cookie, const TString& sourceId) {
+        SendEvent(new TEvPQ::TEvRegisterMessageGroup(cookie, sourceId, Nothing(), 0, false));
+        WaitCmdWrite();
+        SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+        WaitProxyResponse({.Cookie = cookie});
+    };
+    registerSource(1, "ds1");
+    registerSource(2, "ds2");
+
+    TEvPQ::TEvWrite::TMsg schemaChange{};
+    schemaChange.SourceId = "ds1";
+    schemaChange.SeqNo = 1;
+    schemaChange.TotalParts = 1;
+    schemaChange.Data = "schema change";
+    schemaChange.SchemaChangeVersion = TRowVersion(100, 0);
+    TVector<TEvPQ::TEvWrite::TMsg> msgs;
+    msgs.push_back(std::move(schemaChange));
+    SendEvent(new TEvPQ::TEvWrite(3, 0, "", Nothing(), std::move(msgs), true, std::nullopt,
+        TEvPQ::TEvWrite::EWriteExternalDeduplicationStatus::Unchecked));
+    WaitCmdWrite();
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    UNIT_ASSERT(!Ctx->Runtime->GrabEdgeEvent<TEvPQ::TEvProxyResponse>(TDuration::Seconds(1)));
+    UNIT_ASSERT(!Ctx->Runtime->GrabEdgeEvent<TEvPQ::TEvError>(TDuration::Seconds(1)));
+
+    Config.SetVersion(Config.GetVersion() + 1);
+    auto* partitionConfig = Config.AddPartitions();
+    partitionConfig->SetPartitionId(partition.OriginalPartitionId);
+    partitionConfig->SetStatus(NKikimrPQ::ETopicPartitionStatus::Inactive);
+
+    // when
+    SendEvent(new TEvPQ::TEvChangePartitionConfig(TopicConverter, Config));
+    WaitCmdWrite();
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+
+    // then
+    auto error = Ctx->Runtime->GrabEdgeEvent<TEvPQ::TEvError>(TDuration::Seconds(1));
+    UNIT_ASSERT(error);
+    UNIT_ASSERT_VALUES_EQUAL(error->Cookie, 3);
+    UNIT_ASSERT_C(error->ErrorCode == NPersQueue::NErrorCode::WRITE_ERROR_PARTITION_INACTIVE,
+        "unexpected error code: " << (int)error->ErrorCode);
+    UNIT_ASSERT(!Ctx->Runtime->GrabEdgeEvent<TEvPQ::TEvError>(TDuration::Seconds(1)));
+}
+
 Y_UNIT_TEST_F(ReplicationDataSentOnlyForSessionStartAndChangedOffsets, TPartitionFixture)
 {
     const TConfigParams initialConfig{.Version = 1, .Consumers = {

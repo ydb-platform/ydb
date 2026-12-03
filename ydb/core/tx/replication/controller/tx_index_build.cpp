@@ -21,6 +21,10 @@ TRowVersion IntervalEnd(const TRowVersion& version, ui64 interval) {
     return TRowVersion((version.Step / interval + 1) * interval, 0);
 }
 
+TRowVersion IntervalBegin(const TRowVersion& version, ui64 interval) {
+    return TRowVersion(version.Step / interval * interval, 0);
+}
+
 bool IsValidCheckpoint(const NKikimrReplication::TIndexBuildProgress& progress,
         const NKikimrReplication::TIndexBuildProgress& previous)
 {
@@ -192,7 +196,6 @@ class TController::TTxIndexBuild: public TTxBase {
                     const auto writeTx = Self->GlobalWriteTxs.AssignIndexWriteTx(end, join, Self->CommittingTxId);
                     Self->SaveGlobalWriteTxs(db);
                     if (writeTx) {
-                        end = writeTx->Version;
                         txId = writeTx->WriteTxId;
                     }
                 } else {
@@ -203,7 +206,6 @@ class TController::TTxIndexBuild: public TTxBase {
                     for (const auto& assigned : build.GetAssignments()) {
                         if (TRowVersion::FromProto(assigned.GetVersion()) >= end) {
                             txId = assigned.GetWriteTxId();
-                            end = TRowVersion::FromProto(assigned.GetVersion());
                             break;
                         }
                     }
@@ -242,7 +244,8 @@ class TController::TTxIndexBuild: public TTxBase {
                 auto& assigned = *reply->Record.AddVersionTxIds();
                 end.ToProto(assigned.MutableVersion());
                 assigned.SetTxId(txId);
-                (global ? join : TRowVersion::Min()).ToProto(assigned.MutableBegin());
+                const auto begin = IntervalBegin(version, interval);
+                (global ? Max(begin, join) : begin).ToProto(assigned.MutableBegin());
             }
 
             if (reply->Record.VersionTxIdsSize()) {
@@ -336,7 +339,7 @@ class TController::TTxIndexBuild: public TTxBase {
                 auto join = Max(IntervalEnd(heartbeat, interval),
                     IntervalEnd(Self->CommittedVersions[key.first], interval));
                 if (const auto& assignedTxIds = Self->GlobalWriteTxs.GetAssignedTxIds(); !assignedTxIds.empty()) {
-                    join = Max(join, IntervalEnd(assignedTxIds.rbegin()->first, interval));
+                    join = Max(join, IntervalEnd(assignedTxIds.rbegin()->first.To, interval));
                 }
 
                 for (const auto& assigned : build.GetAssignments()) {

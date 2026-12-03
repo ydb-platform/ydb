@@ -8,18 +8,22 @@
 #include <ydb/library/kll_median/dynamic_sketch.h>
 
 #include <deque>
+#include <random>
 
 namespace NKikimr::NPQ {
 
 using TUint128 = unsigned __int128;
 
-struct TPartitioningKeysManager {
-    TPartitioningKeysManager(size_t numSketches, TDuration windowSize, size_t initialWeight = DEFAULT_MIN_WEIGHT);
-    void Add(TUint128 key, ui64 weight);
-    void Add(TUint128 key, ui64 weight, TInstant now);
-    TUint128 GetMedianKey();
+template <class TKey>
+struct TBasicPartitioningKeysManager {
+    TBasicPartitioningKeysManager(size_t numSketches, TDuration windowSize, size_t initialWeight = DEFAULT_MIN_WEIGHT);
+    void Add(TKey key, ui64 weight);
+    void Add(TKey key, ui64 weight, TInstant now);
+    TKey GetMedianKey();
+    TKey GetMedianKey(TInstant now);
     bool MoreThanOneKey(TInstant since);
-    void Merge(const TPartitioningKeysManager& other);
+    void Merge(const TBasicPartitioningKeysManager& other);
+    void CleanUp(TInstant now);
 
 private:
     void RemoveOldSketches(TInstant now);
@@ -29,17 +33,21 @@ private:
     static constexpr auto DEFAULT_MIN_WEIGHT = 16; // 16 bytes
 
     struct KllSketchWrapper {
-        NKll::TDynamicKllSketch<TUint128> Sketch;
+        NKll::TDynamicKllSketch<TKey> Sketch;
         TInstant StartTime;
     };
 
     std::deque<KllSketchWrapper> Sketches;
     const TDuration WindowSize;
     TDuration SketchWindowSize;
-    TLastCounter<TUint128> KeysCounter;
+    TLastCounter<TKey> KeysCounter;
 
     std::mt19937_64 Rng;
     size_t InitialWeight;
 };
+
+using TPartitioningKeysManager = TBasicPartitioningKeysManager<TUint128>;
+
+extern template struct TBasicPartitioningKeysManager<TUint128>;
 
 } // namespace NKikimr::NPQ

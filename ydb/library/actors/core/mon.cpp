@@ -109,8 +109,6 @@ namespace NActors::NMon {
 
     bool TEvRemoteHttpInfoRes::SerializeToArcadiaStream(TChunkSerializer *serializer) const {
         if (Nonce) {
-            // Extended format: \0 + 4-byte nonce length + nonce + html
-            // Write the prefix into the serializer's buffer. WriteString may borrow its input.
             NProtoBuf::io::CodedOutputStream prefix(serializer);
             const ui32 nonceLen = Nonce.size();
             prefix.WriteRaw("\0", 1);

@@ -190,6 +190,58 @@ bool TSchemeShard::ProcessOperationParts(
     return true;
 }
 
+namespace {
+
+bool IsAsyncReplicationFeed(const NKikimrSchemeOp::TCdcStreamDescription& desc) {
+    return AnyOf(desc.GetUserAttributes(), [](const auto& attr) {
+        return attr.GetKey() == ATTR_ASYNC_REPLICATION;
+    });
+}
+
+bool IsAsyncReplicationFeed(const TPath& path) {
+    return path.IsResolved()
+        && path.Base()->PathType == NKikimrSchemeOp::EPathTypeCdcStream
+        && path.Base()->UserAttrs->Attrs.contains(ATTR_ASYNC_REPLICATION);
+}
+
+// The replication controller's own changefeed operations, which it issues over the public API
+// with the replication's credentials. The topic side exempts the same marker when reading and
+// committing, in TReadInitAndAuthActor.
+bool IsAsyncReplicationOperation(const NKikimrSchemeOp::TModifyScheme& tx, TSchemeShard* ss) {
+    const auto workingDir = TPath::Resolve(tx.GetWorkingDir(), ss);
+    switch (tx.GetOperationType()) {
+    case NKikimrSchemeOp::ESchemeOpCreateCdcStream:
+        return IsAsyncReplicationFeed(tx.GetCreateCdcStream().GetStreamDescription());
+    case NKikimrSchemeOp::ESchemeOpAlterCdcStream: {
+        const auto& op = tx.GetAlterCdcStream();
+        return IsAsyncReplicationFeed(workingDir.Child(op.GetTableName()).Child(op.GetStreamName()));
+    }
+    case NKikimrSchemeOp::ESchemeOpDropCdcStream: {
+        const auto& op = tx.GetDropCdcStream();
+        const auto table = workingDir.Child(op.GetTableName());
+        return op.StreamNameSize() && AllOf(op.GetStreamName(), [&table](const auto& name) {
+            return IsAsyncReplicationFeed(table.Child(name));
+        });
+    }
+    case NKikimrSchemeOp::ESchemeOpAlterPersQueueGroup: {
+        // The feed's topic lives under the feed itself. Resolve it the way TAlterPQ::Propose
+        // does -- a PathId decides the target and the working dir is then ignored.
+        const auto& op = tx.GetAlterPersQueueGroup();
+        if (!op.HasName() && !op.HasPathId()) {
+            return false;
+        }
+        const auto topic = op.HasPathId()
+            ? TPath::Init(ss->MakeLocalId(op.GetPathId()), ss)
+            : workingDir.Child(op.GetName());
+        return IsAsyncReplicationFeed(topic.Parent());
+    }
+    default:
+        return false;
+    }
+}
+
+} // anonymous namespace
+
 THolder<TProposeResponse> TSchemeShard::IgniteOperation(TProposeRequest& request, TOperationContext& context) {
     using namespace NGenerated;
     THolder<TProposeResponse> response = nullptr;
@@ -210,11 +262,38 @@ THolder<TProposeResponse> TSchemeShard::IgniteOperation(TProposeRequest& request
     if (!AppData(context.Ctx)->FeatureFlags.GetEnableClientModifications()
         && context.UserToken
         && !context.UserToken->IsSystemUser()
-        && !IsAdministrator(AppData(context.Ctx), context.UserToken.Get()))
+        && !IsAdministrator(AppData(context.Ctx), context.UserToken.Get())
+        && !(record.TransactionSize() && AllOf(record.GetTransaction(), [this](const auto& tx) {
+            return IsAsyncReplicationOperation(tx, this);
+        })))
     {
         return MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>(
             NKikimrScheme::StatusPreconditionFailed, ui64(txId), ui64(selfId),
             "Client schema modifications are disabled for non-administrators");
+    }
+
+    if (record.TransactionSize() > 1) {
+        for (const auto& transaction : record.GetTransaction()) {
+            const auto type = transaction.GetOperationType();
+            const auto& drop = transaction.GetDrop();
+            if ((type != NKikimrSchemeOp::ESchemeOpDropReplication
+                    && type != NKikimrSchemeOp::ESchemeOpDropReplicationCascade)
+                || drop.GetReplicationSourceCleanup() != NKikimrReplication::SOURCE_CLEANUP_POLICY_ABANDON)
+            {
+                continue;
+            }
+
+            const auto path = drop.HasId()
+                ? TPath::Init(context.SS->MakeLocalId(drop.GetId()), context.SS)
+                : TPath::Resolve(transaction.GetWorkingDir(), context.SS).Dive(drop.GetName());
+            if (path.IsResolved() && path.IsReplication() && path->PlannedToDrop()) {
+                // A single response cannot subscribe the caller to multiple drop transactions.
+                // Reject before any other part can make changes that cannot be rolled back.
+                return MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>(
+                    NKikimrScheme::StatusPreconditionFailed, ui64(txId), ui64(selfId),
+                    "Escalating a pending replication drop requires a single-operation request");
+            }
+        }
     }
 
     TOperation::TPtr operation = new TOperation(txId);
@@ -1313,7 +1392,7 @@ ISubOperation::TPtr TOperation::RestorePart(TTxState::ETxType txType, TTxState::
 
     // ChangePathState
     case TTxState::ETxType::TxChangePathState:
-        return CreateChangePathState(NextPartId(), txState);
+        return CreateChangePathState(NextPartId(), txState, context);
 
     // Incremental Restore Finalization
     case TTxState::ETxType::TxIncrementalRestoreFinalize:
@@ -1532,6 +1611,9 @@ TVector<ISubOperation::TPtr> TDefaultOperationFactory::MakeOperationParts(
 
     case NKikimrSchemeOp::EOperationType::ESchemeOpPrepareIndexValidation:
         return {CreatePrepareIndexValidation(op.NextPartId(), tx)};
+
+    case NKikimrSchemeOp::EOperationType::ESchemeOpRepairIndexShadowData:
+        return {CreateRepairIndexShadowData(op.NextPartId(), tx, context)};
 
     case NKikimrSchemeOp::EOperationType::ESchemeOpCancelIndexBuild:
         return CancelBuildIndex(op.NextPartId(), tx, context);

@@ -7,6 +7,7 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/hash_set.h>
 #include <util/string/printf.h>
 
 namespace NKikimr::NReplication {
@@ -25,6 +26,107 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
             return TBase::template Send<TEvResponse>(this->GetYdbProxy(), ev);
         }
     };
+
+    template <typename TEvResponse>
+    void CheckSessionAcquisitionFailure(IEventBase* request) {
+        TEnv<> env(true, NTestHelpers::ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        NTestHelpers::TSessionCreationFault fault(runtime, Ydb::StatusIds::UNAVAILABLE);
+        THashSet<const IEventHandle*> replies;
+        ui64 unexpectedReplies = 0;
+        auto observer = runtime.AddObserver([&](IEventHandle::TPtr& ev) {
+            if (ev->Sender == env.GetYdbProxy() && ev->Cookie == 0x1234) {
+                // Edge observers may revisit a queued event before it is consumed.
+                replies.insert(ev.Get());
+                if (ev->GetTypeRewrite() != TEvResponse::EventType) {
+                    ++unexpectedReplies;
+                }
+            }
+        });
+        runtime.Send(new IEventHandle(env.GetYdbProxy(), env.GetSender(), request, 0, 0x1234));
+        TAutoPtr<IEventHandle> response;
+        runtime.WaitForEdgeEvents([&](TTestActorRuntimeBase&, TAutoPtr<IEventHandle>& ev) {
+            response = ev;
+            return true;
+        }, {env.GetSender()}, TDuration::Seconds(30));
+        UNIT_ASSERT_C(response, "No response to failed GetSession");
+        UNIT_ASSERT_VALUES_EQUAL(fault.SessionRequests, 1);
+        UNIT_ASSERT_VALUES_EQUAL(fault.TableRequests, 0);
+        UNIT_ASSERT_VALUES_EQUAL_C(response->GetTypeRewrite(), TEvResponse::EventType,
+            "Failed GetSession must reply with the operation response, not TEvCreateSessionResponse");
+        UNIT_ASSERT_VALUES_EQUAL(response->Sender, env.GetYdbProxy());
+        UNIT_ASSERT_VALUES_EQUAL(response->GetRecipientRewrite(), env.GetSender());
+        UNIT_ASSERT_VALUES_EQUAL(response->Cookie, 0x1234);
+        const auto& result = response->Get<TEvResponse>()->Result;
+        UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), NYdb::EStatus::UNAVAILABLE);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetIssues().Size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetIssues().begin()->GetMessage(), "injected GetSession failure");
+        UNIT_ASSERT(!result.IsTransportError());
+        // Dispatch another proxy request before checking for extra replies.
+        env.SendAsync(env.GetYdbProxy(), new TEvYdbProxy::TEvDescribePathRequest("/Root", {}));
+        const auto barrier = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribePathResponse>(
+            env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT(barrier);
+        UNIT_ASSERT(barrier->Get()->Result.IsSuccess());
+        UNIT_ASSERT_VALUES_EQUAL(replies.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(unexpectedReplies, 0);
+        UNIT_ASSERT_VALUES_EQUAL(fault.SessionRequests, 1);
+        UNIT_ASSERT_VALUES_EQUAL(fault.TableRequests, 0);
+    }
+
+    Y_UNIT_TEST(SessionAcquisitionFailureUsesOperationResponse) {
+        CheckSessionAcquisitionFailure<TEvYdbProxy::TEvAlterTableResponse>(
+            new TEvYdbProxy::TEvAlterTableRequest("/Root/table", {}));
+        CheckSessionAcquisitionFailure<TEvYdbProxy::TEvDescribeTableResponse>(
+            new TEvYdbProxy::TEvDescribeTableRequest("/Root/table", {}));
+        CheckSessionAcquisitionFailure<TEvYdbProxy::TEvCreateTableResponse>(
+            new TEvYdbProxy::TEvCreateTableRequest("/Root/table", NYdb::NTable::TTableBuilder().Build(), {}));
+        CheckSessionAcquisitionFailure<TEvYdbProxy::TEvDropTableResponse>(
+            new TEvYdbProxy::TEvDropTableRequest("/Root/table", {}));
+        CheckSessionAcquisitionFailure<TEvYdbProxy::TEvCopyTableResponse>(
+            new TEvYdbProxy::TEvCopyTableRequest("/Root/table", "/Root/copy", {}));
+        CheckSessionAcquisitionFailure<TEvYdbProxy::TEvCopyTablesResponse>(
+            new TEvYdbProxy::TEvCopyTablesRequest({}, {}));
+        CheckSessionAcquisitionFailure<TEvYdbProxy::TEvRenameTablesResponse>(
+            new TEvYdbProxy::TEvRenameTablesRequest({}, {}));
+    }
+
+    Y_UNIT_TEST(ShutdownRepliesToPendingDeleteSession) {
+        bool replied = false;
+        {
+            TEnv<> env(true, NTestHelpers::ERuntimeMode::Simulated);
+            auto& runtime = env.GetRuntime();
+            NYdb::NTable::TTableClient client(env.GetDriver());
+            auto session = env.RunCall([&] {
+                return client.CreateSession().GetValueSync().GetSession();
+            });
+
+            TAutoPtr<IEventHandle> pending;
+            auto captured = NThreading::NewPromise();
+            auto observer = runtime.AddObserver<NGRpcService::TEvProxyRuntimeEvent>(
+                [&](NGRpcService::TEvProxyRuntimeEvent::TPtr& ev) {
+                    if (ev->Get()->GetRpcMethodName().EndsWith("/DeleteSession")) {
+                        UNIT_ASSERT(!pending);
+                        pending.Reset(ev.Release());
+                        captured.SetValue();
+                    }
+                });
+            env.RunCall([&] {
+                session.Close();
+                captured.GetFuture().GetValueSync();
+            });
+            observer.Remove();
+
+            auto* request = dynamic_cast<NGRpcService::IRequestProxyCtx*>(pending->GetBase());
+            UNIT_ASSERT(request);
+            request->SetRespHook([&replied](NGRpcService::TRespHookCtx::TPtr ctx) {
+                replied = true;
+                ctx->Pass();
+            });
+            runtime.Send(pending.Release());
+        }
+        UNIT_ASSERT_C(replied, "Shutdown did not reply to the accepted DeleteSession request");
+    }
 
     Y_UNIT_TEST(MakeDirectory) {
         TEnv env;
@@ -500,6 +602,46 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
         }
     }
 
+    Y_UNIT_TEST(LocalAlterTopicPreservesConsumerSettingsAndRetention) {
+        TEnv env;
+        const auto created = env.Send<TEvYdbProxy::TEvCreateTopicResponse>(
+            new TEvYdbProxy::TEvCreateTopicRequest("/Root/topic", {}));
+        UNIT_ASSERT(created->Get()->Result.IsSuccess());
+        const auto proxy = env.GetRuntime().Register(CreateLocalYdbProxy("/Root"));
+
+        auto settings = NYdb::NTopic::TAlterTopicSettings()
+            .BeginAddConsumer("consumer")
+                .AvailabilityPeriod(TDuration::Hours(3))
+            .EndAddConsumer();
+        const auto added = env.Send<TEvYdbProxy::TEvAlterTopicResponse>(proxy,
+            new TEvYdbProxy::TEvAlterTopicRequest("/Root/topic", settings));
+        UNIT_ASSERT(added->Get()->Result.IsSuccess());
+
+        const auto describe = [&] {
+            const auto result = env.Send<TEvYdbProxy::TEvDescribeTopicResponse>(proxy,
+                new TEvYdbProxy::TEvDescribeTopicRequest("/Root/topic", {}));
+            UNIT_ASSERT(result->Get()->Result.IsSuccess());
+            return result->Get()->Result.GetTopicDescription();
+        };
+        const auto addedTopic = describe();
+        UNIT_ASSERT_VALUES_EQUAL(addedTopic.GetConsumers().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(addedTopic.GetConsumers()[0].GetAvailabilityPeriod(), TDuration::Hours(3));
+
+        const auto alterSettings = NYdb::NTopic::TAlterTopicSettings()
+            .SetRetentionPeriod(TDuration::Seconds(1))
+            .BeginAlterConsumer("consumer")
+                .SetImportant(false)
+                .SetAvailabilityPeriod(TDuration::Hours(2))
+            .EndAlterConsumer();
+        const auto altered = env.Send<TEvYdbProxy::TEvAlterTopicResponse>(proxy,
+            new TEvYdbProxy::TEvAlterTopicRequest("/Root/topic", alterSettings));
+        UNIT_ASSERT(altered->Get()->Result.IsSuccess());
+        const auto topic = describe();
+        UNIT_ASSERT_VALUES_EQUAL(topic.GetRetentionPeriod(), TDuration::Seconds(1));
+        UNIT_ASSERT(!topic.GetConsumers()[0].GetImportant());
+        UNIT_ASSERT_VALUES_EQUAL(topic.GetConsumers()[0].GetAvailabilityPeriod(), TDuration::Hours(2));
+    }
+
     Y_UNIT_TEST(DropTopic) {
         TEnv env;
         // create
@@ -596,12 +738,13 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
     }
 
     template <typename Env>
-    TActorId CreateTopicReader(Env& env, const TString& topicPath) {
+    TActorId CreateTopicReader(Env& env, const TString& topicPath, const auto& proxy) {
         auto settings = TEvYdbProxy::TTopicReaderSettings()
             .ConsumerName("consumer")
-            .AppendTopics(NYdb::NTopic::TTopicReadSettings(topicPath));
+            .AppendTopics(NYdb::NTopic::TTopicReadSettings(topicPath).AppendPartitionIds(0));
 
         auto ev = env.template Send<TEvYdbProxy::TEvCreateTopicReaderResponse>(
+            proxy,
             new TEvYdbProxy::TEvCreateTopicReaderRequest(settings));
         UNIT_ASSERT(ev);
         UNIT_ASSERT(ev->Get()->Result);
@@ -610,7 +753,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
     }
 
     template <typename Env>
-    TEvYdbProxy::TReadTopicResult ReadTopicData(Env& env, TActorId& reader, const TString& topicPath) {
+    TEvYdbProxy::TReadTopicResult ReadTopicData(Env& env, TActorId& reader, const TString& topicPath, const auto& proxy) {
         do {
             env.SendAsync(reader, new TEvYdbProxy::TEvReadTopicRequest(TEvYdbProxy::TReadTopicSettings()));
 
@@ -626,13 +769,17 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
                     ythrow yexception();
                 }
             } catch (yexception&) {
-                reader = CreateTopicReader(env, topicPath);
+                reader = CreateTopicReader(env, topicPath, proxy);
             }
         } while (true);
     }
 
-    Y_UNIT_TEST(ReadTopic) {
+    Y_UNIT_TEST_TWIN(ReadTopic, Local) {
         TEnv env;
+
+        const auto proxy = Local
+            ? env.GetRuntime().Register(CreateLocalYdbProxy(env.GetDatabase()))
+            : env.GetYdbProxy();
 
         // create topic
         {
@@ -647,11 +794,11 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
             UNIT_ASSERT(ev->Get()->Result.IsSuccess());
         }
 
-        TActorId reader = CreateTopicReader(env, "/Root/topic");
+        TActorId reader = CreateTopicReader(env, "/Root/topic", proxy);
 
         UNIT_ASSERT(NTestHelpers::WriteTopic(env, "/Root/topic", "message-0"));
         {
-            auto data = ReadTopicData(env, reader, "/Root/topic");
+            auto data = ReadTopicData(env, reader, "/Root/topic", proxy);
             UNIT_ASSERT_VALUES_EQUAL(data.Messages.size(), 1);
 
             const auto& msg = data.Messages.at(0);
@@ -664,7 +811,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
 
         TActorId newReader;
         do {
-            newReader = CreateTopicReader(env, "/Root/topic");
+            newReader = CreateTopicReader(env, "/Root/topic", proxy);
             // wait next event
             env.SendAsync(newReader, new TEvYdbProxy::TEvReadTopicRequest(TEvYdbProxy::TReadTopicSettings()));
 
@@ -686,17 +833,88 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
         } while (true);
 
         UNIT_ASSERT(NTestHelpers::WriteTopic(env, "/Root/topic", "message-1"));
-        {
-            auto data = ReadTopicData(env, newReader, "/Root/topic");
-            UNIT_ASSERT(data.Messages.size() >= 1);
 
-            for (int i = data.Messages.size() - 1; i >= 0; --i) {
-                const auto offset = i + int(data.Messages.size() == 1);
-                const auto& msg = data.Messages.at(i);
-                UNIT_ASSERT_VALUES_EQUAL(msg.GetOffset(), offset);
-                UNIT_ASSERT_VALUES_EQUAL(msg.GetData(), Sprintf("message-%i", offset));
+        // The new reader can start before the old reader's commit completes.
+        // In that case message-0 is redelivered, possibly in its own batch.
+        ui64 nextOffset = 0;
+        for (ui32 batch = 0; batch < 2 && nextOffset < 2; ++batch) {
+            auto data = ReadTopicData(env, newReader, "/Root/topic", proxy);
+            UNIT_ASSERT(!data.Messages.empty());
+            if (batch == 0) {
+                nextOffset = data.Messages.front().GetOffset();
+                UNIT_ASSERT_LE(nextOffset, 1);
+            }
+            for (const auto& msg : data.Messages) {
+                UNIT_ASSERT_LT(nextOffset, 2);
+                UNIT_ASSERT_VALUES_EQUAL(msg.GetOffset(), nextOffset);
+                UNIT_ASSERT_VALUES_EQUAL(msg.GetData(), TStringBuilder() << "message-" << nextOffset);
+                ++nextOffset;
             }
         }
+        UNIT_ASSERT_VALUES_EQUAL(nextOffset, 2);
+    }
+
+    Y_UNIT_TEST_TWIN(ReadBadTopicData, Local) {
+        TEnv env;
+
+        const auto proxy = Local
+            ? env.GetRuntime().Register(CreateLocalYdbProxy(env.GetDatabase()))
+            : env.GetYdbProxy();
+
+        // create topic
+        {
+            auto settings = NYdb::NTopic::TCreateTopicSettings()
+                .BeginAddConsumer()
+                    .ConsumerName("consumer")
+                .EndAddConsumer();
+
+            auto ev = env.Send<TEvYdbProxy::TEvCreateTopicResponse>(
+                new TEvYdbProxy::TEvCreateTopicRequest("/Root/topic", settings));
+            UNIT_ASSERT(ev);
+            UNIT_ASSERT(ev->Get()->Result.IsSuccess());
+        }
+
+        TActorId reader = CreateTopicReader(env, "/Root/topic", proxy);
+
+        UNIT_ASSERT(NTestHelpers::WriteTopic(env, "/Root/topic",
+                    NYdb::NTopic::TWriteMessage::CompressedMessage(
+                        "baddata",
+                        NYdb::NTopic::ECodec::GZIP,   // GZIP has signature and junk message will be rejected
+                        12345)));
+        env.SendAsync(reader, new TEvYdbProxy::TEvReadTopicRequest(TEvYdbProxy::TReadTopicSettings()));
+
+        {
+            auto ev = env.GetRuntime().template GrabEdgeEventRethrow<TEvYdbProxy::TEvTopicReaderGone>(env.GetSender());
+            UNIT_ASSERT_VALUES_EQUAL(ev->Sender, reader);
+            UNIT_ASSERT(!ev->Get()->Result.IsSuccess());
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Result.GetStatus(), NYdb::EStatus::EXTERNAL_ERROR);
+            UNIT_ASSERT(ev->Get()->FailureKind == TEvYdbProxy::TEvTopicReaderGone::EFailureKind::DataError);
+            const auto issue = ev->Get()->Result.GetIssues().ToOneLineString();
+            UNIT_ASSERT_STRING_CONTAINS(issue, Local ? "topic=/Root/topic" : "topic=topic");
+            UNIT_ASSERT_STRING_CONTAINS(issue, "partition=0");
+            UNIT_ASSERT_STRING_CONTAINS(issue, "offset=0");
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(StartsTopicSessionWithoutReadRequest, Local) {
+        TEnv env;
+
+        const auto proxy = Local
+            ? env.GetRuntime().Register(CreateLocalYdbProxy(env.GetDatabase()))
+            : env.GetYdbProxy();
+
+        auto settings = NYdb::NTopic::TCreateTopicSettings()
+            .BeginAddConsumer()
+                .ConsumerName("consumer")
+            .EndAddConsumer();
+        auto create = env.Send<TEvYdbProxy::TEvCreateTopicResponse>(
+            new TEvYdbProxy::TEvCreateTopicRequest("/Root/topic", settings));
+        UNIT_ASSERT(create->Get()->Result.IsSuccess());
+
+        const auto reader = CreateTopicReader(env, "/Root/topic", proxy);
+        auto started = env.GetRuntime().GrabEdgeEventRethrow<TEvYdbProxy::TEvStartTopicReadingSession>(env.GetSender());
+        UNIT_ASSERT_VALUES_EQUAL(started->Sender, reader);
+        UNIT_ASSERT_VALUES_EQUAL(started->Get()->Result.CommittedOffset, 0);
     }
 
     Y_UNIT_TEST_QUAD(ClientModificationsCommitOffset, enableClientModifications, local) {
@@ -726,6 +944,45 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
         UNIT_ASSERT_VALUES_EQUAL(stats->GetCommittedOffset(), enableClientModifications ? 1 : 0);
     }
 
+    Y_UNIT_TEST_TWIN(ClientModificationsReplicationCommitOffset, local) {
+        // An async replication keeps reading and committing while client modifications are off:
+        // its consumer belongs to the engine, and a blocked commit would stall the replication
+        // instead of the clients. The remote path exempts a feed marked __async_replication in
+        // TReadInitAndAuthActor; the local one has to agree.
+        TEnv env;
+        auto table = env.Send<TEvYdbProxy::TEvCreateTableResponse>(
+            new TEvYdbProxy::TEvCreateTableRequest("/Root/table", NYdb::NTable::TTableBuilder()
+                .AddNullableColumn("key", NYdb::EPrimitiveType::Uint32)
+                .AddNullableColumn("value", NYdb::EPrimitiveType::Utf8)
+                .SetPrimaryKeyColumn("key")
+                .Build(), {}));
+        UNIT_ASSERT_C(table->Get()->Result.IsSuccess(), table->Get()->Result.GetIssues().ToString());
+
+        auto feed = NYdb::NTable::TChangefeedDescription("feed",
+                NYdb::NTable::EChangefeedMode::Updates, NYdb::NTable::EChangefeedFormat::Json)
+            .AddAttribute("__async_replication", "{}");
+        auto altered = env.Send<TEvYdbProxy::TEvAlterTableResponse>(
+            new TEvYdbProxy::TEvAlterTableRequest("/Root/table",
+                NYdb::NTable::TAlterTableSettings().AppendAddChangefeeds(feed)));
+        UNIT_ASSERT_C(altered->Get()->Result.IsSuccess(), altered->Get()->Result.GetIssues().ToString());
+
+        // The controller adds the consumer in a separate alter of the feed's topic.
+        NYdb::NTopic::TAlterTopicSettings consumerSettings;
+        consumerSettings.BeginAddConsumer("consumer").EndAddConsumer();
+        auto consumer = env.Send<TEvYdbProxy::TEvAlterTopicResponse>(
+            new TEvYdbProxy::TEvAlterTopicRequest("/Root/table/feed", consumerSettings));
+        UNIT_ASSERT_C(consumer->Get()->Result.IsSuccess(), consumer->Get()->Result.GetIssues().ToString());
+
+        const auto proxy = local ? env.GetRuntime().Register(CreateLocalYdbProxy(env.GetDatabase())) : env.GetYdbProxy();
+        env.GetRuntime().GetAppData().FeatureFlags.SetEnableClientModifications(false);
+
+        auto commit = env.Send<TEvYdbProxy::TEvCommitOffsetResponse>(proxy,
+            new TEvYdbProxy::TEvCommitOffsetRequest("/Root/table/feed", 0, "consumer", 0,
+                NYdb::NTopic::TCommitOffsetSettings()));
+        UNIT_ASSERT_VALUES_EQUAL_C(commit->Get()->Result.GetStatus(), NYdb::EStatus::SUCCESS,
+            commit->Get()->Result.GetIssues().ToString());
+    }
+
     Y_UNIT_TEST(ClientModificationsLocalAutoCommit) {
         TEnv env;
         auto create = env.Send<TEvYdbProxy::TEvCreateTopicResponse>(
@@ -745,10 +1002,14 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
         UNIT_ASSERT_VALUES_EQUAL(error->Get()->Result.GetStatus(), NYdb::EStatus::PRECONDITION_FAILED);
     }
 
-    Y_UNIT_TEST(ReadNonExistentTopic) {
+    Y_UNIT_TEST_TWIN(ReadNonExistentTopic, Local) {
         TEnv env;
 
-        auto reader = CreateTopicReader(env, "/Root/topic");
+        const auto proxy = Local
+            ? env.GetRuntime().Register(CreateLocalYdbProxy(env.GetDatabase()))
+            : env.GetYdbProxy();
+
+        auto reader = CreateTopicReader(env, "/Root/topic", proxy);
         auto ev = env.Send<TEvYdbProxy::TEvTopicReaderGone>(reader, new TEvYdbProxy::TEvReadTopicRequest(TEvYdbProxy::TReadTopicSettings()));
 
         UNIT_ASSERT(ev);

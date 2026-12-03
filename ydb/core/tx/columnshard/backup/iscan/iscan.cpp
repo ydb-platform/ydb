@@ -340,6 +340,9 @@ public:
 
     void Handle(const TEvPrivate::TEvBackupExportRecordBatch::TPtr& ev) {
         const auto& event = *ev.Get()->Get();
+        if (event.Generation != Generation) {
+            return;
+        }
         DataQueue.emplace(event.Data, event.IsLast);
         ++TotalBatchesReceived;
         Counters.OnBatchReceived();
@@ -357,13 +360,20 @@ public:
             return;
         }
         DrainQueue();
+        if (LastState == NTable::EScan::Final) {
+            SendFinalResult();
+            return;
+        }
         SendIntermediateResult();
         MarkAsLast();
+        if (LastState == NTable::EScan::Final) {
+            SendFinalResult();
+        }
     }
 
     void SendIntermediateResult() {
         if (!CurrentBatch.HasMoreRows() && !CurrentBatch.IsLast && CurrentBatch.NeedResult) {
-            Send(SubscriberActorId, new TEvPrivate::TEvBackupExportRecordBatchResult(false));
+            Send(SubscriberActorId, new TEvPrivate::TEvBackupExportRecordBatchResult(false, Generation));
             CurrentBatch.NeedResult = false;
             ++TotalIntermediateResults;
             Counters.OnIntermediateResultSent();
@@ -387,7 +397,7 @@ public:
                     {"totalBatchesReceived", TotalBatchesReceived},
                     {"totalRowsFed", TotalRowsFed},
                     {"totalIntermediateResults", TotalIntermediateResults});
-                Send(SubscriberActorId, new TEvPrivate::TEvBackupExportRecordBatchResult(true));
+                Send(SubscriberActorId, new TEvPrivate::TEvBackupExportRecordBatchResult(true, Generation));
                 break;
             case NDataShard::EExportOutcome::Error:
                 Counters.OnError();
@@ -447,7 +457,7 @@ public:
             }
 
             FeedRowsToExporter();
-            if (LastState == NTable::EScan::Sleep) {
+            if (LastState == NTable::EScan::Sleep || LastState == NTable::EScan::Final) {
                 return;
             }
         }
@@ -472,6 +482,12 @@ public:
                 Counters.OnRowsFed(rowsFedInBatch);
                 return;
             }
+            if (result == NTable::EScan::Final) {
+                LastState = NTable::EScan::Final;
+                TotalRowsFed += rowsFedInBatch;
+                Counters.OnRowsFed(rowsFedInBatch);
+                return;
+            }
         }
         TotalRowsFed += rowsFedInBatch;
         Counters.OnRowsFed(rowsFedInBatch);
@@ -479,6 +495,22 @@ public:
 
     void Handle(const TEvPrivate::TEvBackupExportState::TPtr& ev) {
         const auto& event = *ev.Get()->Get();
+        if (event.State == NTable::EScan::Reset) {
+            ++Generation;
+            DataQueue = {};
+            CurrentBatch = {};
+            Counters.SetQueueSize(0);
+            Counters.ResetSleeping();
+            LastActivityTime = TInstant::Now();
+
+            // Seek clears the export buffer (including compression and checksums)
+            // and repeats the Ready/Feed handshake with the existing uploader.
+            NTable::TLead lead;
+            LastState = Exporter->Seek(lead, 0);
+            AFL_VERIFY(LastState == NTable::EScan::Feed);
+            Send(SubscriberActorId, new TEvPrivate::TEvBackupExportReset(Generation));
+            return;
+        }
         if (event.State == NTable::EScan::Final) {
             SendFinalResult();
             return;
@@ -532,6 +564,7 @@ private:
     NDataShard::IExport::TTableColumns TableColumns;
     TActorId SubscriberActorId;
     ui64 TxId;
+    ui32 Generation = 0;
     TVector<std::pair<TString, NScheme::TTypeInfo>> ColumnTypes;
 
     TUploaderCounters Counters;

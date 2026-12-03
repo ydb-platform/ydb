@@ -415,6 +415,8 @@ void TSchemeShard::ActivateAfterInitialization(const TActorContext& ctx, TActiva
         CollectLocalIndexMigrations(ctx);
     }
 
+    StartIndexShadowDataRepair(ctx, std::move(opts.TablesWithShadowData));
+
     InitializeStatistics(ctx);
 
     SubscribeToTempTableOwners();
@@ -1797,13 +1799,13 @@ bool TSchemeShard::CheckLocks(const TPathId pathId, const TTxId lockTxId, TStrin
     return true;
 }
 
-bool TSchemeShard::CheckInFlightLimit(TTxState::ETxType txType, TString& errStr) const {
+bool TSchemeShard::CheckInFlightLimit(TTxState::ETxType txType, TString& errStr, ui64 count) const {
     auto it = InFlightLimits.find(txType);
     if (it == InFlightLimits.end()) {
         return true;
     }
 
-    if (it->second != 0 && TabletCounters->Simple()[TxTypeInFlightCounter(txType)].Get() >= it->second) {
+    if (it->second != 0 && TabletCounters->Simple()[TxTypeInFlightCounter(txType)].Get() + count > it->second) {
         errStr = TStringBuilder() << "the limit of operations with type " << TTxState::TypeName(txType)
             << " has been exceeded"
             << ", limit: " << it->second;
@@ -2861,7 +2863,13 @@ void TSchemeShard::PersistTxState(NIceDb::TNiceDb& db, const TOperationId opId) 
     Y_ABORT_UNLESS(txState.TxType != TTxState::TxInvalid);
     Y_ABORT_UNLESS(txState.State != TTxState::Invalid);
     TString extraData;
-    if (txState.TxType == TTxState::TxSplitTablePartition || txState.TxType == TTxState::TxMergeTablePartition) {
+    if (txState.TxType == TTxState::TxDropReplication || txState.TxType == TTxState::TxDropReplicationCascade) {
+        if (txState.ReplicationSourceCleanup != NKikimrReplication::SOURCE_CLEANUP_POLICY_DROP) {
+            NKikimrSchemeOp::TDrop drop;
+            drop.SetReplicationSourceCleanup(txState.ReplicationSourceCleanup);
+            Y_ABORT_UNLESS(drop.SerializeToString(&extraData));
+        }
+    } else if (txState.TxType == TTxState::TxSplitTablePartition || txState.TxType == TTxState::TxMergeTablePartition) {
         Y_ABORT_UNLESS(txState.SplitDescription, "Split Tx must have non-empty split description");
         bool serializeRes = txState.SplitDescription->SerializeToString(&extraData);
         Y_ABORT_UNLESS(serializeRes);
@@ -5195,6 +5203,13 @@ void TSchemeShard::PersistLongIncrementalRestoreOp(NIceDb::TNiceDb& db, const NK
         .Key(op.GetTxId())
         .Update(
             NIceDb::TUpdate<Schema::IncrementalRestoreOperations::Operation>(data));
+    PersistedIncrementalRestoreOps[op.GetTxId()] = TPathId(
+        op.GetBackupCollectionPathId().GetOwnerId(), op.GetBackupCollectionPathId().GetLocalId());
+}
+
+void TSchemeShard::PersistRemoveLongIncrementalRestoreOp(NIceDb::TNiceDb& db, ui64 operationId) {
+    db.Table<Schema::IncrementalRestoreOperations>().Key(operationId).Delete();
+    PersistedIncrementalRestoreOps.erase(operationId);
 }
 
 TTabletId TSchemeShard::GetGlobalHive() const {
@@ -5673,6 +5688,9 @@ void TSchemeShard::Die(const TActorContext &ctx) {
     if (LocalIndexMigratorId) {
         ctx.Send(LocalIndexMigratorId, new TEvents::TEvPoisonPill());
     }
+    if (IndexShadowDataRepairerId) {
+        ctx.Send(IndexShadowDataRepairerId, new TEvents::TEvPoisonPill());
+    }
     for (TActorId schemeUploader : RunningExportSchemeUploaders) {
         ctx.Send(schemeUploader, new TEvents::TEvPoisonPill());
     }
@@ -5681,6 +5699,9 @@ void TSchemeShard::Die(const TActorContext &ctx) {
     }
     for (TActorId schemeQueryExecutor : RunningImportSchemeQueryExecutors) {
         ctx.Send(schemeQueryExecutor, new TEvents::TEvPoisonPill());
+    }
+    for (TActorId restorer : RunningImportKesusRestorers) {
+        ctx.Send(restorer, new TEvents::TEvPoisonPill());
     }
     for (TActorId continuousBackupCleaner : RunningContinuousBackupCleaners) {
         ctx.Send(continuousBackupCleaner, new TEvents::TEvPoisonPill());
@@ -6020,6 +6041,7 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
         HFuncTraced(TEvPrivate::TEvImportSchemeReady, Handle);
         HFuncTraced(TEvPrivate::TEvImportSchemaMappingReady, Handle);
         HFuncTraced(TEvPrivate::TEvImportSchemeQueryResult, Handle);
+        HFuncTraced(TEvPrivate::TEvImportKesusResult, Handle);
         // } // NImport
 
         // namespace NBackup {
@@ -7745,7 +7767,8 @@ void TSchemeShard::RestartPipeTx(TTabletId tabletId, const TActorContext& ctx) {
                             << ", msg cookie: " << msgCookie
                             << ", at schemeshardId: " << TabletID());
 
-            PipeClientCache->Send(ctx, ui64(tabletId),  msg.Type, msg.Data, msgCookie.second);
+            // msg.Materialize() is idempotent
+            PipeClientCache->Send(ctx, ui64(tabletId),  msg.Type, msg.Materialize(), msgCookie.second);
         }
     }
 }
@@ -8168,6 +8191,9 @@ TString TSchemeShard::FillAlterTableTxBody(TPathId pathId, TShardIdx shardIdx, T
             descr->SetFamily(colInfo.Family);
             descr->SetNotNull(colInfo.NotNull);
             descr->SetSetNotNullInProgress(colInfo.SetNotNullInProgress);
+            if (colInfo.DefaultKind == ETableColumnDefaultKind::FromSequence) {
+                descr->SetDefaultFromSequence(colInfo.DefaultValue);
+            }
         }
     }
 

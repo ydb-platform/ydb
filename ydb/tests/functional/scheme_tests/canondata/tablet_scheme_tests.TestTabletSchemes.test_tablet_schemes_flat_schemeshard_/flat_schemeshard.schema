@@ -3315,6 +3315,11 @@
                 "ColumnId": 21,
                 "ColumnName": "IncludeIndexData",
                 "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 22,
+                "ColumnName": "CancelRequestedBy",
+                "ColumnType": "Utf8"
             }
         ],
         "ColumnsDropped": [],
@@ -3341,7 +3346,8 @@
                     18,
                     19,
                     20,
-                    21
+                    21,
+                    22
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -6534,6 +6540,11 @@
                 "ColumnId": 14,
                 "ColumnName": "SanitizedToken",
                 "ColumnType": "Utf8"
+            },
+            {
+                "ColumnId": 15,
+                "ColumnName": "CanRestoreRateLimiterMetering",
+                "ColumnType": "Bool"
             }
         ],
         "ColumnsDropped": [],
@@ -6553,7 +6564,8 @@
                     11,
                     12,
                     13,
-                    14
+                    14,
+                    15
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -6691,6 +6703,16 @@
                 "ColumnId": 22,
                 "ColumnName": "SysView",
                 "ColumnType": "String"
+            },
+            {
+                "ColumnId": 23,
+                "ColumnName": "ReplicationConfig",
+                "ColumnType": "String"
+            },
+            {
+                "ColumnId": 24,
+                "ColumnName": "Kesus",
+                "ColumnType": "String"
             }
         ],
         "ColumnsDropped": [],
@@ -6718,7 +6740,9 @@
                     19,
                     20,
                     21,
-                    22
+                    22,
+                    23,
+                    24
                 ],
                 "RoomID": 0,
                 "Codec": 0,

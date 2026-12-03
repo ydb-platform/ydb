@@ -550,11 +550,14 @@ message TInterconnectConfig {
     optional bool EnableUringSQPOLL = 63 [default = false]; // only effective when UseUring is set
 
     message TV2Config {
+<<<<<<< HEAD
         // Enables negotiation of the v2 session during the handshake. This is the ONLY field of TV2Config
         // that is applied online: it is picked up from a cluster config update without restarting the node
         // (see TInterconnectConfigurator), and affects new handshakes only -- sessions already established
         // keep the version they negotiated. It has no effect unless the node was started with Threads > 0.
         // Every other field here is read once, at startup, and needs a restart to change.
+=======
+>>>>>>> nbs-26-3-1
         optional bool Enable = 1 [default = false];
         optional bool ChecksumEvents = 2 [default = false];
 
@@ -565,11 +568,16 @@ message TInterconnectConfig {
         // If set, this enables event preserialization in IC actor system pool.
         optional bool EnablePreserializeEvents = 4 [default = false];
 
+<<<<<<< HEAD
         // Number of worker threads of ICv2 thread pool (not counting uring internal ones). Zero -- the
         // default -- means the v2 engine is not started at all on this node and v2 can never be negotiated,
         // regardless of Enable. Changing it requires a restart, so a cluster that intends to switch to v2
         // online is first rolled out with Threads set, and then flips Enable through a config update.
         optional uint32 Threads = 5 [default = 0];
+=======
+        // Number of worker threads of ICv2 thread pool (not counting uring internal ones).
+        optional uint32 Threads = 5 [default = 4];
+>>>>>>> nbs-26-3-1
 
         // io_uring rings per v2 shard worker (each ring may own a SQPOLL thread). Default 1 preserves legacy
         // 1:1 ring/worker topology. Raise this when poller-bound; raise Threads when serializer-bound.
@@ -2454,6 +2462,18 @@ message TImmediateControlsConfig {
                 MaxValue: 1,
                 DefaultValue: 1 }];
 
+            optional uint64 EnableKesusExport = 11 [(ControlOptions) = {
+                Description: "Enable Kesus export",
+                MinValue: 0,
+                MaxValue: 1,
+                DefaultValue: 0 }];
+
+            optional uint64 EnableKesusImport = 12 [(ControlOptions) = {
+                Description: "Enable Kesus import",
+                MinValue: 0,
+                MaxValue: 1,
+                DefaultValue: 0 }];
+
         }
 
         optional TBackupToS3Controls S3Controls = 1;
@@ -2775,6 +2795,21 @@ message THiveConfig {
     optional uint64 MaxDeleteTabletInProgress = 90 [default = 100];
     optional uint64 DataCenterChangeReactionPeriod = 91 [default = 300]; // seconds
     repeated THiveTabletAllowedMetrics DefaultTabletAllowedMetrics = 92;
+
+    message TNamedResourceSettings {
+        enum EBalanceMode {
+            NO_BALANCE = 0; // observe only: values are stored and shown, but never trigger tablet moves
+            SATURATION = 1; // balance when some node exceeds its maximum while another one has spare capacity
+            SCATTER = 2; // balance by spread of normalized usage between nodes, like the built-in resources
+        }
+
+        optional string Name = 1; // Resource name, or a prefix ending with '*'. Exact match wins over prefix, longer prefix wins over shorter.
+        optional EBalanceMode BalanceMode = 2; // How the resource is balanced.
+        optional double MinScatterToBalance = 3 [default = 0.5]; // Scatter threshold for SCATTER balance mode, as a normalized fraction.
+        optional uint64 DefaultMaximum = 4; // Node capacity for the resource when the node does not report one. Without it such nodes are ignored when balancing the resource.
+    }
+    repeated TNamedResourceSettings NamedResources = 97; // Settings of named resources (e.g. resource broker queues). Entries override built-in defaults.
+    optional bool TrackResourceBrokerUsage = 100 [default = true]; // Whether Locals track resource broker queue usage and report it as rb/* named resources. When turned off, Locals stop polling the resource broker and reset the usage and queue limits they have reported.
 }
 
 message THealthCheckConfig {
@@ -2910,6 +2945,13 @@ message TColumnShardConfig {
     optional TReadRetryPolicy ReadRetryPolicy = 70;
     optional uint64 BulkUpsertShardWriteChunkLimitBytes = 71 [default = 50331648]; // 48 MiB
     optional bool EnableBulkUpsertValidation = 72 [default = false];
+
+    message TBackupSettings {
+        optional uint32 ExportOperationTimeoutSeconds = 1 [default = 172800]; // 2 days
+        optional uint32 ImportOperationTimeoutSeconds = 2 [default = 172800]; // 2 days
+    }
+
+    optional TBackupSettings BackupSettings = 79;
 }
 
 // Cluster config for the database-wide small-blobs quota. Per-database limits are derived from
@@ -3357,6 +3399,7 @@ message TSystemTabletBackupConfig {
     optional uint32 RetryBackupTimeoutSeconds = 7 [default = 60];
     optional uint32 RetryBackupMaxTimeoutSeconds = 8 [default = 900];
     optional uint32 SnapshotWorkBudgetPercent = 9 [default = 25];
+    optional uint64 MaxGlobalBackupsLimit = 10 [default = 50];
 }
 
 message TClusterDiagnosticsConfig {

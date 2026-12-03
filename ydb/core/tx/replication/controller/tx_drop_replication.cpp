@@ -61,6 +61,17 @@ public:
         }
 
         if (Replication->GetState() == TReplication::EState::Removing) {
+            if (record.GetSourceCleanup() == NKikimrReplication::SOURCE_CLEANUP_POLICY_ABANDON) {
+                NIceDb::TNiceDb db(txc.DB);
+                // An older controller may have admitted this FORCE as ordinary DROP.
+                for (auto* target : Replication->GetTargets()) {
+                    if (target->GetStreamState() != TReplication::EStreamState::Removed) {
+                        target->SetStreamState(TReplication::EStreamState::Removed);
+                        db.Table<Schema::SrcStreams>().Key(Replication->GetId(), target->GetId()).Update(
+                            NIceDb::TUpdate<Schema::SrcStreams::State>(target->GetStreamState()));
+                    }
+                }
+            }
             Replication->SetDropOp(PubEv->Sender, std::make_pair(opId.GetTxId(), opId.GetPartId()));
             return true;
         }
@@ -80,13 +91,19 @@ public:
 
             target->Shutdown(ctx);
 
-            target->SetStreamState(TReplication::EStreamState::Removing);
+            target->SetStreamState(record.GetSourceCleanup() == NKikimrReplication::SOURCE_CLEANUP_POLICY_ABANDON
+                ? TReplication::EStreamState::Removed
+                : TReplication::EStreamState::Removing);
             db.Table<Schema::SrcStreams>().Key(Replication->GetId(), tid).Update(
                 NIceDb::TUpdate<Schema::SrcStreams::State>(target->GetStreamState())
             );
 
-            if (record.GetCascade()) {
-                target->SetDstState(TReplication::EDstState::Removing);
+            if (record.GetCascade() || target->GetKind() == TReplication::ETargetKind::Topic) {
+                if (!record.GetCascade() && target->GetKind() == TReplication::ETargetKind::Topic) {
+                    target->SetDstState(TReplication::EDstState::Alter);
+                } else {
+                    target->SetDstState(TReplication::EDstState::Removing);
+                }
                 db.Table<Schema::Targets>().Key(Replication->GetId(), tid).Update(
                     NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState())
                 );
@@ -133,6 +150,7 @@ public:
             Result = MakeHolder<IEventHandle>(op->Sender, ctx.SelfID, ev.Release());
         }
 
+        Replication->Shutdown(ctx);
         Self->Remove(rid);
         Replication.Reset();
 

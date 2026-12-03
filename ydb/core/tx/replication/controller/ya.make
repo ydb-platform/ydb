@@ -1,11 +1,13 @@
 LIBRARY()
 
 PEERDIR(
+    ydb/core/backup/common
     ydb/core/base
     ydb/core/discovery
     ydb/core/engine/minikql
     ydb/core/kqp/common/events
     ydb/services/scheme_secret
+    ydb/core/persqueue/public/schema
     ydb/core/protos
     ydb/core/tablet
     ydb/core/tablet_flat
@@ -16,9 +18,13 @@ PEERDIR(
     ydb/core/tx/tx_allocator_client
     ydb/core/util
     ydb/core/ydb_convert
+    ydb/public/api/protos
+    ydb/public/sdk/cpp/src/client/proto
     ydb/services/metadata
     yql/essentials/public/issue
     library/cpp/json
+    library/cpp/html/pcdata
+    library/cpp/string_utils/url
 )
 
 SRCS(
@@ -29,6 +35,7 @@ SRCS(
     event_util.cpp
     lag_provider.cpp
     logging.cpp
+    monitoring.cpp
     nodes_manager.cpp
     private_events.cpp
     replication.cpp
@@ -42,9 +49,11 @@ SRCS(
     target_base.cpp
     target_discoverer.cpp
     target_table.cpp
+    target_topic.cpp
     target_transfer.cpp
     target_with_stream.cpp
     tenant_resolver.cpp
+    topic_mirror.cpp
     tx_assign_tx_id.cpp
     tx_alter_dst_result.cpp
     tx_alter_replication.cpp
@@ -64,6 +73,8 @@ SRCS(
     tx_resolve_resource_id_result.cpp
     tx_resolve_secret_result.cpp
     tx_worker_error.cpp
+    tx_source_offset_report.cpp
+    worker_lag_expiry_queue.cpp
 )
 
 GENERATE_ENUM_SERIALIZATION(replication.h)
@@ -73,6 +84,7 @@ YQL_LAST_ABI_VERSION()
 END()
 
 RECURSE_FOR_TESTS(
+    ut_attachment_lifecycle
     ut_assign_tx_id
     ut_dst_creator
     ut_replication

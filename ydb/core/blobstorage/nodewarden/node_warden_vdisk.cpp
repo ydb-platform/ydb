@@ -38,8 +38,17 @@ namespace NKikimr::NStorage {
 
         if (vdisk.RuntimeData) {
             vdiskRunning = true;
+            TActorId recipient = vdisk.GetVDiskServiceId();
+            if (!vdisk.RuntimeData->DDisk) {
+                recipient = vdisk.RuntimeData->ActorId;
+                vdisk.ShutdownActorId = recipient;
+            }
             vdisk.TIntrusiveListItem<TVDiskRecord, TGroupRelationTag>::Unlink();
+<<<<<<< HEAD
             TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, vdisk.RuntimeData->ActorId, {}, nullptr, 0));
+=======
+            TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, recipient, {}, nullptr, 0));
+>>>>>>> nbs-26-3-1
             vdisk.RuntimeData.reset();
         }
 
@@ -61,7 +70,7 @@ namespace NKikimr::NStorage {
         vdisk.ScrubCookie = 0; // disable reception of Scrub messages from this disk
         vdisk.ScrubCookieForController = 0; // and from controller too
         vdisk.Status = NKikimrBlobStorage::EVDiskStatus::ERROR;
-        vdisk.ShutdownPending = vdiskRunning; // Shutdown pending only if VDisk was running before poison
+        vdisk.ShutdownPending = vdiskRunning || static_cast<bool>(vdisk.ShutdownActorId);
         VDiskStatusChanged = true;
     }
 
@@ -94,6 +103,14 @@ namespace NKikimr::NStorage {
             return;
         }
 
+        // A removed slot can be recreated while its old incarnation drains.
+        for (const auto& [actorId, slot] : VDiskIdByActor) {
+            if (slot == vslotId) {
+                vdisk.ShutdownPending = true;
+                vdisk.ShutdownActorId = actorId;
+                break;
+            }
+        }
         if (vdisk.ShutdownPending) {
             vdisk.RestartAfterShutdown = true;
             return;
@@ -428,7 +445,10 @@ namespace NKikimr::NStorage {
 
         const TActorId actorId = as->Register(actor.release(), TMailboxType::Revolving, AppData()->SystemPoolId);
         as->RegisterLocalService(vdiskServiceId, actorId);
-        VDiskIdByActor.try_emplace(actorId, vslotId);
+        // DDisk actors on this branch do not send TEvGone to NodeWarden.
+        if (!ddisk) {
+            VDiskIdByActor.try_emplace(actorId, vslotId);
+        }
 
         YDB_LOG_DEBUG("StartLocalVDiskActor done",
             {"marker", "NW24"},
@@ -450,7 +470,10 @@ namespace NKikimr::NStorage {
         vdisk.RuntimeData.emplace(TVDiskRecord::TRuntimeData{
             .GroupInfo = groupInfo,
             .ActorId = actorId,
+<<<<<<< HEAD
             .ServiceId = vdiskServiceId,
+=======
+>>>>>>> nbs-26-3-1
             .OrderNumber = groupInfo->GetOrderNumber(TVDiskIdShort(vdiskId)),
             .DonorMode = donorMode,
             .ReadOnly = readOnly,
@@ -467,15 +490,18 @@ namespace NKikimr::NStorage {
 
     void TNodeWarden::HandleGone(STATEFN_SIG) {
         if (const auto it = VDiskIdByActor.find(ev->Sender); it != VDiskIdByActor.end()) {
-            if (const auto jt = LocalVDisks.find(it->second); jt != LocalVDisks.end()) {
+            const TVSlotId slot = it->second;
+            VDiskIdByActor.erase(it);
+            if (const auto jt = LocalVDisks.find(slot); jt != LocalVDisks.end()) {
                 TVDiskRecord& vdisk = jt->second;
-                Y_ABORT_UNLESS(vdisk.ShutdownPending);
-                vdisk.ShutdownPending = false;
-                if (std::exchange(vdisk.RestartAfterShutdown, false)) {
-                    StartLocalVDiskActor(vdisk);
+                if (vdisk.ShutdownActorId == ev->Sender) {
+                    vdisk.ShutdownActorId = {};
+                    vdisk.ShutdownPending = false;
+                    if (std::exchange(vdisk.RestartAfterShutdown, false)) {
+                        StartLocalVDiskActor(vdisk);
+                    }
                 }
             }
-            VDiskIdByActor.erase(it);
         }
     }
 
@@ -533,7 +559,12 @@ namespace NKikimr::NStorage {
         if (!vdisk.GetDoDestroy() && vdisk.GetEntityStatus() != NKikimrBlobStorage::EEntityStatus::DESTROY) {
             const ui32 groupId = vdisk.GetVDiskID().GetGroupID();
             if (TGroupID(groupId).ConfigurationType() == EGroupConfigurationType::Dynamic) {
-                Groups[groupId].MustSubscribe = true;
+                if (!std::exchange(Groups[groupId].MustSubscribe, true) && PipeClientId) {
+                    // A delayed placement may arrive after RegisterNode has omitted this group.
+                    // Subscribe on the current pipe as well as on subsequent reconnects.
+                    SendToController(std::make_unique<TEvBlobStorage::TEvControllerGetGroup>(
+                        LocalNodeId, &groupId, &groupId + 1));
+                }
             }
         }
 

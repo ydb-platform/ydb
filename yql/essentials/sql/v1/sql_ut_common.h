@@ -4701,6 +4701,31 @@ Y_UNIT_TEST(AlterTableAlterIndexSetLocalBloomFppIsCorrect) {
     UNIT_ASSERT_C(result.IsOk(), result.Issues.ToString());
 }
 
+Y_UNIT_TEST(CreateAsyncReplicationBootstrapIsCorrect) {
+    const auto result = SqlToYql(R"(
+        USE ydb;
+        CREATE ASYNC REPLICATION r FOR `src` AS `dst`
+        WITH (CONNECTION_STRING = "grpc://localhost:2135/?database=/local", BOOTSTRAP = "SWITCHOVER");
+    )");
+    UNIT_ASSERT_C(result.IsOk(), result.Issues.ToString());
+    UNIT_ASSERT_C(result.Root->ToString().Contains("bootstrap"), result.Root->ToString());
+}
+
+Y_UNIT_TEST(CreateAsyncReplicationBootstrapRequiresString) {
+    ExpectFailWithError(R"(
+        USE ydb;
+        CREATE ASYNC REPLICATION r FOR `src` AS `dst`
+        WITH (CONNECTION_STRING = "grpc://localhost:2135/?database=/local", BOOTSTRAP = TRUE);
+    )", "<main>:4:89: Error: Literal of String type is expected for BOOTSTRAP\n");
+}
+
+Y_UNIT_TEST(AlterAsyncReplicationBootstrapIsNotSupported) {
+    ExpectFailWithError(R"(
+        USE ydb;
+        ALTER ASYNC REPLICATION r SET (BOOTSTRAP = "SWITCHOVER");
+    )", "<main>:3:52: Error: BOOTSTRAP is not supported in ALTER\n");
+}
+
 Y_UNIT_TEST(AlterTableAlterIndexResetReadReplicasSettingsIsNotSupported) {
     ExpectFailWithError("USE ydb;   ALTER TABLE table ALTER INDEX index RESET (READ_REPLICAS_SETTINGS)",
                         "<main>:1:55: Error: READ_REPLICAS_SETTINGS reset is not supported\n");
@@ -5414,6 +5439,89 @@ Y_UNIT_TEST(CreateAsyncReplicationParseSecretPathsCorrect) {
     UNIT_ASSERT_VALUES_EQUAL(1, elementStat["Write"]);
 }
 
+Y_UNIT_TEST(CreateAsyncReplicationAvailabilityPeriod) {
+    for (const auto& value : {"'UNLIMITED'", "'unlimited'", "Interval('PT0.000001S')", "Interval('PT10.001S')"}) {
+        const auto res = SqlToYql(TStringBuilder()
+                                  << "USE plato; CREATE ASYNC REPLICATION MyReplication FOR table1 AS table2 "
+                                  << "WITH (AVAILABILITY_PERIOD = " << value << ");");
+        UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+        TVerifyLineFunc verifyLine = [](const TString& word, const TString& line) {
+            if (word == "Write") {
+                UNIT_ASSERT_STRING_CONTAINS(line, "availability_period");
+            }
+        };
+        TWordCountHive elementStat = {{TString("Write"), 0}};
+        VerifyProgram(res, elementStat, verifyLine);
+        UNIT_ASSERT_VALUES_EQUAL(1, elementStat["Write"]);
+    }
+}
+
+Y_UNIT_TEST(CreateAsyncReplicationInvalidAvailabilityPeriod) {
+    for (const auto& value : {"'FOREVER'", "1", "TRUE", "NULL"}) {
+        const auto res = SqlToYql(TStringBuilder()
+                                  << "USE plato; CREATE ASYNC REPLICATION MyReplication FOR table1 AS table2 "
+                                  << "WITH (AVAILABILITY_PERIOD = " << value << ");");
+        UNIT_ASSERT(!res.IsOk());
+    }
+}
+
+Y_UNIT_TEST(CreateAsyncReplicationDuplicateAvailabilityPeriod) {
+    const auto res = SqlToYql("USE plato; CREATE ASYNC REPLICATION MyReplication FOR table1 AS table2 "
+                              "WITH (AVAILABILITY_PERIOD = 'UNLIMITED', availability_period = Interval('PT1S'));");
+    UNIT_ASSERT(!res.IsOk());
+    UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "Duplicate replication setting");
+}
+
+Y_UNIT_TEST(AlterAsyncReplicationAvailabilityPeriod) {
+    const auto res = SqlToYql("USE plato; ALTER ASYNC REPLICATION MyReplication SET (AVAILABILITY_PERIOD = 'UNLIMITED');");
+    UNIT_ASSERT(!res.IsOk());
+    UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "AVAILABILITY_PERIOD is not supported in ALTER");
+}
+
+Y_UNIT_TEST(CreateAsyncReplicationInitialScan) {
+    for (const auto& value : {"TRUE", "FALSE", "true", "false"}) {
+        const auto res = SqlToYql(TStringBuilder()
+                                  << "USE plato; CREATE ASYNC REPLICATION MyReplication FOR table1 AS table2 "
+                                  << "WITH (INITIAL_SCAN = " << value << ");");
+        UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+
+        TVerifyLineFunc verifyLine = [&](const TString& word, const TString& line) {
+            if (word == "Write") {
+                UNIT_ASSERT_STRING_CONTAINS(line, TStringBuilder()
+                                                      << "'('\"initial_scan\" (Bool '\"" << to_lower(TString(value)) << "\"))");
+            }
+        };
+        TWordCountHive elementStat = {{TString("Write"), 0}};
+        VerifyProgram(res, elementStat, verifyLine);
+        UNIT_ASSERT_VALUES_EQUAL(1, elementStat["Write"]);
+    }
+}
+
+Y_UNIT_TEST(CreateAsyncReplicationInvalidInitialScan) {
+    for (const auto& value : {"\"true\"", "1", "NULL", "TRUE AND FALSE"}) {
+        const auto res = SqlToYql(TStringBuilder()
+                                  << "USE plato; CREATE ASYNC REPLICATION MyReplication FOR table1 AS table2 "
+                                  << "WITH (INITIAL_SCAN = " << value << ");");
+        UNIT_ASSERT(!res.IsOk());
+        UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "Literal of Bool type is expected for INITIAL_SCAN");
+    }
+}
+
+Y_UNIT_TEST(CreateAsyncReplicationDuplicateInitialScan) {
+    const auto res = SqlToYql(
+        "USE plato; CREATE ASYNC REPLICATION MyReplication FOR table1 AS table2 "
+        "WITH (INITIAL_SCAN = TRUE, initial_scan = FALSE);");
+    UNIT_ASSERT(!res.IsOk());
+    UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "Duplicate replication setting: initial_scan");
+}
+
+Y_UNIT_TEST(AlterAsyncReplicationInitialScan) {
+    const auto res = SqlToYql(
+        "USE plato; ALTER ASYNC REPLICATION MyReplication SET (INITIAL_SCAN = TRUE);");
+    UNIT_ASSERT(!res.IsOk());
+    UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "INITIAL_SCAN is not supported in ALTER");
+}
+
 Y_UNIT_TEST(CreateAsyncReplicationUnsupportedSettings) {
     const auto settings = THashMap<TString, TString>{
         {"STATE", "DONE"},
@@ -5665,45 +5773,70 @@ Y_UNIT_TEST(AsyncReplicationInvalidSettings) {
     UNIT_ASSERT_NO_DIFF(Err2Str(res), "<main>:3:62: Error: Unknown replication setting: FOO\n");
 }
 
-Y_UNIT_TEST(DropAsyncReplicationParseCorrect) {
-    auto req = R"(
-            USE plato;
-            DROP ASYNC REPLICATION MyReplication;
-        )";
-    auto res = SqlToYql(req);
-    UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+Y_UNIT_TEST(DropAsyncReplicationModes) {
+    for (const auto& [query, mode] : {
+             std::pair{"USE plato; DROP ASYNC REPLICATION MyReplication;", "drop"},
+             std::pair{"USE plato; DROP ASYNC REPLICATION MyReplication CASCADE;", "dropCascade"},
+             std::pair{"USE plato; DROP ASYNC REPLICATION MyReplication FORCE;", "dropForce"},
+             std::pair{"USE plato; DROP ASYNC REPLICATION MyReplication CASCADE FORCE;", "dropCascadeForce"}}) {
+        const auto res = SqlToYql(query);
+        UNIT_ASSERT_C(res.IsOk(), TStringBuilder() << query << ": " << Err2Str(res));
 
-    TVerifyLineFunc verifyLine = [](const TString& word, const TString& line) {
-        if (word == "Write") {
-            UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("MyReplication"));
-            UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("drop"));
-        }
-    };
+        TVerifyLineFunc verifyLine = [mode](const TString& word, const TString& line) {
+            if (word == "Write") {
+                UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("MyReplication"));
+                UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find(TStringBuilder() << "('mode '" << mode << ")"));
+            }
+        };
 
-    TWordCountHive elementStat = {{TString("Write"), 0}};
-    VerifyProgram(res, elementStat, verifyLine);
-
-    UNIT_ASSERT_VALUES_EQUAL(1, elementStat["Write"]);
+        TWordCountHive elementStat = {{TString("Write"), 0}};
+        VerifyProgram(res, elementStat, verifyLine);
+        UNIT_ASSERT_VALUES_EQUAL(1, elementStat["Write"]);
+    }
 }
 
-Y_UNIT_TEST(DropAsyncReplicationCascade) {
-    auto req = R"(
-            USE plato;
-            DROP ASYNC REPLICATION MyReplication CASCADE;
-        )";
-    auto res = SqlToYql(req);
+Y_UNIT_TEST(DropAsyncReplicationForceRejectsUnsupportedForms) {
+    for (const auto* query : {
+             "USE plato; DROP ASYNC REPLICATION MyReplication FORCE CASCADE;",
+             "USE plato; DROP ASYNC REPLICATION MyReplication FORCE FORCE;",
+             "USE plato; DROP ASYNC REPLICATION MyReplication WITH (FORCE = TRUE);",
+             "USE plato; DROP ASYNC REPLICATION MyReplication WITH (FORCE = FALSE);",
+             "USE plato; DROP TRANSFER MyTransfer FORCE;",
+             "USE plato; DROP TABLE MyTable FORCE;"}) {
+        const auto res = SqlToYql(query);
+        UNIT_ASSERT_C(!res.IsOk(), query);
+    }
+}
+
+Y_UNIT_TEST(ForceRemainsAnUnquotedIdentifier) {
+    for (const auto* query : {
+             "SELECT fOrCe FROM plato.Input;",
+             "SELECT value AS fOrCe FROM plato.Input;",
+             "SELECT * FROM plato.fOrCe AS fOrCe;",
+             "USE ydb; CREATE TABLE fOrCe (fOrCe Uint64, PRIMARY KEY (fOrCe));",
+             "USE plato; DROP ASYNC REPLICATION fOrCe;",
+             "USE plato; DROP ASYNC REPLICATION fOrCe FORCE;",
+             "USE plato; CREATE TOPIC fOrCe (CONSUMER fOrCe);",
+             "USE plato; ALTER TOPIC fOrCe ADD CONSUMER fOrCe;"}) {
+        const auto res = SqlToYql(query);
+        UNIT_ASSERT_C(res.IsOk(), TStringBuilder() << query << ": " << Err2Str(res));
+    }
+}
+
+Y_UNIT_TEST(ForceConsumerReferencesRequireQuoting) {
+    const auto res = SqlToYql("USE plato; ALTER TOPIC t DROP CONSUMER `fOrCe`;");
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+    ExpectFailWithFuzzyError(
+        "USE plato; ALTER TOPIC t DROP CONSUMER fOrCe;",
+        "Error: (mismatched input|extraneous input|no viable alternative at input).*fOrCe");
+}
 
-    TVerifyLineFunc verifyLine = [](const TString& word, const TString& line) {
-        if (word == "Write") {
-            UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("dropCascade"));
-        }
-    };
-
-    TWordCountHive elementStat = {{TString("Write"), 0}};
-    VerifyProgram(res, elementStat, verifyLine);
-
-    UNIT_ASSERT_VALUES_EQUAL(1, elementStat["Write"]);
+Y_UNIT_TEST(ForceRowPatternVariablesRequireQuoting) {
+    const auto res = SqlToYql("USE plato; SELECT * FROM Input MATCH_RECOGNIZE (PATTERN (`fOrCe`) DEFINE `fOrCe` AS true);");
+    UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+    ExpectFailWithFuzzyError(
+        "USE plato; SELECT * FROM Input MATCH_RECOGNIZE (PATTERN (fOrCe) DEFINE fOrCe AS true);",
+        "Error: (mismatched input|extraneous input|no viable alternative at input).*fOrCe");
 }
 
 Y_UNIT_TEST(PragmaCompactGroupBy) {
@@ -9068,7 +9201,7 @@ Y_UNIT_TEST(MultilineComments) {
 #if ANTLR_VER == 3
     UNIT_ASSERT_NO_DIFF(Err2Str(res), "<main>:4:0: Error: Unexpected token '*' : cannot match to any predicted input...\n\n");
 #else
-    UNIT_ASSERT_NO_DIFF(Err2Str(res), "<main>:4:0: Error: mismatched input '*' expecting {<EOF>, ';', '(', '$', ALTER, ANALYZE, BACKUP, BATCH, COMBINE, COMMIT, CREATE, DECLARE, DEFINE, DELETE, DISCARD, DO, DROP, EVALUATE, EXPLAIN, EXPORT, FOR, FROM, GRANT, IF, IMPORT, INSERT, MATERIALIZE, PARALLEL, PRAGMA, PROCESS, REDUCE, REPLACE, RESTORE, REVOKE, ROLLBACK, SELECT, SHOW, TRUNCATE, UPDATE, UPSERT, USE, VALUES, WITH}\n");
+    UNIT_ASSERT_NO_DIFF(Err2Str(res), "<main>:4:0: Error: mismatched input '*' expecting {<EOF>, ';', '(', '$', ALTER, ANALYZE, BACKUP, BATCH, CHECKSUM, COMBINE, COMMIT, CREATE, DECLARE, DEFINE, DELETE, DISCARD, DO, DROP, EVALUATE, EXPLAIN, EXPORT, FOR, FROM, GRANT, IF, IMPORT, INSERT, MATERIALIZE, PARALLEL, PRAGMA, PROCESS, REDUCE, REPLACE, RESTORE, REVOKE, ROLLBACK, SELECT, SHOW, TRUNCATE, UPDATE, UPSERT, USE, VALUES, WITH}\n");
 #endif
     res = SqlToYqlWithAnsiLexer(req);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
@@ -11605,6 +11738,105 @@ Y_UNIT_TEST(AlterCacheModeFieldRedefinition) {
     UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "Redefinition of CACHE_MODE setting");
 }
 } // Y_UNIT_TEST_SUITE(ColumnFamily)
+
+Y_UNIT_TEST_SUITE(ChecksumTable) {
+Y_UNIT_TEST(DefaultAndAlgorithms) {
+    for (const TString algorithm : {"CityHash64", "CityHash128", "Sha256"}) {
+        const auto result = SqlToYql("CHECKSUM TABLE plato.Input WITH (ALGORITHM = \"" + algorithm + "\");", 10, "kikimr");
+        UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
+        const auto ast = GetPrettyPrint(result);
+        UNIT_ASSERT_STRING_CONTAINS(ast, "KiChecksumTable!");
+        UNIT_ASSERT(!ast.Contains("Read!"));
+        UNIT_ASSERT_STRING_CONTAINS(ast, algorithm);
+        UNIT_ASSERT(!ast.Contains("Aggregate"));
+    }
+    const auto result = SqlToYql("CHECKSUM TABLE plato.Input;", 10, "kikimr");
+    UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
+    UNIT_ASSERT(!GetPrettyPrint(result).Contains("CityHash64"));
+}
+
+Y_UNIT_TEST(AlgorithmValidationBelongsToProvider) {
+    for (const TString algorithm : {"Unknown", "sha256"}) {
+        const auto result = SqlToYql("CHECKSUM TABLE plato.Input WITH (ALGORITHM = '" + algorithm + "');", 10, "kikimr");
+        UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
+        UNIT_ASSERT_STRING_CONTAINS(GetPrettyPrint(result), algorithm);
+    }
+}
+
+Y_UNIT_TEST(SystemColumnPrefixesArePassedToProvider) {
+    NSQLTranslation::TTranslationSettings settings;
+    settings.ExtraSystemColumnPrefixes = {"__ydb_row_id", "__internal_"};
+    const auto result = SqlToYqlWithMode("CHECKSUM TABLE plato.Input;", NSQLTranslation::ESqlMode::QUERY,
+                                         10, "kikimr", EDebugOutput::None, false, settings);
+    UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
+    const auto ast = GetPrettyPrint(result);
+    UNIT_ASSERT_STRING_CONTAINS(ast, "KiChecksumTable!");
+    UNIT_ASSERT_STRING_CONTAINS(ast, "__ydb_row_id");
+    UNIT_ASSERT_STRING_CONTAINS(ast, "__internal_");
+    UNIT_ASSERT(!ast.Contains("RemoveSystemMembers"));
+    UNIT_ASSERT(!ast.Contains("RemovePrefixMembers"));
+}
+
+Y_UNIT_TEST(ContextReadHintsArePreserved) {
+    const auto result = SqlToYql("PRAGMA DirectRead; CHECKSUM TABLE plato.Input;", 10, "kikimr");
+    UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
+    const auto ast = GetPrettyPrint(result);
+    UNIT_ASSERT_STRING_CONTAINS(ast, "KiChecksumTable!");
+    UNIT_ASSERT_STRING_CONTAINS(ast, "directread");
+}
+
+Y_UNIT_TEST(TableReferencesAndOptionCase) {
+    for (const TString query : {
+             "USE plato; CHECKSUM TABLE Input;",
+             "CHECKSUM TABLE plato.`path with spaces` WITH (algorithm = 'Sha256');",
+             "USE plato; DECLARE $table AS String; CHECKSUM TABLE $table WITH (aLgOrItHm = 'CityHash128',);",
+             "USE plato; PRAGMA TablePathPrefix = '/Root'; CHECKSUM TABLE my_table;"}) {
+        const auto result = SqlToYql(query, 10, "kikimr");
+        UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
+    }
+    const auto result = SqlToYqlWithAnsiLexer("CHECKSUM TABLE plato.\"my table\" WITH (ALGORITHM = 'Sha256');", 10, "kikimr");
+    UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
+}
+
+Y_UNIT_TEST(InvalidOptions) {
+    for (const auto& [options, error] : TVector<std::pair<TString, TString>>{
+             {"UNKNOWN = 'Sha256'", "Unknown CHECKSUM TABLE setting"},
+             {"ALGORITHM = 'Sha256', algorithm = 'CityHash64'", "Duplicate CHECKSUM TABLE setting"},
+             {"ALGORITHM = 1", "CHECKSUM TABLE ALGORITHM value should be a string literal"},
+             {"ALGORITHM = Sha256", "CHECKSUM TABLE ALGORITHM value should be a string literal"}}) {
+        const auto result = SqlToYql("CHECKSUM TABLE plato.Input WITH (" + options + ");");
+        UNIT_ASSERT(!result.IsOk());
+        UNIT_ASSERT_STRING_CONTAINS(Err2Str(result), error);
+    }
+    for (const TString options : {"ALGORITHM = $algorithm", "ALGORITHM = 'Sha' || '256'"}) {
+        const auto result = SqlToYql("$algorithm = 'Sha256'; CHECKSUM TABLE plato.Input WITH (" + options + ");");
+        UNIT_ASSERT(!result.IsOk());
+    }
+}
+
+Y_UNIT_TEST(ChecksumRemainsAnIdentifier) {
+    const auto result = SqlToYql("SELECT checksum AS checksum FROM plato.checksum;");
+    UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
+}
+
+Y_UNIT_TEST(RejectsOtherProviders) {
+    for (const TString provider : {"yt", "solomon"}) {
+        const auto result = SqlToYql("CHECKSUM TABLE plato.Input;", 10, provider);
+        UNIT_ASSERT(!result.IsOk());
+        UNIT_ASSERT_STRING_CONTAINS(Err2Str(result), "CHECKSUM TABLE");
+        UNIT_ASSERT_STRING_CONTAINS(Err2Str(result), provider);
+    }
+}
+
+Y_UNIT_TEST(RejectsViewAndSubqueryDefinitions) {
+    for (const auto mode : {NSQLTranslation::ESqlMode::LIMITED_VIEW, NSQLTranslation::ESqlMode::SUBQUERY}) {
+        const auto result = SqlToYqlWithMode("CHECKSUM TABLE plato.Input;", mode);
+        UNIT_ASSERT(!result.IsOk());
+        UNIT_ASSERT_STRING_CONTAINS(Err2Str(result), "CHECKSUM TABLE statement is not supported");
+    }
+}
+
+} // Y_UNIT_TEST_SUITE(ChecksumTable)
 
 Y_UNIT_TEST_SUITE(Transfer) {
 Y_UNIT_TEST(Lambda) {

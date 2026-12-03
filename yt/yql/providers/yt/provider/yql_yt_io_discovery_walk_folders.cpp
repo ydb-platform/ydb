@@ -362,7 +362,7 @@ void ParseNameAttributesPickledList(TStringBuf pickledTupleList, std::function<v
 
     TScopedAlloc alloc(__LOCATION__);
     TTypeEnvironment env(alloc);
-    TMemoryUsageInfo memInfo("Yt WalkFolders");
+    TMemoryUsageHolder memInfo("Yt WalkFolders");
     THolderFactory holderFactory(alloc.Ref(), memInfo);
 
     TSmallVec<TType*> nodeToResolveWithAttrListTypes;

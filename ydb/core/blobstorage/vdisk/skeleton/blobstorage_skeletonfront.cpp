@@ -1434,8 +1434,10 @@ namespace NKikimr {
 
             TExtQueueClass &extQueue = GetExtQueue(extQueueId);
             NBackpressure::TQueueClientId clientId(msgQoS);
-            std::unique_ptr<IEventHandle> event = extQueue.Enqueue(ctx, std::unique_ptr<IEventHandle>(
-                ev->Forward(SkeletonId).Release()), msgId, cost, *this, clientId);
+            // the same handle goes on to Skeleton
+            ev->Rewrite(ev->Type, SkeletonId);
+            std::unique_ptr<IEventHandle> event = extQueue.Enqueue(ctx, std::unique_ptr<IEventHandle>(ev.Release()),
+                msgId, cost, *this, clientId);
             if (event) {
                 std::shared_ptr<TVDiskSkeletonTrace> trace;
 #if VDISK_SKELETON_TRACE
@@ -2406,7 +2408,7 @@ namespace NKikimr {
             HFunc(TEvGetVDiskSpaceReportRequest, Check)
             HFunc(TEvBlobStorage::TEvMonStreamQuery, HandleRequestWithoutQoS)
             HFunc(TEvBlobStorage::TEvVSync, HandleRequestWithoutQoS)
-            HFunc(TEvBlobStorage::TEvVSyncFull, HandleRequestWithoutQoS)
+            fFunc(TEvBlobStorage::EvVSyncFull, HandleForwardToSkeleton)
             HFunc(TEvBlobStorage::TEvVSyncGuid, HandleRequestWithoutQoS)
             HFunc(TEvBlobStorage::TEvVCheckReadiness, HandleCheckReadiness)
             HFunc(TEvBlobStorage::TEvVCompact, Check)

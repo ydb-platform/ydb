@@ -3,7 +3,7 @@
 #include <yql/essentials/public/udf/udf_value.h>
 #include <util/generic/fwd.h>
 
-namespace arrow {
+namespace arrow { // NOLINT(readability-identifier-naming): external Arrow namespace.
 struct Datum;
 } // namespace arrow
 

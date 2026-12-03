@@ -194,7 +194,7 @@ Y_UNIT_TEST(SingleEpsilonsEliminated) {
 // In the full implementation pattern variables are calculated as lambda predicates on input partition
 // For the sake of simplification, in these tests predicates are replaced with bool literal values,
 // that can be set explicitly in the tests body. So, the values of input rows are irrelevant and not used.
-TMemoryUsageInfo memUsage("MatchedVars");
+TMemoryUsageHolder memUsage("MatchedVars");
 Y_UNIT_TEST(SingleVarAcceptNothing) {
     TScopedAlloc alloc(__LOCATION__);
     THolderFactory holderFactory(alloc.Ref(), memUsage);

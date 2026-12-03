@@ -2912,6 +2912,8 @@ public:
         , ObservedStep(observedStep)
     {}
 
+    bool IsKeyedOperation() const override { return false; }
+
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
         Y_ENSURE(Self->MediatorStateRestoreTxPending);
         Self->MediatorStateRestoreTxPending = false;
@@ -4213,6 +4215,7 @@ void TDataShard::DoPeriodicTasks(const TActorContext &ctx) {
     PruneHnswIndexes();
     CheckHnswBuildGates(ctx);
     UpdateLagCounters(ctx);
+    SetCounter(COUNTER_LOCKS_TRACKING_ONLY, SysLocks.TrackingOnlyLocksCount());
     UpdateChangeExchangeLag(ctx.Now());
     UpdateTableStats(ctx);
     SendPeriodicTableStats(ctx);
@@ -4933,6 +4936,8 @@ public:
         , Ev(std::move(ev))
     { }
 
+    bool IsKeyedOperation() const override { return false; }
+
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
         auto pathId = Ev->Get()->PathId;
         auto it = pathId ? Self->GetUserTables().find(pathId.LocalPathId) : Self->GetUserTables().begin();
@@ -5082,6 +5087,8 @@ public:
         : TTransactionBase(self)
         , Ev(std::move(ev))
     { }
+
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
         auto pathId = Ev->Get()->PathId;

@@ -26,7 +26,7 @@ namespace {
         TServices()
             : FunctionRegistry(CreateFunctionRegistry(CreateBuiltinRegistry()))
             , Alloc(__LOCATION__)
-            , TypeEnv(Alloc)
+            , TypeEnv(Alloc, /*voidWithEffects=*/true)
         {
             Alloc.Release();
         }

@@ -1,4 +1,5 @@
 #include "hnsw_index.h"
+#include <ydb/core/tx/datashard/hnsw/serialization.h>
 
 #include <ydb/core/base/kmeans_clusters.h>
 #include <ydb/library/yql/udfs/common/knn/knn-defines.h>
@@ -25,6 +26,8 @@
 #include <tuple>
 #include <queue>
 #include <cstring>
+#include <istream>
+#include <ostream>
 
 namespace NKikimr::NDataShard {
 
@@ -32,8 +35,9 @@ namespace NKikimr::NDataShard {
 
         using Ydb::Table::VectorIndexSettings;
 
-        // Rough fixed per-node overhead, excluding level-zero neighbor storage.
-        constexpr size_t EstimatedBytesPerNodeOverhead = 256;
+        // Fixed per-row allocation slack for both NMSLIB layouts, key maps,
+        // vector containers and the initial visited list. Links are separate.
+        constexpr size_t EstimatedBytesPerNodeOverhead = 384;
         // Construct synchronously with one NMSLIB worker; the caller controls scheduling.
         constexpr unsigned BuildThreadsPerIndex = 1;
         constexpr ui32 DefaultHnswEfConstruction = 200;
@@ -108,6 +112,9 @@ namespace NKikimr::NDataShard {
                 return Data != nullptr && Dimension > 0;
             }
         };
+
+        using namespace NHnswSerialization;
+        using NKikimrHnsw::TSnapshotHeader;
 
     } // namespace
 
@@ -323,15 +330,15 @@ namespace NKikimr::NDataShard {
                              2 * sizeof(TVersion) + 128);
     }
 
-    class THnswIndex::TImpl {
+    class THnswIndex::TGraph {
     public:
-        TImpl(std::unique_ptr<similarity::Space<float>> space, size_t dimension)
+        TGraph(std::unique_ptr<similarity::Space<float>> space, size_t dimension)
             : Space(std::move(space))
             , Dimension(dimension)
         {
         }
 
-        ~TImpl() {
+        ~TGraph() {
             // Hnsw keeps pointers to Objects, so destroy it before their owners.
             Index.reset();
         }
@@ -342,25 +349,30 @@ namespace NKikimr::NDataShard {
             auto obj = std::make_unique<similarity::Object>(
                 id, /* label */ -1, Dimension * sizeof(float), data);
             KeyBytes += key.size();
+            KeyToIndex.emplace(key, id);
             Keys.push_back(std::move(key));
             Objects.push_back(obj.get());
             OwnedObjects.push_back(std::move(obj));
         }
 
-        bool Build(const VectorIndexSettings& settings, const std::atomic<bool>* cancelled) {
-            ScopedLoggingDisabled quietBuild;
+        void SetSettings(const VectorIndexSettings& settings) {
+            Settings = settings;
+            Settings.set_vector_dimension(Dimension);
+            Connectivity = settings.has_m() ? settings.m() : DefaultHnswM;
             SquaredGraphDistances = settings.metric() == VectorIndexSettings::DISTANCE_EUCLIDEAN;
             CosineDistances = settings.metric() == VectorIndexSettings::DISTANCE_COSINE
                 || settings.metric() == VectorIndexSettings::SIMILARITY_COSINE;
+        }
+
+        bool Build(const VectorIndexSettings& settings, const std::atomic<bool>* cancelled) {
+            ScopedLoggingDisabled quietBuild;
+            SetSettings(settings);
             if (Objects.empty()) {
                 return true; // Empty rebuilt generations still have a searchable journal.
             }
 
             Index = std::make_unique<similarity::Hnsw<float>>(/* PrintProgress */ false, *Space, Objects);
 
-            Connectivity = settings.has_m()
-                               ? settings.m()
-                               : DefaultHnswM;
             similarity::AnyParams buildParams(std::vector<std::string>{
                 "M=" + std::to_string(Connectivity),
                 "efConstruction=" + std::to_string(settings.has_ef_construction()
@@ -381,6 +393,27 @@ namespace NKikimr::NDataShard {
             return true;
         }
 
+        VectorIndexSettings Settings;
+        std::unique_ptr<similarity::Space<float>> Space;
+        size_t Dimension = 0;
+        ui32 Connectivity = DefaultHnswM;
+        bool SquaredGraphDistances = false;
+        bool CosineDistances = false;
+        bool HasZeroVector = false;
+        size_t KeyBytes = 0;
+        std::vector<const similarity::Object*> Objects;
+        std::vector<std::unique_ptr<similarity::Object>> OwnedObjects;
+        std::vector<TString> Keys; // Object::id() -> serialized primary key
+        THashMap<TString, size_t> KeyToIndex;
+        std::unique_ptr<similarity::Hnsw<float>> Index;
+    };
+
+    class THnswIndex::TImpl {
+    public:
+        explicit TImpl(std::shared_ptr<TGraph> graph)
+            : Graph(std::move(graph))
+        {}
+
         THnswSearchResult Search(TStringBuf targetVector, size_t k, TRowVersion readVersion, ui32 efSearch) const {
             THnswSearchResult result;
             if (!CanRead(readVersion)) {
@@ -392,25 +425,25 @@ namespace NKikimr::NDataShard {
             }
 
             auto view = TFloatVectorView::FromSerialized(targetVector);
-            if (!view.IsValid() || view.Dimension != Dimension) {
+            if (!view.IsValid() || view.Dimension != Graph->Dimension) {
                 return result;
             }
 
-            if (CosineDistances && (view.AllZero || HasZeroVector)) {
+            if (Graph->CosineDistances && (view.AllZero || Graph->HasZeroVector)) {
                 result.Covered = false;
                 return result;
             }
 
             std::unique_ptr<const similarity::Object> queryObj(
-                new similarity::Object(-1, -1, Dimension * sizeof(float), view.Data));
+                new similarity::Object(-1, -1, Graph->Dimension * sizeof(float), view.Data));
 
             // Dirty base nodes may hide live candidates, but a large journal
             // must never turn ANN into an ef ~= journal-size traversal.
-            const size_t baseK = Min(k, Keys.size());
-            const size_t graphK = baseK + Min(Min(ChangeCount(), Keys.size() - baseK), Max<size_t>(k, efSearch));
-            similarity::KNNQuery<float> query(*Space, queryObj.get(), static_cast<unsigned>(Max<size_t>(graphK, 1)));
-            if (Index) {
-                Index->SearchWithEf(&query, efSearch);
+            const size_t baseK = Min(k, Graph->Keys.size());
+            const size_t graphK = baseK + Min(Min(ChangeCount(), Graph->Keys.size() - baseK), Max<size_t>(k, efSearch));
+            similarity::KNNQuery<float> query(*Graph->Space, queryObj.get(), static_cast<unsigned>(Max<size_t>(graphK, 1)));
+            if (Graph->Index) {
+                Graph->Index->SearchWithEf(&query, efSearch);
             }
 
             const similarity::KNNQueue<float>* queue = query.Result();
@@ -422,12 +455,12 @@ namespace NKikimr::NDataShard {
             while (!mutableQueue->Empty()) {
                 const float graphDistance = mutableQueue->TopDistance();
                 // CreateIndex uses optimized squared L2 for SpaceLp(2), while
-                // journal scoring through Space returns ordinary L2.
-                const float distance = SquaredGraphDistances ? std::sqrt(graphDistance) : graphDistance;
+                // journal scoring through Graph->Space returns ordinary L2.
+                const float distance = Graph->SquaredGraphDistances ? std::sqrt(graphDistance) : graphDistance;
                 const similarity::Object* obj = mutableQueue->Pop();
                 const size_t idx = static_cast<size_t>(obj->id());
-                if (idx < Keys.size()) {
-                    reversed.emplace_back(Keys[idx], distance);
+                if (idx < Graph->Keys.size()) {
+                    reversed.emplace_back(Graph->Keys[idx], distance);
                 }
             }
 
@@ -450,16 +483,16 @@ namespace NKikimr::NDataShard {
                     add(candidate.first, candidate.second);
                 }
             }
-            if (graphK < Keys.size() && cleanGraphCandidates < k) {
+            if (graphK < Graph->Keys.size() && cleanGraphCandidates < k) {
                 result.Covered = false; // The bounded overfetch could have hidden live rows.
             }
             for (const auto& [key, history] : Changes->Rows) {
                 const auto* visible = THnswIndexChanges::Find(history, readVersion, BaseVersion);
                 if (!visible || !visible->Vector) { continue; }
                 auto deltaView = TFloatVectorView::FromSerialized(*visible->Vector);
-                if (!deltaView.IsValid() || deltaView.Dimension != Dimension) { continue; }
-                if (CosineDistances && deltaView.AllZero) { result.Covered = false; continue; }
-                similarity::Object deltaObj(-1, -1, Dimension * sizeof(float), deltaView.Data);
+                if (!deltaView.IsValid() || deltaView.Dimension != Graph->Dimension) { continue; }
+                if (Graph->CosineDistances && deltaView.AllZero) { result.Covered = false; continue; }
+                similarity::Object deltaObj(-1, -1, Graph->Dimension * sizeof(float), deltaView.Data);
                 add(key, query.DistanceObjLeft(&deltaObj));
             }
             result.Results.reserve(nearest.size());
@@ -472,19 +505,19 @@ namespace NKikimr::NDataShard {
         }
 
         size_t Size() const {
-            return Keys.size();
+            return Graph->Keys.size();
         }
 
         size_t Dim() const {
-            return Dimension;
+            return Graph->Dimension;
         }
 
         ui32 GetConnectivity() const {
-            return Connectivity;
+            return Graph->Connectivity;
         }
 
         size_t GetKeyBytes() const {
-            return KeyBytes;
+            return Graph->KeyBytes;
         }
 
         bool GetVector(TStringBuf key, TString& result, TRowVersion readVersion) const {
@@ -498,10 +531,11 @@ namespace NKikimr::NDataShard {
                 result = *visible->Vector;
                 return true;
             }
-            // Inspection helper; serving queries reads projected cells from LocalDB.
-            const auto it = std::find(Keys.begin(), Keys.end(), key);
-            if (it == Keys.end()) { return false; }
-            const auto* object = OwnedObjects[it - Keys.begin()].get();
+            auto it = Graph->KeyToIndex.find(key);
+            if (it == Graph->KeyToIndex.end()) {
+                return false;
+            }
+            const auto* object = Graph->OwnedObjects[it->second].get();
             result.assign(object->data(), object->datalength());
             result.push_back(static_cast<char>(Format<float>));
             return true;
@@ -509,7 +543,7 @@ namespace NKikimr::NDataShard {
 
         bool Upsert(TString key, TString vector, TRowVersion version) {
             auto view = TFloatVectorView::FromSerialized(vector);
-            if (!view.IsValid() || view.Dimension != Dimension) {
+            if (!view.IsValid() || view.Dimension != Graph->Dimension) {
                 return false;
             }
             Changes->Set(std::move(key), version, std::move(vector));
@@ -536,18 +570,7 @@ namespace NKikimr::NDataShard {
         TRowVersion UpperVersion = TRowVersion::Max();
         std::shared_ptr<THnswIndexChanges> Changes = std::make_shared<THnswIndexChanges>();
 
-    private:
-        std::unique_ptr<similarity::Space<float>> Space;
-        size_t Dimension = 0;
-        ui32 Connectivity = DefaultHnswM;
-        bool SquaredGraphDistances = false;
-        bool CosineDistances = false;
-        bool HasZeroVector = false;
-        size_t KeyBytes = 0;
-        std::vector<const similarity::Object*> Objects;
-        std::vector<std::unique_ptr<similarity::Object>> OwnedObjects;
-        std::vector<TString> Keys; // Object::id() -> serialized primary key
-        std::unique_ptr<similarity::Hnsw<float>> Index;
+        std::shared_ptr<TGraph> Graph;
     };
 
     THnswIndex::THnswIndex(std::unique_ptr<TImpl> impl)
@@ -556,6 +579,120 @@ namespace NKikimr::NDataShard {
     }
 
     THnswIndex::~THnswIndex() = default;
+
+    void THnswIndex::SaveGraph(std::ostream& output) const {
+        TSnapshotStreamBuf buffer(output.rdbuf());
+        std::ostream out(&buffer);
+        out.exceptions(std::ios::badbit | std::ios::failbit);
+        const auto& graph = *Impl->Graph;
+        TSnapshotHeader header;
+        header.SetKind(TSnapshotHeader::GRAPH);
+        header.SetEntryCount(graph.Keys.size());
+        auto* geometry = header.MutableGraph();
+        geometry->SetMetric(graph.Settings.metric());
+        geometry->SetVectorType(graph.Settings.vector_type());
+        geometry->SetDimension(graph.Dimension);
+        geometry->SetConnectivity(graph.Connectivity);
+        geometry->SetEfConstruction(graph.Settings.has_ef_construction()
+            ? graph.Settings.ef_construction() : DefaultHnswEfConstruction);
+        geometry->SetMaxM(graph.Index ? graph.Index->GetMaxM() : graph.Connectivity);
+        geometry->SetMaxM0(graph.Index ? graph.Index->GetMaxM0() : 2 * graph.Connectivity);
+        WriteHeader(out, std::move(header));
+        for (size_t i = 0; i < graph.Keys.size(); ++i) {
+            const auto& key = graph.Keys[i];
+            Y_ENSURE(key.size() <= Max<ui32>());
+            WriteWord<ui32>(out, key.size());
+            out.write(key.data(), key.size());
+            const auto* data = graph.OwnedObjects[i]->data();
+            for (size_t d = 0; d < graph.Dimension; ++d) {
+                ui32 bits;
+                std::memcpy(&bits, data + d * sizeof(float), sizeof(bits));
+                WriteWord<ui32>(out, bits);
+            }
+        }
+        if (graph.Index)
+            graph.Index->SaveTopology(out);
+        WriteChecksum(output, buffer.Checksum());
+    }
+
+    std::unique_ptr<THnswIndex> THnswIndex::LoadGraph(std::istream& input,
+            const VectorIndexSettings& settings, ui64 maxMemoryBytes, TString& error) {
+        try {
+            Ydb::Table::KMeansTreeSettings hnswSettings;
+            *hnswSettings.mutable_settings() = settings;
+            TString validationError;
+            if (settings.vector_type() != VectorIndexSettings::VECTOR_TYPE_FLOAT
+                    || !NKMeans::ValidateHnswSettingsPartial(hnswSettings, validationError)
+                    || !settings.vector_dimension()) {
+                error = "Invalid HNSW snapshot settings: " + validationError;
+                return nullptr;
+            }
+            TSnapshotStreamBuf buffer(input.rdbuf());
+            std::istream in(&buffer);
+            const auto header = ReadHeader(in, TSnapshotHeader::GRAPH);
+            const auto& geometry = header.GetGraph();
+            const auto dimension = geometry.GetDimension();
+            const auto connectivity = geometry.GetConnectivity();
+            const auto rows = header.GetEntryCount();
+            if (geometry.GetMetric() != static_cast<ui32>(settings.metric())
+                    || geometry.GetVectorType() != static_cast<ui32>(settings.vector_type())
+                    || dimension != settings.vector_dimension()
+                    || connectivity != (settings.has_m() ? settings.m() : DefaultHnswM)
+                    || geometry.GetMaxM() != connectivity || geometry.GetMaxM0() != 2 * connectivity
+                    || geometry.GetEfConstruction() != (settings.has_ef_construction()
+                        ? settings.ef_construction() : DefaultHnswEfConstruction)) {
+                ythrow yexception() << "Incompatible HNSW snapshot settings";
+            }
+            if (rows > Max<similarity::IdType>() || !maxMemoryBytes
+                    || EstimateMemoryBytes(rows, dimension, connectivity) > maxMemoryBytes)
+                ythrow yexception() << "HNSW snapshot exceeds memory budget";
+            auto space = CreateSpace(settings.metric(), error);
+            if (!space)
+                return nullptr;
+            auto graph = std::make_shared<TGraph>(std::move(space), dimension);
+            graph->SetSettings(settings);
+            for (ui64 i = 0; i < rows; ++i) {
+                const auto keyBytes = ReadWord<ui32>(in);
+                if (keyBytes > maxMemoryBytes || graph->KeyBytes > maxMemoryBytes - keyBytes
+                        || EstimateMemoryBytes(rows, dimension, connectivity,
+                            graph->KeyBytes + keyBytes) > maxMemoryBytes)
+                    ythrow yexception() << "HNSW keys exceed memory budget";
+                TString key = TString::Uninitialized(keyBytes);
+                if (!in.read(key.Detach(), keyBytes))
+                    ythrow yexception() << "Truncated HNSW key";
+                if (graph->KeyToIndex.contains(key))
+                    ythrow yexception() << "Duplicate HNSW key";
+                TString vector = TString::Uninitialized(dimension * sizeof(float));
+                auto* data = vector.Detach();
+                for (ui32 d = 0; d < dimension; ++d) {
+                    const ui32 bits = ReadWord<ui32>(in);
+                    std::memcpy(data + d * sizeof(float), &bits, sizeof(bits));
+                }
+                bool allZero = true;
+                for (ui32 d = 0; d < dimension; ++d) {
+                    float value;
+                    std::memcpy(&value, data + d * sizeof(float), sizeof(value));
+                    if (!std::isfinite(value)) {
+                        ythrow yexception() << "Non-finite HNSW vector";
+                    }
+                    allZero &= value == 0;
+                }
+                graph->AddVector(std::move(key), data, allZero);
+            }
+            if (rows) {
+                const ui64 inputs = rows * (ui64(dimension) * sizeof(float) + 128) + graph->KeyBytes;
+                if (inputs >= maxMemoryBytes)
+                    ythrow yexception() << "HNSW snapshot exceeds memory budget";
+                graph->Index = std::make_unique<similarity::Hnsw<float>>(false, *graph->Space, graph->Objects);
+                graph->Index->LoadTopology(in, connectivity, maxMemoryBytes - inputs);
+            }
+            CheckChecksum(input, buffer.Checksum());
+            return std::unique_ptr<THnswIndex>(new THnswIndex(std::make_unique<TImpl>(std::move(graph))));
+        } catch (const std::exception& ex) {
+            error = ex.what();
+            return nullptr;
+        }
+    }
 
     size_t THnswIndex::EstimateMemoryBytes(size_t rowCount, size_t dimension, ui32 connectivity,
                                            size_t serializedKeyBytes) {
@@ -641,7 +778,7 @@ namespace NKikimr::NDataShard {
             return nullptr;
         }
 
-        auto impl = std::make_unique<TImpl>(std::move(space), dimension);
+        auto graph = std::make_shared<TGraph>(std::move(space), dimension);
 
         for (const auto& [key, vec] : keysAndVectors) {
             if (cancelled && cancelled->load(std::memory_order_relaxed)) { error = "HNSW build cancelled"; return nullptr; }
@@ -649,20 +786,20 @@ namespace NKikimr::NDataShard {
             if (!view.IsValid() || view.Dimension != dimension) {
                 continue; // Skip malformed/mismatched rows; do not fail the whole build.
             }
-            impl->AddVector(key, view.Data, view.AllZero);
+            graph->AddVector(key, view.Data, view.AllZero);
         }
 
-        if (impl->Size() == 0 && !allowEmpty) {
+        if (graph->Keys.empty() && !allowEmpty) {
             error = "No valid vectors of the expected dimension were found";
             return nullptr;
         }
 
-        if (!impl->Build(settings, cancelled)) {
+        if (!graph->Build(settings, cancelled)) {
             error = "Failed to build HNSW index";
             return nullptr;
         }
 
-        return std::unique_ptr<THnswIndex>(new THnswIndex(std::move(impl)));
+        return std::unique_ptr<THnswIndex>(new THnswIndex(std::make_unique<TImpl>(std::move(graph))));
     }
 
     THnswSearchResult THnswIndex::Search(TStringBuf targetVector, size_t k, TRowVersion version, ui32 efSearch) const {

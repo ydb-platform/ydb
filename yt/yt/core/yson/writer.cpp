@@ -1048,7 +1048,7 @@ std::unique_ptr<IFlushableYsonConsumer> CreateYsonWriter(
             type,
             enableRaw);
     } else {
-        return std::make_unique<TYsonWriter>(
+        return std::make_unique<TBufferedYsonWriter>(
             output,
             format,
             type,

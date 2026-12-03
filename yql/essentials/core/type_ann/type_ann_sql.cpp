@@ -60,22 +60,6 @@ const TUsingColumn* FindUsingColumn(const TUsingColumns& columns, TStringBuf nam
 
 namespace {
 
-const TUsingColumn* FindUniqueUsingColumn(const TUsingColumns& columns, TStringBuf name) {
-    const auto lower = to_lower(TString(name));
-    const TUsingColumn* result = nullptr;
-    for (const auto& [key, column] : columns) {
-        if (to_lower(column.Name) == lower) {
-            if (result && (column.ValueIdentity.empty() || column.ValueIdentity != result->ValueIdentity)) {
-                return nullptr;
-            }
-            if (!result || column.Order < result->Order) {
-                result = &column;
-            }
-        }
-    }
-    return result;
-}
-
 TVector<TString> UsingColumnOrder(const TUsingColumns& columns) {
     TVector<TString> names;
     for (const auto& [key, column] : columns) {
@@ -553,6 +537,23 @@ bool IsUsingColumnMatch(const TSqlColumnRefMatch& match, const TUsingColumn& col
     });
 }
 
+const TUsingColumn* FindUniqueUsingColumn(const TUsingColumns& columns, TStringBuf name, const TSqlColumnRefMatch& match) {
+    const auto lower = to_lower(TString(name));
+    const TUsingColumn* result = nullptr;
+    // Physical input identities distinguish native keys such as Key and key.
+    for (const auto& [key, column] : columns) {
+        if (to_lower(column.Name) == lower && IsUsingColumnMatch(match, column)) {
+            if (result && (column.ValueIdentity.empty() || column.ValueIdentity != result->ValueIdentity)) {
+                return nullptr;
+            }
+            if (!result || column.Order < result->Order) {
+                result = &column;
+            }
+        }
+    }
+    return result;
+}
+
 bool ScanColumns(
     TExprNode::TPtr root,
     TInputs& inputs,
@@ -664,9 +665,8 @@ bool ScanColumns(
             hasColumnRef = true;
             const auto match = ResolveSqlColumnRef(*reference, inputs, possibleAliases, scanColumnsOnly, projectionRefsResolved, allowProjection);
             const auto deferred = columnOrType && match.Status != ESqlColumnRefStatus::AmbiguousTable;
-            auto lcase = to_lower(TString(reference->Tail().Content()));
-            if (const auto* column = FindUniqueUsingColumn(usedInUsing, lcase);
-                reference->ChildrenSize() == 1 && column && IsUsingColumnMatch(match, *column))
+            if (const auto* column = FindUniqueUsingColumn(usedInUsing, reference->Tail().Content(), match);
+                reference->ChildrenSize() == 1 && column)
             {
                 refs.insert(column->Name);
                 return true;
@@ -1592,10 +1592,9 @@ IGraphTransformer::TStatus RebuildLambdaColumns(
             if (hasDefault && (match.Status == ESqlColumnRefStatus::Missing || match.Status == ESqlColumnRefStatus::NoFrom)) {
                 return node->HeadPtr();
             }
-            if (const auto* column = FindUniqueUsingColumn(usedInUsing, columnRef->Tail().Content());
+            if (const auto* column = FindUniqueUsingColumn(usedInUsing, columnRef->Tail().Content(), match);
                 columnRef->ChildrenSize() == 1 && column &&
-                (column->Type || usedInUsing.contains(columnRef->Tail().Content())) &&
-                IsUsingColumnMatch(match, *column)) {
+                (column->Type || usedInUsing.contains(columnRef->Tail().Content()))) {
                 // clang-format off
                 return wrapColumn(ctx.Expr.Builder(columnRef->Pos())
                             .Callable("Member")

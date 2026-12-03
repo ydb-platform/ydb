@@ -10737,6 +10737,13 @@
             "uri": "https://{canondata_backend}/1773845/2c55630edcce84ba5ed3a6263734db0c358ba24d/resource.tar.gz#test_sql2yql.test_select_yql-join_on_3_/sql.yql"
         }
     ],
+    "test_sql2yql.test[select_yql-join_on_merged_key_identity]": [
+        {
+            "checksum": "94fca6937bc94b440ca6ecd8b00557e3",
+            "size": 1326,
+            "uri": "https://{canondata_backend}/1936842/a19106bbea9caa54e531d099c07362dc3ff82e71/resource.tar.gz#test_sql2yql.test_select_yql-join_on_merged_key_identity_/sql.yql"
+        }
+    ],
     "test_sql2yql.test[select_yql-join_right_on_2]": [
         {
             "checksum": "32a1121640006a57535aac3b9eb09cb8",
@@ -19986,6 +19993,11 @@
     "test_sql_format.test[select_yql-join_on_3]": [
         {
             "uri": "file://test_sql_format.test_select_yql-join_on_3_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[select_yql-join_on_merged_key_identity]": [
+        {
+            "uri": "file://test_sql_format.test_select_yql-join_on_merged_key_identity_/formatted.sql"
         }
     ],
     "test_sql_format.test[select_yql-join_right_on_2]": [

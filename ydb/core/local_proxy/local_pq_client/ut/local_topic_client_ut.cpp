@@ -1,8 +1,8 @@
 #include "common.h"
 
 #include <ydb/core/base/tabletid.h>
-#include <ydb/core/cms/console/events/configs_dispatcher.h>
-#include <ydb/core/cms/console/events/console.h>
+#include <ydb/core/cms/console/configs_dispatcher.h>
+#include <ydb/core/cms/console/console.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/local_proxy/local_pq_client/local_topic_client.h>
 #include <ydb/library/testlib/helpers.h>

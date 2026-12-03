@@ -41,6 +41,8 @@ private:
     }
 
 public:
+    static constexpr ui32 MinBitSize = BitsInItem;
+
     TArrayPower2BitsStorage(ui32 bitSize)
         : DataSize(bitSize / BitsInItem)
         , Data(new ui64[DataSize])

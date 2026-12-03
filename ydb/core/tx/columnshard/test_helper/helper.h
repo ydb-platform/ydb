@@ -1,9 +1,12 @@
 #pragma once
 #include <ydb/core/scheme_types/scheme_type_info.h>
 #include <ydb/core/tx/columnshard/blobs_action/abstract/storages_manager.h>
+#include <ydb/core/tx/columnshard/engines/scheme/versions/snapshot_scheme.h>
+#include <ydb/core/tx/columnshard/engines/storage/chunks/column.h>
 
 #include <ydb/library/accessor/accessor.h>
 
+#include <contrib/libs/apache/arrow/cpp/src/arrow/array.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/type.h>
 
 namespace NKikimrSchemeOp {
@@ -45,6 +48,13 @@ public:
 };
 
 }   // namespace NKikimr::NOlap
+
+namespace NKikimr::NOlap::NTest {
+
+std::shared_ptr<NChunks::TChunkPreparation> BuildColumnChunkFromArray(
+    const ISnapshotSchema& schema, ui32 columnId, const std::shared_ptr<arrow::Array>& column);
+
+}   // namespace NKikimr::NOlap::NTest
 
 namespace NKikimr::NArrow::NTest {
 

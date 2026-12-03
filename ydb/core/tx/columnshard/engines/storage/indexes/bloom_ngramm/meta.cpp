@@ -2,6 +2,7 @@
 
 #include <ydb/core/formats/arrow/hash/calcer.h>
 #include <ydb/core/local_indexes/bloom/const.h>
+#include <ydb/core/local_indexes/bloom/sizing.h>
 #include <ydb/core/tx/columnshard/engines/storage/chunks/data.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/bits_storage/array_power2.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/helper/case_helper.h>
@@ -231,7 +232,6 @@ std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>> TIndexMeta::DoBuildInd
     TNGrammBuilder builder(hashesCount, caseSensitive);
 
     if (!useOldSizing) {
-        static constexpr ui64 BitsPerUi64 = sizeof(ui64) * CHAR_BIT;
         static constexpr ui64 MaxBitsSize = static_cast<ui64>(TConstants::MaxFilterSizeBytes) * CHAR_BIT;
 
         TArrayPower2BitsStorage maxStorage(MaxBitsSize);
@@ -241,12 +241,9 @@ std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>> TIndexMeta::DoBuildInd
 
         const double m = static_cast<double>(MaxBitsSize);
         const double k = static_cast<double>(hashesCount);
-        const double ratio = static_cast<double>(setBitsCount) / m;
-        const double estimatedUniqueCount = (ratio >= 1.0) ? m / k : std::max(10.0, -(m / k) * std::log(1.0 - ratio));
-
-        const double requestedBitsSizeDouble =
-            std::ceil((-k * estimatedUniqueCount) / std::log(1.0 - std::pow(falsePositiveProbability, 1.0 / k)));
-        const ui64 requestedBitsSize = std::max<ui64>(BitsPerUi64, static_cast<ui64>(requestedBitsSizeDouble));
+        const double estimatedUniqueCount = NLocalIndex::NBloom::EstimateDistinctCount(setBitsCount, MaxBitsSize, hashesCount).value_or(m / k);
+        const ui64 requestedBitsSize = std::max<ui64>(TArrayPower2BitsStorage::MinBitSize,
+            NLocalIndex::NBloom::CalculateBitCountForFalsePositiveProbability(estimatedUniqueCount, hashesCount, falsePositiveProbability));
         const ui32 targetSize = std::min<ui64>(MaxBitsSize, std::bit_ceil(requestedBitsSize));
 
         auto foldedStorage = targetSize < MaxBitsSize ? maxStorage.Fold(MaxBitsSize / targetSize) : std::move(maxStorage);

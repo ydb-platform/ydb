@@ -1,10 +1,8 @@
-#include <ydb/core/formats/arrow/accessor/plain/accessor.h>
 #include <ydb/core/tx/columnshard/counters/indexation.h>
 #include <ydb/core/tx/columnshard/engines/portions/common.h>
 #include <ydb/core/tx/columnshard/engines/portions/write_with_blobs.h>
 #include <ydb/core/tx/columnshard/engines/portions/written.h>
 #include <ydb/core/tx/columnshard/engines/scheme/versions/snapshot_scheme.h>
-#include <ydb/core/tx/columnshard/engines/storage/chunks/column.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/bits_storage/abstract.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/bloom/const.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/bloom/meta.h>
@@ -41,7 +39,7 @@ ISnapshotSchema::TPtr MakeSchemaWithBlobBloom() {
 
     NIndexes::TRequestSettings bloomRequest;
     bloomRequest.FalsePositiveProbability = NIndexes::NDefaults::FalsePositiveProbability;
-    // Store bloom in default blob storage together with columns (not inplace metadata).
+    // Store bloom in default blob storages together with columns (not inplace metadata).
     *proto.AddIndexes() = NIndexes::TIndexMetaContainer(
         std::make_shared<NIndexes::TBloomIndexMeta>(BloomIndexId, "bloom_value", IStoragesManager::DefaultStorageId, false, ValueColumnId,
             bloomRequest, NIndexes::TReadDataExtractorContainer(std::make_shared<NIndexes::TDefaultDataExtractor>()),
@@ -60,20 +58,6 @@ std::shared_ptr<arrow::RecordBatch> MakeBatch() {
     UNIT_ASSERT(valueBuilder.AppendValues({ 10, 20, 30, 40, 50 }).ok());
     auto schema = arrow::schema({ arrow::field("pk", arrow::uint64()), arrow::field("value", arrow::int32()) });
     return arrow::RecordBatch::Make(schema, 5, { pkBuilder.Finish().ValueOrDie(), valueBuilder.Finish().ValueOrDie() });
-}
-
-std::shared_ptr<NChunks::TChunkPreparation> BuildColumnChunkFromArray(
-    const ISnapshotSchema& schema, const ui32 columnId, const std::shared_ptr<arrow::Array>& column) {
-    auto loader = schema.GetIndexInfo().GetColumnLoaderVerified(columnId);
-    const auto& columnFeatures = schema.GetIndexInfo().GetColumnFeaturesVerified(columnId);
-    const auto& accessorConstructor = loader->GetAccessorConstructor();
-    auto accessor = std::make_shared<NArrow::NAccessor::TTrivialArray>(column);
-    const auto loadContext = loader->BuildAccessorContext(accessor->GetRecordsCount());
-    auto arrToWrite = accessorConstructor->Construct(accessor, loadContext);
-    UNIT_ASSERT(arrToWrite.IsSuccess());
-    auto blobAndMeta = accessorConstructor->SerializeToBlobAndMeta(*arrToWrite, loadContext);
-    return std::make_shared<NChunks::TChunkPreparation>(
-        std::move(blobAndMeta.Blob), *arrToWrite, TChunkAddress(columnId, 0), columnFeatures, std::move(blobAndMeta.Meta));
 }
 
 }   // namespace

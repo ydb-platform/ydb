@@ -1,4 +1,3 @@
-#include <ydb/core/formats/arrow/accessor/plain/accessor.h>
 #include <ydb/core/formats/arrow/save_load/loader.h>
 #include <ydb/core/tx/columnshard/blobs_reader/task.h>
 #include <ydb/core/tx/columnshard/counters/indexation.h>
@@ -98,19 +97,6 @@ std::shared_ptr<arrow::RecordBatch> MakeTestBatch(const ui32 rowsCount) {
     }
     auto schema = arrow::schema({ arrow::field("pk", arrow::uint64()), arrow::field("value", arrow::int32()) });
     return arrow::RecordBatch::Make(schema, rowsCount, { pkBuilder.Finish().ValueOrDie(), valueBuilder.Finish().ValueOrDie() });
-}
-
-std::shared_ptr<NChunks::TChunkPreparation> BuildColumnChunkFromArray(
-    const ISnapshotSchema& schema, const ui32 columnId, const std::shared_ptr<arrow::Array>& column) {
-    auto loader = schema.GetIndexInfo().GetColumnLoaderVerified(columnId);
-    const auto& columnFeatures = schema.GetIndexInfo().GetColumnFeaturesVerified(columnId);
-    const auto& accessorConstructor = loader->GetAccessorConstructor();
-    auto accessor = std::make_shared<NArrow::NAccessor::TTrivialArray>(column);
-    const auto loadContext = loader->BuildAccessorContext(accessor->GetRecordsCount());
-    auto arrToWrite = accessorConstructor->Construct(accessor, loadContext);
-    UNIT_ASSERT(arrToWrite.IsSuccess());
-    return std::make_shared<NChunks::TChunkPreparation>(
-        accessorConstructor->SerializeToBlobAndMeta(*arrToWrite, loadContext).Blob, *arrToWrite, TChunkAddress(columnId, 0), columnFeatures);
 }
 
 THashMap<ui32, std::vector<std::shared_ptr<IPortionDataChunk>>> BuildColumnChunks(

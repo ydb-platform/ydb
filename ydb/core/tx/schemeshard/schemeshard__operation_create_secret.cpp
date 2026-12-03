@@ -365,17 +365,7 @@ ISubOperation::TPtr CreateNewSecret(TOperationId id, const TTxTransaction& tx, T
             // Convert to alter: build an alter transaction from the create transaction
             TTxTransaction alterTx = tx;
             alterTx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterSecret);
-            auto* alterSecret = alterTx.MutableAlterSecret();
-            alterSecret->SetName(createSecretProto.GetName());
-            if (createSecretProto.HasValue()) {
-                alterSecret->SetValue(createSecretProto.GetValue());
-            }
-            if (createSecretProto.HasInheritPermissions()) {
-                alterSecret->SetInheritPermissions(createSecretProto.GetInheritPermissions());
-            }
-            if (createSecretProto.HasMode()) {
-                alterSecret->SetMode(createSecretProto.GetMode());
-            }
+            alterTx.MutableAlterSecret()->CopyFrom(createSecretProto);
             return CreateAlterSecret(id, alterTx);
         }
     }

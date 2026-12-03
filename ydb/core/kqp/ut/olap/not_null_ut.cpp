@@ -537,8 +537,13 @@ Y_UNIT_TEST_SUITE(KqpOlapSetNotNull) {
             CREATE TABLE `/Root/keys` (k Int64 NOT NULL, subkey Int64, v Utf8, PRIMARY KEY(k, subkey))
             PARTITION BY HASH(k) WITH (STORE = COLUMN, PARTITION_COUNT = 1);
         )", true);
-        f.Success("UPSERT INTO `/Root/keys` (k, subkey, v) VALUES (1, 2, 'old'u), (1, 3, 'keep'u);");
-        f.Success("ALTER TABLE `/Root/keys` ALTER COLUMN subkey SET NOT NULL;", true);
+        const TString setSubkeyNotNull = "ALTER TABLE `/Root/keys` ALTER COLUMN subkey SET NOT NULL;";
+        f.Success("UPSERT INTO `/Root/keys` (k, subkey, v) VALUES (1, 2, 'old'u), (1, 3, 'keep'u), (2, NULL, 'invalid'u);");
+        const auto rejected = f.Execute(setSubkeyNotNull, true);
+        UNIT_ASSERT_VALUES_EQUAL_C(rejected.GetStatus(), EStatus::PRECONDITION_FAILED, rejected.GetIssues().ToString());
+        f.Success("DELETE FROM `/Root/keys` WHERE k = 2;");
+        f.Success(setSubkeyNotNull, true);
+        f.Failure("UPSERT INTO `/Root/keys` (k, subkey, v) VALUES (2, NULL, 'invalid'u);");
         f.Success("UPSERT INTO `/Root/keys` (k, subkey, v) VALUES (1, 1, 'new'u), (1, 2, 'replaced'u);");
         const auto result = f.Execute("SELECT k, subkey, v FROM `/Root/keys` ORDER BY k, subkey;");
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());

@@ -9500,7 +9500,7 @@ selector_config: []
         }
         if (migrateSelection) {
             UNIT_ASSERT(runtime.WrapInActorContext(fixture.Keepers.front(), [](IActor*) {
-                AppData()->FeatureFlags.SetEnableStateStorageRingIndexSelection(true);
+                AppData()->FeatureFlags.SetEnableStateStorageSelfHealRingIndexSelection(true);
             }));
         }
         edge = runtime.AllocateEdgeActor(1);
@@ -9557,7 +9557,7 @@ selector_config: []
         CheckDurableConfigConverges(fixture, committed);
         if (migrateSelection) {
             UNIT_ASSERT(runtime.WrapInActorContext(fixture.Keepers.front(), [](IActor*) {
-                AppData()->FeatureFlags.SetEnableStateStorageRingIndexSelection(false);
+                AppData()->FeatureFlags.SetEnableStateStorageSelfHealRingIndexSelection(false);
             }));
             auto query = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
             query->Record.MutableGetStateStorageConfig()->SetRecommended(true);

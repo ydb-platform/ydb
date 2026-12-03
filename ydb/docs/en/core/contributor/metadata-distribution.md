@@ -296,7 +296,7 @@ In clusters with V2 configuration, **Metadata Distribution SelfHeal** automatica
 - Moves replicas from failed nodes to healthy ones.
 - Can add new replicas as the cluster expands, subject to the settings and available nodes.
 
-The `EnableStateStorageRingIndexSelection` feature flag is disabled by default. After all nodes support selection by ring index, enable this flag to migrate managed groups. SelfHeal detects groups that lack the option and enables it on their replacements during normal reconfiguration.
+The `EnableStateStorageSelfHealRingIndexSelection` feature flag is disabled by default. After all nodes support selection by ring index, enable this flag to migrate managed groups. SelfHeal detects groups that lack the option and enables it on their replacements during normal reconfiguration.
 
 SelfHeal works through the same ring group mechanism as manual reconfiguration, but performs all steps automatically. For more details, see [Metadata Distribution SelfHeal](../devops/concepts/selfheal-metadata-distribution.md).
 

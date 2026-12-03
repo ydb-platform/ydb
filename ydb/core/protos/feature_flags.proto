@@ -519,6 +519,8 @@ message TFeatureFlags {
     // A DataShard restarted on an older binary after PREPARED can detach the table
     // while ignoring ActivateCdcStreams.
     optional bool EnableCdcHandoff = 412 [default = false];
+    // Decided at CREATE ASYNC REPLICATION; existing replications keep their mode.
+    optional bool EnableAsyncReplicationSchemaSync = 413 [default = false];
     // Enable after all nodes support UseRingIndexForNodeSelection. SelfHeal migrates managed ring groups.
-    optional bool EnableStateStorageRingIndexSelection = 413 [default = false];
+    optional bool EnableStateStorageSelfHealRingIndexSelection = 414 [default = false];
 }

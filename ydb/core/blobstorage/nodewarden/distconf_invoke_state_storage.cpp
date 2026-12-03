@@ -16,7 +16,7 @@ namespace NKikimr::NStorage {
         const NKikimrBlobStorage::TStorageConfig& config = *Self->StorageConfig;
         bool result = true;
         std::unordered_set<ui32> usedNodes;
-        const bool enableRingIndexSelection = AppData()->FeatureFlags.GetEnableStateStorageRingIndexSelection();
+        const bool enableRingIndexSelection = AppData()->FeatureFlags.GetEnableStateStorageSelfHealRingIndexSelection();
         const auto setSelectionPolicy = [&](const auto& current, auto& recommended) {
             // Disabling automatic adoption must preserve the policy of already migrated piles.
             std::unordered_set<ui32> migratedPiles;

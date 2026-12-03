@@ -580,6 +580,14 @@ void TClusterInfo::UpdatePDiskState(const TPDiskID &id, const NKikimrWhiteboard:
 
 void TClusterInfo::AddVDisk(const NKikimrBlobStorage::TBaseConfig::TVSlot &info)
 {
+    // Donors are not current group members, but evacuation must still wait for them.
+    for (const auto &donor : info.GetDonors()) {
+        const ui32 nodeId = donor.GetVSlotId().GetNodeId();
+        if (HasNode(nodeId)) {
+            NodeRef(nodeId).DonorVDisks.insert(VDiskIDFromVDiskID(donor.GetVDiskId()));
+        }
+    }
+
     ui32 nodeId = info.GetVSlotId().GetNodeId();
     if (!HasNode(nodeId)) {
         YDB_LOG_ERROR("Got VDisk info from BSC base config for unknown node",

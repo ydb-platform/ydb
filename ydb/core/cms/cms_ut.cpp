@@ -4202,6 +4202,96 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         env.CheckRejectRequest("user", request3.GetRequestId());
     }
 
+    Y_UNIT_TEST(VDisksEvictionWaitsForDonors)
+    {
+        TCmsTestEnv env(TTestEnvOpts(9).WithSentinel().WithDynamicGroups());
+        const ui32 source = env.GetNodeId(0);
+        const ui32 target = env.GetNodeId(8);
+        const auto targetPDisk = env.PDiskId(8);
+
+        const auto request = env.CheckPermissionRequest(
+            MakePermissionRequest(TRequestOptions("user").WithEvictVDisks(),
+                MakeAction(TAction::SHUTDOWN_HOST, source, 60000000)),
+            TStatus::DISALLOW_TEMP);
+
+        // Move current group members to a spare node, keeping dynamic donors on the source.
+        {
+            TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+            auto& config = *TFakeNodeWhiteboardService::Config.MutableResponse()->MutableStatus(0)->MutableBaseConfig();
+            for (auto& slot : *config.MutableVSlot()) {
+                const ui32 oldNode = slot.GetVSlotId().GetNodeId();
+                const TVDiskID oldId(slot.GetGroupId(), slot.GetGroupGeneration(),
+                    slot.GetFailRealmIdx(), slot.GetFailDomainIdx(), slot.GetVDiskIdx());
+                auto& oldStates = TFakeNodeWhiteboardService::Info.at(oldNode).VDiskStateInfo;
+                auto state = oldStates.at(oldId);
+                oldStates.erase(oldId);
+
+                if (oldNode == source) {
+                    if (!TClusterInfo::IsStaticGroupVDisk(oldId)) {
+                        auto* donor = slot.AddDonors();
+                        donor->MutableVSlotId()->CopyFrom(slot.GetVSlotId());
+                        VDiskIDFromVDiskID(oldId, donor->MutableVDiskId());
+                    }
+                    slot.MutableVSlotId()->SetNodeId(target);
+                    slot.MutableVSlotId()->SetPDiskId(targetPDisk.DiskId);
+                    state.SetReplicated(false);
+                }
+
+                slot.SetGroupGeneration(oldId.GroupGeneration + 1);
+                auto newId = oldId;
+                ++newId.GroupGeneration;
+                VDiskIDFromVDiskID(newId, state.MutableVDiskId());
+                state.SetPDiskId(slot.GetVSlotId().GetPDiskId());
+                state.SetVDiskSlotId(slot.GetVSlotId().GetVSlotId());
+                TFakeNodeWhiteboardService::Info.at(slot.GetVSlotId().GetNodeId()).VDiskStateInfo[newId] = state;
+            }
+            for (auto& group : *config.MutableGroup()) {
+                group.SetGroupGeneration(group.GetGroupGeneration() + 1);
+                for (auto& slot : *group.MutableVSlotId()) {
+                    if (slot.GetNodeId() == source) {
+                        slot.SetNodeId(target);
+                        slot.SetPDiskId(targetPDisk.DiskId);
+                    }
+                }
+            }
+        }
+
+        // The donor inventory comes from BSC even when the source reports no VDisks.
+        env.Register(CreateInfoCollector(env.GetSender(), TDuration::Minutes(1)));
+        TAutoPtr<IEventHandle> handle;
+        const auto* reply = env.GrabEdgeEventRethrow<TCms::TEvPrivate::TEvClusterInfo>(handle);
+        UNIT_ASSERT(reply->Success);
+        UNIT_ASSERT(reply->Info->Node(source).VDisks.empty());
+        UNIT_ASSERT_VALUES_EQUAL(reply->Info->Node(source).DonorVDisks.size(), 3);
+        for (const auto& id : reply->Info->Node(source).DonorVDisks) {
+            UNIT_ASSERT(!TClusterInfo::IsStaticGroupVDisk(id));
+            UNIT_ASSERT(!reply->Info->HasVDisk(id));
+        }
+        env.CheckRequest("user", request.GetRequestId(), false, TStatus::DISALLOW_TEMP);
+
+        // Wait for BSC to release the donors, even if whiteboard already reports replication complete.
+        {
+            TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+            for (auto& [id, state] : TFakeNodeWhiteboardService::Info.at(target).VDiskStateInfo) {
+                state.SetReplicated(true);
+            }
+        }
+        env.CheckRequest("user", request.GetRequestId(), false, TStatus::DISALLOW_TEMP);
+        // BSC may release donors before replacement replication finishes; CMS waits only for donor release.
+        {
+            TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+            for (auto& [id, state] : TFakeNodeWhiteboardService::Info.at(target).VDiskStateInfo) {
+                state.SetReplicated(false);
+            }
+            auto& config = *TFakeNodeWhiteboardService::Config.MutableResponse()->MutableStatus(0)->MutableBaseConfig();
+            for (auto& slot : *config.MutableVSlot()) {
+                slot.ClearDonors();
+            }
+        }
+        const auto permission = env.CheckRequest("user", request.GetRequestId(), false, TStatus::ALLOW, 1);
+        env.CheckDonePermission("user", permission.GetPermissions(0).GetId());
+    }
+
     Y_UNIT_TEST(AllVDisksEvictionInRack)
     {
         auto opts = TTestEnvOpts(8)

@@ -376,6 +376,7 @@ public:
     TSet<ui64> Tablets;
     TSet<TPDiskID> PDisks;
     TSet<TVDiskID> VDisks;
+    TSet<TVDiskID> DonorVDisks;
     bool HasTenantInfo = false;
     TString Tenant;
     TString PreviousTenant;

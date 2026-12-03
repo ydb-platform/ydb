@@ -86,8 +86,6 @@ class TMetadataActor : public TActor<TMetadataActor> {
             if (!PendingCommits.empty()) {
                 WriteEntryPoint();
             }
-        } else if (inFlightCommit) {
-            PendingCommits.push_front(std::move(*inFlightCommit));
         }
     }
 

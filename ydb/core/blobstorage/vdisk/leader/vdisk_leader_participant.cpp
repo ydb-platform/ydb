@@ -64,6 +64,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         ui64 RemoteRunGuid = 0;
         ui64 ConnectionEpoch = 0;
         ui64 ConnectionCookie = 0;
+        TMaybe<ui64> RunGuidProbeAfterEpoch;
         TActorId IncomingActorId{};
         ui64 IncomingRunGuid = 0;
         ui64 IncomingConnectionEpoch = 0;
@@ -708,6 +709,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         }
         if (auto* peer = FindPeer(source)) {
             if (peer->Connected && peer->RemoteRunGuid != record.GetRunGuid()) {
+                peer->RunGuidProbeAfterEpoch = peer->ConnectionEpoch;
                 ctx.Send(peer->ActorId, new TEvVDiskLeaderPeerReset(peer->ConnectionEpoch));
             }
             peer->IncomingActorId = ev->Sender;
@@ -874,7 +876,20 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
                 || !ev->Get()->ConnectionCookie) {
             return;
         }
-        if (peer->IncomingRunGuid && peer->IncomingRunGuid != ev->Get()->RunGuid) {
+        if (peer->RunGuidProbeAfterEpoch) {
+            if (ev->Get()->ConnectionEpoch <= *peer->RunGuidProbeAfterEpoch) {
+                ctx.Send(peer->ActorId, new TEvVDiskLeaderPeerReset(ev->Get()->ConnectionEpoch));
+                return;
+            }
+            if (peer->IncomingRunGuid != ev->Get()->RunGuid) {
+                peer->IncomingActorId = {};
+                peer->IncomingConnectionEpoch = 0;
+                peer->IncomingConnectionCookie = 0;
+            }
+            peer->IncomingRunGuid = ev->Get()->RunGuid;
+            peer->RunGuidProbeAfterEpoch = Nothing();
+        } else if (peer->IncomingRunGuid && peer->IncomingRunGuid != ev->Get()->RunGuid) {
+            peer->RunGuidProbeAfterEpoch = ev->Get()->ConnectionEpoch;
             ctx.Send(peer->ActorId, new TEvVDiskLeaderPeerReset(ev->Get()->ConnectionEpoch));
             return;
         }
@@ -1135,6 +1150,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
             peer.RemoteRunGuid = 0;
             peer.ConnectionEpoch = 0;
             peer.ConnectionCookie = 0;
+            peer.RunGuidProbeAfterEpoch = Nothing();
             peer.IncomingActorId = {};
             peer.IncomingRunGuid = 0;
             peer.IncomingConnectionEpoch = 0;

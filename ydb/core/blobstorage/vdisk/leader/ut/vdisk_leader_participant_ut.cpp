@@ -564,6 +564,35 @@ Y_UNIT_TEST(ReverseHelloBeforeOldOutgoingCompletionResetsSession) {
     UNIT_ASSERT(fixture.PeerEpochs[1] > outgoing->Cookie);
 }
 
+Y_UNIT_TEST(LateOldReverseHelloDoesNotPinReplacementSession) {
+    TParticipantFixture fixture;
+    fixture.Connect(1);
+    fixture.DispatchConnected();
+    const ui64 replacementRunGuid = TParticipantFixture::RemoteRunGuid(1);
+
+    fixture.SendHello(fixture.MakeHello(1, replacementRunGuid, 501), 1, 601);
+    auto result = fixture.Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVDiskLeaderElectionHelloResult>(
+        fixture.RemoteParticipants[1], WaitTimeout);
+    UNIT_ASSERT(result);
+
+    const ui64 oldRunGuid = replacementRunGuid + 1000;
+    fixture.SendHello(fixture.MakeHello(1, oldRunGuid, 502), 1, 602);
+    result = fixture.Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVDiskLeaderElectionHelloResult>(
+        fixture.RemoteParticipants[1], WaitTimeout);
+    UNIT_ASSERT(result);
+    UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetPeerRunGuid(), oldRunGuid);
+
+    fixture.Runtime.Send(new IEventHandle(fixture.PeerActors[1], fixture.ServiceIds[1],
+        new TEvBlobStorage::TEvVReadyNotify()));
+    fixture.Connect(1);
+    fixture.DispatchConnected();
+
+    fixture.AdvanceElection();
+    auto commit = fixture.GrabMetadata();
+    fixture.CompleteMetadata(commit);
+    fixture.GrabOutboundVote(1);
+}
+
 Y_UNIT_TEST(UpdateStateIsForwardedAcrossReconnectAndRejectsStaleSequences) {
     TParticipantFixture fixture;
     fixture.Connect(1);

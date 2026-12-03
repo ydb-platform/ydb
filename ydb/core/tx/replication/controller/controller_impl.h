@@ -77,13 +77,18 @@ private:
         Verifying = 5,
     };
 
+    enum class EIndexMetadataLevel: ui8 {
+        None,
+        Indexes,
+        IndexesWithFulltextSettings,
+    };
+
     struct TSchemaBarrier {
         ESchemaBarrierPhase Phase = ESchemaBarrierPhase::Collecting;
         NKikimrReplication::TSchemaChange Schema;
         THashSet<TWorkerId> ExpectedWorkers;
         THashSet<TWorkerId> ReportedWorkers;
-        THashSet<TWorkerId> IndexMetadataWorkers;
-        THashSet<TWorkerId> FulltextIndexMetadataWorkers;
+        THashMap<TWorkerId, EIndexMetadataLevel> IndexMetadataWorkers;
         THashSet<TWorkerId> AppliedWorkers;
         THashSet<TWorkerId> CompletedWorkers;
         THashMap<TWorkerId, ui64> WorkerOffsets;
@@ -91,6 +96,8 @@ private:
         TVector<ui64> WriteTxIdsBeforeSchemaChange;
 
         const TVector<ui64>& FreezeWriteTxIdsBeforeSchemaChange(const TAssignedTxIds& assignedTxIds);
+
+        void FilterSchemaForWorker(const TWorkerId& id, NKikimrReplication::TSchemaChange& schema) const;
 
         bool IsDestinationSchemaReady() const {
             return Phase == ESchemaBarrierPhase::Verifying || Phase == ESchemaBarrierPhase::Applied;

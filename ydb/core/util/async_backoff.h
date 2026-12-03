@@ -33,7 +33,8 @@ public:
 private:
     enum class EState { Healthy, Cooldown, ProbeInFlight };
 
-    bool AcceptsOutcome(ui64 version, NActors::TMonotonic now) const;
+    void ExpireProbe(NActors::TMonotonic now);
+    void StartCooldown(NActors::TMonotonic failedAt);
 
     TBackoff Backoff;
     EState State = EState::Healthy;
@@ -46,7 +47,10 @@ private:
 // One dependency's shared standard TBackoff, accessed only from its owning actor.
 // The owner must outlive all waits and admissions. This is volatile state;
 // callers remain responsible for durable recovery and RPC timeouts.
-// Delays have millisecond precision; initialDelay must be at least 1 ms.
+// Healthy calls run concurrently. The first error starts cooldown for every
+// caller and fences other outcomes from that generation. After cooldown one
+// recovery probe runs. Its success releases all waiters with time remaining.
+// Delays have millisecond precision. initialDelay must be at least 1 ms.
 class TAsyncBackoff {
 public:
     class TWaitTimeout : public yexception {};
@@ -62,9 +66,13 @@ public:
         ~TAdmission();
 
         NActors::TMonotonic GetDeadline() const noexcept { return Deadline; }
+        // Whether this handle still owes an outcome, including during cancellation.
+        bool IsPending() const noexcept { return Owner != nullptr; }
 
         // Report exactly one outcome on the owning actor. Before dispatch an
-        // unused probe can be returned without advancing the retry delay.
+        // unused probe can be returned before expiry without advancing backoff.
+        // Across a suspension, use IsPending() in a scope guard to report the
+        // appropriate outcome if cancellation or an exception unwinds the frame.
         void OnSuccess() noexcept;
         void OnError() noexcept;
         void ReleaseUnused() noexcept;
@@ -83,8 +91,9 @@ public:
 
     // requestTimeout starts at admission. The optional caller deadline caps both
     // waiting and the RPC. Wait throws TWaitTimeout if that deadline expires first.
-    // Carry GetDeadline() to the transport. A recovery probe loses its reservation
-    // at this instant even if its completion runs before the next waiter.
+    // Carry GetDeadline() to the transport. At that instant an unfinished probe
+    // counts as one failure. Its next cooldown starts at the reservation deadline.
+    // Later reports on that admission are stale.
     NActors::async<TAdmission> Wait(TDuration requestTimeout,
                                     NActors::TMonotonic deadline = NActors::TMonotonic::Max());
     NActors::TMonotonic GetNextAllowedAt() const;

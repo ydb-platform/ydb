@@ -1,11 +1,11 @@
 LIBRARY()
 
 SRCS(
-    async_backoff.cpp
     actor_monotonic_time_provider.cpp
     actor_monotonic_time_provider.h
     activeactors.h
     address_classifier.cpp
+    async_backoff.cpp
     backoff.cpp
     cache.cpp
     cache.h

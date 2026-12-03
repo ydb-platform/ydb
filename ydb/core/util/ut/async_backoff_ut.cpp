@@ -2,6 +2,7 @@
 #include <ydb/library/actors/async/cancellation.h>
 #include <ydb/library/actors/async/timeout.h>
 #include <ydb/library/actors/async/ut/common.h>
+#include <ydb/library/testlib/helpers.h>
 
 #include <util/generic/deque.h>
 #include <util/generic/scope.h>
@@ -23,22 +24,34 @@ namespace {
 using namespace NActors;
 using namespace NAsyncTest;
 
+struct TBackoffActor : TAsyncTestActor {
+    TAsyncBackoff Backoff;
+
+    TBackoffActor(TState& state, TDuration initial, TDuration maximum)
+        : TAsyncTestActor(state)
+        , Backoff(initial, maximum)
+    {}
+};
+
 struct TFixture {
     static constexpr TDuration RequestTimeout = TDuration::Seconds(10);
 
-    TAsyncBackoff Backoff;
     TAsyncCancellationScope Waiters;
     TDeque<TAsyncBackoff::TAdmission> Pending;
     size_t Admitted = 0;
     size_t ScheduledWakeups = 0;
     TAsyncTestActor::TState State;
     TAsyncTestActorRuntime Runtime;
+    TBackoffActor* const Owner;
+    TAsyncBackoff& Backoff = Owner->Backoff;
     TAsyncTestActorRuntime::TAsyncActorOperations Actor;
 
     explicit TFixture(TDuration initial = TDuration::Seconds(1), TDuration maximum = TDuration::Seconds(8))
-        : Backoff(initial, maximum)
-        , Actor(Runtime.StartAsyncActor(State))
+        : Owner(new TBackoffActor(State, initial, maximum))
+        , Actor(Runtime, Runtime.Register(Owner))
     {
+        Runtime.EnableScheduleForActor(Owner->SelfId());
+        Actor.Step();
         Runtime.SetScheduledEventFilter([this](auto&, auto& ev, auto, auto&) {
             if (ev->GetTypeRewrite() == TEvents::TSystem::ResumeRunnable) {
                 ++ScheduledWakeups;
@@ -87,28 +100,6 @@ struct TFixture {
         Runtime.SimulateSleep(when - Runtime.GetCurrentMonotonicTime());
     }
 };
-
-void CheckReplacementAtProbeExpiry(void (TAsyncBackoff::TAdmission::*report)() noexcept) {
-    TFixture f;
-    f.FailNewCall();
-    f.Wait();
-    f.Wait();
-    f.Wait();
-    f.AdvanceTo(f.Backoff.GetNextAllowedAt());
-    UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
-    const auto expiry = f.Pending.front().GetDeadline();
-
-    // Deliver the outcome at expiry before dispatching the queued replacement's timer.
-    f.Runtime.AdvanceCurrentTime(expiry - f.Runtime.GetCurrentMonotonicTime());
-    f.Actor.RunSync([&] {
-        UNIT_ASSERT_VALUES_EQUAL(TActivationContext::Monotonic(), expiry);
-        UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
-        (f.Take().*report)();
-    });
-    f.AdvanceTo(expiry);
-    UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 2u);
-    UNIT_ASSERT_VALUES_EQUAL(f.Pending.front().GetDeadline(), expiry + TFixture::RequestTimeout);
-}
 
 #ifdef _unix_
 void AssertAdmissionAborts(void (*use)(TAsyncBackoff::TAdmission&)) {
@@ -164,8 +155,11 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         f.Actor.RunAsync([&]() -> async<void> {
             auto original = co_await f.Backoff.Wait(TFixture::RequestTimeout);
             auto moved = std::move(original);
+            UNIT_ASSERT(!original.IsPending());
+            UNIT_ASSERT(moved.IsPending());
             UNIT_ASSERT_VALUES_EQUAL(moved.GetDeadline(), now + TFixture::RequestTimeout);
             moved.OnError();
+            UNIT_ASSERT(!moved.IsPending());
         });
         UNIT_ASSERT_GT(f.Backoff.GetNextAllowedAt(), now);
     }
@@ -279,14 +273,6 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 2);
     }
 
-    Y_UNIT_TEST(ExpiredProbeErrorCannotDelayItsReplacement) {
-        CheckReplacementAtProbeExpiry(&TAsyncBackoff::TAdmission::OnError);
-    }
-
-    Y_UNIT_TEST(ExpiredProbeSuccessCannotAdmitMultipleReplacements) {
-        CheckReplacementAtProbeExpiry(&TAsyncBackoff::TAdmission::OnSuccess);
-    }
-
     Y_UNIT_TEST(TimedOutHealthyCallStillStartsCooldown) {
         TFixture f;
         f.Wait();
@@ -302,7 +288,7 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 2u);
     }
 
-    Y_UNIT_TEST(ExpiredProbeOutcomesCannotAffectTheNextProbe) {
+    Y_UNIT_TEST_TWIN(ExpiredProbeOutcomesPreserveCooldownAndOneReplacement, OutcomeFirst) {
         for (auto outcome : {&TAsyncBackoff::TAdmission::OnSuccess, &TAsyncBackoff::TAdmission::OnError,
                              &TAsyncBackoff::TAdmission::ReleaseUnused}) {
             TFixture f;
@@ -312,17 +298,28 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
             f.Wait();
             f.AdvanceTo(f.Backoff.GetNextAllowedAt());
             UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
-            const auto next = f.Backoff.GetNextAllowedAt();
-            f.AdvanceTo(next - TDuration::MicroSeconds(1));
+            const auto expiry = f.Pending.front().GetDeadline();
+            f.AdvanceTo(expiry - TDuration::MicroSeconds(1));
+            if (OutcomeFirst) {
+                // Reach expiry without delivering the waiting caller's timer.
+                f.Runtime.AdvanceCurrentTime(TDuration::MicroSeconds(1));
+                f.Actor.RunSync([&] { (f.Take().*outcome)(); });
+            }
+            f.AdvanceTo(expiry);
             UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
-            f.AdvanceTo(next);
+            const auto retryAt = f.Backoff.GetNextAllowedAt();
+            UNIT_ASSERT_GT(retryAt, expiry);
+            f.AdvanceTo(retryAt - TDuration::MicroSeconds(1));
+            UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
+            f.AdvanceTo(retryAt);
             UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 2u);
-
-            const auto currentDeadline = f.Backoff.GetNextAllowedAt();
-            f.Actor.RunSync([&] { (f.Take().*outcome)(); });
-            UNIT_ASSERT_VALUES_EQUAL(f.Backoff.GetNextAllowedAt(), currentDeadline);
+            if (!OutcomeFirst) {
+                // A late outcome must also leave an already admitted replacement alone.
+                f.Actor.RunSync([&] { (f.Take().*outcome)(); });
+            }
+            UNIT_ASSERT_VALUES_EQUAL(f.Backoff.GetNextAllowedAt(), retryAt + TFixture::RequestTimeout);
             UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 2u);
-            f.AdvanceTo(currentDeadline);
+            f.Actor.RunSync([&] { f.Take().OnSuccess(); });
             UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 3u);
         }
     }
@@ -409,8 +406,12 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         f.AdvanceTo(due + TDuration::MilliSeconds(60));
         UNIT_ASSERT_VALUES_EQUAL(f.Pending.front().GetDeadline() - f.Runtime.GetCurrentMonotonicTime(), TDuration::MilliSeconds(40));
         f.AdvanceTo(due + budget);
-        UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 2u);
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
         UNIT_ASSERT_VALUES_EQUAL(f.Pending.front().GetDeadline(), f.Runtime.GetCurrentMonotonicTime());
+        const auto retryAt = f.Backoff.GetNextAllowedAt();
+        UNIT_ASSERT_GT(retryAt, due + budget);
+        f.AdvanceTo(retryAt);
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 2u);
     }
 
     Y_UNIT_TEST(EarlierCallerDeadlinesPreemptTheSharedCooldownTimer) {
@@ -454,6 +455,10 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         f.AdvanceTo(callerDeadline - TDuration::MicroSeconds(1));
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
         f.AdvanceTo(callerDeadline);
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
+        const auto retryAt = f.Backoff.GetNextAllowedAt();
+        UNIT_ASSERT_GT(retryAt, callerDeadline);
+        f.AdvanceTo(retryAt);
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 2u);
     }
 
@@ -495,55 +500,91 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         f.FailNewCall();
         TAsyncCancellationScope scope;
         TAsyncEvent dispatch;
-        bool holding = false;
         bool cancelled = false;
         f.Actor.RunAsync([&]() -> async<void> {
             cancelled = !(co_await scope.Wrap([&]() -> async<void> {
                 auto admission = co_await f.Backoff.Wait(TFixture::RequestTimeout);
-                holding = true;
-                Y_DEFER {
-                    admission.ReleaseUnused();
-                    holding = false;
-                };
+                Y_DEFER { if (admission.IsPending()) admission.ReleaseUnused(); };
                 co_await dispatch.Wait();
+                admission.OnSuccess();
             }));
         });
         f.Wait();
         const auto due = f.Backoff.GetNextAllowedAt();
         f.AdvanceTo(due);
-        UNIT_ASSERT(holding);
+        UNIT_ASSERT(dispatch.HasAwaiters());
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 0u);
         f.Actor.RunSync([&] { scope.Cancel(); });
         UNIT_ASSERT(cancelled);
-        UNIT_ASSERT(!holding);
+        UNIT_ASSERT(!dispatch.HasAwaiters());
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
         UNIT_ASSERT_VALUES_EQUAL(f.Pending.front().GetDeadline(), due + TFixture::RequestTimeout);
     }
 
-    Y_UNIT_TEST(HardMailboxTeardownReleasesAnOutstandingProbe) {
+    Y_UNIT_TEST(ExceptionAfterDispatchStartsCooldown) {
+        TFixture f;
+        TAsyncEvent reply;
+        const auto now = f.Runtime.GetCurrentMonotonicTime();
+        f.Actor.RunAsync([&]() -> async<void> {
+            auto call = [&]() -> async<void> {
+                auto admission = co_await f.Backoff.Wait(TFixture::RequestTimeout);
+                Y_DEFER { if (admission.IsPending()) admission.OnError(); };
+                co_await reply.Wait();
+                ythrow TTestException();
+            };
+            UNIT_ASSERT_EXCEPTION(co_await call(), TTestException);
+        });
+        UNIT_ASSERT(reply.HasAwaiters());
+        f.Actor.RunSync([&] { reply.NotifyOne(); });
+        const auto retryAt = f.Backoff.GetNextAllowedAt();
+        UNIT_ASSERT_GT(retryAt, now);
+        f.Wait();
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 0u);
+        f.AdvanceTo(retryAt);
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
+    }
+
+    Y_UNIT_TEST(TimeoutUnwindsGuardWhileWaitingForReply) {
+        TFixture f;
+        TAsyncEvent reply;
+        const auto timeout = TDuration::MilliSeconds(20);
+        const auto deadline = f.Runtime.GetCurrentMonotonicTime() + timeout;
+        bool timedOut = false;
+        f.Actor.RunAsync([&]() -> async<void> {
+            timedOut = !(co_await WithTimeout(timeout, [&]() -> async<void> {
+                auto admission = co_await f.Backoff.Wait(TFixture::RequestTimeout);
+                Y_DEFER { if (admission.IsPending()) admission.OnError(); };
+                co_await reply.Wait();
+                admission.OnSuccess();
+            }));
+        });
+        UNIT_ASSERT(reply.HasAwaiters());
+        f.AdvanceTo(deadline);
+        UNIT_ASSERT(timedOut);
+        UNIT_ASSERT(!reply.HasAwaiters());
+        UNIT_ASSERT_GT(f.Backoff.GetNextAllowedAt(), deadline);
+    }
+
+    Y_UNIT_TEST(HardMailboxTeardownConsumesAnOutstandingProbe) {
         TFixture f;
         f.FailNewCall();
-        TAsyncEvent dispatch;
-        bool holding = false;
-        bool releasedWithoutContext = false;
+        TAsyncEvent reply;
+        bool consumedWithoutContext = false;
         f.Actor.RunAsync([&]() -> async<void> {
             auto admission = co_await f.Backoff.Wait(TFixture::RequestTimeout);
-            holding = true;
-            Y_DEFER {
-                admission.ReleaseUnused();
-                releasedWithoutContext = !TlsActivationContext;
-                holding = false;
-            };
-            co_await dispatch.Wait();
+            Y_DEFER { consumedWithoutContext = !TlsActivationContext && !admission.IsPending(); };
+            Y_DEFER { if (admission.IsPending()) admission.OnError(); };
+            co_await reply.Wait();
+            admission.OnSuccess();
         });
         f.Wait();
         f.AdvanceTo(f.Backoff.GetNextAllowedAt());
-        UNIT_ASSERT(holding);
+        UNIT_ASSERT(reply.HasAwaiters());
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 0u);
         f.Runtime.CleanupNode();
         UNIT_ASSERT(f.State.Destroyed);
-        UNIT_ASSERT(!holding);
-        UNIT_ASSERT(releasedWithoutContext);
+        UNIT_ASSERT(!reply.HasAwaiters());
+        UNIT_ASSERT(consumedWithoutContext);
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 0u);
     }
 
@@ -645,10 +686,7 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
             // This caller must take over after every shorter-lived caller has
             // expired, without losing the only cooldown timer.
             f.Wait();
-            const auto start = TInstant::Now();
             f.AdvanceTo(deadline);
-            const auto elapsed = TInstant::Now() - start;
-            Cerr << "bulk-deadline callers=" << callers << " processing_us=" << elapsed.MicroSeconds() << Endl;
             UNIT_ASSERT_VALUES_EQUAL(expired, callers);
             UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 0u);
             UNIT_ASSERT(f.ScheduledWakeups <= 2 * callers + 2);

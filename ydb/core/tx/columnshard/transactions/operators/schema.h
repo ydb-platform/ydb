@@ -100,8 +100,6 @@ private:
 public:
     using TBase::TBase;
 
-    bool IsForTable(const TColumnShard& owner, TSchemeShardLocalPathId pathId) const override;
-
     void OnPlanStep(TColumnShard& owner, const ui64 planStep, NTabletFlatExecutor::TTransactionContext& txc) override {
         if (SchemaTxBody.TxBody_case() != NKikimrTxColumnShard::TSchemaTxBody::kCopyTable) {
             return;

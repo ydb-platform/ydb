@@ -3,7 +3,6 @@
 #include <ydb/core/tx/columnshard/data_locks/locks/list.h>
 #include <ydb/core/tx/columnshard/subscriber/abstract/subscriber/subscriber.h>
 #include <ydb/core/tx/columnshard/subscriber/events/tables_erased/event.h>
-#include <ydb/core/tx/columnshard/subscriber/events/tx_completed/event.h>
 #include <ydb/core/tx/columnshard/transactions/transactions/tx_finish_async.h>
 
 #include <ydb/library/actors/struct_log/log_stack.h>
@@ -67,38 +66,6 @@ public:
 
     virtual bool IsFinished() const override {
         return WaitTables.empty();
-    }
-};
-
-class TWaitTxs: public TWaitOnProposeTxSubscriberBase {
-    THashSet<ui64> TxIdsToWait;
-
-public:
-    TWaitTxs(const ui64 txId, const THashSet<ui64>&& txIdsToWait)
-        : TWaitOnProposeTxSubscriberBase(txId)
-        , TxIdsToWait(std::move(txIdsToWait))
-    {
-    }
-
-    std::set<NSubscriber::EEventType> GetEventTypes() const override {
-        return { NSubscriber::EEventType::TxCompleted };
-    }
-
-    bool IsFinished() const override {
-        return TxIdsToWait.empty();
-    }
-
-    virtual void DoOnEvent(const std::shared_ptr<NSubscriber::ISubscriptionEvent>& ev) override {
-        YDB_LOG_VERIFY(ev->GetType() == NSubscriber::EEventType::TxCompleted);
-        const auto* evCompleted = static_cast<const NSubscriber::TEventTxCompleted*>(ev.get());
-        // Subscribers receive every TxCompleted on the shard. The wait set is a snapshot from propose
-        // time, so later/unrelated completions must be ignored.
-        if (!TxIdsToWait.erase(evCompleted->GetTxId())) {
-            return;
-        }
-        YDB_LOG_DEBUG("",
-            {"completed", evCompleted->GetTxId()},
-            {"remained", JoinSeq(",", TxIdsToWait)});
     }
 };
 
@@ -199,13 +166,8 @@ TTxController::TProposeResult TSchemaTransactionOperator::DoStartProposeOnExecut
                     return TProposeResult(NKikimrTxColumnShard::EResultStatus::SCHEMA_ERROR, "Cannot move a table that has tiering configured");
                 }
             }
-            auto txIdsToWait = owner.GetProgressTxController().GetTxsByPathId(srcSchemeShardLocalPathId);
-            if (!txIdsToWait.empty()) {
-                YDB_LOG_VERIFY(!txIdsToWait.contains(GetTxId()),
-                    {"txId", GetTxId()},
-                    {"txIds", JoinSeq(",", txIdsToWait)});
-                WaitOnPropose = std::make_shared<TWaitTxs>(GetTxId(), std::move(txIdsToWait));
-            }
+            owner.GetOperationsManager().BreakUnplannedLocksForTable(
+                owner, TUnifiedPathId::BuildValid(*srcInternalPathId, srcSchemeShardLocalPathId));
             owner.TablesManager.MoveTablePropose(srcSchemeShardLocalPathId);
             break;
         }
@@ -222,11 +184,8 @@ TTxController::TProposeResult TSchemaTransactionOperator::DoStartProposeOnExecut
             if (owner.TablesManager.ResolveInternalPathId(dstSchemeShardLocalPathId, false)) {
                 return TProposeResult(NKikimrTxColumnShard::EResultStatus::SCHEMA_ERROR, "Copy to existing table");
             }
-            // CopyTable is a read-only metadata operation that creates a new path pointing to the
-            // same data. Unlike MoveTable, it does not modify the source path mapping, so it does
-            // not conflict with existing transactions and should not wait for them. Waiting for all
-            // txs via GetTxs() caused hangs when other long-running transactions existed on the shard
-            // (e.g., during export when backup txs are pending on the same shards).
+            // CopyTable creates a new path pointing to the same data without changing
+            // the source mapping, so existing transactions can continue using it.
             owner.TablesManager.CopyTablePropose(srcSchemeShardLocalPathId);
             break;
         }
@@ -342,12 +301,6 @@ void TSchemaTransactionOperator::DoOnTabletInit(TColumnShard& owner) {
 
             YDB_LOG_VERIFY(owner.TablesManager.ResolveInternalPathId(srcSchemeShardLocalPathId, false));
             YDB_LOG_VERIFY(!owner.TablesManager.ResolveInternalPathId(dstSchemeShardLocalPathId, false));
-            // Resolve dependencies before MoveTablePropose hides the source path, as on the initial propose.
-            auto txIdsToWait = owner.GetProgressTxController().GetTxsByPathId(srcSchemeShardLocalPathId);
-            YDB_LOG_VERIFY(txIdsToWait.erase(GetTxId()));
-            if (!txIdsToWait.empty()) {
-                WaitOnPropose = std::make_shared<TWaitTxs>(GetTxId(), std::move(txIdsToWait));
-            }
             owner.TablesManager.MoveTablePropose(srcSchemeShardLocalPathId);
         } break;
         case NKikimrTxColumnShard::TSchemaTxBody::kCopyTable: {
@@ -381,39 +334,6 @@ void TSchemaTransactionOperator::DoOnTabletInit(TColumnShard& owner) {
 }
 
 void TSchemaTransactionOperator::DoStartProposeOnComplete(TColumnShard& /*owner*/, const TActorContext& /*ctx*/) {
-}
-
-bool TSchemaTransactionOperator::IsForTable(const TColumnShard& /*owner*/, const TSchemeShardLocalPathId pathId) const {
-    if (SchemaTxBody.HasGranuleShardingInfo() && TSchemeShardLocalPathId::FromProto(SchemaTxBody.GetGranuleShardingInfo()) == pathId) {
-        return true;
-    }
-    switch (SchemaTxBody.TxBody_case()) {
-        case NKikimrTxColumnShard::TSchemaTxBody::kInitShard:
-        case NKikimrTxColumnShard::TSchemaTxBody::kAlterStore:
-            // Shard-wide schema changes affect every table on the shard.
-            return true;
-        case NKikimrTxColumnShard::TSchemaTxBody::kEnsureTables:
-            for (const auto& table : SchemaTxBody.GetEnsureTables().GetTables()) {
-                if (TSchemeShardLocalPathId::FromProto(table) == pathId) {
-                    return true;
-                }
-            }
-            return false;
-        case NKikimrTxColumnShard::TSchemaTxBody::kAlterTable:
-            return TSchemeShardLocalPathId::FromProto(SchemaTxBody.GetAlterTable()) == pathId;
-        case NKikimrTxColumnShard::TSchemaTxBody::kDropTable:
-            return TSchemeShardLocalPathId::FromProto(SchemaTxBody.GetDropTable()) == pathId;
-        case NKikimrTxColumnShard::TSchemaTxBody::kTruncateTable:
-            return TSchemeShardLocalPathId::FromProto(SchemaTxBody.GetTruncateTable()) == pathId;
-        case NKikimrTxColumnShard::TSchemaTxBody::kMoveTable:
-            return SchemaTxBody.GetMoveTable().GetSrcPathId() == pathId.GetRawValue() ||
-                   SchemaTxBody.GetMoveTable().GetDstPathId() == pathId.GetRawValue();
-        case NKikimrTxColumnShard::TSchemaTxBody::kCopyTable:
-            return SchemaTxBody.GetCopyTable().GetSrcPathId() == pathId.GetRawValue() ||
-                   SchemaTxBody.GetCopyTable().GetDstPathId() == pathId.GetRawValue();
-        case NKikimrTxColumnShard::TSchemaTxBody::TXBODY_NOT_SET:
-            return false;
-    }
 }
 
 }   //namespace NKikimr::NColumnShard

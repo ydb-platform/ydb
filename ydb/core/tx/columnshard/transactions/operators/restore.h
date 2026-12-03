@@ -35,10 +35,6 @@ private:
 public:
     using TBase::TBase;
 
-    bool IsForTable(const TColumnShard& /*owner*/, const TSchemeShardLocalPathId pathId) const override {
-        return ImportTask && ImportTask->GetSchemeShardLocalPathId() == pathId;
-    }
-
     virtual bool ProgressOnExecute(TColumnShard& owner, const NOlap::TSnapshot& version, NTabletFlatExecutor::TTransactionContext& txc) override;
 
     virtual bool ProgressOnComplete(TColumnShard& owner, const TActorContext& ctx) override;

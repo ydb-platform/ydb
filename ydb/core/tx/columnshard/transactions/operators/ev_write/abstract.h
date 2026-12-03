@@ -84,8 +84,6 @@ private:
 public:
     using TBase::TBase;
 
-    bool IsForTable(const TColumnShard& owner, TSchemeShardLocalPathId pathId) const override;
-
     TBaseEvWriteTransactionOperator(const TFullTxInfo& txInfo, const ui64 lockId)
         : TBase(txInfo)
         , LockId(lockId)

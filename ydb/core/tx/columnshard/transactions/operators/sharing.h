@@ -48,8 +48,6 @@ private:
 public:
     using TBase::TBase;
 
-    bool IsForTable(const TColumnShard& owner, TSchemeShardLocalPathId pathId) const override;
-
     virtual void RegisterSubscriber(const TActorId& actorId) override {
         NotifySubscribers.insert(actorId);
     }

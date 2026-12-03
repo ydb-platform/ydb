@@ -113,8 +113,9 @@ public:
         NYdbGrpc::TResponseCallback<TResponseType> callback =
             [actorSystem = NActors::TActivationContext::ActorSystem(), prefix = Prefix(requestId), responseLog = ResponseLog, request = ev, watch, deadline](NYdbGrpc::TGrpcStatus&& status, TResponseType&& response) -> void {
                 // A completion can race the timer, including a successful reply already queued by gRPC.
-                if (watch && TMonotonic::Now() >= deadline) {
-                    status = {grpc::StatusCode::DEADLINE_EXCEEDED, "Request deadline exceeded"};
+                if (watch && status.GRpcStatusCode != grpc::StatusCode::DEADLINE_EXCEEDED
+                    && TMonotonic::Now() >= deadline) {
+                    status = NYdbGrpc::TGrpcStatus(grpc::StatusCode::DEADLINE_EXCEEDED, "Request deadline exceeded");
                     response.Clear();
                 }
                 if (responseLog == EGrpcResponseLog::StatusCode) {

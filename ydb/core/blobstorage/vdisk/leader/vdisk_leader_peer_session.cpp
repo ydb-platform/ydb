@@ -7,8 +7,6 @@
 #include <ydb/library/actors/core/interconnect.h>
 #include <util/random/random.h>
 
-#include <type_traits>
-
 namespace NKikimr {
 namespace {
 
@@ -260,12 +258,6 @@ class TVDiskLeaderPeerSession : public TActorBootstrapped<TVDiskLeaderPeerSessio
             return;
         }
         const auto& record = ev->Get()->Record;
-        if constexpr (std::is_same_v<T, TEvBlobStorage::TEvVDiskLeaderElectionLeaderRemoved>
-                || std::is_same_v<T, TEvBlobStorage::TEvVDiskLeaderElectionStateReport>) {
-            if (record.GetCookie() != ConnectionCookie) {
-                return;
-            }
-        }
         const ui64 cookie = record.GetCookie();
         auto event = std::unique_ptr<IEventBase>(ev->ReleaseBase().Release());
         ctx.Send(Parent, new TEvVDiskLeaderPeerMessage(TargetVDiskId, RemoteRunGuid, ConnectionEpoch,
@@ -320,8 +312,6 @@ public:
         HFunc(TEvVDiskLeaderPeerSend, HandleSend)
         HFunc(TEvBlobStorage::TEvVDiskLeaderElectionRequestVoteResult, HandlePeerMessage)
         HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHeartbeatResult, HandlePeerMessage)
-        HFunc(TEvBlobStorage::TEvVDiskLeaderElectionLeaderRemoved, HandlePeerMessage)
-        HFunc(TEvBlobStorage::TEvVDiskLeaderElectionStateReport, HandlePeerMessage)
         CFunc(TEvents::TSystem::PoisonPill, Die)
     )
 };

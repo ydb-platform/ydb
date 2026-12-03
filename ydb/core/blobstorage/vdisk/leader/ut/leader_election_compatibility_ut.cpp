@@ -24,6 +24,7 @@ Y_UNIT_TEST(ReadinessCapabilityDefaultsToUnsupported) {
     UNIT_ASSERT_VALUES_EQUAL(empty.Record.GetLeaderElectionProtocolVersion(), 0);
 
     TEvBlobStorage::TEvVCheckReadinessResult existing(NKikimrProto::OK, false);
+    UNIT_ASSERT(!existing.Record.HasLeaderElectionProtocolVersion());
     UNIT_ASSERT_VALUES_EQUAL(existing.Record.GetLeaderElectionProtocolVersion(), 0);
 }
 

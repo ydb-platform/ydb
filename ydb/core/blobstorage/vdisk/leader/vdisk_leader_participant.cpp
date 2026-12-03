@@ -8,8 +8,10 @@
 #include <ydb/core/blobstorage/vdisk/metadata/metadata_actor.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
+#include <util/generic/deque.h>
 #include <util/random/random.h>
 
+#include <algorithm>
 #include <optional>
 
 namespace NKikimr {
@@ -48,6 +50,11 @@ struct TEvVDiskLeaderHeartbeat : TEventLocal<TEvVDiskLeaderHeartbeat, EvVDiskLea
 };
 
 class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderElectionParticipant> {
+    struct THeartbeatCorrelation {
+        ui64 Cookie;
+        ui64 Seq;
+    };
+
     struct TPeer {
         ui32 OrderNumber;
         TVDiskID VDiskId;
@@ -66,8 +73,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         ui64 StateSeq = 0;
         google::protobuf::Any State;
         TMonotonic LeaseDeadline;
-        ui64 OutstandingHeartbeatCookie = 0;
-        ui64 OutstandingHeartbeatSeq = 0;
+        TDeque<THeartbeatCorrelation> OutstandingHeartbeats;
     };
 
     struct TRemoteLeader {
@@ -404,13 +410,17 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         }
         ++HeartbeatSeq;
         const auto snapshot = MakeLeaderSnapshot();
+        const ui64 maxOutstandingHeartbeats =
+            Settings.PeerLeaseTimeout.GetValue() / Settings.HeartbeatInterval.GetValue() + 2;
         for (auto& peer : Peers) {
             if (!peer.Connected) {
                 continue;
             }
             const ui64 cookie = MakeCookie();
-            peer.OutstandingHeartbeatCookie = cookie;
-            peer.OutstandingHeartbeatSeq = HeartbeatSeq;
+            while (peer.OutstandingHeartbeats.size() >= maxOutstandingHeartbeats) {
+                peer.OutstandingHeartbeats.pop_front();
+            }
+            peer.OutstandingHeartbeats.push_back({cookie, HeartbeatSeq});
             auto event = std::make_unique<THeartbeat>();
             auto& record = event->Record;
             record.SetProtocolVersion(VDiskLeaderElectionProtocolVersion);
@@ -461,8 +471,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
             peer.VoteGranted = false;
             peer.LeaderConnected = false;
             peer.LeaseDeadline = {};
-            peer.OutstandingHeartbeatCookie = 0;
-            peer.OutstandingHeartbeatSeq = 0;
+            peer.OutstandingHeartbeats.clear();
         }
         ctx.Send(Skeleton, new TEvVDiskLeaderRemoved(SelfVDiskId, CurrentTerm, RunGuid, reason));
     }
@@ -547,8 +556,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         }
         peer.LeaderConnected = false;
         peer.LeaseDeadline = {};
-        peer.OutstandingHeartbeatCookie = 0;
-        peer.OutstandingHeartbeatSeq = 0;
+        peer.OutstandingHeartbeats.clear();
         ctx.Send(Skeleton, new TEvVDiskLeaderVDiskDisconnected(peer.VDiskId, peer.RemoteRunGuid,
             peer.ConnectionEpoch));
         UpdateLeaderQuorum(ctx);
@@ -695,6 +703,9 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
             return;
         }
         if (auto* peer = FindPeer(source)) {
+            if (peer->Connected && peer->RemoteRunGuid != record.GetRunGuid()) {
+                ctx.Send(peer->ActorId, new TEvVDiskLeaderPeerReset(peer->ConnectionEpoch));
+            }
             peer->IncomingActorId = ev->Sender;
             peer->IncomingRunGuid = record.GetRunGuid();
             peer->IncomingConnectionEpoch = ev->Cookie;
@@ -874,8 +885,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         peer.Connected = false;
         peer.VoteGranted = false;
         peer.OutstandingVoteCookie = 0;
-        peer.OutstandingHeartbeatCookie = 0;
-        peer.OutstandingHeartbeatSeq = 0;
+        peer.OutstandingHeartbeats.clear();
         RemoveLeaderPeer(peer, ctx);
         peer.RemoteRunGuid = 0;
     }
@@ -937,16 +947,19 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
                 || !SelfVDiskId.SameDisk(record.GetTargetVDiskID())
                 || record.GetRunGuid() != peer.RemoteRunGuid
                 || record.GetTerm() != CurrentTerm || record.GetLeaderRunGuid() != RunGuid
-                || !peer.OutstandingHeartbeatCookie
-                || message.Cookie != peer.OutstandingHeartbeatCookie
-                || record.GetCookie() != peer.OutstandingHeartbeatCookie
-                || record.GetHeartbeatSeq() != peer.OutstandingHeartbeatSeq
+                || message.Cookie != record.GetCookie()
                 || !record.HasState() || !record.HasStateSeq()
                 || record.GetStateSeq() < peer.StateSeq) {
             return;
         }
-        peer.OutstandingHeartbeatCookie = 0;
-        peer.OutstandingHeartbeatSeq = 0;
+        auto heartbeat = std::find_if(peer.OutstandingHeartbeats.begin(), peer.OutstandingHeartbeats.end(),
+            [&](const THeartbeatCorrelation& item) {
+                return item.Cookie == record.GetCookie() && item.Seq == record.GetHeartbeatSeq();
+            });
+        if (heartbeat == peer.OutstandingHeartbeats.end()) {
+            return;
+        }
+        peer.OutstandingHeartbeats.erase(heartbeat);
         peer.LeaseDeadline = ctx.Monotonic() + Settings.PeerLeaseTimeout;
         const bool added = !peer.LeaderConnected;
         const bool changed = peer.StateSeq < record.GetStateSeq();
@@ -1121,8 +1134,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
             peer.LeaseDeadline = {};
             peer.StateSeq = 0;
             peer.State.Clear();
-            peer.OutstandingHeartbeatCookie = 0;
-            peer.OutstandingHeartbeatSeq = 0;
+            peer.OutstandingHeartbeats.clear();
         }
         ResolveElectionState(ctx);
     }

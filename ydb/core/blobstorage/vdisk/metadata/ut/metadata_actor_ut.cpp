@@ -158,6 +158,28 @@ Y_UNIT_TEST(UpdatesAreCommittedFifo) {
     fixture.AssertNoEvents(fixture.LoggerId);
 }
 
+Y_UNIT_TEST(CutOnlyWriteDoesNotAcknowledgeQueuedElection) {
+    TMetadataActorFixture fixture(true);
+    const auto sender = fixture.Runtime.AllocateEdgeActor();
+
+    fixture.Runtime.Send(new IEventHandle(fixture.MetadataActorId, fixture.LogCutterId,
+        new NPDisk::TEvCutLog(1, 0, 1, 0, 0, 0, 0)));
+    auto cutLog = fixture.GrabLog();
+    UNIT_ASSERT(!fixture.Decode(cutLog).HasElection());
+
+    fixture.Send(sender, new TEvCommitVDiskMetadata(MakeElectionState(5, 100)), 1001);
+    fixture.AssertNoEvents(sender);
+    fixture.Complete(cutLog);
+    fixture.AssertNoEvents(sender);
+
+    auto electionLog = fixture.GrabLog();
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Decode(electionLog).GetElection().GetCurrentTerm(), 5u);
+    fixture.Complete(electionLog);
+    auto done = fixture.GrabDone(sender);
+    UNIT_ASSERT_VALUES_EQUAL(done->Get()->Status, NKikimrProto::OK);
+    UNIT_ASSERT_VALUES_EQUAL(done->Cookie, 1001u);
+}
+
 Y_UNIT_TEST(EmptyStartupCommitKeepsExistingBehavior) {
     TMetadataEntryPoint initial;
     initial.SetHullCompLevel0MaxSstsAtOnce(7);

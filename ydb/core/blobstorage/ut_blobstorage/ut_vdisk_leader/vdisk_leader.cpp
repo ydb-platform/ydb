@@ -153,6 +153,13 @@ public:
         StoppedNodes.erase(nodeId);
     }
 
+    void RestartVDisk(ui32 orderNumber) {
+        ui32 nodeId, pdiskId;
+        std::tie(nodeId, pdiskId, std::ignore) = DecomposeVDiskServiceId(Info->GetActorId(orderNumber));
+        Env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(nodeId), {},
+            new TEvBlobStorage::TEvAskRestartVDisk(pdiskId, Info->GetVDiskId(orderNumber))), nodeId);
+    }
+
     ui32 CheckReadiness(ui32 orderNumber) {
         const TActorId front = Info->GetActorId(orderNumber);
         const TActorId edge = Env.Runtime->AllocateEdgeActor(front.NodeId(), __FILE__, __LINE__);
@@ -328,6 +335,64 @@ Y_UNIT_TEST(LeaderRestartReelectsAndRejoins) {
     const auto stable = test.WaitForLeader();
     UNIT_ASSERT(*stable == *newLeader);
     test.WaitForPeerState(test.GetLeaderOrder(), oldLeaderOrder, true);
+}
+
+Y_UNIT_TEST(VDiskOnlyRestartRejoinsAfterPendingMembership) {
+    const ui32 targetNode = 2;
+    ui64 previousRunGuid = 0;
+    bool blockVotes = true;
+    TLeaderTest test(true, TBlobStorageGroupType::Erasure4Plus2Block, 8, [&](TEnvironmentSetup& env) {
+        env.Runtime->FilterFunction = [&](ui32 recipientNode, std::unique_ptr<IEventHandle>& event) {
+            if (event->GetTypeRewrite() == TEvBlobStorage::EvVDiskLeaderElectionHello
+                    && event->Sender.NodeId() == targetNode && !previousRunGuid) {
+                previousRunGuid = event->Get<TEvBlobStorage::TEvVDiskLeaderElectionHello>()->Record.GetRunGuid();
+            }
+            if (blockVotes && event->GetTypeRewrite() == TEvBlobStorage::EvVDiskLeaderElectionRequestVote
+                    && (recipientNode == targetNode || event->Sender.NodeId() == targetNode)) {
+                return false;
+            }
+            if (event->GetTypeRewrite() == TEvBlobStorage::EvVDiskLeaderElectionHeartbeatResult
+                    && event->Sender.NodeId() == targetNode
+                    && event->Get<TEvBlobStorage::TEvVDiskLeaderElectionHeartbeatResult>()->Record.GetRunGuid()
+                        == previousRunGuid) {
+                return false;
+            }
+            return true;
+        };
+    });
+    const ui32 targetOrder = test.GetOrderOnNode(targetNode);
+    test.Settle();
+    UNIT_ASSERT(previousRunGuid);
+
+    ui32 leaderOrder = Max<ui32>();
+    test.WaitUntil([&] {
+        for (ui32 i = 0; i != test.Info->GetTotalVDisksNum(); ++i) {
+            if (i == targetOrder) {
+                continue;
+            }
+            const auto snapshot = test.GetSnapshot(i);
+            if (snapshot->LeaderToken && snapshot->HasQuorum
+                    && snapshot->LeaderToken->LeaderId == test.Info->GetVDiskId(i)) {
+                leaderOrder = i;
+                return true;
+            }
+        }
+        return false;
+    }, "A leader must win without the withheld vote");
+
+    test.WaitUntil([&] {
+        const auto snapshot = test.GetSnapshot(leaderOrder);
+        const auto it = snapshot->VDiskStates.find(TVDiskIdShort(test.Info->GetVDiskId(targetOrder)));
+        return it == snapshot->VDiskStates.end() || !it->second.Connected;
+    }, "The old peer run must remain outside leader membership");
+
+    blockVotes = false;
+    test.RestartVDisk(targetOrder);
+    test.WaitForPeerState(leaderOrder, targetOrder, true);
+    const auto snapshot = test.GetSnapshot(leaderOrder);
+    const auto& peer = snapshot->VDiskStates.at(TVDiskIdShort(test.Info->GetVDiskId(targetOrder)));
+    UNIT_ASSERT(peer.RunGuid != previousRunGuid);
+    test.Env.Runtime->FilterFunction = {};
 }
 
 Y_UNIT_TEST(FollowerRejoinAndRequiredPeerLoss) {

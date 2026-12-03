@@ -43,13 +43,13 @@ class TestVDiskLeaderElectionRolling(RollingUpgradeAndDowngradeFixture):
             flags.pop("enable_vdisk_leader_election", None)
         self.cluster.overwrite_configs(config, node_ids=[node.node_id])
 
-    def _change_node_version(self, node, binary_path, log_prefix):
+    def _change_node_version(self, node, binary_path, log_prefix, enable_election=False):
         if self.recreate_driver:
             self.stop_driver()
         node.stop()
         node.binary_path = binary_path
         node.set_log_file_prefix(log_prefix)
-        self._set_leader_election(node, binary_path == CURRENT_BINARY_PATH)
+        self._set_leader_election(node, enable_election)
         node.start()
         self._wait_for_readiness()
 
@@ -112,6 +112,10 @@ class TestVDiskLeaderElectionRolling(RollingUpgradeAndDowngradeFixture):
                 gauges[labels["sensor"]] = sensor.get("value")
             snapshot[node_id] = vdisks
         return snapshot
+
+    def _assert_no_leader_gauges(self):
+        snapshot = self._read_leader_snapshot()
+        assert all(not vdisks for vdisks in snapshot.values()), f"Election-disabled nodes export gauges: {snapshot}"
 
     def _group_gauges(self, snapshot):
         groups = defaultdict(dict)
@@ -181,19 +185,36 @@ class TestVDiskLeaderElectionRolling(RollingUpgradeAndDowngradeFixture):
             f"VDisk leader gauges did not settle within {timeout}s: {last_error}; snapshot={last_snapshot}"
         )
 
-    def test_rolling_upgrade_and_downgrade(self):
+    def test_rolling_upgrade_and_downgrade_with_election_disabled(self):
         self.setup_data()
         completed_steps = 0
         saw_all_current = False
         for _ in self.roll():
             self._exercise_io()
-            base_config = self.cluster.client.query_base_config().BaseConfig
-            self.group_sizes = {int(group.GroupId): len(group.VSlotId) for group in base_config.Group}
-            all_current = all(node.binary_path == CURRENT_BINARY_PATH for node in self.cluster.nodes.values())
-            saw_all_current |= all_current
-            self._check_leader_gauges(require_current_leader=all_current)
+            self._assert_no_leader_gauges()
+            saw_all_current |= all(
+                node.binary_path == CURRENT_BINARY_PATH for node in self.cluster.nodes.values()
+            )
             completed_steps += 1
 
         assert completed_steps == 1 + 2 * len(self.cluster.nodes)
         assert saw_all_current
         assert all(node.binary_path != CURRENT_BINARY_PATH for node in self.cluster.nodes.values())
+
+    def test_activation_on_fully_upgraded_cluster(self):
+        self.setup_data()
+        nodes = list(self.cluster.nodes.values())
+        for node in nodes:
+            logger.info("Upgrading node %s with election disabled", node.node_id)
+            self._change_node_version(node, CURRENT_BINARY_PATH, "logfile_upgraded_")
+            self._exercise_io()
+            self._assert_no_leader_gauges()
+
+        assert all(node.binary_path == CURRENT_BINARY_PATH for node in nodes)
+        base_config = self.cluster.client.query_base_config().BaseConfig
+        self.group_sizes = {int(group.GroupId): len(group.VSlotId) for group in base_config.Group}
+        for index, node in enumerate(nodes):
+            logger.info("Activating election on node %s", node.node_id)
+            self._change_node_version(node, CURRENT_BINARY_PATH, "logfile_activated_", enable_election=True)
+            self._exercise_io()
+            self._check_leader_gauges(require_current_leader=index + 1 == len(nodes))

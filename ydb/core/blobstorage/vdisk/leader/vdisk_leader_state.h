@@ -47,9 +47,10 @@ public:
     }
 
     void Handle(const TEvVDiskLeaderElected& ev) {
-        // Terms are generation-scoped; equal/older generation/term notifications cannot replace the latest token.
+        // Terms are generation-scoped; only a newer token from the current generation can replace the latest one.
         const auto token = GetToken(ev);
         if (token.LeaderId.GroupID != SelfVDiskId.GroupID
+                || token.LeaderId.GroupGeneration != SelfVDiskId.GroupGeneration
                 || (LastLeaderToken && !IsNewer(token, *LastLeaderToken))) {
             return;
         }
@@ -110,6 +111,10 @@ public:
         }
         record->StateSeq = ev.StateSeq;
         record->State = ev.State;
+    }
+
+    const TVDiskLeaderStateSnapshot& GetCurrentSnapshot() const {
+        return Snapshot;
     }
 
     std::shared_ptr<const TVDiskLeaderStateSnapshot> GetSnapshot() const {

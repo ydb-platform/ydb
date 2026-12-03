@@ -5,6 +5,8 @@
 
 #include <util/generic/deque.h>
 
+#include <utility>
+
 namespace NKikimr {
 
 class TMetadataActor : public TActor<TMetadataActor> {
@@ -20,14 +22,20 @@ class TMetadataActor : public TActor<TMetadataActor> {
     ui64 CurEntryPointLsn = 0;
     TDeque<TPendingCommit> PendingCommits;
     bool CommitInFlight = false;
+    TMaybe<TPendingCommit> InFlightCommit;
 
     void WriteEntryPoint() {
         if (CommitInFlight) {
             return;
         }
 
-        if (!PendingCommits.empty() && PendingCommits.front().ElectionState) {
-            MetadataEntryPoint.MutableElection()->CopyFrom(*PendingCommits.front().ElectionState);
+        if (!PendingCommits.empty()) {
+            InFlightCommit = PendingCommits.front();
+            if (InFlightCommit->ElectionState) {
+                MetadataEntryPoint.MutableElection()->CopyFrom(*InFlightCommit->ElectionState);
+            }
+        } else {
+            InFlightCommit = Nothing();
         }
 
         NPDisk::TCommitRecord commitRecord;
@@ -65,12 +73,13 @@ class TMetadataActor : public TActor<TMetadataActor> {
         CHECK_PDISK_RESPONSE(LogCtx->VCtx, ev, TActivationContext::AsActorContext());
 
         CommitInFlight = false;
+        auto inFlightCommit = std::exchange(InFlightCommit, Nothing());
 
         if (ev->Get()->Status == NKikimrProto::OK) {
             CurEntryPointLsn = ev->Get()->Results.back().Lsn;
-            if (!PendingCommits.empty()) {
-                const auto& commit = PendingCommits.front();
-                Send(commit.Sender, new TEvCommitVDiskMetadataDone(NKikimrProto::OK), 0, commit.Cookie);
+            if (inFlightCommit) {
+                Send(inFlightCommit->Sender, new TEvCommitVDiskMetadataDone(NKikimrProto::OK), 0,
+                    inFlightCommit->Cookie);
                 PendingCommits.pop_front();
             }
             Send(LogCtx->LogCutterId, new TEvVDiskCutLog(TEvVDiskCutLog::Metadata, CurEntryPointLsn));

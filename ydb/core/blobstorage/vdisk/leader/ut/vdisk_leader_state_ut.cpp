@@ -191,6 +191,9 @@ Y_UNIT_TEST(DuplicateAndStaleLeaderAndQuorumEventsAreIgnored) {
     UNIT_ASSERT(!state.GetSnapshot()->LeaderToken);
 
     auto nextGeneration = MakeRemoteVDiskId(8);
+    auto nextSelf = SelfVDiskId;
+    ++nextSelf.GroupGeneration;
+    state.AdvanceGeneration(nextSelf);
     Elect(state, nextGeneration, 1, 700);
     Elect(state, MakeRemoteVDiskId(7), 100, 800);
     CheckLeader(*state.GetSnapshot(), nextGeneration, 1, 700);
@@ -300,6 +303,9 @@ Y_UNIT_TEST(GenerationAdvanceClearsStateAndFencesOldGeneration) {
     UNIT_ASSERT(snapshot->ConnectedVDisks.empty());
     UNIT_ASSERT(!snapshot->HasQuorum);
     UNIT_ASSERT(snapshot->VDiskStates.empty());
+
+    Elect(state, SelfVDiskId, 100, 900);
+    UNIT_ASSERT(!state.GetSnapshot()->LeaderToken);
 
     Elect(state, nextSelf, 1, 101);
     state.Handle(TEvVDiskLeaderVDiskConnected(nextSelf, 101, 1, 1, MakeState(EVDiskStatus::READY), TestConnectionCookie));

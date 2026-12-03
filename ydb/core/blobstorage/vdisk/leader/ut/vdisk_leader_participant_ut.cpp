@@ -512,6 +512,28 @@ Y_UNIT_TEST(DirectHelloValidatesIdentityCookiesAndState) {
     fixture.AssertNoEvents(fixture.RemoteParticipants[1]);
 }
 
+Y_UNIT_TEST(ReplacementRunHelloResetsOutgoingSession) {
+    TParticipantFixture fixture;
+    fixture.Connect(1);
+    TDispatchOptions options;
+    options.OnlyMailboxes.emplace_back(fixture.Participant.NodeId(), fixture.Participant.Hint());
+    options.FinalEvents.emplace_back(TEvBlobStorage::EvVDiskLeaderVDiskConnected);
+    UNIT_ASSERT(fixture.Runtime.DispatchEvents(options, WaitTimeout));
+    const ui64 oldEpoch = fixture.PeerEpochs[1];
+    const ui64 replacementRunGuid = TParticipantFixture::RemoteRunGuid(1) + 1000;
+
+    fixture.SendHello(fixture.MakeHello(1, replacementRunGuid, 777), 1, 901);
+    auto result = fixture.Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVDiskLeaderElectionHelloResult>(
+        fixture.RemoteParticipants[1], WaitTimeout);
+    UNIT_ASSERT(result);
+    UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetPeerRunGuid(), replacementRunGuid);
+
+    fixture.Runtime.Send(new IEventHandle(fixture.PeerActors[1], fixture.ServiceIds[1],
+        new TEvBlobStorage::TEvVReadyNotify()));
+    fixture.GrabReadiness(1);
+    UNIT_ASSERT(fixture.PeerEpochs[1] > oldEpoch);
+}
+
 Y_UNIT_TEST(UpdateStateIsForwardedAcrossReconnectAndRejectsStaleSequences) {
     TParticipantFixture fixture;
     fixture.Connect(1);
@@ -792,6 +814,33 @@ Y_UNIT_TEST(HeartbeatResultAddsPeerAndTrueToTrueChangesPreserveLeadership) {
     heartbeat = fixture.GrabHeartbeat(2);
     UNIT_ASSERT_VALUES_EQUAL(heartbeat->Get()->Record.GetQuorumSnapshot().GetQuorumEpoch(), 3u);
     UNIT_ASSERT(heartbeat->Get()->Record.GetQuorumSnapshot().GetHasQuorum());
+    fixture.AssertNoEvents(fixture.Skeleton);
+}
+
+Y_UNIT_TEST(OneBroadcastBehindHeartbeatResultsRenewLeases) {
+    TParticipantFixture fixture;
+    fixture.ElectSelf();
+    TVector<THeartbeat::TPtr> previous(6);
+
+    for (ui32 round = 0; round != 4; ++round) {
+        fixture.AdvanceHeartbeat();
+        TVector<THeartbeat::TPtr> current(6);
+        for (ui32 orderNumber : {1, 2, 3}) {
+            current[orderNumber] = fixture.GrabHeartbeat(orderNumber);
+        }
+        if (round) {
+            for (ui32 orderNumber : {1, 2, 3}) {
+                fixture.SendHeartbeatResult(previous[orderNumber], orderNumber);
+            }
+            if (round == 1) {
+                for (ui32 i = 0; i != 3; ++i) {
+                    fixture.GrabStateChanged();
+                }
+            }
+        }
+        previous = std::move(current);
+    }
+
     fixture.AssertNoEvents(fixture.Skeleton);
 }
 

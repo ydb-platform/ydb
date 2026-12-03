@@ -3349,6 +3349,13 @@ namespace NKikimr {
 
         void Bootstrap(const TActorContext &ctx) {
             ctx.Mailbox.EnableStats();
+            if (AppData(ctx)->FeatureFlags.GetEnableVDiskLeaderElection()) {
+                auto leaderGroup = VCtx->VDiskCounters->GetSubgroup("subsystem", "leader");
+                LeaderRole = leaderGroup->GetCounter("IsLeader", false);
+                LeaderHasQuorum = leaderGroup->GetCounter("HasQuorum", false);
+                LeaderTerm = leaderGroup->GetCounter("Term", false);
+                LeaderConnectedPeers = leaderGroup->GetCounter("ConnectedPeers", false);
+            }
 
             YDB_LOG_INFO_CTX_COMP(ctx, BS_SKELETON, "SKELETON START",
                 {"VDiskLogPrefix", VCtx->VDiskLogPrefix},
@@ -3676,13 +3683,16 @@ namespace NKikimr {
         }
 
         void UpdateLeaderCounters() {
-            const auto snapshot = LeaderState.GetSnapshot();
-            const bool isLeader = snapshot->LeaderToken && snapshot->LeaderToken->LeaderId == SelfVDiskId;
+            if (!LeaderRole) {
+                return;
+            }
+            const auto& snapshot = LeaderState.GetCurrentSnapshot();
+            const bool isLeader = snapshot.LeaderToken && snapshot.LeaderToken->LeaderId == SelfVDiskId;
             *LeaderRole = isLeader;
-            *LeaderHasQuorum = snapshot->HasQuorum;
-            *LeaderTerm = snapshot->LeaderToken ? snapshot->LeaderToken->Term : 0;
+            *LeaderHasQuorum = snapshot.HasQuorum;
+            *LeaderTerm = snapshot.LeaderToken ? snapshot.LeaderToken->Term : 0;
             ui64 connectedPeers = 0;
-            for (const auto& id : snapshot->ConnectedVDisks) {
+            for (const auto& id : snapshot.ConnectedVDisks) {
                 connectedPeers += id != SelfVDiskId;
             }
             *LeaderConnectedPeers = connectedPeers;
@@ -3712,17 +3722,14 @@ namespace NKikimr {
 
         void Handle(TEvVDiskLeaderVDiskConnected::TPtr& ev, const TActorContext&) {
             LeaderState.Handle(*ev->Get());
-            UpdateLeaderCounters();
         }
 
         void Handle(TEvVDiskLeaderVDiskDisconnected::TPtr& ev, const TActorContext&) {
             LeaderState.Handle(*ev->Get());
-            UpdateLeaderCounters();
         }
 
         void Handle(TEvVDiskLeaderVDiskStateChanged::TPtr& ev, const TActorContext&) {
             LeaderState.Handle(*ev->Get());
-            UpdateLeaderCounters();
         }
 
         void Handle(const TEvGetSkeletonState::TPtr& ev) {
@@ -3782,11 +3789,8 @@ namespace NKikimr {
             IgnoreFunc(TEvRecoveryLogCutDone)
             HFunc(TEvVGenerationChange, Handle)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHello, HandleVDiskLeaderElection)
-            HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHelloResult, HandleVDiskLeaderElection)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionRequestVote, HandleVDiskLeaderElection)
-            HFunc(TEvBlobStorage::TEvVDiskLeaderElectionRequestVoteResult, HandleVDiskLeaderElection)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHeartbeat, HandleVDiskLeaderElection)
-            HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHeartbeatResult, HandleVDiskLeaderElection)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionLeaderRemoved, HandleVDiskLeaderElection)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionStateReport, HandleVDiskLeaderElection)
             HFunc(TEvVDiskLeaderElected, Handle)
@@ -3853,11 +3857,8 @@ namespace NKikimr {
             HFunc(NPDisk::TEvConfigureSchedulerResult, Handle)
             HFunc(TEvVGenerationChange, Handle)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHello, HandleVDiskLeaderElection)
-            HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHelloResult, HandleVDiskLeaderElection)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionRequestVote, HandleVDiskLeaderElection)
-            HFunc(TEvBlobStorage::TEvVDiskLeaderElectionRequestVoteResult, HandleVDiskLeaderElection)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHeartbeat, HandleVDiskLeaderElection)
-            HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHeartbeatResult, HandleVDiskLeaderElection)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionLeaderRemoved, HandleVDiskLeaderElection)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionStateReport, HandleVDiskLeaderElection)
             HFunc(TEvVDiskLeaderElected, Handle)
@@ -3947,11 +3948,8 @@ namespace NKikimr {
             HFunc(NPDisk::TEvConfigureSchedulerResult, Handle)
             HFunc(TEvVGenerationChange, Handle)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHello, HandleVDiskLeaderElection)
-            HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHelloResult, HandleVDiskLeaderElection)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionRequestVote, HandleVDiskLeaderElection)
-            HFunc(TEvBlobStorage::TEvVDiskLeaderElectionRequestVoteResult, HandleVDiskLeaderElection)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHeartbeat, HandleVDiskLeaderElection)
-            HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHeartbeatResult, HandleVDiskLeaderElection)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionLeaderRemoved, HandleVDiskLeaderElection)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionStateReport, HandleVDiskLeaderElection)
             HFunc(TEvVDiskLeaderElected, Handle)
@@ -3998,11 +3996,8 @@ namespace NKikimr {
             HFunc(TEvents::TEvGone, Handle)
             HFunc(TEvVGenerationChange, Handle)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHello, HandleVDiskLeaderElection)
-            HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHelloResult, HandleVDiskLeaderElection)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionRequestVote, HandleVDiskLeaderElection)
-            HFunc(TEvBlobStorage::TEvVDiskLeaderElectionRequestVoteResult, HandleVDiskLeaderElection)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHeartbeat, HandleVDiskLeaderElection)
-            HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHeartbeatResult, HandleVDiskLeaderElection)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionLeaderRemoved, HandleVDiskLeaderElection)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionStateReport, HandleVDiskLeaderElection)
             HFunc(TEvVDiskLeaderElected, Handle)
@@ -4074,11 +4069,6 @@ namespace NKikimr {
             auto cpuGroup = VCtx->VDiskCounters->GetSubgroup("subsystem", "cpu");
             SkeletonBusyTimeUs = cpuGroup->GetCounter("skeletonBusyTimeUs");
             ActorQueueLight.Initialize(cpuGroup, TLightCounterConfig::WithDefaultLightSet("Queue"));
-            auto leaderGroup = VCtx->VDiskCounters->GetSubgroup("subsystem", "leader");
-            LeaderRole = leaderGroup->GetCounter("IsLeader", false);
-            LeaderHasQuorum = leaderGroup->GetCounter("HasQuorum", false);
-            LeaderTerm = leaderGroup->GetCounter("Term", false);
-            LeaderConnectedPeers = leaderGroup->GetCounter("ConnectedPeers", false);
         }
 
         virtual ~TSkeleton() {

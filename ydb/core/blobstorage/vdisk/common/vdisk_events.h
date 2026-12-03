@@ -2704,7 +2704,9 @@ namespace NKikimr {
             Record.SetStatus(status);
             Record.SetExtraBlockChecksSupport(true);
             Record.SetChecksumming(checksumming);
-            Record.SetLeaderElectionProtocolVersion(leaderElectionProtocolVersion);
+            if (leaderElectionProtocolVersion) {
+                Record.SetLeaderElectionProtocolVersion(leaderElectionProtocolVersion);
+            }
         }
     };
 

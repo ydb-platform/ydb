@@ -262,23 +262,6 @@ Y_UNIT_TEST(ExactGenerationHelloConnectsAndCarriesState) {
     UNIT_ASSERT_VALUES_EQUAL(message->Get()->Cookie, 55u);
     UNIT_ASSERT_VALUES_EQUAL(message->Get()->Event->Type(),
         static_cast<ui32>(TEvBlobStorage::EvVDiskLeaderElectionRequestVoteResult));
-
-    auto report = std::make_unique<TEvBlobStorage::TEvVDiskLeaderElectionStateReport>();
-    report->Record.SetProtocolVersion(VDiskLeaderElectionProtocolVersion);
-    report->Record.MutableSourceVDiskID()->CopyFrom(sent->Get()->Record.GetTargetVDiskID());
-    report->Record.MutableTargetVDiskID()->CopyFrom(sent->Get()->Record.GetSourceVDiskID());
-    report->Record.SetRunGuid(RemoteRunGuid);
-    report->Record.SetCookie(fixture.LastHello.GetCookie());
-    report->Record.SetStateSeq(71);
-    report->Record.MutableState()->CopyFrom(MakeState(NKikimrBlobStorage::EVDiskStatus::READY));
-    fixture.SendFromRemote(report.release(), sent->Cookie);
-    message = fixture.Runtime.GrabEdgeEventRethrow<TEvVDiskLeaderPeerMessage>(fixture.Parent, WaitTimeout);
-    UNIT_ASSERT(message);
-    UNIT_ASSERT_VALUES_EQUAL(message->Get()->ConnectionEpoch, connected->Get()->ConnectionEpoch);
-    UNIT_ASSERT_VALUES_EQUAL(message->Get()->ConnectionCookie, fixture.LastHello.GetCookie());
-    UNIT_ASSERT_VALUES_EQUAL(message->Get()->Cookie, fixture.LastHello.GetCookie());
-    UNIT_ASSERT_VALUES_EQUAL(message->Get()->Event->Type(),
-        static_cast<ui32>(TEvBlobStorage::EvVDiskLeaderElectionStateReport));
 }
 
 Y_UNIT_TEST(FrontActorOnTargetNodeCanCompleteReadiness) {

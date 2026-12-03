@@ -167,8 +167,13 @@ public:
             return result;
         }
 
-        if (alterSecretProto.HasValue() && secretInfo->GetMode() == NKikimrSchemeOp::TSecretDescription::READ_ONLY) {
-            result->SetError(NKikimrScheme::StatusPreconditionFailed, "Cannot change the value of a read-only secret");
+        // The conversion from CREATE OR REPLACE keeps the original CreateSecret payload.
+        const bool replaceExisting = Transaction.GetReplaceIfExists() && Transaction.HasCreateSecret();
+        const auto currentMode = secretInfo->GetMode();
+        if (currentMode == NKikimrSchemeOp::TSecretDescription::READ_ONLY
+            && (replaceExisting || !alterSecretProto.HasMode() || alterSecretProto.GetMode() == currentMode))
+        {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed, "Cannot modify a read-only secret");
             return result;
         }
 

@@ -92,14 +92,21 @@ Y_UNIT_TEST_SUITE(TSchemeShardSecretTest) {
         RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
         TestAlterSecret(runtime, ++txId, "/MyRoot", R"(Name: "secret" Value: "")",
             {{EStatus::StatusPreconditionFailed}});
+        TestAlterSecret(runtime, ++txId, "/MyRoot", R"(Name: "secret" Mode: READ_ONLY)",
+            {{EStatus::StatusPreconditionFailed}});
+        TestAlterSecret(runtime, ++txId, "/MyRoot", R"(Name: "secret" InheritPermissions: false)",
+            {{EStatus::StatusPreconditionFailed}});
         TestCreateSecretOrReplace(runtime, ++txId, "/MyRoot", R"(Name: "secret" Value: "replacement")",
             {{EStatus::StatusPreconditionFailed}});
-        TestCreateSecretOrReplace(runtime, ++txId, "/MyRoot", R"(Name: "secret")");
-        env.TestWaitNotification(runtime, txId);
-        TestAlterSecret(runtime, ++txId, "/MyRoot", R"(Name: "secret" InheritPermissions: false)");
-        env.TestWaitNotification(runtime, txId);
+        TestCreateSecretOrReplace(runtime, ++txId, "/MyRoot", R"(Name: "secret" Value: "")",
+            {{EStatus::StatusPreconditionFailed}});
+        TestCreateSecretOrReplace(runtime, ++txId, "/MyRoot", R"(Name: "secret")",
+            {{EStatus::StatusPreconditionFailed}});
+        TestCreateSecretOrReplace(runtime, ++txId, "/MyRoot", R"(Name: "secret" Mode: NONE Value: "")",
+            {{EStatus::StatusPreconditionFailed}});
 
         NACLib::TDiffACL acl;
+        acl.SetInterruptInheritance(true);
         acl.AddAccess(NACLib::EAccessType::Allow, NACLib::DescribeSchema, "reader");
         AsyncModifyACL(runtime, ++txId, "/MyRoot", "secret", acl.SerializeAsString(), "new-owner");
         env.TestWaitNotification(runtime, txId);
@@ -109,7 +116,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardSecretTest) {
         UNIT_ASSERT(secret.HasMode());
         UNIT_ASSERT(secret.GetMode() == NKikimrSchemeOp::TSecretDescription::READ_ONLY);
         UNIT_ASSERT_VALUES_EQUAL(secret.GetValue(), "initial");
-        UNIT_ASSERT_VALUES_EQUAL(secret.GetVersion(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(secret.GetVersion(), 0);
         UNIT_ASSERT_VALUES_EQUAL(path.GetSelf().GetOwner(), "new-owner");
         UNIT_ASSERT(NACLib::TACL(path.GetSelf().GetACL()).GetInterruptInheritance());
         const TSecurityObject security(path.GetSelf().GetOwner(), path.GetSelf().GetEffectiveACL(), false);
@@ -153,19 +160,21 @@ Y_UNIT_TEST_SUITE(TSchemeShardSecretTest) {
         UNIT_ASSERT_VALUES_EQUAL(updated.GetVersion(), 1);
     }
 
-    Y_UNIT_TEST(AlterSecretUsesCurrentMode) {
+    Y_UNIT_TEST(AlterSecretChangesModeAndValue) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         ui64 txId = 100;
 
         TestCreateSecret(runtime, ++txId, "/MyRoot", R"(Name: "secret" Value: "initial" InheritPermissions: true)");
         env.TestWaitNotification(runtime, txId);
+
         TestAlterSecret(runtime, ++txId, "/MyRoot",
             R"(Name: "secret" Value: "replicated" Mode: READ_ONLY InheritPermissions: false)");
         env.TestWaitNotification(runtime, txId);
 
         TestAlterSecret(runtime, ++txId, "/MyRoot",
-            R"(Name: "secret" Mode: NONE Value: "" InheritPermissions: true)", {{EStatus::StatusPreconditionFailed}});
+            R"(Name: "secret" Mode: READ_ONLY Value: "ignored" InheritPermissions: true)",
+            {{EStatus::StatusPreconditionFailed}});
         const auto locked = DescribePathWithSecretValue(runtime, "/MyRoot/secret").GetPathDescription();
         UNIT_ASSERT(locked.GetSecretDescription().HasMode());
         UNIT_ASSERT(locked.GetSecretDescription().GetMode() == NKikimrSchemeOp::TSecretDescription::READ_ONLY);
@@ -173,7 +182,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardSecretTest) {
         UNIT_ASSERT_VALUES_EQUAL(locked.GetSecretDescription().GetVersion(), 1);
         UNIT_ASSERT(NACLib::TACL(locked.GetSelf().GetACL()).GetInterruptInheritance());
 
-        TestAlterSecret(runtime, ++txId, "/MyRoot", R"(Name: "secret" Mode: NONE InheritPermissions: true)");
+        TestAlterSecret(runtime, ++txId, "/MyRoot",
+            R"(Name: "secret" Mode: NONE Value: "unlocked" InheritPermissions: true)");
         env.TestWaitNotification(runtime, txId);
 
         RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
@@ -181,14 +191,17 @@ Y_UNIT_TEST_SUITE(TSchemeShardSecretTest) {
         const auto& secret = path.GetSecretDescription();
         UNIT_ASSERT(secret.HasMode());
         UNIT_ASSERT(secret.GetMode() == NKikimrSchemeOp::TSecretDescription::NONE);
-        UNIT_ASSERT_VALUES_EQUAL(secret.GetValue(), "replicated");
+        UNIT_ASSERT_VALUES_EQUAL(secret.GetValue(), "unlocked");
+        UNIT_ASSERT_VALUES_EQUAL(secret.GetVersion(), 2);
         UNIT_ASSERT(path.GetSelf().GetACL().empty());
 
-        TestAlterSecret(runtime, ++txId, "/MyRoot", R"(Name: "secret" Value: "")");
+        TestAlterSecret(runtime, ++txId, "/MyRoot", R"(Name: "secret" Value: "" InheritPermissions: false)");
         env.TestWaitNotification(runtime, txId);
-        const auto updated = DescribePathWithSecretValue(runtime, "/MyRoot/secret").GetPathDescription().GetSecretDescription();
+        const auto updatedPath = DescribePathWithSecretValue(runtime, "/MyRoot/secret").GetPathDescription();
+        const auto& updated = updatedPath.GetSecretDescription();
         UNIT_ASSERT(updated.HasValue());
         UNIT_ASSERT_VALUES_EQUAL(updated.GetValue(), "");
+        UNIT_ASSERT(NACLib::TACL(updatedPath.GetSelf().GetACL()).GetInterruptInheritance());
     }
 
     Y_UNIT_TEST(CreateSecret) {

@@ -41,14 +41,18 @@ namespace NYdb_cli::NArrow {
     }
 
     template <typename TType>
+    concept CVariableLengthBinary = arrow::is_base_binary_type<TType>::value;
+
+    template <typename TType>
     ui64 GetArrayDataSizeImpl(const std::shared_ptr<arrow::Array>& column) {
-        if constexpr (arrow::is_base_binary_type<TType>::value) {
-            using TArray = typename arrow::TypeTraits<TType>::ArrayType;
-            const auto typedColumn = std::static_pointer_cast<TArray>(column);
-            return typedColumn->total_values_length();
-        } else {
-            return sizeof(typename TType::c_type) * column->length();
-        }
+        return sizeof(typename TType::c_type) * column->length();
+    }
+
+    template <CVariableLengthBinary TType>
+    ui64 GetArrayDataSizeImpl(const std::shared_ptr<arrow::Array>& column) {
+        using TArray = typename arrow::TypeTraits<TType>::ArrayType;
+        const auto typedColumn = std::static_pointer_cast<TArray>(column);
+        return typedColumn->total_values_length();
     }
 
     template <>

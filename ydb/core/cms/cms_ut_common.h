@@ -96,6 +96,7 @@ struct TTestEnvOpts {
     bool EnableCMSRequestPriorities;
     bool EnableSingleCompositeActionGroup;
     bool EnableDynamicGroups;
+    bool IncludeStaticGroup;
     bool IsBridgeMode;
     bool EnableSimpleStateStorageConfig;
     bool EnableCmsLocksPriority;
@@ -124,6 +125,7 @@ struct TTestEnvOpts {
         , EnableCMSRequestPriorities(true)
         , EnableSingleCompositeActionGroup(true)
         , EnableDynamicGroups(false)
+        , IncludeStaticGroup(true)
         , IsBridgeMode(false)
         , EnableSimpleStateStorageConfig(false)
         , EnableCmsLocksPriority(false)
@@ -161,8 +163,9 @@ struct TTestEnvOpts {
         return *this;
     }
 
-    TTestEnvOpts& WithDynamicGroups() {
+    TTestEnvOpts& WithDynamicGroups(bool includeStaticGroup = true) {
         EnableDynamicGroups = true;
+        IncludeStaticGroup = includeStaticGroup;
         return *this;
     }
 

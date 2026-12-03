@@ -199,6 +199,15 @@ void SetVDisksMoved(TCmsTestEnv &env, const TTestEnvOpts &opts, ui32 nodeId, boo
     env.RegenerateBSConfig(TFakeNodeWhiteboardService::Config.MutableResponse()->MutableStatus(0)->MutableBaseConfig(), opts);
 }
 
+void CheckNoEvictionState(TCmsTestEnv &env, const TString &user) {
+    env.CheckListRequests(user, 0);
+    env.CheckListPermissions(user, 0);
+    const auto state = env.RequestState();
+    for (const auto &host : state.GetHosts()) {
+        UNIT_ASSERT_VALUES_EQUAL(host.MarkersSize(), 0);
+    }
+}
+
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TCmsTest) {
@@ -3838,7 +3847,7 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
 
     Y_UNIT_TEST(WalleDrainDataHttpLifecycle)
     {
-        const auto opts = TTestEnvOpts(8).WithSentinel();
+        const auto opts = TTestEnvOpts(8).WithSentinel().WithDynamicGroups(false);
         TCmsTestEnv env(opts);
         const auto nodeId = env.GetNodeId(0);
 
@@ -3897,9 +3906,45 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         env.CheckWalleListTasks(0);
     }
 
+    Y_UNIT_TEST(WalleDrainDataRejectsStaticVDisks)
+    {
+        const auto opts = TTestEnvOpts(8).WithSentinel().WithDynamicGroups();
+        TCmsTestEnv env(opts);
+        const auto nodeId = env.GetNodeId(0);
+        const TString reason = TStringBuilder() << "Host '" << nodeId
+            << "' contains static group VDisks; VDisk eviction requests for such hosts are not allowed";
+
+        for (const TString uri : {"/api/walle/v11/tasks?dry_run=true", "/api/walle/v11/tasks"}) {
+            const auto response = SendWalleHttpRequest(env, HTTP_METHOD_POST, uri, MakeWalleDrainDataJson(nodeId));
+            CheckWalleHttpTask(response, "rejected", nodeId);
+            UNIT_ASSERT_VALUES_EQUAL(ParseHttpOkJson(response)["message"].GetString(), reason);
+            env.CheckWalleListTasks(0);
+            CheckNoEvictionState(env, WALLE_CMS_USER);
+        }
+
+        env.RestartCms();
+        env.CheckWalleListTasks(0);
+        CheckNoEvictionState(env, WALLE_CMS_USER);
+
+        // Requests without evacuation keep the usual availability checks.
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks?dry_run=true",
+            MakeWalleDrainDataJson(nodeId, "false")), "ok", nodeId);
+
+        // Removing static VDisks makes the same request eligible for evacuation.
+        auto dynamicOpts = opts;
+        dynamicOpts.WithDynamicGroups(false);
+        for (auto &[id, node] : TFakeNodeWhiteboardService::Info) {
+            node.VDiskStateInfo.clear();
+        }
+        env.RegenerateBSConfig(TFakeNodeWhiteboardService::Config.MutableResponse()->MutableStatus(0)->MutableBaseConfig(), dynamicOpts);
+        CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
+            MakeWalleDrainDataJson(nodeId)), "in-process", nodeId);
+        env.CheckWalleRemoveTask("eviction");
+    }
+
     Y_UNIT_TEST(WalleDrainDataDryRun)
     {
-        TCmsTestEnv env(TTestEnvOpts(8).WithSentinel());
+        TCmsTestEnv env(TTestEnvOpts(8).WithSentinel().WithDynamicGroups(false));
         const auto nodeId = env.GetNodeId(0);
 
         CheckWalleHttpTask(SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks?dry_run=true",
@@ -3913,7 +3958,7 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
 
     Y_UNIT_TEST(WalleDrainDataValidation)
     {
-        TCmsTestEnv env(TTestEnvOpts(8).WithSentinel());
+        TCmsTestEnv env(TTestEnvOpts(8).WithSentinel().WithDynamicGroups(false));
         const auto nodeId = env.GetNodeId(0);
 
         for (const TString drainData : {"1", "null", "{}", "[]", R"("")", R"("true")", R"("false")", R"("full")"}) {
@@ -3941,7 +3986,7 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
 
     Y_UNIT_TEST(WalleDrainDataRequiresCmsSupport)
     {
-        TCmsTestEnv env(TTestEnvOpts(8).WithSentinel());
+        TCmsTestEnv env(TTestEnvOpts(8).WithSentinel().WithDynamicGroups(false));
         const auto nodeId = env.GetNodeId(0);
 
         ui32 createRequests = 0;
@@ -3978,7 +4023,7 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
 
     Y_UNIT_TEST(WalleDrainDataDisabledEvictVDisks)
     {
-        TCmsTestEnv env(TTestEnvOpts(8).WithSentinel());
+        TCmsTestEnv env(TTestEnvOpts(8).WithSentinel().WithDynamicGroups(false));
         const auto nodeId = env.GetNodeId(0);
 
         auto config = env.GetCmsConfig();
@@ -4022,7 +4067,7 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
 
     Y_UNIT_TEST(WalleDrainDataCleanupAfterRestart)
     {
-        const auto opts = TTestEnvOpts(8).WithSentinel();
+        const auto opts = TTestEnvOpts(8).WithSentinel().WithDynamicGroups(false);
         TCmsTestEnv env(opts);
         const auto nodeId = env.GetNodeId(0);
         SetVDisksMoved(env, opts, nodeId, true);
@@ -4078,7 +4123,7 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
 
     Y_UNIT_TEST(WalleDrainDataRequiresSentinel)
     {
-        TCmsTestEnv env(TTestEnvOpts(8).WithoutSentinel());
+        TCmsTestEnv env(TTestEnvOpts(8).WithoutSentinel().WithDynamicGroups(false));
         const auto response = SendWalleHttpRequest(env, HTTP_METHOD_POST, "/api/walle/v11/tasks",
             MakeWalleDrainDataJson(env.GetNodeId(0)));
         UNIT_ASSERT_C(response.StartsWith("HTTP/1.1 500"), response);
@@ -4086,9 +4131,41 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         env.CheckWalleListTasks(0);
     }
 
+    Y_UNIT_TEST(VDisksEvictionRejectsStaticVDisks)
+    {
+        for (bool dynamicGroups : {false, true}) {
+            auto opts = TTestEnvOpts(8).WithSentinel();
+            opts.EnableDynamicGroups = dynamicGroups;
+            TCmsTestEnv env(opts);
+            const auto nodeId = env.GetNodeId(0);
+
+            for (const auto actionType : {TAction::RESTART_SERVICES, TAction::SHUTDOWN_HOST, TAction::REBOOT_HOST}) {
+                for (bool dryRun : {false, true}) {
+                    const auto response = env.CheckPermissionRequest(
+                        MakePermissionRequest(TRequestOptions("user", false, dryRun, true).WithEvictVDisks(),
+                            MakeAction(actionType, nodeId, 60000000, "storage")),
+                        TStatus::DISALLOW);
+                    UNIT_ASSERT_C(response.GetStatus().GetReason().Contains("static group VDisks"), response.DebugString());
+                    UNIT_ASSERT_VALUES_EQUAL(response.PermissionsSize(), 0);
+                    UNIT_ASSERT(!response.HasRequestId());
+                    CheckNoEvictionState(env, "user");
+                }
+            }
+
+            // A hostname can select several YDB nodes; reject the whole request.
+            env.CheckPermissionRequest(
+                MakePermissionRequest(TRequestOptions("user").WithEvictVDisks(),
+                    MakeAction(TAction::SHUTDOWN_HOST, "::1", 60000000)),
+                TStatus::DISALLOW);
+            CheckNoEvictionState(env, "user");
+            env.RestartCms();
+            CheckNoEvictionState(env, "user");
+        }
+    }
+
     Y_UNIT_TEST(VDisksEvictionShouldFailWhileSentinelIsDisabled)
     {
-        TCmsTestEnv env(TTestEnvOpts(8).WithoutSentinel());
+        TCmsTestEnv env(TTestEnvOpts(8).WithoutSentinel().WithDynamicGroups(false));
         env.CheckPermissionRequest(
             MakePermissionRequest(TRequestOptions("user").WithEvictVDisks(),
                 MakeAction(TAction::SHUTDOWN_HOST, env.GetNodeId(0), 60000000)
@@ -4112,7 +4189,7 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
 
     Y_UNIT_TEST(VDisksEvictionShouldFailOnUnsupportedAction)
     {
-        TCmsTestEnv env(TTestEnvOpts(8).WithSentinel());
+        TCmsTestEnv env(TTestEnvOpts(8).WithSentinel().WithDynamicGroups(false));
         env.CheckPermissionRequest(
             MakePermissionRequest(TRequestOptions("user").WithEvictVDisks(),
                 MakeAction(TAction::REPLACE_DEVICES, env.GetNodeId(0), 60000000, env.PDiskName(0))
@@ -4123,7 +4200,7 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
 
     Y_UNIT_TEST(VDisksEvictionShouldFailOnMultipleActions)
     {
-        TCmsTestEnv env(TTestEnvOpts(8).WithSentinel());
+        TCmsTestEnv env(TTestEnvOpts(8).WithSentinel().WithDynamicGroups(false));
         env.CheckPermissionRequest(
             MakePermissionRequest(TRequestOptions("user").WithEvictVDisks(),
                 MakeAction(TAction::SHUTDOWN_HOST, env.GetNodeId(0), 60000000),
@@ -4135,7 +4212,7 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
 
     Y_UNIT_TEST(VDisksEviction)
     {
-        auto opts = TTestEnvOpts(8).WithSentinel();
+        auto opts = TTestEnvOpts(8).WithSentinel().WithDynamicGroups(false);
         TCmsTestEnv env(opts);
         env.SetLogPriority(NKikimrServices::CMS, NLog::PRI_DEBUG);
 
@@ -4205,7 +4282,7 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
     Y_UNIT_TEST(AllVDisksEvictionInRack)
     {
         auto opts = TTestEnvOpts(8)
-            .WithSentinel()
+            .WithSentinel().WithDynamicGroups(false)
             .WithNodeLocationCallback([](ui32 nodeId) {
                 NActorsInterconnect::TNodeLocation location;
                 location.SetRack(ToString(nodeId / 2 + 1));
@@ -4249,7 +4326,7 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
 
     Y_UNIT_TEST(DisabledEvictVDisks)
     {
-        auto opts = TTestEnvOpts(8).WithSentinel();
+        auto opts = TTestEnvOpts(8).WithSentinel().WithDynamicGroups(false);
         TCmsTestEnv env(opts);
         env.SetLogPriority(NKikimrServices::CMS, NLog::PRI_DEBUG);
 

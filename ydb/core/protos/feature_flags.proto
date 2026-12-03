@@ -502,4 +502,6 @@ message TFeatureFlags {
     // PersQueue cluster discovery returns only the local cluster.
     optional bool EnablePQClusterDiscoveryLocalOnly = 441 [default = false];
     optional bool EnableGlobalReplicationAsyncIndexCommit = 439 [default = false, (RequireRestart) = true];
+    // Decided at CREATE ASYNC REPLICATION; existing replications keep their mode.
+    optional bool EnableAsyncReplicationSchemaSync = 413 [default = false];
 }

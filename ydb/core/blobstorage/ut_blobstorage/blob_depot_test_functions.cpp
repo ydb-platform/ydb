@@ -771,10 +771,10 @@ void TestLoadPutAndGet(TBlobDepotTestEnvironment& tenv, ui64 tabletId, ui32 grou
         switch (action) {
         case EActions::GET:
             {
-                ui32 blobNum = tenv.Rand(1 , blobsNum);
+                const auto& blob = tenv.Rand(blobs);
                 bool mustRestoreFirst = tenv.Rand(2);
                 bool indexOnly = tenv.Rand(2);
-                SendTEvGet(*tenv.Env, edge, groupId, blobs[blobNum].Id, mustRestoreFirst, indexOnly, std::nullopt, cookie);
+                SendTEvGet(*tenv.Env, edge, groupId, blob.Id, mustRestoreFirst, indexOnly, std::nullopt, cookie);
                 getCtr++;
                 requests[cookie] = std::make_shared<TEvGetArgs>(mustRestoreFirst, indexOnly);
             }

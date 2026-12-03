@@ -18,8 +18,9 @@ namespace NKikimr::NMiniKQL {
 
 using namespace NDetail;
 
-TTypeEnvironment::TTypeEnvironment(TScopedAlloc& alloc)
+TTypeEnvironment::TTypeEnvironment(TScopedAlloc& alloc, bool voidWithEffects)
     : Alloc_(alloc)
+    , VoidWithEffects_(voidWithEffects)
     , Arena_(&Alloc_.Ref())
     , EmptyStruct_(nullptr)
     , EmptyTuple_(nullptr)
@@ -1047,12 +1048,12 @@ TNode* TListLiteral::DoCloneOnCallableWrite(const TTypeEnvironment& env) const {
                                                              newTypeNode ? static_cast<TListType*>(newTypeNode) : GetType(), env, /*validate=*/false);
 }
 
-void TListLiteral::DoFreeze(const TTypeEnvironment&) {
+void TListLiteral::DoFreeze(const TTypeEnvironment& env) {
     ui32 voidCount = 0;
     for (ui32 i = 0; i < Count_; ++i) {
         auto& node = Items_[i];
         node.Freeze();
-        if (node.HasValue() && node.GetValue()->GetType()->IsVoid()) {
+        if (env.GetVoidWithEffects() && node.HasValue() && node.GetValue()->GetType()->IsVoid()) {
             ++voidCount;
         }
     }

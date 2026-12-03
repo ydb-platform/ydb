@@ -39,6 +39,8 @@ enum ESimpleCounters {
     COUNTER_LOCK_ROWS_INFLIGHT = 29                                [(CounterOpts) = {Name: "LockRowsInFlight"}];
     COUNTER_LOCK_ROWS_WAITING = 30                                 [(CounterOpts) = {Name: "LockRowsWaiting"}];
     COUNTER_CHANGE_QUEUE_BYTES = 31                                [(CounterOpts) = {Name: "ChangeQueueBytes"}];
+    // Active immediate operations without the ReadOnly flag; a subset of ImmediateTxInFly.
+    COUNTER_IMMEDIATE_WRITE_TX_IN_FLY = 32                         [(CounterOpts) = {Name: "ImmediateWriteTxInFly"}];
 }
 
 enum ECumulativeCounters {

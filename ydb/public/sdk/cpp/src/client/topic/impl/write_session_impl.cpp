@@ -418,7 +418,7 @@ void TWriteSessionImpl::ConnectToPreferredPartitionLocation(const TDuration& del
         std::optional<TCloseNotification> notification;
         std::shared_ptr<TWriteSessionImpl> session;
         if (auto self = cbContext->LockShared()) {
-            self->OnDescribePartition(st, result, context, notification);
+            notification = self->OnDescribePartition(st, result, context);
             if (notification) {
                 session = cbContext->TryGet();
             }
@@ -449,9 +449,9 @@ void TWriteSessionImpl::ConnectToPreferredPartitionLocation(const TDuration& del
     Connections->ScheduleDelayedTask(std::move(callback), TDeadline::SafeDurationCast(delay));
 }
 
-void TWriteSessionImpl::OnDescribePartition(const TStatus& status, const Ydb::Topic::DescribePartitionResult& proto,
-                                           const NYdbGrpc::IQueueClientContextPtr& describePartitionContext,
-                                           std::optional<TCloseNotification>& notification) {
+std::optional<TWriteSessionImpl::TCloseNotification> TWriteSessionImpl::OnDescribePartition(
+    const TStatus& status, const Ydb::Topic::DescribePartitionResult& proto,
+    const NYdbGrpc::IQueueClientContextPtr& describePartitionContext) {
     const Ydb::Topic::DescribeTopicResult_PartitionInfo& partition = proto.partition();
     THandleResult handleResult;
     std::optional<TEndpointKey> preferredEndpoint;
@@ -462,7 +462,7 @@ void TWriteSessionImpl::OnDescribePartition(const TStatus& status, const Ydb::To
         if (DescribePartitionContext == describePartitionContext) {
             DescribePartitionContext = nullptr;
         } else {
-            return;
+            return std::nullopt;
         }
 
         TRACE_LAZY(DbDriverState->Log, "DescribePartitionResponse",
@@ -492,17 +492,25 @@ void TWriteSessionImpl::OnDescribePartition(const TStatus& status, const Ydb::To
             }
         }
         if (error) {
-            handleResult = OnErrorImpl(std::move(*error), &notification);
-            if (handleResult.DoSetSeqNo) {
-                notification->InitSeqNo = InitSeqNoPromise;
-                handleResult.DoSetSeqNo = false;
+            (*Counters->Errors)++;
+            handleResult = RestartImpl(*error);
+            if (handleResult.DoStop) {
+                LOG_LAZY(DbDriverState->Log, TLOG_INFO, LogPrefixImpl() << "Write session will now close");
+                TSessionClosedEvent event(error->Status, std::move(error->Issues));
+                auto waiter = EventsQueue->PrepareClose(event);
+                AbortImpl();
+                return TCloseNotification{
+                    std::move(event),
+                    std::move(waiter),
+                    handleResult.DoSetSeqNo ? InitSeqNoPromise : NThreading::TPromise<uint64_t>{},
+                };
             }
         }
     }
 
     if (!preferredEndpoint) {
         ProcessHandleResult(handleResult);
-        return;
+        return std::nullopt;
     }
 
     TRACE_LAZY(DbDriverState->Log, "PreferredPartitionLocation",
@@ -511,6 +519,7 @@ void TWriteSessionImpl::OnDescribePartition(const TStatus& status, const Ydb::To
         TRACE_KV("Generation", partition.partition_location().generation()));
 
     Connect(TDuration::Zero());
+    return std::nullopt;
 }
 
 std::optional<TEndpointKey> TWriteSessionImpl::GetPreferredEndpointImpl(ui32 partitionId, uint64_t partitionNodeId) {
@@ -900,13 +909,13 @@ void TWriteSessionImpl::WriteEncoded(TContinuationToken&& token, TWriteMessage&&
     WriteInternal(std::move(token), std::move(message));
 }
 
-TWriteSessionImpl::THandleResult TWriteSessionImpl::OnErrorImpl(NYdb::TPlainStatus&& status, std::optional<TCloseNotification>* notification) {
+TWriteSessionImpl::THandleResult TWriteSessionImpl::OnErrorImpl(NYdb::TPlainStatus&& status) {
     Y_ABORT_UNLESS(Lock.IsLocked());
 
     (*Counters->Errors)++;
     auto result = RestartImpl(status);
     if (result.DoStop) {
-        CloseImpl(status.Status, std::move(status.Issues), notification);
+        CloseImpl(status.Status, std::move(status.Issues));
     }
     return result;
 }
@@ -2361,17 +2370,11 @@ void TWriteSessionImpl::CancelDeferredPublications()
     }
 }
 
-void TWriteSessionImpl::CloseImpl(EStatus statusCode, NYdb::NIssue::TIssues&& issues, std::optional<TCloseNotification>* notification) {
+void TWriteSessionImpl::CloseImpl(EStatus statusCode, NYdb::NIssue::TIssues&& issues) {
     Y_ABORT_UNLESS(Lock.IsLocked());
 
     LOG_LAZY(DbDriverState->Log, TLOG_INFO, LogPrefixImpl() << "Write session will now close");
-    TSessionClosedEvent event(statusCode, std::move(issues));
-    if (notification) {
-        auto waiter = EventsQueue->PrepareClose(event);
-        notification->emplace(TCloseNotification{std::move(event), std::move(waiter), {}});
-    } else {
-        EventsQueue->Close(event);
-    }
+    EventsQueue->Close(TSessionClosedEvent(statusCode, std::move(issues)));
     AbortImpl();
 }
 

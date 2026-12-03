@@ -378,7 +378,7 @@ private:
         NThreading::TPromise<uint64_t> InitSeqNo;
     };
 
-    THandleResult OnErrorImpl(NYdb::TPlainStatus&& status, std::optional<TCloseNotification>* notification = nullptr);
+    THandleResult OnErrorImpl(NYdb::TPlainStatus&& status);
 
 public:
     TWriteSessionImpl(const TWriteSessionSettings& settings,
@@ -481,7 +481,7 @@ private:
     void SendBatchBlock(const TBlock& block, Ydb::Topic::StreamWriteMessage_WriteRequest* writeRequest);
     void SendStandardBlock(const TBlock& block, Ydb::Topic::StreamWriteMessage_WriteRequest* writeRequest);
     void AbortImpl();
-    void CloseImpl(EStatus statusCode, NYdb::NIssue::TIssues&& issues, std::optional<TCloseNotification>* notification = nullptr);
+    void CloseImpl(EStatus statusCode, NYdb::NIssue::TIssues&& issues);
     void CloseImpl(EStatus statusCode, const std::string& message);
     void CloseImpl(TPlainStatus&& status);
 
@@ -495,9 +495,9 @@ private:
     void UpdateTimedCountersImpl();
 
     void ConnectToPreferredPartitionLocation(const TDuration& delay);
-    void OnDescribePartition(const TStatus& status, const Ydb::Topic::DescribePartitionResult& proto,
-                             const NYdbGrpc::IQueueClientContextPtr& describePartitionContext,
-                             std::optional<TCloseNotification>& notification);
+    std::optional<TCloseNotification> OnDescribePartition(
+        const TStatus& status, const Ydb::Topic::DescribePartitionResult& proto,
+        const NYdbGrpc::IQueueClientContextPtr& describePartitionContext);
 
     std::optional<TEndpointKey> GetPreferredEndpointImpl(ui32 partitionId, uint64_t partitionNodeId);
 

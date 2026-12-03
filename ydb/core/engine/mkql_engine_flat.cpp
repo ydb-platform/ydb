@@ -283,7 +283,7 @@ public:
     TEngineFlat(const TEngineFlatSettings& settings)
         : Settings(settings)
         , Alloc(__LOCATION__, Settings.AllocCounters)
-        , Env(Alloc)
+        , Env(Alloc, /*voidWithEffects=*/true)
         , Strings(Env)
         , NeedDiagnostics(false)
         , Status(EStatus::Unknown)

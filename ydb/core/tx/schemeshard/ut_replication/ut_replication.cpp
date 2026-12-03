@@ -780,7 +780,9 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
         alter("Synced", R"(Config { SrcConnectionParams { Database: "/Other" } })", refused);
         alter("Synced", R"(Config { SrcConnectionParams { Endpoint: "localhost:1" Database: "/Source" } })");
         alter("Synced", R"(Config { SrcConnectionParams { StaticCredentials { Password: "new" } } })");
-        alter("Synced", R"(Config { SrcConnectionParams { OAuthToken { Token: "token" } } SchemaSync { Enabled: false } })");
+        const auto schemaSyncRefused = TVector<TExpectedResult>{{NKikimrScheme::StatusInvalidParameter, "Schema sync"}};
+        alter("Synced", R"(Config { SrcConnectionParams { OAuthToken { Token: "token" } } SchemaSync { Enabled: false } })", schemaSyncRefused);
+        alter("Synced", R"(Config { SchemaSync { Enabled: false } })", schemaSyncRefused);
         {
             const auto config = DescribeReplicationConfig(runtime, "/MyRoot/Synced");
             UNIT_ASSERT(config.GetSchemaSync().GetEnabled());
@@ -788,13 +790,60 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
             UNIT_ASSERT_VALUES_EQUAL(config.GetSrcConnectionParams().GetDatabase(), "/Source");
         }
 
-        alter("Plain", R"(Config { SrcConnectionParams { Endpoint: "otherhost:1" Database: "/Other" } SchemaSync { Enabled: true } })");
+        alter("Plain", R"(Config { SchemaSync { Enabled: true } })", schemaSyncRefused);
+        alter("Plain", R"(Config { SrcConnectionParams { Endpoint: "otherhost:1" Database: "/Other" } })");
         {
             const auto config = DescribeReplicationConfig(runtime, "/MyRoot/Plain");
             UNIT_ASSERT(!config.HasSchemaSync());
             UNIT_ASSERT_VALUES_EQUAL(config.GetSrcConnectionParams().GetEndpoint(), "otherhost:1");
             UNIT_ASSERT_VALUES_EQUAL(config.GetSrcConnectionParams().GetDatabase(), "/Other");
         }
+    }
+
+    Y_UNIT_TEST(SchemaSyncFallbackReport) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        auto& flags = runtime.GetAppData().FeatureFlags;
+        flags.SetEnableAsyncReplicationSchemaSync(true);
+        flags.SetEnableAsyncReplicationSchemaChanges(true);
+        flags.SetEnableTopicReplication(true);
+        ui64 txId = 100;
+
+        TestCreateReplication(runtime, ++txId, "/MyRoot", SchemaSyncScheme("Synced"));
+        env.TestWaitNotification(runtime, txId);
+
+        auto internalAlter = [&](const TString& body, TVector<TExpectedResult> expected) {
+            auto* request = AlterReplicationRequest(++txId, "/MyRoot", "Name: \"Synced\" " + body);
+            request->Record.MutableTransaction(0)->SetInternal(true);
+            AsyncSend(runtime, TTestTxConfig::SchemeShard, request);
+            TestModificationResults(runtime, txId, expected);
+            env.TestWaitNotification(runtime, txId);
+        };
+
+        const auto refused = TVector<TExpectedResult>{{NKikimrScheme::StatusInvalidParameter, "Schema sync"}};
+        internalAlter(R"(Config { SchemaSync { Enabled: true } })", refused);
+        internalAlter(R"(Config { SrcConnectionParams { Endpoint: "otherhost:1" } SchemaSync { Enabled: false } })", refused);
+        UNIT_ASSERT(IsSchemaSyncStored(runtime, "/MyRoot/Synced"));
+
+        // in StandBy, where user config changes are refused
+        internalAlter(R"(Config { SchemaSync { Enabled: false } })", {NKikimrScheme::StatusAccepted});
+        internalAlter(R"(Config { SchemaSync { Enabled: false } })", {NKikimrScheme::StatusAccepted});
+        auto check = [&] {
+            const auto config = DescribeReplicationConfig(runtime, "/MyRoot/Synced");
+            UNIT_ASSERT(!config.GetSchemaSync().GetEnabled());
+        };
+        check();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        check();
+
+        TestAlterReplication(runtime, ++txId, "/MyRoot", R"(Name: "Synced" State { Paused {} })");
+        env.TestWaitNotification(runtime, txId);
+        TestAlterReplication(runtime, ++txId, "/MyRoot",
+            R"(Name: "Synced" Config { SrcConnectionParams { Endpoint: "otherhost:1" Database: "/Other" } })");
+        env.TestWaitNotification(runtime, txId);
+        const auto config = DescribeReplicationConfig(runtime, "/MyRoot/Synced");
+        UNIT_ASSERT_VALUES_EQUAL(config.GetSrcConnectionParams().GetEndpoint(), "otherhost:1");
+        UNIT_ASSERT_VALUES_EQUAL(config.GetSrcConnectionParams().GetDatabase(), "/Other");
     }
 
     Y_UNIT_TEST(Describe) {

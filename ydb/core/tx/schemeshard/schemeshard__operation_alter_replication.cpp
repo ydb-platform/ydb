@@ -371,6 +371,13 @@ private:
         return true;
     }
 
+    bool IsSchemaSyncFallback(const NKikimrSchemeOp::TReplicationDescription& op) const {
+        auto rest = op.GetConfig();
+        rest.ClearSchemaSync();
+        return Transaction.GetInternal() && !op.GetConfig().GetSchemaSync().GetEnabled()
+            && !rest.ByteSizeLong() && !op.HasAlterTransfer();
+    }
+
 public:
     using TSubOperation::TSubOperation;
 
@@ -460,7 +467,14 @@ public:
             return result;
         }
 
-        if (op.HasConfig() && !ValidateAlterConfig(*result, replication->Description, op.GetConfig())) {
+        // Only the controller reports its fallback to the fixed set of targets, in any state.
+        const bool schemaSyncFallback = op.HasConfig() && op.GetConfig().HasSchemaSync();
+        if (schemaSyncFallback && !IsSchemaSyncFallback(op)) {
+            result->SetError(NKikimrScheme::StatusInvalidParameter, "Schema sync can only be set when creating replication");
+            return result;
+        }
+
+        if (op.HasConfig() && !schemaSyncFallback && !ValidateAlterConfig(*result, replication->Description, op.GetConfig())) {
             return result;
         }
 
@@ -472,6 +486,10 @@ public:
 
         if (op.HasState()) {
             alterData->Description.MutableState()->CopyFrom(op.GetState());
+        }
+
+        if (schemaSyncFallback && alterData->Description.GetConfig().HasSchemaSync()) {
+            alterData->Description.MutableConfig()->MutableSchemaSync()->SetEnabled(false);
         }
 
         if (op.HasConfig()) {

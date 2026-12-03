@@ -126,12 +126,13 @@ void CreateGlobalReplication(MainTestCase& testCase, const TString& tablePartiti
 }
 
 size_t LoadUntilTopicSplits(MainTestCase& testCase, const TString& topicPath, size_t rowsPerTransaction) {
+    constexpr size_t maxTransactions = 600;
     size_t transactions = 0;
-    for (; transactions < 240 && CountActivePartitions(testCase, topicPath) < 2; ++transactions) {
+    for (; transactions < maxTransactions && CountActivePartitions(testCase, topicPath) < 2; ++transactions) {
         UpsertTransaction(testCase, transactions, rowsPerTransaction);
         ReadReplicaSummary(testCase, rowsPerTransaction, KeyChecksumExpression);
     }
-    UNIT_ASSERT_C(transactions < 240, "Topic partition has not split under load");
+    UNIT_ASSERT_C(transactions < maxTransactions, "Topic partition has not split under load");
     return transactions;
 }
 

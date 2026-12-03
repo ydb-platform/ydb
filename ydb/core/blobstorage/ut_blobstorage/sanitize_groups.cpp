@@ -299,6 +299,54 @@ Y_UNIT_TEST_SUITE(GroupLayoutSanitizer) {
         AssertDynamicGroupLayouts(*env, true);
     }
 
+    Y_UNIT_TEST(LayoutStatusWaitsForMissingHostLocation) {
+        std::vector<TNodeLocation> locations;
+        MakeLocations(locations, 3, 3, 1, LocationGenerator);
+        std::unique_ptr<TEnvironmentSetup> env;
+        CreateEnv(env, locations, TBlobStorageGroupType::ErasureMirror3dc);
+        env->UpdateSettings(false, false, false);
+        AssertDynamicGroupLayouts(*env, true);
+
+        const ui32 controllerNodeId = env->Settings.ControllerNodeId;
+        const TActorId edge = env->Runtime->AllocateEdgeActor(controllerNodeId, __FILE__, __LINE__);
+        env->Runtime->Send(new IEventHandle(GetNameserviceActorId(), edge, new TEvInterconnect::TEvListNodes),
+            controllerNodeId);
+        const TAutoPtr<TEventHandle<TEvInterconnect::TEvNodesInfo>> response =
+            env->WaitForEdgeActorEvent<TEvInterconnect::TEvNodesInfo>(edge);
+        using TNodes = TIntrusiveVector<TEvInterconnect::TNodeInfo>;
+        const TNodes::TPtr restored = MakeIntrusive<TNodes>(response->Get()->Nodes);
+        UNIT_ASSERT_VALUES_EQUAL(restored->size(), locations.size());
+        const TNodes::TPtr incomplete = MakeIntrusive<TNodes>(response->Get()->Nodes);
+        incomplete->pop_back();
+        // All groups use all nine nodes. The returning node splits a logical realm across two DCs.
+        restored->back().Location = TNodeLocation(LocationGenerator(3, 2, 0));
+
+        const auto publishHosts = [&](const TNodes::TPtr& nodes) {
+            const TActorId sender = env->Runtime->AllocateEdgeActor(controllerNodeId, __FILE__, __LINE__);
+            env->Runtime->SendToPipe(env->TabletId, sender, new TEvInterconnect::TEvNodesInfo(nodes),
+                0, TTestActorSystem::GetPipeConfigWithRetries());
+            env->Sim(TDuration::MilliSeconds(1));
+            env->Runtime->DestroyActor(sender);
+        };
+        const auto allowMultipleRealms = [&](bool allow) {
+            NKikimrBlobStorage::TConfigRequest request;
+            request.AddCommand()->MutableUpdateSettings()->AddAllowMultipleRealmsOccupation(allow);
+            UNIT_ASSERT(env->Invoke(request).GetSuccess());
+        };
+
+        publishHosts(incomplete);
+        allowMultipleRealms(false);
+        AssertDynamicGroupLayouts(*env, true);
+        publishHosts(restored);
+        AssertDynamicGroupLayouts(*env, false);
+
+        publishHosts(incomplete);
+        allowMultipleRealms(true);
+        AssertDynamicGroupLayouts(*env, false);
+        publishHosts(restored);
+        AssertDynamicGroupLayouts(*env, true);
+    }
+
     void StressTest(TBlobStorageGroupType groupType, ui32 dcs, ui32 racks, ui32 units) {
         const TDuration timeLimit = TDuration::Seconds(60);
         const ui32 steps = 100;

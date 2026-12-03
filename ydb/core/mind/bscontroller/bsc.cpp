@@ -106,7 +106,6 @@ bool TBlobStorageController::TGroupInfo::CalculateGroupStatus() {
 
 void TBlobStorageController::TGroupInfo::CalculateLayoutStatus(TBlobStorageController* self,
         const std::function<TGroupGeometryInfo()>& getGeom) {
-    LayoutCorrect = true;
     if (VDisksInGroup) {
         NLayoutChecker::TDomainMapper mapper;
         const TGroupGeometryInfo geom = getGeom();
@@ -116,22 +115,29 @@ void TBlobStorageController::TGroupInfo::CalculateLayoutStatus(TBlobStorageContr
 
         for (const TVSlotInfo* slot : VDisksInGroup) {
             const TPDiskId pdiskId = slot->VSlotId.ComprisingPDiskId();
-            const auto& location = self->HostRecords->GetLocation(pdiskId.NodeId);
+            const TNodeLocation* location = self->HostRecords->FindLocation(pdiskId.NodeId);
+            if (!location) {
+                self->GroupLayoutsAwaitHostRecords = true;
+                return;
+            }
             std::optional<TString> diskScope;
             if (slot->PDisk) {
                 diskScope = slot->PDisk->DiskScope;
             }
             const TVDiskIdShort vdiskId = slot->GetShortVDiskId();
             group[vdiskId.FailRealm][vdiskId.FailDomain][vdiskId.VDisk] = pdiskId;
-            pdisks.emplace(pdiskId, NLayoutChecker::TPDiskLayoutPosition(mapper, location, diskScope, pdiskId, geom));
+            pdisks.emplace(pdiskId, NLayoutChecker::TPDiskLayoutPosition(mapper, *location, diskScope, pdiskId, geom));
         }
 
         TString error;
         LayoutCorrect = CheckLayoutByGroupDefinition(group, pdisks, geom, self->AllowMultipleRealmsOccupation, error);
+    } else {
+        LayoutCorrect = true;
     }
 }
 
 void TBlobStorageController::UpdateGroupLayoutStatus() {
+    GroupLayoutsAwaitHostRecords = false;
     for (const auto& [groupId, group] : GroupMap) {
         group->CalculateLayoutStatus(this, [&] {
             return TGroupGeometryInfo(group->Topology->GType, StoragePools.at(group->StoragePoolId).GetGroupGeometry());
@@ -902,6 +908,9 @@ void TBlobStorageController::SetHostRecords(THostRecordMap hostRecords) {
     if (std::exchange(HostRecords, std::move(hostRecords))) {
         // we already had some host records, so this isn't the first time this function called
         Send(SelfHealId, new TEvPrivate::TEvUpdateHostRecords(HostRecords));
+        if (Loaded && GroupLayoutsAwaitHostRecords) {
+            UpdateGroupLayoutStatus();
+        }
         return;
     }
 
@@ -1351,8 +1360,8 @@ TGroupGeometryInfo TBlobStorageController::GetStaticGroupGeometry(TBlobStorageGr
 }
 
 void TBlobStorageController::TStaticGroupInfo::UpdateLayoutCorrect(TBlobStorageController* controller) {
-    LayoutCorrect = true;
     if (!Info || Info->IsBridged() || !controller->SelfManagementEnabled) {
+        LayoutCorrect = true;
         return;
     }
 
@@ -1366,6 +1375,11 @@ void TBlobStorageController::TStaticGroupInfo::UpdateLayoutCorrect(TBlobStorageC
         const auto [nodeId, pdiskId, vslotId] = DecomposeVDiskServiceId(
             Info->GetDynamicInfo().ServiceIdForOrderNumber[orderNumber]);
         const TPDiskId fullPDiskId(nodeId, pdiskId);
+        const TNodeLocation* location = controller->HostRecords->FindLocation(nodeId);
+        if (!location) {
+            controller->GroupLayoutsAwaitHostRecords = true;
+            return;
+        }
         std::optional<TString> diskScope;
         if (const TPDiskInfo* pdiskInfo = controller->FindPDisk(fullPDiskId)) {
             diskScope = pdiskInfo->DiskScope;
@@ -1374,8 +1388,7 @@ void TBlobStorageController::TStaticGroupInfo::UpdateLayoutCorrect(TBlobStorageC
         }
         const TVDiskIdShort vdiskId = Info->GetTopology().GetVDiskId(orderNumber);
         group[vdiskId.FailRealm][vdiskId.FailDomain][vdiskId.VDisk] = fullPDiskId;
-        pdisks.emplace(fullPDiskId, NLayoutChecker::TPDiskLayoutPosition(mapper,
-            controller->HostRecords->GetLocation(fullPDiskId.NodeId), diskScope, fullPDiskId, geom));
+        pdisks.emplace(fullPDiskId, NLayoutChecker::TPDiskLayoutPosition(mapper, *location, diskScope, fullPDiskId, geom));
     }
 
     TString error;

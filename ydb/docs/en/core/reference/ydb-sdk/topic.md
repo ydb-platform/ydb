@@ -1073,6 +1073,8 @@ Currently, only connections with matching [source and message group](../../conce
 
   To send messages, you can pass either just the message content (bytes, str) or manually set some properties. Objects can be passed one at a time or in an array (list). The `write` method is executed asynchronously. The method returns immediately after the messages are placed in the client's internal buffer, which usually happens quickly. Waiting may occur if the internal buffer is already full and you need to wait until some data is sent to the server.
 
+  Starting with version 3.37.0, the Python SDK can write to multiple topic partitions using a string message key. Create the writer with `topic_client.multiwriter()` and pass the key in `TopicWriterMessage.key`. The regular `topic_client.writer()` rejects keyed messages. The SDK selects a routing strategy from the topic description. When partitions split or merge, the writer preserves message order for each key. Ordering across different keys is unspecified. See the [partition routing options](https://ydb-platform.github.io/ydb-python-sdk/topic.html#writing-by-key-multiple-partitions).
+
   {% list tabs %}
 
   - Native SDK
@@ -1104,6 +1106,13 @@ Currently, only connections with matching [source and message group](../../conce
       ])
     ```
 
+    Writing by key
+
+    ```python
+    with driver.topic_client.multiwriter(topic_path) as writer:
+        writer.write(ydb.TopicWriterMessage(data="order-created", key="user-42"))
+    ```
+
   - Native SDK (Asyncio)
 
     ```python
@@ -1111,6 +1120,13 @@ Currently, only connections with matching [source and message group](../../conce
     await writer.write("mess")
     await writer.write(bytes([1, 2, 3]))
     await writer.write(["mess-1", "mess-2"])
+    ```
+
+    Writing by key
+
+    ```python
+    async with driver.topic_client.multiwriter(topic_path) as writer:
+        await writer.write(ydb.TopicWriterMessage(data="order-created", key="user-42"))
     ```
 
   {% endlist %}

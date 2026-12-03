@@ -15,7 +15,9 @@
 #include <queue>
 #include <set>
 #include <string>
+#include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace NWilson {
@@ -26,7 +28,12 @@ namespace NWilson {
 
         class Span {
         public:
-            Span(TString name, TString parentSpanId, ui64 startTime) : Name(name), ParentSpanId(parentSpanId), StartTime(startTime) {}
+            Span(TString id, TString name, TString parentSpanId, ui64 startTime)
+                : Id(std::move(id))
+                , Name(std::move(name))
+                , ParentSpanId(std::move(parentSpanId))
+                , StartTime(startTime)
+            {}
 
             std::optional<std::reference_wrapper<Span>> FindOne(TString targetName) {
                 for (const auto childRef : Children) {
@@ -71,9 +78,12 @@ namespace NWilson {
             }
 
             static bool CompareByStartTime(const std::reference_wrapper<Span>& span1, const std::reference_wrapper<Span>& span2) {
-                return span1.get().StartTime < span2.get().StartTime;
+                const auto& a = span1.get();
+                const auto& b = span2.get();
+                return std::tie(a.StartTime, a.Id) < std::tie(b.StartTime, b.Id);
             }
 
+            TString Id;
             TString Name;
             TString ParentSpanId;
             ui64 StartTime;
@@ -121,7 +131,7 @@ namespace NWilson {
             TMutex SpansMutex;
             std::unordered_map<TString, Span> Spans;
 
-            Span Root{"Root", "", 0};
+            Span Root{"", "Root", "", 0};
         };
 
     public:
@@ -139,7 +149,7 @@ namespace NWilson {
             Trace &trace = Traces[traceId];
             TGuard lock(trace.SpansMutex);
 
-            trace.Spans.try_emplace(spanId, spanName, parentSpanId, startTime);
+            trace.Spans.try_emplace(spanId, spanId, spanName, parentSpanId, startTime);
         }
 
         [[nodiscard]] bool BuildTraceTrees() {

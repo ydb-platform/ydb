@@ -156,13 +156,6 @@ void TLocalProxyActor::Handle(TEvYdbProxy::TEvDescribeConsumerRequest::TPtr& ev)
     YDB_LOG_TRACE("Handle",
         {"ev", ev->Get()->ToString()});
 
-<<<<<<< HEAD
-    // The DescribeConsumer rpc handler requires a grpc request context, it cannot be called in-process
-    NYdb::NIssue::TIssues issues;
-    issues.AddIssue("DescribeConsumer is not supported by the local proxy");
-    NYdb::NTopic::TDescribeConsumerResult result(NYdb::TStatus(NYdb::EStatus::UNSUPPORTED, std::move(issues)), {});
-    Send(ev->Sender, new TEvYdbProxy::TEvDescribeConsumerResponse(std::move(result)), 0, ev->Cookie);
-=======
     auto [path, consumer, settings] = std::move(ev->Get()->GetArgs());
     path = MakeLocalPath(path);
 
@@ -184,7 +177,6 @@ void TLocalProxyActor::Handle(TEvYdbProxy::TEvDescribeConsumerRequest::TPtr& ev)
     }
 
     NGRpcService::DoDescribeConsumerRequest(std::make_unique<TLocalProxyRequest>(path, Database, std::move(request), cb), *this);
->>>>>>> 733da37e48c ([KIKIMR-27950] Report committed lag for mirrored topics (#61563))
 }
 
 void TLocalProxyActor::Handle(TEvYdbProxy::TEvDescribePathRequest::TPtr& ev) {

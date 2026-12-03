@@ -7,7 +7,6 @@
 #include <ydb/public/sdk/cpp/src/library/grpc/client/grpc_client_low.h>
 #include <ydb/library/services/services.pb.h>
 #include <util/string/ascii.h>
-#include <atomic>
 #include <memory>
 #include "grpc_service_settings.h"
 
@@ -22,7 +21,9 @@ namespace NGrpcActorClient {
 
 namespace NPrivate {
 
-std::shared_ptr<grpc::CallCredentials> MakeDeadlineCredentials(TMonotonic deadline, std::shared_ptr<std::atomic_bool> expiredBeforeSend);
+class TCallDeadline;
+std::shared_ptr<TCallDeadline> WatchDeadline(TMonotonic deadline, NYdbGrpc::IQueueClientContextPtr context);
+std::shared_ptr<grpc::CallCredentials> MakeDeadlineCredentials(TMonotonic deadline);
 
 } // namespace NPrivate
 
@@ -107,12 +108,14 @@ public:
             meta.Aux.push_back({k, v});
         }
 
-        auto expiredBeforeSend = deadline != TMonotonic::Max() ? std::make_shared<std::atomic_bool>(false) : nullptr;
+        const auto context = deadline != TMonotonic::Max() ? Client.CreateContext() : nullptr;
+        const auto watch = context ? NPrivate::WatchDeadline(deadline, context) : nullptr;
         NYdbGrpc::TResponseCallback<TResponseType> callback =
-            [actorSystem = NActors::TActivationContext::ActorSystem(), prefix = Prefix(requestId), responseLog = ResponseLog, request = ev, expiredBeforeSend](NYdbGrpc::TGrpcStatus&& status, TResponseType&& response) -> void {
-                // gRPC translates a rejected metadata plugin into UNAVAILABLE.
-                if (status.GRpcStatusCode == grpc::StatusCode::UNAVAILABLE && expiredBeforeSend && expiredBeforeSend->load()) {
-                    status.GRpcStatusCode = grpc::StatusCode::DEADLINE_EXCEEDED;
+            [actorSystem = NActors::TActivationContext::ActorSystem(), prefix = Prefix(requestId), responseLog = ResponseLog, request = ev, watch, deadline](NYdbGrpc::TGrpcStatus&& status, TResponseType&& response) -> void {
+                // A completion can race the timer, including a successful reply already queued by gRPC.
+                if (watch && TMonotonic::Now() >= deadline) {
+                    status = {grpc::StatusCode::DEADLINE_EXCEEDED, "Request deadline exceeded"};
+                    response.Clear();
                 }
                 if (responseLog == EGrpcResponseLog::StatusCode) {
                     BLOG_GRPC_DC(*actorSystem, prefix << "Status " << status.GRpcStatusCode);
@@ -139,8 +142,12 @@ public:
                 callback({grpc::StatusCode::DEADLINE_EXCEEDED, "Request deadline exceeded before gRPC dispatch"}, {});
                 return;
             }
+            if (!context) {
+                callback({grpc::StatusCode::CANCELLED, "Client is shutting down"}, {});
+                return;
+            }
             meta.Timeout = grpcNow + Min(timeout, NYdb::TDeadline::SafeDurationCast(deadline - now));
-            meta.CallCredentials = NPrivate::MakeDeadlineCredentials(deadline, std::move(expiredBeforeSend));
+            meta.CallCredentials = NPrivate::MakeDeadlineCredentials(deadline);
         } else {
             meta.Timeout = timeout;
         }
@@ -153,7 +160,7 @@ public:
             Connection = Client.CreateGRpcServiceConnection<TGrpcService>(Config);
         }
         BLOG_GRPC_D(Prefix(requestId) << "Request " << Trim(TCallType::Obfuscate(request)));
-        Connection->DoRequest(request, std::move(callback), TCallType::Request, meta);
+        Connection->DoRequest(request, std::move(callback), TCallType::Request, meta, context.get());
     }
 
     static NYdbGrpc::TGRpcClientConfig InitGrpcConfig(const NGrpcActorClient::TGrpcClientSettings& settings) {

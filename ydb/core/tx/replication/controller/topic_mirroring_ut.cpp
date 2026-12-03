@@ -1,4 +1,5 @@
 #include "private_events.h"
+#include "public_events.h"
 #include "dst_alterer.h"
 #include "dst_remover.h"
 #include "stream_remover.h"
@@ -170,7 +171,7 @@ public:
     // The simulated runtime installs a process-wide clock, so the DONE test uses one cluster.
     explicit TTopicMirroringFixture(const TString& sourceHost = "localhost", bool stopBeforeCreateResult = false,
             TMirrorReaderFactory* mirrorReaderFactory = nullptr,
-            EStart start = EStart::Immediate)
+            EStart start = EStart::Immediate, ui32 partitionCount = 1)
         : RemoteSource(stopBeforeCreateResult ? std::nullopt : std::optional<TEnv<>>(std::in_place, Flags()))
         , Destination(Flags(), true, stopBeforeCreateResult ? ERuntimeMode::Simulated : ERuntimeMode::RealThreads)
         , Source(RemoteSource ? *RemoteSource : Destination)
@@ -178,6 +179,7 @@ public:
         Source.RunCall([&] {
             UNIT_ASSERT_VALUES_EQUAL(Source.MkDir("/Root", "src"), NMsgBusProxy::MSTATUS_OK);
             auto topic = MakeTopicDescription({.Name = "topic"});
+            topic->SetTotalGroupCount(partitionCount);
             topic->MutablePQTabletConfig()->AddConsumers()->SetName(Consumer);
             UNIT_ASSERT_VALUES_EQUAL(Source.CreateTopic("/Root/src", *topic), NMsgBusProxy::MSTATUS_OK);
         });
@@ -629,7 +631,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
     }
 
     Y_UNIT_TEST(MissingPartitionConsumerStats) {
-        TTopicMirroringFixture test("localhost", true, nullptr, {}, TTopicMirroringFixture::EStart::Deferred, 2);
+        TTopicMirroringFixture test("localhost", true, nullptr, TTopicMirroringFixture::EStart::Deferred, 2);
         test.Start("localhost");
         auto& env = test.Destination;
         test.Wait([&] { return DescribeTopicLag(env, "/Root/replication", "/Root/topic").has_value(); },
@@ -650,7 +652,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
     }
 
     Y_UNIT_TEST(PauseWhileConsumerLagIsPending) {
-        TTopicMirroringFixture test("localhost", true, nullptr, {}, TTopicMirroringFixture::EStart::Deferred);
+        TTopicMirroringFixture test("localhost", true, nullptr, TTopicMirroringFixture::EStart::Deferred);
         test.Start("localhost");
         auto& env = test.Destination;
         auto& runtime = env.GetRuntime();

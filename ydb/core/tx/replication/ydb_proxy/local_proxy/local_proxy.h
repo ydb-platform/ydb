@@ -27,7 +27,6 @@ private:
     void Handle(TEvYdbProxy::TEvCreateTopicReaderRequest::TPtr& ev);
     void Handle(TEvYdbProxy::TEvDescribePathRequest::TPtr& ev);
     void Handle(TEvYdbProxy::TEvDescribeTableRequest::TPtr& ev);
-    void Handle(TEvYdbProxy::TEvDescribeConsumerRequest::TPtr& ev);
     void Handle(TEvYdbProxy::TEvDescribeTopicRequest::TPtr& ev);
     void Handle(TEvYdbProxy::TEvDescribeConsumerRequest::TPtr& ev);
 

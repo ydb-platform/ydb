@@ -1,0 +1,142 @@
+#include <ydb/public/api/grpc/ydb_scheme_v1.grpc.pb.h>
+#include <ydb/public/lib/ydb_cli/dump/dump.h>
+#include <ydb/public/lib/ydb_cli/dump/files/files.h>
+#include <ydb/public/lib/ydb_cli/dump/util/query_utils.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/driver/driver.h>
+#include <ydb/public/sdk/cpp/tests/unit/client/query/mock_query_service.h>
+
+#include <library/cpp/testing/common/network.h>
+#include <library/cpp/testing/unittest/registar.h>
+
+#include <util/folder/tempdir.h>
+#include <util/stream/file.h>
+#include <util/string/builder.h>
+
+namespace NYdb::NDump {
+namespace {
+
+class TRestoreSchemeService : public Ydb::Scheme::V1::SchemeService::Service {
+public:
+    grpc::Status DescribePath(grpc::ServerContext*, const Ydb::Scheme::DescribePathRequest* request,
+        Ydb::Scheme::DescribePathResponse* response) override
+    {
+        Ydb::Scheme::DescribePathResult result;
+        result.mutable_self()->set_name(request->path());
+        result.mutable_self()->set_type(Ydb::Scheme::Entry::DATABASE);
+        auto& operation = *response->mutable_operation();
+        operation.set_ready(true);
+        operation.set_status(Ydb::StatusIds::SUCCESS);
+        operation.mutable_result()->PackFrom(result);
+        return grpc::Status::OK;
+    }
+
+    grpc::Status ListDirectory(grpc::ServerContext*, const Ydb::Scheme::ListDirectoryRequest* request,
+        Ydb::Scheme::ListDirectoryResponse* response) override
+    {
+        Ydb::Scheme::ListDirectoryResult result;
+        result.mutable_self()->set_name(request->path());
+        result.mutable_self()->set_type(Ydb::Scheme::Entry::DATABASE);
+        auto& operation = *response->mutable_operation();
+        operation.set_ready(true);
+        operation.set_status(Ydb::StatusIds::SUCCESS);
+        operation.mutable_result()->PackFrom(result);
+        return grpc::Status::OK;
+    }
+};
+
+class TRestoreQueryService : public NTests::TMockQueryService {
+public:
+    TString ExpectedPath;
+    TString ExpectedSecret;
+    TString ExpectedSetting;
+    Ydb::StatusIds::StatusCode CreateStatus = Ydb::StatusIds::SUCCESS;
+    std::atomic_uint CreateRequests = 0;
+    std::atomic_uint ForbiddenRequests = 0;
+
+    grpc::Status ExecuteQuery(grpc::ServerContext* context, const Ydb::Query::ExecuteQueryRequest* request,
+        grpc::ServerWriter<Ydb::Query::ExecuteQueryResponsePart>* writer) override
+    {
+        Ydb::Query::ExecuteQueryResponsePart response;
+        const TString query = request->query_content().text();
+        const auto token = context->client_metadata().find("x-ydb-auth-ticket");
+        const auto secrets = GetSecretSettings(query);
+        if (token != context->client_metadata().end() && token->second == "restore-user@builtin"
+            && query.Contains("CREATE EXTERNAL DATA SOURCE IF NOT EXISTS `" + ExpectedPath + "`")
+            && secrets.size() == 1 && secrets.front().Name == ExpectedSetting
+            && secrets.front().Value == ExpectedSecret)
+        {
+            ++CreateRequests;
+            response.set_status(CreateStatus);
+            if (CreateStatus != Ydb::StatusIds::SUCCESS) {
+                response.add_issues()->set_message("Secret is missing or inaccessible");
+            }
+        } else {
+            // This user can use the secret, but cannot grant access or create SECRET_ACCESS objects.
+            ++ForbiddenRequests;
+            response.set_status(Ydb::StatusIds::UNAUTHORIZED);
+            response.add_issues()->set_message("Secret ACL modification is forbidden");
+        }
+        writer->Write(response);
+        return grpc::Status::OK;
+    }
+};
+
+void CheckRestore(const TString& root, bool schemaSecret, Ydb::StatusIds::StatusCode createStatus) {
+    NTesting::InitPortManagerFromEnv();
+    const auto port = NTesting::GetFreePort();
+    const TString endpoint = TStringBuilder() << "127.0.0.1:" << port;
+    TRestoreSchemeService scheme;
+    TRestoreQueryService query;
+    query.ExpectedPath = root + "/source";
+    query.ExpectedSecret = schemaSecret ? root + "/secrets/token" : "token";
+    query.ExpectedSetting = schemaSecret ? "INITIAL_TOKEN_SECRET_PATH" : "INITIAL_TOKEN_SECRET_NAME";
+    query.CreateStatus = createStatus;
+    auto server = grpc::ServerBuilder()
+        .AddListeningPort(endpoint, grpc::InsecureServerCredentials())
+        .RegisterService(&scheme)
+        .RegisterService(&query)
+        .BuildAndStart();
+    UNIT_ASSERT(server);
+
+    TTempDir dump;
+    const auto path = TFsPath(dump.Name()).Child("source");
+    path.MkDirs();
+    TFileOutput(path.Child(NFiles::CreateExternalDataSource().FileName)).Write(TStringBuilder()
+        << "-- database: \"/Old\"\n"
+        << "CREATE EXTERNAL DATA SOURCE IF NOT EXISTS `source`\nWITH (\n"
+        << "  SOURCE_TYPE = 'Ydb',\n  LOCATION = 'localhost:2135',\n"
+        << "  AUTH_METHOD = 'IAM',\n  SERVICE_ACCOUNT_ID = 'service-account',\n"
+        << "  RESOURCE_ID = 'resource',\n  " << query.ExpectedSetting << " = '"
+        << (schemaSecret ? "/Old/secrets/token" : "token") << "'\n);\n");
+    TDriver driver(TDriverConfig().SetEndpoint(endpoint).SetDatabase(root)
+        .SetDiscoveryMode(EDiscoveryMode::Off).SetAuthToken("restore-user@builtin"));
+    TClient client(driver);
+    const auto result = client.Restore(path.GetPath(), root,
+        TRestoreSettings().RestoreACL(false).SavePartialResult(true));
+    UNIT_ASSERT_VALUES_EQUAL_C(query.ForbiddenRequests.load(), 0, result.GetIssues().ToString());
+    UNIT_ASSERT_VALUES_EQUAL_C(query.CreateRequests.load(), 1, result.GetIssues().ToString());
+    UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), static_cast<EStatus>(createStatus), result.GetIssues().ToString());
+    if (createStatus != Ydb::StatusIds::SUCCESS) {
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Secret is missing or inaccessible");
+    }
+}
+
+} // namespace
+
+Y_UNIT_TEST_SUITE(RestoreExternalDataSource) {
+    Y_UNIT_TEST(InitialTokenDoesNotRequireGrantAccess) {
+        for (const TString& root : {TString("/Old"), TString("/New")}) {
+            for (const bool schemaSecret : {false, true}) {
+                CheckRestore(root, schemaSecret, Ydb::StatusIds::SUCCESS);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(SecretValidationErrorsArePropagated) {
+        for (const auto status : {Ydb::StatusIds::BAD_REQUEST, Ydb::StatusIds::UNAUTHORIZED}) {
+            CheckRestore("/New", true, status);
+        }
+    }
+}
+
+} // namespace NYdb::NDump

@@ -14,8 +14,8 @@ Y_UNIT_TEST_SUITE(ExternalDataSourceDumpSecrets) {
         TString query = R"(-- database: "/Old"
 CREATE EXTERNAL DATA SOURCE IF NOT EXISTS `source`
 WITH (
-  SOURCE_TYPE = 'ObjectStorage',
-  LOCATION = 'https://storage.example.net/bucket',
+  SOURCE_TYPE = 'Ydb',
+  LOCATION = 'localhost:2135',
   AUTH_METHOD = 'IAM',
   INITIAL_TOKEN_SECRET_PATH = '/Old/secrets/token',
   SERVICE_ACCOUNT_ID = 'service-account',
@@ -44,8 +44,8 @@ WITH (
         TString query = R"(-- database: "/Old"
 CREATE EXTERNAL DATA SOURCE IF NOT EXISTS `source`
 WITH (
-  SOURCE_TYPE = 'ObjectStorage',
-  LOCATION = 'https://storage.example.net/bucket',
+  SOURCE_TYPE = 'Ydb',
+  LOCATION = 'localhost:2135',
   AUTH_METHOD = 'IAM',
   SERVICE_ACCOUNT_ID = 'service-account',
   RESOURCE_ID = 'resource',

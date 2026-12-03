@@ -1,4 +1,4 @@
-* Fixed initial token secret path rewriting when restoring external data sources to another database.
+* Fixed initial token secret path rewriting when restoring external data sources to another database. Restoring external data sources no longer requires permission to modify secret ACLs.
 
 * Include external data sources when expanding objects for `export s3`, `export nfs`, and `import s3`.
 

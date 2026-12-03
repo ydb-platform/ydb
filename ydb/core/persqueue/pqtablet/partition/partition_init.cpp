@@ -950,9 +950,11 @@ void TInitDataRangeStep::FormHeadAndProceed() {
         cz.Head.Offset = fwz.StartOffset;
     }
 
-    PQ_INIT_ENSURE((cz.StartOffset <= cz.EndOffset) && (fwz.StartOffset <= fwz.EndOffset) && (cz.EndOffset <= fwz.StartOffset))
-        ("cz.StartOffset", cz.StartOffset)("cz.EndOffset", cz.EndOffset)
-        ("fwz.StartOffset", fwz.StartOffset)("fwz.EndOffset", fwz.EndOffset);
+    PQ_INIT_ENSURE((cz.StartOffset <= cz.EndOffset) && (fwz.StartOffset <= fwz.EndOffset) && (cz.EndOffset <= fwz.StartOffset),
+        {"czStartOffset", cz.StartOffset},
+        {"czEndOffset", cz.EndOffset},
+        {"fwzStartOffset", fwz.StartOffset},
+        {"fwzEndOffset", fwz.EndOffset});
 
     PQ_INIT_ENSURE(fwz.HeadKeys.empty() || fwz.Head.Offset == fwz.HeadKeys.front().Key.GetOffset() && fwz.Head.PartNo == fwz.HeadKeys.front().Key.GetPartNo());
     PQ_INIT_ENSURE(fwz.Head.Offset < endOffset || fwz.Head.Offset == endOffset && fwz.HeadKeys.empty());

@@ -100,6 +100,7 @@ void UpdateKqpCompactFlag(TKikimrRunner& kikimr, bool enabled) {
     auto* flags = config->MutableFeatureFlags();
     flags->SetEnableFulltextIndex(true);
     flags->SetEnableCompactFulltextIndex(enabled);
+    flags->SetEnableFulltextIdempotentCompaction(true);
     flags->SetEnableFulltextIndexRowId(true);
     flags->SetEnableJsonIndex(true);
     flags->SetEnableAddUniqueIndex(true);
@@ -840,6 +841,7 @@ TKikimrRunner KikimrWithZeroSnapshotTimeout() {
     NKikimrConfig::TFeatureFlags featureFlags;
     featureFlags.SetEnableFulltextIndex(true);
     featureFlags.SetEnableCompactFulltextIndex(true);
+    featureFlags.SetEnableFulltextIdempotentCompaction(true);
     featureFlags.SetEnableJsonIndex(true);
     auto settings = TKikimrSettings().SetFeatureFlags(featureFlags);
     settings.AppConfig.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
@@ -1365,6 +1367,7 @@ Y_UNIT_TEST(WriteMaintenanceNoStreamWrite) {
     NKikimrConfig::TFeatureFlags featureFlags;
     featureFlags.SetEnableFulltextIndex(true);
     featureFlags.SetEnableCompactFulltextIndex(true);
+    featureFlags.SetEnableFulltextIdempotentCompaction(true);
     auto settings = TKikimrSettings().SetFeatureFlags(featureFlags);
     settings.AppConfig.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
     settings.AppConfig.MutableTableServiceConfig()->SetEnableIndexStreamWrite(false);
@@ -1443,6 +1446,7 @@ Y_UNIT_TEST(WriteMaintenanceNoStreamWriteRowidReturning) {
     NKikimrConfig::TFeatureFlags featureFlags;
     featureFlags.SetEnableFulltextIndex(true);
     featureFlags.SetEnableCompactFulltextIndex(true);
+    featureFlags.SetEnableFulltextIdempotentCompaction(true);
     featureFlags.SetEnableFulltextIndexRowId(true);
     auto settings = TKikimrSettings().SetFeatureFlags(featureFlags);
     settings.AppConfig.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);

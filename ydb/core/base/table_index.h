@@ -199,6 +199,7 @@ namespace NFulltext {
     // the gen range: legacy indexes allocate from Max downwards and are not expected to use more than
     // 2^32 values, so everything at or above LegacyGenLimit is legacy.
     inline constexpr TGen LegacyGenLimit = std::numeric_limits<TGen>::max() - (1ULL << 32) + 1; // 2^64 - 2^32
+    inline constexpr TGen LegacyGenStart = std::numeric_limits<TGen>::max() - 1;
     inline constexpr TGen NewBuildGen = LegacyGenLimit - 1;
     inline constexpr TGen NewGenStart = NewBuildGen - 1;
 

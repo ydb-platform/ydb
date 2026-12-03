@@ -1473,12 +1473,14 @@ void TMultiDeltaReader::Reset(bool withFreq, bool sign) {
     OneLeft = false;
     Started = false;
     NextItem = {};
-    Legacy = true;
+    Legacy = Idempotent;
 }
 
 void TMultiDeltaReader::Add(bool added, ui64 gen, TDeltaReader* rdr) {
     Y_ENSURE(!Started);
-    Legacy = Legacy && NTableIndex::NFulltext::IsLegacyGen(gen);
+    if (Idempotent) {
+        Legacy = Legacy && NTableIndex::NFulltext::IsLegacyGen(gen);
+    }
     Readers.push_back({ gen, rdr, added, false });
 }
 
@@ -1487,7 +1489,9 @@ void TMultiDeltaReader::Add(bool added, ui64 gen, TConstArrayRef<ui8> buf) {
     if (!buf.size()) {
         return;
     }
-    Legacy = Legacy && NTableIndex::NFulltext::IsLegacyGen(gen);
+    if (Idempotent) {
+        Legacy = Legacy && NTableIndex::NFulltext::IsLegacyGen(gen);
+    }
     auto rdr = std::make_unique<TDeltaReader>(buf, WithFreq, Sign);
     Readers.push_back({ gen, rdr.get(), added, true });
     OwnedReaders.push_back(std::move(rdr));

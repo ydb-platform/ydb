@@ -45,6 +45,7 @@ TString FormatFulltextIndex(TKikimrRunner& kikimr, const TString& name, bool wit
         std::string lastToken;
         auto flush = [&]() {
             NFulltext::TMultiDeltaReader mr;
+            mr.SetIdempotent(kikimr.GetTestServer().GetRuntime()->GetAppData(0).FeatureFlags.GetEnableFulltextIdempotentCompaction());
             mr.Reset(withRelevance, false);
             for (size_t i = 0; i < segments.size(); i++) {
                 mr.Add(addFlags[i], gens[i], TConstArrayRef<ui8>((const ui8*)segments[i].data(), segments[i].size()));

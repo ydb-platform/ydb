@@ -407,10 +407,13 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
             auto outTx = TransactionTemplate(
                 index.PathString() + "/" + NTableIndex::ImplTable,
                 NKikimrSchemeOp::EOperationType::ESchemeOpCreateSequence);
+            const auto genStart = AppData()->FeatureFlags.GetEnableFulltextIdempotentCompaction()
+                ? NTableIndex::NFulltext::NewGenStart
+                : NTableIndex::NFulltext::LegacyGenStart;
             outTx.MutableSequence()->SetName(NTableIndex::NFulltext::GenSequence);
-            outTx.MutableSequence()->SetStartValue(static_cast<i64>(NTableIndex::NFulltext::NewGenStart));
+            outTx.MutableSequence()->SetStartValue(static_cast<i64>(genStart));
             outTx.MutableSequence()->SetIncrement(-1);
-            outTx.MutableSequence()->SetMaxValue(static_cast<i64>(NTableIndex::NFulltext::NewGenStart));
+            outTx.MutableSequence()->SetMaxValue(static_cast<i64>(genStart));
             outTx.SetInternal(tx.GetInternal());
             result.push_back(CreateNewSequence(NextPartId(opId, result), outTx));
 

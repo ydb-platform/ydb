@@ -355,6 +355,44 @@ class TestImpex(BaseCliTestWithDatabase):
         self.run_import_parquet(DATA_PARQUET)
         return self.run_export("csv")
 
+    @pytest.mark.parametrize("arrow_type,ydb_type,value", [
+        (pa.large_string(), "Utf8", "abc"),
+        (pa.large_binary(), "String", b"abc"),
+    ], ids=["large_string", "large_binary"])
+    def test_parquet_large_offsets_report_server_error(self, tmp_path, request, table_type, arrow_type, ydb_type, value):
+        table_path = self.root_dir + "/" + request.node.name
+        partition_by = "PARTITION BY HASH(key)" if table_type == "column" else ""
+        self.session.execute_scheme(f"""
+            CREATE TABLE `{table_path}` (
+                key {ydb_type} NOT NULL,
+                PRIMARY KEY(key)
+            )
+            {partition_by}
+            WITH (STORE = {table_type})
+        """)
+
+        # A single large-offset column with one nonempty row used to be counted
+        # as zero bytes, causing division by zero before the BulkUpsert request.
+        path = tmp_path / "large_offsets.parquet"
+        data = pa.Table.from_arrays([pa.array([value], type=arrow_type)], names=["key"])
+        pq.write_table(data, str(path), use_dictionary=False, version="2.0")
+        assert pq.read_schema(str(path)).field("key").type == arrow_type
+
+        master_fd, slave_fd = pty.openpty()
+        try:
+            with os.fdopen(slave_fd, "rb") as terminal:
+                result = self.execute_ydb_cli_command([
+                    "import", "file", "parquet", "--path", table_path,
+                    "--threads", "1", str(path),
+                ], stdin=terminal, check_exit_code=False)
+        finally:
+            os.close(master_fd)
+
+        # BulkUpsert currently rejects large-offset Arrow types. The CLI must
+        # report that server error and exit normally instead of crashing.
+        assert result.exit_code == 1, result.stderr
+        assert f"Cannot convert arrow type to ydb one: {arrow_type}" in result.stderr, result.stderr
+
     @pytest.mark.parametrize("files", [
         [("NONE", 64)],
         [("snappy", 64)],

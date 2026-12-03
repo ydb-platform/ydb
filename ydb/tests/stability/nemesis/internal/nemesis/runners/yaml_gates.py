@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ydb.tools.ydbd_slice.config_yaml import load as load_cluster_yaml
+from ydb.tools.cfg.config_yaml import load as load_cluster_yaml
 
 
 def _load_cluster_doc(path: str) -> dict | None:
@@ -36,12 +36,3 @@ def yaml_has_multi_datacenter(path: str) -> bool:
         if dc is not None:
             dcs.add(dc)
     return len(dcs) >= 2
-
-
-def yaml_has_bridge_piles_section(path: str) -> bool:
-    """``config.bridge_config`` with at least two piles (same shape as harness)."""
-    doc = _load_cluster_doc(path)
-    if not doc:
-        return False
-    piles = doc.get("config", {}).get("bridge_config", {}).get("piles", [])
-    return isinstance(piles, list) and len(piles) >= 2

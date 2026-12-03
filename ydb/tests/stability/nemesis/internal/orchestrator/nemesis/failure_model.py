@@ -31,7 +31,7 @@ from ydb.tests.stability.nemesis.internal.orchestrator.nemesis.chaos_target impo
     ChaosTarget,
     TargetKind,
 )
-from ydb.tools.ydbd_slice.config_yaml import load as load_cluster_yaml
+from ydb.tools.cfg.config_yaml import ConfigDirective, load as load_cluster_yaml
 
 logger = logging.getLogger(__name__)
 
@@ -167,6 +167,7 @@ class ClusterTopologyModel:
 
     def _parse(self) -> None:
         doc = self._load_doc(self.yaml_path)
+        self._check_topology_selectors(doc)
         erasure, erasure_key = _find_erasure(doc)
         self.tolerance = FailureTolerance.from_erasure(erasure)
         if not self.tolerance.guards:
@@ -218,6 +219,24 @@ class ClusterTopologyModel:
             "FailureModel: %s, %d host(s), %d fail domain(s) from %s",
             self.tolerance.erasure, len(self.hosts), len(self._domain_to_dc), self.yaml_path,
         )
+
+    def _check_topology_selectors(self, doc: dict) -> None:
+        selectors = doc.get("selector_config", [])
+        if not isinstance(selectors, list):
+            raise FailureModelConfigError(f"{self.yaml_path}: expected a selector_config list")
+        topology_keys = {"hosts", "host_configs", "bridge_config", "blob_storage_config", "domains", *_ERASURE_KEYS}
+        for index, selector in enumerate(selectors):
+            config = selector.get("config") if isinstance(selector, dict) else None
+            if isinstance(config, ConfigDirective) and config.tag == "!inherit":
+                config = config.value
+            if not isinstance(config, dict):
+                raise FailureModelConfigError(f"{self.yaml_path}: cannot inspect selector_config[{index}].config")
+            changed = topology_keys.intersection(config)
+            if changed:
+                fields = ", ".join(sorted(changed))
+                raise FailureModelConfigError(
+                    f"{self.yaml_path}: selector_config[{index}] overrides cluster topology ({fields})"
+                )
 
     @staticmethod
     def _load_doc(path: str) -> dict:

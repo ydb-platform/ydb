@@ -8,7 +8,7 @@ import time
 import requests
 
 from ydb.tests.stability.nemesis.internal.config import Settings, AgentSettings
-from ydb.tools.ydbd_slice.config_yaml import load as load_cluster_yaml
+from ydb.tools.cfg.config_yaml import load as load_cluster_yaml
 
 
 def _get_app_dir() -> str:

@@ -23,6 +23,7 @@ PY_SRCS(
     kv/__init__.py
     kv/helpers.py
     harness/__init__.py
+    harness/cluster_topology.py
     harness/daemon.py
     harness/kikimr_node_interface.py
     harness/kikimr_cluster_interface.py
@@ -68,8 +69,6 @@ IF (NOT PYTHON3)
         contrib/deprecated/python/futures
         contrib/deprecated/python/enum34
     )
-ELSE()
-    PEERDIR(ydb/tools/ydbd_slice)
 ENDIF()
 
 PEERDIR(
@@ -94,6 +93,7 @@ PEERDIR(
     ydb/public/sdk/python/enable_v3_new_behavior
     ydb/tests/library/wardens
     ydb/tests/library/clients
+    ydb/tools/cfg/config_yaml
     ydb/tests/oss/canonical
     ydb/tests/oss/ydb_sdk_import
 )

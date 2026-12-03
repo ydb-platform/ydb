@@ -2,20 +2,13 @@
 # -*- coding: utf-8 -*-
 import itertools
 import logging
-import sys
 import time
 from concurrent import futures
 
-import yaml
+from ydb.tools.cfg.config_yaml import load as load_cluster_yaml
 
 from .kikimr_runner import KiKiMR, KikimrExternalNode
 from .kikimr_cluster_interface import KiKiMRClusterInterface
-
-
-if sys.version_info[0] >= 3:
-    from ydb.tools.ydbd_slice.config_yaml import load as load_cluster_yaml
-else:
-    load_cluster_yaml = yaml.safe_load
 
 
 logger = logging.getLogger(__name__)
@@ -47,7 +40,7 @@ class ExternalKiKiMRCluster(KiKiMRClusterInterface):
             yaml_config=None):
 
         with open(cluster_template, 'r') as r:
-            self.__cluster_template = yaml.safe_load(r.read())
+            self.__cluster_template = load_cluster_yaml(r)
         self.__yaml_config = None
         if yaml_config is not None:
             with open(yaml_config, 'r') as r:

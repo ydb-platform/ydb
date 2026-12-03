@@ -315,6 +315,10 @@ private:
     }
 
     bool ValidateAlterConfig(TProposeResponse& result, const NKikimrSchemeOp::TReplicationDescription& desc, const NKikimrReplication::TReplicationConfig& newConf) {
+        if (newConf.HasConsumerName()) {
+            result.SetError(NKikimrScheme::StatusInvalidParameter, "CONSUMER can only be set when creating replication");
+            return false;
+        }
         if (newConf.HasAvailabilityPeriod()) {
             result.SetError(NKikimrScheme::StatusInvalidParameter, "Availability period can only be set when creating replication");
             return false;

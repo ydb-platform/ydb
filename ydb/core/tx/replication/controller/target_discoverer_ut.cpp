@@ -8,6 +8,7 @@
 #include <ydb/core/tx/replication/ut_helpers/test_table.h>
 #include <ydb/core/tx/replication/ut_helpers/test_topic.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
+#include <ydb/library/testlib/helpers.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -192,6 +193,21 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
         const auto config = std::dynamic_pointer_cast<const TTargetTransfer::TTransferConfig>(targets.at(0).Config);
         UNIT_ASSERT(config);
         UNIT_ASSERT_VALUES_EQUAL(config->GetTransformLambda(), "lambda body");
+    }
+
+    Y_UNIT_TEST_TWIN(ConsumerNameAllowsTableSource, directory) {
+        TEnv env;
+        env.CreateTable("/Root", *MakeTableDescription(DummyTable()));
+        const TString source = directory ? "/Root" : "/Root/Table";
+        auto config = CreateConfig({{source, "/Root/Replica"}});
+        config.SetConsumerName("replication-reader");
+        env.GetRuntime().Register(CreateTargetDiscoverer(env.GetSender(), 1, env.GetYdbProxy(), config));
+
+        auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvDiscoveryTargetsResult>(env.GetSender());
+        UNIT_ASSERT_C(ev->Get()->IsSuccess(), ev->Get()->ToString());
+        UNIT_ASSERT_VALUES_EQUAL(ev->Get()->ToAdd.size(), 1);
+        UNIT_ASSERT(ev->Get()->ToAdd.front().Kind == TReplication::ETargetKind::Table);
+        UNIT_ASSERT_VALUES_EQUAL(ev->Get()->ToAdd.front().Config->GetSrcPath(), "/Root/Table");
     }
 
     Y_UNIT_TEST(Negative) {

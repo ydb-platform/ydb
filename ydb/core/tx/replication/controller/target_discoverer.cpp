@@ -16,6 +16,7 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/naming_conventions/scheme_object_names.h>
+#include <ydb/public/sdk/cpp/src/library/persqueue/topic_parser_public/topic_parser.h>
 
 #include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
@@ -281,6 +282,19 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
     }
 
     bool CheckTopic(const NYdb::NTopic::TTopicDescription& description, TString& error) const {
+        if (Config.HasConsumerName()) {
+            // Check the source's naming mode, not the destination cluster's.
+            const TString name = description.GetAttributes().contains("_federation_account")
+                ? TString(NPersQueue::ConvertOldConsumerName(NPersQueue::ConvertNewConsumerName(Config.GetConsumerName())))
+                : Config.GetConsumerName();
+            for (const auto& consumer : description.GetConsumers()) {
+                if (consumer.GetConsumerName() == name) {
+                    error = TStringBuilder() << "CONSUMER '" << Config.GetConsumerName()
+                        << "' already exists in the source topic; replication must create its own consumer";
+                    return false;
+                }
+            }
+        }
         if (Config.GetConsistencySettings().GetLevelCase() != NKikimrReplication::TConsistencySettings::kRow) {
             error = "Topic replication supports row consistency only";
             return false;

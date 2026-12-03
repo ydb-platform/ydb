@@ -32,6 +32,7 @@ class TGrpcServiceClient  {
 
     NYdbGrpc::TGRpcClientConfig Config;
     std::unordered_map<TString, TString> Headers;
+    const EGrpcResponseLog ResponseLog;
     NYdbGrpc::TGRpcClientLow Client;
     std::unique_ptr<TServiceConnection> Connection;
 
@@ -108,12 +109,14 @@ public:
 
         auto expiredBeforeSend = deadline != TMonotonic::Max() ? std::make_shared<std::atomic_bool>(false) : nullptr;
         NYdbGrpc::TResponseCallback<TResponseType> callback =
-            [actorSystem = NActors::TActivationContext::ActorSystem(), prefix = Prefix(requestId), request = ev, expiredBeforeSend](NYdbGrpc::TGrpcStatus&& status, TResponseType&& response) -> void {
+            [actorSystem = NActors::TActivationContext::ActorSystem(), prefix = Prefix(requestId), responseLog = ResponseLog, request = ev, expiredBeforeSend](NYdbGrpc::TGrpcStatus&& status, TResponseType&& response) -> void {
                 // gRPC translates a rejected metadata plugin into UNAVAILABLE.
                 if (status.GRpcStatusCode == grpc::StatusCode::UNAVAILABLE && expiredBeforeSend && expiredBeforeSend->load()) {
                     status.GRpcStatusCode = grpc::StatusCode::DEADLINE_EXCEEDED;
                 }
-                if (status.Ok()) {
+                if (responseLog == EGrpcResponseLog::StatusCode) {
+                    BLOG_GRPC_DC(*actorSystem, prefix << "Status " << status.GRpcStatusCode);
+                } else if (status.Ok()) {
                     BLOG_GRPC_DC(*actorSystem, prefix << "Response " << Trim(TCallType::Obfuscate(response)));
                 } else {
                     BLOG_GRPC_DC(*actorSystem, prefix << "Status " << status);
@@ -176,6 +179,7 @@ public:
     TGrpcServiceClient(const NGrpcActorClient::TGrpcClientSettings& settings)
         : Config(InitGrpcConfig(settings))
         , Headers(settings.Headers)
+        , ResponseLog(settings.ResponseLog)
     {}
 };
 

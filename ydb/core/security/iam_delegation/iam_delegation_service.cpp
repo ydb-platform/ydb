@@ -157,7 +157,8 @@ private:
         });
         // Re-read after cooldown to observe token rotation. Local credential
         // failures do not assert an IAM service outage.
-        request->Token = co_await GetIamCallToken(Credentials, admission.GetDeadline());
+        const TString token = co_await GetIamCallToken(Credentials, admission.GetDeadline());
+        request->Token = token;
         request->RequestId = CreateGuidAsString();
         const auto responseDeadline = Min(admission.GetDeadline(), Now() + Settings.RequestTimeout + TDuration::Seconds(1));
         request->Deadline = responseDeadline;
@@ -194,8 +195,10 @@ private:
             if (operationId.empty() && call == ECall::Revoke && IsDelegationReferenceNotFound(status)) {
                 co_return std::nullopt;
             }
+            const bool retryWithNewToken = !operationId.empty() && health == EIamServiceHealth::CredentialsRejected
+                && !Credentials.Token.empty() && Credentials.Token != token;
             throw TIamCallError(MapGrpcStatus(status.GRpcStatusCode),
-                    IsRetryableGrpcStatus(status) ? EIamFailureKind::Transient : EIamFailureKind::Permanent)
+                    (IsRetryableGrpcStatus(status) || retryWithNewToken) ? EIamFailureKind::Transient : EIamFailureKind::Permanent)
                 << "IAM request failed with gRPC status " << status.GRpcStatusCode << ExplainIamFailure(status, method);
         }
         const auto& operation = typed->Get()->Response;

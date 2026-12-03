@@ -724,6 +724,40 @@ Y_UNIT_TEST_SUITE(IamSharedRetries) {
         }
     }
 
+    Y_UNIT_TEST(PollRetriesWithReplacementTokenAfterAuthenticationFailure) {
+        TFixture f;
+        const auto deadline = f.BeginPolling();
+        auto first = f.Take(f.Polls);
+        const auto& original = *first->Get<TOperation::TEvGetOperationRequest>();
+        UNIT_ASSERT_VALUES_EQUAL(original.Token, "first-token");
+        f.Update(TTokenStatus::ECode::SUCCESS, "rotated-token");
+        f.Reply<TOperation::TEvGetOperationResponse>(*first, false, grpc::StatusCode::UNAUTHENTICATED);
+        f.Until([&] { return !f.Results.empty() || !f.Polls.empty(); });
+        UNIT_ASSERT_C(f.Results.empty(), "A rejection of the old token terminated the operation");
+        auto retry = f.Take(f.Polls);
+        const auto& next = *retry->Get<TOperation::TEvGetOperationRequest>();
+        UNIT_ASSERT_VALUES_EQUAL(next.Token, "rotated-token");
+        UNIT_ASSERT_VALUES_EQUAL(next.Request.operation_id(), original.Request.operation_id());
+        UNIT_ASSERT(next.Deadline <= deadline);
+        f.Reply<TOperation::TEvGetOperationResponse>(*retry);
+        f.Result();
+        UNIT_ASSERT_VALUES_EQUAL(f.PollTimes.size(), 2u);
+        UNIT_ASSERT(f.Setups.empty());
+    }
+
+    Y_UNIT_TEST(PollRefusalsRequireAUsableReplacementAndAnAuthenticationFailure) {
+        for (const auto& token : {TString("first-token"), TString(), TString("rotated-token")}) {
+            TFixture f;
+            f.BeginPolling();
+            auto poll = f.Take(f.Polls);
+            f.Update(TTokenStatus::ECode::SUCCESS, token);
+            const auto code = token == "rotated-token" ? grpc::StatusCode::PERMISSION_DENIED : grpc::StatusCode::UNAUTHENTICATED;
+            f.Reply<TOperation::TEvGetOperationResponse>(*poll, false, code);
+            f.Result(Ydb::StatusIds::UNAUTHORIZED);
+            UNIT_ASSERT_VALUES_EQUAL(f.PollTimes.size(), 1u);
+        }
+    }
+
     Y_UNIT_TEST(PollPermissionFailureNamesTheServiceInItsContainer) {
         TFixture f;
         f.BeginPolling();
@@ -743,6 +777,7 @@ Y_UNIT_TEST_SUITE(IamSharedRetries) {
             f.Update();
             f.Setup();
             auto request = f.Take(f.Setups);
+            f.Update(TTokenStatus::ECode::SUCCESS, "rotated-token");
             auto reply = MakeHolder<TControl::TEvSetupDelegationResponse>();
             reply->Status.GRpcStatusCode = code;
             reply->Status.Msg = "credential-sentinel";

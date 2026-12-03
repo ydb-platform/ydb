@@ -360,6 +360,10 @@ private:
     void StartCompilationWithSettings(IKqpHost::TPrepareSettings& prepareSettings) {
         NCpuTime::TCpuTimer timer(CompileCpuTime);
 
+        if (EnableNewRBO && OptimizerInput.CacheSnapshot) {
+            StartedWithInputSnapshot = true;
+        }
+
         switch (QueryId.Settings().QueryType) {
             case NKikimrKqp::QUERY_TYPE_SQL_DML:
                 AsyncCompileResult = KqpHost->PrepareDataQuery(QueryRef, prepareSettings);
@@ -547,6 +551,10 @@ private:
         responseEv->PreCboSnapshot = std::move(preCboSnapshot);
 
         responseEv->CacheOutput = std::move(cacheOutput);
+        // A successful legacy fallback also means the attempt with the snapshot failed.
+        if (StartedWithInputSnapshot && (KqpCompileResult->Status != Ydb::StatusIds::SUCCESS || FallbackToYqlOptimizerIssue)) {
+            responseEv->CacheOutput.InputSnapshotInvalidated = true;
+        }
         responseEv->ReplayMessage = std::move(ReplayMessage);
         ReplayMessage = std::nullopt;
         ReplayMessageUserView = std::nullopt;
@@ -821,6 +829,7 @@ private:
 
     ECompileActorAction CompileAction;
     bool EnableNewRBO;
+    bool StartedWithInputSnapshot = false;
     TMaybe<NYql::TIssue> FallbackToYqlOptimizerIssue;
     bool EnableFallbackToYqlOptimizer;
     bool UsePessimisticLocks;

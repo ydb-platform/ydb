@@ -5,6 +5,8 @@
 #include <ydb/core/mind/bscontroller/bsc.h>
 #include <ydb/core/mind/bscontroller/indir.h>
 #include <ydb/core/mind/bscontroller/impl.h>
+#include <ydb/core/mind/bscontroller/storage_stats_calculator.h>
+#include <ydb/core/mind/bscontroller/sys_view.h>
 #include <ydb/core/mind/bscontroller/types.h>
 #include <ydb/core/mind/bscontroller/ut_helpers.h>
 #include <ydb/core/protos/blobstorage_config.pb.h>
@@ -20,9 +22,12 @@
 
 #include <util/datetime/cputimer.h>
 #include <util/random/random.h>
+#include <util/stream/str.h>
+#include <util/ysaveload.h>
 
 #include <google/protobuf/text_format.h>
 
+#include <algorithm>
 #include <optional>
 
 using namespace NActors;
@@ -1726,6 +1731,56 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
             UNIT_ASSERT(!response.GetStatus(1).GetSuccess());
             UNIT_ASSERT_VALUES_EQUAL(response.GetStatus(1).GetErrorDescription(), "command must be sole");
         });
+    }
+
+    Y_UNIT_TEST(StorageStatsSkipsPDisksWithoutHostLocations) {
+        TEnvironmentSetup env(1, 1);
+        env.SetupRuntime(1, 1);
+        TTestBasicRuntime& runtime = *env.Runtime;
+        const ui32 nodeId = runtime.GetNodeId(0);
+
+        NKikimrBlobStorage::TStorageConfig config;
+        auto* node = config.AddAllNodes();
+        node->SetNodeId(nodeId);
+        node->SetHost("host");
+        node->SetPort(19001);
+        node->MutableLocation()->SetDataCenter("dc");
+        node->MutableLocation()->SetRack("rack");
+        const THostRecordMap hosts = std::make_shared<THostRecordMapImpl>(config);
+
+        TControllerSystemViewsState state;
+        NKikimrSysView::TPDiskInfo disk;
+        disk.SetBoxId(1);
+        disk.SetCategory(TPDiskCategory(NPDisk::DEVICE_TYPE_ROT, 0).GetRaw());
+        disk.SetExpectedSlotCount(2);
+        disk.SetNumActiveSlots(1);
+        disk.SetSlotSizeInUnits(1);
+        disk.SetTotalSize(200);
+        disk.SetEnforcedDynamicSlotSize(100);
+        state.PDisks.emplace(TPDiskId(nodeId, 1), disk);
+        state.PDisks.emplace(TPDiskId(nodeId + 1, 1), disk);
+
+        const TSet<TBlobStorageController::TStoragePoolInfo::TPDiskFilter> filters{
+            {.Type = NKikimrBlobStorage::ROT}};
+        TStringStream filterData;
+        Save(&filterData, filters);
+        NKikimrSysView::TStoragePoolInfo& pool = state.StoragePools[{1, 1}];
+        pool.SetPDiskFilter(TBlobStorageController::TStoragePoolInfo::TPDiskFilter::ToString(filters));
+        pool.SetPDiskFilterData(filterData.Str());
+        pool.SetErasureSpeciesV2("none");
+
+        const TActorId edge = runtime.AllocateEdgeActor();
+        runtime.Register(CreateStorageStatsCoroCalculator(state, hosts, 0, 0).release(),
+            0, 0, TMailboxType::Simple, 0, edge);
+        const TAutoPtr<TEventHandle<TEvCalculateStorageStatsResponse>> response =
+            runtime.GrabEdgeEventRethrow<TEvCalculateStorageStatsResponse>(edge);
+        const std::vector<NKikimrSysView::TStorageStatsEntry>& stats = response->Get()->StorageStats;
+        const auto entry = std::find_if(stats.begin(), stats.end(), [](const NKikimrSysView::TStorageStatsEntry& item) {
+            return item.GetErasureSpecies() == "none";
+        });
+        UNIT_ASSERT(entry != stats.end());
+        UNIT_ASSERT_VALUES_EQUAL(entry->GetAvailableGroupsToCreate(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(entry->GetImmediateGroupsToCreate(), 1);
     }
 
     Y_UNIT_TEST(UnsupportedCommandError) {

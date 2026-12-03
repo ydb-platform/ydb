@@ -684,7 +684,7 @@ public:
         bool CalculateGroupStatus();
 
         // group layout status: whether it is positioned correctly
-        bool LayoutCorrect = false;
+        bool LayoutCorrect = true;
 
         void CalculateLayoutStatus(TBlobStorageController* self, const std::function<TGroupGeometryInfo()>& getGeom);
 
@@ -1829,6 +1829,8 @@ private:
     }
 
     THostRecordMap HostRecords;
+    // Keep the last known layout status until a new host snapshot allows validation to finish.
+    bool GroupLayoutsAwaitHostRecords = false;
     void Handle(TEvInterconnect::TEvNodesInfo::TPtr &ev);
     void SetHostRecords(THostRecordMap hostRecords);
     void UpdateGroupLayoutStatus();

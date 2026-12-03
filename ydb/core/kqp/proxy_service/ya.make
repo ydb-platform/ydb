@@ -10,6 +10,7 @@ SRCS(
 
 PEERDIR(
     library/cpp/cache
+    library/cpp/html/pcdata
     library/cpp/protobuf/interop
     library/cpp/protobuf/json
     library/cpp/string_utils/quote

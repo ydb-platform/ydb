@@ -75,6 +75,7 @@
 #include <yql/essentials/core/services/mounts/yql_mounts.h>
 #include <yql/essentials/providers/common/provider/yql_provider_names.h>
 
+#include <library/cpp/html/pcdata/pcdata.h>
 #include <library/cpp/lwtrace/mon/mon_lwtrace.h>
 #include <library/cpp/monlib/service/pages/templates.h>
 #include <library/cpp/resource/resource.h>
@@ -1607,6 +1608,9 @@ public:
                 }
 
                 str << "Serving tenant: " << AppData()->TenantName << Endl;
+                if (IamDelegationStartupIssue) {
+                    str << "IAM delegation service is not started: " << EncodeHtmlPcdata(IamDelegationStartupIssue) << Endl;
+                }
 
                 {
                     auto cgiTmp = cgi;
@@ -2404,6 +2408,7 @@ private:
     // at once: a service not running yet is started. Turning the flag off, or changing IamConfig, takes effect
     // at the next start of the node: a running service is never stopped or restarted.
     void InitIamDelegationServices() {
+        IamDelegationStartupIssue.clear();
         if (!FeatureFlags.GetEnableIamDelegationSecrets()) {
             return;
         }
@@ -2413,13 +2418,12 @@ private:
             return;
         }
         const auto settings = NIamDelegation::TIamDelegationSettings::FromConfig(IamConfig, AppData()->ReplicationConfig);
-        if (const TString error = settings.ValidateForDelegation()) {
-            YDB_LOG_WARN("IAM delegation service is not started", {"reason", error});
-            return;
+        IamDelegationStartupIssue = settings.ValidateForDelegation();
+        if (!IamDelegationStartupIssue && !AppData()->AuthConfig.GetTokenManager().GetEnable()) {
+            IamDelegationStartupIssue = "AuthConfig.TokenManager is disabled";
         }
-        // Security initialization owns the token manager, including the node-specific factory.
-        if (!AppData()->AuthConfig.GetTokenManager().GetEnable()) {
-            YDB_LOG_WARN("IAM delegation service is not started", {"reason", "AuthConfig.TokenManager is disabled"});
+        if (IamDelegationStartupIssue) {
+            YDB_LOG_WARN("IAM delegation service is not started", {"reason", IamDelegationStartupIssue});
             return;
         }
         const auto actorId = TActivationContext::Register(NIamDelegation::CreateIamDelegationService(settings));
@@ -2491,6 +2495,7 @@ private:
     std::shared_ptr<TKqpProxySharedResources> KqpProxySharedResources;
     std::shared_ptr<NYql::NDq::IS3ActorsFactory> S3ActorsFactory;
     const NKikimrConfig::TIamConfig IamConfig;
+    TString IamDelegationStartupIssue;
 
     TKqpQueryCachePtr QueryCache;
 

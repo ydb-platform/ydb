@@ -9,10 +9,10 @@ import os
 import time as time_module
 from typing import Optional
 
-import yaml
 import yatest.common
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+from ydb.tests.library.harness.cluster_topology import yaml_has_bridge_piles
 from ydb.tests.library.stability.utils.collect_errors import create_cluster_issue
 from ydb.tests.library.stability.utils.remote_execution import patch_max_suffix, copy_file, execute_command, deploy_binaries_to_hosts
 from ydb.tests.library.stability.utils.upload_results import test_event_report
@@ -52,21 +52,6 @@ _HEALTH_POLL_TIMEOUT_S = 300
 
 # Synthetic hosts injected by SystemTabletBackup workload; not real SSH targets.
 _FAKE_HOST_PREFIX = "system.tablet.backup.fake"
-
-
-def _yaml_has_bridge_piles(path: Optional[str]) -> bool:
-    """True when ``path`` is a cluster yaml with at least two bridge piles."""
-    if not path or not os.path.isfile(path):
-        return False
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            doc = yaml.safe_load(f)
-    except (OSError, yaml.YAMLError):
-        return False
-    if not isinstance(doc, dict):
-        return False
-    piles = (doc.get("config") or {}).get("bridge_config", {}).get("piles", [])
-    return isinstance(piles, list) and len(piles) >= 2
 
 
 def _is_ssh_host(host: str) -> bool:
@@ -487,7 +472,7 @@ class StressUtilDeployer:
         sends ``{}``, which leaves the catalog stability profile in place.
         """
         paths = (self.cluster_path, self.yaml_config)
-        if any(_yaml_has_bridge_piles(path) for path in paths):
+        if any(yaml_has_bridge_piles(path) for path in paths):
             return {"enabled": list(_BRIDGE_CLUSTER_SCHEDULER_TYPES)}
         return {}
 

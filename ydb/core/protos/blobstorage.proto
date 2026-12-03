@@ -786,12 +786,19 @@ enum ESyncFullStage {
     PhantomFlags = 4;
 }
 
-// Both protocols take a fresh Hull snapshot for each TEvVSyncFull request.
-// Legacy takes the scan position from the request. UnorderedData keeps it on
-// the server and also sends phantom flags.
+// Legacy takes a fresh Hull snapshot and the scan position from each request.
+// UnorderedData scans Hull from one snapshot and also sends phantom flags.
+// If an older requester resumes after idle expiry, its Hull scan starts over.
 enum EFullSyncProtocol {
     Legacy = 1;
     UnorderedData = 2;
+}
+
+enum EFullSyncSessionAction {
+    FullSyncPage = 0;
+    FullSyncOpen = 1;
+    FullSyncAccept = 2;
+    FullSyncClose = 3;
 }
 
 message TEvVSyncFull {
@@ -814,6 +821,10 @@ message TEvVSyncFull {
 
     // If specified use new FullSync protocol, otherwise use the legacy protocol
     optional EFullSyncProtocol Protocol = 20;
+
+    // SessionAttempt is scoped to the requesting sync job actor.
+    optional uint64 SessionAttempt = 21;
+    optional EFullSyncSessionAction SessionAction = 22;
 }
 
 message TEvVSyncFullResult {
@@ -837,6 +848,9 @@ message TEvVSyncFullResult {
 
     // If specified use new FullSync protocol, otherwise use the legacy protocol
     optional EFullSyncProtocol Protocol = 20;
+
+    // An offer echoes the opening attempt. The first page follows its acceptance.
+    optional uint64 SessionOffer = 21;
 }
 
 message THandoffDelLogoBlob {

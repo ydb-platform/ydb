@@ -11,7 +11,6 @@ PY_SRCS(
     yaml_configurator.py
     process_profiles.py
     config_client.py
-    config_yaml.py
     blobstorage_init.py
     kube/__init__.py
     kube/api.py
@@ -29,6 +28,7 @@ PY_SRCS(
 
 PEERDIR(
     ydb/tools/cfg
+    ydb/tools/cfg/config_yaml
     ydb/public/sdk/python
     ydb/public/sdk/python/enable_v3_new_behavior
     contrib/python/PyYAML

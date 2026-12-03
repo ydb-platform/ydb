@@ -562,6 +562,10 @@ Y_UNIT_TEST_SUITE(TDDiskActorPDiskTest) {
         TestConnectionTokenAcrossRestart();
     }
 
+    Y_UNIT_TEST(ConnectionTokenCollisionAcrossRestart) {
+        TestConnectionTokenCollisionAcrossRestart();
+    }
+
     Y_UNIT_TEST(RestartAfterCutLog_Uring) {
         if (!NPDisk::RequireUring()) { return; }
         TestRestartAfterCutLog({});

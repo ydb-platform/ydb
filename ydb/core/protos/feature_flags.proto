@@ -514,4 +514,6 @@ message TFeatureFlags {
     // ChooseProxy and ListEndpoints route PQConfig.GoodBalancers clients to even node IDs,
     // and all other clients to odd node IDs.
     optional bool EnableBalancerNodeSplit = 411 [default = false];
+    // Enable writing user directories after the rollback version can import them.
+    optional bool EnableDirectoryExport = 412 [default = false];
 }

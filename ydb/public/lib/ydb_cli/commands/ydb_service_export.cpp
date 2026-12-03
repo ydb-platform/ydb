@@ -1,6 +1,7 @@
 #include "ydb_service_export.h"
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/scheme/scheme.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/resources/ydb_resources.h>
 #include <ydb/public/lib/ydb_cli/common/exclude_item.h>
 #include <ydb/public/lib/ydb_cli/common/normalize_path.h>
 #include <ydb/public/lib/ydb_cli/common/print_operation.h>
@@ -12,6 +13,8 @@
 #include <library/cpp/getopt/small/completer.h>
 #include <util/string/builder.h>
 #include <util/string/hex.h>
+
+#include <algorithm>
 
 namespace NYdb {
 namespace NConsoleClient {
@@ -450,11 +453,6 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
     // So if we use it, then we can suppose that YDB already supports expanding of items.
     const bool expandItems = (!CommonDestinationPrefix || !ExclusionPatterns.empty());
     const bool relativeDatabase = !config.Database.empty() && !config.Database.StartsWith('/');
-    if (expandItems && settings.Item_.empty()) {
-        constexpr bool isFs = std::is_same_v<TSettings, NExport::TExportToFsSettings>;
-        const TString rootPath = relativeDatabase ? TString(".") : config.Database;
-        settings.AppendItem(typename TSettings::TItem{.Src = CommonSourcePath ? CommonSourcePath : rootPath, .Dst = !encryption && !isFs ? CommonDestinationPrefix : TString{}});
-    }
 
     const auto driver = CreateDriver(config);
 
@@ -467,35 +465,61 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
     TTableClient tableClient(driver);
 
     if (expandItems) {
-        ExpandItems(schemeClient, tableClient, settings, relativeDatabase ? TVector<TRegExMatch>{} : ExclusionPatterns, FilterAllSupportedSchemeObjects);
-        if (relativeDatabase) {
-            TStringBuf sourceRoot = CommonSourcePath ? TStringBuf(CommonSourcePath) : TStringBuf(".");
-            while (sourceRoot.ChopSuffix("/")) {
-            }
-            for (auto& item : settings.Item_) {
-                TStringBuf source(item.Src);
-                if (source.SkipPrefix(sourceRoot) && (source.empty() || source.StartsWith('/'))) {
-                    while (source.SkipPrefix("/")) {
-                    }
-                    item.Src = source.empty() ? TString(".") : TString(source);
-                }
-                if (!TStringBuf(item.Src).StartsWith('/')) {
-                    const TString normalizedSource = NormalizePath("/" + TString(item.Src));
-                    item.Src = normalizedSource.empty() ? TString(".") : normalizedSource.substr(1);
-                }
-            }
-            ExcludeItems(settings, ExclusionPatterns);
-            for (const auto& pattern : ExclusionPatterns) {
-                settings.AppendExcludeRegexp(pattern.GetRegExpr().c_str());
+        const TDescribePathSettings::THeader capability{{YDB_CLIENT_CAPABILITIES, YDB_CLIENT_CAPABILITY_DIRECTORY_EXPORT}};
+        bool serverExpandsDirectories = false;
+        if (!relativeDatabase) {
+            const auto probe = schemeClient.DescribePath(config.Database, TDescribePathSettings().Header(capability)).GetValueSync();
+            if (probe.GetStatus() != EStatus::CLIENT_CALL_UNIMPLEMENTED && probe.GetStatus() != EStatus::UNSUPPORTED) {
+                NStatusHelpers::ThrowOnErrorOrPrintIssues(probe);
+                const auto [begin, end] = probe.GetResponseMetadata().equal_range(YDB_SERVER_HINTS);
+                serverExpandsDirectories = std::any_of(begin, end,
+                    [](const auto& hint) { return hint.second == YDB_CLIENT_CAPABILITY_DIRECTORY_EXPORT; });
             }
         }
         if (settings.Item_.empty()) {
-            if (!ExclusionPatterns.empty()) {
-                Cerr << "No items to export after applying exclude filters" << Endl;
-            } else {
-                Cerr << "No items to export" << Endl;
+            constexpr bool isFs = std::is_same_v<TSettings, NExport::TExportToFsSettings>;
+            TString source = CommonSourcePath ? CommonSourcePath : relativeDatabase ? TString(".") : config.Database;
+            if (serverExpandsDirectories) {
+                NConsoleClient::AdjustPath(source, config);
             }
-            return EXIT_FAILURE;
+            settings.AppendItem(typename TSettings::TItem{.Src = source, .Dst = !encryption && !isFs ? CommonDestinationPrefix : TString{}});
+        }
+        if (serverExpandsDirectories) {
+            settings.Header(capability);
+            // The probe and export can reach different nodes during an upgrade.
+            // A node without the capability must filter out the entire request.
+            settings.AppendExcludeRegexp(".*");
+            for (const auto& pattern : ExclusionPatterns) {
+                settings.AppendExcludeRegexp(pattern.GetRegExpr());
+            }
+        } else {
+            ExpandItems(schemeClient, tableClient, settings, relativeDatabase ? TVector<TRegExMatch>{} : ExclusionPatterns, FilterAllSupportedSchemeObjects);
+            if (relativeDatabase) {
+                TStringBuf sourceRoot = CommonSourcePath ? TStringBuf(CommonSourcePath) : TStringBuf(".");
+                while (sourceRoot.ChopSuffix("/")) {
+                }
+                for (auto& item : settings.Item_) {
+                    TStringBuf source(item.Src);
+                    if (source.SkipPrefix(sourceRoot) && (source.empty() || source.StartsWith('/'))) {
+                        while (source.SkipPrefix("/")) {
+                        }
+                        item.Src = source.empty() ? TString(".") : TString(source);
+                    }
+                    if (!TStringBuf(item.Src).StartsWith('/')) {
+                        const TString normalizedSource = NormalizePath("/" + TString(item.Src));
+                        item.Src = normalizedSource.empty() ? TString(".") : normalizedSource.substr(1);
+                    }
+                }
+                ExcludeItems(settings, ExclusionPatterns);
+                for (const auto& pattern : ExclusionPatterns) {
+                    settings.AppendExcludeRegexp(pattern.GetRegExpr().c_str());
+                }
+            }
+
+            if (settings.Item_.empty()) {
+                Cerr << (ExclusionPatterns.empty() ? "No items to export" : "No items to export after applying exclude filters") << Endl;
+                return EXIT_FAILURE;
+            }
         }
     }
 

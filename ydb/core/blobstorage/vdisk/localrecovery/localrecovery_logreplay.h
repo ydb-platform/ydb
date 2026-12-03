@@ -38,6 +38,7 @@ namespace NKikimr {
         TIntrusivePtr<NSyncLog::TSyncLogRecovery> SyncLogRecovery;
         std::shared_ptr<NHuge::THullHugeKeeperPersState> RepairedHuge;
         TIntrusivePtr<TSyncerData> SyncerData;
+        ui64 SyncerEntryPointLsn = 0;
         std::unique_ptr<TChunkKeeperData> ChunkKeeperData;
 
         // owned chunks as reported by PDisk

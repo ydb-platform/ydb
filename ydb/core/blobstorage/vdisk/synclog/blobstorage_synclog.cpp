@@ -176,8 +176,10 @@ namespace NKikimr {
                     return;
                 }
 
-                if (!speculative) {
-                    AcknowledgePeerRead(ctx, sourceVDisk, readFrom.SyncedLsn);
+                const TSyncState confirmed = SyncStateFromSyncState(record.GetSyncState());
+                if (!speculative || (record.GetConfirmSyncState() && confirmed.Guid == readFrom.Guid &&
+                        confirmed.SyncedLsn <= readFrom.SyncedLsn)) {
+                    AcknowledgePeerRead(ctx, sourceVDisk, confirmed.SyncedLsn);
                 }
 
                 // process the request further asyncronously

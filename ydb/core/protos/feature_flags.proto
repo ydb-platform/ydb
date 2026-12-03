@@ -511,7 +511,7 @@ message TFeatureFlags {
     // Preparation only: unused until the lock-free page cache is integrated.
     optional bool EnableLockFreePageCache = 409 [default = false, (RequireRestart) = true];
     optional bool EnableVectorIndexTtl = 410 [default = true];
-    // ChooseProxy and ListEndpoints route PQConfig.BadBalancers clients to even node IDs,
+    // ChooseProxy and ListEndpoints route PQConfig.GoodBalancers clients to even node IDs,
     // and all other clients to odd node IDs.
     optional bool EnableBalancerNodeSplit = 411 [default = false];
 }

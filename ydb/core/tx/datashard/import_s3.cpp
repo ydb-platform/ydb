@@ -556,16 +556,19 @@ class TS3Downloader: public TActorBootstrapped<TS3Downloader<TSettings>> {
             {"logPrefix", LogPrefix()},
             {"ev", ev->Get()->ToString()});
         if (!info.DataETag) {
-            if (TableShardDigest) {
-                DownloadState.SetTableShardDigest(TableShardDigest->GetState().Serialize());
-            }
-            this->Send(DataShard, new TEvDataShard::TEvStoreS3DownloadInfo(TxId, {
-                ETag, ProcessedBytes, WrittenBytes, WrittenRows, ProcessedChecksumState, DownloadState
-            }));
-            return;
+            return StoreDownloadInfo();
         }
 
         ProcessDownloadInfo(info, TStringBuf("DownloadInfo"), true);
+    }
+
+    void StoreDownloadInfo() {
+        if (TableShardDigest) {
+            DownloadState.SetTableShardDigest(TableShardDigest->GetState().Serialize());
+        }
+        this->Send(DataShard, new TEvDataShard::TEvStoreS3DownloadInfo(TxId, {
+            ETag, ProcessedBytes, WrittenBytes, WrittenRows, ProcessedChecksumState, DownloadState
+        }));
     }
 
     void ProcessDownloadInfo(const TS3Download& info, const TStringBuf marker, bool loadState = false) {
@@ -626,6 +629,10 @@ class TS3Downloader: public TActorBootstrapped<TS3Downloader<TSettings>> {
         }
 
         if (!ContentLength || ProcessedBytes >= ContentLength) {
+            if (TableShardDigest && !WrittenRows && DownloadState.GetTableShardDigest().empty()) {
+                // A legacy checkpoint for an empty shard has no digest
+                return StoreDownloadInfo();
+            }
             if (!CheckChecksum()) {
                 return;
             }

@@ -33,7 +33,7 @@ public:
     TLoggedGrpcServiceConnection(const NYdbGrpc::TGRpcClientConfig& config, std::unique_ptr<NYdbGrpc::TServiceConnection<TGRpcService>> connection)
         : Connection(std::move(connection)), host(config.Locator)
     {
-        BLOG_GRPC_D(Prefix() << "Connect to "
+        LOG_DEBUG_S(*NActors::TlsActivationContext, EService::GRPC, GetLogPrefix() << Prefix() << "Connect to "
                     << ((config.EnableSsl || !config.SslCredentials.pem_root_certs.empty()) ? "grpcs://" : "grpc://")
                     << config.Locator);
     }
@@ -46,15 +46,15 @@ public:
                    NYdbGrpc::IQueueClientContextProvider* provider = nullptr)
     {
         const TString& requestName = request.GetDescriptor()->name();
-        BLOG_GRPC_D(Prefix() << "Request " << requestName << " " << Trim(SecureShortDebugString(request)));
+        LOG_DEBUG_S(*NActors::TlsActivationContext, EService::GRPC, GetLogPrefix() << Prefix() << "Request " << requestName << " " << Trim(SecureShortDebugString(request)));
         NActors::TActorSystem* actorSystem = NActors::TlsActivationContext->ActorSystem();
         THPTimer timer;
         NYdbGrpc::TResponseCallback<TResponse> cb =
                 [actorSystem, requestName, host = host, timer = std::move(timer), prefix = Prefix(), callback = std::move(callback)](NYdbGrpc::TGrpcStatus&& status, TResponse&& response) -> void {
             if (status.Ok()) {
-                BLOG_GRPC_DC(*actorSystem, prefix << "Response " << response.GetDescriptor()->name() << " " << Trim(SecureShortDebugString(response)));
+                LOG_DEBUG_S(*actorSystem, EService::GRPC, GetLogPrefix() << prefix << "Response " << response.GetDescriptor()->name() << " " << Trim(SecureShortDebugString(response)));
             } else {
-                BLOG_GRPC_DC(*actorSystem, prefix << "Status " << status.GRpcStatusCode << " " << status.Msg);
+                LOG_DEBUG_S(*actorSystem, EService::GRPC, GetLogPrefix() << prefix << "Status " << status.GRpcStatusCode << " " << status.Msg);
             }
             TMVPAppData* appData = actorSystem->template AppData<TMVPAppData>();
             appData->MetricRegistry->HistogramRate({
@@ -78,15 +78,15 @@ public:
                            NYdbGrpc::IQueueClientContextProvider* provider = nullptr)
     {
         const TString& requestName = request.GetDescriptor()->name();
-        BLOG_GRPC_D(Prefix() << "Request " << requestName << " " << Trim(SecureShortDebugString(request)));
+        LOG_DEBUG_S(*NActors::TlsActivationContext, EService::GRPC, GetLogPrefix() << Prefix() << "Request " << requestName << " " << Trim(SecureShortDebugString(request)));
         NActors::TActorSystem* actorSystem = NActors::TlsActivationContext->ActorSystem();
         THPTimer timer;
         NYdbGrpc::TAdvancedResponseCallback<TResponse> cb =
             [actorSystem, requestName, host = host, timer = std::move(timer), prefix = Prefix(), callback = std::move(callback)](const grpc::ClientContext& context, NYdbGrpc::TGrpcStatus&& status, TResponse&& response) -> void {
             if (status.Ok()) {
-                BLOG_GRPC_DC(*actorSystem, prefix << "Response " << response.GetDescriptor()->name() << " " << Trim(SecureShortDebugString(response)));
+                LOG_DEBUG_S(*actorSystem, EService::GRPC, GetLogPrefix() << prefix << "Response " << response.GetDescriptor()->name() << " " << Trim(SecureShortDebugString(response)));
             } else {
-                BLOG_GRPC_DC(*actorSystem, prefix << "Status " << status.GRpcStatusCode << " " << status.Msg);
+                LOG_DEBUG_S(*actorSystem, EService::GRPC, GetLogPrefix() << prefix << "Status " << status.GRpcStatusCode << " " << status.Msg);
             }
             TMVPAppData* appData = actorSystem->template AppData<TMVPAppData>();
             appData->MetricRegistry->HistogramRate({

@@ -121,18 +121,18 @@ private:
     )
 
     void HandleSetConfigSubscriptionResponse() const {
-        LOG_D("State actor subscribed for config changes");
+        LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] " << LogPrefix() << "State actor subscribed for config changes");
     }
 
     void Handle(TEvents::TEvUndelivered::TPtr& ev) {
         switch (ev->Get()->SourceType) {
             case NConsole::TEvConfigsDispatcher::EvSetConfigSubscriptionRequest:
-                LOG_C(
+                LOG_CRIT_S(*TlsActivationContext, NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] " << LogPrefix() << 
                     "Failed to deliver config subscription request to configs dispatcher; "
                     "workload manager state actor will run with stale flags");
                 break;
             default:
-                LOG_W("Undelivered event, SourceType: " << ev->Get()->SourceType);
+                LOG_WARN_S(*TlsActivationContext, NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] " << LogPrefix() << "Undelivered event, SourceType: " << ev->Get()->SourceType);
                 break;
         }
     }

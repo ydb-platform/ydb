@@ -3,6 +3,9 @@
 
 #include "blob_depot_event_managers.h"
 
+#include <algorithm>
+#include <tuple>
+
 // #define LOG_PUT
 // #define LOG_GET
 // #define LOG_MULTIGET
@@ -540,12 +543,9 @@ void VerifyTEvCollectGarbageResult(TAutoPtr<TEventHandle<TEvBlobStorage::TEvColl
         }
     } else {
         if (status == NKikimrProto::OK) {
-            if (hard) {
-                hardCollectGen = std::max(hardCollectGen, collectGeneration);
-                hardCollectStep = std::max(hardCollectStep, collectStep);
-            } else {
-                softCollectGen = std::max(softCollectGen, collectGeneration);
-                softCollectStep = std::max(softCollectStep, collectStep);
+            if (collect) {
+                auto barrier = hard ? std::tie(hardCollectGen, hardCollectStep) : std::tie(softCollectGen, softCollectStep);
+                barrier = std::max(barrier, std::tie(collectGeneration, collectStep));
             }
 
             for (auto& blob : blobs) {

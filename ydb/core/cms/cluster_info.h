@@ -329,6 +329,8 @@ public:
         }
     }
 
+    bool HasCompleteVDiskState() const;
+
     void MigrateOldInfo(const TLockableItem &old) override;
 
     ui32 NodeId = 0;
@@ -340,6 +342,8 @@ public:
     TSet<ui64> Tablets;
     TSet<TPDiskID> PDisks;
     TSet<TVDiskID> VDisks;
+    TSet<TVDiskID> DonorVDisks;
+    std::optional<TSet<TVDiskID>> WhiteboardVDisks;
     bool HasTenantInfo = false;
     TString Tenant;
     TString PreviousTenant;
@@ -873,6 +877,14 @@ public:
         return BSGroups;
     }
 
+    void SetSupportsStaticGroupDonorReporting(bool value) {
+        SupportsStaticGroupDonorReporting = value;
+    }
+
+    bool GetSupportsStaticGroupDonorReporting() const {
+        return SupportsStaticGroupDonorReporting;
+    }
+
     TInstant GetTimestamp() const {
         return Timestamp;
     }
@@ -887,6 +899,7 @@ public:
     void UpdatePDiskState(const TPDiskID &id, const NKikimrWhiteboard::TPDiskStateInfo &info);
     void AddVDisk(const NKikimrBlobStorage::TBaseConfig::TVSlot &info);
     void UpdateVDiskState(const TVDiskID &id, const NKikimrWhiteboard::TVDiskStateInfo &info);
+    void AddNodeVDiskState(ui32 nodeId, const NKikimrWhiteboard::TEvVDiskStateResponse &info);
     void AddBSGroup(const NKikimrBlobStorage::TBaseConfig::TGroup &info);
     void AddNodeTenants(ui32 nodeId, const NKikimrTenantPool::TTenantPoolStatus &info);
 
@@ -1025,6 +1038,7 @@ private:
     TPDisks PDisks;
     TVDisks VDisks;
     TBSGroups BSGroups;
+    bool SupportsStaticGroupDonorReporting = false;
     TInstant Timestamp;
     ui64 RollbackPoint = 0;
     bool HasTenantsInfo = false;

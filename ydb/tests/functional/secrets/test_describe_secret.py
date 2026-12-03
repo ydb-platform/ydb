@@ -24,6 +24,11 @@ CLUSTER_CONFIG = dict(
 )
 
 
+@pytest.fixture(scope="module")
+def ydb_cluster_configuration(request):
+    return getattr(request, "param", CLUSTER_CONFIG)
+
+
 @pytest.fixture
 def stub(ydb_endpoint):
     with grpc.insecure_channel(ydb_endpoint) as channel:
@@ -182,6 +187,7 @@ def test_database_permissions_require_a_database_root_and_a_secret(stub, driver,
             disabled_feature_flags=["enable_read_secret_rpc_handler"],
         )
     ],
+    indirect=True,
     scope="module",
     ids=["flag-off"],
 )

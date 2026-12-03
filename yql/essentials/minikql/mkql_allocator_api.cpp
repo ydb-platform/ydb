@@ -26,7 +26,7 @@ void Release(void*) noexcept {
 }
 
 void OnException(void* context) noexcept {
-    auto* state = context ? &static_cast<TScopedAlloc*>(context)->Ref() : TlsAllocState;
+    auto* state = context ? &static_cast<TScopedAlloc*>(context)->Ref() : static_cast<TAllocState*>(TlsAllocState);
     Y_ABORT_UNLESS(state, "Allocator provider must be attached");
     state->InvalidateMemInfo();
     state->DisableStrictAllocationCheck();

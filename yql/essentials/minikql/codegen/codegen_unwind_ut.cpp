@@ -48,6 +48,8 @@ struct TFrames {
 void CheckDynamicUdfUnwind(size_t jitDepth) {
     const auto path = BinaryPath("yql/essentials/minikql/codegen/ut/udf/libunwind_test_udf.so");
     TDynamicLibrary library(path.c_str());
+    // Match production UDF loading: keep the library and its exception runtime alive.
+    library.SetUnloadable(false);
     using TGetCallback = TUnwindFrameCallback (*)() noexcept;
     const auto getCallback = reinterpret_cast<TGetCallback>(library.Sym("GetUnwindFrameCallback"));
     void* target = library.Sym("ThrowFromUdf");

@@ -232,6 +232,17 @@ Y_UNIT_TEST_SUITE(TilingSSettings) {
         // The overload height must be above the trigger.
         settings.OverloadHeight = settings.TriggerHeight;
         UNIT_ASSERT(!settings.Validate().IsSuccess());
+        // By default there is a delay trigger and no delay overload; an overload needs a trigger below it.
+        TSnapshotTilingSettings delay;
+        UNIT_ASSERT(delay.DelayTrigger && !delay.DelayOverload);
+        delay.DelayOverload = *delay.DelayTrigger;
+        UNIT_ASSERT(!delay.Validate().IsSuccess());
+        delay.DelayOverload = *delay.DelayTrigger + TDuration::Seconds(1);
+        UNIT_ASSERT(delay.Validate().IsSuccess());
+        delay.DelayTrigger.reset();
+        UNIT_ASSERT(!delay.Validate().IsSuccess());
+        delay.DelayOverload.reset();
+        UNIT_ASSERT(delay.Validate().IsSuccess());
         // A product that does not fit 64 bits is rejected, not wrapped.
         TSnapshotTilingSettings huge;
         huge.PortionExpectedSize = 1ULL << 60;
@@ -261,6 +272,20 @@ Y_UNIT_TEST_SUITE(TilingSSettings) {
         TSnapshotTilingSettings restored;
         UNIT_ASSERT(restored.DeserializeFromJson(back).IsSuccess());
         UNIT_ASSERT(restored.SerializeToJson() == back);
+        // The two delays take null for not set, written back as null; an absent key is the default.
+        UNIT_ASSERT(back["delay_trigger_seconds"].IsUInteger() && back["delay_overload_seconds"].IsNull());
+        NJson::TJsonValue delays(NJson::JSON_MAP);
+        delays["delay_trigger_seconds"] = NJson::TJsonValue(NJson::JSON_NULL);
+        TSnapshotTilingSettings withoutTrigger;
+        UNIT_ASSERT(withoutTrigger.DeserializeFromJson(delays).IsSuccess());
+        UNIT_ASSERT(!withoutTrigger.DelayTrigger && !withoutTrigger.DelayOverload);
+        UNIT_ASSERT(withoutTrigger.SerializeToJson()["delay_trigger_seconds"].IsNull());
+        delays["delay_trigger_seconds"] = 60;
+        delays["delay_overload_seconds"] = 120;
+        TSnapshotTilingSettings withBoth;
+        UNIT_ASSERT(withBoth.DeserializeFromJson(delays).IsSuccess());
+        UNIT_ASSERT_VALUES_EQUAL(*withBoth.DelayTrigger, TDuration::Minutes(1));
+        UNIT_ASSERT_VALUES_EQUAL(*withBoth.DelayOverload, TDuration::Minutes(2));
         // A value that fails the validation and an unknown key are errors.
         json["ideal_sweep_budgets"] = 0;
         UNIT_ASSERT(!settings.DeserializeFromJson(json).IsSuccess());
@@ -841,6 +866,46 @@ Y_UNIT_TEST_SUITE(TilingSDelay) {
         UNIT_ASSERT(!f.Core.IsOverloaded());
         UNIT_ASSERT(!f.Core.GetTaskPriority());
         UNIT_ASSERT_VALUES_EQUAL(f.Core.GetSchedulingPriority()->GetLevel(), 10);
+    }
+
+    Y_UNIT_TEST(DelayTriggerAndOverloadAreOptional) {
+        // Without an overload the lag is a source at level 1 with the lag as its weight, however long, and no overload.
+        auto settings = DelaySettings();
+        settings.DelayOverload.reset();
+        {
+            TFixture f(settings);
+            f.Load({ Portion(1, 0, 9, 10) });
+            f.Add(Portion(2, 5, 14, 950));
+            for (const ui64 now : { 1'050ull, 100'950ull }) {
+                f.Core.UpdateClock({ .Now = now, .SettledBefore = now - 10 });
+                const auto priority = f.Core.GetTaskPriority();
+                UNIT_ASSERT(priority);
+                UNIT_ASSERT_VALUES_EQUAL(priority->GetLevel(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(priority->GetInternalLevelWeight(), static_cast<i64>(now - 950));
+                UNIT_ASSERT(!f.Core.IsOverloaded());
+                UNIT_ASSERT_VALUES_EQUAL(f.Counters.GetTilingCounters().Portions->GetMaxOverloadLevel(), 1);
+            }
+            const auto task = f.Take();
+            UNIT_ASSERT(task);
+            UNIT_ASSERT(task->Reason == ETaskReason::AdvanceMerge);
+            UNIT_ASSERT_VALUES_EQUAL(task->Priority.GetLevel(), 1);
+        }
+        // Without a trigger the lag is no source at all; a forced compaction still runs the advance.
+        settings.DelayTrigger.reset();
+        {
+            TFixture f(settings);
+            f.Load({ Portion(1, 0, 9, 10) });
+            f.Add(Portion(2, 5, 14, 950));
+            f.Core.UpdateClock({ .Now = 100'950, .SettledBefore = 100'940 });
+            UNIT_ASSERT(!f.Core.GetTaskPriority());
+            UNIT_ASSERT(!f.Take());
+            UNIT_ASSERT(!f.Core.IsOverloaded());
+            f.Core.StartForcedCompaction(1, 100'950);
+            const auto task = f.Take();
+            UNIT_ASSERT(task);
+            UNIT_ASSERT(task->Reason == ETaskReason::AdvanceMerge);
+            UNIT_ASSERT_EQUAL(f.Ids(*task), (std::vector<ui64>{ 1, 2 }));
+        }
     }
 
     Y_UNIT_TEST(StalledAdvanceStopsCountingUntilPortionsChange) {

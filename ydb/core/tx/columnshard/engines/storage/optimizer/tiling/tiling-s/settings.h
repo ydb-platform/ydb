@@ -6,6 +6,7 @@
 #include <util/datetime/base.h>
 #include <util/system/types.h>
 
+#include <optional>
 #include <vector>
 
 namespace NKikimr::NOlap::NStorageOptimizer::NSnapshotTiling {
@@ -41,10 +42,12 @@ struct TSnapshotTilingSettings {
     ui32 MinTaskPortionsFactor = 16;
     /// Settle time: the advance ignores younger portions.
     TDuration SettleTime = TDuration::Seconds(10);
-    /// Lag of the compacted snapshot S behind the clock from which the advance is a source, level 1, and the lag at
-    /// which it is critical and the planner reports overload. A forced compaction runs the advance below the trigger.
-    TDuration DelayTrigger = TDuration::Minutes(15);
-    TDuration DelayOverload = TDuration::Hours(1);
+    /// Lag of the compacted snapshot S behind the clock from which the advance is a source, level 1 with the lag as its
+    /// weight. Not set: only a forced compaction runs the advance, which it does below the trigger too.
+    std::optional<TDuration> DelayTrigger = TDuration::Minutes(15);
+    /// Lag at which the advance is critical and the planner reports overload, the priority rising linearly from the
+    /// trigger. Not set, the default: the lag is never an overload. Needs a trigger below it.
+    std::optional<TDuration> DelayOverload;
     /// An advance whose every target is blocked is asked again after this long, in case a lock was released without a
     /// portion change.
     TDuration StallRetry = TDuration::Minutes(1);
@@ -61,7 +64,7 @@ struct TSnapshotTilingSettings {
 
     /// The keys are the field names in snake case; durations end in _seconds: settle_time_seconds, delay_trigger_seconds,
     /// delay_overload_seconds, stall_retry_seconds; task_bytes and task_portions set the budget of all three task kinds
-    /// at once.
+    /// at once. The two delays take null for not set; a key that is absent means the default.
     NJson::TJsonValue SerializeToJson() const;
 
     /// Strict: an unknown key is an error, except the two keys of the planner container itself, node_portions_count_limit

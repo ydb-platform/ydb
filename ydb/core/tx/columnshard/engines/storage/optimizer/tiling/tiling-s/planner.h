@@ -347,7 +347,7 @@ public:
                     continue;
                 }
                 // Below the delay trigger only the forced compaction asks for the advance, up to its marker.
-                const bool forcedOnly = GetDelaySeconds() < Settings.DelayTrigger.Seconds();
+                const bool forcedOnly = !IsDelayTriggered();
                 if (auto advance = BuildAdvanceTask(cached, forcedOnly)) {
                     task = std::move(advance->first);
                     task->Priority = source.Priority;
@@ -506,7 +506,7 @@ public:
     }
 
     /// Inputs of running tasks do not count: a level or the accumulator at its overload edge, or S lagging the clock by
-    /// the delay overload.
+    /// the delay overload when one is set.
     bool IsOverloaded() const {
         if (Accumulator.size() >= Settings.AccumulatorOverloadPortions) {
             return true;
@@ -948,19 +948,24 @@ private:
         return ForcedMarker && !(*ForcedMarker < p->RecordSnapshotMin());
     }
 
-    /// The advance as a source, while it is not stalled and has a settled target: level 1 at the delay trigger, rising
-    /// linearly to critical at the delay overload. Under a forced compaction it is a source below the trigger too, at
-    /// level 1, while its target is at or below the marker.
+    /// Whether S lags the clock by the delay trigger; never without one.
+    bool IsDelayTriggered() const {
+        return Settings.DelayTrigger && GetDelaySeconds() >= Settings.DelayTrigger->Seconds();
+    }
+
+    /// The advance as a source, while it is not stalled and has a settled target: level 1 from the delay trigger, with
+    /// the lag as its weight, or rising linearly to critical at the delay overload when one is set. Under a forced
+    /// compaction it is a source without the trigger too, at level 1, while its target is at or below the marker.
     std::optional<TOptimizationPriority> AdvancePriority() const {
         if (AdvanceStalled || !HasAdvanceTarget()) {
             return std::nullopt;
         }
-        const ui64 trigger = Settings.DelayTrigger.Seconds();
         const ui64 delay = GetDelaySeconds();
-        if (delay >= trigger) {
-            return NormalizePriority(trigger, Settings.DelayOverload.Seconds(), delay);
+        const bool triggered = IsDelayTriggered();
+        if (triggered && Settings.DelayOverload) {
+            return NormalizePriority(Settings.DelayTrigger->Seconds(), Settings.DelayOverload->Seconds(), delay);
         }
-        if (IsForcedTarget(*OutsideUnlocked.begin())) {
+        if (triggered || IsForcedTarget(*OutsideUnlocked.begin())) {
             return TOptimizationPriority::LevelOptimization(static_cast<i64>(delay));
         }
         return std::nullopt;

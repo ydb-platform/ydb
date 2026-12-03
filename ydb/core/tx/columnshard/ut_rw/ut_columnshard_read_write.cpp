@@ -3149,7 +3149,7 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
     }
 
     Y_UNIT_TEST(TilingSCompactsMovesAndSurvivesRestart) {
-        // A standalone column table on the tiling-s planner with the delay trigger far away, so that only a forced
+        // A standalone column table on the tiling-s planner without a delay trigger, so that only a forced
         // compaction (ALTER TABLE ... COMPACT) takes data to the line: it compacts up to the request and stops there.
         TTestBasicRuntime runtime;
         TTester::Setup(runtime);
@@ -3173,7 +3173,7 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
         // compaction catches up, which with compaction disabled would stall the writes below.
         auto specials = TTestSchema::TTableSpecials().WithCompactionPlanner("tiling-s",
             R"({"trigger_height": 2, "overload_height": 100, "settle_time_seconds": 1, "accumulator_portion_size_limit": 1024,)"
-            R"( "delay_trigger_seconds": 100000, "delay_overload_seconds": 200000})");
+            R"( "delay_trigger_seconds": null})");
         TString txBody = TTestSchema::CreateStandaloneTableTxBody(tableId, schema, pk, specials);
         Y_UNUSED(SetupSchema(runtime, sender, txBody, /*txId=*/10));
 
@@ -3227,7 +3227,7 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
         UNIT_ASSERT_VALUES_EQUAL(rows(), rowsBefore);
         UNIT_ASSERT_VALUES_EQUAL(compactAndWait(2), NKikimrTxDataShard::TEvCompactTableResult::NOT_NEEDED);
 
-        // A fresh portion with a key range of its own waits on level 2: the delay trigger is far away, and the request
+        // A fresh portion with a key range of its own waits on level 2: there is no delay trigger, and the request
         // that was answered does not work for it.
         writeAndCommit(MakeTestBlob({ 100 * 1000, 110 * 1000 }, schema));
         const auto startedBeforeMove = tasksStarted();

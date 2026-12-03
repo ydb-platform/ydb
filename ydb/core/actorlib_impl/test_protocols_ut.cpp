@@ -327,8 +327,7 @@ Y_UNIT_TEST_SUITE(TestProtocols) {
                 TVector<char> buf,
                 size_t httpMessageSize) noexcept override
         {
-            Y_UNUSED(httpMessageSize);
-            Data.assign(buf.begin(), buf.end());
+            Data.assign(buf.data(), httpMessageSize);
             ctx.Send(Edge, new TEvents::TEvWakeup);
         }
 
@@ -367,6 +366,10 @@ Y_UNIT_TEST_SUITE(TestProtocols) {
 
         TAutoPtr<IEventHandle> handle;
         runtime.GrabEdgeEvent<TEvents::TEvWakeup>(handle);
+
+        UNIT_ASSERT_VALUES_EQUAL(tester->Error, "");
+        UNIT_ASSERT_C(tester->Data.StartsWith("HTTP/1.1 200 "), tester->Data);
+        UNIT_ASSERT_C(tester->Data.EndsWith("\r\n\r\n"), tester->Data);
     }
 
 

@@ -133,6 +133,8 @@ private:
 
     async<TAsyncBackoff::TAdmission> WaitForAdmission(TMonotonic deadline) {
         try {
+            // After admission, token refresh and the RPC can each take RequestTimeout.
+            // The final second allows the RPC timeout reply to reach this actor.
             co_return co_await RetryBackoff.Wait(Settings.RequestTimeout * 2 + TDuration::Seconds(1), deadline);
         } catch (const TAsyncBackoff::TWaitTimeout&) {
             throw TIamCallError(Ydb::StatusIds::TIMEOUT, EIamFailureKind::Transient) << "IAM service retry deadline exceeded before dispatch";
@@ -148,13 +150,16 @@ private:
         co_await GetIamCallToken(Credentials, deadline);
         auto admission = co_await WaitForAdmission(deadline);
         auto stage = EIamCallStage::BeforeDispatch;
-        TDeferredOnceFunction abandon([&]() noexcept {
+        Y_DEFER {
+            if (!admission.IsPending()) {
+                return;
+            }
             if (stage == EIamCallStage::BeforeDispatch) {
                 admission.ReleaseUnused();
             } else {
                 admission.OnError();
             }
-        });
+        };
         // Re-read after cooldown to observe token rotation. Local credential
         // failures do not assert an IAM service outage.
         const TString token = co_await GetIamCallToken(Credentials, admission.GetDeadline());
@@ -183,7 +188,6 @@ private:
         auto* reply = handle.Get<TResponse>();
         const auto& status = reply->Status;
         const auto health = IamServiceHealth(status);
-        std::move(abandon).Drop();
         if (health == EIamServiceHealth::Healthy) {
             admission.OnSuccess();
         } else {

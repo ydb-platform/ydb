@@ -1110,8 +1110,15 @@ int TDescribeLogic::PrintReplicationResponsePretty(const NYdb::NReplication::TDe
 
         if (!schemaSync->Objects.empty()) {
             using EObjectState = NReplication::TReplicationDescription::TSchemaSyncObject::EState;
-            TPrettyTable table({ "Source", "Destination", "State", "Issues" }, TPrettyTableConfig().WithoutRowDelimiters());
+            using EObjectKind = NReplication::TReplicationDescription::TSchemaSyncObject::EKind;
+            TPrettyTable table({ "Source", "Destination", "Kind", "State", "Issues" }, TPrettyTableConfig().WithoutRowDelimiters());
             for (const auto& object : schemaSync->Objects) {
+                TStringBuf kind = "Unspecified";
+                switch (object.Kind) {
+                case EObjectKind::Unspecified: break;
+                case EObjectKind::Table: kind = "Table"; break;
+                case EObjectKind::Topic: kind = "Topic"; break;
+                }
                 TStringBuf state = "Unspecified";
                 switch (object.State) {
                 case EObjectState::Unspecified: break;
@@ -1123,8 +1130,9 @@ int TDescribeLogic::PrintReplicationResponsePretty(const NYdb::NReplication::TDe
                 table.AddRow()
                     .Column(0, SkipDatabasePrefix(TStringBuf(object.SrcPath), TStringBuf(srcDatabase)))
                     .Column(1, SkipDatabasePrefix(TStringBuf(object.DstPath), TStringBuf(dstDatabase)))
-                    .Column(2, state)
-                    .Column(3, TString(object.Issues.ToOneLineString()));
+                    .Column(2, kind)
+                    .Column(3, state)
+                    .Column(4, TString(object.Issues.ToOneLineString()));
             }
             Out << Endl << "Objects not active:" << Endl << table;
         }

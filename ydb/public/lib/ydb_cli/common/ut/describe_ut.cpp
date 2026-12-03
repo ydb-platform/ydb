@@ -45,6 +45,11 @@ Y_UNIT_TEST_SUITE(DescribeReplication) {
         object.set_destination_path("/dst_db/app/a");
         object.set_state(TObject::STATE_BLOCKED);
         object.add_issues()->set_message("occupied");
+        object.set_kind(TObject::KIND_TOPIC);
+        auto& table = *sync.add_objects();
+        table.set_source_path("/src_db/app/c");
+        table.set_state(TObject::STATE_PENDING);
+        table.set_kind(TObject::KIND_TABLE);
         sync.add_not_replicated("/src_db/app/b/by_vector");
 
         const auto out = PrintPretty(std::move(proto));
@@ -59,6 +64,10 @@ Y_UNIT_TEST_SUITE(DescribeReplication) {
         UNIT_ASSERT_C(!out.Contains("/src_db/app/a"), out);
         UNIT_ASSERT_C(out.Contains("Blocked"), out);
         UNIT_ASSERT_C(out.Contains("occupied"), out);
+        UNIT_ASSERT_C(out.Contains("Kind"), out);
+        UNIT_ASSERT_C(out.Contains("Topic"), out);
+        UNIT_ASSERT_C(out.Contains("Table"), out);
+        UNIT_ASSERT_C(out.Contains("Pending"), out);
         UNIT_ASSERT_C(out.Contains("Not replicated:\n  app/b/by_vector"), out);
     }
 }

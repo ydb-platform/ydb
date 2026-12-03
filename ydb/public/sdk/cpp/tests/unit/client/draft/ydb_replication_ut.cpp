@@ -81,6 +81,14 @@ Y_UNIT_TEST_SUITE(ReplicationDescription) {
         UNIT_ASSERT(!desc.GetSchemaSync());
     }
 
+    Y_UNIT_TEST(SchemaSyncTableKind) {
+        using TObject = Ydb::Replication::DescribeReplicationResult::SchemaSync::Object;
+        Ydb::Replication::DescribeReplicationResult proto;
+        proto.mutable_schema_sync()->add_objects()->set_kind(TObject::KIND_TABLE);
+        const TDescription desc(proto);
+        UNIT_ASSERT(desc.GetSchemaSync()->Objects[0].Kind == TDescription::TSchemaSyncObject::EKind::Table);
+    }
+
     Y_UNIT_TEST(SchemaSync) {
         using TObject = Ydb::Replication::DescribeReplicationResult::SchemaSync::Object;
         Ydb::Replication::DescribeReplicationResult proto;
@@ -94,6 +102,7 @@ Y_UNIT_TEST_SUITE(ReplicationDescription) {
         object.set_destination_path("/dst/a");
         object.set_state(TObject::STATE_BLOCKED);
         object.add_issues()->set_message("occupied");
+        object.set_kind(TObject::KIND_TOPIC);
         sync.add_objects()->set_state(TObject::STATE_DROPPING);
         sync.add_not_replicated("/src/a/by_vector");
 
@@ -111,7 +120,9 @@ Y_UNIT_TEST_SUITE(ReplicationDescription) {
         UNIT_ASSERT_VALUES_EQUAL(schemaSync->Objects[0].DstPath, "/dst/a");
         UNIT_ASSERT(schemaSync->Objects[0].State == TDescription::TSchemaSyncObject::EState::Blocked);
         UNIT_ASSERT_VALUES_EQUAL(schemaSync->Objects[0].Issues.Size(), 1);
+        UNIT_ASSERT(schemaSync->Objects[0].Kind == TDescription::TSchemaSyncObject::EKind::Topic);
         UNIT_ASSERT(schemaSync->Objects[1].State == TDescription::TSchemaSyncObject::EState::Dropping);
+        UNIT_ASSERT(schemaSync->Objects[1].Kind == TDescription::TSchemaSyncObject::EKind::Unspecified);
         UNIT_ASSERT_VALUES_EQUAL(schemaSync->NotReplicated.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(schemaSync->NotReplicated[0], "/src/a/by_vector");
     }

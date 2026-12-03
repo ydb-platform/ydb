@@ -279,6 +279,16 @@ THashSet<ui64> TTxController::GetTxs() const {
     return result;
 }
 
+THashSet<ui64> TTxController::GetTxsByPathId(const TSchemeShardLocalPathId pathId) const {
+    THashSet<ui64> result;
+    for (const auto& [txId, txOperator] : Operators) {
+        if (txOperator->IsForTable(Owner, pathId)) {
+            result.emplace(txId);
+        }
+    }
+    return result;
+}
+
 std::optional<TTxController::TPlanQueueItem> TTxController::GetPlannedTx() const {
     if (PlanQueue.empty()) {
         return std::nullopt;

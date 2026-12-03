@@ -8,6 +8,19 @@
 
 namespace NKikimr::NColumnShard {
 
+bool TSharingTransactionOperator::IsForTable(const TColumnShard& owner, const TSchemeShardLocalPathId pathId) const {
+    const auto internalPathId = owner.GetTablesManager().ResolveInternalPathId(pathId, false);
+    if (!SharingTask || !internalPathId) {
+        return false;
+    }
+    for (const auto& [sourcePathId, destinationPathId] : SharingTask->GetPathIds()) {
+        if (destinationPathId == *internalPathId) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool TSharingTransactionOperator::DoParse(TColumnShard& owner, const TString& data) {
     NKikimrColumnShardDataSharingProto::TDestinationSession txBody;
     SharingSessionsManager = owner.GetSharingSessionsManager();

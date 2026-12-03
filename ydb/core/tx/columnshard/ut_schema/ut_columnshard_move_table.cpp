@@ -98,6 +98,16 @@ Y_UNIT_TEST_SUITE(MoveTable) {
         auto planStep = PrepareTablet(runtime, srcPathId, testTable.Schema);
 
         ui64 txId = 10;
+        const ui64 otherPathId = 3;
+        const auto createTableTxBody = [&](const ui64 pathId, const ui64 round) {
+            NKikimrTxColumnShard::TSchemaTxBody body;
+            UNIT_ASSERT(body.ParseFromString(TTestSchema::CreateTableTxBody(pathId, testTable.Standalone, testTable.Schema, testTable.Pk)));
+            body.MutableSeqNo()->SetRound(round);
+            return body.SerializeAsString();
+        };
+        planStep = ProposeSchemaTx(runtime, sender, createTableTxBody(otherPathId, 2), ++txId);
+        PlanSchemaTx(runtime, sender, { planStep, txId });
+
         int writeId = 10;
         std::vector<ui64> writeIds1;
         const auto lock1 = 1;
@@ -116,6 +126,16 @@ Y_UNIT_TEST_SUITE(MoveTable) {
         const auto commitTxId1 = ++txId;
         planStep = ProposeCommit(runtime, sender, commitTxId1, writeIds1, lock1);
         const auto commitPlanStep = planStep;
+
+        // Transactions on other tables must not hold up the move, including after a reboot.
+        std::vector<ui64> otherWriteIds;
+        const ui64 otherLockId = 3;
+        UNIT_ASSERT(WriteData(runtime, sender, writeId++, otherPathId, MakeTestBlob({ 0, 100 }, testTable.Schema), testTable.Schema, true,
+            &otherWriteIds, NEvWrite::EModificationType::Upsert, otherLockId));
+        const auto otherCommitTxId = ++txId;
+        Y_UNUSED(ProposeCommit(runtime, sender, otherCommitTxId, otherWriteIds, otherLockId));
+        const auto otherSchemaTxId = ++txId;
+        Y_UNUSED(ProposeSchemaTx(runtime, sender, createTableTxBody(99, 3), otherSchemaTxId));
         const ui64 dstPathId = 2;
         const auto moveTableTxId = ++txId;
         auto event = std::make_unique<TEvColumnShard::TEvProposeTransaction>(
@@ -132,6 +152,8 @@ Y_UNIT_TEST_SUITE(MoveTable) {
             RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
         }
 
+        UNIT_ASSERT_C(!runtime.GrabEdgeEvent<TEvColumnShard::TEvProposeTransactionResult>(sender, TDuration::MilliSeconds(100)),
+            "MoveTable must wait for the source table commit");
         PlanCommit(runtime, sender, commitPlanStep, commitTxId1);
 
         runtime.SimulateSleep(TDuration::MilliSeconds(100));
@@ -139,13 +161,13 @@ Y_UNIT_TEST_SUITE(MoveTable) {
             RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
         }
 
-        auto ev = runtime.GrabEdgeEvent<TEvColumnShard::TEvProposeTransactionResult>(sender);
-        UNIT_ASSERT(ev);
+        auto ev = runtime.GrabEdgeEvent<TEvColumnShard::TEvProposeTransactionResult>(sender, TDuration::Seconds(5));
+        UNIT_ASSERT_C(ev, "MoveTable must not wait for transactions on other tables");
         const auto& res = ev->Get()->Record;
         UNIT_ASSERT_EQUAL(res.GetTxId(), moveTableTxId);
         UNIT_ASSERT_EQUAL(res.GetTxKind(), NKikimrTxColumnShard::TX_KIND_SCHEMA);
         UNIT_ASSERT_EQUAL(res.GetStatus(), NKikimrTxColumnShard::PREPARED);
-        planStep = TPlanStep{ res.GetMaxStep() };
+        planStep = TPlanStep{ Max(res.GetMinStep(), commitPlanStep.Val() + 1) };
         const auto moveTablePlanStep = planStep;
         UNIT_ASSERT(commitPlanStep.Val() < moveTablePlanStep.Val());
 
@@ -158,6 +180,17 @@ Y_UNIT_TEST_SUITE(MoveTable) {
         runtime.SimulateSleep(TDuration::MilliSeconds(100));
         if (Reboot) {
             RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
+        }
+
+        PlanCommit(runtime, sender, TPlanStep{ moveTablePlanStep.Val() + 1 }, otherCommitTxId);
+        PlanSchemaTx(runtime, sender, { TPlanStep{ moveTablePlanStep.Val() + 2 }, otherSchemaTxId });
+        {
+            TShardReader reader(
+                runtime, TTestTxConfig::TxTablet0, otherPathId, NOlap::TSnapshot{ moveTablePlanStep.Val() + 2, otherSchemaTxId });
+            reader.SetReplyColumnIds(TTestSchema::ExtractIds(testTable.Schema));
+            auto rb = reader.ReadAll();
+            UNIT_ASSERT(rb);
+            UNIT_ASSERT_VALUES_EQUAL(rb->num_rows(), 100);
         }
 
         {

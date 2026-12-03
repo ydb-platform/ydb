@@ -2,6 +2,7 @@
 
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
 #include <ydb/core/tx/columnshard/columnshard_schema.h>
+#include <ydb/core/tx/columnshard/common/path_id.h>
 #include <ydb/core/tx/columnshard/counters/columnshard.h>
 #include <ydb/core/tx/data_events/events.h>
 #include <ydb/core/tx/message_seqno.h>
@@ -439,6 +440,8 @@ public:
 
         virtual bool ProgressOnComplete(TColumnShard& owner, const TActorContext& ctx) = 0;
 
+        virtual bool IsForTable(const TColumnShard& owner, TSchemeShardLocalPathId pathId) const = 0;
+
         virtual bool ExecuteOnAbort(TColumnShard& owner, NTabletFlatExecutor::TTransactionContext& txc) = 0;
         virtual bool CompleteOnAbort(TColumnShard& owner, const TActorContext& ctx) = 0;
 
@@ -535,7 +538,8 @@ public:
     std::optional<TTxInfo> PopFirstPlannedTx();
     void ProgressOnExecute(const ui64 txId, NTabletFlatExecutor::TTransactionContext& txc);
     void ProgressOnComplete(const TPlanQueueItem& tx);
-    THashSet<ui64> GetTxs() const;   //TODO #8650 GetTxsByPathId
+    THashSet<ui64> GetTxs() const;
+    THashSet<ui64> GetTxsByPathId(TSchemeShardLocalPathId pathId) const;
 
     std::optional<TPlanQueueItem> GetPlannedTx() const;
     TPlanQueueItem GetFrontTx() const;

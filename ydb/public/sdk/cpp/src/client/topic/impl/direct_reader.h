@@ -15,6 +15,8 @@ namespace NYdb::inline Dev::NTopic {
 template <bool UseMigrationProtocol>
 class TDeferredActions;
 
+class TReaderMetrics;
+
 template <bool UseMigrationProtocol>
 class TSingleClusterReadSessionImpl;
 
@@ -110,7 +112,8 @@ public:
         IDirectReadSessionControlCallbacks::TPtr,
         NYdbGrpc::IQueueClientContextPtr,
         const IDirectReadProcessorFactoryPtr,
-        TLog
+        TLog,
+        std::shared_ptr<TReaderMetrics> readerMetrics
     );
 
     void Start();
@@ -196,6 +199,7 @@ private:
     size_t ConnectionGeneration = 0;
 
     const NYdb::NTopic::TReadSessionSettings ReadSessionSettings;
+    const std::shared_ptr<TReaderMetrics> ReaderMetrics;
     const TReadSessionId ServerSessionId;
     const IDirectReadProcessorFactoryPtr ProcessorFactory;
     const TNodeId NodeId;
@@ -227,7 +231,8 @@ public:
         IDirectReadSessionControlCallbacks::TPtr,
         NYdbGrpc::IQueueClientContextPtr,
         IDirectReadProcessorFactoryPtr,
-        TLog
+        TLog,
+        std::shared_ptr<TReaderMetrics> readerMetrics
     );
 
     ~TDirectReadSessionManager();
@@ -253,6 +258,7 @@ private:
 
 private:
     const NYdb::NTopic::TReadSessionSettings ReadSessionSettings;
+    const std::shared_ptr<TReaderMetrics> ReaderMetrics;
     const TReadSessionId ServerSessionId;
     const NYdbGrpc::IQueueClientContextPtr ClientContext;
     const IDirectReadProcessorFactoryPtr ProcessorFactory;

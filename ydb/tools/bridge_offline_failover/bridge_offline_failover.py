@@ -1599,7 +1599,7 @@ def do_choose(args):
 
 ########################################################################################################################
 
-def main(argv=None):
+def run(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0].strip(),
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest='command')
@@ -1677,5 +1677,10 @@ def main(argv=None):
         return 1
 
 
+def main():
+    # the program built by ya (PY_MAIN) ignores the return value of main, so the exit code is set here
+    sys.exit(run())
+
+
 if __name__ == '__main__':
-    sys.exit(main())
+    main()

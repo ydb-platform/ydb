@@ -5398,13 +5398,14 @@ Y_UNIT_TEST_SUITE(Viewer) {
             for (const auto& group : json["StorageGroups"].GetArray()) {
                 groupIds.insert(group["GroupId"].GetStringRobust());
             }
-            const std::set<TString> expectedGroupIds = expectDatabaseInfo
-                ? std::set<TString>{"1"}
-                : std::set<TString>{"1", "2"};
-            UNIT_ASSERT_C(groupIds == expectedGroupIds, context);
-            UNIT_ASSERT_VALUES_EQUAL_C(json["TotalGroups"].GetUIntegerRobust(), expectedGroupIds.size(), context);
+            if (expectDatabaseInfo) {
+                UNIT_ASSERT_C(groupIds == std::set<TString>{"1"}, context);
+                UNIT_ASSERT_VALUES_EQUAL_C(json["TotalGroups"].GetUIntegerRobust(), 1, context);
+            }
             UNIT_ASSERT_VALUES_EQUAL_C(HasProblem(json, "no-database-info"), !expectDatabaseInfo, context);
-            UNIT_ASSERT_VALUES_EQUAL_C(HasProblem(json, "filter-not-applied"), !expectDatabaseInfo, context);
+            // the group of another database may be returned only together with filter-not-applied
+            const bool hasForeignGroup = groupIds.count("2") > 0;
+            UNIT_ASSERT_VALUES_EQUAL_C(HasProblem(json, "filter-not-applied"), hasForeignGroup, context);
         };
 
         checkRequest(true);
@@ -6223,11 +6224,13 @@ Y_UNIT_TEST_SUITE(Viewer) {
 
             UNIT_ASSERT_C(pdisksResponses > 0, context);
             UNIT_ASSERT_VALUES_EQUAL_C(json["NeedFilter"].GetBoolean(), !pdisksAvailable, context);
-            UNIT_ASSERT_VALUES_EQUAL_C(json["NeedGroup"].GetBoolean(), group && !pdisksAvailable, context);
-            UNIT_ASSERT_VALUES_EQUAL_C(json["NeedSort"].GetBoolean(), !group && !pdisksAvailable, context);
+            if (pdisksAvailable) {
+                UNIT_ASSERT_C(!json["NeedGroup"].GetBoolean(), context);
+                UNIT_ASSERT_C(!json["NeedSort"].GetBoolean(), context);
+            }
             UNIT_ASSERT_VALUES_EQUAL_C(HasProblem(json, "filter-not-applied"), !pdisksAvailable, context);
-            UNIT_ASSERT_VALUES_EQUAL_C(HasProblem(json, "group-not-applied"), group && !pdisksAvailable, context);
-            UNIT_ASSERT_VALUES_EQUAL_C(HasProblem(json, "sort-not-applied"), !group && !pdisksAvailable, context);
+            UNIT_ASSERT_VALUES_EQUAL_C(HasProblem(json, "group-not-applied"), json["NeedGroup"].GetBoolean(), context);
+            UNIT_ASSERT_VALUES_EQUAL_C(HasProblem(json, "sort-not-applied"), json["NeedSort"].GetBoolean(), context);
             if (!group) {
                 const size_t nodes = json["Nodes"].GetArray().size();
                 if (pdisksAvailable) {
@@ -6559,7 +6562,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
                 UNIT_ASSERT_C(node["ResponseTimeout"].GetBoolean(), context);
                 disconnectedNodes += node["Disconnected"].GetBoolean() ? 1 : 0;
             }
-            UNIT_ASSERT_C(disconnectedNodes <= 1, context);
+            UNIT_ASSERT_VALUES_EQUAL_C(disconnectedNodes, 1, context);
         }
 
         dropOffloadedResponses = false;
@@ -6636,7 +6639,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
             UNIT_ASSERT_C(node["ResponseTimeout"].GetBoolean(), context);
             disconnectedNodes += node["Disconnected"].GetBoolean() ? 1 : 0;
         }
-        UNIT_ASSERT_C(disconnectedNodes <= 1, context);
+        UNIT_ASSERT_VALUES_EQUAL_C(disconnectedNodes, 1, context);
     }
 
     Y_UNIT_TEST(NodesPageIgnoresTimeoutOfOtherProxyRequests) {

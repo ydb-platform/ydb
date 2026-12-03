@@ -336,7 +336,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
     }
 
     void Basic(const std::optional<TDuration>& resolvedTimestamps = {}, bool enableOmitBackupAttribute = false,
-            bool supportsKeyRangeAutopartitioning = false)
+            bool supportsKeyRangeAutopartitioning = false, bool schemaChanges = false, bool initialScan = true)
     {
         TEnv env;
         env.GetRuntime().SetLogPriority(NKikimrServices::REPLICATION_CONTROLLER, NLog::PRI_TRACE);
@@ -367,8 +367,8 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             env.GetSender(), env.GetYdbProxy(), 1 /* rid */, 1 /* tid */,
             std::make_shared<TTargetTable::TTableConfig>("/Root/Table", "/Root/Replica"),
             "Stream", "/Root/Table/Stream", "replicationConsumer", TDuration::Hours(1), resolvedTimestamps,
-            false, true, false, true, false, TDuration::Seconds(1), TDuration::Days(1), false, enableOmitBackupAttribute,
-            supportsKeyRangeAutopartitioning
+            false, true, schemaChanges, initialScan, false, TDuration::Seconds(1), TDuration::Days(1), false,
+            enableOmitBackupAttribute, supportsKeyRangeAutopartitioning
         ));
         {
             auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvRequestCreateStream>(env.GetSender());
@@ -377,7 +377,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         {
             auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateStreamResult>(env.GetSender());
             UNIT_ASSERT(ev->Get()->IsSuccess());
-            UNIT_ASSERT(!ev->Get()->SchemaChanges);
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->SchemaChanges, schemaChanges);
         }
 
         auto desc = env.GetDescription("/Root/Table");
@@ -388,7 +388,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         const auto& stream = streams.at(0);
         UNIT_ASSERT_VALUES_EQUAL(stream.GetMode(), NKikimrSchemeOp::ECdcStreamModeUpdate);
         UNIT_ASSERT_VALUES_EQUAL(stream.GetFormat(), NKikimrSchemeOp::ECdcStreamFormatJson);
-        UNIT_ASSERT(!stream.GetSchemaChanges());
+        UNIT_ASSERT_VALUES_EQUAL(stream.GetSchemaChanges(), schemaChanges);
         UNIT_ASSERT_VALUES_EQUAL(stream.GetVirtualTimestamps(), resolvedTimestamps.has_value());
         UNIT_ASSERT_VALUES_EQUAL(stream.GetResolvedTimestampsIntervalMs(), resolvedTimestamps.value_or(TDuration::Zero()).MilliSeconds());
 
@@ -615,6 +615,10 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         const auto topic = env.GetDescription("/Root/Table/Stream/streamImpl");
         const auto& strategy = topic.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig().GetPartitionStrategy();
         UNIT_ASSERT_EQUAL(strategy.GetPartitionStrategyType(), NKikimrPQ::TPQTabletConfig::DISABLED);
+    }
+
+    Y_UNIT_TEST(SchemaChangesKeepKeyRangeAutopartitioning) {
+        Basic(TDuration::Seconds(1), false, true, true, false);
     }
 
     Y_UNIT_TEST(ExistingStreamKeepsActualSchemaChangeCapability) {

@@ -507,21 +507,16 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
 
     std::vector<TNodeState> GetStatesOneDeadActiveOneDeadInactive(TBlobStorageGroupType erasure,
             ui64 memoryLimit) {
-        std::vector<TNodeState> states = GetStates(erasure, EOnline::Alive, true, false, memoryLimit);
-        states[0].Online = EOnline::Dead;
+        auto states = GetStatesTwoDead(erasure, memoryLimit);
         states[0].PhantomFlagStorageEnabled = false;
-        states[4].Online = EOnline::Dead;
-        states[0].PhantomFlagStorageEnabled = true;
         return states;
     }
 
     std::vector<TNodeState> GetStatesTwoDeadInactive(TBlobStorageGroupType erasure,
             ui64 memoryLimit) {
-        std::vector<TNodeState> states = GetStates(erasure, EOnline::Alive, true, false, memoryLimit);
-        states[0].Online = EOnline::Dead;
+        auto states = GetStatesTwoDead(erasure, memoryLimit);
         states[0].PhantomFlagStorageEnabled = false;
-        states[4].Online = EOnline::Dead;
-        states[0].PhantomFlagStorageEnabled = false;
+        states[4].PhantomFlagStorageEnabled = false;
         return states;
     }
 

@@ -322,7 +322,7 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
         auto tableEffect = CastOperator<TOpTableEffect>(input);
         // OLAP sinks use the direct-write actor, which requires priority zero.
         const auto priority = tableEffect->Props.Metadata->StorageType == EStorageType::ColumnStorage ? 0 : props.EffectPriority;
-        const auto& newStage = props.StageGraph.AddSinkStage(tableEffect->BuildSettings(ctx.ExprCtx, priority));
+        const auto& newStage = props.StageGraph.AddSinkStage(tableEffect->BuildSettings(ctx, props, priority));
         const auto output = OutputIndex(*tableEffect->GetInput(), props.StageGraph);
         input->Props.StageId = newStage.Id();
         props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*input->GetChild(0)), newStage, MakeIntrusive<TUnionAllConnection>(output)));

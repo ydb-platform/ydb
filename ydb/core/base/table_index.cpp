@@ -1,4 +1,5 @@
-#include "table_index.h"
+#include <ydb/core/base/table_index.h>
+#include <ydb/core/base/appdata.h>
 
 #include <util/string/cast.h>
 #include <ydb/library/yverify_stream/yverify_stream.h>
@@ -346,6 +347,7 @@ bool DoesIndexSupportTTL(NKikimrSchemeOp::EIndexType indexType) {
         case NKikimrSchemeOp::EIndexTypeGlobalAsync:
             return true;
         case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree:
+            return AppData()->FeatureFlags.GetEnableVectorIndexTtl();
         case NKikimrSchemeOp::EIndexTypeGlobalHnsw:
         case NKikimrSchemeOp::EIndexTypeGlobalFulltextPlain:
         case NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance:

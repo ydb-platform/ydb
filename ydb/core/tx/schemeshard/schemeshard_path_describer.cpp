@@ -1044,6 +1044,7 @@ void TPathDescriber::DescribeDomainRoot(TPathElement::TPtr pathEl) {
     const auto tenantSchemeShardId = subDomainInfo->GetTenantSchemeShardID();
     if (tenantSchemeShardId == InvalidTabletId || tenantSchemeShardId == Self->SelfTabletId()) {
         subDomainInfo->FillDiskSpaceQuotaUsage(*entry->MutableDiskSpaceQuotaUsage());
+        entry->SetDatabaseSchemaVersion(Self->DatabaseSchemaVersion);
     }
 
     if (const auto& auditSettings = subDomainInfo->GetAuditSettings()) {

@@ -123,7 +123,8 @@ void ExpectDuplicateName(IReadSession& reader) {
     UNIT_ASSERT_C(closed, DebugString(event));
     const auto issues = closed->GetIssues().ToString();
     UNIT_ASSERT_EQUAL_C(closed->GetStatus(), EStatus::BAD_REQUEST, issues);
-    UNIT_ASSERT_STRING_CONTAINS(issues, std::string(ReaderName));
+    const std::string readerName(ReaderName);
+    UNIT_ASSERT_STRING_CONTAINS(issues, readerName);
 }
 
 std::string ConfirmStart(IReadSession& reader, TInstant deadline) {

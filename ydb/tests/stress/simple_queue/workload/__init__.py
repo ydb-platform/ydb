@@ -213,6 +213,13 @@ class WorkloadStats(object):
 
         self.by_events_stats[ev_kind][label].inc()
 
+    def query_counts(self):
+        counts = self.by_events_stats.values()
+        return (
+            sum(events['Success'].get() for events in counts),
+            sum(counter.get() for events in counts for counter in events.values()),
+        )
+
     def print_stats(self):
         report = ["=" * 120]
         for event_kind, stats in self.by_events_stats.items():

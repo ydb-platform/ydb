@@ -11,11 +11,16 @@ REQUIREMENTS(ram:32 cpu:2)
 SIZE(MEDIUM)
 
 DEPENDS(
+    ydb/tests/stability/nemesis
 )
 
 PEERDIR(
+    contrib/python/requests
+    library/python/port_manager
     ydb/tests/library
     ydb/tests/library/stress
+    ydb/tests/library/wardens
+    ydb/tests/stability/nemesis
     ydb/tests/stress/simple_queue/workload
 )
 

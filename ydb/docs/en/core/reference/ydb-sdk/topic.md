@@ -1140,7 +1140,8 @@ Currently, only connections with matching [source and message group](../../conce
   To select a routing strategy explicitly, pass it to `multiwriter()` using the `partition_chooser` parameter, for example `partition_chooser=ydb.TopicWriterPartitionByKeyBound()`.
 
   - `ydb.TopicWriterPartitionByKeyBound()` selects the partition whose key range contains the hashed key. The SDK uses this strategy by default when auto-partitioning is enabled or the topic description includes key ranges.
-  - `ydb.TopicWriterPartitionByKeyKafka()` uses a Kafka-compatible key hash modulo the partition count. This is the default for topics with a fixed partition count and no key ranges.
+  - `ydb.TopicWriterPartitionByKeyKafka()` uses a Kafka-compatible key hash modulo the partition count. This is the default for topics with a fixed partition count and no key ranges. This strategy rejects partitions with key ranges. For topics with auto-partitioning, use `ydb.TopicWriterPartitionByKeyBound()`.
+
 - Java
 
   {% list tabs %}

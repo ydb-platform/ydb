@@ -19,6 +19,20 @@ THashSet<TString> TargetDstPaths(const NKikimrReplication::TEvDescribeReplicatio
     return paths;
 }
 
+bool StoredSchemaSync(TSchemaSyncEnv& env) {
+    return env.Destination.GetDescription(TSchemaSyncEnv::ReplicationPath)
+        .GetPathDescription().GetReplicationDescription().GetConfig().GetSchemaSync().GetEnabled();
+}
+
+void AlterSourceEndpoint(TSchemaSyncEnv& env) {
+    NKikimrSchemeOp::TReplicationDescription source;
+    source.MutableConfig()->MutableSrcConnectionParams()->SetEndpoint(TSchemaSyncEnv::UnreachableEndpoint);
+    UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(source), NKikimrScheme::StatusAccepted);
+    const auto config = env.Destination.GetDescription(TSchemaSyncEnv::ReplicationPath)
+        .GetPathDescription().GetReplicationDescription().GetConfig();
+    UNIT_ASSERT_VALUES_EQUAL(config.GetSrcConnectionParams().GetEndpoint(), TSchemaSyncEnv::UnreachableEndpoint);
+}
+
 }
 
 Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
@@ -131,14 +145,10 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
 
     Y_UNIT_TEST(FallbackAllowsSourceChange) {
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1}, "/Root/src/t1");
-        const auto storedSchemaSync = [&] {
-            return env.Destination.GetDescription(TSchemaSyncEnv::ReplicationPath)
-                .GetPathDescription().GetReplicationDescription().GetConfig().GetSchemaSync().GetEnabled();
-        };
-        UNIT_ASSERT(storedSchemaSync());
+        const auto storedSchemaSync = [&] { return StoredSchemaSync(env); };
         env.WaitFor([&] { return !env.Describe().HasSchemaSync(); }, "fallback to the plain mode");
+        env.WaitFor([&] { return !storedSchemaSync(); }, "fallback reported to SchemeShard");
 
-        // The controller decided before both restarts; SchemeShard learns it from the next ALTER.
         env.RebootController();
         env.RebootDestinationTablet(env.DestinationSchemeShard());
 
@@ -150,13 +160,60 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         env.RebootDestinationTablet(env.DestinationSchemeShard());
         UNIT_ASSERT(!storedSchemaSync());
 
-        NKikimrSchemeOp::TReplicationDescription source;
-        source.MutableConfig()->MutableSrcConnectionParams()->SetEndpoint(TSchemaSyncEnv::UnreachableEndpoint);
-        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(source), NKikimrScheme::StatusAccepted);
-        const auto config = env.Destination.GetDescription(TSchemaSyncEnv::ReplicationPath)
-            .GetPathDescription().GetReplicationDescription().GetConfig();
-        UNIT_ASSERT_VALUES_EQUAL(config.GetSrcConnectionParams().GetEndpoint(), TSchemaSyncEnv::UnreachableEndpoint);
+        AlterSourceEndpoint(env);
         UNIT_ASSERT(!env.Describe().HasSchemaSync());
+    }
+
+    // Rounds fail on a missing root and keep running while paused until the first one completes.
+    void PauseBeforeFirstRound(TSchemaSyncEnv& env) {
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().HasRoundIssue(); }, "failed round");
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        UNIT_ASSERT(StoredSchemaSync(env));
+    }
+
+    Y_UNIT_TEST(FallbackAfterPauseAllowsSourceChange) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {}, "/Root/src/t1");
+        PauseBeforeFirstRound(env);
+
+        env.Exec(env.Source, CreateT1);
+        env.WaitFor([&] { return !env.Describe().HasSchemaSync(); }, "fallback while paused");
+        env.WaitFor([&] { return !StoredSchemaSync(env); }, "fallback reported to SchemeShard");
+
+        AlterSourceEndpoint(env);
+        UNIT_ASSERT(!env.Describe().HasSchemaSync());
+    }
+
+    // The stored config of a controller that fell back but did not tell SchemeShard.
+    Y_UNIT_TEST(FallbackReportedAfterRestart) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {}, "/Root/src/t1");
+        PauseBeforeFirstRound(env);
+
+        const auto rid = env.GetReplicationId();
+        const auto row = env.LocalQuery(Sprintf(R"((
+            (let key '('('Id (Uint64 '%lu))))
+            (return (AsList (SetResult 'R (SelectRow 'Replications key '('Config)))))
+        ))", rid)).GetValue().GetStruct(0).GetOptional().GetOptional();
+        NKikimrReplication::TReplicationConfig config;
+        UNIT_ASSERT(config.ParseFromString(row.GetStruct(0).GetOptional().GetBytes()));
+        UNIT_ASSERT(config.GetSchemaSync().GetEnabled());
+        config.MutableSchemaSync()->SetEnabled(false);
+        TStringBuilder escaped;
+        for (const unsigned char c : config.SerializeAsString()) {
+            escaped << Sprintf("\\x%02x", c);
+        }
+        env.LocalQuery(Sprintf(R"((
+            (let key '('('Id (Uint64 '%lu))))
+            (return (AsList (UpdateRow 'Replications key '('('Config (String '"%s"))))))
+        ))", rid, escaped.c_str()));
+        UNIT_ASSERT(StoredSchemaSync(env));
+
+        env.RebootController();
+        UNIT_ASSERT(!env.Describe().HasSchemaSync());
+        env.WaitFor([&] { return !StoredSchemaSync(env); }, "fallback reported after the restart");
+        AlterSourceEndpoint(env);
     }
 }
 

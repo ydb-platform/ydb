@@ -46,6 +46,7 @@ SRCS(
     private_events.cpp
     replication.cpp
     schema_sync.cpp
+    schema_sync_reporter.cpp
     resource_id_resolver.cpp
     dst_schema_changer.cpp
     secret_resolver.cpp

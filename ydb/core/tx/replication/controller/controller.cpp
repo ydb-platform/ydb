@@ -167,6 +167,9 @@ void TController::SwitchToWork(const TActorContext& ctx) {
             NodesManager.DiscoverNodes(tenant, DiscoveryCache, ctx);
         }
 
+        if (replication->GetConfig().HasSchemaSync() && !IsSchemaSync(replication->GetConfig())) {
+            replication->ReportSchemaSyncFallback(ctx);
+        }
         replication->Progress(ctx);
     }
 

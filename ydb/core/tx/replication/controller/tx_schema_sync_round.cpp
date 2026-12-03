@@ -14,6 +14,7 @@ class TController::TTxSchemaSyncRoundResult: public TTxBase {
     TReplication::TPtr Replication;
     TInstant Now;
     bool WalkAgain = false;
+    bool FellBack = false;
 
 public:
     explicit TTxSchemaSyncRoundResult(TController* self, TEvPrivate::TEvSchemaRoundResult::TPtr& ev)
@@ -63,6 +64,7 @@ public:
             if (result.RootNotDirectory && !state.InitialRoundDone && state.Objects.empty()) {
                 // A root that is not a directory cannot be followed: fall back to the fixed set of today.
                 Replication->DisableSchemaSync();
+                FellBack = true;
                 EraseSchemaSync(db, rid, state);
                 state = {};
                 db.Table<Schema::Replications>().Key(rid).Update(
@@ -100,6 +102,9 @@ public:
     void Complete(const TActorContext& ctx) override {
         YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
         if (Replication) {
+            if (FellBack) {
+                Replication->ReportSchemaSyncFallback(ctx);
+            }
             Replication->Progress(ctx);
             Self->MaybeResumeDeferredAlter(Replication->GetId(), ctx);
         }

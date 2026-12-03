@@ -100,12 +100,6 @@ TString CheckTopic(bool rowConsistency, const NYdb::NTopic::TTopicDescription& d
     if (!rowConsistency) {
         return "Topic replication supports row consistency only";
     }
-    if (description.GetPartitioningSettings().GetAutoPartitioningSettings().GetStrategy()
-        != NYdb::NTopic::EAutoPartitioningStrategy::Disabled)
-    {
-        return "Topic replication requires fixed partitions";
-    }
-
     const auto& partitions = description.GetPartitions();
     if (partitions.empty()) {
         return "Source topic has no partitions";

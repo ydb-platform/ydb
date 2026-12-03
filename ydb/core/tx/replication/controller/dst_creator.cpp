@@ -401,6 +401,16 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         }
 
         const auto& source = result.GetTopicDescription();
+        TopicRootPartitions = 0;
+        for (const auto& partition : source.GetPartitions()) {
+            if (partition.GetParentPartitionIds().empty()) {
+                ++TopicRootPartitions;
+            }
+        }
+        if (TopicRootPartitions == 0) {
+            return Error(NKikimrScheme::StatusInvalidParameter, "Source topic has no root partitions");
+        }
+
         if (Switchover) {
             TopicPartitionCount = source.GetPartitions().size();
             return AllocateTxId();
@@ -440,6 +450,8 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
 
         TxBody = std::move(response.ModifyScheme);
 
+        TxBody.MutableCreatePersQueueGroup()->SetTotalGroupCount(TopicRootPartitions);
+
         std::pair<TString, TString> path;
         TString error;
         if (!TrySplitPathByDb(DstPath, Database, path, error)) {
@@ -448,6 +460,9 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         // Keep missing parent directories in Name so SchemeShard can create them.
         TxBody.SetWorkingDir(path.first);
         TxBody.MutableCreatePersQueueGroup()->SetName(path.second);
+
+        // Initial roots must match the source, independently of its autoscaling minimum.
+        TxBody.MutableCreatePersQueueGroup()->SetTotalGroupCount(rootPartitions);
 
         // Start mirroring only after the controller has persisted the destination id.
         TxBody.MutableCreatePersQueueGroup()->MutablePQTabletConfig()
@@ -1343,6 +1358,7 @@ private:
     const TReplication::EState DesiredState;
     const TTopicMirrorSettings TopicMirror;
     ui32 TopicPartitionCount = 0;
+    ui32 TopicRootPartitions = 0;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
     TPathId DomainKey;

@@ -25,6 +25,7 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
 
     enum class EFullSyncMode {
         Negotiated,
+        ReadAfter,
         OlderPeer,
         Legacy,
     };
@@ -59,16 +60,23 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
                 writeBlock(tabletId);
             }
 
-            auto request = [&](const TActorId& to, const TSyncState& state, ui64 cookie,
-                    NKikimrBlobStorage::EFullSyncSessionAction action = NKikimrBlobStorage::FullSyncPage) {
+            auto sendRequest = [&](const TActorId& to, const TSyncState& state, ui64 cookie,
+                    NKikimrBlobStorage::EFullSyncSessionAction action) {
                 auto msg = std::make_unique<TEvBlobStorage::TEvVSyncFull>(
                     state, source, target, cookie, NKikimrBlobStorage::LogoBlobs, TLogoBlobID{}, 0, TKeyBarrier::First(),
                     NKikimrBlobStorage::EFullSyncProtocol::UnorderedData);
-                if (mode == EFullSyncMode::Negotiated) {
+                if (mode != EFullSyncMode::OlderPeer) {
                     msg->Record.SetSessionAttempt(1);
                     msg->Record.SetSessionAction(action);
+                    if (mode == EFullSyncMode::ReadAfter) {
+                        msg->Record.SetSupportsReadAfter(true);
+                    }
                 }
                 env.Runtime->Send(new IEventHandle(to, edge, msg.release()), edge.NodeId());
+            };
+            auto request = [&](const TActorId& to, const TSyncState& state, ui64 cookie,
+                    NKikimrBlobStorage::EFullSyncSessionAction action = NKikimrBlobStorage::FullSyncPage) {
+                sendRequest(to, state, cookie, action);
                 auto result = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVSyncFullResult>(edge, false);
                 const auto& record = result->Get()->Record;
                 UNIT_ASSERT_VALUES_EQUAL(record.GetCookie(), cookie);
@@ -80,10 +88,22 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
             UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::NODATA);
             const auto initialState = SyncStateFromSyncState(record.GetSyncState());
             auto first = request(targetActor, initialState, 0, NKikimrBlobStorage::FullSyncOpen);
-            if (mode == EFullSyncMode::Negotiated) {
+            const auto handler = first->Sender;
+            const ui64 sessionCookie = first->Cookie;
+            if (mode != EFullSyncMode::OlderPeer) {
                 UNIT_ASSERT_VALUES_EQUAL(first->Get()->Record.GetStatus(), NKikimrProto::OK);
                 UNIT_ASSERT_VALUES_EQUAL(first->Get()->Record.GetSessionOffer(), 1);
-                first = request(first->Sender, initialState, 0, NKikimrBlobStorage::FullSyncAccept);
+                UNIT_ASSERT_VALUES_EQUAL(first->Get()->Record.GetSupportsReadAfter(), mode == EFullSyncMode::ReadAfter);
+                first = request(handler, initialState, 0, NKikimrBlobStorage::FullSyncAccept);
+                if (mode == EFullSyncMode::ReadAfter) {
+                    auto next = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVSyncFullResult>(edge, false);
+                    if (first->Get()->Record.HasSessionReady()) {
+                        first.Swap(next);
+                    }
+                    UNIT_ASSERT_VALUES_EQUAL(next->Get()->Record.GetSessionReady(), 1);
+                    UNIT_ASSERT(SyncStateFromSyncState(next->Get()->Record.GetSyncState()) ==
+                        SyncStateFromSyncState(first->Get()->Record.GetSyncState()));
+                }
             }
             record = first->Get()->Record;
             UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::OK);
@@ -116,11 +136,71 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
             UNIT_ASSERT(record.GetFinished());
             UNIT_ASSERT_C(!received.contains(addedTablet), "Full sync included a block written after the first page");
             UNIT_ASSERT_VALUES_EQUAL(received.size(), initialBlocks);
+            if (mode == EFullSyncMode::ReadAfter) {
+                // The old durable checkpoint can belong to the previous incarnation.
+                auto read = std::make_unique<TEvBlobStorage::TEvVSync>(TSyncState{}, source, target);
+                SyncStateFromSyncState(syncState, read->Record.MutableReadAfter());
+                bool acked = false;
+                env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+                    if (nodeId == targetActor.NodeId() && ev->GetTypeRewrite() == NSyncLog::TEvSyncLogUpdateNeighbourSyncedLsn::EventType) {
+                        const auto* ack = ev->Get<NSyncLog::TEvSyncLogUpdateNeighbourSyncedLsn>();
+                        acked |= ack->OrderNumber == 1 && ack->SyncedLsn == syncState.SyncedLsn;
+                    }
+                    return true;
+                };
+                env.Runtime->Send(new IEventHandle(targetActor, edge, read.release()), edge.NodeId());
+                const auto tail = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVSyncResult>(edge, false);
+                env.Runtime->FilterFunction = {};
+                UNIT_ASSERT(!acked);
+                const auto& fragment = tail->Get()->Record;
+                UNIT_ASSERT_VALUES_EQUAL(fragment.GetStatus(), NKikimrProto::OK);
+                UNIT_ASSERT(SyncStateFromSyncState(fragment.GetReadAfter()) == syncState);
+                UNIT_ASSERT_GT(fragment.GetNewSyncState().GetSyncedLsn(), syncState.SyncedLsn);
+                received.clear();
+                NSyncLog::TFragmentReader(fragment.GetData()).ForEach(ignore, rememberBlock, ignore, rememberBlock);
+                UNIT_ASSERT_VALUES_EQUAL(received.size(), 1u);
+                UNIT_ASSERT(received.contains(addedTablet));
+
+                UNIT_ASSERT(fragment.GetFinished());
+                const auto watchState = SyncStateFromSyncState(fragment.GetNewSyncState());
+                constexpr ui64 watchCookie = 42;
+                ui32 replies = 0;
+                std::unique_ptr<IEventHandle> changed;
+                env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+                    if (ev->GetTypeRewrite() == TEvBlobStorage::EvVSyncFullResult && ev->GetRecipientRewrite() == edge &&
+                            ev->Get<TEvBlobStorage::TEvVSyncFullResult>()->Record.GetCookie() == watchCookie) {
+                        ++replies;
+                        changed = std::move(ev);
+                        return false;
+                    }
+                    return true;
+                };
+                sendRequest(handler, watchState, watchCookie, NKikimrBlobStorage::FullSyncWaitForLog);
+                env.Sim();
+                UNIT_ASSERT_VALUES_EQUAL(replies, 0);
+
+                writeBlock(addedTablet + 1);
+                env.Sim();
+                env.Runtime->FilterFunction = {};
+                UNIT_ASSERT_VALUES_EQUAL(replies, 1);
+                UNIT_ASSERT_VALUES_EQUAL(changed->Sender, handler);
+                UNIT_ASSERT_VALUES_EQUAL(changed->Cookie, sessionCookie);
+                const auto& notification = changed->Get<TEvBlobStorage::TEvVSyncFullResult>()->Record;
+                UNIT_ASSERT_VALUES_EQUAL(notification.GetLogChanged(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(notification.GetStatus(), NKikimrProto::OK);
+                UNIT_ASSERT_C(notification.GetProtocol() == NKikimrBlobStorage::EFullSyncProtocol::UnorderedData,
+                    notification.ShortDebugString());
+                UNIT_ASSERT(SyncStateFromSyncState(notification.GetSyncState()) == watchState);
+            }
         });
     }
 
     Y_UNIT_TEST(FullSyncSnapshotKeepsInitialHullState) {
         TestFullSyncKeepsInitialSnapshot(EFullSyncMode::Negotiated);
+    }
+
+    Y_UNIT_TEST(FullSyncReadAfterDoesNotAcknowledge) {
+        TestFullSyncKeepsInitialSnapshot(EFullSyncMode::ReadAfter);
     }
 
     Y_UNIT_TEST(FullSyncSnapshotOlderPeerKeepsInitialHullState) {
@@ -845,6 +925,7 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
         TActorId Service;
         TActorId Job;
         TActorId Session;
+        TSyncState InitialSyncState;
         NKikimrBlobStorage::TEvVSyncFull OpeningRequest;
         std::unique_ptr<IEventHandle> Continuation;
 
@@ -879,6 +960,9 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
             const auto disk = info->GetVDiskId(0);
             Service = info->GetActorId(0);
             const ui32 requesterNode = info->GetActorId(6).NodeId();
+            auto sync = TakeIncremental(requesterNode);
+            Job = sync->Sender;
+            InitialSyncState = SyncStateFromSyncState(sync->Get<TEvBlobStorage::TEvVSync>()->Record.GetSyncState());
             Env.WithQueueId(disk, NKikimrBlobStorage::PutTabletLog, [&](const TActorId& queue) {
                 for (ui64 tablet = 1; tablet <= 32; ++tablet) {
                     const auto res = Env.SyncQuery<TEvBlobStorage::TEvVBlockResult, TEvBlobStorage::TEvVBlock>(
@@ -887,8 +971,6 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
                 }
             });
             // An obsolete peer incarnation makes the ordinary sync job enter full recovery.
-            auto sync = TakeIncremental(requesterNode);
-            Job = sync->Sender;
             sync->Get<TEvBlobStorage::TEvVSync>()->Record.MutableSyncState()->SetGuid(0);
             Env.Runtime->Send(std::move(sync), Service.NodeId());
 
@@ -990,7 +1072,6 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
     Y_UNIT_TEST(FullSyncSnapshotReleasedBetweenPages) {
         TFullSyncSnapshotTest t;
         const auto worker = t.PauseBetweenPages();
-        t.Env.Sim(TDuration::Minutes(11));
         t.CheckReleased(worker, ERequesterStop::JobStopped);
         // A page queued at the VDisk front can reach the handler after the direct close.
         t.Env.Runtime->Send(std::move(t.Continuation), t.Service.NodeId());
@@ -999,6 +1080,59 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
         });
         UNIT_ASSERT_VALUES_EQUAL(reply->Get<TEvBlobStorage::TEvVSyncFullResult>()->Record.GetStatus(),
             NKikimrProto::ERROR);
+    }
+
+    Y_UNIT_TEST(FullSyncSnapshotReleasedWhileLocalWriteCompletionStalls) {
+        TFullSyncSnapshotTest t;
+        auto offer = t.TakeOffer();
+        const auto handler = offer->Sender;
+        t.Env.Runtime->Send(std::move(offer), t.Job.NodeId());
+
+        auto page = t.DataPage(NKikimrBlobStorage::UnorderedData);
+        const auto worker = page->Sender;
+        const auto& pageRecord = page->Get<TEvBlobStorage::TEvVSyncFullResult>()->Record;
+        const auto snapshotState = SyncStateFromSyncState(pageRecord.GetSyncState());
+        UNIT_ASSERT(snapshotState != t.InitialSyncState);
+        t.Env.Runtime->Send(std::move(page), t.Job.NodeId());
+        auto localResult = t.Take(t.Job.NodeId(), "full sync local write result", [&](IEventHandle& ev) {
+            return ev.GetTypeRewrite() == TEvBlobStorage::EvLocalSyncDataResult && ev.GetRecipientRewrite() == t.Job;
+        });
+        UNIT_ASSERT_VALUES_EQUAL(localResult->Get<TEvLocalSyncDataResult>()->Status, NKikimrProto::OK);
+        UNIT_ASSERT(t.Env.Runtime->GetActor(worker));
+
+        t.Env.Sim(TDuration::Minutes(11));
+        UNIT_ASSERT(t.Env.Runtime->GetActor(t.Job));
+        UNIT_ASSERT(t.Env.Runtime->GetActor(t.Session));
+        UNIT_ASSERT_C(!t.Env.Runtime->GetActor(worker), "Idle full sync still owns a Hull snapshot");
+
+        t.Env.Runtime->Send(std::move(localResult), t.Job.NodeId());
+        auto next = t.TakeContinuation(1);
+        const auto& request = next->Get<TEvBlobStorage::TEvVSyncFull>()->Record;
+        const ui64 pageCookie = request.GetCookie();
+        const ui64 eventCookie = next->Cookie;
+        UNIT_ASSERT_VALUES_EQUAL(request.GetSessionAttempt(), t.OpeningRequest.GetSessionAttempt());
+        UNIT_ASSERT_VALUES_EQUAL(next->InterconnectSession, t.Session);
+        UNIT_ASSERT(SyncStateFromSyncState(request.GetSyncState()) == snapshotState);
+        t.Env.Runtime->Send(std::move(next), t.Service.NodeId());
+        auto reply = t.Take(t.Job.NodeId(), "full sync retry reply", [&](IEventHandle& ev) {
+            return ev.GetTypeRewrite() == TEvBlobStorage::EvVSyncFullResult && ev.Recipient == t.Job;
+        });
+        const auto& record = reply->Get<TEvBlobStorage::TEvVSyncFullResult>()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(reply->Sender, handler);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::ERROR);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetCookie(), pageCookie);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, eventCookie);
+        UNIT_ASSERT(record.GetData().empty());
+        t.Env.Runtime->Send(std::move(reply), t.Job.NodeId());
+
+        auto done = t.Take(t.Job.NodeId(), "sync job completion after idle expiry", [&](IEventHandle& ev) {
+            return ev.GetTypeRewrite() == TEvBlobStorage::EvSyncJobDone && ev.Sender == t.Job;
+        });
+        const auto& task = *done->Get<TEvSyncerJobDone>()->Task;
+        UNIT_ASSERT_VALUES_EQUAL(task.GetCurrent().LastSyncStatus, NKikimrVDiskData::TSyncerVDiskEntry::Error);
+        UNIT_ASSERT(task.GetCurrent().SyncState == t.InitialSyncState);
+        UNIT_ASSERT(!task.NeedCommit());
+        t.Env.Runtime->Send(std::move(done), t.Job.NodeId());
     }
 
     Y_UNIT_TEST(FullSyncSnapshotReleasedOnPeerCrash) {
@@ -1017,6 +1151,49 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
         t.Env.SetIcbControl(t.Service.NodeId(), "VDiskControls.EnablePhantomFlagStorage", false);
         t.Env.Runtime->Send(std::move(offer), t.Job.NodeId());
         t.FinishFullSync(t.DataPage(NKikimrBlobStorage::UnorderedData));
+    }
+
+    Y_UNIT_TEST(FullSyncAccountsForHandshakeTraffic) {
+        TFullSyncSnapshotTest t;
+        auto counters = GetServiceCounters(t.Env.Runtime->GetNode(t.Job.NodeId())->AppData->Counters, "vdisks");
+        // The fixture runs one VDisk per node.
+        for (const char* label : {"storagePool", "group", "orderNumber", "pdisk", "media"}) {
+            counters = counters->FindSubgroup(label);
+            UNIT_ASSERT_C(counters, label);
+        }
+        counters = counters->FindSubgroup("subsystem", "syncer");
+        UNIT_ASSERT(counters);
+        const auto sentMessages = counters->FindCounter("SyncerVSyncFullMessagesSent");
+        const auto sentBytes = counters->FindCounter("SyncerVSyncFullBytesSent");
+        const auto receivedBytes = counters->FindCounter("SyncerVSyncFullBytesReceived");
+        UNIT_ASSERT(sentMessages && sentBytes && receivedBytes);
+
+        auto offer = t.TakeOffer();
+        const auto handler = offer->Sender;
+        const auto beforeMessages = sentMessages->Val();
+        const auto beforeSentBytes = sentBytes->Val();
+        const auto beforeReceivedBytes = receivedBytes->Val();
+        const auto offerBytes = offer->Get<TEvBlobStorage::TEvVSyncFullResult>()->GetCachedByteSize();
+        auto takeControl = [&](NKikimrBlobStorage::EFullSyncSessionAction action) {
+            return t.Take(t.Service.NodeId(), "full sync session control", [&](IEventHandle& ev) {
+                return ev.GetTypeRewrite() == TEvBlobStorage::EvVSyncFull && ev.Sender == t.Job &&
+                    ev.Recipient == handler && ev.Get<TEvBlobStorage::TEvVSyncFull>()->Record.GetSessionAction() == action;
+            });
+        };
+        t.Env.Runtime->Send(std::move(offer), t.Job.NodeId());
+        const auto accept = takeControl(NKikimrBlobStorage::FullSyncAccept);
+        const auto acceptBytes = accept->Get<TEvBlobStorage::TEvVSyncFull>()->GetCachedByteSize();
+        UNIT_ASSERT_VALUES_EQUAL(sentMessages->Val(), beforeMessages + 1);
+        UNIT_ASSERT_VALUES_EQUAL(sentBytes->Val(), beforeSentBytes + acceptBytes);
+        UNIT_ASSERT_VALUES_EQUAL(receivedBytes->Val(), beforeReceivedBytes + offerBytes);
+
+        t.StopJob();
+        auto close = takeControl(NKikimrBlobStorage::FullSyncClose);
+        const auto closeBytes = close->Get<TEvBlobStorage::TEvVSyncFull>()->GetCachedByteSize();
+        UNIT_ASSERT_VALUES_EQUAL(sentMessages->Val(), beforeMessages + 2);
+        UNIT_ASSERT_VALUES_EQUAL(sentBytes->Val(), beforeSentBytes + acceptBytes + closeBytes);
+        UNIT_ASSERT_VALUES_EQUAL(receivedBytes->Val(), beforeReceivedBytes + offerBytes);
+        t.Env.Runtime->Send(std::move(close), t.Service.NodeId());
     }
 
     Y_UNIT_TEST(FullSyncSnapshotClosedBeforeReservationReply) {

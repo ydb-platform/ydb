@@ -70,7 +70,7 @@ public:
     std::string Database;
     std::shared_ptr<ICredentialsProviderFactory> CredentialsProviderFactory = CreateInsecureCredentialsProviderFactory();
     EDiscoveryMode DiscoveryMode = EDiscoveryMode::Sync;
-    TDuration DiscoveryLongPollTimeout = TDuration::Zero();
+    TDuration DiscoveryLongPollTimeout = ENDPOINT_UPDATE_PERIOD;
     size_t MaxQueuedRequests = 100;
     NYdbGrpc::TTcpKeepAliveSettings TcpKeepAliveSettings =
         {

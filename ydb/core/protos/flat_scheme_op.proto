@@ -2312,6 +2312,7 @@ message TDescribeOptions {
     optional bool ReturnSetVal = 10 [default = false];
     optional bool ReturnIndexTableBoundaries = 11 [default = false];
     optional bool ReturnSecretValue = 12 [default = false];
+    optional bool ReturnSoleTopicReplication = 13 [default = false];
 }
 
 // Request to read scheme for a specific path
@@ -2524,6 +2525,8 @@ message TPathDescription {
     optional TSecretDescription SecretDescription = 33;
     optional TStreamingQueryDescription StreamingQueryDescription = 34;
     optional TTestShardSetDescription TestShardSetDescription = 35;
+    // Set on request when exactly one explicit replication target maps to this standalone topic.
+    optional NKikimrProto.TPathID SoleTopicReplication = 36;
 }
 
 // For persisting AlterTable Tx description in Schemeshard internal DB

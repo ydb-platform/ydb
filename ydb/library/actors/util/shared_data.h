@@ -5,18 +5,31 @@
 #include <util/system/types.h>
 #include <util/system/compiler.h>
 #include <util/generic/array_ref.h>
+#include <util/generic/ptr.h>
 
 #include <atomic>
+#include <cstddef>
+#include <new>
+#include <utility>
+
+class TBackTracingOwner;
 
 namespace NActors {
 
     class TSharedData {
+        friend class ::TBackTracingOwner;
+
+        struct TAtomicMove {};
+
     public:
         class IOwner {
         public:
             virtual ~IOwner() = default;
 
             virtual void Deallocate(char*) noexcept = 0;
+            // Requested allocation size, including the owner's headers
+            virtual size_t GetAllocationSize(const char* data) const noexcept = 0;
+
         };
 
         struct TPrivateHeader {
@@ -28,7 +41,7 @@ namespace NActors {
 
         struct THeader {
             std::atomic<size_t> RefCount;
-            IOwner* Owner;
+            std::atomic<IOwner*> Owner;
 
             explicit THeader(IOwner* owner)
                 : RefCount{ 1 }
@@ -70,6 +83,14 @@ namespace NActors {
             other.Size_ = 0;
         }
 
+        // Exclusive slot publication; speculative word readers validate their generation separately
+        static void ConstructAtomicAt(TSharedData* storage, TSharedData&& source) noexcept {
+            Y_DEBUG_ABORT_UNLESS(storage != &source);
+            static_assert(offsetof(TSharedData, Data_) == 0);
+            static_assert(offsetof(TSharedData, Size_) == sizeof(char*));
+            new (storage) TSharedData(TAtomicMove{}, std::move(source));
+        }
+
         TSharedData& operator=(const TSharedData& other) noexcept {
             if (this != &other) {
                 Release();
@@ -102,6 +123,10 @@ namespace NActors {
         Y_FORCE_INLINE const char* end() const { return Data_ + Size_; }
 
         Y_FORCE_INLINE size_t size() const { return Size_; }
+
+        size_t GetAllocationSize() const noexcept {
+            return AllocationSize(Data_);
+        }
 
         /**
          * Trims data to the specified size
@@ -194,13 +219,17 @@ namespace NActors {
         }
 
     private:
-        Y_FORCE_INLINE THeader* Header() const noexcept {
-            Y_DEBUG_ABORT_UNLESS(Data_);
-            return reinterpret_cast<THeader*>(Data_ - sizeof(THeader));
+        static Y_FORCE_INLINE THeader* Header(char* data) noexcept {
+            Y_DEBUG_ABORT_UNLESS(data);
+            return reinterpret_cast<THeader*>(data - sizeof(THeader));
         }
 
         static bool IsPrivate(THeader* header) noexcept {
             return 1 == header->RefCount.load(std::memory_order_relaxed);
+        }
+
+        Y_FORCE_INLINE THeader* Header() const noexcept {
+            return Header(Data_);
         }
 
         void AddRef() noexcept {
@@ -213,7 +242,7 @@ namespace NActors {
             if (Data_) {
                 auto* header = Header();
                 if (1 == header->RefCount.fetch_sub(1, std::memory_order_acq_rel)) {
-                    if (auto* owner = header->Owner) {
+                    if (auto* owner = header->Owner.load(std::memory_order_acquire)) {
                         owner->Deallocate(Data_);
                     } else {
                         Deallocate(Data_);
@@ -225,8 +254,16 @@ namespace NActors {
     private:
         static char* Allocate(size_t size);
         static void Deallocate(char* data) noexcept;
+        static size_t AllocationSize(const char* data) noexcept;
 
     private:
+        TSharedData(TAtomicMove, TSharedData&& source) noexcept {
+            std::atomic_ref<size_t>(Size_).store(
+                std::exchange(source.Size_, 0), std::memory_order_release);
+            std::atomic_ref<char*>(Data_).store(
+                std::exchange(source.Data_, nullptr), std::memory_order_release);
+        }
+
         char* Data_;
         size_t Size_;
     };

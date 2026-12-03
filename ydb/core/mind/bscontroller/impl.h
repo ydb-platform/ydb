@@ -795,7 +795,7 @@ public:
         }
 
         // group layout status: whether it is positioned correctly
-        bool LayoutCorrect = false;
+        bool LayoutCorrect = true;
 
         void CalculateLayoutStatus(TBlobStorageController* self, const std::function<TGroupGeometryInfo()>& getGeom);
 
@@ -2110,6 +2110,8 @@ private:
     }
 
     THostRecordMap HostRecords;
+    // Keep the last known layout status until a new host snapshot allows validation to finish.
+    bool GroupLayoutsAwaitHostRecords = false;
     void Handle(TEvInterconnect::TEvNodesInfo::TPtr &ev);
     void SetHostRecords(THostRecordMap hostRecords);
     void UpdateGroupLayoutStatus();
@@ -3121,6 +3123,7 @@ public:
     struct TStaticVSlotInfo {
         const TVDiskID VDiskId;
         const NKikimrBlobStorage::TVDiskKind::EVDiskKind VDiskKind;
+        const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TNodeWardenServiceSet::TVDisk::TDonor> Donors;
 
         std::optional<NKikimrBlobStorage::TVDiskMetrics> PersistedVDiskMetrics;
         std::optional<NKikimrBlobStorage::TVDiskMetrics> VDiskMetrics;
@@ -3134,6 +3137,7 @@ public:
                 const std::map<TVSlotId, TStaticVSlotInfo>& prev, TMonotonic mono)
             : VDiskId(VDiskIDFromVDiskID(vdisk.GetVDiskID()))
             , VDiskKind(vdisk.GetVDiskKind())
+            , Donors(vdisk.GetDonors())
         {
             const auto& loc = vdisk.GetVDiskLocation();
             const TVSlotId vslotId(loc.GetNodeID(), loc.GetPDiskID(), loc.GetVDiskSlotID());

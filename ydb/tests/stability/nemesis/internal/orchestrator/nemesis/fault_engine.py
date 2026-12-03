@@ -67,7 +67,7 @@ class FaultEngine:
                  mode_for=guard_mode_for, recovery_sec_for=recovery_sec_for,
                  recovery_mode_for=catalog_recovery_mode_for,
                  stuck_timeout_for=stuck_timeout_for, confirm_timeout_for=confirm_timeout_for,
-                 predicate_for=hc_predicate_for, admission=None):
+                 predicate_for=hc_predicate_for, admission=None, bridge_ready=None):
         self._guard = guard
         self._inventory = inventory
         self._plan_inject = plan_inject
@@ -82,6 +82,7 @@ class FaultEngine:
         self._stuck_timeout_for = stuck_timeout_for
         self._confirm_timeout_for = confirm_timeout_for
         self._predicate_for = predicate_for
+        self._bridge_ready = bridge_ready
         self._admission = admission
         self.check_topology = lambda: None
         self._lock = threading.RLock()
@@ -97,7 +98,8 @@ class FaultEngine:
         return self._plan_extract is not None and self._recovery_probe is not None
 
     def _record_operation(self, operation_id, plan, *, tracked, restorable):
-        piles = set(p for p, _ in plan.footprint.slots_by_pile)
+        piles = set(plan.footprint.whole_piles)
+        piles.update(p for p, _ in plan.footprint.slots_by_pile)
         piles.update(int(d.split("/", 1)[0][5:]) for d in plan.footprint.racks if d.startswith("pile:"))
         with self._operations_lock:
             # Never evict active operations; retain the latest 100 completed records.
@@ -298,9 +300,14 @@ class FaultEngine:
                     for pile, count in fp.slots_by_pile:
                         counts[pile] = counts.get(pile, 0) + count
                 footprint = Footprint(
+                    whole_piles=frozenset(p for fp in footprints for p in fp.whole_piles),
                     racks=frozenset(d for fp in footprints for d in fp.racks),
                     slots=sum(fp.slots for fp in footprints), slots_by_pile=tuple(counts.items()),
                 )
+                if not view.fits(footprint):
+                    raise FaultRejected("Rejected by failure model")
+                if footprint.whole_piles and not (self._bridge_ready and self._bridge_ready()):
+                    raise RecoveryUnavailable("Bridge synchronization is not confirmed")
                 if footprint.slots_by_pile:
                     baseline = self._recovery_probe.pile_compute_baseline(counts)
                     if baseline is None:
@@ -336,7 +343,8 @@ class FaultEngine:
             ]
 
             def recovered(snap):
-                return not self._execution_pending(lease) and all(predicate(snap) for predicate in predicates)
+                return (not self._execution_pending(lease) and all(predicate(snap) for predicate in predicates)
+                        and (not footprint.whole_piles or self._bridge_ready()))
 
             lease = self._guard.reserve(
                 footprint, identity_key=target.identity_key(),

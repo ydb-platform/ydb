@@ -6,7 +6,7 @@ from ydb.tests.stability.nemesis.internal.orchestrator.orchestrator_warden_check
 from ydb.tests.stability.nemesis.internal.orchestrator.nemesis.chaos_state import ChaosOrchestratorStore
 from ydb.tests.stability.nemesis.internal.orchestrator.nemesis.boundary_scheduler import BoundaryNemesisScheduler
 from ydb.tests.stability.nemesis.internal.orchestrator.nemesis.fault_engine import FaultEngine
-from ydb.tests.stability.nemesis.internal.orchestrator.nemesis.runtime_topology import RuntimeNodePiles
+from ydb.tests.stability.nemesis.internal.orchestrator.nemesis.runtime_topology import RuntimeNodePiles, bridge_ready
 from ydb.tests.stability.nemesis.internal.orchestrator.nemesis.recovery_probe import RecoveryProbe
 from ydb.tests.stability.nemesis.internal.orchestrator.nemesis.failure_model import (
     ClusterTopologyModel,
@@ -257,6 +257,9 @@ def _initialize_app_body():
 
         engine = FaultEngine(
             guard=failure_guard, inventory=inventory,
+            bridge_ready=lambda: bridge_ready(
+                inventory, topology.pile_names,
+                lambda h: f"http://{orchestrator_router.agent_http_host(h)}:{orchestrator_router.mon_port}"),
             admission=LocalAdmission() if process_specs is not None else None,
             plan_inject=orchestrator_router.chaos_store.plan_inject_target,
             plan_extract=orchestrator_router.chaos_store.plan_extract_target,

@@ -12,6 +12,9 @@ using namespace NKikimr;
 TServiceControlServiceSettings::TServiceControlServiceSettings(TString endpoint, TStringBuf userAgentHint) {
     Endpoint = std::move(endpoint);
     UserAgentPrefix = BuildUserAgentPrefix(userAgentHint);
+    ResponseLog = NGrpcActorClient::EGrpcResponseLog::StatusCode;
+    // Setup and Revoke have no idempotency key. Resolver policies must not replay them.
+    Retries = NGrpcActorClient::EGrpcRetries::Disabled;
 }
 
 class TServiceControlService : public NActors::TActor<TServiceControlService>, public NActors::IActorExceptionHandler, NGrpcActorClient::TGrpcServiceClient<yandex::cloud::priv::iam::v1::ServiceControlService> {
@@ -25,7 +28,8 @@ class TServiceControlService : public NActors::TActor<TServiceControlService>, p
     };
 
     void Handle(TEvServiceControlService::TEvSetupDelegationRequest::TPtr& ev) {
-        MakeCall<TSetupDelegationRequest>(std::move(ev));
+        const auto deadline = ev->Get()->Deadline;
+        MakeCall<TSetupDelegationRequest>(std::move(ev), deadline);
     }
 
     struct TRevokeDelegationRequest : TGrpcRequest {
@@ -35,7 +39,8 @@ class TServiceControlService : public NActors::TActor<TServiceControlService>, p
     };
 
     void Handle(TEvServiceControlService::TEvRevokeDelegationRequest::TPtr& ev) {
-        MakeCall<TRevokeDelegationRequest>(std::move(ev));
+        const auto deadline = ev->Get()->Deadline;
+        MakeCall<TRevokeDelegationRequest>(std::move(ev), deadline);
     }
 
 public:

@@ -1588,6 +1588,8 @@ inline void TSingleClusterReadSessionImpl<false>::StopPartitionSessionImpl(
 template <>
 inline void TSingleClusterReadSessionImpl<false>::OnDirectReadDone(
     std::shared_ptr<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>> responses
+    // Ydb::Topic::StreamDirectReadMessage::DirectReadResponse&& response,
+    // TDeferredActions<false>& deferred
 ) {
     TDeferredActions<false> deferred;
     with_lock (Lock) {

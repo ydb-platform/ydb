@@ -102,6 +102,8 @@ TDirectReadSessionControlCallbacks::TDirectReadSessionControlCallbacks(TSingleCl
 
 void TDirectReadSessionControlCallbacks::OnDirectReadDone(
     std::shared_ptr<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>> responses
+    // Ydb::Topic::StreamDirectReadMessage::DirectReadResponse&& response,
+    // TDeferredActions<false>& deferred
 ) {
     std::shared_ptr<TReaderMetrics> readerMetrics;
     if (auto s = SingleClusterReadSessionContextPtr->LockShared()) {

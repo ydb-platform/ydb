@@ -1,4 +1,5 @@
 #include "dst_creator.h"
+#include "dst_alterer.h"
 #include "private_events.h"
 #include "topic_mirror.h"
 
@@ -96,8 +97,31 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         UNIT_ASSERT(ids.contains(0));
         UNIT_ASSERT(ids.contains(1));
         const auto& strategy = topic.GetPQTabletConfig().GetPartitionStrategy();
-        UNIT_ASSERT_VALUES_EQUAL(strategy.GetMinPartitionCount(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(strategy.GetMinPartitionCount(), 2);
         UNIT_ASSERT_VALUES_EQUAL(strategy.GetMaxPartitionCount(), 8);
+
+        NKikimrReplication::TConnectionParams connection;
+        connection.SetEndpoint(env.GetEndpoint());
+        connection.SetDatabase("/Root");
+        runtime.Register(CreateDstTopicAlterer(env.GetSender(), env.GetSchemeshardId("/Root/Dst"),
+            1, 1, env.GetPathId("/Root/Dst"), TReplication::EState::Ready,
+            TTopicMirrorSettings(connection, "/Root/Source", "replicator")));
+        const auto activated = runtime.GrabEdgeEvent<TEvPrivate::TEvAlterDstResult>(env.GetSender());
+        UNIT_ASSERT_C(activated->Get()->IsSuccess(), activated->Get()->Error);
+
+        const auto afterActivation = env.GetDescription("/Root/Dst");
+        const auto& activatedTopic = afterActivation.GetPathDescription().GetPersQueueGroup();
+        UNIT_ASSERT_VALUES_EQUAL(activatedTopic.PartitionsSize(), 2);
+        for (const auto& partition : activatedTopic.GetPartitions()) {
+            UNIT_ASSERT(ids.contains(partition.GetPartitionId()));
+            UNIT_ASSERT_VALUES_EQUAL(partition.ParentPartitionIdsSize(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(partition.ChildPartitionIdsSize(), 0);
+            UNIT_ASSERT(partition.GetStatus() == NKikimrPQ::ETopicPartitionStatus::Active);
+        }
+        const auto& activatedConfig = activatedTopic.GetPQTabletConfig();
+        UNIT_ASSERT(activatedConfig.GetPartitionConfig().HasMirrorFrom());
+        UNIT_ASSERT_VALUES_EQUAL(activatedConfig.GetPartitionStrategy().GetMinPartitionCount(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(activatedConfig.GetPartitionStrategy().GetMaxPartitionCount(), 8);
     }
 
     void SetImportState(TEnv<>& env, const TString& path,

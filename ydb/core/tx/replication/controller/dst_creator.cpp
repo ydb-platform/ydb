@@ -401,13 +401,13 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         }
 
         const auto& source = result.GetTopicDescription();
-        TopicRootPartitions = 0;
+        ui32 rootPartitions = 0;
         for (const auto& partition : source.GetPartitions()) {
             if (partition.GetParentPartitionIds().empty()) {
-                ++TopicRootPartitions;
+                ++rootPartitions;
             }
         }
-        if (TopicRootPartitions == 0) {
+        if (rootPartitions == 0) {
             return Error(NKikimrScheme::StatusInvalidParameter, "Source topic has no root partitions");
         }
 
@@ -417,6 +417,8 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         }
 
         auto request = BuildTopicMirrorRequest(source, TopicMirror.Config->GetConsumer());
+        // Create the source roots without triggering local splits when mirroring is activated.
+        request.mutable_partitioning_settings()->set_min_active_partitions(rootPartitions);
 
         request.set_path(CanonizePath(DstPath));
         TopicPreparer = Register(NPQ::NSchema::CreateCreateTopicActor(SelfId(), {
@@ -449,8 +451,6 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         }
 
         TxBody = std::move(response.ModifyScheme);
-
-        TxBody.MutableCreatePersQueueGroup()->SetTotalGroupCount(TopicRootPartitions);
 
         std::pair<TString, TString> path;
         TString error;
@@ -1355,7 +1355,6 @@ private:
     const TReplication::EState DesiredState;
     const TTopicMirrorSettings TopicMirror;
     ui32 TopicPartitionCount = 0;
-    ui32 TopicRootPartitions = 0;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
     TPathId DomainKey;

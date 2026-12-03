@@ -201,7 +201,7 @@ Y_UNIT_TEST_SUITE(KqpScalarHashJoin) {
                 UNIT_ASSERT_C(!ast.Contains("BlockHashJoinCore") && !ast.Contains("ScalarHashJoinCore"), ast);
 
                 const auto result = client.ExecuteQuery(query, TTxControl::BeginTx().CommitTx()).GetValueSync();
-                UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+                UNIT_ASSERT_C(result.IsSuccess(), query << "\n" << result.GetIssues().ToString());
                 // Keys 1 and 5 match once. Key 2 has two rows on each side before ANY.
                 UNIT_ASSERT_VALUES_EQUAL_C(result.GetResultSet(0).RowsCount(), leftAny && rightAny ? 3 : 4, query);
             }

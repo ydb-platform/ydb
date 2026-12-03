@@ -261,7 +261,8 @@ TString BuildPQConfigCommonPart(
     const TString& folderId,
     const TString& databaseId,
     const TString& databasePath,
-    const TString& monitoringProjectId
+    const TString& monitoringProjectId,
+    const NKikimrPQ::TPQTabletConfig::TDatabaseIdentity& identity
 ) {
     NKikimrPQ::TEvProposeTransaction record;
 
@@ -277,6 +278,7 @@ TString BuildPQConfigCommonPart(
         monitoringProjectId
     );
 
+    record.MutableConfig()->MutableTabletConfig()->MutableDatabaseIdentity()->CopyFrom(identity);
     return record.SerializeAsString();
 }
 
@@ -541,6 +543,15 @@ bool TConfigureParts::ProgressState(TOperationContext& context) {
     // Common parts of the pass, shared by all shard messages by refcount
     // (see the lifecycle comment in schemeshard__pipe_messages.h).
 
+    const auto domainId = context.SS->ResolvePathIdForDomain(topicPath.Base()->PathId);
+    NKikimrPQ::TPQTabletConfig::TDatabaseIdentity identity;
+    identity.SetSchemeShardId(context.SS->TabletID());
+    identity.SetDomainPathId(domainId.LocalPathId);
+    identity.SetTopicPathId(topicPath.Base()->PathId.LocalPathId);
+    identity.SetDatabasePath(TPath::Init(domainId, context.SS).PathString());
+    identity.SetCdcTopic(topicPath.Parent().IsCdcStream());
+    identity.SetAsyncReplication(identity.GetCdcTopic()
+        && topicPath.Parent().Base()->UserAttrs->Attrs.contains("__async_replication"));
     const TRcBuf configCommonPart = MakePipeMessageFragment(BuildPQConfigCommonPart(
         *pqGroup,
         topicName,
@@ -549,7 +560,8 @@ bool TConfigureParts::ProgressState(TOperationContext& context) {
         folderId,
         databaseId,
         databasePath,
-        monitoringProjectId
+        monitoringProjectId,
+        identity
     ));
 
     YDB_LOG_DEBUG_CTX(context.Ctx, "Common PersQueue tablet config for this pass",

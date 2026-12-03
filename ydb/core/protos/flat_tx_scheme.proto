@@ -483,6 +483,13 @@ message TDatabaseFreezeState {
     optional string Issue = 5;
     repeated uint64 Shards = 6;
     optional bool ParticipantsFixed = 7;
+    message TPqParticipant {
+        optional uint64 TabletId = 1;
+        optional uint64 TopicPathId = 2;
+        optional bool CdcTopic = 3;
+        optional bool AsyncReplication = 4;
+    }
+    repeated TPqParticipant PqParticipants = 8;
 }
 
 message TEvDatabaseFreeze {

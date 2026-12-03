@@ -18,6 +18,8 @@
 #include <ydb/core/tx/long_tx_service/public/events.h>
 #include <ydb/library/actors/interconnect/interconnect.h>
 
+#include <optional>
+
 namespace NKikimr {
 namespace NPQ {
 
@@ -38,7 +40,26 @@ class TPersQueue : public NKeyValue::TKeyValueFlat, public TLogPrefix {
         WRITE_STATE_COOKIE  = 4,
         WRITE_TX_COOKIE = 5,
         READ_TXS_COOKIE = 6,
+        WRITE_DATABASE_READ_ONLY_COOKIE = 7,
     };
+
+    NKikimrPQ::TDatabaseReadOnly DatabaseReadOnly;
+    std::optional<NKikimrPQ::TPQTabletConfig::TDatabaseIdentity> ResolvedDatabaseIdentity;
+    TString ResolvedDatabaseIdentityPath;
+    void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev, const TActorContext& ctx);
+    bool DatabaseReadOnlyPersisting = false;
+    bool DatabaseReadOnlyOpening = false;
+    THashSet<ui64> ClientMutationCookies;
+    ui64 DatabaseReadOnlyCookieBoundary = 0;
+    THashSet<TActorId> DatabaseReadOnlyDrainedPartitions;
+    bool IsDatabaseReadOnlyOperation(const NKikimrPQ::TPartitionOperation& operation) const;
+    bool HasDatabaseReadOnlyTransactions() const;
+    bool DrainDatabaseReadOnlyPartitions(const TActorContext& ctx);
+    void Handle(TEvPQ::TEvDatabaseReadOnlyDrainResult::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPersQueue::TEvDatabaseReadOnly::TPtr& ev, const TActorContext& ctx);
+    bool ReadDatabaseReadOnly(const NKikimrClient::TKeyValueResponse::TReadResult& read, const TActorContext& ctx);
+    void EndWriteDatabaseReadOnly(const NKikimrClient::TResponse& response, const TActorContext& ctx);
+    void NotifyPartitionsDatabaseReadOnly(const TActorContext& ctx);
 
     void CreatedHook(const TActorContext& ctx) override;
     bool HandleHook(STFUNC_SIG) override;
@@ -349,7 +370,7 @@ private:
     But we know for sure that all writes coming after the commit of the kafka transaction refer to the next transaction.
     That's why we queue them here till previous transaction is completely deleted (all supportive partitions are deleted and writeId is erased from TxWrites).
      */
-    THashMap<NKafka::TProducerInstanceId, std::vector<TEvPersQueue::TEvRequest::TPtr>, NKafka::TProducerInstanceIdHashFn> KafkaNextTransactionRequests;
+    THashMap<NKafka::TProducerInstanceId, std::vector<std::pair<ui64, TEvPersQueue::TEvRequest::TPtr>>, NKafka::TProducerInstanceIdHashFn> KafkaNextTransactionRequests;
 
     // PLANNED -> CALCULATING -> CALCULATED -> WAIT_RS -> EXECUTING -> EXECUTED
     THashMap<TDistributedTransaction::EState, TDeque<ui64>> TxsOrder;

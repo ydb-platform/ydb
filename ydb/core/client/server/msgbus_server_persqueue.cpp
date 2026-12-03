@@ -1059,6 +1059,8 @@ public:
 
             TAutoPtr<TEvPersQueue::TEvRequest> req(new TEvPersQueue::TEvRequest);
             req->Record.Swap(&RequestProto);
+            req->Record.MutablePartitionRequest()->ClearFromCdc();
+            req->Record.MutablePartitionRequest()->ClearKafkaApi();
             NTabletPipe::SendData(ctx, PQClient.back(), req.Release());
             return;
         }

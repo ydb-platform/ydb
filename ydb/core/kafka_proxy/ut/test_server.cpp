@@ -44,8 +44,8 @@ TTestServer<TKikimr, secure>::TTestServer(const TTestServerSettings& settings) {
 
     appConfig.MutableKafkaProxyConfig()->SetEnableKafkaProxy(true);
     appConfig.MutableKafkaProxyConfig()->SetListeningPort(Port);
-    appConfig.MutableKafkaProxyConfig()->SetMaxMessageSize(1024);
-    appConfig.MutableKafkaProxyConfig()->SetMaxInflightSize(2048);
+    appConfig.MutableKafkaProxyConfig()->SetMaxMessageSize(settings.MaxMessageSize.value_or(1024));
+    appConfig.MutableKafkaProxyConfig()->SetMaxInflightSize(settings.MaxMessageSize.value_or(1024) * 2);
     if (settings.EnableAutoTopicCreation) {
         appConfig.MutableKafkaProxyConfig()->SetAutoCreateTopicsEnable(true);
     }

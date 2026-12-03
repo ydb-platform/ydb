@@ -522,6 +522,57 @@ void CheckGlobalBarrier(TStage::EStage heldStage) {
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(SchemeShardDatabaseFreeze) {
+    Y_UNIT_TEST(TopicOnlyDatabaseWaitsForEveryTabletAndRecoversWorker) {
+        TFreezeEnv env;
+        TestCreatePQGroup(env.Runtime, env.Owner, ++env.TxId, env.Root, R"(
+            Name: "Topic"
+            TotalGroupCount: 2
+            PartitionPerTablet: 1
+            PQTabletConfig { PartitionConfig { LifetimeSeconds: 3600 } }
+        )");
+        env.Env.TestWaitNotification(env.Runtime, env.TxId, env.Owner);
+        THashSet<ui64> expected;
+        const auto description = DescribePath(env.Runtime, env.Owner, env.Path("Topic"));
+        for (const auto& partition : description.GetPathDescription().GetPersQueueGroup().GetPartitions()) {
+            expected.insert(partition.GetTabletId());
+        }
+        UNIT_ASSERT_VALUES_EQUAL(expected.size(), 2);
+        THashSet<ui64> acknowledged;
+        TBlockEvents<TEvPersQueue::TEvDatabaseReadOnlyResult> fence(env.Runtime, [&](const auto& ev) {
+            const auto& result = ev->Get()->Record;
+            if (result.GetEpoch() == 1 && result.GetReadOnly() && result.GetReady()) {
+                acknowledged.insert(result.GetTabletId());
+                return true;
+            }
+            return false;
+        });
+        env.CheckPending();
+        env.Runtime.WaitFor("all PQ fences", [&] { return acknowledged.size() == expected.size(); });
+        env.CheckPending();
+        TestMkDir(env.Runtime, ++env.TxId, env.Root, "NotAllowed", {NKikimrScheme::StatusPreconditionFailed});
+        TestCreatePQGroup(env.Runtime, env.Owner, ++env.TxId, env.Root, R"(
+            Name: "NotAllowedTopic"
+            TotalGroupCount: 1
+            PartitionPerTablet: 1
+            PQTabletConfig { PartitionConfig { LifetimeSeconds: 3600 } }
+        )", {NKikimrScheme::StatusPreconditionFailed});
+        RebootTablet(env.Runtime, env.Owner, env.Runtime.AllocateEdgeActor());
+        env.CheckPending();
+        fence.Stop().Unblock();
+        env.Wait(1, true);
+
+        TBlockEvents<TEvPersQueue::TEvDatabaseReadOnlyResult> open(env.Runtime, [](const auto& ev) {
+            return !ev->Get()->Record.GetReadOnly() && ev->Get()->Record.GetReady();
+        });
+        env.CheckPending(2, false);
+        env.Runtime.WaitFor("PQ thaw acknowledgement", [&] { return !open.empty(); });
+        env.CheckPending(2, false);
+        open.Stop().Unblock();
+        env.Wait(2, false);
+        TestMkDir(env.Runtime, ++env.TxId, env.Root, "Allowed");
+        env.Env.TestWaitNotification(env.Runtime, env.TxId, env.Owner);
+    }
+
     Y_UNIT_TEST(EmptyDatabaseAndEpochValidation) {
         TFreezeEnv env;
         UNIT_ASSERT_VALUES_EQUAL(env.Request(0, true).GetStatus(), ui32(Ydb::StatusIds::NOT_FOUND));

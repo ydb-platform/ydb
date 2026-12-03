@@ -255,7 +255,28 @@ struct TEvPQ {
         EvReplicationDataAck,
         EvPersistDone,
         EvEmitHeartbeat,
+        EvDatabaseReadOnlyDrain,
+        EvDatabaseReadOnlyDrainResult,
         EvEnd,
+    };
+
+    // Local to a PQ tablet. Probe the finite pre-fence cookie boundary,
+    // including work whose client response has already failed.
+    struct TEvDatabaseReadOnlyDrain : TEventLocal<TEvDatabaseReadOnlyDrain, EvDatabaseReadOnlyDrain> {
+        ui64 Epoch;
+        ui64 CookieBoundary;
+        bool AsyncReplication;
+        TEvDatabaseReadOnlyDrain(ui64 epoch, ui64 cookieBoundary, bool asyncReplication)
+            : Epoch(epoch), CookieBoundary(cookieBoundary), AsyncReplication(asyncReplication)
+        {}
+    };
+
+    struct TEvDatabaseReadOnlyDrainResult : TEventLocal<TEvDatabaseReadOnlyDrainResult, EvDatabaseReadOnlyDrainResult> {
+        ui64 Epoch;
+        bool Ready;
+        TEvDatabaseReadOnlyDrainResult(ui64 epoch, bool ready)
+            : Epoch(epoch), Ready(ready)
+        {}
     };
 
     struct TEvHandleWriteResponse : TEventLocal<TEvHandleWriteResponse, EvHandleWriteResponse> {

@@ -452,7 +452,7 @@ void TPersQueue::HandleConfigReadResponse(NKikimrClient::TResponse&& resp, const
 {
     bool ok =
         (resp.GetStatus() == NMsgBusProxy::MSTATUS_OK) &&
-        (resp.ReadResultSize() == 3) &&
+        (resp.ReadResultSize() == 4) &&
         (resp.HasSetExecutorFastLogPolicyResult()) &&
         (resp.GetSetExecutorFastLogPolicyResult().GetStatus() == NKikimrProto::OK);
     if (!ok) {
@@ -519,6 +519,9 @@ void TPersQueue::HandleTransactionsReadResponse(NKikimrClient::TResponse&& resp,
         return;
     }
 
+    if (!ReadDatabaseReadOnly(ConfigReadResponse.GetReadResult(3), ctx)) {
+        return;
+    }
     ReadTxInfo(ConfigReadResponse.GetReadResult(2), ctx);
     ReadConfig(ConfigReadResponse.GetReadResult(0), TransactionsReadResults, ctx);
     ReadTxWrites(ConfigReadResponse.GetReadResult(2), ctx);
@@ -626,6 +629,9 @@ void TPersQueue::CreateOriginalPartition(const NKikimrPQ::TPQTabletConfig& confi
                        std::forward_as_tuple(partitionId),
                        std::forward_as_tuple(actorId));
     ++OriginalPartitionsCount;
+    auto status = MakeHolder<TEvPQ::TEvSubDomainStatus>(SubDomainOutOfSpace);
+    status->Record.SetDatabaseReadOnly(DatabaseReadOnly.GetReadOnly());
+    ctx.Send(actorId, status.Release());
 }
 
 void TPersQueue::PopTxFromQueue()
@@ -872,6 +878,7 @@ void TPersQueue::EndReadConfig(const TActorContext& ctx)
     }
 
     ConfigInited = true;
+    NotifyPartitionsDatabaseReadOnly(ctx);
 
     InitializeMeteringSink(ctx);
 
@@ -1046,6 +1053,9 @@ void TPersQueue::Handle(TEvKeyValue::TEvResponse::TPtr& ev, const TActorContext&
         break;
     case READ_TXS_COOKIE:
         HandleTransactionsReadResponse(std::move(resp), ctx);
+        break;
+    case WRITE_DATABASE_READ_ONLY_COOKIE:
+        EndWriteDatabaseReadOnly(resp, ctx);
         break;
     case WRITE_STATE_COOKIE:
         EndWriteTabletState(resp, ctx);
@@ -1229,6 +1239,9 @@ void TPersQueue::Handle(TEvPQ::TEvInitComplete::TPtr& ev, const TActorContext& c
     auto& partition = GetPartitionInfo(partitionId);
     PQ_ENSURE(!partition.InitDone);
     partition.InitDone = true;
+    auto status = MakeHolder<TEvPQ::TEvSubDomainStatus>(SubDomainOutOfSpace);
+    status->Record.SetDatabaseReadOnly(DatabaseReadOnly.GetReadOnly());
+    ctx.Send(partition.Actor, status.Release());
 
     if (partitionId.IsSupportivePartition()) {
         for (auto& request : partition.PendingRequests) {
@@ -1294,6 +1307,7 @@ void TPersQueue::Handle(TEvPQ::TEvProxyResponse::TPtr& ev, const TActorContext& 
 void TPersQueue::FinishResponse(THashMap<ui64, TAutoPtr<TResponseBuilder>>::iterator it)
 {
     Counters->Percentile()[it->second->CounterId].IncrementFor((TAppData::TimeProvider->Now() - it->second->Timestamp).MilliSeconds());
+    ClientMutationCookies.erase(it->first);
     ResponseProxy.erase(it);
     Counters->Simple()[COUNTER_PQ_TABLET_INFLIGHT].Set(ResponseProxy.size());
 }
@@ -2556,7 +2570,7 @@ void TPersQueue::HandleEventForSupportivePartition(const ui64 responseCookie,
         // This branch happens when previous Kafka transaction has committed and we receive write for next one
         // after PQ has deleted supportive partition and before it has deleted writeId from TxWrites (tx has not transaitioned to DELETED state)
         LOG_D("GetOwnership request for the next Kafka transaction while previous is being deleted. Saving it till the complete delete of the previous tx.");
-        KafkaNextTransactionRequests[writeId.GetKafkaProducerInstanceId()].push_back(event);
+        KafkaNextTransactionRequests[writeId.GetKafkaProducerInstanceId()].emplace_back(responseCookie, event);
         return;
     } else if (TxWrites.contains(writeId) && TxWrites.at(writeId).Partitions.contains(originalPartitionId)) {
         //
@@ -2577,7 +2591,7 @@ void TPersQueue::HandleEventForSupportivePartition(const ui64 responseCookie,
             // This branch happens when previous Kafka transaction has committed and we receive write for next one
             // before PQ has deleted supportive partition for previous transaction
             LOG_D("GetOwnership request for the next Kafka transaction while previous is being deleted. Saving it till the complete delete of the previous tx.");
-            KafkaNextTransactionRequests[writeId.GetKafkaProducerInstanceId()].push_back(event);
+            KafkaNextTransactionRequests[writeId.GetKafkaProducerInstanceId()].emplace_back(responseCookie, event);
             return;
         }
 
@@ -2789,6 +2803,22 @@ void TPersQueue::Handle(TEvPersQueue::TEvRequest::TPtr& ev, const TActorContext&
                        error ? error->Reason : "Topic mutations are temporarily disabled", /*closeSession=*/error.has_value());
             return;
         }
+    }
+
+    const bool clientWrite = req.CmdWriteSize() > 0 && !ev->Get()->FromMirrorer
+        && !(DatabaseReadOnly.GetCdcTopic() && req.GetFromCdc());
+    const bool clientCommit = req.HasCmdSetClientOffset() && !ev->Get()->FromMirrorer && [&] {
+        const auto* consumer = GetConsumer(Config, req.GetCmdSetClientOffset().GetClientId());
+        return req.GetKafkaApi() || (!DatabaseReadOnly.GetAsyncReplication()
+            && (!consumer || consumer->GetType() != NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION));
+    }();
+    if ((DatabaseReadOnly.GetReadOnly() || DatabaseReadOnlyOpening) && (clientWrite || clientCommit)) {
+        ReplyError(ctx, responseCookie, NPersQueue::NErrorCode::PRECONDITION_FAILED,
+                   "Client modifications are disabled by DATA_READ_ONLY", true);
+        return;
+    }
+    if (clientWrite || clientCommit) {
+        ClientMutationCookies.insert(responseCookie);
     }
 
     if (req.HasWriteId()) {
@@ -3104,6 +3134,7 @@ void TPersQueue::Handle(TEvInterconnect::TEvNodeInfo::TPtr& ev, const TActorCont
     request->Record.AddCmdRead()->SetKey(KeyConfig());
     request->Record.AddCmdRead()->SetKey(KeyState());
     request->Record.AddCmdRead()->SetKey(KeyTxInfo());
+    request->Record.AddCmdRead()->SetKey("_database_read_only");
 
     request->Record.MutableCmdSetExecutorFastLogPolicy()
                 ->SetIsAllowed(AppData(ctx)->PQConfig.GetTactic() == NKikimrClient::TKeyValueRequest::MIN_LATENCY);
@@ -3195,10 +3226,16 @@ void TPersQueue::TryContinueKafkaWrites(const TMaybe<TWriteId> writeId, const TA
     if (writeId.Defined() && writeId->IsKafkaApiTransaction()) {
         auto it = KafkaNextTransactionRequests.find(writeId->GetKafkaProducerInstanceId());
         if (it != KafkaNextTransactionRequests.end()) {
-            for (auto& request : it->second) {
+            // The deferred request has not reached a partition yet. Dispose of
+            // its old proxy before re-entering admission with a fresh cookie.
+            auto requests = std::move(it->second);
+            KafkaNextTransactionRequests.erase(it);
+            for (auto& [cookie, request] : requests) {
+                if (auto proxy = ResponseProxy.find(cookie); proxy != ResponseProxy.end()) {
+                    FinishResponse(proxy);
+                }
                 Handle(request, ctx);
             }
-            KafkaNextTransactionRequests.erase(it);
         }
     }
 }
@@ -3282,7 +3319,9 @@ void TPersQueue::Handle(TEvPersQueue::TEvProposeTransaction::TPtr& ev, const TAc
     switch (event.GetTxBodyCase()) {
     case NKikimrPQ::TEvProposeTransaction::kData:
         if (const auto error = GetWriteModeError(Config);
-            (IsTopicMutateDisabled(ctx) || error)
+            (((DatabaseReadOnly.GetReadOnly() || DatabaseReadOnlyOpening) && AnyOf(event.GetData().GetOperations(),
+                [&](const auto& operation) { return IsDatabaseReadOnlyOperation(operation); }))
+                || IsTopicMutateDisabled(ctx) || error)
             && !Txs.contains(event.GetTxId())
             && !AnyOf(EvProposeTransactionQueue, [&](const auto& pending) {
                 return pending->GetRecord().GetTxId() == event.GetTxId();
@@ -6073,6 +6112,9 @@ bool TPersQueue::HandleHook(STFUNC_SIG)
     {
         HFuncTraced(TEvInterconnect::TEvNodeInfo, Handle);
         HFuncTraced(TEvPersQueue::TEvRequest, Handle);
+        HFuncTraced(TEvPersQueue::TEvDatabaseReadOnly, Handle);
+        HFuncTraced(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
+        HFuncTraced(TEvPQ::TEvDatabaseReadOnlyDrainResult, Handle);
         HFuncTraced(TEvPersQueue::TEvPartitionUpdateReadMetrics, Handle);
         HFuncTraced(TEvPersQueue::TEvOffsets, Handle);
         HFuncTraced(TEvPersQueue::TEvHasDataInfo, Handle);

@@ -46,8 +46,44 @@ namespace NKafka {
             Send(ev->Get()->ConnectionId, new TEvKafka::TEvResponse(ev->Get()->CorrelationId, response, EKafkaErrors::POLICY_VIOLATION));
             return;
         }
-        HandleTransactionalRequest<TTxnOffsetCommitResponseData>(ev, ctx);
+        const auto* request = ev->Get();
+        const TTransactionalRequest details(*request->Request->TransactionalId,
+            TProducerInstanceId(request->Request->ProducerId, request->Request->ProducerEpoch),
+            request->CorrelationId, request->ConnectionId);
+        if (auto error = GetTxnRequestError(details)) {
+            SendProducerFencedResponse<TTxnOffsetCommitResponseData>(request->Request, *error, details);
+            return;
+        }
+        const auto cookie = ++NextReadOnlyCheck;
+        TVector<TString> topics;
+        for (const auto& topic : request->Request->Topics) {
+            topics.emplace_back(topic.Name.value_or(""));
+        }
+        ctx.Register(NKikimr::NPQ::NDescriber::CreateDatabaseReadOnlyChecker(
+            request->DatabasePath, ctx.SelfID, cookie, std::move(topics)));
+        ReadOnlyChecks.emplace(cookie, std::move(ev));
     };
+
+    void TTransactionsCoordinator::Handle(NKikimr::NPQ::NDescriber::TEvDatabaseReadOnlyCheckResult::TPtr& ev,
+        const TActorContext& ctx)
+    {
+        auto pending = ReadOnlyChecks.find(ev->Cookie);
+        if (pending == ReadOnlyChecks.end()) {
+            return;
+        }
+        auto request = std::move(pending->second);
+        ReadOnlyChecks.erase(pending);
+        if (ev->Get()->Status != Ydb::StatusIds::SUCCESS || ev->Get()->ReadOnly
+            || !NKikimr::AppData(ctx)->FeatureFlags.GetEnableClientModifications())
+        {
+            const auto error = ev->Get()->Status != Ydb::StatusIds::SUCCESS
+                ? EKafkaErrors::COORDINATOR_NOT_AVAILABLE : EKafkaErrors::POLICY_VIOLATION;
+            auto response = NKafkaTransactions::BuildResponse<TTxnOffsetCommitResponseData>(request->Get()->Request, error);
+            Send(request->Get()->ConnectionId, new TEvKafka::TEvResponse(request->Get()->CorrelationId, response, error));
+            return;
+        }
+        HandleTransactionalRequest<TTxnOffsetCommitResponseData>(request, ctx);
+    }
 
     void TTransactionsCoordinator::Handle(TEvKafka::TEvEndTxnRequest::TPtr& ev, const TActorContext& ctx) {
         HandleTransactionalRequest<TEndTxnResponseData>(ev, ctx);

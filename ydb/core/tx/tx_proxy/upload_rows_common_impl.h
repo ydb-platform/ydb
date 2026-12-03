@@ -119,6 +119,11 @@ class TUploadRowsBase : public TActorBootstrapped<TUploadRowsBase<DerivedActivit
     using TBase = TActorBootstrapped<TUploadRowsBase<DerivedActivityType>>;
     using TThis = typename TBase::TThis;
 
+    enum class ETableResolve : ui64 {
+        Initial,
+        AfterPlacement,
+    };
+
     enum class EWakeupTags : ui64 {
         Timeout,
         Retry
@@ -244,7 +249,7 @@ public:
     void Bootstrap(const NActors::TActorContext& ctx) {
         StartTime = TAppData::TimeProvider->Now();
         OnBeforeStart(ctx);
-        ResolveTable(GetTable(), ctx);
+        ResolveTable(GetTable(), ETableResolve::Initial, ctx);
     }
 
     void Die(const NActors::TActorContext& ctx) override {
@@ -732,13 +737,15 @@ private:
         return res;
     }
 
-    void ResolveTable(const TString& table, const NActors::TActorContext& ctx) {
+    void ResolveTable(const TString& table, ETableResolve phase, const NActors::TActorContext& ctx) {
         // TODO: check all params;
         // Cerr << *Request->GetProtoRequest() << Endl;
 
         Span && Span.Event("ResolveTable", {{"table", table}});
 
-        AuditContextStart();
+        if (phase == ETableResolve::Initial) {
+            AuditContextStart();
+        }
 
         TAutoPtr<NSchemeCache::TSchemeCacheNavigate> request(new NSchemeCache::TSchemeCacheNavigate());
         request->DatabaseName = GetDatabase();
@@ -753,10 +760,12 @@ private:
         entry.SyncVersion = true;
         entry.ShowPrivatePath = AllowWriteToPrivateTable;
         request->ResultSet.emplace_back(entry);
-        ctx.Send(SchemeCache, new TEvTxProxySchemeCache::TEvNavigateKeySet(request), 0, 0, Span.GetTraceId());
+        ctx.Send(SchemeCache, new TEvTxProxySchemeCache::TEvNavigateKeySet(request), 0, static_cast<ui64>(phase), Span.GetTraceId());
 
-        TimeoutTimerActorId = CreateLongTimer(ctx, Timeout,
-            new IEventHandle(ctx.SelfID, ctx.SelfID, new TEvents::TEvWakeup(static_cast<ui64>(EWakeupTags::Timeout))));
+        if (phase == ETableResolve::Initial) {
+            TimeoutTimerActorId = CreateLongTimer(ctx, Timeout,
+                new IEventHandle(ctx.SelfID, ctx.SelfID, new TEvents::TEvWakeup(static_cast<ui64>(EWakeupTags::Timeout))));
+        }
 
         TBase::Become(&TThis::StateWaitResolveTable);
     }
@@ -801,6 +810,15 @@ private:
 
         if (entry.Status != NSchemeCache::TSchemeCacheNavigate::EStatus::Ok) {
             return ReplyWithError(entry.Status, ctx);
+        }
+
+        if (ev->Cookie == static_cast<ui64>(ETableResolve::AfterPlacement)) {
+            // Admission resumed. The prepared upload schema belongs to the original table version.
+            if (entry.TableId != ResolveNamesResult->ResultSet.front().TableId) {
+                return ReplyWithError(Ydb::StatusIds::SCHEME_ERROR, "Table changed during workload manager admission", ctx);
+            }
+            ResolveNamesResult.reset(ev->Get()->Request.Release());
+            return ContinueAfterResolve(ctx);
         }
 
         TableKind = entry.Kind;
@@ -883,6 +901,12 @@ private:
             return false;
         }
 
+        TString accessError;
+        if (!CheckAccess(accessError)) {
+            ReplyWithError(Ydb::StatusIds::UNAUTHORIZED, accessError, ctx);
+            return true;
+        }
+
         SessionId = NWorkloadManager::CreateSessionId("bulk-upsert");
         Span && Span.Event("WorkloadManagerAdmission", {{"pool_id", WorkloadManagerContext.PoolId}});
         ctx.Send(NWorkloadManager::MakeServiceId(ctx.SelfID.NodeId()),
@@ -912,7 +936,7 @@ private:
             WorkloadManagerContext.PoolId = response.PoolId;
             PoolConfig = response.PoolConfig;
         }
-        ContinueAfterResolve(ctx);
+        ResolveTable(GetTable(), ETableResolve::AfterPlacement, ctx);
     }
 
     void HandleWorkloadManagerUndelivered(TEvents::TEvUndelivered::TPtr& ev, const TActorContext& ctx) {
@@ -924,7 +948,7 @@ private:
             {"logPrefix", LogPrefix()}, {"poolId", WorkloadManagerContext.PoolId});
         WorkloadManagerContext = {};
         WorkloadManagerCleanupRequired = false;
-        ContinueAfterResolve(ctx);
+        ResolveTable(GetTable(), ETableResolve::AfterPlacement, ctx);
     }
 
     void ContinueAfterResolve(const TActorContext& ctx) {

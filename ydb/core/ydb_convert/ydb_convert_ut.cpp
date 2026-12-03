@@ -1254,12 +1254,24 @@ Y_UNIT_TEST_SUITE(ConvertDirectoryEntryTest) {
     Y_UNIT_TEST(DatabaseRootVersion) {
         NKikimrSchemeOp::TPathDescription from;
         from.MutableSelf()->SetPathType(NKikimrSchemeOp::EPathTypeDir);
+        from.MutableSelf()->SetPathId(1);
         from.MutableDomainDescription()->SetDatabaseSchemaVersion(42);
 
         Ydb::Scheme::Entry to;
         ConvertDirectoryEntry(from, &to, false);
         UNIT_ASSERT(to.has_version());
         UNIT_ASSERT_VALUES_EQUAL(to.version(), 42);
+    }
+
+    Y_UNIT_TEST(NoVersionOnPathBelowRootFromOlderSchemeShard) {
+        NKikimrSchemeOp::TPathDescription from;
+        from.MutableSelf()->SetPathType(NKikimrSchemeOp::EPathTypeTable);
+        from.MutableSelf()->SetPathId(42);
+        from.MutableDomainDescription()->SetDatabaseSchemaVersion(7);
+
+        Ydb::Scheme::Entry to;
+        ConvertDirectoryEntry(from, &to, false);
+        UNIT_ASSERT(!to.has_version());
     }
 
     Y_UNIT_TEST(NoVersionWithoutDatabaseSchemaVersion) {

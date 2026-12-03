@@ -1078,6 +1078,8 @@ Y_UNIT_TEST_SUITE(TGRpcYdbTest) {
             Ydb::Scheme::ListDirectoryResult result;
             response.operation().result().UnpackTo(&result);
             result.mutable_self()->clear_created_at(); // variadic part
+            UNIT_ASSERT(result.self().has_version());
+            result.mutable_self()->clear_version(); // the database schema version moves with every scheme change
             for (auto& child : *result.mutable_children()) {
                 child.clear_created_at();
             }

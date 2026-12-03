@@ -1,7 +1,7 @@
 PY3TEST()
 
 PY_SRCS(
-    replay_ut_lib.py
+    helpers.py
 )
 
 TEST_SRCS(

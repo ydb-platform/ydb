@@ -12,7 +12,7 @@ and assert the mismatch diagnostic is absent (local Success stays true on mismat
 import json
 import unittest
 
-from replay_ut_lib import (
+from helpers import (
     EMPTY_PLAN,
     LOCAL_BINARY,
     PLAN_MISMATCH_MARKER,

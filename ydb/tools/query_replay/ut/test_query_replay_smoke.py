@@ -1,7 +1,7 @@
 import json
 import unittest
 
-from replay_ut_lib import (
+from helpers import (
     GUC_MARKER_USER,
     GUC_SETTINGS,
     LOCAL_BINARY,

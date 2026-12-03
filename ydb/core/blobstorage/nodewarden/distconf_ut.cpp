@@ -9377,7 +9377,7 @@ selector_config: []
 
     enum class EBoardHealAdvance { None, Confirmed, LostReplies };
 
-    void CheckBridgeBoardFullSelfHeal(EBoardHealAdvance advanceCase) {
+    void CheckBridgeBoardFullSelfHeal(EBoardHealAdvance advanceCase, bool migrateSelection = false) {
         TCommitConfirmationFixture fixture(false);
         fixture.Config.MutableSelfManagementConfig()->SetAutomaticStateStorageManagement(false);
         fixture.Config.MutableSelfManagementConfig()->SetAutomaticStateStorageBoardManagement(true);
@@ -9392,6 +9392,15 @@ selector_config: []
         makeConfig(fixture.Config.MutableStateStorageConfig(), 1, 7);
         makeConfig(fixture.Config.MutableStateStorageBoardConfig(), 2, 3);
         makeConfig(fixture.Config.MutableSchemeBoardConfig(), 3, 5);
+        if (migrateSelection) {
+            // The missing selection policy is the only reason to migrate this healthy Board.
+            auto* group = fixture.Config.MutableStateStorageBoardConfig()->MutableRing();
+            group->SetNToSelect(3);
+            group->ClearRing();
+            for (ui32 nodeId : {1, 2, 3}) {
+                group->AddRing()->AddNode(nodeId);
+            }
+        }
         NStorage::TDistributedConfigKeeper::UpdateFingerprint(&fixture.Config);
         const auto beforeConversion = fixture.Config;
         auto& runtime = fixture.Runtime;
@@ -9450,6 +9459,13 @@ selector_config: []
                     UNIT_ASSERT_C(!config.HasStateStorageConfig(), config.DebugString());
                     UNIT_ASSERT_C(!config.HasSchemeBoardConfig(), config.DebugString());
                     UNIT_ASSERT_C(config.HasStateStorageBoardConfig(), config.DebugString());
+                    if (migrateSelection && reconfigurationRequests.empty()) {
+                        const auto& board = config.GetStateStorageBoardConfig();
+                        UNIT_ASSERT_VALUES_EQUAL(board.RingGroupsSize(), 2);
+                        UNIT_ASSERT(!board.GetRingGroups(0).GetUseRingIndexForNodeSelection());
+                        UNIT_ASSERT(board.GetRingGroups(1).GetUseRingIndexForNodeSelection());
+                        UNIT_ASSERT(board.GetRingGroups(1).GetWriteOnly());
+                    }
                     reconfigurationRequests.push_back(runtime.GetClock());
                 }
             }
@@ -9482,12 +9498,17 @@ selector_config: []
         if (loseAdvanceReplies) {
             CheckStaysConverged(runtime, fixture.Keepers);
         }
+        if (migrateSelection) {
+            UNIT_ASSERT(runtime.WrapInActorContext(fixture.Keepers.front(), [](IActor*) {
+                AppData()->FeatureFlags.SetEnableStateStorageRingIndexSelection(true);
+            }));
+        }
         edge = runtime.AllocateEdgeActor(1);
         auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
         auto *command = request->Record.MutableSelfHealNodesStateUpdate();
         command->SetEnableSelfHealStateStorage(true);
         command->SetWaitForConfigStep(1);
-        command->SetPileupReplicas(true);
+        command->SetPileupReplicas(!migrateSelection);
         command->SetOverrideRingsCount(3);
         command->SetOverrideReplicasInRingCount(1);
         for (ui32 nodeId : {1, 2, 3}) {
@@ -9528,11 +9549,27 @@ selector_config: []
         UNIT_ASSERT(!committed.GetStateStorageBoardConfig().HasRing());
         UNIT_ASSERT_VALUES_EQUAL(committed.GetStateStorageBoardConfig().RingGroupsSize(), 1);
         const auto& boardGroup = committed.GetStateStorageBoardConfig().GetRingGroups(0);
+        UNIT_ASSERT_VALUES_EQUAL(boardGroup.GetUseRingIndexForNodeSelection(), migrateSelection);
         UNIT_ASSERT_VALUES_EQUAL(boardGroup.GetNToSelect(), 3);
         UNIT_ASSERT_VALUES_EQUAL(boardGroup.RingSize(), 3);
         UNIT_ASSERT_EQUAL(TBridgePileId::FromProto(&boardGroup,
             &NKikimrConfig::TStateStorageConfig::TRing::GetBridgePileId), TBridgePileId::FromPileIndex(0));
         CheckDurableConfigConverges(fixture, committed);
+        if (migrateSelection) {
+            UNIT_ASSERT(runtime.WrapInActorContext(fixture.Keepers.front(), [](IActor*) {
+                AppData()->FeatureFlags.SetEnableStateStorageRingIndexSelection(false);
+            }));
+            auto query = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
+            query->Record.MutableGetStateStorageConfig()->SetRecommended(true);
+            const auto response = InvokeKeeper(runtime, fixture.Keepers.front(), std::move(query));
+            const auto& recommended = response->Get()->Record.GetStateStorageConfig().GetStateStorageBoardConfig();
+            UNIT_ASSERT_VALUES_EQUAL(recommended.RingGroupsSize(), 1);
+            UNIT_ASSERT(recommended.GetRingGroups(0).GetUseRingIndexForNodeSelection());
+        }
+    }
+
+    Y_UNIT_TEST(SelfHealMigratesHealthyBoardToRingIndexSelection) {
+        CheckBridgeBoardFullSelfHeal(EBoardHealAdvance::None, true);
     }
 
     Y_UNIT_TEST(BridgeBoardFullSelfHealLeavesDisabledSubsystemsUnchanged) {

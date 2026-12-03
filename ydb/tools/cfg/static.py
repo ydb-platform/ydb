@@ -1782,6 +1782,8 @@ class StaticConfigGenerator(object):
         ss_cfg = domains_cfg.StateStorage.add(SSId=ssid)
         n_to_select = ss.get("n_to_select", self.__n_to_select)
         ss_cfg.Ring.NToSelect = n_to_select
+        if ss.get("use_ring_index_for_node_selection", False):
+            ss_cfg.Ring.UseRingIndexForNodeSelection = True
         if n_to_select % 2 != 1:
             raise RuntimeError("Invalid n to select %d, should be odd!" % n_to_select)
         return ss_cfg

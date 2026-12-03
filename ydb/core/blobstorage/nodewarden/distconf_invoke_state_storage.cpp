@@ -1,6 +1,7 @@
 #include "distconf_invoke.h"
 #include "distconf_selfheal.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/base/statestorage.h>
 #include <ydb/core/base/nodestate.h>
 #include <ydb/core/config/validation/validators.h>
@@ -15,6 +16,22 @@ namespace NKikimr::NStorage {
         const NKikimrBlobStorage::TStorageConfig& config = *Self->StorageConfig;
         bool result = true;
         std::unordered_set<ui32> usedNodes;
+        const bool enableRingIndexSelection = AppData()->FeatureFlags.GetEnableStateStorageRingIndexSelection();
+        const auto setSelectionPolicy = [&](const auto& current, auto& recommended) {
+            // Disabling automatic adoption must preserve the policy of already migrated piles.
+            std::unordered_set<ui32> migratedPiles;
+            for (const auto& group : current.GetRingGroups()) {
+                if (group.GetUseRingIndexForNodeSelection()) {
+                    migratedPiles.insert(group.GetBridgePileId());
+                }
+            }
+            for (auto& group : *recommended.MutableRingGroups()) {
+                if (enableRingIndexSelection || current.GetRing().GetUseRingIndexForNodeSelection()
+                        || migratedPiles.contains(group.GetBridgePileId())) {
+                    group.SetUseRingIndexForNodeSelection(true);
+                }
+            }
+        };
 
 #define GENERATE_CONFIG(NAME) \
     { \
@@ -25,6 +42,9 @@ namespace NKikimr::NStorage {
         } \
         const bool automaticManagement = !Self->Cfg->SelfManagementConfig || Self->Cfg->SelfManagementConfig->GetAutomatic##NAME##Management(); \
         result &= Self->GenerateStateStorageConfig(currentConfig->Mutable##NAME##Config(), config, usedNodes, nodesToUse, &config.Get##NAME##Config(), automaticManagement, overrideReplicasInRingCount, overrideRingsCount, replicasSpecificVolume); \
+        if (automaticManagement) { \
+            setSelectionPolicy(config.Get##NAME##Config(), *currentConfig->Mutable##NAME##Config()); \
+        } \
         if (pileupReplicas) { \
             usedNodes.clear(); \
         } \
@@ -228,7 +248,7 @@ namespace NKikimr::NStorage {
             for (ui32 ringGroupIdx : xrange(oldSSInfo->RingGroups.size())) {
                 auto& oldRg = oldSSInfo->RingGroups[ringGroupIdx];
                 auto& newRg = newSSInfo->RingGroups[ringGroupIdx];
-                if (oldRg.NToSelect != newRg.NToSelect || oldRg.Rings.size() != newRg.Rings.size()) {
+                if (!oldRg.SameSelectionParameters(newRg)) {
                     return ReconfigType::FULL;
                 }
                 for (ui32 j : xrange(oldRg.Rings.size())) {

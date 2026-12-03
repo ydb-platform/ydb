@@ -445,6 +445,61 @@ Y_UNIT_TEST_SUITE(TStateStorageConfig) {
         UNIT_ASSERT(StabilityRun(13, 9, 8, true) == 5026957911653120252ULL);
     }
 
+    Y_UNIT_TEST(RingIndexSelectionIsStableAcrossReplicaReplacement) {
+        NKikimrConfig::TStateStorageConfig config;
+        auto* group = config.MutableRing();
+        group->SetUseRingIndexForNodeSelection(true);
+        group->SetNToSelect(5);
+        for (ui32 i : xrange(5)) {
+            auto* ring = group->AddRing();
+            ring->SetUseRingSpecificNodeSelection(true); // the group policy takes precedence
+            for (ui32 j : xrange(4)) {
+                ring->AddNode(1 + 4 * i + j);
+            }
+        }
+
+        // Exercise both serializations and compare a partial walk to the full group.
+        NKikimrConfig::TStateStorageConfig partialConfig;
+        partialConfig.AddRingGroups()->CopyFrom(*group);
+        partialConfig.MutableRingGroups(0)->SetNToSelect(3);
+        auto replacedConfig = config;
+        replacedConfig.MutableRing()->MutableRing(1)->SetNode(2, 100);
+
+        for (auto build : {BuildStateStorageInfo, BuildStateStorageBoardInfo, BuildSchemeBoardInfo}) {
+            const auto full = build(config);
+            const auto partial = build(partialConfig);
+            const auto replaced = build(replacedConfig);
+            TStateStorageInfo::TSelection before, after, subset;
+            // Routing is shared by nodes running different binary versions during an upgrade.
+            full->SelectReplicas(42, &before, 0);
+            const ui32 expectedNodes[] = {2, 5, 12, 16, 20};
+            UNIT_ASSERT_VALUES_EQUAL(before.Sz, std::size(expectedNodes));
+            for (ui32 i : xrange(before.Sz)) {
+                UNIT_ASSERT_VALUES_EQUAL(before.SelectedReplicas[i].NodeId(), expectedNodes[i]);
+            }
+            THashSet<std::pair<ui32, ui32>> firstTwoRings;
+            for (ui64 key : xrange(1024)) {
+                full->SelectReplicas(key, &before, 0);
+                replaced->SelectReplicas(key, &after, 0);
+                partial->SelectReplicas(key, &subset, 0);
+                firstTwoRings.emplace(before.SelectedReplicas[0].NodeId(), before.SelectedReplicas[1].NodeId());
+                for (ui32 i : xrange(before.Sz)) {
+                    const auto& oldReplica = before.SelectedReplicas[i];
+                    if (oldReplica.NodeId() == 7) {
+                        UNIT_ASSERT_VALUES_EQUAL(after.SelectedReplicas[i].NodeId(), 100u);
+                    } else {
+                        UNIT_ASSERT_EQUAL(after.SelectedReplicas[i], oldReplica);
+                    }
+                }
+                for (const auto& replica : subset) {
+                    const ui32 ringIdx = (replica.NodeId() - 1) / 4;
+                    UNIT_ASSERT_EQUAL(replica, before.SelectedReplicas[ringIdx]);
+                }
+            }
+            UNIT_ASSERT_VALUES_EQUAL(firstTwoRings.size(), 16u);
+        }
+    }
+
     Y_UNIT_TEST(TestReplicaSelectionUniqueCombinations) {
         UNIT_ASSERT_DOUBLES_EQUAL(UniqueCombinationsRun(13, 3, 1, false), 0.000205, 1e-7);
         UNIT_ASSERT_DOUBLES_EQUAL(UniqueCombinationsRun(13, 3, 3, false), 0.000518, 1e-7);

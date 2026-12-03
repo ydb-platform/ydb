@@ -234,6 +234,8 @@ message TStateStorageConfig {
         optional uint32 RingGroupActorIdOffset = 8 [default = 0]; // used for ActorId difference for multiple replicas on one node
         optional uint32 BridgePileId = 9; // bridge pile id for this ring group when bridge mode is enabled
         optional EPileState PileState = 10; // state for this ring group's pile
+        // Ring group setting. Overrides UseRingSpecificNodeSelection on its rings.
+        optional bool UseRingIndexForNodeSelection = 11 [default = false];
     }
 
     optional uint32 SSId = 1 [default = 1];

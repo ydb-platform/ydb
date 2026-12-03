@@ -482,6 +482,10 @@ TString ValidateStateStorageConfig(
                 if (ring.RingSize()) {
                     return TStringBuilder() << configName << ' ' << name << " has too deep nested ring declaration";
                 }
+                if (ring.HasUseRingIndexForNodeSelection()) {
+                    return TStringBuilder() << configName << ' ' << name
+                        << " UseRingIndexForNodeSelection must be set on the ring group";
+                }
                 if (ring.HasRingGroupActorIdOffset()) {
                     return TStringBuilder() << configName << ' ' << name
                         << " RingGroupActorIdOffset should be used in ring group level, not ring";
@@ -548,10 +552,8 @@ TString ValidateStateStorageConfig(
         auto fromInfo = BuildStateStorageInfo(oldSSConfig);
         auto &fromInfoGroup = fromInfo->RingGroups[0];
         auto &toInfoGroup = toInfo->RingGroups[0];
-        if (fromInfoGroup.Rings.size() != toInfoGroup.Rings.size()
-            || fromInfoGroup.NToSelect != toInfoGroup.NToSelect
-            || toInfoGroup.WriteOnly) {
-             return TStringBuilder() << name << " NToSelect/rings differs or writeOnly"
+        if (!fromInfoGroup.SameSelectionParameters(toInfoGroup) || toInfoGroup.WriteOnly) {
+             return TStringBuilder() << name << " NToSelect/rings differs, node selection differs or writeOnly"
                 << " from# " << SingleLineProto(oldSSConfig)
                 << " to# " << SingleLineProto(newSSConfig);
         }
@@ -626,9 +628,7 @@ TString ValidateStateStorageConfig(
             for (ui32 groupIndex : xrange(oldSSInfo->RingGroups.size())) {
                 const auto& oldGroup = oldSSInfo->RingGroups[groupIndex];
                 const auto& newGroup = newSSInfo->RingGroups[groupIndex];
-                if (oldGroup.Rings.size() != newGroup.Rings.size()
-                        || oldGroup.NToSelect != newGroup.NToSelect
-                        || oldGroup.WriteOnly != newGroup.WriteOnly) {
+                if (!oldGroup.SameSelectionParameters(newGroup) || oldGroup.WriteOnly != newGroup.WriteOnly) {
                     return TStringBuilder() << name << " ring group #" << groupIndex
                         << " selection or writeOnly differs";
                 }

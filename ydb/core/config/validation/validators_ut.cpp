@@ -461,6 +461,26 @@ Y_UNIT_TEST_SUITE(StateStorageConfigValidation) {
         UNIT_ASSERT(res.empty());
     }
 
+    Y_UNIT_TEST(RingIndexSelectionRequiresNewGroup) {
+        NKikimrConfig::TStateStorageConfig current;
+        FillRing(current.MutableRing());
+        auto changed = current;
+        changed.MutableRing()->SetUseRingIndexForNodeSelection(true);
+        UNIT_ASSERT(!ValidateStateStorageConfig("SchemeBoard", current, changed).empty());
+
+        current.ClearRing();
+        FillRing(current.AddRingGroups());
+        auto* other = current.AddRingGroups();
+        FillRing(other);
+        other->SetRingGroupActorIdOffset(32);
+        changed = current;
+        changed.MutableRingGroups(1)->SetUseRingIndexForNodeSelection(true);
+        for (bool reassign : {false, true}) {
+            UNIT_ASSERT(ValidateStateStorageConfig("SchemeBoard", current, current, reassign).empty());
+            UNIT_ASSERT(!ValidateStateStorageConfig("SchemeBoard", current, changed, reassign).empty());
+        }
+    }
+
     Y_UNIT_TEST(SelectionBoundsForSuppliedSections) {
         for (bool selfManagement : {false, true}) {
             for (ui32 section : xrange<ui32>(4)) {

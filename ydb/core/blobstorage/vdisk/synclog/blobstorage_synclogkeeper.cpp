@@ -218,14 +218,14 @@ namespace NKikimr {
 
             void Handle(TEvSyncLogDiskOutOfSpace::TPtr &ev, const TActorContext &ctx) {
                 auto *msg = ev->Get();
-                YDB_LOG_NOTICE_CTX_COMP(ctx, BS_SYNCLOG, VDISKP(SlCtx->VCtx->VDiskLogPrefix, "KEEPER: TEvSyncLogDiskOutOfSpace: disposing disk sync log;" " allocatedChunks# %s", FormatList(msg->AllocatedChunks).data()));
+                YDB_LOG_NOTICE_CTX_COMP(ctx, BS_SYNCLOG, VDISKP(SlCtx->VCtx->VDiskLogPrefix, "KEEPER: TEvSyncLogDiskOutOfSpace: disposing disk sync log; writtenChunks# %s chunksToDelete# %s", FormatList(msg->WrittenChunks).data(), FormatList(msg->ChunksToDelete).data()));
 
                 Sublog.Log() << ToStringLocalTimeUpToSeconds(ctx.Now())
                     << " Disk sync log disposed due to OUT_OF_SPACE\n";
 
                 // committer aborted the commit
                 CommitterId = TActorId();
-                KeepState.DisposeDiskSyncLog(std::move(msg->AllocatedChunks));
+                KeepState.DisposeDiskSyncLog(*msg);
 
                 // start the disposal commit (and any other delayed actions)
                 PerformActions(ctx);
@@ -233,6 +233,9 @@ namespace NKikimr {
 
             void Handle(TEvSyncLogSnapshot::TPtr &ev, const TActorContext &ctx) {
                 ++SlCtx->IFaceMonGroup.SyncLogGetSnapshot();
+                if (const auto& peer = ev->Get()->PeerRead) {
+                    KeepState.NotePeerReadSnapshot(peer->OrderNumber, peer->SyncedLsn);
+                }
                 auto snap = KeepState.GetSyncLogSnapshot();
                 TString sublogContent;
                 if (ev->Get()->IntrospectionInfo)
@@ -305,6 +308,12 @@ namespace NKikimr {
                 KeepState.ProcessLocalSyncData(orderNumber, ev->Get()->Data);
             }
 
+            void Handle(const TEvSyncLogReserveFullSync::TPtr& ev) {
+                const auto* msg = ev->Get();
+                const bool reserved = KeepState.ReserveFullSync(msg->OrderNumber, msg->Lsn);
+                Send(ev->Sender, new TEvSyncLogReserveFullSyncResult(reserved), 0, ev->Cookie);
+            }
+
             void Handle(const TEvSyncLogUpdateNeighbourSyncedLsn::TPtr& ev) {
                 KeepState.UpdateNeighbourSyncedLsn(ev->Get()->OrderNumber, ev->Get()->SyncedLsn);
             }
@@ -338,6 +347,7 @@ namespace NKikimr {
                 hFunc(TEvPhantomFlagStorageGetSnapshot, Handle)
                 hFunc(TEvPhantomFlagStorageCommitData, Handle)
                 hFunc(TEvLocalSyncData, Handle)
+                hFunc(TEvSyncLogReserveFullSync, Handle)
                 hFunc(TEvSyncLogUpdateNeighbourSyncedLsn, Handle)
                 cFunc(TEvents::TEvWakeup::EventType, UpdateCounters)
                 hFunc(NPDisk::TEvChunkForgetResult, [&](auto&) {});

@@ -6845,7 +6845,7 @@ private:
 
     std::shared_ptr<NKikimr::NMiniKQL::TScopedAlloc> Alloc;
     std::shared_ptr<NMiniKQL::TTypeEnvironment> TypeEnv;
-    NKikimr::NMiniKQL::TMemoryUsageInfo MemInfo;
+    NKikimr::NMiniKQL::TMemoryUsageHolder MemInfo;
     std::shared_ptr<NMiniKQL::THolderFactory> HolderFactory;
 
     struct TAckMessage {

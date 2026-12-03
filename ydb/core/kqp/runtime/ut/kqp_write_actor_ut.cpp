@@ -188,7 +188,7 @@ private:
     TCallbacks& Callbacks;
     const ETableKind Kind;
     std::shared_ptr<TScopedAlloc> Alloc;
-    TMemoryUsageInfo MemoryInfo;
+    TMemoryUsageHolder MemoryInfo;
     THolderFactory HolderFactory;
     TTypeEnvironment TypeEnv;
     IDqComputeActorAsyncOutput* Sink = nullptr;
@@ -467,7 +467,7 @@ Y_UNIT_TEST_SUITE(KqpDirectWriteActor) {
         i64 memoryLimit = 0;
         {
             auto alloc = std::make_shared<TScopedAlloc>(__LOCATION__);
-            TMemoryUsageInfo memoryInfo("KqpDirectWriteActorTest");
+            TMemoryUsageHolder memoryInfo("KqpDirectWriteActorTest");
             THolderFactory holderFactory(alloc->Ref(), memoryInfo);
             const auto settings = MakeSettings();
             const TVector<NKikimrKqp::TKqpColumnMetadataProto> columns(settings.GetColumns().begin(), settings.GetColumns().end());

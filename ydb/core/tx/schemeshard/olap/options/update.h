@@ -1,20 +1,17 @@
 #pragma once
 #include <ydb/core/protos/flat_scheme_op.pb.h>
+
 #include <ydb/core/tx/columnshard/data_accessor/abstract/constructor.h>
 #include <ydb/core/tx/columnshard/engines/storage/optimizer/abstract/optimizer.h>
 #include <ydb/core/tx/schemeshard/olap/common/common.h>
 
 #include <ydb/library/accessor/accessor.h>
 
-#include <util/string/builder.h>
+#include <set>
 
 namespace NKikimr::NSchemeShard {
 
 class TOlapOptionsUpdate {
-public:
-    using TRequestedOptions = NKikimrSchemeOp::TColumnTableRequestedOptions;
-    using EOption = TRequestedOptions::EOption;
-
 private:
     YDB_ACCESSOR(bool, SchemeNeedActualization, false);
     YDB_ACCESSOR_DEF(std::optional<bool>, TieringNeedActualization);
@@ -25,8 +22,8 @@ private:
     YDB_ACCESSOR_DEF(std::optional<ui64>, InsertOptionsBuildIndexesMinBlobBytes);
     YDB_ACCESSOR_DEF(NOlap::NStorageOptimizer::TOptimizerPlannerConstructorContainer, CompactionPlannerConstructor);
     YDB_ACCESSOR_DEF(NOlap::NDataAccessorControl::TMetadataManagerConstructorContainer, MetadataManagerConstructor);
-    YDB_READONLY_DEF(std::set<EOption>, ResetOptions);
-
+    // option names as they came in the request, checked when the update is applied
+    YDB_READONLY_DEF(std::set<TString>, ResetOptions);
 public:
     bool Parse(const NKikimrSchemeOp::TAlterColumnTableSchema& alterRequest, IErrorCollector& errors) {
         SchemeNeedActualization = alterRequest.GetOptions().GetSchemeNeedActualization();
@@ -44,8 +41,7 @@ public:
             CacheBlobsAfterWrite = alterRequest.GetOptions().GetCacheBlobsAfterWrite();
         }
         if (alterRequest.GetOptions().HasMetadataManagerConstructor()) {
-            auto container = NOlap::NDataAccessorControl::TMetadataManagerConstructorContainer::BuildFromProto(
-                alterRequest.GetOptions().GetMetadataManagerConstructor());
+            auto container = NOlap::NDataAccessorControl::TMetadataManagerConstructorContainer::BuildFromProto(alterRequest.GetOptions().GetMetadataManagerConstructor());
             if (container.IsFail()) {
                 errors.AddError(container.GetErrorMessage());
                 return false;
@@ -53,8 +49,7 @@ public:
             MetadataManagerConstructor = container.DetachResult();
         }
         if (alterRequest.GetOptions().HasCompactionPlannerConstructor()) {
-            auto container = NOlap::NStorageOptimizer::TOptimizerPlannerConstructorContainer::BuildFromProto(
-                alterRequest.GetOptions().GetCompactionPlannerConstructor());
+            auto container = NOlap::NStorageOptimizer::TOptimizerPlannerConstructorContainer::BuildFromProto(alterRequest.GetOptions().GetCompactionPlannerConstructor());
             if (container.IsFail()) {
                 errors.AddError(container.GetErrorMessage());
                 return false;
@@ -70,16 +65,11 @@ public:
                 InsertOptionsBuildIndexesMinBlobBytes = optionsProto.GetBuildIndexesMinBlobBytes();
             }
         }
-        for (const auto rawOption : alterRequest.GetOptions().GetResetOptions()) {
-            if (!TRequestedOptions::EOption_IsValid(rawOption)) {
-                errors.AddError(NKikimrScheme::StatusInvalidParameter, TStringBuilder() << "unknown option to reset: " << rawOption);
-                return false;
-            }
-            ResetOptions.emplace(static_cast<EOption>(rawOption));
+        for (const auto& option : alterRequest.GetOptions().GetResetOptions()) {
+            ResetOptions.emplace(option);
         }
         return true;
     }
-
     void SerializeToProto(NKikimrSchemeOp::TAlterColumnTableSchema& alterRequest) const {
         alterRequest.MutableOptions()->SetSchemeNeedActualization(SchemeNeedActualization);
         if (TieringNeedActualization) {
@@ -110,9 +100,9 @@ public:
                 options.SetBuildIndexesMinBlobBytes(*InsertOptionsBuildIndexesMinBlobBytes);
             }
         }
-        for (const auto option : ResetOptions) {
+        for (const auto& option : ResetOptions) {
             alterRequest.MutableOptions()->AddResetOptions(option);
         }
     }
 };
-}   // namespace NKikimr::NSchemeShard
+}

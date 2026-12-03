@@ -7,7 +7,7 @@
 namespace NKikimr::NKqp {
 
 Y_UNIT_TEST_SUITE(KqpOlapOptions) {
-    NKikimrSchemeOp::TColumnTableSchemeOptions DescribeStoreOptions(TKikimrRunner & kikimr, const TString& storePath) {
+    NKikimrSchemeOp::TColumnTableSchemeOptions DescribeStoreOptions(TKikimrRunner& kikimr, const TString& storePath) {
         auto* runtime = kikimr.GetTestServer().GetRuntime();
         const auto describe = DescribeTable(&kikimr.GetTestServer(), runtime->AllocateEdgeActor(), storePath);
         const auto& presets = describe.GetPathDescription().GetColumnStoreDescription().GetSchemaPresets();
@@ -15,10 +15,17 @@ Y_UNIT_TEST_SUITE(KqpOlapOptions) {
         return presets[0].GetSchema().GetOptions();
     }
 
-    void ExecuteScheme(TKikimrRunner & kikimr, const TString& query, const NYdb::EStatus expected = NYdb::EStatus::SUCCESS) {
+    void ExecuteScheme(TKikimrRunner& kikimr, const TString& query) {
         auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
         auto result = session.ExecuteSchemeQuery(query).GetValueSync();
-        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), expected, result.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::SUCCESS, result.GetIssues().ToString());
+    }
+
+    void ExecuteSchemeFail(TKikimrRunner& kikimr, const TString& query, const TString& expectedError) {
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        auto result = session.ExecuteSchemeQuery(query).GetValueSync();
+        UNIT_ASSERT_C(!result.IsSuccess(), query);
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), expectedError);
     }
 
     Y_UNIT_TEST(ResetOptions) {
@@ -71,9 +78,13 @@ Y_UNIT_TEST_SUITE(KqpOlapOptions) {
             UNIT_ASSERT(!options.HasCacheBlobsAfterWrite());
         }
 
-        ExecuteScheme(kikimr, R"(ALTER OBJECT `/Root/olapStore` (TYPE TABLESTORE) SET (ACTION=RESET_OPTIONS, NAME=`UNKNOWN`);)",
-            NYdb::EStatus::GENERIC_ERROR);
-        ExecuteScheme(kikimr, R"(ALTER OBJECT `/Root/olapStore` (TYPE TABLESTORE) SET (ACTION=RESET_OPTIONS);)", NYdb::EStatus::GENERIC_ERROR);
+        // the names are checked by the schemeshard
+        ExecuteSchemeFail(kikimr, R"(ALTER OBJECT `/Root/olapStore` (TYPE TABLESTORE) SET (ACTION=RESET_OPTIONS, NAME=`UNKNOWN`);)",
+            "known options: COMPACTION_PLANNER, COMPACTION_PLANNER.CLASS_NAME");
+        ExecuteSchemeFail(kikimr, R"(ALTER OBJECT `/Root/olapStore` (TYPE TABLESTORE) SET (ACTION=RESET_OPTIONS, NAME=`, `);)",
+            "NAME is empty");
+        ExecuteSchemeFail(kikimr, R"(ALTER OBJECT `/Root/olapStore` (TYPE TABLESTORE) SET (ACTION=RESET_OPTIONS);)",
+            "find alter parameter NAME");
     }
 
     Y_UNIT_TEST(ResetOptionsClassNameAliases) {

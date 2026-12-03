@@ -360,7 +360,8 @@ class TestCompactionConfig(object):
         assert set(options.keys()) <= {"SchemeNeedActualization"}, options
 
         # Protobuf text formatting may escape apostrophes in SDK error messages.
-        with pytest.raises(ydb.issues.GenericError, match=r"unknown option \\?'UNKNOWN\\?'"):
+        # The names are checked by the schemeshard, so this is not a GenericError of the query layer.
+        with pytest.raises(ydb.issues.Error, match=r"unknown option \\?'UNKNOWN\\?'; known options: COMPACTION_PLANNER"):
             self.ydb_client.query(f"ALTER OBJECT `{table_path}` (TYPE TABLE) SET (ACTION=RESET_OPTIONS, NAME=UNKNOWN);")
         with pytest.raises(ydb.issues.GenericError, match=r"can\\?'t find alter parameter NAME"):
             self.ydb_client.query(f"ALTER OBJECT `{table_path}` (TYPE TABLE) SET (ACTION=RESET_OPTIONS);")

@@ -1,5 +1,7 @@
 #include "abstract.h"
 
+#include <set>
+
 namespace NKikimr::NKqp {
 
 class TResetOptionsOperation: public ITableStoreOperation {
@@ -10,10 +12,8 @@ private:
 
     static inline const auto Registrator = TFactory::TRegistrator<TResetOptionsOperation>(GetTypeName());
 
-    using EOption = NKikimrSchemeOp::TColumnTableRequestedOptions::EOption;
-
 private:
-    std::set<EOption> Options;
+    std::set<TString> Options;
 public:
     TConclusionStatus DoDeserialize(NYql::TObjectSettingsImpl::TFeaturesExtractor& features) override;
 

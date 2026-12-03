@@ -873,18 +873,6 @@ message TColumnTableSchemaDiff {
 }
 
 message TColumnTableRequestedOptions {
-    // Options that can be reset to their defaults (the field is cleared in the stored schema,
-    // so the columnshard falls back to its config). Value names are the user-facing names
-    // for ALTER OBJECT ... SET (ACTION=RESET_OPTIONS, NAME=...).
-    enum EOption {
-        COMPACTION_PLANNER = 1;
-        METADATA_MEMORY_MANAGER = 2;
-        SCAN_READER_POLICY_NAME = 3;
-        DEDUPLICATION_ENABLED = 4;
-        INSERT_OPTIONS = 5;
-        CACHE_BLOBS_AFTER_WRITE = 6;
-    }
-
     optional bool SchemeNeedActualization = 1 [default = false];
     optional TCompactionPlannerConstructorContainer CompactionPlannerConstructor = 3;
     optional TMetadataManagerConstructorContainer MetadataManagerConstructor = 4;
@@ -893,7 +881,10 @@ message TColumnTableRequestedOptions {
     optional bool DeduplicationEnabled = 7;
     optional bool CacheBlobsAfterWrite = 8 [default = false];
     optional bool TieringNeedActualization = 9 [default = false];
-    repeated EOption ResetOptions = 10;
+    // Names of the options to reset to their defaults: the option is cleared in the stored schema, so the
+    // columnshard falls back to its config. The names are those of ALTER OBJECT ... SET (ACTION=RESET_OPTIONS,
+    // NAME=...), the schemeshard checks them (see TOlapOptionsDescription::ApplyUpdate).
+    repeated string ResetOptions = 10;
 }
 
 message TAlterColumnTableSchema {

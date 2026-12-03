@@ -162,7 +162,6 @@ const THashSet<TStringBuf>& ReadsDataCallables() {
         "Sync!",
         "DataSource",
         "DataSink",
-        "HasItems",
     };
     return callables;
 }
@@ -205,7 +204,7 @@ bool IsReadsDataNode(const TExprNode& node) {
     return TCoRight::Match(&node) || TCoLeft::Match(&node) || TCoCons::Match(&node)
         || TCoRead::Match(&node) || TCoWrite::Match(&node) || TCoCommit::Match(&node)
         || TCoDataSource::Match(&node) || TCoDataSink::Match(&node) || TCoSync::Match(&node)
-        || TCoConfigure::Match(&node) || TCoWithWorld::Match(&node) || TCoHasItems::Match(&node)
+        || TCoConfigure::Match(&node) || TCoWithWorld::Match(&node)
         || ReadsDataCallables().contains(node.Content());
 }
 
@@ -234,11 +233,12 @@ struct TGeneratedFindings {
     bool HasAggregation = false;
     bool HasWindow = false;
     bool HasParameter = false;
+    const TExprNode* NonRowNode = nullptr;
     TStringBuf NonRowCallable;
     TExprNode::TPtr ProjectionLambda;
 };
 
-TGeneratedFindings CollectFindings(const TExprNode::TPtr& root, bool treatHasItemsAsRead) {
+TGeneratedFindings CollectFindings(const TExprNode::TPtr& root) {
     TGeneratedFindings findings;
 
     VisitExpr(root, [&](const TExprNode::TPtr& node) {
@@ -262,7 +262,7 @@ TGeneratedFindings CollectFindings(const TExprNode::TPtr& root, bool treatHasIte
             ++findings.Reads;
         }
 
-        if (IsReadsDataNode(*node) && (treatHasItemsAsRead || !TCoHasItems::Match(node.Get()))) {
+        if (IsReadsDataNode(*node)) {
             findings.ReadsData = true;
         } else if (IsAggregationNode(*node)) {
             findings.HasAggregation = true;
@@ -270,13 +270,13 @@ TGeneratedFindings CollectFindings(const TExprNode::TPtr& root, bool treatHasIte
             findings.HasWindow = true;
         } else if (TCoParameter::Match(node.Get())) {
             findings.HasParameter = true;
-        } else if (node->IsCallable({"SqlCall", "Udf"}) && node->ChildrenSize()
+        } else if (!findings.NonRowNode && node->IsCallable({"SqlCall", "Udf"}) && node->ChildrenSize()
             && node->Head().IsAtom() && node->Head().Content() == "Knn.ApplyRemoteEmbedder") {
+            findings.NonRowNode = node.Get();
             findings.NonRowCallable = "Knn::ApplyRemoteEmbedder";
-        } else if (IsNonRowNode(*node)) {
-            if (findings.NonRowCallable.empty()) {
-                findings.NonRowCallable = name;
-            }
+        } else if (!findings.NonRowNode && IsNonRowNode(*node)) {
+            findings.NonRowNode = node.Get();
+            findings.NonRowCallable = name;
         }
 
         return true;
@@ -294,7 +294,7 @@ bool UsesWholeRow(const TExprNode& node, const TExprNode* rowArg, TNodeSet& visi
         return false;
     }
 
-    if (node.IsCallable("Member") && node.ChildrenSize() == 2 && node.Child(0) == rowArg && node.Child(1)->IsAtom()) {
+    if (IsColumnReference(node, rowArg)) {
         return false;
     }
 
@@ -365,33 +365,33 @@ TDiagnostics CompilationDiagnostics(EColumnExpressionKind kind, TConstArrayRef<T
 bool EmitOutOfRowError(const TGeneratedFindings& findings, bool readsDataIsSubquery,
     const TDiagnostics& diagnostics, TExprContext& ctx, TPositionHandle pos)
 {
-    const auto rejectDependency = [&](const TStringBuf dependency) {
-        ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder()
+    const auto rejectDependency = [&](TPositionHandle position, TStringBuf dependency) {
+        ctx.AddError(TIssue(ctx.GetPosition(position), TStringBuilder()
             << diagnostics.Subject << " " << diagnostics.Scope << ", but it uses " << dependency));
     };
 
     if (readsDataIsSubquery && findings.ReadsData) {
-        rejectDependency("a subquery");
+        rejectDependency(pos, "a subquery");
         return true;
     }
 
     if (findings.HasWindow) {
-        rejectDependency("a window function");
+        rejectDependency(pos, "a window function");
         return true;
     }
 
     if (findings.HasAggregation) {
-        rejectDependency("an aggregate function");
+        rejectDependency(pos, "an aggregate function");
         return true;
     }
 
     if (findings.HasParameter) {
-        rejectDependency("a query parameter");
+        rejectDependency(pos, "a query parameter");
         return true;
     }
 
-    if (!findings.NonRowCallable.empty()) {
-        rejectDependency(findings.NonRowCallable);
+    if (findings.NonRowNode) {
+        rejectDependency(findings.NonRowNode->Pos(), findings.NonRowCallable);
         return true;
     }
 
@@ -412,7 +412,7 @@ TExprNode::TPtr CompileScalarExpr(const TString& sqlText, const TDiagnostics& di
 
     const bool isGenerated = IsGenerated(kind);
     const ui32 expectedReads = isGenerated ? 1 : 0;
-    auto checks = CollectFindings(queryGraph, isGenerated);
+    auto checks = CollectFindings(queryGraph);
 
     if (checks.HasStar || checks.Reads > expectedReads || checks.ProjectionItems > 1) {
         ctx.AddError(TIssue(ctx.GetPosition(queryGraph->Pos()), TStringBuilder()
@@ -430,8 +430,7 @@ TExprNode::TPtr CompileScalarExpr(const TString& sqlText, const TDiagnostics& di
         return nullptr;
     }
 
-    // DEFAULT allows HasItems on local collections. Reads inside its argument are still checked.
-    const TGeneratedFindings body = CollectFindings(checks.ProjectionLambda->TailPtr(), isGenerated);
+    const TGeneratedFindings body = CollectFindings(checks.ProjectionLambda->TailPtr());
     if (EmitOutOfRowError(body, /* readsDataIsSubquery */ true, diagnostics, ctx, checks.ProjectionLambda->Pos())) {
         return nullptr;
     }
@@ -490,10 +489,13 @@ TMaybe<TVector<TExprNode::TPtr>> CompileExpressionBatch(const TString& sqlText, 
 
 }   // namespace
 
-// Names of the columns the lambda body reads off its row argument
+bool IsColumnReference(const TExprNode& node, const TExprNode* rowArg) {
+    return node.IsCallable("Member") && node.ChildrenSize() == 2 && node.Child(0) == rowArg && node.Child(1)->IsAtom();
+}
+
 void CollectColumnRefs(const TExprNode& body, const TExprNode* rowArg, THashSet<TString>& refs) {
     VisitExpr(body, [&](const TExprNode& node) {
-        if (node.IsCallable("Member") && node.ChildrenSize() == 2 && node.Child(0) == rowArg && node.Child(1)->IsAtom()) {
+        if (IsColumnReference(node, rowArg)) {
             refs.insert(TString(node.Child(1)->Content()));
         }
         return true;

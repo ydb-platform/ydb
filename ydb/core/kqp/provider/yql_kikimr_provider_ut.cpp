@@ -1,4 +1,5 @@
 #include "generated_column.h"
+#include "row_expression_determinism.h"
 #include "yql_kikimr_provider_impl.h"
 #include "yql_kikimr_provider.h"
 #include "yql_kikimr_settings.h"
@@ -17,6 +18,7 @@
 #include <yql/essentials/minikql/mkql_function_registry.h>
 #include <yql/essentials/providers/common/provider/yql_provider.h>
 #include <yql/essentials/providers/common/transform/yql_visit.h>
+#include <yql/essentials/providers/common/udf_resolve/yql_simple_udf_resolver.h>
 #include <yql/essentials/sql/v1/translation/context.h>
 #include <yql/essentials/sql/v1/translation/source.h>
 
@@ -85,6 +87,139 @@ size_t CountOccurrences(TStringBuf text, TStringBuf needle) {
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(KikimrProvider) {
+    Y_UNIT_TEST(RowDeterminismChecksArgumentIdentityAndScope) {
+        TExprContext ctx;
+        const auto pos = TPositionHandle();
+        const auto row = ctx.NewArgument(pos, "x");
+        const auto argument = ctx.NewArgument(pos, "x");
+        const auto member = ctx.NewCallable(pos, "Member", {row, ctx.NewAtom(pos, "value")});
+        const auto sum = ctx.NewCallable(pos, "+", {member, argument});
+        const auto lambda = ctx.NewLambda(pos, ctx.NewArguments(pos, {argument}), TExprNode::TPtr(sum));
+        const auto call = ctx.NewCallable(pos, "Apply", {lambda, member});
+
+        using enum ERowExpressionDeterminism;
+        UNIT_ASSERT(AnalyzeRowExpression(*call, *row).Result == RowDeterministic);
+
+        const auto escaped = ctx.NewCallable(pos, "AsTuple", {call, sum});
+        const auto finding = AnalyzeRowExpression(*escaped, *row);
+        UNIT_ASSERT(finding.Result == Unknown);
+        UNIT_ASSERT_VALUES_EQUAL(finding.Node, argument.Get());
+        UNIT_ASSERT(AnalyzeRowExpression(*row, *row).Result == Unknown);
+    }
+
+    Y_UNIT_TEST(RowDeterminismChecksEachCallableBinding) {
+        TExprContext ctx;
+        const auto pos = TPositionHandle();
+        const auto row = ctx.NewArgument(pos, "row");
+        const auto value = ctx.NewCallable(pos, "Member", {row, ctx.NewAtom(pos, "value")});
+        const auto target = ctx.NewArgument(pos, "target");
+        const auto invoke = ctx.NewLambda(pos, ctx.NewArguments(pos, {target}),
+            ctx.NewCallable(pos, "Apply", {target, value}));
+
+        const auto argument = ctx.NewArgument(pos, "argument");
+        const auto identity = ctx.NewLambda(pos, ctx.NewArguments(pos, {argument}), TExprNode::TPtr(argument));
+        const auto valid = ctx.NewCallable(pos, "Apply", {invoke, identity});
+        UNIT_ASSERT(AnalyzeRowExpression(*valid, *row).Result == ERowExpressionDeterminism::RowDeterministic);
+
+        const auto opaque = ctx.NewCallable(pos, "Udf", {ctx.NewAtom(pos, "UnknownModule.Score")});
+        const auto unknown = ctx.NewCallable(pos, "Apply", {invoke, opaque});
+        const auto both = ctx.NewList(pos, {valid, unknown});
+        const auto finding = AnalyzeRowExpression(*both, *row);
+        UNIT_ASSERT(finding.Result == ERowExpressionDeterminism::Unknown);
+        UNIT_ASSERT_VALUES_EQUAL(finding.Node, opaque.Get());
+    }
+
+    Y_UNIT_TEST(RowDeterminismPrefersFirstNonRepeatableOperation) {
+        TExprContext ctx;
+        const auto pos = TPositionHandle();
+        const auto row = ctx.NewArgument(pos, "row");
+        const auto randomPos = ctx.AppendPosition(TPosition(17, 3));
+        const auto random = ctx.NewCallable(randomPos, "RandomNumber", {});
+        const auto clock = ctx.NewCallable(pos, "Now", {});
+        const auto wrapper = ctx.NewCallable(pos, "UnknownCallable", {random, random, clock});
+
+        const auto finding = AnalyzeRowExpression(*wrapper, *row);
+        UNIT_ASSERT(finding.Result == ERowExpressionDeterminism::ContainsNonRepeatableOperation);
+        UNIT_ASSERT_VALUES_EQUAL(finding.Node, random.Get());
+        UNIT_ASSERT(!ReportGeneratedColumnDeterminism(finding, "result", ctx));
+
+        const auto issues = ctx.IssueManager.GetIssues();
+        UNIT_ASSERT(issues.begin()->Position == ctx.GetPosition(randomPos));
+        UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), "Generated column result expression must be deterministic");
+    }
+
+    Y_UNIT_TEST(RowDeterminismRequiresTrustedJsonBinding) {
+        TExprContext ctx;
+        TTypeAnnotationContext types;
+        const auto pos = TPositionHandle();
+        const auto row = ctx.NewArgument(pos, "row");
+        const auto json = ctx.NewCallable(pos, "Member", {row, ctx.NewAtom(pos, "document")});
+        const auto udf = ctx.NewCallable(pos, "Udf", {ctx.NewAtom(pos, "Json2.Parse"), ctx.NewCallable(pos, "Void", {})});
+        const auto call = ctx.NewCallable(pos, "Apply", {udf, json});
+
+        using enum ERowExpressionDeterminism;
+        UNIT_ASSERT(AnalyzeRowExpression(*call, *row).Result == Unknown);
+
+        using namespace NKikimr::NMiniKQL;
+        auto registry = CreateFunctionRegistry(CreateBuiltinRegistry())->Clone();
+        FillStaticModules(*registry);
+        types.UdfResolver = NCommon::CreateSimpleUdfResolver(registry.Get());
+        types.UserDataStorage = MakeIntrusive<TUserDataStorage>(nullptr, TUserDataTable(), nullptr, nullptr);
+        UNIT_ASSERT(AnalyzeRowExpression(*call, *row, &types).Result == RowDeterministic);
+
+        auto typed = ctx.NewLambda(pos, ctx.NewArguments(pos, {row}), TExprNode::TPtr(call));
+        const auto* jsonType = ctx.MakeType<TDataExprType>(EDataSlot::Json);
+        const auto* rowType = ctx.MakeType<TStructExprType>(TVector<const TItemExprType*>{
+            ctx.MakeType<TItemExprType>("document", jsonType),
+        });
+        UNIT_ASSERT(UpdateLambdaAllArgumentsTypes(typed, {rowType}, ctx));
+        UNIT_ASSERT_C(InstantAnnotateTypes(typed, ctx, false, types), ctx.IssueManager.GetIssues().ToString());
+        UNIT_ASSERT(CheckResolvedRowExpression(typed->Tail(), &types).Result == RowDeterministic);
+
+        const auto random = ctx.NewCallable(pos, "Random", {});
+        const auto withRandom = ctx.NewCallable(pos, "Apply", {udf, random});
+        UNIT_ASSERT_VALUES_EQUAL(AnalyzeRowExpression(*withRandom, *row, &types).Node, random.Get());
+
+        const auto configured = ctx.NewCallable(pos, "Udf", {udf->HeadPtr(), json});
+        UNIT_ASSERT(AnalyzeRowExpression(*configured, *row, &types).Result == Unknown);
+
+        types.UdfModules.emplace("Json2", TUdfInfo{.FileAlias = "import.so", .Prefix = {}});
+        UNIT_ASSERT(AnalyzeRowExpression(*call, *row, &types).Result == Unknown);
+    }
+
+    Y_UNIT_TEST(RowDeterminismRejectsContextAndUnresolvedCallables) {
+        TExprContext ctx;
+        const auto pos = TPositionHandle();
+        const auto row = ctx.NewArgument(pos, "row");
+
+        using enum ERowExpressionDeterminism;
+        for (const TStringBuf name : {"CurrentAuthenticatedUser", "CurrentOperationId", "CurrentActorId",
+                "HostRuntimeSetting", "UdfRuntimeSetting", "SecureParam", "KqlSequencer"})
+        {
+            const auto body = ctx.NewCallable(pos, name, {});
+            UNIT_ASSERT_C(AnalyzeRowExpression(*body, *row).Result == ContainsNonRepeatableOperation, name);
+        }
+
+        const auto literal = ctx.NewCallable(pos, "String", {ctx.NewAtom(pos, "alice")});
+        UNIT_ASSERT(AnalyzeRowExpression(*literal, *row).Result == RowDeterministic);
+
+        const auto script = ctx.NewCallable(pos, "ScriptUdf", {ctx.NewAtom(pos, "Python3")});
+        UNIT_ASSERT(AnalyzeRowExpression(*script, *row).Result == Unknown);
+
+        const auto argument = ctx.NewArgument(pos, "target");
+        const auto call = ctx.NewCallable(pos, "Apply", {argument, literal});
+        const auto lambda = ctx.NewLambda(pos, ctx.NewArguments(pos, {argument}), TExprNode::TPtr(call));
+        UNIT_ASSERT_VALUES_EQUAL(AnalyzeRowExpression(*lambda, *row).Node, call.Get());
+
+        const auto resolvedPg = ctx.NewCallable(pos, "PgResolvedOp", {});
+        UNIT_ASSERT(CheckResolvedRowExpression(*resolvedPg).Result == Unknown);
+        const auto effect = ctx.NewCallable(pos, "Udf", {});
+        effect->SetSideEffects(ESideEffects::General);
+        const auto parent = ctx.NewCallable(pos, "Apply", {effect, literal});
+        parent->UpdateSideEffectsFromChildren();
+        UNIT_ASSERT_VALUES_EQUAL(CheckResolvedRowExpression(*parent).Node, effect.Get());
+    }
+
     Y_UNIT_TEST(DefaultCompileTimeEvaluationRejectsRuntimeInputs) {
         TExprContext ctx;
         TTypeAnnotationContext types;

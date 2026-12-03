@@ -101,8 +101,9 @@ void CheckGeneratedColumnAlterRejections(const std::string& modifier) {
     }
 }
 
-void CheckGeneratedColumnRejected(const std::string& createTable, const TString& expectedError) {
-    auto appConfig = GeneratedColumnsAppConfig();
+void CheckGeneratedColumnRejected(const std::string& createTable, const TString& expectedError,
+    const NKikimrConfig::TAppConfig& appConfig = GeneratedColumnsAppConfig())
+{
     TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));
 
     auto db = kikimr.GetQueryClient();
@@ -140,7 +141,9 @@ void CheckGeneratedColumnsRejected(const std::vector<std::pair<std::string, TStr
     }
 }
 
-void CheckGeneratedColumnsAccepted(const std::vector<std::pair<std::string, std::string>>& exprAndPrefix) {
+void CheckGeneratedColumnsAccepted(const std::vector<std::pair<std::string, std::string>>& exprAndPrefix,
+    const std::string& modifier = "STORED")
+{
     auto appConfig = GeneratedColumnsAppConfig();
     TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));
 
@@ -148,7 +151,7 @@ void CheckGeneratedColumnsAccepted(const std::vector<std::pair<std::string, std:
     auto session = db.GetSession().GetValueSync().GetSession();
 
     for (const auto& [expr, prefix] : exprAndPrefix) {
-        const std::string query = GeneratedColumnDDL(expr, prefix);
+        const std::string query = GeneratedColumnDDL(expr, prefix, modifier);
         auto result = session.ExecuteQuery(query, TTxControl::NoTx()).GetValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), "query: " << query << "\n" << result.GetIssues().ToString());
 
@@ -1393,11 +1396,51 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             "Generated columns require EnableIndexStreamWrite");
     }
 
-    Y_UNIT_TEST(NonDeterministicAccepted) {
-        CheckGeneratedColumnsAccepted({
-            {"CAST(RandomNumber(k) AS Int32)", ""},
-            {"CAST(Random(k) * 100 AS Int32)", ""},
-            {"k + CAST(RandomNumber(k) AS Int32)", ""},
+    Y_UNIT_TEST_TWIN(NonDeterministicExpressionsRejected, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        const std::pair<const char*, const char*> expressions[] = {
+            {"CAST(YQL::RandomNumber() AS Int32)", "RandomNumber"},
+            {"k + CAST(RandomNumber(k) AS Int32)", "RandomNumber"},
+            {"CAST(Random(k, a) * 100 AS Int32)", "Random"},
+            {"IF(RandomUuid(k) IS NULL, 0, 1)", "RandomUuid"},
+            {"IF(FALSE, CAST(RandomNumber(k) AS Int32), k)", "RandomNumber"},
+            {"IF(CurrentUtcDate() IS NULL, 0, 1)", "CurrentUtcDate"},
+            {"IF(CurrentUtcDatetime(k) IS NULL, 0, 1)", "CurrentUtcDatetime"},
+            {"IF(CurrentUtcTimestamp() IS NULL, 0, 1)", "CurrentUtcTimestamp"},
+            {"IF(CurrentTzDate('UTC') IS NULL, 0, 1)", "CurrentTzDate"},
+            {"IF(CurrentTzDatetime('UTC') IS NULL, 0, 1)", "CurrentTzDatetime"},
+            {"IF(CurrentTzTimestamp('UTC', k) IS NULL, 0, 1)", "CurrentTzTimestamp"},
+            {"CAST(ListLength(ListSample(AsList(k, a), 0.5)) AS Int32)", "ListSample"},
+            {"CAST(ListLength(ListSampleN(AsList(k, a), 1ul)) AS Int32)", "ListSampleN"},
+            {"CAST(ListLength(ListShuffle(AsList(k, a))) AS Int32)", "ListShuffle"},
+            {"CAST(ListSum(ListMap(AsList(k, a), ($x) -> { RETURN RandomNumber($x); })) AS Int32)", "RandomNumber"},
+            {"CAST(UnknownModule::Score(RandomNumber(k)) AS Int32)", "RandomNumber"},
+        };
+
+        std::vector<std::pair<std::string, TString>> cases;
+        for (const auto& [expr, callable] : expressions) {
+            cases.emplace_back(GeneratedColumnDDL(expr, "", mode),
+                TStringBuilder() << "contains a non-repeatable operation: " << callable);
+        }
+        CheckGeneratedColumnsRejected(cases);
+    }
+
+    Y_UNIT_TEST_TWIN(UnprovenExpressionsRejected, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        CheckGeneratedColumnsRejected({
+            {GeneratedColumnDDL("UnknownModule::Score(42)", "", mode),
+                "no determinism contract for UDF UnknownModule.Score"},
+            {GeneratedColumnDDL("Unicode::UnknownMethod(s)", "", mode),
+                "no determinism contract for UDF Unicode.UnknownMethod"},
+            {GeneratedColumnDDL("CAST(TestUdfs::RandString(3u) AS Int32)", "", mode),
+                "no determinism contract for UDF TestUdfs.RandString"},
+            {GeneratedColumnDDL("CAST(Pg::random() AS Int32)", "", mode),
+                "no determinism contract for Pg"},
+            {GeneratedColumnDDL("CAST(CurrentAuthenticatedUser() AS Int32)", "", mode),
+                "CurrentAuthenticatedUser"},
+            {GeneratedColumnDDL("k + (SELECT 1)", "", mode), "subquery"},
+            {GeneratedColumnDDL("k + (SELECT MAX(a) FROM OtherTable)", "", mode), "subquery"},
+            {GeneratedColumnDDL("TableRow().a", "", mode), "uses the whole row"},
         });
     }
 
@@ -1601,14 +1644,83 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         });
     }
 
-    Y_UNIT_TEST(SingleRowExpressionsAccepted) {
+    Y_UNIT_TEST_TWIN(SingleRowExpressionsAccepted, Stored) {
         CheckGeneratedColumnsAccepted({
+            {"42", ""},
+            {"a", ""},
             {"k + 1", ""},
+            {"-((k * 5 + a) / 2 % 3)", ""},
+            {"CAST((CAST(k AS Uint32) << Uint8('1')) | (CAST(COALESCE(a, 0) AS Uint32) & 7u) AS Int32)", ""},
             {"CASE WHEN k > 0 THEN COALESCE(a, 0) ELSE -1 END", ""},
+            {"IF(a BETWEEN 1 AND 3 AND k NOT IN (2, 4), k, 0)", ""},
+            {"IF(k IN AsList(1, NULL), k, 0)", ""},
+            {"COALESCE(Just(k), 0)", ""},
+            {"AsStruct(AsStruct(k AS value, a AS optional_value) AS nested).nested.value", ""},
+            {"AsTuple(a, k).1", ""},
+            {"COALESCE(DictLookup(AsDict(AsTuple(1, k), AsTuple(2, a)), 1), 0)", ""},
+            {"IF(ListHasItems(AsList(k, a)), 1, 0)", ""},
+            {"IF(ListHasItems(EmptyList()), 1, 0)", ""},
             {"CAST(ListLength(ListMap(AsList(k, k + 1), ($e) -> { RETURN $e * 2 })) AS Int32)", ""},
+            {"COALESCE(ListSum(ListFilter(AsList(k, a), ($x) -> { RETURN $x > 0; })), 0)", ""},
+            {"ListFold(AsList(k, k + 1), 0, ($item, $sum) -> { RETURN $item + $sum; })", ""},
+            {"(($x, $offset) -> { RETURN (($x) -> { RETURN $x + $offset; })($x + 1); })(COALESCE(a, 0), k)", ""},
+            {"CAST(Length(Substring(s || 'x', 0u, 3u)) AS Int32)", ""},
             {"CAST(Unicode::ToLower(CAST(s AS Utf8)) AS Int32)", ""},
             {"k + 1", "PRAGMA AnsiInForEmptyOrNullableItemsCollections;\n"},
             {"k + 1", "$unused = SELECT MAX(a) FROM OtherTable;\n"},
+        }, Stored ? "STORED" : "VIRTUAL");
+    }
+
+    Y_UNIT_TEST_TWIN(JsonExistsIsRowDeterministic, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        const TString ddl = TStringBuilder() << R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL,
+                doc Json,
+                binary_doc JsonDocument,
+                a Bool GENERATED ALWAYS AS (
+                    JSON_EXISTS(doc, '$.n ? (@ == $x)' PASSING k AS x UNKNOWN ON ERROR)
+                ) )" << mode << R"(,
+                b Bool GENERATED ALWAYS AS (
+                    JSON_EXISTS(binary_doc, '$.n ? (@ == $x)' PASSING k AS x ERROR ON ERROR)
+                ) )" << mode << R"(,
+                PRIMARY KEY (k)
+            );
+        )";
+        TTestFixture fixture(ddl);
+        fixture.Exec(R"(
+            UPSERT INTO TestTable (k, doc, binary_doc) VALUES
+                (1, Json(@@{"n":1}@@), JsonDocument(@@{"n":1}@@)),
+                (2, Json(@@{"n":1}@@), JsonDocument(@@{"n":1}@@)),
+                (3, NULL, NULL);
+        )");
+        fixture.Check("SELECT k, a, b FROM TestTable ORDER BY k;",
+            "[[1;[%true];[%true]];[2;[%false];[%false]];[3;#;#]]");
+    }
+
+    Y_UNIT_TEST_TWIN(UnreviewedPgComparisonRejected, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        const TString ddl = TStringBuilder() << R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL,
+                lhs PgText,
+                rhs PgText,
+                v Int32 GENERATED ALWAYS AS (IF(lhs < rhs, k, 0)) )" << mode << R"(,
+                PRIMARY KEY (k)
+            );
+        )";
+        CheckGeneratedColumnRejected(ddl, "no determinism contract for PostgreSQL operation", GeneratedColumnsPgAppConfig());
+    }
+
+    Y_UNIT_TEST_TWIN(JsonExistsChecksPassingExpressions, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        CheckGeneratedColumnsRejected({
+            {GeneratedColumnDDL(R"(
+                IF(JSON_EXISTS(CAST(s AS Json), '$.n ? (@ == $x)' PASSING RandomNumber(k) AS x), 1, 0)
+            )", "", mode), "contains a non-repeatable operation: RandomNumber"},
+            {GeneratedColumnDDL(R"(
+                IF(JSON_EXISTS(CAST(s AS JsonDocument), '$.n ? (@ == $x)' PASSING UnknownModule::Score(k) AS x), 1, 0)
+            )", "", mode), "no determinism contract for UDF UnknownModule.Score"},
         });
     }
 
@@ -2622,12 +2734,12 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         fixture.Check("SELECT a, g FROM TestTable VIEW idx_a ORDER BY a;", "[[[10];[510]];[[25];[225]]]");
     }
 
-    Y_UNIT_TEST(RandomGeneratedConsistentWithIndex) {
+    Y_UNIT_TEST(GeneratedConsistentWithIndex) {
         TTestFixture fixture(R"(
             CREATE TABLE TestTable (
                 k Int32 NOT NULL,
                 a Int32,
-                r Uint64 GENERATED ALWAYS AS (RandomNumber(1)) STORED,
+                r Int32 GENERATED ALWAYS AS (k * COALESCE(a, 0)) STORED,
                 PRIMARY KEY (k),
                 INDEX idx_a GLOBAL SYNC ON (a) COVER (r)
             );
@@ -2638,9 +2750,8 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         const TString fromTable = fixture.QueryYson("SELECT a, r FROM TestTable ORDER BY a;");
         const TString fromIndex = fixture.QueryYson("SELECT a, r FROM TestTable VIEW idx_a ORDER BY a;");
 
-        UNIT_ASSERT_C(!fromTable.Contains("#"), "random generated column is NULL in base table: " << fromTable);
-        UNIT_ASSERT_VALUES_EQUAL_C(fromIndex, fromTable,
-            "non-deterministic generated value diverged between the base table and the covering index");
+        CompareYson("[[[10];[10]];[[20];[40]];[[30];[90]]]", fromTable);
+        CompareYson(fromTable, fromIndex);
     }
 
     Y_UNIT_TEST(GeneratedInPrimaryKeyRejected) {

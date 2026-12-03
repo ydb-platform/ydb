@@ -17,6 +17,7 @@ PEERDIR(
     ydb/library/yql/providers/pq/provider
     yql/essentials/ast
     yql/essentials/parser/pg_wrapper
+    yql/essentials/providers/common/udf_resolve
     yql/essentials/sql/pg
     yql/essentials/sql/v1/translation
 )

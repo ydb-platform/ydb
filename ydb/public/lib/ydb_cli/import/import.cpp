@@ -1676,6 +1676,9 @@ TStatus TImportFileClient::TImpl::UpsertParquet([[maybe_unused]] const TString& 
         if (!batch) {
             break;
         }
+        if (batch->num_rows() == 0) {
+            continue;
+        }
 
         // Only the reader thread updates buffered progress. In particular, the
         // callback's per-file lastReportedBytes is not accessed by batch workers.
@@ -1684,8 +1687,10 @@ TStatus TImportFileClient::TImpl::UpsertParquet([[maybe_unused]] const TString& 
         auto upsertParquetBatch = [&, batch = std::move(batch)]() {
             const TString strSchema = NYdb_cli::NArrow::SerializeSchema(*batch->schema());
             const size_t totalSize = NYdb_cli::NArrow::GetBatchDataSize(batch);
-            const size_t sliceCount =
+            const size_t estimatedSliceCount =
                 (totalSize / (size_t)Settings.BytesPerRequest_) + (totalSize % Settings.BytesPerRequest_ != 0 ? 1 : 0);
+            // Keep at least one slice and at least one row per slice.
+            const size_t sliceCount = Min<size_t>(batch->num_rows(), Max<size_t>(1, estimatedSliceCount));
             const i64 rowsInSlice = batch->num_rows() / sliceCount;
 
             for (i64 currentRow = 0; currentRow < batch->num_rows(); currentRow += rowsInSlice) {

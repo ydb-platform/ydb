@@ -773,14 +773,9 @@ void TIndexInfo::BuildColumnProperties() {
     UsedStorageIds = std::make_shared<std::set<TString>>();
     RequiredWriteColumnIds.clear();
     SetNotNullColumnIds.clear();
-    ReadNotNullColumnIds.clear();
     for (auto&& i : ColumnFeatures) {
         UsedStorageIds->emplace(i->GetOperator()->GetStorageId());
         if (!IsSpecialColumn(i->GetColumnId())) {
-            if (i->GetFilterNullsOnRead()) {
-                ReadNotNullColumnIds.emplace_back(i->GetColumnId());
-            }
-
             if (i->GetIsSetNotNullInProgress()) {
                 SetNotNullColumnIds.emplace_back(i->GetColumnId());
             }

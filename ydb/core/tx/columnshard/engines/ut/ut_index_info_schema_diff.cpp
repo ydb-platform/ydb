@@ -332,15 +332,11 @@ Y_UNIT_TEST_SUITE(TIndexInfoSchemaDiff) {
         appliedProto.SetVersion(3);
         appliedProto.MutableColumns(1)->ClearSetNotNullInProgress();
         appliedProto.MutableColumns(1)->SetNotNull(true);
-        appliedProto.MutableColumns(1)->SetFilterNullsOnRead(true);
         auto applied = TIndexInfo::BuildFromProto(TSchemaDiffView::MakeSchemasDiff(validatingProto, appliedProto), *validating, storages, cache);
         UNIT_ASSERT(applied);
         UNIT_ASSERT(!applied->IsNullableVerified(2));
         UNIT_ASSERT(!applied->GetColumnFeaturesVerified(2).GetIsSetNotNullInProgress());
         UNIT_ASSERT(applied->GetSetNotNullColumnIds().empty());
-        UNIT_ASSERT_VALUES_EQUAL(applied->GetReadNotNullColumnIds(), std::vector<ui32>{ 2 });
-        UNIT_ASSERT_VALUES_EQUAL(BuildFromSchema(appliedProto).GetReadNotNullColumnIds(), std::vector<ui32>{ 2 });
-        UNIT_ASSERT(validating->GetReadNotNullColumnIds().empty());
         UNIT_ASSERT(applied->CheckWriteCompatibility(*nullable).IsFail());
         UNIT_ASSERT(applied->CheckWriteCompatibility(*validating).IsSuccess());
 

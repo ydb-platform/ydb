@@ -547,8 +547,7 @@ message TOlapColumnDescription {
     optional uint32 ColumnFamilyId = 14 [deprecated = true];
     optional string ColumnFamilyName = 15 [deprecated = true];
     optional NKikimrColumnShardColumnDefaults.TColumnDefault CreatedDefaultValue = 16;
-    // Older row versions can become visible again when deduplication is disabled.
-    optional bool FilterNullsOnRead = 17;
+    reserved 17;
     // Internal write constraint; reads remain nullable until validation completes.
     optional bool SetNotNullInProgress = 18 [default = false];
 }

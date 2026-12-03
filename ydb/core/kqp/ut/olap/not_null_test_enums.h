@@ -12,12 +12,6 @@ enum class EFeatureFlag {
     Enabled,
 };
 
-enum class EScanReader {
-    PLAIN,
-    SIMPLE,
-    TRIVIAL,
-};
-
 enum class EReboot {
     None,
     SchemeShard,

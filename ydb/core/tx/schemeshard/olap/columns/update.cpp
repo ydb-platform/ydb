@@ -132,11 +132,6 @@ bool TOlapColumnBase::ParseFromRequest(const NKikimrSchemeOp::TOlapColumnDescrip
         return false;
     }
 
-    if (columnSchema.HasFilterNullsOnRead()) {
-        errors.AddError("FilterNullsOnRead is an internal column property");
-        return false;
-    }
-
     if (!columnSchema.GetName()) {
         errors.AddError("Columns cannot have an empty name");
         return false;
@@ -239,7 +234,6 @@ bool TOlapColumnBase::ParseFromRequest(const NKikimrSchemeOp::TOlapColumnDescrip
 
 void TOlapColumnBase::ParseFromLocalDB(const NKikimrSchemeOp::TOlapColumnDescription& columnSchema) {
     SetNotNullInProgressFlag = columnSchema.GetSetNotNullInProgress();
-    FilterNullsOnRead = columnSchema.GetFilterNullsOnRead();
     Name = columnSchema.GetName();
     TypeName = columnSchema.GetType();
     StorageId = columnSchema.GetStorageId();
@@ -295,12 +289,6 @@ void TOlapColumnBase::Serialize(NKikimrSchemeOp::TOlapColumnDescription& columnS
         columnSchema.SetSetNotNullInProgress(true);
     } else {
         columnSchema.ClearSetNotNullInProgress();
-    }
-
-    if (FilterNullsOnRead) {
-        columnSchema.SetFilterNullsOnRead(true);
-    } else {
-        columnSchema.ClearFilterNullsOnRead();
     }
 
     columnSchema.SetStorageId(StorageId);
@@ -413,10 +401,7 @@ bool TOlapColumnBase::ApplyDiff(const TOlapColumnDiff& diffColumn, IErrorCollect
             return false;
         }
 
-        if (NotNullFlag != *diffColumn.GetNotNull()) {
-            NotNullFlag = *diffColumn.GetNotNull();
-            FilterNullsOnRead = NotNullFlag;
-        }
+        NotNullFlag = *diffColumn.GetNotNull();
     }
 
     if (diffColumn.GetSetNotNullInProgress()) {

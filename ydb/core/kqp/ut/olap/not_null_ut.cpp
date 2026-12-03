@@ -404,52 +404,6 @@ Y_UNIT_TEST_SUITE(KqpOlapSetNotNull) {
         f.CheckRows(R"([[1u;"one"];[2u;"two"]])");
     }
 
-    Y_UNIT_TEST(DisableDeduplicationAfterSetNotNull, EScanReader) {
-        auto controller = NYDBTest::TControllers::RegisterCSControllerGuard<NYDBTest::NColumnShard::TController>();
-        controller->DisableBackground(NYDBTest::ICSController::EBackground::Compaction);
-        TFixture f(ETableKind::Column, true, 1);
-        f.Kikimr.GetTestServer().GetRuntime()->GetAppData().ColumnShardConfig.SetAlterObjectEnabled(true);
-        const auto setDeduplication = [&](bool enabled) {
-            f.Success(TStringBuilder() << "ALTER OBJECT `/Root/t` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, "
-                << "DEDUPLICATION_ENABLED=`" << (enabled ? "true" : "false") << "`);", true);
-        };
-
-        const auto check = [&](const TString& sql, const TString& expected) {
-            const auto result = f.Execute(sql);
-            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-            CompareYson(expected, FormatResultSetYson(result.GetResultSet(0)));
-        };
-
-        setDeduplication(true);
-        f.Success("UPSERT INTO `/Root/t` (k, v, w) VALUES (1u, NULL, 1u), (2u, 'old'u, NULL), (3u, 'keep'u, 3u);");
-        f.Failure(SetNotNull, true);
-        f.Success("UPSERT INTO `/Root/t` (k, v, w) VALUES (1u, 'one'u, 1u), (2u, 'two'u, 2u), (3u, 'new'u, 3u);");
-        f.Success("ALTER TABLE `/Root/t` ALTER COLUMN v SET NOT NULL, ALTER COLUMN w SET NOT NULL;", true);
-        check("SELECT COUNT(*) FROM `/Root/t`;", "[[3u]]");
-
-        setDeduplication(false);
-        const auto reader = Arg<0>();
-        f.Success(TStringBuilder() << "ALTER OBJECT `/Root/t` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, "
-            << "SCAN_READER_POLICY_NAME=`" << ToString(reader) << "`);", true);
-        if (reader == EScanReader::PLAIN) {
-            // PLAIN always merges versions by key, even when the duplicates filter is disabled.
-            check("SELECT k, v, w FROM `/Root/t` ORDER BY k;", R"([[1u;"one";1u];[2u;"two";2u];[3u;"new";3u]])");
-            check("SELECT COUNT(*) FROM `/Root/t`;", "[[3u]]");
-            return;
-        }
-
-        check("SELECT k, v, w FROM `/Root/t` ORDER BY k, v;",
-            R"([[1u;"one";1u];[2u;"two";2u];[3u;"keep";3u];[3u;"new";3u]])");
-        check("SELECT k FROM `/Root/t` ORDER BY k;", "[[1u];[2u];[3u];[3u]]");
-        check("SELECT COUNT(*), COUNT(v), COUNT(w) FROM `/Root/t`;", "[[4u;4u;4u]]");
-        check("SELECT k FROM `/Root/t` WHERE k < 3u ORDER BY k LIMIT 2;", "[[1u];[2u]]");
-
-        f.Success("ALTER TABLE `/Root/t` ALTER COLUMN v DROP NOT NULL;", true);
-        check("SELECT COUNT(*), COUNT(v) FROM `/Root/t`;", "[[5u;4u]]");
-        f.Success("ALTER TABLE `/Root/t` ALTER COLUMN w DROP NOT NULL;", true);
-        check("SELECT COUNT(*), COUNT(v), COUNT(w) FROM `/Root/t`;", "[[6u;5u;5u]]");
-    }
-
     Y_UNIT_TEST(SnapshotReadAfterSetNotNull, ESnapshotRead) {
         const bool project = Arg<0>() == ESnapshotRead::Projection;
         const TString query = project ? "SELECT k, v FROM `/Root/t` ORDER BY k;" : "SELECT COUNT(*) FROM `/Root/t` WHERE v IS NULL;";

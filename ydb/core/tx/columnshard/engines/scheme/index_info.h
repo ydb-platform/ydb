@@ -100,7 +100,6 @@ private:
     std::vector<std::shared_ptr<TColumnFeatures>> ColumnFeatures;
     std::vector<ui32> RequiredWriteColumnIds;
     std::vector<ui32> SetNotNullColumnIds;
-    std::vector<ui32> ReadNotNullColumnIds;
     THashMap<ui32, NIndexes::TIndexMetaContainer> Indexes;
     std::shared_ptr<std::set<TString>> UsedStorageIds;
 
@@ -505,10 +504,6 @@ public:
         }
 
         return TConclusionStatus::Success();
-    }
-
-    const std::vector<ui32>& GetReadNotNullColumnIds() const {
-        return ReadNotNullColumnIds;
     }
 
     const std::vector<ui32>& GetSetNotNullColumnIds() const {

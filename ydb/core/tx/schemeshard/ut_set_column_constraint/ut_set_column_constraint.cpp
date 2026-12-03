@@ -39,10 +39,6 @@ Y_UNIT_TEST_SUITE(SetNotNullTest) {
             Name: "ColumnTable"
             AlterSchema { AlterColumns { Name: "value" SetNotNullInProgress: true } }
         )", {NKikimrScheme::StatusSchemeError});
-        TestAlterColumnTable(runtime, 104, database, R"(
-            Name: "ColumnTable"
-            AlterSchema { AddColumns { Name: "extra" Type: "Utf8" FilterNullsOnRead: true } }
-        )", {NKikimrScheme::StatusSchemeError});
 
         // TTestEnv uses a fake coordinator with its own plan steps and no LongTx service.
         const auto snapshotService = runtime.AllocateEdgeActor();
@@ -68,22 +64,9 @@ Y_UNIT_TEST_SUITE(SetNotNullTest) {
             if (column.GetName() == "value") {
                 UNIT_ASSERT_VALUES_EQUAL(column.GetNotNull(), Enabled);
                 UNIT_ASSERT(!column.GetSetNotNullInProgress());
-                UNIT_ASSERT_VALUES_EQUAL(column.GetFilterNullsOnRead(), Enabled);
             } else {
                 UNIT_ASSERT_VALUES_EQUAL(column.GetName(), "key");
-                UNIT_ASSERT(!column.HasFilterNullsOnRead());
-            }
-        }
-
-        if constexpr (Enabled) {
-            TestAlterColumnTable(runtime, 105, database, R"(
-                Name: "ColumnTable"
-                AlterSchema { AlterColumns { Name: "value" NotNull: false } }
-            )");
-            env.TestWaitNotification(runtime, 105);
-            auto afterDrop = DescribePath(runtime, tablePath);
-            for (const auto& column : afterDrop.GetPathDescription().GetColumnTableDescription().GetSchema().GetColumns()) {
-                UNIT_ASSERT(!column.HasFilterNullsOnRead());
+                UNIT_ASSERT(column.GetNotNull());
             }
         }
     }

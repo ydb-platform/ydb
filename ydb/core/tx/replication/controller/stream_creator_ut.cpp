@@ -521,26 +521,54 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         SourceWithoutOmitBackupSupport(true);
     }
 
-    Y_UNIT_TEST(WithoutInitialScan) {
-        TEnv env;
+    void CheckInitialScan(bool initialScan) {
+        TEnv env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
         env.CreateTable("/Root", *MakeTableDescription(TTestTableDescription{
             .Name = "Table",
             .KeyColumns = {"key"},
             .Columns = {{.Name = "key", .Type = "Uint32"}},
             .ReplicationConfig = Nothing(),
         }));
-        env.GetRuntime().Register(CreateStreamCreator(
+        const auto creator = runtime.Register(CreateStreamCreator(
             env.GetSender(), env.GetYdbProxy(), 1, 1,
             std::make_shared<TTargetTable::TTableConfig>("/Root/Table", "/Root/Restored"),
             "Stream", "/Root/Table/Stream", "replicationConsumer", TDuration::Hours(1), std::nullopt,
-            false, true, false, false));
-        auto request = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvRequestCreateStream>(env.GetSender());
-        env.GetRuntime().Send(request->Sender, env.GetSender(), new TEvPrivate::TEvAllowCreateStream());
-        UNIT_ASSERT(env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateStreamResult>(env.GetSender())->Get()->IsSuccess());
+            false, true, false, initialScan));
+        runtime.EnableScheduleForActor(creator);
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvPrivate::TEvRequestCreateStream>(env.GetSender()));
 
-        const auto stream = env.GetDescription("/Root/Table/Stream");
-        UNIT_ASSERT_VALUES_EQUAL(stream.GetPathDescription().GetCdcStreamDescription().GetState(),
-            NKikimrSchemeOp::ECdcStreamStateReady);
+        bool sawChangefeed = false;
+        auto observer = runtime.AddObserver<TEvYdbProxy::TEvAlterTableRequest>(
+            [&](TEvYdbProxy::TEvAlterTableRequest::TPtr& ev) {
+                if (ev->Sender != creator || ev->GetRecipientRewrite() != env.GetYdbProxy()) {
+                    return;
+                }
+                const auto& settings = std::get<NYdb::NTable::TAlterTableSettings>(ev->Get()->GetArgs());
+                UNIT_ASSERT_VALUES_EQUAL(settings.AddChangefeeds_.size(), 1);
+                const auto& feed = settings.AddChangefeeds_.front();
+                UNIT_ASSERT_VALUES_EQUAL(feed.GetName(), "Stream");
+                UNIT_ASSERT_VALUES_EQUAL(feed.GetInitialScan(), initialScan);
+                sawChangefeed = true;
+            });
+        runtime.Send(creator, env.GetSender(), new TEvPrivate::TEvAllowCreateStream());
+        const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvCreateStreamResult>(env.GetSender());
+        UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Status.GetIssues().ToString());
+        UNIT_ASSERT(sawChangefeed);
+
+        if (!initialScan) {
+            const auto stream = env.GetDescription("/Root/Table/Stream");
+            UNIT_ASSERT_VALUES_EQUAL(stream.GetPathDescription().GetCdcStreamDescription().GetState(),
+                NKikimrSchemeOp::ECdcStreamStateReady);
+        }
+    }
+
+    Y_UNIT_TEST(WithoutInitialScan) {
+        CheckInitialScan(false);
+    }
+
+    Y_UNIT_TEST(WithInitialScan) {
+        CheckInitialScan(true);
     }
 
     void TopicAutoPartitioning(bool enabled) {

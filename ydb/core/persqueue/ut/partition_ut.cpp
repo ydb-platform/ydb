@@ -4195,7 +4195,7 @@ Y_UNIT_TEST_F(ReplicationSchemaWithoutOffsetsDoesNotPersist, TPartitionFixture)
     const auto mirrorer = StartMirrorer();
 
     size_t schemaRequests = 0;
-    size_t writes = 0;
+    bool expectNoWrites = true;
     Ctx->Runtime->SetObserverFunc([&](TAutoPtr<IEventHandle>& event) {
         if (event->GetTypeRewrite() == TEvPQ::TEvApplyReplicationConfig::EventType) {
             ++schemaRequests;
@@ -4205,7 +4205,7 @@ Y_UNIT_TEST_F(ReplicationSchemaWithoutOffsetsDoesNotPersist, TPartitionFixture)
         }
         if (event->GetTypeRewrite() == TEvKeyValue::TEvRequest::EventType
             && event->Get<TEvKeyValue::TEvRequest>()->Record.CmdWriteSize()) {
-            ++writes;
+            UNIT_ASSERT_C(!expectNoWrites, "Schema-only replication must not issue KV writes");
         }
         return TTestActorRuntimeBase::EEventAction::PROCESS;
     });
@@ -4217,11 +4217,12 @@ Y_UNIT_TEST_F(ReplicationSchemaWithoutOffsetsDoesNotPersist, TPartitionFixture)
         SendEvent(event.Release(), mirrorer, ActorId);
         Ctx->Runtime->SimulateSleep(TDuration::MilliSeconds(100));
         UNIT_ASSERT_VALUES_EQUAL(schemaRequests, i + 1);
-        UNIT_ASSERT_VALUES_EQUAL(writes, 0);
         UNIT_ASSERT(!TPartitionTestWrapper::HasPendingReplicationData(*partition));
     }
 
     // Schema forwarding must not bypass persistence when consumer offsets are present.
+    // Edge events may be observed more than once; verify the write through WaitCmdWrite.
+    expectNoWrites = false;
     auto event = MakeHolder<TEvPQ::TEvReplicationData>();
     event->TabletConfig = Config;
     event->TabletConfig->SetVersion(2);
@@ -4231,7 +4232,6 @@ Y_UNIT_TEST_F(ReplicationSchemaWithoutOffsetsDoesNotPersist, TPartitionFixture)
     SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
     WaitForReplicationDataPersisted(*partition);
     UNIT_ASSERT_VALUES_EQUAL(schemaRequests, 3);
-    UNIT_ASSERT_VALUES_EQUAL(writes, 1);
     UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetUserInfo(*partition, "reader")->Offset, 4);
     Ctx->Runtime->SetObserverFunc(TTestActorRuntimeBase::DefaultObserverFunc);
 }

@@ -199,7 +199,7 @@ TDatabaseImpact TDatabaseStatus::Assess(const TDatabaseCatalog& owners, const TC
     std::tie(impact.CoverageKind, impact.CoverageIssue) = CoverageState(plan.ExpectedGeneration, now, ttl);
     const auto target = EffectivePrimaryAfter(view, plan);
     // Losing a PROMOTED pile moves the effective primary without naming the new one in the update.
-    const bool primaryMoves = target != EffectivePrimaryAfter(view, TPlan{});
+    const bool primaryChanges = target != EffectivePrimaryAfter(view, TPlan{}) || (target && plan.Update.contains(*target));
     std::set<TString> removed;
     for (const auto& [pile, after] : plan.Update) {
         if (after == EPileState::Disconnected || after == EPileState::Suspended) {
@@ -224,7 +224,7 @@ TDatabaseImpact TDatabaseStatus::Assess(const TDatabaseCatalog& owners, const TC
                         warn(owner + " has ordinary storage with unknown placement");
                     } else if (removed.contains(*pile)) {
                         warn(owner + " has ordinary storage on the pile being taken out of service (" + *pile + ")");
-                    } else if (kind == EOperationKind::Switchover || primaryMoves || (target && plan.Update.contains(*target))) {
+                    } else if (primaryChanges) {
                         warn(owner + " has ordinary storage on pile [" + *pile + "]; availability after promotion is unverified");
                     }
                 } else if (copy.Mode != EStorageMode::Bridged) {

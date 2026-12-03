@@ -798,6 +798,9 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         view.Piles["b"] = EPileState::Promoted;
         UNIT_ASSERT(!impact(EOperationKind::TakeOffline, {}).RequiresAcknowledgement());
         UNIT_ASSERT(impact(EOperationKind::Failover, {{"b", EPileState::Disconnected}}).Warnings.contains("/Root/x"));
+        // Promoting the already effective primary still changes its stored role.
+        storage->Owners["/Root/x"] = {{TString("b"), {EStorageMode::Ordinary, ESynchronizationStatus::NotRequired}}};
+        UNIT_ASSERT(impact(EOperationKind::Failover, failover).Warnings.contains("/Root/x"));
         // Every independent coverage gap is part of the impact.
         status.Catalog.reset();
         status.CatalogError = "list_databases UNAVAILABLE";

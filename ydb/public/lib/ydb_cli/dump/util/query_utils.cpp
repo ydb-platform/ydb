@@ -16,7 +16,9 @@
 #include <util/folder/pathsplit.h>
 #include <util/stream/str.h>
 #include <util/string/builder.h>
+#include <util/string/escape.h>
 #include <util/string/strip.h>
+#include <util/string/subst.h>
 
 #include <re2/re2.h>
 
@@ -383,8 +385,10 @@ bool RewriteCreateQuery(TString& query, std::string_view pattern, const std::str
 }
 
 std::string KeyValueToString(std::string_view key, std::string_view value) {
+    auto escapedValue = EscapeC(TStringBuf(value));
+    SubstGlobal(escapedValue, "'", "\\'");
     // indented to follow the default YQL formatting
-    return std::format("  {} = '{}'", key, value);
+    return std::format("  {} = '{}'", key, escapedValue.c_str());
 }
 
 bool IsSchemaSecret(TStringBuf secretName) {

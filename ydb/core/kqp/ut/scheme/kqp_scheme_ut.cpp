@@ -17193,7 +17193,7 @@ Y_UNIT_TEST_SUITE(KqpOlapScheme) {
 
         if (enableCompaction) {
             csController->EnableBackground(NYDBTest::ICSController::EBackground::Compaction);
-            csController->WaitCompactions(TDuration::Seconds(5));
+            CompactColumnTable(testHelper.GetKikimr(), testTable.GetName());
             csController->DisableBackground(NYDBTest::ICSController::EBackground::Compaction);
         }
 
@@ -17218,7 +17218,7 @@ Y_UNIT_TEST_SUITE(KqpOlapScheme) {
 
         if (enableCompaction) {
             csController->EnableBackground(NYDBTest::ICSController::EBackground::Compaction);
-            csController->WaitCompactions(TDuration::Seconds(5));
+            CompactColumnTable(testHelper.GetKikimr(), testTable.GetName());
         }
 
         testHelper.ReadData("SELECT value FROM `/Root/ColumnTableTest` ORDER BY value", "[[#];[#];[[42u]];[[43u]]]");

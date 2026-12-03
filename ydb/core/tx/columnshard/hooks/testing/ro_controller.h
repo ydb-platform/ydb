@@ -89,6 +89,9 @@ protected:
     }
 
 public:
+    // A timed guess: returns once no compaction has started for `d`. Only for tables in a column store and for planners
+    // other than tiling++, where ALTER TABLE ... COMPACT cannot wait. A test on a standalone tiling++ table asks for the
+    // compaction instead (NKqp::CompactColumnTable).
     bool WaitCompactions(const TDuration d, const ui32 maxCount = 0) const {
         TInstant start = TInstant::Now();
         ui32 compactionsStart = GetCompactionStartedCounter().Val();

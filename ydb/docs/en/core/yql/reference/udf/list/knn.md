@@ -114,7 +114,7 @@ The `ToBinaryStringBit` function maps coordinates that are greater than `0` to `
 
 `Knn::ApplyRemoteEmbedder` converts text to an embedding, a numeric vector that represents its meaning. It calls a remote model from a YQL query. Use the scalar form for one search phrase and the batch form for a table of documents. The service must support the [OpenAI Embeddings API](https://developers.openai.com/api/reference/resources/embeddings/methods/create).
 
-Set `Model` to a model ID supported by the service. For `BaseUrl`, supply an absolute HTTP or HTTPS URL reachable from the database nodes, with an optional port and path prefix. The UDF rejects URLs with embedded credentials, a query string (including API version parameters), or a fragment. It always appends `/embeddings` to the base path. For example, with `https://api.openai.com/v1`, it sends a JSON `POST` to `/v1/embeddings` and requests `float` coordinates.
+Set `Model` to a model ID supported by the service. For `BaseUrl`, supply an absolute  HTTPS URL reachable from the database nodes, with an optional port and path prefix. The UDF rejects URLs with embedded credentials, a query string (including API version parameters), or a fragment. It always appends `/embeddings` to the base path. For example, with `https://api.openai.com/v1`, it sends a JSON `POST` to `/v1/embeddings` and requests `float` coordinates.
 
 Store the service's API token in a schema secret using [`CREATE SECRET`](../../syntax/create-secret.md). Pass its absolute path as a `String` literal in `AuthSecretName`. {{ ydb-short-name }} adds the `Bearer` prefix when it sends the token. The user running the query needs the [`SELECT ROW` permission on the secret](../../../../concepts/datamodel/secrets.md#secret_access).
 
@@ -129,7 +129,7 @@ Knn::ApplyRemoteEmbedder(
 ) -> Struct<Embedding: String, Status: Uint32>
 ```
 
-This query embeds a search phrase and sets a 30-second timeout per HTTP attempt. The examples use the token stored at `/Root/embedder_token`.
+This query embeds a search phrase and sets a 30-second timeout per attempt. The examples use the token stored at `/Root/embedder_token`.
 
 ```yql
 SELECT Knn::ApplyRemoteEmbedder(

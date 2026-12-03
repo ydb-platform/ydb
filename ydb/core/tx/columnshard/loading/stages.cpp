@@ -12,6 +12,16 @@
 
 namespace NKikimr::NColumnShard::NLoading {
 
+bool TEssentialStatsInitializer::DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& /*ctx*/) {
+    NOlap::TDbWrapper db(txc.DB, nullptr);
+    return Self->DataStats->LoadEssentials(db);
+}
+
+bool TEssentialStatsInitializer::DoPrecharge(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& /*ctx*/) {
+    NIceDb::TNiceDb db(txc.DB);
+    return Schema::Precharge<Schema::EssentialStats>(db, txc.DB.GetScheme());
+}
+
 bool TTxControllerInitializer::DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& /*ctx*/) {
     auto localTxController = std::make_unique<TTxController>(*Self);
     if (!localTxController->Load(txc)) {
@@ -42,11 +52,10 @@ bool TOperationsManagerInitializer::DoPrecharge(NTabletFlatExecutor::TTransactio
 }
 
 bool TStoragesManagerInitializer::DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& /*ctx*/) {
-    AFL_VERIFY(Self->StoragesManager);
+    YDB_LOG_VERIFY(Self->StoragesManager);
     if (!Self->StoragesManager->LoadIdempotency(txc.DB)) {
         return false;
     }
-    Self->InitFindEmptyHistoryIntervals();
     return true;
 }
 
@@ -201,7 +210,7 @@ bool TSpecialValuesInitializer::DoPrecharge(NTabletFlatExecutor::TTransactionCon
 bool TTablesManagerInitializer::DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& /*ctx*/) {
     NIceDb::TNiceDb db(txc.DB);
     TTablesManager tablesManagerLocal(
-        Self->StoragesManager, Self->DataAccessorsManager.GetObjectPtrVerified(), Self->Counters.GetPortionIndexCounters(), Self->TabletID());
+        Self->StoragesManager, Self->DataAccessorsManager.GetObjectPtrVerified(), Self->DataStats, Self->TabletID());
     {
         TMemoryProfileGuard g("TTxInit/TTablesManager");
         if (!tablesManagerLocal.InitFromDB(db, Self->Info(), &LoadDurations)) {
@@ -228,7 +237,9 @@ bool TTablesManagerInitializer::DoExecute(NTabletFlatExecutor::TTransactionConte
 
 std::shared_ptr<NKikimr::ITxReader> TTablesManagerInitializer::BuildNextReaderAfterLoad() {
     if (Self->TablesManager.HasPrimaryIndex()) {
-        return Self->TablesManager.MutablePrimaryIndex().BuildLoader(std::make_shared<TBlobGroupSelector>(Self->Info()));
+        const bool deferPortions = Self->DeferredPortionLoader.EnableIfSupported();
+        return Self->TablesManager.MutablePrimaryIndex().BuildLoader(
+            std::make_shared<TBlobGroupSelector>(Self->Info()), Self->GetOperationsManager().GetUncommittedPortionAddresses(), !deferPortions);
     } else {
         return nullptr;
     }
@@ -253,7 +264,7 @@ bool TTiersManagerInitializer::DoExecute(NTabletFlatExecutor::TTransactionContex
 
     while (!rowset.EndOfSet()) {
         NKikimrTxColumnShard::TTableVersionInfo versionInfo;
-        AFL_VERIFY(versionInfo.ParseFromString(rowset.GetValue<Schema::TableVersionInfo::InfoProto>()));
+        YDB_LOG_VERIFY(versionInfo.ParseFromString(rowset.GetValue<Schema::TableVersionInfo::InfoProto>()));
         if (versionInfo.GetTtlSettings().HasEnabled()) {
             NOlap::TTiering tiering;
             tiering.DeserializeFromProto(versionInfo.GetTtlSettings().GetEnabled()).Validate();

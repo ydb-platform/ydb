@@ -1,5 +1,6 @@
 #include "sql_query.h"
 
+#include "sql_checksum.h"
 #include "sql_ddl_backup.h"
 #include "sql_ddl_identity.h"
 #include "sql_ddl_resource_pool.h"
@@ -64,6 +65,73 @@ void TSqlQuery::AddStatementToBlocks(TVector<TNodePtr>& blocks, TNodePtr node) {
 
 namespace {
 
+const TRule_simple_table_ref* ModifiedTable(const TRule_sql_stmt_core& statement) {
+    switch (statement.Alt_case()) {
+        case TRule_sql_stmt_core::kAltSqlStmtCore5:
+            return &statement.GetAlt_sql_stmt_core5().GetRule_drop_table_stmt1().GetRule_simple_table_ref4();
+        case TRule_sql_stmt_core::kAltSqlStmtCore7:
+            return &statement.GetAlt_sql_stmt_core7().GetRule_into_table_stmt1().GetRule_into_simple_table_ref3().GetRule_simple_table_ref1();
+        case TRule_sql_stmt_core::kAltSqlStmtCore9:
+            return &statement.GetAlt_sql_stmt_core9().GetRule_update_stmt1().GetRule_simple_table_ref3();
+        case TRule_sql_stmt_core::kAltSqlStmtCore10:
+            return &statement.GetAlt_sql_stmt_core10().GetRule_delete_stmt1().GetRule_simple_table_ref4();
+        case TRule_sql_stmt_core::kAltSqlStmtCore69:
+            return &statement.GetAlt_sql_stmt_core69().GetRule_truncate_table_stmt1().GetRule_simple_table_ref3();
+        default:
+            return nullptr;
+    }
+}
+
+bool IsAnonymousTable(const TRule_simple_table_ref& table) {
+    const auto& core = table.GetRule_simple_table_ref_core1();
+    if (core.Alt_case() == TRule_simple_table_ref_core::kAltSimpleTableRefCore1) {
+        return core.GetAlt_simple_table_ref_core1().GetRule_object_ref1().GetRule_id_or_at2().HasBlock1();
+    }
+    return core.GetAlt_simple_table_ref_core2().HasBlock2();
+}
+
+EStatementKind GetTableStatementKind(const TRule_simple_table_ref& table, bool isDrop) {
+    if (IsAnonymousTable(table)) {
+        return EStatementKind::InnerDML;
+    }
+    return isDrop ? EStatementKind::DDL : EStatementKind::DML;
+}
+
+TMaybe<EStatementKind> GetStatementKind(const TRule_sql_stmt_core& statement) {
+    if (const auto* table = ModifiedTable(statement)) {
+        return GetTableStatementKind(*table, statement.Alt_case() == TRule_sql_stmt_core::kAltSqlStmtCore5);
+    }
+    switch (statement.Alt_case()) {
+        case TRule_sql_stmt_core::kAltSqlStmtCore1:  // pragma
+        case TRule_sql_stmt_core::kAltSqlStmtCore2:  // select, process, reduce
+        case TRule_sql_stmt_core::kAltSqlStmtCore3:  // named nodes
+        case TRule_sql_stmt_core::kAltSqlStmtCore6:  // use
+        case TRule_sql_stmt_core::kAltSqlStmtCore12: // declare
+        case TRule_sql_stmt_core::kAltSqlStmtCore13: // import
+        case TRule_sql_stmt_core::kAltSqlStmtCore14: // export
+        case TRule_sql_stmt_core::kAltSqlStmtCore17: // do
+        case TRule_sql_stmt_core::kAltSqlStmtCore18: // define action or subquery
+        case TRule_sql_stmt_core::kAltSqlStmtCore19: // if
+        case TRule_sql_stmt_core::kAltSqlStmtCore20: // for
+        case TRule_sql_stmt_core::kAltSqlStmtCore21: // values
+            return Nothing();
+        case TRule_sql_stmt_core::kAltSqlStmtCore8:  // commit
+        case TRule_sql_stmt_core::kAltSqlStmtCore11: // rollback
+            return EStatementKind::TxControl;
+        case TRule_sql_stmt_core::kAltSqlStmtCore70: // materialize
+            return EStatementKind::InnerDML;
+        default:
+            return EStatementKind::DDL;
+    }
+}
+
+TMaybe<TIssue> ParseProjectPragmaName(const TString& fullName, TString& prefix, TString& name) {
+    const auto dot = fullName.find('.');
+    prefix = dot == TString::npos ? TString() : to_lower(fullName.substr(0, dot));
+    name = dot == TString::npos ? fullName : fullName.substr(dot + 1);
+    return NormalizeName({}, name);
+}
+
 bool AsyncReplicationSettingsEntry(std::map<TString, TNodePtr>& out,
                                    const TRule_replication_settings_entry& in, TSqlExpression& ctx, bool create)
 {
@@ -100,6 +168,10 @@ bool AsyncReplicationSettingsEntry(std::map<TString, TNodePtr>& out,
         "consistency_level",
         "commit_interval",
         "initial_scan",
+        "bootstrap",
+        "bootstrap_storage",
+        "bootstrap_prefix",
+        "availability_period",
     };
 
     static const TSet<TString> StateSettings = {
@@ -123,7 +195,18 @@ bool AsyncReplicationSettingsEntry(std::map<TString, TNodePtr>& out,
         return false;
     }
 
-    if (keyName == "commit_interval") {
+    if (keyName == "availability_period") {
+        if (value->GetOpName() != "Interval") {
+            if (!value->IsLiteral() || value->GetLiteralType() != "String") {
+                ctx.Context().Error() << "UNLIMITED or a literal of Interval type is expected for " << key.Name;
+                return false;
+            }
+            if (to_lower(value->GetLiteralValue()) != "unlimited") {
+                ctx.Context().Error() << "Unknown availability period: " << value->GetLiteralValue();
+                return false;
+            }
+        }
+    } else if (keyName == "commit_interval") {
         if (value->GetOpName() != "Interval") {
             ctx.Context().Error() << "Literal of Interval type is expected for " << key.Name;
             return false;
@@ -183,11 +266,16 @@ bool AsyncReplicationAlterAction(std::map<TString, TNodePtr>& settings,
 
 } // namespace
 
-bool TSqlQuery::Statement(TVector<TNodePtr>& blocks, const TRule_sql_stmt_core& core, size_t statementNumber) {
+bool TSqlQuery::Statement(TVector<TNodePtr>& blocks, const TRule_sql_stmt_core& core, const TTokenIndexRange& range) {
     TStatementName statementName = TStatementName::From(core);
     const size_t blocksBeforeStatement = blocks.size();
 
     const auto& altCase = core.Alt_case();
+    const auto statementKind = GetStatementKind(core);
+    if (statementKind && Ctx_.Settings.AllowedStatementKinds && !Ctx_.Settings.AllowedStatementKinds->contains(*statementKind)) {
+        Error() << statementName.Human << " statement belongs to disallowed kind " << *statementKind;
+        return false;
+    }
     if (Mode_ == NSQLTranslation::ESqlMode::LIMITED_VIEW && (altCase >= TRule_sql_stmt_core::kAltSqlStmtCore4 &&
                                                              altCase != TRule_sql_stmt_core::kAltSqlStmtCore13 &&  // import
                                                              altCase != TRule_sql_stmt_core::kAltSqlStmtCore18 &&  // define_action_or_subquery
@@ -206,7 +294,7 @@ bool TSqlQuery::Statement(TVector<TNodePtr>& blocks, const TRule_sql_stmt_core& 
     }
 
     if (NeedUseForAllStatements(altCase)) {
-        Ctx_.ForAllStatementsParts.push_back(statementNumber);
+        Ctx_.ForAllStatementsParts.push_back(range);
     }
 
     switch (altCase) {
@@ -966,9 +1054,16 @@ bool TSqlQuery::Statement(TVector<TNodePtr>& blocks, const TRule_sql_stmt_core& 
             }
 
             const TString id = Id(node.GetRule_object_ref4().GetRule_id_or_at2(), *this).second;
+            TString mode = "drop";
+            if (node.HasBlock5()) {
+                mode += "Cascade";
+            }
+            if (node.HasBlock6()) {
+                mode += "Force";
+            }
             AddStatementToBlocks(blocks, BuildDropAsyncReplication(Ctx_.Pos(),
                                                                    BuildTablePath(Ctx_.GetPrefixPath(context.ServiceId, context.Cluster), id),
-                                                                   node.HasBlock5(), context));
+                                                                   mode, context));
             break;
         }
         case TRule_sql_stmt_core::kAltSqlStmtCore35: {
@@ -1097,7 +1192,7 @@ bool TSqlQuery::Statement(TVector<TNodePtr>& blocks, const TRule_sql_stmt_core& 
                     }
                     auto& alt = node.GetBlock7().GetAlt2();
                     if (!ParseViewQuery(features, alt.GetRule_define_action_or_subquery_body3(),
-                                        alt.GetToken2(), alt.GetToken4(), context.ServiceId, context.Cluster))
+                                        alt.GetToken2(), context.ServiceId, context.Cluster))
                     {
                         return false;
                     }
@@ -1421,7 +1516,7 @@ bool TSqlQuery::Statement(TVector<TNodePtr>& blocks, const TRule_sql_stmt_core& 
             break;
         }
         case TRule_sql_stmt_core::kAltSqlStmtCore62: {
-            // show_create_table_stmt: SHOW CREATE (TABLE | VIEW | EXTERNAL DATA SOURCE | EXTERNAL TABLE) simple_table_ref
+            // show_create_table_stmt: SHOW CREATE (TABLE | VIEW | EXTERNAL DATA SOURCE | EXTERNAL TABLE | STREAMING QUERY) simple_table_ref
             Ctx_.BodyPart();
             const auto& rule = core.GetAlt_sql_stmt_core62().GetRule_show_create_table_stmt1();
 
@@ -1443,6 +1538,9 @@ bool TSqlQuery::Statement(TVector<TNodePtr>& blocks, const TRule_sql_stmt_core& 
                     break;
                 case TRule_show_create_table_stmt_TBlock3::kAlt4:
                     type = "showCreateExternalTable"; // EXTERNAL TABLE
+                    break;
+                case TRule_show_create_table_stmt_TBlock3::kAlt5:
+                    type = "showCreateStreamingQuery";
                     break;
                 case TRule_show_create_table_stmt_TBlock3::ALT_NOT_SET:
                     YQL_ENSURE(false, "Unreachable");
@@ -1720,6 +1818,15 @@ bool TSqlQuery::Statement(TVector<TNodePtr>& blocks, const TRule_sql_stmt_core& 
             if (!node) {
                 return false;
             }
+            AddStatementToBlocks(blocks, node);
+            break;
+        }
+        case TRule_sql_stmt_core::kAltSqlStmtCore74: {
+            auto node = TChecksumTranslation(Ctx_, Mode_).Build(core.GetAlt_sql_stmt_core74().GetRule_checksum_table_stmt1());
+            if (!node) {
+                return false;
+            }
+
             AddStatementToBlocks(blocks, node);
             break;
         }
@@ -2588,10 +2695,16 @@ bool TSqlQuery::AlterTableAlterColumnSetDefault(const TRule_alter_table_alter_co
         return false;
     }
 
+    TDefaultExpression defaultExpression{
+        .ContextPrefix = Context().ContextRecreationQuery(),
+        .ExprText = Context().QueryText(defaultValueRule.GetRule_expr2()),
+        .Expr = std::move(defaultExpr),
+    };
+
     params.AlterColumns.push_back({
         .Pos = std::move(pos),
         .Name = std::move(name),
-        .DefaultExpr = std::move(defaultExpr),
+        .Default = std::move(defaultExpression),
         .TypeOfChange = TColumnSchema::ETypeOfChange::SetDefault,
     });
     return true;
@@ -2683,6 +2796,19 @@ bool TSqlQuery::AlterTableCompact(const TRule_alter_table_compact& node, TAlterT
 }
 
 namespace {
+const THashSet<TStringBuf> LexicalScopePragmas = {
+    "classicdivision",
+    "strictjoinkeytypes",
+    "disablestrictjoinkeytypes",
+    "checkedops",
+    "unicodeliterals",
+    "disableunicodeliterals",
+    "warnuntypedstringliterals",
+    "disablewarnuntypedstringliterals",
+    "simplepg",
+    "disablesimplepg",
+};
+
 #define CB_SIG TVector<TDeferredAtom>&values [[maybe_unused]], bool pragmaValueDefault [[maybe_unused]], TStringBuf pragma [[maybe_unused]], TSqlQuery &query [[maybe_unused]]
 
 using PragmaStatementCb = std::function<TMaybe<TNodePtr>(CB_SIG)>;
@@ -2690,6 +2816,7 @@ using PragmaStatementCb = std::function<TMaybe<TNodePtr>(CB_SIG)>;
 struct TPragmaDescr {
     TString CanonicalName;
     bool IsYqlSelectCompatible;
+    bool IsAllowedForProject;
     PragmaStatementCb Cb;
 };
 
@@ -2711,23 +2838,25 @@ THashMap<TString, TPragmaDescr>::value_type TableElemExt(TPragmaDescr pragma) {
     return {std::move(normalizedName), std::move(pragma)};
 }
 
-#define TABLE_ELEM(name, param, value, isYqlSelectCompatible) \
-    TableElemExt({                                            \
-        .CanonicalName = name,                                \
-        .IsYqlSelectCompatible = (isYqlSelectCompatible),     \
-        .Cb = SetCtxField((&TContext::param), (value)),       \
+#define TABLE_ELEM(name, param, value, isYqlSelectCompatible, isAllowedForProject) \
+    TableElemExt({                                                                 \
+        .CanonicalName = name,                                                     \
+        .IsYqlSelectCompatible = (isYqlSelectCompatible),                          \
+        .IsAllowedForProject = (isAllowedForProject),                              \
+        .Cb = SetCtxField((&TContext::param), (value)),                            \
     })
 
 // clang-format off
-#define PAIRED_TABLE_ELEM(name, param, isYqlSelectCompatible) \
-    TABLE_ELEM(name, param, true, (isYqlSelectCompatible)),   \
-    TABLE_ELEM("Disable" name, param, false, (isYqlSelectCompatible))
+#define PAIRED_TABLE_ELEM(name, param, isYqlSelectCompatible, isAllowedForProject) \
+    TABLE_ELEM(name, param, true, (isYqlSelectCompatible), (isAllowedForProject)), \
+    TABLE_ELEM("Disable" name, param, false, (isYqlSelectCompatible), (isAllowedForProject))
 // clang-format on
 
 THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "Udf",
         .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = true,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             if ((values.size() != 1 && values.size() != 2) || pragmaValueDefault) {
@@ -2755,6 +2884,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "PackageVersion",
         .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = true,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             if (values.size() != 2 || pragmaValueDefault) {
@@ -2781,6 +2911,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "File",
         .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = true,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             if (values.size() < 2U || values.size() > 3U || pragmaValueDefault) {
@@ -2794,6 +2925,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "FileOption",
         .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = true,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             if (values.size() < 3U) {
@@ -2807,6 +2939,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "Folder",
         .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = true,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             if (values.size() < 2U || values.size() > 3U || pragmaValueDefault) {
@@ -2819,6 +2952,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "UdfBridge",
         .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = false,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             if (!values.empty() || pragmaValueDefault) {
@@ -2833,6 +2967,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "Library",
         .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = true,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             if (values.empty()) {
@@ -2890,6 +3025,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "Package",
         .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = true,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             if (values.size() < 2U || values.size() > 3U) {
@@ -2961,6 +3097,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "OverrideLibrary",
         .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = true,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             if (values.size() != 1U) {
@@ -2983,6 +3120,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "EquiJoin",
         .IsYqlSelectCompatible = false,
+        .IsAllowedForProject = false,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             return TNodePtr{};
         },
@@ -2990,6 +3128,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "RelativePathPrefix",
         .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = true,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             if (ctx.Scoped->CurrService != KikimrProviderName) {
@@ -3016,6 +3155,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "TablePathPrefix",
         .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = true,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             TString value;
@@ -3048,6 +3188,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "GroupByLimit",
         .IsYqlSelectCompatible = false,
+        .IsAllowedForProject = true,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             if (values.size() != 1 || !values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.PragmaGroupByLimit)) {
@@ -3060,6 +3201,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "GroupByCubeLimit",
         .IsYqlSelectCompatible = false,
+        .IsAllowedForProject = true,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             if (values.size() != 1 || !values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.PragmaGroupByCubeLimit)) {
@@ -3072,6 +3214,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "ResultRowsLimit",
         .IsYqlSelectCompatible = false,
+        .IsAllowedForProject = true,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             if (values.size() != 1 || !values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.ResultRowsLimit)) {
@@ -3085,6 +3228,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "ResultSizeLimit",
         .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = true,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             if (values.size() != 1 || !values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.ResultSizeLimit)) {
@@ -3098,6 +3242,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "RuntimeLogLevel",
         .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = false,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             if (values.size() != 1 || !values[0].GetLiteral()) {
@@ -3118,6 +3263,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "Warning",
         .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = true,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             if (values.size() != 2U || values.front().Empty() || values.back().Empty()) {
@@ -3155,6 +3301,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "Greetings",
         .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = true,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             if (values.size() > 1) {
@@ -3177,6 +3324,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "WarningMsg",
         .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = true,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             if (values.size() != 1 || !values[0].GetLiteral()) {
@@ -3194,6 +3342,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "ErrorMsg",
         .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = false,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             if (values.size() != 1 || !values[0].GetLiteral()) {
@@ -3207,6 +3356,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "ClassicDivision",
         .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = true,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             if (values.size() != 1 || !values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.Scoped->PragmaClassicDivision)) {
@@ -3218,7 +3368,8 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     }),
     TableElemExt({
         .CanonicalName = "CheckedOps",
-        .IsYqlSelectCompatible = false,
+        .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = true,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             if (values.size() != 1 || !values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.Scoped->PragmaCheckedOps)) {
@@ -3231,6 +3382,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "DisableUnordered",
         .IsYqlSelectCompatible = false,
+        .IsAllowedForProject = false,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             if (!ctx.Warning(ctx.Pos(), TIssuesIds::YQL_DEPRECATED_PRAGMA, [](auto& out) {
@@ -3244,6 +3396,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "RotateJoinTree",
         .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = false,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             if (values.size() != 1 || !values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.RotateJoinTree)) {
@@ -3256,6 +3409,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "EnableSystemColumns",
         .IsYqlSelectCompatible = false,
+        .IsAllowedForProject = false,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             if (values.size() != 1 || !values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.EnableSystemColumns)) {
@@ -3268,6 +3422,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "AnsiOrderByLimitInUnionAll",
         .IsYqlSelectCompatible = false,
+        .IsAllowedForProject = false,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             return TNodePtr{};
         },
@@ -3275,6 +3430,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "DisableAnsiOrderByLimitInUnionAll",
         .IsYqlSelectCompatible = false,
+        .IsAllowedForProject = false,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             query.Error() << "DisableAnsiOrderByLimitInUnionAll pragma is deprecated and no longer supported";
             return {};
@@ -3283,6 +3439,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "RegexUseRe2",
         .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = true,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             if (values.size() != 1U || !values.front().GetLiteral() || !TryFromString(*values.front().GetLiteral(), ctx.PragmaRegexUseRe2)) {
@@ -3295,6 +3452,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "PositionalUnionAll",
         .IsYqlSelectCompatible = false,
+        .IsAllowedForProject = false,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             ctx.PositionalUnionAll = true;
@@ -3306,6 +3464,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "PqReadBy",
         .IsYqlSelectCompatible = false,
+        .IsAllowedForProject = false,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             if (values.size() != 1 || !values[0].GetLiteral()) {
@@ -3313,16 +3472,13 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
                 return {};
             }
 
-            // special guard to raise error on situation:
-            // use cluster1;
-            // pragma PqReadPqBy="cluster2";
-            const TString* currentClusterLiteral = ctx.Scoped->CurrCluster.GetLiteral();
-            if (currentClusterLiteral && *values[0].GetLiteral() != "dq" && *currentClusterLiteral != *values[0].GetLiteral()) {
-                query.Error() << "Cluster in PqReadPqBy pragma differs from cluster specified in USE statement: " << *values[0].GetLiteral() << " != " << *currentClusterLiteral;
+            const auto& reader = *values[0].GetLiteral();
+            if (reader && reader != "dq") {
+                query.Error() << "Expected 'dq' or an empty string for: " << pragma;
                 return {};
             }
 
-            ctx.PqReadByRtmrCluster = *values[0].GetLiteral();
+            ctx.PqReadByDq = reader == "dq";
             return TNodePtr{};
         },
     }),
@@ -3330,6 +3486,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "StrictJoinKeyTypes",
         .IsYqlSelectCompatible = false,
+        .IsAllowedForProject = true,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             ctx.Scoped->StrictJoinKeyTypes = true;
@@ -3339,6 +3496,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "DisableStrictJoinKeyTypes",
         .IsYqlSelectCompatible = false,
+        .IsAllowedForProject = true,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             ctx.Scoped->StrictJoinKeyTypes = false;
@@ -3348,6 +3506,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "UnicodeLiterals",
         .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = true,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             ctx.Scoped->UnicodeLiterals = true;
@@ -3357,6 +3516,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "DisableUnicodeLiterals",
         .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = true,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             ctx.Scoped->UnicodeLiterals = false;
@@ -3366,6 +3526,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "WarnUntypedStringLiterals",
         .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = true,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             ctx.Scoped->WarnUntypedStringLiterals = true;
@@ -3375,6 +3536,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "DisableWarnUntypedStringLiterals",
         .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = true,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             ctx.Scoped->WarnUntypedStringLiterals = false;
@@ -3384,6 +3546,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "SimplePg",
         .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = true,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             ctx.Scoped->SimplePgByDefault = true;
@@ -3393,6 +3556,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "DisableSimplePg",
         .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = true,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             ctx.Scoped->SimplePgByDefault = false;
@@ -3404,6 +3568,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "DataWatermarks",
         .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = false,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             if (!ctx.Warning(ctx.Pos(), TIssuesIds::YQL_DEPRECATED_PRAGMA, [&](auto& out) {
@@ -3417,6 +3582,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "DisableFlexibleTypes",
         .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = false,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             if (!ctx.Warning(ctx.Pos(), TIssuesIds::YQL_DEPRECATED_PRAGMA, [](auto& out) {
@@ -3432,6 +3598,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "FeatureR010",
         .IsYqlSelectCompatible = false,
+        .IsAllowedForProject = true,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             if (!ctx.Warning(ctx.Pos(), TIssuesIds::YQL_DEPRECATED_PRAGMA, [&](auto& out) {
@@ -3445,6 +3612,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "CostBasedOptimizer",
         .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = true,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             if (values.size() == 1 && values[0].GetLiteral()) {
@@ -3461,6 +3629,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "CostBasedOptimizerVersion",
         .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = true,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             if (values.size() == 1 && values[0].GetLiteral()) {
@@ -3481,6 +3650,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "DisableCompactNamedExprs",
         .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = false,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             if (!ctx.Warning(ctx.Pos(), TIssuesIds::YQL_DEPRECATED_PRAGMA, [](auto& out) {
@@ -3496,6 +3666,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "Engine",
         .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = true,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
 
@@ -3528,6 +3699,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "Layer",
         .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = true,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
             if (values.size() != 1) {
@@ -3540,6 +3712,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "YqlSelect",
         .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = false,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
 
@@ -3571,6 +3744,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "FailOnNonPersistableFlattenAndAggrExprs",
         .IsYqlSelectCompatible = false,
+        .IsAllowedForProject = false,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
 
@@ -3592,208 +3766,255 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
     PAIRED_TABLE_ELEM(
         "AnsiInForEmptyOrNullableItemsCollections",
         AnsiInForEmptyOrNullableItemsCollections,
-        /*isYqlSelectCompatible=*/true),
+        /*isYqlSelectCompatible=*/true,
+        /*isAllowedForProject=*/true),
     PAIRED_TABLE_ELEM(
         "AnsiRankForNullableKeys",
         AnsiRankForNullableKeys,
-        /*isYqlSelectCompatible=*/true),
+        /*isYqlSelectCompatible=*/true,
+        /*isAllowedForProject=*/true),
     PAIRED_TABLE_ELEM(
         "JsonQueryReturnsJsonDocument",
         JsonQueryReturnsJsonDocument,
-        /*isYqlSelectCompatible=*/false),
+        /*isYqlSelectCompatible=*/false,
+        /*isAllowedForProject=*/true),
     PAIRED_TABLE_ELEM(
         "EmitAggApply",
         EmitAggApply,
-        /*isYqlSelectCompatible=*/false),
+        /*isYqlSelectCompatible=*/false,
+        /*isAllowedForProject=*/false),
     PAIRED_TABLE_ELEM(
         "CompactGroupBy",
         CompactGroupBy,
-        /*isYqlSelectCompatible=*/true),
+        /*isYqlSelectCompatible=*/true,
+        /*isAllowedForProject=*/false),
     PAIRED_TABLE_ELEM(
         "DirectRowDependsOn",
         DirectRowDependsOn,
-        /*isYqlSelectCompatible=*/false),
+        /*isYqlSelectCompatible=*/false,
+        /*isAllowedForProject=*/false),
 
     // bool fields.
     TABLE_ELEM(
         "EvaluateExprCache",
         EvaluateExprCache,
         /*value=*/true,
-        /*isYqlSelectCompatible=*/true),
+        /*isYqlSelectCompatible=*/true,
+        /*isAllowedForProject=*/false),
     TABLE_ELEM(
         "RefSelect",
         PragmaRefSelect,
         /*value=*/true,
-        /*isYqlSelectCompatible=*/false),
+        /*isYqlSelectCompatible=*/false,
+        /*isAllowedForProject=*/false),
     TABLE_ELEM(
         "SampleSelect",
         PragmaSampleSelect,
         /*value=*/true,
-        /*isYqlSelectCompatible=*/false),
+        /*isYqlSelectCompatible=*/false,
+        /*isAllowedForProject=*/false),
     TABLE_ELEM(
         "AllowDotInAlias",
         PragmaAllowDotInAlias,
         /*value=*/true,
-        /*isYqlSelectCompatible=*/false),
+        /*isYqlSelectCompatible=*/false,
+        /*isAllowedForProject=*/true),
     TABLE_ELEM(
         "DirectRead",
         PragmaDirectRead,
         /*value=*/true,
-        /*isYqlSelectCompatible=*/true),
+        /*isYqlSelectCompatible=*/true,
+        /*isAllowedForProject=*/false),
     TABLE_ELEM(
         "AutoCommit",
         PragmaAutoCommit,
         /*value=*/true,
-        /*isYqlSelectCompatible=*/true),
+        /*isYqlSelectCompatible=*/true,
+        /*isAllowedForProject=*/true),
     TABLE_ELEM(
         "UseTablePrefixForEach",
         PragmaUseTablePrefixForEach,
         /*value=*/true,
-        /*isYqlSelectCompatible=*/true),
+        /*isYqlSelectCompatible=*/true,
+        /*isAllowedForProject=*/true),
     PAIRED_TABLE_ELEM(
         "SimpleColumns",
         SimpleColumns,
-        /*isYqlSelectCompatible=*/false),
+        /*isYqlSelectCompatible=*/false,
+        /*isAllowedForProject=*/true),
     PAIRED_TABLE_ELEM(
         "DebugPositions",
         DebugPositions,
-        /*isYqlSelectCompatible=*/true),
+        /*isYqlSelectCompatible=*/true,
+        /*isAllowedForProject=*/false),
     PAIRED_TABLE_ELEM(
         "WindowNewPipeline",
         WindowNewPipeline,
-        /*isYqlSelectCompatible=*/false),
+        /*isYqlSelectCompatible=*/false,
+        /*isAllowedForProject=*/false),
     PAIRED_TABLE_ELEM(
         "YqlSelectAllowUnnamedGroupByExpr",
         YqlSelectAllowUnnamedGroupByExpr,
-        /*isYqlSelectCompatible=*/true),
+        /*isYqlSelectCompatible=*/true,
+        /*isAllowedForProject=*/false),
     PAIRED_TABLE_ELEM(
         "CoalesceJoinKeysOnQualifiedAll",
         CoalesceJoinKeysOnQualifiedAll,
-        /*isYqlSelectCompatible=*/false),
+        /*isYqlSelectCompatible=*/false,
+        /*isAllowedForProject=*/false),
     PAIRED_TABLE_ELEM(
         "PullUpFlatMapOverJoin",
         PragmaPullUpFlatMapOverJoin,
-        /*isYqlSelectCompatible=*/true),
+        /*isYqlSelectCompatible=*/true,
+        /*isAllowedForProject=*/false),
     PAIRED_TABLE_ELEM(
         "FilterPushdownOverJoinOptionalSide",
         FilterPushdownOverJoinOptionalSide,
-        /*isYqlSelectCompatible=*/true),
+        /*isYqlSelectCompatible=*/true,
+        /*isAllowedForProject=*/false),
     TABLE_ELEM(
         "AllowUnnamedColumns",
         WarnUnnamedColumns,
         /*value=*/false,
-        /*isYqlSelectCompatible=*/false),
+        /*isYqlSelectCompatible=*/false,
+        /*isAllowedForProject=*/false),
     TABLE_ELEM(
         "WarnUnnamedColumns",
         WarnUnnamedColumns,
         /*value=*/true,
-        /*isYqlSelectCompatible=*/false),
+        /*isYqlSelectCompatible=*/false,
+        /*isAllowedForProject=*/false),
     TABLE_ELEM(
         "DiscoveryMode",
         DiscoveryMode,
         /*value=*/true,
-        /*isYqlSelectCompatible=*/false),
+        /*isYqlSelectCompatible=*/false,
+        /*isAllowedForProject=*/false),
     PAIRED_TABLE_ELEM(
         "ExceptIntersectBefore202503",
         ExceptIntersectBefore202503,
-        /*isYqlSelectCompatible=*/false),
+        /*isYqlSelectCompatible=*/false,
+        /*isAllowedForProject=*/false),
     PAIRED_TABLE_ELEM(
         "RuntimeUserAttrs",
         RuntimeUserAttrs,
-        /*isYqlSelectCompatible=*/false),
+        /*isYqlSelectCompatible=*/false,
+        /*isAllowedForProject=*/false),
 
     // TODO DqEngine/blockengine
     PAIRED_TABLE_ELEM(
         "AnsiOptionalAs",
         AnsiOptionalAs,
-        /*isYqlSelectCompatible=*/true),
+        /*isYqlSelectCompatible=*/true,
+        /*isAllowedForProject=*/true),
     PAIRED_TABLE_ELEM(
         "WarnOnAnsiAliasShadowing",
         WarnOnAnsiAliasShadowing,
-        /*isYqlSelectCompatible=*/true),
+        /*isYqlSelectCompatible=*/true,
+        /*isAllowedForProject=*/true),
     PAIRED_TABLE_ELEM(
         "OrderedColumns",
         OrderedColumns,
-        /*isYqlSelectCompatible=*/true),
+        /*isYqlSelectCompatible=*/true,
+        /*isAllowedForProject=*/true),
     PAIRED_TABLE_ELEM(
         "DeriveColumnOrder",
         DeriveColumnOrder,
-        /*isYqlSelectCompatible=*/true),
+        /*isYqlSelectCompatible=*/true,
+        /*isAllowedForProject=*/false),
     TABLE_ELEM(
         "BogousStarInGroupByOverJoin",
         BogousStarInGroupByOverJoin,
         /*value=*/true,
-        /*isYqlSelectCompatible=*/false),
+        /*isYqlSelectCompatible=*/false,
+        /*isAllowedForProject=*/false),
     PAIRED_TABLE_ELEM(
         "UnorderedSubqueries",
         UnorderedSubqueries,
-        /*isYqlSelectCompatible=*/false),
+        /*isYqlSelectCompatible=*/false,
+        /*isAllowedForProject=*/false),
     TABLE_ELEM(
         "FlexibleTypes",
         FlexibleTypes,
         /*value=*/true,
-        /*isYqlSelectCompatible=*/true),
+        /*isYqlSelectCompatible=*/true,
+        /*isAllowedForProject=*/false),
     PAIRED_TABLE_ELEM(
         "AnsiCurrentRow",
         AnsiCurrentRow,
-        /*isYqlSelectCompatible=*/true),
+        /*isYqlSelectCompatible=*/true,
+        /*isAllowedForProject=*/true),
     PAIRED_TABLE_ELEM(
         "UseBlocks",
         UseBlocks,
-        /*isYqlSelectCompatible=*/true),
+        /*isYqlSelectCompatible=*/true,
+        /*isAllowedForProject=*/false),
     PAIRED_TABLE_ELEM(
         "EmitTableSource",
         EmitTableSource,
-        /*isYqlSelectCompatible=*/false),
+        /*isYqlSelectCompatible=*/false,
+        /*isAllowedForProject=*/false),
     PAIRED_TABLE_ELEM(
         "AnsiLike",
         AnsiLike,
-        /*isYqlSelectCompatible=*/true),
+        /*isYqlSelectCompatible=*/true,
+        /*isAllowedForProject=*/false),
     PAIRED_TABLE_ELEM(
         "UnorderedResult",
         UnorderedResult,
-        /*isYqlSelectCompatible=*/false),
+        /*isYqlSelectCompatible=*/false,
+        /*isAllowedForProject=*/false),
     TABLE_ELEM(
         "CompactNamedExprs",
         CompactNamedExprs,
         /*value=*/true,
-        /*isYqlSelectCompatible=*/true),
+        /*isYqlSelectCompatible=*/true,
+        /*isAllowedForProject=*/false),
     PAIRED_TABLE_ELEM(
         "ValidateUnusedExprs",
         ValidateUnusedExprs,
-        /*isYqlSelectCompatible=*/true),
+        /*isYqlSelectCompatible=*/true,
+        /*isAllowedForProject=*/false),
     PAIRED_TABLE_ELEM(
         "AnsiImplicitCrossJoin",
         AnsiImplicitCrossJoin,
-        /*isYqlSelectCompatible=*/true),
+        /*isYqlSelectCompatible=*/true,
+        /*isAllowedForProject=*/true),
     PAIRED_TABLE_ELEM(
         "DistinctOverWindow",
         DistinctOverWindow,
-        /*isYqlSelectCompatible=*/false),
+        /*isYqlSelectCompatible=*/false,
+        /*isAllowedForProject=*/false),
     PAIRED_TABLE_ELEM(
         "SeqMode",
         SeqMode,
-        /*isYqlSelectCompatible=*/true),
+        /*isYqlSelectCompatible=*/true,
+        /*isAllowedForProject=*/false),
     PAIRED_TABLE_ELEM(
         "EmitUnionMerge",
         EmitUnionMerge,
-        /*isYqlSelectCompatible=*/false),
+        /*isYqlSelectCompatible=*/false,
+        /*isAllowedForProject=*/false),
     PAIRED_TABLE_ELEM(
         "DistinctOverKeys",
         DistinctOverKeys,
-        /*isYqlSelectCompatible=*/false),
+        /*isYqlSelectCompatible=*/false,
+        /*isAllowedForProject=*/false),
     PAIRED_TABLE_ELEM(
         "GroupByExprAfterWhere",
         GroupByExprAfterWhere,
-        /*isYqlSelectCompatible=*/false),
+        /*isYqlSelectCompatible=*/false,
+        /*isAllowedForProject=*/false),
     PAIRED_TABLE_ELEM(
         "FailOnGroupByExprOverride",
         FailOnGroupByExprOverride,
-        /*isYqlSelectCompatible=*/false),
+        /*isYqlSelectCompatible=*/false,
+        /*isAllowedForProject=*/false),
     PAIRED_TABLE_ELEM(
         "OptimizeSimpleILIKE",
         OptimizeSimpleIlike,
-        /*isYqlSelectCompatible=*/true),
+        /*isYqlSelectCompatible=*/true,
+        /*isAllowedForProject=*/false),
 };
 
 #undef PAIRED_TABLE_ELEM
@@ -3824,7 +4045,7 @@ TMaybe<TNodePtr> TSqlQuery::PragmaStatement(const TRule_pragma_stmt& stmt) {
     }
 
     if (prefix.empty() && (normalizedPragma == "relativepathprefix" || normalizedPragma == "tablepathprefix")) {
-        const auto& activePragmas = Ctx_.Scoped->ActivePragmas;
+        const auto& activePragmas = Ctx_.Scoped->QueryPragmas;
         if (normalizedPragma == "relativepathprefix" && activePragmas.contains(std::make_pair(lowerPrefix, normalizedPragma))) {
             Error() << "RelativePathPrefix must be specified only once";
             Ctx_.IncrementMonCounter("sql_errors", "BadPragmaValue");
@@ -3836,8 +4057,12 @@ TMaybe<TNodePtr> TSqlQuery::PragmaStatement(const TRule_pragma_stmt& stmt) {
             Ctx_.IncrementMonCounter("sql_errors", "BadPragmaValue");
             return {};
         }
+        if (Ctx_.Scoped->ActivePragmas.erase(std::make_pair(lowerPrefix, otherPragma)) && otherPragma == "relativepathprefix") {
+            Ctx_.ResetRelativePathPrefix();
+        }
     }
     Ctx_.Scoped->ActivePragmas.insert(std::make_pair(lowerPrefix, normalizedPragma));
+    Ctx_.Scoped->QueryPragmas.insert(std::make_pair(lowerPrefix, normalizedPragma));
 
     TVector<TDeferredAtom> values;
     TVector<const TRule_pragma_value*> pragmaValues;
@@ -3856,18 +4081,6 @@ TMaybe<TNodePtr> TSqlQuery::PragmaStatement(const TRule_pragma_stmt& stmt) {
     }
 
     const bool withConfigure = prefix || normalizedPragma == "file" || normalizedPragma == "folder" || normalizedPragma == "udf" || normalizedPragma == "layer";
-    static const THashSet<TStringBuf> LexicalScopePragmas = {
-        "classicdivision",
-        "strictjoinkeytypes",
-        "disablestrictjoinkeytypes",
-        "checkedops",
-        "unicodeliterals",
-        "disableunicodeliterals",
-        "warnuntypedstringliterals",
-        "disablewarnuntypedstringliterals",
-        "simplepg",
-        "disablesimplepg",
-    };
     const bool hasLexicalScope = withConfigure || LexicalScopePragmas.contains(normalizedPragma);
     const bool withFileAlias = normalizedPragma == "file" || normalizedPragma == "folder" || normalizedPragma == "library" || normalizedPragma == "udf";
     const bool allowTopLevelPragmas = TopLevel_ || AllowTopLevelPragmas_;
@@ -3916,6 +4129,33 @@ TMaybe<TNodePtr> TSqlQuery::PragmaStatement(const TRule_pragma_stmt& stmt) {
         }
     }
 
+    return ApplyPragma(prefix, pragma, normalizedPragma, values, pragmaValueDefault, allowTopLevelPragmas, hasLexicalScope);
+}
+
+namespace {
+enum class EYsonPragma { Unknown,
+                         Fast,
+                         AutoConvert,
+                         Strict,
+                         DisableStrict,
+                         CastToString,
+                         DisableCastToString };
+EYsonPragma YsonPragmaKind(const TString& name) {
+    static const THashMap<TString, EYsonPragma> Pragmas = {
+        {"fast", EYsonPragma::Fast},
+        {"autoconvert", EYsonPragma::AutoConvert},
+        {"strict", EYsonPragma::Strict},
+        {"disablestrict", EYsonPragma::DisableStrict},
+        {"casttostring", EYsonPragma::CastToString},
+        {"disablecasttostring", EYsonPragma::DisableCastToString},
+    };
+    return Pragmas.Value(name, EYsonPragma::Unknown);
+}
+} // namespace
+
+TMaybe<TNodePtr> TSqlQuery::ApplyPragma(const TString& prefix, const TString& pragma, const TString& normalizedPragma,
+                                        TVector<TDeferredAtom>& values, bool pragmaValueDefault, bool allowTopLevelPragmas, bool hasLexicalScope, bool failOnUnknownPragma) {
+    const TString lowerPrefix = to_lower(prefix);
     if (prefix.empty()) {
         if (!allowTopLevelPragmas && !hasLexicalScope) {
             Error() << "This pragma '" << pragma << "' is not allowed to be used in actions or subqueries";
@@ -3971,28 +4211,32 @@ TMaybe<TNodePtr> TSqlQuery::PragmaStatement(const TRule_pragma_stmt& stmt) {
                 }
             }
         } else {
+            if (!failOnUnknownPragma) {
+                return TNodePtr{};
+            }
             Error() << "Unknown pragma: " << pragma;
             Ctx_.IncrementMonCounter("sql_errors", "UnknownPragma");
             return {};
         }
     } else {
         if (lowerPrefix == "yson") {
+            const auto kind = YsonPragmaKind(normalizedPragma);
             if (!allowTopLevelPragmas) {
                 Error() << "This pragma '" << pragma << "' is not allowed to be used in actions";
                 Ctx_.IncrementMonCounter("sql_errors", "BadPragmaValue");
                 return {};
             }
-            if (normalizedPragma == "fast") {
+            if (kind == EYsonPragma::Fast) {
                 if (!Ctx_.Warning(Ctx_.Pos(), TIssuesIds::YQL_DEPRECATED_PRAGMA, [](auto& out) {
                         out << "Use of deprecated yson.Fast pragma. It will be dropped soon";
                     })) {
                     return {};
                 }
                 return TNodePtr{};
-            } else if (normalizedPragma == "autoconvert") {
+            } else if (kind == EYsonPragma::AutoConvert) {
                 Ctx_.PragmaYsonAutoConvert = true;
                 return TNodePtr{};
-            } else if (normalizedPragma == "strict") {
+            } else if (kind == EYsonPragma::Strict) {
                 if (values.empty()) {
                     Ctx_.PragmaYsonStrict = true;
                     return TNodePtr{};
@@ -4002,7 +4246,7 @@ TMaybe<TNodePtr> TSqlQuery::PragmaStatement(const TRule_pragma_stmt& stmt) {
                 Error() << "Expected 'true', 'false' or no parameter for: " << pragma;
                 Ctx_.IncrementMonCounter("sql_errors", "BadPragmaValue");
                 return {};
-            } else if (normalizedPragma == "disablestrict") {
+            } else if (kind == EYsonPragma::DisableStrict) {
                 if (values.empty()) {
                     Ctx_.PragmaYsonStrict = false;
                     return TNodePtr{};
@@ -4016,8 +4260,8 @@ TMaybe<TNodePtr> TSqlQuery::PragmaStatement(const TRule_pragma_stmt& stmt) {
                 Error() << "Expected 'true', 'false' or no parameter for: " << pragma;
                 Ctx_.IncrementMonCounter("sql_errors", "BadPragmaValue");
                 return {};
-            } else if (normalizedPragma == "casttostring" || normalizedPragma == "disablecasttostring") {
-                const bool allow = normalizedPragma == "casttostring";
+            } else if (kind == EYsonPragma::CastToString || kind == EYsonPragma::DisableCastToString) {
+                const bool allow = kind == EYsonPragma::CastToString;
                 if (values.empty()) {
                     Ctx_.YsonCastToString = allow;
                     return TNodePtr{};
@@ -4031,6 +4275,9 @@ TMaybe<TNodePtr> TSqlQuery::PragmaStatement(const TRule_pragma_stmt& stmt) {
                 Ctx_.IncrementMonCounter("sql_errors", "BadPragmaValue");
                 return {};
             } else {
+                if (!failOnUnknownPragma) {
+                    return TNodePtr{};
+                }
                 Error() << "Unknown pragma: '" << pragma << "'";
                 Ctx_.IncrementMonCounter("sql_errors", "BadPragmaValue");
                 return {};
@@ -4038,6 +4285,9 @@ TMaybe<TNodePtr> TSqlQuery::PragmaStatement(const TRule_pragma_stmt& stmt) {
 
         } else if (std::find(Providers.cbegin(), Providers.cend(), lowerPrefix) == Providers.cend()) {
             if (!Ctx_.HasCluster(prefix)) {
+                if (!failOnUnknownPragma) {
+                    return TNodePtr{};
+                }
                 Error() << "Unknown pragma prefix: " << prefix << ", please use cluster name or one of provider " << JoinRange(", ", Providers.cbegin(), Providers.cend());
                 Ctx_.IncrementMonCounter("sql_errors", "UnknownPragma");
                 return {};
@@ -4329,7 +4579,9 @@ TNodePtr TSqlQuery::Build(const TSQLv1ParserAST& ast) {
             return true;
         };
 
-        size_t statementNumber = 0;
+        if (TopLevel_ && !ApplyProjectSettings(blocks)) {
+            return nullptr;
+        }
 
         const auto& stmtList = query.GetAlt_sql_query1().GetRule_sql_stmt_list1();
 
@@ -4355,7 +4607,7 @@ TNodePtr TSqlQuery::Build(const TSQLv1ParserAST& ast) {
         if (!checkExplainToken(firstStmt)) {
             return nullptr;
         }
-        if (!Statement(blocks, firstStmt.GetRule_sql_stmt_core2(), statementNumber++)) {
+        if (!Statement(blocks, firstStmt.GetRule_sql_stmt_core2(), GetTokenIndexRange(firstStmt))) {
             return nullptr;
         }
         for (auto block : statements.GetBlock2()) {
@@ -4363,7 +4615,7 @@ TNodePtr TSqlQuery::Build(const TSQLv1ParserAST& ast) {
             if (!checkExplainToken(stmt)) {
                 return nullptr;
             }
-            if (!Statement(blocks, stmt.GetRule_sql_stmt_core2(), statementNumber++)) {
+            if (!Statement(blocks, stmt.GetRule_sql_stmt_core2(), GetTokenIndexRange(stmt))) {
                 return nullptr;
             }
         }
@@ -4371,7 +4623,7 @@ TNodePtr TSqlQuery::Build(const TSQLv1ParserAST& ast) {
 
     if ((Mode_ == NSQLTranslation::ESqlMode::SUBQUERY ||
          Mode_ == NSQLTranslation::ESqlMode::LIMITED_VIEW) &&
-        !ValidateSubqueryOrViewBody(blocks))
+        !ValidateSubqueryOrViewBody(blocks, Ctx_.Position(query)))
     {
         return nullptr;
     }
@@ -4385,6 +4637,82 @@ TNodePtr TSqlQuery::Build(const TSQLv1ParserAST& ast) {
         return nullptr;
     }
     return result;
+}
+
+bool AcceptsSqlProjectSetting(const NYql::TProjectSettings::TPragma& pragma) {
+    if (!NSQLTranslation::IsTranslatorLevelPragma(pragma.Name)) {
+        return false;
+    }
+    TString prefix;
+    TString name;
+    if (ParseProjectPragmaName(pragma.Name, prefix, name)) {
+        return false;
+    }
+    if (prefix == "yson") {
+        return YsonPragmaKind(name) != EYsonPragma::Unknown;
+    }
+    if (!prefix.empty()) {
+        return false;
+    }
+    if (const auto* descr = PragmaDescrs.FindPtr(name)) {
+        return descr->IsAllowedForProject;
+    }
+    return name == "dqengine" || name == "blockengine";
+}
+
+NYql::TProjectSettings FilterScopedProjectSettings(const NYql::TProjectSettings& settings) {
+    NYql::TProjectSettings result;
+    for (const auto& pragma : settings.Pragmas) {
+        TString name = pragma.Name;
+        if (!NYql::NormalizeName({}, name) && LexicalScopePragmas.contains(name)) {
+            result.Pragmas.push_back(pragma);
+        }
+    }
+    return result;
+}
+
+bool TSqlQuery::ApplyProjectSettings(TVector<TNodePtr>& blocks) {
+    const auto projectSettings = Mode_ == NSQLTranslation::ESqlMode::LIBRARY || Mode_ == NSQLTranslation::ESqlMode::LIMITED_VIEW
+                                     ? FilterScopedProjectSettings(Ctx_.Settings.ProjectSettings)
+                                     : Ctx_.Settings.ProjectSettings;
+    bool success = true;
+    for (const auto& pragma : projectSettings.Pragmas) {
+        if (!NSQLTranslation::IsTranslatorLevelPragma(pragma.Name)) {
+            continue;
+        }
+        TString prefix;
+        TString name;
+        if (auto error = ParseProjectPragmaName(pragma.Name, prefix, name)) {
+            if (Ctx_.Settings.StrictConfigValidation) {
+                Error() << error->GetMessage();
+                Ctx_.IncrementMonCounter("sql_errors", "NormalizePragmaError");
+                success = false;
+            }
+            continue;
+        }
+        if (prefix.empty()) {
+            if (const auto* descr = PragmaDescrs.FindPtr(name); descr && !descr->IsAllowedForProject) {
+                continue;
+            }
+        }
+        TVector<TDeferredAtom> values;
+        for (const auto& value : pragma.Value) {
+            values.emplace_back(Ctx_.Pos(), value);
+        }
+        const auto result = ApplyPragma(prefix, pragma.Name, name, values,
+                                        /*pragmaValueDefault=*/false, /*allowTopLevelPragmas=*/true, /*hasLexicalScope=*/true, Ctx_.Settings.StrictConfigValidation);
+        if (!result) {
+            success = false;
+            continue;
+        }
+        if (AcceptsSqlProjectSetting(pragma)) {
+            Ctx_.Scoped->ActivePragmas.emplace(prefix, name);
+        }
+        if (*result) {
+            AddStatementToBlocks(blocks, *result);
+        }
+    }
+    return success;
 }
 
 TNodePtr TSqlQuery::Build(const std::vector<::NSQLv1Generated::TRule_sql_stmt_core>& statements) {
@@ -4424,16 +4752,19 @@ TNodePtr TSqlQuery::Build(const std::vector<::NSQLv1Generated::TRule_sql_stmt_co
         Ctx_.PopCurrentBlocks();
     };
 
-    size_t statementNumber = 0;
+    if (TopLevel_ && !ApplyProjectSettings(blocks)) {
+        return nullptr;
+    }
+
     for (const auto& statement : statements) {
-        if (!Statement(blocks, statement, statementNumber++)) {
+        if (!Statement(blocks, statement, GetTokenIndexRange(statement))) {
             return nullptr;
         }
     }
 
     if ((Mode_ == NSQLTranslation::ESqlMode::SUBQUERY ||
          Mode_ == NSQLTranslation::ESqlMode::LIMITED_VIEW) &&
-        !ValidateSubqueryOrViewBody(blocks))
+        !ValidateSubqueryOrViewBody(blocks, statements.empty() ? TPosition(1, 1, Ctx_.Settings.File) : Ctx_.Position(statements.front())))
     {
         return nullptr;
     }

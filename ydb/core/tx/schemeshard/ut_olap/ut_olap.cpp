@@ -1,3 +1,5 @@
+#include "ut_olap_enums.h"
+
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/local_indexes.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/olap_helpers.h>
@@ -509,7 +511,7 @@ void StoreStatsSmallBlobsQuotaImpl(bool checkCount) {
         // pass a short timeout so the blocked write fails fast instead of waiting in the queue indefinitely.
         std::vector<ui64> writeIds;
         ++txId;
-        AFL_VERIFY(!NTxUT::WriteData(runtime, sender, shardId, ++writeId, pathId, data, defaultYdbSchema, &writeIds,
+        YDB_LOG_VERIFY(!NTxUT::WriteData(runtime, sender, shardId, ++writeId, pathId, data, defaultYdbSchema, &writeIds,
             NEvWrite::EModificationType::Upsert, txId, TDuration::Seconds(1)));
         NTxUT::ProposeCommitFail(runtime, sender, shardId, txId, writeIds, txId);
     }
@@ -538,7 +540,7 @@ void StoreStatsSmallBlobsQuotaImpl(bool checkCount) {
         GracefulRestartTablet(runtime, shardId, sender);
         std::vector<ui64> writeIds;
         ++txId;
-        AFL_VERIFY(!NTxUT::WriteData(runtime, sender, shardId, ++writeId, pathId, data, defaultYdbSchema, &writeIds,
+        YDB_LOG_VERIFY(!NTxUT::WriteData(runtime, sender, shardId, ++writeId, pathId, data, defaultYdbSchema, &writeIds,
             NEvWrite::EModificationType::Upsert, txId, TDuration::Seconds(1)));
         NTxUT::ProposeCommitFail(runtime, sender, shardId, txId, writeIds, txId);
     }
@@ -604,6 +606,138 @@ void StoreStatsSmallBlobsQuotaImpl(bool checkCount) {
 }}
 
 Y_UNIT_TEST_SUITE(TOlap) {
+    Y_UNIT_TEST(DefaultValueRequiresFlags) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableCsDefaultValues(false));
+        runtime.GetAppData().FeatureFlags.SetEnableSparsedColumns(false);
+        ui64 txId = 100;
+
+        TestCreateColumnTable(runtime, ++txId, "/MyRoot", defaultTableSchema);
+        env.TestWaitNotification(runtime, txId);
+        TestCreateOlapStore(runtime, ++txId, "/MyRoot", defaultStoreSchema);
+        env.TestWaitNotification(runtime, txId);
+
+        const TString column = R"({ Name: "value" Type: "Uint32" DefaultValue { Scalar { Uint32: 5 } } })";
+        const TString schema = TStringBuilder() << R"(
+            Columns { Name: "timestamp" Type: "Timestamp" NotNull: true }
+            KeyColumnNames: "timestamp"
+            Columns )" << column;
+        const TExpectedResult rejected(NKikimrScheme::StatusSchemeError, "Default values for column tables are disabled");
+
+        auto tryAll = [&](const TString& suffix, const TVector<TExpectedResult>& expected) {
+            TestCreateColumnTable(runtime, ++txId, "/MyRoot",
+                TStringBuilder() << "Name: \"DefTable" << suffix << "\" ColumnShardCount: 1 Schema { " << schema << " }", expected);
+            env.TestWaitNotification(runtime, txId);
+            TestCreateOlapStore(runtime, ++txId, "/MyRoot",
+                TStringBuilder() << "Name: \"DefStore" << suffix << "\" ColumnShardCount: 1 SchemaPresets { Name: \"default\" Schema { "
+                    << schema << " } }", expected);
+            env.TestWaitNotification(runtime, txId);
+            TestAlterColumnTable(runtime, ++txId, "/MyRoot",
+                TStringBuilder() << "Name: \"ColumnTable\" AlterSchema { AddColumns { Name: \"value" << suffix
+                    << "\" Type: \"Uint32\" DefaultValue { Scalar { Uint32: 5 } } } }", expected);
+            env.TestWaitNotification(runtime, txId);
+        };
+
+        tryAll("Off", {rejected});
+        TestLs(runtime, "/MyRoot/DefTableOff", false, NLs::PathNotExist);
+        TestLs(runtime, "/MyRoot/DefStoreOff", false, NLs::PathNotExist);
+
+        runtime.GetAppData().FeatureFlags.SetEnableCsDefaultValues(true);
+        tryAll("Cs", {NKikimrScheme::StatusAccepted});
+
+        runtime.GetAppData().FeatureFlags.SetEnableCsDefaultValues(false);
+        runtime.GetAppData().FeatureFlags.SetEnableSparsedColumns(true);
+        tryAll("Sparsed", {NKikimrScheme::StatusAccepted});
+    }
+
+    Y_UNIT_TEST(SetAndDropDefaultRejected) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableCsDefaultValues(true));
+        ui64 txId = 100;
+
+        TestCreateColumnTable(runtime, ++txId, "/MyRoot", defaultTableSchema);
+        env.TestWaitNotification(runtime, txId);
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "ColumnTable"
+            AlterSchema { AlterColumns { Name: "data" DefaultScalar { Scalar { String: "a" } } DropDefault: true } }
+        )", {{NKikimrScheme::StatusSchemeError, "Cannot set and drop default value of column 'data' in one request"}});
+    }
+
+    Y_UNIT_TEST(InvalidEncodedDefaultsRejected) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableCsDefaultValues(true));
+        ui64 txId = 100;
+
+        TestCreateColumnTable(runtime, ++txId, "/MyRoot", defaultTableSchema);
+        env.TestWaitNotification(runtime, txId);
+        const TExpectedResult rejected(NKikimrScheme::StatusSchemeError, "Invalid JsonDocument default");
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "ColumnTable"
+            AlterSchema { AddColumns { Name: "doc" Type: "JsonDocument" DefaultValue { Scalar { Bytes: "" } } } }
+        )", {rejected});
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "ColumnTable"
+            AlterSchema { AddColumns { Name: "doc" Type: "JsonDocument" } }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "ColumnTable"
+            AlterSchema { AlterColumns { Name: "doc" DefaultScalar { Scalar { Bytes: "" } } } }
+        )", {rejected});
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "ColumnTable"
+            AlterSchema { AddColumns { Name: "text" Type: "Utf8" DefaultValue { Scalar { String: "\xff" } } } }
+        )", {{NKikimrScheme::StatusSchemeError, "Invalid Utf8 default"}});
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "ColumnTable"
+            AlterSchema { AddColumns { Name: "day" Type: "Date" DefaultValue { Scalar { Uint16: 65000 } } } }
+        )", {{NKikimrScheme::StatusSchemeError, "Invalid Date default"}});
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "ColumnTable"
+            AlterSchema { AddColumns { Name: "id" Type: "Uuid" DefaultValue { Scalar { Bytes: "abc" } } } }
+        )", {{NKikimrScheme::StatusSchemeError, "does not match column type Uuid"}});
+    }
+
+    Y_UNIT_TEST(TtlOnDefaultColumnRejected) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableCsDefaultValues(true));
+        ui64 txId = 100;
+
+        const TString ttl = R"(TtlSettings { Enabled { ColumnName: "ts" ExpireAfterSeconds: 300 ColumnUnit: UNIT_SECONDS } })";
+        const auto schema = [](const TString& name, const TString& tsDefault) {
+            return TStringBuilder() << R"(
+                Name: ")" << name << R"("
+                ColumnShardCount: 1
+                Schema {
+                    Columns { Id: 1 Name: "id" Type: "Uint64" NotNull: true }
+                    Columns { Id: 2 Name: "ts" Type: "Uint64" )" << tsDefault << R"( }
+                    KeyColumnNames: "id"
+                    Indexes {
+                        Id: 3 Name: "ttl_max" ClassName: "MIN_MAX"
+                        StorageId: "__LOCAL_METADATA" InheritPortionStorage: false
+                        MinMaxIndex { ColumnId: 2 }
+                    }
+                }
+            )";
+        };
+        const TString withDefault = "DefaultValue { Scalar { Uint64: 5 } }";
+        const TExpectedResult rejected(NKikimrScheme::StatusSchemeError, "Default value is not supported for the TTL column");
+
+        TestCreateColumnTable(runtime, ++txId, "/MyRoot", schema("CreateTtl", withDefault) + ttl, {rejected});
+        TestLs(runtime, "/MyRoot/CreateTtl", false, NLs::PathNotExist);
+
+        TestCreateColumnTable(runtime, ++txId, "/MyRoot", schema("AlterTtl", withDefault));
+        env.TestWaitNotification(runtime, txId);
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(Name: "AlterTtl" Alter)" + ttl, {rejected});
+
+        TestCreateColumnTable(runtime, ++txId, "/MyRoot", schema("SetDefault", "") + ttl);
+        env.TestWaitNotification(runtime, txId);
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "SetDefault"
+            AlterSchema { AlterColumns { Name: "ts" DefaultScalar { Scalar { Uint64: 5 } } } }
+        )", {rejected});
+    }
+
     Y_UNIT_TEST_FLAG(PgTypesRejected, EnableTablePgTypes) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableTablePgTypes(EnableTablePgTypes));
@@ -1028,6 +1162,119 @@ Y_UNIT_TEST_SUITE(TOlap) {
             << sharding.GetColumnShards(0) << " } }", {NKikimrScheme::StatusSuccess});
         env.TestWaitNotification(runtime, alterTxId);
         publicationAcks.Stop().Unblock();
+    }
+
+    Y_UNIT_TEST_FLAG(InStoreShardAlterSurvivesReboot, Transfer) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        // Sharing still uses SchemeShard path IDs, so run it with legacy IDs.
+        auto csController = NYDBTest::TControllers::RegisterCSControllerGuard<NYDBTest::NColumnShard::TController>();
+        csController->SetForcedGenerateInternalPathId(!Transfer);
+        runtime.GetAppData().ColumnShardConfig.SetGenerateInternalPathId(!Transfer);
+        ui64 txId = 100;
+
+        TestCreateOlapStore(runtime, ++txId, "/MyRoot", R"(
+            Name: "OlapStore"
+            ColumnShardCount: 2
+            SchemaPresets {
+                Name: "default"
+                Schema {
+                    Columns { Name: "timestamp" Type: "Timestamp" NotNull: true }
+                    Columns { Name: "data" Type: "Utf8" }
+                    KeyColumnNames: "timestamp"
+                }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TestCreateColumnTable(runtime, ++txId, "/MyRoot/OlapStore", R"(
+            Name: "ColumnTable"
+            ColumnShardCount: 2
+            Sharding {
+                HashSharding { Function: HASH_FUNCTION_MODULO_N Columns: "timestamp" }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const auto table = DescribePath(runtime, "/MyRoot/OlapStore/ColumnTable")
+            .GetPathDescription().GetColumnTableDescription();
+        UNIT_ASSERT_VALUES_EQUAL(table.GetSharding().ColumnShardsSize(), 2);
+        const ui64 shardId = table.GetSharding().GetColumnShards(0);
+        TString alter = TStringBuilder() << R"(
+            Name: "ColumnTable"
+            AlterShards { Modification {
+                OpenWriteIds: )" << shardId << R"(
+                Modulo { PartsCount: 2 Shards { TabletId: )" << shardId << R"( AppropriateMods: 0 } }
+            } }
+        )";
+        if (Transfer) {
+            // Establish the destination's snapshot barrier through a regular ALTER.
+            TestAlterColumnTable(runtime, ++txId, "/MyRoot/OlapStore", alter);
+            env.TestWaitNotification(runtime, txId);
+            alter = TStringBuilder() << R"(
+                Name: "ColumnTable"
+                AlterShards { Transfer { Transfers {
+                    SessionId: "reboot-transfer"
+                    DestinationTabletId: )" << shardId << R"(
+                    SourceTabletIds: )" << table.GetSharding().GetColumnShards(1) << R"(
+                } } }
+            )";
+        }
+
+        const ui64 alterTxId = ++txId;
+        TBlockEvents<TEvColumnShard::TEvProposeTransaction> proposals(runtime,
+            [alterTxId](const TEvColumnShard::TEvProposeTransaction::TPtr& ev) {
+                return ev->Get()->Record.GetTxId() == alterTxId;
+            });
+        TestAlterColumnTable(runtime, alterTxId, "/MyRoot/OlapStore", alter);
+        runtime.WaitFor("sharding proposal blocked", [&]() { return !proposals.empty(); });
+        const ui64 staleGeneration = proposals.front()->Get()->Record.GetSeqNo().GetGeneration();
+        const auto originalProposal = proposals.front()->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(originalProposal.GetTxKind(),
+            Transfer ? NKikimrTxColumnShard::TX_KIND_SHARING : NKikimrTxColumnShard::TX_KIND_SCHEMA);
+        auto getBody = [](const auto& proposal) -> TString {
+            if (Transfer) {
+                return proposal.GetTxBody();
+            }
+
+            NKikimrTxColumnShard::TSchemaTxBody body;
+            UNIT_ASSERT(body.ParseFromString(proposal.GetTxBody()));
+            UNIT_ASSERT(body.HasGranuleShardingInfo());
+            body.ClearSeqNo();
+            return body.SerializeAsString();
+        };
+
+        const TActorId sender = runtime.AllocateEdgeActor();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+        auto isRestored = [&](const TEvColumnShard::TEvProposeTransaction::TPtr& ev) {
+            return ev->Get()->Record.GetSeqNo().GetGeneration() > staleGeneration;
+        };
+        runtime.WaitFor("sharding proposal after reboot", [&]() {
+            return std::any_of(proposals.begin(), proposals.end(), isRestored);
+        });
+        std::erase_if(proposals, [&](const auto& ev) { return !isRestored(ev); });
+        for (const auto& ev : proposals) {
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetTxKind(), originalProposal.GetTxKind());
+            UNIT_ASSERT_VALUES_EQUAL(getBody(ev->Get()->Record), getBody(originalProposal));
+        }
+
+        proposals.Stop().Unblock();
+        env.TestWaitNotification(runtime, alterTxId);
+        const auto altered = DescribePath(runtime, "/MyRoot/OlapStore/ColumnTable")
+            .GetPathDescription().GetColumnTableDescription();
+        UNIT_ASSERT_VALUES_EQUAL(altered.GetSharding().ColumnShardsSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(altered.GetSharding().GetColumnShards(0), shardId);
+        UNIT_ASSERT(altered.GetSharding().GetShardsInfo(0).HasOpenForWriteSnapshot());
+        if (!Transfer) {
+            NKikimrTxColumnShard::TSchemaTxBody body;
+            UNIT_ASSERT(body.ParseFromString(originalProposal.GetTxBody()));
+            UNIT_ASSERT_VALUES_EQUAL(altered.GetSharding().GetShardsInfo(0).GetShardingVersion(),
+                body.GetGranuleShardingInfo().GetVersionId());
+        }
+
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+        const auto restored = DescribePath(runtime, "/MyRoot/OlapStore/ColumnTable")
+            .GetPathDescription().GetColumnTableDescription();
+        UNIT_ASSERT_VALUES_EQUAL(restored.GetSharding().SerializeAsString(), altered.GetSharding().SerializeAsString());
     }
 
     Y_UNIT_TEST_TWIN(MultiColumnStatisticsWaitsForPublication, Restart) {
@@ -1595,6 +1842,345 @@ Y_UNIT_TEST_SUITE(TOlap) {
         }
     }
 
+    Y_UNIT_TEST_FLAG(CompressionAlterSurvivesReboot, DisableOlapCompression) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableOlapCompression(true);
+        ui64 txId = 100;
+
+        TestCreateColumnTable(runtime, ++txId, "/MyRoot", defaultTableSchema);
+        env.TestWaitNotification(runtime, txId);
+
+        const TString alter = R"(
+            Name: "ColumnTable"
+            AlterSchema {
+                AlterColumns {
+                    Name: "data"
+                    Serializer {
+                        ClassName: "ARROW_SERIALIZER"
+                        ArrowCompression { Codec: ColumnCodecZSTD Level: 4 }
+                    }
+                }
+            }
+        )";
+        const ui64 alterTxId = ++txId;
+        TBlockEvents<TEvColumnShard::TEvProposeTransaction> proposals(runtime,
+            [alterTxId](const TEvColumnShard::TEvProposeTransaction::TPtr& ev) {
+                return ev->Get()->Record.GetTxId() == alterTxId;
+            });
+        TestAlterColumnTable(runtime, alterTxId, "/MyRoot", alter);
+        runtime.WaitFor("compression proposal blocked", [&]() { return !proposals.empty(); });
+        const ui64 staleGeneration = proposals.front()->Get()->Record.GetSeqNo().GetGeneration();
+        NKikimrTxColumnShard::TSchemaTxBody originalProposal;
+        UNIT_ASSERT(originalProposal.ParseFromString(proposals.front()->Get()->Record.GetTxBody()));
+        UNIT_ASSERT(originalProposal.GetAlterTable().HasSchema());
+        // PersistColumnTable materializes the standalone engine in the stored copy.
+        originalProposal.MutableAlterTable()->MutableSchema()->SetEngine(NKikimrSchemeOp::COLUMN_ENGINE_REPLACING_TIMESERIES);
+
+        runtime.GetAppData().FeatureFlags.SetEnableOlapCompression(!DisableOlapCompression);
+        const TActorId sender = runtime.AllocateEdgeActor();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+        auto isRestored = [&](const TEvColumnShard::TEvProposeTransaction::TPtr& ev) {
+            return ev->Get()->Record.GetSeqNo().GetGeneration() > staleGeneration;
+        };
+        runtime.WaitFor("compression proposal after reboot", [&]() {
+            return std::any_of(proposals.begin(), proposals.end(), isRestored);
+        });
+        std::erase_if(proposals, [&](const auto& ev) { return !isRestored(ev); });
+        for (const auto& ev : proposals) {
+            NKikimrTxColumnShard::TSchemaTxBody restoredProposal;
+            UNIT_ASSERT(restoredProposal.ParseFromString(ev->Get()->Record.GetTxBody()));
+            UNIT_ASSERT_VALUES_EQUAL(restoredProposal.GetAlterTable().SerializeAsString(),
+                originalProposal.GetAlterTable().SerializeAsString());
+        }
+
+        proposals.Stop().Unblock();
+        env.TestWaitNotification(runtime, alterTxId);
+
+        const auto checkCompression = [&]() {
+            const auto table = DescribePath(runtime, "/MyRoot/ColumnTable").GetPathDescription().GetColumnTableDescription();
+            bool found = false;
+            for (const auto& column : table.GetSchema().GetColumns()) {
+                if (column.GetName() == "data") {
+                    UNIT_ASSERT_VALUES_EQUAL(column.GetSerializer().GetClassName(), "ARROW_SERIALIZER");
+                    UNIT_ASSERT(column.GetSerializer().GetArrowCompression().GetCodec() == NKikimrSchemeOp::ColumnCodecZSTD);
+                    UNIT_ASSERT_VALUES_EQUAL(column.GetSerializer().GetArrowCompression().GetLevel(), 4);
+                    found = true;
+                }
+            }
+
+            UNIT_ASSERT(found);
+        };
+        checkCompression();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+        checkCompression();
+
+        if (DisableOlapCompression) {
+            TestAlterColumnTable(runtime, ++txId, "/MyRoot", alter,
+                {{NKikimrScheme::StatusSchemeError, "Compression is disabled for OLAP tables"}});
+        }
+    }
+
+    Y_UNIT_TEST_FLAG(InStoreTtlAlterSurvivesReboot, DisableExtendedTtlTypes) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableTableDatetime64(true);
+        runtime.GetAppData().FeatureFlags.SetEnableColumnShardExtendedTtlTypes(true);
+        ui64 txId = 100;
+
+        TestCreateOlapStore(runtime, ++txId, "/MyRoot", R"(
+            Name: "OlapStore"
+            ColumnShardCount: 1
+            SchemaPresets {
+                Name: "default"
+                Schema {
+                    Columns { Name: "timestamp" Type: "Timestamp64" NotNull: true }
+                    Columns { Name: "data" Type: "Utf8" }
+                    KeyColumnNames: "timestamp"
+                }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TestCreateColumnTable(runtime, ++txId, "/MyRoot/OlapStore", R"(
+            Name: "ColumnTable"
+            ColumnShardCount: 1
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TestLs(runtime, "/MyRoot/OlapStore/ColumnTable", false,
+            NLs::HasColumnTableSchemaPreset("default"));
+
+        const TString alter = R"(
+            Name: "ColumnTable"
+            AlterTtlSettings {
+                Enabled {
+                    ColumnName: "timestamp"
+                    ColumnUnit: UNIT_AUTO
+                    ExpireAfterSeconds: 300
+                }
+            }
+        )";
+        const ui64 alterTxId = ++txId;
+        TBlockEvents<TEvColumnShard::TEvProposeTransaction> proposals(runtime,
+            [alterTxId](const TEvColumnShard::TEvProposeTransaction::TPtr& ev) {
+                return ev->Get()->Record.GetTxId() == alterTxId;
+            });
+        TestAlterColumnTable(runtime, alterTxId, "/MyRoot/OlapStore", alter);
+        runtime.WaitFor("in-store TTL proposal blocked", [&]() { return !proposals.empty(); });
+        const ui64 staleGeneration = proposals.front()->Get()->Record.GetSeqNo().GetGeneration();
+        NKikimrTxColumnShard::TSchemaTxBody originalProposal;
+        UNIT_ASSERT(originalProposal.ParseFromString(proposals.front()->Get()->Record.GetTxBody()));
+        UNIT_ASSERT(originalProposal.GetAlterTable().HasSchemaPreset());
+        UNIT_ASSERT(originalProposal.GetAlterTable().GetTtlSettings().HasEnabled());
+
+        runtime.GetAppData().FeatureFlags.SetEnableColumnShardExtendedTtlTypes(!DisableExtendedTtlTypes);
+        const TActorId sender = runtime.AllocateEdgeActor();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+        auto isRestored = [&](const TEvColumnShard::TEvProposeTransaction::TPtr& ev) {
+            return ev->Get()->Record.GetSeqNo().GetGeneration() > staleGeneration;
+        };
+        runtime.WaitFor("in-store TTL proposal after reboot", [&]() {
+            return std::any_of(proposals.begin(), proposals.end(), isRestored);
+        });
+        std::erase_if(proposals, [&](const auto& ev) { return !isRestored(ev); });
+        for (const auto& ev : proposals) {
+            NKikimrTxColumnShard::TSchemaTxBody restoredProposal;
+            UNIT_ASSERT(restoredProposal.ParseFromString(ev->Get()->Record.GetTxBody()));
+            UNIT_ASSERT_VALUES_EQUAL(restoredProposal.GetAlterTable().SerializeAsString(),
+                originalProposal.GetAlterTable().SerializeAsString());
+        }
+
+        proposals.Stop().Unblock();
+        env.TestWaitNotification(runtime, alterTxId);
+
+        const auto checkTtl = [&]() {
+            TestLs(runtime, "/MyRoot/OlapStore/ColumnTable", false, NLs::All(
+                NLs::HasColumnTableSchemaPreset("default"),
+                NLs::HasColumnTableTtlSettingsVersion(originalProposal.GetAlterTable().GetTtlSettings().GetVersion()),
+                NLs::HasColumnTableTtlSettingsEnabled("timestamp", TDuration::Seconds(300))));
+        };
+        checkTtl();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+        checkTtl();
+
+        if (DisableExtendedTtlTypes) {
+            TestAlterColumnTable(runtime, ++txId, "/MyRoot/OlapStore", alter,
+                {{NKikimrScheme::StatusSchemeError,
+                    "TTL on DyNumber, Date32, Datetime64 and Timestamp64 in column tables is disabled"}});
+        }
+    }
+
+    Y_UNIT_TEST(InStoreTtlAlterDuringStoreAlter, EInStoreSchemaChange, EInStoreAlterReboot) {
+        const auto schemaChange = Arg<0>();
+        const bool reboot = Arg<1>() == EInStoreAlterReboot::WithReboot;
+        const bool acceptTtl = schemaChange == EInStoreSchemaChange::AddTtlColumn;
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableLocalMinMaxIndex(true);
+        ui64 txId = 100;
+
+        TestCreateOlapStore(runtime, ++txId, "/MyRoot", R"(
+            Name: "OlapStore"
+            ColumnShardCount: 1
+            SchemaPresets {
+                Name: "default"
+                Schema {
+                    Columns { Name: "id" Type: "Uint64" NotNull: true }
+                    Columns { Name: "ts" Type: "Timestamp" }
+                    KeyColumnNames: "id"
+                }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TestAlterOlapStore(runtime, ++txId, "/MyRoot", R"(
+            Name: "OlapStore"
+            AlterSchemaPresets {
+                Name: "default"
+                AlterSchema {
+                    UpsertIndexes {
+                        Name: "ttl_max" ClassName: "MIN_MAX"
+                        StorageId: "__LOCAL_METADATA" InheritPortionStorage: false
+                        MinMaxIndex { ColumnName: "ts" }
+                    }
+                }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const auto initialStore = DescribePath(runtime, "/MyRoot/OlapStore")
+            .GetPathDescription().GetColumnStoreDescription();
+        UNIT_ASSERT_VALUES_EQUAL(initialStore.GetSchemaPresets(0).GetSchema().IndexesSize(), 1);
+        TestCreateColumnTable(runtime, ++txId, "/MyRoot/OlapStore", R"(
+            Name: "ColumnTable"
+            ColumnShardCount: 1
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TString schemaAlter;
+        TString ttlError;
+        switch (schemaChange) {
+            case EInStoreSchemaChange::DropTtlColumn:
+                schemaAlter = R"(
+                    DropColumns { Name: "ts" }
+                    DropIndexes: "ttl_max"
+                )";
+                ttlError = "Incorrect ttl column - not found in scheme";
+                break;
+            case EInStoreSchemaChange::DropTtlIndex:
+                schemaAlter = R"(DropIndexes: "ttl_max")";
+                ttlError = "TTL column must either be the first PK column, or have a MIN_MAX index";
+                break;
+            case EInStoreSchemaChange::AddTtlColumn:
+                schemaAlter = R"(
+                    AddColumns { Name: "new_ts" Type: "Timestamp" }
+                    UpsertIndexes {
+                        Name: "new_ttl_max" ClassName: "MIN_MAX"
+                        StorageId: "__LOCAL_METADATA" InheritPortionStorage: false
+                        MinMaxIndex { ColumnName: "new_ts" }
+                    }
+                )";
+                break;
+        }
+
+        const ui64 storeTxId = ++txId;
+        TBlockEvents<TEvColumnShard::TEvProposeTransaction> storeProposals(runtime,
+            [storeTxId](const TEvColumnShard::TEvProposeTransaction::TPtr& ev) {
+                return ev->Get()->Record.GetTxId() == storeTxId;
+            });
+        TestAlterOlapStore(runtime, storeTxId, "/MyRoot", TStringBuilder() << R"(
+            Name: "OlapStore"
+            AlterSchemaPresets {
+                Name: "default"
+                AlterSchema { )" << schemaAlter << R"( }
+            }
+        )");
+        runtime.WaitFor("store ALTER proposal blocked", [&]() { return !storeProposals.empty(); });
+        const ui64 staleGeneration = storeProposals.front()->Get()->Record.GetSeqNo().GetGeneration();
+
+        const ui64 tableTxId = ++txId;
+        TBlockEvents<TEvColumnShard::TEvProposeTransaction> tableProposals(runtime,
+            [tableTxId](const TEvColumnShard::TEvProposeTransaction::TPtr& ev) {
+                return ev->Get()->Record.GetTxId() == tableTxId;
+            });
+        const TString ttlColumn = acceptTtl ? "new_ts" : "ts";
+        const TString ttlAlter = TStringBuilder() << R"(
+            Name: "ColumnTable"
+            AlterTtlSettings {
+                Enabled { ColumnName: ")" << ttlColumn << R"(" ColumnUnit: UNIT_AUTO ExpireAfterSeconds: 300 }
+            }
+        )";
+        const TVector<TExpectedResult> expected = {{
+            acceptTtl ? NKikimrScheme::StatusAccepted : NKikimrScheme::StatusSchemeError, ttlError}};
+        TestAlterColumnTable(runtime, tableTxId, "/MyRoot/OlapStore", ttlAlter, expected);
+        UNIT_ASSERT(tableProposals.empty());
+
+        const TActorId sender = runtime.AllocateEdgeActor();
+        if (reboot) {
+            RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+            const auto isRestored = [&](const TEvColumnShard::TEvProposeTransaction::TPtr& ev) {
+                return ev->Get()->Record.GetSeqNo().GetGeneration() > staleGeneration;
+            };
+
+            runtime.WaitFor("store ALTER proposal after reboot", [&]() {
+                return std::any_of(storeProposals.begin(), storeProposals.end(), isRestored);
+            });
+            std::erase_if(storeProposals, [&](const auto& ev) { return !isRestored(ev); });
+            UNIT_ASSERT(tableProposals.empty());
+        }
+
+        storeProposals.Stop().Unblock();
+        env.TestWaitNotification(runtime, storeTxId);
+        const auto alteredStore = DescribePath(runtime, "/MyRoot/OlapStore")
+            .GetPathDescription().GetColumnStoreDescription();
+        const auto& schema = alteredStore.GetSchemaPresets(0).GetSchema();
+        UNIT_ASSERT_VALUES_EQUAL(schema.ColumnsSize(),
+            schemaChange == EInStoreSchemaChange::DropTtlColumn ? 1 : (acceptTtl ? 3 : 2));
+        UNIT_ASSERT_VALUES_EQUAL(schema.IndexesSize(), acceptTtl ? 2 : 0);
+        if (acceptTtl) {
+            runtime.WaitFor("table TTL proposal after store ALTER", [&]() { return !tableProposals.empty(); });
+        } else {
+            UNIT_ASSERT(tableProposals.empty());
+        }
+
+        for (const auto& ev : tableProposals) {
+            NKikimrTxColumnShard::TSchemaTxBody body;
+            UNIT_ASSERT(body.ParseFromString(ev->Get()->Record.GetTxBody()));
+            const auto& alter = body.GetAlterTable();
+            UNIT_ASSERT(alter.HasSchemaPreset());
+            UNIT_ASSERT_VALUES_EQUAL(alter.GetSchemaPreset().SerializeAsString(),
+                alteredStore.GetSchemaPresets(0).SerializeAsString());
+            UNIT_ASSERT(alter.GetTtlSettings().HasEnabled());
+            UNIT_ASSERT_VALUES_EQUAL(alter.GetTtlSettings().GetEnabled().GetColumnName(), ttlColumn);
+            const auto& columns = alter.GetSchemaPreset().GetSchema().GetColumns();
+            const bool hasTtlColumn = std::any_of(columns.begin(), columns.end(), [&](const auto& column) {
+                return column.GetName() == ttlColumn;
+            });
+
+            UNIT_ASSERT_C(hasTtlColumn,
+                "Restored ALTER enables TTL on a column absent from its schema preset: " << alter.DebugString());
+        }
+
+        tableProposals.Stop().Unblock();
+        if (acceptTtl) {
+            env.TestWaitNotification(runtime, tableTxId);
+        } else {
+            TestAlterColumnTable(runtime, ++txId, "/MyRoot/OlapStore", ttlAlter, expected);
+        }
+
+        const auto checkTable = [&]() {
+            const auto describe = DescribePath(runtime, "/MyRoot/OlapStore/ColumnTable");
+            UNIT_ASSERT(describe.GetPathDescription().GetSelf().GetPathState() == NKikimrSchemeOp::EPathStateNoChanges);
+            const auto& ttl = describe.GetPathDescription().GetColumnTableDescription().GetTtlSettings();
+            UNIT_ASSERT_VALUES_EQUAL(ttl.HasEnabled(), acceptTtl);
+            if (acceptTtl) {
+                UNIT_ASSERT_VALUES_EQUAL(ttl.GetEnabled().GetColumnName(), ttlColumn);
+                UNIT_ASSERT_VALUES_EQUAL(ttl.GetEnabled().GetExpireAfterSeconds(), 300);
+            }
+        };
+
+        checkTable();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+        checkTable();
+    }
+
     Y_UNIT_TEST(CreateTableTtl) {
         TTestBasicRuntime runtime;
         TTestEnvOptions options;
@@ -2127,7 +2713,10 @@ Y_UNIT_TEST_SUITE(TOlap) {
             for (ui32 i = 0; i < 100; ++i) {
                 std::vector<ui64> writeIds;
                 ++txId;
-                NTxUT::WriteData(runtime, sender, shardId, ++writeId, pathId, data, defaultYdbSchema, &writeIds, NEvWrite::EModificationType::Upsert, txId);
+                // uncommitted data counts toward the quota, so the writes stop before the commits
+                if (!NTxUT::WriteData(runtime, sender, shardId, ++writeId, pathId, data, defaultYdbSchema, &writeIds, NEvWrite::EModificationType::Upsert, txId)) {
+                    break;
+                }
                 planStep = NTxUT::ProposeCommit(runtime, sender, shardId, txId, writeIds, txId);
                 txIds.insert(txId);
             }
@@ -2140,7 +2729,7 @@ Y_UNIT_TEST_SUITE(TOlap) {
             // Check that writes will fail if quota is exceeded
             std::vector<ui64> writeIds;
             ++txId;
-            AFL_VERIFY(!NTxUT::WriteData(runtime, sender, shardId, ++writeId, pathId, data, defaultYdbSchema, &writeIds, NEvWrite::EModificationType::Upsert, txId));
+            YDB_LOG_VERIFY(!NTxUT::WriteData(runtime, sender, shardId, ++writeId, pathId, data, defaultYdbSchema, &writeIds, NEvWrite::EModificationType::Upsert, txId));
             NTxUT::ProposeCommitFail(runtime, sender, shardId, txId, writeIds, txId);
         }
 
@@ -2310,6 +2899,93 @@ Y_UNIT_TEST_SUITE(TOlap) {
 
         CheckSimpleCounter(runtime, "SchemeShard/SmallBlobsCount", 0);
         CheckSimpleCounter(runtime, "SchemeShard/SmallBlobsVolumeBytes", 0);
+    }
+
+    Y_UNIT_TEST(UncommittedPortionsExceedSmallBlobsQuota) {
+        TTestBasicRuntime runtime;
+
+        TTestEnvOptions opts;
+        opts.DisableStatsBatching(true);
+        opts.EnablePersistentPartitionStats(true);
+        TTestEnv env(runtime, opts);
+
+        auto csController = NYDBTest::TControllers::RegisterCSControllerGuard<NYDBTest::NColumnShard::TController>();
+        csController->DisableBackground(NKikimr::NYDBTest::ICSController::EBackground::Compaction);
+        csController->SetOverridePeriodicWakeupActivationPeriod(TDuration::Seconds(1));
+
+        auto& appData = runtime.GetAppData();
+        appData.FeatureFlags.SetEnableSmallBlobsQuotaEnforcement(true);
+        appData.SmallBlobsQuotaConfig.SetSmallBlobSizeThresholdBytes(1'000'000'000);
+        // the 1 GiB disk quota below scales the per-10TiB count by 1/10240
+        constexpr ui64 hardCountQuota = 5;
+        appData.SmallBlobsQuotaConfig.SetCountPer10TiB(hardCountQuota * 10240);
+        appData.SmallBlobsQuotaConfig.SetVolumeBytesPer10TiB(0);
+
+        TActorId sender = runtime.AllocateEdgeActor();
+        GracefulRestartTablet(runtime, TTestTxConfig::SchemeShard, sender);
+
+        ui64 txId = 100;
+
+        TestCreateSubDomain(runtime, ++txId, "/MyRoot", R"(
+            Name: "SomeDatabase"
+            DatabaseQuotas {
+                data_size_hard_quota: 1073741824
+                data_size_soft_quota: 1000000000
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const auto expectedTablePathId = GetNextLocalPathId(runtime, txId);
+        TestCreateColumnTable(runtime, ++txId, "/MyRoot/SomeDatabase", R"(
+            Name: "Table"
+            ColumnShardCount: 1
+            Schema {
+                Columns { Name: "timestamp" Type: "Timestamp" NotNull: true }
+                Columns { Name: "data" Type: "Utf8" }
+                KeyColumnNames: "timestamp"
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        ui64 pathId = 0;
+        ui64 shardId = 0;
+        auto checkFn = [&](const NKikimrScheme::TEvDescribeSchemeResult& record) {
+            pathId = record.GetPathDescription().GetSelf().GetPathId();
+            txId = record.GetPathDescription().GetSelf().GetCreateTxId() + 1;
+            auto& sharding = record.GetPathDescription().GetColumnTableDescription().GetSharding();
+            UNIT_ASSERT_VALUES_EQUAL(sharding.ColumnShardsSize(), 1);
+            shardId = sharding.GetColumnShards()[0];
+        };
+        TestLsPathId(runtime, expectedTablePathId, checkFn);
+        UNIT_ASSERT(shardId);
+        UNIT_ASSERT(pathId);
+
+        const TString data = NTxUT::MakeTestBlob({0, 100000}, defaultYdbSchema, {}, {"timestamp"});
+        ui64 writeId = 0;
+        std::vector<ui64> uncommittedLockIds;
+        for (;;) {
+            UNIT_ASSERT_C(uncommittedLockIds.size() < 6 * hardCountQuota, "uncommitted portions never exceeded the small-blobs quota; " << DEBUG_HINT);
+            ++txId;
+            NTxUT::WriteData(runtime, sender, shardId, ++writeId, pathId, data, defaultYdbSchema, nullptr,
+                NEvWrite::EModificationType::Upsert, txId, TDuration::Seconds(1));
+            const auto status = NTxUT::WaitWriteResult(runtime, shardId);
+            if (status == NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED) {
+                break;
+            }
+            UNIT_ASSERT_VALUES_EQUAL_C(status, ui32(NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED), DEBUG_HINT);
+            uncommittedLockIds.push_back(txId);
+            runtime.SimulateSleep(TDuration::Seconds(1));
+        }
+        CheckSmallBlobsQuotaExceedance(runtime, TTestTxConfig::SchemeShard, "/MyRoot/SomeDatabase", true, DEBUG_HINT);
+
+        ui64 planStep = 0;
+        TSet<ui64> txIds;
+        for (const ui64 lockId : uncommittedLockIds) {
+            std::vector<ui64> writeIds;
+            planStep = std::max(planStep, NTxUT::ProposeCommit(runtime, sender, shardId, lockId, writeIds, lockId).Val());
+            txIds.insert(lockId);
+        }
+        NTxUT::PlanCommit(runtime, sender, shardId, NTxUT::TPlanStep{planStep}, txIds);
     }
 
     Y_UNIT_TEST(DropColumnTableWithLocalIndexesViaDropTable) {
@@ -2522,7 +3198,9 @@ Y_UNIT_TEST_SUITE(TOlap) {
             for (ui32 i = 0; i < 100; ++i) {
                 std::vector<ui64> writeIds;
                 ++txId;
-                NTxUT::WriteData(runtime, sender, shardId, ++writeId, pathId, data, defaultYdbSchema, &writeIds, NEvWrite::EModificationType::Upsert, txId);
+                if (!NTxUT::WriteData(runtime, sender, shardId, ++writeId, pathId, data, defaultYdbSchema, &writeIds, NEvWrite::EModificationType::Upsert, txId)) {
+                    break;
+                }
                 planStep = NTxUT::ProposeCommit(runtime, sender, shardId, txId, writeIds, txId);
                 txIds.insert(txId);
             }
@@ -2660,7 +3338,9 @@ Y_UNIT_TEST_SUITE(TOlap) {
             for (ui32 i = 0; i < 100; ++i) {
                 std::vector<ui64> writeIds;
                 ++txId;
-                NTxUT::WriteData(runtime, writeSender, shardId, ++writeId, pathId, data, defaultYdbSchema, &writeIds, NEvWrite::EModificationType::Upsert, txId);
+                if (!NTxUT::WriteData(runtime, writeSender, shardId, ++writeId, pathId, data, defaultYdbSchema, &writeIds, NEvWrite::EModificationType::Upsert, txId)) {
+                    break;
+                }
                 planStep = NTxUT::ProposeCommit(runtime, writeSender, shardId, txId, writeIds, txId);
                 txIds.insert(txId);
             }
@@ -2799,7 +3479,9 @@ Y_UNIT_TEST_SUITE(TOlap) {
             for (ui32 i = 0; i < 100; ++i) {
                 std::vector<ui64> writeIds;
                 ++txId;
-                NTxUT::WriteData(runtime, writeSender, shardId, ++writeId, pathId, data, defaultYdbSchema, &writeIds, NEvWrite::EModificationType::Upsert, txId);
+                if (!NTxUT::WriteData(runtime, writeSender, shardId, ++writeId, pathId, data, defaultYdbSchema, &writeIds, NEvWrite::EModificationType::Upsert, txId)) {
+                    break;
+                }
                 planStep = NTxUT::ProposeCommit(runtime, writeSender, shardId, txId, writeIds, txId);
                 txIds.insert(txId);
             }
@@ -2921,6 +3603,81 @@ Y_UNIT_TEST_SUITE(TOlap) {
         UNIT_ASSERT(batch);
         UNIT_ASSERT_VALUES_EQUAL(batch->num_rows(), 100);
         Y_UNUSED(csControllerGuard);
+    }
+
+    // YDBBUGS-1197: ColumnShard can finish the planned tx and report completion before SchemeShard
+    // has applied the same plan step. The operation is still in TPropose, which accepts an early
+    // DataShard schema-changed but aborts on TEvColumnShard::TEvNotifyTxCompletionResult.
+    Y_UNIT_TEST(EarlyColumnShardCompletionWhileAlterInPropose) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "ColumnTable"
+            ColumnShardCount: 1
+            Schema {
+                Columns { Name: "timestamp" Type: "Timestamp" NotNull: true }
+                Columns { Name: "value" Type: "Utf8" }
+                KeyColumnNames: "timestamp"
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        ui64 shardId = 0;
+        {
+            const auto describe = DescribePath(runtime, "/MyRoot/ColumnTable");
+            const auto& sharding = describe.GetPathDescription().GetColumnTableDescription().GetSharding();
+            UNIT_ASSERT_VALUES_EQUAL(sharding.ColumnShardsSize(), 1);
+            shardId = sharding.GetColumnShards()[0];
+        }
+
+        const ui64 alterTxId = ++txId;
+        TBlockEvents<NKikimr::TEvTxProcessing::TEvPlanStep> planBlocker(runtime,
+            [alterTxId](const NKikimr::TEvTxProcessing::TEvPlanStep::TPtr& ev) {
+                const auto& record = ev->Get()->Record;
+                if (record.GetTabletID() != TTestTxConfig::SchemeShard) {
+                    return false;
+                }
+                for (size_t i = 0; i < record.TransactionsSize(); ++i) {
+                    if (record.GetTransactions(i).GetTxId() == alterTxId) {
+                        return true;
+                    }
+                }
+                return false;
+            });
+
+        AsyncAlterColumnTable(runtime, alterTxId, "/MyRoot", R"(
+            Name: "ColumnTable"
+            AlterSchema {
+                AddColumns { Name: "extra" Type: "Uint64" }
+            }
+        )");
+
+        runtime.WaitFor("alter plan step blocked on schemeshard", [&] { return !planBlocker.empty(); });
+        UNIT_ASSERT_C(!IsSchemeTxCompleted(runtime, alterTxId),
+            "alter must still be in TPropose while its plan step is held");
+
+        // Deliver the completion before the held plan is released. Dispatching here must not
+        // apply the plan: it stays in the blocker until Unblock.
+        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor(),
+            new TEvColumnShard::TEvNotifyTxCompletionResult(shardId, alterTxId));
+        env.SimulateSleep(runtime, TDuration::Seconds(1));
+
+        UNIT_ASSERT_C(!IsSchemeTxCompleted(runtime, alterTxId),
+            "early completion reply must not finish the alter before the plan step");
+
+        planBlocker.Stop().Unblock();
+        env.TestWaitNotification(runtime, alterTxId);
+
+        bool found = false;
+        const auto describe = DescribePath(runtime, "/MyRoot/ColumnTable");
+        for (const auto& column : describe.GetPathDescription().GetColumnTableDescription().GetSchema().GetColumns()) {
+            if (column.GetName() == "extra") {
+                found = true;
+            }
+        }
+        UNIT_ASSERT_C(found, "alter must commit after an early ColumnShard completion reply");
     }
 }
 

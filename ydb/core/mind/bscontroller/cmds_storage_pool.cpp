@@ -1,26 +1,43 @@
 #include "config.h"
 #include "group_geometry_info.h"
-#include <ydb/core/blobstorage/base/storage_pool_pile_override.h>
+
 #include <ydb/core/base/nameservice.h>
+#include <ydb/core/blobstorage/base/data_center_states.h>
+#include <ydb/core/blobstorage/base/storage_pool_pile_override.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_state.h>
 
 #include <array>
+#include <algorithm>
 
 namespace NKikimr::NBsController {
 
+    static void UpdateFailRealmDataCenter(NKikimrBlobStorage::TFailRealmInfo* realm,
+            ui32 nodeId, const THostRecordMapImpl& hostRecords) {
+        NActorsInterconnect::TNodeLocation location;
+        if (hostRecords.GetHostId(nodeId)) {
+            hostRecords.GetLocation(nodeId).Serialize(&location, false);
+        }
+        if (!realm->HasDataCenter()) {
+            realm->SetDataCenter(location.GetDataCenter());
+        } else if (realm->GetDataCenter() != location.GetDataCenter()) {
+            // Once the realm has an unknown or conflicting location, keep its name empty.
+            realm->SetDataCenter("");
+        }
+    }
+
     TBlobStorageController::TStoragePoolInfo TBlobStorageController::ResolveStoragePoolForPile(
             const TBoxStoragePoolId& id, const TStoragePoolInfo& pool, TBridgePileId pileId,
-            const TBridgeInfo *bridgeInfo, const NKikimrBlobStorage::TStorageConfig *config) {
+            const TBridgeInfo *bridgeInfo, const TStoragePoolPileOverrideRules *rules) {
         auto result = pool;
         // Ordinary groups can span piles. Only physical parts with a pile identity use overrides.
-        if (pool.DDisk || !pileId || !bridgeInfo || !config) {
+        if (pool.DDisk || !pileId || !bridgeInfo || !rules) {
             return result;
         }
         const auto *pile = bridgeInfo->FindPile(pileId);
         if (!pile) {
             return result;
         }
-        const auto *rule = FindStoragePoolPileOverride(config->GetBlobStorageConfig(), pile->Name, pool.Kind);
+        const auto *rule = FindStoragePoolPileOverride(*rules, pile->Name, pool.Kind);
         if (!rule) {
             return result;
         }
@@ -41,7 +58,20 @@ namespace NKikimr::NBsController {
 
     TBlobStorageController::TStoragePoolInfo TBlobStorageController::GetStoragePoolForPile(
             const TBoxStoragePoolId& id, TBridgePileId pileId) const {
-        return ResolveStoragePoolForPile(id, StoragePools.at(id), pileId, BridgeInfo.get(), StorageConfig.get());
+        return ResolveStoragePoolForPile(id, StoragePools.at(id), pileId, BridgeInfo.get(), GetPileOverrideRules());
+    }
+
+    const TStoragePoolPileOverrideRules *TBlobStorageController::GetPileOverrideRules() const {
+        return AppliedPileOverrides ? &AppliedPileOverrides->GetRule()
+            : StorageConfig ? &StorageConfig->GetBlobStorageConfig().GetStoragePoolPileOverrides()
+            : nullptr;
+    }
+
+    const TStoragePoolPileOverrideRules *TBlobStorageController::GetPileOverrideRulesWith(
+            const NKikimrBlobStorage::TStorageConfig& config) const {
+        // the same choice TTxUpdatePileOverrides makes
+        const auto& rules = config.GetBlobStorageConfig().GetStoragePoolPileOverrides();
+        return AppliedPileOverrides && CheckGroupsAgainstPileOverrides(rules) ? &AppliedPileOverrides->GetRule() : &rules;
     }
 
     std::optional<TString> TBlobStorageController::ValidateStoragePoolPileOverrides(
@@ -49,6 +79,13 @@ namespace NKikimr::NBsController {
         if (auto error = NKikimr::ValidateStoragePoolPileOverrides(config.GetBlobStorageConfig())) {
             return error;
         }
+        // this is a preflight check only: groups may change before the config gets committed, so the overrides are
+        // checked again when BSC adopts them
+        return CheckGroupsAgainstPileOverrides(config.GetBlobStorageConfig().GetStoragePoolPileOverrides());
+    }
+
+    std::optional<TString> TBlobStorageController::CheckGroupsAgainstPileOverrides(
+            const TStoragePoolPileOverrideRules& rules) const {
         try {
             std::map<std::pair<TBoxStoragePoolId, TBridgePileId>, TGroupGeometryInfo> geometries;
             for (const auto& [groupId, group] : GroupMap) {
@@ -58,14 +95,11 @@ namespace NKikimr::NBsController {
                 const auto [it, inserted] = geometries.try_emplace(std::make_pair(group->StoragePoolId, group->BridgePileId));
                 if (inserted) {
                     const auto pool = ResolveStoragePoolForPile(group->StoragePoolId, StoragePools.at(group->StoragePoolId),
-                        group->BridgePileId, BridgeInfo.get(), &config);
+                        group->BridgePileId, BridgeInfo.get(), &rules);
                     it->second = TGroupGeometryInfo(TBlobStorageGroupType(pool.ErasureSpecies), pool.GetGroupGeometry());
                 }
                 const auto& geometry = it->second;
-                if (group->ErasureSpecies != geometry.GetErasure()
-                        || group->Topology->GetNumVDisksPerFailDomain() != geometry.GetNumVDisksPerFailDomain()
-                        || group->Topology->GetTotalFailRealmsNum() != geometry.GetNumFailRealms()
-                        || group->Topology->GetNumFailDomainsPerFailRealm() != geometry.GetNumFailDomainsPerFailRealm()) {
+                if (!geometry.MatchesGroup(*group)) {
                     return TStringBuilder() << "storage pool pile override changes erasure or topology of existing GroupId# "
                         << groupId;
                 }
@@ -125,11 +159,16 @@ namespace NKikimr::NBsController {
 
         const auto current = StoragePools.Get().find(id);
         const bool existing = current != StoragePools.Get().end();
-        const bool defaultBridgeMode = BridgeInfo && !BridgeInfo->IsImplicit;
+        // BSC may have made its pools ordinary ones already while the cluster state is still there, and no pools are
+        // made ordinary ones after that
+        const bool rollingBack = Self.IsBeingRolledBack();
+        const bool defaultBridgeMode = BridgeInfo && !BridgeInfo->IsImplicit && !rollingBack;
         const bool bridgeMode = existing ? current->second.BridgeMode
             : cmd.HasBridgeMode() ? cmd.GetBridgeMode() : defaultBridgeMode;
         if (existing && cmd.HasBridgeMode() && cmd.GetBridgeMode() != bridgeMode) {
             throw TExError() << "can't change storage pool BridgeMode";
+        } else if (!existing && bridgeMode && rollingBack) {
+            throw TExError() << "new storage pool can't be a bridged one while the cluster is being rolled back";
         }
         if (!existing && bridgeMode != defaultBridgeMode) {
             const auto& details = Self.StorageConfig
@@ -218,7 +257,7 @@ namespace NKikimr::NBsController {
             const auto [erasure, inserted] = erasures.try_emplace(group->BridgePileId);
             if (inserted) {
                 erasure->second = Self.ResolveStoragePoolForPile(id, storagePool, group->BridgePileId,
-                    BridgeInfo.get(), StorageConfig.get()).ErasureSpecies;
+                    BridgeInfo.get(), GetPileOverrideRules()).ErasureSpecies;
             }
             if (group->ErasureSpecies != erasure->second) {
                 throw TExError() << "GroupId# " << it->second << " has different erasure species";
@@ -231,13 +270,15 @@ namespace NKikimr::NBsController {
             if (cur.DDisk) {
                 throw TExError() << "can't invoke DefineStoragePool against DDisk pool";
             }
-            if (cur.SchemeshardId != storagePool.SchemeshardId || cur.PathItemId != storagePool.PathItemId) {
+            if (cur.Name != storagePool.Name || cur.SchemeshardId != storagePool.SchemeshardId ||
+                    cur.PathItemId != storagePool.PathItemId) {
                 for (auto it = spToGroups.lower_bound({id, Min<TGroupId>()}); it != spToGroups.end() && it->first == id; ++it) {
                     GroupContentChanged.insert(it->second);
                 }
             }
             // retain some fields; TStoragePoolSettings are changed by UpdateStoragePoolSettings only
             storagePool.VDiskHeapAllocatorNumLeadingDisks = cur.VDiskHeapAllocatorNumLeadingDisks;
+            storagePool.TargetInvariant = cur.TargetInvariant;
             cur = std::move(storagePool); // update existing storage pool
         }
         Fit.PoolsAndGroups.emplace(id, std::nullopt);
@@ -308,13 +349,13 @@ namespace NKikimr::NBsController {
             groups.push_back(it->second);
         }
 
-        for (const TGroupId groupId : groups) {
-            if (const TGroupInfo *groupInfo = Groups.Find(groupId)) {
-                DeleteExistingGroupWithVSlots(*groupInfo);
-            } else {
-                throw TExError() << "GroupId# " << groupId << " not found";
-            }
-        }
+        // parts of bridged groups go along with their bridge proxy groups
+        DeleteGroupsWithBridgeParts(groups, [](TGroupId groupId) {
+            throw TExError() << "GroupId# " << groupId << " not found";
+        }, [](TGroupId groupId, TGroupId proxyId) {
+            throw TExError() << "GroupId# " << groupId << " is a part of bridged GroupId# " << proxyId
+                << " of another storage pool";
+        });
 
         storagePools.erase(id);
     }
@@ -343,11 +384,29 @@ namespace NKikimr::NBsController {
         }
         settings.MergeFrom(cmd.GetSettings());
 
+        using NKikimrBlobStorage::TGroupState;
+        if (cmd.GetSettings().HasTargetInvariant()) {
+            if (it->second.ErasureSpecies != TErasureType::ErasureMirror3dc || it->second.BridgeMode) {
+                throw TExError() << "TargetInvariant requires an ordinary mirror-3-dc pool";
+            }
+            if (!TGroupState::ETargetInvariant_IsValid(settings.GetTargetInvariant())) {
+                throw TExError() << "unknown TargetInvariant for StoragePoolId# " << id;
+            }
+        }
+        TMaybe<TGroupState::ETargetInvariant> targetInvariant;
+        if (settings.HasTargetInvariant()) {
+            targetInvariant = settings.GetTargetInvariant();
+        }
         const TMaybe<ui32> numLeadingDisks = settings.HasVDiskHeapAllocatorNumLeadingDisks()
             ? MakeMaybe(settings.GetVDiskHeapAllocatorNumLeadingDisks())
             : Nothing();
-        if (numLeadingDisks != it->second.VDiskHeapAllocatorNumLeadingDisks) {
-            StoragePools.Unshare().at(id).VDiskHeapAllocatorNumLeadingDisks = numLeadingDisks;
+        bool heapSettingChanged = numLeadingDisks != it->second.VDiskHeapAllocatorNumLeadingDisks;
+        if (targetInvariant != it->second.TargetInvariant || heapSettingChanged) {
+            TStoragePoolInfo& pool = StoragePools.Unshare().at(id);
+            pool.TargetInvariant = targetInvariant;
+            pool.VDiskHeapAllocatorNumLeadingDisks = numLeadingDisks;
+        }
+        if (heapSettingChanged) {
             HeapAllocatorNumLeadingDisksChanged.insert(id);
         }
     }
@@ -402,6 +461,7 @@ namespace NKikimr::NBsController {
     }
 
     void TBlobStorageController::TConfigState::MakeStoragePoolGroupsBridged(TBoxStoragePoolId storagePoolId) {
+        std::map<TBridgePileId, TGroupGeometryInfo> geometries;
         // ordinary groups become inline piles in the piles they reside in
         ForEachStoragePoolGroup(storagePoolId, [&](const TGroupInfo& group) {
             if (group.BridgeGroupInfo || group.BridgePileId) {
@@ -423,6 +483,22 @@ namespace NKikimr::NBsController {
                         " bridged";
                 }
                 pileId = pile->BridgePileId;
+            }
+            const auto [it, inserted] = geometries.try_emplace(*pileId);
+            if (inserted) {
+                const auto pool = GetStoragePoolForPile(storagePoolId, *pileId);
+                it->second = TGroupGeometryInfo(TBlobStorageGroupType(pool.ErasureSpecies), pool.GetGroupGeometry());
+            }
+            const auto& geometry = it->second;
+            if (!geometry.MatchesGroup(group)) {
+                throw TExError() << "GroupId# " << group.ID << " has erasure or topology incompatible with pile "
+                    << BridgeInfo->GetPile(*pileId)->Name
+                    << " ActualErasure# " << TBlobStorageGroupType::ErasureSpeciesName(group.ErasureSpecies)
+                    << " ExpectedErasure# " << geometry.GetErasure()
+                    << " ActualTopology# " << group.Topology->GetTotalFailRealmsNum() << 'x'
+                    << group.Topology->GetNumFailDomainsPerFailRealm() << 'x' << group.Topology->GetNumVDisksPerFailDomain()
+                    << " ExpectedTopology# " << geometry.GetNumFailRealms() << 'x'
+                    << geometry.GetNumFailDomainsPerFailRealm() << 'x' << geometry.GetNumVDisksPerFailDomain();
             }
             Groups.FindForUpdate(group.ID)->MakeInlinePile(*pileId);
             GroupContentChanged.insert(group.ID);
@@ -482,7 +558,7 @@ namespace NKikimr::NBsController {
                 const auto [it, inserted] = self.TargetGroupToSyncerState.try_emplace(targetGroupId, proxyGroupId,
                     targetGroupId);
                 if (inserted) {
-                    self.SyncersRequiringAction.PushBack(&it->second);
+                    self.EnqueueSyncer(it->second);
                 }
                 // the part is not going to be deleted anymore, it gets the whole delay when dropped again
                 self.DroppedBridgePartsSince.erase(targetGroupId);
@@ -745,6 +821,28 @@ namespace NKikimr::NBsController {
             }
         }
 
+        // a bridge proxy group moves along with its parts in the origin pool, and a part moves without its proxy group
+        // only to the pool of the proxy group, which joins the ones left apart by earlier versions
+        THashSet<TGroupId> listed(groups.begin(), groups.end());
+        TVector<TGroupId> parts;
+        for (const TGroupId groupId : groups) {
+            const TGroupInfo *group = Groups.Find(groupId);
+            if (!group) {
+                continue; // reported as missing in the origin pool below
+            } else if (const TGroupInfo *proxy = FindBridgeProxyGroup(*group); proxy && !listed.contains(proxy->ID) &&
+                    proxy->StoragePoolId != targetId) {
+                throw TExError() << "GroupId# " << groupId << " is a part of bridged GroupId# " << proxy->ID
+                    << ", move the bridged group instead";
+            }
+            for (const TGroupId partId : GetBridgeParts(*group)) {
+                if (storagePoolGroups.contains({originId, partId}) && listed.insert(partId).second) {
+                    parts.push_back(partId);
+                }
+            }
+        }
+        groups.insert(groups.end(), parts.begin(), parts.end());
+
+        std::map<TBridgePileId, TGroupGeometryInfo> targetGeometries;
         for (TGroupId groupId : groups) {
             // find the group belonging to the origin storage pool and remove it from the multimap
             if (!storagePoolGroups.erase({originId, groupId})) {
@@ -761,12 +859,31 @@ namespace NKikimr::NBsController {
             Y_ABORT_UNLESS(group);
             Y_ABORT_UNLESS(group->StoragePoolId == originId);
 
-            // update the pool id of the group
-            group->StoragePoolId = targetId;
+            // the layout of the VDisks is checked by the geometry of the pool the group belongs to, which is laid over
+            // the topology of the group, so the target pool must have the same erasure and geometry for the pile of the
+            // group
+            if (group->VDisksInGroup) {
+                auto [it, inserted] = targetGeometries.try_emplace(group->BridgePileId);
+                if (inserted) {
+                    const auto pool = GetStoragePoolForPile(targetId, group->BridgePileId);
+                    it->second = TGroupGeometryInfo(TBlobStorageGroupType(pool.ErasureSpecies), pool.GetGroupGeometry());
+                }
+                if (!it->second.MatchesGroup(*group)) {
+                    throw TExError() << "GroupId# " << groupId
+                        << " doesn't match the erasure and geometry of target StoragePoolId# " << targetId;
+                }
+            }
 
-            // correct the number of groups in the pools
-            --origin.NumGroups;
-            ++target.NumGroups;
+            // update the pool id of the group; the group info sent to nodes carries the name of the pool, so it goes out
+            // with a new generation, as nodes cache it by generation and don't expect other contents for the same one
+            group->StoragePoolId = targetId;
+            GroupContentChanged.insert(groupId);
+
+            // correct the number of groups in the pools; parts of bridged groups are not counted
+            if (!group->IsBridgePileOnly()) {
+                --origin.NumGroups;
+                ++target.NumGroups;
+            }
         }
     }
 
@@ -835,6 +952,9 @@ namespace NKikimr::NBsController {
 
     void TBlobStorageController::TConfigState::ExecuteStep(const NKikimrBlobStorage::TQueryBaseConfig& cmd, TStatus& status) {
         NKikimrBlobStorage::TBaseConfig *pb = status.MutableBaseConfig();
+        pb->SetHasDDiskPools(std::ranges::any_of(StoragePools.Get(), [](const auto& entry) {
+            return entry.second.DDisk;
+        }));
 
         if (cmd.GetRetrieveDevices()) {
             DrivesSerials.ForEach([&](const auto& serial, const auto& driveInfo) {
@@ -859,6 +979,11 @@ namespace NKikimr::NBsController {
         }
 
         const bool virtualGroupsOnly = cmd.GetVirtualGroupsOnly();
+
+        // The config reported is the one the commands executed so far make, and the groups they have changed get new
+        // generation at commit; report it too, so that it agrees with the placement shown (and may be used in further
+        // commands like ReassignGroupDisk once the request is committed).
+        Self.PropagateGroupContentChanged(*this);
 
         THashSet<TGroupId> groupFilter;
         THashSet<TVSlotId> vslotFilter;
@@ -894,7 +1019,11 @@ namespace NKikimr::NBsController {
             }};
             VSlots.ForEach([&](TVSlotId vslotId, const TVSlotInfo& vslotInfo) {
                 if (vslotInfo.Group && (!virtualGroupsOnly || vslotFilter.contains(vslotId))) {
-                    Serialize(pb->AddVSlot(), vslotInfo, vslotFinder);
+                    auto *vslot = pb->AddVSlot();
+                    Serialize(vslot, vslotInfo, vslotFinder);
+                    if (GroupContentChanged.contains(vslotInfo.GroupId)) {
+                        vslot->SetGroupGeneration(vslotInfo.Group->Generation + 1);
+                    }
                 }
             });
         }
@@ -907,6 +1036,15 @@ namespace NKikimr::NBsController {
                 if (!virtualGroupsOnly || groupFilter.contains(groupId)) {
                     auto* group = pb->AddGroup();
                     Serialize(group, groupInfo, finder, BridgeInfo.get());
+                    if (GroupContentChanged.contains(groupId)) {
+                        group->SetGroupGeneration(groupInfo.Generation + 1);
+                    }
+                    if (group->FailRealmsSize()) {
+                        for (const TVSlotInfo* slot : groupInfo.VDisksInGroup) {
+                            UpdateFailRealmDataCenter(group->MutableFailRealms(slot->RingIdx),
+                                slot->VSlotId.NodeId, *HostRecords);
+                        }
+                    }
                     if (const auto pool = pools.find(groupInfo.StoragePoolId); pool != pools.end()) {
                         group->SetStoragePoolName(pool->second.Name);
                     }
@@ -977,10 +1115,21 @@ namespace NKikimr::NBsController {
                     if (const auto& info = group.Info) {
                         x->SetGroupGeneration(info->GroupGeneration);
                         x->SetErasureSpecies(TBlobStorageGroupType::ErasureSpeciesName(info->Type.GetErasure()));
+                        if (info->Type.GetErasure() == TErasureType::ErasureMirror3dc) {
+                            for (ui32 realm = 0; realm < 3; ++realm) {
+                                x->AddFailRealms()->SetState(info->GetFailRealmState(realm));
+                            }
+                        }
+                        ui32 orderNumber = 0;
                         for (TActorId actorId : info->GetDynamicInfo().ServiceIdForOrderNumber) {
                             const auto& [nodeId, pdiskId, vdiskSlotId] = DecomposeVDiskServiceId(actorId);
                             const TVSlotId vslotId(nodeId, pdiskId, vdiskSlotId);
                             vslotId.Serialize(x->AddVSlotId());
+                            if (x->FailRealmsSize()) {
+                                UpdateFailRealmDataCenter(x->MutableFailRealms(info->GetVDiskId(orderNumber).FailRealm),
+                                    nodeId, *HostRecords);
+                            }
+                            ++orderNumber;
                         }
                         const auto& status = group.GetStatus(finder, BridgeInfo.get());
                         x->SetOperatingStatus(status.OperatingStatus);
@@ -1136,119 +1285,166 @@ namespace NKikimr::NBsController {
 
     void TBlobStorageController::TConfigState::ExecuteStep(const NKikimrBlobStorage::TDefineDataCenterStates& cmd,
             TStatus& /*status*/) {
-        using TDataCenter = NKikimrBlobStorage::TDefineDataCenterStates::TDataCenter;
-        using TFailRealm = NKikimrBlobStorage::TGroupInfo::TFailRealm;
-        TDataCenterStates states;
-        THashSet<TString> names;
-        for (const auto& dc : cmd.GetDataCenter()) {
-            if (dc.GetName().empty() || !names.insert(dc.GetName()).second) {
-                throw TExError() << "empty or duplicate DataCenter# " << dc.GetName();
+        auto states = ParseDataCenterStates(cmd.GetDataCenter());
+        if (!states) {
+            throw TExError() << states.error();
+        }
+        if (Self.SelfManagementEnabled) {
+            if (!Self.StorageConfig || !Self.StorageConfig->HasDataCenterStates()) {
+                throw TExError() << "DC states must be defined in distconf";
             }
-            switch (dc.GetState()) {
-                case TDataCenter::INCLUDED:
-                    break;
-                case TDataCenter::EXCLUDED:
-                    states.emplace(dc.GetName(), TFailRealm::F);
-                    break;
-                case TDataCenter::RECOVERING:
-                    states.emplace(dc.GetName(), TFailRealm::R);
-                    break;
-                default:
-                    throw TExError() << "unknown state for DataCenter# " << dc.GetName();
+            std::expected<TDataCenterStates, TString> authoritative = ParseDataCenterStates(Self.StorageConfig->GetDataCenterStates());
+            if (!authoritative || *authoritative != *states) {
+                throw TExError() << "DC states differ from distconf";
+            }
+            if (Self.HasDataCenterPolicy && *states == DataCenterStates.Get()) {
+                return; // acknowledge an already applied snapshot without rescanning groups
             }
         }
-        if (states != DataCenterStates.Get()) {
-            DataCenterStates.Unshare() = std::move(states);
-        }
+        DataCenterStates.Unshare() = std::move(*states);
     }
 
-    void TBlobStorageController::TConfigState::ExecuteStep(const NKikimrBlobStorage::TTestResetDataCenterStates&,
+    void TBlobStorageController::TConfigState::ExecuteStep(const NKikimrBlobStorage::TDefineGroupState& cmd,
             TStatus& /*status*/) {
-        DataCenterStates.Unshare().clear();
-        Groups.ForEach([&](TGroupId groupId, const TGroupInfo& group) {
-            if (group.ErasureSpecies == TErasureType::ErasureMirror3dc) {
-                GroupContentChanged.insert(groupId);
+        using TDefinition = NKikimrBlobStorage::TDefineGroupState::TGroupDefinition;
+        THashSet<TGroupId> seen;
+        for (const TDefinition& definition : cmd.GetGroups()) {
+            const TGroupId groupId = TGroupId::FromValue(definition.GetGroupId());
+            if (!definition.HasGroupId() || !seen.insert(groupId).second) {
+                throw TExError() << "missing or duplicate GroupId# " << groupId;
             }
-        });
+            const TGroupInfo* group = Groups.Find(groupId);
+            if (!group) {
+                throw TExGroupNotFound(definition.GetGroupId());
+            }
+            if (group->ErasureSpecies != TErasureType::ErasureMirror3dc
+                    || StoragePools.Get().at(group->StoragePoolId).BridgeMode || group->VDisksInGroup.empty()
+                    || group->Topology->GetTotalFailRealmsNum() != 3) {
+                throw TExError() << "GroupId# " << groupId << " is not an ordinary mirror-3-dc group";
+            }
+            if (definition.HasExpectedGroupGeneration() && definition.GetExpectedGroupGeneration() != group->Generation) {
+                throw TExGroupGenerationMismatch(definition.GetGroupId(),
+                    definition.GetExpectedGroupGeneration(), group->Generation);
+            }
+            if (!definition.HasGroupState()) {
+                throw TExError() << "GroupId# " << groupId << " must define the group state";
+            }
+            if (definition.FailRealmStatesSize() != 3) {
+                throw TExError() << "GroupId# " << groupId << " must define exactly three fail realm states";
+            }
+            TMirror3dcFailRealmStates states;
+            for (ui32 realm = 0; realm < states.size(); ++realm) {
+                NKikimrBlobStorage::TDataCenterState::EState state = definition.GetFailRealmStates(realm);
+                if (!NKikimrBlobStorage::TDataCenterState::EState_IsValid(state)) {
+                    throw TExError() << "unknown state for GroupId# " << groupId << " realm# " << realm;
+                }
+                states[realm] = state;
+            }
+            EMirror3dcGroupState groupState = definition.GetGroupState();
+            if (!IsValidMirror3dcGroupConfiguration({groupState, states})) {
+                throw TExError() << "invalid mirror-3-dc group state or realm roles for GroupId# " << groupId;
+            }
+            TGroupInfo* updated = Groups.FindForUpdate(groupId);
+            updated->FailRealmStates = states;
+            updated->Mirror3dcState = groupState;
+            // Every requested transition, including an idempotent one, publishes a new generation.
+            GroupContentChanged.insert(groupId);
+        }
     }
 
-    std::optional<TString> TBlobStorageController::TConfigState::ApplyDataCenterStates() {
-        const auto& dcStates = DataCenterStates.Get();
-        if (dcStates.empty() && !DataCenterStates.Changed()) {
-            return std::nullopt;
-        }
+    std::expected<void, TString> TBlobStorageController::TConfigState::ValidateMirror3dcGroupStates(const TValidateConfigUpdatesParameters& parameters) {
+        using TFailRealm = NKikimrBlobStorage::TDataCenterState;
+        NGroupSyncer::TFailRealmStates normal{TFailRealm::INCLUDED, TFailRealm::INCLUDED, TFailRealm::INCLUDED};
         TVector<TGroupId> groups;
-        if (DataCenterStates.Changed()) {
-            Groups.ForEach([&](TGroupId groupId, const TGroupInfo&) { groups.push_back(groupId); });
-        } else {
-            // Apply the current states to newly allocated or relocated groups as well.
-            for (const auto& [base, overlay] : Groups.Diff()) {
-                if (overlay->second) {
-                    groups.push_back(overlay->first);
-                }
+        for (const auto& [base, overlay] : Groups.Diff()) {
+            if (overlay->second) {
+                groups.push_back(overlay->first);
             }
         }
-        using TFailRealm = NKikimrBlobStorage::TGroupInfo::TFailRealm;
-        for (const auto groupId : groups) {
-            const auto* group = Groups.Find(groupId);
-            if (group->ErasureSpecies != TErasureType::ErasureMirror3dc
-                    || StoragePools.Get().at(group->StoragePoolId).BridgeMode || group->VDisksInGroup.empty()) {
+        for (TGroupId groupId : groups) {
+            const TGroupInfo* group = Groups.Find(groupId);
+            bool isBridge = StoragePools.Get().at(group->StoragePoolId).BridgeMode;
+            bool isVirtualGroup = group->VDisksInGroup.empty();
+            if (group->ErasureSpecies != TErasureType::ErasureMirror3dc || isBridge || isVirtualGroup) {
                 continue;
             }
             if (group->Topology->GetTotalFailRealmsNum() != 3) {
-                return TStringBuilder() << "group# " << groupId << " must have three fail realms";
+                if (!group->FailRealmStates) {
+                    continue; // Preserve larger geometries when realm-state management is not in use.
+                }
+                return std::unexpected<TString>(TStringBuilder() << "group# " << groupId << " must have three fail realms");
             }
-            std::array<TFailRealm::EState, 3> states{TFailRealm::N0, TFailRealm::N0, TFailRealm::N0};
-            if (!dcStates.empty()) {
-                std::array<TString, 3> dataCenters;
-                for (const TVSlotInfo* slot : group->VDisksInGroup) {
-                    if (!HostRecords->GetHostId(slot->VSlotId.NodeId)) {
-                        return TStringBuilder() << "node# " << slot->VSlotId.NodeId << " has no known DataCenter";
-                    }
-                    NActorsInterconnect::TNodeLocation location;
-                    HostRecords->GetLocation(slot->VSlotId.NodeId).Serialize(&location, false);
-                    auto& dc = dataCenters.at(slot->RingIdx);
-                    if (!location.HasDataCenter() || location.GetDataCenter().empty()
-                            || (!dc.empty() && dc != location.GetDataCenter())) {
-                        return TStringBuilder() << "group# " << groupId << " realm# " << slot->RingIdx
-                            << " must belong to one physical DataCenter";
-                    }
-                    dc = location.GetDataCenter();
+            TGroups::iterator existing = Self.GroupMap.find(groupId);
+            bool isNew = existing == Self.GroupMap.end();
+            TMirror3dcGroupConfiguration previous = isNew
+                ? TMirror3dcGroupConfiguration{} : existing->second->GetMirror3dcConfiguration();
+            TMirror3dcGroupConfiguration current = group->GetMirror3dcConfiguration();
+            if (parameters.FromGroupStateActor && previous != current) {
+                TGroupPolicyStepResult step = Self.GetGroupPolicyStep(*group, previous);
+                if (!step) {
+                    return std::unexpected<TString>(step.error());
                 }
-                for (ui32 realm = 0; realm < 3; ++realm) {
-                    if (const auto it = dcStates.find(dataCenters[realm]); it != dcStates.end()) {
-                        states[realm] = it->second;
-                    }
+                std::optional<TMirror3dcGroupConfiguration> next = step.value();
+                if (!next) {
+                    next = RecoveringComplete(previous);
                 }
-                if (!GetMirror3dcGroupState(states[0], states[1], states[2])) {
-                    return TStringBuilder() << "unsupported mirror-3-dc state for group# " << groupId;
+                if (next != current) {
+                    return std::unexpected<TString>("Group state proposal no longer matches the controller target");
                 }
             }
-            const std::array<TFailRealm::EState, 3> normal{TFailRealm::N0, TFailRealm::N0, TFailRealm::N0};
-            const bool changed = group->FailRealmStates.value_or(normal) != states;
-            if (changed || (dcStates.empty() && group->FailRealmStates)) {
-                auto* updated = Groups.FindForUpdate(groupId);
-                if (dcStates.empty()) {
-                    updated->FailRealmStates.reset();
-                } else {
-                    updated->FailRealmStates = states;
+            if (previous.State != current.State) {
+                switch (current.State) {
+                    case NKikimrBlobStorage::TGroupState::DC_SOLO_INV1:
+                    case NKikimrBlobStorage::TGroupState::DC_SOLO_INV2:
+                    case NKikimrBlobStorage::TGroupState::DC_SOLO_INV2_PENDING: {
+                        bool wasSolo = std::count(previous.Realms.begin(), previous.Realms.end(), TFailRealm::INCLUDED) == 1;
+                        if (!wasSolo && !parameters.FromGroupStateActor && !parameters.SuppressDegradedGroupsChecking) {
+                            return std::unexpected<TString>(TStringBuilder() << "group# " << groupId
+                                << ": transition to a DC_SOLO state requires ignoring degraded group checks");
+                        }
+                        break;
+                    }
+                    default:
+                        break;
                 }
-                if (changed) {
+            }
+            if (!parameters.SuppressFailModelChecking) {
+                if (!IsValidMirror3dcGroupConfiguration(current)) {
+                    return std::unexpected<TString>(TStringBuilder() << "unsupported mirror-3-dc state for group# " << groupId);
+                }
+                if (!isNew && !parameters.FromGroupStateActor && RecoveringComplete(previous) == current) {
+                    return std::unexpected<TString>(TStringBuilder() << "group# " << groupId
+                        << ": group state transition requires recovery confirmation");
+                }
+                if (!isNew && !IsAllowedMirror3dcGroupTransition(previous, current)) {
+                    return std::unexpected<TString>(TStringBuilder() << "group# " << groupId
+                        << ": invalid mirror-3-dc group state transition");
+                }
+            }
+            if (group->FailRealmStates.value_or(normal) != current.Realms || group->Mirror3dcState != current.State) {
+                TGroupInfo* updated = Groups.FindForUpdate(groupId);
+                updated->FailRealmStates = current.Realms;
+                updated->Mirror3dcState = current.State;
+                if (previous != current) {
                     GroupContentChanged.insert(groupId);
                 }
             }
         }
-        return std::nullopt;
+        return {};
     }
 
     void TBlobStorageController::TConfigState::ExecuteStep(const NKikimrBlobStorage::TDeleteSpecificGroups& cmd, TStatus& /*status*/) {
-        for (ui32 groupId : cmd.GetGroupIds()) {
-            const TGroupInfo *groupInfo = Groups.Find(TGroupId::FromValue(groupId));
-            if (!groupInfo) {
-                throw TExGroupNotFound(groupId);
-            }
-            DeleteExistingGroupWithVSlots(*groupInfo);
+        // a bridge proxy group goes along with its parts (Hive and Console know proxy groups only)
+        std::vector<TGroupId> groups;
+        for (const ui32 groupId : cmd.GetGroupIds()) {
+            groups.push_back(TGroupId::FromValue(groupId));
         }
+        DeleteGroupsWithBridgeParts(groups, [](TGroupId groupId) {
+            throw TExGroupNotFound(groupId.GetRawId());
+        }, [](TGroupId groupId, TGroupId proxyId) {
+            throw TExError() << "GroupId# " << groupId << " is a part of bridged GroupId# " << proxyId
+                << ", delete the bridged group instead";
+        });
     }
 
 } // NKikimr::NBsController

@@ -292,12 +292,14 @@ public:
         , Ev(std::move(ev)) {
     }
 
-    bool Execute(TTransactionContext&, const TActorContext& ctx) {
+    bool IsKeyedOperation() const override { return false; }
+
+    bool Execute(TTransactionContext&, const TActorContext& ctx) override {
         Self->HandleSafe(Ev, ctx);
         return true;
     }
 
-    void Complete(const TActorContext&) {
+    void Complete(const TActorContext&) override {
         // nothing
     }
 
@@ -355,7 +357,7 @@ void TDataShard::HandleSafe(TEvDataShard::TEvSampleKRequest::TPtr& ev, const TAc
         if (request.GetTabletId() != TabletID()) {
             badRequest(TStringBuilder() << "Wrong shard " << request.GetTabletId() << " this is " << TabletID());
         }
-        if (!IsStateActive()) {
+        if (!IsStateActive() || IsUserTableWriteBlocked()) {
             badRequest(TStringBuilder() << "Shard " << TabletID() << " is " << State << " and not ready for requests");
         }
         const auto pathId = TPathId::FromProto(request.GetPathId());
@@ -433,4 +435,3 @@ void TDataShard::HandleSafe(TEvDataShard::TEvSampleKRequest::TPtr& ev, const TAc
 
 
 #undef YDB_LOG_THIS_FILE_COMPONENT
-

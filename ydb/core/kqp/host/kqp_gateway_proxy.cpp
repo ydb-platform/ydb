@@ -1,7 +1,7 @@
 #include "kqp_host_impl.h"
 
 #include <ydb/core/formats/arrow/accessor/common/const.h>
-#include <ydb/core/tablet_flat/bloom_filter_defaults.h>
+#include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
 #include <ydb/core/formats/arrow/serializer/parsing.h>
 #include <ydb/core/formats/arrow/serializer/utils.h>
 #include <ydb/core/grpc_services/table_settings.h>
@@ -12,6 +12,7 @@
 #include <ydb/core/kqp/query_data/kqp_query_data.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/local_indexes/bloom/const.h>
+#include <ydb/core/tx/columnshard/engines/scheme/defaults/common/scalar.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/helper/index_defaults.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/min_max/misc/misc.h>
 #include <ydb/core/ydb_convert/table_description.h>
@@ -373,6 +374,7 @@ bool FillCreateTableColumnDesc(NKikimrSchemeOp::TTableDescription& tableDesc, co
             auto& generated = *columnDesc.MutableDefaultFromExpression();
             generated.SetExprText(cMeta.DefaultExpression->ExprText);
             generated.SetStored(cMeta.DefaultExpression->Stored);
+            generated.SetWritable(cMeta.DefaultExpression->Writable);
             for (const auto& dependency : cMeta.DefaultExpression->Dependencies) {
                 generated.AddDependencyColumnNames(dependency);
             }
@@ -441,10 +443,6 @@ bool FillCreateTableDesc(NYql::TKikimrTableMetadataPtr metadata, NKikimrSchemeOp
         if (!families.ApplyFamilySettings(familySettings, &code, &error)) {
             return false;
         }
-    }
-
-    if (families.Modified && !families.ValidateColumnFamilies(&code, &error)) {
-        return false;
     }
 
     if (!NGRpcService::FillCreateTableSettingsDesc(tableDesc, createTableProto, profiles, code, error, warnings)) {
@@ -563,9 +561,9 @@ bool FillColumnTableSchema(NKikimrSchemeOp::TColumnTableSchema& schema, const T&
         auto columnIt = metadata.Columns.find(name);
         Y_ENSURE(columnIt != metadata.Columns.end());
 
-        if (columnIt->second.IsDefaultFromLiteral()) {
+        if (columnIt->second.IsDefaultFromLiteral() && !AppData()->FeatureFlags.GetEnableCsDefaultValues()) {
             code = Ydb::StatusIds::BAD_REQUEST;
-            error = TStringBuilder() << "Default values are not supported in column tables";
+            error = TStringBuilder() << "Default values for column tables are disabled";
             return false;
         }
 
@@ -577,7 +575,9 @@ bool FillColumnTableSchema(NKikimrSchemeOp::TColumnTableSchema& schema, const T&
 
         if (columnIt->second.IsDefaultFromExpression()) {
             code = Ydb::StatusIds::BAD_REQUEST;
-            error = TStringBuilder() << "Generated columns are not supported in column tables";
+            error = columnIt->second.DefaultExpression->IsGenerated()
+                ? "Generated columns are not supported in column tables"
+                : "DEFAULT expressions are not supported in column tables";
             return false;
         }
 
@@ -598,6 +598,16 @@ bool FillColumnTableSchema(NKikimrSchemeOp::TColumnTableSchema& schema, const T&
 
         if (!FillAccessor(columnIt->second.Encoding, name, columnDesc, error, code)) {
             return false;
+        }
+        if (columnIt->second.IsDefaultFromLiteral()) {
+            NOlap::TColumnDefaultScalarValue scalar;
+            auto conclusion = scalar.ParseFromTypedValue(columnIt->second.DefaultFromLiteral, columnIt->second.TypeInfo);
+            if (conclusion.IsFail()) {
+                code = Ydb::StatusIds::BAD_REQUEST;
+                error = conclusion.GetErrorMessage();
+                return false;
+            }
+            *columnDesc.MutableDefaultValue() = scalar.SerializeToProto();
         }
     }
 
@@ -1045,6 +1055,7 @@ public:
     }
 
     TFuture<TGenericResult> TruncateTable(const TString& cluster, const TTruncateTableSettings& settings) override {
+        Y_ABORT_UNLESS(!settings.Unsafe);
         CHECK_PREPARED_DDL(TruncateTable);
 
         try {
@@ -1204,6 +1215,9 @@ public:
                                 break;
                             case TIndexDescription::EType::GlobalSyncVectorKMeansTree:
                                 *indexDesc->MutableVectorIndexKmeansTreeDescription()->MutableSettings() = std::get<NKikimrKqp::TVectorIndexKmeansTreeDescription>(index.SpecializedIndexDescription).GetSettings();
+                                break;
+                            case TIndexDescription::EType::GlobalSyncHnsw:
+                                *indexDesc->MutableHnswIndexDescription()->MutableSettings() = std::get<NKikimrKqp::TVectorIndexKmeansTreeDescription>(index.SpecializedIndexDescription).GetSettings();
                                 break;
                             case TIndexDescription::EType::GlobalFulltextPlain:
                             case TIndexDescription::EType::GlobalFulltextRelevance:
@@ -1426,19 +1440,11 @@ public:
 
                 auto &phyQuery =
                     *sessionCtx->Query().PreparingQuery->MutablePhysicalQuery();
-                const bool hasPriorAlter = alterReq.has_table_metadata() && AnyOf(phyQuery.GetTransactions(), [&](const auto& prior) {
-                    const auto& operation = prior.GetSchemeOperation();
-                    if (operation.HasBuildOperation()) {
-                        return operation.GetBuildOperation().source_path() == alterReq.path();
-                    }
-                    if (operation.HasAlterTable()
-                        && operation.GetAlterTable().GetOperationType() == NKikimrSchemeOp::ESchemeOpAlterTable)
-                    {
-                        const auto& modify = operation.GetAlterTable();
-                        return JoinPath({modify.GetWorkingDir(), modify.GetAlterTable().GetName()}) == alterReq.path();
-                    }
-                    return false;
-                });
+                // Preceding schema transactions may advance the table version before this ALTER.
+                const bool hasPriorSchemeTx = alterReq.has_table_metadata()
+                    && AnyOf(phyQuery.GetTransactions(), [](const auto& prior) {
+                        return prior.GetType() == NKqpProto::TKqpPhyTx::TYPE_SCHEME;
+                    });
                 auto &phyTx = *phyQuery.AddTransactions();
                 phyTx.SetType(NKqpProto::TKqpPhyTx::TYPE_SCHEME);
 
@@ -1456,7 +1462,7 @@ public:
                     return;
                 }
 
-                if (alterReq.has_table_metadata() && alterReq.table_metadata().GetSchemaVersion() && !hasPriorAlter) {
+                if (alterReq.has_table_metadata() && alterReq.table_metadata().GetSchemaVersion() && !hasPriorSchemeTx) {
                     const auto& metadata = alterReq.table_metadata();
                     const TPathId pathId(metadata.GetPathId().GetOwnerId(), metadata.GetPathId().GetTableId());
                     pathId.ToProto(modifyScheme.MutableAlterTable()->MutablePathId());
@@ -1484,19 +1490,27 @@ public:
                         }
                         auto& copy = *expected.AddColumns();
                         copy.SetName(column.GetName());
+                        copy.SetId(column.GetId());
                         copy.SetTypeId(column.GetTypeId());
                         if (column.HasTypeInfo()) {
                             copy.MutableTypeInfo()->CopyFrom(column.GetTypeInfo());
                         }
                         copy.SetNotNull(column.GetNotNull());
-                        if (column.GetDefaultKind() == NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_EXPRESSION) {
-                            copy.MutableDefaultFromExpression();
-                        }
                     }
                     expected.MutableKeyColumnNames()->CopyFrom(metadata.GetKeyColunmNames());
                 }
 
                 if (buildSettings.has_column_build_operation()) {
+                    if (!NSchemeHelpers::ValidateColumnBuildAlter(modifyScheme,
+                        buildSettings.column_build_operation(), code, error))
+                    {
+                        IKqpGateway::TGenericResult errResult;
+                        const auto issueCode = NYql::YqlStatusFromYdbStatus(code);
+                        errResult.AddIssue(NYql::TIssue(error).SetCode(issueCode, NYql::TSeverityIds::S_ERROR));
+                        errResult.SetStatus(issueCode);
+                        tablePromise.SetValue(errResult);
+                        return;
+                    }
                     buildSettings.MutableAlterMainTablePayload()->PackFrom(modifyScheme);
                     phyTx.MutableSchemeOperation()->MutableBuildOperation()->CopyFrom(buildSettings);
                 } else {
@@ -3240,8 +3254,20 @@ public:
             if (const auto& consistency = settings.Settings.GlobalConsistency) {
                 consistency->Serialize(*config.MutableConsistencySettings()->MutableGlobal());
             }
+            if (const auto& bootstrap = settings.Settings.Bootstrap) {
+                if (*bootstrap == "scan") {
+                    config.SetBootstrap(NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_SCAN);
+                } else if (*bootstrap == "import") {
+                    config.SetBootstrap(NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_IMPORT);
+                } else {
+                    config.SetBootstrap(NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_SWITCHOVER);
+                }
+            }
             if (const auto& initialScan = settings.Settings.InitialScan) {
                 config.SetInitialScan(*initialScan);
+            }
+            if (const auto& availabilityPeriod = settings.Settings.AvailabilityPeriod) {
+                config.MutableAvailabilityPeriod()->CopyFrom(*availabilityPeriod);
             }
 
             if (params.GetDatabase().empty()) {
@@ -3392,6 +3418,8 @@ public:
 
             auto& op = *tx.MutableDrop();
             op.SetName(pathPair.second);
+
+            op.SetReplicationSourceCleanup(settings.SourceCleanup);
 
             if (IsPrepare()) {
                 auto& phyQuery = *SessionCtx->Query().PreparingQuery->MutablePhysicalQuery();

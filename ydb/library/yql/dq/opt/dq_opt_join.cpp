@@ -845,31 +845,43 @@ TExprBase DqRewriteLeftPureJoin(const TExprBase node, TExprContext& ctx, const T
 
 namespace {
 
-const TTypeAnnotationNode* SkipTagged(const TTypeAnnotationNode* type) {
-    while (type->GetKind() == ETypeAnnotationKind::Tagged) {
-        type = type->Cast<TTaggedExprType>()->GetBaseType();
-    }
-    return type;
-}
-
-// Tz types are packed as tuples, but their values are embedded scalars
-bool IsScalarConverterDataType(const TTypeAnnotationNode* type) {
-    return type->GetKind() == ETypeAnnotationKind::Data
-        && !(NUdf::GetDataTypeInfo(type->Cast<TDataExprType>()->GetSlot()).Features & NUdf::TzDateType);
-}
-
-// Only flat columns are safe in the scalar layout converter: it drops the null state
-// of optional tuples, misplaces fields after strings in tuples and loses nested optionals.
-// Pg on the nullable side becomes Optional<Pg>, which is a nested optional too
-bool IsSupportedByScalarConverter(const TTypeAnnotationNode* type, bool nullableSide) {
-    type = SkipTagged(type);
+bool IsScalarColumnType(const TTypeAnnotationNode* type) {
     switch (type->GetKind()) {
         case ETypeAnnotationKind::Data:
-            return IsScalarConverterDataType(type);
+        case ETypeAnnotationKind::Void:
+        case ETypeAnnotationKind::Null:
+        case ETypeAnnotationKind::EmptyList:
+        case ETypeAnnotationKind::EmptyDict:
+            return true;
         case ETypeAnnotationKind::Optional:
-            return IsScalarConverterDataType(SkipTagged(type->Cast<TOptionalExprType>()->GetItemType()));
+            return IsScalarColumnType(type->Cast<TOptionalExprType>()->GetItemType());
+        case ETypeAnnotationKind::Tagged:
+            return IsScalarColumnType(type->Cast<TTaggedExprType>()->GetBaseType());
+        case ETypeAnnotationKind::List:
+            return IsScalarColumnType(type->Cast<TListExprType>()->GetItemType());
+        case ETypeAnnotationKind::Dict: {
+            const auto* dict = type->Cast<TDictExprType>();
+            return IsScalarColumnType(dict->GetKeyType()) && IsScalarColumnType(dict->GetPayloadType());
+        }
+        case ETypeAnnotationKind::Tuple:
+            for (const auto* item : type->Cast<TTupleExprType>()->GetItems()) {
+                if (!IsScalarColumnType(item)) {
+                    return false;
+                }
+            }
+            return true;
+        case ETypeAnnotationKind::Struct:
+            for (const auto* item : type->Cast<TStructExprType>()->GetItems()) {
+                if (!IsScalarColumnType(item->GetItemType())) {
+                    return false;
+                }
+            }
+            return true;
+        case ETypeAnnotationKind::Variant:
+            return IsScalarColumnType(type->Cast<TVariantExprType>()->GetUnderlyingType());
         case ETypeAnnotationKind::Pg:
-            return !nullableSide;
+            // The scalar hash join runtime rejects Pg. Keep MapJoinCore for these joins.
+            return false;
         default:
             return false;
     }
@@ -898,13 +910,12 @@ bool DqCanUseScalarHashJoin(const TDqJoin& join, TExprContext& ctx) {
     const auto* rightStructType = rightItemType->Cast<TStructExprType>();
 
     for (const auto* item : leftStructType->GetItems()) {
-        if (!IsSupportedByScalarConverter(item->GetItemType(), false)) {
+        if (!IsScalarColumnType(item->GetItemType())) {
             return false;
         }
     }
-    const bool rightNullable = joinType == "Left"sv;
     for (const auto* item : rightStructType->GetItems()) {
-        if (!IsSupportedByScalarConverter(item->GetItemType(), rightNullable)) {
+        if (!IsScalarColumnType(item->GetItemType())) {
             return false;
         }
     }
@@ -914,6 +925,9 @@ bool DqCanUseScalarHashJoin(const TDqJoin& join, TExprContext& ctx) {
         const auto* leftKeyType = leftStructType->FindItemType(leftJoinKeys[i].Value());
         const auto* rightKeyType = rightStructType->FindItemType(rightJoinKeys[i].Value());
         if (!leftKeyType || !rightKeyType) {
+            return false;
+        }
+        if (!IsScalarColumnType(leftKeyType) || !IsScalarColumnType(rightKeyType)) {
             return false;
         }
         bool hasOptional = false;

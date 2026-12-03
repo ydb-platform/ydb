@@ -45,6 +45,12 @@ namespace NKikimr {
             STR << "Put lsn# " << *lsn << "\n";
         }
 
+        void WriteDoNotKeep(TSyncLogKeeperState* state, ui64 lsn, const TLogoBlobID& id) {
+            const TBlobStorageGroupType groupType(TBlobStorageGroupType::Erasure4Plus2Block);
+            const ui32 size = TSerializeRoutines::SetGC(groupType, Buf, lsn, TDeque<TLogoBlobID>{id});
+            state->PutMany(Buf, size);
+        }
+
     private:
         const ui64 TabletId = 1;
         ui64 Gen = 1;
@@ -56,23 +62,37 @@ namespace NKikimr {
     ////////////////////////////////////////////////////////////////////////////
     class TSyncLogKeeperTest {
     public:
-        void CreateState(TEntryPointPair ep);
+        void CreateState(TEntryPointPair ep, ui64 recoveredLsn = 0, ui32 chunkSize = 512u << 10u);
         void Run();
 
         void PrintStatus(const TString &str = {}) {
             ::NKikimr::PrintStatus(State.get(), str);
         }
-        void RunDisposeTest();
+        void RunDisposeTest(bool trimDuringWrite);
+        void RunRecoveryBaseTest();
+        void RunPeerReadRangeTest(ui64 snapshotLast);
+        void RunUnseenPeerAfterRestartTest();
+        void RunFullSyncReservationTest(bool previousCursorStillUsable);
+        void RunRecoveredFullSyncCursorTest();
+        void RunDoNotKeepSpillTest();
+        void RunEvictedDoNotKeepTest();
 
     private:
         std::unique_ptr<TSyncLogKeeperState> State;
         TPayloadWriter PayloadWriter;
 
+        void WriteThrough(ui64& lsn, ui64 end) {
+            while (lsn < end) {
+                PayloadWriter.WriteToLog(State.get(), &lsn);
+            }
+        }
+
         bool Trim(ui64 lsn);
         bool CutLog(ui64 lsn);
+        TEntryPointPair SpillThrough(ui64 lsn);
     };
 
-    void TSyncLogKeeperTest::CreateState(TEntryPointPair ep) {
+    void TSyncLogKeeperTest::CreateState(TEntryPointPair ep, ui64 recoveredLsn, ui32 chunkSize) {
         TBlobStorageGroupInfo groupInfo(TBlobStorageGroupType::Erasure4Plus2Block, 2, 4);
         TIntrusivePtr<TVDiskContext> vctx = new TVDiskContext(
                 TActorId(),
@@ -83,7 +103,6 @@ namespace NKikimr {
                 NPDisk::DEVICE_TYPE_UNKNOWN);
 
         const ui64 pdiskGuid = 19283489374;
-        const ui32 chunkSize = 512u << 10u;
         const ui32 appendBlockSize = 4064;
         const ui32 syncLogAdvisedIndexedBlockSize = ui32(1) << ui32(20);
         const ui64 syncLogMaxEntryPointSize = ui64(128) << ui64(10);
@@ -109,7 +128,7 @@ namespace NKikimr {
 
         auto slCtx = MakeIntrusive<NSyncLog::TSyncLogCtx>(
             vctx,
-            nullptr,
+            MakeIntrusive<TLsnMngr>(Max(recoveredLsn, ep.EntryPointLsn), lastLsnOfIndexRecord, false),
             nullptr,
             TActorId{},
             TActorId{},
@@ -207,7 +226,7 @@ namespace NKikimr {
             return CommitData->ChunksToDelete;
         }
 
-        void Finish(TSyncLogKeeperState *state, ui64 commitLsn, ui32 firstChunkIdx, TVector<ui32> *writtenChunks) {
+        TEntryPointPair Finish(TSyncLogKeeperState *state, ui64 commitLsn, ui32 firstChunkIdx, TVector<ui32> *writtenChunks) {
             auto snap = CommitData->SyncLogSnap;
             const ui32 indexBulk = snap->DiskSnapPtr->IndexBulk;
             const ui32 pagesInChunk = snap->DiskSnapPtr->PagesInChunk;
@@ -240,17 +259,26 @@ namespace NKikimr {
                 std::move(delta), std::move(CommitData->ChunksToDelete));
             state->ApplyCommitResult(&commitDone);
             STR << "Swap commit finished lsn# " << commitLsn << "\n";
+            return {entryPointSerializer.GetSerializedData(), commitLsn};
         }
 
     private:
         std::unique_ptr<TSyncLogKeeperCommitData> CommitData;
     };
 
+    TEntryPointPair TSyncLogKeeperTest::SpillThrough(ui64 lsn) {
+        UNIT_ASSERT(CutLog(lsn + 1));
+        TCommitWithSwap commit;
+        commit.Start(State.get(), lsn);
+        UNIT_ASSERT(commit.HasSwap());
+        return commit.Finish(State.get(), lsn + 1, 1000, nullptr);
+    }
+
     static bool Contains(const TVector<ui32> &v, ui32 x) {
         return std::find(v.begin(), v.end(), x) != v.end();
     }
 
-    void TSyncLogKeeperTest::RunDisposeTest() {
+    void TSyncLogKeeperTest::RunDisposeTest(bool trimDuringWrite) {
         CreateState(TEntryPointPair{TString(), 0});
 
         // write sample payload
@@ -273,10 +301,14 @@ namespace NKikimr {
         // disk sync log must be non-empty now
         UNIT_ASSERT(!State->GetSyncLogSnapshot()->DiskSnapPtr->Empty());
 
-        // Simulate OUT_OF_SPACE disposal. Report one orphan chunk (allocated during
-        // the aborted commit but not part of the disk log).
+        // The committer appended to the last disk chunk and allocated one new chunk
+        // before the next allocation failed.
+        const ui32 appendedChunk = writtenChunks.back();
         const ui32 orphanChunk = 2000;
-        State->DisposeDiskSyncLog({orphanChunk});
+        if (trimDuringWrite) {
+            State->BaldLogEvent(true);
+        }
+        State->DisposeDiskSyncLog({{appendedChunk, orphanChunk}, {}});
 
         // disk log must be dropped immediately
         UNIT_ASSERT(State->GetSyncLogSnapshot()->DiskSnapPtr->Empty());
@@ -288,6 +320,7 @@ namespace NKikimr {
         UNIT_ASSERT(!disposalCommit.HasSwap());
 
         TVector<ui32> chunksToDelete = disposalCommit.GetChunksToDelete();
+        UNIT_ASSERT_VALUES_EQUAL(chunksToDelete.size(), writtenChunks.size() + 1);
         for (ui32 c : writtenChunks) {
             UNIT_ASSERT_C(Contains(chunksToDelete, c), "disk chunk# " << c << " not scheduled for deletion");
         }
@@ -300,9 +333,9 @@ namespace NKikimr {
         // disk log stays empty after the disposal commit
         UNIT_ASSERT(State->GetSyncLogSnapshot()->DiskSnapPtr->Empty());
 
-        // the orphan chunk must be ready to be forgotten
-        TVector<ui32> toForget = State->GetChunksToForget();
-        UNIT_ASSERT_C(Contains(toForget, orphanChunk), "orphan chunk not ready to forget");
+        UNIT_ASSERT_VALUES_EQUAL(State->GetChunksToForget(), TVector<ui32>{orphanChunk});
+        State->FreeChunkEvent(appendedChunk);
+        UNIT_ASSERT_VALUES_EQUAL(State->GetChunksToForget(), TVector<ui32>{appendedChunk});
     }
 
     void TSyncLogKeeperTest::Run() {
@@ -376,7 +409,198 @@ namespace NKikimr {
     ////////////////////////////////////////////////////////////////////////////
     // Unit tests
     ////////////////////////////////////////////////////////////////////////////
+    void TSyncLogKeeperTest::RunRecoveryBaseTest() {
+        CreateState({});
+        State->PerformInitialCommit();
+        State->AdvanceRecoveryBase(9);
+        Trim(3);
+        UNIT_ASSERT_VALUES_EQUAL(State->GetSyncLogSnapshot()->LogStartLsn, 10);
+        UNIT_ASSERT(State->PerformInitialCommit());
+        TCommitWithNoSwapAndDelChunks commit;
+        commit.Start(State.get(), 9);
+        const TEntryPointPair entryPoint = commit.Finish(State.get(), 10);
+        CreateState(entryPoint);
+        UNIT_ASSERT_VALUES_EQUAL(State->GetSyncLogSnapshot()->LogStartLsn, 10);
+        State->AdvanceRecoveryBase(9);
+        UNIT_ASSERT(!State->PerformInitialCommit());
+    }
+
+    void TSyncLogKeeperTest::RunPeerReadRangeTest(ui64 snapshotLast) {
+        CreateState({});
+        ui64 lsn = 0;
+        WriteThrough(lsn, Min<ui64>(10, snapshotLast));
+        if (snapshotLast <= 10) {
+            State->NotePeerReadSnapshot(1, 1);
+        }
+        WriteThrough(lsn, 10);
+        SpillThrough(10);
+        lsn = 11;
+        if (snapshotLast > 10) {
+            WriteThrough(lsn, snapshotLast);
+            State->NotePeerReadSnapshot(1, 1);
+        }
+
+        State->BaldLogEvent(true); // Drop the chunk ending at 10.
+        UNIT_ASSERT_VALUES_EQUAL(State->GetSyncLogSnapshot()->LogStartLsn, 11);
+        WriteThrough(lsn, 20);
+        State->NotePeerReadSnapshot(2, 20);
+        UNIT_ASSERT(CutLog(21));
+        const auto data = State->PrepareCommitData(20);
+        // A reply ending exactly at 10 can resume. So can a partial reply from a
+        // snapshot that extends beyond the cut, even though its request started at 1.
+        UNIT_ASSERT_VALUES_EQUAL_C(data.SyncLogSnap->LogStartLsn, snapshotLast < 10 ? 21u : 11u,
+            "snapshotLast# " << snapshotLast);
+    }
+
+    void TSyncLogKeeperTest::RunUnseenPeerAfterRestartTest() {
+        CreateState({});
+        ui64 lsn = 0;
+        WriteThrough(lsn, 10);
+        Trim(5);
+        CreateState(SpillThrough(10));
+
+        lsn = 11;
+        WriteThrough(lsn, 20);
+        State->NotePeerReadSnapshot(1, 20);
+        UNIT_ASSERT(CutLog(21));
+        const auto data = State->PrepareCommitData(20);
+        // An unseen neighbor could have received a cursor through 10 before restart.
+        UNIT_ASSERT_VALUES_EQUAL(data.SyncLogSnap->LogStartLsn, 6u);
+    }
+
+    void TSyncLogKeeperTest::RunRecoveredFullSyncCursorTest() {
+        // The birth LSN can be durable before its SyncLog entry point is written.
+        CreateState({}, 10);
+        State->AdvanceRecoveryBase(10);
+        State->PerformTrimTailAction();
+        ui64 lsn = 10;
+        WriteThrough(lsn, 20);
+        State->NotePeerReadSnapshot(1, 20);
+        UNIT_ASSERT(CutLog(21));
+        UNIT_ASSERT_VALUES_EQUAL(State->PrepareCommitData(20).SyncLogSnap->LogStartLsn, 11u);
+    }
+
+    void TSyncLogKeeperTest::RunFullSyncReservationTest(bool previousCursorStillUsable) {
+        CreateState({});
+        State->AdvanceRecoveryBase(10);
+        State->PerformTrimTailAction();
+        ui64 lsn = 10;
+        WriteThrough(lsn, 30);
+        if (previousCursorStillUsable) {
+            State->NotePeerReadSnapshot(1, 15);
+        }
+        UNIT_ASSERT(!State->ReserveFullSync(1, 9));
+        UNIT_ASSERT(State->ReserveFullSync(1, 20));
+        UNIT_ASSERT(State->ReserveFullSync(1, 25));
+        State->NotePeerReadSnapshot(2, 30);
+        UNIT_ASSERT(CutLog(31));
+        const auto data = State->PrepareCommitData(30);
+        // Neither the first scan nor its retry acknowledges completion.
+        UNIT_ASSERT_VALUES_EQUAL(data.SyncLogSnap->LogStartLsn, previousCursorStillUsable ? 16u : 21u);
+    }
+
+    void TSyncLogKeeperTest::RunDoNotKeepSpillTest() {
+        CreateState({});
+        ui64 lsn = 0;
+        WriteThrough(lsn, 10);
+        SpillThrough(10);
+        State->BaldLogEvent(true);
+        UNIT_ASSERT_VALUES_EQUAL(State->GetSyncLogSnapshot()->LogStartLsn, 11u);
+
+        const TBlobStorageGroupType groupType(TBlobStorageGroupType::Erasure4Plus2Block);
+        const TLogoBlobID id(42, 1, 1, 0, 1, 0);
+        const ui64 flagLsn = 12;
+        lsn = flagLsn;
+        PayloadWriter.WriteDoNotKeep(State.get(), flagLsn, id);
+        WriteThrough(lsn, 20);
+        State->NotePeerReadSnapshot(2, 20);
+        UNIT_ASSERT(CutLog(21));
+        const auto data = State->PrepareCommitData(20);
+        UNIT_ASSERT(data.SyncLogSnap->LogStartLsn < flagLsn);
+        UNIT_ASSERT(data.SwapSnap);
+        TMemRecLogSnapshot::TIterator it(data.SwapSnap.Get());
+        it.Seek(flagLsn);
+        UNIT_ASSERT(it.Valid());
+        UNIT_ASSERT(it.Get()->Lsn == flagLsn && it.Get()->RecType == TRecordHdr::RecLogoBlob);
+        UNIT_ASSERT_VALUES_EQUAL(it.Get()->GetLogoBlob()->LogoBlobID(), id);
+        UNIT_ASSERT(it.Get()->GetLogoBlob()->Ingress.IsDoNotKeep(groupType));
+    }
+
+    void TSyncLogKeeperTest::RunEvictedDoNotKeepTest() {
+        CreateState({}, 0, 4096); // One page per chunk, two chunks allowed.
+        ui64 lsn = 1;
+        PayloadWriter.WriteDoNotKeep(State.get(), lsn, TLogoBlobID(42, 1, 1, 0, 1, 0));
+        SpillThrough(lsn);
+        ++lsn; // Entry point.
+        WriteThrough(lsn, 999);
+        const ui64 secondFlagLsn = ++lsn;
+        const TLogoBlobID secondId(42, 1, 2, 0, 1, 0);
+        PayloadWriter.WriteDoNotKeep(State.get(), secondFlagLsn, secondId);
+        WriteThrough(lsn, 1020);
+
+        // Spilling two pages evicts the chunk with the first flag.
+        constexpr ui64 firstCut = 350;
+        UNIT_ASSERT(CutLog(firstCut));
+        TCommitWithSwap eviction;
+        eviction.Start(State.get(), lsn);
+        UNIT_ASSERT_VALUES_EQUAL(eviction.GetChunksToDelete().size(), 1u);
+        eviction.Finish(State.get(), lsn + 1, 2000, nullptr);
+        UNIT_ASSERT_VALUES_EQUAL(State->GetSyncLogSnapshot()->LogStartLsn, 2u);
+
+        State->NotePeerReadSnapshot(2, lsn);
+        UNIT_ASSERT(CutLog(lsn + 1));
+        const auto data = State->PrepareCommitData(lsn);
+        UNIT_ASSERT_GT(data.SyncLogSnap->LogStartLsn, firstCut);
+        UNIT_ASSERT(data.SyncLogSnap->LogStartLsn < secondFlagLsn);
+        UNIT_ASSERT(data.SwapSnap && !data.SwapSnap->Empty());
+        // Drop all complete pages before the cursor from which the builder can read the flag.
+        UNIT_ASSERT((*data.SwapSnap)[0].GetLastLsn() >= secondFlagLsn - 1);
+        TMemRecLogSnapshot::TIterator it(data.SwapSnap.Get());
+        it.Seek(secondFlagLsn);
+        UNIT_ASSERT(it.Valid() && it.Get()->Lsn == secondFlagLsn && it.Get()->RecType == TRecordHdr::RecLogoBlob);
+        UNIT_ASSERT_VALUES_EQUAL(it.Get()->GetLogoBlob()->LogoBlobID(), secondId);
+        UNIT_ASSERT(it.Get()->GetLogoBlob()->Ingress.IsDoNotKeep(TBlobStorageGroupType::Erasure4Plus2Block));
+    }
+
     Y_UNIT_TEST_SUITE(TBlobStorageSyncLogKeeper) {
+        Y_UNIT_TEST(SpillSkipsFlagFreePagesAfterDoNotKeepChunkEviction) {
+            TSyncLogKeeperTest test;
+            test.RunEvictedDoNotKeepTest();
+        }
+
+        Y_UNIT_TEST(SpillRetainsMemoryOnlyDoNotKeepForStalePeer) {
+            TSyncLogKeeperTest test;
+            test.RunDoNotKeepSpillTest();
+        }
+
+        Y_UNIT_TEST(SpillPreservesPossiblePeerReadCursors) {
+            TSyncLogKeeperTest test;
+            for (ui64 snapshotLast : {9u, 10u, 12u}) {
+                test.RunPeerReadRangeTest(snapshotLast);
+            }
+        }
+
+        Y_UNIT_TEST(SpillPreservesUnseenPeerAfterRestart) {
+            TSyncLogKeeperTest test;
+            test.RunUnseenPeerAfterRestartTest();
+        }
+
+        Y_UNIT_TEST(SpillPreservesBirthLsnOfferedBeforeRestart) {
+            TSyncLogKeeperTest test;
+            test.RunRecoveredFullSyncCursorTest();
+        }
+
+        Y_UNIT_TEST(FullSyncRetryPreservesResumeCursors) {
+            TSyncLogKeeperTest test;
+            test.RunFullSyncReservationTest(false);
+            test.RunFullSyncReservationTest(true);
+        }
+
+        Y_UNIT_TEST(RecoveryBaseSurvivesEntryPointReload) {
+            TSyncLogKeeperTest test;
+            test.RunRecoveryBaseTest();
+        }
+
 
         Y_UNIT_TEST(CutLog_EntryPointNewFormat) {
             TSyncLogKeeperTest test;
@@ -385,7 +609,12 @@ namespace NKikimr {
 
         Y_UNIT_TEST(DisposeDiskSyncLogOnOutOfSpace) {
             TSyncLogKeeperTest test;
-            test.RunDisposeTest();
+            test.RunDisposeTest(false);
+        }
+
+        Y_UNIT_TEST(DisposeWaitsForReadersOfConcurrentlyTrimmedChunk) {
+            TSyncLogKeeperTest test;
+            test.RunDisposeTest(true);
         }
 
         Y_UNIT_TEST(WhatsNextReadsMemoryWhenCacheStartsBeforeDisk) {

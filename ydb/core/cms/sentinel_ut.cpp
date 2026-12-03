@@ -566,6 +566,83 @@ Y_UNIT_TEST_SUITE(TSentinelTests) {
         CheckSelfHealStatePull(false);
     }
 
+    Y_UNIT_TEST(SelfHealStatePullPreservesPendingPush) {
+        const auto relaxTime = TDuration::Seconds(30);
+        NKikimrCms::TCmsConfig config;
+        auto* selfheal = config.MutableSentinelConfig()->MutableStateStorageSelfHealConfig();
+        selfheal->SetEnable(true);
+        selfheal->SetNodeGoodStateLimit(3);
+        selfheal->SetNodePrettyGoodStateLimit(2);
+        selfheal->SetNodeBadStateLimit(3);
+        selfheal->SetRelaxTime(relaxTime.GetValue());
+        TTestEnv env(8, 4, config);
+        const auto edge = env.AllocateEdgeActor();
+        const auto nodeId = env.GetFirstNodeId();
+        TVector<NKikimrBlobStorage::TEvNodeConfigInvokeOnRoot> pushes;
+        auto prevObserver = env.SetObserverFunc(&TTestActorRuntimeBase::DefaultObserverFunc);
+        env.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == NStorage::TEvNodeConfigInvokeOnRoot::EventType
+                    && ev->Sender == env.GetSentinelActor()
+                    && ev->Recipient == MakeBlobStorageNodeWardenID(nodeId)) {
+                pushes.push_back(ev->Get<NStorage::TEvNodeConfigInvokeOnRoot>()->Record);
+                return TTestActorRuntime::EEventAction::DROP;
+            }
+            return prevObserver(ev);
+        });
+        auto checkNodeState = [&](ui32 expected) {
+            env.Send(new IEventHandle(env.GetSentinelActor(), edge, new TEvCms::TEvGetSentinelStateRequest));
+            auto response = env.GrabEdgeEventRethrow<TEvCms::TEvGetSentinelStateResponse>(edge);
+            const auto& states = response->Get()->Record.GetNodesState();
+            UNIT_ASSERT_VALUES_EQUAL(states.size(), 8);
+            for (const auto& node : states) {
+                UNIT_ASSERT_VALUES_EQUAL(node.GetState(), node.GetNodeId() == nodeId ? expected : ui32(ENodeState::GOOD));
+            }
+        };
+        auto sample = [&] {
+            env.SetPDiskState({}, NKikimrBlobStorage::TPDiskState::Normal);
+        };
+
+        for (ui32 i = 0; i < 3; ++i) {
+            sample();
+        }
+        checkNodeState(ENodeState::GOOD);
+        env.AdvanceCurrentTime(relaxTime + TDuration::Seconds(1));
+        sample();
+        checkNodeState(ENodeState::GOOD);
+        UNIT_ASSERT_VALUES_EQUAL(pushes.size(), 1);
+        pushes.clear();
+
+        {
+            TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+            MockNodes.at(nodeId).Connected = false;
+        }
+        for (ui32 i : xrange(3)) {
+            sample();
+            checkNodeState(i == 2 ? ENodeState::BAD : ENodeState::MAY_BE_BAD);
+        }
+        UNIT_ASSERT(pushes.empty());
+
+        env.Send(new IEventHandle(env.GetSentinelActor(), edge, new NStorage::TEvNodeConfigGetSelfHealState));
+        checkNodeState(ENodeState::BAD);
+        auto response = env.GrabEdgeEventRethrow<NStorage::TEvNodeConfigInvokeOnRoot>(edge);
+        const auto pulled = response->Get()->Record.SerializeAsString();
+        response.Reset();
+        env.AdvanceCurrentTime(relaxTime - TDuration::Seconds(1));
+        sample();
+        checkNodeState(ENodeState::BAD);
+        UNIT_ASSERT(pushes.empty());
+        env.AdvanceCurrentTime(TDuration::Seconds(2));
+        sample();
+        checkNodeState(ENodeState::BAD);
+        UNIT_ASSERT_VALUES_EQUAL(pushes.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(pushes.front().SerializeAsString(), pulled);
+        env.AdvanceCurrentTime(relaxTime + TDuration::Seconds(1));
+        sample();
+        checkNodeState(ENodeState::BAD);
+        UNIT_ASSERT_VALUES_EQUAL(pushes.size(), 1);
+        env.SetObserverFunc(prevObserver);
+    }
+
     Y_UNIT_TEST(Smoke) {
         TTestEnv env(8, 4);
     }
@@ -1252,6 +1329,121 @@ Y_UNIT_TEST_SUITE(TSentinelTests) {
         UNIT_ASSERT_C(maintenanceStatusSeen, "Maintenance status NO_REQUEST should have been sent after removing faulty marker");
         logObserverHolder.Remove();
         UNIT_ASSERT_C(maintenanceOnlyReasonSeen, "Maintenance-only status changes must have a meaningful reason");
+    }
+
+    // CMS does not manage the maintenance status unless that is what VDisks are evicted with
+    void CheckMaintenanceStatusIsNotManaged(NKikimrCms::TCmsConfig::TSentinelConfig::EEvictVDisksStatus evictVDisksStatus) {
+        NKikimrCms::TCmsConfig cmsConfig;
+        cmsConfig.MutableSentinelConfig()->SetEvictVDisksStatus(evictVDisksStatus);
+        TTestEnv env(8, 4, cmsConfig);
+
+        // maintenance is requested directly in BSC
+        const TPDiskID id1 = env.PDiskId(0, 0);
+        const TPDiskID id2 = env.PDiskId(1, 0);
+        env.SetBscMaintenanceStatus(id1, EMaintenanceStatus::LONG_TERM_MAINTENANCE_PLANNED);
+        env.SetBscMaintenanceStatus(id2, EMaintenanceStatus::NO_NEW_VDISKS);
+
+        ui32 driveStatusUpdates = 0;
+        auto observerHolder = env.AddObserver<TEvBlobStorage::TEvControllerConfigRequest>([&](TEvBlobStorage::TEvControllerConfigRequest::TPtr& event) {
+            if (event->Sender != env.GetSentinelActor()) {
+                return;
+            }
+            for (const auto& command : event->Get()->Record.GetRequest().GetCommand()) {
+                if (!command.HasUpdateDriveStatus()) {
+                    continue;
+                }
+                ++driveStatusUpdates;
+                UNIT_ASSERT_VALUES_EQUAL_C(command.GetUpdateDriveStatus().GetMaintenanceStatus(), EMaintenanceStatus::NOT_SET,
+                    "Sentinel must not touch the maintenance status it does not manage");
+            }
+        });
+
+        // Sentinel learns the maintenance status of a PDisk upon discovering the PDisk; that was when it used to
+        // reset the status
+        env.RestartSentinel();
+        env.SetPDiskState({id1}, NKikimrBlobStorage::TPDiskState::Normal);
+        env.SimulateSleep(TDuration::Seconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(driveStatusUpdates, 0);
+
+        // drive status is changed without touching the maintenance status
+        env.SetPDiskState({id1}, ErrorStates[0], EPDiskStatus::INACTIVE);
+        env.SetPDiskState({id2}, ErrorStates[0], EPDiskStatus::INACTIVE);
+        UNIT_ASSERT(driveStatusUpdates > 0);
+
+        // and so it is with the faulty marker
+        env.SetNodeFaulty(id1.NodeId, true);
+        env.SetNodeFaulty(id2.NodeId, true);
+        env.SetPDiskState({id1}, ErrorStates[0]);
+        env.SimulateSleep(TDuration::Seconds(1));
+
+        observerHolder.Remove();
+    }
+
+    Y_UNIT_TEST(MaintenanceStatusNotManaged) {
+        CheckMaintenanceStatusIsNotManaged(NKikimrCms::TCmsConfig::TSentinelConfig::FAULTY);
+        CheckMaintenanceStatusIsNotManaged(NKikimrCms::TCmsConfig::TSentinelConfig::DISABLED);
+    }
+
+    // at least one request has been made, and all of them are for the status expected
+    void CheckMaintenanceRequested(const TVector<EMaintenanceStatus::E>& requested, EMaintenanceStatus::E expected) {
+        UNIT_ASSERT_C(!requested.empty(), "Maintenance status " << expected << " has not been requested");
+        for (const auto status : requested) {
+            UNIT_ASSERT_VALUES_EQUAL(status, expected);
+        }
+    }
+
+    Y_UNIT_TEST(MaintenanceStatusResetAfterRestart) {
+        NKikimrCms::TCmsConfig cmsConfig;
+        cmsConfig.MutableSentinelConfig()->SetEvictVDisksStatus(NKikimrCms::TCmsConfig::TSentinelConfig::MAINTENANCE);
+        TTestEnv env(8, 4, cmsConfig);
+
+        const TPDiskID id = env.PDiskId(0, 0);
+
+        TVector<EMaintenanceStatus::E> requested;
+        auto observerHolder = env.ObserveMaintenanceRequests(id, requested);
+
+        // BSC has the status while the node has no marker: either someone else has set it, or CMS was restarted before
+        // it withdrew its own request. CMS manages the status when VDisks are evicted with it, so the status is reset
+        // in both cases.
+        env.SetBscMaintenanceStatus(id, EMaintenanceStatus::LONG_TERM_MAINTENANCE_PLANNED);
+        env.RestartSentinel();
+        env.SetPDiskState({id}, NKikimrBlobStorage::TPDiskState::Normal);
+        env.SimulateSleep(TDuration::Seconds(1));
+        CheckMaintenanceRequested(requested, EMaintenanceStatus::NO_REQUEST);
+
+        observerHolder.Remove();
+    }
+
+    Y_UNIT_TEST(MaintenanceStatusWithdrawnIfEvictionModeChanged) {
+        NKikimrCms::TCmsConfig cmsConfig;
+        cmsConfig.MutableSentinelConfig()->SetEvictVDisksStatus(NKikimrCms::TCmsConfig::TSentinelConfig::MAINTENANCE);
+        TTestEnv env(8, 4, cmsConfig);
+
+        const TPDiskID id = env.PDiskId(0, 0);
+
+        TVector<EMaintenanceStatus::E> requested;
+        auto observerHolder = env.ObserveMaintenanceRequests(id, requested);
+
+        // CMS requests maintenance for the PDisks of the node with the faulty marker
+        env.SetNodeFaulty(id.NodeId, true);
+        env.SetPDiskState({id}, NKikimrBlobStorage::TPDiskState::Normal);
+        env.SimulateSleep(TDuration::Seconds(1));
+        CheckMaintenanceRequested(requested, EMaintenanceStatus::LONG_TERM_MAINTENANCE_PLANNED);
+        requested.clear();
+
+        // VDisks are not evicted with the maintenance status anymore, so the request is withdrawn
+        env.SetEvictVDisksStatus(EEvictVDisksStatus::Faulty);
+        env.SetPDiskState({id}, NKikimrBlobStorage::TPDiskState::Normal);
+        env.SimulateSleep(TDuration::Seconds(1));
+        CheckMaintenanceRequested(requested, EMaintenanceStatus::NO_REQUEST);
+
+        // and nothing else is requested once the marker is gone
+        env.SetNodeFaulty(id.NodeId, false);
+        env.SetPDiskState({id}, NKikimrBlobStorage::TPDiskState::Normal);
+        env.SimulateSleep(TDuration::Seconds(1));
+        CheckMaintenanceRequested(requested, EMaintenanceStatus::NO_REQUEST);
+
+        observerHolder.Remove();
     }
 } // TSentinelTests
 

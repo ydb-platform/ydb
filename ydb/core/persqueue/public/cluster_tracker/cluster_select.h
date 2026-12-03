@@ -10,12 +10,20 @@ namespace NKikimr::NPQ::NClusterTracker {
 
 TString NormalizeDiscoveryHost(TStringBuf authority);
 
+// Last path component of an x-ydb-database value. `/Root` and an empty path have no account.
+TString AccountNameFromDatabase(TStringBuf database);
+
 TVector<TString> ParseFnxClusterCsv(TStringBuf csv);
 
-TString BalancerTablePathFromClusterTable(TStringBuf clusterTablePath);
+// "cluster:weight" pairs separated by `,` or `;`. Malformed pairs are skipped.
+absl::flat_hash_map<TString, ui64> ParseClusterWeightsCsv(TStringBuf csv);
+
+// `tableName` next to the Cluster table: `.../Cluster` -> `.../<tableName>`.
+TString SiblingTablePath(TStringBuf clusterTablePath, TStringBuf tableName);
 
 TString MakeListClustersQuery(TStringBuf clusterTablePath, TStringBuf versionTablePath);
 TString MakeListBalancersQuery(TStringBuf balancerTablePath, TStringBuf versionTablePath);
+TString MakeListAccountsQuery(TStringBuf accountTablePath);
 TString MakeCreateClusterQuery(TStringBuf clusterTablePath);
 TString MakeCreateBalancerQuery(TStringBuf balancerTablePath);
 TString MakeCreateVersionsQuery(TStringBuf versionTablePath);

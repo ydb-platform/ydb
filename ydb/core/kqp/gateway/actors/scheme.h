@@ -64,6 +64,7 @@ public:
 
         switch (status) {
             case TEvTxUserProxy::TResultStatus::ExecInProgress: {
+                PathCreateTxId = response.GetTxId();
                 ui64 schemeShardTabletId = response.GetSchemeShardTabletId();
                 IActor* pipeActor = NTabletPipe::CreateClient(ctx.SelfID, schemeShardTabletId);
                 Y_ABORT_UNLESS(pipeActor);
@@ -100,22 +101,18 @@ public:
                     YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::KQP_GATEWAY, "Successful completion of scheme request",
                         {"txId", response.GetTxId()});
 
+                    TResult result;
+                    result.SetSuccess();
                     if (!response.GetIssues().empty()) {
                         NYql::TIssues issues;
                         NYql::IssuesFromMessage(response.GetIssues(), issues);
-                        auto result = NYql::NCommon::ResultFromIssues<TResult>(NYql::TIssuesIds::SUCCESS, "", issues);
-                        if (response.HasSchemeShardOperationId()) {
-                            result.OperationId = response.GetSchemeShardOperationId();
-                        }
-                        Promise.SetValue(std::move(result));
-                    } else {
-                        TResult result;
-                        result.SetSuccess();
-                        if (response.HasSchemeShardOperationId()) {
-                            result.OperationId = response.GetSchemeShardOperationId();
-                        }
-                        Promise.SetValue(std::move(result));
+                        result = NYql::NCommon::ResultFromIssues<TResult>(NYql::TIssuesIds::SUCCESS, "", issues);
                     }
+                    if (response.HasSchemeShardOperationId()) {
+                        result.OperationId = response.GetSchemeShardOperationId();
+                    }
+                    result.PathCreateTxId = response.HasPathCreateTxId() ? response.GetPathCreateTxId() : response.GetTxId();
+                    Promise.SetValue(std::move(result));
 
                     this->Die(ctx);
                     return;
@@ -251,6 +248,7 @@ public:
         if (!OperationId.empty()) {
             result.OperationId = OperationId;
         }
+        result.PathCreateTxId = PathCreateTxId;
         Promise.SetValue(std::move(result));
         NTabletPipe::CloseClient(ctx, ShemePipeActorId);
         this->Die(ctx);
@@ -273,6 +271,7 @@ public:
 private:
     TActorId ShemePipeActorId;
     TString OperationId;
+    ui64 PathCreateTxId = 0;
     bool FailedOnAlreadyExists = false;
     bool SuccessOnNotExist = false;
     bool RetryOnSchemaChange = false;

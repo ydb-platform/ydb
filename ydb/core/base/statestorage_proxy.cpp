@@ -62,9 +62,8 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
     THashSet<TActorId> UndeliveredReplicas;
 
     TStateStorageInfo::TSelection::EStatus ReplyStatus;
-    ui32 RepliesMerged;
+    // Used only to decide whether to send a signature update on timeout.
     ui32 RepliesAfterReply;
-    ui32 SignaturesMerged;
     ui32 NoDataReplies;
 
     TActorId ReplyLeader;
@@ -78,6 +77,16 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
 
     const ui32 RingGroupIndex;
     bool NotifyRingGroupProxy;
+
+    ui32 RepliedReplicasCount() const {
+        // Each actual replica reply carries a signature, regardless of its status.
+        return Signature.Size();
+    }
+
+    ui32 AccountedReplicasCount() const {
+        // A late reply moves the replica from UndeliveredReplicas to Signature.
+        return RepliedReplicasCount() + UndeliveredReplicas.size();
+    }
 
     ui32 Majority() const {
         return Replicas / 2 + 1;
@@ -117,24 +126,22 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
     }
 
     void Reply(NKikimrProto::EReplyStatus status) {
-        Send(
-            Source,
-            new TEvStateStorage::TEvInfo(
-                status,
-                TabletID,
-                Cookie,
-                ReplyLeader,
-                ReplyLeaderTablet,
-                ReplyGeneration,
-                ReplyStep,
-                ReplyLocked,
-                ReplyLockedFor,
-                Signature,
-                GetFollowersAsVector(Followers)
-            ),
-            0,
-            SourceCookie
+        auto* msg = new TEvStateStorage::TEvInfo(
+            status,
+            TabletID,
+            Cookie,
+            ReplyLeader,
+            ReplyLeaderTablet,
+            ReplyGeneration,
+            ReplyStep,
+            ReplyLocked,
+            ReplyLockedFor,
+            Signature,
+            GetFollowersAsVector(Followers)
         );
+        msg->ClusterStateGeneration = Info->ClusterStateGeneration;
+        msg->ClusterStateGuid = Info->ClusterStateGuid;
+        Send(Source, msg, 0, SourceCookie);
     }
 
     void ReplyAndDie(NKikimrProto::EReplyStatus status) {
@@ -144,7 +151,7 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
 
     void ReplyAndSig(NKikimrProto::EReplyStatus status) {
         Reply(status);
-        if (ProxyOptions.SigWaitMode == ProxyOptions.SigAsync && RepliesMerged != Replicas)
+        if (ProxyOptions.SigWaitMode == ProxyOptions.SigAsync && AccountedReplicasCount() != Replicas)
             Become(&TThis::StateUpdateSig);
         else
             PassAway();
@@ -218,7 +225,6 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
         Y_ABORT_UNLESS(cookie < Replicas);
         auto replicaId = ReplicaSelection->SelectedReplicas[cookie];
         if (!Signature.HasReplicaSignature(replicaId) && UndeliveredReplicas.insert(replicaId).second) {
-            ++RepliesMerged;
             ReplicaSelection->MergeReply(TStateStorageInfo::TSelection::StatusUnavailable, &ReplyStatus, cookie, false);
         }
     }
@@ -267,8 +273,6 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
         }
         UndeliveredReplicas.erase(replicaId);
         Signature.SetReplicaSignature(replicaId, ev->Record.GetSignature());
-        ++RepliesMerged;
-        ++SignaturesMerged;
 
         switch (status) {
         case NKikimrProto::OK: {
@@ -453,8 +457,8 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
 
     void CheckLookupReply() {
         const bool allowReply = ProxyOptions.SigWaitMode == ProxyOptions.SigNone
-            || (ProxyOptions.SigWaitMode == ProxyOptions.SigAsync && SignaturesMerged >= Majority())
-            || RepliesMerged == Replicas;
+            || (ProxyOptions.SigWaitMode == ProxyOptions.SigAsync && RepliedReplicasCount() >= Majority())
+            || AccountedReplicasCount() == Replicas;
 
         if (allowReply) {
             switch (ReplyStatus) {
@@ -468,7 +472,7 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
                 // replica replies count towards a negative lookup quorum.
                 if (NoDataReplies >= Majority()) {
                     ReplyAndSig(NKikimrProto::NODATA);
-                } else if (RepliesMerged == Replicas) {
+                } else if (AccountedReplicasCount() == Replicas) {
                     ReplyAndSig(NKikimrProto::ERROR);
                 }
                 return;
@@ -538,7 +542,7 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
     }
 
     void CheckUpdateReply() {
-        const bool allowReply = ProxyOptions.SigWaitMode != ProxyOptions.SigSync || RepliesMerged == Replicas;
+        const bool allowReply = ProxyOptions.SigWaitMode != ProxyOptions.SigSync || AccountedReplicasCount() == Replicas;
 
         if (allowReply) {
             switch (ReplyStatus) {
@@ -605,17 +609,20 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
     void UpdateSigFor(ui64 cookie, ui64 sig) {
         Y_ABORT_UNLESS(cookie < Replicas);
         const auto replicaId = ReplicaSelection->SelectedReplicas[cookie];
-        if ((sig == Max<ui64>() && UndeliveredReplicas.insert(replicaId).second) || !Signature.HasReplicaSignature(replicaId)) {
-            if (sig != Max<ui64>()) {
-                Signature.SetReplicaSignature(replicaId, sig);
-            }
-            ++RepliesAfterReply;
-            ++SignaturesMerged;
+        if (Signature.HasReplicaSignature(replicaId)) {
+            return;
+        }
+        if (sig == Max<ui64>()) {
+            UndeliveredReplicas.insert(replicaId);
+        } else {
+            UndeliveredReplicas.erase(replicaId);
+            Signature.SetReplicaSignature(replicaId, sig);
+        }
+        ++RepliesAfterReply;
 
-            if (RepliesMerged + RepliesAfterReply == Replicas) {
-                Send(Source, new TEvStateStorage::TEvUpdateSignature(TabletID, Signature), 0, SourceCookie);
-                return PassAway();
-            }
+        if (AccountedReplicasCount() == Replicas) {
+            Send(Source, new TEvStateStorage::TEvUpdateSignature(TabletID, Signature), 0, SourceCookie);
+            return PassAway();
         }
     }
 
@@ -634,7 +641,7 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
             {"disconnectedNode", node});
         MergeSigNodeError(node);
 
-        if (RepliesMerged + RepliesAfterReply == Replicas) {
+        if (AccountedReplicasCount() == Replicas) {
             Send(Source, new TEvStateStorage::TEvUpdateSignature(TabletID, Signature), 0, SourceCookie);
             return PassAway();
         }
@@ -662,7 +669,6 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
                 {"ev", ev->ToString()});
             return;
         }
-        UndeliveredReplicas.erase(replicaId);
         return UpdateSigFor(cookie, msg->Record.GetSignature());
     }
 
@@ -690,9 +696,7 @@ public:
         , SuggestedStep(0)
         , Replicas(0)
         , ReplyStatus(TStateStorageInfo::TSelection::StatusUnknown)
-        , RepliesMerged(0)
         , RepliesAfterReply(0)
-        , SignaturesMerged(0)
         , NoDataReplies(0)
         , ReplyGeneration(0)
         , ReplyStep(0)
@@ -952,6 +956,9 @@ class TStateStorageRingGroupProxyRequest : public TActorBootstrapped<TStateStora
             GetFollowersAsVector(Followers)
         );
 
+        msg->ClusterStateGeneration = Info->ClusterStateGeneration;
+        msg->ClusterStateGuid = Info->ClusterStateGuid;
+
         YDB_LOG_DEBUG("RingGroupProxyRequest::Reply TEvInfo",
             {"ev", msg->ToString()});
         Send(Source, msg, 0, SourceCookie);
@@ -1127,10 +1134,15 @@ protected:
     const TActorId Sender;
     const ui64 Cookie;
     TIntrusivePtr<TStateStorageInfo> Info;
-    TList<TActorId> AllReplicas;
-    ui32 Count;
-    ui32 UndeliveredCount;
     ui64 TabletID;
+    // Each target gets its own reply address because legacy replicas reply with a zero cookie.
+    THashMap<TActorId, ui32> PendingTargets;
+    TVector<ui32> GroupAcks;
+
+    static bool RequiresQuorum(const TStateStorageInfo::TRingGroup& group) {
+        return !group.WriteOnly
+            && (group.State == ERingGroupState::PRIMARY || group.State == ERingGroupState::SYNCHRONIZED);
+    }
 
 public:
     static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
@@ -1141,22 +1153,48 @@ public:
         : Sender(sender)
         , Cookie(cookie)
         , Info(info)
-        , Count(0)
-        , UndeliveredCount(0)
         , TabletID(tabletId)
     {}
 
-    void SendResponse() {
-        Send(Sender, new TEvStateStorage::TEvDeleteResult(TabletID, Count > AllReplicas.size() / 2 ? NKikimrProto::OK : NKikimrProto::ERROR), 0, Cookie);
+    bool QuorumReached() const {
+        bool anyGroup = false;
+        for (ui32 idx : xrange(Info->RingGroups.size())) {
+            const auto& ringGroup = Info->RingGroups[idx];
+            if (!RequiresQuorum(ringGroup)) {
+                continue;
+            }
+            anyGroup = true;
+            if (GroupAcks[idx] <= ringGroup.NToSelect / 2) {
+                return false;
+            }
+        }
+        return anyGroup;
+    }
+
+    void SendResponse(NKikimrProto::EReplyStatus status) {
+        Send(Sender, new TEvStateStorage::TEvDeleteResult(TabletID, status), 0, Cookie);
         PassAway();
     }
 
+    void SendResponse() {
+        SendResponse(QuorumReached() ? NKikimrProto::OK : NKikimrProto::ERROR);
+    }
+
     void Bootstrap() {
-        AllReplicas = Info->SelectAllReplicas();
-        if (!AllReplicas.empty()) {
-            for (const TActorId &replica : AllReplicas) {
-                Send(replica, new TEvStateStorage::TEvReplicaDelete(TabletID, Info->ClusterStateGeneration, Info->ClusterStateGuid), IEventHandle::FlagTrackDelivery);
+        GroupAcks.assign(Info->RingGroups.size(), 0);
+        for (ui32 idx : xrange(Info->RingGroups.size())) {
+            TStateStorageInfo::TSelection selection;
+            Info->SelectReplicas(TabletID, &selection, idx);
+            // Clean up the selected replicas even in groups that do not require a quorum.
+            for (const TActorId& replica : selection) {
+                const TActorIdentity replyTo(RegisterAlias());
+                PendingTargets.emplace(replyTo, idx);
+                replyTo.Send(replica,
+                    new TEvStateStorage::TEvReplicaDelete(TabletID, Info->ClusterStateGeneration, Info->ClusterStateGuid),
+                    IEventHandle::FlagTrackDelivery);
             }
+        }
+        if (!PendingTargets.empty()) {
             Schedule(TDuration::Seconds(60), new TEvents::TEvWakeup());
             Become(&TThis::StateRequestedDelete);
         } else {
@@ -1173,27 +1211,34 @@ public:
     }
 
     void OnResponseReceived() {
-        if (Count + UndeliveredCount >= AllReplicas.size())
+        if (PendingTargets.empty())
             SendResponse();
     }
 
-    void Undelivered(TEvents::TEvUndelivered::TPtr &) {
-        ++UndeliveredCount;
-        OnResponseReceived();
+    void Undelivered(TEvents::TEvUndelivered::TPtr &ev) {
+        if (PendingTargets.erase(ev->Recipient)) {
+            OnResponseReceived();
+        }
     }
 
     void Handle(TEvStateStorage::TEvReplicaInfo::TPtr &ev) {
-        ++Count;
-        auto &record = ev->Get()->Record;
+        const auto target = PendingTargets.find(ev->Recipient);
+        if (target == PendingTargets.end()) {
+            return;
+        }
+
+        const auto& record = ev->Get()->Record;
         const ui64 clusterStateGeneration = record.GetClusterStateGeneration();
         const ui64 clusterStateGuid = record.GetClusterStateGuid();
         if (Info->ClusterStateGeneration < clusterStateGeneration ||
             (Info->ClusterStateGeneration == clusterStateGeneration && Info->ClusterStateGuid != clusterStateGuid)) {
             Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()),
                 new NStorage::TEvNodeWardenNotifyConfigMismatch(ev->Sender.NodeId(), clusterStateGeneration, clusterStateGuid));
-            SendResponse();
+            SendResponse(NKikimrProto::ERROR);
             return;
         }
+        ++GroupAcks[target->second];
+        PendingTargets.erase(target);
         OnResponseReceived();
     }
 
@@ -1272,11 +1317,11 @@ class TStateStorageProxy : public TActor<TStateStorageProxy> {
         ui64 fakeTabletId;
         switch (msg->KeyType) {
         case TEvStateStorage::TEvResolveSchemeBoard::KeyTypePath:
-            fakeTabletId = CityHash64(msg->Path);
+            fakeTabletId = GetSchemeBoardSelectionKey(msg->Path);
             break;
 
         case TEvStateStorage::TEvResolveSchemeBoard::KeyTypePathId:
-            fakeTabletId = msg->PathId.Hash();
+            fakeTabletId = GetSchemeBoardSelectionKey(msg->PathId);
             break;
 
         default:

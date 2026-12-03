@@ -17,6 +17,8 @@ namespace NKikimr::NBlobDepot {
                 EvTxComplete,
                 EvUpdateBytesCopiedQ,
                 EvRetryAssimilate,
+                EvRestartScanDataForCopying,
+                EvRetryHotWrite,
             };
         };
 
@@ -52,6 +54,14 @@ namespace NKikimr::NBlobDepot {
         bool ActionInProgress = false;
         TBackoffTimer AssimilateRetryBackoff{10, 5000};
         bool ResumeScanDataForCopyingInFlight = false;
+        // source reads or destination channel allocation failed in this pass, so wait before trying those blobs again
+        bool CopyRetryNeeded = false;
+        struct TBlockedCopy {
+            TLogoBlobID Id;
+            TRope Buffer;
+        };
+        std::optional<TBlockedCopy> HotWriteBlockedBlob;
+        TBackoffTimer CopyRetryBackoff{10, 5000};
 
         std::optional<TLogoBlobID> LastPlanScannedKey;
         bool PlanningComplete = false;
@@ -89,6 +99,9 @@ namespace NKikimr::NBlobDepot {
         void HandleResumeScanDataForPlanning();
         void ScanDataForCopying();
         void HandleResumeScanDataForCopying();
+        void RestartScanDataForCopying();
+        bool TryCopyBlob(const TLogoBlobID& source, TRope& buffer, ui64 batchId);
+        void RetryHotWrite();
         void Handle(TEvBlobStorage::TEvGetResult::TPtr ev);
         void HandleTxComplete(TAutoPtr<IEventHandle> ev);
         void Handle(TEvBlobStorage::TEvPutResult::TPtr ev);

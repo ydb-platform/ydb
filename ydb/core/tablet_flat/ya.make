@@ -1,6 +1,7 @@
 LIBRARY()
 
 SRCS(
+    cache_accounting.cpp
     defs.cpp
     defs.h
     flat_backup.cpp
@@ -8,6 +9,10 @@ SRCS(
     flat_boot_lease.cpp
     flat_boot_misc.cpp
     flat_comp.cpp
+    flat_compaction_context.cpp
+    flat_compaction_keyspace.cpp
+    flat_compaction_prepare.cpp
+    flat_compaction_router.cpp
     flat_comp_create.cpp
     flat_comp_gen.cpp
     flat_cxx_database.h
@@ -99,7 +104,6 @@ SRCS(
     tablet_flat_executor.cpp
     tablet_flat_executed.h
     tablet_flat_executed.cpp
-    flat_executor.proto
 )
 
 GENERATE_ENUM_SERIALIZATION(flat_comp_gen.h)
@@ -108,7 +112,6 @@ GENERATE_ENUM_SERIALIZATION(flat_executor_recovery.h)
 GENERATE_ENUM_SERIALIZATION(flat_executor_vacuum_logic.h)
 GENERATE_ENUM_SERIALIZATION(flat_page_iface.h)
 GENERATE_ENUM_SERIALIZATION(flat_part_loader.h)
-GENERATE_ENUM_SERIALIZATION(flat_row_eggs.h)
 GENERATE_ENUM_SERIALIZATION(flat_scan_iface.h)
 GENERATE_ENUM_SERIALIZATION(shared_cache_s3fifo.h)
 GENERATE_ENUM_SERIALIZATION(shared_cache_events.h)
@@ -121,6 +124,8 @@ ENDIF()
 
 PEERDIR(
     contrib/libs/protobuf
+    contrib/libs/zstd
+    library/cpp/blockcodecs
     ydb/library/actors/util
     ydb/library/actors/core
     ydb/library/services
@@ -138,6 +143,7 @@ PEERDIR(
     ydb/core/control/lib
     ydb/core/protos
     ydb/core/tablet
+    ydb/core/tablet_flat/base
     ydb/core/tablet_flat/protos
     ydb/core/util
     ydb/core/io_formats/json
@@ -147,6 +153,10 @@ PEERDIR(
 )
 
 END()
+
+RECURSE(
+    base
+)
 
 RECURSE_FOR_TESTS(
     test

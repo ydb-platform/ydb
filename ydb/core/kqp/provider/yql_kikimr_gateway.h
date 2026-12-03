@@ -26,6 +26,7 @@
 #include <ydb/core/protos/kqp_tablemetadata.pb.h>
 #include <ydb/core/protos/kqp.pb.h>
 #include <ydb/core/protos/kqp_stats.pb.h>
+#include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/subdomains.pb.h>
 #include <ydb/core/protos/sys_view_types.pb.h>
 #include <ydb/core/protos/table_metrics_settings.pb.h>
@@ -124,6 +125,7 @@ public:
         GlobalFulltextCompact = 10,
         GlobalFulltextCompactRelevance = 11,
         GlobalJsonCompact = 12,
+        GlobalSyncHnsw = 13,
     };
 
     // Index states here must be in sync with NKikimrSchemeOp::EIndexState protobuf
@@ -133,6 +135,18 @@ public:
         NotReady = 2, // index is visible but not ready to use
         WriteOnly = 3 // index is visible only write operations to index are allowed
     };
+
+    static bool IsVectorIndex(EType type) {
+        return type == EType::GlobalSyncVectorKMeansTree
+            || type == EType::GlobalSyncHnsw;
+    }
+
+    static bool NeedsWritePrecompute(EType type) {
+        return IsVectorIndex(type)
+            || type == EType::GlobalFulltextPlain
+            || type == EType::GlobalFulltextRelevance
+            || type == EType::GlobalJson;
+    }
 
     const TString Name;
     const TVector<TString> KeyColumns;
@@ -183,9 +197,12 @@ public:
                 // no specialized index description
                 YQL_ENSURE(index.GetSpecializedIndexDescriptionCase() == NKikimrSchemeOp::TIndexDescription::SPECIALIZEDINDEXDESCRIPTION_NOT_SET);
                 break;
-            case EType::GlobalSyncVectorKMeansTree: {
+            case EType::GlobalSyncVectorKMeansTree:
+            case EType::GlobalSyncHnsw: {
                 NKikimrKqp::TVectorIndexKmeansTreeDescription vectorIndexDescription;
-                *vectorIndexDescription.MutableSettings() = index.GetVectorIndexKmeansTreeDescription().GetSettings();
+                *vectorIndexDescription.MutableSettings() = Type == EType::GlobalSyncHnsw
+                    ? index.GetHnswIndexDescription().GetSettings()
+                    : index.GetVectorIndexKmeansTreeDescription().GetSettings();
                 SpecializedIndexDescription = std::move(vectorIndexDescription);
                 break;
             }
@@ -255,6 +272,7 @@ public:
                 }
                 break;
             case EType::GlobalSyncVectorKMeansTree:
+            case EType::GlobalSyncHnsw:
                 SpecializedIndexDescription = message->GetVectorIndexKmeansTreeDescription();
                 break;
             case EType::GlobalFulltextPlain:
@@ -292,6 +310,8 @@ public:
                 return TIndexDescription::EType::GlobalSyncUnique;
             case NKikimrSchemeOp::EIndexType::EIndexTypeGlobalVectorKmeansTree:
                 return TIndexDescription::EType::GlobalSyncVectorKMeansTree;
+            case NKikimrSchemeOp::EIndexType::EIndexTypeGlobalHnsw:
+                return TIndexDescription::EType::GlobalSyncHnsw;
             case NKikimrSchemeOp::EIndexType::EIndexTypeGlobalFulltextPlain:
                 return TIndexDescription::EType::GlobalFulltextPlain;
             case NKikimrSchemeOp::EIndexType::EIndexTypeGlobalFulltextRelevance:
@@ -325,6 +345,8 @@ public:
                 return NKikimrSchemeOp::EIndexType::EIndexTypeGlobalUnique;
             case NYql::TIndexDescription::EType::GlobalSyncVectorKMeansTree:
                 return NKikimrSchemeOp::EIndexType::EIndexTypeGlobalVectorKmeansTree;
+            case NYql::TIndexDescription::EType::GlobalSyncHnsw:
+                return NKikimrSchemeOp::EIndexType::EIndexTypeGlobalHnsw;
             case NYql::TIndexDescription::EType::GlobalFulltextPlain:
                 return NKikimrSchemeOp::EIndexType::EIndexTypeGlobalFulltextPlain;
             case NYql::TIndexDescription::EType::GlobalFulltextRelevance:
@@ -386,6 +408,9 @@ public:
                 }
                 break;
             case EType::GlobalSyncVectorKMeansTree:
+            case EType::GlobalSyncHnsw:
+                // Internal KQP metadata shares the routing/settings wrapper.
+                // Type distinguishes HNSW; native SchemeShard metadata uses THnswIndexDescription.
                 *message->MutableVectorIndexKmeansTreeDescription() = std::get<NKikimrKqp::TVectorIndexKmeansTreeDescription>(SpecializedIndexDescription);
                 break;
             case EType::GlobalFulltextPlain:
@@ -418,9 +443,15 @@ public:
                 return true;
             case EType::GlobalAsync:
                 return false;
+            case EType::GlobalSyncHnsw:
             case EType::GlobalSyncVectorKMeansTree: {
-                if (State != EIndexState::Ready) {
-                    // Do not try to update vector indexes until their build is finished
+                // A vector index accepts updates once all levels are built and the
+                // main table snapshot for the delta scan has been taken (WriteOnly).
+                // The legacy build keeps the index in WriteOnly from the start, so
+                // writes into it are allowed only with the consistent-build flag.
+                const bool allowWriteOnly = NKikimr::HasAppData() &&
+                    NKikimr::AppData()->FeatureFlags.GetEnableConsistentVectorIndexBuild();
+                if (State != EIndexState::Ready && !(allowWriteOnly && State == EIndexState::WriteOnly)) {
                     return false;
                 }
                 const auto& settings = std::get<NKikimrKqp::TVectorIndexKmeansTreeDescription>(SpecializedIndexDescription).GetSettings();
@@ -462,6 +493,7 @@ public:
             case EType::GlobalSyncUnique:
             case EType::GlobalAsync:
             case EType::GlobalSyncVectorKMeansTree:
+            case EType::GlobalSyncHnsw:
             case EType::GlobalFulltextPlain:
             case EType::GlobalFulltextRelevance:
             case EType::GlobalJson:
@@ -630,9 +662,13 @@ using TColumnEncodingsList = TVector<TColumnEncoding>;
 
 struct TDefaultExpressionColumnInfo {
     TString ExprText;
-    NYql::TExprNode::TPtr Expr; // Compiled ExprText
     TVector<TString> Dependencies;
     bool Stored = false;
+    bool Writable = false;
+
+    bool IsGenerated() const {
+        return !Writable;
+    }
 };
 
 struct TKikimrColumnMetadata {
@@ -724,6 +760,7 @@ struct TKikimrColumnMetadata {
             DefaultExpression = TDefaultExpressionColumnInfo{};
             DefaultExpression->ExprText = defaultExpression.GetExprText();
             DefaultExpression->Stored = defaultExpression.GetStored();
+            DefaultExpression->Writable = defaultExpression.GetWritable();
             DefaultExpression->Dependencies.assign(defaultExpression.GetDependencies().begin(), defaultExpression.GetDependencies().end());
         }
     }
@@ -774,6 +811,7 @@ struct TKikimrColumnMetadata {
             auto& defaultExpression = *message->MutableDefaultFromExpression();
             defaultExpression.SetExprText(DefaultExpression->ExprText);
             defaultExpression.SetStored(DefaultExpression->Stored);
+            defaultExpression.SetWritable(DefaultExpression->Writable);
             for (const auto& dep : DefaultExpression->Dependencies) {
                 defaultExpression.AddDependencies(dep);
             }
@@ -1269,6 +1307,7 @@ struct TAlterDatabaseSettings {
 
 struct TTruncateTableSettings {
     TString TablePath;
+    bool Unsafe = false;
 };
 
 struct TCreateUserSettings {
@@ -1519,6 +1558,8 @@ struct TReplicationSettings : public TReplicationSettingsBase {
     TMaybe<TRowConsistency> RowConsistency;
     TMaybe<TGlobalConsistency> GlobalConsistency;
     TMaybe<bool> InitialScan;
+    TMaybe<TString> Bootstrap;
+    TMaybe<NKikimrReplication::TAvailabilityPeriod> AvailabilityPeriod;
 
     TRowConsistency& EnsureRowConsistency() {
         if (!RowConsistency) {
@@ -1551,6 +1592,7 @@ struct TAlterReplicationSettings {
 struct TDropReplicationSettings {
     TString Name;
     bool Cascade = false;
+    NKikimrReplication::ESourceCleanupPolicy SourceCleanup = NKikimrReplication::SOURCE_CLEANUP_POLICY_DROP;
 };
 
 struct TTransferSettings : public TReplicationSettingsBase {
@@ -1696,6 +1738,7 @@ public:
 
     struct TGenericResult : public NCommon::TOperationResult {
         TMaybe<TString> OperationId;
+        ui64 PathCreateTxId = 0;
     };
 
     struct TListPathResult : public TGenericResult {

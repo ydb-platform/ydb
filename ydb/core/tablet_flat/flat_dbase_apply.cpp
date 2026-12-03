@@ -1,11 +1,13 @@
 #include "flat_dbase_apply.h"
 #include "flat_tier_predicate.h"
 #include "util_fmt_abort.h"
-#include "bloom_filter_defaults.h"
+#include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
 
 #include <ydb/core/base/localdb.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
+
+#include <contrib/libs/zstd/include/zstd.h>
 
 namespace NKikimr {
 namespace NTable {
@@ -34,6 +36,7 @@ namespace {
         switch (codec) {
             case NPage::ECodec::Plain:
             case NPage::ECodec::LZ4:
+            case NPage::ECodec::ZSTD:
                 return true;
         }
         return false;
@@ -79,10 +82,22 @@ namespace {
         return PageSettingFromProto<NPage::ECacheMode>(value, "Invalid cache mode value");
     }
 
+    void ValidateTieringGenerations(const TTieringPolicy& tieringPolicy, const TCompactionPolicy& compactionPolicy) {
+        THashSet<ui32> tiers;
+        for (const ui32 tier : compactionPolicy.GetTierIds()) {
+            tiers.insert(tier);
+        }
+        for (const auto& rule : tieringPolicy.Rules) {
+            Y_ENSURE(tiers.contains(rule.TierId),
+                "Tiering policy refers to tier " << rule.TierId << " that has no compaction generation");
+        }
+    }
+
     /**
      * Checks the dropped families and the tiering policy of a SetTable record
-     * against the families and the policy they produce, so that an invalid record
-     * is rejected before it changes anything. Returns the policy set by the record, if any.
+     * against the resulting families, policy and existing compaction generations,
+     * so that an invalid record is rejected before it changes anything.
+     * Returns the policy set by the record, if any.
      */
     std::optional<TTieringPolicy> ValidateTiering(const TScheme::TTableInfo& tableInfo, const TAlterRecord& delta) {
         // TAlter writes every change as a separate record, so a record never both sets and resets the policy
@@ -117,10 +132,19 @@ namespace {
                 Y_ENSURE(families.contains(rule.TierId),
                     "Tiering policy refers to tier " << rule.TierId << " that is not a family of the table");
             }
+            ValidateTieringGenerations(*newPolicy, *tableInfo.CompactionPolicy);
         } else if (tableInfo.TieringPolicy && !delta.GetResetTieringPolicy()) {
             for (const auto& rule : tableInfo.TieringPolicy->Rules) {
                 Y_ENSURE(families.contains(rule.TierId),
                     "Cannot drop family " << rule.TierId << " used by the tiering policy as a tier");
+            }
+            ValidateTieringGenerations(*tableInfo.TieringPolicy, *tableInfo.CompactionPolicy);
+        }
+
+        for (const ui32 family : delta.GetDropFamilies()) {
+            for (size_t index = 0; index < tableInfo.CompactionPolicy->Generations.size(); ++index) {
+                Y_ENSURE(tableInfo.CompactionPolicy->Generations[index].TierId.value_or(0) != family,
+                    "Cannot drop family " << family << " used by compaction generation " << index + 1);
             }
         }
 
@@ -189,14 +213,31 @@ bool TSchemeModifier::Apply(const TAlterRecord &delta)
         auto &family = tableInfo.Families[delta.GetFamilyId()];
 
         auto codec = delta.HasCodec() ? CodecFromProto(delta.GetCodec()) : family.Codec;
+        ui32 codecLevel = family.CodecLevel;
+        if (delta.HasCodecLevel()) {
+            codecLevel = delta.GetCodecLevel();
+        } else if (delta.HasCodec()) {
+            codecLevel = 1;
+        }
+        Y_ENSURE(codecLevel <= static_cast<ui32>(ZSTD_maxCLevel()), "Invalid page compression level " << codecLevel);
+        Y_ENSURE(codec == NPage::ECodec::ZSTD || codecLevel == 1,
+            "Compression level is only supported for ZSTD");
 
         // FIXME: for now these changes will affect old parts on boot only (see RequestInMemPagesForPartStore)
         bool ever = delta.HasInMemory() && delta.GetInMemory();
         auto cache = ever ? ECache::Ever : family.Cache;
 
         cache = delta.HasCache() ? CacheFromProto(delta.GetCache()) : cache;
+        if (cache == ECache::Ever && delta.GetFamilyId() != 0) {
+            for (const auto& generation : tableInfo.CompactionPolicy->Generations) {
+                Y_ENSURE(generation.TierId.value_or(0) != delta.GetFamilyId(),
+                    "Legacy in-memory cache is not supported for non-default tier " << delta.GetFamilyId());
+            }
+        }
         ui32 small = delta.HasSmall() ? delta.GetSmall() : family.Small;
         ui32 large = delta.HasLarge() ? delta.GetLarge() : family.Large;
+        bool keyIndexInDescriptor = delta.HasKeyIndexInDescriptor() ? delta.GetKeyIndexInDescriptor() : family.KeyIndexInDescriptor;
+        bool groupIndexesInDescriptor = delta.HasGroupIndexesInDescriptor() ? delta.GetGroupIndexesInDescriptor() : family.GroupIndexesInDescriptor;
 
         auto cacheMode = delta.HasCacheMode() ? CacheModeFromProto(delta.GetCacheMode()) : family.CacheMode;
         if (family.CacheMode != cacheMode) {
@@ -208,9 +249,12 @@ bool TSchemeModifier::Apply(const TAlterRecord &delta)
         }
         changes |= ChangeTableSetting(table, family.Cache, cache);
         changes |= ChangeTableSetting(table, family.Codec, codec);
+        changes |= ChangeTableSetting(table, family.CodecLevel, codecLevel);
         changes |= ChangeTableSetting(table, family.Small, small);
         changes |= ChangeTableSetting(table, family.Large, large);
         changes |= ChangeTableSetting(table, family.CacheMode, cacheMode);
+        changes |= ChangeTableSetting(table, family.KeyIndexInDescriptor, keyIndexInDescriptor);
+        changes |= ChangeTableSetting(table, family.GroupIndexesInDescriptor, groupIndexesInDescriptor);
     } else if (action == TAlterRecord::AddColumnToFamily) {
         changes |= AddColumnToFamily(table, delta.GetColumnId(), delta.GetFamilyId());
     } else if (action == TAlterRecord::SetRoom) {
@@ -576,6 +620,19 @@ bool TSchemeModifier::SetCompactionPolicy(ui32 tid, const NKikimrCompaction::TCo
 {
     auto *table = Table(tid);
     TIntrusiveConstPtr<TCompactionPolicy> policy(new TCompactionPolicy(proto));
+    TString err;
+    Y_ENSURE(NLocalDb::ValidateCompactionPolicy(*policy, err), "Invalid compaction policy: " << err);
+    for (size_t index = 0; index < policy->Generations.size(); ++index) {
+        const ui32 tier = policy->Generations[index].TierId.value_or(0);
+        Y_ENSURE(table->Families.contains(tier),
+            "Compaction generation " << index + 1 << " refers to tier " << tier
+                << " that is not a family of the table");
+        Y_ENSURE(tier == 0 || table->Families.at(tier).Cache != ECache::Ever,
+            "Legacy in-memory cache is not supported for non-default tier " << tier);
+    }
+    if (table->TieringPolicy) {
+        ValidateTieringGenerations(*table->TieringPolicy, *policy);
+    }
     if (table->CompactionPolicy && *(table->CompactionPolicy) == *policy)
         return false;
     PreserveTable(tid);

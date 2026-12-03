@@ -2,9 +2,11 @@
 
 // todo(gvit): remove
 #include <ydb/core/base/event_filter.h>
+#include <library/cpp/threading/atomic_shared_ptr/atomic_shared_ptr.h>
 #include <util/generic/hash_set.h>
 
 #include <memory>
+#include <utility>
 
 class TProgramShouldContinue;
 class IRandomProvider;
@@ -19,6 +21,7 @@ namespace NActors {
 }
 
 namespace NKikimr {
+    class TScanAdmissionControl;
     namespace NPathAliasing {
         class TPathNormalizer;
     }
@@ -178,6 +181,10 @@ namespace NPQ {
     class IPersQueueMirrorReaderFactory;
 }
 
+namespace NSysView {
+    class ISystemViewScanFactory;
+}
+
 namespace NSchemeShard {
     class IOperationFactory;
 }
@@ -221,9 +228,20 @@ struct TAppData {
     const NSQS::IEventsWriterFactory* SqsEventsWriterFactory = nullptr;
     const NSchemeShard::IOperationFactory *SchemeOperationFactory = nullptr;
     const NYamlConfig::IConfigSwissKnife *ConfigSwissKnife = nullptr;
+    const NSysView::ISystemViewScanFactory* SystemViewScanFactory = nullptr;
 
-    // Compiled once before actors start; configuration changes require a restart.
-    std::shared_ptr<const NPathAliasing::TPathNormalizer> PathNormalizer;
+    using TPathNormalizerPtr = std::shared_ptr<const NPathAliasing::TPathNormalizer>;
+    // Publish immutable snapshots without changing their ownership type in consumers.
+    TTrueAtomicSharedPtr<TPathNormalizerPtr> PathNormalizer;
+
+    TPathNormalizerPtr GetPathNormalizer() const {
+        auto snapshot = PathNormalizer.atomic_load();
+        return snapshot ? *snapshot : nullptr;
+    }
+
+    void SetPathNormalizer(TPathNormalizerPtr normalizer) {
+        PathNormalizer.atomic_store(MakeTrueAtomicShared<TPathNormalizerPtr>(std::move(normalizer)));
+    }
 
     NSQS::IAuthFactory* SqsAuthFactory = nullptr;
 
@@ -256,6 +274,7 @@ struct TAppData {
     TIntrusivePtr<NKikimr::TDynamicControlBoard> Dcb;
     TIntrusivePtr<NGRpcService::TInFlightLimiterRegistry> InFlightLimiterRegistry;
     TIntrusivePtr<NSharedCache::TSharedCachePages> SharedCachePages;
+    std::shared_ptr<TScanAdmissionControl> BuildIndexScanAdmission;
 
     TIntrusivePtr<NInterconnect::TPollerThreads> PollerThreads;
 

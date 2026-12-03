@@ -14,6 +14,14 @@
 
 namespace {
 
+bool IsVirtualGeneratedColumn(const NKikimrSchemeOp::TColumnDescription& column) {
+    if (!column.HasDefaultFromExpression()) {
+        return false;
+    }
+    const auto& expression = column.GetDefaultFromExpression();
+    return !expression.GetStored() && !expression.GetWritable();
+}
+
 using namespace NKikimr;
 using namespace NSchemeShard;
 
@@ -36,6 +44,14 @@ bool CheckFreezeStateAlreadySet(const TTableInfo::TPtr table, const NKikimrSchem
     return false;
 }
 
+// An alter that only changes the replication config of a table does not touch its layout.
+bool IsReplicationConfigOnlyAlter(const NKikimrSchemeOp::TTableDescription& alter) {
+    auto rest = alter;
+    rest.ClearPathId();
+    rest.ClearReplicationConfig();
+    return rest.ByteSizeLong() == 0;
+}
+
 template <typename TMessage>
 bool CheckAllowedFields(const TMessage& message, THashSet<TString>&& allowedFields) {
     std::vector<const google::protobuf::FieldDescriptor*> fields;
@@ -46,6 +62,74 @@ bool CheckAllowedFields(const TMessage& message, THashSet<TString>&& allowedFiel
         }
     }
     return true;
+}
+
+TString CheckCdcActivation(const TTxTransaction& tx, const TPath& tablePath, TOperationContext& context) {
+    const auto& alter = tx.GetAlterTable();
+    if (alter.ActivateCdcStreamsSize() == 0) {
+        return {};
+    }
+
+    if (!AppData()->FeatureFlags.GetEnableCdcHandoff()) {
+        return "CDC handoff is disabled on the destination SchemeShard (EnableCdcHandoff)";
+    }
+
+    using TConfig = NKikimrSchemeOp::TTableReplicationConfig;
+    if (!tx.GetInternal() || !tx.HasExpectedReplicationOwnerPathId()
+        || !CheckAllowedFields(alter, {"Name", "PathId", "ActivateCdcStreams"})
+        || !tablePath.IsCommonSensePath())
+    {
+        return "CDC activation requires an internal owner-checked request with only the table path and stream IDs";
+    }
+
+    const auto& config = context.SS->Tables.at(tablePath.Base()->PathId)->ReplicationConfig();
+    const auto expectedOwner = TPathId::FromProto(tx.GetExpectedReplicationOwnerPathId());
+    if (!expectedOwner.OwnerId || !expectedOwner.LocalPathId
+        || !config.HasOwnerPathId() || TPathId::FromProto(config.GetOwnerPathId()) != expectedOwner
+        || config.GetMode() != TConfig::REPLICATION_MODE_READ_ONLY
+        || config.GetConsistencyLevel() != TConfig::CONSISTENCY_LEVEL_ROW
+        || EqualToOneOf(config.GetImportState(), TConfig::WAITING_IMPORT, TConfig::IMPORTING))
+    {
+        return "CDC activation requires the exact owner of a read-only ROW replica";
+    }
+
+    THashSet<TPathId> selected;
+    for (const auto& id : alter.GetActivateCdcStreams()) {
+        const auto streamId = TPathId::FromProto(id);
+        const auto streamPath = TPath::Init(streamId, context.SS);
+        const auto checks = streamPath.Check();
+        checks.NotEmpty().IsResolved().IsAtLocalSchemeShard().NotDeleted().IsCdcStream().NotUnderOperation();
+        if (!checks || streamPath.Base()->ParentPathId != tablePath.Base()->PathId
+            || !selected.insert(streamId).second)
+        {
+            return "CDC activation targets must be distinct live streams of the replica table";
+        }
+
+        const auto stream = context.SS->CdcStreams.at(streamId);
+        if (stream->AlterData || stream->State != NKikimrSchemeOp::ECdcStreamStateDisabled
+            || stream->ResolvedTimestamps || stream->VirtualTimestamps || stream->SchemaChanges
+            || !EqualToOneOf(stream->Format, NKikimrSchemeOp::ECdcStreamFormatJson,
+                NKikimrSchemeOp::ECdcStreamFormatDynamoDBStreamsJson,
+                NKikimrSchemeOp::ECdcStreamFormatDebeziumJson))
+        {
+            return "CDC activation supports Disabled JSON streams without timestamps or schema changes";
+        }
+
+        const auto topicPath = streamPath.Child("streamImpl");
+        const auto topicChecks = topicPath.Check();
+        topicChecks.NotEmpty().IsResolved().NotDeleted().IsPQGroup().NotUnderOperation();
+        if (!topicChecks) {
+            return "CDC activation requires an idle managed stream topic";
+        }
+        const auto topic = context.SS->Topics.at(topicPath.Base()->PathId);
+        const auto topicConfig = topic->GetTabletConfig();
+        if (topic->AlterData || topicConfig.GetReplicationSourceConsumer().empty()
+            || topicConfig.GetPartitionConfig().HasMirrorFrom())
+        {
+            return "CDC activation requires a managed stream topic with mirroring stopped";
+        }
+    }
+    return {};
 }
 
 bool CheckDefaultColumnFamilies(const NKikimrSchemeOp::TPartitionConfig& partitionConfig) {
@@ -62,9 +146,8 @@ bool CheckDefaultColumnFamilies(const NKikimrSchemeOp::TPartitionConfig& partiti
     return true;
 }
 
-// Returns column names whose NOT NULL constraint is required by the index:
-// row-id document identifiers and document identifiers in compact posting lists
-// cannot represent NULL.
+// Returns column names whose NOT NULL constraint is required by the index.
+// Fulltext and JSON readers require non-null document identifiers in all storage formats.
 THashSet<TString> GetColumnNamesWithNonDroppableNotNull(const TTableIndexInfo& index, const TTableInfo& table) {
     const auto* fulltext = std::get_if<NKikimrSchemeOp::TFulltextIndexDescription>(&index.SpecializedIndexDescription);
 
@@ -76,7 +159,11 @@ THashSet<TString> GetColumnNamesWithNonDroppableNotNull(const TTableIndexInfo& i
 
     // Without row-id mode, these indexes require exactly one integer PK column,
     // as validated when the index is created.
-    if (NTableIndex::IsCompactFulltextIndex(index.Type)) {
+    if (NTableIndex::IsCompactFulltextIndex(index.Type)
+        || index.Type == NKikimrSchemeOp::EIndexTypeGlobalFulltextPlain
+        || index.Type == NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance
+        || index.Type == NKikimrSchemeOp::EIndexTypeGlobalJson)
+    {
         for (const auto columnId : table.KeyColumnIds) {
             columns.insert(table.Columns.at(columnId).Name);
         }
@@ -153,6 +240,10 @@ TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table,
     }
 
     auto copyAlter = alter;
+    if (alter.ActivateCdcStreamsSize()) {
+        // The sender omits ReplicationConfig so an older SchemeShard sees an empty ALTER.
+        copyAlter.MutableReplicationConfig()->SetMode(NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE);
+    }
 
     const bool hasSchemaChanges = (
             copyAlter.ColumnsSize() != 0 ||
@@ -230,7 +321,7 @@ TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table,
         auto colId = table->GetColumnIdByNameSlow(col.GetName());
         bool altersExistingColumn = (colId != TTableInfo::InvalidColumnId);
 
-        const bool isVirtualGenerated = col.HasDefaultFromExpression() && !col.GetDefaultFromExpression().GetStored();
+        const bool isVirtualGenerated = IsVirtualGeneratedColumn(col);
 
         // Adding a new physical NOT NULL column to an existing table requires a default,
         // otherwise pre-existing rows would have no value for that column and
@@ -307,8 +398,7 @@ TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table,
     // In addition, such verification protects against a potential bug on the client side.
     if (!isInternal) {
         for (auto& col : *copyAlter.MutableColumns()) {
-            const bool addsVirtualGenerated = col.HasDefaultFromExpression()
-                && !col.GetDefaultFromExpression().GetStored()
+            const bool addsVirtualGenerated = IsVirtualGeneratedColumn(col)
                 && table->GetColumnIdByNameSlow(col.GetName()) == TTableInfo::InvalidColumnId;
             if (col.HasNotNull() && col.GetNotNull() && !addsVirtualGenerated) {
                 status = NKikimrScheme::StatusInvalidParameter;
@@ -332,12 +422,14 @@ TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table,
     const TSchemeLimits& limits = subDomain.GetSchemeLimits();
     const TTableInfo::TCreateAlterDataFeatureFlags featureFlags = {
         .EnableTablePgTypes = AppData()->FeatureFlags.GetEnableTablePgTypes(),
+        .DisablePgCompatibility = AppData()->FeatureFlags.GetDisablePgCompatibility(),
         .EnableTableDatetime64 = AppData()->FeatureFlags.GetEnableTableDatetime64(),
         .EnableParameterizedDecimal = AppData()->FeatureFlags.GetEnableParameterizedDecimal(),
         .EnableDetailedMetrics = AppData()->FeatureFlags.GetEnableDataShardDetailedMetrics(),
         .EnableColumnStatistics = AppData()->FeatureFlags.GetEnableColumnStatistics(),
         .EnableGeneratedStored = AppData()->FeatureFlags.GetEnableGeneratedStored(),
         .EnableGeneratedVirtual = AppData()->FeatureFlags.GetEnableGeneratedVirtual(),
+        .EnableDefaultFromExpression = AppData()->FeatureFlags.GetEnableDefaultFromExpression(),
         .EnableAddColumnGeneratedVirtual = AppData()->FeatureFlags.GetEnableAddColumnGeneratedVirtual(),
     };
 
@@ -540,7 +632,35 @@ public:
         NIceDb::TNiceDb db(context.GetDB());
 
         TTableInfo::TPtr table = context.SS->Tables.at(pathId);
+        const auto parentIndex = context.SS->Indexes.find(path->ParentPathId);
+        const bool hasReadyUniqueIndex = parentIndex != context.SS->Indexes.end()
+            && parentIndex->second->Type == NKikimrSchemeOp::EIndexTypeGlobalUnique
+            && parentIndex->second->State == NKikimrSchemeOp::EIndexStateReady;
+        const auto& alterPartitionConfig = table->AlterData->PartitionConfigCompatible();
+        const bool disablesShadowData = alterPartitionConfig.HasShadowData()
+            && !alterPartitionConfig.GetShadowData();
+        // The target list survives SchemeShard restart in AlterTableFull until this plan commits.
+        if (table->AlterData->TableDescriptionFull.Defined()) {
+            for (const auto& id : table->AlterData->TableDescriptionFull->GetActivateCdcStreams()) {
+                const auto streamId = TPathId::FromProto(id);
+                const auto stream = context.SS->CdcStreams.at(streamId);
+                stream->CreateNextVersion()->State = NKikimrSchemeOp::ECdcStreamStateReady;
+                context.SS->PersistCdcStream(db, streamId);
+                stream->FinishAlter();
+                context.SS->ClearDescribePathCaches(context.SS->PathsById.at(streamId));
+                context.OnComplete.PublishToSchemeBoard(OperationId, streamId);
+            }
+        }
         table->FinishAlter();
+
+        if (disablesShadowData && hasReadyUniqueIndex) {
+            // Republish the index's Children listing with the implementation table's new schema version.
+            auto indexPath = context.SS->PathsById.at(path->ParentPathId);
+            ++indexPath->DirAlterVersion;
+            context.SS->PersistPathDirAlterVersion(db, indexPath);
+            context.SS->ClearDescribePathCaches(indexPath);
+            context.OnComplete.PublishToSchemeBoard(OperationId, indexPath->PathId);
+        }
 
         path->SetAsyncReplica(table->IsAsyncReplica());
 
@@ -683,9 +803,10 @@ public:
             return result;
         }
 
-        // Check the validated identity even when the old path has already been removed.
+        // A guarded generated ALTER can target a path that was removed after validation.
+        const bool checkGeneratedSchema = pathId && AnyOf(alter.GetColumns(), IsVirtualGeneratedColumn);
         TString errStr;
-        if (!context.SS->CheckApplyIf(Transaction, errStr)) {
+        if (checkGeneratedSchema && !context.SS->CheckApplyIf(Transaction, errStr)) {
             result->SetError(NKikimrScheme::StatusPreconditionFailed, errStr);
             return result;
         }
@@ -710,7 +831,15 @@ public:
                     .NotBackupTable();
             }
 
-            if (!context.IsAllowedPrivateTables) {
+            const bool isInternalShadowDataRepair = Transaction.GetInternal()
+                && Transaction.GetOperationType() == NKikimrSchemeOp::ESchemeOpRepairIndexShadowData
+                && AllowShadowData;
+            // A replication config change keeps the impl table layout intact, so an internal
+            // operation may apply it to an index impl table directly (a consistent operation uses
+            // one index version for all its impl tables, see CreateConsistentAlterTable).
+            if (!context.IsAllowedPrivateTables && !isInternalShadowDataRepair &&
+                !(Transaction.GetInternal() && IsReplicationConfigOnlyAlter(alter)))
+            {
                 checks.IsCommonSensePath(); //forbid alter impl index tables outside consistent operation
             }
 
@@ -754,6 +883,11 @@ public:
             }
         }
 
+        if (!checkGeneratedSchema && !context.SS->CheckApplyIf(Transaction, errStr)) {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed, errStr);
+            return result;
+        }
+
         if (!context.SS->CheckLocks(path.Base()->PathId, Transaction, errStr)) {
             result->SetError(NKikimrScheme::StatusMultipleModifications, errStr);
             return result;
@@ -794,9 +928,41 @@ public:
             }
         }
 
+        if (const auto error = CheckCdcActivation(Transaction, path, context); !error.empty()) {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed, error);
+            return result;
+        }
+
+        const auto& replicationConfig = table->ReplicationConfig();
+        const auto replicationPathId = replicationConfig.HasOwnerPathId()
+            ? TPathId::FromProto(replicationConfig.GetOwnerPathId()) : TPathId{};
+        if (alter.HasReplicationConfig()) {
+            const auto& config = alter.GetReplicationConfig();
+            const auto newReplicationPathId = config.HasOwnerPathId()
+                ? TPathId::FromProto(config.GetOwnerPathId()) : TPathId{};
+            if (replicationPathId && replicationPathId != newReplicationPathId
+                && !Transaction.HasExpectedReplicationOwnerPathId())
+            {
+                const auto replicationPath = context.SS->PathsById.find(replicationPathId);
+                // A DROP in progress still owns its tables until the controller
+                // has stopped and SchemeShard has committed deletion of its path.
+                if (!newReplicationPathId || !context.SS->IsLocalId(replicationPathId)
+                    || (replicationPath != context.SS->PathsById.end() && !replicationPath->second->Dropped())) {
+                    result->SetError(NKikimrScheme::StatusPreconditionFailed, "Table is owned by another replication");
+                    return result;
+                }
+            }
+            if (newReplicationPathId && replicationConfig.GetMode() == NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY
+                && !replicationConfig.HasOwnerPathId()) {
+                result->SetError(NKikimrScheme::StatusPreconditionFailed, "Cannot attach a replication to a table that is already read-only");
+                return result;
+            }
+        }
+
         bool hasLegacyReplicationStream = false;
         bool hasSchemaReplicationStream = false;
         bool hasSchemaCdcStream = false;
+        bool hasKeyRangeCdcStream = false;
         if (path.Base()->GetAliveChildren()) {
             for (const auto& [_, childPathId] : path.Base()->GetChildren()) {
                 Y_ABORT_UNLESS(context.SS->PathsById.contains(childPathId));
@@ -809,6 +975,7 @@ public:
                 Y_ABORT_UNLESS(context.SS->CdcStreams.contains(childPathId));
                 const auto& stream = context.SS->CdcStreams.at(childPathId);
                 hasSchemaCdcStream |= stream->SchemaChanges;
+                hasKeyRangeCdcStream |= stream->PartitioningMode == NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange;
 
                 if (!childPath->AsyncReplication.IsDefined()) {
                     continue;
@@ -832,6 +999,12 @@ public:
         }
 
         Y_ABORT_UNLESS(alterData->AlterVersion == table->AlterVersion + 1);
+
+        if (hasKeyRangeCdcStream && alterData->KeyColumnIds.size() > table->KeyColumnIds.size()) {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                "Key columns cannot be added to a table with a key range CDC stream");
+            return result;
+        }
 
         if (hasSchemaCdcStream) {
             for (const auto& family : alterData->PartitionConfigFull().GetColumnFamilies()) {
@@ -858,6 +1031,11 @@ public:
                     result->SetError(NKikimrScheme::StatusPreconditionFailed, "Cannot drop columns of replicated table");
                     return result;
                 }
+            }
+            if (AnyOf(alter.GetColumns(), [](const auto& column) { return column.HasDefaultFromExpression(); })) {
+                result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                    "Cannot set an expression default on replicated table");
+                return result;
             }
         }
 
@@ -888,6 +1066,7 @@ public:
             }
         }
 
+        *alterData->TableDescriptionFull->MutableActivateCdcStreams() = alter.GetActivateCdcStreams();
         table->PrepareAlter(alterData);
         PrepareChanges(OperationId, path.Base(), table, bindingChanges, context);
 
@@ -1342,15 +1521,47 @@ TVector<ISubOperation::TPtr> CreateConsistentAlterTable(TOperationId id, const T
         return {CreateAlterTable(id, tx)};
     }
 
+    if (alter.ActivateCdcStreamsSize()) {
+        if (!path->IsTable()) {
+            return {CreateReject(id, NKikimrScheme::StatusPreconditionFailed, "CDC activation requires a row table")};
+        }
+        // Handoff validates the owner in Propose and applies only to this table.
+        return {CreateAlterTable(id, tx)};
+    }
+
     if (!path->IsTable()) {
         if (path->IsColumnTable()) {
-            if (AnyOf(alter.GetColumns(), [](const auto& column) { return column.HasDefaultFromExpression(); })) {
-                return {CreateReject(id, NKikimrScheme::StatusInvalidParameter,
-                    "Generated columns are not supported in column tables")};
+            for (const auto& column : alter.GetColumns()) {
+                if (column.HasDefaultFromExpression()) {
+                    return {CreateReject(id, NKikimrScheme::StatusInvalidParameter,
+                        column.GetDefaultFromExpression().GetWritable()
+                            ? "DEFAULT expressions are not supported in column tables"
+                            : "Generated columns are not supported in column tables")};
+                }
             }
             return {CreateAlterColumnTable(id, tx)};
         }
         return {CreateAlterTable(id, tx)};
+    }
+
+    // Fence cleanup before creating sub-operations for an index table.
+    if (tx.HasExpectedReplicationOwnerPathId()) {
+        const auto checks = path.Check().NotUnderOperation();
+        if (!checks) {
+            return {CreateReject(id, checks.GetStatus(), checks.GetError())};
+        }
+        const auto table = context.SS->Tables.find(path->PathId);
+        if (table != context.SS->Tables.end()) {
+            if (table->second->AlterData) {
+                return {CreateReject(id, NKikimrScheme::StatusMultipleModifications, "There's another Alter in flight")};
+            }
+            const auto& config = table->second->ReplicationConfig();
+            if (config.HasOwnerPathId()
+                && TPathId::FromProto(config.GetOwnerPathId()) != TPathId::FromProto(tx.GetExpectedReplicationOwnerPathId())) {
+                return {CreateReject(id, NKikimrScheme::StatusSuccess,
+                    "Table is owned by another replication; cleanup skipped")};
+            }
+        }
     }
 
     if (auto result = DropLocalBloomIndexesOnFilterDisable(id, tx, path, context)) {
@@ -1403,18 +1614,32 @@ TVector<ISubOperation::TPtr> CreateConsistentAlterTable(TOperationId id, const T
 
     // Reject overlapping impl-table ALTERs before proposing the index part:
     // it creates the next index version before the table part checks its path.
+    // An internal operation may alter all impl tables of one index at once (e.g. the replication
+    // import marks them as imported in one transaction): the first alter creates the new index
+    // version and the others share it, so the index is legitimately under operation here.
+    const bool indexAlteredByThisOperation = tx.GetInternal()
+        && parent.Base()->LastTxId == id.GetTxId();
     for (const auto& alterPath : {parent, path}) {
-        const auto checks = alterPath.Check();
+        auto checks = alterPath.Check();
         checks.NotUnderDomainUpgrade().IsAtLocalSchemeShard().IsResolved()
-            .NotDeleted().NotUnderDeleting().NotUnderOperation();
+            .NotDeleted().NotUnderDeleting();
+        if (!(indexAlteredByThisOperation && alterPath.Base()->PathId == parent.Base()->PathId)) {
+            checks.NotUnderOperation();
+        }
         if (!checks) {
             return {CreateReject(id, checks.GetStatus(), checks.GetError())};
         }
     }
-    if (context.SS->Indexes.at(parent.Base()->PathId)->AlterData
+    if ((!indexAlteredByThisOperation && context.SS->Indexes.at(parent.Base()->PathId)->AlterData)
         || context.SS->Tables.at(path.Base()->PathId)->AlterData)
     {
         return {CreateReject(id, NKikimrScheme::StatusMultipleModifications, "There's another index table Alter in flight")};
+    }
+
+    // The new index version was already created by the first impl table alter of this operation,
+    // so this one only changes its own table.
+    if (indexAlteredByThisOperation) {
+        return {CreateAlterTable(id, tx)};
     }
 
     TVector<ISubOperation::TPtr> result;

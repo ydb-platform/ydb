@@ -4,14 +4,16 @@
 
 namespace NKikimr::NSchemeShard::NOlap::NAlter {
 
+TConclusionStatus TStandaloneSchemaUpdate::DoRestoreImpl(
+    const TUpdateRestoreContext& context, const TColumnTableInfo::TPtr& alterData) {
+    UpdateSchema = alterData->AlterBody->HasAlterSchema();
+    UpdateTTL = alterData->AlterBody->HasAlterTtlSettings();
+    TargetStandalone = std::make_shared<TStandaloneTable>(context.GetOriginalEntity().GetPathId(), alterData);
+    return TConclusionStatus::Success();
+}
+
 NKikimr::TConclusionStatus TStandaloneSchemaUpdate::DoInitializeImpl(const TUpdateInitializationContext& context) {
     const auto& originalTable = context.GetOriginalEntityAsVerified<TStandaloneTable>();
-    if (const auto& alterData = originalTable.GetTableInfoVerified().AlterData) {
-        UpdateSchema = alterData->AlterBody->HasAlterSchema();
-        UpdateTTL = alterData->AlterBody->HasAlterTtlSettings();
-        TargetStandalone = std::make_shared<TStandaloneTable>(originalTable.GetPathId(), alterData);
-        return TConclusionStatus::Success();
-    }
 
     auto alter = TConverterModifyToAlter().Convert(*context.GetModification());
     if (alter.IsFail()) {
@@ -78,8 +80,8 @@ NKikimr::TConclusionStatus TStandaloneSchemaUpdate::DoInitializeImpl(const TUpda
         }
     }
 
-    if (!CheckTargetSchema(targetSchema)) {
-        return TConclusionStatus::Fail("schema update error: sparsed columns are disabled");
+    if (auto schemaCheck = CheckTargetSchema(targetSchema); schemaCheck.IsFail()) {
+        return schemaCheck;
     }
     auto description = originalTable.GetTableInfoVerified().Description;
     targetSchema.Serialize(*description.MutableSchema());

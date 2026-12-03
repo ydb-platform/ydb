@@ -1,10 +1,11 @@
 #include "streaming_queries.h"
 
 #include <ydb/core/kqp/common/events/script_executions.h>
+#include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/gateway/behaviour/streaming_query/common/utils.h>
 #include <ydb/core/kqp/script_executions/common/kqp_script_executions.h>
 #include <ydb/core/sys_view/common/registry.h>
-#include <ydb/core/sys_view/common/scan_actor_base_impl.h>
+#include <ydb/core/sys_view/scan/scan_actor_base_impl.h>
 
 #include <ydb/library/query_actor/query_actor.h>
 #include <ydb/services/workload_manager/actors/actors.h>
@@ -633,16 +634,16 @@ class TStreamingQueriesScan final: public TScanActorBase<TStreamingQueriesScan> 
             AddString<TSchema::PreviousExecutionIds>([](const TExtractorValue& p) -> const TString& {
                 return p.second.PreviousExecutionIds;
             });
-            AddOptionalString<TSchema::CreatedBy>([](const TExtractorValue& p) {
+            AddOptionalString<TSchema::CreatedBy>([](const TExtractorValue& p) -> const TString& {
                 return p.second.CreatedBy;
             });
-            AddOptionalString<TSchema::ModifiedBy>([](const TExtractorValue& p) {
+            AddOptionalString<TSchema::ModifiedBy>([](const TExtractorValue& p) -> const TString& {
                 return p.second.ModifiedBy;
             });
-            AddOptionalString<TSchema::StartedBy>([](const TExtractorValue& p) {
+            AddOptionalString<TSchema::StartedBy>([](const TExtractorValue& p) -> const TString& {
                 return p.second.StartedBy;
             });
-            AddOptionalString<TSchema::StoppedBy>([](const TExtractorValue& p) {
+            AddOptionalString<TSchema::StoppedBy>([](const TExtractorValue& p) -> const TString& {
                 return p.second.StoppedBy;
             });
             AddOpt<TSchema::CreatedAt, ui64>([](const TExtractorValue& p) -> std::optional<ui64> {
@@ -689,7 +690,7 @@ class TStreamingQueriesScan final: public TScanActorBase<TStreamingQueriesScan> 
         }
 
         template <typename TCol>
-        void AddOptionalString(std::function<TString(const TExtractorValue& p)> textExtractor) {
+        void AddOptionalString(std::function<const TString&(const TExtractorValue& p)> textExtractor) {
             insert({ TCol::ColumnId, [textExtractor](const TExtractorValue& p) {
                         const auto& value = textExtractor(p);
                         return value.empty() ? TCell() : TCell(value.data(), value.size());

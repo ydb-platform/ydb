@@ -35,10 +35,16 @@ struct TFancyGRpcWrapper {
         Stub_ = Ydb::PersQueue::V1::ClusterDiscoveryService::NewStub(Channel_);
     }
 
-    auto PerformRpc(const DiscoverClustersRequest& request, DiscoverClustersResult& result, const TString& authority = {}) {
+    auto PerformRpc(
+            const DiscoverClustersRequest& request, DiscoverClustersResult& result,
+            const TString& authority = {}, const TString& database = {}
+    ) {
         grpc::ClientContext context;
         if (!authority.empty()) {
             context.set_authority(authority.c_str());
+        }
+        if (!database.empty()) {
+            context.AddMetadata("x-ydb-database", std::string(database));
         }
         DiscoverClustersResponse response;
 
@@ -993,30 +999,47 @@ Y_UNIT_TEST_SUITE(TPQCDTest) {
             UNIT_ASSERT_VALUES_EQUAL(ReadClusterNames(result), (TVector<TString>{"dc1", "dc2", "myt"}));
         };
 
-        // Until a Balancer row lists myt, it stays an ordinary cluster.
+        // A balancer list does not make a cluster FNX.
         assertWithMyt({});
         assertWithMyt("localhost");
-
-        {
-            DiscoverClustersRequest request;
-            auto* writeSessionParams = request.add_write_sessions();
-            writeSessionParams->set_topic("topic");
-            writeSessionParams->set_source_id("topic1.log");
-            writeSessionParams->set_preferred_cluster_name("myt");
-            DiscoverClustersResult result;
-            UNIT_ASSERT_VALUES_EQUAL(wrapper.PerformRpc(request, result), Ydb::StatusIds::SUCCESS);
-        }
-
         server.PQClient().UpsertBalancer("logbroker-fnx.yandex.net", "myt", 1);
         wrapper.WaitForExactClustersDataVersion(3);
+        assertWithMyt({});
+        assertWithMyt("logbroker-fnx.yandex.net");
+
+        server.PQClient().RunYqlSchemeQuery("ALTER TABLE `/Root/PQ/Config/V2/Cluster` ADD COLUMN fnx Bool;");
+        server.PQClient().RunYqlDataQuery(
+            "UPDATE `/Root/PQ/Config/V2/Cluster` SET fnx = true WHERE name = \"myt\";\n"
+            "UPSERT INTO `/Root/PQ/Config/V2/Versions` (name, version) "
+            "SELECT name, version + 1 FROM `/Root/PQ/Config/V2/Versions` WHERE name == \"Cluster\";");
+        wrapper.WaitForExactClustersDataVersion(4);
 
         assertOrdinaryOnly("logbroker.yandex.net");
         assertOrdinaryOnly("localhost");
         assertOrdinaryOnly("sas.logbroker.yandex.net");
         assertOrdinaryOnly({});
+        // Reads follow the account, not :authority. Without a database, FNX stays hidden.
+        assertOrdinaryOnly("logbroker-fnx.yandex.net");
+        assertOrdinaryOnly("LOGBROKER-FNX.YANDEX.NET:2135");
 
-        assertWithMyt("logbroker-fnx.yandex.net");
-        assertWithMyt("LOGBROKER-FNX.YANDEX.NET:2135");
+        server.PQClient().RunYqlSchemeQuery(
+            "CREATE TABLE IF NOT EXISTS `/Root/PQ/Config/V2/Account` ("
+            "name Utf8, readClusters Utf8, writeClusters Utf8, version Int64, PRIMARY KEY (name));");
+        server.PQClient().RunYqlDataQuery(
+            "UPSERT INTO `/Root/PQ/Config/V2/Account` (name, readClusters, writeClusters, version) "
+            "VALUES (\"prod\", \"\", \"myt\", 1);");
+        wrapper.WaitForExactClustersDataVersion(5);
+        {
+            DiscoverClustersResult result;
+            UNIT_ASSERT_VALUES_EQUAL(
+                wrapper.PerformRpc(AllOriginalRequest(), result, "localhost", "/Root/prod"),
+                Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(ReadClusterNames(result), (TVector<TString>{"dc1", "dc2", "myt"}));
+            UNIT_ASSERT_VALUES_EQUAL(
+                wrapper.PerformRpc(AllOriginalRequest(), result, "logbroker-fnx.yandex.net"),
+                Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(ReadClusterNames(result), (TVector<TString>{"dc1", "dc2"}));
+        }
 
         {
             DiscoverClustersRequest request;
@@ -1032,15 +1055,18 @@ Y_UNIT_TEST_SUITE(TPQCDTest) {
         }
 
         server.PQClient().UpsertBalancer("logbroker-fnx.yandex.net", "", 2);
-        wrapper.WaitForExactClustersDataVersion(4);
-        // Empty CSV: myt is no longer FNX and is visible for every host.
+        wrapper.WaitForExactClustersDataVersion(6);
+        // Empty CSV leaves the fnx column set, so myt stays hidden.
+        assertOrdinaryOnly("logbroker-fnx.yandex.net");
+        assertOrdinaryOnly({});
+
+        server.PQClient().RunYqlDataQuery(
+            "UPDATE `/Root/PQ/Config/V2/Cluster` SET fnx = false WHERE name = \"myt\";\n"
+            "UPSERT INTO `/Root/PQ/Config/V2/Versions` (name, version) "
+            "SELECT name, version + 1 FROM `/Root/PQ/Config/V2/Versions` WHERE name == \"Cluster\";");
+        wrapper.WaitForExactClustersDataVersion(7);
         assertWithMyt("logbroker-fnx.yandex.net");
         assertWithMyt({});
-
-        server.PQClient().UpsertBalancer("logbroker-fnx.yandex.net", "myt,missing", 3);
-        wrapper.WaitForExactClustersDataVersion(5);
-        assertWithMyt("logbroker-fnx.yandex.net");
-        assertOrdinaryOnly({});
     }
 
     Y_UNIT_TEST(TestGetClustersListWhileTrackerIsWaiting) {
@@ -1228,7 +1254,11 @@ Y_UNIT_TEST_SUITE(TPQCDTest) {
         wrapper.WaitForExactClustersDataVersion(1);
         WaitUntilBalancerTableCreated(server);
 
-        server.PQClient().UpsertBalancer("logbroker-fnx.yandex.net", "dc1,dc2", 1);
+        server.PQClient().RunYqlSchemeQuery("ALTER TABLE `/Root/PQ/Config/V2/Cluster` ADD COLUMN fnx Bool;");
+        server.PQClient().RunYqlDataQuery(
+            "UPDATE `/Root/PQ/Config/V2/Cluster` SET fnx = true;\n"
+            "UPSERT INTO `/Root/PQ/Config/V2/Versions` (name, version) "
+            "SELECT name, version + 1 FROM `/Root/PQ/Config/V2/Versions` WHERE name == \"Cluster\";");
         wrapper.WaitForExactClustersDataVersion(2);
 
         {
@@ -1253,6 +1283,142 @@ Y_UNIT_TEST_SUITE(TPQCDTest) {
             writeSessionParams->set_preferred_cluster_name("dc1");
             DiscoverClustersResult result;
             UNIT_ASSERT_VALUES_EQUAL(wrapper.PerformRpc(request, result), Ydb::StatusIds::BAD_REQUEST);
+        }
+    }
+
+    Y_UNIT_TEST(TestClusterFnxColumnWithoutBalancer) {
+        TPQCDServer server;
+        server.SetNetDataViaFile("::1/128\tdc1");
+        server.Run();
+
+        server.PQClient().InitRoot();
+        server.PQClient().InitDCs();
+        server.WaitUntilHealthy();
+
+        TFancyGRpcWrapper wrapper(server.GrpcPort());
+        wrapper.WaitForExactClustersDataVersion(1);
+
+        server.PQClient().RunYqlSchemeQuery("ALTER TABLE `/Root/PQ/Config/V2/Cluster` ADD COLUMN fnx Bool;");
+        server.PQClient().UpsertCluster("myt", "myt.logbroker.yandex.net", false, true, 1000);
+        wrapper.WaitForExactClustersDataVersion(2);
+        server.PQClient().RunYqlDataQuery(
+            "UPDATE `/Root/PQ/Config/V2/Cluster` SET fnx = true WHERE name = \"myt\";\n"
+            "UPSERT INTO `/Root/PQ/Config/V2/Versions` (name, version) "
+            "SELECT name, version + 1 FROM `/Root/PQ/Config/V2/Versions` WHERE name == \"Cluster\";");
+        wrapper.WaitForExactClustersDataVersion(3);
+
+        {
+            DiscoverClustersResult result;
+            UNIT_ASSERT_VALUES_EQUAL(wrapper.PerformRpc(AllOriginalRequest(), result), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(ReadClusterNames(result), (TVector<TString>{"dc1", "dc2"}));
+        }
+
+        server.PQClient().RunYqlSchemeQuery(
+            "CREATE TABLE IF NOT EXISTS `/Root/PQ/Config/V2/Account` ("
+            "name Utf8, readClusters Utf8, writeClusters Utf8, version Int64, PRIMARY KEY (name));");
+        server.PQClient().RunYqlDataQuery(
+            "UPSERT INTO `/Root/PQ/Config/V2/Account` (name, readClusters, writeClusters, version) "
+            "VALUES (\"prod\", \"dc2,myt\", \"myt\", 1);");
+        wrapper.WaitForExactClustersDataVersion(4);
+        {
+            // myt from readClusters alone is ignored; it is readable through writeClusters.
+            DiscoverClustersResult result;
+            UNIT_ASSERT_VALUES_EQUAL(
+                wrapper.PerformRpc(AllOriginalRequest(), result, {}, "/Root/prod"),
+                Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(ReadClusterNames(result), (TVector<TString>{"dc2", "myt"}));
+        }
+    }
+
+    using TWriteWeights = absl::flat_hash_map<TString, ui64>;
+
+    // Polls the tracker until the account has the expected write lists and weights.
+    static void WaitForAccountWriteWeights(
+        TTestActorRuntime& actorSystem, const TString& account, const TWriteWeights& expected)
+    {
+        TWriteWeights last;
+        for (size_t i = 0; i < 100; ++i) {
+            const TActorId sender = actorSystem.AllocateEdgeActor();
+            actorSystem.Send(new IEventHandle(
+                NPQ::NClusterTracker::MakeClusterTrackerID(),
+                sender,
+                new NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersList()));
+            TAutoPtr<IEventHandle> handle;
+            const auto* event = actorSystem.GrabEdgeEvent<NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersListResponse>(handle);
+            UNIT_ASSERT(event);
+            if (event->Success && event->ClustersList) {
+                const auto it = event->ClustersList->Accounts.find(account);
+                if (it != event->ClustersList->Accounts.end()) {
+                    UNIT_ASSERT(it->second.Write.contains("dc1"));
+                    last = it->second.WriteWeights;
+                    if (last == expected) {
+                        return;
+                    }
+                }
+            }
+            Sleep(TDuration::MilliSeconds(100));
+        }
+        UNIT_FAIL("account " << account << " write weights were not updated, last size " << last.size());
+    }
+
+    Y_UNIT_TEST(TestTrackerReadsAccountWriteWeights) {
+        TPQCDServer server;
+        server.SetNetDataViaFile("::1/128\tdc1");
+        server.Run();
+
+        server.PQClient().InitRoot();
+        server.PQClient().InitDCs();
+        server.WaitUntilHealthy();
+
+        TFancyGRpcWrapper wrapper(server.GrpcPort());
+        wrapper.WaitForExactClustersDataVersion(1);
+
+        // An Account table that CM has not migrated yet: lists are read, weights stay empty.
+        server.PQClient().RunYqlSchemeQuery(
+            "CREATE TABLE IF NOT EXISTS `/Root/PQ/Config/V2/Account` ("
+            "name Utf8, readClusters Utf8, writeClusters Utf8, version Int64, PRIMARY KEY (name));");
+        server.PQClient().RunYqlDataQuery(
+            "UPSERT INTO `/Root/PQ/Config/V2/Account` (name, readClusters, writeClusters, version) "
+            "VALUES (\"prod\", \"dc1,dc2\", \"dc1,dc2\", 1);");
+        wrapper.WaitForExactClustersDataVersion(2);
+        WaitForAccountWriteWeights(server.ActorSystem(), "prod", {});
+
+        server.PQClient().RunYqlSchemeQuery("ALTER TABLE `/Root/PQ/Config/V2/Account` ADD COLUMN writeWeights Utf8;");
+        server.PQClient().RunYqlDataQuery(
+            "UPDATE `/Root/PQ/Config/V2/Account` SET writeWeights = \"dc1:2,dc2:4\", version = 2 "
+            "WHERE name = \"prod\";");
+        wrapper.WaitForExactClustersDataVersion(3);
+        WaitForAccountWriteWeights(server.ActorSystem(), "prod", {{"dc1", 2}, {"dc2", 4}});
+
+        // A change of the weights alone is published too.
+        server.PQClient().RunYqlDataQuery(
+            "UPDATE `/Root/PQ/Config/V2/Account` SET writeWeights = \"dc1:8,dc2:4\" WHERE name = \"prod\";");
+        WaitForAccountWriteWeights(server.ActorSystem(), "prod", {{"dc1", 8}, {"dc2", 4}});
+
+        // A populated Account table without version used to fail the explicit query and keep the cache.
+        // SELECT A.* must do the same instead of parsing a missing column.
+        server.PQClient().RunYqlSchemeQuery("DROP TABLE `/Root/PQ/Config/V2/Account`;");
+        server.PQClient().RunYqlSchemeQuery(
+            "CREATE TABLE `/Root/PQ/Config/V2/Account` ("
+            "name Utf8, readClusters Utf8, writeClusters Utf8, PRIMARY KEY (name));");
+        server.PQClient().RunYqlDataQuery(
+            "UPSERT INTO `/Root/PQ/Config/V2/Account` (name, readClusters, writeClusters) "
+            "VALUES (\"other\", \"dc1\", \"dc1\");\n"
+            "UPSERT INTO `/Root/PQ/Config/V2/Versions` (name, version) "
+            "SELECT name, version + 1 FROM `/Root/PQ/Config/V2/Versions` WHERE name == \"Cluster\";");
+        wrapper.WaitForExactClustersDataVersion(4);
+        WaitForAccountWriteWeights(server.ActorSystem(), "prod", {{"dc1", 8}, {"dc2", 4}});
+        {
+            const TActorId sender = server.ActorSystem().AllocateEdgeActor();
+            server.ActorSystem().Send(new IEventHandle(
+                NPQ::NClusterTracker::MakeClusterTrackerID(),
+                sender,
+                new NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersList()));
+            TAutoPtr<IEventHandle> handle;
+            const auto* event = server.ActorSystem().GrabEdgeEvent<
+                NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersListResponse>(handle);
+            UNIT_ASSERT(event && event->Success && event->ClustersList);
+            UNIT_ASSERT(!event->ClustersList->Accounts.contains("other"));
         }
     }
 

@@ -46,47 +46,34 @@ public:
         const auto& request = eraseTx->GetRequest();
         auto mvccVersion = DataShard.GetMvccVersion(op.Get());
 
-        if (eraseTx->HasDependents()) {
-            NMiniKQL::TEngineHostCounters engineHostCounters;
-            TDataShardUserDb userDb(DataShard, txc.DB, op->GetGlobalTxId(), mvccVersion, engineHostCounters, TAppData::TimeProvider->Now());
-            TDataShardChangeGroupProvider groupProvider(DataShard, txc.DB, /* distributed tx group */ 0);
-            THolder<IDataShardChangeCollector> changeCollector{CreateChangeCollector(DataShard, userDb, groupProvider, txc.DB, request.GetTableId())};
+        // Both the main table and its synchronous index tables may have CDC streams.
+        NMiniKQL::TEngineHostCounters engineHostCounters;
+        TDataShardUserDb userDb(DataShard, txc.DB, op->GetGlobalTxId(), mvccVersion, engineHostCounters, TAppData::TimeProvider->Now());
+        TDataShardChangeGroupProvider groupProvider(DataShard, txc.DB, /* distributed tx group */ 0);
+        THolder<IDataShardChangeCollector> changeCollector{CreateChangeCollector(DataShard, userDb, groupProvider, txc.DB, request.GetTableId())};
 
+        if (!eraseTx->HasDependencies()) {
+            // Main table transaction. It may have no dependents at all when the
+            // expired rows don't map to any index table keys (e.g. rows with
+            // NULL vectors for a vector index), in which case it still erases
+            // all confirmed rows.
             auto presentRows = TDynBitMap().Set(0, request.KeyColumnsSize());
-            if (!Execute(txc, request, presentRows, eraseTx->GetConfirmedRows(), mvccVersion, op->GetGlobalTxId(),
+            if (!Execute(txc, request, presentRows, eraseTx->GetConfirmedRows(), nullptr, mvccVersion, op->GetGlobalTxId(),
                     &userDb, &groupProvider, changeCollector.Get()))
             {
                 return EExecutionStatus::Restart;
             }
-
-            if (!userDb.GetVolatileReadDependencies().empty()) {
-                for (ui64 txId : userDb.GetVolatileReadDependencies()) {
-                    op->AddVolatileDependency(txId);
-                    bool ok = DataShard.GetVolatileTxManager().AttachBlockedOperation(txId, op->GetTxId());
-                    Y_ENSURE(ok, "Unexpected failure to attach " << *op << " to volatile tx " << txId);
-                }
-
-                if (txc.DB.HasChanges()) {
-                    txc.DB.RollbackChanges();
-                }
-                return EExecutionStatus::Continue;
-            }
-
-            if (Pipeline.AddLockDependencies(op, guardLocks)) {
-                if (txc.DB.HasChanges()) {
-                    txc.DB.RollbackChanges();
-                }
-                return EExecutionStatus::Continue;
-            }
-
-            if (changeCollector) {
-                op->ChangeRecords() = std::move(changeCollector->GetCollected());
-            }
-        } else if (eraseTx->HasDependencies()) {
+        } else {
             THashMap<ui64, TDynBitMap> presentRows;
+            THashMap<ui64, TVector<ui32>> mainRowIndexes;
             for (const auto& dependency : eraseTx->GetDependencies()) {
                 Y_ENSURE(!presentRows.contains(dependency.GetShardId()));
                 presentRows.emplace(dependency.GetShardId(), DeserializeBitMap<TDynBitMap>(dependency.GetPresentRows()));
+
+                if (dependency.MainRowIndexesSize()) {
+                    const auto& indexes = dependency.GetMainRowIndexes();
+                    mainRowIndexes.emplace(dependency.GetShardId(), TVector<ui32>(indexes.begin(), indexes.end()));
+                }
             }
 
             for (const auto& [_, readSets] : op->InReadSets()) {
@@ -96,20 +83,38 @@ public:
                     Y_ENSURE(presentRows.contains(rs.Origin));
 
                     auto confirmedRows = DeserializeBitMap<TDynBitMap>(body.GetConfirmedRows());
-                    if (!Execute(txc, request, presentRows.at(rs.Origin), confirmedRows, mvccVersion, op->GetGlobalTxId())) {
+                    const TVector<ui32>* rowIndexes = mainRowIndexes.FindPtr(rs.Origin);
+                    if (!Execute(txc, request, presentRows.at(rs.Origin), confirmedRows, rowIndexes, mvccVersion,
+                            op->GetGlobalTxId(), &userDb, &groupProvider, changeCollector.Get()))
+                    {
                         return EExecutionStatus::Restart;
                     }
                 }
             }
+        }
 
-            if (Pipeline.AddLockDependencies(op, guardLocks)) {
-                if (txc.DB.HasChanges()) {
-                    txc.DB.RollbackChanges();
-                }
-                return EExecutionStatus::Continue;
+        if (!userDb.GetVolatileReadDependencies().empty()) {
+            for (ui64 txId : userDb.GetVolatileReadDependencies()) {
+                op->AddVolatileDependency(txId);
+                bool ok = DataShard.GetVolatileTxManager().AttachBlockedOperation(txId, op->GetTxId());
+                Y_ENSURE(ok, "Unexpected failure to attach " << *op << " to volatile tx " << txId);
             }
-        } else {
-            Y_ENSURE(false, "Invalid distributed erase tx: " << eraseTx->GetBody().ShortDebugString());
+
+            if (txc.DB.HasChanges()) {
+                txc.DB.RollbackChanges();
+            }
+            return EExecutionStatus::Continue;
+        }
+
+        if (Pipeline.AddLockDependencies(op, guardLocks)) {
+            if (txc.DB.HasChanges()) {
+                txc.DB.RollbackChanges();
+            }
+            return EExecutionStatus::Continue;
+        }
+
+        if (changeCollector) {
+            op->ChangeRecords() = std::move(changeCollector->GetCollected());
         }
 
         BuildResult(op, NKikimrTxDataShard::TEvProposeTransactionResult::COMPLETE);
@@ -121,11 +126,12 @@ public:
     }
 
     bool Execute(TTransactionContext& txc, const NKikimrTxDataShard::TEvEraseRowsRequest& request,
-            const TDynBitMap& presentRows, const TDynBitMap& confirmedRows, const TRowVersion& mvccVersion,
+            const TDynBitMap& presentRows, const TDynBitMap& confirmedRows, const TVector<ui32>* mainRowIndexes,
+            const TRowVersion& mvccVersion,
             ui64 globalTxId,
-            TDataShardUserDb* userDb = nullptr,
-            TDataShardChangeGroupProvider* groupProvider = nullptr,
-            IDataShardChangeCollector* changeCollector = nullptr)
+            TDataShardUserDb* userDb,
+            TDataShardChangeGroupProvider* groupProvider,
+            IDataShardChangeCollector* changeCollector)
     {
         const ui64 tableId = request.GetTableId();
         const TTableId fullTableId(DataShard.GetPathOwnerId(), tableId);
@@ -143,7 +149,10 @@ public:
         bool pageFault = false;
         bool commitAdded = false;
         Y_FOR_EACH_BIT(i, presentRows) {
-            if (!confirmedRows.Test(i)) {
+            const ui32 mainRow = mainRowIndexes
+                ? mainRowIndexes->at(row)
+                : static_cast<ui32>(i);
+            if (!confirmedRows.Test(mainRow)) {
                 ++row;
                 continue;
             }
@@ -196,6 +205,7 @@ public:
 
             if (!volatileDependencies.empty() || volatileOrdered) {
                 txc.DB.UpdateTx(tableInfo.LocalTid, NTable::ERowOp::Erase, key, {}, globalTxId);
+                DataShard.UpdateHnswIndex(tableInfo.LocalTid, NTable::ERowOp::Erase, keyCells.GetCells(), {}, txc.DB, mvccVersion, globalTxId);
                 DataShard.GetConflictsCache().GetTableCache(tableInfo.LocalTid).AddUncommittedWrite(keyCells.GetCells(), globalTxId, txc.DB);
                 if (!commitAdded && userDb) {
                     // Make sure we see our own changes on further iterations
@@ -204,6 +214,7 @@ public:
                 }
             } else {
                 txc.DB.Update(tableInfo.LocalTid, NTable::ERowOp::Erase, key, {}, mvccVersion);
+                DataShard.UpdateHnswIndex(tableInfo.LocalTid, NTable::ERowOp::Erase, keyCells.GetCells(), {}, txc.DB, mvccVersion);
                 DataShard.GetConflictsCache().GetTableCache(tableInfo.LocalTid).RemoveUncommittedWrites(keyCells.GetCells(), txc.DB);
             }
         }

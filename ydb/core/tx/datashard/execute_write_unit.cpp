@@ -12,6 +12,65 @@
 namespace NKikimr {
 namespace NDataShard {
 
+// Adds optional Count/Rows/Bytes fields of src on top of dst (both absent in dst stay absent).
+template <typename T>
+static void MergeOpStats(T& dst, const T& src) {
+    if (src.HasCount()) {
+        dst.SetCount(src.GetCount() + (dst.HasCount() ? dst.GetCount() : 0));
+    }
+    if (src.HasRows()) {
+        dst.SetRows(src.GetRows() + (dst.HasRows() ? dst.GetRows() : 0));
+    }
+    if (src.HasBytes()) {
+        dst.SetBytes(src.GetBytes() + (dst.HasBytes() ? dst.GetBytes() : 0));
+    }
+}
+
+// Adds the statistics of already applied (duplicate) operations on top of the fresh
+// statistics of the newly applied operations: the writer never saw the replies of the
+// lost deliveries, so the reply of a partially duplicate batch must report the sum.
+// PerShardStats of the lost delivery are not merged: FillExecutionStats is invoked on
+// the reply before it is sent and clears PerShardStats, filling in only the current
+// shard, so merged entries would never reach the writer anyway.
+static void MergeDuplicateTxStats(NKikimrQueryStats::TTxStats& dst, const NKikimrQueryStats::TTxStats& src) {
+    Y_ENSURE(src.TableAccessStatsSize() <= 1);
+    if (src.TableAccessStatsSize() == 1) {
+        const auto& srcTable = src.GetTableAccessStats(0);
+        auto* dstTable = dst.MutableTableAccessStats(0);
+        if (srcTable.HasSelectRow()) {
+            MergeOpStats(*dstTable->MutableSelectRow(), srcTable.GetSelectRow());
+        }
+        if (srcTable.HasSelectRange()) {
+            MergeOpStats(*dstTable->MutableSelectRange(), srcTable.GetSelectRange());
+        }
+        if (srcTable.HasUpdateRow()) {
+            MergeOpStats(*dstTable->MutableUpdateRow(), srcTable.GetUpdateRow());
+        }
+        if (srcTable.HasEraseRow()) {
+            MergeOpStats(*dstTable->MutableEraseRow(), srcTable.GetEraseRow());
+        }
+        if (srcTable.HasAffectedRows()) {
+            dstTable->SetAffectedRows(srcTable.GetAffectedRows() + (dstTable->HasAffectedRows() ? dstTable->GetAffectedRows() : 0));
+        }
+    }
+
+    if (src.HasLocksBrokenAsBreaker()) {
+        dst.SetLocksBrokenAsBreaker(src.GetLocksBrokenAsBreaker() + (dst.HasLocksBrokenAsBreaker() ? dst.GetLocksBrokenAsBreaker() : 0));
+    }
+    if (src.HasLocksBrokenAsVictim()) {
+        dst.SetLocksBrokenAsVictim(src.GetLocksBrokenAsVictim() + (dst.HasLocksBrokenAsVictim() ? dst.GetLocksBrokenAsVictim() : 0));
+    }
+    for (ui64 id : src.GetBreakerQuerySpanIds()) {
+        dst.AddBreakerQuerySpanIds(id);
+    }
+    for (ui64 id : src.GetDeferredBreakerQuerySpanIds()) {
+        dst.AddDeferredBreakerQuerySpanIds(id);
+    }
+    for (ui32 id : src.GetDeferredBreakerNodeIds()) {
+        dst.AddDeferredBreakerNodeIds(id);
+    }
+}
+
 class TExecuteWriteUnit : public TExecutionUnit {
 public:
     TExecuteWriteUnit(TDataShard& self, TPipeline& pipeline)
@@ -117,11 +176,8 @@ public:
         return otherLocksBroken.size();
     }
 
-    // Status, Issues, TxStats — replayed on a duplicate delivery.
     static TString SerializeWriteSeqNumResult(const NKikimrDataEvents::TEvWriteResult& record) {
-        NKikimrDataEvents::TEvWriteResult stored;
-        stored.SetStatus(record.GetStatus());
-        *stored.MutableIssues() = record.GetIssues();
+        NKikimrDataEvents::TWriteSeqNumResult stored;
         if (record.HasTxStats()) {
             *stored.MutableTxStats() = record.GetTxStats();
         }
@@ -130,200 +186,77 @@ public:
         return serialized;
     }
 
-    // Replay the stored result; STATUS_COMPLETED if missing or corrupt.
-    static void FillDuplicateWriteResult(const TWriteSeqNumState& state, NKikimrDataEvents::TEvWriteResult& record) {
-        NKikimrDataEvents::TEvWriteResult stored;
-        if (state.SerializedResult.empty()) {
-            record.SetStatus(NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
-        } else if (stored.ParseFromString(state.SerializedResult)) {
-            record.SetStatus(stored.GetStatus());
-            record.MutableIssues()->Swap(stored.MutableIssues());
-            if (stored.HasTxStats()) {
-                record.MutableTxStats()->Swap(stored.MutableTxStats());
-            }
-        } else {
-            // Only possible via a buggy migration peer; degrade to a bare success.
-            LOG_WARN_S(*TlsActivationContext, NKikimrServices::TX_DATASHARD,
-                "Failed to parse stored write result for writer " << state.WriterIndex
-                << " seq num " << state.WriteSeqNum);
-            record.SetStatus(NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
-        }
-    }
-
-    // Validates this write's position in its writer's chain; on success records the new
-    // position for ApplyLocks to persist. Returns a status when the operation must stop here.
+    // Classify the whole request on copies of the logical locks. ApplyLocks only
+    // publishes these updates after every fresh operation has executed successfully.
     std::optional<EExecutionStatus> CheckWriteSeqNum(
-            TWriteOperation* writeOp, TSetupSysLocks& guardLocks) {
+            TWriteOperation* writeOp, TSetupSysLocks& guardLocks, bool allowAncestorLocks) {
+        writeOp->DuplicateWriteOpIdxs.clear();
+        writeOp->DuplicateTxStats.clear();
         const auto& operations = writeOp->GetWriteTx()->GetOperations();
-
-        // Determine the writer index from the first operation that has a WriteSeqNum.
-        ui64 writerIndex = 0;
-        bool hasWriteSeqNum = false;
-        for (const auto& op : operations) {
-            if (op.GetWriteSeqNum().WriteSeqNum) {
-                writerIndex = op.GetWriteSeqNum().WriterIndex;
-                hasWriteSeqNum = true;
-                break;
-            }
-        }
-        if (!hasWriteSeqNum) {
+        if (operations.empty() || !operations.front().GetWriteSeqNum().WriteSeqNum) {
             return std::nullopt;
         }
-        auto& seqNumUpdate = guardLocks.WriteSeqNumUpdate.Emplace(writerIndex);
-
-        const ui64 tabletId = DataShard.TabletID();
-        auto lock = guardLocks.Lock;
-        Y_ENSURE(lock);
-
-        if (auto other = lock->FindOtherWriter(writerIndex)) {
-            writeOp->SetError(NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST, TStringBuilder()
-                << "Multiple writers per lock are not supported: lock already has writer "
-                << *other << ", got " << writerIndex);
+        if (!allowAncestorLocks && AnyOf(operations, [](const auto& op) { return !op.GetAncestors().empty(); })) {
+            writeOp->SetError(NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST,
+                "Ancestor operations require EnableDataShardLocksTransferOnSplit");
             return EExecutionStatus::Executed;
         }
-
-        // Group operations by DataShard: per-group min/max requested seqnum.
-        // A DataShard of 0 in the operation means the current shard; treat non-zero as ancestor.
-        // We normalize: treat 0 and tabletId as the same (current shard).
-        struct TShardSeqNums {
-            ui64 MinRequested = 0;
-            ui64 MaxRequested = 0;
-            bool isDuplicate = false;
-        };
-        THashMap<ui64, TShardSeqNums> shard2seqnums;
-        for (const auto& op : operations) {
-            const ui64 requested = op.GetWriteSeqNum().WriteSeqNum;
-            if (!requested) {
+        // TPipeline::BuildOperation validates that all operations have WSNs with the same WriterIndex.
+        const ui64 writerIndex = operations.front().GetWriteSeqNum().WriterIndex;
+        auto& update = guardLocks.WriteSeqNumUpdate.Emplace(writerIndex, guardLocks.SysLocksTable.AvailableAncestorLocks());
+        ui64 minWriteSeqNum = operations.front().GetWriteSeqNum().WriteSeqNum;
+        THashSet<TString> replayedResults;
+        for (size_t index = 0; index < operations.size(); ++index) {
+            const auto& op = operations[index];
+            auto result = update.StageOperation(guardLocks.Lock.Get(), DataShard.TabletID(),
+                op.GetAncestors(), op.GetWriteSeqNum().WriteSeqNum, op.GetTableId().PathId);
+            using EStatus = TLocksUpdate::TWriteSeqNumUpdate::EStatus;
+            if (result.Status == EStatus::AncestorLimit) {
+                // Publish only the rejection. None of this request's staged paths
+                // or row operations may be applied, including its valid prefix.
+                guardLocks.WriteSeqNumUpdate.Clear();
+                writeOp->SetError(NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN, result.Error);
+                if (!guardLocks.SysLocksTable.RejectAncestorLimit()) {
+                    return EExecutionStatus::Executed;
+                }
+                DataShard.SubscribeNewLocks();
+                writeOp->SetWaitCompletionFlag(true);
+                return EExecutionStatus::ExecutedNoMoreRestarts;
+            }
+            if (result.Status != EStatus::Fresh && result.Status != EStatus::Duplicate) {
+                auto status = NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST;
+                if (result.Status == EStatus::LocksBroken) {
+                    status = NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN;
+                } else if (result.Status == EStatus::WrongShardState) {
+                    status = NKikimrDataEvents::TEvWriteResult::STATUS_WRONG_SHARD_STATE;
+                }
+                writeOp->SetError(status, result.Error);
+                guardLocks.WriteSeqNumUpdate.Clear();
+                return EExecutionStatus::Executed;
+            }
+            minWriteSeqNum = Min(minWriteSeqNum, op.GetWriteSeqNum().WriteSeqNum);
+            if (result.Status != EStatus::Duplicate) {
                 continue;
             }
-            const ui64 shardId = op.GetOriginalShard();
-            const ui64 shardKey = (shardId == 0 || shardId == tabletId) ? 0 : shardId;
-
-            auto& seqnums = shard2seqnums[shardKey];
-            if (!seqnums.MinRequested) {
-                seqnums.MinRequested = requested;
-            }
-            if (seqnums.MaxRequested && requested != seqnums.MaxRequested + 1) {
-                writeOp->SetError(NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST, TStringBuilder()
-                    << "Uncommitted write seq nums must be ascending and contiguous within one request, got "
-                    << writerIndex << ":" << seqnums.MaxRequested << " followed by "
-                    << writerIndex << ":" << requested
-                    << " for DataShard " << shardKey);
-                return EExecutionStatus::Executed;
-            }
-            seqnums.MaxRequested = requested;
-        }
-
-        // For each shard, determine current seqnum and classify as duplicate/stale/continuation.
-        TMaybe<ui64> duplicateDataShard; // the group to use for the duplicate response (current shard preferred)
-
-        for (auto& [shardKey, seqnums] : shard2seqnums) {
-            ui64 current = 0;
-            if (shardKey == 0) {
-                // Current shard
-                current = lock->GetWriteSeqNum(writerIndex);
-            } else {
-                // Ancestor shard
-                if (lock->GetWriteSeqNum(writerIndex) != 0) {
-                    writeOp->SetError(NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST,
-                        TStringBuilder() << "Ancestor shard " << shardKey
-                        << " write " << writerIndex << ":" << seqnums.MaxRequested
-                        << " not allowed after current shard writes");
+            writeOp->DuplicateWriteOpIdxs.insert(index);
+            if (!result.SerializedResult.empty() && replayedResults.insert(result.SerializedResult).second) {
+                NKikimrDataEvents::TWriteSeqNumResult stored;
+                if (!stored.ParseFromString(result.SerializedResult)) {
+                    writeOp->SetError(NKikimrDataEvents::TEvWriteResult::STATUS_INTERNAL_ERROR, TStringBuilder()
+                        << "Failed to parse stored write result for writer " << writerIndex
+                        << " seq num " << op.GetWriteSeqNum().WriteSeqNum << " at shard " << DataShard.TabletID());
+                    guardLocks.WriteSeqNumUpdate.Clear();
                     return EExecutionStatus::Executed;
                 }
-                auto ancestorIt = lock->GetAncestorLocks().find(shardKey);
-                if (ancestorIt == lock->GetAncestorLocks().end()) {
-                    writeOp->SetError(NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST, TStringBuilder()
-                        << "Ancestor shard " << shardKey << " not found in lock " << guardLocks.LockTxId);
-                    return EExecutionStatus::Executed;
-                }
-                for (const auto& [idx, state] : ancestorIt->second.WriteSeqNumStates) {
-                    if (idx == writerIndex) {
-                        current = state.WriteSeqNum;
-                    } else {
-                        writeOp->SetError(NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST,
-                            TStringBuilder() << "Ancestor shard " << shardKey
-                            << " has another writer: " << idx
-                            << " for lock id: " << guardLocks.LockTxId
-                            << " (requested write: " << writerIndex << ":" << seqnums.MaxRequested << ")");
-                        return EExecutionStatus::Executed;
-                    }
-                }
-            }
-
-            if (seqnums.MaxRequested == current) {
-                // Duplicate
-                seqnums.isDuplicate = true;
-                if (shardKey == 0) {
-                    duplicateDataShard = 0; // prefer current shard
-                } else if (!duplicateDataShard) {
-                    duplicateDataShard = shardKey;
-                }
-            } else if (seqnums.MaxRequested < current) {
-                // Stale
-                writeOp->SetError(NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST,
-                    TStringBuilder() << "Uncommitted write " << writerIndex << ":" << seqnums.MaxRequested
-                    << " for DataShard " << shardKey << " is already applied, writer is at " << current);
-                return EExecutionStatus::Executed;
-            } else {
-                // Continuation: verify no gap
-                if (seqnums.MinRequested != current + 1) {
-                    writeOp->SetError(NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST,
-                        TStringBuilder() << "Uncommitted write " << writerIndex << ":" << seqnums.MinRequested
-                        << " for DataShard " << shardKey
-                        << " must continue the writer chain at " << (current + 1)
-                        << ", writer is at " << current);
-                    return EExecutionStatus::Executed;
+                if (stored.HasTxStats()) {
+                    writeOp->DuplicateTxStats.push_back(stored.GetTxStats());
                 }
             }
         }
-
-        if (duplicateDataShard) {
-            // TODO: merge results from different shards with duplicate ops.
-            auto res = std::make_unique<NEvents::TDataEvents::TEvWriteResult>();
-            res->Record.SetOrigin(tabletId);
-            res->Record.SetTxId(writeOp->GetTxId());
-            res->Record.SetIsDuplicate(true);
-
-            const TWriteSeqNumState* stored = nullptr;
-            if (*duplicateDataShard == 0) {
-                stored = lock->FindWriteSeqNumState(writerIndex);
-            } else {
-                stored = lock->FindAncestorWriteSeqNumState(*duplicateDataShard, writerIndex);
-            }
-            Y_ENSURE(stored);
-            FillDuplicateWriteResult(*stored, res->Record);
-            writeOp->DuplicateOpsResult = std::move(res);
-
-            // mark duplicate operations as such
-            for (size_t iOp = 0; iOp < operations.size(); ++iOp) {
-                const auto& op = operations[iOp];
-                if (!op.GetWriteSeqNum().WriteSeqNum) {
-                    continue;
-                }
-                const ui64 shardId = op.GetOriginalShard();
-                const ui64 shardKey = (shardId == 0 || shardId == tabletId) ? 0 : shardId;
-                if (shard2seqnums.at(shardKey).isDuplicate) {
-                    writeOp->DuplicateWriteOpIdxs.insert(iOp);
-                }
-            }
-        }
-
-        // All continuations: track max per group for ApplyLocks to persist.
-        for (const auto& [shardId, seqnums] : shard2seqnums) {
-            if (!seqnums.isDuplicate) {
-                if (shardId == 0) {
-                    seqNumUpdate.SetWriteSeqNum = seqnums.MaxRequested;
-                } else {
-                    seqNumUpdate.SetAncestorWriteSeqNums.emplace(shardId, seqnums.MaxRequested);
-                }
-            } else {
-                if (shardId == 0) {
-                    seqNumUpdate.ThisShardDuplicateWrite = true;
-                } else {
-                    seqNumUpdate.AncestorShardsWithDuplicateWrites.insert(shardId);
-                }
-            }
+        // StageOperation requires ancestor operations to precede current ones.
+        // Only a pure current request proves the writer has finished every ancestor.
+        if (operations.front().GetAncestors().empty()) {
+            update.GcWriteSeqNum = minWriteSeqNum;
         }
         return std::nullopt;
     }
@@ -348,7 +281,7 @@ public:
             }
 
             writeResult.AddTxLock(lock.LockId, lock.DataShard, lock.Generation, lock.Counter, lock.SchemeShard, lock.PathId, lock.HasWrites,
-                lock.WriterIndex, lock.WriteSeqNum);
+                lock.WriterIndex, lock.WriteSeqNum, lock.CreatedOn);
 
             YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::TX_DATASHARD, "Add lock",
                 {"result", writeResult.Record.GetTxLocks().rbegin()->ShortDebugString()});
@@ -366,7 +299,7 @@ public:
             const ui64 requested = op.GetWriteSeqNum().WriteSeqNum;
             if (requested) {
                 writerIndex = op.GetWriteSeqNum().WriterIndex;
-                const ui64 ds = op.GetOriginalShard();
+                const ui64 ds = op.GetAncestors().empty() ? 0 : op.GetAncestors().front();
                 if (ds == 0 || ds == tabletId) {
                     hasCurrentShardSeqNum = true;
                     if (requested > maxCurrentShardRequested) {
@@ -380,7 +313,7 @@ public:
         if (hasCurrentShardSeqNum && !hasAncestorShardSeqNum) {
             for (const auto& lock : locks) {
                 Y_ENSURE(lock.IsError()
-                             || (lock.WriterIndex == writerIndex && lock.WriteSeqNum == maxCurrentShardRequested),
+                             || (lock.WriterIndex == writerIndex && lock.WriteSeqNum >= maxCurrentShardRequested),
                          "Uncommitted write " << writerIndex << ":" << maxCurrentShardRequested
                          << " reported lock with " << lock.WriterIndex << ":" << lock.WriteSeqNum);
             }
@@ -388,7 +321,7 @@ public:
     }
 
     void StoreWriteSeqNumResult(TWriteOperation* writeOp, TSetupSysLocks& guardLocks, ILocksDb* db) {
-        if (!guardLocks.WriteSeqNumUpdate) {
+        if (!guardLocks.WriteSeqNumUpdate || !guardLocks.WriteSeqNumUpdate->Applied) {
             return;
         }
         auto& update = *guardLocks.WriteSeqNumUpdate;
@@ -399,16 +332,12 @@ public:
         }
 
         auto serialized = SerializeWriteSeqNumResult(writeOp->GetWriteResult()->Record);
-        if (update.SetWriteSeqNum) {
-            const auto& seqNum = *update.SetWriteSeqNum;
-            if (lock->GetWriteSeqNum(update.WriterIndex) == seqNum) {
+        for (const auto& branch : update.Branches) {
+            if (branch.Key.Owner == DataShard.TabletID()) {
                 lock->SetWriteSeqNumResult(update.WriterIndex, serialized, db);
-            }
-        }
-        for (const auto& [shardId, seqNum] : update.SetAncestorWriteSeqNums) {
-            auto* state = lock->FindAncestorWriteSeqNumState(shardId, update.WriterIndex);
-            if (state && state->WriteSeqNum == seqNum) {
-                lock->SetAncestorWriteSeqNumResult(shardId, update.WriterIndex, serialized, db);
+            } else {
+                lock->SetAncestorBranchResult(branch.Key, update.WriterIndex, branch.Branch.ShardsPath,
+                    branch.Branch.WriteSeqNum, serialized, db);
             }
         }
     }
@@ -569,6 +498,9 @@ public:
         DataShard.GetConflictsCache().GetTableCache(localTid).RemoveAllUncommittedWrites(txc.DB);
 
         txc.DB.Truncate(localTid);
+        if (!DataShard.GetUserTables().at(tableId)->HnswIndexes.empty()) {
+            txc.DB.OnCommit([self = &DataShard, localTid] { self->InvalidateHnswTable(localTid); });
+        }
 
         // Unlike the schema TRUNCATE (see truncate_unit.cpp), the snapshot low watermark is
         // deliberately left alone. Reads of the issuing transaction carry the MVCC version pinned
@@ -819,7 +751,9 @@ public:
                     return EExecutionStatus::Executed;
                 };
 
-                switch (DataShard.SysLocksTable().EnsureCurrentLock()) {
+                const bool hasWriteSeqNum = !writeTx->GetOperations().empty()
+                    && writeTx->GetOperations().front().GetWriteSeqNum().WriteSeqNum;
+                switch (DataShard.SysLocksTable().EnsureCurrentLock(!hasWriteSeqNum)) {
                     case EEnsureCurrentLock::Success:
                         // Lock is valid, we may continue with reads and side-effects
                         break;
@@ -846,11 +780,17 @@ public:
                         return abortLock();
 
                     case EEnsureCurrentLock::Missing:
-                        Y_ENSURE(false, "unreachable");
+                        Y_ENSURE(hasWriteSeqNum);
+                        break;
                 }
 
-                if (auto status = CheckWriteSeqNum(writeOp, guardLocks)) {
+                if (auto status = CheckWriteSeqNum(writeOp, guardLocks, allowAncestorLocks)) {
                     return *status;
+                }
+                // Create a missing physical lock after WSN validation; discard staged updates on failure.
+                if (hasWriteSeqNum && !guardLocks.Lock && sysLocks.EnsureCurrentLock() != EEnsureCurrentLock::Success) {
+                    guardLocks.WriteSeqNumUpdate.Clear();
+                    return abortLock();
                 }
             }
 
@@ -863,9 +803,13 @@ public:
                 }
             };
 
+            const bool requireReadOnlyLocks = op->IsReadOnly() || op->HasFlag(TTxFlags::ReadOnlyPrepare);
+
             auto [validated, brokenLocks] = op->HasVolatilePrepareFlag()
-                                                ? KqpValidateVolatileTx(sysLocks, kqpLocks, useGenericReadSets, txId, op->DelayedInReadSets(), awaitingDecisions, outReadSets, allowAncestorLocks)
-                                                : KqpValidateLocks(sysLocks, kqpLocks, useGenericReadSets, inReadSets, allowAncestorLocks);
+                ? KqpValidateVolatileTx(sysLocks, kqpLocks, useGenericReadSets, txId,
+                    op->DelayedInReadSets(), awaitingDecisions, outReadSets, allowAncestorLocks, requireReadOnlyLocks)
+                : KqpValidateLocks(sysLocks, kqpLocks, useGenericReadSets, inReadSets,
+                    allowAncestorLocks, requireReadOnlyLocks);
 
             if (!validated) {
                 YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::TX_DATASHARD, "TExecuteWriteUnit::Execute: aborting because locks are not valid",
@@ -1032,13 +976,10 @@ public:
 
             const auto& counters = userDb.GetCounters();
             KqpUpdateDataShardStatCounters(DataShard, counters);
-            if (!writeOp->DuplicateOpsResult) {
-                KqpFillTxStats(DataShard, counters, *writeResult->Record.MutableTxStats());
-            } else {
-                writeResult->Record.SetIsDuplicate(true);
-                // TODO: merge stats from duplicate and non-duplicate ops.
-                writeResult->Record.MutableTxStats()->CopyFrom(
-                    writeOp->DuplicateOpsResult->Record.GetTxStats());
+            auto* txStats = writeResult->Record.MutableTxStats();
+            KqpFillTxStats(DataShard, counters, *txStats);
+            for (const auto& stats : writeOp->DuplicateTxStats) {
+                MergeDuplicateTxStats(*txStats, stats);
             }
 
             StoreWriteSeqNumResult(writeOp, guardLocks, &locksDb);

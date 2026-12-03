@@ -2,11 +2,96 @@
 #include <ydb/core/tx/schemeshard/schemeshard_generated_column_utils.h>
 #include <ydb/core/tx/schemeshard/index/index_utils.h>
 
+#include <ydb/core/base/domain.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/persqueue/public/utils.h>
 
 namespace NKikimr {
 namespace NTableIndex {
+
+ui64 GetHnswPostingPartitionLimit(const NSchemeShard::TSubDomainInfo& domain,
+        const NKikimrSchemeOp::TTableDescription& levelTable) {
+    const auto& limits = domain.GetSchemeLimits();
+    const ui64 used = domain.GetShardsInside() - domain.GetBackupShards();
+    const ui64 levelShards = NSchemeShard::TTableInfo::ShardsToCreate(levelTable);
+    if (used >= limits.MaxShards || levelShards >= limits.MaxShards - used) {
+        return 0;
+    }
+    return Min(limits.MaxShardsInPath, limits.MaxShards - used - levelShards);
+}
+
+void ConfigureHnswPostingPartitions(const NSchemeShard::TTableInfo::TPtr& baseTable,
+        const Ydb::Table::KMeansTreeSettings& settings, ui64 maxPartitions,
+        NKikimrSchemeOp::TTableDescription& posting) {
+    if (posting.SplitBoundarySize() || posting.HasUniformPartitionsCount()
+            || !settings.clusters() || !settings.levels() || !settings.settings().vector_dimension()) {
+        return;
+    }
+    ui64 firstLeaf = 1;
+    ui64 leaves = settings.clusters();
+    for (ui32 level = 1; level < settings.levels(); ++level) {
+        if (leaves > (NKMeans::PostingParentFlag - firstLeaf) / settings.clusters()) {
+            return;
+        }
+        firstLeaf += leaves;
+        leaves *= settings.clusters();
+    }
+    if (firstLeaf >= NKMeans::PostingParentFlag || leaves > NKMeans::PostingParentFlag - firstLeaf) {
+        return;
+    }
+    auto* policy = posting.MutablePartitionConfig()->MutablePartitioningPolicy();
+    if (policy->GetMaxPartitionsCount()) {
+        maxPartitions = Min<ui64>(maxPartitions, policy->GetMaxPartitionsCount());
+    }
+    const auto& baseParts = baseTable->GetPartitions();
+    if (baseParts.empty() || !maxPartitions) {
+        return;
+    }
+    // Planning estimate, not a memory grant: scan input, graph vector copies,
+    // links and per-row bookkeeping. Real size/skew is checked after upload.
+    const ui64 bytesPerRow = 3ull * settings.settings().vector_dimension() * sizeof(float)
+        + 512 + 2ull * (settings.settings().has_m() ? settings.settings().m() : 16) * sizeof(ui32) + 64;
+    const ui64 rows = baseTable->GetStats().Aggregated.RowCount;
+    const ui64 bytes = rows > Max<ui64>() / bytesPerRow ? Max<ui64>() : rows * bytesPerRow;
+    const ui64 targetBytes = policy->GetSizeToSplit() ? policy->GetSizeToSplit() : 2_GB;
+    // Keep tiny/unknown tables compact even when the base has many empty
+    // partitions; expose base-shard parallelism once there is useful work.
+    const ui64 parallelParts = rows / baseParts.size() >= 10000 ? baseParts.size() : 1;
+    const ui64 desired = Max<ui64>(parallelParts, Max<ui64>(policy->GetMinPartitionsCount(),
+        bytes ? 1 + (bytes - 1) / targetBytes : 1));
+    // A bounded initial layout; later size splits handle skew and large leaves.
+    constexpr ui64 MaxInitialPartitions = 32;
+    if (policy->GetMinPartitionsCount() > Min(maxPartitions, MaxInitialPartitions)) {
+        return; // Preserve an explicitly requested larger minimum.
+    }
+    const ui64 parts = Min<ui64>(Min(maxPartitions, MaxInitialPartitions), Min<ui64>(desired,
+        leaves > Max<ui64>() / baseParts.size() ? Max<ui64>() : leaves * baseParts.size()));
+    if (parts <= 1) {
+        return;
+    }
+    if (parts <= leaves) {
+        for (ui64 i = 1; i < parts; ++i) {
+            const ui64 parent = NKMeans::SetPostingParentFlag(firstLeaf + leaves / parts * i + leaves % parts * i / parts);
+            posting.AddSplitBoundary()->SetSerializedKeyPrefix(TSerializedCellVec::Serialize({TCell::Make(parent)}));
+        }
+    } else {
+        for (ui64 leaf = 0; leaf < leaves; ++leaf) {
+            const ui64 parent = NKMeans::SetPostingParentFlag(firstLeaf + leaf);
+            if (leaf) {
+                posting.AddSplitBoundary()->SetSerializedKeyPrefix(TSerializedCellVec::Serialize({TCell::Make(parent)}));
+            }
+            const ui64 slices = parts / leaves + (leaf < parts % leaves);
+            for (ui64 slice = 1; slice < slices; ++slice) {
+                const auto& baseEnd = baseParts[slice * baseParts.size() / slices - 1]->EndOfRange;
+                const TSerializedCellVec key(baseEnd);
+                TVector<TCell> cells{TCell::Make(parent)};
+                cells.insert(cells.end(), key.GetCells().begin(), key.GetCells().end());
+                posting.AddSplitBoundary()->SetSerializedKeyPrefix(TSerializedCellVec::Serialize(cells));
+            }
+        }
+    }
+    policy->SetMinPartitionsCount(Max<ui64>(policy->GetMinPartitionsCount(), parts));
+}
 
 bool IsCompactFulltextIndex(NKikimrSchemeOp::EIndexType indexType) {
     return indexType == NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact
@@ -25,7 +110,8 @@ TIndexObjectCounts GetIndexObjectCounts(const NKikimrSchemeOp::TIndexCreationCon
         case NKikimrSchemeOp::EIndexTypeGlobalAsync:
         case NKikimrSchemeOp::EIndexTypeGlobalUnique:
             break;
-        case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree: {
+        case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree:
+        case NKikimrSchemeOp::EIndexTypeGlobalHnsw: {
             const bool prefixVectorIndex = indexDesc.GetKeyColumnNames().size() > 1;
             res.IndexTableCount = (prefixVectorIndex ? 3 : 2);
             res.SequenceCount = (prefixVectorIndex ? 1 : 0);
@@ -139,6 +225,21 @@ TTableColumns ExtractInfo(const NSchemeShard::TTableInfo::TPtr &tableInfo) {
     return result;
 }
 
+void FilterIndexTableTierIds(NKikimrSchemeOp::TPartitionConfig& config) {
+    if (!config.HasCompactionPolicy()) {
+        return;
+    }
+    THashSet<ui32> familyIds{0}; // The default family can be implicit.
+    for (const auto& family : config.GetColumnFamilies()) {
+        familyIds.insert(family.GetId());
+    }
+    for (auto& generation : *config.MutableCompactionPolicy()->MutableGeneration()) {
+        if (!familyIds.contains(generation.GetTierId())) {
+            generation.ClearTierId();
+        }
+    }
+}
+
 namespace {
 
 NKikimrSchemeOp::TPartitionConfig PartitionConfigForIndexes(
@@ -148,12 +249,6 @@ NKikimrSchemeOp::TPartitionConfig PartitionConfigForIndexes(
     // KIKIMR-6687
     NKikimrSchemeOp::TPartitionConfig result;
 
-    if (baseTablePartitionConfig.HasNamedCompactionPolicy()) {
-        result.SetNamedCompactionPolicy(baseTablePartitionConfig.GetNamedCompactionPolicy());
-    }
-    if (baseTablePartitionConfig.HasCompactionPolicy()) {
-        result.MutableCompactionPolicy()->CopyFrom(baseTablePartitionConfig.GetCompactionPolicy());
-    }
     // skip optional uint64 FollowerCount = 3;
     if (baseTablePartitionConfig.HasExecutorCacheSize()) {
         result.SetExecutorCacheSize(baseTablePartitionConfig.GetExecutorCacheSize());
@@ -176,18 +271,33 @@ NKikimrSchemeOp::TPartitionConfig PartitionConfigForIndexes(
     if (baseTablePartitionConfig.HasPipelineConfig()) {
         result.MutablePipelineConfig()->CopyFrom(baseTablePartitionConfig.GetPipelineConfig());
     }
-    if (baseTablePartitionConfig.ColumnFamiliesSize()) {
-        // Indexes don't need column families unless it's the default column family
-        for (const auto& family : baseTablePartitionConfig.GetColumnFamilies()) {
-            const bool isDefaultFamily = (
-                (!family.HasId() && !family.HasName()) ||
-                (family.HasId() && family.GetId() == 0) ||
-                (family.HasName() && family.GetName() == "default"));
-            if (isDefaultFamily) {
-                result.AddColumnFamilies()->CopyFrom(family);
-            }
+    for (const auto& family : baseTablePartitionConfig.GetColumnFamilies()) {
+        const bool isDefaultFamily = (
+            (!family.HasId() && !family.HasName()) ||
+            (family.HasId() && family.GetId() == 0) ||
+            (family.HasName() && family.GetName() == "default"));
+        if (isDefaultFamily) {
+            result.AddColumnFamilies()->CopyFrom(family);
         }
     }
+    // Resolve presets before filtering their generation-to-family references.
+    if (baseTablePartitionConfig.HasNamedCompactionPolicy()) {
+        const auto& name = baseTablePartitionConfig.GetNamedCompactionPolicy();
+        const auto* preset = HasAppData() && !name.empty()
+            ? AppData()->DomainsInfo->NamedCompactionPolicies.FindPtr(name) : nullptr;
+        if (preset) {
+            (*preset)->Serialize(*result.MutableCompactionPolicy());
+        } else {
+            // Keep an unresolved name for normal CREATE validation.
+            result.SetNamedCompactionPolicy(name);
+        }
+    } else if (baseTablePartitionConfig.HasCompactionPolicy()) {
+        result.MutableCompactionPolicy()->CopyFrom(baseTablePartitionConfig.GetCompactionPolicy());
+    } else if (HasAppData()) {
+        // Older tables may have no stored policy. Derive their index from the domain default.
+        AppData()->DomainsInfo->GetDefaultUserTablePolicy()->Serialize(*result.MutableCompactionPolicy());
+    }
+    FilterIndexTableTierIds(result);
     if (baseTablePartitionConfig.HasResourceProfile()) {
         result.SetResourceProfile(baseTablePartitionConfig.GetResourceProfile());
     }
@@ -1071,7 +1181,13 @@ TVector<NKikimrSchemeOp::TTableDescription> CalcIndexImplTables(
         impl.push_back(CalcImplTableDesc(baseTable, implTableColumns, userIndexDesc, uniqueKeySize));
         break;
     }
-    case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree: {
+    case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree:
+    case NKikimrSchemeOp::EIndexTypeGlobalHnsw: {
+        // Backup metadata can reach this path before index validation. Let the
+        // caller reject materialization when no vector column was specified.
+        if (indexColumns.KeyColumns.empty()) {
+            break;
+        }
         const bool prefixVectorIndex = indexDesc.GetKeyColumnNames().size() > 1;
         NKikimrSchemeOp::TTableDescription levelTableDesc, postingTableDesc, prefixTableDesc;
         if (static_cast<int>(indexDesc.IndexImplTableDescriptionsSize()) == 2 + static_cast<int>(prefixVectorIndex)) {
@@ -1081,8 +1197,12 @@ TVector<NKikimrSchemeOp::TTableDescription> CalcIndexImplTables(
                 prefixTableDesc = indexDesc.GetIndexImplTableDescriptions(NTableIndex::NKMeans::PrefixTablePosition);
             }
         }
+        auto postingDataColumns = indexDataColumns;
+        if (indexType == NKikimrSchemeOp::EIndexTypeGlobalHnsw) {
+            postingDataColumns.insert(indexColumns.KeyColumns.back());
+        }
         impl.push_back(CalcVectorKmeansTreeLevelImplTableDesc(basePartitionConfig, levelTableDesc));
-        impl.push_back(CalcVectorKmeansTreePostingImplTableDesc(baseTable, basePartitionConfig, indexDataColumns, postingTableDesc));
+        impl.push_back(CalcVectorKmeansTreePostingImplTableDesc(baseTable, basePartitionConfig, postingDataColumns, postingTableDesc));
         if (prefixVectorIndex) {
             const THashSet<TString> prefixKeys{indexDesc.GetKeyColumnNames().begin(), indexDesc.GetKeyColumnNames().end() - 1};
             const auto implTableColumns = CalcTableImplDescription(indexType, baseTableColumns, indexColumns);

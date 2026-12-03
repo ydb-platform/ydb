@@ -1220,6 +1220,34 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         )", {{NKikimrScheme::StatusInvalidParameter, "used by generated column 'v'"}});
     }
 
+    Y_UNIT_TEST(AlterCannotAddStoredGeneratedColumnWithoutBackfill) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        EnableGeneratedColumns(runtime);
+
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "a" Type: "Int32" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns {
+                Name: "sum"
+                Type: "Int32"
+                DefaultFromExpression {
+                    ExprText: "a + 1"
+                    Stored: true
+                    DependencyColumnNames: ["a"]
+                }
+            }
+        )", {{NKikimrScheme::StatusInvalidParameter, "Adding STORED GENERATED columns is not supported"}});
+        UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "sum"));
+    }
+
     Y_UNIT_TEST(AlterAddStoredGeneratedColumnFeatureFlagDisabled) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);

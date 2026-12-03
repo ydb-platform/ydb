@@ -10,23 +10,6 @@ namespace NKikimr::NStorage {
             TBridgePileId singleBridgePileId, const TNodeWardenConfig& nwConfig, bool allowUnformatted,
             IOutputStream *out, const char *name);
 
-    // generate set of mandatory pile ids for quorum
-    THashSet<TBridgePileId> GetMandatoryPileIds(const NKikimrBlobStorage::TStorageConfig& config,
-            const THashSet<TBridgePileId>& pileIdQuorumOverride) {
-        THashSet<TBridgePileId> mandatoryPileIds;
-        if (pileIdQuorumOverride) { // we are requested to process quorum from specific pile
-            mandatoryPileIds = pileIdQuorumOverride;
-        } else if (config.HasClusterState()) {
-            const auto& clusterState = config.GetClusterState();
-            for (size_t i = 0; i < clusterState.PerPileStateSize(); ++i) {
-                if (NBridge::PileStateTraits(clusterState.GetPerPileState(i)).RequiresConfigQuorum) {
-                    mandatoryPileIds.insert(TBridgePileId::FromPileIndex(i));
-                }
-            }
-        }
-        return mandatoryPileIds;
-    }
-
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
     static THashMap<TBridgePileId, THashMap<TString, std::tuple<ui32, ui32>>> PrepareStatusMap(
@@ -99,7 +82,7 @@ namespace NKikimr::NStorage {
                 disks.emplace_back(nodeId, drive.GetPath(), std::nullopt /*guid*/);
             }
         });
-        return HasConfigQuorum(config, disks, singleBridgePileId, nwConfig, false, out);
+        return HasConfigQuorum(config, disks, singleBridgePileId, nwConfig, nullptr, out);
     }
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -323,10 +306,11 @@ namespace NKikimr::NStorage {
     }
 
     bool HasConfigQuorum(const NKikimrBlobStorage::TStorageConfig& config, std::span<TSuccessfulDisk> successful,
-            TBridgePileId singleBridgePileId, const TNodeWardenConfig& nwConfig, bool mindPrev, TStringStream *out) {
+            TBridgePileId singleBridgePileId, const TNodeWardenConfig& nwConfig, const NKikimrBlobStorage::TStorageConfig *prev,
+            TStringStream *out) {
         return HasDiskQuorum(config, successful, singleBridgePileId, nwConfig, out, "new") &&
             HasStorageQuorum(config, successful, singleBridgePileId, nwConfig, true, out, "new").value_or(true) &&
-            (!mindPrev || !config.HasPrevConfig() || HasStorageQuorum(config.GetPrevConfig(), successful,
+            (!prev || HasStorageQuorum(*prev, successful,
                 singleBridgePileId, nwConfig, false, out, "prev").value_or(true));
     }
 

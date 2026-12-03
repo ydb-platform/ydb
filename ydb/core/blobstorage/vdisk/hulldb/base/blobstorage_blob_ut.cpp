@@ -13,21 +13,19 @@ namespace NKikimr {
 
     Y_UNIT_TEST_SUITE(TBlobStorageDiskBlob) {
 
-        Y_UNIT_TEST(CreateFromDistinctParts) {
+        void TestCreateFromDistinctParts(ui8 totalParts) {
             for (auto addHeader1 : {EBlobHeaderMode::OLD_HEADER, EBlobHeaderMode::NO_HEADER, EBlobHeaderMode::XXH3_64BIT_HEADER}) {
                 for (auto addHeader2 : {EBlobHeaderMode::OLD_HEADER, EBlobHeaderMode::NO_HEADER, EBlobHeaderMode::XXH3_64BIT_HEADER}) {
-                    const ui8 totalParts = MaxTotalPartCount;
                     const ui32 partSize = 6;
                     const ui64 fullDataSize = partSize;
-                    const char *data[totalParts] = {
-                        "111111",
-                        "222222",
-                        "333333",
-                        "444444",
-                        "555555",
-                        "666666",
-                        "777777",
-                    };
+                    if (totalParts > 8 && (addHeader1 == EBlobHeaderMode::OLD_HEADER
+                            || addHeader2 == EBlobHeaderMode::OLD_HEADER)) {
+                        continue;
+                    }
+                    std::array<TString, TErasureType::MaxTotalParts> data;
+                    for (ui8 i = 0; i < totalParts; ++i) {
+                        data[i] = TString(partSize, '1' + i);
+                    }
 
                     for (ui32 mask = 1; mask < (1 << totalParts); ++mask) {
                         std::array<TRope, MaxTotalPartCount> partsData;
@@ -35,7 +33,7 @@ namespace NKikimr {
                         NMatrix::TVectorType parts(0, totalParts);
                         for (ui8 i = 0; i < totalParts; ++i) {
                             if (mask >> i & 1) {
-                                partsData[numParts++] = TRope(TString(data[i], partSize));
+                                partsData[numParts++] = TRope(data[i]);
                                 parts.Set(i);
                             }
                         }
@@ -48,7 +46,7 @@ namespace NKikimr {
                             if (mask >> i & 1) {
                                 const ui8 partId = i + 1;
                                 TRope blobBuffer = TDiskBlob::Create(fullDataSize, partId, totalParts,
-                                    TRope(TString(data[i], partSize)), Arena, addHeader2, std::nullopt);
+                                    TRope(data[i]), Arena, addHeader2, std::nullopt);
                                 TDiskBlob blob(&blobBuffer, NMatrix::TVectorType::MakeOneHot(i, totalParts), GType, TLogoBlobID(0, 0, 0, 0, fullDataSize, 0));
                                 m.Add(blob);
                             }
@@ -56,6 +54,70 @@ namespace NKikimr {
 
                         UNIT_ASSERT_EQUAL(buffer, m.CreateDiskBlob(Arena, addHeader1));
                     }
+                }
+            }
+        }
+
+        Y_UNIT_TEST(CreateFromDistinctParts) {
+            TestCreateFromDistinctParts(7);
+        }
+
+        Y_UNIT_TEST(CreateFromDistinctPartsBlock82) {
+            TestCreateFromDistinctParts(10);
+        }
+
+        Y_UNIT_TEST(CreateContiguous) {
+            for (EBlobHeaderMode blobHeaderMode : {EBlobHeaderMode::OLD_HEADER, EBlobHeaderMode::NO_HEADER, EBlobHeaderMode::XXH3_64BIT_HEADER}) {
+                const size_t headerSize = TDiskBlob::GetBlobHeaderSize(blobHeaderMode);
+                for (size_t size = 1; size <= TDiskBlob::MaxContiguousBlobSize + 16; ++size) {
+                    for (bool withChecksum : {false, true}) {
+                        TString data = TString::Uninitialized(size);
+                        for (size_t i = 0; i < size; ++i) {
+                            data.Detach()[i] = static_cast<char>(i * 31 + size);
+                        }
+                        // the part may consist of several chunks
+                        TRope part(data.substr(0, size / 3));
+                        part.Insert(part.End(), TRope(data.substr(size / 3)));
+                        std::optional<ui64> checksum;
+                        if (withChecksum) {
+                            checksum = TDiskBlob::CalculateChecksum(part);
+                        }
+
+                        const ui8 totalParts = 3;
+                        const ui8 partId = 2;
+                        TRope buf = TDiskBlob::Create(size, partId, totalParts, std::move(part), Arena, blobHeaderMode,
+                            checksum);
+                        UNIT_ASSERT_VALUES_EQUAL(buf.GetSize(), size + headerSize);
+                        if (size + headerSize <= TDiskBlob::MaxContiguousBlobSize) {
+                            UNIT_ASSERT(buf.IsContiguous());
+                        }
+
+                        TDiskBlob blob(&buf, NMatrix::TVectorType::MakeOneHot(partId - 1, totalParts), GType,
+                            TLogoBlobID(0, 0, 0, 0, size, 0));
+                        ui32 numParts = 0;
+                        for (TDiskBlob::TPartIterator it = blob.begin(), e = blob.end(); it != e; ++it) {
+                            UNIT_ASSERT_VALUES_EQUAL(it.GetPartId(), partId);
+                            UNIT_ASSERT_VALUES_EQUAL(it.GetPart().ConvertToString(), data);
+                            ++numParts;
+                        }
+                        UNIT_ASSERT_VALUES_EQUAL(numParts, 1);
+                    }
+                }
+            }
+        }
+
+        Y_UNIT_TEST(CreateContiguousBig) {
+            for (EBlobHeaderMode blobHeaderMode : {EBlobHeaderMode::OLD_HEADER, EBlobHeaderMode::NO_HEADER, EBlobHeaderMode::XXH3_64BIT_HEADER}) {
+                for (size_t size : {1000, 4096, 16379, 16384, 30000}) {
+                    TString data = TString::Uninitialized(size);
+                    for (size_t i = 0; i < size; ++i) {
+                        data.Detach()[i] = static_cast<char>(i * 31 + size);
+                    }
+                    TRope buf = TDiskBlob::CreateContiguous(size, 1, 1, TRope(data), Arena, blobHeaderMode, std::nullopt);
+                    UNIT_ASSERT_VALUES_EQUAL(buf.GetSize(), size + TDiskBlob::GetBlobHeaderSize(blobHeaderMode));
+                    UNIT_ASSERT(buf.IsContiguous());
+                    TRope same = TDiskBlob::Create(size, 1, 1, TRope(data), Arena, blobHeaderMode, std::nullopt);
+                    UNIT_ASSERT_EQUAL(buf, same);
                 }
             }
         }

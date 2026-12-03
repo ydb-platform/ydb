@@ -13,6 +13,7 @@
 #include <util/generic/hash.h>
 
 #include <optional>
+#include <variant>
 
 namespace NKikimr::NReplication::NController {
 
@@ -42,14 +43,12 @@ struct TEvPrivate {
         EvAllowCreateStream,
         EvRequestDropStream,
         EvAllowDropStream,
-        EvPrepareAttachDst,
-        EvPrepareAttachDstResult,
         EvRestoreSession,
         EvBootPersistedWorkers,
-        EvCompleteDstAttachment,
         EvUpdateYdbProxy,
         EvCancelCreateStream,
         EvCancelDropStream,
+        EvExpireWorkerLag,
 
         EvEnd,
     };
@@ -161,27 +160,12 @@ struct TEvPrivate {
 
     struct TEvCreateDstResult: public TGenericSchemeResult<TEvCreateDstResult, EvCreateDstResult> {
         const TPathId DstPathId;
+        const bool WaitingImport = false;
 
-        explicit TEvCreateDstResult(ui64 rid, ui64 tid, const TPathId& dstPathId);
+        explicit TEvCreateDstResult(ui64 rid, ui64 tid, const TPathId& dstPathId, bool waitingImport);
         explicit TEvCreateDstResult(ui64 rid, ui64 tid, NKikimrScheme::EStatus status, const TString& error);
         TString ToString() const override;
     };
-
-    struct TEvPrepareAttachDst: public TEventLocal<TEvPrepareAttachDst, EvPrepareAttachDst> {
-        const ui64 ReplicationId;
-        const ui64 TargetId;
-        const TPathId DstPathId;
-
-        explicit TEvPrepareAttachDst(ui64 rid, ui64 tid, const TPathId& dstPathId);
-        TString ToString() const override;
-    };
-
-    struct TEvPrepareAttachDstResult: public TEventLocal<TEvPrepareAttachDstResult, EvPrepareAttachDstResult> {
-        TEvPrepareAttachDstResult() = default;
-        TString ToString() const override;
-    };
-
-    struct TEvCompleteDstAttachment: public TEventLocal<TEvCompleteDstAttachment, EvCompleteDstAttachment> {};
 
     struct TEvUpdateYdbProxy: public TEventLocal<TEvUpdateYdbProxy, EvUpdateYdbProxy> {
         const TActorId YdbProxy;
@@ -222,6 +206,8 @@ struct TEvPrivate {
         explicit TEvUpdateTenantNodes(const TString& tenant);
         TString ToString() const override;
     };
+
+    struct TEvExpireWorkerLag: public TEventLocal<TEvExpireWorkerLag, EvExpireWorkerLag> {};
 
     struct TEvProcessQueues: public TEventLocal<TEvProcessQueues, EvProcessQueues> {
     };
@@ -315,7 +301,10 @@ struct TEvPrivate {
     };
 
     struct TEvDescribeTargetsResult: public TEventLocal<TEvDescribeTargetsResult, EvDescribeTargetsResult> {
-        using TResult = THashMap<ui64, std::optional<NYdb::NTable::TDescribeTableResult>>;
+        using TTableResult = std::optional<NYdb::NTable::TDescribeTableResult>;
+        using TTopicLagMs = std::optional<ui64>;
+        using TTargetResult = std::variant<TTableResult, TTopicLagMs>;
+        using TResult = THashMap<ui64, TTargetResult>;
 
         const TActorId Sender;
         const ui64 ReplicationId;

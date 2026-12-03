@@ -8,7 +8,7 @@ FORK_SUBTESTS()
 
 SPLIT_FACTOR(400)
 
-REQUIREMENTS(cpu:2)
+REQUIREMENTS(cpu:1)
 IF (SANITIZER_TYPE == "thread")
     SIZE(LARGE)
     INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
@@ -35,6 +35,7 @@ YQL_LAST_ABI_VERSION()
 
 SRCS(
     counters_ut.cpp
+    explicit_message_groups_ut.cpp
     pqtablet_mock.cpp
     internals_ut.cpp
     inflight_limiter_ut.cpp

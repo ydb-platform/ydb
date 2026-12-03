@@ -29,6 +29,9 @@
 #include "params.h"
 
 #include <condition_variable>
+#include <atomic>
+#include <stdexcept>
+#include <cstdint>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -458,6 +461,12 @@ namespace similarity {
         virtual void LoadIndex(const string &location) override;
 
         Hnsw(bool PrintProgress, const Space<dist_t> &space, const ObjectVector &data);
+        void SetBuildCancellation(const std::atomic<bool>* cancelled) { BuildCancellation_ = cancelled; }
+        void CheckBuildCancellation() const {
+            if (BuildCancellation_ && BuildCancellation_->load(std::memory_order_relaxed)) {
+                throw std::runtime_error("HNSW build cancelled");
+            }
+        }
         void CreateIndex(const AnyParams &IndexParams) override;
 
         ~Hnsw();
@@ -469,6 +478,12 @@ namespace similarity {
         void SearchWithEf(KNNQuery<dist_t> *query, size_t efSearch) const;
 
         void SetQueryTimeParams(const AnyParams &) override;
+
+        // Portable links over caller-owned data, restored without construction.
+        size_t GetMaxM() const { return maxM_; }
+        size_t GetMaxM0() const { return maxM0_; }
+        void SaveTopology(std::ostream& output) const;
+        void LoadTopology(std::istream& input, uint32_t connectivity, uint64_t maxBytes);
 
     private:
         typedef std::vector<HnswNode *> ElementList;
@@ -499,6 +514,7 @@ namespace similarity {
         }
 
 
+        void OptimizeIndex();
         void SaveOptimizedIndex(std::ostream& output);
         void LoadOptimizedIndex(std::istream& input);
 
@@ -548,6 +564,7 @@ namespace similarity {
 
         mutable mutex ElListGuard_;
         mutable mutex MaxLevelGuard_;
+        const std::atomic<bool>* BuildCancellation_ = nullptr;
         ElementList ElList_;
 
         int vectorlength_ = 0;

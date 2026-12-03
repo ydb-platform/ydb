@@ -1,6 +1,6 @@
 #pragma once
 
-#include <ydb/core/kqp/common/result_set_format/kqp_result_set_format_settings.h>
+#include <ydb/core/kqp/common/result_set_format/settings/settings.h>
 #include <ydb/core/kqp/query_data/kqp_prepared_query.h>
 #include <yql/essentials/core/yql_data_provider.h>
 #include <yql/essentials/public/udf/udf_data_type.h>
@@ -210,6 +210,15 @@ private:
     mutable TPartitionedParamMap PartitionedParams;
 
 public:
+    struct TCreatedTable {
+        TString Path;
+        ui64 CreateTxId;
+    };
+
+private:
+    THashMap<TString, TCreatedTable> CreatedTables;
+
+public:
     using TPtr = std::shared_ptr<TQueryData>;
 
     TQueryData(const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry,
@@ -232,6 +241,14 @@ public:
     void AddTxResults(ui32 txIndex, TVector<TKqpExecuterTxResult>&& results);
     void AddTxHolders(TVector<TKqpPhyTxHolder::TConstPtr>&& holders);
 
+    void RememberCreatedTable(TString logicalPath, TCreatedTable table) {
+        CreatedTables.insert_or_assign(std::move(logicalPath), std::move(table));
+    }
+
+    const TCreatedTable* FindCreatedTable(const TString& logicalPath) const {
+        return CreatedTables.FindPtr(logicalPath);
+    }
+
     bool AddShardParam(ui64 shardId, const TString& name, NKikimr::NMiniKQL::TType* type, NKikimr::NMiniKQL::TUnboxedValueVector&& value);
     void ClearPrunedParams();
     NYql::NDqProto::TData GetShardParam(ui64 shardId, const TString& name);
@@ -252,6 +269,7 @@ public:
         NMiniKQL::TTypeEnvironment& txTypeEnv);
     void CreateKqpValueMap(const TKqpPhyTxHolder::TConstPtr& tx);
 
+    static void ValidateNoPgParameters(const NProtoBuf::Map<TBasicString<char>, Ydb::TypedValue>& params);
     void ParseParameters(const google::protobuf::Map<TBasicString<char>, Ydb::TypedValue>& params);
 
     TTypedUnboxedValue GetTxResult(ui32 txIndex, ui32 resultIndex);

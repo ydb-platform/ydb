@@ -103,16 +103,6 @@ void TColumnShard::Handle(TEvTxProxySchemeCache::TEvWatchNotifyUpdated::TPtr& ev
     const auto* msg = ev->Get();
     YDB_LOG_DEBUG("",
         {"notifySubdomain", msg->PathId});
-    const bool domainPathBecameKnown = SpaceWatcher->SubDomainPath.empty() && !msg->Path.empty();
-    SpaceWatcher->SubDomainPath = msg->Path;
-    if (domainPathBecameKnown) {
-        for (auto& [_, validation] : ColumnConstraintValidators) {
-            if (validation.WaitingForDomain) {
-                ctx.Send(validation.WaitingForDomain.release());
-            }
-        }
-    }
-
     const auto& domainState = msg->Result->GetPathDescription().GetDomainDescription().GetDomainState();
     const bool outOfSpace = domainState.GetDiskQuotaExceeded();
     const bool smallBlobsQuotaExceeded = domainState.GetSmallBlobsQuotaExceeded();

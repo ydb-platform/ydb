@@ -543,10 +543,10 @@ private:
 
     struct TColumnConstraintValidation {
         TSchemeShardLocalPathId PathId;
-        std::pair<ui64, ui64> SeqNo;
+        TMessageSeqNo SeqNo;
         TActorId ActorId;
-        bool Started = false;
-        std::unique_ptr<IEventHandle> WaitingForDomain = {};
+
+        void Stop(TColumnShard& shard) const;
     };
 
     THashMap<ui64, TColumnConstraintValidation> ColumnConstraintValidators;

@@ -875,7 +875,7 @@ Y_UNIT_TEST_SUITE(KqpOlapSetNotNull) {
         f.CheckRows("[[1u;\"filled\"]]");
     }
 
-    Y_UNIT_TEST(ValidationWaitsForDatabasePathAfterReboot) {
+    Y_UNIT_TEST(ValidationResolvesDatabaseBeforeDomainWatchAfterReboot) {
         auto controller = NYDBTest::TControllers::RegisterCSControllerGuard<NYDBTest::NColumnShard::TController>();
         TFixture f(ETableKind::Column, true, 1);
         f.Success("UPSERT INTO `/Root/t` (k, v) VALUES (1u, 'one'u);");
@@ -905,25 +905,16 @@ Y_UNIT_TEST_SUITE(KqpOlapSetNotNull) {
         auto snapshot = runtime.AddObserver<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>([&](auto& ev) {
             const auto* request = ev->Get();
             if (requests && request->TableIds.size() == 1 && request->TableIds.front() == tableId) {
-                UNIT_ASSERT(domainUpdate.empty());
+                UNIT_ASSERT(!domainUpdate.empty());
                 UNIT_ASSERT_VALUES_EQUAL(request->DatabaseName, "/Root");
                 acquired = true;
             }
         });
 
-        auto alter = f.Kikimr.RunInThreadPool([&] {
-            return f.Client.ExecuteQuery(SetNotNull, NQuery::TTxControl::NoTx()).GetValueSync();
-        });
-
-        runtime.WaitFor("validation requested before the database path arrives", [&] { return requests != 0; });
-        runtime.SimulateSleep(TDuration::Seconds(1));
+        f.Success(SetNotNull, true);
         UNIT_ASSERT_VALUES_EQUAL(requests, 1u);
-        UNIT_ASSERT(!acquired);
-        UNIT_ASSERT(!alter.HasValue());
-        domainUpdate.Stop().Unblock();
-        const auto result = runtime.WaitFuture(alter);
-        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         UNIT_ASSERT(acquired);
+        domainUpdate.Stop().Unblock();
     }
 
     Y_UNIT_TEST(UnavailableSnapshotServiceReleasesWriteBarrier) {

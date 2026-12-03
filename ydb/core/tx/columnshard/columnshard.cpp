@@ -52,10 +52,7 @@ void TColumnShard::CleanupActors(const TActorContext& ctx) {
     StopLocalDbBackup(ctx);
 
     for (const auto& [_, validator] : ColumnConstraintValidators) {
-        if (validator.ActorId) {
-            OperationsManager->UnsubscribeFromWriteCompletion(validator.ActorId);
-            ctx.Send(validator.ActorId, new TEvents::TEvPoisonPill);
-        }
+        validator.Stop(*this);
     }
 
     ColumnConstraintValidators.clear();

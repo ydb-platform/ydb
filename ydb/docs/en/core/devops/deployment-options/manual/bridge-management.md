@@ -147,7 +147,7 @@ Adding a pile allocates its storage and synchronizes bridged data without stoppi
 
     Wait until the `Conversion from non-bridged cluster is in progress, piles can't be added yet` message and any pending `ADD` or `REMOVE` operations disappear.
 
-2. If every existing static node already has its pile name assigned, skip this step. Otherwise, assign the names before adding the new pile to `bridge_config`.
+2. If every existing node already has its pile name assigned, skip this step. Otherwise, assign the names before adding the new pile to `bridge_config`.
 
     Fetch the current configuration:
 
@@ -169,13 +169,15 @@ Adding a pile allocates its storage and synchronizes bridged data without stoppi
         # ... update all other existing static nodes in the same way
     ```
 
+    For every existing dynamic node, specify its current pile in the `ydbd server` command-line option, for example `--bridge-pile-name pile-a`. Dynamic nodes are not listed in `hosts`.
+
     Apply the static-node configuration change:
 
     ```bash
     {{ ydb-cli }} -e grpc://<node>:2135 -y admin cluster config replace -f config.yaml
     ```
 
-    Perform a [rolling restart](../../../maintenance/manual/node_restarting.md) of every static node whose settings changed. Do not add the new pile to `bridge_config` until the restart is complete.
+    Perform a [rolling restart](../../../maintenance/manual/node_restarting.md) of every static and dynamic node whose settings changed. Do not add the new pile to `bridge_config` until the restart is complete.
 
 3. Fetch the current configuration again to use its current version:
 
@@ -250,8 +252,6 @@ Adding a pile allocates its storage and synchronizes bridged data without stoppi
     The pile enters `NOT_SYNCHRONIZED`, synchronizes in the background, and then automatically becomes `SYNCHRONIZED`. Wait for this state with [bridge list](#list).
 
 7. Start the new pile's dynamic nodes by adding the `--bridge-pile-name pile-b` option to the `ydbd server` command along with the other startup options.
-
-    In a converted cluster, dynamic nodes can omit `--bridge-pile-name` to register in the original pile, even after another pile has been added. Specify the pile name for every dynamic node in any other pile. If the original pile has been removed or the cluster was created with multiple piles, specify the pile name for every dynamic node.
 
 8. Perform a [rolling restart](../../../maintenance/manual/node_restarting.md) of the first (original) pile's dynamic nodes, for example `pile-a`.
 

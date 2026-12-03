@@ -504,6 +504,9 @@ Y_UNIT_TEST_SUITE(TSchemeShardInfoTypesTest) {
         TTieringPolicyTestEnv env;
         auto table = MakeTieringPolicyTable();
         auto& config = *table.MutablePartitionConfig();
+        auto* defaultFamily = config.AddColumnFamilies();
+        defaultFamily->SetId(0);
+        defaultFamily->MutableStorageConfig();
         config.MutableTiers(1)->MutableFamily()->ClearId();
         config.AddColumnFamilies()->SetName("warm");
         table.MutableColumns(2)->SetFamilyName("warm");
@@ -552,6 +555,9 @@ Y_UNIT_TEST_SUITE(TSchemeShardInfoTypesTest) {
         flags.SetEnableRowTableZstdCompression(true);
         flags.SetEnableTableCacheModes(true);
         auto table = MakeTieringPolicyTable();
+        auto* defaultFamily = table.MutablePartitionConfig()->AddColumnFamilies();
+        defaultFamily->SetId(0);
+        defaultFamily->MutableStorageConfig();
         auto* warm = table.MutablePartitionConfig()->MutableTiers(0)->MutableFamily();
         warm->SetColumnCodec(NKikimrSchemeOp::ColumnCodecZSTD);
         warm->SetColumnCodecLevel(4);

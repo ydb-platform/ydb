@@ -1046,7 +1046,7 @@ namespace {
                 conf.Layout.SeparateDescriptorCollection = false;
                 auto writer = DescriptorChannelWriterConf(mainChannel);
 
-                const bool separate = mainChannel != 1 || !placement.KeyIndexInDescriptor || !placement.GroupIndexesInDescriptor;
+                const bool separate = mainChannel != 1;
                 placement.SeparateDescriptorCollection = separate;
                 const auto message = Describe(placement, index) + " main channel " + ToString(ui32(mainChannel));
                 UNIT_ASSERT_VALUES_EQUAL_C(NWriter::ApplyDescriptorChannel(conf, writer, 1), separate, message);

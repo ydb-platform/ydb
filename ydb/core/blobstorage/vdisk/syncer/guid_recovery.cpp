@@ -404,7 +404,7 @@ namespace NKikimr {
                 // possible publication quorum before giving up on finding their GUIDs.
                 if (!SurveyError && FinalGuids.size() > 1 && Find(FinalGuids, 0) != FinalGuids.end()) {
                     TQuorumTracker unobserved(Self, Top, true);
-                    for (const auto& peer : Neighbors) {
+                    for (const TVDiskInfo<TNeighborVDiskState>& peer : Neighbors) {
                         if (peer.Myself || !peer.Get().Obtained) {
                             unobserved.Update(peer.VDiskIdShort);
                         }
@@ -835,10 +835,10 @@ namespace NKikimr {
             ////////////////////////////////////////////////////////////////////////
             void Finish(const TActorContext &ctx, TOutcome &&outcome) {
                 if (!ReadOnly && outcome.Decision != EDecision::Inconsistency) {
-                    const auto self = GInfo->GetVDiskId(VCtx->ShortSelfVDisk);
-                    const auto& guids = DecisionMaker.GetFinalGuids();
+                    const TVDiskID self = GInfo->GetVDiskId(VCtx->ShortSelfVDisk);
+                    const TVector<ui64>& guids = DecisionMaker.GetFinalGuids();
                     for (ui32 i = 0; i < guids.size(); ++i) {
-                        const auto slot = GInfo->GetVDiskId(i);
+                        const TVDiskID slot = GInfo->GetVDiskId(i);
                         if (slot != self && guids[i]) {
                             // Store the same peer entry that a Final publication from this slot would write.
                             ctx.Send(NotifyId, new TEvBlobStorage::TEvVSyncGuid(slot, self, guids[i], TSyncVal::Final));

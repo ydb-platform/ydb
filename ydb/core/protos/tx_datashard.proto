@@ -586,6 +586,8 @@ message TInitiateBuildIndex {
     optional uint64 TableSchemaVersion = 3;
 
     optional NKikimrSchemeOp.TIndexDescription IndexDescription = 4;
+    optional uint64 BuildIndexId = 5;
+    optional uint32 BuildColumnId = 6;
 }
 
 message TPrepareIndexValidation {
@@ -609,6 +611,7 @@ message TFinalizeBuildIndex {
     // Additional snapshot to remove in the same transaction (vector index delta scan).
     optional uint64 ExtraSnapshotStep = 7;
     optional uint64 ExtraSnapshotTxId = 8;
+    optional uint32 BuildColumnId = 9;
 }
 
 message TDropIndexNotice {
@@ -1207,6 +1210,12 @@ message TEvUploadRowsRequest {
     optional uint64 SchemaVersion = 9;
     optional string UserSID = 10;
     optional bool DisableChangeCollection = 11 [ default = false ];
+    // Column-build backfill: atomically fill an existing row only when the
+    // requested column has never been set. Explicit NULL is a set value.
+    optional bool FillIfUnset = 12 [ default = false ];
+    // Active build and immutable target identity, independent of schema resolution.
+    optional uint64 FillIfUnsetBuildIndexId = 13;
+    optional uint32 FillIfUnsetColumnId = 14;
 }
 
 message TEvUploadRowsResponse {

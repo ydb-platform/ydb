@@ -1,0 +1,11 @@
+package NKikimrSchemeOp;
+option java_package = "ru.yandex.kikimr.proto";
+
+message TDefaultExpressionColumnDescription {
+    optional string ExprText = 1;
+    repeated string DependencyColumnNames = 2;
+    optional bool Stored = 3 [default = false];
+    optional bool Writable = 4 [default = false];
+    // Carried by the build operation. Absent in older requests that always used ANSI IN.
+    optional bool AnsiInForEmptyOrNullableItemsCollections = 5 [default = true];
+}

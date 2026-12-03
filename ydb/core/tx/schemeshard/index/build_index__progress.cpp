@@ -4,6 +4,7 @@
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/schemeshard/index/index_utils.h>
 #include <ydb/core/tx/schemeshard/index/common.h>
+#include <ydb/core/tx/schemeshard/schemeshard_cdc_stream_common.h>
 #include <ydb/core/statistics/events.h>
 #include <ydb/core/statistics/service/service.h>
 
@@ -988,6 +989,44 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> PrepareValidationPropose(
     return propose;
 }
 
+<<<<<<< HEAD
+=======
+THolder<TEvSchemeShard::TEvModifySchemeTransaction> PrepareVectorIndexPropose(
+    TSchemeShard* ss, const TIndexBuildInfo& buildInfo)
+{
+    Y_ENSURE(buildInfo.IsBuildVectorIndex());
+
+    auto propose = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(ui64(buildInfo.ApplyTxId), ss->TabletID());
+    propose->Record.SetFailOnExist(true);
+
+    NKikimrSchemeOp::TModifyScheme& modifyScheme = *propose->Record.AddTransaction();
+    modifyScheme.SetOperationType(NKikimrSchemeOp::ESchemeOpPrepareVectorIndex);
+    modifyScheme.SetInternal(true);
+    modifyScheme.SetWorkingDir(TPath::Init(buildInfo.TablePathId, ss).PathString());
+    modifyScheme.MutableLockGuard()->SetOwnerTxId(ui64(buildInfo.LockTxId));
+
+    auto& prepare = *modifyScheme.MutablePrepareVectorIndex();
+    prepare.SetIndexName(buildInfo.GetBuildIndexName());
+    if (const auto* settings = buildInfo.TryGetVectorSettings()) {
+        // Publish autodetected settings - updates in WriteOnly require correct settings.
+        *prepare.MutableVectorIndexKmeansTreeDescription()->MutableSettings() = *settings;
+    }
+
+    YDB_LOG_NOTICE("PrepareVectorIndexPropose",
+        {"buildId", buildInfo.Id},
+        {"state", buildInfo.State},
+        {"propose", propose->Record.ShortDebugString()},
+    );
+
+    return propose;
+}
+
+static bool RebuiltIndexHasCdcStream(TSchemeShard* ss, const TIndexBuildInfo& buildInfo) {
+    const auto indexPath = TPath::Init(buildInfo.TablePathId, ss).Dive(buildInfo.IndexName);
+    return indexPath.IsResolved() && !indexPath.IsDeleted() && NCdcStreamAtTable::HasCdcStreamOnImplTables(indexPath);
+}
+
+>>>>>>> 10aa01c926e (feat: refuse index move with cdc streams on impl table (#61689))
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> ApplyPropose(
     TSchemeShard* ss, const TIndexBuildInfo& buildInfo)
 {
@@ -3297,6 +3336,14 @@ public:
             } else if (!buildInfo.LockTxDone) {
                 Send(Self->SelfId(), MakeHolder<TEvSchemeShard::TEvNotifyTxCompletion>(ui64(buildInfo.LockTxId)));
             } else {
+                if (buildInfo.IsRebuild && RebuiltIndexHasCdcStream(Self, buildInfo)) {
+                    // A stream created before the lock would be dropped by the replacing move.
+                    NIceDb::TNiceDb db(txc.DB);
+                    Self->PersistBuildIndexAddIssue(db, buildInfo, "Cannot rebuild index with cdc streams");
+                    ChangeState(BuildId, TIndexBuildInfo::EState::Rejection_Unlocking);
+                    Progress(BuildId);
+                    break;
+                }
                 if (buildInfo.IsBuildColumns()) {
                     if (buildInfo.HasFromSequenceBuildColumn()) {
                         ChangeState(BuildId, TIndexBuildInfo::EState::CreateBuildSequence);

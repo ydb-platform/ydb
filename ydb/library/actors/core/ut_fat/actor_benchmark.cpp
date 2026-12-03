@@ -58,6 +58,21 @@ Y_UNIT_TEST_SUITE(HeavyActorBenchmark) {
         TActorBenchmark::RunSendActivateReceiveCSV(threadsList, actorPairsList, inflights, duration, 1);
     }
 
+    Y_UNIT_TEST(FiniteStarWithUnevenEventBudget) {
+        using TBenchmark = ::NActors::NTests::TActorBenchmark<>;
+        // 500 outgoing messages across three followers, in finite mode.
+        const auto result = TBenchmark::BenchStarContentedThreads(1, 1, TBenchmark::EPoolType::Basic,
+            ESendingType::Common, TDuration::Zero(), 3);
+        UNIT_ASSERT(result.SentEvents > 0);
+    }
+
+    Y_UNIT_TEST(FiniteStarFinishesWhenBootstrapSpendsBudget) {
+        using TBenchmark = ::NActors::NTests::TActorBenchmark<>;
+        const ui32 fanout = TActorBenchmarkSettings::TotalEventsAmountPerThread / 2 + 1;
+        TBenchmark::BenchStarContentedThreads(1, 1, TBenchmark::EPoolType::Basic,
+            ESendingType::Common, TDuration::Zero(), fanout);
+    }
+
     Y_UNIT_TEST(StarSendActivateReceiveCSVManual) {
         if (const char* testMode = getenv("ACTORSYSTEM_TEST_MODE"); !testMode || TString(testMode) != "manual") {
             return;

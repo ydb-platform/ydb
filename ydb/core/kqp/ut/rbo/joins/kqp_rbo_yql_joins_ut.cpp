@@ -1070,6 +1070,79 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(queryResult.GetResultSet(0)), R"([[1;#];[2;[2]];[3;#]])");
     }
 
+    Y_UNIT_TEST(ScalarHashJoinFallbackForComplexTypes) {
+        NKikimrConfig::TAppConfig appConfig;
+        auto* tableService = appConfig.MutableTableServiceConfig();
+        tableService->SetEnableNewRBO(true);
+        tableService->SetEnableFallbackToYqlOptimizer(false);
+        tableService->SetAllowOlapDataQuery(true);
+        tableService->SetUseBlockHashJoin(true);
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+        const auto result = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/t1` (
+                id Int64 NOT NULL,
+                PRIMARY KEY (id)
+            ) WITH (STORE = COLUMN);
+            CREATE TABLE `/Root/t2` (
+                id Int64 NOT NULL,
+                PRIMARY KEY (id)
+            ) WITH (STORE = COLUMN);
+        )").GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+
+        for (const auto& [table, firstId] : {std::pair{"/Root/t1", 1}, std::pair{"/Root/t2", 2}}) {
+            NYdb::TValueBuilder rows;
+            rows.BeginList();
+            for (i64 id = firstId; id < firstId + 3; ++id) {
+                rows.AddListItem().BeginStruct().AddMember("id").Int64(id).EndStruct();
+            }
+            rows.EndList();
+            const auto upsert = db.BulkUpsert(table, rows.Build()).GetValueSync();
+            UNIT_ASSERT_C(upsert.IsSuccess(), upsert.GetIssues().ToString());
+        }
+
+        const auto check = [&](TStringBuf select, TStringBuf joinCore, TStringBuf expected, bool useBlockHashJoin = true) {
+            const TString query = TStringBuilder() << R"(
+                PRAGMA YqlSelect = 'force';
+                PRAGMA ydb.HashJoinMode = 'grace';
+                PRAGMA ydb.CostBasedOptimizationLevel = '0';
+                PRAGMA ydb.UseBlockHashJoin = ')" << (useBlockHashJoin ? "true" : "false") << R"(';
+                $left = SELECT id, AsList(id) AS items, IF(id = 1, NULL, AsList(id)) AS nullable_items FROM `/Root/t1`;
+                $right = SELECT id, AsList(id) AS items, IF(id = 4, NULL, AsList(id)) AS nullable_items FROM `/Root/t2`;
+            )" << select << " ORDER BY lid;";
+
+            const auto explain = session.ExplainDataQuery(query).GetValueSync();
+            UNIT_ASSERT_C(explain.IsSuccess(), explain.GetIssues().ToString());
+            const TString ast(explain.GetAst());
+            for (const TStringBuf core : {"BlockHashJoinCore", "ScalarHashJoinCore", "GraceJoinCore"}) {
+                UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains(core), core == joinCore, ast);
+            }
+
+            const auto data = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx()).GetValueSync();
+            UNIT_ASSERT_C(data.IsSuccess(), data.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(data.GetResultSet(0)), expected);
+        };
+
+        check("SELECT l.id AS lid, r.id AS rid FROM $left AS l JOIN $right AS r ON l.id = r.id",
+            "BlockHashJoinCore", R"([[2;2];[3;3]])");
+        const TStringBuf listKeyJoin = "SELECT l.id AS lid, r.id AS rid FROM $left AS l JOIN $right AS r ON l.items = r.items";
+        check(listKeyJoin, "ScalarHashJoinCore", R"([[2;2];[3;3]])");
+        check(listKeyJoin, "GraceJoinCore", R"([[2;2];[3;3]])", false);
+        check("SELECT l.id AS lid, r.items AS payload FROM $left AS l JOIN $right AS r ON l.id = r.id",
+            "ScalarHashJoinCore", R"([[2;[2]];[3;[3]]])");
+        check("SELECT l.id AS lid, r.id AS rid FROM $left AS l LEFT JOIN $right AS r ON l.items = r.items AND l.id + r.id > 4",
+            "ScalarHashJoinCore", R"([[1;#];[2;#];[3;[3]]])");
+        check("SELECT l.id AS lid, r.id AS rid FROM $left AS l JOIN $right AS r ON l.nullable_items IS NOT DISTINCT FROM r.nullable_items",
+            "ScalarHashJoinCore", R"([[1;4];[2;2];[3;3]])");
+        check("SELECT l.id AS lid FROM $left AS l WHERE l.items IN (SELECT items FROM $right)",
+            "ScalarHashJoinCore", R"([[2];[3]])");
+        check("SELECT l.id AS lid FROM $left AS l WHERE l.items NOT IN (SELECT items FROM $right)",
+            "ScalarHashJoinCore", R"([[1]])");
+    }
+
     Y_UNIT_TEST(DontEliminateLeftJoinWhenNoPK) {
         NTests::TIdTestContext f;
         const auto a = f.Id(), payload = f.Id(), b = f.Id(), rightPayload = f.Id();

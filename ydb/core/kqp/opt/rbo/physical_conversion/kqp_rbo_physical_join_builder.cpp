@@ -4,58 +4,68 @@
 
 #include <yql/essentials/core/yql_expr_type_annotation.h>
 
+#include <algorithm>
+
 using namespace NYql::NNodes;
 using namespace NKikimr;
 using namespace NKikimr::NKqp;
 
 namespace {
 
-bool BadKeyTypeForHashJoin(const TTypeAnnotationNode* type) {
-    while (type && (type->GetKind() == ETypeAnnotationKind::Tagged || type->GetKind() == ETypeAnnotationKind::Optional)) {
-        if (type->GetKind() == ETypeAnnotationKind::Tagged) {
-            type = type->Cast<TTaggedExprType>()->GetBaseType();
-        } else {
-            type = type->Cast<TOptionalExprType>()->GetItemType();
-        }
-    }
+enum class EHashJoinColumnSupport {
+    None,
+    Scalar,
+    Block,
+};
 
-    Y_ENSURE(type, "Null type for join key");
-
-    switch (type->GetKind()) {
+EHashJoinColumnSupport GetHashJoinColumnSupport(const TTypeAnnotationNode& type) {
+    using enum EHashJoinColumnSupport;
+    switch (type.GetKind()) {
+        case ETypeAnnotationKind::Optional:
+            return GetHashJoinColumnSupport(*type.Cast<TOptionalExprType>()->GetItemType());
+        case ETypeAnnotationKind::Tagged:
+            return GetHashJoinColumnSupport(*type.Cast<TTaggedExprType>()->GetBaseType());
         case ETypeAnnotationKind::List:
-        case ETypeAnnotationKind::Dict:
+            return std::min(Scalar, GetHashJoinColumnSupport(*type.Cast<TListExprType>()->GetItemType()));
+        case ETypeAnnotationKind::Dict: {
+            const auto* dict = type.Cast<TDictExprType>();
+            return std::min({Scalar, GetHashJoinColumnSupport(*dict->GetKeyType()), GetHashJoinColumnSupport(*dict->GetPayloadType())});
+        }
         case ETypeAnnotationKind::Variant:
-        case ETypeAnnotationKind::Resource:
-            return true;
-        case ETypeAnnotationKind::Struct:
-            for (const auto* item : type->Cast<TStructExprType>()->GetItems()) {
-                if (BadKeyTypeForHashJoin(item->GetItemType())) {
-                    return true;
-                }
+            return std::min(Scalar, GetHashJoinColumnSupport(*type.Cast<TVariantExprType>()->GetUnderlyingType()));
+        case ETypeAnnotationKind::Tuple: {
+            auto support = Block;
+            for (const auto* item : type.Cast<TTupleExprType>()->GetItems()) {
+                support = std::min(support, GetHashJoinColumnSupport(*item));
             }
-            return false;
-        case ETypeAnnotationKind::Tuple:
-            for (const auto* element : type->Cast<TTupleExprType>()->GetItems()) {
-                if (BadKeyTypeForHashJoin(element)) {
-                    return true;
-                }
+            return support;
+        }
+        case ETypeAnnotationKind::Struct: {
+            auto support = Block;
+            for (const auto* item : type.Cast<TStructExprType>()->GetItems()) {
+                support = std::min(support, GetHashJoinColumnSupport(*item->GetItemType()));
             }
-            return false;
+            return support;
+        }
+        case ETypeAnnotationKind::Data:
+        case ETypeAnnotationKind::Void:
+        case ETypeAnnotationKind::Null:
+        case ETypeAnnotationKind::EmptyList:
+        case ETypeAnnotationKind::EmptyDict:
+            return Block;
         default:
-            return false;
+            return None;
     }
 }
 
-bool BadTypesForBlockJoin(TOpJoin& join, TExprContext& ctx) {
-    for (const auto & joinIU : join.JoinKeys.Items()) {
-        if (BadKeyTypeForHashJoin(join.GetLeftInput()->GetIUType(joinIU.first, ctx))) {
-            return true;
-        }
-        if (BadKeyTypeForHashJoin(join.GetRightInput()->GetIUType(joinIU.second, ctx))) {
-            return true;
-        }
+EHashJoinColumnSupport GetHashJoinInputSupport(const IOperator& input, const TVector<TInfoUnitId>& columns, TExprContext& ctx) {
+    auto support = EHashJoinColumnSupport::Block;
+    for (const auto column : columns) {
+        const auto* type = input.GetIUType(column, ctx);
+        Y_ENSURE(type, "Missing hash join input column type");
+        support = std::min(support, GetHashJoinColumnSupport(*type));
     }
-    return false;
+    return support;
 }
 
 }
@@ -401,7 +411,7 @@ void TPhysicalJoinBuilder::PrepareJoinFilters(TExprNode::TPtr& leftLambda, TExpr
     }
 
     TUnorderedIUs unwrapInputs;
-    // Block left join adds an optional layer to originally non-optional RHS fields.
+    // Left hash join adds an optional layer to originally non-optional RHS fields.
     if (joinType == "Left") {
         for (const auto id : rightIds) {
             if (Join.GetRightInput()->GetIUType(id, Ctx)->GetKind() != ETypeAnnotationKind::Optional) {
@@ -435,11 +445,11 @@ void TPhysicalJoinBuilder::PrepareJoinFilters(TExprNode::TPtr& leftLambda, TExpr
         leftInputColumns.size() + rightInputColumns.size(), Ctx);
 }
 
-TExprNode::TPtr TPhysicalJoinBuilder::BuildBlockHashJoin(const TString& joinType, TExprNode::TPtr leftInput, TExprNode::TPtr rightInput,
-                                                         const TVector<TCoAtom>& leftKeyColumnIdxs, const TVector<TCoAtom>& rightKeyColumnIdsx,
-                                                         const TVector<TCoAtom>& leftKeyColumnNames, const TVector<TCoAtom>& rightKeyColumnNames,
-                                                         const TVector<TString>& leftInputColumns, const TVector<TString>& rightInputColumns,
-                                                         bool isReverseBlockJoin) {
+template <typename TJoinCore>
+TExprNode::TPtr TPhysicalJoinBuilder::BuildHashJoinCore(const TString& joinType, TExprNode::TPtr leftInput, TExprNode::TPtr rightInput,
+    const TVector<TCoAtom>& leftKeyColumnIdxs, const TVector<TCoAtom>& rightKeyColumnIdxs,
+    const TVector<TCoAtom>& leftKeyColumnNames, const TVector<TCoAtom>& rightKeyColumnNames,
+    const TVector<TString>& leftInputColumns, const TVector<TString>& rightInputColumns, bool isReverseBlockJoin) {
     TVector<TCoNameValueTuple> joinSettings;
     if (isReverseBlockJoin) {
         // clang-format off
@@ -471,22 +481,22 @@ TExprNode::TPtr TPhysicalJoinBuilder::BuildBlockHashJoin(const TString& joinType
     PrepareJoinFilters(leftFilter, rightFilter, commonFilter, leftInputColumns, rightInputColumns, joinType);
 
     // clang-format off
-    return Build<TDqBlockHashJoinCore>(Ctx, Pos)
+    return Build<TJoinCore>(Ctx, Pos)
         .LeftInput(leftInput)
         .RightInput(rightInput)
-        .JoinKind<TCoAtom>()
+        .template JoinKind<TCoAtom>()
             .Value(joinType)
         .Build()
-        .LeftKeyColumns<TCoAtomList>()
+        .template LeftKeyColumns<TCoAtomList>()
             .Add(leftKeyColumnIdxs)
         .Build()
-        .RightKeyColumns<TCoAtomList>()
-            .Add(rightKeyColumnIdsx)
+        .template RightKeyColumns<TCoAtomList>()
+            .Add(rightKeyColumnIdxs)
         .Build()
-        .LeftKeysColumnNames<TCoAtomList>()
+        .template LeftKeysColumnNames<TCoAtomList>()
             .Add(leftKeyColumnNames)
         .Build()
-        .RightKeysColumnNames<TCoAtomList>()
+        .template RightKeysColumnNames<TCoAtomList>()
             .Add(rightKeyColumnNames)
         .Build()
         .Settings()
@@ -533,10 +543,22 @@ TExprNode::TPtr TPhysicalJoinBuilder::BuildGraceJoin(const TString& joinType, TE
     // clang-format on
 }
 
-NPhysicalConvertionUtils::TStageBody TPhysicalJoinBuilder::BuildPhysicalJoin(TExprNode::TPtr leftInput, TExprNode::TPtr rightInput, bool useBlockHashJoin, const TTypeAnnotationContext& typesCtx) {
+NPhysicalConvertionUtils::TStageBody TPhysicalJoinBuilder::BuildPhysicalJoin(TExprNode::TPtr leftInput, TExprNode::TPtr rightInput,
+    bool allowBlockHashJoin, const TTypeAnnotationContext& typesCtx) {
     const TPhysicalOpProps& props = Join.Props;
     const auto leftIUs = NPhysicalConvertionUtils::GetLiveInputIUs(Join, 0);
     const auto rightIUs = NPhysicalConvertionUtils::GetLiveInputIUs(Join, 1);
+
+    bool useBlockHashJoin = allowBlockHashJoin;
+    bool useScalarHashJoinFallback = false;
+    if (allowBlockHashJoin && !Join.JoinKeys.Items().empty()) {
+        const auto support = std::min(GetHashJoinInputSupport(*Join.GetLeftInput(), leftIUs, Ctx),
+            GetHashJoinInputSupport(*Join.GetRightInput(), rightIUs, Ctx));
+        useBlockHashJoin = support == EHashJoinColumnSupport::Block;
+        useScalarHashJoinFallback = support == EHashJoinColumnSupport::Scalar;
+    }
+    const bool useBlockOrScalarHashJoin = useBlockHashJoin || useScalarHashJoinFallback;
+
     const auto joinType = GetValidJoinKind(Join.JoinKind);
     const bool rightSideEmpty = (joinType == "LeftSemi"sv || joinType == "LeftOnly"sv);
 
@@ -551,12 +573,13 @@ NPhysicalConvertionUtils::TStageBody TPhysicalJoinBuilder::BuildPhysicalJoin(TEx
     Y_ENSURE(props.JoinAlgo.has_value());
     auto joinAlgo = *(props.JoinAlgo);
 
-    Y_ENSURE(!HasEqualNullsKey(Join.JoinKeys) || useBlockHashJoin,
-             "Join keys with IS NOT DISTINCT FROM semantics require the block hash join");
+    Y_ENSURE(!HasEqualNullsKey(Join.JoinKeys) || useBlockOrScalarHashJoin,
+             "Join keys with IS NOT DISTINCT FROM semantics require BlockHashJoin or ScalarHashJoin");
 
-    Y_ENSURE(Join.JoinFilters.empty() || useBlockHashJoin, "Join filters are supported only with BlockHashJoin.");
+    Y_ENSURE(Join.JoinFilters.empty() || useBlockOrScalarHashJoin,
+             "Join filters require BlockHashJoin or ScalarHashJoin");
 
-    if (joinAlgo == NKikimr::NKqp::EJoinAlgoType::MapJoin && useBlockHashJoin) {
+    if (joinAlgo == NKikimr::NKqp::EJoinAlgoType::MapJoin && useBlockOrScalarHashJoin) {
         joinAlgo = NKikimr::NKqp::EJoinAlgoType::GraceJoin;
     }
 
@@ -580,10 +603,10 @@ NPhysicalConvertionUtils::TStageBody TPhysicalJoinBuilder::BuildPhysicalJoin(TEx
     PrepareJoinKeys(leftJoinKeys, rightJoinKeys, remapLeft, remapRight, leftColumnRemap, rightColumnRemap, leftJoinKeyRenames, rightJoinKeyRenames,
                     outer, joinSide, typesCtx);
     if (!remapLeft.empty()) {
-        leftInput = PrepareJoinSide(leftInput, leftIUs, leftJoinKeys, remapLeft, !useBlockHashJoin && (!outer || joinSide == EJoinSide::Right));
+        leftInput = PrepareJoinSide(leftInput, leftIUs, leftJoinKeys, remapLeft, !useBlockOrScalarHashJoin && (!outer || joinSide == EJoinSide::Right));
     }
     if (!remapRight.empty()) {
-        rightInput = PrepareJoinSide(rightInput, rightIUs, rightJoinKeys, remapRight, !useBlockHashJoin && (!outer || joinSide == EJoinSide::Left));
+        rightInput = PrepareJoinSide(rightInput, rightIUs, rightJoinKeys, remapRight, !useBlockOrScalarHashJoin && (!outer || joinSide == EJoinSide::Left));
     }
 
     // Prepare inputs.
@@ -689,11 +712,17 @@ NPhysicalConvertionUtils::TStageBody TPhysicalJoinBuilder::BuildPhysicalJoin(TEx
         }
         case NKikimr::NKqp::EJoinAlgoType::GraceJoin:
         case NKikimr::NKqp::EJoinAlgoType::ReverseBlockJoin: {
-            phyJoin = useBlockHashJoin
-                          ? BuildBlockHashJoin(joinType, leftInput, rightInput, leftColumnIdxs, rightColumnIdxs, leftKeyColumnNames, rightKeyColumnNames,
-                                               leftInputColumns, rightInputColumns, joinAlgo == NKikimr::NKqp::EJoinAlgoType::ReverseBlockJoin)
-                          : BuildGraceJoin(joinType, leftInput, rightInput, leftColumnIdxs, rightColumnIdxs, leftRenames, rightRenames, leftKeyColumnNames,
-                                           rightKeyColumnNames);
+            const bool isReverseBlockJoin = joinAlgo == NKikimr::NKqp::EJoinAlgoType::ReverseBlockJoin;
+            if (useBlockHashJoin) {
+                phyJoin = BuildHashJoinCore<TDqBlockHashJoinCore>(joinType, leftInput, rightInput, leftColumnIdxs, rightColumnIdxs,
+                    leftKeyColumnNames, rightKeyColumnNames, leftInputColumns, rightInputColumns, isReverseBlockJoin);
+            } else if (useScalarHashJoinFallback) {
+                phyJoin = BuildHashJoinCore<TDqScalarHashJoinCore>(joinType, leftInput, rightInput, leftColumnIdxs, rightColumnIdxs,
+                    leftKeyColumnNames, rightKeyColumnNames, leftInputColumns, rightInputColumns, isReverseBlockJoin);
+            } else {
+                phyJoin = BuildGraceJoin(joinType, leftInput, rightInput, leftColumnIdxs, rightColumnIdxs, leftRenames, rightRenames,
+                    leftKeyColumnNames, rightKeyColumnNames);
+            }
             break;
         }
         default: {
@@ -703,20 +732,20 @@ NPhysicalConvertionUtils::TStageBody TPhysicalJoinBuilder::BuildPhysicalJoin(TEx
     }
 
     if (useBlockHashJoin) {
-        auto inputs = leftInputColumns;
-        if (!rightSideEmpty) {
-            inputs.insert(inputs.end(), rightInputColumns.begin(), rightInputColumns.end());
-        }
-
         // clang-format off
         phyJoin = Build<TCoToFlow>(Ctx, Pos)
             .Input<TCoWideFromBlocks>()
                 .Input(phyJoin)
             .Build()
         .Done().Ptr();
-
         // clang-format on
-        return NPhysicalConvertionUtils::BuildLiveWideBody(phyJoin, inputs, joinOutputs, Ctx);
+    }
+
+    if (useBlockOrScalarHashJoin) {
+        if (!rightSideEmpty) {
+            leftInputColumns.insert(leftInputColumns.end(), rightInputColumns.begin(), rightInputColumns.end());
+        }
+        return NPhysicalConvertionUtils::BuildLiveWideBody(phyJoin, leftInputColumns, joinOutputs, Ctx);
     }
 
     return NPhysicalConvertionUtils::BuildLiveWideBody(phyJoin, joinOutputColumns, joinOutputs, Ctx);
@@ -731,10 +760,6 @@ NPhysicalConvertionUtils::TStageBody TPhysicalJoinBuilder::BuildPhysicalOp(TExpr
 
     Y_ENSURE(joinKind == "inner" || joinKind == "left" || joinKind == "leftonly" || joinKind == "leftsemi" ||
              joinKind == "full" || joinKind == "cross");
-
-    if(BadTypesForBlockJoin(Join, Ctx)) {
-        useBlockHashJoin = false;
-    }
 
     return BuildPhysicalJoin(leftInput, rightInput, useBlockHashJoin, typesCtx);
 }

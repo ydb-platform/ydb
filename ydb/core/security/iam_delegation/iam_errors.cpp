@@ -80,11 +80,15 @@ bool IsDelegationReferenceNotFound(const NYdbGrpc::TGrpcStatus& status) {
         return false;
     }
     google::rpc::Status details;
-    if (!details.ParseFromString(status.Details) || details.code() != grpc::StatusCode::NOT_FOUND) {
+    return details.ParseFromString(status.Details) && IsDelegationReferenceNotFound(details);
+}
+
+bool IsDelegationReferenceNotFound(const google::rpc::Status& status) {
+    if (status.code() != grpc::StatusCode::NOT_FOUND || status.ByteSizeLong() > MaxIamFailureDetailsBytes) {
         return false;
     }
     bool absent = false;
-    for (const auto& detail : details.details()) {
+    for (const auto& detail : status.details()) {
         if (detail.Is<google::rpc::DebugInfo>() || detail.Is<google::rpc::RequestInfo>()) {
             continue;
         }

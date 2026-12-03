@@ -261,6 +261,9 @@ private:
                 }
             }
             if (operation->has_error()) {
+                if (call == ECall::Revoke && IsDelegationReferenceNotFound(operation->error())) {
+                    co_return TDelegationResult::Success();
+                }
                 if (operation->error().code() == grpc::StatusCode::OK) {
                     throw TIamCallError(Ydb::StatusIds::INTERNAL_ERROR) << "IAM returned a success-coded operation error; outcome is unknown";
                 }

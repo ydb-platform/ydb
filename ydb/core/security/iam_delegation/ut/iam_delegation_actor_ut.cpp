@@ -184,6 +184,15 @@ struct TFixture {
         Runtime.Send(new IEventHandle(request.Sender, request.Recipient, response.Release(), 0, cookie.value_or(request.Cookie)));
     }
 
+    template<class TResponse>
+    void ReplyWithOperationError(const IEventHandle& request, const google::rpc::Status& error) {
+        auto response = MakeHolder<TResponse>();
+        response->Response.set_id("operation");
+        response->Response.set_done(true);
+        *response->Response.mutable_error() = error;
+        Runtime.Send(new IEventHandle(request.Sender, request.Recipient, response.Release(), 0, request.Cookie));
+    }
+
     TResult Result(Ydb::StatusIds::StatusCode status = Ydb::StatusIds::SUCCESS, ui64 cookie = 42) {
         Until([&] { return !Results.empty(); });
         auto result = std::move(Results.front());
@@ -782,12 +791,42 @@ Y_UNIT_TEST_SUITE(IamSharedRetries) {
 
         f.BeginPolling();
         auto poll = f.Take(f.Polls);
-        auto terminal = MakeHolder<TOperation::TEvGetOperationResponse>();
-        terminal->Response.set_id("operation");
-        terminal->Response.set_done(true);
-        *terminal->Response.mutable_error() = error;
-        f.Runtime.Send(new IEventHandle(poll->Sender, poll->Recipient, terminal.Release(), 0, poll->Cookie));
+        f.ReplyWithOperationError<TOperation::TEvGetOperationResponse>(*poll, error);
         expectDisabled();
+    }
+
+    Y_UNIT_TEST(AbsentReferenceAcknowledgesOnlyTheRevokeOperation) {
+        TFixture f;
+        google::rpc::Status absent;
+        absent.set_code(grpc::StatusCode::NOT_FOUND);
+        google::rpc::PreconditionFailure failure;
+        failure.add_violations()->set_type("DELEGATION_REFERENCE_NOT_FOUND");
+        absent.add_details()->PackFrom(failure);
+
+        f.Update();
+        f.Revoke();
+        auto revoke = f.Take(f.Revokes);
+        f.ReplyWithOperationError<TControl::TEvRevokeDelegationResponse>(*revoke, absent);
+        f.Result(Ydb::StatusIds::SUCCESS, 43);
+
+        f.BeginPolling(TFixture::ECall::Revoke);
+        auto poll = f.Take(f.Polls);
+        f.ReplyWithOperationError<TOperation::TEvGetOperationResponse>(*poll, absent);
+        f.Result(Ydb::StatusIds::SUCCESS, 43);
+
+        f.Setup();
+        auto setup = f.Take(f.Setups);
+        f.ReplyWithOperationError<TControl::TEvSetupDelegationResponse>(*setup, absent);
+        f.Result(Ydb::StatusIds::NOT_FOUND);
+
+        // A failed Get identifies the operation record, not the delegation reference.
+        f.BeginPolling(TFixture::ECall::Revoke);
+        poll = f.Take(f.Polls);
+        auto failedGet = MakeHolder<TOperation::TEvGetOperationResponse>();
+        failedGet->Status.GRpcStatusCode = absent.code();
+        failedGet->Status.Details = absent.SerializeAsString();
+        f.Runtime.Send(new IEventHandle(poll->Sender, poll->Recipient, failedGet.Release(), 0, poll->Cookie));
+        f.Result(Ydb::StatusIds::NOT_FOUND, 43);
     }
 
     Y_UNIT_TEST(CompletedOperationWithoutAResultDoesNotAcknowledgeTheMutation) {

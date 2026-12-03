@@ -744,6 +744,7 @@ create_table_entry:
   | changefeed
   | an_id_schema
   | table_statistics
+  | tier_entry
 ;
 
 create_backup_collection_stmt: CREATE backup_collection create_backup_collection_entries? WITH LPAREN backup_collection_settings RPAREN;
@@ -827,6 +828,8 @@ alter_table_action:
   | alter_table_add_statistics
   | alter_table_drop_statistics
   | alter_table_rebuild_index
+  | alter_table_add_tier
+  | alter_table_alter_tier
 ;
 
 alter_external_table_stmt: ALTER EXTERNAL TABLE simple_table_ref alter_external_table_action (COMMA alter_external_table_action)*;
@@ -853,6 +856,8 @@ alter_table_alter_column_set_not_null: ALTER COLUMN an_id SET NOT NULL;
 alter_table_alter_column_set_compression: ALTER COLUMN an_id SET compression;
 alter_table_add_column_family: ADD family_entry;
 alter_table_alter_column_family: ALTER FAMILY an_id SET an_id family_setting_value;
+alter_table_add_tier: ADD tier_entry;
+alter_table_alter_tier: ALTER TIER an_id SET an_id family_setting_value;
 alter_table_set_table_setting_uncompat: SET an_id table_setting_value;
 alter_table_set_table_setting_compat: SET LPAREN alter_table_setting_entry (COMMA alter_table_setting_entry)* RPAREN;
 alter_table_reset_table_setting: RESET LPAREN an_id (COMMA an_id)* RPAREN;
@@ -974,6 +979,7 @@ ttl_tier_action:
 ;
 
 family_entry: FAMILY an_id family_settings;
+tier_entry: TIER an_id family_settings;
 family_settings: LPAREN (family_settings_entry (COMMA family_settings_entry)*)? RPAREN;
 family_settings_entry: an_id EQUALS family_setting_value;
 family_setting_value:
@@ -1706,6 +1712,7 @@ keyword_as_compat:
   | TEMP
   | TEMPORARY
   | THEN
+  | TIER
   | TIES
   | TO
   | TOPIC
@@ -1956,6 +1963,7 @@ keyword_compat: (
   | TEMP
   | TEMPORARY
   | THEN
+  | TIER
   | TIES
   | TO
   | TOPIC
@@ -2360,6 +2368,7 @@ TAGGED: T A G G E D;
 TEMP: T E M P;
 TEMPORARY: T E M P O R A R Y;
 THEN: T H E N;
+TIER: T I E R;
 TIES: T I E S;
 TO: T O;
 TOPIC: T O P I C;

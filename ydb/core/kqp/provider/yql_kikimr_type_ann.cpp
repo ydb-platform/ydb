@@ -2284,6 +2284,42 @@ private:
             }
         }
 
+        for (auto tierNode : create.Tiers()) {
+            if (auto maybeTupleList = tierNode.Maybe<TCoNameValueTupleList>()) {
+                TTier tier;
+                for (auto tierSetting : maybeTupleList.Cast()) {
+                    auto name = tierSetting.Name().Value();
+                    if (name == "name") {
+                        tier.Name = TString(tierSetting.Value().Cast<TCoAtom>().Value());
+                    } else if (name == "data") {
+                        tier.Data = TString(
+                            tierSetting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value()
+                        );
+                    } else if (name == "compression") {
+                        tier.Compression = TString(
+                            tierSetting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value()
+                        );
+                    } else if (name == "compression_level") {
+                        tier.CompressionLevel = FromString<i32>(tierSetting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value());
+                    } else if (name == "cache_mode") {
+                        tier.CacheMode = TString(
+                            tierSetting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value()
+                        );
+                    } else {
+                        ctx.AddError(TIssue(ctx.GetPosition(tierSetting.Name().Pos()),
+                            TStringBuilder() << "Unknown tier setting name: " << name));
+                        return TStatus::Error;
+                    }
+                }
+                meta->Tiers.push_back(tier);
+            }
+        }
+
+        if (!meta->Tiers.empty() && meta->TableType == ETableType::ExternalTable) {
+            ctx.AddError(TIssue(ctx.GetPosition(create.Tiers().Pos()), "TIER is only supported for row tables"));
+            return TStatus::Error;
+        }
+
         switch (meta->TableType) {
             case ETableType::Unknown:
             case ETableType::TableStore:
@@ -2987,6 +3023,12 @@ private:
                 if (table->Metadata->IsOlap()) {
                     ctx.AddError(TIssue(ctx.GetPosition(action.Name().Pos()),
                         "Column FAMILY is not supported for column tables"));
+                    return TStatus::Error;
+                }
+            } else if (name == "addTiers" || name == "alterTiers") {
+                if (table->Metadata->IsOlap()) {
+                    ctx.AddError(TIssue(ctx.GetPosition(action.Name().Pos()),
+                        "TIER is not supported for column tables"));
                     return TStatus::Error;
                 }
             } else if (name == "addStatistics") {

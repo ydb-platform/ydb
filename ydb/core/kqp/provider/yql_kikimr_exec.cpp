@@ -290,6 +290,7 @@ namespace {
         out.ColumnOrder = meta.ColumnOrder;
         out.KeyColumnNames = meta.KeyColumnNames;
         out.ColumnFamilies = meta.ColumnFamilies;
+        out.Tiers = meta.Tiers;
         return out;
     }
 
@@ -2533,6 +2534,78 @@ public:
                                 } else {
                                     ctx.AddError(TIssue(ctx.GetPosition(familySetting.Name().Pos()),
                                         TStringBuilder() << "Unknown column family setting name: " << name));
+                                    return SyncError();
+                                }
+                            }
+                        }
+                    }
+                } else if (name == "addTiers" || name == "alterTiers") {
+                    if (table.Metadata->IsOlap()) {
+                        ctx.AddError(TIssue(ctx.GetPosition(action.Name().Pos()),
+                            "TIER is not supported for column tables"));
+                        return SyncError();
+                    }
+                    auto listNode = action.Value().Cast<TExprList>();
+                    for (size_t i = 0; i < listNode.Size(); ++i) {
+                        auto item = listNode.Item(i);
+                        if (auto maybeTupleList = item.Maybe<TCoNameValueTupleList>()) {
+                            auto f = (name == "addTiers") ?
+                                alterTableRequest.add_add_tiers() :
+                                alterTableRequest.add_alter_tiers();
+
+                            for (auto tierSetting : maybeTupleList.Cast()) {
+                                auto name = tierSetting.Name().Value();
+                                if (name == "name") {
+                                    f->set_name(TString(tierSetting.Value().Cast<TCoAtom>().Value()));
+                                } else if (name == "data") {
+                                    auto data = TString(
+                                                tierSetting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>()
+                                                    .Value());
+                                    f->mutable_data()->set_media(data);
+                                } else if (name == "compression") {
+                                    auto comp = TString(
+                                        tierSetting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>()
+                                            .Value()
+                                    );
+                                    if (to_lower(comp) == "off") {
+                                        f->set_compression(Ydb::Table::Tier::COMPRESSION_NONE);
+                                    } else if (to_lower(comp) == "lz4") {
+                                        f->set_compression(Ydb::Table::Tier::COMPRESSION_LZ4);
+                                    } else if (to_lower(comp) == "zstd") {
+                                        f->set_compression(Ydb::Table::Tier::COMPRESSION_ZSTD);
+                                    } else {
+                                        auto errText = TStringBuilder() << "Unknown compression '" << comp
+                                            << "' for a tier";
+                                        ctx.AddError(TIssue(ctx.GetPosition(tierSetting.Name().Pos()),
+                                            errText));
+                                        return SyncError();
+                                    }
+
+                                } else if (name == "compression_level") {
+                                    auto level = FromString<i32>(tierSetting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value());
+                                    f->set_compression_level(level);
+                                } else if (name == "cache_mode") {
+                                    if (!SessionCtx->Config().FeatureFlags.GetEnableTableCacheModes()) {
+                                        ctx.AddError(TIssue(ctx.GetPosition(tierSetting.Name().Pos()),
+                                            TStringBuilder() << "Setting cache_mode is not allowed"));
+                                        return SyncError();
+                                    }
+                                    auto cacheMode = TString(
+                                        tierSetting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value()
+                                    );
+                                    if (to_lower(cacheMode) == "regular") {
+                                        f->set_cache_mode(Ydb::Table::Tier::CACHE_MODE_REGULAR);
+                                    } else if (to_lower(cacheMode) == "in_memory") {
+                                        f->set_cache_mode(Ydb::Table::Tier::CACHE_MODE_IN_MEMORY);
+                                    } else {
+                                        ctx.AddError(TIssue(ctx.GetPosition(tierSetting.Name().Pos()),
+                                            TStringBuilder() << "Unknown cache mode '" << cacheMode
+                                                << "' for a tier"));
+                                        return SyncError();
+                                    }
+                                } else {
+                                    ctx.AddError(TIssue(ctx.GetPosition(tierSetting.Name().Pos()),
+                                        TStringBuilder() << "Unknown tier setting name: " << name));
                                     return SyncError();
                                 }
                             }

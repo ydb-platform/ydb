@@ -2096,6 +2096,52 @@ bool TSqlTranslation::FillFamilySettings(const TRule_family_settings& settingsNo
     return true;
 }
 
+bool TSqlTranslation::FillTierSettingsEntry(const TRule_family_settings_entry& settingNode, TTierEntry& tier) {
+    TIdentifier id = IdEx(settingNode.GetRule_an_id1(), *this);
+    const TRule_family_setting_value& value = settingNode.GetRule_family_setting_value3();
+    if (to_lower(id.Name) == "data") {
+        if (!StoreString(value, tier.Data, Ctx_)) {
+            Ctx_.Error(value) << to_upper(id.Name) << " value should be a string literal";
+            return false;
+        }
+    } else if (to_lower(id.Name) == "compression") {
+        if (!StoreString(value, tier.Compression, Ctx_)) {
+            Ctx_.Error(value) << to_upper(id.Name) << " value should be a string literal";
+            return false;
+        }
+    } else if (to_lower(id.Name) == "compression_level") {
+        if (!StoreInt(value, tier.CompressionLevel, Ctx_)) {
+            Ctx_.Error(value) << to_upper(id.Name) << " value should be an integer";
+            return false;
+        }
+    } else if (to_lower(id.Name) == "cache_mode") {
+        if (!StoreString(value, tier.CacheMode, Ctx_)) {
+            Ctx_.Error(value) << to_upper(id.Name) << " value should be a string literal";
+            return false;
+        }
+    } else {
+        Ctx_.Error(id.Pos) << "Unknown table setting: " << id.Name;
+        return false;
+    }
+    return true;
+}
+
+bool TSqlTranslation::FillTierSettings(const TRule_family_settings& settingsNode, TTierEntry& tier) {
+    // family_settings: LPAREN (family_settings_entry (COMMA family_settings_entry)*)? RPAREN;
+    if (settingsNode.HasBlock2()) {
+        auto& settings = settingsNode.GetBlock2();
+        if (!FillTierSettingsEntry(settings.GetRule_family_settings_entry1(), tier)) {
+            return false;
+        }
+        for (auto& block : settings.GetBlock2()) {
+            if (!FillTierSettingsEntry(block.GetRule_family_settings_entry2(), tier)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool TSqlTranslation::CreateTableEntry(const TRule_create_table_entry& node, TCreateTableParameters& params, const bool isCreateTableAs)
 {
     switch (node.Alt_case()) {
@@ -2250,6 +2296,19 @@ bool TSqlTranslation::CreateTableEntry(const TRule_create_table_entry& node, TCr
             if (!CreateTableStatistics(table_statistics, params.Statistics)) {
                 return false;
             }
+            break;
+        }
+        case TRule_create_table_entry::kAltCreateTableEntry8: {
+            if (isCreateTableAs) {
+                Ctx_.Error(node.GetAlt_create_table_entry8().GetRule_tier_entry1()) << "Tiers are not supported for CREATE TABLE AS";
+                return false;
+            }
+            const auto& tierEntry = node.GetAlt_create_table_entry8().GetRule_tier_entry1();
+            TTierEntry tier(IdEx(tierEntry.GetRule_an_id2(), *this));
+            if (!FillTierSettings(tierEntry.GetRule_family_settings3(), tier)) {
+                return false;
+            }
+            params.Tiers.push_back(tier);
             break;
         }
         case NSQLv1Generated::TRule_create_table_entry::ALT_NOT_SET:

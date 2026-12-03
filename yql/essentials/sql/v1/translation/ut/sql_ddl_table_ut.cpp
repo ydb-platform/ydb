@@ -503,6 +503,141 @@ Y_UNIT_TEST(AlterCacheModeFieldRedefinition) {
 
 } // Y_UNIT_TEST_SUITE(ColumnFamily)
 
+Y_UNIT_TEST_SUITE(TableTiers) {
+
+Y_UNIT_TEST(CreateTableWithTiers) {
+    const auto res = SqlToYql(R"sql(
+        USE ydb;
+        CREATE TABLE documents (
+            documentId Uint64 NOT NULL,
+            created_at Timestamp NOT NULL,
+            PRIMARY KEY (documentId),
+            TIER default (DATA = "ssd", COMPRESSION = "off", CACHE_MODE = "in_memory"),
+            TIER cold (DATA = "rot", COMPRESSION = "zstd", COMPRESSION_LEVEL = 0, CACHE_MODE = "regular")
+        );
+    )sql");
+    UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+    TWordCountHive counts = {"tiers", "data", "compression ", "compression_level", "cache_mode"};
+    VerifyProgram(res, counts);
+    UNIT_ASSERT_VALUES_EQUAL(counts["tiers"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(counts["data"], 2);
+    UNIT_ASSERT_VALUES_EQUAL(counts["compression "], 2);
+    UNIT_ASSERT_VALUES_EQUAL(counts["compression_level"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(counts["cache_mode"], 2);
+}
+
+Y_UNIT_TEST(AddTierWithSettings) {
+    const auto res = SqlToYql(R"sql(
+        USE ydb;
+        ALTER TABLE documents ADD TIER cold (
+            DATA = "rot", COMPRESSION = "zstd", COMPRESSION_LEVEL = 0, CACHE_MODE = "regular"
+        );
+    )sql");
+    UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+    TWordCountHive counts = {"addTiers", "data", "compression_level", "cache_mode"};
+    VerifyProgram(res, counts);
+    UNIT_ASSERT_VALUES_EQUAL(counts["addTiers"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(counts["data"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(counts["compression_level"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(counts["cache_mode"], 1);
+}
+
+Y_UNIT_TEST(AlterTierCombinesDifferentSettings) {
+    const auto res = SqlToYql(R"sql(
+        USE ydb;
+        ALTER TABLE documents
+            ALTER TIER cold SET COMPRESSION "zstd",
+            ALTER TIER cold SET COMPRESSION_LEVEL 0,
+            ALTER TIER cold SET CACHE_MODE "regular";
+    )sql");
+    UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+    TWordCountHive counts = {"alterTiers", "name", "compression ", "compression_level", "cache_mode"};
+    VerifyProgram(res, counts);
+    UNIT_ASSERT_VALUES_EQUAL(counts["alterTiers"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(counts["name"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(counts["compression "], 1);
+    UNIT_ASSERT_VALUES_EQUAL(counts["compression_level"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(counts["cache_mode"], 1);
+}
+
+Y_UNIT_TEST(RepeatedTierNameIsRejectedOnCreate) {
+    const auto res = SqlToYql(R"sql(
+        USE ydb;
+        CREATE TABLE documents (key Uint64, PRIMARY KEY (key), TIER cold (), TIER cold (DATA = "rot"));
+    )sql");
+    UNIT_ASSERT(!res.IsOk());
+    UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "Tier cold specified more than once");
+}
+
+Y_UNIT_TEST(SettingTypesMatchColumnFamilies) {
+    struct TCase {
+        TString Name;
+        TString Value;
+        TString Error;
+    };
+    const TVector<TCase> cases = {
+        {"DATA", "42", "DATA value should be a string literal"},
+        {"COMPRESSION", "42", "COMPRESSION value should be a string literal"},
+        {"COMPRESSION_LEVEL", "\"5\"", "COMPRESSION_LEVEL value should be an integer"},
+        {"CACHE_MODE", "42", "CACHE_MODE value should be a string literal"},
+    };
+    for (const auto& test : cases) {
+        const TVector<TString> statements = {
+            "CREATE TABLE documents (key Uint64, PRIMARY KEY (key), TIER cold (" + test.Name + " = " + test.Value + "));",
+            "ALTER TABLE documents ADD TIER cold (" + test.Name + " = " + test.Value + ");",
+            "ALTER TABLE documents ALTER TIER cold SET " + test.Name + " " + test.Value + ";",
+        };
+        for (const auto& statement : statements) {
+            const auto res = SqlToYql("USE ydb; " + statement);
+            UNIT_ASSERT_C(!res.IsOk(), statement);
+            UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), test.Error);
+        }
+    }
+}
+
+Y_UNIT_TEST(AlterRejectsRepeatedSetting) {
+    for (const TString setting : {"DATA \"rot\"", "COMPRESSION \"lz4\"", "COMPRESSION_LEVEL 0", "CACHE_MODE \"regular\""}) {
+        const auto res = SqlToYql("USE ydb; ALTER TABLE documents ALTER TIER cold SET " + setting
+            + ", ALTER TIER cold SET " + setting + ";");
+        UNIT_ASSERT(!res.IsOk());
+        UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "Redefinition of ");
+        UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "setting for tier 'cold' in one alter");
+    }
+}
+
+Y_UNIT_TEST(TierNameCannotBeChanged) {
+    const auto res = SqlToYql(R"sql(USE ydb; ALTER TABLE documents ALTER TIER cold SET NAME "archive";)sql");
+    UNIT_ASSERT(!res.IsOk());
+    UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "Unknown table setting: NAME");
+}
+
+Y_UNIT_TEST(TierRemainsAnIdentifier) {
+    for (const TString statement : {
+            "CREATE TABLE tier (tier Uint64, PRIMARY KEY (tier));",
+            "SELECT tier FROM tier;",
+            "ALTER TABLE tier ADD COLUMN tier Uint64;",
+            "CREATE TABLE docs (key Uint64, PRIMARY KEY (key), FAMILY tier (DATA = \"ssd\"));"}) {
+        const auto res = SqlToYql("USE ydb; " + statement);
+        UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+    }
+}
+
+Y_UNIT_TEST(TiersAreNotSupportedForCreateTableAs) {
+    const auto res = SqlToYql(R"sql(
+        USE ydb;
+        CREATE TABLE documents (key, TIER cold ()) AS SELECT 1 AS key;
+    )sql");
+    UNIT_ASSERT(!res.IsOk());
+    UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "Tiers are not supported for CREATE TABLE AS");
+}
+
+Y_UNIT_TEST(DropTierIsNotSupported) {
+    const auto res = SqlToYql("USE ydb; ALTER TABLE documents DROP TIER cold;");
+    UNIT_ASSERT(!res.IsOk());
+}
+
+} // Y_UNIT_TEST_SUITE(TableTiers)
+
 Y_UNIT_TEST_SUITE(ColumnCompression) {
 
 Y_UNIT_TEST(CreateCompressedColumn) {

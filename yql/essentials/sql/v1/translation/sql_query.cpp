@@ -2148,6 +2148,20 @@ bool TSqlQuery::AlterTableAction(const TRule_alter_table_action& node, TAlterTab
             }
             break;
         }
+        case TRule_alter_table_action::kAltAlterTableAction27: {
+            const auto& tierEntry = node.GetAlt_alter_table_action27().GetRule_alter_table_add_tier1().GetRule_tier_entry2();
+            if (!AlterTableAddTier(tierEntry, params)) {
+                return false;
+            }
+            break;
+        }
+        case TRule_alter_table_action::kAltAlterTableAction28: {
+            const auto& alterRule = node.GetAlt_alter_table_action28().GetRule_alter_table_alter_tier1();
+            if (!AlterTableAlterTier(alterRule, params)) {
+                return false;
+            }
+            break;
+        }
         case TRule_alter_table_action::ALT_NOT_SET:
             YQL_ENSURE(false, "Unreachable");
     }
@@ -2313,6 +2327,77 @@ bool TSqlQuery::AlterTableAlterFamily(const TRule_alter_table_alter_column_famil
     } else if (to_lower(settingName.Name) == "cache_mode") {
         if (entry->CacheMode) {
             Ctx_.Error() << "Redefinition of " << to_upper(settingName.Name) << " setting for column family '" << name.Name
+                         << "' in one alter";
+            return false;
+        }
+        if (!StoreString(value, entry->CacheMode, Ctx_)) {
+            Ctx_.Error() << to_upper(settingName.Name) << " value should be a string literal";
+            return false;
+        }
+    } else {
+        Ctx_.Error() << "Unknown table setting: " << settingName.Name;
+        return false;
+    }
+    return true;
+}
+
+bool TSqlQuery::AlterTableAddTier(const TRule_tier_entry& node, TAlterTableParameters& params) {
+    TTierEntry tier(IdEx(node.GetRule_an_id2(), *this));
+    if (!FillTierSettings(node.GetRule_family_settings3(), tier)) {
+        return false;
+    }
+    params.AddTiers.push_back(tier);
+    return true;
+}
+
+bool TSqlQuery::AlterTableAlterTier(const TRule_alter_table_alter_tier& node,
+                                      TAlterTableParameters& params)
+{
+    TTierEntry* entry = nullptr;
+    TIdentifier name = IdEx(node.GetRule_an_id3(), *this);
+    for (auto& tier : params.AlterTiers) {
+        if (tier.Name.Name == name.Name) {
+            entry = &tier;
+            break;
+        }
+    }
+    if (!entry) {
+        entry = &params.AlterTiers.emplace_back(name);
+    }
+    TIdentifier settingName = IdEx(node.GetRule_an_id5(), *this);
+    const TRule_family_setting_value& value = node.GetRule_family_setting_value6();
+    if (to_lower(settingName.Name) == "data") {
+        if (entry->Data) {
+            Ctx_.Error() << "Redefinition of " << to_upper(settingName.Name) << " setting for tier '" << name.Name
+                         << "' in one alter";
+            return false;
+        }
+        if (!StoreString(value, entry->Data, Ctx_)) {
+            Ctx_.Error() << to_upper(settingName.Name) << " value should be a string literal";
+            return false;
+        }
+    } else if (to_lower(settingName.Name) == "compression") {
+        if (entry->Compression) {
+            Ctx_.Error() << "Redefinition of " << to_upper(settingName.Name) << " setting for tier '" << name.Name
+                         << "' in one alter";
+            return false;
+        }
+        if (!StoreString(value, entry->Compression, Ctx_)) {
+            Ctx_.Error() << to_upper(settingName.Name) << " value should be a string literal";
+            return false;
+        }
+    } else if (to_lower(settingName.Name) == "compression_level") {
+        if (entry->CompressionLevel) {
+            Ctx_.Error() << "Redefinition of " << to_upper(settingName.Name) << " setting for tier '" << name.Name << "' in one alter";
+            return false;
+        }
+        if (!StoreInt(value, entry->CompressionLevel, Ctx_)) {
+            Ctx_.Error() << to_upper(settingName.Name) << " value should be an integer";
+            return false;
+        }
+    } else if (to_lower(settingName.Name) == "cache_mode") {
+        if (entry->CacheMode) {
+            Ctx_.Error() << "Redefinition of " << to_upper(settingName.Name) << " setting for tier '" << name.Name
                          << "' in one alter";
             return false;
         }

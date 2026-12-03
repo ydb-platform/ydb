@@ -1014,6 +1014,30 @@ message ColumnFamily {
     CacheMode cache_mode = 6;
 }
 
+message Tier {
+    enum Compression {
+        COMPRESSION_UNSPECIFIED = 0;
+        COMPRESSION_NONE = 1;
+        COMPRESSION_LZ4 = 2;
+        COMPRESSION_ZSTD = 3;
+    }
+
+    enum CacheMode {
+        CACHE_MODE_UNSPECIFIED = 0;
+        CACHE_MODE_REGULAR = 1;
+        CACHE_MODE_IN_MEMORY = 2;
+    }
+
+    // Name of the tier. Use "default" for the tier containing ordinary column families.
+    string name = 1;
+    // Local storage pool settings, as for a column family's data.
+    StoragePool data = 2;
+    Compression compression = 3;
+    // Only supported for ZSTD compression, with the same limits as column families.
+    optional int32 compression_level = 4;
+    CacheMode cache_mode = 5;
+}
+
 message PartitioningSettings {
     // List of columns to partition by
     repeated string partition_by = 1;
@@ -1153,6 +1177,8 @@ message CreateTableRequest {
     optional MetricsSettings metrics_settings = 21;
     // List of multi-column table statistics
     repeated TableMultiColumnStatistics statistics = 22;
+    // Named storage tiers for a row table.
+    repeated Tier tiers = 23;
 }
 
 message CreateTableResponse {
@@ -1293,6 +1319,9 @@ message AlterTableRequest {
     repeated TableMultiColumnStatistics add_statistics = 28;
     // Remove multi-column table statistics (by its names)
     repeated string drop_statistics = 29;
+    // Add/alter named storage tiers of a row table.
+    repeated Tier add_tiers = 30;
+    repeated Tier alter_tiers = 31;
 }
 
 message AlterTableResponse {

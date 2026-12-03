@@ -23,6 +23,8 @@ SRCS(
     kqp_constraints_ut.cpp
     kqp_default_expr_ut.cpp
     kqp_generated_columns_ut.cpp
+    kqp_generated_columns_transactions_ut.cpp
+    kqp_generated_columns_compiler_ut.cpp
     kqp_scheme_ut.cpp
     kqp_secrets_ut.cpp
     kqp_scheme_fulltext_ut.cpp
@@ -35,12 +37,14 @@ PEERDIR(
     contrib/libs/zstd
     library/cpp/json
     library/cpp/string_utils/base64
+    ydb/public/api/grpc/draft
     ydb/public/sdk/cpp/src/client/import
     yql/essentials/types/binary_json
     library/cpp/threading/local_executor
     ydb/core/kqp
     ydb/core/kqp/ut/common
     ydb/library/yql/dq/transform
+    ydb/library/yql/sql_row_program
     ydb/core/tx/replication/service
     ydb/public/lib/ydb_cli/dump/util
     ydb/library/yql/udfs/common/knn

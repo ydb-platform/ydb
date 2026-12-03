@@ -490,6 +490,11 @@ message TTableDescription {
     // Multi-column statistics.
     repeated TMultiColumnStatisticsDescription MultiColumnStatistics = 53;
     repeated string DropMultiColumnStatistics = 54;
+
+    // Internal ALTER command: activate these streams atomically with replica detach.
+    // Omit ReplicationConfig in the request so an older SchemeShard rejects the empty ALTER.
+    // The accepting SchemeShard adds Mode=NONE to pending AlterData for its DataShards.
+    repeated NKikimrProto.TPathID ActivateCdcStreams = 59;
 }
 
 message TCompressionOptions {

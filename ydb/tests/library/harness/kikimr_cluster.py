@@ -2,12 +2,21 @@
 # -*- coding: utf-8 -*-
 import itertools
 import logging
+import sys
 import time
 from concurrent import futures
 
+import yaml
+
 from .kikimr_runner import KiKiMR, KikimrExternalNode
 from .kikimr_cluster_interface import KiKiMRClusterInterface
-import yaml
+
+
+if sys.version_info[0] >= 3:
+    from ydb.tools.ydbd_slice.config_yaml import load as load_cluster_yaml
+else:
+    load_cluster_yaml = yaml.safe_load
+
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +51,7 @@ class ExternalKiKiMRCluster(KiKiMRClusterInterface):
         self.__yaml_config = None
         if yaml_config is not None:
             with open(yaml_config, 'r') as r:
-                self.__yaml_config = yaml.safe_load(r.read())
+                self.__yaml_config = load_cluster_yaml(r)
         self.__kikimr_configure_binary_path = kikimr_configure_binary_path
         self._slots = None
         self.__kikimr_path = kikimr_path

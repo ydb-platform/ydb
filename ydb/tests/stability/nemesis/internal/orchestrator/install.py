@@ -6,9 +6,9 @@ import sys
 import time
 
 import requests
-import yaml
 
 from ydb.tests.stability.nemesis.internal.config import Settings, AgentSettings
+from ydb.tools.ydbd_slice.config_yaml import load as load_cluster_yaml
 
 
 def _get_app_dir() -> str:
@@ -251,7 +251,7 @@ def get_hosts_from_yaml(yaml_path):
         List of host names
     """
     with open(yaml_path, "r") as r:
-        yaml_config = yaml.safe_load(r.read())
+        yaml_config = load_cluster_yaml(r)
         hosts = [host.get("name") or host.get("host") for host in yaml_config.get("hosts", [])]
         if len(hosts) == 0:
             hosts = [

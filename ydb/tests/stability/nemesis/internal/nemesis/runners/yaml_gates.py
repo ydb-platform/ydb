@@ -4,14 +4,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import yaml
+from ydb.tools.ydbd_slice.config_yaml import load as load_cluster_yaml
 
 
 def _load_cluster_doc(path: str) -> dict | None:
     if not path or not Path(path).is_file():
         return None
     with open(path, "r", encoding="utf-8") as f:
-        doc = yaml.safe_load(f.read())
+        doc = load_cluster_yaml(f)
     return doc if isinstance(doc, dict) else None
 
 

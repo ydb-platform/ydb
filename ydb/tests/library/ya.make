@@ -68,6 +68,8 @@ IF (NOT PYTHON3)
         contrib/deprecated/python/futures
         contrib/deprecated/python/enum34
     )
+ELSE()
+    PEERDIR(ydb/tools/ydbd_slice)
 ENDIF()
 
 PEERDIR(

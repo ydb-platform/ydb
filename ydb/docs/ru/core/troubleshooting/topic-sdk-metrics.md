@@ -2,6 +2,12 @@
 
 В этой статье описаны типовые сценарии поиска причин задержек чтения, записи и подтверждения сообщений по [метрикам топиков](../reference/ydb-sdk/observability/metrics/opentelemetry.md#topic-metrics) {{ ydb-short-name }} SDK. Имена метрик в сценариях указаны без префиксов `ydb.topic.reader.` и `ydb.topic.writer.`. Как агрегировать метрики во времени и между экземплярами приложения, описано в разделе [{#T}](../reference/ydb-sdk/observability/metrics/opentelemetry.md#topic-aggregation).
 
+{% note info %}
+
+Гистограммы `message.processing.duration` и `compression.duration` публикуются только для сообщений со сжатием (`codec` не равен `RAW`).
+
+{% endnote %}
+
 ## Reader читает медленно {#reader-slow}
 
 1. Проверьте отставание на сервере по метрике [`topic.partition.lag_messages_max`](../reference/observability/metrics/index.md#topics_partitions). Если значение равно `0`, непрочитанных сообщений на сервере нет. Если оно растёт, Reader отстаёт — перейдите к метрикам SDK.

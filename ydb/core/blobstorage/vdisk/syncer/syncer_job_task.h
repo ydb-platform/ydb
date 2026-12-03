@@ -147,7 +147,6 @@ namespace NKikimr {
             void Output(IOutputStream &str) const;
             TString ToString() const;
             TSjOutcome NextRequest();
-            void AccountFullSyncResult(const TEvBlobStorage::TEvVSyncFullResult& result);
             TSjOutcome Handle(TEvBlobStorage::TEvVSyncResult::TPtr &ev, const TActorId &parentId);
             TSjOutcome Handle(TEvBlobStorage::TEvVSyncFullResult::TPtr &ev, const TActorId &parentId);
             TSjOutcome Handle(TEvLocalSyncDataResult::TPtr &ev);

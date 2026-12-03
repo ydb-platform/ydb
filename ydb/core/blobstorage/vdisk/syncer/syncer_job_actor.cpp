@@ -82,11 +82,7 @@ namespace NKikimr {
         }
 
         void SendRequest(const TActorId& to, std::unique_ptr<IEventBase> request, ui32 flags,
-                const TActorId& transport = {}) {
-            if (request->Type() == TEvBlobStorage::EvVSyncFull) {
-                SyncerCtx->MonGroup.SyncerVSyncFullBytesSent() += request->CalculateSerializedSizeCached();
-                ++SyncerCtx->MonGroup.SyncerVSyncFullMessagesSent();
-            }
+                const TActorId& transport) {
             auto handle = std::make_unique<IEventHandle>(to, SelfId(), request.release(),
                     IEventHandle::MakeFlags(TInterconnectChannels::IC_BLOBSTORAGE_SYNCER, flags));
             if (transport) {
@@ -113,6 +109,8 @@ namespace NKikimr {
 
         void SendOutcomeMsg(std::unique_ptr<IEventBase> ev, const TActorId& to) {
             Y_VERIFY_S(ev && to != TActorId(), SyncerCtx->VCtx->VDiskLogPrefix);
+            ui32 flags = IEventHandle::FlagTrackDelivery | IEventHandle::FlagSubscribeOnSession;
+            TActorId transport;
             if (ev->Type() == TEvBlobStorage::EvVSyncFull) {
                 auto* request = static_cast<TEvBlobStorage::TEvVSyncFull*>(ev.get());
                 if (request->IsInitial()) {
@@ -121,13 +119,14 @@ namespace NKikimr {
                     OpeningRequest = request->Record;
                 } else if (FullSyncHandler) {
                     request->Record.SetSessionAttempt(FullSyncAttempt);
-                    SendRequest(to, std::move(ev), IEventHandle::FlagTrackDelivery, FullSyncTransport);
-                    return;
+                    flags = IEventHandle::FlagTrackDelivery;
+                    transport = FullSyncTransport;
                 }
+                SyncerCtx->MonGroup.SyncerVSyncFullBytesSent() += request->GetCachedByteSize();
+                ++SyncerCtx->MonGroup.SyncerVSyncFullMessagesSent();
             }
 
-            const auto flags = IEventHandle::FlagTrackDelivery | IEventHandle::FlagSubscribeOnSession;
-            SendRequest(to, std::move(ev), flags);
+            SendRequest(to, std::move(ev), flags, transport);
         }
 
         void ProcessPostponedOutcome(const TActorContext &ctx) {
@@ -177,7 +176,6 @@ namespace NKikimr {
         }
 
         void Handle(TEvBlobStorage::TEvVSyncFullResult::TPtr &ev, const TActorContext &ctx) {
-            Task->AccountFullSyncResult(*ev->Get());
             const auto& record = ev->Get()->Record;
             if (record.HasSessionOffer()) {
                 if (OpeningRequest && !FullSyncHandler && record.GetSessionOffer() == FullSyncAttempt &&

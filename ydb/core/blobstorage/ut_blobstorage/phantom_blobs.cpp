@@ -23,7 +23,13 @@ using namespace NKikimr;
 
 Y_UNIT_TEST_SUITE(PhantomBlobs) {
 
-    void TestFullSyncKeepsInitialSnapshot(bool negotiateSession) {
+    enum class EFullSyncMode {
+        Negotiated,
+        OlderPeer,
+        Legacy,
+    };
+
+    void TestFullSyncKeepsInitialSnapshot(EFullSyncMode mode) {
         TEnvironmentSetup env{{
             .NodeCount = 8,
             .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
@@ -58,7 +64,7 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
                 auto msg = std::make_unique<TEvBlobStorage::TEvVSyncFull>(
                     state, source, target, cookie, NKikimrBlobStorage::LogoBlobs, TLogoBlobID{}, 0, TKeyBarrier::First(),
                     NKikimrBlobStorage::EFullSyncProtocol::UnorderedData);
-                if (negotiateSession) {
+                if (mode == EFullSyncMode::Negotiated) {
                     msg->Record.SetSessionAttempt(1);
                     msg->Record.SetSessionAction(action);
                 }
@@ -74,7 +80,7 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
             UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::NODATA);
             const auto initialState = SyncStateFromSyncState(record.GetSyncState());
             auto first = request(targetActor, initialState, 0, NKikimrBlobStorage::FullSyncOpen);
-            if (negotiateSession) {
+            if (mode == EFullSyncMode::Negotiated) {
                 UNIT_ASSERT_VALUES_EQUAL(first->Get()->Record.GetStatus(), NKikimrProto::OK);
                 UNIT_ASSERT_VALUES_EQUAL(first->Get()->Record.GetSessionOffer(), 1);
                 first = request(first->Sender, initialState, 0, NKikimrBlobStorage::FullSyncAccept);
@@ -114,11 +120,11 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
     }
 
     Y_UNIT_TEST(FullSyncSnapshotKeepsInitialHullState) {
-        TestFullSyncKeepsInitialSnapshot(true);
+        TestFullSyncKeepsInitialSnapshot(EFullSyncMode::Negotiated);
     }
 
-    Y_UNIT_TEST(FullSyncSnapshotUnorderedPeerKeepsInitialHullState) {
-        TestFullSyncKeepsInitialSnapshot(false);
+    Y_UNIT_TEST(FullSyncSnapshotOlderPeerKeepsInitialHullState) {
+        TestFullSyncKeepsInitialSnapshot(EFullSyncMode::OlderPeer);
     }
 
     enum class EOnline {
@@ -829,6 +835,11 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
         UNIT_ASSERT(resumed);
     }
 
+    enum class ERequesterStop {
+        JobStopped,
+        NodeCrashed,
+    };
+
     struct TFullSyncSnapshotTest {
         TEnvironmentSetup Env;
         TActorId Service;
@@ -854,12 +865,12 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
             return held;
         }
 
-        explicit TFullSyncSnapshotTest(bool enablePhantoms = true, bool stripSessionFields = false)
+        explicit TFullSyncSnapshotTest(EFullSyncMode mode = EFullSyncMode::Negotiated)
             : Env({
                 .NodeCount = 9,
                 .Erasure = TBlobStorageGroupType::ErasureMirror3dc,
                 .VDiskConfigPreprocessor = [](TVDiskConfig& config) { config.MaxResponseSize = 256; },
-                .EnablePhantomFlagStorage = enablePhantoms,
+                .EnablePhantomFlagStorage = mode != EFullSyncMode::Legacy,
             })
         {
             Env.CreateBoxAndPool(1, 1);
@@ -891,7 +902,7 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
             UNIT_ASSERT(record.GetSessionAction() == NKikimrBlobStorage::FullSyncOpen);
             UNIT_ASSERT(record.GetSessionAttempt());
             OpeningRequest = record;
-            if (stripSessionFields) {
+            if (mode == EFullSyncMode::OlderPeer) {
                 record.ClearSessionAttempt();
                 record.ClearSessionAction();
             }
@@ -956,16 +967,16 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
             Env.Runtime->Send(new IEventHandle(Job, {}, new TEvents::TEvPoisonPill), Job.NodeId());
         }
 
-        void CheckReleased(TActorId worker, bool crash) {
+        void CheckReleased(TActorId worker, ERequesterStop stop) {
             UNIT_ASSERT(Env.Runtime->GetActor(worker));
-            if (crash) {
+            if (stop == ERequesterStop::NodeCrashed) {
                 Env.StopNode(Job.NodeId());
             } else {
                 StopJob();
             }
             Env.Sim(TDuration::MilliSeconds(100));
             UNIT_ASSERT(!Env.Runtime->GetActor(Job));
-            UNIT_ASSERT_VALUES_EQUAL(bool(Env.Runtime->GetActor(Session)), !crash);
+            UNIT_ASSERT_VALUES_EQUAL(bool(Env.Runtime->GetActor(Session)), stop == ERequesterStop::JobStopped);
             UNIT_ASSERT_C(!Env.Runtime->GetActor(worker), "Abandoned full sync still owns a Hull snapshot");
         }
     };
@@ -973,14 +984,14 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
     Y_UNIT_TEST(FullSyncSnapshotReleasedBeforeFirstReply) {
         TFullSyncSnapshotTest t;
         const auto page = t.DataPage(NKikimrBlobStorage::UnorderedData);
-        t.CheckReleased(page->Sender, false);
+        t.CheckReleased(page->Sender, ERequesterStop::JobStopped);
     }
 
     Y_UNIT_TEST(FullSyncSnapshotReleasedBetweenPages) {
         TFullSyncSnapshotTest t;
         const auto worker = t.PauseBetweenPages();
         t.Env.Sim(TDuration::Minutes(11));
-        t.CheckReleased(worker, false);
+        t.CheckReleased(worker, ERequesterStop::JobStopped);
         // A page queued at the VDisk front can reach the handler after the direct close.
         t.Env.Runtime->Send(std::move(t.Continuation), t.Service.NodeId());
         auto reply = t.Take(t.Service.NodeId(), "reply to page after close", [&](IEventHandle& ev) {
@@ -992,12 +1003,20 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
 
     Y_UNIT_TEST(FullSyncSnapshotReleasedOnPeerCrash) {
         TFullSyncSnapshotTest t;
-        t.CheckReleased(t.PauseBetweenPages(), true);
+        t.CheckReleased(t.PauseBetweenPages(), ERequesterStop::NodeCrashed);
     }
 
-    Y_UNIT_TEST(FullSyncSnapshotUnorderedPeerReleasesOnCrash) {
-        TFullSyncSnapshotTest t(/*enablePhantoms=*/true, /*stripSessionFields=*/true);
-        t.CheckReleased(t.PauseBetweenPages(), true);
+    Y_UNIT_TEST(FullSyncSnapshotOlderPeerReleasesOnCrash) {
+        TFullSyncSnapshotTest t(EFullSyncMode::OlderPeer);
+        t.CheckReleased(t.PauseBetweenPages(), ERequesterStop::NodeCrashed);
+    }
+
+    Y_UNIT_TEST(FullSyncSnapshotKeepsOfferedProtocolAfterControlChange) {
+        TFullSyncSnapshotTest t;
+        auto offer = t.TakeOffer();
+        t.Env.SetIcbControl(t.Service.NodeId(), "VDiskControls.EnablePhantomFlagStorage", false);
+        t.Env.Runtime->Send(std::move(offer), t.Job.NodeId());
+        t.FinishFullSync(t.DataPage(NKikimrBlobStorage::UnorderedData));
     }
 
     Y_UNIT_TEST(FullSyncSnapshotClosedBeforeReservationReply) {
@@ -1032,8 +1051,8 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
         t.Env.Runtime->Send(std::move(canceled), t.Service.NodeId());
     }
 
-    Y_UNIT_TEST(FullSyncSnapshotUnorderedPeerReadOnlyRestart) {
-        TFullSyncSnapshotTest t(/*enablePhantoms=*/true, /*stripSessionFields=*/true);
+    Y_UNIT_TEST(FullSyncSnapshotOlderPeerReadOnlyRestart) {
+        TFullSyncSnapshotTest t(EFullSyncMode::OlderPeer);
         const auto worker = t.PauseBetweenPages();
         const auto requester = VDiskIDFromVDiskID(t.OpeningRequest.GetSourceVDiskID());
         const auto info = t.Env.GetGroupInfo(requester.GroupID.GetRawId());
@@ -1050,8 +1069,8 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
         UNIT_ASSERT(!t.Env.Runtime->GetActor(worker));
     }
 
-    Y_UNIT_TEST(FullSyncSnapshotUnorderedPeerRescansAfterExpiry) {
-        TFullSyncSnapshotTest t(/*enablePhantoms=*/true, /*stripSessionFields=*/true);
+    Y_UNIT_TEST(FullSyncSnapshotOlderPeerRescansAfterExpiry) {
+        TFullSyncSnapshotTest t(EFullSyncMode::OlderPeer);
         const auto worker = t.PauseBetweenPages();
         const auto& request = t.Continuation->Get<TEvBlobStorage::TEvVSyncFull>()->Record;
         const auto originalState = SyncStateFromSyncState(request.GetSyncState());
@@ -1127,8 +1146,8 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
         t.Env.Runtime->Send(std::move(done), incrementalJob.NodeId());
     }
 
-    Y_UNIT_TEST(FullSyncSnapshotUnorderedPeerRenewsIdleTimeout) {
-        TFullSyncSnapshotTest t(/*enablePhantoms=*/true, /*stripSessionFields=*/true);
+    Y_UNIT_TEST(FullSyncSnapshotOlderPeerRenewsIdleTimeout) {
+        TFullSyncSnapshotTest t(EFullSyncMode::OlderPeer);
         const auto worker = t.PauseBetweenPages();
         t.Env.Sim(TDuration::Minutes(6));
         t.Env.Runtime->Send(std::move(t.Continuation), t.Service.NodeId());
@@ -1139,8 +1158,8 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
         t.FinishFullSync(std::move(page));
     }
 
-    Y_UNIT_TEST(FullSyncSnapshotUnorderedPeerContinuesAtIdleTimeout) {
-        TFullSyncSnapshotTest t(/*enablePhantoms=*/true, /*stripSessionFields=*/true);
+    Y_UNIT_TEST(FullSyncSnapshotOlderPeerContinuesAtIdleTimeout) {
+        TFullSyncSnapshotTest t(EFullSyncMode::OlderPeer);
         const auto worker = t.PauseBetweenPages();
         t.Env.Sim(TDuration::Minutes(9) + TDuration::Seconds(30));
         auto idle = t.Take(t.Service.NodeId(), "idle notification to full sync handler", [&](IEventHandle& ev) {
@@ -1217,18 +1236,14 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
         send(handler, NKikimrBlobStorage::FullSyncClose);
     }
 
-    void TestFullSyncFallback(bool unordered) {
-        TFullSyncSnapshotTest t(unordered, /*stripSessionFields=*/unordered);
-        const auto protocol = unordered ? NKikimrBlobStorage::UnorderedData : NKikimrBlobStorage::Legacy;
-        t.FinishFullSync(t.DataPage(protocol));
-    }
-
     Y_UNIT_TEST(FullSyncSnapshotLegacyFallback) {
-        TestFullSyncFallback(false);
+        TFullSyncSnapshotTest t(EFullSyncMode::Legacy);
+        t.FinishFullSync(t.DataPage(NKikimrBlobStorage::Legacy));
     }
 
-    Y_UNIT_TEST(FullSyncSnapshotUnorderedPeerWithoutHandshake) {
-        TestFullSyncFallback(true);
+    Y_UNIT_TEST(FullSyncSnapshotOlderPeerWithoutHandshake) {
+        TFullSyncSnapshotTest t(EFullSyncMode::OlderPeer);
+        t.FinishFullSync(t.DataPage(NKikimrBlobStorage::UnorderedData));
     }
 
     Y_UNIT_TEST(TestLoweringMemoryLimit) {

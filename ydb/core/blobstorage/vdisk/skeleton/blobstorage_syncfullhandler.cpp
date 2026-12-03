@@ -34,12 +34,15 @@ namespace NKikimr {
         const ui64 DbBirthLsn;
 
         using TSessionKey = std::pair<TVDiskID, TVDiskID>; // { SourceVDisk, TargetVDisk }
+        enum class ESessionState { Offered, Reserving, Scanning, Expired };
+
         struct TSession {
             TSessionKey Key;
             TActorId Requester;
             TActorId InterconnectSession;
             ui64 Attempt;
             ui64 Cookie;
+            ESessionState State;
             TActorId Worker;
             ui64 LastPageCookie = 0;
             TSyncState SyncState = {};
@@ -86,13 +89,17 @@ namespace NKikimr {
         };
         THashMap<ui64, TPendingFullSync> PendingFullSyncs; // keyed by reservation cookie
 
-        void RespondWithErroneousStatus(const TEventInfo& evInfo, TSyncState syncState,
-                    NKikimrProto::EReplyStatus status) {
-            auto result = std::make_unique<TEvBlobStorage::TEvVSyncFullResult>(status, SelfVDiskId,
-                    syncState, evInfo.Record.GetCookie(), evInfo.Now,
+        TEvBlobStorage::TEvVSyncFullResult* MakeResult(const TEventInfo& evInfo, NKikimrProto::EReplyStatus status) {
+            return new TEvBlobStorage::TEvVSyncFullResult(status, SelfVDiskId, evInfo.Record.GetCookie(), evInfo.Now,
                     IFaceMonGroup->SyncFullResMsgsPtr(), nullptr, evInfo.Event->GetChannel(),
                     evInfo.Protocol, HullCtx->VCtx->GetOutOfSpaceState().GetLocalStatusFlags());
-            SendVDiskResponse(TActivationContext::AsActorContext(), evInfo.Event->Sender, result.release(),
+        }
+
+        void RespondWithErroneousStatus(const TEventInfo& evInfo, TSyncState syncState,
+                    NKikimrProto::EReplyStatus status) {
+            auto* result = MakeResult(evInfo, status);
+            SyncStateFromSyncState(syncState, result->Record.MutableSyncState());
+            SendVDiskResponse(TActivationContext::AsActorContext(), evInfo.Event->Sender, result,
                     evInfo.Event->Cookie, HullCtx->VCtx, {});
         }
 
@@ -167,7 +174,15 @@ namespace NKikimr {
                     stage));
         }
 
-        void ReserveFullSync(TEventInfo& evInfo, ui64 cookie) {
+        void ReserveFullSync(TEventInfo&& evInfo, TSession* session = nullptr) {
+            if (session) {
+                // Only UnorderedData offers a session. Accept honors that offer even if the control changed.
+                evInfo.Protocol = NKikimrBlobStorage::UnorderedData;
+                session->State = ESessionState::Reserving;
+            } else if (evInfo.Protocol == NKikimrBlobStorage::UnorderedData) {
+                session = &AddSession(evInfo, ESessionState::Reserving);
+            }
+            const ui64 cookie = session ? session->Cookie : ++LastCookie;
             // Capture the cursor and Hull snapshot together on the skeleton mailbox.
             const ui32 orderNumber = HullCtx->VCtx->Top->GetOrderNumber(TVDiskIdShort(evInfo.SourceVDisk));
             const ui64 lsn = Db->LsnMngr->GetConfirmedLsnForSyncLog();
@@ -177,6 +192,7 @@ namespace NKikimr {
         }
 
         void StartWorker(const TEventInfo& evInfo, TSession& session, THullDsSnap&& snapshot) {
+            session.State = ESessionState::Scanning;
             session.LastPageCookie = evInfo.Record.GetCookie();
             session.Worker = Register(CreateHullSyncFullActorUnorderedDataProtocol(
                     Db->Config,
@@ -191,37 +207,49 @@ namespace NKikimr {
                     evInfo.Event));
         }
 
-        TSession& AddSession(const TEventInfo& evInfo) {
+        void DropOffers(const TSessionKey& key) {
+            DropSessions([&](const TSession& session) {
+                return session.Key == key && session.State == ESessionState::Offered;
+            });
+        }
+
+        TSession& AddSession(const TEventInfo& evInfo, ESessionState state) {
+            DropOffers(evInfo.SessionKey);
             const TActorId transport = evInfo.Event->InterconnectSession;
             if (transport && SessionUsers[transport]++ == 0) {
                 Send(transport, new TEvents::TEvSubscribe, IEventHandle::FlagTrackDelivery);
             }
             return Sessions.emplace_back(TSession{evInfo.SessionKey, evInfo.Event->Sender, transport,
-                    evInfo.Record.GetSessionAttempt(), ++LastCookie, {}});
+                    evInfo.Record.GetSessionAttempt(), ++LastCookie, state, {}});
+        }
+
+        auto DropSession(std::list<TSession>::iterator session) {
+            if (auto pending = PendingFullSyncs.find(session->Cookie); pending != PendingFullSyncs.end()) {
+                RespondWithErroneousStatus(pending->second.EventInfo, {}, NKikimrProto::ERROR);
+                PendingFullSyncs.erase(pending);
+            }
+            if (session->Worker) {
+                Send(session->Worker, new TEvents::TEvPoisonPill);
+            }
+            if (const auto transport = session->InterconnectSession) {
+                auto it = SessionUsers.find(transport);
+                if (!--it->second) {
+                    Send(transport, new TEvents::TEvUnsubscribe);
+                    SessionUsers.erase(it);
+                }
+            }
+            return Sessions.erase(session);
         }
 
         template<typename TPredicate>
-        void DropSessions(TPredicate matches, bool poisonWorker = true) {
-            Sessions.remove_if([&](const TSession& session) {
-                if (!matches(session)) {
-                    return false;
+        void DropSessions(TPredicate matches) {
+            for (auto it = Sessions.begin(); it != Sessions.end();) {
+                if (matches(*it)) {
+                    it = DropSession(it);
+                } else {
+                    ++it;
                 }
-                if (auto pending = PendingFullSyncs.find(session.Cookie); pending != PendingFullSyncs.end()) {
-                    RespondWithErroneousStatus(pending->second.EventInfo, {}, NKikimrProto::ERROR);
-                    PendingFullSyncs.erase(pending);
-                }
-                if (session.Worker && poisonWorker) {
-                    Send(session.Worker, new TEvents::TEvPoisonPill);
-                }
-                if (const auto transport = session.InterconnectSession) {
-                    auto it = SessionUsers.find(transport);
-                    if (!--it->second) {
-                        Send(transport, new TEvents::TEvUnsubscribe);
-                        SessionUsers.erase(it);
-                    }
-                }
-                return true;
-            });
+            }
         }
 
         bool MatchesRequest(const TSession& session, const TEventInfo& evInfo) const {
@@ -230,17 +258,14 @@ namespace NKikimr {
                     session.InterconnectSession == evInfo.Event->InterconnectSession;
         }
 
-        bool IsOffer(const TSession& session) const {
-            return session.Attempt && !session.Worker && !PendingFullSyncs.contains(session.Cookie);
+        auto FindSession(const TEventInfo& evInfo) {
+            return FindIf(Sessions, [&](const TSession& session) { return MatchesRequest(session, evInfo); });
         }
 
         void OpenSession(const TEventInfo& evInfo) {
-            DropSessions([&](const TSession& session) { return session.Key == evInfo.SessionKey && IsOffer(session); });
-            const auto& session = AddSession(evInfo);
+            const auto& session = AddSession(evInfo, ESessionState::Offered);
             const auto channel = evInfo.Event->GetChannel();
-            auto* offer = new TEvBlobStorage::TEvVSyncFullResult(NKikimrProto::OK, SelfVDiskId,
-                    evInfo.Record.GetCookie(), evInfo.Now, IFaceMonGroup->SyncFullResMsgsPtr(), nullptr,
-                    channel, evInfo.Protocol, HullCtx->VCtx->GetOutOfSpaceState().GetLocalStatusFlags());
+            auto* offer = MakeResult(evInfo, NKikimrProto::OK);
             offer->Record.SetSessionOffer(session.Attempt);
             auto reply = std::make_unique<IEventHandle>(session.Requester, SelfId(), offer,
                     IEventHandle::MakeFlags(channel, IEventHandle::FlagTrackDelivery), session.Cookie);
@@ -250,45 +275,38 @@ namespace NKikimr {
             offer->FinalizeAndSend(TActivationContext::AsActorContext(), std::move(reply));
         }
 
-        void HandleSessionRequest(TEventInfo& evInfo) {
-            auto it = FindIf(Sessions, [&](const TSession& session) { return MatchesRequest(session, evInfo); });
-            if (it != Sessions.end()) {
-                const auto action = evInfo.Record.GetSessionAction();
-                if (action == NKikimrBlobStorage::FullSyncAccept && IsOffer(*it) && evInfo.Event->Get()->IsInitial()) {
-                    ReserveFullSync(evInfo, it->Cookie);
+        void HandlePage(TEventInfo& evInfo) {
+            if (evInfo.Event->Get()->IsInitial()) {
+                if (!evInfo.Record.HasSessionAttempt() && (evInfo.Protocol == NKikimrBlobStorage::Legacy ||
+                        evInfo.Protocol == NKikimrBlobStorage::UnorderedData)) {
+                    return ReserveFullSync(std::move(evInfo));
+                }
+            } else if (!evInfo.Record.HasSessionAttempt() && evInfo.Protocol == NKikimrBlobStorage::Legacy) {
+                return CreateActorForLegacyProtocol(evInfo, evInfo.ClientSyncState, Hull->GetIndexSnapshot());
+            } else if (auto it = FindSession(evInfo); it != Sessions.end() &&
+                    (evInfo.Record.HasSessionAttempt() || evInfo.Protocol == NKikimrBlobStorage::UnorderedData)) {
+                if (it->State == ESessionState::Scanning) {
+                    it->LastPageCookie = evInfo.Record.GetCookie();
+                    Send(evInfo.Event->Forward(it->Worker));
                     return;
                 }
-                if (action == NKikimrBlobStorage::FullSyncPage && !evInfo.Event->Get()->IsInitial()) {
-                    if (it->Worker) {
-                        it->LastPageCookie = evInfo.Record.GetCookie();
-                        Send(evInfo.Event->Forward(it->Worker));
-                        return;
-                    }
-                    if (!it->Attempt && !PendingFullSyncs.contains(it->Cookie) &&
-                            evInfo.Record.GetCookie() == it->LastPageCookie + 1 &&
-                            evInfo.ClientSyncState == it->SyncState) {
-                        // Older jobs can commit a partial scan on error. Replay the entire Hull scan
-                        // at their next cookie and keep their original incremental position.
-                        StartWorker(evInfo, *it, Hull->GetIndexSnapshot());
-                        return;
-                    }
+                if (it->State == ESessionState::Expired && evInfo.Record.GetCookie() == it->LastPageCookie + 1 &&
+                        evInfo.ClientSyncState == it->SyncState) {
+                    // Older jobs can commit a partial scan on error. Replay the entire Hull scan
+                    // at their next cookie and keep their original incremental position.
+                    StartWorker(evInfo, *it, Hull->GetIndexSnapshot());
+                    return;
                 }
             }
             RespondWithErroneousStatus(evInfo, {}, NKikimrProto::ERROR);
         }
 
-        void HandleUnorderedData(TEventInfo& evInfo) {
-            if (evInfo.Event->Get()->IsInitial()) {
-                DropSessions([&](const TSession& session) { return session.Key == evInfo.SessionKey && IsOffer(session); });
-                const ui64 cookie = AddSession(evInfo).Cookie;
-                ReserveFullSync(evInfo, cookie);
-            } else {
-                HandleSessionRequest(evInfo);
-            }
-        }
-
         void Handle(TEvents::TEvGone::TPtr& ev) {
-            DropSessions([&](const TSession& session) { return session.Worker == ev->Sender; }, false);
+            auto it = FindIf(Sessions, [&](const TSession& session) { return session.Worker == ev->Sender; });
+            if (it != Sessions.end()) {
+                it->Worker = {};
+                DropSession(it);
+            }
         }
 
         void Handle(TEvCheckFullSyncIdle::TPtr& ev) {
@@ -299,6 +317,7 @@ namespace NKikimr {
             if (it != Sessions.end()) {
                 Send(it->Worker, new TEvents::TEvPoisonPill);
                 it->Worker = {};
+                it->State = ESessionState::Expired;
             }
         }
 
@@ -314,7 +333,9 @@ namespace NKikimr {
             if (ev->Get()->SourceType == TEvents::TEvSubscribe::EventType) {
                 DropTransportSessions(ev->Sender);
             } else if (ev->Get()->SourceType == TEvBlobStorage::EvVSyncFullResult) {
-                DropSessions([&](const TSession& session) { return IsOffer(session) && session.Cookie == ev->Cookie; });
+                DropSessions([&](const TSession& session) {
+                    return session.Cookie == ev->Cookie && session.State == ESessionState::Offered;
+                });
             }
         }
 
@@ -344,49 +365,47 @@ namespace NKikimr {
                 }
                 return;
             }
-
             if (!CheckEvent(evInfo)) {
                 YDB_LOG_DEBUG_CTX(TActivationContext::AsActorContext(), "TVSyncFullHandler: TEvVSyncFull event discarded,",
                     {"VDiskLogPrefix", Db->VCtx->VDiskLogPrefix},
                     {"marker", "BSVSFH05"});
                 return;
             }
-
-            const bool initial = evInfo.Event->Get()->IsInitial();
             const bool sessionRequest = action != NKikimrBlobStorage::FullSyncPage || evInfo.Record.HasSessionAttempt();
             if (sessionRequest && (!evInfo.Record.GetSessionAttempt() ||
                     (evInfo.Event->Sender.NodeId() != SelfId().NodeId() && !evInfo.Event->InterconnectSession))) {
                 RespondWithErroneousStatus(evInfo, {}, NKikimrProto::ERROR);
                 return;
             }
-            const bool opening = initial && action == NKikimrBlobStorage::FullSyncOpen;
-            if (opening && evInfo.Protocol == NKikimrBlobStorage::UnorderedData) {
-                OpenSession(evInfo);
-                return;
-            }
-
-            if (initial && AnyOf(PendingFullSyncs, [&](const auto& item) {
-                    return item.second.EventInfo.SourceVDisk.SameExceptGeneration(evInfo.SourceVDisk);
-                })) {
-                RespondWithErroneousStatus(evInfo, {}, NKikimrProto::BLOCKED);
-                return;
-            }
-            if (sessionRequest && !opening) {
-                HandleSessionRequest(evInfo);
-                return;
-            }
-
-            if (evInfo.Protocol == NKikimrBlobStorage::Legacy) {
-                if (initial) {
-                    ReserveFullSync(evInfo, ++LastCookie);
-                } else {
-                    CreateActorForLegacyProtocol(evInfo, evInfo.ClientSyncState, Hull->GetIndexSnapshot());
+            const bool initial = evInfo.Event->Get()->IsInitial();
+            if (initial) {
+                if (action == NKikimrBlobStorage::FullSyncOpen && evInfo.Protocol == NKikimrBlobStorage::UnorderedData) {
+                    return OpenSession(evInfo);
                 }
-            } else if (evInfo.Protocol == NKikimrBlobStorage::UnorderedData) {
-                HandleUnorderedData(evInfo);
-            } else {
-                RespondWithErroneousStatus(evInfo, {}, NKikimrProto::ERROR);
+                if (AnyOf(PendingFullSyncs, [&](const auto& item) {
+                        return item.second.EventInfo.SourceVDisk.SameExceptGeneration(evInfo.SourceVDisk);
+                    })) {
+                    return RespondWithErroneousStatus(evInfo, {}, NKikimrProto::BLOCKED);
+                }
             }
+            switch (action) {
+                case NKikimrBlobStorage::FullSyncOpen:
+                    if (initial && evInfo.Protocol == NKikimrBlobStorage::Legacy) {
+                        return ReserveFullSync(std::move(evInfo));
+                    }
+                    break;
+                case NKikimrBlobStorage::FullSyncAccept:
+                    if (auto it = FindSession(evInfo);
+                            initial && it != Sessions.end() && it->State == ESessionState::Offered) {
+                        return ReserveFullSync(std::move(evInfo), &*it);
+                    }
+                    break;
+                case NKikimrBlobStorage::FullSyncPage:
+                    return HandlePage(evInfo);
+                default:
+                    break;
+            }
+            RespondWithErroneousStatus(evInfo, {}, NKikimrProto::ERROR);
         }
 
         void Handle(NSyncLog::TEvSyncLogReserveFullSyncResult::TPtr& ev) {
@@ -406,9 +425,10 @@ namespace NKikimr {
                     return;
                 } else {
                     auto session = FindIf(Sessions, [&](const TSession& s) { return s.Cookie == ev->Cookie; });
-                    Y_ABORT_UNLESS(session != Sessions.end());
+                    Y_ABORT_UNLESS(session != Sessions.end() && session->State == ESessionState::Reserving);
                     DropSessions([&](const TSession& other) {
-                        return other.Key == session->Key && other.Cookie != session->Cookie && !IsOffer(other);
+                        return other.Key == session->Key && other.Cookie != session->Cookie &&
+                                other.State != ESessionState::Offered;
                     });
                     session->SyncState = pending.SyncState;
                     StartWorker(evInfo, *session, std::move(pending.Snapshot));

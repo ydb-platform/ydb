@@ -1,11 +1,10 @@
 #pragma once
 
 #include "defs.h"
-#include <ydb/core/blobstorage/vdisk/common/vdisk_events.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/hull_ds_all_snap.h>
 
 namespace NKikimr {
-    struct TEvCheckFullSyncIdle : TEventLocal<TEvCheckFullSyncIdle, EventSpaceBegin(TEvents::ES_PRIVATE)> {};
+    struct TEvCheckFullSyncIdle : TEventLocal<TEvCheckFullSyncIdle, TEvBlobStorage::EvFullSyncIdle> {};
 
     // Actor for legacy protocol
     // New instance of the actor is created to prepare every TEvVSyncFullResult message

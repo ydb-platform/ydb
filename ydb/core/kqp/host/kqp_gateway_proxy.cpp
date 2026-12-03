@@ -944,20 +944,6 @@ void FillExpectedTableSchema(NKikimrSchemeOp::TTableDescription& expected, const
     expected.MutableKeyColumnNames()->CopyFrom(metadata.GetKeyColunmNames());
 }
 
-bool HasPreparedTemporaryTableCreate(const NKqpProto::TKqpPhyQuery& query, const TString& path)
-{
-    const auto tablePath = NKikimr::CanonizePath(path);
-    return AnyOf(query.GetTransactions(), [&](const auto& tx) {
-        if (tx.GetType() != NKqpProto::TKqpPhyTx::TYPE_SCHEME || !tx.GetSchemeOperation().HasCreateTable()) {
-            return false;
-        }
-
-        const auto& create = tx.GetSchemeOperation().GetCreateTable();
-        const auto& table = create.HasCreateIndexedTable() ? create.GetCreateIndexedTable().GetTableDescription() : create.GetCreateTable();
-        return table.GetTemporary() && NKikimr::CanonizePath(JoinPath({create.GetWorkingDir(), table.GetName()})) == tablePath;
-    });
-}
-
 TString CheckGeneratedAlterBatch(const NKqpProto::TKqpPhyQuery& query, const NKikimrSchemeOp::TTableDescription& expected,
     const TKqpTempTablesState* tempTables)
 {
@@ -1163,6 +1149,9 @@ public:
         TString tableName;
         {
             auto metadata = SessionCtx->Tables().GetTable(cluster, settings.TablePath).Metadata;
+            if (auto error = CheckUnresolvedTemporaryTableDdl(metadata->Name, "Truncate the temporary table in a separate query after creating it.")) {
+                return std::move(*error);
+            }
 
             std::pair<TString, TString> pathPair;
             TString error;
@@ -1456,9 +1445,10 @@ public:
         }
 
         // Ordinary ALTER cannot bind the logical path to a temporary table created earlier in this batch.
-        if (!req.has_table_metadata() && HasPreparedTemporaryTableCreate(SessionCtx->Query().PreparingQuery->GetPhysicalQuery(), req.path())) {
-            return MakeFuture(ResultFromIssues<TGenericResult>(TIssuesIds::KIKIMR_BAD_REQUEST,
-                "Alter the temporary table in a separate query after creating it.", {}));
+        if (!req.has_table_metadata()) {
+            if (auto error = CheckUnresolvedTemporaryTableDdl(req.path(), "Alter the temporary table in a separate query after creating it.")) {
+                return MakeFuture(std::move(*error));
+            }
         }
 
         const auto opType = *ops.begin();
@@ -1710,6 +1700,9 @@ public:
     TFuture<TGenericResult> RenameTable(const TString& src, const TString& dst, const TString& cluster) override {
         CHECK_PREPARED_DDL(RenameTable);
 
+        if (auto error = CheckUnresolvedTemporaryTableDdl(src, "Cannot rename a temporary table created earlier in the same query.")) {
+            return MakeFuture(std::move(*error));
+        }
         auto metadata = SessionCtx->Tables().GetTable(cluster, src).Metadata;
 
         std::pair<TString, TString> pathPair;
@@ -1758,6 +1751,9 @@ public:
         CHECK_PREPARED_DDL(DropTable);
 
         auto metadata = SessionCtx->Tables().GetTable(cluster, settings.Table).Metadata;
+        if (auto error = CheckUnresolvedTemporaryTableDdl(metadata->Name, "Drop the temporary table in a separate query after creating it.")) {
+            return MakeFuture(std::move(*error));
+        }
 
         std::pair<TString, TString> pathPair;
         TString error;
@@ -2779,6 +2775,9 @@ public:
             return MakeFuture(errResult);
         }
 
+        if (auto error = CheckUnresolvedTemporaryTableDdl(req.path(), "Alter the temporary table in a separate query after creating it.")) {
+            return MakeFuture(std::move(*error));
+        }
         const auto opType = *ops.begin();
 
         auto& phyQuery = *SessionCtx->Query().PreparingQuery->MutablePhysicalQuery();
@@ -4067,6 +4066,33 @@ public:
     }
 
 private:
+    TMaybe<TGenericResult> CheckUnresolvedTemporaryTableDdl(const TString& path, TStringBuf message) const {
+        if (!IsPrepare() || !SessionCtx->Query().PreparingQuery) {
+            return Nothing();
+        }
+
+        const auto tablePath = NKikimr::CanonizePath(path);
+        const auto& query = SessionCtx->Query().PreparingQuery->GetPhysicalQuery();
+        const bool hasTemporaryCreate = AnyOf(query.GetTransactions(), [&](const auto& tx) {
+            if (tx.GetType() != NKqpProto::TKqpPhyTx::TYPE_SCHEME || !tx.GetSchemeOperation().HasCreateTable()) {
+                return false;
+            }
+
+            const auto& create = tx.GetSchemeOperation().GetCreateTable();
+            const auto matches = [&](const auto& table) {
+                return table.GetTemporary() && NKikimr::CanonizePath(JoinPath({create.GetWorkingDir(), table.GetName()})) == tablePath;
+            };
+            if (create.HasCreateColumnTable()) {
+                return matches(create.GetCreateColumnTable());
+            }
+            return create.HasCreateIndexedTable() ? matches(create.GetCreateIndexedTable().GetTableDescription()) : matches(create.GetCreateTable());
+        });
+        if (hasTemporaryCreate) {
+            return ResultFromIssues<TGenericResult>(TIssuesIds::KIKIMR_BAD_REQUEST, TString(message), {});
+        }
+        return Nothing();
+    }
+
     TMaybe<TGenericResult> CheckOldSecretCreationDisabled(const TString& typeId) const {
         if (!AppData()->FeatureFlags.GetDisableOldSecretCreation() || to_lower(typeId) != "secret") {
             return Nothing();

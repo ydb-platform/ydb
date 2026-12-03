@@ -6384,6 +6384,35 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             CompareYson("[[[100];10]]", FormatResultSetYson(exec(observer, "SELECT * FROM Temp;").GetResultSet(0)));
         }
 
+        void CheckTableDdlWithUnboundTemporaryTarget(const std::string& ddl) {
+            auto appConfig = GeneratedColumnsAppConfig();
+            appConfig.MutableTableServiceConfig()->SetEnableTempTablesForUser(true);
+            TTestFixture fixture("CREATE TABLE Temp (k Int32 NOT NULL, a Int32, PRIMARY KEY (k));",
+                "INSERT INTO Temp (k, a) VALUES (10, 100);", TKikimrSettings(appConfig).SetWithSampleTables(false).SetEnableTempTables(true));
+
+            const std::string create = "CREATE TEMP TABLE Temp (k Int32 NOT NULL, a Int32, PRIMARY KEY (k));";
+            const std::string add = "ALTER TABLE Temp ADD COLUMN v Int32 AS (a + 1);";
+            const auto result = fixture.QuerySession().ExecuteQuery(create + ddl + add, TTxControl::NoTx()).GetValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::BAD_REQUEST, result.GetIssues().ToString());
+            fixture.Check("SELECT * FROM Temp;", "[[[100];10]]");
+        }
+
+        Y_UNIT_TEST(DropTemporaryTableCreatedInBatchIsRejected) {
+            CheckTableDdlWithUnboundTemporaryTarget("DROP TABLE Temp;");
+        }
+
+        Y_UNIT_TEST(DropTemporaryTableIfExistsCreatedInBatchIsRejected) {
+            CheckTableDdlWithUnboundTemporaryTarget("DROP TABLE IF EXISTS Temp;");
+        }
+
+        Y_UNIT_TEST(RenameTemporaryTableCreatedInBatchIsRejected) {
+            CheckTableDdlWithUnboundTemporaryTarget("ALTER TABLE Temp RENAME TO Renamed;");
+        }
+
+        Y_UNIT_TEST(TruncateTemporaryTableCreatedInBatchIsRejected) {
+            CheckTableDdlWithUnboundTemporaryTarget("TRUNCATE TABLE Temp;");
+        }
+
         Y_UNIT_TEST_TWIN(AlterAddVirtualColumnAfterCreateTempIfNotExists, TempExists) {
             auto appConfig = GeneratedColumnsAppConfig();
             appConfig.MutableTableServiceConfig()->SetEnableTempTablesForUser(true);

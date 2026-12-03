@@ -584,7 +584,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardInfoTypesTest) {
         UNIT_ASSERT_VALUES_EQUAL(changed->PartitionConfigFull().GetTiers(0).GetFamily().DebugString(),
             expected.DebugString());
 
-        source.Reset(new TTableInfo(std::move(*changed)));
+        source->PrepareAlter(changed);
+        source->FinishAlter();
         update->ClearStorageConfig();
         update->SetColumnCodec(NKikimrSchemeOp::ColumnCodecLZ4);
         expected.SetColumnCodec(NKikimrSchemeOp::ColumnCodecLZ4);

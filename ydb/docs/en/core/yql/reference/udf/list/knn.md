@@ -114,7 +114,7 @@ The `ToBinaryStringBit` function maps coordinates that are greater than `0` to `
 
 `Knn::ApplyRemoteEmbedder` converts text to an embedding, a numeric vector that represents its meaning. It calls a remote model from a YQL query. Use the scalar form for one search phrase and the batch form for a table of documents. The service must support the [OpenAI Embeddings API](https://developers.openai.com/api/reference/resources/embeddings/methods/create).
 
-Set `Model` to a model ID supported by the service. In `BaseUrl`, specify the scheme (HTTP or HTTPS), host, and any port or path prefix. The address must be reachable from the database nodes. For example, with `https://api.openai.com/v1`, the function sends a JSON `POST` to `/v1/embeddings` and requests `float` coordinates.
+Set `Model` to a model ID supported by the service. For `BaseUrl`, supply an absolute HTTP or HTTPS URL reachable from the database nodes, with an optional port and path prefix. The UDF rejects URLs with embedded credentials, a query string (including API version parameters), or a fragment. It always appends `/embeddings` to the base path. For example, with `https://api.openai.com/v1`, it sends a JSON `POST` to `/v1/embeddings` and requests `float` coordinates.
 
 Store the service's API token in a schema secret using [`CREATE SECRET`](../../syntax/create-secret.md). Pass its absolute path as a `String` literal in `AuthSecretName`. {{ ydb-short-name }} adds the `Bearer` prefix when it sends the token. The user running the query needs the [`SELECT ROW` permission on the secret](../../../../concepts/datamodel/secrets.md#secret_access).
 
@@ -150,18 +150,21 @@ Knn::ApplyRemoteEmbedder(
 ) -> Stream<Struct<Embedding: String, PassThrough: T, Status: Uint32>>
 ```
 
-The following query sends two article titles in one request and returns each successful embedding with its article ID. [`AS_TABLE`](../../syntax/select/from_as_table.md) turns the list of structures into an input table. `PROCESS ... USING` passes its row stream to the function through `TableRows()`. Queries can use the short name `ApplyRemoteEmbedder`. In a view definition, use `Knn::ApplyRemoteEmbedder`.
+The following query reads the `Utf8?` column `fact` from the [`Facts` table](#exact-vector-search-examples-create) and skips rows where `fact` is `NULL`. The cast produces a `String?`, and [`Unwrap`](../../builtins/basic.md#unwrap) extracts the `String` required for `Text`.
+
+`PROCESS ... USING` passes the rows to the function through `TableRows()`. The final `SELECT` returns each successful embedding with its fact ID. Queries can use the short name `ApplyRemoteEmbedder`. In a view definition, use `Knn::ApplyRemoteEmbedder`.
 
 ```yql
-$articles = AsList(
-    AsStruct('Reset a password' AS Text, 101u AS PassThrough),
-    AsStruct('Change an email address' AS Text, 102u AS PassThrough)
-);
+$input = SELECT
+    Unwrap(CAST(fact AS String)) AS Text,
+    id AS PassThrough
+FROM Facts
+WHERE fact IS NOT NULL;
 
-$results = PROCESS AS_TABLE($articles)
+$results = PROCESS $input
     USING ApplyRemoteEmbedder(
         TableRows(), 'text-embedding-3-small', 'https://api.openai.com/v1',
-        '/Root/embedder_token', 2u
+        '/Root/embedder_token', 16u
     );
 
 SELECT PassThrough AS id, Embedding
@@ -175,16 +178,23 @@ Omitting a trailing `Uint32?` argument uses its default value.
 
 | Argument | Default | Effect |
 | --- | --- | --- |
-| `BatchSize` (batch form) | `32` | Maximum rows per request. Use a positive value. A batch holds at most 1,024 rows and 1 MiB of estimated input, including `PassThrough` and row overhead. |
-| `MaxTokensPerSecond` (batch form) | `0` (unlimited) | Target number of input tokens per second for each stream. The function estimates one token per input byte, with a minimum of one per text, and increases the delay if the service reports a higher count in `usage.prompt_tokens`. |
+| `BatchSize` (batch form) | `32` | Maximum rows per request. Use a positive value. A batch holds at most 1,024 rows and 1 MiB of estimated input, including row overhead and measurable `PassThrough` data. |
+| `MaxTokensPerSecond` (batch form) | `0` (unlimited) | Target number of input tokens per second for each stream. The function estimates one token per input byte, with a minimum of one per text. A higher `usage.prompt_tokens` count can delay the next request or [cause the batch to return `502`](#applyremoteembedder-results). |
 | `MaxRetries` | `5` | Number of additional attempts after a transport error or HTTP `408`, `429`, or `5xx`. Use `0` for one attempt. |
 | `Timeout` | `60` | Positive timeout in seconds for each HTTP attempt. For one scalar call or one batch, all attempts and waits share a deadline of twice this value. |
+
+If the UDF cannot estimate the size of a `PassThrough` value, as with a dictionary (`Dict`), it sends that row in a batch of its own regardless of `BatchSize`. Pass a small document ID for predictable batching.
 
 #### Results and errors {#applyremoteembedder-results}
 
 On success, `Status` contains the HTTP `2xx` status and `Embedding` contains a [binary `Float` vector](#functions-convert-format). You can write it directly to a `String` column, pass it to a [distance function](#functions-distance), or inspect its coordinates with `Knn::FloatFromBinaryString`.
 
-On a failed request, `Embedding` is an empty string. `Status` contains the final HTTP status, or `0` for a transport failure such as a timeout. If the function receives an invalid response, such as a missing vector or a response body larger than 16 MiB, it returns `502` immediately. A failed batch still returns one row per input, each with its original `PassThrough` and the same status.
+On a failed request, `Embedding` is an empty string. A failed batch returns one row per input, each with its original `PassThrough` and the same `Status`.
+
+- A transport failure on the final attempt, such as a timeout, gives status `0`.
+- For an HTTP response outside the `2xx` range, the status determines whether the UDF retries. For example, a `429` response is eligible for retry even if its body exceeds 16 MiB. If it is the final response, `Status` is `429`.
+- For a `2xx` response, the UDF returns `502` immediately if the body exceeds 16 MiB or the embedding data is invalid, for example if a vector is missing.
+- With rate limiting enabled, the service may report more tokens in `usage.prompt_tokens` than the UDF estimated. If the extra tokens alone would require a delay of at least twice `Timeout` at the configured rate, the UDF discards the batch's vectors and returns `502` for every row, even after HTTP `200`. Increase `Timeout` or `MaxTokensPerSecond` to accommodate the extra tokens.
 
 Invalid arguments or an unavailable secret fail the query. The query also fails if a single text exceeds 1 MiB, a stream row exceeds the batch size limit in bytes, or the required rate-limit delay exceeds the batch deadline.
 

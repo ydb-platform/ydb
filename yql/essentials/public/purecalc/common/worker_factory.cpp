@@ -89,6 +89,8 @@ TWorkerFactory<TBase>::TWorkerFactory(TWorkerFactoryOptions options, EProcessorM
 
     // Prepare input struct types and extract all column names from inputs
     auto typeCtx = PrepareTypeContext(options.ModuleResolver);
+    const auto& additionalSqlFlags = options.InternalSettings.AdditionalSqlFlags;
+    typeCtx->SqlFlags->insert(additionalSqlFlags.begin(), additionalSqlFlags.end());
 
     const auto& inputSchemas = options.InputSpec.GetSchemas();
     const auto& allVirtualColumns = options.InputSpec.GetAllVirtualColumns();
@@ -259,7 +261,7 @@ TExprNode::TPtr TWorkerFactory<TBase>::Compile(
         settings.ModuleMapping = modules;
         settings.EnableGenericUdfs = true;
         settings.File = "generated.sql";
-        settings.Flags = GetSqlFlags(BlockEngineMode_);
+        settings.Flags = *typeContext->SqlFlags;
         settings.AllowTablesFunction = true;
         const TString libraryPrefix = NYql::GetDefaultFilePrefix() + "yql_libs/";
         for (auto& [key, block] : UserData_) {

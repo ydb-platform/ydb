@@ -246,6 +246,8 @@ struct TInternalProgramSettings {
     TMaybe<ui64> StringsAllocationLimit;
     /// Repeat transform limit
     TMaybe<ui64> RepeatTransformLimit;
+    /// Additional SQL translation flags.
+    THashSet<TString> AdditionalSqlFlags;
 };
 
 /**

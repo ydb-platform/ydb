@@ -2023,6 +2023,9 @@ message TReplicationDescription {
     }
 
     optional TAlterTransfer AlterTransfer = 10;
+    // Discovery reconciles this decision before publishing its targets to the controller.
+    optional bool ManagesChangefeeds = 11;
+    optional uint64 ChangefeedDiscoveryRevision = 12;
 }
 
 message TBlobDepotDescription {

@@ -324,6 +324,7 @@ private:
     template <typename T>
     TReplication::TPtr Add(ui64 id, const TPathId& pathId, T&& config, const TString& database) {
         auto replication = MakeIntrusive<TReplication>(id, pathId, std::forward<T>(config), database);
+        replication->InitDiscoveryRevision(Executor()->Generation());
         {
             const auto res = Replications.emplace(id, replication);
             Y_VERIFY_S(res.second, "Duplication replication: " << id);

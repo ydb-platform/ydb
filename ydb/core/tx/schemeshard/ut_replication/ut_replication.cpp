@@ -668,6 +668,52 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
         });
     }
 
+    Y_UNIT_TEST(ForceDoneRequiresCdcHandoffBeforeStoppingReplication) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        ui64 txId = 100;
+        TestCreateReplication(runtime, ++txId, "/MyRoot", DefaultScheme("Replication"));
+        env.TestWaitNotification(runtime, txId);
+
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, InternalTransaction(AlterReplicationRequest(
+            ++txId, "/MyRoot", R"(Name: "Replication" ManagesChangefeeds: true)")));
+        TestModificationResults(runtime, txId, {{NKikimrScheme::StatusInvalidParameter, "Invalid changefeed registration"}});
+
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, InternalTransaction(AlterReplicationRequest(
+            ++txId, "/MyRoot", R"(Name: "Replication" ManagesChangefeeds: true ChangefeedDiscoveryRevision: 2)")));
+        TestModificationResult(runtime, txId);
+        env.TestWaitNotification(runtime, txId);
+
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, InternalTransaction(AlterReplicationRequest(
+            ++txId, "/MyRoot", R"(Name: "Replication" ManagesChangefeeds: false ChangefeedDiscoveryRevision: 1)")));
+        TestModificationResults(runtime, txId, {{NKikimrScheme::StatusPreconditionFailed, "Obsolete changefeed discovery"}});
+
+        const TString forceDone = R"(Name: "Replication" State { Done { FailoverMode: FAILOVER_MODE_FORCE } })";
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, AlterReplicationRequest(++txId, "/MyRoot", forceDone));
+        TestModificationResults(runtime, txId, {{NKikimrScheme::StatusPreconditionFailed, "EnableCdcHandoff"}});
+
+        runtime.GetAppData().FeatureFlags.SetEnableCdcHandoff(true);
+        TestAlterReplication(runtime, ++txId, "/MyRoot", forceDone);
+        env.TestWaitNotification(runtime, txId);
+    }
+
+    Y_UNIT_TEST(DoneBeforeChangefeedRegistration) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        ui64 txId = 100;
+        TestCreateReplication(runtime, ++txId, "/MyRoot", DefaultScheme("Replication"));
+        env.TestWaitNotification(runtime, txId);
+
+        TestAlterReplication(runtime, ++txId, "/MyRoot", R"(
+            Name: "Replication" State { Done { FailoverMode: FAILOVER_MODE_CONSISTENT } }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, InternalTransaction(AlterReplicationRequest(
+            ++txId, "/MyRoot", R"(Name: "Replication" ManagesChangefeeds: true ChangefeedDiscoveryRevision: 1)")));
+        TestModificationResult(runtime, txId, NKikimrScheme::StatusPreconditionFailed);
+    }
+
     Y_UNIT_TEST(Describe) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));

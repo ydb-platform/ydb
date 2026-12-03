@@ -5,6 +5,10 @@
 #include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/fwd.h>
 
+namespace NKikimr::NIceDb {
+class TNiceDb;
+}
+
 namespace NKikimr::NReplication::NController {
 
 class TTargetCdc: public TTargetTopic {
@@ -29,6 +33,8 @@ public:
 
     NKikimrReplicationController::TCdcTarget& GetCdc();
     const NKikimrReplicationController::TCdcTarget& GetCdc() const;
+    bool ActivateOnDetach() const;
+    bool OnDstAltered(NIceDb::TNiceDb& db, const TActorContext& ctx);
     bool IsExpectedDstCreator(const TActorId& actor) const override;
     void Progress(const TActorContext& ctx) override;
     void Shutdown(const TActorContext& ctx) override;

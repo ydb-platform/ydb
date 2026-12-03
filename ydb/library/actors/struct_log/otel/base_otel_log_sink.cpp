@@ -118,21 +118,21 @@ TBaseOtelLogSink::TOtelSettings::TOtelSettings() {
 TBaseOtelLogSink::TBaseOtelLogSink(TOtelSettings settings)
     : Settings(std::move(settings))
     , LogSettings(TlsActivationContext ? TlsActivationContext->LoggerSettings() : nullptr) {
-    Channel = grpc::CreateCustomChannel(
+    Channel.SetAtomic(grpc::CreateCustomChannel(
         Settings.CollectorUri.c_str(),
         grpc::InsecureChannelCredentials(),
-        Settings.ChannelArgs);
-    Stub = otel_collector_logs_v1::LogsService::NewStub(Channel);
+        Settings.ChannelArgs));
+    Stub.SetAtomic(otel_collector_logs_v1::LogsService::NewStub(Channel.GetAtomic()));
 }
 
 TBaseOtelLogSink::~TBaseOtelLogSink() = default;
 
 bool TBaseOtelLogSink::IsAlive() const {
-    return !Stopped.load() && Stub != nullptr;
+    return !Stopped.load() && Stub.GetAtomic() != nullptr;
 }
 
 void TBaseOtelLogSink::SendLogRequest(TRequestSPtr request) {
-    if (!Stub) {
+    if (Stub.GetAtomic() == nullptr) {
         return;
     }
 
@@ -143,7 +143,7 @@ void TBaseOtelLogSink::SendLogRequest(TRequestSPtr request) {
     request->State = TRequest::TState::Sent;
     request->Context.set_deadline(std::chrono::system_clock::now() + std::chrono::milliseconds(Settings.RpcTimeout.MilliSeconds()));
 
-    auto stub = Stub;
+    auto stub = Stub.GetAtomic();
     if (stub != nullptr) {
         const auto self = shared_from_this();
         auto& exportRequest = request->Requests.front();
@@ -158,7 +158,7 @@ void TBaseOtelLogSink::SendLogRequest(TRequestSPtr request) {
 }
 
 void TBaseOtelLogSink::RetryRequest(TRequestSPtr request, bool alarmExpired) {
-    request->RetryAlarm.reset();
+    request->RetryAlarm.ResetAtomic();
 
     if (!alarmExpired) {
         return;
@@ -175,10 +175,10 @@ void TBaseOtelLogSink::ScheduleRetryRequest(TRequestSPtr request, TRetryReason r
 
     request->State = TRequest::TState::Pending;
 
-    auto retryAlarm = request->RetryAlarm;
+    auto retryAlarm = request->RetryAlarm.GetAtomic();
     if (retryAlarm != nullptr) {
         retryAlarm->Cancel();
-        request->RetryAlarm.reset();
+        request->RetryAlarm.ResetAtomic();
     }
 
     if (!request->LastRetryBackoff) {
@@ -195,7 +195,7 @@ void TBaseOtelLogSink::ScheduleRetryRequest(TRequestSPtr request, TRetryReason r
     retryAlarm->Set(deadline, [self, request](bool expired) {
         self->RetryRequest(request, expired);
     });
-    request->RetryAlarm = retryAlarm;
+    request->RetryAlarm.SetAtomic(retryAlarm);
 }
 
 void TBaseOtelLogSink::ScheduleFlush() {
@@ -213,10 +213,10 @@ void TBaseOtelLogSink::ScheduleFlush() {
 
     // Create alarm
     auto flushAlarm = std::make_shared<grpc::Alarm>();
-    FlushAlarm = flushAlarm;
+    FlushAlarm.SetAtomic(flushAlarm);
     const auto t = std::chrono::system_clock::now() + std::chrono::milliseconds(Settings.AutoFlushInterval.value().MilliSeconds());
     flushAlarm->Set(t, [self](bool expired) {
-        self->FlushAlarm.reset();
+        self->FlushAlarm.ResetAtomic();
         self->FlushScheduled.store(false);
 
         if (!expired) {
@@ -231,11 +231,11 @@ void TBaseOtelLogSink::RemoveActiveRequest(ui64 requestId) {
     {
         std::lock_guard<std::mutex> lock(ActiveRequestsMutex);
         ActiveRequests.erase(requestId);
+        AutoFlushOnCompleteRequest = false;
         shouldAutoFlush = AutoFlushOnCompleteRequest;
     }
 
     if (shouldAutoFlush) {
-        AutoFlushOnCompleteRequest = false;
         Flush();
     }
 }
@@ -248,10 +248,10 @@ void TBaseOtelLogSink::AdvanceToNextExportRequest(TRequestSPtr request) {
     request->RequestNum = 0;
     request->LastRetryBackoff.reset();
 
-    auto retryAlarm = request->RetryAlarm;
+    auto retryAlarm = request->RetryAlarm.GetAtomic();
     if (retryAlarm != nullptr) {
         retryAlarm->Cancel();
-        request->RetryAlarm.reset();
+        request->RetryAlarm.ResetAtomic();
     }
 
     request->Context.~ClientContext();
@@ -291,33 +291,23 @@ void TBaseOtelLogSink::ProcessLogResponse(TRequestSPtr request, const grpc::Stat
         }
         AdvanceToNextExportRequest(request);
     } else {
-        if (CheckRetryCount(request, false)) {
-            return ;
-        }
-
-        if (status.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED) {
-            ScheduleRetryRequest(request, TRetryReason::DeadlineExceeded);
-        } else if (status.error_code() == grpc::StatusCode::CANCELLED) {
-            RemoveActiveRequest(request->Id);
-        } else if (status.error_code() == grpc::StatusCode::UNAVAILABLE) {
-            ScheduleRetryRequest(request, TRetryReason::Unavailable);
-        } else if (status.error_code() == grpc::StatusCode::INVALID_ARGUMENT) {
-            if (!request->Requests.empty()) {
-                const auto count = GetLogRecordsCount(request->Requests.front());
-                if (count == 1) {
-                    SkipedRecords++;
-                } else {
-                    const auto splitRequests = SplitExportLogsServiceRequest(request->Requests.front());
-                    request->Requests.insert(
-                        request->Requests.end(),
-                        std::make_move_iterator(splitRequests.begin()),
-                        std::make_move_iterator(splitRequests.end()));
+        switch (status.error_code()) {
+            case grpc::StatusCode::CANCELLED:
+            case grpc::StatusCode::DEADLINE_EXCEEDED:
+            case grpc::StatusCode::ABORTED:
+            case grpc::StatusCode::OUT_OF_RANGE:
+            case grpc::StatusCode::UNAVAILABLE:
+            case grpc::StatusCode::DATA_LOSS:
+                if (!CheckRetryCount(request, false)) {
+                    ScheduleRetryRequest(request, TRetryReason::Error);
                 }
-            }
-            AdvanceToNextExportRequest(request);
-        } else {
-            ScheduleRetryRequest(request, TRetryReason::Error);
-        }
+                break;
+            default:
+                SkipedRecords += GetLogRecordsCount(request->Requests.front());
+                ScheduleReportDropedRecords();
+                RemoveActiveRequest(request->Id);
+                break;
+         }
     }
 }
 
@@ -356,6 +346,14 @@ void TBaseOtelLogSink::Write(const TLogMessage& message) {
 }
 
 void TBaseOtelLogSink::Flush() {
+    {
+        std::lock_guard lock(ActiveRequestsMutex);
+        if (ActiveRequests.size() >= Settings.MaxActiveRequests) {
+            AutoFlushOnCompleteRequest = true;
+            return;
+        }
+    }
+
     std::vector<TLogMessage> batch;
     {
         TGuard<TAdaptiveLock> lock(MessagesLock);
@@ -428,18 +426,18 @@ void TBaseOtelLogSink::Stop() {
     }
 
     for (const TRequestSPtr& request : active) {
-        auto retryAlarm = request->RetryAlarm;
+        auto retryAlarm = request->RetryAlarm.GetAtomic();
         if (retryAlarm != nullptr) {
             retryAlarm->Cancel();
-            request->RetryAlarm.reset();
+            request->RetryAlarm.ResetAtomic();
         }
     }
 
-    FlushAlarm.reset();
+    FlushAlarm.ResetAtomic();
     FlushScheduled.store(false);
 
-    Stub.reset();
-    Channel.reset();
+    Stub.ResetAtomic();
+    Channel.ResetAtomic();
 }
 
 void TBaseOtelLogSink::ScheduleReportDropedRecords() {

@@ -112,6 +112,35 @@ private:
         size_t startIndex,
         size_t finishIndex);
 
+    // Locked shared ptr
+    template <typename T>
+    class TLockedSharedPtr {
+        public:
+            TLockedSharedPtr() = default;
+
+            void SetAtomic(const std::shared_ptr<T>& ptr) {
+                TGuard<TAdaptiveLock> lock(Lock);
+                Ptr = ptr;
+            }
+
+            void ResetAtomic() {
+                TGuard<TAdaptiveLock> lock(Lock);
+                Ptr.reset();
+            }
+
+            std::shared_ptr<T> GetAtomic() const {
+                std::shared_ptr<T> result;
+                {
+                    TGuard<TAdaptiveLock> lock(Lock);
+                    result = Ptr;
+                }
+                return result;
+            }
+        protected:
+            TAdaptiveLock Lock;
+            std::shared_ptr<T> Ptr;
+    };
+
     // Active requests
     struct TRequest {
         ui64 Id{0};
@@ -124,7 +153,7 @@ private:
         unsigned RequestNum{0};
         std::vector<otel_collector_logs_v1::ExportLogsServiceRequest> Requests;
         otel_collector_logs_v1::ExportLogsServiceResponse Response;
-        std::shared_ptr<grpc::Alarm> RetryAlarm;
+        TLockedSharedPtr<grpc::Alarm> RetryAlarm;
         std::optional<TDuration> LastRetryBackoff;
     };
     using TRequestSPtr = std::shared_ptr<TRequest>;
@@ -158,9 +187,9 @@ private:
     void ScheduleFlush();
     void ProcessLogResponse(TRequestSPtr request, const grpc::Status& status);
 
-    std::shared_ptr<grpc::Channel> Channel;
-    std::shared_ptr<otel_collector_logs_v1::LogsService::Stub> Stub;
-    std::shared_ptr<grpc::Alarm> FlushAlarm;
+    TLockedSharedPtr<grpc::Channel> Channel;
+    TLockedSharedPtr<otel_collector_logs_v1::LogsService::Stub> Stub;
+    TLockedSharedPtr<grpc::Alarm> FlushAlarm;
     std::atomic<bool> FlushScheduled;
     std::atomic<bool> Stopped{false};
 

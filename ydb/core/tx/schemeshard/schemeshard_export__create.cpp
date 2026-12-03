@@ -19,6 +19,7 @@
 #include <ydb/core/backup/common/fields_wrappers.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/hash.h>
 #include <util/generic/ptr.h>
 #include <util/generic/xrange.h>
 #include <util/string/builder.h>
@@ -69,6 +70,46 @@ namespace NSchemeShard {
 
 using namespace NTabletFlatExecutor;
 using namespace NBackup::NFieldsWrappers;
+namespace {
+
+TString GetExportObjectPath(TString sourcePath, const TString& sourceRoot) {
+    if (sourcePath.StartsWith(sourceRoot + '/')) {
+        sourcePath = sourcePath.substr(sourceRoot.size() + 1);
+    }
+    return NBackup::NormalizeItemPath(sourcePath);
+}
+
+template <typename TSettings>
+bool ValidateExportSourcePaths(const TSettings& settings, const TString& databaseRoot, TString& issues) {
+    if (GetCommonDestination(settings).empty()) {
+        return true;
+    }
+    const TString sourceRoot = settings.source_path().empty()
+        ? databaseRoot
+        : CanonizePath(settings.source_path());
+    THashMap<TString, TString> sourcesByObjectPath;
+    for (const auto& item : settings.items()) {
+        const TString sourcePath = CanonizePath(item.source_path());
+        if (sourcePath == sourceRoot) {
+            issues = TStringBuilder() << "Cannot export object " << sourceRoot.Quote()
+                << " because its path equals the export source_path. "
+                << "Set source_path to the object's parent directory and select the object in items.";
+            return false;
+        }
+        const TString objectPath = GetExportObjectPath(sourcePath, sourceRoot);
+        const auto [it, inserted] = sourcesByObjectPath.emplace(objectPath, sourcePath);
+        if (!inserted) {
+            issues = TStringBuilder() << "Cannot export objects " << it->second.Quote()
+                << " and " << sourcePath.Quote() << " because both map to backup path " << objectPath.Quote()
+                << ". Set source_path to a common parent directory of the objects.";
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
 // Erases encryption key from settings, if settings type supports it
 // Returns true if settings changed
 template <class TSettings, class = decltype(std::declval<TSettings>().encryption_settings())> // Function for TSettings that have encryption_settings()
@@ -222,6 +263,12 @@ struct TSchemeShard::TExport::TTxCreate: public TSchemeShard::TXxport::TTxBase {
                             "Encryption is not supported for Parquet export"
                         );
                     }
+                }
+            }
+            if constexpr (!std::is_same_v<TSettings, Ydb::Export::ExportToYtSettings>) {
+                TString issues;
+                if (!ValidateExportSourcePaths(settings, CanonizePath(Self->RootPathElements), issues)) {
+                    return Reply(std::move(response), Ydb::StatusIds::BAD_REQUEST, issues);
                 }
             }
             exportInfo = new TExportInfo(id, uid, kind, settings, domainPath.Base()->PathId, request.GetPeerName());
@@ -626,6 +673,11 @@ private:
             return true;
         }
 
+        // Also validate operations persisted before this check was introduced.
+        if (!ValidateExportSourcePaths(exportSettings, CanonizePath(Self->RootPathElements), issues)) {
+            return false;
+        }
+
         TString commonDestinationPrefix;
 
         // For FS, the concatenation of the base_path and the item path occurs in the DataShard
@@ -650,12 +702,7 @@ private:
             auto& exportItem = *exportSettings.mutable_items(itemIndex - 1);
             NKikimrSchemeOp::TExportMetadata::TSchemaMappingItem& schemaMappingItem = *exportInfo.ExportMetadata.AddSchemaMapping();
 
-            // remove source path prefix
-            TString exportPath = CanonizePath(exportItem.source_path());
-            if (exportPath.StartsWith(sourcePathRoot)) {
-                exportPath = exportPath.substr(sourcePathRoot.size() + 1); // cut all prefix + '/'
-            }
-            exportPath = NBackup::NormalizeItemPath(exportPath); // Path without leading slash
+            const TString exportPath = GetExportObjectPath(CanonizePath(exportItem.source_path()), sourcePathRoot);
             schemaMappingItem.SetSourcePath(exportPath);
 
             TString destinationPrefix;

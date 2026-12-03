@@ -17,6 +17,7 @@
 #include <util/folder/path.h>
 #include <util/stream/file.h>
 #include <util/system/env.h>
+#include <yql/essentials/core/file_storage/impl/file_storage.h>
 #include <yt/yql/providers/yt/gateway/file/yql_yt_file.h>
 #include <yt/yql/providers/yt/gateway/file/yql_yt_file_comp_nodes.h>
 #include <yt/yql/providers/yt/lib/yt_download/yt_download.h>

@@ -1,6 +1,7 @@
 #include <ydb/core/blobstorage/ut_blobstorage/lib/ut_helpers.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_private_events.h>
+#include <ydb/core/blobstorage/vdisk/syncer/blobstorage_syncer_localwriter.h>
 #include <ydb/core/blobstorage/vdisk/synclog/blobstorage_synclog_private_events.h>
 #include <ydb/core/blobstorage/vdisk/synclog/blobstorage_synclog_public_events.h>
 #include <ydb/core/blobstorage/vdisk/synclog/blobstorage_synclogkeeper_committer.h>
@@ -9,6 +10,52 @@
 #include <utility>
 
 Y_UNIT_TEST_SUITE(BlobStorageSync) {
+
+    Y_UNIT_TEST(RejectedLocalSyncDataDoesNotAdvanceCheckpoint) {
+        TEnvironmentSetup env({
+            .NodeCount = 9,
+            .VDiskReplPausedAtStart = true,
+            .Erasure = TBlobStorageGroupType::ErasureMirror3dc,
+        });
+        env.CreateBoxAndPool(1, 1);
+        env.Sim(TDuration::Seconds(30));
+        const auto info = env.GetGroupInfo(env.GetGroups().front());
+        const TVDiskID peerVDisk = info->GetVDiskId(0);
+        const TVDiskID receiverVDisk = info->GetVDiskId(6);
+        const ui32 receiverNode = info->GetActorId(6).NodeId();
+
+        bool rejected = false;
+        env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& event) {
+            if (!rejected && nodeId == receiverNode
+                    && event->GetTypeRewrite() == TEvBlobStorage::EvLocalSyncData) {
+                const auto* msg = event->Get<TEvLocalSyncData>();
+                if (msg->VDiskID == peerVDisk && !msg->Data.empty()) {
+                    rejected = true;
+                    env.Runtime->Send(new IEventHandle(event->Sender, event->Recipient,
+                        new TEvLocalSyncDataResult(NKikimrProto::OUT_OF_SPACE,
+                            env.Runtime->GetClock(), nullptr, nullptr)), receiverNode);
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        const TLogoBlobID blobId(1, 1, 1, 0, 16, 0, 1);
+        env.PutBlob(peerVDisk, blobId, TString(16, 'S'));
+        env.Sim(TDuration::Seconds(30));
+        env.Runtime->FilterFunction = {};
+        UNIT_ASSERT_C(rejected, "A nonempty TEvLocalSyncData must be rejected with OUT_OF_SPACE");
+
+        const auto result = env.SyncQueryFactory<TEvBlobStorage::TEvVGetResult>(info->GetActorId(6), [&] {
+            return TEvBlobStorage::TEvVGet::CreateExtremeIndexQuery(receiverVDisk, TInstant::Max(),
+                NKikimrBlobStorage::FastRead, TEvBlobStorage::TEvVGet::EFlags::ShowInternals,
+                {}, {blobId.FullID()});
+        });
+        UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus(), NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(result->Record.ResultSize(), 1);
+        UNIT_ASSERT_C(result->Record.GetResult(0).HasIngress(),
+            "The rejected metadata batch must be fetched again and applied");
+    }
 
     void TestCutting(TBlobStorageGroupType groupType) {
         const ui32 groupSize = groupType.BlobSubgroupSize();
@@ -392,9 +439,9 @@ Y_UNIT_TEST_SUITE(BlobStorageSync) {
             switch (ev->GetTypeRewrite()) {
                 case TEvBlobStorage::EvSyncLogPut:
                     if (!syncLogId) {
-                        syncLogId = ev->Recipient;
-                    } else if (!syncLogKeeperId && ev->Recipient != syncLogId) {
-                        syncLogKeeperId = ev->Recipient;
+                        syncLogId = ev->GetRecipientRewrite();
+                    } else if (!syncLogKeeperId && ev->GetRecipientRewrite() != syncLogId) {
+                        syncLogKeeperId = ev->GetRecipientRewrite();
                     }
                     break;
 

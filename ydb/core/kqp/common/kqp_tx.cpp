@@ -114,12 +114,10 @@ bool NeedSnapshot(const TKqpTransactionContext& txCtx, const NYql::TKikimrConfig
             readPhases += stage.SourcesSize();
 
             auto processTableSink = [&](const NKqpProto::TKqpInternalSink& intSink) {
-                if (!intSink.GetSettings().Is<NKikimrKqp::TKqpTableSinkSettings>()) {
+                if (!intSink.HasTableSinkSettings()) {
                     return;
                 }
-                NKikimrKqp::TKqpTableSinkSettings sinkSettings;
-                YDB_LOG_ENSURE(intSink.GetSettings().UnpackTo(&sinkSettings));
-
+                const auto& sinkSettings = intSink.GetTableSinkSettings();
 
                 YDB_LOG_ENSURE(tx.GetHasEffects() || sinkSettings.GetInconsistentTx());
                 if (sinkSettings.GetType() == NKikimrKqp::TKqpTableSinkSettings::MODE_INSERT) {
@@ -270,7 +268,7 @@ bool HasUncommittedChangesRead(THashSet<NKikimr::TTableId>& modifiedTables, cons
                 }
             }
 
-            auto processSinkSettings = [&](NKikimrKqp::TKqpTableSinkSettings& settings) {
+            auto processSinkSettings = [&](const NKikimrKqp::TKqpTableSinkSettings& settings) {
                 const bool tableModifiedBefore = modifiedTables.contains(getTable(settings.GetTable()));
                 modifiedTables.insert(getTable(settings.GetTable()));
                 for (const auto& index : settings.GetIndexes()) {
@@ -299,11 +297,9 @@ bool HasUncommittedChangesRead(THashSet<NKikimr::TTableId>& modifiedTables, cons
 
             for (const auto& sink : stage.GetSinks()) {
                 if (sink.GetTypeCase() == NKqpProto::TKqpSink::kInternalSink) {
-                    YQL_ENSURE(sink.GetInternalSink().GetSettings().Is<NKikimrKqp::TKqpTableSinkSettings>());
-                    NKikimrKqp::TKqpTableSinkSettings settings;
-                    YQL_ENSURE(sink.GetInternalSink().GetSettings().UnpackTo(&settings), "Failed to unpack settings");
-
-                    if (processSinkSettings(settings)) {
+                    const auto& internalSink = sink.GetInternalSink();
+                    YQL_ENSURE(internalSink.HasTableSinkSettings());
+                    if (processSinkSettings(internalSink.GetTableSinkSettings())) {
                         return true;
                     }
                 } else {
@@ -313,11 +309,9 @@ bool HasUncommittedChangesRead(THashSet<NKikimr::TTableId>& modifiedTables, cons
 
             for (const auto& transform : stage.GetOutputTransforms()) {
                 YDB_LOG_ENSURE(transform.GetTypeCase() == NKqpProto::TKqpOutputTransform::kInternalSink);
-                YDB_LOG_ENSURE(transform.GetInternalSink().GetSettings().Is<NKikimrKqp::TKqpTableSinkSettings>());
-                NKikimrKqp::TKqpTableSinkSettings settings;
-                YQL_ENSURE(transform.GetInternalSink().GetSettings().UnpackTo(&settings), "Failed to unpack settings");
-
-                if (processSinkSettings(settings)) {
+                const auto& internalSink = transform.GetInternalSink();
+                YDB_LOG_ENSURE(internalSink.HasTableSinkSettings());
+                if (processSinkSettings(internalSink.GetTableSinkSettings())) {
                     return true;
                 }
             }

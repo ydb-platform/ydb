@@ -106,6 +106,7 @@ message TDefaultExpressionColumnDescription {
     optional string ExprText = 1;
     repeated string DependencyColumnNames = 2;
     optional bool Stored = 3 [default = false];
+    optional bool Writable = 4 [default = false];
 }
 
 message TColumnDescription {
@@ -120,7 +121,7 @@ message TColumnDescription {
         string DefaultFromSequence = 7; // Path to sequence for default values
         Ydb.TypedValue DefaultFromLiteral = 10; // Literal default value
         google.protobuf.NullValue EmptyDefault = 12; // Drop default case
-        TDefaultExpressionColumnDescription DefaultFromExpression = 15; // GENERATED ALWAYS AS (<expr>)
+        TDefaultExpressionColumnDescription DefaultFromExpression = 15; // DEFAULT <expr> or GENERATED ALWAYS AS (<expr>)
     }
     optional bool NotNull = 8;
     // flag that indicates that column is currently under the build
@@ -328,6 +329,13 @@ message TTieringPolicySettings {
     repeated TTierRuleSettings Rules = 3;
 }
 
+// One async replication changefeed instance. A recreated feed keeps its name, not its version.
+message TAsyncReplicationFeed {
+    optional string Name = 1;
+    optional uint64 CreateStep = 2;
+    optional uint64 CreateTxId = 3;
+}
+
 message TTableReplicationConfig {
     enum EReplicationMode {
         REPLICATION_MODE_NONE = 0;
@@ -353,6 +361,12 @@ message TTableReplicationConfig {
     // PathId of the replication that owns this table. May outlive a dropped replication;
     // a new replication can claim the table once the old replication's path is deleted.
     optional NKikimrProto.TPathID OwnerPathId = 4;
+
+    // Stamped by the import. Absent reads as unknown, never as a mismatch.
+    optional string SnapshotSourceDatabase = 5;
+    // Empty is a mismatch; SnapshotFeedsKnown tells that apart from never enumerated.
+    repeated TAsyncReplicationFeed SnapshotReplicationFeeds = 6;
+    optional bool SnapshotFeedsKnown = 7 [default = false];
 }
 
 message TTableIncrementalBackupConfig {
@@ -475,6 +489,16 @@ message TTableDescription {
 
     // Local graph of the logical index owning this physical posting table.
     optional TLocalHnswIndexDescription LocalHnswIndex = 56;
+
+    // During online HNSW construction, defer local graph builds until SchemeShard
+    // authorizes them for the current posting partition layout.
+    optional uint64 HnswInitialBuildId = 57;
+    optional uint64 HnswInitialBuildDeadlineUs = 58;
+
+    // Internal ALTER command: activate these streams atomically with replica detach.
+    // Omit ReplicationConfig in the request so an older SchemeShard rejects the empty ALTER.
+    // The accepting SchemeShard adds Mode=NONE to pending AlterData for its DataShards.
+    repeated NKikimrProto.TPathID ActivateCdcStreams = 59;
 }
 
 message TCompressionOptions {
@@ -501,6 +525,8 @@ message TOlapColumnDiff {
     optional NKikimrArrowAccessorProto.TRequestedConstructor DataAccessorConstructor = 8;
     optional string ColumnFamilyName = 9 [deprecated = true];
     optional bool NotNull = 10;
+    optional NKikimrColumnShardColumnDefaults.TColumnDefault DefaultScalar = 11;
+    optional bool DropDefault = 12;
 }
 
 message TOlapColumnDescription {
@@ -523,6 +549,7 @@ message TOlapColumnDescription {
     optional NKikimrArrowAccessorProto.TConstructor DataAccessorConstructor = 13;
     optional uint32 ColumnFamilyId = 14 [deprecated = true];
     optional string ColumnFamilyName = 15 [deprecated = true];
+    optional NKikimrColumnShardColumnDefaults.TColumnDefault CreatedDefaultValue = 16;
 }
 
 message TIndexDataExtractor {
@@ -1220,9 +1247,9 @@ enum ECdcStreamCompression {
     ECdcStreamCompressionZstd = 1;
 }
 
-enum ECdcStreamHeartbeatMode {
-    ECdcStreamHeartbeatModeDirect = 0;
-    ECdcStreamHeartbeatModeAggregated = 1;
+enum ECdcStreamPartitioningMode {
+    ECdcStreamPartitioningModeDirect = 0;
+    ECdcStreamPartitioningModeKeyRange = 2;
 }
 
 message TCdcStreamScanProgress {
@@ -1249,7 +1276,7 @@ message TCdcStreamDescription {
     optional bool TraceIds = 14;
     optional ECdcStreamCompression Compression = 15 [default = ECdcStreamCompressionNone];
     optional int32 CompressionLevel = 16;
-    optional ECdcStreamHeartbeatMode HeartbeatMode = 17;
+    optional ECdcStreamPartitioningMode PartitioningMode = 17;
     optional fixed64 AggregatorTabletId = 18;
 }
 
@@ -1625,6 +1652,15 @@ message TBackupTask {
 
     optional TPathDescription Table = 10; // for further restore
     optional string SourceDatabase = 21; // for restoring absolute references in table settings
+    // Async replication feeds that already existed when the exported snapshot was taken.
+    repeated TAsyncReplicationFeed AsyncReplicationFeeds = 22;
+    optional bool AsyncReplicationFeedsKnown = 23 [default = false];
+    // The same, per exported index implementation table. Known together with the table's own.
+    message TIndexAsyncReplicationFeeds {
+        optional string ImplTablePrefix = 1;
+        repeated TAsyncReplicationFeed Feeds = 2;
+    }
+    repeated TIndexAsyncReplicationFeeds IndexAsyncReplicationFeeds = 24;
     repeated TPathDescription ChangefeedUnderlyingTopics = 17; // for further restore
 
     message TScanSettings {

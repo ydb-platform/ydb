@@ -13,11 +13,11 @@
 #include <ydb/core/tx/datashard/range_ops.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
-#include <ydb/core/util/stlog.h>
 
 #include <ydb/library/aclib/user_context.h>
 #include <ydb/library/actors/core/actorid.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
+#include <ydb/library/actors/core/log.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_EXECUTER
 
@@ -536,28 +536,26 @@ private:
         }
     }
 
-    TMaybe<NKikimrKqp::TKqpTableSinkSettings> FillSinkSettings() {
-        NKikimrKqp::TKqpTableSinkSettings settings;
-
+    const NKikimrKqp::TKqpTableSinkSettings* FindSinkSettings() const {
         for (const auto& tx : PreparedQuery->GetTransactions()) {
             for (const auto& stage : tx->GetStages()) {
                 YDB_LOG_ENSURE(stage.OutputTransformsSize() == 0);
                 for (const auto& sink : stage.GetSinks()) {
-                    if (sink.GetTypeCase() == NKqpProto::TKqpSink::kInternalSink && sink.GetInternalSink().GetSettings().Is<NKikimrKqp::TKqpTableSinkSettings>()) {
-                        YQL_ENSURE(sink.GetInternalSink().GetSettings().UnpackTo(&settings), "Failed to unpack settings");
+                    if (sink.HasInternalSink() && sink.GetInternalSink().HasTableSinkSettings()) {
+                        const auto& settings = sink.GetInternalSink().GetTableSinkSettings();
                         if (!settings.GetIsIndexImplTable()) {
-                            return settings;
+                            return &settings;
                         }
                     }
                 }
             }
         }
 
-        return Nothing();
+        return nullptr;
     }
 
     void FillTableMetaInfo() {
-        auto settings = FillSinkSettings();
+        const auto* settings = FindSinkSettings();
         if (!settings) {
             return AbortWithError(Ydb::StatusIds::INTERNAL_ERROR, NYql::TIssues({NYql::TIssue(TStringBuilder()
                 << "Cannot execute a request without sinks")}));

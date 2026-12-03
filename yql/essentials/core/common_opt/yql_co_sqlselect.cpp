@@ -2745,6 +2745,7 @@ TExprNode::TPtr BuildAggregationTraits(
     // clang-format on
 
     TExprNode::TPtr extractor;
+    TExprNode::TListType extractors;
     if (distinctColumnName) {
         // clang-format off
         type = ctx.Builder(pos)
@@ -2777,14 +2778,24 @@ TExprNode::TPtr BuildAggregationTraits(
             aggFuncArgs.push_back(ctx.ReplaceNode(std::move(root), *agg.second, arg));
         }
 
-        extractor = ctx.NewLambda(pos, std::move(arguments), std::move(aggFuncArgs));
+        if (isYqlAgg) {
+            for (auto& body : aggFuncArgs) {
+                extractors.push_back(ctx.NewLambda(pos, TExprNode::TPtr(arguments), std::move(body)));
+            }
+        } else {
+            extractor = ctx.NewLambda(pos, std::move(arguments), std::move(aggFuncArgs));
+        }
     }
 
     if (isYqlAgg) {
+        if (extractor) {
+            extractors.push_back(std::move(extractor));
+        }
+
         return BuildYqlAggregationTraits(
             agg.first,
             std::move(type),
-            std::move(extractor),
+            std::move(extractors),
             ctx,
             optCtx);
     }

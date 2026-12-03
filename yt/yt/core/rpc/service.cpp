@@ -45,6 +45,14 @@ void IServiceContext::ReplyFrom(TFuture<void> asyncError)
     }));
 }
 
+void IServiceContext::ReplyFrom(const TFuture<void>& asyncError, const TCallback<void(const TError&)>& onCancel)
+{
+    asyncError.Subscribe(BIND([this, this_ = MakeStrong(this)] (const TError& error) {
+        Reply(error);
+    }));
+    SubscribeCanceled(onCancel);
+}
+
 void IServiceContext::ReplyFrom(TFuture<void> asyncError, const IInvokerPtr& invoker)
 {
     asyncError.Subscribe(BIND([this, this_ = MakeStrong(this)] (const TError& error) {

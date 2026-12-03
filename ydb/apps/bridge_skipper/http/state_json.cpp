@@ -185,6 +185,7 @@ TJson Invocation(const TMutationInvocation& invocation, const TSkipperSnapshot& 
         : Timestamp(invocation.SentAt, snapshot, now, wallNow);
     result["kind"] = ToString(invocation.Kind);
     result["origin"] = ToString(invocation.Origin);
+    result["issues"] = Diagnostic(invocation.Issues);
     result["status"] = invocation.Status ? TJson(*invocation.Status) : Null();
     result["outcome"] = invocation.Outcome ? TJson(ToString(*invocation.Outcome)) : Null();
     result["ambiguous_resends"] = invocation.AmbiguousResends;
@@ -273,7 +274,7 @@ TString DecisionText(const TJson& state) {
 
 } // namespace
 
-NJson::TJsonValue BuildPresentation(const TSkipperSnapshot& snapshot, TMonotonic now, TInstant wallNow) {
+NJson::TJsonValue BuildPresentation(const TSkipperSnapshot& snapshot, TMonotonic now, TInstant wallNow, TStringBuf knownDatabaseRevision) {
     const auto& pending = snapshot.PersistentState.PendingMutation;
     const bool matchingPendingAttempt = pending && snapshot.LastMutation
         && snapshot.LastMutation->Plan.ExpectedGeneration == pending->ExpectedGeneration
@@ -282,6 +283,17 @@ NJson::TJsonValue BuildPresentation(const TSkipperSnapshot& snapshot, TMonotonic
         && snapshot.LastMutation->Origin == pending->Origin;
     auto result = Object();
     result["schema"] = 3;
+    const auto generation = snapshot.Selection.View ? std::optional(snapshot.Selection.View->Generation) : std::nullopt;
+    const auto& databases = snapshot.Databases;
+    const auto nextExpiry = databases.NextExpiry(now, snapshot.EvidenceTtl);
+    const auto revision = snapshot.ControllerBootId + ":" + ::ToString(databases.Revision) + ":"
+        + (generation ? ::ToString(*generation) : TString("-")) + ":"
+        + ::ToString(nextExpiry.MicroSeconds());
+    result["database_expires_in_ms"] = nextExpiry == TMonotonic::Max() ? Null() : TJson((nextExpiry - now).MilliSeconds());
+    result["database_revision"] = revision;
+    if (knownDatabaseRevision != revision) {
+        result["database_status"] = databases.ToJson(generation, now, snapshot.EvidenceTtl);
+    }
     result["cluster_id"] = snapshot.ClusterId;
     result["mode"] = ToString(snapshot.Mode);
     result["mode_text"] = ModeText(result);
@@ -371,6 +383,7 @@ NJson::TJsonValue BuildPresentation(const TSkipperSnapshot& snapshot, TMonotonic
     result["operation_details"]["last_attempt"] = result["last_mutation"];
     result["operation_details"]["next_retry_at"] = result["retry_at"];
     result["operation_message"] = Null();
+    result["operation_error"] = false;
     if (pending && snapshot.LastMutation && !matchingPendingAttempt) {
         result["operation_message"] = "Current pending update does not match the latest recorded attempt. See attempt details; earlier requests may still complete.";
     } else if (snapshot.LastMutation) {
@@ -394,6 +407,14 @@ NJson::TJsonValue BuildPresentation(const TSkipperSnapshot& snapshot, TMonotonic
                 case EMutationOutcome::Ambiguous:
                     message = "Outcome unknown; request may still complete.";
                     break;
+            }
+            if (*invocation.Outcome != EMutationOutcome::Success && invocation.Status) {
+                TString diagnostic = ToString(invocation.Kind) + " RPC returned " + *invocation.Status;
+                if (!invocation.Issues.empty()) {
+                    diagnostic += ": " + invocation.Issues;
+                }
+                message = diagnostic + " · " + message;
+                result["operation_error"] = true;
             }
         }
         if (observed && observed->Generation > invocation.Plan.ExpectedGeneration) {
@@ -560,8 +581,8 @@ NJson::TJsonValue BuildPresentation(const TSkipperSnapshot& snapshot, TMonotonic
     return result;
 }
 
-TString RenderStateJson(const TSkipperSnapshot& snapshot, TMonotonic now, TInstant wallNow) {
-    return NJson::WriteJson(BuildPresentation(snapshot, now, wallNow), false, true);
+TString RenderStateJson(const TSkipperSnapshot& snapshot, TMonotonic now, TInstant wallNow, TStringBuf knownDatabaseRevision) {
+    return NJson::WriteJson(BuildPresentation(snapshot, now, wallNow, knownDatabaseRevision), false, true);
 }
 
 } // namespace NBridgeSkipper

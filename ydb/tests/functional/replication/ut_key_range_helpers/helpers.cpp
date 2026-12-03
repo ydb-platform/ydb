@@ -7,13 +7,6 @@ namespace NReplicationTest::NKeyRange {
 
 namespace {
 
-constexpr char KeyChecksumExpression[] = "Key % 1000003ul";
-
-struct TTableSummary {
-    ui64 Rows = 0;
-    ui64 Sum = 0;
-};
-
 TString GetTablePath(const std::string& table) {
     return TStringBuilder() << "/" << GetEnv("YDB_DATABASE") << "/" << table;
 }
@@ -51,20 +44,12 @@ TTableSummary ParseSummary(
     return summary;
 }
 
-std::optional<TTableSummary> ReadReplicaSummary(
-    MainTestCase& testCase, size_t rowsPerTransaction, const char* expression)
-{
-    const auto result = testCase.ExecuteQuery(MakeSummaryQuery(testCase.TableName, expression), false);
+std::optional<TTableSummary> ReadReplicaSummary(MainTestCase& testCase, size_t rowsPerTransaction) {
+    const auto result = testCase.ExecuteQuery(MakeSummaryQuery(testCase.TableName, KeyChecksumExpression), false);
     if (!result.IsSuccess()) {
         return std::nullopt;
     }
     return ParseSummary(result, testCase.TableName, rowsPerTransaction);
-}
-
-TTableSummary ReadSourceSummary(MainTestCase& testCase, size_t rowsPerTransaction) {
-    const auto result = testCase.ExecuteQuery(MakeSummaryQuery(testCase.SourceTableName, KeyChecksumExpression));
-    UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-    return ParseSummary(result, testCase.SourceTableName, rowsPerTransaction);
 }
 
 }
@@ -100,7 +85,7 @@ size_t CountActivePartitions(MainTestCase& testCase, const TString& topicPath) {
     });
 }
 
-void WaitSourceTableShards(MainTestCase& testCase, ESourceTable sourceTable) {
+void CheckSourceTableShards(MainTestCase& testCase, ESourceTable sourceTable) {
     if (sourceTable == ESourceTable::SingleShard) {
         UNIT_ASSERT_VALUES_EQUAL(CountSourceTableShards(testCase), 1);
         return;
@@ -114,14 +99,16 @@ void WaitSourceTableShards(MainTestCase& testCase, ESourceTable sourceTable) {
     UNIT_FAIL("Source table has not split into several shards");
 }
 
-ui64 CountSourceRows(MainTestCase& testCase, size_t rowsPerTransaction) {
-    return ReadSourceSummary(testCase, rowsPerTransaction).Rows;
+TTableSummary ReadSummary(MainTestCase& testCase, const std::string& table, size_t rowsPerTransaction,
+    const char* expression)
+{
+    const auto result = testCase.ExecuteQuery(MakeSummaryQuery(table, expression));
+    UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    return ParseSummary(result, table, rowsPerTransaction);
 }
 
-ui64 ReadReplicaColumnSum(MainTestCase& testCase, size_t rowsPerTransaction, const char* column) {
-    const auto summary = ReadReplicaSummary(testCase, rowsPerTransaction, column);
-    UNIT_ASSERT_C(summary, "Replica read of column " << column << " has failed");
-    return summary->Sum;
+void CheckReplicaTransactions(MainTestCase& testCase, size_t rowsPerTransaction) {
+    ReadReplicaSummary(testCase, rowsPerTransaction);
 }
 
 void UpsertTransaction(MainTestCase& testCase, ui64 txId, size_t rows, bool withExtra) {
@@ -158,17 +145,17 @@ size_t LoadUntilTopicSplits(MainTestCase& testCase, const TString& topicPath, si
     size_t transactions = 0;
     for (; transactions < maxTransactions && CountActivePartitions(testCase, topicPath) < 2; ++transactions) {
         UpsertTransaction(testCase, transactions, rowsPerTransaction);
-        ReadReplicaSummary(testCase, rowsPerTransaction, KeyChecksumExpression);
+        CheckReplicaTransactions(testCase, rowsPerTransaction);
     }
     UNIT_ASSERT_C(transactions < maxTransactions, "Topic partition has not split under load");
     return transactions;
 }
 
 void WaitReplicaMatches(MainTestCase& testCase, size_t rowsPerTransaction) {
-    const auto expected = ReadSourceSummary(testCase, rowsPerTransaction);
+    const auto expected = ReadSummary(testCase, testCase.SourceTableName, rowsPerTransaction);
     std::optional<TTableSummary> actual;
     for (size_t wait = 0; wait < 300; ++wait) {
-        actual = ReadReplicaSummary(testCase, rowsPerTransaction, KeyChecksumExpression);
+        actual = ReadReplicaSummary(testCase, rowsPerTransaction);
         if (actual && actual->Rows == expected.Rows && actual->Sum == expected.Sum) {
             return;
         }

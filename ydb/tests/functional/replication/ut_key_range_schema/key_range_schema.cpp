@@ -14,18 +14,18 @@ Y_UNIT_TEST_SUITE(ReplicationKeyRangeSchemaChanges)
         CreateGlobalReplication(testCase, sourceTable);
         const auto topicPath = WaitReplicationTopicPath(testCase);
         size_t transactions = LoadUntilTopicSplits(testCase, topicPath, rowsPerTransaction);
-        WaitSourceTableShards(testCase, sourceTable);
-        WaitReplicaMatches(testCase, rowsPerTransaction);
+        CheckSourceTableShards(testCase, sourceTable);
 
         // when
         testCase.ExecuteDDL(Sprintf("ALTER TABLE `%s` ADD COLUMN Extra Uint64;", testCase.SourceTableName.data()));
         for (size_t written = 0; written < transactionsPerSchema; ++written, ++transactions) {
             UpsertTransaction(testCase, transactions, rowsPerTransaction, true);
+            CheckReplicaTransactions(testCase, rowsPerTransaction);
         }
 
         // then
         WaitReplicaMatches(testCase, rowsPerTransaction);
-        UNIT_ASSERT_VALUES_EQUAL(ReadReplicaColumnSum(testCase, rowsPerTransaction, "Extra"),
+        UNIT_ASSERT_VALUES_EQUAL(ReadSummary(testCase, testCase.TableName, rowsPerTransaction, "Extra").Sum,
             transactionsPerSchema * rowsPerTransaction);
         UNIT_ASSERT_VALUES_EQUAL(DescribeTable(testCase, testCase.TableName).GetColumns().size(), 4);
 
@@ -33,10 +33,12 @@ Y_UNIT_TEST_SUITE(ReplicationKeyRangeSchemaChanges)
         testCase.ExecuteDDL(Sprintf("ALTER TABLE `%s` DROP COLUMN Extra;", testCase.SourceTableName.data()));
         for (size_t written = 0; written < transactionsPerSchema; ++written, ++transactions) {
             UpsertTransaction(testCase, transactions, rowsPerTransaction);
+            CheckReplicaTransactions(testCase, rowsPerTransaction);
         }
 
         // then
-        UNIT_ASSERT_VALUES_EQUAL(CountSourceRows(testCase, rowsPerTransaction), transactions * rowsPerTransaction);
+        UNIT_ASSERT_VALUES_EQUAL(ReadSummary(testCase, testCase.SourceTableName, rowsPerTransaction).Rows,
+            transactions * rowsPerTransaction);
         WaitReplicaMatches(testCase, rowsPerTransaction);
         UNIT_ASSERT_VALUES_EQUAL(DescribeTable(testCase, testCase.TableName).GetColumns().size(), 3);
         testCase.CheckReplicationState(TReplicationDescription::EState::Running);

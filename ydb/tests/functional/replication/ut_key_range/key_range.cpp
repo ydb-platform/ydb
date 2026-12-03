@@ -17,13 +17,15 @@ Y_UNIT_TEST_SUITE(ReplicationKeyRange)
 
         // when
         size_t transactions = LoadUntilTopicSplits(testCase, topicPath, rowsPerTransaction);
-        WaitSourceTableShards(testCase, sourceTable);
+        CheckSourceTableShards(testCase, sourceTable);
         for (size_t written = 0; written < transactionsAfterSplit; ++written, ++transactions) {
             UpsertTransaction(testCase, transactions, rowsPerTransaction);
+            CheckReplicaTransactions(testCase, rowsPerTransaction);
         }
 
         // then
-        UNIT_ASSERT_VALUES_EQUAL(CountSourceRows(testCase, rowsPerTransaction), transactions * rowsPerTransaction);
+        UNIT_ASSERT_VALUES_EQUAL(ReadSummary(testCase, testCase.SourceTableName, rowsPerTransaction).Rows,
+            transactions * rowsPerTransaction);
         WaitReplicaMatches(testCase, rowsPerTransaction);
         testCase.CheckReplicationState(TReplicationDescription::EState::Running);
         DropReplicationAndTables(testCase);

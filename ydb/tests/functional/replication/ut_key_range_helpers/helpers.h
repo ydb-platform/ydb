@@ -11,6 +11,13 @@ enum class ESourceTable {
     Sharded,
 };
 
+inline constexpr char KeyChecksumExpression[] = "Key % 1000003ul";
+
+struct TTableSummary {
+    ui64 Rows = 0;
+    ui64 Sum = 0;
+};
+
 NYdb::NTable::TTableDescription DescribeTable(MainTestCase& testCase, const std::string& table,
     const NYdb::NTable::TDescribeTableSettings& settings = {});
 
@@ -18,11 +25,12 @@ TString WaitReplicationTopicPath(MainTestCase& testCase);
 
 size_t CountActivePartitions(MainTestCase& testCase, const TString& topicPath);
 
-void WaitSourceTableShards(MainTestCase& testCase, ESourceTable sourceTable);
+void CheckSourceTableShards(MainTestCase& testCase, ESourceTable sourceTable);
 
-ui64 CountSourceRows(MainTestCase& testCase, size_t rowsPerTransaction);
+TTableSummary ReadSummary(MainTestCase& testCase, const std::string& table, size_t rowsPerTransaction,
+    const char* expression = KeyChecksumExpression);
 
-ui64 ReadReplicaColumnSum(MainTestCase& testCase, size_t rowsPerTransaction, const char* column);
+void CheckReplicaTransactions(MainTestCase& testCase, size_t rowsPerTransaction);
 
 void UpsertTransaction(MainTestCase& testCase, ui64 txId, size_t rows, bool withExtra = false);
 

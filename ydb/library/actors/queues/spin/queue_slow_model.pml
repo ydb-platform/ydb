@@ -276,6 +276,7 @@ try_pop_success:
     atomic {
         printf("Consumer %d: try_to_increment_head. head=%d, generation=%d\n", id, currentHead, generation);
         try_increment_head(id);
+        consumers[id].success_pop = true;
     }
 try_pop_end:
     printf("Consumer %d: try_pop end\n", id);

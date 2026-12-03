@@ -409,15 +409,14 @@ void TController::Handle(TEvPrivate::TEvSourceStatus::TPtr& ev, const TActorCont
         return;
     }
     auto* target = replication->FindTarget(*ev->Get()->TargetId);
-    if (!target || !target->IsExpectedDstCreator(ev->Sender)
-        || (target->GetDstState() != TReplication::EDstState::Creating
-            && target->GetDstState() != TReplication::EDstState::Alter))
-    {
+    if (!target || !target->IsExpectedDstCreator(ev->Sender)) {
         return;
     }
-    // Transient creator diagnostics are visible in the monitoring target table.
-    // A restarted creator reports its current wait again; completion clears it.
-    target->SetIssue(ev->Get()->Issue);
+    const auto state = target->GetDstState();
+    if (state == TReplication::EDstState::Creating || state == TReplication::EDstState::Alter) {
+        // A restarted creator reports its current wait again; completion clears it.
+        target->SetIssue(ev->Get()->Issue);
+    }
 }
 
 void TController::Handle(TEvPrivate::TEvAlterDstResult::TPtr& ev, const TActorContext& ctx) {

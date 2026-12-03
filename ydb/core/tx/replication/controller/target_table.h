@@ -2,7 +2,12 @@
 
 #include "target_with_stream.h"
 
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
+
 namespace NKikimr::NReplication::NController {
+
+TVector<TReplication::ITarget::IConfig::TPtr> GetReplicatedIndexTargets(const NYdb::NTable::TIndexDescription& index,
+    const TString& srcTable, const TString& dstTable, bool compactFulltext);
 
 class TTargetTable: public TTargetWithStream {
 public:

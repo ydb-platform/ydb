@@ -105,10 +105,15 @@ runs:
           exit 1
         fi
 
+        profile_dir=$(mktemp -d)
+        python3 -m pip install PyYAML
+        python3 .github/scripts/build_profile.py ci-tests --output-dir "$profile_dir"
+        mapfile -t coverage_profile < "$profile_dir/args"
+        rm -f "$profile_dir/args" "$profile_dir/sanitize"
+        rmdir "$profile_dir"
         params=(
-          -tA --build profile
+          -tA "${coverage_profile[@]}"
           --clang-coverage --coverage-report --keep-temps
-          -DDEBUGINFO_LINES_ONLY # Match PR-check and avoid DWARF32 overflows in large test binaries.
           "-DCOVERAGE_TARGET_REGEXP=${REGEXP}"
           "--coverage-exclude-regexp=${EXCL}"
           --test-threads "${TEST_THREADS}"

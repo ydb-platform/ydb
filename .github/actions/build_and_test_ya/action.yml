@@ -4,6 +4,9 @@ inputs:
     type: string
     default: "ydb/"
     description: "limit build and test to specific target"
+  build_profile:
+    description: Named build profile to use for compilation
+    required: false
   build_preset:
     type: string
   run_tests:
@@ -250,6 +253,7 @@ runs:
       id: build
       shell: bash
       env:
+        BUILD_PROFILE: ${{ inputs.build_profile }}
         # Python and C++ PortManager read VALID_PORT_RANGE when allocating ports
         # for tests and recipes. Keep them away from standard service ports
         # (e.g. PostgreSQL 5432) and the default Linux ephemeral port range
@@ -337,7 +341,11 @@ runs:
         IS_TEST_RESULT_IGNORED=0
         DASHBOARD_SANITIZER=""
 
-        python3 .github/scripts/build_profile.py "$BUILD_PRESET" --output-dir "$TMP_DIR/build-profile"
+        profile_args=(--preset "$BUILD_PRESET")
+        if [[ -n "$BUILD_PROFILE" ]]; then
+          profile_args=("$BUILD_PROFILE")
+        fi
+        python3 .github/scripts/build_profile.py "${profile_args[@]}" --output-dir "$TMP_DIR/build-profile"
         mapfile -t profile_params < "$TMP_DIR/build-profile/args"
         DASHBOARD_SANITIZER=$(cat "$TMP_DIR/build-profile/sanitize")
         reproduction_params=()
@@ -411,7 +419,7 @@ runs:
 
           analytics start graph_compare
           set +e
-          ./.github/scripts/graph_compare.py --build-profile="$BUILD_PRESET" --ya-make-command="$YA_MAKE_COMMAND" --result-graph-path=$GRAPH_PATH --result-context-path=$CONTEXT_PATH $ORIGINAL_HEAD~1 $ORIGINAL_HEAD |& tee $GRAPH_COMPARE_OUTPUT
+          ./.github/scripts/graph_compare.py --build-profile="${BUILD_PROFILE:-$BUILD_PRESET}" --ya-make-command="$YA_MAKE_COMMAND" --result-graph-path=$GRAPH_PATH --result-context-path=$CONTEXT_PATH $ORIGINAL_HEAD~1 $ORIGINAL_HEAD |& tee $GRAPH_COMPARE_OUTPUT
           RC=${PIPESTATUS[0]}
           set -e
           analytics end graph_compare --rc "$RC"

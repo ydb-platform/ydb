@@ -57,6 +57,7 @@ jobs:
       uses: ./.github/actions/build_and_test_ya
       with:
         build_preset: ${{ matrix.build_preset }}
+        build_profile: release
         build_target: "ydb/apps/ydbd ydb/tests/library/compatibility/configs/dump"
         increment: false
         run_tests: false

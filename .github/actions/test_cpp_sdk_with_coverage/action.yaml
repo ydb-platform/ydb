@@ -33,11 +33,17 @@ runs:
         BAZEL_REMOTE_PASSWORD_FILE=$(mktemp)
         echo -n "${{ inputs.bazel_remote_password }}" > "$BAZEL_REMOTE_PASSWORD_FILE"
 
+        profile_dir=$(mktemp -d)
+        python3 -m pip install PyYAML
+        python3 .github/scripts/build_profile.py ci-tests --output-dir "$profile_dir"
+        mapfile -t coverage_profile < "$profile_dir/args"
+        rm -f "$profile_dir/args" "$profile_dir/sanitize"
+        rmdir "$profile_dir"
         run_sdk_coverage() {
           local out_dir="$1"
           mkdir -p "$out_dir"
           local params=(
-            -tA --build profile
+            -tA "${coverage_profile[@]}"
             --clang-coverage --coverage-report
             -DCOVERAGE_TARGET_REGEXP=ydb/public/sdk/cpp
             --coverage-prefix-filter=ydb/public/sdk/cpp

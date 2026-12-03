@@ -11,7 +11,7 @@ import shlex
 import subprocess
 from typing import List
 
-from build_profile import load_profiles, resolve_profile
+from build_profile import PROFILE_PATH, load_ci_profiles, load_profiles, profile_for_preset, resolve_profile
 
 
 def exec(command: List[str]):
@@ -35,7 +35,8 @@ def main(
     command = shlex.split(ya_make_command)
     ya = command[0]
     # Snapshot CI profiles before checkout: old revisions may not contain the file.
-    fallback = load_profiles() if build_profile else None
+    build_profile = profile_for_preset(build_profile) if build_profile else None
+    fallback = (load_profiles() if PROFILE_PATH.is_file() else load_ci_profiles()) if build_profile else None
 
     def graph_command():
         return command[:2] + (resolve_profile(build_profile, fallback)["args"] if build_profile else []) + command[2:]

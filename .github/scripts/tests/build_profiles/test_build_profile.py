@@ -26,36 +26,21 @@ class BuildProfilesTest(unittest.TestCase):
         self.patch.start()
         self.addCleanup(self.patch.stop)
 
-    def test_yaml_anchor_and_whitespace(self):
-        self.path.write_text(
-            'release: &release\n  build_type: release\n  definition_flags:\n    CFLAGS: "-one -two"\ndebug:\n  <<: *release\n  build_type: debug\n'
-        )
-        self.assertEqual(
-            build_profile.resolve_profile('debug'), {'args': ['--build=debug', '-DCFLAGS=-one -two'], 'sanitize': ''}
-        )
+    def test_fallback_for_missing_file_or_name(self):
+        fallback = {'ci-tests': ['--build=relwithdebinfo', '-DCFLAGS=-one -two']}
+        with patch.object(build_profile, 'load_ci_profiles', return_value=fallback):
+            for contents in (None, 'other: [--build=debug]'):
+                if contents is not None:
+                    self.path.write_text(contents)
+                self.assertEqual(build_profile.resolve_profile('ci-tests')['args'], fallback['ci-tests'])
 
-    def test_missing_file_uses_fallback(self):
-        self.assertEqual(
-            build_profile.resolve_profile('release', {'release': {'build_type': 'release'}})['args'],
-            ['--build=release'],
-        )
-
-    def test_missing_profile_uses_fallback(self):
-        self.path.write_text('old:\n  build_type: debug\n')
-        self.assertEqual(
-            build_profile.resolve_profile('new', {'new': {'build_type': 'release'}})['args'], ['--build=release']
-        )
-
-    def test_existing_profile_wins(self):
-        self.path.write_text('release:\n  build_type: debug\n')
-        self.assertEqual(
-            build_profile.resolve_profile('release', {'release': {'build_type': 'release'}})['args'], ['--build=debug']
-        )
-
-    def test_unknown_profile_rejected(self):
-        self.path.write_text('release:\n  build_type: release\n')
-        with self.assertRaisesRegex(ValueError, 'Unknown build profile'):
-            build_profile.resolve_profile('unknown', {})
+    def test_invalid_profiles_do_not_use_fallback(self):
+        with patch.object(build_profile, 'load_ci_profiles') as fallback:
+            for contents in ('ci-tests: [', 'ci-tests: [false]', 'ci-tests: {build_type: debug}'):
+                self.path.write_text(contents)
+                with self.assertRaises((ValueError, yaml.YAMLError)):
+                    build_profile.resolve_profile('ci-tests')
+            fallback.assert_not_called()
 
     def test_reproduction_omits_runner_blacklist(self):
         flags = ['--build=release', '-DHARDENING=yes', '-DHARDENING=no', '-DCFLAGS=one two']
@@ -114,88 +99,16 @@ class BuildProfilesTest(unittest.TestCase):
         self.assertEqual(shlex.split(build_profile.portable_reproduction_args(args)),
                          ['--build', 'release', '--sanitize=address', '-DHARDENING=no'])
 
-    def test_workflow_presets_resolve(self):
-        # Public presets used by the workflow matrices and choice inputs.
-        presets = ['release', 'debug', 'relwithdebinfo', 'profile', 'release-asan', 'release-tsan', 'release-msan']
-        with patch.object(build_profile, 'PROFILE_PATH', PROFILES):
-            for name in presets:
-                with self.subTest(name=name):
-                    resolved = build_profile.resolve_profile(name)
-                    self.assertTrue(resolved['args'])
-                    output = Path(self.tmp.name) / name
-                    subprocess.run([sys.executable, str(SCRIPT), name, '--output-dir', str(output)],
-                                   cwd=ROOT, check=True, capture_output=True, text=True)
-                    self.assertEqual((output / 'args').read_text().splitlines(), resolved['args'])
-                    self.assertEqual((output / 'sanitize').read_text(), resolved['sanitize'] + '\n')
-                    expected = {'release-asan': 'address', 'release-tsan': 'thread', 'release-msan': 'memory'}
-                    if name in expected:
-                        self.assertEqual(resolved['sanitize'], expected[name])
-                        self.assertIn('--sanitize=' + expected[name], resolved['args'])
-
-    def test_cli_reports_configuration_error(self):
-        result = subprocess.run(
-            [sys.executable, str(SCRIPT), 'missing', '--output-dir', 'out'],
-            cwd=self.tmp.name, capture_output=True, text=True,
-        )
-        self.assertEqual(result.returncode, 2)
-        self.assertIn('error:', result.stderr)
-        self.assertNotIn('Traceback', result.stderr)
-
-    def test_build_type_required(self):
-        self.path.write_text('release: {}\n')
-        with self.assertRaisesRegex(ValueError, 'build_type'):
-            build_profile.resolve_profile('release')
-
-    def test_summary_survives_missing_profiles(self):
-        with self.assertLogs(level='WARNING'):
-            self.assertEqual(build_profile.reproduction_args('release'), '')
-
-    def test_summary_survives_invalid_yaml(self):
-        self.path.write_text('release: [')
-        with self.assertLogs(level='WARNING'):
-            self.assertEqual(build_profile.reproduction_args('release'), '')
-
-    def test_invalid_field_types_rejected(self):
-        cases = [
-            ('definition_flags: [one]', 'definition_flags'),
-            ('definition_flags: null', 'definition_flags'),
-            ('definition_flags: {HARDENING: yes}', 'string definition_flags'),
-            ('definition_flags: {1: "yes"}', 'string definition_flags'),
-            ('sanitize: yes', 'string sanitize'),
-            ('thinlto: "no"', 'boolean thinlto'),
-        ]
-        for field, message in cases:
-            with self.subTest(field=field):
-                self.path.write_text('release:\n  build_type: release\n  ' + field + '\n')
-                with self.assertRaisesRegex(ValueError, message):
-                    build_profile.resolve_profile('release')
-                with self.assertLogs(level='WARNING'):
-                    self.assertEqual(build_profile.reproduction_args('release'), '')
-
-    def test_summary_command_quotes_flags(self):
-        self.path.write_text('release:\n  build_type: release\n  definition_flags:\n    CFLAGS: "-one -two"\n')
-        self.assertIn('-DCFLAGS=-one -two', shlex.split(build_profile.reproduction_args('release')))
-
-    def test_cli_optional_sanitizer_and_args_file(self):
-        root = Path(self.tmp.name)
-        profiles = root / 'ydb/ci/build_profiles.yaml'
-        profiles.parent.mkdir(parents=True)
-        profiles.write_text('release:\n  build_type: release\n  definition_flags:\n    CFLAGS: "-one -two"\n')
-        subprocess.run([sys.executable, str(SCRIPT), 'release', '--output-dir', 'out'], cwd=root, check=True)
-        self.assertEqual((root / 'out/sanitize').read_text(), '\n')
-        self.assertEqual((root / 'out/args').read_text().splitlines(), ['--build=release', '-DCFLAGS=-one -two'])
-
-    def test_cli_rejects_newline(self):
-        root = Path(self.tmp.name)
-        profiles = root / 'ydb/ci/build_profiles.yaml'
-        profiles.parent.mkdir(parents=True)
-        profiles.write_text('release:\n  build_type: release\n  definition_flags:\n    CFLAGS: "one\\ntwo"\n')
-        result = subprocess.run(
-            [sys.executable, str(SCRIPT), 'release', '--output-dir', 'out'], cwd=root, capture_output=True, text=True
-        )
-        self.assertEqual(result.returncode, 2)
-        self.assertNotIn('Traceback', result.stderr)
-        self.assertIn('must not contain line breaks', result.stderr)
+    def test_workflow_profiles_resolve_through_cli(self):
+        names = ('release', 'ci-tests', 'ci-tests-asan', 'ci-tests-tsan', 'ci-tests-msan',
+                 'dev-cache-warm-debug', 'dev-cache-warm-relwithdebinfo')
+        for name in names:
+            with self.subTest(name=name):
+                output = Path(self.tmp.name) / name
+                subprocess.run([sys.executable, str(SCRIPT), name, '--output-dir', str(output)],
+                               cwd=ROOT, check=True)
+                self.assertEqual((output / 'args').read_text().splitlines(),
+                                 yaml.safe_load(PROFILES.read_text())[name])
 
     def test_graph_command_preserves_user_overrides(self):
         profiles = {'release': {'build_type': 'release', 'definition_flags': {'HARDENING': 'yes'}}}
@@ -206,16 +119,6 @@ class BuildProfilesTest(unittest.TestCase):
         for call in (execute.call_args_list[1], execute.call_args_list[3]):
             args = call.args[0]
             self.assertLess(args.index('-DHARDENING=yes'), args.index('-DHARDENING=no'))
-
-    def test_debug_keeps_full_debug_information(self):
-        profiles = yaml.safe_load(PROFILES.read_text())
-        self.assertNotIn('DEBUGINFO_LINES_ONLY', profiles['debug']['definition_flags'])
-        self.assertNotIn('HARDENING', profiles['debug']['definition_flags'])
-        self.assertNotIn('asan', profiles)
-        self.assertNotIn('tsan', profiles)
-        for profile in profiles.values():
-            self.assertIn('-Wno-unknown-argument', profile['definition_flags']['CFLAGS'])
-
 
 if __name__ == '__main__':
     unittest.main()

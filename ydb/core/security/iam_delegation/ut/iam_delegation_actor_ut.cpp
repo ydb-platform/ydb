@@ -1036,7 +1036,7 @@ Y_UNIT_TEST_SUITE(IamEventArbitration) {
         }
     }
 
-    Y_UNIT_TEST(ExpiredRecoveryPollAdmitsAnotherKnownOperation) {
+    Y_UNIT_TEST(ExpiredRecoveryPollDelaysTheNextKnownOperationFromItsDeadline) {
         TFixture f;
         f.Update();
         f.Setup();
@@ -1067,12 +1067,16 @@ Y_UNIT_TEST_SUITE(IamEventArbitration) {
         }
         f.BeforeDeadline(firstDeadline);
         UNIT_ASSERT(f.Polls.empty());
+        // The mailbox observes expiry late. Charge the cooldown from the probe's deadline.
+        const auto observedAt = firstDeadline + TDuration::MilliSeconds(500);
+        f.Runtime.AdvanceCurrentTime(observedAt - f.Now());
         const auto expired = f.Result(Ydb::StatusIds::TIMEOUT);
-        UNIT_ASSERT_VALUES_EQUAL(expired.Time, firstDeadline);
+        UNIT_ASSERT_VALUES_EQUAL(expired.Time, observedAt);
         f.Until([&] { return !f.Polls.empty() || !f.Results.empty(); });
         UNIT_ASSERT_C(f.Results.empty(), "Second operation timed out waiting for the expired probe");
         auto next = f.Take(f.Polls);
-        UNIT_ASSERT_VALUES_EQUAL(f.Now(), firstDeadline);
+        UNIT_ASSERT(f.Now() >= firstDeadline + TDuration::Seconds(1));
+        UNIT_ASSERT(f.Now() < firstDeadline + TDuration::MilliSeconds(1250));
         UNIT_ASSERT_VALUES_EQUAL(next->Get<TOperation::TEvGetOperationRequest>()->Request.operation_id(), "operation");
         UNIT_ASSERT_VALUES_EQUAL(next->Get<TOperation::TEvGetOperationRequest>()->Deadline, secondDeadline);
         f.Reply<TOperation::TEvGetOperationResponse>(*probe); // late reply for the first operation

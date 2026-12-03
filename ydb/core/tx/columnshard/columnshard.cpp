@@ -53,6 +53,7 @@ void TColumnShard::CleanupActors(const TActorContext& ctx) {
 
     for (const auto& [_, validator] : ColumnConstraintValidators) {
         if (validator.ActorId) {
+            OperationsManager->UnsubscribeFromWriteCompletion(validator.ActorId);
             ctx.Send(validator.ActorId, new TEvents::TEvPoisonPill);
         }
     }

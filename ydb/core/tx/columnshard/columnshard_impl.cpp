@@ -420,6 +420,7 @@ void TColumnShard::RunAlterTable(
     for (auto it = ColumnConstraintValidators.begin(); it != ColumnConstraintValidators.end();) {
         if (it->second.PathId == schemeShardLocalPathId) {
             if (it->second.ActorId) {
+                OperationsManager->UnsubscribeFromWriteCompletion(it->second.ActorId);
                 Send(it->second.ActorId, new TEvents::TEvPoisonPill);
             }
 

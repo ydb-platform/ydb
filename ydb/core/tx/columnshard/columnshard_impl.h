@@ -545,7 +545,8 @@ private:
         TSchemeShardLocalPathId PathId;
         std::pair<ui64, ui64> SeqNo;
         TActorId ActorId;
-        bool ScanStarted = false;
+        bool Started = false;
+        std::unique_ptr<IEventHandle> WaitingForDomain = {};
     };
 
     THashMap<ui64, TColumnConstraintValidation> ColumnConstraintValidators;

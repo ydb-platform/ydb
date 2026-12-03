@@ -119,6 +119,9 @@ public:
 
     void Bootstrap() {
         Become(&TThis::StateWork);
+    }
+
+    void StartScan() {
         // Validation assumes that a fresh MVCC snapshot covers drained writes and
         // that future compaction or actualization preserves their logical rows.
         Send(NLongTxService::MakeLongTxServiceID(SelfId().NodeId()),
@@ -127,6 +130,7 @@ public:
 
     STFUNC(StateWork) {
         switch (ev->GetTypeRewrite()) {
+            cFunc(TEvents::TEvWakeup::EventType, StartScan);
             hFunc(NLongTxService::TEvLongTxService::TEvAcquireReadSnapshotResult, Handle);
             hFunc(TEvents::TEvUndelivered, Handle);
             hFunc(NKqp::TEvKqpCompute::TEvScanInitActor, Handle);
@@ -174,12 +178,13 @@ void TColumnShard::Handle(TEvColumnShard::TEvValidateRowConditionRequest::TPtr& 
     auto [it, inserted] = ColumnConstraintValidators.try_emplace(request.GetId(), TColumnConstraintValidation{ pathId, seqNo, {} });
     auto& validation = it->second;
     if (!inserted) {
-        if (seqNo < validation.SeqNo || (seqNo == validation.SeqNo && validation.ScanStarted)) {
+        if (seqNo < validation.SeqNo || (seqNo == validation.SeqNo && (validation.Started || validation.WaitingForDomain))) {
             return;
         }
 
         if (seqNo > validation.SeqNo) {
             if (validation.ActorId) {
+                OperationsManager->UnsubscribeFromWriteCompletion(validation.ActorId);
                 ctx.Send(validation.ActorId, new TEvents::TEvPoisonPill);
             }
 
@@ -187,10 +192,8 @@ void TColumnShard::Handle(TEvColumnShard::TEvValidateRowConditionRequest::TPtr& 
         }
     }
 
-    // Fence retries before waiting: a local timer may outlive its SchemeShard sender.
-    // After a restart the domain watch and writes accepted before the barrier can both be pending.
-    if (SpaceWatcher->SubDomainPath.empty() || OperationsManager->HasWriteOperationsBeforeSchema(*internalPathId, schema->GetVersion())) {
-        ctx.Schedule(TDuration::MilliSeconds(100), std::make_unique<IEventHandle>(SelfId(), ev->Sender, ev->Release().Release(), 0, ev->Cookie));
+    if (SpaceWatcher->SubDomainPath.empty()) {
+        validation.WaitingForDomain.reset(ev.Release());
         return;
     }
 
@@ -201,7 +204,8 @@ void TColumnShard::Handle(TEvColumnShard::TEvValidateRowConditionRequest::TPtr& 
 
     validation.ActorId = ctx.Register(new TColumnConstraintValidator(SelfId(), ev->Sender, ev->Cookie, request.GetId(), TabletID(),
         SpaceWatcher->SubDomainPath, TTableId(request.GetOwnerId(), request.GetPathId()), std::move(scan)));
-    validation.ScanStarted = true;
+    validation.Started = true;
+    OperationsManager->NotifyWhenWritesBeforeSchemaFinish(validation.ActorId, *internalPathId, schema->GetVersion());
 }
 
 void TColumnShard::Handle(TEvPrivate::TEvColumnConstraintValidationFinished::TPtr& ev, const TActorContext&) {

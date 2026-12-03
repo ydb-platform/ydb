@@ -214,6 +214,7 @@ class TOperationsManager {
     THashMap<TInsertWriteId, TOperationWriteId> InsertWriteIdToOpWriteId;
     THashMap<ui64, TLockFeatures> LockFeatures;
     THashMap<TOperationWriteId, TWriteOperation::TPtr> Operations;
+    THashMap<TActorId, THashSet<TOperationWriteId>> WriteCompletionSubscribers;
     TOperationWriteId LastWriteId = TOperationWriteId(0);
 
 public:
@@ -253,7 +254,11 @@ public:
 
     std::vector<ui64> GetLockIdsOfNotProposedTransactions() const;
     bool HasWriteOperations(const TInternalPathId pathId) const;
-    bool HasWriteOperationsBeforeSchema(const TInternalPathId pathId, ui64 schemaVersion) const;
+    void NotifyWhenWritesBeforeSchemaFinish(TActorId subscriber, TInternalPathId pathId, ui64 schemaVersion);
+
+    void UnsubscribeFromWriteCompletion(TActorId subscriber) {
+        WriteCompletionSubscribers.erase(subscriber);
+    }
 
     void AddEventForTx(TColumnShard& owner, const ui64 txId, const std::shared_ptr<NOlap::NTxInteractions::ITxEventWriter>& writer);
     void AddEventForLock(TColumnShard& owner, const ui64 lockId, const std::shared_ptr<NOlap::NTxInteractions::ITxEventWriter>& writer);

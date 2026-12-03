@@ -1494,6 +1494,12 @@ public:
         if (entry.Status == NSchemeCache::TSchemeCacheNavigate::EStatus::AccessDenied) {
             return ReplyErrorAndDie(Ydb::StatusIds::UNAUTHORIZED, NYql::TIssue("Unauthorized"));
         }
+        if (entry.Status == NSchemeCache::TSchemeCacheNavigate::EStatus::LookupError
+            || entry.Status == NSchemeCache::TSchemeCacheNavigate::EStatus::RedirectLookupError)
+        {
+            return ReplyErrorAndDie(Ydb::StatusIds::UNAVAILABLE, NYql::YqlIssue({}, NYql::TIssuesIds::KIKIMR_TEMPORARILY_UNAVAILABLE,
+                "Table schema is temporarily unavailable while adding a generated column."));
+        }
 
         const auto* created = FindTableCreatedForAlter(expected);
         const bool sameTable = expected.HasPathId()

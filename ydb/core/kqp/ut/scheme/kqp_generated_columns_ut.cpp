@@ -6201,6 +6201,53 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             CompareYson("[[90;9]]", FormatResultSetYson(exec("SELECT * FROM TestTable;").GetResultSet(0)));
         }
 
+        Y_UNIT_TEST_TWIN(AlterAddVirtualColumnMetadataLookupFailureIsUnavailable, RedirectLookupError) {
+            TKikimrRunner kikimr(TKikimrSettings(GeneratedColumnsAppConfig())
+                .SetWithSampleTables(false).SetUseRealThreads(false));
+            auto client = kikimr.GetQueryClient(NYdb::NQuery::TClientSettings()
+                .RetrySettings(NYdb::NQuery::TRetryOperationSettings().MaxRetries(0)));
+            auto& runtime = *kikimr.GetTestServer().GetRuntime();
+
+            using TCreateProposal = NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction;
+            using TNavigateResult = TEvTxProxySchemeCache::TEvNavigateKeySetResult;
+            using TNavigate = NSchemeCache::TSchemeCacheNavigate;
+            const auto tablePath = SplitPath("/Root/TestTable");
+            bool createProposed = false;
+            bool injectedLookupError = false;
+            auto savedObserver = runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+                const auto eventType = ev->GetTypeRewrite();
+                if (!createProposed && eventType == TCreateProposal::EventType) {
+                    createProposed = AnyOf(ev->Get<TCreateProposal>()->Record.GetTransaction(), [](const auto& tx) {
+                        return tx.HasCreateTable() && tx.GetCreateTable().GetName() == "TestTable";
+                    });
+                } else if (createProposed && !injectedLookupError && eventType == TNavigateResult::EventType) {
+                    auto& navigate = *ev->Get<TNavigateResult>()->Request;
+                    if (navigate.ResultSet.size() == 1) {
+                        auto& entry = navigate.ResultSet.front();
+                        if (entry.Path == tablePath && entry.Operation == TNavigate::OpTable && entry.SyncVersion && entry.Status == TNavigate::EStatus::Ok) {
+                            entry.Status = RedirectLookupError ? TNavigate::EStatus::RedirectLookupError : TNavigate::EStatus::LookupError;
+                            ++navigate.ErrorCount;
+                            injectedLookupError = true;
+                        }
+                    }
+                }
+                return TTestActorRuntime::EEventAction::PROCESS;
+            });
+            Y_DEFER { runtime.SetObserverFunc(savedObserver); };
+
+            const auto exec = [&](const std::string& query) {
+                return kikimr.RunCall([&] { return client.ExecuteQuery(query, TTxControl::NoTx()).ExtractValueSync(); });
+            };
+            const std::string create = "CREATE TABLE TestTable (k Int32 NOT NULL, PRIMARY KEY (k));";
+            const std::string alter = "ALTER TABLE TestTable ADD COLUMN v Int32 NOT NULL AS (k + 1);";
+            const auto result = exec(create + alter);
+            UNIT_ASSERT_C(injectedLookupError, result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::UNAVAILABLE, result.GetIssues().ToString());
+
+            const auto retry = exec(alter);
+            UNIT_ASSERT_C(retry.IsSuccess(), retry.GetIssues().ToString());
+        }
+
         Y_UNIT_TEST(AlterAddVirtualColumnAfterCreateIfNotExists) {
             TTestFixture fixture(R"(
                 CREATE TABLE TestTable (
@@ -6296,6 +6343,51 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                 ALTER TABLE TestTable ADD COLUMN v Int32 NOT NULL AS (payload + 1);
             )");
             fixture.Check("SELECT k, other, v FROM TestTable;", "[[1;20;11]]");
+        }
+
+        Y_UNIT_TEST_TWIN(AlterAddVirtualColumnAfterChangingDependencyNullabilityIsRejected, SetNotNull) {
+            auto appConfig = GeneratedColumnsAppConfig();
+            appConfig.MutableFeatureFlags()->SetEnableSetColumnConstraint(true);
+            const std::string create = SetNotNull
+                ? "CREATE TABLE TestTable (k Int32 NOT NULL, a Int32, PRIMARY KEY (k));"
+                : "CREATE TABLE TestTable (k Int32 NOT NULL, a Int32 NOT NULL, PRIMARY KEY (k));";
+            TTestFixture fixture(create, "INSERT INTO TestTable (k, a) VALUES (1, 10);", appConfig);
+
+            const std::string change = SetNotNull
+                ? "ALTER TABLE `/Root//TestTable` ALTER COLUMN a SET NOT NULL;"
+                : "ALTER TABLE TestTable ALTER COLUMN a DROP NOT NULL;";
+            const std::string add = "ALTER TABLE TestTable ADD COLUMN v Int32 AS (COALESCE(a, 0) + 1);";
+            fixture.Rejects(change + add, "Change the nullability of a generated column dependency in a separate query");
+            fixture.Check("SELECT k, a FROM TestTable;", SetNotNull ? "[[1;[10]]]" : "[[1;10]]");
+
+            fixture.Exec(change);
+            fixture.Exec(add);
+            fixture.Check("SELECT k, a, v FROM TestTable;", SetNotNull ? "[[1;10;[11]]]" : "[[1;[10];[11]]]");
+        }
+
+        Y_UNIT_TEST(AlterAddVirtualColumnAfterAlteringSameNamedColumnInOtherTable) {
+            TTestFixture fixture(R"(
+                CREATE TABLE TestTable (k Int32 NOT NULL, a Int32 NOT NULL, PRIMARY KEY (k));
+                CREATE TABLE OtherTable (k Int32 NOT NULL, a Int32 NOT NULL, PRIMARY KEY (k));
+            )", "INSERT INTO TestTable (k, a) VALUES (1, 10);");
+
+            fixture.Exec(R"(
+                ALTER TABLE OtherTable ALTER COLUMN a DROP NOT NULL;
+                ALTER TABLE TestTable ADD COLUMN v Int32 NOT NULL AS (a + 1);
+            )");
+            fixture.Check("SELECT k, a, v FROM TestTable;", "[[1;10;11]]");
+        }
+
+        Y_UNIT_TEST_TWIN(AlterAddVirtualColumnAfterRecreatingTableInQuery, RenameTable) {
+            const std::string create = "CREATE TABLE TestTable (k Int32 NOT NULL, a Int32 NOT NULL, PRIMARY KEY (k));";
+            TTestFixture fixture(create, "");
+
+            const std::string remove = RenameTable ? "ALTER TABLE TestTable RENAME TO OldTable;" : "DROP TABLE TestTable;";
+            fixture.Exec("ALTER TABLE TestTable ALTER COLUMN a DROP NOT NULL;" + remove + create
+                + "ALTER TABLE TestTable ADD COLUMN v Int32 NOT NULL AS (a + 1);");
+
+            fixture.Exec("INSERT INTO TestTable (k, a) VALUES (1, 10);");
+            fixture.Check("SELECT k, a, v FROM TestTable;", "[[1;10;11]]");
         }
 
         Y_UNIT_TEST(AlterAddVirtualColumnToExternalTableIsRejected) {

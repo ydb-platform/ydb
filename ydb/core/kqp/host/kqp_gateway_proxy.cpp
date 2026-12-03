@@ -1,5 +1,6 @@
 #include "kqp_host_impl.h"
 
+#include <ydb/core/base/path.h>
 #include <ydb/core/formats/arrow/accessor/common/const.h>
 #include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
 #include <ydb/core/formats/arrow/serializer/parsing.h>
@@ -23,6 +24,7 @@
 #include <ydb/services/metadata/manager/abstract.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 #include <util/generic/overloaded.h>
 
@@ -941,6 +943,73 @@ void FillExpectedTableSchema(NKikimrSchemeOp::TTableDescription& expected, const
     expected.MutableKeyColumnNames()->CopyFrom(metadata.GetKeyColunmNames());
 }
 
+const NKikimrSchemeOp::TColumnDescription* FindDependencyWithChangedNullability(
+    const NKqpProto::TKqpPhyQuery& query, const NKikimrSchemeOp::TTableDescription& expected)
+{
+    if (expected.GetColumns().empty()) {
+        return nullptr;
+    }
+
+    auto tablePath = NKikimr::CanonizePath(expected.GetName());
+    THashMap<TString, bool> notNullChanges;
+    // Follow the table backwards through renames and keep the last change per column.
+    for (int i = query.TransactionsSize(); i > 0; --i) {
+        const auto& tx = query.GetTransactions(i - 1);
+        if (tx.GetType() != NKqpProto::TKqpPhyTx::TYPE_SCHEME) {
+            continue;
+        }
+
+        const auto& scheme = tx.GetSchemeOperation();
+        if (scheme.HasDropTable()) {
+            const auto& drop = scheme.GetDropTable();
+            if (NKikimr::CanonizePath(JoinPath({drop.GetWorkingDir(), drop.GetDrop().GetName()})) == tablePath) {
+                break;
+            }
+        } else if (scheme.HasAlterTable()) {
+            const auto& modify = scheme.GetAlterTable();
+            if (modify.HasMoveTable()) {
+                const auto& move = modify.GetMoveTable();
+                auto sourcePath = NKikimr::CanonizePath(move.GetSrcPath());
+                if (NKikimr::CanonizePath(move.GetDstPath()) == tablePath) {
+                    tablePath = std::move(sourcePath);
+                } else if (sourcePath == tablePath) {
+                    break;
+                }
+                continue;
+            }
+
+            if (modify.GetOperationType() != NKikimrSchemeOp::ESchemeOpAlterTable || !modify.HasAlterTable()) {
+                continue;
+            }
+            const auto& alter = modify.GetAlterTable();
+            if (NKikimr::CanonizePath(JoinPath({modify.GetWorkingDir(), alter.GetName()})) != tablePath) {
+                continue;
+            }
+            for (const auto& column : alter.GetColumns()) {
+                if (!column.HasType() && column.HasNotNull()) {
+                    notNullChanges.try_emplace(column.GetName(), column.GetNotNull());
+                }
+            }
+        } else if (scheme.HasSetColumnConstraint()) {
+            const auto& constraint = scheme.GetSetColumnConstraint();
+            if (NKikimr::CanonizePath(constraint.GetTablePath()) != tablePath) {
+                continue;
+            }
+            for (const auto& column : constraint.GetNotNullColumns()) {
+                notNullChanges.try_emplace(column, true);
+            }
+        }
+    }
+
+    for (const auto& dependency : expected.GetColumns()) {
+        const auto* notNull = notNullChanges.FindPtr(dependency.GetName());
+        if (notNull && *notNull != dependency.GetNotNull()) {
+            return &dependency;
+        }
+    }
+    return nullptr;
+}
+
 class TKqpGatewayProxy : public IKikimrGateway {
 public:
     TKqpGatewayProxy(const TIntrusivePtr<IKqpGateway>& gateway,
@@ -1503,6 +1572,14 @@ public:
                     } else {
                         auto& expected = *phyTx.MutableSchemeOperation()->MutableExpectedTableSchema();
                         FillExpectedTableSchema(expected, metadata, modifyScheme.GetAlterTable());
+
+                        // The expression was typed before any DDL in the plan runs.
+                        if (const auto* changed = FindDependencyWithChangedNullability(phyQuery, expected)) {
+                            tablePromise.SetValue(ResultFromIssues<TGenericResult>(TIssuesIds::KIKIMR_BAD_REQUEST,
+                                TStringBuilder() << "Change the nullability of a generated column dependency in a separate query. The batch changes '"
+                                    << changed->GetName() << "'.", {}));
+                            return;
+                        }
                     }
                 }
 

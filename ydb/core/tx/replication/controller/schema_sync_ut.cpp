@@ -65,30 +65,35 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         state.Objects[1] = TSchemaObject{.Id = 1, .SrcPath = "/Root/src/a", .DstPath = "/Root/dst/a",
             .SrcIdentity = "100", .State = ESchemaObjectState::Active, .TargetId = 5};
         state.Objects[2] = TSchemaObject{.Id = 2, .SrcPath = "/Root/src/b", .DstPath = "/Root/dst/b",
-            .SrcIdentity = "200", .State = ESchemaObjectState::Blocked, .Issue = "occupied"};
+            .SrcIdentity = "200", .State = ESchemaObjectState::Blocked, .Issue = "occupied",
+            .Kind = TReplication::ETargetKind::Topic};
+        state.Objects[3] = TSchemaObject{.Id = 3, .SrcPath = "/Root/src/c", .State = ESchemaObjectState::Pending};
         state.NotReplicated.push_back("/Root/src/topic");
 
         UNIT_ASSERT_VALUES_EQUAL(state.FindBySrcPath("/Root/src/b")->Id, 2);
         UNIT_ASSERT_VALUES_EQUAL(state.FindByDstPath("/Root/dst/a")->Id, 1);
         UNIT_ASSERT_VALUES_EQUAL(state.FindByTargetId(5)->Id, 1);
         UNIT_ASSERT(!state.FindByTargetId(0));
-        UNIT_ASSERT(!state.FindBySrcPath("/Root/src/c"));
+        UNIT_ASSERT(!state.FindBySrcPath("/Root/src/d"));
 
         NKikimrReplication::TSchemaSyncState out;
-        state.Serialize(out);
+        state.Serialize(out, false);
         UNIT_ASSERT(!out.HasEnabled());
+        UNIT_ASSERT(!out.GetFollowTopics());
         UNIT_ASSERT_VALUES_EQUAL(out.GetVersion(), 7);
         UNIT_ASSERT(out.GetInitialRoundDone());
         UNIT_ASSERT_VALUES_EQUAL(out.GetLastRoundTime().seconds(), 1700000000);
         UNIT_ASSERT_VALUES_EQUAL(out.GetLastRoundTime().nanos(), 123456000);
         UNIT_ASSERT(!out.HasLastWalkTime());
         UNIT_ASSERT_VALUES_EQUAL(out.GetRoundIssue(), "round failed");
-        UNIT_ASSERT_VALUES_EQUAL(out.GetObjectCount(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(out.ObjectsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(out.GetObjectCount(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(out.ObjectsSize(), 2);
         UNIT_ASSERT_VALUES_EQUAL(out.GetObjects(0).GetSrcPath(), "/Root/src/b");
         UNIT_ASSERT_VALUES_EQUAL(ui32(out.GetObjects(0).GetState()), ui32(NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED));
         UNIT_ASSERT(!out.GetObjects(0).HasTargetId());
         UNIT_ASSERT_VALUES_EQUAL(out.GetObjects(0).GetIssue(), "occupied");
+        UNIT_ASSERT_VALUES_EQUAL(ui32(out.GetObjects(0).GetKind()), ui32(NKikimrReplication::TSchemaSyncState::OBJECT_KIND_TOPIC));
+        UNIT_ASSERT_VALUES_EQUAL(ui32(out.GetObjects(1).GetKind()), ui32(NKikimrReplication::TSchemaSyncState::OBJECT_KIND_TABLE));
         UNIT_ASSERT_VALUES_EQUAL(out.NotReplicatedSize(), 1);
     }
 
@@ -97,7 +102,8 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         state.SetNotReplicatedIndexes("/Root/src/t", TVector<TString>{"a", "b"});
         state.SetNotReplicatedIndexes("/Root/src/t", std::nullopt);
         NKikimrReplication::TSchemaSyncState out;
-        state.Serialize(out);
+        state.Serialize(out, true);
+        UNIT_ASSERT(out.GetFollowTopics());
         UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", out.GetNotReplicated()), "/Root/src/t/a,/Root/src/t/b");
 
         state.SetNotReplicatedIndexes("/Root/src/t", TVector<TString>{});

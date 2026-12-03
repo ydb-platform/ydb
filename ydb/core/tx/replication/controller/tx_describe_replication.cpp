@@ -319,7 +319,7 @@ public:
         if (IsSchemaSync(replication->GetConfig())) {
             auto& schemaSync = *Result->Record.MutableSchemaSync();
             schemaSync.SetEnabled(true);
-            replication->GetSchemaSync().Serialize(schemaSync);
+            replication->GetSchemaSync().Serialize(schemaSync, replication->GetConfig().GetSchemaSync().GetFollowTopics());
         }
 
         using TInitialScanProgress = NYdb::NTable::TChangefeedDescription::TInitialScanProgress;

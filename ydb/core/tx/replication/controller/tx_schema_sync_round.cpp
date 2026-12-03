@@ -105,7 +105,7 @@ public:
     }
 
 private:
-    using TSeenTable = TEvPrivate::TEvSchemaRoundResult::TSeenTable;
+    using TSeenObject = TEvPrivate::TEvSchemaRoundResult::TSeenObject;
 
     bool IsDstPathHeld(const TSchemaSyncState& state, const TString& dstPath, ui64 exceptId) const {
         for (const auto& [id, object] : state.Objects) {
@@ -122,7 +122,7 @@ private:
         return Replication->GetDesiredState() != TReplication::EState::Done;
     }
 
-    void Join(NIceDb::TNiceDb& db, TSchemaObject& object, const TSeenTable& seen, const TActorContext& ctx) {
+    void Join(NIceDb::TNiceDb& db, TSchemaObject& object, const TSeenObject& seen, const TActorContext& ctx) {
         const auto rid = Replication->GetId();
         ui64 tableTid = 0;
         const bool late = Replication->GetSchemaSync().InitialRoundDone;
@@ -177,7 +177,7 @@ private:
         return false;
     }
 
-    void TryJoin(NIceDb::TNiceDb& db, const TSchemaSyncState& state, TSchemaObject& row, const TSeenTable& table,
+    void TryJoin(NIceDb::TNiceDb& db, const TSchemaSyncState& state, TSchemaObject& row, const TSeenObject& table,
             const TActorContext& ctx)
     {
         if (IsDstPathHeld(state, row.DstPath, row.Id)) {
@@ -204,8 +204,8 @@ private:
     {
         const auto rid = Replication->GetId();
 
-        THashMap<TString, const TSeenTable*> seenByPath;
-        for (const auto& table : result.Tables) {
+        THashMap<TString, const TSeenObject*> seenByPath;
+        for (const auto& table : result.Objects) {
             seenByPath[table.SrcPath] = &table;
         }
         THashMap<TString, bool> gone;
@@ -291,7 +291,10 @@ private:
             PersistSchemaObject(db, rid, row);
         }
 
-        for (const auto& table : result.Tables) {
+        for (const auto& table : result.Objects) {
+            if (table.Kind != TReplication::ETargetKind::Table) {
+                continue; // TODO(TS4): join topics
+            }
             if (!table.Finished || matched.contains(table.SrcPath) || HasLiveRow(state, table.SrcPath)) {
                 continue;
             }

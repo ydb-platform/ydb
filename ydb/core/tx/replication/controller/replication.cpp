@@ -209,6 +209,10 @@ class TReplication::TImpl: public TLagProvider {
         request.SourceDatabase = Config.GetSrcConnectionParams().GetDatabase();
         request.KnownVersion = SchemaSync.Version;
         request.WalkDue = IsWalkDue(now);
+        request.FollowTopics = Config.GetSchemaSync().GetFollowTopics();
+        request.RowConsistency = Config.GetConsistencySettings().GetLevelCase()
+            == NKikimrReplication::TConsistencySettings::kRow;
+        request.ConnectionParams = Config.GetSrcConnectionParams();
 
         SchemaRoundRequested = false;
         SchemaPollerRevision = CredentialsRevision;

@@ -348,12 +348,14 @@ struct TEvPrivate {
     struct TEvSchemaRoundResult: public TEventLocal<TEvSchemaRoundResult, EvSchemaRoundResult> {
         using TAddEntry = TEvDiscoveryTargetsResult::TAddEntry;
 
-        struct TSeenTable {
+        struct TSeenObject {
+            TReplication::ETargetKind Kind = TReplication::ETargetKind::Table;
             TString SrcPath;
             TString DstPath;
             TString Identity;
             bool Finished = false;
             TVector<TAddEntry> Targets; // filled only when described
+            ui32 PartitionCount = 0; // topics only
         };
 
         struct TGoneCheck {
@@ -365,7 +367,7 @@ struct TEvPrivate {
         const ui64 RoundId;
         bool Success = true;
         TString Error;
-        TVector<TSeenTable> Tables;
+        TVector<TSeenObject> Objects;
         THashSet<TString> ListedDirs;
         TVector<TGoneCheck> Absent;
         TVector<TString> NotReplicated;

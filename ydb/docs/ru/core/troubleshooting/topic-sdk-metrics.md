@@ -4,7 +4,7 @@
 
 {% note info %}
 
-Гистограммы `message.processing.duration` и `compression.duration` публикуются только для сообщений со сжатием (`codec` не равен `RAW`).
+Гистограммы `message.processing.duration` и `compression.duration` публикуются только для сообщений со сжатием (`codec` не равен `RAW`). Перед выполнением соответствующих шагов проверьте поддержку этих метрик вашим SDK в [справочнике](../reference/ydb-sdk/observability/metrics/opentelemetry.md#topic-metrics). Если SDK не публикует эти гистограммы или используется `RAW`, пропускайте проверки с их участием и выполняйте остальные шаги сценария.
 
 {% endnote %}
 

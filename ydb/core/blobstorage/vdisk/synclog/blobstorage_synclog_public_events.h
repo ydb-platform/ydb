@@ -85,6 +85,31 @@ namespace NKikimr {
         };
 
         ////////////////////////////////////////////////////////////////////////////
+        // Reserve the incremental tail following a full-sync snapshot.
+        ////////////////////////////////////////////////////////////////////////////
+        struct TEvSyncLogReserveFullSync
+            : TEventLocal<TEvSyncLogReserveFullSync, TEvBlobStorage::EvSyncLogReserveFullSync>
+        {
+            const ui32 OrderNumber;
+            const ui64 Lsn;
+
+            TEvSyncLogReserveFullSync(ui32 orderNumber, ui64 lsn)
+                : OrderNumber(orderNumber)
+                , Lsn(lsn)
+            {}
+        };
+
+        struct TEvSyncLogReserveFullSyncResult
+            : TEventLocal<TEvSyncLogReserveFullSyncResult, TEvBlobStorage::EvSyncLogReserveFullSyncResult>
+        {
+            const bool Reserved;
+
+            explicit TEvSyncLogReserveFullSyncResult(bool reserved)
+                : Reserved(reserved)
+            {}
+        };
+
+        ////////////////////////////////////////////////////////////////////////////
         // TEvSyncLogRead -- read from synclog (sync)
         ////////////////////////////////////////////////////////////////////////////
         struct TEvSyncLogRead :

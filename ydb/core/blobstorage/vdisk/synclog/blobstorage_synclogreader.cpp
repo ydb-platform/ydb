@@ -152,7 +152,8 @@ namespace NKikimr {
 
             void Bootstrap(const TActorContext &ctx) {
                 Become(&TThis::StateInitFunc);
-                ctx.Send(KeeperId, new TEvSyncLogSnapshot());
+                const ui32 orderNumber = SlCtx->VCtx->Top->GetOrderNumber(TVDiskIdShort(SourceVDisk));
+                ctx.Send(KeeperId, new TEvSyncLogSnapshot(orderNumber, Ev->Get()->Record.GetSyncState().GetSyncedLsn()));
             }
 
             void Finish(const TActorContext &ctx,

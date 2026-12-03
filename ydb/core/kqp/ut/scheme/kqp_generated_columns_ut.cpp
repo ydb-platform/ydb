@@ -899,8 +899,9 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             UNIT_ASSERT_C(publicColumn->has_generated_from_expression(), publicColumn->ShortDebugString());
             const auto& publicGenerated = publicColumn->generated_from_expression();
             UNIT_ASSERT_VALUES_EQUAL(TStringBuf(publicGenerated.expression()), expr);
-            UNIT_ASSERT_VALUES_EQUAL(publicGenerated.mode(),
-                stored ? Ydb::Table::GeneratedExpression::MODE_STORED : Ydb::Table::GeneratedExpression::MODE_VIRTUAL);
+            const auto expectedMode = stored ? Ydb::Table::GeneratedExpression::MODE_STORED
+                : Ydb::Table::GeneratedExpression::MODE_VIRTUAL;
+            UNIT_ASSERT_C(publicGenerated.mode() == expectedMode, publicColumn->ShortDebugString());
         };
         checkColumn("stored_value", "k + COALESCE(base, 0) + COALESCE(extra, 0)", true, {"base", "extra", "k"});
         checkColumn("computed", "k * 10 + COALESCE(base, 0)", false, {"base", "k"});

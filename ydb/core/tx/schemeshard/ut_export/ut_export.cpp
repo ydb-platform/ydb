@@ -2868,9 +2868,9 @@ partitioning_settings {
             const bool stored = column->name() == "stored_value";
             const auto& expression = column->generated_from_expression();
             UNIT_ASSERT_VALUES_EQUAL(expression.expression(), stored ? "a + 1" : "a + key");
-            UNIT_ASSERT_VALUES_EQUAL(expression.mode(), stored
-                ? Ydb::Table::GeneratedExpression::MODE_STORED
-                : Ydb::Table::GeneratedExpression::MODE_VIRTUAL);
+            const auto expectedMode = stored ? Ydb::Table::GeneratedExpression::MODE_STORED
+                : Ydb::Table::GeneratedExpression::MODE_VIRTUAL;
+            UNIT_ASSERT_C(expression.mode() == expectedMode, column->ShortDebugString());
         }
 
         TestImport(Runtime(), ++txId, "/MyRoot", Sprintf(R"(

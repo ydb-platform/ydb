@@ -106,6 +106,7 @@ bool CheckIndexMaterializationCompatible(
     }
 
     const TString indexPrefix = TStringBuilder() << indexDesc.GetName() << "/";
+
     for (const auto& [metadata, scheme] : item.MaterializedIndexes) {
         if (!metadata.ImplTablePrefix.StartsWith(indexPrefix)) {
             continue;

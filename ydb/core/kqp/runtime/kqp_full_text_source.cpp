@@ -52,6 +52,7 @@
 #include <ydb/core/kqp/runtime/kqp_read_iterator_common.h>
 #include <ydb/core/kqp/runtime/kqp_scan_data.h>
 #include <ydb/core/base/tablet_pipecache.h>
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/engine/minikql/minikql_engine_host.h>
 #include <ydb/core/base/fulltext.h>
 #include <ydb/core/base/fulltext_query.h>
@@ -973,7 +974,7 @@ class TCompactTokenStream: public TTokenStream<TDocId> {
             TDocId maxId = row[1].AsValue<TDocId>();
             bool added = row[2].AsValue<bool>();
             TConstArrayRef<ui8> seg((const ui8*)row[3].Data(), row[3].Size());
-            Reader.Add(added, seg);
+            Reader.Add(added, gen, seg);
             if (gen == std::numeric_limits<NTableIndex::NFulltext::TGen>::max()) {
                 // This is the last segment, we can start reading, but only up to its maxId
                 Reader.SetMaxId((ui64)maxId);
@@ -1017,6 +1018,7 @@ class TCompactTokenStream: public TTokenStream<TDocId> {
     }
 public:
     TCompactTokenStream(bool withFreq): WithFreq(withFreq) {
+        Reader.SetIdempotent(AppData()->FeatureFlags.GetEnableFulltextIdempotentCompaction());
         Reader.Reset(WithFreq, std::is_signed<TDocId>::value);
     }
 

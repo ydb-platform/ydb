@@ -40,8 +40,8 @@ using namespace NKikimr::NFulltext;
  * - This scan takes the indexImplTable0build and writes output to indexImplTable and indexImplDictTable.
  * - Source columns: __ydb_token, __ydb_generation, __ydb_max_id, __ydb_added, __ydb_segment
  * - Destination columns: __ydb_token, __ydb_generation, __ydb_max_id, __ydb_added, __ydb_segment
- * - All source segments are expected to be unique with __ydb_generation = MAX
- * - Output __ydb_generation is always MAX
+ * - All source segments are expected to be unique with __ydb_generation = BuildGen
+ * - Output __ydb_generation is BuildGen (the same epoch as the index sequence)
  * For both:
  * - indexImplDictTable destination columns: __ydb_token, __ydb_freq
  *
@@ -117,6 +117,7 @@ protected:
 
     bool WithFreq = false;
     ui64 MaxSegmentDocuments = 0;
+    NTableIndex::NFulltext::TGen BuildGen = Max<NTableIndex::NFulltext::TGen>();
     TDeltaWriter Delta;
 
     ui32 RetryCount = 0;
@@ -151,6 +152,8 @@ public:
         , ResponseActorId(responseActorId)
         , Response(std::move(response))
     {
+        BuildGen = request.HasBuildGen() ? request.GetBuildGen() : Max<NTableIndex::NFulltext::TGen>();
+
         YDB_LOG_INFO("Scan actor created",
             {"debug", Debug()});
 
@@ -499,7 +502,7 @@ protected:
             for (const auto& cell : LastGroupKey) {
                 uploadKey.push_back(cell);
             }
-            uploadKey.push_back(TCell::Make(std::numeric_limits<NTableIndex::NFulltext::TGen>::max()));
+            uploadKey.push_back(TCell::Make(BuildGen));
             uploadKey.push_back(KeyIs32 ? TCell::Make((ui32)maxId) : TCell::Make(maxId));
             TVector<TCell> uploadValue = {
                 TCell::Make(true),

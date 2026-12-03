@@ -113,6 +113,7 @@ class TBuildFulltextIndexScan: public TActor<TBuildFulltextIndexScan>, public IA
 
     ui64 MaxBatchBytes = 0;
     ui64 MaxSegmentDocuments = 0;
+    NTableIndex::NFulltext::TGen BuildGen = Max<NTableIndex::NFulltext::TGen>();
 
     TVector<NScheme::TTypeInfo> KeyTypes;
     NScheme::TTypeId KeyTypeId;
@@ -146,6 +147,8 @@ public:
         , ResponseActorId{responseActorId}
         , Response{std::move(response)}
     {
+        BuildGen = Request.HasBuildGen() ? Request.GetBuildGen() : Max<NTableIndex::NFulltext::TGen>();
+
         if (Request.HasKeyRange()) {
             RequestedRange.Load(Request.GetKeyRange());
         } else {
@@ -566,7 +569,7 @@ public:
         TVector<TCell> uploadKey(::Reserve(state.Prefix.size() + 3));
         uploadKey.insert(uploadKey.end(), state.Prefix.begin(), state.Prefix.end());
         uploadKey.push_back(TCell(state.Token));
-        uploadKey.push_back(TCell::Make(std::numeric_limits<NTableIndex::NFulltext::TGen>::max()));
+        uploadKey.push_back(TCell::Make(BuildGen));
         if (KeyTypeId == NScheme::NTypeIds::Uint64 || KeyTypeId == NScheme::NTypeIds::Int64) {
             uploadKey.push_back(TCell::Make(state.Segment.GetMaxId()));
         } else {

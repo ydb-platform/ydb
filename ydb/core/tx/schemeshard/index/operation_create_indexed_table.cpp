@@ -544,10 +544,13 @@ TVector<ISubOperation::TPtr> CreateIndexedTable(TOperationId nextId, const TTxTr
                 auto outTx = TransactionTemplate(tx.GetWorkingDir() + "/" + baseTableDescription.GetName() + "/" +
                     indexDescription.GetName() + "/" + NTableIndex::ImplTable,
                     NKikimrSchemeOp::EOperationType::ESchemeOpCreateSequence);
+                const auto genStart = AppData()->FeatureFlags.GetEnableFulltextIdempotentCompaction()
+                    ? NTableIndex::NFulltext::NewGenStart
+                    : NTableIndex::NFulltext::LegacyGenStart;
                 outTx.MutableSequence()->SetName(NTableIndex::NFulltext::GenSequence);
-                outTx.MutableSequence()->SetStartValue(static_cast<i64>(Max<NTableIndex::NFulltext::TGen>() - 1));
+                outTx.MutableSequence()->SetStartValue(static_cast<i64>(genStart));
                 outTx.MutableSequence()->SetIncrement(-1);
-                outTx.MutableSequence()->SetMaxValue(static_cast<i64>(Max<NTableIndex::NFulltext::TGen>() - 1));
+                outTx.MutableSequence()->SetMaxValue(static_cast<i64>(genStart));
                 outTx.SetFailOnExist(tx.GetFailOnExist());
                 outTx.SetAllowCreateInTempDir(tx.GetAllowCreateInTempDir());
                 outTx.SetInternal(tx.GetInternal());

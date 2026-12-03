@@ -1458,20 +1458,27 @@ void TMultiDeltaReader::Reset(bool withFreq, bool sign) {
     Sign = sign;
     OneLeft = false;
     Started = false;
+    Legacy = Idempotent;
 }
 
-void TMultiDeltaReader::Add(bool added, TDeltaReader* rdr) {
+void TMultiDeltaReader::Add(bool added, ui64 gen, TDeltaReader* rdr) {
     Y_ENSURE(!Started);
-    Readers.push_back({ rdr, added, false });
+    if (Idempotent) {
+        Legacy = Legacy && NTableIndex::NFulltext::IsLegacyGen(gen);
+    }
+    Readers.push_back({ gen, rdr, added, false });
 }
 
-void TMultiDeltaReader::Add(bool added, TConstArrayRef<ui8> buf) {
+void TMultiDeltaReader::Add(bool added, ui64 gen, TConstArrayRef<ui8> buf) {
     Y_ENSURE(!Started);
     if (!buf.size()) {
         return;
     }
+    if (Idempotent) {
+        Legacy = Legacy && NTableIndex::NFulltext::IsLegacyGen(gen);
+    }
     auto rdr = std::make_unique<TDeltaReader>(buf, WithFreq, Sign);
-    Readers.push_back({ rdr.get(), added, true });
+    Readers.push_back({ gen, rdr.get(), added, true });
     OwnedReaders.push_back(std::move(rdr));
 }
 
@@ -1532,7 +1539,7 @@ void TMultiDeltaReader::Consume(ui32 rdrId, TReaderRef& rdr) {
     ui32 freq = 1;
     if (rdr.Reader->Read(docId, freq)) {
         const i64 signedFreq = static_cast<i64>(freq);
-        Items.push_back(TItem{docId, rdr.Added ? signedFreq : -signedFreq, rdrId});
+        Items.push_back(TItem{rdr.Gen, docId, rdr.Added ? signedFreq : -signedFreq, rdrId});
         std::push_heap(Items.begin(), Items.end(), Sign ? CompareSigned : CompareItems);
     }
 }
@@ -1549,8 +1556,16 @@ bool TMultiDeltaReader::Read(ui64& docId, i64& freq) {
     while (Items.size() > 0) {
         SelectNext();
         if (cur.DocId == NextItem.DocId) {
-            // Add frequencies
-            cur.Freq += NextItem.Freq;
+            if (Legacy) {
+                // Legacy indexes were written before the fixed erase/upsert order and are merged
+                // by summing signed frequencies (the historical behaviour).
+                cur.Freq += NextItem.Freq;
+            } else if (cur.Gen >= NextItem.Gen) {
+                // Newer (smaller) generation override older generations
+                // Same generation stands for duplicated segments
+                cur.Freq = NextItem.Freq;
+                cur.Gen = NextItem.Gen;
+            }
         } else {
             if (cur.Freq != 0) {
                 // Finished, item has non-zero frequency (not self-canceled by updates)

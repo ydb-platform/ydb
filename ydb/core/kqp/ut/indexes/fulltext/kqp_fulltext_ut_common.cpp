@@ -35,6 +35,7 @@ TKikimrRunner KikimrWithCompact(bool compact, bool realThreads) {
     NKikimrConfig::TFeatureFlags featureFlags;
     featureFlags.SetEnableFulltextIndex(true);
     featureFlags.SetEnableCompactFulltextIndex(compact);
+    featureFlags.SetEnableFulltextIdempotentCompaction(true);
     featureFlags.SetEnableJsonIndex(true);
     auto settings = TKikimrSettings().SetFeatureFlags(featureFlags).SetUseRealThreads(realThreads);
     settings.AppConfig.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);

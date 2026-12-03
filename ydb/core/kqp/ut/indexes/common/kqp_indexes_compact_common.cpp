@@ -40,13 +40,15 @@ TString FormatFulltextIndex(TKikimrRunner& kikimr, const TString& name, bool wit
         THashMap<TString, TMap<ui64, ui32>> tokens;
         TResultSetParser parser(rs);
         TVector<bool> addFlags;
+        TVector<ui64> gens;
         TVector<std::string> segments;
         std::string lastToken;
         auto flush = [&]() {
             NFulltext::TMultiDeltaReader mr;
+            mr.SetIdempotent(kikimr.GetTestServer().GetRuntime()->GetAppData(0).FeatureFlags.GetEnableFulltextIdempotentCompaction());
             mr.Reset(withRelevance, false);
             for (size_t i = 0; i < segments.size(); i++) {
-                mr.Add(addFlags[i], TConstArrayRef<ui8>((const ui8*)segments[i].data(), segments[i].size()));
+                mr.Add(addFlags[i], gens[i], TConstArrayRef<ui8>((const ui8*)segments[i].data(), segments[i].size()));
             }
             mr.Start();
             ui64 docId;
@@ -64,6 +66,7 @@ TString FormatFulltextIndex(TKikimrRunner& kikimr, const TString& name, bool wit
                 flush();
             }
             addFlags.push_back(parser.ColumnParser("__ydb_added").GetBool());
+            gens.push_back(parser.ColumnParser("__ydb_generation").GetUint64());
             segments.push_back(parser.ColumnParser("__ydb_segment").GetString());
             lastToken = token;
         }

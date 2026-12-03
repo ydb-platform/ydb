@@ -44,6 +44,7 @@ namespace NKikimr::NFulltext {
         struct TGeneration {
             bool Added;
             TVector<TDeltaItem> Items;
+            ui64 Gen = Max<ui64>();
         };
 
         TVector<ui8> Encode(const TVector<TDeltaItem>& items, bool withFreq = true) {
@@ -60,10 +61,11 @@ namespace NKikimr::NFulltext {
             encoded.reserve(generations.size());
 
             TMultiDeltaReader reader;
+            reader.SetIdempotent(true);
             reader.Reset(withFreq, false);
             for (const auto& generation : generations) {
                 encoded.push_back(Encode(generation.Items, withFreq));
-                reader.Add(generation.Added, encoded.back());
+                reader.Add(generation.Added, generation.Gen, encoded.back());
             }
             reader.Start();
 
@@ -183,8 +185,8 @@ namespace NKikimr::NFulltext {
             }
             TMultiDeltaReader rdr;
             rdr.Reset(false, false);
-            rdr.Add(true, wr.GetBuf());
-            rdr.Add(false, wr2.GetBuf());
+            rdr.Add(true, 0, wr.GetBuf());
+            rdr.Add(false, 0, wr2.GetBuf());
             rdr.Start();
             ui64 docId;
             i64 freq;
@@ -304,10 +306,11 @@ namespace NKikimr::NFulltext {
             const auto added = encode({{1, 3}, {3, 1}, {4, 2}, {6, 2}});
 
             TMultiDeltaReader reader;
+            reader.SetIdempotent(true);
             reader.Reset(true, false);
-            reader.Add(true, base);
-            reader.Add(false, deleted);
-            reader.Add(true, added);
+            reader.Add(true, Max<ui64>(), base);
+            reader.Add(false, Max<ui64>(), deleted);
+            reader.Add(true, Max<ui64>(), added);
             reader.Start();
 
             TVector<TDeltaItem> actual;
@@ -321,6 +324,67 @@ namespace NKikimr::NFulltext {
             // totals disappear. A delete of an absent id is canceled if a later generation adds it.
             const TVector<TDeltaItem> expected = {{1, 4}, {3, 1}, {6, 1}, {8, 1}};
             AssertDeltaItemsEqual(actual, expected);
+        }
+
+        Y_UNIT_TEST(MultiDeltaReaderIdempotent) {
+            auto encode = [](std::initializer_list<TDeltaItem> items) {
+                TDeltaWriter writer;
+                writer.Reset(true, false);
+                for (const auto& item : items) {
+                    writer.Add(item.DocId, item.Freq);
+                }
+                return TVector<ui8>(writer.GetBuf().begin(), writer.GetBuf().end());
+            };
+
+            // Like in replication:
+            // Base includes already compacted added1, then receives the same segment from CDC
+            const auto base = encode({{1, 2}, {2, 1}, {3, 1}, {4, 5}});
+            const auto added1 = encode({{1, 2}, {3, 1}, {4, 5}});
+
+            TMultiDeltaReader reader;
+            reader.Reset(true, false);
+            reader.Add(true, NTableIndex::NFulltext::NewBuildGen, base);
+            reader.Add(true, NTableIndex::NFulltext::NewBuildGen-1, added1);
+            reader.Start();
+
+            TVector<TDeltaItem> actual;
+            ui64 docId = 0;
+            i64 freq = 0;
+            while (reader.Read(docId, freq)) {
+                actual.push_back({docId, freq});
+            }
+
+            const TVector<TDeltaItem> expected = {{1, 2}, {2, 1}, {3, 1}, {4, 5}};
+            AssertDeltaItemsEqual(actual, expected);
+        }
+
+        Y_UNIT_TEST(MultiDeltaReaderLegacyEraseOrder) {
+            auto encode = [](std::initializer_list<TDeltaItem> items) {
+                TDeltaWriter writer;
+                writer.Reset(true, false);
+                for (const auto& item : items) {
+                    writer.Add(item.DocId, item.Freq);
+                }
+                return TVector<ui8>(writer.GetBuf().begin(), writer.GetBuf().end());
+            };
+
+            // Before the write order fix the remove could be newer than the paired add. Legacy indexes
+            // are still merged by sum, so such a pair (and the build row) telescopes to +1.
+            TMultiDeltaReader reader;
+            reader.SetIdempotent(true);
+            reader.Reset(true, false);
+            reader.Add(true, Max<ui64>(), encode({{1, 1}}));
+            reader.Add(false, Max<ui64>() - 2, encode({{1, 1}}));
+            reader.Add(true, Max<ui64>() - 1, encode({{1, 1}}));
+            reader.Start();
+
+            TVector<TDeltaItem> actual;
+            ui64 docId = 0;
+            i64 freq = 0;
+            while (reader.Read(docId, freq)) {
+                actual.push_back({docId, freq});
+            }
+            AssertDeltaItemsEqual(actual, {{1, 1}});
         }
 
         Y_UNIT_TEST(MultiDeltaReaderManyGenerationsDifferentialAndIdempotent) {
@@ -338,6 +402,8 @@ namespace NKikimr::NFulltext {
 
             for (ui32 gen = 0; gen < 250; ++gen) {
                 TGeneration generation{.Added = (nextRandom() % 3) != 0};
+                // Legacy indexes allocate generations from Max downwards and are merged by sum.
+                generation.Gen = Max<ui64>() - gen;
                 TMap<ui64, ui32> uniqueItems;
                 for (ui32 i = 0, count = 1 + nextRandom() % 40; i < count; ++i) {
                     // Mix a dense head with a sparse tail. Repeated ids occur across generations, while
@@ -483,10 +549,10 @@ namespace NKikimr::NFulltext {
             r1.SetMaxId(203);
             TMultiDeltaReader rdr;
             rdr.Reset(false, false);
-            rdr.Add(true, &r1);
-            rdr.Add(false, TConstArrayRef<ui8>((const ui8*)"dd", 2));
-            rdr.Add(true, TConstArrayRef<ui8>((const ui8*)"\x0A\x0A\x0A", 3));
-            rdr.Add(true, TConstArrayRef<ui8>((const ui8*)"dd\x01\x02", 4));
+            rdr.Add(true, 0, &r1);
+            rdr.Add(false, 0, TConstArrayRef<ui8>((const ui8*)"dd", 2));
+            rdr.Add(true, 0, TConstArrayRef<ui8>((const ui8*)"\x0A\x0A\x0A", 3));
+            rdr.Add(true, 0, TConstArrayRef<ui8>((const ui8*)"dd\x01\x02", 4));
             rdr.Start();
             ui64 docId;
             i64 freq;
@@ -523,8 +589,8 @@ namespace NKikimr::NFulltext {
             }
             TMultiDeltaReader rdr;
             rdr.Reset(true, true);
-            rdr.Add(true, wr.GetBuf());
-            rdr.Add(false, wr2.GetBuf());
+            rdr.Add(true, 0, wr.GetBuf());
+            rdr.Add(false, 0, wr2.GetBuf());
             rdr.Start();
             ui64 docId;
             i64 freq;

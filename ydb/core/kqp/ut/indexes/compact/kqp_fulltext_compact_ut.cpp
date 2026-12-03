@@ -100,6 +100,7 @@ void UpdateKqpCompactFlag(TKikimrRunner& kikimr, bool enabled) {
     auto* flags = config->MutableFeatureFlags();
     flags->SetEnableFulltextIndex(true);
     flags->SetEnableCompactFulltextIndex(enabled);
+    flags->SetEnableFulltextIdempotentCompaction(true);
     flags->SetEnableFulltextIndexRowId(true);
     flags->SetEnableJsonIndex(true);
     flags->SetEnableAddUniqueIndex(true);
@@ -144,13 +145,13 @@ Y_UNIT_TEST(AddIndexCompact) {
     Cerr << "index: " << NYdb::FormatResultSetYson(index) << "\n";
 
     CompareYson(R"([
-        [%true;18446744073709551615u;100u;"d";"animals"];
-        [%true;18446744073709551615u;300u;"ddd";"cats"];
-        [%true;18446744073709551615u;200u;"dd";"chase"];
-        [%true;18446744073709551615u;400u;"\xC8\1\xC8\1";"dogs"];
-        [%true;18446744073709551615u;400u;"\x90\3";"foxes"];
-        [%true;18446744073709551615u;400u;"\xAC\2d";"love"];
-        [%true;18446744073709551615u;200u;"dd";"small"]
+        [%true;18446744069414584319u;100u;"d";"animals"];
+        [%true;18446744069414584319u;300u;"ddd";"cats"];
+        [%true;18446744069414584319u;200u;"dd";"chase"];
+        [%true;18446744069414584319u;400u;"\xC8\1\xC8\1";"dogs"];
+        [%true;18446744069414584319u;400u;"\x90\3";"foxes"];
+        [%true;18446744069414584319u;400u;"\xAC\2d";"love"];
+        [%true;18446744069414584319u;200u;"dd";"small"]
     ])", NYdb::FormatResultSetYson(index));
 }
 
@@ -286,13 +287,13 @@ Y_UNIT_TEST_TWIN(AddIndexCompactRelevance, Covered) {
     auto index = ReadIndex(db);
     Cerr << "index: " << NYdb::FormatResultSetYson(index) << "\n";
     CompareYson(R"([
-        [%true;18446744073709551615u;100u;"\xA4\1";"animals"];
-        [%true;18446744073709551615u;300u;"\xA4\1\xA4\1\xE4\1\2";"cats"];
-        [%true;18446744073709551615u;200u;"\xA4\1\xA4\1";"chase"];
-        [%true;18446744073709551615u;400u;"\x88\3\x88\3";"dogs"];
-        [%true;18446744073709551615u;400u;"\x90\6";"foxes"];
-        [%true;18446744073709551615u;400u;"\xAC\4\xA4\1";"love"];
-        [%true;18446744073709551615u;200u;"\xA4\1\xA4\1";"small"]
+        [%true;18446744069414584319u;100u;"\xA4\1";"animals"];
+        [%true;18446744069414584319u;300u;"\xA4\1\xA4\1\xE4\1\2";"cats"];
+        [%true;18446744069414584319u;200u;"\xA4\1\xA4\1";"chase"];
+        [%true;18446744069414584319u;400u;"\x88\3\x88\3";"dogs"];
+        [%true;18446744069414584319u;400u;"\x90\6";"foxes"];
+        [%true;18446744069414584319u;400u;"\xAC\4\xA4\1";"love"];
+        [%true;18446744069414584319u;200u;"\xA4\1\xA4\1";"small"]
     ])", NYdb::FormatResultSetYson(index));
 
     index = ReadIndex(db, NTableIndex::NFulltext::DocsTable);
@@ -334,10 +335,10 @@ Y_UNIT_TEST_TWIN(InsertRow, WithRelevance) {
         Cerr << "indexImplDocsTable: " << docs << Endl;
         Cerr << "indexImplStatsTable: " << stats << Endl;
         CompareYson(R"([
-            [%true;18446744073709551615u;100u;"\xE4\1\2";"cats"];
-            [%true;18446744073709551615u;200u;"\x88\3";"dogs"];
-            [%true;18446744073709551615u;200u;"\x88\3";"foxes"];
-            [%true;18446744073709551615u;200u;"\xA4\1\xA4\1";"love"]
+            [%true;18446744069414584319u;100u;"\xE4\1\2";"cats"];
+            [%true;18446744069414584319u;200u;"\x88\3";"dogs"];
+            [%true;18446744069414584319u;200u;"\x88\3";"foxes"];
+            [%true;18446744069414584319u;200u;"\xA4\1\xA4\1";"love"]
         ])", index);
         CompareYson(R"([
             [[100u];3u];
@@ -348,10 +349,10 @@ Y_UNIT_TEST_TWIN(InsertRow, WithRelevance) {
         ])", stats);
     } else {
         CompareYson(R"([
-            [%true;18446744073709551615u;100u;"d";"cats"];
-            [%true;18446744073709551615u;200u;"\xC8\1";"dogs"];
-            [%true;18446744073709551615u;200u;"\xC8\1";"foxes"];
-            [%true;18446744073709551615u;200u;"dd";"love"]
+            [%true;18446744069414584319u;100u;"d";"cats"];
+            [%true;18446744069414584319u;200u;"\xC8\1";"dogs"];
+            [%true;18446744069414584319u;200u;"\xC8\1";"foxes"];
+            [%true;18446744069414584319u;200u;"dd";"love"]
         ])", index);
     }
 
@@ -372,13 +373,13 @@ Y_UNIT_TEST_TWIN(InsertRow, WithRelevance) {
         Cerr << "indexImplDocsTable: " << docs << Endl;
         Cerr << "indexImplStatsTable: " << stats << Endl;
         CompareYson(R"([
-            [%true;18446744073709551614u;150u;"\x96\2";"cats"];
-            [%true;18446744073709551615u;100u;"\xE4\1\2";"cats"];
-            [%true;18446744073709551615u;200u;"\x88\3";"dogs"];
-            [%true;18446744073709551614u;150u;"\x96\2";"foxes"];
-            [%true;18446744073709551615u;200u;"\x88\3";"foxes"];
-            [%true;18446744073709551614u;150u;"\x96\2";"love"];
-            [%true;18446744073709551615u;200u;"\xA4\1\xA4\1";"love"]
+            [%true;18446744069414584318u;150u;"\x96\2";"cats"];
+            [%true;18446744069414584319u;100u;"\xE4\1\2";"cats"];
+            [%true;18446744069414584319u;200u;"\x88\3";"dogs"];
+            [%true;18446744069414584318u;150u;"\x96\2";"foxes"];
+            [%true;18446744069414584319u;200u;"\x88\3";"foxes"];
+            [%true;18446744069414584318u;150u;"\x96\2";"love"];
+            [%true;18446744069414584319u;200u;"\xA4\1\xA4\1";"love"]
         ])", index);
         CompareYson(R"([
             [[100u];3u];
@@ -390,13 +391,13 @@ Y_UNIT_TEST_TWIN(InsertRow, WithRelevance) {
         ])", stats);
     } else {
         CompareYson(R"([
-            [%true;18446744073709551614u;150u;"\x96\1";"cats"];
-            [%true;18446744073709551615u;100u;"d";"cats"];
-            [%true;18446744073709551615u;200u;"\xC8\1";"dogs"];
-            [%true;18446744073709551614u;150u;"\x96\1";"foxes"];
-            [%true;18446744073709551615u;200u;"\xC8\1";"foxes"];
-            [%true;18446744073709551614u;150u;"\x96\1";"love"];
-            [%true;18446744073709551615u;200u;"dd";"love"]
+            [%true;18446744069414584318u;150u;"\x96\1";"cats"];
+            [%true;18446744069414584319u;100u;"d";"cats"];
+            [%true;18446744069414584319u;200u;"\xC8\1";"dogs"];
+            [%true;18446744069414584318u;150u;"\x96\1";"foxes"];
+            [%true;18446744069414584319u;200u;"\xC8\1";"foxes"];
+            [%true;18446744069414584318u;150u;"\x96\1";"love"];
+            [%true;18446744069414584319u;200u;"dd";"love"]
         ])", index);
     }
 
@@ -840,6 +841,7 @@ TKikimrRunner KikimrWithZeroSnapshotTimeout() {
     NKikimrConfig::TFeatureFlags featureFlags;
     featureFlags.SetEnableFulltextIndex(true);
     featureFlags.SetEnableCompactFulltextIndex(true);
+    featureFlags.SetEnableFulltextIdempotentCompaction(true);
     featureFlags.SetEnableJsonIndex(true);
     auto settings = TKikimrSettings().SetFeatureFlags(featureFlags);
     settings.AppConfig.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
@@ -1328,17 +1330,17 @@ Y_UNIT_TEST(UpsertTwoIndexes) {
         auto idx = NYdb::FormatResultSetYson(result.GetResultSet(0));
         Cerr << "idx_data: " << idx << "\n";
         CompareYson(R"([
-            [%true;18446744073709551614u;100u;"d";"birds"];
-            [%false;18446744073709551613u;100u;"d";"cats"];
-            [%true;18446744073709551615u;100u;"d";"cats"];
-            [%false;18446744073709551611u;200u;"\xC8\1";"data"];
-            [%true;18446744073709551612u;200u;"\xC8\1";"data"];
-            [%false;18446744073709551613u;100u;"d";"data"];
-            [%true;18446744073709551614u;100u;"d";"data"];
-            [%true;18446744073709551615u;200u;"dd";"data"];
-            [%false;18446744073709551611u;200u;"\xC8\1";"dogs"];
-            [%true;18446744073709551615u;200u;"\xC8\1";"dogs"];
-            [%true;18446744073709551612u;200u;"\xC8\1";"wolves"]
+            [%true;18446744069414584318u;100u;"d";"birds"];
+            [%false;18446744069414584317u;100u;"d";"cats"];
+            [%true;18446744069414584319u;100u;"d";"cats"];
+            [%false;18446744069414584315u;200u;"\xC8\1";"data"];
+            [%true;18446744069414584316u;200u;"\xC8\1";"data"];
+            [%false;18446744069414584317u;100u;"d";"data"];
+            [%true;18446744069414584318u;100u;"d";"data"];
+            [%true;18446744069414584319u;200u;"dd";"data"];
+            [%false;18446744069414584315u;200u;"\xC8\1";"dogs"];
+            [%true;18446744069414584319u;200u;"\xC8\1";"dogs"];
+            [%true;18446744069414584316u;200u;"\xC8\1";"wolves"]
         ])", idx);
     }
     {
@@ -1347,16 +1349,16 @@ Y_UNIT_TEST(UpsertTwoIndexes) {
         auto idx = NYdb::FormatResultSetYson(result.GetResultSet(0));
         Cerr << "idx_text: " << idx << "\n";
         CompareYson(R"([
-            [%true;18446744073709551615u;100u;"d";"cats"];
-            [%false;18446744073709551613u;200u;"\xC8\1";"dogs"];
-            [%true;18446744073709551615u;200u;"\xC8\1";"dogs"];
-            [%false;18446744073709551613u;200u;"\xC8\1";"foxes"];
-            [%true;18446744073709551615u;200u;"\xC8\1";"foxes"];
-            [%false;18446744073709551613u;200u;"\xC8\1";"love"];
-            [%true;18446744073709551614u;200u;"\xC8\1";"love"];
-            [%true;18446744073709551615u;200u;"dd";"love"];
-            [%true;18446744073709551614u;200u;"\xC8\1";"rabbits"];
-            [%true;18446744073709551614u;200u;"\xC8\1";"wolves"]
+            [%true;18446744069414584319u;100u;"d";"cats"];
+            [%false;18446744069414584317u;200u;"\xC8\1";"dogs"];
+            [%true;18446744069414584319u;200u;"\xC8\1";"dogs"];
+            [%false;18446744069414584317u;200u;"\xC8\1";"foxes"];
+            [%true;18446744069414584319u;200u;"\xC8\1";"foxes"];
+            [%false;18446744069414584317u;200u;"\xC8\1";"love"];
+            [%true;18446744069414584318u;200u;"\xC8\1";"love"];
+            [%true;18446744069414584319u;200u;"dd";"love"];
+            [%true;18446744069414584318u;200u;"\xC8\1";"rabbits"];
+            [%true;18446744069414584318u;200u;"\xC8\1";"wolves"]
         ])", idx);
     }
 }
@@ -1365,6 +1367,7 @@ Y_UNIT_TEST(WriteMaintenanceNoStreamWrite) {
     NKikimrConfig::TFeatureFlags featureFlags;
     featureFlags.SetEnableFulltextIndex(true);
     featureFlags.SetEnableCompactFulltextIndex(true);
+    featureFlags.SetEnableFulltextIdempotentCompaction(true);
     auto settings = TKikimrSettings().SetFeatureFlags(featureFlags);
     settings.AppConfig.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
     settings.AppConfig.MutableTableServiceConfig()->SetEnableIndexStreamWrite(false);
@@ -1443,6 +1446,7 @@ Y_UNIT_TEST(WriteMaintenanceNoStreamWriteRowidReturning) {
     NKikimrConfig::TFeatureFlags featureFlags;
     featureFlags.SetEnableFulltextIndex(true);
     featureFlags.SetEnableCompactFulltextIndex(true);
+    featureFlags.SetEnableFulltextIdempotentCompaction(true);
     featureFlags.SetEnableFulltextIndexRowId(true);
     auto settings = TKikimrSettings().SetFeatureFlags(featureFlags);
     settings.AppConfig.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);

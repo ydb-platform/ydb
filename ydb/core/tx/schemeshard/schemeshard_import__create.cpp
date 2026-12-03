@@ -736,19 +736,17 @@ private:
         Send(Self->SelfId(), std::move(propose));
     }
 
-    // An index of such a type built from the restored data may differ from the source one
-    // (clustering, fulltext segment compaction), so its impl table stays importing and the
-    // replication refuses to attach it.
+    // An index of such a type built from the restored data may differ from the source one,
+    // so its impl table stays importing and the replication refuses to attach it.
+    //
+    // Vector indexes differ physically and logically - clustering is only computed during initial build.
+    //
+    // Fulltext indexes differ physically but not logically - compaction may merge segments at different
+    // times, but each segment carries a generation number so it's easy to disambiguate duplicate segments.
     static bool IsBuiltIndexType(NKikimrSchemeOp::EIndexType type) {
         switch (type) {
         case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree:
         case NKikimrSchemeOp::EIndexTypeGlobalHnsw:
-        case NKikimrSchemeOp::EIndexTypeGlobalFulltextPlain:
-        case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact:
-        case NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance:
-        case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance:
-        case NKikimrSchemeOp::EIndexTypeGlobalJson:
-        case NKikimrSchemeOp::EIndexTypeGlobalJsonCompact:
             return true;
         default:
             return false;
@@ -785,6 +783,23 @@ private:
             if (IsBuiltIndexType(indexInfo->Type) && builtInImport) {
                 // Its impl tables stay importing, so the replication refuses to attach the index.
                 continue;
+            }
+            if (NTableIndex::UsesFulltextGenerations(indexInfo->Type)) {
+                // The index materialized before switching to the new compaction algorithm
+                // may lead to duplicated document frequencies in the index. Do not allow it.
+                const bool ftIdempotent = AppData()->FeatureFlags.GetEnableFulltextIdempotentCompaction();
+                if (!ftIdempotent) {
+                    continue;
+                }
+                const auto sequence = index.Child(TString(NTableIndex::ImplTable)).Child(TString(NTableIndex::NFulltext::GenSequence));
+                if (sequence.IsResolved() && Self->Sequences.contains(sequence.Base()->PathId)) {
+                    const auto& description = Self->Sequences.at(sequence.Base()->PathId)->Description;
+                    const bool legacy = !description.HasStartValue()
+                        || NTableIndex::NFulltext::IsLegacyGen(static_cast<ui64>(description.GetStartValue()));
+                    if (legacy) {
+                        continue;
+                    }
+                }
             }
             for (const auto& implTable : NTableIndex::GetImplTables(indexInfo->Type, indexInfo->IndexKeys)) {
                 const auto impl = index.Child(TString{implTable});

@@ -13,6 +13,7 @@
 #include <util/string/builder.h>
 
 #include <optional>
+#include <limits>
 #include <span>
 #include <string_view>
 
@@ -54,6 +55,9 @@ TString InvalidIndexType(NKikimrSchemeOp::EIndexType indexType);
 std::optional<NKikimrSchemeOp::EIndexType> TryConvertIndexType(NYdb::NTable::EIndexType type, bool enableCompactFulltext);
 std::optional<NKikimrSchemeOp::EIndexType> TryConvertIndexType(Ydb::Table::TableIndex::TypeCase type, bool enableFulltextCompact);
 NKikimrSchemeOp::EIndexType ConvertIndexType(Ydb::Table::TableIndex::TypeCase type, bool enableFulltextCompact);
+
+// Index types whose impl tables store __ydb_generation and therefore depend on the merge mode.
+bool UsesFulltextGenerations(NKikimrSchemeOp::EIndexType indexType);
 bool IsLocalTableIndex(Ydb::Table::TableIndex::TypeCase type);
 
 std::span<const std::string_view> GetImplTables(
@@ -187,6 +191,21 @@ namespace NFulltext {
     inline constexpr const char* SegmentColumn = "__ydb_segment";
 
     inline constexpr const char* GenSequence = "__ydb_gen_sequence";
+
+    // Generations are allocated from the sequence downwards, so a smaller gen means a newer version.
+    // Indexes created before the fixed erase/upsert order may contain "removed" segments newer than
+    // the paired "added" segment. Such indexes must be merged with the legacy sum semantics, while
+    // new indexes rely on gen priority (newer gen overrides older). The two modes are told apart by
+    // the gen range: legacy indexes allocate from Max downwards and are not expected to use more than
+    // 2^32 values, so everything at or above LegacyGenLimit is legacy.
+    inline constexpr TGen LegacyGenLimit = std::numeric_limits<TGen>::max() - (1ULL << 32) + 1; // 2^64 - 2^32
+    inline constexpr TGen LegacyGenStart = std::numeric_limits<TGen>::max() - 1;
+    inline constexpr TGen NewBuildGen = LegacyGenLimit - 1;
+    inline constexpr TGen NewGenStart = NewBuildGen - 1;
+
+    inline constexpr bool IsLegacyGen(TGen gen) {
+        return gen >= LegacyGenLimit;
+    }
 
     // Impl table positions in partitioning setting list
     inline constexpr const int DictTablePosition = 0;

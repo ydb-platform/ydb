@@ -138,7 +138,7 @@ struct TParticipantFixture {
         return event;
     }
 
-    void Connect(ui32 orderNumber) {
+    TEvBlobStorage::TEvVDiskLeaderElectionHello::TPtr PrepareConnection(ui32 orderNumber) {
         auto readiness = GrabReadiness(orderNumber);
         Runtime.Send(new IEventHandle(readiness->Sender, ServiceIds[orderNumber],
             new TEvBlobStorage::TEvVCheckReadinessResult(NKikimrProto::OK, false,
@@ -152,7 +152,10 @@ struct TParticipantFixture {
         ParticipantRunGuid = hello->Get()->Record.GetRunGuid();
         UNIT_ASSERT(ParticipantRunGuid);
         LastHello = hello->Get()->Record;
+        return hello;
+    }
 
+    void CompleteConnection(const TEvBlobStorage::TEvVDiskLeaderElectionHello::TPtr& hello, ui32 orderNumber) {
         auto result = std::make_unique<TEvBlobStorage::TEvVDiskLeaderElectionHelloResult>();
         auto& record = result->Record;
         record.SetProtocolVersion(VDiskLeaderElectionProtocolVersion);
@@ -168,6 +171,17 @@ struct TParticipantFixture {
         TDispatchOptions options;
         options.OnlyMailboxes.emplace_back(hello->Sender.NodeId(), hello->Sender.Hint());
         options.FinalEvents.emplace_back(TEvBlobStorage::EvVDiskLeaderElectionHelloResult);
+        UNIT_ASSERT(Runtime.DispatchEvents(options, WaitTimeout));
+    }
+
+    void Connect(ui32 orderNumber) {
+        CompleteConnection(PrepareConnection(orderNumber), orderNumber);
+    }
+
+    void DispatchConnected() {
+        TDispatchOptions options;
+        options.OnlyMailboxes.emplace_back(Participant.NodeId(), Participant.Hint());
+        options.FinalEvents.emplace_back(TEvBlobStorage::EvVDiskLeaderVDiskConnected);
         UNIT_ASSERT(Runtime.DispatchEvents(options, WaitTimeout));
     }
 
@@ -515,10 +529,7 @@ Y_UNIT_TEST(DirectHelloValidatesIdentityCookiesAndState) {
 Y_UNIT_TEST(ReplacementRunHelloResetsOutgoingSession) {
     TParticipantFixture fixture;
     fixture.Connect(1);
-    TDispatchOptions options;
-    options.OnlyMailboxes.emplace_back(fixture.Participant.NodeId(), fixture.Participant.Hint());
-    options.FinalEvents.emplace_back(TEvBlobStorage::EvVDiskLeaderVDiskConnected);
-    UNIT_ASSERT(fixture.Runtime.DispatchEvents(options, WaitTimeout));
+    fixture.DispatchConnected();
     const ui64 oldEpoch = fixture.PeerEpochs[1];
     const ui64 replacementRunGuid = TParticipantFixture::RemoteRunGuid(1) + 1000;
 
@@ -532,6 +543,25 @@ Y_UNIT_TEST(ReplacementRunHelloResetsOutgoingSession) {
         new TEvBlobStorage::TEvVReadyNotify()));
     fixture.GrabReadiness(1);
     UNIT_ASSERT(fixture.PeerEpochs[1] > oldEpoch);
+}
+
+Y_UNIT_TEST(ReverseHelloBeforeOldOutgoingCompletionResetsSession) {
+    TParticipantFixture fixture;
+    auto outgoing = fixture.PrepareConnection(1);
+    const ui64 replacementRunGuid = TParticipantFixture::RemoteRunGuid(1) + 1000;
+
+    fixture.SendHello(fixture.MakeHello(1, replacementRunGuid, 777), 1, 901);
+    auto result = fixture.Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVDiskLeaderElectionHelloResult>(
+        fixture.RemoteParticipants[1], WaitTimeout);
+    UNIT_ASSERT(result);
+    UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetPeerRunGuid(), replacementRunGuid);
+
+    fixture.CompleteConnection(outgoing, 1);
+    fixture.DispatchConnected();
+    fixture.Runtime.Send(new IEventHandle(fixture.PeerActors[1], fixture.ServiceIds[1],
+        new TEvBlobStorage::TEvVReadyNotify()));
+    fixture.GrabReadiness(1);
+    UNIT_ASSERT(fixture.PeerEpochs[1] > outgoing->Cookie);
 }
 
 Y_UNIT_TEST(UpdateStateIsForwardedAcrossReconnectAndRejectsStaleSequences) {
@@ -844,6 +874,57 @@ Y_UNIT_TEST(OneBroadcastBehindHeartbeatResultsRenewLeases) {
     fixture.AssertNoEvents(fixture.Skeleton);
 }
 
+Y_UNIT_TEST(MembershipBurstKeepsHeartbeatRepliesWithinLease) {
+    TParticipantFixture fixture;
+    fixture.ElectSelf();
+    fixture.Connect(4);
+    fixture.Connect(5);
+    fixture.AdvanceHeartbeat();
+
+    TVector<THeartbeat::TPtr> earliest(6);
+    for (ui32 orderNumber : {1, 2, 3, 4, 5}) {
+        earliest[orderNumber] = fixture.GrabHeartbeat(orderNumber);
+    }
+
+    fixture.SendHeartbeatResult(earliest[4], 4);
+    fixture.GrabConnected();
+    fixture.GrabQuorum();
+    for (ui32 orderNumber : {1, 2, 3, 4}) {
+        fixture.GrabHeartbeat(orderNumber);
+    }
+    auto latest = fixture.GrabHeartbeat(5);
+
+    fixture.SendHeartbeatResult(latest, 5);
+    fixture.GrabConnected();
+    fixture.GrabQuorum();
+    for (ui32 orderNumber : {1, 2, 3, 4, 5}) {
+        fixture.GrabHeartbeat(orderNumber);
+    }
+
+    fixture.Disconnect(4);
+    fixture.GrabDisconnected();
+    fixture.GrabQuorum();
+    for (ui32 orderNumber : {1, 2, 3, 5}) {
+        fixture.GrabHeartbeat(orderNumber);
+    }
+    fixture.Disconnect(5);
+    fixture.GrabDisconnected();
+    fixture.GrabQuorum();
+    for (ui32 orderNumber : {1, 2, 3}) {
+        fixture.GrabHeartbeat(orderNumber);
+    }
+
+    fixture.AdvanceHeartbeat();
+    for (ui32 orderNumber : {1, 2, 3}) {
+        fixture.GrabHeartbeat(orderNumber);
+    }
+    for (ui32 orderNumber : {1, 2, 3}) {
+        fixture.SendHeartbeatResult(earliest[orderNumber], orderNumber);
+        fixture.GrabStateChanged();
+    }
+    fixture.AssertNoEvents(fixture.Skeleton);
+}
+
 Y_UNIT_TEST(RequiredPeerLossEmitsFinalSnapshotAndImmediateRemoval) {
     TParticipantFixture fixture;
     fixture.ElectSelf();
@@ -1065,10 +1146,7 @@ Y_UNIT_TEST(StateReportsAreFencedAndDoNotCreateConnections) {
 Y_UNIT_TEST(FollowerReportsStateOnLeaderAcceptanceAndLocalChanges) {
     TParticipantFixture fixture;
     fixture.Connect(1);
-    TDispatchOptions options;
-    options.OnlyMailboxes.emplace_back(fixture.Participant.NodeId(), fixture.Participant.Hint());
-    options.FinalEvents.emplace_back(TEvBlobStorage::EvVDiskLeaderVDiskConnected);
-    UNIT_ASSERT(fixture.Runtime.DispatchEvents(options, WaitTimeout));
+    fixture.DispatchConnected();
     fixture.AcceptRemoteLeader(1, 0, 3, TParticipantFixture::RemoteRunGuid(1), 1);
     auto report = fixture.Runtime.GrabEdgeEventRethrow<TStateReport>(fixture.ServiceIds[1], WaitTimeout);
     UNIT_ASSERT(report);

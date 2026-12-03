@@ -30,7 +30,8 @@ class TMetadataActor : public TActor<TMetadataActor> {
         }
 
         if (!PendingCommits.empty()) {
-            InFlightCommit = PendingCommits.front();
+            InFlightCommit = std::move(PendingCommits.front());
+            PendingCommits.pop_front();
             if (InFlightCommit->ElectionState) {
                 MetadataEntryPoint.MutableElection()->CopyFrom(*InFlightCommit->ElectionState);
             }
@@ -80,12 +81,13 @@ class TMetadataActor : public TActor<TMetadataActor> {
             if (inFlightCommit) {
                 Send(inFlightCommit->Sender, new TEvCommitVDiskMetadataDone(NKikimrProto::OK), 0,
                     inFlightCommit->Cookie);
-                PendingCommits.pop_front();
             }
             Send(LogCtx->LogCutterId, new TEvVDiskCutLog(TEvVDiskCutLog::Metadata, CurEntryPointLsn));
             if (!PendingCommits.empty()) {
                 WriteEntryPoint();
             }
+        } else if (inFlightCommit) {
+            PendingCommits.push_front(std::move(*inFlightCommit));
         }
     }
 

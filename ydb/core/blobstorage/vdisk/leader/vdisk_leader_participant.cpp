@@ -53,6 +53,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
     struct THeartbeatCorrelation {
         ui64 Cookie;
         ui64 Seq;
+        TMonotonic Deadline;
     };
 
     struct TPeer {
@@ -404,23 +405,26 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
             LeaderQuorumEpoch, LeaderConnectedVDisks, LeaderHasQuorum));
     }
 
+    void DiscardExpiredHeartbeats(TPeer& peer, TMonotonic now) {
+        while (!peer.OutstandingHeartbeats.empty() && peer.OutstandingHeartbeats.front().Deadline <= now) {
+            peer.OutstandingHeartbeats.pop_front();
+        }
+    }
+
     void BroadcastHeartbeat(const TActorContext& ctx) {
         if (!Leader) {
             return;
         }
         ++HeartbeatSeq;
         const auto snapshot = MakeLeaderSnapshot();
-        const ui64 maxOutstandingHeartbeats =
-            Settings.PeerLeaseTimeout.GetValue() / Settings.HeartbeatInterval.GetValue() + 2;
+        const TMonotonic now = ctx.Monotonic();
         for (auto& peer : Peers) {
             if (!peer.Connected) {
                 continue;
             }
             const ui64 cookie = MakeCookie();
-            while (peer.OutstandingHeartbeats.size() >= maxOutstandingHeartbeats) {
-                peer.OutstandingHeartbeats.pop_front();
-            }
-            peer.OutstandingHeartbeats.push_back({cookie, HeartbeatSeq});
+            DiscardExpiredHeartbeats(peer, now);
+            peer.OutstandingHeartbeats.push_back({cookie, HeartbeatSeq, now + Settings.PeerLeaseTimeout});
             auto event = std::make_unique<THeartbeat>();
             auto& record = event->Record;
             record.SetProtocolVersion(VDiskLeaderElectionProtocolVersion);
@@ -870,6 +874,10 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
                 || !ev->Get()->ConnectionCookie) {
             return;
         }
+        if (peer->IncomingRunGuid && peer->IncomingRunGuid != ev->Get()->RunGuid) {
+            ctx.Send(peer->ActorId, new TEvVDiskLeaderPeerReset(ev->Get()->ConnectionEpoch));
+            return;
+        }
         peer->Connected = true;
         peer->RemoteRunGuid = ev->Get()->RunGuid;
         peer->ConnectionEpoch = ev->Get()->ConnectionEpoch;
@@ -952,6 +960,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
                 || record.GetStateSeq() < peer.StateSeq) {
             return;
         }
+        DiscardExpiredHeartbeats(peer, ctx.Monotonic());
         auto heartbeat = std::find_if(peer.OutstandingHeartbeats.begin(), peer.OutstandingHeartbeats.end(),
             [&](const THeartbeatCorrelation& item) {
                 return item.Cookie == record.GetCookie() && item.Seq == record.GetHeartbeatSeq();

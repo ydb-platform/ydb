@@ -165,7 +165,7 @@ class TestVDiskLeaderElectionRolling(RollingUpgradeAndDowngradeFixture):
                         return f"Group {group_id} VDisk {order_number} is not fully connected: {gauges}"
         return None
 
-    def _check_leader_gauges(self, require_current_leader):
+    def _check_leader_gauges(self, require_current_leader, required_node_id):
         timeout = self.CURRENT_LEADER_TIMEOUT if require_current_leader else self.MIXED_SETTLING_TIMEOUT
         deadline = time.monotonic() + timeout
         last_error = None
@@ -174,7 +174,9 @@ class TestVDiskLeaderElectionRolling(RollingUpgradeAndDowngradeFixture):
             try:
                 last_snapshot = self._read_leader_snapshot()
                 last_error = self._validate_snapshot(last_snapshot, require_current_leader)
-                if last_error is None and require_current_leader:
+                if last_error is None and not last_snapshot.get(required_node_id):
+                    last_error = f"Node {required_node_id} has no VDisk leader gauges"
+                if last_error is None:
                     return
             except Exception as error:
                 last_error = repr(error)
@@ -217,4 +219,7 @@ class TestVDiskLeaderElectionRolling(RollingUpgradeAndDowngradeFixture):
             logger.info("Activating election on node %s", node.node_id)
             self._change_node_version(node, CURRENT_BINARY_PATH, "logfile_activated_", enable_election=True)
             self._exercise_io()
-            self._check_leader_gauges(require_current_leader=index + 1 == len(nodes))
+            self._check_leader_gauges(
+                require_current_leader=index + 1 == len(nodes),
+                required_node_id=node.node_id,
+            )

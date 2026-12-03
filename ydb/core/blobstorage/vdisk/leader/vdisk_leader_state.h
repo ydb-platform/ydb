@@ -49,8 +49,7 @@ public:
     void Handle(const TEvVDiskLeaderElected& ev) {
         // Terms are generation-scoped; only a newer token from the current generation can replace the latest one.
         const auto token = GetToken(ev);
-        if (token.LeaderId.GroupID != SelfVDiskId.GroupID
-                || token.LeaderId.GroupGeneration != SelfVDiskId.GroupGeneration
+        if (!IsCurrentGeneration(token.LeaderId)
                 || (LastLeaderToken && !IsNewer(token, *LastLeaderToken))) {
             return;
         }

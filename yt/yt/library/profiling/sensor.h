@@ -112,6 +112,7 @@ class TSummary
 {
 public:
     void Record(double value) const;
+    void RecordBatch(i64 count, double sum, double min, double max, double last) const;
 
     explicit operator bool() const;
 

@@ -1563,16 +1563,20 @@ class GnuCompiler(Compiler):
         if not self.build.is_release and self.target.is_linux:
             # TAXICOMMON-8548: deal with runtime env issues and enable in release builds too
             self.debug_info_flags.append('-gz=zstd')
+
+        self.dwarf_version_flags = []
         if self.tc.is_clang and self.tc.version_at_least(14):
             # DTCC-1231: Clang 14 has switched to DWARFv5 by default
-            self.debug_info_flags.append('-fdebug-default-version=4')
+            self.dwarf_version_flags.append('-fdebug-default-version=4')
+        if self.target.is_arm_ats3089p:
+            self.dwarf_version_flags.append('-gdwarf-4')
+        self.debug_info_flags.extend(self.dwarf_version_flags)
+
         if self.tc.is_clang and self.target.is_linux:
             self.debug_info_flags.append('-ggnu-pubnames')
             if self.build.is_release:
                 # Clang's more accurate debug info for sampling-PGO purposes. PGO only makes sense in release builds
                 self.debug_info_flags.append('-fdebug-info-for-profiling')
-        if self.target.is_arm_ats3089p:
-            self.debug_info_flags.append('-gdwarf-4')
 
         self.c_foptions = [
             # Enable standard-conforming behavior and generate duplicate symbol error in case of duplicated global constants.
@@ -1798,6 +1802,7 @@ class GnuCompiler(Compiler):
         emit('C_COMPILER', '"{}"'.format(self.tc.c_compiler))
         emit('OPTIMIZE', self.optimize)
         emit('_DEBUG_INFO_FLAGS', self.debug_info_flags)
+        emit('_DWARF_VERSION_FLAGS', self.dwarf_version_flags)
         emit('_C_FLAGS', self.c_flags)
         emit('_C_FOPTIONS', self.c_foptions)
         emit('_CXX_FOPTIONS', self.cxx_foptions)

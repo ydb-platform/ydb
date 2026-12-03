@@ -43,6 +43,21 @@ arrow::MemoryPool* GetArrowAllocatorForAllocation() {
     return IsDefaultAllocatorUsed() ? arrow::default_memory_pool() : nullptr;
 }
 
+void ValidateAllocatorApi(const TAllocatorApiV1* allocatorApi) {
+#if MKQL_ALLOCATOR_MODE == MKQL_ALLOCATOR_MODE_NATIVE_ONLY
+    MKQL_ENSURE(!allocatorApi, "This MiniKQL build only supports native allocation");
+#elif MKQL_ALLOCATOR_MODE == MKQL_ALLOCATOR_MODE_API_ONLY
+    MKQL_ENSURE(allocatorApi, "This MiniKQL build requires an allocator API");
+#endif
+    if (!allocatorApi) {
+        return;
+    }
+    MKQL_ENSURE(allocatorApi->Version == 1, "Unsupported allocator API version: " << allocatorApi->Version);
+    MKQL_ENSURE(allocatorApi->Size >= sizeof(TAllocatorApiV1), "Incomplete allocator API table");
+    MKQL_ENSURE(allocatorApi->Allocate && allocatorApi->Free, "Allocator API requires allocation and free callbacks");
+    MKQL_ENSURE(allocatorApi->Acquire && allocatorApi->Release, "Allocator API requires scope callbacks");
+}
+
 // NOLINTNEXTLINE(modernize-avoid-c-arrays)
 ui8 ZeroSizeObject alignas(ArrowAlignment)[0];
 
@@ -66,10 +81,12 @@ void TAllocState::TListEntry::Unlink() noexcept {
     Clear();
 }
 
-TAllocState::TAllocState(const TSourceLocation& location, const NKikimr::TAlignedPagePoolCounters& counters)
+TAllocState::TAllocState(const TSourceLocation& location, const NKikimr::TAlignedPagePoolCounters& counters,
+                         const TAllocatorApiV1* allocatorApi)
     : TAlignedPagePool(location, counters)
+    , AllocatorApi((ValidateAllocatorApi(allocatorApi), allocatorApi ? *allocatorApi : TAllocatorApiV1{}))
 #ifndef NDEBUG
-    , DefaultMemInfo(MakeIntrusive<TMemoryUsageInfo>("default"))
+    , DefaultMemInfo(MakeIntrusive<TMemoryUsageHolder>("default"))
 #endif
     , CurrentPAllocList(&GlobalPAllocList)
 {
@@ -234,6 +251,14 @@ void TAllocState::UnlockObject(::NKikimr::NUdf::TUnboxedValuePod value) {
 }
 
 void TScopedAlloc::Acquire() {
+    if (MyState_.UsesAllocatorApi() && !AttachedCount_) {
+        const auto& allocatorApi = MyState_.AllocatorApi;
+        allocatorApi.Acquire(allocatorApi.Context);
+    }
+    if (UsesNativeParent_) {
+        ++AttachedCount_;
+        return;
+    }
     if (!AttachedCount_) {
         if (PrevState_) {
             PgReleaseThreadContext(PrevState_->MainContext);
@@ -253,6 +278,10 @@ void TScopedAlloc::Acquire() {
 
 void TScopedAlloc::Release() {
     if (AttachedCount_ && --AttachedCount_ == 0) {
+        if (UsesNativeParent_) {
+            MyState_.AllocatorApi.Release(MyState_.AllocatorApi.Context);
+            return;
+        }
         Y_ABORT_UNLESS(TlsAllocState == &MyState_, "Mismatch allocator in thread");
         PgReleaseThreadContext(MyState_.MainContext);
         TlsAllocState = PrevState_;
@@ -265,6 +294,9 @@ void TScopedAlloc::Release() {
         UdfSymbolsExchange_ = nullptr;
         PreviousUdfSymbols_ = nullptr;
 #endif
+        if (MyState_.UsesAllocatorApi()) {
+            MyState_.AllocatorApi.Release(MyState_.AllocatorApi.Context);
+        }
     }
 }
 

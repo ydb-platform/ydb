@@ -1,5 +1,11 @@
 YQL_LIBRARY()
 
+IF (MKQL_ALLOCATOR_MODE)
+    CFLAGS(
+        GLOBAL -DMKQL_ALLOCATOR_MODE=$MKQL_ALLOCATOR_MODE
+    )
+ENDIF()
+
 IF (MKQL_DISABLE_UDF_SERVICE_DISPATCH)
     CFLAGS(
         GLOBAL -DMKQL_DISABLE_UDF_SERVICE_DISPATCH
@@ -11,6 +17,7 @@ SRCS(
     compact_hash.h
     defs.h
     mkql_alloc.cpp
+    mkql_allocator_api.cpp
     mkql_block_map_join_utils.cpp
     mkql_block_map_join_utils.h
     mkql_bridge_mode.cpp
@@ -105,6 +112,7 @@ PEERDIR(
     yql/essentials/parser/pg_wrapper/interface
     yql/essentials/public/issue
     yql/essentials/public/langver
+    yql/essentials/public/mkql_alloc
     yql/essentials/public/udf
     yql/essentials/public/udf/service/dispatch
     yql/essentials/types/binary_json

@@ -142,7 +142,7 @@ public:
 
     explicit TPatternNodes(TAllocState& allocState)
         : AllocState_(allocState)
-        , MemInfo_(MakeIntrusive<TMemoryUsageInfo>("ComputationPatternNodes"))
+        , MemInfo_(MakeIntrusive<TMemoryUsageHolder>("ComputationPatternNodes"))
     {
 #ifndef NDEBUG
         AllocState_.ActiveMemInfo.emplace(MemInfo_.Get(), MemInfo_);
@@ -219,7 +219,7 @@ private:
     friend class TComputationGraph;
 
     TAllocState& AllocState_;
-    TIntrusivePtr<TMemoryUsageInfo> MemInfo_;
+    TIntrusivePtr<TMemoryUsageHolder> MemInfo_;
     THolder<THolderFactory> HolderFactory_;
     THolder<TDefaultValueBuilder> ValueBuilder_;
     TComputationMutables Mutables_;
@@ -573,7 +573,7 @@ private:
     const NYql::TLangVersion LangVer_;
     const TComputationNodeFactory Factory_;
     const IFunctionRegistry& FunctionRegistry_;
-    TIntrusivePtr<TMemoryUsageInfo> MemInfo_;
+    TIntrusivePtr<TMemoryUsageHolder> MemInfo_;
     THolder<TNodeFactory> NodeFactory_;
     NUdf::EValidateMode ValidateMode_;
     NUdf::EValidatePolicy ValidatePolicy_;
@@ -590,7 +590,7 @@ public:
     TComputationGraph(TPatternNodes::TPtr& patternNodes, const TComputationOptsFull& compOpts,
                       NYql::NCodegen::ICodegen::TSharedPtr codegen)
         : PatternNodes_(patternNodes)
-        , MemInfo_(MakeIntrusive<TMemoryUsageInfo>("ComputationGraph"))
+        , MemInfo_(MakeIntrusive<TMemoryUsageHolder>("ComputationGraph"))
         , CompOpts_(compOpts)
         , Codegen_(std::move(codegen))
     {
@@ -833,7 +833,7 @@ public:
 
 private:
     const TPatternNodes::TPtr PatternNodes_;
-    const TIntrusivePtr<TMemoryUsageInfo> MemInfo_;
+    const TIntrusivePtr<TMemoryUsageHolder> MemInfo_;
     THolder<THolderFactory> HolderFactory_;
     THolder<TDefaultValueBuilder> ValueBuilder_;
     THolder<TComputationContext> Ctx_;

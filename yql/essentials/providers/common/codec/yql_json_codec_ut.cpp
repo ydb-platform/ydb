@@ -18,7 +18,7 @@ namespace {
 struct TTestContext {
     TScopedAlloc Alloc;
     TTypeEnvironment TypeEnv;
-    TMemoryUsageInfo MemInfo;
+    TMemoryUsageHolder MemInfo;
     THolderFactory HolderFactory;
     TDefaultValueBuilder Vb;
 

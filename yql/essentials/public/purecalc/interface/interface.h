@@ -1,5 +1,7 @@
 #pragma once
 
+#include <yql/essentials/public/mkql_alloc/memory_usage_api.h>
+
 #include "fwd.h"
 #include "wrappers.h"
 
@@ -12,6 +14,7 @@
 #include <yql/essentials/public/udf/udf_value_builder.h>
 
 #include <yql/essentials/public/issue/yql_issue.h>
+#include <yql/essentials/public/mkql_alloc/allocator_api.h>
 #include <yql/essentials/public/langver/yql_langver.h>
 #include <yql/essentials/utils/yql_panic.h>
 #include <library/cpp/yson/node/node.h>
@@ -39,6 +42,9 @@ class TStructType;
 } // namespace NKikimr::NMiniKQL
 
 namespace NYql::NPureCalc {
+
+// Context-free callbacks for initializing an allocator service before worker creation.
+NKikimr::NMiniKQL::TAllocatorApiV1 GetAllocatorServiceApi();
 /**
  * SQL or s-expression translation error.
  */
@@ -626,6 +632,9 @@ public:
 
     // Allocations and unboxed-value destruction must run with this allocator attached.
     TWorkerAllocatorHandle GetAllocatorHandle();
+    NKikimr::NMiniKQL::TAllocatorApiV1 GetAllocatorApi();
+    // Borrowed accounting header; values using it must be released before the worker.
+    NKikimr::NMiniKQL::TMemoryUsageApiV1* GetMemoryUsageApi();
     void AcquireAllocator();
     void ReleaseAllocator();
     [[nodiscard]] TWorkerAllocatorGuard BindAllocator();

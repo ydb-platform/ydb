@@ -13,8 +13,20 @@
 using namespace NYql;
 using namespace NYql::NPureCalc;
 
+NKikimr::NMiniKQL::TAllocatorApiV1 NYql::NPureCalc::GetAllocatorServiceApi() {
+    return NKikimr::NMiniKQL::MakeAllocatorApi();
+}
+
 TWorkerAllocatorHandle IWorker::GetAllocatorHandle() {
     return TWorkerAllocatorHandle(&GetScopedAlloc());
+}
+
+NKikimr::NMiniKQL::TAllocatorApiV1 IWorker::GetAllocatorApi() {
+    return NKikimr::NMiniKQL::MakeAllocatorApi(GetScopedAlloc());
+}
+
+NKikimr::NMiniKQL::TMemoryUsageApiV1* IWorker::GetMemoryUsageApi() {
+    return &GetGraph().GetMemInfo();
 }
 
 TWorkerAllocatorHandle::TWorkerAllocatorHandle(NKikimr::NMiniKQL::TScopedAlloc* allocator)

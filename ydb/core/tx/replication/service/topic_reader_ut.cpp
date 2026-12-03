@@ -175,10 +175,11 @@ Y_UNIT_TEST_SUITE(RemoteTopicReader) {
     }
 
     Y_UNIT_TEST(PassAwayOnCreatingReadSession) {
-        TEnv env;
-        env.GetRuntime().SetLogPriority(NKikimrServices::REPLICATION_SERVICE, NLog::PRI_DEBUG);
-
-        auto ydbProxy = env.GetRuntime().AllocateEdgeActor();
+        TTestActorRuntime runtime;
+        runtime.Initialize(TAppPrepare().Unwrap());
+        const auto worker = runtime.AllocateEdgeActor();
+        const auto ydbProxy = runtime.AllocateEdgeActor();
+        const auto session = runtime.AllocateEdgeActor();
 
         auto settings = TEvYdbProxy::TTopicReaderSettings()
             .ConsumerName("consumer")
@@ -187,22 +188,18 @@ Y_UNIT_TEST_SUITE(RemoteTopicReader) {
                 .AppendPartitionIds(0)
             );
 
-        auto reader = env.GetRuntime().Register(CreateRemoteTopicReader(ydbProxy, settings));
-        env.SendAsync(reader, new TEvWorker::TEvHandshake());
+        const auto reader = runtime.Register(CreateRemoteTopicReader(ydbProxy, settings));
+        runtime.Send(reader, worker, new TEvWorker::TEvHandshake());
+        const auto request = runtime.GrabEdgeEvent<TEvYdbProxy::TEvCreateTopicReaderRequest>(ydbProxy, TDuration::Seconds(1));
+        UNIT_ASSERT(request);
+        UNIT_ASSERT_VALUES_EQUAL(request->Sender, reader);
 
-        TAutoPtr<IEventHandle> ev;
-        do {
-            env.GetRuntime().template GrabEdgeEvents<TEvYdbProxy::TEvCreateTopicReaderRequest>(ev);
-        } while (ev->Sender != reader);
+        runtime.Send(reader, worker, new TEvents::TEvPoison());
+        runtime.Send(reader, ydbProxy, new TEvYdbProxy::TEvCreateTopicReaderResponse(session));
 
-        env.SendAsync(reader, new TEvents::TEvPoison());
-
-        auto topicReader = env.GetRuntime().AllocateEdgeActor();
-        env.SendAsync(reader, new TEvYdbProxy::TEvCreateTopicReaderResponse(topicReader));
-
-        do {
-            env.GetRuntime().template GrabEdgeEvents<TEvents::TEvPoison>(ev);
-        } while (ev->Sender != reader && ev->Recipient != topicReader);
+        const auto poison = runtime.GrabEdgeEvent<TEvents::TEvPoison>(session, TDuration::Seconds(1));
+        UNIT_ASSERT_C(poison, "Read session did not receive shutdown");
+        UNIT_ASSERT_VALUES_EQUAL(poison->Sender, reader);
     }
 
     struct TMockReader {

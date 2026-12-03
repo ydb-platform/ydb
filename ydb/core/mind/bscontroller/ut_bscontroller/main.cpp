@@ -3835,6 +3835,25 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
         UNIT_ASSERT_VALUES_EQUAL(pdisk.GetEffectiveExpectedSlotCount(), 64);
     }
 
+    Y_UNIT_TEST(StorageStatsEmptyController) {
+        TEnvironmentSetup env(1, 1);
+        bool activeZone;
+        env.Prepare("", [](TTestActorRuntime&) {}, activeZone);
+        env.DisableLogging();
+        env.Runtime->SimulateSleep(TDuration::Seconds(10));
+
+        using TEvSysView = NSysView::TEvSysView;
+        const auto edge = env.Runtime->AllocateEdgeActor();
+        env.Runtime->SendToPipe(env.TabletId, edge, new TEvSysView::TEvGetStorageStatsRequest,
+            env.NodeId, GetPipeConfigWithRetries());
+        const auto response = env.Runtime->GrabEdgeEventRethrow<TEvSysView::TEvGetStorageStatsResponse>(edge);
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.EntriesSize(), 4);
+        for (const auto& entry : response->Get()->Record.GetEntries()) {
+            UNIT_ASSERT_VALUES_EQUAL(entry.GetCurrentGroupsCreated(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(entry.GetAvailableGroupsToCreate(), 0);
+        }
+    }
+
     Y_UNIT_TEST(StorageStatsReserveFixedQuotaCapacity) {
         TEnvironmentSetup env(1, 1);
         env.SetupRuntime(1, 1);

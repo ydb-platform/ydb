@@ -267,14 +267,18 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
     }
 
     Y_UNIT_TEST(OAuthToken) {
-        TEnv<true> env("user@builtin");
-        // make dir
-        {
-            auto ev = env.Send<TEvYdbProxy::TEvMakeDirectoryResponse>(
-                new TEvYdbProxy::TEvMakeDirectoryRequest("/Root/dir", {}));
-            UNIT_ASSERT(ev);
-            UNIT_ASSERT(ev->Get()->Result.IsSuccess());
-        }
+        const TString token = "user@builtin";
+        TEnv<true> env(token);
+        auto created = env.Send<TEvYdbProxy::TEvMakeDirectoryResponse>(
+            new TEvYdbProxy::TEvMakeDirectoryRequest("/Root/dir", {}));
+        UNIT_ASSERT(created);
+        UNIT_ASSERT_C(created->Get()->Result.IsSuccess(), created->Get()->Result.GetIssues().ToString());
+
+        auto described = env.Send<TEvYdbProxy::TEvDescribePathResponse>(
+            new TEvYdbProxy::TEvDescribePathRequest("/Root/dir", {}));
+        UNIT_ASSERT(described);
+        UNIT_ASSERT_C(described->Get()->Result.IsSuccess(), described->Get()->Result.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(described->Get()->Result.GetEntry().Owner, token);
     }
 
     Y_UNIT_TEST(CreateTable) {

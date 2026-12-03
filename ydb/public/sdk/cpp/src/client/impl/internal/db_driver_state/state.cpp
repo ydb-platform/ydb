@@ -39,11 +39,11 @@ TDbDriverState::TDbDriverState(
     , DiscoveryMode(discoveryMode)
     , SslCredentials(sslCredentials)
     , Client(client)
-    , EndpointPool([this, client]() mutable {
+    , EndpointPool([this, client](std::string hash) {
         // this callback will be called just after shared_ptr initialization
         // so this call is safe
         auto self = shared_from_this();
-        return client->GetEndpoints(self);
+        return client->GetEndpoints(std::move(self), std::move(hash));
     }, client)
     , StatCollector(
         database,
@@ -117,7 +117,7 @@ void TDbDriverState::SignalDiscoveryCompleted() {
     DiscoveryCompletedPromise.TrySetValue();
 }
 
-static void UpdateDiscovery(TDbDriverState& state, TEndpointPool::EUpdate reason) {
+static void UpdateDiscovery(TDbDriverState& state, TEndpointPool::EUpdate reason, std::uint64_t renewalId = 0) {
     state.EndpointPool.UpdateAsync(reason, [state = state.shared_from_this()](const TEndpointUpdateResult& result) {
         if (result.Unchanged) {
             return;
@@ -129,18 +129,22 @@ static void UpdateDiscovery(TDbDriverState& state, TEndpointPool::EUpdate reason
             std::unique_lock guard(state->LastDiscoveryStatusRWLock);
             state->LastDiscoveryStatus = result.DiscoveryStatus;
         }
-    });
+    }, renewalId);
+}
+
+void TDbDriverState::RefreshDiscovery() {
+    UpdateDiscovery(*this, TEndpointPool::EUpdate::FullRefresh);
 }
 
 static void SchedulePeriodicDiscovery(const TDbDriverState::TPtr& state, bool longPolling) {
     auto weak = std::weak_ptr(state);
     if (longPolling) {
-        state->EndpointPool.SetLongPollCallback([weak](TDeadline::TimePoint nextPollAt) {
+        state->EndpointPool.SetLongPollCallback([weak](TDeadline::TimePoint nextPollAt, std::uint64_t renewalId) {
             if (auto state = weak.lock()) {
                 const auto now = TDeadline::Clock::now();
-                state->Client->AddPeriodicTask([weak](NYdb::NIssue::TIssues&&, EStatus status) {
+                state->Client->AddPeriodicTask([weak, renewalId](NYdb::NIssue::TIssues&&, EStatus status) {
                     if (auto state = weak.lock(); state && status == EStatus::SUCCESS) {
-                        UpdateDiscovery(*state, TEndpointPool::EUpdate::RenewLongPoll);
+                        UpdateDiscovery(*state, TEndpointPool::EUpdate::RenewLongPoll, renewalId);
                     }
                     return false;
                 }, std::max(nextPollAt, now) - now);
@@ -153,19 +157,16 @@ static void SchedulePeriodicDiscovery(const TDbDriverState::TPtr& state, bool lo
         if (!state || status != EStatus::SUCCESS) {
             return false;
         }
-        if (state->EndpointPool.GetSnapshotHash().empty()) {
-            const bool pessimized = state->EndpointPool.GetPessimizationRatio() > PESSIMIZATION_DISCOVERY_THRESHOLD;
-            const bool expired = state->EndpointPool.TimeSinceLastUpdate() > ENDPOINT_UPDATE_PERIOD;
-            if (pessimized) {
-                state->StatCollector.IncDiscoveryDuePessimization();
-            }
-            if (expired) {
-                state->StatCollector.IncDiscoveryDueExpiration();
-            }
-            if (pessimized || expired) {
-                state->EndpointPool.CancelLongPoll();
-                UpdateDiscovery(*state, TEndpointPool::EUpdate::Ordinary);
-            }
+        const bool pessimized = state->EndpointPool.GetPessimizationRatio() > PESSIMIZATION_DISCOVERY_THRESHOLD;
+        const bool expired = state->EndpointPool.TimeSinceLastUpdate() > ENDPOINT_UPDATE_PERIOD;
+        if (pessimized) {
+            state->StatCollector.IncDiscoveryDuePessimization();
+        }
+        if (expired) {
+            state->StatCollector.IncDiscoveryDueExpiration();
+        }
+        if (pessimized || expired) {
+            state->RefreshDiscovery();
         }
         return true;
     }, DISCOVERY_RECHECK_PERIOD);

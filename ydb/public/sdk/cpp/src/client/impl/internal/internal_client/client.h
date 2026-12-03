@@ -27,7 +27,8 @@ struct TListEndpointsResult;
 
 class IInternalClient {
 public:
-    virtual NThreading::TFuture<TListEndpointsResult> GetEndpoints(std::shared_ptr<TDbDriverState> dbState) = 0;
+    virtual NThreading::TFuture<TListEndpointsResult> GetEndpoints(
+        std::shared_ptr<TDbDriverState> dbState, std::string snapshotHash) = 0;
     virtual void AddPeriodicTask(TPeriodicCb&& cb, TDeadline::Duration period) = 0;
     virtual void PostToResponseQueue(std::function<void()>&& f) = 0;
 #ifndef YDB_GRPC_BYPASS_CHANNEL_POOL

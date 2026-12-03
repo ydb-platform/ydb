@@ -5,6 +5,7 @@ namespace NYdb::inline Dev {
 
 namespace {
 constexpr auto LONG_POLL_MIN_INTERVAL = std::chrono::milliseconds(250);
+constexpr auto LONG_POLL_MAX_BACKOFF = std::chrono::minutes(8);
 }
 
 TEndpointPool::TEndpointPool(TListEndpointsResultProvider&& provider, const IInternalClient* client)
@@ -31,26 +32,52 @@ TEndpointPool::~TEndpointPool() {
 }
 
 std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::UpdateAsync(
-    EUpdate reason, std::function<void(const TEndpointUpdateResult&)> onUpdate) {
+    EUpdate reason, std::function<void(const TEndpointUpdateResult&)> onUpdate, std::uint64_t renewalId) {
     NThreading::TFuture<TEndpointUpdateResult> future;
+    std::string hash;
     {
-        std::lock_guard guard(Mutex_);
-        if (reason == EUpdate::UserRequest && !SnapshotHash_.empty()) {
-            return {}; // A user request must not wait for a topology change.
-        }
-        if (reason == EUpdate::RenewLongPoll && !RenewalPending_) {
-            return {};
-        }
+        std::unique_lock guard(Mutex_);
         if (DiscoveryPromise_.Initialized()) {
+            if (LongPollInFlight_) {
+                if (reason == EUpdate::FullRefresh) {
+                    FullRefreshRequested_ = true;
+                    auto context = LongPollContext_.lock();
+                    guard.unlock();
+                    if (context) {
+                        context->Cancel();
+                    }
+                }
+                return {}; // Requests only wait for a bounded, hashless refresh.
+            }
             return {DiscoveryPromise_.GetFuture(), false};
         }
-        RenewalPending_ = false;
+        const auto now = TDeadline::Clock::now();
+        if (reason == EUpdate::RenewLongPoll) {
+            if (!PendingRenewal_ || PendingRenewal_->Id != renewalId) {
+                return {};
+            }
+            if (now < PendingRenewal_->At) {
+                auto reschedule = PrepareRenewal(PendingRenewal_->At);
+                guard.unlock();
+                reschedule();
+                return {};
+            }
+            if (!FullRefreshRequested_ && !NeedsFullRefresh()) {
+                hash = SnapshotHash_;
+            }
+        } else if (reason == EUpdate::UserRequest && !SnapshotHash_.empty() && !FullRefreshRequested_ && !NeedsFullRefresh()) {
+            return {};
+        }
+        PendingRenewal_.reset();
+        FullRefreshRequested_ = false;
+        LongPollInFlight_ = !hash.empty();
+        if (LongPollInFlight_) {
+            NextPollAt_ = now + LONG_POLL_MIN_INTERVAL;
+        }
         DiscoveryPromise_ = NThreading::NewPromise<TEndpointUpdateResult>();
         future = DiscoveryPromise_.GetFuture();
     }
-    const auto nextPollAt = reason == EUpdate::RenewLongPoll
-        ? TDeadline::Clock::now() + LONG_POLL_MIN_INTERVAL : TDeadline::TimePoint::min();
-    auto handler = [this, nextPollAt, onUpdate = std::move(onUpdate)](const TAsyncListEndpointsResult& future) {
+    auto handler = [this, onUpdate = std::move(onUpdate)](const TAsyncListEndpointsResult& future) {
         TListEndpointsResult result = future.GetValue();
         std::vector<std::string> removed;
         if (result.DiscoveryStatus.Ok() && !result.Unchanged) {
@@ -133,58 +160,88 @@ std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::Updat
             onUpdate(update);
         }
         NThreading::TPromise<TEndpointUpdateResult> promise;
-        TLongPollCallback nextPoll;
+        std::function<void()> renew;
         {
             std::lock_guard guard(Mutex_);
             if (result.DiscoveryStatus.Ok()) {
                 SnapshotHash_ = result.Result.snapshot_hash();
-            } else if (!result.Unchanged && !SnapshotHash_.empty()) {
-                nextPoll = LongPollCallback_;
-                SnapshotHash_.clear();
-                LastUpdateTime_ = 0; // Retry a failed poll with ordinary discovery.
             }
-            if (!SnapshotHash_.empty()) {
-                nextPoll = LongPollCallback_;
+            const auto now = TDeadline::Clock::now();
+            const bool cancelled = result.Unchanged && result.DiscoveryStatus.Status == EStatus::CLIENT_CANCELLED;
+            if (LongPollInFlight_ && !cancelled) {
+                if (result.DiscoveryStatus.Ok() || result.Unchanged) {
+                    LongPollBackoff_ = TDeadline::Duration::zero();
+                    NextProbeAt_ = TDeadline::TimePoint::min();
+                } else if (LongPollBackoff_ == TDeadline::Duration::zero()) {
+                    // Recover promptly once. A successful full refresh does not reset poll backoff.
+                    LongPollBackoff_ = TDeadline::SafeDurationCast(ENDPOINT_UPDATE_PERIOD);
+                    FullRefreshRequested_ = true;
+                    LastUpdateTime_ = 0;
+                } else {
+                    NextProbeAt_ = now + LongPollBackoff_;
+                    LongPollBackoff_ = std::min(LongPollBackoff_ * 2,
+                        TDeadline::SafeDurationCast(LONG_POLL_MAX_BACKOFF));
+                }
             }
-            RenewalPending_ = static_cast<bool>(nextPoll);
+            LongPollInFlight_ = false;
+            LongPollContext_.reset();
+            if (FullRefreshRequested_) {
+                renew = PrepareRenewal(now);
+            } else if (!SnapshotHash_.empty() && now >= NextProbeAt_ &&
+                       (result.DiscoveryStatus.Ok() || result.Unchanged || !NeedsFullRefresh())) {
+                renew = PrepareRenewal(NextPollAt_);
+            }
             DiscoveryPromise_.Swap(promise);
         }
         promise.SetValue(std::move(update));
-        if (nextPoll) {
-            nextPoll(nextPollAt);
+        if (renew) {
+            renew();
         }
     };
 
-    Provider_().Subscribe(handler);
+    Provider_(std::move(hash)).Subscribe(handler);
     return {future, true};
 }
 
-std::string TEndpointPool::GetSnapshotHash() {
-    std::lock_guard guard(Mutex_);
+bool TEndpointPool::NeedsFullRefresh() {
     // Periodic full snapshots refresh self_location and rerun the discovery mutator
     // even when the server's snapshot hash has not changed.
-    if (!SnapshotHash_.empty() && (GetPessimizationRatio() > PESSIMIZATION_DISCOVERY_THRESHOLD ||
-        TimeSinceLastUpdate() > ENDPOINT_UPDATE_PERIOD)) {
+    return TimeSinceLastUpdate() > ENDPOINT_UPDATE_PERIOD || GetPessimizationRatio() > PESSIMIZATION_DISCOVERY_THRESHOLD;
+}
+
+std::function<void()> TEndpointPool::PrepareRenewal(TDeadline::TimePoint at) {
+    if (!LongPollCallback_) {
         return {};
     }
-    return SnapshotHash_;
+    const auto id = ++LastRenewalId_;
+    PendingRenewal_ = TRenewal{at, id};
+    return [callback = LongPollCallback_, at, id] { callback(at, id); };
 }
 
 void TEndpointPool::SetLongPollCallback(TLongPollCallback callback) {
+    std::function<void()> renew;
     {
         std::lock_guard guard(Mutex_);
-        LongPollCallback_ = callback;
-        if (SnapshotHash_.empty() || DiscoveryPromise_.Initialized()) {
-            return;
+        LongPollCallback_ = std::move(callback);
+        if (!SnapshotHash_.empty() && !DiscoveryPromise_.Initialized() && TDeadline::Clock::now() >= NextProbeAt_) {
+            renew = PrepareRenewal(NextPollAt_);
         }
-        RenewalPending_ = true;
     }
-    callback(TDeadline::TimePoint::min());
+    if (renew) {
+        renew();
+    }
 }
 
 void TEndpointPool::SetLongPollContext(const NYdbGrpc::IQueueClientContextPtr& context) {
-    std::lock_guard guard(Mutex_);
-    LongPollContext_ = context;
+    bool cancel;
+    {
+        std::lock_guard guard(Mutex_);
+        LongPollContext_ = context;
+        cancel = FullRefreshRequested_;
+    }
+    if (cancel && context) {
+        context->Cancel();
+    }
 }
 
 void TEndpointPool::CancelLongPoll() {

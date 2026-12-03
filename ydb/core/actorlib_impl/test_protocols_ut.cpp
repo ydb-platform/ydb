@@ -300,7 +300,7 @@ Y_UNIT_TEST_SUITE(TestProtocols) {
             const char* request =
                 "GET / HTTP/1.1\r\n"
                 "Host: yandex.ru\r\n"
-                "Connection: closer\r\n"
+                "Connection: close\r\n"
                 "\r\n";
 
             SendData(this, ctx, Socket.Get(), request, strlen(request));

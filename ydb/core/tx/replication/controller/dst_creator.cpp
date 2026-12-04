@@ -407,6 +407,14 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         }
 
         auto request = BuildTopicMirrorRequest(source, TopicMirror.Config->GetConsumer());
+        AfterReplicationMirrorFrom.reset();
+        auto* attributes = request.mutable_attributes();
+        if (const auto it = attributes->find("_mirror_from"); it != attributes->end()) {
+            if (!AfterReplicationMirrorFrom.emplace().ParseFromString(it->second)) {
+                return Error(NKikimrScheme::StatusInvalidParameter, "Invalid source topic _mirror_from attribute");
+            }
+            attributes->erase(it);
+        }
 
         request.set_path(CanonizePath(DstPath));
         TopicPreparer = Register(NPQ::NSchema::CreateCreateTopicActor(SelfId(), {
@@ -450,8 +458,11 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         TxBody.MutableCreatePersQueueGroup()->SetName(path.second);
 
         // Start mirroring only after the controller has persisted the destination id.
-        TxBody.MutableCreatePersQueueGroup()->MutablePQTabletConfig()
-            ->SetReplicationSourceConsumer(TopicMirror.Config->GetConsumer());
+        auto& config = *TxBody.MutableCreatePersQueueGroup()->MutablePQTabletConfig();
+        config.SetReplicationSourceConsumer(TopicMirror.Config->GetConsumer());
+        if (AfterReplicationMirrorFrom) {
+            config.MutablePartitionConfig()->MutableAfterReplicationMirrorFrom()->CopyFrom(*AfterReplicationMirrorFrom);
+        }
 
         AllocateTxId();
     }
@@ -1343,6 +1354,7 @@ private:
     const TReplication::EState DesiredState;
     const TTopicMirrorSettings TopicMirror;
     ui32 TopicPartitionCount = 0;
+    std::optional<NKikimrPQ::TMirrorPartitionConfig> AfterReplicationMirrorFrom;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
     TPathId DomainKey;

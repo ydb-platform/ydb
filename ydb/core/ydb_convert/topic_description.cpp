@@ -190,6 +190,10 @@ bool FillTopicDescription(Ydb::Topic::DescribeTopicResult& out, const NKikimrSch
         }
     }
 
+    if (config.HasPartitionConfig() && config.GetPartitionConfig().HasMirrorFrom()) {
+        (*out.mutable_attributes())["_mirror_from"] = config.GetPartitionConfig().GetMirrorFrom().SerializeAsString();
+    }
+
     if (!config.GetRequireAuthWrite()) {
         (*out.mutable_attributes())["_allow_unauthenticated_write"] = "true";
     }

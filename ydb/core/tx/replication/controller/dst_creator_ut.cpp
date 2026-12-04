@@ -1923,7 +1923,14 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         });
     }
 
-    void CheckTopicPreparation(bool federated, bool localClusterKnown = true, bool leadingSlash = true) {
+    enum class ESourceMirrorFrom {
+        None,
+        Valid,
+        Invalid,
+    };
+
+    void CheckTopicPreparation(bool federated, bool localClusterKnown = true, bool leadingSlash = true,
+            ESourceMirrorFrom sourceMirrorFrom = ESourceMirrorFrom::None) {
         using namespace NPQ::NClusterTracker;
 
         TTestActorRuntime runtime;
@@ -1959,6 +1966,20 @@ Y_UNIT_TEST_SUITE(DstCreator) {
 
         auto describe = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicRequest>(proxy);
         Ydb::Topic::DescribeTopicResult topic;
+        NKikimrPQ::TMirrorPartitionConfig originalMirrorFrom;
+        if (sourceMirrorFrom == ESourceMirrorFrom::Valid) {
+            originalMirrorFrom.SetEndpoint("original-source");
+            originalMirrorFrom.SetEndpointPort(2135);
+            originalMirrorFrom.SetDatabase("/Root/original");
+            originalMirrorFrom.SetTopic("/Root/original/topic");
+            originalMirrorFrom.SetConsumer("original-consumer");
+            originalMirrorFrom.SetUseSecureConnection(true);
+            originalMirrorFrom.SetMirrorConsumerOffsets(true);
+            originalMirrorFrom.MutableCredentials()->SetOauthTokenSecretName("original-token");
+            (*topic.mutable_attributes())["_mirror_from"] = originalMirrorFrom.SerializeAsString();
+        } else if (sourceMirrorFrom == ESourceMirrorFrom::Invalid) {
+            (*topic.mutable_attributes())["_mirror_from"] = "\x80"; // Truncated protobuf varint.
+        }
         (*topic.mutable_attributes())["_federation_account"] = "account";
         topic.mutable_partitioning_settings()->set_min_active_partitions(2);
         topic.mutable_retention_period()->set_seconds(3600);
@@ -1974,6 +1995,13 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             new TEvYdbProxy::TEvDescribeTopicResponse(NYdb::NTopic::TDescribeTopicResult(
                 NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(topic))),
             0, describe->Cookie));
+
+        if (sourceMirrorFrom == ESourceMirrorFrom::Invalid) {
+            auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(parent);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrScheme::StatusInvalidParameter);
+            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "Invalid source topic _mirror_from attribute");
+            return;
+        }
 
         if (federated) {
             auto getClusters = runtime.GrabEdgeEvent<TEvClusterTracker::TEvGetClustersList>(tracker);
@@ -2019,6 +2047,12 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         UNIT_ASSERT_VALUES_EQUAL(config.ConsumersSize(), 1);
         UNIT_ASSERT_VALUES_EQUAL(config.GetConsumers(0).GetName(), "application");
         UNIT_ASSERT(!config.GetPartitionConfig().HasMirrorFrom());
+        UNIT_ASSERT_VALUES_EQUAL(config.GetPartitionConfig().HasAfterReplicationMirrorFrom(),
+            sourceMirrorFrom == ESourceMirrorFrom::Valid);
+        if (sourceMirrorFrom == ESourceMirrorFrom::Valid) {
+            UNIT_ASSERT_VALUES_EQUAL(config.GetPartitionConfig().GetAfterReplicationMirrorFrom().SerializeAsString(),
+                originalMirrorFrom.SerializeAsString());
+        }
 
         runtime.Send(creator, parent, new TEvents::TEvPoison());
     }
@@ -2033,6 +2067,14 @@ Y_UNIT_TEST_SUITE(DstCreator) {
 
     Y_UNIT_TEST(MissingLocalCluster) {
         CheckTopicPreparation(true, false);
+    }
+
+    Y_UNIT_TEST_TWIN(PreservesAfterReplicationMirrorFrom, federated) {
+        CheckTopicPreparation(federated, true, true, ESourceMirrorFrom::Valid);
+    }
+
+    Y_UNIT_TEST_TWIN(RejectsInvalidSourceMirrorFrom, federated) {
+        CheckTopicPreparation(federated, true, true, ESourceMirrorFrom::Invalid);
     }
 
     Y_UNIT_TEST_TWIN(ExcludesReplicationConsumer, federated) {

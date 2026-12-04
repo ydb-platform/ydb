@@ -688,7 +688,104 @@ private:
     TActorId Remover;
 };
 
+class TAfterReplicationMirrorFixture {
+public:
+    explicit TAfterReplicationMirrorFixture(bool hasSavedMirror, const TString& owner = "replication-consumer") {
+        NKikimrReplication::TConnectionParams connection;
+        connection.SetEndpoint(Env.GetEndpoint());
+        connection.SetDatabase("/Root");
+        connection.MutableOAuthToken()->SetToken("root@builtin");
+        OriginalMirror = *TTopicMirrorSettings(connection, "/Root/original", "original-consumer").Config;
+        ReplicationMirror = *TTopicMirrorSettings(connection, "/Root/source", "replication-consumer").Config;
+        for (const auto* name : {"original", "source"}) {
+            UNIT_ASSERT_VALUES_EQUAL(Env.CreateTopic("/Root", *MakeTopicDescription({.Name = name})),
+                NMsgBusProxy::MSTATUS_OK);
+        }
+
+        auto topic = MakeTopicDescription({.Name = "destination"});
+        auto& config = *topic->MutablePQTabletConfig();
+        config.SetReplicationSourceConsumer(owner);
+        config.MutablePartitionConfig()->MutableMirrorFrom()->CopyFrom(ReplicationMirror);
+        if (hasSavedMirror) {
+            config.MutablePartitionConfig()->MutableAfterReplicationMirrorFrom()->CopyFrom(OriginalMirror);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(Env.CreateTopic("/Root", *topic), NMsgBusProxy::MSTATUS_OK);
+    }
+
+    void Alter(TReplication::EState state) {
+        TTopicMirrorSettings settings;
+        settings.Config->CopyFrom(ReplicationMirror);
+        Env.GetRuntime().Register(CreateDstTopicAlterer(Env.GetSender(), Env.GetSchemeshardId("/Root/destination"),
+            1, 1, Env.GetPathId("/Root/destination"), state, std::move(settings)));
+        const auto result = Env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvAlterDstResult>(Env.GetSender());
+        UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
+    }
+
+    void Check(const NKikimrPQ::TMirrorPartitionConfig* mirror, bool hasSavedMirror,
+            const TString& owner = "replication-consumer") {
+        const auto description = Env.GetDescription("/Root/destination");
+        const auto& config = description.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
+        const auto& partition = config.GetPartitionConfig();
+        UNIT_ASSERT_VALUES_EQUAL(config.GetReplicationSourceConsumer(), owner);
+        UNIT_ASSERT_VALUES_EQUAL(partition.HasMirrorFrom(), mirror != nullptr);
+        if (mirror) {
+            UNIT_ASSERT_VALUES_EQUAL(partition.GetMirrorFrom().SerializeAsString(), mirror->SerializeAsString());
+        }
+        UNIT_ASSERT_VALUES_EQUAL(partition.HasAfterReplicationMirrorFrom(), hasSavedMirror);
+        if (hasSavedMirror) {
+            UNIT_ASSERT_VALUES_EQUAL(partition.GetAfterReplicationMirrorFrom().SerializeAsString(), OriginalMirror.SerializeAsString());
+        }
+    }
+
+    NKikimrPQ::TMirrorPartitionConfig OriginalMirror;
+    NKikimrPQ::TMirrorPartitionConfig ReplicationMirror;
+
+private:
+    TEnv<> Env;
+};
+
 Y_UNIT_TEST_SUITE(TopicMirroring) {
+    Y_UNIT_TEST_TWIN(RestoresMirrorFromAfterDone, HasSavedMirror) {
+        TAfterReplicationMirrorFixture test(HasSavedMirror);
+        test.Alter(TReplication::EState::Ready);
+        test.Check(&test.ReplicationMirror, HasSavedMirror);
+
+        for (const auto state : {TReplication::EState::Paused, TReplication::EState::Error}) {
+            test.Alter(state);
+            test.Check(nullptr, HasSavedMirror);
+            test.Alter(TReplication::EState::Ready);
+            test.Check(&test.ReplicationMirror, HasSavedMirror);
+        }
+
+        const auto* restored = HasSavedMirror ? &test.OriginalMirror : nullptr;
+        // A restart after the schema transaction committed must not erase the restored mirror.
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            test.Alter(TReplication::EState::Done);
+            test.Check(restored, HasSavedMirror);
+        }
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            test.Alter(TReplication::EState::Removing);
+            test.Check(restored, false, "");
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(RestoresMirrorFromOnDrop, HasSavedMirror) {
+        TAfterReplicationMirrorFixture test(HasSavedMirror);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            test.Alter(TReplication::EState::Removing);
+            test.Check(HasSavedMirror ? &test.OriginalMirror : nullptr, false, "");
+        }
+    }
+
+    Y_UNIT_TEST(MirrorFromCleanupPreservesForeignOwner) {
+        TAfterReplicationMirrorFixture test(true, "other-owner");
+        for (const auto state : {TReplication::EState::Paused, TReplication::EState::Error,
+                TReplication::EState::Done, TReplication::EState::Removing}) {
+            test.Alter(state);
+            test.Check(&test.ReplicationMirror, true, "other-owner");
+        }
+    }
+
     Y_UNIT_TEST(CreatesMissingDestinationParent) {
         TTopicMirroringFixture test("localhost", false, nullptr, {}, TTopicMirroringFixture::EStart::Deferred);
         const auto parent = test.Destination.Send<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>(test.SchemeShard,

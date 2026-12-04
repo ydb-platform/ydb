@@ -326,6 +326,8 @@ message TPartitionConfig {
     optional uint64 ReadSpeedInMessagesPerSecond = 22;
     // Total burst size for read from a single partition (across all consumers), in messages.
     optional uint64 ReadBurstMessages = 23;
+
+    optional TMirrorPartitionConfig AfterReplicationMirrorFrom = 24;
 };
 
 message TPartitionKeyRange {

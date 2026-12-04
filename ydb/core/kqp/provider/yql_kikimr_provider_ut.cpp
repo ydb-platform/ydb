@@ -13,6 +13,7 @@
 #include <yql/essentials/ast/yql_expr.h>
 #include <yql/essentials/core/type_ann/type_ann_expr.h>
 #include <yql/essentials/core/yql_expr_type_annotation.h>
+#include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/core/yql_type_annotation.h>
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
 #include <yql/essentials/minikql/mkql_function_registry.h>
@@ -259,18 +260,39 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
 
         TExprContext ctx;
         NKikimr::NKqp::TKqpTranslationSettingsBuilder settings(
-            EKikimrQueryType::Query, "/Root", query, config->GetYqlBindingsMode(), nullptr);
+            EKikimrQueryType::Ddl, "/Root", query, config->GetYqlBindingsMode(), nullptr);
         settings.SetFromConfig(*config);
 
         auto lambdas = CompileDefaultExprs(query, columnNames, ctx, settings, modules);
         UNIT_ASSERT_C(lambdas, ctx.IssueManager.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(lambdas->size(), expressions.size());
 
+        const auto& in = lambdas->back()->Tail();
+        UNIT_ASSERT(in.IsCallable("SqlIn"));
+        UNIT_ASSERT(HasSetting(in.Tail(), "ansi"));
+
         for (const auto& lambda : *lambdas) {
             THashSet<TString> refs;
             CollectColumnRefs(lambda->Tail(), &lambda->Head().Head(), refs);
             UNIT_ASSERT(refs.empty());
         }
+    }
+
+    Y_UNIT_TEST(ScalarDefaultExpressionUsesAnsiIn) {
+        const auto config = MakeIntrusive<TKikimrConfiguration>();
+        const TString query = AssembleDefaultQuery(TString("2 NOT IN (1, NULL)"));
+        TExprContext ctx;
+        NKikimr::NKqp::TKqpTranslationSettingsBuilder settings(
+            EKikimrQueryType::Ddl, "/Root", query, config->GetYqlBindingsMode(), nullptr);
+        settings.SetFromConfig(*config);
+
+        const auto lambda = CompileDefaultExpr(query, "v", ctx, settings, {});
+        UNIT_ASSERT_C(lambda, ctx.IssueManager.GetIssues().ToString());
+        const auto& negate = lambda->Tail();
+        UNIT_ASSERT(negate.IsCallable("Not"));
+        const auto& in = negate.Head();
+        UNIT_ASSERT(in.IsCallable("SqlIn"));
+        UNIT_ASSERT(HasSetting(in.Tail(), "ansi"));
     }
 
     Y_UNIT_TEST(SingleDefaultExpressionUsesScalarCompilation) {

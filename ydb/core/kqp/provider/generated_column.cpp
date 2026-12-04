@@ -101,6 +101,11 @@ namespace {
 
 using namespace NNodes;
 
+enum class EColumnExpressionKind {
+    Default,
+    Generated,
+};
+
 TPosition RestoreGeneratedPosition(const TPosition& position, const TPosition& expressionPosition) {
     if (position.Row <= 1) {
         constexpr ui32 firstColumn = SelectPrefix.size() + 1;
@@ -131,11 +136,15 @@ void RestoreGeneratedPositions(TAstNode& root, const TPosition& expressionPositi
     }
 }
 
-TExprNode::TPtr CompileText(const TString& sqlText, TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder,
-    const IModuleResolver::TPtr& moduleResolver, const TPosition& expressionPosition)
+TExprNode::TPtr CompileText(const TString& sqlText, EColumnExpressionKind kind, TExprContext& ctx,
+    NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver,
+    const TPosition& expressionPosition)
 {
     auto translationSettings = settingsBuilder.Build(ctx);
     translationSettings.Mode = NSQLTranslation::ESqlMode::LIMITED_VIEW;
+    if (kind == EColumnExpressionKind::Default) {
+        translationSettings.Flags.insert("AnsiInForEmptyOrNullableItemsCollections");
+    }
 
     NSQLTranslation::TTranslators translators(nullptr,
         NKikimr::NKqp::MakeKqpSqlV1Translator(settingsBuilder.GetIsAmbiguityError(), /*enableRemoteEmbedderAlias=*/false),
@@ -348,11 +357,6 @@ struct TDiagnostics {
     TStringBuf Scope;
 };
 
-enum class EColumnExpressionKind {
-    Default,
-    Generated,
-};
-
 bool IsGenerated(EColumnExpressionKind kind) {
     return kind == EColumnExpressionKind::Generated;
 }
@@ -439,7 +443,7 @@ TExprNode::TPtr CompileScalarExpr(const TString& sqlText, const TDiagnostics& di
     TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder,
     const IModuleResolver::TPtr& moduleResolver, const TPosition& expressionPosition = {})
 {
-    auto queryGraph = CompileText(sqlText, ctx, settingsBuilder, moduleResolver, expressionPosition);
+    auto queryGraph = CompileText(sqlText, kind, ctx, settingsBuilder, moduleResolver, expressionPosition);
     if (!queryGraph) {
         ctx.AddError(TIssue(diagnostics.CompileFailure));
         return nullptr;

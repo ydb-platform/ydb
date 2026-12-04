@@ -7,7 +7,6 @@
 
 #include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/core/issue/yql_issue.h>
-#include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/providers/common/provider/yql_data_provider_impl.h>
 #include <yql/essentials/providers/common/provider/yql_provider.h>
 #include <yql/essentials/providers/common/proto/gateways_config.pb.h>
@@ -20,34 +19,6 @@ namespace {
 
 using namespace NKikimr;
 using namespace NNodes;
-
-void UseAnsiInForDefault(TExprNode::TPtr& expression, TExprContext& ctx) {
-    // Match the dialect used when KQP recompiles persisted DEFAULT expressions.
-    TExprNode::TPtr rewritten;
-    TOptimizeExprSettings settings(nullptr);
-    settings.VisitTuples = true;
-    auto status = OptimizeExpr(expression, rewritten, [](const TExprNode::TPtr& node, TExprContext& ctx) {
-        if (!node->IsCallable("SqlIn") || node->ChildrenSize() != 3 || !node->Tail().IsList()
-            || HasSetting(node->Tail(), "ansi"))
-        {
-            return node;
-        }
-
-        auto hints = RemoveSetting(node->Tail(), "warnNoAnsi", ctx);
-        return ctx.ChangeChild(*node, 2, AddSetting(*hints, hints->Pos(), "ansi", {}, ctx));
-    }, ctx, settings);
-    YQL_ENSURE(status != IGraphTransformer::TStatus::Error);
-    expression = std::move(rewritten);
-}
-
-void UseAnsiInForAlterDefaults(TExprList columns, TExprContext& ctx) {
-    for (const auto& entry : columns) {
-        const auto action = entry.Cast<TExprList>().Item(1).Cast<TExprList>();
-        if (action.Item(0).Cast<TCoAtom>().Value() == "setDefaultValue") {
-            UseAnsiInForDefault(action.Ptr()->ChildRef(TKiSetDefaultValue::idx_Expression), ctx);
-        }
-    }
-}
 
 bool HasUpdateIntersection(const NCommon::TWriteTableSettings& settings) {
     THashSet<TStringBuf> columnNames;
@@ -876,30 +847,26 @@ public:
 
     bool EvaluateDefaultValuesIfNeeded(TExprContext& ctx, TExprList columns) {
         bool exprEvalNeeded = false;
-        for (const auto& item : columns) {
-            const auto columnTuple = item.Cast<TExprList>();
-            if (columnTuple.Size() <= 2) {
-                continue;
-            }
-
-            const auto columnConstraints = columnTuple.Item(2).Cast<TCoNameValueTuple>();
-            for (const auto& constraint : columnConstraints.Value().Cast<TCoNameValueTupleList>()) {
-                if (constraint.Name().Value() != "default") {
+        for(auto item: columns) {
+            auto columnTuple = item.Cast<TExprList>();
+            if (columnTuple.Size() > 2) {
+                const auto& columnConstraints = columnTuple.Item(2).Cast<TCoNameValueTuple>();
+                for(const auto& constraint: columnConstraints.Value().Cast<TCoNameValueTupleList>()) {
+                if (constraint.Name().Value() != "default")
                     continue;
-                }
 
                 YQL_ENSURE(constraint.Value().IsValid());
 
-                auto& expression = constraint.Ptr()->ChildRef(TCoNameValueTuple::idx_Value);
-                UseAnsiInForDefault(expression, ctx);
-                if (ShouldEvaluateDefaultValue(expression)) {
-                    expression = ctx.Builder(expression->Pos())
+                if (ShouldEvaluateDefaultValue(constraint.Value().Cast().Ptr())) {
+                    auto evaluatedExpr = ctx.Builder(constraint.Value().Cast().Ptr()->Pos())
                         .Callable("EvaluateExpr")
-                        .Add(0, expression)
+                        .Add(0, constraint.Value().Cast().Ptr())
                         .Seal()
                         .Build();
 
-                    exprEvalNeeded = true;
+                        constraint.Ptr()->ChildRef(TCoNameValueTuple::idx_Value) = evaluatedExpr;
+                        exprEvalNeeded = true;
+                    }
                 }
             }
         }
@@ -1480,8 +1447,6 @@ public:
                         auto name = action.Name().Value();
                         if (name == "addColumns") {
                             exprEvalNeeded |= EvaluateDefaultValuesIfNeeded(ctx, action.Value().Cast<TExprList>());
-                        } else if (name == "alterColumns") {
-                            UseAnsiInForAlterDefaults(action.Value().Cast<TExprList>(), ctx);
                         }
                     }
 

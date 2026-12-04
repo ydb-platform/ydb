@@ -601,7 +601,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         const TString ddl = TStringBuilder() << R"(
             CREATE TABLE TestTable (
                 k Int32 NOT NULL,
-                nullable_in Bool DEFAULT EnsureType(2 IN (1, NULL), Bool?),
+                nullable_in Bool DEFAULT 2 IN (1, NULL),
                 nullable_not_in Bool DEFAULT 2 NOT IN (1, NULL),
                 v Bool DEFAULT )" << expression << R"(,
                 PRIMARY KEY (k)
@@ -615,9 +615,14 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         } else {
             fixture.Exec(ddl);
         }
+        AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "nullable_in"), "2 IN (1, NULL)");
+        AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "nullable_not_in"), "2 NOT IN (1, NULL)");
         AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "v"), expression);
 
-        fixture.Exec("INSERT INTO TestTable (k) VALUES (1);");
+        fixture.Exec(R"(
+            PRAGMA DisableAnsiInForEmptyOrNullableItemsCollections;
+            INSERT INTO TestTable (k) VALUES (1);
+        )");
         auto dataSession = tableClient.CreateSession().ExtractValueSync().GetSession();
         auto dataResult = dataSession.ExecuteDataQuery(
             "INSERT INTO `/Root/TestTable` (k) VALUES (2);",
@@ -663,7 +668,10 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         };
 
         alter("ALTER TABLE TestTable ALTER COLUMN v SET DEFAULT 2 IN (1, NULL);");
-        alter("ALTER TABLE TestTable ALTER COLUMN empty_in SET DEFAULT NULL IN ();");
+        const TString emptyIn = "IF(RandomNumber(1) * 0ul = 0ul, NULL, 2) IN ()";
+        alter(TStringBuilder() << "ALTER TABLE TestTable ALTER COLUMN empty_in SET DEFAULT " << emptyIn << ";");
+        AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "v"), "2 IN (1, NULL)");
+        AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "empty_in"), emptyIn);
         auto result = session.ExecuteDataQuery("INSERT INTO `/Root/TestTable` (k) VALUES (1);",
             NYdb::NTable::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
@@ -673,6 +681,25 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         alter(TStringBuilder() << "ALTER TABLE TestTable ALTER COLUMN v SET DEFAULT " << expression << ";");
         AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "v"), expression);
         fixture.Check("INSERT INTO TestTable (k) VALUES (2) RETURNING k, v, empty_in;", "[[2;#;[%false]]]");
+    }
+
+    Y_UNIT_TEST(FoldedDefaultInUsesDdlDialect) {
+        TTestFixture fixture;
+        const TString legacyIn = "PRAGMA DisableAnsiInForEmptyOrNullableItemsCollections;\n";
+
+        fixture.Exec(DefaultExprDDL("v Bool DEFAULT EvaluateExpr(2 IN (1, NULL))", legacyIn));
+        auto column = fixture.ColumnDesc("/Root/TestTable", "v");
+        UNIT_ASSERT_C(column.HasDefaultFromLiteral(), column.ShortDebugString());
+        UNIT_ASSERT(!column.GetDefaultFromLiteral().value().bool_value());
+        fixture.Exec("INSERT INTO TestTable (k) VALUES (1);");
+
+        fixture.Exec(legacyIn + "ALTER TABLE TestTable ALTER COLUMN v SET DEFAULT EvaluateExpr(2 NOT IN (1, NULL));");
+        column = fixture.ColumnDesc("/Root/TestTable", "v");
+        UNIT_ASSERT_C(column.HasDefaultFromLiteral(), column.ShortDebugString());
+        UNIT_ASSERT(column.GetDefaultFromLiteral().value().bool_value());
+        fixture.Exec("INSERT INTO TestTable (k) VALUES (2);");
+
+        fixture.Check("SELECT k, v FROM TestTable ORDER BY k;", "[[1;[%false]];[2;[%true]]]");
     }
 
     Y_UNIT_TEST(CreateCommitAndWriteNullableDefaultsInScript) {

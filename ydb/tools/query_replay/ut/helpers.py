@@ -138,12 +138,8 @@ def table_meta_encoded_proto(*tables):
     }
 
 
-def _qid(query):
-    return query.get('query_id', '<unknown>')
-
-
 def _msg(query, output):
-    return f'{_qid(query)}\n{output}'
+    return f'{query["query_id"]}\n{output}'
 
 
 # Keys used only by UT asserts; must not appear in the --query JSON payload.

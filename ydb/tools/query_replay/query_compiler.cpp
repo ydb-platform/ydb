@@ -36,7 +36,6 @@ static void MaybeDumpReplayGuc(const TGUCSettings& gucSettings, const NJson::TJs
     if (GetEnv("YDB_QUERY_REPLAY_DUMP_GUC") != "1") {
         return;
     }
-    // query_id is required for dump fixtures; read only after the env check.
     // One write so concurrent --query actors cannot interleave prefix/payload.
     const TString line = TStringBuilder()
         << "Replay GUC: query_id=" << replayDetails["query_id"].GetStringSafe() << ' '

@@ -44,7 +44,7 @@ NJson::TJsonValue MakeJson(IOperator* op, ui32 operatorId, ui32 explainFlags, co
         case EOperator::Join: {
             const auto& join = CastOperator<TOpJoin>(*op);
             // Scalar cross joins and MapJoin do not emit Join counters.
-            if (op->Props.UseBlockHashJoin.value_or(false) || op->Props.UseScalarHashJoinForMap ||
+            if (op->Props.UseBlockHashJoin.value_or(false) ||
                 (join.JoinKind != "Cross" && op->Props.JoinAlgo != EJoinAlgoType::MapJoin)) {
                 res["RuntimeStatsType"] = "Join";
             }

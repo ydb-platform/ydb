@@ -289,9 +289,6 @@ TString GetExplainJoinAlgoName(const TPhysicalOpProps& props) {
     if (*props.UseBlockHashJoin) {
         return "BlockHash";
     }
-    if (props.UseScalarHashJoinForMap) {
-        return "ScalarHash";
-    }
 
     const auto joinAlgo = *props.JoinAlgo;
     if (joinAlgo == NKqp::EJoinAlgoType::GraceJoin || joinAlgo == NKqp::EJoinAlgoType::ReverseBlockJoin) {

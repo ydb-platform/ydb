@@ -128,8 +128,6 @@ struct TPhysicalOpProps {
     // Resolved physical implementation for a join. std::nullopt means that
     // physical join selection has not run yet.
     std::optional<bool> UseBlockHashJoin;
-    // A map join runs on DqScalarHashJoin instead of MapJoinCore. Excludes UseBlockHashJoin.
-    bool UseScalarHashJoinForMap = false;
     std::optional<double> Cost;
 
     // CBO decision for this join's input edges.
@@ -154,7 +152,6 @@ private:
         Statistics = other.Statistics;
         JoinAlgo = other.JoinAlgo;
         UseBlockHashJoin = other.UseBlockHashJoin;
-        UseScalarHashJoinForMap = other.UseScalarHashJoinForMap;
         Cost = other.Cost;
         LeftShuffleBy = other.LeftShuffleBy;
         RightShuffleBy = other.RightShuffleBy;

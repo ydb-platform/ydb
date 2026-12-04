@@ -173,18 +173,8 @@ Y_UNIT_TEST_SUITE(KqpScalarHashJoin) {
         }
     }
 
-    Y_UNIT_TEST_TWIN(ReplaceMapJoin, NewRbo) {
-        TKikimrSettings settings = TKikimrSettings().SetWithSampleTables(false);
-        auto* tableService = settings.AppConfig.MutableTableServiceConfig();
-        tableService->SetEnableNewRBO(NewRbo);
-        if (NewRbo) {
-            tableService->SetEnableFallbackOnRowTables(false);
-            tableService->SetEnableFallbackOnDML(false);
-            tableService->SetEnableFallbackToYqlOptimizer(false);
-            // Lower levels skip CBO, and with it the Broadcast hint, for row tables
-            tableService->SetDefaultCostBasedOptimizationLevel(4);
-        }
-        TKikimrRunner kikimr(settings);
+    Y_UNIT_TEST(ReplaceMapJoin) {
+        TKikimrRunner kikimr(TKikimrSettings().SetWithSampleTables(false));
         auto client = kikimr.GetQueryClient();
         CreateSampleTables(client);
 
@@ -192,15 +182,12 @@ Y_UNIT_TEST_SUITE(KqpScalarHashJoin) {
             TStringBuf JoinKind;
             TStringBuf Columns;
         };
-        std::vector<TCase> cases = {
+        const std::vector<TCase> cases = {
             {"INNER", "L.id AS lid, R.id AS rid, L.v AS v, R.w AS w"},
             {"LEFT", "L.id AS lid, R.id AS rid, L.v AS v, R.w AS w"},
+            {"LEFT SEMI", "L.id AS lid, L.v AS v"},
+            {"LEFT ONLY", "L.id AS lid, L.v AS v"},
         };
-        // The new RBO SQL translation does not support LEFT SEMI and LEFT ONLY syntax
-        if (!NewRbo) {
-            cases.push_back({"LEFT SEMI", "L.id AS lid, L.v AS v"});
-            cases.push_back({"LEFT ONLY", "L.id AS lid, L.v AS v"});
-        }
 
         // Without LLVM NarrowMap passes null pointers for unused join outputs, e.g. converted keys
         for (const bool useLlvm : {true, false}) {
@@ -216,6 +203,32 @@ Y_UNIT_TEST_SUITE(KqpScalarHashJoin) {
                 const auto actual = RunQuerySortedRows(client, scalarQuery);
                 UNIT_ASSERT_VALUES_EQUAL_C(actual, expected, caseName);
             }
+        }
+    }
+
+    Y_UNIT_TEST(NewRboKeepsBlockHashJoin) {
+        TKikimrSettings settings = TKikimrSettings().SetWithSampleTables(false);
+        auto* tableService = settings.AppConfig.MutableTableServiceConfig();
+        tableService->SetEnableNewRBO(true);
+        tableService->SetEnableFallbackOnRowTables(false);
+        tableService->SetEnableFallbackOnDML(false);
+        tableService->SetEnableFallbackToYqlOptimizer(false);
+        // Lower levels skip CBO, and with it the Broadcast hint, for row tables
+        tableService->SetDefaultCostBasedOptimizationLevel(4);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetQueryClient();
+        CreateSampleTables(client);
+
+        for (const auto joinKind : {"INNER", "LEFT"}) {
+            const auto query = MakeQuery(joinKind, "L.id AS lid, R.id AS rid, L.v AS v, R.w AS w", true, true);
+            auto result = client.ExecuteQuery(query, TTxControl::NoTx(),
+                TExecuteQuerySettings().ExecMode(EExecMode::Explain)).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            const TString ast(*result.GetStats()->GetAst());
+            UNIT_ASSERT_C(ast.Contains("BlockHashJoin"), ast);
+            UNIT_ASSERT_C(ast.Contains("DqCnBroadcast"), ast);
+            UNIT_ASSERT_C(!ast.Contains("ScalarHashJoin"), ast);
+            UNIT_ASSERT_C(!ast.Contains("MapJoinCore"), ast);
         }
     }
 

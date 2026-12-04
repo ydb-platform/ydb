@@ -446,7 +446,7 @@ namespace NKikimr {
         }
 
         static inline std::unique_ptr<IEventBase>
-        ErroneousResult(const TVDiskContextPtr &vctx, const NKikimrProto::EReplyStatus status, const TString& /*errorReason*/,
+        ErroneousResult(const TVDiskContextPtr &vctx, const NKikimrProto::EReplyStatus status, const TString& errorReason,
                         TEvBlobStorage::TEvVSyncGuid::TPtr & ev, const TInstant &now,
                         const TActorIDPtr &/*skeletonFrontIDPtr*/, const TVDiskID &vdiskID, ui64 vdiskIncarnationGuid,
                         const TIntrusivePtr<TBlobStorageGroupInfo>& /*groupInfo*/)
@@ -454,7 +454,7 @@ namespace NKikimr {
             Y_UNUSED(vdiskIncarnationGuid);
             const ::NMonitoring::TDynamicCounters::TCounterPtr &counterPtr = ResultingCounterForEvent(vctx, ev);
             return std::make_unique<TEvBlobStorage::TEvVSyncGuidResult>(status, vdiskID, now, counterPtr, nullptr,
-                ev->GetChannel());
+                ev->GetChannel(), errorReason);
         }
 
         static inline std::unique_ptr<IEventBase>

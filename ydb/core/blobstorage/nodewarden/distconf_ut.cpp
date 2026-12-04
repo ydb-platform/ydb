@@ -5265,7 +5265,8 @@ selector_config: []
         InvokeKeeper(runtime, root, MakeThreeNodeStateStorageSelfHealRequest(true));
         UNIT_ASSERT(SimUntil(runtime, [&] {
             const auto& board = fixture.Metadata(root.NodeId()).GetCommittedStorageConfig().GetStateStorageBoardConfig();
-            return board.RingGroupsSize() == 1 && board.GetRingGroups(0).GetUseRingIndexForNodeSelection();
+            // A completed non-Bridge migration stores its single group in Ring.
+            return board.HasRing() && board.GetRing().GetUseRingIndexForNodeSelection();
         }));
         const auto after = QueryKeeper(runtime, root).GetQueryConfig().GetConfig();
         UNIT_ASSERT_VALUES_EQUAL(after.GetSchemeBoardConfig().SerializeAsString(), before.GetSchemeBoardConfig().SerializeAsString());

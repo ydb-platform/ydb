@@ -8,6 +8,7 @@ from helpers import (
     YT_BINARY,
     assert_legacy_retry,
     assert_local_compile_ok,
+    fail_msg,
     run_replay,
     table_meta,
 )
@@ -76,25 +77,75 @@ class TestQueryReplayFallback(unittest.TestCase):
         for expected_error, query in REPLAY_CASES:
             with self.subTest(query_id=query['query_id']):
                 result = run_replay(YT_BINARY, query, '--log-level', 'TRACE')
-                self.assertEqual(result.returncode, 0, result.stdout)
-                retry_output = assert_legacy_retry(self, result.stdout, expected_error)
-                self.assertIn('unspecified', retry_output.splitlines(), result.stdout)
+                self.assertEqual(
+                    result.returncode, 0,
+                    fail_msg(
+                        query['query_id'],
+                        f'yt replay exit code {result.returncode}, expected 0',
+                        result.stdout,
+                    ),
+                )
+                retry_output = assert_legacy_retry(
+                    self, result.stdout, expected_error, query=query
+                )
+                self.assertIn(
+                    'unspecified', retry_output.splitlines(),
+                    fail_msg(
+                        query['query_id'],
+                        'expected YT fail_reason "unspecified" after legacy retry',
+                        result.stdout,
+                    ),
+                )
 
     def test_yt_dml_legacy_fallback_retries(self):
         result = run_replay(YT_BINARY, DML_LEGACY_FALLBACK, '--log-level', 'TRACE')
-        self.assertEqual(result.returncode, 0, result.stdout)
-        retry_output = assert_legacy_retry(
-            self, result.stdout, 'Forced fallback to legacy optimizer'
+        self.assertEqual(
+            result.returncode, 0,
+            fail_msg(
+                DML_LEGACY_FALLBACK['query_id'],
+                f'yt replay exit code {result.returncode}, expected 0',
+                result.stdout,
+            ),
         )
-        self.assertIn('unspecified', retry_output.splitlines(), result.stdout)
+        retry_output = assert_legacy_retry(
+            self,
+            result.stdout,
+            'Forced fallback to legacy optimizer',
+            query=DML_LEGACY_FALLBACK,
+        )
+        self.assertIn(
+            'unspecified', retry_output.splitlines(),
+            fail_msg(
+                DML_LEGACY_FALLBACK['query_id'],
+                'expected YT fail_reason "unspecified" after legacy retry',
+                result.stdout,
+            ),
+        )
 
     def test_yt_select_legacy_fallback_retries(self):
         result = run_replay(YT_BINARY, SELECT_LEGACY_FALLBACK, '--log-level', 'TRACE')
-        self.assertEqual(result.returncode, 0, result.stdout)
-        retry_output = assert_legacy_retry(
-            self, result.stdout, 'Forced fallback to legacy optimizer'
+        self.assertEqual(
+            result.returncode, 0,
+            fail_msg(
+                SELECT_LEGACY_FALLBACK['query_id'],
+                f'yt replay exit code {result.returncode}, expected 0',
+                result.stdout,
+            ),
         )
-        self.assertIn('unspecified', retry_output.splitlines(), result.stdout)
+        retry_output = assert_legacy_retry(
+            self,
+            result.stdout,
+            'Forced fallback to legacy optimizer',
+            query=SELECT_LEGACY_FALLBACK,
+        )
+        self.assertIn(
+            'unspecified', retry_output.splitlines(),
+            fail_msg(
+                SELECT_LEGACY_FALLBACK['query_id'],
+                'expected YT fail_reason "unspecified" after legacy retry',
+                result.stdout,
+            ),
+        )
 
     def test_local_dml_legacy_fallback_compiles(self):
         assert_local_compile_ok(self, DML_LEGACY_FALLBACK)

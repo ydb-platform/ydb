@@ -14,6 +14,7 @@ from helpers import (
     assert_local_sql_compile_error,
     assert_yt_ok,
     assert_yt_sql_compile_error,
+    fail_msg,
     run_replay,
     table_meta,
 )
@@ -76,19 +77,39 @@ class TestQueryReplayBasic(unittest.TestCase):
         output = assert_local_compile_ok(self, GUC_FALLBACK_RETRY, env=DUMP_GUC_ENV)
         # OptFallback forces NewRBO→legacy retry → StartCompilation twice.
         # Assert the *retry* dump (last Replay GUC body) still has the marker.
-        assert_guc_imported_on_retry(self, output)
+        assert_guc_imported_on_retry(self, output, query=GUC_FALLBACK_RETRY)
 
     def test_yt_guc_survives_legacy_fallback_retry(self):
         result = run_replay(
             YT_BINARY, GUC_FALLBACK_RETRY, '--log-level', 'TRACE', env=DUMP_GUC_ENV
         )
-        self.assertEqual(result.returncode, 0, result.stdout)
-        retry_output = assert_legacy_retry(
-            self, result.stdout, 'Forced fallback to legacy optimizer'
+        self.assertEqual(
+            result.returncode, 0,
+            fail_msg(
+                GUC_FALLBACK_RETRY['query_id'],
+                f'yt replay exit code {result.returncode}, expected 0',
+                result.stdout,
+            ),
         )
-        self.assertIn('unspecified', retry_output.splitlines(), result.stdout)
+        retry_output = assert_legacy_retry(
+            self,
+            result.stdout,
+            'Forced fallback to legacy optimizer',
+            query=GUC_FALLBACK_RETRY,
+        )
+        self.assertIn(
+            'unspecified', retry_output.splitlines(),
+            fail_msg(
+                GUC_FALLBACK_RETRY['query_id'],
+                'expected YT fail_reason "unspecified" after legacy retry',
+                result.stdout,
+            ),
+        )
         assert_guc_imported_on_retry(
-            self, result.stdout, after='Forced fallback to legacy optimizer'
+            self,
+            result.stdout,
+            after='Forced fallback to legacy optimizer',
+            query=GUC_FALLBACK_RETRY,
         )
 
     def test_local_compile_error_is_reported(self):

@@ -19,8 +19,8 @@ namespace NKikimr {
             const ui64 tabletId = Ev->Get()->Record.GetTabletId();
             const bool prettyPrint = Ev->Get()->Record.GetPrettyPrint();
 
-            ProcessBarriers(str, tabletId, prettyPrint);
-            ProcessBlocks(str, tabletId, prettyPrint);
+            ProcessBarriers(str, tabletId, std::move(BarriersMemViewSnap));
+            ProcessBlocks(str, tabletId, std::move(BlocksSnap));
             ProcessLogoBlobs(str, tabletId, prettyPrint);
 
             Result->SetResult(str.Str());
@@ -29,8 +29,8 @@ namespace NKikimr {
             TThis::Die(ctx);
         }
 
-        void ProcessBarriers(IOutputStream &str, ui64 tabletId, bool pretty);
-        void ProcessBlocks(IOutputStream &str, ui64 tabletId, bool pretty);
+        void ProcessBarriers(IOutputStream &str, ui64 tabletId, NBarriers::TMemViewSnap barriers);
+        void ProcessBlocks(IOutputStream &str, ui64 tabletId, TBlocksSnapshot blocks);
         void ProcessLogoBlobs(IOutputStream &str, ui64 tabletId, bool pretty);
 
     public:
@@ -46,7 +46,9 @@ namespace NKikimr {
             : TActorBootstrapped<TTabletStatActor>()
             , HullCtx(std::move(hullCtx))
             , ParentId(parentId)
-            , FullSnap(std::move(fullSnap))
+            , BarriersMemViewSnap(fullSnap.BarriersSnap.GetMemViewSnap())
+            , BlocksSnap(std::move(fullSnap.BlocksSnap))
+            , LogoBlobsSnap(std::move(fullSnap.LogoBlobsSnap))
             , Ev(ev)
             , Result(std::move(result))
         {}
@@ -57,7 +59,9 @@ namespace NKikimr {
 
         TIntrusivePtr<THullCtx> HullCtx;
         const TActorId ParentId;
-        THullDsSnap FullSnap;
+        NBarriers::TMemViewSnap BarriersMemViewSnap;
+        TBlocksSnapshot BlocksSnap;
+        TLogoBlobsSnapshot LogoBlobsSnap;
         TEvBlobStorage::TEvVDbStat::TPtr Ev;
         std::unique_ptr<TEvBlobStorage::TEvVDbStatResult> Result;
     };
@@ -266,11 +270,7 @@ namespace NKikimr {
     ////////////////////////////////////////////////////////////////////////////
     // TTabletStatActor::ProcessBarriers
     ////////////////////////////////////////////////////////////////////////////
-    void TTabletStatActor::ProcessBarriers(IOutputStream &str, ui64 tabletId, bool pretty) {
-        Y_UNUSED(pretty);
-
-        // build barriers
-        auto brs = FullSnap.BarriersSnap.CreateEssence(HullCtx, tabletId, tabletId, 0);
+    void TTabletStatActor::ProcessBarriers(IOutputStream &str, ui64 tabletId, NBarriers::TMemViewSnap barriers) {
         // barrier printer
         auto outputBarrier = [&str] (const TMaybe<NBarriers::TCurrentBarrier> &b) {
             if (b)
@@ -299,7 +299,7 @@ namespace NKikimr {
                             TMaybe<NBarriers::TCurrentBarrier> soft;
                             TMaybe<NBarriers::TCurrentBarrier> hard;
                             for (ui32 channel = 0; channel < MaxChannel; ++channel) {
-                                brs->FindBarrier(tabletId, channel, soft, hard);
+                                barriers.GetBarrier(tabletId, channel, soft, hard);
                                 if (soft || hard) {
                                     TABLER() {
                                         TABLED() {str << channel;}
@@ -318,12 +318,11 @@ namespace NKikimr {
     ////////////////////////////////////////////////////////////////////////////
     // TTabletStatActor::ProcessBlocks
     ////////////////////////////////////////////////////////////////////////////
-    void TTabletStatActor::ProcessBlocks(IOutputStream &str, ui64 tabletId, bool pretty) {
-        Y_UNUSED(pretty);
+    void TTabletStatActor::ProcessBlocks(IOutputStream &str, ui64 tabletId, TBlocksSnapshot blocks) {
         using TIndexForwardIterator = TBlocksSnapshot::TIndexForwardIterator;
 
         // find out blocked generation for this tablet
-        TIndexForwardIterator it(HullCtx, &FullSnap.BlocksSnap);
+        TIndexForwardIterator it(HullCtx, &blocks);
         it.Seek(tabletId);
         TMaybe<ui32> blockedGen;
         if (it.Valid()) {
@@ -355,7 +354,7 @@ namespace NKikimr {
     ////////////////////////////////////////////////////////////////////////////
     void TTabletStatActor::ProcessLogoBlobs(IOutputStream &str, ui64 tabletId, bool pretty) {
         TAggr aggr(str, tabletId, pretty, TIngress::IngressMode(HullCtx->VCtx->Top->GType));
-        TraverseDbWithoutMerge(HullCtx, &aggr, std::move(FullSnap.LogoBlobsSnap));
+        TraverseDbWithoutMerge(HullCtx, &aggr, std::move(LogoBlobsSnap));
     }
 
     ////////////////////////////////////////////////////////////////////////////

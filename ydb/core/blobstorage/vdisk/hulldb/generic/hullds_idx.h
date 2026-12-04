@@ -207,8 +207,7 @@ namespace NKikimr {
                 std::optional<EFreshSnapshot> mode) {
             Y_DEBUG_ABORT_UNLESS(Loaded);
             return TLevelIndexSnapshot(CurSlice, mode ? Fresh.GetSnapshot(*mode) : TFreshDataSnapshot(),
-                    CurSlice->Level0CurSstsNum(),
-                    AllLevelsDataInplaced, actorSystemToNotifyLevelIndex, DelayedCompactionDeleterInfo);
+                    CurSlice->Level0CurSstsNum(), actorSystemToNotifyLevelIndex, DelayedCompactionDeleterInfo);
         }
 
     public:
@@ -264,6 +263,11 @@ namespace NKikimr {
 
         TLevelIndexSnapshot GetIndexSnapshot() {
             return PrivateGetSnapshot(nullptr, EFreshSnapshot::Index);
+        }
+
+        // A synchronous read on the writer mailbox can hold Fresh directly until it returns.
+        TLevelIndexSnapshot GetSnapshotForLocalRead() {
+            return PrivateGetSnapshot(nullptr, EFreshSnapshot::Data);
         }
 
         TLevelIndexSnapshot GetSliceSnapshot() {

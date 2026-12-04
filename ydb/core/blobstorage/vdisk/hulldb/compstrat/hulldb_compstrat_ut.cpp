@@ -253,10 +253,7 @@ namespace NKikimr {
                 std::unique_ptr<IActor> selector(NHullComp::CreateSelectorActor(false, *env.Ds, index, params,
                     recipient, std::make_unique<NHullComp::TTask<TKey, TMemRec>>(), false));
 
-                UNIT_ASSERT(index.NeedsFreshCompaction(0, true));
-                auto segment = index.FindFreshSegmentForCompaction();
-                index.FreshCompactionSstCreated(std::move(segment));
-                index.FreshCompactionFinished();
+                env.Contexts.RetireFresh(index);
 
                 UNIT_ASSERT_VALUES_EQUAL(indexBytes->Val(), beforeWrites);
                 runtime.Register(selector.release());
@@ -706,10 +703,7 @@ namespace NKikimr {
                 bool retired = false;
                 NHullComp::TCompactionYield yield(TDuration::Zero(), [&] {
                     if (!retired) {
-                        UNIT_ASSERT(index.NeedsFreshCompaction(0, true));
-                        auto segment = index.FindFreshSegmentForCompaction();
-                        index.FreshCompactionSstCreated(std::move(segment));
-                        index.FreshCompactionFinished();
+                        hull.Ctx.RetireFresh(index);
                         UNIT_ASSERT_VALUES_EQUAL(bytes->Val(), beforeWrites);
                         retired = true;
                     }

@@ -50,13 +50,7 @@ namespace {
         }
 
         i64 RetireFresh() {
-            UNIT_ASSERT(Index->NeedsFreshCompaction(0, true));
-            auto segment = Index->FindFreshSegmentForCompaction();
-            const auto bytes = Contexts.GetVCtx()->FreshIndex.GetCounter();
-            const i64 beforeRetirement = bytes->Val();
-            Index->FreshCompactionSstCreated(std::move(segment));
-            Index->FreshCompactionFinished();
-            return bytes->Val() - beforeRetirement;
+            return Contexts.RetireFresh(*Index);
         }
 
     private:

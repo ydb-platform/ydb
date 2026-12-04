@@ -226,7 +226,8 @@ namespace NKikimr {
                 return CreateTabletStatActor(hullCtx, parentId, std::move(fullSnap), ev, std::move(result));
 
             case NKikimrBlobStorage::StatHugeType:
-                return CreateHugeStatActor(hullCtx, hugeBlobCtx, parentId, std::move(fullSnap), ev, std::move(result));
+                return CreateHugeStatActor(hullCtx, hugeBlobCtx, parentId, std::move(fullSnap.LogoBlobsSnap),
+                    ev, std::move(result));
 
             default:
                 DbStatError(hullCtx->VCtx, ctx, ev, std::move(result));

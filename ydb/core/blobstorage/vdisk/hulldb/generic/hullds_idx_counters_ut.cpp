@@ -20,14 +20,6 @@ Y_UNIT_TEST_SUITE(TLevelIndexMonitoring) {
         hull.Barriers->LoadCompleted();
     }
 
-    template <class TIndex>
-    void RetireFresh(TIndex& index) {
-        UNIT_ASSERT(index.NeedsFreshCompaction(0, true));
-        auto segment = index.FindFreshSegmentForCompaction();
-        index.FreshCompactionSstCreated(std::move(segment));
-        index.FreshCompactionFinished();
-    }
-
     Y_UNIT_TEST(FullHullSnapshotReleasesRetiredMetadataSkipLists) {
         TTestContexts context;
         const auto hullCtx = context.GetHullCtx();
@@ -48,7 +40,7 @@ Y_UNIT_TEST_SUITE(TLevelIndexMonitoring) {
 
         auto checkRetirement = [&](auto& index) {
             const i64 beforeRetirement = indexBytes->Val();
-            RetireFresh(index);
+            context.RetireFresh(index);
             UNIT_ASSERT_LT(indexBytes->Val(), beforeRetirement);
         };
         checkRetirement(*hull.Blocks);
@@ -94,10 +86,10 @@ Y_UNIT_TEST_SUITE(TLevelIndexMonitoring) {
         auto snapshot = hull.GetQuerySnapshot(nullptr);
         hull.Barriers->PutToFresh(4, TKeyBarrier(1, 0, 1, 2, true), TMemRecBarrier(1, 2, TBarrierIngress()));
 
-        RetireFresh(*hull.Blocks);
-        RetireFresh(*hull.Barriers);
+        context.RetireFresh(*hull.Blocks);
+        context.RetireFresh(*hull.Barriers);
         UNIT_ASSERT_VALUES_EQUAL(indexBytes->Val(), beforeMetadata);
-        RetireFresh(*hull.LogoBlobs);
+        context.RetireFresh(*hull.LogoBlobs);
 
         TLogoBlobsSnapshot::TForwardIterator it(hullCtx, &snapshot.LogoBlobsSnap);
         it.Seek(key);
@@ -186,12 +178,12 @@ Y_UNIT_TEST_SUITE(TLevelIndexMonitoring) {
         index->UpdateLevelStat(stat);
         checkSorted({2, 50, 10, 15, 100, 150});
         UNIT_ASSERT_VALUES_EQUAL(stat.Levels[MaxCounterLevels - 1]->SstNum(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(index->GetIndexSnapshot().AllLevelsDataInplaced, 120);
+        UNIT_ASSERT_VALUES_EQUAL(index->GetAllLevelsDataInplaced(), 120);
 
         addSst(MaxCounterLevels + 1, 4);
         index->UpdateLevelStat(stat);
         checkSorted({3, 90, 18, 27, 180, 270});
-        UNIT_ASSERT_VALUES_EQUAL(index->GetIndexSnapshot().AllLevelsDataInplaced, 200);
+        UNIT_ASSERT_VALUES_EQUAL(index->GetAllLevelsDataInplaced(), 200);
         UNIT_ASSERT(!stat.Group->FindSubgroup("level", ToString(MaxCounterLevels)));
 
         sorted.clear();
@@ -200,7 +192,7 @@ Y_UNIT_TEST_SUITE(TLevelIndexMonitoring) {
         UNIT_ASSERT_VALUES_EQUAL(stat.Levels[1]->SstNum(), 0);
         UNIT_ASSERT_VALUES_EQUAL(stat.Levels[0]->SstNum(), 1);
         UNIT_ASSERT_VALUES_EQUAL(stat.Levels[0]->NumItems(), 10);
-        UNIT_ASSERT_VALUES_EQUAL(index->GetIndexSnapshot().AllLevelsDataInplaced, 20);
+        UNIT_ASSERT_VALUES_EQUAL(index->GetAllLevelsDataInplaced(), 20);
     }
 }
 

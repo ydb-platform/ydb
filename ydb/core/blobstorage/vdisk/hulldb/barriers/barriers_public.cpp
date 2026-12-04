@@ -15,15 +15,6 @@ namespace NKikimr {
             return TBarriersDsSnapshot::TBarriersEssence::Create(hullCtx, MemViewSnap);
         }
 
-        TIntrusivePtr<TBarriersDsSnapshot::TBarriersEssence> TBarriersDsSnapshot::CreateEssence(
-                const THullCtxPtr &hullCtx,
-                ui64 firstTabletId,
-                ui64 lastTabletId,
-                int debugLevel) const {
-            return TBarriersDsSnapshot::TBarriersEssence::Create(hullCtx, *this,
-                firstTabletId, lastTabletId, debugLevel);
-        }
-
         /////////////////////////////////////////////////////////////////////////////////////////////
         // TBarriersDs
         /////////////////////////////////////////////////////////////////////////////////////////////

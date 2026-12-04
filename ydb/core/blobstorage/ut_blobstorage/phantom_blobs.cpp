@@ -28,6 +28,18 @@ using namespace NKikimr;
 
 Y_UNIT_TEST_SUITE(PhantomBlobs) {
 
+    auto GetFullSyncVDiskCounters(TEnvironmentSetup& env, const TActorId& actor, const TString& subsystem) {
+        auto counters = GetServiceCounters(env.Runtime->GetNode(actor.NodeId())->AppData->Counters, "vdisks");
+        // These fixtures run one VDisk per node. FindSubgroup(label) requires a unique match.
+        for (const char* label : {"storagePool", "group", "orderNumber", "pdisk", "media"}) {
+            counters = counters->FindSubgroup(label);
+            UNIT_ASSERT_C(counters, "Expected one " << label << " on node " << actor.NodeId());
+        }
+        counters = counters->FindSubgroup("subsystem", subsystem);
+        UNIT_ASSERT_C(counters, subsystem);
+        return counters;
+    }
+
     enum class EFullSyncMode {
         Negotiated,
         ReadAfter,
@@ -246,11 +258,11 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
             UNIT_FAIL("Could not place a primary part on the provider VDisk");
             return TLogoBlobID{};
         };
-        auto memHullBytes = [&](const char* counter) {
-            return env.AggregateVDiskCounters(env.StoragePoolName, ctx.NodeCount, ctx.PDiskLayout.size(),
-                ctx.GroupId, ctx.PDiskLayout, "memhull", counter);
-        };
-        const auto emptyFreshBytes = memHullBytes("MemTotal:FreshData");
+        const auto counters = GetFullSyncVDiskCounters(env, targetActor, "memhull");
+        const auto freshData = counters->FindCounter("MemTotal:FreshData");
+        const auto freshIndex = counters->FindCounter("MemTotal:FreshIndex");
+        UNIT_ASSERT(freshData && freshIndex);
+        const auto emptyFreshBytes = freshData->Val();
 
         env.WithQueueId(target, NKikimrBlobStorage::PutTabletLog, [&](TActorId queue) {
             auto put = [&](const TLogoBlobID& id) {
@@ -271,7 +283,7 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
                 baseline.push_back(blobAt(step));
                 put(baseline.back());
             }
-            UNIT_ASSERT_VALUES_EQUAL(memHullBytes("MemTotal:FreshData"), emptyFreshBytes + initialBlobs * bytes.size());
+            UNIT_ASSERT_VALUES_EQUAL(freshData->Val(), emptyFreshBytes + initialBlobs * bytes.size());
 
             const TFullSyncRequests fullSync{env, edge, source, target};
             auto initial = fullSync.Request(targetActor, {}, 0, NKikimrBlobStorage::FullSyncOpen);
@@ -308,7 +320,7 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
                 queue, tablet, 1, 1, 0, false, 0, 0, false, &keep, nullptr, target, TInstant::Max());
             UNIT_ASSERT_VALUES_EQUAL(updated->Record.GetStatus(), NKikimrProto::OK);
             put(blobAt(initialBlobs + 1));
-            UNIT_ASSERT_VALUES_EQUAL(memHullBytes("MemTotal:FreshData"), emptyFreshBytes + (initialBlobs + 1) * bytes.size());
+            UNIT_ASSERT_VALUES_EQUAL(freshData->Val(), emptyFreshBytes + (initialBlobs + 1) * bytes.size());
 
             const TActorId compactor = env.Runtime->AllocateEdgeActor(targetActor.NodeId());
             env.Runtime->Send(new IEventHandle(targetActor, compactor,
@@ -316,8 +328,8 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
             UNIT_ASSERT_C(env.WaitForEdgeActorEvent<TEvCompactVDiskResult>(compactor, true,
                 env.Now() + TDuration::Minutes(1)), "Fresh compaction did not finish");
             env.Sim();
-            UNIT_ASSERT_VALUES_EQUAL(memHullBytes("MemTotal:FreshData"), emptyFreshBytes);
-            const auto indexBytesWithRetiredBlobs = memHullBytes("MemTotal:FreshIndex");
+            UNIT_ASSERT_VALUES_EQUAL(freshData->Val(), emptyFreshBytes);
+            const auto indexBytesWithRetiredBlobs = freshIndex->Val();
 
             bool sawBlocksPage = false;
             for (ui64 cookie = 1; !record.GetFinished() && cookie <= initialBlobs; ++cookie) {
@@ -325,7 +337,7 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
                 checkPage();
                 if (!sawBlocksPage && record.GetStage() == NKikimrBlobStorage::Blocks) {
                     UNIT_ASSERT(!record.GetFinished());
-                    UNIT_ASSERT_LT(memHullBytes("MemTotal:FreshIndex"), indexBytesWithRetiredBlobs);
+                    UNIT_ASSERT_LT(freshIndex->Val(), indexBytesWithRetiredBlobs);
                     sawBlocksPage = true;
                 }
             }
@@ -1578,14 +1590,7 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
 
     Y_UNIT_TEST(FullSyncAccountsForHandshakeTraffic) {
         TFullSyncSnapshotTest t;
-        auto counters = GetServiceCounters(t.Env.Runtime->GetNode(t.Job.NodeId())->AppData->Counters, "vdisks");
-        // The fixture runs one VDisk per node.
-        for (const char* label : {"storagePool", "group", "orderNumber", "pdisk", "media"}) {
-            counters = counters->FindSubgroup(label);
-            UNIT_ASSERT_C(counters, label);
-        }
-        counters = counters->FindSubgroup("subsystem", "syncer");
-        UNIT_ASSERT(counters);
+        const auto counters = GetFullSyncVDiskCounters(t.Env, t.Job, "syncer");
         const auto sentMessages = counters->FindCounter("SyncerVSyncFullMessagesSent");
         const auto sentBytes = counters->FindCounter("SyncerVSyncFullBytesSent");
         const auto receivedBytes = counters->FindCounter("SyncerVSyncFullBytesReceived");

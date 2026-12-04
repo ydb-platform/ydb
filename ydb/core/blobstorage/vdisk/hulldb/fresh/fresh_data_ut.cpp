@@ -894,10 +894,7 @@ namespace NKikimr {
             {
                 TFreshDataSnapshot<TKeyLogoBlob, TMemRecLogoBlob>::TForwardIterator pinned(hullCtx, &snap);
                 pinned.Seek(appendixKey);
-                UNIT_ASSERT(fresh.NeedsCompaction(0, true));
-                auto old = fresh.FindSegmentForCompaction();
-                fresh.CompactionSstCreated(std::move(old));
-                fresh.CompactionFinished();
+                RetireFresh(fresh, indexBytes);
 
                 UNIT_ASSERT_VALUES_EQUAL(indexBytes->Val(), indexWithAppendix);
                 UNIT_ASSERT(pinned.Valid());

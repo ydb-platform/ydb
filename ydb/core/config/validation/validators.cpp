@@ -454,88 +454,94 @@ EValidationResult ValidateConfig(const NKikimrConfig::TAppConfig& config, std::v
 }
 
 
-TString ValidateStateStorageConfig(
-        const char* name, const NKikimrConfig::TStateStorageConfig& oldSSConfig,
-        const NKikimrConfig::TStateStorageConfig& newSSConfig, bool allowRingGroupReassignment) {
+static TString ValidateStateStorageStructure(const char* name, const char* configName,
+        const NKikimrConfig::TStateStorageConfig& config, bool proposed) {
     constexpr size_t MaxRingCount = 1024;
     constexpr size_t MaxNodeCount = 1024;
+    if (config.GetSSId() != 1) {
+        return TStringBuilder() << configName << ' ' << name << " configuration has invalid SSId";
+    }
+    if (config.HasRing() == (config.RingGroupsSize() > 0)) {
+        return TStringBuilder() << configName << ' ' << name
+            << " configuration must contain either Ring or RingGroups";
+    }
 
-    const auto validateStructure = [name](const char* configName,
-            const NKikimrConfig::TStateStorageConfig& config, bool proposed) -> TString {
-        if (config.GetSSId() != 1) {
-            return TStringBuilder() << configName << ' ' << name << " configuration has invalid SSId";
-        }
-        if (config.HasRing() == (config.RingGroupsSize() > 0)) {
+    const auto validateRingGroup = [name, configName, proposed](
+            const NKikimrConfig::TStateStorageConfig::TRing& ringGroup) -> TString {
+        if (ringGroup.RingSize() && ringGroup.NodeSize()) {
             return TStringBuilder() << configName << ' ' << name
-                << " configuration must contain either Ring or RingGroups";
+                << " Ring and Node are defined, use one of them";
         }
-
-        const auto validateRingGroup = [name, configName, proposed](
-                const NKikimrConfig::TStateStorageConfig::TRing& ringGroup) -> TString {
-            if (ringGroup.RingSize() && ringGroup.NodeSize()) {
-                return TStringBuilder() << configName << ' ' << name
-                    << " Ring and Node are defined, use one of them";
-            }
-            if (ringGroup.RingSize() >= MaxRingCount) {
-                return TStringBuilder() << configName << ' ' << name << " has too many rings";
-            }
-            if (ringGroup.NodeSize() >= MaxNodeCount) {
-                return TStringBuilder() << configName << ' ' << name << " has too many nodes";
-            }
-            if (!ringGroup.RingSize() && !ringGroup.NodeSize()) {
-                return TStringBuilder() << configName << ' ' << name << " has empty ring group";
-            }
-            // Older configurations may carry this ignored field. Allow a proposal to remove it.
-            if (proposed && HasNestedRingIndexPolicy(ringGroup)) {
-                return TStringBuilder() << configName << ' ' << name
-                    << " UseRingIndexForNodeSelection must be set on the ring group";
-            }
-            for (const auto& ring : ringGroup.GetRing()) {
-                if (ring.RingSize()) {
-                    return TStringBuilder() << configName << ' ' << name << " has too deep nested ring declaration";
-                }
-                if (ring.HasRingGroupActorIdOffset()) {
-                    return TStringBuilder() << configName << ' ' << name
-                        << " RingGroupActorIdOffset should be used in ring group level, not ring";
-                }
-                if (!ring.NodeSize()) {
-                    return TStringBuilder() << configName << ' ' << name << " has empty ring";
-                }
-                if (ring.GetUseSingleNodeActorId() && ring.NodeSize() != 1) {
-                    return TStringBuilder() << configName << ' ' << name
-                        << " ring with UseSingleNodeActorId must contain exactly one node";
-                }
-            }
-            return {};
-        };
-
-        if (config.HasRing()) {
-            return validateRingGroup(config.GetRing());
+        if (ringGroup.RingSize() >= MaxRingCount) {
+            return TStringBuilder() << configName << ' ' << name << " has too many rings";
         }
-        for (const auto& ringGroup : config.GetRingGroups()) {
-            if (TString error = validateRingGroup(ringGroup)) {
-                return error;
+        if (ringGroup.NodeSize() >= MaxNodeCount) {
+            return TStringBuilder() << configName << ' ' << name << " has too many nodes";
+        }
+        if (!ringGroup.RingSize() && !ringGroup.NodeSize()) {
+            return TStringBuilder() << configName << ' ' << name << " has empty ring group";
+        }
+        // Older configurations may carry this ignored field. Allow a proposal to remove it.
+        if (proposed && HasNestedRingIndexPolicy(ringGroup)) {
+            return TStringBuilder() << configName << ' ' << name
+                << " UseRingIndexForNodeSelection must be set on the ring group";
+        }
+        for (const auto& ring : ringGroup.GetRing()) {
+            if (ring.RingSize()) {
+                return TStringBuilder() << configName << ' ' << name << " has too deep nested ring declaration";
+            }
+            if (ring.HasRingGroupActorIdOffset()) {
+                return TStringBuilder() << configName << ' ' << name
+                    << " RingGroupActorIdOffset should be used in ring group level, not ring";
+            }
+            if (!ring.NodeSize()) {
+                return TStringBuilder() << configName << ' ' << name << " has empty ring";
+            }
+            if (ring.GetUseSingleNodeActorId() && ring.NodeSize() != 1) {
+                return TStringBuilder() << configName << ' ' << name
+                    << " ring with UseSingleNodeActorId must contain exactly one node";
             }
         }
         return {};
     };
 
+    if (config.HasRing()) {
+        return validateRingGroup(config.GetRing());
+    }
+    if (proposed && config.GetRingGroups(0).GetWriteOnly()) {
+        return TStringBuilder() << configName << ' ' << name << " configuration first ring group is WriteOnly";
+    }
+    for (const auto& ringGroup : config.GetRingGroups()) {
+        if (TString error = validateRingGroup(ringGroup)) {
+            return error;
+        }
+    }
+    return {};
+}
+
+TString ValidateStateStorageConfigLayout(const char* name, const NKikimrConfig::TStateStorageConfig& config) {
+    if (TString error = ValidateStateStorageStructure(name, "New", config, true)) {
+        return error;
+    }
+    return ValidateStateStorageConfigSelection(config);
+}
+
+TString ValidateStateStorageConfig(
+        const char* name, const NKikimrConfig::TStateStorageConfig& oldSSConfig,
+        const NKikimrConfig::TStateStorageConfig& newSSConfig, bool allowRingGroupReassignment) {
     if (!newSSConfig.HasRing() && newSSConfig.RingGroupsSize() == 0) {
         return TStringBuilder() << "New " << name << " configuration is not filled in";
     }
-    if (TString error = validateStructure("New", newSSConfig, true)) {
+    if (TString error = ValidateStateStorageStructure(name, "New", newSSConfig, true)) {
         return error;
     }
     if (oldSSConfig.HasRing() || oldSSConfig.RingGroupsSize()) {
-        if (TString error = validateStructure("Old", oldSSConfig, false)) {
+        if (TString error = ValidateStateStorageStructure(name, "Old", oldSSConfig, false)) {
             return error;
         }
     }
     if (!oldSSConfig.HasRing() && oldSSConfig.RingGroupsSize() == 0) {
         auto info = BuildStateStorageInfo(newSSConfig);
-        if (info->RingGroups[0].WriteOnly) {
-            return TStringBuilder() << "New " << name << " configuration first ring group is WriteOnly";
-        }
         for (auto &rg : info->RingGroups) {
             if (rg.NToSelect < 1 || rg.NToSelect > rg.Rings.size()) {
                 return TStringBuilder() << "New " << name << " configuration NToSelect has invalid value";
@@ -560,8 +566,8 @@ TString ValidateStateStorageConfig(
         auto fromInfo = BuildStateStorageInfo(oldSSConfig);
         auto &fromInfoGroup = fromInfo->RingGroups[0];
         auto &toInfoGroup = toInfo->RingGroups[0];
-        if (!fromInfoGroup.SameSelectionParameters(toInfoGroup) || toInfoGroup.WriteOnly) {
-             return TStringBuilder() << name << " NToSelect/rings differs, node selection differs or writeOnly"
+        if (!fromInfoGroup.SameSelectionParameters(toInfoGroup)) {
+             return TStringBuilder() << name << " ring group selection parameters differ"
                 << " from# " << SingleLineProto(oldSSConfig)
                 << " to# " << SingleLineProto(newSSConfig);
         }
@@ -586,9 +592,6 @@ TString ValidateStateStorageConfig(
     }
     if (newSSConfig.RingGroupsSize() < 1) {
         return TStringBuilder() << "New " << name << " configuration RingGroups is not filled in";
-    }
-    if (newSSConfig.GetRingGroups(0).GetWriteOnly()) {
-        return TStringBuilder() << "New " << name << " configuration first RingGroup is writeOnly";
     }
     for (auto& rg : newSSConfig.GetRingGroups()) {
         if (rg.RingSize() && rg.NodeSize()) {

@@ -480,7 +480,15 @@ namespace NKikimr::NStorage {
                 }
             }
 
-            const bool compareDeclaredLayouts = effective && Self->SelfManagementEnabled;
+            NKikimrConfig::TAppConfig appConfig;
+            if (effective) {
+                state = "parsing final config";
+                NYaml::Parse(*effective, NYaml::GetJsonToProtoConfig(request.GetAllowUnknownFields()), appConfig, true);
+            }
+            const auto& domains = appConfig.GetDomainsConfig();
+            const bool compareDeclaredLayouts = Self->SelfManagementEnabled && (domains.StateStorageSize() ||
+                domains.HasExplicitStateStorageConfig() || domains.HasExplicitStateStorageBoardConfig() ||
+                domains.HasExplicitSchemeBoardConfig());
             const auto parse = [](const TString& yaml) { return NYaml::Yaml2Json(YAML::Load(yaml), true); };
             const auto currentMain = Self->MainConfigYaml && (config.HasClusterState() ||
                 (compareDeclaredLayouts && !Self->StorageConfigYaml)) ? parse(Self->MainConfigYaml) : NJson::TJsonValue();
@@ -488,14 +496,9 @@ namespace NKikimr::NStorage {
                 ? parse(*Self->StorageConfigYaml) : NJson::TJsonValue();
 
             if (effective) {
-                state = "parsing final config";
-
-                NKikimrConfig::TAppConfig appConfig;
-                NYaml::Parse(*effective, NYaml::GetJsonToProtoConfig(request.GetAllowUnknownFields()), appConfig, true);
-
                 NKikimrConfig::TAppConfig previous;
                 const auto& previousJson = Self->StorageConfigYaml ? currentStorage : currentMain;
-                if (compareDeclaredLayouts && previousJson.IsMap() && appConfig.HasDomainsConfig()) {
+                if (compareDeclaredLayouts && previousJson.IsMap()) {
                     NYaml::Parse(previousJson, NYaml::GetJsonToProtoConfig(true), previous, true);
                 }
                 if (TString errorReason; !DeriveStorageConfig(appConfig, &config, &errorReason,

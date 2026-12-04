@@ -2161,35 +2161,33 @@ bool NKikimr::NStorage::DeriveStorageConfig(const NKikimrConfig::TAppConfig& app
         const auto *previousShared = previousDomains ? findShared(*previousDomains) : nullptr;
         const auto update = [&](const char *name, bool hasCurrent, auto mutableConfig,
                 auto hasExplicit, auto getExplicit) {
-            const TConfig *explicitConfig = (domains.*hasExplicit)() ? &(domains.*getExplicit)() : nullptr;
-            const TConfig *declared = explicitConfig ? explicitConfig : shared;
+            const auto getDeclared = [&](const TDomains& source, const TConfig *fallback) {
+                return (source.*hasExplicit)() ? &(source.*getExplicit)() : fallback;
+            };
+            const TConfig *declared = getDeclared(domains, shared);
             if (!declared) {
                 return true;
             }
             if (previousDomains && hasCurrent) {
-                const TConfig *previous = ((*previousDomains).*hasExplicit)()
-                    ? &((*previousDomains).*getExplicit)() : previousShared;
-                if (previous && NProtoBuf::util::MessageDifferencer::Equals(*previous, *declared)) {
-                    // SelfHeal may have replaced this layout since the operator last edited it.
-                    return true;
+                const TConfig *previous = getDeclared(*previousDomains, previousShared);
+                if (previous && previous->GetSSId() == declared->GetSSId()) {
+                    // An omitted SSId has the same value as an explicit ssid: 1.
+                    NProtoBuf::util::MessageDifferencer diff;
+                    diff.IgnoreField(TConfig::descriptor()->FindFieldByNumber(TConfig::kSSIdFieldNumber));
+                    if (diff.Compare(*previous, *declared)) {
+                        // SelfHeal may have replaced this layout since the operator last edited it.
+                        return true;
+                    }
                 }
             }
 
             auto *current = (config->*mutableConfig)();
-            // On replacement the explicit section is the operator's complete target for this service.
-            // Bootstrap still validates a shared layout before applying an explicit override.
-            for (const TConfig *source : {previousDomains && explicitConfig ? nullptr : shared, explicitConfig}) {
-                if (source) {
-                    if (hasCurrent) {
-                        *errorReason = NKikimr::NConfig::ValidateStateStorageConfig(name, *current, *source);
-                        if (!errorReason->empty()) {
-                            return false;
-                        }
-                    }
-                    current->CopyFrom(*source);
-                    hasCurrent = true;
-                }
+            *errorReason = hasCurrent ? NConfig::ValidateStateStorageConfig(name, *current, *declared)
+                : NConfig::ValidateStateStorageConfigLayout(name, *declared);
+            if (!errorReason->empty()) {
+                return false;
             }
+            current->CopyFrom(*declared);
             return true;
         };
 

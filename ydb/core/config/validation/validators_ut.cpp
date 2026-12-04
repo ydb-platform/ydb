@@ -482,6 +482,17 @@ Y_UNIT_TEST_SUITE(StateStorageConfigValidation) {
         }
     }
 
+    Y_UNIT_TEST(BootstrapLayoutAcceptsPersistedRingIndexMigration) {
+        NKikimrConfig::TStateStorageConfig config;
+        auto* group = config.AddRingGroups();
+        FillRing(group, 3, 3);
+        group->SetUseRingIndexForNodeSelection(true);
+        group->MutableRing(0)->SetIsDisabled(true);
+        UNIT_ASSERT(ValidateStateStorageConfigLayout("SchemeBoard", config).empty());
+        group->SetWriteOnly(true);
+        UNIT_ASSERT_STRING_CONTAINS(ValidateStateStorageConfigLayout("SchemeBoard", config), "WriteOnly");
+    }
+
     Y_UNIT_TEST(RingIndexSelectionRequiresNewGroup) {
         NKikimrConfig::TStateStorageConfig current;
         FillRing(current.MutableRing());

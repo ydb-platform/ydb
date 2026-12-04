@@ -62,8 +62,6 @@ void TCleanupPortionsColumnEngineChanges::DoWriteIndexOnComplete(NColumnShard::T
             YDB_LOG_WARN("",
                 {"event", "Cannot erase portion"},
                 {"portion", portionInfo->DebugString()});
-        } else if (self) {
-            self->OnPortionCommitted(portionInfo->GetPortionId(), true);
         }
     }
     if (self) {

@@ -13,29 +13,32 @@ namespace NKikimr::NColumnShard {
 
 void TMoveDataCoordinator::AcceptRequest(const TActorId& sender, THashSet<ui32> requested, const TActorContext& ctx) {
     Requests.push_back({ sender, std::move(requested) });
-    if (Requests.size() == 1) {
-        StartRequest(ctx);
-    }
+    TryStartNextRequest(ctx);
 }
 
-void TMoveDataCoordinator::StartRequest(const TActorContext& ctx) {
-    ScanRequired = Self->HasIndex() && !Requests.front().Groups.empty();
+void TMoveDataCoordinator::TryStartNextRequest(const TActorContext& ctx) {
+    if (!AllPortionsLoaded || Requests.empty() || RequestRunning) {
+        return;
+    }
+    RequestRunning = true;
     VacuumCompleted = false;
     Self->Counters.GetCSCounters().OnMoveDataStarted();
     Self->Executor()->StartMoveDataVacuumFromOwner();
+    if (Self->HasIndex() && !Requests.front().Groups.empty()) {
+        StartScan(ctx);
+    }
     RequestStep(ctx);
 }
 
 void TMoveDataCoordinator::OnAllPortionsLoaded(const TActorContext& ctx) {
     AllPortionsLoaded = true;
-    RequestStep(ctx);
+    TryStartNextRequest(ctx);
 }
 
-void TMoveDataCoordinator::OnPortionCommitted(ui64 id, bool removed) {
-    Portions.OnPortionCommitted(id, removed);
-}
-
-void TMoveDataCoordinator::StopScan(const TActorContext& ctx) {
+void TMoveDataCoordinator::Stop(const TActorContext& ctx) {
+    if (IsActive() && Self->HasIndex() && !Requests.front().Groups.empty()) {
+        Self->MutableIndexAs<NOlap::TColumnEngineForLogs>().SetPortionErasedCallback({});
+    }
     if (ScanActor) {
         ctx.Send(ScanActor, new TEvents::TEvPoisonPill());
         ScanActor = {};
@@ -44,12 +47,14 @@ void TMoveDataCoordinator::StopScan(const TActorContext& ctx) {
 
 void TMoveDataCoordinator::StartScan(const TActorContext& ctx) {
     auto& index = Self->MutableIndexAs<NOlap::TColumnEngineForLogs>();
+    index.SetPortionErasedCallback([this](ui64 portionId) {
+        if (Portions.Remove(portionId)) {
+            RequestStep(Self->ActorContext());
+        }
+    });
     std::vector<TMoveDataScanPortion> portions;
-    const auto append = [&](const auto& source, bool committed) {
+    const auto append = [&](const auto& source) {
         for (const auto& [_, portion] : source) {
-            if (committed && portion->HasRemoveSnapshot()) {
-                continue;
-            }
             const auto schema = portion->GetSchema(index.GetVersionedIndex());
             if (portion->HasBlobsInBlobStorage(schema->GetIndexInfo())) {
                 portions.push_back({ portion->GetPathId(), portion->GetPortionId(), portion->PredictAccessorsMemory(schema), portion });
@@ -57,8 +62,8 @@ void TMoveDataCoordinator::StartScan(const TActorContext& ctx) {
         }
     };
     for (const auto& [_, granule] : index.GetTables()) {
-        append(granule->GetPortions(), true);
-        append(granule->GetInsertedPortions(), false);
+        append(granule->GetPortions());
+        append(granule->GetInsertedPortions());
     }
     Pending = portions.size();
     if (Pending) {
@@ -79,7 +84,7 @@ void TMoveDataCoordinator::OnBatch(TEvMoveData::TEvBatch::TPtr& ev, const TActor
         const auto granule = index.GetGranuleOptional(item.PathId);
         const auto portion = granule ? granule->GetPortionOptional(item.PortionId, false) : nullptr;
         const bool inserted = granule && granule->HasInsertedPortion(item.PortionId);
-        if (portion && (inserted || !portion->HasRemoveSnapshot())) {
+        if (portion) {
             if (missing) {
                 next->Retry.push_back(item);
             } else {
@@ -93,7 +98,8 @@ void TMoveDataCoordinator::OnBatch(TEvMoveData::TEvBatch::TPtr& ev, const TActor
     for (const auto& item : batch.Missing) {
         visit(item, true);
     }
-    const size_t classified = batch.Expired + batch.Matches.size() + batch.Rejected + batch.Missing.size() - next->Retry.size();
+    const size_t missingWithoutRetry = batch.Missing.size() - next->Retry.size();
+    const size_t classified = batch.Expired + batch.Matches.size() + batch.Rejected + missingWithoutRetry;
     AFL_VERIFY(Pending >= classified);
     Pending -= classified;
     Self->Counters.GetCSCounters().OnMoveDataPortionsRejected(batch.Rejected);
@@ -157,31 +163,29 @@ void TMoveDataCoordinator::ReportProgress(ECompletionBlocker blocker) {
 void TMoveDataCoordinator::FinishMigration(const TActorContext& ctx) {
     YDB_LOG_INFO("MoveData gate passed", {"tabletId", Self->TabletID()});
 
-    // Removal snapshots are durable. Cleanup can resume after Hive restarts the tablet.
     ctx.Send(Requests.front().Sender, new TEvTablet::TEvMoveDataResponse(Self->TabletID(), NKikimrTabletBase::TEvMoveDataResponse::Success));
     Self->Counters.GetCSCounters().OnMoveDataFinished();
+    Stop(ctx);
     Requests.pop_front();
-    if (IsActive()) {
-        StartRequest(ctx);
-    }
+    RequestRunning = false;
+    TryStartNextRequest(ctx);
 }
 
 void TMoveDataCoordinator::StartPortionRewrites() {
     auto& index = Self->MutableIndexAs<NOlap::TColumnEngineForLogs>();
-    if (!index.IsActualizationStarted() ||
+    auto batch = Portions.NextBatch(MaxMoveDataPortionsPerBatch, [&](const NOlap::TPortionInfo& portion) {
+        const auto granule = index.GetGranuleOptional(portion.GetPathId());
+        return granule && granule->HasInsertedPortion(portion.GetPortionId());
+    });
+    if (batch.empty() || !index.IsActualizationStarted() ||
         !NYDBTest::TControllers::GetColumnShardController()->IsBackgroundEnabled(NYDBTest::ICSController::EBackground::MoveData)) {
         return;
     }
     auto tasks = index.CreateActualizationContext(Self->DataLocksManager, AppDataVerified().ColumnShardConfig.GetTieringsMemoryLimit());
-    NOlap::NActualizer::TMoveDataActualizer::BuildTasks(tasks, Portions.NextBatch(1024), index.GetVersionedIndex());
-    std::vector<std::shared_ptr<NOlap::TTTLColumnEngineChanges>> changes;
-    for (const auto& [_, group] : tasks.GetTasks()) {
-        for (const auto& task : group) {
-            const auto& change = task.GetTask();
-            for (const auto& portion : change->GetPortionsToAccess()) {
-                Portions.MarkStarted(portion->GetPortionId());
-            }
-            changes.push_back(change);
+    auto changes = NOlap::NActualizer::TMoveDataActualizer::BuildTasks(tasks, batch, index.GetVersionedIndex());
+    for (const auto& change : changes) {
+        for (const auto& portion : change->GetPortionsToAccess()) {
+            Portions.MarkStarted(portion->GetPortionId());
         }
     }
     if (!changes.empty()) {
@@ -190,17 +194,7 @@ void TMoveDataCoordinator::StartPortionRewrites() {
 }
 
 void TMoveDataCoordinator::RunMigrationStep(const TActorContext& ctx) {
-    if (!IsActive()) {
-        return;
-    }
-    if (ScanRequired) {
-        if (!AllPortionsLoaded) {
-            return;
-        }
-        ScanRequired = false;
-        StartScan(ctx);
-    }
-    if (Portions.ReadyCount()) {
+    if (Portions.ReadyCount() || Portions.UncommittedCount()) {
         StartPortionRewrites();
     }
     const auto blocker = GetCompletionBlocker();

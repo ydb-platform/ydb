@@ -50,7 +50,7 @@ void TColumnShard::CleanupActors(const TActorContext& ctx) {
     for (auto&& i : ActorsToStop) {
         ctx.Send(i, new TEvents::TEvPoisonPill);
     }
-    MoveDataCoordinator->StopScan(ctx);
+    MoveDataCoordinator->Stop(ctx);
     StopLocalDbBackup(ctx);
 
     StoragesManager->Stop();
@@ -353,7 +353,7 @@ void TColumnShard::Handle(TEvPrivate::TEvPingSnapshotsUsage::TPtr& /*ev*/, const
 }
 
 void TColumnShard::Handle(TEvPrivate::TEvPeriodicWakeup::TPtr& ev, const TActorContext& ctx) {
-    RequestMoveDataStep();
+    MoveDataCoordinator->RequestStep(ctx);
     if (ev->Get()->Manual) {
         YDB_LOG_DEBUG("",
             {"event", "TEvPrivate::TEvPeriodicWakeup::MANUAL"},

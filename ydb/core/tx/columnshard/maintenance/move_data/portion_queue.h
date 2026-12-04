@@ -4,6 +4,7 @@
 
 #include <util/generic/hash.h>
 
+#include <functional>
 #include <list>
 
 namespace NKikimr::NColumnShard {
@@ -11,25 +12,24 @@ namespace NKikimr::NColumnShard {
 class TPortionQueue {
     struct TEntry {
         NOlap::TPortionInfo::TConstPtr Portion;
+        bool Committed;
         bool Started = false;
     };
 
-    using TReady = std::list<TEntry>;
-    TReady Ready;
-    THashMap<ui64, TReady::iterator> ReadyById;
-    THashMap<ui64, NOlap::TPortionInfo::TConstPtr> Uncommitted;
+    using TEntryList = std::list<TEntry>;
+    TEntryList Entries;
+    THashMap<ui64, TEntryList::iterator> IteratorByPortionId;
+    size_t Uncommitted = 0;
     size_t Started = 0;
-
-    void AddReady(ui64 id, const NOlap::TPortionInfo::TConstPtr& portion);
 
 public:
     void Add(const NOlap::TPortionInfo::TConstPtr& portion, bool committed);
-    void OnPortionCommitted(ui64 id, bool removed);
+    bool Remove(ui64 id);
     void MarkStarted(ui64 id);
-    std::vector<NOlap::TPortionInfo::TConstPtr> NextBatch(size_t limit);
+    std::vector<NOlap::TPortionInfo::TConstPtr> NextBatch(size_t limit, const std::function<bool(const NOlap::TPortionInfo&)>& isInserted);
 
     size_t ReadyCount() const {
-        return Ready.size();
+        return Entries.size() - Uncommitted;
     }
 
     size_t StartedCount() const {
@@ -37,7 +37,7 @@ public:
     }
 
     size_t UncommittedCount() const {
-        return Uncommitted.size();
+        return Uncommitted;
     }
 };
 

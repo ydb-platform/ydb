@@ -60,14 +60,6 @@ void TColumnShard::Handle(TEvMoveData::TEvBatch::TPtr& ev, const TActorContext& 
     MoveDataCoordinator->OnBatch(ev, ctx);
 }
 
-void TColumnShard::OnPortionCommitted(ui64 id, bool removed) {
-    MoveDataCoordinator->OnPortionCommitted(id, removed);
-}
-
-void TColumnShard::RequestMoveDataStep() {
-    MoveDataCoordinator->RequestStep(ActorContext());
-}
-
 void TColumnShard::Handle(TEvMoveData::TEvPoke::TPtr&, const TActorContext& ctx) {
     MoveDataCoordinator->OnPoke(ctx);
 }

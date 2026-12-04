@@ -822,6 +822,9 @@ bool TColumnEngineForLogs::ErasePortion(const TPortionInfo& portionInfo) {
         return false;
     } else {
         Y_ABORT_UNLESS(spg.ErasePortion(portion));
+        if (PortionErasedCallback) {
+            PortionErasedCallback(portion);
+        }
         return true;
     }
 }

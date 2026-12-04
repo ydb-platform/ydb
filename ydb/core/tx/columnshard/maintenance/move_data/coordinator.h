@@ -23,13 +23,13 @@ private:
     std::deque<TRequest> Requests;
     TPortionQueue Portions;
     bool AllPortionsLoaded = false;
-    bool ScanRequired = false;
+    bool RequestRunning = false;
     bool VacuumCompleted = false;
     TActorId ScanActor;
     size_t Pending = 0;
     bool PokeScheduled = false;
 
-    void StartRequest(const TActorContext& ctx);
+    void TryStartNextRequest(const TActorContext& ctx);
     void StartScan(const TActorContext& ctx);
     enum class ECompletionBlocker {
         None,
@@ -51,13 +51,12 @@ public:
     }
 
     bool IsActive() const {
-        return !Requests.empty();
+        return RequestRunning;
     }
 
     void AcceptRequest(const TActorId& sender, THashSet<ui32> requested, const TActorContext& ctx);
     void OnAllPortionsLoaded(const TActorContext& ctx);
-    void OnPortionCommitted(ui64 id, bool removed);
-    void StopScan(const TActorContext& ctx);
+    void Stop(const TActorContext& ctx);
     void OnVacuumCompleted(const TActorContext& ctx);
     void RequestStep(const TActorContext& ctx);
     void OnPoke(const TActorContext& ctx);

@@ -69,14 +69,14 @@ struct TRewriteFixture {
     std::vector<ui64> ExtractPortionIds() {
         NOlap::NActualizer::TTieringProcessContext tasks(
             512_MB, NOlap::TSaverContext(NOlap::TTestStoragesManager::GetInstance()), Locks, Schema.Index, Counters, Controller);
-        NOlap::NActualizer::TMoveDataActualizer::BuildTasks(tasks, Queue.NextBatch(1024), Schema.Index);
+        const auto changes = NOlap::NActualizer::TMoveDataActualizer::BuildTasks(tasks, Queue.NextBatch(Portions.size(), [](const auto&) {
+            return false;
+        }), Schema.Index);
         std::vector<ui64> ids;
-        for (const auto& [_, addressTasks] : tasks.GetTasks()) {
-            for (const auto& task : addressTasks) {
-                for (const auto& portion : task.GetTask()->GetPortionsToAccess()) {
-                    Queue.MarkStarted(portion->GetPortionId());
-                    ids.push_back(portion->GetPortionId());
-                }
+        for (const auto& change : changes) {
+            for (const auto& portion : change->GetPortionsToAccess()) {
+                Queue.MarkStarted(portion->GetPortionId());
+                ids.push_back(portion->GetPortionId());
             }
         }
         return ids;
@@ -131,7 +131,7 @@ Y_UNIT_TEST_SUITE(TMoveDataTest) {
             "move", std::vector<NOlap::TPortionInfo::TConstPtr>{ blocked }, NOlap::NDataLocks::ELockCategory::Actualization);
         const std::vector<ui64> first{ 1 };
         UNIT_ASSERT_VALUES_EQUAL(f.ExtractPortionIds(), first);
-        f.Queue.OnPortionCommitted(1, true);
+        f.Queue.Remove(1);
         UNIT_ASSERT_VALUES_EQUAL(f.Queue.ReadyCount(), 1);
         UNIT_ASSERT(f.ExtractPortionIds().empty());
 
@@ -140,7 +140,7 @@ Y_UNIT_TEST_SUITE(TMoveDataTest) {
         UNIT_ASSERT_VALUES_EQUAL(f.ExtractPortionIds(), second);
         // An aborted attempt reports no retirement.
         UNIT_ASSERT_VALUES_EQUAL(f.ExtractPortionIds(), second);
-        f.Queue.OnPortionCommitted(2, true);
+        f.Queue.Remove(2);
         UNIT_ASSERT_VALUES_EQUAL(f.Queue.ReadyCount(), 0);
     }
 

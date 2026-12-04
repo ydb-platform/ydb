@@ -16,6 +16,8 @@
 #include <ydb/core/tx/columnshard/counters/engine_logs.h>
 #include <ydb/core/tx/columnshard/data_accessor/manager.h>
 
+#include <functional>
+
 namespace NKikimr::NArrow {
 struct TSortDescription;
 }
@@ -279,10 +281,15 @@ public:
         GetGranulePtrVerified(portion->GetPathId())->ModifyPortionOnComplete(portion, modifier);
     }
 
+    void SetPortionErasedCallback(std::function<void(ui64)> callback) {
+        PortionErasedCallback = std::move(callback);
+    }
+
     void AppendPortion(const std::shared_ptr<TPortionDataAccessor>& portionInfo);
     void AppendPortion(const std::shared_ptr<TPortionInfo>& portionInfo);
 
 private:
+    std::function<void(ui64)> PortionErasedCallback;
     ui64 TabletId;
     std::map<TInstant, std::vector<TPortionInfo::TConstPtr>> CleanupPortions;
     std::shared_ptr<NColumnShard::TShardDataStats> DataStats;

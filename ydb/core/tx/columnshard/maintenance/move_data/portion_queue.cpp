@@ -4,52 +4,51 @@
 
 namespace NKikimr::NColumnShard {
 
-void TPortionQueue::AddReady(ui64 id, const NOlap::TPortionInfo::TConstPtr& portion) {
-    const auto it = Ready.insert(Ready.end(), { portion, false });
-    AFL_VERIFY(ReadyById.emplace(id, it).second);
-}
-
 void TPortionQueue::Add(const NOlap::TPortionInfo::TConstPtr& portion, bool committed) {
-    if (committed) {
-        AddReady(portion->GetPortionId(), portion);
-    } else {
-        AFL_VERIFY(Uncommitted.emplace(portion->GetPortionId(), portion).second);
-    }
+    auto it = Entries.insert(Entries.end(), { portion, committed });
+    AFL_VERIFY(IteratorByPortionId.emplace(portion->GetPortionId(), it).second);
+    Uncommitted += !committed;
 }
 
-void TPortionQueue::OnPortionCommitted(ui64 id, bool removed) {
-    const auto waiting = Uncommitted.find(id);
-    if (waiting != Uncommitted.end()) {
-        if (!removed) {
-            AddReady(id, waiting->second);
-        }
-        Uncommitted.erase(waiting);
-    } else if (removed) {
-        const auto ready = ReadyById.find(id);
-        if (ready != ReadyById.end()) {
-            Started -= ready->second->Started;
-            Ready.erase(ready->second);
-            ReadyById.erase(ready);
-        }
+bool TPortionQueue::Remove(ui64 id) {
+    auto it = IteratorByPortionId.find(id);
+    if (it != IteratorByPortionId.end()) {
+        Uncommitted -= !it->second->Committed;
+        Started -= it->second->Started;
+        Entries.erase(it->second);
+        IteratorByPortionId.erase(it);
+        return true;
     }
+    return false;
 }
 
 void TPortionQueue::MarkStarted(ui64 id) {
-    auto& entry = *ReadyById.at(id);
+    auto& entry = *IteratorByPortionId.at(id);
     if (!entry.Started) {
         entry.Started = true;
         ++Started;
     }
 }
 
-std::vector<NOlap::TPortionInfo::TConstPtr> TPortionQueue::NextBatch(size_t limit) {
+std::vector<NOlap::TPortionInfo::TConstPtr> TPortionQueue::NextBatch(
+    size_t limit, const std::function<bool(const NOlap::TPortionInfo&)>& isInserted) {
     std::vector<NOlap::TPortionInfo::TConstPtr> batch;
-    const auto count = Min(limit, Ready.size());
+    const auto count = Min(limit, Entries.size());
     batch.reserve(count);
     for (size_t i = 0; i < count; ++i) {
-        auto it = Ready.begin();
-        batch.push_back(it->Portion);
-        Ready.splice(Ready.end(), Ready, it);
+        auto it = Entries.begin();
+        Entries.splice(Entries.end(), Entries, it);
+        if (!it->Committed) {
+            // An abort can set RemoveSnapshot during Execute while the write is still in the inserted index.
+            if (isInserted(*it->Portion)) {
+                continue;
+            }
+            it->Committed = true;
+            --Uncommitted;
+        }
+        if (!it->Portion->HasRemoveSnapshot()) {
+            batch.push_back(it->Portion);
+        }
     }
     return batch;
 }

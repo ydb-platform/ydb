@@ -166,9 +166,18 @@ public:
         return ReassignPastWrittenData();
     }
 
+    // Stand in for the mediator so cleanup can advance past the rewrite's removal snapshot.
+    TEvTablet::TEvMoveDataResponse::TPtr WaitForCleanupAndResponse(ui32 steps, TActorId recipient = {}) {
+        return DriveGate(steps, [&](ui32) {
+            const auto step = Controller->GetTheOnlyShard()->GetLastPlannedSnapshot().GetPlanStep() + 1;
+            PlanCommit(Runtime, Sender, TabletId, TPlanStep{ step }, TSet<ui64>{});
+        },
+            {}, recipient);
+    }
+
     TEvTablet::TEvMoveDataResponse::TPtr StartMoveAndDriveGate() {
         StartMove();
-        return DriveGate(150);
+        return WaitForCleanupAndResponse(150);
     }
 
     void StartMove(const std::vector<ui32>& groups = { OldGroup }) {
@@ -433,14 +442,14 @@ Y_UNIT_TEST_SUITE(TColumnShardMoveDataE2E) {
         UNIT_ASSERT(!f.DriveGate(10, {}, {}, secondSender));
         UNIT_ASSERT(!secondWorker);
         f.Runtime.Send(firstBatch.Release());
-        f.AssertSuccess(f.DriveGate(200));
+        f.AssertSuccess(f.WaitForCleanupAndResponse(200));
 
         UNIT_ASSERT(!f.DriveGate(60, {}, [&] {
             return !!secondBatch;
         }, secondSender));
         UNIT_ASSERT(secondBatch);
         f.Runtime.Send(secondBatch.Release());
-        f.AssertSuccess(f.DriveGate(200, {}, {}, secondSender));
+        f.AssertSuccess(f.WaitForCleanupAndResponse(200, secondSender));
         // Advance the read watermark past both rewrites so cleanup can run.
         f.Write(4, 3000, 3001);
         f.DriveGate(150, {}, [&] {
@@ -506,16 +515,16 @@ Y_UNIT_TEST_SUITE(TColumnShardMoveDataE2E) {
         for (auto& ev : heldRewrites) {
             f.Runtime.Send(ev.Release());
         }
+        UNIT_ASSERT_C(!f.DriveGateWithWrite(150, 2, 0, 1), "Success while cleanup was disabled");
+        f.Controller->EnableBackground(EBackground::Cleanup);
         const auto response = f.DriveGate(150);
-        UNIT_ASSERT_C(response, "MoveData waited for cleanup after the rewrite committed");
+        UNIT_ASSERT_C(response, "no Success after cleanup committed");
         f.AssertSuccess(response);
         UNIT_ASSERT_C(!LivePortionBlobs(*f.OldGroupProxy, TabletId).empty(), "GC must still be pending at Success");
         UNIT_ASSERT_C(!LivePortionBlobs(*f.NewGroupProxy, TabletId).empty(), "no replacement blobs were written");
-        f.Write(2, 0, 1);
         UNIT_ASSERT_VALUES_EQUAL(f.ReadRows(), 1000);
 
         // Hive can restart us immediately. Recover the Keep intents, finish GC, then read the rewritten data again.
-        f.Controller->EnableBackground(EBackground::Cleanup);
         f.Restart();
         UNIT_ASSERT_VALUES_EQUAL(f.ReadRows(), 1000);
         f.WaitForFirstGC();
@@ -575,7 +584,7 @@ Y_UNIT_TEST_SUITE(TColumnShardMoveDataE2E) {
         f.ReassignPastWrittenData();
 
         f.StartMove();
-        const auto response = f.DriveGate(200);
+        const auto response = f.WaitForCleanupAndResponse(200);
         UNIT_ASSERT_C(response, "no TEvMoveDataResponse: MoveData never completed");
         f.AssertSuccess(response);
         // Advance the read watermark so the old index blobs can be collected.

@@ -59,9 +59,6 @@ void TRemovePortionsChange::DoApplyOnComplete(
             portion->SetRemoveSnapshot(context.Snapshot);
         };
         context.EngineLogs.ModifyPortionOnComplete(i, pred);
-        if (self) {
-            self->OnPortionCommitted(i->GetPortionId(), true);
-        }
         context.EngineLogs.AddCleanupPortion(i);
     }
 }

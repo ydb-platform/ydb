@@ -42,6 +42,8 @@ public:
 };
 
 class TMoveDataScan: public TActorBootstrapped<TMoveDataScan> {
+    static constexpr TDuration MissingAccessorRetryDelay = TDuration::Seconds(5);
+
     const TActorId Owner;
     std::vector<TMoveDataScanPortion> Portions;
     const THashSet<ui32> Groups;
@@ -55,7 +57,7 @@ class TMoveDataScan: public TActorBootstrapped<TMoveDataScan> {
     void RequestBatch() {
         THashSet<TAddress> addresses;
         ui64 memory = 0;
-        while (!Portions.empty() && Batch.size() + Expired < 1024 && (Batch.empty() || memory < MemoryLimit)) {
+        while (!Portions.empty() && Batch.size() + Expired < MaxMoveDataPortionsPerBatch && (Batch.empty() || memory < MemoryLimit)) {
             const auto portion = Portions.back();
             Portions.pop_back();
             if (portion.Portion.expired()) {
@@ -103,7 +105,7 @@ class TMoveDataScan: public TActorBootstrapped<TMoveDataScan> {
             RequestBatch();
         } else if (!Retry.empty()) {
             Portions.swap(Retry);
-            Schedule(TDuration::Seconds(5), new TEvents::TEvWakeup());
+            Schedule(MissingAccessorRetryDelay, new TEvents::TEvWakeup());
         } else {
             PassAway();
         }

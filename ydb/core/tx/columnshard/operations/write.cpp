@@ -67,15 +67,13 @@ void TWriteOperation::CommitOnExecute(
 
 void TWriteOperation::CommitOnComplete(TColumnShard& owner, const NOlap::TSnapshot& /*snapshot*/) const {
     Y_ABORT_UNLESS(Status == EOperationStatus::Prepared || InsertWriteIds.empty());
-    for (auto&& i : InsertWriteIds) {
-        auto& index = owner.MutableIndexAs<NOlap::TColumnEngineForLogs>();
-        auto& granule = index.MutableGranuleVerified(PathId.InternalPathId);
-        const auto id = granule.GetInsertedPortionVerifiedPtr(i)->GetPortionId();
-        granule.CommitPortionOnComplete(i, index);
-        owner.OnPortionCommitted(id, false);
+    if (InsertWriteIds.empty()) {
+        return;
     }
-    if (!InsertWriteIds.empty()) {
-        owner.RequestMoveDataStep();
+    auto& index = owner.MutableIndexAs<NOlap::TColumnEngineForLogs>();
+    auto& granule = index.MutableGranuleVerified(PathId.InternalPathId);
+    for (auto&& i : InsertWriteIds) {
+        granule.CommitPortionOnComplete(i, index);
     }
 }
 
@@ -157,15 +155,13 @@ void TWriteOperation::AbortOnExecute(TColumnShard& owner, NTabletFlatExecutor::T
 
 void TWriteOperation::AbortOnComplete(TColumnShard& owner) const {
     Y_ABORT_UNLESS(Status != EOperationStatus::Draft);
-    for (auto&& i : InsertWriteIds) {
-        auto& index = owner.MutableIndexAs<NOlap::TColumnEngineForLogs>();
-        auto& granule = index.MutableGranuleVerified(PathId.InternalPathId);
-        const auto id = granule.GetInsertedPortionVerifiedPtr(i)->GetPortionId();
-        granule.AbortPortionOnComplete(i, index);
-        owner.OnPortionCommitted(id, true);
+    if (InsertWriteIds.empty()) {
+        return;
     }
-    if (!InsertWriteIds.empty()) {
-        owner.RequestMoveDataStep();
+    auto& index = owner.MutableIndexAs<NOlap::TColumnEngineForLogs>();
+    auto& granule = index.MutableGranuleVerified(PathId.InternalPathId);
+    for (auto&& i : InsertWriteIds) {
+        granule.AbortPortionOnComplete(i, index);
     }
 }
 

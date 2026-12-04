@@ -25,13 +25,20 @@ TTieringProcessContext::EAddPortionResult AddPortionToMove(
 
 }   // anonymous namespace
 
-void TMoveDataActualizer::BuildTasks(
+std::vector<std::shared_ptr<TTTLColumnEngineChanges>> TMoveDataActualizer::BuildTasks(
     TTieringProcessContext& tasks, const std::vector<TPortionInfo::TConstPtr>& batch, const TVersionedIndex& index) {
     for (const auto& portion : batch) {
         if (AddPortionToMove(tasks, portion, index) == TTieringProcessContext::EAddPortionResult::TASK_LIMIT_EXCEEDED) {
             break;
         }
     }
+    std::vector<std::shared_ptr<TTTLColumnEngineChanges>> changes;
+    for (const auto& [_, group] : tasks.GetTasks()) {
+        for (const auto& task : group) {
+            changes.push_back(task.GetTask());
+        }
+    }
+    return changes;
 }
 
 bool TMoveDataActualizer::HasBlobInGroups(const std::vector<TUnifiedBlobId>& blobIds, const THashSet<ui32>& groups) {

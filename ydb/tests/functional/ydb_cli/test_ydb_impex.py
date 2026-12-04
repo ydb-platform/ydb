@@ -149,10 +149,10 @@ def test_tools_infer_csv_quotes_identifiers(tmp_path):
     csv_path.write_text("1,2\n3,4\n")
     result = yatest.common.execute([
         ydb_bin(), "tools", "infer", "csv", str(csv_path),
-        "--columns", "key\az,qty", "--path", "sales??2026",
+        "--columns", "key\az,qty", "--path", "sales??2026\\`archive\\",
     ])
     ddl = result.std_out.decode("utf-8")
-    assert "CREATE TABLE `sales??2026`" in ddl
+    assert r"CREATE TABLE `sales??2026\x5C``archive\x5C`" in ddl
     assert r"`key\az` Int64 NOT NULL" in ddl
     assert r"PRIMARY KEY (`key\az`)" in ddl
 

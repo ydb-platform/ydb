@@ -1,15 +1,27 @@
 #include "sql_identifier.h"
 
 #include <util/stream/str.h>
-#include <util/string/subst.h>
+#include <util/string/split.h>
 #include <yql/essentials/ast/yql_ast_escaping.h>
 
 namespace NKikimr {
 
 TString QuoteYqlIdentifier(TStringBuf name) {
     TString result;
+    result.reserve(name.size() + 2);
     TStringOutput stream(result);
-    NYql::EscapeArbitraryAtom(SubstGlobalCopy(TString(name), "`", "``"), '`', &stream);
+
+    // Adjacent quoted parts supply the two backticks for each embedded backtick.
+    for (TStringBuf part : StringSplitter(name).Split('`')) {
+        const bool endsWithBackslash = part.ChopSuffix("\\");
+        NYql::EscapeArbitraryAtom(part, '`', &stream);
+
+        if (endsWithBackslash) {
+            // ANTLR3 would consume the following backtick as part of a backslash escape.
+            result.insert(result.size() - 1, "\\x5C");
+        }
+    }
+
     return result;
 }
 

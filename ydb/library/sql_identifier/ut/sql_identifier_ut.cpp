@@ -58,10 +58,15 @@ Y_UNIT_TEST_SUITE(SqlIdentifier) {
             TStringBuf Name;
             TStringBuf Expected;
         } cases[] = {
+            { TStringBuf{}, "``" },
             { "", "``" },
             { "select", "`select`" },
             { "a`b", "`a``b`" },
-            { "\\`", R"(`\\```)" },
+            { "\\`", R"(`\x5C```)" },
+            { "dir\\", R"(`dir\x5C`)" },
+            { R"(dir\\)", R"(`dir\\\x5C`)" },
+            { R"(a\\``b)", R"(`a\\\x5C````b`)" },
+            { R"(\x5C`)", R"(`\\x5C```)" },
             { "\"\\\r\n\t", R"(`\"\\\r\n\t`)" },
             { TStringBuf("\0", 1), R"(`\x00`)" },
             { TStringBuf("\0007", 2), R"(`\x007`)" },
@@ -72,7 +77,7 @@ Y_UNIT_TEST_SUITE(SqlIdentifier) {
             { "??", "`??`" },
             { "/Root/bench`mark\\imdb/aka_name", R"(`/Root/bench``mark\\imdb/aka_name`)" },
             { "/Remote/a`b\\c", R"(`/Remote/a``b\\c`)" },
-            { "index with spaces\\`\x01z", R"(`index with spaces\\``\x01z`)" },
+            { "index with spaces\\`\x01z", R"(`index with spaces\x5C``\x01z`)" },
             { "é", R"(`\u00E9`)" },
             { "😀", R"(`\U0001F600`)" },
             { "\xFF", R"(`\xFF`)" },

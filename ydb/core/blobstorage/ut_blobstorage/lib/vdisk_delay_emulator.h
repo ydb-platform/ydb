@@ -41,8 +41,8 @@ struct TEvDelayedMessageWrapper : public TEventLocal<TEvDelayedMessageWrapper, T
 public:
     std::unique_ptr<IEventHandle> Event;
 
-    TEvDelayedMessageWrapper(std::unique_ptr<IEventHandle>& ev)
-        : Event(ev.release())
+    explicit TEvDelayedMessageWrapper(std::unique_ptr<IEventHandle> ev)
+        : Event(std::move(ev))
     {}
 };
 
@@ -109,11 +109,10 @@ struct TVDiskDelayEmulator {
         TDuration delay = GetMsgDelay(ev->Sender.NodeId());
 
         Env->Runtime->WrapInActorContext(Edge, [&] {
+            const TActorId sender = ev->Sender;
+            const TActorId recipient = ev->Recipient;
             TActivationContext::Schedule(delay, new IEventHandle(
-                    ev->Sender,
-                    ev->Recipient,
-                    new TEvDelayedMessageWrapper(ev))
-            );
+                sender, recipient, new TEvDelayedMessageWrapper(std::move(ev))));
         });
         return delay;
     }

@@ -108,17 +108,11 @@ Knn::FloatFromBinaryString(String{Flags:AutoMap})->List<Float>?
 
 {% if backend_name == "YDB" %}
 
-### Эмбеддинги текстов с помощью Knn::ApplyRemoteEmbedder {#applyremoteembedder}
+### Текстовый эмбеддер {#applyremoteembedder}
 
-`Knn::ApplyRemoteEmbedder` преобразует текст в эмбеддинг, то есть в числовой вектор, который передаёт смысл текста. Функция вызывает удалённую модель из YQL-запроса. Для одной поисковой фразы используйте скалярный вызов, а для таблицы документов передавайте тексты пакетами. Сервис должен поддерживать [OpenAI Embeddings API](https://developers.openai.com/api/reference/resources/embeddings/methods/create).
+`ApplyRemoteEmbedder` вызывает удалённую модель из YQL и преобразует текст в числовые векторы для векторного поиска. Для одной поисковой фразы используйте скалярный вызов, а для таблицы документов передавайте тексты пакетами. Сервис должен поддерживать [OpenAI Embeddings API](https://developers.openai.com/api/reference/resources/embeddings/methods/create). См. [примеры получения эмбеддингов](#applyremoteembedder-examples).
 
-В `Model` укажите идентификатор модели, которую поддерживает сервис. В `BaseUrl` передайте абсолютный HTTPS-адрес, доступный с узлов базы данных. Можно указать порт и префикс пути. Функция отклоняет URL, если в нём есть учётные данные, строка запроса (в том числе с параметром версии API) или фрагмент. К базовому пути функция всегда добавляет `/embeddings`. Например, для `https://api.openai.com/v1` она отправляет JSON-запрос методом `POST` на `/v1/embeddings` и запрашивает координаты в формате `float`.
-
-Сохраните API-токен сервиса в секрете базы данных с помощью [`CREATE SECRET`](../../syntax/create-secret.md). В `AuthSecretName` передайте абсолютный путь к секрету в виде литерала типа `String`. При отправке токена {{ ydb-short-name }} добавляет префикс `Bearer`. Пользователю, который выполняет запрос, нужно [право `SELECT ROW` на секрет](../../../../concepts/datamodel/secrets.md#secret_access).
-
-#### Получить эмбеддинг одного текста {#applyremoteembedder-scalar}
-
-Передайте текст типа `String`. Функция вернёт структуру с вектором и статусом запроса.
+#### Сигнатура для одного текста {#applyremoteembedder-scalar}
 
 ```text
 Knn::ApplyRemoteEmbedder(
@@ -127,18 +121,7 @@ Knn::ApplyRemoteEmbedder(
 ) -> Struct<Embedding: String, Status: Uint32>
 ```
 
-Запрос вычисляет эмбеддинг поисковой фразы и отводит 30 секунд на каждую попытку обращения к сервису. В примерах токен хранится в секрете `/Root/embedder_token`.
-
-```yql
-SELECT Knn::ApplyRemoteEmbedder(
-    'Как сбросить пароль?', 'text-embedding-3-small',
-    'https://api.openai.com/v1', '/Root/embedder_token', 30u AS Timeout
-) AS result;
-```
-
-#### Получить эмбеддинги пакетом {#applyremoteembedder-batch}
-
-В каждой входной строке должно быть ровно два поля. В `Text` хранится текст типа `String`, который функция отправляет модели. Поле `PassThrough` может иметь любой тип `T` и остаётся в {{ ydb-short-name }}. В нём удобно передавать идентификатор документа или другие метаданные. Функция сопоставляет каждый вектор с исходной строкой по полю `index` в ответе сервиса.
+#### Сигнатура для потока {#applyremoteembedder-batch}
 
 ```text
 Knn::ApplyRemoteEmbedder(
@@ -148,44 +131,41 @@ Knn::ApplyRemoteEmbedder(
 ) -> Stream<Struct<Embedding: String, PassThrough: T, Status: Uint32>>
 ```
 
-Следующий запрос читает колонку `fact` типа `Utf8?` из [таблицы `Facts`](#exact-vector-search-examples-create) и пропускает строки, в которых `fact` равен `NULL`. Выражение `CAST` даёт значение типа `String?`, а [`Unwrap`](../../builtins/basic.md#unwrap) извлекает из него `String` для поля `Text`.
+#### Общие параметры {#applyremoteembedder-options}
 
-Конструкция `PROCESS ... USING` передаёт поток строк в функцию через `TableRows()`. Итоговый `SELECT` возвращает каждый успешно полученный вектор с идентификатором факта. В запросе можно использовать краткое имя `ApplyRemoteEmbedder`. В определении представления указывайте полное имя `Knn::ApplyRemoteEmbedder`.
+В `Model` укажите идентификатор модели, которую поддерживает сервис. В `BaseUrl` передайте абсолютный HTTPS-адрес, доступный с узлов базы данных. Можно указать порт и префикс пути. Функция отклоняет URL, если в нём есть учётные данные, строка запроса (в том числе с параметром версии API) или фрагмент.
 
-```yql
-$input = SELECT
-    Unwrap(CAST(fact AS String)) AS Text,
-    id AS PassThrough
-FROM Facts
-WHERE fact IS NOT NULL;
-
-$results = PROCESS $input
-    USING ApplyRemoteEmbedder(
-        TableRows(), 'text-embedding-3-small', 'https://api.openai.com/v1',
-        '/Root/embedder_token', 16u
-    );
-
-SELECT PassThrough AS id, Embedding
-FROM $results
-WHERE Status BETWEEN 200u AND 299u;
-```
-
-#### Параметры запроса {#applyremoteembedder-options}
+Сохраните API-токен сервиса в секрете базы данных с помощью [`CREATE SECRET`](../../syntax/create-secret.md). В `AuthSecretName` передайте абсолютный путь к секрету в виде литерала типа `String`. При отправке токена {{ ydb-short-name }} добавляет префикс `Bearer`. Пользователю, который выполняет запрос, нужно [право `SELECT ROW` на секрет](../../../../concepts/datamodel/secrets.md#secret_access).
 
 Если опустить завершающий аргумент типа `Uint32?`, функция использует значение по умолчанию.
 
 | Аргумент | По умолчанию | Назначение |
 | --- | --- | --- |
-| `BatchSize` (для пакета) | `32` | Максимальное число строк в одном запросе. Укажите положительное значение. Пакет вмещает до 1024 строк и до 1 МиБ входных данных по оценке функции, включая служебные данные строк и те значения `PassThrough`, размер которых можно оценить. |
-| `MaxTokensPerSecond` (для пакета) | `0` (без ограничения) | Целевое число входных токенов в секунду для каждого потока. Функция оценивает число токенов по числу байтов текста, учитывая минимум один токен на текст. Большее значение в `usage.prompt_tokens` может увеличить задержку перед следующим запросом или [привести к статусу `502` для пакета](#applyremoteembedder-results). |
 | `MaxRetries` | `5` | Число повторных попыток при транспортной ошибке или ответе HTTP `408`, `429` либо `5xx`. При `0` функция делает одну попытку. |
 | `Timeout` | `60` | Тайм-аут одной попытки HTTP-запроса в секундах. Укажите положительное значение. На все попытки и ожидание в рамках скалярного вызова или одного пакета отводится вдвое больше времени. |
 
+#### Входные данные и параметры пакета
+
+В скалярном вызове передайте исходный текст в аргументе `Text` типа `String`. В пакетном вызове каждая строка `InputStream` должна содержать ровно два поля. В `Text` хранится текст типа `String`, который функция отправляет модели. Поле `PassThrough` может иметь любой тип `T` и остаётся в {{ ydb-short-name }}. В нём удобно передавать идентификатор документа или другие метаданные.
+
+| Аргумент | По умолчанию | Назначение |
+| --- | --- | --- |
+| `BatchSize` | `32` | Максимальное число строк в одном запросе. Укажите положительное значение. |
+| `MaxTokensPerSecond` | `0` (без ограничения) | Целевое число входных токенов в секунду для каждого потока. |
+
+#### Детали реализации
+
+Функция добавляет `/embeddings` к базовому пути и отправляет JSON-запрос методом `POST` для получения координат в формате `float`. Например, базовому адресу `https://api.openai.com/v1` соответствует путь `/v1/embeddings`.
+
+Пакет вмещает до 1024 строк и до 1 МиБ входных данных по оценке функции, включая служебные данные строк и те значения `PassThrough`, размер которых можно оценить. Функция сопоставляет каждый вектор с исходной строкой по полю `index` в ответе сервиса.
+
 Если функция не может оценить размер значения `PassThrough`, например словаря (`Dict`), она отправляет эту строку отдельным пакетом независимо от `BatchSize`. Чтобы размер пакетов был предсказуемым, передавайте в `PassThrough` небольшой идентификатор документа.
 
-#### Результаты и ошибки {#applyremoteembedder-results}
+Если задан лимит токенов, функция оценивает их число по числу байтов текста, учитывая минимум один токен на текст. Большее значение в `usage.prompt_tokens` может увеличить задержку перед следующим запросом или [привести к статусу `502` для пакета](#applyremoteembedder-results).
 
-При успехе `Status` содержит HTTP-код `2xx`, а `Embedding` содержит [вектор типа `Float` в бинарном формате](#functions-convert-format). Его можно сразу записать в колонку типа `String` или передать в [функцию расстояния](#functions-distance). Чтобы посмотреть координаты, используйте `Knn::FloatFromBinaryString`.
+##### Результаты и ошибки {#applyremoteembedder-results}
+
+При успехе `Status` содержит HTTP-код `2xx`, а `Embedding` содержит [вектор типа `Float` в бинарном формате](#functions-convert-format). Его можно сразу записать в колонку типа `String` или передать в [функцию расстояния](#functions-distance). Чтобы посмотреть координаты, используйте `FloatFromBinaryString`.
 
 При неудачном обращении к сервису `Embedding` содержит пустую строку. Для каждой исходной строки функция возвращает её значение `PassThrough` и общий для пакета `Status`.
 
@@ -464,6 +444,47 @@ SELECT * FROM AS_TABLE($facts)
 WHERE id IN $Ids
 ORDER BY Knn::CosineDistance(embedding, $TargetEmbeddingFloat)
 LIMIT $K;
+```
+
+{% endif %}
+
+{% if backend_name == "YDB" %}
+
+## Примеры получения эмбеддингов {#applyremoteembedder-examples}
+
+### Эмбеддинг поисковой фразы
+
+Запрос вычисляет эмбеддинг поисковой фразы и отводит 30 секунд на каждую попытку обращения к сервису. В примерах токен хранится в секрете `/Root/embedder_token`.
+
+```yql
+SELECT Knn::ApplyRemoteEmbedder(
+    'Как сбросить пароль?', 'text-embedding-3-small',
+    'https://api.openai.com/v1', '/Root/embedder_token', 30u AS Timeout
+) AS result;
+```
+
+### Пакетное получение эмбеддингов
+
+Следующий запрос читает колонку `fact` типа `Utf8?` из [таблицы `Facts`](#exact-vector-search-examples-create) и пропускает строки, в которых `fact` равен `NULL`. Выражение `CAST` даёт значение типа `String?`, а [`Unwrap`](../../builtins/basic.md#unwrap) извлекает из него `String` для поля `Text`.
+
+Конструкция `PROCESS ... USING` передаёт поток строк в функцию через `TableRows()`. Итоговый `SELECT` возвращает каждый успешно полученный вектор с идентификатором факта. В запросе можно использовать краткое имя `ApplyRemoteEmbedder`. В определении представления указывайте имя функции с модулем `Knn`.
+
+```yql
+$input = SELECT
+    Unwrap(CAST(fact AS String)) AS Text,
+    id AS PassThrough
+FROM Facts
+WHERE fact IS NOT NULL;
+
+$results = PROCESS $input
+    USING ApplyRemoteEmbedder(
+        TableRows(), 'text-embedding-3-small', 'https://api.openai.com/v1',
+        '/Root/embedder_token', 16u
+    );
+
+SELECT PassThrough AS id, Embedding
+FROM $results
+WHERE Status BETWEEN 200u AND 299u;
 ```
 
 {% endif %}

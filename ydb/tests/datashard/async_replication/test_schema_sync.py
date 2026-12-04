@@ -513,9 +513,6 @@ class TestSchemaSyncTopics(SchemaSyncTestBase):
     def test_new_topic(self):
         self.create_replication()
         self.wait_initial_round()
-        assert self.schema_sync().get("follow_topics"), self.describe()
-        assert "Follow topics: yes" in self.run_cli(
-            self.clusters[1], "scheme", "describe", self.replication).decode()
 
         self.create_topic("q")
         first = self.messages("a", 10)

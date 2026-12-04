@@ -59,7 +59,7 @@ struct TSchemaSyncState {
     TSchemaObject* FindByDstPath(const TString& path);
     TSchemaObject* FindByTargetId(ui64 targetId);
     void SetNotReplicatedIndexes(const TString& table, const std::optional<TVector<TString>>& indexes); // nullopt: unknown, keep
-    void Serialize(NKikimrReplication::TSchemaSyncState& out, bool followTopics) const; // Enabled not set here
+    void Serialize(NKikimrReplication::TSchemaSyncState& out) const; // Enabled not set here
 };
 
 void PersistSchemaObject(NIceDb::TNiceDb& db, ui64 rid, const TSchemaObject& object);

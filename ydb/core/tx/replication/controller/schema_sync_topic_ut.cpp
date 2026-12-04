@@ -275,7 +275,6 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
     Y_UNIT_TEST(DescribeShowsTopicKind) {
         TTopicSyncEnv env;
         env.WaitInitialRound();
-        UNIT_ASSERT(env.Describe().GetSchemaSync().GetFollowTopics());
         env.CreateTopic(env.Destination, DstTopic);
 
         env.CreateTopic(env.Source, SrcTopic);
@@ -289,7 +288,6 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         UNIT_ASSERT_VALUES_EQUAL(object.GetSrcPath(), SrcTopic);
         UNIT_ASSERT_EQUAL_C(object.GetKind(), NKikimrReplication::TSchemaSyncState::OBJECT_KIND_TOPIC, desc.ShortDebugString());
         UNIT_ASSERT_STRING_CONTAINS(object.GetIssue(), "not created by this replication");
-        UNIT_ASSERT(desc.GetSchemaSync().GetFollowTopics());
     }
 
     Y_UNIT_TEST(TableAndTopicBothActiveWithKnownLag) {

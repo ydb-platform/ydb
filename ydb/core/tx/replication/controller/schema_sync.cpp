@@ -65,8 +65,7 @@ void TSchemaSyncState::SetNotReplicatedIndexes(const TString& table, const std::
     }
 }
 
-void TSchemaSyncState::Serialize(NKikimrReplication::TSchemaSyncState& out, bool followTopics) const {
-    out.SetFollowTopics(followTopics);
+void TSchemaSyncState::Serialize(NKikimrReplication::TSchemaSyncState& out) const {
     out.SetInitialRoundDone(InitialRoundDone);
     if (LastRoundTime) {
         SetTimestamp(*out.MutableLastRoundTime(), LastRoundTime);

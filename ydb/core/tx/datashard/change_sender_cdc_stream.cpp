@@ -642,6 +642,9 @@ class TCdcChangeSenderMain
         KeyDesc->Partitioning = std::make_shared<TPartitioning>(entry.PQGroupInfo->Partitioning);
 
         const bool shouldUseKeyRangePartitioning = ShouldUseKeyRangePartitioning(Stream.PartitioningMode, entry.PQGroupInfo->Schema);
+        const auto partitionIds = shouldUseKeyRangePartitioning
+            ? MakeIntersectingPartitionIds(KeyDesc->GetPartitions(), ShardKeyRange, entry.PQGroupInfo->Schema)
+            : NChangeExchange::MakePartitionIds(KeyDesc->GetPartitions());
         if (shouldUseKeyRangePartitioning) {
             SetPartitionResolver(CreateDefaultPartitionResolver(*KeyDesc.Get()));
         } else if (topicAutoPartitioning) {
@@ -653,9 +656,7 @@ class TCdcChangeSenderMain
             SetPartitionResolver(new TMd5PartitionResolver(KeyDesc->GetPartitions().size()));
         }
 
-        CreateSenders(shouldUseKeyRangePartitioning
-            ? MakeIntersectingPartitionIds(KeyDesc->GetPartitions(), ShardKeyRange, entry.PQGroupInfo->Schema)
-            : NChangeExchange::MakePartitionIds(KeyDesc->GetPartitions()));
+        CreateSenders(partitionIds);
         Become(&TThis::StateMain);
     }
 
@@ -670,7 +671,10 @@ class TCdcChangeSenderMain
     }
 
     void Resolve() override {
-        ResolveCdcStream();
+        // PQ can retire a partition before the new layout reaches SchemeCache.
+        // Back off before re-resolving a failed writer or a missing partition.
+        Become(&TThis::StateResolveCdcStream);
+        Retry();
     }
 
     bool IsResolved() const override {

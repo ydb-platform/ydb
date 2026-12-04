@@ -4,6 +4,7 @@
 #include "target_base.h"
 
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
+
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/public/api/protos/draft/ydb_replication.pb.h>
@@ -12,6 +13,7 @@
 
 #include <google/protobuf/util/time_util.h>
 
+#include <library/cpp/protobuf/interop/cast.h>
 #include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
 
@@ -355,6 +357,21 @@ public:
             item.SetId(target->GetId());
             item.SetSrcPath(target->GetSrcPath());
             item.SetDstPath(target->GetDstPath());
+            if (auto it = Self->ChecksumStates.find(std::make_pair(replication->GetId(), target->GetId()));
+                it != Self->ChecksumStates.end() && !it->second.Attempts.empty())
+            {
+                auto& status = *item.MutableChecksumStatus();
+                const auto& latest = it->second.Attempts.rbegin()->second;
+                if (latest.HasFinishedAtUs()) {
+                    status.set_status(latest.GetLocalStatus());
+                    *status.mutable_finished_at() = NProtoInterop::CastToProto(TInstant::MicroSeconds(latest.GetFinishedAtUs()));
+                }
+                *status.mutable_issues() = latest.GetIssues();
+                const auto& results = it->second.Results;
+                for (auto result = results.rbegin(); result != results.rend(); ++result) {
+                    *status.add_last_results() = result->second;
+                }
+            }
 
             if (target->GetStreamName()) {
                 item.SetSrcStreamName(target->GetStreamName());

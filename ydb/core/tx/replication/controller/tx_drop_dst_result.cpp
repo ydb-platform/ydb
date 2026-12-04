@@ -106,6 +106,7 @@ public:
         if (Replication) {
             Replication->Progress(ctx);
         }
+        Self->ProgressChecksumsAndAlters(ctx);
     }
 
 }; // TTxDropDstResult
@@ -122,6 +123,27 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
     db.Table<Schema::SrcStreams>().Key(rid, targetId).Delete();
     for (const auto wid : replication.FindTarget(targetId)->GetWorkers()) {
         db.Table<Schema::Workers>().Key(rid, targetId, wid).Delete();
+    }
+    const auto key = std::make_pair(rid, targetId);
+    if (auto it = SchemaBarriers.find(key); it != SchemaBarriers.end()) {
+        for (const auto& worker : it->second.ExpectedWorkers) {
+            db.Table<Schema::SchemaBarrierWorkers>().Key(rid, targetId, worker.WorkerId()).Delete();
+        }
+        StopSchemaChangeTargetFlush(key);
+        SchemaBarriers.erase(it);
+    }
+    CompleteWorkerSets.erase(key);
+    if (auto it = ChecksumStates.find(key); it != ChecksumStates.end()) {
+        const auto& checksums = it->second;
+        for (const auto& [version, _] : checksums.Attempts) {
+            db.Table<Schema::ChecksumResults>().Key(rid, targetId, version.Step, version.TxId).Delete();
+        }
+        for (const auto& [version, _] : checksums.Results) {
+            if (!checksums.Attempts.contains(version)) {
+                db.Table<Schema::ChecksumResults>().Key(rid, targetId, version.Step, version.TxId).Delete();
+            }
+        }
+        ChecksumStates.erase(it);
     }
     IndexBuilds.erase({rid, targetId});
     for (auto it = IndexBuildProgress.begin(); it != IndexBuildProgress.end();) {

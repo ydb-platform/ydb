@@ -700,6 +700,12 @@ message TKqpKillSession {
     }
 }
 
+message TKqpChecksumPublication {
+    string Table = 1;
+    repeated string Changefeeds = 2;
+    string Algorithm = 3;
+}
+
 message TKqpSchemeOperation {
     enum EFlags {
         FLAG_UNSPECIFIED = 0;
@@ -778,6 +784,7 @@ message TKqpSchemeOperation {
         NKikimrSchemeOp.TModifyScheme TruncateTable = 62;
         NKikimrForcedCompaction.TForcedCompactionSettings CompactTable = 63;
         TKqpKillSession KillSession = 64;
+        TKqpChecksumPublication PublishChecksum = 65;
     }
 }
 

@@ -1,3 +1,5 @@
+* Added draft replication item checksum status and retained comparison history.
+
 * Fixed the C++ SDK dropping literal defaults when copying table schemas.
 
 * Added `TOperationRequestSettings::Labels`/`AddLabel()`, sent as `operation_params.labels`; the server treats the `uid` label as an idempotency key for long-running operations.

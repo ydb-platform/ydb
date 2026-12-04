@@ -504,16 +504,17 @@ public:
         for (const auto& snapshot : record.GetPersistentSnapshots()) {
             TSnapshotKey key(snapshot.GetOwnerId(), snapshot.GetPathId(), snapshot.GetStep(), snapshot.GetTxId());
             if (!isFirstSnapshot) {
-                // The same key should have the same data
                 receivedKeys.insert(key);
                 continue;
             }
 
-            Self->GetSnapshotManager().PersistAddSnapshot(
-                db, key,
-                snapshot.GetName(),
-                snapshot.GetFlags(),
-                TDuration::MilliSeconds(snapshot.GetTimeoutMs()));
+            // A merged shard may still owe a result for one of its source ranges.
+            // Retrying can publish another copy on ranges that already received it.
+            ui64 flags = snapshot.GetFlags();
+            if (Self->DstSplitDescription->SourceRangesSize() > 1) {
+                flags &= ~TSnapshot::FlagChecksumResultPublished;
+            }
+            Self->GetSnapshotManager().PersistAddSnapshot(db, key, snapshot.GetName(), flags, TDuration::MilliSeconds(snapshot.GetTimeoutMs()));
         }
 
         // Snapshots are only valid when received from all source shards

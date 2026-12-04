@@ -83,7 +83,10 @@ public:
                 cmd.SetChoosePartitionKey(TSerializedCellVec::Serialize(record.GetKey()));
             }
             return SerializeDataChange(cmd, record);
+        case TChangeRecord::EKind::CdcChecksumResult:
+            return SerializeDataChange(cmd, record);
         case TChangeRecord::EKind::CdcSchemaChange:
+        case TChangeRecord::EKind::CdcChecksumCheckpoint:
             return SerializeSchemaChange(cmd, record);
         case TChangeRecord::EKind::CdcHeartbeat:
             return SerializeHeartbeat(cmd, record);
@@ -561,12 +564,42 @@ protected:
         SerializeVirtualTimestamp(json["ts"], {record.GetStep(), record.GetTxId()});
     }
 
+    static void SerializeChecksumMetadata(NJson::TJsonValue& value, const NKikimrChangeExchange::TCdcChecksumMetadata& metadata) {
+        SerializeVirtualTimestamp(value["ts"], {metadata.GetSnapshotStep(), metadata.GetSnapshotTxId()});
+        value["algorithm"] = metadata.GetAlgorithm();
+        value["algorithm_version"] = metadata.GetAlgorithmVersion();
+    }
+
+    static void SerializeChecksum(NJson::TJsonValue& json, const TChangeRecord& record) {
+        NKikimrChangeExchange::TChangeRecord proto;
+        record.Serialize(proto);
+        if (proto.HasCdcChecksumCheckpoint()) {
+            SerializeChecksumMetadata(json["checksum_checkpoint"], proto.GetCdcChecksumCheckpoint().GetMeta());
+            return;
+        }
+
+        const auto& result = proto.GetCdcChecksumResult();
+        auto& value = json["checksum_result"];
+        SerializeChecksumMetadata(value, result.GetMeta());
+        value["status"] = Ydb::StatusIds::StatusCode_Name(result.GetStatus());
+        for (const auto& issue : result.GetIssues()) {
+            value["issues"].AppendValue(issue.message());
+        }
+        if (result.GetStatus() == Ydb::StatusIds::SUCCESS) {
+            value["row_count"] = result.GetChecksum().GetRowCount();
+            value["hash"] = result.GetChecksum().GetHash();
+        }
+    }
+
     void SerializeHeartbeat(NJson::TJsonValue& json, const TChangeRecord& record) {
         SerializeVirtualTimestamp(json["resolved"], {record.GetStep(), record.GetTxId()});
     }
 
     void SerializeToJson(NJson::TJsonValue& json, const TChangeRecord& record) override {
         switch (record.GetKind()) {
+        case TChangeRecord::EKind::CdcChecksumCheckpoint:
+        case TChangeRecord::EKind::CdcChecksumResult:
+            return SerializeChecksum(json, record);
         case TChangeRecord::EKind::AsyncIndex:
         case TChangeRecord::EKind::CdcDataChange:
             return SerializeDataChange(json, record);

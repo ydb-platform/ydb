@@ -118,7 +118,8 @@ TExprNode::TPtr BuildChecksum(const TExprNode::TPtr& input, TStringBuf algorithm
     return ctx.NewCallable(pos, "Map", {aggregate, project});
 }
 
-TExprNode::TPtr RewriteChecksumTable(const TExprNode::TPtr& input, TTypeAnnotationContext& types, TExprContext& ctx) {
+TExprNode::TPtr RewriteChecksumTable(
+    const TExprNode::TPtr& input, TKikimrSessionContext& session, TTypeAnnotationContext& types, TExprContext& ctx) {
     if (!EnsureArgsCount(*input, 4, ctx) || !EnsureTuple(*input->Child(3), ctx)) {
         return nullptr;
     }
@@ -131,12 +132,45 @@ TExprNode::TPtr RewriteChecksumTable(const TExprNode::TPtr& input, TTypeAnnotati
         }
         algorithm = option->Child(1)->Content();
     }
-    try {
-        NDigest::ParseAlgorithm(algorithm);
-    } catch (const yexception&) {
+    if (!NDigest::TryParseAlgorithm(algorithm)) {
         ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder()
             << "Unsupported CHECKSUM TABLE algorithm: " << algorithm));
         return nullptr;
+    }
+
+    const auto publishOption = GetSetting(*settings, "publishtochangefeeds");
+    if (publishOption) {
+        if (!EnsureTupleSize(*publishOption, 2, ctx) || !EnsureTupleMinSize(*publishOption->Child(1), 1, ctx)) {
+            return nullptr;
+        }
+        for (const auto& name : publishOption->Child(1)->Children()) {
+            if (!EnsureAtom(*name, ctx)) {
+                return nullptr;
+            }
+        }
+        settings = RemoveSetting(*settings, "publishtochangefeeds", ctx);
+        if (!session.Query().PreparingQuery) {
+            ctx.AddError(TIssue(ctx.GetPosition(pos), "Checksum publication requires a prepared execution plan"));
+            return nullptr;
+        }
+        auto& physical = *session.Query().PreparingQuery->MutablePhysicalQuery();
+        if (physical.TransactionsSize()) {
+            ctx.AddError(TIssue(ctx.GetPosition(pos), "Checksum publication must be a standalone statement"));
+            return nullptr;
+        }
+        TKikimrKey key(ctx);
+        if (!key.Extract(*input->Child(2))) {
+            return nullptr;
+        }
+        const auto path = key.GetTablePath();
+        auto* tx = physical.AddTransactions();
+        tx->SetType(NKqpProto::TKqpPhyTx::TYPE_SCHEME);
+        auto* publication = tx->MutableSchemeOperation()->MutablePublishChecksum();
+        publication->SetTable(session.Tables().GetTempTablePath(path).value_or(path));
+        publication->SetAlgorithm(TString(algorithm));
+        for (const auto& name : publishOption->Child(1)->Children()) {
+            publication->AddChangefeeds(TString(name->Content()));
+        }
     }
 
     auto prefixes = ctx.NewList(pos, {});
@@ -176,7 +210,7 @@ public:
 
     TStatus DoTransform(TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) override {
         if (input->IsCallable(TKiChecksumTable::CallableName())) {
-            output = RewriteChecksumTable(input, Types, ctx);
+            output = RewriteChecksumTable(input, *SessionCtx, Types, ctx);
             return output ? TStatus::Repeat : TStatus::Error;
         }
         return TKiSourceVisitorTransformer::DoTransform(input, output, ctx);

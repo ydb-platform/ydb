@@ -1,5 +1,7 @@
 #pragma once
 
+#include <ydb/core/tx/replication/checksum/checksum.h>
+
 #include "global_write_txs.h"
 #include "logging.h"
 #include "nodes_manager.h"
@@ -82,6 +84,7 @@ private:
         THashSet<TWorkerId> CompletedWorkers;
         THashMap<TWorkerId, ui64> WorkerOffsets;
         ui64 DstAlterTxId = 0;
+        bool ChecksumReplayPending = false;
 
         // These IDs remain in AssignedTxIds after their target-only commits.
         // The next ordinary global commit retires them across all targets.
@@ -258,6 +261,7 @@ private:
     class TTxRunWorker;
     class TTxRemoveWorker;
     class TTxCompleteWorkerSet;
+    class TTxChecksum;
     class TTxSchemaChangeReport;
     class TTxSchemaChangeWorkerDataEnd;
     class TTxSchemaChangeDstAlterTxId;
@@ -297,6 +301,17 @@ private:
     void RunTxSchemaChangeDstAlterTxId(TEvPrivate::TEvSchemaChangeDstAlterTxId::TPtr& ev, const TActorContext& ctx);
     void RunTxSchemaChangeDstAlterResult(TEvPrivate::TEvSchemaChangeDstAlterResult::TPtr& ev, const TActorContext& ctx);
     void RunTxResumeDeferredAlter(TEvPrivate::TEvResumeDeferredAlter::TPtr& ev, const TActorContext& ctx);
+
+    void Handle(NChecksum::TEvSnapshot::TPtr& ev, const TActorContext& ctx);
+    void Handle(NChecksum::TEvResult::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvents::TEvWakeup::TPtr& ev, const TActorContext& ctx);
+    bool ObserveChecksum(const std::pair<ui64, ui64>& key, const NKikimrReplication::TSchemaChange& schema, NIceDb::TNiceDb& db, TInstant now);
+    void SaveChecksumSnapshot(const std::pair<ui64, ui64>& key, TRowVersion snapshot,
+        Ydb::StatusIds::StatusCode status, NIceDb::TNiceDb& db, TInstant now);
+    void UpdateChecksumAttempt(const std::pair<ui64, ui64>& key, TRowVersion version, NKikimrReplication::TCdcChecksumAttempt& attempt,
+        NIceDb::TNiceDb& db, TInstant now);
+    bool HasChecksumReads(const std::pair<ui64, ui64>& key) const;
+    void ProgressChecksumsAndAlters(const TActorContext& ctx);
 
     void StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, const TActorContext& ctx);
     void StopSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, const TActorContext& ctx);
@@ -371,6 +386,24 @@ private:
     THashSet<std::pair<ui64, ui64>> CompleteWorkerSets;
     TMap<std::pair<ui64, ui64>, TSchemaBarrier> SchemaBarriers;
     THashMap<std::pair<ui64, ui64>, TActorId> SchemaChangeDstAlterers;
+
+    struct TTargetChecksums {
+        using TResult = Ydb::Replication::DescribeReplicationResult::Item::ChecksumStatus::Result;
+        // Keep the newest attempt for replay detection and DescribeReplication.
+        TMap<TRowVersion, NKikimrReplication::TCdcChecksumAttempt> Attempts;
+        TMap<TRowVersion, TResult> Results;
+
+        void PruneResults(const std::pair<ui64, ui64>& key, NIceDb::TNiceDb& db);
+        bool ShouldReleaseBarrier(const TSchemaBarrier& barrier) const;
+    };
+
+    THashMap<std::pair<ui64, ui64>, TTargetChecksums> ChecksumStates;
+    struct TChecksumQuery {
+        std::pair<ui64, ui64> Target;
+        TRowVersion SourceSnapshot;
+    };
+    THashMap<TActorId, TChecksumQuery> ChecksumQueries;
+    bool ChecksumTimerScheduled = false;
     THashSet<ui64> DeferredAlters;
     THashSet<TWorkerId> BootQueue;
     THashSet<std::pair<TWorkerId, ui32>> StopQueue;

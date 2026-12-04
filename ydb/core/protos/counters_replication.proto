@@ -21,6 +21,9 @@ enum ESimpleCounters {
     COUNTER_UNRESOLVED_DATABASE_REPLICATIONS = 11 [(CounterOpts) = {Name: "UnresolvedDatabaseReplications"}];
     // Includes every replication whose aggregate lag is unavailable, regardless of state.
     COUNTER_DATA_LAG_UNAVAILABLE_REPLICATIONS = 12 [(CounterOpts) = {Name: "DataLagUnavailableReplications"}];
+    COUNTER_TABLE_CHECKSUM_MISMATCH = 13 [(CounterOpts) = {Name: "TableChecksumMismatch"}];
+    COUNTER_TABLE_CHECKSUM_IN_PROGRESS = 14 [(CounterOpts) = {Name: "TableChecksumInProgress"}];
+    COUNTER_TABLE_CHECKSUM_OK = 15 [(CounterOpts) = {Name: "TableChecksumOk"}];
 }
 
 enum ECumulativeCounters {
@@ -30,6 +33,7 @@ enum ECumulativeCounters {
     COUNTER_TOO_MANY_OPEN_TX_IDS = 3 [(CounterOpts) = {Name: "TooManyOpenTxIds"}];
     COUNTER_TX_IDS_EXHAUSTED = 4 [(CounterOpts) = {Name: "TxIdsExhausted"}];
     COUNTER_ERROR_COMMITTING_CHANGES = 5 [(CounterOpts) = {Name: "ErrorCommittingChanges"}];
+    COUNTER_TABLE_CHECKSUM_FAILURES = 6 [(CounterOpts) = {Name: "TableChecksumFailures"}];
 }
 
 enum EPercentileCounters {
@@ -69,4 +73,5 @@ enum ETxTypes {
     TXTYPE_PREPARE_ATTACH_DST_DEPRECATED = 24 [deprecated = true];
     TXTYPE_INDEX_BUILD = 25 [(TxTypeOpts) = {Name: "TxIndexBuild"}];
     TXTYPE_SOURCE_OFFSET_REPORT = 26 [(TxTypeOpts) = {Name: "TxSourceOffsetReport"}];
+    TXTYPE_CHECKSUM = 27 [(TxTypeOpts) = {Name: "TxChecksum"}];
 }

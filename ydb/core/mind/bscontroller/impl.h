@@ -2222,7 +2222,8 @@ private:
 
         // what is left to copy into the target, see GetBridgeSyncRemaining; it outlives the syncers of the stage, as
         // each of them starts from zero
-        std::optional<NKikimrBridge::TGroupState::EStage> CopyStage; // the stage the two fields below belong to
+        std::optional<NKikimrBridge::TGroupState::EStage> CopyStage;
+        ui64 CopyRound = 0; // BecameUnsyncedGeneration of LastProgress and KnownRemaining
         std::optional<TSyncerProgress> LastProgress; // the latest report of a syncer in CopyStage
         std::optional<ui64> KnownRemaining; // what was left at the latest report with a finished scan in CopyStage
         // bytes copied into the target by all of its syncers, and its samples over BridgeSyncRateWindow for the rate
@@ -2368,17 +2369,13 @@ private:
         ui64 Bytes = 0;
         bool Complete = false;
     };
-    std::optional<TBridgeSyncRemaining> GetBridgeSyncRemaining(TGroupId targetGroupId,
-        NKikimrBridge::TGroupState::EStage stage) const;
+    std::optional<TBridgeSyncRemaining> GetBridgeSyncRemaining(const NKikimrBridge::TGroupState::TPile& pile) const;
     const NKikimrBridge::TGroupState::TPile* FindBridgeSyncPile(TGroupId targetGroupId, ui64* currentRound = nullptr);
     std::optional<TInstant> GetBridgeSyncLastProgressTimestamp(TGroupId targetGroupId);
     void RecordBridgeSyncProgress(TGroupId targetGroupId, ui64 round, TInstant timestamp);
     void ForgetBridgeSyncProgress(TGroupId targetGroupId, ui64 round);
-    // the stage of the target group of a pile, if it is one
-    std::optional<NKikimrBridge::TGroupState::EStage> GetBridgeSyncStage(TGroupId targetGroupId);
-    // returns the bytes copied since the previous report
-    ui64 UpdateBridgeSyncCopyProgress(TSyncerState& syncerState, NKikimrBridge::TGroupState::EStage stage,
-        const TSyncerProgress& progress, bool comprehensive);
+    void UpdateBridgeSyncCopyProgress(TSyncerState& syncerState, const NKikimrBridge::TGroupState::TPile& pile,
+        const TSyncerProgress& progress);
     void UpdateBridgeSyncCopyRates();
     static constexpr TDuration BridgeSyncRateWindow = TDuration::Minutes(1);
 
@@ -2414,6 +2411,7 @@ private:
         // what the blob scan of the stage before Stage has found missing from the target, in blob bytes; there is a row
         // with this field and no errors, so that BSC restarts don't lose it
         std::optional<ui64> EstimatedBytesToCopy;
+        ui64 EstimateRound = 0;
     };
     THashMap<TGroupId, TBridgeSyncState> BridgeSyncState;
 

@@ -349,6 +349,7 @@ message TStoragePoolInfo {
     optional string PDiskFilter = 13;
     optional bytes PDiskFilterData = 14;
     optional uint32 DefaultGroupSizeInUnits = 15;
+    optional bool BridgeMode = 19;
     // metrics ?
 }
 

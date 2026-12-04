@@ -118,11 +118,11 @@ public:
         {}
     };
 
-    TSinkOwner(TCallbacks& callbacks, ETableKind kind, TIntrusivePtr<TKqpCounters> counters, TTxId txId)
+    TSinkOwner(TCallbacks& callbacks, ETableKind kind, TIntrusivePtr<TKqpCounters> counters, THashMap<TString, TString> taskParams)
         : Callbacks(callbacks)
         , Kind(kind)
         , Counters(std::move(counters))
-        , TxId(std::move(txId))
+        , TaskParams(std::move(taskParams))
         , Alloc(std::make_shared<TScopedAlloc>(__LOCATION__))
         , MemoryInfo("KqpDirectWriteActorTest")
         , HolderFactory(Alloc->Ref(), MemoryInfo)
@@ -147,11 +147,11 @@ public:
             .OutputDesc = output,
             .OutputIndex = 0,
             .StatsLevel = TCollectStatsLevel::None,
-            .TxId = TxId,
+            .TxId = ui64(1),
             .TaskId = 1,
             .Callback = &Callbacks,
             .SecureParams = params,
-            .TaskParams = params,
+            .TaskParams = TaskParams,
             .TypeEnv = TypeEnv,
             .HolderFactory = HolderFactory,
             .Alloc = Alloc,
@@ -189,7 +189,7 @@ private:
     TCallbacks& Callbacks;
     const ETableKind Kind;
     TIntrusivePtr<TKqpCounters> Counters;
-    const TTxId TxId;
+    const THashMap<TString, TString> TaskParams;
     std::shared_ptr<TScopedAlloc> Alloc;
     TMemoryUsageInfo MemoryInfo;
     THolderFactory HolderFactory;
@@ -203,7 +203,7 @@ public:
 
     explicit TSinkFixture(ETableKind kind = ETableKind::Column, i64 memoryLimit = 64_MB,
             TPartitions partitions = {{ShardId, Nothing()}}, ui64 maxRetryResolvesPerShard = 5,
-            bool enableStreamingQueriesCounters = false, TTxId txId = ui64(1))
+            bool enableStreamingQueriesCounters = false, THashMap<TString, TString> taskParams = {})
         : PreviousSettings(GetWriteActorSettings())
         , Kind(kind)
         , RowPartitions(std::move(partitions))
@@ -223,7 +223,7 @@ public:
         PipeCache = Runtime.AllocateEdgeActor();
         Runtime.RegisterService(MakeSchemeCacheID(), SchemeCache);
         Runtime.RegisterService(MakePipePerNodeCacheID(false), PipeCache);
-        Owner = Runtime.Register(new TSinkOwner(Callbacks, Kind, Counters, std::move(txId)));
+        Owner = Runtime.Register(new TSinkOwner(Callbacks, Kind, Counters, std::move(taskParams)));
         Resolve();
         UNIT_ASSERT_VALUES_EQUAL(Callbacks.Resumes, 1);
     }
@@ -756,7 +756,7 @@ Y_UNIT_TEST_SUITE(KqpDirectWriteActor) {
 
     Y_UNIT_TEST_TWIN(StreamingQuerySinkCounters, EnableCounters) {
         const TString queryPath = "/Root/streaming_query";
-        TSinkFixture fixture(ETableKind::Row, 64_MB, {{ShardId, Nothing()}}, 5, EnableCounters, queryPath);
+        TSinkFixture fixture(ETableKind::Row, 64_MB, {{ShardId, Nothing()}}, 5, EnableCounters, {{"query_path", queryPath}});
         const auto tracker = fixture.GetSinkCounters();
         if (!EnableCounters) {
             UNIT_ASSERT(!tracker);

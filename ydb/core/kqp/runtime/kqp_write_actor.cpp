@@ -3295,11 +3295,11 @@ public:
         EgressStats.Level = args.StatsLevel;
 
         if (AppData()->FeatureFlags.GetEnableStreamingQueriesCounters()) {
-            if (const auto* queryPath = std::get_if<TString>(&args.TxId); queryPath && !queryPath->empty()) {
+            if (const auto it = args.TaskParams.find("query_path"); it != args.TaskParams.end() && !it->second.empty()) {
                 const auto queryCounters = Counters->GetKqpCounters()
                     ->GetSubgroup("subsystem", "DqSinkTracker")
                     ->GetSubgroup("sink", "TableSink")
-                    ->GetSubgroup("path", *queryPath);
+                    ->GetSubgroup("path", it->second);
                 InFlyCheckpoints = queryCounters->GetCounter("InFlyCheckpoints");
                 EgressDataRate = queryCounters->GetCounter("EgressDataRate", true);
             }

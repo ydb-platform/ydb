@@ -40,7 +40,7 @@ public:
             return;
         }
 
-        YDB_LOG_ERROR("[WorkloadService] Scheme service is unavailable",
+        YDB_LOG_ERROR_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Scheme service is unavailable",
             {"logPrefix", LogPrefix()});
         OnFatalError(Ydb::StatusIds::UNAVAILABLE, NYql::TIssue("Scheme service is unavailable"));
     }
@@ -65,7 +65,7 @@ protected:
         if (const auto delay = RetryState->GetNextRetryDelay(longDelay)) {
             Issues.AddIssues(issues);
             this->Schedule(*delay, new TEvents::TEvWakeup());
-            YDB_LOG_WARN("[WorkloadService] Scheduled retry",
+            YDB_LOG_WARN_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Scheduled retry",
                 {"logPrefix", LogPrefix()},
                 {"error", issues.ToOneLineString()});
             return true;

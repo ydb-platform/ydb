@@ -19,6 +19,7 @@ from helpers import (
 FORCED_FALLBACK = 'Forced fallback to legacy optimizer'
 ROW_TABLE_FALLBACK = 'Fallback due to row table flag'
 
+# One pragma-forced retry + one policy-driven row-table path (not SQL variants of the same).
 REPLAY_CASES = (
     (
         FORCED_FALLBACK,
@@ -35,28 +36,6 @@ REPLAY_CASES = (
             'query_plan': json.dumps({
                 'tables': [{'name': '/Root/t1', 'reads': [{'type': 'FullScan', 'columns': ['id']}]}],
             }),
-            **table_meta(TABLE_T1),
-        },
-    ),
-    (
-        FORCED_FALLBACK,
-        {
-            'query_id': 'dml-legacy-fallback',
-            'query_text': (
-                "PRAGMA ydb.OptFallbackToLegacyOptimizer = 'true'; "
-                'UPSERT INTO `/Root/t1` (id, val) VALUES (1u, 2u);'
-            ),
-            **table_meta(TABLE_T1),
-        },
-    ),
-    (
-        FORCED_FALLBACK,
-        {
-            'query_id': 'select-legacy-fallback',
-            'query_text': (
-                "PRAGMA ydb.OptFallbackToLegacyOptimizer = 'true'; "
-                'SELECT id, val FROM `/Root/t1` WHERE id = 1u;'
-            ),
             **table_meta(TABLE_T1),
         },
     ),

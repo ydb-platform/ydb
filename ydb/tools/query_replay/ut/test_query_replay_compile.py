@@ -1,4 +1,4 @@
-"""Compile canaries with an empty recorded plan (fail PR-check before nightly QR)."""
+"""Compile canaries with an empty recorded plan (shapes not covered by plans suite)."""
 
 import pytest
 
@@ -10,20 +10,11 @@ from helpers import (
 )
 
 
+# UPSERT / DELETE / PK Lookup compile is already implied by matching-plan cases.
 COMPILE_QUERIES = (
-    {
-        'query_id': 'compile-upsert',
-        'query_text': 'UPSERT INTO `/Root/t1` (id, val) VALUES (1u, 2u);',
-        **table_meta(TABLE_T1),
-    },
     {
         'query_id': 'compile-update',
         'query_text': 'UPDATE `/Root/t1` SET val = 3u WHERE id = 1u;',
-        **table_meta(TABLE_T1),
-    },
-    {
-        'query_id': 'compile-delete',
-        'query_text': 'DELETE FROM `/Root/t1` WHERE id = 1u;',
         **table_meta(TABLE_T1),
     },
     {
@@ -34,11 +25,6 @@ COMPILE_QUERIES = (
     {
         'query_id': 'compile-replace-into',
         'query_text': 'REPLACE INTO `/Root/t1` (id, val) VALUES (1u, 2u);',
-        **table_meta(TABLE_T1),
-    },
-    {
-        'query_id': 'compile-pk-lookup',
-        'query_text': 'SELECT id, val FROM `/Root/t1` WHERE id = 1u;',
         **table_meta(TABLE_T1),
     },
     {

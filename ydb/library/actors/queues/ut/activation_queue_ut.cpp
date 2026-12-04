@@ -6,7 +6,7 @@ namespace NActors {
 namespace {
 
 struct TPopBeforePublish {
-    using TQueue = TMPMCRingQueueV4Correct<3, TPopBeforePublish>;
+    using TQueue = TMPMCRingQueue<3, TPopBeforePublish>;
     static inline thread_local TQueue* Queue = nullptr;
 
     static void ObserveAfterReserveSlotInFastPush() {
@@ -16,9 +16,9 @@ struct TPopBeforePublish {
 
 } // namespace
 
-Y_UNIT_TEST_SUITE(TRingActivationQueueV4Test) {
+Y_UNIT_TEST_SUITE(TActivationQueueTest) {
     Y_UNIT_TEST(RingWrapsAround) {
-        TMPMCRingQueueV4Correct<3> queue(1);
+        TMPMCRingQueue<3> queue(1);
         for (ui32 base = 1; base < 100; base += queue.MaxSize) {
             for (ui32 offset = 0; offset < queue.MaxSize; ++offset) {
                 UNIT_ASSERT(queue.TryPush(base + offset));
@@ -41,8 +41,8 @@ Y_UNIT_TEST_SUITE(TRingActivationQueueV4Test) {
     }
 
     Y_UNIT_TEST(OverflowKeepsActivations) {
-        TRingActivationQueueV4 queue(1);
-        constexpr ui32 activationCount = TMPMCRingQueueV4Correct<20>::MaxSize + 2;
+        TActivationQueue queue(1);
+        constexpr ui32 activationCount = TMPMCRingQueue<20>::MaxSize + 2;
         for (ui32 activation = 1; activation <= activationCount; ++activation) {
             queue.Push(activation, 1);
         }

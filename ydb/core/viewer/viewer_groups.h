@@ -185,6 +185,7 @@ public:
     TString Filter;
     std::unordered_set<TString> DatabaseStoragePools; // storage pools of the requested database
     bool DatabaseStoragePoolsApplied = false; // the pre-filter by DatabaseStoragePools is already applied
+    bool DatabaseDescriptionReceived = false; // the description of the requested database (with its storage pools) was received
     std::unordered_set<TString> FilterStoragePools;
     TIdsFilter<TGroupId> FilterGroupIds;
     TIdsFilter<TNodeId> FilterNodeIds;
@@ -1973,6 +1974,7 @@ public:
                     }
                 }
                 if (Database && firstNavigate) { // filter by database
+                    DatabaseDescriptionReceived = true;
                     for (const auto& storagePool : domainDescription->Description.GetStoragePools()) {
                         TString storagePoolName = storagePool.GetName();
                         DatabaseStoragePools.emplace(storagePoolName);
@@ -2400,6 +2402,9 @@ public:
             auto itVDiskStateResponse = VDiskStateResponse.find(nodeId);
             if (itVDiskStateResponse != VDiskStateResponse.end()) {
                 if (itVDiskStateResponse->second.Error("NodeDisconnected")) {
+                    if (FallbackToWhiteboard) {
+                        AddProblem("wb-incomplete-disks");
+                    }
                     VDiskRequestDone();
                 }
             }
@@ -2408,6 +2413,9 @@ public:
             auto itPDiskStateResponse = PDiskStateResponse.find(nodeId);
             if (itPDiskStateResponse != PDiskStateResponse.end()) {
                 if (itPDiskStateResponse->second.Error("NodeDisconnected")) {
+                    if (FallbackToWhiteboard) {
+                        AddProblem("wb-incomplete-disks");
+                    }
                     PDiskRequestDone();
                 }
             }
@@ -2416,6 +2424,9 @@ public:
             auto itBSGroupStateResponse = BSGroupStateResponse.find(nodeId);
             if (itBSGroupStateResponse != BSGroupStateResponse.end()) {
                 if (itBSGroupStateResponse->second.Error("NodeDisconnected")) {
+                    if (FallbackToWhiteboard) {
+                        AddProblem("wb-incomplete-groups");
+                    }
                     BSGroupRequestDone();
                 }
             }
@@ -2606,6 +2617,21 @@ public:
             return;
         }
         ApplyEverything();
+        const bool databaseUnknown = Database && !DatabaseDescriptionReceived;
+        if (databaseUnknown) {
+            AddProblem("no-database-info");
+        }
+        if (FoundGroups != 0) {
+            if (NeedFilter || databaseUnknown) {
+                AddProblem("filter-not-applied");
+            }
+            if (NeedGroup) {
+                AddProblem("group-not-applied");
+            }
+            if (NeedSort) {
+                AddProblem("sort-not-applied");
+            }
+        }
         ApplyLimitForced(); // in case we had a problem and don't want to return too much data
         NKikimrViewer::TStorageGroupsInfo json;
         json.SetVersion(Viewer->GetCapabilityVersion("/storage/groups"));

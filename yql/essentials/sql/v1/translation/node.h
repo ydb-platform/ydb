@@ -774,7 +774,6 @@ struct TEncoding {
 struct TGeneratedColumn {
     TString ContextPrefix;
     TString ExprBody;
-    TPosition ExprPosition;
     bool Stored = false;
 };
 

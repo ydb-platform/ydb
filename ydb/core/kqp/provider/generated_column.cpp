@@ -121,7 +121,9 @@ void RestoreGeneratedPositions(TAstNode& root, const TPosition& expressionPositi
             continue;
         }
 
-        node->SetPosition(RestoreGeneratedPosition(node->GetPosition(), expressionPosition));
+        if (node->GetPosition()) {
+            node->SetPosition(RestoreGeneratedPosition(node->GetPosition(), expressionPosition));
+        }
         if (node->IsList()) {
             const auto children = node->GetChildren();
             pending.insert(pending.end(), children.begin(), children.end());

@@ -54,7 +54,7 @@ def test_deploy_actor_system_override(tmp_path, monkeypatch, tiny_mode, actor_sy
 
 
 @pytest.mark.parametrize('external', [True, False])
-def test_deploy_actor_override_preserves_custom_yaml(tmp_path, monkeypatch, external):
+def test_deploy_config_overrides_preserve_custom_yaml(tmp_path, monkeypatch, external):
     monkeypatch.setenv('YDB_GRPC_ENABLE_TLS', 'false')
     arguments = EmptyArguments()
     arguments.ydb_working_dir = str(tmp_path)
@@ -75,7 +75,11 @@ def test_deploy_actor_override_preserves_custom_yaml(tmp_path, monkeypatch, exte
 
     with mock.patch.object(cmds, 'KiKiMR', side_effect=ConfigurationCaptured) as cluster:
         with pytest.raises(ConfigurationCaptured):
-            cmds.deploy(arguments, actor_system_config={'use_auto_config': True, 'cpu_count': 1})
+            cmds.deploy(
+                arguments,
+                actor_system_config={'use_auto_config': True, 'cpu_count': 1},
+                table_service_config={'enable_strict_serializable_isolation': True},
+            )
     cluster.call_args.args[0].write_proto_configs(str(configs))
     assert target.read_text() == original
 

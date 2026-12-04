@@ -1,13 +1,23 @@
 # -*- coding: utf-8 -*-
 import argparse
+import os
+
 from ydb.public.tools.lib import cmds
 
 
 def deploy_local(arguments):
-    cmds.deploy(arguments, actor_system_config={
-        "use_auto_config": True,
-        "cpu_count": cmds.available_cpu_count(),
-    })
+    table_service_config = None
+    if os.getenv('YDB_ENABLE_STRICT_SERIALIZABLE_ISOLATION') == 'true':
+        table_service_config = {'enable_strict_serializable_isolation': True}
+
+    cmds.deploy(
+        arguments,
+        actor_system_config={
+            "use_auto_config": True,
+            "cpu_count": cmds.available_cpu_count(),
+        },
+        table_service_config=table_service_config,
+    )
 
 
 if __name__ == '__main__':

@@ -20,6 +20,7 @@ namespace NYql {
 
 namespace {
 
+constexpr TStringBuf SelectPrefix = "SELECT ";
 constexpr TStringBuf GeneratedSourceClause = " FROM `__yql_generated_column_source`";
 
 TString AssembleBatchQuery(TConstArrayRef<TString> exprBodies, TStringBuf sourceClause) {
@@ -42,7 +43,7 @@ TString AssembleBatchQuery(TConstArrayRef<TString> exprBodies, TStringBuf source
 }   // namespace
 
 TString AssembleGeneratedQuery(const TString& exprBody) {
-    return TStringBuilder() << "SELECT " << exprBody << " FROM `__yql_generated_column_source`;";
+    return TStringBuilder() << SelectPrefix << exprBody << GeneratedSourceClause << ';';
 }
 
 TString AssembleGeneratedQuery(TConstArrayRef<TString> exprBodies) {
@@ -100,8 +101,36 @@ namespace {
 
 using namespace NNodes;
 
+TPosition RestoreGeneratedPosition(const TPosition& position, const TPosition& expressionPosition) {
+    if (position.Row <= 1) {
+        constexpr ui32 firstColumn = SelectPrefix.size() + 1;
+        const ui32 offset = position.Column > firstColumn ? position.Column - firstColumn : 0;
+        return TPosition(expressionPosition.Column + offset, expressionPosition.Row, expressionPosition.File);
+    }
+
+    return TPosition(position.Column, expressionPosition.Row + position.Row - 1, expressionPosition.File);
+}
+
+void RestoreGeneratedPositions(TAstNode& root, const TPosition& expressionPosition) {
+    THashSet<const TAstNode*> visited;
+    TVector<TAstNode*> pending{&root};
+    while (!pending.empty()) {
+        auto* node = pending.back();
+        pending.pop_back();
+        if (!visited.insert(node).second) {
+            continue;
+        }
+
+        node->SetPosition(RestoreGeneratedPosition(node->GetPosition(), expressionPosition));
+        if (node->IsList()) {
+            const auto children = node->GetChildren();
+            pending.insert(pending.end(), children.begin(), children.end());
+        }
+    }
+}
+
 TExprNode::TPtr CompileText(const TString& sqlText, TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder,
-    const IModuleResolver::TPtr& moduleResolver)
+    const IModuleResolver::TPtr& moduleResolver, const TPosition& expressionPosition)
 {
     auto translationSettings = settingsBuilder.Build(ctx);
     translationSettings.Mode = NSQLTranslation::ESqlMode::LIMITED_VIEW;
@@ -114,6 +143,10 @@ TExprNode::TPtr CompileText(const TString& sqlText, TExprContext& ctx, NKikimr::
     ctx.IssueManager.AddIssues(queryAst.Issues);
     if (!queryAst.IsOk()) {
         return nullptr;
+    }
+
+    if (expressionPosition) {
+        RestoreGeneratedPositions(*queryAst.Root, expressionPosition);
     }
 
     TExprNode::TPtr queryGraph;
@@ -402,9 +435,9 @@ bool EmitOutOfRowError(const TGeneratedFindings& findings, bool readsDataIsSubqu
 // everything that is not a scalar expression over the row
 TExprNode::TPtr CompileScalarExpr(const TString& sqlText, const TDiagnostics& diagnostics, EColumnExpressionKind kind,
     TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder,
-    const IModuleResolver::TPtr& moduleResolver)
+    const IModuleResolver::TPtr& moduleResolver, const TPosition& expressionPosition = {})
 {
-    auto queryGraph = CompileText(sqlText, ctx, settingsBuilder, moduleResolver);
+    auto queryGraph = CompileText(sqlText, ctx, settingsBuilder, moduleResolver, expressionPosition);
     if (!queryGraph) {
         ctx.AddError(TIssue(diagnostics.CompileFailure));
         return nullptr;
@@ -523,10 +556,22 @@ bool ValidateDefaultColumnReferences(const TExprNode& lambda, const TString& col
 }   // namespace
 
 TExprNode::TPtr CompileGeneratedExpr(const TString& sqlText, const TString& columnName, TExprContext& ctx,
-    NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver)
+    NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver,
+    const TPosition& expressionPosition)
 {
-    // The generated envelope reads the table the column belongs to
-    return CompileScalarExpr(sqlText, GeneratedDiagnostics(columnName), EColumnExpressionKind::Generated, ctx, settingsBuilder, moduleResolver);
+    auto lambda = CompileScalarExpr(sqlText, GeneratedDiagnostics(columnName), EColumnExpressionKind::Generated,
+        ctx, settingsBuilder, moduleResolver, expressionPosition);
+    if (!lambda) {
+        return nullptr;
+    }
+
+    if (const auto in = FindNode(lambda->TailPtr(), [](const TExprNode::TPtr& node) { return TCoSqlIn::Match(node.Get()); })) {
+        ctx.AddError(TIssue(ctx.GetPosition(in->Pos()), TStringBuilder()
+            << "IN is not allowed in generated column expressions (column " << columnName << ')'));
+        return nullptr;
+    }
+
+    return lambda;
 }
 
 TMaybe<TVector<TExprNode::TPtr>> CompileGeneratedExprs(const TString& sqlText, TConstArrayRef<TString> columnNames,

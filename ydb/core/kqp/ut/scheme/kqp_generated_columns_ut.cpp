@@ -12,6 +12,7 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
 
 #include <library/cpp/json/json_reader.h>
+#include <yql/essentials/public/langver/yql_langver.h>
 
 namespace NKikimr::NKqp {
 
@@ -1444,6 +1445,27 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         });
     }
 
+    Y_UNIT_TEST_TWIN(InOperatorRejected, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        const TString error = "IN is not allowed in generated column expressions";
+        CheckGeneratedColumnsRejected({
+            {GeneratedColumnDDL("IF(k IN (1, 2), 1, 0)", "", mode), error},
+            {GeneratedColumnDDL("IF(k NOT IN (1, 2), 1, 0)", "", mode), error},
+            {GeneratedColumnDDL("IF(k IN AsList(1, NULL), 1, 0)", "", mode), error},
+            {GeneratedColumnDDL("IF((($x) -> { RETURN $x IN (1, 2); })(k), 1, 0)", "", mode), error},
+            {GeneratedColumnDDL("IF(COALESCE(Nothing(OptionalType(TypeOf(k IN (1, 2)))), FALSE), 1, 0)", "", mode), error},
+        });
+    }
+
+    Y_UNIT_TEST_TWIN(InOperatorRejectedByTableApi, Stored) {
+        TKikimrRunner kikimr(TKikimrSettings(GeneratedColumnsAppConfig()).SetWithSampleTables(false));
+        auto session = kikimr.GetTableClient().CreateSession().ExtractValueSync().GetSession();
+        const auto ddl = GeneratedColumnDDL("IF(k IN AsList(1, NULL), 1, 0)", "", Stored ? "STORED" : "VIRTUAL");
+        const auto result = session.ExecuteSchemeQuery(ddl).ExtractValueSync();
+        UNIT_ASSERT(!result.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "IN is not allowed in generated column expressions");
+    }
+
     Y_UNIT_TEST(SelfReferenceRejected) {
         CheckGeneratedColumnRejected(R"(
             CREATE TABLE TestTable (
@@ -1652,8 +1674,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             {"-((k * 5 + a) / 2 % 3)", ""},
             {"CAST((CAST(k AS Uint32) << Uint8('1')) | (CAST(COALESCE(a, 0) AS Uint32) & 7u) AS Int32)", ""},
             {"CASE WHEN k > 0 THEN COALESCE(a, 0) ELSE -1 END", ""},
-            {"IF(a BETWEEN 1 AND 3 AND k NOT IN (2, 4), k, 0)", ""},
-            {"IF(k IN AsList(1, NULL), k, 0)", ""},
+            {"IF(a BETWEEN 1 AND 3 AND k != 2 AND k != 4, k, 0)", ""},
             {"COALESCE(Just(k), 0)", ""},
             {"AsStruct(AsStruct(k AS value, a AS optional_value) AS nested).nested.value", ""},
             {"AsTuple(a, k).1", ""},
@@ -1665,10 +1686,36 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             {"ListFold(AsList(k, k + 1), 0, ($item, $sum) -> { RETURN $item + $sum; })", ""},
             {"(($x, $offset) -> { RETURN (($x) -> { RETURN $x + $offset; })($x + 1); })(COALESCE(a, 0), k)", ""},
             {"CAST(Length(Substring(s || 'x', 0u, 3u)) AS Int32)", ""},
+            {"IF(s = 'IN', 1, 0)", ""},
             {"CAST(Unicode::ToLower(CAST(s AS Utf8)) AS Int32)", ""},
             {"k + 1", "PRAGMA AnsiInForEmptyOrNullableItemsCollections;\n"},
             {"k + 1", "$unused = SELECT MAX(a) FROM OtherTable;\n"},
         }, Stored ? "STORED" : "VIRTUAL");
+    }
+
+    Y_UNIT_TEST_TWIN(PureBuiltinsAndTypeOfAccepted, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        auto config = GeneratedColumnsAppConfig();
+        config.MutableTableServiceConfig()->SetDefaultLangVer(NYql::MakeLangVersion(2025, 4));
+
+        const TString ddl = TStringBuilder() << R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL,
+                s String,
+                first_byte Uint8 GENERATED ALWAYS AS (ByteAt(s, 0u)) )" << mode << R"(,
+                x_position Uint32 GENERATED ALWAYS AS (Find(s, 'x')) )" << mode << R"(,
+                nonzero Int32 GENERATED ALWAYS AS (NULLIF(k, 0)) )" << mode << R"(,
+                type_only Uint64 GENERATED ALWAYS AS (
+                    COALESCE(Nothing(OptionalType(TypeOf(RandomNumber(k)))), 42ul)
+                ) )" << mode << R"(,
+                distinct_count Uint64 GENERATED ALWAYS AS (ListLength(ListUniqStable(AsList(k, k, k + 1)))) )" << mode << R"(,
+                PRIMARY KEY (k)
+            );
+        )";
+        TTestFixture fixture(ddl, "", config);
+        fixture.Exec("UPSERT INTO TestTable (k, s) VALUES (0, 'axb'), (1, '');");
+        fixture.Check("SELECT k, first_byte, x_position, nonzero, type_only, distinct_count FROM TestTable ORDER BY k;",
+            "[[0;[97u];[1u];#;[42u];[2u]];[1;#;#;[1];[42u];[2u]]]");
     }
 
     Y_UNIT_TEST_TWIN(JsonExistsIsRowDeterministic, Stored) {
@@ -1710,6 +1757,36 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             );
         )";
         CheckGeneratedColumnRejected(ddl, "no determinism contract for PostgreSQL operation", GeneratedColumnsPgAppConfig());
+    }
+
+    Y_UNIT_TEST_TWIN(UnreviewedPgUniquenessRejected, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        const TString ddl = TStringBuilder() << R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL,
+                lhs PgText,
+                rhs PgText,
+                v Uint64 GENERATED ALWAYS AS (ListLength(ListUniqStable(AsList(lhs, rhs)))) )" << mode << R"(,
+                PRIMARY KEY (k)
+            );
+        )";
+        CheckGeneratedColumnRejected(ddl, "no determinism contract for PostgreSQL operation UniqStable", GeneratedColumnsPgAppConfig());
+    }
+
+    Y_UNIT_TEST(DeterminismErrorUsesDdlPosition) {
+        CheckGeneratedColumnsRejected({
+            {R"(CREATE TABLE TestTable (
+    k Int32 NOT NULL,
+    v Int32 GENERATED ALWAYS AS (CAST(RandomNumber(k) AS Int32)) STORED,
+    PRIMARY KEY (k)
+);)", ":3:39: Error: Generated column v expression must be deterministic"},
+            {R"(CREATE TABLE TestTable (
+    k Int32 NOT NULL,
+    v Int32 GENERATED ALWAYS AS (k +
+        CAST(RandomNumber(k) AS Int32)) VIRTUAL,
+    PRIMARY KEY (k)
+);)", ":4:14: Error: Generated column v expression must be deterministic"},
+        });
     }
 
     Y_UNIT_TEST_TWIN(JsonExistsChecksPassingExpressions, Stored) {

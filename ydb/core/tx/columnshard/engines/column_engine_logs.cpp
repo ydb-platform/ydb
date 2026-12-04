@@ -710,6 +710,12 @@ std::shared_ptr<TCleanupPortionsColumnEngineChanges> TColumnEngineForLogs::Start
     return changes;
 }
 
+NActualizer::TTieringProcessContext TColumnEngineForLogs::CreateActualizationContext(
+    const std::shared_ptr<NDataLocks::TManager>& locks, ui64 memoryLimit) const {
+    return NActualizer::TTieringProcessContext(
+        memoryLimit, TSaverContext(StoragesManager), locks, GetVersionedIndex(), SignalCounters, ActualizationController);
+}
+
 std::vector<std::shared_ptr<TTTLColumnEngineChanges>> TColumnEngineForLogs::StartTtl(const THashMap<TInternalPathId, TTiering>& pathEviction,
     const std::shared_ptr<NDataLocks::TManager>& dataLocksManager, const ui64 memoryUsageLimit) noexcept {
     YDB_LOG_VERIFY(dataLocksManager);
@@ -813,6 +819,9 @@ bool TColumnEngineForLogs::ErasePortion(const TPortionInfo& portionInfo) {
         return false;
     } else {
         Y_ABORT_UNLESS(spg.ErasePortion(portion));
+        if (PortionErasedCallback) {
+            PortionErasedCallback(portion);
+        }
         return true;
     }
 }

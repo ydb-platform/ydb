@@ -16,6 +16,8 @@
 #include <ydb/core/tx/columnshard/counters/engine_logs.h>
 #include <ydb/core/tx/columnshard/data_accessor/manager.h>
 
+#include <functional>
+
 namespace NKikimr::NArrow {
 struct TSortDescription;
 }
@@ -187,6 +189,12 @@ public:
         const std::shared_ptr<NDataLocks::TManager>& dataLocksManager) noexcept override;
     std::shared_ptr<TCleanupTablesColumnEngineChanges> StartCleanupTables(
         const THashSet<TInternalPathId>& pathsToDrop, const std::shared_ptr<NDataLocks::TManager>& dataLocksManager) noexcept override;
+
+    bool IsActualizationStarted() const {
+        return ActualizationStarted;
+    }
+
+    NActualizer::TTieringProcessContext CreateActualizationContext(const std::shared_ptr<NDataLocks::TManager>& locks, ui64 memoryLimit) const;
     std::vector<std::shared_ptr<TTTLColumnEngineChanges>> StartTtl(const THashMap<TInternalPathId, TTiering>& pathEviction,
         const std::shared_ptr<NDataLocks::TManager>& locksManager, const ui64 memoryUsageLimit) noexcept override;
 
@@ -283,10 +291,15 @@ public:
         GetGranulePtrVerified(portion->GetPathId())->ModifyPortionOnComplete(portion, modifier);
     }
 
+    void SetPortionErasedCallback(std::function<void(ui64)> callback) {
+        PortionErasedCallback = std::move(callback);
+    }
+
     void AppendPortion(const std::shared_ptr<TPortionDataAccessor>& portionInfo);
     void AppendPortion(const std::shared_ptr<TPortionInfo>& portionInfo);
 
 private:
+    std::function<void(ui64)> PortionErasedCallback;
     ui64 TabletId;
     std::map<TInstant, std::vector<TPortionInfo::TConstPtr>> CleanupPortions;
     std::shared_ptr<NColumnShard::TShardDataStats> DataStats;

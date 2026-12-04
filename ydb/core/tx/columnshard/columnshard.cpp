@@ -5,6 +5,7 @@
 #include "engines/column_engine_logs.h"
 #include "engines/writer/buffer/actor2.h"
 #include "hooks/abstract/abstract.h"
+#include "maintenance/move_data/coordinator.h"
 #include "resource_subscriber/actor.h"
 #include "transactions/locks/read_finished.h"
 
@@ -49,6 +50,7 @@ void TColumnShard::CleanupActors(const TActorContext& ctx) {
     for (auto&& i : ActorsToStop) {
         ctx.Send(i, new TEvents::TEvPoisonPill);
     }
+    MoveDataCoordinator->Stop(ctx);
     StopLocalDbBackup(ctx);
 
     StoragesManager->Stop();
@@ -121,6 +123,7 @@ void TColumnShard::TrySwitchToWork(const TActorContext& ctx) {
     if (DeferredPortionLoader.IsEnabled()) {
         StartDeferredPortionLoading(ctx);
     } else {
+        MoveDataCoordinator->OnAllPortionsLoaded(ctx);
         // the request for every portion takes long to build, so it is not part of the start
         ctx.Send(SelfId(), new TEvPrivate::TEvPrefetchPortionsMetadata());
     }
@@ -350,6 +353,7 @@ void TColumnShard::Handle(TEvPrivate::TEvPingSnapshotsUsage::TPtr& /*ev*/, const
 }
 
 void TColumnShard::Handle(TEvPrivate::TEvPeriodicWakeup::TPtr& ev, const TActorContext& ctx) {
+    MoveDataCoordinator->RequestStep(ctx);
     if (ev->Get()->Manual) {
         YDB_LOG_DEBUG("",
             {"event", "TEvPrivate::TEvPeriodicWakeup::MANUAL"},

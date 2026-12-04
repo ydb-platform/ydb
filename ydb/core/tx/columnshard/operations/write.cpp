@@ -72,9 +72,13 @@ void TWriteOperation::CommitOnExecute(
 
 void TWriteOperation::CommitOnComplete(TColumnShard& owner, const NOlap::TSnapshot& /*snapshot*/) const {
     Y_ABORT_UNLESS(Status == EOperationStatus::Prepared || InsertWriteIds.empty());
+    if (InsertWriteIds.empty()) {
+        return;
+    }
+    auto& index = owner.MutableIndexAs<NOlap::TColumnEngineForLogs>();
+    auto& granule = index.MutableGranuleVerified(PathId.InternalPathId);
     for (auto&& i : InsertWriteIds) {
-        owner.MutableIndexAs<NOlap::TColumnEngineForLogs>().MutableGranuleVerified(PathId.InternalPathId).CommitPortionOnComplete(i,
-            owner.MutableIndexAs<NOlap::TColumnEngineForLogs>());
+        granule.CommitPortionOnComplete(i, index);
     }
 }
 
@@ -155,9 +159,13 @@ void TWriteOperation::AbortOnExecute(TColumnShard& owner, NTabletFlatExecutor::T
 
 void TWriteOperation::AbortOnComplete(TColumnShard& owner) const {
     Y_ABORT_UNLESS(Status != EOperationStatus::Draft);
+    if (InsertWriteIds.empty()) {
+        return;
+    }
+    auto& index = owner.MutableIndexAs<NOlap::TColumnEngineForLogs>();
+    auto& granule = index.MutableGranuleVerified(PathId.InternalPathId);
     for (auto&& i : InsertWriteIds) {
-        owner.MutableIndexAs<NOlap::TColumnEngineForLogs>().MutableGranuleVerified(PathId.InternalPathId).AbortPortionOnComplete(i,
-            owner.MutableIndexAs<NOlap::TColumnEngineForLogs>());
+        granule.AbortPortionOnComplete(i, index);
     }
 }
 

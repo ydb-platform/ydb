@@ -1,6 +1,7 @@
 #include "find_empty_history_intervals.h"
 
 #include "intervals/exclude_portion_blobs.h"
+#include "intervals/persisted_blobs.h"
 
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/core/protos/tx_columnshard.pb.h>
@@ -169,32 +170,10 @@ bool ExcludePersistedBlobs(
     if (historyIntervals.Empty()) {
         return true;
     }
-    auto rows = [&] {
-        if constexpr (requires { typename TTable::StorageId; }) {
-            return db.Table<TTable>().Prefix(NOlap::NBlobOperations::TGlobal::DefaultStorageId).template Select<typename TTable::BlobId>();
-        } else {
-            return db.Table<TTable>().template Select<typename TTable::BlobId>();
-        }
-    }();
-    if (!rows.IsReady()) {
-        return false;
-    }
-    while (!rows.EndOfSet()) {
-        const auto serialized = rows.template GetValue<typename TTable::BlobId>();
-        TString error;
-        const auto blob = NOlap::TUnifiedBlobId::ParseFromString(serialized, &selector, error);
-        YDB_LOG_VERIFY(blob.IsValid(),
-            {"error", error},
-            {"blob", serialized});
-        historyIntervals.Exclude(blob.GetLogoBlobId());
-        if (historyIntervals.Empty()) {
-            return true;
-        }
-        if (!rows.Next()) {
-            return false;
-        }
-    }
-    return true;
+    return NFindEmptyHistoryIntervals::VisitPersistedBlobs<TTable>(db, selector, [&](const TLogoBlobID& id) {
+        historyIntervals.Exclude(id);
+        return !historyIntervals.Empty();
+    });
 }
 
 }   // namespace
@@ -275,19 +254,8 @@ TFindEmptyHistoryIntervalsContext BuildFindEmptyHistoryIntervalsContext(const TT
     TFindEmptyHistoryIntervalsContext result;
     result.TabletId = storageInfo.TabletID;
     result.TabletActorId = tabletActorId;
-    for (ui32 channel = FirstDataChannel; channel < storageInfo.Channels.size(); ++channel) {
-        const auto& history = storageInfo.Channels[channel].History;
-        for (size_t i = 0; i + 1 < history.size(); ++i) {
-            YDB_LOG_VERIFY(history[i].FromGeneration < history[i + 1].FromGeneration,
-                {"channel", channel});
-            const ui32 to = history[i + 1].FromGeneration;
-            if (to >= generation || to > requiredBarrierGeneration) {
-                break;
-            }
-            result.Intervals.emplace(NFindEmptyHistoryIntervals::THistoryIntervalKey{ channel, history[i].FromGeneration },
-                NFindEmptyHistoryIntervals::THistoryInterval{ to, history[i].GroupID });
-        }
-    }
+    result.Intervals = NFindEmptyHistoryIntervals::THistoryIntervals::Collect(
+        storageInfo, FirstDataChannel, generation ? Min(generation - 1, requiredBarrierGeneration) : 0);
     if (result.Intervals.empty()) {
         return result;
     }

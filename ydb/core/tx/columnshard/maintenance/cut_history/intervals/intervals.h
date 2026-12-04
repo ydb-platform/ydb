@@ -7,6 +7,10 @@
 #include <optional>
 #include <utility>
 
+namespace NKikimr {
+class TTabletStorageInfo;
+}
+
 namespace NKikimr::NColumnShard::NFindEmptyHistoryIntervals {
 
 struct THistoryIntervalKey {
@@ -29,25 +33,25 @@ private:
     ui64 TabletId;
     TIntervals Intervals;
 
+    TIntervals::const_iterator Find(const TLogoBlobID& blobId) const;
+
 public:
     // Intervals for each channel are disjoint half-open generation ranges from tablet history.
     THistoryIntervals(ui64 tabletId, TIntervals intervals);
 
+    static TIntervals Collect(const TTabletStorageInfo& storageInfo, ui32 firstChannel, ui32 maxEndGeneration);
+
+    bool Contains(const TLogoBlobID& id) const {
+        return Find(id) != Intervals.end();
+    }
+
     template <class TVisitor>
     void Exclude(const TLogoBlobID& blobId, std::optional<ui32> actualGroup, TVisitor&& onGroupMismatch) {
-        if (blobId.TabletID() != TabletId) {
+        auto it = Find(blobId);
+        if (it == Intervals.end()) {
             return;
         }
-        auto it = Intervals.upper_bound({ blobId.Channel(), blobId.Generation() });
-        if (it == Intervals.begin()) {
-            return;
-        }
-        --it;
-        const auto& [key, interval] = *it;
-        if (key.Channel != blobId.Channel() || blobId.Generation() >= interval.To) {
-            return;
-        }
-        const bool mismatch = actualGroup && *actualGroup != interval.Group;
+        const bool mismatch = actualGroup && *actualGroup != it->second.Group;
         Intervals.erase(it);
         if (mismatch) {
             onGroupMismatch();

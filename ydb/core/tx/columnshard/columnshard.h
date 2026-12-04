@@ -102,6 +102,8 @@ enum EEv {
     EvLocalDbBackupProgress,
 
     EvFindEmptyHistoryIntervalsScanFinished,
+    EvMoveDataBatch,
+    EvMoveDataPoke,
 
     EvEnd
 };

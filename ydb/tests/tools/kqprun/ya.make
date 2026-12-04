@@ -9,6 +9,10 @@ ELSE()
     ENDIF()
 ENDIF()
 
+IF (OS_LINUX)
+    LDFLAGS(-Wl,--strip-debug)
+ENDIF()
+
 SRCS(
     kqprun.cpp
 )

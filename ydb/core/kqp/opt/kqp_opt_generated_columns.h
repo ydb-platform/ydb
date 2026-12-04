@@ -69,9 +69,9 @@ TBuildWriteInputResult ExtendInputRowsWithStoredGeneratedColumns(const NYql::NNo
     const NYql::NNodes::TExprBase& input, const NYql::NNodes::TCoAtomList& inputColumns,
     const NYql::TKikimrTableDescription& table, NYql::TPositionHandle pos, NYql::TExprContext& ctx, bool generatedLookup);
 
-// Applies DEFAULT lambdas to empty structs and builds members without projecting the input row.
+// Applies DEFAULT lambdas to empty structs, using rowArg as a dependency for row-volatile nodes.
 TVector<NYql::NNodes::TExprBase> BuildDefaultExpressionMembers(
     const NYql::NNodes::TCoAtomList& defaultExprColumns, const NYql::TKikimrTableDescription& table,
-    NYql::TPositionHandle pos, NYql::TExprContext& ctx);
+    const NYql::NNodes::TCoArgument& rowArg, NYql::TPositionHandle pos, NYql::TExprContext& ctx);
 
 }   // namespace NKikimr::NKqp::NOpt

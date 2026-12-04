@@ -1838,8 +1838,10 @@ TMaybe<TColumnOptions> ColumnOptions(const TRule_column_schema& node, TSqlTransl
                     TSqlExpression expr(ctx);
                     // TODO: We need to refact it
                     auto legacyNotNullLastValue = ctx.Context().DisableLegacyNotNull;
+                    const bool wasDefaultExpression = std::exchange(ctx.Context().Settings.IsDefaultExpression, true);
                     Y_DEFER {
                         ctx.Context().DisableLegacyNotNull = legacyNotNullLastValue;
+                        ctx.Context().Settings.IsDefaultExpression = wasDefaultExpression;
                     };
                     ctx.Context().DisableLegacyNotNull = true;
 

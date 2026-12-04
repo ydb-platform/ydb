@@ -16,12 +16,15 @@ The `DEFAULT` option is supported:
 
 * Only for [row-oriented](../../../../concepts/datamodel/table.md#row-oriented-tables) tables.
 * With literals and constant expressions that can be evaluated when the table is created or altered.
+* With runtime expressions when `EnableDefaultFromExpression` is enabled.
 
 {% endnote %}
 
 Allows you to set a default value for the column. If no value is specified for this column when inserting a row, the specified default value will be used. The default value must match the data type of the column.
 
-For example, `DEFAULT` can contain `2 + 2` or `CAST(2 + 2 AS Uint32)`. The evaluated value is stored in the table schema; the expression is not evaluated again when a row is inserted.
+For example, YDB evaluates a constant `DEFAULT` such as `2 + 2` or `CAST(2 + 2 AS Uint32)` and stores the result in the table schema.
+
+When a runtime `DEFAULT` supplies a value, YDB evaluates each random generator (`Random()`, `RandomNumber()`, or `RandomUuid()`) once per inserted row, including calls with constant arguments such as `RandomUuid(1)`. YDB materializes the result once for that row and uses the same value in the table, secondary indexes, stored generated columns, and `RETURNING`. Time functions such as `CurrentUtcTimestamp()` and `Now()` retain statement scope.
 
 The `DEFAULT false NOT NULL` construct is not allowed due to ambiguity of interpretation. In this case, use `(DEFAULT false, NOT NULL)` or `NOT NULL DEFAULT false`.
 

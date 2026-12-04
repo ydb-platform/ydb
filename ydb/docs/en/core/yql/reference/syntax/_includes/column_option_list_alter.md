@@ -16,12 +16,15 @@ The `DEFAULT` option is supported:
 
 * Only for [row](../../../../concepts/datamodel/table.md#row-oriented-tables) tables.
 * With literals and constant expressions that can be evaluated when the table is created or altered.
+* With runtime expressions when `EnableDefaultFromExpression` is enabled.
 
 {% endnote %}
 
 Sets a default value for the column. If no value is specified for this column when inserting a row, the specified default value is used. The default value must match the column's data type.
 
-For example, `DEFAULT` can contain `2 + 2` or `CAST(2 + 2 AS Uint32)`. The evaluated value is stored in the table schema; the expression is not evaluated again when a row is inserted.
+For example, YDB evaluates a constant `DEFAULT` such as `2 + 2` or `CAST(2 + 2 AS Uint32)` and stores the result in the table schema.
+
+Runtime expressions set by `SET DEFAULT` follow the same [evaluation rules as `CREATE TABLE`](../create_table/index.md).
 
 ### NOT NULL
 

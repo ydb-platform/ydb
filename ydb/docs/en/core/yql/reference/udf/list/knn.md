@@ -110,17 +110,11 @@ The `ToBinaryStringBit` function maps coordinates that are greater than `0` to `
 
 {% if backend_name == "YDB" %}
 
-### Text embeddings with Knn::ApplyRemoteEmbedder {#applyremoteembedder}
+### Text embedder {#applyremoteembedder}
 
-`Knn::ApplyRemoteEmbedder` converts text to an embedding, a numeric vector that represents its meaning. It calls a remote model from a YQL query. Use the scalar form for one search phrase and the batch form for a table of documents. The service must support the [OpenAI Embeddings API](https://developers.openai.com/api/reference/resources/embeddings/methods/create).
+`ApplyRemoteEmbedder` calls a remote model from YQL to convert text into numeric vectors for vector search. Use the scalar form for one search phrase and the batch form for a table of documents. The service must support the [OpenAI Embeddings API](https://developers.openai.com/api/reference/resources/embeddings/methods/create). See the [text embedding examples](#applyremoteembedder-examples).
 
-Set `Model` to a model ID supported by the service. For `BaseUrl`, supply an absolute  HTTPS URL reachable from the database nodes, with an optional port and path prefix. The UDF rejects URLs with embedded credentials, a query string (including API version parameters), or a fragment. It always appends `/embeddings` to the base path. For example, with `https://api.openai.com/v1`, it sends a JSON `POST` to `/v1/embeddings` and requests `float` coordinates.
-
-Store the service's API token in a schema secret using [`CREATE SECRET`](../../syntax/create-secret.md). Pass its absolute path as a `String` literal in `AuthSecretName`. {{ ydb-short-name }} adds the `Bearer` prefix when it sends the token. The user running the query needs the [`SELECT ROW` permission on the secret](../../../../concepts/datamodel/secrets.md#secret_access).
-
-#### Embed a single text {#applyremoteembedder-scalar}
-
-Pass the text as a `String` to get a structure with the vector and the request status.
+#### Scalar signature {#applyremoteembedder-scalar}
 
 ```text
 Knn::ApplyRemoteEmbedder(
@@ -129,18 +123,7 @@ Knn::ApplyRemoteEmbedder(
 ) -> Struct<Embedding: String, Status: Uint32>
 ```
 
-This query embeds a search phrase and sets a 30-second timeout per attempt. The examples use the token stored at `/Root/embedder_token`.
-
-```yql
-SELECT Knn::ApplyRemoteEmbedder(
-    'How do I reset my password?', 'text-embedding-3-small',
-    'https://api.openai.com/v1', '/Root/embedder_token', 30u AS Timeout
-) AS result;
-```
-
-#### Embed rows in batches {#applyremoteembedder-batch}
-
-Each input row must have exactly two fields. `Text` is the `String` sent to the model. `PassThrough` can have any type `T` and stays in {{ ydb-short-name }}. Use it to carry a document ID or other metadata. The function matches each vector to its input row by the `index` in the service response.
+#### Batch signature {#applyremoteembedder-batch}
 
 ```text
 Knn::ApplyRemoteEmbedder(
@@ -150,44 +133,41 @@ Knn::ApplyRemoteEmbedder(
 ) -> Stream<Struct<Embedding: String, PassThrough: T, Status: Uint32>>
 ```
 
-The following query reads the `Utf8?` column `fact` from the [`Facts` table](#exact-vector-search-examples-create) and skips rows where `fact` is `NULL`. The cast produces a `String?`, and [`Unwrap`](../../builtins/basic.md#unwrap) extracts the `String` required for `Text`.
+#### Common parameters {#applyremoteembedder-options}
 
-`PROCESS ... USING` passes the rows to the function through `TableRows()`. The final `SELECT` returns each successful embedding with its fact ID. Queries can use the short name `ApplyRemoteEmbedder`. In a view definition, use `Knn::ApplyRemoteEmbedder`.
+Set `Model` to a model ID supported by the service. In `BaseUrl`, supply an absolute HTTPS URL reachable from the database nodes. The URL can include a port and a path prefix. The function rejects URLs with embedded credentials, a query string (including API version parameters), or a fragment.
 
-```yql
-$input = SELECT
-    Unwrap(CAST(fact AS String)) AS Text,
-    id AS PassThrough
-FROM Facts
-WHERE fact IS NOT NULL;
-
-$results = PROCESS $input
-    USING ApplyRemoteEmbedder(
-        TableRows(), 'text-embedding-3-small', 'https://api.openai.com/v1',
-        '/Root/embedder_token', 16u
-    );
-
-SELECT PassThrough AS id, Embedding
-FROM $results
-WHERE Status BETWEEN 200u AND 299u;
-```
-
-#### Request options {#applyremoteembedder-options}
+Store the service's API token in a schema secret using [`CREATE SECRET`](../../syntax/create-secret.md). Pass its absolute path as a `String` literal in `AuthSecretName`. {{ ydb-short-name }} adds the `Bearer` prefix when it sends the token. The user running the query needs the [`SELECT ROW` permission on the secret](../../../../concepts/datamodel/secrets.md#secret_access).
 
 Omitting a trailing `Uint32?` argument uses its default value.
 
 | Argument | Default | Effect |
 | --- | --- | --- |
-| `BatchSize` (batch form) | `32` | Maximum rows per request. Use a positive value. A batch holds at most 1,024 rows and 1 MiB of estimated input, including row overhead and measurable `PassThrough` data. |
-| `MaxTokensPerSecond` (batch form) | `0` (unlimited) | Target number of input tokens per second for each stream. The function estimates one token per input byte, with a minimum of one per text. A higher `usage.prompt_tokens` count can delay the next request or [cause the batch to return `502`](#applyremoteembedder-results). |
 | `MaxRetries` | `5` | Number of additional attempts after a transport error or HTTP `408`, `429`, or `5xx`. Use `0` for one attempt. |
 | `Timeout` | `60` | Positive timeout in seconds for each HTTP attempt. For one scalar call or one batch, all attempts and waits share a deadline of twice this value. |
 
+#### Input and batch parameters
+
+The scalar form takes the input text as `Text` of type `String`. In the batch form, each row in `InputStream` must contain exactly two fields. `Text` is the `String` sent to the model. `PassThrough` can have any type `T` and stays in {{ ydb-short-name }}. Use it to carry a document ID or other metadata.
+
+| Argument | Default | Effect |
+| --- | --- | --- |
+| `BatchSize` | `32` | Maximum rows per request. Use a positive value. |
+| `MaxTokensPerSecond` | `0` (unlimited) | Target number of input tokens per second for each stream. |
+
+#### Implementation details
+
+The function appends `/embeddings` to the base path and sends a JSON `POST` request for `float` coordinates. For example, the base URL `https://api.openai.com/v1` yields the path `/v1/embeddings`.
+
+A batch holds at most 1,024 rows and 1 MiB of estimated input, including row overhead and measurable `PassThrough` data. The function matches each vector to its input row by the `index` in the service response.
+
 If the UDF cannot estimate the size of a `PassThrough` value, as with a dictionary (`Dict`), it sends that row in a batch of its own regardless of `BatchSize`. Pass a small document ID for predictable batching.
 
-#### Results and errors {#applyremoteembedder-results}
+When rate limiting is enabled, the function estimates one token per input byte, with a minimum of one per text. A higher `usage.prompt_tokens` count can delay the next request or [cause the batch to return `502`](#applyremoteembedder-results).
 
-On success, `Status` contains the HTTP `2xx` status and `Embedding` contains a [binary `Float` vector](#functions-convert-format). You can write it directly to a `String` column, pass it to a [distance function](#functions-distance), or inspect its coordinates with `Knn::FloatFromBinaryString`.
+##### Results and errors {#applyremoteembedder-results}
+
+On success, `Status` contains the HTTP `2xx` status and `Embedding` contains a [binary `Float` vector](#functions-convert-format). You can write it directly to a `String` column, pass it to a [distance function](#functions-distance), or inspect its coordinates with `FloatFromBinaryString`.
 
 On a failed request, `Embedding` is an empty string. A failed batch returns one row per input, each with its original `PassThrough` and the same `Status`.
 
@@ -467,6 +447,47 @@ SELECT * FROM AS_TABLE($facts)
 WHERE id IN $Ids
 ORDER BY Knn::CosineDistance(embedding, $TargetEmbeddingFloat)
 LIMIT $K;
+```
+
+{% endif %}
+
+{% if backend_name == "YDB" %}
+
+## Text embedding examples {#applyremoteembedder-examples}
+
+### Embed a search phrase
+
+This query embeds a search phrase and sets a 30-second timeout per attempt. The examples use the token stored at `/Root/embedder_token`.
+
+```yql
+SELECT Knn::ApplyRemoteEmbedder(
+    'How do I reset my password?', 'text-embedding-3-small',
+    'https://api.openai.com/v1', '/Root/embedder_token', 30u AS Timeout
+) AS result;
+```
+
+### Embed rows in batches
+
+The following query reads the `Utf8?` column `fact` from the [`Facts` table](#exact-vector-search-examples-create) and skips rows where `fact` is `NULL`. The cast produces a `String?`, and [`Unwrap`](../../builtins/basic.md#unwrap) extracts the `String` required for `Text`.
+
+`PROCESS ... USING` passes the rows to the function through `TableRows()`. The final `SELECT` returns each successful embedding with its fact ID. Queries can use the short name `ApplyRemoteEmbedder`. In a view definition, qualify the function name with the `Knn` module.
+
+```yql
+$input = SELECT
+    Unwrap(CAST(fact AS String)) AS Text,
+    id AS PassThrough
+FROM Facts
+WHERE fact IS NOT NULL;
+
+$results = PROCESS $input
+    USING ApplyRemoteEmbedder(
+        TableRows(), 'text-embedding-3-small', 'https://api.openai.com/v1',
+        '/Root/embedder_token', 16u
+    );
+
+SELECT PassThrough AS id, Embedding
+FROM $results
+WHERE Status BETWEEN 200u AND 299u;
 ```
 
 {% endif %}

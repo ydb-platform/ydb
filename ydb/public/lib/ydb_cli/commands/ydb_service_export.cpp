@@ -431,10 +431,6 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
         settings.Compression(Compression);
     }
 
-    if (CommonSourcePath) {
-        settings.SourcePath(CommonSourcePath);
-    }
-
     const bool encryption = EncryptionAlgorithm && EncryptionKey;
     if (encryption) {
         settings.SymmetricEncryption(EncryptionAlgorithm, EncryptionKey);
@@ -446,10 +442,19 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
     // So if we use it, then we can suppose that YDB already supports expanding of items.
     const bool expandItems = (!CommonDestinationPrefix || !ExclusionPatterns.empty());
     const bool relativeDatabase = !config.Database.empty() && !config.Database.StartsWith('/');
+    TString sourcePath = CommonSourcePath;
     if (expandItems && settings.Item_.empty()) {
+        // Use the same absolute root for listing and for the export request when the database is absolute.
+        if (sourcePath && !sourcePath.StartsWith('/') && config.Database.StartsWith('/')) {
+            NConsoleClient::AdjustPath(sourcePath, config);
+        }
         constexpr bool isFs = std::is_same_v<TSettings, NExport::TExportToFsSettings>;
         const TString rootPath = relativeDatabase ? TString(".") : config.Database;
-        settings.AppendItem(typename TSettings::TItem{.Src = CommonSourcePath ? CommonSourcePath : rootPath, .Dst = !encryption && !isFs ? CommonDestinationPrefix : TString{}});
+        settings.AppendItem(typename TSettings::TItem{.Src = sourcePath ? sourcePath : rootPath, .Dst = !encryption && !isFs ? CommonDestinationPrefix : TString{}});
+    }
+
+    if (sourcePath) {
+        settings.SourcePath(sourcePath);
     }
 
     const auto driver = CreateDriver(config);
@@ -465,7 +470,7 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
     if (expandItems) {
         ExpandItems(schemeClient, tableClient, settings, relativeDatabase ? TVector<TRegExMatch>{} : ExclusionPatterns, FilterAllSupportedSchemeObjects);
         if (relativeDatabase) {
-            TStringBuf sourceRoot = CommonSourcePath ? TStringBuf(CommonSourcePath) : TStringBuf(".");
+            TStringBuf sourceRoot = sourcePath ? TStringBuf(sourcePath) : TStringBuf(".");
             while (sourceRoot.ChopSuffix("/")) {
             }
             for (auto& item : settings.Item_) {

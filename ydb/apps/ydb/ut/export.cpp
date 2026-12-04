@@ -742,35 +742,24 @@ Y_UNIT_TEST_SUITE(ExportTest) {
     }
 
     Y_UNIT_TEST_F(ExcludeClientFilterSucceedsWithRootPathAndNoItems, TExportFixture) {
-        Service<TSchemeImpl>()
-            .ExpectListDirectory("/test_database/export-root")
-            .ExpectChild("/test_database/export-root", "keep", Ydb::Scheme::Entry::TABLE)
-            .ExpectChild("/test_database/export-root", "skip", Ydb::Scheme::Entry::TABLE);
+        const TString root = GetDatabase() + "/export-root";
+        for (const TString& rootArg : {root, TString("export-root")}) {
+            Service<TSchemeImpl>()
+                .ExpectListDirectory(root)
+                .ExpectChild(root, "keep", Ydb::Scheme::Entry::TABLE)
+                .ExpectChild(root, "skip", Ydb::Scheme::Entry::TABLE);
 
-        Service<TExportImpl>()
-            .ExpectBucket(TEST_BUCKET)
-            .ExpectS3Endpoint(TEST_S3_ENDPOINT)
-            .ExpectS3AccessKey("test-key")
-            .ExpectS3SecretKey("test-access-key")
-            .ExpectCommonSourcePrefix("/test_database/export-root")
-            .ExpectCommonDstPrefix("dst")
-            .ExpectItem("/test_database/export-root/keep", "dst/keep");
+            Service<TExportImpl>()
+                .ExpectBucket(TEST_BUCKET)
+                .ExpectS3Endpoint(TEST_S3_ENDPOINT)
+                .ExpectS3AccessKey("test-key")
+                .ExpectS3SecretKey("test-access-key")
+                .ExpectCommonSourcePrefix(root)
+                .ExpectCommonDstPrefix("dst")
+                .ExpectItem(root + "/keep", "dst/keep");
 
-        RunCli(
-            {
-                "-v",
-                "-e", GetEndpoint(),
-                "-d", GetDatabase(),
-                "export", "s3",
-                "--bucket", TEST_BUCKET,
-                "--s3-endpoint", TEST_S3_ENDPOINT,
-                "--access-key", "test-key",
-                "--secret-key", "test-access-key",
-                "--root-path", "/test_database/export-root",
-                "--destination-prefix", "dst",
-                "--exclude", "skip",
-            }
-        );
+            RunCli(ExportArgs({"--root-path", rootArg, "--exclude", "skip"}));
+        }
     }
 
     Y_UNIT_TEST_F(PassEncryptionKey, TExportFixture) {

@@ -60,7 +60,7 @@ protected:
     }
 
     TString NormalizeTopicPath(TStringBuf path) const {
-        return AppData()->PQConfig.GetTopicsAreFirstClassCitizen() && !path.StartsWith("sqs://")
+        return AppData()->PQConfig.GetTopicsAreFirstClassCitizen()
             ? this->Request_->NormalizePath(path)
             : TString(path);
     }

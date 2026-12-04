@@ -19,6 +19,7 @@ namespace NKikimr {
         const TActorId ParentId;
         TLogoBlobsSnapshot LogoBlobsSnapshot;
         NBarriers::TMemViewSnap BarriersMemViewSnap;
+        TIntrusivePtr<NGcOpt::TBarriersEssence> BarriersEssence;
         TReadBatcherCtxPtr BatcherCtx;
         const NKikimrBlobStorage::TEvVGet &Record;
         const bool ShowInternals;
@@ -51,6 +52,10 @@ namespace NKikimr {
                 wilsonSpan->Attribute("event", TEvBlobStorage::TEvVGet::ToString(BatcherCtx->OrigEv->Get()->Record));
             }
             Y_VERIFY_DEBUG_S(Result, QueryCtx->HullCtx->VCtx->VDiskLogPrefix);
+        }
+
+        void PrepareBarriers() {
+            BarriersEssence = NGcOpt::TBarriersEssence::Create(QueryCtx->HullCtx, std::move(BarriersMemViewSnap));
         }
 
         ui8 PDiskPriority() const {

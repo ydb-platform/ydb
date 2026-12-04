@@ -7,6 +7,7 @@
 namespace NKikimr {
 
     struct THullCtx;
+    struct THullDs;
     class TPDiskCtx;
     class TControlWrapper;
 
@@ -80,22 +81,12 @@ namespace NKikimr {
     ////////////////////////////////////////////////////////////////////////////
     class THugeBlobCtx;
     IActor *CreateDbStatActor(
-            const TIntrusivePtr<THullCtx> &hullCtx,
+            const THullDs &hullDs,
             const std::shared_ptr<THugeBlobCtx> &hugeBlobCtx,
             const TActorContext &ctx,
-            THullDsSnap &&fullSnap,
             const TActorId &parentId,
             TEvBlobStorage::TEvVDbStat::TPtr &ev,
             std::unique_ptr<TEvBlobStorage::TEvVDbStatResult> result);
-
-    IActor *CreateDbStatActor(
-            const TIntrusivePtr<THullCtx> &hullCtx,
-            const std::shared_ptr<THugeBlobCtx> &hugeBlobCtx,
-            const TActorContext &ctx,
-            THullDsSnap &&fullSnap,
-            const TActorId &parentId,
-            TEvGetLogoBlobIndexStatRequest::TPtr &ev,
-            std::unique_ptr<TEvGetLogoBlobIndexStatResponse> result);
 
     // Periodically collects and caches a weak, monitoring-only view of
     // VDisk-owned chunk space. Hull scanning is delegated to a batch-pool

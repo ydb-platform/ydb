@@ -110,7 +110,9 @@ namespace NKikimr {
     // TFreshIndex
     /////////////////////////////////////////////////////////////////////////////////////////
     template <class TKey, class TMemRec>
-    class TFreshIndex {
+    class TFreshIndex : public TAtomicRefCountWithDeleterInBatchPool<TFreshIndex<TKey, TMemRec>> {
+        using TBase = TAtomicRefCountWithDeleterInBatchPool<TFreshIndex<TKey, TMemRec>>;
+
     public:
         using TIdxKey = NFreshSegment::TIdxKey<TKey, TMemRec>;
         using TSkipList = NThreading::TSkipList<TIdxKey, typename TIdxKey::TLess, TTransparentMemoryPool>;
@@ -118,7 +120,8 @@ namespace NKikimr {
         class TIterator;
 
         TFreshIndex(TVDiskContextPtr vctx)
-            : LocalArena(TMemoryConsumer(vctx->FreshIndex), (8 << 20), TMemoryPool::TLinearGrow::Instance())
+            : TBase(TDeleteInBatchPool(vctx->ActorSystem))
+            , LocalArena(TMemoryConsumer(vctx->FreshIndex), (8 << 20), TMemoryPool::TLinearGrow::Instance())
             , Idx(LocalArena)
         {}
 
@@ -214,7 +217,7 @@ namespace NKikimr {
     public:
         using TSkipList = TFreshIndex<TKey, TMemRec>;
         using TPackedIndex = TFreshPackedIndex<TKey, TMemRec>;
-        using TIndex = std::variant<std::shared_ptr<const TSkipList>, std::shared_ptr<const TPackedIndex>>;
+        using TIndex = std::variant<TIntrusiveConstPtr<TSkipList>, std::shared_ptr<const TPackedIndex>>;
 
         struct TCutoff : TIntrusiveListItem<TCutoff> {
             explicit TCutoff(ui64 lsn)
@@ -224,7 +227,7 @@ namespace NKikimr {
             const ui64 Lsn;
         };
 
-        explicit TFreshIndexHandle(std::shared_ptr<const TSkipList> index)
+        explicit TFreshIndexHandle(TIntrusiveConstPtr<TSkipList> index)
             : Index(std::move(index))
         {}
 
@@ -264,14 +267,13 @@ namespace NKikimr {
             }
 
             const size_t available = NFreshSegment::TIndexPackingReservation::GetAvailableBytes();
-            if (!available || (cutoff == lastLsn && nodes > available / TPackedIndex::RecordBytes)) {
+            if (!available || (cutoff == lastLsn && TPackedIndex::GetPackedBytes(nodes, 0) > available)) {
                 return;
             }
 
             // Count first to allocate the final arrays directly and stop if they cannot fit.
             size_t records = 0;
             size_t highKeys = 0;
-            size_t bytes = 0;
             std::optional<NLogoBlobIndex::TLogoBlobIdHigh> previous;
             typename TSkipList::TIterator it(&skipList);
             for (it.SeekToFirst(); it.Valid(); it.Next()) {
@@ -279,16 +281,14 @@ namespace NKikimr {
                     continue;
                 }
                 ++records;
-                bytes += TPackedIndex::RecordBytes;
                 if constexpr (std::is_same_v<TKey, TKeyLogoBlob>) {
                     const NLogoBlobIndex::TLogoBlobIdHigh high(it.GetKey().LogoBlobID());
                     if (NLogoBlobIndex::StartsHighRun(high, previous)) {
                         ++highKeys;
-                        bytes += sizeof(NLogoBlobIndex::TRecHigh);
                         previous = high;
                     }
                 }
-                if (bytes > available) {
+                if (TPackedIndex::GetPackedBytes(records, highKeys) > available) {
                     return;
                 }
             }
@@ -297,7 +297,7 @@ namespace NKikimr {
                     return;
                 }
             }
-            NFreshSegment::TIndexPackingReservation reservation(bytes);
+            NFreshSegment::TIndexPackingReservation reservation(TPackedIndex::GetPackedBytes(records, highKeys));
             if (!reservation) {
                 return;
             }
@@ -381,7 +381,7 @@ namespace NKikimr {
             std::shared_ptr<TRopeArena> arena)
         : TBase(TDeleteInBatchPool(hullCtx->VCtx->ActorSystem))
         , HullCtx(hullCtx)
-        , Index(std::make_shared<TFreshIndex>(hullCtx->VCtx))
+        , Index(MakeIntrusive<TFreshIndex>(hullCtx->VCtx))
         , RopeData(std::in_place, hullCtx->VCtx, std::move(arena))
     {}
 

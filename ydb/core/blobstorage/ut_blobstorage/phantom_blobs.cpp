@@ -2,6 +2,7 @@
 #include <ydb/core/blobstorage/ut_blobstorage/lib/ut_helpers.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_config.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/base/hullbase_barrier.h>
+#include <ydb/core/blobstorage/vdisk/hulldb/fresh/fresh_segment.h>
 #include <ydb/core/blobstorage/vdisk/skeleton/blobstorage_syncfull.h>
 #include <ydb/core/blobstorage/vdisk/syncer/blobstorage_syncer_committer.h>
 #include <ydb/core/blobstorage/vdisk/syncer/syncer_job_actor.h>
@@ -12,6 +13,7 @@
 #include <ydb/core/blobstorage/vdisk/synclog/blobstorage_synclogformat.h>
 #include <ydb/core/blobstorage/vdisk/synclog/blobstorage_synclogmsgreader.h>
 
+#include <util/generic/scope.h>
 #include <util/random/random.h>
 
 #include <algorithm>
@@ -230,7 +232,7 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
         TestFullSyncKeepsInitialSnapshot(EFullSyncMode::Negotiated);
     }
 
-    Y_UNIT_TEST(FullSyncSnapshotKeepsInitialLogoBlobsAfterFreshCompaction) {
+    void CheckFullSyncLogoBlobsAfterFreshCompaction(ui32 postCaptureBlobs) {
         TTestCtxBase ctx({
             .NodeCount = 9,
             .Erasure = TBlobStorageGroupType::ErasureMirror3dc,
@@ -315,7 +317,10 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
             checkPage();
             UNIT_ASSERT(received && received < baseline.size());
 
-            const TVector<TLogoBlobID> keep{baseline.back()};
+            TVector<TLogoBlobID> keep{baseline.back()};
+            for (ui32 i = 0; i < postCaptureBlobs; ++i) {
+                keep.push_back(blobAt(initialBlobs + 2 + i));
+            }
             const auto updated = env.SyncQuery<TEvBlobStorage::TEvVCollectGarbageResult, TEvBlobStorage::TEvVCollectGarbage>(
                 queue, tablet, 1, 1, 0, false, 0, 0, false, &keep, nullptr, target, TInstant::Max());
             UNIT_ASSERT_VALUES_EQUAL(updated->Record.GetStatus(), NKikimrProto::OK);
@@ -331,12 +336,34 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
             UNIT_ASSERT_VALUES_EQUAL(freshData->Val(), emptyFreshBytes);
             const auto indexBytesWithRetiredBlobs = freshIndex->Val();
 
+            std::unique_ptr<IEventHandle> deleteSkipList;
+            Y_DEFER { env.Runtime->FilterFunction = {}; };
+            if (postCaptureBlobs) {
+                using TDeleter = TObjDeleterActor<TFreshIndex<TKeyLogoBlob, TMemRecLogoBlob>>;
+                env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+                    if (nodeId == targetActor.NodeId() && ev->GetTypeRewrite() == TEvents::TSystem::Bootstrap &&
+                            dynamic_cast<TDeleter*>(env.Runtime->GetActor(ev->GetRecipientRewrite()))) {
+                        UNIT_ASSERT(!deleteSkipList);
+                        deleteSkipList = std::move(ev);
+                        return false;
+                    }
+                    return true;
+                };
+            }
             bool sawBlocksPage = false;
             for (ui64 cookie = 1; !record.GetFinished() && cookie <= initialBlobs; ++cookie) {
                 record = fullSync.Request(targetActor, snapshotState, cookie, NKikimrBlobStorage::FullSyncPage)->Get()->Record;
                 checkPage();
                 if (!sawBlocksPage && record.GetStage() == NKikimrBlobStorage::Blocks) {
                     UNIT_ASSERT(!record.GetFinished());
+                    if (postCaptureBlobs) {
+                        env.Sim();
+                        env.Runtime->FilterFunction = {};
+                        UNIT_ASSERT_C(deleteSkipList, "FullSync must hand the sealed skiplist to BatchPool");
+                        UNIT_ASSERT_VALUES_EQUAL(freshIndex->Val(), indexBytesWithRetiredBlobs);
+                        env.Runtime->Send(std::move(deleteSkipList), targetActor.NodeId());
+                        env.Sim();
+                    }
                     UNIT_ASSERT_LT(freshIndex->Val(), indexBytesWithRetiredBlobs);
                     sawBlocksPage = true;
                 }
@@ -345,6 +372,14 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
             UNIT_ASSERT(record.GetFinished());
             UNIT_ASSERT_VALUES_EQUAL(received, baseline.size());
         });
+    }
+
+    Y_UNIT_TEST(FullSyncSnapshotKeepsInitialLogoBlobsAfterFreshCompaction) {
+        CheckFullSyncLogoBlobsAfterFreshCompaction(0);
+    }
+
+    Y_UNIT_TEST(FullSyncReleasesSealedLogoBlobIndexInBatchPool) {
+        CheckFullSyncLogoBlobsAfterFreshCompaction(NFreshSegment::MaxIndexPackingNodes);
     }
 
     Y_UNIT_TEST(FullSyncReadAfterDoesNotAcknowledge) {

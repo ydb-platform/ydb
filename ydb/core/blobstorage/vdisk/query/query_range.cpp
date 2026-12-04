@@ -20,7 +20,6 @@ namespace NKikimr {
         ui64 *CookiePtr;
         bool DirectionForward;
         ui32 Counter;
-        TIntrusivePtr<NGcOpt::TBarriersEssence> BarriersEssence;
 
         void Prepare() {
             const NKikimrBlobStorage::TRangeQuery &query = Record.GetRangeQuery();
@@ -44,7 +43,7 @@ namespace NKikimr {
                 BackwardIt.Seek(Last);
             }
 
-            BarriersEssence = NGcOpt::TBarriersEssence::Create(QueryCtx->HullCtx, std::move(BarriersMemViewSnap));
+            PrepareBarriers();
         }
 
         TLevelIndexRangeQueryViaBatcherBase(

@@ -1,7 +1,7 @@
 #include "query_stattablet.h"
 #include "query_statalgo.h"
 #include <ydb/core/blobstorage/vdisk/common/vdisk_response.h>
-#include <ydb/core/blobstorage/vdisk/hulldb/hull_ds_all_snap.h>
+#include <ydb/core/blobstorage/vdisk/hulldb/hull_ds_all.h>
 
 using namespace NKikimrServices;
 
@@ -38,17 +38,16 @@ namespace NKikimr {
             return NKikimrServices::TActivity::BS_LEVEL_INDEX_STAT_QUERY;
         }
 
-        TTabletStatActor(TIntrusivePtr<THullCtx> hullCtx,
+        TTabletStatActor(const THullDs &hullDs,
                          const TActorId &parentId,
-                         THullDsSnap &&fullSnap,
                          TEvBlobStorage::TEvVDbStat::TPtr &ev,
                          std::unique_ptr<TEvBlobStorage::TEvVDbStatResult> result)
             : TActorBootstrapped<TTabletStatActor>()
-            , HullCtx(std::move(hullCtx))
+            , HullCtx(hullDs.HullCtx)
             , ParentId(parentId)
-            , BarriersMemViewSnap(fullSnap.BarriersSnap.GetMemViewSnap())
-            , BlocksSnap(std::move(fullSnap.BlocksSnap))
-            , LogoBlobsSnap(std::move(fullSnap.LogoBlobsSnap))
+            , BarriersMemViewSnap(hullDs.Barriers->GetMemViewSnapshot())
+            , BlocksSnap(hullDs.Blocks->GetIndexSnapshot())
+            , LogoBlobsSnap(hullDs.LogoBlobs->GetIndexSnapshot())
             , Ev(ev)
             , Result(std::move(result))
         {}
@@ -360,12 +359,11 @@ namespace NKikimr {
     ////////////////////////////////////////////////////////////////////////////
     // CreateTabletStatActor
     ////////////////////////////////////////////////////////////////////////////
-    IActor *CreateTabletStatActor(TIntrusivePtr<THullCtx> hullCtx,
+    IActor *CreateTabletStatActor(const THullDs &hullDs,
                                   const TActorId &parentId,
-                                  THullDsSnap &&fullSnap,
                                   TEvBlobStorage::TEvVDbStat::TPtr &ev,
                                   std::unique_ptr<TEvBlobStorage::TEvVDbStatResult> result) {
-        return new TTabletStatActor(std::move(hullCtx), parentId, std::move(fullSnap), ev, std::move(result));
+        return new TTabletStatActor(hullDs, parentId, ev, std::move(result));
     }
 
 } // NKikimr

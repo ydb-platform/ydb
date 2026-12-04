@@ -32,7 +32,6 @@ namespace NKikimr {
 
         std::unique_ptr<TLogoBlobsSnapshot::TForwardIterator> ForwardIt;
         TVector<TQuery> Queries;
-        TIntrusivePtr<NGcOpt::TBarriersEssence> BarriersEssence;
         bool BlobInIndex = false;
 
         TQuery *FetchNextQuery() {
@@ -62,7 +61,7 @@ namespace NKikimr {
             // initialize ForwardIt with a delay to avoid work in constructor
             ForwardIt = std::make_unique<TLogoBlobsSnapshot::TForwardIterator>(QueryCtx->HullCtx, &LogoBlobsSnapshot);
             Queries.reserve(Record.ExtremeQueriesSize());
-            BarriersEssence = NGcOpt::TBarriersEssence::Create(QueryCtx->HullCtx, std::move(BarriersMemViewSnap));
+            PrepareBarriers();
         }
 
         template<typename TMerger>

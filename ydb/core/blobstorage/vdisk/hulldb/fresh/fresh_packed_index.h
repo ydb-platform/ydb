@@ -11,7 +11,9 @@ namespace NKikimr {
         TTrackableVector<ui64> Lsns;
 
     public:
-        static constexpr size_t RecordBytes = sizeof(TIndexRecord<TKey, TMemRec>) + sizeof(ui64);
+        static constexpr size_t GetPackedBytes(size_t records, size_t /* highKeys */) {
+            return records * (sizeof(TIndexRecord<TKey, TMemRec>) + sizeof(ui64));
+        }
 
         TFreshPackedIndex(const TMemoryConsumer& consumer, size_t records, size_t /* highKeys */)
             : Records(TMemoryConsumer(consumer))
@@ -89,7 +91,10 @@ namespace NKikimr {
         TTrackableVector<ui64> Lsns;
 
     public:
-        static constexpr size_t RecordBytes = sizeof(NLogoBlobIndex::TRecLow) + sizeof(ui64);
+        static constexpr size_t GetPackedBytes(size_t records, size_t highKeys) {
+            return records * (sizeof(NLogoBlobIndex::TRecLow) + sizeof(ui64))
+                + highKeys * sizeof(NLogoBlobIndex::TRecHigh);
+        }
 
         TFreshPackedIndex(const TMemoryConsumer& consumer, size_t records, size_t highKeys)
             : TSplitIndex(consumer)

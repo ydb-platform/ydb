@@ -265,8 +265,7 @@ void CheckSuspendedCleanup(bool poison) {
     auto result = promise.get_future();
     const auto recipient = env.System->Register(
         new TResultReceiver<TKeyLogoBlob, TMemRecLogoBlob>(std::move(promise)));
-    auto* selector = new TSelectorActorCoro<TKeyLogoBlob, TMemRecLogoBlob>(input.HullCtx, input.Params,
-        input.Index->GetIndexSnapshot(), input.Ds->Barriers->GetMemViewSnapshot(), recipient,
+    auto* selector = CreateSelectorActor(true, *input.Ds, *input.Index, input.Params, recipient,
         std::make_unique<TTask<TKeyLogoBlob, TMemRecLogoBlob>>(), input.AllowGarbageCollection);
     const auto id = env.System->Register(new TResumeCounter(selector, resumes, &suspended, &destroyed),
         TMailboxType::HTSwap, 0);

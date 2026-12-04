@@ -125,7 +125,7 @@ namespace NKikimr {
         friend class TFreshIndexAndDataSnapshot<TKey, TMemRec>;
 
         THullCtxPtr HullCtx;
-        std::shared_ptr<TFreshIndex> Index;
+        TIntrusivePtr<TFreshIndex> Index;
         std::shared_ptr<TFreshIndexHandle<TKey, TMemRec>> IndexHandle;
 
         struct TRopeData {

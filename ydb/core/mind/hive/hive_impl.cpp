@@ -370,7 +370,7 @@ void THive::ExecuteProcessBootQueue(NIceDb::TNiceDb&, TSideEffects& sideEffects)
             continue;
         }
         if (tablet->IsReadyToStart(now)) {
-            TBestNodeResult bestNodeResult = FindBestNode(*tablet, record.SuggestedNodeId);
+            TBestNodeResult bestNodeResult = FindBestNode(*tablet, {.SuggestedNodeId = record.SuggestedNodeId});
             if (std::holds_alternative<TNodeInfo*>(bestNodeResult)) {
                 if (tablet->InitiateStart(std::get<TNodeInfo*>(bestNodeResult))) {
                     ++tabletsStarted;
@@ -1586,7 +1586,9 @@ TVector<THive::TSelectedNode> THive::SelectMaxPriorityNodes(TVector<TSelectedNod
     return selectedNodes;
 }
 
-THive::TBestNodeResult THive::FindBestNode(const TTabletInfo& tablet, TNodeId suggestedNodeId, const TNodeFilter* targetNodeFilter) {
+THive::TBestNodeResult THive::FindBestNode(const TTabletInfo& tablet, const TFindBestNodeOptions& options) {
+    using ETabletFit = TNodeInfo::ETabletFit;
+
     YDB_LOG_DEBUG("[FBN] finding best node for tablet",
         {"logPrefix", GetLogPrefix()},
         {"tablet", tablet});
@@ -1600,10 +1602,13 @@ THive::TBestNodeResult THive::FindBestNode(const TTabletInfo& tablet, TNodeId su
         return TNoNodeFound();
     }
 
+    const bool allowOverloadFallback = options.OverloadPolicy == ENodeOverloadPolicy::AllowAsFallback;
     if (tablet.PreferredNodeId != 0) {
         TNodeInfo* node = FindNode(tablet.PreferredNodeId);
         if (node != nullptr) {
-            if (node->IsAlive() && node->IsAllowedToRunTablet(tablet) && node->IsAbleToScheduleTablet() && node->IsAbleToRunTablet(tablet)) {
+            const auto fit = node->IsAlive() && node->IsAllowedToRunTablet(tablet) && node->IsAbleToScheduleTablet()
+                ? node->GetTabletFit(tablet) : ETabletFit::Rejected;
+            if (fit == ETabletFit::Fits || (allowOverloadFallback && fit == ETabletFit::FitsAboveMoveThreshold)) {
                 YDB_LOG_TRACE("[FBN] chose node because of preferred node",
                     {"logPrefix", GetLogPrefix()},
                     {"tablet", tablet},
@@ -1621,9 +1626,10 @@ THive::TBestNodeResult THive::FindBestNode(const TTabletInfo& tablet, TNodeId su
         }
     }
 
-    if (suggestedNodeId != 0) {
-        TNodeInfo* node = FindNode(suggestedNodeId);
-        if (node && node->IsAlive() && node->IsAllowedToRunTablet(tablet) && node->IsAbleToScheduleTablet() && node->IsAbleToRunTablet(tablet)) {
+    if (options.SuggestedNodeId != 0) {
+        TNodeInfo* node = FindNode(options.SuggestedNodeId);
+        if (node && node->IsAlive() && node->IsAllowedToRunTablet(tablet) && node->IsAbleToScheduleTablet()
+            && node->GetTabletFit(tablet) == ETabletFit::Fits) {
             YDB_LOG_TRACE("[FBN] chose node because of suggested node",
                 {"logPrefix", GetLogPrefix()},
                 {"tablet", tablet},
@@ -1706,18 +1712,21 @@ THive::TBestNodeResult THive::FindBestNode(const TTabletInfo& tablet, TNodeId su
 
     TVector<TSelectedNode> selectedNodes;
     selectedNodes.reserve(Nodes.size());
+    TVector<TSelectedNode> overloadFallbackNodes;
     bool thereAreNodesWithManyStarts = false;
 
     for (auto& [_, nodeInfo] : Nodes) {
-        if (targetNodeFilter != nullptr && !nodeInfo.MatchesFilter(*targetNodeFilter)) {
+        if (options.TargetNodeFilter != nullptr && !nodeInfo.MatchesFilter(*options.TargetNodeFilter)) {
             continue;
         }
         if (nodeInfo.IsAlive()) {
             if (nodeInfo.IsAllowedToRunTablet(tablet, &debugState)) {
                 if (nodeInfo.IsAbleToScheduleTablet()) {
-                    if (nodeInfo.IsAbleToRunTablet(tablet, &debugState)) {
+                    const auto fit = nodeInfo.GetTabletFit(tablet, &debugState);
+                    if (fit == ETabletFit::Fits || (allowOverloadFallback && fit == ETabletFit::FitsAboveMoveThreshold)) {
+                        auto& candidates = fit == ETabletFit::Fits ? selectedNodes : overloadFallbackNodes;
                         double usage = nodeInfo.GetNodeUsageForTablet(tablet, true, true);
-                        selectedNodes.emplace_back(usage, &nodeInfo);
+                        candidates.emplace_back(usage, &nodeInfo);
                         YDB_LOG_TRACE("[FBN] selected node usage",
                             {"logPrefix", GetLogPrefix()},
                             {"tablet", tablet},
@@ -1758,6 +1767,10 @@ THive::TBestNodeResult THive::FindBestNode(const TTabletInfo& tablet, TNodeId su
                 {"nodeId", nodeInfo.Id});
             debugState.NodesDead++;
         }
+    }
+
+    if (selectedNodes.empty() && !overloadFallbackNodes.empty()) {
+        selectedNodes = std::move(overloadFallbackNodes);
     }
 
     YDB_LOG_TRACE("[FBN] selected nodes count",

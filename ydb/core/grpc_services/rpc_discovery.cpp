@@ -43,6 +43,8 @@ public:
     {}
 
     void Bootstrap() {
+        const TString database = Request->NormalizePath(Request->GetProtoRequest()->database());
+        // request endpoints
         const auto& request = *Request->GetProtoRequest();
         const bool longPolling = IsDiscoveryLongPollingEnabled();
         const bool unfiltered = Request->GetEndpointId().empty() && request.service().empty();
@@ -54,7 +56,7 @@ public:
             });
         }
         Discoverer = Register(CreateDiscoverer(&MakeEndpointsBoardPath,
-            Request->NormalizePath(request.database()),
+            database,
             unfiltered && (Request->AllowLongPolling || !longPolling), SelfId(), CacheId, std::move(poll)));
 
         // request self node info

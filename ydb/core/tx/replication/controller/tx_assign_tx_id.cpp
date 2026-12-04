@@ -27,6 +27,7 @@ void PersistAssignedTxIds(NIceDb::TNiceDb& db, const TGlobalWriteTxsDiff& change
 class TController::TTxAssignTxId: public TTxBase {
     THashMap<ui32, THolder<TEvService::TEvTxIdResult>> Result;
     bool TxIdsExhausted = false;
+    size_t AllocatedTxIdsAfterExecute = 0;
     ui64 CommitIntervalMs = 0;
 
     void Reply(const TVector<ui64>& pendingWriteTxIds) {
@@ -95,6 +96,7 @@ public:
             break;
         }
         TxIdsExhausted = !Self->PendingTxId.empty();
+        AllocatedTxIdsAfterExecute = Self->AllocatedTxIds->Count();
         return true;
     }
 
@@ -118,7 +120,8 @@ public:
 
         Self->AllocateTxIds(ctx);
 
-        if (!TxIdsExhausted && Self->PendingTxId) {
+        const bool txIdsRefilled = Self->AllocatedTxIds->Count() > AllocatedTxIdsAfterExecute;
+        if ((!TxIdsExhausted || txIdsRefilled) && Self->PendingTxId) {
             Self->Execute(new TTxAssignTxId(Self), ctx);
         } else {
             Self->AssignTxIdInFlight = false;

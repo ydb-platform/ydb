@@ -2,6 +2,7 @@
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_utils.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
+#include <ydb/library/yql/dq/opt/dq_opt_join.h>
 
 #include <yql/essentials/core/yql_expr_type_annotation.h>
 
@@ -11,6 +12,23 @@ namespace {
 
 using namespace NKikimr;
 using namespace NKikimr::NKqp;
+
+bool CanUseScalarHashJoin(TOpJoin& join, TStringBuf joinKind, const TRBOContext& rboCtx) {
+    if (joinKind != "Inner" && joinKind != "Left" && joinKind != "LeftSemi" && joinKind != "LeftOnly") {
+        return false;
+    }
+    if (join.JoinKeys.Items().empty()) {
+        return false;
+    }
+    for (const auto& input : {join.GetLeftInput(), join.GetRightInput()}) {
+        for (const auto iu : input->GetOutputIUs()) {
+            if (!NYql::NDq::DqIsScalarHashJoinColumnType(input->GetIUType(iu, rboCtx.ExprCtx))) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
 
 void FinalizeJoinPhysicalProps(TOpJoin& join, const TRBOContext& rboCtx) {
     auto& props = join.Props;
@@ -39,7 +57,11 @@ void FinalizeJoinPhysicalProps(TOpJoin& join, const TRBOContext& rboCtx) {
     }
 
     const auto joinAlgo = *props.JoinAlgo;
-    props.UseBlockHashJoin = config.GetUseBlockHashJoin()
+    props.UseScalarHashJoinForMap = config.GetUseScalarHashJoinForMap()
+        && joinAlgo == EJoinAlgoType::MapJoin
+        && CanUseScalarHashJoin(join, joinKind, rboCtx);
+    props.UseBlockHashJoin = !props.UseScalarHashJoinForMap
+        && config.GetUseBlockHashJoin()
         && (joinAlgo == EJoinAlgoType::GraceJoin || joinAlgo == EJoinAlgoType::ReverseBlockJoin || joinAlgo == EJoinAlgoType::MapJoin)
         && (joinKind == "Inner" || joinKind == "Left" || joinKind == "LeftSemi" || joinKind == "LeftOnly");
 }

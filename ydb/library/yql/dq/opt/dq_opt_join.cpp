@@ -843,9 +843,7 @@ TExprBase DqRewriteLeftPureJoin(const TExprBase node, TExprContext& ctx, const T
         .Done();
 }
 
-namespace {
-
-bool IsScalarColumnType(const TTypeAnnotationNode* type) {
+bool DqIsScalarHashJoinColumnType(const TTypeAnnotationNode* type) {
     switch (type->GetKind()) {
         case ETypeAnnotationKind::Data:
         case ETypeAnnotationKind::Void:
@@ -854,31 +852,31 @@ bool IsScalarColumnType(const TTypeAnnotationNode* type) {
         case ETypeAnnotationKind::EmptyDict:
             return true;
         case ETypeAnnotationKind::Optional:
-            return IsScalarColumnType(type->Cast<TOptionalExprType>()->GetItemType());
+            return DqIsScalarHashJoinColumnType(type->Cast<TOptionalExprType>()->GetItemType());
         case ETypeAnnotationKind::Tagged:
-            return IsScalarColumnType(type->Cast<TTaggedExprType>()->GetBaseType());
+            return DqIsScalarHashJoinColumnType(type->Cast<TTaggedExprType>()->GetBaseType());
         case ETypeAnnotationKind::List:
-            return IsScalarColumnType(type->Cast<TListExprType>()->GetItemType());
+            return DqIsScalarHashJoinColumnType(type->Cast<TListExprType>()->GetItemType());
         case ETypeAnnotationKind::Dict: {
             const auto* dict = type->Cast<TDictExprType>();
-            return IsScalarColumnType(dict->GetKeyType()) && IsScalarColumnType(dict->GetPayloadType());
+            return DqIsScalarHashJoinColumnType(dict->GetKeyType()) && DqIsScalarHashJoinColumnType(dict->GetPayloadType());
         }
         case ETypeAnnotationKind::Tuple:
             for (const auto* item : type->Cast<TTupleExprType>()->GetItems()) {
-                if (!IsScalarColumnType(item)) {
+                if (!DqIsScalarHashJoinColumnType(item)) {
                     return false;
                 }
             }
             return true;
         case ETypeAnnotationKind::Struct:
             for (const auto* item : type->Cast<TStructExprType>()->GetItems()) {
-                if (!IsScalarColumnType(item->GetItemType())) {
+                if (!DqIsScalarHashJoinColumnType(item->GetItemType())) {
                     return false;
                 }
             }
             return true;
         case ETypeAnnotationKind::Variant:
-            return IsScalarColumnType(type->Cast<TVariantExprType>()->GetUnderlyingType());
+            return DqIsScalarHashJoinColumnType(type->Cast<TVariantExprType>()->GetUnderlyingType());
         case ETypeAnnotationKind::Pg:
             // The scalar hash join runtime rejects Pg. Keep MapJoinCore for these joins.
             return false;
@@ -886,8 +884,6 @@ bool IsScalarColumnType(const TTypeAnnotationNode* type) {
             return false;
     }
 }
-
-} // anonymous namespace
 
 bool DqCanUseScalarHashJoin(const TDqJoin& join, TExprContext& ctx) {
     const auto joinType = join.JoinType().Value();
@@ -910,12 +906,12 @@ bool DqCanUseScalarHashJoin(const TDqJoin& join, TExprContext& ctx) {
     const auto* rightStructType = rightItemType->Cast<TStructExprType>();
 
     for (const auto* item : leftStructType->GetItems()) {
-        if (!IsScalarColumnType(item->GetItemType())) {
+        if (!DqIsScalarHashJoinColumnType(item->GetItemType())) {
             return false;
         }
     }
     for (const auto* item : rightStructType->GetItems()) {
-        if (!IsScalarColumnType(item->GetItemType())) {
+        if (!DqIsScalarHashJoinColumnType(item->GetItemType())) {
             return false;
         }
     }
@@ -927,7 +923,7 @@ bool DqCanUseScalarHashJoin(const TDqJoin& join, TExprContext& ctx) {
         if (!leftKeyType || !rightKeyType) {
             return false;
         }
-        if (!IsScalarColumnType(leftKeyType) || !IsScalarColumnType(rightKeyType)) {
+        if (!DqIsScalarHashJoinColumnType(leftKeyType) || !DqIsScalarHashJoinColumnType(rightKeyType)) {
             return false;
         }
         bool hasOptional = false;

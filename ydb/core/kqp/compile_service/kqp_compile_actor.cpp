@@ -356,34 +356,34 @@ private:
     }
 
     void StartCompilationWithSettings(IKqpHost::TPrepareSettings& prepareSettings) {
-        const TKqpQueryRef& QueryRef = FdwTemplateRef ? *FdwTemplateRef : this->QueryRef;
+        const TKqpQueryRef& queryRef = FdwTemplateRef ? *FdwTemplateRef : QueryRef;
         NCpuTime::TCpuTimer timer(CompileCpuTime);
 
         switch (QueryId.Settings().QueryType) {
             case NKikimrKqp::QUERY_TYPE_SQL_DML:
-                AsyncCompileResult = KqpHost->PrepareDataQuery(QueryRef, prepareSettings);
+                AsyncCompileResult = KqpHost->PrepareDataQuery(queryRef, prepareSettings);
                 break;
 
             case NKikimrKqp::QUERY_TYPE_AST_DML:
-                AsyncCompileResult = KqpHost->PrepareDataQueryAst(QueryRef, prepareSettings);
+                AsyncCompileResult = KqpHost->PrepareDataQueryAst(queryRef, prepareSettings);
                 break;
 
             case NKikimrKqp::QUERY_TYPE_SQL_SCAN:
             case NKikimrKqp::QUERY_TYPE_AST_SCAN:
-                AsyncCompileResult = KqpHost->PrepareScanQuery(QueryRef, QueryId.IsSql(), prepareSettings);
+                AsyncCompileResult = KqpHost->PrepareScanQuery(queryRef, QueryId.IsSql(), prepareSettings);
                 break;
 
             case NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY:
                 prepareSettings.ConcurrentResults = false;
-                AsyncCompileResult = KqpHost->PrepareGenericQuery(QueryRef, prepareSettings, SplitExpr.get());
+                AsyncCompileResult = KqpHost->PrepareGenericQuery(queryRef, prepareSettings, SplitExpr.get());
                 break;
 
             case NKikimrKqp::QUERY_TYPE_SQL_GENERIC_CONCURRENT_QUERY:
-                AsyncCompileResult = KqpHost->PrepareGenericQuery(QueryRef, prepareSettings, SplitExpr.get());
+                AsyncCompileResult = KqpHost->PrepareGenericQuery(queryRef, prepareSettings, SplitExpr.get());
                 break;
 
             case NKikimrKqp::QUERY_TYPE_SQL_GENERIC_SCRIPT:
-                AsyncCompileResult = KqpHost->PrepareGenericScript(QueryRef, prepareSettings, SplitExpr.get());
+                AsyncCompileResult = KqpHost->PrepareGenericScript(queryRef, prepareSettings, SplitExpr.get());
                 break;
 
             default:
@@ -619,6 +619,10 @@ private:
 
     void FillCompileResult(std::unique_ptr<NKikimrKqp::TPreparedQuery> preparingQuery, NKikimrKqp::EQueryType queryType,
             bool allowCache, bool success) {
+        if (FdwTemplateRef) {
+            // The query was compiled from the slot template; logs and replays must see the real text.
+            preparingQuery->SetText(QueryId.Text());
+        }
         auto preparedQueryHolder = std::make_shared<TPreparedQueryHolder>(
             preparingQuery.release(), AppData()->FunctionRegistry, !success);
         preparedQueryHolder->SetUseKqpTasksGraphV2(Config->GetUseKqpTasksGraphV2());

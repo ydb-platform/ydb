@@ -3,7 +3,6 @@
 #include <yql/essentials/ast/yql_pos_handle.h>
 
 #include <util/digest/multi.h>
-#include <util/generic/maybe.h>
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
 
@@ -18,7 +17,9 @@ bool IsFdwTablePath(TStringBuf path);
 // During compilation a pool table is named `<directory>/__fdw_slot_<N>`; N indexes TFdwPlanRequest::PoolNames.
 constexpr TStringBuf FdwSlotPrefix = "__fdw_slot_";
 TString FdwSlotName(size_t slot);
-TMaybe<size_t> FdwSlotOfName(TStringBuf name);
+// Replaces every `__fdw_slot_<N>` in text with poolNames[N], wherever it stands: the template admits
+// no such text of its own, so each occurrence came from a table name. Unknown N stays as it is.
+TString ReplaceFdwSlots(TStringBuf text, const TVector<TString>& poolNames);
 
 class TFdwGenericPlanKey {
 public:

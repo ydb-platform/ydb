@@ -4,8 +4,6 @@
 #include <yql/essentials/core/yql_opt_utils.h>
 
 #include <util/generic/algorithm.h>
-#include <util/string/join.h>
-#include <util/string/split.h>
 
 #include <array>
 #include <ydb/core/base/path.h>
@@ -395,19 +393,10 @@ TString TKikimrTablesData::TableKey(TStringBuf table) const {
 }
 
 TString TKikimrTablesData::ResolveFdwSlotPath(TStringBuf path) const {
-    if (FdwPoolNames.empty()) {
+    if (FdwPoolNames.empty() || !path.Contains(NKikimr::NKqp::FdwSlotPrefix)) {
         return TString(path);
     }
-    auto parts = StringSplitter(path).Split('/').ToList<TStringBuf>();
-    bool replaced = false;
-    for (auto& part : parts) {
-        const auto slot = NKikimr::NKqp::FdwSlotOfName(part);
-        if (slot && *slot < FdwPoolNames.size()) {
-            part = FdwPoolNames[*slot];
-            replaced = true;
-        }
-    }
-    return replaced ? JoinSeq("/", parts) : TString(path);
+    return NKikimr::NKqp::ReplaceFdwSlots(path, FdwPoolNames);
 }
 
 void TKikimrTablesData::RecordFdwSlot(const TString& slotPath, const TString& realPath) {

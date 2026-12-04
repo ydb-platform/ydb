@@ -1,4 +1,5 @@
 #include <ydb/core/kqp/compile_service/fdw_template/fdw_template.h>
+#include <ydb/core/kqp/common/simple/fdw_plan.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -41,5 +42,20 @@ Y_UNIT_TEST_SUITE(FdwQueryTemplate) {
         UNIT_ASSERT(!MakeFdwQueryTemplate("SELECT * FROM `_temp/_pool_1` AS `__fdw_slot_0`"));
         // The lexer rejects an unterminated identifier.
         UNIT_ASSERT(!MakeFdwQueryTemplate("SELECT * FROM `_temp/_pool_1"));
+        // Scheme statements act on the table name itself: CREATE TABLE under a slot would create the slot.
+        UNIT_ASSERT(!MakeFdwQueryTemplate("CREATE TABLE `_temp/_pool_1` (id Uint64, PRIMARY KEY (id))"));
+        UNIT_ASSERT(!MakeFdwQueryTemplate("DROP TABLE `_temp/_pool_1`"));
+        UNIT_ASSERT(!MakeFdwQueryTemplate("SELECT 1 FROM `_temp/_pool_1`; ALTER TABLE `_temp/_pool_1` DROP COLUMN v"));
+    }
+
+    Y_UNIT_TEST(ReplacesSlotsAnywhere) {
+        TVector<TString> names;
+        for (size_t i = 0; i < 11; ++i) {
+            names.push_back(TStringBuilder() << "_pool_" << 100 + i);
+        }
+        // Slot 10 is not slot 1 followed by a zero; a slot ends where its digits end; unknown slots stay.
+        UNIT_ASSERT_VALUES_EQUAL(ReplaceFdwSlots("`/Root/_temp/__fdw_slot_10` AS a, `_temp/__fdw_slot_1`.v, _temp/__fdw_slot_0.v, __fdw_slot_11, __fdw_slot_", names),
+            "`/Root/_temp/_pool_110` AS a, `_temp/_pool_101`.v, _temp/_pool_100.v, __fdw_slot_11, __fdw_slot_");
+        UNIT_ASSERT_VALUES_EQUAL(ReplaceFdwSlots("no slots", names), "no slots");
     }
 }

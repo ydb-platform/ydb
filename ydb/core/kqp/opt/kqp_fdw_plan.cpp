@@ -14,7 +14,6 @@
 #include <util/generic/algorithm.h>
 #include <util/stream/str.h>
 #include <util/string/cast.h>
-#include <util/string/subst.h>
 #include <util/ysaveload.h>
 
 namespace NKikimr::NKqp {
@@ -303,11 +302,7 @@ TAutoPtr<NYql::IGraphTransformer> CreateKqpBindFdwSlotsTransformer(TIntrusivePtr
         }
         // The new optimizer has built its explain plan already, with slot names in it.
         if (newRbo && newRbo->PlanJson) {
-            auto plan = NJson::WriteJson(&*newRbo->PlanJson, false);
-            const auto& poolNames = session->Query().FdwPlan->PoolNames;
-            for (size_t slot = 0; slot < poolNames.size(); ++slot) {
-                SubstGlobal(plan, FdwSlotName(slot), poolNames[slot]);
-            }
+            const auto plan = ReplaceFdwSlots(NJson::WriteJson(&*newRbo->PlanJson, false), session->Query().FdwPlan->PoolNames);
             NJson::TJsonValue bound;
             if (NJson::ReadJsonTree(plan, &bound)) {
                 newRbo->PlanJson = std::move(bound);

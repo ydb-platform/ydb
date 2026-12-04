@@ -28,12 +28,25 @@ TString FdwSlotName(size_t slot) {
     return TStringBuilder() << FdwSlotPrefix << slot;
 }
 
-TMaybe<size_t> FdwSlotOfName(TStringBuf name) {
-    size_t slot = 0;
-    if (name.StartsWith(FdwSlotPrefix) && TryFromString(name.SubStr(FdwSlotPrefix.size()), slot)) {
-        return slot;
+TString ReplaceFdwSlots(TStringBuf text, const TVector<TString>& poolNames) {
+    TString result;
+    for (size_t pos = text.find(FdwSlotPrefix); pos != TStringBuf::npos; pos = text.find(FdwSlotPrefix)) {
+        size_t end = pos + FdwSlotPrefix.size();
+        while (end < text.size() && IsAsciiDigit(text[end])) {
+            ++end;
+        }
+        size_t slot = 0;
+        result += text.Head(pos);
+        if (end > pos + FdwSlotPrefix.size() && TryFromString(text.SubStr(pos + FdwSlotPrefix.size(), end - pos - FdwSlotPrefix.size()), slot)
+            && slot < poolNames.size()) {
+            result += poolNames[slot];
+        } else {
+            result += text.SubStr(pos, end - pos);
+        }
+        text = text.Tail(end);
     }
-    return Nothing();
+    result += text;
+    return result;
 }
 
 } // namespace NKikimr::NKqp

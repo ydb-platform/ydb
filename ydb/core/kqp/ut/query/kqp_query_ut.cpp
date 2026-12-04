@@ -882,6 +882,27 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         check("SELECT id FROM `_temp/_pool_101`", "[[1u]]", {"_pool_101"});
         // A pool path inside a literal is data, not a table.
         check("SELECT '_temp/_pool_1' AS s FROM `_temp/_pool_2` AS t", R"([["_temp/_pool_1"]])", {"_pool_2"});
+        // Columns qualified by implicit aliases are named after the real tables.
+        {
+            const auto joined = session.ExecuteQuery(prelude + "SELECT `_temp/_pool_1`.v, `_temp/_pool_2`.v FROM `_temp/_pool_1` JOIN `_temp/_pool_2` ON `_temp/_pool_1`.id = `_temp/_pool_2`.id", tx).GetValueSync();
+            UNIT_ASSERT_C(joined.IsSuccess(), joined.GetIssues().ToString());
+            CompareYsonUnordered("[[12u;22u]]", FormatResultSetYson(joined.GetResultSet(0)));
+            for (const auto& column : joined.GetResultSet(0).GetColumnsMeta()) {
+                const TString name(column.Name);
+                UNIT_ASSERT_C(name.Contains("_temp/_pool_") && !name.Contains("__fdw_slot"), name);
+            }
+        }
+        // DDL through the query service creates and drops the real table, not a slot.
+        auto scheme = [&](const TString& sql) {
+            const auto result = session.ExecuteQuery(prelude + sql, NQuery::TTxControl::NoTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        scheme("CREATE TABLE `_temp/_pool_9` (id Uint64 NOT NULL, v Uint64 NOT NULL, PRIMARY KEY (id))");
+        write(prelude + "UPSERT INTO `_temp/_pool_9` (id, v) VALUES (1ul, 99ul)");
+        check("SELECT t.v FROM `_temp/_pool_9` AS t", "[[99u]]", {"_pool_9"});
+        scheme("DROP TABLE `_temp/_pool_9`");
+        UNIT_ASSERT(!kikimr.GetSchemeClient().DescribePath("/Root/_temp/_pool_9").GetValueSync().IsSuccess());
+        UNIT_ASSERT(!kikimr.GetSchemeClient().DescribePath("/Root/_temp/__fdw_slot_0").GetValueSync().IsSuccess());
         // Parameters still bind by name.
         TParamsBuilder params;
         params.AddParam("$v").Uint64(22).Build();

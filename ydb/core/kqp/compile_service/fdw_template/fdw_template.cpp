@@ -7,6 +7,7 @@
 #include <yql/essentials/sql/v1/lexer/lexer.h>
 
 #include <util/generic/hash.h>
+#include <util/generic/hash_set.h>
 
 namespace NKikimr::NKqp {
 
@@ -51,6 +52,11 @@ TMaybe<TFdwQueryTemplate> MakeFdwQueryTemplate(const TString& text) {
         consumed += token.Content.size();
         // Slot names must stay unique in the text.
         if (token.Content.Contains(FdwSlotPrefix)) {
+            return Nothing();
+        }
+        // Scheme statements take the table name as is: CREATE TABLE would create the slot. Only DML is templated.
+        static const THashSet<TStringBuf> schemeKeywords = {"CREATE", "DROP", "ALTER", "GRANT", "REVOKE", "ANALYZE", "BACKUP", "RESTORE", "TRUNCATE", "SHOW"};
+        if (schemeKeywords.contains(TStringBuf(token.Name))) {
             return Nothing();
         }
         TStringBuf inner = token.Content;

@@ -405,7 +405,7 @@ IGraphTransformer::TStatus CompileGeneratedLambdas(TKikimrTableDescription& tabl
 
 IGraphTransformer::TStatus ValidateColumnExprType(const TKikimrColumnMetadata& column,
     const TTypeAnnotationNode& columnType, const TExprNode& lambda, TExprContext& ctx,
-    const TTypeAnnotationContext& typeCtx)
+    TTypeAnnotationContext& typeCtx, bool disablePgCompatibility)
 {
     const bool generated = column.DefaultExpression->IsGenerated();
     const TTypeAnnotationNode* exprType = lambda.GetTypeAnn();
@@ -431,10 +431,19 @@ IGraphTransformer::TStatus ValidateColumnExprType(const TKikimrColumnMetadata& c
             ctx.AddError(TIssue(ctx.GetPosition(lambda.Pos()), typeMismatch()));
             return IGraphTransformer::TStatus::Error;
         }
-        if (generated && scratch != lambda.TailPtr()
-            && !ReportGeneratedColumnDeterminism(CheckResolvedRowExpression(*scratch, &typeCtx), column.Name, ctx))
-        {
-            return IGraphTransformer::TStatus::Error;
+        if (generated && scratch != lambda.TailPtr()) {
+            auto converted = ctx.DeepCopyLambda(lambda, std::move(scratch));
+            const auto* rowType = lambda.Head().Head().GetTypeAnn().Get();
+            if (!UpdateLambdaAllArgumentsTypes(converted, {rowType}, ctx)
+                || !AnnotateGeneratedColumn(converted, ctx, typeCtx, disablePgCompatibility)
+                || !converted->GetTypeAnn())
+            {
+                return IGraphTransformer::TStatus::Error;
+            }
+            if (!ReportGeneratedColumnDeterminism(CheckResolvedRowExpression(converted->Tail(), &typeCtx), column.Name, ctx)) {
+                return IGraphTransformer::TStatus::Error;
+            }
+            exprType = converted->GetTypeAnn().Get();
         }
     }
 
@@ -463,7 +472,7 @@ IGraphTransformer::TStatus PrepareDefaultColumnLambda(const TKikimrColumnMetadat
     {
         return IGraphTransformer::TStatus::Error;
     }
-    if (auto status = ValidateColumnExprType(column, columnType, *lambda, ctx, typeCtx);
+    if (auto status = ValidateColumnExprType(column, columnType, *lambda, ctx, typeCtx, disablePgCompatibility);
         status != IGraphTransformer::TStatus::Ok)
     {
         return status;
@@ -1131,7 +1140,8 @@ namespace {
             }
 
             const auto* columnAnnType = columnTuple.Item(1).Ref().GetTypeAnn()->Cast<TTypeExprType>()->GetType();
-            if (auto status = ValidateColumnExprType(columnMeta, *columnAnnType, *lambda, ctx, typeCtx);
+            if (auto status = ValidateColumnExprType(columnMeta, *columnAnnType, *lambda, ctx, typeCtx,
+                    sessionCtx.Config().FeatureFlags.GetDisablePgCompatibility());
                 status != IGraphTransformer::TStatus::Ok)
             {
                 return status;

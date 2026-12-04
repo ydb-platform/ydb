@@ -694,7 +694,79 @@ class TestFailover(unittest.TestCase):
                 self.assertIn('--force-use-fingerprint', err)
             code, out, err = run('choose', '--index', index, '--pile', 'pile2', '--force-use-fingerprint', '43')
             self.assertEqual(code, 1, out + err)
-            self.assertIn('is not the newest configuration of any of them', err)
+            self.assertIn('no CommittedStorageConfig with fingerprint 43', err)
+            self.assertNotIn('Chosen:', out)
+
+    def two_histories(self, a_states, b_states, b_primary):
+        """pile0 PDisks hold committed 5 with fingerprint 41 (`a_states`, pile0 primary), pile1 PDisks hold committed
+        5 with fingerprint 42 (`b_states`, `b_primary`); pile2 PDisks are not read. Returns (a, b, records)."""
+        names = ('pile0', 'pile1', 'pile2')
+        a = make_config(names, states=a_states, cs_generation=2, primary=1)
+        a['Fingerprint'] = base64.b64encode(b'A').decode()
+        b = make_config(names, states=b_states, cs_generation=2, primary=b_primary)
+        b['Fingerprint'] = base64.b64encode(b'B').decode()
+        records = {}
+        for n in a['AllNodes']:
+            host = n['Host']
+            if host.startswith('host-pile0'):
+                records[host] = {'CommittedStorageConfig': a}
+            elif host.startswith('host-pile1'):
+                records[host] = {'CommittedStorageConfig': b}
+        return a, b, records
+
+    def test_choose_two_histories_through_plan(self):
+        # the documented path: the first record read decides what plan lists; the other history must still reach
+        # choose, whichever pile the first record comes from
+        a, b, records = self.two_histories(['SYNCHRONIZED', 'DISCONNECTED', 'SYNCHRONIZED'],
+                                           ['DISCONNECTED', 'SYNCHRONIZED', 'SYNCHRONIZED'], 2)
+        for first in ('host-pile0-0.example', 'host-pile1-0.example'):
+            f = self.write('first.json', records[first])
+            code, out, err = run('plan', '--metadata', f, '--pile', 'pile2', '--tsv')
+            self.assertEqual(code, 0, err)
+            rows = [line.split('\t') for line in out.splitlines()]
+            self.assertEqual(set(r[0] for r in rows), {'pile0', 'pile1'})
+            other = 'pile1' if first.startswith('host-pile0') else 'pile0'
+            self.assertTrue(all(r[3].endswith(' optional') == (r[0] == other) for r in rows), out)
+            code, out, err = run('plan', '--metadata', f, '--pile', 'pile2')
+            self.assertEqual(code, 0, err)
+            self.assertIn('--unread-pile %s' % other, out)
+            # the PDisks listed by plan, read
+            index = self.write_index([(r[1], r[2], self.write('%s.json' % r[1], records[r[1]])) for r in rows])
+            code, out, err = run('choose', '--index', index, '--pile', 'pile2')
+            self.assertEqual(code, 1, out + err)
+            self.assertIn('committed histories that do not continue one another', err)
+            self.assertNotIn('Chosen:', out)
+            # only the PDisks of the first record's pile read: choose does not trust them alone
+            index = self.write_index([(r[1], r[2], self.write('%s.json' % r[1], records[r[1]]))
+                                      for r in rows if r[0] != other])
+            code, out, err = run('choose', '--index', index, '--pile', 'pile2')
+            self.assertEqual(code, 1, out + err)
+            self.assertIn('pile(s) %s are not down (--pile), but none of their static group PDisks has been read'
+                          % other, err)
+            self.assertNotIn('Chosen:', out)
+            code, out, err = run('choose', '--index', index, '--pile', 'pile2', '--unread-pile', other)
+            self.assertEqual(code, 0, out + err)
+            self.assertIn('fingerprint %s' % ('41' if other == 'pile1' else '42'), out)
+
+    def test_choose_failed_first_candidate(self):
+        # 41: pile0 and pile2 synchronized; 42: only pile2, which is down, so 42 selects no PDisks. The order of the
+        # index decides neither the automatic choice nor an explicit one
+        a, b, records = self.two_histories(['SYNCHRONIZED', 'DISCONNECTED', 'SYNCHRONIZED'],
+                                           ['DISCONNECTED', 'DISCONNECTED', 'SYNCHRONIZED'], 3)
+        hosts = sorted(records)
+        for order in (hosts, hosts[3:] + hosts[:3]):
+            index = self.write_index([(h, '/dev/disk/by-partlabel/ydb_disk_1', self.write('%s.json' % h, records[h]))
+                                      for h in order])
+            code, out, err = run('choose', '--index', index, '--pile', 'pile2', '--force-use-fingerprint', '41')
+            self.assertEqual(code, 0, out + err)
+            self.assertIn('fingerprint 41', out)
+            self.assertIn('host-pile0-', out.split('Chosen:')[1])
+            code, out, err = run('choose', '--index', index, '--pile', 'pile2')
+            self.assertEqual(code, 1, out + err)
+            self.assertIn('select no PDisks of their own', err)
+            self.assertNotIn('Chosen:', out)
+            code, out, err = run('choose', '--index', index, '--pile', 'pile2', '--force-use-fingerprint', '42')
+            self.assertEqual(code, 1, out + err)
             self.assertNotIn('Chosen:', out)
 
     def test_choose_next_command_from_proposal(self):

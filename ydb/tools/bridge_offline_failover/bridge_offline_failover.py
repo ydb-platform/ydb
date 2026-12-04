@@ -1393,9 +1393,12 @@ def do_plan(args):
                                                   u64(vid.get('VDisk')))))
 
     if args.tsv:
-        # only the PDisks to read: static groups of the piles that are in the configuration quorum and not down
+        # the PDisks to read: static groups of every pile not down. Those of the piles out of the configuration quorum
+        # of this record are read too: if each pile has taken the other one down, the other history is only there
         for pile_id, host, path, details in rows:
-            if pile_id in readable:
+            if pile_id and pile_id not in down:
+                if pile_id not in readable:
+                    details += ' optional'
                 sys.stdout.write('\t'.join((piles.name(pile_id), host, path, details)) + '\n')
         return 0
 
@@ -1412,14 +1415,20 @@ def do_plan(args):
         if pile_id in down:
             out.write('  down (--pile): do not read its PDisks\n')
             continue
-        if pile_id not in readable:
-            out.write('  not in the configuration quorum: do not read its PDisks\n')
-            continue
+        optional = pile_id not in readable
+        if optional:
+            out.write('  not in the configuration quorum of this record: read its PDisks too if they are reachable '
+                      '(another history of the configuration may be there); if they cannot be read at all, pass '
+                      '--unread-pile %s to choose\n' % piles.name(pile_id))
         groups = by_pile_static.get(pile_id, {})
         for gid in sorted(groups):
             items = groups[gid]
             need = len(items) // 2 + 1
-            out.write('  static group %d: %d VDisks, read at least %d of these PDisks:\n' % (gid, len(items), need))
+            if optional:
+                out.write('  static group %d: %d VDisks, PDisks:\n' % (gid, len(items)))
+            else:
+                out.write('  static group %d: %d VDisks, read at least %d of these PDisks:\n'
+                          % (gid, len(items), need))
             for node, path, vid in items:
                 out.write('    %-40s %s\n' % (node.get('Host', '?') if node else '?', path))
     rest = by_pile_static.get(0)
@@ -1430,6 +1439,40 @@ def do_plan(args):
 
 ########################################################################################################################
 # choose
+
+def check_pile_coverage(args, committed, read):
+    """Every pile that is not down (--pile) must have at least one static group PDisk read (by the placement of any
+    committed configuration read), unless --unread-pile names it. The first record read decides which piles `plan`
+    puts into the configuration quorum; if each pile has taken the other one down, the other history is only on the
+    PDisks of a pile out of that quorum, and choose must see one of them to find the conflict."""
+    read_keys = set((e[0], e[1]) for e in read)
+    down = set(args.pile)
+    unread = set(args.unread_pile or [])
+    expected = {}  # pile name -> static group PDisks
+    for items in committed.values():
+        config = items[0][2]['CommittedStorageConfig']
+        try:
+            piles = Piles(config, args.pile_names)
+        except Fail:
+            continue
+        for key, pile_id in static_pdisk_piles(config).items():
+            if pile_id:
+                expected.setdefault(piles.name(pile_id), set()).add(key)
+    unknown = sorted(unread - set(expected))
+    if unknown:
+        raise Fail('--unread-pile %s: no such pile with static group PDisks' % ', '.join(unknown))
+    missing = sorted(name for name, keys in expected.items()
+                     if name not in down and name not in unread and not keys & read_keys)
+    if missing:
+        raise Fail('pile(s) %s are not down (--pile), but none of their static group PDisks has been read. Another '
+                   'history of the configuration may be on them (for example, if each pile has taken the other one '
+                   'down). Read their PDisks (`plan --tsv` lists them, marked optional) and run choose again. If a '
+                   'pile cannot be read at all (for example, it was disconnected long ago and is gone), name it with '
+                   '--unread-pile <NAME>' % ', '.join(missing))
+    for name in sorted(unread):
+        if expected[name] & read_keys:
+            warn('--unread-pile %s: some of its PDisks have been read, they are used as usual' % name)
+
 
 def config_extends(c, base_key, configs_by_key):
     """True if `c` continues the configuration `base_key` = (generation, fingerprint) through PrevConfig links (the
@@ -1560,58 +1603,84 @@ def do_choose(args):
             config = committed[top][0][2]['CommittedStorageConfig']
         return None
 
+    if args.force_use_fingerprint and not forced_configs:
+        raise Fail('no CommittedStorageConfig with fingerprint %s on the PDisks read' % args.force_use_fingerprint)
     all_committed, _, first = collect(read, strict=False)
-    settled = settle(all_committed[first][0][2]['CommittedStorageConfig'])
-    if settled is None:
+    check_pile_coverage(args, all_committed, read)
+
+    # Each committed configuration selects its own PDisks. Start from every one: if they settle on different PDisks
+    # whose newest configurations do not continue one another, the PDisks hold two histories (for example, each pile
+    # has taken the other one down), and neither the order of the index nor a failed start may decide between them.
+    all_configs = {}
+    for e in read:
+        for name in ('CommittedStorageConfig', 'ProposedStorageConfig'):
+            c = e[2].get(name)
+            if c is not None:
+                all_configs.setdefault((u64(c.get('Generation')), fingerprint_of(c)), c)
+    histories = {}  # PDisks used -> (newest committed configurations of the newest generation on them, settled)
+    unsettled = {}  # committed configuration -> the error of select(), or None if the PDisks it selects never settle
+    for k in sorted(all_committed, reverse=True):
+        try:
+            s = settle(all_committed[k][0][2]['CommittedStorageConfig'])
+        except Fail as e:
+            unsettled[k] = e
+            continue
+        if s is None:
+            unsettled[k] = None
+            continue
+        used = tuple(sorted((e[0], e[1]) for e in s[3]))
+        if used not in histories:
+            c, _, _ = collect(s[3], strict=False)
+            max_gen = max(g for g, _ in c)
+            histories[used] = ([t for t in c if t[0] == max_gen], s)
+    # a history whose newest configuration another one continues is the same history read on fewer PDisks
+    heads = set(t for tops, _ in histories.values() for t in tops)
+    heads = sorted((t for t in heads
+                    if not any(t != o and config_extends(all_configs[o], t, all_configs) for o in heads)),
+                   reverse=True)
+    forced = [s for tops, s in histories.values()
+              if any(fingerprint_hex(all_configs[t]) == args.force_use_fingerprint for t in tops)]
+    # several newest configurations on the same PDisks are reported as conflicting committed configurations below
+    head_histories = [(tops, s) for tops, s in histories.values() if any(t in heads for t in tops)]
+    if len(head_histories) > 1:
+        newest = ', '.join('generation %d fingerprint %s' % (t[0], fingerprint_hex(all_configs[t])) for t in heads)
+        msg = ('the PDisks read hold %d committed histories that do not continue one another (newest: %s), each '
+               'on its own PDisks' % (len(heads), newest))
+        if not args.force_use_fingerprint:
+            report_all_and_fail(msg)
+        if not forced:
+            report_all_and_fail(msg + '; --force-use-fingerprint %s is not the newest configuration of any of them'
+                                % args.force_use_fingerprint)
+        warn(msg + '; going on with %s (--force-use-fingerprint), the other history is lost'
+             % args.force_use_fingerprint)
+        settled = forced[0]
+    elif forced:
+        settled = forced[0]
+    elif head_histories and not args.force_use_fingerprint:
+        tops, settled = head_histories[0]
+        # a committed configuration as new as this history's newest one, which is not on its PDisks and selects no
+        # stable PDisks of its own (for example, all piles of its configuration quorum are down), may be another
+        # history: the order of the index must not decide whether it stops the choice
+        newest_gen = max(t[0] for t in tops)
+        strays = sorted(k for k in unsettled if k[0] >= newest_gen and k not in tops)
+        if strays:
+            report_all_and_fail('the committed configuration(s) %s are as new as the one found (generation %d), but '
+                                'select no PDisks of their own (%s): they may be another history'
+                                % (', '.join('generation %d fingerprint %s' % (k[0], fingerprint_hex(all_configs[k]))
+                                             for k in strays), newest_gen,
+                                   unsettled[strays[0]] or 'the PDisks they select never settle'))
+    else:
+        # no history settles, or the configuration requested is not the newest one of any: select the PDisks by the
+        # configuration requested; the final check below stops if it is not the newest one on them
         msg = 'cannot settle the set of PDisks to use: configurations on them disagree on the cluster state'
         if not forced_configs:
+            if unsettled.get(first) is not None:
+                raise unsettled[first]
             report_all_and_fail(msg)
-        warn(msg + '; the PDisks are selected by the configuration %s (--force-use-fingerprint)'
-             % args.force_use_fingerprint)
-        settled = select(forced_configs[0])
-    else:
-        # Each committed configuration selects its own PDisks. If another one, started from, settles on PDisks whose
-        # newest configuration is neither the one found above nor its ancestor, the PDisks hold two histories (for
-        # example, each pile has taken the other one down), and the order of the index must not decide between them.
-        all_configs = {}
-        for e in read:
-            for name in ('CommittedStorageConfig', 'ProposedStorageConfig'):
-                c = e[2].get(name)
-                if c is not None:
-                    all_configs.setdefault((u64(c.get('Generation')), fingerprint_of(c)), c)
-        histories = {}  # PDisks used -> (newest committed configurations of the newest generation on them, settled)
-        for k in sorted(all_committed, reverse=True):
-            try:
-                s = settle(all_committed[k][0][2]['CommittedStorageConfig'])
-            except Fail:
-                s = None
-            if s is None:
-                continue
-            used = tuple(sorted((e[0], e[1]) for e in s[3]))
-            if used not in histories:
-                c, _, _ = collect(s[3], strict=False)
-                max_gen = max(g for g, _ in c)
-                histories[used] = ([t for t in c if t[0] == max_gen], s)
-        # a history whose newest configuration another one continues is the same history read on fewer PDisks
-        heads = set(t for tops, _ in histories.values() for t in tops)
-        heads = sorted((t for t in heads
-                        if not any(t != o and config_extends(all_configs[o], t, all_configs) for o in heads)),
-                       reverse=True)
-        # several newest configurations on the same PDisks are reported as conflicting committed configurations below
-        if len([1 for tops, _ in histories.values() if any(t in heads for t in tops)]) > 1:
-            forced = [s for tops, s in histories.values()
-                      if any(fingerprint_hex(all_configs[t]) == args.force_use_fingerprint for t in tops)]
-            newest = ', '.join('generation %d fingerprint %s' % (t[0], fingerprint_hex(all_configs[t])) for t in heads)
-            msg = ('the PDisks read hold %d committed histories that do not continue one another (newest: %s), each '
-                   'on its own PDisks' % (len(heads), newest))
-            if not args.force_use_fingerprint:
-                report_all_and_fail(msg)
-            if not forced:
-                report_all_and_fail(msg + '; --force-use-fingerprint %s is not the newest configuration of any of them'
-                                    % args.force_use_fingerprint)
-            warn(msg + '; going on with %s (--force-use-fingerprint), the other history is lost'
+        if not histories:
+            warn(msg + '; the PDisks are selected by the configuration %s (--force-use-fingerprint)'
                  % args.force_use_fingerprint)
-            settled = forced[0]
+        settled = select(forced_configs[0])
     piles, down, readable, ok = settled
     committed, proposed, top = collect(ok)
     config = committed[top][0][2]['CommittedStorageConfig']
@@ -1862,6 +1931,10 @@ def run(argv=None):
                    'the read failed)')
     p.add_argument('--pile', action='append', default=[], help='name of a pile that is down (repeatable)')
     p.add_argument('--pile-names')
+    p.add_argument('--unread-pile', action='append', default=[], metavar='NAME',
+                   help='a pile that is not down by this failover, but none of whose static group PDisks can be read '
+                   '(for example, disconnected long ago and gone); without it choose stops when no PDisk of a pile '
+                   'that is not down has been read (repeatable)')
     p.add_argument('--force-use-fingerprint', metavar='FINGERPRINT',
                    help='when committed configurations of the newest generation conflict (different fingerprints), or '
                    'the PDisks hold two histories, each on its own PDisks, use the one with this fingerprint (hex, as '

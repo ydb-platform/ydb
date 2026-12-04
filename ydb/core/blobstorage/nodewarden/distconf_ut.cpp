@@ -9603,6 +9603,15 @@ selector_config: []
         UNIT_ASSERT_VALUES_EQUAL(after.GetSelfManagementConfig().GetAutomaticSchemeBoardManagement(),
             optOut == ESchemeBoardOptOut::DisableAndReenable);
         UNIT_ASSERT_VALUES_EQUAL(after.GetSchemeBoardConfig().SerializeAsString(), frozenSchemeBoard.SerializeAsString());
+        if (!after.GetSelfManagementConfig().GetAutomaticSchemeBoardManagement()) {
+            auto query = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
+            query->Record.MutableGetStateStorageConfig()->SetRecommended(true);
+            const auto response = InvokeKeeper(runtime, root, std::move(query));
+            const auto& result = response->Get()->Record;
+            UNIT_ASSERT_C(result.GetStatus() == result.OK, result.DebugString());
+            UNIT_ASSERT_VALUES_EQUAL(result.GetStateStorageConfig().GetSchemeBoardConfig().SerializeAsString(),
+                frozenSchemeBoard.SerializeAsString());
+        }
     }
 
     Y_UNIT_TEST(SelfHealHonorsLiveSchemeBoardOptOut) {

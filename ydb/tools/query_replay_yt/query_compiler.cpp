@@ -35,9 +35,14 @@ using namespace NKikimr::NKqp;
 
 // Opt-in UT diagnostic only (YDB_QUERY_REPLAY_DUMP_GUC=1). Off by default:
 // real captures can contain ydb_user / session identity.
-static void MaybeDumpReplayGuc(const TGUCSettings& gucSettings, const TString& queryId) {
+static void MaybeDumpReplayGuc(const TGUCSettings& gucSettings, const NJson::TJsonValue& replayDetails) {
     if (GetEnv("YDB_QUERY_REPLAY_DUMP_GUC") != "1") {
         return;
+    }
+    // Read query_id only when dumping — missing id must not abort ordinary --query.
+    TString queryId = "<missing>";
+    if (replayDetails.Has("query_id") && replayDetails["query_id"].IsString()) {
+        queryId = replayDetails["query_id"].GetStringRobust();
     }
     // One write so concurrent --query actors cannot interleave prefix/payload.
     const TString line = TStringBuilder()
@@ -293,7 +298,7 @@ private:
         gucSettings->ImportFromJson(ReplayDetails);
         KqpHost = CreateKqpHost(Gateway, TString(Query->Cluster()), TString(Query->Database()), Config, ModuleResolverState->ModuleResolver,
             federatedQuerySetup, nullptr, gucSettings, NKikimrConfig::TQueryServiceConfig(), Nothing(), FunctionRegistry, false);
-        MaybeDumpReplayGuc(*gucSettings, ReplayDetails["query_id"].GetStringSafe());
+        MaybeDumpReplayGuc(*gucSettings, ReplayDetails);
 
         IKqpHost::TPrepareSettings prepareSettings;
         prepareSettings.DocumentApiRestricted = false;

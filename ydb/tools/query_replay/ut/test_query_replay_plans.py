@@ -149,6 +149,7 @@ KNOWN_FALSE_POSITIVE_CASES = (
         id='update-indexes',
     ),
     # Base-table Lookup matches stream-index old-val read; only index writes differ.
+    # expected_mismatch_substr keeps XFAIL aimed at ExtraWriting direction, not TableMissing.
     *_xfail_both(
         {
             'query_id': 'plan-extra-writing-new-index',
@@ -166,6 +167,9 @@ KNOWN_FALSE_POSITIVE_CASES = (
                     },
                 ],
             }),
+            'expected_mismatch_substr': (
+                f'Extra write operation in new engine plan for table {INDEX_IMPL}'
+            ),
             **table_meta(TABLE_T1_INDEXED),
         },
         'YDBBUGS-1316: ExtraWriting on indexImplTable (old empty writes vs new '
@@ -189,6 +193,9 @@ KNOWN_FALSE_POSITIVE_CASES = (
                     },
                 ],
             }),
+            'expected_mismatch_substr': (
+                f'Extra write operation in old engine plan for table {INDEX_IMPL}'
+            ),
             **table_meta(TABLE_T1_INDEXED),
         },
         'YDBBUGS-1317: ExtraWriting — old plan keeps a separate index write that '

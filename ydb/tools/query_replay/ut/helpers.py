@@ -146,14 +146,19 @@ def _msg(query, output):
     return f'{_qid(query)}\n{output}'
 
 
+# Keys used only by UT asserts; must not appear in the --query JSON payload.
+_UT_META_KEYS = frozenset({'expected_mismatch_substr'})
+
+
 def run_replay(binary, query, *options, timeout=60, env=None):
+    payload = {k: v for k, v in query.items() if k not in _UT_META_KEYS}
     replay_details = {
         'query_type': 'QUERY_TYPE_SQL_DML',
         'query_cluster': 'local',
         'query_database': '/Root',
         'query_plan': EMPTY_PLAN,
         'table_metadata': json.dumps([]),
-        **query,
+        **payload,
     }
     run_env = os.environ.copy()
     run_env.pop('YDB_QUERY_REPLAY_DUMP_GUC', None)
@@ -196,10 +201,19 @@ def assert_local_compile_ok(query, **run_kwargs):
     return output
 
 
+def _raise_plan_mismatch(query, output):
+    expected = query.get('expected_mismatch_substr')
+    if expected and expected not in output:
+        raise AssertionError(_msg(
+            query, f'unexpected plan mismatch (want {expected!r}):\n{output}',
+        ))
+    raise PlanMismatchError(_msg(query, output))
+
+
 def assert_local_plan_ok(query):
     output = assert_local_compile_ok(query)
     if PLAN_MISMATCH_MARKER in output:
-        raise PlanMismatchError(_msg(query, output))
+        _raise_plan_mismatch(query, output)
     return output
 
 
@@ -219,7 +233,7 @@ def assert_yt_ok(query, *options):
     output = result.stdout
     assert result.returncode == 0, _msg(query, output)
     if PLAN_MISMATCH_MARKER in output:
-        raise PlanMismatchError(_msg(query, output))
+        _raise_plan_mismatch(query, output)
     lines = output.splitlines()
     assert 'unspecified' in lines, _msg(query, output)
     assert 'compile_error' not in lines, _msg(query, output)

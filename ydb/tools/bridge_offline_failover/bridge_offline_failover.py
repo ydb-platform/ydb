@@ -1597,10 +1597,11 @@ def do_choose(args):
                          'the choice above is the newest configuration among the PDisks read, with the same risk as '
                          'reading a single PDisk' % problems)
 
-    # proposals newer than the committed configuration
+    # proposals other than the committed configuration, from its generation on (a different fingerprint of the same
+    # generation is a competitor too), as ProcessCollectConfigs takes them
     choice = ('committed', committed[top][0])
     max_seen = max([g for g, _ in committed] + [g for g, _ in proposed])
-    newer = sorted((k for k in proposed if k[0] > top[0]), reverse=True)
+    newer = sorted((k for k in proposed if k[0] >= top[0] and k != top), reverse=True)
     forced_proposal = None
     if args.use_proposed_fingerprint:
         forced_proposal = [k for k in proposed
@@ -1646,6 +1647,26 @@ def do_choose(args):
                  'static groups is checked' % u64(p.get('Generation')))
         return disk_quorum is not False and has_storage_quorum(p, possible)
 
+    # A proposal is made only on top of a committed configuration: the parent of a proposal found on the PDisks was
+    # committed, however few copies of it are left (requiredParents of ProcessCollectConfigs). It must be found.
+    required = set()
+    if not forced_proposal:
+        for key in newer:
+            prev = configs_by_key[key].get('PrevConfig')
+            if not prev:
+                continue
+            parent = (u64(prev.get('Generation')), fingerprint_of(prev))
+            if parent[0] < top[0] or parent == top:
+                continue
+            if parent not in configs_by_key:
+                raise Fail('the proposal of generation %d (fingerprint %s, files %s) follows the configuration of '
+                           'generation %d, fingerprint %s, so that one was committed, but it is on none of the PDisks '
+                           'used. Read more PDisks (the static group PDisks not read yet) and run choose again, or pick '
+                           'the configuration to go on with by --use-proposed-fingerprint <FINGERPRINT>'
+                           % (key[0], fingerprint_hex(configs_by_key[key]), ', '.join(e[3] for e in proposed[key]),
+                              parent[0], fingerprint_hex(prev)))
+            required.add(parent)
+
     candidates = []  # possibly accepted proposals that continue the committed configuration
     for key in newer:
         p_entries = proposed[key]
@@ -1656,11 +1677,14 @@ def do_choose(args):
                          ': chosen (--use-proposed-fingerprint)' if key == forced_proposal[0] else ''))
             continue
         extends_top = extends(p, top)
-        possible = may_be_accepted(p, set((e[0], e[1]) for e in p_entries))
+        if key in required:
+            possible, verdict = True, 'was accepted (a proposal on the PDisks follows it)'
+        else:
+            possible = may_be_accepted(p, set((e[0], e[1]) for e in p_entries))
+            verdict = 'may have been accepted' if possible else 'could not have been accepted'
         out.write('Proposed configuration of generation %d (fingerprint %s) on %d PDisk(s): %s, %s\n'
                   % (key[0], fingerprint_hex(p), len(p_entries),
-                     'extends the committed one' if extends_top else 'does NOT extend the committed one',
-                     'may have been accepted' if possible else 'could not have been accepted'))
+                     'extends the committed one' if extends_top else 'does NOT extend the committed one', verdict))
         if possible and extends_top:
             candidates.append(key)
         elif possible and not extends_top:

@@ -622,6 +622,46 @@ class TestFailover(unittest.TestCase):
         with self.assertRaises(m.Fail):
             m.group_quorum({'ErasureSpecies': 1, 'Rings': []}, set())
 
+    def test_choose_required_parent(self):
+        # proposal 7 follows proposal 6, so 6 was committed, even if neither has a quorum of copies left: 6 is chosen,
+        # never the older committed 5
+        base = make_config(cs_generation=2, erasure='block-4-2')
+        p6 = make_config(cs_generation=2, erasure='block-4-2', generation=6)
+        p7 = make_config(cs_generation=2, erasure='block-4-2', generation=7)
+        records = dict(('host-pile1-%d.example' % i, {'CommittedStorageConfig': base}) for i in range(8))
+        records['host-pile1-0.example']['ProposedStorageConfig'] = p6
+        records['host-pile1-1.example']['ProposedStorageConfig'] = p7
+        code, out, err = run('choose', '--index', self.index_of(base, records), '--pile', 'pile0')
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('generation 6 (fingerprint %s) on 1 PDisk(s): extends the committed one, was accepted'
+                      % m.fingerprint_hex(p6), out)
+        self.assertIn('generation 7 (fingerprint %s) on 1 PDisk(s): extends the committed one, could not have been '
+                      'accepted' % m.fingerprint_hex(p7), out)
+        self.assertIn('host-pile1-0.example.json', out.split('Chosen: proposed')[1])
+        # the parent is on no PDisk read: stop
+        del records['host-pile1-0.example']['ProposedStorageConfig']
+        code, out, err = run('choose', '--index', self.index_of(base, records), '--pile', 'pile0')
+        self.assertEqual(code, 1, out + err)
+        self.assertIn('so that one was committed, but it is on none of the PDisks used', err)
+        self.assertNotIn('Chosen:', out)
+
+    def test_choose_same_generation_proposal(self):
+        # committed 5/A on one PDisk; proposal 5/B (after 4) on four, three not read: B may have reached six of eight,
+        # so A is not chosen silently
+        a = make_config(cs_generation=2, erasure='block-4-2')
+        b = copy.deepcopy(a)
+        b['Fingerprint'] = base64.b64encode(b'B').decode()
+        old = make_config(cs_generation=2, erasure='block-4-2', generation=4)
+        records = {'host-pile1-0.example': {'CommittedStorageConfig': a}}
+        for i in range(1, 5):
+            records['host-pile1-%d.example' % i] = {'CommittedStorageConfig': old, 'ProposedStorageConfig': b}
+        code, out, err = run('choose', '--index', self.index_of(a, records), '--pile', 'pile0')
+        self.assertEqual(code, 1, out + err)
+        self.assertIn('generation 5 (fingerprint %s) on 4 PDisk(s): does NOT extend the committed one, may have been '
+                      'accepted' % m.fingerprint_hex(b), out)
+        self.assertIn('does not follow the newest committed configuration', err)
+        self.assertNotIn('Chosen:', out)
+
     def test_choose_next_command_from_proposal(self):
         # the committed configuration has pile0 primary, the chosen proposal makes pile1 primary, and pile1 is down:
         # the next command needs --new-primary of the proposal

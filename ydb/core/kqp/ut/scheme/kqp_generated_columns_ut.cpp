@@ -128,6 +128,67 @@ std::string GeneratedColumnDDL(const std::string& expr, const std::string& prefi
     )";
 }
 
+void CheckGeneratedColumnAnsiIn(bool stored, bool createThroughTableApi) {
+    TKikimrRunner kikimr(TKikimrSettings(GeneratedColumnsAppConfig()).SetWithSampleTables(false));
+    auto querySession = kikimr.GetQueryClient().GetSession().ExtractValueSync().GetSession();
+    auto tableSession = kikimr.GetTableClient().CreateSession().ExtractValueSync().GetSession();
+    const char* mode = stored ? "STORED" : "VIRTUAL";
+
+    const TString ddl = TStringBuilder() << R"(
+        PRAGMA DisableAnsiInForEmptyOrNullableItemsCollections;
+        CREATE TABLE TestTable (
+            k Int32 NOT NULL,
+            n Int32,
+            matched Bool GENERATED ALWAYS AS (k IN AsList(1, NULL)) )" << mode << R"(,
+            excluded Bool GENERATED ALWAYS AS (k NOT IN (1, NULL)) )" << mode << R"(,
+            empty_in Bool GENERATED ALWAYS AS (n IN ()) )" << mode << R"(,
+            empty_not_in Bool GENERATED ALWAYS AS (n NOT IN ()) )" << mode << R"(,
+            local_match Bool GENERATED ALWAYS AS (
+                (($x, $key) -> { RETURN $x IN AsList($key, $key + 1); })(COALESCE(n, 0), k)
+            ) )" << mode << R"(,
+            PRIMARY KEY (k)
+        );
+    )";
+    if (createThroughTableApi) {
+        const auto result = tableSession.ExecuteSchemeQuery(ddl).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    } else {
+        const auto result = querySession.ExecuteQuery(ddl, TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    }
+
+    const auto queryInsert = querySession.ExecuteQuery(R"(
+        PRAGMA DisableAnsiInForEmptyOrNullableItemsCollections;
+        INSERT INTO TestTable (k, n) VALUES (1, 1);
+    )", TTxControl::NoTx()).ExtractValueSync();
+    UNIT_ASSERT_C(queryInsert.IsSuccess(), queryInsert.GetIssues().ToString());
+
+    const auto tableTx = NYdb::NTable::TTxControl::BeginTx().CommitTx();
+    const auto tableInsert = tableSession.ExecuteDataQuery("INSERT INTO TestTable (k, n) VALUES (2, NULL), (3, 3);",
+        tableTx).ExtractValueSync();
+    UNIT_ASSERT_C(tableInsert.IsSuccess(), tableInsert.GetIssues().ToString());
+
+    constexpr auto select = R"(
+        PRAGMA DisableAnsiInForEmptyOrNullableItemsCollections;
+        SELECT k, matched, excluded, empty_in, empty_not_in, local_match,
+            COALESCE(2 IN (1, NULL), TRUE) AS outer_in
+        FROM TestTable ORDER BY k;
+    )";
+    constexpr auto expected = R"([
+        [1;[%true];[%false];[%false];[%true];[%true];%false];
+        [2;#;#;[%false];[%true];[%false];%false];
+        [3;#;#;[%false];[%true];[%true];%false]
+    ])";
+
+    const auto queryResult = querySession.ExecuteQuery(select, TTxControl::NoTx()).ExtractValueSync();
+    UNIT_ASSERT_C(queryResult.IsSuccess(), queryResult.GetIssues().ToString());
+    CompareYson(expected, FormatResultSetYson(queryResult.GetResultSet(0)));
+
+    const auto tableResult = tableSession.ExecuteDataQuery(select, tableTx).ExtractValueSync();
+    UNIT_ASSERT_C(tableResult.IsSuccess(), tableResult.GetIssues().ToString());
+    CompareYson(expected, FormatResultSetYson(tableResult.GetResultSet(0)));
+}
+
 void CheckGeneratedColumnsRejected(const std::vector<std::pair<std::string, TString>>& cases) {
     auto appConfig = GeneratedColumnsAppConfig();
     TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));
@@ -1402,6 +1463,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         const std::pair<const char*, const char*> expressions[] = {
             {"CAST(YQL::RandomNumber() AS Int32)", "RandomNumber"},
             {"k + CAST(RandomNumber(k) AS Int32)", "RandomNumber"},
+            {"IF(k IN AsList(CAST(RandomNumber(k) AS Int32)), 1, 0)", "RandomNumber"},
             {"CAST(Random(k, a) * 100 AS Int32)", "Random"},
             {"IF(RandomUuid(k) IS NULL, 0, 1)", "RandomUuid"},
             {"IF(FALSE, CAST(RandomNumber(k) AS Int32), k)", "RandomNumber"},
@@ -1495,25 +1557,12 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         });
     }
 
-    Y_UNIT_TEST_TWIN(InOperatorRejected, Stored) {
-        const char* mode = Stored ? "STORED" : "VIRTUAL";
-        const TString error = "IN is not allowed in generated column expressions";
-        CheckGeneratedColumnsRejected({
-            {GeneratedColumnDDL("IF(k IN (1, 2), 1, 0)", "", mode), error},
-            {GeneratedColumnDDL("IF(k NOT IN (1, 2), 1, 0)", "", mode), error},
-            {GeneratedColumnDDL("IF(k IN AsList(1, NULL), 1, 0)", "", mode), error},
-            {GeneratedColumnDDL("IF((($x) -> { RETURN $x IN (1, 2); })(k), 1, 0)", "", mode), error},
-            {GeneratedColumnDDL("IF(COALESCE(Nothing(OptionalType(TypeOf(k IN (1, 2)))), FALSE), 1, 0)", "", mode), error},
-        });
+    Y_UNIT_TEST_TWIN(AnsiInWithQueryApiDdl, Stored) {
+        CheckGeneratedColumnAnsiIn(Stored, false);
     }
 
-    Y_UNIT_TEST_TWIN(InOperatorRejectedByTableApi, Stored) {
-        TKikimrRunner kikimr(TKikimrSettings(GeneratedColumnsAppConfig()).SetWithSampleTables(false));
-        auto session = kikimr.GetTableClient().CreateSession().ExtractValueSync().GetSession();
-        const auto ddl = GeneratedColumnDDL("IF(k IN AsList(1, NULL), 1, 0)", "", Stored ? "STORED" : "VIRTUAL");
-        const auto result = session.ExecuteSchemeQuery(ddl).ExtractValueSync();
-        UNIT_ASSERT(!result.IsSuccess());
-        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "IN is not allowed in generated column expressions");
+    Y_UNIT_TEST_TWIN(AnsiInWithTableApiDdl, Stored) {
+        CheckGeneratedColumnAnsiIn(Stored, true);
     }
 
     Y_UNIT_TEST(SelfReferenceRejected) {
@@ -1856,16 +1905,18 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
 
     Y_UNIT_TEST_TWIN(UnreviewedPgComparisonRejected, Stored) {
         const char* mode = Stored ? "STORED" : "VIRTUAL";
-        const TString ddl = TStringBuilder() << R"(
-            CREATE TABLE TestTable (
-                k Int32 NOT NULL,
-                lhs PgText,
-                rhs PgText,
-                v Int32 GENERATED ALWAYS AS (IF(lhs < rhs, k, 0)) )" << mode << R"(,
-                PRIMARY KEY (k)
-            );
-        )";
-        CheckGeneratedColumnRejected(ddl, "no determinism contract for PostgreSQL operation", GeneratedColumnsPgAppConfig());
+        for (const char* predicate : {"lhs < rhs", "lhs IN AsList(rhs)"}) {
+            const TString ddl = TStringBuilder() << R"(
+                CREATE TABLE TestTable (
+                    k Int32 NOT NULL,
+                    lhs PgText,
+                    rhs PgText,
+                    v Int32 GENERATED ALWAYS AS (IF()" << predicate << ", k, 0)) " << mode << R"(,
+                    PRIMARY KEY (k)
+                );
+            )";
+            CheckGeneratedColumnRejected(ddl, "no determinism contract for PostgreSQL operation", GeneratedColumnsPgAppConfig());
+        }
     }
 
     Y_UNIT_TEST_TWIN(UnreviewedPgUniquenessRejected, Stored) {

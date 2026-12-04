@@ -101,19 +101,12 @@ namespace {
 
 using namespace NNodes;
 
-enum class EColumnExpressionKind {
-    Default,
-    Generated,
-};
-
-TExprNode::TPtr CompileText(const TString& sqlText, EColumnExpressionKind kind, TExprContext& ctx,
+TExprNode::TPtr CompileText(const TString& sqlText, TExprContext& ctx,
     NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver)
 {
     auto translationSettings = settingsBuilder.Build(ctx);
     translationSettings.Mode = NSQLTranslation::ESqlMode::LIMITED_VIEW;
-    if (kind == EColumnExpressionKind::Default) {
-        translationSettings.Flags.insert("AnsiInForEmptyOrNullableItemsCollections");
-    }
+    translationSettings.Flags.insert("AnsiInForEmptyOrNullableItemsCollections");
 
     NSQLTranslation::TTranslators translators(nullptr,
         NKikimr::NKqp::MakeKqpSqlV1Translator(settingsBuilder.GetIsAmbiguityError(), /*enableRemoteEmbedderAlias=*/false),
@@ -316,6 +309,11 @@ bool UsesWholeRow(const TExprNode& node, const TExprNode* rowArg, TNodeSet& visi
     return false;
 }
 
+enum class EColumnExpressionKind {
+    Default,
+    Generated,
+};
+
 struct TDiagnostics {
     TString Subject;
     TString CompileFailure;
@@ -408,7 +406,7 @@ TExprNode::TPtr CompileScalarExpr(const TString& sqlText, const TDiagnostics& di
     TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder,
     const IModuleResolver::TPtr& moduleResolver)
 {
-    auto queryGraph = CompileText(sqlText, kind, ctx, settingsBuilder, moduleResolver);
+    auto queryGraph = CompileText(sqlText, ctx, settingsBuilder, moduleResolver);
     if (!queryGraph) {
         ctx.AddError(TIssue(diagnostics.CompileFailure));
         return nullptr;
@@ -529,19 +527,8 @@ bool ValidateDefaultColumnReferences(const TExprNode& lambda, const TString& col
 TExprNode::TPtr CompileGeneratedExpr(const TString& sqlText, const TString& columnName, TExprContext& ctx,
     NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver)
 {
-    auto lambda = CompileScalarExpr(sqlText, GeneratedDiagnostics(columnName), EColumnExpressionKind::Generated,
+    return CompileScalarExpr(sqlText, GeneratedDiagnostics(columnName), EColumnExpressionKind::Generated,
         ctx, settingsBuilder, moduleResolver);
-    if (!lambda) {
-        return nullptr;
-    }
-
-    if (FindNode(lambda->TailPtr(), [](const TExprNode::TPtr& node) { return TCoSqlIn::Match(node.Get()); })) {
-        ctx.AddError(TIssue(TStringBuilder()
-            << "IN is not allowed in generated column expressions (column " << columnName << ')'));
-        return nullptr;
-    }
-
-    return lambda;
 }
 
 TMaybe<TVector<TExprNode::TPtr>> CompileGeneratedExprs(const TString& sqlText, TConstArrayRef<TString> columnNames,

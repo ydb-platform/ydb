@@ -71,7 +71,7 @@ bool IsReviewedCallable(const TExprNode& node) {
         "Member", "Nth", "SqlAccess",
         "Variant", "VariantItem", "Guess", "Visit", "AddMember", "ReplaceMember", "RemoveMember",
         "ForceRemoveMember", "StructMembers", "Length", "HasItems", "Lookup", "Contains",
-        "SqlBetween", "ListMap", "ListFlatMap", "ListFilter", "Map", "FlatMap", "Filter",
+        "SqlBetween", "SqlIn", "ListMap", "ListFlatMap", "ListFilter", "Map", "FlatMap", "Filter",
         "ListSum", "ListAvg", "ListMin", "ListMax", "ListAny", "ListAll", "ListHas", "ListConcat",
         "ListFold", "ListFold1", "ListFoldMap", "ListFold1Map", "ListHead", "ListLast", "ListReverse",
         "ListSkip", "ListTake", "ListSort", "ListTakeWhile", "ListSkipWhile", "ListTakeWhileInclusive",
@@ -252,7 +252,7 @@ bool HasUnreviewedPgOverload(const TExprNode& node) {
     }
 
     if (!NNodes::TCoCompare::Match(&node) && !node.IsCallable({"Min", "Max", "AggrMin", "AggrMax",
-        "ListHas", "Contains", "Lookup", "ToDict", "Dict", "AsDict", "Sort", "Top", "TopSort", "UniqStable"}))
+        "SqlIn", "ListHas", "Contains", "Lookup", "ToDict", "Dict", "AsDict", "Sort", "Top", "TopSort", "UniqStable"}))
     {
         return false;
     }

@@ -508,18 +508,16 @@ public:
             TSnapshotKey key(snapshot.GetOwnerId(), snapshot.GetPathId(), snapshot.GetStep(), snapshot.GetTxId());
             if (!isFirstSnapshot) {
                 receivedKeys.insert(key);
-                // Only one source shard enqueues the terminal result for the whole table.
-                if ((snapshot.GetFlags() & TSnapshot::FlagChecksumResultPublished) && Self->GetSnapshotManager().GetSnapshots().contains(key)) {
-                    Self->GetSnapshotManager().PersistAddSnapshotFlags(db, key, TSnapshot::FlagChecksumResultPublished);
-                }
                 continue;
             }
 
-            Self->GetSnapshotManager().PersistAddSnapshot(
-                db, key,
-                snapshot.GetName(),
-                snapshot.GetFlags(),
-                TDuration::MilliSeconds(snapshot.GetTimeoutMs()));
+            // A merged shard may still owe a result for one of its source ranges.
+            // Retrying can publish another copy on ranges that already received it.
+            ui64 flags = snapshot.GetFlags();
+            if (Self->DstSplitDescription->SourceRangesSize() > 1) {
+                flags &= ~TSnapshot::FlagChecksumResultPublished;
+            }
+            Self->GetSnapshotManager().PersistAddSnapshot(db, key, snapshot.GetName(), flags, TDuration::MilliSeconds(snapshot.GetTimeoutMs()));
         }
 
         // Snapshots are only valid when received from all source shards

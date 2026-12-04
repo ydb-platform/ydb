@@ -913,13 +913,6 @@ TString TChangeRecord::GetPartitionKey() const {
         return *PartitionKey;
     }
 
-    if (Kind == EKind::CdcChecksumResult) {
-        // Results have no row key. One stable routing key delivers each result
-        // to a single partition and preserves its destination across retries.
-        PartitionKey.ConstructInPlace(MD5::Calc("checksum_result"));
-        return *PartitionKey;
-    }
-
     Y_ENSURE(Kind == EKind::CdcDataChange);
     Y_ENSURE(Schema);
 

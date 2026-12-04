@@ -3,8 +3,6 @@
 #include <ydb/library/aclib/user_context.h>
 #include <ydb/library/table_digest/aggregate.h>
 
-#include <util/generic/algorithm.h>
-
 namespace NKikimr::NDataShard {
 
 IDataShardChangeCollector::TChange TDataShard::PersistChecksumRecord(NIceDb::TNiceDb& db, TChangeRecord::EKind kind, TRowVersion version,
@@ -55,7 +53,7 @@ public:
             Status = Ydb::StatusIds::UNAVAILABLE;
             return true;
         }
-        const auto& result = Request->Get()->Record;
+        const auto& result = Request->Get()->Record.GetResult();
         const auto& meta = result.GetMeta();
         const auto tableId = TPathId::FromProto(meta.GetTableId());
         const auto* table = Self->GetUserTables().FindPtr(tableId.LocalPathId);
@@ -82,13 +80,20 @@ public:
             Status = Ydb::StatusIds::OVERLOADED;
             return true;
         }
-        auto readyFeed = [&](const auto& pathId) {
-            const auto* feed = (*table)->CdcStreams.FindPtr(TPathId::FromProto(pathId));
-            return feed && feed->State == NKikimrSchemeOp::ECdcStreamStateReady && feed->Format == NKikimrSchemeOp::ECdcStreamFormatJson;
-        };
-        if (success && (meta.GetTableSchemaVersion() != (*table)->GetTableSchemaVersion() || !AllOf(meta.GetStreamPathIds(), readyFeed))) {
-            Status = Ydb::StatusIds::PRECONDITION_FAILED;
-            return true;
+        const bool keyRangeFeedsOnly = Request->Get()->Record.GetKeyRangeFeedsOnly();
+        TVector<TPathId> feeds;
+        for (const auto& id : meta.GetStreamPathIds()) {
+            const auto pathId = TPathId::FromProto(id);
+            const auto* feed = (*table)->CdcStreams.FindPtr(pathId);
+            if (keyRangeFeedsOnly && (!feed || feed->PartitioningMode != NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange)) {
+                continue;
+            }
+            if (feed && feed->State == NKikimrSchemeOp::ECdcStreamStateReady && feed->Format == NKikimrSchemeOp::ECdcStreamFormatJson) {
+                feeds.push_back(pathId);
+            } else if (success) {
+                Status = Ydb::StatusIds::PRECONDITION_FAILED;
+                return true;
+            }
         }
 
         // The queue order is allocated here. The payload keeps the source checkpoint version.
@@ -97,11 +102,9 @@ public:
         auto record = result;
         record.MutableMeta()->ClearStreamPathIds();
         const auto body = record.SerializeAsString();
-        for (const auto& pathId : meta.GetStreamPathIds()) {
-            if (readyFeed(pathId)) {
-                Changes.push_back(Self->PersistChecksumRecord(db, TChangeRecord::EKind::CdcChecksumResult, version, tableId,
-                    (*table)->GetTableSchemaVersion(), TPathId::FromProto(pathId), body));
-            }
+        for (const auto& pathId : feeds) {
+            Changes.push_back(Self->PersistChecksumRecord(
+                db, TChangeRecord::EKind::CdcChecksumResult, version, tableId, (*table)->GetTableSchemaVersion(), pathId, body));
         }
         snapshots.PersistAddSnapshotFlags(db, checkpoint, TSnapshot::FlagChecksumResultPublished);
         return true;

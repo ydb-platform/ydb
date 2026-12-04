@@ -137,6 +137,33 @@ public:
         std::vector<NScheme::TVirtualTimestamp> Pending;
     };
 
+    struct TSchemaSyncObject {
+        enum class EState {
+            Unspecified,
+            Pending,
+            Active,
+            Blocked,
+            Dropping,
+        };
+
+        std::string SrcPath;
+        std::string DstPath;
+        EState State = EState::Unspecified;
+        NYdb::NIssue::TIssues Issues;
+    };
+
+    struct TSchemaSync {
+        bool InitialRoundDone = false;
+        std::optional<TInstant> LastRoundTime;
+        std::optional<TInstant> LastWalkTime;
+        NYdb::NIssue::TIssues RoundIssues;
+        uint64_t ObjectCount = 0;
+        // Tracked objects that are not active.
+        std::vector<TSchemaSyncObject> Objects;
+        // Source paths in scope that are not replicated.
+        std::vector<std::string> NotReplicated;
+    };
+
     struct TItem {
         uint64_t Id;
         std::string SrcPath;
@@ -182,6 +209,9 @@ public:
     // Missing means unavailable; empty lists do not imply that replication caught up.
     const std::optional<TTransactions>& GetTransactions() const;
 
+    // Present only for a replication that follows the set of tables under its source paths.
+    const std::optional<TSchemaSync>& GetSchemaSync() const;
+
     EState GetState() const;
     const TRunningState& GetRunningState() const;
     const TErrorState& GetErrorState() const;
@@ -194,6 +224,7 @@ private:
     EAvailabilityPeriodKind AvailabilityPeriodKind_ = EAvailabilityPeriodKind::Unknown;
     std::optional<TDuration> AvailabilityPeriod_;
     std::optional<TTransactions> Transactions_;
+    std::optional<TSchemaSync> SchemaSync_;
 
     std::variant<
         TRowConsistency,

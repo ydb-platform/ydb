@@ -1,0 +1,64 @@
+#include <ydb/public/lib/ydb_cli/common/describe.h>
+#include <ydb/public/api/protos/draft/ydb_replication.pb.h>
+
+#include <library/cpp/testing/unittest/registar.h>
+
+#include <util/stream/str.h>
+
+using namespace NYdb;
+using namespace NYdb::NConsoleClient;
+
+namespace {
+
+TString PrintPretty(Ydb::Replication::DescribeReplicationResult proto) {
+    proto.mutable_connection_params()->set_database("/src_db");
+    proto.mutable_running();
+    TDriver driver(TDriverConfig().SetEndpoint("localhost:2135"));
+    TStringStream out;
+    TDescribeLogic logic(driver, out);
+    TDescribeOptions options;
+    options.Database = "/dst_db";
+    NReplication::TDescribeReplicationResult result(TStatus(EStatus::SUCCESS, {}), std::move(proto));
+    UNIT_ASSERT_VALUES_EQUAL(logic.PrintReplicationResponsePretty(result, options), EXIT_SUCCESS);
+    driver.Stop(true);
+    return out.Str();
+}
+
+}
+
+Y_UNIT_TEST_SUITE(DescribeReplication) {
+    Y_UNIT_TEST(NoSchemaSync) {
+        const auto out = PrintPretty({});
+        UNIT_ASSERT_C(!out.Contains("Schema sync"), out);
+    }
+
+    Y_UNIT_TEST(SchemaSync) {
+        using TObject = Ydb::Replication::DescribeReplicationResult::SchemaSync::Object;
+        Ydb::Replication::DescribeReplicationResult proto;
+        auto& sync = *proto.mutable_schema_sync();
+        sync.set_initial_round_done(true);
+        sync.mutable_last_round_time()->set_seconds(1700000000);
+        sync.mutable_round_issues()->Add()->set_message("listing failed");
+        sync.set_object_count(3);
+        auto& object = *sync.add_objects();
+        object.set_source_path("/src_db/app/a");
+        object.set_destination_path("/dst_db/app/a");
+        object.set_state(TObject::STATE_BLOCKED);
+        object.add_issues()->set_message("occupied");
+        sync.add_not_replicated("/src_db/app/b/by_vector");
+
+        const auto out = PrintPretty(std::move(proto));
+        UNIT_ASSERT_C(out.Contains("Schema sync:"), out);
+        UNIT_ASSERT_C(out.Contains("Initial round: done"), out);
+        UNIT_ASSERT_C(out.Contains("Last round: 2023-11-14T22:13:20Z"), out);
+        UNIT_ASSERT_C(out.Contains("Last walk: never"), out);
+        UNIT_ASSERT_C(out.Contains("Objects: 3"), out);
+        UNIT_ASSERT_C(out.Contains("Round issues: ") && out.Contains("listing failed"), out);
+        UNIT_ASSERT_C(out.Contains("Objects not active:"), out);
+        UNIT_ASSERT_C(out.Contains("app/a"), out);
+        UNIT_ASSERT_C(!out.Contains("/src_db/app/a"), out);
+        UNIT_ASSERT_C(out.Contains("Blocked"), out);
+        UNIT_ASSERT_C(out.Contains("occupied"), out);
+        UNIT_ASSERT_C(out.Contains("Not replicated:\n  app/b/by_vector"), out);
+    }
+}

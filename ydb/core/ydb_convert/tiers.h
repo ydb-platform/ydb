@@ -16,27 +16,27 @@ namespace NKikimr {
             : PartitionConfig(partitionConfig)
         { }
 
-        NKikimrSchemeOp::TTierDescription* MutableNamedTier(const TString& name) {
+        NKikimrSchemeOp::TFamilyDescription* MutableNamedTier(const TString& name) {
             Modified = true;
 
             if (NamedTierIndex.empty() && PartitionConfig->TiersSize() > 0) {
                 for (size_t index = 0; index < PartitionConfig->TiersSize(); ++index) {
-                    const auto& tier = PartitionConfig->GetTiers(index);
-                    if (tier.HasName()) {
-                        NamedTierIndex.emplace(tier.GetName(), index);
+                    const auto& family = PartitionConfig->GetTiers(index).GetFamily();
+                    if (family.HasName()) {
+                        NamedTierIndex.emplace(family.GetName(), index);
                     }
                 }
             }
 
             auto it = NamedTierIndex.find(name);
             if (it != NamedTierIndex.end()) {
-                return PartitionConfig->MutableTiers(it->second);
+                return PartitionConfig->MutableTiers(it->second)->MutableFamily();
             }
 
             NamedTierIndex.emplace(name, PartitionConfig->TiersSize());
-            auto* tier = PartitionConfig->AddTiers();
-            tier->SetName(name);
-            return tier;
+            auto* family = PartitionConfig->AddTiers()->MutableFamily();
+            family->SetName(name);
+            return family;
         }
 
         bool ApplyTierSettings(
@@ -54,23 +54,30 @@ namespace NKikimr {
 
             if (tierSettings.has_data()) {
                 auto* dst = tier->MutableStorageConfig();
-                dst->SetPreferredPoolKind(tierSettings.data().media());
-                dst->SetAllowOtherKinds(false);
+                auto applyDataSettings = [&](NKikimrSchemeOp::TStorageSettings* storage) {
+                    storage->SetPreferredPoolKind(tierSettings.data().media());
+                    storage->SetAllowOtherKinds(false);
+                };
+                applyDataSettings(dst->MutableData());
+                // Named tiers use DATA for both page collections and external blobs.
+                if (tierSettings.name() != "default") {
+                    applyDataSettings(dst->MutableExternal());
+                }
             }
 
             switch (tierSettings.compression()) {
                 case Ydb::Table::Tier::COMPRESSION_UNSPECIFIED:
                     break;
                 case Ydb::Table::Tier::COMPRESSION_NONE:
-                    tier->SetCodec(NKikimrSchemeOp::ColumnCodecPlain);
-                    tier->ClearCodecLevel();
+                    tier->SetColumnCodec(NKikimrSchemeOp::ColumnCodecPlain);
+                    tier->ClearColumnCodecLevel();
                     break;
                 case Ydb::Table::Tier::COMPRESSION_LZ4:
-                    tier->SetCodec(NKikimrSchemeOp::ColumnCodecLZ4);
-                    tier->ClearCodecLevel();
+                    tier->SetColumnCodec(NKikimrSchemeOp::ColumnCodecLZ4);
+                    tier->ClearColumnCodecLevel();
                     break;
                 case Ydb::Table::Tier::COMPRESSION_ZSTD:
-                    tier->SetCodec(NKikimrSchemeOp::ColumnCodecZSTD);
+                    tier->SetColumnCodec(NKikimrSchemeOp::ColumnCodecZSTD);
                     break;
                 default:
                     *code = Ydb::StatusIds::BAD_REQUEST;
@@ -82,7 +89,7 @@ namespace NKikimr {
             }
 
             if (tierSettings.has_compression_level()) {
-                tier->SetCodecLevel(tierSettings.compression_level());
+                tier->SetColumnCodecLevel(tierSettings.compression_level());
             }
 
             switch (tierSettings.cache_mode()) {
@@ -94,7 +101,7 @@ namespace NKikimr {
                         *error = "Setting cache_mode is not allowed";
                         return false;
                     }
-                    tier->SetCacheMode(NKikimrSchemeOp::ColumnCacheModeRegular);
+                    tier->SetColumnCacheMode(NKikimrSchemeOp::ColumnCacheModeRegular);
                     break;
                 case Ydb::Table::Tier::CACHE_MODE_IN_MEMORY:
                     if (!AppData()->FeatureFlags.GetEnableTableCacheModes()) {
@@ -102,7 +109,7 @@ namespace NKikimr {
                         *error = "Setting cache_mode is not allowed";
                         return false;
                     }
-                    tier->SetCacheMode(NKikimrSchemeOp::ColumnCacheModeTryKeepInMemory);
+                    tier->SetColumnCacheMode(NKikimrSchemeOp::ColumnCacheModeTryKeepInMemory);
                     break;
                 default:
                     *code = Ydb::StatusIds::BAD_REQUEST;

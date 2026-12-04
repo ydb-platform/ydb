@@ -23,10 +23,10 @@ NKikimrSchemeOp::TTableDescription AbsoluteTieringTable() {
     table.AddKeyColumnNames("key");
     table.SetUniformPartitionsCount(2);
     auto* config = table.MutablePartitionConfig();
-    auto* warm = config->AddTiers();
+    auto* warm = config->AddTiers()->MutableFamily();
     warm->SetName("warm");
     warm->SetId(42);
-    auto* archive = config->AddTiers();
+    auto* archive = config->AddTiers()->MutableFamily();
     archive->SetName("archive");
     archive->SetId(7);
     for (const ui32 tierId : {0u, 42u, 42u, 7u, 7u}) {

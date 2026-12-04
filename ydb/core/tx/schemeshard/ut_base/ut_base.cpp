@@ -5524,7 +5524,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table"
             Columns { Name: "key" Type: "Uint64" }
-            Columns { Name: "value" Type: "Utf8" FamilyName: "payload" }
+            Columns { Name: "value" Type: "Utf8" FamilyName: "archive" }
             KeyColumnNames: ["key"]
             PartitionConfig {
                 ColumnFamilies { Id: 0 StorageConfig {
@@ -5532,13 +5532,18 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
                     Log { PreferredPoolKind: "pool-kind-1" }
                     Data { PreferredPoolKind: "pool-kind-1" }
                 } }
-                ColumnFamilies { Name: "payload" }
-                Tiers { Name: "default" Codec: ColumnCodecLZ4 }
+                ColumnFamilies { Name: "archive" }
+                Tiers { Family { Name: "default" ColumnCodec: ColumnCodecLZ4 } }
                 Tiers {
-                    Name: "archive" Codec: ColumnCodecZSTD CodecLevel: 4
-                    CacheMode: ColumnCacheModeTryKeepInMemory
-                    StorageConfig { PreferredPoolKind: "pool-kind-2" AllowOtherKinds: false }
-                    KeyIndexInDescriptor: true GroupIndexesInDescriptor: false
+                    Family {
+                        Name: "archive" ColumnCodec: ColumnCodecZSTD ColumnCodecLevel: 4
+                        ColumnCacheMode: ColumnCacheModeTryKeepInMemory
+                        StorageConfig {
+                            Data { PreferredPoolKind: "pool-kind-2" AllowOtherKinds: false }
+                            External { PreferredPoolKind: "pool-kind-2" AllowOtherKinds: false }
+                        }
+                        KeyIndexInDescriptor: true GroupIndexesInDescriptor: false
+                    }
                 }
             }
         )");
@@ -5547,8 +5552,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
         const auto created = DescribePath(runtime, "/MyRoot/Table", true);
         const auto& config = created.GetPathDescription().GetTable().GetPartitionConfig();
         UNIT_ASSERT_VALUES_EQUAL(config.TiersSize(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(config.GetTiers(0).GetName(), "archive");
-        const ui32 archiveId = config.GetTiers(0).GetId();
+        UNIT_ASSERT_VALUES_EQUAL(config.GetTiers(0).GetFamily().GetName(), "archive");
+        const ui32 archiveId = config.GetTiers(0).GetFamily().GetId();
         UNIT_ASSERT_UNEQUAL(archiveId, 0u);
         const auto shards = GetTableShards(runtime, TTestTxConfig::SchemeShard, "/MyRoot/Table");
         UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1);
@@ -5559,14 +5564,17 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
             const auto& current = described.GetPathDescription().GetTable().GetPartitionConfig();
             UNIT_ASSERT_VALUES_EQUAL(current.TiersSize(), 1);
             UNIT_ASSERT_VALUES_EQUAL(current.ColumnFamiliesSize(), expectedFamilies);
-            const auto& tier = current.GetTiers(0);
+            const auto& tier = current.GetTiers(0).GetFamily();
+            UNIT_ASSERT(tier.GetIsNamedTier());
             UNIT_ASSERT_VALUES_EQUAL(tier.GetId(), archiveId);
             UNIT_ASSERT_VALUES_EQUAL(tier.GetName(), "archive");
-            UNIT_ASSERT_EQUAL(tier.GetCodec(), NKikimrSchemeOp::ColumnCodecZSTD);
-            UNIT_ASSERT_VALUES_EQUAL(tier.GetCodecLevel(), level);
-            UNIT_ASSERT_EQUAL(tier.GetCacheMode(), NKikimrSchemeOp::ColumnCacheModeTryKeepInMemory);
-            UNIT_ASSERT_VALUES_EQUAL(tier.GetStorageConfig().GetPreferredPoolKind(), "pool-kind-2");
-            UNIT_ASSERT(!tier.GetStorageConfig().GetAllowOtherKinds());
+            UNIT_ASSERT_EQUAL(tier.GetColumnCodec(), NKikimrSchemeOp::ColumnCodecZSTD);
+            UNIT_ASSERT_VALUES_EQUAL(tier.GetColumnCodecLevel(), level);
+            UNIT_ASSERT_EQUAL(tier.GetColumnCacheMode(), NKikimrSchemeOp::ColumnCacheModeTryKeepInMemory);
+            UNIT_ASSERT_VALUES_EQUAL(tier.GetStorageConfig().GetData().GetPreferredPoolKind(), "pool-kind-2");
+            UNIT_ASSERT(!tier.GetStorageConfig().GetData().GetAllowOtherKinds());
+            UNIT_ASSERT_VALUES_EQUAL(tier.GetStorageConfig().GetExternal().GetPreferredPoolKind(), "pool-kind-2");
+            UNIT_ASSERT(!tier.GetStorageConfig().GetExternal().GetAllowOtherKinds());
             UNIT_ASSERT(!tier.GetGroupIndexesInDescriptor());
             for (const auto& family : current.GetColumnFamilies()) {
                 UNIT_ASSERT_UNEQUAL(family.GetId(), archiveId);
@@ -5591,6 +5599,10 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
             const auto* primary = FindIfPtr(families, [](const auto& family) { return family.GetId() == 0; });
             const auto* archive = FindIfPtr(families, [=](const auto& family) { return family.GetId() == archiveId; });
             UNIT_ASSERT(primary && archive);
+            UNIT_ASSERT(archive->GetIsNamedTier());
+            const auto* ordinary = FindIfPtr(families, [](const auto& family) { return family.GetName() == "archive"; });
+            UNIT_ASSERT(ordinary && !ordinary->GetIsNamedTier());
+            UNIT_ASSERT_UNEQUAL(ordinary->GetId(), archiveId);
             UNIT_ASSERT_EQUAL(primary->GetColumnCodec(), NKikimrSchemeOp::ColumnCodecLZ4);
             for (const auto& family : families) {
                 if (family.GetId() != archiveId) {
@@ -5612,8 +5624,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
         TestAlterTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table"
             PartitionConfig {
-                Tiers { Name: "archive" CodecLevel: 7 }
-                Tiers { Id: 0 KeyIndexInDescriptor: false GroupIndexesInDescriptor: false }
+                Tiers { Family { Name: "archive" ColumnCodecLevel: 7 } }
+                Tiers { Family { Id: 0 KeyIndexInDescriptor: false GroupIndexesInDescriptor: false } }
             }
         )");
         env.TestWaitNotification(runtime, txId);
@@ -5667,8 +5679,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
             reject(family, family);
             const TString payload = TStringBuilder() << R"(ColumnFamilies { Name: "payload" )" << setting << " }";
             reject(TStringBuilder() << "ColumnFamilies { Id: 0 StorageConfig {} } " << payload, payload);
-            reject(TStringBuilder() << R"(Tiers { Name: "default" )" << setting << " }",
-                TStringBuilder() << "Tiers { Id: 0 " << setting << " }");
+            reject(TStringBuilder() << R"(Tiers { Family { Name: "default" )" << setting << " } }",
+                TStringBuilder() << "Tiers { Family { Id: 0 " << setting << " } }");
         }
     }
 
@@ -5687,7 +5699,15 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
                     Log { PreferredPoolKind: "pool-kind-1" }
                     Data { PreferredPoolKind: "pool-kind-1" }
                 } }
-                Tiers { Name: "warm" Id: 42 StorageConfig { PreferredPoolKind: "pool-kind-2" } }
+                Tiers {
+                    Family {
+                        Name: "warm" Id: 42
+                        StorageConfig {
+                            Data { PreferredPoolKind: "pool-kind-2" }
+                            External { PreferredPoolKind: "pool-kind-2" }
+                        }
+                    }
+                }
                 CompactionPolicy {
                     Generation {
                         GenerationId: 0
@@ -5717,9 +5737,15 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
 
         TestAlterTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table" PartitionConfig {
-                Tiers { Name: "cold" Id: 7
-                    StorageConfig { PreferredPoolKind: "pool-kind-2" }
-                    KeyIndexInDescriptor: false GroupIndexesInDescriptor: false
+                Tiers {
+                    Family {
+                        Name: "cold" Id: 7
+                        StorageConfig {
+                            Data { PreferredPoolKind: "pool-kind-2" }
+                            External { PreferredPoolKind: "pool-kind-2" }
+                        }
+                        KeyIndexInDescriptor: false GroupIndexesInDescriptor: false
+                    }
                 }
             }
         )");
@@ -5752,7 +5778,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
         ui64 txId = 100;
         const TString table = R"(
             Name: "Table" Columns { Name: "key" Type: "Uint64" } KeyColumnNames: ["key"]
-            PartitionConfig { Tiers { Name: "archive" Id: 42 } }
+            PartitionConfig { Tiers { Family { Name: "archive" Id: 42 } } }
         )";
         flags.SetEnableDataTiering(false);
         TestCreateTable(runtime, ++txId, "/MyRoot", table, {NKikimrScheme::StatusInvalidParameter});
@@ -5762,15 +5788,15 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
 
         TestAlterTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table" PartitionConfig {
-                Tiers { Name: "archive" Codec: ColumnCodecLZ4 GroupIndexesInDescriptor: false }
-                Tiers { Name: "cold" Id: 7 }
+                Tiers { Family { Name: "archive" ColumnCodec: ColumnCodecLZ4 GroupIndexesInDescriptor: false } }
+                Tiers { Family { Name: "cold" Id: 7 } }
             }
         )");
         env.TestWaitNotification(runtime, txId);
         TestAlterTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table" PartitionConfig {
-                Tiers { Id: 42 Codec: ColumnCodecPlain }
-                Tiers { Name: "cold" Id: 7 Codec: ColumnCodecLZ4 }
+                Tiers { Family { Id: 42 ColumnCodec: ColumnCodecPlain } }
+                Tiers { Family { Name: "cold" Id: 7 ColumnCodec: ColumnCodecLZ4 } }
             }
         )");
         env.TestWaitNotification(runtime, txId);
@@ -5780,7 +5806,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
             Name: "Table"
             PartitionConfig {
                 ColumnFamilies { Id: 0 ColumnCodecLevel: 4 }
-                Tiers { Id: 0 Codec: ColumnCodecZSTD }
+                Tiers { Family { Id: 0 ColumnCodec: ColumnCodecZSTD } }
             }
         )");
         env.TestWaitNotification(runtime, txId);
@@ -5788,14 +5814,14 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
         const auto& config = described.GetPathDescription().GetTable().GetPartitionConfig();
         const auto& families = config.GetColumnFamilies();
         UNIT_ASSERT_VALUES_EQUAL(config.TiersSize(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(config.GetTiers(0).GetName(), "archive");
-        UNIT_ASSERT_VALUES_EQUAL(config.GetTiers(0).GetId(), 42u);
-        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(config.GetTiers(0).GetCodec()),
+        UNIT_ASSERT_VALUES_EQUAL(config.GetTiers(0).GetFamily().GetName(), "archive");
+        UNIT_ASSERT_VALUES_EQUAL(config.GetTiers(0).GetFamily().GetId(), 42u);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(config.GetTiers(0).GetFamily().GetColumnCodec()),
             static_cast<int>(NKikimrSchemeOp::ColumnCodecPlain));
-        UNIT_ASSERT(!config.GetTiers(0).GetGroupIndexesInDescriptor());
-        UNIT_ASSERT_VALUES_EQUAL(config.GetTiers(1).GetName(), "cold");
-        UNIT_ASSERT_VALUES_EQUAL(config.GetTiers(1).GetId(), 7u);
-        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(config.GetTiers(1).GetCodec()),
+        UNIT_ASSERT(!config.GetTiers(0).GetFamily().GetGroupIndexesInDescriptor());
+        UNIT_ASSERT_VALUES_EQUAL(config.GetTiers(1).GetFamily().GetName(), "cold");
+        UNIT_ASSERT_VALUES_EQUAL(config.GetTiers(1).GetFamily().GetId(), 7u);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(config.GetTiers(1).GetFamily().GetColumnCodec()),
             static_cast<int>(NKikimrSchemeOp::ColumnCodecLZ4));
         const auto* primary = FindIfPtr(families, [](const auto& family) { return family.GetId() == 0; });
         UNIT_ASSERT(primary);
@@ -5807,16 +5833,16 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
                 TStringBuilder() << "Name: \"Table\" PartitionConfig { " << settings << " }",
                 {NKikimrScheme::StatusInvalidParameter});
         };
-        reject(R"(Tiers { Id: 43 })");
-        reject(R"(Tiers { Name: "another" Id: 42 })");
+        reject(R"(Tiers { Family { Id: 43 } })");
+        reject(R"(Tiers { Family { Name: "another" Id: 42 } })");
         reject(R"(ColumnFamilies { Name: "ordinary" Id: 42 })");
-        reject(R"(Tiers { Name: "archive" Id: 43 })");
-        reject(R"(Tiers { Name: "archive" Id: 7 })");
-        reject(R"(Tiers { Name: "archive" } Tiers { Id: 42 })");
-        reject(R"(Tiers { Name: "default" } Tiers { Id: 0 })");
+        reject(R"(Tiers { Family { Name: "archive" Id: 43 } })");
+        reject(R"(Tiers { Family { Name: "archive" Id: 7 } })");
+        reject(R"(Tiers { Family { Name: "archive" } } Tiers { Family { Id: 42 } })");
+        reject(R"(Tiers { Family { Name: "default" } } Tiers { Family { Id: 0 } })");
         reject(R"(ColumnFamilies { Id: 0 ColumnCodec: ColumnCodecPlain }
-                  Tiers { Name: "default" Codec: ColumnCodecLZ4 })");
-        reject(R"(Tiers { Name: "archive" CodecLevel: 7 })");
+                  Tiers { Family { Name: "default" ColumnCodec: ColumnCodecLZ4 } })");
+        reject(R"(Tiers { Family { Name: "archive" ColumnCodecLevel: 7 } })");
         reject(R"(CompactionPolicy {
             Generation { GenerationId: 0 }
             Generation { GenerationId: 1 }
@@ -5826,10 +5852,10 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
             Generation { GenerationId: 5 TierId: 999 }
         })");
         flags.SetEnableTableCacheModes(false);
-        reject(R"(Tiers { Name: "archive" CacheMode: ColumnCacheModeTryKeepInMemory })");
+        reject(R"(Tiers { Family { Name: "archive" ColumnCacheMode: ColumnCacheModeTryKeepInMemory } })");
         flags.SetEnableDataTiering(false);
-        reject(R"(Tiers { Name: "new" })");
-        reject(R"(Tiers { Name: "archive" Codec: ColumnCodecLZ4 })");
+        reject(R"(Tiers { Family { Name: "new" } })");
+        reject(R"(Tiers { Family { Name: "archive" ColumnCodec: ColumnCodecLZ4 } })");
     }
 
     Y_UNIT_TEST(ConfigColumnFamily) {
@@ -11961,8 +11987,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
             Columns { Name: "key" Type: "Uint32" }
             KeyColumnNames: [ "key" ]
             PartitionConfig {
-                Tiers { Name: "warm" Id: 42 }
-                Tiers { Name: "cold" Id: 7 }
+                Tiers { Family { Name: "warm" Id: 42 } }
+                Tiers { Family { Name: "cold" Id: 7 } }
                 CompactionPolicy {
                     Generation { GenerationId: 0 SizeToCompact: 1000 CountToCompact: 5 TierId: 42 }
                     Generation { GenerationId: 1 SizeToCompact: 10000 CountToCompact: 5 TierId: 7 }

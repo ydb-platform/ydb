@@ -322,6 +322,11 @@ void TReplicationWriterConfig::Register(TRegistrar registrar)
         .GreaterThan(0);
     registrar.Parameter("node_channel", &TThis::NodeChannel)
         .DefaultNew();
+    registrar.Parameter("retry_on_transport_timeout", &TThis::RetryOnTransportTimeout)
+        .Default(false)
+        .DontSerializeDefault();
+    registrar.Parameter("transport_timeout_node_channel", &TThis::TransportTimeoutNodeChannel)
+        .DefaultNew();
     registrar.Parameter("node_rpc_timeout", &TThis::NodeRpcTimeout)
         .Default(TDuration::Seconds(300));
     registrar.Parameter("probe_put_blocks_timeout", &TThis::ProbePutBlocksTimeout)
@@ -374,6 +379,8 @@ void TReplicationWriterConfig::Register(TRegistrar registrar)
     registrar.Preprocessor([] (TThis* config) {
         config->NodeChannel->RetryBackoffTime = TDuration::Seconds(10);
         config->NodeChannel->RetryAttempts = 100;
+        config->TransportTimeoutNodeChannel->RetryBackoffTime = TDuration::Seconds(1);
+        config->TransportTimeoutNodeChannel->RetryAttempts = 3;
     });
 
     registrar.Postprocessor([] (TThis* config) {

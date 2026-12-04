@@ -646,6 +646,70 @@ namespace {
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(BsControllerConfig) {
+    Y_UNIT_TEST(QueryBaseConfigReportsStaticDonors) {
+        TEnvironmentSetup env(1, 1);
+        TFinalizer finalizer(env);
+        env.SetupRuntime(env.NodeCount, env.DataCenterCount);
+        env.SetupStorage();
+
+        auto config = std::make_shared<NKikimrBlobStorage::TStorageConfig>();
+        auto *serviceSet = config->MutableBlobStorageConfig()->MutableServiceSet();
+        const ui32 nodeId = env.Runtime->GetNodeId(0);
+        auto *pdisk = serviceSet->AddPDisks();
+        pdisk->SetNodeID(nodeId);
+        pdisk->SetPDiskID(1);
+        pdisk->SetPDiskGuid(1);
+        pdisk->SetPath("/dev/static");
+
+        const TVDiskID donorId(0, 1, 0, 0, 0);
+        const TVDiskID replacementId(0, 2, 0, 0, 0);
+        auto *oldDisk = serviceSet->AddVDisks();
+        VDiskIDFromVDiskID(donorId, oldDisk->MutableVDiskID());
+        auto *oldLocation = oldDisk->MutableVDiskLocation();
+        oldLocation->SetNodeID(nodeId);
+        oldLocation->SetPDiskID(1);
+        oldLocation->SetPDiskGuid(1);
+        oldLocation->SetVDiskSlotID(100);
+
+        auto *replacement = serviceSet->AddVDisks();
+        replacement->CopyFrom(*oldDisk);
+        VDiskIDFromVDiskID(replacementId, replacement->MutableVDiskID());
+        replacement->MutableVDiskLocation()->SetVDiskSlotID(101);
+        auto *donor = replacement->AddDonors();
+        donor->MutableVDiskId()->CopyFrom(oldDisk->GetVDiskID());
+        donor->MutableVDiskLocation()->CopyFrom(*oldLocation);
+
+        auto *group = serviceSet->AddGroups();
+        group->SetGroupID(0);
+        group->SetGroupGeneration(2);
+        group->SetErasureSpecies(TErasureType::ErasureNone);
+        group->AddRings()->AddFailDomains()->AddVDiskLocations()->CopyFrom(replacement->GetVDiskLocation());
+
+        TTestActorRuntimeBase::TEventFilter previousFilter;
+        previousFilter = env.Runtime->SetEventFilter([&](TTestActorRuntimeBase& runtime, TAutoPtr<IEventHandle>& event) {
+            if (event->GetTypeRewrite() == TEvNodeWardenStorageConfig::EventType) {
+                event->Get<TEvNodeWardenStorageConfig>()->Config = config;
+            }
+            return previousFilter(runtime, event);
+        });
+        env.SetupTablet();
+
+        NKikimrBlobStorage::TVSlotId slotId;
+        TVSlotId(nodeId, 1, 101).Serialize(&slotId);
+        const auto slot = FindVSlot(FetchBaseConfig(&env), slotId);
+        UNIT_ASSERT_VALUES_EQUAL(slot.DonorsSize(), 1);
+        UNIT_ASSERT(VDiskIDFromVDiskID(slot.GetDonors(0).GetVDiskId()) == donorId);
+        UNIT_ASSERT(TVSlotId(slot.GetDonors(0).GetVSlotId()) == TVSlotId(nodeId, 1, 100));
+
+        config = std::make_shared<NKikimrBlobStorage::TStorageConfig>(*config);
+        config->MutableBlobStorageConfig()->MutableServiceSet()->MutableVDisks(1)->ClearDonors();
+        RebootTablet(*env.Runtime, env.TabletId, env.Runtime->AllocateEdgeActor());
+        const auto released = FetchBaseConfig(&env);
+        UNIT_ASSERT_VALUES_EQUAL(FindVSlot(released, slotId).DonorsSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(released.VSlotSize(), 2);
+        env.Runtime->SetEventFilter(previousFilter);
+    }
+
     Y_UNIT_TEST(DistconfOwnsDataCenterStates) {
         using TDataCenter = NKikimrBlobStorage::TDataCenterState;
         TTestActorRuntimeBase::TEventFilter previousFilter;
@@ -3902,6 +3966,9 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
             UNIT_ASSERT(found);
         };
         // Five units are reserved out of 600 / 100; one more group fits.
+        check(1, 100);
+        // A retained PDisk without a host location cannot contribute allocatable capacity.
+        state.PDisks.emplace(TPDiskId(nodeId + 1, 1), disk);
         check(1, 100);
         // Changing the slot counter must not change the reserved capacity.
         disk.SetNumActiveSlots(4);

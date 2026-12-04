@@ -842,12 +842,14 @@ Y_UNIT_TEST_SUITE(TCompactionOutputConfigTest) {
             UNIT_ASSERT(!output.Layout.Layout.GroupIndexesInDescriptor);
             const TPartSlots slots(output.Layout.Groups.size(), output.Layout.Layout);
             UNIT_ASSERT_VALUES_EQUAL(output.Writer.Groups.size(), slots.SlotsCount());
+            const auto leadingDataSlot = slots.DataSlot(NPage::TGroupId(0));
+            UNIT_ASSERT_VALUES_EQUAL(leadingDataSlot, slots.DescriptorSlot());
             const auto channel = env.Table.Rooms.at(TScheme::DefaultRoom).Main;
             UNIT_ASSERT_VALUES_EQUAL(ui32(output.Writer.Groups[slots.DescriptorSlot()].Channel), ui32(channel));
             for (ui32 group = 0; group < output.Layout.Groups.size(); ++group) {
                 const NPage::TGroupId groupId(group);
                 const auto dataSlot = slots.DataSlot(groupId);
-                UNIT_ASSERT_VALUES_EQUAL(slots.IndexSlot(groupId), slots.DataSlot(NPage::TGroupId(0)));
+                UNIT_ASSERT_VALUES_EQUAL(slots.IndexSlot(groupId), leadingDataSlot);
                 UNIT_ASSERT_VALUES_EQUAL(ui32(output.Writer.Groups[dataSlot].Channel), ui32(channel));
             }
 

@@ -165,22 +165,15 @@ message TFamilyDescription {
     optional int32 ColumnCodecLevel = 10;
     optional EColumnCacheMode ColumnCacheMode = 11;
     // All column families of the default tier keep indexes with the leader's data.
-    // SchemeShard sets these fields explicitly when projecting a named tier into a family.
+    // SchemeShard sets these fields explicitly for a named tier's family.
     optional bool KeyIndexInDescriptor = 12 [default = false];
     optional bool GroupIndexesInDescriptor = 13 [default = false];
-    optional bool IsNamedTier = 14; // Internal, set by SchemeShard for projected tiers.
+    optional bool IsNamedTier = 14; // Internal, set by SchemeShard for tier families.
 }
 
 message TTierDescription {
-    optional uint32 Id = 1; // Shares the table's column family ID space.
-    optional string Name = 2;
-    optional EColumnCodec Codec = 3;
-    optional int32 CodecLevel = 4;
-    optional EColumnCacheMode CacheMode = 5;
-    optional TStorageSettings StorageConfig = 6;
-    // These defaults apply to named tiers. Both flags are fixed to false for "default".
-    optional bool KeyIndexInDescriptor = 7 [default = true];
-    optional bool GroupIndexesInDescriptor = 8 [default = true];
+    // The family owns the tier's identity and storage settings.
+    optional TFamilyDescription Family = 9;
 }
 
 message TFastSplitSettings {

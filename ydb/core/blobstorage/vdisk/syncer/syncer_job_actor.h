@@ -2,6 +2,7 @@
 
 #include "defs.h"
 #include <ydb/core/base/blobstorage.h>
+#include <ydb/core/blobstorage/base/blobstorage_vdiskid.h>
 
 namespace NKikimr {
 
@@ -9,6 +10,14 @@ namespace NKikimr {
         class TSyncerJobTask;
     }
     class TSyncerContext;
+
+    struct TEvFullSyncTailCommitted : TEventLocal<TEvFullSyncTailCommitted, TEvBlobStorage::EvFullSyncTailCommitted> {
+        const TVDiskIdShort VDiskId;
+
+        explicit TEvFullSyncTailCommitted(TVDiskIdShort vdiskId)
+            : VDiskId(vdiskId)
+        {}
+    };
 
     ////////////////////////////////////////////////////////////////////////////
     // TEvSyncerJobDone
@@ -28,6 +37,6 @@ namespace NKikimr {
     ////////////////////////////////////////////////////////////////////////////
     IActor* CreateSyncerJob(const TIntrusivePtr<TSyncerContext> &sc,
                             std::unique_ptr<NSyncer::TSyncerJobTask> task,
-                            const TActorId &notifyId);
+                            const TActorId &notifyId, TActorId committerId = {});
 
 } // NKikimr

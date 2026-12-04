@@ -602,6 +602,10 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
         if ((col.HasFamily() || col.HasFamilyName()) && !columnFamily) {
             return nullptr;
         }
+        if (columnFamily && columnFamily->GetIsNamedTier()) {
+            errStr = TStringBuilder() << "Column '" << colName << "' cannot use a named tier family";
+            return nullptr;
+        }
 
         if (col.HasDefaultFromExpression() && col.GetDefaultFromExpression().GetWritable()) {
             const auto& expression = col.GetDefaultFromExpression();
@@ -1445,7 +1449,7 @@ void AddMissingTierGenerations(NKikimrSchemeOp::TPartitionConfig& config, size_t
         boundTiers.insert(generation.GetTierId());
     }
     for (size_t index = firstTier; index < config.TiersSize(); ++index) {
-        const ui32 tierId = config.GetTiers(index).GetId();
+        const ui32 tierId = config.GetTiers(index).GetFamily().GetId();
         if (!boundTiers.insert(tierId).second) {
             continue;
         }
@@ -1786,10 +1790,10 @@ bool TPartitionConfigMerger::ApplyChangesInColumnFamilies(
     if (src.TiersSize() || changes.TiersSize()) {
         // Allocate implicit family IDs after all IDs reserved by this table and request.
         for (const auto& tier : src.GetTiers()) {
-            lastReservedId = Max(lastReservedId, tier.GetId());
+            lastReservedId = Max(lastReservedId, tier.GetFamily().GetId());
         }
         for (const auto& tier : changes.GetTiers()) {
-            lastReservedId = Max(lastReservedId, tier.GetId());
+            lastReservedId = Max(lastReservedId, tier.GetFamily().GetId());
         }
         for (const auto& family : changes.GetColumnFamilies()) {
             lastReservedId = Max(lastReservedId, family.GetId());
@@ -1798,11 +1802,16 @@ bool TPartitionConfigMerger::ApplyChangesInColumnFamilies(
     TColumnFamiliesMerger merger(result, lastReservedId);
 
     const bool updatesDefaultTier = AnyOf(changes.GetTiers(), [](const auto& tier) {
-        return tier.GetName() == "default" || (!tier.HasName() && tier.HasId() && tier.GetId() == 0);
+        const auto& family = tier.GetFamily();
+        return family.GetName() == "default" || (!family.HasName() && family.HasId() && family.GetId() == 0);
     });
     THashSet<ui32> changedCFamilies;
 
     for (const auto& changesFamily : changes.GetColumnFamilies()) {
+        if (changesFamily.GetIsNamedTier()) {
+            errDescr = "Named tier families must be configured through Tiers";
+            return false;
+        }
         NKikimrSchemeOp::TFamilyDescription* cFamilyPtr = nullptr;
         if (changesFamily.HasId() && changesFamily.HasName()) {
             cFamilyPtr = merger.AddOrGet(changesFamily.GetId(), changesFamily.GetName(), errDescr);
@@ -2086,6 +2095,10 @@ bool TPartitionConfigMerger::VerifyCreateParams(
     THashSet<ui32> familyIds{0}; // The default family may be implicit.
 
     for (const auto& family : config.GetColumnFamilies()) {
+        if (family.GetIsNamedTier()) {
+            errDescr = "Named tier families must be stored in Tiers";
+            return false;
+        }
         if (!ValidateDefaultTierIndexPlacement(family, errDescr)) {
             return false;
         }
@@ -2105,14 +2118,25 @@ bool TPartitionConfigMerger::VerifyCreateParams(
     }
 
     if (config.TiersSize()) {
+        THashSet<TString> tierNames;
         for (const auto& tier : config.GetTiers()) {
-            if (!familyIds.insert(tier.GetId()).second) {
-                errDescr = TStringBuilder() << "Tier '" << tier.GetName()
-                    << "' shares id " << tier.GetId() << " with another tier or column family";
+            const auto& family = tier.GetFamily();
+            if (!tier.HasFamily() || !family.HasId() || family.GetId() == Max<ui32>()
+                    || family.GetName().empty() || !family.GetIsNamedTier()) {
+                errDescr = "A named tier must contain a named family with an allocated id and IsNamedTier";
                 return false;
             }
-            if (tier.HasStorageConfig() && !hasStorageConfig) {
-                errDescr = TStringBuilder() << "A storage pool for tier '" << tier.GetName()
+            if (!tierNames.insert(family.GetName()).second) {
+                errDescr = TStringBuilder() << "Duplicate tier name '" << family.GetName() << "'";
+                return false;
+            }
+            if (!familyIds.insert(family.GetId()).second) {
+                errDescr = TStringBuilder() << "Tier '" << family.GetName()
+                    << "' shares id " << family.GetId() << " with another tier or column family";
+                return false;
+            }
+            if (family.HasStorageConfig() && !hasStorageConfig) {
+                errDescr = TStringBuilder() << "A storage pool for tier '" << family.GetName()
                     << "' requires StorageConfig on the default column family";
                 return false;
             }
@@ -2129,8 +2153,9 @@ bool TPartitionConfigMerger::VerifyCreateParams(
             boundTiers.insert(tierId);
         }
         for (const auto& tier : config.GetTiers()) {
-            if (!boundTiers.contains(tier.GetId())) {
-                errDescr = TStringBuilder() << "Tier '" << tier.GetName() << "' has no compaction generation";
+            const auto& family = tier.GetFamily();
+            if (!boundTiers.contains(family.GetId())) {
+                errDescr = TStringBuilder() << "Tier '" << family.GetName() << "' has no compaction generation";
                 return false;
             }
         }

@@ -17,6 +17,7 @@ PEERDIR(
     yql/essentials/core/user_data
     yql/essentials/public/issue
     yql/essentials/public/langver
+    yql/essentials/public/mkql_alloc
     yql/essentials/public/udf
     yql/essentials/utils
 )

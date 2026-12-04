@@ -761,6 +761,10 @@ message TEvVSync {
     optional NKikimrBlobStorage.TVDiskID SourceVDiskID = 2; // sync this vdisk with ...
     optional NKikimrBlobStorage.TVDiskID TargetVDiskID = 3; // ... this vdisk
     optional bool NotifyIfNotReady = 4;
+    // Negotiated read cursor. SyncState remains the last durable checkpoint.
+    optional TSyncState ReadAfter = 5;
+    // With ReadAfter, acknowledge SyncState only after the FullSync checkpoint is durable.
+    optional bool ConfirmSyncState = 6;
 }
 
 message TEvVSyncResult {
@@ -777,6 +781,8 @@ message TEvVSyncResult {
     }
     optional TStat Stat = 7;
     optional uint32 StatusFlags = 8;
+    // Echoes the requested start of a speculative read; NewSyncState is its end.
+    optional TSyncState ReadAfter = 9;
 }
 
 enum ESyncFullStage {
@@ -799,6 +805,7 @@ enum EFullSyncSessionAction {
     FullSyncOpen = 1;
     FullSyncAccept = 2;
     FullSyncClose = 3;
+    FullSyncWaitForLog = 4;
 }
 
 message TEvVSyncFull {
@@ -825,6 +832,7 @@ message TEvVSyncFull {
     // SessionAttempt is scoped to the requesting sync job actor.
     optional uint64 SessionAttempt = 21;
     optional EFullSyncSessionAction SessionAction = 22;
+    optional bool SupportsReadAfter = 23;
 }
 
 message TEvVSyncFullResult {
@@ -851,6 +859,11 @@ message TEvVSyncFullResult {
 
     // An offer echoes the opening attempt. The first page follows its acceptance.
     optional uint64 SessionOffer = 21;
+    optional bool SupportsReadAfter = 22;
+    // SessionReady announces the reserved baseline before the first data page.
+    // LogChanged completes a one-shot wait for changes after SyncState.
+    optional uint64 SessionReady = 23;
+    optional uint64 LogChanged = 24;
 }
 
 message THandoffDelLogoBlob {

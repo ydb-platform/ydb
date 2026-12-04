@@ -872,8 +872,8 @@ struct TIndexBuildTestEnv: public TTestEnv {
     NYdb::NTable::TTableClient Client;
     NYdb::NTable::TSession Session;
 
-    TIndexBuildTestEnv()
-        : TTestEnv(MakeIndexReplicationFlags())
+    explicit TIndexBuildTestEnv(const NTestHelpers::TFeatureFlags& flags = MakeIndexReplicationFlags())
+        : TTestEnv(flags)
         , Info(StartReplication(*this, 1, "root@builtin", true))
         , Base(TWorkerId::Parse(GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(GetSender())
             ->Get()->Record.GetWorker()))
@@ -6226,6 +6226,28 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
 
     Y_UNIT_TEST(SyncIndexJoinBeyondCompletedGlobalFrontierAfterRestart) {
         CheckSyncIndexJoinBoundaryAndScopedAssignmentsSurviveRestart(true);
+    }
+
+    Y_UNIT_TEST(ShouldKeepIndexBuildStreamDirectWhenKeyRangeIsEnabled) {
+        // given
+        auto flags = MakeIndexReplicationFlags();
+        flags.FeatureFlags.SetEnableCdcKeyRangePartitioning(true);
+        TIndexBuildTestEnv env(flags);
+        const auto readPartitioningMode = [&](const TString& tablePath) {
+            const auto description = env.GetDescription(tablePath);
+            const auto& streams = description.GetPathDescription().GetTable().GetCdcStreams();
+            UNIT_ASSERT_VALUES_EQUAL_C(streams.size(), 1, description.DebugString());
+            return streams.at(0).GetPartitioningMode();
+        };
+
+        // when
+        env.StartIndexBuild();
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(readPartitioningMode("/Root/table1"),
+            NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange);
+        UNIT_ASSERT_VALUES_EQUAL(readPartitioningMode("/Root/table1/by_value/indexImplTable"),
+            NKikimrSchemeOp::ECdcStreamPartitioningModeDirect);
     }
 
     Y_UNIT_TEST(ShouldReplyRequestedIntervalWhenScopedIndexWriteReusesLaterTxId) {

@@ -71,20 +71,24 @@ Y_UNIT_TEST_SUITE(ConvertTableTiers) {
         UNIT_ASSERT_C(FillTableDescription(scheme, request, TTableProfiles{}, code, error), error);
         const auto& tiers = scheme.GetCreateTable().GetPartitionConfig().GetTiers();
         UNIT_ASSERT_VALUES_EQUAL(tiers.size(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(tiers[0].GetName(), "default");
-        UNIT_ASSERT_VALUES_EQUAL(tiers[0].GetStorageConfig().GetPreferredPoolKind(), "ssd");
-        UNIT_ASSERT(!tiers[0].GetStorageConfig().GetAllowOtherKinds());
-        UNIT_ASSERT(tiers[0].GetCodec() == NKikimrSchemeOp::ColumnCodecPlain);
-        UNIT_ASSERT(tiers[0].GetCacheMode() == NKikimrSchemeOp::ColumnCacheModeTryKeepInMemory);
-        UNIT_ASSERT_VALUES_EQUAL(tiers[1].GetName(), "archive");
-        UNIT_ASSERT_VALUES_EQUAL(tiers[1].GetStorageConfig().GetPreferredPoolKind(), "rot");
-        UNIT_ASSERT(!tiers[1].GetStorageConfig().GetAllowOtherKinds());
-        UNIT_ASSERT(tiers[1].GetCodec() == NKikimrSchemeOp::ColumnCodecZSTD);
-        UNIT_ASSERT(tiers[1].HasCodecLevel());
-        UNIT_ASSERT_VALUES_EQUAL(tiers[1].GetCodecLevel(), 0);
-        UNIT_ASSERT(tiers[1].HasCacheMode());
-        UNIT_ASSERT(tiers[1].GetCacheMode() == NKikimrSchemeOp::ColumnCacheModeRegular);
-        for (const auto& tier : tiers) {
+        UNIT_ASSERT_VALUES_EQUAL(tiers[0].GetFamily().GetName(), "default");
+        UNIT_ASSERT_VALUES_EQUAL(tiers[0].GetFamily().GetStorageConfig().GetData().GetPreferredPoolKind(), "ssd");
+        UNIT_ASSERT(!tiers[0].GetFamily().GetStorageConfig().GetData().GetAllowOtherKinds());
+        UNIT_ASSERT(!tiers[0].GetFamily().GetStorageConfig().HasExternal());
+        UNIT_ASSERT(tiers[0].GetFamily().GetColumnCodec() == NKikimrSchemeOp::ColumnCodecPlain);
+        UNIT_ASSERT(tiers[0].GetFamily().GetColumnCacheMode() == NKikimrSchemeOp::ColumnCacheModeTryKeepInMemory);
+        UNIT_ASSERT_VALUES_EQUAL(tiers[1].GetFamily().GetName(), "archive");
+        UNIT_ASSERT_VALUES_EQUAL(tiers[1].GetFamily().GetStorageConfig().GetData().GetPreferredPoolKind(), "rot");
+        UNIT_ASSERT(!tiers[1].GetFamily().GetStorageConfig().GetData().GetAllowOtherKinds());
+        UNIT_ASSERT_VALUES_EQUAL(tiers[1].GetFamily().GetStorageConfig().GetExternal().GetPreferredPoolKind(), "rot");
+        UNIT_ASSERT(!tiers[1].GetFamily().GetStorageConfig().GetExternal().GetAllowOtherKinds());
+        UNIT_ASSERT(tiers[1].GetFamily().GetColumnCodec() == NKikimrSchemeOp::ColumnCodecZSTD);
+        UNIT_ASSERT(tiers[1].GetFamily().HasColumnCodecLevel());
+        UNIT_ASSERT_VALUES_EQUAL(tiers[1].GetFamily().GetColumnCodecLevel(), 0);
+        UNIT_ASSERT(tiers[1].GetFamily().HasColumnCacheMode());
+        UNIT_ASSERT(tiers[1].GetFamily().GetColumnCacheMode() == NKikimrSchemeOp::ColumnCacheModeRegular);
+        for (const auto& description : tiers) {
+            const auto& tier = description.GetFamily();
             UNIT_ASSERT(!tier.HasId());
             UNIT_ASSERT(!tier.HasKeyIndexInDescriptor());
             UNIT_ASSERT(!tier.HasGroupIndexesInDescriptor());
@@ -113,8 +117,8 @@ Y_UNIT_TEST_SUITE(ConvertTableTiers) {
         UNIT_ASSERT_VALUES_EQUAL(partition.ColumnFamiliesSize(), 1);
         UNIT_ASSERT(partition.GetColumnFamilies(0).GetColumnCodec() == NKikimrSchemeOp::ColumnCodecLZ4);
         UNIT_ASSERT_VALUES_EQUAL(partition.TiersSize(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(partition.GetTiers(0).GetName(), "default");
-        UNIT_ASSERT(partition.GetTiers(0).GetCodec() == NKikimrSchemeOp::ColumnCodecPlain);
+        UNIT_ASSERT_VALUES_EQUAL(partition.GetTiers(0).GetFamily().GetName(), "default");
+        UNIT_ASSERT(partition.GetTiers(0).GetFamily().GetColumnCodec() == NKikimrSchemeOp::ColumnCodecPlain);
         // SchemeShard must see both definitions to detect conflicting settings.
     }
 
@@ -148,12 +152,12 @@ Y_UNIT_TEST_SUITE(ConvertTableTiers) {
         UNIT_ASSERT(!family.GetStorageConfig().GetData().HasAllowOtherKinds());
         UNIT_ASSERT_VALUES_EQUAL(family.GetStorageConfig().GetSysLog().GetPreferredPoolKind(), "log");
         UNIT_ASSERT_VALUES_EQUAL(family.GetStorageConfig().GetExternal().GetPreferredPoolKind(), "external");
-        const auto& result = partition.GetTiers(0);
-        UNIT_ASSERT(result.GetCodec() == NKikimrSchemeOp::ColumnCodecLZ4);
-        UNIT_ASSERT(!result.HasCodecLevel());
-        UNIT_ASSERT(result.GetCacheMode() == NKikimrSchemeOp::ColumnCacheModeRegular);
-        UNIT_ASSERT_VALUES_EQUAL(result.GetStorageConfig().GetPreferredPoolKind(), "ssd");
-        UNIT_ASSERT(!result.GetStorageConfig().GetAllowOtherKinds());
+        const auto& result = partition.GetTiers(0).GetFamily();
+        UNIT_ASSERT(result.GetColumnCodec() == NKikimrSchemeOp::ColumnCodecLZ4);
+        UNIT_ASSERT(!result.HasColumnCodecLevel());
+        UNIT_ASSERT(result.GetColumnCacheMode() == NKikimrSchemeOp::ColumnCacheModeRegular);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetStorageConfig().GetData().GetPreferredPoolKind(), "ssd");
+        UNIT_ASSERT(!result.GetStorageConfig().GetData().GetAllowOtherKinds());
     }
 
     Y_UNIT_TEST(DefaultTierPreservesUnspecifiedProfileSettings) {
@@ -179,11 +183,11 @@ Y_UNIT_TEST_SUITE(ConvertTableTiers) {
         UNIT_ASSERT(family.GetColumnCacheMode() == NKikimrSchemeOp::ColumnCacheModeTryKeepInMemory);
         UNIT_ASSERT_VALUES_EQUAL(family.GetStorageConfig().GetData().GetPreferredPoolKind(), "rot");
         UNIT_ASSERT(family.GetStorageConfig().GetData().GetAllowOtherKinds());
-        const auto& result = partition.GetTiers(0);
-        UNIT_ASSERT(!result.HasCodec());
-        UNIT_ASSERT(result.HasCodecLevel());
-        UNIT_ASSERT_VALUES_EQUAL(result.GetCodecLevel(), 0);
-        UNIT_ASSERT(!result.HasCacheMode());
+        const auto& result = partition.GetTiers(0).GetFamily();
+        UNIT_ASSERT(!result.HasColumnCodec());
+        UNIT_ASSERT(result.HasColumnCodecLevel());
+        UNIT_ASSERT_VALUES_EQUAL(result.GetColumnCodecLevel(), 0);
+        UNIT_ASSERT(!result.HasColumnCacheMode());
         UNIT_ASSERT(!result.HasStorageConfig());
     }
 
@@ -206,12 +210,12 @@ Y_UNIT_TEST_SUITE(ConvertTableTiers) {
             const auto& partition = scheme.GetAlterTable().GetPartitionConfig();
             UNIT_ASSERT_VALUES_EQUAL(partition.TiersSize(), 1);
             UNIT_ASSERT_VALUES_EQUAL(partition.ColumnFamiliesSize(), 0);
-            const auto& result = partition.GetTiers(0);
+            const auto& result = partition.GetTiers(0).GetFamily();
             UNIT_ASSERT_VALUES_EQUAL(result.GetName(), "archive");
-            UNIT_ASSERT(result.HasCodecLevel());
-            UNIT_ASSERT_VALUES_EQUAL(result.GetCodecLevel(), 0);
-            UNIT_ASSERT(!result.HasCodec());
-            UNIT_ASSERT(!result.HasCacheMode());
+            UNIT_ASSERT(result.HasColumnCodecLevel());
+            UNIT_ASSERT_VALUES_EQUAL(result.GetColumnCodecLevel(), 0);
+            UNIT_ASSERT(!result.HasColumnCodec());
+            UNIT_ASSERT(!result.HasColumnCacheMode());
             UNIT_ASSERT(!result.HasStorageConfig());
             UNIT_ASSERT(!result.HasId());
             UNIT_ASSERT(!result.HasKeyIndexInDescriptor());
@@ -237,25 +241,29 @@ Y_UNIT_TEST_SUITE(ConvertTableTiers) {
             UNIT_ASSERT_C(BuildAlterTableModifyScheme(&request, &scheme, TTableProfiles{}, TPathId{}, code, error), error);
             const auto& partition = scheme.GetAlterTable().GetPartitionConfig();
             UNIT_ASSERT_VALUES_EQUAL(partition.TiersSize(), 1);
-            const auto& tier = partition.GetTiers(0);
+            const auto& tier = partition.GetTiers(0).GetFamily();
             UNIT_ASSERT_VALUES_EQUAL(tier.GetName(), "archive");
-            UNIT_ASSERT_VALUES_EQUAL(tier.GetStorageConfig().GetPreferredPoolKind(), "rot");
-            UNIT_ASSERT(tier.GetCodec() == NKikimrSchemeOp::ColumnCodecZSTD);
-            UNIT_ASSERT_VALUES_EQUAL(tier.GetCodecLevel(), 7);
+            UNIT_ASSERT_VALUES_EQUAL(tier.GetStorageConfig().GetData().GetPreferredPoolKind(), "rot");
+            UNIT_ASSERT_VALUES_EQUAL(tier.GetStorageConfig().GetExternal().GetPreferredPoolKind(), "rot");
+            UNIT_ASSERT(tier.GetColumnCodec() == NKikimrSchemeOp::ColumnCodecZSTD);
+            UNIT_ASSERT_VALUES_EQUAL(tier.GetColumnCodecLevel(), 7);
         });
     }
 
     Y_UNIT_TEST(PartialSettingsPreserveExistingTier) {
         TActorSystemStub actorSystem;
         NKikimrSchemeOp::TPartitionConfig partition;
-        auto* original = partition.AddTiers();
+        auto* original = partition.AddTiers()->MutableFamily();
         original->SetName("archive");
         original->SetId(42);
-        original->MutableStorageConfig()->SetPreferredPoolKind("rot");
-        original->MutableStorageConfig()->SetAllowOtherKinds(false);
-        original->SetCodec(NKikimrSchemeOp::ColumnCodecZSTD);
-        original->SetCodecLevel(7);
-        original->SetCacheMode(NKikimrSchemeOp::ColumnCacheModeTryKeepInMemory);
+        original->SetIsNamedTier(true);
+        original->MutableStorageConfig()->MutableData()->SetPreferredPoolKind("rot");
+        original->MutableStorageConfig()->MutableData()->SetAllowOtherKinds(false);
+        original->MutableStorageConfig()->MutableExternal()->SetPreferredPoolKind("external");
+        original->MutableStorageConfig()->MutableExternal()->SetAllowOtherKinds(false);
+        original->SetColumnCodec(NKikimrSchemeOp::ColumnCodecZSTD);
+        original->SetColumnCodecLevel(7);
+        original->SetColumnCacheMode(NKikimrSchemeOp::ColumnCacheModeTryKeepInMemory);
         original->SetKeyIndexInDescriptor(false);
         original->SetGroupIndexesInDescriptor(false);
 
@@ -268,23 +276,26 @@ Y_UNIT_TEST_SUITE(ConvertTableTiers) {
         UNIT_ASSERT_C(manager.ApplyTierSettings(change, &code, &error), error);
         UNIT_ASSERT(manager.Modified);
         UNIT_ASSERT_VALUES_EQUAL(partition.TiersSize(), 1);
-        const auto& tier = partition.GetTiers(0);
+        const auto& tier = partition.GetTiers(0).GetFamily();
         UNIT_ASSERT_VALUES_EQUAL(tier.GetId(), 42);
-        UNIT_ASSERT_VALUES_EQUAL(tier.GetStorageConfig().GetPreferredPoolKind(), "rot");
-        UNIT_ASSERT(!tier.GetStorageConfig().GetAllowOtherKinds());
-        UNIT_ASSERT(tier.GetCodec() == NKikimrSchemeOp::ColumnCodecZSTD);
-        UNIT_ASSERT_VALUES_EQUAL(tier.GetCodecLevel(), 0);
-        UNIT_ASSERT(tier.GetCacheMode() == NKikimrSchemeOp::ColumnCacheModeTryKeepInMemory);
+        UNIT_ASSERT_VALUES_EQUAL(tier.GetStorageConfig().GetData().GetPreferredPoolKind(), "rot");
+        UNIT_ASSERT(!tier.GetStorageConfig().GetData().GetAllowOtherKinds());
+        UNIT_ASSERT_VALUES_EQUAL(tier.GetStorageConfig().GetExternal().GetPreferredPoolKind(), "external");
+        UNIT_ASSERT(!tier.GetStorageConfig().GetExternal().GetAllowOtherKinds());
+        UNIT_ASSERT(tier.GetIsNamedTier());
+        UNIT_ASSERT(tier.GetColumnCodec() == NKikimrSchemeOp::ColumnCodecZSTD);
+        UNIT_ASSERT_VALUES_EQUAL(tier.GetColumnCodecLevel(), 0);
+        UNIT_ASSERT(tier.GetColumnCacheMode() == NKikimrSchemeOp::ColumnCacheModeTryKeepInMemory);
         UNIT_ASSERT(tier.HasKeyIndexInDescriptor() && !tier.GetKeyIndexInDescriptor());
         UNIT_ASSERT(tier.HasGroupIndexesInDescriptor() && !tier.GetGroupIndexesInDescriptor());
 
         change.clear_compression_level();
         change.set_compression(Ydb::Table::Tier::COMPRESSION_LZ4);
         UNIT_ASSERT_C(manager.ApplyTierSettings(change, &code, &error), error);
-        UNIT_ASSERT(tier.GetCodec() == NKikimrSchemeOp::ColumnCodecLZ4);
-        UNIT_ASSERT(!tier.HasCodecLevel());
+        UNIT_ASSERT(tier.GetColumnCodec() == NKikimrSchemeOp::ColumnCodecLZ4);
+        UNIT_ASSERT(!tier.HasColumnCodecLevel());
         UNIT_ASSERT_VALUES_EQUAL(tier.GetId(), 42);
-        UNIT_ASSERT(tier.GetCacheMode() == NKikimrSchemeOp::ColumnCacheModeTryKeepInMemory);
+        UNIT_ASSERT(tier.GetColumnCacheMode() == NKikimrSchemeOp::ColumnCacheModeTryKeepInMemory);
     }
 
     Y_UNIT_TEST(RejectsInvalidSettingsAndDisabledCacheMode) {
@@ -315,12 +326,12 @@ Y_UNIT_TEST_SUITE(ConvertTableTiers) {
         }
         settings.clear_cache_mode();
         UNIT_ASSERT_C(manager.ApplyTierSettings(settings, &code, &error), error);
-        UNIT_ASSERT(!partition.GetTiers(0).HasCacheMode());
+        UNIT_ASSERT(!partition.GetTiers(0).GetFamily().HasColumnCacheMode());
         actorSystem.AppData.FeatureFlags.SetEnableTableCacheModes(true);
         settings.set_cache_mode(Ydb::Table::Tier::CACHE_MODE_REGULAR);
         UNIT_ASSERT_C(manager.ApplyTierSettings(settings, &code, &error), error);
-        UNIT_ASSERT(partition.GetTiers(0).HasCacheMode());
-        UNIT_ASSERT(partition.GetTiers(0).GetCacheMode() == NKikimrSchemeOp::ColumnCacheModeRegular);
+        UNIT_ASSERT(partition.GetTiers(0).GetFamily().HasColumnCacheMode());
+        UNIT_ASSERT(partition.GetTiers(0).GetFamily().GetColumnCacheMode() == NKikimrSchemeOp::ColumnCacheModeRegular);
     }
 
     Y_UNIT_TEST(UnrelatedAlterDoesNotAddTierSettings) {

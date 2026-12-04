@@ -15,10 +15,10 @@ bool ApplyCreateTableTierSettings(
         }
     }
 
-    const NKikimrSchemeOp::TTierDescription* defaultTier = nullptr;
+    const NKikimrSchemeOp::TFamilyDescription* defaultTier = nullptr;
     for (const auto& tier : partitionConfig->GetTiers()) {
-        if (tier.GetName() == "default") {
-            defaultTier = &tier;
+        if (tier.GetFamily().GetName() == "default") {
+            defaultTier = &tier.GetFamily();
             break;
         }
     }
@@ -34,23 +34,23 @@ bool ApplyCreateTableTierSettings(
         if (!isDefault) {
             continue;
         }
-        if (defaultTier->HasCodec()) {
+        if (defaultTier->HasColumnCodec()) {
             family.ClearColumnCodec();
         }
-        if (defaultTier->HasCodecLevel()
-            || (defaultTier->HasCodec() && defaultTier->GetCodec() != NKikimrSchemeOp::ColumnCodecZSTD)) {
+        if (defaultTier->HasColumnCodecLevel()
+            || (defaultTier->HasColumnCodec() && defaultTier->GetColumnCodec() != NKikimrSchemeOp::ColumnCodecZSTD)) {
             family.ClearColumnCodecLevel();
         }
-        if (defaultTier->HasCacheMode()) {
+        if (defaultTier->HasColumnCacheMode()) {
             family.ClearColumnCacheMode();
         }
-        if (defaultTier->HasStorageConfig()
+        if (defaultTier->GetStorageConfig().HasData()
             && family.HasStorageConfig() && family.GetStorageConfig().HasData()) {
             auto* data = family.MutableStorageConfig()->MutableData();
-            if (defaultTier->GetStorageConfig().HasPreferredPoolKind()) {
+            if (defaultTier->GetStorageConfig().GetData().HasPreferredPoolKind()) {
                 data->ClearPreferredPoolKind();
             }
-            if (defaultTier->GetStorageConfig().HasAllowOtherKinds()) {
+            if (defaultTier->GetStorageConfig().GetData().HasAllowOtherKinds()) {
                 data->ClearAllowOtherKinds();
             }
         }

@@ -1173,7 +1173,8 @@ void FillColumnDescription(Ydb::Table::ColumnMeta& out, const NKikimrSchemeOp::T
 }
 
 bool HasDataTieringSettings(const NKikimrSchemeOp::TPartitionConfig& config,
-        const NKikimrSchemeOp::TTTLSettings& ttl) {
+        const NKikimrSchemeOp::TTTLSettings& ttl) 
+{
     return config.TiersSize() || config.HasTieringPolicy()
         || AnyOf(ttl.GetEnabled().GetTiers(), [](const auto& tier) { return tier.HasMoveToTier(); });
 }

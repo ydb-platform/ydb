@@ -44,7 +44,8 @@ namespace NWriter {
 
     /**
      * Descriptor pages are written to the main channel of the leader family room. A separate descriptor
-     * collection is used when the main group goes to another channel. Returns true if a collection was added.
+     * collection is used when the main group goes to another channel. Otherwise the descriptor
+     * shares the leading group's data collection. Returns true if a collection was added.
      */
     inline bool ApplyDescriptorChannel(NTable::NPage::TConf& layout, TConf& writer, ui8 descriptorChannel) {
         Y_ENSURE(!writer.Groups.empty());

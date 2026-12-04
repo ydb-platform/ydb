@@ -2404,7 +2404,7 @@ Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
                 Columns { Name: "key" Type: "Uint64" }
                 Columns { Name: "created" Type: "Timestamp" }
                 KeyColumnNames: ["key"]
-                PartitionConfig { Tiers { Name: "archive" Id: 42 } }
+                PartitionConfig { Tiers { Family { Name: "archive" Id: 42 } } }
             )" << ttlSettings;
             TestCreateTable(Runtime(), ++txId, "/MyRoot", schema);
             Env().TestWaitNotification(Runtime(), txId);

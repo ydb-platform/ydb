@@ -48,13 +48,14 @@ NKikimrSchemeOp::TPartitionConfig DescribeConfig(TKikimrRunner& kikimr, const TS
     return table.GetPartitionConfig();
 }
 
-const NKikimrSchemeOp::TTierDescription& FindTier(
+const NKikimrSchemeOp::TFamilyDescription& FindTier(
         const NKikimrSchemeOp::TPartitionConfig& config, const TString& name) {
-    const NKikimrSchemeOp::TTierDescription* found = nullptr;
+    const NKikimrSchemeOp::TFamilyDescription* found = nullptr;
     for (const auto& tier : config.GetTiers()) {
-        if (tier.GetName() == name) {
+        const auto& family = tier.GetFamily();
+        if (family.GetName() == name) {
             UNIT_ASSERT_C(!found, "Duplicate stored tier " << name);
-            found = &tier;
+            found = &family;
         }
     }
     UNIT_ASSERT_C(found, "Missing stored tier " << name);
@@ -98,12 +99,15 @@ Y_UNIT_TEST_SUITE(KqpSchemeTiers) {
         const auto& cold = FindTier(initial, "cold");
         const ui32 coldId = cold.GetId();
         UNIT_ASSERT(coldId != 0);
-        UNIT_ASSERT_VALUES_EQUAL(cold.GetStorageConfig().GetPreferredPoolKind(), "rot");
-        UNIT_ASSERT(cold.GetCodec() == NKikimrSchemeOp::ColumnCodecLZ4);
-        UNIT_ASSERT(cold.GetCacheMode() == NKikimrSchemeOp::ColumnCacheModeRegular);
+        UNIT_ASSERT(cold.GetIsNamedTier());
+        UNIT_ASSERT_VALUES_EQUAL(cold.GetStorageConfig().GetData().GetPreferredPoolKind(), "rot");
+        UNIT_ASSERT_VALUES_EQUAL(cold.GetStorageConfig().GetExternal().GetPreferredPoolKind(), "rot");
+        UNIT_ASSERT(cold.GetColumnCodec() == NKikimrSchemeOp::ColumnCodecLZ4);
+        UNIT_ASSERT(cold.GetColumnCacheMode() == NKikimrSchemeOp::ColumnCacheModeRegular);
         UNIT_ASSERT(cold.GetKeyIndexInDescriptor());
         UNIT_ASSERT(cold.GetGroupIndexesInDescriptor());
         const auto& family = DefaultFamily(initial);
+        UNIT_ASSERT(!family.GetIsNamedTier());
         UNIT_ASSERT_VALUES_EQUAL(family.GetStorageConfig().GetData().GetPreferredPoolKind(), "ssd");
         UNIT_ASSERT(family.GetColumnCacheMode() == NKikimrSchemeOp::ColumnCacheModeTryKeepInMemory);
         UNIT_ASSERT(!family.GetKeyIndexInDescriptor());
@@ -129,9 +133,10 @@ Y_UNIT_TEST_SUITE(KqpSchemeTiers) {
         const auto altered = DescribeConfig(kikimr);
         const auto& alteredCold = FindTier(altered, "cold");
         UNIT_ASSERT_VALUES_EQUAL(alteredCold.GetId(), coldId);
-        UNIT_ASSERT_VALUES_EQUAL(alteredCold.GetStorageConfig().GetPreferredPoolKind(), "rot");
-        UNIT_ASSERT(alteredCold.GetCodec() == NKikimrSchemeOp::ColumnCodecPlain);
-        UNIT_ASSERT(alteredCold.GetCacheMode() == NKikimrSchemeOp::ColumnCacheModeTryKeepInMemory);
+        UNIT_ASSERT_VALUES_EQUAL(alteredCold.GetStorageConfig().GetData().GetPreferredPoolKind(), "rot");
+        UNIT_ASSERT_VALUES_EQUAL(alteredCold.GetStorageConfig().GetExternal().GetPreferredPoolKind(), "rot");
+        UNIT_ASSERT(alteredCold.GetColumnCodec() == NKikimrSchemeOp::ColumnCodecPlain);
+        UNIT_ASSERT(alteredCold.GetColumnCacheMode() == NKikimrSchemeOp::ColumnCacheModeTryKeepInMemory);
         UNIT_ASSERT_VALUES_EQUAL(FindTier(altered, "archive").GetId(), archiveId);
 
         AssertSuccess(ExecuteScheme<UseQueryService>(queryClient, session, R"sql(
@@ -253,29 +258,30 @@ Y_UNIT_TEST_SUITE(KqpSchemeTiers) {
         )sql"));
         const auto initial = DescribeConfig(kikimr);
         const ui32 id = FindTier(initial, "cold").GetId();
-        UNIT_ASSERT(FindTier(initial, "cold").HasCodecLevel());
-        UNIT_ASSERT_VALUES_EQUAL(FindTier(initial, "cold").GetCodecLevel(), 0);
+        UNIT_ASSERT(FindTier(initial, "cold").HasColumnCodecLevel());
+        UNIT_ASSERT_VALUES_EQUAL(FindTier(initial, "cold").GetColumnCodecLevel(), 0);
         AssertSuccess(ExecuteScheme<UseQueryService>(queryClient, session, R"sql(
             ALTER TABLE T ALTER TIER cold SET CACHE_MODE "in_memory";
         )sql"));
         const auto cacheChanged = DescribeConfig(kikimr);
         const auto& cold = FindTier(cacheChanged, "cold");
         UNIT_ASSERT_VALUES_EQUAL(cold.GetId(), id);
-        UNIT_ASSERT(cold.GetCodec() == NKikimrSchemeOp::ColumnCodecZSTD);
-        UNIT_ASSERT(cold.HasCodecLevel());
-        UNIT_ASSERT_VALUES_EQUAL(cold.GetCodecLevel(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(cold.GetStorageConfig().GetPreferredPoolKind(), "rot");
+        UNIT_ASSERT(cold.GetColumnCodec() == NKikimrSchemeOp::ColumnCodecZSTD);
+        UNIT_ASSERT(cold.HasColumnCodecLevel());
+        UNIT_ASSERT_VALUES_EQUAL(cold.GetColumnCodecLevel(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(cold.GetStorageConfig().GetData().GetPreferredPoolKind(), "rot");
+        UNIT_ASSERT_VALUES_EQUAL(cold.GetStorageConfig().GetExternal().GetPreferredPoolKind(), "rot");
 
         AssertSuccess(ExecuteScheme<UseQueryService>(queryClient, session, R"sql(
             ALTER TABLE T ALTER TIER cold SET COMPRESSION_LEVEL 5;
         )sql"));
-        UNIT_ASSERT_VALUES_EQUAL(FindTier(DescribeConfig(kikimr), "cold").GetCodecLevel(), 5);
+        UNIT_ASSERT_VALUES_EQUAL(FindTier(DescribeConfig(kikimr), "cold").GetColumnCodecLevel(), 5);
         AssertSuccess(ExecuteScheme<UseQueryService>(queryClient, session, R"sql(
             ALTER TABLE T ALTER TIER cold SET COMPRESSION "lz4";
         )sql"));
         const auto cleared = DescribeConfig(kikimr);
-        UNIT_ASSERT(!FindTier(cleared, "cold").HasCodecLevel());
-        UNIT_ASSERT(FindTier(cleared, "cold").GetCacheMode() == NKikimrSchemeOp::ColumnCacheModeTryKeepInMemory);
+        UNIT_ASSERT(!FindTier(cleared, "cold").HasColumnCodecLevel());
+        UNIT_ASSERT(FindTier(cleared, "cold").GetColumnCacheMode() == NKikimrSchemeOp::ColumnCacheModeTryKeepInMemory);
     }
 
     Y_UNIT_TEST_TWIN(RejectedSettingsDoNotChangeTheTier, UseQueryService) {

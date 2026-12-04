@@ -101,19 +101,13 @@ struct TDirectoryEntry {
     TMaybe<NKikimrSysView::ESysViewType> SysViewType;
 };
 
-NKikimrSchemeOp::TFamilyDescription MakeTierFamily(const NKikimrSchemeOp::TTierDescription& tier) {
-    NKikimrSchemeOp::TFamilyDescription family;
-    family.SetId(tier.GetId());
-    family.SetIsNamedTier(true);
-    ApplyTierSettingsToFamily(tier, family);
-    family.SetKeyIndexInDescriptor(tier.GetKeyIndexInDescriptor());
-    family.SetGroupIndexesInDescriptor(tier.GetGroupIndexesInDescriptor());
-    return family;
-}
-
 void ProjectTierFamilies(NKikimrSchemeOp::TPartitionConfig& config) {
     for (const auto& tier : config.GetTiers()) {
-        *config.AddColumnFamilies() = MakeTierFamily(tier);
+        auto* family = config.AddColumnFamilies();
+        family->CopyFrom(tier.GetFamily());
+        // Tier names belong to SchemeShard's tier namespace, not to the
+        // namespace of column families exposed in the DataShard schema.
+        family->ClearName();
     }
     config.ClearTiers();
 }
@@ -1204,7 +1198,8 @@ bool TSchemeShard::GetBindingsRooms(
         }
     }
     for (const auto& tier : partitionConfig.GetTiers()) {
-        if (tier.HasStorageConfig() && !bindRoom(tier.GetId(), MakeTierFamily(tier).GetStorageConfig())) {
+        const auto& family = tier.GetFamily();
+        if (family.HasStorageConfig() && !bindRoom(family.GetId(), family.GetStorageConfig())) {
             return false;
         }
     }

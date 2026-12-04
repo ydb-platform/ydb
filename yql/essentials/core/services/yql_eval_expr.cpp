@@ -1243,7 +1243,7 @@ IGraphTransformer::TStatus TEvaluateExpressionTransformer::DoTransform(TExprNode
                 return nullptr;
             }
 
-            TMemoryUsageInfo memInfo("Eval");
+            TMemoryUsageHolder memInfo("Eval");
             THolderFactory holderFactory(alloc.Ref(), memInfo);
             auto value = NCommon::ParseYsonNodeInResultFormat(holderFactory, dataNode, mkqlType, &err);
             if (!value) {

@@ -20,9 +20,9 @@ NKikimrSchemeOp::TTableDescription BaseTable() {
 
 void AddCooling(NKikimrSchemeOp::TTableDescription& table, bool rawPolicy) {
     auto* config = table.MutablePartitionConfig();
-    auto* tier = config->AddTiers();
-    tier->SetName("archive");
-    tier->SetId(42);
+    auto* family = config->AddTiers()->MutableFamily();
+    family->SetName("archive");
+    family->SetId(42);
     if (rawPolicy) {
         auto* policy = config->MutableTieringPolicy();
         policy->SetColumnName("created");

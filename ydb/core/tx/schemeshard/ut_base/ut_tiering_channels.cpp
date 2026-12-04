@@ -25,11 +25,12 @@ NKikimrSchemeOp::TTableDescription TableWithExternalChannels(ui32 count) {
     setPool(storage->MutableData(), "pool-kind-2");
     setPool(storage->MutableExternal(), "pool-kind-3");
     storage->SetExternalChannelsCount(count);
-    auto* tier = config->AddTiers();
+    auto* tier = config->AddTiers()->MutableFamily();
     tier->SetName("archive");
     tier->SetId(42);
     // Reuse the main data channel: the total is three base channels plus count.
-    setPool(tier->MutableStorageConfig(), "pool-kind-2");
+    setPool(tier->MutableStorageConfig()->MutableData(), "pool-kind-2");
+    setPool(tier->MutableStorageConfig()->MutableExternal(), "pool-kind-2");
     return table;
 }
 
@@ -68,8 +69,14 @@ Y_UNIT_TEST_SUITE(TSchemeShardTieringChannels) {
         shardProposals = 0;
         TestAlterTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table" PartitionConfig {
-                Tiers { Name: "archive"
-                    StorageConfig { PreferredPoolKind: "pool-kind-4" AllowOtherKinds: false }
+                Tiers {
+                    Family {
+                        Name: "archive"
+                        StorageConfig {
+                            Data { PreferredPoolKind: "pool-kind-4" AllowOtherKinds: false }
+                            External { PreferredPoolKind: "pool-kind-4" AllowOtherKinds: false }
+                        }
+                    }
                 }
             }
         )", {{NKikimrScheme::StatusInvalidParameter, "256 channels, maximum is 255"}});

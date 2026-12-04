@@ -21,7 +21,7 @@ BENCHMARK(JsonValidate);
 
 void JsonParse(benchmark::State& state) {
     NKikimr::NMiniKQL::TScopedAlloc alloc(__LOCATION__);
-    NKikimr::NMiniKQL::TMemoryUsageInfo memInfo("Memory");
+    NKikimr::NMiniKQL::TMemoryUsageHolder memInfo("Memory");
     NKikimr::NMiniKQL::THolderFactory holderFactory(alloc.Ref(), memInfo, /*functionRegistry=*/nullptr);
     NKikimr::NMiniKQL::TDefaultValueBuilder builder(holderFactory);
     const auto document = NYql::NDom::NTest::GetJsonDocument();
@@ -35,7 +35,7 @@ BENCHMARK(JsonParse);
 
 void JsonSerialize(benchmark::State& state) {
     NKikimr::NMiniKQL::TScopedAlloc alloc(__LOCATION__);
-    NKikimr::NMiniKQL::TMemoryUsageInfo memInfo("Memory");
+    NKikimr::NMiniKQL::TMemoryUsageHolder memInfo("Memory");
     NKikimr::NMiniKQL::THolderFactory holderFactory(alloc.Ref(), memInfo, /*functionRegistry=*/nullptr);
     NKikimr::NMiniKQL::TDefaultValueBuilder builder(holderFactory);
     const auto dom = NYql::NDom::TryParseJsonDom(NYql::NDom::NTest::GetJsonDocument(), &builder);

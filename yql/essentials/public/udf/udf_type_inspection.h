@@ -219,7 +219,7 @@ public:
     const TType* GetMemberType(ui32 i) const {
         return MembersTypes_[i];
     }
-    TStringRef* GetMemberNames() {
+    const TStringRef* GetMemberNames() const {
         return MembersNames_.data();
     }
     const TType** GetMemberTypes() {

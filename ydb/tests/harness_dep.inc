@@ -24,5 +24,6 @@ DEPENDS(
 IF (SANITIZER_TYPE == "thread")
     SUPPRESSIONS(
         ${ARCADIA_ROOT}/ydb/tests/tsan.supp
+        ${ARCADIA_ROOT}/ydb/tests/suppressions/grpcio/tsan.supp
     )
 ENDIF()

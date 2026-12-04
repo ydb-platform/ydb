@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import faulthandler
 import json
 import logging
 import pytest
@@ -134,7 +135,7 @@ class TestStatisticsFollowersRollingUpdate(RollingUpgradeAndDowngradeFixture):
             extra_feature_flags=["enable_follower_stats"]
         )
 
-    def write_data(self):
+    def write_data(self, session_pool):
         def operation(session):
             for _ in range(100):
                 random_key = random.randint(1, 1000)
@@ -145,18 +146,11 @@ class TestStatisticsFollowersRollingUpdate(RollingUpgradeAndDowngradeFixture):
                     commit_tx=True
                 )
 
-        with ydb.QuerySessionPool(self.driver) as session_pool:
-            session_pool.retry_operation_sync(operation)
+        session_pool.retry_operation_sync(operation)
 
-    def check_statistics(self):
-        queries = [
-            "SELECT * FROM `.sys/partition_stats`"
-        ]
-
-        with ydb.QuerySessionPool(self.driver) as session_pool:
-            for query in queries:
-                result_sets = session_pool.execute_with_retries(query)
-                assert len(result_sets[0].rows) > 0
+    def check_statistics(self, session_pool):
+        result_sets = session_pool.execute_with_retries("SELECT * FROM `.sys/partition_stats`")
+        assert len(result_sets[0].rows) > 0
 
     def create_table(self):
         with ydb.QuerySessionPool(self.driver) as session_pool:
@@ -177,9 +171,20 @@ class TestStatisticsFollowersRollingUpdate(RollingUpgradeAndDowngradeFixture):
     def test_example(self):
         self.create_table()
 
-        for _ in self.roll():
-            self.write_data()
-            self.check_statistics()
+        for step, _ in enumerate(self.roll(), start=1):
+            # Capture all threads before the chunk timeout, including during pool shutdown.
+            watchdog = threading.Timer(300, faulthandler.dump_traceback)
+            watchdog.start()
+            try:
+                with ydb.QuerySessionPool(self.driver) as session_pool:
+                    logger.info("Rolling step %d: writing data", step)
+                    self.write_data(session_pool)
+                    logger.info("Rolling step %d: checking partition statistics", step)
+                    self.check_statistics(session_pool)
+                    logger.info("Rolling step %d: closing the query session pool", step)
+            finally:
+                watchdog.cancel()
+                watchdog.join()
 
 
 class TestBaseStatisticsRollingUpdate(RollingUpgradeAndDowngradeFixture):

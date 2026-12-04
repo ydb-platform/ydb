@@ -32,6 +32,10 @@
 #include <util/string/escape.h>
 #include <util/generic/overloaded.h>
 
+#include <algorithm>
+#include <iterator>
+#include <span>
+
 // FIXME: this check is obsolete; TEvVGet message generators check expected reply size by their own
 #ifndef BS_EVVGET_SIZE_VERIFY
 #define BS_EVVGET_SIZE_VERIFY 0
@@ -3086,18 +3090,48 @@ namespace NKikimr {
     };
 
     struct TNodeLayoutInfo : TThrRefBase {
-        // indexed by NodeId
-        TNodeLocation SelfLocation;
-        TVector<TNodeLocation> LocationPerOrderNumber;
+        TVector<ui32> DistancePerOrderNumber;
+        // Preserve the original mirror-3-dc disk order when a bridge read is not using physical locality.
+        TVector<ui32> MirrorDistanceWithPile;
+        bool HasAllDataCenters;
 
         TNodeLayoutInfo(const TNodeLocation& selfLocation, const TIntrusivePtr<TBlobStorageGroupInfo>& info,
-                THashMap<ui32, TNodeLocation>& map)
-            : SelfLocation(selfLocation)
-            , LocationPerOrderNumber(info->GetTotalVDisksNum())
+                const THashMap<ui32, TNodeLocation>& map)
+            : DistancePerOrderNumber(info->GetTotalVDisksNum(), Max<ui32>())
+            , HasAllDataCenters(!DistancePerOrderNumber.empty() && selfLocation.HasKey(TNodeLocation::TKeys::DataCenter))
         {
-            for (ui32 i = 0; i < LocationPerOrderNumber.size(); ++i) {
-                LocationPerOrderNumber[i] = map[info->GetActorId(i).NodeId()];
+            const bool bridgePart = info->GetBridgeProxyGroupId().has_value();
+            if (bridgePart && info->Type.GetErasure() == TErasureType::ErasureMirror3dc) {
+                MirrorDistanceWithPile.resize(DistancePerOrderNumber.size(), Max<ui32>());
             }
+            // Pile names identify logical copies. For physical locality, compare the suffix starting at the datacenter.
+            auto physical = [bridgePart](auto items) {
+                return bridgePart && !items.empty() && items.front().first == TNodeLocation::TKeys::BridgePileName
+                    ? items.subspan(1) : items;
+            };
+            auto distance = [](auto self, auto disk) -> ui32 {
+                const auto [end, _] = std::ranges::mismatch(self, disk);
+                return end == self.begin() ? Max<ui32>() : Max<int>() - static_cast<i64>(std::prev(end)->first);
+            };
+            const std::span self(selfLocation.GetItems());
+            const auto physicalSelf = physical(self);
+            for (ui32 i = 0; i < DistancePerOrderNumber.size(); ++i) {
+                if (const auto it = map.find(info->GetActorId(i).NodeId()); it != map.end()) {
+                    const std::span disk(it->second.GetItems());
+                    DistancePerOrderNumber[i] = distance(physicalSelf, physical(disk));
+                    if (!MirrorDistanceWithPile.empty()) {
+                        MirrorDistanceWithPile[i] = distance(self, disk);
+                    }
+                    HasAllDataCenters &= it->second.HasKey(TNodeLocation::TKeys::DataCenter);
+                } else {
+                    HasAllDataCenters = false;
+                }
+            }
+        }
+
+        const TVector<ui32>& GetMirrorReadDistances(bool usePhysicalLocality) const {
+            return (!usePhysicalLocality || !HasAllDataCenters) && !MirrorDistanceWithPile.empty()
+                ? MirrorDistanceWithPile : DistancePerOrderNumber;
         }
     };
 

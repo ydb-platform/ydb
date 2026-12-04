@@ -1,6 +1,7 @@
 #include "bridge_proxy.h"
 
 #include <ydb/core/blobstorage/dsproxy/dsproxy.h>
+#include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
 #include <ydb/core/util/stlog.h>
 
 #include <ydb/library/actors/async/wait_for_event.h>
@@ -27,6 +28,8 @@ namespace NKikimr {
         // the group is an ordinary one now (the bridged cluster has been rolled back), its inline pile serves it as such
         // until node warden builds a plain DS proxy at the next start: requests go to the inner proxy as they are
         bool Passthrough = false;
+        std::vector<TBridgePileReadLayout> ReadLayouts;
+        bool SubscribedToReadLayouts = false;
 
         using TClusterState = NKikimrBridge::TClusterState;
 
@@ -52,6 +55,101 @@ namespace NKikimr {
         static bool GroupPartTakesGets(NKikimrBridge::TGroupState::EStage stage) {
             return stage == NKikimrBridge::TGroupState::WRITE_KEEP_BARRIER_DONOTKEEP_DATA
                 || stage == NKikimrBridge::TGroupState::SYNCED;
+        }
+
+        struct TReadCost {
+            ui32 WorstDistance = 0;
+            ui64 ReadsAtWorstDistance = 0;
+
+            void Add(ui32 distance) {
+                if (distance > WorstDistance) {
+                    WorstDistance = distance;
+                    ReadsAtWorstDistance = 0;
+                }
+                ReadsAtWorstDistance += distance == WorstDistance;
+            }
+
+            auto operator<=>(const TReadCost&) const = default;
+        };
+
+        std::optional<TReadCost> EstimateReadCost(const TEvBlobStorage::TEvGet& get, TBridgePileId pile,
+                const NKikimrBridge::TGroupState::TPile& part) const {
+            if (pile.GetPileIndex() >= ReadLayouts.size()) {
+                return std::nullopt;
+            }
+            const auto& layout = ReadLayouts[pile.GetPileIndex()];
+            const auto groupId = TGroupId::FromProto(&part, &NKikimrBridge::TGroupState::TPile::GetGroupId);
+            if (!layout.Group || !layout.Nodes || layout.Group->GroupID != groupId ||
+                    layout.Group->GroupGeneration != part.GetGroupGeneration() || !layout.Nodes->HasAllDataCenters ||
+                    layout.Nodes->DistancePerOrderNumber.size() != layout.Group->GetTotalVDisksNum()) {
+                return std::nullopt;
+            }
+            const auto& group = *layout.Group;
+            const auto& distances = layout.Nodes->DistancePerOrderNumber;
+            TReadCost cost;
+            for (const auto& query : std::span(get.Queries.Get(), get.QuerySize)) {
+                TBlobStorageGroupInfo::TOrderNums disks;
+                group.GetTopology().PickSubgroup(query.Id.Hash(), disks);
+                if (group.Type.ErasureFamily() == TErasureType::ErasureParityBlock) {
+                    // A healthy block read goes straight to the data parts intersecting the requested range.
+                    const ui32 size = query.Id.BlobSize();
+                    if (query.Shift >= size) {
+                        return std::nullopt;
+                    }
+                    const ui32 end = query.Size ? query.Shift + Min(query.Size, size - query.Shift) : size;
+                    TBlockSplitRange range;
+                    group.Type.BlockSplitRange(static_cast<TErasureType::ECrcMode>(query.Id.CrcMode()),
+                        size, query.Shift, end, &range);
+                    for (ui32 part = range.BeginPartIdx; part < range.EndPartIdx; ++part) {
+                        if (range.PartRanges[part].Begin != range.PartRanges[part].End) {
+                            cost.Add(distances[disks[part]]);
+                        }
+                    }
+                } else if (group.Type.GetErasure() == TErasureType::ErasureMirror3dc) {
+                    // The basic mirror-3-dc strategy prefers the nearest of the three main replicas.
+                    cost.Add(std::min({distances[disks[0]], distances[disks[1]], distances[disks[2]]}));
+                } else if (group.Type.GetErasure() == TErasureType::ErasureMirror3of4) {
+                    // DS proxy shuffles the four possible primary reads. Use the furthest possible primary.
+                    cost.Add(std::max({distances[disks[0]], distances[disks[1]],
+                        distances[disks[2]], distances[disks[3]]}));
+                } else {
+                    Y_DEBUG_ABORT_UNLESS(group.Type.GetErasure() == TErasureType::ErasureNone);
+                    cost.Add(distances[disks[0]]);
+                }
+            }
+            return cost;
+        }
+
+        TBridgePileId PickInitialGetPile(const TEvBlobStorage::TEvGet& get, const NKikimrBridge::TGroupState& state,
+                TBridgePileId authorityPileId) const {
+            TBridgePileId local, best;
+            std::optional<std::pair<TReadCost, bool>> bestRank;
+            bool comparable = true;
+            NBridge::ForEachGroupPile(state, [&](TBridgePileId id, const auto& part) {
+                const auto* pile = BridgeInfo->FindPile(id);
+                if (!pile || pile->State != TClusterState::SYNCHRONIZED || !IsPileInDataQuorum(id) ||
+                        !PartHoldsEverything(state, *pile, authorityPileId)) {
+                    return;
+                }
+                const bool self = pile == BridgeInfo->SelfNodePile;
+                if (self) {
+                    local = id;
+                }
+                if (!comparable) {
+                    return;
+                }
+                if (const auto cost = EstimateReadCost(get, id, part)) {
+                    const auto rank = std::pair(*cost, !self);
+                    if (!bestRank || rank < *bestRank) {
+                        bestRank = rank;
+                        best = id;
+                    }
+                } else {
+                    comparable = false;
+                }
+            });
+            // An incomplete layout is only a routing hint. Use the eligible local pile or fan out immediately.
+            return comparable ? best : local;
         }
 
         static std::unique_ptr<TEvBlobStorage::TEvGet> MakeGetSubrequest(const TEvBlobStorage::TEvGet& original,
@@ -1011,7 +1109,26 @@ namespace NKikimr {
             Y_ABORT_UNLESS(Info->IsInlinePile() == static_cast<bool>(InnerProxyId));
         }
 
+        void SetReadLayoutSubscription(bool enabled) {
+            if (SubscribedToReadLayouts == enabled) {
+                return;
+            }
+            SubscribedToReadLayouts = enabled;
+            if (!enabled) {
+                ReadLayouts.clear();
+            }
+            Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()),
+                new NStorage::TEvNodeWardenRegisterBridgeProxy(GroupId, enabled));
+        }
+
+        void Handle(TEvBridgeProxyReadLayouts::TPtr ev) {
+            if (SubscribedToReadLayouts) {
+                ReadLayouts = std::move(ev->Get()->Piles);
+            }
+        }
+
         void Bootstrap() {
+            SetReadLayoutSubscription(AppData()->FeatureFlags.GetEnableBridgeProxyLocalPileFirstGet());
             Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), new TEvNodeWardenQueryStorageConfig(/*subscribe=*/ true));
             Become(&TThis::StateWaitBridgeInfo);
             WaitBridgeInfoSince = TActivationContext::Monotonic();
@@ -1110,6 +1227,7 @@ namespace NKikimr {
         }
 
         void PassAway() override {
+            SetReadLayoutSubscription(false);
             ReplyToAllWithError("bridge proxy is stopped");
             TActivationContext::Send(new IEventHandle(TEvents::TSystem::Unsubscribe, 0,
                 MakeBlobStorageNodeWardenID(SelfId().NodeId()), SelfId(), nullptr, 0));
@@ -1335,12 +1453,11 @@ namespace NKikimr {
 
             TBridgePileId initialGetPileId;
             if constexpr (std::is_same_v<TEvent, TEvBlobStorage::TEvGet>) {
-                const auto *selfPile = BridgeInfo->SelfNodePile;
-                if (AppData()->FeatureFlags.GetEnableBridgeProxyLocalPileFirstGet() && !ev->Get()->MustRestoreFirst &&
-                        !ev->Get()->IsIndexOnly && ev->Get()->Deadline == TInstant::Max() &&
-                        selfPile->State == TClusterState::SYNCHRONIZED && IsPileInDataQuorum(selfPile->BridgePileId) &&
-                        PartHoldsEverything(state, *selfPile, authorityPileId)) {
-                    initialGetPileId = selfPile->BridgePileId;
+                const auto& get = *ev->Get();
+                const bool enabled = AppData()->FeatureFlags.GetEnableBridgeProxyLocalPileFirstGet();
+                SetReadLayoutSubscription(enabled); // the flag may have changed since startup
+                if (enabled && !get.MustRestoreFirst && !get.IsIndexOnly && get.Deadline == TInstant::Max()) {
+                    initialGetPileId = PickInitialGetPile(get, state, authorityPileId);
                 }
             }
 
@@ -1767,6 +1884,7 @@ namespace NKikimr {
             hFunc(TEvBlobStorage::TEvConfigureProxy, Handle)
             hFunc(TEvBlobStorage::TEvBunchOfEvents, Handle)
             hFunc(TEvNodeWardenStorageConfig, Handle)
+            hFunc(TEvBridgeProxyReadLayouts, Handle)
             hFunc(TEvCheckPendingRequests, Handle)
             cFunc(TEvents::TSystem::Poison, PassAway)
             IgnoreFunc(TEvents::TEvWakeup) // the last tick from waiting for initial configuration
@@ -1812,8 +1930,9 @@ namespace NKikimr {
                 for (auto& ev : std::exchange(PendingQ, {})) {
                     TActivationContext::Send(ev.release());
                 }
-            } else if (ev->GetTypeRewrite() == TEvents::TSystem::Poison) {
-                StateFunc(ev); // pending requests are answered with error
+            } else if (ev->GetTypeRewrite() == TEvBridgeProxyReadLayouts::EventType ||
+                    ev->GetTypeRewrite() == TEvents::TSystem::Poison) {
+                StateFunc(ev);
             } else if (ev->GetTypeRewrite() == TEvents::TSystem::Wakeup) {
                 HandleWakeup();
                 CheckWaitBridgeInfoTimeout();

@@ -619,6 +619,9 @@ struct TEvBlobStorage {
         EvNodeWardenAcquireBlobDepotS3Router,
         EvNodeWardenReleaseBlobDepotS3Router,
         EvNodeConfigGetSelfHealState,
+        // Keep the main branch event numbers across the unused slots in this release.
+        EvNodeWardenRegisterBridgeProxy = EvNodeConfigGetSelfHealState + 2,
+        EvBridgeProxyReadLayouts = EvNodeConfigGetSelfHealState + 6,
 
         // Other
         EvRunActor = EvPut + 15 * 512,

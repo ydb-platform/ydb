@@ -326,7 +326,7 @@ EStrategyOutcome TGetImpl::RunBoldStrategy(TLogContext &logCtx) {
 EStrategyOutcome TGetImpl::RunMirror3dcStrategy(TLogContext &logCtx) {
     return MustRestoreFirst
         ? Blackboard.RunStrategy(logCtx, TMirror3dcGetWithRestoreStrategy(), AccelerationParams)
-        : Blackboard.RunStrategy(logCtx, TMirror3dcBasicGetStrategy(NodeLayout, PhantomCheck), AccelerationParams);
+        : Blackboard.RunStrategy(logCtx, TMirror3dcBasicGetStrategy(MirrorReadDistances, PhantomCheck), AccelerationParams);
 }
 
 EStrategyOutcome TGetImpl::RunMirror3of4Strategy(TLogContext &logCtx) {

@@ -8,15 +8,15 @@
 namespace NKikimr {
 
     class TMirror3dcBasicGetStrategy : public IStrategy {
-        const TNodeLayoutInfoPtr& NodeLayout;
+        const TVector<ui32>* const Distances;
         const bool PhantomCheck;
 
         static constexpr ui32 NumRings = 3;
         static constexpr ui32 NumFailDomainsPerRing = 3;
 
     public:
-        TMirror3dcBasicGetStrategy(const TNodeLayoutInfoPtr& nodeLayout, bool phantomCheck)
-            : NodeLayout(nodeLayout)
+        TMirror3dcBasicGetStrategy(const TVector<ui32>* distances, bool phantomCheck)
+            : Distances(distances)
             , PhantomCheck(phantomCheck)
         {}
 
@@ -97,18 +97,8 @@ namespace NKikimr {
                 const bool isSlow = state.Disks[diskIdx].IsSlow;
                 ui64 score = static_cast<ui64>((isMain ? 0 : 1) + (isSlow ? 2 : 0)) << 32;
 
-                if (NodeLayout) {
-                    const ui32 orderNumber = state.Disks[diskIdx].OrderNumber;
-                    const auto& diskItems = NodeLayout->LocationPerOrderNumber[orderNumber].GetItems();
-                    const auto& selfItems = NodeLayout->SelfLocation.GetItems();
-                    i64 commonPrefixKey = Min<int>();
-                    for (auto diskIt = diskItems.begin(), selfIt = selfItems.begin();; ++diskIt, ++selfIt) {
-                        if (diskIt == diskItems.end() || selfIt == selfItems.end() || *diskIt != *selfIt) {
-                            break;
-                        }
-                        commonPrefixKey = diskIt->first;
-                    }
-                    score += Max<int>() - commonPrefixKey;
+                if (Distances) {
+                    score += (*Distances)[state.Disks[diskIdx].OrderNumber];
                 }
 
                 return score;

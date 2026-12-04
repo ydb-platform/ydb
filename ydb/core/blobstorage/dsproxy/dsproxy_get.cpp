@@ -1,4 +1,5 @@
 #include "dsproxy.h"
+#include <ydb/core/base/appdata.h>
 #include "dsproxy_mon.h"
 #include "root_cause.h"
 #include <ydb/core/blobstorage/dsproxy/dsproxy_request_reporting.h>
@@ -457,7 +458,10 @@ public:
     TBlobStorageGroupGetRequest(TBlobStorageGroupGetParameters& params)
         : TBlobStorageGroupRequestActor(params)
         , GetImpl(Info, GroupQueues, params.Common.Event, std::move(params.NodeLayout),
-                params.AccelerationParams, LogCtx.RequestPrefix)
+                params.AccelerationParams, LogCtx.RequestPrefix,
+                Info->GetBridgeProxyGroupId().has_value() && !params.Common.Event->MustRestoreFirst &&
+                    !params.Common.Event->IsIndexOnly && params.Common.Event->Deadline == TInstant::Max() &&
+                    AppData()->FeatureFlags.GetEnableBridgeProxyLocalPileFirstGet())
         , Orbit(std::move(params.Common.Event->Orbit))
         , Deadline(params.Common.Event->Deadline)
         , StartTimePut(RequestStartTime)

@@ -1864,39 +1864,12 @@ public:
         }
         out << "</table></div></div>";
 
-        if (!Self->NamedResourceRegistry.GetKnownNames().empty()) {
-            out << "<div style='margin-bottom:10px'><table class='simple-table1'>";
-            out << "<tr><th>Named resource</th><th>Balance mode</th><th>Total</th><th>Transferable</th>"
-                   "<th>Max node usage</th><th>Nodes over capacity</th><th>Nodes with spare capacity</th></tr>";
-            for (const TString& name : Self->NamedResourceRegistry.GetKnownNames()) {
-                const auto& settings = Self->GetNamedResourceSettings(name);
-                ui64 total = 0;
-                ui64 transferable = 0;
-                double maxUsage = 0;
-                ui64 overCapacity = 0;
-                ui64 spareCapacity = 0;
-                for (const auto& [nodeId, node] : Self->Nodes) {
-                    if (!node.IsAlive()) {
-                        continue;
-                    }
-                    total += node.NamedResourceValues.GetValue(name);
-                    transferable += node.NamedResourceValues.GetTransferableValue(name);
-                    if (auto usage = node.GetNamedResourceUsage(name)) {
-                        maxUsage = std::max(maxUsage, *usage);
-                        overCapacity += *usage > 1;
-                        spareCapacity += *usage < 1;
-                    }
-                }
-                out << "<tr><td>" << EncodeHtmlPcdata(name) << "</td>"
-                    << "<td>" << NKikimrConfig::THiveConfig::TNamedResourceSettings::EBalanceMode_Name(settings.BalanceMode) << "</td>"
-                    << "<td>" << total << "</td>"
-                    << "<td>" << transferable << "</td>"
-                    << "<td>" << Sprintf("%.3f", maxUsage) << "</td>"
-                    << "<td>" << overCapacity << "</td>"
-                    << "<td>" << spareCapacity << "</td></tr>";
-            }
-            out << "</table></div>";
-        }
+        out << "<details id='named_resources' style='margin-bottom:10px'"
+            << (Self->NamedResourceRegistry.GetKnownNames().empty() ? " hidden" : "") << ">"
+            << "<summary>Named resources</summary><table class='simple-table1'>"
+               "<thead><tr><th>Named resource</th><th>Balance mode</th><th>Total</th><th>Transferable</th>"
+               "<th>Max node usage</th><th>Nodes over capacity</th><th>Nodes with spare capacity</th></tr></thead>"
+               "<tbody id='named_resource_rows'></tbody></table></details>";
 
         out << "<table id='node_table' class='table simple-table2 table-hover table-condensed'>";
         out << "<thead><tr>"
@@ -2716,6 +2689,9 @@ function fillDataShort(result) {
             $('#resourceScatterMemory').html(result.ScatterHtml.Memory);
             $('#resourceScatterNetwork').html(result.ScatterHtml.Network);
 
+            $('#named_resource_rows').html(result.NamedResourceRows);
+            $('#named_resources').prop('hidden', !result.NamedResourceRows);
+
             $('#current_balancers > tbody > tr').remove();
             for (var b = 0; b < result.Balancers.length; b++) {
                 var balancerObj = result.Balancers[b];
@@ -3007,6 +2983,38 @@ public:
         }
     };
 
+    TString GetNamedResourceRowsHtml() const {
+        TStringBuilder rows;
+        for (const TString& name : Self->NamedResourceRegistry.GetKnownNames()) {
+            const auto& settings = Self->GetNamedResourceSettings(name);
+            ui64 total = 0;
+            ui64 transferable = 0;
+            double maxUsage = 0;
+            ui64 overCapacity = 0;
+            ui64 spareCapacity = 0;
+            for (const auto& [nodeId, node] : Self->Nodes) {
+                if (!node.IsAlive()) {
+                    continue;
+                }
+                total += node.NamedResourceValues.GetValue(name);
+                transferable += node.NamedResourceValues.GetTransferableValue(name);
+                if (auto usage = node.GetNamedResourceUsage(name)) {
+                    maxUsage = std::max(maxUsage, *usage);
+                    overCapacity += *usage > 1;
+                    spareCapacity += *usage < 1;
+                }
+            }
+            rows << "<tr><td>" << EncodeHtmlPcdata(name) << "</td>"
+                 << "<td>" << NKikimrConfig::THiveConfig::TNamedResourceSettings::EBalanceMode_Name(settings.BalanceMode) << "</td>"
+                 << "<td>" << total << "</td>"
+                 << "<td>" << transferable << "</td>"
+                 << "<td>" << Sprintf("%.3f", maxUsage) << "</td>"
+                 << "<td>" << overCapacity << "</td>"
+                 << "<td>" << spareCapacity << "</td></tr>";
+        }
+        return rows;
+    }
+
     void RenderJSONPage(IOutputStream &out) {
         ui64 nodes = 0;
         ui64 tablets = 0;
@@ -3069,6 +3077,7 @@ public:
         jsonData["AliveNodes"] = aliveNodes;
         jsonData["ResourceTotal"] = GetResourceValuesJson(Self->TotalRawResourceValues);
         jsonData["ResourceVariance"] = GetResourceValuesJson(Self->GetStDevResourceValues());
+        jsonData["NamedResourceRows"] = GetNamedResourceRowsHtml();
         jsonData["BootQueueSize"] = Self->BootQueue.BootQueue.size();
         jsonData["WaitQueueSize"] = Self->BootQueue.WaitQueue.size();
         jsonData["HiveUptime"] = GetDurationString(TActivationContext::Now() - Self->StartTime());

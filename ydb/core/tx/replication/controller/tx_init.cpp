@@ -1,9 +1,12 @@
 #include "controller_impl.h"
+#include "secret_resolver.h"
 #include "target_table.h"
 #include "target_topic.h"
 #include "target_transfer.h"
 
 #include <ydb/core/tx/replication/controller/protos/schema_barrier.pb.h>
+
+#include <util/string/type.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
@@ -21,6 +24,8 @@ void DeleteCompletedSplitMergeWorkers(NIceDb::TNiceDb& db, const TVector<TWorker
 }
 
 class TController::TTxInit: public TTxBase {
+    bool CanRestoreAuthenticationRevision = false;
+
     template <typename TRowset>
     class TSysParamLoader: public ISysParamLoader {
     public:
@@ -51,6 +56,11 @@ class TController::TTxInit: public TTxBase {
             }
         }
 
+        // A controller without recovery support leaves a gap in the recorded generations.
+        const ui64 generation = Self->Executor()->Generation();
+        CanRestoreAuthenticationRevision = generation > 1
+            && Self->SysParams.GetAuthenticationRecoveryGeneration() == generation - 1;
+        Self->SysParams.SetAuthenticationRecoveryGeneration(generation, db);
         return true;
     }
 
@@ -80,6 +90,26 @@ class TController::TTxInit: public TTxBase {
             }
             replication->SetNextTargetId(nextTid);
             replication->SetDesiredState(desiredState);
+            const auto storedRevision = rowset.GetValueOrDefault<Schema::Replications::AuthenticationRecoverySecretRevision>(TString());
+            TString authRevision;
+            if (CanRestoreAuthenticationRevision
+                && state == TReplication::EState::Error && desiredState == TReplication::EState::Ready)
+            {
+                TStringBuf digest;
+                if (TStringBuf(storedRevision).AfterPrefix("legacy:", digest)) {
+                    // Older controllers stored a hex-encoded SHA-256 digest here.
+                    if (digest.size() == 64 && IsHexNumber(digest)) {
+                        authRevision = LegacySecretRecoveryMarker;
+                    }
+                } else {
+                    authRevision = storedRevision;
+                }
+                replication->SetAuthenticationErrorRevision(authRevision);
+            }
+            if (authRevision != storedRevision) {
+                db.Table<Schema::Replications>().Key(rid).Update(
+                    NIceDb::TUpdate<Schema::Replications::AuthenticationRecoverySecretRevision>(authRevision));
+            }
             Self->CommittedVersions[rid] = TRowVersion(
                 rowset.GetValueOrDefault<Schema::Replications::CommittedStep>(0),
                 rowset.GetValueOrDefault<Schema::Replications::CommittedTxId>(0));

@@ -47,6 +47,15 @@ bool TController::IsHeartbeatParticipant(const TWorkerId& id) const {
     return target && target->GetDstState() != TReplication::EDstState::Removing && !target->IsIndexBuild();
 }
 
+bool TController::HasMissingIndexWorkers(const TReplication& replication) const {
+    // PAUSE clears the worker set and its completion marker. A missing feed
+    // cannot enumerate its partitions on RESUME.
+    return AnyOf(replication.GetMissingIndexStreams(), [&](ui64 tid) {
+        const auto key = std::make_pair(replication.GetId(), tid);
+        return !CompleteWorkerSets.contains(key) || !replication.FindTarget(tid)->HasWorkers();
+    });
+}
+
 size_t TController::CountHeartbeatParticipants() const {
     return CountIf(Workers, [this](const auto& item) {
         return IsHeartbeatParticipant(item.first);
@@ -186,7 +195,7 @@ public:
         }
 
         const auto participants = Self->CountHeartbeatParticipants();
-        if (!participants || participants != Self->WorkersWithHeartbeat.size()) {
+        if (!participants || participants != Self->WorkersWithHeartbeat.size() || Self->HasMissingIndexWorkers(*replication)) {
             return true; // no quorum
         }
 
@@ -314,7 +323,9 @@ public:
                 {"issues", NYql::IssuesFromMessageAsString(record.GetIssues())});
             Self->TabletCounters->Cumulative()[COUNTER_ERROR_COMMITTING_CHANGES] += 1;
 
-            if (!Self->ReplicationsWithSourceOffsetMismatch.contains(replication->GetId())) {
+            if (!Self->ReplicationsWithSourceOffsetMismatch.contains(replication->GetId())
+                && !Self->HasMissingIndexWorkers(*replication))
+            {
                 CommitProposal = MakeCommitProposal(Self->CommittingTxId, Self->GetCommitTablePaths(writeTxEnd));
             } else {
                 Self->CommittingTxId = 0;
@@ -341,7 +352,7 @@ public:
         Self->SaveGlobalWriteTxs(db);
         const auto nextWriteTx = Self->GlobalWriteTxs.GetWriteTxToCommit();
         Self->CommittingTxId = 0;
-        if (Self->ReplicationsWithSourceOffsetMismatch.contains(replication->GetId())) {
+        if (Self->ReplicationsWithSourceOffsetMismatch.contains(replication->GetId()) || Self->HasMissingIndexWorkers(*replication)) {
             return true;
         }
 

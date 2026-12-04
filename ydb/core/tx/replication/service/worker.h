@@ -126,6 +126,7 @@ struct TEvWorker {
             OVERLOAD,
             DATA_ERROR,
             DATA_LOSS,
+            AUTH_ERROR,
         };
 
         EStatus Status;

@@ -1895,6 +1895,13 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         CAST(RandomNumber(k) AS Int32)) VIRTUAL,
     PRIMARY KEY (k)
 );)", ":4:14: Error: Generated column v expression must be deterministic"},
+            {R"(--!ansi_lexer
+CREATE TABLE TestTable (
+    k Int32 NOT NULL,
+    "первый" Int32 AS (CAST(RandomNumber(k) AS Int32)) STORED,
+    "второй" Int32 AS (CAST(RandomNumber(k) AS Int32)) VIRTUAL,
+    PRIMARY KEY (k)
+);)", ":4:29: Error: Generated column первый expression must be deterministic"},
         });
     }
 

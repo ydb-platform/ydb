@@ -638,6 +638,13 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
 
         fixture.Check("SELECT k, nullable_in, nullable_not_in, v FROM TestTable ORDER BY k;",
             "[[1;#;#;#];[2;#;#;#];[3;#;#;#]]");
+
+        const auto legacyIn = dataSession.ExecuteDataQuery("SELECT 2 IN (1, NULL) AS matched;",
+            NYdb::NTable::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        UNIT_ASSERT_C(legacyIn.IsSuccess(), legacyIn.GetIssues().ToString());
+        TResultSetParser parser(legacyIn.GetResultSet(0));
+        UNIT_ASSERT(parser.TryNextRow());
+        UNIT_ASSERT(!parser.ColumnParser("matched").GetBool());
     }
 
     Y_UNIT_TEST_TWIN(AlterDefaultDialectIsStableAcrossApis, AlterThroughTableApi) {

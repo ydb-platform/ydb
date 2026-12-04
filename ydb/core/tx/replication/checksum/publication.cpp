@@ -56,6 +56,7 @@ class TPublication: public TActorBootstrapped<TPublication> {
         auto* checkpoint = snapshot->MutableChecksumCheckpoint();
         checkpoint->SetDeadlineUs(ResultDeadline.MicroSeconds());
         *checkpoint->MutableMeta() = Result.GetMeta();
+        checkpoint->MutableMeta()->SetTableSchemaVersion(Settings.TableId.SchemaVersion);
         Phase = EPhase::Checkpoint;
         Child = Register(ProposeChecksum(SelfId(), Settings, Settings.Deadline, std::move(proposal)));
     }
@@ -159,7 +160,6 @@ class TPublication: public TActorBootstrapped<TPublication> {
                     Ydb::StatusIds::SCHEME_ERROR, TStringBuilder() << "Unknown changefeed on checksum table: " << *RequestedFeeds.begin());
             }
         }
-        Result.MutableMeta()->SetTableSchemaVersion(table.TableId.SchemaVersion);
         if (Settings.Snapshot) {
             ProposeResult();
         } else {

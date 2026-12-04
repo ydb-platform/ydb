@@ -1578,6 +1578,11 @@ message TEvGetDataHistogramResponse {
     repeated TTableHistograms TableHistograms = 2;
 }
 
+message TEvPublishChecksumResult {
+    optional NKikimrChangeExchange.TCdcChecksumResult Result = 1;
+    optional bool KeyRangeFeedsOnly = 2;
+}
+
 message TEvPublishChecksumResultResponse {
     optional Ydb.StatusIds.StatusCode Status = 1;
 }

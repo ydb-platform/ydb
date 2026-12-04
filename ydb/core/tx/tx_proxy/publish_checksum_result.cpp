@@ -2,6 +2,7 @@
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/tablet_pipecache.h>
+#include <ydb/core/protos/change_exchange.pb.h>
 #include <ydb/core/tx/datashard/datashard.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
@@ -19,13 +20,30 @@ class TPublishChecksumResultReq: public TActorBootstrapped<TPublishChecksumResul
     TEvTxUserProxy::TEvProposeTransaction::TPtr Request;
     TActorId Resolver;
     TTableId TableId;
-    ui64 Shard = 0;
+    TPartitioning::TCPtr Partitioning;
+    THashMap<ui64, ui64> InFlight;   // request cookie -> tablet
+    THashSet<ui64> Completed;
+    bool NeedsKeyRangeFanout = false;
     ui64 Attempt = 0;
     IRetryPolicy<>::IRetryState::TPtr OverloadRetries;
     bool MayHavePublished = false;
 
     const NKikimrTxUserProxy::TPublishChecksumResult& Publication() const {
         return Request->Get()->Record.GetTransaction().GetPublishChecksumResult();
+    }
+
+    bool NeedsOtherShards(const TResolveTableResponse& table) const {
+        THashSet<TPathId> selected;
+        for (const auto& id : Publication().GetResult().GetMeta().GetStreamPathIds()) {
+            selected.insert(TPathId::FromProto(id));
+        }
+        for (const auto& stream : table.CdcStreams) {
+            if (stream.GetPartitioningMode() == NKikimrSchemeOp::ECdcStreamPartitioningModeDirect) {
+                selected.erase(TPathId::FromProto(stream.GetPathId()));
+            }
+        }
+        // An older cache entry may omit a selected feed. Only skip fan-out if every selected feed is known to be direct.
+        return !selected.empty();
     }
 
     void Resolve() {
@@ -62,10 +80,10 @@ class TPublishChecksumResultReq: public TActorBootstrapped<TPublishChecksumResul
                 OverloadRetries = policy->CreateRetryState();
             }
             delay = *OverloadRetries->GetNextRetryDelay();
-        } else if (Shard) {
+        } else if (TableId.PathId) {
             Send(Services.SchemeCache, new TEvTxProxySchemeCache::TEvInvalidateTable(TableId, {}));
         }
-        Shard = 0;
+        InFlight.clear();
         Schedule(delay, new TEvents::TEvWakeup(1));
     }
 
@@ -93,24 +111,58 @@ class TPublishChecksumResultReq: public TActorBootstrapped<TPublishChecksumResul
             !security->CheckAccess(NACLib::DescribeSchema | NACLib::SelectRow | NACLib::AlterSchema, NACLib::TUserToken(token))) {
             return Reply(EStatus::AccessDenied, TCodes::ACCESS_DENIED);
         }
-        const auto& partitions = entry.KeyDescription->GetPartitions();
-        if (partitions.empty()) {
+        Partitioning = entry.KeyDescription->Partitioning;
+        if (!Partitioning || Partitioning->Empty()) {
             return Reply(EStatus::ResolveError, TCodes::SCHEME_ERROR);
         }
-        Shard = partitions.front().ShardId;
+        if (Completed.empty()) {
+            NeedsKeyRangeFanout = NeedsOtherShards(entry);
+            return SendToShard(Partitioning->begin()->ShardId, false);
+        }
+        PublishKeyRanges();
+    }
+
+    void SendToShard(ui64 shard, bool keyRangeFeedsOnly) {
         auto request = MakeHolder<TEvDataShard::TEvPublishChecksumResult>();
-        request->Record = Publication().GetResult();
-        ++Attempt;
-        Send(Services.LeaderPipeCache, new TEvPipeCache::TEvForward(request.Release(), Shard, true, Attempt), 0, Attempt);
+        *request->Record.MutableResult() = Publication().GetResult();
+        request->Record.SetKeyRangeFeedsOnly(keyRangeFeedsOnly);
+        const ui64 cookie = ++Attempt;
+        InFlight.emplace(cookie, shard);
+        Send(Services.LeaderPipeCache, new TEvPipeCache::TEvForward(request.Release(), shard, true, cookie), 0, cookie);
+    }
+
+    void PublishKeyRanges() {
+        for (const auto& partition : *Partitioning) {
+            if (!Completed.contains(partition.ShardId)) {
+                SendToShard(partition.ShardId, true);
+            }
+        }
+        if (InFlight.empty()) {
+            Reply(EStatus::ExecComplete, TCodes::SUCCESS);
+        }
     }
 
     void Handle(TEvDataShard::TEvPublishChecksumResultResponse::TPtr& ev) {
-        if (!Shard || ev->Cookie != Attempt) {
+        auto it = InFlight.find(ev->Cookie);
+        if (it == InFlight.end()) {
             return;
         }
-        switch (ev->Get()->Record.GetStatus()) {
-            case Ydb::StatusIds::SUCCESS:
-                return Reply(EStatus::ExecComplete, TCodes::SUCCESS);
+        const ui64 shard = it->second;
+        InFlight.erase(it);
+        const auto& reply = ev->Get()->Record;
+        switch (reply.GetStatus()) {
+            case Ydb::StatusIds::SUCCESS: {
+                const bool first = Completed.empty();
+                Completed.insert(shard);
+                MayHavePublished = true;
+                if (first && NeedsKeyRangeFanout) {
+                    return PublishKeyRanges();
+                }
+                if (InFlight.empty()) {
+                    return Reply(EStatus::ExecComplete, TCodes::SUCCESS);
+                }
+                return;
+            }
             case Ydb::StatusIds::UNAVAILABLE:
                 return Retry();
             case Ydb::StatusIds::OVERLOADED:
@@ -123,7 +175,8 @@ class TPublishChecksumResultReq: public TActorBootstrapped<TPublishChecksumResul
     }
 
     void Handle(TEvPipeCache::TEvDeliveryProblem::TPtr& ev) {
-        if (Shard == ev->Get()->TabletId && ev->Cookie == Attempt) {
+        const auto* shard = InFlight.FindPtr(ev->Cookie);
+        if (shard && *shard == ev->Get()->TabletId) {
             MayHavePublished |= !ev->Get()->NotDelivered;
             Retry();
         }

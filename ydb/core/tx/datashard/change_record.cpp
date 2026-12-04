@@ -102,6 +102,7 @@ bool TChangeRecord::IsBroadcast() const {
     switch (Kind) {
         case EKind::CdcSchemaChange:
         case EKind::CdcChecksumCheckpoint:
+        case EKind::CdcChecksumResult:
         case EKind::CdcHeartbeat:
             return true;
         default:

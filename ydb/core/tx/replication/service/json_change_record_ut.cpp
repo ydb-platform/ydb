@@ -705,28 +705,6 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         }
     }
 
-    Y_UNIT_TEST(ChecksumResultUsesStableSinglePartitionRouting) {
-        using TSourceRecord = NDataShard::TChangeRecord;
-        NKikimrChangeExchange::TCdcChecksumCheckpoint first;
-        first.MutableMeta()->SetSnapshotStep(100);
-        first.MutableMeta()->SetSnapshotTxId(20);
-        const auto checkpoint =
-            NDataShard::TChangeRecordBuilder(TSourceRecord::EKind::CdcChecksumCheckpoint).WithBody(first.SerializeAsString()).Build();
-        UNIT_ASSERT(checkpoint->IsBroadcast());
-
-        NKikimrChangeExchange::TCdcChecksumResult control;
-        *control.MutableMeta() = first.GetMeta();
-        control.SetStatus(Ydb::StatusIds::SUCCESS);
-        control.MutableChecksum()->SetHash("0000000000000000");
-        const auto result =
-            NDataShard::TChangeRecordBuilder(TSourceRecord::EKind::CdcChecksumResult).WithOrder(1).WithBody(control.SerializeAsString()).Build();
-        const auto retry =
-            NDataShard::TChangeRecordBuilder(TSourceRecord::EKind::CdcChecksumResult).WithOrder(1).WithBody(control.SerializeAsString()).Build();
-        UNIT_ASSERT(!result->IsBroadcast());
-        UNIT_ASSERT_VALUES_EQUAL(result->GetPartitionKey().size(), 32);
-        UNIT_ASSERT_VALUES_EQUAL(result->GetPartitionKey(), retry->GetPartitionKey());
-    }
-
     Y_UNIT_TEST(SchemaChange) {
         auto record = TChangeRecordBuilder()
             .WithBody(R"json({

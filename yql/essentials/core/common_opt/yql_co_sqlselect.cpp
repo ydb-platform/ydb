@@ -2559,15 +2559,6 @@ TExprNode::TPtr BuildProjectionLambda(
                     // clang-format on
                 };
 
-                auto addStructMember = [] (TExprNodeBuilder& builder, ui32 idx, const TStringBuf& memberName) {
-                    // clang-format off
-                    builder.Callable(idx, "Member")
-                        .Arg(0, "row")
-                        .Atom(1, memberName)
-                    .Seal();
-                    // clang-format on
-                };
-
                 auto addPgCast = [&finalType, &columnNamesMap, &pos, isYql, &ctx](
                     TExprNodeBuilder& builder,
                     ui32 idx,
@@ -2642,7 +2633,8 @@ TExprNode::TPtr BuildProjectionLambda(
                         addPgCast(listBuilder, 1, rightColumnName, originalX->GetTypeAnn(),
                              [&addResultItem, &x] (TExprNodeBuilder& builder, ui32 idx) { addResultItem(builder, idx, x.Get()); });
                     } else {
-                        auto type = originalX->Child(1)->GetTypeAnn()->Cast<TTypeExprType>()->GetType()->Cast<TStructExprType>();
+                        auto type = isYql ? originalX->Tail().GetTypeAnn()->Cast<TStructExprType>()
+                            : originalX->Child(1)->GetTypeAnn()->Cast<TTypeExprType>()->GetType()->Cast<TStructExprType>();
                         Y_ENSURE(type);
                         TColumnOrder localOrder;
                         TString sourceAlias;
@@ -2657,7 +2649,7 @@ TExprNode::TPtr BuildProjectionLambda(
                             const auto* item = starItem.Field;
                             TStringBuf column = item->GetName();
                             auto columnName = isExternalInputExist ? column : NTypeAnnImpl::RemoveAlias(column);
-                            const TString logicalName = ansiJoins && starItem.OutputName
+                            const TString logicalName = starItem.OutputName && (ansiJoins || starItem.HasExplicitOutputName)
                                 ? TString(*starItem.OutputName)
                                 : localOrder.Find(TString(columnName));
                             auto rightColumnName = order.AddColumn(logicalName);
@@ -2670,13 +2662,21 @@ TExprNode::TPtr BuildProjectionLambda(
                                 addResultItem(listBuilder, 1, *columnNode);
                             } else if (isYql && !item->GetItemType()->IsPersistable()) {
                                 auto args = x->Tail().HeadPtr();
-                                auto member = ctx.NewCallable(x->Pos(), "Member", {args->HeadPtr(), ctx.NewAtom(x->Pos(), column)});
+                                auto member = ctx.NewCallable(x->Pos(), "Member", {x->Tail().TailPtr(), ctx.NewAtom(x->Pos(), column)});
                                 auto repr = NTypeAnnImpl::MakeRepr(member, item->GetItemType(), ctx).first;
                                 listBuilder.ApplyPartial(1, args, repr ? repr : member).With(0, "row").Seal();
                                 listBuilder.Seal();
                             } else {
                                 addPgCast(listBuilder, 1, rightColumnName, item->GetItemType(),
-                                    [&addStructMember, &column] (TExprNodeBuilder& builder, ui32 idx) { addStructMember(builder, idx, column); });
+                                    [&x, &column, isYql] (TExprNodeBuilder& builder, ui32 idx) {
+                                        auto member = builder.Callable(idx, "Member");
+                                        if (isYql) {
+                                            member.Apply(0, x->TailPtr()).With(0, "row").Seal();
+                                        } else {
+                                            member.Arg(0, "row");
+                                        }
+                                        member.Atom(1, column).Seal();
+                                    });
                             }
                         }
                     }

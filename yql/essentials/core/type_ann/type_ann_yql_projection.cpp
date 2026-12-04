@@ -10,6 +10,25 @@ namespace NYql::NTypeAnnImpl {
 
 namespace {
 
+TMaybe<TString> BoundStarAlias(const TExprNode& item, bool explicitMetadata) {
+    if (explicitMetadata && item.ChildrenSize() == 4) {
+        if (const auto star = GetSetting(*item.Child(2), "star")) {
+            return star->ChildrenSize() == 2 ? TMaybe<TString>(star->Tail().Content()) : Nothing();
+        }
+    }
+    const auto& lambda = item.Tail();
+    const auto& row = lambda.Head().Head();
+    if (&lambda.Tail() == &row) {
+        return Nothing();
+    }
+    const auto& rowType = *row.GetTypeAnn()->Cast<TStructExprType>();
+    TString alias;
+    if (rowType.GetSize()) {
+        RemoveAlias(rowType.GetItems().front()->GetName(), alias);
+    }
+    return alias;
+}
+
 void AddInputColumns(const TInput& input, const TUsingColumns& keys, TProjectionInputs& scope) {
     const auto add = [&](TStringBuf name, TStringBuf physicalName) {
         TString member = MakeAliasedColumn(input.Alias, physicalName);
@@ -53,20 +72,13 @@ TProjectionInputs CollectProjectionInputs(const TInputs& inputs, const TUsingCol
     return scope;
 }
 
-TStarProjection CollectStarProjection(const TExprNode& item, const TProjectionInputs& scope) {
+TStarProjection CollectStarProjection(const TExprNode& item, const TProjectionInputs& scope, bool explicitMetadata) {
     const auto& lambda = item.Tail();
     const auto& row = lambda.Head().Head();
     const auto& rowType = *row.GetTypeAnn()->Cast<TStructExprType>();
 
     TStarProjection star;
-    if (&lambda.Tail() != &row) {
-        TString alias;
-        if (rowType.GetSize()) {
-            RemoveAlias(rowType.GetItems().front()->GetName(), alias);
-        }
-
-        star.SourceAlias = std::move(alias);
-    }
+    star.SourceAlias = BoundStarAlias(item, explicitMetadata);
 
     const auto resolve = [&](TStringBuf member, TMaybe<TStringBuf>) -> TString {
         if (!star.SourceAlias && !rowType.FindItem(member)) {
@@ -310,7 +322,7 @@ struct TStarInfo {
 };
 
 // Read aliases before binding, when even an empty qualified star still carries its source name.
-TMaybe<TStarInfo> InspectStarItems(const TExprNode& result, bool allowDuplicates, TExprContext& ctx) {
+TMaybe<TStarInfo> InspectStarItems(const TExprNode& result, bool allowDuplicates, bool explicitMetadata, TExprContext& ctx) {
     THashSet<TStringBuf> aliases;
     bool unbound = false;
     TStarInfo info;
@@ -326,7 +338,7 @@ TMaybe<TStarInfo> InspectStarItems(const TExprNode& result, bool allowDuplicates
             }
         } else if (item->Head().IsList()) {
             ++info.Count;
-            info.HasBareStar |= &lambda.Tail() == &lambda.Head().Head();
+            info.HasBareStar |= !BoundStarAlias(*item, explicitMetadata);
         }
     }
 
@@ -342,7 +354,8 @@ TMaybe<TExprNode::TPtr> RewriteYqlProjection(
     const TUsingColumns& usingColumns,
     TExprContext& ctx)
 {
-    const auto info = InspectStarItems(result, HasSetting(settings, "allow_duplicate_columns"), ctx);
+    const bool explicitMetadata = HasSetting(settings, "explicit_star_metadata");
+    const auto info = InspectStarItems(result, HasSetting(settings, "allow_duplicate_columns"), explicitMetadata, ctx);
     if (!info) {
         return Nothing();
     }
@@ -365,7 +378,7 @@ TMaybe<TExprNode::TPtr> RewriteYqlProjection(
     TVector<TStarProjection> stars(Reserve(info->Count));
     for (const auto& item : result.Children()) {
         if (item->Head().IsList()) {
-            stars.push_back(CollectStarProjection(*item, projectionInputs));
+            stars.push_back(CollectStarProjection(*item, projectionInputs, explicitMetadata));
         }
     }
 

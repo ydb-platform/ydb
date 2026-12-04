@@ -16,7 +16,7 @@ TSharedBackoff::TSharedBackoff(TDuration initialDelay, TDuration maxDelay)
     Y_ABORT_UNLESS(initialDelay.MilliSeconds() > 0);
 }
 
-std::optional<ui64> TSharedBackoff::TryAcquire(NActors::TMonotonic now, TDuration reservation, EProbeExpiry expiry) {
+std::optional<ui64> TSharedBackoff::TryAcquire(NActors::TMonotonic now, TDuration reservation) {
     Y_ABORT_UNLESS(reservation > TDuration::Zero() && reservation != TDuration::Max());
     ExpireProbe(now);
     if (now < NextAllowedAt) {
@@ -25,7 +25,6 @@ std::optional<ui64> TSharedBackoff::TryAcquire(NActors::TMonotonic now, TDuratio
     if (State != EState::Healthy) {
         // Fence earlier outcomes and other waiters before dispatching one probe.
         State = EState::ProbeInFlight;
-        ProbeExpiry = expiry;
         ++Version;
         NextAllowedAt = now + reservation;
     }
@@ -34,7 +33,7 @@ std::optional<ui64> TSharedBackoff::TryAcquire(NActors::TMonotonic now, TDuratio
 
 void TSharedBackoff::ExpireProbe(NActors::TMonotonic now) {
     if (State == EState::ProbeInFlight && now >= NextAllowedAt) {
-        SetCooldownUntil(ProbeExpiry == EProbeExpiry::RequestTimeout ? NextAllowedAt + Backoff.Next() : NextAllowedAt);
+        SetCooldownUntil(NextAllowedAt + Backoff.Next());
     }
 }
 
@@ -114,10 +113,15 @@ TAsyncBackoff* TAsyncBackoff::TAdmission::Finish() noexcept {
 
 NActors::async<TAsyncBackoff::TAdmission> TAsyncBackoff::Wait(TDuration requestTimeout, NActors::TMonotonic deadline) {
     Y_ABORT_UNLESS(requestTimeout > TDuration::Zero() && requestTimeout != TDuration::Max());
+    TWaiter waiter;
+    waiter.Position = Waiters.end();
     Y_DEFER {
+        if (waiter.Position != Waiters.end()) {
+            Waiters.erase(waiter.Position);
+        }
         // A notified caller may expire or be cancelled before it takes over the timer.
         if (NActors::TlsActivationContext && !TimerAt && !Waiters.empty()) {
-            WakeFirst();
+            Waiters.begin()->second->Ready.NotifyOne();
         }
     };
     for (;;) {
@@ -129,56 +133,50 @@ NActors::async<TAsyncBackoff::TAdmission> TAsyncBackoff::Wait(TDuration requestT
         if (now >= deadline) {
             ythrow TWaitTimeout() << "Backoff admission deadline exceeded";
         }
-        const auto budget = Min(requestTimeout, deadline - now);
-        using EProbeExpiry = NPrivate::TSharedBackoff::EProbeExpiry;
-        const auto expiry = budget < requestTimeout ? EProbeExpiry::CallerDeadline : EProbeExpiry::RequestTimeout;
-        if (const auto version = Backoff.TryAcquire(now, budget, expiry)) {
-            co_return TAdmission(*this, *version, now + budget);
+        if (!Backoff.IsHealthy() && waiter.Position == Waiters.end()) {
+            // Keep the timer owner and notified callers in the same queue until
+            // admission, expiry or cancellation, so newcomers see every candidate.
+            waiter.Position = Waiters.emplace(deadline, &waiter);
         }
-        co_await WaitForChange(deadline);
-    }
-}
-
-void TAsyncBackoff::WakeFirst() {
-    auto* waiter = Waiters.begin()->second;
-    Waiters.erase(waiter->Position);
-    waiter->Position = Waiters.end();
-    waiter->Ready.NotifyOne();
-}
-
-void TAsyncBackoff::WakeThrough(NActors::TMonotonic deadline) {
-    while (!Waiters.empty() && Waiters.begin()->first <= deadline) {
-        WakeFirst();
-    }
-}
-
-NActors::async<void> TAsyncBackoff::WaitForChange(NActors::TMonotonic deadline) {
-    if (TimerAt) {
-        TWaiter waiter;
-        waiter.Position = Waiters.emplace(deadline, &waiter);
-        Y_DEFER {
-            if (waiter.Position != Waiters.end()) {
-                Waiters.erase(waiter.Position);
+        if (Backoff.IsHealthy() || waiter.Position == Waiters.begin()) {
+            const auto budget = Min(requestTimeout, deadline - now);
+            if (const auto version = Backoff.TryAcquire(now, budget)) {
+                co_return TAdmission(*this, *version, now + budget);
             }
-        };
-        if (deadline < *TimerAt) {
+        }
+        co_await WaitForChange(waiter, now);
+    }
+}
+
+void TAsyncBackoff::ExpireWaiters(NActors::TMonotonic deadline) {
+    while (!Waiters.empty() && Waiters.rbegin()->first <= deadline) {
+        auto* waiter = Waiters.rbegin()->second;
+        Waiters.erase(waiter->Position);
+        waiter->Position = Waiters.end();
+        waiter->Ready.NotifyOne();
+    }
+}
+
+NActors::async<void> TAsyncBackoff::WaitForChange(TWaiter& waiter, NActors::TMonotonic now) {
+    if (TimerAt) {
+        if (waiter.Position->first < *TimerAt) {
             TimerChanged.NotifyOne();
         }
-        co_await waiter.Ready.Wait();
+    } else if (now >= Backoff.GetNextAllowedAt() && waiter.Position != Waiters.begin()) {
+        // A shorter-lived timer owner woke at the recovery boundary.
+        Waiters.begin()->second->Ready.NotifyOne();
     } else {
-        WakeThrough(NActors::TActivationContext::Monotonic());
-        auto wakeAt = Min(deadline, Backoff.GetNextAllowedAt());
-        if (!Waiters.empty()) {
-            wakeAt = Min(wakeAt, Waiters.begin()->first);
-        }
+        ExpireWaiters(now);
+        const auto wakeAt = Min(Backoff.GetNextAllowedAt(), Waiters.rbegin()->first);
         TimerAt = wakeAt;
         Y_DEFER { TimerAt.reset(); };
         co_await NActors::WithDeadline(wakeAt, [this]() -> NActors::async<void> {
             co_await TimerChanged.Wait();
         });
-        // Expire parked callers even when the timer owner is itself admitted.
-        WakeThrough(NActors::TActivationContext::Monotonic());
+        ExpireWaiters(NActors::TActivationContext::Monotonic());
+        co_return;
     }
+    co_await waiter.Ready.Wait();
 }
 
 void TAsyncBackoff::TAdmission::ReleaseUnused() noexcept {
@@ -201,7 +199,9 @@ void TAsyncBackoff::TAdmission::OnSuccess() noexcept {
         const auto update = owner->Backoff.OnSuccess(Version, NActors::TActivationContext::Monotonic());
         if (update == NPrivate::TSharedBackoff::EUpdate::Applied && owner->Backoff.GetVersion() != Version) {
             owner->TimerChanged.NotifyOne();
-            owner->WakeThrough(NActors::TMonotonic::Max());
+            for (const auto& entry : owner->Waiters) {
+                entry.second->Ready.NotifyOne();
+            }
         }
     }
 }

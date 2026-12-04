@@ -7,6 +7,7 @@
 
 #include <util/generic/yexception.h>
 
+#include <functional>
 #include <map>
 #include <optional>
 
@@ -19,16 +20,15 @@ namespace NPrivate {
 class TSharedBackoff {
 public:
     enum class EUpdate { Applied, Stale };
-    enum class EProbeExpiry { RequestTimeout, CallerDeadline };
 
     explicit TSharedBackoff(TDuration initialDelay = TBackoff::DefaultInitialDelay,
                             TDuration maxDelay = TBackoff::DefaultMaxDelay);
-    std::optional<ui64> TryAcquire(NActors::TMonotonic now, TDuration reservation,
-                                   EProbeExpiry expiry = EProbeExpiry::RequestTimeout);
+    std::optional<ui64> TryAcquire(NActors::TMonotonic now, TDuration reservation);
     // Return an undispatched recovery probe without changing the retry delay sequence.
     bool ReleaseUnused(ui64 version, NActors::TMonotonic now);
     EUpdate OnFailure(ui64 version, NActors::TMonotonic now);
     EUpdate OnSuccess(ui64 version, NActors::TMonotonic now);
+    bool IsHealthy() const { return State == EState::Healthy; }
     ui64 GetVersion() const { return Version; }
     NActors::TMonotonic GetNextAllowedAt() const { return NextAllowedAt; }
 
@@ -40,7 +40,6 @@ private:
 
     TBackoff Backoff;
     EState State = EState::Healthy;
-    EProbeExpiry ProbeExpiry = EProbeExpiry::RequestTimeout;
     ui64 Version = 0;
     NActors::TMonotonic NextAllowedAt = NActors::TMonotonic::Zero();
 };
@@ -52,7 +51,8 @@ private:
 // callers remain responsible for durable recovery and RPC timeouts.
 // Healthy calls run concurrently. The first error starts cooldown for every
 // caller and fences other outcomes from that generation. After cooldown one
-// recovery probe runs. Its success releases all waiters with time remaining.
+// recovery probe goes to the waiter with the latest caller deadline (FIFO for
+// equal deadlines). Its success releases all waiters with time remaining.
 // Delays have millisecond precision. initialDelay must be at least 1 ms.
 class TAsyncBackoff {
 public:
@@ -94,20 +94,18 @@ public:
 
     // requestTimeout starts at admission. The optional caller deadline caps both
     // waiting and the RPC. Wait throws TWaitTimeout if that deadline expires first.
-    // Carry GetDeadline() to the transport. A probe that uses its full requestTimeout
-    // starts one cooldown from expiry. If the caller shortened the probe, expiry
-    // releases it immediately and preserves the backoff sequence. Both fence late reports.
+    // Carry GetDeadline() to the transport. An expired probe starts one cooldown
+    // from that deadline and fences late reports, even if the caller shortened it.
     NActors::async<TAdmission> Wait(TDuration requestTimeout,
                                     NActors::TMonotonic deadline = NActors::TMonotonic::Max());
     NActors::TMonotonic GetNextAllowedAt() const;
 
 private:
     struct TWaiter;
-    using TWaiters = std::multimap<NActors::TMonotonic, TWaiter*>;
+    using TWaiters = std::multimap<NActors::TMonotonic, TWaiter*, std::greater<>>;
 
-    void WakeFirst();
-    void WakeThrough(NActors::TMonotonic deadline);
-    NActors::async<void> WaitForChange(NActors::TMonotonic deadline);
+    void ExpireWaiters(NActors::TMonotonic deadline);
+    NActors::async<void> WaitForChange(TWaiter& waiter, NActors::TMonotonic now);
 
     NPrivate::TSharedBackoff Backoff;
     TWaiters Waiters;

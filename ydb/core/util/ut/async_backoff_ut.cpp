@@ -214,11 +214,11 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 4u);
     }
 
-    Y_UNIT_TEST(SuccessWakesAllWaitersAndResetsTheStandardBackoff) {
+    Y_UNIT_TEST_TWIN(SuccessWakesAllWaitersAndResetsTheStandardBackoff, CallerLimited) {
         TFixture f;
         f.FailNewCall();
         const auto due = f.Backoff.GetNextAllowedAt();
-        f.Wait(TFixture::RequestTimeout, due + TDuration::MilliSeconds(25));
+        f.Wait(TFixture::RequestTimeout, CallerLimited ? due + TDuration::MilliSeconds(25) : TMonotonic::Max());
         f.AdvanceTo(due);
         f.Wait();
         f.Wait();
@@ -248,11 +248,11 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 3u);
     }
 
-    Y_UNIT_TEST(FailedProbeWakesOnlyTheTimerOwner) {
+    Y_UNIT_TEST_TWIN(FailedProbeWakesOnlyTheTimerOwner, CallerLimited) {
         TFixture f;
         f.FailNewCall();
         const auto due = f.Backoff.GetNextAllowedAt();
-        f.Wait(TFixture::RequestTimeout, due + TDuration::MilliSeconds(25));
+        f.Wait(TFixture::RequestTimeout, CallerLimited ? due + TDuration::MilliSeconds(25) : TMonotonic::Max());
         f.AdvanceTo(due);
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1);
         f.Wait(); // Owns the timer for the outstanding probe.
@@ -444,48 +444,80 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
     }
 
-    Y_UNIT_TEST_TWIN(CallerCappedProbesHandOffWithoutAdvancingBackoff, OutcomeFirst) {
+    Y_UNIT_TEST_QUAD(RecoveryPrefersLatestCallerDeadline, FullBudget, NewArrivalAtBoundary) {
+        TVector<TMonotonic> expired;
         TFixture f;
         f.FailNewCall();
-        f.Wait();
-        f.AdvanceTo(f.Backoff.GetNextAllowedAt());
-        f.Actor.RunSync([&] { f.Take().OnError(); }); // Consume the second 1s backoff slot.
         const auto due = f.Backoff.GetNextAllowedAt();
         const auto first = due + TDuration::MilliSeconds(25);
-        const auto second = first + TDuration::MilliSeconds(25);
-        const auto full = second + TFixture::RequestTimeout;
-        for (auto deadline : {first, second, full}) {
-            f.Wait(TFixture::RequestTimeout, deadline);
+        const auto second = due + TDuration::MilliSeconds(50);
+        const auto latest = due + (FullBudget ? TFixture::RequestTimeout : TDuration::MilliSeconds(9900));
+        for (auto deadline : {first, latest, second}) {
+            if (NewArrivalAtBoundary && deadline == second) {
+                // A new call arrives before the timer owner handles the wakeup.
+                f.Runtime.AdvanceCurrentTime(due - f.Runtime.GetCurrentMonotonicTime());
+            }
+            f.Actor.RunAsync([&, deadline]() -> async<void> {
+                co_await f.Waiters.Wrap([&]() -> async<void> {
+                    try {
+                        f.Pending.push_back(co_await f.Backoff.Wait(TFixture::RequestTimeout, deadline));
+                        ++f.Admitted;
+                    } catch (const TAsyncBackoff::TWaitTimeout&) {
+                        expired.push_back(TActivationContext::Monotonic());
+                    }
+                });
+            });
         }
+        f.AdvanceTo(due);
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
+        UNIT_ASSERT_VALUES_EQUAL(f.Pending.front().GetDeadline(), latest);
+        f.Wait(); // Arrives after the probe was dispatched.
+        for (auto deadline : {first, second}) {
+            f.AdvanceTo(deadline);
+            UNIT_ASSERT(!expired.empty());
+            UNIT_ASSERT_VALUES_EQUAL(expired.back(), deadline);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(expired.size(), 2u);
+        f.AdvanceTo(latest);
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
+        const auto retryAt = f.Backoff.GetNextAllowedAt();
+        UNIT_ASSERT(retryAt >= latest + TDuration::Seconds(1));
+        UNIT_ASSERT(retryAt < latest + TDuration::MilliSeconds(1250));
+        f.AdvanceTo(retryAt);
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 2u);
+    }
+
+    Y_UNIT_TEST_TWIN(NewArrivalCannotOvertakeTheTimerOwner, EqualDeadline) {
+        TFixture f;
+        f.FailNewCall();
+        const auto due = f.Backoff.GetNextAllowedAt();
+        const auto latest = due + TFixture::RequestTimeout;
+        f.Wait(TFixture::RequestTimeout, latest);
+        f.Runtime.AdvanceCurrentTime(due - f.Runtime.GetCurrentMonotonicTime());
+        // Distinct RPC budgets identify the winner even when caller deadlines tie.
+        f.Wait(TDuration::Seconds(1), EqualDeadline ? latest : due + TDuration::Seconds(1));
+        f.AdvanceTo(due);
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
+        UNIT_ASSERT_VALUES_EQUAL(f.Pending.front().GetDeadline(), latest);
+    }
+
+    Y_UNIT_TEST(RetryCannotOvertakeANotifiedWaiter) {
+        TFixture f;
+        f.FailNewCall();
+        const auto due = f.Backoff.GetNextAllowedAt();
+        f.Actor.RunAsync([&]() -> async<void> {
+            co_await f.Waiters.Wrap([&]() -> async<void> {
+                UNIT_ASSERT_EXCEPTION((co_await f.Backoff.Wait(TFixture::RequestTimeout, due)).ReleaseUnused(),
+                    TAsyncBackoff::TWaitTimeout);
+                // The expired timer owner retries before the notified waiter resumes.
+                f.Pending.push_back(co_await f.Backoff.Wait(TFixture::RequestTimeout, due + TDuration::Seconds(1)));
+                ++f.Admitted;
+            });
+        });
         f.Wait();
         f.AdvanceTo(due);
-        size_t admitted = 2;
-        for (auto deadline : {first, second}) {
-            UNIT_ASSERT_VALUES_EQUAL(f.Pending.front().GetDeadline(), deadline);
-            f.AdvanceTo(deadline - TDuration::MicroSeconds(1));
-            UNIT_ASSERT_VALUES_EQUAL(f.Admitted, admitted);
-            if (OutcomeFirst) {
-                f.Runtime.AdvanceCurrentTime(TDuration::MicroSeconds(1));
-                f.Actor.RunSync([&] { f.Take().OnError(); });
-            }
-            f.AdvanceTo(deadline);
-            ++admitted;
-            UNIT_ASSERT_VALUES_EQUAL(f.Admitted, admitted);
-            if (!OutcomeFirst) {
-                f.Actor.RunSync([&] { f.Take().OnError(); });
-            }
-        }
-
-        // The third caller gets exactly its requested timeout. Its expiry uses
-        // the next 2s backoff slot, preserving the history across both handoffs.
-        UNIT_ASSERT_VALUES_EQUAL(f.Pending.front().GetDeadline(), full);
-        f.AdvanceTo(full);
-        UNIT_ASSERT_VALUES_EQUAL(f.Admitted, admitted);
-        const auto retryAt = f.Backoff.GetNextAllowedAt();
-        UNIT_ASSERT(retryAt >= full + TDuration::Seconds(2));
-        UNIT_ASSERT(retryAt < full + TDuration::MilliSeconds(2500));
-        f.AdvanceTo(retryAt);
-        UNIT_ASSERT_VALUES_EQUAL(f.Admitted, admitted + 1);
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
+        UNIT_ASSERT_VALUES_EQUAL(f.Pending.front().GetDeadline(), due + TFixture::RequestTimeout);
     }
 
     Y_UNIT_TEST(CallerDeadlineDoesNotAdmitOrStrandOtherWaiters) {

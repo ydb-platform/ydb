@@ -4697,6 +4697,8 @@ void TDataShard::Handle(TEvDataShard::TEvDiscardVolatileSnapshotRequest::TPtr& e
 
 void TDataShard::Handle(TEvents::TEvUndelivered::TPtr &ev, const TActorContext &ctx) {
     if (ev->Get()->SourceType == TEvHnswCache::TEvRegister::EventType) {
+        HnswCacheRegistrationPending = false;
+        HnswCacheRegistrationComplete = true;
         // Some embedded runtimes, including tests, have no controller.
         // Distinguish that disabled cache from a pending first limit grant.
         if (HnswCacheMemoryTracker) {

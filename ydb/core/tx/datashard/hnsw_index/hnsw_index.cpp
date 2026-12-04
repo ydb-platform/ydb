@@ -331,25 +331,45 @@ namespace NKikimr::NDataShard {
                              2 * sizeof(TVersion) + 128);
     }
 
+    namespace {
+        TThreadPool& HnswDeletePool() {
+            static TThreadPool pool(TThreadPoolParams().SetThreadName("HnswDelete"));
+            static const bool started = [&] { pool.Start(1); return true; }();
+            Y_UNUSED(started);
+            return pool;
+        }
+
+        template <class T>
+        void DeleteHnswObject(T* object) noexcept {
+            try {
+                if (HnswDeletePool().AddFunc([object] { delete object; })) {
+                    return;
+                }
+            } catch (...) {
+                // Allocation failure must still release the object and its reservations.
+            }
+            delete object;
+        }
+    }
+
+    void InitializeHnswDeletePool() {
+        HnswDeletePool();
+    }
+
+    std::shared_ptr<THnswIndexChanges> CreateTabletHnswChanges() {
+        InitializeHnswDeletePool();
+        return std::shared_ptr<THnswIndexChanges>(new THnswIndexChanges, DeleteHnswObject<THnswIndexChanges>);
+    }
+
     class THnswIndex::TGraph {
     public:
         static std::shared_ptr<TGraph> Create(std::unique_ptr<similarity::Space<float>> space, size_t dimension) {
             return std::shared_ptr<TGraph>(new TGraph(std::move(space), dimension), [](TGraph* graph) noexcept {
-                try {
-                    if (!graph->DeferDeletion) {
-                        delete graph;
-                        return;
-                    }
-                    static TThreadPool pool(TThreadPoolParams().SetThreadName("HnswDelete"));
-                    static const bool started = [&] { pool.Start(1); return true; }();
-                    Y_UNUSED(started);
-                    if (pool.AddFunc([graph] { delete graph; })) {
-                        return;
-                    }
-                } catch (...) {
-                    // Release the reservation even if scheduling fails.
+                if (graph->DeferDeletion) {
+                    DeleteHnswObject(graph);
+                } else {
+                    delete graph;
                 }
-                delete graph;
             });
         }
 

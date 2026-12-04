@@ -53,6 +53,16 @@ namespace NKikimr::NDataShard {
         return Used;
     }
 
+    bool THnswCacheMemoryTracker::CanRebuildEvicted(ui64 bytes) const {
+        std::lock_guard guard(Mutex);
+        if (Used > Limit || bytes > Limit - Used) {
+            return false;
+        }
+        // Give the build that triggered admission pressure first use of the
+        // released capacity, even if a new read arrives at the evicted tablet.
+        return !GetAdmissionDeficit(Limit - Used - bytes, 0);
+    }
+
     ui64 THnswCacheMemoryTracker::GetUsed(ui64 owner) const noexcept {
         std::lock_guard guard(Mutex);
         const auto* account = Accounts.FindPtr(owner);
@@ -77,7 +87,9 @@ namespace NKikimr::NDataShard {
             if (requestOnFailure) {
                 auto& account = Accounts[owner];
                 ExcessDemand -= account.GetExcessDemand();
-                account.Demand = Max(account.Demand, SaturatingAdd(account.Used, bytes));
+                const ui64 required = SaturatingAdd(account.Used, bytes);
+                account.Demand = Max(account.Demand, required);
+                account.FailedDemand = required;
                 ExcessDemand += account.GetExcessDemand();
                 Report();
             }
@@ -87,6 +99,9 @@ namespace NKikimr::NDataShard {
             auto& account = Accounts[owner];
             ExcessDemand -= account.GetExcessDemand();
             account.Used += bytes;
+            if (account.Used >= account.FailedDemand) {
+                account.FailedDemand = 0;
+            }
             ExcessDemand += account.GetExcessDemand();
             Used += bytes;
             Report();
@@ -117,6 +132,7 @@ namespace NKikimr::NDataShard {
         if (auto* account = Accounts.FindPtr(owner)) {
             ExcessDemand -= account->GetExcessDemand();
             account->Demand = 0;
+            account->FailedDemand = 0;
             if (!account->Used) {
                 Accounts.erase(owner);
             }
@@ -129,9 +145,33 @@ namespace NKikimr::NDataShard {
         return next.fetch_add(1, std::memory_order_relaxed) + 1;
     }
 
-    bool THnswCacheMemoryTracker::HasPendingPressure() const {
+    ui64 THnswCacheMemoryTracker::GetAdmissionDeficit() const {
         std::lock_guard guard(Mutex);
-        return GetRequiredBytes() > Limit;
+        return GetAdmissionDeficit(Limit - Min(Used - RetiringBytes, Limit), 0);
+    }
+
+    ui64 THnswCacheMemoryTracker::GetAdmissionDeficit(ui64 available, ui64 excludedOwner) const {
+        ui64 deficit = 0;
+        for (const auto& [owner, account] : Accounts) {
+            if (owner && owner != excludedOwner && !account.Retiring && account.FailedDemand <= Limit
+                    && account.FailedDemand > account.Used) {
+                const ui64 needed = account.FailedDemand - account.Used;
+                deficit = Max(deficit, needed - Min(available, needed));
+            }
+        }
+        return deficit;
+    }
+
+    ui64 THnswCacheMemoryTracker::RetireForAdmission(ui64 owner) {
+        std::lock_guard guard(Mutex);
+        auto* account = Accounts.FindPtr(owner);
+        const ui64 available = Limit - Min(Used - RetiringBytes, Limit);
+        if (!account || !account->Used || account->Retiring || !GetAdmissionDeficit(available, owner)) {
+            return 0;
+        }
+        account->Retiring = true;
+        RetiringBytes += account->Used;
+        return account->Used;
     }
 
     void THnswCacheMemoryTracker::SetReclaimable(ui64 bytes) {

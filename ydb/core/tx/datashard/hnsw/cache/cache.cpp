@@ -3,7 +3,10 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/hash_set.h>
+
+#include <vector>
 
 namespace NKikimr::NDataShard {
 namespace {
@@ -15,12 +18,15 @@ class THnswCache : public TActorBootstrapped<THnswCache> {
         // Metadata and immutable storage have independent reservations. Removing
         // the cache entry never releases storage still pinned by a tablet view.
         std::shared_ptr<void> Metadata;
-        std::shared_ptr<THnswIndex> Graph;
+        std::shared_ptr<const THnswIndex> Graph;
         std::shared_ptr<const THnswJournalSnapshot> Journal;
         Ydb::Table::VectorIndexSettings Settings;
         TActorId Owner;
         TMonotonic LastAccess;
         ui64 MemoryBytes = 0;
+        ui64 MemoryOwner = 0;
+        ui32 LocalTid = 0;
+        TPathId IndexId;
     };
 
 public:
@@ -35,31 +41,40 @@ private:
         return AppData()->FeatureFlags.GetEnableHnswIndex();
     }
 
-    void UpdateCounters() {
-        ui64 graphs = 0, bytes = 0, references = 0, reclaimable = 0;
+    void UpdateTotals() {
+        Counters->GetCounter("Graphs")->Set(GraphCount);
+        Counters->GetCounter("GraphBytesEstimate")->Set(GraphBytes);
+        Counters->GetCounter("UsedBytes")->Set(Tracker->GetUsed());
+    }
+
+    void SampleReferences() {
+        ui64 references = 0, reclaimable = 0;
         for (const auto& [_, entry] : Entries) {
             if (entry.Graph) {
-                ++graphs;
-                bytes += entry.Graph->EstimatedMemoryBytes();
                 references += entry.Graph->GraphUseCount() - 1 + entry.Graph.use_count() - 1;
-                if (entry.Graph->GraphUseCount() == 1 && entry.Graph.use_count() == 1) {
-                    reclaimable += entry.MemoryBytes;
-                }
-            } else if (entry.Journal.use_count() == 1) {
+            }
+            if (IsUnused(entry)) {
                 reclaimable += entry.MemoryBytes;
             }
         }
         Tracker->SetReclaimable(reclaimable);
-        Counters->GetCounter("Graphs")->Set(graphs);
-        Counters->GetCounter("GraphBytesEstimate")->Set(bytes);
         Counters->GetCounter("GraphReferences")->Set(references);
-        Counters->GetCounter("UsedBytes")->Set(Tracker->GetUsed());
+    }
+
+    void EraseEntry(THashMap<TString, TEntry>::iterator it) {
+        auto& entry = it->second;
+        if (entry.Graph) {
+            --GraphCount;
+            GraphBytes -= entry.MemoryBytes;
+        }
+        Clients.at(entry.Owner).erase(it->first);
+        Entries.erase(it);
     }
 
     void Handle(TEvHnswCache::TEvRegister::TPtr& ev) {
         auto response = MakeHolder<TEvHnswCache::TEvRegistered>();
         if (Enabled()) {
-            Clients.insert(ev->Sender);
+            Clients.try_emplace(ev->Sender);
             response->Tracker = Tracker;
             if (!Registered) {
                 Registered = true;
@@ -67,9 +82,6 @@ private:
                     new NMemory::TEvConsumerRegister(NMemory::EMemoryConsumerKind::SharedCache, true),
                     IEventHandle::FlagTrackDelivery);
             }
-        } else {
-            response->Tracker = std::make_shared<THnswCacheMemoryTracker>();
-            response->Tracker->SetLimit(0);
         }
         Send(ev->Sender, response.Release());
         if (Enabled() && Tracker->HasLimit()) {
@@ -78,15 +90,13 @@ private:
     }
 
     void Handle(TEvHnswCache::TEvUnregister::TPtr& ev) {
-        Clients.erase(ev->Sender);
-        for (auto it = Entries.begin(); it != Entries.end();) {
-            if (it->second.Owner == ev->Sender) {
-                Entries.erase(it++);
-            } else {
-                ++it;
+        if (auto client = Clients.find(ev->Sender); client != Clients.end()) {
+            while (!client->second.empty()) {
+                EraseEntry(Entries.find(*client->second.begin()));
             }
+            Clients.erase(client);
+            UpdateTotals();
         }
-        UpdateCounters();
     }
 
     void Handle(NMemory::TEvConsumerRegistered::TPtr& ev) {
@@ -106,22 +116,22 @@ private:
             // publication if pressure persists; borrowed storage stays charged.
             for (auto it = Entries.begin(); it != Entries.end();) {
                 if (IsUnused(it->second)) {
-                    Entries.erase(it++);
+                    EraseEntry(it++);
                 } else {
                     ++it;
                 }
             }
         }
-        for (const auto& client : Clients) {
+        for (const auto& [client, _] : Clients) {
             Send(client, new NMemory::TEvConsumerLimit(Tracker->GetLimit()));
         }
-        UpdateCounters();
+        UpdateTotals();
     }
 
     void Handle(TEvents::TEvUndelivered::TPtr& ev) {
         if (ev->Get()->SourceType == NMemory::TEvConsumerRegister::EventType) {
             Tracker->SetLimit(0);
-            for (const auto& client : Clients) {
+            for (const auto& [client, _] : Clients) {
                 Send(client, new NMemory::TEvConsumerLimit(0));
             }
         }
@@ -145,7 +155,7 @@ private:
             it->second.LastAccess = TActivationContext::Monotonic();
             return;
         }
-        auto metadata = TryReserveHnswMemory(Tracker, 256 + 2 * message.Key.size());
+        auto metadata = TryReserveHnswMemory(Tracker, 256 + 2 * message.Key.size(), message.MemoryOwner, false);
         if (!metadata) {
             Counters->GetCounter("AdmissionErrors", true)->Inc();
             return;
@@ -154,6 +164,9 @@ private:
         entry.Metadata = std::move(metadata);
         entry.Owner = ev->Sender;
         entry.LastAccess = TActivationContext::Monotonic();
+        entry.MemoryOwner = message.MemoryOwner;
+        entry.LocalTid = message.LocalTid;
+        entry.IndexId = message.IndexId;
         entry.Settings = std::move(message.Settings);
         entry.Graph = std::move(message.Graph);
         entry.Journal = std::move(message.Journal);
@@ -164,8 +177,13 @@ private:
                     change.Vector ? change.Vector->size() : 0);
             }
         }
+        if (entry.Graph) {
+            ++GraphCount;
+            GraphBytes += entry.MemoryBytes;
+        }
+        Clients.at(entry.Owner).insert(message.Key);
         Entries.emplace(std::move(message.Key), std::move(entry));
-        UpdateCounters();
+        UpdateTotals();
     }
 
     void Handle(TEvHnswCache::TEvAcquire::TPtr& ev) {
@@ -193,29 +211,54 @@ private:
             Counters->GetCounter("AcquireErrors", true)->Inc();
         }
         Send(ev->Sender, response.Release());
-        UpdateCounters();
     }
 
     void Handle(TEvHnswCache::TEvForget::TPtr& ev) {
         const auto it = Entries.find(ev->Get()->Key);
         if (it != Entries.end() && it->second.Owner == ev->Sender) {
-            Entries.erase(it);
-            UpdateCounters();
+            EraseEntry(it);
+            UpdateTotals();
         }
     }
 
     void HandleWakeup() {
         const auto now = TActivationContext::Monotonic();
+        const bool enabled = Enabled();
+        ui64 deficit = enabled ? Tracker->GetAdmissionDeficit() : 0;
+        std::vector<decltype(Entries.begin())> candidates;
         for (auto it = Entries.begin(); it != Entries.end();) {
-            if (!Enabled() || (IsUnused(it->second)
-                    && (now - it->second.LastAccess > TDuration::Minutes(5)
-                        || Tracker->HasPendingPressure()))) {
-                Entries.erase(it++);
+            auto& entry = it->second;
+            const bool unused = IsUnused(entry);
+            if (!enabled || (unused && now - entry.LastAccess > TDuration::Minutes(5))) {
+                EraseEntry(it++);
+                continue;
+            }
+            // A tablet's private view adds one graph reference even when idle.
+            if (deficit && (unused || (entry.MemoryOwner && entry.Graph
+                    && entry.Graph.use_count() == 1 && entry.Graph->GraphUseCount() == 2))) {
+                candidates.push_back(it);
+            }
+            ++it;
+        }
+        Sort(candidates, [](const auto& a, const auto& b) {
+            return a->second.LastAccess < b->second.LastAccess;
+        });
+        for (auto it : candidates) {
+            if (!deficit) {
+                break;
+            }
+            auto& entry = it->second;
+            deficit -= Min(deficit, entry.MemoryBytes);
+            if (IsUnused(entry)) {
+                EraseEntry(it);
             } else {
-                ++it;
+                // Rotate candidates if the owner has active readers or a build.
+                entry.LastAccess = now;
+                Send(entry.Owner, new TEvHnswCache::TEvEvictIdleGraph(it->first, entry.LocalTid, entry.IndexId));
             }
         }
-        UpdateCounters();
+        SampleReferences();
+        UpdateTotals();
         Schedule(TDuration::Seconds(10), new TEvents::TEvWakeup());
     }
 
@@ -246,7 +289,9 @@ private:
     ::NMonitoring::TDynamicCounterPtr Counters;
     bool Registered = false;
     std::shared_ptr<THnswCacheMemoryTracker> Tracker = std::make_shared<THnswCacheMemoryTracker>(true);
-    THashSet<TActorId> Clients;
+    THashMap<TActorId, THashSet<TString>> Clients;
+    ui64 GraphCount = 0;
+    ui64 GraphBytes = 0;
     THashMap<TString, TEntry> Entries;
 };
 

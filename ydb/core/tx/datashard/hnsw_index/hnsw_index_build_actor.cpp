@@ -13,6 +13,7 @@ namespace NKikimr::NDataShard {
         // One bounded CPU pool per process (and therefore at most two builders
         // per node). Scans, compactions and tablet mailboxes never run CreateIndex.
         TThreadPool& HnswBuildPool() {
+            InitializeHnswDeletePool();
             static TThreadPool pool(TThreadPoolParams().SetThreadName("HnswBuild"));
             static const bool started = [&] { pool.Start(2, 16); return true; }();
             Y_UNUSED(started);
@@ -257,7 +258,8 @@ namespace NKikimr::NDataShard {
                          result->BaseVersion, result->BuildToken, result->IndexId);
         } else {
             auto* entry = FindHnswIndexEntry(result->LocalTid, result->IndexId);
-            DeferHnswIndexBuild(result->LocalTid, TDuration::Seconds(5), result->IndexId);
+            DeferHnswIndexBuild(result->LocalTid, TDuration::Seconds(5), result->IndexId,
+                AppData()->FeatureFlags.GetEnableHnswIndex());
             if (entry && !entry->Index && !entry->InitialBuildAttemptsLeft) {
                 DisableHnswIndexBuild(result->LocalTid, result->IndexId);
             } else {

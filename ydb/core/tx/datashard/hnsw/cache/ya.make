@@ -6,6 +6,7 @@ SRCS(
 
 PEERDIR(
     ydb/core/base
+    ydb/core/scheme
     ydb/core/tx/datashard/hnsw
     ydb/core/tx/datashard/hnsw_index
     ydb/library/actors/core

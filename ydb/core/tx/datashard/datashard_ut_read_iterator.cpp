@@ -8667,11 +8667,14 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
             auto tracker = event->Get()->Tracker;
             const bool enabled = runtime.GetAppData(0).FeatureFlags.GetEnableHnswIndex();
             if (enabled) {
+                UNIT_ASSERT(tracker);
                 tracker->Request(1_MB, 0);
+                runtime.WaitFor("HNSW node cache memory grant", [&] {
+                    return tracker->HasLimit() && tracker->GetLimit() >= 1_MB;
+                });
+            } else {
+                UNIT_ASSERT(!tracker);
             }
-            runtime.WaitFor("HNSW node cache memory grant", [&] {
-                return tracker->HasLimit() && (!enabled || tracker->GetLimit() >= 1_MB);
-            });
             return tracker;
         }
 
@@ -8713,7 +8716,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
     Y_UNIT_TEST(HnswPublishedGraphOnlyCoversBaseVersion) {
         THnswLifecycleFixture fixture;
         auto& runtime = *fixture.Helper.Server->GetRuntime();
-        std::shared_ptr<THnswIndex> published;
+        std::shared_ptr<const THnswIndex> published;
         auto observer = runtime.AddObserver([&](TAutoPtr<IEventHandle>& ev) {
             if (ev->GetTypeRewrite() == TEvHnswCache::TEvPublish::EventType) {
                 published = ev->Get<TEvHnswCache::TEvPublish>()->Graph;
@@ -8736,7 +8739,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         auto original = fixture.Build();
         const auto graphBytes = original->EstimatedMemoryBytes();
         fixture.Publish("incarnation:1:graph:1", original);
-        std::shared_ptr<THnswIndex> borrowed;
+        std::shared_ptr<const THnswIndex> borrowed;
         {
             auto response = fixture.Acquire("incarnation:1:graph:1", other);
             UNIT_ASSERT_C(response->Get()->Error.empty(), response->Get()->Error);
@@ -8844,10 +8847,74 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         });
         Y_DEFER { runtime.SetObserverFunc(observer); };
         fixture.Tracker = fixture.RegisterClient(fixture.Client);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Tracker->GetLimit(), 0u);
+        UNIT_ASSERT(!fixture.Tracker);
         UNIT_ASSERT_VALUES_EQUAL(registrations, 0u);
         auto result = fixture.Acquire("generation", fixture.Client);
         UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "EnableHnswIndex");
+    }
+
+    Y_UNIT_TEST(HnswRegistrationRecoversAfterFeatureToggle) {
+        THnswLocalCacheFixture fixture;
+        auto& runtime = *fixture.Helper.Server->GetRuntime();
+        auto* shard = fixture.Shard();
+        auto& flags = runtime.GetAppData(0).FeatureFlags;
+        bool disabledReply = false;
+        ui32 requests = 0;
+        auto observer = runtime.AddObserver([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvHnswCache::TEvRegister::EventType && ev->Sender != fixture.Client) {
+                if (++requests == 1) {
+                    flags.SetEnableHnswIndex(false);
+                }
+            } else if (ev->GetTypeRewrite() == TEvHnswCache::TEvRegistered::EventType
+                    && !ev->Get<TEvHnswCache::TEvRegistered>()->Tracker) {
+                disabledReply = true;
+            }
+        });
+        runtime.RunCall([&] { return shard->GetHnswCacheMemoryLimit(); });
+        runtime.WaitFor("disabled HNSW registration reply", [&] { return disabledReply; }, TDuration::Seconds(10));
+        flags.SetEnableHnswIndex(true);
+        fixture.RegisterClient(fixture.Client);
+        runtime.RunCall([&] { return shard->GetHnswCacheMemoryLimit(); });
+        runtime.WaitFor("registered shard's HNSW memory grant", [&] {
+            return shard->IsHnswCacheMemoryLimitKnown();
+        }, TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(requests, 2u);
+        UNIT_ASSERT_GT(runtime.RunCall([&] { return shard->GetHnswCacheMemoryLimit(); }), 0u);
+    }
+
+    Y_UNIT_TEST(HnswAdmissionEvictsIdleGraphAndRecoversAtSameGrant) {
+        THnswLifecycleFixture fixture;
+        fixture.Warm();
+        auto& runtime = *fixture.Helper.Server->GetRuntime();
+        const auto client = runtime.AllocateEdgeActor();
+        const auto service = MakeHnswCacheId();
+        runtime.Send(new IEventHandle(service, client, new TEvHnswCache::TEvRegister()));
+        auto tracker = runtime.GrabEdgeEvent<TEvHnswCache::TEvRegistered>(client)->Get()->Tracker;
+        UNIT_ASSERT(tracker);
+        const auto actor = runtime.GetLocalServiceId(service);
+        const ui64 limit = tracker->GetLimit();
+        UNIT_ASSERT_GT(limit, tracker->GetUsed());
+        auto observer = runtime.AddObserver([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetRecipientRewrite() == actor && ev->GetTypeRewrite() == NMemory::TEvConsumerLimit::EventType) {
+                ev->Get<NMemory::TEvConsumerLimit>()->LimitBytes = limit;
+            }
+        });
+
+        const ui64 otherOwner = THnswCacheMemoryTracker::AllocateOwner();
+        UNIT_ASSERT(!tracker->TryAcquire(limit, otherOwner));
+        runtime.WaitFor("idle HNSW graph retired for another owner", [&] { return !fixture.Index(); }, TDuration::Seconds(30));
+        runtime.WaitFor("retired HNSW graph released", [&] { return tracker->GetUsed() == 0; });
+        auto competingMemory = TryReserveHnswMemory(tracker, limit, otherOwner);
+        UNIT_ASSERT(competingMemory);
+
+        fixture.Read();
+        for (ui32 second = 0; second < 40; ++second) {
+            runtime.SimulateSleep(TDuration::Seconds(1));
+        }
+        UNIT_ASSERT(!fixture.Index());
+        competingMemory.reset();
+        UNIT_ASSERT_VALUES_EQUAL(tracker->GetLimit(), limit);
+        fixture.Warm();
     }
 
     Y_UNIT_TEST(HnswExplicitMetadataDisableSurvivesRestart) {

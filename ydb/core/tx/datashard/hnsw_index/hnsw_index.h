@@ -90,6 +90,10 @@ namespace NKikimr::NDataShard {
         size_t EstimatedBytes = 0;
     };
 
+    // The deletion pool must outlive the build workers that enqueue deletions.
+    void InitializeHnswDeletePool();
+    std::shared_ptr<THnswIndexChanges> CreateTabletHnswChanges();
+
     // In-memory HNSW index over a single Float vector column, backed by
     // ydb/library/nmslib. The graph is immutable; committed changes live in a
     // versioned journal shared by the tablet's retained graph generations.

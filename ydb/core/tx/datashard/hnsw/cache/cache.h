@@ -6,6 +6,7 @@
 #include <ydb/core/tx/datashard/hnsw_index/hnsw_memory_tracker.h>
 
 #include <ydb/core/base/events.h>
+#include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/library/actors/core/actor.h>
 
 namespace NKikimr::NDataShard {
@@ -19,6 +20,7 @@ struct TEvHnswCache {
         EvAcquire,
         EvAcquired,
         EvForget,
+        EvEvictIdleGraph,
         EvEnd,
     };
     static_assert(EvEnd < EventSpaceEnd(TKikimrEvents::ES_HNSW_CACHE));
@@ -26,15 +28,19 @@ struct TEvHnswCache {
     struct TEvRegister : NActors::TEventLocal<TEvRegister, EvRegister> {};
     struct TEvUnregister : NActors::TEventLocal<TEvUnregister, EvUnregister> {};
     struct TEvRegistered : NActors::TEventLocal<TEvRegistered, EvRegistered> {
+        // A disabled cache returns no tracker. The client can retry on re-enable.
         std::shared_ptr<THnswCacheMemoryTracker> Tracker;
     };
     // Keys identify an immutable generation in a tablet incarnation. Reusing a
     // key for different storage is rejected, even if settings are compatible.
     struct TEvPublish : NActors::TEventLocal<TEvPublish, EvPublish> {
         TString Key;
-        std::shared_ptr<THnswIndex> Graph;
+        std::shared_ptr<const THnswIndex> Graph;
         std::shared_ptr<const THnswJournalSnapshot> Journal;
         Ydb::Table::VectorIndexSettings Settings;
+        ui64 MemoryOwner = 0;
+        ui32 LocalTid = 0;
+        TPathId IndexId;
     };
     struct TEvAcquire : NActors::TEventLocal<TEvAcquire, EvAcquire> {
         TString Key;
@@ -45,13 +51,21 @@ struct TEvHnswCache {
     struct TEvAcquired : NActors::TEventLocal<TEvAcquired, EvAcquired> {
         TString Key;
         ui64 RequestId = 0;
-        std::shared_ptr<THnswIndex> Graph;
+        std::shared_ptr<const THnswIndex> Graph;
         std::shared_ptr<const THnswJournalSnapshot> Journal;
         TString Error;
     };
     struct TEvForget : NActors::TEventLocal<TEvForget, EvForget> {
         explicit TEvForget(TString key) : Key(std::move(key)) {}
         TString Key;
+    };
+    struct TEvEvictIdleGraph : NActors::TEventLocal<TEvEvictIdleGraph, EvEvictIdleGraph> {
+        TEvEvictIdleGraph(const TString& key, ui32 localTid, TPathId indexId)
+            : Key(key), LocalTid(localTid), IndexId(indexId) {}
+
+        TString Key;
+        ui32 LocalTid;
+        TPathId IndexId;
     };
 };
 

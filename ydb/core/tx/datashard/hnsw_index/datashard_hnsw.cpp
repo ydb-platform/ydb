@@ -302,8 +302,8 @@ namespace NKikimr::NDataShard {
                 return true;
             }
             Self->GetHnswCacheMemoryLimit();
-            Self->HnswCacheMemoryTracker->Request(entry.RetryMemoryBytes, entry.MemoryOwner);
-            if (!Self->GetHnswCacheMemoryLimit()) {
+            if (!Self->HnswCacheMemoryTracker->GetLimit()) {
+                Self->HnswCacheMemoryTracker->Request(entry.RetryMemoryBytes, entry.MemoryOwner);
                 // Keep a bounded demand while waiting for the first grant.
                 if (entry.InitialBuildAttemptsLeft) {
                     --entry.InitialBuildAttemptsLeft;
@@ -316,9 +316,7 @@ namespace NKikimr::NDataShard {
                 return true;
             }
             if (entry.EvictedMemoryBytes) {
-                const ui64 used = Self->HnswCacheMemoryTracker->GetUsed();
-                const ui64 limit = Self->GetHnswCacheMemoryLimit();
-                if (used > limit || entry.EvictedMemoryBytes > limit - used) {
+                if (!Self->HnswCacheMemoryTracker->CanRebuildEvicted(entry.EvictedMemoryBytes)) {
                     Self->HnswCacheMemoryTracker->ResetDemand(entry.MemoryOwner);
                     if (entry.InitialBuildAttemptsLeft) {
                         --entry.InitialBuildAttemptsLeft;
@@ -332,6 +330,7 @@ namespace NKikimr::NDataShard {
                     return true;
                 }
             }
+            Self->HnswCacheMemoryTracker->Request(entry.RetryMemoryBytes, entry.MemoryOwner);
             Self->TrackHnswOpenTransactions(LocalTid, txc.DB, IndexId);
             if (!entry.Changes->Valid || !entry.UntrackedTransactions.empty()) {
                 Self->HnswCacheMemoryTracker->ResetDemand(entry.MemoryOwner);
@@ -438,6 +437,9 @@ namespace NKikimr::NDataShard {
         if (!entry || entry->Building || entry->RebuildScheduled || entry->Index) {
             return;
         }
+        if (HnswCacheMemoryTracker) {
+            RearmHnswBuildAfterEviction(*entry);
+        }
         const bool changedThreshold = entry->VectorColumnTag && GetHnswMinRows(entry->Settings) != GetHnswMinRows(settings);
         if (entry->NextScanAttemptAt == TInstant::Max() && !changedThreshold) {
             return;
@@ -473,9 +475,7 @@ namespace NKikimr::NDataShard {
             return false;
         }
         if (entry.EvictedMemoryBytes) {
-            const ui64 used = HnswCacheMemoryTracker->GetUsed();
-            const ui64 limit = GetHnswCacheMemoryLimit();
-            if (used > limit || entry.EvictedMemoryBytes > limit - used) {
+            if (!HnswCacheMemoryTracker->CanRebuildEvicted(entry.EvictedMemoryBytes)) {
                 return false;
             }
         }
@@ -629,7 +629,7 @@ namespace NKikimr::NDataShard {
         // Readers may still own a graph. They must stop using it if its journal
         // no longer receives every write (including eviction on memory pressure).
         entry.Changes->Valid = false;
-        entry.Changes = std::make_shared<THnswIndexChanges>();
+        entry.Changes = CreateTabletHnswChanges();
         entry.Changes->Valid = false;
         entry.Index.reset();
         entry.Retained.clear();
@@ -647,16 +647,46 @@ namespace NKikimr::NDataShard {
         ForEachHnswIndexEntry([&](ui32, const TPathId&, auto& entry) { InvalidateHnswIndexEntry(entry); });
     }
 
-    void TDataShard::EvictHnswIndexesToLimit() {
-        ForEachHnswIndexEntry([&](ui32 localTid, const TPathId& indexId, auto& entry) {
-            const ui64 bytes = HnswCacheMemoryTracker->RetireIfOverLimit(entry.MemoryOwner);
-            if (!bytes) {
+    bool TDataShard::RearmHnswBuildAfterEviction(THnswIndexCacheEntry& entry) {
+        if (entry.EvictedMemoryBytes && entry.NextScanAttemptAt == TInstant::Max()
+                && HnswCacheMemoryTracker->CanRebuildEvicted(entry.EvictedMemoryBytes)) {
+            entry.NextScanAttemptAt = TInstant::Zero();
+            entry.InitialBuildAttemptsLeft = 30;
+            return true;
+        }
+        return false;
+    }
+
+    void TDataShard::EvictHnswIndex(ui32 localTid, const TPathId& indexId, THnswIndexCacheEntry& entry, ui64 bytes) {
+        InvalidateHnswIndex(localTid, indexId);
+        entry.EvictedMemoryBytes = bytes;
+        entry.InitialBuildAttemptsLeft = 30;
+        entry.NextScanAttemptAt = AppData()->TimeProvider->Now() + TDuration::Seconds(1);
+    }
+
+    void TDataShard::Handle(TEvHnswCache::TEvEvictIdleGraph::TPtr& ev, const TActorContext&) {
+        const auto& request = *ev->Get();
+        auto* entry = FindHnswIndexEntry(request.LocalTid, request.IndexId);
+        if (!entry || entry->GraphKey != request.Key || entry->Building || !entry->Index
+                || entry->Index.use_count() != 1 || entry->Index->GraphUseCount() != 2) {
+            return;
+        }
+        // Older generations can also have readers holding the shared journal.
+        for (const auto& generation : entry->Retained) {
+            if (generation.use_count() != 1 || generation->GraphUseCount() != 1) {
                 return;
             }
-            InvalidateHnswIndex(localTid, indexId);
-            entry.EvictedMemoryBytes = bytes;
-            entry.InitialBuildAttemptsLeft = 30;
-            entry.NextScanAttemptAt = AppData()->TimeProvider->Now() + TDuration::Seconds(1);
+        }
+        if (const ui64 bytes = HnswCacheMemoryTracker->RetireForAdmission(entry->MemoryOwner)) {
+            EvictHnswIndex(request.LocalTid, request.IndexId, *entry, bytes);
+        }
+    }
+
+    void TDataShard::EvictHnswIndexesToLimit() {
+        ForEachHnswIndexEntry([&](ui32 localTid, const TPathId& indexId, auto& entry) {
+            if (const ui64 bytes = HnswCacheMemoryTracker->RetireIfOverLimit(entry.MemoryOwner)) {
+                EvictHnswIndex(localTid, indexId, entry, bytes);
+            }
         });
     }
 
@@ -724,6 +754,9 @@ namespace NKikimr::NDataShard {
         const auto base = entry.Index->GetBaseVersion();
         event->Graph = entry.Index->CreateView(base, std::make_shared<THnswIndexChanges>(), base);
         event->Settings = entry.Settings;
+        event->MemoryOwner = entry.MemoryOwner;
+        event->LocalTid = localTid;
+        event->IndexId = indexId;
         Send(MakeHnswCacheId(), event.Release());
     }
 
@@ -747,7 +780,7 @@ namespace NKikimr::NDataShard {
     void TDataShard::ResetHnswIndexChanges(THnswIndexCacheEntry& entry) {
         entry.BuildReadPin.reset();
         entry.SnapshotReadPins.clear();
-        entry.Changes = std::make_shared<THnswIndexChanges>();
+        entry.Changes = CreateTabletHnswChanges();
         RefreshHnswSnapshotPins(entry);
     }
 

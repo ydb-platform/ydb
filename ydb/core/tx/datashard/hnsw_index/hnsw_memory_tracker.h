@@ -15,7 +15,9 @@ namespace NKikimr::NDataShard {
         explicit THnswCacheMemoryTracker(bool growthHeadroom = false);
 
         static ui64 AllocateOwner() noexcept;
-        bool HasPendingPressure() const;
+        ui64 GetAdmissionDeficit() const;
+        bool CanRebuildEvicted(ui64 bytes) const;
+        ui64 RetireForAdmission(ui64 owner);
         void SetReclaimable(ui64 bytes);
         ui64 RetireIfOverLimit(ui64 owner);
         void Retire(ui64 owner);
@@ -37,10 +39,12 @@ namespace NKikimr::NDataShard {
         static ui64 SaturatingAdd(ui64 a, ui64 b);
         void Report();
         ui64 GetRequiredBytes() const;
+        ui64 GetAdmissionDeficit(ui64 available, ui64 excludedOwner) const;
 
         struct TAccount {
             ui64 Used = 0;
             ui64 Demand = 0;
+            ui64 FailedDemand = 0;
             bool Retiring = false;
 
             ui64 GetExcessDemand() const {

@@ -110,7 +110,9 @@ Knn::FloatFromBinaryString(String{Flags:AutoMap})->List<Float>?
 
 ### Функция вызова удаленного эмбеддера {#applyremoteembedder}
 
-`ApplyRemoteEmbedder` вызывает удалённую модель из YQL и преобразует текст в числовые векторы для векторного поиска. Для одной поисковой фразы используйте скалярный вызов, а для таблицы документов передавайте тексты пакетами. Сервис должен поддерживать [OpenAI Embeddings API](https://developers.openai.com/api/reference/resources/embeddings/methods/create). См. [примеры получения эмбеддингов](#applyremoteembedder-examples).
+`ApplyRemoteEmbedder` вызывает удалённую модель для преобразования текста в векторы. 
+Возможен как одиночный вызов, так и в потоковом режиме.
+Сервис должен поддерживать [OpenAI Embeddings API](https://developers.openai.com/api/reference/resources/embeddings/methods/create). См. [примеры генерации векторов](#applyremoteembedder-examples).
 
 #### Сигнатура для одного текста {#applyremoteembedder-scalar}
 

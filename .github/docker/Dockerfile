@@ -10,28 +10,27 @@ RUN apt-get update \
 
 COPY ydbd/ /ydbwork/ydbd/
 WORKDIR /ydbwork/ydbd/
-ARG YDBD_BUILD_TYPE=release
-RUN ./ya make --build="$YDBD_BUILD_TYPE" -T -DFORCE_VCS_INFO_UPDATE \
+RUN ./ya make --build=minsizerel -T -DFORCE_VCS_INFO_UPDATE \
       -C ydb/apps/ydbd/ydbd \
       -o /ydbwork/out/ \
     && /ydbwork/out/ydb/apps/ydbd/ydbd -V \
     && tree /ydbwork/out/ \
     && strip /ydbwork/out/ydb/apps/ydbd/ydbd \
-    && (rm -rf ~/.ya || echo 'unable to delete ~/.ya') # for reduce cache size
+    && rm -rf ~/.ya  || echo 'unable to delete ~/.ya' # for reduce cache size
 
 COPY cli/ /ydbwork/cli/
 WORKDIR /ydbwork/cli/
-RUN ./ya make -r -T \
+RUN ./ya make --build=minsizerel -T \
       -C ydb/apps/ydb/ydb \
       -o /ydbwork/out/ \
-    && /ydbwork/out/cli/apps/ydb/ydb version \
+    && /ydbwork/out/ydb/apps/ydb/ydb version \
     && tree /ydbwork/out/ \
     && strip /ydbwork/out/ydb/apps/ydb/ydb \
     && rm -rf ~/.ya  || echo 'unable to delete ~/.ya' # for reduce cache size
 
 COPY local_ydb/ /ydbwork/local_ydb/
 WORKDIR /ydbwork/local_ydb/
-RUN ./ya make -r -T \
+RUN ./ya make --build=minsizerel -T \
       -C ydb/public/tools/local_ydb/local_ydb \
       -o /ydbwork/out/ \
     && tree /ydbwork/out/ \

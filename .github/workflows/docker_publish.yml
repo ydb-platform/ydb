@@ -10,13 +10,6 @@ on:
         required: true
         default: main
         description: "Git branch/tag revision to build ydbd"
-      ydbd_build_type:
-        type: choice
-        default: release
-        options:
-          - release
-          - minsizerel
-        description: "Build profile for ydbd"
       cli_git_ref:
         type: string
         required: true
@@ -36,7 +29,7 @@ on:
         type: string
         required: true
         default: trunk
-        description: "Docker image tag for release builds. minsizerel uses trunk-minsizerel."
+        description: "docker image tag"
 
 permissions:
   contents: read
@@ -45,9 +38,6 @@ permissions:
 jobs:
   build:
     runs-on: [self-hosted, auto-provisioned]
-    env:
-      YDBD_BUILD_TYPE: ${{ inputs.ydbd_build_type || 'release' }}
-      LOCAL_YDB_IMAGE_TAG: ${{ inputs.ydbd_build_type == 'minsizerel' && 'trunk-minsizerel' || inputs.image_tag || 'trunk' }}
     steps:
       - name: Checkout .github
         uses: actions/checkout@v5
@@ -57,15 +47,6 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             .github
-
-      - name: Check MinSizeRel support in selected Dockerfile
-        if: env.YDBD_BUILD_TYPE == 'minsizerel'
-        shell: bash
-        run: |
-          if ! grep -q '^ARG YDBD_BUILD_TYPE=' main/.github/docker/Dockerfile; then
-            echo 'Select a dockerfile_branch that supports the YDBD_BUILD_TYPE build argument.' >&2
-            exit 1
-          fi
 
       - name: Checkout Docker acceptance tests
         uses: actions/checkout@v5
@@ -132,15 +113,13 @@ jobs:
             org.opencontainers.image.revision=${{ steps.get-sha.outputs.SHA }}
           tags: |
             type=schedule,pattern=nightly
-            type=raw,value=${{ env.LOCAL_YDB_IMAGE_TAG }}
+            type=raw,value=${{ inputs.image_tag || 'trunk' }}
 
       - name: Build docker image
         uses: docker/build-push-action@v7
         with:
           context: .
           file: main/.github/docker/Dockerfile
-          build-args: |
-            YDBD_BUILD_TYPE=${{ env.YDBD_BUILD_TYPE }}
           load: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
@@ -153,7 +132,7 @@ jobs:
         env:
           ACCEPTANCE_ARTIFACTS: ${{ runner.temp }}/local-ydb-acceptance-${{ github.run_id }}-${{ github.run_attempt }}
           EXPECTED_REVISION: ${{ steps.get-sha.outputs.SHA }}
-          IMAGE: ghcr.io/${{ github.repository_owner }}/local-ydb:${{ env.LOCAL_YDB_IMAGE_TAG }}
+          IMAGE: ghcr.io/${{ github.repository_owner }}/local-ydb:${{ inputs.image_tag || 'trunk' }}
         run: bash workflow/.github/docker/tests/run_acceptance_tests.sh
 
       - name: Upload Docker acceptance diagnostics
@@ -166,7 +145,7 @@ jobs:
 
       - name: Push accepted docker image
         env:
-          ACCEPTED_IMAGE: ghcr.io/${{ github.repository_owner }}/local-ydb:${{ env.LOCAL_YDB_IMAGE_TAG }}
+          ACCEPTED_IMAGE: ghcr.io/${{ github.repository_owner }}/local-ydb:${{ inputs.image_tag || 'trunk' }}
           IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
         run: |
           accepted_image_id=$(docker image inspect --format '{{.Id}}' "$ACCEPTED_IMAGE")

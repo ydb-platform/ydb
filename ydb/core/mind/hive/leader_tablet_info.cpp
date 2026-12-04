@@ -226,7 +226,7 @@ void TLeaderTabletInfo::RestoreLockedTabletMetrics() {
 void TLeaderTabletInfo::AcquireAllocationUnits() {
     for (const auto& channel : TabletStorageInfo->Channels) {
         if (!channel.History.empty()) {
-            TStoragePoolInfo& storagePool = Hive.GetStoragePool(channel.StoragePool);
+            TStoragePoolInfo& storagePool = Hive.GetStoragePool(GetChannelStoragePoolName(channel));
             storagePool.AcquireAllocationUnit(this, channel.Channel, channel.History.back().GroupID);
         }
     }
@@ -369,15 +369,15 @@ const NKikimrBlobStorage::TGroupMetrics::TGroupParameters* TLeaderTabletInfo::Fi
 }
 
 TString TLeaderTabletInfo::GetChannelStoragePoolName(const TTabletChannelInfo& channel) const {
-    return channel.StoragePool.empty() ? DEFAULT_STORAGE_POOL_NAME : channel.StoragePool;
+    return NormalizeStoragePoolName(channel.StoragePool);
 }
 
 TString TLeaderTabletInfo::GetChannelStoragePoolName(const TChannelProfiles::TProfile::TChannel& channel) const {
-    return channel.PoolKind.empty() ? DEFAULT_STORAGE_POOL_NAME : channel.PoolKind;
+    return NormalizeStoragePoolName(channel.PoolKind);
 }
 
 TString TLeaderTabletInfo::GetChannelStoragePoolName(ui32 channelId) const {
-    if (BoundChannels.size() > channelId) {
+    if (BoundChannels.size() > channelId && !BoundChannels[channelId].GetStoragePoolName().empty()) {
         return BoundChannels[channelId].GetStoragePoolName();
     }
     if (TabletStorageInfo && TabletStorageInfo->Channels.size() > channelId) {

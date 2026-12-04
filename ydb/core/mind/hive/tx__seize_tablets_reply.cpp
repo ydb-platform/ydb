@@ -50,8 +50,7 @@ public:
 
             tablet.UpdateResourceUsage(protoTabletInfo.GetResourceUsage());
             // Release while BoundChannels still holds the bindings the units point at.
-            // Channel StoragePool is often unset here, and ReleaseAllocationUnits then looks in
-            // the "default" pool. AcquireAllocationUnits stored those units under the raw name.
+            // Imports that ran before empty names were normalized acquired those units under the raw name.
             if (tablet.TabletStorageInfo) {
                 for (ui32 channelId = 0; channelId < tablet.TabletStorageInfo->Channels.size(); ++channelId) {
                     const auto& channel = tablet.TabletStorageInfo->Channels[channelId];
@@ -121,27 +120,25 @@ public:
             TVector<TTabletChannelInfo>& tabletChannels = tablet.TabletStorageInfo->Channels;
             ui16 channelId = 0;
             for (const auto& protoTabletChannel : protoTabletInfo.GetTabletChannels()) {
+                const TString storagePool = TLeaderTabletInfo::NormalizeStoragePoolName(protoTabletChannel.GetStoragePool());
                 db.Table<Schema::TabletChannel>().Key(tabletId, channelId).Update(
                             NIceDb::TUpdate<Schema::TabletChannel::NeedNewGroup>(protoTabletChannel.GetNeedNewGroup()),
-                            NIceDb::TUpdate<Schema::TabletChannel::StoragePool>(protoTabletChannel.GetStoragePool()),
+                            NIceDb::TUpdate<Schema::TabletChannel::StoragePool>(storagePool),
                             NIceDb::TUpdate<Schema::TabletChannel::Binding>(protoTabletChannel.GetBinding()));
 
                 tablet.BoundChannels.emplace_back();
                 NKikimrStoragePool::TChannelBind& bind = tablet.BoundChannels.back();
                 bind = protoTabletChannel.GetBinding();
-                bind.SetStoragePoolName(protoTabletChannel.GetStoragePool());
+                bind.SetStoragePoolName(storagePool);
                 Self->InitDefaultChannelBind(bind);
 
                 if (protoTabletChannel.GetNeedNewGroup()) {
                     tablet.ChannelProfileNewGroup.set(channelId);
                 }
 
-                tabletChannels.emplace_back(channelId, protoTabletChannel.GetStoragePool());
+                tabletChannels.emplace_back(channelId, storagePool);
 
                 TTabletChannelInfo& channel = tablet.TabletStorageInfo->Channels[channelId];
-                if (channel.StoragePool.empty()) {
-                    channel.StoragePool = bind.GetStoragePoolName();
-                }
 
                 for (const auto& protoTabletChannelGen : protoTabletChannel.GetHistory()) {
                     ui64 generation = protoTabletChannelGen.GetGeneration();

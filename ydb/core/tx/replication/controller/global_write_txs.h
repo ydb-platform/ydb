@@ -83,6 +83,7 @@ public:
     bool StartIndexJoin(const TRowVersion& joinVersion);
 
     std::optional<TAssignedWriteTx> GetWriteTxToCommit() const;
+    std::optional<TAssignedWriteTx> FindWriteTx(ui64 writeTxId) const;
     void ConfirmWriteTxCommit(ui64 writeTxId);
 
     const TAssignedTxIds& GetAssignedTxIds() const;
@@ -99,7 +100,7 @@ private:
     TAssignedWriteTx ExtendWriteTx(const TRowVersion& to, const TRowVersion& version);
     TAssignedWriteTx ExtendLastWriteTx(const TRowVersion& version);
     void InsertWriteTx(const TWriteTxRange& range, ui64 writeTxId);
-    void EraseWriteTx(TAssignedTxIds::iterator it);
+    void EraseWriteTx(TAssignedTxIds::const_iterator it);
 
     TGlobalWriteTxsConfig Config;
     TAllocatedTxIds::TPtr AllocatedTxIds;

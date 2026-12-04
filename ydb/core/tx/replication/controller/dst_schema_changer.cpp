@@ -5,6 +5,7 @@
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/path.h>
+#include <ydb/core/base/table_index.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
@@ -47,6 +48,12 @@ bool HasSupportedFamilySettings(const NKikimrSchemeOp::TFamilyDescription& famil
     const auto cacheMode = family.GetColumnCacheMode();
     return cacheMode == NKikimrSchemeOp::ColumnCacheModeRegular
         || cacheMode == NKikimrSchemeOp::ColumnCacheModeTryKeepInMemory;
+}
+
+bool IsIndexWithReplicatedImplTables(const TString& indexType) {
+    NKikimrSchemeOp::EIndexType type;
+    return NKikimrSchemeOp::EIndexType_Parse("EIndexType" + indexType, &type)
+        && NTableIndex::HasReplicatedImplTables(type);
 }
 
 } // anonymous namespace
@@ -411,7 +418,7 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             // Keep the same filtering as initial destination creation. An
             // index excluded there does not become an ADD on a later snapshot.
             const bool asyncReplication = AppData()->FeatureFlags.GetEnableAsyncIndexReplication();
-            if (type == "GlobalUnique" || (type == "GlobalAsync" && asyncReplication)) {
+            if ((type == "GlobalAsync" && asyncReplication) || IsIndexWithReplicatedImplTables(type)) {
                 error = TStringBuilder() << "ADD INDEX replication is not supported: " << name;
                 return false;
             }

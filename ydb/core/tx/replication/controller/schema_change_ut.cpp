@@ -424,23 +424,24 @@ private:
     const THashSet<TWorkerId> Workers;
 };
 
-class TCompleteWorkerSetGate: public TDecorator {
+template <typename TTargetEvent>
+class TTargetEventGate: public TDecorator {
 public:
     static constexpr ui64 Blocked = 32;
     static constexpr ui64 Release = 33;
     static constexpr ui64 Released = 34;
 
-    TCompleteWorkerSetGate(THolder<IActor> actor, ui64 targetId, TActorId notify)
+    TTargetEventGate(THolder<IActor> actor, ui64 targetId, TActorId notify)
         : TDecorator(std::move(actor))
         , TargetId(targetId)
         , Notify(notify)
     {}
 
     bool DoBeforeReceiving(TAutoPtr<IEventHandle>& ev, const TActorContext& ctx) override {
-        if (Blocking && ev->GetTypeRewrite() == TEvPrivate::TEvCompleteWorkerSet::EventType
-            && ev->Get<TEvPrivate::TEvCompleteWorkerSet>()->TargetId == TargetId)
+        if (Blocking && ev->GetTypeRewrite() == TTargetEvent::EventType
+            && ev->Get<TTargetEvent>()->TargetId == TargetId)
         {
-            // Retain the registrar's original event, including its sender.
+            // Retain the original event, including its sender.
             Pending.push_back(std::move(ev));
             ctx.Send(Notify, new TEvents::TEvWakeup(Blocked), 0, TargetId);
             return false;
@@ -471,6 +472,9 @@ private:
     bool Blocking = true;
     TVector<TAutoPtr<IEventHandle>> Pending;
 };
+
+using TCompleteWorkerSetGate = TTargetEventGate<TEvPrivate::TEvCompleteWorkerSet>;
+using TDropDstResultGate = TTargetEventGate<TEvPrivate::TEvDropDstResult>;
 
 class TDstAlterResultGate: public TDecorator {
 public:
@@ -993,6 +997,14 @@ THolder<TEvController::TEvAlterReplication> MakeDoneRequest(const TReplicationTe
 void RequestPause(TTestEnv& env, const TReplicationTestInfo& info, ui64 txId) {
     auto request = MakeAlterReplicationRequest(info, txId);
     request->Record.MutableSwitchState()->MutablePaused();
+
+    const auto result = env.Send<TEvController::TEvAlterReplicationResult>(info.ControllerId, std::move(request));
+    UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
+}
+
+void RequestStandBy(TTestEnv& env, const TReplicationTestInfo& info, ui64 txId) {
+    auto request = MakeAlterReplicationRequest(info, txId);
+    request->Record.MutableSwitchState()->MutableStandBy();
 
     const auto result = env.Send<TEvController::TEvAlterReplicationResult>(info.ControllerId, std::move(request));
     UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
@@ -3655,6 +3667,87 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
         }
     }
 
+    Y_UNIT_TEST(ShouldCommitGlobalWritesWhenReplicationResumesAfterPause) {
+        // given
+        TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        const auto info = StartReplication(env, 1, "root@builtin", true);
+        const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        AttachWorkers(env, info.ControllerId, {worker});
+
+        const auto txProxy = runtime.GetLocalServiceId(MakeTxProxyID());
+        runtime.RegisterService(MakeTxProxyID(), runtime.Register(new TCommitWritesRecorder(txProxy, env.GetSender())));
+        Y_DEFER {
+            runtime.RegisterService(MakeTxProxyID(), txProxy);
+        };
+
+        const auto assignWriteTx = [&](ui64 step) {
+            const auto assigned = env.Send<TEvService::TEvTxIdResult>(info.ControllerId,
+                new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(step, 0)}));
+            return assigned->Get()->Record.GetVersionTxIds(0).GetTxId();
+        };
+        const auto grabCommit = [&] {
+            const auto commit = runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(
+                env.GetSender(), TDuration::Seconds(30));
+            UNIT_ASSERT_C(commit, "GLOBAL commit was not proposed");
+            return commit;
+        };
+
+        const auto firstTxId = assignWriteTx(1);
+        SendHeartbeat(env, info.ControllerId, worker, TRowVersion(10000, 0));
+        const auto firstCommit = grabCommit();
+        UNIT_ASSERT_VALUES_EQUAL(firstCommit->Get()->Record.GetTransaction().GetCommitWrites().GetWriteTxId(), firstTxId);
+        auto success = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>();
+        success->Record.SetStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
+        runtime.Send(new IEventHandle(firstCommit->Sender, env.GetSender(), success.Release(), 0, firstTxId));
+        UNIT_ASSERT(WaitFor([&] {
+            return DescribeReplication(env, info)->Get()->Record.GetTransactions().assigned_size() == 0;
+        }));
+
+        RequestPause(env, info, 701);
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(30)));
+        SendWorkerStopped(env, info.ControllerId, worker);
+        WaitForPaused(env, info);
+        RequestStandBy(env, info, 702);
+        const auto restarted = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT(restarted);
+        UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(restarted->Get()->Record.GetWorker()), worker);
+        const auto secondTxId = assignWriteTx(10001);
+        UNIT_ASSERT_VALUES_UNEQUAL(secondTxId, firstTxId);
+
+        // when
+        SendHeartbeat(env, info.ControllerId, worker, TRowVersion(20000, 0));
+
+        // then
+        const auto secondCommit = grabCommit();
+        UNIT_ASSERT_VALUES_EQUAL(secondCommit->Get()->Record.GetTransaction().GetCommitWrites().GetWriteTxId(), secondTxId);
+    }
+
+    Y_UNIT_TEST(ShouldNotRestoreRemovedWorkerWhenControllerRestartsAfterPause) {
+        // given
+        TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        const auto info = StartReplication(env);
+        const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        AttachWorkers(env, info.ControllerId, {worker});
+        SendHeartbeat(env, info.ControllerId, worker, TRowVersion(10000, 0));
+        DescribeReplication(env, info);
+        UNIT_ASSERT(ReadWorkerHeartbeatStep(env, info.ControllerId, worker).has_value());
+        RequestPause(env, info, 703);
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(30)));
+        SendWorkerStopped(env, info.ControllerId, worker);
+        WaitForPaused(env, info);
+
+        // when
+        RestartController(env, info.ControllerId);
+
+        // then
+        UNIT_ASSERT_C(!ReadWorkerHeartbeatStep(env, info.ControllerId, worker).has_value(),
+            "A worker removed during PAUSE was restored from its persisted row");
+    }
+
 }
 
 Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
@@ -3754,6 +3847,27 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
 
             env.ExpectUnlink();
         }
+    }
+
+    Y_UNIT_TEST(ShouldRejectAddedVectorIndexWhenSourceAddsIt) {
+        // given
+        auto schema = MakeSchemaChange(100, 10, 2, false);
+        auto* index = schema.MutableIndexes()->AddItems();
+        index->SetName("by_value");
+        index->SetType("GlobalVectorKmeansTree");
+        index->AddIndexColumns("value");
+        TSchemaAltererTestEnv env(schema, 100, false, true);
+
+        // when
+        env.ReplyMatchingDescription();
+
+        // then
+        const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(
+            env.Parent, TDuration::Seconds(30));
+        UNIT_ASSERT(result);
+        UNIT_ASSERT(!result->Get()->IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "ADD INDEX replication is not supported");
+        env.ExpectUnlink();
     }
 
     Y_UNIT_TEST(RecoveryWaitsForDestinationShardCompletion) {
@@ -4590,6 +4704,119 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
 
     Y_UNIT_TEST_TWIN(DroppedIndexIgnoresDelayedCompleteWorkerSetAfterRestart, GlobalConsistency) {
         CheckDroppedIndexDelayedCompleteWorkerSet(GlobalConsistency, true);
+    }
+
+    class TLateIndexDropEnv {
+    public:
+        TLateIndexDropEnv()
+            : Env(MakeIndexReplicationFlags())
+            , Info(StartReplication(Env, 1, "root@builtin", true, true, NKikimrSchemeOp::EIndexTypeGlobal, false))
+            , Client(CreateTableClient(Env))
+            , Session(CreateTableSession(Env, Client))
+        {
+            Execute("UPSERT INTO `/Root/table1` (key, value) VALUES (1, 'before');");
+            WaitForRow("SELECT key FROM `/Root/replica1` WHERE key = 1;", "Destination did not receive the initial row");
+            for (const auto& target : DescribeReplication(Env, Info)->Get()->Record.GetTargets()) {
+                if (target.GetDstPath() == "/Root/replica1/by_value/indexImplTable") {
+                    IndexId = target.GetId();
+                }
+            }
+            UNIT_ASSERT(IndexId);
+        }
+
+        void DropIndexAndHoldDropDstResult() {
+            Controller = InstallControllerGate(Env, Info.ControllerId,
+                [indexId = IndexId](THolder<IActor> actor, TActorId notify) {
+                    return new TDropDstResultGate(std::move(actor), indexId, notify);
+                });
+            const auto dropped = Session.ExecuteSchemeQuery(
+                "ALTER TABLE `/Root/table1` DROP INDEX by_value;").GetValueSync();
+            UNIT_ASSERT_C(dropped.IsSuccess(), dropped.GetIssues().ToString());
+            const auto blocked = Env.GetRuntime().GrabEdgeEvent<TEvents::TEvWakeup>(Env.GetSender(), TDuration::Seconds(60));
+            UNIT_ASSERT_C(blocked, "DropDstResult of the dropped index target was not observed");
+            UNIT_ASSERT_VALUES_EQUAL(blocked->Get()->Tag, TDropDstResultGate::Blocked);
+            UNIT_ASSERT_VALUES_EQUAL(blocked->Cookie, IndexId);
+        }
+
+        void ReleaseDropDstResult() {
+            Env.SendAsync(Controller, new TEvents::TEvWakeup(TDropDstResultGate::Release));
+            const auto released = Env.GetRuntime().GrabEdgeEvent<TEvents::TEvWakeup>(Env.GetSender(), TDuration::Seconds(60));
+            UNIT_ASSERT_C(released, "The held DropDstResult was not released");
+            UNIT_ASSERT_VALUES_EQUAL(released->Get()->Tag, TDropDstResultGate::Released);
+        }
+
+        NYdb::NTable::TDataQueryResult Execute(const TString& query) {
+            std::optional<NYdb::NTable::TDataQueryResult> result;
+            const auto status = Client.RetryOperationSync([&](NYdb::NTable::TSession retrySession) {
+                result.emplace(retrySession.ExecuteDataQuery(query,
+                    NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync());
+                return NYdb::TStatus(*result);
+            });
+            UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
+            return std::move(*result);
+        }
+
+        void WaitForRow(const TString& query, const TString& message) {
+            UNIT_ASSERT_C(WaitFor([&] {
+                return Execute(query).GetResultSet(0).RowsCount() == 1;
+            }, 600), message << ": " << DescribeReplication(Env, Info)->Get()->Record.DebugString());
+        }
+
+        void AssertHealthy(ui32 targets) {
+            const auto replication = DescribeReplication(Env, Info);
+            UNIT_ASSERT_C(!replication->Get()->Record.GetState().HasError(), replication->Get()->Record.DebugString());
+            UNIT_ASSERT_VALUES_EQUAL_C(replication->Get()->Record.TargetsSize(), targets,
+                replication->Get()->Record.DebugString());
+        }
+
+        TTestEnv Env;
+        TReplicationTestInfo Info;
+        NYdb::NTable::TTableClient Client;
+        NYdb::NTable::TSession Session;
+        ui64 IndexId = 0;
+        TActorId Controller;
+    };
+
+    Y_UNIT_TEST(ShouldReplicateRecreatedIndexWhenOldIndexDropCompletesLate) {
+        // given
+        TLateIndexDropEnv env;
+        env.DropIndexAndHoldDropDstResult();
+        AddSyncIndex(env.Session, "/Root/table1", "by_value");
+        UNIT_ASSERT_C(WaitFor([&] {
+            const auto description = env.Env.GetDescription("/Root/replica1");
+            const auto& table = description.GetPathDescription().GetTable();
+            return table.TableIndexesSize() == 1
+                && table.GetTableIndexes(0).GetState() == NKikimrSchemeOp::EIndexStateReady;
+        }, 1200), "Recreated index did not become ready on the destination");
+        env.ReleaseDropDstResult();
+
+        // when
+        env.Execute("UPSERT INTO `/Root/table1` (key, value) VALUES (3, 'witness');");
+
+        // then
+        env.WaitForRow("SELECT key FROM `/Root/replica1` VIEW by_value WHERE value = 'witness';",
+            "A row written after the late drop result is not readable through the recreated index");
+        env.AssertHealthy(2);
+    }
+
+    Y_UNIT_TEST(ShouldRemoveDroppedIndexTargetWhenReplicationResumesBeforeItsDropCompletes) {
+        // given
+        TLateIndexDropEnv env;
+        env.DropIndexAndHoldDropDstResult();
+        RequestPause(env.Env, env.Info, 1001);
+        UNIT_ASSERT_C(WaitFor([&] {
+            return DescribeReplication(env.Env, env.Info)->Get()->Record.GetState().HasPaused();
+        }, 600), "Replication did not pause");
+        RequestStandBy(env.Env, env.Info, 1002);
+        env.ReleaseDropDstResult();
+
+        // when
+        env.Execute("UPSERT INTO `/Root/table1` (key, value) VALUES (2, 'after');");
+
+        // then
+        env.WaitForRow("SELECT key FROM `/Root/replica1` WHERE key = 2;",
+            "GLOBAL commits stalled after the replication resumed with a dropped index target");
+        env.AssertHealthy(1);
     }
 
     Y_UNIT_TEST(SourceDropSyncIndexWithGlobalConsistency) {

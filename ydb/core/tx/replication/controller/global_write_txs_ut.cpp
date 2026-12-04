@@ -342,6 +342,34 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
         UNIT_ASSERT(writeTxs.GetAssignedTxIds().empty());
     }
 
+    Y_UNIT_TEST(ShouldFindCommittingWriteTxWhenEarlierWriteTxIsOpened) {
+        // given
+        auto writeTxs = MakeWriteTxs(5, {1, 2});
+        writeTxs.AssignTableWriteTxs(Pending({Version(30)}), {});
+        writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {});
+
+        // when
+        const auto writeTx = writeTxs.FindWriteTx(1);
+
+        // then
+        UNIT_ASSERT(writeTx);
+        UNIT_ASSERT_VALUES_EQUAL(writeTx->Version, Version(30));
+    }
+
+    Y_UNIT_TEST(ShouldConfirmCommitWhenEarlierWriteTxIsOpenedDuringIt) {
+        // given
+        auto writeTxs = MakeWriteTxs(5, {1, 2});
+        writeTxs.AssignTableWriteTxs(Pending({Version(30)}), {});
+        writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {});
+
+        // when
+        writeTxs.ConfirmWriteTxCommit(1);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(writeTxs.GetAssignedTxIds().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(writeTxs.GetWriteTxToCommit()->WriteTxId, 2);
+    }
+
     Y_UNIT_TEST(ShouldStartWithoutChangesWhenCreatedFromSavedWriteTxs) {
         // given
         TAssignedTxIds savedWriteTxs{{TWriteTxRange{.From = Version(40), .To = Version(50)}, 7}};

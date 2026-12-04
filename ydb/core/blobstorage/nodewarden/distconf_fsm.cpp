@@ -350,7 +350,8 @@ namespace NKikimr::NStorage {
 
     TDistributedConfigKeeper::TProcessCollectConfigsResult TDistributedConfigKeeper::ProcessCollectConfigs(
             TEvGather::TCollectConfigs *res, std::optional<TString> selfAssemblyUUID, bool dryRun,
-            bool allowConflictingGenerationAdvance, const NKikimrBlobStorage::TStorageConfig *collectionQuorumConfig) {
+            bool allowConflictingGenerationAdvance, const NKikimrBlobStorage::TStorageConfig *collectionQuorumConfig,
+            bool bridgeFailover) {
         if (res->GetMetadataOnly()) {
             return {.ErrorReason = "Configuration bodies are required for recovery"};
         }
@@ -624,6 +625,13 @@ namespace NKikimr::NStorage {
                         ? readDrives.contains(std::make_pair(id, path))
                         : readDrivesWithGuid.contains(std::make_tuple(id, path, it->second));
                     if (!wasRead) {
+                        if (bridgeFailover) {
+                            const auto* pile = BridgeInfo->ResolvePile(TNodeLocation(node.GetLocation()).GetBridgePileName());
+                            if (pile && pile->State != NKikimrBridge::TClusterState::DISCONNECTED &&
+                                    NBridge::GetPileState(quorumConfig.GetClusterState(), pile->BridgePileId) == NKikimrBridge::TClusterState::DISCONNECTED) {
+                                return;
+                            }
+                        }
                         possibleDisks.emplace_back(id, path, std::nullopt);
                     }
                 });
@@ -832,6 +840,9 @@ namespace NKikimr::NStorage {
         Y_ABORT_UNLESS(proposition.ActorId);
 
         auto finishWithError = [&](TString error) {
+            if (ShouldYieldToFailover(proposition.ActorId)) {
+                MaxObservedConfigGeneration = Max(MaxObservedConfigGeneration, proposition.StorageConfig.GetGeneration());
+            }
             Send(proposition.ActorId, new TEvPrivate::TEvConfigProposed(std::move(error)));
         };
 
@@ -856,7 +867,7 @@ namespace NKikimr::NStorage {
             ApplyCommittedStorageConfig(proposition.StorageConfig);
 
             // this proposition came from actor -- we notify that actor and finish operation
-            Send(proposition.ActorId, new TEvPrivate::TEvConfigProposed(std::nullopt));
+            Send(proposition.ActorId, new TEvPrivate::TEvConfigProposed(proposition.StorageConfig));
         } else {
             YDB_LOG_DEBUG("No quorum for ProposedStorageConfig",
                 {"marker", "NWDC47"},

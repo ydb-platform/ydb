@@ -35,6 +35,9 @@ namespace NKikimr::NStorage {
             TActivationContext::Monotonic());
         Y_ABORT_UNLESS(inserted);
         TScatterTask& task = it->second;
+        if (std::holds_alternative<TScatterTaskOriginFsm>(task.Origin) && task.Request.HasProposeStorageConfig()) {
+            CurrentProposition->ScatterCookie = cookie;
+        }
         if (timed && !task.Request.GetTimeoutUs()) {
             CheckCompleteScatterTask(it);
             return;
@@ -120,15 +123,33 @@ namespace NKikimr::NStorage {
     }
 
     void TDistributedConfigKeeper::Handle(TEvPrivate::TEvScatterTaskTimeout::TPtr ev) {
-        const auto it = ScatterTasks.find(ev->Get()->Cookie);
+        ExpireScatterTask(ev->Get()->Cookie, ev->Get()->LocalOnly);
+    }
+
+    void TDistributedConfigKeeper::ExpireScatterTask(ui64 cookie, bool localOnly, const NKikimrBridge::TClusterState* failover) {
+        const auto it = ScatterTasks.find(cookie);
         if (it == ScatterTasks.end()) {
             return;
         }
         TScatterTask& task = it->second;
-        ExpireScatterTaskLocalContribution(task);
-        if (!ev->Get()->LocalOnly) {
-            for (const ui32 nodeId : std::exchange(task.PendingNodes, {})) {
-                if (const auto jt = DirectBoundNodes.find(nodeId); jt != DirectBoundNodes.end()) {
+        const auto disconnecting = [&](ui32 nodeId) {
+            const auto* pile = failover ? BridgeInfo->GetPileForNode(nodeId) : nullptr;
+            return pile && pile->State != NKikimrBridge::TClusterState::DISCONNECTED &&
+                NBridge::GetPileState(*failover, pile->BridgePileId) == NKikimrBridge::TClusterState::DISCONNECTED;
+        };
+        if (!failover || disconnecting(SelfId().NodeId())) {
+            ExpireScatterTaskLocalContribution(task);
+        }
+        if (!localOnly) {
+            for (auto node = task.PendingNodes.begin(); node != task.PendingNodes.end();) {
+                const ui32 nodeId = *node++;
+                const auto jt = DirectBoundNodes.find(nodeId);
+                if (failover && (!disconnecting(nodeId) || (jt != DirectBoundNodes.end() &&
+                        !std::ranges::all_of(jt->second.BoundNodeIds, disconnecting, &TNodeIdentifier::NodeId)))) {
+                    continue;
+                }
+                task.PendingNodes.erase(nodeId);
+                if (jt != DirectBoundNodes.end()) {
                     Y_ABORT_UNLESS(jt->second.ScatterTasks.erase(it->first) == 1);
                     if (!jt->second.ReportedSubtreeHeight) {
                         jt->second.ExpiredScatterTasks.insert(it->first);
@@ -293,7 +314,7 @@ namespace NKikimr::NStorage {
             if (it != DirectBoundNodes.end() && it->second.ExpiredScatterTasks.erase(cookie)) {
                 return;
             }
-            if (const auto jt = ScatterTasks.find(cookie); jt != ScatterTasks.end()) {
+            if (const auto jt = ScatterTasks.find(cookie); jt != ScatterTasks.end() && jt->second.PendingNodes.contains(senderNodeId)) {
                 if (it != DirectBoundNodes.end()) {
                     const size_t n = it->second.ScatterTasks.erase(cookie);
                     Y_ABORT_UNLESS(n == 1);

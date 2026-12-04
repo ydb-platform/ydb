@@ -576,16 +576,24 @@ namespace NKikimr {
                 auto state = info.GetState();
                 auto guid = info.GetGuid();
                 // update local
-                // FIXME: check that this CACHE works correctly. It can be a good
-                // idea to forward all this messages directly to Committer, because
-                // is knows exact values
                 const ui64 prevGuidInMemory = (*SyncerData->Neighbors)[vdisk].Get().PeerGuidInfo.Info.GetGuid();
                 auto &data = (*SyncerData->Neighbors)[vdisk].Get().PeerGuidInfo;
-                data.Info = info;
                 // create reply
                 auto result = std::make_unique<TEvBlobStorage::TEvVSyncGuidResult>(NKikimrProto::OK, selfVDisk,
                     TAppData::TimeProvider->Now(), nullptr, nullptr, ev->GetChannel());
                 if (!SyncerCtx->Config->BaseInfo.ReadOnly) {
+                    if (data.Info.GetState() == NKikimrBlobStorage::TSyncGuidInfo::Final) {
+                        // avoid overriding Final
+                        if (prevGuidInMemory != guid) {
+                            const TString errorReason = TStringBuilder() << "Final Guid mismatch; guid# "
+                                << prevGuidInMemory << " receivedGuid# " << guid;
+                            result = std::make_unique<TEvBlobStorage::TEvVSyncGuidResult>(NKikimrProto::ERROR, selfVDisk,
+                                TAppData::TimeProvider->Now(), nullptr, nullptr, ev->GetChannel(), errorReason);
+                        }
+                        DelayedQueue.ReadRequest(ctx, ev->Sender, std::move(result));
+                        return;
+                    }
+                    data.Info = info;
                     // put reply into the queue and wait until it would be committed
                     ui64 seqNum = DelayedQueue.WriteRequest(ev->Sender, std::move(result));
                     // commit
@@ -603,6 +611,21 @@ namespace NKikimr {
                 // create reply
                 auto result = std::make_unique<TEvBlobStorage::TEvVSyncGuidResult>(NKikimrProto::OK, selfVDisk,
                     TAppData::TimeProvider->Now(), guid, state, nullptr, nullptr, ev->GetChannel());
+                google::protobuf::RepeatedField<ui64>* guids = result->Record.MutableFinalGuids();
+                guids->Resize(GInfo->GetTotalVDisksNum(), 0);
+                for (const TSyncNeighbors::TValue& peer : *SyncerData->Neighbors) {
+                    const NKikimrBlobStorage::TSyncGuidInfo& saved = peer.Get().PeerGuidInfo.Info;
+                    if (saved.GetState() == NKikimrBlobStorage::TSyncGuidInfo::Final) {
+                        guids->Set(peer.OrderNumber, saved.GetGuid());
+                    } else if (peer.Myself) {
+                        if (GuidRecovOutcome && GuidRecovOutcome->Decision != EDecision::Inconsistency) {
+                            guids->Set(peer.OrderNumber, GuidRecovOutcome->Guid);
+                        } else if (LocalSyncerState.State == NKikimrBlobStorage::TLocalGuidInfo::Final ||
+                                LocalSyncerState.State == NKikimrBlobStorage::TLocalGuidInfo::Lost) {
+                            guids->Set(peer.OrderNumber, LocalSyncerState.Guid);
+                        }
+                    }
+                }
                 // put reply into the queue and wait until all required writes are committed
                 DelayedQueue.ReadRequest(ctx, ev->Sender, std::move(result));
             }

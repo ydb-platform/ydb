@@ -2946,17 +2946,22 @@ namespace NKikimr {
         // write or error response
         TEvVSyncGuidResult(const NKikimrProto::EReplyStatus status, const TVDiskID &vdisk, const TInstant &now,
                 const ::NMonitoring::TDynamicCounters::TCounterPtr &counterPtr,
-                const NVDiskMon::TLtcHistoPtr &histoPtr, ui32 channel)
+                const NVDiskMon::TLtcHistoPtr &histoPtr, ui32 channel, const TString& errorReason = {})
             : TEvVResultBasePB(now, counterPtr, histoPtr, channel)
         {
             Record.SetStatus(status);
             VDiskIDFromVDiskID(vdisk, Record.MutableVDiskID());
+            Record.SetErrorReason(errorReason);
         }
 
         void Output(IOutputStream &str) const {
             auto vd = VDiskIDFromVDiskID(Record.GetVDiskID());
             str << "{TEvVSyncGuidResult: Status# " << Record.GetStatus();
-            str << " VDiskId# " << vd.ToString() << "}";
+            str << " VDiskId# " << vd.ToString();
+            if (Record.HasErrorReason()) {
+                str << " ErrorReason# \"" << EscapeC(Record.GetErrorReason()) << "\"";
+            }
+            str << "}";
         }
 
         TString ToString() const override {

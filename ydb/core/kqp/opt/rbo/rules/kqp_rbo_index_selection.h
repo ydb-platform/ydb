@@ -35,6 +35,7 @@ struct TReadCandidate {
     double TableBytes = 0;
     double SelRange = 1.0;
     double SelTotal = 1.0;
+    double SelIndex = 1.0;
     double Cost = 0;
 };
 

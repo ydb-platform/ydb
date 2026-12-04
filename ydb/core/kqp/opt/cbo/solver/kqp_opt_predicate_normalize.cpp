@@ -1219,18 +1219,70 @@ TVector<TPredicateRange> UnionRanges(const TVector<TPredicateRange>& ranges, con
     return merged ? std::move(*merged) : TVector<TPredicateRange>{};
 }
 
-// The intersection of two unions of ranges is the union of their pairwise intersections
-TVector<TPredicateRange> IntersectRanges(const TVector<TPredicateRange>& left, const TVector<TPredicateRange>& right, const TString& columnType) {
-    TVector<TPredicateRange> result;
-    for (const auto& l : left) {
-        for (const auto& r : right) {
-            auto pair = AsRangeLeaves({l, r});
-            if (auto intersection = IntersectOverlappingConjunctions(pair, columnType)) {
-                result.push_back(std::move(*intersection));
-            }
+// Orders the right ends of two ranges, +inf (no bound) last; at one value an exclusive end comes first
+i8 CompareRightEnds(const TPredicateRange& left, const TPredicateRange& right, const TString& columnType) {
+    if (!left.RightBound || !right.RightBound) {
+        return left.RightBound ? -1 : right.RightBound ? 1 : 0;
+    }
+    const i8 cmp = CompareValues(*left.RightBound, *right.RightBound, columnType);
+    if (cmp != 0 || left.RightInclusive == right.RightInclusive) {
+        return cmp;
+    }
+    return left.RightInclusive ? 1 : -1;
+}
+
+// As IntersectOverlappingConjunctions over two ranges, without building leaves
+TMaybe<TPredicateRange> IntersectRangePair(const TPredicateRange& left, const TPredicateRange& right, const TString& columnType) {
+    TPredicateRange result = left;
+
+    if (right.LeftBound) {
+        const i8 cmp = result.LeftBound ? CompareValues(*right.LeftBound, *result.LeftBound, columnType) : 1;
+        if (cmp > 0 || (cmp == 0 && !right.LeftInclusive)) {
+            result.Left = right.Left;
+            result.LeftBound = right.LeftBound;
+            result.LeftInclusive = right.LeftInclusive;
         }
     }
-    return UnionRanges(result, columnType);
+
+    if (right.RightBound) {
+        const i8 cmp = result.RightBound ? CompareValues(*right.RightBound, *result.RightBound, columnType) : -1;
+        if (cmp < 0 || (cmp == 0 && !right.RightInclusive)) {
+            result.Right = right.Right;
+            result.RightBound = right.RightBound;
+            result.RightInclusive = right.RightInclusive;
+        }
+    }
+
+    if (result.LeftBound && result.RightBound) {
+        const i8 cmp = CompareValues(*result.LeftBound, *result.RightBound, columnType);
+        if (cmp > 0 || (cmp == 0 && (!result.LeftInclusive || !result.RightInclusive))) {
+            return Nothing();
+        }
+    }
+    return result;
+}
+
+// The intersection of two unions of ranges. Both are made sorted and disjoint, so one merge pass intersects them: the
+// range which ends first meets no later range of the other side. Linear in the sizes, where pairwise would be their product,
+// which a large IN list on both sides makes too slow to plan.
+TVector<TPredicateRange> IntersectRanges(const TVector<TPredicateRange>& left, const TVector<TPredicateRange>& right, const TString& columnType) {
+    const auto sortedLeft = UnionRanges(left, columnType);
+    const auto sortedRight = UnionRanges(right, columnType);
+
+    TVector<TPredicateRange> result;
+    size_t i = 0;
+    size_t j = 0;
+    while (i < sortedLeft.size() && j < sortedRight.size()) {
+        if (auto intersection = IntersectRangePair(sortedLeft[i], sortedRight[j], columnType)) {
+            result.push_back(std::move(*intersection));
+        }
+        if (CompareRightEnds(sortedLeft[i], sortedRight[j], columnType) <= 0) {
+            ++i;
+        } else {
+            ++j;
+        }
+    }
+    return result;
 }
 
 bool SameRange(const TPredicateRange& left, const TPredicateRange& right) {

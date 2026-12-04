@@ -181,14 +181,9 @@ TZStdCompressionProcessor* TS3Buffer::CreateCompression(const TMaybe<TS3ExportBu
 void TS3Buffer::ColumnsOrder(const TVector<ui32>& tags) {
     Y_ENSURE(DataFormat->ColumnsOrder(tags), DataFormat->GetError());
     if (ComputeDataDigest) {
-        TVector<NTableDigest::TColumn> columns;
-        columns.reserve(tags.size());
-        for (ui32 tag : tags) {
-            const auto& column = Columns.at(tag);
-            columns.push_back({ column.Name, column.Type, !column.NotNull,
-                  IsExcludedFromBackupDigest(column.Name) });
-        }
-        DataDigest = std::make_unique<NTableDigest::TAccumulator>(std::move(columns));
+        DataDigest = MakeBackupDataDigest(tags, [this](ui32 tag) -> const auto& {
+            return Columns.at(tag);
+        });
     }
 }
 

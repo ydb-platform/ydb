@@ -1342,20 +1342,15 @@ public:
                 for (const auto& column : Scheme.GetColumns()) {
                     names.push_back(column.GetName());
                 }
-                TVector<NTableDigest::TColumn> columns;
-                auto add = [&](ui32 id) {
-                    const auto& column = TableInfo.GetColumn(id);
-                    columns.push_back({ column.Name, column.Type, !column.NotNull,
-                          IsExcludedFromBackupDigest(column.Name) });
-                };
-                for (ui32 id : TableInfo.GetKeyColumnIds()) {
-                    add(id);
-                }
-                for (ui32 id : TableInfo.GetValueColumnIds(names)) {
-                    add(id);
-                }
-                DataDigest = std::make_unique<NTableDigest::TAccumulator>(
-                    std::move(columns), NYql::NDigest::ParseAlgorithm(TableChecksumAlgorithm));
+                auto columnIds = TableInfo.GetKeyColumnIds();
+                const auto valueColumnIds = TableInfo.GetValueColumnIds(names);
+                columnIds.insert(columnIds.end(), valueColumnIds.begin(), valueColumnIds.end());
+                DataDigest = MakeBackupDataDigest(
+                    columnIds,
+                    [this](ui32 id) -> const auto& {
+                        return TableInfo.GetColumn(id);
+                    },
+                    NYql::NDigest::ParseAlgorithm(TableChecksumAlgorithm));
             } catch (const std::exception& e) {
                 this->Send(
                     DataShard,

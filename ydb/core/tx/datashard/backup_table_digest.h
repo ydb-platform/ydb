@@ -19,4 +19,20 @@ inline bool IsExcludedFromBackupDigest(TStringBuf name) {
     });
 }
 
+template <typename TGetColumn>
+std::unique_ptr<NTableDigest::TAccumulator> MakeBackupDataDigest(
+    const TVector<ui32>& columnIds,
+    TGetColumn&& getColumn,
+    NYql::NDigest::EAlgorithm algorithm = NYql::NDigest::EAlgorithm::CityHash64)
+{
+    TVector<NTableDigest::TColumn> columns;
+    columns.reserve(columnIds.size());
+    for (ui32 id : columnIds) {
+        const auto& column = getColumn(id);
+        columns.push_back(
+            { column.Name, column.Type, !column.NotNull, IsExcludedFromBackupDigest(column.Name) });
+    }
+    return std::make_unique<NTableDigest::TAccumulator>(std::move(columns), algorithm);
+}
+
 } // namespace NKikimr::NDataShard

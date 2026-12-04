@@ -287,6 +287,8 @@ public:
         YDB_LOG_ENSURE(state.ReadsInflight == 0);
         YDB_LOG_ENSURE(state.Worker->AllRowsProcessed());
 
+        // A unique-index check with only unchanged or NULL keys still appears in table_access.
+        HasTableAccess = true;
         state.IsUniqueCheck = isUnique;
         state.FailOnUniqueCheck = immediateFail;
 
@@ -422,7 +424,6 @@ public:
 
         shardState.HasPipe = true;
         LinkedPipeCache = true;
-        HasTableAccess = true;
 
         YDB_LOG_ENSURE(ReadIdToState.emplace(
             readId,
@@ -854,7 +855,6 @@ public:
     }
 
     void FillStats(TWriteStatsAccumulator& stats) override {
-        // A lookup of missing keys is a table access even when it returns no rows.
         if (std::exchange(HasTableAccess, false)) {
             auto& table = stats.Table(Settings.TablePath);
             table.SetReadRows(table.GetReadRows() + std::exchange(ReadRowsCount, 0));

@@ -256,25 +256,37 @@ namespace NKikimr {
             TMaybe<NBarriers::TCurrentBarrier> hard;
 
             const ui64 tabletId = 42;
-            const ui32 channel = 1;
+            const ui32 hardChannel = 1;
+            const ui32 softChannel = 2;
 
             memView.MarkTabletDeleted(tabletId);
             const auto beforeBarrier = memView.GetSnapshot();
             memView.MarkTabletDeleted(tabletId);
-            writer.Write(memView, TKeyBarrier(tabletId, channel, Max<ui32>(), Max<ui32>(), true),
+            writer.Write(memView, TKeyBarrier(tabletId, hardChannel, Max<ui32>(), Max<ui32>(), true),
                     Max<ui32>(), Max<ui32>());
+            writer.Write(memView, TKeyBarrier(tabletId, softChannel, 1, 1, false), 1, 1);
             const auto afterBarrier = memView.GetSnapshot();
 
             UNIT_ASSERT(beforeBarrier.IsTabletDeleted(tabletId));
-            beforeBarrier.GetBarrier(tabletId, channel, soft, hard);
-            UNIT_ASSERT(soft.Empty() && hard.Empty());
+            for (ui32 channel : {hardChannel, softChannel}) {
+                beforeBarrier.GetBarrier(tabletId, channel, soft, hard);
+                UNIT_ASSERT(soft.Empty() && hard.Empty());
+            }
 
             UNIT_ASSERT(afterBarrier.IsTabletDeleted(tabletId));
-            afterBarrier.GetBarrier(tabletId, channel, soft, hard);
+            afterBarrier.GetBarrier(tabletId, hardChannel, soft, hard);
             if (dropBarriers) {
                 UNIT_ASSERT(soft.Empty() && hard.Empty());
             } else {
                 UNIT_ASSERT(soft && soft->IsDead() && hard && hard->IsDead());
+            }
+
+            afterBarrier.GetBarrier(tabletId, softChannel, soft, hard);
+            UNIT_ASSERT(hard.Empty());
+            if (dropBarriers) {
+                UNIT_ASSERT(soft.Empty());
+            } else {
+                UNIT_ASSERT(soft && *soft == NBarriers::TCurrentBarrier(1, 1, 1, 1));
             }
         }
     }

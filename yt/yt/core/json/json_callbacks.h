@@ -71,11 +71,13 @@ private:
     void AccountMemory(i64 memory);
     void OnItemStarted();
     void OnItemFinished();
+    void ValidateRawNestingLevel() const;
 
     void ConsumeNode(NYTree::INodePtr node, int nestingLevel);
     void ConsumeNode(NYTree::IMapNodePtr map, int nestingLevel);
     void ConsumeNode(NYTree::IListNodePtr list, int nestingLevel);
     void ConsumeMapFragment(NYTree::IMapNodePtr map, int nestingLevel);
+    void ConsumeTypedValue(const NYTree::INodePtr& node, const NYTree::INodePtr& type, int nestingLevel);
 
     NYson::IYsonConsumer* Consumer_;
     NYson::EYsonType YsonType_;

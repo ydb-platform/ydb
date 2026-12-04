@@ -4,6 +4,10 @@
 
 #include <yt/yt/core/json/json_parser.h>
 
+#include <yt/yt/core/concurrency/action_queue.h>
+
+#include <yt/yt/core/yson/writer.h>
+
 #include <util/stream/mem.h>
 
 namespace NYT::NJson {
@@ -862,6 +866,171 @@ TEST(TJsonParserTest, ParseDeepListExcept)
     TJsonParser parser(&writer, config, EYsonType::Node);
     EXPECT_THROW(parser.Read(MakeDeepListJson(config->NestingLevelLimit + 1)), NYT::TErrorException);
     writer.Flush();
+}
+
+std::string MakeDeepAttributesJson(int depth)
+{
+    std::string result;
+    for (int i = 0; i < depth; ++i) {
+        result += "{\"$attributes\":{\"a\":";
+    }
+    result += "0";
+    for (int i = 0; i < depth; ++i) {
+        result += "},\"$value\":0}";
+    }
+    return result;
+}
+
+TEST(TJsonParserTest, ParseDeepAttributesNoExcept)
+{
+    TStringStream yson;
+    NYT::NYson::TYsonWriter writer(&yson);
+    auto config = NYT::New<TJsonFormatConfig>();
+    config->NestingLevelLimit = 20;
+    TJsonParser parser(&writer, config, EYsonType::Node);
+    EXPECT_NO_THROW(parser.Read(MakeDeepAttributesJson(config->NestingLevelLimit)));
+}
+
+TEST(TJsonParserTest, ParseDeepAttributesExcept)
+{
+    TStringStream yson;
+    NYT::NYson::TYsonWriter writer(&yson);
+    auto config = NYT::New<TJsonFormatConfig>();
+    config->NestingLevelLimit = 20;
+    TJsonParser parser(&writer, config, EYsonType::Node);
+    EXPECT_THROW(parser.Read(MakeDeepAttributesJson(config->NestingLevelLimit + 1)), NYT::TErrorException);
+}
+
+// Each level of a deep JSON document is enclosed in a (prefix, suffix) wrapper.
+struct TDeepJsonShape
+{
+    std::string Name;
+    // Alternates between the two wrappers if the second one is set.
+    std::pair<std::string, std::string> Wrapper;
+    std::optional<std::pair<std::string, std::string>> AlternateWrapper;
+};
+
+const std::vector<TDeepJsonShape>& GetDeepJsonShapes()
+{
+    static const std::vector<TDeepJsonShape> shapes = {
+        {"map", {R"({"a":)", "}"}, {}},
+        {"list", {"[", "]"}, {}},
+        {"mixed", {R"({"a":)", "}"}, std::pair<std::string, std::string>{"[", "]"}},
+        // Two raw levels per logical one.
+        {"attributes", {R"({"$attributes":{"a":)", R"(},"$value":0})"}, {}},
+        {"value", {R"({"$attributes":{"a":0},"$value":)", "}"}, {}},
+    };
+    return shapes;
+}
+
+std::pair<std::string, std::string> MakeDeepJsonParts(const TDeepJsonShape& shape, int depth)
+{
+    auto getWrapper = [&] (int level) -> const std::pair<std::string, std::string>& {
+        return (shape.AlternateWrapper && level % 2 == 1) ? *shape.AlternateWrapper : shape.Wrapper;
+    };
+    std::string prefix;
+    for (int i = 0; i < depth; ++i) {
+        prefix += getWrapper(i).first;
+    }
+    std::string suffix;
+    for (int i = depth - 1; i >= 0; --i) {
+        suffix += getWrapper(i).second;
+    }
+    return {std::move(prefix), std::move(suffix)};
+}
+
+std::string MakeDeepJson(const TDeepJsonShape& shape, int depth, const std::string& leaf = "0")
+{
+    auto [prefix, suffix] = MakeDeepJsonParts(shape, depth);
+    return prefix + leaf + suffix;
+}
+
+// Like the YSON parser, the JSON one relies on the nesting level limit to fit
+// into a small fiber stack in release builds only.
+#if !defined(NDEBUG) || defined(_asan_enabled_) || defined(_msan_enabled_)
+#define SKIP_IF_DEEP_RECURSION_DOES_NOT_FIT_INTO_STACK() \
+    GTEST_SKIP() << "Deep recursion does not fit into a small fiber stack in debug and sanitizer builds"
+#else
+#define SKIP_IF_DEEP_RECURSION_DOES_NOT_FIT_INTO_STACK()
+#endif
+
+TError ParseJsonInFiber(const std::string& json, EYsonType ysonType = EYsonType::Node)
+{
+    auto queue = New<NConcurrency::TActionQueue>("Json");
+    return BIND([&] {
+        TStringStream yson;
+        TBufferedBinaryYsonWriter writer(&yson, ysonType);
+        TJsonParser parser(&writer, New<TJsonFormatConfig>(), ysonType);
+        parser.Read(json);
+        parser.Finish();
+        writer.Flush();
+    })
+        .AsyncVia(queue->GetInvoker())
+        .Run()
+        .BlockingGet();
+}
+
+// YT-30507: JSON within the default nesting level limit must not overflow
+// the default (small) fiber stack.
+TEST(TJsonParserTest, ParseDeepJsonInFiber)
+{
+    SKIP_IF_DEEP_RECURSION_DOES_NOT_FIT_INTO_STACK();
+
+    auto limit = New<TJsonFormatConfig>()->NestingLevelLimit;
+    for (const auto& shape : GetDeepJsonShapes()) {
+        for (int depth : {limit - 1, limit}) {
+            SCOPED_TRACE(Format("Shape: %v, depth: %v", shape.Name, depth));
+            auto error = ParseJsonInFiber(MakeDeepJson(shape, depth));
+            EXPECT_TRUE(error.IsOK()) << ToString(error);
+        }
+        SCOPED_TRACE(Format("Shape: %v, typed leaf", shape.Name));
+        auto error = ParseJsonInFiber(MakeDeepJson(shape, limit - 1, R"({"$type":"int64","$value":"1"})"));
+        EXPECT_TRUE(error.IsOK()) << ToString(error);
+    }
+}
+
+TEST(TJsonParserTest, ParseDeepJsonRowsInFiber)
+{
+    SKIP_IF_DEEP_RECURSION_DOES_NOT_FIT_INTO_STACK();
+
+    auto limit = New<TJsonFormatConfig>()->NestingLevelLimit;
+    for (const auto& shape : GetDeepJsonShapes()) {
+        SCOPED_TRACE(Format("Shape: %v", shape.Name));
+        auto row = MakeDeepJson(shape, limit);
+        auto error = ParseJsonInFiber(row + "\n" + row + "\n" + row, EYsonType::ListFragment);
+        EXPECT_TRUE(error.IsOK()) << ToString(error);
+    }
+}
+
+// YT-30507: JSON beyond the nesting level limit must be rejected
+// without overflowing the stack.
+TEST(TJsonParserTest, ParseTooDeepJsonInFiber)
+{
+    SKIP_IF_DEEP_RECURSION_DOES_NOT_FIT_INTO_STACK();
+
+    auto limit = New<TJsonFormatConfig>()->NestingLevelLimit;
+    for (const auto& shape : GetDeepJsonShapes()) {
+        for (int depth : {limit + 1, limit + 2, 2 * limit, 2 * limit + 1, 2 * limit + 2, 2 * limit + 3, 4 * limit, 100'000}) {
+            SCOPED_TRACE(Format("Shape: %v, depth: %v", shape.Name, depth));
+            auto error = ParseJsonInFiber(MakeDeepJson(shape, depth));
+            EXPECT_FALSE(error.IsOK());
+            EXPECT_NE(ToString(error).find("JSON nesting level limit exceeded"), std::string::npos)
+                << ToString(error);
+        }
+    }
+}
+
+// YT-30507: a deep partially built tree must be destroyed without overflowing the stack.
+TEST(TJsonParserTest, ParseDeepJsonWithSyntaxErrorInFiber)
+{
+    auto limit = New<TJsonFormatConfig>()->NestingLevelLimit;
+    for (const auto& shape : GetDeepJsonShapes()) {
+        for (int depth : {limit, 2 * limit, 2 * limit + 1, 2 * limit + 2, 100'000}) {
+            SCOPED_TRACE(Format("Shape: %v, depth: %v", shape.Name, depth));
+            auto error = ParseJsonInFiber(MakeDeepJsonParts(shape, depth).first + "0,}");
+            EXPECT_FALSE(error.IsOK());
+        }
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////

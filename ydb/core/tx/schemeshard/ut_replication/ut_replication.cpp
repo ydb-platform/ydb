@@ -780,10 +780,14 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
     struct TCdcAttachmentFixture {
         TTestBasicRuntime Runtime;
 <<<<<<< HEAD
+<<<<<<< HEAD
         TTestEnv Env{Runtime, TTestEnvOptions().InitYdbDriver(true).EnableProtoSourceIdInfo(true)};
 =======
         TTestEnv Env{Runtime, TTestEnvOptions().InitYdbDriver(true).EnableProtoSourceIdInfo(true).EnableCdcKeyRangeHeartbeats(true)};
 >>>>>>> 1b37033c601 ([KIKIMR-27673] [2/6] Attach a disabled CDC feed to topic replication (#60226))
+=======
+        TTestEnv Env{Runtime, TTestEnvOptions().InitYdbDriver(true).EnableProtoSourceIdInfo(true)};
+>>>>>>> 1ff5e2104be (Use the release changefeed heartbeat settings)
         const ui64 SchemeShard = TTestTxConfig::SchemeShard;
         ui64 TxId = 100;
         NKikimr::TPathId Owner;
@@ -1010,6 +1014,7 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
     }
 
 <<<<<<< HEAD
+<<<<<<< HEAD
 =======
     Y_UNIT_TEST(CdcTopicAttachmentRejectsKeyRangeHeartbeats) {
         TCdcAttachmentFixture test(R"(
@@ -1026,6 +1031,8 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
     }
 
 >>>>>>> 1b37033c601 ([KIKIMR-27673] [2/6] Attach a disabled CDC feed to topic replication (#60226))
+=======
+>>>>>>> 1ff5e2104be (Use the release changefeed heartbeat settings)
     Y_UNIT_TEST(ConsumerAlterOnRunningCdcMirror) {
         TCdcAttachmentFixture test;
         // Exercise SchemeShard while the topic is configured to mirror, without connecting to a source.

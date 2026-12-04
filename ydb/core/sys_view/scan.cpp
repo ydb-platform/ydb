@@ -118,6 +118,11 @@ public:
                 ScanActorId = Register(actor.Release());
                 CurrentRange += 1;
             } else {
+                if (Ranges.empty()) {
+                    auto batch = MakeHolder<NKqp::TEvKqpCompute::TEvScanData>(ScanId, ack->Get()->Generation);
+                    batch->Finished = true;
+                    Send(OwnerId, batch.Release());
+                }
                 PassAway();
                 return;
             }

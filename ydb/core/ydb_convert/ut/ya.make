@@ -27,5 +27,6 @@ PEERDIR(
 END()
 
 RECURSE(
+    external_data_source
     permissions
 )

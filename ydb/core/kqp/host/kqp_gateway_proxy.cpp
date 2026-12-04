@@ -1425,8 +1425,7 @@ public:
             return tablePromise.GetFuture();
         }
 
-        TPathId generatedColumnTableId;
-        ui64 generatedColumnTableVersion = 0;
+        TTableId generatedColumnTable;
         if (AnyOf(req.add_columns(), [](const auto& column) {
             return column.HasDefaultFromExpression() && !column.GetDefaultFromExpression().GetWritable();
         })) {
@@ -1435,14 +1434,13 @@ public:
                 return MakeFuture(ResultFromIssues<TGenericResult>(TIssuesIds::KIKIMR_BAD_REQUEST,
                     "Add a VIRTUAL GENERATED column in a separate query after creating the table.", {}));
             }
-            generatedColumnTableId = TPathId(table.PathId.OwnerId(), table.PathId.TableId());
-            generatedColumnTableVersion = table.SchemaVersion;
+            generatedColumnTable = TTableId(table.PathId.OwnerId(), table.PathId.TableId(), table.SchemaVersion);
         }
 
         auto profilesFuture = Gateway->GetTableProfiles();
         auto sessionCtx = SessionCtx;
         profilesFuture.Subscribe(
-            [tablePromise, sessionCtx, generatedColumnTableId, generatedColumnTableVersion, alterReq = std::move(req), buildSettings = std::move(buildSettings)](
+            [tablePromise, sessionCtx, generatedColumnTable, alterReq = std::move(req), buildSettings = std::move(buildSettings)](
                 const TFuture<IKqpGateway::TKqpTableProfilesResult> &future) mutable {
                 auto profilesResult = future.GetValue();
                 if (!profilesResult.Success()) {
@@ -1468,8 +1466,8 @@ public:
                     return;
                 }
 
-                if (generatedColumnTableVersion) {
-                    NSchemeHelpers::SetAlterTableVersionGuard(modifyScheme, generatedColumnTableId, generatedColumnTableVersion);
+                if (generatedColumnTable.SchemaVersion) {
+                    NSchemeHelpers::SetAlterTableVersionGuard(modifyScheme, generatedColumnTable.PathId, generatedColumnTable.SchemaVersion);
                 }
 
                 if (buildSettings.has_column_build_operation()) {

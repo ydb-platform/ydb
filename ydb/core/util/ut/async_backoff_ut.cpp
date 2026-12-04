@@ -33,6 +33,15 @@ struct TBackoffActor : TAsyncTestActor {
     {}
 };
 
+struct TBackoffTestRuntime : TAsyncTestActorRuntime {
+    void AdvanceWithoutPublishing(TDuration delta) {
+        const auto published = GetActorSystem(0)->Monotonic();
+        AdvanceCurrentTime(delta);
+        // Keep the worker's scheduler sample at its previous tick.
+        AtomicStore(GetRawNode(0)->ActorSystemMonotonic, published.MicroSeconds());
+    }
+};
+
 struct TFixture {
     static constexpr TDuration RequestTimeout = TDuration::Seconds(10);
 
@@ -41,7 +50,7 @@ struct TFixture {
     size_t Admitted = 0;
     size_t ScheduledWakeups = 0;
     TAsyncTestActor::TState State;
-    TAsyncTestActorRuntime Runtime;
+    TBackoffTestRuntime Runtime;
     TBackoffActor* const Owner;
     TAsyncBackoff& Backoff = Owner->Backoff;
     TAsyncTestActorRuntime::TAsyncActorOperations Actor;
@@ -248,14 +257,14 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 3u);
     }
 
-    Y_UNIT_TEST_TWIN(FailedProbeWakesOnlyTheTimerOwner, CallerLimited) {
+    Y_UNIT_TEST_TWIN(FailedProbeAtCallerDeadlineExpiresShortWaiters, CallerLimited) {
         TFixture f;
         f.FailNewCall();
         const auto due = f.Backoff.GetNextAllowedAt();
         f.Wait(TFixture::RequestTimeout, CallerLimited ? due + TDuration::MilliSeconds(25) : TMonotonic::Max());
         f.AdvanceTo(due);
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1);
-        f.Wait(); // Owns the timer for the outstanding probe.
+        f.Wait();
         size_t expired = 0;
         const auto shortDeadline = f.Runtime.GetCurrentMonotonicTime() + TDuration::MilliSeconds(10);
         for (size_t i = 0; i < 20; ++i) {
@@ -266,7 +275,7 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
             });
         }
 
-        // The probe failure wakes the shared timer owner at the caller deadline.
+        // Process the failure at the caller deadline before delivering its timer.
         f.Runtime.AdvanceCurrentTime(TDuration::MilliSeconds(10));
         f.Actor.RunSync([&] { f.Take().OnError(); });
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
@@ -326,24 +335,31 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         }
     }
 
-    Y_UNIT_TEST(CancellingTheTimerWaiterTransfersTheWakeup) {
+    Y_UNIT_TEST(CancellingWaitersReusesTheScheduledCooldownWakeup) {
         TFixture f;
         f.FailNewCall();
-        TAsyncCancellationScope cancel;
-        bool cancelled = false;
-        f.Actor.RunAsync([&]() -> async<void> {
-            cancelled = !(co_await cancel.Wrap([&]() -> async<void> {
-                auto admission = co_await f.Backoff.Wait(TFixture::RequestTimeout);
-                admission.ReleaseUnused();
-                UNIT_FAIL("cancelled waiter was admitted");
-            }));
-        });
+        TAsyncCancellationScope callers[32];
+        size_t cancelled = 0;
+        for (auto& scope : callers) {
+            f.Actor.RunAsync([&]() -> async<void> {
+                if (!(co_await scope.Wrap([&]() -> async<void> {
+                    auto admission = co_await f.Backoff.Wait(TFixture::RequestTimeout);
+                    admission.ReleaseUnused();
+                    UNIT_FAIL("cancelled waiter was admitted");
+                }))) {
+                    ++cancelled;
+                }
+            });
+        }
         f.Wait();
-        f.Actor.RunSync([&] { cancel.Cancel(); });
-        UNIT_ASSERT(cancelled);
+        for (auto& scope : callers) {
+            f.Actor.RunSync([&] { scope.Cancel(); });
+        }
+        UNIT_ASSERT_VALUES_EQUAL(cancelled, 32u);
+        UNIT_ASSERT_VALUES_EQUAL(f.ScheduledWakeups, 1u);
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 0u);
         f.AdvanceTo(f.Backoff.GetNextAllowedAt());
-        UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1);
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
     }
 
     Y_UNIT_TEST(CancelAfterNotificationHandsReservationToSurvivor) {
@@ -454,7 +470,7 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         const auto latest = due + (FullBudget ? TFixture::RequestTimeout : TDuration::MilliSeconds(9900));
         for (auto deadline : {first, latest, second}) {
             if (NewArrivalAtBoundary && deadline == second) {
-                // A new call arrives before the timer owner handles the wakeup.
+                // A new call arrives before the scheduled wakeup is delivered.
                 f.Runtime.AdvanceCurrentTime(due - f.Runtime.GetCurrentMonotonicTime());
             }
             f.Actor.RunAsync([&, deadline]() -> async<void> {
@@ -487,7 +503,7 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 2u);
     }
 
-    Y_UNIT_TEST_TWIN(NewArrivalCannotOvertakeTheTimerOwner, EqualDeadline) {
+    Y_UNIT_TEST_TWIN(NewArrivalCannotOvertakeThePreferredWaiter, EqualDeadline) {
         TFixture f;
         f.FailNewCall();
         const auto due = f.Backoff.GetNextAllowedAt();
@@ -501,22 +517,22 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         UNIT_ASSERT_VALUES_EQUAL(f.Pending.front().GetDeadline(), latest);
     }
 
-    Y_UNIT_TEST(RetryCannotOvertakeANotifiedWaiter) {
+    Y_UNIT_TEST(NewArrivalCannotOvertakeANotifiedWaiter) {
         TFixture f;
         f.FailNewCall();
         const auto due = f.Backoff.GetNextAllowedAt();
+        f.Wait();
+        f.AdvanceTo(due);
+        f.Wait(); // Preferred waiter while the first probe is in flight.
         f.Actor.RunAsync([&]() -> async<void> {
+            f.Take().ReleaseUnused();
+            // The preferred waiter is runnable but has not resumed yet.
             co_await f.Waiters.Wrap([&]() -> async<void> {
-                UNIT_ASSERT_EXCEPTION((co_await f.Backoff.Wait(TFixture::RequestTimeout, due)).ReleaseUnused(),
-                    TAsyncBackoff::TWaitTimeout);
-                // The expired timer owner retries before the notified waiter resumes.
                 f.Pending.push_back(co_await f.Backoff.Wait(TFixture::RequestTimeout, due + TDuration::Seconds(1)));
                 ++f.Admitted;
             });
         });
-        f.Wait();
-        f.AdvanceTo(due);
-        UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 2u);
         UNIT_ASSERT_VALUES_EQUAL(f.Pending.front().GetDeadline(), due + TFixture::RequestTimeout);
     }
 
@@ -539,6 +555,40 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 0u);
         f.AdvanceTo(f.Backoff.GetNextAllowedAt());
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
+    }
+
+    Y_UNIT_TEST(CallerExpiresBetweenSchedulerTicks) {
+        TFixture f;
+        const auto deadline = f.Runtime.GetCurrentMonotonicTime() + TDuration::MicroSeconds(1);
+        f.Runtime.AdvanceWithoutPublishing(TDuration::MicroSeconds(1));
+        bool timedOut = false;
+        f.Actor.RunAsync([&]() -> async<void> {
+            try {
+                (co_await f.Backoff.Wait(TFixture::RequestTimeout, deadline)).ReleaseUnused();
+            } catch (const TAsyncBackoff::TWaitTimeout&) {
+                timedOut = true;
+            }
+        });
+        UNIT_ASSERT(timedOut);
+    }
+
+    Y_UNIT_TEST(ProbeSuccessBetweenSchedulerTicksPreservesCooldown) {
+        TFixture f;
+        f.FailNewCall();
+        f.Wait();
+        f.Wait();
+        f.Wait();
+        f.AdvanceTo(f.Backoff.GetNextAllowedAt());
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
+        const auto expiry = f.Pending.front().GetDeadline();
+        f.AdvanceTo(expiry - TDuration::MicroSeconds(1));
+        f.Runtime.AdvanceWithoutPublishing(TDuration::MicroSeconds(1));
+        f.Actor.RunSync([&] { f.Take().OnSuccess(); });
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
+        const auto retryAt = f.Backoff.GetNextAllowedAt();
+        UNIT_ASSERT_GT(retryAt, expiry);
+        f.AdvanceTo(retryAt);
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 2u);
     }
 
     Y_UNIT_TEST(ExpiredDeadlineThrowsBeforeAdmittingAHealthyCall) {
@@ -646,6 +696,28 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 0u);
     }
 
+    Y_UNIT_TEST(CoroutineLocalBackoffCanRetireBeforeItsWakeup) {
+        TFixture f;
+        TAsyncCancellationScope cancel;
+        TMonotonic due;
+        bool retired = false;
+        f.Actor.RunAsync([&]() -> async<void> {
+            TAsyncBackoff local;
+            (co_await local.Wait(TFixture::RequestTimeout)).OnError();
+            due = local.GetNextAllowedAt();
+            co_await cancel.Wrap([&]() -> async<void> {
+                (co_await local.Wait(TFixture::RequestTimeout)).ReleaseUnused();
+                UNIT_FAIL("cancelled waiter was admitted");
+            });
+            retired = true;
+        });
+        f.Actor.RunSync([&] { cancel.Cancel(); });
+        UNIT_ASSERT(retired);
+        f.AdvanceTo(due);
+        f.Wait();
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
+    }
+
     Y_UNIT_TEST(ActorDeathDisarmsLateWakeups) {
         TFixture f;
         f.FailNewCall();
@@ -704,7 +776,7 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 2);
     }
 
-    Y_UNIT_TEST(ExpiredWaiterHandsCooldownTimerToNextWaiter) {
+    Y_UNIT_TEST(EqualDeadlineWaitersExpireDuringCooldown) {
         TFixture f;
         f.FailNewCall();
         const auto due = f.Backoff.GetNextAllowedAt();
@@ -725,7 +797,7 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
     }
 
-    Y_UNIT_TEST(BulkDeadlineExpiryHandsTimerToSurvivingCaller) {
+    Y_UNIT_TEST(BulkDeadlineExpiryPreservesSurvivorAdmission) {
         for (const size_t callers : {512, 4096}) {
             TFixture f(TDuration::Seconds(20), TDuration::Seconds(20));
             f.FailNewCall();
@@ -741,8 +813,7 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
                     ++expired;
                 });
             }
-            // This caller must take over after every shorter-lived caller has
-            // expired, without losing the only cooldown timer.
+            // This caller still needs recovery after the shorter outer waits expire.
             f.Wait();
             f.AdvanceTo(deadline);
             UNIT_ASSERT_VALUES_EQUAL(expired, callers);

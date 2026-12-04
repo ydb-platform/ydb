@@ -1,12 +1,21 @@
 #include "async_backoff.h"
 
 #include <ydb/library/actors/async/continuation.h>
-#include <ydb/library/actors/async/timeout.h>
+#include <ydb/library/actors/core/actorsystem.h>
+#include <ydb/library/actors/core/events.h>
 #include <util/generic/scope.h>
 
 #include <utility>
 
 namespace NKikimr {
+
+namespace {
+
+NActors::TMonotonic MonotonicNow() {
+    return NActors::TActivationContext::ActorSystem()->MonotonicNow();
+}
+
+} // namespace
 
 namespace NPrivate {
 
@@ -82,9 +91,35 @@ struct TAsyncBackoff::TWaiter {
     TWaiters::iterator Position;
 };
 
+// The event and the backoff each hold a reference until delivery, replacement
+// or teardown. Only delivery on the owning actor may dereference Owner.
+struct TAsyncBackoff::TTimer final : TThrRefBase, NActors::TActorRunnableItem::TImpl<TTimer> {
+    TAsyncBackoff* Owner;
+    const NActors::TMonotonic Deadline;
+
+    TTimer(TAsyncBackoff* owner, NActors::TMonotonic deadline)
+        : Owner(owner)
+        , Deadline(deadline)
+    {}
+
+    void DoRun(NActors::IActor* actor) noexcept {
+        if (actor && Owner) {
+            Owner->Timer.Reset();
+            Owner->WakeNextWaiter();
+        }
+        UnRef();
+    }
+};
+
 TAsyncBackoff::TAsyncBackoff(TDuration initialDelay, TDuration maxDelay)
     : Backoff(initialDelay, maxDelay)
 {
+}
+
+TAsyncBackoff::~TAsyncBackoff() {
+    if (Timer) {
+        Timer->Owner = nullptr;
+    }
 }
 
 TAsyncBackoff::TAdmission::TAdmission(TAsyncBackoff& owner, ui64 version, NActors::TMonotonic deadline) noexcept
@@ -117,11 +152,12 @@ NActors::async<TAsyncBackoff::TAdmission> TAsyncBackoff::Wait(TDuration requestT
     waiter.Position = Waiters.end();
     Y_DEFER {
         if (waiter.Position != Waiters.end()) {
+            const bool wasFirst = waiter.Position == Waiters.begin();
             Waiters.erase(waiter.Position);
-        }
-        // A notified caller may expire or be cancelled before it takes over the timer.
-        if (NActors::TlsActivationContext && !TimerAt && !Waiters.empty()) {
-            Waiters.begin()->second->Ready.NotifyOne();
+            if (wasFirst && NActors::TlsActivationContext) {
+                // A notified caller may leave before it takes its admission.
+                WakeNextWaiter();
+            }
         }
     };
     for (;;) {
@@ -129,13 +165,12 @@ NActors::async<TAsyncBackoff::TAdmission> TAsyncBackoff::Wait(TDuration requestT
         // turn. TAwaiterProxy unwinds an already-cancelled caller before it starts
         // this continuation because it has await_cancel and no await_cancelled.
         co_await NActors::WithAsyncContinuation<void>([](auto resume) { resume.Resume(); });
-        const auto now = NActors::TActivationContext::Monotonic();
+        const auto now = MonotonicNow();
         if (now >= deadline) {
             ythrow TWaitTimeout() << "Backoff admission deadline exceeded";
         }
         if (!Backoff.IsHealthy() && waiter.Position == Waiters.end()) {
-            // Keep the timer owner and notified callers in the same queue until
-            // admission, expiry or cancellation, so newcomers see every candidate.
+            // Notified callers stay in the queue until admission, expiry or cancellation.
             waiter.Position = Waiters.emplace(deadline, &waiter);
         }
         if (Backoff.IsHealthy() || waiter.Position == Waiters.begin()) {
@@ -144,7 +179,13 @@ NActors::async<TAsyncBackoff::TAdmission> TAsyncBackoff::Wait(TDuration requestT
                 co_return TAdmission(*this, *version, now + budget);
             }
         }
-        co_await WaitForChange(waiter, now);
+        ExpireWaiters(now);
+        if (now >= Backoff.GetNextAllowedAt()) {
+            WakeNextWaiter();
+        } else {
+            ScheduleWakeup(Min(Backoff.GetNextAllowedAt(), Waiters.rbegin()->first));
+        }
+        co_await waiter.Ready.Wait();
     }
 }
 
@@ -157,48 +198,46 @@ void TAsyncBackoff::ExpireWaiters(NActors::TMonotonic deadline) {
     }
 }
 
-NActors::async<void> TAsyncBackoff::WaitForChange(TWaiter& waiter, NActors::TMonotonic now) {
-    if (TimerAt) {
-        if (waiter.Position->first < *TimerAt) {
-            TimerChanged.NotifyOne();
-        }
-    } else if (now >= Backoff.GetNextAllowedAt() && waiter.Position != Waiters.begin()) {
-        // A shorter-lived timer owner woke at the recovery boundary.
+void TAsyncBackoff::WakeNextWaiter() {
+    if (!Waiters.empty()) {
         Waiters.begin()->second->Ready.NotifyOne();
-    } else {
-        ExpireWaiters(now);
-        const auto wakeAt = Min(Backoff.GetNextAllowedAt(), Waiters.rbegin()->first);
-        TimerAt = wakeAt;
-        Y_DEFER { TimerAt.reset(); };
-        co_await NActors::WithDeadline(wakeAt, [this]() -> NActors::async<void> {
-            co_await TimerChanged.Wait();
-        });
-        ExpireWaiters(NActors::TActivationContext::Monotonic());
-        co_return;
     }
-    co_await waiter.Ready.Wait();
+}
+
+void TAsyncBackoff::ScheduleWakeup(NActors::TMonotonic deadline) {
+    if (Timer) {
+        // An earlier wakeup can recheck the queue, even if its caller left.
+        if (Timer->Deadline <= deadline) {
+            return;
+        }
+        Timer->Owner = nullptr;
+    }
+    Timer = MakeIntrusive<TTimer>(this, deadline);
+    Timer->Ref(); // consumed by DoRun on delivery or event destruction
+    using TEvWakeup = NActors::TEvents::TEvResumeRunnable;
+    NActors::TActivationContext::Schedule(deadline, new NActors::IEventHandle(
+        NActors::TActivationContext::AsActorContext().SelfID, {}, new TEvWakeup(Timer.Get()), TEvWakeup::EventFlags));
 }
 
 void TAsyncBackoff::TAdmission::ReleaseUnused() noexcept {
-    if (auto* owner = Finish(); owner && owner->Backoff.ReleaseUnused(Version, NActors::TActivationContext::Monotonic())) {
-        owner->TimerChanged.NotifyOne();
+    if (auto* owner = Finish(); owner && owner->Backoff.ReleaseUnused(Version, MonotonicNow())) {
+        owner->WakeNextWaiter();
     }
 }
 
 void TAsyncBackoff::TAdmission::OnError() noexcept {
     if (auto* owner = Finish()) {
-        const auto update = owner->Backoff.OnFailure(Version, NActors::TActivationContext::Monotonic());
+        const auto update = owner->Backoff.OnFailure(Version, MonotonicNow());
         if (update == NPrivate::TSharedBackoff::EUpdate::Applied) {
-            owner->TimerChanged.NotifyOne();
+            owner->WakeNextWaiter();
         }
     }
 }
 
 void TAsyncBackoff::TAdmission::OnSuccess() noexcept {
     if (auto* owner = Finish()) {
-        const auto update = owner->Backoff.OnSuccess(Version, NActors::TActivationContext::Monotonic());
+        const auto update = owner->Backoff.OnSuccess(Version, MonotonicNow());
         if (update == NPrivate::TSharedBackoff::EUpdate::Applied && owner->Backoff.GetVersion() != Version) {
-            owner->TimerChanged.NotifyOne();
             for (const auto& entry : owner->Waiters) {
                 entry.second->Ready.NotifyOne();
             }

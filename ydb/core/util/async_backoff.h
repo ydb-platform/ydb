@@ -5,6 +5,8 @@
 #include <ydb/library/actors/async/event.h>
 #include <ydb/library/actors/core/monotonic.h>
 
+#include <util/generic/noncopyable.h>
+#include <util/generic/ptr.h>
 #include <util/generic/yexception.h>
 
 #include <functional>
@@ -54,7 +56,7 @@ private:
 // recovery probe goes to the waiter with the latest caller deadline (FIFO for
 // equal deadlines). Its success releases all waiters with time remaining.
 // Delays have millisecond precision. initialDelay must be at least 1 ms.
-class TAsyncBackoff {
+class TAsyncBackoff : private TNonCopyable {
 public:
     class TWaitTimeout : public yexception {};
 
@@ -91,6 +93,7 @@ public:
 
     explicit TAsyncBackoff(TDuration initialDelay = TBackoff::DefaultInitialDelay,
                            TDuration maxDelay = TBackoff::DefaultMaxDelay);
+    ~TAsyncBackoff();
 
     // requestTimeout starts at admission. The optional caller deadline caps both
     // waiting and the RPC. Wait throws TWaitTimeout if that deadline expires first.
@@ -102,15 +105,16 @@ public:
 
 private:
     struct TWaiter;
+    struct TTimer;
     using TWaiters = std::multimap<NActors::TMonotonic, TWaiter*, std::greater<>>;
 
     void ExpireWaiters(NActors::TMonotonic deadline);
-    NActors::async<void> WaitForChange(TWaiter& waiter, NActors::TMonotonic now);
+    void WakeNextWaiter();
+    void ScheduleWakeup(NActors::TMonotonic deadline);
 
     NPrivate::TSharedBackoff Backoff;
     TWaiters Waiters;
-    NActors::TAsyncEvent TimerChanged;
-    std::optional<NActors::TMonotonic> TimerAt;
+    TIntrusivePtr<TTimer> Timer;
 };
 
 } // namespace NKikimr

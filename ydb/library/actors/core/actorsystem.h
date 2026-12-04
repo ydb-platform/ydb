@@ -62,6 +62,10 @@ namespace NActors {
         virtual void Start() = 0;
         virtual void PrepareStop() = 0;
         virtual void Stop() = 0;
+
+        // Sample the clock used for currentMonotonic without waiting for scheduler publication.
+        // Schedulers that use a virtual clock override this with the same time source.
+        virtual TMonotonic MonotonicNow() const { return TMonotonic::Now(); }
     };
 
     struct TActorSetupCmd {
@@ -315,6 +319,10 @@ namespace NActors {
 
         TMonotonic Monotonic() const {
             return TMonotonic::MicroSeconds(RelaxedLoad(&CurrentMonotonic));
+        }
+
+        TMonotonic MonotonicNow() const {
+            return Scheduler->MonotonicNow();
         }
 
         template <typename T>

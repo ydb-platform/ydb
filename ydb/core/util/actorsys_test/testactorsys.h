@@ -52,6 +52,10 @@ class TTestActorSystem {
             , NodeId(nodeId)
         {}
 
+        TMonotonic MonotonicNow() const override {
+            return TMonotonic::MicroSeconds(Context->GetClock().MicroSeconds());
+        }
+
         void Prepare(TActorSystem* /*actorSystem*/, volatile ui64 *currentTimestamp, volatile ui64 *currentMonotonic) override {
             CurrentTimestampPtr = currentTimestamp;
             CurrentMonotonicPtr = currentMonotonic;

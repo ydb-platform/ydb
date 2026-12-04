@@ -85,7 +85,7 @@ Y_UNIT_TEST(PoolsAndSizes) {
         UNIT_ASSERT_VALUES_EQUAL(probe.Allocations[index], 5);
         UNIT_ASSERT_VALUES_EQUAL(probe.Frees[index], 5);
     }
-    MKQLFreeWithSize(nullptr, 0, EMemorySubPool::Default);
+    MKQLFreeWithSize(/*mem=*/nullptr, 0, EMemorySubPool::Default);
     UNIT_ASSERT_VALUES_EQUAL(probe.Frees[0], 5);
 }
 
@@ -117,7 +117,7 @@ Y_UNIT_TEST(NestedScopesAndDelayedFree) {
     TScopedAlloc outer(__LOCATION__, outerProbe.MakeApi());
     void* memory = MKQLAllocWithSize(16, EMemorySubPool::Temporary);
     {
-        TScopedAlloc inner(__LOCATION__, innerProbe.MakeApi(), TAlignedPagePoolCounters(), false);
+        TScopedAlloc inner(__LOCATION__, innerProbe.MakeApi(), TAlignedPagePoolCounters(), /*initiallyAcquired=*/false);
         inner.Acquire();
         void* innerMemory = MKQLAllocWithSize(32, EMemorySubPool::Default);
         inner.Release();
@@ -152,7 +152,7 @@ Y_UNIT_TEST(ForwardToOuterAllocator) {
 
 Y_UNIT_TEST(ChainedScopeKeepsCurrentAllocator) {
     TScopedAlloc outer(__LOCATION__);
-    TScopedAlloc child(__LOCATION__, MakeAllocatorApi(outer), TAlignedPagePoolCounters(), false);
+    TScopedAlloc child(__LOCATION__, MakeAllocatorApi(outer), TAlignedPagePoolCounters(), /*initiallyAcquired=*/false);
     UNIT_ASSERT(child.UsesNativeParent());
     child.Acquire();
     UNIT_ASSERT_VALUES_EQUAL(TlsAllocState, &outer.Ref());
@@ -186,7 +186,7 @@ Y_UNIT_TEST(CaughtExceptionMarksAllocatorTracking) {
             otherAllocator = MakeHolder<TScopedAlloc>(__LOCATION__);
         }
         try {
-            throw 42;
+            ythrow yexception() << "allocator exception tracking";
         } catch (...) {
             api.OnException(api.Context);
         }

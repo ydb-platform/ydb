@@ -47,9 +47,11 @@ namespace NKikimr::NMiniKQL {
         #define MKQL_ALLOCATOR_MODE MKQL_ALLOCATOR_MODE_RUNTIME
     #endif
 #endif
+// NOLINTBEGIN(misc-redundant-expression): the configured macro must match one of the supported modes.
 static_assert(MKQL_ALLOCATOR_MODE == MKQL_ALLOCATOR_MODE_RUNTIME ||
               MKQL_ALLOCATOR_MODE == MKQL_ALLOCATOR_MODE_NATIVE_ONLY ||
               MKQL_ALLOCATOR_MODE == MKQL_ALLOCATOR_MODE_API_ONLY);
+// NOLINTEND(misc-redundant-expression)
 
 const ui64 MKQL_ALIGNMENT = 16;
 
@@ -282,7 +284,7 @@ class TScopedAlloc {
 public:
     explicit TScopedAlloc(const TSourceLocation& location,
                           const TAlignedPagePoolCounters& counters = TAlignedPagePoolCounters(), bool initiallyAcquired = true)
-        : TScopedAlloc(location, counters, initiallyAcquired, nullptr)
+        : TScopedAlloc(location, counters, initiallyAcquired, /*allocatorApi=*/nullptr)
     {
     }
 
@@ -490,6 +492,7 @@ inline void* MKQLAllocFastWithSize(size_t sz, TAllocState* state, const EMemoryS
     if (state->UsesAllocatorApi()) {
         auto* memory = state->AllocatorApi.Allocate(sz, static_cast<EAllocatorPoolV1>(mPool));
         if (!memory) {
+            // NOLINTNEXTLINE(hicpp-exception-baseclass): must bypass std::exception handlers in UDFs.
             throw TMemoryLimitExceededException();
         }
         return memory;
@@ -554,6 +557,7 @@ inline void* MKQLAllocWithSize(size_t sz, const EMemorySubPool mPool, const TAll
         Y_ABORT_UNLESS(api.Allocate, "No allocator attached or allocator service installed");
         auto* memory = api.Allocate(sz, static_cast<EAllocatorPoolV1>(mPool));
         if (!memory) {
+            // NOLINTNEXTLINE(hicpp-exception-baseclass): must bypass std::exception handlers in UDFs.
             throw TMemoryLimitExceededException();
         }
         return memory;

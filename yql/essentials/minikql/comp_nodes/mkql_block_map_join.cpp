@@ -711,8 +711,7 @@ private:
         auto& blockStorage = *static_cast<TBlockStorage*>(BlockStorage_.GetResource());
 
         ui64 keyHash = 0;
-        for (size_t i = 0; i < KeyColumns_.size(); i++) {
-            const ui32 keyColumn = KeyColumns_[i];
+        for (const ui32 keyColumn : KeyColumns_) {
             auto item = blockStorage.GetItemFromBlock(block, keyColumn, offset);
             if (!item) {
                 return {};

@@ -887,7 +887,7 @@ public:
         // compiled one, and never an intermediate one.
         auto codegen = NYql::NCodegen::ICodegen::MakeShared(NYql::NCodegen::ETarget::Native);
         for (const auto callback : PatternNodes_->GetFunctionRegistry().GetUnwindFrameCallbacks()) {
-            codegen->AddUnwindFrameCallback(callback, nullptr);
+            codegen->AddUnwindFrameCallback(callback, /*context=*/nullptr);
         }
         NYql::NCodegen::TCompileStats compileStats;
 

@@ -27,8 +27,8 @@ IWorker::TExceptionMessageHandler IWorker::GetExceptionMessageHandler() const {
             const auto message = CurrentExceptionMessage();
             return consume(message.data(), message.size());
         } catch (...) {
-            static constexpr char message[] = "Could not allocate error diagnostic";
-            return consume(message, sizeof(message) - 1);
+            static constexpr char Message[] = "Could not allocate error diagnostic";
+            return consume(Message, sizeof(Message) - 1);
         }
     };
 }

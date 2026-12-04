@@ -6,7 +6,9 @@
     #include <contrib/libs/libunwind/include/libunwind.h>
 
 // libunwind exposes section registration only through its internal extension header.
+// NOLINTNEXTLINE(readability-identifier-naming): external libunwind symbol.
 extern "C" void __unw_add_dynamic_eh_frame_section(unw_word_t address);
+// NOLINTNEXTLINE(readability-identifier-naming): external libunwind symbol.
 extern "C" void __unw_remove_dynamic_eh_frame_section(unw_word_t address);
 #endif
 

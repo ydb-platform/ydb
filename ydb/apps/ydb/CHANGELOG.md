@@ -1,3 +1,6 @@
+
+* Added `ydb admin database data-read-only` and `ydb admin database data-read-write` commands to enable data-read-only mode, wait for outstanding updates and CDC delivery to topics, and resume database modifications. Both commands wait for completion and support a client `--timeout`.
+
 * Include external data sources when expanding objects for `export s3`, `export nfs`, and `import s3`.
 
 ## 2.36.0 ##

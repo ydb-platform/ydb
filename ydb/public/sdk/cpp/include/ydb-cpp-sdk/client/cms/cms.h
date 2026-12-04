@@ -3,6 +3,7 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/driver/driver.h>
 
 #include <map>
+#include <optional>
 
 namespace Ydb::Cms {
     class CreateDatabaseRequest;
@@ -210,6 +211,11 @@ struct TAlterDatabaseSettings : public TOperationRequestSettings<TAlterDatabaseS
 
     // Empty value drops the attribute.
     FLUENT_SETTING(TAttributes, AlterAttributes);
+
+    // Enable before replication switchover to block schema changes and row-table writes; reads remain available.
+    // Success means accepted updates finished and CDC reached source topics, not that a replica applied them.
+    // false resumes writes; omission keeps the mode. Cannot be combined with other database changes.
+    FLUENT_SETTING_OPTIONAL(bool, DataReadOnly);
 };
 
 class TCmsClient {

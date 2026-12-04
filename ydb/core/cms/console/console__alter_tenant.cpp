@@ -71,6 +71,16 @@ public:
             return true;
         }
 
+        if (Self->IsDatabaseReadOnlyPending(Tenant)) {
+            return Error(Ydb::StatusIds::UNAVAILABLE, "Database data_read_only operation is in progress", ctx);
+        }
+        if (Tenant->DataReadOnlyEpoch) {
+            const auto& readOnly = Self->DatabaseReadOnlyOperations.at(Tenant->DataReadOnlyEpoch);
+            if (readOnly.GetDataReadOnly() || readOnly.GetStatus() != Ydb::StatusIds::SUCCESS) {
+                return Error(Ydb::StatusIds::PRECONDITION_FAILED, "Disable data_read_only before altering the database", ctx);
+            }
+        }
+
         // Check generation.
         if (rec.generation() && rec.generation() != Tenant->Generation)
             return Error(Ydb::StatusIds::BAD_REQUEST,

@@ -250,10 +250,23 @@ message AlterDatabaseRequest {
     ScaleRecommenderPolicies scale_recommender_policies = 13;
     // Storage units to deallocate
     repeated StorageUnits storage_units_to_remove = 14;
+
+    // Enable before replication switchover to block schema changes and row-table writes; reads remain available.
+    // Success means accepted updates finished and CDC reached source topics, not that a replica applied them.
+    // false resumes writes; omission keeps the mode. Cannot be combined with other database changes.
+    optional bool data_read_only = 15;
 }
 
 message AlterDatabaseResponse {
     Ydb.Operations.Operation operation = 1;
+}
+
+// Operation.metadata for an unfinished data_read_only mode transition.
+// Diagnostics are best-effort and become available again after Console recovery.
+message DatabaseReadOnlyMetadata {
+    // Human-readable progress: current stage and reasons for waiting, such as unfinished updates or CDC delivery.
+    // The format may change; use operation.ready and operation.status to determine completion and outcome.
+    string details = 1;
 }
 
 // List all databases known by CMS.

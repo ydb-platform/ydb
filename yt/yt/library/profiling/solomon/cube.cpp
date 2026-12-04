@@ -952,6 +952,56 @@ void TCube<T>::DumpCube(NProto::TCube *cube, const std::vector<TTagIdList>& extr
 }
 
 template <class T>
+void TCube<T>::ReconfigureWindowSize(int newWindowSize)
+{
+    TProjectionHashSet newProjections;
+    newProjections.reserve(Projections_.size());
+
+    for (const auto& projection : Projections_) {
+        auto newProjection = NewWithExtraSpace<TProjection>(
+            TProjection::GetExtraSpaceSize(newWindowSize),
+            projection->TagIds,
+            newWindowSize);
+        newProjection->Rollup = projection->Rollup;
+        newProjection->LastNonZeroIteration = projection->LastNonZeroIteration;
+        newProjection->UsageCount = projection->UsageCount;
+
+        const auto& oldValues = projection->Values();
+        auto newValues = newProjection->Values();
+        const auto& oldHasValue = projection->HasValue();
+        auto newHasValue = newProjection->HasValue();
+
+        for (auto iteration = std::max<i64>(0, NextIteration_ - WindowSize_); iteration < NextIteration_; ++iteration) {
+            auto oldIndex = GetIndex(iteration);
+            if (iteration < NextIteration_ - newWindowSize) {
+                newProjection->Rollup += oldValues[oldIndex];
+            } else {
+                auto newIndex = iteration % newWindowSize;
+                newValues[newIndex] = oldValues[oldIndex];
+                newHasValue.Set(newIndex, oldHasValue[oldIndex]);
+            }
+        }
+
+        newProjections.insert(newProjection);
+    }
+
+    Projections_ = std::move(newProjections);
+    WindowSize_ = newWindowSize;
+    Index_ = NextIteration_ == 0 ? 0 : GetIndex(NextIteration_ - 1);
+    BaseIteration_ = NextIteration_ - (NextIteration_ % WindowSize_);
+}
+
+template <class T>
+void TCube<T>::RebindProjectionCookie(TProjectionCookie& cookie) const
+{
+    YT_VERIFY(cookie.OwnerCubeId_ == CubeId_);
+
+    for (auto& projection : cookie.Projections_) {
+        projection = *GetIteratorOrCrash(Projections_, projection->TagIds);
+    }
+}
+
+template <class T>
 void TCube<T>::DumpCube(NProto::TCube *cube, const TTagIdList& extraTagIds) const
 {
     for (const auto& windowPtr : Projections_) {

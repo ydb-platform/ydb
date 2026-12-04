@@ -89,6 +89,40 @@ TDuration GetGridStepOrThrow(const TSolomonExporterConfig& config, const std::op
     return it->second->GridStep.value_or(config.GridStep);
 }
 
+std::function<bool(TStringBuf)> ApplyMetricsAllowDenyRuleToFilter(
+    std::function<bool(TStringBuf)>&& filter,
+    const TSolomonExporterMetricsAllowDenyRule& rule)
+{
+    auto& prefixes = !rule.AllowPrefixes.empty() ? rule.AllowPrefixes : rule.DenyPrefixes;
+    bool shouldPreserve = !rule.AllowPrefixes.empty();
+    return [=, originalFilter{std::move(filter)}] (TStringBuf sensorName) {
+        for (const auto& prefix : prefixes) {
+            if (sensorName.StartsWith(prefix)) {
+                return shouldPreserve && originalFilter(sensorName);
+            }
+        }
+        return !shouldPreserve && originalFilter(sensorName);
+    };
+}
+
+std::function<bool(TStringBuf)> ApplyMetricsAllowDenyRulesToFilter(
+    std::function<bool(TStringBuf)>&& filter,
+    const TSolomonExporterMetricsAllowDenyRules& rules,
+    const std::optional<std::string>& shard)
+{
+    if (shard) {
+        auto it = rules.Shards.find(*shard);
+        if (it != rules.Shards.end() && !it->second.Empty()) {
+            filter = ApplyMetricsAllowDenyRuleToFilter(std::move(filter), it->second);
+        }
+    }
+    if (!rules.Global.Empty()) {
+        filter = ApplyMetricsAllowDenyRuleToFilter(std::move(filter), rules.Global);
+    }
+
+    return filter;
+}
+
 } // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -209,6 +243,7 @@ void TSolomonExporter::Start()
 
 void TSolomonExporter::Stop()
 {
+    Stopped_ = true;
     CollectorFuture_.Cancel(TError("Stopped"));
     ControlQueue_->Shutdown();
     OffloadThreadPool_->Shutdown();
@@ -217,9 +252,35 @@ void TSolomonExporter::Stop()
 
 void TSolomonExporter::Reconfigure(const TSolomonExporterDynamicConfigPtr& dynamicConfig)
 {
+    if (!Stopped_) {
+        ControlQueue_->GetInvoker()->Invoke(
+            BIND_NO_PROPAGATE(&TSolomonExporter::DoReconfigure, MakeWeak(this), dynamicConfig));
+    }
+}
+
+void TSolomonExporter::DoReconfigure(TSolomonExporterDynamicConfigPtr dynamicConfig)
+{
+    auto guard = WaitFor(TAsyncLockWriterGuard::Acquire(&Lock_))
+        .ValueOrThrow();
+
     auto config = Config_->ApplyDynamic(dynamicConfig);
     OffloadThreadPool_->SetThreadCount(config->ThreadPoolSize);
     OffloadThreadPool_->SetPollingPeriod(config->ThreadPoolPollingPeriod);
+
+    if (MetricsAllowDenyRules_ != dynamicConfig->MetricsAllowDenyRules) {
+        MetricsAllowDenyRules_ = dynamicConfig->MetricsAllowDenyRules;
+        auto cacheGuard = Guard(CacheLock_);
+        ResponseCache_.clear();
+    }
+
+    int newWindowSize = dynamicConfig->WindowSize.value_or(config->WindowSize);
+    if (newWindowSize != Registry_->GetWindowSize()) {
+        if (int excess = std::ssize(Window_) - newWindowSize; excess > 0) {
+            Window_.erase(Window_.begin(), Window_.begin() + excess);
+            Window_.shrink_to_fit();
+        }
+        Registry_->ReconfigureWindowSize(newWindowSize);
+    }
 }
 
 void TSolomonExporter::TransferSensors()
@@ -406,6 +467,7 @@ void TSolomonExporter::HandleStatus(const IRequestPtr&, const IResponseWriterPtr
                         .Item(sensor.first).Value(sensor.second);
                 })
                 .Item("dynamic_tags").Value(Registry_->GetDynamicTags())
+                .Item("metrics_allow_deny_rules").Value(MetricsAllowDenyRules_)
             .EndMap();
     });
 }
@@ -527,6 +589,12 @@ bool TSolomonExporter::ReadSensors(
         readOptions.SensorFilter = [this] (TStringBuf sensorName) {
             return FilterDefaultGrid(sensorName);
         };
+    }
+    if (!MetricsAllowDenyRules_.Empty()) {
+        readOptions.SensorFilter = ApplyMetricsAllowDenyRulesToFilter(
+            std::move(readOptions.SensorFilter),
+            MetricsAllowDenyRules_,
+            shard);
     }
 
     encoder->OnStreamBegin();
@@ -664,6 +732,13 @@ void TSolomonExporter::DoReadSensorsForFetch(
         options.SensorFilter = [this] (TStringBuf sensorName) {
             return FilterDefaultGrid(sensorName);
         };
+    }
+
+    if (!MetricsAllowDenyRules_.Empty()) {
+        options.SensorFilter = ApplyMetricsAllowDenyRulesToFilter(
+            std::move(options.SensorFilter),
+            MetricsAllowDenyRules_,
+            shard);
     }
 
     {

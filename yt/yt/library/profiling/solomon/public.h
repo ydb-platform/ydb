@@ -15,6 +15,9 @@ DECLARE_REFCOUNTED_STRUCT(TSolomonExporterDynamicConfig)
 DECLARE_REFCOUNTED_STRUCT(TSolomonProxyConfig)
 DECLARE_REFCOUNTED_STRUCT(TSolomonRegistryConfig)
 DECLARE_REFCOUNTED_STRUCT(TSolomonRegistryDynamicConfig)
+struct TSolomonExporterMetricsAllowDenyRule;
+struct TSolomonExporterMetricsAllowDenyRules;
+
 
 DECLARE_REFCOUNTED_CLASS(TSolomonExporter)
 YT_DECLARE_TYPEID(TSolomonExporter)

@@ -114,7 +114,7 @@ private:
 
     NPrivate::TSharedBackoff Backoff;
     TWaiters Waiters;
-    TIntrusivePtr<TTimer> Timer;
+    std::map<NActors::TMonotonic, TIntrusivePtr<TTimer>> Timers;
 };
 
 } // namespace NKikimr

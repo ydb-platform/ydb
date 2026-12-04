@@ -91,8 +91,8 @@ struct TAsyncBackoff::TWaiter {
     TWaiters::iterator Position;
 };
 
-// The event and the backoff each hold a reference until delivery, replacement
-// or teardown. Only delivery on the owning actor may dereference Owner.
+// The event and the backoff each hold a reference until delivery or teardown.
+// Only delivery on the owning actor may dereference Owner.
 struct TAsyncBackoff::TTimer final : TThrRefBase, NActors::TActorRunnableItem::TImpl<TTimer> {
     TAsyncBackoff* Owner;
     const NActors::TMonotonic Deadline;
@@ -104,7 +104,7 @@ struct TAsyncBackoff::TTimer final : TThrRefBase, NActors::TActorRunnableItem::T
 
     void DoRun(NActors::IActor* actor) noexcept {
         if (actor && Owner) {
-            Owner->Timer.Reset();
+            Owner->Timers.erase(Deadline);
             Owner->WakeNextWaiter();
         }
         UnRef();
@@ -117,8 +117,8 @@ TAsyncBackoff::TAsyncBackoff(TDuration initialDelay, TDuration maxDelay)
 }
 
 TAsyncBackoff::~TAsyncBackoff() {
-    if (Timer) {
-        Timer->Owner = nullptr;
+    for (const auto& entry : Timers) {
+        entry.second->Owner = nullptr;
     }
 }
 
@@ -210,18 +210,17 @@ void TAsyncBackoff::WakeNextWaiter() {
 }
 
 void TAsyncBackoff::ScheduleWakeup(NActors::TMonotonic deadline) {
-    if (Timer) {
-        // An earlier wakeup can recheck the queue, even if its caller left.
-        if (Timer->Deadline <= deadline) {
-            return;
-        }
-        Timer->Owner = nullptr;
+    // An earlier wakeup will recheck the queue. Keep later wakeups pending so
+    // expiring a short-lived caller never schedules the same long wait twice.
+    if (!Timers.empty() && Timers.begin()->first <= deadline) {
+        return;
     }
-    Timer = MakeIntrusive<TTimer>(this, deadline);
-    Timer->Ref(); // consumed by DoRun on delivery or event destruction
+    auto timer = MakeIntrusive<TTimer>(this, deadline);
+    Timers.emplace_hint(Timers.begin(), deadline, timer);
+    timer->Ref(); // consumed by DoRun on delivery or event destruction
     using TEvWakeup = NActors::TEvents::TEvResumeRunnable;
     NActors::TActivationContext::Schedule(deadline, new NActors::IEventHandle(
-        NActors::TActivationContext::AsActorContext().SelfID, {}, new TEvWakeup(Timer.Get()), TEvWakeup::EventFlags));
+        NActors::TActivationContext::AsActorContext().SelfID, {}, new TEvWakeup(timer.Get()), TEvWakeup::EventFlags));
 }
 
 void TAsyncBackoff::TAdmission::ReleaseUnused() noexcept {

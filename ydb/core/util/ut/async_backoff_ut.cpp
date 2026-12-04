@@ -456,6 +456,8 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         UNIT_ASSERT_VALUES_EQUAL(expired.size(), 2u);
         UNIT_ASSERT_VALUES_EQUAL(expired.back(), second);
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 0u);
+        // Both caller deadlines and the cooldown each need a single physical timer.
+        UNIT_ASSERT_VALUES_EQUAL(f.ScheduledWakeups, 3u);
         f.AdvanceTo(f.Backoff.GetNextAllowedAt());
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
     }
@@ -773,7 +775,8 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         TFixture f;
         f.FailNewCall();
         f.Wait();
-        f.Wait();
+        f.Wait(TFixture::RequestTimeout, f.Runtime.GetCurrentMonotonicTime() + TDuration::MilliSeconds(20));
+        UNIT_ASSERT_VALUES_EQUAL(f.ScheduledWakeups, 2u);
         f.Actor.Poison();
         UNIT_ASSERT(f.State.Destroyed);
         f.Runtime.SimulateSleep(TDuration::Minutes(1));

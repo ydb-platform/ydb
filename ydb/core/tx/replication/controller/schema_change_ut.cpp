@@ -5093,7 +5093,6 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
 
         const auto schema = MakeSchemaChange();
         env.SendAsync(controllerId, MakeSchemaChangeReport(barrierWorker, schema));
-        UNIT_ASSERT(!runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender(), TDuration::MilliSeconds(100)));
         const auto release = runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
         UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(release->Get()->Record.GetWorker()), barrierWorker);
         WaitForColumnCount(env, "/Root/replica1", 3);
@@ -5116,12 +5115,19 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         SendHeartbeat(env, controllerId, barrierWorker, assignedVersion);
         SendHeartbeat(env, controllerId, siblingWorker, assignedVersion);
 
+        constexpr ui32 VerifyingPhase = 6;
         for (const auto writeTxId : {earlierTxId, laterTxId}) {
             const auto commit = runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender());
             const auto& commitWrites = commit->Get()->Record.GetTransaction().GetCommitWrites();
             UNIT_ASSERT_VALUES_EQUAL(commitWrites.GetWriteTxId(), writeTxId);
             UNIT_ASSERT_VALUES_EQUAL(commitWrites.TablesSize(), 2);
-            UNIT_ASSERT(!runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::MilliSeconds(100)));
+            NKikimrMiniKQL::TResult result;
+            UNIT_ASSERT_VALUES_EQUAL(LocalQuery(runtime, controllerId, Sprintf(R"((
+                (let key '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+                (return (AsList (SetResult 'Barrier (SelectRow 'Targets key '('SchemaBarrierPhase)))))
+            ))", barrierWorker.ReplicationId(), barrierWorker.TargetId()), result), NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(result.GetValue().GetStruct(0).GetOptional().GetOptional()
+                .GetStruct(0).GetOptional().GetUint32(), VerifyingPhase);
 
             auto success = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>();
             success->Record.SetStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);

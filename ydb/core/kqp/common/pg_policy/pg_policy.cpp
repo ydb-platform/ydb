@@ -150,6 +150,10 @@ bool IsPgCallable(TStringBuf name) {
         name == "BlockToPg" || name == "BlockFromPg" || name == "RangeToPg";
 }
 
+bool ContainsPgType(const NYql::TTypeAnnotationNode& type) {
+    return TPgTypeVisitor().ContainsPg(type);
+}
+
 bool ValidateOptimizedKqpPgTypes(const NYql::TExprNode::TPtr& root, NYql::TExprContext& ctx) {
     TPgTypeVisitor visitor;
     if (const auto node = NYql::FindNode(root, [&](const NYql::TExprNode::TPtr& node) {

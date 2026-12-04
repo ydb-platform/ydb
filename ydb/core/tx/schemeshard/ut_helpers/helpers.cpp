@@ -2883,7 +2883,7 @@ namespace NSchemeShardUT_Private {
     // class TFakeDataReq {
     TFakeDataReq::TFakeDataReq(NActors::TTestActorRuntime &runtime, ui64 txId, const TString &table, const TString &query)
         : Runtime(runtime)
-        , Env(Alloc)
+        , Env(Alloc, /*voidWithEffects=*/true)
         , TxId(txId)
         , Table(table)
         , Query(query)

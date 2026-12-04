@@ -169,7 +169,7 @@ private:
 
 public:
     NKikimr::NMiniKQL::TScopedAlloc Alloc;
-    NKikimr::NMiniKQL::TMemoryUsageInfo MemoryInfo;
+    NKikimr::NMiniKQL::TMemoryUsageHolder MemoryInfo;
     NKikimr::NMiniKQL::THolderFactory HolderFactory;
 
     NKikimr::NMiniKQL::TTypeEnvironment TypeEnv;

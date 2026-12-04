@@ -1095,9 +1095,9 @@
     ],
     "test.test[select_yql-correlated_asterisk_subquery_scalar_with_source-default.txt-Debug]": [
         {
-            "checksum": "d2dfb397da5317e9388bf65c67dd584f",
-            "size": 1853,
-            "uri": "https://{canondata_backend}/1600758/82d04201daf87ee2742963b91e48203df136f8ef/resource.tar.gz#test.test_select_yql-correlated_asterisk_subquery_scalar_with_source-default.txt-Debug_/opt.yql"
+            "checksum": "a18bf77ce34d7735de73505449dd48ca",
+            "size": 1826,
+            "uri": "https://{canondata_backend}/1937429/bddf0d406294fa166f3e98e9e37e3c110db78da0/resource.tar.gz#test.test_select_yql-correlated_asterisk_subquery_scalar_with_source-default.txt-Debug_/opt.yql"
         }
     ],
     "test.test[select_yql-correlated_asterisk_subquery_scalar_with_source-default.txt-Results]": [

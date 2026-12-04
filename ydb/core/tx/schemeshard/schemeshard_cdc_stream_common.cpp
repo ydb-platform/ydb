@@ -22,6 +22,34 @@ bool IsIndexTypeSupportedForCdc(NKikimrSchemeOp::EIndexType type) {
         || type == NKikimrSchemeOp::EIndexTypeGlobalJsonCompact;
 }
 
+bool HasCdcStreamOnImplTables(const TPath& indexPath) {
+    for (const auto& [implTableName, implTablePathId] : indexPath.Base()->GetChildren()) {
+        TPath implTable = indexPath.Child(implTableName);
+        if (implTable.IsDeleted()) {
+            continue;
+        }
+        for (const auto& [childName, childPathId] : implTable.Base()->GetChildren()) {
+            TPath child = implTable.Child(childName);
+            if (!child.IsDeleted() && child.IsCdcStream()) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool CheckIndexBaseLock(const NKikimrSchemeOp::TModifyScheme& tx, const TPath& workingDirPath,
+    TOperationContext& context, TString& errStr)
+{
+    if (!workingDirPath.IsTableIndex()) {
+        return true;
+    }
+
+    auto guarded = tx;
+    MaybeGuardIndexWithBaseCdcScanLock(guarded, workingDirPath, context);
+    return context.SS->CheckLocks(workingDirPath.Parent().Base()->PathId, guarded, errStr);
+}
+
 void MaybeGuardIndexWithBaseCdcScanLock(
     NKikimrSchemeOp::TModifyScheme& tx,
     const TPath& indexPath,

@@ -394,10 +394,21 @@ void FillSpec(NYT::TNode& spec,
         // (note: missing "intermediate_data_acl" actually implies "everyone=read")
         spec["intermediate_data_acl"] = NYT::TNode::CreateList();
 
-        if (auto val = settings->IntermediateReplicationFactor.Get(cluster)) {
-            spec["intermediate_data_replication_factor"] = static_cast<i64>(*val);
+        const auto replicationFactor = settings->IntermediateReplicationFactor.Get(cluster);
+        if (replicationFactor) {
+            spec["intermediate_data_replication_factor"] = static_cast<i64>(*replicationFactor);
         }
 
+        if (auto recalculate = settings->_IntermediateOutputRecalculation.Get(cluster)) {
+            spec["enable_intermediate_output_recalculation"] = *recalculate;
+            if (!*recalculate && replicationFactor) {
+                const auto factor = static_cast<i64>(*replicationFactor);
+                const auto partitionJobIO = opProps.HasFlags(EYtOpProp::WithUserJobs) ? "map_job_io" : "partition_job_io";
+                spec[partitionJobIO]["table_writer"]["min_upload_replication_factor"] = factor;
+                spec["sort_job_io"]["table_writer"]["min_upload_replication_factor"] = factor;
+                spec["fast_intermediate_medium_table_writer_config"]["min_upload_replication_factor"] = factor;
+            }
+        }
     }
 
     if (opProps.HasFlags(EYtOpProp::TemporaryAutoMerge)) {

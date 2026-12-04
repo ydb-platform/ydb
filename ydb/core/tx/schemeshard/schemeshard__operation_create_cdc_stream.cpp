@@ -1183,6 +1183,11 @@ TVector<ISubOperation::TPtr> CreateNewCdcStream(TOperationId opId, const TTxTran
         return {CreateReject(opId, NKikimrScheme::StatusMultipleModifications, errStr)};
     }
 
+    // This name skips the index alter below, which is what checks the base table lock.
+    if (streamName.EndsWith("_continuousBackupImpl") && !NCdcStreamAtTable::CheckIndexBaseLock(tx, workingDirPath, context, errStr)) {
+        return {CreateReject(opId, NKikimrScheme::StatusMultipleModifications, errStr)};
+    }
+
     const bool initialScan = op.GetStreamDescription().GetState() == NKikimrSchemeOp::ECdcStreamStateScan;
     if (initialScan && !AppData()->FeatureFlags.GetEnableChangefeedInitialScan()) {
         return {CreateReject(opId, NKikimrScheme::EStatus::StatusPreconditionFailed, TStringBuilder()

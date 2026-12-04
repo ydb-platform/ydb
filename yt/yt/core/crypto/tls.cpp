@@ -433,7 +433,9 @@ public:
 
             DoRun();
         }));
-        return promise.ToFuture();
+
+        // TODO(ermolovd): Support canceling an in-flight TLS write (YT-30732).
+        return promise.ToFuture().ToUncancelable();
     }
 
     TFuture<void> CloseRead() override

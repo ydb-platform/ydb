@@ -3,14 +3,9 @@
 #include <util/generic/noncopyable.h>
 #include <util/system/compiler.h>
 
-#include <yql/essentials/public/issue/yql_issue.h>
+#include <yql/essentials/public/terminate_exception/terminate_exception.h>
 
 namespace NKikimr::NMiniKQL {
-
-class TTerminateException: public NYql::TErrorException {
-public:
-    TTerminateException();
-};
 
 ///////////////////////////////////////////////////////////////////////////////
 // ITerminator

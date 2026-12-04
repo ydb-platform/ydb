@@ -48,8 +48,8 @@ struct TWorkerGraph {
     TString LLVMSettings;
     ui64 NativeYtTypeFlags;
     TMaybe<TString> TimestampColumn;
-    const NKikimr::NMiniKQL::TType* OutputType;
-    const NKikimr::NMiniKQL::TType* RawOutputType;
+    const NKikimr::NMiniKQL::TType* OutputType = nullptr;
+    const NKikimr::NMiniKQL::TType* RawOutputType = nullptr;
     NYql::TRuntimeSettings::TConstPtr RuntimeSettings;
     TVector<NKikimr::NMiniKQL::IComputationExternalNode*> SelfNodes;
     NKikimr::NMiniKQL::TComputationExternalNodeInvalidator ExternalNodeInvalidator;

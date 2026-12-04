@@ -86,6 +86,12 @@ TString TWithKeysAggregationOption::DebugString() const {
 
 TConclusion<TExecutionResult> TWithKeysAggregationProcessor::DoExecute(
     const TProcessorContext& context, const TExecutionNodeContext& /*nodeContext*/) const {
+    // Keep key-only aggregation as a pass-through for compatibility.
+    // DISTINCT removes duplicates in the reader's distinct-limit stage.
+    if (Aggregations.empty()) {
+        return TExecutionResult::Done();
+    }
+
     CH::GroupByOptions funcOpts;
     funcOpts.assigns.reserve(AggregationKeys.size() + Aggregations.size());
     funcOpts.has_nullable_key = false;
@@ -159,13 +165,11 @@ TConclusion<std::shared_ptr<TWithKeysAggregationProcessor>> TWithKeysAggregation
     if (Keys.empty()) {
         return TConclusionStatus::Fail("no keys for aggregation");
     }
-    if (Aggregations.empty()) {
-        return TConclusionStatus::Fail("no aggregations");
-    }
     std::set<ui32> input;
     std::set<ui32> output;
     for (auto&& i : Keys) {
         input.emplace(i.GetColumnId());
+        output.emplace(i.GetColumnId());
     }
     for (auto&& i : Aggregations) {
         for (auto&& inp : i.GetInputs()) {
@@ -503,6 +507,9 @@ public:
 }   // namespace
 
 std::shared_ptr<IResourcesAggregator> TWithKeysAggregationProcessor::BuildResultsAggregator() const {
+    if (Aggregations.empty()) {
+        return nullptr;
+    }
     std::vector<TColumnChainInfo> input = AggregationKeys;
     std::vector<TResultsAggregatorWithKeys::TColumnAggregationInfo> aggrOptions;
     for (auto&& i : Aggregations) {

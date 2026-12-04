@@ -812,7 +812,7 @@ public:
     ui32 SizeChunks;
     bool ForHousekeeping;
     EAllocationPurpose Purpose;
-    bool IsDDisk;
+    bool ReplyOnStop;
     NKikimrBlobStorage::TPDiskSpaceColor::E RefuseAtColor;
 
     TChunkReserve(const NPDisk::TEvChunkReserve &ev, const TActorId &sender, TAtomicBase reqIdx)
@@ -820,7 +820,7 @@ public:
         , SizeChunks(ev.SizeChunks)
         , ForHousekeeping(ev.ForHousekeeping)
         , Purpose(ev.Purpose)
-        , IsDDisk(ev.IsDDisk)
+        , ReplyOnStop(ev.IsDDisk || ev.ReplyOnStop)
         , RefuseAtColor(ev.RefuseAtColor)
     {}
 
@@ -829,7 +829,7 @@ public:
     }
 
     void Abort(TActorSystem* actorSystem) override {
-        if (!IsDDisk) {
+        if (!ReplyOnStop) {
             return;
         }
         TString errorReason = "PDisk stopped before processing chunk reserve";
@@ -845,11 +845,13 @@ class TChunkForget : public TRequestBase {
 public:
     TVector<TChunkIdx> ForgetChunks;
     bool IsDDisk;
+    bool ReplyOnStop;
 
     TChunkForget(const NPDisk::TEvChunkForget &ev, const TActorId &sender, TAtomicBase reqIdx)
         : TRequestBase(sender, TReqId(TReqId::ChunkForget, reqIdx), ev.Owner, ev.OwnerRound, NPriInternal::LogWrite)
         , ForgetChunks(std::move(ev.ForgetChunks))
         , IsDDisk(ev.IsDDisk)
+        , ReplyOnStop(ev.IsDDisk || ev.ReplyOnStop)
     {}
 
     ERequestType GetType() const override {
@@ -857,7 +859,7 @@ public:
     }
 
     void Abort(TActorSystem* actorSystem) override {
-        if (!IsDDisk) {
+        if (!ReplyOnStop) {
             return;
         }
         TString errorReason = "PDisk stopped before processing chunk forget";

@@ -725,6 +725,10 @@ namespace NTable {
                 if (Current.ZstdCompressed)
                     head = Max(head, ui32(32) /* ZSTD compressed data pages */);
 
+                if (layout.SeparateDescriptorCollection && Groups.size() > 1
+                        && !layout.GroupIndexesInDescriptor && !layout.LegacyGroupIndexPlacement)
+                    head = Max(head, NTable::SharedGroupIndexCollectionEvolution);
+
                 abi->SetTail(head);
                 abi->SetHead(ui32(NTable::ECompatibility::Edge));
             }

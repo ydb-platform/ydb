@@ -174,6 +174,11 @@ void TLoader::PrepareRoot(bool preferBTreeIndex)
             }
         }
 
+        PartLayout.LegacyGroupIndexPlacement = PartLayout.SeparateDescriptorCollection
+            && Max(BTreeGroupIndexes.size(), FlatGroupIndexes.size()) > 1
+            && !PartLayout.GroupIndexesInDescriptor
+            && (!Root.HasEvol() || Root.GetEvol().GetTail() < SharedGroupIndexCollectionEvolution);
+
         // Offline readers of a page collection have no feature flags to consult, and then whatever
         // index the part holds is kept, the V2 root included.
         if (HasAppData()) {

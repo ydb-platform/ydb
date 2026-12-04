@@ -231,9 +231,7 @@ namespace {
     }
 
     // Reads every version of every key, historic versions are read through historic groups
-    void CheckHistoryReads(const TPartEggs& eggs, TAutoPtr<IPages> env, ui64 retries) {
-        TCheckIter wrap(eggs, { env, retries });
-
+    void CheckHistoryReads(TCheckIter& wrap) {
         ui32 step = 0;
         for (ui32 key : xrange(HistoryKeys)) {
             const ui64 newest = VersionsCount(key);
@@ -242,6 +240,11 @@ namespace {
                 wrap.To(++step).Ver({ 0, version }).Is(HistoryRow(key, version)).IsVer({ 0, version });
             }
         }
+    }
+
+    void CheckHistoryReads(const TPartEggs& eggs, TAutoPtr<IPages> env, ui64 retries) {
+        TCheckIter wrap(eggs, { env, retries });
+        CheckHistoryReads(wrap);
     }
 
     TAutoPtr<IPages> FailEnv() {
@@ -328,6 +331,31 @@ Y_UNIT_TEST_SUITE(TPartLayout) {
         }
     }
 
+    Y_UNIT_TEST(SingleGroupKeepsExistingAbi) {
+        TLayoutCook lay;
+        lay.Col(0, 0, NScheme::NTypeIds::Uint32).Col(0, 1, NScheme::NTypeIds::Uint64).Key({ 0 });
+        for (auto codec : { NPage::ECodec::Plain, NPage::ECodec::ZSTD }) {
+            NPage::TConf conf;
+            conf.Layout.SeparateDescriptorCollection = true;
+            conf.WriteFlatIndex = false;
+            conf.Group(0).Codec = codec;
+            conf.Group(0).ForceCompression = true;
+            TPartCook cook(lay, conf);
+            for (ui32 key : xrange(20)) {
+                cook.Add(*TSchemedCookRow(*lay).Col(key, ui64(key)));
+            }
+            const auto eggs = cook.Finish();
+            const auto& part = *eggs.Lone();
+            const auto* raw = part.Store->GetMeta();
+            UNIT_ASSERT(raw);
+            NProto::TRoot root;
+            UNIT_ASSERT(root.ParseFromArray(raw->data(), raw->size()));
+            UNIT_ASSERT_VALUES_EQUAL(root.GetEvol().GetTail(), codec == NPage::ECodec::ZSTD ? 32u : 31u);
+            UNIT_ASSERT(!part.Slots.GetLayout().LegacyGroupIndexPlacement);
+            UNIT_ASSERT_VALUES_EQUAL(part.IndexSlot({}), 1u);
+        }
+    }
+
     Y_UNIT_TEST(FlatIndexIncompatibleWithBTreeV2) {
         auto conf = MassConf(Mass().Model->Scheme->Families.size(), SeparateLayouts[0], EIndex::V2);
         conf.WriteFlatIndex = true;
@@ -387,7 +415,8 @@ namespace {
     };
 
     TBundlePart WriteBundlePart(const TPartLayout& layout, EIndex index,
-            std::function<void(NProto::TRoot&)> patchRoot = { }, bool withOuter = true) {
+            std::function<void(NProto::TRoot&)> patchRoot = { }, bool withOuter = true,
+            std::function<void(NPage::TConf&)> configure = { }) {
         const auto& lay = HistoryLayout();
 
         NPage::TConf conf;
@@ -404,6 +433,9 @@ namespace {
         }
         conf.Layout = layout;
         SetIndex(conf, index);
+        if (configure) {
+            configure(conf);
+        }
 
         const TPartSlots slots(conf.Groups.size(), layout);
 
@@ -464,6 +496,75 @@ namespace {
         UNIT_ASSERT_VALUES_EQUAL(results.size(), 1u);
         result.Result = std::move(results[0]);
         return result;
+    }
+
+    NProto::TRoot ReadBundleRoot(const TBundlePart& bundlePart) {
+        const auto* packet = CheckedCast<const NPageCollection::TPageCollection*>(
+            bundlePart.Result.PageCollections[0].PageCollection.Get());
+        const auto& meta = packet->Meta;
+        const TPageId scheme = meta.TotalPages() - 1;
+        UNIT_ASSERT_VALUES_EQUAL(EPage(meta.GetPageType(scheme)), EPage::Schem2);
+        const auto inplace = meta.GetPageInplaceData(scheme);
+        NProto::TRoot root;
+        UNIT_ASSERT(root.ParseFromArray(inplace.data(), inplace.size()));
+        return root;
+    }
+
+    class TBundlePages final : public IPages {
+    public:
+        explicit TBundlePages(const TBundlePart& bundlePart)
+            : Pages(bundlePart.Result.PageCollections.size())
+        {
+            for (ui32 slot : xrange(Pages.size())) {
+                const auto& collection = bundlePart.Result.PageCollections[slot];
+                for (const auto* pages : { &collection.RegularPages, &collection.StickyPages }) {
+                    for (const auto& page : *pages) {
+                        Pages[slot][page.Location.Offset] = page.Data;
+                    }
+                }
+            }
+        }
+
+        TResult Locate(const TMemTable*, ui64, ui32) override {
+            UNIT_FAIL("Unexpected memtable blob");
+            return {};
+        }
+
+        TResult Locate(const TPart*, ui64, ELargeObj) override {
+            UNIT_FAIL("All fixture values must be inline");
+            return {};
+        }
+
+        const TSharedData* TryGetPage(const TPart* part, const TPageLocation& location, TGroupId group) override {
+            return GetPage(part->DataSlot(group), location);
+        }
+
+        const TSharedData* TryGetIndexPage(const TPart* part, const TPageLocation& location, TGroupId group) override {
+            return GetPage(part->IndexSlot(group), location);
+        }
+
+    private:
+        const TSharedData* GetPage(ui32 slot, const TPageLocation& location) const {
+            const auto& pages = Pages.at(slot);
+            const auto it = pages.find(location.Offset);
+            UNIT_ASSERT_C(it != pages.end(), "Missing fixture page " << location << " in slot " << slot);
+            return &it->second;
+        }
+
+        TVector<THashMap<NPage::TPageOffset, TSharedData>> Pages;
+    };
+
+    void CheckBundleHistoryReads(const TBundlePart& bundlePart, const TPartView& partView) {
+        TPartEggs eggs;
+        eggs.Scheme = bundlePart.Scheme;
+        TRun run(*eggs.Scheme->Keys);
+        for (const auto& slice : *partView.Slices) {
+            const auto hint = run.FindInsertHint(partView.Part.Get(), slice);
+            UNIT_ASSERT(hint.second);
+            run.Insert(hint.first, partView.Part, slice);
+        }
+        TCheckIter wrap(eggs, { new TBundlePages(bundlePart), 0 }, run);
+        CheckHistoryReads(wrap);
     }
 
     struct TLoadStats {
@@ -972,31 +1073,111 @@ Y_UNIT_TEST_SUITE(TPartLayoutLoader) {
     }
 
     Y_UNIT_TEST(Abi) {
-        for (bool separate : { false, true }) {
-            for (const auto& layout : IndexLayouts(separate)) {
-                const auto bundlePart = WriteBundlePart(layout, EIndex::V2);
-                const auto* packet = dynamic_cast<const NPageCollection::TPageCollection*>(
-                    bundlePart.Result.PageCollections[0].PageCollection.Get());
-                UNIT_ASSERT(packet);
-                const auto& meta = packet->Meta;
-                const TPageId scheme = meta.TotalPages() - 1;
-                UNIT_ASSERT_VALUES_EQUAL(EPage(meta.GetPageType(scheme)), EPage::Schem2);
-
-                NProto::TRoot root;
-                auto inplace = meta.GetPageInplaceData(scheme);
-                UNIT_ASSERT(root.ParseFromArray(inplace.data(), inplace.size()));
-                if (separate) {
-                    UNIT_ASSERT_VALUES_EQUAL(root.GetEvol().GetTail(), 31u);
-                } else {
-                    UNIT_ASSERT_LT(root.GetEvol().GetTail(), 31u);
+        for (bool zstd : { false, true }) {
+            for (bool separate : { false, true }) {
+                for (const auto& layout : IndexLayouts(separate)) {
+                    const auto bundlePart = WriteBundlePart(layout, EIndex::V2, {}, true, [=](NPage::TConf& conf) {
+                        for (auto& group : conf.Groups) {
+                            group.Codec = zstd ? NPage::ECodec::ZSTD : NPage::ECodec::Plain;
+                            group.ForceCompression = zstd;
+                        }
+                    });
+                    const auto root = ReadBundleRoot(bundlePart);
+                    if (separate && !layout.GroupIndexesInDescriptor) {
+                        UNIT_ASSERT_VALUES_EQUAL(root.GetEvol().GetTail(), 33u);
+                    } else if (zstd) {
+                        UNIT_ASSERT_VALUES_EQUAL(root.GetEvol().GetTail(), 32u);
+                    } else if (separate) {
+                        UNIT_ASSERT_VALUES_EQUAL(root.GetEvol().GetTail(), 31u);
+                    } else {
+                        UNIT_ASSERT_LT(root.GetEvol().GetTail(), 31u);
+                    }
+                    const auto& metadata = root.GetLayout();
+                    UNIT_ASSERT_VALUES_EQUAL(metadata.HasSeparateDescriptorCollection(), separate);
+                    UNIT_ASSERT_VALUES_EQUAL(metadata.GetSeparateDescriptorCollection(), separate);
+                    UNIT_ASSERT_VALUES_EQUAL(metadata.HasKeyIndexInDescriptor(), separate || layout.KeyIndexInDescriptor);
+                    UNIT_ASSERT_VALUES_EQUAL(metadata.HasGroupIndexesInDescriptor(), separate || layout.GroupIndexesInDescriptor);
+                    UNIT_ASSERT_VALUES_EQUAL(metadata.GetKeyIndexInDescriptor(), layout.KeyIndexInDescriptor);
+                    UNIT_ASSERT_VALUES_EQUAL(metadata.GetGroupIndexesInDescriptor(), layout.GroupIndexesInDescriptor);
                 }
-                const auto& metadata = root.GetLayout();
-                UNIT_ASSERT_VALUES_EQUAL(metadata.HasSeparateDescriptorCollection(), separate);
-                UNIT_ASSERT_VALUES_EQUAL(metadata.GetSeparateDescriptorCollection(), separate);
-                UNIT_ASSERT_VALUES_EQUAL(metadata.HasKeyIndexInDescriptor(), separate || layout.KeyIndexInDescriptor);
-                UNIT_ASSERT_VALUES_EQUAL(metadata.HasGroupIndexesInDescriptor(), separate || layout.GroupIndexesInDescriptor);
-                UNIT_ASSERT_VALUES_EQUAL(metadata.GetKeyIndexInDescriptor(), layout.KeyIndexInDescriptor);
-                UNIT_ASSERT_VALUES_EQUAL(metadata.GetGroupIndexesInDescriptor(), layout.GroupIndexesInDescriptor);
+            }
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(VersionedGroupIndexPlacement, Legacy) {
+        for (bool zstd : { false, true }) {
+            const ui32 evolution = Legacy ? (zstd ? 32u : 31u) : 33u;
+            for (bool keyInDescriptor : { false, true }) {
+                const TPartLayout layout{
+                    .SeparateDescriptorCollection = true,
+                    .KeyIndexInDescriptor = keyInDescriptor,
+                    .GroupIndexesInDescriptor = false,
+                    .LegacyGroupIndexPlacement = Legacy,
+                };
+                for (auto index : AllIndexes) {
+                    const auto message = TStringBuilder() << Describe(layout, index) << " evolution " << evolution;
+                    // The fixture uses the actual pre-33 placement, not just an old ABI label on new pages.
+                    // Below, collection numbers are checked independently of the shared slot mapper.
+                    const auto bundlePart = WriteBundlePart(layout, index, [=](NProto::TRoot& root) {
+                        if (Legacy) {
+                            root.MutableEvol()->SetHead(evolution);
+                        }
+                    }, false, [=](NPage::TConf& conf) {
+                        conf.SmallEdge = conf.LargeEdge = Max<ui32>();
+                        for (auto& group : conf.Groups) {
+                            group.Codec = zstd ? NPage::ECodec::ZSTD : NPage::ECodec::Plain;
+                            group.ForceCompression = zstd;
+                        }
+                    });
+                    const auto root = ReadBundleRoot(bundlePart);
+                    UNIT_ASSERT_VALUES_EQUAL_C(root.GetEvol().GetTail(), evolution, message);
+                    if (Legacy) {
+                        UNIT_ASSERT_VALUES_EQUAL(root.GetEvol().GetHead(), evolution);
+                    } else {
+                        // Readers with a maximum ABI of 32 must reject this layout before accessing pages.
+                        UNIT_ASSERT_GT(root.GetEvol().GetTail(), 32u);
+                    }
+                    UNIT_ASSERT_VALUES_EQUAL(bundlePart.Result.PageCollections.size(), 4u);
+                    for (ui32 slot : xrange(4)) {
+                        ui32 indexes = 0;
+                        const auto& collection = bundlePart.Result.PageCollections[slot];
+                        for (const auto* pages : { &collection.RegularPages, &collection.StickyPages }) {
+                            for (const auto& page : *pages) {
+                                indexes += NPage::IsIndexPage(page.Location.Type);
+                            }
+                        }
+                        const bool expected = slot == (keyInDescriptor ? 0u : 1u)
+                            || (Legacy ? slot >= 2 : slot == 1);
+                        UNIT_ASSERT_VALUES_EQUAL_C(indexes > 0, expected, message << " slot " << slot);
+                    }
+                    for (bool readV2 : { false, true }) {
+                        TActorSystemStub actorSystem;
+                        actorSystem.AppData.FeatureFlags.SetEnableDataTiering(false);
+                        actorSystem.AppData.FeatureFlags.SetEnableLocalDBBtreeIndex(true);
+                        actorSystem.AppData.FeatureFlags.SetEnableLocalDBFlatIndex(true);
+                        actorSystem.AppData.FeatureFlags.SetEnableLocalDBBtreeIndexV2(readV2);
+                        TLoadStats stats;
+                        const auto partView = LoadBundlePart(bundlePart, false, false, stats, 0, {}, true, true);
+                        UNIT_ASSERT_C(partView->Slots.GetLayout() == layout, message);
+                        UNIT_ASSERT_VALUES_EQUAL(partView->GroupsCount, 3u);
+                        UNIT_ASSERT_VALUES_EQUAL(partView->HistoricGroupsCount, 3u);
+                        for (ui32 group : xrange(3)) {
+                            const ui32 indexSlot = group == 0 ? (keyInDescriptor ? 0u : 1u)
+                                : (Legacy ? group + 1 : 1u);
+                            UNIT_ASSERT_VALUES_EQUAL_C(partView->IndexSlot(NPage::TGroupId(group)), indexSlot, message);
+                            UNIT_ASSERT_VALUES_EQUAL_C(partView->IndexSlot(NPage::TGroupId(group, true)), indexSlot, message);
+                        }
+                        if (index == EIndex::V2WithV1Shadow) {
+                            for (ui32 slot : xrange(4)) {
+                                const bool hasIndex = slot == (keyInDescriptor ? 0u : 1u)
+                                    || (Legacy ? slot >= 2 : slot == 1);
+                                UNIT_ASSERT_VALUES_EQUAL_C(
+                                    partView->GetPageCollection(slot)->SkipBTreeIndexV1Shadow(), readV2 && hasIndex, message);
+                            }
+                        }
+                        CheckBundleHistoryReads(bundlePart, partView);
+                    }
+                }
             }
         }
     }

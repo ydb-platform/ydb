@@ -170,7 +170,13 @@ struct TKikimrQueryContext : TThrRefBase {
     std::shared_ptr<NKikimr::NKqp::TQueryData> QueryData;
 
     // Keyed by statement position, cluster, table name and temporary scope.
-    TMap<std::tuple<TPosition, TString, TString, bool>, TKikimrTableMetadataPtr> CreateTableMetadata;
+    using TCreateTableDeclarationKey = std::tuple<TPosition, TString, TString, bool>;
+
+    static TCreateTableDeclarationKey CreateTableDeclarationKey(TPosition position, TStringBuf cluster, TStringBuf table, bool temporary) {
+        return {position, TString(cluster), TString(table), temporary};
+    }
+
+    TMap<TCreateTableDeclarationKey, TKikimrTableMetadataPtr> CreateTableDeclarations;
     THashMap<ui64, IKikimrQueryExecutor::TQueryResult> Results;
     THashMap<ui64, TIntrusivePtr<IKikimrQueryExecutor::TAsyncQueryResult>> InProgress;
     TVector<ui64> ExecutionOrder;

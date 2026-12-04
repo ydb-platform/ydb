@@ -1818,6 +1818,45 @@ bool ParseCompressionSettings(
     return true;
 }
 
+void FillGeneratedAlterSchema(NKikimrKqp::TKqpAlterTableRequest& request, const TKikimrTableMetadata& table) {
+    auto& schema = *request.mutable_generated_alter_schema();
+    schema.SetTablePath(table.Name);
+    schema.SetSchemaVersion(table.SchemaVersion);
+    if (table.SchemaVersion) {
+        const NKikimr::TPathId pathId(table.PathId.OwnerId(), table.PathId.TableId());
+        pathId.ToProto(schema.MutablePathId());
+    } else {
+        schema.SetPendingTemporaryTable(table.Temporary);
+    }
+
+    for (const auto& key : table.KeyColumnNames) {
+        schema.AddKeyColumnNames(key);
+    }
+
+    THashSet<TString> dependencies;
+    for (const auto& column : request.add_columns()) {
+        for (const auto& name : column.GetDefaultFromExpression().GetDependencies()) {
+            dependencies.insert(name);
+        }
+    }
+
+    for (const auto& [_, column] : table.Columns) {
+        if (!dependencies.contains(column.Name)) {
+            continue;
+        }
+
+        auto& dependency = *schema.AddDependencies();
+        dependency.SetName(column.Name);
+        dependency.SetId(column.Id);
+        dependency.SetNotNull(column.NotNull);
+        const auto type = NKikimr::NScheme::ProtoColumnTypeFromTypeInfoMod(column.TypeInfo, column.TypeMod);
+        dependency.SetTypeId(type.TypeId);
+        if (type.TypeInfo) {
+            *dependency.MutableTypeInfo() = *type.TypeInfo;
+        }
+    }
+}
+
 class TKiSinkCallableExecutionTransformer : public TAsyncCallbackTransformer<TKiSinkCallableExecutionTransformer> {
 public:
     TKiSinkCallableExecutionTransformer(
@@ -1913,8 +1952,9 @@ public:
 
             const auto create = maybeCreate.Cast();
             const auto cluster = TString(create.DataSink().Cluster());
-            const auto declarationKey = std::make_tuple(ctx.GetPosition(create.Pos()), cluster, TString(create.Table()), create.Temporary().Value() == "true");
-            const auto& declarations = SessionCtx->Query().CreateTableMetadata;
+            const bool temporary = create.Temporary().Value() == "true";
+            const auto declarationKey = TKikimrQueryContext::CreateTableDeclarationKey(ctx.GetPosition(create.Pos()), cluster, create.Table().Value(), temporary);
+            const auto& declarations = SessionCtx->Query().CreateTableDeclarations;
             const auto declaration = declarations.find(declarationKey);
             YQL_ENSURE(declaration != declarations.end(), "Missing CREATE TABLE metadata");
             const auto& metadata = declaration->second;
@@ -1926,7 +1966,8 @@ public:
                 return SyncError();
             }
 
-            if ((tableTypeItem == ETableType::Unknown || tableTypeItem == ETableType::Table) && !ApplyDdlOperation(cluster, input->Pos(), metadata->Name, TYdbOperation::CreateTable, ctx)) {
+            const bool isRegularTable = tableTypeItem == ETableType::Unknown || tableTypeItem == ETableType::Table;
+            if (isRegularTable && !ApplyDdlOperation(cluster, input->Pos(), metadata->Name, TYdbOperation::CreateTable, ctx)) {
                 return SyncError();
             }
 
@@ -2093,21 +2134,21 @@ public:
                         auto typeNode = columnTuple.Item(1);
                         auto columnType = typeNode.Ref().GetTypeAnn();
                         auto type = columnType->Cast<TTypeExprType>()->GetType();
-                        auto notNull = type->GetKind() != ETypeAnnotationKind::Optional
+                        const bool isNonOptionalType = type->GetKind() != ETypeAnnotationKind::Optional
                             && type->GetKind() != ETypeAnnotationKind::Pg; // pg types always optional
                         auto actualType = type->GetKind() == ETypeAnnotationKind::Optional
                             ? type->Cast<TOptionalExprType>()->GetItemType()
                             : type;
 
                         TString error;
-                        if (!SetColumnType(actualType, notNull, *add_column, error)) {
+                        if (!SetColumnType(actualType, isNonOptionalType, *add_column, error)) {
                             ctx.AddError(TIssue(ctx.GetPosition(columnName.Pos()), error));
                             return SyncError();
                         }
 
                         ::NKikimrIndexBuilder::TColumnBuildSetting* columnBuild = nullptr;
                         bool hasDefaultValue = false;
-                        bool hasNotNull = false;
+                        bool hasNotNullConstraint = false;
 
                         if (columnTuple.Size() > 2) {
                             auto columnConstraints = columnTuple.Item(2).Cast<TCoNameValueTuple>();
@@ -2117,15 +2158,13 @@ public:
                                         "Column addition with serial data type is unsupported"));
                                     return SyncError();
                                 } else if (constraint.Name().Value() == "generated") {
-                                    using namespace NGeneratedColumnConstraint;
-
-                                    const auto& value = constraint.Value().Cast().Ref();
-                                    if (value.ChildrenSize() != AnnotatedSize) {
+                                    const TGeneratedColumnConstraint value(constraint.Value().Cast().Ref());
+                                    if (!value.HasDependencies()) {
                                         ctx.AddError(YqlIssue(ctx.GetPosition(constraint.Pos()), TIssuesIds::KIKIMR_BAD_REQUEST,
                                             "Missing validated dependencies for the generated column"));
                                         return SyncError();
                                     }
-                                    if (value.Child(StorageIndex)->Content() == "stored") {
+                                    if (value.IsStored()) {
                                         ctx.AddError(TIssue(ctx.GetPosition(constraint.Pos()),
                                             "Column addition with a GENERATED ALWAYS AS expression is not supported"));
                                         return SyncError();
@@ -2134,10 +2173,10 @@ public:
                                     hasGeneratedColumns = true;
                                     add_column->SetDefaultKind(NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_EXPRESSION);
                                     auto& generated = *add_column->MutableDefaultFromExpression();
-                                    generated.SetExprText(TString(value.Child(ExpressionIndex)->Content()));
+                                    generated.SetExprText(TString(value.Expression()));
                                     generated.SetStored(false);
                                     generated.SetWritable(false);
-                                    for (const auto& dependency : value.Child(DependenciesIndex)->Children()) {
+                                    for (const auto& dependency : value.Dependencies()) {
                                         generated.AddDependencies(TString(dependency->Content()));
                                     }
                                 } else if (constraint.Name().Value() == "default") {
@@ -2175,13 +2214,13 @@ public:
                                     hasDefaultValue = true;
 
                                 } else if (constraint.Name().Value() == "not_null") {
-                                    hasNotNull = true;
+                                    hasNotNullConstraint = true;
                                 }
                             }
                         }
 
                         const bool isGenerated = add_column->HasDefaultFromExpression();
-                        if (hasNotNull && !isGenerated && !table.Metadata->IsOlap()) {
+                        if (hasNotNullConstraint && !isGenerated && !table.Metadata->IsOlap()) {
                             if (columnBuild == nullptr) {
                                 columnBuild = indexBuildSettings.mutable_column_build_operation()->add_column();
                             }
@@ -2193,7 +2232,7 @@ public:
                         // opt-in (NFulltext::RowIdColumn). The schemeshard creates the sequence,
                         // backfills existing rows via the column-build scan, and bit-reverses
                         // each value to spread inserts across posting-table shards.
-                        if (hasNotNull && !hasDefaultValue && !isGenerated
+                        if (hasNotNullConstraint && !hasDefaultValue && !isGenerated
                             && TString(columnName.Value()) == NKikimr::NTableIndex::NFulltext::RowIdColumn
                             && actualType->GetKind() == ETypeAnnotationKind::Data
                             && actualType->Cast<TDataExprType>()->GetName() == "Uint64")
@@ -2201,8 +2240,7 @@ public:
                             if (columnBuild == nullptr) {
                                 columnBuild = indexBuildSettings.mutable_column_build_operation()->add_column();
                             }
-                            // The not_null branch above creates columnBuild without a name; set it
-                            // unconditionally here so the schemeshard build pipeline can identify the column.
+                            // Name the column even if an earlier constraint allocated the build setting.
                             columnBuild->SetColumnName(TString(columnName));
                             columnBuild->SetNotNull(true);
                             columnBuild->set_default_from_sequence(
@@ -2213,10 +2251,10 @@ public:
                         }
 
                         if (isGenerated) {
-                            add_column->SetNotNull(hasNotNull || notNull);
+                            add_column->SetNotNull(hasNotNullConstraint || isNonOptionalType);
                         }
 
-                        if (hasNotNull && !hasDefaultValue && !isGenerated) {
+                        if (hasNotNullConstraint && !hasDefaultValue && !isGenerated) {
                             ctx.AddError(
                                 YqlIssue(ctx.GetPosition(columnTuple.Pos()),
                                     TIssuesIds::KIKIMR_BAD_REQUEST,
@@ -2224,7 +2262,7 @@ public:
                             return SyncError();
                         }
 
-                        if (hasNotNull && hasDefaultValue) {
+                        if (hasNotNullConstraint && hasDefaultValue) {
                             const Ydb::TypedValue& literal = columnBuild
                                 ? columnBuild->default_from_literal()
                                 : add_column->GetDefaultFromLiteral();
@@ -3645,7 +3683,7 @@ public:
                             "Adding VIRTUAL GENERATED columns together with columns requiring a build is not supported"));
                         return SyncError();
                     }
-                    table.Metadata->ToMessage(alterTableRequest.mutable_table_metadata());
+                    FillGeneratedAlterSchema(alterTableRequest, *table.Metadata);
                 }
 
                 future = Gateway->AlterTable(cluster, std::move(alterTableRequest), requestType, alterTableFlags, std::move(indexBuildSettings));

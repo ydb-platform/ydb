@@ -788,7 +788,7 @@ public:
             return result;
         }
 
-        // A table dropped after validation should fail ApplyIf before path resolution.
+        // Report a failed version guard even if the table has since been dropped.
         const bool checkApplyIfBeforePathLookup = pathId && AnyOf(alter.GetColumns(), IsVirtualGeneratedColumn);
         TString errStr;
         if (checkApplyIfBeforePathLookup && !context.SS->CheckApplyIf(Transaction, errStr)) {
@@ -1514,18 +1514,17 @@ TVector<ISubOperation::TPtr> CreateConsistentAlterTable(TOperationId id, const T
         return {CreateAlterTable(id, tx)};
     }
 
-    if (!path->IsTable()) {
-        if (path->IsColumnTable()) {
-            for (const auto& column : alter.GetColumns()) {
-                if (column.HasDefaultFromExpression()) {
-                    const TString error = column.GetDefaultFromExpression().GetWritable()
-                        ? "DEFAULT expressions are not supported in column tables"
-                        : "Generated columns are not supported in column tables";
-                    return {CreateReject(id, NKikimrScheme::StatusInvalidParameter, error)};
-                }
-            }
-            return {CreateAlterColumnTable(id, tx)};
+    if (path->IsColumnTable()) {
+        const auto* expression = FindIfPtr(alter.GetColumns(), [](const auto& column) { return column.HasDefaultFromExpression(); });
+        if (expression) {
+            const TString error = expression->GetDefaultFromExpression().GetWritable()
+                ? "DEFAULT expressions are not supported in column tables"
+                : "Generated columns are not supported in column tables";
+            return {CreateReject(id, NKikimrScheme::StatusInvalidParameter, error)};
         }
+        return {CreateAlterColumnTable(id, tx)};
+    }
+    if (!path->IsTable()) {
         return {CreateAlterTable(id, tx)};
     }
 

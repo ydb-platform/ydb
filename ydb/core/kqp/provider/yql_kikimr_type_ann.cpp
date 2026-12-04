@@ -907,14 +907,15 @@ namespace {
         return false;
     }
 
-    IGraphTransformer::TStatus ValidateColumnExpressions(const TExprList& columns, TKikimrTableMetadata& meta,
+    IGraphTransformer::TStatus ValidateColumnExpressions(TExprNode::TChildrenType columnDefinitions,
+        TMap<TString, TKikimrColumnMetadata>& columns, const TVector<TString>& keyColumnNames, ETableType tableType,
         TExprContext& ctx, TTypeAnnotationContext& typeCtx, const TString& cluster, TKikimrSessionContext& sessionCtx)
     {
         THashSet<TString> generatedColumns;
         THashSet<TString> expressionColumns;
         THashSet<TString> allColumns;
 
-        for (const auto& [name, col] : meta.Columns) {
+        for (const auto& [name, col] : columns) {
             allColumns.insert(name);
             if (!col.IsDefaultFromExpression()) {
                 continue;
@@ -930,27 +931,27 @@ namespace {
             return IGraphTransformer::TStatus::Ok;
         }
 
-        THashSet<TString> keyColumns(meta.KeyColumnNames.begin(), meta.KeyColumnNames.end());
+        THashSet<TString> keyColumns(keyColumnNames.begin(), keyColumnNames.end());
 
         // Row struct type used to type-check every generated expression. A DEFAULT expression
         // cannot reference columns, so it is typed against an empty struct instead
         TVector<const TItemExprType*> rowTypeItems;
-        rowTypeItems.reserve(meta.Columns.size());
-        for (const auto& [name, column] : meta.Columns) {
+        rowTypeItems.reserve(columns.size());
+        for (const auto& [name, column] : columns) {
             rowTypeItems.push_back(ctx.MakeType<TItemExprType>(name, GetColumnTypeFromMetadata(column, ctx)));
         }
 
         const TTypeAnnotationNode* rowType = ctx.MakeType<TStructExprType>(rowTypeItems);
 
         TStringBuf checkedDefaultPrefix;
-        for (auto item : columns) {
-            auto columnTuple = item.Cast<TExprList>();
+        for (const auto& item : columnDefinitions) {
+            const TExprList columnTuple(item);
             auto columnName = TString(columnTuple.Item(0).Cast<TCoAtom>().Value());
             if (!expressionColumns.contains(columnName)) {
                 continue;
             }
 
-            auto& columnMeta = meta.Columns[columnName];
+            auto& columnMeta = columns[columnName];
             if (!columnMeta.DefaultExpression->IsGenerated()) {
                 if (!CheckDefaultExpressionEnabled(sessionCtx.Config(), columnTuple.Pos(), columnName, ctx)) {
                     return IGraphTransformer::TStatus::Error;
@@ -965,7 +966,7 @@ namespace {
                         return IGraphTransformer::TStatus::Error;
                     }
                 }
-                if (meta.TableType == ETableType::ExternalTable) {
+                if (tableType == ETableType::ExternalTable) {
                     ctx.AddError(TIssue(ctx.GetPosition(columnTuple.Pos()),
                         "DEFAULT expressions are not supported in external tables"));
                     return IGraphTransformer::TStatus::Error;
@@ -1170,19 +1171,17 @@ namespace {
 
             YQL_ENSURE(constraint.Value().IsValid());
 
-            const auto& generatedValue = constraint.Value().Cast().Ref();
-            YQL_ENSURE(generatedValue.ChildrenSize() >= NGeneratedColumnConstraint::ParsedSize);
-            const bool stored = generatedValue.Child(NGeneratedColumnConstraint::StorageIndex)->Content() == "stored";
-
-            if (isAddColumn && stored) {
+            const TGeneratedColumnConstraint generated(constraint.Value().Cast().Ref());
+            YQL_ENSURE(generated.HasParsedExpression());
+            if (isAddColumn && generated.IsStored()) {
                 ctx.AddError(TIssue(ctx.GetPosition(constraint.Pos()),
                     "Column addition with a GENERATED ALWAYS AS expression is not supported"));
                 return false;
             }
 
             columnMeta.DefaultExpression = TDefaultExpressionColumnInfo{};
-            columnMeta.DefaultExpression->ExprText = TString(generatedValue.Child(NGeneratedColumnConstraint::ExpressionIndex)->Content());
-            columnMeta.DefaultExpression->Stored = stored;
+            columnMeta.DefaultExpression->ExprText = TString(generated.Expression());
+            columnMeta.DefaultExpression->Stored = generated.IsStored();
             columnMeta.SetDefaultFromExpression();
         }
 
@@ -1914,7 +1913,10 @@ private:
 
         MaybeAutoBindRowIdSequence(*meta);
 
-        if (auto status = ValidateColumnExpressions(create.Columns(), *meta, ctx, Types, cluster, *SessionCtx); status != TStatus::Ok) {
+        if (auto status = ValidateColumnExpressions(create.Columns().Ref().Children(), meta->Columns, meta->KeyColumnNames,
+                meta->TableType, ctx, Types, cluster, *SessionCtx);
+            status != TStatus::Ok)
+        {
             return status;
         }
 
@@ -2336,11 +2338,11 @@ private:
             return TStatus::Error;
         }
 
-        // A permanent CREATE leaves an existing temporary table visible in this session.
+        // Keep the CREATE payload separate from the schema visible to later statements.
         const bool keepVisibleSchema = existingOk && meta->TableType == ETableType::Table && tableDesc.Metadata && tableDesc.DoesExist()
             && (!meta->Temporary || tableDesc.Metadata->Temporary) && !IsTableRemovedBeforeCreate(create);
-        const auto declarationKey = std::make_tuple(ctx.GetPosition(create.Pos()), cluster, table, meta->Temporary);
-        SessionCtx->Query().CreateTableMetadata.insert_or_assign(declarationKey, meta);
+        const auto declarationKey = TKikimrQueryContext::CreateTableDeclarationKey(ctx.GetPosition(create.Pos()), cluster, table, meta->Temporary);
+        SessionCtx->Query().CreateTableDeclarations.insert_or_assign(declarationKey, meta);
         if (!keepVisibleSchema) {
             tableDesc.Metadata = std::move(meta);
             YQL_ENSURE(tableDesc.Load(ctx, SessionCtx->Config().SystemColumnsEnabled()));
@@ -3128,40 +3130,36 @@ private:
     TStatus ValidateAndAnnotateAddedColumnExpressions(TKiAlterTable node, const TKikimrTableMetadata& table,
         TMap<TString, TKikimrColumnMetadata>&& addedColumnMetadata, const TExprNode::TListType& addedColumns, TExprContext& ctx)
     {
-        TKikimrTableMetadata metadata(table.Cluster, table.Name);
-        metadata.Columns = table.Columns;
-        metadata.KeyColumnNames = table.KeyColumnNames;
+        auto effectiveColumns = table.Columns;
         for (auto& [name, column] : addedColumnMetadata) {
-            metadata.Columns.emplace(name, std::move(column));
+            effectiveColumns.emplace(name, std::move(column));
         }
         for (const auto& action : node.Actions()) {
             if (action.Name().Value() != "dropColumns") {
                 continue;
             }
             for (const auto& column : action.Value().Cast<TCoAtomList>()) {
-                metadata.Columns.erase(TString(column.Value()));
+                effectiveColumns.erase(TString(column.Value()));
             }
         }
 
-        const TExprList columnsToValidate(ctx.NewList(node.Pos(), TExprNode::TListType(addedColumns)));
-        if (auto status = ValidateColumnExpressions(columnsToValidate, metadata, ctx, Types, metadata.Cluster, *SessionCtx);
+        if (auto status = ValidateColumnExpressions(addedColumns, effectiveColumns, table.KeyColumnNames,
+                ETableType::Table, ctx, Types, table.Cluster, *SessionCtx);
             status != TStatus::Ok)
         {
             return status;
         }
 
-        return AnnotateGeneratedColumnDependencies(node, addedColumns, metadata, ctx);
+        return AnnotateGeneratedColumnDependencies(node, addedColumns, effectiveColumns, ctx);
     }
 
     static TStatus AnnotateGeneratedColumnDependencies(TKiAlterTable node, const TExprNode::TListType& addedColumns,
-        const TKikimrTableMetadata& metadata, TExprContext& ctx)
+        const TMap<TString, TKikimrColumnMetadata>& columns, TExprContext& ctx)
     {
-        using namespace NGeneratedColumnConstraint;
-
         TNodeOnNodeOwnedMap replacements;
         for (const auto& column : addedColumns) {
             const TExprList tuple(column);
-            const auto& columnMeta = metadata.Columns.at(TString(tuple.Item(0).Cast<TCoAtom>().Value()));
+            const auto& columnMeta = columns.at(TString(tuple.Item(0).Cast<TCoAtom>().Value()));
             if (!columnMeta.IsDefaultFromExpression()) {
                 continue;
             }
@@ -3173,21 +3171,14 @@ private:
                 }
                 const auto& dependencyNames = columnMeta.DefaultExpression->Dependencies;
                 const auto& generatedValue = constraint.Value().Cast().Ref();
-                const bool sameDependencies = generatedValue.ChildrenSize() == AnnotatedSize
-                    && std::ranges::equal(generatedValue.Child(DependenciesIndex)->Children(), dependencyNames,
-                        [](const auto& atom, const TString& name) { return atom->Content() == name; });
-                if (sameDependencies) {
+                const TGeneratedColumnConstraint generated(generatedValue);
+                if (generated.HasDependencies() && std::ranges::equal(generated.Dependencies(), dependencyNames,
+                        [](const auto& atom, const TString& name) { return atom->Content() == name; }))
+                {
                     continue;
                 }
 
-                TExprNode::TListType dependencies;
-                for (const auto& dependency : dependencyNames) {
-                    dependencies.push_back(ctx.NewAtom(constraint.Pos(), dependency));
-                }
-                auto value = generatedValue.ChildrenList();
-                value.resize(ParsedSize);
-                value.push_back(ctx.NewList(constraint.Pos(), std::move(dependencies)));
-                replacements.emplace(&generatedValue, ctx.NewList(constraint.Pos(), std::move(value)));
+                replacements.emplace(&generatedValue, generated.WithDependencies(constraint.Pos(), dependencyNames, ctx));
             }
         }
 
@@ -3195,6 +3186,7 @@ private:
             return TStatus::Ok;
         }
         node.Ptr()->ChildRef(TKiAlterTable::idx_Actions) = ctx.ReplaceNodes(node.Actions().Ptr(), replacements);
+        // Revisit the annotated actions to verify that the dependencies are stable.
         return TStatus::Repeat;
     }
 

@@ -910,53 +910,95 @@ TConnectionData GetDataFromConnectionString(const std::string& connectionString)
         return PrepareUnsupported<TGenericResult>(#name); \
     }
 
-void FillExpectedTableSchema(NKikimrSchemeOp::TTableDescription& expected, const NKikimrKqp::TKqpTableMetadataProto& metadata,
-    const NKikimrSchemeOp::TTableDescription& alter)
-{
-    // Keep the known table identity, primary key and expression dependencies for revalidation.
-    expected.SetName(metadata.GetName());
-    if (metadata.GetSchemaVersion()) {
-        const auto& id = metadata.GetPathId();
-        TPathId(id.GetOwnerId(), id.GetTableId()).ToProto(expected.MutablePathId());
-    }
+enum class ETableLifetimeChange {
+    None,
+    Removed,
+    RenamedInto,
+};
 
-    THashSet<TString> dependencies;
-    for (const auto& column : alter.GetColumns()) {
-        for (const auto& name : column.GetDefaultFromExpression().GetDependencyColumnNames()) {
-            dependencies.insert(name);
+ETableLifetimeChange GetTableLifetimeChange(const NKqpProto::TKqpSchemeOperation& scheme, const TString& tablePath) {
+    if (scheme.HasDropTable()) {
+        const auto& drop = scheme.GetDropTable();
+        if (NKikimr::CanonizePath(JoinPath({drop.GetWorkingDir(), drop.GetDrop().GetName()})) == tablePath) {
+            return ETableLifetimeChange::Removed;
         }
     }
 
-    for (const auto& column : metadata.GetColumns()) {
-        if (!dependencies.contains(column.GetName())) {
-            continue;
+    if (scheme.GetAlterTable().HasMoveTable()) {
+        const auto& move = scheme.GetAlterTable().GetMoveTable();
+        if (NKikimr::CanonizePath(move.GetDstPath()) == tablePath) {
+            return ETableLifetimeChange::RenamedInto;
         }
-        auto& copy = *expected.AddColumns();
-        copy.SetName(column.GetName());
-        copy.SetId(column.GetId());
-        copy.SetTypeId(column.GetTypeId());
-        if (column.HasTypeInfo()) {
-            copy.MutableTypeInfo()->CopyFrom(column.GetTypeInfo());
+        if (NKikimr::CanonizePath(move.GetSrcPath()) == tablePath) {
+            return ETableLifetimeChange::Removed;
         }
-        copy.SetNotNull(column.GetNotNull());
     }
-
-    expected.MutableKeyColumnNames()->CopyFrom(metadata.GetKeyColunmNames());
+    return ETableLifetimeChange::None;
 }
 
-TString CheckGeneratedAlterBatch(const NKqpProto::TKqpPhyQuery& query, const NKikimrSchemeOp::TTableDescription& expected,
-    const TKqpTempTablesState* tempTables)
-{
-    // A temporary table created in the batch has a logical name in the prepared ALTER.
-    if (expected.GetTemporary() && !tempTables) {
+struct TColumnChanges {
+    THashSet<TString> Dropped;
+    THashMap<TString, bool> NotNull;
+
+    void Collect(const NKqpProto::TKqpSchemeOperation& scheme, const TString& tablePath) {
+        if (scheme.HasSetColumnConstraint()) {
+            const auto& constraint = scheme.GetSetColumnConstraint();
+            if (NKikimr::CanonizePath(constraint.GetTablePath()) == tablePath) {
+                for (const auto& column : constraint.GetNotNullColumns()) {
+                    NotNull.try_emplace(column, true);
+                }
+            }
+            return;
+        }
+
+        const auto& modify = scheme.GetAlterTable();
+        if (modify.GetOperationType() != NKikimrSchemeOp::ESchemeOpAlterTable || !modify.HasAlterTable() || modify.HasMoveTable()) {
+            return;
+        }
+
+        const auto& alter = modify.GetAlterTable();
+        if (NKikimr::CanonizePath(JoinPath({modify.GetWorkingDir(), alter.GetName()})) != tablePath) {
+            return;
+        }
+        for (const auto& column : alter.GetDropColumns()) {
+            Dropped.insert(column.GetName());
+        }
+        for (const auto& column : alter.GetColumns()) {
+            if (!column.HasType() && column.HasNotNull()) {
+                NotNull.try_emplace(column.GetName(), column.GetNotNull());
+            }
+        }
+    }
+
+    TString CheckDependencies(const NKqpProto::TKqpGeneratedAlterSchema& schema) const {
+        for (const auto& dependency : schema.GetDependencies()) {
+            if (Dropped.contains(dependency.GetName())) {
+                return TStringBuilder() << "The batch drops generated column dependency '" << dependency.GetName()
+                    << "' before adding the generated column.";
+            }
+            const auto* notNull = NotNull.FindPtr(dependency.GetName());
+            if (notNull && *notNull != dependency.GetNotNull()) {
+                return TStringBuilder() << "Change the nullability of a generated column dependency in a separate query. The batch changes '"
+                    << dependency.GetName() << "'.";
+            }
+        }
         return {};
     }
-    const auto tablePath = expected.GetTemporary()
-        ? GetTempTablePath(tempTables->Database, tempTables->TempDirName, expected.GetName())
-        : NKikimr::CanonizePath(expected.GetName());
-    THashSet<TString> droppedColumns;
-    THashMap<TString, bool> notNullChanges;
-    // Keep the last nullability change per column within the current table's lifetime.
+};
+
+TString CheckGeneratedAlterBatch(const NKqpProto::TKqpPhyQuery& query, const NKqpProto::TKqpGeneratedAlterSchema& expected,
+    const TKqpTempTablesState* tempTables)
+{
+    if (expected.GetPendingTemporaryTable() && !tempTables) {
+        return {};
+    }
+
+    const auto tablePath = expected.GetPendingTemporaryTable()
+        ? GetTempTablePath(tempTables->Database, tempTables->TempDirName, expected.GetTablePath())
+        : NKikimr::CanonizePath(expected.GetTablePath());
+
+    // Walking backward keeps the last nullability change within this table's lifetime.
+    TColumnChanges changes;
     for (int i = query.TransactionsSize(); i > 0; --i) {
         const auto& tx = query.GetTransactions(i - 1);
         if (tx.GetType() != NKqpProto::TKqpPhyTx::TYPE_SCHEME) {
@@ -964,62 +1006,16 @@ TString CheckGeneratedAlterBatch(const NKqpProto::TKqpPhyQuery& query, const NKi
         }
 
         const auto& scheme = tx.GetSchemeOperation();
-        if (scheme.HasDropTable()) {
-            const auto& drop = scheme.GetDropTable();
-            if (NKikimr::CanonizePath(JoinPath({drop.GetWorkingDir(), drop.GetDrop().GetName()})) == tablePath) {
-                break;
-            }
-        } else if (scheme.HasAlterTable()) {
-            const auto& modify = scheme.GetAlterTable();
-            if (modify.HasMoveTable()) {
-                const auto& move = modify.GetMoveTable();
-                if (NKikimr::CanonizePath(move.GetDstPath()) == tablePath) {
-                    return "Rename the table in a separate query before adding a generated column.";
-                }
-                if (NKikimr::CanonizePath(move.GetSrcPath()) == tablePath) {
-                    break;
-                }
-                continue;
-            }
-
-            if (modify.GetOperationType() != NKikimrSchemeOp::ESchemeOpAlterTable || !modify.HasAlterTable()) {
-                continue;
-            }
-            const auto& alter = modify.GetAlterTable();
-            if (NKikimr::CanonizePath(JoinPath({modify.GetWorkingDir(), alter.GetName()})) != tablePath) {
-                continue;
-            }
-            for (const auto& column : alter.GetDropColumns()) {
-                droppedColumns.insert(column.GetName());
-            }
-            for (const auto& column : alter.GetColumns()) {
-                if (!column.HasType() && column.HasNotNull()) {
-                    notNullChanges.try_emplace(column.GetName(), column.GetNotNull());
-                }
-            }
-        } else if (scheme.HasSetColumnConstraint()) {
-            const auto& constraint = scheme.GetSetColumnConstraint();
-            if (NKikimr::CanonizePath(constraint.GetTablePath()) != tablePath) {
-                continue;
-            }
-            for (const auto& column : constraint.GetNotNullColumns()) {
-                notNullChanges.try_emplace(column, true);
-            }
+        const auto lifetimeChange = GetTableLifetimeChange(scheme, tablePath);
+        if (lifetimeChange == ETableLifetimeChange::RenamedInto) {
+            return "Rename the table in a separate query before adding a generated column.";
         }
+        if (lifetimeChange == ETableLifetimeChange::Removed) {
+            break;
+        }
+        changes.Collect(scheme, tablePath);
     }
-
-    for (const auto& dependency : expected.GetColumns()) {
-        if (droppedColumns.contains(dependency.GetName())) {
-            return TStringBuilder() << "The batch drops generated column dependency '" << dependency.GetName()
-                << "' before adding the generated column.";
-        }
-        const auto* notNull = notNullChanges.FindPtr(dependency.GetName());
-        if (notNull && *notNull != dependency.GetNotNull()) {
-            return TStringBuilder() << "Change the nullability of a generated column dependency in a separate query. The batch changes '"
-                << dependency.GetName() << "'.";
-        }
-    }
-    return {};
+    return changes.CheckDependencies(expected);
 }
 
 class TKqpGatewayProxy : public IKikimrGateway {
@@ -1445,7 +1441,7 @@ public:
         }
 
         // Ordinary ALTER cannot bind the logical path to a temporary table created earlier in this batch.
-        if (!req.has_table_metadata()) {
+        if (!req.has_generated_alter_schema()) {
             if (auto error = CheckUnresolvedTemporaryTableDdl(req.path(), "Alter the temporary table in a separate query after creating it.")) {
                 return MakeFuture(std::move(*error));
             }
@@ -1565,13 +1561,10 @@ public:
 
                 auto& phyQuery = *sessionCtx->Query().PreparingQuery->MutablePhysicalQuery();
                 // Earlier DDL may advance the table version.
-                const bool hasPriorSchemeTx = alterReq.has_table_metadata()
+                const bool hasPriorSchemeTx = alterReq.has_generated_alter_schema()
                     && AnyOf(phyQuery.GetTransactions(), [](const auto& prior) {
                         return prior.GetType() == NKqpProto::TKqpPhyTx::TYPE_SCHEME;
                     });
-
-                auto& phyTx = *phyQuery.AddTransactions();
-                phyTx.SetType(NKqpProto::TKqpPhyTx::TYPE_SCHEME);
 
                 NKikimrSchemeOp::TModifyScheme modifyScheme;
                 const TPathId invalidPathId;
@@ -1585,25 +1578,19 @@ public:
                     return;
                 }
 
-                if (alterReq.has_table_metadata()) {
-                    const auto& metadata = alterReq.table_metadata();
-                    if (metadata.GetSchemaVersion() && !hasPriorSchemeTx) {
-                        const auto& id = metadata.GetPathId();
-                        const TPathId pathId(id.GetOwnerId(), id.GetTableId());
-                        NSchemeHelpers::SetAlterTableVersionGuard(modifyScheme, pathId, metadata.GetSchemaVersion());
+                NKqpProto::TKqpSchemeOperation schemeOperation;
+                if (alterReq.has_generated_alter_schema()) {
+                    const auto& expected = alterReq.generated_alter_schema();
+                    if (expected.GetSchemaVersion() && !hasPriorSchemeTx) {
+                        NSchemeHelpers::SetAlterTableVersionGuard(
+                            modifyScheme, TPathId::FromProto(expected.GetPathId()), expected.GetSchemaVersion());
                     } else {
-                        auto& expected = *phyTx.MutableSchemeOperation()->MutableExpectedTableSchema();
-                        FillExpectedTableSchema(expected, metadata, modifyScheme.GetAlterTable());
-                        if (!expected.HasPathId()) {
-                            const auto& table = sessionCtx->Tables().GetTable(metadata.GetCluster(), metadata.GetName());
-                            expected.SetTemporary(table.Metadata->Temporary);
-                        }
-
-                        // The expression was typed before any DDL in the plan runs.
-                        if (auto batchError = CheckGeneratedAlterBatch(phyQuery, expected, sessionCtx->GetTempTablesState().get()); !batchError.empty()) {
+                        const auto batchError = CheckGeneratedAlterBatch(phyQuery, expected, sessionCtx->GetTempTablesState().get());
+                        if (!batchError.empty()) {
                             tablePromise.SetValue(ResultFromIssues<TGenericResult>(TIssuesIds::KIKIMR_BAD_REQUEST, batchError, {}));
                             return;
                         }
+                        schemeOperation.MutableGeneratedAlterSchema()->CopyFrom(expected);
                     }
                 }
 
@@ -1619,10 +1606,14 @@ public:
                         return;
                     }
                     buildSettings.MutableAlterMainTablePayload()->PackFrom(modifyScheme);
-                    phyTx.MutableSchemeOperation()->MutableBuildOperation()->CopyFrom(buildSettings);
+                    schemeOperation.MutableBuildOperation()->Swap(&buildSettings);
                 } else {
-                    phyTx.MutableSchemeOperation()->MutableAlterTable()->CopyFrom(modifyScheme);
+                    schemeOperation.MutableAlterTable()->Swap(&modifyScheme);
                 }
+
+                auto& phyTx = *phyQuery.AddTransactions();
+                phyTx.SetType(NKqpProto::TKqpPhyTx::TYPE_SCHEME);
+                phyTx.MutableSchemeOperation()->Swap(&schemeOperation);
 
                 TGenericResult result;
                 result.SetSuccess();
@@ -4074,18 +4065,8 @@ private:
         const auto tablePath = NKikimr::CanonizePath(path);
         const auto& query = SessionCtx->Query().PreparingQuery->GetPhysicalQuery();
         const bool hasTemporaryCreate = AnyOf(query.GetTransactions(), [&](const auto& tx) {
-            if (tx.GetType() != NKqpProto::TKqpPhyTx::TYPE_SCHEME || !tx.GetSchemeOperation().HasCreateTable()) {
-                return false;
-            }
-
-            const auto& create = tx.GetSchemeOperation().GetCreateTable();
-            const auto matches = [&](const auto& table) {
-                return table.GetTemporary() && NKikimr::CanonizePath(JoinPath({create.GetWorkingDir(), table.GetName()})) == tablePath;
-            };
-            if (create.HasCreateColumnTable()) {
-                return matches(create.GetCreateColumnTable());
-            }
-            return create.HasCreateIndexedTable() ? matches(create.GetCreateIndexedTable().GetTableDescription()) : matches(create.GetCreateTable());
+            const auto create = GetTemporaryCreateTablePath(tx);
+            return create && NKikimr::CanonizePath(JoinPath({create->first, create->second})) == tablePath;
         });
         if (hasTemporaryCreate) {
             return ResultFromIssues<TGenericResult>(TIssuesIds::KIKIMR_BAD_REQUEST, TString(message), {});

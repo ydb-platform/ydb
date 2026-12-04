@@ -1,6 +1,5 @@
 #pragma once
 
-#include <ydb/core/base/path.h>
 #include <ydb/core/kqp/common/result_set_format/settings/settings.h>
 #include <ydb/core/kqp/query_data/kqp_prepared_query.h>
 #include <yql/essentials/core/yql_data_provider.h>
@@ -182,14 +181,6 @@ public:
 };
 
 class TQueryData : NMiniKQL::ITerminator {
-public:
-    using TPtr = std::shared_ptr<TQueryData>;
-
-    struct TCreatedTable {
-        TString ActualPath;
-        ui64 CreateTxId;
-    };
-
 private:
     using TTypedUnboxedValue = std::pair<NKikimr::NMiniKQL::TType*, NUdf::TUnboxedValue>;
     using TNamedUnboxedValue = std::pair<const TString, TTypedUnboxedValue>;
@@ -217,9 +208,11 @@ private:
     TTxAllocatorState::TPtr AllocState;
     THashSet<ui32> BuiltResultIndexes;
     mutable TPartitionedParamMap PartitionedParams;
-    THashMap<TString, TCreatedTable> CreatedTables;
+    THashMap<TString, ui64> CreatedTableTxIds;
 
 public:
+    using TPtr = std::shared_ptr<TQueryData>;
+
     TQueryData(const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry,
         TIntrusivePtr<ITimeProvider> timeProvider, TIntrusivePtr<IRandomProvider> randomProvider);
     TQueryData(TTxAllocatorState::TPtr allocatorState);
@@ -240,13 +233,12 @@ public:
     void AddTxResults(ui32 txIndex, TVector<TKqpExecuterTxResult>&& results);
     void AddTxHolders(TVector<TKqpPhyTxHolder::TConstPtr>&& holders);
 
-    void RememberCreatedTable(TCreatedTable table) {
-        auto actualPath = table.ActualPath;
-        CreatedTables.insert_or_assign(std::move(actualPath), std::move(table));
+    void RememberCreatedTable(TString canonicalPath, ui64 createTxId) {
+        CreatedTableTxIds.insert_or_assign(std::move(canonicalPath), createTxId);
     }
 
-    const TCreatedTable* FindCreatedTable(const TString& actualPath) const {
-        return CreatedTables.FindPtr(CanonizePath(actualPath));
+    const ui64* FindCreatedTableTxId(const TString& canonicalPath) const {
+        return CreatedTableTxIds.FindPtr(canonicalPath);
     }
 
     bool AddShardParam(ui64 shardId, const TString& name, NKikimr::NMiniKQL::TType* type, NKikimr::NMiniKQL::TUnboxedValueVector&& value);

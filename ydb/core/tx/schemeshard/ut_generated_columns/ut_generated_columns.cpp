@@ -2,6 +2,8 @@
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 
+#include <util/string/printf.h>
+
 using namespace NKikimr;
 using namespace NSchemeShard;
 using namespace NSchemeShardUT_Private;
@@ -1283,19 +1285,24 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
             TimeCastBucketsPerMediator: 2
         )");
         env.TestWaitNotification(runtime, txId);
+
+        const auto ttlRunInterval = TDuration::Minutes(15);
+        const TString ttlSettings = Sprintf(R"(
+            TTLSettings {
+                Enabled {
+                    ColumnName: "ts"
+                    ExpireAfterSeconds: 3600
+                    SysSettings { RunInterval: %)" PRIu64 R"( }
+                }
+            }
+        )", ttlRunInterval.GetValue());
+
         TestCreateTable(runtime, ++txId, "/MyRoot/Tenant", R"(
             Name: "Table"
             Columns { Name: "key" Type: "Uint64" }
             Columns { Name: "ts" Type: "Timestamp" }
             KeyColumnNames: ["key"]
-            TTLSettings {
-                Enabled {
-                    ColumnName: "ts"
-                    ExpireAfterSeconds: 3600
-                    SysSettings { RunInterval: 900000000 }
-                }
-            }
-        )");
+        )" + ttlSettings);
         env.TestWaitNotification(runtime, txId);
 
         TestAlterSubDomain(runtime, ++txId, "/MyRoot", R"(
@@ -1306,14 +1313,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
 
         TestAlterTable(runtime, ++txId, "/MyRoot/Tenant", R"(
             Name: "Table"
-            TTLSettings {
-                Enabled {
-                    ColumnName: "ts"
-                    ExpireAfterSeconds: 3600
-                    SysSettings { RunInterval: 900000000 }
-                }
-            }
-        )", {{NKikimrScheme::StatusInvalidParameter, "TTL run interval cannot be less than limit: 1800"}});
+        )" + ttlSettings, {{NKikimrScheme::StatusInvalidParameter, "TTL run interval cannot be less than limit: 1800"}});
 
         TestAlterTable(runtime, ++txId, "/MyRoot/Tenant", R"(
             Name: "Table"
@@ -1332,7 +1332,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         CheckGeneratedColumn(describe, "v", "key", false, {"key"});
         const auto& ttl = describe.GetPathDescription().GetTable().GetTTLSettings().GetEnabled();
         UNIT_ASSERT_VALUES_EQUAL(ttl.GetColumnName(), "ts");
-        UNIT_ASSERT_VALUES_EQUAL(ttl.GetSysSettings().GetRunInterval(), TDuration::Minutes(15).GetValue());
+        UNIT_ASSERT_VALUES_EQUAL(ttl.GetSysSettings().GetRunInterval(), ttlRunInterval.GetValue());
     }
 
     Y_UNIT_TEST(AlterAddNotNullVirtualColumnSurvivesRestart) {

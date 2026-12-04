@@ -527,6 +527,86 @@ ui32 TTableInfo::GetColumnIdByNameSlow(const TString& columnName) const {
 
 namespace {
 
+bool ValidateGeneratedColumnNullabilityChange(const TTableInfo& source, const NKikimrSchemeOp::TTableDescription& op,
+    const TTableInfo::TColumn& sourceColumn, TString& errStr)
+{
+    const auto& colName = sourceColumn.Name;
+    if (sourceColumn.IsGenerated()) {
+        errStr = Sprintf("Can't change nullability of generated column '%s'", colName.c_str());
+        return false;
+    }
+
+    for (const auto& [_, srcCol] : source.Columns) {
+        NKikimrSchemeOp::TDefaultExpressionColumnDescription generatedDesc;
+        if (srcCol.IsDropped() || !srcCol.TryGetDefaultExpression(generatedDesc) || generatedDesc.GetWritable()) {
+            continue;
+        }
+
+        if (IsIn(generatedDesc.GetDependencyColumnNames(), colName)) {
+            errStr = Sprintf("Can't change nullability of column '%s': it is used by generated column '%s'",
+                colName.c_str(), srcCol.Name.data());
+            return false;
+        }
+    }
+
+    for (const auto& generatedColumn : op.GetColumns()) {
+        if (!generatedColumn.HasDefaultFromExpression() || generatedColumn.GetDefaultFromExpression().GetWritable()) {
+            continue;
+        }
+        if (IsIn(generatedColumn.GetDefaultFromExpression().GetDependencyColumnNames(), colName)) {
+            errStr = Sprintf("Can't change nullability of column '%s': it is used by generated column '%s'",
+                colName.c_str(), generatedColumn.GetName().c_str());
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ValidateNewColumnExpression(const NKikimrSchemeOp::TColumnDescription& col,
+    const TTableInfo::TCreateAlterDataFeatureFlags& featureFlags, bool isAlter, bool isPgType, bool hasNonDefaultFamily, TString& errStr)
+{
+    const auto& colName = col.GetName();
+    const auto& defaultExpression = col.GetDefaultFromExpression();
+    const bool stored = defaultExpression.GetStored();
+    if (defaultExpression.GetWritable()) {
+        if (isAlter) {
+            errStr = "Adding a column with a DEFAULT expression is not supported";
+            return false;
+        }
+        if (!featureFlags.EnableDefaultFromExpression) {
+            errStr = Sprintf("DEFAULT expressions are disabled. Column: %s", colName.c_str());
+            return false;
+        }
+    } else if (stored && !featureFlags.EnableGeneratedStored) {
+        errStr = Sprintf("STORED GENERATED columns are disabled. Column: %s", colName.c_str());
+        return false;
+    } else if (!stored && !featureFlags.EnableGeneratedVirtual) {
+        errStr = Sprintf("VIRTUAL GENERATED columns are disabled. Column: %s", colName.c_str());
+        return false;
+    }
+
+    if (isAlter && stored) {
+        errStr = "Adding STORED GENERATED columns is not supported";
+        return false;
+    }
+
+    if (isAlter && !stored && !featureFlags.EnableAddColumnGeneratedVirtual) {
+        errStr = "Adding VIRTUAL GENERATED columns is disabled (EnableAddColumnGeneratedVirtual)";
+        return false;
+    }
+
+    if (isAlter && !stored && isPgType) {
+        errStr = "Adding VIRTUAL GENERATED columns with PostgreSQL types is not supported";
+        return false;
+    }
+
+    if (!stored && hasNonDefaultFamily) {
+        errStr = Sprintf("Cannot set column family for virtual generated column '%s'", colName.c_str());
+        return false;
+    }
+    return true;
+}
+
 bool ValidateGeneratedColumnDependencies(
     const TTableInfo* source,
     const NKikimrSchemeOp::TTableDescription& op,
@@ -759,35 +839,10 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                 }
             }
 
-            if (isChangeNotNullConstraint || isChangeSetNotNullInProgress) {
-                if (sourceColumn.IsGenerated()) {
-                    errStr = Sprintf("Can't change nullability of generated column '%s'", colName.c_str());
-                    return nullptr;
-                }
-
-                for (const auto& [_, srcCol] : source->Columns) {
-                    NKikimrSchemeOp::TDefaultExpressionColumnDescription generatedDesc;
-                    if (srcCol.IsDropped() || !srcCol.TryGetDefaultExpression(generatedDesc) || generatedDesc.GetWritable()) {
-                        continue;
-                    }
-
-                    if (IsIn(generatedDesc.GetDependencyColumnNames(), colName)) {
-                        errStr = Sprintf("Can't change nullability of column '%s': it is used by generated column '%s'",
-                            colName.c_str(), srcCol.Name.data());
-                        return nullptr;
-                    }
-                }
-
-                for (const auto& generatedColumn : op.GetColumns()) {
-                    if (!generatedColumn.HasDefaultFromExpression() || generatedColumn.GetDefaultFromExpression().GetWritable()) {
-                        continue;
-                    }
-                    if (IsIn(generatedColumn.GetDefaultFromExpression().GetDependencyColumnNames(), colName)) {
-                        errStr = Sprintf("Can't change nullability of column '%s': it is used by generated column '%s'",
-                            colName.c_str(), generatedColumn.GetName().c_str());
-                        return nullptr;
-                    }
-                }
+            if ((isChangeNotNullConstraint || isChangeSetNotNullInProgress)
+                && !ValidateGeneratedColumnNullabilityChange(*source, op, sourceColumn, errStr))
+            {
+                return nullptr;
             }
 
             if (col.HasDefaultFromSequence()) {
@@ -931,45 +986,11 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                 return nullptr;
             }
 
-            if (col.HasDefaultFromExpression()) {
-                const auto& defaultExpression = col.GetDefaultFromExpression();
-                const bool stored = defaultExpression.GetStored();
-                if (defaultExpression.GetWritable()) {
-                    if (source) {
-                        errStr = "Adding a column with a DEFAULT expression is not supported";
-                        return nullptr;
-                    }
-                    if (!featureFlags.EnableDefaultFromExpression) {
-                        errStr = Sprintf("DEFAULT expressions are disabled. Column: %s", colName.c_str());
-                        return nullptr;
-                    }
-                } else if (stored && !featureFlags.EnableGeneratedStored) {
-                    errStr = Sprintf("STORED GENERATED columns are disabled. Column: %s", colName.c_str());
-                    return nullptr;
-                } else if (!stored && !featureFlags.EnableGeneratedVirtual) {
-                    errStr = Sprintf("VIRTUAL GENERATED columns are disabled. Column: %s", colName.c_str());
-                    return nullptr;
-                }
-
-                if (source && stored) {
-                    errStr = "Adding STORED GENERATED columns is not supported";
-                    return nullptr;
-                }
-
-                if (source && !stored && !featureFlags.EnableAddColumnGeneratedVirtual) {
-                    errStr = "Adding VIRTUAL GENERATED columns is disabled (EnableAddColumnGeneratedVirtual)";
-                    return nullptr;
-                }
-
-                if (source && !stored && typeInfo.GetTypeId() == NScheme::NTypeIds::Pg) {
-                    errStr = "Adding VIRTUAL GENERATED columns with PostgreSQL types is not supported";
-                    return nullptr;
-                }
-
-                if (!stored && columnFamily && columnFamily->GetId() != 0) {
-                    errStr = Sprintf("Cannot set column family for virtual generated column '%s'", colName.c_str());
-                    return nullptr;
-                }
+            if (col.HasDefaultFromExpression()
+                && !ValidateNewColumnExpression(col, featureFlags, bool(source), typeInfo.GetTypeId() == NScheme::NTypeIds::Pg,
+                    columnFamily && columnFamily->GetId() != 0, errStr))
+            {
+                return nullptr;
             }
 
             alterData->NextColumnId = Max(colId + 1, alterData->NextColumnId);
@@ -1037,7 +1058,8 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                     continue;
                 }
 
-                if (auto it = alterData->Columns.find(srcColId); it != alterData->Columns.end() && it->second.DeleteVersion == alterData->AlterVersion) {
+                const auto* altered = alterData->Columns.FindPtr(srcColId);
+                if (altered && altered->DeleteVersion == alterData->AlterVersion) {
                     continue;
                 }
 

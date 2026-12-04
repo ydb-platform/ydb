@@ -549,91 +549,19 @@ TString ExpectedVirtualReturningRow(const TVirtualReturningProjection& projectio
     return expected;
 }
 
-enum class EVirtualReturningDml {
-    Insert,
-    InsertOrRevert,
-    Upsert,
-    Replace,
-    UpdateWhere,
-    UpdateOn,
-    DeleteWhere,
-    DeleteOn,
+TKikimrSettings GeneratedColumnsTempTableSettings() {
+    auto appConfig = GeneratedColumnsAppConfig();
+    appConfig.MutableTableServiceConfig()->SetEnableTempTablesForUser(true);
+    return TKikimrSettings(appConfig).SetWithSampleTables(false).SetEnableTempTables(true);
+}
+
+struct TVirtualReturningDml {
+    TStringBuf Name;
+    bool SeedRow;
+    i32 ChangeInA;
+    bool DeletesRow;
+    TString (*BuildQuery)(i32 key, i32 initialA, i32 finalA);
 };
-
-TStringBuf VirtualReturningDmlName(EVirtualReturningDml dml) {
-    switch (dml) {
-        case EVirtualReturningDml::Insert:
-            return "INSERT";
-        case EVirtualReturningDml::InsertOrRevert:
-            return "INSERT OR REVERT";
-        case EVirtualReturningDml::Upsert:
-            return "UPSERT";
-        case EVirtualReturningDml::Replace:
-            return "REPLACE";
-        case EVirtualReturningDml::UpdateWhere:
-            return "UPDATE WHERE";
-        case EVirtualReturningDml::UpdateOn:
-            return "UPDATE ON";
-        case EVirtualReturningDml::DeleteWhere:
-            return "DELETE WHERE";
-        case EVirtualReturningDml::DeleteOn:
-            return "DELETE ON";
-    }
-    Y_UNREACHABLE();
-}
-
-bool VirtualReturningDmlNeedsSeed(EVirtualReturningDml dml) {
-    return dml != EVirtualReturningDml::Insert
-        && dml != EVirtualReturningDml::InsertOrRevert;
-}
-
-i32 VirtualReturningFinalA(EVirtualReturningDml dml, i32 initialA) {
-    switch (dml) {
-        case EVirtualReturningDml::Replace:
-        case EVirtualReturningDml::UpdateWhere:
-        case EVirtualReturningDml::UpdateOn:
-            return initialA + 100;
-        default:
-            return initialA;
-    }
-}
-
-TString BuildVirtualReturningDml(EVirtualReturningDml dml, i32 k, i32 initialA,
-    const TVirtualReturningProjection& projection)
-{
-    const i32 finalA = VirtualReturningFinalA(dml, initialA);
-    TStringBuilder query;
-    switch (dml) {
-        case EVirtualReturningDml::Insert:
-            query << "INSERT INTO VReturningMatrix (k, a) VALUES (" << k << ", " << initialA << ")";
-            break;
-        case EVirtualReturningDml::InsertOrRevert:
-            query << "INSERT OR REVERT INTO VReturningMatrix (k, a) VALUES (" << k << ", " << initialA << ")";
-            break;
-        case EVirtualReturningDml::Upsert:
-            // Omitting a for an existing row checks that RETURNING uses its preserved value.
-            query << "UPSERT INTO VReturningMatrix (k) VALUES (" << k << ")";
-            break;
-        case EVirtualReturningDml::Replace:
-            query << "REPLACE INTO VReturningMatrix (k, a) VALUES (" << k << ", " << finalA << ")";
-            break;
-        case EVirtualReturningDml::UpdateWhere:
-            query << "UPDATE VReturningMatrix SET a = " << finalA
-                  << " WHERE k = " << k << " AND v = " << initialA * 10;
-            break;
-        case EVirtualReturningDml::UpdateOn:
-            query << "UPDATE VReturningMatrix ON (k, a) VALUES (" << k << ", " << finalA << ")";
-            break;
-        case EVirtualReturningDml::DeleteWhere:
-            query << "DELETE FROM VReturningMatrix WHERE k = " << k << " AND v = " << initialA * 10;
-            break;
-        case EVirtualReturningDml::DeleteOn:
-            query << "DELETE FROM VReturningMatrix ON (k) VALUES (" << k << ")";
-            break;
-    }
-    query << " RETURNING " << projection.Sql << ";";
-    return query;
-}
 
 void SeedVirtualReturningDml(TTestFixture& fixture, i32 firstKey) {
     TStringBuilder query;
@@ -649,8 +577,8 @@ void SeedVirtualReturningDml(TTestFixture& fixture, i32 firstKey) {
     fixture.Exec(query);
 }
 
-TString ExpectedVirtualReturningRange(EVirtualReturningDml dml, i32 firstKey) {
-    if (dml == EVirtualReturningDml::DeleteWhere || dml == EVirtualReturningDml::DeleteOn) {
+TString ExpectedVirtualReturningRange(const TVirtualReturningDml& dml, i32 firstKey) {
+    if (dml.DeletesRow) {
         return "[]";
     }
 
@@ -661,7 +589,7 @@ TString ExpectedVirtualReturningRange(EVirtualReturningDml dml, i32 firstKey) {
             expected << ";";
         }
         const i32 k = firstKey + i;
-        const i32 a = VirtualReturningFinalA(dml, k + 10);
+        const i32 a = k + 10 + dml.ChangeInA;
         expected << "[" << k << ";[" << a << "];" << a * 10 << "]";
     }
     expected << "]";
@@ -683,21 +611,38 @@ void CheckVirtualReturningProjectionMatrix(bool enableStreamWrite, bool alterAdd
 
     UNIT_ASSERT_VALUES_EQUAL(VirtualReturningProjections().size(), 16u);
 
-    const TVector<EVirtualReturningDml> dmls = {
-        EVirtualReturningDml::Insert,
-        EVirtualReturningDml::InsertOrRevert,
-        EVirtualReturningDml::Upsert,
-        EVirtualReturningDml::Replace,
-        EVirtualReturningDml::UpdateWhere,
-        EVirtualReturningDml::UpdateOn,
-        EVirtualReturningDml::DeleteWhere,
-        EVirtualReturningDml::DeleteOn,
+    const TVirtualReturningDml dmls[] = {
+        {"INSERT", false, 0, false, [](i32 k, i32 a, i32) -> TString {
+            return TStringBuilder() << "INSERT INTO VReturningMatrix (k, a) VALUES (" << k << ", " << a << ")";
+        }},
+        {"INSERT OR REVERT", false, 0, false, [](i32 k, i32 a, i32) -> TString {
+            return TStringBuilder() << "INSERT OR REVERT INTO VReturningMatrix (k, a) VALUES (" << k << ", " << a << ")";
+        }},
+        {"UPSERT", true, 0, false, [](i32 k, i32, i32) -> TString {
+            // Omitting a checks that RETURNING uses the existing value.
+            return TStringBuilder() << "UPSERT INTO VReturningMatrix (k) VALUES (" << k << ")";
+        }},
+        {"REPLACE", true, 100, false, [](i32 k, i32, i32 a) -> TString {
+            return TStringBuilder() << "REPLACE INTO VReturningMatrix (k, a) VALUES (" << k << ", " << a << ")";
+        }},
+        {"UPDATE WHERE", true, 100, false, [](i32 k, i32 initialA, i32 finalA) -> TString {
+            return TStringBuilder() << "UPDATE VReturningMatrix SET a = " << finalA << " WHERE k = " << k << " AND v = " << initialA * 10;
+        }},
+        {"UPDATE ON", true, 100, false, [](i32 k, i32, i32 a) -> TString {
+            return TStringBuilder() << "UPDATE VReturningMatrix ON (k, a) VALUES (" << k << ", " << a << ")";
+        }},
+        {"DELETE WHERE", true, 0, true, [](i32 k, i32 a, i32) -> TString {
+            return TStringBuilder() << "DELETE FROM VReturningMatrix WHERE k = " << k << " AND v = " << a * 10;
+        }},
+        {"DELETE ON", true, 0, true, [](i32 k, i32, i32) -> TString {
+            return TStringBuilder() << "DELETE FROM VReturningMatrix ON (k) VALUES (" << k << ")";
+        }},
     };
 
-    for (size_t dmlIndex = 0; dmlIndex < dmls.size(); ++dmlIndex) {
-        const auto dml = dmls[dmlIndex];
+    for (size_t dmlIndex = 0; dmlIndex < std::size(dmls); ++dmlIndex) {
+        const auto& dml = dmls[dmlIndex];
         const i32 firstKey = 1000 * (dmlIndex + 1);
-        if (VirtualReturningDmlNeedsSeed(dml)) {
+        if (dml.SeedRow) {
             SeedVirtualReturningDml(fixture, firstKey);
         }
 
@@ -705,14 +650,11 @@ void CheckVirtualReturningProjectionMatrix(bool enableStreamWrite, bool alterAdd
             const auto& projection = VirtualReturningProjections()[projectionIndex];
             const i32 k = firstKey + projectionIndex;
             const i32 initialA = k + 10;
-            const i32 expectedA = VirtualReturningFinalA(dml, initialA);
-            const TString query = BuildVirtualReturningDml(dml, k, initialA, projection);
+            const i32 expectedA = initialA + dml.ChangeInA;
+            const TString query = TStringBuilder() << dml.BuildQuery(k, initialA, expectedA) << " RETURNING " << projection.Sql << ";";
             const TString actual = fixture.QueryYson(query);
-            CompareYson(
-                ExpectedVirtualReturningRow(projection, k, expectedA),
-                actual,
-                TStringBuilder() << VirtualReturningDmlName(dml)
-                    << " with RETURNING " << projection.Sql << ": " << query);
+            CompareYson(ExpectedVirtualReturningRow(projection, k, expectedA), actual,
+                TStringBuilder() << dml.Name << " with RETURNING " << projection.Sql << ": " << query);
         }
 
         const TString select = TStringBuilder()
@@ -838,6 +780,47 @@ void CheckVirtualReturningWithFulltextIndex(bool compact, bool alterAddColumn) {
     fixture.Check(
         "SELECT k, v FROM VFulltext VIEW idx_text WHERE FulltextMatch(text, \"cats\");",
         "[[1;21]]");
+}
+
+TVector<TString> ReadTestChangefeed(const NYdb::TDriver& driver) {
+    NYdb::NTopic::TTopicClient topicClient(driver);
+    NYdb::NTopic::TReadSessionSettings readSettings;
+    readSettings.ConsumerName("test_consumer");
+    readSettings.AppendTopics(NYdb::NTopic::TTopicReadSettings().Path("/Root/TestTable/feed"));
+    auto readSession = topicClient.CreateReadSession(readSettings);
+
+    TVector<TString> messages;
+    bool sawPartitionStart = false;
+    const auto deadline = TInstant::Now() + TDuration::Seconds(10);
+    while (messages.size() < 3 && TInstant::Now() < deadline) {
+        if (!readSession->WaitEvent().Wait(TDuration::Seconds(1))) {
+            continue;
+        }
+
+        for (auto& event : readSession->GetEvents(false)) {
+            if (auto* data = std::get_if<NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent>(&event)) {
+                for (auto& message : data->GetMessages()) {
+                    messages.emplace_back(message.GetData());
+                }
+                data->Commit();
+            } else if (auto* start = std::get_if<NYdb::NTopic::TReadSessionEvent::TStartPartitionSessionEvent>(&event)) {
+                start->Confirm();
+                sawPartitionStart = true;
+            } else if (auto* stop = std::get_if<NYdb::NTopic::TReadSessionEvent::TStopPartitionSessionEvent>(&event)) {
+                stop->Confirm();
+            } else if (auto* end = std::get_if<NYdb::NTopic::TReadSessionEvent::TEndPartitionSessionEvent>(&event)) {
+                end->Confirm();
+            } else if (std::get_if<NYdb::NTopic::TSessionClosedEvent>(&event)) {
+                UNIT_FAIL("topic read session closed before all CDC messages arrived");
+            } else if (std::get_if<NYdb::NTopic::TReadSessionEvent::TPartitionSessionClosedEvent>(&event)) {
+                UNIT_FAIL("topic partition session closed before all CDC messages arrived");
+            }
+        }
+    }
+
+    UNIT_ASSERT_C(sawPartitionStart, "topic partition session did not start before the deadline");
+    UNIT_ASSERT_VALUES_EQUAL_C(messages.size(), 3u, JoinSeq("\n", messages));
+    return messages;
 }
 
 enum class EGeneratedColumnSchemaChange {
@@ -3082,43 +3065,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
 
         exec("DELETE FROM `/Root/TestTable` WHERE k = 1;");
 
-        NYdb::NTopic::TTopicClient topicClient(kikimr.GetDriver());
-        NYdb::NTopic::TReadSessionSettings readSettings;
-        readSettings.ConsumerName("test_consumer");
-        readSettings.AppendTopics(NYdb::NTopic::TTopicReadSettings().Path("/Root/TestTable/feed"));
-        auto readSession = topicClient.CreateReadSession(readSettings);
-
-        TVector<TString> messages;
-        bool sawPartitionStart = false;
-        const auto deadline = TInstant::Now() + TDuration::Seconds(10);
-        while (messages.size() < 3 && TInstant::Now() < deadline) {
-            if (!readSession->WaitEvent().Wait(TDuration::Seconds(1))) {
-                continue;
-            }
-
-            for (auto& event : readSession->GetEvents(false)) {
-                if (auto* data = std::get_if<NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent>(&event)) {
-                    for (auto& message : data->GetMessages()) {
-                        messages.emplace_back(message.GetData());
-                    }
-                    data->Commit();
-                } else if (auto* start = std::get_if<NYdb::NTopic::TReadSessionEvent::TStartPartitionSessionEvent>(&event)) {
-                    start->Confirm();
-                    sawPartitionStart = true;
-                } else if (auto* stop = std::get_if<NYdb::NTopic::TReadSessionEvent::TStopPartitionSessionEvent>(&event)) {
-                    stop->Confirm();
-                } else if (auto* end = std::get_if<NYdb::NTopic::TReadSessionEvent::TEndPartitionSessionEvent>(&event)) {
-                    end->Confirm();
-                } else if (std::get_if<NYdb::NTopic::TSessionClosedEvent>(&event)) {
-                    UNIT_FAIL("topic read session closed before all CDC messages arrived");
-                } else if (std::get_if<NYdb::NTopic::TReadSessionEvent::TPartitionSessionClosedEvent>(&event)) {
-                    UNIT_FAIL("topic partition session closed before all CDC messages arrived");
-                }
-            }
-        }
-
-        UNIT_ASSERT_C(sawPartitionStart, "topic partition session did not start before the deadline");
-        UNIT_ASSERT_VALUES_EQUAL_C(messages.size(), 3u, JoinSeq("\n", messages));
+        const auto messages = ReadTestChangefeed(kikimr.GetDriver());
 
         bool sawInsert = false;
         bool sawUpdate = false;
@@ -6224,7 +6171,9 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                     auto& navigate = *ev->Get<TNavigateResult>()->Request;
                     if (navigate.ResultSet.size() == 1) {
                         auto& entry = navigate.ResultSet.front();
-                        if (entry.Path == tablePath && entry.Operation == TNavigate::OpTable && entry.SyncVersion && entry.Status == TNavigate::EStatus::Ok) {
+                        const bool isGeneratedAlterLookup = entry.Path == tablePath && entry.Operation == TNavigate::OpTable
+                            && entry.SyncVersion && entry.Status == TNavigate::EStatus::Ok;
+                        if (isGeneratedAlterLookup) {
                             entry.Status = RedirectLookupError ? TNavigate::EStatus::RedirectLookupError : TNavigate::EStatus::LookupError;
                             ++navigate.ErrorCount;
                             injectedLookupError = true;
@@ -6306,9 +6255,7 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
         }
 
         Y_UNIT_TEST(AlterAddVirtualColumnAfterTemporaryTableCreation) {
-            auto appConfig = GeneratedColumnsAppConfig();
-            appConfig.MutableTableServiceConfig()->SetEnableTempTablesForUser(true);
-            TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false).SetEnableTempTables(true));
+            TKikimrRunner kikimr(GeneratedColumnsTempTableSettings());
             auto client = kikimr.GetQueryClient();
             auto session = client.GetSession().GetValueSync().GetSession();
             auto exec = [&](const std::string& query) {
@@ -6329,9 +6276,7 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
         }
 
         Y_UNIT_TEST_TWIN(AlterAddVirtualColumnToTemporaryTableWithPermanentRename, RenameFirst) {
-            auto appConfig = GeneratedColumnsAppConfig();
-            appConfig.MutableTableServiceConfig()->SetEnableTempTablesForUser(true);
-            TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false).SetEnableTempTables(true));
+            TKikimrRunner kikimr(GeneratedColumnsTempTableSettings());
             auto client = kikimr.GetQueryClient();
             auto owner = client.GetSession().GetValueSync().GetSession();
             auto observer = client.GetSession().GetValueSync().GetSession();
@@ -6354,9 +6299,7 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
         }
 
         Y_UNIT_TEST_TWIN(OrdinaryAlterAfterTemporaryTableCreationInBatchIsRejected, AddGeneratedColumn) {
-            auto appConfig = GeneratedColumnsAppConfig();
-            appConfig.MutableTableServiceConfig()->SetEnableTempTablesForUser(true);
-            TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false).SetEnableTempTables(true));
+            TKikimrRunner kikimr(GeneratedColumnsTempTableSettings());
             auto client = kikimr.GetQueryClient();
             auto owner = client.GetSession().GetValueSync().GetSession();
             auto observer = client.GetSession().GetValueSync().GetSession();
@@ -6384,42 +6327,40 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             CompareYson("[[[100];10]]", FormatResultSetYson(exec(observer, "SELECT * FROM Temp;").GetResultSet(0)));
         }
 
-        void CheckTableDdlWithUnboundTemporaryTarget(const std::string& ddl) {
-            auto appConfig = GeneratedColumnsAppConfig();
-            appConfig.MutableTableServiceConfig()->SetEnableTempTablesForUser(true);
+        void CheckTableDdlWithUnboundTemporaryTarget(const std::string& ddl, TStringBuf diagnostic) {
             TTestFixture fixture("CREATE TABLE Temp (k Int32 NOT NULL, a Int32, PRIMARY KEY (k));",
-                "INSERT INTO Temp (k, a) VALUES (10, 100);", TKikimrSettings(appConfig).SetWithSampleTables(false).SetEnableTempTables(true));
+                "INSERT INTO Temp (k, a) VALUES (10, 100);", GeneratedColumnsTempTableSettings());
 
             const std::string create = "CREATE TEMP TABLE Temp (k Int32 NOT NULL, a Int32, PRIMARY KEY (k));";
             const std::string add = "ALTER TABLE Temp ADD COLUMN v Int32 AS (a + 1);";
             const auto result = fixture.QuerySession().ExecuteQuery(create + ddl + add, TTxControl::NoTx()).GetValueSync();
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::BAD_REQUEST, result.GetIssues().ToString());
+
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), diagnostic);
             fixture.Check("SELECT * FROM Temp;", "[[[100];10]]");
         }
 
         Y_UNIT_TEST(DropTemporaryTableCreatedInBatchIsRejected) {
-            CheckTableDdlWithUnboundTemporaryTarget("DROP TABLE Temp;");
+            CheckTableDdlWithUnboundTemporaryTarget("DROP TABLE Temp;", "Drop the temporary table in a separate query after creating it.");
         }
 
         Y_UNIT_TEST(DropTemporaryTableIfExistsCreatedInBatchIsRejected) {
-            CheckTableDdlWithUnboundTemporaryTarget("DROP TABLE IF EXISTS Temp;");
+            CheckTableDdlWithUnboundTemporaryTarget("DROP TABLE IF EXISTS Temp;", "Drop the temporary table in a separate query after creating it.");
         }
 
         Y_UNIT_TEST(RenameTemporaryTableCreatedInBatchIsRejected) {
-            CheckTableDdlWithUnboundTemporaryTarget("ALTER TABLE Temp RENAME TO Renamed;");
+            CheckTableDdlWithUnboundTemporaryTarget("ALTER TABLE Temp RENAME TO Renamed;", "Cannot rename a temporary table created earlier in the same query.");
         }
 
         Y_UNIT_TEST(TruncateTemporaryTableCreatedInBatchIsRejected) {
-            CheckTableDdlWithUnboundTemporaryTarget("TRUNCATE TABLE Temp;");
+            CheckTableDdlWithUnboundTemporaryTarget("TRUNCATE TABLE Temp;", "Truncate the temporary table in a separate query after creating it.");
         }
 
         Y_UNIT_TEST_TWIN(AlterAddVirtualColumnAfterCreateTempIfNotExists, TempExists) {
-            auto appConfig = GeneratedColumnsAppConfig();
-            appConfig.MutableTableServiceConfig()->SetEnableTempTablesForUser(true);
             const std::string create = TempExists
                 ? "CREATE TEMP TABLE Temp (k Int32 NOT NULL, a Int32, PRIMARY KEY (k));"
                 : "CREATE TABLE Temp (k Int32 NOT NULL, a Uint64, PRIMARY KEY (k));";
-            TTestFixture fixture(create, "", TKikimrSettings(appConfig).SetWithSampleTables(false).SetEnableTempTables(true));
+            TTestFixture fixture(create, "", GeneratedColumnsTempTableSettings());
 
             fixture.Exec(R"(
                 CREATE TEMP TABLE IF NOT EXISTS Temp (k Int32 NOT NULL, a Int32 NOT NULL, PRIMARY KEY (k));
@@ -6431,9 +6372,7 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
         }
 
         Y_UNIT_TEST_QUAD(AlterAddVirtualColumnAfterPermanentCreateIfNotExistsKeepsTemporaryTarget, CreateTempInBatch, PermanentExists) {
-            auto appConfig = GeneratedColumnsAppConfig();
-            appConfig.MutableTableServiceConfig()->SetEnableTempTablesForUser(true);
-            TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false).SetEnableTempTables(true));
+            TKikimrRunner kikimr(GeneratedColumnsTempTableSettings());
             auto client = kikimr.GetQueryClient();
             auto owner = client.GetSession().GetValueSync().GetSession();
             auto observer = client.GetSession().GetValueSync().GetSession();
@@ -6841,43 +6780,7 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                 DELETE FROM `/Root/TestTable` WHERE virtual_value = 200 RETURNING *;
             )", R"([[1;["updated"];[20];200]])");
 
-            NYdb::NTopic::TTopicClient topicClient(kikimr.GetDriver());
-            NYdb::NTopic::TReadSessionSettings readSettings;
-            readSettings.ConsumerName("test_consumer");
-            readSettings.AppendTopics(NYdb::NTopic::TTopicReadSettings().Path("/Root/TestTable/feed"));
-            auto readSession = topicClient.CreateReadSession(readSettings);
-
-            TVector<TString> messages;
-            bool sawPartitionStart = false;
-            const auto deadline = TInstant::Now() + TDuration::Seconds(10);
-            while (messages.size() < 3 && TInstant::Now() < deadline) {
-                if (!readSession->WaitEvent().Wait(TDuration::Seconds(1))) {
-                    continue;
-                }
-
-                for (auto& event : readSession->GetEvents(false)) {
-                    if (auto* data = std::get_if<NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent>(&event)) {
-                        for (auto& message : data->GetMessages()) {
-                            messages.emplace_back(message.GetData());
-                        }
-                        data->Commit();
-                    } else if (auto* start = std::get_if<NYdb::NTopic::TReadSessionEvent::TStartPartitionSessionEvent>(&event)) {
-                        start->Confirm();
-                        sawPartitionStart = true;
-                    } else if (auto* stop = std::get_if<NYdb::NTopic::TReadSessionEvent::TStopPartitionSessionEvent>(&event)) {
-                        stop->Confirm();
-                    } else if (auto* end = std::get_if<NYdb::NTopic::TReadSessionEvent::TEndPartitionSessionEvent>(&event)) {
-                        end->Confirm();
-                    } else if (std::get_if<NYdb::NTopic::TSessionClosedEvent>(&event)) {
-                        UNIT_FAIL("topic read session closed before all CDC messages arrived");
-                    } else if (std::get_if<NYdb::NTopic::TReadSessionEvent::TPartitionSessionClosedEvent>(&event)) {
-                        UNIT_FAIL("topic partition session closed before all CDC messages arrived");
-                    }
-                }
-            }
-
-            UNIT_ASSERT_C(sawPartitionStart, "topic partition session did not start before the deadline");
-            UNIT_ASSERT_VALUES_EQUAL_C(messages.size(), 3u, JoinSeq("\n", messages));
+            const auto messages = ReadTestChangefeed(kikimr.GetDriver());
             bool sawInsert = false;
             bool sawUpdate = false;
             bool sawDelete = false;

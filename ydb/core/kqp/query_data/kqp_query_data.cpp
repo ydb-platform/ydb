@@ -509,7 +509,7 @@ NDqProto::TData TQueryData::SerializeParamValue(const TString& name) {
 }
 
 void TQueryData::Clear() {
-    CreatedTables.clear();
+    CreatedTableTxIds.clear();
     {
         auto g = TypeEnv().BindAllocator();
         Params.clear();

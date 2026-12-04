@@ -7,8 +7,6 @@
 #include <ydb/core/kqp/common/kqp.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 
-#include <util/generic/algorithm.h>
-
 namespace NKikimr {
 namespace NKqp {
 
@@ -29,23 +27,16 @@ public:
         , FailedOnAlreadyExists(failedOnAlreadyExists)
         {}
 
-    TSchemeOpRequestHandler(TRequest* request, NThreading::TPromise<TResult> promise, bool failedOnAlreadyExists, bool successOnNotExist, NWilson::TTraceId traceId = {})
+    TSchemeOpRequestHandler(TRequest* request, NThreading::TPromise<TResult> promise, bool failedOnAlreadyExists, bool successOnNotExist,
+        NWilson::TTraceId traceId = {}, bool abortOnSchemaChange = false)
         : TBase(request, promise, {}, std::move(traceId))
         , FailedOnAlreadyExists(failedOnAlreadyExists)
         , SuccessOnNotExist(successOnNotExist)
+        , AbortOnSchemaChange(abortOnSchemaChange)
         {}
 
 
     void Bootstrap(const TActorContext& ctx) {
-        const auto& scheme = this->Request->Record.GetTransaction().GetModifyScheme();
-        AbortOnSchemaChange = scheme.GetAlterTable().HasPathId()
-            && AnyOf(scheme.GetApplyIf(), [](const auto& condition) {
-                return condition.HasPathVersion() && condition.GetCheckEntityVersion();
-            })
-            && AnyOf(scheme.GetAlterTable().GetColumns(), [](const auto& column) {
-                return column.HasDefaultFromExpression();
-            });
-
         TActorId txproxy = MakeTxProxyID();
         ctx.Send(txproxy, this->Request.Release(), 0, 0, NWilson::TTraceId(this->TraceId));
 
@@ -195,9 +186,7 @@ public:
 
                     case NKikimrScheme::EStatus::StatusPreconditionFailed: {
                         const auto& reason = response.GetSchemeShardReason();
-                        // SchemeShard emits both ApplyIf prefixes.
-                        const bool schemaChanged = AbortOnSchemaChange
-                            && (reason.StartsWith("fail user constraint in ApplyIf section:") || reason.StartsWith("fail user constraint: ApplyIf section:"));
+                        const bool schemaChanged = AbortOnSchemaChange && IsApplyIfFailure(reason);
                         const auto issueCode = schemaChanged ? NYql::TIssuesIds::KIKIMR_OPERATION_ABORTED : NYql::TIssuesIds::KIKIMR_PRECONDITION_FAILED;
                         Promise.SetValue(NYql::NCommon::ResultFromIssues<TResult>(issueCode, reason, {}));
                         this->Die(ctx);
@@ -270,6 +259,11 @@ public:
     }
 
 private:
+    static bool IsApplyIfFailure(TStringBuf reason) {
+        return reason.StartsWith("fail user constraint in ApplyIf section:")
+            || reason.StartsWith("fail user constraint: ApplyIf section:");
+    }
+
     TActorId ShemePipeActorId;
     TString OperationId;
     ui64 PathCreateTxId = 0;

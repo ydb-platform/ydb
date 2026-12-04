@@ -432,6 +432,8 @@ message TSelfManagementConfig {
     // node ids onto which state storage scheme board may be relocated during self-heal;
     // empty list means no restriction
     repeated uint32 SchemeBoardSelfHealAllowedNodes = 30;
+
+    optional bool EnableDistconfCommitBarrier = 31 [default = false];
 }
 
 message TBlobStorageFormatConfig {

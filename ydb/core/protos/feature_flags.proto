@@ -525,4 +525,7 @@ message TFeatureFlags {
     optional bool EnableTopicSchemaReplication = 414 [default = false];
     optional bool EnableVDiskLeaderElection = 415 [default = false, (RequireRestart) = true];
     optional bool EnableCsDeduplicationInSsa = 416 [default = true];
+    // Prioritizes replication-token requests by the number of additional VDisk failures needed to violate the group
+    // failure model. Existing FIFO token scheduling is preserved while the flag is disabled.
+    optional bool EnableReplTokenPriority = 417 [default = false];
 }

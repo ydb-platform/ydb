@@ -8710,6 +8710,23 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         }
     };
 
+    Y_UNIT_TEST(HnswPublishedGraphOnlyCoversBaseVersion) {
+        THnswLifecycleFixture fixture;
+        auto& runtime = *fixture.Helper.Server->GetRuntime();
+        std::shared_ptr<THnswIndex> published;
+        auto observer = runtime.AddObserver([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvHnswCache::TEvPublish::EventType) {
+                published = ev->Get<TEvHnswCache::TEvPublish>()->Graph;
+            }
+        });
+        fixture.Warm();
+        runtime.WaitFor("HNSW graph publication", [&] { return bool(published); });
+        const auto base = published->GetBaseVersion();
+        UNIT_ASSERT(!base.IsMax());
+        UNIT_ASSERT(published->CanRead(base));
+        UNIT_ASSERT(!published->CanRead(base.Next()));
+    }
+
     Y_UNIT_TEST(HnswLocalCacheSharesOneReservationAcrossClientsAndViews) {
         THnswLocalCacheFixture fixture;
         auto& runtime = *fixture.Helper.Server->GetRuntime();

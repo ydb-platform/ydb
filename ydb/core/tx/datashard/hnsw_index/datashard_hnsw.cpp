@@ -721,7 +721,8 @@ namespace NKikimr::NDataShard {
         entry.GraphKey = TStringBuilder() << SelfId() << ':' << localTid << ':' << ++NextHnswGraphId;
         auto event = MakeHolder<TEvHnswCache::TEvPublish>();
         event->Key = entry.GraphKey;
-        event->Graph = entry.Index->CreateView(entry.Index->GetBaseVersion(), std::make_shared<THnswIndexChanges>());
+        const auto base = entry.Index->GetBaseVersion();
+        event->Graph = entry.Index->CreateView(base, std::make_shared<THnswIndexChanges>(), base);
         event->Settings = entry.Settings;
         Send(MakeHnswCacheId(), event.Release());
     }

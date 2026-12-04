@@ -26,6 +26,19 @@ runs:
         folder_prefix: ya-
         build_preset: ${{ inputs.build_preset }}
 
+    - name: Measure ydbd size
+      shell: bash
+      run: |
+        set -euo pipefail
+        binary=ydb/apps/ydbd/ydbd
+        raw_bytes=$(wc -c < "$binary")
+        stripped_bytes=$(./ya tool strip "$binary" -o - | wc -c)
+        text_hex=$(./ya tool objdump -h "$binary" | awk '$2 == ".text" { print $3 }')
+        : "${text_hex:?Missing ydbd .text section}"
+        outlined=$(./ya tool nm --defined-only "$binary" | awk '$NF ~ /^OUTLINED_FUNCTION_/ { ++n } END { print n+0 }')
+        printf '### ydbd size\n\n| Built commit | ELF bytes | Stripped bytes | .text bytes | Outlined symbols |\n|---|---:|---:|---:|---:|\n| %s | %d | %d | %d | %d |\n' \
+          "$(git rev-parse HEAD)" "$raw_bytes" "$stripped_bytes" "0x$text_hex" "$outlined" | tee -a "$GITHUB_STEP_SUMMARY"
+
     - name: Run analytics tools
       shell: bash
       run: |

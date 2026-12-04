@@ -277,18 +277,41 @@ Y_UNIT_TEST_SUITE(BsControllerSystemViews) {
         f.FinishCalculation(2);
     }
 
-    Y_UNIT_TEST(TimerDuringCalculationDoesNotQueueAnotherRun) {
+    Y_UNIT_TEST(TimersDuringCalculationQueueSingleRerun) {
         TFixture f;
+        const auto groupId = TGroupId::FromValue(0x80000001);
+        auto update = f.MakeUpdate();
+        f.AddPDisks(*update);
+        f.AddPool(*update);
+        auto& group = update->State.Groups[groupId];
+        group.SetBoxId(1);
+        group.SetStoragePoolId(1);
+        group.SetAllocatedSize(20);
+        const auto groupInfo = group;
+        f.Send(std::move(update));
+        f.FinishCalculation(1);
+
+        // A periodic calculation starts and stays in progress.
         f.BlockResponses = true;
-        f.Send(f.MakeUpdate());
+        f.Runtime.SimulateSleep(TDuration::Minutes(10));
         f.Runtime.WaitFor("delayed calculation response", [&] { return bool(f.DelayedResponse); },
             TDuration::Seconds(1));
-        f.Runtime.SimulateSleep(TDuration::Minutes(10));
+
+        // It has missed this update, which does not start a recalculation by itself. Two more ticks follow.
+        update = f.MakeUpdate();
+        update->State.Groups[groupId] = groupInfo;
+        update->State.Groups[groupId].SetAllocatedSize(40);
+        f.Send(std::move(update));
+        f.Runtime.SimulateSleep(TDuration::Minutes(25));
+        UNIT_ASSERT_VALUES_EQUAL(f.Calculations, 1);
+
+        // Exactly one rerun follows the calculation in progress and picks the update up.
         f.BlockResponses = false;
         f.Runtime.Send(f.DelayedResponse.Release(), 0, true);
-        f.FinishCalculation(1);
+        f.FinishCalculation(3);
         f.Runtime.SimulateSleep(TDuration::Seconds(1));
-        UNIT_ASSERT_VALUES_EQUAL(f.Calculations, 1);
+        UNIT_ASSERT_VALUES_EQUAL(f.Calculations, 3);
+        UNIT_ASSERT_VALUES_EQUAL(f.FindEntry("none").GetCurrentAllocatedSize(), 40);
     }
 
     Y_UNIT_TEST(CollectionArrivalsDuringCalculationAreCoalesced) {

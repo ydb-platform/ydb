@@ -143,6 +143,8 @@ public:
         // Recalculate promptly when a PDisk, a group or a storage pool is added or removed, so that a cluster
         // that is being set up or extended does not show stale stats until the periodic recalculation.
         // Changes within existing entities, such as metrics or statuses, wait for the periodic recalculation.
+        // So do VSlot changes on their own: the slots of a new group arrive together with the group, and a slot
+        // that moves between PDisks affects the stats too little to recalculate for.
         bool entitiesChanged = Merge(State.PDisks, newState.PDisks, msg->DeletedPDisks, PDiskIndex);
         Merge(State.VSlots, newState.VSlots, msg->DeletedVSlots, VSlotIndex);
         entitiesChanged |= Merge(State.Groups, newState.Groups, msg->DeletedGroups, GroupIndex);
@@ -274,11 +276,10 @@ public:
     }
 
     void Handle(TEvCalculateStorageStatsRequest::TPtr&) {
-        // While a calculation is in progress, RunStorageStatsCalculator() requests a rerun right after it.
-        // That is meant for updates that bring new data; for a periodic tick the one in progress is enough.
-        if (!StorageStatsCalculatorId) {
-            RunStorageStatsCalculator();
-        }
+        // A calculation in progress works on a copy of the state taken when it started, which may be stale by now,
+        // so RunStorageStatsCalculator() requests a rerun right after it. The request is a flag: however many
+        // ticks and updates arrive meanwhile, there is at most one calculation running and one pending.
+        RunStorageStatsCalculator();
         Schedule(StorageStatsUpdatePeriod, new TEvCalculateStorageStatsRequest());
     }
 

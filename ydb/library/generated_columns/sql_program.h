@@ -8,7 +8,7 @@
 #include <util/generic/ptr.h>
 #include <util/generic/string.h>
 
-namespace NKikimr::NSqlRowProgram {
+namespace NKikimr::NGeneratedColumns {
 
 struct TSqlColumn {
     TString Name;
@@ -22,7 +22,6 @@ public:
     virtual ~ISqlProgram() = default;
 
     // Input and serialized output cells follow the order of the supplied schemas.
-    // A program is owned by one scan and evaluates one row at a time.
     virtual TString Evaluate(TConstArrayRef<TCell> input) = 0;
 };
 

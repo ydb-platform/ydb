@@ -3,7 +3,6 @@ RECURSE(
     providers
     public
     purecalc_compiler
-    sql_row_program
     tools
     udfs
     utils

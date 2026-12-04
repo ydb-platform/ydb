@@ -58,6 +58,14 @@ Ydb::Topic::DescribeTopicResult TopicProto(ui32 partitions,
     return desc;
 }
 
+Ydb::Topic::DescribeTopicResult SplitTopicProto() {
+    auto desc = TopicProto(3);
+    desc.mutable_partitions(0)->set_active(false);
+    desc.mutable_partitions(0)->add_child_partition_ids(1);
+    desc.mutable_partitions(0)->add_child_partition_ids(2);
+    return desc;
+}
+
 struct TProxyState {
     THashMap<TString, EType> Paths;
     THashMap<TString, std::vector<NYdb::NScheme::TSchemeEntry>> Dirs;
@@ -824,11 +832,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
             Entry("ok", EType::Topic, 10, 23),
         };
         f.State->Topics["/Root/app/auto"] = TopicProto(2, Ydb::Topic::AUTO_PARTITIONING_STRATEGY_SCALE_UP);
-        auto split = TopicProto(3);
-        split.mutable_partitions(0)->set_active(false);
-        split.mutable_partitions(0)->add_child_partition_ids(1);
-        split.mutable_partitions(0)->add_child_partition_ids(2);
-        f.State->Topics["/Root/app/split"] = split;
+        f.State->Topics["/Root/app/split"] = SplitTopicProto();
         auto gap = TopicProto(2);
         gap.mutable_partitions(1)->set_partition_id(5);
         f.State->Topics["/Root/app/gap"] = gap;
@@ -836,10 +840,12 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
 
         auto result = f.Run(f.TopicRequest());
         UNIT_ASSERT_C(result->Success, result->Error);
-        UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 1);
+        // An autopartitioned topic is followed while its partitions are unsplit.
+        UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/ok").PartitionCount, 1);
+        UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/auto").PartitionCount, 2);
         UNIT_ASSERT_VALUES_EQUAL(Sorted(result->NotReplicated),
-            (TVector<TString>{"/Root/app/auto", "/Root/app/gap", "/Root/app/split"}));
+            (TVector<TString>{"/Root/app/gap", "/Root/app/split"}));
         UNIT_ASSERT(result->Absent.empty());
 
         auto global = f.TopicRequest();
@@ -972,8 +978,8 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         f.State->Paths["/Root/app/t"] = EType::Topic;
         f.State->Paths["/Root/app/topic"] = EType::Topic;
         f.State->Dirs["/Root/app"] = {Entry("t", EType::Topic, 10, 30), Entry("topic", EType::Topic, 10, 20)};
-        f.State->Topics["/Root/app/t"] = TopicProto(1, Ydb::Topic::AUTO_PARTITIONING_STRATEGY_SCALE_UP);
-        f.State->Topics["/Root/app/topic"] = TopicProto(1, Ydb::Topic::AUTO_PARTITIONING_STRATEGY_SCALE_UP);
+        f.State->Topics["/Root/app/t"] = SplitTopicProto();
+        f.State->Topics["/Root/app/topic"] = SplitTopicProto();
 
         auto result = f.Run(f.TopicRequest({
             {"/Root/app/t", "5", TReplication::ETargetKind::Table},
@@ -986,7 +992,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         const auto& topic = result->Objects.front();
         UNIT_ASSERT_VALUES_EQUAL(topic.SrcPath, "/Root/app/topic");
         UNIT_ASSERT(topic.Targets.empty());
-        UNIT_ASSERT_STRING_CONTAINS(topic.Issue, "fixed partitions");
+        UNIT_ASSERT_STRING_CONTAINS(topic.Issue, "unsplit contiguous partitions");
         UNIT_ASSERT(!IsIn(result->NotReplicated, "/Root/app/topic"));
         UNIT_ASSERT(!AnyOf(result->Absent, [](const auto& a) { return a.SrcPath == "/Root/app/topic"; }));
     }

@@ -1,3 +1,5 @@
+* Fixed the C++ SDK dropping literal defaults when copying table schemas.
+
 * Added `TOperationRequestSettings::Labels`/`AddLabel()`, sent as `operation_params.labels`; the server treats the `uid` label as an idempotency key for long-running operations.
 
 * Endpoint discovery automatically long polls when the server returns a snapshot hash. The default deadline is one minute. After repeated poll failures, the SDK falls back to periodic refreshes and backs off before probing again. Use `SetDiscoveryLongPolling(false)` to disable it.

@@ -2,10 +2,9 @@
 
 #include <ydb/core/formats/arrow/program/aggr_keys.h>
 #include <ydb/core/formats/arrow/program/assign_internal.h>
-#include <ydb/core/formats/arrow/program/distinct_marker.h>
 #include <ydb/core/formats/arrow/program/filter.h>
 #include <ydb/core/formats/arrow/program/projection.h>
-#include <ydb/core/formats/arrow/program/stream_logic.h>
+#include <ydb/core/formats/arrow/program/short_circuit_logic.h>
 #include <ydb/core/tx/columnshard/engines/scheme/abstract/index_info.h>
 
 #include <ydb/library/arrow_kernels/operations.h>
@@ -357,12 +356,12 @@ TConclusionStatus TProgramBuilder::ReadAssign(
             if (assign.GetFunction().HasYqlOperationId() &&
                 assign.GetFunction().GetYqlOperationId() == (ui32)NYql::TKernelRequestBuilder::EBinaryOp::And) {
                 auto processor =
-                    std::make_shared<TStreamLogicProcessor>(std::move(arguments), columnName.GetColumnId(), NKernels::EOperation::And);
+                    std::make_shared<TShortCircuitLogicProcessor>(std::move(arguments), columnName.GetColumnId(), NKernels::EOperation::And);
                 Builder.Add(processor);
             } else if (assign.GetFunction().HasYqlOperationId() &&
                        assign.GetFunction().GetYqlOperationId() == (ui32)NYql::TKernelRequestBuilder::EBinaryOp::Or) {
                 auto processor =
-                    std::make_shared<TStreamLogicProcessor>(std::move(arguments), columnName.GetColumnId(), NKernels::EOperation::Or);
+                    std::make_shared<TShortCircuitLogicProcessor>(std::move(arguments), columnName.GetColumnId(), NKernels::EOperation::Or);
                 Builder.Add(processor);
             } else {
                 auto processor = TCalculationProcessor::Build(std::move(arguments), columnName.GetColumnId(), function.DetachResult(), kernelLogic);
@@ -479,9 +478,14 @@ TConclusionStatus TProgramBuilder::ReadDistinct(const NKikimrSSA::TProgram::TDis
     if (!distinct.HasKeyColumn() || !distinct.GetKeyColumn().HasId() || !distinct.GetKeyColumn().GetId()) {
         return TConclusionStatus::Fail("Distinct: KeyColumn is not set");
     }
-    // DISTINCT is handled at the reader level (distinct-limit sync point).
     GetColumnInfo(distinct.GetKeyColumn());
-    Builder.Add(std::make_shared<TDistinctMarkerProcessor>(distinct.GetKeyColumn().GetId()));
+    NAggregation::TWithKeysAggregationProcessor::TBuilder aggrBuilder;
+    aggrBuilder.AddKey(distinct.GetKeyColumn().GetId());
+    auto processor = aggrBuilder.Finish();
+    if (processor.IsFail()) {
+        return processor;
+    }
+    Builder.Add(processor.DetachResult());
     return TConclusionStatus::Success();
 }
 

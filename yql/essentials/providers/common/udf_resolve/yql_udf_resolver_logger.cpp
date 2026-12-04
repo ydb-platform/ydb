@@ -69,9 +69,10 @@ public:
 
     bool LoadMetadata(
         const TVector<TImport*>& imports, const TVector<TFunction*>& functions,
-        TExprContext& ctx, NUdf::ELogLevel logLevel, THoldingFileStorage& storage) const override {
+        TExprContext& ctx, NUdf::ELogLevel logLevel, THoldingFileStorage& storage,
+        const NUdf::ISecureParamsProvider* secureParamsProvider) const override {
         TSimpleTimer t;
-        auto result = Underlying_->LoadMetadata(imports, functions, ctx, logLevel, storage);
+        auto result = Underlying_->LoadMetadata(imports, functions, ctx, logLevel, storage, secureParamsProvider);
         auto runningTime = t.Get().MilliSeconds();
         if (imports.empty()) {
             return result;

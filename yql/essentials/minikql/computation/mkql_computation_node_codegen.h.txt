@@ -916,6 +916,16 @@ private:
 using TCustomListCodegenStatefulValue = TCustomListCodegenStatefulValueT<>;
 
 class TListCodegenValue : public TComputationValue<TListCodegenValue> {
+    class TIterator : public TCodegenIterator {
+    public:
+        using TCodegenIterator::TCodegenIterator;
+
+    private:
+        bool Skip() override {
+            return Iterator_.Skip();
+        }
+    };
+
 public:
     using TNextPtr = TCodegenIterator::TNextPtr;
 
@@ -928,7 +938,7 @@ public:
 
 private:
     NUdf::TUnboxedValue GetListIterator() const final {
-        return NUdf::TUnboxedValuePod(new TCodegenIterator(GetMemInfo(), NextFunc_, Ctx_, List_.GetListIterator()));
+        return NUdf::TUnboxedValuePod(new TIterator(GetMemInfo(), NextFunc_, Ctx_, List_.GetListIterator()));
     }
 
     ui64 GetListLength() const final {

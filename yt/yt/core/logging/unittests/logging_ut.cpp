@@ -794,6 +794,46 @@ TEST_F(TLoggingTest, StructuredLoggingBinaryYson)
     EXPECT_EQ(message->GetChildOrThrow("category")->AsString()->GetValue(), Logger().GetCategory()->Name);
 }
 
+TEST_F(TLoggingTest, StructuredLogBatcherRolloverAndFinalTail)
+{
+    TTempFile logFile(GenerateLogFileName());
+    Configure(Format(R"({
+        rules = [
+            {
+                min_level = info;
+                writers = [ test ];
+            };
+        ];
+        writers = {
+            test = {
+                format = yson;
+                file_name = "%v";
+                type = "file";
+            };
+        };
+    })", logFile.Name()));
+
+    {
+        TStructuredLogBatcher batcher(Logger(), 1);
+        batcher.AddItemFluently().Value(11);
+        batcher.AddItemFluently().Value(22);
+
+        TLogManager::Get()->Synchronize();
+
+        auto lines = ReadPlainTextEvents(logFile.Name());
+        ASSERT_EQ(1, std::ssize(lines));
+        auto event = DeserializeStructuredEvent(lines[0], ELogFormat::Yson);
+        EXPECT_EQ(ConvertTo<std::vector<int>>(event->GetChildOrThrow("batch")), std::vector<int>{11});
+    }
+
+    TLogManager::Get()->Synchronize();
+
+    auto lines = ReadPlainTextEvents(logFile.Name());
+    ASSERT_EQ(2, std::ssize(lines));
+    auto event = DeserializeStructuredEvent(lines[1], ELogFormat::Yson);
+    EXPECT_EQ(ConvertTo<std::vector<int>>(event->GetChildOrThrow("batch")), std::vector<int>{22});
+}
+
 TEST_F(TLoggingTest, SlogMacroLogging)
 {
     for (auto format : {ELogFormat::Yson, ELogFormat::Json}) {

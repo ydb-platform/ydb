@@ -763,6 +763,8 @@ message TEvVSync {
     optional bool NotifyIfNotReady = 4;
     // Negotiated read cursor. SyncState remains the last durable checkpoint.
     optional TSyncState ReadAfter = 5;
+    // With ReadAfter, acknowledge SyncState only after the FullSync checkpoint is durable.
+    optional bool ConfirmSyncState = 6;
 }
 
 message TEvVSyncResult {

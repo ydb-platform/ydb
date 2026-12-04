@@ -527,4 +527,5 @@ message TFeatureFlags {
     // Prioritizes replication-token requests by the number of additional VDisk failures needed to violate the group
     // failure model. Existing FIFO token scheduling is preserved while the flag is disabled.
     optional bool EnableReplTokenPriority = 416 [default = false];
+    optional bool EnableCsDeduplicationInSsa = 417 [default = true];
 }

@@ -919,6 +919,22 @@ private:
                 .Build()
                 .Done().Ptr();
 
+            // The YtTryFirst builder supplies FallbackOnError with a native alternative.
+            // Assert recovery only for this delegated Pull's main execution.
+            if (const auto flags = op.Flags(); flags && State_->Configuration->HybridDqExecutionFallback.Get().GetOrElse(true)) {
+                for (const auto& flag : flags.Cast()) {
+                    if (flag.Value() == "FallbackOnError") {
+                        auto children = settings->ChildrenList();
+                        children.push_back(Build<TCoNameValueTuple>(ctx, delegatedNode->Pos())
+                            .Name().Value("dq_can_fallback_locally", TNodeFlags::Default).Build()
+                            .Value<TCoAtom>().Value("true").Build()
+                            .Done().Ptr());
+                        settings = ctx.ChangeChildren(*settings, std::move(children));
+                        break;
+                    }
+                }
+            }
+
             auto atomType = ctx.MakeType<TUnitExprType>();
 
             for (auto child: settings->Children()) {

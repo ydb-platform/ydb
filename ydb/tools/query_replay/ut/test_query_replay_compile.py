@@ -7,10 +7,12 @@ PR-check fails before nightly Arcadia QR.
 
 import unittest
 
+import pytest
+
 from helpers import (
+    KINDS,
     TABLE_T1,
-    assert_local_compile_ok,
-    assert_yt_ok,
+    assert_compile_ok,
     table_meta,
 )
 
@@ -55,12 +57,7 @@ COMPILE_QUERIES = (
 
 
 class TestQueryReplayCompile(unittest.TestCase):
-    def test_local_compile_queries(self):
-        for query in COMPILE_QUERIES:
-            with self.subTest(query_id=query['query_id']):
-                assert_local_compile_ok(self, query)
-
-    def test_yt_compile_queries(self):
-        for query in COMPILE_QUERIES:
-            with self.subTest(query_id=query['query_id']):
-                assert_yt_ok(self, query, '--log-level', 'ERROR')
+    @pytest.mark.parametrize('kind', KINDS)
+    @pytest.mark.parametrize('query', COMPILE_QUERIES, ids=lambda q: q['query_id'])
+    def test_compile_queries(self, query, kind):
+        assert_compile_ok(self, kind, query)

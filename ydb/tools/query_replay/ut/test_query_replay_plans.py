@@ -8,13 +8,15 @@ Deliberate mismatch is detected via diagnostic (local Success stays true).
 import json
 import unittest
 
+import pytest
+
 from helpers import (
+    KINDS,
     LOCAL_BINARY,
     PLAN_MISMATCH_MARKER,
     TABLE_T1,
     YT_BINARY,
-    assert_local_plan_ok,
-    assert_yt_ok,
+    assert_plan_ok,
     run_replay,
     table_meta,
 )
@@ -82,24 +84,19 @@ DELIBERATE_PLAN_MISMATCH = {
 
 
 class TestQueryReplayPlans(unittest.TestCase):
-    def test_local_matching_plans(self):
-        for query in MATCHING_PLANS:
-            with self.subTest(query_id=query['query_id']):
-                assert_local_plan_ok(self, query)
+    @pytest.mark.parametrize('kind', KINDS)
+    @pytest.mark.parametrize('query', MATCHING_PLANS, ids=lambda q: q['query_id'])
+    def test_matching_plans(self, query, kind):
+        assert_plan_ok(self, kind, query)
 
-    def test_yt_matching_plans(self):
-        for query in MATCHING_PLANS:
-            with self.subTest(query_id=query['query_id']):
-                assert_yt_ok(self, query, '--log-level', 'ERROR')
-
-    def test_local_deliberate_plan_mismatch_is_detected(self):
-        result = run_replay(LOCAL_BINARY, DELIBERATE_PLAN_MISMATCH)
+    @pytest.mark.parametrize('kind', KINDS)
+    def test_deliberate_plan_mismatch_is_detected(self, kind):
+        if kind == 'local':
+            result = run_replay(LOCAL_BINARY, DELIBERATE_PLAN_MISMATCH)
+        else:
+            result = run_replay(YT_BINARY, DELIBERATE_PLAN_MISMATCH, '--log-level', 'ERROR')
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn(PLAN_MISMATCH_MARKER, result.stdout, result.stdout)
-
-    def test_yt_deliberate_plan_mismatch_is_detected(self):
-        result = run_replay(YT_BINARY, DELIBERATE_PLAN_MISMATCH, '--log-level', 'ERROR')
-        self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn(PLAN_MISMATCH_MARKER, result.stdout, result.stdout)
-        self.assertNotIn('unspecified', result.stdout.splitlines(), result.stdout)
-        self.assertIn('read_types_mismatch', result.stdout.splitlines(), result.stdout)
+        if kind == 'yt':
+            self.assertNotIn('unspecified', result.stdout.splitlines(), result.stdout)
+            self.assertIn('read_types_mismatch', result.stdout.splitlines(), result.stdout)

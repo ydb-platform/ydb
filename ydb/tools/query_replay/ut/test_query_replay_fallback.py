@@ -3,13 +3,15 @@
 import json
 import unittest
 
+import pytest
+
 from helpers import (
     DUMP_GUC_ENV,
     GUC_SETTINGS,
+    KINDS,
     TABLE_T1,
     assert_guc_on_retry_dump,
-    assert_local_retry_ok,
-    assert_yt_legacy_retry_ok,
+    assert_retry_ok,
     table_meta,
 )
 
@@ -68,22 +70,17 @@ GUC_FALLBACK_RETRY = {
 
 
 class TestQueryReplayFallback(unittest.TestCase):
-    def test_local_replay_retries_with_legacy_optimizer(self):
-        for _, query in REPLAY_CASES:
-            with self.subTest(query_id=query['query_id']):
-                assert_local_retry_ok(self, query)
+    @pytest.mark.parametrize('kind', KINDS)
+    @pytest.mark.parametrize(
+        'fallback_marker,query',
+        REPLAY_CASES,
+        ids=[query['query_id'] for _, query in REPLAY_CASES],
+    )
+    def test_replay_retries_with_legacy_optimizer(self, fallback_marker, query, kind):
+        assert_retry_ok(self, kind, query, fallback_marker)
 
-    def test_yt_replay_retries_with_legacy_optimizer(self):
-        for fallback_marker, query in REPLAY_CASES:
-            with self.subTest(query_id=query['query_id']):
-                assert_yt_legacy_retry_ok(self, query, fallback_marker)
-
-    def test_local_guc_survives_legacy_fallback_retry(self):
-        output = assert_local_retry_ok(self, GUC_FALLBACK_RETRY)
-        assert_guc_on_retry_dump(self, output, GUC_FALLBACK_RETRY)
-
-    def test_yt_guc_survives_legacy_fallback_retry(self):
-        output, _ = assert_yt_legacy_retry_ok(
-            self, GUC_FALLBACK_RETRY, FORCED_FALLBACK, env=DUMP_GUC_ENV
-        )
+    @pytest.mark.parametrize('kind', KINDS)
+    def test_guc_survives_legacy_fallback_retry(self, kind):
+        env = DUMP_GUC_ENV if kind == 'yt' else None
+        output = assert_retry_ok(self, kind, GUC_FALLBACK_RETRY, FORCED_FALLBACK, env=env)
         assert_guc_on_retry_dump(self, output, GUC_FALLBACK_RETRY)

@@ -13,6 +13,7 @@ import yatest.common
 
 LOCAL_BINARY = 'ydb/tools/query_replay/ydb_query_replay'
 YT_BINARY = 'ydb/tools/query_replay_yt/query_replay_yt'
+KINDS = ('local', 'yt')
 
 # Empty recorded plan → CheckQueryPlan walks no old tables (compile-only).
 EMPTY_PLAN = json.dumps({'tables': []})
@@ -202,4 +203,29 @@ def assert_yt_sql_compile_error(test_case, query, *options):
     test_case.assertEqual(result.returncode, 0, _msg(query, output))
     test_case.assertIn('compile_error', output.splitlines(), _msg(query, output))
     test_case.assertNotIn('unspecified', output.splitlines(), _msg(query, output))
+    return output
+
+
+def assert_compile_ok(test_case, kind, query):
+    if kind == 'local':
+        return assert_local_compile_ok(test_case, query)
+    return assert_yt_ok(test_case, query, '--log-level', 'ERROR')
+
+
+def assert_plan_ok(test_case, kind, query):
+    if kind == 'local':
+        return assert_local_plan_ok(test_case, query)
+    return assert_yt_ok(test_case, query, '--log-level', 'ERROR')
+
+
+def assert_sql_compile_error(test_case, kind, query):
+    if kind == 'local':
+        return assert_local_sql_compile_error(test_case, query)
+    return assert_yt_sql_compile_error(test_case, query, '--log-level', 'ERROR')
+
+
+def assert_retry_ok(test_case, kind, query, fallback_marker, *, env=None):
+    if kind == 'local':
+        return assert_local_retry_ok(test_case, query)
+    output, _ = assert_yt_legacy_retry_ok(test_case, query, fallback_marker, env=env)
     return output

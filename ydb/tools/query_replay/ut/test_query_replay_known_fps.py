@@ -12,10 +12,10 @@ import pytest
 
 from helpers import (
     INDEX_IMPL,
+    KINDS,
     TABLE_T1,
     TABLE_T1_INDEXED,
-    assert_local_plan_ok,
-    assert_yt_ok,
+    assert_plan_ok,
     table_meta,
 )
 
@@ -100,10 +100,7 @@ KNOWN_FPS = (
 
 
 class TestQueryReplayKnownFalsePositives(unittest.TestCase):
-    @pytest.mark.parametrize('kind', ['local', 'yt'])
+    @pytest.mark.parametrize('kind', KINDS)
     @pytest.mark.parametrize('query', KNOWN_FPS)
     def test_plan_matches(self, query, kind):
-        if kind == 'local':
-            assert_local_plan_ok(self, query)
-        else:
-            assert_yt_ok(self, query, '--log-level', 'ERROR')
+        assert_plan_ok(self, kind, query)

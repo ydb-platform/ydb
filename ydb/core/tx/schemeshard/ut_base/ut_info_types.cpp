@@ -697,12 +697,12 @@ Y_UNIT_TEST_SUITE(TSchemeShardInfoTypesTest) {
                     const auto* merged = FindIfPtr(result->PartitionConfigFull().GetColumnFamilies(),
                         [](const auto& value) { return value.GetId() == 0; });
                     UNIT_ASSERT(merged);
-                    UNIT_ASSERT_VALUES_EQUAL(merged->GetColumnCodec(), expectedCodec);
+                    UNIT_ASSERT_VALUES_EQUAL(ui32(merged->GetColumnCodec()), ui32(expectedCodec));
                     UNIT_ASSERT_VALUES_EQUAL(merged->HasColumnCodecLevel(), expectedCodec == ColumnCodecZSTD);
                     if (expectedCodec == ColumnCodecZSTD) {
                         UNIT_ASSERT_VALUES_EQUAL(merged->GetColumnCodecLevel(), 4);
                     }
-                    UNIT_ASSERT_VALUES_EQUAL(merged->GetColumnCache(), ColumnCacheEver);
+                    UNIT_ASSERT_VALUES_EQUAL(ui32(merged->GetColumnCache()), ui32(ColumnCacheEver));
                     UNIT_ASSERT_VALUES_EQUAL(merged->GetStorageConfig().GetExternal().GetPreferredPoolKind(), "external-pool");
                     UNIT_ASSERT_VALUES_EQUAL(merged->GetStorageConfig().GetData().GetPreferredPoolKind(), "data-pool");
                 }

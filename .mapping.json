@@ -52,6 +52,7 @@
   "build/tools/tools/python.tool.json":"devtools/ya/opensource/tools/tools/python.tool.json",
   "build/tools/tools/python3.tool.json":"devtools/ya/opensource/tools/tools/python3.tool.json",
   "build/tools/tools/ruff.tool.json":"devtools/ya/opensource/tools/tools/ruff.tool.json",
+  "build/tools/tools/strictfmt.tool.json":"devtools/ya/opensource/tools/tools/strictfmt.tool.json",
   "build/tools/tools/strip.tool.json":"devtools/ya/opensource/tools/tools/strip.tool.json",
   "build/tools/tools/ya-tc.tool.json":"devtools/ya/opensource/tools/tools/ya-tc.tool.json",
   "build/tools/tools/yexport.tool.json":"devtools/ya/opensource/tools/tools/yexport.tool.json",

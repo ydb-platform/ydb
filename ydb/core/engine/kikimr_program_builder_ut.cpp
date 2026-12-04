@@ -43,7 +43,7 @@ namespace NMiniKQL {
             , RandomProvider(CreateRandomProvider())
             , TimeProvider(CreateTimeProvider())
             , Alloc(__LOCATION__)
-            , Env(new TTypeEnvironment(Alloc))
+            , Env(new TTypeEnvironment(Alloc, /*voidWithEffects=*/true))
             , PgmBuilder(new TKikimrProgramBuilder(*Env, *FunctionRegistry))
         {}
 
@@ -85,7 +85,7 @@ Y_UNIT_TEST_SUITE(TMiniKQLProgramBuilderTest) {
 
     Y_UNIT_TEST(TestEraseRowStaticKey) {
         TScopedAlloc alloc(__LOCATION__);
-        TTypeEnvironment env(alloc);
+        TTypeEnvironment env(alloc, /*voidWithEffects=*/true);
         auto functionRegistry = CreateFunctionRegistry(CreateBuiltinRegistry());
         TKikimrProgramBuilder pgmBuilder(env, *functionRegistry);
         auto pgmReturn = pgmBuilder.NewEmptyListOfVoid();
@@ -132,7 +132,7 @@ Y_UNIT_TEST_SUITE(TMiniKQLProgramBuilderTest) {
 
     Y_UNIT_TEST(TestEraseRowPartialDynamicKey) {
         TScopedAlloc alloc(__LOCATION__);
-        TTypeEnvironment env(alloc);
+        TTypeEnvironment env(alloc, /*voidWithEffects=*/true);
         auto functionRegistry = CreateFunctionRegistry(CreateBuiltinRegistry());
         TKikimrProgramBuilder pgmBuilder(env, *functionRegistry);
         auto pgmReturn = pgmBuilder.NewEmptyListOfVoid();
@@ -178,7 +178,7 @@ Y_UNIT_TEST_SUITE(TMiniKQLProgramBuilderTest) {
 
     Y_UNIT_TEST(TestEraseRowDynamicKey) {
         TScopedAlloc alloc(__LOCATION__);
-        TTypeEnvironment env(alloc);
+        TTypeEnvironment env(alloc, /*voidWithEffects=*/true);
         auto functionRegistry = CreateFunctionRegistry(CreateBuiltinRegistry());
         TKikimrProgramBuilder pgmBuilder(env, *functionRegistry);
         auto pgmReturn = pgmBuilder.NewEmptyListOfVoid();
@@ -220,7 +220,7 @@ Y_UNIT_TEST_SUITE(TMiniKQLProgramBuilderTest) {
 
     Y_UNIT_TEST(TestSelectRow) {
         TScopedAlloc alloc(__LOCATION__);
-        TTypeEnvironment env(alloc);
+        TTypeEnvironment env(alloc, /*voidWithEffects=*/true);
         auto functionRegistry = CreateFunctionRegistry(CreateBuiltinRegistry());
         TKikimrProgramBuilder pgmBuilder(env, *functionRegistry);
         auto pgmReturn = pgmBuilder.NewEmptyListOfVoid();
@@ -277,7 +277,7 @@ Y_UNIT_TEST_SUITE(TMiniKQLProgramBuilderTest) {
 
     Y_UNIT_TEST(TestUpdateRowStaticKey) {
         TScopedAlloc alloc(__LOCATION__);
-        TTypeEnvironment env(alloc);
+        TTypeEnvironment env(alloc, /*voidWithEffects=*/true);
         auto functionRegistry = CreateFunctionRegistry(CreateBuiltinRegistry());
         TKikimrProgramBuilder pgmBuilder(env, *functionRegistry);
         auto pgmReturn = pgmBuilder.NewEmptyListOfVoid();
@@ -339,7 +339,7 @@ Y_UNIT_TEST_SUITE(TMiniKQLProgramBuilderTest) {
 
     Y_UNIT_TEST(TestUpdateRowDynamicKey) {
         TScopedAlloc alloc(__LOCATION__);
-        TTypeEnvironment env(alloc);
+        TTypeEnvironment env(alloc, /*voidWithEffects=*/true);
         auto functionRegistry = CreateFunctionRegistry(CreateBuiltinRegistry());
         TKikimrProgramBuilder pgmBuilder(env, *functionRegistry);
         auto pgmReturn = pgmBuilder.NewEmptyListOfVoid();
@@ -401,7 +401,7 @@ Y_UNIT_TEST_SUITE(TMiniKQLProgramBuilderTest) {
 
     Y_UNIT_TEST(TestSelectFromInclusiveRange) {
         TScopedAlloc alloc(__LOCATION__);
-        TTypeEnvironment env(alloc);
+        TTypeEnvironment env(alloc, /*voidWithEffects=*/true);
         auto functionRegistry = CreateFunctionRegistry(CreateBuiltinRegistry());
         TKikimrProgramBuilder pgmBuilder(env, *functionRegistry);
         auto pgmReturn = pgmBuilder.NewEmptyListOfVoid();
@@ -453,7 +453,7 @@ Y_UNIT_TEST_SUITE(TMiniKQLProgramBuilderTest) {
 
     Y_UNIT_TEST(TestSelectFromExclusiveRange) {
         TScopedAlloc alloc(__LOCATION__);
-        TTypeEnvironment env(alloc);
+        TTypeEnvironment env(alloc, /*voidWithEffects=*/true);
         auto functionRegistry = CreateFunctionRegistry(CreateBuiltinRegistry());
         TKikimrProgramBuilder pgmBuilder(env, *functionRegistry);
         auto pgmReturn = pgmBuilder.NewEmptyListOfVoid();
@@ -506,7 +506,7 @@ Y_UNIT_TEST_SUITE(TMiniKQLProgramBuilderTest) {
 
     Y_UNIT_TEST(TestSelectToInclusiveRange) {
         TScopedAlloc alloc(__LOCATION__);
-        TTypeEnvironment env(alloc);
+        TTypeEnvironment env(alloc, /*voidWithEffects=*/true);
         auto functionRegistry = CreateFunctionRegistry(CreateBuiltinRegistry());
         TKikimrProgramBuilder pgmBuilder(env, *functionRegistry);
         auto pgmReturn = pgmBuilder.NewEmptyListOfVoid();
@@ -563,7 +563,7 @@ Y_UNIT_TEST_SUITE(TMiniKQLProgramBuilderTest) {
 
     Y_UNIT_TEST(TestSelectToExclusiveRange) {
         TScopedAlloc alloc(__LOCATION__);
-        TTypeEnvironment env(alloc);
+        TTypeEnvironment env(alloc, /*voidWithEffects=*/true);
         auto functionRegistry = CreateFunctionRegistry(CreateBuiltinRegistry());
         TKikimrProgramBuilder pgmBuilder(env, *functionRegistry);
         auto pgmReturn = pgmBuilder.NewEmptyListOfVoid();
@@ -621,7 +621,7 @@ Y_UNIT_TEST_SUITE(TMiniKQLProgramBuilderTest) {
 
     Y_UNIT_TEST(TestSelectBothFromInclusiveToInclusiveRange) {
         TScopedAlloc alloc(__LOCATION__);
-        TTypeEnvironment env(alloc);
+        TTypeEnvironment env(alloc, /*voidWithEffects=*/true);
         auto functionRegistry = CreateFunctionRegistry(CreateBuiltinRegistry());
         TKikimrProgramBuilder pgmBuilder(env, *functionRegistry);
         auto pgmReturn = pgmBuilder.NewEmptyListOfVoid();
@@ -671,7 +671,7 @@ Y_UNIT_TEST_SUITE(TMiniKQLProgramBuilderTest) {
 
     Y_UNIT_TEST(TestSelectBothFromExclusiveToExclusiveRange) {
         TScopedAlloc alloc(__LOCATION__);
-        TTypeEnvironment env(alloc);
+        TTypeEnvironment env(alloc, /*voidWithEffects=*/true);
         auto functionRegistry = CreateFunctionRegistry(CreateBuiltinRegistry());
         TKikimrProgramBuilder pgmBuilder(env, *functionRegistry);
         auto pgmReturn = pgmBuilder.NewEmptyListOfVoid();
@@ -723,7 +723,7 @@ Y_UNIT_TEST_SUITE(TMiniKQLProgramBuilderTest) {
 
     Y_UNIT_TEST(TestAcquireLocks) {
         TScopedAlloc alloc(__LOCATION__);
-        TTypeEnvironment env(alloc);
+        TTypeEnvironment env(alloc, /*voidWithEffects=*/true);
         auto functionRegistry = CreateFunctionRegistry(CreateBuiltinRegistry());
         TKikimrProgramBuilder pgmBuilder(env, *functionRegistry);
         auto pgmReturn = pgmBuilder.NewEmptyListOfVoid();
@@ -736,7 +736,7 @@ Y_UNIT_TEST_SUITE(TMiniKQLProgramBuilderTest) {
 
     Y_UNIT_TEST(TestDiagnostics) {
         TScopedAlloc alloc(__LOCATION__);
-        TTypeEnvironment env(alloc);
+        TTypeEnvironment env(alloc, /*voidWithEffects=*/true);
         auto functionRegistry = CreateFunctionRegistry(CreateBuiltinRegistry());
         TKikimrProgramBuilder pgmBuilder(env, *functionRegistry);
         auto pgmReturn = pgmBuilder.NewEmptyListOfVoid();
@@ -748,7 +748,7 @@ Y_UNIT_TEST_SUITE(TMiniKQLProgramBuilderTest) {
 
     Y_UNIT_TEST(TestInvalidParameterName) {
         TScopedAlloc alloc(__LOCATION__);
-        TTypeEnvironment env(alloc);
+        TTypeEnvironment env(alloc, /*voidWithEffects=*/true);
         auto functionRegistry = CreateFunctionRegistry(CreateBuiltinRegistry());
         TKikimrProgramBuilder pgmBuilder(env, *functionRegistry);
 
@@ -769,7 +769,7 @@ Y_UNIT_TEST_SUITE(TMiniKQLProgramBuilderTest) {
 
     Y_UNIT_TEST(TestInvalidParameterType) {
         TScopedAlloc alloc(__LOCATION__);
-        TTypeEnvironment env(alloc);
+        TTypeEnvironment env(alloc, /*voidWithEffects=*/true);
         auto functionRegistry = CreateFunctionRegistry(CreateBuiltinRegistry());
         TKikimrProgramBuilder pgmBuilder(env, *functionRegistry);
 

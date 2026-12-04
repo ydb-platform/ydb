@@ -83,6 +83,10 @@ namespace NKikimr {
 
         void SendRequest(const TActorId& to, std::unique_ptr<IEventBase> request, ui32 flags,
                 const TActorId& transport) {
+            if (request->Type() == TEvBlobStorage::EvVSyncFull) {
+                SyncerCtx->MonGroup.SyncerVSyncFullBytesSent() += request->CalculateSerializedSizeCached();
+                ++SyncerCtx->MonGroup.SyncerVSyncFullMessagesSent();
+            }
             auto handle = std::make_unique<IEventHandle>(to, SelfId(), request.release(),
                     IEventHandle::MakeFlags(TInterconnectChannels::IC_BLOBSTORAGE_SYNCER, flags));
             if (transport) {
@@ -122,8 +126,6 @@ namespace NKikimr {
                     flags = IEventHandle::FlagTrackDelivery;
                     transport = FullSyncTransport;
                 }
-                SyncerCtx->MonGroup.SyncerVSyncFullBytesSent() += request->GetCachedByteSize();
-                ++SyncerCtx->MonGroup.SyncerVSyncFullMessagesSent();
             }
 
             SendRequest(to, std::move(ev), flags, transport);
@@ -176,6 +178,7 @@ namespace NKikimr {
         }
 
         void Handle(TEvBlobStorage::TEvVSyncFullResult::TPtr &ev, const TActorContext &ctx) {
+            SyncerCtx->MonGroup.SyncerVSyncFullBytesReceived() += ev->Get()->GetCachedByteSize();
             const auto& record = ev->Get()->Record;
             if (record.HasSessionOffer()) {
                 if (OpeningRequest && !FullSyncHandler && record.GetSessionOffer() == FullSyncAttempt &&

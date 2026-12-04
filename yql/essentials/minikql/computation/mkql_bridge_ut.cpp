@@ -135,7 +135,7 @@ struct TTestContext {
 
     TScopedAlloc Alloc;
     TTypeEnvironment Env;
-    TMemoryUsageInfo MemInfo;
+    TMemoryUsageHolder MemInfo;
     THolderFactory HolderFactory;
     TDefaultValueBuilder ValueBuilder;
 };

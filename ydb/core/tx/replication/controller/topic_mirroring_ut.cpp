@@ -6,7 +6,9 @@
 #include "topic_mirror.h"
 
 #include <ydb/core/persqueue/common/proxy/actor_persqueue_client_iface.h>
+#include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
 #include <ydb/core/tx/replication/ut_helpers/test_topic.h>
@@ -777,6 +779,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         test.CommitAndWaitForConsumerOffset(1);
         test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'PAUSED');");
         test.WaitMirror(false);
+        UNIT_ASSERT(!DescribeTopicLag(test.Destination, "/Root/replication", "/Root/topic"));
         test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'STANDBY');");
         test.WaitMirror(true);
         test.WriteAndReadBack("third", 2);
@@ -785,6 +788,57 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
         test.WaitMirror(false);
         test.Exec("DROP ASYNC REPLICATION `/Root/replication`;");
+    }
+
+    Y_UNIT_TEST(MissingPartitionConsumerStats) {
+        TTopicMirroringFixture test("localhost", true, nullptr, {}, TTopicMirroringFixture::EStart::Deferred, 2);
+        test.Start("localhost");
+        auto& env = test.Destination;
+        test.Wait([&] { return DescribeTopicLag(env, "/Root/replication", "/Root/topic").has_value(); },
+            "first consumer lag measurement");
+
+        auto& runtime = env.GetRuntime();
+        bool removed = false;
+        auto observer = runtime.AddObserver<TEvPersQueue::TEvStatusResponse>([&](auto& ev) {
+            for (auto& part : *ev->Get()->Record.MutablePartResult()) {
+                if (part.GetPartition() == 0 && part.HasLagsInfo()) {
+                    removed = true;
+                    part.ClearLagsInfo();
+                }
+            }
+        });
+        UNIT_ASSERT(!DescribeTopicLag(env, "/Root/replication", "/Root/topic"));
+        UNIT_ASSERT(removed);
+    }
+
+    Y_UNIT_TEST(PauseWhileConsumerLagIsPending) {
+        TTopicMirroringFixture test("localhost", true, nullptr, {}, TTopicMirroringFixture::EStart::Deferred);
+        test.Start("localhost");
+        auto& env = test.Destination;
+        auto& runtime = env.GetRuntime();
+        test.Wait([&] { return DescribeTopicLag(env, "/Root/replication", "/Root/topic").has_value(); },
+            "first consumer lag measurement");
+        const auto controller = env.GetDescription("/Root/replication").GetPathDescription().GetReplicationDescription().GetControllerId();
+        auto request = MakeHolder<TEvController::TEvDescribeReplication>();
+        env.GetPathId("/Root/replication").ToProto(request->Record.MutablePathId());
+        request->Record.SetIncludeStats(true);
+
+        NActors::TBlockEvents<TEvPrivate::TEvDescribeTargetsResult> pending(runtime, [](const auto& ev) {
+            return ev->HasEvent() && dynamic_cast<TEvPrivate::TEvDescribeTargetsResult*>(ev->GetBase());
+        });
+        env.SendAsync(controller, std::move(request));
+        runtime.WaitFor("consumer lag result", [&] { return !pending.empty(); });
+        const auto& stats = pending.front()->Get()->Result;
+        UNIT_ASSERT_VALUES_EQUAL(stats.size(), 1);
+        UNIT_ASSERT(std::get<TEvPrivate::TEvDescribeTargetsResult::TTopicLagMs>(stats.begin()->second).has_value());
+
+        test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'PAUSED');");
+        test.WaitMirror(false);
+        pending.Stop().Unblock();
+
+        auto reply = runtime.GrabEdgeEvent<TEvController::TEvDescribeReplicationResult>(env.GetSender());
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.TargetsSize(), 1);
+        UNIT_ASSERT(!reply->Get()->Record.GetTargets(0).HasLagMilliSeconds());
     }
 
     Y_UNIT_TEST(DrainsBacklogWhenSourceClientModificationsAreDisabled) {
@@ -809,9 +863,17 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         UNIT_ASSERT_VALUES_EQUAL(test.GetSourceConsumerOffset(), appOffset);
 
         test.CheckBacklog(1, end);
+        UNIT_ASSERT(!DescribeTopicLag(test.Destination, "/Root/replication", "/Root/topic", false));
+        test.Wait([&] {
+            const auto lag = DescribeTopicLag(test.Destination, "/Root/replication", "/Root/topic");
+            return lag && *lag > TDuration::Zero();
+        }, "mirroring consumer has committed time lag");
         mirrorReader.Resume();
         test.ReadBack(backlog, 1);
         test.WaitForOffsets(end, appOffset);
+        test.Wait([&] {
+            return DescribeTopicLag(test.Destination, "/Root/replication", "/Root/topic") == TDuration::Zero();
+        }, "mirroring consumer has committed the backlog");
         UNIT_ASSERT_VALUES_EQUAL(test.GetSourceConsumerOffset(), appOffset);
     }
 

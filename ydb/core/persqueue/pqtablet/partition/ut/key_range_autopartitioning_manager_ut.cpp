@@ -3,6 +3,8 @@
 #include <ydb/core/persqueue/pqtablet/partition/key_range_autopartitioning_manager.h>
 #include <ydb/core/persqueue/public/partition_key_range/partition_key_range.h>
 #include <ydb/core/protos/pqconfig.pb.h>
+#include <ydb/core/scheme/protos/type_info.pb.h>
+
 #include <yql/essentials/parser/pg_wrapper/interface/type_desc.h>
 
 #include <library/cpp/testing/gtest/gtest.h>

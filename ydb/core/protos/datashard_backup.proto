@@ -20,7 +20,7 @@ message TChecksumState {
     }
 }
 
-message TTableShardDigestState {
+message TDataDigestState {
     message TPending {
         optional string UploadId = 1;
         optional bytes Digest = 2;
@@ -47,7 +47,7 @@ message TS3DownloadState {
     optional TParquet Parquet = 2;
 
     // Digest of the rows covered by this committed resume position.
-    optional bytes TableShardDigest = 4;
+    optional bytes DataDigest = 4;
 }
 
 message TChangeMetadata {

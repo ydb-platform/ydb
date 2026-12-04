@@ -85,9 +85,9 @@ protected:
         if (result->Success && tx->GetSchemeTx().GetRestore().HasTableChecksumAlgorithm()) {
             if (const auto* download = DataShard.FindS3Download(op->GetTxId()); download
                 && download->WrittenRows == result->RowsWritten
-                && download->DownloadState.HasTableShardDigest())
+                && download->DownloadState.HasDataDigest())
             {
-                schemeOp->DataDigest.SetConfirmed(download->DownloadState.GetTableShardDigest());
+                schemeOp->DataDigest.SetConfirmed(download->DownloadState.GetDataDigest());
             }
         }
 

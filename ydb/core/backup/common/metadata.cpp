@@ -63,30 +63,36 @@ std::vector<TAsyncReplicationFeedMetadata> DeserializeAsyncReplicationFeeds(cons
         Y_ENSURE(version.IsUInteger(), "table_checksum.version must be an unsigned integer");
         // Preserve the error without interpreting a payload from another version
         if (version.GetUIntegerSafe() != TTableChecksum::Version) {
-            return TTableChecksum{ .Error = TTableChecksum::TError{
-                                   .Code = "UNSUPPORTED_CHECKSUM_VERSION",
-                                       .Message = TStringBuilder()
-                                       << "unsupported table checksum version "
-                                                                   << version.GetUIntegerSafe() } };
+            return TTableChecksum{
+                .Error = TTableChecksum::TError{
+                    .Code = "UNSUPPORTED_CHECKSUM_VERSION",
+                    .Message = TStringBuilder()
+                        << "unsupported table checksum version "
+                        << version.GetUIntegerSafe(),
+                },
+            };
         }
         if (value.Has("error")) {
             Y_ENSURE(
                 !value.Has("count") && !value.Has("hash"),
-            "table_checksum cannot contain both a value and an error");
+                "table_checksum cannot contain both a value and an error");
             const auto& error = value["error"];
             Y_ENSURE(
-            error.IsMap() && error["code"].IsString() && error["message"].IsString(),
+                error.IsMap() && error["code"].IsString() && error["message"].IsString(),
                 "table_checksum.error must contain code and message strings");
             Y_ENSURE(
-            !error["code"].GetStringSafe().empty() && !error["message"].GetStringSafe().empty(),
+                !error["code"].GetStringSafe().empty() && !error["message"].GetStringSafe().empty(),
                 "table_checksum.error code and message must not be empty");
-            return TTableChecksum{ .Error = TTableChecksum::TError{
-                                   .Code = error["code"].GetStringSafe(),
-                                       .Message = error["message"].GetStringSafe() } };
+            return TTableChecksum{
+                .Error = TTableChecksum::TError{
+                    .Code = error["code"].GetStringSafe(),
+                    .Message = error["message"].GetStringSafe(),
+                },
+            };
         }
         const auto& algorithm = value["algorithm"];
         Y_ENSURE(
-        algorithm.IsString() && !algorithm.GetStringSafe().empty(),
+            algorithm.IsString() && !algorithm.GetStringSafe().empty(),
             "table_checksum.algorithm must be a nonempty string");
         const auto& countText = value["count"];
         Y_ENSURE(countText.IsString(), "table_checksum.count must be a decimal string");
@@ -104,9 +110,11 @@ std::vector<TAsyncReplicationFeedMetadata> DeserializeAsyncReplicationFeeds(cons
         for (const char c : hashText) {
             Y_ENSURE(IsAsciiHex(c), "invalid table checksum hash text");
         }
-        return TTableChecksum{ .Count = count,
-                           .Hash = to_upper(hashText),
-                           .Algorithm = algorithm.GetStringSafe() };
+        return TTableChecksum{
+            .Count = count,
+            .Hash = to_upper(hashText),
+            .Algorithm = algorithm.GetStringSafe(),
+        };
     }
 
 } // namespace
@@ -127,12 +135,9 @@ TString TTableChecksum::ToString() const {
         return TStringBuilder() << Error->Code << ": " << Error->Message;
     }
     return TStringBuilder()
-        << "algorithm="
-        << Algorithm
-        << ", count="
-        << Count
-        << ", hash="
-        << Hash;
+        << "algorithm=" << Algorithm
+        << ", count=" << Count
+        << ", hash=" << Hash;
 }
 
 void TMetadata::SetTableChecksum(const TTableChecksum& checksum) {

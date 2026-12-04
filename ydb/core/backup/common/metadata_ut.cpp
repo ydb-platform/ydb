@@ -74,9 +74,11 @@ Y_UNIT_TEST_SUITE(BackupMetadataTest) {
 
 Y_UNIT_TEST_SUITE(TableChecksumMetadataTest) {
     Y_UNIT_TEST(RoundTrip) {
-        const TTableChecksum checksum{ .Count = Max<ui64>(),
-                                       .Hash = TString(16, 'F'),
-                                       .Algorithm = "CityHash64" };
+        const TTableChecksum checksum{
+            .Count = Max<ui64>(),
+            .Hash = TString(16, 'F'),
+            .Algorithm = "CityHash64",
+        };
         TMetadata metadata;
         metadata.SetRateLimiterResources(
             { { .ExportPrefix = "rate_limiter_resources/001", .ResourcePath = "resource" } });
@@ -102,10 +104,10 @@ Y_UNIT_TEST_SUITE(TableChecksumMetadataTest) {
 
     Y_UNIT_TEST(ChecksumErrorRoundTrip) {
         const TTableChecksum checksum{
-            .Error =
-                TTableChecksum::TError{
-                    .Code = "SOURCE_SCHEMA_CHANGED",
-                                           .Message = "Source schema changed after the backup copy was created" }
+            .Error = TTableChecksum::TError{
+                .Code = "SOURCE_SCHEMA_CHANGED",
+                .Message = "Source schema changed after the backup copy was created",
+            },
         };
         const auto encoded = TMetadata::WithTableChecksum(R"({"version":1})", checksum);
         NJson::TJsonValue json;
@@ -141,9 +143,7 @@ Y_UNIT_TEST_SUITE(TableChecksumMetadataTest) {
     Y_UNIT_TEST(CanonicalHash) {
         for (const TString text : { "0000000000000000", "0000000000000011", "00000000000AbCdE" }) {
             const auto json = TStringBuilder()
-                              << R"({"table_checksum":{"version":1,"algorithm":"CityHash64","count":"1","hash":")"
-                              << text
-                << R"("}})";
+                << R"({"table_checksum":{"version":1,"algorithm":"CityHash64","count":"1","hash":")" << text << R"("}})";
             const auto decoded = TMetadata::Deserialize(json, true);
             UNIT_ASSERT(decoded.GetTableChecksum().has_value());
             UNIT_ASSERT_VALUES_EQUAL(decoded.GetTableChecksum()->Hash, to_upper(text));
@@ -159,16 +159,19 @@ Y_UNIT_TEST_SUITE(TableChecksumMetadataTest) {
     Y_UNIT_TEST(RejectsInvalidHashes) {
         for (const TString text : { "-1", "", "+1", "1.5", "1x", "1", "123", "0x12", "gg" }) {
             const auto json = TStringBuilder()
-                              << R"({"table_checksum":{"version":1,"algorithm":"CityHash64","count":"1","hash":")"
-                              << text
-                << R"("}})";
+                << R"({"table_checksum":{"version":1,"algorithm":"CityHash64","count":"1","hash":")" << text << R"("}})";
             UNIT_ASSERT_EXCEPTION(TMetadata::Deserialize(json, true), yexception);
         }
     }
 
     Y_UNIT_TEST(RejectsMalformedChecksumErrors) {
-        for (const TString error : { "null", R"({})", R"({"code":"x"})", R"({"code":"","message":"message"})",
-                 R"({"code":"x","message":17})" })
+        for (const TString error : {
+            "null",
+            R"({})",
+            R"({"code":"x"})",
+            R"({"code":"","message":"message"})",
+            R"({"code":"x","message":17})",
+        })
         {
             const auto json =
                 TStringBuilder() << R"({"table_checksum":{"version":1,"error":)" << error << "}}";
@@ -186,9 +189,14 @@ Y_UNIT_TEST_SUITE(TableChecksumMetadataTest) {
     }
 
     Y_UNIT_TEST(DisabledIgnoresInvalidAndUnknownChecksums) {
-        for (const TString value : { "null", "17", R"({"version":999})", R"({"version":0,"count":"1","hash":"2"})",
-                 R"({"version":2,"count":"1","hash":"2"})",
-               R"({"version":1,"count":"-1","hash":"2"})" })
+        for (const TString value : {
+            "null",
+            "17",
+            R"({"version":999})",
+            R"({"version":0,"count":"1","hash":"2"})",
+            R"({"version":2,"count":"1","hash":"2"})",
+            R"({"version":1,"count":"-1","hash":"2"})",
+        })
         {
             const TString json = TStringBuilder() << "{\"table_checksum\":" << value << "}";
             UNIT_ASSERT(!TMetadata::Deserialize(json).GetTableChecksum());
@@ -196,14 +204,15 @@ Y_UNIT_TEST_SUITE(TableChecksumMetadataTest) {
     }
 
     Y_UNIT_TEST(UnsupportedVersionsProduceChecksumErrors) {
-        for (const TString value : { R"({"version":0,"count":"1","hash":"2"})", R"({"version":999})",
-                 R"({"version":2,"future_layout":[1,2,3]})",
-               R"({"version":18446744073709551615})" })
+        for (const TString value : {
+            R"({"version":0,"count":"1","hash":"2"})",
+            R"({"version":999})",
+            R"({"version":2,"future_layout":[1,2,3]})",
+            R"({"version":18446744073709551615})",
+        })
         {
             const TString json = TStringBuilder()
-                                 << R"({"version":1,"permissions":1,"table_checksum":)"
-                << value
-                << "}";
+                << R"({"version":1,"permissions":1,"table_checksum":)" << value << "}";
             const auto metadata = TMetadata::Deserialize(json, true);
             const auto& checksum = metadata.GetTableChecksum();
             UNIT_ASSERT(checksum.has_value() && checksum->Error.has_value());
@@ -216,8 +225,15 @@ Y_UNIT_TEST_SUITE(TableChecksumMetadataTest) {
     }
 
     Y_UNIT_TEST(RejectsMalformedChecksums) {
-        for (const TString value : { "null", "17", "{}", R"({"version":"1"})", R"({"version":-1})",
-                 R"({"version":1.5})", R"({"version":1})" })
+        for (const TString value : {
+            "null",
+            "17",
+            "{}",
+            R"({"version":"1"})",
+            R"({"version":-1})",
+            R"({"version":1.5})",
+            R"({"version":1})",
+        })
         {
             const TString json = TStringBuilder() << "{\"table_checksum\":" << value << "}";
             UNIT_ASSERT_EXCEPTION(TMetadata::Deserialize(json, true), yexception);
@@ -225,13 +241,15 @@ Y_UNIT_TEST_SUITE(TableChecksumMetadataTest) {
     }
 
     Y_UNIT_TEST(RequiresAlgorithmForChecksums) {
-        for (const TString& algorithm : { TString(), TString(",\"algorithm\":null"), TString(",\"algorithm\":17"),
-                 TString(",\"algorithm\":\"\"") })
+        for (const TString& algorithm : {
+            TString(),
+            TString(",\"algorithm\":null"),
+            TString(",\"algorithm\":17"),
+            TString(",\"algorithm\":\"\""),
+        })
         {
             const TString json = TStringBuilder()
-                                 << R"({"table_checksum":{"version":1,"count":"1","hash":"0000000000000002")"
-                                 << algorithm
-                << "}}";
+                << R"({"table_checksum":{"version":1,"count":"1","hash":"0000000000000002")" << algorithm << "}}";
             UNIT_ASSERT_EXCEPTION(TMetadata::Deserialize(json, true), yexception);
         }
     }
@@ -239,9 +257,8 @@ Y_UNIT_TEST_SUITE(TableChecksumMetadataTest) {
     Y_UNIT_TEST(RejectsInvalidValues) {
         for (const TString value : { "-1", "", "18446744073709551616", "+1", "1.5", "1x" }) {
             const TString json = TStringBuilder()
-                                 << R"({"table_checksum":{"version":1,"algorithm":"CityHash64","count":")"
-                << value
-                                 << R"(","hash":"0000000000000000"}})";
+                << R"({"table_checksum":{"version":1,"algorithm":"CityHash64","count":")" << value
+                << R"(","hash":"0000000000000000"}})";
             UNIT_ASSERT_EXCEPTION(TMetadata::Deserialize(json, true), yexception);
         }
     }

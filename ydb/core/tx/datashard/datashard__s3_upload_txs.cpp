@@ -81,7 +81,7 @@ bool TDataShard::TTxChangeS3UploadStatus::Execute(TTransactionContext& txc, cons
     }
     const auto& upload = Self->S3Uploads.ChangeStatus(
         txc.DB, msg.TxId, msg.Status, std::move(msg.Error), std::move(msg.Parts),
-        std::move(msg.PendingDataDigest));
+        std::move(*msg.PendingDataDigest.MutableDigest()));
     Reply.Reset(new TEvDataShard::TEvS3Upload(upload));
 
     return true;

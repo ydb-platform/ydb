@@ -564,7 +564,7 @@ class TS3Downloader: public TActorBootstrapped<TS3Downloader<TSettings>> {
 
     void StoreDownloadInfo() {
         if (DataDigest) {
-            DownloadState.SetTableShardDigest(DataDigest->GetState().Serialize());
+            DownloadState.SetDataDigest(DataDigest->GetState().Serialize());
         }
         this->Send(DataShard, new TEvDataShard::TEvStoreS3DownloadInfo(TxId, {
             ETag, ProcessedBytes, WrittenBytes, WrittenRows, ProcessedChecksumState, DownloadState
@@ -595,7 +595,7 @@ class TS3Downloader: public TActorBootstrapped<TS3Downloader<TSettings>> {
             }
             if (DataDigest && !preserveLiveEngineState) {
                 DataDigest->Reset();
-                const auto& saved = DownloadState.GetTableShardDigest();
+                const auto& saved = DownloadState.GetDataDigest();
                 try {
                     if (!saved.empty()) {
                         const auto state = NYql::NDigest::TState::Deserialize(saved);
@@ -629,7 +629,7 @@ class TS3Downloader: public TActorBootstrapped<TS3Downloader<TSettings>> {
         }
 
         if (!ContentLength || ProcessedBytes >= ContentLength) {
-            if (DataDigest && !WrittenRows && DownloadState.GetTableShardDigest().empty()) {
+            if (DataDigest && !WrittenRows && DownloadState.GetDataDigest().empty()) {
                 // A legacy checkpoint for an empty shard has no digest
                 return StoreDownloadInfo();
             }
@@ -827,11 +827,10 @@ class TS3Downloader: public TActorBootstrapped<TS3Downloader<TSettings>> {
             auto& checkpoint = result->Batch.DownloadStateAfter;
             if (DataDigest) {
                 if (result->Batch.Checkpoint) {
-                    checkpoint.SetTableShardDigest(DataDigest->GetState().Serialize());
-                } else if (DownloadState.HasTableShardDigest()) {
+                    checkpoint.SetDataDigest(DataDigest->GetState().Serialize());
+                } else if (DownloadState.HasDataDigest()) {
                     // A partial batch is replayed after restart with the previous checkpoint
-                    checkpoint.SetTableShardDigest(
-                        std::move(*DownloadState.MutableTableShardDigest()));
+                    checkpoint.SetDataDigest(std::move(*DownloadState.MutableDataDigest()));
                 }
             }
             DownloadState = std::move(checkpoint);
@@ -971,7 +970,7 @@ class TS3Downloader: public TActorBootstrapped<TS3Downloader<TSettings>> {
         info.ProcessedChecksumState = ProcessedChecksumState;
         info.DownloadState = DownloadState;
         if (DataDigest) {
-            info.DownloadState.SetTableShardDigest(DataDigest->GetState().Serialize());
+            info.DownloadState.SetDataDigest(DataDigest->GetState().Serialize());
         }
 
         YDB_LOG_INFO("[Import] Direct import completed",
@@ -1355,7 +1354,7 @@ public:
                 this->Send(
                     DataShard,
                     new TEvDataShard::TEvAsyncJobComplete(
-                    TAutoPtr<IDestructable>(new TImportJobProduct(false, e.what(), 0, 0))),
+                        TAutoPtr<IDestructable>(new TImportJobProduct(false, e.what(), 0, 0))),
                     0, TxId);
                 return PassAway();
             }

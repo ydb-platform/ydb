@@ -1,6 +1,8 @@
 #include "datashard_s3_uploads.h"
 #include "datashard_impl.h"
 
+#include <ydb/core/protos/datashard_backup.pb.h>
+
 namespace NKikimr {
 namespace NDataShard {
 
@@ -31,7 +33,7 @@ bool TS3UploadsManager::Load(NIceDb::TNiceDb& db) {
             if (upload.Status == TS3Upload::EStatus::Complete
                 && rowset.HaveValue<Schema::S3Uploads::PendingDataDigest>())
             {
-                NKikimrBackup::TTableShardDigestState::TPending pending;
+                NKikimrBackup::TDataDigestState::TPending pending;
                 // An older worker can replace the upload and leave this column intact
                 if (pending.ParseFromString(rowset.GetValue<Schema::S3Uploads::PendingDataDigest>())
                     && pending.GetUploadId() == upload.Id)
@@ -107,7 +109,7 @@ const TS3Upload& TS3UploadsManager::ChangeStatus(
     TS3Upload::EStatus status,
     TMaybe<TString>&& error,
     TVector<TString>&& parts,
-    NKikimrBackup::TTableShardDigestState::TPending&& pendingDataDigest)
+    TString&& pendingDataDigest)
 {
     using Schema = TDataShard::Schema;
 
@@ -132,9 +134,12 @@ const TS3Upload& TS3UploadsManager::ChangeStatus(
         row.UpdateToNull<Schema::S3Uploads::Error>();
     }
 
-    if (status == TS3Upload::EStatus::Complete && !pendingDataDigest.GetDigest().empty()) {
-        row.Update<Schema::S3Uploads::PendingDataDigest>(pendingDataDigest.SerializeAsString());
-        upload.DataDigest = std::move(*pendingDataDigest.MutableDigest());
+    if (status == TS3Upload::EStatus::Complete && !pendingDataDigest.empty()) {
+        NKikimrBackup::TDataDigestState::TPending pending;
+        pending.SetUploadId(upload.Id);
+        pending.SetDigest(std::move(pendingDataDigest));
+        row.Update<Schema::S3Uploads::PendingDataDigest>(pending.SerializeAsString());
+        upload.DataDigest = std::move(*pending.MutableDigest());
     } else {
         upload.DataDigest.clear();
         row.UpdateToNull<Schema::S3Uploads::PendingDataDigest>();

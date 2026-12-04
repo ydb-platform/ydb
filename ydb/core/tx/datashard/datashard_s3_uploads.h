@@ -2,7 +2,6 @@
 
 #include "datashard_s3_upload.h"
 
-#include <ydb/core/protos/datashard_backup.pb.h>
 #include <ydb/core/tablet_flat/flat_cxx_database.h>
 
 #include <util/generic/hash.h>
@@ -30,7 +29,7 @@ public:
         TS3Upload::EStatus status,
         TMaybe<TString>&& error,
         TVector<TString>&& parts,
-        NKikimrBackup::TTableShardDigestState::TPending&& pendingDataDigest = {});
+        TString&& pendingDataDigest = {});
 
     const TS3Upload& ChangeStatus(
         NTable::TDatabase& db,
@@ -38,7 +37,7 @@ public:
         TS3Upload::EStatus status,
         TMaybe<TString>&& error,
         TVector<TString>&& parts,
-        NKikimrBackup::TTableShardDigestState::TPending&& pendingDataDigest)
+        TString&& pendingDataDigest)
     {
         NIceDb::TNiceDb nicedb(db);
         return ChangeStatus(

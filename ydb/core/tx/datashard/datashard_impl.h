@@ -786,7 +786,7 @@ class TDataShard
             struct Error :          Column<10, NScheme::NTypeIds::String> { using Type = TString; };
             struct DataSize :       Column<11, NScheme::NTypeIds::Uint64> {}; // Bytes
             struct Rows :           Column<12, NScheme::NTypeIds::Uint64> {};
-            struct TableShardDigest : Column<13, NScheme::NTypeIds::String> {
+            struct DataDigest : Column<13, NScheme::NTypeIds::String> {
                 using Type = TString;
             };
 
@@ -800,7 +800,7 @@ class TDataShard
                 Error,
                 DataSize,
                 Rows,
-                TableShardDigest>;
+                DataDigest>;
         };
 
         // Here we persist snapshots metadata to preserve it across Src datashard restarts

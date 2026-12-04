@@ -12,6 +12,7 @@
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/util/proto_duration.h>
 #include <ydb/core/cms/console/console.h>
+#include <ydb/core/cms/console/configs_dispatcher.h>
 #include <ydb/public/api/protos/ydb_cms.pb.h>
 #include "health_check.h"
 #include <ydb/library/testlib/helpers.h>
@@ -60,6 +61,83 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
 
     Y_UNIT_TEST(Basic) {
         BasicTest(new NHealthCheck::TEvSelfCheckRequest());
+    }
+
+    Y_UNIT_TEST(BootstrapTabletReachability) {
+        TPortManager ports;
+        auto settings = TServerSettings(ports.GetPort()).SetNodeCount(3).SetUseRealThreads(false).SetDomainName("Root");
+        TServer server(settings);
+        auto& runtime = *server.GetRuntime();
+        const auto first = runtime.GetNodeId(0);
+        const auto second = runtime.GetNodeId(1);
+        const auto offline = runtime.GetNodeId(2);
+        const auto absent = offline + 100;
+
+        auto config = std::make_shared<NKikimrConfig::TAppConfig>();
+        auto addTablet = [&](ui64 id, std::initializer_list<ui32> nodes) {
+            auto* tablet = config->MutableBootstrapConfig()->AddTablet();
+            tablet->SetType(NKikimrConfig::TBootstrap::NODE_BROKER);
+            tablet->MutableInfo()->SetTabletID(id);
+            tablet->MutableInfo()->SetTabletType(TTabletTypes::NodeBroker);
+            for (ui32 node : nodes) {
+                tablet->AddNode(node);
+            }
+        };
+        addTablet(100, {first, second});
+        addTablet(101, {first});
+        addTablet(102, {second, first, offline, first});
+        addTablet(103, {second, offline});
+        addTablet(104, {absent, offline});
+
+        TActorId selfCheck;
+        auto configObserver = runtime.AddObserver<NConsole::TEvConfigsDispatcher::TEvGetConfigRequest>([&](auto&& ev) {
+            if (ev->Get()->ConfigItemKinds == TVector<ui32>{NKikimrConsole::TConfigItem::BootstrapConfigItem}) {
+                auto* response = new NConsole::TEvConfigsDispatcher::TEvGetConfigResponse();
+                response->Config = config;
+                selfCheck = ev->Sender;
+                runtime.Send(new IEventHandle(selfCheck, ev->Recipient, response), selfCheck.NodeId() - first);
+                ev.Reset();
+            }
+        });
+        auto nodeObserver = runtime.AddObserver<TEvWhiteboard::TEvSystemStateResponse>([&](auto&& ev) {
+            if (ev->Recipient == selfCheck && ev->Sender.NodeId() == offline) {
+                const auto actor = ev->Recipient;
+                runtime.Send(new IEventHandle(actor, actor, new TEvInterconnect::TEvNodeDisconnected(offline)));
+                ev.Reset();
+            }
+        });
+
+        const auto sender = runtime.AllocateEdgeActor();
+        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, new NHealthCheck::TEvSelfCheckRequest()));
+        TAutoPtr<IEventHandle> handle;
+        const auto result = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
+        using TFlag = Ydb::Monitoring::StatusFlag;
+        THashMap<TString, TFlag::Status> expected{{"102", TFlag::BLUE}, {"103", TFlag::ORANGE}, {"104", TFlag::RED}};
+        bool computeRed = false;
+        for (const auto& issue : result.issue_log()) {
+            if (issue.type() == "COMPUTE" && issue.message() == "Compute has issues with tablets") {
+                computeRed |= issue.status() == TFlag::RED;
+            }
+            if (!issue.message().StartsWith("Bootstrap nodes reachable")) {
+                continue;
+            }
+            UNIT_ASSERT_VALUES_EQUAL(issue.type(), "TABLET");
+            const auto& location = issue.location().compute().tablet();
+            UNIT_ASSERT_VALUES_EQUAL(location.type(), "NodeBroker");
+            UNIT_ASSERT_VALUES_EQUAL(location.id_size(), 1);
+            const auto it = expected.find(location.id(0));
+            UNIT_ASSERT(it != expected.end());
+            UNIT_ASSERT_VALUES_EQUAL(issue.status(), it->second);
+            const TString counts = location.id(0) == "102" ? "2 of 3" : location.id(0) == "103" ? "1 of 2" : "0 of 2";
+            TString missing = ToString(offline);
+            if (location.id(0) == "104") {
+                missing += ", " + ToString(absent);
+            }
+            UNIT_ASSERT_STRING_CONTAINS(issue.message(), TStringBuilder() << counts << " (unreachable: " << missing << ")");
+            expected.erase(it);
+        }
+        UNIT_ASSERT_C(expected.empty(), result.ShortDebugString());
+        UNIT_ASSERT(computeRed);
     }
 
     Y_UNIT_TEST(BasicNodeCheckRequest) {

@@ -6,6 +6,8 @@
 #include <ydb/library/actors/core/interconnect.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/interconnect/interconnect.h>
+#include <util/string/join.h>
+
 #include <library/cpp/digest/old_crc/crc.h>
 #include <library/cpp/protobuf/json/proto2json.h>
 #include <ydb/public/sdk/cpp/src/library/grpc/client/grpc_client_low.h>
@@ -684,6 +686,7 @@ public:
     THashMap<TTabletId, TRequestResponse<TEvHive::TEvResponseHiveInfo>> HiveInfo;
     ui64 HiveNodeStatsToGo = 0;
     std::optional<TRequestResponse<TEvConsole::TEvListTenantsResponse>> ListTenants;
+    std::shared_ptr<const NKikimrConfig::TAppConfig> BootstrapConfigSnapshot;
     std::optional<TRequestResponse<TEvInterconnect::TEvNodesInfo>> NodesInfo;
     THashMap<TNodeId, const TEvInterconnect::TNodeInfo*> MergedNodeInfo;
     std::vector<std::unordered_set<TNodeId>> PileNumToNodeIds;
@@ -872,6 +875,10 @@ public:
         }
 
         if (!IsSpecificDatabaseFilter()) {
+            Send(NConsole::MakeConfigsDispatcherID(SelfId().NodeId()),
+                new NConsole::TEvConfigsDispatcher::TEvGetConfigRequest(NKikimrConsole::TConfigItem::BootstrapConfigItem),
+                IEventHandle::FlagTrackDelivery);
+            ++Requests;
             StateStorageInfo = TRequestResponse<TEvStateStorage::TEvListStateStorageResult>(Span.CreateChild(TComponentTracingLevels::TTablet::Detailed, "TEvStateStorage::TEvListStateStorageResult"));
             Send(MakeStateStorageProxyID(), new TEvStateStorage::TEvListStateStorage(), 0/*flags*/, 0/*cookie*/, Span.GetTraceId());
             SchemeBoardInfo = TRequestResponse<TEvStateStorage::TEvListSchemeBoardResult>(Span.CreateChild(TComponentTracingLevels::TTablet::Detailed, "TEvStateStorage::TEvListSchemeBoardResult"));
@@ -1000,6 +1007,7 @@ public:
     STATEFN(StateWait) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvents::TEvUndelivered, Handle);
+            hFunc(NConsole::TEvConfigsDispatcher::TEvGetConfigResponse, Handle);
             hFunc(TEvInterconnect::TEvNodesInfo, Handle);
             hFunc(TEvConsole::TEvListTenantsResponse, Handle);
             hFunc(TEvHive::TEvResponseHiveNodeStats, Handle);
@@ -1391,6 +1399,10 @@ public:
 
     void Handle(TEvents::TEvUndelivered::TPtr& ev) {
         ui32 nodeId = ev.Get()->Cookie;
+        if (ev->Get()->SourceType == NConsole::TEvConfigsDispatcher::EvGetConfigRequest) {
+            RequestDone("undelivered bootstrap config request");
+            return;
+        }
         TString error = "Undelivered";
         if (ev->Get()->SourceType == TEvWhiteboard::EvSystemStateRequest) {
             if (NodeSystemState.count(nodeId) && NodeSystemState[nodeId].Error(error)) {
@@ -1571,6 +1583,24 @@ public:
         }
     }
 
+    void Handle(NConsole::TEvConfigsDispatcher::TEvGetConfigResponse::TPtr& ev) {
+        BootstrapConfigSnapshot = ev->Get()->Config;
+        RequestBootstrapNodes();
+        RequestDone("TEvGetConfigResponse");
+    }
+
+    void RequestBootstrapNodes() {
+        if (BootstrapConfigSnapshot && NodesInfo->IsOk()) {
+            for (const auto& tablet : BootstrapConfigSnapshot->GetBootstrapConfig().GetTablet()) {
+                for (auto nodeId : tablet.GetNode()) {
+                    if (MergedNodeInfo.contains(nodeId)) {
+                        RequestComputeNode(nodeId);
+                    }
+                }
+            }
+        }
+    }
+
     void Handle(TEvInterconnect::TEvNodesInfo::TPtr& ev) {
         bool needComputeFromStaticNodes = !IsSpecificDatabaseFilter();
         if (!NodesInfo->Set(std::move(ev))) {
@@ -1591,6 +1621,7 @@ public:
                 }
             }
         }
+        RequestBootstrapNodes();
         RequestDone("TEvNodesInfo");
     }
 
@@ -2375,6 +2406,39 @@ public:
         }
     }
 
+    Ydb::Monitoring::StatusFlag::Status FillBootstrapTablets(TSelfCheckContext context) {
+        using TFlag = Ydb::Monitoring::StatusFlag;
+        if (BootstrapConfigSnapshot && NodesInfo->IsOk() && context.Location.database().name() == DomainPath) {
+            for (const auto& tablet : BootstrapConfigSnapshot->GetBootstrapConfig().GetTablet()) {
+                TVector<TNodeId> nodes(tablet.GetNode().begin(), tablet.GetNode().end());
+                SortUnique(nodes);
+                TVector<TNodeId> missing;
+                for (auto nodeId : nodes) {
+                    const auto it = NodeSystemState.find(nodeId);
+                    if (it == NodeSystemState.end() || !it->second.IsOk()) {
+                        missing.push_back(nodeId);
+                    }
+                }
+                if (missing.empty()) {
+                    continue;
+                }
+
+                const size_t reachable = nodes.size() - missing.size();
+                const auto status = reachable == 0 ? TFlag::RED : reachable == 1 ? TFlag::ORANGE : TFlag::BLUE;
+                TSelfCheckContext tabletContext(&context, "TABLET");
+                auto* location = tabletContext.Location.mutable_compute()->mutable_tablet();
+                const auto& info = tablet.GetInfo();
+                location->set_type(info.HasTabletType() ? TTabletTypes::EType_Name(info.GetTabletType())
+                    : NKikimrConfig::TBootstrap::ETabletType_Name(tablet.GetType()));
+                location->set_count(1);
+                location->add_id(ToString(info.GetTabletID()));
+                tabletContext.ReportStatus(status, TStringBuilder() << "Bootstrap nodes reachable for tablet " << info.GetTabletID()
+                    << ": " << reachable << " of " << nodes.size() << " (unreachable: " << JoinSeq(", ", missing) << ")", ETags::TabletState);
+            }
+        }
+        return context.GetOverallStatus();
+    }
+
     void FillCompute(TDatabaseState& databaseState, Ydb::Monitoring::ComputeStatus& computeStatus, TSelfCheckContext context) {
         TVector<TNodeId>* computeNodeIds = &databaseState.ComputeNodeIds;
         if (databaseState.ResourcePathId
@@ -2435,7 +2499,7 @@ public:
             context.ReportStatus(systemStatus, "Compute has issues with system tablets", ETags::ComputeState, {ETags::SystemTabletState});
         }
         FillComputeDatabaseQuota(databaseState, computeStatus, {&context, "COMPUTE_QUOTA"});
-        Ydb::Monitoring::StatusFlag::Status tabletsStatus = Ydb::Monitoring::StatusFlag::GREEN;
+        auto tabletsStatus = MaxStatus(Ydb::Monitoring::StatusFlag::GREEN, FillBootstrapTablets({&context}));
         computeNodeIds->push_back(0); // for tablets without node
         for (TNodeId nodeId : *computeNodeIds) {
             tabletsStatus = MaxStatus(tabletsStatus, FillTablets(databaseState, nodeId, *computeStatus.mutable_tablets(), context));

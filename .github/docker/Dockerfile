@@ -10,13 +10,14 @@ RUN apt-get update \
 
 COPY ydbd/ /ydbwork/ydbd/
 WORKDIR /ydbwork/ydbd/
-RUN ./ya make -r -T -DFORCE_VCS_INFO_UPDATE \
+ARG YDBD_BUILD_TYPE=release
+RUN ./ya make --build="$YDBD_BUILD_TYPE" -T -DFORCE_VCS_INFO_UPDATE \
       -C ydb/apps/ydbd/ydbd \
       -o /ydbwork/out/ \
     && /ydbwork/out/ydb/apps/ydbd/ydbd -V \
     && tree /ydbwork/out/ \
     && strip /ydbwork/out/ydb/apps/ydbd/ydbd \
-    && rm -rf ~/.ya  || echo 'unable to delete ~/.ya' # for reduce cache size
+    && (rm -rf ~/.ya || echo 'unable to delete ~/.ya') # for reduce cache size
 
 COPY cli/ /ydbwork/cli/
 WORKDIR /ydbwork/cli/

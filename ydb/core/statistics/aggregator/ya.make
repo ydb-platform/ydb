@@ -39,6 +39,7 @@ PEERDIR(
     ydb/core/tablet_flat
     ydb/core/statistics/database
     ydb/library/query_actor
+    ydb/library/sql_identifier
     ydb/library/yql/udfs/statistics_internal
     ydb/public/sdk/cpp/src/client/params
     yql/essentials/core/histogram

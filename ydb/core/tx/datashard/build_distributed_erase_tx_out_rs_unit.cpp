@@ -92,7 +92,9 @@ public:
             return EExecutionStatus::Executed;
         }
 
+        Y_ENSURE(eraseTx->HasEraseRequest());
         const auto& request = eraseTx->GetRequest();
+        Y_ENSURE(request.KeyColumnsSize() > 0);
         const ui64 tableId = request.GetTableId();
         const TTableId fullTableId(DataShard.GetPathOwnerId(), tableId);
 

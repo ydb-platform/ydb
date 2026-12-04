@@ -14126,6 +14126,28 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             "pile drain did not resume after its target became Up");
     }
 
+    Y_UNIT_TEST(TestBridgePileDrainMovesTabletAboveOverloadThreshold) {
+        TBridgeDrainTest test(2, [](NKikimrConfig::THiveConfig& config) {
+            config.SetMaxNodeUsageToKick(0.5);
+            config.SetMetricsWindowSize(1);
+        });
+        const ui64 tabletId = test.CreateTablet();
+        TBlockEvents<TEvLocal::TEvStatus> blockNodeStatus(test.Runtime);
+        test.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
+
+        SendTabletCpuMetrics(test.Runtime, test.HiveTablet, tabletId, 750'000, test.Sender, 0);
+        const TActorId targetSender = test.Runtime.AllocateEdgeActor(1);
+        auto metrics = MakeHolder<TEvHive::TEvTabletMetrics>();
+        metrics->Record.MutableResourceMaximum()->SetCPU(1'000'000);
+        test.Runtime.SendToPipe(test.HiveTablet, targetSender, metrics.Release(), 1);
+        TAutoPtr<IEventHandle> handle;
+        test.Runtime.GrabEdgeEventRethrow<TEvLocal::TEvTabletMetricsAck>(handle);
+
+        test.Bridge.Promote(1);
+        UNIT_ASSERT_C(WaitUntil(test.Runtime, [&] { return test.IsRunningInPile(tabletId, 1) && !test.DrainPending(); }),
+            "pile drain did not move the tablet when its projected CPU usage exceeded the move threshold");
+    }
+
     Y_UNIT_TEST(TestBridgePileDrainResumesOnPileUpdateAfterResourcesBecomeAvailable) {
         TBridgeDrainTest test;
         const ui64 tabletId = test.CreateTablet();

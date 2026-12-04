@@ -106,39 +106,8 @@ enum class EColumnExpressionKind {
     Generated,
 };
 
-TPosition RestoreGeneratedPosition(const TPosition& position, const TPosition& expressionPosition) {
-    if (position.Row <= 1) {
-        constexpr ui32 firstColumn = SelectPrefix.size() + 1;
-        const ui32 offset = position.Column > firstColumn ? position.Column - firstColumn : 0;
-        return TPosition(expressionPosition.Column + offset, expressionPosition.Row, expressionPosition.File);
-    }
-
-    return TPosition(position.Column, expressionPosition.Row + position.Row - 1, expressionPosition.File);
-}
-
-void RestoreGeneratedPositions(TAstNode& root, const TPosition& expressionPosition) {
-    THashSet<const TAstNode*> visited;
-    TVector<TAstNode*> pending{&root};
-    while (!pending.empty()) {
-        auto* node = pending.back();
-        pending.pop_back();
-        if (!visited.insert(node).second) {
-            continue;
-        }
-
-        if (node->GetPosition()) {
-            node->SetPosition(RestoreGeneratedPosition(node->GetPosition(), expressionPosition));
-        }
-        if (node->IsList()) {
-            const auto children = node->GetChildren();
-            pending.insert(pending.end(), children.begin(), children.end());
-        }
-    }
-}
-
 TExprNode::TPtr CompileText(const TString& sqlText, EColumnExpressionKind kind, TExprContext& ctx,
-    NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver,
-    const TPosition& expressionPosition)
+    NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver)
 {
     auto translationSettings = settingsBuilder.Build(ctx);
     translationSettings.Mode = NSQLTranslation::ESqlMode::LIMITED_VIEW;
@@ -154,10 +123,6 @@ TExprNode::TPtr CompileText(const TString& sqlText, EColumnExpressionKind kind, 
     ctx.IssueManager.AddIssues(queryAst.Issues);
     if (!queryAst.IsOk()) {
         return nullptr;
-    }
-
-    if (expressionPosition) {
-        RestoreGeneratedPositions(*queryAst.Root, expressionPosition);
     }
 
     TExprNode::TPtr queryGraph;
@@ -441,9 +406,9 @@ bool EmitOutOfRowError(const TGeneratedFindings& findings, bool readsDataIsSubqu
 // everything that is not a scalar expression over the row
 TExprNode::TPtr CompileScalarExpr(const TString& sqlText, const TDiagnostics& diagnostics, EColumnExpressionKind kind,
     TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder,
-    const IModuleResolver::TPtr& moduleResolver, const TPosition& expressionPosition = {})
+    const IModuleResolver::TPtr& moduleResolver)
 {
-    auto queryGraph = CompileText(sqlText, kind, ctx, settingsBuilder, moduleResolver, expressionPosition);
+    auto queryGraph = CompileText(sqlText, kind, ctx, settingsBuilder, moduleResolver);
     if (!queryGraph) {
         ctx.AddError(TIssue(diagnostics.CompileFailure));
         return nullptr;
@@ -562,17 +527,16 @@ bool ValidateDefaultColumnReferences(const TExprNode& lambda, const TString& col
 }   // namespace
 
 TExprNode::TPtr CompileGeneratedExpr(const TString& sqlText, const TString& columnName, TExprContext& ctx,
-    NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver,
-    const TPosition& expressionPosition)
+    NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver)
 {
     auto lambda = CompileScalarExpr(sqlText, GeneratedDiagnostics(columnName), EColumnExpressionKind::Generated,
-        ctx, settingsBuilder, moduleResolver, expressionPosition);
+        ctx, settingsBuilder, moduleResolver);
     if (!lambda) {
         return nullptr;
     }
 
-    if (const auto in = FindNode(lambda->TailPtr(), [](const TExprNode::TPtr& node) { return TCoSqlIn::Match(node.Get()); })) {
-        ctx.AddError(TIssue(ctx.GetPosition(in->Pos()), TStringBuilder()
+    if (FindNode(lambda->TailPtr(), [](const TExprNode::TPtr& node) { return TCoSqlIn::Match(node.Get()); })) {
+        ctx.AddError(TIssue(TStringBuilder()
             << "IN is not allowed in generated column expressions (column " << columnName << ')'));
         return nullptr;
     }

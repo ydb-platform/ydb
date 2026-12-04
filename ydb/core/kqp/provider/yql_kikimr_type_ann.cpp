@@ -1031,10 +1031,7 @@ namespace {
 
             // CREATE metadata can outlive ctx in asynchronous gateway callbacks.
             // Keep the validation lambda local; persist only its text and dependencies.
-            const auto* generated = FindColumnConstraintValue(columnTuple, "generated");
-            YQL_ENSURE(generated && generated->ChildrenSize() >= 3);
-            const auto expressionPosition = ctx.GetPosition(generated->Child(1)->Pos());
-            auto lambda = CompileGeneratedExpr(generatedQuery, columnName, ctx, settingsBuilder, typeCtx.Modules, expressionPosition);
+            auto lambda = CompileGeneratedExpr(generatedQuery, columnName, ctx, settingsBuilder, typeCtx.Modules);
             if (!lambda) {
                 return IGraphTransformer::TStatus::Error;
             }

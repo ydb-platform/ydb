@@ -23,7 +23,7 @@ using NYdb::NTests::TMetricKey;
 constexpr std::string_view ReaderName = "test-reader";
 constexpr std::string_view SecondTopic = "second-topic";
 
-// Reader counters reach the registry from driver threads, so tests wait for expected values.
+// Reader counters reach the registry from a background thread, so tests wait for expected values.
 // Counters implement only Inc, like the simplest backend: the SDK must not depend on Add.
 class TTestMetricRegistry : public TFakeMetricRegistry {
     class TIncOnlyCounter : public NMetrics::ICounter {
@@ -182,7 +182,7 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
 
     Y_UNIT_TEST(CounterCanCloseReader) {
         TTopicSdkTestSetup setup(TEST_CASE_NAME);
-        WriteToTwoTopics(setup, 1);
+        setup.Write(setup.GetTopicPath(), "message");
 
         std::shared_ptr<IReadSession> reader;
         std::atomic<bool> closing = false;
@@ -196,14 +196,15 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         };
 
         TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
-        reader = TTopicClient(driver).CreateReadSession(MakeReadSettings(setup, std::string(ReaderName)));
-        for (int i = 0; i < 2; ++i) {
-            auto event = reader->GetEvent(true);
-            UNIT_ASSERT(event);
-            auto* start = std::get_if<TReadSessionEvent::TStartPartitionSessionEvent>(&*event);
-            UNIT_ASSERT_C(start, DebugString(*event));
-            start->Confirm();
-        }
+        reader = TTopicClient(driver).CreateReadSession(TReadSessionSettings()
+            .ConsumerName(setup.GetConsumerName())
+            .AppendTopics(setup.GetTopicPath())
+            .ReaderName(std::string(ReaderName)));
+        auto event = reader->GetEvent(true);
+        UNIT_ASSERT(event);
+        auto* start = std::get_if<TReadSessionEvent::TStartPartitionSessionEvent>(&*event);
+        UNIT_ASSERT_C(start, DebugString(*event));
+        start->Confirm();
 
         UNIT_ASSERT(closed.GetFuture().Wait(TDuration::Seconds(60)));
         reader.reset();

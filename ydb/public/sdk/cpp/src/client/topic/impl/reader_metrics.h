@@ -2,6 +2,7 @@
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/metrics/metrics.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/read_session.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/executor/executor.h>
 
 #include <atomic>
 #include <cstdint>
@@ -17,13 +18,11 @@ namespace NYdb::inline Dev::NTopic {
 // Topic reader counters of the SDK metrics contract.
 //
 // The reader accumulates values in atomics, often under its own locks, and marks the topic
-// dirty. One scheduled task per reader exports the dirty topics on the driver's client
-// threads, so registry code never runs under reader locks or on gRPC network threads.
+// dirty. After releasing its locks it schedules one flush per reader on the topic client's
+// metrics executor, which exports the dirty topics. Registry code therefore never runs under
+// reader locks, on gRPC network threads or inline in an executor provided by the user.
 class TReaderMetrics : public std::enable_shared_from_this<TReaderMetrics> {
 public:
-    // Runs the task on a driver client thread or drops it when the driver is gone.
-    using TScheduler = std::function<void(std::function<void()>)>;
-
     class TTopic;
 
     class TCounter {
@@ -46,6 +45,8 @@ public:
         TCounter CommitQueued;
         TCounter CommitAcknowledged;
 
+        // Returns true when the caller must call ScheduleFlush() after releasing its locks.
+        bool MarkDirty();
         void ScheduleFlush();
 
     private:
@@ -69,19 +70,23 @@ public:
         const std::string& endpoint,
         const std::string& database,
         const TReadSessionSettings& settings,
-        TScheduler scheduler);
+        const std::function<IExecutor::TPtr()>& getExecutor);
 
-    TReaderMetrics(std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels, TScheduler scheduler);
+    TReaderMetrics(
+        std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels, std::weak_ptr<IExecutor> executor);
 
     std::shared_ptr<TTopic> GetTopic(const std::string& path);
 
+    void ScheduleFlush();
+
 private:
-    void ScheduleFlush(std::shared_ptr<TTopic> topic);
+    bool AddDirtyTopic(std::shared_ptr<TTopic> topic);
     void Flush();
 
     std::shared_ptr<NMetrics::IMetricRegistry> Registry;
     NMetrics::TLabels Labels;
-    TScheduler Scheduler;
+    // Weak, so that a flush task releasing the last reference never destroys its own executor.
+    std::weak_ptr<IExecutor> Executor;
 
     std::mutex Lock;
     std::unordered_map<std::string, std::shared_ptr<TTopic>> Topics;

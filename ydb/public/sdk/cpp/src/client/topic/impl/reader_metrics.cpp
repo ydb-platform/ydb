@@ -14,12 +14,17 @@ TReaderMetrics::TTopic::TTopic(std::weak_ptr<TReaderMetrics> owner, NMetrics::TL
 {
 }
 
-void TReaderMetrics::TTopic::ScheduleFlush() {
+bool TReaderMetrics::TTopic::MarkDirty() {
     if (Dirty.exchange(true, std::memory_order_acq_rel)) {
-        return;
+        return false;
     }
+    auto owner = Owner.lock();
+    return owner && owner->AddDirtyTopic(shared_from_this());
+}
+
+void TReaderMetrics::TTopic::ScheduleFlush() {
     if (auto owner = Owner.lock()) {
-        owner->ScheduleFlush(shared_from_this());
+        owner->ScheduleFlush();
     }
 }
 
@@ -73,7 +78,7 @@ std::shared_ptr<TReaderMetrics> TReaderMetrics::Create(
     const std::string& endpoint,
     const std::string& database,
     const TReadSessionSettings& settings,
-    TScheduler scheduler)
+    const std::function<IExecutor::TPtr()>& getExecutor)
 {
     if (!registry || settings.ReaderName_.empty()) {
         return nullptr;
@@ -87,14 +92,14 @@ std::shared_ptr<TReaderMetrics> TReaderMetrics::Create(
     if (!settings.WithoutConsumer_) {
         labels.emplace(std::string(NObs::MetricLabel::kConsumer), settings.ConsumerName_);
     }
-    return std::make_shared<TReaderMetrics>(std::move(registry), std::move(labels), std::move(scheduler));
+    return std::make_shared<TReaderMetrics>(std::move(registry), std::move(labels), getExecutor());
 }
 
 TReaderMetrics::TReaderMetrics(
-    std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels, TScheduler scheduler)
+    std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels, std::weak_ptr<IExecutor> executor)
     : Registry(std::move(registry))
     , Labels(std::move(labels))
-    , Scheduler(std::move(scheduler))
+    , Executor(std::move(executor))
 {
 }
 
@@ -109,17 +114,18 @@ std::shared_ptr<TReaderMetrics::TTopic> TReaderMetrics::GetTopic(const std::stri
     return topic;
 }
 
-void TReaderMetrics::ScheduleFlush(std::shared_ptr<TTopic> topic) {
-    {
-        std::lock_guard guard(Lock);
-        DirtyTopics.push_back(std::move(topic));
-        if (std::exchange(FlushScheduled, true)) {
-            return;
-        }
+bool TReaderMetrics::AddDirtyTopic(std::shared_ptr<TTopic> topic) {
+    std::lock_guard guard(Lock);
+    DirtyTopics.push_back(std::move(topic));
+    return !std::exchange(FlushScheduled, true);
+}
+
+void TReaderMetrics::ScheduleFlush() {
+    if (auto executor = Executor.lock()) {
+        executor->Post([self = shared_from_this()] {
+            self->Flush();
+        });
     }
-    Scheduler([self = shared_from_this()] {
-        self->Flush();
-    });
 }
 
 void TReaderMetrics::Flush() {

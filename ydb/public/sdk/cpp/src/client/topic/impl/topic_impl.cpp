@@ -95,6 +95,15 @@ std::shared_ptr<IProducer> TTopicClient::TImpl::CreateProducer(const TProducerSe
     );
 }
 
+IExecutor::TPtr TTopicClient::TImpl::GetMetricsExecutor() {
+    std::lock_guard guard(Lock);
+    if (!MetricsExecutor) {
+        MetricsExecutor = CreateThreadPoolExecutor(1);
+        MetricsExecutor->Start();
+    }
+    return MetricsExecutor;
+}
+
 std::shared_ptr<TTopicClient::TImpl::IReadSessionConnectionProcessorFactory> TTopicClient::TImpl::CreateReadSessionConnectionProcessorFactory() {
     using TService = Ydb::Topic::V1::TopicService;
     using TRequest = Ydb::Topic::StreamReadMessage::FromClient;

@@ -137,7 +137,7 @@ using TCallbackContextPtr = std::shared_ptr<TCallbackContext<TSingleClusterReadS
 template <bool UseMigrationProtocol>
 class TUserRetrievedEventsInfoAccumulator {
 public:
-    void Add(TDataDecompressionInfoPtr<UseMigrationProtocol> info, i64 decompressedSize, size_t messagesCount = 1);
+    void Add(TDataDecompressionInfoPtr<UseMigrationProtocol> info, i64 decompressedSize, size_t messagesCount = 1, size_t deliveredMessages = 0);
     void OnUserRetrievedEvent() const;
     void OnDelivered() const;
 
@@ -145,6 +145,7 @@ private:
     struct TCounter {
         i64 DecompressedSize = 0;
         size_t MessagesCount = 0;
+        size_t DeliveredMessages = 0;
     };
 
     std::map<TDataDecompressionInfoPtr<UseMigrationProtocol>, TCounter> Counters;
@@ -176,6 +177,7 @@ public:
     void DeferSignalWaiter(TWaiter&& waiter);
     void DeferOnUserRetrievedEvent(TUserRetrievedEventsInfoAccumulator<UseMigrationProtocol>&& accumulator);
     void DeferDestroyDecompressionInfos(std::vector<TDataDecompressionInfoPtr<UseMigrationProtocol>>&& infos);
+    void DeferScheduleMetricsFlush(std::shared_ptr<TReaderMetrics> metrics);
 
 private:
     void DoActions();
@@ -191,6 +193,7 @@ private:
     void StartSessions();
     void OnUserRetrievedEvent();
     void DestroyDecompressionInfos();
+    void ScheduleMetricsFlush();
 
 private:
     // Read.
@@ -243,6 +246,8 @@ private:
     std::vector<TUserRetrievedEventsInfoAccumulator<UseMigrationProtocol>> UserRetrievedEventsInfoAccumulator;
 
     std::vector<TDataDecompressionInfoPtr<UseMigrationProtocol>> DecompressionInfos;
+
+    std::shared_ptr<TReaderMetrics> MetricsToFlush;
 };
 
 template <bool UseMigrationProtocol>
@@ -257,6 +262,9 @@ public:
         std::vector<TCompressedMessage> CompressedMessages;
         size_t DataSize = 0;
         size_t MessagesTaken = 0;
+        // Logical messages handed to the application. Unlike MessagesTaken, it counts every
+        // record of a compressed batch and excludes records skipped below the committed offset.
+        size_t DeliveredMessages = 0;
     };
 
     TDataDecompressionInfo(const TDataDecompressionInfo&) = default;
@@ -871,20 +879,23 @@ public:
         MetricsTopic = std::move(topic);
     }
 
-    void OnUserCommitQueued(ui64 startOffset, ui64 endOffset) {
+    // Both return true when the caller must schedule a metrics flush after releasing the session lock.
+    bool OnUserCommitQueued(ui64 startOffset, ui64 endOffset) {
         UserCommits.InsertInterval(startOffset, endOffset);
         MetricsTopic->CommitQueued.Add(endOffset - startOffset);
-        MetricsTopic->ScheduleFlush();
+        return MetricsTopic->MarkDirty();
     }
 
-    void OnCommitAcknowledged(ui64 committedOffset) {
+    bool OnCommitAcknowledged(ui64 committedOffset) {
         if (!MetricsTopic) {
-            return;
+            return false;
         }
-        if (const auto acknowledged = UserCommits.EraseInterval(0, committedOffset)) {
-            MetricsTopic->CommitAcknowledged.Add(acknowledged);
-            MetricsTopic->ScheduleFlush();
+        const auto acknowledged = UserCommits.EraseInterval(0, committedOffset);
+        if (!acknowledged) {
+            return false;
         }
+        MetricsTopic->CommitAcknowledged.Add(acknowledged);
+        return MetricsTopic->MarkDirty();
     }
 
     bool HasCommitsInflight() const {

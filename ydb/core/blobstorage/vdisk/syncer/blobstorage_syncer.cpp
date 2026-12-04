@@ -576,23 +576,23 @@ namespace NKikimr {
                 auto state = info.GetState();
                 auto guid = info.GetGuid();
                 // update local
-                // FIXME: check that this CACHE works correctly. It can be a good
-                // idea to forward all this messages directly to Committer, because
-                // is knows exact values
                 const ui64 prevGuidInMemory = (*SyncerData->Neighbors)[vdisk].Get().PeerGuidInfo.Info.GetGuid();
                 auto &data = (*SyncerData->Neighbors)[vdisk].Get().PeerGuidInfo;
                 // create reply
                 auto result = std::make_unique<TEvBlobStorage::TEvVSyncGuidResult>(NKikimrProto::OK, selfVDisk,
                     TAppData::TimeProvider->Now(), nullptr, nullptr, ev->GetChannel());
-                if (data.Info.GetState() == NKikimrBlobStorage::TSyncGuidInfo::Final && !SyncerCtx->Config->BaseInfo.ReadOnly) {
-                    if (prevGuidInMemory != guid) {
-                        result->Record.SetStatus(NKikimrProto::ERROR);
-                    }
-                    // A matching Final may still be queued for commit.
-                    DelayedQueue.ReadRequest(ctx, ev->Sender, std::move(result));
-                    return;
-                }
                 if (!SyncerCtx->Config->BaseInfo.ReadOnly) {
+                    if (data.Info.GetState() == NKikimrBlobStorage::TSyncGuidInfo::Final) {
+                        // avoid overriding Final
+                        if (prevGuidInMemory != guid) {
+                            const TString errorReason = TStringBuilder() << "Final Guid mismatch; guid# "
+                                << prevGuidInMemory << " receivedGuid# " << guid;
+                            result = std::make_unique<TEvBlobStorage::TEvVSyncGuidResult>(NKikimrProto::ERROR, selfVDisk,
+                                TAppData::TimeProvider->Now(), nullptr, nullptr, ev->GetChannel(), errorReason);
+                        }
+                        DelayedQueue.ReadRequest(ctx, ev->Sender, std::move(result));
+                        return;
+                    }
                     data.Info = info;
                     // put reply into the queue and wait until it would be committed
                     ui64 seqNum = DelayedQueue.WriteRequest(ev->Sender, std::move(result));

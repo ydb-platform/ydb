@@ -332,25 +332,29 @@ namespace NKikimr {
                 Y_VERIFY_S(Neighbors[vdisk].VDiskIdShort == vdisk, VDiskLogPrefix);
 
                 Sublog.Log() << "RESPONSE: vdisk# " << vdisk.ToString()
-                    << " state# " << state << " guid# " << guid << "\n";
+                    << " state# " << state << " guid# " << guid
+                    << " finalGuids# " << FormatList(finalGuids) << "\n";
 
                 Neighbors[vdisk].Get().Setup(guid, state);
                 QuorumTracker.Update(vdisk);
 
-                if (finalGuids.empty()) { // older VDisk
+                if (finalGuids.empty()) {
                     return;
                 }
                 if (finalGuids.size() != Top->GetTotalVDisksNum()) {
-                    SurveyError = TStringBuilder() << "Invalid FinalGuids size from " << vdisk;
+                    SurveyError = TStringBuilder() << "Invalid FinalGuids; size# " << finalGuids.size() << " vdisk# " << vdisk.ToString();
                     return;
                 }
                 FinalGuids.resize(finalGuids.size());
                 for (ui32 i = 0; i < FinalGuids.size(); ++i) {
                     const ui64 learned = finalGuids[i];
-                    if (learned && FinalGuids[i] && learned != FinalGuids[i]) {
-                        SurveyError = TStringBuilder() << "Conflicting Final GUIDs for " << Top->GetVDiskId(i)
-                            << ": " << FinalGuids[i] << " and " << learned;
-                    } else if (learned) {
+                    if (!learned) {
+                        continue;
+                    }
+                    if (FinalGuids[i] && learned != FinalGuids[i]) {
+                        SurveyError = TStringBuilder() << "Peer Guid mismatch; orderNumber# " << i << " guid# " << FinalGuids[i]
+                            << " learned# " << learned << " vdisk# " << vdisk.ToString();
+                    } else {
                         FinalGuids[i] = learned;
                     }
                 }
@@ -399,19 +403,25 @@ namespace NKikimr {
                 if (!QuorumTracker.HasQuorum(info)) {
                     return false;
                 }
-                // A wiped VDisk can be the only intersection with an earlier publication
-                // quorum. For still-unknown slots, require a surviving witness from every
-                // possible publication quorum before giving up on finding their GUIDs.
-                if (!SurveyError && FinalGuids.size() > 1 && Find(FinalGuids, 0) != FinalGuids.end()) {
-                    TQuorumTracker unobserved(Self, Top, true);
-                    for (const TVDiskInfo<TNeighborVDiskState>& peer : Neighbors) {
-                        if (peer.Myself || !peer.Get().Obtained) {
-                            unobserved.Update(peer.VDiskIdShort);
-                        }
-                    }
-                    return !unobserved.HasQuorum(info);
+                if (SurveyError) {
+                    return true;
                 }
-                return true;
+                if (FinalGuids.empty() || FinalGuids.size() == 1) {
+                    return true;
+                }
+                const bool allFinalGuidsKnown = Find(FinalGuids, 0) == FinalGuids.end();
+                if (allFinalGuidsKnown) {
+                    return true;
+                }
+
+                // check for a publication quorum consisting of Self and unanswered VDisks
+                TQuorumTracker unobserved(Self, Top, true);
+                for (const TVDiskInfo<TNeighborVDiskState>& peer : Neighbors) {
+                    if (peer.Myself || !peer.Get().Obtained) {
+                        unobserved.Update(peer.VDiskIdShort);
+                    }
+                }
+                return !unobserved.HasQuorum(info);
             }
 
             const TVector<ui64>& GetFinalGuids() const { return FinalGuids; }
@@ -863,10 +873,14 @@ namespace NKikimr {
             )
 
             void HandlePeerGuidWritten(TEvBlobStorage::TEvVSyncGuidResult::TPtr& ev, const TActorContext& ctx) {
-                if (ev->Get()->Record.GetStatus() != NKikimrProto::OK) {
-                    ReportOutcome(ctx, TDecision::Inconsistency("Unable to persist Final peer GUIDs"));
-                } else if (!--PendingPeerGuidWrites) {
-                    ReportOutcome(ctx, std::move(*PendingOutcome));
+                const NKikimrProto::EReplyStatus status = ev->Get()->Record.GetStatus();
+                if (status == NKikimrProto::ERROR) {
+                    ReportOutcome(ctx, TDecision::Inconsistency(ev->Get()->Record.GetErrorReason()));
+                } else {
+                    Y_VERIFY_S(status == NKikimrProto::OK, VCtx->VDiskLogPrefix);
+                    if (!--PendingPeerGuidWrites) {
+                        ReportOutcome(ctx, std::move(*PendingOutcome));
+                    }
                 }
             }
 

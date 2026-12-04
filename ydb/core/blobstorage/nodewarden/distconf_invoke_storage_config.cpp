@@ -689,9 +689,11 @@ namespace NKikimr::NStorage {
             return Finish(TResult::OK, std::nullopt);
         }
 
-        for (const auto& actorId : Self->DetachedQueries) {
-            Send(actorId, new TEvNodeWardenStorageConfig(std::make_shared<const NKikimrBlobStorage::TStorageConfig>(
-                ProposedStorageConfig), false, nullptr, nullptr), 0, 1);
+        if (!Self->StorageConfig->GetSelfManagementConfig().GetEnableDistconfCommitBarrier()) {
+            for (const auto& actorId : Self->DetachedQueries) {
+                Send(actorId, new TEvNodeWardenStorageConfig(std::make_shared<const NKikimrBlobStorage::TStorageConfig>(
+                    ProposedStorageConfig), false, nullptr, nullptr), 0, 1);
+            }
         }
 
         return StartProposition(&ProposedStorageConfig, /*mindPrev=*/ true, /*propositionBase=*/ nullptr,

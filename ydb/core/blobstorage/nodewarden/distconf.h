@@ -64,6 +64,10 @@ namespace NKikimr::NStorage {
 
     using TStorageConfigPtr = std::shared_ptr<const NKikimrBlobStorage::TStorageConfig>;
 
+    inline bool RequiresCommitBarrier(const NKikimrBlobStorage::TStorageConfig& config) {
+        return config.GetPrevConfig().GetSelfManagementConfig().GetEnableDistconfCommitBarrier();
+    }
+
     void SetStorageConfigParent(NKikimrBlobStorage::TStorageConfig& config, const NKikimrBlobStorage::TStorageConfig& parent);
 
 } // NKikimr::NStorage
@@ -444,6 +448,8 @@ namespace NKikimr::NStorage {
             ui64 ScatterCookie = 0;
             bool AdvancesConflictingGeneration = false;
             bool RecoveryProposition = false;
+            bool Committing = false;
+            std::vector<TNodeIdentifier> AddedNodes;
             std::vector<TNodeIdentifier> AddedOrChangedNodeIdentifiers; // identifiers of added nodes or changed endpoints
         };
         std::optional<TProposition> CurrentProposition;

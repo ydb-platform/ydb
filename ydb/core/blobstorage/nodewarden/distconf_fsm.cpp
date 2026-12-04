@@ -361,6 +361,7 @@ namespace NKikimr::NStorage {
             NKikimrBlobStorage::TStorageConfig Config;
             std::vector<TSuccessfulDisk> HavingDisksProposedOrCommitted;
             std::vector<TSuccessfulDisk> HavingDisksCommitted;
+            bool CommitPending = false;
         };
         THashMap<TStorageConfigMeta, TDiskConfigInfo> persistentConfigs;
         THashSet<std::pair<TNodeIdentifier, TString>> readDrives;
@@ -379,6 +380,8 @@ namespace NKikimr::NStorage {
                 const auto [it, inserted] = persistentConfigs.try_emplace(config);
                 bootstrapProposalSeen |= !isCommitted && IsBootstrapProposition(config) && item.DisksSize();
                 TDiskConfigInfo& r = it->second;
+                r.CommitPending |= !isCommitted && item.GetCommitPending() && item.DisksSize()
+                    && RequiresCommitBarrier(config);
                 if (inserted) {
                     r.Config.CopyFrom(config);
                 }
@@ -550,7 +553,7 @@ namespace NKikimr::NStorage {
                 const bool bootstrapQuorum = !candidateCommitted && !StorageConfig->GetGeneration()
                     && IsBootstrapProposition(r.Config) && !ValidateConfig(r.Config)
                     && HasDiskQuorum(r.Config, *havingDisksPtr, TBridgePileId(), *Cfg, nullptr, "bootstrap");
-                if (published || bootstrapQuorum
+                if (published || bootstrapQuorum || (!candidateCommitted && r.CommitPending)
                     || HasConfigQuorum(r.Config, *havingDisksPtr, TBridgePileId(), *Cfg)) {
                     admittedConfigs.insert(meta);
                     const ui64 generation = r.Config.GetGeneration();
@@ -577,8 +580,11 @@ namespace NKikimr::NStorage {
 
         // find the latest actual configuration with quorum
         NKikimrBlobStorage::TStorageConfig *persistedConfig = nullptr;
+        bool needsCommit = false;
         for (auto& [generation, item] : configsWithQuorum) {
-            persistedConfig = std::get<1>(item); // we pick the latest
+            const auto& [published, config] = item;
+            persistedConfig = config; // we pick the latest
+            needsCommit = !published && RequiresCommitBarrier(*config);
         }
 
         const NKikimrBlobStorage::TStorageConfig *recoveryProposal = nullptr;
@@ -692,7 +698,10 @@ namespace NKikimr::NStorage {
             if (allowConflictingGenerationAdvance && persistedConfig
                 && persistedConfig->GetGeneration() == StorageConfig->GetGeneration()
                 && persistentConfigs.contains(TStorageConfigMeta(*StorageConfig))
-                && (!KnownAppliedConfig || KnownAppliedConfig->GetGeneration() <= StorageConfig->GetGeneration())) {
+                && (!KnownAppliedConfig || KnownAppliedConfig->GetGeneration() <= StorageConfig->GetGeneration())
+                && !std::ranges::any_of(persistentConfigs | std::views::values, [&](const auto& r) {
+                    return r.CommitPending && r.Config.GetGeneration() == persistedConfig->GetGeneration();
+                })) {
                 return {.RecoveredConfig = *StorageConfig, .RequiresGenerationAdvance = true};
             }
             return {.ErrorReason = persistentConflict
@@ -701,12 +710,16 @@ namespace NKikimr::NStorage {
         }
 
         if (recoveryProposal) {
-            // The ancestry check found the immediate parent as an independent record in this collection.
             const auto& parent = persistentConfigs.at(TStorageConfigMeta(recoveryProposal->GetPrevConfig())).Config;
-            return {.RecoveredConfig = *persistedConfig,
+            return {.RecoveredConfig = needsCommit ? *StorageConfig : *persistedConfig,
                     .RequiresRecoveryProposition = true,
                     .PropositionBase = parent,
                     .ConfigToPropose = *recoveryProposal};
+        }
+        if (needsCommit) {
+            return {.RecoveredConfig = *StorageConfig,
+                    .RequiresRecoveryProposition = true,
+                    .ConfigToPropose = *persistedConfig};
         }
 
         if (!StorageConfig->GetGeneration() && bootstrapProposalSeen && !persistedConfig) {
@@ -852,6 +865,9 @@ namespace NKikimr::NStorage {
 
         std::vector<TSuccessfulDisk> successfulDisks;
         for (const auto& item : res->GetStatus()) {
+            if (item.GetCommit() != proposition.Committing || item.GetStatus() != TEvGather::TProposeStorageConfig::ACCEPTED) {
+                continue;
+            }
             const TNodeIdentifier node(item.GetNodeId());
             for (const auto& drive : item.GetSuccessfulDrives()) {
                 successfulDisks.emplace_back(node, drive.GetPath(), drive.HasGuid() ? std::make_optional(drive.GetGuid()) : std::nullopt);
@@ -859,11 +875,28 @@ namespace NKikimr::NStorage {
         }
 
         const bool advancesConflict = IsConflictingGenerationAdvance(proposition);
+        const bool startCommit = !proposition.Committing && RequiresCommitBarrier(proposition.StorageConfig);
         if (!IsPropositionCurrent(proposition)) {
             finishWithError("Configuration changed while proposing; configuration recovery is required");
             ScheduleConfigRecovery();
+        } else if (startCommit && ShouldYieldToFailover(proposition.ActorId)) {
+            finishWithError("Configuration change interrupted by queued failover");
         } else if (TStringStream err; HasConfigQuorum(proposition.StorageConfig, successfulDisks, TBridgePileId(),
-                *Cfg, proposition.MindPrev ? proposition.Base.get() : nullptr, &err)) {
+                *Cfg, !proposition.Committing && proposition.MindPrev ? proposition.Base.get() : nullptr, &err)) {
+            if (startCommit) {
+                proposition.Committing = true;
+                CurrentProposition.emplace(std::move(proposition));
+                TEvScatter task;
+                task.SetTaskId(RandomNumber<ui64>());
+                auto *commit = task.MutableProposeStorageConfig();
+                commit->SetCommit(true);
+                commit->MutableConfig()->CopyFrom(CurrentProposition->StorageConfig);
+                auto targets = std::move(CurrentProposition->AddedNodes);
+                std::erase_if(targets, [&](const auto& node) {
+                    return DirectBoundNodes.contains(node.NodeId()) || AllBoundNodes.contains(node);
+                });
+                return IssueScatterTask(TScatterTaskOriginFsm{}, std::move(task), targets);
+            }
             // apply configuration and spread it
             if (advancesConflict || proposition.RecoveryProposition) {
                 ConfigRecoveryRequired = false;
@@ -879,7 +912,8 @@ namespace NKikimr::NStorage {
                 {"proposedStorageConfig", proposition.StorageConfig},
                 {"actorId", proposition.ActorId},
                 {"error", err.Str()});
-            finishWithError(TStringBuilder() << "no quorum for ProposedStorageConfig:" << err.Str());
+            const char *reason = proposition.Committing ? "no quorum for config commit:" : "no quorum for ProposedStorageConfig:";
+            finishWithError(TStringBuilder() << reason << err.Str());
             if (proposition.RecoveryProposition) {
                 ScheduleConfigRecovery();
             }
@@ -1047,7 +1081,8 @@ namespace NKikimr::NStorage {
             }
 
             case TEvScatter::kProposeStorageConfig: {
-                const auto& proposed = task.Request.GetProposeStorageConfig().GetConfig();
+                const auto& request = task.Request.GetProposeStorageConfig();
+                const auto& proposed = request.GetConfig();
                 const TStorageConfigMeta proposedMeta(proposed);
                 const bool duplicate = proposed.GetGeneration() && LocalCommittedStorageConfig
                     && proposedMeta == TStorageConfigMeta(*StorageConfig)
@@ -1098,6 +1133,9 @@ namespace NKikimr::NStorage {
                                 auto *status = response->AddStatus();
                                 SelfNode.Serialize(status->MutableNodeId());
                                 status->SetStatus(TEvGather::TProposeStorageConfig::ACCEPTED);
+                                if (task.Request.GetProposeStorageConfig().GetCommit()) {
+                                    status->SetCommit(true);
+                                }
                             }
                             auto *status = response->MutableStatus(0);
                             for (const auto& [path, ok, guid] : msg.StatusPerPath) {
@@ -1133,17 +1171,24 @@ namespace NKikimr::NStorage {
                         if (config) {
                             EnumerateConfigDrives(*config, SelfId().NodeId(), [&](auto& /*node*/, auto& drive) {
                                 const TString& path = drive.GetPath();
-                                if (duplicate) {
-                                    if (const auto it = MetadataByPath.find(path); it != MetadataByPath.end()
-                                        && it->second.HasCommittedStorageConfig()
-                                        && TStorageConfigMeta(it->second.GetCommittedStorageConfig()) == proposedMeta) {
-                                        drivesToWrite.push_back(path);
+                                if (duplicate || request.GetCommit()) {
+                                    const auto it = MetadataByPath.find(path);
+                                    if (it == MetadataByPath.end()) {
+                                        return;
+                                    }
+                                    auto& metadata = it->second;
+                                    const auto& committed = metadata.GetCommittedStorageConfig();
+                                    if (TStorageConfigMeta(committed) != proposedMeta) {
+                                        if (!request.GetCommit() || committed.GetGeneration() >= proposed.GetGeneration()
+                                            || TStorageConfigMeta(metadata.GetProposedStorageConfig()) != proposedMeta) {
+                                            return;
+                                        }
+                                        metadata.SetCommitPendingFingerprint(proposed.GetFingerprint());
                                     }
                                 } else {
-                                    drivesToWrite.push_back(path);
-                                    NKikimrBlobStorage::TPDiskMetadataRecord& m = MetadataByPath[path];
-                                    m.MutableProposedStorageConfig()->CopyFrom(proposed);
+                                    MetadataByPath[path].MutableProposedStorageConfig()->CopyFrom(proposed);
                                 }
+                                drivesToWrite.push_back(path);
                             });
                         }
                     }
@@ -1252,6 +1297,9 @@ namespace NKikimr::NStorage {
                         copyConfig(ptr->MutableConfig(), config);
                     }
                     ptr->AddDisks()->CopyFrom(disk);
+                    if (item.GetCommitPending()) {
+                        ptr->SetCommitPending(true);
+                    }
                 }
             }
         };
@@ -1498,10 +1546,16 @@ namespace NKikimr::NStorage {
             {"storageConfig", StorageConfig.get()},
             {"actorId", actorId});
 
-        if (auto error = ValidateConfig(*propositionBase)) {
+        if (!propositionBase) {
+            Y_ABORT_UNLESS(recoveryProposition && RequiresCommitBarrier(*configToPropose));
+            if (auto error = ValidateConfig(*configToPropose)) {
+                return error;
+            }
+            // Recovery reissues an already selected value. Targeted requests still need its original node list.
+            propositionBase = std::make_shared<NKikimrBlobStorage::TStorageConfig>(configToPropose->GetPrevConfig());
+        } else if (auto error = ValidateConfig(*propositionBase)) {
             return TStringBuilder() << "failed to propose configuration, base config contains errors: " << *error;
-        }
-        if (auto error = ValidateConfigUpdate(*propositionBase, *configToPropose)) {
+        } else if (auto error = ValidateConfigUpdate(*propositionBase, *configToPropose)) {
             return TStringBuilder() << "incorrect config proposed: " << *error
                 << " Base# " << NKikimr::SecureDebugString(*propositionBase)
                 << " Proposed# " << NKikimr::SecureDebugString(*configToPropose);
@@ -1556,6 +1610,9 @@ namespace NKikimr::NStorage {
         // issue scatter task
         TEvScatter task;
         task.SetTaskId(RandomNumber<ui64>());
+        if (RequiresCommitBarrier(*configToPropose)) {
+            CurrentProposition->AddedNodes = addedNodes;
+        }
         task.MutableProposeStorageConfig()->MutableConfig()->Swap(configToPropose);
         IssueScatterTask(TScatterTaskOriginFsm{}, std::move(task), addedNodes);
 

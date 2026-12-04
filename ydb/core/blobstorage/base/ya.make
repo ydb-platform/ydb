@@ -16,6 +16,7 @@ SRCS(
     blobstorage_checksum.h
     blobstorage_events.cpp
     blobstorage_events.h
+    blobstorage_host_record.cpp
     blobstorage_host_record.h
     infer_pdisk_slot_count_settings.h
     blobstorage_oos_defs.h

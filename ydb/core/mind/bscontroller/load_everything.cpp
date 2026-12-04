@@ -675,7 +675,7 @@ public:
         for (auto& [id, group] : Self->GroupMap) {
             group->CalculateGroupStatus();
 
-            group->CalculateLayoutStatus(Self, group->Topology.get(), [&] {
+            group->CalculateLayoutStatus(Self, [&] {
                 const auto [it, inserted] = cache.try_emplace(group->StoragePoolId);
                 if (inserted) {
                     if (const auto jt = Self->StoragePools.find(it->first); jt != Self->StoragePools.end()) {

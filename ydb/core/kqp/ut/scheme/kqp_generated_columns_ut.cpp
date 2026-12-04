@@ -1506,6 +1506,9 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             {GeneratedColumnDDL(R"(
                 CAST(ListLength(ListMap(EmptyList(), ($item) -> (Yson2::ParseJson('{}') IS NOT NULL))) AS Int32)
             )", "", mode), "no determinism contract for UDF Yson2.ParseJson"},
+            {GeneratedColumnDDL(R"(
+                IF(ListFold(EmptyList(), FALSE, ($item, $state) -> (Yson2::ParseJson('{}') IS NOT NULL)), k, 0)
+            )", "", mode), "no determinism contract for UDF Yson2.ParseJson"},
             {GeneratedColumnDDL("(($value, $unused) -> { RETURN $value; })(k, Yson2::ParseJson(s))", "", mode),
                 "no determinism contract for UDF Yson2.ParseJson"},
             {GeneratedColumnDDL(R"(
@@ -2254,7 +2257,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         const char* mode = Stored ? "STORED" : "VIRTUAL";
         const TString ddl = TStringBuilder() << R"(
             CREATE TABLE TestTable (
-                k Int32 NOT NULL, a Int32 NOT NULL,
+                k Int32 NOT NULL, a Int32 NOT NULL, left_key Int32, right_key Int32,
                 literal Int32 GENERATED ALWAYS AS (
                     DictLookup(AsDict(AsTuple(a, 10), AsTuple(k, 20)), k)
                 ) )" << mode << R"(,
@@ -2264,13 +2267,20 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 conditional Int32 GENERATED ALWAYS AS (
                     DictLookup(IF(k > 0, AsDict(AsTuple(a, 10), AsTuple(k, 20)), AsDict(AsTuple(k, 30))), k)
                 ) )" << mode << R"(,
+                nullable Int32 GENERATED ALWAYS AS (
+                    DictLookup(AsDict(AsTuple(left_key, 10), AsTuple(right_key, 20)), left_key)
+                ) )" << mode << R"(,
                 PRIMARY KEY (k)
             );
         )";
-        TTestFixture fixture(ddl, "INSERT INTO TestTable (k,a) VALUES (-1,-1),(1,1),(2,3);");
+        TTestFixture fixture(ddl, R"(
+            INSERT INTO TestTable (k, a, left_key, right_key) VALUES
+                (-2, -2, NULL, 7), (-1, -1, NULL, NULL), (1, 1, 5, 5), (2, 3, 5, NULL);
+        )");
         fixture.Check(R"(
-            SELECT k, literal, typed, conditional FROM TestTable ORDER BY k;
-        )", "[[-1;[10];[10];[30]];[1;[10];[10];[10]];[2;[20];[20];[20]]]");
+            SELECT k, literal, typed, conditional, nullable FROM TestTable ORDER BY k;
+        )", R"([[-2;[10];[10];[30];[10]];[-1;[10];[10];[30];[10]];
+                 [1;[10];[10];[10];[10]];[2;[20];[20];[20];[10]]])");
     }
 
     Y_UNIT_TEST_TWIN(GeneratedStringAndDigestFunctionsAreRowLocal, Stored) {
@@ -2446,6 +2456,16 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                         )));
                     })(doc)
                 ) )" << mode << R"(,
+                folds_empty_list Bool GENERATED ALWAYS AS (
+                    ListFold(EmptyList(), FALSE, ($item, $state) -> (Yson2::ParseJson(Json('{}')) IS NOT NULL))
+                ) )" << mode << R"(,
+                folds_nonempty_list Bool GENERATED ALWAYS AS (
+                    (($doc) -> {
+                        RETURN ListFold(AsList($doc), FALSE, ($item, $state) -> (
+                            $state OR Yson2::ParseJson($item) IS NOT NULL
+                        ));
+                    })(doc)
+                ) )" << mode << R"(,
                 PRIMARY KEY (k)
             );
         )";
@@ -2461,10 +2481,11 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             TTestFixture fixture(ddl, seed, appConfig);
             fixture.Check(R"(
                 SELECT k, has_document, has_valid_text, has_composed_document, has_lambda_document,
-                    ignores_document, ignores_nested_document, ignores_named_document, maps_empty_list, filters_empty_list
+                    ignores_document, ignores_nested_document, ignores_named_document,
+                    maps_empty_list, filters_empty_list, folds_empty_list, folds_nonempty_list
                 FROM TestTable ORDER BY k;
-            )", R"([[1;[%true];[%true];[%true];[%true];[1];[2];[3];[0u];[0u]];
-                     [2;[%false];[%false];[%true];[%true];[2];[3];[4];[0u];[0u]]])");
+            )", R"([[1;[%true];[%true];[%true];[%true];[1];[2];[3];[0u];[0u];[%false];[%true]];
+                     [2;[%false];[%false];[%true];[%true];[2];[3];[4];[0u];[0u];[%false];[%false]]])");
         }
     }
 

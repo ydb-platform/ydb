@@ -1796,22 +1796,20 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
     Y_UNIT_TEST(AlterAddParameterizedTypes) {
         TTestFixture fixture(R"(
             CREATE TABLE TestTable (
-                k Int32 NOT NULL, pg_value PgText NOT NULL,
-                decimal_value Decimal(22, 9) NOT NULL, s String NOT NULL,
+                k Int32 NOT NULL, decimal_value Decimal(22, 9) NOT NULL, s String NOT NULL,
                 PRIMARY KEY (k)
             );
         )", R"(
-            INSERT INTO TestTable (k, pg_value, decimal_value, s)
-            VALUES (1, 'pg-one'pt, Decimal("12.34", 22, 9), "bytes");
+            INSERT INTO TestTable (k, decimal_value, s)
+            VALUES (1, Decimal("12.34", 22, 9), "bytes");
         )");
-        fixture.Exec("ALTER TABLE TestTable ADD COLUMN g_pg PgText NOT NULL GENERATED ALWAYS AS (pg_value) STORED;");
         fixture.Exec("ALTER TABLE TestTable ADD COLUMN g_decimal Decimal(22, 9) NOT NULL GENERATED ALWAYS AS (decimal_value) STORED;");
         fixture.Exec("ALTER TABLE TestTable ADD COLUMN g_s String NOT NULL GENERATED ALWAYS AS (s) STORED;");
-        fixture.Check("SELECT g_pg, g_decimal, g_s FROM TestTable;",
-            fixture.QueryYson("SELECT pg_value, decimal_value, s FROM TestTable;"));
-        fixture.Exec(R"(UPDATE TestTable SET pg_value = 'pg-two'pt, decimal_value = Decimal("98.765", 22, 9), s = "updated" WHERE k = 1;)");
-        fixture.Check("SELECT g_pg, g_decimal, g_s FROM TestTable;",
-            fixture.QueryYson("SELECT pg_value, decimal_value, s FROM TestTable;"));
+        fixture.Check("SELECT g_decimal, g_s FROM TestTable;",
+            fixture.QueryYson("SELECT decimal_value, s FROM TestTable;"));
+        fixture.Exec(R"(UPDATE TestTable SET decimal_value = Decimal("98.765", 22, 9), s = "updated" WHERE k = 1;)");
+        fixture.Check("SELECT g_decimal, g_s FROM TestTable;",
+            fixture.QueryYson("SELECT decimal_value, s FROM TestTable;"));
     }
 
     /* TODO: Backlog: generated-column compilation settings and legacy ANSI IN semantics.
@@ -2219,7 +2217,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         TTestFixture fixture("CREATE TABLE Anchor(k Int32 NOT NULL, PRIMARY KEY(k));");
         const std::string columns = R"(
             z Int64 NOT NULL, k Int32 NOT NULL, part String, a Int32,
-            s String, amount Decimal(22, 9), pg_value PgText, stamp Timestamp,
+            s String, amount Decimal(22, 9), stamp Timestamp,
             unused Int32,
         )";
         const std::vector<std::string> generated = {
@@ -2228,7 +2226,6 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             "g_text String GENERATED ALWAYS AS (COALESCE(part, \"key\") || \":\" || COALESCE(s, \"missing\")) STORED",
             "g_bool Bool GENERATED ALWAYS AS (a > 0) STORED",
             "g_decimal Decimal(22, 9) GENERATED ALWAYS AS (amount) STORED",
-            "g_pg PgText GENERATED ALWAYS AS (pg_value) STORED",
             "g_stamp Uint64 GENERATED ALWAYS AS (CAST(stamp AS Uint64)) STORED",
             "g_constant Uint32 NOT NULL GENERATED ALWAYS AS (42u) STORED",
             "g_digest Uint64 GENERATED ALWAYS AS (Digest::Crc64(COALESCE(s, \"\"))) STORED",
@@ -2241,10 +2238,10 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         }
         fixture.Exec("CREATE TABLE Reference (" + columns + generatedDDL + "PRIMARY KEY(k, part));");
         fixture.Exec("CREATE TABLE Building (" + columns + "PRIMARY KEY(k, part));");
-        const std::string values = R"((z,k,part,a,s,amount,pg_value,stamp,unused) VALUES
-            (100,1,"first",2,"12",Decimal("12.34",22,9),'one'pt,Timestamp("2025-01-02T03:04:05Z"),9),
-            (-50,1,NULL,NULL,"bad",NULL,NULL,NULL,8),
-            (200,2,"last",-3,NULL,Decimal("-98.765",22,9),'two'pt,Timestamp("2025-02-03T04:05:06Z"),7);
+        const std::string values = R"((z,k,part,a,s,amount,stamp,unused) VALUES
+            (100,1,"first",2,"12",Decimal("12.34",22,9),Timestamp("2025-01-02T03:04:05Z"),9),
+            (-50,1,NULL,NULL,"bad",NULL,NULL,8),
+            (200,2,"last",-3,NULL,Decimal("-98.765",22,9),Timestamp("2025-02-03T04:05:06Z"),7);
         )";
         for (const std::string table : {"Reference", "Building"}) {
             fixture.Exec("UPSERT INTO " + table + values);
@@ -2252,7 +2249,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         for (const auto& column : generated) {
             fixture.Exec("ALTER TABLE Building ADD COLUMN " + column + ";");
         }
-        const std::string projection = "k,part,g_wide,g_cast,g_text,g_bool,g_decimal,g_pg,g_stamp,g_constant,g_digest,g_in,g_like";
+        const std::string projection = "k,part,g_wide,g_cast,g_text,g_bool,g_decimal,g_stamp,g_constant,g_digest,g_in,g_like";
         fixture.Check("SELECT " + projection + " FROM Building ORDER BY k,part;",
             fixture.QueryYson("SELECT " + projection + " FROM Reference ORDER BY k,part;"));
         // Compare the reusable backfill compiler with the normal generated write

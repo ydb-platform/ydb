@@ -71,7 +71,7 @@ public:
 
 namespace NTesting {
 
-// Single-threaded runtime tests supply the optimizer side of the snapshot contract.
+// Single-threaded runtime tests supply the optimizer side of the pre-CBO graph contract.
 using TRboCacheHook = std::function<void(TRBOContext&)>;
 inline thread_local const TRboCacheHook* RboCacheHook = nullptr;
 

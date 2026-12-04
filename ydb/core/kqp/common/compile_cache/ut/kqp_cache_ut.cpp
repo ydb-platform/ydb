@@ -83,6 +83,14 @@ Y_UNIT_TEST_SUITE(KqpCache) {
         UNIT_ASSERT_VALUES_EQUAL(cache.EraseExpired(), 2);
         UNIT_ASSERT_VALUES_EQUAL(cache.EraseExpired(), 0);
         UNIT_ASSERT_VALUES_EQUAL(cache.Dropped, 3);
+
+        cache.Insert(4, Sized(100));
+        TCache::Clock += TDuration::Seconds(10);
+        UNIT_ASSERT(!cache.Has(4));
+        cache.Insert(5, Sized(100));
+        cache.Clear();
+        UNIT_ASSERT_VALUES_EQUAL(cache.EraseExpired(), 1); // Only key 4 expired before the clear.
+        UNIT_ASSERT_VALUES_EQUAL(cache.EraseExpired(), 0);
     }
 
     Y_UNIT_TEST(ExpiryWithOutOfOrderTimestamps) {

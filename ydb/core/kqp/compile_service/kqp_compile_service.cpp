@@ -111,16 +111,19 @@ struct TKqpCompileRequest {
 
     bool UsePessimisticLocks;
     bool CollectDiagnostics = false;
-    bool RecompileByUid = false;
-    bool RevalidatePgCompatibility = false;
-
+    // Per-attempt cache state. A PREPARE restarted from text keeps its client context and deadline.
+    struct TCacheAttempt {
+        std::optional<TPreCboCacheEntry> SourceEntry;
+        ui64 SourceConfigGeneration = 0;
+        TQueryCacheEntryToken StaleEntry;
+        bool IsRecompile = false;
+        bool RecompileByUid = false;
+        bool RevalidatePgCompatibility = false;
+        bool HasExecutionSettingsOverride = false;
+        bool EnablePreCboCache = false;
+    };
+    TCacheAttempt Attempt;
     ui64 ConfigGeneration = 0;
-    ui64 SnapshotGeneration = 0;
-    std::optional<TPreCboCacheEntry> SourceSnapshot;
-    TQueryCacheEntryToken StaleEntry;
-    bool IsRecompile = false;
-    bool BypassSnapshot = false;
-    bool EnableSnapshots = false;
 
     bool IsClientPrepare() const {
         return CompileSettings.IsQueryActionPrepare && !CompileSettings.IsWarmupCompilation;
@@ -128,15 +131,15 @@ struct TKqpCompileRequest {
 
     bool HasTempTables() const { return TempTablesState && !TempTablesState->TempTables.empty(); }
 
-    void ResumeFrom(const TPreCboCacheEntry& source, ui64 generation) {
-        SourceSnapshot = source;
-        SnapshotGeneration = generation;
+    void SetCompilationSource(const TPreCboCacheEntry& source, ui64 generation) {
+        Attempt.SourceEntry = source;
+        Attempt.SourceConfigGeneration = generation;
         if (!GUCSettings) {
             GUCSettings = std::make_shared<TGUCSettings>();
         }
         // EXECUTE by UID supplies these settings independently of the prepared key.
         auto executionKey = Query.WithChangedExecutionSettings(UsePessimisticLocks, TKqpEncodedGUC::Encode(*GUCSettings));
-        BypassSnapshot = HasTempTables() || executionKey.has_value();
+        Attempt.HasExecutionSettingsOverride = executionKey.has_value();
         if (executionKey) {
             Query = std::move(*executionKey);
         }
@@ -144,15 +147,20 @@ struct TKqpCompileRequest {
 
     void RestartPrepareFromText() {
         Uid = CreateGuidAsString();
-        SourceSnapshot.reset();
-        StaleEntry.reset();
-        BypassSnapshot = false;
-        RevalidatePgCompatibility = false;
-        RecompileByUid = false;
+        Attempt = {};
         CompileQueueEnqueuedAt = TInstant::Now();
     }
 
-    bool CanShareCompilation() const { return !BypassSnapshot && !HasTempTables(); }
+    bool CanShareCompilation() const { return !Attempt.HasExecutionSettingsOverride && !HasTempTables(); }
+
+    bool CanUseSourceGraph(ui64 configGeneration) const {
+        return Attempt.EnablePreCboCache && Attempt.SourceEntry && !Attempt.RevalidatePgCompatibility
+            && Attempt.SourceConfigGeneration == configGeneration && Attempt.SourceEntry->Info != Attempt.StaleEntry.lock();
+    }
+
+    bool ShouldKeepSourceEntry(bool allowCache, bool tableClash) const {
+        return Attempt.SourceEntry && (!CanShareCompilation() || (!allowCache && !Attempt.RevalidatePgCompatibility && !tableClash));
+    }
 
     TInstant CompileQueueEnqueuedAt = TInstant::Now();
 
@@ -236,7 +244,7 @@ public:
         TJoinable result;
         if (const auto* waiting = QueryIndex.FindPtr(active.Query)) {
             for (auto it : *waiting) {
-                if ((!it->RecompileByUid || it->Uid == active.Uid)
+                if ((!it->Attempt.RecompileByUid || it->Uid == active.Uid)
                     && (!isolateContexts || CanJoinCompilation(active, *it))) {
                     result.push_back(it);
                 }
@@ -286,7 +294,7 @@ public:
 private:
     static bool CanJoinCompilation(const TKqpCompileRequest& active, const TKqpCompileRequest& waiting) {
         return active.CanShareCompilation() && waiting.CanShareCompilation()
-            && ((!active.SourceSnapshot && !waiting.SourceSnapshot) || active.Uid == waiting.Uid);
+            && ((!active.Attempt.SourceEntry && !waiting.Attempt.SourceEntry) || active.Uid == waiting.Uid);
     }
 
     TIntrusivePtr<TKqpCounters> Counters;
@@ -296,7 +304,7 @@ private:
     THashMap<TKqpQueryId, TKqpCompileRequest> ActiveRequests;
 };
 
-// The compile service selects the cache rollout policy once at startup.
+// Temporary rollout policy. Once V1 is removed, the service can use the V2 rules directly.
 class TCompileCachePolicy {
 public:
     explicit TCompileCachePolicy(bool useV2) : UseV2(useV2) {}
@@ -318,19 +326,9 @@ public:
         bool AttachReplayWithoutPublication = false;
         ui64 ClientDeliveries = 0;
 
-        void DeferUnpublishedPrepares(TKqpRequestsQueue::TJoinable& waiting) const {
-            if (WaitForUid == EWaitForUid::None) {
-                return;
-            }
-            EraseIf(waiting, [&](auto it) {
-                if (!it->CompileSettings.IsQueryActionPrepare || (WaitForUid == EWaitForUid::ClientPrepares && it->CompileSettings.IsWarmupCompilation)) {
-                    return false;
-                }
-                if (it->SourceSnapshot) {
-                    it->RestartPrepareFromText();
-                }
-                return true;
-            });
+        bool NeedsPublishedUid(const TKqpCompileRequest& request) const {
+            return (WaitForUid == EWaitForUid::AllPrepares && request.CompileSettings.IsQueryActionPrepare)
+                || (WaitForUid == EWaitForUid::ClientPrepares && request.IsClientPrepare());
         }
     };
 
@@ -346,27 +344,27 @@ public:
 
         if (UseV2) {
             const auto counts = [](const TKqpCompileRequest& r) {
-                return !r.IsRecompile && !r.CompileSettings.IsWarmupCompilation && r.IsIntrestedInResult();
+                return !r.Attempt.IsRecompile && !r.CompileSettings.IsWarmupCompilation && r.IsIntrestedInResult();
             };
             rule.ClientDeliveries = counts(active) + std::count_if(waiting.begin(), waiting.end(), [&](auto it) { return counts(*it); });
             rule.ExplicitPrepare = rule.ExplicitPrepare || AnyOf(waiting, [](auto it) { return it->IsClientPrepare(); });
             insertOnMiss = insertOnMiss || rule.ExplicitPrepare;
             rule.WaitForUid = EWaitForUid::ClientPrepares;
-            if (!allowCache && !stale && !tableClash && active.CanShareCompilation() && !active.RevalidatePgCompatibility) {
+            if (!allowCache && !stale && !tableClash && active.CanShareCompilation() && !active.Attempt.RevalidatePgCompatibility) {
                 rule.Write = EWrite::DiscardRejected;
             }
         } else {
             // V1 may replace a cached UID with an uncacheable plan on an ordinary recompile.
-            if (!tableClash && !active.RevalidatePgCompatibility) {
+            if (!tableClash && !active.Attempt.RevalidatePgCompatibility) {
                 rule.Write = EWrite::Publish;
             }
-            if (active.RevalidatePgCompatibility) {
+            if (active.Attempt.RevalidatePgCompatibility) {
                 rule.WaitForUid = EWaitForUid::AllPrepares;
             }
-            rule.AttachReplayWithoutPublication = !stale && !(active.RevalidatePgCompatibility && (!allowCache || tableClash));
+            rule.AttachReplayWithoutPublication = !stale && !(active.Attempt.RevalidatePgCompatibility && (!allowCache || tableClash));
         }
 
-        if (allowCache && !active.RevalidatePgCompatibility && insertOnMiss) {
+        if (allowCache && !active.Attempt.RevalidatePgCompatibility && insertOnMiss) {
             rule.OnMiss = rule.ExplicitPrepare ? ECacheMissPolicy::InsertPrepared : ECacheMissPolicy::Insert;
         }
         return rule;
@@ -731,12 +729,12 @@ private:
         }
 
         const auto compileResult = record.GetPlan();
-        const auto* snapshot = record.GetPreCboEntry();
+        const auto* source = record.GetPreCboEntry();
         if (compileResult) {
             ReplyFromCache(ev->Sender, compileResult, ctx, ev->Cookie, std::move(ev->Get()->Orbit), std::move(compileServiceSpan));
             return;
         }
-        if (request.Uid && !snapshot) {
+        if (request.Uid && !source) {
             Counters->ReportQueryCacheHit(dbCounters, false);
             YDB_LOG_DEBUG_CTX(ctx, "Query not found",
                 {"sender", ev->Sender},
@@ -762,17 +760,17 @@ private:
                 ? ECompileActorAction::SPLIT
                 : ECompileActorAction::COMPILE,
             request.IsWarmupCompilation);
-        const TString uid = snapshot ? snapshot->Info->Uid : (revalidateUid.empty() ? CreateGuidAsString() : revalidateUid);
+        const TString uid = source ? source->Info->Uid : (revalidateUid.empty() ? CreateGuidAsString() : revalidateUid);
         TKqpCompileRequest compileRequest(ev->Sender, uid,
-            snapshot ? snapshot->Info->Query : std::move(*request.Query),
+            source ? source->Info->Query : std::move(*request.Query),
             compileSettings, request.UserToken, request.ClientAddress, dbCounters, request.GUCSettings, request.ApplicationName, ev->Cookie, std::move(ev->Get()->IntrestedInResult),
             ev->Get()->UserRequestContext, std::move(ev->Get()->Orbit), std::move(compileServiceSpan),
             std::move(ev->Get()->TempTablesState), request.SplitCtx, std::move(request.SplitExpr), request.UsePessimisticLocks, request.CollectDiagnostics);
-        compileRequest.RevalidatePgCompatibility = !revalidateUid.empty();
-        compileRequest.RecompileByUid = compileRequest.RevalidatePgCompatibility;
+        compileRequest.Attempt.RevalidatePgCompatibility = !revalidateUid.empty();
+        compileRequest.Attempt.RecompileByUid = compileRequest.Attempt.RevalidatePgCompatibility;
 
-        if (snapshot) {
-            compileRequest.ResumeFrom(*snapshot, ConfigGeneration);
+        if (source) {
+            compileRequest.SetCompilationSource(*source, ConfigGeneration);
             compileRequest.Query.SetDisablePgCompatibility(disablePgCompatibility);
         }
 
@@ -811,7 +809,7 @@ private:
         if (record.HasTempTablesNameClashes(request.TempTablesState)) {
             record = {};
         }
-        // A snapshot record is resumed under the requester's identity.
+        // Resume a cached pre-CBO graph under the requester's identity.
         if (record.GetPreCboEntry() && record.GetQuery().UserSid() != request.UserToken->GetUserSID()) {
             record = {};
         }
@@ -852,18 +850,18 @@ private:
                 ev->Get() ? std::move(ev->Get()->Orbit) : NLWTrace::TOrbit(),
                 std::move(compileServiceSpan), std::move(ev->Get()->TempTablesState), nullptr, nullptr,
                 request.UsePessimisticLocks, request.CollectDiagnostics);
-            compileRequest.RecompileByUid = true;
-            compileRequest.RevalidatePgCompatibility = modeChanged;
+            compileRequest.Attempt.RecompileByUid = true;
+            compileRequest.Attempt.RevalidatePgCompatibility = modeChanged;
 
-            compileRequest.IsRecompile = true;
-            if (auto* snapshot = record.GetPreCboEntry()) {
-                compileRequest.ResumeFrom(*snapshot, ConfigGeneration);
+            compileRequest.Attempt.IsRecompile = true;
+            if (auto* source = record.GetPreCboEntry()) {
+                compileRequest.SetCompilationSource(*source, ConfigGeneration);
             }
             if (CachePolicy.TracksSchemaRejections() && !request.StaleEntry.expired() && record && !modeChanged && compileRequest.CanShareCompilation()
                 && record.GetQuery().UserSid() == request.UserToken->GetUserSID()
                 && record.GetQuery().Settings().UsePessimisticLocks == request.UsePessimisticLocks
                 && record.GetQuery().DecodeGUCSettings() == (request.GUCSettings ? *request.GUCSettings : TGUCSettings{})) {
-                compileRequest.StaleEntry = request.StaleEntry;
+                compileRequest.Attempt.StaleEntry = request.StaleEntry;
             }
             EnqueueCompileRequest(std::move(compileRequest), ctx);
             return;
@@ -913,9 +911,9 @@ private:
         TQueryCacheRecord published;
 
         try {
-            const auto eraseRejectedSnapshot = [&] {
-                if (compileRequest.SourceSnapshot && ev->Get()->CacheOutput.InputSnapshotInvalidated) {
-                    QueryCache->EraseIfCurrent(compileRequest.Uid, compileRequest.SourceSnapshot->Info);
+            const auto eraseRejectedGraph = [&] {
+                if (compileRequest.Attempt.SourceEntry && ev->Get()->CacheOutput.ShouldInvalidateInputGraph) {
+                    QueryCache->EraseIfCurrent(compileRequest.Uid, compileRequest.Attempt.SourceEntry->Info);
                 }
             };
             if (compileResult->Status == Ydb::StatusIds::SUCCESS) {
@@ -923,21 +921,20 @@ private:
                 const auto rule = CachePolicy.ForResponse(compileRequest, waiting, compileResult->AllowCache, isStale, hasTempTablesNameClashes);
                 if (rule.Write == TCompileCachePolicy::EWrite::DiscardRejected) {
                     const auto discardRejectedPlan = [&](const TKqpCompileRequest& request) {
-                        if (!request.StaleEntry.expired()) {
-                            QueryCache->EraseIfCurrent(request.Uid, request.StaleEntry);
+                        if (!request.Attempt.StaleEntry.expired()) {
+                            QueryCache->EraseIfCurrent(request.Uid, request.Attempt.StaleEntry);
                         }
                     };
                     discardRejectedPlan(compileRequest);
                     for (auto it : waiting) {
                         discardRejectedPlan(*it);
                     }
-                    eraseRejectedSnapshot();
+                    eraseRejectedGraph();
                 }
-                const bool keepSourceSnapshot = compileRequest.BypassSnapshot || (compileRequest.SourceSnapshot
-                    && !compileResult->AllowCache && !compileRequest.RevalidatePgCompatibility && !hasTempTablesNameClashes);
-                if (keepSourceSnapshot) {
+                const bool keepSourceEntry = compileRequest.ShouldKeepSourceEntry(compileResult->AllowCache, hasTempTablesNameClashes);
+                if (keepSourceEntry) {
                     if (!isStale) {
-                        QueryCache->CountSnapshotAccesses(compileRequest.Uid, compileRequest.SourceSnapshot->Info,
+                        QueryCache->CountSourceAccesses(compileRequest.Uid, compileRequest.Attempt.SourceEntry->Info,
                             {.Count = rule.ClientDeliveries, .RefreshTtl = compileRequest.CompileSettings.KeepInCache});
                     }
                 } else if (rule.Write == TCompileCachePolicy::EWrite::Publish) {
@@ -947,8 +944,8 @@ private:
                             {"requestGeneration", compileRequest.ConfigGeneration},
                             {"currentGeneration", ConfigGeneration});
                     } else {
-                        auto snapshot = compileRequest.EnableSnapshots ? ev->Get()->CacheOutput.CacheSnapshot : nullptr;
-                        published = UpdateQueryCache(ctx, compileRequest, compileResult, snapshot, rule);
+                        auto graph = compileRequest.Attempt.EnablePreCboCache ? ev->Get()->CacheOutput.PreCboGraph : nullptr;
+                        published = UpdateQueryCache(ctx, compileRequest, compileResult, graph, rule);
                     }
                 }
 
@@ -960,13 +957,13 @@ private:
                 }
 
                 bool hasPreparedUid = bool(published);
-                if (!hasPreparedUid && rule.ExplicitPrepare && keepSourceSnapshot && !isStale) {
+                if (!hasPreparedUid && rule.ExplicitPrepare && keepSourceEntry && !isStale) {
                     // The result was private, but the original prepared handle may still be live.
                     const auto current = QueryCache->LookupByUid(compileRequest.Uid, false);
-                    hasPreparedUid = current.MatchesSnapshot(compileRequest.SourceSnapshot->Info);
+                    hasPreparedUid = current.MatchesSource(compileRequest.Attempt.SourceEntry->Info);
                 }
                 if (!hasPreparedUid) {
-                    rule.DeferUnpublishedPrepares(waiting);
+                    DeferUnpublishedPrepares(waiting, rule);
                 }
                 auto requests = RequestsQueue.Extract(compileRequest.Query, waiting);
                 for (auto& request : requests) {
@@ -977,19 +974,19 @@ private:
                     Reply(request.Sender, compileResult, compileStats, ctx,
                         request.Cookie, std::move(request.Orbit), std::move(request.CompileServiceSpan), published.GetPreCboEntry());
                 }
-                if (!hasPreparedUid && compileRequest.IsClientPrepare() && compileRequest.SourceSnapshot) {
+                if (!hasPreparedUid && compileRequest.IsClientPrepare() && compileRequest.Attempt.SourceEntry) {
                     // Recompile the text after the source disappeared. Preserve the original deadline.
                     compileRequest.RestartPrepareFromText();
                     EnqueueCompileRequest(std::move(compileRequest), ctx);
                     return;
                 }
-            } else if (compileRequest.SourceSnapshot) {
-                eraseRejectedSnapshot();
+            } else if (compileRequest.Attempt.SourceEntry) {
+                eraseRejectedGraph();
             } else {
                 // A stale failure must not erase a fresh entry with the same UID: after the
                 // config change a new compile may have already succeeded under this UID
                 // (e.g. a recompile reuses the UID of the cached query).
-                if (!isStale && !hasTempTablesNameClashes && !compileRequest.RevalidatePgCompatibility) {
+                if (!isStale && !hasTempTablesNameClashes && !compileRequest.Attempt.RevalidatePgCompatibility) {
                     const auto current = QueryCache->FindByUid(compileResult->Uid, false);
                     if (current && current->Query->DisablePgCompatibility() == compileRequest.Query.DisablePgCompatibility()) {
                         QueryCache->EraseByUid(compileResult->Uid);
@@ -1044,16 +1041,31 @@ private:
         StartCheckQueriesTtlTimer();
     }
 
+    static void DeferUnpublishedPrepares(TKqpRequestsQueue::TJoinable& waiting, const TCompileCachePolicy::TPublication& rule) {
+        if (rule.WaitForUid == TCompileCachePolicy::EWaitForUid::None) {
+            return;
+        }
+        EraseIf(waiting, [&](auto it) {
+            if (!rule.NeedsPublishedUid(*it)) {
+                return false;
+            }
+            if (it->Attempt.SourceEntry) {
+                it->RestartPrepareFromText();
+            }
+            return true;
+        });
+    }
+
     TQueryCacheRecord UpdateQueryCache(const TActorContext& ctx, const TKqpCompileRequest& request,
-        const TKqpCompileResult::TConstPtr& result, const TPreCboSnapshotPtr& snapshot, const TCompileCachePolicy::TPublication& rule)
+        const TKqpCompileResult::TConstPtr& result, const TPreCboGraphPtr& graph, const TCompileCachePolicy::TPublication& rule)
     {
         TQueryCacheWrite write{
-            .Snapshot = snapshot,
+            .PreCboGraph = graph,
             .ClientDeliveries = rule.ClientDeliveries,
             .OnMiss = rule.OnMiss,
         };
-        if (request.SourceSnapshot) {
-            write.ExpectedSnapshot.emplace(request.SourceSnapshot->Info);
+        if (request.Attempt.SourceEntry) {
+            write.ExpectedSource.emplace(request.Attempt.SourceEntry->Info);
         }
         auto published = QueryCache->Publish(result, write);
         if (published.Evicted) {
@@ -1062,11 +1074,11 @@ private:
         if (published.Inserted) {
             YDB_LOG_DEBUG_CTX(ctx, "Insert query into compile cache",
                 {"queryId", result->Query->SerializeToString()});
-            if (rule.ExplicitPrepare && !result->Query->QueryParameterTypes() && InsertPreparingQuery(ctx, result, snapshot)) {
+            if (rule.ExplicitPrepare && !result->Query->QueryParameterTypes() && InsertPreparingQuery(ctx, result, graph)) {
                 Counters->CompileQueryCacheEvicted->Inc();
             }
         }
-        if (published.Record && request.CompileSettings.IsWarmupCompilation && !request.RevalidatePgCompatibility) {
+        if (published.Record && request.CompileSettings.IsWarmupCompilation && !request.Attempt.RevalidatePgCompatibility) {
             QueryCache->MarkWarmupInsert(result->Uid);
         }
         return published.Record;
@@ -1106,9 +1118,9 @@ private:
 
 private:
     // TODO(anely-d): a later non-PREPARE replacement of the first record does not touch this second key,
-    // so it can keep a plan while the first record holds a snapshot. Decide after the cache key
+    // so it can keep a plan while the first record holds a pre-CBO graph. Decide after the cache key
     // proposal: it removes the second key altogether.
-    bool InsertPreparingQuery(const TActorContext& ctx, const TKqpCompileResult::TConstPtr& compileResult, const TPreCboSnapshotPtr& snapshot) {
+    bool InsertPreparingQuery(const TActorContext& ctx, const TKqpCompileResult::TConstPtr& compileResult, const TPreCboGraphPtr& graph) {
         YQL_ENSURE(compileResult->Query);
         auto query = *compileResult->Query;
 
@@ -1134,7 +1146,7 @@ private:
         newCompileResult->PreparedQuery = compileResult->PreparedQuery;
         YDB_LOG_DEBUG_CTX(ctx, "Insert preparing query with params",
             {"queryId", compileResult->Query->SerializeToString()});
-        return QueryCache->Publish(newCompileResult, {.Snapshot = snapshot, .OnMiss = ECacheMissPolicy::Insert}).Evicted;
+        return QueryCache->Publish(newCompileResult, {.PreCboGraph = graph, .OnMiss = ECacheMissPolicy::Insert}).Evicted;
     }
 
     void ProcessQueue(const TActorContext& ctx) {
@@ -1168,14 +1180,13 @@ private:
     void StartCompilation(TKqpCompileRequest&& request, const TActorContext& ctx) {
         request.WaitSpan.EndOk();
         TOptimizerInput optimizerInput;
-        request.EnableSnapshots = QueryCache->SupportsSnapshots() && TableServiceConfig.GetEnableNewRBO()
+        request.Attempt.EnablePreCboCache = QueryCache->SupportsPreCboCache() && TableServiceConfig.GetEnableNewRBO()
             && !request.Query.Settings().IsAnalyze && request.CanShareCompilation()
-            && (request.CompileSettings.KeepInCache || request.SourceSnapshot)
+            && (request.CompileSettings.KeepInCache || request.Attempt.SourceEntry)
             && request.CompileSettings.Action == ECompileActorAction::COMPILE;
-        optimizerInput.EnableSnapshots = request.EnableSnapshots;
-        if (request.EnableSnapshots && request.SourceSnapshot && !request.RevalidatePgCompatibility && request.SnapshotGeneration == ConfigGeneration
-            && request.SourceSnapshot->Info != request.StaleEntry.lock()) {
-            optimizerInput.CacheSnapshot = request.SourceSnapshot->Snapshot;
+        optimizerInput.EnablePreCboCache = request.Attempt.EnablePreCboCache;
+        if (request.CanUseSourceGraph(ConfigGeneration)) {
+            optimizerInput.PreCboGraph = request.Attempt.SourceEntry->PreCboGraph;
         }
         auto compileActor = CreateKqpCompileActor(ctx.SelfID, KqpSettings, TableServiceConfig, PathNormalizer, QueryServiceConfig, ModuleResolverState, Counters,
             request.Uid, request.Query, request.UserToken, request.ClientAddress, FederatedQuerySetup, request.DbCounters, request.GUCSettings, request.ApplicationName, request.UserRequestContext,
@@ -1201,7 +1212,7 @@ private:
 
     void Reply(const TActorId& sender, const TKqpCompileResult::TConstPtr& compileResult,
         const TKqpStatsCompile& compileStats, const TActorContext& ctx, ui64 cookie,
-        NLWTrace::TOrbit orbit, NWilson::TSpan span, const TPreCboCacheEntry* snapshot = nullptr)
+        NLWTrace::TOrbit orbit, NWilson::TSpan span, const TPreCboCacheEntry* source = nullptr)
     {
         const auto& query = compileResult->Query;
         LWTRACK(KqpCompileServiceReply,
@@ -1216,8 +1227,8 @@ private:
 
         auto responseEv = MakeHolder<TEvKqp::TEvCompileResponse>(compileResult, std::move(orbit));
         responseEv->Stats = compileStats;
-        if (snapshot) {
-            responseEv->PublishedEntry = snapshot->Info;
+        if (source) {
+            responseEv->PublishedEntry = source->Info;
         }
 
         if (span) {
@@ -1361,7 +1372,7 @@ TVector<TQueryCacheView::TEntry> TQueryCacheView::ListEntries() const {
 // QueryCache
 
 TQueryCachePublication TKqpQueryCacheV1::Publish(const TKqpCompileResult::TConstPtr& result, const TQueryCacheWrite& write) {
-    if (write.ExpectedSnapshot) {
+    if (write.ExpectedSource) {
         return {};
     }
     TGuard<TAdaptiveLock> guard(Lock);
@@ -1670,8 +1681,8 @@ bool TQueryCacheRecord::HasTempTablesNameClashes(const TKqpTempTablesState::TCon
     if (!tables || tables->TempTables.empty()) {
         return false;
     }
-    if (const auto* snapshot = GetPreCboEntry()) {
-        return AnyOf(snapshot->Info->TablePaths, [&](const TString& path) {
+    if (const auto* source = GetPreCboEntry()) {
+        return AnyOf(source->Info->TablePaths, [&](const TString& path) {
             return tables->TempTables.contains(path);
         });
     }

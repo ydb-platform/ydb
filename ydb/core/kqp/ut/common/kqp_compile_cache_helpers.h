@@ -49,8 +49,8 @@ private:
     std::shared_ptr<TVector<TString>> Collected;
 };
 
-struct TFakeSnapshot final : TPreCboSnapshot {
-    explicit TFakeSnapshot(ui64 bytes = 1024) : Bytes(bytes) {}
+struct TFakePreCboGraph final : TPreCboGraph {
+    explicit TFakePreCboGraph(ui64 bytes = 1024) : Bytes(bytes) {}
     ui64 ByteSize() const override { return Bytes; }
     const ui64 Bytes;
 };

@@ -12,12 +12,12 @@ namespace NKikimr::NKqp {
 // Identifies a published cache entry without extending its lifetime across publication, accounting or invalidation.
 using TQueryCacheEntryToken = std::weak_ptr<const void>;
 
-struct TPreCboSnapshot {
-    virtual ~TPreCboSnapshot() = default;
+struct TPreCboGraph {
+    virtual ~TPreCboGraph() = default;
     virtual ui64 ByteSize() const = 0;
 
-    // Every table, index and view the snapshot is bound to. KQP does not check these versions: the
-    // optimizer does when it restores the snapshot and compiles from scratch on a mismatch.
+    // Versions of the tables, indexes and views bound to the graph. The optimizer checks them
+    // on restore and compiles from scratch on a mismatch.
     std::unordered_map<TPathId, ui64> SchemaVersions;
 };
 
@@ -26,7 +26,7 @@ struct TPeepholeResult {
     virtual ui64 ByteSize() const = 0;
 };
 
-using TPreCboSnapshotPtr = std::shared_ptr<const TPreCboSnapshot>;
+using TPreCboGraphPtr = std::shared_ptr<const TPreCboGraph>;
 using TPeepholeResultPtr = std::shared_ptr<const TPeepholeResult>;
 
 // Placeholder: an opaque string built by the optimizer. TString because that is what the optimizer builds.
@@ -41,23 +41,24 @@ struct IPeepholeLookup {
 using IPeepholeLookupPtr = std::shared_ptr<IPeepholeLookup>;
 
 struct TOptimizerInput {
-    TPreCboSnapshotPtr CacheSnapshot;    // nullptr: no snapshot for this query
-    IPeepholeLookupPtr PeepholeLookup;   // nullptr: always miss
-    bool EnableSnapshots = false;
+    TPreCboGraphPtr PreCboGraph;       // nullptr: no pre-CBO graph for this query
+    IPeepholeLookupPtr PeepholeLookup; // nullptr: always miss
+    bool EnablePreCboCache = false;
 };
 
 struct TOptimizerCacheOutput {
-    // Return the snapshot usable by the next compilation, including an unchanged input snapshot.
-    // A null snapshot selects the final plan, including after a cold fallback.
-    TPreCboSnapshotPtr CacheSnapshot;
+    // Return the pre-CBO graph for the next compilation, including an unchanged input graph.
+    // A null graph selects the final plan, including after a cold fallback.
+    TPreCboGraphPtr PreCboGraph;
     std::unordered_map<TPeepholeKey, TPeepholeResultPtr> NewPeephole;
 
-    // The optimizer rejected the input graph, or KQP failed to compile with it.
-    bool InputSnapshotInvalidated = false;
+    // The optimizer rejected the input graph, or KQP hit a compilation error while using it.
+    // A timeout or cancellation alone preserves the graph.
+    bool ShouldInvalidateInputGraph = false;
 
     void Clear() {
-        InputSnapshotInvalidated = false;
-        CacheSnapshot.reset();
+        ShouldInvalidateInputGraph = false;
+        PreCboGraph.reset();
         NewPeephole.clear();
     }
 };

@@ -30,19 +30,22 @@
 
 static const TString YqlName = "CompileActor";
 
+static TString ReplayQueryId(const NJson::TJsonValue& replayDetails) {
+    if (replayDetails.Has("query_id") && replayDetails["query_id"].IsString()) {
+        return replayDetails["query_id"].GetStringRobust();
+    }
+    return "<missing>";
+}
+
 // Opt-in UT diagnostic only (YDB_QUERY_REPLAY_DUMP_GUC=1). Off by default:
 // real captures can contain ydb_user / session identity.
 static void MaybeDumpReplayGuc(const TGUCSettings& gucSettings, const NJson::TJsonValue& replayDetails) {
     if (GetEnv("YDB_QUERY_REPLAY_DUMP_GUC") != "1") {
         return;
     }
-    TString queryId = "<missing>";
-    if (replayDetails.Has("query_id") && replayDetails["query_id"].IsString()) {
-        queryId = replayDetails["query_id"].GetStringRobust();
-    }
     // One write so concurrent --query actors cannot interleave prefix/payload.
     const TString line = TStringBuilder()
-        << "Replay GUC: query_id=" << queryId << ' '
+        << "Replay GUC: query_id=" << ReplayQueryId(replayDetails) << ' '
         << gucSettings.SerializeToString() << '\n';
     Cerr << line;
 }
@@ -467,12 +470,12 @@ private:
     }
 
     void WriteJsonData(const TString& fname, const NJson::TJsonValue& data) {
-        TFileOutput out(ReplayDetails["query_id"].GetStringSafe() + fname);
+        TFileOutput out(ReplayQueryId(ReplayDetails) + fname);
         NJson::WriteJson(&out, &data, true);
     }
 
     void WriteQueryMismatchInfo(const NJson::TJsonValue& lhs, const NJson::TJsonValue& rhs) {
-        Cerr << "Found plan mismatch, query " << ReplayDetails["query_id"].GetStringSafe() << Endl;
+        Cerr << "Found plan mismatch, query " << ReplayQueryId(ReplayDetails) << Endl;
         WriteJsonData("-repro.txt", ReplayDetails);
         WriteJsonData("-plan-lhs.txt", lhs);
         WriteJsonData("-plan-rhs.txt", rhs);
@@ -576,6 +579,9 @@ private:
             WriteJsonData("-repro.txt", ReplayDetails);
         } else {
             std::tie(ev->Status, ev->Message) = CheckQueryPlan(ExtractQueryPlan(*queryPlan));
+            if (ev->Status != TQueryReplayEvents::Success && !ev->Message.empty()) {
+                Cerr << ev->Message << Endl;
+            }
         }
 
         Send(Owner, ev.release());

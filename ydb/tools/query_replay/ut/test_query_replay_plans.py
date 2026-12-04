@@ -187,8 +187,13 @@ KNOWN_FALSE_POSITIVE_CASES = (
                         'writes': [{'type': 'MultiUpsert', 'columns': ['val']}],
                     },
                     {
+                        # More index writes than the current engine emits → ExtraWriting old.
                         'name': INDEX_IMPL,
-                        'writes': [{'type': 'MultiUpsert', 'columns': []}],
+                        'writes': [
+                            {'type': 'MultiUpsert', 'columns': []},
+                            {'type': 'MultiUpsert', 'columns': ['val']},
+                            {'type': 'MultiUpsert', 'columns': ['val', 'id']},
+                        ],
                     },
                 ],
             }),

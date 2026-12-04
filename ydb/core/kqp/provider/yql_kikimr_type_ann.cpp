@@ -385,10 +385,6 @@ IGraphTransformer::TStatus PrepareAndStoreGeneratedLambdas(TKikimrTableDescripti
                 return status;
             }
         }
-        if (StabilizeGeneratedColumnExpression(lambda, ctx) == IGraphTransformer::TStatus::Error) {
-            return IGraphTransformer::TStatus::Error;
-        }
-
         table.DefaultExpressionLambdas.emplace(batch.ColumnNames[i], std::move(lambda));
     }
 

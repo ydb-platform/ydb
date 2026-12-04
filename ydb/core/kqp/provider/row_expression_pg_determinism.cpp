@@ -266,11 +266,6 @@ bool CheckImplicitPgOperation(const TExprNode& node) {
         const auto* key = node.Child(index);
         return TTypeOperationChecker(ETypeOperation::Comparison).Check(key->Tail().GetTypeAnn().Get());
     }
-    if (node.IsCallable("StablePickle")) {
-        const auto* type = node.Head().GetTypeAnn().Get();
-        return !type || !NKikimr::NKqp::ContainsPgType(*type);
-    }
-
     const bool equality = node.IsCallable({"==", "!=", "Equals", "NotEquals", "AggrEquals", "AggrNotEquals",
         "IsDistinctFrom", "IsNotDistinctFrom", "ListHas"});
     if (equality || TCoCompare::Match(&node) || node.IsCallable({"Min", "Max", "AggrMin", "AggrMax", "SqlBetween"})) {

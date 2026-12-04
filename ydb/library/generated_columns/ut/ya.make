@@ -1,4 +1,4 @@
-UNITTEST_FOR(ydb/library/yql/sql_row_program)
+UNITTEST_FOR(ydb/library/generated_columns)
 
 SRCS(sql_program_ut.cpp)
 

@@ -11,7 +11,7 @@
 #include <util/generic/hash_set.h>
 #include <util/string/builder.h>
 
-namespace NKikimr::NSqlRowProgram {
+namespace NKikimr::NGeneratedColumns {
 namespace {
 
 class TInputSpec : public NYql::NPureCalc::TInputSpecBase {
@@ -46,22 +46,22 @@ private:
 }
 
 template <>
-struct NYql::NPureCalc::TInputSpecTraits<NKikimr::NSqlRowProgram::TInputSpec> {
+struct NYql::NPureCalc::TInputSpecTraits<NKikimr::NGeneratedColumns::TInputSpec> {
     static constexpr bool IsPartial = false;
     static constexpr bool SupportPushStreamMode = true;
     using TConsumerType = NYql::NPureCalc::TWorkerHolder<NYql::NPureCalc::IPushStreamWorker>;
 
-    static TConsumerType MakeConsumer(const NKikimr::NSqlRowProgram::TInputSpec&, TConsumerType worker) {
+    static TConsumerType MakeConsumer(const NKikimr::NGeneratedColumns::TInputSpec&, TConsumerType worker) {
         return worker;
     }
 };
 
 template <>
-struct NYql::NPureCalc::TOutputSpecTraits<NKikimr::NSqlRowProgram::TOutputSpec> {
+struct NYql::NPureCalc::TOutputSpecTraits<NKikimr::NGeneratedColumns::TOutputSpec> {
     static constexpr bool IsPartial = false;
     static constexpr bool SupportPushStreamMode = true;
 
-    static void SetConsumerToWorker(const NKikimr::NSqlRowProgram::TOutputSpec&,
+    static void SetConsumerToWorker(const NKikimr::NGeneratedColumns::TOutputSpec&,
         NYql::NPureCalc::IPushStreamWorker* worker,
         THolder<NYql::NPureCalc::IConsumer<const NYql::NUdf::TUnboxedValue*>> consumer)
     {
@@ -69,33 +69,40 @@ struct NYql::NPureCalc::TOutputSpecTraits<NKikimr::NSqlRowProgram::TOutputSpec> 
     }
 };
 
-namespace NKikimr::NSqlRowProgram {
+namespace NKikimr::NGeneratedColumns {
 namespace {
 
 using namespace NMiniKQL;
 using namespace NYql::NPureCalc;
+
+NYT::TNode MakeColumnType(const TSqlColumn& column) {
+    auto type = NYT::TNode::CreateList();
+    if (column.Type.GetTypeId() == NScheme::NTypeIds::Pg) {
+        const auto pgTypeId = NPg::PgTypeIdFromTypeDesc(column.Type.GetPgTypeDesc());
+        type.Add("PgType").Add(NYql::NPg::LookupType(pgTypeId).Name);
+        return type;
+    }
+
+    type.Add("DataType");
+    if (column.Type.GetTypeId() == NScheme::NTypeIds::Decimal) {
+        const auto decimal = column.Type.GetDecimalType();
+        type.Add("Decimal").Add(ToString(decimal.GetPrecision())).Add(ToString(decimal.GetScale()));
+    } else {
+        type.Add(NScheme::TypeName(column.Type));
+    }
+
+    if (!column.NotNull) {
+        return NYT::TNode::CreateList().Add("OptionalType").Add(std::move(type));
+    }
+    return type;
+}
 
 NYT::TNode MakeSchema(TConstArrayRef<TSqlColumn> columns) {
     auto members = NYT::TNode::CreateList();
     THashSet<TString> names;
     for (const auto& column : columns) {
         Y_ENSURE(names.insert(column.Name).second, "Duplicate SQL schema column: " << column.Name);
-        auto type = NYT::TNode::CreateList();
-        if (column.Type.GetTypeId() == NScheme::NTypeIds::Pg) {
-            type.Add("PgType").Add(NYql::NPg::LookupType(NPg::PgTypeIdFromTypeDesc(column.Type.GetPgTypeDesc())).Name);
-        } else {
-            type.Add("DataType");
-            if (column.Type.GetTypeId() == NScheme::NTypeIds::Decimal) {
-                const auto decimal = column.Type.GetDecimalType();
-                type.Add("Decimal").Add(ToString(decimal.GetPrecision())).Add(ToString(decimal.GetScale()));
-            } else {
-                type.Add(NScheme::TypeName(column.Type));
-            }
-            if (!column.NotNull) {
-                type = NYT::TNode::CreateList().Add("OptionalType").Add(std::move(type));
-            }
-        }
-        members.Add(NYT::TNode::CreateList().Add(column.Name).Add(std::move(type)));
+        members.Add(NYT::TNode::CreateList().Add(column.Name).Add(MakeColumnType(column)));
     }
     return NYT::TNode::CreateList().Add("StructType").Add(std::move(members));
 }
@@ -118,16 +125,17 @@ class TSqlProgram final : public ISqlProgram {
         void OnObject(const NYql::NUdf::TUnboxedValue* row) override {
             Y_ENSURE(Owner.Ready, "SQL program must produce output only when an input row is supplied");
             Y_ENSURE(++Owner.OutputRows == 1, "SQL row expression must produce exactly one row");
+
             TStringProviderBackend data;
             Cells.clear();
             for (const auto& column : Owner.OutputColumns) {
                 const auto value = row->GetElement(column.Position);
-                Y_ENSURE(!column.Schema.NotNull || value,
-                    "Generated column '" << column.Schema.Name << "' must be non-NULL");
+                Y_ENSURE(!column.Schema.NotNull || value, "Generated column '" << column.Schema.Name << "' must be non-NULL");
                 TMaybe<TString> error;
                 Cells.push_back(MakeCell(column.Schema.Type, value, data, false, column.TypeMod, &error));
                 Y_ENSURE(!error, "Failed to convert generated column '" << column.Schema.Name << "': " << error.GetOrElse(""));
             }
+
             Owner.Result = TSerializedCellVec::Serialize(Cells);
         }
 
@@ -142,6 +150,45 @@ public:
     TSqlProgram(TString sql, TConstArrayRef<TSqlColumn> inputSchema, TConstArrayRef<TSqlColumn> outputSchema)
         : InputColumns(inputSchema.begin(), inputSchema.end())
     {
+        PrepareOutputColumns(outputSchema);
+
+        // TODO: Align the language version with KQP.
+        TProgramFactoryOptions options;
+        options.SetLLVMSettings("OFF");
+        auto factory = MakeProgramFactory(options);
+        sql = TStringBuilder() << "PRAGMA JsonQueryReturnsJsonDocument;\nPRAGMA AnsiLike;\n" << sql;
+        Program = factory->MakePushStreamProgram(TInputSpec(MakeSchema(inputSchema)),
+            TOutputSpec(MakeSchema(outputSchema)), std::move(sql), ETranslationMode::SQL);
+        Worker = Program->Apply(MakeHolder<TOutputConsumer>(*this));
+
+        ResolveColumnPositions();
+        Ready = true;
+    }
+
+    TString Evaluate(TConstArrayRef<TCell> inputCells) override {
+        Y_ENSURE(inputCells.size() == InputColumns.size(), "SQL input row does not match its schema");
+        TThrowingBindTerminator bind;
+        with_lock(Worker->GetScopedAlloc()) {
+            OutputRows = 0;
+            Result.clear();
+
+            NYql::NUdf::TUnboxedValue* items = nullptr;
+            NYql::NUdf::TUnboxedValue input = Worker->GetGraph().GetHolderFactory().CreateDirectArrayHolder(InputColumns.size(), items);
+            for (size_t i = 0; i < InputColumns.size(); ++i) {
+                const auto& column = InputColumns[i];
+                const auto& cell = inputCells[i];
+                Y_ENSURE(!column.NotNull || !cell.IsNull(), "SQL input column '" << column.Name << "' must be non-NULL");
+                items[InputPositions[i]] = GetCellValue(cell, column.Type);
+            }
+
+            Worker->Push(std::move(input));
+            Y_ENSURE(OutputRows == 1, "SQL row expression must produce exactly one row");
+        }
+        return std::move(Result);
+    }
+
+private:
+    void PrepareOutputColumns(TConstArrayRef<TSqlColumn> outputSchema) {
         Y_ENSURE(!outputSchema.empty(), "SQL row expression requires an output schema");
         for (const auto& column : outputSchema) {
             auto& output = OutputColumns.emplace_back();
@@ -152,52 +199,20 @@ public:
                 output.TypeMod = typeMod.Typmod;
             }
         }
+    }
 
-        // KQP's SQL compiler requires a gateway, database and request context;
-        // its literal executor consumes physical transactions and a task graph.
-        // This scan only needs a typed row expression, so use the existing SQL
-        // and MiniKQL compiler library directly, without query-service actors.
-        // TODO: Backlog: align the language version with KQP.
-        TProgramFactoryOptions options;
-        options.SetLLVMSettings("OFF");
-        auto factory = MakeProgramFactory(options);
-        sql = TStringBuilder() << "PRAGMA JsonQueryReturnsJsonDocument;\nPRAGMA AnsiLike;\n" << sql;
-        Program = factory->MakePushStreamProgram(TInputSpec(MakeSchema(inputSchema)),
-            TOutputSpec(MakeSchema(outputSchema)), std::move(sql), ETranslationMode::SQL);
-        Worker = Program->Apply(MakeHolder<TOutputConsumer>(*this));
-
+    void ResolveColumnPositions() {
         const auto* inputType = Worker->GetInputType();
         for (const auto& column : InputColumns) {
             InputPositions.push_back(inputType->GetMemberIndex(column.Name));
         }
+
         const auto* outputType = static_cast<const TStructType*>(Worker->GetOutputType());
         for (auto& column : OutputColumns) {
             column.Position = outputType->GetMemberIndex(column.Schema.Name);
         }
-        Ready = true;
     }
 
-    TString Evaluate(TConstArrayRef<TCell> inputCells) override {
-        Y_ENSURE(inputCells.size() == InputColumns.size(), "SQL input row does not match its schema");
-        TThrowingBindTerminator bind;
-        with_lock(Worker->GetScopedAlloc()) {
-            OutputRows = 0;
-            Result.clear();
-            NYql::NUdf::TUnboxedValue* items = nullptr;
-            NYql::NUdf::TUnboxedValue input =
-                Worker->GetGraph().GetHolderFactory().CreateDirectArrayHolder(InputColumns.size(), items);
-            for (size_t i = 0; i < InputColumns.size(); ++i) {
-                Y_ENSURE(!InputColumns[i].NotNull || !inputCells[i].IsNull(),
-                    "SQL input column '" << InputColumns[i].Name << "' must be non-NULL");
-                items[InputPositions[i]] = GetCellValue(inputCells[i], InputColumns[i].Type);
-            }
-            Worker->Push(std::move(input));
-            Y_ENSURE(OutputRows == 1, "SQL row expression must produce exactly one row");
-        }
-        return std::move(Result);
-    }
-
-private:
     TVector<TSqlColumn> InputColumns;
     TVector<ui32> InputPositions;
     TVector<TOutputColumn> OutputColumns;

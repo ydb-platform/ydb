@@ -497,9 +497,9 @@ namespace NKikimr {
             ApplySyncDataByRecord(ctx, record.Lsn);
 #endif
 
-            if (LocRecCtx->SyncerData.Get()) {
-                // recovery is done in single thread
-                LocRecCtx->SyncerData->PutFromRecoveryLog(LocalSyncDataMsg.VDiskID, LocalSyncDataMsg.SyncState);
+            if (LocRecCtx->SyncerData) {
+                LocRecCtx->SyncerData->PutFromRecoveryLog(LocalSyncDataMsg.VDiskID, LocalSyncDataMsg.SyncState,
+                        record.Lsn > LocRecCtx->SyncerEntryPointLsn);
             }
 
             LocRecCtx->RecovInfo->SetRecoveredLocalSyncDataLsn(record.Lsn);

@@ -12,7 +12,7 @@ namespace NMonitoring {
     ui32 WriteVarUInt32(IOutputStream* output, ui32 value);
     ui32 WriteVarUInt64(IOutputStream* output, ui64 value);
 
-    // The buffer must have room for MAX_VAR_UINT64_SIZE bytes.
+    // Writes exactly the encoded length. MAX_VAR_UINT64_SIZE bytes suffice for any value.
     ui32 WriteVarUInt64(ui8* buf, ui64 value);
 
     // Read one unsigned LEB128 value; throw on overflow or unexpected EOF.

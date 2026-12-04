@@ -161,7 +161,11 @@ bool THive::TryToDeleteNode(TNodeInfo* node) {
             {"logPrefix", GetLogPrefix()},
             {"nodeId", node->Id},
             {"nodeDeletePeriod", GetNodeDeletePeriod()});
-        Schedule(GetNodeDeletePeriod(), new TEvPrivate::TEvDeleteNode(node->Id));
+        if (LoadSideEffects) {
+            LoadSideEffects->Schedule(GetNodeDeletePeriod(), new TEvPrivate::TEvDeleteNode(node->Id));
+        } else {
+            Schedule(GetNodeDeletePeriod(), new TEvPrivate::TEvDeleteNode(node->Id));
+        }
         node->DeletionScheduled = true;
     }
     return false;
@@ -484,6 +488,10 @@ void THive::PostponeProcessBootQueue(TDuration after) {
 }
 
 void THive::ProcessWaitQueue() {
+    if (LoadSideEffects) {
+        LoadSideEffects->WaitQueueRequested = true;
+        return;
+    }
     YDB_LOG_DEBUG("ProcessWaitQueue:",
         {"logPrefix", GetLogPrefix()},
         {"waitQueueSize", BootQueue.WaitQueue.size()});
@@ -915,7 +923,11 @@ void THive::BuildCurrentConfig() {
     }
 
     if (broadcastLocalSettings) {
-        UpdateLocalSettings();
+        if (LoadSideEffects) {
+            LoadSideEffects->LocalSettingsChanged = true;
+        } else {
+            UpdateLocalSettings();
+        }
     }
 }
 
@@ -1074,10 +1086,6 @@ void THive::Handle(TEvInterconnect::TEvNodeInfo::TPtr &ev) {
 void THive::Handle(TEvInterconnect::TEvNodesInfo::TPtr &ev) {
     for (const TEvInterconnect::TNodeInfo& node : ev->Get()->Nodes) {
         NodesInfo[node.NodeId] = node;
-        auto dataCenterId = node.Location.GetDataCenterId();
-        if (dataCenterId) {
-            DataCenters[dataCenterId]; // just create entry in hash map
-        }
     }
     MaybeLoadEverything();
 }
@@ -3053,6 +3061,12 @@ void THive::EnqueueUpdateMetrics(TTabletInfo* tablet) {
 }
 
 void THive::ScheduleNamedResourceEstimatesCheck(TFullTabletId tabletId, TInstant deadline) {
+    if (LoadSideEffects) {
+        LoadSideEffects->Callback([this, tabletId, deadline] {
+            ScheduleNamedResourceEstimatesCheck(tabletId, deadline);
+        });
+        return;
+    }
     TInstant now = TActivationContext::Now();
     Schedule(deadline > now ? deadline - now : TDuration::Zero(), new TEvPrivate::TEvCheckNamedResourceEstimates(tabletId));
 }
@@ -3278,14 +3292,10 @@ void THive::UpdateTotalResourceValues(
         TResourceNormalizedValues deltaNormalized) {
     TotalRawResourceValues = TotalRawResourceValues + deltaRaw;
     TotalNormalizedResourceValues = TotalNormalizedResourceValues + deltaNormalized;
-    TInstant now = TInstant::Now();
-
-    if (LastResourceChangeReaction + GetResourceChangeReactionPeriod() < now) {
-        if (!BootQueue.Empty()) {
-            ProcessBootQueue();
-        }
-        ProcessTabletBalancer();
-        LastResourceChangeReaction = now;
+    if (LoadSideEffects) {
+        LoadSideEffects->ResourceReactionRequested = true;
+    } else {
+        ReactToResourceChange();
     }
 
     Y_UNUSED(node);
@@ -3302,6 +3312,17 @@ void THive::UpdateTotalResourceValues(
     TabletCounters->Simple()[NHive::COUNTER_METRICS_CPU].Set(std::get<NMetrics::EResource::CPU>(TotalRawResourceValues));
     TabletCounters->Simple()[NHive::COUNTER_METRICS_MEMORY].Set(std::get<NMetrics::EResource::Memory>(TotalRawResourceValues));
     TabletCounters->Simple()[NHive::COUNTER_METRICS_NETWORK].Set(std::get<NMetrics::EResource::Network>(TotalRawResourceValues));
+}
+
+void THive::ReactToResourceChange() {
+    const TInstant now = TInstant::Now();
+    if (LastResourceChangeReaction + GetResourceChangeReactionPeriod() < now) {
+        if (!BootQueue.Empty()) {
+            ProcessBootQueue();
+        }
+        ProcessTabletBalancer();
+        LastResourceChangeReaction = now;
+    }
 }
 
 void THive::ResetTotalResourceValues() {
@@ -3562,7 +3583,11 @@ void THive::AddRegisteredDataCentersNode(TDataCenterId dataCenterId, TNodeId nod
         dataCenter.RegisteredNodes.insert(nodeId);
         if (!wasRegistered && !dataCenter.UpdateScheduled) {
             dataCenter.UpdateScheduled = true;
-            Schedule(GetDataCenterChangeReactionPeriod(), new TEvPrivate::TEvUpdateDataCenterFollowers(dataCenterId));
+            if (LoadSideEffects) {
+                LoadSideEffects->Schedule(GetDataCenterChangeReactionPeriod(), new TEvPrivate::TEvUpdateDataCenterFollowers(dataCenterId));
+            } else {
+                Schedule(GetDataCenterChangeReactionPeriod(), new TEvPrivate::TEvUpdateDataCenterFollowers(dataCenterId));
+            }
         }
     }
 }

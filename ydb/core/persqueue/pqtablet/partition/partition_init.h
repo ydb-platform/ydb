@@ -21,6 +21,7 @@ class TPartitionId;
 struct TInitializionContext {
     std::optional<ui64> StartOffset;
     std::optional<ui64> EndOffset;
+    bool RecoverLegacySchemaChangeVersion = false;
     std::deque<TString> DeletedKeys;
 };
 

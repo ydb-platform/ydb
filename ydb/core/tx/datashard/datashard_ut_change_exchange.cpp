@@ -15,6 +15,7 @@
 #include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/persqueue/events/internal.h>
 #include <ydb/core/persqueue/writer/source_id_encoding.h>
+#include <ydb/core/persqueue/writer/writer.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/core/protos/msgbus_pq.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
@@ -6517,17 +6518,21 @@ Y_UNIT_TEST_SUITE(Cdc) {
         UNIT_ASSERT(!heartbeatHasRowKey);
     }
 
-    NKikimrPQ::TMessageGroupInfo::EState GetSourceState(TTestActorRuntime& runtime, const TActorId& sender, ui32 partitionId, ui64 dataShardId) {
+    auto GetSourceInfo(TTestActorRuntime& runtime, const TActorId& sender, ui32 partitionId, const TString& sourceId) {
         auto request = MakeHolder<TEvPersQueue::TEvRequest>();
         auto& record = *request->Record.MutablePartitionRequest();
         record.SetPartition(partitionId);
-        record.MutableCmdGetMaxSeqNo()->AddSourceId(NPQ::NSourceIdEncoding::EncodeSimple(ToString(dataShardId)));
+        record.MutableCmdGetMaxSeqNo()->AddSourceId(sourceId);
         ForwardToTablet(runtime, ResolvePqTablet(runtime, sender, "/Root/Table/Stream", partitionId), sender, request.Release());
 
         auto response = runtime.GrabEdgeEventRethrow<TEvPersQueue::TEvResponse>(sender);
         const auto& result = response->Get()->Record.GetPartitionResponse().GetCmdGetMaxSeqNoResult().GetSourceIdInfo();
         UNIT_ASSERT_VALUES_EQUAL(result.size(), 1);
-        return result.Get(0).GetState();
+        return result.Get(0);
+    }
+
+    NKikimrPQ::TMessageGroupInfo::EState GetSourceState(TTestActorRuntime& runtime, const TActorId& sender, ui32 partitionId, ui64 dataShardId) {
+        return GetSourceInfo(runtime, sender, partitionId, NPQ::NSourceIdEncoding::EncodeSimple(ToString(dataShardId))).GetState();
     }
 
     TString GetSourceStateName(TTestActorRuntime& runtime, const TActorId& sender, ui32 partitionId, ui64 dataShardId) {
@@ -8519,6 +8524,69 @@ Y_UNIT_TEST_SUITE(Cdc) {
         const auto& familyTable = familyJson["tableChanges"][0]["table"];
         AssertColumn(familyTable, "value", "Uint32", "archive");
         AssertFamily(familyTable, "archive", "lz4", "regular");
+    }
+
+    Y_UNIT_TEST(SchemaChangesMultipleShardsSplitAfterLostAckAndReboot) {
+        auto stream = WithSchemaChanges(Updates(NKikimrSchemeOp::ECdcStreamFormatJson));
+        stream.TopicPartitions = 1;
+        stream.TopicAutoPartitioning = true;
+        TTestPqEnv env(TShardedTableOptions().Shards(2), stream, false);
+        auto server = env.GetServer();
+        auto& runtime = *server->GetRuntime();
+        const auto edge = env.GetEdgeActor();
+        const TString path = "/Root/Table/Stream";
+
+        // The ALTER is the only write to the topic. Let one shard finish and lose the other shard's reply.
+        THashMap<TString, i64> barrierSeqNos;
+        auto acks = runtime.AddObserver<NPQ::TEvPartitionWriter::TEvWriteResponse>([&](auto& ev) {
+            const auto& part = ev->Get()->Record.GetPartitionResponse();
+            if (ev->Get()->IsSuccess() && part.CmdWriteResultSize() == 1) {
+                const auto& ack = part.GetCmdWriteResult(0);
+                const bool loseAck = barrierSeqNos.empty();
+                barrierSeqNos.emplace(ack.GetSourceId(), ack.GetSeqNo());
+                if (loseAck) {
+                    ev.Reset();
+                }
+            }
+        });
+        WaitTxNotification(server, edge, AsyncAlterAddExtraColumn(server, "/Root", "Table"));
+        runtime.WaitFor("both schema change acknowledgements", [&] {
+            return barrierSeqNos.size() == 2;
+        }, TDuration::Seconds(30));
+        const auto records = GetRecords(runtime, edge, path, 0);
+        UNIT_ASSERT_VALUES_EQUAL(records.size(), 1);
+        UNIT_ASSERT(records.front().second.Contains("tableChanges"));
+
+        // Inspect what the children inherit before a retry can update either child's producer state.
+        TBlockEvents<TEvPersQueue::TEvRequest> retries(runtime, [](const auto& ev) {
+            return AnyOf(ev->Get()->Record.GetPartitionRequest().GetCmdWrite(), [](const auto& cmd) {
+                return cmd.HasSchemaChange();
+            });
+        });
+        RebootTablet(runtime, ResolvePqTablet(runtime, edge, path, 0), edge);
+        const auto schemeShard = ResolveTableId(server, edge, "/Root/Table").PathId.OwnerId;
+        constexpr ui64 txId = 100;
+        AsyncSend(runtime, schemeShard, InternalTransaction(AlterPQGroupRequest(txId, path, R"(
+            Name: "streamImpl"
+            Split { Partition: 0 SplitBoundary: 'a' }
+        )")));
+        TestModificationResults(runtime, txId, { NKikimrScheme::StatusAccepted });
+        WaitTxNotification(server, edge, txId);
+
+        const auto topic = GetTopicDescription(runtime, edge, path);
+        const auto parent = FindIf(topic.GetPartitions(), [](const auto& p) {
+            return p.GetPartitionId() == 0;
+        });
+        UNIT_ASSERT(parent != topic.GetPartitions().end());
+        UNIT_ASSERT_VALUES_EQUAL(parent->ChildPartitionIdsSize(), 2);
+        for (const auto child : parent->GetChildPartitionIds()) {
+            for (const auto& [source, seqNo] : barrierSeqNos) {
+                UNIT_ASSERT_VALUES_EQUAL_C(
+                    GetSourceInfo(runtime, edge, child, source).GetSeqNo(), seqNo,
+                    "child partition " << child << ", producer " << NPQ::NSourceIdEncoding::Decode(source));
+            }
+        }
+        retries.Stop().Unblock();
     }
 
 } // Cdc

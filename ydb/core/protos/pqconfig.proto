@@ -35,6 +35,7 @@ message TPartitionMeta {
     optional uint64 FirstUncompactedOffset = 6; //deprecated
     optional uint64 NextMessageIdDeduplicatorWAL = 7 [default = 1];
     optional NKikimrProto.TRowVersion LastEmittedHeartbeat = 9;
+    optional NKikimrProto.TRowVersion LastEmittedSchemaChange = 10;
 }
 
 message TPartitionTxMeta {
@@ -574,6 +575,7 @@ message TSchemaChangeInfo {
     optional uint64 Step = 1;
     optional uint64 TxId = 2;
     optional bytes Data = 3;
+    optional uint64 SeqNo = 4;
 }
 
 message TMessageGroupInfo {

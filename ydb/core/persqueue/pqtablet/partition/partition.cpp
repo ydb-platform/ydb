@@ -766,6 +766,7 @@ void TPartition::AddMetaKey(TEvKeyValue::TEvRequest* request) {
     meta.SetSubDomainOutOfSpace(SubDomainOutOfSpace);
     meta.SetEndWriteTimestamp(PendingWriteTimestamp.MilliSeconds());
     meta.SetNextMessageIdDeduplicatorWAL(MessageIdDeduplicator.NextMessageIdDeduplicatorWAL);
+    PendingEmittedSchemaChange.ToProto(meta.MutableLastEmittedSchemaChange());
     if (!LastEmittedHeartbeat.IsMin()) {
         LastEmittedHeartbeat.ToProto(meta.MutableLastEmittedHeartbeat());
     }
@@ -2128,17 +2129,18 @@ TPartition::EProcessResult TPartition::ApplyWriteInfoResponse(TTransaction& tx,
         }
 
         if (auto existing = knownSourceIds.find(s.first); !existing.IsEnd()) {
-            if (SeqnoViolation(existing->second.ProducerEpoch, existing->second.SeqNo, s.second.ProducerEpoch, s.second.MinSeqNo)) {
+            const ui64 committedSeqNo = existing->second.GetCommittedSeqNo(LastEmittedSchemaChange);
+            if (SeqnoViolation(existing->second.ProducerEpoch, committedSeqNo, s.second.ProducerEpoch, s.second.MinSeqNo)) {
                 LOG_W(
                     "MinSeqNo violation failure",
                     {"txId", tx.GetTxId()},
                     {"sourceId", s.first},
-                    {"seqNo", existing->second.SeqNo},
+                    {"seqNo", committedSeqNo},
                                     {"minSeqNo",
                     s.second.MinSeqNo}
                 );
                 tx.Predicate = false;
-                tx.Message = (MakeTxWriteErrorMessage(tx.GetTxId(), TopicName(), Partition, s.first, existing->second.SeqNo) << "MinSeqNo violation failure. " <<
+                tx.Message = (MakeTxWriteErrorMessage(tx.GetTxId(), TopicName(), Partition, s.first, committedSeqNo) << "MinSeqNo violation failure. " <<
                               "SeqNo " << s.second.MinSeqNo);
                 tx.WriteInfoApplied = true;
                 break;
@@ -2252,7 +2254,7 @@ void TPartition::ReplyToProposeOrPredicate(TSimpleSharedPtr<TTransaction>& tx, b
             if (v.Explicit) {
                 auto* m = result->Data.AddMessageGroup();
                 m->SetId(id);
-                m->SetSeqNo(v.SeqNo);
+                m->SetSeqNo(v.GetCommittedSeqNo(LastEmittedSchemaChange));
                 if (Config.GetSplitByPartitionKey() && v.KeyRange) {
                     v.KeyRange->Serialize(*m->MutableKeyRange());
                 }
@@ -5450,7 +5452,7 @@ void TPartition::Handle(TEvPQ::TEvCheckPartitionStatusRequest::TPtr& ev, const T
     if (record.HasSourceId()) {
         auto sit = SourceIdStorage.GetInMemorySourceIds().find(NSourceIdEncoding::EncodeSimple(record.GetSourceId()));
         if (sit != SourceIdStorage.GetInMemorySourceIds().end()) {
-            response->Record.SetSeqNo(sit->second.SeqNo);
+            response->Record.SetSeqNo(sit->second.GetCommittedSeqNo(LastEmittedSchemaChange));
         }
     }
 

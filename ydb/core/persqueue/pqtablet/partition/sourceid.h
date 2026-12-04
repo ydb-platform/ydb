@@ -31,30 +31,13 @@ protected:
 
 }; // THeartbeatProcessor
 
-class TSchemaChangeProcessor {
-protected:
-    using TSourceIdsBySchemaChange = TMap<TRowVersion, THashSet<TString>>;
-
-public:
-    void ApplySchemaChange(const TString& sourceId, const TRowVersion& version);
-    void ForgetSchemaChange(const TString& sourceId, const TRowVersion& version);
-    void ForgetSchemaChangeSourceId(const TString& sourceId);
-
-protected:
-    THashSet<TString> SourceIdsWithSchemaChange;
-    TSourceIdsBySchemaChange SourceIdsBySchemaChange;
-
-}; // TSchemaChangeProcessor
-
 class THeartbeatEmitter;
-class TSchemaChangeEmitter;
+class TSourceIdWriter;
 
 class TSourceIdStorage
     : private THeartbeatProcessor
-    , private TSchemaChangeProcessor
 {
     friend class THeartbeatEmitter;
-    friend class TSchemaChangeEmitter;
 
 public:
     const TSourceIdMap& GetInMemorySourceIds() const {
@@ -81,19 +64,22 @@ public:
     void MarkOwnersForDeletedSourceId(THashMap<TString, TOwnerInfo>& owners);
 
     TInstant MinAvailableTimestamp(TInstant now) const;
-    TRowVersion GetCommittedSchemaChangeVersion() const;
+    TRowVersion GetSchemaChangeQuorumVersion() const;
+    TMaybe<TSchemaChangeInfo> GetSchemaChangeToEmit(const TSourceIdWriter& batch, const TRowVersion& lastEmitted) const;
 
 private:
     void LoadRawSourceIdInfo(const TString& key, const TString& data, TInstant now);
     void LoadProtoSourceIdInfo(const TString& key, const TString& data);
+    void ForgetSchemaChange(const TString& sourceId, const TRowVersion& version);
 
 private:
     TSourceIdMap InMemorySourceIds;
     THashMap<TString, TString> SourceIdOwners;
     TVector<TString> OwnersToDrop;
     TSet<std::pair<ui64, TString>> SourceIdsByOffset[2];
-    // used to track heartbeats
     THashSet<TString> ExplicitSourceIds;
+    THashSet<TString> SourceIdsWithSchemaChange;
+    TMap<TRowVersion, THashSet<TString>> SourceIdsBySchemaChange;
 
 }; // TSourceIdStorage
 
@@ -149,24 +135,6 @@ private:
     THashMap<TString, THeartbeat> Heartbeats;
 
 }; // THeartbeatEmitter
-
-class TSchemaChangeEmitter: private TSchemaChangeProcessor {
-public:
-    explicit TSchemaChangeEmitter(const TSourceIdStorage& storage);
-
-    void Process(const TString& sourceId, TSchemaChangeInfo&& schemaChange);
-    TMaybe<TSchemaChangeInfo> CanEmit() const;
-
-private:
-    TMaybe<TSchemaChangeInfo> GetFromStorage(TSourceIdsBySchemaChange::const_iterator it) const;
-    TMaybe<TSchemaChangeInfo> GetFromDiff(TSourceIdsBySchemaChange::const_iterator it) const;
-
-private:
-    const TSourceIdStorage& Storage;
-    THashSet<TString> NewSourceIdsWithSchemaChange;
-    THashMap<TString, TSchemaChangeInfo> SchemaChanges;
-
-}; // TSchemaChangeEmitter
 
 }
 

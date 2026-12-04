@@ -359,6 +359,8 @@ void TInitMetaStep::LoadMeta(const NKikimrClient::TResponse& kvResponse) {
         Partition()->PendingWriteTimestamp = Partition()->EndWriteTimestamp;
         Partition()->MessageIdDeduplicator.NextMessageIdDeduplicatorWAL = meta.GetNextMessageIdDeduplicatorWAL();
         Partition()->LastEmittedHeartbeat = TRowVersion::FromProto(meta.GetLastEmittedHeartbeat());
+        Partition()->LastEmittedSchemaChange = TRowVersion::FromProto(meta.GetLastEmittedSchemaChange());
+        GetContext().RecoverLegacySchemaChangeVersion = !meta.HasLastEmittedSchemaChange();
         if (Partition()->IsSupportive()) {
             const auto& counterData = meta.GetCounterData();
             Partition()->BytesWrittenGrpc.SetSavedValue(counterData.GetBytesWrittenGrpc());
@@ -463,6 +465,11 @@ void TInitInfoRangeStep::Handle(TEvKeyValue::TEvResponse::TPtr &ev, const TActor
 }
 
 void TInitInfoRangeStep::PostProcessing(const TActorContext& ctx) {
+    if (GetContext().RecoverLegacySchemaChangeVersion) {
+        // Older metadata tracked emission only through the recovered producer votes.
+        Partition()->LastEmittedSchemaChange = Partition()->SourceIdStorage.GetSchemaChangeQuorumVersion();
+    }
+    Partition()->PendingEmittedSchemaChange = Partition()->LastEmittedSchemaChange;
     Done(ctx);
 }
 

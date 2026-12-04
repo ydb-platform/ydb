@@ -17,17 +17,7 @@ const TPartitionSourceManager::TSourceInfo TPartitionSourceManager::Get(const TS
     auto& knownSourceIds = GetSourceIdStorage().GetInMemorySourceIds();
     auto itk = knownSourceIds.find(sourceId);
     if (itk != knownSourceIds.end()) {
-        auto& value = itk->second;
-
-        TSourceInfo result;
-        result.State = value.State;
-        result.SeqNo = value.SeqNo;
-        result.Offset = value.Offset;
-        result.Explicit = value.Explicit;
-        result.WriteTimestamp = value.WriteTimestamp;
-        result.ProducerEpoch = value.ProducerEpoch;
-
-        return result;
+        return TSourceInfo(itk->second, Partition.LastEmittedSchemaChange);
     }
 
     return TSourceInfo{};
@@ -63,8 +53,7 @@ TPartitionSourceManager::TModificationBatch::TModificationBatch(TPartitionSource
     : Manager(manager)
     , Node(Manager.GetPartitionNode())
     , SourceIdWriter(format)
-    , HeartbeatEmitter(Manager.Partition.SourceIdStorage)
-    , SchemaChangeEmitter(Manager.Partition.SourceIdStorage) {
+    , HeartbeatEmitter(Manager.Partition.SourceIdStorage) {
 }
 
 TPartitionSourceManager::TModificationBatch::~TModificationBatch() {
@@ -75,7 +64,12 @@ TMaybe<THeartbeat> TPartitionSourceManager::TModificationBatch::CanEmitHeartbeat
 }
 
 TMaybe<TSchemaChangeInfo> TPartitionSourceManager::TModificationBatch::CanEmitSchemaChange() const {
-    return SchemaChangeEmitter.CanEmit();
+    const auto& storage = Manager.Partition.SourceIdStorage;
+    const auto& lastEmitted = Manager.Partition.LastEmittedSchemaChange;
+    if (!SchemaChangeQuorumChanged && storage.GetSchemaChangeQuorumVersion() <= lastEmitted) {
+        return Nothing();
+    }
+    return storage.GetSchemaChangeToEmit(SourceIdWriter, lastEmitted);
 }
 
 TPartitionSourceManager::TSourceManager TPartitionSourceManager::TModificationBatch::GetSource(const TString& id) {
@@ -83,7 +77,8 @@ TPartitionSourceManager::TSourceManager TPartitionSourceManager::TModificationBa
 }
 
 void TPartitionSourceManager::TModificationBatch::Cancel() {
-    return SourceIdWriter.Clear();
+    SchemaChangeQuorumChanged = false;
+    SourceIdWriter.Clear();
 }
 
 bool TPartitionSourceManager::TModificationBatch::HasModifications() const {
@@ -96,6 +91,7 @@ void TPartitionSourceManager::TModificationBatch::FillRequest(TEvKeyValue::TEvRe
 }
 
 void TPartitionSourceManager::TModificationBatch::DeregisterSourceId(const TString& sourceId) {
+    SchemaChangeQuorumChanged = true;
     SourceIdWriter.DeregisterSourceId(sourceId);
 }
 
@@ -108,34 +104,22 @@ TPartitionSourceManager& TPartitionSourceManager::TModificationBatch::GetManager
 // TPartitionSourceManager::TSourceManager
 //
 
-TPartitionSourceManager::TSourceInfo Convert(TSourceIdInfo value) {
-    TPartitionSourceManager::TSourceInfo result(value.State);
-    result.SeqNo = value.SeqNo;
-    result.MinSeqNo = value.MinSeqNo;
-    result.Offset = value.Offset;
-    result.Explicit = value.Explicit;
-    result.WriteTimestamp = value.WriteTimestamp;
-    result.ProducerEpoch = value.ProducerEpoch;
-    return result;
-}
-
 TPartitionSourceManager::TSourceManager::TSourceManager(TModificationBatch& batch, const TString& id)
     : Batch(batch)
-    , SourceId(id) {
-    auto& memory = MemoryStorage();
-    auto& writer = WriteStorage();
-
-    InMemory = memory.find(id);
-    InWriter = writer.find(id);
-
-    if (InWriter != writer.end()) {
-        Info = Convert(InWriter->second);
-        return;
+    , SourceId(id)
+    , InMemory(MemoryStorage().find(id))
+    , InWriter(WriteStorage().find(id))
+{
+    if (const auto* source = CurrentSource()) {
+        Info = TSourceInfo(*source, Batch.Manager.Partition.LastEmittedSchemaChange);
     }
-    if (InMemory != memory.end()) {
-        Info = Convert(InMemory->second);
-        return;
+}
+
+const TSourceIdInfo* TPartitionSourceManager::TSourceManager::CurrentSource() const {
+    if (InWriter != WriteStorage().end()) {
+        return &InWriter->second;
     }
+    return InMemory != MemoryStorage().end() ? &InMemory->second : nullptr;
 }
 
 std::optional<ui64> TPartitionSourceManager::TSourceManager::SeqNo() const {
@@ -151,18 +135,18 @@ bool TPartitionSourceManager::TSourceManager::Explicit() const {
 }
 
 std::optional<ui64> TPartitionSourceManager::TSourceManager::CommittedSeqNo() const {
-    return InMemory == MemoryStorage().end() ? std::nullopt : std::optional(InMemory->second.SeqNo);
+    return InMemory == MemoryStorage().end() ? std::nullopt : std::optional(InMemory->second.GetCommittedSeqNo(Batch.Manager.Partition.LastEmittedSchemaChange));
 }
 
 std::optional<ui64> TPartitionSourceManager::TSourceManager::UpdatedSeqNo() const {
-    return InWriter == WriteStorage().end() ? std::nullopt : std::optional(InWriter->second.SeqNo);
+    return InWriter == WriteStorage().end() ? std::nullopt : std::optional(InWriter->second.GetCommittedSeqNo(Batch.Manager.Partition.LastEmittedSchemaChange));
 }
 
 void TPartitionSourceManager::TSourceManager::Update(ui64 seqNo, ui64 offset, TInstant timestamp, TMaybe<i16> producerEpoch) {
-    if (InMemory == MemoryStorage().end()) {
-        Batch.SourceIdWriter.RegisterSourceId(SourceId, seqNo, offset, timestamp, producerEpoch);
+    if (const auto* source = CurrentSource()) {
+        Batch.SourceIdWriter.RegisterSourceId(SourceId, source->Updated(seqNo, offset, timestamp, producerEpoch));
     } else {
-        Batch.SourceIdWriter.RegisterSourceId(SourceId, InMemory->second.Updated(seqNo, offset, timestamp, producerEpoch));
+        Batch.SourceIdWriter.RegisterSourceId(SourceId, seqNo, offset, timestamp, producerEpoch);
     }
 }
 
@@ -171,27 +155,11 @@ void TPartitionSourceManager::TSourceManager::Update(THeartbeat&& heartbeat) {
 }
 
 void TPartitionSourceManager::TSourceManager::Update(TSchemaChangeInfo&& schemaChange) {
-    // Unlike heartbeats (emitter-only until AnswerCurrentWrites), schema changes also
-    // persist LastSchemaChange via SourceIdWriter so crash recovery can advance
-    // GetCommittedSchemaChangeVersion() without waiting for a re-ACK.
-    // Keep the same regression guard as SchemaChangeEmitter::Process (prefer writer
-    // state when present so a later Update in this batch cannot regress).
+    const auto* source = CurrentSource();
+    Y_DEBUG_ABORT_UNLESS(source && source->Explicit);
 
-    auto copySchemaChange = schemaChange;
-    Batch.SchemaChangeEmitter.Process(SourceId, std::move(copySchemaChange));
-
-    const TSourceIdInfo* info = nullptr;
-    if (InWriter != WriteStorage().end()) {
-        info = &InWriter->second;
-    } else if (InMemory != MemoryStorage().end()) {
-        info = &InMemory->second;
-    }
-
-    // ExecRequest rejects schema changes without an explicit in-memory/writer source.
-    Y_DEBUG_ABORT_UNLESS(info);
-    if (info && (!info->LastSchemaChange || schemaChange.Version > info->LastSchemaChange->Version)) {
-        Batch.SourceIdWriter.RegisterSourceId(SourceId, info->Updated(std::move(schemaChange)));
-    }
+    const auto& lastEmitted = Batch.Manager.Partition.LastEmittedSchemaChange;
+    Batch.RegisterSourceId(SourceId, source->Updated(std::move(schemaChange), lastEmitted));
 }
 
 
@@ -210,6 +178,17 @@ const TSourceIdMap& TPartitionSourceManager::TSourceManager::WriteStorage() cons
 
 TPartitionSourceManager::TSourceInfo::TSourceInfo(TSourceIdInfo::EState state)
     : State(state) {
+}
+
+TPartitionSourceManager::TSourceInfo::TSourceInfo(const TSourceIdInfo& source, const TRowVersion& lastEmitted)
+    : State(source.State)
+    , SeqNo(source.GetCommittedSeqNo(lastEmitted))
+    , MinSeqNo(source.MinSeqNo)
+    , Offset(source.Offset)
+    , Explicit(source.Explicit)
+    , WriteTimestamp(source.WriteTimestamp)
+    , ProducerEpoch(source.ProducerEpoch)
+{
 }
 
 } // namespace NKikimr::NPQ

@@ -11,6 +11,11 @@ TEST_SRCS(
     test_min_max_index.py
     test_rename_table.py
     test_compression.py
+<<<<<<< HEAD
+=======
+    test_cut_history.py
+    test_deferred_portion_loading.py
+>>>>>>> 00d3f07dd4e (CS fast start: C12: enable deferred portion loading by default (#61638))
     test_encoding.py
     test_tiering.py
     test_ttl_types.py

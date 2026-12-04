@@ -316,13 +316,13 @@ public:
     }
 
     bool IssueGetRequests(TLogContext &logCtx, TBlobState &state, const TBlobStorageGroupInfo &info,
-            bool considerSlowAsError, TGroupDiskRequests &groupDiskRequests) {
+            bool considerSlowAsError, TGroupDiskRequests &groupDiskRequests, bool isAcceleration) {
         const size_t requestsBefore = groupDiskRequests.GetsPending.size();
         // Request minimal parts for each requested range of each blob
         bool isMinimalPossible = IsMinimalPossible(state, info, considerSlowAsError);
         if (isMinimalPossible) {
             IssueGetRequestsForMinimal(logCtx, state, info, considerSlowAsError, groupDiskRequests);
-        } else if (!considerSlowAsError || IsRestorationPossibleWithoutSlowDisks(state, info)) {
+        } else if (!isAcceleration || !considerSlowAsError || IsRestorationPossibleWithoutSlowDisks(state, info)) {
             IssueGetRequestsForRestoration(logCtx, state, info, considerSlowAsError, groupDiskRequests);
         }
         return groupDiskRequests.GetsPending.size() != requestsBefore;
@@ -350,12 +350,29 @@ public:
             return *res;
         }
 
-        // Client-visible outcomes were checked above using actual disk states.
-        // A speculative read only needs enough readable data, even if excluding
-        // slow disks exceeds the group's failure model. Fall back on no new I/O.
+        const bool isAcceleration = blackboard.AccelerationMode == TBlackboard::AccelerationModeSkipMarked;
         const ui32 slowDiskSubgroupMask = MakeSlowSubgroupDiskMask(state, blackboard, false, accelerationParams);
-        if (!slowDiskSubgroupMask || !IssueGetRequests(logCtx, state, info, true, groupDiskRequests)) {
-            IssueGetRequests(logCtx, state, info, false, groupDiskRequests);
+        bool useFastPlan = slowDiskSubgroupMask != 0;
+        if (useFastPlan && !isAcceleration) {
+            // Ordinary response processing keeps the existing failure-model
+            // check and may keep waiting for already requested fast sources.
+            TBlobStorageGroupInfo::EBlobState fastPessimisticState = TBlobStorageGroupInfo::EBS_DISINTEGRATED;
+            TBlobStorageGroupInfo::EBlobState fastOptimisticState = TBlobStorageGroupInfo::EBS_DISINTEGRATED;
+            TBlobStorageGroupInfo::EBlobState fastAltruisticState = TBlobStorageGroupInfo::EBS_DISINTEGRATED;
+            EvaluateCurrentLayout(logCtx, state, info, &fastPessimisticState, &fastOptimisticState,
+                    &fastAltruisticState, true);
+            useFastPlan = !IsUnrecoverableAltruistic(fastAltruisticState)
+                && !ProcessOptimistic(logCtx, fastAltruisticState, fastOptimisticState, true,
+                    state, info, blackboard.GroupQueues);
+        }
+        // Only explicit acceleration relaxes the speculative failure model and
+        // falls back on no new I/O. Client-visible checks used actual states above.
+        bool madeProgress = false;
+        if (useFastPlan) {
+            madeProgress = IssueGetRequests(logCtx, state, info, true, groupDiskRequests, isAcceleration);
+        }
+        if (!useFastPlan || (isAcceleration && !madeProgress)) {
+            IssueGetRequests(logCtx, state, info, false, groupDiskRequests, isAcceleration);
         }
 
         return EStrategyOutcome::IN_PROGRESS;

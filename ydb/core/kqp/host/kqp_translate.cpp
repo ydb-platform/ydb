@@ -157,19 +157,12 @@ NYql::TAstParseResult ParseQuery(const TString& queryText, bool isSql, TMaybe<ui
             nullptr
         );
 
-        NSQLTranslation::TTranslationSettings actualSettings;
-        auto ast = NSQLTranslation::SqlToYql(translators, queryText, settings, nullptr, &stmtParseInfo, &actualSettings);
-        if (ast.IsOk()) {
-            RestoreKqpGeneratedColumnPositions(*ast.Root, queryText, actualSettings, *translators.V1);
-        }
-        if (effectiveSettings) {
-            *effectiveSettings = std::move(actualSettings);
-        }
+        auto ast = NSQLTranslation::SqlToYql(translators, queryText, settings, nullptr, &stmtParseInfo, effectiveSettings);
         deprecatedSQL = false;
         sqlVersion = 1;
         keepInCache = stmtParseInfo.KeepInCache;
         commandTagName = stmtParseInfo.CommandTagName;
-        return ast;
+        return std::move(ast);
     } else {
         sqlVersion = {};
         deprecatedSQL = true;

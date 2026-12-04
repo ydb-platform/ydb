@@ -145,8 +145,9 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
         UNIT_ASSERT(!ReportGeneratedColumnDeterminism(finding, "result", ctx));
 
         const auto issues = ctx.IssueManager.GetIssues();
-        UNIT_ASSERT(issues.begin()->Position == ctx.GetPosition(randomPos));
-        UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), "Generated column result expression must be deterministic");
+        UNIT_ASSERT(!issues.begin()->Position);
+        UNIT_ASSERT_STRING_CONTAINS(issues.ToString(),
+            "Generated column result expression must be deterministic, but it contains a non-repeatable operation: RandomNumber");
     }
 
     Y_UNIT_TEST(RowDeterminismRequiresTrustedJsonBinding) {

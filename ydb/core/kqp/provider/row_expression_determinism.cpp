@@ -458,7 +458,7 @@ bool ReportGeneratedColumnDeterminism(const TRowExpressionFinding& finding, TStr
         message << "must be deterministic, but there is no determinism contract for ";
     }
 
-    ctx.AddError(TIssue(ctx.GetPosition(finding.Node->Pos()), message << finding.Reason));
+    ctx.AddError(TIssue(message << finding.Reason));
     return false;
 }
 

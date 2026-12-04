@@ -1882,27 +1882,16 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         CheckGeneratedColumnRejected(ddl, "no determinism contract for PostgreSQL operation UniqStable", GeneratedColumnsPgAppConfig());
     }
 
-    Y_UNIT_TEST(DeterminismErrorUsesDdlPosition) {
-        CheckGeneratedColumnsRejected({
-            {R"(CREATE TABLE TestTable (
-    k Int32 NOT NULL,
-    v Int32 GENERATED ALWAYS AS (CAST(RandomNumber(k) AS Int32)) STORED,
-    PRIMARY KEY (k)
-);)", ":3:39: Error: Generated column v expression must be deterministic"},
-            {R"(CREATE TABLE TestTable (
-    k Int32 NOT NULL,
-    v Int32 GENERATED ALWAYS AS (k +
-        CAST(RandomNumber(k) AS Int32)) VIRTUAL,
-    PRIMARY KEY (k)
-);)", ":4:14: Error: Generated column v expression must be deterministic"},
-            {R"(--!ansi_lexer
+    Y_UNIT_TEST(DeterminismErrorNamesColumnAndFunction) {
+        const TString ddl = R"(--!ansi_lexer
 CREATE TABLE TestTable (
     k Int32 NOT NULL,
-    "первый" Int32 AS (CAST(RandomNumber(k) AS Int32)) STORED,
-    "второй" Int32 AS (CAST(RandomNumber(k) AS Int32)) VIRTUAL,
+    "первый" Int32 AS (k +
+        CAST(RandomNumber(k) AS Int32)) STORED,
     PRIMARY KEY (k)
-);)", ":4:29: Error: Generated column первый expression must be deterministic"},
-        });
+);)";
+        CheckGeneratedColumnRejected(ddl,
+            "Generated column первый expression must be deterministic, but it contains a non-repeatable operation: RandomNumber");
     }
 
     Y_UNIT_TEST_TWIN(JsonExistsChecksPassingExpressions, Stored) {

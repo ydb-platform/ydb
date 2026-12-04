@@ -290,8 +290,10 @@ bool AnnotateGeneratedColumn(TExprNode::TPtr& lambda, TExprContext& ctx, TTypeAn
     auto annotate = [&](const TExprNode& node, TExprNode::TPtr& output, TExprContext& ctx)
         -> std::optional<IGraphTransformer::TStatus>
     {
-        if (typeChecks && !ReportGeneratedColumnDeterminism(typeChecks->CheckCallable(node), columnName, ctx)) {
-            return IGraphTransformer::TStatus::Error;
+        if (typeChecks) {
+            if (const auto status = typeChecks->Annotate(node, output, ctx, typeCtx, columnName)) {
+                return status;
+            }
         }
         return AnnotateGeneratedColumnBuiltin(node, output, ctx);
     };
@@ -1118,7 +1120,7 @@ namespace {
             columnMeta.DefaultExpression->Dependencies.assign(refs.begin(), refs.end());
             Sort(columnMeta.DefaultExpression->Dependencies);
 
-            if (!UpdateLambdaAllArgumentsTypes(lambda, {rowType}, ctx)) {
+            if (!typeChecks.PrepareForAnnotation(lambda, ctx) || !UpdateLambdaAllArgumentsTypes(lambda, {rowType}, ctx)) {
                 return IGraphTransformer::TStatus::Error;
             }
 

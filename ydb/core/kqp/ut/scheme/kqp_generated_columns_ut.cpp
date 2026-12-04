@@ -1505,6 +1505,11 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 "no determinism contract for UDF Yson2.ParseJson"},
             {GeneratedColumnDDL("(($value, $unused) -> { RETURN $value; })(k, Yson2::ParseJson(s))", "", mode),
                 "no determinism contract for UDF Yson2.ParseJson"},
+            {GeneratedColumnDDL(R"(
+                (($key, $text) -> {
+                    RETURN (($value, $unused) -> { RETURN $value; })($key, Yson2::ParseJson($text));
+                })(k, s)
+            )", "", mode), "no determinism contract for UDF Yson2.ParseJson"},
             {GeneratedColumnDDL(
                 "(($value, $unused) -> { RETURN $value; })(IF(Yson2::ParseJson(CAST(s AS Json)) IS NULL, 0, k), Yson2::ParseJson(s))",
                 "", mode), "no determinism contract for UDF Yson2.ParseJson"},
@@ -2215,6 +2220,33 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                  [2;["id"];[2u];[2];[3];#;["entry"];#;[2u];[2u]]])");
     }
 
+    Y_UNIT_TEST_TWIN(GeneratedListOperationsPreserveOrder, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        const TString ddl = TStringBuilder() << R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL, v Int32,
+                mapped Int32 GENERATED ALWAYS AS (
+                    ListHead(ListReverse(YQL::Map(AsList(k, k + 1), ($x) -> ($x + 10))))
+                ) )" << mode << R"(,
+                filtered Int32 GENERATED ALWAYS AS (
+                    ListHead(ListReverse(YQL::Filter(AsList(k, k + 1, k + 2), ($x) -> ($x != 2))))
+                ) )" << mode << R"(,
+                flattened Int32 GENERATED ALWAYS AS (
+                    ListHead(ListReverse(YQL::FlatMap(AsList(k, k + 2), ($x) -> (AsList($x, $x + 1)))))
+                ) )" << mode << R"(,
+                optional_map Int32 GENERATED ALWAYS AS (YQL::Map(v, ($x) -> ($x + 10))) )" << mode << R"(,
+                optional_flatmap Int32 GENERATED ALWAYS AS (
+                    ListHead(ListReverse(YQL::FlatMap(v, ($x) -> (AsList($x, $x + 1)))))
+                ) )" << mode << R"(,
+                PRIMARY KEY (k)
+            );
+        )";
+        TTestFixture fixture(ddl, "INSERT INTO TestTable (k,v) VALUES (1,5),(2,NULL);");
+        fixture.Check(R"(
+            SELECT k, mapped, filtered, flattened, optional_map, optional_flatmap FROM TestTable ORDER BY k;
+        )", "[[1;[12];[3];[4];[15];[6]];[2;[13];[4];[5];#;#]]");
+    }
+
     Y_UNIT_TEST_TWIN(GeneratedStringAndDigestFunctionsAreRowLocal, Stored) {
         const char* mode = Stored ? "STORED" : "VIRTUAL";
         const TString ddl = TStringBuilder() << R"(
@@ -2367,6 +2399,17 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 has_lambda_document Bool GENERATED ALWAYS AS (
                     (($value) -> { RETURN Yson2::ParseJson(COALESCE($value, Json('{}'))) IS NOT NULL; })(doc)
                 ) )" << mode << R"(,
+                ignores_document Int32 GENERATED ALWAYS AS (
+                    (($value, $unused) -> { RETURN $value; })(k, Yson2::ParseJson(doc))
+                ) )" << mode << R"(,
+                ignores_nested_document Int32 GENERATED ALWAYS AS (
+                    (($key, $doc) -> {
+                        RETURN (($value, $unused) -> { RETURN $value; })($key + 1, Yson2::ParseJson($doc));
+                    })(k, doc)
+                ) )" << mode << R"(,
+                ignores_named_document Int32 GENERATED ALWAYS AS (
+                    YQL::NamedApply(($value, $unused) -> ($value), (k + 2, Yson2::ParseJson(doc)), <||>)
+                ) )" << mode << R"(,
                 PRIMARY KEY (k)
             );
         )";
@@ -2381,9 +2424,11 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             appConfig.MutableFeatureFlags()->SetDisablePgCompatibility(disablePg);
             TTestFixture fixture(ddl, seed, appConfig);
             fixture.Check(R"(
-                SELECT k, has_document, has_valid_text, has_composed_document, has_lambda_document
+                SELECT k, has_document, has_valid_text, has_composed_document, has_lambda_document,
+                    ignores_document, ignores_nested_document, ignores_named_document
                 FROM TestTable ORDER BY k;
-            )", "[[1;[%true];[%true];[%true];[%true]];[2;[%false];[%false];[%true];[%true]]]");
+            )", R"([[1;[%true];[%true];[%true];[%true];[1];[2];[3]];
+                     [2;[%false];[%false];[%true];[%true];[2];[3];[4]]])");
         }
     }
 

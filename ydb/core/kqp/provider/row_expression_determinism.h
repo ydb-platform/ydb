@@ -1,6 +1,9 @@
 #pragma once
 
 #include <yql/essentials/ast/yql_expr.h>
+#include <yql/essentials/core/yql_graph_transformer.h>
+
+#include <optional>
 
 namespace NYql {
 
@@ -23,10 +26,14 @@ struct TRowExpressionFinding {
 class TRowExpressionTypeChecks {
 public:
     bool Defer(const TExprNode& call);
-    TRowExpressionFinding CheckCallable(const TExprNode& call);
+    bool PrepareForAnnotation(TExprNode::TPtr& root, TExprContext& ctx) const;
+    std::optional<IGraphTransformer::TStatus> Annotate(const TExprNode& node, TExprNode::TPtr& output,
+        TExprContext& ctx, TTypeAnnotationContext& types, TStringBuf columnName);
     TRowExpressionFinding CheckComplete() const;
 
 private:
+    TRowExpressionFinding CheckCallable(const TExprNode& call);
+
     struct TSite {
         TExprNode::TPtr Name;
         ui64 CallId;

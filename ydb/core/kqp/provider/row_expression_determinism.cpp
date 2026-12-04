@@ -20,6 +20,10 @@ namespace NYql {
 namespace {
 
 using EResult = ERowExpressionDeterminism;
+using TStatus = IGraphTransformer::TStatus;
+
+constexpr TStringBuf CheckedApply = "KqpGeneratedCheckedApply";
+constexpr TStringBuf CheckedNamedApply = "KqpGeneratedCheckedNamedApply";
 
 TStringBuf NonRepeatableOperation(const TExprNode& node) {
     if (node.IsWorld()) {
@@ -79,6 +83,7 @@ bool IsReviewedCallable(const TExprNode& node) {
         "KqpGeneratedStructMembers", "KqpGeneratedGatherMembers", "KqpGeneratedListFromTuple", "Length", "HasItems",
         "Lookup", "Contains",
         "SqlBetween", "SqlIn", "ListMap", "ListFlatMap", "ListFilter", "Map", "FlatMap", "Filter",
+        "OrderedMap", "OrderedFlatMap", "OrderedFilter",
         "ListSum", "ListAvg", "ListMin", "ListMax", "ListAny", "ListAll", "ListHas", "ListConcat",
         "ListFold", "ListFold1", "ListFoldMap", "ListFold1Map", "ListHead", "ListLast", "ListReverse",
         "ListSkip", "ListTake", "ListSort", "ListTopSort", "ListTopSortAsc", "ListTopSortDesc",
@@ -585,6 +590,50 @@ private:
 bool TRowExpressionTypeChecks::Defer(const TExprNode& call) {
     const auto [it, inserted] = Sites.try_emplace(call.Child(0), TSite{call.HeadPtr(), call.UniqueId()});
     return inserted || it->second.CallId == call.UniqueId();
+}
+
+bool TRowExpressionTypeChecks::PrepareForAnnotation(TExprNode::TPtr& root, TExprContext& ctx) const {
+    if (Sites.empty()) {
+        return true;
+    }
+
+    TNodeSet containsDeferredCall;
+    TNodeOnNodeOwnedMap replacements;
+    VisitExpr(*root, {}, [&](const TExprNode& node) {
+        const auto contains = [&](const TExprNode::TPtr& child) { return containsDeferredCall.contains(child.Get()); };
+        if ((node.IsCallable("SqlCall") && node.ChildrenSize() && Sites.contains(node.Child(0)))
+            || std::any_of(node.Children().begin(), node.Children().end(), contains))
+        {
+            containsDeferredCall.insert(&node);
+        }
+
+        if (node.IsCallable({"Apply", "NamedApply"}) && node.ChildrenSize() > 1
+            && std::any_of(node.Children().begin() + 1, node.Children().end(), contains))
+        {
+            // ExpandApply can discard unused arguments before their types are known.
+            const auto checked = node.IsCallable("Apply") ? CheckedApply : CheckedNamedApply;
+            replacements.emplace(&node, ctx.RenameNode(node, checked));
+        }
+        return true;
+    });
+
+    return replacements.empty()
+        || RemapExpr(root, root, replacements, ctx, TOptimizeExprSettings(nullptr)) != TStatus::Error;
+}
+
+std::optional<TStatus> TRowExpressionTypeChecks::Annotate(const TExprNode& node, TExprNode::TPtr& output,
+    TExprContext& ctx, TTypeAnnotationContext& types, TStringBuf columnName)
+{
+    if (!ReportGeneratedColumnDeterminism(CheckCallable(node), columnName, ctx)) {
+        return TStatus::Error;
+    }
+    if (!node.IsCallable({CheckedApply, CheckedNamedApply})) {
+        return std::nullopt;
+    }
+
+    auto apply = ctx.RenameNode(node, node.IsCallable(CheckedApply) ? "Apply" : "NamedApply");
+    ctx.Step.Repeat(TExprStep::ExpandApplyForLambdas);
+    return ExpandApplyNoRepeat(apply, output, ctx, types) == TStatus::Error ? TStatus::Error : TStatus::Repeat;
 }
 
 TRowExpressionFinding TRowExpressionTypeChecks::CheckCallable(const TExprNode& call) {

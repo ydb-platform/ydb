@@ -112,9 +112,11 @@ The `ToBinaryStringBit` function maps coordinates that are greater than `0` to `
 
 ### Text embedder {#applyremoteembedder}
 
-`ApplyRemoteEmbedder` calls a remote model from YQL to convert text into numeric vectors for vector search. Use the scalar form for one search phrase and the batch form for a table of documents. The service must support the [OpenAI Embeddings API](https://developers.openai.com/api/reference/resources/embeddings/methods/create). See the [text embedding examples](#applyremoteembedder-examples).
+`ApplyRemoteEmbedder` calls a remote model from YQL to convert text into numeric vectors for vector search. The function accepts a single string or a stream of rows. It sends rows from the stream to the service in batches. The service must support the [OpenAI Embeddings API](https://developers.openai.com/api/reference/resources/embeddings/methods/create). See the [text embedding examples](#applyremoteembedder-examples).
 
 #### Scalar signature {#applyremoteembedder-scalar}
+
+`Text` is the input text as a `String`.
 
 ```text
 Knn::ApplyRemoteEmbedder(
@@ -123,7 +125,7 @@ Knn::ApplyRemoteEmbedder(
 ) -> Struct<Embedding: String, Status: Uint32>
 ```
 
-#### Batch signature {#applyremoteembedder-batch}
+#### Stream signature {#applyremoteembedder-batch}
 
 ```text
 Knn::ApplyRemoteEmbedder(
@@ -135,24 +137,30 @@ Knn::ApplyRemoteEmbedder(
 
 #### Common parameters {#applyremoteembedder-options}
 
-Set `Model` to a model ID supported by the service. In `BaseUrl`, supply an absolute HTTPS URL reachable from the database nodes. The URL can include a port and a path prefix. The function rejects URLs with embedded credentials, a query string (including API version parameters), or a fragment.
-
-Store the service's API token in a schema secret using [`CREATE SECRET`](../../syntax/create-secret.md). Pass its absolute path as a `String` literal in `AuthSecretName`. {{ ydb-short-name }} adds the `Bearer` prefix when it sends the token. The user running the query needs the [`SELECT ROW` permission on the secret](../../../../concepts/datamodel/secrets.md#secret_access).
-
-Omitting a trailing `Uint32?` argument uses its default value.
-
 | Argument | Default | Effect |
 | --- | --- | --- |
+| `Model` | Required | ID of a model supported by the service. |
+| `BaseUrl` | Required | Absolute HTTPS URL reachable from the database nodes. It can include a port and a path prefix. The function rejects URLs with embedded credentials, a query string (including API version parameters), or a fragment. |
+| `AuthSecretName` | Required | Absolute path to the schema secret containing the service's API token, supplied as a `String` literal. {{ ydb-short-name }} adds the `Bearer` prefix when it sends the token. |
 | `MaxRetries` | `5` | Number of additional attempts after a transport error or HTTP `408`, `429`, or `5xx`. Use `0` for one attempt. |
-| `Timeout` | `60` | Positive timeout in seconds for each HTTP attempt. For one scalar call or one batch, all attempts and waits share a deadline of twice this value. |
+| `Timeout` | `60` | Timeout in seconds for each HTTP attempt. Must be greater than zero. All attempts and waits for one text or one batch share a limit of `2 × Timeout` seconds. For example, with `Timeout = 30`, one attempt can take up to 30 seconds, and all attempts and waits can take up to 60 seconds in total. |
 
-#### Input and batch parameters
+To store the token, use the [CREATE SECRET](../../syntax/create-secret.md) statement. The user running the query needs the [`SELECT ROW` permission on the secret](../../../../concepts/datamodel/secrets.md#secret_access).
 
-The scalar form takes the input text as `Text` of type `String`. In the batch form, each row in `InputStream` must contain exactly two fields. `Text` is the `String` sent to the model. `PassThrough` can have any type `T` and stays in {{ ydb-short-name }}. Use it to carry a document ID or other metadata.
+For each omitted optional `Uint32?` argument, the function uses the value in the Default column.
+
+#### Input stream and batch parameters
+
+Each row in `InputStream` must contain exactly two fields.
+
+| Field | Type | Effect |
+| --- | --- | --- |
+| `Text` | `String` | Text the function sends to the model. |
+| `PassThrough` | Any type `T` | Document ID or other metadata that stays in {{ ydb-short-name }} and is returned in the result. |
 
 | Argument | Default | Effect |
 | --- | --- | --- |
-| `BatchSize` | `32` | Maximum rows per request. Use a positive value. |
+| `BatchSize` | `32` | Maximum rows per request. Must be greater than zero. |
 | `MaxTokensPerSecond` | `0` (unlimited) | Target number of input tokens per second for each stream. |
 
 #### Implementation details
@@ -163,7 +171,7 @@ A batch holds at most 1,024 rows and 1 MiB of estimated input, including row ove
 
 If the UDF cannot estimate the size of a `PassThrough` value, as with a dictionary (`Dict`), it sends that row in a batch of its own regardless of `BatchSize`. Pass a small document ID for predictable batching.
 
-When rate limiting is enabled, the function estimates one token per input byte, with a minimum of one per text. A higher `usage.prompt_tokens` count can delay the next request or [cause the batch to return `502`](#applyremoteembedder-results).
+When rate limiting is enabled, the function estimates one token per input byte, with a minimum of one per text. The `usage.prompt_tokens` field in the service's JSON response contains the service's count of input tokens. If that count exceeds the estimate, the difference can delay the next request or [cause the batch to return `502`](#applyremoteembedder-results).
 
 ##### Results and errors {#applyremoteembedder-results}
 
@@ -171,12 +179,24 @@ On success, `Status` contains the HTTP `2xx` status and `Embedding` contains a [
 
 On a failed request, `Embedding` is an empty string. A failed batch returns one row per input, each with its original `PassThrough` and the same `Status`.
 
-- A transport failure on the final attempt, such as a timeout, gives status `0`.
-- For an HTTP response outside the `2xx` range, the status determines whether the UDF retries. For example, a `429` response is eligible for retry even if its body exceeds 16 MiB. If it is the final response, `Status` is `429`.
-- For a `2xx` response, the UDF returns `502` immediately if the body exceeds 16 MiB or the embedding data is invalid, for example if a vector is missing.
-- With rate limiting enabled, the service may report more tokens in `usage.prompt_tokens` than the UDF estimated. If the extra tokens alone would require a delay of at least twice `Timeout` at the configured rate, the UDF discards the batch's vectors and returns `502` for every row, even after HTTP `200`. Increase `Timeout` or `MaxTokensPerSecond` to accommodate the extra tokens.
+| `Status` | Cause |
+| --- | --- |
+| `0` | The final attempt failed with a transport error, such as a timeout. |
+| HTTP status outside the `2xx` range | The service returned an error. Retries depend on the response status and `MaxRetries`. For example, a `429` response is eligible for retry even if its body exceeds 16 MiB. If it is the final response, the function returns `429`. |
+| `502` | The function received an invalid HTTP response, such as a response with more than 64 KiB of headers or a `2xx` response with a compressed body. |
+| `502` | The HTTP `2xx` response body exceeds 16 MiB. The function stops processing the response immediately. |
+| `502` | The HTTP `2xx` response contains invalid embedding data, for example a row's vector is missing. The function stops processing the response immediately. |
+| `502` | With rate limiting enabled, the count in `usage.prompt_tokens` exceeds the function's estimate by at least `2 × Timeout × MaxTokensPerSecond` tokens. The function discards the entire batch's vectors even after HTTP `200`. To raise this threshold, increase `Timeout` or `MaxTokensPerSecond`. |
 
-Invalid arguments or an unavailable secret fail the query. The query also fails if a single text exceeds 1 MiB, a stream row exceeds the batch size limit in bytes, or the required rate-limit delay exceeds the batch deadline.
+The YQL query fails in the following cases.
+
+| Cause | Condition |
+| --- | --- |
+| Invalid arguments | For example, `Timeout` is zero. |
+| Unavailable secret | The function cannot retrieve the secret specified by `AuthSecretName`. |
+| Text size limit | The input text exceeds 1 MiB in a scalar call. |
+| Row size limit | An input stream row exceeds the batch size limit in bytes. |
+| Time limit | The delay required by the token rate limit reaches or exceeds the time remaining for the batch. |
 
 {% endif %}
 

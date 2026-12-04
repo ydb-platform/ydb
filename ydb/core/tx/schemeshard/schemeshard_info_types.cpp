@@ -527,8 +527,7 @@ ui32 TTableInfo::GetColumnIdByNameSlow(const TString& columnName) const {
 
 namespace {
 
-bool ValidateGeneratedColumnNullabilityChange(const TTableInfo& source, const NKikimrSchemeOp::TTableDescription& op,
-    const TTableInfo::TColumn& sourceColumn, TString& errStr)
+bool ValidateGeneratedColumnNullabilityChange(const TTableInfo& source, const TTableInfo::TColumn& sourceColumn, TString& errStr)
 {
     const auto& colName = sourceColumn.Name;
     if (sourceColumn.IsGenerated()) {
@@ -549,16 +548,6 @@ bool ValidateGeneratedColumnNullabilityChange(const TTableInfo& source, const NK
         }
     }
 
-    for (const auto& generatedColumn : op.GetColumns()) {
-        if (!generatedColumn.HasDefaultFromExpression() || generatedColumn.GetDefaultFromExpression().GetWritable()) {
-            continue;
-        }
-        if (IsIn(generatedColumn.GetDefaultFromExpression().GetDependencyColumnNames(), colName)) {
-            errStr = Sprintf("Can't change nullability of column '%s': it is used by generated column '%s'",
-                colName.c_str(), generatedColumn.GetName().c_str());
-            return false;
-        }
-    }
     return true;
 }
 
@@ -617,6 +606,7 @@ bool ValidateGeneratedColumnDependencies(
     const auto* unchangedTtl = source && !op.HasTTLSettings() && source->TTLSettings().HasEnabled()
         ? &source->TTLSettings().GetEnabled()
         : nullptr;
+    const auto& referenceColumns = source ? source->Columns : alteredColumns;
 
     // KQP infers dependencies from SQL. Other producers must supply names matching ExprText.
     for (const auto& column : op.GetColumns()) {
@@ -631,20 +621,20 @@ bool ValidateGeneratedColumnDependencies(
                 return false;
             }
 
-            const TTableInfo::TColumn* dependencyColumn = nullptr;
-            if (const auto* dependencyId = colName2Id.FindPtr(dependency)) {
-                // Pending changes take precedence, including drops.
-                dependencyColumn = alteredColumns.FindPtr(*dependencyId);
-                if (!dependencyColumn && source) {
-                    dependencyColumn = source->Columns.FindPtr(*dependencyId);
-                }
-            }
+            const auto* dependencyId = colName2Id.FindPtr(dependency);
+            const auto* dependencyColumn = dependencyId ? referenceColumns.FindPtr(*dependencyId) : nullptr;
             if (!dependencyColumn || dependencyColumn->IsDropped()) {
-                errStr = TStringBuilder() << "Generated column " << columnName << " references an unknown column: " << dependency;
+                errStr = TStringBuilder() << "Generated column " << columnName << " references an unknown column: " << dependency
+                    << (source ? ". Dependencies must already exist in the table" : "");
                 return false;
             }
             if (dependencyColumn->IsGenerated()) {
                 errStr = TStringBuilder() << "Generated column " << columnName << " references another generated column: " << dependency;
+                return false;
+            }
+            if (source && (alteredColumns.contains(*dependencyId) || dependencyColumn->IsBuildInProgress || dependencyColumn->SetNotNullInProgress)) {
+                errStr = TStringBuilder() << "Cannot add generated column '" << columnName
+                    << "': dependency '" << dependency << "' has a pending change";
                 return false;
             }
             if (unchangedTtl && dependency == unchangedTtl->GetColumnName()) {
@@ -840,7 +830,7 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
             }
 
             if ((isChangeNotNullConstraint || isChangeSetNotNullInProgress)
-                && !ValidateGeneratedColumnNullabilityChange(*source, op, sourceColumn, errStr))
+                && !ValidateGeneratedColumnNullabilityChange(*source, sourceColumn, errStr))
             {
                 return nullptr;
             }

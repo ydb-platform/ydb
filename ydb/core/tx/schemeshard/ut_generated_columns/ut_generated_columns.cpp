@@ -940,14 +940,56 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), { NLs::PathNotExist });
     }
 
+    Y_UNIT_TEST(AlterAddVirtualColumnRequiresExistingDependencies) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        EnableGeneratedColumns(runtime);
+
+        ui64 txId = 100;
+        const TString table = "Name: \"Table\"\n";
+        TestCreateTable(runtime, ++txId, "/MyRoot", table + R"(
+            Columns { Name: "key" Type: "Uint32" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const TString generated = R"(
+            Columns {
+                Name: "v"
+                Type: "Int32"
+                DefaultFromExpression {
+                    ExprText: "d"
+                    Stored: false
+                    DependencyColumnNames: ["d"]
+                }
+            }
+        )";
+        const TString dependency = R"(Columns { Name: "d" Type: "Int32" })";
+
+        for (const auto& columns : {generated + dependency, dependency + generated}) {
+            TestAlterTable(runtime, ++txId, "/MyRoot", table + columns,
+                {{NKikimrScheme::StatusInvalidParameter, "references an unknown column: d"}});
+
+            const auto describe = DescribePath(runtime, "/MyRoot/Table");
+            UNIT_ASSERT(!FindColumn(describe, "d"));
+            UNIT_ASSERT(!FindColumn(describe, "v"));
+        }
+
+        TestAlterTable(runtime, ++txId, "/MyRoot", table + dependency);
+        env.TestWaitNotification(runtime, txId);
+        TestAlterTable(runtime, ++txId, "/MyRoot", table + generated);
+        env.TestWaitNotification(runtime, txId);
+        CheckGeneratedColumn(DescribePath(runtime, "/MyRoot/Table"), "v", "d", false, {"d"});
+    }
+
     Y_UNIT_TEST(AlterAddVirtualColumnWithDependencyNullabilityChangeRejected) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableNotNullDataColumns(true));
         EnableGeneratedColumns(runtime);
 
         ui64 txId = 100;
-        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
-            Name: "Table"
+        const TString table = "Name: \"Table\"\n";
+        TestCreateTable(runtime, ++txId, "/MyRoot", table + R"(
             Columns { Name: "key" Type: "Uint32" }
             Columns { Name: "a" Type: "Int32" NotNull: true }
             KeyColumnNames: ["key"]
@@ -958,9 +1000,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
             Columns {
                 Name: "v"
                 Type: "Int32"
-                NotNull: true
                 DefaultFromExpression {
-                    ExprText: "a + 1"
+                    ExprText: "a"
                     Stored: false
                     DependencyColumnNames: ["a"]
                 }
@@ -968,18 +1009,24 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         )";
         const TString dependency = R"(Columns { Name: "a" NotNull: false })";
 
-        for (const bool generatedFirst : {false, true}) {
-            const TString request = TStringBuilder() << "Name: \"Table\"\n"
-                << (generatedFirst ? generated + dependency : dependency + generated);
-
-            TestAlterTable(runtime, ++txId, "/MyRoot", request,
-                {{NKikimrScheme::StatusInvalidParameter, "Can't change nullability of column 'a': it is used by generated column 'v'"}});
+        for (const auto& columns : {generated + dependency, dependency + generated}) {
+            TestAlterTable(runtime, ++txId, "/MyRoot", table + columns,
+                {{NKikimrScheme::StatusInvalidParameter, "dependency 'a' has a pending change"}});
 
             const auto describe = DescribePath(runtime, "/MyRoot/Table");
             const auto* a = FindColumn(describe, "a");
             UNIT_ASSERT(a && a->GetNotNull());
             UNIT_ASSERT(!FindColumn(describe, "v"));
         }
+
+        TestAlterTable(runtime, ++txId, "/MyRoot", table + dependency);
+        env.TestWaitNotification(runtime, txId);
+        TestAlterTable(runtime, ++txId, "/MyRoot", table + generated);
+        env.TestWaitNotification(runtime, txId);
+        const auto describe = DescribePath(runtime, "/MyRoot/Table");
+        const auto* a = FindColumn(describe, "a");
+        UNIT_ASSERT(a && !a->GetNotNull());
+        CheckGeneratedColumn(describe, "v", "a", false, {"a"});
     }
 
     Y_UNIT_TEST(AlterAddVirtualColumnValidatesDependencies) {
@@ -993,6 +1040,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
               Columns { Name: "key" Type: "Uint64" }
               Columns { Name: "a" Type: "Int32" }
               Columns { Name: "b" Type: "Int32" }
+              Columns { Name: "building" Type: "Int32" IsBuildInProgress: true }
+              Columns { Name: "setting_not_null" Type: "Int32" SetNotNullInProgress: true }
               Columns {
                   Name: "existing"
                   Type: "Int32"
@@ -1010,6 +1059,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
             {"v", "can not reference itself"},
             {"missing", "references an unknown column"},
             {"existing", "references another generated column"},
+            {"building", "dependency 'building' has a pending change"},
+            {"setting_not_null", "dependency 'setting_not_null' has a pending change"},
         };
 
         for (const auto& [dependency, error] : cases) {
@@ -1029,7 +1080,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
             UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "v"));
         }
 
-        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+        const TString addVirtualColumn = R"(
               Name: "Table"
               Columns {
                   Name: "v"
@@ -1040,8 +1091,11 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
                       DependencyColumnNames: ["b"]
                   }
               }
-              DropColumns { Name: "b" }
-        )", {{NKikimrScheme::StatusInvalidParameter, "references an unknown column: b"}});
+        )";
+        for (const auto* change : {R"(DropColumns { Name: "b" })", R"(Columns { Name: "b" EmptyDefault: NULL_VALUE })"}) {
+            TestAlterTable(runtime, ++txId, "/MyRoot", addVirtualColumn + change,
+                {{NKikimrScheme::StatusInvalidParameter, "dependency 'b' has a pending change"}});
+        }
 
         const auto describe = DescribePath(runtime, "/MyRoot/Table");
         UNIT_ASSERT(FindColumn(describe, "b"));

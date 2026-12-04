@@ -6201,28 +6201,33 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             )", "VIRTUAL GENERATED columns are disabled");
         }
 
-        Y_UNIT_TEST(AlterAddVirtualColumnWithNewDependencies) {
-            TTestFixture fixture(R"(
-                CREATE TABLE TestTable (k Int32 NOT NULL, a Int32, PRIMARY KEY (k));
-            )", "UPSERT INTO TestTable (k, a) VALUES (1, 10), (2, NULL);");
+        Y_UNIT_TEST(AlterAddVirtualColumnRequiresExistingDependencies) {
+            TTestFixture fixture(
+                "CREATE TABLE TestTable (k Int32 NOT NULL, PRIMARY KEY (k));",
+                "UPSERT INTO TestTable (k) VALUES (1);");
 
-            fixture.Exec(R"(
-                ALTER TABLE TestTable
-                    ADD COLUMN v Int32 NOT NULL GENERATED ALWAYS AS (COALESCE(a, 0) + COALESCE(b, 0)) VIRTUAL,
-                    ADD COLUMN v2 Int32 GENERATED ALWAYS AS (k + 1) VIRTUAL,
-                    ADD COLUMN b Int32;
-            )");
-            fixture.Check("SELECT k, b, v, v2 FROM TestTable ORDER BY k;", "[[1;#;10;[2]];[2;#;0;[3]]]");
+            fixture.Rejects("ALTER TABLE TestTable ADD COLUMN d Int32, ADD COLUMN v Int32 AS (d);",
+                "references an unknown column: d");
+            fixture.Rejects("ALTER TABLE TestTable ADD COLUMN v Int32 AS (d), ADD COLUMN d Int32;",
+                "references an unknown column: d");
+
+            fixture.Exec("ALTER TABLE TestTable ADD COLUMN d Int32;");
+            fixture.Exec("ALTER TABLE TestTable ADD COLUMN v Int32 AS (d), ADD COLUMN v2 Int32 AS (k + 1), ADD COLUMN unrelated Int32;");
+            fixture.Check("SELECT k, d, v, v2, unrelated FROM TestTable;", "[[1;#;#;[2];#]]");
             fixture.CheckReturning(
-                "UPDATE TestTable SET b = 7 WHERE k = 1 RETURNING k, v;",
-                "SELECT k, v FROM TestTable WHERE k = 1;", "[[1;17]]");
-            fixture.Rejects("ALTER TABLE TestTable DROP COLUMN b;", "used by generated column");
+                "UPDATE TestTable SET d = 7 WHERE k = 1 RETURNING k, v;",
+                "SELECT k, v FROM TestTable WHERE k = 1;", "[[1;[7]]]");
+            fixture.Rejects("ALTER TABLE TestTable DROP COLUMN d;", "used by generated column");
+        }
 
-            // A dependency that needs backfill must be added by a separate ALTER.
+        Y_UNIT_TEST(AlterAddVirtualColumnWithBackfillIsRejected) {
+            TTestFixture fixture(
+                "CREATE TABLE TestTable (k Int32 NOT NULL, PRIMARY KEY (k));",
+                "UPSERT INTO TestTable (k) VALUES (1), (2);");
             fixture.Rejects(R"(
                 ALTER TABLE TestTable
                     ADD COLUMN d Int32 DEFAULT 5,
-                    ADD COLUMN with_default Int32 GENERATED ALWAYS AS (COALESCE(d, 0) + k) VIRTUAL;
+                    ADD COLUMN with_default Int32 AS (k + 1);
             )", "together with columns requiring a build is not supported");
 
             fixture.Exec("ALTER TABLE TestTable ADD COLUMN d Int32 DEFAULT 5;");
@@ -6235,32 +6240,20 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
         }
 
         Y_UNIT_TEST(AlterAddVirtualColumnWithDependencyNullabilityChangeRejected) {
-            TTestFixture fixture(R"(
-                CREATE TABLE TestTable (
-                    k Int32 NOT NULL,
-                    a Int32 NOT NULL,
-                    PRIMARY KEY (k)
-                );
-            )", "UPSERT INTO TestTable (k, a) VALUES (1, 10);");
-            const std::vector<std::string> statements = {
-                R"(
-                    ALTER TABLE TestTable
-                        ADD COLUMN v Int32 NOT NULL GENERATED ALWAYS AS (a + 1) VIRTUAL,
-                        ALTER COLUMN a DROP NOT NULL;
-                )",
-                R"(
-                    ALTER TABLE TestTable
-                        ALTER COLUMN a DROP NOT NULL,
-                        ADD COLUMN v Int32 NOT NULL GENERATED ALWAYS AS (a + 1) VIRTUAL;
-                )",
-            };
-            for (const auto& statement : statements) {
-                fixture.Rejects(statement, "used by generated column 'v'");
-            }
-            fixture.Exec(R"(
-                ALTER TABLE TestTable ADD COLUMN v Int32 NOT NULL GENERATED ALWAYS AS (a + 1) VIRTUAL;
-            )");
-            fixture.Check("SELECT k, a, v FROM TestTable;", "[[1;10;11]]");
+            TTestFixture fixture(
+                "CREATE TABLE TestTable (k Int32 NOT NULL, a Int32 NOT NULL, PRIMARY KEY (k));",
+                "UPSERT INTO TestTable (k, a) VALUES (1, 10);");
+
+            fixture.Rejects("ALTER TABLE TestTable ADD COLUMN v Int32 AS (a), ALTER COLUMN a DROP NOT NULL;",
+                "dependency 'a' has a pending change");
+            fixture.Rejects("ALTER TABLE TestTable ALTER COLUMN a DROP NOT NULL, ADD COLUMN v Int32 AS (a);",
+                "dependency 'a' has a pending change");
+            fixture.Check("SELECT k, a FROM TestTable;", "[[1;10]]");
+
+            fixture.Exec("ALTER TABLE TestTable ALTER COLUMN a DROP NOT NULL;");
+            fixture.Exec("ALTER TABLE TestTable ADD COLUMN v Int32 AS (a);");
+            fixture.Exec("UPDATE TestTable SET a = NULL WHERE k = 1;");
+            fixture.Check("SELECT k, a, v FROM TestTable;", "[[1;#;#]]");
         }
 
         Y_UNIT_TEST(AlterAddVirtualColumnValidation) {
@@ -6291,10 +6284,10 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                 ALTER TABLE TestTable
                     ADD COLUMN v Int32 AS (other + 1),
                     ADD COLUMN other Int32 AS (a + 1);
-            )", "references another generated column");
+            )", "references an unknown column: other");
             fixture.Rejects(R"(
                 ALTER TABLE TestTable ADD COLUMN v Int32 AS (a + 1), DROP COLUMN a;
-            )", "references an unknown column");
+            )", "dependency 'a' has a pending change");
 
             fixture.Exec("ALTER TABLE TestTable ADD COLUMN v Int32 AS (COALESCE(a, 0) + 1);");
             fixture.Exec("UPSERT INTO TestTable (k, a) VALUES (1, 10);");

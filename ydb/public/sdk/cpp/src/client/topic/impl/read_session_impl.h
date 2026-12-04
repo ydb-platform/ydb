@@ -139,7 +139,6 @@ class TUserRetrievedEventsInfoAccumulator {
 public:
     void Add(TDataDecompressionInfoPtr<UseMigrationProtocol> info, i64 decompressedSize, size_t messagesCount = 1, size_t deliveredMessages = 0);
     void OnUserRetrievedEvent() const;
-    void OnDelivered() const;
 
 private:
     struct TCounter {
@@ -262,9 +261,6 @@ public:
         std::vector<TCompressedMessage> CompressedMessages;
         size_t DataSize = 0;
         size_t MessagesTaken = 0;
-        // Logical messages handed to the application. Unlike MessagesTaken, it counts every
-        // record of a compressed batch and excludes records skipped below the committed offset.
-        size_t DeliveredMessages = 0;
     };
 
     TDataDecompressionInfo(const TDataDecompressionInfo&) = default;
@@ -364,11 +360,14 @@ public:
     size_t GetPreparedMessageCount(size_t batch, size_t message) const;
 
     void OnDataDecompressed(i64 sourceSize, i64 estimatedDecompressedSize, i64 decompressedSize, size_t messagesCount);
-    void OnUserRetrievedEvent(i64 decompressedDataSize, size_t messagesCount);
+    void OnUserRetrievedEvent(i64 decompressedDataSize, size_t messagesCount, size_t deliveredMessages = 0);
     void OnTaskCanceled(i64 sourceSize, size_t messagesCount);
 
+    const std::shared_ptr<TReaderMetrics::TTopic>& GetMetricsTopic() const {
+        return MetricsTopic;
+    }
+
     void SetMetricsTopic(std::shared_ptr<TReaderMetrics::TTopic> topic);
-    void OnDelivered(size_t messagesCount);
 
 private:
     // Special struct for marking (batch/message) as ready.

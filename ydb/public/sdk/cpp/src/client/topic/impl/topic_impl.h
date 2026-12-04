@@ -385,12 +385,9 @@ public:
         return Connections_->CreateContext();
     }
 
-    IExecutor::TPtr GetMetricsExecutor();
-
 private:
     const TTopicClientSettings Settings;
     TAdaptiveLock Lock;
-    IExecutor::TPtr MetricsExecutor;
 };
 
 } // namespace NYdb::NTopic

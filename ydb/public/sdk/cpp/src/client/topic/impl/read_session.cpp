@@ -29,8 +29,7 @@ TReadSession::TReadSession(const TReadSessionSettings& settings,
     , Connections(std::move(connections))
     , DbDriverState(std::move(dbDriverState))
     , ReaderMetrics(TReaderMetrics::Create(
-        Connections->GetExternalMetricRegistry(), DbDriverState->DiscoveryEndpoint, DbDriverState->Database, Settings,
-        [this] { return Client->GetMetricsExecutor(); }))
+        Connections->GetExternalMetricRegistry(), DbDriverState->DiscoveryEndpoint, DbDriverState->Database, Settings))
 {
     if (!Settings.RetryPolicy_) {
         Settings.RetryPolicy_ = IRetryPolicy::GetDefaultPolicy();

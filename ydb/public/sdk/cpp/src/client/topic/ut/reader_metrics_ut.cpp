@@ -180,7 +180,7 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         reader->Close(TDuration::Zero());
     }
 
-    Y_UNIT_TEST(CounterCanCloseReader) {
+    Y_UNIT_TEST(CounterCanCloseAndReleaseReader) {
         TTopicSdkTestSetup setup(TEST_CASE_NAME);
         setup.Write(setup.GetTopicPath(), "message");
 
@@ -191,6 +191,7 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         registry->OnInc = [&](const std::string& name) {
             if (name == "ydb.topic.reader.received.messages" && !closing.exchange(true)) {
                 reader->Close(TDuration::Zero());
+                reader.reset();
                 closed.SetValue();
             }
         };
@@ -207,7 +208,6 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         start->Confirm();
 
         UNIT_ASSERT(closed.GetFuture().Wait(TDuration::Seconds(60)));
-        reader.reset();
     }
 }
 

@@ -1,5 +1,6 @@
 #include "reader_metrics.h"
 
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/executor/executor.h>
 #include <ydb/public/sdk/cpp/src/client/impl/observability/constants.h>
 
 #include <utility>
@@ -8,7 +9,21 @@ namespace NYdb::inline Dev::NTopic {
 
 namespace NObs = NObservability;
 
-TReaderMetrics::TTopic::TTopic(std::weak_ptr<TReaderMetrics> owner, NMetrics::TLabels labels)
+namespace {
+
+// Shared by all readers and stopped only at process exit, so a flush never stops its own thread.
+IExecutor& GetMetricsExecutor() {
+    static const IExecutor::TPtr executor = [] {
+        auto executor = CreateThreadPoolExecutor(1);
+        executor->Start();
+        return executor;
+    }();
+    return *executor;
+}
+
+} // namespace
+
+TReaderMetrics::TTopic::TTopic(std::shared_ptr<TReaderMetrics> owner, NMetrics::TLabels labels)
     : Owner(std::move(owner))
     , Labels(std::move(labels))
 {
@@ -18,14 +33,11 @@ bool TReaderMetrics::TTopic::MarkDirty() {
     if (Dirty.exchange(true, std::memory_order_acq_rel)) {
         return false;
     }
-    auto owner = Owner.lock();
-    return owner && owner->AddDirtyTopic(shared_from_this());
+    return Owner->AddDirtyTopic(shared_from_this());
 }
 
 void TReaderMetrics::TTopic::ScheduleFlush() {
-    if (auto owner = Owner.lock()) {
-        owner->ScheduleFlush();
-    }
+    Owner->ScheduleFlush();
 }
 
 void TReaderMetrics::TTopic::Flush(NMetrics::IMetricRegistry& registry) {
@@ -35,7 +47,8 @@ void TReaderMetrics::TTopic::Flush(NMetrics::IMetricRegistry& registry) {
     }
 
     for (auto* counter : {&ReceivedMessages, &DeliveredMessages, &CommitQueued, &CommitAcknowledged}) {
-        if (const auto count = counter->Pending.exchange(0, std::memory_order_relaxed)) {
+        const auto count = counter->Pending.exchange(0, std::memory_order_relaxed);
+        if (count && counter->Counter) {
             try {
                 counter->Counter->Add(count);
             } catch (...) {
@@ -77,8 +90,7 @@ std::shared_ptr<TReaderMetrics> TReaderMetrics::Create(
     std::shared_ptr<NMetrics::IMetricRegistry> registry,
     const std::string& endpoint,
     const std::string& database,
-    const TReadSessionSettings& settings,
-    const std::function<IExecutor::TPtr()>& getExecutor)
+    const TReadSessionSettings& settings)
 {
     if (!registry || settings.ReaderName_.empty()) {
         return nullptr;
@@ -92,24 +104,24 @@ std::shared_ptr<TReaderMetrics> TReaderMetrics::Create(
     if (!settings.WithoutConsumer_) {
         labels.emplace(std::string(NObs::MetricLabel::kConsumer), settings.ConsumerName_);
     }
-    return std::make_shared<TReaderMetrics>(std::move(registry), std::move(labels), getExecutor());
+    return std::make_shared<TReaderMetrics>(std::move(registry), std::move(labels));
 }
 
-TReaderMetrics::TReaderMetrics(
-    std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels, std::weak_ptr<IExecutor> executor)
+TReaderMetrics::TReaderMetrics(std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels)
     : Registry(std::move(registry))
     , Labels(std::move(labels))
-    , Executor(std::move(executor))
 {
 }
 
 std::shared_ptr<TReaderMetrics::TTopic> TReaderMetrics::GetTopic(const std::string& path) {
     std::lock_guard guard(Lock);
-    auto& topic = Topics[path];
+    auto& weakTopic = Topics[path];
+    auto topic = weakTopic.lock();
     if (!topic) {
         auto labels = Labels;
         labels.emplace(std::string(NObs::MetricLabel::kTopic), path);
-        topic.reset(new TTopic(weak_from_this(), std::move(labels)));
+        topic.reset(new TTopic(shared_from_this(), std::move(labels)));
+        weakTopic = topic;
     }
     return topic;
 }
@@ -121,11 +133,9 @@ bool TReaderMetrics::AddDirtyTopic(std::shared_ptr<TTopic> topic) {
 }
 
 void TReaderMetrics::ScheduleFlush() {
-    if (auto executor = Executor.lock()) {
-        executor->Post([self = shared_from_this()] {
-            self->Flush();
-        });
-    }
+    GetMetricsExecutor().Post([self = shared_from_this()] {
+        self->Flush();
+    });
 }
 
 void TReaderMetrics::Flush() {

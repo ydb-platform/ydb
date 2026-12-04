@@ -2805,6 +2805,15 @@ void TRawPartitionStreamEventQueue<UseMigrationProtocol>::GetDataEventImpl(TIntr
         TDataDecompressionInfoPtr<UseMigrationProtocol> parent = event.GetParent();
 
         auto decompressedData = event.TakeData(partitionStream, maxByteSize);
+        size_t deliveredMessages = 0;
+        if constexpr (!UseMigrationProtocol) {
+            if (parent->GetMetricsTopic()) {
+                deliveredMessages = decompressedData.Messages.size();
+                for (const auto& message : decompressedData.CompressedMessages) {
+                    deliveredMessages += message.GetLogicalMessageCount();
+                }
+            }
+        }
         messages.insert(messages.end(),
                         std::make_move_iterator(decompressedData.Messages.begin()),
                         std::make_move_iterator(decompressedData.Messages.end()));
@@ -2813,7 +2822,7 @@ void TRawPartitionStreamEventQueue<UseMigrationProtocol>::GetDataEventImpl(TIntr
                                   std::make_move_iterator(decompressedData.CompressedMessages.end()));
         queue.pop_front();
 
-        accumulator.Add(parent, decompressedData.DataSize, decompressedData.MessagesTaken, decompressedData.DeliveredMessages);
+        accumulator.Add(parent, decompressedData.DataSize, decompressedData.MessagesTaken, deliveredMessages);
     }
 }
 
@@ -2938,7 +2947,6 @@ TReadSessionEventsQueue<UseMigrationProtocol>::GetEvents(bool block, std::option
         } while (block && eventInfos.empty());
     }
 
-    accumulator.OnDelivered();
     accumulator.OnUserRetrievedEvent();
 
     std::vector<typename TAReadSessionEvent<UseMigrationProtocol>::TEvent> result;
@@ -2974,7 +2982,6 @@ TReadSessionEventsQueue<UseMigrationProtocol>::GetEvent(bool block, size_t maxBy
         } while (block && !eventInfo);
     }
 
-    accumulator.OnDelivered();
     accumulator.OnUserRetrievedEvent();
 
     if (eventInfo) {
@@ -3041,7 +3048,6 @@ void TReadSessionEventsQueue<UseMigrationProtocol>::ApplyCallbackToEventImpl(TAD
         auto action = [func = TParent::Settings.EventHandlers_.DataReceivedHandler_,
                        data = std::move(data),
                        eventsInfo = std::move(eventsInfo)]() mutable {
-            eventsInfo.OnDelivered();
             func(data);
             eventsInfo.OnUserRetrievedEvent();
         };
@@ -3051,7 +3057,6 @@ void TReadSessionEventsQueue<UseMigrationProtocol>::ApplyCallbackToEventImpl(TAD
         auto action = [func = TParent::Settings.EventHandlers_.CommonHandler_,
                        data = std::move(data),
                        eventsInfo = std::move(eventsInfo)]() mutable {
-            eventsInfo.OnDelivered();
             typename TParent::TEvent event(std::move(data));
 
             func(event);
@@ -3394,7 +3399,6 @@ TDataDecompressionInfo<UseMigrationProtocol>::BuildDecompressedData(TIntrusivePt
             }
 
             messageData.clear_data();
-            result.DeliveredMessages = result.Messages.size();
 
             auto log = partitionStream->GetLog();
             if (recordsSkipped > 0) {
@@ -3434,7 +3438,6 @@ TDataDecompressionInfo<UseMigrationProtocol>::BuildDecompressedData(TIntrusivePt
                                                partitionStream);
 
         result.DataSize += messageData.data().size();
-        result.DeliveredMessages = result.CompressedMessages.back().GetLogicalMessageCount();
         messageData.clear_data();
 
         auto log = partitionStream->GetLog();
@@ -3581,13 +3584,20 @@ void TDataDecompressionInfo<UseMigrationProtocol>::OnDataDecompressed(i64 source
 }
 
 template<bool UseMigrationProtocol>
-void TDataDecompressionInfo<UseMigrationProtocol>::OnUserRetrievedEvent(i64 decompressedSize, size_t messagesCount)
+void TDataDecompressionInfo<UseMigrationProtocol>::OnUserRetrievedEvent(i64 decompressedSize, size_t messagesCount, size_t deliveredMessages)
 {
     MessagesInflight -= messagesCount;
     DecompressedDataSize -= decompressedSize;
 
     if (auto session = CbContext->LockShared()) {
         session->OnUserRetrievedEvent(decompressedSize, messagesCount);
+    }
+
+    if (deliveredMessages) {
+        MetricsTopic->DeliveredMessages.Add(deliveredMessages);
+        if (MetricsTopic->MarkDirty()) {
+            MetricsTopic->ScheduleFlush();
+        }
     }
 }
 
@@ -3596,17 +3606,6 @@ void TDataDecompressionInfo<UseMigrationProtocol>::SetMetricsTopic(std::shared_p
 {
     topic->ReceivedMessages.Add(static_cast<ui64>(MessagesInflight.load()));
     MetricsTopic = std::move(topic);
-}
-
-template<bool UseMigrationProtocol>
-void TDataDecompressionInfo<UseMigrationProtocol>::OnDelivered(size_t messagesCount)
-{
-    if (MetricsTopic && messagesCount) {
-        MetricsTopic->DeliveredMessages.Add(messagesCount);
-        if (MetricsTopic->MarkDirty()) {
-            MetricsTopic->ScheduleFlush();
-        }
-    }
 }
 
 template<bool UseMigrationProtocol>
@@ -3780,15 +3779,7 @@ template<bool UseMigrationProtocol>
 void TUserRetrievedEventsInfoAccumulator<UseMigrationProtocol>::OnUserRetrievedEvent() const
 {
     for (auto& [parent, counter] : Counters) {
-        parent->OnUserRetrievedEvent(counter.DecompressedSize, counter.MessagesCount);
-    }
-}
-
-template<bool UseMigrationProtocol>
-void TUserRetrievedEventsInfoAccumulator<UseMigrationProtocol>::OnDelivered() const
-{
-    for (auto& [parent, counter] : Counters) {
-        parent->OnDelivered(counter.DeliveredMessages);
+        parent->OnUserRetrievedEvent(counter.DecompressedSize, counter.MessagesCount, counter.DeliveredMessages);
     }
 }
 

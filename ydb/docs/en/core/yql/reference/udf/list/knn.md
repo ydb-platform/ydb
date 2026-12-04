@@ -171,7 +171,7 @@ A batch holds at most 1,024 rows and 1 MiB of estimated input, including row ove
 
 If the UDF cannot estimate the size of a `PassThrough` value, as with a dictionary (`Dict`), it sends that row in a batch of its own regardless of `BatchSize`. Pass a small document ID for predictable batching.
 
-When rate limiting is enabled, the function estimates one token per input byte, with a minimum of one per text. The `usage.prompt_tokens` field in the service's JSON response contains the service's count of input tokens. If that count exceeds the estimate, the difference can delay the next request or [cause the batch to return `502`](#applyremoteembedder-results).
+When rate limiting is enabled, the function estimates one token per input byte, with a minimum of one per text.
 
 ##### Results and errors {#applyremoteembedder-results}
 
@@ -475,9 +475,9 @@ LIMIT $K;
 
 ## Text embedding examples {#applyremoteembedder-examples}
 
-### Embed a search phrase
+### Compute vector for a search phrase
 
-This query embeds a search phrase and sets a 30-second timeout per attempt. The examples use the token stored at `/Root/embedder_token`.
+This query compute vector for a search phrase and sets a 30-second timeout per attempt. The examples use the token stored at `/Root/embedder_token`.
 
 ```yql
 SELECT Knn::ApplyRemoteEmbedder(
@@ -486,7 +486,7 @@ SELECT Knn::ApplyRemoteEmbedder(
 ) AS result;
 ```
 
-### Embed rows in batches
+### Compute vectors in batches
 
 The following query reads the `Utf8?` column `fact` from the [`Facts` table](#exact-vector-search-examples-create) and skips rows where `fact` is `NULL`. The cast produces a `String?`, and [`Unwrap`](../../builtins/basic.md#unwrap) extracts the `String` required for `Text`.
 

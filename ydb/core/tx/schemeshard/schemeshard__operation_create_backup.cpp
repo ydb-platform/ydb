@@ -161,33 +161,16 @@ struct TBackup {
         context.SS->PersistCompletedBackup(db, opId.GetTxId(), txState, backupInfo);
     }
 
-    static void PersistTask(const TPathId& pathId, const TTxTransaction& tx, TOperationContext& context) {
+    static void PersistTask(const TPathId& pathId, const TTxTransaction& tx, TProposeContext& context) {
         const TPath path = TPath::Init(pathId, context.SS);
         if (path->IsColumnTable()) {
-            return PersistColumnTableTask(pathId, tx, context);
+            context.MemChanges.GrabColumnTable(context.SS, pathId);
+            context.SS->ColumnTables.GetVerified(pathId).GetPtr()->BackupSettings = tx.GetBackup();
         } else {
-            return PersistTableTask(pathId, tx, context);
+            context.MemChanges.GrabTable(context.SS, pathId);
+            context.SS->Tables.at(pathId)->BackupSettings = tx.GetBackup();
         }
-    }
-
-    static void PersistColumnTableTask(const TPathId& pathId, const TTxTransaction& tx, TOperationContext& context) {
-        Y_ABORT_UNLESS(context.SS->ColumnTables.contains(pathId));
-        auto table = context.SS->ColumnTables.at(pathId);
-
-        table.GetPtr()->BackupSettings = tx.GetBackup();
-
-        NIceDb::TNiceDb db(context.GetDB());
-        context.SS->PersistBackupSettings(db, pathId, tx.GetBackup());
-    }
-
-    static void PersistTableTask(const TPathId& pathId, const TTxTransaction& tx, TOperationContext& context) {
-        Y_ABORT_UNLESS(context.SS->Tables.contains(pathId));
-        TTableInfo::TPtr table = context.SS->Tables.at(pathId);
-
-        table->BackupSettings = tx.GetBackup();
-
-        NIceDb::TNiceDb db(context.GetDB());
-        context.SS->PersistBackupSettings(db, pathId, table->BackupSettings);
+        context.DbChanges.PersistBackupSettings(pathId);
     }
 
     static void PersistDone(const TPathId& pathId, TOperationContext& context) {

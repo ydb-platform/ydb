@@ -138,6 +138,32 @@ struct TExportEnv {
         CreateTable(false, true);
     }
 
+    void CreateWideIndexedTable(const TString& name, ui32 indexCount) {
+        NKikimrSchemeOp::TIndexedTableCreationConfig indexed;
+        auto& table = *indexed.MutableTableDescription();
+        table.SetName(name);
+        auto& key = *table.AddColumns();
+        key.SetName("key");
+        key.SetType("Uint32");
+        table.AddKeyColumnNames("key");
+
+        for (ui32 i = 0; i < 180; ++i) {
+            auto& column = *table.AddColumns();
+            column.SetName(TStringBuilder() << "column" << i << '_' << TString(230, 'x'));
+            column.SetType("Utf8");
+        }
+        for (ui32 i = 0; i < indexCount; ++i) {
+            auto& index = *indexed.AddIndexDescription();
+            index.SetName(TStringBuilder() << "index" << i);
+            index.AddKeyColumnNames(table.GetColumns(i + 1).GetName());
+            for (ui32 j = indexCount + 1; j < table.ColumnsSize(); ++j) {
+                index.AddDataColumnNames(table.GetColumns(j).GetName());
+            }
+        }
+        TestCreateIndexedTable(Runtime, ++TxId, "/MyRoot", indexed.ShortDebugString());
+        Env.TestWaitNotification(Runtime, TxId);
+    }
+
     void CreateColumnTable() {
         CreateTable(true);
     }
@@ -179,7 +205,7 @@ struct TExportEnv {
         return TestGetExport(Runtime, exportId, "/MyRoot", status).GetResponse().GetEntry();
     }
 
-    ui64 Export(const TString& settings = "", const TVector<TString>& extraTables = {}) {
+    ui64 Export(const TString& settings = "", const TVector<TString>& extraTables = {}, const TString& sourceTable = "Table") {
         TStringBuilder extraItems;
 
         for (const auto& name : extraTables) {
@@ -191,18 +217,18 @@ struct TExportEnv {
             ? Sprintf(R"(
                 ExportToFsSettings {
                     base_path: "%s"
-                    items { source_path: "/MyRoot/Table" destination_path: "backup" }
+                    items { source_path: "/MyRoot/%s" destination_path: "backup" }
                     %s %s
                 }
-            )", Directory.Path().c_str(), settings.c_str(), extraItems.c_str())
+            )", Directory.Path().c_str(), sourceTable.c_str(), settings.c_str(), extraItems.c_str())
             : Sprintf(R"(
                 ExportToS3Settings {
                     endpoint: "localhost:%u"
                     scheme: HTTP
-                    items { source_path: "/MyRoot/Table" destination_prefix: "backup" }
+                    items { source_path: "/MyRoot/%s" destination_prefix: "backup" }
                     %s %s
                 }
-            )", Port, settings.c_str(), extraItems.c_str());
+            )", Port, sourceTable.c_str(), settings.c_str(), extraItems.c_str());
         TestExport(Runtime, ++TxId, "/MyRoot", request);
         return TxId;
     }
@@ -705,6 +731,157 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         UNIT_ASSERT_VALUES_EQUAL(test.SnapshotCount(), 0);
     }
 
+    Y_UNIT_TEST_TWIN(ExportSkipsSchemeSnapshotsWhenCopyRedoBudgetIsExceeded, IsFs) {
+        TExportEnv test(IsFs);
+        test.CreateWideIndexedTable("Table", 8);
+        test.CreateWideIndexedTable("Other", 8);
+
+        TDelayedCopy copy(test);
+        const ui64 exportId = test.Export("", {"Other"});
+        test.Runtime.WaitFor("consistent copy proposal", [&] { return !copy.Proposal.empty(); });
+
+        // The copies omit index data. Their two full scheme snapshots include the
+        // covering columns twice, in each index definition and its impl table.
+        TControlWrapper maxCommitRedoMB;
+        TControlBoard::RegisterSharedControl(maxCommitRedoMB, test.Runtime.GetAppData().Icb->TabletControls.MaxCommitRedoMB);
+        const auto initialMaxCommitRedoMB = ui64(maxCommitRedoMB);
+        maxCommitRedoMB.Reset(2, 1, 4096);
+        copy.WaitForCopy();
+        UNIT_ASSERT_VALUES_EQUAL(test.SnapshotCount(), 0);
+
+        for (const TString name : {"Table", "Other"}) {
+            TestUserAttrs(test.Runtime, ++test.TxId, "/MyRoot", name, AlterUserAttrs({{"redo_fallback", name}}));
+            test.Env.TestWaitNotification(test.Runtime, test.TxId);
+        }
+        copy.Resume(false);
+        test.Env.TestWaitNotification(test.Runtime, exportId);
+        test.GetExportEntry(exportId);
+        UNIT_ASSERT_VALUES_EQUAL(test.SnapshotCount(), 0);
+
+        const auto scheme = test.ReadScheme();
+        UNIT_ASSERT_VALUES_EQUAL(scheme.indexes_size(), 8);
+        UNIT_ASSERT_VALUES_EQUAL(scheme.attributes().at("redo_fallback"), "Table");
+        const auto otherScheme = test.ReadScheme("scheme.pb", "Other");
+        UNIT_ASSERT_VALUES_EQUAL(otherScheme.indexes_size(), 8);
+        UNIT_ASSERT_VALUES_EQUAL(otherScheme.attributes().at("redo_fallback"), "Other");
+
+        maxCommitRedoMB = initialMaxCommitRedoMB;
+        test.Forget(exportId);
+    }
+
+    Y_UNIT_TEST_QUAD(LiveSchemeFallbackRejectsChangedColumns, IsFs, DropColumn) {
+        TExportEnv test(IsFs);
+        test.CreateTable();
+
+        TDelayedCopy copy(test);
+        const ui64 exportId = test.Export();
+        copy.WaitForCopy(false);
+        UNIT_ASSERT_VALUES_EQUAL(test.SnapshotCount(), 0);
+
+        TestAlterTable(test.Runtime, ++test.TxId, "/MyRoot", DropColumn ? R"(
+            Name: "Table"
+            DropColumns { Name: "value" }
+        )" : R"(
+            Name: "Table"
+            Columns { Name: "extra" Type: "Utf8" }
+        )");
+        test.Env.TestWaitNotification(test.Runtime, test.TxId);
+
+        copy.Resume(true);
+        test.Env.TestWaitNotification(test.Runtime, exportId);
+        const auto entry = test.GetExportEntry(exportId, Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_STRING_CONTAINS(entry.GetIssues(0).message(), "does not match the copied table layout");
+        UNIT_ASSERT(!test.HasFile("scheme.pb"));
+        UNIT_ASSERT(!test.HasFile("data_00.csv"));
+        test.Forget(exportId);
+    }
+
+    Y_UNIT_TEST(LiveSchemeFallbackRejectsChangedColumnTableColumns) {
+        TExportEnv test(false);
+        test.CreateColumnTable();
+
+        TDelayedCopy copy(test);
+        const ui64 exportId = test.Export();
+        copy.WaitForCopy(false);
+        UNIT_ASSERT_VALUES_EQUAL(test.SnapshotCount(), 0);
+
+        TestAlterColumnTable(test.Runtime, ++test.TxId, "/MyRoot", R"(
+            Name: "Table"
+            AlterSchema { AddColumns { Name: "extra" Type: "Utf8" } }
+        )");
+        test.Env.TestWaitNotification(test.Runtime, test.TxId);
+
+        copy.Resume(false);
+        test.Env.TestWaitNotification(test.Runtime, exportId);
+        const auto entry = test.GetExportEntry(exportId, Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_STRING_CONTAINS(entry.GetIssues(0).message(), "does not match the copied table layout");
+        UNIT_ASSERT(!test.HasFile("scheme.pb"));
+        test.Forget(exportId);
+    }
+
+    Y_UNIT_TEST(ExportRejectsColumnStoreTable) {
+        TExportEnv test(false);
+        test.Runtime.GetAppData().FeatureFlags.SetEnableColumnTablesBackup(true);
+        TestCreateOlapStore(test.Runtime, ++test.TxId, "/MyRoot", R"(
+            Name: "Store"
+            ColumnShardCount: 1
+            SchemaPresets {
+                Name: "default"
+                Schema {
+                    Columns { Name: "key" Type: "Uint32" NotNull: true }
+                    Columns { Name: "value" Type: "Utf8" }
+                    KeyColumnNames: "key"
+                }
+            }
+        )");
+        test.Env.TestWaitNotification(test.Runtime, test.TxId);
+        TestCreateColumnTable(test.Runtime, ++test.TxId, "/MyRoot/Store", R"(
+            Name: "Table"
+            ColumnShardCount: 1
+        )");
+        test.Env.TestWaitNotification(test.Runtime, test.TxId);
+
+        const ui64 exportId = test.Export("", {}, "Store/Table");
+        test.Env.TestWaitNotification(test.Runtime, exportId);
+        const auto entry = test.GetExportEntry(exportId, Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_STRING_CONTAINS(entry.GetIssues(0).message(), "Backup requires a standalone column table");
+        UNIT_ASSERT_VALUES_EQUAL(test.SnapshotCount(), 0);
+        UNIT_ASSERT(!test.HasFile("scheme.pb"));
+        test.Forget(exportId);
+    }
+
+    Y_UNIT_TEST_TWIN(ExportRejectsSingleBackupOverRedoBudget, IsFs) {
+        TExportEnv test(IsFs);
+        test.CreateWideIndexedTable("Table", 16);
+
+        TDelayedCopy copy(test);
+        const ui64 exportId = test.Export();
+        test.Runtime.WaitFor("consistent copy proposal", [&] { return !copy.Proposal.empty(); });
+
+        // A single table's index descriptions alone exceed the effective 1 MiB limit.
+        TControlWrapper maxCommitRedoMB;
+        TControlBoard::RegisterSharedControl(maxCommitRedoMB, test.Runtime.GetAppData().Icb->TabletControls.MaxCommitRedoMB);
+        const auto initialMaxCommitRedoMB = ui64(maxCommitRedoMB);
+        maxCommitRedoMB.Reset(2, 1, 4096);
+        copy.WaitForCopy();
+        UNIT_ASSERT_VALUES_EQUAL(test.SnapshotCount(), 0);
+
+        copy.Resume(false);
+        test.Env.TestWaitNotification(test.Runtime, exportId);
+        const auto entry = test.GetExportEntry(exportId, Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_STRING_CONTAINS(entry.GetIssues(0).message(), "commit redo size");
+        UNIT_ASSERT(!test.HasFile("scheme.pb"));
+        UNIT_ASSERT(!test.HasFile("data_00.csv"));
+
+        maxCommitRedoMB = initialMaxCommitRedoMB;
+        test.Forget(exportId);
+        const ui64 retryId = test.Export();
+        test.Env.TestWaitNotification(test.Runtime, retryId);
+        test.GetExportEntry(retryId);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReadScheme().indexes_size(), 16);
+        test.Forget(retryId);
+    }
+
     Y_UNIT_TEST(OrphanTableSchemeSnapshotIsRemovedAfterReboot) {
         TExportEnv test(false);
         LocalMiniKQL(test.Runtime, TTestTxConfig::SchemeShard, Sprintf(R"(
@@ -1148,6 +1325,30 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         test.Forget(exportId);
     }
 
+    Y_UNIT_TEST_TWIN(RecreatedSourceBeforeCaptureCancelsExport, IsFs) {
+        TExportEnv test(IsFs);
+        test.CreateTable();
+        const auto originalId = DescribePath(test.Runtime, "/MyRoot/Table").GetPathId();
+
+        TDelayedCopy copy(test);
+        const ui64 exportId = test.Export();
+        test.Runtime.WaitFor("consistent copy proposal", [&] { return !copy.Proposal.empty(); });
+
+        TestDropTable(test.Runtime, ++test.TxId, "/MyRoot", "Table");
+        test.Env.TestWaitNotification(test.Runtime, test.TxId);
+        TestCreateTable(test.Runtime, ++test.TxId, "/MyRoot", TExportEnv::RowTableDescription());
+        test.Env.TestWaitNotification(test.Runtime, test.TxId);
+        UNIT_ASSERT_VALUES_UNEQUAL(DescribePath(test.Runtime, "/MyRoot/Table").GetPathId(), originalId);
+
+        copy.Proposal.Stop().Unblock();
+        test.Env.TestWaitNotification(test.Runtime, exportId);
+        const auto entry = test.GetExportEntry(exportId, Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_STRING_CONTAINS(entry.GetIssues(0).message(), "source table path changed");
+        UNIT_ASSERT_VALUES_EQUAL(test.SnapshotCount(), 0);
+        UNIT_ASSERT(!test.HasFile("scheme.pb"));
+        test.Forget(exportId);
+    }
+
     Y_UNIT_TEST_TWIN(IndexesAndChangefeedsSurviveSourceDrop, IsFs) {
         TExportEnv test(IsFs);
         test.CreateIndexedTable();
@@ -1179,6 +1380,60 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         UNIT_ASSERT_VALUES_EQUAL(indexScheme.primary_key(0), "value");
         UNIT_ASSERT_VALUES_EQUAL(indexScheme.primary_key(1), "key");
 
+        test.Forget(exportId);
+    }
+
+    Y_UNIT_TEST(SchemeFailureWaitsForSiblingWithLostAcceptanceReply) {
+        TExportEnv test(false);
+        test.CreateTable();
+        TestCreateTable(test.Runtime, ++test.TxId, "/MyRoot", TExportEnv::RowTableDescription("Other"));
+        test.Env.TestWaitNotification(test.Runtime, test.TxId);
+        WriteRow(test.Runtime, ++test.TxId, "/MyRoot/Other", 0, 1, "before");
+
+        TDelayedCopy copy(test);
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> firstBackup(test.Runtime, [](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            return record.TransactionSize() == 1 && record.GetTransaction(0).HasBackup()
+                && record.GetTransaction(0).GetBackup().GetTableName() == "0";
+        });
+        TBackupReplies backups(test);
+        TDelayedDataUpload upload(test);
+        TBlockEvents<TEvSchemeShard::TEvCancelTxResult> acknowledgements(test.Runtime);
+
+        const ui64 exportId = test.Export("", {"Other"});
+        copy.WaitForCopy();
+        const auto pathId = DescribePrivatePath(test.Runtime, test.ExportPath(exportId)).GetPathId();
+        copy.Resume(false);
+        test.Runtime.WaitFor("sibling backup accepted and uploading", [&] {
+            return !firstBackup.empty() && !upload.Requests.empty() && !backups.Replies.empty();
+        });
+        backups.CheckAccepted();
+        const ui64 siblingTxId = backups.Replies.front()->Get()->Record.GetTxId();
+        UNIT_ASSERT_VALUES_EQUAL(ReadExportBackupTxIds(test, exportId), (TVector<ui64>{0, 0}));
+        firstBackup.clear();
+        firstBackup.Stop();
+        backups.DiscardReplies();
+        UpdateTableSchemeSnapshot(test, pathId, "TableDescription", "");
+
+        test.Reboot();
+        test.Runtime.WaitFor("export cancels or waits for the sibling backup", [&] {
+            const auto state = ReadExportItemState(test, exportId, 0);
+            return state == NSchemeShard::TExportInfo::EState::Cancelled;
+        });
+        const auto entry = test.GetExportEntry(exportId);
+        UNIT_ASSERT_VALUES_EQUAL(entry.GetProgress(), Ydb::Export::ExportProgress::PROGRESS_CANCELLATION);
+        UNIT_ASSERT(!entry.HasEndTime());
+        UNIT_ASSERT_VALUES_EQUAL(ReadExportBackupTxIds(test, exportId), (TVector<ui64>{0, siblingTxId}));
+        test.Runtime.WaitFor("sibling backup cancellation acknowledgement", [&] {
+            return GetCancellationTargets(acknowledgements).contains(siblingTxId);
+        });
+
+        acknowledgements.Stop().Unblock();
+        upload.Requests.clear();
+        upload.Requests.Stop();
+        test.Env.TestWaitNotification(test.Runtime, exportId);
+        test.GetExportEntry(exportId, Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT(!test.HasExportCompletionMarker());
         test.Forget(exportId);
     }
 

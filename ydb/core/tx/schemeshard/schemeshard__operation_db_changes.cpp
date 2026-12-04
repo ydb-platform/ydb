@@ -2,9 +2,11 @@
 
 #include "schemeshard_impl.h"
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
+
 namespace NKikimr::NSchemeShard {
 
-void TStorageChanges::Apply(TSchemeShard* ss, NTabletFlatExecutor::TTransactionContext& txc, const TActorContext&) {
+void TStorageChanges::Apply(TSchemeShard* ss, NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx) {
     NIceDb::TNiceDb db(txc.DB);
 
     //TODO: paths/other changes could be repeated many times, could it be a problem?
@@ -110,6 +112,13 @@ void TStorageChanges::Apply(TSchemeShard* ss, NTabletFlatExecutor::TTransactionC
         ss->PersistTxState(db, opId);
     }
 
+    for (const auto& pathId : BackupSettings) {
+        const auto* table = ss->Tables.FindPtr(pathId);
+        const auto& settings = table ? (*table)->BackupSettings
+            : ss->ColumnTables.GetVerified(pathId)->BackupSettings;
+        ss->PersistBackupSettings(db, pathId, settings);
+    }
+
 
     for (const auto& pId : AlterSubDomains) {
         auto subdomainInfo = ss->SubDomains.at(pId);
@@ -175,12 +184,41 @@ void TStorageChanges::Apply(TSchemeShard* ss, NTabletFlatExecutor::TTransactionC
         ss->PersistTestShardSet(db, pId);
     }
 
-    for (const auto& pId : TableSchemeSnapshots) {
-        if (const auto* tableInfo = ss->Tables.FindPtr(pId)) {
-            ss->PersistTableSchemeSnapshot(db, pId, (*tableInfo)->BackupSettings);
+    TVector<std::pair<TPathId, NKikimrSchemeOp::TBackupTask*>> backupSnapshots;
+    ui64 snapshotRedoBytes = 0;
+    // One redo update contains two integer keys and two serialized protobuf values.
+    // The full task bounds the two values. Include room for the update and cell headers.
+    constexpr ui64 snapshotRowOverhead = 128;
+    for (const auto& [pathId, isBackup] : TableSchemeSnapshots) {
+        const auto* tableInfo = ss->Tables.FindPtr(pathId);
+        auto& settings = tableInfo ? (*tableInfo)->BackupSettings
+            : ss->ColumnTables.GetVerified(pathId).GetPtr()->BackupSettings;
+        if (isBackup) {
+            snapshotRedoBytes += settings.ByteSizeLong() + snapshotRowOverhead;
+            backupSnapshots.emplace_back(pathId, &settings);
         } else {
-            const auto& columnTableInfo = ss->ColumnTables.GetVerified(pId);
-            ss->PersistTableSchemeSnapshot(db, pId, columnTableInfo.GetPtr()->BackupSettings);
+            ss->PersistTableSchemeSnapshot(db, pathId, settings);
+        }
+    }
+
+    if (!backupSnapshots.empty()) {
+        // Use the same limit as the final redo check in TTxOperationPropose.
+        const ui64 limitBytes = (ui64(ss->MaxCommitRedoMB) - 1) << 20;
+        const ui64 redoBytes = txc.DB.GetCommitRedoBytes();
+        if (redoBytes >= limitBytes || snapshotRedoBytes >= limitBytes - redoBytes) {
+            YDB_LOG_WARN_CTX(ctx, "Skipping table scheme snapshots for backup copies over the redo budget",
+                {"snapshots", backupSnapshots.size()},
+                {"snapshotRedoBytes", snapshotRedoBytes},
+                {"redoBytes", redoBytes},
+                {"limitBytes", limitBytes},
+            );
+            for (const auto& [pathId, settings] : backupSnapshots) {
+                settings->Clear();
+            }
+        } else {
+            for (const auto& [pathId, settings] : backupSnapshots) {
+                ss->PersistTableSchemeSnapshot(db, pathId, *settings);
+            }
         }
     }
 }

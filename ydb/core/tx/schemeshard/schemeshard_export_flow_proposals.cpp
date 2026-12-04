@@ -16,6 +16,9 @@
 #include <util/string/builder.h>
 #include <util/string/cast.h>
 
+#include <algorithm>
+#include <type_traits>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::EXPORT
 
 namespace NKikimr {
@@ -65,6 +68,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CopyTablesPropose(
 
         auto& desc = *copyTables.Add();
         desc.SetSrcPath(item.SourcePathName);
+        item.SourcePathId.ToProto(desc.MutableExpectedSourcePathId());
         desc.SetDstPath(ExportItemPathName(ss, exportInfo, itemIdx));
         desc.SetOmitIndexes(!exportInfo.IncludeIndexData);
         desc.SetOmitFollowers(true);
@@ -228,16 +232,35 @@ static bool FillSetValForSequences(
     return true;
 }
 
-static bool FillPartitioning(TSchemeShard* ss, NKikimrSchemeOp::TTableDescription& desc,
-        const TPathId& exportItemPathId, TString& error) {
-    const auto copiedPath = GetDescription(ss, exportItemPathId);
-    if (!copiedPath.HasTable()) {
-        error = "Consistent copy does not contain a row table description";
+template <typename TSchema>
+static bool HasSameTableLayout(const TSchema& source, const TSchema& copy) {
+    const auto& sourceKey = source.GetKeyColumnNames();
+    const auto& copyKey = copy.GetKeyColumnNames();
+    if (source.ColumnsSize() != copy.ColumnsSize()
+        || !std::equal(sourceKey.begin(), sourceKey.end(), copyKey.begin(), copyKey.end())) {
         return false;
     }
-    const auto& copiedTable = copiedPath.GetTable();
-    *desc.MutableSplitBoundary() = copiedTable.GetSplitBoundary();
-    *desc.MutablePartitionConfig()->MutablePartitioningPolicy() = copiedTable.GetPartitionConfig().GetPartitioningPolicy();
+
+    using TColumn = std::decay_t<decltype(copy.GetColumns(0))>;
+    THashMap<TStringBuf, const TColumn*> copiedColumns;
+    copiedColumns.reserve(copy.ColumnsSize());
+    for (const auto& column : copy.GetColumns()) {
+        copiedColumns.emplace(column.GetName(), &column);
+    }
+
+    for (const auto& column : source.GetColumns()) {
+        const auto it = copiedColumns.find(column.GetName());
+        if (it == copiedColumns.end()) {
+            return false;
+        }
+        const auto& copiedColumn = *it->second;
+        if (column.GetType() != copiedColumn.GetType()
+            || column.GetTypeId() != copiedColumn.GetTypeId()
+            || column.GetTypeInfo().SerializeAsString() != copiedColumn.GetTypeInfo().SerializeAsString()
+            || column.GetNotNull() != copiedColumn.GetNotNull()) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -245,6 +268,7 @@ static bool FillTableDescription(TSchemeShard* ss, NKikimrSchemeOp::TBackupTask&
         const TPath& sourcePath, const TPath& exportItemPath, bool allowMissingSource, TString& error) {
     error.clear();
     const auto* snapshot = FindTableSchemeSnapshot(ss, exportItemPath);
+    const bool validateCopyLayout = !allowMissingSource && (!snapshot || !snapshot->HasTable());
     NKikimrSchemeOp::TBackupTask legacySnapshot;
     if (!snapshot || !snapshot->HasTable()) {
         // Preserve recovery of exports whose copies predate scheme snapshots.
@@ -281,14 +305,34 @@ static bool FillTableDescription(TSchemeShard* ss, NKikimrSchemeOp::TBackupTask&
             error = "Table scheme snapshot does not contain all changefeed topics";
             return false;
         }
-        if (!FillSetValForSequences(ss, *description.MutableTable(), exportItemPath.Base()->PathId, error)
-            || !FillPartitioning(ss, *description.MutableTable(), exportItemPath.Base()->PathId, error)) {
+        const auto copiedPath = GetDescription(ss, exportItemPath.Base()->PathId);
+        if (!copiedPath.HasTable()) {
+            error = "Consistent copy does not contain a row table description";
             return false;
         }
+        const auto& copiedTable = copiedPath.GetTable();
+        if (validateCopyLayout && !HasSameTableLayout(description.GetTable(), copiedTable)) {
+            error = "Live source scheme does not match the copied table layout";
+            return false;
+        }
+        auto& table = *description.MutableTable();
+        if (!FillSetValForSequences(ss, table, exportItemPath.Base()->PathId, error)) {
+            return false;
+        }
+        *table.MutableSplitBoundary() = copiedTable.GetSplitBoundary();
+        *table.MutablePartitionConfig()->MutablePartitioningPolicy() = copiedTable.GetPartitionConfig().GetPartitioningPolicy();
     } else if (!description.HasColumnTableDescription()
         || !description.GetColumnTableDescription().GetSchema().ColumnsSize()) {
         error = "Table scheme snapshot does not contain a column table description";
         return false;
+    } else if (validateCopyLayout) {
+        const auto copiedPath = GetDescription(ss, exportItemPath.Base()->PathId);
+        const auto& copiedTable = copiedPath.GetColumnTableDescription();
+        const auto& sourceSchema = description.GetColumnTableDescription().GetSchema();
+        if (!copiedTable.HasSchema() || !HasSameTableLayout(sourceSchema, copiedTable.GetSchema())) {
+            error = "Live source scheme does not match the copied table layout";
+            return false;
+        }
     }
 
     task.MutableTable()->Swap(&description);

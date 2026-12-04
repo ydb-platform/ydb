@@ -1547,6 +1547,9 @@ message TCopyTableConfig { //TTableDescription implemets copying a table in orig
 
     // Captures the immutable source table scheme
     optional bool CaptureTableSchemeSnapshot = 12 [default = false];
+
+    // If set, the source name must still resolve to this table.
+    optional NKikimrProto.TPathID ExpectedSourcePathId = 13;
 }
 
 message TConsistentTableCopyingConfig {
@@ -2104,6 +2107,7 @@ message TModifyScheme {
     optional TIndexCreationConfig CreateTableIndex = 21;
     optional TIndexedTableCreationConfig CreateIndexedTable = 22;
     optional TConsistentTableCopyingConfig CreateConsistentCopyTables = 23;
+    optional bool CaptureTableSchemeSnapshot = 99 [default = false];
     reserved 24;
     optional TUpgradeSubDomain UpgradeSubDomain = 25;
     optional TIndexBuildConfig InitiateIndexBuild = 26;
@@ -2213,9 +2217,6 @@ message TModifyScheme {
 
     // Conditional replication cleanup: skip if the table is owned by another replication.
     optional NKikimrProto.TPathID ExpectedReplicationOwnerPathId = 97;
-
-    // Captures the immutable source table scheme
-    optional bool CaptureTableSchemeSnapshot = 98 [default = false];
 
     // Some entries are grouped by semantics, so are out of order
 }

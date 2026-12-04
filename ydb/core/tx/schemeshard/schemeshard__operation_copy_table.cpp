@@ -856,7 +856,7 @@ public:
 
         context.SS->Tables.Set(newTable->PathId, tableInfo);
         if (captureTableSchemeSnapshot) {
-            context.DbChanges.PersistTableSchemeSnapshot(newTable->PathId);
+            context.DbChanges.PersistTableSchemeSnapshot(newTable->PathId, isBackup);
         }
 
         if (parent.Base()->HasActiveChanges()) {

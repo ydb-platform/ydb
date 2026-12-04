@@ -399,6 +399,12 @@ public:
             }
         }
 
+        const auto srcTable = context.SS->ColumnTables.GetVerified(srcPath.Base()->PathId);
+        if (!srcTable->IsStandalone()) {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed, "Backup requires a standalone column table");
+            return result;
+        }
+
         TPath parent = TPath::Resolve(parentPath, context.SS);
         {
             TPath::TChecker checks = parent.Check();
@@ -554,7 +560,6 @@ public:
         TTxState& txState = context.SS->CreateTx(OperationId, TTxState::TxReadOnlyCopyColumnTable, dstPath.Base()->PathId, srcPath.Base()->PathId);
         txState.State = TTxState::ConfigureParts;
 
-        const auto srcTable = context.SS->ColumnTables.GetVerified(srcPath.Base()->PathId);
         {
             auto tableInfo = context.SS->ColumnTables.BuildNew(
                 dstPath.Base()->PathId,
@@ -568,7 +573,7 @@ public:
             context.SS->SetPartitioning(dstPath.Base()->PathId, tableInfo.GetPtr());
         }
         if (captureTableSchemeSnapshot) {
-            context.DbChanges.PersistTableSchemeSnapshot(dstPath.Base()->PathId);
+            context.DbChanges.PersistTableSchemeSnapshot(dstPath.Base()->PathId, opDescr.GetIsBackup());
         }
         context.SS->AcquireOwnDbRef(dstPath.Base()->PathId, "copy table info");
 

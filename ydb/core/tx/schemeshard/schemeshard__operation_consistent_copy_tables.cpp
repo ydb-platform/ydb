@@ -199,6 +199,15 @@ bool CreateConsistentCopyTables(
         const auto& dstStr = descr.GetDstPath();
 
         TPath srcPath = TPath::Resolve(srcStr, context.SS);
+        if (descr.HasExpectedSourcePathId() && srcPath.IsResolved()) {
+            const auto expectedPathId = TPathId::FromProto(descr.GetExpectedSourcePathId());
+            if (srcPath.Base()->PathId != expectedPathId) {
+                result = {CreateReject(nextId, NKikimrScheme::EStatus::StatusPreconditionFailed, TStringBuilder()
+                    << "Cannot copy " << srcStr << ": source table path changed from "
+                    << expectedPathId << " to " << srcPath.Base()->PathId)};
+                return false;
+            }
+        }
 
         {
             TPath::TChecker checks = srcPath.Check();

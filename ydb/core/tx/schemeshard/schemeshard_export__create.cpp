@@ -994,6 +994,19 @@ private:
         return path->LastTxId;
     }
 
+    void RecoverActiveBackup(TExportInfo& exportInfo, ui32 itemIdx, NIceDb::TNiceDb& db) {
+        auto& item = exportInfo.Items.at(itemIdx);
+        if (item.WaitTxId != InvalidTxId || item.State != EState::Transferring || !IsPathTypeTransferrable(item)) {
+            return;
+        }
+
+        if (const auto txId = GetActiveBackupTxId(exportInfo, itemIdx); txId != InvalidTxId) {
+            item.WaitTxId = txId;
+            Self->TxIdToExport[txId] = {exportInfo.Id, itemIdx};
+            Self->PersistExportItemState(db, exportInfo, itemIdx);
+        }
+    }
+
     void Cancel(TExportInfo& exportInfo, ui32 itemIdx, TStringBuf marker, NIceDb::TNiceDb& db) {
         Y_ABORT_UNLESS(itemIdx < exportInfo.Items.size());
         const auto& item = exportInfo.Items.at(itemIdx);
@@ -1149,6 +1162,9 @@ private:
                     continue;
                 }
 
+                // The backup may have been accepted before the export persisted its tx id.
+                // Recover it before another item's preparation can cancel the export.
+                RecoverActiveBackup(*exportInfo, itemIdx, db);
                 if (item.WaitTxId == InvalidTxId) {
                     if (IsPathTypeTransferrable(item) && item.State <= EState::Transferring) {
                         pendingTables.emplace_back(itemIdx);
@@ -1176,16 +1192,9 @@ private:
                     continue;
                 }
 
+                RecoverActiveBackup(*exportInfo, itemIdx, db);
                 if (!CancelTransferring(*exportInfo, itemIdx)) {
-                    const TTxId txId = GetActiveBackupTxId(*exportInfo, itemIdx);
-
-                    if (txId == InvalidTxId) {
-                        item.State = EState::Cancelled;
-                    } else {
-                        item.WaitTxId = txId;
-                        CancelTransferring(*exportInfo, itemIdx);
-                    }
-
+                    item.State = EState::Cancelled;
                     Self->PersistExportItemState(db, *exportInfo, itemIdx);
                 }
             }

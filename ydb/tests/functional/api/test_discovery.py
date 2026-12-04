@@ -13,7 +13,7 @@ from ydb.public.api.protos import ydb_discovery_pb2 as discovery
 from ydb.tests.library.harness.kikimr_runner import KiKiMR
 from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
 from ydb.tests.library.common import types
-from ydb.tests.library.common.wait_for import retry_assertions, wait_for
+from ydb.tests.library.common.wait_for import retry_assertions, wait_for, wait_for_and_assert
 from ydb.tests.oss.ydb_sdk_import import ydb
 
 
@@ -322,9 +322,11 @@ class TestMirror3DCDiscovery(object):
         driver = ydb.Driver(driver_config)
         driver.wait(timeout=10)
 
-        while driver._store.size < 9:
-            driver._discovery_thread.execute_discovery()
-            time.sleep(1)
+        def wait_for_all_connections(stage):
+            # Periodic discovery in older SDKs can take up to 120 seconds between rounds.
+            wait_for_and_assert(lambda: driver._store.size, is_(9), message=stage, timeout_seconds=180)
+
+        wait_for_all_connections("Initial discovery")
 
         def ensure_locality(step_name):
             self_location_ports = [self.cluster.nodes[idx].grpc_port for idx in range(1, 10, 3)]
@@ -373,9 +375,7 @@ class TestMirror3DCDiscovery(object):
         for idx in range(1, 10, 3):
             self.cluster.nodes[idx].start()
 
-        while driver._store.size < 9:
-            driver._discovery_thread.execute_discovery()
-            time.sleep(1)
+        wait_for_all_connections("Discovery after local nodes restart")
 
         ensure_locality("Test finish")
 

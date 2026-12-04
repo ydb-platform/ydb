@@ -52,6 +52,20 @@ std::optional<TTableSummary> TryReadReplicaSummary(MainTestCase& testCase, size_
     return ParseSummary(result, testCase.TableName, rowsPerTransaction);
 }
 
+void AllowSingleTopicSplitUnderLightLoad(MainTestCase& testCase, const TString& topicPath) {
+    NYdb::NTopic::TAlterTopicSettings settings;
+    settings
+        .BeginAlterPartitioningSettings()
+            .MaxActivePartitions(2)
+            .BeginAlterAutoPartitioningSettings()
+                .UpUtilizationPercent(1)
+                .StabilizationWindow(TDuration::Seconds(5))
+            .EndAlterAutoPartitioningSettings()
+        .EndAlterTopicPartitioningSettings();
+    const auto result = testCase.TopicClient.AlterTopic(topicPath, settings).ExtractValueSync();
+    UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToOneLineString());
+}
+
 }
 
 NYdb::NTable::TTableDescription DescribeTable(MainTestCase& testCase, const std::string& table,
@@ -139,6 +153,7 @@ size_t LoadUntilSplits(
     MainTestCase& testCase, const TString& topicPath, size_t rowsPerTransaction, ESourceTable sourceTable)
 {
     constexpr size_t maxTransactions = 600;
+    AllowSingleTopicSplitUnderLightLoad(testCase, topicPath);
     bool tableSplit = sourceTable == ESourceTable::SingleShard;
     for (size_t transactions = 0;; ++transactions) {
         const bool topicSplit = CountActivePartitions(testCase, topicPath) > 1;

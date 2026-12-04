@@ -16,16 +16,9 @@ public:
     using TBase::TBase;
 
     void Bootstrap(const TActorContext& ctx) {
-        TBase::Bootstrap(ctx);
-
         if (!AppData(ctx)->FeatureFlags.GetEnableReadSecretRpcHandler()) {
             Request_->ReplyWithRpcStatus(grpc::StatusCode::FAILED_PRECONDITION, "ReadSecret is disabled");
             return PassAway();
-        }
-
-        if (!Request_->GetInternalToken()) {
-            Request_->RaiseIssue(NYql::TIssue("ReadSecret requires an authenticated user"));
-            return Reply(Ydb::StatusIds::UNAUTHORIZED, ctx);
         }
 
         auto request = MakeHolder<NSchemeCache::TSchemeCacheNavigate>();
@@ -34,6 +27,7 @@ public:
 
         auto& root = request->ResultSet.emplace_back();
         root.Path = NKikimr::SplitPath(request->DatabaseName);
+        // Approximate IsDatabaseAdmin with the CreateDatabase and DropDatabase permissions on the root.
         root.Access = NACLib::GenericManage;
 
         auto& secret = request->ResultSet.emplace_back();
@@ -46,20 +40,21 @@ public:
         }
         Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
 
-        Become(&TReadSecretRPC::StateResolveDatabase);
+        Become(&TReadSecretRPC::StateCheckAccess);
     }
 
 private:
-    STATEFN(StateResolveDatabase) {
+    STATEFN(StateCheckAccess) {
         switch (ev->GetTypeRewrite()) {
-            HFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, HandleDatabase);
+            HFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, HandleAccess);
         default:
             return TBase::StateWork(ev);
         }
     }
 
-    void HandleDatabase(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev, const TActorContext& ctx) {
-        const auto& entries = ev->Get()->Request->ResultSet;
+    void HandleAccess(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev, const TActorContext& ctx) {
+        const auto& request = *ev->Get()->Request;
+        const auto& entries = request.ResultSet;
         if (entries.size() != 2) {
             Request_->RaiseIssue(NYql::TIssue("Unexpected scheme lookup response"));
             return Reply(Ydb::StatusIds::INTERNAL_ERROR, ctx);
@@ -74,7 +69,8 @@ private:
                     Request_->RaiseIssue(NYql::TIssue("Expected a secret in the requested database"));
                     return Reply(Ydb::StatusIds::SCHEME_ERROR, ctx);
                 }
-                isOwner = secret.SecurityObject && Request_->GetInternalToken()->IsExist(secret.SecurityObject->GetOwnerSID());
+                isOwner = request.UserToken && secret.SecurityObject
+                    && request.UserToken->IsExist(secret.SecurityObject->GetOwnerSID());
                 break;
             case NSchemeCache::TSchemeCacheNavigate::EStatus::LookupError:
             case NSchemeCache::TSchemeCacheNavigate::EStatus::RedirectLookupError:
@@ -114,6 +110,9 @@ private:
             }
         }
 
+        // Linking grpc_services to scheme_secret would create a dependency cycle through metadata/secret.
+        // The secret resolver checks SelectRow for operations that use a secret. ReadSecret returns the
+        // value for replication after checking ownership or database management rights for authenticated callers.
         auto navigateRequest = std::make_unique<TEvTxUserProxy::TEvNavigate>();
         SetDatabase(navigateRequest.get(), *Request_);
         auto* describePath = navigateRequest->Record.MutableDescribePath();

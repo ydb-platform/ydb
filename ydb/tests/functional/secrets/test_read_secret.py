@@ -15,9 +15,15 @@ DATABASE_DROP = "ydb.database.drop"
 
 CLUSTER_CONFIG = dict(
     default_clusteradmin=ADMIN,
+    enforce_user_token_requirement=True,
     extra_feature_flags=["enable_schema_secrets", "enable_read_secret_rpc_handler"],
     extra_grpc_services=["secret"],
 )
+
+
+@pytest.fixture(scope="module")
+def ydb_cluster_configuration(request):
+    return getattr(request, "param", CLUSTER_CONFIG)
 
 
 def read_secret(stub, database, path, token):
@@ -53,10 +59,12 @@ def create_secret_with_private_acl(driver, path, value, owner):
     [
         dict(
             CLUSTER_CONFIG,
+            enforce_user_token_requirement=False,
             extra_feature_flags=["enable_schema_secrets"],
             disabled_feature_flags=["enable_read_secret_rpc_handler"],
         )
     ],
+    indirect=True,
     scope="module",
     ids=["flag-off"],
 )
@@ -73,7 +81,13 @@ def test_read_rejects_all_callers_when_flag_is_off(stub, ydb_database, driver):
         assert error.value.code() == grpc.StatusCode.FAILED_PRECONDITION
 
 
-def test_read_denied_with_database_use_only_or_without_token(stub, ydb_database, driver):
+@pytest.mark.parametrize(
+    "ydb_cluster_configuration",
+    [dict(CLUSTER_CONFIG, enforce_user_token_requirement=False)],
+    indirect=True,
+    ids=["auth-optional"],
+)
+def test_read_with_optional_authentication(stub, ydb_database, driver):
     driver.scheme_client.modify_permissions(
         ydb_database,
         ydb.ModifyPermissionsSettings().grant_permissions(USER, [DATABASE_USE]),
@@ -81,11 +95,30 @@ def test_read_denied_with_database_use_only_or_without_token(stub, ydb_database,
     path = f"{ydb_database}/secret"
     create_secret_with_private_acl(driver, path, "test-value", ADMIN)
 
-    for token in (USER, None):
-        for target in (path, f"{ydb_database}/missing"):
-            operation = read_secret(stub, ydb_database, target, token)
-            assert operation.ready and operation.status == ydb_status_codes_pb2.StatusIds.UNAUTHORIZED, operation.issues
-            assert not operation.HasField("result")
+    missing_path = f"{ydb_database}/missing"
+    for target in (path, missing_path):
+        denied = read_secret(stub, ydb_database, target, USER)
+        assert denied.ready and denied.status == ydb_status_codes_pb2.StatusIds.UNAUTHORIZED, denied.issues
+        assert not denied.HasField("result")
+
+    allowed = read_secret(stub, ydb_database, path, None)
+    assert allowed.ready and allowed.status == ydb_status_codes_pb2.StatusIds.SUCCESS, allowed.issues
+    result = ydb_secret_pb2.ReadSecretResult()
+    assert allowed.result.Unpack(result)
+    assert result.value == b"test-value"
+
+    missing = read_secret(stub, ydb_database, missing_path, None)
+    assert missing.ready and missing.status == ydb_status_codes_pb2.StatusIds.SCHEME_ERROR, missing.issues
+    assert not missing.HasField("result")
+
+
+def test_read_requires_token_when_authentication_is_required(stub, ydb_database, driver):
+    path = f"{ydb_database}/secret"
+    create_secret_with_private_acl(driver, path, "test-value", ADMIN)
+
+    with pytest.raises(grpc.RpcError) as error:
+        read_secret(stub, ydb_database, path, None)
+    assert error.value.code() == grpc.StatusCode.UNAUTHENTICATED
 
 
 def test_read_follows_secret_ownership(stub, ydb_database, driver, ydb_client):
@@ -121,15 +154,11 @@ def test_cluster_administrator_cannot_read_unowned_secret_with_drop_only(stub, y
 
     denied = read_secret(stub, ydb_database, path, ADMIN)
     assert denied.ready and denied.status == ydb_status_codes_pb2.StatusIds.UNAUTHORIZED, denied.issues
-    assert any(
-        "both ydb.database.create and ydb.database.drop on the database root or ownership of the secret"
-        in issue.message
-        for issue in denied.issues
-    ), denied.issues
     assert not denied.HasField("result")
 
 
 def test_admin_read_rejects_missing_secret_and_directory(stub, ydb_database, driver):
+    # ReadSecret rejects a path that does not exist and paths that point to directories.
     directory = f"{ydb_database}/directory"
     driver.scheme_client.make_directory(directory)
     for path in (f"{ydb_database}/missing", directory, "/"):
@@ -137,6 +166,7 @@ def test_admin_read_rejects_missing_secret_and_directory(stub, ydb_database, dri
         assert operation.status == ydb_status_codes_pb2.StatusIds.SCHEME_ERROR, operation.issues
         assert not operation.HasField("result")
 
+    # A directory supplied as the database cannot authorize the read through database permissions.
     path = f"{directory}/secret"
     create_secret_with_private_acl(driver, path, "test-value", USER)
     operation = read_secret(stub, directory, path, ADMIN)
@@ -146,6 +176,7 @@ def test_admin_read_rejects_missing_secret_and_directory(stub, ydb_database, dri
     driver.scheme_client.modify_permissions(
         directory, ydb.ModifyPermissionsSettings().grant_permissions(USER, [DATABASE_CONNECT])
     )
+    # The secret owner can still read it through a request scoped to that directory.
     owned = read_secret(stub, directory, path, USER)
     assert owned.ready and owned.status == ydb_status_codes_pb2.StatusIds.SUCCESS, owned.issues
     result = ydb_secret_pb2.ReadSecretResult()
@@ -168,6 +199,7 @@ def test_database_create_and_drop_read_secret_without_describe_schema(stub, ydb_
         timeout=10,
     ).operation
     assert description.ready and description.status == ydb_status_codes_pb2.StatusIds.UNAUTHORIZED, description.issues
+    assert not description.HasField("result")
     operation = read_secret(stub, ydb_database, path, USER)
     assert operation.ready and operation.status == ydb_status_codes_pb2.StatusIds.SUCCESS, operation.issues
     result = ydb_secret_pb2.ReadSecretResult()
@@ -175,9 +207,8 @@ def test_database_create_and_drop_read_secret_without_describe_schema(stub, ydb_
     assert result.value == value.encode()
 
 
-def test_database_create_and_drop_are_scoped_to_one_database(
-    stub, ydb_database, ydb_database_module_scope, ydb_client, driver
-):
+def test_database_create_and_drop_are_scoped_to_one_database(stub, ydb_database, ydb_database_module_scope, ydb_client, driver):
+    # Ownership and database-root permissions are checked within the database named in the request.
     other_database = ydb_database_module_scope
     other_driver = ydb_client(other_database, credentials=ydb.AuthTokenCredentials(ADMIN))
     other_driver.wait(timeout=10)

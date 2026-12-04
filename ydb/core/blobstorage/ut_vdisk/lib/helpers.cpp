@@ -1585,20 +1585,10 @@ void TDataSnapshot::PutCorresponding(const NKikimr::TLogoBlobID &id, const TStri
 }
 
 void TDataSnapshot::SortAndCheck() {
-    // check that we can work with this data
-    Sort(Data.begin(), Data.end(), TDataSnapshot::TLess());
-
-    TVDiskID disk;
-    TLogoBlobID id;
-    bool start = true;
-    for (const auto &i : Data) {
-        if (start || disk != i.VDiskID) {
-            start = false;
-            disk = i.VDiskID;
-            id = i.Id;
-        } else {
-            Y_ABORT_UNLESS(i.Id != id, "NOT IMPLEMENTED");
-        }
+    const TLess less;
+    Sort(Data.begin(), Data.end(), less);
+    for (size_t i = 1; i < Data.size(); ++i) {
+        Y_ABORT_UNLESS(less(Data[i - 1], Data[i]), "Duplicate blob ID on the same VDisk");
     }
 }
 

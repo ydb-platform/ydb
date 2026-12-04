@@ -2197,41 +2197,16 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         fixture.Rejects(pragma + "SELECT a + b FROM TestTable;", "Integral type implicit bitcast");
     }
 
-    Y_UNIT_TEST(GeneratedSortTiesKeepInputOrder) {
-        TTestFixture fixture(R"(
-            CREATE TABLE TestTable (
-                k Int32 NOT NULL,
-                head_value Int32 GENERATED ALWAYS AS (
-                    ListHead(ListTake(ListSort(AsList(k+2,k+4,k+6,k+8,k+10,k+12),
-                        ($x) -> { RETURN $x % 2; }), 1ul))
-                ) VIRTUAL,
-                shared Int32 GENERATED ALWAYS AS (
-                    (($key, $sorted) -> {
-                        RETURN IF($key > 100, ListLast($sorted), ListHead(ListTake($sorted, 1ul)));
-                    })(k, ListSort(AsList(k+2,k+4,k+6,k+8,k+10,k+12), ($x) -> { RETURN $x % 2; }))
-                ) VIRTUAL,
-                materialized Int32 GENERATED ALWAYS AS (
-                    ListHead(ListTake(ListSort(AsList(k+2,k+4,k+6,k+8,k+10,k+12),
-                        ($x) -> { RETURN $x % 2; }), 1ul))
-                ) STORED,
-                top Int32 GENERATED ALWAYS AS (
-                    ListHead(ListTopSortDesc(AsList(k+2,k+4,k+6,k+8,k+10,k+12), 1ul,
-                        ($x) -> { RETURN $x % 2; }))
-                ) STORED,
-                top_asc Int32 GENERATED ALWAYS AS (
-                    ListHead(ListTopSortAsc(AsList(k+2,k+4,k+6,k+8,k+10,k+12), 1ul,
-                        ($x) -> { RETURN $x % 2; }))
-                ) VIRTUAL,
-                tuple_directions Int32 GENERATED ALWAYS AS (
-                    ListHead(YQL::ListSort(AsList(k+2,k+4,k+1,k+3), AsTuple(FALSE,TRUE),
-                        ($x) -> { RETURN AsTuple($x % 2,$x % 2); }))
-                ) VIRTUAL,
-                PRIMARY KEY (k)
-            );
-        )", "INSERT INTO TestTable (k) VALUES (0), (1);");
-        fixture.Check("SELECT k, head_value FROM TestTable ORDER BY k;", "[[0;[2]];[1;[3]]]");
-        fixture.Check("SELECT k, head_value, shared, materialized, top, top_asc, tuple_directions FROM TestTable ORDER BY k;",
-            "[[0;[2];[2];[2];[2];[2];[1]];[1;[3];[3];[3];[3];[3];[3]]]");
+    Y_UNIT_TEST_TWIN(GeneratedSortRejectsUnspecifiedTies, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        CheckGeneratedColumnsRejected({
+            {GeneratedColumnDDL(R"(
+                ListHead(ListTake(ListSort(AsList(k + 2, k + 4), ($x) -> ($x % 2)), 1ul))
+            )", "", mode), "sort with unspecified tie order"},
+            {GeneratedColumnDDL(R"(
+                ListHead(ListTopSort(AsList(k + 2, k + 4), 1ul, ($x) -> ($x % 2)))
+            )", "", mode), "sort with unspecified tie order"},
+        });
     }
 
     Y_UNIT_TEST_TWIN(GeneratedVariantsAndProjectionsAreRowLocal, Stored) {
@@ -2369,67 +2344,55 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                  [2;["id"];[2];[2];[2u];[2];[3];#;["entry"];#;[2u];[2u]]])");
     }
 
-    Y_UNIT_TEST_TWIN(GeneratedListOperationsPreserveOrder, Stored) {
+    Y_UNIT_TEST_TWIN(GeneratedListOperationsRequireOrder, Stored) {
         const char* mode = Stored ? "STORED" : "VIRTUAL";
         const TString ddl = TStringBuilder() << R"(
             CREATE TABLE TestTable (
                 k Int32 NOT NULL, v Int32,
                 mapped Int32 GENERATED ALWAYS AS (
-                    ListHead(ListReverse(YQL::Map(AsList(k, k + 1), ($x) -> ($x + 10))))
+                    ListHead(ListReverse(ListMap(AsList(k, k + 1), ($x) -> ($x + 10))))
                 ) )" << mode << R"(,
                 filtered Int32 GENERATED ALWAYS AS (
-                    ListHead(ListReverse(YQL::Filter(AsList(k, k + 1, k + 2), ($x) -> ($x != 2))))
+                    ListHead(ListReverse(ListFilter(AsList(k, k + 1, k + 2), ($x) -> ($x != 2))))
                 ) )" << mode << R"(,
                 flattened Int32 GENERATED ALWAYS AS (
-                    ListHead(ListReverse(YQL::FlatMap(AsList(k, k + 2), ($x) -> (AsList($x, $x + 1)))))
+                    ListHead(ListReverse(ListFlatMap(AsList(k, k + 2), ($x) -> (AsList($x, $x + 1)))))
                 ) )" << mode << R"(,
                 optional_map Int32 GENERATED ALWAYS AS (YQL::Map(v, ($x) -> ($x + 10))) )" << mode << R"(,
-                optional_flatmap Int32 GENERATED ALWAYS AS (
-                    ListHead(ListReverse(YQL::FlatMap(v, ($x) -> (AsList($x, $x + 1)))))
-                ) )" << mode << R"(,
                 PRIMARY KEY (k)
             );
         )";
         TTestFixture fixture(ddl, "INSERT INTO TestTable (k,v) VALUES (1,5),(2,NULL);");
-        fixture.Check(R"(
-            SELECT k, mapped, filtered, flattened, optional_map, optional_flatmap FROM TestTable ORDER BY k;
-        )", "[[1;[12];[3];[4];[15];[6]];[2;[13];[4];[5];#;#]]");
+        fixture.Check("SELECT k, mapped, filtered, flattened, optional_map FROM TestTable ORDER BY k;",
+            "[[1;[12];[3];[4];[15]];[2;[13];[4];[5];#]]");
+
+        CheckGeneratedColumnsRejected({
+            {GeneratedColumnDDL("ListHead(ListReverse(YQL::Map(AsList(k, k + 1), ($x) -> ($x + 10))))", "", mode),
+                "list operation with unspecified order"},
+            {GeneratedColumnDDL("ListHead(ListReverse(YQL::Filter(AsList(k, k + 1), ($x) -> ($x != 2))))", "", mode),
+                "list operation with unspecified order"},
+            {GeneratedColumnDDL("ListHead(ListReverse(YQL::FlatMap(a, ($x) -> (AsList($x, $x + 1)))))", "", mode),
+                "list operation with unspecified order"},
+        });
     }
 
-    Y_UNIT_TEST_TWIN(GeneratedDictLookupKeepsFirstValue, Stored) {
+    Y_UNIT_TEST_TWIN(GeneratedDictLookupRequiresConsistentPayload, Stored) {
         const char* mode = Stored ? "STORED" : "VIRTUAL";
-        const TString ddl = TStringBuilder() << R"(
-            CREATE TABLE TestTable (
-                k Int32 NOT NULL, a Int32 NOT NULL, left_key Int32, right_key Int32,
-                literal Int32 GENERATED ALWAYS AS (
-                    DictLookup(AsDict(AsTuple(a, 10), AsTuple(k, 20)), k)
-                ) )" << mode << R"(,
-                typed Int32 GENERATED ALWAYS AS (
-                    DictLookup(YQL::Dict(DictType(Int32, Int32), (a, 10), (k, 20)), k)
-                ) )" << mode << R"(,
-                conditional Int32 GENERATED ALWAYS AS (
-                    DictLookup(IF(k > 0, AsDict(AsTuple(a, 10), AsTuple(k, 20)), AsDict(AsTuple(k, 30))), k)
-                ) )" << mode << R"(,
-                nullable Int32 GENERATED ALWAYS AS (
-                    DictLookup(AsDict(AsTuple(left_key, 10), AsTuple(right_key, 20)), left_key)
-                ) )" << mode << R"(,
-                from_list Int32 GENERATED ALWAYS AS (
-                    DictLookup(ToDict(AsList(AsTuple(left_key, 10), AsTuple(right_key, 20))), left_key)
-                ) )" << mode << R"(,
-                hashed Int32 GENERATED ALWAYS AS (
-                    DictLookup(ToHashedDict(AsList(AsTuple(left_key, 10), AsTuple(right_key, 20))), left_key)
-                ) )" << mode << R"(,
-                PRIMARY KEY (k)
-            );
-        )";
-        TTestFixture fixture(ddl, R"(
-            INSERT INTO TestTable (k, a, left_key, right_key) VALUES
-                (-2, -2, NULL, 7), (-1, -1, NULL, NULL), (1, 1, 5, 5), (2, 3, 5, NULL);
-        )");
-        fixture.Check(R"(
-            SELECT k, literal, typed, conditional, nullable, from_list, hashed FROM TestTable ORDER BY k;
-        )", R"([[-2;[10];[10];[30];[10];[10];[10]];[-1;[10];[10];[30];[10];[10];[10]];
-                 [1;[10];[10];[10];[10];[10];[10]];[2;[20];[20];[20];[10];[10];[10]]])");
+        CheckGeneratedColumnsAccepted({
+            {"DictLookup(AsDict(AsTuple(1, k), AsTuple(2, a)), 1)", ""},
+            {"DictLookup(ToSortedDict(AsList(AsTuple(a, 10), AsTuple(a, 20))), a)", ""},
+        }, mode);
+
+        CheckGeneratedColumnsRejected({
+            {GeneratedColumnDDL("DictLookup(AsDict(AsTuple(k + 1, 10), AsTuple(k, 20)), k)", "", mode),
+                "dictionary literal with potentially duplicate keys"},
+            {GeneratedColumnDDL("DictLookup(YQL::Dict(DictType(Int32, Int32), (k + 1, 10), (k, 20)), k)", "", mode),
+                "dictionary literal with potentially duplicate keys"},
+            {GeneratedColumnDDL("DictLookup(ToDict(AsList(AsTuple(a, 10), AsTuple(a, 20))), a)", "", mode),
+                "hashed dictionary with nullable keys"},
+            {GeneratedColumnDDL("DictLookup(ToHashedDict(AsList(AsTuple(a, 10), AsTuple(a, 20))), a)", "", mode),
+                "hashed dictionary with nullable keys"},
+        });
     }
 
     Y_UNIT_TEST_TWIN(OrderedCollectionsAndLocalAggregatesAreRowDeterministic, Stored) {
@@ -2467,32 +2430,18 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         )", "DictKeys");
     }
 
-    Y_UNIT_TEST_TWIN(GeneratedFloatAggregatesPreserveNanPayload, Stored) {
+    Y_UNIT_TEST_TWIN(GeneratedFloatAggregatesWithBackendDependentNaNRejected, Stored) {
         const char* mode = Stored ? "STORED" : "VIRTUAL";
-        const TString ddl = TStringBuilder() << R"(
-            CREATE TABLE TestTable (
-                k Int32 NOT NULL, lhs Double, rhs Double,
-                minimum String GENERATED ALWAYS AS (ToBytes(YQL::AggrMin(lhs, rhs))) )" << mode << R"(,
-                maximum String GENERATED ALWAYS AS (ToBytes(YQL::AggrMax(lhs, rhs))) )" << mode << R"(,
-                list_minimum String GENERATED ALWAYS AS (ToBytes(ListMin(AsList(lhs, rhs)))) )" << mode << R"(,
-                list_maximum String GENERATED ALWAYS AS (ToBytes(ListMax(AsList(lhs, rhs)))) )" << mode << R"(,
-                PRIMARY KEY (k)
-            );
-        )";
-        TTestFixture fixture(ddl);
-        for (const auto* useLlvm : {"true", "false"}) {
-            const TString pragma = TStringBuilder() << "PRAGMA ydb.UseLlvm = \"" << useLlvm << "\";\n";
-            fixture.Exec(pragma + R"(
-                $first = FromBytes("\x01\x00\x00\x00\x00\x00\xf8\x7f", Double);
-                $second = FromBytes("\x02\x00\x00\x00\x00\x00\xf8\x7f", Double);
-                UPSERT INTO TestTable (k, lhs, rhs) VALUES (1, $first, $second), (2, $second, $first);
-            )");
-            fixture.Check(pragma + R"(
-                SELECT k, ToBytes(lhs) != ToBytes(rhs), minimum = ToBytes(lhs), maximum = ToBytes(lhs),
-                    list_minimum = ToBytes(lhs), list_maximum = ToBytes(lhs)
-                FROM TestTable ORDER BY k;
-            )", "[[1;[%true];[%true];[%true];[%true];[%true]];[2;[%true];[%true];[%true];[%true];[%true]]]");
-        }
+        CheckGeneratedColumnsRejected({
+            {GeneratedColumnDDL("CAST(YQL::AggrMin(CAST(k AS Float), CAST(a AS Float)) AS Int32)", "", mode),
+                "floating-point aggregate"},
+            {GeneratedColumnDDL("CAST(YQL::AggrMax(CAST(k AS Double), CAST(a AS Double)) AS Int32)", "", mode),
+                "floating-point aggregate"},
+            {GeneratedColumnDDL("CAST(ListMin(AsList(CAST(k AS Float), CAST(a AS Float))) AS Int32)", "", mode),
+                "floating-point aggregate"},
+            {GeneratedColumnDDL("CAST(ListMax(AsList(CAST(k AS Double), CAST(a AS Double))) AS Int32)", "", mode),
+                "floating-point aggregate"},
+        });
     }
 
     Y_UNIT_TEST_TWIN(GeneratedStringAndDigestFunctionsAreRowLocal, Stored) {
@@ -2843,27 +2792,17 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         const char* mode = Stored ? "STORED" : "VIRTUAL";
         auto appConfig = GeneratedColumnsPgAppConfig();
         appConfig.MutableFeatureFlags()->SetEnableTablePgTypes(true);
-        const auto makeTable = [&](TStringBuf name, int sortKey, int topKey) -> TString {
-            return TStringBuilder() << "CREATE TABLE " << name << R"((
-                k Int32 NOT NULL,
-                lhs PgText,
-                rhs PgText,
+        const TString ddl = TStringBuilder() << R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL, lhs PgText, rhs PgText,
                 sorted Int32 GENERATED ALWAYS AS (
-                    ListHead(ListSort(AsList(AsTuple(k + 1, lhs), AsTuple(k, rhs)),
-                        ($x) -> { RETURN $x.)" << sortKey << R"(; })).0
-                ) )" << mode << R"(,
-                top Int32 GENERATED ALWAYS AS (
-                    ListHead(ListTopSort(AsList(AsTuple(k + 1, lhs), AsTuple(k, rhs)), 1ul,
-                        ($x) -> { RETURN $x.)" << topKey << R"(; })).0
+                    ListHead(ListSort(AsList(AsTuple(k + 1, lhs), AsTuple(k, rhs)), ($x) -> ($x.1))).0
                 ) )" << mode << R"(,
                 PRIMARY KEY (k)
-            );)";
-        };
-        TTestFixture fixture(makeTable("TestTable", 0, 0), "UPSERT INTO TestTable (k) VALUES (1);", appConfig);
-        fixture.Check("SELECT sorted, top FROM TestTable;", "[[[1];[1]]]");
-        fixture.Exec(makeTable("PgSortKey", 1, 1));
-        fixture.Exec("INSERT INTO PgSortKey (k, lhs, rhs) VALUES (1, 'a'pt, 'z'pt);");
-        fixture.Check("SELECT sorted, top FROM PgSortKey;", "[[[2];[2]]]");
+            );
+        )";
+        TTestFixture fixture(ddl, "INSERT INTO TestTable (k, lhs, rhs) VALUES (1, 'a'pt, 'z'pt);", appConfig);
+        fixture.Check("SELECT sorted FROM TestTable;", "[[[2]]]");
     }
 
     Y_UNIT_TEST_TWIN(PgComparisonsAndCollectionsAreRowDeterministic, Stored) {

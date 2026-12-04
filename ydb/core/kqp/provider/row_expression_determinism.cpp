@@ -9,8 +9,10 @@
 #include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/core/yql_type_annotation.h>
+#include <yql/essentials/public/udf/udf_data_type.h>
 
 #include <util/string/builder.h>
+#include <util/string/cast.h>
 
 #include <algorithm>
 
@@ -216,6 +218,150 @@ bool HasSpecifiedOrder(const TExprNode& node) {
     }
     return dict.IsCallable("EmptyDict") || (dict.IsCallable("AsDict") && dict.ChildrenSize() <= 1)
         || (dict.IsCallable("Dict") && dict.ChildrenSize() <= 2);
+}
+
+bool MayHaveObservableSortTies(const TExprNode& node) {
+    const auto& key = node.Tail();
+    if (!IsIdentityLambda(key)) {
+        return true;
+    }
+
+    const auto* type = key.Tail().GetTypeAnn().Get();
+    if (!type || type->GetKind() != ETypeAnnotationKind::Data) {
+        return true;
+    }
+
+    const auto slot = type->Cast<TDataExprType>()->GetSlot();
+    return !IsDataTypeIntegral(slot) && slot != EDataSlot::Bool && slot != EDataSlot::String && slot != EDataSlot::Utf8;
+}
+
+std::optional<TString> LiteralDictKey(const TExprNode& node) {
+    const auto& key = node.IsCallable("Just") ? node.Head() : node;
+    if (!NNodes::TCoDataCtor::Match(&key) || key.ChildrenSize() != 1 || !key.Head().IsAtom()) {
+        return std::nullopt;
+    }
+
+    const auto value = key.Head().Content();
+    if (key.IsCallable({"String", "Utf8"})) {
+        return TString(value);
+    }
+
+    const auto* type = key.GetTypeAnn().Get();
+    if (type && type->GetKind() == ETypeAnnotationKind::Data) {
+        const auto slot = type->Cast<TDataExprType>()->GetSlot();
+        i64 signedKey;
+        ui64 unsignedKey;
+        if (IsDataTypeIntegral(slot) && IsDataTypeSigned(slot) && TryFromString(value, signedKey)) {
+            return ToString(signedKey);
+        }
+        if (IsDataTypeIntegral(slot) && IsDataTypeUnsigned(slot) && TryFromString(value, unsignedKey)) {
+            return ToString(unsignedKey);
+        }
+    }
+    return std::nullopt;
+}
+
+bool DictLiteralCanChooseDifferentPayload(TConstArrayRef<TExprNode::TPtr> pairs) {
+    if (pairs.size() < 2) {
+        return false;
+    }
+
+    // Lookup can fold to a later matching key while the runtime retains the first.
+    THashSet<TString> keys;
+    return std::any_of(pairs.begin(), pairs.end(), [&](const auto& pair) {
+        const auto key = LiteralDictKey(pair->Head());
+        return !key || !keys.insert(*key).second;
+    }) && std::any_of(pairs.begin() + 1, pairs.end(), [&](const auto& pair) {
+        return pair->Child(1) != pairs.front()->Child(1);
+    });
+}
+
+bool HasFixedOptionalKey(const TTypeAnnotationNode& type) {
+    if (type.GetKind() != ETypeAnnotationKind::Optional) {
+        return false;
+    }
+    const auto& key = RemoveOptionality(type);
+    if (key.GetKind() != ETypeAnnotationKind::Data) {
+        return false;
+    }
+
+    switch (key.Cast<TDataExprType>()->GetSlot()) {
+#define FIXED_KEY_CASE(type, layout) case NUdf::TDataType<type>::Slot:
+        KNOWN_FIXED_VALUE_TYPES(FIXED_KEY_CASE)
+#undef FIXED_KEY_CASE
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool HashDictCanReplaceNullPayload(const TExprNode& node, const TDictExprType& type) {
+    if (!HasFixedOptionalKey(*type.GetKeyType())) {
+        return false;
+    }
+
+    // Later settings override earlier ones.
+    bool hashed = false;
+    bool single = false;
+    for (const auto& setting : node.Tail().Children()) {
+        if (setting->IsAtom("Sorted")) {
+            hashed = false;
+        } else if (setting->IsAtom("Hashed")) {
+            hashed = true;
+        } else if (setting->IsAtom("Auto")) {
+            hashed = SelectDictType(EDictType::Auto, type.GetKeyType()) == EDictType::Hashed;
+        } else if (setting->IsAtom({"Many", "One"})) {
+            single = setting->IsAtom("One");
+        }
+    }
+    return hashed && single;
+}
+
+TStringBuf UnsupportedResolvedOperation(const TExprNode& node) {
+    const auto* type = node.GetTypeAnn().Get();
+    if (!type) {
+        return {};
+    }
+
+    if (node.IsCallable({"Map", "FlatMap", "Filter"}) && RemoveAllOptionals(type)->GetKind() == ETypeAnnotationKind::List) {
+        return "list operation with unspecified order";
+    }
+
+    if (node.IsCallable({"Top", "TopSort"}) && MayHaveObservableSortTies(node)) {
+        return "sort with unspecified tie order";
+    }
+    // Take can turn a stable Sort into TopSort during optimization.
+    if (node.IsCallable("Take") && FindNode(node.HeadPtr(), [](const TExprNode::TPtr& input) {
+        return input->IsCallable("Sort") && MayHaveObservableSortTies(*input);
+    })) {
+        return "limit over sort with unspecified tie order";
+    }
+
+    if (node.IsCallable({"AggrMin", "AggrMax"})) {
+        const auto* data = RemoveAllOptionals(type);
+        if (data->GetKind() == ETypeAnnotationKind::Data) {
+            const auto slot = data->Cast<TDataExprType>()->GetSlot();
+            if (slot == EDataSlot::Float || slot == EDataSlot::Double) {
+                return "floating-point aggregate with backend-dependent NaN selection";
+            }
+        }
+    }
+
+    if (type->GetKind() == ETypeAnnotationKind::Dict) {
+        const auto& dict = *type->Cast<TDictExprType>();
+        if (dict.GetPayloadType()->GetKind() == ETypeAnnotationKind::Void) {
+            return {};
+        }
+        if ((node.IsCallable("AsDict") && DictLiteralCanChooseDifferentPayload(node.Children()))
+            || (node.IsCallable("Dict") && DictLiteralCanChooseDifferentPayload(node.Children().subspan(1))))
+        {
+            return "dictionary literal with potentially duplicate keys";
+        }
+        if (node.IsCallable("ToDict") && HashDictCanReplaceNullPayload(node, dict)) {
+            return "hashed dictionary with nullable keys and single payloads";
+        }
+    }
+    return {};
 }
 
 bool ConsumesOnlyCollectionSize(const TExprNode& node) {
@@ -611,7 +757,9 @@ TRowExpressionFinding CheckResolvedRowExpression(const TExprNode& body, const TT
         {
             finding = {EResult::ContainsNonRepeatableOperation, &node, "side effects"};
         } else if (!finding.Node) {
-            if (!IsDeterministicRowPgOperation(node)) {
+            if (const auto operation = UnsupportedResolvedOperation(node); !operation.empty()) {
+                finding = {EResult::Unknown, &node, TString(operation)};
+            } else if (!IsDeterministicRowPgOperation(node)) {
                 finding = {EResult::Unknown, &node, TStringBuilder() << "PostgreSQL operation " << node.Content()};
             } else if (IsUdf(node) && ClassifyRowUdf(node, types, registry) == ERowUdfDeterminism::Unknown) {
                 finding = {EResult::Unknown, &node, TStringBuilder() << "UDF " << GetUdfName(node)};

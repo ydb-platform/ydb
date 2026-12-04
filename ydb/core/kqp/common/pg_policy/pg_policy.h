@@ -11,8 +11,6 @@ namespace NKikimr::NKqp {
 
 bool IsPgCallable(TStringBuf name);
 
-bool ContainsPgType(const NYql::TTypeAnnotationNode& type);
-
 bool ValidateOptimizedKqpPgTypes(const NYql::TExprNode::TPtr& root, NYql::TExprContext& ctx);
 
 NYql::TTypeAnnCallableFactory CreateKqpTypeAnnCallableFactory(NYql::TTypeAnnotationContext& types, bool disablePgCompatibility);

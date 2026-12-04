@@ -29,11 +29,12 @@ namespace NKikimr {
 
         TIntrusivePtr<TSyncerContext> SyncerCtx;
         TIntrusivePtr<TBlobStorageGroupInfo> GInfo;
-        enum class EPhase { Gathering, Draining, Restarting };
+        enum class EPhase { Gathering, Replaying, Cancelling };
         EPhase Phase = EPhase::Gathering;
         THashMap<TActorId, TVDiskIdShort> Proxies;
         THashMap<TVDiskIdShort, TRecoveredPeer> RecoveredPeers;
         TBlobStorageGroupInfo::TGroupVDisks Baselines;
+        TBlobStorageGroupInfo::TGroupVDisks Committed;
         TIntrusivePtr<TBlobStorageGroupInfo> NextGroup;
         const TActorId CommitterId;
         const TActorId NotifyId;
@@ -67,6 +68,7 @@ namespace NKikimr {
             }
             Phase = EPhase::Gathering;
             Baselines = TBlobStorageGroupInfo::TGroupVDisks(&GInfo->GetTopology());
+            Committed = TBlobStorageGroupInfo::TGroupVDisks(&GInfo->GetTopology());
             const ui32 selfDomain = GInfo->GetFailDomainOrderNumber(SyncerCtx->VCtx->ShortSelfVDisk);
             for (const auto& disk : GInfo->GetVDisks()) {
                 const auto vdisk = GInfo->GetVDiskId(disk.OrderNumber);
@@ -77,92 +79,101 @@ namespace NKikimr {
             Become(&TThis::FullSyncStateFunc);
         }
 
+        bool HasQuorum(const TBlobStorageGroupInfo::TGroupVDisks& disks) const {
+            return GInfo->Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc
+                ? TMirror3dcWriteQuorumChecker::CheckQuorumForFullSync(*GInfo, disks)
+                : GInfo->GetQuorumChecker().CheckQuorumForGroup(disks);
+        }
+
         void Handle(TEvFullSyncBaselineReady::TPtr& ev, const TActorContext& ctx) {
             auto it = Proxies.find(ev->Sender);
-            if (Phase != EPhase::Gathering || it == Proxies.end()) {
+            if (Phase == EPhase::Cancelling || it == Proxies.end()) {
+                return;
+            }
+            if (Phase == EPhase::Replaying) {
+                ctx.Send(ev->Sender, new TEvDrainFullSyncTail);
                 return;
             }
             Baselines |= TBlobStorageGroupInfo::TGroupVDisks(&GInfo->GetTopology(), it->second);
-            const bool quorum = GInfo->Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc
-                ? TMirror3dcWriteQuorumChecker::CheckQuorumForFullSync(*GInfo, Baselines)
-                : GInfo->GetQuorumChecker().CheckQuorumForGroup(Baselines);
-            if (quorum) {
-                Phase = EPhase::Draining;
+            if (HasQuorum(Baselines)) {
+                // These baselines are already in Hull. Later peers can finish replay independently.
+                Phase = EPhase::Replaying;
                 for (const auto& [proxy, disk] : Proxies) {
                     if (Baselines[GInfo->GetOrderNumber(disk)]) {
                         ctx.Send(proxy, new TEvDrainFullSyncTail);
-                    } else {
-                        ctx.Send(proxy, new TEvCancelFullSyncJob);
                     }
                 }
             }
         }
 
-        void RestartAfterDrain(const TActorContext& ctx) {
-            if (Phase != EPhase::Restarting) {
-                Phase = EPhase::Restarting;
-                for (auto& [disk, peer] : RecoveredPeers) {
-                    if (peer.Tail) {
-                        Proxies.emplace(std::exchange(peer.Tail, {}), disk);
-                    }
-                }
-                for (const auto& [proxy, _] : Proxies) {
-                    ctx.Send(proxy, new TEvCancelFullSyncJob);
-                }
+        void FinishIfDrained(const TActorContext& ctx) {
+            if (!Proxies.empty()) {
+                return;
+            }
+            if (NextGroup) {
+                RunFullSync(ctx);
+            } else {
+                CallOsiris(ctx);
             }
         }
 
-        void ProxyDone(const TActorId& proxy, bool committed, const TActorContext& ctx) {
-            auto it = Proxies.find(proxy);
+        void CancelOutstandingJobs(const TActorContext& ctx) {
+            Phase = EPhase::Cancelling;
+            for (const auto& [proxy, _] : Proxies) {
+                ctx.Send(proxy, new TEvCancelFullSyncJob);
+            }
+            FinishIfDrained(ctx);
+        }
+
+        void Handle(TEvSyncerFullSyncedWithPeer::TPtr& ev, const TActorContext& ctx) {
+            auto it = Proxies.find(ev->Sender);
+            if (it == Proxies.end()) {
+                return;
+            }
+            const auto& msg = *ev->Get();
+            auto& peer = RecoveredPeers[msg.VDiskId];
+            peer.State = msg.State;
+            peer.FullSyncGeneration = msg.VDiskId.GroupGeneration;
+            if (Phase == EPhase::Cancelling && msg.Tail) {
+                // A cancelled live tail acknowledges its outstanding work with TEvGone.
+                return;
+            }
+            Proxies.erase(it);
+            if (Phase == EPhase::Cancelling) {
+                FinishIfDrained(ctx);
+                return;
+            }
+            peer.Tail = msg.Tail;
+            Committed |= TBlobStorageGroupInfo::TGroupVDisks(&GInfo->GetTopology(), msg.VDiskId);
+            if (HasQuorum(Committed)) {
+                CancelOutstandingJobs(ctx);
+            }
+        }
+
+        void Handle(TEvents::TEvGone::TPtr& ev, const TActorContext& ctx) {
+            auto it = Proxies.find(ev->Sender);
             if (it == Proxies.end()) {
                 return;
             }
             const auto disk = it->second;
             Proxies.erase(it);
-            if (Phase == EPhase::Gathering) {
-                // A ready job lost its speculative coverage before the quorum was selected.
+            if (Phase == EPhase::Cancelling) {
+                FinishIfDrained(ctx);
+            } else {
                 Baselines -= TBlobStorageGroupInfo::TGroupVDisks(&GInfo->GetTopology(), disk);
                 StartProxy(disk, ctx);
-                return;
             }
-            if (Phase == EPhase::Draining && Baselines[GInfo->GetOrderNumber(disk)] && !committed) {
-                // Start another quorum round, including peers that were cancelled during selection.
-                RestartAfterDrain(ctx);
-            }
-            if (Proxies.empty()) {
-                if (Phase == EPhase::Restarting) {
-                    RunFullSync(ctx);
-                } else {
-                    CallOsiris(ctx);
-                }
-            }
-        }
-
-        void Handle(TEvSyncerFullSyncedWithPeer::TPtr& ev, const TActorContext& ctx) {
-            const auto& msg = *ev->Get();
-            auto& peer = RecoveredPeers[msg.VDiskId];
-            peer.State = msg.State;
-            peer.FullSyncGeneration = msg.VDiskId.GroupGeneration;
-            if (Phase == EPhase::Draining) {
-                peer.Tail = msg.Tail;
-            } else if (msg.Tail) {
-                // Its cancellation will complete with TEvGone.
-                return;
-            }
-            ProxyDone(ev->Sender, true, ctx);
-        }
-
-        void Handle(TEvents::TEvGone::TPtr& ev, const TActorContext& ctx) {
-            ProxyDone(ev->Sender, false, ctx);
         }
 
         void HandleDuringFullSync(TEvVGenerationChange::TPtr& ev, const TActorContext& ctx) {
             if (ev->Get()->NewInfo->GroupGeneration > (NextGroup ? NextGroup : GInfo)->GroupGeneration) {
                 NextGroup = ev->Get()->NewInfo;
-                RestartAfterDrain(ctx);
-                if (Proxies.empty()) {
-                    RunFullSync(ctx);
+                for (auto& [disk, peer] : RecoveredPeers) {
+                    if (peer.Tail) {
+                        Proxies.emplace(std::exchange(peer.Tail, {}), disk);
+                    }
                 }
+                CancelOutstandingJobs(ctx);
             }
         }
 
@@ -277,6 +288,7 @@ namespace NKikimr {
             , SyncerCtx(sc)
             , GInfo(info)
             , Baselines(&info->GetTopology())
+            , Committed(&info->GetTopology())
             , CommitterId(committerId)
             , NotifyId(notifyId)
             , Guid(guid)

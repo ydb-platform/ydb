@@ -15,6 +15,7 @@ namespace NKikimr {
 
     struct TEvFullSyncBaselineReady : TEventLocal<TEvFullSyncBaselineReady, TEvBlobStorage::EvFullSyncBaselineReady> {};
     struct TEvCancelFullSyncJob : TEventLocal<TEvCancelFullSyncJob, TEvBlobStorage::EvCancelFullSyncJob> {};
+    // A quorum has copied its baselines. Replay any staged prefix and commit this peer's checkpoint.
     struct TEvDrainFullSyncTail : TEventLocal<TEvDrainFullSyncTail, TEvBlobStorage::EvDrainFullSyncTail> {};
 
     struct TEvFullSyncTailCommitted : TEventLocal<TEvFullSyncTailCommitted, TEvBlobStorage::EvFullSyncTailCommitted> {

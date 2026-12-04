@@ -38,7 +38,7 @@ namespace NKikimr {
         const TActorId CommitterId;
         const TActorId NotifyId;
         TActorId Job;
-        std::unique_ptr<TSyncerJobTask> CompletedBaseline;
+        std::unique_ptr<TSyncerJobTask> FinishedTask;
         TActorId Scheduler;
         bool BaselineReady = false;
         bool TailCommitted = false;
@@ -82,14 +82,14 @@ namespace NKikimr {
                 FinishStopped(ctx);
             } else if (TailCommitted) {
                 // A disconnected tail can finish before the scheduler takes ownership.
-                CompletedBaseline = std::move(task);
+                FinishedTask = std::move(task);
             } else if (BaselineReady) {
                 FinishStopped(ctx);
             } else if (!good) {
                 RerunTaskAfterTimeout(ctx);
             } else {
                 // A serial peer has no speculative tail. Its complete baseline can join the quorum.
-                CompletedBaseline = std::move(task);
+                FinishedTask = std::move(task);
                 ReportBaseline(ctx);
             }
         }
@@ -105,7 +105,7 @@ namespace NKikimr {
             if (Job) {
                 ctx.Send(Job, new TEvAdoptFullSyncTail);
             } else {
-                ctx.Send(Scheduler, new TEvSyncerJobDone(std::move(CompletedBaseline)));
+                ctx.Send(Scheduler, new TEvSyncerJobDone(std::move(FinishedTask)));
                 Die(ctx);
             }
         }
@@ -125,7 +125,7 @@ namespace NKikimr {
             if (Stopping) {
                 return;
             }
-            if (CompletedBaseline) {
+            if (FinishedTask) {
                 Commit(ctx);
             } else {
                 Y_ABORT_UNLESS(Job && BaselineReady);
@@ -171,7 +171,7 @@ namespace NKikimr {
         ////////////////////////////////////////////////////////////////////////
         void Commit(const TActorContext &ctx) {
             YDB_LOG_DEBUG_CTX(ctx, VDISKP(SyncerCtx->VCtx->VDiskLogPrefix, "TSyncerRLDFullSyncProxyActor(%s): Commit", TargetVDiskId.ToString().data()));
-            auto msg = TEvSyncerCommit::Remote(TargetVDiskId, CompletedBaseline->GetCurrent());
+            auto msg = TEvSyncerCommit::Remote(TargetVDiskId, FinishedTask->GetCurrent());
             ctx.Send(CommitterId, msg.release());
             Become(&TThis::WaitForCommitStateFunc);
         }
@@ -179,7 +179,7 @@ namespace NKikimr {
         void Handle(TEvSyncerCommitDone::TPtr &ev, const TActorContext &ctx) {
             Y_UNUSED(ev);
             YDB_LOG_DEBUG_CTX(ctx, VDISKP(SyncerCtx->VCtx->VDiskLogPrefix, "TSyncerRLDFullSyncProxyActor(%s): FINISH", TargetVDiskId.ToString().data()));
-            ctx.Send(NotifyId, new TEvSyncerFullSyncedWithPeer(TargetVDiskId, CompletedBaseline->GetCurrent()));
+            ctx.Send(NotifyId, new TEvSyncerFullSyncedWithPeer(TargetVDiskId, FinishedTask->GetCurrent()));
             Die(ctx);
         }
 

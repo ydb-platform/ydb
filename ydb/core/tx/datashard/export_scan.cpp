@@ -232,9 +232,8 @@ public:
         }
 
         PassAway();
-        auto result = MakeHolder<TExportScanProduct>(outcome, Error, Stats->BytesRead, Stats->Rows);
-        result->DataDigest = std::move(DataDigest);
-        return result.Release();
+        return new TExportScanProduct(
+            outcome, Error, Stats->BytesRead, Stats->Rows, std::move(DataDigest));
     }
 
     bool OnUnhandledException(const std::exception& exc) override {

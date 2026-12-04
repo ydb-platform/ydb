@@ -866,13 +866,9 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
             PassAway();
         } else {
             if (success) {
-                auto event = MakeHolder<TEvDataShard::TEvChangeS3UploadStatus>(
-                    this->SelfId(), TxId, TS3Upload::EStatus::Complete, std::move(Parts));
-                if (DataDigest) {
-                    event->PendingDataDigest.SetUploadId(*UploadId);
-                    event->PendingDataDigest.SetDigest(std::move(DataDigest));
-                }
-                this->Send(DataShard, std::move(event));
+                this->Send(DataShard, new TEvDataShard::TEvChangeS3UploadStatus(
+                    this->SelfId(), TxId, TS3Upload::EStatus::Complete, std::move(Parts),
+                    *UploadId, std::move(DataDigest)));
             } else {
                 this->Send(DataShard, new TEvDataShard::TEvChangeS3UploadStatus(this->SelfId(), TxId,
                     TS3Upload::EStatus::Abort, *Error));

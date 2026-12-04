@@ -88,11 +88,17 @@ struct TExportScanProduct: public IDestructable {
     ui64 RowsRead;
     TString DataDigest;
 
-    explicit TExportScanProduct(EExportOutcome outcome, TString error, ui64 bytes, ui64 rows)
+    explicit TExportScanProduct(
+        EExportOutcome outcome,
+        TString error,
+        ui64 bytes,
+        ui64 rows,
+        TString dataDigest = {})
         : Outcome(outcome)
         , Error(std::move(error))
         , BytesRead(bytes)
         , RowsRead(rows)
+        , DataDigest(std::move(dataDigest))
     {
     }
 

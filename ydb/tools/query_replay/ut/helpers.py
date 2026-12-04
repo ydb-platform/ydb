@@ -35,6 +35,35 @@ TABLE_T1 = {
     'KeyColunmNames': ['id'],  # matches TKqpTableMetadataProto typo
 }
 
+# Global sync secondary index on `val` (Type/State = TIndexDescription::EType/EIndexState).
+TABLE_T1_INDEXED = {
+    **TABLE_T1,
+    'Indexes': [{
+        'Name': 'idx_val',
+        'Type': 0,  # GlobalSync
+        'State': 1,  # Ready
+        'SchemaVersion': 1,
+        'LocalPathId': 2,
+        'PathOwnerId': 1,
+        'KeyColumns': ['val'],
+    }],
+    'SecondaryGlobalIndexMetadata': [{
+        'DoesExist': True,
+        'Cluster': 'local',
+        'Name': '/Root/t1/idx_val/indexImplTable',
+        'PathId': {'OwnerId': 1, 'TableId': 2},
+        'SchemaVersion': 1,
+        'Kind': 1,
+        'Columns': [
+            {'Name': 'val', 'Id': 1, 'Type': 'Uint64', 'TypeId': 4, 'NotNull': False},
+            {'Name': 'id', 'Id': 2, 'Type': 'Uint64', 'TypeId': 4, 'NotNull': True},
+        ],
+        'KeyColunmNames': ['val', 'id'],
+    }],
+}
+
+INDEX_IMPL = '/Root/t1/idx_val/indexImplTable'
+
 GUC_MARKER_USER = 'qr_guc_user'
 
 # Marker only in session_settings once (avoids inflated counts from one dump).

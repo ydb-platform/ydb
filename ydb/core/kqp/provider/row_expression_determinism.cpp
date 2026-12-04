@@ -3,6 +3,8 @@
 
 #include <yql/essentials/core/expr_nodes/yql_expr_nodes.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
+#include <yql/essentials/core/yql_expr_type_annotation.h>
+#include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/core/yql_type_annotation.h>
 #include <yql/essentials/minikql/mkql_function_registry.h>
 
@@ -55,11 +57,11 @@ bool IsReviewedCallable(const TExprNode& node) {
         "StartsWith", "EndsWith", "StringContains", "ByteAt", "Find", "ToBytes", "FromBytes",
 
         // Optional values, casts and type descriptors
-        "If", "IfStrict", "IfPresent", "Exists", "Coalesce", "NullIf", "Unwrap", "Just", "Nothing", "Null", "Void",
+        "If", "IfStrict", "IfPresent", "Exists", "Coalesce", "NullIf", "Just", "Nothing", "Null", "Void",
         "SafeCast", "StrictCast", "BitCast", "Convert", "Decimal", "DataType", "PgType", "NullType", "VoidType",
         "OptionalType", "ListType", "DictType", "TupleType", "StructType", "VariantType", "CallableType", "ResourceType",
         "TypeOf", "ListItemType", "DictKeyType", "DictPayloadType", "OptionalItemType", "TupleElementType",
-        "StructMemberType", "EnsureType", "EnsureConvertibleTo", "EnsureTupleSize", "Ensure", "EnsureWarn",
+        "StructMemberType", "EnsureType", "EnsureConvertibleTo", "EnsureTupleSize",
 
         // Constructors, projections and local collections
         "AsTuple", "AsStruct", "AsStructUnordered", "AsList", "AsListMayWarn", "AsListStrict", "List",
@@ -116,8 +118,7 @@ bool HasDefaultUdfConfiguration(const TExprNode& node) {
 bool IsTrustedUdf(const TExprNode& node, TStringBuf name, const TTypeAnnotationContext* types) {
     static const THashSet<TStringBuf> methods = {
         "Unicode.ToLower",
-        "Json2.Parse", "Json2.CompilePath", "Json2.SqlExists", "Json2.SqlTryExists",
-        "Json2.JsonDocumentSqlExists", "Json2.JsonDocumentSqlTryExists", "Json2.DoubleAsJsonNode",
+        "Json2.Parse", "Json2.SqlExists", "Json2.JsonDocumentSqlExists", "Json2.DoubleAsJsonNode",
         "Json2.Utf8AsJsonNode", "Json2.BoolAsJsonNode", "Json2.JsonAsJsonNode",
     };
 
@@ -141,6 +142,77 @@ TStringBuf GetUdfName(const TExprNode& node) {
 
 bool IsUdf(const TExprNode& node) {
     return node.IsCallable({"SqlCall", "Udf", "ScriptUdf"});
+}
+
+bool HasErrorHandler(const TExprNode& node, size_t index) {
+    return index < node.ChildrenSize() && node.Child(index)->IsAtom("Error");
+}
+
+bool JsonValueErrorDefaultMayFail(const TExprNode& node) {
+    const auto result = node.GetTypeAnn();
+    if (!result || node.ChildrenSize() <= NNodes::TCoJsonValue::idx_OnError) {
+        return false;
+    }
+
+    const auto fallback = node.Child(NNodes::TCoJsonValue::idx_OnError)->GetTypeAnn();
+    return fallback && fallback->GetKind() != ETypeAnnotationKind::Null
+        && (CastResult<false>(RemoveOptionalType(fallback), RemoveOptionalType(result)) & NKikimr::NUdf::ECastOptions::MayFail);
+}
+
+TStringBuf JsonErrorOperation(const TExprNode& node) {
+    using namespace NNodes;
+
+    if (node.ChildrenSize() > TCoJsonQueryBase::idx_JsonPath) {
+        const auto& path = *node.Child(TCoJsonQueryBase::idx_JsonPath);
+        if (!path.IsCallable("Utf8") || path.ChildrenSize() != 1 || !path.Head().IsAtom()) {
+            return "non-literal JSON path";
+        }
+    }
+
+    if (node.IsCallable("JsonExists") && node.ChildrenSize() == TCoJsonExists::idx_OnError) {
+        return "JSON_EXISTS ERROR ON ERROR";
+    }
+    if (node.IsCallable("JsonValue")) {
+        if (HasErrorHandler(node, TCoJsonValue::idx_OnEmptyMode)) {
+            return "JSON_VALUE ERROR ON EMPTY";
+        }
+        if (HasErrorHandler(node, TCoJsonValue::idx_OnErrorMode)) {
+            return "JSON_VALUE ERROR ON ERROR";
+        }
+        if (JsonValueErrorDefaultMayFail(node)) {
+            return "JSON_VALUE DEFAULT ON ERROR conversion";
+        }
+    }
+    if (node.IsCallable("JsonQuery")) {
+        if (HasErrorHandler(node, TCoJsonQuery::idx_OnEmpty)) {
+            return "JSON_QUERY ERROR ON EMPTY";
+        }
+        if (HasErrorHandler(node, TCoJsonQuery::idx_OnError)) {
+            return "JSON_QUERY ERROR ON ERROR";
+        }
+    }
+
+    return {};
+}
+
+TStringBuf ErrorOperation(const TExprNode& node) {
+    if (node.IsCallable("EnsureWarn")) {
+        return "Ensure";
+    }
+    if (node.IsCallable({"Unwrap", "Ensure", "RaiseError", "Error", "FailMe"})) {
+        return node.Content();
+    }
+    if (node.IsCallable({"SqlCall", "Udf"})) {
+        const auto name = GetUdfName(node);
+        if (name == "Json2.CompilePath" || name == "Json2.SqlTryExists" || name == "Json2.JsonDocumentSqlTryExists") {
+            return name;
+        }
+    }
+    if (NNodes::TCoJsonQueryBase::Match(&node)) {
+        return JsonErrorOperation(node);
+    }
+
+    return {};
 }
 
 bool HasUnreviewedPgOverload(const TExprNode& node) {
@@ -294,16 +366,35 @@ private:
 TRowExpressionFinding AnalyzeRowExpression(const TExprNode& body, const TExprNode& rowArg,
     const TTypeAnnotationContext* types)
 {
+    TRowExpressionFinding finding;
+    VisitExpr(body, [&](const TExprNode& node) {
+        if (finding.Node) {
+            return false;
+        }
+        if (const auto operation = ErrorOperation(node); !operation.empty()) {
+            finding = {EResult::ContainsErrorOperation, &node, TString(operation)};
+            return false;
+        }
+        return true;
+    });
+    if (finding.Node) {
+        return finding;
+    }
+
     return TRowExpressionAnalyzer(rowArg, types).Analyze(body);
 }
 
 TRowExpressionFinding CheckResolvedRowExpression(const TExprNode& body, const TTypeAnnotationContext* types) {
     TRowExpressionFinding finding;
     VisitExpr(body, [&](const TExprNode& node) {
-        if (finding.Result == EResult::ContainsNonRepeatableOperation) {
+        if (finding.Result >= EResult::ContainsNonRepeatableOperation) {
             return false;
         }
 
+        if (const auto operation = ErrorOperation(node); !operation.empty()) {
+            finding = {EResult::ContainsErrorOperation, &node, TString(operation)};
+            return false;
+        }
         if (const auto operation = NonRepeatableOperation(node); !operation.empty()) {
             finding = {EResult::ContainsNonRepeatableOperation, &node, TString(operation)};
         } else if (node.HasSideEffects() && std::none_of(node.Children().begin(), node.Children().end(),
@@ -329,11 +420,13 @@ bool ReportGeneratedColumnDeterminism(const TRowExpressionFinding& finding, TStr
     }
 
     TStringBuilder message;
-    message << "Generated column " << columnName << " expression must be deterministic, but ";
-    if (finding.Result == EResult::ContainsNonRepeatableOperation) {
-        message << "it contains a non-repeatable operation: ";
+    message << "Generated column " << columnName << " expression ";
+    if (finding.Result == EResult::ContainsErrorOperation) {
+        message << "contains an operation that can raise an error: ";
+    } else if (finding.Result == EResult::ContainsNonRepeatableOperation) {
+        message << "must be deterministic, but it contains a non-repeatable operation: ";
     } else {
-        message << "there is no determinism contract for ";
+        message << "must be deterministic, but there is no determinism contract for ";
     }
 
     ctx.AddError(TIssue(ctx.GetPosition(finding.Node->Pos()), message << finding.Reason));

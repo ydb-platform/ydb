@@ -10,6 +10,7 @@ enum class ERowExpressionDeterminism {
     RowDeterministic,
     Unknown,
     ContainsNonRepeatableOperation,
+    ContainsErrorOperation,
 };
 
 struct TRowExpressionFinding {

@@ -1445,6 +1445,49 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         });
     }
 
+    Y_UNIT_TEST_TWIN(ErrorRaisingFunctionsRejected, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        const std::pair<const char*, const char*> expressions[] = {
+            {"Unwrap(a)", "Unwrap"},
+            {"Unwrap(Just(k), 'missing value')", "Unwrap"},
+            {"Ensure(k, a > 0, 'expected a positive value')", "Ensure"},
+            {"YQL::Ensure(k, a > 0)", "Ensure"},
+            {"YQL::RaiseError('bad')", "RaiseError"},
+            {"IF(FALSE, Unwrap(a), k)", "Unwrap"},
+            {"(($x) -> { RETURN Unwrap($x); })(a)", "Unwrap"},
+            {"COALESCE(Nothing(OptionalType(TypeOf(Unwrap(a)))), k)", "Unwrap"},
+        };
+
+        std::vector<std::pair<std::string, TString>> cases;
+        for (const auto& [expr, callable] : expressions) {
+            cases.emplace_back(GeneratedColumnDDL(expr, "", mode),
+                TStringBuilder() << "an operation that can raise an error: " << callable);
+        }
+        CheckGeneratedColumnsRejected(cases);
+    }
+
+    Y_UNIT_TEST_TWIN(JsonErrorHandlersRejected, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        CheckGeneratedColumnsRejected({
+            {GeneratedColumnDDL("IF(JSON_EXISTS(CAST(s AS Json), '$.a' ERROR ON ERROR), 1, 0)", "", mode),
+                "an operation that can raise an error: JSON_EXISTS ERROR ON ERROR"},
+            {GeneratedColumnDDL("JSON_VALUE(CAST(s AS Json), '$.a' RETURNING Int32 ERROR ON EMPTY)", "", mode),
+                "an operation that can raise an error: JSON_VALUE ERROR ON EMPTY"},
+            {GeneratedColumnDDL("JSON_VALUE(CAST(s AS Json), '$.a' RETURNING Int32 ERROR ON ERROR)", "", mode),
+                "an operation that can raise an error: JSON_VALUE ERROR ON ERROR"},
+            {GeneratedColumnDDL("JSON_VALUE(CAST(s AS Json), '$.a' RETURNING Int32 DEFAULT s ON ERROR)", "", mode),
+                "an operation that can raise an error: JSON_VALUE DEFAULT ON ERROR conversion"},
+            {GeneratedColumnDDL("IF(JSON_QUERY(CAST(s AS Json), '$.a' ERROR ON EMPTY) IS NULL, 0, 1)", "", mode),
+                "an operation that can raise an error: JSON_QUERY ERROR ON EMPTY"},
+            {GeneratedColumnDDL("IF(JSON_QUERY(CAST(s AS Json), '$.a' ERROR ON ERROR) IS NULL, 0, 1)", "", mode),
+                "an operation that can raise an error: JSON_QUERY ERROR ON ERROR"},
+            {GeneratedColumnDDL("IF(YQL::JsonExists(CAST(s AS Json), COALESCE(CAST(s AS Utf8), '$'u), EmptyDict(), Just(FALSE)), 1, 0)", "", mode),
+                "an operation that can raise an error: non-literal JSON path"},
+            {GeneratedColumnDDL("IF(Json2::CompilePath(COALESCE(CAST(s AS Utf8), '$'u)) IS NULL, 0, 1)", "", mode),
+                "an operation that can raise an error: Json2.CompilePath"},
+        });
+    }
+
     Y_UNIT_TEST_TWIN(InOperatorRejected, Stored) {
         const char* mode = Stored ? "STORED" : "VIRTUAL";
         const TString error = "IN is not allowed in generated column expressions";
@@ -1674,6 +1717,10 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             {"-((k * 5 + a) / 2 % 3)", ""},
             {"CAST((CAST(k AS Uint32) << Uint8('1')) | (CAST(COALESCE(a, 0) AS Uint32) & 7u) AS Int32)", ""},
             {"CASE WHEN k > 0 THEN COALESCE(a, 0) ELSE -1 END", ""},
+            {"k / a", ""},
+            {"EnsureType(k, Int32)", ""},
+            {"JSON_VALUE(CAST(s AS Json), '$.a' RETURNING Int32 DEFAULT k ON ERROR)", ""},
+            {"IF(JSON_QUERY(CAST(s AS Json), '$.a' NULL ON EMPTY NULL ON ERROR) IS NULL, 0, 1)", ""},
             {"IF(a BETWEEN 1 AND 3 AND k != 2 AND k != 4, k, 0)", ""},
             {"COALESCE(Just(k), 0)", ""},
             {"AsStruct(AsStruct(k AS value, a AS optional_value) AS nested).nested.value", ""},
@@ -1729,7 +1776,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                     JSON_EXISTS(doc, '$.n ? (@ == $x)' PASSING k AS x UNKNOWN ON ERROR)
                 ) )" << mode << R"(,
                 b Bool GENERATED ALWAYS AS (
-                    JSON_EXISTS(binary_doc, '$.n ? (@ == $x)' PASSING k AS x ERROR ON ERROR)
+                    JSON_EXISTS(binary_doc, '$.n ? (@ == $x)' PASSING k AS x FALSE ON ERROR)
                 ) )" << mode << R"(,
                 PRIMARY KEY (k)
             );

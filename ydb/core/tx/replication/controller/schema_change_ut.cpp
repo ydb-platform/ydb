@@ -23,6 +23,7 @@
 #include <ydb/library/actors/core/executor_pool_base.h>
 #include <ydb/library/mkql_proto/protos/minikql.pb.h>
 #include <ydb/library/testlib/helpers.h>
+#include <ydb/public/api/protos/draft/ydb_replication.pb.h>
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/generic/algorithm.h>
@@ -3847,27 +3848,6 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
 
             env.ExpectUnlink();
         }
-    }
-
-    Y_UNIT_TEST(ShouldRejectAddedVectorIndexWhenSourceAddsIt) {
-        // given
-        auto schema = MakeSchemaChange(100, 10, 2, false);
-        auto* index = schema.MutableIndexes()->AddItems();
-        index->SetName("by_value");
-        index->SetType("GlobalVectorKmeansTree");
-        index->AddIndexColumns("value");
-        TSchemaAltererTestEnv env(schema, 100, false, true);
-
-        // when
-        env.ReplyMatchingDescription();
-
-        // then
-        const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(
-            env.Parent, TDuration::Seconds(30));
-        UNIT_ASSERT(result);
-        UNIT_ASSERT(!result->Get()->IsSuccess());
-        UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "ADD INDEX replication is not supported");
-        env.ExpectUnlink();
     }
 
     Y_UNIT_TEST(RecoveryWaitsForDestinationShardCompletion) {

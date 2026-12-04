@@ -335,6 +335,28 @@ Y_UNIT_TEST_SUITE(ReplicationTransactions) {
         UNIT_ASSERT_GE_C(third, TDuration::MilliSeconds(200), "Repeated commit failures must back off further");
     }
 
+    Y_UNIT_TEST(ShouldCapCommitRetryDelayWhenCommitKeepsFailing) {
+        // given
+        TTransactionsEnv env(true, ERuntimeMode::Simulated);
+        TCommitProposals proposals(env);
+        const auto txId = env.Assign(1);
+        env.Heartbeat();
+        proposals.WaitForProposals(1);
+        constexpr ui32 failuresBeforeCap = 11;
+        constexpr auto retryCap = TDuration::Seconds(10);
+        constexpr auto tolerance = TDuration::MilliSeconds(10);
+        for (ui32 failure = 0; failure < failuresBeforeCap; ++failure) {
+            proposals.FailAndWaitForRetry(txId);
+        }
+
+        // when
+        const auto capped = proposals.FailAndWaitForRetry(txId);
+
+        // then
+        UNIT_ASSERT_GE_C(capped, retryCap, "Repeated commit failures must reach the retry cap");
+        UNIT_ASSERT_LT_C(capped, retryCap + tolerance, "Commit retry delay must not exceed its cap");
+    }
+
     Y_UNIT_TEST(ShouldCompleteCommitWhenEarlierWriteTxIsOpenedDuringIt) {
         // given
         TTransactionsEnv env;

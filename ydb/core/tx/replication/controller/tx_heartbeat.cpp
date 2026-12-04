@@ -431,13 +431,14 @@ void TController::Handle(TEvTxUserProxy::TEvProposeTransactionStatus::TPtr& ev, 
 
     const auto kind = FindCommitKind(ev->Cookie);
     if (!kind) {
+        WriteTxIdToCommitBackoff.erase(ev->Cookie);
         ProcessCommitStatus(ev, ctx);
         return;
     }
 
     auto& backoff = WriteTxIdToCommitBackoff.try_emplace(ev->Cookie, CommitRetryInitialDelay, CommitRetryMaxDelay)
         .first->second;
-    const auto delay = backoff.Next();
+    const auto delay = Min(backoff.Next(), CommitRetryMaxDelay);
     YDB_LOG_WARN_CTX(ctx, "Delay commit retry",
         {"writeTxId", ev->Cookie},
         {"status", static_cast<ui32>(status)},
@@ -472,6 +473,9 @@ std::optional<TEvPrivate::TEvRetryCommit::EKind> TController::FindCommitKind(ui6
 void TController::ProcessCommitStatus(TEvTxUserProxy::TEvProposeTransactionStatus::TPtr& ev, const TActorContext& ctx) {
     if (auto commit = IndexCommits.find(ev->Cookie); commit != IndexCommits.end()) {
         const auto status = static_cast<TEvTxUserProxy::TEvProposeTransactionStatus::EStatus>(ev->Get()->Record.GetStatus());
+        if (!IndexBuilds.contains(commit->second)) {
+            WriteTxIdToCommitBackoff.erase(ev->Cookie);
+        }
         IndexCommits.erase(commit);
         if (status == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete) {
             // Completion is persisted by the next index-build transaction.

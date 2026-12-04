@@ -95,6 +95,8 @@
 /ydb/tests/functional/kqp @ydb-platform/qp
 /ydb/tests/functional/query_cache @ydb-platform/qp
 /ydb/tests/functional/suite_tests @ydb-platform/qp
+/ydb/tools/query_replay @ydb-platform/qp
+/ydb/tools/query_replay_yt @ydb-platform/qp
 
 #YDB Application Team @asmyasnikov TEAM:@ydb-platform/appteam
 /ydb/apps/ydb @ydb-platform/appteam

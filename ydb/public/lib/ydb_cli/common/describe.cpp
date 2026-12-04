@@ -1095,6 +1095,48 @@ int TDescribeLogic::PrintReplicationResponsePretty(const NYdb::NReplication::TDe
         Out << Endl << "Items:" << Endl << table;
     }
 
+    if (const auto& schemaSync = desc.GetSchemaSync()) {
+        const auto timeOr = [](const std::optional<TInstant>& value) {
+            return value ? value->ToStringUpToSeconds() : TString("never");
+        };
+        Out << Endl << "Schema sync:"
+            << Endl << "  Initial round: " << (schemaSync->InitialRoundDone ? "done" : "pending")
+            << Endl << "  Last round: " << timeOr(schemaSync->LastRoundTime)
+            << Endl << "  Last walk: " << timeOr(schemaSync->LastWalkTime)
+            << Endl << "  Objects: " << schemaSync->ObjectCount;
+        if (!schemaSync->RoundIssues.Empty()) {
+            Out << Endl << "  Round issues: " << schemaSync->RoundIssues.ToOneLineString();
+        }
+
+        if (!schemaSync->Objects.empty()) {
+            using EObjectState = NReplication::TReplicationDescription::TSchemaSyncObject::EState;
+            TPrettyTable table({ "Source", "Destination", "State", "Issues" }, TPrettyTableConfig().WithoutRowDelimiters());
+            for (const auto& object : schemaSync->Objects) {
+                TStringBuf state = "Unspecified";
+                switch (object.State) {
+                case EObjectState::Unspecified: break;
+                case EObjectState::Pending: state = "Pending"; break;
+                case EObjectState::Active: state = "Active"; break;
+                case EObjectState::Blocked: state = "Blocked"; break;
+                case EObjectState::Dropping: state = "Dropping"; break;
+                }
+                table.AddRow()
+                    .Column(0, SkipDatabasePrefix(TStringBuf(object.SrcPath), TStringBuf(srcDatabase)))
+                    .Column(1, SkipDatabasePrefix(TStringBuf(object.DstPath), TStringBuf(dstDatabase)))
+                    .Column(2, state)
+                    .Column(3, TString(object.Issues.ToOneLineString()));
+            }
+            Out << Endl << "Objects not active:" << Endl << table;
+        }
+
+        if (!schemaSync->NotReplicated.empty()) {
+            Out << Endl << "Not replicated:";
+            for (const auto& path : schemaSync->NotReplicated) {
+                Out << Endl << "  " << SkipDatabasePrefix(TStringBuf(path), TStringBuf(srcDatabase));
+            }
+        }
+    }
+
     Out << Endl;
     return EXIT_SUCCESS;
 }

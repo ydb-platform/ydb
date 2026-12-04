@@ -8,8 +8,6 @@
 #include <ydb/library/actors/util/affinity.h>
 #include <ydb/library/actors/util/threadparkpad.h>
 
-//#define RING_ACTIVATION_QUEUE
-
 namespace NActors {
     class TActorSystem;
 

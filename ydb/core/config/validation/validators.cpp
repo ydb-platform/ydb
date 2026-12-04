@@ -461,8 +461,14 @@ EValidationResult ValidateConfig(const NKikimrConfig::TAppConfig& config, std::v
 }
 
 
-static TString ValidateStateStorageStructure(const char* name, const char* configName,
-        const NKikimrConfig::TStateStorageConfig& config, bool proposed) {
+enum class EStateStorageConfigRole {
+    Current,
+    Proposed,
+};
+
+static TString ValidateStateStorageStructure(const char* name, const NKikimrConfig::TStateStorageConfig& config,
+        EStateStorageConfigRole role) {
+    const char* configName = role == EStateStorageConfigRole::Proposed ? "New" : "Old";
     constexpr size_t MaxRingCount = 1024;
     constexpr size_t MaxNodeCount = 1024;
     if (config.GetSSId() != 1) {
@@ -510,7 +516,7 @@ static TString ValidateStateStorageStructure(const char* name, const char* confi
     if (config.HasRing()) {
         return validateRingGroup(config.GetRing());
     }
-    if (proposed && config.GetRingGroups(0).GetWriteOnly()) {
+    if (role == EStateStorageConfigRole::Proposed && config.GetRingGroups(0).GetWriteOnly()) {
         return TStringBuilder() << configName << ' ' << name << " configuration first ring group is WriteOnly";
     }
     for (const auto& ringGroup : config.GetRingGroups()) {
@@ -522,7 +528,7 @@ static TString ValidateStateStorageStructure(const char* name, const char* confi
 }
 
 TString ValidateStateStorageConfigLayout(const char* name, const NKikimrConfig::TStateStorageConfig& config) {
-    if (TString error = ValidateStateStorageStructure(name, "New", config, true)) {
+    if (TString error = ValidateStateStorageStructure(name, config, EStateStorageConfigRole::Proposed)) {
         return error;
     }
     if (TString error = ValidateStateStorageConfigSelection(config)) {
@@ -537,7 +543,7 @@ TString ValidateStateStorageConfig(
     if (!newSSConfig.HasRing() && newSSConfig.RingGroupsSize() == 0) {
         return TStringBuilder() << "New " << name << " configuration is not filled in";
     }
-    if (TString error = ValidateStateStorageStructure(name, "New", newSSConfig, true)) {
+    if (TString error = ValidateStateStorageStructure(name, newSSConfig, EStateStorageConfigRole::Proposed)) {
         return error;
     }
     // Earlier configurations may carry an ignored nested field. Only check the proposal.
@@ -545,7 +551,7 @@ TString ValidateStateStorageConfig(
         return TStringBuilder() << "New " << name << ' ' << error;
     }
     if (oldSSConfig.HasRing() || oldSSConfig.RingGroupsSize()) {
-        if (TString error = ValidateStateStorageStructure(name, "Old", oldSSConfig, false)) {
+        if (TString error = ValidateStateStorageStructure(name, oldSSConfig, EStateStorageConfigRole::Current)) {
             return error;
         }
     }

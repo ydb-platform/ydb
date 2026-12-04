@@ -2481,61 +2481,8 @@ public:
                                 alterTableRequest.add_add_column_families() :
                                 alterTableRequest.add_alter_column_families();
 
-                            for (auto familySetting : maybeTupleList.Cast()) {
-                                auto name = familySetting.Name().Value();
-                                if (name == "name") {
-                                    f->set_name(TString(familySetting.Value().Cast<TCoAtom>().Value()));
-                                } else if (name == "data") {
-                                    auto data = TString(
-                                                familySetting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>()
-                                                    .Value());
-                                    f->mutable_data()->set_media(data);
-                                } else if (name == "compression") {
-                                    auto comp = TString(
-                                        familySetting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>()
-                                            .Value()
-                                    );
-                                    if (to_lower(comp) == "off") {
-                                        f->set_compression(Ydb::Table::ColumnFamily::COMPRESSION_NONE);
-                                    } else if (to_lower(comp) == "lz4") {
-                                        f->set_compression(Ydb::Table::ColumnFamily::COMPRESSION_LZ4);
-                                    } else if (to_lower(comp) == "zstd") {
-                                        f->set_compression(Ydb::Table::ColumnFamily::COMPRESSION_ZSTD);
-                                    } else {
-                                        auto errText = TStringBuilder() << "Unknown compression '" << comp
-                                            << "' for a column family";
-                                        ctx.AddError(TIssue(ctx.GetPosition(familySetting.Name().Pos()),
-                                            errText));
-                                        return SyncError();
-                                    }
-
-                                } else if (name == "compression_level") {
-                                    auto level = FromString<i32>(familySetting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value());
-                                    f->set_compression_level(level);
-                                } else if (name == "cache_mode") {
-                                    if (!SessionCtx->Config().FeatureFlags.GetEnableTableCacheModes()) {
-                                        ctx.AddError(TIssue(ctx.GetPosition(familySetting.Name().Pos()),
-                                            TStringBuilder() << "Setting cache_mode is not allowed"));
-                                        return SyncError();
-                                    }
-                                    auto cacheMode = TString(
-                                        familySetting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value()
-                                    );
-                                    if (to_lower(cacheMode) == "regular") {
-                                        f->set_cache_mode(Ydb::Table::ColumnFamily::CACHE_MODE_REGULAR);
-                                    } else if (to_lower(cacheMode) == "in_memory") {
-                                        f->set_cache_mode(Ydb::Table::ColumnFamily::CACHE_MODE_IN_MEMORY);
-                                    } else {
-                                        ctx.AddError(TIssue(ctx.GetPosition(familySetting.Name().Pos()),
-                                            TStringBuilder() << "Unknown cache mode '" << cacheMode
-                                                << "' for a column family"));
-                                        return SyncError();
-                                    }
-                                } else {
-                                    ctx.AddError(TIssue(ctx.GetPosition(familySetting.Name().Pos()),
-                                        TStringBuilder() << "Unknown column family setting name: " << name));
-                                    return SyncError();
-                                }
+                            if (!ParseStorageSettings(maybeTupleList.Cast(), f, "column family", ctx)) {
+                                return SyncError();
                             }
                         }
                     }
@@ -2553,61 +2500,8 @@ public:
                                 alterTableRequest.add_add_tiers() :
                                 alterTableRequest.add_alter_tiers();
 
-                            for (auto tierSetting : maybeTupleList.Cast()) {
-                                auto name = tierSetting.Name().Value();
-                                if (name == "name") {
-                                    f->set_name(TString(tierSetting.Value().Cast<TCoAtom>().Value()));
-                                } else if (name == "data") {
-                                    auto data = TString(
-                                                tierSetting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>()
-                                                    .Value());
-                                    f->mutable_data()->set_media(data);
-                                } else if (name == "compression") {
-                                    auto comp = TString(
-                                        tierSetting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>()
-                                            .Value()
-                                    );
-                                    if (to_lower(comp) == "off") {
-                                        f->set_compression(Ydb::Table::Tier::COMPRESSION_NONE);
-                                    } else if (to_lower(comp) == "lz4") {
-                                        f->set_compression(Ydb::Table::Tier::COMPRESSION_LZ4);
-                                    } else if (to_lower(comp) == "zstd") {
-                                        f->set_compression(Ydb::Table::Tier::COMPRESSION_ZSTD);
-                                    } else {
-                                        auto errText = TStringBuilder() << "Unknown compression '" << comp
-                                            << "' for a tier";
-                                        ctx.AddError(TIssue(ctx.GetPosition(tierSetting.Name().Pos()),
-                                            errText));
-                                        return SyncError();
-                                    }
-
-                                } else if (name == "compression_level") {
-                                    auto level = FromString<i32>(tierSetting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value());
-                                    f->set_compression_level(level);
-                                } else if (name == "cache_mode") {
-                                    if (!SessionCtx->Config().FeatureFlags.GetEnableTableCacheModes()) {
-                                        ctx.AddError(TIssue(ctx.GetPosition(tierSetting.Name().Pos()),
-                                            TStringBuilder() << "Setting cache_mode is not allowed"));
-                                        return SyncError();
-                                    }
-                                    auto cacheMode = TString(
-                                        tierSetting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value()
-                                    );
-                                    if (to_lower(cacheMode) == "regular") {
-                                        f->set_cache_mode(Ydb::Table::Tier::CACHE_MODE_REGULAR);
-                                    } else if (to_lower(cacheMode) == "in_memory") {
-                                        f->set_cache_mode(Ydb::Table::Tier::CACHE_MODE_IN_MEMORY);
-                                    } else {
-                                        ctx.AddError(TIssue(ctx.GetPosition(tierSetting.Name().Pos()),
-                                            TStringBuilder() << "Unknown cache mode '" << cacheMode
-                                                << "' for a tier"));
-                                        return SyncError();
-                                    }
-                                } else {
-                                    ctx.AddError(TIssue(ctx.GetPosition(tierSetting.Name().Pos()),
-                                        TStringBuilder() << "Unknown tier setting name: " << name));
-                                    return SyncError();
-                                }
+                            if (!ParseStorageSettings(maybeTupleList.Cast(), f, "tier", ctx)) {
+                                return SyncError();
                             }
                         }
                     }
@@ -4458,6 +4352,58 @@ public:
     }
 
 private:
+    template <typename TProto>
+    bool ParseStorageSettings(TCoNameValueTupleList settings, TProto* proto, TStringBuf entity, TExprContext& ctx)
+    {
+        for (auto setting : settings) {
+            const auto name = setting.Name().Value();
+            if (name == "name") {
+                proto->set_name(TString(setting.Value().Cast<TCoAtom>().Value()));
+            } else if (name == "data") {
+                const auto data = TString(setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value());
+                proto->mutable_data()->set_media(data);
+            } else if (name == "compression") {
+                const auto compression = TString(setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value());
+                const auto normalized = to_lower(compression);
+                if (normalized == "off") {
+                    proto->set_compression(TProto::COMPRESSION_NONE);
+                } else if (normalized == "lz4") {
+                    proto->set_compression(TProto::COMPRESSION_LZ4);
+                } else if (normalized == "zstd") {
+                    proto->set_compression(TProto::COMPRESSION_ZSTD);
+                } else {
+                    ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
+                        TStringBuilder() << "Unknown compression '" << compression << "' for a " << entity));
+                    return false;
+                }
+            } else if (name == "compression_level") {
+                const auto level = FromString<i32>(setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value());
+                proto->set_compression_level(level);
+            } else if (name == "cache_mode") {
+                if (!SessionCtx->Config().FeatureFlags.GetEnableTableCacheModes()) {
+                    ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()), "Setting cache_mode is not allowed"));
+                    return false;
+                }
+                const auto cacheMode = TString(setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value());
+                const auto normalized = to_lower(cacheMode);
+                if (normalized == "regular") {
+                    proto->set_cache_mode(TProto::CACHE_MODE_REGULAR);
+                } else if (normalized == "in_memory") {
+                    proto->set_cache_mode(TProto::CACHE_MODE_IN_MEMORY);
+                } else {
+                    ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
+                        TStringBuilder() << "Unknown cache mode '" << cacheMode << "' for a " << entity));
+                    return false;
+                }
+            } else {
+                ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
+                    TStringBuilder() << "Unknown " << entity << " setting name: " << name));
+                return false;
+            }
+        }
+        return true;
+    }
+
     using TExecuteRunFunc = std::function<TIntrusivePtr<IKikimrQueryExecutor::TAsyncQueryResult>(
         const IKikimrQueryExecutor::TExecuteSettings& settings)>;
     using TExecuteFinalizeFunc = std::function<void(TExprBase node, const IKikimrQueryExecutor::TQueryResult& result,

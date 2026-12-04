@@ -9,8 +9,56 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <type_traits>
+
 namespace NKikimr {
 namespace {
+
+Ydb::Table::CreateTableRequest MakeCreateTableRequest() {
+    Ydb::Table::CreateTableRequest request;
+    auto* key = request.add_columns();
+    key->set_name("key");
+    key->mutable_type()->set_type_id(Ydb::Type::UINT32);
+    request.add_primary_key("key");
+    return request;
+}
+
+template <bool IsTier>
+struct TFamilySettingsFixture {
+    using TSettings = std::conditional_t<IsTier, Ydb::Table::Tier, Ydb::Table::ColumnFamily>;
+    using TManager = std::conditional_t<IsTier, TTierManager, TColumnFamilyManager>;
+
+    NKikimrSchemeOp::TPartitionConfig Partition;
+    TManager Manager{&Partition};
+
+    NKikimrSchemeOp::TFamilyDescription* AddFamily() {
+        if constexpr (IsTier) {
+            return Partition.AddTiers()->MutableFamily();
+        } else {
+            return Partition.AddColumnFamilies();
+        }
+    }
+
+    const NKikimrSchemeOp::TFamilyDescription& GetFamily() const {
+        if constexpr (IsTier) {
+            UNIT_ASSERT_VALUES_EQUAL(Partition.TiersSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(Partition.ColumnFamiliesSize(), 0);
+            return Partition.GetTiers(0).GetFamily();
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL(Partition.TiersSize(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(Partition.ColumnFamiliesSize(), 1);
+            return Partition.GetColumnFamilies(0);
+        }
+    }
+
+    bool Apply(const TSettings& settings, Ydb::StatusIds::StatusCode* code, TString* error) {
+        if constexpr (IsTier) {
+            return Manager.ApplyTierSettings(settings, code, error);
+        } else {
+            return Manager.ApplyFamilySettings(settings, code, error);
+        }
+    }
+};
 
 template <typename TCallback>
 void ForTierAlterRequests(TCallback&& callback) {
@@ -47,11 +95,7 @@ Y_UNIT_TEST_SUITE(ConvertTableTiers) {
     Y_UNIT_TEST(CreatePreservesAllTierSettings) {
         TActorSystemStub actorSystem;
         actorSystem.AppData.FeatureFlags.SetEnableTableCacheModes(true);
-        Ydb::Table::CreateTableRequest request;
-        auto* key = request.add_columns();
-        key->set_name("key");
-        key->mutable_type()->set_type_id(Ydb::Type::UINT32);
-        request.add_primary_key("key");
+        auto request = MakeCreateTableRequest();
 
         auto* defaultTier = request.add_tiers();
         defaultTier->set_name("default");
@@ -97,11 +141,7 @@ Y_UNIT_TEST_SUITE(ConvertTableTiers) {
 
     Y_UNIT_TEST(DefaultTierIsNotFoldedIntoFamily) {
         TActorSystemStub actorSystem;
-        Ydb::Table::CreateTableRequest request;
-        auto* key = request.add_columns();
-        key->set_name("key");
-        key->mutable_type()->set_type_id(Ydb::Type::UINT32);
-        request.add_primary_key("key");
+        auto request = MakeCreateTableRequest();
         auto* family = request.add_column_families();
         family->set_name("default");
         family->set_compression(Ydb::Table::ColumnFamily::COMPRESSION_LZ4);
@@ -125,11 +165,7 @@ Y_UNIT_TEST_SUITE(ConvertTableTiers) {
     Y_UNIT_TEST(DefaultTierOverridesProfileSettings) {
         TActorSystemStub actorSystem;
         actorSystem.AppData.FeatureFlags.SetEnableTableCacheModes(true);
-        Ydb::Table::CreateTableRequest request;
-        auto* key = request.add_columns();
-        key->set_name("key");
-        key->mutable_type()->set_type_id(Ydb::Type::UINT32);
-        request.add_primary_key("key");
+        auto request = MakeCreateTableRequest();
         auto* tier = request.add_tiers();
         tier->set_name("default");
         tier->set_compression(Ydb::Table::Tier::COMPRESSION_LZ4);
@@ -162,11 +198,7 @@ Y_UNIT_TEST_SUITE(ConvertTableTiers) {
 
     Y_UNIT_TEST(DefaultTierPreservesUnspecifiedProfileSettings) {
         TActorSystemStub actorSystem;
-        Ydb::Table::CreateTableRequest request;
-        auto* key = request.add_columns();
-        key->set_name("key");
-        key->mutable_type()->set_type_id(Ydb::Type::UINT32);
-        request.add_primary_key("key");
+        auto request = MakeCreateTableRequest();
         auto* tier = request.add_tiers();
         tier->set_name("default");
         tier->set_compression_level(0);
@@ -250,88 +282,93 @@ Y_UNIT_TEST_SUITE(ConvertTableTiers) {
         });
     }
 
-    Y_UNIT_TEST(PartialSettingsPreserveExistingTier) {
+    Y_UNIT_TEST_TWIN(PartialSettingsPreserveExistingSettings, IsTier) {
         TActorSystemStub actorSystem;
-        NKikimrSchemeOp::TPartitionConfig partition;
-        auto* original = partition.AddTiers()->MutableFamily();
+        TFamilySettingsFixture<IsTier> fixture;
+        auto* original = fixture.AddFamily();
         original->SetName("archive");
         original->SetId(42);
-        original->SetIsNamedTier(true);
         original->MutableStorageConfig()->MutableData()->SetPreferredPoolKind("rot");
         original->MutableStorageConfig()->MutableData()->SetAllowOtherKinds(false);
-        original->MutableStorageConfig()->MutableExternal()->SetPreferredPoolKind("external");
-        original->MutableStorageConfig()->MutableExternal()->SetAllowOtherKinds(false);
+        if constexpr (IsTier) {
+            original->SetIsNamedTier(true);
+            original->MutableStorageConfig()->MutableExternal()->SetPreferredPoolKind("external");
+            original->MutableStorageConfig()->MutableExternal()->SetAllowOtherKinds(false);
+        }
         original->SetColumnCodec(NKikimrSchemeOp::ColumnCodecZSTD);
         original->SetColumnCodecLevel(7);
         original->SetColumnCacheMode(NKikimrSchemeOp::ColumnCacheModeTryKeepInMemory);
         original->SetKeyIndexInDescriptor(false);
         original->SetGroupIndexesInDescriptor(false);
 
-        TTierManager manager(&partition);
-        Ydb::Table::Tier change;
+        using TSettings = typename TFamilySettingsFixture<IsTier>::TSettings;
+        TSettings change;
         change.set_name("archive");
         change.set_compression_level(0);
         auto code = Ydb::StatusIds::SUCCESS;
         TString error;
-        UNIT_ASSERT_C(manager.ApplyTierSettings(change, &code, &error), error);
-        UNIT_ASSERT(manager.Modified);
-        UNIT_ASSERT_VALUES_EQUAL(partition.TiersSize(), 1);
-        const auto& tier = partition.GetTiers(0).GetFamily();
-        UNIT_ASSERT_VALUES_EQUAL(tier.GetId(), 42);
-        UNIT_ASSERT_VALUES_EQUAL(tier.GetStorageConfig().GetData().GetPreferredPoolKind(), "rot");
-        UNIT_ASSERT(!tier.GetStorageConfig().GetData().GetAllowOtherKinds());
-        UNIT_ASSERT_VALUES_EQUAL(tier.GetStorageConfig().GetExternal().GetPreferredPoolKind(), "external");
-        UNIT_ASSERT(!tier.GetStorageConfig().GetExternal().GetAllowOtherKinds());
-        UNIT_ASSERT(tier.GetIsNamedTier());
-        UNIT_ASSERT(tier.GetColumnCodec() == NKikimrSchemeOp::ColumnCodecZSTD);
-        UNIT_ASSERT_VALUES_EQUAL(tier.GetColumnCodecLevel(), 0);
-        UNIT_ASSERT(tier.GetColumnCacheMode() == NKikimrSchemeOp::ColumnCacheModeTryKeepInMemory);
-        UNIT_ASSERT(tier.HasKeyIndexInDescriptor() && !tier.GetKeyIndexInDescriptor());
-        UNIT_ASSERT(tier.HasGroupIndexesInDescriptor() && !tier.GetGroupIndexesInDescriptor());
+        UNIT_ASSERT_C(fixture.Apply(change, &code, &error), error);
+        UNIT_ASSERT(fixture.Manager.Modified);
+        const auto& family = fixture.GetFamily();
+        UNIT_ASSERT_VALUES_EQUAL(family.GetId(), 42);
+        UNIT_ASSERT_VALUES_EQUAL(family.GetStorageConfig().GetData().GetPreferredPoolKind(), "rot");
+        UNIT_ASSERT(!family.GetStorageConfig().GetData().GetAllowOtherKinds());
+        if constexpr (IsTier) {
+            UNIT_ASSERT_VALUES_EQUAL(family.GetStorageConfig().GetExternal().GetPreferredPoolKind(), "external");
+            UNIT_ASSERT(!family.GetStorageConfig().GetExternal().GetAllowOtherKinds());
+        } else {
+            UNIT_ASSERT(!family.GetStorageConfig().HasExternal());
+        }
+        UNIT_ASSERT_VALUES_EQUAL(family.GetIsNamedTier(), IsTier);
+        UNIT_ASSERT(family.GetColumnCodec() == NKikimrSchemeOp::ColumnCodecZSTD);
+        UNIT_ASSERT_VALUES_EQUAL(family.GetColumnCodecLevel(), 0);
+        UNIT_ASSERT(family.GetColumnCacheMode() == NKikimrSchemeOp::ColumnCacheModeTryKeepInMemory);
+        UNIT_ASSERT(family.HasKeyIndexInDescriptor() && !family.GetKeyIndexInDescriptor());
+        UNIT_ASSERT(family.HasGroupIndexesInDescriptor() && !family.GetGroupIndexesInDescriptor());
 
         change.clear_compression_level();
-        change.set_compression(Ydb::Table::Tier::COMPRESSION_LZ4);
-        UNIT_ASSERT_C(manager.ApplyTierSettings(change, &code, &error), error);
-        UNIT_ASSERT(tier.GetColumnCodec() == NKikimrSchemeOp::ColumnCodecLZ4);
-        UNIT_ASSERT(!tier.HasColumnCodecLevel());
-        UNIT_ASSERT_VALUES_EQUAL(tier.GetId(), 42);
-        UNIT_ASSERT(tier.GetColumnCacheMode() == NKikimrSchemeOp::ColumnCacheModeTryKeepInMemory);
+        change.set_compression(TSettings::COMPRESSION_LZ4);
+        UNIT_ASSERT_C(fixture.Apply(change, &code, &error), error);
+        UNIT_ASSERT(family.GetColumnCodec() == NKikimrSchemeOp::ColumnCodecLZ4);
+        UNIT_ASSERT(!family.HasColumnCodecLevel());
+        UNIT_ASSERT_VALUES_EQUAL(family.GetId(), 42);
+        UNIT_ASSERT(family.GetColumnCacheMode() == NKikimrSchemeOp::ColumnCacheModeTryKeepInMemory);
     }
 
-    Y_UNIT_TEST(RejectsInvalidSettingsAndDisabledCacheMode) {
+    Y_UNIT_TEST_TWIN(RejectsInvalidSettingsAndDisabledCacheMode, IsTier) {
         TActorSystemStub actorSystem;
-        NKikimrSchemeOp::TPartitionConfig partition;
-        TTierManager manager(&partition);
+        TFamilySettingsFixture<IsTier> fixture;
         auto code = Ydb::StatusIds::SUCCESS;
         TString error;
-        Ydb::Table::Tier settings;
-        UNIT_ASSERT(!manager.ApplyTierSettings(settings, &code, &error));
+        using TSettings = typename TFamilySettingsFixture<IsTier>::TSettings;
+        TSettings settings;
+        UNIT_ASSERT(!fixture.Apply(settings, &code, &error));
         UNIT_ASSERT(code == Ydb::StatusIds::BAD_REQUEST);
-        UNIT_ASSERT_STRING_CONTAINS(error, "Missing tier name");
+        UNIT_ASSERT_STRING_CONTAINS(error, IsTier ? "Missing tier name" : "Missing column family name");
 
         settings.set_name("archive");
-        settings.set_compression(static_cast<Ydb::Table::Tier::Compression>(999));
-        UNIT_ASSERT(!manager.ApplyTierSettings(settings, &code, &error));
+        settings.set_compression(static_cast<typename TSettings::Compression>(999));
+        UNIT_ASSERT(!fixture.Apply(settings, &code, &error));
         UNIT_ASSERT_STRING_CONTAINS(error, "Unsupported compression value");
         settings.clear_compression();
-        settings.set_cache_mode(static_cast<Ydb::Table::Tier::CacheMode>(999));
-        UNIT_ASSERT(!manager.ApplyTierSettings(settings, &code, &error));
+        settings.set_cache_mode(static_cast<typename TSettings::CacheMode>(999));
+        UNIT_ASSERT(!fixture.Apply(settings, &code, &error));
         UNIT_ASSERT_STRING_CONTAINS(error, "Unsupported cache mode value");
 
         actorSystem.AppData.FeatureFlags.SetEnableTableCacheModes(false);
-        for (const auto mode : {Ydb::Table::Tier::CACHE_MODE_REGULAR, Ydb::Table::Tier::CACHE_MODE_IN_MEMORY}) {
+        for (const auto mode : {TSettings::CACHE_MODE_REGULAR, TSettings::CACHE_MODE_IN_MEMORY}) {
             settings.set_cache_mode(mode);
-            UNIT_ASSERT(!manager.ApplyTierSettings(settings, &code, &error));
+            UNIT_ASSERT(!fixture.Apply(settings, &code, &error));
             UNIT_ASSERT_STRING_CONTAINS(error, "Setting cache_mode is not allowed");
         }
         settings.clear_cache_mode();
-        UNIT_ASSERT_C(manager.ApplyTierSettings(settings, &code, &error), error);
-        UNIT_ASSERT(!partition.GetTiers(0).GetFamily().HasColumnCacheMode());
+        UNIT_ASSERT_C(fixture.Apply(settings, &code, &error), error);
+        UNIT_ASSERT(!fixture.GetFamily().HasColumnCacheMode());
         actorSystem.AppData.FeatureFlags.SetEnableTableCacheModes(true);
-        settings.set_cache_mode(Ydb::Table::Tier::CACHE_MODE_REGULAR);
-        UNIT_ASSERT_C(manager.ApplyTierSettings(settings, &code, &error), error);
-        UNIT_ASSERT(partition.GetTiers(0).GetFamily().HasColumnCacheMode());
-        UNIT_ASSERT(partition.GetTiers(0).GetFamily().GetColumnCacheMode() == NKikimrSchemeOp::ColumnCacheModeRegular);
+        settings.set_cache_mode(TSettings::CACHE_MODE_REGULAR);
+        UNIT_ASSERT_C(fixture.Apply(settings, &code, &error), error);
+        UNIT_ASSERT(fixture.GetFamily().HasColumnCacheMode());
+        UNIT_ASSERT(fixture.GetFamily().GetColumnCacheMode() == NKikimrSchemeOp::ColumnCacheModeRegular);
     }
 
     Y_UNIT_TEST(UnrelatedAlterDoesNotAddTierSettings) {

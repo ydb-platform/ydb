@@ -1,12 +1,8 @@
 #pragma once
 
-#include <ydb/core/base/appdata.h>
-#include <ydb/core/base/feature_flags.h>
-#include <ydb/core/protos/flat_scheme_op.pb.h>
-#include <ydb/public/api/protos/ydb_table.pb.h>
+#include "column_families.h"
 
 #include <util/generic/hash.h>
-#include <util/string/builder.h>
 
 namespace NKikimr {
 
@@ -54,73 +50,18 @@ namespace NKikimr {
 
             if (tierSettings.has_data()) {
                 auto* dst = tier->MutableStorageConfig();
-                auto applyDataSettings = [&](NKikimrSchemeOp::TStorageSettings* storage) {
-                    storage->SetPreferredPoolKind(tierSettings.data().media());
-                    storage->SetAllowOtherKinds(false);
-                };
-                applyDataSettings(dst->MutableData());
+                NPrivate::ApplyStoragePoolSettings(tierSettings.data(), dst->MutableData());
                 // Named tiers use DATA for both page collections and external blobs.
                 if (tierSettings.name() != "default") {
-                    applyDataSettings(dst->MutableExternal());
+                    NPrivate::ApplyStoragePoolSettings(tierSettings.data(), dst->MutableExternal());
                 }
             }
 
-            switch (tierSettings.compression()) {
-                case Ydb::Table::Tier::COMPRESSION_UNSPECIFIED:
-                    break;
-                case Ydb::Table::Tier::COMPRESSION_NONE:
-                    tier->SetColumnCodec(NKikimrSchemeOp::ColumnCodecPlain);
-                    tier->ClearColumnCodecLevel();
-                    break;
-                case Ydb::Table::Tier::COMPRESSION_LZ4:
-                    tier->SetColumnCodec(NKikimrSchemeOp::ColumnCodecLZ4);
-                    tier->ClearColumnCodecLevel();
-                    break;
-                case Ydb::Table::Tier::COMPRESSION_ZSTD:
-                    tier->SetColumnCodec(NKikimrSchemeOp::ColumnCodecZSTD);
-                    break;
-                default:
-                    *code = Ydb::StatusIds::BAD_REQUEST;
-                    *error = TStringBuilder()
-                        << "Unsupported compression value "
-                        << (ui32)tierSettings.compression()
-                        << " in tier '" << tierSettings.name() << "'";
-                    return false;
+            if (!NPrivate::ApplyFamilyCompressionSettings(tierSettings, tier, "tier", code, error)) {
+                return false;
             }
 
-            if (tierSettings.has_compression_level()) {
-                tier->SetColumnCodecLevel(tierSettings.compression_level());
-            }
-
-            switch (tierSettings.cache_mode()) {
-                case Ydb::Table::Tier::CACHE_MODE_UNSPECIFIED:
-                    break;
-                case Ydb::Table::Tier::CACHE_MODE_REGULAR:
-                    if (!AppData()->FeatureFlags.GetEnableTableCacheModes()) {
-                        *code = Ydb::StatusIds::BAD_REQUEST;
-                        *error = "Setting cache_mode is not allowed";
-                        return false;
-                    }
-                    tier->SetColumnCacheMode(NKikimrSchemeOp::ColumnCacheModeRegular);
-                    break;
-                case Ydb::Table::Tier::CACHE_MODE_IN_MEMORY:
-                    if (!AppData()->FeatureFlags.GetEnableTableCacheModes()) {
-                        *code = Ydb::StatusIds::BAD_REQUEST;
-                        *error = "Setting cache_mode is not allowed";
-                        return false;
-                    }
-                    tier->SetColumnCacheMode(NKikimrSchemeOp::ColumnCacheModeTryKeepInMemory);
-                    break;
-                default:
-                    *code = Ydb::StatusIds::BAD_REQUEST;
-                    *error = TStringBuilder()
-                        << "Unsupported cache mode value "
-                        << (ui32)tierSettings.cache_mode()
-                        << " in tier '" << tierSettings.name() << "'";
-                    return false;
-            }
-
-            return true;
+            return NPrivate::ApplyFamilyCacheModeSettings(tierSettings, tier, "tier", code, error);
         }
 
     public:

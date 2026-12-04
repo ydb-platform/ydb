@@ -1226,6 +1226,30 @@ public:
     }
 
 private:
+    static bool ParseStorageSettings(TCoNameValueTupleList settings, TColumnFamilySettings& result,
+        TStringBuf entity, TExprContext& ctx)
+    {
+        for (auto setting : settings) {
+            const auto name = setting.Name().Value();
+            if (name == "name") {
+                result.Name = TString(setting.Value().Cast<TCoAtom>().Value());
+            } else if (name == "data") {
+                result.Data = TString(setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value());
+            } else if (name == "compression") {
+                result.Compression = TString(setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value());
+            } else if (name == "compression_level") {
+                result.CompressionLevel = FromString<i32>(setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value());
+            } else if (name == "cache_mode") {
+                result.CacheMode = TString(setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value());
+            } else {
+                ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
+                    TStringBuilder() << "Unknown " << entity << " setting name: " << name));
+                return false;
+            }
+        }
+        return true;
+    }
+
     virtual TStatus HandleWriteTable(TKiWriteTable node, TExprContext& ctx) override {
         if (!EnsureWorldType(node.World().Ref(), ctx)) {
             return TStatus::Error;
@@ -2256,29 +2280,8 @@ private:
         for (auto columnFamily : create.ColumnFamilies()) {
             if (auto maybeTupleList = columnFamily.Maybe<TCoNameValueTupleList>()) {
                 TColumnFamily family;
-                for (auto familySetting : maybeTupleList.Cast()) {
-                    auto name = familySetting.Name().Value();
-                    if (name == "name") {
-                        family.Name = TString(familySetting.Value().Cast<TCoAtom>().Value());
-                    } else if (name == "data") {
-                        family.Data = TString(
-                            familySetting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value()
-                        );
-                    } else if (name == "compression") {
-                        family.Compression = TString(
-                            familySetting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value()
-                        );
-                    } else if (name == "compression_level") {
-                        family.CompressionLevel = FromString<i32>(familySetting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value());
-                    } else if (name == "cache_mode") {
-                        family.CacheMode = TString(
-                            familySetting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value()
-                        );
-                    } else {
-                        ctx.AddError(TIssue(ctx.GetPosition(familySetting.Name().Pos()),
-                            TStringBuilder() << "Unknown column family setting name: " << name));
-                        return TStatus::Error;
-                    }
+                if (!ParseStorageSettings(maybeTupleList.Cast(), family, "column family", ctx)) {
+                    return TStatus::Error;
                 }
                 meta->ColumnFamilies.push_back(family);
             }
@@ -2287,29 +2290,8 @@ private:
         for (auto tierNode : create.Tiers()) {
             if (auto maybeTupleList = tierNode.Maybe<TCoNameValueTupleList>()) {
                 TTier tier;
-                for (auto tierSetting : maybeTupleList.Cast()) {
-                    auto name = tierSetting.Name().Value();
-                    if (name == "name") {
-                        tier.Name = TString(tierSetting.Value().Cast<TCoAtom>().Value());
-                    } else if (name == "data") {
-                        tier.Data = TString(
-                            tierSetting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value()
-                        );
-                    } else if (name == "compression") {
-                        tier.Compression = TString(
-                            tierSetting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value()
-                        );
-                    } else if (name == "compression_level") {
-                        tier.CompressionLevel = FromString<i32>(tierSetting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value());
-                    } else if (name == "cache_mode") {
-                        tier.CacheMode = TString(
-                            tierSetting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value()
-                        );
-                    } else {
-                        ctx.AddError(TIssue(ctx.GetPosition(tierSetting.Name().Pos()),
-                            TStringBuilder() << "Unknown tier setting name: " << name));
-                        return TStatus::Error;
-                    }
+                if (!ParseStorageSettings(maybeTupleList.Cast(), tier, "tier", ctx)) {
+                    return TStatus::Error;
                 }
                 meta->Tiers.push_back(tier);
             }

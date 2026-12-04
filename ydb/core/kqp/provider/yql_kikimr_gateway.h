@@ -544,7 +544,7 @@ void FillLocalBloomFilterSetting(TIndexDescription::TLocalBloomFilterDescription
 void FillLocalBloomNgramFilterSetting(TIndexDescription::TLocalBloomNgramFilterDescription& desc,
     const TString& name, const TString& value, TString& error);
 
-struct TColumnFamily {
+struct TColumnFamilySettings {
     TString Name;
     TMaybe<TString> Data;
     TMaybe<TString> Compression;
@@ -552,13 +552,9 @@ struct TColumnFamily {
     TMaybe<TString> CacheMode;
 };
 
-struct TTier {
-    TString Name;
-    TMaybe<TString> Data;
-    TMaybe<TString> Compression;
-    TMaybe<i32> CompressionLevel;
-    TMaybe<TString> CacheMode;
-};
+struct TColumnFamily : TColumnFamilySettings {};
+
+struct TTier : TColumnFamilySettings {};
 
 struct TTtlSettings {
     enum class EUnit: ui32 {

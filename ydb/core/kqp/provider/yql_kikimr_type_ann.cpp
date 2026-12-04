@@ -1000,6 +1000,12 @@ namespace {
                 return IGraphTransformer::TStatus::Error;
             }
 
+            if (!stored && columnMeta.TypeInfo.GetTypeId() == NKikimr::NScheme::NTypeIds::Pg) {
+                ctx.AddError(TIssue(ctx.GetPosition(columnTuple.Item(1).Pos()),
+                    "VIRTUAL GENERATED columns with PostgreSQL result types are not supported"));
+                return IGraphTransformer::TStatus::Error;
+            }
+
             if (keyColumns.contains(columnName)) {
                 ctx.AddError(TIssue(ctx.GetPosition(columnTuple.Pos()), TStringBuilder()
                     << "Generated columns cannot be part of the primary key"));
@@ -2670,11 +2676,6 @@ private:
                         if (!SessionCtx->Config().FeatureFlags.GetEnableAddColumnGeneratedVirtual()) {
                             ctx.AddError(TIssue(ctx.GetPosition(nameNode.Pos()),
                                 "Adding VIRTUAL GENERATED columns is disabled (EnableAddColumnGeneratedVirtual)"));
-                            return TStatus::Error;
-                        }
-                        if (actualType->GetKind() == ETypeAnnotationKind::Pg) {
-                            ctx.AddError(TIssue(ctx.GetPosition(typeNode.Pos()),
-                                "Adding VIRTUAL GENERATED columns with PostgreSQL types is not supported"));
                             return TStatus::Error;
                         }
                         if (!table->Metadata->SchemaVersion) {

@@ -1376,32 +1376,44 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         )", {{NKikimrScheme::StatusInvalidParameter, "used by generated column 'v'"}});
     }
 
-    Y_UNIT_TEST(AlterAddVirtualColumnRejectsPgTypes) {
+    Y_UNIT_TEST(VirtualColumnRejectsPgResultTypes) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableTablePgTypes(true).DisablePgCompatibility(false));
         EnableGeneratedColumns(runtime);
 
-        ui64 txId = 100;
-        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+        const TString table = R"(
             Name: "Table"
             Columns { Name: "key" Type: "Uint32" }
             Columns { Name: "payload" Type: "pgint4" }
             KeyColumnNames: ["key"]
-        )");
+        )";
+        const auto virtualColumn = [](bool notNull) -> TString {
+            return TStringBuilder() << R"(
+                Columns {
+                    Name: "v"
+                    Type: "pgint4"
+                    NotNull: )" << (notNull ? "true" : "false") << R"(
+                    DefaultFromExpression {
+                        ExprText: "payload"
+                        Stored: false
+                        DependencyColumnNames: ["payload"]
+                    }
+                }
+            )";
+        };
+        const TString error = "VIRTUAL GENERATED columns with PostgreSQL result types are not supported";
+
+        ui64 txId = 100;
+        for (const bool notNull : {false, true}) {
+            TestCreateTable(runtime, ++txId, "/MyRoot", table + virtualColumn(notNull), {{NKikimrScheme::StatusSchemeError, error}});
+        }
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", table);
         env.TestWaitNotification(runtime, txId);
 
-        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
-            Name: "Table"
-            Columns {
-                Name: "v"
-                Type: "pgint4"
-                DefaultFromExpression {
-                    ExprText: "payload"
-                    Stored: false
-                    DependencyColumnNames: ["payload"]
-                }
-            }
-        )", {{NKikimrScheme::StatusInvalidParameter, "Adding VIRTUAL GENERATED columns with PostgreSQL types is not supported"}});
+        for (const bool notNull : {false, true}) {
+            TestAlterTable(runtime, ++txId, "/MyRoot", R"(Name: "Table")" + virtualColumn(notNull), {{NKikimrScheme::StatusInvalidParameter, error}});
+        }
 
         UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "v"));
     }

@@ -6479,34 +6479,20 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             exec("ALTER TABLE `/Root/TestTable` DROP COLUMN virtual_value;");
         }
 
-        Y_UNIT_TEST(AlterAddVirtualColumnRejectsPgTypes) {
+        Y_UNIT_TEST_TWIN(VirtualColumnRejectsPgResultTypes, NotNull) {
             TTestFixture fixture(R"(
                 CREATE TABLE TestTable (k Int32 NOT NULL, payload PgText, PRIMARY KEY (k));
             )", "INSERT INTO TestTable (k) VALUES (1);", GeneratedColumnsPgAppConfig());
 
-            const TString error = "Adding VIRTUAL GENERATED columns with PostgreSQL types is not supported";
-            fixture.Rejects("ALTER TABLE TestTable ADD COLUMN v PgText NOT NULL AS (payload);", error);
-            fixture.Rejects("ALTER TABLE TestTable ADD COLUMN v PgText AS (payload);", error);
+            const TString error = "VIRTUAL GENERATED columns with PostgreSQL result types are not supported";
+            const std::string type = NotNull ? "PgText NOT NULL" : "PgText";
+            const std::string column = "v " + type + " GENERATED ALWAYS AS (payload) VIRTUAL";
+
+            fixture.Rejects("CREATE TABLE WithVirtual (k Int32 NOT NULL, payload PgText, " + column + ", PRIMARY KEY (k));", error);
+            fixture.Rejects("ALTER TABLE TestTable ADD COLUMN " + column + ";", error);
 
             fixture.Exec("ALTER TABLE TestTable ADD COLUMN v PgText;");
             fixture.Check("SELECT k FROM TestTable;", "[[1]]");
-        }
-
-        Y_UNIT_TEST(NotNullPgVirtualDoesNotBecomeWriteConstraint) {
-            TTestFixture fixture(R"(
-                CREATE TABLE TestTable (
-                    k Int32 NOT NULL,
-                    payload PgText NOT NULL,
-                    virtual_value PgText NOT NULL GENERATED ALWAYS AS (payload) VIRTUAL,
-                    PRIMARY KEY (k)
-                );
-            )", "", GeneratedColumnsPgAppConfig());
-
-            fixture.Exec("INSERT INTO TestTable (k, payload) VALUES (1, 'one'pt);");
-            fixture.Exec("UPSERT INTO TestTable (k, payload) VALUES (1, 'updated'pt);");
-            fixture.Exec("REPLACE INTO TestTable (k, payload) VALUES (2, 'two'pt);");
-            fixture.Exec("UPDATE TestTable SET payload = 'again'pt WHERE k = 1;");
-            fixture.Check("SELECT k, virtual_value FROM TestTable ORDER BY k;", R"([[1;"again"];[2;"two"]])");
         }
 
         Y_UNIT_TEST_TWIN(UnsupportedVirtualColumnUsagesAreRejected, AlterAddColumn) {

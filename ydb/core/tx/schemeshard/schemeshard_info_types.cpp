@@ -595,8 +595,8 @@ bool ValidateNewColumnExpression(const NKikimrSchemeOp::TColumnDescription& col,
         return false;
     }
 
-    if (isAlter && !stored && isPgType) {
-        errStr = "Adding VIRTUAL GENERATED columns with PostgreSQL types is not supported";
+    if (!defaultExpression.GetWritable() && !stored && isPgType) {
+        errStr = "VIRTUAL GENERATED columns with PostgreSQL result types are not supported";
         return false;
     }
 

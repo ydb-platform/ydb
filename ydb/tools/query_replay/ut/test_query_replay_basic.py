@@ -1,3 +1,5 @@
+"""Базовые сценарии offline QR CLI: happy path, metadata, GUC, ошибка компиляции."""
+
 import json
 import unittest
 
@@ -35,7 +37,7 @@ HAPPY_PATH = {
     'query_text': 'SELECT 1;',
 }
 
-METADATA_CANARY = {
+ROW_TABLE_METADATA_QUERY = {
     'query_id': 'metadata-row-table',
     'query_text': 'SELECT id FROM `/Root/t1`;',
     'query_plan': json.dumps({
@@ -57,7 +59,7 @@ BROKEN_SQL = {
 }
 
 
-class TestQueryReplaySmoke(unittest.TestCase):
+class TestQueryReplayBasic(unittest.TestCase):
     def test_local_happy_path(self):
         assert_local_compile_ok(self, HAPPY_PATH)
 
@@ -65,10 +67,10 @@ class TestQueryReplaySmoke(unittest.TestCase):
         assert_yt_ok(self, HAPPY_PATH, '--log-level', 'ERROR')
 
     def test_local_static_table_metadata(self):
-        assert_local_plan_ok(self, METADATA_CANARY)
+        assert_local_plan_ok(self, ROW_TABLE_METADATA_QUERY)
 
     def test_yt_static_table_metadata(self):
-        assert_yt_ok(self, METADATA_CANARY, '--log-level', 'ERROR')
+        assert_yt_ok(self, ROW_TABLE_METADATA_QUERY, '--log-level', 'ERROR')
 
     def test_local_guc_survives_legacy_fallback_retry(self):
         output = assert_local_compile_ok(self, GUC_FALLBACK_RETRY, env=DUMP_GUC_ENV)

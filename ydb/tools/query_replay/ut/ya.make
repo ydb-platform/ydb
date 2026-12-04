@@ -5,9 +5,10 @@ PY_SRCS(
 )
 
 TEST_SRCS(
+    test_query_replay_basic.py
+    test_query_replay_compile.py
     test_query_replay_fallback.py
-    test_query_replay_smoke.py
-    test_query_replay_canaries.py
+    test_query_replay_plans.py
 )
 
 DEPENDS(

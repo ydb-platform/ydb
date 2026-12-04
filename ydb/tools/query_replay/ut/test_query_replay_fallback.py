@@ -1,10 +1,16 @@
-import json
-import subprocess
-import tempfile
-import unittest
-from pathlib import Path
+"""NewRBO → legacy optimizer retry: forced pragma, row-table и DML/SELECT evidence."""
 
-import yatest.common
+import json
+import unittest
+
+from helpers import (
+    TABLE_T1,
+    YT_BINARY,
+    assert_legacy_retry,
+    assert_local_compile_ok,
+    run_replay,
+    table_meta,
+)
 
 
 ROW_TABLE_METADATA = {
@@ -36,49 +42,59 @@ REPLAY_CASES = (
             'query_plan': json.dumps({
                 'tables': [{'name': '/Root/t1', 'reads': [{'type': 'FullScan', 'columns': ['id']}]}],
             }),
-            'table_meta_serialization_type': 2,  # EMetaSerializationType::Json
-            'table_metadata': [json.dumps(ROW_TABLE_METADATA)],
+            **table_meta(ROW_TABLE_METADATA),
         },
     ),
 )
 
+DML_LEGACY_FALLBACK = {
+    'query_id': 'dml-legacy-fallback',
+    'query_text': (
+        "PRAGMA ydb.OptFallbackToLegacyOptimizer = 'true'; "
+        'UPSERT INTO `/Root/t1` (id, val) VALUES (1u, 2u);'
+    ),
+    **table_meta(TABLE_T1),
+}
+
+SELECT_LEGACY_FALLBACK = {
+    'query_id': 'select-legacy-fallback',
+    'query_text': (
+        "PRAGMA ydb.OptFallbackToLegacyOptimizer = 'true'; "
+        'SELECT id, val FROM `/Root/t1` WHERE id = 1u;'
+    ),
+    **table_meta(TABLE_T1),
+}
+
 
 class TestQueryReplayFallback(unittest.TestCase):
-    def replay(self, binary, query, *options):
-        replay_details = {
-            'query_type': 'QUERY_TYPE_SQL_DML',
-            'query_cluster': 'local',
-            'query_database': '/Root',
-            'query_plan': json.dumps({'tables': []}),
-            'table_metadata': json.dumps([]),
-            **query,
-        }
-        with tempfile.TemporaryDirectory() as workdir:
-            query_file = Path(workdir) / 'query.json'
-            query_file.write_text(json.dumps(replay_details), encoding='utf-8')
-            result = subprocess.run(
-                [yatest.common.binary_path(binary), '--query', str(query_file), *options],
-                cwd=workdir,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                timeout=30,
-            )
-        self.assertEqual(result.returncode, 0, result.stdout)
-        return result.stdout
-
     def test_local_replay_retries_with_legacy_optimizer(self):
         for _, query in REPLAY_CASES:
             with self.subTest(query_id=query['query_id']):
-                output = self.replay('ydb/tools/query_replay/ydb_query_replay', query)
-                self.assertIn('Successful queries: 1', output.splitlines(), output)
+                assert_local_compile_ok(self, query)
 
     def test_yt_replay_retries_with_legacy_optimizer(self):
         for expected_error, query in REPLAY_CASES:
             with self.subTest(query_id=query['query_id']):
-                output = self.replay('ydb/tools/query_replay_yt/query_replay_yt', query, '--log-level', 'TRACE')
-                _, compile_error, retry_output = output.partition(expected_error)
-                self.assertTrue(compile_error, output)
-                self.assertIn('YqlTransformer:', retry_output, output)
-                # Successful replay is printed as "unspecified" by the YT CLI.
-                self.assertIn('unspecified', retry_output.splitlines(), output)
+                result = run_replay(YT_BINARY, query, '--log-level', 'TRACE')
+                self.assertEqual(result.returncode, 0, result.stdout)
+                retry_output = assert_legacy_retry(self, result.stdout, expected_error)
+                self.assertIn('unspecified', retry_output.splitlines(), result.stdout)
+
+    def test_yt_dml_legacy_fallback_retries(self):
+        result = run_replay(YT_BINARY, DML_LEGACY_FALLBACK, '--log-level', 'TRACE')
+        self.assertEqual(result.returncode, 0, result.stdout)
+        retry_output = assert_legacy_retry(
+            self, result.stdout, 'Forced fallback to legacy optimizer'
+        )
+        self.assertIn('unspecified', retry_output.splitlines(), result.stdout)
+
+    def test_yt_select_legacy_fallback_retries(self):
+        result = run_replay(YT_BINARY, SELECT_LEGACY_FALLBACK, '--log-level', 'TRACE')
+        self.assertEqual(result.returncode, 0, result.stdout)
+        retry_output = assert_legacy_retry(
+            self, result.stdout, 'Forced fallback to legacy optimizer'
+        )
+        self.assertIn('unspecified', retry_output.splitlines(), result.stdout)
+
+    def test_local_dml_legacy_fallback_compiles(self):
+        assert_local_compile_ok(self, DML_LEGACY_FALLBACK)

@@ -15,7 +15,7 @@ LOCAL_BINARY = 'ydb/tools/query_replay/ydb_query_replay'
 YT_BINARY = 'ydb/tools/query_replay_yt/query_replay_yt'
 
 # Empty recorded plan: CheckQueryPlan only walks *old* tables, so compile success
-# alone is enough. Use this for canaries that must catch new compile_error noise.
+# alone is enough for fixtures that only care about compile_error regressions.
 EMPTY_PLAN = json.dumps({'tables': []})
 
 PLAN_MISMATCH_MARKER = 'Found plan mismatch'
@@ -39,7 +39,7 @@ TABLE_T1 = {
     'KeyColunmNames': ['id'],
 }
 
-GUC_MARKER_USER = 'qr_smoke_guc_user'
+GUC_MARKER_USER = 'qr_guc_user'
 
 # Marker lives only in session_settings once: a first-attempt dump cannot inflate
 # marker counts enough to hide an empty re-import on the legacy retry host.
@@ -173,8 +173,3 @@ def assert_yt_sql_compile_error(test_case, query, *options):
     test_case.assertNotIn('unspecified', result.stdout.splitlines(), result.stdout)
     test_case.assertIn('Failed to compile query:', result.stdout, result.stdout)
     return result.stdout
-
-
-# Backwards-compatible aliases used by older call sites / reviews.
-assert_local_ok = assert_local_compile_ok
-assert_guc_imported = assert_guc_imported_on_retry

@@ -165,7 +165,8 @@ bool TTransQueue::Load(NIceDb::TNiceDb& db) {
             TSchemaOperation * savedOp = &saved.first->second;
             if (rowset.HaveValue<Schema::SchemaOperations::TableShardDigest>()) {
                 if (!savedOp->DataDigest.ParseFromString(
-                        rowset.GetValue<Schema::SchemaOperations::TableShardDigest>())) {
+                        rowset.GetValue<Schema::SchemaOperations::TableShardDigest>()))
+                {
                     savedOp->DataDigest.Clear();
                 }
             }

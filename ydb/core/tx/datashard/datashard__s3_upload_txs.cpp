@@ -82,7 +82,8 @@ bool TDataShard::TTxChangeS3UploadStatus::Execute(TTransactionContext& txc, cons
         auto& pending = msg.PendingDataDigest;
         if (msg.Status == TS3Upload::EStatus::Complete
             && pending.GetUploadId() == upload.Id
-            && !pending.GetDigest().empty()) {
+            && !pending.GetDigest().empty())
+        {
             Reply->DataDigest = pending.GetDigest();
             *op->DataDigest.MutablePending() = std::move(pending);
             row.Update<Schema::SchemaOperations::TableShardDigest>(

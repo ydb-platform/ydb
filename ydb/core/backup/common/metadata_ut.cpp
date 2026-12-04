@@ -168,7 +168,8 @@ Y_UNIT_TEST_SUITE(TableChecksumMetadataTest) {
 
     Y_UNIT_TEST(RejectsMalformedChecksumErrors) {
         for (const TString error : { "null", R"({})", R"({"code":"x"})", R"({"code":"","message":"message"})",
-                 R"({"code":"x","message":17})" }) {
+                 R"({"code":"x","message":17})" })
+        {
             const auto json =
                 TStringBuilder() << R"({"table_checksum":{"version":1,"error":)" << error << "}}";
             UNIT_ASSERT_EXCEPTION(TMetadata::Deserialize(json, true), yexception);
@@ -187,7 +188,8 @@ Y_UNIT_TEST_SUITE(TableChecksumMetadataTest) {
     Y_UNIT_TEST(DisabledIgnoresInvalidAndUnknownChecksums) {
         for (const TString value : { "null", "17", R"({"version":999})", R"({"version":0,"count":"1","hash":"2"})",
                  R"({"version":2,"count":"1","hash":"2"})",
-               R"({"version":1,"count":"-1","hash":"2"})" }) {
+               R"({"version":1,"count":"-1","hash":"2"})" })
+        {
             const TString json = TStringBuilder() << "{\"table_checksum\":" << value << "}";
             UNIT_ASSERT(!TMetadata::Deserialize(json).GetTableChecksum());
         }
@@ -196,7 +198,8 @@ Y_UNIT_TEST_SUITE(TableChecksumMetadataTest) {
     Y_UNIT_TEST(UnsupportedVersionsProduceChecksumErrors) {
         for (const TString value : { R"({"version":0,"count":"1","hash":"2"})", R"({"version":999})",
                  R"({"version":2,"future_layout":[1,2,3]})",
-               R"({"version":18446744073709551615})" }) {
+               R"({"version":18446744073709551615})" })
+        {
             const TString json = TStringBuilder()
                                  << R"({"version":1,"permissions":1,"table_checksum":)"
                 << value
@@ -214,7 +217,8 @@ Y_UNIT_TEST_SUITE(TableChecksumMetadataTest) {
 
     Y_UNIT_TEST(RejectsMalformedChecksums) {
         for (const TString value : { "null", "17", "{}", R"({"version":"1"})", R"({"version":-1})",
-                 R"({"version":1.5})", R"({"version":1})" }) {
+                 R"({"version":1.5})", R"({"version":1})" })
+        {
             const TString json = TStringBuilder() << "{\"table_checksum\":" << value << "}";
             UNIT_ASSERT_EXCEPTION(TMetadata::Deserialize(json, true), yexception);
         }
@@ -222,7 +226,8 @@ Y_UNIT_TEST_SUITE(TableChecksumMetadataTest) {
 
     Y_UNIT_TEST(RequiresAlgorithmForChecksums) {
         for (const TString& algorithm : { TString(), TString(",\"algorithm\":null"), TString(",\"algorithm\":17"),
-                 TString(",\"algorithm\":\"\"") }) {
+                 TString(",\"algorithm\":\"\"") })
+        {
             const TString json = TStringBuilder()
                                  << R"({"table_checksum":{"version":1,"count":"1","hash":"0000000000000002")"
                                  << algorithm

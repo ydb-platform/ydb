@@ -186,7 +186,6 @@ namespace NKikimr::NStorage {
 
     void TStateStorageSelfHealStep::Send(const TActorIdentity& self, std::unique_ptr<TEvNodeConfigInvokeOnRoot> request) {
         Committed = false;
-        request->LocalStateStorageSelfHealStep = true;
         self.Send(MakeBlobStorageNodeWardenID(self.NodeId()), request.release(), 0, ++Cookie);
         self.Schedule(Max(WaitForConfigStep, MinStepResponseTimeout), new TEvents::TEvWakeup(Cookie));
     }

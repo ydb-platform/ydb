@@ -602,6 +602,45 @@ TEST_F(TBufferedYsonWriterTest, CompletedTopLevelNodeStaysBuffered)
     EXPECT_EQ("{\"key\"=\"value\";}", outputStream.Str());
 }
 
+TEST_F(TBufferedYsonWriterTest, BufferedSizeTracksSerializedBytes)
+{
+    for (auto format : {EYsonFormat::Text, EYsonFormat::Binary, EYsonFormat::Pretty}) {
+        TStringStream outputStream;
+        TStringStream referenceStream;
+        TBufferedYsonWriter writer(&outputStream, format);
+        TBufferedYsonWriter referenceWriter(&referenceStream, format);
+
+        auto check = [&] {
+            EXPECT_EQ(referenceStream.Str().size(), outputStream.Str().size() + writer.GetBufferedSize());
+        };
+        auto emit = [&] (auto callback) {
+            callback(writer);
+            callback(referenceWriter);
+            referenceWriter.Flush();
+            check();
+        };
+
+        EXPECT_EQ(0u, writer.GetBufferedSize());
+        emit([] (auto& writer) { writer.OnBeginList(); });
+        emit([] (auto& writer) { writer.OnListItem(); });
+        emit([] (auto& writer) { writer.OnStringScalar("\n\t\"\\"); });
+        EXPECT_TRUE(outputStream.Str().empty());
+        EXPECT_GT(writer.GetBufferedSize(), 0u);
+        for (int index = 0; index < 100; ++index) {
+            emit([] (auto& writer) { writer.OnListItem(); });
+            emit([] (auto& writer) { writer.OnInt64Scalar(123); });
+        }
+        EXPECT_FALSE(outputStream.Str().empty());
+        emit([] (auto& writer) { writer.OnListItem(); });
+        emit([] (auto& writer) { writer.OnStringScalar(std::string(512, 'a')); });
+        emit([] (auto& writer) { writer.OnEndList(); });
+
+        writer.Flush();
+        EXPECT_EQ(0u, writer.GetBufferedSize());
+        EXPECT_EQ(referenceStream.Str(), outputStream.Str());
+    }
+}
+
 TEST_F(TBufferedYsonWriterTest, FlushWhileWritingList)
 {
     const std::string value(512, 'a');

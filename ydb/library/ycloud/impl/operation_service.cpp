@@ -12,6 +12,7 @@ using namespace NKikimr;
 TOperationServiceSettings::TOperationServiceSettings(TString endpoint, TStringBuf userAgentHint) {
     Endpoint = std::move(endpoint);
     UserAgentPrefix = BuildUserAgentPrefix(userAgentHint);
+    ResponseLog = NGrpcActorClient::EGrpcResponseLog::StatusCode;
 }
 
 class TOperationService : public NActors::TActor<TOperationService>, public NActors::IActorExceptionHandler, NGrpcActorClient::TGrpcServiceClient<yandex::cloud::priv::iam::v1::OperationService> {
@@ -25,7 +26,8 @@ class TOperationService : public NActors::TActor<TOperationService>, public NAct
     };
 
     void Handle(TEvOperationService::TEvGetOperationRequest::TPtr& ev) {
-        MakeCall<TGetOperationRequest>(std::move(ev));
+        const auto deadline = ev->Get()->Deadline;
+        MakeCall<TGetOperationRequest>(std::move(ev), deadline);
     }
 
 public:

@@ -144,6 +144,7 @@ class TJsonNodes : public TViewerPipeClient {
     std::unordered_set<TNodeId> RestrictedNodeIds; // due to access rights
     bool RestrictToDatabaseNodes = false; // the filter by RestrictedNodeIds is required, even if the set is empty
     std::unordered_set<TNodeId> FilterNodeIds;
+    bool FilterByNodeIds = false; // the filter by FilterNodeIds is required, even if the set is empty
     std::unordered_set<ui32> FilterGroupIds;
     std::optional<std::size_t> Offset;
     std::optional<std::size_t> Limit;
@@ -1269,6 +1270,7 @@ public:
             FilterNodeIds.erase(itZero);
             FilterNodeIds.insert(TlsActivationContext->ActorSystem()->NodeId);
         }
+        FilterByNodeIds = !FilterNodeIds.empty();
         if (Params.Get("with") == "missing") {
             With = EWith::MissingDisks;
             FieldsRequired.set(+ENodeFields::Missing);
@@ -1465,7 +1467,11 @@ public:
         } else if (!FilterGroupIds.empty() || FieldsRequired.test(+ENodeFields::VDisks)
                 || FieldsRequired.test(+ENodeFields::DDisks)) {
             VSlotsResponse = MakeCachedRequestBSControllerVSlots(NeedsDDiskPoolNames());
-            FilterStorageStage = EFilterStorageStage::VSlots;
+            if (FilterStorageStage == EFilterStorageStage::None) {
+                // the storage pools of a database (the Pools stage set above) are resolved first,
+                // the VSlots are processed when the stages get to them
+                FilterStorageStage = EFilterStorageStage::VSlots;
+            }
         }
         if (With != EWith::Everything || (!FilterDatabase && Type == EType::Storage)) {
             if (!PDisksResponse) {
@@ -1531,7 +1537,7 @@ public:
     }
 
     bool HasPendingFilters() const {
-        return (With != EWith::Everything) || (Type != EType::Any) || !Filter.empty() || !FilterNodeIds.empty()
+        return (With != EWith::Everything) || (Type != EType::Any) || !Filter.empty() || FilterByNodeIds
             || ProblemNodesOnly || AliveOnly || UptimeSeconds > 0 || !FilterGroup.empty() || RestrictToDatabaseNodes;
     }
 
@@ -1562,6 +1568,12 @@ public:
 
     bool FilterDone() const {
         return PreFilterDone() && FilterStorageStage == EFilterStorageStage::None && !NeedFilter;
+    }
+
+    // The storage pools were not resolved to groups, so there is no pool filter. The VSlots are still needed:
+    // for the disks of the nodes that do not answer themselves and for an explicit group filter.
+    EFilterStorageStage GetStorageStageWithoutPools() const {
+        return VSlotsResponse ? EFilterStorageStage::VSlots : EFilterStorageStage::None;
     }
 
     void ApplyFilter() {
@@ -1681,7 +1693,7 @@ public:
         if (Type != EType::Any) {
             return;
         }
-        if (!FilterNodeIds.empty() && FieldsAvailable.test(+ENodeFields::NodeId)) {
+        if (FilterByNodeIds && FieldsAvailable.test(+ENodeFields::NodeId)) {
             TNodeView nodeView;
             for (TNode* node : NodeView) {
                 if (FilterNodeIds.count(node->GetNodeId()) > 0) {
@@ -1692,6 +1704,7 @@ public:
             FoundNodes = TotalNodes = NodeView.size();
             InvalidateNodes();
             FilterNodeIds.clear();
+            FilterByNodeIds = false;
             AddEvent("Id Filter Applied");
         }
         if (NeedFilter) {
@@ -2519,6 +2532,19 @@ public:
             DDiskGroupsProcessed = true;
         }
 
+        if (FilterStorageStage == EFilterStorageStage::Pools && FilterStoragePools.empty()) {
+            // The pools were to be taken from the database (all navigate requests are processed by now),
+            // and it gave none: no domain description, or no storage pools of its own.
+            // There is nothing to filter by, so go on without the pool filter instead of waiting forever.
+            const bool databaseResolved = (!DatabaseNavigateResponse || DatabaseNavigateResponse->IsOk())
+                && (!ResourceNavigateResponse || ResourceNavigateResponse->IsOk());
+            if (databaseResolved) {
+                // The nodes are not limited to the database, and nothing else in the response tells it.
+                // A database that was not resolved has a problem of its own and an empty list.
+                AddProblem("filter-not-applied");
+            }
+            FilterStorageStage = GetStorageStageWithoutPools();
+        }
         if (FilterStorageStage == EFilterStorageStage::Pools && StoragePoolsResponse && StoragePoolsResponse->IsDone()) {
             if (StoragePoolsResponse->IsOk()) {
                 for (const auto& storagePoolEntry : StoragePoolsResponse->Get()->Record.GetEntries()) {
@@ -2534,7 +2560,7 @@ public:
                 FilterStorageStage = EFilterStorageStage::Groups;
             } else {
                 AddProblem("bsc-storage-pools-no-data");
-                FilterStorageStage = EFilterStorageStage::None;
+                FilterStorageStage = GetStorageStageWithoutPools();
             }
             StoragePoolsResponse.reset();
         }
@@ -2551,7 +2577,7 @@ public:
                 FilterStorageStage = EFilterStorageStage::VSlots;
             } else {
                 AddProblem("bsc-storage-groups-no-data");
-                FilterStorageStage = EFilterStorageStage::None;
+                FilterStorageStage = GetStorageStageWithoutPools();
             }
         }
         if (FilterStorageStage == EFilterStorageStage::VSlots && VSlotsResponse && VSlotsResponse->IsDone()) {
@@ -2565,6 +2591,9 @@ public:
                             }
                         }
                     }
+                    // no node of the groups (or none of them among the requested nodes) is an empty result,
+                    // not a missing filter
+                    FilterByNodeIds = true;
                 }
                 std::unordered_map<std::pair<TNodeId, ui32>, std::size_t> slotsPerDisk;
                 for (const auto& slotEntry : VSlotsResponse->Get()->Record.GetEntries()) {
@@ -3357,7 +3386,7 @@ public:
     }
 
     void Handle(NSysView::TEvSysView::TEvGetStoragePoolsResponse::TPtr& ev) {
-        if (StoragePoolsResponse->Set(std::move(ev))) {
+        if (StoragePoolsResponse && StoragePoolsResponse->Set(std::move(ev))) { // the response is reset once it is processed
             ProcessResponses();
             RequestDone();
         }

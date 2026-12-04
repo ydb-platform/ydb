@@ -283,7 +283,7 @@ public:
     TEngineFlat(const TEngineFlatSettings& settings)
         : Settings(settings)
         , Alloc(__LOCATION__, Settings.AllocCounters)
-        , Env(Alloc)
+        , Env(Alloc, /*voidWithEffects=*/true)
         , Strings(Env)
         , NeedDiagnostics(false)
         , Status(EStatus::Unknown)
@@ -699,7 +699,7 @@ public:
                 TProxyExecData execData(Settings, Strings, StepTxId, TabletInfos, TxLocks);
 
                 {
-                    TMemoryUsageInfo memInfo("Memory");
+                    TMemoryUsageHolder memInfo("Memory");
                     THolderFactory holderFactory(Alloc.Ref(), memInfo, Settings.FunctionRegistry);
 
                     for (auto& pair : ExecutionReplies) {
@@ -1195,7 +1195,7 @@ public:
             TVector<TString> readResults;
             THashMap<ui64, TCallableResults> resultsPerTarget;
 
-            TMemoryUsageInfo memInfo("Memory");
+            TMemoryUsageHolder memInfo("Memory");
             THolderFactory holderFactory(Alloc.Ref(), memInfo, Settings.FunctionRegistry);
 
             for (auto pgm : ProgramPerOrigin) {
@@ -1397,7 +1397,7 @@ public:
 
         ExecutionReplies.clear();
         try {
-            TMemoryUsageInfo memInfo("Memory");
+            TMemoryUsageHolder memInfo("Memory");
             THolderFactory holderFactory(Alloc.Ref(), memInfo, Settings.FunctionRegistry);
 
             for (auto pgm : ProgramPerOrigin) {

@@ -754,11 +754,15 @@ public:
             }
 
 <<<<<<< HEAD
+<<<<<<< HEAD
             const bool partitionHeartbeats = stream->ResolvedTimestamps != TDuration::Zero();
 =======
             const bool partitionHeartbeats = stream->ResolvedTimestamps != TDuration::Zero()
                 && stream->HeartbeatMode != NKikimrSchemeOp::ECdcStreamHeartbeatModeAggregated;
 >>>>>>> 1b37033c601 ([KIKIMR-27673] [2/6] Attach a disabled CDC feed to topic replication (#60226))
+=======
+            const bool partitionHeartbeats = stream->ResolvedTimestamps != TDuration::Zero();
+>>>>>>> 1ff5e2104be (Use the release changefeed heartbeat settings)
             if (attachCdcTopic && (partitionHeartbeats || stream->SchemaChanges)) {
                 result->SetError(NKikimrScheme::StatusPreconditionFailed,
                     "Managed CDC attachment does not support partition heartbeats or schema changes");

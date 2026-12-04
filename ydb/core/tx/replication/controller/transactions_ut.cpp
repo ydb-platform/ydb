@@ -1,6 +1,5 @@
 #include "controller_impl.h"
 
-#include <ydb/core/base/hive.h>
 #include <ydb/core/tx/replication/ut_helpers/mock_service.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
 #include <ydb/core/tx/replication/ut_helpers/test_table.h>
@@ -47,25 +46,6 @@ private:
     const std::function<bool(IEventHandle&)> Predicate;
     bool Holding = true;
     TVector<THolder<IEventHandle>> Held;
-};
-
-class TDescribeReplyCatcher: public TActorBootstrapped<TDescribeReplyCatcher> {
-public:
-    explicit TDescribeReplyCatcher(NThreading::TPromise<NKikimrReplication::TEvDescribeReplicationResult> promise)
-        : Promise(std::move(promise))
-    {}
-
-    void Bootstrap() { Become(&TThis::StateWork); }
-
-    STATEFN(StateWork) {
-        if (ev->GetTypeRewrite() == TEvController::TEvDescribeReplicationResult::EventType) {
-            Promise.SetValue(ev->Get<TEvController::TEvDescribeReplicationResult>()->Record);
-            PassAway();
-        }
-    }
-
-private:
-    NThreading::TPromise<NKikimrReplication::TEvDescribeReplicationResult> Promise;
 };
 
 struct TTransactionsEnv: TEnv<> {
@@ -360,47 +340,71 @@ Y_UNIT_TEST_SUITE(ReplicationTransactions) {
     }
 
     void CheckDeletionPersistence(bool restart) {
-        TTransactionsEnv env;
+        TTransactionsEnv env(true, ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
         const auto txId = env.Assign(1);
         env.HoldCommits();
         env.Heartbeat();
         runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
         UNIT_ASSERT_VALUES_EQUAL(env.Count(), 1);
-        auto info = env.Send<TEvHive::TEvGetTabletStorageInfoResult>(Tests::Hive,
-            new TEvHive::TEvGetTabletStorageInfo(env.TabletId));
-        UNIT_ASSERT_VALUES_EQUAL(info->Get()->Record.GetStatus(), NKikimrProto::OK);
-        const auto& channel = info->Get()->Record.GetInfo().GetChannels(0);
-        const auto service = MakeBlobStorageProxyID(channel.GetHistory(channel.HistorySize() - 1).GetGroupID());
-        const auto original = runtime.GetLocalServiceId(service);
-        const auto tabletId = env.TabletId;
-        const auto gate = runtime.Register(new TEventGate(original, env.GetSender(), [tabletId](IEventHandle& ev) {
-            return ev.GetTypeRewrite() == TEvBlobStorage::TEvPut::EventType
-                && ev.Get<TEvBlobStorage::TEvPut>()->Id.TabletID() == tabletId;
-        }));
-        runtime.RegisterService(service, gate);
+        TVector<TEvBlobStorage::TEvPut::TPtr> heldWrites;
+        auto hold = runtime.AddObserver<TEvBlobStorage::TEvPut>([&](auto& ev) {
+            const auto& id = ev->Get()->Id;
+            if (id.TabletID() == env.TabletId && id.Channel() == 0) {
+                heldWrites.push_back(std::move(ev));
+            }
+        });
         env.CommitStatus(txId, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
-        runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
-        auto promise = NThreading::NewPromise<NKikimrReplication::TEvDescribeReplicationResult>();
-        auto future = promise.GetFuture();
-        runtime.Send(new IEventHandle(env.Controller, runtime.Register(new TDescribeReplyCatcher(promise)), env.Request()));
-        UNIT_ASSERT_C(!future.Wait(TDuration::MilliSeconds(100)), "Describe returned zero before TxIds deletion was durable");
-        runtime.RegisterService(service, original);
+        runtime.WaitFor("deletion log write", [&] { return !heldWrites.empty(); });
+        const auto deletion = heldWrites.front()->Get()->Id;
+        const auto writer = heldWrites.front()->Sender;
+        bool acknowledged = false;
+        auto ack = runtime.AddObserver<TEvBlobStorage::TEvPutResult>([&](auto& ev) {
+            if (ev->GetRecipientRewrite() == writer && ev->Get()->Id == deletion && ev->Get()->Status == NKikimrProto::OK) {
+                acknowledged = true;
+            }
+        });
+
+        const auto requester = runtime.AllocateEdgeActor();
+        bool requestDelivered = false;
+        auto describe = runtime.AddObserver<TEvController::TEvDescribeReplication>([&](auto& ev) {
+            if (ev->Sender == requester && ev->GetRecipientRewrite() == env.Controller) {
+                requestDelivered = true;
+            }
+        });
+        std::optional<bool> acknowledgedAtReply;
+        // Observe the send so a delayed delivery to the requester cannot hide an early reply.
+        auto previous = runtime.SetEventFilter([&](auto&, auto& ev) {
+            if (ev->GetRecipientRewrite() == requester && ev->GetTypeRewrite() == TEvController::TEvDescribeReplicationResult::EventType) {
+                if (!acknowledgedAtReply) {
+                    acknowledgedAtReply = acknowledged;
+                }
+            }
+            return false;
+        });
+        Y_DEFER { runtime.SetEventFilter(std::move(previous)); };
+        runtime.Send(new IEventHandle(env.Controller, requester, env.Request()), 0, true);
+        runtime.WaitFor("Describe delivered while the log write is held", [&] { return requestDelivered; });
+        hold.Remove();
         if (restart) {
             // Discard the old generation's unsaved deletion by keeping its Put held.
             env.SendAsync(env.TabletId, new TEvents::TEvPoisonPill());
             env.Handshake();
             UNIT_ASSERT_VALUES_EQUAL(env.Count(), 1);
         } else {
-            env.SendAsync(gate, new TEvents::TEvWakeup());
-            UNIT_ASSERT(future.Wait(TDuration::Seconds(30)));
-            const auto result = future.GetValueSync();
+            for (auto& write : heldWrites) {
+                runtime.Send(write.Release());
+            }
+            const auto reply = runtime.GrabEdgeEvent<TEvController::TEvDescribeReplicationResult>(requester);
+            UNIT_ASSERT(acknowledgedAtReply.has_value());
+            const auto& result = reply->Get()->Record;
             UNIT_ASSERT(result.HasTransactions());
             UNIT_ASSERT_VALUES_EQUAL(result.GetTransactions().assigned_size(), 0);
             env.SendAsync(env.TabletId, new TEvents::TEvPoisonPill());
             env.Handshake();
             UNIT_ASSERT_VALUES_EQUAL(env.Count(), 0);
         }
+        UNIT_ASSERT_C(acknowledgedAtReply.value_or(true), "Describe replied before the deletion log write was acknowledged");
     }
 
     Y_UNIT_TEST(ZeroWaitsForDurableDeletion) { CheckDeletionPersistence(false); }

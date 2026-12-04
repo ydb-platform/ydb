@@ -1909,7 +1909,8 @@ private:
 
         MaybeAutoBindRowIdSequence(*meta);
 
-        if (auto status = ValidateColumnExpressions(create.Columns().Cast<TExprList>(), create.Pos(), *meta, ctx, Types, cluster, *SessionCtx); status != TStatus::Ok) {
+        const auto status = ValidateColumnExpressions(create.Columns().Cast<TExprList>(), create.Pos(), *meta, ctx, Types, cluster, *SessionCtx);
+        if (status != TStatus::Ok) {
             return status;
         }
 

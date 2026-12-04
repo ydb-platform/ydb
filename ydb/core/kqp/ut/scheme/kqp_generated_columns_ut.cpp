@@ -1383,7 +1383,8 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
     }
 
     Y_UNIT_TEST_TWIN(AlterConcurrentWritesAllDependencies, RestartScan) {
-        CheckGeneratedBuildConcurrentWrites("a + 10 * b + 100 * c", 321, RestartScan ? EGeneratedBuildFailure::RestartScan : EGeneratedBuildFailure::None);
+        const auto failure = RestartScan ? EGeneratedBuildFailure::RestartScan : EGeneratedBuildFailure::None;
+        CheckGeneratedBuildConcurrentWrites("a + 10 * b + 100 * c", 321, failure);
     }
 
     Y_UNIT_TEST_TWIN(AlterConcurrentWritesUploadRetryConstant, LostAck) {
@@ -1399,7 +1400,8 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
     }
 
     Y_UNIT_TEST_TWIN(AlterConcurrentWritesUploadRetryAllDependencies, LostAck) {
-        CheckGeneratedBuildConcurrentWrites("a + 10 * b + 100 * c", 321, LostAck ? EGeneratedBuildFailure::LoseUploadAck : EGeneratedBuildFailure::RejectUpload);
+        const auto failure = LostAck ? EGeneratedBuildFailure::LoseUploadAck : EGeneratedBuildFailure::RejectUpload;
+        CheckGeneratedBuildConcurrentWrites("a + 10 * b + 100 * c", 321, failure);
     }
 
     Y_UNIT_TEST_TWIN(AlterAddBackfillsExistingRows, NotNull) {

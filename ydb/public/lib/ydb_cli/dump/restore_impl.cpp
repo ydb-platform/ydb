@@ -1544,14 +1544,17 @@ TRestoreResult TRestoreClient::CheckSecretExistence(const TString& secretName, c
 TRestoreResult TRestoreClient::CheckSecretsAndRewriteTheirPathsIfNeeded(TString& query, const TString& dbRestoreRoot,
     const TFsPath& fsPath, const TLog* log, NQuery::TQueryClient& queryClient)
 {
-    auto secretSettings = GetSecretSettings(query);
+    NYql::TIssues issues;
+    auto secretSettings = GetSecretSettings(query, &issues);
+    if (!issues.Empty()) {
+        return Result<TRestoreResult>(fsPath.GetPath(), EStatus::BAD_REQUEST, issues.ToString());
+    }
     RewriteSecretSettings(secretSettings, GetDatabase(query), dbRestoreRoot);
     for (const auto& secretSetting : secretSettings) {
         if (auto result = CheckSecretExistence(secretSetting.Value, log, queryClient); !result.IsSuccess()) {
             return Result<TRestoreResult>(fsPath.GetPath(), std::move(result));
         }
     }
-    NYql::TIssues issues;
     if (!RewriteQuerySecrets(query, secretSettings, issues)) {
         return Result<TRestoreResult>(fsPath.GetPath(), EStatus::BAD_REQUEST, issues.ToString());
     }

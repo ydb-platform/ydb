@@ -160,7 +160,7 @@ replication-scope preserves the original section address and is linked from the 
 * During asynchronous replication, replicas are available only for reading.
 
 * Scanning tables does not transfer definitions of user topics and changefeeds. These definitions can be restored from a backup.
-* Messages and subsequent changes in user topics and changefeeds are not replicated.
+* When replicating tables, messages and subsequent changes to the definitions of user topics and changefeeds are not transferred, even if their definitions have been restored from a backup.
 * Schema, permission, and owner changes made after replication starts are not transferred automatically. For permissions and owners, see [Initialization](#init).
 
 ## Error Handling During Asynchronous Replication {#error-handling}

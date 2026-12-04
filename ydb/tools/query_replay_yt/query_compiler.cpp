@@ -277,6 +277,9 @@ private:
         });
         auto gucSettings = std::make_shared<TGUCSettings>();
         gucSettings->ImportFromJson(ReplayDetails);
+        // Observable on every StartCompilation (including NewRBO→legacy retry) so UTs
+        // can assert recorded session settings were re-imported into the rebuilt host.
+        Cerr << "Replay GUC: " << gucSettings->SerializeToString() << Endl;
         KqpHost = CreateKqpHost(Gateway, TString(Query->Cluster()), TString(Query->Database()), Config, ModuleResolverState->ModuleResolver,
             federatedQuerySetup, nullptr, gucSettings, NKikimrConfig::TQueryServiceConfig(), Nothing(), FunctionRegistry, false);
 
@@ -483,6 +486,14 @@ private:
         NJson::TJsonValue oldEnginePlan = ExtractQueryPlan(ReplayDetails["query_plan"].GetStringSafe());
         const auto oldEngineStats = ExtractTableStats(oldEnginePlan);
         ev->EngineTableStats = ExtractTableStats(newEnginePlan);
+
+        // TEMP DEMO (dev/qr-canary-break-demo): tooling bug — invent a plan mismatch
+        // whenever the fixture recorded any table stats. Matching plan canaries should fail.
+        if (!oldEngineStats.empty()) {
+            WriteQueryMismatchInfo(oldEnginePlan, newEnginePlan);
+            return {TQueryReplayEvents::ReadTypesMismatch,
+                TStringBuilder() << "DEMO tooling break: forced read_types_mismatch"};
+        }
 
         for (const auto& [table, stats] : oldEngineStats) {
             auto it = ev->EngineTableStats.find(table);

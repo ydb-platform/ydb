@@ -13,9 +13,9 @@ def _usage() -> str:
     return "\n".join(
         [
             "Usage:",
-            f"`tar_directory.py [--tar-by-py] [--exclude fileOrDir0 ... --exclude fileOrDirN] archive.tar directory [skip prefix]`",
+            "`tar_directory.py [--tar-by-py] [--exclude fileOrDir0 ... --exclude fileOrDirN] archive.tar directory [skip prefix]`",
             "or",
-            f"`tar_directory.py [--tar-by-py] --extract archive.tar output_directory`",
+            "`tar_directory.py [--tar-by-py] --extract archive.tar output_directory`",
         ]
     )
 

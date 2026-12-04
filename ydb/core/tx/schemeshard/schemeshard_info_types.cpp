@@ -594,6 +594,12 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
             return nullptr;
         }
 
+        if (col.HasDefaultFromExpression() && col.GetDefaultFromExpression().GetExprTextVersion() != 1) {
+            errStr = TStringBuilder() << "Unsupported expression text version "
+                << col.GetDefaultFromExpression().GetExprTextVersion() << " for column '" << colName << "'";
+            return nullptr;
+        }
+
         if (col.HasDefaultFromExpression() && col.GetDefaultFromExpression().GetWritable()) {
             const auto& expression = col.GetDefaultFromExpression();
             if (!expression.GetStored()) {

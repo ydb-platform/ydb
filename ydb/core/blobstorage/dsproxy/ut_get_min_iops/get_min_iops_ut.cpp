@@ -3,10 +3,18 @@
 #include <ydb/core/blobstorage/dsproxy/dsproxy_get_impl.h>
 #include <ydb/core/blobstorage/dsproxy/dsproxy_strategy_get_min_iops_block.h>
 
+#include <util/string/join.h>
+
 namespace NKikimr {
 namespace {
 
 struct TReadScenario {
+    // All disk numbers below are zero-based blob subgroup indices:
+    // 0..5 are primaries for parts 1..6; 6 and 7 are handoffs.
+    // Expected reads map a disk index to one-based part IDs. Every subrequest
+    // reads [0, 1024), i.e. a full part of the 4096-byte block-4-2 blob.
+    using TExpectedReads = TMap<ui32, TVector<ui32>>;
+
     TActorSystemStub ActorSystemStub;
     TGroupMock Group{0, TErasureType::Erasure4Plus2Block, 8, 1, 1};
     TIntrusivePtr<TBlobStorageGroupInfo> Info = Group.GetInfo();
@@ -40,10 +48,39 @@ struct TReadScenario {
             Queries, 1, TInstant::Max(), NKikimrBlobStorage::AsyncRead, false, false);
         Impl = std::make_unique<TGetImpl>(Info, Queues, Request.get(), nullptr, TAccelerationParams{});
         Impl->GenerateInitialRequests(LogCtx, Pending);
+        // Slow primary 2 and handoff 6 are skipped initially. Handoff 7 is
+        // queried for all data parts because it may contain the missing part 3.
+        AssertReads(Pending, {{0, {1}}, {1, {2}}, {3, {4}}, {7, {1, 2, 3, 4}}});
     }
 
     ui32 Disk(const TEvBlobStorage::TEvVGet& get) const {
         return Info->GetIdxInSubgroup(VDiskIDFromVDiskID(get.Record.GetVDiskID()), Blob.Hash());
+    }
+
+    void AssertReads(const TDeque<std::unique_ptr<TEvBlobStorage::TEvVGet>>& gets,
+            const TExpectedReads& expected) const {
+        TExpectedReads actual;
+        for (const auto& get : gets) {
+            auto& parts = actual[Disk(*get)];
+            for (const auto& query : get->Record.GetExtremeQueries()) {
+                const auto id = LogoBlobIDFromLogoBlobID(query.GetId());
+                UNIT_ASSERT_VALUES_EQUAL(id.FullID(), Blob);
+                UNIT_ASSERT_VALUES_EQUAL(query.GetShift(), 0);
+                UNIT_ASSERT_VALUES_EQUAL(query.GetSize(), 1024);
+                parts.push_back(id.PartId());
+            }
+            std::sort(parts.begin(), parts.end());
+        }
+        const auto describe = [](const TExpectedReads& reads) -> TString {
+            TStringBuilder out;
+            for (const auto& [disk, parts] : reads) {
+                out << "disk " << disk << ": [" << JoinSeq(", ", parts) << "]; ";
+            }
+            return out;
+        };
+        UNIT_ASSERT_VALUES_EQUAL(describe(actual), describe(expected));
+        // Exactly one VGet per listed disk, regardless of its subrequest count.
+        UNIT_ASSERT_VALUES_EQUAL(gets.size(), expected.size());
     }
 
     void Append(TDeque<std::unique_ptr<TEvBlobStorage::TEvVGet>>& gets) {
@@ -53,7 +90,7 @@ struct TReadScenario {
         }
     }
 
-    void Reply(ui32 disk) {
+    void Reply(ui32 disk, const TExpectedReads& expectedNewReads) {
         auto it = std::find_if(Pending.begin(), Pending.end(), [&](const auto& get) {
             return Disk(*get) == disk;
         });
@@ -64,6 +101,8 @@ struct TReadScenario {
         Group.OnVGet(*get, reply);
         TDeque<std::unique_ptr<TEvBlobStorage::TEvVGet>> next;
         Impl->OnVGetResult(LogCtx, reply, next, Puts, Result);
+        AssertReads(next, expectedNewReads);
+        UNIT_ASSERT(Puts.empty());
         Append(next);
     }
 };
@@ -73,11 +112,13 @@ struct TReadScenario {
 Y_UNIT_TEST_SUITE(TMinIopsBlockGet) {
     Y_UNIT_TEST(ReadParityWithOneErrorAndTwoOutstandingDisks) {
         TReadScenario s;
-        UNIT_ASSERT_VALUES_EQUAL(s.Pending.size(), 4);
-        // Parts 1, 2 and 4 arrive; the other handoff fails.
-        for (ui32 disk : {0u, 1u, 3u}) {
-            s.Reply(disk);
-        }
+        // Initial reads (checked by the fixture): primary 0 -> part 1,
+        // primary 1 -> part 2, primary 3 -> part 4, handoff 7 -> parts 1..4.
+        // Part 1 arrives. The fast plan adds nothing to the existing reads, so
+        // fallback probes primary 2 for part 3 and handoff 6 for parts 2, 3, 4.
+        s.Reply(0, {{2, {3}}, {6, {2, 3, 4}}});
+        s.Reply(1, {}); // Part 2 arrives; no new requests.
+        s.Reply(3, {}); // Part 4 arrives; no new requests.
         // Predictions may change while the initial requests are in flight.
         // The ordinary step keeps the direct path; acceleration below uses
         // the outstanding mask rather than these prediction values.
@@ -85,20 +126,12 @@ Y_UNIT_TEST_SUITE(TMinIopsBlockGet) {
             s.Group.GetVDiskInSubgroup(s.Blob, disk).SetPredictedDelayNs(100'000);
         }
         s.Group.GetVDiskInSubgroup(s.Blob, 7).SetError(NKikimrProto::ERROR);
-        s.Reply(7);
+        s.Reply(7, {}); // Handoff data read fails; no new requests.
         UNIT_ASSERT(!s.Result);
-        UNIT_ASSERT_VALUES_EQUAL(s.Pending.size(), 2);
+        s.AssertReads(s.Pending, {{2, {3}}, {6, {2, 3, 4}}});
         ui32 outstanding = 0;
         for (const auto& get : s.Pending) {
             const ui32 disk = s.Disk(*get);
-            UNIT_ASSERT(disk == 2 || disk == 6);
-            // Earlier no-progress steps may also hedge parts 2 and 4 on the
-            // handoff. Part 3 must still be outstanding on both sources.
-            bool readsPart3 = false;
-            for (const auto& query : get->Record.GetExtremeQueries()) {
-                readsPart3 |= LogoBlobIDFromLogoBlobID(query.GetId()).PartId() == 3;
-            }
-            UNIT_ASSERT(readsPart3);
             outstanding |= 1u << s.Info->GetOrderNumber(s.Group.GetVDiskInSubgroup(s.Blob, disk).GetVDiskId());
         }
 
@@ -106,27 +139,21 @@ Y_UNIT_TEST_SUITE(TMinIopsBlockGet) {
         // with the real ERROR. It still leaves enough readable parts to recover.
         TDeque<std::unique_ptr<TEvBlobStorage::TEvVGet>> accelerated;
         s.Impl->AccelerateGet(s.LogCtx, outstanding, accelerated, s.Puts);
-        UNIT_ASSERT_VALUES_EQUAL(accelerated.size(), 2);
-        ui32 paritySources = 0;
-        for (const auto& get : accelerated) {
-            paritySources |= 1u << s.Disk(*get);
-            UNIT_ASSERT_VALUES_EQUAL(get->Record.ExtremeQueriesSize(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(LogoBlobIDFromLogoBlobID(get->Record.GetExtremeQueries(0).GetId()).PartId(), 5);
-        }
-        // Part 5 is still Unknown on the failed handoff: only data parts were
-        // queried there before. Its extra parity probe can fail independently.
-        UNIT_ASSERT_VALUES_EQUAL(paritySources, (1u << 4) | (1u << 7));
+        // Ask the parity-5 primary (disk 4) and handoff 7. Part 5 remains
+        // Unknown on that handoff: its earlier ERROR concerned only data parts.
+        s.AssertReads(accelerated, {{4, {5}}, {7, {5}}});
+        UNIT_ASSERT(s.Puts.empty());
         s.Append(accelerated);
-        s.Reply(7);
+        s.Reply(7, {}); // Parity probe on the failed handoff also fails.
         UNIT_ASSERT(!s.Result);
-        s.Reply(4);
+        s.Reply(4, {}); // Primary returns part 5; decode without further reads.
 
         UNIT_ASSERT(s.Result);
         UNIT_ASSERT_VALUES_EQUAL(s.Result->Status, NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(s.Result->Responses[0].Status, NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(s.Result->Responses[0].Buffer.ConvertToString(), s.Data);
         // Neither original read of part 3 has been answered.
-        UNIT_ASSERT_VALUES_EQUAL(s.Pending.size(), 2);
+        s.AssertReads(s.Pending, {{2, {3}}, {6, {2, 3, 4}}});
         UNIT_ASSERT(s.Puts.empty());
     }
 
@@ -156,6 +183,8 @@ Y_UNIT_TEST_SUITE(TMinIopsBlockGet) {
         UNIT_ASSERT(strategy.Process(s.LogCtx, state, *s.Info, blackboard,
             blackboard.GroupDiskRequests, TAccelerationParams{}).Value == EStrategyOutcome::IN_PROGRESS);
         const auto& gets = blackboard.GroupDiskRequests.GetsPending;
+        // The only new read is part 3 at [0, 1024) from slow handoff 6;
+        // the same interval remains outstanding on primary 2.
         UNIT_ASSERT_VALUES_EQUAL(gets.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(gets.front().OrderNumber, state.Disks[6].OrderNumber);
         UNIT_ASSERT_VALUES_EQUAL(gets.front().Id.PartId(), 3);
@@ -191,10 +220,16 @@ Y_UNIT_TEST_SUITE(TMinIopsBlockGet) {
 
     Y_UNIT_TEST(RealDisintegratedLayoutStillReturnsError) {
         TReadScenario s;
-        for (ui32 disk : {0u, 1u, 3u}) {
-            s.Group.GetVDiskInSubgroup(s.Blob, disk).SetError(NKikimrProto::ERROR);
-            s.Reply(disk);
-        }
+        // The same four initial reads are checked by the fixture. Unlike the
+        // successful-read test, part 1 is still missing after disk 0 fails.
+        // Fallback therefore asks handoff 6 for all data parts, plus primary 2
+        // for part 3. The next two real failures generate no further reads.
+        s.Group.GetVDiskInSubgroup(s.Blob, 0).SetError(NKikimrProto::ERROR);
+        s.Reply(0, {{2, {3}}, {6, {1, 2, 3, 4}}});
+        s.Group.GetVDiskInSubgroup(s.Blob, 1).SetError(NKikimrProto::ERROR);
+        s.Reply(1, {});
+        s.Group.GetVDiskInSubgroup(s.Blob, 3).SetError(NKikimrProto::ERROR);
+        s.Reply(3, {});
         UNIT_ASSERT(s.Result);
         UNIT_ASSERT_VALUES_EQUAL(s.Result->Status, NKikimrProto::ERROR);
         UNIT_ASSERT_VALUES_EQUAL(s.Result->Responses[0].Status, NKikimrProto::ERROR);

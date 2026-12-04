@@ -87,8 +87,6 @@ namespace NKikimr {
         TTrackableVector<ui64> Lsns;
 
     public:
-        using THighKey = NLogoBlobIndex::TLogoBlobIdHigh;
-
         TFreshPackedIndex(const TMemoryConsumer& consumer, size_t records, size_t highKeys)
             : TSplitIndex(consumer)
             , Lsns(TMemoryConsumer(consumer))

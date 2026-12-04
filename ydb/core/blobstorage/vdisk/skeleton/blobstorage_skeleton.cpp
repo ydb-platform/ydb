@@ -1393,17 +1393,17 @@ namespace NKikimr {
                     }
                 }
 
-                std::optional<THullDsSnap> fullSnap;
+                const THullDsSnap* namedSnapshot = nullptr;
                 if (record.HasSnapshotId()) {
                     const auto it = Snapshots.find(record.GetSnapshotId());
                     if (it == Snapshots.end()) {
                         return ReplyError(NKikimrProto::ERROR, "snapshot not found", ev, ctx, now);
-                    } else {
-                        fullSnap.emplace(*it->second.Snap);
                     }
-                } else {
-                    fullSnap.emplace(Hull->GetSnapshot());
+                    namedSnapshot = &*it->second.Snap;
                 }
+                auto querySnap = namedSnapshot
+                    ? THullQuerySnap{namedSnapshot->LogoBlobsSnap, namedSnapshot->BarriersSnap.GetMemViewSnap()}
+                    : Hull->GetQuerySnapshot();
 
                 TMaybe<ui64> cookie;
                 if (record.HasCookie())
@@ -1437,7 +1437,7 @@ namespace NKikimr {
                 };
                 // create a query actor and pass read-only snapshot to it
                 IActor *actor = CreateLevelIndexQueryActor(QueryCtx, std::move(keepChecker), ctx,
-                    std::move(*fullSnap), ctx.SelfID, ev, std::move(result), Db->ReplID);
+                    std::move(querySnap), ctx.SelfID, ev, std::move(result), Db->ReplID);
 
                 if (actor) {
                     auto aid = ctx.Register(actor);

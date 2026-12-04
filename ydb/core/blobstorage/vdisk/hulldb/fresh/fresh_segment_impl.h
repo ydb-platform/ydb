@@ -243,11 +243,10 @@ namespace NKikimr {
             size_t records = 0;
             size_t highKeys = 0;
             if constexpr (std::is_same_v<TKey, TKeyLogoBlob>) {
-                using THighKey = typename TPackedIndex::THighKey;
-                std::optional<THighKey> previous;
+                std::optional<NLogoBlobIndex::TLogoBlobIdHigh> previous;
                 walk([&](const auto& cursor) {
-                    const THighKey high(cursor.GetKey().LogoBlobID());
-                    if (!previous || *previous != high) {
+                    const NLogoBlobIndex::TLogoBlobIdHigh high(cursor.GetKey().LogoBlobID());
+                    if (NLogoBlobIndex::StartsHighRun(high, previous)) {
                         ++highKeys;
                         previous = high;
                     }
@@ -510,12 +509,9 @@ namespace NKikimr {
 
         explicit TBaseIterator(const TFreshIndexAndDataSnapshot* snapshot)
             : Data(snapshot ? snapshot->IndexAndData : nullptr)
-            , Index(PinIndex(snapshot))
+            , PinnedIndex(snapshot && snapshot->IndexSnapshot ? snapshot->IndexSnapshot->Pin() : TIndex())
             , Lsn(snapshot ? snapshot->SnapLsn : 0)
-            , It(std::visit([](const auto& index) -> TIterator {
-                using T = typename std::decay_t<decltype(index)>::element_type;
-                return typename T::TIterator(index.get());
-            }, Index))
+            , It(MakeIterator(snapshot, PinnedIndex))
         {}
 
         static bool Valid(const TIterator& it) {
@@ -527,15 +523,18 @@ namespace NKikimr {
         }
 
     private:
-        // Cursors and seek-cache entries refer to this pinned representation.
+        // Data readers borrow the skiplist from Data. Index readers pin their representation separately.
         TIntrusivePtr<TFreshIndexAndData> Data;
-        TIndex Index;
+        TIndex PinnedIndex;
 
-        TIndex PinIndex(const TFreshIndexAndDataSnapshot* snapshot) const {
-            if (Data) {
-                return Data->Index;
+        static TIterator MakeIterator(const TFreshIndexAndDataSnapshot* snapshot, const TIndex& pinnedIndex) {
+            if (snapshot && snapshot->IndexAndData) {
+                return typename TSkipList::TIterator(snapshot->IndexAndData->Index.get());
             }
-            return snapshot && snapshot->IndexSnapshot ? snapshot->IndexSnapshot->Pin() : TIndex();
+            return std::visit([](const auto& index) -> TIterator {
+                using T = typename std::decay_t<decltype(index)>::element_type;
+                return typename T::TIterator(index.get());
+            }, pinnedIndex);
         }
 
         TMemRec ReadMemRec(const auto& cursor) const {

@@ -38,10 +38,9 @@ namespace NGcOpt {
     public: // public for unit tests, actually private
         TBarriersEssence(NBarriers::TMemViewSnap memViewSnap, TBlobStorageGroupType gtype);
 
-        // Builds TBarriersEssence from TBarriersDsSnapshot,
-        // can work asynchronously
+        // Builds the essence from a captured barriers view and can run asynchronously.
         static TIntrusivePtr<TBarriersEssence> Create(const THullCtxPtr &hullCtx,
-                const NBarriers::TBarriersDsSnapshot &snapshot);
+                NBarriers::TMemViewSnap snapshot);
         static TIntrusivePtr<TBarriersEssence> Create(const THullCtxPtr &hullCtx,
                 const NBarriers::TBarriersDsSnapshot &snapshot,
                 ui64 firstTabletId, // 0 -- first tabletId

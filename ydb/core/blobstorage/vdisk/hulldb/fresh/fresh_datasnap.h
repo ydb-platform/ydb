@@ -49,6 +49,14 @@ namespace NKikimr {
             Cur.Destroy();
         }
 
+        // Call after constructing all iterators on this snapshot. They pin their
+        // indexes and still borrow the appendices from this snapshot.
+        void ReleaseIndexRegistrations() {
+            Old.ReleaseIndexRegistration();
+            Dreg.ReleaseIndexRegistration();
+            Cur.ReleaseIndexRegistration();
+        }
+
         TFreshSegmentSnapshot Old;
         TFreshSegmentSnapshot Dreg;
         TFreshSegmentSnapshot Cur;

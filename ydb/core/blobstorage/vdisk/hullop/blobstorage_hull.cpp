@@ -745,6 +745,10 @@ namespace NKikimr {
         return HullDs->GetIndexSnapshot();
     }
 
+    THullQuerySnap THull::GetQuerySnapshot() const {
+        return HullDs->GetQuerySnapshot(Fields->ActorSystem);
+    }
+
     void THull::PermitGarbageCollection(const TActorContext& ctx) {
         Fields->AllowGarbageCollection = true;
         ctx.Send(HullDs->LogoBlobs->LIActor, new TEvPermitGarbageCollection);

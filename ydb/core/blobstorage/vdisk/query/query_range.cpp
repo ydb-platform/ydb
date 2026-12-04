@@ -20,7 +20,7 @@ namespace NKikimr {
         ui64 *CookiePtr;
         bool DirectionForward;
         ui32 Counter;
-        TIntrusivePtr<TBarriersSnapshot::TBarriersEssence> BarriersEssence;
+        TIntrusivePtr<NGcOpt::TBarriersEssence> BarriersEssence;
 
         void Prepare() {
             const NKikimrBlobStorage::TRangeQuery &query = Record.GetRangeQuery();
@@ -44,22 +44,19 @@ namespace NKikimr {
                 BackwardIt.Seek(Last);
             }
 
-            const ui64 firstTabletId = Min(First.TabletID(), Last.TabletID());
-            const ui64 lastTabletId = Max(First.TabletID(), Last.TabletID());
-            BarriersEssence = BarriersSnapshot.CreateEssence(QueryCtx->HullCtx, firstTabletId, lastTabletId, 0);
-            BarriersSnapshot.Destroy();
+            BarriersEssence = NGcOpt::TBarriersEssence::Create(QueryCtx->HullCtx, std::move(BarriersMemViewSnap));
         }
 
         TLevelIndexRangeQueryViaBatcherBase(
                 std::shared_ptr<TQueryCtx> &queryCtx,
                 const TActorId &parentId,
                 TLogoBlobsSnapshot &&logoBlobsSnapshot,
-                TBarriersSnapshot &&barriersSnapshot,
+                NBarriers::TMemViewSnap &&barriersMemViewSnap,
                 TEvBlobStorage::TEvVGet::TPtr &ev,
                 std::unique_ptr<TEvBlobStorage::TEvVGetResult> result,
                 TActorId replSchedulerId,
                 const char* name)
-            : TLevelIndexQueryBase(queryCtx, parentId, std::move(logoBlobsSnapshot), std::move(barriersSnapshot),
+            : TLevelIndexQueryBase(queryCtx, parentId, std::move(logoBlobsSnapshot), std::move(barriersMemViewSnap),
                     ev, std::move(result), replSchedulerId, name)
             , ForwardIt(QueryCtx->HullCtx, &LogoBlobsSnapshot)
             , BackwardIt(QueryCtx->HullCtx, &LogoBlobsSnapshot)
@@ -152,12 +149,12 @@ namespace NKikimr {
                 std::shared_ptr<TQueryCtx> &queryCtx,
                 const TActorId &parentId,
                 TLogoBlobsSnapshot &&logoBlobsSnapshot,
-                TBarriersSnapshot &&barriersSnapshot,
+                NBarriers::TMemViewSnap &&barriersMemViewSnap,
                 TEvBlobStorage::TEvVGet::TPtr &ev,
                 std::unique_ptr<TEvBlobStorage::TEvVGetResult> result,
                 TActorId replSchedulerId)
             : TLevelIndexRangeQueryViaBatcherBase(queryCtx, parentId,
-                    std::move(logoBlobsSnapshot), std::move(barriersSnapshot), ev, std::move(result), replSchedulerId,
+                    std::move(logoBlobsSnapshot), std::move(barriersMemViewSnap), ev, std::move(result), replSchedulerId,
                     "VDisk.LevelIndexRangeQueryViaBatcherBase")
             , TActorBootstrapped<TLevelIndexRangeQueryViaBatcherIndexOnly>()
             , Merger(QueryCtx->HullCtx->VCtx->Top->GType)
@@ -173,14 +170,14 @@ namespace NKikimr {
                     std::shared_ptr<TQueryCtx> &queryCtx,
                     const TActorId &parentId,
                     TLogoBlobsSnapshot &&logoBlobsSnapshot,
-                    TBarriersSnapshot &&barriersSnapshot,
+                    NBarriers::TMemViewSnap &&barriersMemViewSnap,
                     TEvBlobStorage::TEvVGet::TPtr &ev,
                     std::unique_ptr<TEvBlobStorage::TEvVGetResult> result,
                     TActorId replSchedulerId) {
         bool indexOnly = ev->Get()->Record.GetIndexOnly();
         if (indexOnly) {
             return new TLevelIndexRangeQueryViaBatcherIndexOnly(queryCtx, parentId,
-                    std::move(logoBlobsSnapshot), std::move(barriersSnapshot), ev, std::move(result), replSchedulerId);
+                    std::move(logoBlobsSnapshot), std::move(barriersMemViewSnap), ev, std::move(result), replSchedulerId);
         } else {
             return nullptr;
         }

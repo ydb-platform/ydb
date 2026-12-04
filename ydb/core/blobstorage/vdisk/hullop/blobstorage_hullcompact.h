@@ -75,6 +75,7 @@ namespace NKikimr {
         std::shared_ptr<TFreshSegmentSnapshot> FreshSegmentSnap;
         std::optional<TBarriersSnapshot> BarriersSnap;
         TLevelIndexSnapshot LevelSnap;
+        TMaybe<typename TLevelIndexSnapshot::TForwardIterator> LevelSnapIt;
         TActiveActors ActiveActors;
 
         THandoffMapPtr Hmp;
@@ -143,9 +144,15 @@ namespace NKikimr {
             // build handoff map (use LevelSnap by ref)
             Hmp->BuildMap(LevelSnap, It);
 
+            if constexpr (std::is_same_v<TKey, TKeyLogoBlob>) {
+                LevelSnapIt.ConstructInPlace(HullCtx, &LevelSnap);
+            }
+            // The lookup pins Fresh, and LevelSnap keeps its appendices and SSTs alive.
+            LevelSnap.FreshSnap.ReleaseIndexRegistrations();
+
             if (Planner) {
                 Barriers = std::move(brs);
-                Planner->Prepare(Hmp, Barriers, &LevelSnap);
+                Planner->Prepare(Hmp, Barriers, LevelSnapIt.Get());
                 TThis::Become(&TThis::PlanFunc);
                 ctx.Send(ctx.SelfID, new TEvPlanQuantum);
             } else {
@@ -156,7 +163,7 @@ namespace NKikimr {
         // enter work state, prepare, and kick worker class
         void StartWork(const TActorContext& ctx, TIntrusivePtr<TBarriersSnapshot::TBarriersEssence> brs) {
             TThis::Become(&TThis::WorkFunc);
-            Worker.Prepare(Hmp, std::move(brs), &LevelSnap);
+            Worker.Prepare(Hmp, std::move(brs), LevelSnapIt.Get());
             MainCycle(ctx);
         }
 

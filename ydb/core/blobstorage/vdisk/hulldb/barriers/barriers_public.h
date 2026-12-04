@@ -71,6 +71,7 @@ namespace NKikimr {
             void UpdateMemView(const TBarriersSst &sst);
             TBarriersDsSnapshot GetSnapshot(TActorSystem *as);
             TBarriersDsSnapshot GetIndexSnapshot();
+            TMemViewSnap GetMemViewSnapshot();
 
         private:
             TString VDiskLogPrefix;

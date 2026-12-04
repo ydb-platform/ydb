@@ -5,6 +5,7 @@
 #include <ydb/core/blobstorage/vdisk/common/memusage.h>
 
 #include <algorithm>
+#include <optional>
 
 namespace NKikimr::NLogoBlobIndex {
 
@@ -152,6 +153,10 @@ namespace NKikimr::NLogoBlobIndex {
     static_assert(sizeof(TRecLow) == 28, "expect sizeof(TRecLow) == 28");
 #pragma pack(pop)
 
+    inline bool StartsHighRun(const TLogoBlobIdHigh& high, const std::optional<TLogoBlobIdHigh>& previous) {
+        return !previous || *previous != high;
+    }
+
     // High records delimit consecutive runs of equal high key bits in the low records.
     struct TSplitIndex {
         TTrackableVector<TRecHigh> IndexHigh;
@@ -166,7 +171,8 @@ namespace NKikimr::NLogoBlobIndex {
         void Append(const TKeyLogoBlob& key, const TMemRecLogoBlob& memRec) {
             const auto id = key.LogoBlobID();
             const TLogoBlobIdHigh high(id);
-            if (IndexHigh.empty() || IndexHigh.back().GetKey() != high) {
+            const auto previous = IndexHigh.empty() ? std::nullopt : std::optional{IndexHigh.back().GetKey()};
+            if (StartsHighRun(high, previous)) {
                 IndexHigh.emplace_back(high);
             }
             IndexLow.emplace_back(TLogoBlobIdLow(id), memRec);

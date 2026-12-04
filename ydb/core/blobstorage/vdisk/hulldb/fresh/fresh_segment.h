@@ -57,6 +57,10 @@ namespace NKikimr {
 
         void Destroy() {
             IndexAndData.Drop();
+            ReleaseIndexRegistration();
+        }
+
+        void ReleaseIndexRegistration() {
             IndexSnapshot.reset();
         }
 
@@ -182,6 +186,10 @@ namespace NKikimr {
         void Destroy() {
             IndexAndDataSnap.Destroy();
             AppendixTreeSnap.Destroy();
+        }
+
+        void ReleaseIndexRegistration() {
+            IndexAndDataSnap.ReleaseIndexRegistration();
         }
 
     private:

@@ -15,7 +15,7 @@ namespace NKikimr {
                 std::shared_ptr<TQueryCtx> &queryCtx,
                 const TActorId &parentId,
                 TLogoBlobsSnapshot &&logoBlobsSnapshot,
-                TBarriersSnapshot &&barrierSnapshot,
+                NBarriers::TMemViewSnap &&barriersMemViewSnap,
                 TEvBlobStorage::TEvVGet::TPtr &ev,
                 std::unique_ptr<TEvBlobStorage::TEvVGetResult> result,
                 TActorId replSchedulerId);
@@ -25,7 +25,7 @@ namespace NKikimr {
                 std::shared_ptr<TQueryCtx> &queryCtx,
                 const TActorId &parentId,
                 TLogoBlobsSnapshot &&logoBlobsSnapshot,
-                TBarriersSnapshot &&barrierSnapshot,
+                NBarriers::TMemViewSnap &&barriersMemViewSnap,
                 TEvBlobStorage::TEvVGet::TPtr &ev,
                 std::unique_ptr<TEvBlobStorage::TEvVGetResult> result,
                 TActorId replSchedulerId);
@@ -78,7 +78,7 @@ namespace NKikimr {
                     std::shared_ptr<TQueryCtx> &queryCtx,
                     TReadQueryKeepChecker &&keepChecker,
                     const TActorContext &ctx,
-                    THullDsSnap &&fullSnap,
+                    THullQuerySnap &&querySnap,
                     const TActorId &parentId,
                     TEvBlobStorage::TEvVGet::TPtr &ev,
                     std::unique_ptr<TEvBlobStorage::TEvVGetResult> result,
@@ -86,18 +86,18 @@ namespace NKikimr {
 
         const auto& record = ev->Get()->Record;
         if (queryCtx->HullCtx->BarrierValidation) {
-            ValidateReadQuery(std::move(keepChecker), fullSnap.HullCtx, ctx, record.GetExtremeQueries(),
-                &fullSnap.LogoBlobsSnap, record.GetSuppressBarrierCheck());
+            ValidateReadQuery(std::move(keepChecker), queryCtx->HullCtx, ctx, record.GetExtremeQueries(),
+                &querySnap.LogoBlobsSnap, record.GetSuppressBarrierCheck());
         }
 
         if (record.HasRangeQuery()) {
             // we pass barriers snap to the query actor when we are doing range read -- we need barriers
             // to ensure that no blobs that are subject to GC are reported to the request origin actor
             return CreateLevelIndexRangeQueryActor(queryCtx, parentId,
-                    std::move(fullSnap.LogoBlobsSnap), std::move(fullSnap.BarriersSnap), ev, std::move(result), replSchedulerId);
+                    std::move(querySnap.LogoBlobsSnap), std::move(querySnap.BarriersMemViewSnap), ev, std::move(result), replSchedulerId);
         } else if (record.ExtremeQueriesSize() > 0) {
             return CreateLevelIndexExtremeQueryActor(queryCtx, parentId,
-                    std::move(fullSnap.LogoBlobsSnap), std::move(fullSnap.BarriersSnap), ev, std::move(result), replSchedulerId);
+                    std::move(querySnap.LogoBlobsSnap), std::move(querySnap.BarriersMemViewSnap), ev, std::move(result), replSchedulerId);
         } else {
             Y_ABORT_S(queryCtx->HullCtx->VCtx->VDiskLogPrefix << "Impossible case");
         }

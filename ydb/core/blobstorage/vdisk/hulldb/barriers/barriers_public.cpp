@@ -12,7 +12,7 @@ namespace NKikimr {
         /////////////////////////////////////////////////////////////////////////////////////////////
         TIntrusivePtr<TBarriersDsSnapshot::TBarriersEssence> TBarriersDsSnapshot::CreateEssence(
                 const THullCtxPtr &hullCtx) const {
-            return TBarriersDsSnapshot::TBarriersEssence::Create(hullCtx, *this);
+            return TBarriersDsSnapshot::TBarriersEssence::Create(hullCtx, MemViewSnap);
         }
 
         TIntrusivePtr<TBarriersDsSnapshot::TBarriersEssence> TBarriersDsSnapshot::CreateEssence(
@@ -91,11 +91,15 @@ namespace NKikimr {
         }
 
         TBarriersDsSnapshot TBarriersDs::GetSnapshot(TActorSystem *as) {
-            return TBarriersDsSnapshot(TBase::GetSnapshot(as), MemView->GetSnapshot());
+            return TBarriersDsSnapshot(TBase::GetSnapshot(as), GetMemViewSnapshot());
         }
 
         TBarriersDsSnapshot TBarriersDs::GetIndexSnapshot() {
-            return TBarriersDsSnapshot(TBase::GetIndexSnapshot(), MemView->GetSnapshot());
+            return TBarriersDsSnapshot(TBase::GetIndexSnapshot(), GetMemViewSnapshot());
+        }
+
+        TMemViewSnap TBarriersDs::GetMemViewSnapshot() {
+            return MemView->GetSnapshot();
         }
 
         void TBarriersDs::BuildMemView() {

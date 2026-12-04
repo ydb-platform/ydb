@@ -45,7 +45,7 @@ namespace NKikimr {
                 std::shared_ptr<TQueryCtx> &queryCtx,
                 TReadQueryKeepChecker &&keepChecker,
                 const TActorContext &ctx,
-                THullDsSnap &&fullSnap,
+                THullQuerySnap &&querySnap,
                 const TActorId &parentId,
                 TEvBlobStorage::TEvVGet::TPtr &ev,
                 std::unique_ptr<TEvBlobStorage::TEvVGetResult> result,

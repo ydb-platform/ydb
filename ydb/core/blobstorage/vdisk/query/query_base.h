@@ -18,7 +18,7 @@ namespace NKikimr {
         std::shared_ptr<TQueryCtx> QueryCtx;
         const TActorId ParentId;
         TLogoBlobsSnapshot LogoBlobsSnapshot;
-        TBarriersSnapshot BarriersSnapshot;
+        NBarriers::TMemViewSnap BarriersMemViewSnap;
         TReadBatcherCtxPtr BatcherCtx;
         const NKikimrBlobStorage::TEvVGet &Record;
         const bool ShowInternals;
@@ -32,7 +32,7 @@ namespace NKikimr {
                 std::shared_ptr<TQueryCtx> &queryCtx,
                 const TActorId &parentId,
                 TLogoBlobsSnapshot &&logoBlobsSnapshot,
-                TBarriersSnapshot &&barrierSnapshot,
+                NBarriers::TMemViewSnap &&barriersMemViewSnap,
                 TEvBlobStorage::TEvVGet::TPtr &ev,
                 std::unique_ptr<TEvBlobStorage::TEvVGetResult> result,
                 TActorId replSchedulerId,
@@ -40,7 +40,7 @@ namespace NKikimr {
             : QueryCtx(queryCtx)
             , ParentId(parentId)
             , LogoBlobsSnapshot(std::move(logoBlobsSnapshot))
-            , BarriersSnapshot(std::move(barrierSnapshot))
+            , BarriersMemViewSnap(std::move(barriersMemViewSnap))
             , BatcherCtx(new TReadBatcherCtx(QueryCtx->HullCtx->VCtx, QueryCtx->PDiskCtx, ev, QueryCtx->ReplMonGroup))
             , Record(BatcherCtx->OrigEv->Get()->Record)
             , ShowInternals(Record.GetShowInternals())

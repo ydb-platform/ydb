@@ -713,8 +713,10 @@ namespace NKikimr {
             }
 
             const i64 packedBytes = indexBytes->Val() - indexBaseline;
+            constexpr i64 versionBytes = sizeof(NLogoBlobIndex::TRecLow) + sizeof(ui64);
+            constexpr i64 highRunBytes = sizeof(NLogoBlobIndex::TRecHigh);
             // B is the newest live cutoff, with two distinct high prefixes among its records.
-            UNIT_ASSERT_VALUES_EQUAL(packedBytes, 36 * (fillerCount + 3) + 20 * 2);
+            UNIT_ASSERT_VALUES_EQUAL(packedBytes, versionBytes * (fillerCount + 3) + highRunBytes * 2);
             UNIT_ASSERT_VALUES_EQUAL(overlapIndexBytes, skipListBytes + packedBytes);
             UNIT_ASSERT(packedBytes < skipListBytes);
             UNIT_ASSERT_EQUAL(scanBoth(b), beforeB);
@@ -723,6 +725,53 @@ namespace NKikimr {
                 << ", overlapping indexes " << overlapIndexBytes << ", packed " << packedBytes << Endl;
             a.Destroy();
             b.Destroy();
+            UNIT_ASSERT_VALUES_EQUAL(indexBytes->Val(), indexBaseline);
+        }
+
+        Y_UNIT_TEST(PinnedLookupDoesNotPackRetiredIndex) {
+            TTestContexts ctx;
+            const auto hullCtx = ctx.GetHullCtx();
+            const auto indexBytes = hullCtx->VCtx->FreshIndex.GetCounter();
+            TFreshData<TKeyLogoBlob, TMemRecLogoBlob> fresh(ctx.GetLevelIndexSettings(),
+                CreateDefaultTimeProvider(), Arena);
+            const i64 indexBaseline = indexBytes->Val();
+
+            const TKeyLogoBlob firstKey(TLogoBlobID(1, 1, 1, 0, 1, 0));
+            const TKeyLogoBlob laterKey(TLogoBlobID(1, 1, 2, 0, 1, 0));
+            const TKeyLogoBlob appendixKey(TLogoBlobID(1, 1, 3, 0, 1, 0));
+            const TMemRecLogoBlob memRec;
+            auto appendix = std::make_shared<TFreshAppendix<TKeyLogoBlob, TMemRecLogoBlob>>(hullCtx->VCtx->FreshIndex);
+            appendix->Add(appendixKey, memRec);
+            fresh.PutAppendix(std::move(appendix), 1, 1);
+            appendix.reset();
+            const i64 indexWithAppendix = indexBytes->Val();
+
+            fresh.Put(2, firstKey, memRec);
+            auto snap = fresh.GetSnapshot(EFreshSnapshot::Index);
+            fresh.Put(3, firstKey, memRec);
+            fresh.Put(4, laterKey, memRec);
+            {
+                TFreshDataSnapshot<TKeyLogoBlob, TMemRecLogoBlob>::TForwardIterator lookup(hullCtx, &snap);
+                lookup.Seek(TKeyLogoBlob::First());
+                snap.ReleaseIndexRegistrations();
+
+                UNIT_ASSERT(fresh.NeedsCompaction(0, true));
+                auto old = fresh.FindSegmentForCompaction();
+                const i64 beforeRetirement = indexBytes->Val();
+                fresh.CompactionSstCreated(std::move(old));
+                fresh.CompactionFinished();
+                UNIT_ASSERT_VALUES_EQUAL(indexBytes->Val(), beforeRetirement);
+
+                TVersionMerger<TKeyLogoBlob, TMemRecLogoBlob> merger;
+                for (lookup.Seek(firstKey); lookup.Valid(); lookup.Next()) {
+                    lookup.PutToMerger(&merger);
+                }
+                UNIT_ASSERT_VALUES_EQUAL(merger.Versions.size(), 2);
+                UNIT_ASSERT_EQUAL(merger.Versions[0], std::tuple(firstKey, ui64(2), Describe(memRec)));
+                UNIT_ASSERT_EQUAL(merger.Versions[1], std::tuple(appendixKey, ui64(0), Describe(memRec)));
+            }
+            UNIT_ASSERT_VALUES_EQUAL(indexBytes->Val(), indexWithAppendix);
+            snap.Destroy();
             UNIT_ASSERT_VALUES_EQUAL(indexBytes->Val(), indexBaseline);
         }
 

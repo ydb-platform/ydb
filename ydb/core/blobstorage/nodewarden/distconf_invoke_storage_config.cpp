@@ -480,29 +480,13 @@ namespace NKikimr::NStorage {
                 }
             }
 
-            NKikimrConfig::TAppConfig appConfig;
             if (effective) {
                 state = "parsing final config";
-                NYaml::Parse(*effective, NYaml::GetJsonToProtoConfig(request.GetAllowUnknownFields()), appConfig, true);
-            }
-            const auto& domains = appConfig.GetDomainsConfig();
-            const bool compareDeclaredLayouts = Self->SelfManagementEnabled && (domains.StateStorageSize() ||
-                domains.HasExplicitStateStorageConfig() || domains.HasExplicitStateStorageBoardConfig() ||
-                domains.HasExplicitSchemeBoardConfig());
-            const auto parse = [](const TString& yaml) { return NYaml::Yaml2Json(YAML::Load(yaml), true); };
-            const auto currentMain = Self->MainConfigYaml && (config.HasClusterState() ||
-                (compareDeclaredLayouts && !Self->StorageConfigYaml)) ? parse(Self->MainConfigYaml) : NJson::TJsonValue();
-            const auto currentStorage = Self->StorageConfigYaml && (config.HasClusterState() || compareDeclaredLayouts)
-                ? parse(*Self->StorageConfigYaml) : NJson::TJsonValue();
 
-            if (effective) {
-                NKikimrConfig::TAppConfig previous;
-                const auto& previousJson = Self->StorageConfigYaml ? currentStorage : currentMain;
-                if (compareDeclaredLayouts && previousJson.IsMap()) {
-                    NYaml::Parse(previousJson, NYaml::GetJsonToProtoConfig(true), previous, true);
-                }
-                if (TString errorReason; !DeriveStorageConfig(appConfig, &config, &errorReason,
-                        previous.HasDomainsConfig() ? &previous.GetDomainsConfig() : nullptr)) {
+                NKikimrConfig::TAppConfig appConfig;
+                NYaml::Parse(*effective, NYaml::GetJsonToProtoConfig(request.GetAllowUnknownFields()), appConfig, true);
+
+                if (TString errorReason; !DeriveStorageConfig(appConfig, &config, &errorReason)) {
                     throw TExError() << "Error while deriving StorageConfig: " << errorReason;
                 }
             }
@@ -511,6 +495,11 @@ namespace NKikimr::NStorage {
             // this view whichever of the configs is replaced; bridged cluster can't lose its bridge config
             if (config.HasClusterState()) {
                 state = "checking bridge config";
+                auto parse = [](const TString& yaml) { return NYaml::Yaml2Json(YAML::Load(yaml), true); };
+                const NJson::TJsonValue currentMain = Self->MainConfigYaml ? parse(Self->MainConfigYaml)
+                    : NJson::TJsonValue();
+                const NJson::TJsonValue currentStorage = Self->StorageConfigYaml ? parse(*Self->StorageConfigYaml)
+                    : NJson::TJsonValue();
                 if (!NewYaml) {
                     main = currentMain;
                 }

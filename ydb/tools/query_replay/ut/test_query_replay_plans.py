@@ -98,30 +98,38 @@ DELIBERATE_PLAN_MISMATCH = {
 }
 
 
-def _xfail(query, ticket, *, id):
-    return pytest.param(query, marks=pytest.mark.xfail(reason=ticket, strict=True), id=id)
+def _xfail(kind, query, ticket, *, id):
+    return pytest.param(
+        kind,
+        query,
+        marks=pytest.mark.xfail(reason=ticket, strict=True),
+        id=f'{id}-{kind}',
+    )
 
+
+def _xfail_both(query, ticket, *, id):
+    return tuple(_xfail(kind, query, ticket, id=id) for kind in KINDS)
+
+
+# Historical INSERT RETURNING lists the data column; local now matches, yt still FP.
+INSERT_RETURNING_PLAN = {
+    'query_id': 'plan-insert-returning',
+    'query_text': 'INSERT INTO `/Root/t1` (id, val) VALUES (1u, 2u) RETURNING id;',
+    'query_plan': json.dumps({
+        'tables': [{
+            'name': '/Root/t1',
+            'writes': [{'type': 'MultiInsert', 'columns': ['val']}],
+        }],
+    }),
+    **table_meta(TABLE_T1),
+}
 
 # Same assert_plan_ok as MATCHING_PLANS; xfail until QR compare normalizes these shapes.
-KNOWN_FALSE_POSITIVE_PLANS = (
-    # Historical INSERT RETURNING lists the data column; current often keeps only PK → [].
-    _xfail(
-        {
-            'query_id': 'plan-insert-returning',
-            'query_text': 'INSERT INTO `/Root/t1` (id, val) VALUES (1u, 2u) RETURNING id;',
-            'query_plan': json.dumps({
-                'tables': [{
-                    'name': '/Root/t1',
-                    'writes': [{'type': 'MultiInsert', 'columns': ['val']}],
-                }],
-            }),
-            **table_meta(TABLE_T1),
-        },
-        'YDBBUGS-1318',
-        id='insert-returning',
-    ),
+KNOWN_FALSE_POSITIVE_CASES = (
+    # Local matches current compiler; keep yt xfail (YDBBUGS-1318).
+    _xfail('yt', INSERT_RETURNING_PLAN, 'YDBBUGS-1318', id='insert-returning'),
     # Historical UPDATE uses schema column names; current often emits new/old (+ UpdateIndexes).
-    _xfail(
+    *_xfail_both(
         {
             'query_id': 'plan-update-indexes',
             'query_text': 'UPDATE `/Root/t1` SET val = 3u WHERE id = 1u;',
@@ -138,7 +146,7 @@ KNOWN_FALSE_POSITIVE_PLANS = (
         id='update-indexes',
     ),
     # Old plan has no index write ops; new may add writes on indexImplTable.
-    _xfail(
+    *_xfail_both(
         {
             'query_id': 'plan-extra-writing-new-index',
             'query_text': 'UPSERT INTO `/Root/t1` (id, val) VALUES (1u, 2u);',
@@ -160,7 +168,7 @@ KNOWN_FALSE_POSITIVE_PLANS = (
         id='extra-writing-new-index',
     ),
     # Old plan still lists a separate index write; new may fold it away / shrink writes.
-    _xfail(
+    *_xfail_both(
         {
             'query_id': 'plan-extra-writing-old-index',
             'query_text': 'UPSERT INTO `/Root/t1` (id, val) VALUES (1u, 2u);',
@@ -190,9 +198,8 @@ class TestQueryReplayPlans:
     def test_matching_plans(self, query, kind):
         assert_plan_ok(kind, query)
 
-    @pytest.mark.parametrize('kind', KINDS)
-    @pytest.mark.parametrize('query', KNOWN_FALSE_POSITIVE_PLANS)
-    def test_matching_plans_known_false_positives(self, query, kind):
+    @pytest.mark.parametrize('kind,query', KNOWN_FALSE_POSITIVE_CASES)
+    def test_matching_plans_known_false_positives(self, kind, query):
         assert_plan_ok(kind, query)
 
     @pytest.mark.parametrize('kind', KINDS)

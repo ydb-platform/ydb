@@ -103,6 +103,6 @@ public:
 // Runs ALTER TABLE ... COMPACT on a standalone column table: returns once its shards have nothing left to merge.
 // Not for a table in a column store (the request is refused) and not for a planner other than tiling++ (it is answered
 // at once, nothing is compacted).
-void CompactColumnTable(TKikimrRunner& kikimr, const TString& tablePath, const TDuration timeout = TDuration::Minutes(3));
+void CompactColumnTable(TKikimrRunner& kikimr, const TString& tablePath, const TDuration timeout = TDuration::Seconds(60));
 }
 }

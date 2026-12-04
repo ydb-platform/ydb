@@ -1080,6 +1080,11 @@ void ConvertDirectoryEntry(const NKikimrSchemeOp::TPathDescription& from, Ydb::S
     default:
         break;
     }
+
+    // Only the serving SchemeShard's root (local path id 1): older SchemeShards fill the counter on every path.
+    if (from.GetSelf().GetPathId() == 1 && from.GetDomainDescription().HasDatabaseSchemaVersion()) {
+        to->set_version(from.GetDomainDescription().GetDatabaseSchemaVersion());
+    }
 }
 
 void ConvertYdbResultToKqpResult(const Ydb::ResultSet& input, NKikimrMiniKQL::TResult& output) {

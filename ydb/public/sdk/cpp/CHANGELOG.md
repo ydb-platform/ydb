@@ -1,4 +1,10 @@
+<<<<<<< HEAD
 * Added `TReadSessionEvent::TEndPartitionSessionEvent::GetChildPartitionKeyRanges()` to expose child key ranges after a split or merge.
+=======
+* Added `TSchemeEntry::Version`, the database schema version, set only for a database.
+
+* Fixed the C++ SDK dropping literal defaults when copying table schemas.
+>>>>>>> 0fd47e73478 (feat: expose the database schema version in Ydb.Scheme.Entry (#61690))
 
 * Added draft replication item checksum status and retained comparison history.
 

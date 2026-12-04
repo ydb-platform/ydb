@@ -1063,7 +1063,6 @@ void TPathDescriber::DescribeDomainRoot(TPathElement::TPtr pathEl) {
     const auto tenantSchemeShardId = subDomainInfo->GetTenantSchemeShardID();
     if (tenantSchemeShardId == InvalidTabletId || tenantSchemeShardId == Self->SelfTabletId()) {
         subDomainInfo->FillDiskSpaceQuotaUsage(*entry->MutableDiskSpaceQuotaUsage());
-        entry->SetDatabaseSchemaVersion(Self->DatabaseSchemaVersion);
     }
 
     if (const auto& auditSettings = subDomainInfo->GetAuditSettings()) {
@@ -1403,6 +1402,10 @@ THolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder> TPathDescriber::Describe
     BuildEffectiveACL(descr, path);
     auto base = path.Base();
     DescribeDomain(base);
+    const bool isDatabaseRoot = base->PathId == Self->RootPathId();
+    if (isDatabaseRoot) {
+        Result->Record.MutablePathDescription()->MutableDomainDescription()->SetDatabaseSchemaVersion(Self->DatabaseSchemaVersion);
+    }
     DescribeUserAttributes(base);
     DescribePathVersion(path);
 

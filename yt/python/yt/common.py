@@ -269,6 +269,10 @@ class YtError(Exception):
         """Proxy is banned."""
         return self.contains_code(2100)
 
+    def is_request_memory_pressure(self):
+        """Request is dropped due to memory pressure."""
+        return self.contains_code(120)
+
     def is_rpc_response_memory_pressure(self):
         """Rpc response memory pressure."""
         return self.contains_code(122)

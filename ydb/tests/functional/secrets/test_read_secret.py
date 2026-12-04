@@ -189,10 +189,10 @@ def test_database_create_and_drop_read_secret_without_describe_schema(stub, ydb_
     path = f"{ydb_database}/secret"
     create_secret_with_private_acl(driver, path, value, ADMIN)
     driver.scheme_client.modify_permissions(
-        ydb_database,
-        ydb.ModifyPermissionsSettings().grant_permissions(USER, [DATABASE_CONNECT, DATABASE_CREATE, DATABASE_DROP]),
+        ydb_database, ydb.ModifyPermissionsSettings().grant_permissions(USER, [DATABASE_CONNECT])
     )
 
+    # DescribeSecret also accepts both database permissions, so check the secret ACL before granting them.
     description = stub.DescribeSecret(
         ydb_secret_pb2.DescribeSecretRequest(path=path),
         metadata=[("x-ydb-database", ydb_database), ("x-ydb-auth-ticket", USER)],
@@ -200,6 +200,10 @@ def test_database_create_and_drop_read_secret_without_describe_schema(stub, ydb_
     ).operation
     assert description.ready and description.status == ydb_status_codes_pb2.StatusIds.UNAUTHORIZED, description.issues
     assert not description.HasField("result")
+
+    driver.scheme_client.modify_permissions(
+        ydb_database, ydb.ModifyPermissionsSettings().grant_permissions(USER, [DATABASE_CREATE, DATABASE_DROP])
+    )
     operation = read_secret(stub, ydb_database, path, USER)
     assert operation.ready and operation.status == ydb_status_codes_pb2.StatusIds.SUCCESS, operation.issues
     result = ydb_secret_pb2.ReadSecretResult()

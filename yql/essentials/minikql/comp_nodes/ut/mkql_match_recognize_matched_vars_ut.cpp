@@ -187,7 +187,7 @@ Y_UNIT_TEST_SUITE(MatchRecognizeMatchedVarsToValue) {
 using TRange = TSimpleList::TRange;
 using TMatchedVar = TMatchedVar<TRange>;
 using TMatchedVars = TMatchedVars<TRange>;
-TMemoryUsageInfo memUsage("MatchedVars");
+TMemoryUsageHolder memUsage("MatchedVars");
 
 Y_UNIT_TEST(MatchedRange) {
     TScopedAlloc alloc(__LOCATION__);
@@ -246,7 +246,7 @@ Y_UNIT_TEST_SUITE(MatchRecognizeMatchedVarsToValueByRef) {
 using TRange = TSimpleList::TRange;
 using TMatchedVar = TMatchedVar<TRange>;
 using TMatchedVars = TMatchedVars<TRange>;
-TMemoryUsageInfo memUsage("MatchedVarsByRef");
+TMemoryUsageHolder memUsage("MatchedVarsByRef");
 
 Y_UNIT_TEST(MatchedVarsEmpty) {
     TScopedAlloc alloc(__LOCATION__);

@@ -100,7 +100,8 @@ class ExecutableTest(ExecutableCase):
         plan = await e.controller.plan("failover")
         self.assertEqual(plan["plan"]["update"], {"b": "DISCONNECTED"})
         self.assertEqual(plan["plan"]["expected_generation"], str(generation))
-        execute = {"plan_id": plan["plan_id"], "request_id": uuid.uuid4().hex}
+        execute = {"plan_id": plan["plan_id"], "request_id": uuid.uuid4().hex,
+                   "acknowledge_database_risk": plan["database_impact"]["requires_acknowledgement"]}
         first = await e.controller.post("/api/operations", execute, expected=202)
         replay = await e.controller.post("/api/operations", execute, expected=202)
         self.assertEqual(first["operation_id"], replay["operation_id"])

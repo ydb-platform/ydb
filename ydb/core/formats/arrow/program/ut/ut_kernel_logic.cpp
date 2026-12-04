@@ -10,7 +10,7 @@
 #include <ydb/core/formats/arrow/program/execution.h>
 #include <ydb/core/formats/arrow/program/filter.h>
 #include <ydb/core/formats/arrow/program/kernel_logic.h>
-#include <ydb/core/formats/arrow/program/stream_logic.h>
+#include <ydb/core/formats/arrow/program/short_circuit_logic.h>
 #include <ydb/core/formats/arrow/program/visitor.h>
 
 #include <ydb/library/formats/arrow/helpers/array.h>
@@ -101,16 +101,16 @@ std::shared_ptr<NAccessor::IChunkedArray> BuildSlicedDictionaryPredicate() {
     return sliced;
 }
 
-class TStreamLogicTest {
+class TShortCircuitLogicTest {
 private:
     TFailDataSource DataSource;
     TProcessorContext Context;
-    TStreamLogicProcessor Processor;
+    TShortCircuitLogicProcessor Processor;
     TExecutionNodeContext NodeContext;
     const ui32 OutputId;
 
 public:
-    TStreamLogicTest(const ui32 recordsCount, const std::initializer_list<ui32> inputIds, const ui32 outputId,
+    TShortCircuitLogicTest(const ui32 recordsCount, const std::initializer_list<ui32> inputIds, const ui32 outputId,
                      const NKikimr::NKernels::EOperation operation)
         : Context(DataSource, std::make_unique<NAccessor::TAccessorsCollection>(recordsCount), std::nullopt, false)
         , Processor(TColumnChainInfo::BuildVector(inputIds), TColumnChainInfo(outputId), operation)
@@ -148,6 +148,10 @@ public:
         return Context.GetResources().GetAccessorVerified(OutputId);
     }
 
+    const std::shared_ptr<NAccessor::IChunkedArray>& GetInputAccessor(const ui32 inputId) const {
+        return Context.GetResources().GetAccessorVerified(inputId);
+    }
+
     void AssertResult(const std::vector<std::optional<ui8>>& expected) const {
         const auto actual = arrow::Concatenate(Context.GetResources().GetAccessorVerified(OutputId)->GetChunkedArray()->chunks()).ValueOrDie();
         UNIT_ASSERT(actual->Equals(*NKikimr::NKernels::UInt8VecToArray(expected)));
@@ -172,7 +176,7 @@ void AssertFilteredRows(const std::shared_ptr<NAccessor::IChunkedArray>& predica
 
 void AssertAndResult(const std::shared_ptr<NAccessor::IChunkedArray>& predicate,
                      const std::vector<std::optional<ui8>>& expected) {
-    TStreamLogicTest test(predicate->GetRecordsCount(), {1, 2}, 3, NKikimr::NKernels::EOperation::And);
+    TShortCircuitLogicTest test(predicate->GetRecordsCount(), {1, 2}, 3, NKikimr::NKernels::EOperation::And);
     test.AddAccessor(1, predicate);
     std::vector<std::optional<ui8>> allTrue(predicate->GetRecordsCount(), 1);
     test.AddArray(2, NKikimr::NKernels::UInt8VecToArray(allTrue));
@@ -184,7 +188,7 @@ void AssertAndResult(const std::shared_ptr<NAccessor::IChunkedArray>& predicate,
 template <class TInput>
 void AssertNullConstantWithInput(const NKikimr::NKernels::EOperation operation, const std::shared_ptr<TInput>& input,
                                  const std::vector<std::optional<ui8>>& expected, const bool nullFirst) {
-    TStreamLogicTest test(expected.size(), {1, 2}, 3, operation);
+    TShortCircuitLogicTest test(expected.size(), {1, 2}, 3, operation);
     test.AddScalar(1, arrow::MakeNullScalar(arrow::uint8()));
     test.AddInput(2, input);
     UNIT_ASSERT(!test.ProcessInput(nullFirst ? 1 : 2));
@@ -301,7 +305,7 @@ Y_UNIT_TEST_SUITE(KernelLogic) {
 
 
     Y_UNIT_TEST(NullIntermediateAndResultDoesNotFinishStream) {
-        TStreamLogicTest test(2, {1, 2, 3}, 4, NKikimr::NKernels::EOperation::And);
+        TShortCircuitLogicTest test(2, {1, 2, 3}, 4, NKikimr::NKernels::EOperation::And);
         test.AddArray(1, NKikimr::NKernels::UInt8VecToArray({std::nullopt, 1}));
         test.AddArray(2, NKikimr::NKernels::UInt8VecToArray({1, std::nullopt}));
         test.AddArray(3, NKikimr::NKernels::UInt8VecToArray({0, 0}));
@@ -328,7 +332,7 @@ Y_UNIT_TEST_SUITE(KernelLogic) {
         UNIT_ASSERT(predicate->IsNull(0));
         UNIT_ASSERT_C(predicate->raw_values()[0] == 1, "NULL payload must be nonzero to exercise the Or finish check");
 
-        TStreamLogicTest test(2, {1, 2}, 3, NKikimr::NKernels::EOperation::Or);
+        TShortCircuitLogicTest test(2, {1, 2}, 3, NKikimr::NKernels::EOperation::Or);
         test.AddArray(1, predicate);
         test.AddArray(2, NKikimr::NKernels::UInt8VecToArray({0, 0}));
         UNIT_ASSERT(!test.ProcessInput(1));
@@ -337,7 +341,7 @@ Y_UNIT_TEST_SUITE(KernelLogic) {
     }
 
     Y_UNIT_TEST(NullOrTrueFinishesStream) {
-        TStreamLogicTest test(2, {1, 2}, 3, NKikimr::NKernels::EOperation::Or);
+        TShortCircuitLogicTest test(2, {1, 2}, 3, NKikimr::NKernels::EOperation::Or);
         test.AddArray(1, NKikimr::NKernels::UInt8VecToArray({std::nullopt, 1}));
         test.AddArray(2, NKikimr::NKernels::UInt8VecToArray({1, 1}));
         UNIT_ASSERT(!test.ProcessInput(1));
@@ -543,7 +547,50 @@ Y_UNIT_TEST_SUITE(CoalesceKernelLogic) {
     }
 }; // Y_UNIT_TEST_SUITE(CoalesceKernelLogic)
 
-Y_UNIT_TEST_SUITE(StreamLogic) {
+Y_UNIT_TEST_SUITE(ShortCircuitLogic) {
+    Y_UNIT_TEST(FirstPlainAbsorbingInputFinishes) {
+        for (const auto operation : { NKernels::EOperation::And, NKernels::EOperation::Or }) {
+            const bool absorbingValue = operation == NKernels::EOperation::Or;
+            const std::vector<std::optional<ui8>> expected(3, absorbingValue);
+            TShortCircuitLogicTest test(3, { 1, 2 }, 3, operation);
+            test.AddArray(1, NKernels::UInt8VecToArray(expected));
+            UNIT_ASSERT(test.ProcessInput(1));
+            test.AssertResult(expected);
+        }
+    }
+
+    Y_UNIT_TEST(CombinesPredicatesWithoutChangingInputs) {
+        const auto array = NKernels::UInt8VecToArray({ 1, 0, std::nullopt, 1 });
+        for (const auto operation : { NKernels::EOperation::And, NKernels::EOperation::Or }) {
+            for (const bool predicateFirst : { false, true }) {
+                TShortCircuitLogicTest test(4, { 1, 2 }, 3, operation);
+                auto predicate = std::make_shared<NAccessor::TTrivialArray>(array);
+                test.AddAccessor(1, predicate);
+                test.AddArray(2, NKernels::UInt8VecToArray({ 1, 0, 1, 0 }));
+                UNIT_ASSERT(!test.ProcessInput(predicateFirst ? 1 : 2));
+                UNIT_ASSERT(!test.ProcessInput(predicateFirst ? 2 : 1));
+                test.AssertResult(operation == NKernels::EOperation::And
+                    ? std::vector<std::optional<ui8>>{ 1, 0, std::nullopt, 0 }
+                    : std::vector<std::optional<ui8>>{ 1, 0, 1, 1 });
+                UNIT_ASSERT_VALUES_EQUAL(test.GetInputAccessor(1).get(), predicate.get());
+                UNIT_ASSERT(predicate->GetDataType()->Equals(array->type()));
+                UNIT_ASSERT(predicate->GetArray()->Equals(array));
+            }
+        }
+    }
+
+    Y_UNIT_TEST(BooleanAndSignedAbsorbingScalars) {
+        for (const auto& type : { arrow::boolean(), arrow::int8() }) {
+            for (const auto operation : { NKernels::EOperation::And, NKernels::EOperation::Or }) {
+                const bool absorbingValue = operation == NKernels::EOperation::Or;
+                TShortCircuitLogicTest test(2, { 1, 2 }, 3, operation);
+                test.AddScalar(1, arrow::BooleanScalar(absorbingValue).CastTo(type).ValueOrDie());
+                UNIT_ASSERT(test.ProcessInput(1));
+                test.AssertResult({ absorbingValue, absorbingValue });
+            }
+        }
+    }
+
     void AssertNeutralOperandForwardsSparseInput(const NKernels::EOperation operation, const bool neutralFirst) {
         auto source = std::make_shared<NAccessor::TTrivialArray>(NKikimr::NKernels::UInt8VecToArray({ 0, 1, 0 }));
         auto varying = NAccessor::TSparsedArray::Make(*source, std::make_shared<arrow::UInt8Scalar>(0));
@@ -552,7 +599,7 @@ Y_UNIT_TEST_SUITE(StreamLogic) {
             ? NAccessor::TSparsedArray::BuildTrueArrayUI8(recordsCount)
             : NAccessor::TSparsedArray::BuildFalseArrayUI8(recordsCount);
 
-        TStreamLogicTest test(recordsCount, {1, 2}, 3, operation);
+        TShortCircuitLogicTest test(recordsCount, {1, 2}, 3, operation);
         test.AddAccessor(1, neutralFirst ? neutral : varying);
         test.AddAccessor(2, neutralFirst ? varying : neutral);
         UNIT_ASSERT(!test.ProcessInput(1));
@@ -567,7 +614,7 @@ Y_UNIT_TEST_SUITE(StreamLogic) {
         auto absorbing = absorbingValue ? NAccessor::TSparsedArray::BuildTrueArrayUI8(varying->GetRecordsCount())
                                         : NAccessor::TSparsedArray::BuildFalseArrayUI8(varying->GetRecordsCount());
 
-        TStreamLogicTest test(varying->GetRecordsCount(), { 1, 2 }, 3, operation);
+        TShortCircuitLogicTest test(varying->GetRecordsCount(), { 1, 2 }, 3, operation);
         test.AddAccessor(1, absorbingFirst ? absorbing : varying);
         test.AddAccessor(2, absorbingFirst ? varying : absorbing);
         UNIT_ASSERT_VALUES_EQUAL(test.ProcessInput(1), absorbingFirst);
@@ -585,7 +632,7 @@ Y_UNIT_TEST_SUITE(StreamLogic) {
         auto neutral = absorbingValue ? NAccessor::TSparsedArray::BuildFalseArrayUI8(expected.size())
                                       : NAccessor::TSparsedArray::BuildTrueArrayUI8(expected.size());
 
-        TStreamLogicTest test(expected.size(), {1, 2}, 3, operation);
+        TShortCircuitLogicTest test(expected.size(), {1, 2}, 3, operation);
         test.AddAccessor(1, neutral);
         test.AddScalar(2, std::make_shared<arrow::UInt8Scalar>(absorbingValue));
         UNIT_ASSERT(!test.ProcessInput(1));
@@ -645,7 +692,7 @@ Y_UNIT_TEST_SUITE(StreamLogic) {
         TProcessorContext context(dataSource, std::move(resources), std::nullopt, false);
         NGraph::NExecution::TExecutionVisitor visitor(std::move(context));
         auto processor =
-            std::make_shared<TStreamLogicProcessor>(TColumnChainInfo::BuildVector({ 1, 2, 3 }), TColumnChainInfo(4), NKernels::EOperation::And);
+            std::make_shared<TShortCircuitLogicProcessor>(TColumnChainInfo::BuildVector({ 1, 2, 3 }), TColumnChainInfo(4), NKernels::EOperation::And);
         NGraph::NExecution::TCompiledGraph::TNode node(5, processor);
         UNIT_ASSERT(visitor.OnEnter(node).IsSuccess());
         UNIT_ASSERT(visitor.OnComeback(node, TColumnChainInfo::BuildVector({ 1 })).IsSuccess());
@@ -665,7 +712,7 @@ Y_UNIT_TEST_SUITE(StreamLogic) {
         auto neutral = absorbingValue ? NAccessor::TSparsedArray::BuildFalseArrayUI8(expected.size())
                                       : NAccessor::TSparsedArray::BuildTrueArrayUI8(expected.size());
 
-        TStreamLogicTest test(expected.size(), { 1, 2 }, 3, operation);
+        TShortCircuitLogicTest test(expected.size(), { 1, 2 }, 3, operation);
         test.AddAccessor(1, neutral);
         test.AddAccessor(2, std::make_shared<NAccessor::TTrivialArray>(NKikimr::NKernels::UInt8VecToArray(expected)));
         UNIT_ASSERT(!test.ProcessInput(1));
@@ -682,7 +729,7 @@ Y_UNIT_TEST_SUITE(StreamLogic) {
     }
 
     Y_UNIT_TEST(AndDoesNotFinishForNullableInput) {
-        TStreamLogicTest test(2, { 1, 2 }, 3, NKernels::EOperation::And);
+        TShortCircuitLogicTest test(2, { 1, 2 }, 3, NKernels::EOperation::And);
         test.AddScalar(1, std::make_shared<arrow::UInt8Scalar>(1));
         test.AddArray(2, NKikimr::NKernels::UInt8VecToArray({ 0, std::nullopt }));
         UNIT_ASSERT(!test.ProcessInput(1));

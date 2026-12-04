@@ -93,7 +93,7 @@ std::shared_ptr<TFetchingScript> TSpecialReadContext::BuildColumnsFetchingPlan(c
             // product of scanning it. So no need to do anything after TConflictDetector.
             acc.AddStep(std::make_shared<TConflictDetector>());
         } else {
-            if (preventDuplicates) {
+            if (preventDuplicates && !GetReadMetadata()->GetProgram().HasDeduplication()) {
                 acc.AddStep(std::make_shared<TDuplicateFilter>());
             }
             if (const auto& chainProgram = GetReadMetadata()->GetProgram().GetGraphOptional()) {

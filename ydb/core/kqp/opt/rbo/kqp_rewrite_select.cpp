@@ -553,6 +553,10 @@ TExprNode::TPtr BuildViewIndexOpRead(const TKqlReadTableIndexRanges& read, TStri
             return nullptr;
     }
 
+    if (kqpCtx.Config->GetEnableFallbackOnRowTables()) {
+        Y_ENSURE(false, "Fallback due to row table flag");
+    }
+
     // clang-format off
     return Build<TKqpOpRead>(ctx, pos)
         .Table(read.Table())
@@ -1893,7 +1897,7 @@ TExprNode::TPtr RewriteTableEffect(const TExprNode::TPtr& node, TExprContext& ct
                 .ReturningColumns(deleteRows.ReturningColumns())
                 .IsBatch(deleteRows.IsBatch())
                 .DefaultColumns().Add(emptyList).Build()
-                .Settings().Build()
+                .Settings(deleteRows.Settings() ? deleteRows.Settings().Cast().Ptr() : ctx.NewList(node->Pos(), {}))
                 .OnConflict().Build()
             .Build()
             .ColumnOrder(deleteRows.ReturningColumns())

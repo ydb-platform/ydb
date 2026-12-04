@@ -46,6 +46,7 @@
 #include <util/generic/hash_multi_map.h>
 
 #include <array>
+#include <expected>
 #include <list>
 #include <unordered_map>
 
@@ -782,8 +783,19 @@ public:
         // be recalculated too
         bool CalculateGroupStatus();
 
+        TMirror3dcGroupConfiguration GetMirror3dcConfiguration() const {
+            using NKikimrBlobStorage::TDataCenterState;
+            using NKikimrBlobStorage::TGroupState;
+            constexpr TMirror3dcFailRealmStates allRealmsIncluded{
+                TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED};
+            return {
+                .State = Mirror3dcState.value_or(TGroupState::NORMAL),
+                .Realms = FailRealmStates.value_or(allRealmsIncluded),
+            };
+        }
+
         // group layout status: whether it is positioned correctly
-        bool LayoutCorrect = false;
+        bool LayoutCorrect = true;
 
         void CalculateLayoutStatus(TBlobStorageController* self, const std::function<TGroupGeometryInfo()>& getGeom);
 
@@ -1422,6 +1434,7 @@ public:
         Table::DDisk::Type DDisk = false;
         Table::PersistentBufferAllocationMode::Type PersistentBufferAllocationMode = NKikimrBlobStorage::BALANCED;
         TMaybe<Table::VDiskHeapAllocatorNumLeadingDisks::Type> VDiskHeapAllocatorNumLeadingDisks;
+        TMaybe<Table::TargetInvariant::Type> TargetInvariant;
 
         void SetGroupGeometry(const NKikimrBlobStorage::TGroupGeometry& geometry) {
             RealmLevelBegin = geometry.GetRealmLevelBegin();
@@ -1543,6 +1556,7 @@ public:
                     Table::DDisk,
                     Table::VDiskHeapAllocatorNumLeadingDisks,
                     Table::PersistentBufferAllocationMode,
+                    Table::TargetInvariant,
                     TInlineTable<TUserIds, Schema::BoxStoragePoolUser>
                 > adapter(
                     &TStoragePoolInfo::Name,
@@ -1573,6 +1587,7 @@ public:
                     &TStoragePoolInfo::DDisk,
                     &TStoragePoolInfo::VDiskHeapAllocatorNumLeadingDisks,
                     &TStoragePoolInfo::PersistentBufferAllocationMode,
+                    &TStoragePoolInfo::TargetInvariant,
                     &TStoragePoolInfo::UserIds
                 );
             callback(&adapter);
@@ -2095,6 +2110,8 @@ private:
     }
 
     THostRecordMap HostRecords;
+    // Keep the last known layout status until a new host snapshot allows validation to finish.
+    bool GroupLayoutsAwaitHostRecords = false;
     void Handle(TEvInterconnect::TEvNodesInfo::TPtr &ev);
     void SetHostRecords(THostRecordMap hostRecords);
     void UpdateGroupLayoutStatus();
@@ -2110,7 +2127,8 @@ public:
     IActor *CreateSelfHealActor();
     TActorId SelfHealId;
     TActorId GroupStateActorId;
-    std::optional<NGroupSyncer::TExcludedRealms> GetTargetExcludedRealms(const TGroupInfo& group) const;
+    using TGroupPolicyStepResult = std::expected<std::optional<TMirror3dcGroupConfiguration>, TString>;
+    TGroupPolicyStepResult GetGroupPolicyStep(const TGroupInfo& group, const TMirror3dcGroupConfiguration& current) const;
     void UpdateGroupStateActor(TGroupId groupId);
 
     TActorId ClusterBalanceActorId;
@@ -3105,6 +3123,7 @@ public:
     struct TStaticVSlotInfo {
         const TVDiskID VDiskId;
         const NKikimrBlobStorage::TVDiskKind::EVDiskKind VDiskKind;
+        const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TNodeWardenServiceSet::TVDisk::TDonor> Donors;
 
         std::optional<NKikimrBlobStorage::TVDiskMetrics> PersistedVDiskMetrics;
         std::optional<NKikimrBlobStorage::TVDiskMetrics> VDiskMetrics;
@@ -3118,6 +3137,7 @@ public:
                 const std::map<TVSlotId, TStaticVSlotInfo>& prev, TMonotonic mono)
             : VDiskId(VDiskIDFromVDiskID(vdisk.GetVDiskID()))
             , VDiskKind(vdisk.GetVDiskKind())
+            , Donors(vdisk.GetDonors())
         {
             const auto& loc = vdisk.GetVDiskLocation();
             const TVSlotId vslotId(loc.GetNodeID(), loc.GetPDiskID(), loc.GetVDiskSlotID());

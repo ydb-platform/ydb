@@ -255,6 +255,16 @@ namespace NKikimr {
             }
         }
 
+        void FinishStartupPeer(ui32 orderNumber, const TActorContext& ctx) {
+            if (StartupDataSyncPeers.erase(orderNumber) && StartupDataSyncPeers.empty()) {
+                ReportStartupDataSyncDone(ctx);
+            }
+        }
+
+        void Handle(TEvFullSyncTailCommitted::TPtr& ev, const TActorContext& ctx) {
+            FinishStartupPeer(GInfo->GetOrderNumber(ev->Get()->VDiskId), ctx);
+        }
+
         void ActualizeUnsyncedDisksNum() {
             unsigned unsyncedDisks = 0;
             for (const auto &x : *SyncerData->Neighbors) {
@@ -326,13 +336,21 @@ namespace NKikimr {
 
             const ui32 peerOrderNumber = GInfo->GetOrderNumber(TVDiskIdShort(vDiskId));
             const bool fullSyncPending = FullSyncRequested.contains(peerOrderNumber);
-            TDuration interval = fullRecovery || fullSyncPending ? TDuration::Zero() : SyncTimeInterval;
+            const bool good = NSyncer::TPeerSyncState::Good(peerSyncState.LastSyncStatus);
+            if (fullRecovery && !good) {
+                FullSyncRequested.insert(peerOrderNumber);
+            }
+            TDuration interval;
+            if (fullRecovery && good) {
+                interval = TDuration::Zero();
+            } else if (fullSyncPending) {
+                interval = TDuration::Zero();
+            } else {
+                interval = SyncTimeInterval;
+            }
             SyncerData->Neighbors->ApplyChanges(vDiskId, peerSyncState, interval);
             ActualizeUnsyncedDisksNum();
-            const ui32 orderNumber = GInfo->GetOrderNumber(TVDiskIdShort(vDiskId));
-            if (StartupDataSyncPeers.erase(orderNumber) && StartupDataSyncPeers.empty()) {
-                ReportStartupDataSyncDone(ctx);
-            }
+            FinishStartupPeer(peerOrderNumber, ctx);
             SchedulerQueue.push(&(*SyncerData->Neighbors)[vDiskId]);
             Schedule(ctx);
         }
@@ -366,10 +384,15 @@ namespace NKikimr {
                 return;
             }
 #endif
-            if (msg->Task->NeedCommit()) {
-                Commit(ctx, msg->Task->VDiskId, msg->Task->GetCurrent(), msg->Task->IsFullRecoveryTask());
+            const auto& task = *msg->Task;
+            const auto& current = task.GetCurrent();
+            // After a durable baseline, a failed tail handoff can resume at the committed cursor.
+            const bool fullRecovery = task.IsFullRecoveryTask() &&
+                    (!task.HasCommittedBaseline() || NSyncer::TPeerSyncState::Good(current.LastSyncStatus));
+            if (task.NeedCommit()) {
+                Commit(ctx, task.VDiskId, current, fullRecovery);
             } else {
-                ApplyChanges(ctx, msg->Task->VDiskId, msg->Task->GetCurrent(), msg->Task->IsFullRecoveryTask());
+                ApplyChanges(ctx, task.VDiskId, current, fullRecovery);
             }
         }
 
@@ -420,7 +443,7 @@ namespace NKikimr {
                     TActorId(),
                     info->Get().PeerSyncState,
                     JobCtx);
-            const TActorId aid = ctx.Register(CreateSyncerJob(SyncerContext, std::move(task), ctx.SelfID));
+            const TActorId aid = ctx.Register(CreateSyncerJob(SyncerContext, std::move(task), ctx.SelfID, CommitterId));
             ActiveActors.Insert(aid, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
 
             YDB_LOG_INFO_CTX(ctx, VDISKP(SyncerContext->VCtx->VDiskLogPrefix, "SyncerScheduler: start sync job: vDiskId# %s", vDiskId.ToString().data()));
@@ -540,6 +563,7 @@ namespace NKikimr {
 
         STRICT_STFUNC(StateFunc,
             HFunc(TEvSyncerJobDone, Handle)
+            HFunc(TEvFullSyncTailCommitted, Handle)
             HFunc(TEvSyncerCommitProxyDone, Handle)
             HFunc(NMon::TEvHttpInfo, Handle)
             HFunc(TEvLocalStatus, Handle)

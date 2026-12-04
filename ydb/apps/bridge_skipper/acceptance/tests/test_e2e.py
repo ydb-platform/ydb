@@ -40,7 +40,8 @@ def metric(text, name, **labels):
 
 class ExecutableCase(unittest.IsolatedAsyncioTestCase):
     async def make(self, start=True, **options):
-        root = Path(yatest.common.output_path("e2e_" + uuid.uuid4().hex))
+        output_root = yatest.common.output_ram_drive_path() or yatest.common.output_path()
+        root = Path(output_root) / ("e2e_" + uuid.uuid4().hex)
         root.mkdir(mode=0o700)
         environment = Environment(yatest.common.binary_path(BINARY), root, **options)
         self.addAsyncCleanup(environment.close)
@@ -99,7 +100,8 @@ class ExecutableTest(ExecutableCase):
         plan = await e.controller.plan("failover")
         self.assertEqual(plan["plan"]["update"], {"b": "DISCONNECTED"})
         self.assertEqual(plan["plan"]["expected_generation"], str(generation))
-        execute = {"plan_id": plan["plan_id"], "request_id": uuid.uuid4().hex}
+        execute = {"plan_id": plan["plan_id"], "request_id": uuid.uuid4().hex,
+                   "acknowledge_database_risk": plan["database_impact"]["requires_acknowledgement"]}
         first = await e.controller.post("/api/operations", execute, expected=202)
         replay = await e.controller.post("/api/operations", execute, expected=202)
         self.assertEqual(first["operation_id"], replay["operation_id"])

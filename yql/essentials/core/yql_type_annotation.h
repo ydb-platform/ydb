@@ -35,6 +35,7 @@
 #include <util/generic/vector.h>
 #include <util/digest/city.h>
 
+#include <expected>
 #include <functional>
 #include <utility>
 #include <vector>
@@ -42,6 +43,9 @@
 namespace NYql {
 
 using TTypeAnnCallableFactory = std::function<TAutoPtr<IGraphTransformer>()>;
+using TLayersRegistryFactory = std::function<NLayers::ILayersRegistryPtr(
+    const THashMap<TString, NLayers::IRemoteLayerProviderPtr>&,
+    const THashMap<TString, NLayers::ILayersIntegrationPtr>&)>;
 
 class IUrlLoader: public TThrRefBase {
 public:
@@ -548,6 +552,7 @@ struct TTypeAnnotationContext: public TThrRefBase {
     bool EarlyExpandSeq = true;
     bool DirectRowDependsOn = true;
     TEvaluationStats EvaluationStats;
+    NYT::TNode FlexibleStats = NYT::TNode::CreateMap();
     TLineageStats LineageStats;
     TLineageSettings LineageSettings;
     bool FuzzUntypedLambda = false;
@@ -558,6 +563,7 @@ struct TTypeAnnotationContext: public TThrRefBase {
     TProjectSettings ProjectSettings;
 
     THashMap<TString, NLayers::IRemoteLayerProviderPtr> RemoteLayerProviderByName;
+    TLayersRegistryFactory LayersRegistryFactory;
     NLayers::ILayersRegistryPtr LayersRegistry;
 
     TMaybe<TColumnOrder> LookupColumnOrder(const TExprNode& node) const;
@@ -650,6 +656,7 @@ struct TTypeAnnotationContext: public TThrRefBase {
     bool ValidateProjectSettings(TExprContext& ctx) const;
 
     TString GetDefaultDataSource() const;
+    std::expected<TString, TIssue> ResolveToken(TStringBuf name, const TPosition& position = {}, bool validateOnly = false) const;
 
     TMaybe<ui32> TranslateOperationId(ui64 id) const {
         auto it = NodeToOperationId.find(id);

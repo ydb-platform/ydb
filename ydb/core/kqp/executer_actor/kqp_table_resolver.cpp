@@ -128,9 +128,8 @@ private:
                         YQL_ENSURE(false);
                     }
 
-                    YDB_LOG_ENSURE(intSinkPtr->GetSettings().Is<NKikimrKqp::TKqpTableSinkSettings>());
-                    NKikimrKqp::TKqpTableSinkSettings settings;
-                    YDB_LOG_ENSURE(intSinkPtr->GetSettings().UnpackTo(&settings));
+                    YDB_LOG_ENSURE(intSinkPtr->HasTableSinkSettings());
+                    auto settings = intSinkPtr->GetTableSinkSettings();
                     YDB_LOG_ENSURE(settings.GetType() == NKikimrKqp::TKqpTableSinkSettings::MODE_FILL);
                     settings.MutableTable()->SetOwnerId(entry.TableId.PathId.OwnerId);
                     settings.MutableTable()->SetTableId(entry.TableId.PathId.LocalPathId);
@@ -221,7 +220,7 @@ private:
 
                     YDB_LOG_ENSURE(settings.GetColumns().size() == settings.GetWriteIndexes().size());
 
-                    stageMeta.ResolvedSinkSettings = settings;
+                    stageMeta.ResolvedSinkSettings = std::move(settings);
                 }
             }
         }

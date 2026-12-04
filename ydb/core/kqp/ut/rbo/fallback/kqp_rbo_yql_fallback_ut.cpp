@@ -119,6 +119,8 @@ void TestFallbackToYql(bool fallbackToYqlEnabled, const std::vector<std::string>
                        NQuery::EExecMode execMode) {
     NKikimrConfig::TAppConfig appConfig;
     appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+    appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+    appConfig.MutableTableServiceConfig()->SetEnableFallbackOnDML(false);
     appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(fallbackToYqlEnabled);
 
     TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
@@ -178,6 +180,7 @@ std::vector<std::pair<ui32, ui32>> GetCompileCountersToTestFallbackToYql() {
 void TestLegacyOptimizerWithStats(const TString& query, bool fallbackEnabled, bool profile) {
     NKikimrConfig::TAppConfig appConfig;
     appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+    appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
     appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(fallbackEnabled);
     appConfig.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
     TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
@@ -226,6 +229,7 @@ void TestLegacyOptimizerWithStats(const TString& query, bool fallbackEnabled, bo
 ui32 CountNewRBOCompilations(bool enableNewRbo, double newRboRolloutRatio, ui32 queryCount) {
     NKikimrConfig::TAppConfig appConfig;
     appConfig.MutableTableServiceConfig()->SetEnableNewRBO(enableNewRbo);
+    appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
     appConfig.MutableTableServiceConfig()->SetNewRBORolloutRatio(newRboRolloutRatio);
     appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
     TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
@@ -253,11 +257,55 @@ using namespace NYqlTests;
 
 Y_UNIT_TEST_SUITE(KqpRboYql) {
 
+    Y_UNIT_TEST_QUAD(ColumnTableDataQuery, NewRbo, AllowOlapDataQuery) {
+        for (bool fallbackToYql : {false, true}) {
+            NKikimrConfig::TAppConfig appConfig;
+            auto* config = appConfig.MutableTableServiceConfig();
+            config->SetEnableNewRBO(NewRbo);
+            config->SetEnableFallbackToYqlOptimizer(fallbackToYql);
+            config->SetAllowOlapDataQuery(AllowOlapDataQuery);
+            TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+            auto tableSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+            auto schema = tableSession.ExecuteSchemeQuery(R"(
+                CREATE TABLE `/Root/column_table` (
+                    a Int64 NOT NULL,
+                    PRIMARY KEY (a)
+                ) WITH (STORE = COLUMN);
+            )").GetValueSync();
+            UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
+
+            const auto before = GetNewRBOCompileCounters(kikimr);
+            auto result = tableSession.ExecuteDataQuery("SELECT a FROM `/Root/column_table`;",
+                TTxControl::BeginTx(TTxSettings::SerializableRW()).CommitTx()).GetValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(),
+                AllowOlapDataQuery ? EStatus::SUCCESS : EStatus::PRECONDITION_FAILED,
+                result.GetIssues().ToString());
+            if (!AllowOlapDataQuery) {
+                UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(),
+                    "Data manipulation queries with column-oriented tables are supported only by API QueryService.");
+            }
+            const auto after = GetNewRBOCompileCounters(kikimr);
+            UNIT_ASSERT_VALUES_EQUAL(after.first, before.first + (NewRbo && AllowOlapDataQuery ? 1 : 0));
+            UNIT_ASSERT_VALUES_EQUAL(after.second, before.second + (NewRbo && !AllowOlapDataQuery ? 1 : 0));
+
+            // QueryService continues to accept column tables without the DataQuery opt-in.
+            auto querySession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+            auto queryResult = querySession.ExecuteQuery("SELECT a FROM `/Root/column_table`;",
+                NQuery::TTxControl::NoTx()).GetValueSync();
+            UNIT_ASSERT_C(queryResult.IsSuccess(), queryResult.GetIssues().ToString());
+            UNIT_ASSERT_C(!HasFallbackIssue(queryResult.GetIssues()), queryResult.GetIssues().ToString());
+            const auto afterQuery = GetNewRBOCompileCounters(kikimr);
+            UNIT_ASSERT_VALUES_EQUAL(afterQuery.first, after.first + (NewRbo ? 1 : 0));
+            UNIT_ASSERT_VALUES_EQUAL(afterQuery.second, after.second);
+        }
+    }
+
     Y_UNIT_TEST_TWIN(RowTableFallback, FallbackOnRowTables) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(true);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(FallbackOnRowTables);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnDML(false);
         TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
         CreateSimpleTable(kikimr);
 
@@ -292,6 +340,55 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         // Use distinct query text so verification also exercises compilation, not the cache.
         auto remaining = execute("SELECT a, b FROM `/Root/t1` ORDER BY a DESC;", FallbackOnRowTables);
         UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(remaining.GetResultSet(0)), "[[2;[21]];[1;[10]]]");
+    }
+
+    Y_UNIT_TEST_QUAD(ViewIndexRowTableFallback, FallbackOnRowTables, FallbackToYql) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(FallbackToYql);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(FallbackOnRowTables);
+        // Fixture inserts must compile even when legacy retry is disabled.
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnDML(false);
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+        CreateSimpleTable(kikimr);
+
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        auto inserted = session.ExecuteQuery(
+            "INSERT INTO `/Root/t1` (a, b, c) VALUES (1, 10, 100), (2, 20, 200), (3, 30, 300);",
+            NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(inserted.IsSuccess(), inserted.GetIssues().ToString());
+
+        auto tableSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        auto indexed = tableSession.ExecuteSchemeQuery(
+            "ALTER TABLE `/Root/t1` ADD INDEX idx_b GLOBAL ON (b);").GetValueSync();
+        UNIT_ASSERT_C(indexed.IsSuccess(), indexed.GetIssues().ToString());
+
+        const std::vector<std::pair<TString, TString>> cases = {
+            // Covering and non-covering reads, with and without index ranges.
+            {"SELECT a FROM `/Root/t1` VIEW idx_b WHERE b = 20;", "[[2]]"},
+            {"SELECT a, c FROM `/Root/t1` VIEW idx_b WHERE b = 20;", "[[2;[200]]]"},
+            {"SELECT a FROM `/Root/t1` VIEW idx_b ORDER BY a;", "[[1];[2];[3]]"},
+            {"SELECT a, c FROM `/Root/t1` VIEW idx_b ORDER BY a;", "[[1;[100]];[2;[200]];[3;[300]]]"},
+        };
+        for (const auto& [query, expected] : cases) {
+            // A compilation failure without retry can close the query session.
+            auto readSession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+            const auto before = GetNewRBOCompileCounters(kikimr);
+            auto selected = readSession.ExecuteQuery(query, NQuery::TTxControl::NoTx()).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(selected.IsSuccess(), !FallbackOnRowTables || FallbackToYql,
+                query << ": " << selected.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL_C(HasFallbackIssue(selected.GetIssues()), FallbackOnRowTables && FallbackToYql,
+                query << ": " << selected.GetIssues().ToString());
+            if (FallbackOnRowTables) {
+                UNIT_ASSERT_STRING_CONTAINS(selected.GetIssues().ToString(), "Fallback due to row table flag");
+            }
+            if (selected.IsSuccess()) {
+                UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(selected.GetResultSet(0)), expected, query);
+            }
+            const auto after = GetNewRBOCompileCounters(kikimr);
+            UNIT_ASSERT_VALUES_EQUAL_C(after.first, before.first + (FallbackOnRowTables ? 0 : 1), query);
+            UNIT_ASSERT_VALUES_EQUAL_C(after.second, before.second + (FallbackOnRowTables ? 1 : 0), query);
+        }
     }
 
     Y_UNIT_TEST(RowTableFallbackPreservesTempTables) {
@@ -377,6 +474,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST(QualifiedStarSubqueryFallsBackToYqlOptimizer) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(true);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
 
@@ -439,6 +537,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST(ReqJsonLogsActualOptimizer) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(true);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
 
@@ -541,6 +640,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST_TWIN(SysViewNodes, NewRbo) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false).SetNodeCount(3));
         auto client = kikimr.GetQueryClient();

@@ -432,6 +432,14 @@ struct TEvBlobStorage {
         EvHugeSpaceStat,
         EvSyncLogSpaceStat,
         EvChunkKeeperSpaceStat,
+        EvFullSyncIdle,
+        EvSyncLogReserveFullSync,
+        EvSyncLogWatch,
+        EvSyncerTailAppend,
+        EvSyncerTailAppended,
+        EvSyncerTailRead,
+        EvSyncerTailFragment,
+        EvSyncerTailSpoolError,
 
         EvYardInitResult = EvPut + 9 * 512,                     /// 268 636 672
         EvLogResult,
@@ -509,6 +517,9 @@ struct TEvBlobStorage {
         EvChunkKeeperSpaceStatResult,
         EvCompactionBidder,
         EvCompactionArbiter,
+        EvSyncLogReserveFullSyncResult,
+        EvSyncLogChanged,
+        EvFullSyncTailCommitted,
 
         // internal proxy interface
         EvUnusedLocal1 = EvPut + 10 * 512, // Not used.    /// 268 637 184
@@ -655,6 +666,7 @@ struct TEvBlobStorage {
         EvNodeWardenStandbySeal,
         EvNodeWardenStandbySealed,
         EvNodeWardenBlobDepotS3RouterReady,
+        EvBridgeProxyReadLayouts,
 
         // Other
         EvRunActor = EvPut + 15 * 512,

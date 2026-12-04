@@ -13,7 +13,6 @@
 #include <ydb/core/blobstorage/base/bufferwithgaps.h>
 #include <ydb/core/blobstorage/base/transparent.h>
 #include <ydb/core/blobstorage/base/batched_vec.h>
-#include <ydb/core/util/stlog.h>
 #include <ydb/library/pdisk_io/device_io_sample.h>
 #include <library/cpp/monlib/dynamic_counters/counters.h>
 #include <util/generic/map.h>
@@ -969,6 +968,7 @@ struct TEvChunkReserve : TEventLocal<TEvChunkReserve, TEvBlobStorage::EvChunkRes
     EAllocationPurpose Purpose;
     // DDisk waits for a terminal reply even when PDisk stops with this request queued.
     bool IsDDisk = false;
+    bool ReplyOnStop = false;
     // Refuse the reservation unless the owner's colour after it stays strictly better
     // than this, the same sense TSpaceHeadroom::ToPreOrange and GetHeadroomBelow() use.
     // BLACK, the default, is the historical rule: refused only when it would black out
@@ -1053,6 +1053,7 @@ struct TEvChunkForget : TEventLocal<TEvChunkForget, TEvBlobStorage::EvChunkForge
     TVector<TChunkIdx> ForgetChunks;
     // Opt in to DDisk lifecycle replies, execution-time session validation, and cookies.
     bool IsDDisk = false;
+    bool ReplyOnStop = false;
 
     TEvChunkForget(TOwner owner, TOwnerRound ownerRound)
         : Owner(owner)

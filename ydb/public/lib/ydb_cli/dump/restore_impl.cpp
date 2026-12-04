@@ -1735,12 +1735,9 @@ TRestoreResult TRestoreClient::RestoreExternalDataSource(
     }
 
     TString query = ReadExternalDataSourceQuery(fsPath, Log.get());
-    if (const auto result = CheckSecretsAndRewriteTheirPathsIfNeeded(query, dbRestoreRoot, fsPath,  Log.get(), QueryClient); !result.IsSuccess()) {
-        return result;
-    }
-
     NYql::TIssues issues;
-    if (!RewriteCreateExternalDataSourceQueryNoSecrets(query, dbPath, issues)) {
+    // CREATE validates secret access on the server; probing it with GRANT requires extra privileges.
+    if (!RewriteCreateExternalDataSourceQuery(query, dbRestoreRoot, dbPath, issues)) {
         return Result<TRestoreResult>(fsPath.GetPath(), EStatus::BAD_REQUEST, issues.ToString());
     }
 

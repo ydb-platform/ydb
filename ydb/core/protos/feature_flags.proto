@@ -137,8 +137,7 @@ message TFeatureFlags {
     reserved 111; // UseVDisksBalancing
     optional bool EnableViews = 112 [default = true];
     optional bool EnableServerlessExclusiveDynamicNodes = 113 [default = false];
-    reserved 114; // EnableAccessServiceBulkAuthorization
-    reserved "EnableAccessServiceBulkAuthorization";
+    optional bool EnableAccessServiceBulkAuthorization = 114 [default = true]; // deprecated: always true
     optional bool EnableAddColumsWithDefaults = 115 [default = true];
     optional bool EnableReplaceIfExistsForExternalEntities = 116 [ default = false];
     optional bool EnableCMSRequestPriorities = 117 [default = true];
@@ -457,6 +456,8 @@ message TFeatureFlags {
     optional bool EnableSourceTopicMutateRestricted = 376 [default = false];
     optional bool EnableDstTopicReplicationDisabled = 377 [default = false];
     optional bool EnableAsyncReplicationTableOwnership = 389 [default = false, (RequireRestart) = true];
+    optional bool EnableCsDefaultValues = 390 [default = false];
+    optional bool EnableTopicWriteSessionsInitQuoting = 391 [default = false];
     optional bool EnableIndexShadowDataRepair = 393 [default = false];
     // (LOGBROKER-10680). Default false is
     // the legacy zeroing behaviour that undercounted the consumed

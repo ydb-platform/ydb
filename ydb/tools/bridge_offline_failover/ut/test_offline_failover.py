@@ -129,9 +129,9 @@ def make_config(pile_names=('pile0', 'pile1'), states=None, inline=True, generat
     return config
 
 
-def run(*argv):
+def run(*argv, cwd=None):
     p = subprocess.run(COMMAND + list(argv), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                       universal_newlines=True)
+                       universal_newlines=True, cwd=cwd)
     return p.returncode, p.stdout, p.stderr
 
 
@@ -443,7 +443,7 @@ class TestFailover(unittest.TestCase):
         self.assertIn('NOT ENOUGH', out)
         self.assertIn('ERROR: not enough PDisks read', err)
         self.assertIn('Chosen: committed', out)
-        self.assertIn('Next: bridge_offline_failover.py failover --metadata', out)
+        self.assertIn('Next: python3 bridge_offline_failover.py failover --metadata host-pile1-0.example.json', out)
 
     def write_index(self, rows):
         index = os.path.join(self.tmp, 'index.tsv')
@@ -491,7 +491,7 @@ class TestFailover(unittest.TestCase):
         self.assertEqual(code, 0, out + err)
         self.assertIn('Chosen: proposed', out)
         self.assertIn('--base proposed', out)
-        meta = [line.split()[4] for line in out.splitlines() if line.startswith('Next:')][0]
+        meta = os.path.join(self.tmp, [line.split()[5] for line in out.splitlines() if line.startswith('Next:')][0])
         new_file = os.path.join(self.tmp, 'new.json')
         code, _, err = run('failover', '--metadata', meta, '--base', 'proposed', '--pile', 'pile0',
                            '--new-primary', 'pile1', '--out', new_file)
@@ -552,15 +552,16 @@ class TestFailover(unittest.TestCase):
         self.assertIn('host-pile1-2.example.json', out.split('Chosen:')[1])
         self.assertIn('--force-use-fingerprint', err)
 
-    def index_of(self, base, records):
+    def index_of(self, base, records, guids=None):
         """Index of the PDisks of `base`: records[host] is the metadata read from its PDisk, a host not in records
-        is not read."""
+        is not read. The GUID column is the PDiskGuid of make_config, or guids[host] ('' for none) if given."""
         rows = []
         for n in base['AllNodes']:
             host = n['Host']
             rec = records.get(host)
+            guid = str(1000 + n['NodeId']) if guids is None or host not in guids else guids[host]
             rows.append((host, '/dev/disk/by-partlabel/ydb_disk_1',
-                         self.write('%s.json' % host, rec) if rec is not None else ''))
+                         self.write('%s.json' % host, rec) if rec is not None else '', guid if rec is not None else ''))
         return self.write_index(rows)
 
     def test_choose_competing_proposals(self):
@@ -780,15 +781,142 @@ class TestFailover(unittest.TestCase):
         self.assertEqual(code, 0, out + err)
         self.assertIn('Chosen: proposed', out)
         self.assertIn('Cluster state of the chosen proposal', out)
-        cmd = [line for line in out.splitlines() if line.startswith('Next:')][0].split()[2:]
+        cmd = [line for line in out.splitlines() if line.startswith('Next:')][0].split()[1:]
+        self.assertEqual(cmd[:3], ['python3', 'bridge_offline_failover.py', 'failover'])
         self.assertIn('--new-primary pile0', ' '.join(cmd))
         new_file = os.path.join(self.tmp, 'new.json')
         cmd[cmd.index('--out') + 1] = new_file
-        code, _, err = run(*cmd)
+        # as on the node: in the directory the files are copied to
+        code, _, err = run(*cmd[2:], cwd=self.tmp)
         self.assertEqual(code, 0, err)
         with open(new_file) as f:
             new = json.load(f)['CommittedStorageConfig']
         self.assertEqual(new['PrevConfig']['Generation'], '6')
+
+    def test_choose_generation_above_pdisks_not_used(self):
+        # committed 6 with another fingerprint is on a second drive of a worker node, which is not a static group PDisk:
+        # the node reads it at start, so the new generation must be above 6 too
+        base = make_config(cs_generation=2)
+        other = make_config(cs_generation=2, generation=6)
+        other['Fingerprint'] = base64.b64encode(b'other').decode()
+        rows = []
+        for n in base['AllNodes']:
+            if n['Host'].startswith('host-pile1'):
+                rows.append((n['Host'], '/dev/disk/by-partlabel/ydb_disk_1',
+                             self.write('%s.json' % n['Host'], {'CommittedStorageConfig': base}), ''))
+        rows.append(('host-pile1-0.example', '/dev/disk/by-partlabel/ydb_disk_2',
+                     self.write('second.json', {'CommittedStorageConfig': other}), ''))
+        code, out, err = run('choose', '--index', self.write_index(rows), '--pile', 'pile0')
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('Chosen: committed', out)
+        self.assertIn('--min-generation 7', [line for line in out.splitlines() if line.startswith('Next:')][0])
+
+    def test_choose_proposal_needs_another_pile(self):
+        # committed 5: pile1 NOT_SYNCHRONIZED_1, out of the configuration quorum; proposal 6 moves it to
+        # NOT_SYNCHRONIZED_2, so it needs pile1 too. All pile1 PDisks are read without the proposal: it was not accepted
+        names = ('pile0', 'pile1', 'pile2')
+        base = make_config(names, states=['SYNCHRONIZED', 'NOT_SYNCHRONIZED_1', 'SYNCHRONIZED'], cs_generation=2)
+        proposal = make_config(names, states=['SYNCHRONIZED', 'NOT_SYNCHRONIZED_2', 'SYNCHRONIZED'], cs_generation=3,
+                               generation=6)
+        records = {}
+        for n in base['AllNodes']:
+            if n['Host'].startswith('host-pile0'):
+                records[n['Host']] = {'CommittedStorageConfig': base, 'ProposedStorageConfig': proposal}
+            elif n['Host'].startswith('host-pile1'):
+                records[n['Host']] = {'CommittedStorageConfig': base}
+        code, out, err = run('choose', '--index', self.index_of(base, records), '--pile', 'pile2')
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('could not have been accepted', out)
+        self.assertIn('Chosen: committed', out)
+
+    def test_choose_unverified_reads_of_proposal(self):
+        # block-4-2, 5 of 8 PDisks hold the proposal; 3 are read without it. Each of the three counts against the
+        # proposal only with a configuration on it and the GUID of the proposal (distconf takes no other evidence)
+        base = make_config(cs_generation=2, erasure='block-4-2')
+        proposal = make_config(cs_generation=2, erasure='block-4-2', generation=6)
+        records = {}
+        for i in range(8):
+            rec = {'CommittedStorageConfig': base}
+            if i < 5:
+                rec['ProposedStorageConfig'] = proposal
+            records['host-pile1-%d.example' % i] = rec
+        for case in ('empty', 'other guid', 'no guid'):
+            recs = copy.deepcopy(records)
+            guids = None
+            if case == 'empty':
+                recs['host-pile1-7.example'] = {}
+            elif case == 'other guid':
+                guids = {'host-pile1-7.example': '77'}
+            else:
+                guids = {'host-pile1-7.example': ''}
+            code, out, err = run('choose', '--index', self.index_of(base, recs, guids), '--pile', 'pile0')
+            self.assertEqual(code, 0, case + out + err)
+            self.assertIn('may have been accepted', out, case)
+            self.assertIn('Chosen: proposed', out, case)
+            if case != 'empty':
+                self.assertIn('1 PDisk(s) read without a proposal are counted as not read', out, case)
+
+    def test_choose_coverage_ignores_empty_pdisks(self):
+        # the only PDisks read in pile1 hold no metadata: they tell nothing of its history
+        a, b, records = self.two_histories(['SYNCHRONIZED', 'DISCONNECTED', 'SYNCHRONIZED'],
+                                           ['DISCONNECTED', 'SYNCHRONIZED', 'SYNCHRONIZED'], 2)
+        for host in records:
+            if host.startswith('host-pile1'):
+                records[host] = {}
+        code, out, err = run('choose', '--index', self.index_of(a, records), '--pile', 'pile2')
+        self.assertEqual(code, 1, out + err)
+        self.assertIn('pile(s) pile1 are not down (--pile), but none of their static group PDisks has been read', err)
+        self.assertIn('the PDisks read hold no metadata ({})', err)
+        self.assertNotIn('Chosen:', out)
+        code, out, err = run('choose', '--index', self.index_of(a, records), '--pile', 'pile2', '--unread-pile', 'pile1')
+        self.assertEqual(code, 0, out + err)
+
+    def test_choose_write_target_of_moved_vdisk(self):
+        # the chosen proposal moves the static VDisk of host-pile1-0 to ydb_disk_2; the proposal is only on its former
+        # PDisk. The new metadata goes to a static group PDisk of the proposal, and the next command accepts it
+        base = make_config(cs_generation=2)
+        proposal = make_config(cs_generation=2, generation=6)
+        for pd in proposal['BlobStorageConfig']['ServiceSet']['PDisks']:
+            if pd['NodeID'] == 4:
+                pd['Path'] = '/dev/disk/by-partlabel/ydb_disk_2'
+        records = {'host-pile1-0.example': {'CommittedStorageConfig': base, 'ProposedStorageConfig': proposal},
+                   'host-pile1-1.example': {'CommittedStorageConfig': base},
+                   'host-pile1-2.example': {'CommittedStorageConfig': base}}
+        code, out, err = run('choose', '--index', self.index_of(base, records), '--pile', 'pile0',
+                             '--use-proposed-fingerprint', m.fingerprint_hex(proposal))
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('Chosen: proposed configuration from %s' % os.path.join(self.tmp, 'host-pile1-0.example.json'),
+                      out)
+        self.assertIn('the new metadata goes to another PDisk read: host-pile1-1.example '
+                      '/dev/disk/by-partlabel/ydb_disk_1', out)
+        self.assertIn('Do the rest on node host-pile1-1.example', out)
+        self.assertIn('Copy to node host-pile1-1.example: bridge_offline_failover.py %s %s'
+                      % (os.path.join(self.tmp, 'host-pile1-0.example.json'),
+                         os.path.join(self.tmp, 'host-pile1-1.example.json')), out)
+        cmd = [line for line in out.splitlines() if line.startswith('Next:')][0].split()[3:]
+        cmd[cmd.index('--out') + 1] = os.path.join(self.tmp, 'new.json')
+        code, _, err = run(*cmd, cwd=self.tmp)
+        self.assertEqual(code, 0, err)
+        write_list = err.split('Write the new metadata to ONE of these PDisks')[1].split('New configuration')[0]
+        self.assertIn('host-pile1-1.example /dev/disk/by-partlabel/ydb_disk_1', write_list)
+        self.assertNotIn('host-pile1-0.example /dev/disk/by-partlabel/ydb_disk_1', write_list)
+
+    def test_failover_on_proposal_keeps_committed_cluster_state(self):
+        # committed cluster state 2, proposed 3: nodes that start with the committed configuration must find cluster
+        # state 2 in the history of the new configuration (CheckHistoryCompatibility)
+        committed = make_config(cs_generation=2)
+        proposal = make_config(cs_generation=3, generation=6)
+        code, err, new = self.failover({'CommittedStorageConfig': committed, 'ProposedStorageConfig': proposal},
+                                       '--pile', 'pile1', '--base', 'proposed')
+        self.assertEqual(code, 0, err)
+        history = [h['ClusterState']['Generation'] for h in new['ClusterStateDetails']['UnsyncedHistory']]
+        self.assertEqual(history, ['2', '3', '4'])
+        self.assertIn('History of the cluster state kept from generation 2', err)
+        # built on the committed configuration, the history is trimmed as the server trims it
+        code, err, new = self.failover({'CommittedStorageConfig': proposal}, '--pile', 'pile1')
+        self.assertEqual(code, 0, err)
+        history = [h['ClusterState']['Generation'] for h in new['ClusterStateDetails']['UnsyncedHistory']]
+        self.assertEqual(history, ['3', '4'])
 
 
 if __name__ == '__main__':

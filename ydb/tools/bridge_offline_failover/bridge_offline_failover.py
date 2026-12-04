@@ -39,6 +39,7 @@ import base64
 import copy
 import json
 import os
+import shlex
 import struct
 import sys
 
@@ -910,7 +911,9 @@ def update_cluster_state_generation(config, prev, report):  # UpdateClusterState
         report('  cluster state generation %d, Guid %d' % (cs.generation, cs.guid))
 
 
-def trim_history_entries(config, prev):  # TrimHistoryEntries
+def trim_history_entries(config, prev, keep_cs_generation=None):  # TrimHistoryEntries
+    """`keep_cs_generation`: keep the history from this cluster state generation on, even if TrimHistoryEntries would
+    drop it (nodes may start with that cluster state, see do_failover)."""
     details = config.get('ClusterStateDetails')
     if details is None:
         return
@@ -934,7 +937,9 @@ def trim_history_entries(config, prev):  # TrimHistoryEntries
             entry['UnsyncedPiles'] = unsynced
         else:
             entry.pop('UnsyncedPiles', None)
-        if not unsynced and ClusterState(entry.get('ClusterState')).generation <= prev_cs.generation:
+        entry_generation = ClusterState(entry.get('ClusterState')).generation
+        if not unsynced and entry_generation <= prev_cs.generation and \
+                (keep_cs_generation is None or entry_generation <= keep_cs_generation):
             max_fully_synced = i
     if max_fully_synced > 0:
         del history[0:max_fully_synced]
@@ -1047,6 +1052,12 @@ def max_generation_in(rec):
         if key in rec:
             gens.append(u64(rec[key].get('Generation')))
     return max(gens) if gens else 0
+
+
+def has_config(rec):
+    """True if the record read holds a configuration of a nonzero generation. distconf counts only such PDisks as read
+    (readDrives of ProcessCollectConfigs): an empty one (`{}`) may be a replacement that tells nothing of the past."""
+    return max_generation_in(rec or {}) > 0
 
 
 def describe_cluster_state(cs, piles):
@@ -1286,7 +1297,19 @@ def do_failover(args):
     # PrevConfig, which is the same)
     check_synchronized_piles(config, report)
     update_cluster_state_generation(config, base, report)
-    trim_history_entries(config, base)
+    # Built on a proposal, the new configuration reaches the other nodes only through config exchange, and they start
+    # from their committed configuration. CheckHistoryCompatibility (distconf_connectivity.cpp) lets such a node in only
+    # if the history of the new configuration has its cluster state, so the history is kept from the cluster state of
+    # the committed configuration of the record on (the server commits the proposal first and so trims from it).
+    keep = None
+    if base_kind == 'proposed' and committed is not None and 'ClusterState' in committed:
+        keep = ClusterState(committed['ClusterState']).generation
+        if keep < cs.generation:
+            report('History of the cluster state kept from generation %d (the committed configuration on the PDisk), '
+                   'so that nodes starting with it can connect' % keep)
+        else:
+            keep = None
+    trim_history_entries(config, base, keep)
     update_bridge_group_state_generations(config, base)
     extract_state_storage_config(config, piles, report)
 
@@ -1445,7 +1468,9 @@ def check_pile_coverage(args, committed, read):
     committed configuration read), unless --unread-pile names it. The first record read decides which piles `plan`
     puts into the configuration quorum; if each pile has taken the other one down, the other history is only on the
     PDisks of a pile out of that quorum, and choose must see one of them to find the conflict."""
-    read_keys = set((e[0], e[1]) for e in read)
+    # an empty PDisk (`{}`) tells nothing of the history of its pile
+    read_keys = set((e[0], e[1]) for e in read if has_config(e[2]))
+    empty_keys = set((e[0], e[1]) for e in read if not has_config(e[2]))
     down = set(args.pile)
     unread = set(args.unread_pile or [])
     expected = {}  # pile name -> static group PDisks
@@ -1464,11 +1489,15 @@ def check_pile_coverage(args, committed, read):
     missing = sorted(name for name, keys in expected.items()
                      if name not in down and name not in unread and not keys & read_keys)
     if missing:
-        raise Fail('pile(s) %s are not down (--pile), but none of their static group PDisks has been read. Another '
-                   'history of the configuration may be on them (for example, if each pile has taken the other one '
-                   'down). Read their PDisks (`plan --tsv` lists them, marked optional) and run choose again. If a '
-                   'pile cannot be read at all (for example, it was disconnected long ago and is gone), name it with '
-                   '--unread-pile <NAME>' % ', '.join(missing))
+        empty = [name for name in missing if expected[name] & empty_keys]
+        raise Fail('pile(s) %s are not down (--pile), but none of their static group PDisks has been read with a '
+                   'configuration on it. Another history of the configuration may be on them (for example, if each '
+                   'pile has taken the other one down). Read their PDisks (`plan --tsv` lists them, marked optional) '
+                   'and run choose again. If a pile cannot be read at all (for example, it was disconnected long ago '
+                   'and is gone), name it with --unread-pile <NAME>%s'
+                   % (', '.join(missing),
+                      '. Pile(s) %s: the PDisks read hold no metadata ({}), which tells nothing of their history'
+                      % ', '.join(empty) if empty else ''))
     for name in sorted(unread):
         if expected[name] & read_keys:
             warn('--unread-pile %s: some of its PDisks have been read, they are used as usual' % name)
@@ -1516,15 +1545,21 @@ def report_conflict(committed, tops):
 
 def do_choose(args):
     entries = []  # (host, path, record or None, file)
+    guids = {}  # (host, path) -> PDisk GUID read by `disk info` (the optional 4th column)
     with open(args.index) as f:
         for lineno, line in enumerate(f, 1):
             line = line.rstrip('\n')
             if not line.strip() or line.startswith('#'):
                 continue
             parts = line.split('\t')
-            if len(parts) != 3:
-                raise Fail('%s:%d: expected HOST<TAB>PATH<TAB>FILE' % (args.index, lineno))
-            host, path, fname = parts
+            if len(parts) not in (3, 4):
+                raise Fail('%s:%d: expected HOST<TAB>PATH<TAB>FILE[<TAB>GUID]' % (args.index, lineno))
+            host, path, fname = parts[:3]
+            if len(parts) == 4 and parts[3].strip():
+                try:
+                    guids[(host, path)] = int(parts[3].strip())
+                except ValueError:
+                    warn('%s:%d: GUID %r is not a number, ignored' % (args.index, lineno, parts[3]))
             rec = None
             if fname.strip():
                 if not os.path.isabs(fname):
@@ -1697,6 +1732,8 @@ def do_choose(args):
     group_piles = static_group_piles(config)
 
     read_keys = set((e[0], e[1]) for e in ok)
+    # an empty PDisk (`{}`) under a static VDisk is not one of those that took part in the commit
+    config_keys = set((e[0], e[1]) for e in ok if has_config(e[2]))
     attempted = set((e[0], e[1]) for e in entries)
     out = sys.stdout
     out.write('PDisks listed: %d, read successfully: %d, used: %d\n' % (len(entries), len(read), len(ok)))
@@ -1718,17 +1755,18 @@ def do_choose(args):
         if pile_id and (pile_id in down or not REQUIRES_CONFIG_QUORUM[cs.pile_state(pile_id)]):
             continue
         disks = by_group[gid]
-        n_read = sum(1 for d in disks if d in read_keys)
+        n_read = sum(1 for d in disks if d in config_keys)
         need = len(disks) // 2 + 1
         status = 'OK' if n_read >= need else 'NOT ENOUGH'
         out.write('  pile %s, static group %d: read %d of %d PDisks, need %d: %s\n'
                   % (piles.name(pile_id) if pile_id else '-', gid, n_read, len(disks), need, status))
         if n_read < need:
             problems.append(gid)
-            missing = [d for d in disks if d not in read_keys]
+            missing = [d for d in disks if d not in config_keys]
             for host, path in missing:
-                out.write('      not read: %s %s%s\n' % (host, path, '' if (host, path) in attempted else
-                                                         ' (not in the index)'))
+                out.write('      not read: %s %s%s\n' % (host, path, ' (read, but holds no metadata)'
+                                                         if (host, path) in read_keys else
+                                                         '' if (host, path) in attempted else ' (not in the index)'))
     # not a reason to stop: the best choice among the PDisks read is still given, the error is printed after it
     missing_error = None
     if problems:
@@ -1739,8 +1777,10 @@ def do_choose(args):
 
     # proposals other than the committed configuration, from its generation on (a different fingerprint of the same
     # generation is a competitor too), as ProcessCollectConfigs takes them
-    choice = ('committed', committed[top][0])
-    max_seen = max([g for g, _ in committed] + [g for g, _ in proposed])
+    choice = ('committed', committed[top])
+    # the new generation must be above every one read, also on PDisks not used: the worker node reads all its drives
+    # at start, and a committed record of the same generation with another fingerprint stops it
+    max_seen = max(max_generation_in(e[2]) for e in read)
     newer = sorted((k for k in proposed if k[0] >= top[0] and k != top), reverse=True)
     forced_proposal = None
     if args.use_proposed_fingerprint:
@@ -1753,7 +1793,7 @@ def do_choose(args):
         warn('going on with the ProposedStorageConfig of generation %d, fingerprint %s (--use-proposed-fingerprint), '
              'whatever its relation to the committed configuration; the history it does not continue is lost'
              % (key[0], args.use_proposed_fingerprint))
-        choice = ('proposed', proposed[key][0])
+        choice = ('proposed', proposed[key])
 
     configs_by_key = {}  # (generation, fingerprint) -> configuration, to follow PrevConfig chains
     for k, items in committed.items():
@@ -1764,10 +1804,30 @@ def do_choose(args):
     def extends(c, base_key):
         return config_extends(c, base_key, configs_by_key)
 
-    def may_be_accepted(p, having):
-        """Could the proposal `p` have reached the configuration quorum? As ProcessCollectConfigs does: the PDisks
-        holding it plus every drive not read must make HasConfigQuorum (drives and static groups) of `p`."""
-        not_having = read_keys - having
+    unverified = set()  # PDisks read without the proposal whose GUID is not known to be the one of the proposal
+
+    def may_be_accepted(p, key):
+        """Could the proposal `p` (key (generation, fingerprint)) have reached the configuration quorum? As
+        ProcessCollectConfigs does: the PDisks holding it plus every drive not read must make HasConfigQuorum (drives
+        and static groups) of `p`. A drive counts as read without the proposal only if a configuration has been read
+        from it (any PDisk read, also outside the piles used: the proposal may need other piles) and, if `p` lists the
+        PDisk with its GUID, the GUID read by `disk info` is that one: distconf takes the same evidence."""
+        nodes = nodes_by_id(p)
+        expected = {}
+        for pd in service_set(p).get('PDisks', []):
+            node = nodes.get(u64(pd.get('NodeID')))
+            expected[((node or {}).get('Host'), pd.get('Path'))] = u64(pd.get('PDiskGuid'))
+        not_having = set()
+        for e in read:
+            k = (e[0], e[1])
+            if not has_config(e[2]) or any(
+                    c is not None and (u64(c.get('Generation')), fingerprint_of(c)) == key
+                    for c in (e[2].get('CommittedStorageConfig'), e[2].get('ProposedStorageConfig'))):
+                continue
+            if k in expected and guids.get(k) != expected[k]:
+                unverified.add(k)
+                continue
+            not_having.add(k)
         drives = set(((node or {}).get('Host'), path) for node, path in enumerate_config_drives(p))
         drives |= set(static_pdisk_piles(p))
         possible = drives - not_having
@@ -1810,7 +1870,7 @@ def do_choose(args):
         if key in required:
             possible, verdict = True, 'was accepted (a proposal on the PDisks follows it)'
         else:
-            possible = may_be_accepted(p, set((e[0], e[1]) for e in p_entries))
+            possible = may_be_accepted(p, key)
             verdict = 'may have been accepted' if possible else 'could not have been accepted'
         out.write('Proposed configuration of generation %d (fingerprint %s) on %d PDisk(s): %s, %s\n'
                   % (key[0], fingerprint_hex(p), len(p_entries),
@@ -1826,6 +1886,10 @@ def do_choose(args):
                            'to drop it, or with --use-proposed-fingerprint %s to go on with it'
                            % fingerprint_hex(p))
             warn(msg + '; ignored (--ignore-diverged-proposals)')
+    if unverified:
+        out.write('  %d PDisk(s) read without a proposal are counted as not read, because their GUID (4th column of '
+                  'the index, from `disk info`) is missing or not the one in the proposal: %s\n'
+                  % (len(unverified), ', '.join('%s %s' % k for k in sorted(unverified))))
     if candidates:
         # the newest one; every other possibly accepted proposal must be on its history ("Conflicting possibly chosen
         # configurations" in ProcessCollectConfigs)
@@ -1841,22 +1905,53 @@ def do_choose(args):
                        'read do not tell which one was. Read more PDisks (the static group PDisks not read yet) and '
                        'run choose again, or pick one by --use-proposed-fingerprint <FINGERPRINT> (the history of the '
                        'other one is lost)' % ', '.join(fingerprint_hex(configs_by_key[k]) for k in [best] + rivals))
-        choice = ('proposed', proposed[best][0])
+        choice = ('proposed', proposed[best])
 
-    host, path, _, fname = choice[1]
-    out.write('\nChosen: %s configuration from %s (%s %s)\n' % (choice[0], fname, host, path))
+    kind, holders = choice
     # the next step works on the chosen configuration: take the primary pile and the candidates from it
-    chosen = choice[1][2]['CommittedStorageConfig' if choice[0] == 'committed' else 'ProposedStorageConfig']
+    chosen = holders[0][2]['CommittedStorageConfig' if kind == 'committed' else 'ProposedStorageConfig']
     chosen_piles = Piles(chosen, args.pile_names)
     chosen_cs = ClusterState(chosen['ClusterState'])
     chosen_down = set(chosen_piles.id_by_name(n) for n in args.pile)
-    if choice[0] == 'proposed':
+    chosen_static = static_pdisk_piles(chosen)
+
+    def eligible(e):
+        """A PDisk to write the new metadata to: a static group PDisk, in the chosen configuration, of a pile that
+        stays in the cluster (the list `failover` prints)."""
+        pile_id = chosen_static.get((e[0], e[1]))
+        return bool(pile_id) and pile_id not in chosen_down and \
+            chosen_cs.pile_state(pile_id) not in (DISCONNECTED, INACTIVE)
+
+    # The source of the configuration is a PDisk holding it; the PDisk to write to must be a static group PDisk in the
+    # chosen configuration. They differ if the chosen proposal has moved the static VDisk off the PDisks holding it
+    # (an interrupted ReassignGroupDisk leaves the proposal on the former PDisk too)
+    source = next((e for e in holders if eligible(e)), holders[0])
+    target = source if eligible(source) else \
+        next((e for e in ok + read if eligible(e) and has_config(e[2])), None)
+    host, path, _, fname = source
+    out.write('\nChosen: %s configuration from %s (%s %s)\n' % (kind, fname, host, path))
+    if kind == 'proposed':
         out.write('Cluster state of the chosen proposal: %s\n' % describe_cluster_state(chosen_cs, chosen_piles))
+    if target is None:
+        listed = sorted('%s %s' % k for k, pile_id in chosen_static.items()
+                        if pile_id and pile_id not in chosen_down and
+                        chosen_cs.pile_state(pile_id) not in (DISCONNECTED, INACTIVE))
+        raise Fail('none of the PDisks holding the chosen configuration is a static group PDisk in it, and none of '
+                   'those PDisks has been read, so there is no PDisk to write the new metadata to. Read one of them '
+                   '(with the same HOST and PATH) and run choose again: %s' % ', '.join(listed))
+    t_host, t_path, _, t_fname = target
+    files = [fname]
+    if target is not source:
+        files.append(t_fname)
+        out.write('The PDisks holding it have no VDisk of a static group in it (it moves the VDisk), so the new '
+                  'metadata goes to another PDisk read: %s %s. Its metadata before the write, the backup for the '
+                  'rollback, is %s\n' % (t_host, t_path, t_fname))
     out.write('Do the rest on node %s: build the new metadata and write it to %s there, then start ydbd there '
-              'first.\n' % (host, path))
-    cmd = ['bridge_offline_failover.py', 'failover', '--metadata', fname]
-    if choice[0] == 'proposed' or newer:
-        cmd += ['--base', choice[0]]
+              'first.\n' % (t_host, t_path))
+    out.write('Copy to node %s: bridge_offline_failover.py %s\n' % (t_host, ' '.join(files)))
+    cmd = ['python3', 'bridge_offline_failover.py', 'failover', '--metadata', os.path.basename(fname)]
+    if kind == 'proposed' or newer:
+        cmd += ['--base', kind]
     for name in args.pile:
         cmd += ['--pile', name]
     if chosen_cs.primary in chosen_down:
@@ -1867,10 +1962,13 @@ def do_choose(args):
         else:
             cmd += ['--new-primary', '<one of: %s>' % ', '.join(new_primary) if new_primary
                     else '<no SYNCHRONIZED pile left>']
-    if max_seen + 1 > max_generation_in(load_record(fname)) + 1:
+    if args.pile_names:
+        cmd += ['--pile-names', args.pile_names]
+    if max_seen > max_generation_in(source[2]):
         cmd += ['--min-generation', str(max_seen + 1)]
     cmd += ['--out', 'new-metadata.json']
-    out.write('Next: %s\n' % ' '.join(cmd))
+    # run on the node, in the directory the files are copied to (the home directory with `scp ... HOST:`)
+    out.write('Next: %s\n' % ' '.join(shlex.quote(x) for x in cmd))
     if missing_error:
         out.flush()
         sys.stderr.write('\nERROR: %s\n' % missing_error)

@@ -19,10 +19,12 @@ namespace NPrivate {
 class TSharedBackoff {
 public:
     enum class EUpdate { Applied, Stale };
+    enum class EProbeExpiry { RequestTimeout, CallerDeadline };
 
     explicit TSharedBackoff(TDuration initialDelay = TBackoff::DefaultInitialDelay,
                             TDuration maxDelay = TBackoff::DefaultMaxDelay);
-    std::optional<ui64> TryAcquire(NActors::TMonotonic now, TDuration reservation);
+    std::optional<ui64> TryAcquire(NActors::TMonotonic now, TDuration reservation,
+                                   EProbeExpiry expiry = EProbeExpiry::RequestTimeout);
     // Return an undispatched recovery probe without changing the retry delay sequence.
     bool ReleaseUnused(ui64 version, NActors::TMonotonic now);
     EUpdate OnFailure(ui64 version, NActors::TMonotonic now);
@@ -34,10 +36,11 @@ private:
     enum class EState { Healthy, Cooldown, ProbeInFlight };
 
     void ExpireProbe(NActors::TMonotonic now);
-    void StartCooldown(NActors::TMonotonic failedAt);
+    void SetCooldownUntil(NActors::TMonotonic until);
 
     TBackoff Backoff;
     EState State = EState::Healthy;
+    EProbeExpiry ProbeExpiry = EProbeExpiry::RequestTimeout;
     ui64 Version = 0;
     NActors::TMonotonic NextAllowedAt = NActors::TMonotonic::Zero();
 };
@@ -91,9 +94,9 @@ public:
 
     // requestTimeout starts at admission. The optional caller deadline caps both
     // waiting and the RPC. Wait throws TWaitTimeout if that deadline expires first.
-    // Carry GetDeadline() to the transport. At that instant an unfinished probe
-    // counts as one failure. Its next cooldown starts at the reservation deadline.
-    // Later reports on that admission are stale.
+    // Carry GetDeadline() to the transport. A probe that uses its full requestTimeout
+    // starts one cooldown from expiry. If the caller shortened the probe, expiry
+    // releases it immediately and preserves the backoff sequence. Both fence late reports.
     NActors::async<TAdmission> Wait(TDuration requestTimeout,
                                     NActors::TMonotonic deadline = NActors::TMonotonic::Max());
     NActors::TMonotonic GetNextAllowedAt() const;

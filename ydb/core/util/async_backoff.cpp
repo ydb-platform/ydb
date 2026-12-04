@@ -16,7 +16,7 @@ TSharedBackoff::TSharedBackoff(TDuration initialDelay, TDuration maxDelay)
     Y_ABORT_UNLESS(initialDelay.MilliSeconds() > 0);
 }
 
-std::optional<ui64> TSharedBackoff::TryAcquire(NActors::TMonotonic now, TDuration reservation) {
+std::optional<ui64> TSharedBackoff::TryAcquire(NActors::TMonotonic now, TDuration reservation, EProbeExpiry expiry) {
     Y_ABORT_UNLESS(reservation > TDuration::Zero() && reservation != TDuration::Max());
     ExpireProbe(now);
     if (now < NextAllowedAt) {
@@ -25,6 +25,7 @@ std::optional<ui64> TSharedBackoff::TryAcquire(NActors::TMonotonic now, TDuratio
     if (State != EState::Healthy) {
         // Fence earlier outcomes and other waiters before dispatching one probe.
         State = EState::ProbeInFlight;
+        ProbeExpiry = expiry;
         ++Version;
         NextAllowedAt = now + reservation;
     }
@@ -33,13 +34,13 @@ std::optional<ui64> TSharedBackoff::TryAcquire(NActors::TMonotonic now, TDuratio
 
 void TSharedBackoff::ExpireProbe(NActors::TMonotonic now) {
     if (State == EState::ProbeInFlight && now >= NextAllowedAt) {
-        StartCooldown(NextAllowedAt);
+        SetCooldownUntil(ProbeExpiry == EProbeExpiry::RequestTimeout ? NextAllowedAt + Backoff.Next() : NextAllowedAt);
     }
 }
 
-void TSharedBackoff::StartCooldown(NActors::TMonotonic failedAt) {
+void TSharedBackoff::SetCooldownUntil(NActors::TMonotonic until) {
     State = EState::Cooldown;
-    NextAllowedAt = failedAt + Backoff.Next();
+    NextAllowedAt = until;
     ++Version;
 }
 
@@ -48,9 +49,7 @@ bool TSharedBackoff::ReleaseUnused(ui64 version, NActors::TMonotonic now) {
     if (State != EState::ProbeInFlight || version != Version) {
         return false;
     }
-    State = EState::Cooldown;
-    NextAllowedAt = NActors::TMonotonic::Zero();
-    ++Version;
+    SetCooldownUntil(NActors::TMonotonic::Zero());
     return true;
 }
 
@@ -59,7 +58,7 @@ TSharedBackoff::EUpdate TSharedBackoff::OnFailure(ui64 version, NActors::TMonoto
     if (version != Version) {
         return EUpdate::Stale;
     }
-    StartCooldown(now);
+    SetCooldownUntil(now + Backoff.Next());
     return EUpdate::Applied;
 }
 
@@ -131,7 +130,9 @@ NActors::async<TAsyncBackoff::TAdmission> TAsyncBackoff::Wait(TDuration requestT
             ythrow TWaitTimeout() << "Backoff admission deadline exceeded";
         }
         const auto budget = Min(requestTimeout, deadline - now);
-        if (const auto version = Backoff.TryAcquire(now, budget)) {
+        using EProbeExpiry = NPrivate::TSharedBackoff::EProbeExpiry;
+        const auto expiry = budget < requestTimeout ? EProbeExpiry::CallerDeadline : EProbeExpiry::RequestTimeout;
+        if (const auto version = Backoff.TryAcquire(now, budget, expiry)) {
             co_return TAdmission(*this, *version, now + budget);
         }
         co_await WaitForChange(deadline);

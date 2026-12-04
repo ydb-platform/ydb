@@ -2120,7 +2120,7 @@ public:
                                     }
                                     if (value.IsStored()) {
                                         ctx.AddError(TIssue(ctx.GetPosition(constraint.Pos()),
-                                            "Column addition with a GENERATED ALWAYS AS expression is not supported"));
+                                            "Adding STORED GENERATED columns is not supported"));
                                         return SyncError();
                                     }
 

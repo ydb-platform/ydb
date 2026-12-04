@@ -6355,7 +6355,7 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                 );
             )");
 
-            const TString expectedError = "Column addition with a GENERATED ALWAYS AS expression is not supported";
+            const TString expectedError = "Adding STORED GENERATED columns is not supported";
 
             fixture.Rejects(R"(
                 ALTER TABLE TestTable ADD COLUMN stored_value
@@ -6543,7 +6543,7 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             rejects(R"(
                 ALTER TABLE Writable ADD COLUMN s
                     Int32 GENERATED ALWAYS AS (COALESCE(v, 0) + 1) STORED;
-            )", "Column addition with a GENERATED ALWAYS AS expression is not supported");
+            )", "Adding STORED GENERATED columns is not supported");
             rejects(R"(
                 CREATE TABLE VirtualPrimaryKey (
                     k Int32,

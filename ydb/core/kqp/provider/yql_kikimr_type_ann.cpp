@@ -1174,7 +1174,7 @@ namespace {
             YQL_ENSURE(generated.HasParsedExpression());
             if (isAddColumn && generated.IsStored()) {
                 ctx.AddError(TIssue(ctx.GetPosition(constraint.Pos()),
-                    "Column addition with a GENERATED ALWAYS AS expression is not supported"));
+                    "Adding STORED GENERATED columns is not supported"));
                 return false;
             }
 

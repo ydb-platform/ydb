@@ -1,12 +1,12 @@
 #include <ydb/library/actors/core/executor_pool_basic.h>
 #include <ydb/library/actors/core/executor_pool_io.h>
 #include <ydb/library/actors/core/scheduler_basic.h>
-#include <ydb/library/actors/testlib/test_runtime.h>
 #include <ydb/core/blobstorage/incrhuge/incrhuge.h>
 #include <ydb/core/blobstorage/incrhuge/incrhuge_keeper.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_tools.h>
 #include <ydb/library/actors/protos/services_common.pb.h>
+#include <ydb/library/actors/testlib/test_runtime.h>
 #include <ydb/library/pdisk_io/aio.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/random/fast.h>
@@ -141,30 +141,6 @@ public:
 };
 
 Y_UNIT_TEST_SUITE(TIncrHugeBasicTest) {
-    Y_UNIT_TEST(RecoverFirstUnconfirmedWrite) {
-        TTestActorSeq::TTestActorState state;
-        TTestActorRuntimeBase runtime;
-        runtime.Initialize();
-        const auto keeper = runtime.AllocateEdgeActor();
-        const TString data = "pending";
-        const ui64 lsn = 7;
-        const TLogoBlobID blobId(1, 1, 1, 0, data.size(), 0);
-        state.WriteRequest = TTestActorSeq::TBlobInfo{blobId, lsn, data, 0};
-        state.Lsn = lsn + 1;
-
-        const auto actor = runtime.Register(new TTestActorSeq(keeper, state, 1, nullptr));
-        runtime.GrabEdgeEvent<TEvIncrHugeInit>(keeper);
-        TEvIncrHugeInitResult::TItem item{17, lsn, {}};
-        memcpy(item.Meta.RawU64, blobId.GetRaw(), TLogoBlobID::BinarySize);
-        runtime.Send(actor, keeper, new TEvIncrHugeInitResult(NKikimrProto::OK, {item}));
-
-        UNIT_ASSERT_VALUES_EQUAL(state.ConfirmedState.size(), 1);
-        const auto& confirmed = state.ConfirmedState.at(lsn);
-        UNIT_ASSERT_VALUES_EQUAL(confirmed.Id, item.Id);
-        UNIT_ASSERT_VALUES_EQUAL(confirmed.LogoBlobId, blobId);
-        UNIT_ASSERT_VALUES_EQUAL(confirmed.Data, data);
-    }
-
     Y_UNIT_TEST(WriteReadDeleteEnum) {
         return; /* TODO(alexvru): KIKIMR-7588 */
 
@@ -238,6 +214,30 @@ Y_UNIT_TEST_SUITE(TIncrHugeBasicTest) {
         env.ActorSystem->Register(actor);
         event.WaitI();
         env.Stop();
+    }
+
+    Y_UNIT_TEST(RecoverFirstUnconfirmedWrite) {
+        TTestActorSeq::TTestActorState state;
+        TTestActorRuntimeBase runtime;
+        runtime.Initialize();
+        const auto keeper = runtime.AllocateEdgeActor();
+        const TString data = "pending";
+        const ui64 lsn = 7;
+        const TLogoBlobID blobId(1, 1, 1, 0, data.size(), 0);
+        state.WriteRequest = TTestActorSeq::TBlobInfo{blobId, lsn, data, 0};
+        state.Lsn = lsn + 1;
+
+        const auto actor = runtime.Register(new TTestActorSeq(keeper, state, 1, nullptr));
+        runtime.GrabEdgeEvent<TEvIncrHugeInit>(keeper);
+        TEvIncrHugeInitResult::TItem item{17, lsn, {}};
+        memcpy(item.Meta.RawU64, blobId.GetRaw(), TLogoBlobID::BinarySize);
+        runtime.Send(actor, keeper, new TEvIncrHugeInitResult(NKikimrProto::OK, {item}));
+
+        UNIT_ASSERT_VALUES_EQUAL(state.ConfirmedState.size(), 1);
+        const auto& confirmed = state.ConfirmedState.at(lsn);
+        UNIT_ASSERT_VALUES_EQUAL(confirmed.Id, item.Id);
+        UNIT_ASSERT_VALUES_EQUAL(confirmed.LogoBlobId, blobId);
+        UNIT_ASSERT_VALUES_EQUAL(confirmed.Data, data);
     }
 
     Y_UNIT_TEST(Recovery) {

@@ -499,9 +499,6 @@ public:
             }
         } else if (key == "proisstrict") {
             LastProc_.IsStrict = (value == "t");
-        } else if (key == "provolatile") {
-            Y_ENSURE(value == "i" || value == "s" || value == "v");
-            LastProc_.Volatility = static_cast<EProcVolatility>(value[0]);
         } else if (key == "proretset") {
             LastProc_.ReturnSet = (value == "t");
         } else if (key == "proallargtypes") {
@@ -586,10 +583,6 @@ public:
 
         if (IsSupported_) {
             Y_ENSURE(!LastProc_.Name.empty());
-            // pg_proc.h declares BKI_DEFAULT(i) for omitted pg_proc.dat entries.
-            if (LastProc_.Volatility == EProcVolatility::Unknown) {
-                LastProc_.Volatility = EProcVolatility::Immutable;
-            }
             Procs_[LastProc_.ProcId] = LastProc_;
         }
 
@@ -2451,12 +2444,6 @@ const TProcDesc& LookupProc(ui32 procId) {
 
     catalog.ExportFunction(procId);
     return *procPtr;
-}
-
-bool IsImmutableBuiltinProc(const TProcDesc& proc) {
-    // These output routines consult bytea_output or extra_float_digits despite their catalog volatility.
-    return !proc.ExtensionIndex && proc.Volatility == EProcVolatility::Immutable
-        && proc.Src != "byteaout" && proc.Src != "float4out" && proc.Src != "float8out";
 }
 
 void EnumProc(std::function<void(ui32, const TProcDesc&)> f) {

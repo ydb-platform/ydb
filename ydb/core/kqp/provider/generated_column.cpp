@@ -15,6 +15,7 @@
 #include <google/protobuf/arena.h>
 
 #include <util/generic/hash_set.h>
+#include <util/string/ascii.h>
 #include <util/string/builder.h>
 
 namespace NYql {
@@ -102,6 +103,151 @@ namespace {
 
 using namespace NNodes;
 
+TStringBuf ErrorRaisingFunction(TStringBuf name) {
+    if (AsciiEqualsIgnoreCase(name, "Ensure") || AsciiEqualsIgnoreCase(name, "EnsureWarn")) {
+        return "Ensure";
+    }
+    for (const TStringBuf operation : {"Unwrap"_sb, "RaiseError"_sb, "FailMe"_sb, "Error"_sb}) {
+        if (AsciiEqualsIgnoreCase(name, operation)) {
+            return operation;
+        }
+    }
+    return {};
+}
+
+bool CheckGeneratedSqlCalls(const TString& sqlText, const NSQLTranslation::TTranslationSettings& settings,
+    NSQLTranslation::ITranslator& translator, TIssues& issues)
+{
+    using namespace NSQLTranslationV1;
+
+    NSQLTranslation::TParsedTokenList tokens;
+    const auto lexer = translator.MakeLexer(settings);
+    if (!lexer->Tokenize(sqlText, settings.File, [&](NSQLTranslation::TParsedToken&& token) {
+        if (token.Name != "WS" && token.Name != "COMMENT") {
+            tokens.push_back(std::move(token));
+        }
+    }, issues, settings.MaxErrors)) {
+        return false;
+    }
+
+    TContext sqlContext({}, {}, settings, {}, tokens, issues, sqlText);
+    const auto position = [&](size_t i) { return TPosition(tokens[i].LinePos + 1, tokens[i].Line, settings.File); };
+    const auto nameAt = [&](size_t i) -> TString {
+        const auto& token = tokens[i];
+        if (token.Name == "ID_QUOTED") {
+            return IdContent(sqlContext, token.Content);
+        }
+        if (token.Name == "STRING_VALUE") {
+            if (const auto parsed = StringContentOrIdContent(sqlContext, position(i), token.Content)) {
+                return parsed->Content;
+            }
+            return {};
+        }
+        return token.Content;
+    };
+
+    // SQL translation and library expansion can synthesize assertions and aggregate operators.
+    // Check source names before CompileExpr resolves those library bindings.
+    for (size_t i = 0; i + 1 < tokens.size(); ++i) {
+        const auto& token = tokens[i];
+        const bool qualified = i >= 2 && tokens[i - 1].Name == "NAMESPACE";
+        if (qualified) {
+            if (!AsciiEqualsIgnoreCase(nameAt(i - 2), "YQL")) {
+                continue;
+            }
+        } else if (tokens[i + 1].Name != "LPAREN" || (i && (tokens[i - 1].Name == "DOT" || tokens[i - 1].Name == "DOLLAR"))
+            || (token.Name == "STRING_VALUE" && !(settings.AnsiLexer && token.Content.StartsWith('"')))) {
+            continue;
+        }
+        auto name = nameAt(i);
+        if (!qualified && NormalizeName(position(i), name)) {
+            continue;
+        }
+        if (const auto operation = ErrorRaisingFunction(name); !operation.empty()) {
+            issues.AddIssue(TIssue(position(i), TStringBuilder()
+                << "Generated column expression contains an operation that can raise an error: " << operation));
+            return false;
+        }
+        if (qualified) {
+            const auto lower = to_lower(name);
+            if (lower.StartsWith("aggregate") || lower.StartsWith("aggregation") || lower.StartsWith("aggapply")
+                || lower.StartsWith("pgaggregationtraits") || lower == "aggoverstate" || lower == "multiaggregate"
+                || lower == "sqlaggregateall")
+            {
+                issues.AddIssue(TIssue(position(i), TStringBuilder()
+                    << "Generated column expression has no determinism contract for aggregate " << name));
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool IsAtom(const TAstNode& node, TStringBuf name) {
+    return node.IsAtom() && node.GetContent() == name;
+}
+
+bool CheckGeneratedAggregateFactories(const TAstNode& root, TIssues& issues) {
+    static const THashSet<TStringBuf> reviewed = {
+        "count_traits_factory", "count_if_traits_factory", "sum_traits_factory", "checked_sum_traits_factory",
+        "sum_if_traits_factory", "checked_sum_if_traits_factory", "min_traits_factory", "max_traits_factory",
+        "avg_traits_factory", "avg_if_traits_factory", "and_traits_factory", "or_traits_factory", "xor_traits_factory",
+        "bit_and_traits_factory", "bit_or_traits_factory", "bit_xor_traits_factory",
+    };
+
+    TVector<const TAstNode*> pending{&root};
+    while (!pending.empty()) {
+        const auto& node = *pending.back();
+        pending.pop_back();
+        if (node.IsAtom()) {
+            continue;
+        }
+        pending.insert(pending.end(), node.GetChildren().begin(), node.GetChildren().end());
+
+        // AggregationFactory translates to a closure that applies a traits factory to ListType(type).
+        // Inspect the actual binding so the SQL translator resolves literal aliases and checked variants.
+        if (!node.IsListOfSize(3) || !IsAtom(*node.GetChild(0), "lambda")) {
+            continue;
+        }
+        const auto& quotedArgs = *node.GetChild(1);
+        if (!quotedArgs.IsListOfSize(2) || !IsAtom(*quotedArgs.GetChild(0), "quote")) {
+            continue;
+        }
+        const auto& args = *quotedArgs.GetChild(1);
+        if (!args.IsListOfSize(2) || !IsAtom(*args.GetChild(0), "type") || !IsAtom(*args.GetChild(1), "extractor")) {
+            continue;
+        }
+        const auto& body = *node.GetChild(2);
+        if (!body.IsList() || body.GetChildrenCount() < 3 || !IsAtom(*body.GetChild(0), "Apply")) {
+            continue;
+        }
+        const auto& inputType = *body.GetChild(2);
+        if (!inputType.IsListOfSize(2) || !IsAtom(*inputType.GetChild(0), "ListType") || !IsAtom(*inputType.GetChild(1), "type")) {
+            continue;
+        }
+
+        const auto& factory = *body.GetChild(1);
+        if (factory.IsListOfSize(3) && IsAtom(*factory.GetChild(0), "bind") && IsAtom(*factory.GetChild(1), "aggregate_module")) {
+            const auto& symbol = *factory.GetChild(2);
+            if (symbol.IsListOfSize(2) && IsAtom(*symbol.GetChild(0), "quote") && symbol.GetChild(1)->IsAtom()) {
+                const auto name = symbol.GetChild(1)->GetContent();
+                if (reviewed.contains(name)) {
+                    continue;
+                }
+                constexpr TStringBuf suffix = "_traits_factory";
+                issues.AddIssue(TIssue(node.GetPosition(), TStringBuilder()
+                    << "Generated column expression has no determinism contract for aggregate "
+                    << (name.EndsWith(suffix) ? name.SubStr(0, name.size() - suffix.size()) : name)));
+                return false;
+            }
+        }
+
+        issues.AddIssue(TIssue(node.GetPosition(), "Generated column expression has no determinism contract for this aggregate factory"));
+        return false;
+    }
+    return true;
+}
+
 TExprNode::TPtr CompileText(const TString& sqlText, TExprContext& ctx,
     NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver,
     bool generated)
@@ -109,18 +255,32 @@ TExprNode::TPtr CompileText(const TString& sqlText, TExprContext& ctx,
     auto translationSettings = settingsBuilder.Build(ctx);
     translationSettings.Mode = NSQLTranslation::ESqlMode::LIMITED_VIEW;
     translationSettings.Flags.insert("AnsiInForEmptyOrNullableItemsCollections");
-    if (generated) {
-        translationSettings.Flags.insert("GeneratedColumnExpression");
-    }
 
     NSQLTranslation::TTranslators translators(nullptr,
         NKikimr::NKqp::MakeKqpSqlV1Translator(settingsBuilder.GetIsAmbiguityError(), /*enableRemoteEmbedderAlias=*/false),
         nullptr);
 
-    auto queryAst = NSQLTranslation::SqlToYql(translators, sqlText, translationSettings);
+    NSQLTranslation::TTranslationSettings effectiveSettings;
+    auto queryAst = NSQLTranslation::SqlToYql(translators, sqlText, translationSettings, nullptr, nullptr,
+        generated ? &effectiveSettings : nullptr);
+    if (generated) {
+        TIssues issues;
+        const bool valid = CheckGeneratedSqlCalls(sqlText, effectiveSettings, *translators.V1, issues);
+        ctx.IssueManager.AddIssues(issues);
+        if (!valid) {
+            return nullptr;
+        }
+    }
     ctx.IssueManager.AddIssues(queryAst.Issues);
     if (!queryAst.IsOk()) {
         return nullptr;
+    }
+    if (generated) {
+        TIssues issues;
+        if (!CheckGeneratedAggregateFactories(*queryAst.Root, issues)) {
+            ctx.IssueManager.AddIssues(issues);
+            return nullptr;
+        }
     }
     auto rewrittenAst = generated ? RewriteGeneratedColumnBindings(queryAst) : TAstParseResult{};
     auto* root = rewrittenAst.Root ? rewrittenAst.Root : queryAst.Root;

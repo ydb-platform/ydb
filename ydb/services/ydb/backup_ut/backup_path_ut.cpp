@@ -2377,6 +2377,23 @@ Y_UNIT_TEST_SUITE_F(ExportPermissions, TExportPermissionsFixture) {
         }
     }
 
+    Y_UNIT_TEST_TWIN(ExcludedSourceRootDoesNotRequireReadPermission, EmptyPathRegexp) {
+        SetExportPermissions(Table0Path);
+        auto settings = MakeExportSettings(Table0Path, "Prefix");
+        settings.AppendItem(NExport::TExportToS3Settings::TItem{.Src = Table0Path});
+
+        // The same selected table must still require read permission without exclusion.
+        const auto selected = ExportAsUser(settings);
+        WaitOpStatus(selected, EStatus::UNAUTHORIZED);
+        UNIT_ASSERT_STRING_CONTAINS(selected.Status().GetIssues().ToString(), Table0Path);
+
+        settings.AppendExcludeRegexp(EmptyPathRegexp ? "^$" : ".*");
+        const auto excluded = ExportAsUser(settings);
+        WaitOpStatus(excluded, EStatus::BAD_REQUEST);
+        UNIT_ASSERT_STRING_CONTAINS(excluded.Status().GetIssues().ToString(), "Nothing to export");
+        ValidateS3FileList({});
+    }
+
     Y_UNIT_TEST(SelectedTableRequiresReadPermission) {
         SetExportPermissions(Table0Path);
         auto settings = MakeExportSettings("/Root/RecursiveFolderProcessing", "Prefix");

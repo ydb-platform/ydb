@@ -1020,7 +1020,7 @@ namespace NKikimr::NKqp {
 
             std::shared_ptr<TScopedAlloc> Alloc = std::make_shared<TScopedAlloc>(__LOCATION__);
             TTypeEnvironment TypeEnv{*Alloc};
-            TMemoryUsageInfo MemInfo{"VectorSearchActorUt"};
+            TMemoryUsageHolder MemInfo{"VectorSearchActorUt"};
             THolderFactory HolderFactory{Alloc->Ref(), MemInfo};
 
             // Declared after the minikql members on purpose: the runtime is destroyed first, so

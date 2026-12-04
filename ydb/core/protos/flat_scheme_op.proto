@@ -494,6 +494,11 @@ message TTableDescription {
     // authorizes them for the current posting partition layout.
     optional uint64 HnswInitialBuildId = 57;
     optional uint64 HnswInitialBuildDeadlineUs = 58;
+
+    // Internal ALTER command: activate these streams atomically with replica detach.
+    // Omit ReplicationConfig in the request so an older SchemeShard rejects the empty ALTER.
+    // The accepting SchemeShard adds Mode=NONE to pending AlterData for its DataShards.
+    repeated NKikimrProto.TPathID ActivateCdcStreams = 59;
 }
 
 message TCompressionOptions {
@@ -2307,6 +2312,7 @@ message TDescribeOptions {
     optional bool ReturnSetVal = 10 [default = false];
     optional bool ReturnIndexTableBoundaries = 11 [default = false];
     optional bool ReturnSecretValue = 12 [default = false];
+    optional bool ReturnSoleTopicReplication = 13 [default = false];
 }
 
 // Request to read scheme for a specific path
@@ -2519,6 +2525,8 @@ message TPathDescription {
     optional TSecretDescription SecretDescription = 33;
     optional TStreamingQueryDescription StreamingQueryDescription = 34;
     optional TTestShardSetDescription TestShardSetDescription = 35;
+    // Set on request when exactly one explicit replication target maps to this standalone topic.
+    optional NKikimrProto.TPathID SoleTopicReplication = 36;
 }
 
 // For persisting AlterTable Tx description in Schemeshard internal DB

@@ -1332,9 +1332,9 @@
     ],
     "test.test[select_yql-without-default.txt-Debug]": [
         {
-            "checksum": "ec528a0f3e6da2a2db4f920d7d1cb6d3",
-            "size": 3323,
-            "uri": "https://{canondata_backend}/1920236/aa86f936f2ec6b1048d127933f80b906a8e17107/resource.tar.gz#test.test_select_yql-without-default.txt-Debug_/opt.yql"
+            "checksum": "e65db2f206f5d3007ce10753c13366b5",
+            "size": 3257,
+            "uri": "https://{canondata_backend}/1900335/40db2128f3f1de405571a3c54d07910dcd34104f/resource.tar.gz#test.test_select_yql-without-default.txt-Debug_/opt.yql"
         }
     ],
     "test.test[select_yql-without-default.txt-Results]": [

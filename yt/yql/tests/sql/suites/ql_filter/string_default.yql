@@ -1,0 +1,9 @@
+PRAGMA yt.UseQLFilter;
+
+SELECT
+    *
+FROM
+    plato.Input
+WHERE
+    subkey == ''
+;

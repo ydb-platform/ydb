@@ -155,13 +155,12 @@ namespace NKikimr {
         virtual NKikimrBlobStorage::EFullSyncProtocol GetProtocol() = 0;
 
         ERunStagesResult RunStages() {
-            Y_VERIFY_S(FullSnap || Stage == NKikimrBlobStorage::PhantomFlags, HullCtx->VCtx->VDiskLogPrefix);
             if (!Result) {
                 Result = std::make_unique<TEvBlobStorage::TEvVSyncFullResult>(NKikimrProto::OK, SelfVDiskId,
                         SyncState, CurrentEvent->Get()->Record.GetCookie(), TActivationContext::Now(),
                         IFaceMonGroup->SyncFullResMsgsPtr(), nullptr, CurrentEvent->GetChannel(),
                         GetProtocol(), HullCtx->VCtx->GetOutOfSpaceState().GetLocalStatusFlags());
-                if (Stage == NKikimrBlobStorage::LogoBlobs) {
+                if (Stage == NKikimrBlobStorage::LogoBlobs && !LogoBlobFilter.BarriersEssence) {
                     LogoBlobFilter.BuildBarriersEssence(FullSnap->BarriersSnap);
                 }
             }
@@ -199,6 +198,7 @@ namespace NKikimr {
                         return ERunStagesResult::Yield;
                     }
                     Y_VERIFY_S(pres & EmptyFlag, HullCtx->VCtx->VDiskLogPrefix);
+                    FullSnap.reset();
                     [[fallthrough]];
                 case NKikimrBlobStorage::PhantomFlags:
                     pres = ProcessPhantomFlags(data);
@@ -353,6 +353,8 @@ namespace NKikimr {
     ////////////////////////////////////////////////////////////////////////////
     class THullSyncFullActorUnorderedDataProtocol : public THullSyncFullBase,
             public TActorBootstrapped<THullSyncFullActorUnorderedDataProtocol> {
+        static constexpr TDuration IdleTimeout = TDuration::Minutes(10);
+
     public:
         void Bootstrap() {
             ++FullSyncGroup->UnorderedDataProtocolActorsCreated();
@@ -425,30 +427,32 @@ namespace NKikimr {
             return NKikimrBlobStorage::EFullSyncProtocol::UnorderedData;
         }
 
-        void Handle(TEvUnorderedFullSyncRequest::TPtr& ev) {
-            auto* msg = ev->Get();
-            CurrentEvent = msg->Request;
-            FullSnap.emplace(std::move(msg->Snapshot));
+        void Handle(TEvBlobStorage::TEvVSyncFull::TPtr& ev) {
+            CurrentEvent = ev;
             Run();
         }
 
         void Run() {
-            const auto outcome = RunStages();
-            if (outcome == ERunStagesResult::PortionComplete || Stage == NKikimrBlobStorage::PhantomFlags) {
-                LogoBlobFilter.BarriersEssence.Drop();
-                FullSnap.reset();
-            }
-            switch (outcome) {
+            switch (RunStages()) {
             case ERunStagesResult::PortionComplete: {
                 bool finished = Result->Record.GetFinished();
                 // send reply
                 SendVDiskResponse(TActivationContext::AsActorContext(), CurrentEvent->Sender, Result.release(),
                         0, HullCtx->VCtx, {});
+                // Older requesters need idle cleanup even after the scan releases its Hull snapshot.
+                if (!finished && (FullSnap || !CurrentEvent->Get()->Record.HasSessionAttempt())) {
+                    const auto deadline = TActivationContext::Monotonic() + IdleTimeout;
+                    if (!IdleDeadline) {
+                        Schedule(deadline, new TEvCheckFullSyncIdle);
+                    }
+                    IdleDeadline = deadline;
+                    LastPageCookie = CurrentEvent->Get()->Record.GetCookie();
+                } else {
+                    IdleDeadline = {};
+                }
                 CurrentEvent.Reset();
                 // notify parent about death
                 if (finished) {
-                    Send(ParentId, new TEvents::TEvGone);
-                    ++FullSyncGroup->UnorderedDataProtocolActorsTerminated();
                     PassAway();
                     return;
                 }
@@ -464,6 +468,33 @@ namespace NKikimr {
             }
         }
 
+        void CheckIdle() {
+            if (!IdleDeadline || CurrentEvent) {
+                IdleDeadline = {};
+            } else if (TActivationContext::Monotonic() < IdleDeadline) {
+                Schedule(IdleDeadline, new TEvCheckFullSyncIdle);
+            } else {
+                IdleDeadline = {};
+                Send(ParentId, new TEvCheckFullSyncIdle, 0, LastPageCookie);
+            }
+        }
+
+        void HandlePoison() {
+            if (CurrentEvent) {
+                Result->Record.SetStatus(NKikimrProto::ERROR);
+                Result->Record.ClearData();
+                SendVDiskResponse(TActivationContext::AsActorContext(), CurrentEvent->Sender, Result.release(),
+                        CurrentEvent->Cookie, HullCtx->VCtx, {});
+            }
+            PassAway();
+        }
+
+        void PassAway() override {
+            Send(ParentId, new TEvents::TEvGone);
+            ++FullSyncGroup->UnorderedDataProtocolActorsTerminated();
+            TActorBootstrapped::PassAway();
+        }
+
         void Handle(NSyncLog::TEvPhantomFlagStorageGetSnapshotResult::TPtr& ev) {
             auto* msg = ev->Get();
             std::move(msg->Flags.begin(), msg->Flags.end(), std::back_inserter(PhantomFlagsQueue));
@@ -474,8 +505,9 @@ namespace NKikimr {
 
         STRICT_STFUNC(StateFunc,
             hFunc(NSyncLog::TEvPhantomFlagStorageGetSnapshotResult, Handle)
-            hFunc(TEvUnorderedFullSyncRequest, Handle)
-            cFunc(TEvents::TEvPoisonPill::EventType, PassAway)
+            hFunc(TEvBlobStorage::TEvVSyncFull, Handle)
+            cFunc(TEvCheckFullSyncIdle::EventType, CheckIdle)
+            cFunc(TEvents::TEvPoisonPill::EventType, HandlePoison)
             cFunc(TEvents::TEvWakeup::EventType, Run)
         )
 
@@ -488,6 +520,8 @@ namespace NKikimr {
 
     private:
         const TActorId SyncLogActorId;
+        TMonotonic IdleDeadline;
+        ui64 LastPageCookie = 0;
         std::deque<NSyncLog::TLogoBlobRec> PhantomFlagsQueue;
         std::unordered_set<ui32> ProcessedChunks;
         bool StreamFinished = false;

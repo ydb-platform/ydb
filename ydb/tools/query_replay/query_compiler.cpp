@@ -232,7 +232,6 @@ public:
         : Owner(ownerId)
         , ModuleResolverState(moduleResolverState)
         , KqpSettings()
-        , Config(MakeIntrusive<TKikimrConfiguration>())
         , FunctionRegistry(functionRegistry)
         , AlignedPagePoolCounters()
         , ReplayDetails(std::move(replayDetails))
@@ -273,20 +272,32 @@ public:
             !queryParameterTypes.empty()
                 ? std::make_shared<std::map<TString, Ydb::Type>>(std::move(queryParameterTypes))
                 : nullptr,
-            GUCSettings ? *GUCSettings : TGUCSettings());
-
-        GUCSettings->ImportFromJson(ReplayDetails);
-
-        Config->Init(KqpSettings.DefaultSettings.GetDefaultSettings(), ReplayDetails["query_cluster"].GetStringSafe(), KqpSettings.Settings, false);
-        if (!Query->Database().empty()) {
-            Config->_KqpTablePathPrefix = ReplayDetails["query_database"].GetStringSafe();
-        }
-
-        Config->FreezeDefaults();
+            TGUCSettings());
     }
 
     void Bootstrap() {
         TYqlLogScope logScope(TlsActivationContext->AsActorContext(), NKikimrServices::KQP_YQL, YqlName, "");
+        StartCompilation();
+        Schedule(TDuration::Seconds(60), new TEvents::TEvWakeup());
+        Become(&TThis::CompileState);
+    }
+
+    void PassAway() override {
+        TActor::PassAway();
+    }
+
+private:
+    void StartCompilation(bool useLegacyOptimizer = false) {
+        Config = MakeIntrusive<TKikimrConfiguration>();
+        Config->Init(KqpSettings.DefaultSettings.GetDefaultSettings(), ReplayDetails["query_cluster"].GetStringSafe(), KqpSettings.Settings, false);
+        if (!Query->Database().empty()) {
+            Config->_KqpTablePathPrefix = ReplayDetails["query_database"].GetStringSafe();
+        }
+        if (useLegacyOptimizer) {
+            Config->SetEnableNewRBO(false);
+        }
+        Config->FreezeDefaults();
+
         std::shared_ptr<NYql::IKikimrGateway::IKqpTableMetadataLoader> loader = make_shared<TStaticTableMetadataLoader>(TlsActivationContext->ActorSystem(), TableMetadata);
 
         auto c = MakeIntrusive<NMonitoring::TDynamicCounters>();
@@ -299,23 +310,17 @@ public:
         auto federatedQuerySetup = std::make_optional<TKqpFederatedQuerySetup>(TKqpFederatedQuerySetup{
             .HttpGateway = NYql::IHTTPGateway::Make(),
         });
+        auto gucSettings = std::make_shared<TGUCSettings>();
+        gucSettings->ImportFromJson(ReplayDetails);
         KqpHost = CreateKqpHost(Gateway, TString(Query->Cluster()), TString(Query->Database()), Config, ModuleResolverState->ModuleResolver,
-            federatedQuerySetup, nullptr, GUCSettings, NKikimrConfig::TQueryServiceConfig(), Nothing(), FunctionRegistry, false);
+            federatedQuerySetup, nullptr, gucSettings, NKikimrConfig::TQueryServiceConfig(), Nothing(), FunctionRegistry, false);
 
         IKqpHost::TPrepareSettings prepareSettings;
         prepareSettings.DocumentApiRestricted = false;
         AsyncCompileResult = KqpHost->PrepareDataQuery(Query->Text(), prepareSettings);
         Continue();
-
-        Schedule(TDuration::Seconds(60), new TEvents::TEvWakeup());
-        Become(&TThis::CompileState);
     }
 
-    void PassAway() override {
-        TActor::PassAway();
-    }
-
-private:
     STATEFN(CompileState) {
         try {
             switch (ev->GetTypeRewrite()) {
@@ -600,6 +605,18 @@ private:
         auto kqpResult = AsyncCompileResult->GetResult();
         auto status = GetYdbStatus(kqpResult);
 
+        const bool fallbackEnabled = Config->GetEnableFallbackToYqlOptimizer()
+            || Config->GetEnableFallbackOnDML()
+            || Config->GetEnableFallbackOnMultipleStatements()
+            || Config->GetEnableFallbackOnRowTables()
+            || Config->OptFallbackToLegacyOptimizer.Get().GetOrElse(false);
+        if (status != Ydb::StatusIds::SUCCESS && !kqpResult.NeedToSplit && Config->GetEnableNewRBO() && fallbackEnabled) {
+            // Release the result before replacing its host and expression context.
+            AsyncCompileResult.Reset();
+            StartCompilation(/* useLegacyOptimizer */ true);
+            return;
+        }
+
         std::optional<TString> queryPlan;
 
         if (status == Ydb::StatusIds::SUCCESS) {
@@ -618,7 +635,6 @@ private:
     TIntrusivePtr<TModuleResolverState> ModuleResolverState;
     TString Uid;
     std::unique_ptr<TKqpQueryId> Query;
-    TGUCSettings::TPtr GUCSettings = std::make_shared<TGUCSettings>();
     TKqpSettings KqpSettings;
     TKikimrConfiguration::TPtr Config;
     TIntrusivePtr<IKqpGateway> Gateway;

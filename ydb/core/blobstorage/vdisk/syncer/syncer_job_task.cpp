@@ -184,9 +184,6 @@ namespace NKikimr {
                     FullRecoverInfo->VSyncFullMsgsReceived, FullRecoverInfo->Stage,
                     FullRecoverInfo->LogoBlobFrom.LogoBlobID(), ReadUnaligned<ui64>(&FullRecoverInfo->BlockTabletFrom.TabletId),
                     FullRecoverInfo->BarrierFrom, FullRecoverInfo->Protocol);
-                Ctx->SyncerCtx->MonGroup.SyncerVSyncFullBytesSent() += msg->GetCachedByteSize();
-                ++Ctx->SyncerCtx->MonGroup.SyncerVSyncFullMessagesSent();
-
                 bool full = EnterFullRecovery;
                 EnterFullRecovery = false;
                 return TSjOutcome::Event(ServiceId, std::move(msg), full);
@@ -402,9 +399,7 @@ namespace NKikimr {
 
             Sublog.Log() << "Handle(TEvVSyncFullResult): " << ev->Get()->ToString() << "\n";
 
-            size_t bytesReceived = ev->Get()->GetCachedByteSize();
-            Ctx->SyncerCtx->MonGroup.SyncerVSyncFullBytesReceived() += bytesReceived;
-            BytesReceived += bytesReceived;
+            BytesReceived += ev->Get()->GetCachedByteSize();
 
             const NKikimrBlobStorage::TEvVSyncFullResult &record = ev->Get()->Record;
             Y_VERIFY_S(record.GetCookie() == FullRecoverInfo->VSyncFullMsgsReceived,

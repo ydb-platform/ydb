@@ -3,7 +3,6 @@
 #include "vdisk_leader_events.h"
 
 #include <ydb/core/protos/blobstorage_vdisk_internal.pb.h>
-#include <ydb/library/actors/core/event_local.h>
 
 #include <util/datetime/base.h>
 
@@ -12,17 +11,6 @@
 namespace NKikimr {
 
 class TBlobStorageGroupInfo;
-
-struct TEvVDiskLeaderUpdateState : NActors::TEventLocal<TEvVDiskLeaderUpdateState,
-        TEvBlobStorage::EvVDiskLeaderUpdateState> {
-    ui64 StateSeq;
-    google::protobuf::Any State;
-
-    TEvVDiskLeaderUpdateState(ui64 stateSeq, google::protobuf::Any state)
-        : StateSeq(stateSeq)
-        , State(std::move(state))
-    {}
-};
 
 struct TVDiskLeaderElectionSettings {
     TDuration ElectionTimeoutMin = TDuration::Seconds(5);

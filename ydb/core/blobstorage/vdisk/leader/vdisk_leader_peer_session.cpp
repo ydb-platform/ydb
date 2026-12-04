@@ -108,11 +108,7 @@ class TVDiskLeaderPeerSession : public TActorBootstrapped<TVDiskLeaderPeerSessio
     void SendHello(const TActorContext& ctx) {
         auto event = std::make_unique<TEvBlobStorage::TEvVDiskLeaderElectionHello>();
         auto& record = event->Record;
-        record.SetProtocolVersion(VDiskLeaderElectionProtocolVersion);
-        VDiskIDFromVDiskID(SelfVDiskId, record.MutableSourceVDiskID());
-        VDiskIDFromVDiskID(TargetVDiskId, record.MutableTargetVDiskID());
-        record.SetRunGuid(RunGuid);
-        record.SetCookie(ConnectionCookie);
+        FillVDiskLeaderElectionHeader(record, SelfVDiskId, TargetVDiskId, RunGuid, ConnectionCookie);
         record.MutableState()->CopyFrom(LocalState);
         record.SetStateSeq(StateSeq);
         SendToTarget(std::move(event), ctx);
@@ -122,11 +118,9 @@ class TVDiskLeaderPeerSession : public TActorBootstrapped<TVDiskLeaderPeerSessio
 
     template<typename T>
     bool ValidateRemoteRecord(const T& record) const {
-        return record.GetProtocolVersion() == VDiskLeaderElectionProtocolVersion
+        return CheckVDiskLeaderElectionHeader(record, SelfVDiskId, RunGuid)
             && TargetVDiskId.SameDisk(record.GetSourceVDiskID())
-            && SelfVDiskId.SameDisk(record.GetTargetVDiskID())
-            && RemoteRunGuid && record.GetRunGuid() == RemoteRunGuid
-            && record.HasCookie();
+            && record.GetRunGuid() == RemoteRunGuid;
     }
 
     void HandleReadiness(TEvBlobStorage::TEvVCheckReadinessResult::TPtr& ev, const TActorContext& ctx) {
@@ -152,10 +146,8 @@ class TVDiskLeaderPeerSession : public TActorBootstrapped<TVDiskLeaderPeerSessio
             return;
         }
         const auto& record = ev->Get()->Record;
-        const bool valid = record.GetProtocolVersion() == VDiskLeaderElectionProtocolVersion
+        const bool valid = CheckVDiskLeaderElectionHeader(record, SelfVDiskId, RunGuid)
             && TargetVDiskId.SameDisk(record.GetSourceVDiskID())
-            && SelfVDiskId.SameDisk(record.GetTargetVDiskID())
-            && record.GetRunGuid() && record.GetRunGuid() != RunGuid
             && record.GetPeerRunGuid() == RunGuid
             && record.GetCookie() == ConnectionCookie
             && record.HasState() && record.HasStateSeq();
@@ -225,7 +217,7 @@ class TVDiskLeaderPeerSession : public TActorBootstrapped<TVDiskLeaderPeerSessio
         TargetActorId = Info->GetActorId(TargetShort);
     }
 
-    void HandleUpdateState(TEvVDiskLeaderPeerUpdateState::TPtr& ev) {
+    void HandleUpdateState(TEvVDiskLeaderUpdateState::TPtr& ev) {
         StateSeq = ev->Get()->StateSeq;
         LocalState = std::move(ev->Get()->State);
     }
@@ -257,11 +249,9 @@ class TVDiskLeaderPeerSession : public TActorBootstrapped<TVDiskLeaderPeerSessio
         if (State != EState::Connected || !CheckReply(ev) || !ValidateRemoteRecord(ev->Get()->Record)) {
             return;
         }
-        const auto& record = ev->Get()->Record;
-        const ui64 cookie = record.GetCookie();
         auto event = std::unique_ptr<IEventBase>(ev->ReleaseBase().Release());
         ctx.Send(Parent, new TEvVDiskLeaderPeerMessage(TargetVDiskId, RemoteRunGuid, ConnectionEpoch,
-            ConnectionCookie, cookie, std::move(event)));
+            ConnectionCookie, std::move(event)));
     }
 
     void Die(const TActorContext& ctx) override {
@@ -307,7 +297,7 @@ public:
         HFunc(TEvInterconnect::TEvNodeConnected, HandleConnected)
         HFunc(TEvInterconnect::TEvNodeDisconnected, HandleDisconnected)
         HFunc(TEvVGenerationChange, HandleGenerationChange)
-        hFunc(TEvVDiskLeaderPeerUpdateState, HandleUpdateState)
+        hFunc(TEvVDiskLeaderUpdateState, HandleUpdateState)
         HFunc(TEvVDiskLeaderPeerReset, HandleReset)
         HFunc(TEvVDiskLeaderPeerSend, HandleSend)
         HFunc(TEvBlobStorage::TEvVDiskLeaderElectionRequestVoteResult, HandlePeerMessage)

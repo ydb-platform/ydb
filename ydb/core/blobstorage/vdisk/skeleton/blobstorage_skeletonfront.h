@@ -26,6 +26,7 @@ namespace NKikimr {
         const TIntrusivePtr<TPDiskParams> Dsk;
         ui32 MinHugeBlobInBytes;
         const TVDiskIncarnationGuid VDiskIncarnationGuid;
+        bool LeaderElectionStarted = false;
 
         TEvFrontRecoveryStatus(EPhase phase,
                                NKikimrProto::EReplyStatus status,

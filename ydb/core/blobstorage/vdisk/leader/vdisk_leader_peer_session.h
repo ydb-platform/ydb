@@ -21,17 +21,6 @@ struct TEvVDiskLeaderPeerSend : NActors::TEventLocal<TEvVDiskLeaderPeerSend,
     {}
 };
 
-struct TEvVDiskLeaderPeerUpdateState : NActors::TEventLocal<TEvVDiskLeaderPeerUpdateState,
-        TEvBlobStorage::EvVDiskLeaderPeerUpdateState> {
-    ui64 StateSeq;
-    google::protobuf::Any State;
-
-    TEvVDiskLeaderPeerUpdateState(ui64 stateSeq, google::protobuf::Any state)
-        : StateSeq(stateSeq)
-        , State(std::move(state))
-    {}
-};
-
 struct TEvVDiskLeaderPeerReset : NActors::TEventLocal<TEvVDiskLeaderPeerReset,
         TEvBlobStorage::EvVDiskLeaderPeerReset> {
     ui64 ConnectionEpoch;
@@ -47,16 +36,14 @@ struct TEvVDiskLeaderPeerMessage : NActors::TEventLocal<TEvVDiskLeaderPeerMessag
     ui64 RunGuid;
     ui64 ConnectionEpoch;
     ui64 ConnectionCookie;
-    ui64 Cookie;
     std::unique_ptr<NActors::IEventBase> Event;
 
     TEvVDiskLeaderPeerMessage(const TVDiskID& vdiskId, ui64 runGuid, ui64 connectionEpoch,
-            ui64 connectionCookie, ui64 cookie, std::unique_ptr<NActors::IEventBase> event)
+            ui64 connectionCookie, std::unique_ptr<NActors::IEventBase> event)
         : VDiskId(vdiskId)
         , RunGuid(runGuid)
         , ConnectionEpoch(connectionEpoch)
         , ConnectionCookie(connectionCookie)
-        , Cookie(cookie)
         , Event(std::move(event))
     {}
 };

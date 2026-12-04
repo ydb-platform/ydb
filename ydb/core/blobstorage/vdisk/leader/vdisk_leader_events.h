@@ -13,6 +13,31 @@ namespace NKikimr {
 
 inline constexpr ui32 VDiskLeaderElectionProtocolVersion = 1;
 
+template<typename T>
+void FillVDiskLeaderElectionHeader(T& record, const TVDiskID& source, const TVDiskID& target,
+        ui64 runGuid, ui64 cookie) {
+    record.SetProtocolVersion(VDiskLeaderElectionProtocolVersion);
+    VDiskIDFromVDiskID(source, record.MutableSourceVDiskID());
+    VDiskIDFromVDiskID(target, record.MutableTargetVDiskID());
+    record.SetRunGuid(runGuid);
+    record.SetCookie(cookie);
+}
+
+template<typename T>
+bool CheckVDiskLeaderElectionHeader(const T& record, const TVDiskID& target, ui64 localRunGuid) {
+    return record.GetProtocolVersion() == VDiskLeaderElectionProtocolVersion
+        && record.HasSourceVDiskID() && record.HasTargetVDiskID() && target.SameDisk(record.GetTargetVDiskID())
+        && record.GetRunGuid() && record.GetRunGuid() != localRunGuid && record.GetCookie();
+}
+
+struct TVDiskLeaderToken {
+    TVDiskID LeaderId;
+    ui64 Term = 0;
+    ui64 LeaderRunGuid = 0;
+
+    bool operator==(const TVDiskLeaderToken&) const = default;
+};
+
 struct TEvBlobStorage::TEvVDiskLeaderElectionHello : TEventPB<TEvVDiskLeaderElectionHello,
         NKikimrBlobStorage::TEvVDiskLeaderElectionHello, EvVDiskLeaderElectionHello> {};
 
@@ -39,47 +64,44 @@ struct TEvBlobStorage::TEvVDiskLeaderElectionStateReport : TEventPB<TEvVDiskLead
 
 using EVDiskLeaderRemovalReason = NKikimrBlobStorage::TEvVDiskLeaderElectionLeaderRemoved::EReason;
 
-struct TEvVDiskLeaderElected : TEventLocal<TEvVDiskLeaderElected, TEvBlobStorage::EvVDiskLeaderElected> {
-    TVDiskID LeaderId;
-    ui64 Term;
-    ui64 LeaderRunGuid;
+struct TEvVDiskLeaderUpdateState : TEventLocal<TEvVDiskLeaderUpdateState, TEvBlobStorage::EvVDiskLeaderUpdateState> {
+    ui64 StateSeq;
+    google::protobuf::Any State;
 
-    TEvVDiskLeaderElected(const TVDiskID& leaderId, ui64 term, ui64 leaderRunGuid)
-        : LeaderId(leaderId)
-        , Term(term)
-        , LeaderRunGuid(leaderRunGuid)
+    TEvVDiskLeaderUpdateState(ui64 stateSeq, google::protobuf::Any state)
+        : StateSeq(stateSeq)
+        , State(std::move(state))
+    {}
+};
+
+struct TEvVDiskLeaderElected : TEventLocal<TEvVDiskLeaderElected, TEvBlobStorage::EvVDiskLeaderElected> {
+    TVDiskLeaderToken Token;
+
+    explicit TEvVDiskLeaderElected(TVDiskLeaderToken token)
+        : Token(token)
     {}
 };
 
 struct TEvVDiskLeaderRemoved : TEventLocal<TEvVDiskLeaderRemoved, TEvBlobStorage::EvVDiskLeaderRemoved> {
-    TVDiskID LeaderId;
-    ui64 Term;
-    ui64 LeaderRunGuid;
+    TVDiskLeaderToken Token;
     EVDiskLeaderRemovalReason Reason;
 
-    TEvVDiskLeaderRemoved(const TVDiskID& leaderId, ui64 term, ui64 leaderRunGuid,
-            EVDiskLeaderRemovalReason reason)
-        : LeaderId(leaderId)
-        , Term(term)
-        , LeaderRunGuid(leaderRunGuid)
+    TEvVDiskLeaderRemoved(TVDiskLeaderToken token, EVDiskLeaderRemovalReason reason)
+        : Token(token)
         , Reason(reason)
     {}
 };
 
 struct TEvVDiskLeaderQuorumChanged : TEventLocal<TEvVDiskLeaderQuorumChanged,
         TEvBlobStorage::EvVDiskLeaderQuorumChanged> {
-    TVDiskID LeaderId;
-    ui64 Term;
-    ui64 LeaderRunGuid;
+    TVDiskLeaderToken Token;
     ui64 QuorumEpoch;
     std::vector<TVDiskID> ConnectedVDisks;
     bool HasQuorum;
 
-    TEvVDiskLeaderQuorumChanged(const TVDiskID& leaderId, ui64 term, ui64 leaderRunGuid,
-            ui64 quorumEpoch, std::vector<TVDiskID> connectedVDisks, bool hasQuorum)
-        : LeaderId(leaderId)
-        , Term(term)
-        , LeaderRunGuid(leaderRunGuid)
+    TEvVDiskLeaderQuorumChanged(TVDiskLeaderToken token, ui64 quorumEpoch, std::vector<TVDiskID> connectedVDisks,
+            bool hasQuorum)
+        : Token(token)
         , QuorumEpoch(quorumEpoch)
         , ConnectedVDisks(std::move(connectedVDisks))
         , HasQuorum(hasQuorum)

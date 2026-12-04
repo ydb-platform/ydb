@@ -2577,12 +2577,6 @@ namespace NKikimr {
             ActiveActors.Insert(ScrubId, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
         }
 
-        bool CanRunLeaderElection(const TActorContext& ctx) const {
-            return AppData(ctx)->FeatureFlags.GetEnableVDiskLeaderElection()
-                && !Config->BaseInfo.DonorMode && !Config->BaseInfo.ReadOnly
-                && !GInfo->IsFailRealmExcluded(SelfVDiskId.FailRealm);
-        }
-
         void Handle(TEvBlobStorage::TEvLocalRecoveryDone::TPtr &ev, const TActorContext &ctx) {
             LocalRecovInfo = ev->Get()->RecovInfo;
             LocalDbRecoveryID = TActorId();
@@ -2654,10 +2648,9 @@ namespace NKikimr {
                     {"marker", "BSVS38"});
             }
 
-            const bool leaderElection = CanRunLeaderElection(ctx);
             bool writeMetadata = (ev->Get()->HasMetadata || AppData(ctx)->FeatureFlags.GetEnableTinyDisks()
-                || leaderElection);
-            if (leaderElection && ev->Get()->MetadataEntryPoint.HasElection()) {
+                || LeaderElectionEnabled);
+            if (LeaderElectionEnabled && ev->Get()->MetadataEntryPoint.HasElection()) {
                 RecoveredElection = ev->Get()->MetadataEntryPoint.GetElection();
             }
 
@@ -2705,7 +2698,7 @@ namespace NKikimr {
         void HandleMetadata(TEvCommitVDiskMetadataDone::TPtr& /*ev*/, const TActorContext& ctx) {
             auto& ev = LocalRecoveryDoneEvent;
 
-            if (CanRunLeaderElection(ctx)) {
+            if (LeaderElectionEnabled) {
                 NKikimrBlobStorage::TVDiskOperatingState operatingState;
                 operatingState.SetStatus(CurrentVDiskStatus);
                 google::protobuf::Any state;
@@ -2722,6 +2715,7 @@ namespace NKikimr {
                                                             PDiskCtx->Dsk,
                                                             MinHugeBlobInBytes,
                                                             Db->GetVDiskIncarnationGuid());
+            msg->LeaderElectionStarted = bool(LeaderParticipantId);
             ctx.Send(*SkeletonFrontIDPtr, msg.release());
 
             // run HugeBlobKeeper
@@ -3351,7 +3345,8 @@ namespace NKikimr {
 
         void Bootstrap(const TActorContext &ctx) {
             ctx.Mailbox.EnableStats();
-            if (AppData(ctx)->FeatureFlags.GetEnableVDiskLeaderElection()) {
+            if (AppData(ctx)->FeatureFlags.GetEnableVDiskLeaderElection() && !Config->BaseInfo.DonorMode) {
+                LeaderElectionEnabled = !Config->BaseInfo.ReadOnly;
                 auto leaderGroup = VCtx->VDiskCounters->GetSubgroup("subsystem", "leader");
                 LeaderRole = leaderGroup->GetCounter("IsLeader", false);
                 LeaderHasQuorum = leaderGroup->GetCounter("HasQuorum", false);
@@ -3413,6 +3408,9 @@ namespace NKikimr {
         }
 
         void PassAway() override {
+            if (LeaderParticipantId) {
+                VCtx->VDiskCounters->GetSubgroup("subsystem", "leader")->ResetCounters();
+            }
             Send(NConsole::MakeConfigsDispatcherID(SelfId().NodeId()), new NConsole::TEvConfigsDispatcher::TEvRemoveConfigSubscriptionRequest(
                 SelfId()
             ));
@@ -4111,6 +4109,7 @@ namespace NKikimr {
         const TActorId NodeWardenServiceId;
         TVDiskID SelfVDiskId;
         TVDiskLeaderState LeaderState;
+        bool LeaderElectionEnabled = false;
         TActorId LeaderParticipantId;
         std::optional<NKikimrVDiskData::TElectionState> RecoveredElection;
         NKikimrBlobStorage::EVDiskStatus CurrentVDiskStatus = NKikimrBlobStorage::INIT_PENDING;

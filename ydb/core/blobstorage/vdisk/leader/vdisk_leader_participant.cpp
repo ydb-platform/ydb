@@ -80,13 +80,18 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
     };
 
     struct TRemoteLeader {
-        TVDiskID LeaderId;
-        ui64 Term;
-        ui64 LeaderRunGuid;
+        TVDiskLeaderToken Token;
         TActorId PeerActorId;
         ui64 ConnectionEpoch;
         ui64 ConnectionCookie = 0;
         ui64 QuorumEpoch = 0;
+    };
+
+    struct TVote {
+        TVDiskID Candidate;
+        ui64 RunGuid;
+
+        bool operator==(const TVote&) const = default;
     };
 
     enum class EMetadataOperation {
@@ -101,8 +106,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         ui64 Cookie;
         ui32 Generation;
         ui64 Term = 0;
-        TVDiskID VotedFor{};
-        ui64 CandidateRunGuid = 0;
+        std::optional<TVote> Vote;
         TActorId ReplyTo{};
         ui64 ReplyEnvelopeCookie = 0;
         ui64 RequestCookie = 0;
@@ -122,9 +126,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
     bool RecoveryInvalid = false;
     bool GenerationDurable = false;
     ui64 CurrentTerm = 0;
-    bool HasVotedFor = false;
-    TVDiskID VotedFor;
-    ui64 CandidateRunGuid = 0;
+    std::optional<TVote> Vote;
     std::optional<TPendingMetadata> PendingMetadata;
 
     ui64 StateSeq;
@@ -156,26 +158,33 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         return LastCookie;
     }
 
-    static bool IsEligible(const google::protobuf::Any& state) {
+    bool IsEligible(const TVDiskID& id, const google::protobuf::Any& state) const {
         NKikimrBlobStorage::TVDiskOperatingState operatingState;
-        if (!state.UnpackTo(&operatingState)) {
-            return false;
-        }
-        return operatingState.GetStatus() == NKikimrBlobStorage::EVDiskStatus::READY
-            || operatingState.GetStatus() == NKikimrBlobStorage::EVDiskStatus::REPLICATING;
+        return state.UnpackTo(&operatingState) && IsVDiskLeaderElectionEligible(*Info, id, operatingState.GetStatus());
     }
 
     bool IsEligible() const {
-        return IsEligible(State) && !Info->IsFailRealmExcluded(SelfVDiskId.FailRealm);
+        return IsEligible(SelfVDiskId, State);
     }
 
     bool IsCurrentMember(const TVDiskID& id) const {
-        return id.SameGroupAndGeneration(SelfVDiskId) && Info->IsValidId(id)
-            && Info->GetVDiskId(TVDiskIdShort(id)) == id;
+        return id.SameGroupAndGeneration(SelfVDiskId) && Info->IsValidId(id);
     }
 
     bool CanParticipate() const {
-        return GenerationDurable && !RecoveryOutstanding && !RecoveryInvalid && IsEligible();
+        return GenerationDurable && IsEligible();
+    }
+
+    template<typename T>
+    bool CheckRequestHeader(const T& record, const TVDiskID& source) const {
+        return CheckVDiskLeaderElectionHeader(record, SelfVDiskId, RunGuid)
+            && source != SelfVDiskId && IsCurrentMember(source);
+    }
+
+    template<typename T>
+    bool CheckReplyHeader(const T& record, const TPeer& peer) const {
+        return CheckVDiskLeaderElectionHeader(record, SelfVDiskId, RunGuid)
+            && peer.VDiskId.SameDisk(record.GetSourceVDiskID()) && record.GetRunGuid() == peer.RemoteRunGuid;
     }
 
     TPeer* FindPeer(const TActorId& actorId) {
@@ -196,14 +205,14 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         return nullptr;
     }
 
-    TElectionState MakeElectionState(ui64 term, const TVDiskID* votedFor, ui64 candidateRunGuid) const {
+    TElectionState MakeElectionState(ui64 term, const std::optional<TVote>& vote) const {
         TElectionState state;
         state.SetGroupId(SelfVDiskId.GroupID.GetRawId());
         state.SetGroupGeneration(SelfVDiskId.GroupGeneration);
         state.SetCurrentTerm(term);
-        if (votedFor) {
-            VDiskIDFromVDiskID(*votedFor, state.MutableVotedFor());
-            state.SetCandidateRunGuid(candidateRunGuid);
+        if (vote) {
+            VDiskIDFromVDiskID(vote->Candidate, state.MutableVotedFor());
+            state.SetCandidateRunGuid(vote->RunGuid);
         }
         return state;
     }
@@ -214,27 +223,21 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
             return false;
         }
         CurrentTerm = recovered.GetCurrentTerm();
-        HasVotedFor = recovered.HasVotedFor();
-        CandidateRunGuid = recovered.GetCandidateRunGuid();
-        if (!HasVotedFor) {
-            VotedFor = {};
-            return CandidateRunGuid == 0;
+        Vote.reset();
+        if (!recovered.HasVotedFor()) {
+            return recovered.GetCandidateRunGuid() == 0;
         }
-        VotedFor = VDiskIDFromVDiskID(recovered.GetVotedFor());
-        if (!CurrentTerm || !CandidateRunGuid || !IsCurrentMember(VotedFor)) {
-            HasVotedFor = false;
-            VotedFor = {};
-            CandidateRunGuid = 0;
+        const TVote vote{VDiskIDFromVDiskID(recovered.GetVotedFor()), recovered.GetCandidateRunGuid()};
+        if (!CurrentTerm || !vote.RunGuid || !IsCurrentMember(vote.Candidate)) {
             return false;
         }
+        Vote = vote;
         return true;
     }
 
     void ResetVotingState() {
         CurrentTerm = 0;
-        HasVotedFor = false;
-        VotedFor = {};
-        CandidateRunGuid = 0;
+        Vote.reset();
     }
 
     void ResetElectionTimeout(const TActorContext& ctx) {
@@ -287,10 +290,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
 
     void StartMetadata(TPendingMetadata pending, const TActorContext& ctx) {
         Y_ABORT_UNLESS(!PendingMetadata);
-        const bool hasVote = pending.Operation == EMetadataOperation::SelfVote
-            || pending.Operation == EMetadataOperation::VoteGrant;
-        auto event = std::make_unique<TEvCommitVDiskMetadata>(
-            MakeElectionState(pending.Term, hasVote ? &pending.VotedFor : nullptr, pending.CandidateRunGuid));
+        auto event = std::make_unique<TEvCommitVDiskMetadata>(MakeElectionState(pending.Term, pending.Vote));
         const ui64 cookie = pending.Cookie;
         PendingMetadata = std::move(pending);
         ctx.Send(new IEventHandle(MetadataActor, SelfId(), event.release(), 0, cookie));
@@ -351,8 +351,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
             .Cookie = MakeCookie(),
             .Generation = SelfVDiskId.GroupGeneration,
             .Term = CurrentTerm + 1,
-            .VotedFor = SelfVDiskId,
-            .CandidateRunGuid = RunGuid,
+            .Vote = TVote{SelfVDiskId, RunGuid},
         };
         StartMetadata(std::move(pending), ctx);
     }
@@ -365,11 +364,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         peer.OutstandingVoteCookie = cookie;
         auto event = std::make_unique<TRequestVote>();
         auto& record = event->Record;
-        record.SetProtocolVersion(VDiskLeaderElectionProtocolVersion);
-        VDiskIDFromVDiskID(SelfVDiskId, record.MutableSourceVDiskID());
-        VDiskIDFromVDiskID(peer.VDiskId, record.MutableTargetVDiskID());
-        record.SetRunGuid(RunGuid);
-        record.SetCookie(cookie);
+        FillVDiskLeaderElectionHeader(record, SelfVDiskId, peer.VDiskId, RunGuid, cookie);
         record.SetTerm(CurrentTerm);
         ctx.Send(peer.ActorId, new TEvVDiskLeaderPeerSend(std::move(event)));
     }
@@ -403,7 +398,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
     }
 
     void SendLeaderQuorumChanged(const TActorContext& ctx) {
-        ctx.Send(Skeleton, new TEvVDiskLeaderQuorumChanged(SelfVDiskId, CurrentTerm, RunGuid,
+        ctx.Send(Skeleton, new TEvVDiskLeaderQuorumChanged({SelfVDiskId, CurrentTerm, RunGuid},
             LeaderQuorumEpoch, LeaderConnectedVDisks, LeaderHasQuorum));
     }
 
@@ -429,13 +424,8 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
             peer.OutstandingHeartbeats.push_back({cookie, HeartbeatSeq, now + Settings.PeerLeaseTimeout});
             auto event = std::make_unique<THeartbeat>();
             auto& record = event->Record;
-            record.SetProtocolVersion(VDiskLeaderElectionProtocolVersion);
-            VDiskIDFromVDiskID(SelfVDiskId, record.MutableSourceVDiskID());
-            VDiskIDFromVDiskID(peer.VDiskId, record.MutableTargetVDiskID());
-            record.SetRunGuid(RunGuid);
-            record.SetCookie(cookie);
+            FillVDiskLeaderElectionHeader(record, SelfVDiskId, peer.VDiskId, RunGuid, cookie);
             record.SetTerm(CurrentTerm);
-            record.SetLeaderRunGuid(RunGuid);
             record.SetHeartbeatSeq(HeartbeatSeq);
             record.MutableQuorumSnapshot()->CopyFrom(snapshot);
             ctx.Send(peer.ActorId, new TEvVDiskLeaderPeerSend(std::move(event)));
@@ -443,21 +433,14 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
     }
 
     void BroadcastLeaderRemoved(TRemovalReason reason, const TActorContext& ctx) {
-        const auto snapshot = MakeLeaderSnapshot();
         for (auto& peer : Peers) {
             if (!peer.Connected) {
                 continue;
             }
             auto event = std::make_unique<TLeaderRemoved>();
             auto& record = event->Record;
-            record.SetProtocolVersion(VDiskLeaderElectionProtocolVersion);
-            VDiskIDFromVDiskID(SelfVDiskId, record.MutableSourceVDiskID());
-            VDiskIDFromVDiskID(peer.VDiskId, record.MutableTargetVDiskID());
-            record.SetRunGuid(RunGuid);
-            record.SetCookie(peer.ConnectionCookie);
+            FillVDiskLeaderElectionHeader(record, SelfVDiskId, peer.VDiskId, RunGuid, peer.ConnectionCookie);
             record.SetTerm(CurrentTerm);
-            record.SetLeaderRunGuid(RunGuid);
-            record.MutableQuorumSnapshot()->CopyFrom(snapshot);
             record.SetReason(reason);
             ctx.Send(peer.ActorId, new TEvVDiskLeaderPeerSend(std::move(event)));
         }
@@ -479,31 +462,23 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
             peer.LeaseDeadline = {};
             peer.OutstandingHeartbeats.clear();
         }
-        ctx.Send(Skeleton, new TEvVDiskLeaderRemoved(SelfVDiskId, CurrentTerm, RunGuid, reason));
-    }
-
-    static bool SameToken(const TRemoteLeader& leader, const TVDiskID& id, ui64 term, ui64 runGuid) {
-        return leader.LeaderId == id && leader.Term == term && leader.LeaderRunGuid == runGuid;
+        ctx.Send(Skeleton, new TEvVDiskLeaderRemoved({SelfVDiskId, CurrentTerm, RunGuid}, reason));
     }
 
     void ClearRemoteLeader(TRemovalReason reason, const TActorContext& ctx) {
         if (!RemoteLeader) {
             return;
         }
-        RemovedRemoteLeader = TRemoteLeader{
-            .LeaderId = RemoteLeader->LeaderId,
-            .Term = RemoteLeader->Term,
-            .LeaderRunGuid = RemoteLeader->LeaderRunGuid,
-            .PeerActorId = RemoteLeader->PeerActorId,
-            .ConnectionEpoch = RemoteLeader->ConnectionEpoch,
-        };
-        ctx.Send(Skeleton, new TEvVDiskLeaderRemoved(RemoteLeader->LeaderId, RemoteLeader->Term,
-            RemoteLeader->LeaderRunGuid, reason));
+        RemovedRemoteLeader = RemoteLeader;
+        ctx.Send(Skeleton, new TEvVDiskLeaderRemoved(RemoteLeader->Token, reason));
         RemoteLeader.reset();
         ++TimeoutEpoch;
     }
 
-    void RemoveCurrentLeader(TRemovalReason selfReason, TRemovalReason remoteReason, const TActorContext& ctx) {
+    void StepDown(TRemovalReason selfReason, TRemovalReason remoteReason, const TActorContext& ctx) {
+        if (CampaignActive) {
+            InvalidateCampaign();
+        }
         if (Leader) {
             StopSelfLeader(selfReason, ctx);
         } else {
@@ -522,7 +497,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
             peer.LeaderConnected = peer.Connected && peer.VoteGranted;
             peer.LeaseDeadline = peer.LeaderConnected ? ctx.Monotonic() + Settings.PeerLeaseTimeout : TMonotonic();
         }
-        ctx.Send(Skeleton, new TEvVDiskLeaderElected(SelfVDiskId, CurrentTerm, RunGuid));
+        ctx.Send(Skeleton, new TEvVDiskLeaderElected({SelfVDiskId, CurrentTerm, RunGuid}));
         ctx.Send(Skeleton, new TEvVDiskLeaderVDiskConnected(SelfVDiskId, RunGuid, LeaderEpoch,
             StateSeq, State, 0));
         for (const auto& peer : Peers) {
@@ -588,11 +563,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
             ui64 term, bool granted) const {
         auto result = std::make_unique<TRequestVoteResult>();
         auto& record = result->Record;
-        record.SetProtocolVersion(VDiskLeaderElectionProtocolVersion);
-        VDiskIDFromVDiskID(SelfVDiskId, record.MutableSourceVDiskID());
-        VDiskIDFromVDiskID(target, record.MutableTargetVDiskID());
-        record.SetRunGuid(RunGuid);
-        record.SetCookie(requestCookie);
+        FillVDiskLeaderElectionHeader(record, SelfVDiskId, target, RunGuid, requestCookie);
         record.SetTerm(term);
         record.SetVoteGranted(granted);
         record.MutableState()->CopyFrom(State);
@@ -609,13 +580,10 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
             const TActorId& recipient, ui64 envelopeCookie, const TActorContext& ctx) {
         auto result = std::make_unique<THeartbeatResult>();
         auto& record = result->Record;
-        record.SetProtocolVersion(VDiskLeaderElectionProtocolVersion);
-        record.MutableSourceVDiskID()->CopyFrom(request.GetTargetVDiskID());
-        record.MutableTargetVDiskID()->CopyFrom(request.GetSourceVDiskID());
-        record.SetRunGuid(RunGuid);
-        record.SetCookie(request.GetCookie());
+        FillVDiskLeaderElectionHeader(record, SelfVDiskId, VDiskIDFromVDiskID(request.GetSourceVDiskID()),
+            RunGuid, request.GetCookie());
         record.SetTerm(request.GetTerm());
-        record.SetLeaderRunGuid(request.GetLeaderRunGuid());
+        record.SetLeaderRunGuid(request.GetRunGuid());
         record.SetHeartbeatSeq(request.GetHeartbeatSeq());
         record.MutableState()->CopyFrom(State);
         record.SetStateSeq(StateSeq);
@@ -626,19 +594,16 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         if (!RemoteLeader) {
             return;
         }
-        auto* peer = FindPeer(RemoteLeader->LeaderId);
-        if (!peer || !peer->Connected || peer->RemoteRunGuid != RemoteLeader->LeaderRunGuid) {
+        const auto& token = RemoteLeader->Token;
+        auto* peer = FindPeer(token.LeaderId);
+        if (!peer || !peer->Connected || peer->RemoteRunGuid != token.LeaderRunGuid) {
             return;
         }
         auto event = std::make_unique<TStateReport>();
         auto& record = event->Record;
-        record.SetProtocolVersion(VDiskLeaderElectionProtocolVersion);
-        VDiskIDFromVDiskID(SelfVDiskId, record.MutableSourceVDiskID());
-        VDiskIDFromVDiskID(RemoteLeader->LeaderId, record.MutableTargetVDiskID());
-        record.SetRunGuid(RunGuid);
-        record.SetCookie(peer->ConnectionCookie);
-        record.SetTerm(RemoteLeader->Term);
-        record.SetLeaderRunGuid(RemoteLeader->LeaderRunGuid);
+        FillVDiskLeaderElectionHeader(record, SelfVDiskId, token.LeaderId, RunGuid, peer->ConnectionCookie);
+        record.SetTerm(token.Term);
+        record.SetLeaderRunGuid(token.LeaderRunGuid);
         record.MutableState()->CopyFrom(State);
         record.SetStateSeq(StateSeq);
         ctx.Send(peer->ActorId, new TEvVDiskLeaderPeerSend(std::move(event)));
@@ -650,24 +615,22 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
             return false;
         }
         const TVDiskID source = VDiskIDFromVDiskID(record.GetSourceVDiskID());
-        const bool same = RemoteLeader && SameToken(*RemoteLeader, source, record.GetTerm(), record.GetLeaderRunGuid());
+        const TVDiskLeaderToken token{source, record.GetTerm(), record.GetRunGuid()};
+        const bool same = RemoteLeader && RemoteLeader->Token == token;
         if (RemoteLeader && !same) {
             ClearRemoteLeader(NKikimrBlobStorage::TEvVDiskLeaderElectionLeaderRemoved::LEADER_REPLACED, ctx);
         }
         if (!same) {
             InvalidateCampaign();
             RemoteLeader = TRemoteLeader{
-                .LeaderId = source,
-                .Term = record.GetTerm(),
-                .LeaderRunGuid = record.GetLeaderRunGuid(),
+                .Token = token,
                 .PeerActorId = peerActorId,
                 .ConnectionEpoch = connectionEpoch,
             };
-            if (RemovedRemoteLeader && SameToken(*RemovedRemoteLeader, source, record.GetTerm(),
-                    record.GetLeaderRunGuid())) {
+            if (RemovedRemoteLeader && RemovedRemoteLeader->Token == token) {
                 RemovedRemoteLeader.reset();
             }
-            ctx.Send(Skeleton, new TEvVDiskLeaderElected(source, record.GetTerm(), record.GetLeaderRunGuid()));
+            ctx.Send(Skeleton, new TEvVDiskLeaderElected(token));
         } else {
             RemoteLeader->PeerActorId = peerActorId;
             RemoteLeader->ConnectionEpoch = connectionEpoch;
@@ -685,8 +648,8 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
                 connected.push_back(VDiskIDFromVDiskID(id));
             }
             RemoteLeader->QuorumEpoch = snapshot.GetQuorumEpoch();
-            ctx.Send(Skeleton, new TEvVDiskLeaderQuorumChanged(source, record.GetTerm(),
-                record.GetLeaderRunGuid(), snapshot.GetQuorumEpoch(), std::move(connected), snapshot.GetHasQuorum()));
+            ctx.Send(Skeleton, new TEvVDiskLeaderQuorumChanged(token, snapshot.GetQuorumEpoch(),
+                std::move(connected), snapshot.GetHasQuorum()));
         }
         if (!same) {
             SendStateReport(ctx);
@@ -700,12 +663,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         }
         const auto& record = ev->Get()->Record;
         const TVDiskID source = VDiskIDFromVDiskID(record.GetSourceVDiskID());
-        if (record.GetProtocolVersion() != VDiskLeaderElectionProtocolVersion
-                || source == SelfVDiskId || !IsCurrentMember(source)
-                || !SelfVDiskId.SameDisk(record.GetTargetVDiskID())
-                || !record.GetRunGuid() || record.GetRunGuid() == RunGuid
-                || !record.HasCookie() || !record.GetCookie()
-                || !record.HasState() || !record.HasStateSeq()) {
+        if (!CheckRequestHeader(record, source) || !record.HasState() || !record.HasStateSeq()) {
             return;
         }
         if (auto* peer = FindPeer(source)) {
@@ -717,7 +675,8 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
             peer->IncomingRunGuid = record.GetRunGuid();
             peer->IncomingConnectionEpoch = ev->Cookie;
             peer->IncomingConnectionCookie = record.GetCookie();
-            if (RemoteLeader && SameToken(*RemoteLeader, source, RemoteLeader->Term, record.GetRunGuid())
+            if (RemoteLeader && RemoteLeader->Token.LeaderId == source
+                    && RemoteLeader->Token.LeaderRunGuid == record.GetRunGuid()
                     && RemoteLeader->PeerActorId == ev->Sender
                     && RemoteLeader->ConnectionEpoch == ev->Cookie) {
                 RemoteLeader->ConnectionCookie = record.GetCookie();
@@ -725,11 +684,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         }
         auto result = std::make_unique<TEvBlobStorage::TEvVDiskLeaderElectionHelloResult>();
         auto& reply = result->Record;
-        reply.SetProtocolVersion(VDiskLeaderElectionProtocolVersion);
-        VDiskIDFromVDiskID(SelfVDiskId, reply.MutableSourceVDiskID());
-        VDiskIDFromVDiskID(source, reply.MutableTargetVDiskID());
-        reply.SetRunGuid(RunGuid);
-        reply.SetCookie(record.GetCookie());
+        FillVDiskLeaderElectionHeader(reply, SelfVDiskId, source, RunGuid, record.GetCookie());
         reply.SetPeerRunGuid(record.GetRunGuid());
         reply.MutableState()->CopyFrom(State);
         reply.SetStateSeq(StateSeq);
@@ -742,17 +697,13 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         }
         const auto& record = ev->Get()->Record;
         const TVDiskID source = VDiskIDFromVDiskID(record.GetSourceVDiskID());
-        if (!GenerationDurable || RecoveryOutstanding || RecoveryInvalid) {
+        if (!GenerationDurable) {
             return;
         }
         auto reject = [&] {
             SendVoteResult(ev->Sender, source, record.GetCookie(), ev->Cookie, CurrentTerm, false, ctx);
         };
-        if (record.GetProtocolVersion() != VDiskLeaderElectionProtocolVersion
-                || source == SelfVDiskId || !IsCurrentMember(source)
-                || !SelfVDiskId.SameDisk(record.GetTargetVDiskID())
-                || !record.GetRunGuid() || record.GetRunGuid() == RunGuid
-                || !record.HasCookie() || !record.GetCookie() || !record.GetTerm()) {
+        if (!CheckRequestHeader(record, source) || !record.GetTerm()) {
             reject();
             return;
         }
@@ -760,18 +711,18 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
             reject();
             return;
         }
-        const bool sameCandidate = HasVotedFor && VotedFor == source && CandidateRunGuid == record.GetRunGuid();
-        if (record.GetTerm() == CurrentTerm && sameCandidate) {
+        const TVote candidate{source, record.GetRunGuid()};
+        if (record.GetTerm() == CurrentTerm && Vote == candidate) {
             SendVoteResult(ev->Sender, source, record.GetCookie(), ev->Cookie, CurrentTerm, true, ctx);
             ResetElectionTimeout(ctx);
             return;
         }
-        if (record.GetTerm() == CurrentTerm && HasVotedFor) {
+        if (record.GetTerm() == CurrentTerm && Vote) {
             reject();
             return;
         }
         if (record.GetTerm() > CurrentTerm) {
-            RemoveCurrentLeader(NKikimrBlobStorage::TEvVDiskLeaderElectionLeaderRemoved::HIGHER_TERM,
+            StepDown(NKikimrBlobStorage::TEvVDiskLeaderElectionLeaderRemoved::HIGHER_TERM,
                 NKikimrBlobStorage::TEvVDiskLeaderElectionLeaderRemoved::HIGHER_TERM, ctx);
         }
         TPendingMetadata pending{
@@ -779,8 +730,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
             .Cookie = MakeCookie(),
             .Generation = SelfVDiskId.GroupGeneration,
             .Term = record.GetTerm(),
-            .VotedFor = source,
-            .CandidateRunGuid = record.GetRunGuid(),
+            .Vote = candidate,
             .ReplyTo = ev->Sender,
             .ReplyEnvelopeCookie = ev->Cookie,
             .RequestCookie = record.GetCookie(),
@@ -794,27 +744,20 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         }
         const auto& record = ev->Get()->Record;
         const TVDiskID source = VDiskIDFromVDiskID(record.GetSourceVDiskID());
-        if (record.GetProtocolVersion() != VDiskLeaderElectionProtocolVersion
-                || source == SelfVDiskId || !IsCurrentMember(source)
-                || !SelfVDiskId.SameDisk(record.GetTargetVDiskID())
-                || !record.GetRunGuid() || record.GetRunGuid() == RunGuid
-                || record.GetLeaderRunGuid() != record.GetRunGuid()
-                || !record.GetCookie() || !record.GetTerm() || !record.GetHeartbeatSeq() || !ev->Cookie
+        if (!CheckRequestHeader(record, source) || !record.GetTerm() || !record.GetHeartbeatSeq() || !ev->Cookie
                 || !record.HasQuorumSnapshot() || !record.GetQuorumSnapshot().GetQuorumEpoch()
                 || record.GetTerm() < CurrentTerm) {
             return;
         }
-        const bool same = RemoteLeader && SameToken(*RemoteLeader, source, record.GetTerm(), record.GetLeaderRunGuid());
-        if ((RemoteLeader && !same && record.GetTerm() <= RemoteLeader->Term)
+        const TVDiskLeaderToken token{source, record.GetTerm(), record.GetRunGuid()};
+        const bool same = RemoteLeader && RemoteLeader->Token == token;
+        if ((RemoteLeader && !same && record.GetTerm() <= RemoteLeader->Token.Term)
                 || (Leader && record.GetTerm() <= CurrentTerm)
-                || (record.GetTerm() == CurrentTerm && HasVotedFor
-                    && (VotedFor != source || CandidateRunGuid != record.GetRunGuid()))
-                || (RemovedRemoteLeader && SameToken(*RemovedRemoteLeader, source, record.GetTerm(),
-                        record.GetLeaderRunGuid())
+                || (RemovedRemoteLeader && RemovedRemoteLeader->Token == token
                     && RemovedRemoteLeader->PeerActorId == ev->Sender
                     && ev->Cookie <= RemovedRemoteLeader->ConnectionEpoch)
-                || (RemovedRemoteLeader && !SameToken(*RemovedRemoteLeader, source, record.GetTerm(),
-                        record.GetLeaderRunGuid()) && record.GetTerm() == RemovedRemoteLeader->Term)
+                || (RemovedRemoteLeader && RemovedRemoteLeader->Token != token
+                    && record.GetTerm() == RemovedRemoteLeader->Token.Term)
                 || (same && (RemoteLeader->PeerActorId != ev->Sender
                     || ev->Cookie < RemoteLeader->ConnectionEpoch))) {
             return;
@@ -825,15 +768,13 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
             }
         }
         if (record.GetTerm() > CurrentTerm) {
-            RemoveCurrentLeader(NKikimrBlobStorage::TEvVDiskLeaderElectionLeaderRemoved::HIGHER_TERM,
+            StepDown(NKikimrBlobStorage::TEvVDiskLeaderElectionLeaderRemoved::HIGHER_TERM,
                 NKikimrBlobStorage::TEvVDiskLeaderElectionLeaderRemoved::LEADER_REPLACED, ctx);
             TPendingMetadata pending{
                 .Operation = EMetadataOperation::LeaderAccept,
                 .Cookie = MakeCookie(),
                 .Generation = SelfVDiskId.GroupGeneration,
                 .Term = record.GetTerm(),
-                .VotedFor = source,
-                .CandidateRunGuid = record.GetLeaderRunGuid(),
                 .ReplyTo = ev->Sender,
                 .ReplyEnvelopeCookie = ev->Cookie,
                 .RequestCookie = record.GetCookie(),
@@ -855,11 +796,8 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         }
         const auto& record = ev->Get()->Record;
         const TVDiskID source = VDiskIDFromVDiskID(record.GetSourceVDiskID());
-        if (record.GetProtocolVersion() != VDiskLeaderElectionProtocolVersion
-                || !SameToken(*RemoteLeader, source, record.GetTerm(), record.GetLeaderRunGuid())
-                || !SelfVDiskId.SameDisk(record.GetTargetVDiskID())
-                || record.GetRunGuid() != record.GetLeaderRunGuid()
-                || !record.GetCookie() || !record.HasQuorumSnapshot()
+        const TVDiskLeaderToken token{source, record.GetTerm(), record.GetRunGuid()};
+        if (!CheckRequestHeader(record, source) || RemoteLeader->Token != token
                 || RemoteLeader->PeerActorId != ev->Sender
                 || RemoteLeader->ConnectionEpoch != ev->Cookie
                 || (RemoteLeader->ConnectionCookie
@@ -931,23 +869,17 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
             && message.ConnectionCookie == peer.ConnectionCookie;
     }
 
-    void HandleVoteResult(TPeer& peer, const TEvVDiskLeaderPeerMessage& message,
-            const TRequestVoteResult& result, const TActorContext& ctx) {
+    void HandleVoteResult(TPeer& peer, const TRequestVoteResult& result, const TActorContext& ctx) {
         if (!CampaignActive || Leader || !CanParticipate()) {
             return;
         }
         const auto& record = result.Record;
-        if (!peer.OutstandingVoteCookie || message.Cookie != peer.OutstandingVoteCookie
-                || record.GetProtocolVersion() != VDiskLeaderElectionProtocolVersion
-                || !peer.VDiskId.SameDisk(record.GetSourceVDiskID())
-                || !SelfVDiskId.SameDisk(record.GetTargetVDiskID())
-                || record.GetRunGuid() != peer.RemoteRunGuid
-                || record.GetCookie() != peer.OutstandingVoteCookie
+        if (!CheckReplyHeader(record, peer) || record.GetCookie() != peer.OutstandingVoteCookie
                 || record.GetTerm() != CurrentTerm) {
             return;
         }
         if (!record.HasState() || !record.HasStateSeq() || record.GetStateSeq() < peer.StateSeq
-                || !IsEligible(record.GetState()) || Info->IsFailRealmExcluded(peer.VDiskId.FailRealm)) {
+                || !IsEligible(peer.VDiskId, record.GetState())) {
             return;
         }
         peer.OutstandingVoteCookie = 0;
@@ -960,18 +892,13 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         EvaluateVotes(ctx);
     }
 
-    void HandleHeartbeatResult(TPeer& peer, const TEvVDiskLeaderPeerMessage& message,
-            const THeartbeatResult& result, const TActorContext& ctx) {
+    void HandleHeartbeatResult(TPeer& peer, const THeartbeatResult& result, const TActorContext& ctx) {
         if (!Leader) {
             return;
         }
         const auto& record = result.Record;
-        if (record.GetProtocolVersion() != VDiskLeaderElectionProtocolVersion
-                || !peer.VDiskId.SameDisk(record.GetSourceVDiskID())
-                || !SelfVDiskId.SameDisk(record.GetTargetVDiskID())
-                || record.GetRunGuid() != peer.RemoteRunGuid
+        if (!CheckReplyHeader(record, peer)
                 || record.GetTerm() != CurrentTerm || record.GetLeaderRunGuid() != RunGuid
-                || message.Cookie != record.GetCookie()
                 || !record.HasState() || !record.HasStateSeq()
                 || record.GetStateSeq() < peer.StateSeq) {
             return;
@@ -1007,9 +934,9 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
             return;
         }
         if (auto* result = dynamic_cast<TRequestVoteResult*>(ev->Get()->Event.get())) {
-            HandleVoteResult(*peer, *ev->Get(), *result, ctx);
+            HandleVoteResult(*peer, *result, ctx);
         } else if (auto* result = dynamic_cast<THeartbeatResult*>(ev->Get()->Event.get())) {
-            HandleHeartbeatResult(*peer, *ev->Get(), *result, ctx);
+            HandleHeartbeatResult(*peer, *result, ctx);
         }
     }
 
@@ -1020,8 +947,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         const auto& record = ev->Get()->Record;
         const TVDiskID source = VDiskIDFromVDiskID(record.GetSourceVDiskID());
         auto* peer = FindPeer(source);
-        if (record.GetProtocolVersion() != VDiskLeaderElectionProtocolVersion
-                || !peer || !IsCurrentMember(source) || !SelfVDiskId.SameDisk(record.GetTargetVDiskID())
+        if (!peer || !CheckRequestHeader(record, source)
                 || record.GetTerm() != CurrentTerm || record.GetLeaderRunGuid() != RunGuid
                 || !peer->LeaderConnected || record.GetRunGuid() != peer->RemoteRunGuid
                 || peer->IncomingActorId != ev->Sender
@@ -1059,28 +985,23 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         }
         if (ev->Get()->Status != NKikimrProto::OK) {
             if (pending.Operation == EMetadataOperation::VoteGrant) {
-                SendVoteResult(pending.ReplyTo, pending.VotedFor, pending.RequestCookie,
+                SendVoteResult(pending.ReplyTo, pending.Vote->Candidate, pending.RequestCookie,
                     pending.ReplyEnvelopeCookie, CurrentTerm, false, ctx);
             }
             ResetElectionTimeout(ctx);
             return;
         }
         CurrentTerm = pending.Term;
+        Vote = pending.Vote;
         if (pending.Operation == EMetadataOperation::LeaderAccept) {
-            HasVotedFor = false;
-            VotedFor = {};
-            CandidateRunGuid = 0;
             if (AcceptRemoteHeartbeat(*pending.Heartbeat, pending.ReplyTo, pending.ReplyEnvelopeCookie, ctx)) {
                 SendHeartbeatResult(*pending.Heartbeat, pending.ReplyTo, pending.ReplyEnvelopeCookie, ctx);
             }
             ResetElectionTimeout(ctx);
             return;
         }
-        HasVotedFor = true;
-        VotedFor = pending.VotedFor;
-        CandidateRunGuid = pending.CandidateRunGuid;
         if (pending.Operation == EMetadataOperation::VoteGrant) {
-            SendVoteResult(pending.ReplyTo, pending.VotedFor, pending.RequestCookie,
+            SendVoteResult(pending.ReplyTo, pending.Vote->Candidate, pending.RequestCookie,
                 pending.ReplyEnvelopeCookie, CurrentTerm, IsEligible(), ctx);
             ResetElectionTimeout(ctx);
             return;
@@ -1133,34 +1054,22 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         if (newInfo->GroupGeneration <= SelfVDiskId.GroupGeneration) {
             return;
         }
-        RemoveCurrentLeader(NKikimrBlobStorage::TEvVDiskLeaderElectionLeaderRemoved::GENERATION_CHANGED,
+        StepDown(NKikimrBlobStorage::TEvVDiskLeaderElectionLeaderRemoved::GENERATION_CHANGED,
             NKikimrBlobStorage::TEvVDiskLeaderElectionLeaderRemoved::GENERATION_CHANGED, ctx);
         Info = newInfo;
         SelfVDiskId = ev->Get()->NewVDiskId;
         Y_ABORT_UNLESS(SelfVDiskId == Info->GetVDiskId(TVDiskIdShort(SelfVDiskId)));
         ++TimeoutEpoch;
-        InvalidateCampaign();
-        RemoteLeader.reset();
         RemovedRemoteLeader.reset();
         ResetVotingState();
         GenerationDurable = false;
         RecoveryInvalid = false;
         for (auto& peer : Peers) {
-            peer.VDiskId = Info->GetVDiskId(peer.OrderNumber);
-            peer.Connected = false;
-            peer.RemoteRunGuid = 0;
-            peer.ConnectionEpoch = 0;
-            peer.ConnectionCookie = 0;
-            peer.RunGuidProbeAfterEpoch = std::nullopt;
-            peer.IncomingActorId = {};
-            peer.IncomingRunGuid = 0;
-            peer.IncomingConnectionEpoch = 0;
-            peer.IncomingConnectionCookie = 0;
-            peer.LeaderConnected = false;
-            peer.LeaseDeadline = {};
-            peer.StateSeq = 0;
-            peer.State.Clear();
-            peer.OutstandingHeartbeats.clear();
+            peer = TPeer{
+                .OrderNumber = peer.OrderNumber,
+                .VDiskId = Info->GetVDiskId(peer.OrderNumber),
+                .ActorId = peer.ActorId,
+            };
         }
         ResolveElectionState(ctx);
     }
@@ -1172,13 +1081,12 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         StateSeq = ev->Get()->StateSeq;
         State = std::move(ev->Get()->State);
         for (const auto& peer : Peers) {
-            ctx.Send(peer.ActorId, new TEvVDiskLeaderPeerUpdateState(StateSeq, State));
+            ctx.Send(peer.ActorId, new TEvVDiskLeaderUpdateState(StateSeq, State));
         }
         if (!IsEligible()) {
-            RemoveCurrentLeader(NKikimrBlobStorage::TEvVDiskLeaderElectionLeaderRemoved::STEP_DOWN,
+            StepDown(NKikimrBlobStorage::TEvVDiskLeaderElectionLeaderRemoved::STEP_DOWN,
                 NKikimrBlobStorage::TEvVDiskLeaderElectionLeaderRemoved::STEP_DOWN, ctx);
             ++TimeoutEpoch;
-            InvalidateCampaign();
             return;
         }
         if (Leader) {

@@ -53,18 +53,6 @@ class TestVDiskLeaderElectionRolling(RollingUpgradeAndDowngradeFixture):
         node.start()
         self._wait_for_readiness()
 
-    def roll(self):
-        nodes = list(self.cluster.nodes.values())
-        yield
-        for node in nodes:
-            logger.info("Upgrading node %s", node.node_id)
-            self._change_node_version(node, self.all_binary_paths[1], "logfile_upgraded_")
-            yield
-        for node in nodes:
-            logger.info("Downgrading node %s", node.node_id)
-            self._change_node_version(node, self.all_binary_paths[0], "logfile_downgraded_")
-            yield
-
     def setup_data(self):
         self.rows = []
         with ydb.QuerySessionPool(self.driver) as pool:
@@ -189,19 +177,18 @@ class TestVDiskLeaderElectionRolling(RollingUpgradeAndDowngradeFixture):
 
     def test_rolling_upgrade_and_downgrade_with_election_disabled(self):
         self.setup_data()
+        nodes = [*self.cluster.nodes.values(), *self.cluster.slots.values()]
         completed_steps = 0
         saw_all_current = False
         for _ in self.roll():
             self._exercise_io()
             self._assert_no_leader_gauges()
-            saw_all_current |= all(
-                node.binary_path == CURRENT_BINARY_PATH for node in self.cluster.nodes.values()
-            )
+            saw_all_current |= all(node.binary_path == CURRENT_BINARY_PATH for node in nodes)
             completed_steps += 1
 
-        assert completed_steps == 1 + 2 * len(self.cluster.nodes)
+        assert completed_steps == 1 + 2 * len(nodes)
         assert saw_all_current
-        assert all(node.binary_path != CURRENT_BINARY_PATH for node in self.cluster.nodes.values())
+        assert all(node.binary_path != CURRENT_BINARY_PATH for node in nodes)
 
     def test_activation_on_fully_upgraded_cluster(self):
         self.setup_data()

@@ -192,6 +192,17 @@ Y_UNIT_TEST(ExcludedRealmsDoNotContributeToMajority) {
     UNIT_ASSERT(HasVDiskLeaderQuorum(info, withAdditionalEligible));
 }
 
+Y_UNIT_TEST(FourRealmMirrorCanElectWithOneRealmOffline) {
+    const TBlobStorageGroupInfo info(TBlobStorageGroupInfo::TTopology(
+        TBlobStorageGroupType::ErasureMirror3dc, 4, 3, 1),
+        TBlobStorageGroupInfo::TDynamicInfo(TGroupId::Zero(), 1), "");
+    for (ui32 realm = 0; realm < 4; ++realm) {
+        const auto offline = MakeRealmDisks(info, realm, 3);
+        UNIT_ASSERT(HasVDiskLeaderQuorum(info, ~offline));
+        UNIT_ASSERT(!HasVDiskLeaderQuorum(info, offline));
+    }
+}
+
 Y_UNIT_TEST(RejectsTopologyMismatchAndInvalidDynamicState) {
     const auto info = MakeMirrorInfo(TGroupState::NORMAL,
         {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}, 3);

@@ -35,17 +35,17 @@ void CheckState(const google::protobuf::Any& any, EVDiskStatus status) {
 
 void Elect(TVDiskLeaderState& state, const TVDiskID& leaderId = SelfVDiskId, ui64 term = 3,
         ui64 leaderRunGuid = 100) {
-    state.Handle(TEvVDiskLeaderElected(leaderId, term, leaderRunGuid));
+    state.Handle(TEvVDiskLeaderElected({leaderId, term, leaderRunGuid}));
 }
 
 void ChangeQuorum(TVDiskLeaderState& state, ui64 epoch, std::vector<TVDiskID> connected, bool hasQuorum,
         const TVDiskID& leaderId = SelfVDiskId, ui64 term = 3, ui64 leaderRunGuid = 100) {
-    state.Handle(TEvVDiskLeaderQuorumChanged(leaderId, term, leaderRunGuid, epoch, std::move(connected), hasQuorum));
+    state.Handle(TEvVDiskLeaderQuorumChanged({leaderId, term, leaderRunGuid}, epoch, std::move(connected), hasQuorum));
 }
 
 void Remove(TVDiskLeaderState& state, const TVDiskID& leaderId = SelfVDiskId, ui64 term = 3,
         ui64 leaderRunGuid = 100) {
-    state.Handle(TEvVDiskLeaderRemoved(leaderId, term, leaderRunGuid,
+    state.Handle(TEvVDiskLeaderRemoved({leaderId, term, leaderRunGuid},
         NKikimrBlobStorage::TEvVDiskLeaderElectionLeaderRemoved::QUORUM_LOST));
 }
 

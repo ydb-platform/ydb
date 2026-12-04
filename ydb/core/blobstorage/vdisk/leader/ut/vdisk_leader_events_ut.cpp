@@ -36,7 +36,6 @@ Y_UNIT_TEST(HeartbeatRoundTrip) {
     record.SetRunGuid(100);
     record.SetCookie(200);
     record.SetTerm(3);
-    record.SetLeaderRunGuid(100);
     record.SetHeartbeatSeq(4);
     auto *snapshot = record.MutableQuorumSnapshot();
     snapshot->SetQuorumEpoch(5);

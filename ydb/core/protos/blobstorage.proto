@@ -757,7 +757,7 @@ message TEvVDiskLeaderElectionHeartbeat {
     optional fixed64 RunGuid = 4;
     optional fixed64 Cookie = 5;
     optional uint64 Term = 6;
-    optional fixed64 LeaderRunGuid = 7;
+    reserved 7;
     optional uint64 HeartbeatSeq = 8;
     optional TVDiskLeaderElectionQuorumSnapshot QuorumSnapshot = 9;
 }
@@ -784,7 +784,7 @@ message TEvVDiskLeaderElectionLeaderRemoved {
         HIGHER_TERM = 4;
         GENERATION_CHANGED = 5;
         LEADER_REPLACED = 6;
-        SHUTDOWN = 7;
+        reserved 7;
     }
 
     optional uint32 ProtocolVersion = 1;
@@ -793,8 +793,7 @@ message TEvVDiskLeaderElectionLeaderRemoved {
     optional fixed64 RunGuid = 4;
     optional fixed64 Cookie = 5;
     optional uint64 Term = 6;
-    optional fixed64 LeaderRunGuid = 7;
-    optional TVDiskLeaderElectionQuorumSnapshot QuorumSnapshot = 8;
+    reserved 7, 8;
     optional EReason Reason = 9 [default = UNKNOWN];
 }
 

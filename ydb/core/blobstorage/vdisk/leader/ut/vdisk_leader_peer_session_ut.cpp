@@ -259,9 +259,11 @@ Y_UNIT_TEST(ExactGenerationHelloConnectsAndCarriesState) {
     UNIT_ASSERT_VALUES_EQUAL(message->Get()->RunGuid, RemoteRunGuid);
     UNIT_ASSERT_VALUES_EQUAL(message->Get()->ConnectionEpoch, connected->Get()->ConnectionEpoch);
     UNIT_ASSERT_VALUES_EQUAL(message->Get()->ConnectionCookie, fixture.LastHello.GetCookie());
-    UNIT_ASSERT_VALUES_EQUAL(message->Get()->Cookie, 55u);
     UNIT_ASSERT_VALUES_EQUAL(message->Get()->Event->Type(),
         static_cast<ui32>(TEvBlobStorage::EvVDiskLeaderElectionRequestVoteResult));
+    const auto& forwarded = static_cast<TEvBlobStorage::TEvVDiskLeaderElectionRequestVoteResult&>(
+        *message->Get()->Event);
+    UNIT_ASSERT_VALUES_EQUAL(forwarded.Record.GetCookie(), 55u);
 }
 
 Y_UNIT_TEST(FrontActorOnTargetNodeCanCompleteReadiness) {
@@ -427,7 +429,7 @@ Y_UNIT_TEST(SameTargetGenerationChangeResetsAndUsesUpdatedState) {
     auto newInfo = MakeInfo(2, fixture.Target, fixture.Parent.NodeId());
     const TVDiskID newSelf = newInfo->GetVDiskId(0);
     fixture.Runtime.Send(fixture.Peer, fixture.Parent,
-        new TEvVDiskLeaderPeerUpdateState(9, MakeState(NKikimrBlobStorage::EVDiskStatus::INIT_PENDING)));
+        new TEvVDiskLeaderUpdateState(9, MakeState(NKikimrBlobStorage::EVDiskStatus::INIT_PENDING)));
     fixture.Runtime.SendAsync(new IEventHandle(fixture.Peer, fixture.Parent,
         new TEvVGenerationChange(newSelf, newInfo)));
     auto disconnected = fixture.Runtime.GrabEdgeEventRethrow<TEvVDiskLeaderVDiskDisconnected>(

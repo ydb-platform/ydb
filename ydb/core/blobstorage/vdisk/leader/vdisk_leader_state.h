@@ -11,14 +11,6 @@
 
 namespace NKikimr {
 
-struct TVDiskLeaderToken {
-    TVDiskID LeaderId;
-    ui64 Term = 0;
-    ui64 LeaderRunGuid = 0;
-
-    bool operator==(const TVDiskLeaderToken&) const = default;
-};
-
 struct TVDiskLeaderVDiskState {
     TVDiskID VDiskId;
     bool Connected = false;
@@ -49,7 +41,7 @@ public:
 
     void Handle(const TEvVDiskLeaderElected& ev) {
         // Terms are generation-scoped; only a newer token from the current generation can replace the latest one.
-        const auto token = GetToken(ev);
+        const auto& token = ev.Token;
         if (!IsCurrentGeneration(token.LeaderId)
                 || (LastLeaderToken && !IsNewer(token, *LastLeaderToken))) {
             return;
@@ -60,7 +52,7 @@ public:
     }
 
     void Handle(const TEvVDiskLeaderRemoved& ev) {
-        if (!Snapshot.LeaderToken || *Snapshot.LeaderToken != GetToken(ev)) {
+        if (Snapshot.LeaderToken != ev.Token) {
             return;
         }
         Snapshot = {};
@@ -68,7 +60,7 @@ public:
 
     void Handle(const TEvVDiskLeaderQuorumChanged& ev) {
         // Equal and older epochs are duplicates or stale snapshots and never replace the current one.
-        if (!Snapshot.LeaderToken || *Snapshot.LeaderToken != GetToken(ev)
+        if (Snapshot.LeaderToken != ev.Token
                 || ev.QuorumEpoch <= Snapshot.QuorumEpoch) {
             return;
         }
@@ -122,11 +114,6 @@ public:
     }
 
 private:
-    template<typename T>
-    static TVDiskLeaderToken GetToken(const T& ev) {
-        return {ev.LeaderId, ev.Term, ev.LeaderRunGuid};
-    }
-
     static bool IsNewer(const TVDiskLeaderToken& candidate, const TVDiskLeaderToken& current) {
         return std::tie(candidate.LeaderId.GroupGeneration, candidate.Term)
             > std::tie(current.LeaderId.GroupGeneration, current.Term);
@@ -137,8 +124,7 @@ private:
     }
 
     bool IsCurrentGeneration(const TVDiskID& vdiskId) const {
-        return vdiskId.GroupID == SelfVDiskId.GroupID
-            && vdiskId.GroupGeneration == SelfVDiskId.GroupGeneration;
+        return vdiskId.SameGroupAndGeneration(SelfVDiskId);
     }
 
     TVDiskLeaderVDiskState* FindCurrentRecord(const TVDiskID& vdiskId, ui64 runGuid, ui64 connectionEpoch) {

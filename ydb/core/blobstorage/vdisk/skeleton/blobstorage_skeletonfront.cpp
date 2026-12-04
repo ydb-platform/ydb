@@ -16,6 +16,7 @@
 #include <ydb/core/blobstorage/vdisk/common/vdisk_pdisk_error.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_pdiskctx.h>
 #include <ydb/core/blobstorage/vdisk/leader/vdisk_leader_events.h>
+#include <ydb/core/blobstorage/vdisk/leader/vdisk_leader_quorum.h>
 #include <ydb/core/blobstorage/vdisk/skeleton/skeleton_events.h>
 #include <ydb/core/blobstorage/vdisk/scrub/scrub_actor.h>
 #include <ydb/core/blobstorage/vdisk/repl/blobstorage_repl.h>
@@ -755,6 +756,7 @@ namespace NKikimr {
         TVDiskIncarnationGuid VDiskIncarnationGuid;
         bool HasUnreadableBlobs = false;
         NKikimrBlobStorage::EVDiskStatus CurrentVDiskStatus = NKikimrBlobStorage::INIT_PENDING;
+        bool LeaderElectionStarted = false;
         bool OnlyPhantomsRemain = false; // as reported by Skeleton along with the VDisk status
         TInstant LastSanitizeTime = TInstant::Zero();
         TInstant LastSanitizeWithErrorTime = TInstant::Zero();
@@ -936,6 +938,7 @@ namespace NKikimr {
                 switch (msg->Phase) {
                     case TEvFrontRecoveryStatus::LocalRecoveryDone:
                     {
+                        LeaderElectionStarted = msg->LeaderElectionStarted;
                         Become(&TThis::StateSyncGuidRecoveryInProgress);
                         TBlobStorageGroupType type = (GInfo ? GInfo->Type : TErasureType::ErasureNone);
                         VCtx->UpdateCostModel(std::make_unique<TCostModel>(msg->Dsk->SeekTimeUs, msg->Dsk->ReadSpeedBps,
@@ -1824,12 +1827,8 @@ namespace NKikimr {
                 NKikimrProto::EReplyStatus status, const TString& /*errorReason*/, TInstant /*now*/,
                 const std::optional<NBackpressure::TMessageId>& expectedMsgId = std::nullopt) {
             const ui32 flags = IEventHandle::MakeFlags(ev->GetChannel(), 0);
-            const bool leaderElectionUsable = status == NKikimrProto::OK
-                && AppData(ctx)->FeatureFlags.GetEnableVDiskLeaderElection()
-                && !Config->BaseInfo.DonorMode && !Config->BaseInfo.ReadOnly
-                && !GInfo->IsFailRealmExcluded(SelfVDiskId.FailRealm)
-                && (CurrentVDiskStatus == NKikimrBlobStorage::READY
-                    || CurrentVDiskStatus == NKikimrBlobStorage::REPLICATING);
+            const bool leaderElectionUsable = status == NKikimrProto::OK && LeaderElectionStarted
+                && IsVDiskLeaderElectionEligible(*GInfo, SelfVDiskId, CurrentVDiskStatus);
             auto res = std::make_unique<TEvBlobStorage::TEvVCheckReadinessResult>(status,
                 Config->BlobHeaderMode == EBlobHeaderMode::XXH3_64BIT_HEADER,
                 leaderElectionUsable ? VDiskLeaderElectionProtocolVersion : 0);

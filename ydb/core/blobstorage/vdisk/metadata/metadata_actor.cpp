@@ -20,6 +20,7 @@ class TMetadataActor : public TActor<TMetadataActor> {
     };
 
     ui64 CurEntryPointLsn = 0;
+    ui64 DeferredCutLsn = 0;
     std::deque<TPendingCommit> PendingCommits;
     bool CommitInFlight = false;
     std::optional<TPendingCommit> InFlightCommit;
@@ -35,8 +36,6 @@ class TMetadataActor : public TActor<TMetadataActor> {
             if (InFlightCommit->ElectionState) {
                 MetadataEntryPoint.MutableElection()->CopyFrom(*InFlightCommit->ElectionState);
             }
-        } else {
-            InFlightCommit = std::nullopt;
         }
 
         NPDisk::TCommitRecord commitRecord;
@@ -83,20 +82,24 @@ class TMetadataActor : public TActor<TMetadataActor> {
                     inFlightCommit->Cookie);
             }
             Send(LogCtx->LogCutterId, new TEvVDiskCutLog(TEvVDiskCutLog::Metadata, CurEntryPointLsn));
-            if (!PendingCommits.empty()) {
+            if (!PendingCommits.empty() || CurEntryPointLsn < DeferredCutLsn) {
                 WriteEntryPoint();
             }
         }
     }
 
     void Handle(NPDisk::TEvCutLog::TPtr& ev) {
-        if (!LogCtx->WriteMetadata) {
+        const ui64 lsn = ev->Get()->FreeUpToLsn;
+        if (!LogCtx->WriteMetadata || CurEntryPointLsn >= lsn) {
             return;
         }
 
-        if (CurEntryPointLsn < ev->Get()->FreeUpToLsn) {
-            WriteEntryPoint();
+        // An election write may already have its LSN when PDisk requests a later cut.
+        // Keep the highest such request until a subsequent entry point covers it.
+        if ((InFlightCommit && InFlightCommit->ElectionState) || CurEntryPointLsn < DeferredCutLsn) {
+            DeferredCutLsn = Max(DeferredCutLsn, lsn);
         }
+        WriteEntryPoint();
     }
 
     void HandlePoison(TEvents::TEvPoisonPill::TPtr& /*ev*/, const TActorContext& /*ctx*/) {

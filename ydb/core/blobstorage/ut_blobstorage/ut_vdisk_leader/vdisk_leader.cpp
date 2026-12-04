@@ -88,12 +88,12 @@ public:
         return result;
     }
 
-    std::optional<TVDiskLeaderToken> WaitForLeader(const std::unordered_set<ui32>& skipped = {}) {
+    std::optional<TVDiskLeaderToken> WaitForLeader(const std::unordered_set<ui32>& skipped = {}, ui64 minTerm = 0) {
         std::optional<TVDiskLeaderToken> leader;
         WaitUntil([&] {
             leader.reset();
             for (const auto& snapshot : GetSnapshots(skipped)) {
-                if (!snapshot->LeaderToken || !snapshot->HasQuorum) {
+                if (!snapshot->LeaderToken || !snapshot->HasQuorum || snapshot->LeaderToken->Term < minTerm) {
                     return false;
                 }
                 if (leader && *leader != *snapshot->LeaderToken) {
@@ -315,6 +315,26 @@ Y_UNIT_TEST(HealthyElectionCollectsReadyStates) {
     UNIT_ASSERT_VALUES_EQUAL(test.CheckReadiness(leaderOrder), VDiskLeaderElectionProtocolVersion);
 }
 
+Y_UNIT_TEST(PDiskErrorClearsLeaderCountersWhileTheNodeIsRunning) {
+    TLeaderTest test;
+    const auto oldLeader = test.WaitForLeader();
+    const ui32 order = test.GetLeaderOrder();
+    UNIT_ASSERT_VALUES_EQUAL(test.GetLeaderCounters(order).IsLeader, 1u);
+    ui32 nodeId, pdiskId;
+    std::tie(nodeId, pdiskId, std::ignore) = DecomposeVDiskServiceId(test.Info->GetActorId(order));
+    test.Env.Runtime->Send(new IEventHandle(EvBecomeError, 0, MakeBlobStoragePDiskID(nodeId, pdiskId),
+        {}, nullptr, 0), nodeId);
+
+    test.WaitUntil([&] { return !test.CheckReadiness(order); }, "The failed VDisk must leave ready state");
+    const auto replacement = test.WaitForLeader({order}, oldLeader->Term + 1);
+    UNIT_ASSERT(replacement->LeaderId != test.Info->GetVDiskId(order));
+    const auto counters = test.GetLeaderCounters(order);
+    UNIT_ASSERT_VALUES_EQUAL(counters.IsLeader, 0u);
+    UNIT_ASSERT_VALUES_EQUAL(counters.HasQuorum, 0u);
+    UNIT_ASSERT_VALUES_EQUAL(counters.Term, 0u);
+    UNIT_ASSERT_VALUES_EQUAL(counters.ConnectedPeers, 0u);
+}
+
 Y_UNIT_TEST(LeaderRestartReelectsAndRejoins) {
     TLeaderTest test;
     test.Settle();
@@ -322,16 +342,8 @@ Y_UNIT_TEST(LeaderRestartReelectsAndRejoins) {
     const ui32 oldLeaderOrder = test.GetLeaderOrder();
     test.Stop(oldLeaderOrder);
 
-    test.WaitUntil([&] {
-        for (const auto& snapshot : test.GetSnapshots()) {
-            if (!snapshot->LeaderToken || snapshot->LeaderToken->LeaderId == oldLeader->LeaderId
-                    || snapshot->LeaderToken->Term <= oldLeader->Term || !snapshot->HasQuorum) {
-                return false;
-            }
-        }
-        return true;
-    }, "The remaining VDisks must elect a newer leader after the old leader stops");
-    const auto newLeader = test.WaitForLeader();
+    const auto newLeader = test.WaitForLeader({}, oldLeader->Term + 1);
+    UNIT_ASSERT(newLeader->LeaderId != oldLeader->LeaderId);
     test.Start(oldLeaderOrder);
     const auto stable = test.WaitForLeader();
     UNIT_ASSERT(*stable == *newLeader);

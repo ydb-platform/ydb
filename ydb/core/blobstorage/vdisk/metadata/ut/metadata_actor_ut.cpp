@@ -1,5 +1,6 @@
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk.h>
+#include <ydb/core/blobstorage/vdisk/common/blobstorage_dblogcutter.h>
 #include <ydb/core/blobstorage/vdisk/metadata/metadata_actor.h>
 #include <ydb/core/testlib/actors/test_runtime.h>
 #include <ydb/core/testlib/basics/appdata.h>
@@ -178,6 +179,34 @@ Y_UNIT_TEST(CutOnlyWriteDoesNotAcknowledgeQueuedElection) {
     auto done = fixture.GrabDone(sender);
     UNIT_ASSERT_VALUES_EQUAL(done->Get()->Status, NKikimrProto::OK);
     UNIT_ASSERT_VALUES_EQUAL(done->Cookie, 1001u);
+}
+
+Y_UNIT_TEST(CutDuringElectionWriteReachesRequestedLsn) {
+    TMetadataActorFixture fixture(true);
+    const auto sender = fixture.Runtime.AllocateEdgeActor();
+    fixture.Send(sender, new TEvCommitVDiskMetadata(MakeElectionState(5, 100)), 1001);
+    auto election = fixture.GrabLog();
+    const ui64 lsn = election->Get()->Lsn;
+    for (ui64 cut : {lsn + 1, lsn}) {
+        fixture.Runtime.Send(fixture.MetadataActorId, fixture.LogCutterId,
+            new NPDisk::TEvCutLog(1, 0, cut, 0, 0, 0, 0));
+    }
+    fixture.AssertNoEvents(fixture.LoggerId);
+
+    fixture.Complete(election);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.GrabDone(sender)->Cookie, 1001u);
+    auto first = fixture.Runtime.GrabEdgeEventRethrow<TEvVDiskCutLog>(fixture.LogCutterId, TDuration::Seconds(5));
+    UNIT_ASSERT(first);
+    UNIT_ASSERT_VALUES_EQUAL(first->Get()->LastKeepLsn, lsn);
+    auto next = fixture.GrabLog();
+    UNIT_ASSERT(next);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Decode(next).GetElection().GetCurrentTerm(), 5u);
+    fixture.Complete(next);
+    auto last = fixture.Runtime.GrabEdgeEventRethrow<TEvVDiskCutLog>(fixture.LogCutterId, TDuration::Seconds(5));
+    UNIT_ASSERT(last);
+    UNIT_ASSERT(last->Get()->LastKeepLsn >= lsn + 1);
+    fixture.AssertNoEvents(fixture.LoggerId);
+    fixture.AssertNoEvents(sender);
 }
 
 Y_UNIT_TEST(EmptyStartupCommitKeepsExistingBehavior) {

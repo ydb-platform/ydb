@@ -200,11 +200,24 @@ TReplicationDescription::TReplicationDescription(const Ydb::Replication::Describ
             default:
                 break;
             }
+            using EObjectKind = TSchemaSyncObject::EKind;
+            EObjectKind kind = EObjectKind::Unspecified;
+            switch (object.kind()) {
+            case Ydb::Replication::DescribeReplicationResult::SchemaSync::Object::KIND_TABLE:
+                kind = EObjectKind::Table;
+                break;
+            case Ydb::Replication::DescribeReplicationResult::SchemaSync::Object::KIND_TOPIC:
+                kind = EObjectKind::Topic;
+                break;
+            default:
+                break;
+            }
             schemaSync.Objects.push_back(TSchemaSyncObject{
                 .SrcPath = object.source_path(),
                 .DstPath = object.destination_path(),
                 .State = state,
                 .Issues = IssuesFromMessage(object.issues()),
+                .Kind = kind,
             });
         }
         schemaSync.NotReplicated.assign(from.not_replicated().begin(), from.not_replicated().end());

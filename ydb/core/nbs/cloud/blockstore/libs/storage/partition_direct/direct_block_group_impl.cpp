@@ -30,6 +30,8 @@ namespace {
 constexpr auto DefaultOracleThinkInterval = TDuration::Seconds(1);
 constexpr size_t MinLockedDDiskSessionsToStart =
     QuorumDirectBlockGroupHostCount;
+constexpr TDuration MinListRetryDelay = TDuration::MilliSeconds(100);
+constexpr TDuration MaxListRetryDelay = TDuration::Seconds(10);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -208,6 +210,7 @@ TDirectBlockGroup::TDirectBlockGroup(
           dbgConnectionsConfigGeneration)
     , Oracle(StorageConfig, this, hostHealths)
     , Counters(std::move(counters))
+    , ListRetryDelay(MinListRetryDelay, MaxListRetryDelay)
 {
     Y_ABORT_UNLESS(IsSupportedBlockSize(BlockSize));
     Y_ASSERT(pbufferIds.size() == ddisksIds.size());
@@ -1680,7 +1683,7 @@ void TDirectBlockGroup::DoEstablishConnections()
         DoEstablishConnection(i, EConnectionType::PBuffer);
     }
 
-    DoListPBuffers();
+    DoListPBuffers(THostMask::MakeAll(Connections.GetSlotCount()));
 }
 
 void TDirectBlockGroup::DoEstablishConnection(
@@ -1979,6 +1982,11 @@ TString TDirectBlockGroup::ValidateRemoveHost(THostIndex hostIndex) const
         }
     }
 
+    // Before the restore is published the drain check below sees no records.
+    if (!RestoredPBuffersPromise.HasValue()) {
+        return "the PBuffer restore is not finished";
+    }
+
     if (GetPBuffersUsage(hostIndex).Size != 0) {
         return "the removed host's pbuffer is not drained";
     }
@@ -1986,11 +1994,16 @@ TString TDirectBlockGroup::ValidateRemoveHost(THostIndex hostIndex) const
     return {};
 }
 
-void TDirectBlockGroup::DoListPBuffers()
+void TDirectBlockGroup::DoListPBuffers(THostMask hosts)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+
+    if (BlockedGenerationDetected) {
+        return;   // the tablet generation is stale, suicide in progress
+    }
+
     THostMask hostsToList;
-    for (THostIndex host = 0; host < Connections.GetSlotCount(); ++host) {
+    for (const auto host: hosts) {
         if (!Connections.IsSlotDead(host)) {
             hostsToList.Set(host);
         }
@@ -2020,19 +2033,41 @@ void TDirectBlockGroup::OnPBuffersListed(
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
-    for (const auto& [hostIndex, metaVector]: response.Meta) {
+    if (BlockedGenerationDetected) {
+        return;   // the tablet generation is stale, suicide in progress
+    }
+
+    for (const auto& [hostIndex, metaVector]: response.ListOk) {
         for (const auto& meta: metaVector) {
-            auto& restoredPBuffer = RestoredPBuffers[meta.VChunkIndex];
-            if (HasError(response.Error)) {
-                restoredPBuffer.Error = response.Error;
-            }
-            restoredPBuffer.Meta.push_back(
+            RestoredPBuffers[meta.VChunkIndex].Meta.push_back(
                 {.PBufferKey = meta.PBufferKey,
                  .Range = meta.Range,
                  .HostIndex = hostIndex});
         }
     }
-    RestoredPBuffersPromise.SetValue();
+
+    if (response.ListFailed.Empty()) {
+        RestoredPBuffersPromise.SetValue();
+        return;
+    }
+
+    LOG_WARN(
+        *ActorSystem,
+        NKikimrServices::NBS_PARTITION,
+        "%s PBuffer list failed on %s",
+        LogTitle.GetWithTime().c_str(),
+        response.ListFailed.Print().c_str());
+
+    // A failed list may hide a copy, so the list is published only after the
+    // failed hosts answer.
+    Schedule(
+        ListRetryDelay.GetDelayAndIncrease(),
+        [weakSelf = weak_from_this(), hosts = response.ListFailed]()
+        {
+            if (auto self = weakSelf.lock()) {
+                self->DoListPBuffers(hosts);
+            }
+        });
 }
 
 void TDirectBlockGroup::DoRestore(

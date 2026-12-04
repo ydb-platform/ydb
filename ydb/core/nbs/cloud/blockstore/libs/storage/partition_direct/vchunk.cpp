@@ -616,6 +616,7 @@ void TVChunk::DoStop()
     }
 
     Stopped = true;
+    StopRequested.SetValue();
 
     if (Copiers.empty()) {
         OnStopped();
@@ -666,6 +667,11 @@ void TVChunk::DoReadBlocksLocal(
     }
 
     WaitForDirtyMapReady();
+    if (Stopped) {
+        promise.SetValue(
+            TReadBlocksLocalResponse{.Error = MakeVChunkStoppedError()});
+        return;
+    }
 
     TReadHint readHint;
     {
@@ -771,6 +777,11 @@ void TVChunk::DoWriteBlocksLocal(std::shared_ptr<TWriteRequestBundle> bundle)
     }
 
     WaitForDirtyMapReady();
+    if (Stopped) {
+        bundle->SendFinalReply(
+            TWriteBlocksLocalResponse{.Error = MakeVChunkStoppedError()});
+        return;
+    }
 
     // Mint the record id and register the write as inflight on the same
     // executor thread, so the cleanup watermark covers it from the moment of
@@ -1583,8 +1594,9 @@ THostMask TVChunk::GetUnnecessaryDDisksForDemote() const
 void TVChunk::WaitForDirtyMapReady()
 {
     if (!DirtyMapReady.HasValue()) {
-        const auto dirtyMapReadyFuture = DirtyMapReady.GetFuture();
-        Executor->WaitFor(dirtyMapReadyFuture);
+        const auto readyOrStopped =
+            WaitAny(DirtyMapReady.GetFuture(), StopRequested.GetFuture());
+        Executor->WaitFor(readyOrStopped);
     }
 }
 

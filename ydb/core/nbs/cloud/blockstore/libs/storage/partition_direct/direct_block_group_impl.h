@@ -20,6 +20,7 @@
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/storage_transport/ddisk_helpers.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/storage_transport/storage_transport.h>
 
+#include <ydb/core/nbs/cloud/storage/core/libs/common/backoff_delay_provider.h>
 #include <ydb/core/nbs/cloud/storage/core/libs/common/error_utils.h>
 #include <ydb/core/nbs/cloud/storage/core/libs/common/scheduler.h>
 #include <ydb/core/nbs/cloud/storage/core/libs/coroutine/public.h>
@@ -226,7 +227,7 @@ private:
         return InitialReadyPromise.HasValue();
     }
 
-    void DoListPBuffers();
+    void DoListPBuffers(THostMask hosts);
     void OnPBuffersListed(const TAggregatedListPBufferResponse& response);
 
     void OnWriteBlocksToManyPBuffersResponse(
@@ -330,6 +331,7 @@ private:
     THashMap<ui32, TDBGRestoreResponse> RestoredPBuffers;
     NThreading::TPromise<void> RestoredPBuffersPromise =
         NThreading::NewPromise();
+    TBackoffDelayProvider ListRetryDelay;
 };
 
 }   // namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect

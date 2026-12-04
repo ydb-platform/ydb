@@ -67,20 +67,28 @@ void TRestoreRequestExecutor::OnResponse(
     TListPBufferResponse response)
 {
     if (HasError(response.Error)) {
-        // TODO(#55521): Retry failed lists; publish after all hosts succeed.
-        Reply(response.Error);
-        return;
+        LOG_WARN(
+            *ActorSystem,
+            NKikimrServices::NBS_PARTITION,
+            "TRestoreRequestExecutor. List of host %u failed: %s",
+            static_cast<ui32>(hostIndex),
+            FormatError(response.Error).Quote().c_str());
+
+        Response->ListFailed.Set(hostIndex);
+    } else {
+        Response->ListOk[hostIndex] = std::move(response.Meta);
     }
 
-    Response->Meta[hostIndex] = std::move(response.Meta);
-    if (Response->Meta.size() == HostsToList.Count()) {
-        Reply(MakeError(S_OK));
+    // A failed host does not end the list, the other hosts still answer.
+    const size_t answered =
+        Response->ListOk.size() + Response->ListFailed.Count();
+    if (answered == HostsToList.Count()) {
+        Reply();
     }
 }
 
-void TRestoreRequestExecutor::Reply(NProto::TError error)
+void TRestoreRequestExecutor::Reply()
 {
-    Response->Error = std::move(error);
     Promise.TrySetValue(std::move(*Response));
 }
 

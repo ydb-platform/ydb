@@ -1,5 +1,6 @@
 #include "blobstorage_pdisk_ut_actions.h"
 #include <ydb/core/util/lz4_data_generator.h>
+#include <util/system/unaligned_mem.h>
 
 namespace NKikimr {
 
@@ -791,12 +792,13 @@ void TTestChunkDelete2::TestFSM(const TActorContext &ctx) {
         TEST_RESPONSE(EvYardInitResult, OK);
         ASSERT_YTHROW(LastResponse.StartingPoints.size() == 1,
             "Unexpected starting points size =" << LastResponse.StartingPoints.size());
-        ASSERT_YTHROW(LastResponse.StartingPoints.begin()->second.Data.size() == sizeof(ui32),
-            "Unexpected data size = " << LastResponse.StartingPoints.begin()->second.Data.size());
-        ReservedChunks.resize(3);
-        for (ui32 i = 0; i < ReservedChunks.size(); ++i) {
-            ReservedChunks[i] = ((ui32*)LastResponse.StartingPoints.begin()->second.Data.data())[i];
-        }
+        const auto& data = LastResponse.StartingPoints.begin()->second.Data;
+        ASSERT_YTHROW(data.size() == sizeof(ui32), "Unexpected starting point size = " << data.size());
+        const ui32 survivingChunk = ReadUnaligned<ui32>(data.data());
+        ASSERT_YTHROW(LastResponse.OwnedChunks.size() == 1,
+            "Expected one owned chunk, got " << LastResponse.OwnedChunks.size());
+        ASSERT_YTHROW(LastResponse.OwnedChunks.front() == survivingChunk,
+            "Expected chunk " << survivingChunk << " from the starting point, got " << LastResponse.OwnedChunks.front());
         Owner = LastResponse.Owner;
         OwnerRound = LastResponse.OwnerRound;
         VERBOSE_COUT(" Sending TEvChunkReserve");

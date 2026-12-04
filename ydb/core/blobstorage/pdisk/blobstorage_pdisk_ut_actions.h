@@ -1022,7 +1022,6 @@ class TTestChunkDelete2 : public TBaseTest {
     NPDisk::TOwnerRound OwnerRound;
     TRcBuf CommitData;
     TString ChunkData;
-    TVector<ui32> ReservedChunks;
 
     void TestFSM(const TActorContext &ctx);
 public:

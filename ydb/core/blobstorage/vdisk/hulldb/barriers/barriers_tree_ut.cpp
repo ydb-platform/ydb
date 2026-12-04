@@ -27,13 +27,6 @@ namespace NKikimr {
                 Cache3 = TIngressCache::Create(Info.PickTopology(), vdisk3);
             }
 
-            void Write(NBarriers::TTree &tree, const TKeyBarrier &key, ui32 collectGen, ui32 collectStep) {
-                for (const auto &x : {Cache0, Cache1, Cache2, Cache3}) {
-                    TMemRecBarrier memRec(collectGen, collectStep, TBarrierIngress(x.Get()));
-                    tree.Update(true, key, memRec);
-                }
-            }
-
             void Write(NBarriers::TMemView &memView, const TKeyBarrier &key, ui32 collectGen, ui32 collectStep) {
                 for (const auto &x : {Cache0, Cache1, Cache2, Cache3}) {
                     TMemRecBarrier memRec(collectGen, collectStep, TBarrierIngress(x.Get()));
@@ -62,24 +55,21 @@ namespace NKikimr {
         };
 
         Y_UNIT_TEST(Tree) {
-            TBlobStorageGroupInfo info(TBlobStorageGroupType::Erasure4Plus2Block, 1, 4);
-            TVDiskID vdisk0(0, 1, 0, 0 /*domain*/, 0 /*vdisk*/);
-            TIngressCachePtr cache0 = TIngressCache::Create(info.PickTopology(), vdisk0);
-            NBarriers::TTree tree(cache0, true);
             TWriter writer;
+            NBarriers::TMemView memView(writer.GetCache0(), true, true);
             TMaybe<NBarriers::TCurrentBarrier> soft;
             TMaybe<NBarriers::TCurrentBarrier> hard;
 
             const ui64 tabletId = 893475;
             const ui32 channel = 4;
 
-            writer.Write(tree, TKeyBarrier(tabletId, channel, 15, 1, false), 14, 100);
-            writer.Write(tree, TKeyBarrier(tabletId, channel, 15, 2, false), 14, 200);
-            tree.GetBarrier(tabletId, channel, soft, hard);
+            writer.Write(memView, TKeyBarrier(tabletId, channel, 15, 1, false), 14, 100);
+            writer.Write(memView, TKeyBarrier(tabletId, channel, 15, 2, false), 14, 200);
+            memView.GetSnapshot().GetBarrier(tabletId, channel, soft, hard);
             UNIT_ASSERT(soft && *soft == NBarriers::TCurrentBarrier(15, 2, 14, 200));
 
-            writer.Write(tree, TKeyBarrier(tabletId, channel, 15, 3, true), Max<ui32>(), Max<ui32>());
-            tree.GetBarrier(tabletId, channel, soft, hard);
+            writer.Write(memView, TKeyBarrier(tabletId, channel, 15, 3, true), Max<ui32>(), Max<ui32>());
+            memView.GetSnapshot().GetBarrier(tabletId, channel, soft, hard);
             UNIT_ASSERT(soft && soft->IsDead() && hard && hard->IsDead());
         }
 
@@ -213,28 +203,24 @@ namespace NKikimr {
 
             const ui64 deletedTablet1 = 100;
             const ui64 deletedTablet2 = 200;
-            const ui64 aliveTablet = 300;
+            const ui64 deletedTablet3 = 176;
+            const ui64 aliveTablet = 242; // shares a shard with deletedTablet1 and deletedTablet3
             const ui32 channel = 4;
+            const ui64 tabletIds[] = {deletedTablet1, deletedTablet2, deletedTablet3, aliveTablet};
+            const THashSet<ui64> deletedTablets{deletedTablet1, deletedTablet2, deletedTablet3};
 
-            for (ui64 tabletId : {deletedTablet1, deletedTablet2, aliveTablet}) {
+            for (ui64 tabletId : tabletIds) {
                 writer.Write(memView, TKeyBarrier(tabletId, channel, 15, 1, false), 14, 100);
             }
             const auto beforeChannelDeletion = memView.GetSnapshot();
             writer.Write(memView, TKeyBarrier(deletedTablet1, channel, 15, 2, true), Max<ui32>(), Max<ui32>());
             const auto beforeTabletDeletion = memView.GetSnapshot();
 
-            memView.MarkTabletsDeleted({deletedTablet1, deletedTablet2});
-            // marking the same tablets again must be a no-op
-            memView.MarkTabletsDeleted({deletedTablet1, deletedTablet2});
-
-            const auto snap = memView.GetSnapshot();
-            beforeChannelDeletion.GetBarrier(deletedTablet1, channel, soft, hard);
-            UNIT_ASSERT(soft && *soft == NBarriers::TCurrentBarrier(15, 1, 14, 100) && hard.Empty());
-
             const TMemRecLogoBlob blobMemRec;
+            const TKeyLogoBlob aliveBlobBelowBarrier(TLogoBlobID(aliveTablet, 14, 99, channel, 100, 0));
             const auto checkSnapshot = [&](const NBarriers::TMemViewSnap &snapshot, bool tabletsDeleted) {
                 const NGcOpt::TBarriersEssence essence(snapshot, writer.GetGType());
-                for (ui64 tabletId : {deletedTablet1, deletedTablet2, aliveTablet}) {
+                for (ui64 tabletId : tabletIds) {
                     const bool tabletDeleted = tabletsDeleted && tabletId != aliveTablet;
                     UNIT_ASSERT_VALUES_EQUAL(snapshot.IsTabletDeleted(tabletId), tabletDeleted);
                     snapshot.GetBarrier(tabletId, channel, soft, hard);
@@ -249,27 +235,47 @@ namespace NKikimr {
                     UNIT_ASSERT_VALUES_EQUAL(essence.Keep(blob, blobMemRec, {}, false, true).KeepIndex,
                         !tabletDeleted && tabletId != deletedTablet1);
                 }
+                UNIT_ASSERT(!essence.Keep(aliveBlobBelowBarrier, blobMemRec, {}, false, true).KeepData);
             };
+
+            memView.MarkTabletsDeleted(deletedTablets);
+            const auto afterTabletDeletion = memView.GetSnapshot();
+            beforeChannelDeletion.GetBarrier(deletedTablet1, channel, soft, hard);
+            UNIT_ASSERT(soft && *soft == NBarriers::TCurrentBarrier(15, 1, 14, 100) && hard.Empty());
             checkSnapshot(beforeTabletDeletion, false);
-            checkSnapshot(snap, true);
+            checkSnapshot(afterTabletDeletion, true);
+
+            memView.MarkTabletsDeleted(deletedTablets);
+            checkSnapshot(memView.GetSnapshot(), true);
         }
 
-        Y_UNIT_TEST(MarkTabletDeletedIgnoresLaterBarriers) {
+        Y_UNIT_TEST_TWIN(LateBarrierAfterTabletDeletion, dropBarriers) {
             TWriter writer;
-            NBarriers::TTree tree(writer.GetCache0(), true);
+            NBarriers::TMemView memView(writer.GetCache0(), true, dropBarriers);
             TMaybe<NBarriers::TCurrentBarrier> soft;
             TMaybe<NBarriers::TCurrentBarrier> hard;
 
             const ui64 tabletId = 42;
             const ui32 channel = 1;
 
-            tree.MarkTabletDeleted(tabletId);
-            UNIT_ASSERT(tree.IsTabletDeleted(tabletId));
-            writer.Write(tree, TKeyBarrier(tabletId, channel, 1, 1, false), 1, 1);
-            // the barrier is dropped on arrival rather than indexed, so the tree stays empty for it
-            tree.GetBarrier(tabletId, channel, soft, hard);
+            memView.MarkTabletDeleted(tabletId);
+            const auto beforeBarrier = memView.GetSnapshot();
+            memView.MarkTabletDeleted(tabletId);
+            writer.Write(memView, TKeyBarrier(tabletId, channel, Max<ui32>(), Max<ui32>(), true),
+                    Max<ui32>(), Max<ui32>());
+            const auto afterBarrier = memView.GetSnapshot();
+
+            UNIT_ASSERT(beforeBarrier.IsTabletDeleted(tabletId));
+            beforeBarrier.GetBarrier(tabletId, channel, soft, hard);
             UNIT_ASSERT(soft.Empty() && hard.Empty());
-            UNIT_ASSERT(tree.IsTabletDeleted(tabletId));
+
+            UNIT_ASSERT(afterBarrier.IsTabletDeleted(tabletId));
+            afterBarrier.GetBarrier(tabletId, channel, soft, hard);
+            if (dropBarriers) {
+                UNIT_ASSERT(soft.Empty() && hard.Empty());
+            } else {
+                UNIT_ASSERT(soft && soft->IsDead() && hard && hard->IsDead());
+            }
         }
     }
 

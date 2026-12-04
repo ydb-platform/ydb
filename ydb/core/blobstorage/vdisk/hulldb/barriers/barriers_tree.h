@@ -73,20 +73,22 @@ namespace NKikimr {
         // Index tree is built of these structures: [TabletId, Channel] -> [Entry]
         ////////////////////////////////////////////////////////////////////////////////////////////
         class TTree final : public TAtomicRefCount<TTree> {
+            friend class TMemView;
+
             // Main index for TabletId, Channel
             using TIndex = THashMap<TIndexKey, TTreeEntry>;
             // Deleted keys (data structure below is better in terms of memory consumption)
-            using TDead = THashSet<TIndexKey>;
+            using TDeadChannels = THashSet<TIndexKey>;
+            using TDeadTablets = THashSet<ui64>;
 
             TIntrusivePtr<TIngressCache> IngressCache;
             const bool DropBarriersOnTabletDeletion;
             TIndex Index;
-            TDead Dead;
-            THashSet<ui64> DeadTablets;
+            TCowPtr<TAtomicSharedPtr<TDeadChannels>> Dead{new TDeadChannels};
+            TCowPtr<TAtomicSharedPtr<TDeadTablets>> DeadTablets{new TDeadTablets};
 
-        public:
-            TTree(TIntrusivePtr<TIngressCache> ingressCache, bool dropBarriersOnTabletDeletion);
-            TTree(const TTree &other);
+            // The writer filters ignored barriers and duplicate deletions before detaching a shard.
+            bool IgnoresBarrier(const TKeyBarrier &key) const;
             void Update(
                     bool gcOnlySynced,
                     const TKeyBarrier &key,
@@ -95,6 +97,10 @@ namespace NKikimr {
             // Bulk version for marking many tablets at once (VDisk start); it makes a single
             // pass over the index instead of probing all 256 channels of every tablet.
             void MarkTabletsDeleted(const TVector<ui64> &tabletIds);
+
+        public:
+            TTree(TIntrusivePtr<TIngressCache> ingressCache, bool dropBarriersOnTabletDeletion);
+            TTree(const TTree &other);
             bool IsTabletDeleted(ui64 tabletId) const;
             bool CanDropBarriers(ui64 tabletId) const {
                 return DropBarriersOnTabletDeletion && IsTabletDeleted(tabletId);
@@ -147,14 +153,15 @@ namespace NKikimr {
 
             struct TDirectory final : TAtomicRefCount<TDirectory> {
                 static constexpr size_t ShardCount = 256;
-                std::array<TIntrusivePtr<TTree>, ShardCount> Shards;
+                std::array<TCowPtr<TIntrusivePtr<TTree>>, ShardCount> Shards;
 
                 static size_t GetShardIndex(ui64 tabletId);
             };
 
-            TIntrusiveConstPtr<TDirectory> Directory;
+            using TDirectoryPtr = TCowPtr<TIntrusivePtr<TDirectory>>;
+            TDirectoryPtr Directory;
 
-            explicit TMemViewSnap(TIntrusiveConstPtr<TDirectory> directory)
+            explicit TMemViewSnap(TDirectoryPtr directory)
                 : Directory(std::move(directory))
             {}
 
@@ -182,7 +189,7 @@ namespace NKikimr {
             TIntrusivePtr<TIngressCache> IngressCache;
             const bool GCOnlySynced;
             const bool DropBarriersOnTabletDeletion;
-            TIntrusivePtr<TDirectory> Directory;
+            TMemViewSnap::TDirectoryPtr Directory;
 
             TTree &GetWritableShard(size_t shardIndex);
 

@@ -34,7 +34,7 @@ message TDefaultExpression {
     repeated string Dependencies = 2;
     optional bool Stored = 3 [default = false];
     optional bool Writable = 4 [default = false];
-    optional uint32 ExprTextVersion = 5 [default = 1]; // Legacy expression text uses version 1.
+    optional uint32 ExprTextVersion = 5 [default = 1];
 }
 
 message TKqpColumnMetadataProto {

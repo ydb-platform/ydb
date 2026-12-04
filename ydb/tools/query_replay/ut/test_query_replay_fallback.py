@@ -11,6 +11,7 @@ from helpers import (
     KINDS,
     TABLE_T1,
     assert_guc_on_retry_dump,
+    assert_no_guc_dump,
     assert_retry_ok,
     table_meta,
 )
@@ -84,3 +85,7 @@ class TestQueryReplayFallback(unittest.TestCase):
         env = DUMP_GUC_ENV if kind == 'yt' else None
         output = assert_retry_ok(self, kind, GUC_FALLBACK_RETRY, FORCED_FALLBACK, env=env)
         assert_guc_on_retry_dump(self, output, GUC_FALLBACK_RETRY)
+
+    @pytest.mark.parametrize('kind', KINDS)
+    def test_guc_dump_off_by_default(self, kind):
+        assert_no_guc_dump(self, kind, GUC_FALLBACK_RETRY)

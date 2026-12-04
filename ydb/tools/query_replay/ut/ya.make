@@ -19,6 +19,7 @@ DEPENDS(
 PEERDIR(
     contrib/python/pytest
     library/python/testing/yatest_common
+    ydb/core/protos
 )
 
 END()

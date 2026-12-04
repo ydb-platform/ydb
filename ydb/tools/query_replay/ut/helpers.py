@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import subprocess
@@ -9,6 +10,7 @@ import tempfile
 from pathlib import Path
 
 import yatest.common
+from ydb.core.protos import kqp_pb2
 
 
 LOCAL_BINARY = 'ydb/tools/query_replay/ydb_query_replay'
@@ -18,6 +20,7 @@ KINDS = ('local', 'yt')
 # Empty recorded plan → CheckQueryPlan walks no old tables (compile-only).
 EMPTY_PLAN = json.dumps({'tables': []})
 PLAN_MISMATCH_MARKER = 'Found plan mismatch'
+REPLAY_GUC_MARKER = 'Replay GUC:'
 
 # Opt-in only; never set in production QR pipelines (may contain ydb_user).
 DUMP_GUC_ENV = {'YDB_QUERY_REPLAY_DUMP_GUC': '1'}
@@ -65,25 +68,73 @@ TABLE_T1_INDEXED = {
 
 INDEX_IMPL = '/Root/t1/idx_val/indexImplTable'
 
-GUC_MARKER_USER = 'qr_guc_user'
+# Distinct markers per map so a partial re-import / map mix-up fails the canary.
+GUC_ACTIVE_USER = 'qr_guc_active'
+GUC_SESSION_USER = 'qr_guc_session'
+GUC_ROLLBACK_USER = 'qr_guc_rollback'
+GUC_MARKER_USERS = (GUC_ACTIVE_USER, GUC_SESSION_USER, GUC_ROLLBACK_USER)
 
-# Marker only in session_settings once (avoids inflated counts from one dump).
 GUC_SETTINGS = {
     'guc_settings': {
-        'settings': {'ydb_database': 'Root'},
+        'settings': {
+            'ydb_database': 'Root',
+            'ydb_user': GUC_ACTIVE_USER,
+        },
         'session_settings': {
             'ydb_database': 'Root',
-            'ydb_user': GUC_MARKER_USER,
+            'ydb_user': GUC_SESSION_USER,
         },
-        'rollback_settings': {'ydb_database': 'Root'},
+        'rollback_settings': {
+            'ydb_database': 'Root',
+            'ydb_user': GUC_ROLLBACK_USER,
+        },
     },
 }
 
 
 def table_meta(*tables):
+    """JSON diagnostics metadata (EMetaSerializationType::Json)."""
     return {
-        'table_meta_serialization_type': 2,  # EMetaSerializationType::Json
+        'table_meta_serialization_type': 2,
         'table_metadata': [json.dumps(t) for t in tables],
+    }
+
+
+def _table_dict_to_proto(table):
+    """Build TKqpTableMetadataProto from the same dict shape as table_meta JSON."""
+    proto = kqp_pb2.TKqpTableMetadataProto()
+    proto.DoesExist = table['DoesExist']
+    proto.Cluster = table['Cluster']
+    proto.Name = table['Name']
+    proto.PathId.OwnerId = table['PathId']['OwnerId']
+    proto.PathId.TableId = table['PathId']['TableId']
+    proto.SchemaVersion = table['SchemaVersion']
+    proto.Kind = table['Kind']
+    for col in table['Columns']:
+        column = proto.Columns.add()
+        column.Name = col['Name']
+        column.Id = col['Id']
+        column.Type = col['Type']
+        column.TypeId = col['TypeId']
+        column.NotNull = col['NotNull']
+    for key in table['KeyColunmNames']:
+        proto.KeyColunmNames.append(key)
+    return proto
+
+
+def table_meta_encoded_proto(*tables):
+    """Capture-style metadata (EMetaSerializationType::EncodedProto).
+
+    Production AddMessageToReplayLog stores table_metadata as a JSON *string*
+    whose value is an array of base64-encoded TKqpTableMetadataProto blobs.
+    """
+    encoded = [
+        base64.b64encode(_table_dict_to_proto(table).SerializeToString()).decode('ascii')
+        for table in tables
+    ]
+    return {
+        'table_meta_serialization_type': 1,
+        'table_metadata': json.dumps(encoded),
     }
 
 
@@ -105,6 +156,8 @@ def run_replay(binary, query, *options, timeout=60, env=None):
         **query,
     }
     run_env = os.environ.copy()
+    # Do not inherit dump flag from the parent; tests opt in via env=.
+    run_env.pop('YDB_QUERY_REPLAY_DUMP_GUC', None)
     if env:
         run_env.update(env)
     with tempfile.TemporaryDirectory() as workdir:
@@ -122,7 +175,14 @@ def run_replay(binary, query, *options, timeout=60, env=None):
 
 
 def guc_dump_bodies(output):
-    return output.split('Replay GUC:')[1:]
+    return output.split(REPLAY_GUC_MARKER)[1:]
+
+
+def parse_guc_dump(dump_body):
+    """Dump line is `query_id=… {json}`; return the guc_settings object."""
+    start = dump_body.find('{')
+    assert start >= 0, dump_body
+    return json.loads(dump_body[start:])['guc_settings']
 
 
 def assert_local_compile_ok(test_case, query, **run_kwargs):
@@ -183,17 +243,24 @@ def assert_yt_legacy_retry_ok(test_case, query, fallback_marker, *, env=None):
 
 
 def assert_guc_on_retry_dump(test_case, output, query):
-    """Last Replay GUC dump (legacy retry host) still has the session marker."""
+    """Last Replay GUC dump (legacy retry) still has all three GUC maps."""
     dumps = guc_dump_bodies(output)
     test_case.assertGreaterEqual(len(dumps), 2, _msg(query, output))
-    test_case.assertIn(GUC_MARKER_USER, dumps[-1], _msg(query, dumps[-1]))
+    actual = parse_guc_dump(dumps[-1])
+    expected = GUC_SETTINGS['guc_settings']
+    for key in ('settings', 'session_settings', 'rollback_settings'):
+        test_case.assertEqual(
+            actual.get(key), expected[key],
+            _msg(query, f'{key} mismatch on retry dump:\n{dumps[-1]}'),
+        )
 
 
 def assert_local_sql_compile_error(test_case, query):
     result = run_replay(LOCAL_BINARY, query)
     output = result.stdout
-    test_case.assertNotEqual(result.returncode, 0, _msg(query, output))
+    test_case.assertEqual(result.returncode, 1, _msg(query, output))
     test_case.assertIn('Failed to compile query:', output, _msg(query, output))
+    test_case.assertIn('Failed queries: 1', output.splitlines(), _msg(query, output))
     return output
 
 
@@ -228,4 +295,16 @@ def assert_retry_ok(test_case, kind, query, fallback_marker, *, env=None):
     if kind == 'local':
         return assert_local_retry_ok(test_case, query)
     output, _ = assert_yt_legacy_retry_ok(test_case, query, fallback_marker, env=env)
+    return output
+
+
+def assert_no_guc_dump(test_case, kind, query):
+    """Dump flag absent: compile ok, no Replay GUC line, no fixture identities."""
+    if kind == 'local':
+        output = assert_local_compile_ok(test_case, query)
+    else:
+        output = assert_yt_ok(test_case, query, '--log-level', 'ERROR')
+    test_case.assertNotIn(REPLAY_GUC_MARKER, output, _msg(query, output))
+    for marker in GUC_MARKER_USERS:
+        test_case.assertNotIn(marker, output, _msg(query, output))
     return output

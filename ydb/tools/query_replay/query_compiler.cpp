@@ -18,6 +18,7 @@
 #include <library/cpp/json/json_value.h>
 #include <library/cpp/json/json_reader.h>
 #include <ydb/core/client/minikql_compile/mkql_compile_service.h>
+#include <util/string/builder.h>
 #include <util/string/escape.h>
 #include <util/string/strip.h>
 #include <util/system/env.h>
@@ -31,10 +32,15 @@ static const TString YqlName = "CompileActor";
 
 // Opt-in UT diagnostic only (YDB_QUERY_REPLAY_DUMP_GUC=1). Off by default:
 // real captures can contain ydb_user / session identity.
-static void MaybeDumpReplayGuc(const TGUCSettings& gucSettings) {
-    if (GetEnv("YDB_QUERY_REPLAY_DUMP_GUC") == "1") {
-        Cerr << "Replay GUC: " << gucSettings.SerializeToString() << Endl;
+static void MaybeDumpReplayGuc(const TGUCSettings& gucSettings, const TString& queryId) {
+    if (GetEnv("YDB_QUERY_REPLAY_DUMP_GUC") != "1") {
+        return;
     }
+    // One write so concurrent --query actors cannot interleave prefix/payload.
+    const TString line = TStringBuilder()
+        << "Replay GUC: query_id=" << queryId << ' '
+        << gucSettings.SerializeToString() << '\n';
+    Cerr << line;
 }
 
 using namespace NKikimrConfig;
@@ -321,7 +327,7 @@ private:
         });
         auto gucSettings = std::make_shared<TGUCSettings>();
         gucSettings->ImportFromJson(ReplayDetails);
-        MaybeDumpReplayGuc(*gucSettings);
+        MaybeDumpReplayGuc(*gucSettings, ReplayDetails["query_id"].GetStringSafe());
         KqpHost = CreateKqpHost(Gateway, TString(Query->Cluster()), TString(Query->Database()), Config, ModuleResolverState->ModuleResolver,
             federatedQuerySetup, nullptr, gucSettings, NKikimrConfig::TQueryServiceConfig(), Nothing(), FunctionRegistry, false);
 

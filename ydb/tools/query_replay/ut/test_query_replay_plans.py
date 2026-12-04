@@ -22,6 +22,7 @@ from helpers import (
     assert_plan_ok,
     run_replay,
     table_meta,
+    table_meta_encoded_proto,
 )
 
 
@@ -70,6 +71,18 @@ MATCHING_PLANS = (
             }],
         }),
         **table_meta(TABLE_T1),
+    },
+    {
+        # Same FullScan plan via EncodedProto (production capture encoding).
+        'query_id': 'plan-fullscan-encoded-proto',
+        'query_text': 'SELECT id, val FROM `/Root/t1`;',
+        'query_plan': json.dumps({
+            'tables': [{
+                'name': '/Root/t1',
+                'reads': [{'type': 'FullScan', 'columns': ['id', 'val']}],
+            }],
+        }),
+        **table_meta_encoded_proto(TABLE_T1),
     },
 )
 

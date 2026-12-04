@@ -15,6 +15,8 @@
 #include <util/generic/queue.h>
 #include <util/random/shuffle.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BS_LOAD_TEST
+
 namespace NKikimr {
 class TKeyValueWriterLoadTestActor;
 
@@ -89,7 +91,7 @@ public:
     void OnSuccess(ui32 size, TDuration responseTime) {
         ReduceInFlight(size);
         if (!LatencyHistogram.RecordValue(responseTime.MicroSeconds())) {
-            YDB_LOG_INFO_CTX_COMP(*NActors::TActivationContext::ActorSystem(), NKikimrServices::BS_LOAD_TEST, "Skipped recording of response time",
+            YDB_LOG_INFO_CTX(*NActors::TActivationContext::ActorSystem(), "Skipped recording of response time",
                 {"worker", Idx},
                 {"responseTime", responseTime});
             ++OutOfBoundsLatencies;
@@ -192,7 +194,7 @@ public:
     }
 
     void Connect(const TActorContext &ctx) {
-        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "TKeyValueWriterLoadTestActor Connect called",
+        YDB_LOG_DEBUG_CTX(ctx, "TKeyValueWriterLoadTestActor Connect called",
             {"tag", Tag});
         Pipe = Register(NTabletPipe::CreateClient(SelfId(), TabletId));
         for (auto& worker : Workers) {
@@ -202,23 +204,23 @@ public:
     }
 
     void Bootstrap(const TActorContext& ctx) {
-        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "TKeyValueWriterLoadTestActor Bootstrap called",
+        YDB_LOG_DEBUG_CTX(ctx, "TKeyValueWriterLoadTestActor Bootstrap called",
             {"tag", Tag});
         Become(&TKeyValueWriterLoadTestActor::StateFunc);
-        YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "Schedule PoisonPill",
+        YDB_LOG_INFO_CTX(ctx, "Schedule PoisonPill",
             {"tag", Tag});
         ctx.Schedule(TDuration::Seconds(DurationSeconds), new TEvents::TEvPoisonPill);
         ctx.Schedule(TDuration::MilliSeconds(MonitoringUpdateCycleMs), new TEvUpdateMonitoring);
 
         TestStartTime = TAppData::TimeProvider->Now();
-        YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "Bootstrap",
+        YDB_LOG_INFO_CTX(ctx, "Bootstrap",
             {"tag", Tag},
             {"workersSize", Workers.size()});
         for (auto& worker : Workers) {
             AppData(ctx)->Dcb->RegisterLocalControl(worker->MaxInFlight,
                     Sprintf("KeyValueWriteLoadActor_MaxInFlight_%04" PRIu64 "_%04" PRIu32, Tag, worker->Idx));
         }
-        YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "Last TEvKeyValueResult, all workers are initialized, start test",
+        YDB_LOG_INFO_CTX(ctx, "Last TEvKeyValueResult, all workers are initialized, start test",
             {"tag", Tag});
         EarlyStop = false;
         Connect(ctx);
@@ -231,17 +233,17 @@ public:
     void HandlePoisonPill(const TActorContext& ctx) {
         EarlyStop = (TAppData::TimeProvider->Now() - TestStartTime).Seconds() < DurationSeconds;
         if (OwnerInitInProgress) {
-            YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "HandlePoisonPill, not all workers is initialized, so wait them to end initialization",
+            YDB_LOG_INFO_CTX(ctx, "HandlePoisonPill, not all workers is initialized, so wait them to end initialization",
                 {"tag", Tag});
         } else {
-            YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "HandlePoisonPill, all workers is initialized, so starting death process",
+            YDB_LOG_INFO_CTX(ctx, "HandlePoisonPill, all workers is initialized, so starting death process",
                 {"tag", Tag});
             StartDeathProcess(ctx);
         }
     }
 
     void StartDeathProcess(const TActorContext& ctx) {
-        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "TKeyValueWriterLoadTestActor StartDeathProcess called",
+        YDB_LOG_DEBUG_CTX(ctx, "TKeyValueWriterLoadTestActor StartDeathProcess called",
             {"tag", Tag});
         Become(&TKeyValueWriterLoadTestActor::StateEndOfWork);
         TIntrusivePtr<TEvLoad::TLoadReport> report = nullptr;
@@ -291,7 +293,7 @@ public:
                 ++sent;
             }
         }
-        YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "SendWriteRequests",
+        YDB_LOG_TRACE_CTX(ctx, "SendWriteRequests",
             {"tag", Tag},
             {"sent", sent});
     }
@@ -310,13 +312,13 @@ public:
         if (record.GetStatus() == NMsgBusProxy::MSTATUS_OK) {
             worker->OnSuccess(stats.Size, responseTime);
         } else {
-            YDB_LOG_WARN_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "TEvKeyValue::TEvResponse is not OK",
+            YDB_LOG_WARN_CTX(ctx, "TEvKeyValue::TEvResponse is not OK",
                 {"msg", msg->ToString()});
 
             worker->OnFailure(stats.Size);
         }
         WrittenBytes = WrittenBytes + stats.Size;
-        YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "EvResult",
+        YDB_LOG_TRACE_CTX(ctx, "EvResult",
             {"tag", Tag},
             {"writtenBytes", WrittenBytes});
         InFlightWrites.erase(it);
@@ -409,7 +411,7 @@ public:
     void Handle(TEvTabletPipe::TEvClientConnected::TPtr ev, const TActorContext& ctx) {
         TEvTabletPipe::TEvClientConnected *msg = ev->Get();
 
-        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "TKeyValueWriterLoadTestActor Handle TEvClientConnected called",
+        YDB_LOG_DEBUG_CTX(ctx, "TKeyValueWriterLoadTestActor Handle TEvClientConnected called",
             {"tag", Tag},
             {"status", msg->Status});
 
@@ -423,7 +425,7 @@ public:
     }
 
     void Handle(TEvTabletPipe::TEvClientDestroyed::TPtr ev, const TActorContext& ctx) {
-        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "TKeyValueWriterLoadTestActor Handle TEvClientDestroyed called",
+        YDB_LOG_DEBUG_CTX(ctx, "TKeyValueWriterLoadTestActor Handle TEvClientDestroyed called",
             {"tag", Tag});
         TEvTabletPipe::TEvClientDestroyed *msg = ev->Get();
         if (msg->ClientId == Pipe) {

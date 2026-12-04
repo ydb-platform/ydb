@@ -9,6 +9,8 @@
 #include <library/cpp/monlib/service/pages/templates.h>
 #include <ydb/library/actors/util/rope.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BS_LOAD_TEST
+
 namespace NKikimr {
 
     namespace {
@@ -99,7 +101,7 @@ namespace NKikimr {
             }
 
             void Bootstrap(const TActorContext& ctx) {
-                YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "Load actor starter",
+                YDB_LOG_INFO_CTX(ctx, "Load actor starter",
                     {"erasure", GType});
                 Become(&TVDiskLoadActor::StateFunc);
                 StartTime = TAppData::TimeProvider->Now();

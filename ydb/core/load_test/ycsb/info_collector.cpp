@@ -1,6 +1,8 @@
 #include "info_collector.h"
 #include "test_load_actor.h"
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::DS_LOAD_TEST
+
 namespace NKikimr::NDataShardLoad {
 
 namespace {
@@ -55,7 +57,7 @@ public:
     }
 
     void HandleWakeup(const TActorContext& ctx) {
-        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Actor timeout: out of",
+        YDB_LOG_DEBUG_CTX(ctx, "Actor timeout: out of",
             {"TInfoCollector", Parent},
             {"waiting", ResponsesPending},
             {"actorsCount", Actors.size()});
@@ -65,7 +67,7 @@ public:
     }
 
     void HandlePoison(const TActorContext& ctx) {
-        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Actor received PoisonPill",
+        YDB_LOG_DEBUG_CTX(ctx, "Actor received PoisonPill",
             {"TInfoCollector", Parent});
         Die(ctx);
     }

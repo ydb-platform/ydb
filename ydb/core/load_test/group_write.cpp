@@ -19,6 +19,8 @@
 #include <util/random/fast.h>
 #include <util/random/shuffle.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BS_LOAD_TEST
+
 namespace NKikimr {
 
 namespace {
@@ -643,7 +645,7 @@ class TLogWriterLoadTestActor : public TActorBootstrapped<TLogWriterLoadTestActo
             if (goodStatuses.empty() || Count(goodStatuses, ev->Status)) {
                 return true;
             } else {
-                YDB_LOG_ERROR_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "Received not OK",
+                YDB_LOG_ERROR_CTX(ctx, "Received not OK",
                     {"printMe", PrintMe()},
                     {"msg", ev->ToString()});
                 IsWorkingNow = false;
@@ -657,7 +659,7 @@ class TLogWriterLoadTestActor : public TActorBootstrapped<TLogWriterLoadTestActo
             NextWriteTimestamp = TActivationContext::Monotonic();
             NextGarbageCollectionTimestamp = TActivationContext::Monotonic();
             auto ev = std::make_unique<TEvBlobStorage::TEvDiscover>(TabletId, Generation, false, true, TInstant::Max(), 0, true);
-            YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "Is bootstrapped, going to send",
+            YDB_LOG_DEBUG_CTX(ctx, "Is bootstrapped, going to send",
                 {"printMe", PrintMe()},
                 {"ev", ev->ToString()});
             auto callback = [this] (IEventBase *event, const TActorContext& ctx) {
@@ -666,7 +668,7 @@ class TLogWriterLoadTestActor : public TActorBootstrapped<TLogWriterLoadTestActo
                 if (!CheckStatus(ctx, res, {NKikimrProto::EReplyStatus::OK, NKikimrProto::EReplyStatus::NODATA})) {
                     return;
                 }
-                YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "Received",
+                YDB_LOG_INFO_CTX(ctx, "Received",
                     {"printMe", PrintMe()},
                     {"res", res->ToString()});
                 Generation = res->BlockedGeneration + 1;
@@ -678,7 +680,7 @@ class TLogWriterLoadTestActor : public TActorBootstrapped<TLogWriterLoadTestActo
         void IssueTEvBlock(const TActorContext& ctx) {
             auto ev = std::make_unique<TEvBlobStorage::TEvBlock>(TabletId, Generation, TInstant::Max(),
                     TWriteSource::GroupWriteLoadActor);
-            YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "Going to send",
+            YDB_LOG_DEBUG_CTX(ctx, "Going to send",
                 {"printMe", PrintMe()},
                 {"ev", ev->ToString()});
             auto callback = [this] (IEventBase *event, const TActorContext& ctx) {
@@ -687,14 +689,14 @@ class TLogWriterLoadTestActor : public TActorBootstrapped<TLogWriterLoadTestActo
                 if (!CheckStatus(ctx, res, {NKikimrProto::EReplyStatus::OK, NKikimrProto::EReplyStatus::ALREADY})) {
                     return;
                 } else if (res->Status == NKikimrProto::EReplyStatus::ALREADY && GroupBlockRetries-- > 0) {
-                    YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "Received",
+                    YDB_LOG_INFO_CTX(ctx, "Received",
                         {"printMe", PrintMe()},
                         {"res", res->ToString()});
                     IssueTEvBlock(ctx);
                     return;
                 }
 
-                YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "Received",
+                YDB_LOG_INFO_CTX(ctx, "Received",
                     {"printMe", PrintMe()},
                     {"res", res->ToString()});
                 // For work use next generation after blocked
@@ -733,7 +735,7 @@ class TLogWriterLoadTestActor : public TActorBootstrapped<TLogWriterLoadTestActo
         void IssueTEvCollectGarbageOnce(const TActorContext& ctx) {
             auto ev = TEvBlobStorage::TEvCollectGarbage::CreateHardBarrier(TabletId, Generation, GarbageCollectStep,
                     Channel, Generation, 0, TInstant::Max(), TWriteSource::GroupWriteLoadActor);
-            YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "Going to send",
+            YDB_LOG_DEBUG_CTX(ctx, "Going to send",
                 {"printMe", PrintMe()},
                 {"ev", ev->ToString()});
             ++GarbageCollectStep;
@@ -744,7 +746,7 @@ class TLogWriterLoadTestActor : public TActorBootstrapped<TLogWriterLoadTestActo
                 if (!CheckStatus(ctx, res, {NKikimrProto::EReplyStatus::OK})) {
                     return;
                 }
-                YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "Received",
+                YDB_LOG_INFO_CTX(ctx, "Received",
                     {"printMe", PrintMe()},
                     {"res", res->ToString()});
                 MakeInitialAllocation(ctx);
@@ -775,7 +777,7 @@ class TLogWriterLoadTestActor : public TActorBootstrapped<TLogWriterLoadTestActo
                 Self.InitialAllocationCompleted(ctx);
                 return;
             }
-            YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "Going to make initial allocation",
+            YDB_LOG_DEBUG_CTX(ctx, "Going to make initial allocation",
                 {"printMe", PrintMe()},
                 {"initialAllocation", InitialAllocation.ToString()});
             while (InitialAllocation.CanSendRequest()) {
@@ -805,7 +807,7 @@ class TLogWriterLoadTestActor : public TActorBootstrapped<TLogWriterLoadTestActo
         void SetKeepFlagsOnInitialAllocation(const TActorContext& ctx) {
             auto ev = InitialAllocation.ManageKeepFlags(TabletId, Generation, GarbageCollectStep, Channel, true);
 
-            YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "Going to set keep flags on initally allocated blobs",
+            YDB_LOG_DEBUG_CTX(ctx, "Going to set keep flags on initally allocated blobs",
                 {"printMe", PrintMe()},
                 {"ev", ev->Print(false)});
             auto callback = [this](IEventBase *event, const TActorContext& ctx) {
@@ -824,7 +826,7 @@ class TLogWriterLoadTestActor : public TActorBootstrapped<TLogWriterLoadTestActo
             auto ev = TEvBlobStorage::TEvCollectGarbage::CreateHardBarrier(TabletId, Generation, GarbageCollectStep,
                     Channel, Generation, Max<ui32>(), TInstant::Max(),
                     TWriteSource::GroupWriteLoadActor);
-            YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "End working, going to send",
+            YDB_LOG_DEBUG_CTX(ctx, "End working, going to send",
                 {"printMe", PrintMe()},
                 {"ev", ev->ToString()});
             ++GarbageCollectStep;
@@ -836,7 +838,7 @@ class TLogWriterLoadTestActor : public TActorBootstrapped<TLogWriterLoadTestActo
                 if (!CheckStatus(ctx, res, {NKikimrProto::EReplyStatus::OK})) {
                     return;
                 }
-                YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "Received",
+                YDB_LOG_INFO_CTX(ctx, "Received",
                     {"printMe", PrintMe()},
                     {"res", res->ToString()});
 
@@ -1316,7 +1318,7 @@ class TLogWriterLoadTestActor : public TActorBootstrapped<TLogWriterLoadTestActo
                         TEvBlobStorage::TEvGetResult::TResponse response = res->Responses[i];
                         TString buffer = response.Buffer.ConvertToString();
                         if (!ValidateBuffer(response.Id, buffer.data(), ContentType)) {
-                            YDB_LOG_ERROR_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "Data corruption detected",
+                            YDB_LOG_ERROR_CTX(ctx, "Data corruption detected",
                                 {"blobId", response.Id});
                         }
                     }
@@ -1608,7 +1610,7 @@ public:
         if (TestDuration.Defined()) {
             EarlyStop = TActivationContext::Monotonic() - TestStartTime < TestDuration;
         }
-        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_LOAD_TEST, "Load tablet received PoisonPill, going to die");
+        YDB_LOG_DEBUG_CTX(ctx, "Load tablet received PoisonPill, going to die");
         for (auto& writer : TabletWriters) {
             writer->StopWorking(ctx); // Sends TEvStopTest then all garbage is collected
         }

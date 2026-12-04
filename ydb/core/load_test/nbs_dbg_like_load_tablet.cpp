@@ -57,6 +57,8 @@
 #include <tuple>
 #include <utility>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BS_LOAD_TEST
+
 namespace NKikimr::NNbsDbgLike {
 
 namespace {
@@ -770,7 +772,7 @@ public:
     }
 
     bool HandleHook(STFUNC_SIG) override {
-        YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] HandleHook ev",
+        YDB_LOG_DEBUG("[NbsLoadTablet] HandleHook ev",
             {"type", ev->GetTypeRewrite()},
             {"name", ev->GetTypeName()},
             {"sender", ev->Sender},
@@ -876,7 +878,7 @@ public:
     }
 
     void OnDetach(const TActorContext& ctx) override {
-        YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] OnDetach",
+        YDB_LOG_NOTICE("[NbsLoadTablet] OnDetach",
             {"tabletId", TabletID()},
             {"generation", Generation()});
         Cleanup();
@@ -884,7 +886,7 @@ public:
     }
 
     void OnTabletDead(TEvTablet::TEvTabletDead::TPtr& ev, const TActorContext& ctx) override {
-        YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] OnTabletDead",
+        YDB_LOG_NOTICE("[NbsLoadTablet] OnTabletDead",
             {"tabletId", TabletID()},
             {"generation", Generation()},
             {"reason", ev->Get()->Reason});
@@ -893,7 +895,7 @@ public:
     }
 
     void PassAway() override {
-        YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] PassAway",
+        YDB_LOG_NOTICE("[NbsLoadTablet] PassAway",
             {"tabletId", TabletID()},
             {"generation", Generation()});
         Cleanup();
@@ -926,7 +928,7 @@ private:
     // TEvConnect from KickOffPeerConnect) gets its reply routed to the
     // executor, which has no handler for it and silently drops it.
     void OnLoadComplete(const TActorContext& ctx) {
-        YDB_LOG_INFO_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] Load complete",
+        YDB_LOG_INFO("[NbsLoadTablet] Load complete",
             {"tabletId", TabletID()},
             {"phase", Phase},
             {"dbgs", Dbgs.size()});
@@ -1174,7 +1176,7 @@ public:
 
     void Complete(const TActorContext& ctx) override {
         if (!DroppedDbgIndices.empty()) {
-            YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] Dropped malformed Dbgs row(s) at boot — first index tablet rolls back to UNINITIALIZED so the user can re-Create",
+            YDB_LOG_ERROR("[NbsLoadTablet] Dropped malformed Dbgs row(s) at boot — first index tablet rolls back to UNINITIALIZED so the user can re-Create",
                 {"droppedDbgIndicesSize", DroppedDbgIndices.size()},
                 {"droppedDbgIndicesFront", DroppedDbgIndices.front()});
         }
@@ -1183,7 +1185,7 @@ public:
         bool malformedConfig = false;
         if (!Self->AllocConfigSerialized.empty()) {
             if (!Self->AllocConfig.ParseFromString(Self->AllocConfigSerialized)) {
-                YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] Malformed AllocConfig blob in tablet schema; rolling back to UNINITIALIZED");
+                YDB_LOG_ERROR("[NbsLoadTablet] Malformed AllocConfig blob in tablet schema; rolling back to UNINITIALIZED");
                 malformedConfig = true;
             }
         }
@@ -1196,7 +1198,7 @@ public:
         bool hasGap = false;
         for (ui32 i = 0; i < Dbgs.size(); ++i) {
             if (Dbgs[i].DbgIndex != i) {
-                YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] Gap in loaded Dbgs at position rolling back to UNINITIALIZED so the user can re-Create",
+                YDB_LOG_ERROR("[NbsLoadTablet] Gap in loaded Dbgs at position rolling back to UNINITIALIZED so the user can re-Create",
                     {"i", i},
                     {"dbgIndex", Dbgs[i].DbgIndex});
                 hasGap = true;
@@ -1399,7 +1401,7 @@ void TNbsDbgLikeLoadTablet::Handle(TEvLoad::TEvNbsLoadTabletAllocateGroups::TPtr
     const TActorContext& ctx)
 {
     EnsureCounters(ctx);
-    YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] Create request",
+    YDB_LOG_NOTICE("[NbsLoadTablet] Create request",
         {"tabletId", TabletID()},
         {"sender", ev->Sender},
         {"phase", Phase});
@@ -1466,12 +1468,12 @@ void TNbsDbgLikeLoadTablet::SendBscAllocate(const TActorContext& ctx, bool deall
     if (!BscPipeClient) {
         BscPipeClient = ctx.Register(NTabletPipe::CreateClient(
             ctx.SelfID, MakeBSControllerID()));
-        YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] Created BSC pipe client",
+        YDB_LOG_DEBUG("[NbsLoadTablet] Created BSC pipe client",
             {"tabletId", TabletID()},
             {"bscPipeClient", BscPipeClient});
     }
 
-    YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] Send BSC request",
+    YDB_LOG_DEBUG("[NbsLoadTablet] Send BSC request",
         {"dealloc", dealloc},
         {"tabletId", TabletID()},
         {"numDirectBlockGroups", AllocConfig.GetNumDirectBlockGroups()},
@@ -1508,7 +1510,7 @@ void TNbsDbgLikeLoadTablet::ScheduleBscRetry(const TActorContext& ctx) {
     if (backoff > kBscRetryMaxBackoff) {
         backoff = kBscRetryMaxBackoff;
     }
-    YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] BSC retry",
+    YDB_LOG_NOTICE("[NbsLoadTablet] BSC retry",
         {"bscRetryAttempts", BscRetryAttempts},
         {"backoff", backoff});
     BscRetryScheduled = true;
@@ -1517,7 +1519,7 @@ void TNbsDbgLikeLoadTablet::ScheduleBscRetry(const TActorContext& ctx) {
 
 void TNbsDbgLikeLoadTablet::RetryBscOperation(const TActorContext& ctx) {
     BscRetryScheduled = false;
-    YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] Retry BSC operation",
+    YDB_LOG_DEBUG("[NbsLoadTablet] Retry BSC operation",
         {"tabletId", TabletID()},
         {"phase", Phase},
         {"attempt", BscRetryAttempts});
@@ -1582,7 +1584,7 @@ void TNbsDbgLikeLoadTablet::Handle(
     if (Phase == ETabletPhase::Deleting) {
         const auto status = rec.GetStatus();
         const bool ok = (status == NKikimrProto::OK || status == NKikimrProto::ALREADY);
-        YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] BSC dealloc reply",
+        YDB_LOG_DEBUG("[NbsLoadTablet] BSC dealloc reply",
             {"tabletId", TabletID()},
             {"status", NKikimrProto::EReplyStatus_Name(status)});
         if (ok) {
@@ -1595,7 +1597,7 @@ void TNbsDbgLikeLoadTablet::Handle(
             }
             // Continue and clear local state anyway — the user can re-run if BSC
             // still has a phantom DBG (BSC tolerates re-dealloc).
-            YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] BSC dealloc returned clearing local state regardless",
+            YDB_LOG_ERROR("[NbsLoadTablet] BSC dealloc returned clearing local state regardless",
                 {"status", NKikimrProto::EReplyStatus_Name(status)},
                 {"errorReason", rec.GetErrorReason()});
         }
@@ -1613,7 +1615,7 @@ void TNbsDbgLikeLoadTablet::Handle(
         return;
     }
 
-    YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] BSC alloc parsed",
+    YDB_LOG_DEBUG("[NbsLoadTablet] BSC alloc parsed",
         {"tabletId", TabletID()},
         {"dbgs", parsed->size()});
     Execute(CreateTxStoreDbgs(std::move(*parsed)), ctx);
@@ -1625,7 +1627,7 @@ void TNbsDbgLikeLoadTablet::Handle(TEvLoad::TEvNbsLoadTabletDelete::TPtr& ev,
     const TActorContext& ctx)
 {
     EnsureCounters(ctx);
-    YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] Delete request",
+    YDB_LOG_NOTICE("[NbsLoadTablet] Delete request",
         {"tabletId", TabletID()},
         {"sender", ev->Sender},
         {"phase", Phase});
@@ -1726,7 +1728,7 @@ void TNbsDbgLikeLoadTablet::SpawnDbgActors(const TActorContext& ctx) {
     PoisonDbgActors();
     DbgActors.resize(Dbgs.size());
     DbgPbConnected.assign(Dbgs.size(), 0);
-    YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] Spawn per-DBG worker actors",
+    YDB_LOG_DEBUG("[NbsLoadTablet] Spawn per-DBG worker actors",
         {"tabletId", TabletID()},
         {"generation", Generation()},
         {"dbgs", Dbgs.size()});
@@ -1781,7 +1783,7 @@ void TNbsDbgLikeLoadTablet::HandleNbsWrite(TEvLoad::TEvNbsWrite::TPtr& ev,
     const auto& msg = ev->Get()->Record;
     const TActorId origin = ev->Sender;
     const ui64 cookie = ev->Cookie;
-    YDB_LOG_TRACE_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] Route NbsWrite",
+    YDB_LOG_TRACE("[NbsLoadTablet] Route NbsWrite",
         {"cookie", cookie},
         {"addr", msg.GetAddress()},
         {"size", msg.GetSizeBytes()});
@@ -1810,7 +1812,7 @@ void TNbsDbgLikeLoadTablet::HandleNbsRead(TEvLoad::TEvNbsRead::TPtr& ev,
     const auto& msg = ev->Get()->Record;
     const TActorId origin = ev->Sender;
     const ui64 cookie = ev->Cookie;
-    YDB_LOG_TRACE_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] Route NbsRead",
+    YDB_LOG_TRACE("[NbsLoadTablet] Route NbsRead",
         {"cookie", cookie},
         {"addr", msg.GetAddress()},
         {"size", msg.GetSizeBytes()});
@@ -2005,7 +2007,7 @@ void TNbsDbgLikeLoadTablet::RenderHtml(IOutputStream& out) const {
 
 void TNbsDbgLikeActor::Bootstrap() {
     Become(&TNbsDbgLikeActor::StateWork);
-    YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] Worker Bootstrap",
+    YDB_LOG_DEBUG("[NbsLoadTablet] Worker Bootstrap",
         {"DBG", MyDbgIndex},
         {"generation", Generation()},
         {"hostsPerDbg", HostsPerDbg()});
@@ -2168,7 +2170,7 @@ void TNbsDbgLikeActor::ReportReadiness() {
 
 void TNbsDbgLikeActor::KickOffPeerConnect() {
     const ui32 hostsPerDbg = HostsPerDbg();
-    YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] Worker peer pre-connect",
+    YDB_LOG_DEBUG("[NbsLoadTablet] Worker peer pre-connect",
         {"DBG", MyDbgIndex},
         {"generation", Generation()},
         {"peers", (2 * hostsPerDbg)});
@@ -2208,7 +2210,7 @@ void TNbsDbgLikeActor::HandlePeerConnect(NDDisk::TEvConnectResult::TPtr& ev) {
     auto& st = isPb ? PB[k] : DD[k];
     st.ConnectInFlight = false;
     const auto& rec = ev->Get()->Record;
-    YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] Worker HandlePeerConnect",
+    YDB_LOG_DEBUG("[NbsLoadTablet] Worker HandlePeerConnect",
         {"DBG", MyDbgIndex},
         {"isPb", isPb},
         {"k", k},
@@ -2240,7 +2242,7 @@ void TNbsDbgLikeActor::HandlePeerConnect(NDDisk::TEvConnectResult::TPtr& ev) {
             Dbg.DDConnected.reset(k);
         }
         ReportReadiness();
-        YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] Connect failed",
+        YDB_LOG_ERROR("[NbsLoadTablet] Connect failed",
             {"DBG", MyDbgIndex},
             {"isPb", isPb},
             {"k", k},
@@ -2264,7 +2266,7 @@ void TNbsDbgLikeActor::PeerConnected(ui32 k, bool isPb) {
         }
     }
     if (allConnected) {
-        YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] Worker AllConnected — populating DbgState",
+        YDB_LOG_DEBUG("[NbsLoadTablet] Worker AllConnected — populating DbgState",
             {"DBG", MyDbgIndex});
         PopulateDbgState();
     }
@@ -2284,7 +2286,7 @@ void TNbsDbgLikeActor::HandlePeerRegistrationToken(NDDisk::TEvGetPersistentBuffe
             RootCnt.ConnectErr->Inc();
         }
         const auto& rec = ev->Get()->Record;
-        YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] PB registration token failed PB",
+        YDB_LOG_ERROR("[NbsLoadTablet] PB registration token failed PB",
             {"DBG", MyDbgIndex},
             {"k", k},
             {"status", DDiskStatusText(rec.GetStatus(), rec.GetErrorReason())});
@@ -2330,7 +2332,7 @@ void TNbsDbgLikeActor::HandlePeerRegistrationProbe(NDDisk::TEvListPersistentBuff
                 || status == TStatus::INCORRECT_REQUEST) {
             Schedule(TDuration::MilliSeconds(100), new TEvents::TEvWakeup(k));
         }
-        YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] PB registration probe failed PB",
+        YDB_LOG_ERROR("[NbsLoadTablet] PB registration probe failed PB",
             {"DBG", MyDbgIndex},
             {"k", k},
             {"status", DDiskStatusText(status, ev->Get()->Record.GetErrorReason())});
@@ -2360,7 +2362,7 @@ void TNbsDbgLikeActor::HandlePeerDisconnect(NDDisk::TEvDisconnectResult::TPtr& e
     peer.Guid = 0;
     const auto& record = ev->Get()->Record;
     if (record.GetStatus() != NKikimrBlobStorage::NDDisk::TReplyStatus::OK) {
-        YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] Disconnect failed",
+        YDB_LOG_ERROR("[NbsLoadTablet] Disconnect failed",
             {"DBG", MyDbgIndex},
             {"isPb", isPb},
             {"k", k},
@@ -2411,7 +2413,7 @@ void TNbsDbgLikeActor::PopulateDbgState() {
         dst.Slots.Reserve(perDbg);
         dst.Scheduler.Reserve(perDbg);
     }
-    YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] Worker PopulateDbgState",
+    YDB_LOG_DEBUG("[NbsLoadTablet] Worker PopulateDbgState",
         {"DBG", MyDbgIndex},
         {"PBConnectedBefore", dst.PBConnected.count()},
         {"DDConnectedBefore", dst.DDConnected.count()});
@@ -2499,7 +2501,7 @@ ui32 TNbsDbgLikeActor::ChooseCoordinator(const TPerDbgState& dbg) const {
 void TNbsDbgLikeActor::ReplyWriteErr(const TActorId& origin, ui64 cookie,
     ENbsIoResultStatus status, TString reason)
 {
-    YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] NbsWrite failed",
+    YDB_LOG_ERROR("[NbsLoadTablet] NbsWrite failed",
         {"cookie", cookie},
         {"status", ENbsIoResultStatus_Name(status)},
         {"reason", reason});
@@ -2511,7 +2513,7 @@ void TNbsDbgLikeActor::ReplyWriteErr(const TActorId& origin, ui64 cookie,
 void TNbsDbgLikeActor::ReplyReadErr(const TActorId& origin, ui64 cookie,
     ENbsIoResultStatus status, TString reason)
 {
-    YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] NbsRead failed",
+    YDB_LOG_ERROR("[NbsLoadTablet] NbsRead failed",
         {"cookie", cookie},
         {"status", ENbsIoResultStatus_Name(status)},
         {"reason", reason});
@@ -2636,7 +2638,7 @@ void TNbsDbgLikeActor::HandleNbsWrite(TEvLoad::TEvNbsWrite::TPtr& ev, const TAct
     const auto& msg = ev->Get()->Record;
     const TActorId origin = ev->Sender;
     const ui64 cookie = ev->Cookie;
-    YDB_LOG_TRACE_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] HandleNbsWrite",
+    YDB_LOG_TRACE("[NbsLoadTablet] HandleNbsWrite",
         {"cookie", cookie},
         {"addr", msg.GetAddress()},
         {"size", msg.GetSizeBytes()});
@@ -2670,7 +2672,7 @@ void TNbsDbgLikeActor::HandleNbsWrite(TEvLoad::TEvNbsWrite::TPtr& ev, const TAct
 
     const auto decoded = DecodeAddress(msg.GetAddress(), msg.GetSizeBytes());
     if (!decoded || decoded->DbgIndex != MyDbgIndex) {
-        YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] HandleNbsWrite invalid",
+        YDB_LOG_DEBUG("[NbsLoadTablet] HandleNbsWrite invalid",
             {"address", msg.GetAddress()},
             {"sizeBytes", msg.GetSizeBytes()},
             {"ioSizeBytes", IoSizeBytes},
@@ -2688,7 +2690,7 @@ void TNbsDbgLikeActor::HandleNbsWrite(TEvLoad::TEvNbsWrite::TPtr& ev, const TAct
 
     const ui32 pbConnectedCount = static_cast<ui32>(Dbg.PBConnected.count());
     if (pbConnectedCount < kPrimaryHostsPerDbg) {
-        YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] HandleNbsWrite peers not ready replying TABLET_NOT_READY",
+        YDB_LOG_DEBUG("[NbsLoadTablet] HandleNbsWrite peers not ready replying TABLET_NOT_READY",
             {"DBG", dbgIndex},
             {"cookie", cookie},
             {"PBConnected", pbConnectedCount},
@@ -2888,7 +2890,7 @@ void TNbsDbgLikeActor::HandleNbsRead(TEvLoad::TEvNbsRead::TPtr& ev,
     const auto& msg = ev->Get()->Record;
     const TActorId origin = ev->Sender;
     const ui64 cookie = ev->Cookie;
-    YDB_LOG_TRACE_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] HandleNbsRead",
+    YDB_LOG_TRACE("[NbsLoadTablet] HandleNbsRead",
         {"cookie", cookie},
         {"addr", msg.GetAddress()},
         {"size", msg.GetSizeBytes()});
@@ -2922,7 +2924,7 @@ void TNbsDbgLikeActor::HandleNbsRead(TEvLoad::TEvNbsRead::TPtr& ev,
 
     const auto decoded = DecodeAddress(msg.GetAddress(), msg.GetSizeBytes());
     if (!decoded || decoded->DbgIndex != MyDbgIndex) {
-        YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] HandleNbsRead invalid",
+        YDB_LOG_DEBUG("[NbsLoadTablet] HandleNbsRead invalid",
             {"address", msg.GetAddress()},
             {"sizeBytes", msg.GetSizeBytes()});
         const TString reason = TStringBuilder() << "decode failed Addr# " << msg.GetAddress()
@@ -2937,7 +2939,7 @@ void TNbsDbgLikeActor::HandleNbsRead(TEvLoad::TEvNbsRead::TPtr& ev,
 
     const ui32 ddConnectedCount = static_cast<ui32>(Dbg.DDConnected.count());
     if (ddConnectedCount < kPrimaryHostsPerDbg) {
-        YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] HandleNbsRead peers not ready replying TABLET_NOT_READY",
+        YDB_LOG_DEBUG("[NbsLoadTablet] HandleNbsRead peers not ready replying TABLET_NOT_READY",
             {"DBG", dbgIndex},
             {"cookie", cookie},
             {"DDConnected", ddConnectedCount},
@@ -2982,7 +2984,7 @@ void TNbsDbgLikeActor::HandleWritePbsResult(
         for (const auto& sub : ev->Get()->Record.GetResult()) {
             if (sub.GetResult().GetStatus() != NKikimrBlobStorage::NDDisk::TReplyStatus::OK) {
                 const auto& pbId = sub.GetPersistentBufferId();
-                YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] PB write result for unknown",
+                YDB_LOG_ERROR("[NbsLoadTablet] PB write result for unknown",
                     {"LSN", lsn},
                     {"DBG", MyDbgIndex},
                     {"nodeId", pbId.GetNodeId()},
@@ -3038,7 +3040,7 @@ void TNbsDbgLikeActor::HandleWritePbsResult(
         if (!ok) {
             const auto& pbId = sub.GetPersistentBufferId();
             const TString statusText = DDiskStatusText(status, sub.GetResult().GetErrorReason());
-            YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] PB write failed",
+            YDB_LOG_ERROR("[NbsLoadTablet] PB write failed",
                 {"DBG", MyDbgIndex},
                 {"LSN", lsn},
                 {"VChunk", info.VChunkIndex},
@@ -3078,7 +3080,7 @@ void TNbsDbgLikeActor::HandleWritePbsResult(
                 reason << " " << info.WriteError;
             }
             info.WriteError = TString(reason);
-            YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] PB write quorum lost",
+            YDB_LOG_ERROR("[NbsLoadTablet] PB write quorum lost",
                 {"DBG", MyDbgIndex},
                 {"LSN", lsn},
                 {"cookie", info.OriginCookie},
@@ -3396,7 +3398,7 @@ void TNbsDbgLikeActor::HandleSyncResult(
     if (bIt == FlushInflight.end()) {
         const auto& msg = ev->Get()->Record;
         if (msg.GetStatus() != NKikimrBlobStorage::NDDisk::TReplyStatus::OK) {
-            YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] DDisk sync result for unknown",
+            YDB_LOG_ERROR("[NbsLoadTablet] DDisk sync result for unknown",
                 {"cookie", cookie},
                 {"DBG", MyDbgIndex},
                 {"status", DDiskStatusText(msg.GetStatus(), msg.GetErrorReason())});
@@ -3561,7 +3563,7 @@ void TNbsDbgLikeActor::HandleSyncResult(
     }
     if (!outerOk || failedSegments) {
         const auto& id = dbg.DDiskIdsPb[k];
-        YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] DDisk sync failed",
+        YDB_LOG_ERROR("[NbsLoadTablet] DDisk sync failed",
             {"DBG", MyDbgIndex},
             {"sink", k},
             {"nodeId", id.GetNodeId()},
@@ -3700,7 +3702,7 @@ void TNbsDbgLikeActor::HandleEraseResult(
     if (bIt == EraseInflight.end()) {
         const auto& msg = ev->Get()->Record;
         if (msg.GetStatus() != NKikimrBlobStorage::NDDisk::TReplyStatus::OK) {
-            YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] PB erase result for unknown",
+            YDB_LOG_ERROR("[NbsLoadTablet] PB erase result for unknown",
                 {"cookie", cookie},
                 {"DBG", MyDbgIndex},
                 {"status", DDiskStatusText(msg.GetStatus(), msg.GetErrorReason())});
@@ -3829,7 +3831,7 @@ void TNbsDbgLikeActor::HandleEraseResult(
     BumpPeerReply(dbg, k, EOp::Erase, outerOk);
     if (!outerOk) {
         const auto& id = dbg.PBIdsPb[k];
-        YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] PB erase failed PB",
+        YDB_LOG_ERROR("[NbsLoadTablet] PB erase failed PB",
             {"DBG", MyDbgIndex},
             {"k", k},
             {"nodeId", id.GetNodeId()},
@@ -3955,7 +3957,7 @@ void TNbsDbgLikeActor::HandlePbReadResult(
     if (!ok) {
         errorReason = TStringBuilder() << "PbRead: "
             << DDiskStatusText(msg.GetStatus(), msg.GetErrorReason());
-        YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] PB read failed",
+        YDB_LOG_ERROR("[NbsLoadTablet] PB read failed",
             {"DBG", MyDbgIndex},
             {"cookie", cookie},
             {"VChunk", msg.GetVChunkIndex()},
@@ -4000,7 +4002,7 @@ void TNbsDbgLikeActor::HandleDDiskReadResult(
     if (!ok) {
         errorReason = TStringBuilder() << "DDiskRead: "
             << DDiskStatusText(msg.GetStatus(), msg.GetErrorReason());
-        YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] DDisk read failed",
+        YDB_LOG_ERROR("[NbsLoadTablet] DDisk read failed",
             {"DBG", MyDbgIndex},
             {"cookie", cookie},
             {"status", DDiskStatusText(msg.GetStatus(), msg.GetErrorReason())});
@@ -4027,7 +4029,7 @@ void TNbsDbgLikeActor::HandleConfigureTablet(
         return;
     }
     const auto& cfg = ev->Get()->Record;
-    YDB_LOG_INFO_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] Worker HandleConfigureTablet",
+    YDB_LOG_INFO("[NbsLoadTablet] Worker HandleConfigureTablet",
         {"DBG", MyDbgIndex},
         {"maxInflightLsns", cfg.GetMaxInflightLsns()},
         {"flushBatchSize", cfg.GetFlushBatchSize()},
@@ -4058,12 +4060,12 @@ void TNbsDbgLikeActor::HandleConfigureTablet(
     const ui64 vChunkSizeBytes = AllocConfig.GetVChunkSizeBytes();
     if (!params.IoValid && wantIo != 0) {
         if (wantIo > vChunkSizeBytes) {
-            YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] Worker > keeping",
+            YDB_LOG_ERROR("[NbsLoadTablet] Worker > keeping",
                 {"handleConfigureTabletIoSizeBytes", wantIo},
                 {"VChunkSizeBytes", vChunkSizeBytes},
                 {"previousIoSizeBytes", IoSizeBytes});
         } else {
-            YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTablet] Worker does not divide keeping",
+            YDB_LOG_ERROR("[NbsLoadTablet] Worker does not divide keeping",
                 {"handleConfigureTabletIoSizeBytes", wantIo},
                 {"VChunkSizeBytes", vChunkSizeBytes},
                 {"previousIoSizeBytes", IoSizeBytes});

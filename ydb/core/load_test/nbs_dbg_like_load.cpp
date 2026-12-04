@@ -31,6 +31,8 @@
 #include <util/string/cast.h>
 #include <util/string/printf.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BS_LOAD_TEST
+
 namespace NKikimr::NNbsDbgLike {
 
 namespace {
@@ -152,7 +154,7 @@ TEvLoad::TEvLoadTestFinished* BuildNbsDbgLikeFinishEvent(
     const ui64 readP95Us  = stats.ReadPbUs.GetValueAtPercentile(95.0);
     const ui64 readP99Us  = stats.ReadPbUs.GetValueAtPercentile(99.0);
 
-    YDB_LOG_INFO_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] Run finished",
+    YDB_LOG_INFO("[NbsDbgLikeLoad] Run finished",
         {"tag", tag},
         {"status", (errorReason.empty() ? "OK" : errorReason)},
         {"durationMs", durationMs},
@@ -264,7 +266,7 @@ public:
     }
 
     void Bootstrap() {
-        YDB_LOG_INFO_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] Bootstrap ",
+        YDB_LOG_INFO("[NbsDbgLikeLoad] Bootstrap ",
             {"tag", Tag},
             {"tabletId", TabletId},
             {"durationSeconds", Config.GetDurationSeconds()},
@@ -279,7 +281,7 @@ public:
         // already validated by the proxy.
         ComputeWorkerSlice();
         if (!ErrorReason.empty()) {
-            YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] ComputeWorkerSlice error",
+            YDB_LOG_NOTICE("[NbsDbgLikeLoad] ComputeWorkerSlice error",
                 {"tag", Tag},
                 {"errorReason", ErrorReason});
             FinishRun();
@@ -307,14 +309,14 @@ private:
         if (ev->Get()->Status != NKikimrProto::OK) {
             ErrorReason = TStringBuilder()
                 << "pipe connect failed: status=" << static_cast<int>(ev->Get()->Status);
-            YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] Pipe connect error",
+            YDB_LOG_NOTICE("[NbsDbgLikeLoad] Pipe connect error",
                 {"tag", Tag},
                 {"errorReason", ErrorReason});
             FinishRun();
             return;
         }
 
-        YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] Worker ready / starting load",
+        YDB_LOG_NOTICE("[NbsDbgLikeLoad] Worker ready / starting load",
             {"tag", Tag},
             {"effectiveDbgCount", EffectiveDbgCount},
             {"VChunkSizeBytes", VChunkSizeBytes},
@@ -360,7 +362,7 @@ private:
 
     void HandleInitWakeup(TEvents::TEvWakeup::TPtr& ev) {
         if (ev->Get()->Tag == kWakeupInitTimeoutTag) {
-            YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] Pipe connect timeout after",
+            YDB_LOG_NOTICE("[NbsDbgLikeLoad] Pipe connect timeout after",
                 {"kInitTimeout", kInitTimeout},
                 {"tag", Tag},
                 {"tabletId", TabletId});
@@ -505,7 +507,7 @@ private:
         auto res = Inflight.Emplace(addr, size, sentAt, /*IsRead=*/false,
             "NbsDbgLikeLoad.Write", TActivationContext::ActorSystem());
         if (!res) {
-            YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] IssueWrite queue full",
+            YDB_LOG_DEBUG("[NbsDbgLikeLoad] IssueWrite queue full",
                 {"tag", Tag},
                 {"resError", res.error()});
             return false;
@@ -519,7 +521,7 @@ private:
         ev->Payload = TRope(WritePayload);
         NTabletPipe::SendData(SelfId(), PipeClient, ev.release(), cookie, std::move(traceId));
         ++WriteInFlight;
-        YDB_LOG_TRACE_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] IssueWrite",
+        YDB_LOG_TRACE("[NbsDbgLikeLoad] IssueWrite",
             {"cookie", cookie},
             {"addr", addr},
             {"size", size},
@@ -543,7 +545,7 @@ private:
         auto res = Inflight.Emplace(addr, size, sentAt, /*IsRead=*/true,
             "NbsDbgLikeLoad.Read", TActivationContext::ActorSystem());
         if (!res) {
-            YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] IssueRead queue full",
+            YDB_LOG_DEBUG("[NbsDbgLikeLoad] IssueRead queue full",
                 {"tag", Tag},
                 {"resError", res.error()});
             return false;
@@ -553,7 +555,7 @@ private:
         auto ev = std::make_unique<TEvLoad::TEvNbsRead>(addr, size);
         NTabletPipe::SendData(SelfId(), PipeClient, ev.release(), cookie, std::move(traceId));
         ++ReadInFlight;
-        YDB_LOG_TRACE_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] IssueRead",
+        YDB_LOG_TRACE("[NbsDbgLikeLoad] IssueRead",
             {"cookie", cookie},
             {"addr", addr},
             {"size", size},
@@ -574,7 +576,7 @@ private:
         if (!entry) {
             const auto& record = ev->Get()->Record;
             if (record.GetStatus() != NBSIO_OK) {
-                YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] HandleWriteResult unknown cookie",
+                YDB_LOG_ERROR("[NbsDbgLikeLoad] HandleWriteResult unknown cookie",
                     {"tag", Tag},
                     {"cookie", cookie},
                     {"status", ENbsIoResultStatus_Name(record.GetStatus())},
@@ -586,7 +588,7 @@ private:
         // monotonic cookies; if it ever fires, erase the entry and release
         // its inflight budget so the queue front can't be pinned forever.
         if (entry->IsRead) {
-            YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] HandleWriteResult cookie type mismatch expected write but IsRead=true",
+            YDB_LOG_ERROR("[NbsDbgLikeLoad] HandleWriteResult cookie type mismatch expected write but IsRead=true",
                 {"tag", Tag},
                 {"cookie", cookie});
             Y_DEBUG_ABORT_UNLESS(false, "cookie type mismatch in HandleWriteResult");
@@ -616,7 +618,7 @@ private:
             e.Span.EndError(ev->Get()->Record.GetReason());
         }
         const bool measure = InMeasurementWindow();
-        YDB_LOG_TRACE_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] HandleWriteResult",
+        YDB_LOG_TRACE("[NbsDbgLikeLoad] HandleWriteResult",
             {"cookie", cookie},
             {"status", ENbsIoResultStatus_Name(ev->Get()->Record.GetStatus())},
             {"latencyUs", latencyUs},
@@ -644,7 +646,7 @@ private:
             }
             const ui32 stopCount = Config.GetStopOnWritesDoneCount();
             if (stopCount > 0 && WritesOk >= stopCount && !Draining) {
-                YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] StopOnWritesDoneCount reached",
+                YDB_LOG_NOTICE("[NbsDbgLikeLoad] StopOnWritesDoneCount reached",
                     {"tag", Tag},
                     {"writesOk", WritesOk});
                 BeginDraining();
@@ -652,7 +654,7 @@ private:
             }
         } else {
             const auto& record = ev->Get()->Record;
-            YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] HandleWriteResult error",
+            YDB_LOG_ERROR("[NbsDbgLikeLoad] HandleWriteResult error",
                 {"tag", Tag},
                 {"cookie", cookie},
                 {"addr", e.Address},
@@ -686,7 +688,7 @@ private:
         if (!entry) {
             const auto& record = ev->Get()->Record;
             if (record.GetStatus() != NBSIO_OK) {
-                YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] HandleReadResult unknown cookie",
+                YDB_LOG_ERROR("[NbsDbgLikeLoad] HandleReadResult unknown cookie",
                     {"tag", Tag},
                     {"cookie", cookie},
                     {"status", ENbsIoResultStatus_Name(record.GetStatus())},
@@ -698,7 +700,7 @@ private:
         // monotonic cookies; if it ever fires, erase the entry and release
         // its inflight budget so the queue front can't be pinned forever.
         if (!entry->IsRead) {
-            YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] HandleReadResult cookie type mismatch expected read but IsRead=false",
+            YDB_LOG_ERROR("[NbsDbgLikeLoad] HandleReadResult cookie type mismatch expected read but IsRead=false",
                 {"tag", Tag},
                 {"cookie", cookie});
             Y_DEBUG_ABORT_UNLESS(false, "cookie type mismatch in HandleReadResult");
@@ -728,7 +730,7 @@ private:
             e.Span.EndError(ev->Get()->Record.GetReason());
         }
         const bool measure = InMeasurementWindow();
-        YDB_LOG_TRACE_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] HandleReadResult",
+        YDB_LOG_TRACE("[NbsDbgLikeLoad] HandleReadResult",
             {"cookie", cookie},
             {"status", ENbsIoResultStatus_Name(ev->Get()->Record.GetStatus())},
             {"latencyUs", latencyUs},
@@ -756,7 +758,7 @@ private:
             }
         } else {
             const auto& record = ev->Get()->Record;
-            YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] HandleReadResult error",
+            YDB_LOG_ERROR("[NbsDbgLikeLoad] HandleReadResult error",
                 {"tag", Tag},
                 {"cookie", cookie},
                 {"addr", e.Address},
@@ -786,7 +788,7 @@ private:
     }
 
     void HandlePoison(TEvents::TEvPoisonPill::TPtr&) {
-        YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] Drain start",
+        YDB_LOG_NOTICE("[NbsDbgLikeLoad] Drain start",
             {"tag", Tag},
             {"writeInFlight", WriteInFlight},
             {"readInFlight", ReadInFlight});
@@ -802,7 +804,7 @@ private:
             return;
         }
         if (ev->Get()->Tag == kWakeupDrainTimeoutTag) {
-            YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] Drain timeout — forcing finish",
+            YDB_LOG_ERROR("[NbsDbgLikeLoad] Drain timeout — forcing finish",
                 {"tag", Tag},
                 {"writeInFlight", WriteInFlight},
                 {"readInFlight", ReadInFlight});
@@ -818,7 +820,7 @@ private:
             return;
         }
         PipeClient = TActorId();
-        YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] Pipe to tablet destroyed during run",
+        YDB_LOG_ERROR("[NbsDbgLikeLoad] Pipe to tablet destroyed during run",
             {"tabletId", TabletId},
             {"tag", Tag},
             {"writeInFlight", WriteInFlight},
@@ -1042,7 +1044,7 @@ public:
         const auto& config = Cmd.GetWorkloadConfig();
         TotalMaxInFlight = config.GetMaxInFlight();
 
-        YDB_LOG_INFO_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] Proxy bootstrap",
+        YDB_LOG_INFO("[NbsDbgLikeLoad] Proxy bootstrap",
             {"tag", Tag},
             {"tabletId", TabletId},
             {"totalMaxInFlight", TotalMaxInFlight});
@@ -1185,7 +1187,7 @@ private:
             * static_cast<ui64>(targetNumVChunks) * (vChunkSizeBytes / ioBytes);
         numWorkers = static_cast<ui32>(Min<ui64>(numWorkers, addressSpaceIoUnits));
 
-        YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] Proxy GetSummary OK",
+        YDB_LOG_NOTICE("[NbsDbgLikeLoad] Proxy GetSummary OK",
             {"tag", Tag},
             {"totalDbgCount", totalDbgs},
             {"readyDbgCount", readyDbgs},
@@ -1286,7 +1288,7 @@ private:
         }
         if (ev->Get()->Tag == kWakeupInitTimeoutTag) {
             const TDuration budget = Cmd.GetRequireReady() ? TDuration::Seconds(Cmd.GetStartupTimeoutSeconds()) : kInitTimeout;
-            YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] Proxy initialization timeout after",
+            YDB_LOG_NOTICE("[NbsDbgLikeLoad] Proxy initialization timeout after",
                 {"budget", budget},
                 {"tag", Tag},
                 {"tabletId", TabletId});
@@ -1318,7 +1320,7 @@ private:
             }
         }
 
-        YDB_LOG_INFO_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] Proxy worker finished",
+        YDB_LOG_INFO("[NbsDbgLikeLoad] Proxy worker finished",
             {"tag", Tag},
             {"remainingWorkers", Workers.size()});
 
@@ -1334,7 +1336,7 @@ private:
         ProxyPipeClient = TActorId();
         // The proxy pipe dying during the run is benign: ConfigureTablet was
         // already delivered. Workers have their own pipes and self-manage.
-        YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] Proxy pipe to tablet destroyed during run",
+        YDB_LOG_DEBUG("[NbsDbgLikeLoad] Proxy pipe to tablet destroyed during run",
             {"tabletId", TabletId},
             {"tag", Tag});
     }
@@ -1347,14 +1349,14 @@ private:
         // The init-timeout wakeup scheduled in Bootstrap() is not cancelled
         // on the success path and fires here; ignore it.
         if (ev->Get()->Tag != kWakeupInitTimeoutTag) {
-            YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] Proxy unexpected wakeup",
+            YDB_LOG_DEBUG("[NbsDbgLikeLoad] Proxy unexpected wakeup",
                 {"tag", Tag},
                 {"wakeupTag", ev->Get()->Tag});
         }
     }
 
     void HandlePoison(TEvents::TEvPoisonPill::TPtr&) {
-        YDB_LOG_INFO_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] Proxy poison forwarding to worker(s)",
+        YDB_LOG_INFO("[NbsDbgLikeLoad] Proxy poison forwarding to worker(s)",
             {"tag", Tag},
             {"workersSize", Workers.size()});
         for (const TActorId& worker : Workers) {
@@ -1409,7 +1411,7 @@ private:
     }
 
     void EmitError(TString reason) {
-        YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] Proxy error",
+        YDB_LOG_NOTICE("[NbsDbgLikeLoad] Proxy error",
             {"tag", Tag},
             {"reason", reason});
         if (ProxyPipeClient) {
@@ -1548,7 +1550,7 @@ public:
             return;
         }
 
-        YDB_LOG_INFO_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] Multi bootstrap",
+        YDB_LOG_INFO("[NbsDbgLikeLoad] Multi bootstrap",
             {"tag", Tag},
             {"targets", Cmd.TargetsSize()});
 
@@ -1581,7 +1583,7 @@ public:
                     : nullptr;
                 child.ActorId = Register(
                     CreateNbsDbgLikeLoadActor(childCmd, SelfId(), childCounters, child.ChildTag));
-                YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] Multi local child",
+                YDB_LOG_DEBUG("[NbsDbgLikeLoad] Multi local child",
                     {"tag", Tag},
                     {"tabletId", child.TabletId},
                     {"childTag", child.ChildTag},
@@ -1596,7 +1598,7 @@ public:
                 rec.SetTimestamp(TInstant::Now().Seconds());
                 rec.SetCookie(child.NodeId);
                 Send(MakeLoadServiceID(child.NodeId), req.release());
-                YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] Multi remote child",
+                YDB_LOG_DEBUG("[NbsDbgLikeLoad] Multi remote child",
                     {"tag", Tag},
                     {"tabletId", child.TabletId},
                     {"nodeId", child.NodeId},
@@ -1652,7 +1654,7 @@ private:
             }
         }
         if (!child) {
-            YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] Multi unexpected local finish",
+            YDB_LOG_ERROR("[NbsDbgLikeLoad] Multi unexpected local finish",
                 {"tag", Tag},
                 {"sender", ev->Sender});
             return;
@@ -1676,7 +1678,7 @@ private:
             }
         }
         if (!child) {
-            YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] Multi unexpected remote finish",
+            YDB_LOG_ERROR("[NbsDbgLikeLoad] Multi unexpected remote finish",
                 {"tag", Tag},
                 {"uuid", rec.GetUuid()});
             return;
@@ -1701,7 +1703,7 @@ private:
             return;
         }
         if (rec.GetStatus() != NMsgBusProxy::MSTATUS_OK) {
-            YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] Multi remote rejected child",
+            YDB_LOG_ERROR("[NbsDbgLikeLoad] Multi remote rejected child",
                 {"tag", Tag},
                 {"cookie", rec.GetCookie()},
                 {"rejectedTag", rec.GetTag()},
@@ -1723,7 +1725,7 @@ private:
     }
 
     void HandlePoison(TEvents::TEvPoisonPill::TPtr&) {
-        YDB_LOG_INFO_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] Multi poison forwarding to children",
+        YDB_LOG_INFO("[NbsDbgLikeLoad] Multi poison forwarding to children",
             {"tag", Tag});
         StopUnfinishedChildren();
         // Children will report their results; EmitCombined fires when all done.
@@ -1758,7 +1760,7 @@ private:
             return;
         }
         TerminationConfirmed = false;
-        YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] Multi timeout — forcing finish",
+        YDB_LOG_ERROR("[NbsDbgLikeLoad] Multi timeout — forcing finish",
             {"tag", Tag},
             {"pending", Pending});
         // This actor dies below, so children must be stopped here; otherwise
@@ -1786,7 +1788,7 @@ private:
         if (Pending > 0) {
             --Pending;
         }
-        YDB_LOG_INFO_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] Multi child finished",
+        YDB_LOG_INFO("[NbsDbgLikeLoad] Multi child finished",
             {"tag", Tag},
             {"tabletId", child.TabletId},
             {"remaining", Pending},
@@ -1885,7 +1887,7 @@ private:
             return;
         }
         Emitted = true;
-        YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsDbgLikeLoad] Multi error",
+        YDB_LOG_NOTICE("[NbsDbgLikeLoad] Multi error",
             {"tag", Tag},
             {"reason", reason});
         TNbsDbgLikeFinishStats stats;

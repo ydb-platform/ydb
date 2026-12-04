@@ -40,6 +40,8 @@
 #include <util/string/strip.h>
 #include <util/generic/algorithm.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BS_LOAD_TEST
+
 namespace NKikimr::NNbsDbgLike {
 
 namespace {
@@ -578,7 +580,7 @@ public:
 
         const TDuration timeout = kHelperBaseTimeout;
         Schedule(timeout, new TEvents::TEvWakeup);
-        YDB_LOG_INFO_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTabletHttp] Bootstrap",
+        YDB_LOG_INFO("[NbsLoadTabletHttp] Bootstrap",
             {"op", OpName(Op)},
             {"ownerIdx", OwnerIdx},
             {"timeout", timeout},
@@ -625,7 +627,7 @@ private:
             for (const auto& [poolName, _] : domainsInfo->Domain->StoragePoolTypes) {
                 TenantStoragePools.push_back(poolName);
             }
-            YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTabletHttp] Resolved root domain",
+            YDB_LOG_DEBUG("[NbsLoadTabletHttp] Resolved root domain",
                 {"op", OpName(Op)},
                 {"tenant", (TenantName.empty() ? "<root>" : TenantName)},
                 {"hiveTabletId", HiveTabletId},
@@ -641,7 +643,7 @@ private:
         entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
         entry.Path = SplitPath(TenantName);
 
-        YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTabletHttp] Resolving tenant domain",
+        YDB_LOG_DEBUG("[NbsLoadTabletHttp] Resolving tenant domain",
             {"op", OpName(Op)},
             {"tenant", TenantName});
         Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
@@ -684,7 +686,7 @@ private:
                 TenantStoragePools.push_back(pool.GetName());
             }
         }
-        YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTabletHttp] Resolved tenant domain",
+        YDB_LOG_DEBUG("[NbsLoadTabletHttp] Resolved tenant domain",
             {"op", OpName(Op)},
             {"tenant", TenantName},
             {"hiveTabletId", HiveTabletId},
@@ -697,7 +699,7 @@ private:
         NTabletPipe::TClientConfig pipeConfig{
             .RetryPolicy = {.RetryLimitCount = kPipeRetryLimit}};
         HivePipe = Register(NTabletPipe::CreateClient(SelfId(), HiveTabletId, pipeConfig));
-        YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTabletHttp] Opened Hive pipe",
+        YDB_LOG_DEBUG("[NbsLoadTabletHttp] Opened Hive pipe",
             {"op", OpName(Op)},
             {"tenant", (TenantName.empty() ? "<root>" : TenantName)},
             {"hiveTabletId", HiveTabletId},
@@ -819,7 +821,7 @@ private:
     }
 
     void SendCreate() {
-        YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTabletHttp] Send create to Hive",
+        YDB_LOG_DEBUG("[NbsLoadTabletHttp] Send create to Hive",
             {"ownerIdx", OwnerIdx},
             {"tenant", (TenantName.empty() ? "<root>" : TenantName)},
             {"domain", DomainSchemeShard},
@@ -839,7 +841,7 @@ private:
             for (ui32 i = 0; i < kDefaultChannelCount; ++i) {
                 effectivePoolNames.push_back(TenantStoragePools[i % TenantStoragePools.size()]);
             }
-            YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTabletHttp] Using tenant storage pools for create",
+            YDB_LOG_DEBUG("[NbsLoadTabletHttp] Using tenant storage pools for create",
                 {"ownerIdx", OwnerIdx},
                 {"pools", JoinSeq(",", effectivePoolNames)});
         }
@@ -856,7 +858,7 @@ private:
     }
 
     void SendLookup() {
-        YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTabletHttp] Send lookup to Hive",
+        YDB_LOG_DEBUG("[NbsLoadTabletHttp] Send lookup to Hive",
             {"op", OpName(Op)},
             {"ownerIdx", OwnerIdx},
             {"tenant", (TenantName.empty() ? "<root>" : TenantName)},
@@ -872,7 +874,7 @@ private:
     void Handle(TEvHive::TEvCreateTabletReply::TPtr& ev) {
         const auto& rec = ev->Get()->Record;
         const auto status = rec.GetStatus();
-        YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTabletHttp] Hive reply",
+        YDB_LOG_DEBUG("[NbsLoadTabletHttp] Hive reply",
             {"op", OpName(Op)},
             {"status", NKikimrProto::EReplyStatus_Name(status)},
             {"tabletId", rec.GetTabletID()});
@@ -900,7 +902,7 @@ private:
                 // (Hive only sends that on first boot) and try the idempotent
                 // tablet handler directly.
                 WaitingForTabletCreation = false;
-                YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTabletHttp] Tablet already exists",
+                YDB_LOG_NOTICE("[NbsLoadTabletHttp] Tablet already exists",
                     {"ownerIdx", OwnerIdx},
                     {"tabletId", TabletId});
                 OpenTabletPipe();
@@ -910,7 +912,7 @@ private:
             // back to this helper actor (e.g. routing nuances), so proceed
             // immediately with the idempotent tablet Create request.
             WaitingForTabletCreation = false;
-            YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTabletHttp] Hive create OK, opening tablet pipe immediately",
+            YDB_LOG_DEBUG("[NbsLoadTabletHttp] Hive create OK, opening tablet pipe immediately",
                 {"tabletId", TabletId});
             OpenTabletPipe();
             return;
@@ -922,7 +924,7 @@ private:
 
     void Handle(TEvHive::TEvTabletCreationResult::TPtr& ev) {
         if (Op != EOp::Create || !WaitingForTabletCreation) {
-            YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTabletHttp] Ignoring late tablet creation result",
+            YDB_LOG_DEBUG("[NbsLoadTabletHttp] Ignoring late tablet creation result",
                 {"op", OpName(Op)},
                 {"waitingForTabletCreation", (WaitingForTabletCreation ? "true" : "false")});
             return;
@@ -933,7 +935,7 @@ private:
                 << NKikimrProto::EReplyStatus_Name(rec.GetStatus()));
         }
         WaitingForTabletCreation = false;
-        YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTabletHttp] Tablet created successfully",
+        YDB_LOG_NOTICE("[NbsLoadTabletHttp] Tablet created successfully",
             {"ownerIdx", OwnerIdx},
             {"tabletId", TabletId});
         OpenTabletPipe();
@@ -943,7 +945,7 @@ private:
         NTabletPipe::TClientConfig pipeConfig{
             .RetryPolicy = {.RetryLimitCount = kPipeRetryLimit}};
         TabletPipe = Register(NTabletPipe::CreateClient(SelfId(), TabletId, pipeConfig));
-        YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTabletHttp] Opened tablet pipe",
+        YDB_LOG_DEBUG("[NbsLoadTabletHttp] Opened tablet pipe",
             {"op", OpName(Op)},
             {"tabletId", TabletId},
             {"tabletPipe", TabletPipe});
@@ -955,14 +957,14 @@ private:
             case EOp::Create: {
                 auto ev = std::make_unique<TEvLoad::TEvNbsLoadTabletAllocateGroups>();
                 *ev->Record.MutableAllocConfig() = Allocation;
-                YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTabletHttp] Dispatch tablet create request",
+                YDB_LOG_DEBUG("[NbsLoadTabletHttp] Dispatch tablet create request",
                     {"tabletId", TabletId});
                 NTabletPipe::SendData(SelfId(), TabletPipe, ev.release());
                 break;
             }
             case EOp::Delete: {
                 auto ev = std::make_unique<TEvLoad::TEvNbsLoadTabletDelete>();
-                YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTabletHttp] Dispatch tablet delete request",
+                YDB_LOG_DEBUG("[NbsLoadTabletHttp] Dispatch tablet delete request",
                     {"tabletId", TabletId});
                 NTabletPipe::SendData(SelfId(), TabletPipe, ev.release());
                 break;
@@ -973,7 +975,7 @@ private:
     void Handle(TEvLoad::TEvNbsLoadTabletAllocateGroupsResult::TPtr& ev) {
         const auto& rec = ev->Get()->Record;
         if (rec.GetStatus() == NBSLT_OK) {
-            YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTabletHttp] Tablet create completed",
+            YDB_LOG_NOTICE("[NbsLoadTabletHttp] Tablet create completed",
                 {"tabletId", TabletId});
             return ReplyOk("Tablet created");
         }
@@ -982,7 +984,7 @@ private:
             return;
         }
         if (rec.GetStatus() == NBSLT_ALREADY_INITIALIZED) {
-            YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTabletHttp] Tablet already initialized",
+            YDB_LOG_NOTICE("[NbsLoadTabletHttp] Tablet already initialized",
                 {"tabletId", TabletId});
             return ReplyAlready("Tablet was already initialized");
         }
@@ -999,7 +1001,7 @@ private:
                 << " " << rec.GetErrorReason());
         }
         // Now ask Hive to delete the tablet.
-        YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTabletHttp] Tablet delete acknowledged, requesting Hive delete",
+        YDB_LOG_DEBUG("[NbsLoadTabletHttp] Tablet delete acknowledged, requesting Hive delete",
             {"tabletId", TabletId});
         auto del = std::make_unique<TEvHive::TEvDeleteTablet>();
         auto& rec2 = del->Record;
@@ -1014,7 +1016,7 @@ private:
             return ReplyError(500, TStringBuilder() << "Hive delete failed: "
                 << NKikimrProto::EReplyStatus_Name(rec.GetStatus()));
         }
-        YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTabletHttp] Hive delete completed",
+        YDB_LOG_NOTICE("[NbsLoadTabletHttp] Hive delete completed",
             {"ownerIdx", OwnerIdx},
             {"tabletId", TabletId});
         ReplyOk("Tablet deleted");
@@ -1032,7 +1034,7 @@ private:
 
     void HandleTimeout(TEvents::TEvWakeup::TPtr& ev) {
         if (ev->Get()->Tag == 1) { return RequestStorageInfo(); }
-        YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTabletHttp] Operation timeout",
+        YDB_LOG_ERROR("[NbsLoadTabletHttp] Operation timeout",
             {"op", OpName(Op)},
             {"ownerIdx", OwnerIdx},
             {"tabletId", TabletId});
@@ -1099,7 +1101,7 @@ private:
 
     void ReplyError(ui32 httpStatus, const TString& msg) {
         if (Typed) { return ReplyControl(NMsgBusProxy::MSTATUS_ERROR, msg); }
-        YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTabletHttp] Reply error",
+        YDB_LOG_ERROR("[NbsLoadTabletHttp] Reply error",
             {"op", OpName(Op)},
             {"httpStatus", httpStatus},
             {"reason", msg});
@@ -1141,7 +1143,7 @@ private:
     }
 
     void Cleanup() {
-        YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "[NbsLoadTabletHttp] Cleanup",
+        YDB_LOG_DEBUG("[NbsLoadTabletHttp] Cleanup",
             {"op", OpName(Op)},
             {"tabletId", TabletId},
             {"hivePipe", HivePipe},

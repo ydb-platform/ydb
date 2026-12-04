@@ -9,6 +9,8 @@
 
 #include <google/protobuf/text_format.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::DS_LOAD_TEST
+
 namespace NKikimr::NDataShardLoad {
 
 namespace {
@@ -48,7 +50,7 @@ public:
     }
 
     void Bootstrap(const TActorContext& ctx) {
-        YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Bootstrap called",
+        YDB_LOG_INFO_CTX(ctx, "Bootstrap called",
             {"readIteratorScan", Id},
             {"sample", SampleKeyCount});
 
@@ -58,7 +60,7 @@ public:
 
 private:
     void Connect(const TActorContext &ctx) {
-        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Connect called",
+        YDB_LOG_DEBUG_CTX(ctx, "Connect called",
             {"readIteratorScan", Id},
             {"to", TabletId});
         --ReconnectLimit;
@@ -73,7 +75,7 @@ private:
     void Handle(TEvTabletPipe::TEvClientConnected::TPtr ev, const TActorContext& ctx) {
         TEvTabletPipe::TEvClientConnected *msg = ev->Get();
 
-        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Handle TEvClientConnected called",
+        YDB_LOG_DEBUG_CTX(ctx, "Handle TEvClientConnected called",
             {"readIteratorScan", Id},
             {"status", msg->Status});
 
@@ -87,7 +89,7 @@ private:
     }
 
     void Handle(TEvTabletPipe::TEvClientDestroyed::TPtr, const TActorContext& ctx) {
-        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Handle TEvClientDestroyed called",
+        YDB_LOG_DEBUG_CTX(ctx, "Handle TEvClientDestroyed called",
             {"readIteratorScan", Id});
 
         // sanity check
@@ -133,7 +135,7 @@ private:
             }
 
             if (record.GetFinished() || SampledKeys.size() >= SampleKeyCount) {
-                YDB_LOG_NOTICE_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Finished in iter",
+                YDB_LOG_NOTICE_CTX(ctx, "Finished in iter",
                     {"readIteratorScan", Id},
                     {"delta", delta},
                     {"sampled", SampledKeys.size()},
@@ -146,7 +148,7 @@ private:
 
             return;
         } else if (record.GetFinished()) {
-            YDB_LOG_NOTICE_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Finished",
+            YDB_LOG_NOTICE_CTX(ctx, "Finished",
                 {"readIteratorScan", Id},
                 {"delta", delta},
                 {"read", Oks});
@@ -163,7 +165,7 @@ private:
     }
 
     void StopWithError(const TActorContext& ctx, const TString& reason) {
-        YDB_LOG_WARN_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "stopped with",
+        YDB_LOG_WARN_CTX(ctx, "stopped with",
             {"readIteratorScan", Id},
             {"error", reason});
 
@@ -173,7 +175,7 @@ private:
     }
 
     void HandlePoison(const TActorContext& ctx) {
-        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Tablet received PoisonPill, going to die",
+        YDB_LOG_DEBUG_CTX(ctx, "Tablet received PoisonPill, going to die",
             {"readIteratorScan", Id});
 
         // TODO: cancel iterator

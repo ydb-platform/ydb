@@ -16,6 +16,8 @@
 // 1 Text "id" column, 10 Bytes "field0" - "field9" columns
 // * row is ~ 1 KB, keys are like user1000385178204227360
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::DS_LOAD_TEST
+
 namespace NKikimr::NDataShardLoad {
 
 using TUploadRowsRequestPtr = std::unique_ptr<TEvDataShard::TEvUploadRowsRequest>;
@@ -152,7 +154,7 @@ public:
     }
 
     void Bootstrap(const TActorContext& ctx) {
-        YDB_LOG_NOTICE_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "TUpsertActor Bootstrap with",
+        YDB_LOG_NOTICE_CTX(ctx, "TUpsertActor Bootstrap with",
             {"id", Id},
             {"called", ConfingString},
             {"type", int(RequestType)},
@@ -165,12 +167,12 @@ public:
 private:
     void Connect(const TActorContext &ctx) {
         if (ReconnectLimit != RECONNECT_LIMIT) {
-            YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Will reconnect to retries",
+            YDB_LOG_DEBUG_CTX(ctx, "Will reconnect to retries",
                 {"TUpsertActor", Id},
                 {"tablet", Target.GetTabletId()},
                 {"left", (ReconnectLimit - 1)});
         } else {
-            YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Will connect",
+            YDB_LOG_TRACE_CTX(ctx, "Will connect",
                 {"TUpsertActor", Id},
                 {"tablet", Target.GetTabletId()});
         }
@@ -187,7 +189,7 @@ private:
     void Handle(TEvTabletPipe::TEvClientConnected::TPtr ev, const TActorContext& ctx) {
         TEvTabletPipe::TEvClientConnected *msg = ev->Get();
 
-        YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "TUpsertActor Handle TEvClientConnected called",
+        YDB_LOG_TRACE_CTX(ctx, "TUpsertActor Handle TEvClientConnected called",
             {"id", Id},
             {"status", msg->Status});
 
@@ -202,7 +204,7 @@ private:
     }
 
     void Handle(TEvTabletPipe::TEvClientDestroyed::TPtr, const TActorContext& ctx) {
-        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "TUpsertActor Handle TEvClientDestroyed called",
+        YDB_LOG_DEBUG_CTX(ctx, "TUpsertActor Handle TEvClientDestroyed called",
             {"id", Id});
 
         // sanity check
@@ -225,7 +227,7 @@ private:
                 RequestType,
                 Target.GetTableName());
 
-            YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Sends with",
+            YDB_LOG_TRACE_CTX(ctx, "Sends with",
                 {"TUpsertActor", Id},
                 {"request", CurrentRow},
                 {"batchSize", batchSize},
@@ -258,7 +260,7 @@ private:
 
             ctx.Send(Parent, response.release());
 
-            YDB_LOG_NOTICE_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "TUpsertActor finished",
+            YDB_LOG_NOTICE_CTX(ctx, "TUpsertActor finished",
                 {"id", Id},
                 {"delta", delta},
                 {"errors", Errors});
@@ -267,7 +269,7 @@ private:
     }
 
     void Handle(TEvDataShard::TEvUploadRowsResponse::TPtr ev, const TActorContext& ctx) {
-        YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "TUpsertActor received",
+        YDB_LOG_TRACE_CTX(ctx, "TUpsertActor received",
             {"id", Id},
             {"sender", ev->Sender},
             {"ev", ev->Get()->Record});
@@ -276,7 +278,7 @@ private:
         TEvDataShard::TEvUploadRowsResponse *msg = ev->Get();
         if (msg->Record.GetStatus() != 0) {
             ++Errors;
-            YDB_LOG_WARN_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "TUpsertActor",
+            YDB_LOG_WARN_CTX(ctx, "TUpsertActor",
                 {"id", Id},
                 {"TEvUploadRowsResponse", msg->ToString()});
         }
@@ -285,7 +287,7 @@ private:
     }
 
     void Handle(TEvTablet::TEvLocalMKQLResponse::TPtr ev, const TActorContext& ctx) {
-        YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "TUpsertActor received",
+        YDB_LOG_TRACE_CTX(ctx, "TUpsertActor received",
             {"id", Id},
             {"sender", ev->Sender},
             {"ev", ev->Get()->Record});
@@ -294,7 +296,7 @@ private:
         TEvTablet::TEvLocalMKQLResponse *msg = ev->Get();
         if (msg->Record.GetStatus() != 0) {
             ++Errors;
-            YDB_LOG_WARN_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "TUpsertActor",
+            YDB_LOG_WARN_CTX(ctx, "TUpsertActor",
                 {"id", Id},
                 {"TEvLocalMKQLResponse", msg->ToString()});
         }
@@ -322,13 +324,13 @@ private:
     }
 
     void HandlePoison(const TActorContext& ctx) {
-        YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Load tablet received PoisonPill, going to die");
+        YDB_LOG_INFO_CTX(ctx, "Load tablet received PoisonPill, going to die");
         NTabletPipe::CloseClient(SelfId(), Pipe);
         Die(ctx);
     }
 
     void StopWithError(const TActorContext& ctx, const TString& reason) {
-        YDB_LOG_ERROR_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Load tablet stopped with",
+        YDB_LOG_ERROR_CTX(ctx, "Load tablet stopped with",
             {"error", reason});
         ctx.Send(Parent, new TEvDataShardLoad::TEvTestLoadFinished(Id.SubTag, reason));
         NTabletPipe::CloseClient(SelfId(), Pipe);

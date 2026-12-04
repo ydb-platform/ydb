@@ -34,6 +34,8 @@
 #include <util/string/strip.h>
 #include <util/string/type.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BS_LOAD_TEST
+
 namespace NKikimr {
 
 namespace {
@@ -294,14 +296,14 @@ private:
         if (legacyRequest) {
             ui64 tag = ExtractTagFromCommand(origRequest);
             if (tag) {
-                YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "Received legacy request with",
+                YDB_LOG_NOTICE("Received legacy request with",
                     {"tag", tag});
                 Y_ENSURE(tag >= NextTag, "External tag# " << tag << " should not be less than NextTag = " << NextTag);
                 Y_ENSURE(TakenTags.count(tag) == 0, "External tag# " << tag << " should not be taken");
                 TakenTags.insert(tag);
                 return tag;
             } else {
-                YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "Received legacy request with assigning it a proper tag in a regular way",
+                YDB_LOG_NOTICE("Received legacy request with assigning it a proper tag in a regular way",
                     {"tag", "0,"});
             }
         }
@@ -320,7 +322,7 @@ private:
         UuidByTag[tag] = request.GetUuid();
         auto ret = RequestsInProcessing.emplace(request.GetUuid(), std::move(request));
         Y_ENSURE(ret.second);
-        YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "Added request info",
+        YDB_LOG_NOTICE("Added request info",
             {"tag", tag},
             {"uuid", UuidByTag[tag]});
         return ret.first->second;
@@ -329,7 +331,7 @@ private:
     const TEvLoadTestRequest& GetFixedRequest(TEvLoad::TEvLoadTestRequest::TPtr& ev) {
         const auto& origRequest = ev->Get()->Record;
         if (IsLegacyRequest(origRequest)) {
-            YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "Modifying legacy request to satisfy general expectations");
+            YDB_LOG_NOTICE("Modifying legacy request to satisfy general expectations");
             const auto& modifiedRequest = AddRequestInProcessing(origRequest, /* legacyRequest */ true);
             return modifiedRequest;
         } else {
@@ -342,7 +344,7 @@ private:
             return;
         }
         const TString query = MakeRecordInsertionYql(TestResultsToStore);
-        YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "YQL query to insert",
+        YDB_LOG_DEBUG("YQL query to insert",
             {"records", query});
         RecordInsertionActor = TlsActivationContext->Register(
             CreateYqlSingleQueryActor(
@@ -355,7 +357,7 @@ private:
             )
         );
         TestResultsToStore.clear();
-        YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "Created actor for record insertion",
+        YDB_LOG_NOTICE("Created actor for record insertion",
             {"recordInsertionActor", RecordInsertionActor});
     }
 
@@ -414,13 +416,13 @@ private:
                 TString(kTableCreatedResult)
             )
         );
-        YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "Created actor for table creation",
+        YDB_LOG_NOTICE("Created actor for table creation",
             {"tableCreationActor", TableCreationActor});
     }
 
     void StartReadingResultsFromTable(ui32 offset, ui32 limit) {
         const TString query = MakeRecordSelectionYql(offset, limit);
-        YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "YQL query to select",
+        YDB_LOG_DEBUG("YQL query to select",
             {"records", query});
         auto recordSelectionActor = TlsActivationContext->Register(
             CreateYqlSingleQueryActor(
@@ -432,7 +434,7 @@ private:
                 TString(kRecordsSelectedResult)
             )
         );
-        YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "Created actor for record selection",
+        YDB_LOG_NOTICE("Created actor for record selection",
             {"recordSelectionActor", recordSelectionActor});
     }
 
@@ -715,7 +717,7 @@ public:
         if (request.GetOperation() == TNbsDbgLikeLoadControl::START) {
             auto runIt = NbsDbgLikeLoadRuns.Runs.find(request.GetRequestId());
             if (runIt == NbsDbgLikeLoadRuns.Runs.end()) {
-                YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "NbsDbgLike startup reply for expired run",
+                YDB_LOG_NOTICE("NbsDbgLike startup reply for expired run",
                     {"uuid", request.GetRequestId()});
                 return;
             }
@@ -816,7 +818,7 @@ public:
 
     void Handle(TEvLoad::TEvLoadTestRequest::TPtr& ev) {
         const auto& record = GetFixedRequest(ev);
-        YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "Load test request arrived",
+        YDB_LOG_NOTICE("Load test request arrived",
             {"sender", ev->Sender},
             {"tag", record.GetTag()},
             {"uuid", record.GetUuid()});
@@ -834,7 +836,7 @@ public:
             }
             ProcessCmd(record);
         } catch (const TLoadActorException& ex) {
-            YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "Exception while creating load actor",
+            YDB_LOG_ERROR("Exception while creating load actor",
                 {"what", ex.what()});
             status = NMsgBusProxy::MSTATUS_ERROR;
             error = ex.what();
@@ -858,10 +860,10 @@ public:
 
     void Handle(TEvLoad::TEvLoadTestResponse::TPtr& ev) {
         if (ev->Get()->Record.GetStatus() != NMsgBusProxy::MSTATUS_OK) {
-            YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "Receieved non-OK LoadTestResponse from another node",
+            YDB_LOG_ERROR("Receieved non-OK LoadTestResponse from another node",
                 {"record", ev->ToString()});
         } else {
-            YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "Receieved OK LoadTestResponse from another",
+            YDB_LOG_NOTICE("Receieved OK LoadTestResponse from another",
                 {"node", ev->ToString()});
         }
     }
@@ -878,7 +880,7 @@ public:
                 if (LoadActors.count(tag) != 0) {
                     ythrow TLoadActorException() << Sprintf("duplicate load actor with Tag# %" PRIu64, tag);
                 }
-                YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "Create new load actor with",
+                YDB_LOG_DEBUG("Create new load actor with",
                     {"tag", tag});
                 LoadActors.emplace(tag, TlsActivationContext->Register(CreateWriterLoadTest(cmd, SelfId(),
                                 GetServiceCounters(Counters, "load_actor"), tag)));
@@ -888,7 +890,7 @@ public:
             case NKikimr::TEvLoadTestRequest::CommandCase::kStop: {
                 const auto& cmd = record.GetStop();
                 if (cmd.HasRemoveAllTags() && cmd.GetRemoveAllTags()) {
-                    YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "Delete all running load actors");
+                    YDB_LOG_DEBUG("Delete all running load actors");
                     for (auto& actorPair : LoadActors) {
                         Send(actorPair.second, new TEvents::TEvPoisonPill);
                     }
@@ -900,7 +902,7 @@ public:
                         ythrow TLoadActorException()
                             << Sprintf("load actor with Tag# %" PRIu64 " not found", tag);
                     }
-                    YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "Delete running load actor with",
+                    YDB_LOG_DEBUG("Delete running load actor with",
                         {"tag", tag});
                     Send(iter->second, new TEvents::TEvPoisonPill);
                 }
@@ -912,7 +914,7 @@ public:
                 if (LoadActors.count(tag) != 0) {
                     ythrow TLoadActorException() << Sprintf("duplicate load actor with Tag# %" PRIu64, tag);
                 }
-                YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "Create new load actor with",
+                YDB_LOG_DEBUG("Create new load actor with",
                     {"tag", tag});
                 LoadActors.emplace(tag, TlsActivationContext->Register(CreatePDiskWriterLoadTest(
                                 cmd, SelfId(), GetServiceCounters(Counters, "load_actor"), 0, tag)));
@@ -924,7 +926,7 @@ public:
                 if (LoadActors.count(tag) != 0) {
                     ythrow TLoadActorException() << Sprintf("duplicate load actor with Tag# %" PRIu64, tag);
                 }
-                YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "Create new load actor with",
+                YDB_LOG_DEBUG("Create new load actor with",
                     {"tag", tag});
                 LoadActors.emplace(tag, TlsActivationContext->Register(CreateDDiskLoadTest(
                                 cmd, SelfId(), GetServiceCounters(Counters, "load_actor"), 0, tag, true)));
@@ -936,7 +938,7 @@ public:
                 if (LoadActors.count(tag) != 0) {
                     ythrow TLoadActorException() << Sprintf("duplicate load actor with Tag# %" PRIu64, tag);
                 }
-                YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "Create new load actor with",
+                YDB_LOG_DEBUG("Create new load actor with",
                     {"tag", tag});
                 LoadActors.emplace(tag, TlsActivationContext->Register(CreatePersistentBufferWriterLoadTest(
                                 cmd, SelfId(), GetServiceCounters(Counters, "load_actor"), 0, tag, true)));
@@ -948,7 +950,7 @@ public:
                 if (LoadActors.count(tag) != 0) {
                     ythrow TLoadActorException() << Sprintf("duplicate load actor with Tag# %" PRIu64, tag);
                 }
-                YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "Create new load actor with",
+                YDB_LOG_DEBUG("Create new load actor with",
                     {"tag", tag});
                 LoadActors.emplace(tag, TlsActivationContext->Register(CreatePDiskReaderLoadTest(
                                 cmd, SelfId(), GetServiceCounters(Counters, "load_actor"), 0, tag)));
@@ -960,7 +962,7 @@ public:
                 if (LoadActors.count(tag) != 0) {
                     ythrow TLoadActorException() << Sprintf("duplicate load actor with Tag# %" PRIu64, tag);
                 }
-                YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "Create new load actor with",
+                YDB_LOG_DEBUG("Create new load actor with",
                     {"tag", tag});
                 LoadActors.emplace(tag, TlsActivationContext->Register(CreatePDiskLogWriterLoadTest(
                                 cmd, SelfId(), GetServiceCounters(Counters, "load_actor"), 0, tag)));
@@ -972,7 +974,7 @@ public:
                 if (LoadActors.count(tag) != 0) {
                     ythrow TLoadActorException() << Sprintf("duplicate load actor with Tag# %" PRIu64, tag);
                 }
-                YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "Create new load actor with",
+                YDB_LOG_DEBUG("Create new load actor with",
                     {"tag", tag});
                 LoadActors.emplace(tag, TlsActivationContext->Register(CreateVDiskWriterLoadTest(cmd, SelfId(), tag)));
                 break;
@@ -984,7 +986,7 @@ public:
                     ythrow TLoadActorException() << Sprintf("duplicate load actor with Tag# %" PRIu64, tag);
                 }
 
-                YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "Create new load actor with",
+                YDB_LOG_DEBUG("Create new load actor with",
                     {"tag", tag});
                 LoadActors.emplace(tag, TlsActivationContext->Register(CreateKeyValueWriterLoadTest(
                                 cmd, SelfId(), GetServiceCounters(Counters, "load_actor"), 0, tag)));
@@ -997,7 +999,7 @@ public:
                     ythrow TLoadActorException() << Sprintf("duplicate load actor with Tag# %" PRIu64, tag);
                 }
 
-                YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "Create new Kqp load actor with",
+                YDB_LOG_DEBUG("Create new Kqp load actor with",
                     {"tag", tag});
                 LoadActors.emplace(tag, TlsActivationContext->Register(CreateKqpLoadActor(
                             cmd, SelfId(), GetServiceCounters(Counters, "load_actor"), 0, tag)));
@@ -1010,7 +1012,7 @@ public:
                     ythrow TLoadActorException() << Sprintf("duplicate load actor with Tag# %" PRIu64, tag);
                 }
 
-                YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "Create new memory load actor with",
+                YDB_LOG_DEBUG("Create new memory load actor with",
                     {"tag", tag});
                 LoadActors.emplace(tag, TlsActivationContext->Register(CreateMemoryLoadTest(
                             cmd, SelfId(), GetServiceCounters(Counters, "load_actor"), 0, tag)));
@@ -1023,7 +1025,7 @@ public:
                     ythrow TLoadActorException() << Sprintf("duplicate load actor with Tag# %" PRIu64, tag);
                 }
 
-                YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "Create new YCSB load actor with",
+                YDB_LOG_DEBUG("Create new YCSB load actor with",
                     {"tag", tag});
                 LoadActors.emplace(tag, TlsActivationContext->Register(NDataShardLoad::CreateTestLoadActor(
                             cmd, SelfId(), GetServiceCounters(Counters, "load_actor"), tag)));
@@ -1035,7 +1037,7 @@ public:
                 if (LoadActors.count(tag) != 0) {
                     ythrow TLoadActorException() << Sprintf("duplicate load actor with Tag# %" PRIu64, tag);
                 }
-                YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "Create new interconnect load actor with",
+                YDB_LOG_DEBUG("Create new interconnect load actor with",
                     {"tag", tag});
                 LoadActors.emplace(tag, TlsActivationContext->Register(CreateInterconnectLoadTest(cmd, SelfId(),
                                 GetServiceCounters(Counters, "load_actor"), tag)));
@@ -1047,7 +1049,7 @@ public:
                 if (LoadActors.count(tag) != 0) {
                     ythrow TLoadActorException() << Sprintf("duplicate load actor with Tag# %" PRIu64, tag);
                 }
-                YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "Create new NBS-DBG-Like load actor with",
+                YDB_LOG_DEBUG("Create new NBS-DBG-Like load actor with",
                     {"tag", tag});
                 LoadActors.emplace(tag, TlsActivationContext->Register(
                     NNbsDbgLike::CreateNbsDbgLikeLoadActor(
@@ -1062,7 +1064,7 @@ public:
                     ythrow TLoadActorException() << Sprintf("duplicate load actor with Tag# %" PRIu64, tag);
                 }
 
-                YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "Create new NBS2 load actor with",
+                YDB_LOG_DEBUG("Create new NBS2 load actor with",
                     {"tag", tag});
                 LoadActors.emplace(tag, TlsActivationContext->Register(CreateNBS2LoadActor(
                             cmd, SelfId(), GetServiceCounters(Counters, "load_actor"), 0, tag)));
@@ -1086,7 +1088,7 @@ public:
         const ui32 id = ev->Get()->HttpRequestId;
         auto it = InfoRequests.find(id);
         if (it == InfoRequests.end()) {
-            YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "NbsTabletListPageReady for unknown",
+            YDB_LOG_ERROR("NbsTabletListPageReady for unknown",
                 {"httpRequestId", id});
             return;
         }
@@ -1108,7 +1110,7 @@ public:
         const auto& msg = ev->Get();
         auto iter = LoadActors.find(msg->Tag);
         Y_ABORT_UNLESS(iter != LoadActors.end());
-        YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "Load actor with finished",
+        YDB_LOG_DEBUG("Load actor with finished",
             {"tag", msg->Tag});
         LoadActors.erase(iter);
         const TInstant finishTime = TAppData::TimeProvider->Now();
@@ -1116,7 +1118,7 @@ public:
         if (auto it = NbsDbgLikeLoadRunByTag.find(msg->Tag); it != NbsDbgLikeLoadRunByTag.end()) {
             auto runIt = NbsDbgLikeLoadRuns.Runs.find(it->second);
             if (runIt == NbsDbgLikeLoadRuns.Runs.end()) {
-                YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "NbsDbgLike run finished for expired",
+                YDB_LOG_NOTICE("NbsDbgLike run finished for expired",
                     {"uuid", it->second},
                     {"tag", msg->Tag});
                 NbsDbgLikeLoadRunByTag.erase(it);
@@ -1217,7 +1219,7 @@ public:
                 record.SetJsonResult(str.Str());
             }
             auto requestSender = RequestSender[msg->Tag];
-            YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "Sending TEvNodeFinishResponse back",
+            YDB_LOG_NOTICE("Sending TEvNodeFinishResponse back",
                 {"sender", requestSender});
             Send(requestSender, nodeFinishResponse.Release());
             RequestSender.erase(msg->Tag);
@@ -1253,7 +1255,7 @@ public:
 
         auto requestIt = RequestStatus.find(uuid);
         if (requestIt == RequestStatus.end()) {
-            YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "Node finish response has arrived for unknown request",
+            YDB_LOG_ERROR("Node finish response has arrived for unknown request",
                 {"uuid", uuid});
             return;
         }
@@ -1261,7 +1263,7 @@ public:
         TRequestStatus& status = requestIt->second;
         auto nodeIt = status.NodeResponses.find(nodeId);
         if (nodeIt != status.NodeResponses.end()) {
-            YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "Node finish response has arrived for already finished",
+            YDB_LOG_ERROR("Node finish response has arrived for already finished",
                 {"node", nodeId},
                 {"uuid", uuid});
             return;
@@ -1272,7 +1274,7 @@ public:
         } else {
             ++status.FailedCount;
         }
-        YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "Received responses from finished and failed nodes out of",
+        YDB_LOG_NOTICE("Received responses from finished and failed nodes out of",
             {"finishedCount", status.FinishedCount},
             {"failedCount", status.FailedCount},
             {"startedCount", status.StartedCount});
@@ -1294,7 +1296,7 @@ public:
 
     void Handle(TEvStateStorage::TEvBoardInfo::TPtr& ev) {
         if (ev->Get()->Status != TEvStateStorage::TEvBoardInfo::EStatus::Ok) {
-            YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "Error status for TEvStateStorage::TEvBoardInfo");
+            YDB_LOG_ERROR("Error status for TEvStateStorage::TEvBoardInfo");
             // TODO Reply error to user
             return;
         }
@@ -1320,7 +1322,7 @@ public:
             .FailedCount = 0,
         });
         for (const auto& id : dynNodesIds) {
-            YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "Sending load request",
+            YDB_LOG_DEBUG("Sending load request",
                 {"to", id});
             auto msg = MakeHolder<TEvLoad::TEvLoadTestRequest>();
             msg->Record = request;
@@ -1351,7 +1353,7 @@ public:
         const auto& params = request.GetParams();
         TString mode = params.Has("mode") ? params.Get("mode") : "start";
         info.Mode = mode;
-        YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "Handle http GET request",
+        YDB_LOG_NOTICE("Handle http GET request",
             {"mode", mode},
             {"loadActorsSize", LoadActors.size()});
 
@@ -1426,7 +1428,7 @@ public:
             auto status = google::protobuf::util::JsonStringToMessage(content, &*record);
             success = status.ok();
         } else {
-            YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "Unable to parse request",
+            YDB_LOG_DEBUG("Unable to parse request",
                 {"content", content});
         }
         if (!success) {
@@ -1441,12 +1443,12 @@ public:
 
         TString mode = params.Has("mode") ? params.Get("mode") : "start";
 
-        YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "Handle http POST request",
+        YDB_LOG_NOTICE("Handle http POST request",
             {"mode", mode});
         if (mode == "start") {
             TString errorMsg = "ok";
             auto record = ParseMessage<NKikimr::TEvLoadTestRequest>(request, params.Get("config"));
-            YDB_LOG_INFO_COMP(NKikimrServices::BS_LOAD_TEST, "Received proto parse",
+            YDB_LOG_INFO("Received proto parse",
                 {"config", params.Get("config")},
                 {"success", std::to_string(bool{record})});
 
@@ -1454,11 +1456,11 @@ public:
             TString uuid;
             if (record) {
                 if (params.Has("all_nodes") && params.Get("all_nodes") == "true") {
-                    YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "Running on all nodes");
+                    YDB_LOG_NOTICE("Running on all nodes");
                     RunRecordOnAllNodes(*record, tag, uuid, errorMsg);
                 } else {
                     try {
-                        YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "Running on single node");
+                        YDB_LOG_NOTICE("Running on single node");
                         const auto& modifiedRequest = AddRequestInProcessing(record.value(), /* legacyRequest */ false);
                         tag = modifiedRequest.GetTag();
                         uuid = modifiedRequest.GetUuid();
@@ -1470,7 +1472,7 @@ public:
                 }
             } else {
                 errorMsg = "bad protobuf";
-                YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "",
+                YDB_LOG_ERROR("",
                     {"errorMsg", errorMsg});
             }
 
@@ -1485,13 +1487,13 @@ public:
             *loadReq.MutableStop() = *record;
 
             if (params.Has("all_nodes") && params.Get("all_nodes") == "true") {
-                YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "Stop load on all nodes");
+                YDB_LOG_DEBUG("Stop load on all nodes");
                 ui64 dummyTag;
                 TString dummyUuid;
                 TString dummyMsg;
                 RunRecordOnAllNodes(loadReq, dummyTag, dummyUuid, dummyMsg);
             } else {
-                YDB_LOG_DEBUG_COMP(NKikimrServices::BS_LOAD_TEST, "Stop load",
+                YDB_LOG_DEBUG("Stop load",
                     {"node", SelfId().NodeId()});
                 ProcessCmd(loadReq);
             }
@@ -1499,7 +1501,7 @@ public:
         } else if (mode == "tablet_create" || mode == "tablet_delete") {
             const auto it = InfoRequests.find(id);
             if (it == InfoRequests.end()) {
-                YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "Tablet_* mode has no InfoRequests entry",
+                YDB_LOG_ERROR("Tablet_* mode has no InfoRequests entry",
                     {"mode", mode},
                     {"id", id});
                 return;
@@ -1521,7 +1523,7 @@ public:
 
             const TActorId helperId = Register(NNbsDbgLike::CreateNbsDbgLikeLoadTabletHttpRequest(
                 op, ownerIdx, cfg, origin, subRequestId, pools));
-            YDB_LOG_INFO_COMP(NKikimrServices::BS_LOAD_TEST, "Dispatch tablet helper",
+            YDB_LOG_INFO("Dispatch tablet helper",
                 {"mode", mode},
                 {"ownerIdx", ownerIdx},
                 {"helper", helperId},
@@ -1613,7 +1615,7 @@ public:
             } catch (const TLoadActorException& ex) {
                 errorMsg = ex.what();
             }
-            YDB_LOG_INFO_COMP(NKikimrServices::BS_LOAD_TEST, "Tablet_run",
+            YDB_LOG_INFO("Tablet_run",
                 {"tabletId", tabletId},
                 {"maxInFlight", maxInFlight},
                 {"outTag", outTag},
@@ -1623,7 +1625,7 @@ public:
             // Unknown POST mode: reply so the HTTP client does not hang.
             const auto it = InfoRequests.find(id);
             if (it == InfoRequests.end()) {
-                YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "POST mode has no InfoRequests entry",
+                YDB_LOG_ERROR("POST mode has no InfoRequests entry",
                     {"mode", mode},
                     {"id", id});
                 return;
@@ -1672,37 +1674,37 @@ public:
         const auto* response = ev->Get();
         if (response->Result == kTableCreatedResult) {
             if (response->ErrorMessage.Defined()) {
-                YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "Failed to create test results",
+                YDB_LOG_ERROR("Failed to create test results",
                     {"table", response->ErrorMessage.GetRef()});
             } else {
-                YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "Created test results table");
+                YDB_LOG_NOTICE("Created test results table");
                 StoreResults();
             }
         } else if (response->Result == kRecordsInsertedResult) {
             if (response->ErrorMessage.Defined()) {
-                YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "Failed to save test results into",
+                YDB_LOG_ERROR("Failed to save test results into",
                     {"table", response->ErrorMessage.GetRef()});
             } else {
-                YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "Inserted records with test results");
+                YDB_LOG_NOTICE("Inserted records with test results");
             }
         } else if (response->Result == kRecordsSelectedResult) {
             if (response->ErrorMessage.Defined()) {
-                YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "Failed to select test results",
+                YDB_LOG_ERROR("Failed to select test results",
                     {"table", response->ErrorMessage.GetRef()});
             } else {
-                YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "Selected records from table");
+                YDB_LOG_NOTICE("Selected records from table");
                 Y_ENSURE(response->Response.Defined());
                 if (!LoadResultFromResponseProto(response->Response.GetRef(), ArchivedResults)) {
-                    YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "Failed to parse results from table");
+                    YDB_LOG_ERROR("Failed to parse results from table");
                     ArchivedResults.clear();
                 } else {
-                    YDB_LOG_NOTICE_COMP(NKikimrServices::BS_LOAD_TEST, "Got results",
+                    YDB_LOG_NOTICE("Got results",
                         {"table", ArchivedResults.size()});
                 }
             }
             RespondToArchiveRequests();
         } else {
-            YDB_LOG_ERROR_COMP(NKikimrServices::BS_LOAD_TEST, "Unsupported result from YQL",
+            YDB_LOG_ERROR("Unsupported result from YQL",
                 {"query", response->Result});
         }
     }
@@ -1714,7 +1716,7 @@ public:
         auto it = InfoRequests.find(id);
         Y_ABORT_UNLESS(it != InfoRequests.end());
         THttpInfoRequest& info = it->second;
-        YDB_LOG_INFO_COMP(NKikimrServices::BS_LOAD_TEST, "Handle TEvHttpInfoRes",
+        YDB_LOG_INFO("Handle TEvHttpInfoRes",
             {"pending", info.HttpInfoResPending});
 
         auto actorIt = info.ActorMap.find(ev->Sender);

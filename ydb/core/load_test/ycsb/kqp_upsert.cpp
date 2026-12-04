@@ -15,6 +15,8 @@
 
 #include <google/protobuf/text_format.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::DS_LOAD_TEST
+
 // * Scheme is hardcoded and it is like default YCSB setup:
 // 1 Text "id" column, 10 Bytes "field0" - "field9" columns
 // * row is ~ 1 KB, keys are like user1000385178204227360
@@ -113,7 +115,7 @@ public:
     }
 
     void Bootstrap(const TActorContext& ctx) {
-        YDB_LOG_NOTICE_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Bootstrap",
+        YDB_LOG_NOTICE_CTX(ctx, "Bootstrap",
             {"TKqpUpsertActor", Id},
             {"called", ConfingString});
 
@@ -124,7 +126,7 @@ public:
 private:
     void CreateSession(const TActorContext& ctx) {
         auto kqpProxy = NKqp::MakeKqpProxyID(ctx.SelfID.NodeId());
-        YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Sends event for session creation",
+        YDB_LOG_TRACE_CTX(ctx, "Sends event for session creation",
             {"TKqpUpsertActor", Id},
             {"proxy", kqpProxy});
 
@@ -138,7 +140,7 @@ private:
             return;
 
         auto kqpProxy = NKqp::MakeKqpProxyID(ctx.SelfID.NodeId());
-        YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Sends session close query",
+        YDB_LOG_TRACE_CTX(ctx, "Sends session close query",
             {"TKqpUpsertActor", Id},
             {"proxy", kqpProxy});
 
@@ -153,7 +155,7 @@ private:
             request->Record.MutableRequest()->SetSessionId(Session);
 
             auto kqpProxy = NKqp::MakeKqpProxyID(ctx.SelfID.NodeId());
-            YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Send",
+            YDB_LOG_TRACE_CTX(ctx, "Send",
                 {"TKqpUpsertActor", Id},
                 {"request", CurrentRequest},
                 {"proxy", kqpProxy},
@@ -192,7 +194,7 @@ private:
 
             ctx.Send(Parent, response.release());
 
-            YDB_LOG_NOTICE_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Finished",
+            YDB_LOG_NOTICE_CTX(ctx, "Finished",
                 {"TKqpUpsertActor", Id},
                 {"delta", delta},
                 {"errors", Errors});
@@ -201,7 +203,7 @@ private:
     }
 
     void HandlePoison(const TActorContext& ctx) {
-        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Tablet received PoisonPill, going to die",
+        YDB_LOG_DEBUG_CTX(ctx, "Tablet received PoisonPill, going to die",
             {"TKqpUpsertActor", Id});
         CloseSession(ctx);
         Die(ctx);
@@ -212,7 +214,7 @@ private:
 
         if (response.GetYdbStatus() == Ydb::StatusIds_StatusCode_SUCCESS) {
             Session = response.GetResponse().GetSessionId();
-            YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "",
+            YDB_LOG_DEBUG_CTX(ctx, "",
                 {"TKqpUpsertActor", Id},
                 {"session", Session});
             SendRows(ctx);
@@ -222,7 +224,7 @@ private:
     }
 
     void Handle(NKqp::TEvKqp::TEvQueryResponse::TPtr& ev, const TActorContext& ctx) {
-        YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Received",
+        YDB_LOG_TRACE_CTX(ctx, "Received",
             {"TKqpUpsertActor", Id},
             {"sender", ev->Sender},
             {"ev", ev->Get()->Record.DebugString()});
@@ -238,7 +240,7 @@ private:
     }
 
     void StopWithError(const TActorContext& ctx, const TString& reason) {
-        YDB_LOG_WARN_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Load tablet stopped with",
+        YDB_LOG_WARN_CTX(ctx, "Load tablet stopped with",
             {"error", reason});
         ctx.Send(Parent, new TEvDataShardLoad::TEvTestLoadFinished(Id.SubTag, reason));
         Die(ctx);
@@ -307,7 +309,7 @@ public:
     }
 
     void Bootstrap(const TActorContext& ctx) {
-        YDB_LOG_NOTICE_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Bootstrap",
+        YDB_LOG_NOTICE_CTX(ctx, "Bootstrap",
             {"TKqpUpsertActorMultiSession", Id},
             {"called", ConfingString});
 
@@ -371,7 +373,7 @@ private:
             Actors.emplace_back(ctx.Register(kqpActor));
         }
 
-        YDB_LOG_NOTICE_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Actors each with",
+        YDB_LOG_NOTICE_CTX(ctx, "Actors each with",
             {"TKqpUpsertActorMultiSession", Id},
             {"started", actorsCount},
             {"inflight", requestsPerActor});
@@ -389,7 +391,7 @@ private:
             return;
         }
 
-        YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "",
+        YDB_LOG_INFO_CTX(ctx, "",
             {"kqp", Id},
             {"finished", ev->Get()->ToString()});
 
@@ -409,7 +411,7 @@ private:
             report.SetOperationsError(Errors);
             ctx.Send(Parent, response.release());
 
-            YDB_LOG_NOTICE_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Finished",
+            YDB_LOG_NOTICE_CTX(ctx, "Finished",
                 {"TKqpUpsertActorMultiSession", Id},
                 {"delta", delta},
                 {"oks", Oks},
@@ -428,13 +430,13 @@ private:
     }
 
     void HandlePoison(const TActorContext& ctx) {
-        YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Tablet received PoisonPill, going to die",
+        YDB_LOG_INFO_CTX(ctx, "Tablet received PoisonPill, going to die",
             {"TKqpUpsertActorMultiSession", Id});
         Stop(ctx);
     }
 
     void StopWithError(const TActorContext& ctx, const TString& reason) {
-        YDB_LOG_ERROR_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Stopped with",
+        YDB_LOG_ERROR_CTX(ctx, "Stopped with",
             {"TKqpUpsertActorMultiSession", Id},
             {"error", reason});
 

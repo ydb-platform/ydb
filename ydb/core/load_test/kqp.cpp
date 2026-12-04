@@ -20,6 +20,7 @@
 #include <util/random/fast.h>
 #include <util/random/shuffle.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_LOAD_TEST
 
 namespace NKikimr {
 
@@ -111,7 +112,7 @@ public:
     {}
 
     void Bootstrap(const TActorContext& ctx) {
-        YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::KQP_LOAD_TEST, "Worker TKqpLoadWorker Bootstrap called",
+        YDB_LOG_INFO_CTX(ctx, "Worker TKqpLoadWorker Bootstrap called",
             {"tag", ParentTag},
             {"workerTag", WorkerTag});
 
@@ -125,7 +126,7 @@ private:
     // death
 
     void HandlePoisonPill(const TActorContext& ctx) {
-        YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::KQP_LOAD_TEST, "Worker HandlePoisonPill",
+        YDB_LOG_INFO_CTX(ctx, "Worker HandlePoisonPill",
             {"tag", ParentTag},
             {"workerTag", WorkerTag});
 
@@ -136,7 +137,7 @@ private:
     }
 
     void CloseSession(const TActorContext& ctx) {
-        YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::KQP_LOAD_TEST, "Worker creating event for session close",
+        YDB_LOG_INFO_CTX(ctx, "Worker creating event for session close",
             {"tag", ParentTag},
             {"workerTag", WorkerTag});
 
@@ -151,7 +152,7 @@ private:
     // working
 
     void CreateWorkingSession(const TActorContext& ctx) {
-        YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::KQP_LOAD_TEST, "Worker creating event for session creation",
+        YDB_LOG_INFO_CTX(ctx, "Worker creating event for session creation",
             {"tag", ParentTag},
             {"workerTag", WorkerTag});
         auto ev = MakeHolder<NKqp::TEvKqp::TEvCreateSessionRequest>();
@@ -168,13 +169,13 @@ private:
 
         if (response.GetYdbStatus() == Ydb::StatusIds_StatusCode_SUCCESS) {
             WorkerSession = response.GetResponse().GetSessionId();
-            YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::KQP_LOAD_TEST, "Worker session is created",
+            YDB_LOG_INFO_CTX(ctx, "Worker session is created",
                 {"tag", ParentTag},
                 {"workerTag", WorkerTag},
                 {"sessionId", WorkerSession});
             CreateDataQuery(ctx);
         } else {
-            YDB_LOG_ERROR_CTX_COMP(ctx, NKikimrServices::KQP_LOAD_TEST, "Worker session creation failed",
+            YDB_LOG_ERROR_CTX(ctx, "Worker session creation failed",
                 {"tag", ParentTag},
                 {"workerTag", WorkerTag},
                 {"ev", ev->Get()->ToString()});
@@ -190,7 +191,7 @@ private:
         auto q = std::move(Queries.front());
         Queries.pop_front();
 
-        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::KQP_LOAD_TEST, "Worker query params",
+        YDB_LOG_DEBUG_CTX(ctx, "Worker query params",
             {"tag", ParentTag},
             {"workerTag", WorkerTag},
             {"type", WorkloadType},
@@ -198,7 +199,7 @@ private:
 
         Transactions->Inc();
 
-        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::KQP_LOAD_TEST, "Worker using",
+        YDB_LOG_DEBUG_CTX(ctx, "Worker using",
             {"tag", ParentTag},
             {"workerTag", WorkerTag},
             {"session", WorkerSession});
@@ -210,13 +211,13 @@ private:
         auto& response = ev->Get()->Record;
 
         if (response.GetYdbStatus() == Ydb::StatusIds_StatusCode_SUCCESS) {
-            YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::KQP_LOAD_TEST, "Worker data request status: Success",
+            YDB_LOG_DEBUG_CTX(ctx, "Worker data request status: Success",
                 {"tag", ParentTag},
                 {"workerTag", WorkerTag});
             TransactionsBytesWritten->Add(response.GetResponse().GetQueryStats().ByteSize());
             LatencyHist.RecordValue(response.GetResponse().GetQueryStats().GetDurationUs());
         } else {
-            YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::KQP_LOAD_TEST, "Worker data request status",
+            YDB_LOG_INFO_CTX(ctx, "Worker data request status",
                 {"tag", ParentTag},
                 {"workerTag", WorkerTag},
                 {"status", "fail"},
@@ -325,14 +326,14 @@ public:
     }
 
     void Bootstrap(const TActorContext& ctx) {
-        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::KQP_LOAD_TEST, "TKqpLoadActor Bootstrap called",
+        YDB_LOG_DEBUG_CTX(ctx, "TKqpLoadActor Bootstrap called",
             {"tag", Tag});
 
         Become(&TKqpLoadActor::StateStart);
 
         if (WorkloadClass == "stock") {
             NYdbWorkload::TStockWorkloadParams* params = static_cast<NYdbWorkload::TStockWorkloadParams*>(WorkloadQueryGenParams.get());
-            YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::KQP_LOAD_TEST, "Starting load actor with workload STOCK, Params",
+            YDB_LOG_INFO_CTX(ctx, "Starting load actor with workload STOCK, Params",
                 {"tag", Tag},
                 {"partitionsByLoad", params->PartitionsByLoad},
                 {"orderCount", params->OrderCount},
@@ -343,7 +344,7 @@ public:
                 {"minPartitions", params->MinPartitions});
         } else if (WorkloadClass == "kv") {
             NYdbWorkload::TKvWorkloadParams* params = static_cast<NYdbWorkload::TKvWorkloadParams*>(WorkloadQueryGenParams.get());
-            YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::KQP_LOAD_TEST, "Starting load actor with workload KV, Params",
+            YDB_LOG_INFO_CTX(ctx, "Starting load actor with workload KV, Params",
                 {"tag", Tag},
                 {"initRowCount", params->InitRowCount},
                 {"partitionsByLoad", params->PartitionsByLoad},
@@ -355,7 +356,7 @@ public:
                 {"dbPath", params->DbPath});
         }
 
-        YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::KQP_LOAD_TEST, "Schedule PoisonPill",
+        YDB_LOG_INFO_CTX(ctx, "Schedule PoisonPill",
             {"Tag", Tag});
         EarlyStop = false;
         ctx.Schedule(TDuration::Seconds(DurationSeconds + 10), new TEvents::TEvPoisonPill);
@@ -406,13 +407,13 @@ private:
 
     void HandlePoisonPill(const TActorContext& ctx) {
         EarlyStop = (TAppData::TimeProvider->Now() - TestStartTime).Seconds() < DurationSeconds;
-        YDB_LOG_CRIT_CTX_COMP(ctx, NKikimrServices::KQP_LOAD_TEST, "HandlePoisonPill, but it is supposed to pass away by receiving TEvKqpWorkerResponse from all of the workers",
+        YDB_LOG_CRIT_CTX(ctx, "HandlePoisonPill, but it is supposed to pass away by receiving TEvKqpWorkerResponse from all of the workers",
             {"tag", Tag});
         StartDeathProcess(ctx);
     }
 
     void StartDeathProcess(const TActorContext& ctx) {
-        YDB_LOG_NOTICE_CTX_COMP(ctx, NKikimrServices::KQP_LOAD_TEST, "TKqpLoadActor StartDeathProcess called",
+        YDB_LOG_NOTICE_CTX(ctx, "TKqpLoadActor StartDeathProcess called",
             {"tag", Tag},
             {"deleteTableOnFinish", DeleteTableOnFinish});
 
@@ -442,10 +443,10 @@ private:
         auto& response = ev->Get()->Record;
 
         if (response.GetYdbStatus() == Ydb::StatusIds_StatusCode_SUCCESS) {
-            YDB_LOG_NOTICE_CTX_COMP(ctx, NKikimrServices::KQP_LOAD_TEST, "Drop tables status: SUCCESS",
+            YDB_LOG_NOTICE_CTX(ctx, "Drop tables status: SUCCESS",
                 {"tag", Tag});
         } else {
-            YDB_LOG_ERROR_CTX_COMP(ctx, NKikimrServices::KQP_LOAD_TEST, "Drop tables",
+            YDB_LOG_ERROR_CTX(ctx, "Drop tables",
                 {"tag", Tag},
                 {"status", "FAIL"},
                 {"reason", ev->Get()->ToString()});
@@ -474,7 +475,7 @@ private:
         finishEv->LastHtmlPage = RenderHTML();
         finishEv->JsonResult = GetJsonResult();
         ctx.Send(Parent, finishEv);
-        YDB_LOG_NOTICE_CTX_COMP(ctx, NKikimrServices::KQP_LOAD_TEST, "DeathReport",
+        YDB_LOG_NOTICE_CTX(ctx, "DeathReport",
             {"tag", Tag});
         PassAway();
     }
@@ -502,7 +503,7 @@ private:
     void HandleResult(TEvKqpWorkerResponse::TPtr& ev, const TActorContext& ctx) {
         const auto& response = ev->Get();
 
-        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::KQP_LOAD_TEST, "Got monitoring response",
+        YDB_LOG_DEBUG_CTX(ctx, "Got monitoring response",
             {"tag", Tag},
             {"workerTag", response->WorkerTag});
 
@@ -516,7 +517,7 @@ private:
     // tables creation
 
     void CreateSessionForTablesDDL(const TActorContext& ctx) {
-        YDB_LOG_NOTICE_CTX_COMP(ctx, NKikimrServices::KQP_LOAD_TEST, "Creating event for session creation",
+        YDB_LOG_NOTICE_CTX(ctx, "Creating event for session creation",
             {"tag", Tag});
         auto ev = MakeHolder<NKqp::TEvKqp::TEvCreateSessionRequest>();
 
@@ -532,12 +533,12 @@ private:
 
         if (response.GetYdbStatus() == Ydb::StatusIds_StatusCode_SUCCESS) {
             TableSession = response.GetResponse().GetSessionId();
-            YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::KQP_LOAD_TEST, "Session is created",
+            YDB_LOG_INFO_CTX(ctx, "Session is created",
                 {"tag", Tag},
                 {"sessionId", TableSession});
             CreateTables(ctx);
         } else {
-            YDB_LOG_ERROR_CTX_COMP(ctx, NKikimrServices::KQP_LOAD_TEST, "Session creation failed",
+            YDB_LOG_ERROR_CTX(ctx, "Session creation failed",
                 {"tag", Tag},
                 {"ev", ev->Get()->ToString()});
             Error = TStringBuilder() << "Failed to create session " << ev->Get()->ToString();
@@ -545,7 +546,7 @@ private:
     }
 
     void CreateTables(const TActorContext& ctx) {
-        YDB_LOG_NOTICE_CTX_COMP(ctx, NKikimrServices::KQP_LOAD_TEST, "Creating event for tables creation",
+        YDB_LOG_NOTICE_CTX(ctx, "Creating event for tables creation",
             {"tag", Tag});
 
         auto ev = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>();
@@ -565,12 +566,12 @@ private:
 
         if (response.GetYdbStatus() == Ydb::StatusIds_StatusCode_SUCCESS) {
             Become(&TKqpLoadActor::StateMain);
-            YDB_LOG_NOTICE_CTX_COMP(ctx, NKikimrServices::KQP_LOAD_TEST, "Tables are created",
+            YDB_LOG_NOTICE_CTX(ctx, "Tables are created",
                 {"tag", Tag});
             InitData = WorkloadQueryGen->GetInitialData();
             InsertInitData(ctx);
         } else {
-            YDB_LOG_ERROR_CTX_COMP(ctx, NKikimrServices::KQP_LOAD_TEST, "Tables creation failed",
+            YDB_LOG_ERROR_CTX(ctx, "Tables creation failed",
                 {"tag", Tag},
                 {"ev", ev->Get()->ToString()});
             Error = TStringBuilder() << "Failed to create tables " << ev->Get()->ToString();
@@ -585,7 +586,7 @@ private:
         auto q = std::move(InitData.front());
         InitData.pop_front();
 
-        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::KQP_LOAD_TEST, "Creating request for init query, need",
+        YDB_LOG_DEBUG_CTX(ctx, "Creating request for init query, need",
             {"tag", Tag},
             {"exec", InitData.size() + 1},
             {"session", TableSession});
@@ -597,10 +598,10 @@ private:
         auto& response = ev->Get()->Record;
 
         if (response.GetYdbStatus() == Ydb::StatusIds_StatusCode_SUCCESS) {
-            YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::KQP_LOAD_TEST, "Init query status: SUCCESS",
+            YDB_LOG_DEBUG_CTX(ctx, "Init query status: SUCCESS",
                 {"tag", Tag});
         } else {
-            YDB_LOG_ERROR_CTX_COMP(ctx, NKikimrServices::KQP_LOAD_TEST, "Init query",
+            YDB_LOG_ERROR_CTX(ctx, "Init query",
                 {"tag", Tag},
                 {"status", "FAIL"},
                 {"ev", ev->Get()->ToString()});
@@ -608,7 +609,7 @@ private:
         }
 
         if (InitData.empty()) {
-            YDB_LOG_NOTICE_CTX_COMP(ctx, NKikimrServices::KQP_LOAD_TEST, "Initial query is executed, going to create workers",
+            YDB_LOG_NOTICE_CTX(ctx, "Initial query is executed, going to create workers",
                 {"tag", Tag});
             TestStartTime = TAppData::TimeProvider->Now();
             if (IncreaseSessions) {
@@ -708,7 +709,7 @@ private:
     }
 
     void CloseSession(const TActorContext& ctx) {
-        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::KQP_LOAD_TEST, "Creating event for session close",
+        YDB_LOG_DEBUG_CTX(ctx, "Creating event for session close",
             {"tag", Tag});
 
         auto ev = MakeHolder<NKqp::TEvKqp::TEvCloseSessionRequest>();

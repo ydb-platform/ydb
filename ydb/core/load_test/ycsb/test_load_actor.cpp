@@ -15,6 +15,8 @@
 #include <google/protobuf/text_format.h>
 #include <library/cpp/monlib/service/pages/templates.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::DS_LOAD_TEST
+
 // DataShard load is associated with full path to table: only one load per path can be started.
 //
 // TLoad is used to prepare database (drop, create, configure, etc) and then start load.
@@ -106,7 +108,7 @@ public:
 
     void CreateSession(const TActorContext& ctx) {
         auto kqpProxy = NKqp::MakeKqpProxyID(ctx.SelfID.NodeId());
-        YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Sends event for session creation",
+        YDB_LOG_TRACE_CTX(ctx, "Sends event for session creation",
             {"TLoad", Tag},
             {"proxy", kqpProxy});
 
@@ -120,7 +122,7 @@ public:
             return;
 
         auto kqpProxy = NKqp::MakeKqpProxyID(ctx.SelfID.NodeId());
-        YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Sends session close query",
+        YDB_LOG_TRACE_CTX(ctx, "Sends session close query",
             {"TLoad", Tag},
             {"proxy", kqpProxy});
 
@@ -134,7 +136,7 @@ public:
 
         if (response.GetYdbStatus() == Ydb::StatusIds_StatusCode_SUCCESS) {
             Session = response.GetResponse().GetSessionId();
-            YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "",
+            YDB_LOG_TRACE_CTX(ctx, "",
                 {"TLoad", Tag},
                 {"session", Session});
             PrepareTable(ctx);
@@ -174,7 +176,7 @@ public:
 
     void DropTable(const TActorContext& ctx) {
         const auto& setup = Request.GetTableSetup();
-        YDB_LOG_NOTICE_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Drops",
+        YDB_LOG_NOTICE_CTX(ctx, "Drops",
             {"TLoad", Tag},
             {"table", setup.GetTableName()},
             {"dir", setup.GetWorkingDir()});
@@ -195,7 +197,7 @@ public:
     void CreateTable(const TActorContext& ctx) {
         const auto& setup = Request.GetTableSetup();
 
-        YDB_LOG_NOTICE_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Creates",
+        YDB_LOG_NOTICE_CTX(ctx, "Creates",
             {"TLoad", Tag},
             {"table", setup.GetTableName()},
             {"dir", setup.GetWorkingDir()});
@@ -246,7 +248,7 @@ public:
     }
 
     void Handle(NKqp::TEvKqp::TEvQueryResponse::TPtr& ev, const TActorContext& ctx) {
-        YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Received",
+        YDB_LOG_TRACE_CTX(ctx, "Received",
             {"TLoad", Tag},
             {"sender", ev->Sender},
             {"ev", ev->Get()->Record.DebugString()});
@@ -313,7 +315,7 @@ public:
         // i.e. shard which calculates stats, compacts, etc
 
         if (!Request.HasTableSetup() || Request.GetTableSetup().GetSkipWarmup()) {
-            YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Skipped warmup",
+            YDB_LOG_INFO_CTX(ctx, "Skipped warmup",
                 {"TLoad", Tag});
 
             State = EState::RunLoad;
@@ -342,7 +344,7 @@ public:
             cmd.SetRowCount(Request.GetReadKqpStart().GetRowCount());
             break;
         default: {
-            YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Skipped warmup",
+            YDB_LOG_INFO_CTX(ctx, "Skipped warmup",
                 {"TLoad", Tag});
             State = EState::RunLoad;
             return PrepareTable(ctx);
@@ -350,7 +352,7 @@ public:
         }
 
         const auto& target = Request.GetTargetShard();
-        YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Warmups in with",
+        YDB_LOG_INFO_CTX(ctx, "Warmups in with",
             {"TLoad", Tag},
             {"table", target.GetTableName()},
             {"dir", target.GetWorkingDir()},
@@ -432,7 +434,7 @@ public:
         }
         }
 
-        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Created load actor of with",
+        YDB_LOG_DEBUG_CTX(ctx, "Created load actor of with",
             {"TLoad", Tag},
             {"type", Request.Command_case()},
             {"tag", tag},
@@ -457,7 +459,7 @@ public:
             return PrepareTable(ctx);
         }
 
-        YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Received finished from with",
+        YDB_LOG_INFO_CTX(ctx, "Received finished from with",
             {"TLoad", Tag},
             {"actor", ev->Sender},
             {"tag", record.GetTag()});
@@ -608,14 +610,14 @@ public:
     }
 
     void HandlePoison(const TActorContext& ctx) {
-        YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Actor received PoisonPill, going to die with",
+        YDB_LOG_INFO_CTX(ctx, "Actor received PoisonPill, going to die with",
             {"TLoad", Tag},
             {"subactorsCount", LoadActors.size()});
         Stop(ctx);
     }
 
     void StopWithError(const TActorContext& ctx, const TString& reason) {
-        YDB_LOG_ERROR_CTX_COMP(ctx, NKikimrServices::DS_LOAD_TEST, "Stopped with killing",
+        YDB_LOG_ERROR_CTX(ctx, "Stopped with killing",
             {"TLoad", Tag},
             {"error", reason},
             {"subactorsCount", LoadActors.size()});

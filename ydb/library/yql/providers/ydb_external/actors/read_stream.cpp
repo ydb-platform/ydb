@@ -1,5 +1,6 @@
 #include "read_stream.h"
 
+#include <ydb/library/sql_identifier/sql_identifier.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/arrow/accessor.h>
 
 #include <arrow/api.h>
@@ -66,18 +67,14 @@ bool IsBool(const Ydb::Type& type) {
     return item.has_type_id() && item.type_id() == Ydb::Type::BOOL;
 }
 
-TString QuoteIdentifier(TStringBuf value) {
+TString QuoteValidatedIdentifier(TStringBuf value) {
     YQL_ENSURE(!value.empty() && value.size() <= 4096, "YdbExternal invalid identifier length");
-    TString result("`");
+
     for (unsigned char c : value) {
         YQL_ENSURE(c >= 32 && c != 127, "YdbExternal control character in identifier");
-        if (c == '`' || c == '\\') {
-            result += '\\';
-        }
-        result += c;
     }
-    result += '`';
-    return result;
+
+    return NKikimr::QuoteYqlIdentifier(value);
 }
 
 template <class T>
@@ -402,9 +399,9 @@ TString BuildReadQuery(const TSource& source) {
             sql << ", ";
         }
         first = false;
-        sql << QuoteIdentifier(column.GetName());
+        sql << QuoteValidatedIdentifier(column.GetName());
     }
-    sql << " FROM " << QuoteIdentifier(source.GetTable()) << ";";
+    sql << " FROM " << QuoteValidatedIdentifier(source.GetTable()) << ";";
     return sql;
 }
 

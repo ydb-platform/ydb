@@ -522,7 +522,7 @@ Y_UNIT_TEST_SUITE(CreateTableFormatter) {
             CREATE TEMPORARY TABLE `table with spaces` (
                 `key` Uint64, `value` String, `cover` Uint32, PRIMARY KEY (`key`)
             );
-            ALTER TABLE `table with spaces` ADD INDEX `index with spaces\\``\x01z` GLOBAL ASYNC ON (`value`);
+            ALTER TABLE `table with spaces` ADD INDEX `index with spaces\x5C``\x01z` GLOBAL ASYNC ON (`value`);
         )");
     }
 }

@@ -250,6 +250,7 @@
 /ydb/core/public_http/ @ydb-platform/fq
 /ydb/core/resource_pools @ydb-platform/fq
 /ydb/library/query_actor @ydb-platform/fq
+/ydb/library/sql_identifier @ydb-platform/fq
 /ydb/library/wasm @ydb-platform/fq
 /ydb/library/yql/providers/common/db_id_async_resolver @ydb-platform/fq
 /ydb/library/yql/providers/common/http_gateway @ydb-platform/fq

@@ -14,7 +14,7 @@ directory's `linters.make.inc`. Coverage applies to the listed subtrees.
 | --- | --- | --- | --- |
 | CS (`@ydb-platform/cs`) | `ydb/core/tx/columnshard` | Common | [.github/config/cpp_format/.clang-format](../../config/cpp_format/.clang-format) |
 | NBS (`@ydb-platform/nbs_yandex`) | `ydb/core/nbs` | Own | [ydb/core/nbs/.clang-format](../../../ydb/core/nbs/.clang-format) |
-| FQ (`@ydb-platform/fq`) | 61 FQ roots listed in [autoincludes.json](../../../build/internal/conf/autoincludes.json) | Common | [.github/config/cpp_format/.clang-format](../../config/cpp_format/.clang-format) |
+| FQ (`@ydb-platform/fq`) | 62 FQ roots listed in [autoincludes.json](../../../build/internal/conf/autoincludes.json) | Common | [.github/config/cpp_format/.clang-format](../../config/cpp_format/.clang-format) |
 
 Update this table when enabling a team's directories or changing their style
 configuration. The examples below show CS's existing setup and how to enable an

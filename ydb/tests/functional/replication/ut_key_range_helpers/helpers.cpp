@@ -1,6 +1,7 @@
 #include "helpers.h"
 
 #include <util/generic/algorithm.h>
+#include <util/generic/size_literals.h>
 #include <util/string/cast.h>
 
 namespace NReplicationTest::NKeyRange {
@@ -52,7 +53,20 @@ std::optional<TTableSummary> TryReadReplicaSummary(MainTestCase& testCase, size_
     return ParseSummary(result, testCase.TableName, rowsPerTransaction);
 }
 
+void WaitStreamCreatorTopicSettings(MainTestCase& testCase, const TString& topicPath) {
+    for (size_t attempt = 0; attempt < 60; ++attempt) {
+        auto result = testCase.TopicClient.DescribeTopic(topicPath).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToOneLineString());
+        if (result.GetTopicDescription().GetPartitionWriteSpeedBytesPerSecond() == 10_MB) {
+            return;
+        }
+        Sleep(TDuration::Seconds(1));
+    }
+    UNIT_FAIL("Replication has not configured the changefeed topic");
+}
+
 void AllowSingleTopicSplitUnderLightLoad(MainTestCase& testCase, const TString& topicPath) {
+    WaitStreamCreatorTopicSettings(testCase, topicPath);
     NYdb::NTopic::TAlterTopicSettings settings;
     settings
         .BeginAlterPartitioningSettings()

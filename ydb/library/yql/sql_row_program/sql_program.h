@@ -34,7 +34,6 @@ struct TSqlProgramCompileResult {
 // Compile a row expression selecting from Input. The returned program owns its
 // compiler and runtime state and can be reused for every row of a scan.
 TSqlProgramCompileResult CompileSqlProgram(TString sql,
-    TConstArrayRef<TSqlColumn> inputSchema, TConstArrayRef<TSqlColumn> outputSchema,
-    bool ansiInForEmptyOrNullableItemsCollections = true);
+    TConstArrayRef<TSqlColumn> inputSchema, TConstArrayRef<TSqlColumn> outputSchema);
 
 }

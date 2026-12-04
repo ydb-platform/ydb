@@ -46,27 +46,6 @@ Y_UNIT_TEST_SUITE(SqlRowProgram) {
         }
     }
 
-    Y_UNIT_TEST(RespectsInSemantics) {
-        const TVector<TSqlColumn> input = {{"k", NScheme::TTypeInfo(NScheme::NTypeIds::Int32), true, {}}};
-        const TVector<TSqlColumn> output = {{"g", NScheme::TTypeInfo(NScheme::NTypeIds::Bool), false, {}}};
-        for (const bool ansi : {false, true}) {
-            auto compiled = CompileSqlProgram("SELECT k IN (2, 3, NULL) AS g FROM Input;", input, output, ansi);
-            UNIT_ASSERT_C(compiled.Program, compiled.Issues.ToString());
-            const i32 miss = 1;
-            const i32 hit = 2;
-            const TSerializedCellVec missing(compiled.Program->Evaluate(TVector<TCell>{TCell::Make(miss)}));
-            const TSerializedCellVec present(compiled.Program->Evaluate(TVector<TCell>{TCell::Make(hit)}));
-            UNIT_ASSERT_VALUES_EQUAL(missing.GetCells().size(), 1u);
-            UNIT_ASSERT_VALUES_EQUAL(present.GetCells().size(), 1u);
-            UNIT_ASSERT_VALUES_EQUAL(missing.GetCells()[0].IsNull(), ansi);
-            if (!ansi) {
-                UNIT_ASSERT(!missing.GetCells()[0].AsValue<bool>());
-            }
-            UNIT_ASSERT(!present.GetCells()[0].IsNull());
-            UNIT_ASSERT(present.GetCells()[0].AsValue<bool>());
-        }
-    }
-
     Y_UNIT_TEST(RejectsInvalidSchemasAndInputRows) {
         const TSqlColumn column{"a", NScheme::TTypeInfo(NScheme::NTypeIds::Int32), true, {}};
         const TVector<TSqlColumn> schema = {column};

@@ -51,6 +51,9 @@
 /ydb/library/yql/providers/dq @ydb-platform/yt
 /ydb/library/yql/udfs/common/knn @ydb-platform/datashard
 
+/ydb/tools/query_replay/ @ydb-platform/qp
+/ydb/tools/query_replay_yt/ @ydb-platform/qp
+
 /ydb/core/http_proxy @ydb-platform/Topics
 /ydb/core/kafka_proxy @ydb-platform/Topics
 /ydb/core/persqueue @ydb-platform/Topics

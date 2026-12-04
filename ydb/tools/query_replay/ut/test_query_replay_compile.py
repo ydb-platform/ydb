@@ -1,8 +1,8 @@
 """
-Compilation of common SQL shapes with an empty recorded plan.
+Compilation of common SQL queries with an empty recorded plan.
 
-If offline replay starts returning compile_error on these queries,
-PR-check fails before nightly QR.
+If Query Replay starts returning compile_error on these queries,
+PR-check fails before nightly Arcadia QR.
 """
 
 import unittest

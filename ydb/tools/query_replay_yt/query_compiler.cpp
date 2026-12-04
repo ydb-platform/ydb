@@ -32,16 +32,11 @@ using namespace NYql::NDq;
 using namespace NKikimr;
 using namespace NKikimr::NKqp;
 
-// Opt-in UT/diagnostic only: real captures can contain ydb_user and other session
-// identity. Never dump GUC values on the default compile path.
+// Opt-in UT diagnostic only (YDB_QUERY_REPLAY_DUMP_GUC=1). Off by default:
+// real captures can contain ydb_user / session identity.
 static void MaybeDumpReplayGuc(const TGUCSettings& gucSettings) {
-    if (GetEnv("YDB_QUERY_REPLAY_DUMP_GUC") != "1") {
-        return;
-    }
-    try {
+    if (GetEnv("YDB_QUERY_REPLAY_DUMP_GUC") == "1") {
         Cerr << "Replay GUC: " << gucSettings.SerializeToString() << Endl;
-    } catch (...) {
-        // Best-effort: a full/broken stderr sink must not abort compilation.
     }
 }
 

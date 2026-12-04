@@ -48,9 +48,6 @@ struct TReadScenario {
             Queries, 1, TInstant::Max(), NKikimrBlobStorage::AsyncRead, false, false);
         Impl = std::make_unique<TGetImpl>(Info, Queues, Request.get(), nullptr, TAccelerationParams{});
         Impl->GenerateInitialRequests(LogCtx, Pending);
-        // Slow primary 2 and handoff 6 are skipped initially. Handoff 7 is
-        // queried for all data parts because it may contain the missing part 3.
-        AssertReads(Pending, {{0, {1}}, {1, {2}}, {3, {4}}, {7, {1, 2, 3, 4}}});
     }
 
     ui32 Disk(const TEvBlobStorage::TEvVGet& get) const {
@@ -112,8 +109,7 @@ struct TReadScenario {
 Y_UNIT_TEST_SUITE(TMinIopsBlockGet) {
     Y_UNIT_TEST(ReadParityWithOneErrorAndTwoOutstandingDisks) {
         TReadScenario s;
-        // Initial reads (checked by the fixture): primary 0 -> part 1,
-        // primary 1 -> part 2, primary 3 -> part 4, handoff 7 -> parts 1..4.
+        s.AssertReads(s.Pending, {{0, {1}}, {1, {2}}, {3, {4}}, {7, {1, 2, 3, 4}}});
         // Part 1 arrives. The fast plan adds nothing to the existing reads, so
         // fallback probes primary 2 for part 3 and handoff 6 for parts 2, 3, 4.
         s.Reply(0, {{2, {3}}, {6, {2, 3, 4}}});
@@ -159,6 +155,7 @@ Y_UNIT_TEST_SUITE(TMinIopsBlockGet) {
 
     Y_UNIT_TEST(FallBackWhenFastPlanOnlyWaitsForAlreadyRequestedData) {
         TReadScenario s;
+        s.AssertReads(s.Pending, {{0, {1}}, {1, {2}}, {3, {4}}, {7, {1, 2, 3, 4}}});
         TBlobState state;
         state.Init(s.Blob, *s.Info);
         state.AddNeeded(0, s.Blob.BlobSize());
@@ -194,6 +191,7 @@ Y_UNIT_TEST_SUITE(TMinIopsBlockGet) {
 
     Y_UNIT_TEST(RestorationNeedsEnoughDistinctPartsAtEveryOffset) {
         TReadScenario s;
+        s.AssertReads(s.Pending, {{0, {1}}, {1, {2}}, {3, {4}}, {7, {1, 2, 3, 4}}});
         TMinIopsBlockStrategy strategy;
         for (ui32 split : {16u, 512u}) {
             TBlobState state;
@@ -220,8 +218,8 @@ Y_UNIT_TEST_SUITE(TMinIopsBlockGet) {
 
     Y_UNIT_TEST(RealDisintegratedLayoutStillReturnsError) {
         TReadScenario s;
-        // The same four initial reads are checked by the fixture. Unlike the
-        // successful-read test, part 1 is still missing after disk 0 fails.
+        s.AssertReads(s.Pending, {{0, {1}}, {1, {2}}, {3, {4}}, {7, {1, 2, 3, 4}}});
+        // Unlike the successful-read test, part 1 is still missing after disk 0 fails.
         // Fallback therefore asks handoff 6 for all data parts, plus primary 2
         // for part 3. The next two real failures generate no further reads.
         s.Group.GetVDiskInSubgroup(s.Blob, 0).SetError(NKikimrProto::ERROR);

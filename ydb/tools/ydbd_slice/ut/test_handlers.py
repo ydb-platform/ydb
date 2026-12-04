@@ -243,7 +243,12 @@ static_erasure: none
             "13 /Berkanavt/kikimr/bin/pinned_versions_override/dynamic/kikimr --ic-port 4\n"
         )
         for cmd, expected in [(static_cmd, ['10']), (dynamic_cmd, ['11', '12', '13'])]:
-            output = subprocess.check_output("ps() { cat; }; " + cmd, shell=True, input=processes, text=True)
+            probe = subprocess.Popen(
+                "ps() { cat; }; " + cmd,
+                shell=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, universal_newlines=True,
+            )
+            output, _ = probe.communicate(processes)
+            self.assertEqual(probe.returncode, 0)
             self.assertEqual(output.split(), expected)
         self.assertEqual(handlers._pid_count('10 20\n30'), 3)
         self.assertEqual(handlers._parse_pids(' 11 22 '), ['11', '22'])

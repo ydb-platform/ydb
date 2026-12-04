@@ -56,7 +56,7 @@ def _dynamic_pids_command():
     return _list_kikimr_pids_command(include_regex='--ic-port', exclude_regex='--node static')
 
 
-class Slice:
+class Slice(object):
     def __init__(
         self,
         components,
@@ -95,11 +95,11 @@ class Slice:
         )
 
     @property
-    def slice_cfg_path(self) -> str:
+    def slice_cfg_path(self):
         return self.__slice_cfg_path
 
     @property
-    def slice_tenants_path(self) -> str:
+    def slice_tenants_path(self):
         return self.__slice_tenants_path
 
     @property
@@ -209,7 +209,7 @@ class Slice:
         )
 
     def __create_databases(self, serverless=False):
-        create_db_template = f"{self.slice_kikimr_path} admin database /{{}}/{{}} create {{}}"
+        create_db_template = "{} admin database /{{}}/{{}} create {{}}".format(self.slice_kikimr_path)
         for domain in self.cluster_details.domains:
             for tenant in domain.tenants:
                 opts = []
@@ -232,9 +232,8 @@ class Slice:
 
     def __init_blobstorage_kikimr(self):
         host = self.nodes.nodes_list[0]
-        cmd = (
-            f"{self.slice_kikimr_path} admin blobstorage config init "
-            f"--yaml-file {self.slice_cfg_path}/config.yaml"
+        cmd = "{} admin blobstorage config init --yaml-file {}/config.yaml".format(
+            self.slice_kikimr_path, self.slice_cfg_path
         )
         blobstorage_init.run_blobstorage_config_init_with_retry(self.nodes, host, cmd)
 
@@ -242,7 +241,7 @@ class Slice:
         try:
             self.__config_client.bootstrap_cluster(str(uuid4()))
         except config_client.ConfigClientError as e:
-            raise RuntimeError(f"Failed to bootstrap cluster: {e}")
+            raise RuntimeError("Failed to bootstrap cluster: {}".format(e))
 
     def _dynamic_provision(self):
         self.__init_blobstorage_kikimr()
@@ -365,9 +364,22 @@ mon={mon}""".format(
         escaped_cmd = cfg.encode('unicode_escape').decode()
 
         cmd = (
-            f"sudo sh -ec 'mkdir -p {logs_dir} {bin_dir}; "
-            f"test -f {slot_binary} || test -L {slot_binary} || ln -sT {self.slice_kikimr_path} {slot_binary}; "
-            f"chown syslog {logs_dir}; touch {env_txt}; /bin/echo -e \"{escaped_cmd}\" > {slot_cfg}'"
+            "sudo sh -ec 'mkdir -p {logs_dir}; "
+            "if [ -d {bin_dir} ] && [ ! -L {bin_dir} ]; then "
+            "    test -f {slot_binary} || test -L {slot_binary} || ln -sT {shared_binary} {slot_binary}; "
+            "else "
+            "    test -L {bin_dir} || ln -sT {shared_bin_dir} {bin_dir}; "
+            "fi; "
+            "chown syslog {logs_dir}; touch {env_txt}; /bin/echo -e \"{cfg}\" > {slot_cfg}'"
+        ).format(
+            logs_dir=logs_dir,
+            bin_dir=bin_dir,
+            slot_binary=slot_binary,
+            shared_binary=self.slice_kikimr_path,
+            shared_bin_dir=os.path.dirname(self.slice_kikimr_path),
+            env_txt=env_txt,
+            cfg=escaped_cmd,
+            slot_cfg=slot_cfg,
         )
         self.nodes.execute_async(cmd, nodes=[node])
 
@@ -638,7 +650,7 @@ mon={mon}""".format(
                 try:
                     self.__config_client.replace_config(self.configurator.static)
                 except config_client.ConfigClientError as e:
-                    raise RuntimeError(f"Failed to config replace cluster: {e}")
+                    raise RuntimeError("Failed to config replace cluster: {}".format(e))
             else:
                 static = self.configurator.create_static_cfg()
                 self._upload_cfg(static)

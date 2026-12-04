@@ -16,7 +16,13 @@ namespace NKikimr::NColumnShard {
 
 class TMoveDataCoordinator::TTxCheckDeletes: public TTransactionBase<TColumnShard> {
     TMoveDataCoordinator& Owner;
-    bool FoundTargetDelete = false;
+    enum class EStage {
+        BlobsToDelete,
+        BlobsToDeleteWT,
+        FoundTargetDelete,
+    };
+
+    EStage Stage = EStage::BlobsToDelete;
 
 public:
     explicit TTxCheckDeletes(TMoveDataCoordinator& owner)
@@ -26,21 +32,29 @@ public:
     }
 
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
-        FoundTargetDelete = false;
         NIceDb::TNiceDb db(txc.DB);
         TBlobGroupSelector selector(Self->Info());
         const auto visit = [&](const TLogoBlobID& id) {
-            FoundTargetDelete = Owner.State->TargetIntervals.Contains(id);
-            return !FoundTargetDelete;
+            if (Owner.State->TargetIntervals.Contains(id)) {
+                Stage = EStage::FoundTargetDelete;
+                return false;
+            }
+            return true;
         };
         using NFindEmptyHistoryIntervals::VisitPersistedBlobs;
-        if (!VisitPersistedBlobs<Schema::BlobsToDelete>(db, selector, visit)) {
+        if (Stage == EStage::BlobsToDelete) {
+            if (!VisitPersistedBlobs<Schema::BlobsToDelete>(db, selector, visit)) {
+                return false;
+            }
+            if (Stage != EStage::FoundTargetDelete) {
+                // New deletes also enter BlobsToDeleteWT, so retries can skip the exhausted legacy table.
+                Stage = EStage::BlobsToDeleteWT;
+            }
+        }
+        if (Stage == EStage::BlobsToDeleteWT && !VisitPersistedBlobs<Schema::BlobsToDeleteWT>(db, selector, visit)) {
             return false;
         }
-        if (!FoundTargetDelete && !VisitPersistedBlobs<Schema::BlobsToDeleteWT>(db, selector, visit)) {
-            return false;
-        }
-        if (FoundTargetDelete) {
+        if (Stage == EStage::FoundTargetDelete) {
             Owner.State->DeleteCheckInFlight = false;
             Owner.State->WaitingForGC = true;
         }
@@ -48,7 +62,7 @@ public:
     }
 
     void Complete(const TActorContext& ctx) override {
-        if (FoundTargetDelete) {
+        if (Stage == EStage::FoundTargetDelete) {
             return;
         }
         Owner.State->DeleteCheckInFlight = false;

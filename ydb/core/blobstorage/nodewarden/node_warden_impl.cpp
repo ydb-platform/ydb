@@ -1870,8 +1870,41 @@ static void CleanupRemovedNodeEntries(NKikimrBlobStorage::TStorageConfig& config
     }
 }
 
+// Compare declarations by value for settings whose consumers use protobuf defaults.
+// Keep presence for fields such as BridgePileId and fields forbidden on nested rings.
+static NKikimrConfig::TStateStorageConfig NormalizeStateStorageDeclaration(NKikimrConfig::TStateStorageConfig config) {
+    config.SetSSId(config.GetSSId());
+    config.SetStateStorageVersion(config.GetStateStorageVersion());
+    const auto normalizeGroup = [](auto& group) {
+        // Group-level boolean settings with declared defaults compare by value.
+        // Nested rings have different presence rules and are normalized separately below.
+        const auto* descriptor = group.GetDescriptor();
+        const auto* reflection = group.GetReflection();
+        for (int i = 0; i < descriptor->field_count(); ++i) {
+            const auto* field = descriptor->field(i);
+            if (field->type() == NProtoBuf::FieldDescriptor::TYPE_BOOL && !field->is_repeated() && field->has_default_value()
+                    && reflection->GetBool(group, field) == field->default_value_bool()) {
+                reflection->ClearField(&group, field);
+            }
+        }
+        group.SetRingGroupActorIdOffset(group.GetRingGroupActorIdOffset());
+        for (auto& ring : *group.MutableRing()) {
+            ring.SetIsDisabled(ring.GetIsDisabled());
+            ring.SetUseSingleNodeActorId(ring.GetUseSingleNodeActorId());
+            ring.SetUseRingSpecificNodeSelection(ring.GetUseRingSpecificNodeSelection());
+        }
+    };
+    if (config.HasRing()) {
+        normalizeGroup(*config.MutableRing());
+    }
+    for (auto& group : *config.MutableRingGroups()) {
+        normalizeGroup(group);
+    }
+    return config;
+}
+
 bool NKikimr::NStorage::DeriveStorageConfig(const NKikimrConfig::TAppConfig& appConfig,
-        NKikimrBlobStorage::TStorageConfig *config, TString *errorReason) {
+        NKikimrBlobStorage::TStorageConfig *config, TString *errorReason, const NKikimrConfig::TDomainsConfig *previousDomains) {
     // copy blob storage config
     if (!appConfig.HasBlobStorageConfig()) {
         *errorReason = "original config missing mandatory BlobStorageConfig section";
@@ -2144,52 +2177,61 @@ bool NKikimr::NStorage::DeriveStorageConfig(const NKikimrConfig::TAppConfig& app
     if (appConfig.HasDomainsConfig()) {
         const auto& domains = appConfig.GetDomainsConfig();
 
-        // we expect strictly one domain
-        if (domains.DomainSize() == 1) {
-            const auto& domain = domains.GetDomain(0);
-
-            auto updateConfig = [&](bool needMerge, auto *to, const auto& from, const char *entity) {
-                if (needMerge) {
-                    *errorReason = NKikimr::NConfig::ValidateStateStorageConfig(entity, *to, from);
-                    if (!errorReason->empty()) {
-                        return false;
+        using TDomains = NKikimrConfig::TDomainsConfig;
+        using TConfig = NKikimrConfig::TStateStorageConfig;
+        const auto findShared = [](const TDomains& domains) -> const TConfig* {
+            if (domains.DomainSize() == 1) {
+                const auto& domain = domains.GetDomain(0);
+                for (const auto& ss : domains.GetStateStorage()) {
+                    if (!domain.SSIdSize() || (domain.SSIdSize() == 1 && ss.GetSSId() == domain.GetSSId(0))) {
+                        return &ss;
                     }
-                }
-
-                to->CopyFrom(from);
-                return true;
-            };
-
-            // find state storage setup for that domain
-            for (const auto& ss : domains.GetStateStorage()) {
-                if (domain.SSIdSize() == 0 || (domain.SSIdSize() == 1 && ss.GetSSId() == domain.GetSSId(0))) {
-                    const bool hadStateStorageConfig = config->HasStateStorageConfig();
-                    const bool hadStateStorageBoardConfig = config->HasStateStorageBoardConfig();
-                    const bool hadSchemeBoardConfig = config->HasSchemeBoardConfig();
-                    if (!updateConfig(hadStateStorageConfig, config->MutableStateStorageConfig(), ss, "StateStorage") ||
-                            !updateConfig(hadStateStorageBoardConfig, config->MutableStateStorageBoardConfig(), ss, "StateStorageBoard") ||
-                            !updateConfig(hadSchemeBoardConfig, config->MutableSchemeBoardConfig(), ss, "SchemeBoard")) {
-                        return false;
-                    }
-                    break;
                 }
             }
-        }
+            return nullptr;
+        };
+        const auto *shared = findShared(domains);
+        const auto *previousShared = previousDomains ? findShared(*previousDomains) : nullptr;
+        const auto update = [&](const char *name, bool hasCurrent, auto mutableConfig,
+                auto hasExplicit, auto getExplicit) {
+            const auto getDeclared = [&](const TDomains& source, const TConfig *fallback) {
+                return (source.*hasExplicit)() ? &(source.*getExplicit)() : fallback;
+            };
+            const TConfig *declared = getDeclared(domains, shared);
+            if (!declared) {
+                return true;
+            }
+            if (previousDomains && hasCurrent) {
+                const TConfig *previous = getDeclared(*previousDomains, previousShared);
+                using NProtoBuf::util::MessageDifferencer;
+                if (previous && (MessageDifferencer::Equals(*previous, *declared) ||
+                        MessageDifferencer::Equals(NormalizeStateStorageDeclaration(*previous),
+                            NormalizeStateStorageDeclaration(*declared)))) {
+                    // SelfHeal may have replaced this layout since the operator last edited it.
+                    return true;
+                }
+            }
 
-#define UPDATE_EXPLICIT_CONFIG(NAME) \
-        if (domains.HasExplicit##NAME##Config()) { \
-            if (config->Has##NAME##Config()) { \
-                *errorReason = NKikimr::NConfig::ValidateStateStorageConfig(#NAME, config->Get##NAME##Config(), domains.GetExplicit##NAME##Config()); \
-                if (!errorReason->empty()) { \
-                    return false; \
-                } \
-            } \
-            config->Mutable##NAME##Config()->CopyFrom(domains.GetExplicit##NAME##Config()); \
-        }
+            auto *current = (config->*mutableConfig)();
+            *errorReason = hasCurrent ? NConfig::ValidateStateStorageConfig(name, *current, *declared)
+                : NConfig::ValidateStateStorageConfigLayout(name, *declared);
+            if (!errorReason->empty()) {
+                return false;
+            }
+            current->CopyFrom(*declared);
+            return true;
+        };
 
-        UPDATE_EXPLICIT_CONFIG(StateStorage)
-        UPDATE_EXPLICIT_CONFIG(StateStorageBoard)
-        UPDATE_EXPLICIT_CONFIG(SchemeBoard)
+#define UPDATE_STATE_STORAGE(NAME) \
+        update(#NAME, config->Has##NAME##Config(), \
+            &NKikimrBlobStorage::TStorageConfig::Mutable##NAME##Config, \
+            &TDomains::HasExplicit##NAME##Config, &TDomains::GetExplicit##NAME##Config)
+
+        if (!UPDATE_STATE_STORAGE(StateStorage) || !UPDATE_STATE_STORAGE(StateStorageBoard) ||
+                !UPDATE_STATE_STORAGE(SchemeBoard)) {
+            return false;
+        }
+#undef UPDATE_STATE_STORAGE
     }
 
     return true;

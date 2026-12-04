@@ -449,6 +449,19 @@ Y_UNIT_TEST_SUITE(StateStorageConfigValidation) {
         }
     }
 
+    Y_UNIT_TEST(BootstrapLayoutAcceptsPersistedMigration) {
+        NKikimrConfig::TStateStorageConfig config;
+        auto* group = config.AddRingGroups();
+        FillRing(group, 3, 3);
+        group->MutableRing(0)->SetIsDisabled(true);
+        UNIT_ASSERT(ValidateStateStorageConfigLayout("SchemeBoard", config).empty());
+        group->SetNToSelect(4);
+        UNIT_ASSERT_STRING_CONTAINS(ValidateStateStorageConfigLayout("SchemeBoard", config), "SchemeBoard RingGroups[0].NToSelect");
+        group->SetNToSelect(3);
+        group->SetWriteOnly(true);
+        UNIT_ASSERT_STRING_CONTAINS(ValidateStateStorageConfigLayout("SchemeBoard", config), "WriteOnly");
+    }
+
     Y_UNIT_TEST(Empty) {
         auto res = ValidateStateStorageConfig("StateStorage", {}, {});
         UNIT_ASSERT_EQUAL(res, "New StateStorage configuration is not filled in");

@@ -72,6 +72,8 @@ EValidationResult ValidateConfig(
     const NKikimrConfig::TAppConfig& config,
     std::vector<TString>& msg);
 
+TString ValidateStateStorageConfigLayout(const char* name, const NKikimrConfig::TStateStorageConfig& config);
+
 TString ValidateStateStorageConfig(
     const char* name, const NKikimrConfig::TStateStorageConfig& oldSSConfig,
     const NKikimrConfig::TStateStorageConfig& newSSConfig,

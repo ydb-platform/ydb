@@ -1659,7 +1659,7 @@ void TNodeBroker::Handle(TEvNodeBroker::TEvRegistrationRequest::TPtr &ev,
         NActors::TScopeId ScopeId;
         TSubDomainKey ServicedSubDomain;
         TString Error;
-        std::optional<TString> ImplicitPileName;
+        TBridgeInfo::TPtr BridgeInfo;
 
     public:
         static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
@@ -1688,10 +1688,10 @@ void TNodeBroker::Handle(TEvNodeBroker::TEvRegistrationRequest::TPtr &ev,
             return TNodeLocation(Ev->Get()->Record.GetLocation()).GetBridgePileName();
         }
 
-        void CheckBridgePile(const TBridgeInfo *bridgeInfo, const TActorContext& ctx) {
+        void CheckBridgePile(const TActorContext& ctx) {
             const auto bridgePileName = GetBridgePileName();
-            const bool resolved = bridgeInfo
-                ? static_cast<bool>(bridgeInfo->ResolvePile(bridgePileName))
+            const bool resolved = BridgeInfo
+                ? static_cast<bool>(BridgeInfo->ResolvePile(bridgePileName))
                 : NBridge::ResolvePileIndex(AppData()->BridgeConfig, bridgePileName).has_value();
             if (!resolved && bridgePileName) {
                 Error = TStringBuilder() << "Incorrect bridge pile name " << *bridgePileName;
@@ -1699,18 +1699,16 @@ void TNodeBroker::Handle(TEvNodeBroker::TEvRegistrationRequest::TPtr &ev,
                 // pile name may be omitted only when there is implicit pile (for cluster converted from non-bridged one)
                 Error = "Bridge pile not specified while bridge mode is enabled";
             }
-            if (bridgeInfo && bridgeInfo->ImplicitPile) {
-                ImplicitPileName = bridgeInfo->ImplicitPile->Name;
-            }
             ResolveTenant(ctx);
         }
 
         void Handle(TEvNodeWardenStorageConfig::TPtr& ev, const TActorContext& ctx) {
-            CheckBridgePile(ev->Get()->BridgeInfo.get(), ctx);
+            BridgeInfo = std::move(ev->Get()->BridgeInfo);
+            CheckBridgePile(ctx);
         }
 
         void HandleStorageConfigUndelivered(const TActorContext& ctx) {
-            CheckBridgePile(nullptr, ctx);
+            CheckBridgePile(ctx);
         }
 
         void ResolveTenant(const TActorContext& ctx) {
@@ -1770,7 +1768,7 @@ void TNodeBroker::Handle(TEvNodeBroker::TEvRegistrationRequest::TPtr &ev,
                 {"servicedSubDomain", ServicedSubDomain});
 
             Send(ReplyTo, new TEvPrivate::TEvResolvedRegistrationRequest(Ev, ScopeId, ServicedSubDomain, std::move(Error),
-                std::move(ImplicitPileName)));
+                std::move(BridgeInfo)));
             Die(ctx);
         }
 

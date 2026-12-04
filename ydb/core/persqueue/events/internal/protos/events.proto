@@ -37,6 +37,10 @@ message TEvPartitionScaleStatusChanged {
     optional string SplitBoundary = 4;
 };
 
+message TEvApplyReplicationConfig {
+    optional TPQTabletConfig TabletConfig = 1;
+};
+
 message TBroadcastPartitionError {
     message TMessageGroup {
         repeated TStatusResponse.TErrorMessage Errors = 1;

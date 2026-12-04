@@ -49,6 +49,7 @@ struct TMutationInvocation {
     EOperationKind Kind = EOperationKind::Failover;
     EDispatchOrigin Origin = EDispatchOrigin::Auto;
     std::optional<TString> Status;
+    TString Issues;
     std::optional<EMutationOutcome> Outcome;
     // Resends after ambiguous outcomes for the record, this invocation included; 0 for the first send.
     ui64 AmbiguousResends = 0;
@@ -64,6 +65,7 @@ struct TSkipperCounters {
 using TPileActionMap = std::map<TString, std::map<EOperationKind, TDecision>>;
 
 struct TSkipperSnapshot {
+    TDatabaseStatus Databases;
     TString ClusterId;
     EMode Mode = EMode::Observe;
     TString ControllerBootId;

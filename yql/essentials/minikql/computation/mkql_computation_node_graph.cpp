@@ -142,7 +142,7 @@ public:
 
     explicit TPatternNodes(TAllocState& allocState)
         : AllocState_(allocState)
-        , MemInfo_(MakeIntrusive<TMemoryUsageInfo>("ComputationPatternNodes"))
+        , MemInfo_(MakeIntrusive<TMemoryUsageHolder>("ComputationPatternNodes"))
     {
 #ifndef NDEBUG
         AllocState_.ActiveMemInfo.emplace(MemInfo_.Get(), MemInfo_);
@@ -175,6 +175,10 @@ public:
 
     const TComputationNodePtrDeque& GetNodes() const {
         return ComputationNodesList_;
+    }
+
+    const IFunctionRegistry& GetFunctionRegistry() const {
+        return *HolderFactory_->GetFunctionRegistry();
     }
 
     IComputationNode* GetComputationNode(TNode* node, bool pop = false, bool require = true) {
@@ -219,7 +223,7 @@ private:
     friend class TComputationGraph;
 
     TAllocState& AllocState_;
-    TIntrusivePtr<TMemoryUsageInfo> MemInfo_;
+    TIntrusivePtr<TMemoryUsageHolder> MemInfo_;
     THolder<THolderFactory> HolderFactory_;
     THolder<TDefaultValueBuilder> ValueBuilder_;
     TComputationMutables Mutables_;
@@ -573,7 +577,7 @@ private:
     const NYql::TLangVersion LangVer_;
     const TComputationNodeFactory Factory_;
     const IFunctionRegistry& FunctionRegistry_;
-    TIntrusivePtr<TMemoryUsageInfo> MemInfo_;
+    TIntrusivePtr<TMemoryUsageHolder> MemInfo_;
     THolder<TNodeFactory> NodeFactory_;
     NUdf::EValidateMode ValidateMode_;
     NUdf::EValidatePolicy ValidatePolicy_;
@@ -590,7 +594,7 @@ public:
     TComputationGraph(TPatternNodes::TPtr& patternNodes, const TComputationOptsFull& compOpts,
                       NYql::NCodegen::ICodegen::TSharedPtr codegen)
         : PatternNodes_(patternNodes)
-        , MemInfo_(MakeIntrusive<TMemoryUsageInfo>("ComputationGraph"))
+        , MemInfo_(MakeIntrusive<TMemoryUsageHolder>("ComputationGraph"))
         , CompOpts_(compOpts)
         , Codegen_(std::move(codegen))
     {
@@ -833,7 +837,7 @@ public:
 
 private:
     const TPatternNodes::TPtr PatternNodes_;
-    const TIntrusivePtr<TMemoryUsageInfo> MemInfo_;
+    const TIntrusivePtr<TMemoryUsageHolder> MemInfo_;
     THolder<THolderFactory> HolderFactory_;
     THolder<TDefaultValueBuilder> ValueBuilder_;
     THolder<TComputationContext> Ctx_;
@@ -882,6 +886,9 @@ public:
         // so that concurrent readers either see the previous state or the fully
         // compiled one, and never an intermediate one.
         auto codegen = NYql::NCodegen::ICodegen::MakeShared(NYql::NCodegen::ETarget::Native);
+        for (const auto callback : PatternNodes_->GetFunctionRegistry().GetUnwindFrameCallbacks()) {
+            codegen->AddUnwindFrameCallback(callback, nullptr);
+        }
         NYql::NCodegen::TCompileStats compileStats;
 
         const auto& nodes = PatternNodes_->GetNodes();

@@ -1,8 +1,12 @@
 #include "prometheus.h"
 
+#include <library/cpp/monlib/consumers/collecting_consumer.h>
 #include <library/cpp/monlib/encode/protobuf/protobuf.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+
+#include <util/generic/hash.h>
+#include <util/string/builder.h>
 
 #include <cmath>
 
@@ -37,6 +41,157 @@ using namespace NMonitoring;
     } while (false)
 
 Y_UNIT_TEST_SUITE(TPrometheusDecoderTest) {
+
+    const TPrometheusDecodeSettings ProcessStartTimeSettings{
+        .CommonStartTimeMetricName = TPrometheusDecodeSettings::PROCESS_START_TIME_METRIC,
+    };
+
+    struct TStartTimeConsumer : public TCollectingConsumer {
+        void OnMetricBegin(EMetricType type) override {
+            UNIT_ASSERT(!ReportedCommonStartTime);
+            TCollectingConsumer::OnMetricBegin(type);
+        }
+
+        void OnCommonStartTimeSeconds(ui32 start) override {
+            UNIT_ASSERT(!InsideSensor);
+            UNIT_ASSERT(!StreamEnded);
+            UNIT_ASSERT(!ReportedCommonStartTime);
+            ReportedCommonStartTime = start;
+            TCollectingConsumer::OnCommonStartTimeSeconds(start);
+        }
+
+        void OnStreamEnd() override {
+            StreamEnded = true;
+        }
+
+        void OnStartTimeSeconds(ui32 start) override {
+            UNIT_ASSERT(InsideSensor);
+            UNIT_ASSERT(Starts.emplace(Metrics.size() - 1, start).second);
+        }
+
+        TMaybe<ui32> ReportedCommonStartTime;
+        bool StreamEnded = false;
+        THashMap<size_t, ui32> Starts;
+    };
+
+    Y_UNIT_TEST(ProcessStartTimeIsEmittedOnceAfterMetrics) {
+        TStartTimeConsumer consumer;
+        DecodePrometheus(
+            "# TYPE requests_total counter\n"
+            "requests_total 3\n"
+            "# TYPE process_start_time_seconds gauge\n"
+            "process_start_time_seconds 1.70000000075e+09 1710000000000\n"
+            "temperature 18\n"
+            "# TYPE latency histogram\n"
+            "latency_bucket{le=\"+Inf\"} 1\n", &consumer, "sensor", ProcessStartTimeSettings);
+
+        UNIT_ASSERT_VALUES_EQUAL(consumer.Metrics.size(), 4);
+        UNIT_ASSERT_EQUAL(consumer.Metrics.back().Kind, EMetricType::HIST_RATE);
+        UNIT_ASSERT(consumer.StreamEnded);
+        UNIT_ASSERT(consumer.ReportedCommonStartTime);
+        UNIT_ASSERT_VALUES_EQUAL(consumer.CommonStartTimeSeconds, 1700000000u);
+        UNIT_ASSERT(consumer.Starts.empty());
+        UNIT_ASSERT_EQUAL(consumer.Metrics[1].Kind, EMetricType::GAUGE);
+        UNIT_ASSERT_VALUES_EQUAL((*consumer.Metrics[1].Values)[0].GetValue().AsDouble(), 1700000000.75);
+    }
+
+    Y_UNIT_TEST(NoCommonStartTimeWithoutUsableProcessMetric) {
+        for (const TStringBuf processSamples : {
+                TStringBuf(),
+                TStringBuf("# HELP process_start_time_seconds Start time\n"),
+                TStringBuf("process_start_time_seconds_other 100\n"),
+                TStringBuf("unrelated{label=\"process_start_time_seconds\"} 100\n"),
+                TStringBuf("process_start_time_seconds NaN\n"),
+                TStringBuf("process_start_time_seconds +Inf\n"),
+                TStringBuf("process_start_time_seconds -Inf\n"),
+                TStringBuf("process_start_time_seconds -1\n"),
+                TStringBuf("process_start_time_seconds 4294967296\n")}) {
+            TStartTimeConsumer consumer;
+            const TString input = TStringBuilder() << "# TYPE requests_total counter\n"
+                "requests_total 3\n" << processSamples;
+            DecodePrometheus(input, &consumer, "sensor", ProcessStartTimeSettings);
+            UNIT_ASSERT(!consumer.Metrics.empty());
+            UNIT_ASSERT_EQUAL(consumer.Metrics[0].Kind, EMetricType::RATE);
+            UNIT_ASSERT(!consumer.ReportedCommonStartTime);
+            UNIT_ASSERT(consumer.Starts.empty());
+        }
+    }
+
+    Y_UNIT_TEST(ProcessStartTimeIsMinimumAcrossSeries) {
+        TStartTimeConsumer consumer;
+        DecodePrometheus(
+            "process_start_time_seconds{instance=\"a\"} 200.25\n"
+            "process_start_time_seconds{instance=\"b\"} 100.75\n"
+            "process_start_time_seconds{instance=\"c\"} -1\n"
+            "process_start_time_seconds{instance=\"d\"} 300\n", &consumer, "sensor", ProcessStartTimeSettings);
+
+        UNIT_ASSERT(consumer.ReportedCommonStartTime);
+        UNIT_ASSERT_VALUES_EQUAL(*consumer.ReportedCommonStartTime, 100u);
+        UNIT_ASSERT_VALUES_EQUAL(consumer.Metrics.size(), 4);
+    }
+
+    Y_UNIT_TEST(CommonStartTimeIsDisabledByDefault) {
+        TStartTimeConsumer consumer;
+        DecodePrometheus(
+            "# TYPE requests_total counter\n"
+            "requests_total 3\n"
+            "process_start_time_seconds 100.75\n",
+            &consumer);
+
+        UNIT_ASSERT(!consumer.ReportedCommonStartTime);
+        UNIT_ASSERT_VALUES_EQUAL(consumer.Metrics.size(), 2);
+        UNIT_ASSERT_EQUAL(consumer.Metrics[0].Kind, EMetricType::RATE);
+        UNIT_ASSERT_EQUAL(consumer.Metrics[1].Kind, EMetricType::GAUGE);
+        UNIT_ASSERT_VALUES_EQUAL((*consumer.Metrics[1].Values)[0].GetValue().AsDouble(), 100.75);
+    }
+
+    Y_UNIT_TEST(UsesConfiguredCommonStartTimeMetric) {
+        TStartTimeConsumer consumer;
+        DecodePrometheus(
+            "process_start_time_seconds 1\n"
+            "worker_start_seconds{instance=\"a\"} 200\n"
+            "worker_start_seconds{instance=\"b\"} 100.75\n",
+            &consumer, "sensor", {.CommonStartTimeMetricName = "worker_start_seconds"});
+
+        UNIT_ASSERT(consumer.ReportedCommonStartTime);
+        UNIT_ASSERT_VALUES_EQUAL(*consumer.ReportedCommonStartTime, 100u);
+        UNIT_ASSERT_VALUES_EQUAL(consumer.Metrics.size(), 3);
+    }
+
+    Y_UNIT_TEST(QuotedProcessStartTimeWithMatchingSamples) {
+        constexpr TStringBuf input =
+            "  { \"process_start_time_seconds\",instance=\"a\"} 0.75\n"
+            "process_start_time_seconds{instance=\"b\"} 0.75\n";
+
+        TStartTimeConsumer consumer;
+        DecodePrometheus(input, &consumer, "sensor", ProcessStartTimeSettings);
+        UNIT_ASSERT(consumer.ReportedCommonStartTime);
+        UNIT_ASSERT_VALUES_EQUAL(*consumer.ReportedCommonStartTime, 0u);
+        UNIT_ASSERT_VALUES_EQUAL(consumer.Metrics.size(), 2);
+        UNIT_ASSERT(consumer.Starts.empty());
+    }
+
+    Y_UNIT_TEST(RawModeKeepsProcessStartTimeAsGauge) {
+        TStartTimeConsumer consumer;
+        auto settings = ProcessStartTimeSettings;
+        settings.Mode = EPrometheusDecodeMode::RAW;
+        DecodePrometheus("process_start_time_seconds 100\n", &consumer, "sensor", settings);
+        UNIT_ASSERT(!consumer.ReportedCommonStartTime);
+        UNIT_ASSERT_VALUES_EQUAL(consumer.Metrics.size(), 1);
+        UNIT_ASSERT_EQUAL(consumer.Metrics[0].Kind, EMetricType::GAUGE);
+        UNIT_ASSERT_VALUES_EQUAL((*consumer.Metrics[0].Values)[0].GetValue().AsDouble(), 100.0);
+    }
+
+    Y_UNIT_TEST(MalformedProcessTimestampPreservesValidPrefix) {
+        TStartTimeConsumer consumer;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(
+            DecodePrometheus("process_start_time_seconds 200\nprocess_start_time_seconds 100 bad\n",
+                             &consumer, "sensor", ProcessStartTimeSettings),
+            TPrometheusDecodeException, "line #2");
+        UNIT_ASSERT_VALUES_EQUAL(consumer.Metrics.size(), 1);
+        UNIT_ASSERT(!consumer.StreamEnded);
+        UNIT_ASSERT(!consumer.ReportedCommonStartTime);
+    }
 
     NProto::TSingleSamplesList Decode(TStringBuf data, const TPrometheusDecodeSettings& settings = TPrometheusDecodeSettings{}) {
         NProto::TSingleSamplesList samples;

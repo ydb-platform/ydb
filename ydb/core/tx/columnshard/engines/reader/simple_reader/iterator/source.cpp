@@ -1,4 +1,5 @@
 #include "fetched_data.h"
+#include "fetching.h"
 #include "plain_read_data.h"
 #include "source.h"
 
@@ -28,6 +29,11 @@
 namespace NKikimr::NOlap::NReader::NSimple {
 
 LWTRACE_USING(YDB_CS_DATA_SOURCE);
+
+TConclusion<NArrow::NSSA::TExecutionResult> TPortionDataSource::DoStartDeduplication(
+    const NArrow::NSSA::TProcessorContext& /*context*/, const ui32 outputId) {
+    return TDuplicateFilter::StartInProgram(*this, outputId);
+}
 
 void IDataSource::InitFetchingPlan(const std::shared_ptr<TFetchingScript>& fetching) {
     YDB_LOG_VERIFY(fetching);
@@ -146,8 +152,9 @@ void TPortionDataSource::NeedFetchColumns(const std::set<ui32>& columnIds, TBlob
                 reading->AddRange(GetPortionAccessor().RestoreBlobRange(c->BlobRange));
                 ++fetchedChunks;
             } else {
-                defaultBlocks.emplace(c->GetAddress(), TPortionDataAccessor::TAssembleBlobInfo(c->GetMeta().GetRecordsCount(),
-                                                           Schema->GetExternalDefaultValueVerified(c->GetColumnId())));
+                defaultBlocks.emplace(c->GetAddress(),
+                    TPortionDataAccessor::TAssembleBlobInfo(c->GetMeta().GetRecordsCount(),
+                        ISnapshotSchema::GetAbsentColumnFill(*Schema, *GetContext()->GetReadMetadata()->GetResultSchema(), c->GetColumnId())));
                 ++nullChunks;
             }
             itFinished = !itFilter.Next(c->GetMeta().GetRecordsCount());
@@ -569,8 +576,8 @@ TConclusion<NCommon::TExecutionResult> TPortionDataSource::DoStartReserveMemory(
     // Upper bound, not the category slice a header may name: the fetcher can still read the rest of the chunk.
     // Not scaled by LIMIT. indexes is empty unless the scan graph was built with EnableCsIndexReadMemoryTracking,
     // which is what attaches an index reserve node.
-    const ui64 sizeToReserve = policy->GetReserveMemorySize(result.GetBlobsSize(), result.GetRawSize(),
-                                   GetContext()->GetReadMetadata()->GetLimitRobustOptional(), GetRecordsCount()) +
+    // SSA can disable its input limit when aggregation needs all matching rows.
+    const ui64 sizeToReserve = policy->GetReserveMemorySize(result.GetBlobsSize(), result.GetRawSize(), context.GetLimit(), GetRecordsCount()) +
                                GetIndexesDataSizeForFetch(indexes);
 
     FOR_DEBUG_LOG(NKikimrServices::COLUMNSHARD_SCAN_EVLOG, AddEvent("mr"));

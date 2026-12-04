@@ -110,6 +110,12 @@ public:
 
     ~TBufferedYsonWriter() override;
 
+    //! Returns the number of serialized bytes pending in the writer's buffer.
+    size_t GetBufferedSize() const
+    {
+        return Buffer_.GetSize();
+    }
+
     void OnStringScalar(TStringBuf value) override;
     void OnInt64Scalar(i64 value) override;
     void OnUint64Scalar(ui64 value) override;
@@ -143,6 +149,11 @@ private:
         static constexpr size_t MaxDirectWriteSize = 64;
 
         explicit TInlineBuffer(IOutputStream* underlyingStream);
+
+        size_t GetSize() const
+        {
+            return Size_;
+        }
 
         Y_FORCE_INLINE void Write(const void* data, size_t length);
         Y_FORCE_INLINE void Write(TStringBuf value);
@@ -264,13 +275,13 @@ protected:
 
 ////////////////////////////////////////////////////////////////////////////////
 
-//! Creates either TYsonWriter or TBufferedBinaryYsonWriter, depending on #format.
+//! Creates either TBufferedYsonWriter or TBufferedBinaryYsonWriter, depending on #format.
 std::unique_ptr<IFlushableYsonConsumer> CreateYsonWriter(
     IZeroCopyOutput* output,
     EYsonFormat format,
     EYsonType type,
     bool enableRaw,
-    int indent = TYsonWriter::DefaultIndent,
+    int indent = TBufferedYsonWriter::DefaultIndent,
     bool passThroughUtf8Characters = false);
 
 ////////////////////////////////////////////////////////////////////////////////

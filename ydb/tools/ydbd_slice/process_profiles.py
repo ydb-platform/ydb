@@ -15,7 +15,7 @@ import os
 import re
 
 from ydb.tools.cfg.utils import write_to_file
-from ydb.tools.ydbd_slice import config_yaml
+from ydb.tools.cfg import config_yaml
 
 ROOT_SLICE_ONLY_KEYS = (
     'process_profiles',

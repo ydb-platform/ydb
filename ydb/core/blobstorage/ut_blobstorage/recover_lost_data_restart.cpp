@@ -1,8 +1,13 @@
+#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
 #include <ydb/core/blobstorage/vdisk/syncer/blobstorage_syncer_data.h>
+#include <ydb/core/blobstorage/vdisk/syncer/blobstorage_syncer_localwriter.h>
 #include <ydb/core/blobstorage/vdisk/syncer/blobstorage_syncer_recoverlostdata.h>
+#include <ydb/core/blobstorage/vdisk/syncer/blobstorage_syncer_recoverlostdata_proxy.h>
 #include <ydb/core/blobstorage/vdisk/syncer/guid_proxyobtain.h>
 #include <ydb/core/blobstorage/vdisk/syncer/guid_recovery.h>
+#include <ydb/core/blobstorage/vdisk/syncer/syncer_tail_spool.h>
+#include <ydb/core/blobstorage/vdisk/synclog/blobstorage_synclogmsgreader.h>
 
 namespace {
 
@@ -175,9 +180,424 @@ void TestRestart(ERestartPoint point) {
     UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetResult(0).GetStatus(), NKikimrProto::OK);
 }
 
+void WipeNodeAndRestart(TEnvironmentSetup& env, ui32 node) {
+    env.Cleanup();
+    for (auto& [key, state] : env.PDiskMockStates) {
+        if (key.first == node) {
+            state.Reset();
+        }
+    }
+    env.Initialize();
+}
+
+enum class ERecoveryPeer { Serial, ReturningRealm };
+
+void TestSchedulerAdoptsRecoveredCursor(ERecoveryPeer mode) {
+    const bool returning = mode == ERecoveryPeer::ReturningRealm;
+    TEnvironmentSetup env({
+        .NodeCount = returning ? 9u : 8u,
+        .Erasure = returning ? TBlobStorageGroupType::ErasureMirror3dc : TBlobStorageGroupType::Erasure4Plus2Block,
+        .EnablePhantomFlagStorage = returning,
+    });
+    env.CreateBoxAndPool(1, 1);
+    env.Sim(TDuration::Minutes(1));
+    const auto groupId = env.GetGroups().front();
+    if (returning) {
+        using TDataCenterState = NKikimrBlobStorage::TDataCenterState;
+        NKikimrBlobStorage::TConfigRequest request;
+        request.SetIgnoreGroupFailModelChecks(true);
+        auto* definition = request.AddCommand()->MutableDefineGroupState()->AddGroups();
+        definition->SetGroupId(groupId);
+        definition->SetGroupState(NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1);
+        for (auto state : {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}) {
+            definition->AddFailRealmStates(state);
+        }
+        UNIT_ASSERT(env.Invoke(request).GetSuccess());
+        env.Sim(TDuration::Seconds(5));
+        definition->SetGroupState(NKikimrBlobStorage::TGroupState::DC_RECOVERY_INV1);
+        definition->MutableFailRealmStates()->Set(2, TDataCenterState::RECOVERING);
+        UNIT_ASSERT(env.Invoke(request).GetSuccess());
+        env.Sim(TDuration::Seconds(30));
+    }
+    const auto info = env.GetGroupInfo(groupId);
+    const auto recoveringDisk = info->GetVDiskId(returning ? 6 : 0);
+    const ui32 node = info->GetActorId(recoveringDisk).NodeId();
+    WipeNodeAndRestart(env, node);
+
+    constexpr ui64 tablet = 4321;
+    auto containsBlock = [&](const TString& data) {
+        bool found = false;
+        auto ignore = [](const auto*) {};
+        auto block = [&](const auto* rec) { found |= rec->TabletId == tablet; };
+        if (!data.empty()) {
+            NSyncLog::TFragmentReader(data).ForEach(ignore, block, ignore, block);
+        }
+        return found;
+    };
+    std::optional<TVDiskID> peer;
+    TActorId service, job;
+    THashMap<TActorId, TActorId> jobs;
+    std::optional<TSyncState> checkpoint, staged, firstOrdinary;
+    std::unique_ptr<IEventHandle> delayedWrite;
+    std::vector<std::unique_ptr<IEventHandle>> commits;
+    bool holdCommits = returning;
+    bool osiris = false;
+    bool startupDone = false;
+    bool delay = true;
+    env.Runtime->FilterFunction = [&](ui32 current, std::unique_ptr<IEventHandle>& ev) {
+        const auto type = ev->GetTypeRewrite();
+        if (current == node) {
+            if (type == TEvBlobStorage::EvFullSyncTailCommitted) {
+                jobs[ev->GetRecipientRewrite()] = ev->Sender;
+            } else if (type == TEvBlobStorage::EvSyncerFullSyncedWithPeer) {
+                const auto& msg = *ev->Get<TEvSyncerFullSyncedWithPeer>();
+                if (!peer) {
+                    peer = msg.VDiskId;
+                    service = info->GetActorId(*peer);
+                    checkpoint = msg.State.SyncState;
+                    UNIT_ASSERT_VALUES_EQUAL(bool(msg.Tail), returning);
+                    if (returning) {
+                        job = jobs.at(msg.Tail);
+                    }
+                }
+                if (holdCommits) {
+                    commits.push_back(std::move(ev));
+                    return false;
+                }
+            } else if (type == NSyncer::TEvTailAppend::EventType && ev->Sender == job) {
+                const auto& fragment = *ev->Get<NSyncer::TEvTailAppend>();
+                if (containsBlock(fragment.Data)) {
+                    staged = fragment.End;
+                }
+            } else if (delay && type == TEvBlobStorage::EvLocalSyncData && peer) {
+                const auto& write = *ev->Get<TEvLocalSyncData>();
+                if (write.VDiskID == *peer && containsBlock(write.Data)) {
+                    UNIT_ASSERT(osiris);
+                    delayedWrite = std::move(ev);
+                    return false;
+                }
+            } else if (type == TEvBlobStorage::EvCallOsiris) {
+                osiris = true;
+            } else if (type == TEvBlobStorage::EvStartupDataSyncDone) {
+                startupDone = true;
+            }
+        }
+        if (returning && osiris && !firstOrdinary && peer && ev->Recipient == service && type == TEvBlobStorage::EvVSyncFull) {
+            const auto& record = ev->Get<TEvBlobStorage::TEvVSyncFull>()->Record;
+            UNIT_ASSERT(!(record.GetSessionAction() == NKikimrBlobStorage::FullSyncOpen
+                    && VDiskIDFromVDiskID(record.GetSourceVDiskID()) == recoveringDisk));
+        }
+        if (peer && !firstOrdinary && ev->Recipient == service && type == TEvBlobStorage::EvVSync) {
+            const auto& record = ev->Get<TEvBlobStorage::TEvVSync>()->Record;
+            if (VDiskIDFromVDiskID(record.GetSourceVDiskID()) == recoveringDisk) {
+                if (!record.HasReadAfter()) {
+                    firstOrdinary = SyncStateFromSyncState(record.GetSyncState());
+                }
+            }
+        }
+        return true;
+    };
+    env.Sim(TDuration::Minutes(1));
+    UNIT_ASSERT(peer && checkpoint);
+    if (returning) {
+        UNIT_ASSERT(!commits.empty() && !osiris);
+        auto block = [&](ui32 generation) {
+            env.WithQueueId(*peer, NKikimrBlobStorage::PutTabletLog, [&](TActorId queue) {
+                const auto reply = env.SyncQuery<TEvBlobStorage::TEvVBlockResult, TEvBlobStorage::TEvVBlock>(
+                        queue, tablet, generation, *peer, TInstant::Max());
+                UNIT_ASSERT_VALUES_EQUAL(reply->Record.GetStatus(), NKikimrProto::OK);
+            });
+            env.Sim(TDuration::Seconds(2));
+        };
+        block(1);
+        UNIT_ASSERT(staged && staged->SyncedLsn > checkpoint->SyncedLsn);
+        const auto firstFragment = *staged;
+        block(2);
+        UNIT_ASSERT(*staged == firstFragment);
+        holdCommits = false;
+        for (auto& ev : commits) {
+            env.Runtime->Send(std::move(ev), node);
+        }
+        env.Sim(TDuration::Minutes(1));
+        UNIT_ASSERT(osiris && startupDone && delayedWrite && !firstOrdinary);
+        delay = false;
+        env.Runtime->Send(std::move(delayedWrite), node);
+        env.Sim(TDuration::Minutes(1));
+        UNIT_ASSERT(staged->SyncedLsn > firstFragment.SyncedLsn);
+    }
+    UNIT_ASSERT(osiris && firstOrdinary);
+    UNIT_ASSERT(firstOrdinary->Guid == checkpoint->Guid);
+    UNIT_ASSERT(firstOrdinary->SyncedLsn >= (staged ? staged->SyncedLsn : checkpoint->SyncedLsn));
+    env.Runtime->FilterFunction = {};
+    if (staged) {
+        env.WithQueueId(recoveringDisk, NKikimrBlobStorage::GetFastRead, [&](TActorId queue) {
+            const auto reply = env.SyncQuery<TEvBlobStorage::TEvVGetBlockResult, TEvBlobStorage::TEvVGetBlock>(
+                    queue, tablet, recoveringDisk, TInstant::Max());
+            UNIT_ASSERT_VALUES_EQUAL(reply->Record.GetStatus(), NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(reply->Record.GetGeneration(), 2);
+        });
+    }
+}
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(RecoverLostDataRestart) {
+    Y_UNIT_TEST(QuorumWaitYieldsBrokerAndPausesSpeculativeReads) {
+        TEnvironmentSetup env({
+            .NodeCount = 8,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+            .EnablePhantomFlagStorage = true,
+        });
+        env.CreateBoxAndPool(1, 2);
+        env.Sim(TDuration::Minutes(1));
+        const auto groups = env.GetGroups();
+        UNIT_ASSERT_VALUES_EQUAL(groups.size(), 2);
+        const ui32 node = env.GetGroupInfo(groups.front())->GetActorId(0).NodeId();
+        WipeNodeAndRestart(env, node);
+        TControlBoard::SetValue(1, env.Runtime->GetNode(node)->AppData->Icb->VDiskControls.MaxInProgressSyncCount);
+
+        THashMap<TActorId, TVDiskID> jobs;
+        std::optional<TGroupId> waitingGroup;
+        std::optional<TVDiskID> requester;
+        TActorId job, coordinator;
+        std::vector<std::unique_ptr<IEventHandle>> ready, otherPages;
+        bool holdReady = true, holdOther = true, observeReads = false, osiris = false;
+        env.Runtime->FilterFunction = [&](ui32 current, std::unique_ptr<IEventHandle>& ev) {
+            const auto type = ev->GetTypeRewrite();
+            if (current == node && type == TEvBlobStorage::EvVSyncFullResult) {
+                const auto& record = ev->Get<TEvBlobStorage::TEvVSyncFullResult>()->Record;
+                const auto disk = VDiskIDFromVDiskID(record.GetVDiskID());
+                if (record.HasSessionReady()) {
+                    jobs[ev->GetRecipientRewrite()] = disk;
+                    if (!waitingGroup) {
+                        waitingGroup = disk.GroupID;
+                    }
+                }
+                if (holdOther && waitingGroup && disk.GroupID != *waitingGroup && record.GetFinished()) {
+                    otherPages.push_back(std::move(ev));
+                    return false;
+                }
+            } else if (current == node && holdReady && type == TEvBlobStorage::EvFullSyncBaselineReady &&
+                    jobs.contains(ev->Sender) && jobs.at(ev->Sender).GroupID == *waitingGroup) {
+                ready.push_back(std::move(ev));
+                return false;
+            } else if (observeReads && type == TEvBlobStorage::EvVSync && ev->Sender == job) {
+                const auto& record = ev->Get<TEvBlobStorage::TEvVSync>()->Record;
+                if (record.HasReadAfter()) {
+                    UNIT_ASSERT_C(record.GetConfirmSyncState(), "New reads must wait for the local cutover commit");
+                    requester = VDiskIDFromVDiskID(record.GetSourceVDiskID());
+                }
+            } else if (current == node && type == TEvBlobStorage::EvSyncerFullSyncedWithPeer && waitingGroup &&
+                    ev->Get<TEvSyncerFullSyncedWithPeer>()->VDiskId.GroupID == *waitingGroup) {
+                coordinator = ev->GetRecipientRewrite();
+            } else if (type == TEvBlobStorage::EvCallOsiris && ev->Sender == coordinator) {
+                osiris = true;
+            }
+            return true;
+        };
+        env.Sim(TDuration::Minutes(1));
+        UNIT_ASSERT_VALUES_EQUAL(ready.size(), 7);
+        job = ready.front()->Sender;
+        const auto peer = jobs.at(job);
+        observeReads = true;
+        constexpr ui64 tablet = 4322;
+        env.WithQueueId(peer, NKikimrBlobStorage::PutTabletLog, [&](TActorId queue) {
+            for (ui32 generation : {1u, 2u}) {
+                const auto reply = env.SyncQuery<TEvBlobStorage::TEvVBlockResult, TEvBlobStorage::TEvVBlock>(
+                        queue, tablet, generation, peer, TInstant::Max());
+                UNIT_ASSERT_VALUES_EQUAL(reply->Record.GetStatus(), NKikimrProto::OK);
+                env.Sim(TDuration::Seconds(2));
+            }
+        });
+        UNIT_ASSERT_C(!otherPages.empty(), "The other VDisk must copy its baseline while this group waits for quorum");
+
+        // Release a baseline quorum including the chosen provider while the other VDisk holds the only slot.
+        holdReady = false;
+        for (size_t i = 0; i + 1 < ready.size(); ++i) {
+            env.Runtime->Send(std::move(ready[i]), node);
+        }
+        env.Sim(TDuration::Seconds(2));
+        UNIT_ASSERT(!coordinator && !requester);
+
+        holdOther = false;
+        for (auto& ev : otherPages) {
+            env.Runtime->Send(std::move(ev), node);
+        }
+        env.Sim(TDuration::Minutes(1));
+        UNIT_ASSERT(osiris && requester);
+        env.Runtime->FilterFunction = {};
+        env.WithQueueId(*requester, NKikimrBlobStorage::GetFastRead, [&](TActorId queue) {
+            const auto reply = env.SyncQuery<TEvBlobStorage::TEvVGetBlockResult, TEvBlobStorage::TEvVGetBlock>(
+                    queue, tablet, *requester, TInstant::Max());
+            UNIT_ASSERT_VALUES_EQUAL(reply->Record.GetStatus(), NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(reply->Record.GetGeneration(), 2);
+        });
+    }
+
+    Y_UNIT_TEST(OsirisWaitsForOutstandingWriteFromUnselectedPeer) {
+        TEnvironmentSetup env({
+            .NodeCount = 8,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+            .EnablePhantomFlagStorage = true,
+        });
+        env.CreateBoxAndPool(1, 1);
+        env.Sim(TDuration::Minutes(1));
+        const auto info = env.GetGroupInfo(env.GetGroups().front());
+        const ui32 node = info->GetActorId(0).NodeId();
+        const TVDiskID slow = info->GetVDiskId(1);
+        env.WithQueueId(slow, NKikimrBlobStorage::PutTabletLog, [&](TActorId queue) {
+            const auto response = env.SyncQuery<TEvBlobStorage::TEvVBlockResult, TEvBlobStorage::TEvVBlock>(
+                    queue, 42, 1, slow, TInstant::Max());
+            UNIT_ASSERT_VALUES_EQUAL(response->Record.GetStatus(), NKikimrProto::OK);
+        });
+        WipeNodeAndRestart(env, node);
+
+        std::unique_ptr<IEventHandle> write;
+        std::vector<std::unique_ptr<IEventHandle>> ready;
+        bool hold = true;
+        TActorId coordinator;
+        THashMap<TActorId, ui32> approvals;
+        TBlobStorageGroupInfo::TGroupVDisks committed(&info->GetTopology());
+        ui32 osiris = 0;
+        env.Runtime->FilterFunction = [&](ui32 current, std::unique_ptr<IEventHandle>& ev) {
+            if (current != node) {
+                return true;
+            }
+            switch (ev->GetTypeRewrite()) {
+                case TEvBlobStorage::EvLocalSyncData:
+                    if (hold && !write && ev->Get<TEvLocalSyncData>()->VDiskID == slow) {
+                        write = std::move(ev);
+                        return false;
+                    }
+                    break;
+                case TEvBlobStorage::EvFullSyncBaselineReady:
+                    if (hold) {
+                        ready.push_back(std::move(ev));
+                        return false;
+                    }
+                    break;
+                case TEvBlobStorage::EvDrainFullSyncTail:
+                    ++approvals[ev->Sender];
+                    break;
+                case TEvBlobStorage::EvSyncerFullSyncedWithPeer: {
+                    coordinator = ev->GetRecipientRewrite();
+                    const auto disk = ev->Get<TEvSyncerFullSyncedWithPeer>()->VDiskId;
+                    committed |= TBlobStorageGroupInfo::TGroupVDisks(&info->GetTopology(), disk);
+                    break;
+                }
+                case TEvBlobStorage::EvCallOsiris:
+                    ++osiris;
+                    break;
+            }
+            return true;
+        };
+        env.Sim(TDuration::Minutes(1));
+        UNIT_ASSERT(write);
+        UNIT_ASSERT(!ready.empty());
+
+        hold = false;
+        auto lastBaseline = std::move(ready.back());
+        ready.pop_back();
+        for (auto& ev : ready) {
+            env.Runtime->Send(std::move(ev), node);
+        }
+        env.Sim(TDuration::Seconds(2));
+        UNIT_ASSERT(approvals.empty());
+        env.Runtime->Send(std::move(lastBaseline), node);
+        env.Sim(TDuration::Minutes(1));
+        UNIT_ASSERT(info->GetQuorumChecker().CheckQuorumForGroup(committed));
+        UNIT_ASSERT_VALUES_EQUAL(committed.GetNumSetItems(), approvals.at(coordinator));
+        UNIT_ASSERT_VALUES_EQUAL(osiris, 0);
+
+        env.Runtime->Send(std::move(write), node);
+        env.Sim(TDuration::Minutes(1));
+        UNIT_ASSERT_VALUES_EQUAL(osiris, 1);
+        env.Runtime->FilterFunction = {};
+    }
+
+    Y_UNIT_TEST(HealthyPeersFinishRecoveryDespiteFlappingQuorumMember) {
+        TEnvironmentSetup env({
+            .NodeCount = 8,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+            .EnablePhantomFlagStorage = true,
+        });
+        env.CreateBoxAndPool(1, 1);
+        env.Sim(TDuration::Minutes(1));
+        const auto info = env.GetGroupInfo(env.GetGroups().front());
+        const auto recoveringDisk = info->GetVDiskId(0);
+        const auto slow = info->GetVDiskId(1);
+        const auto flaky = info->GetVDiskId(2);
+        const ui32 node = info->GetActorId(recoveringDisk).NodeId();
+        WipeNodeAndRestart(env, node);
+
+        THashMap<TVDiskID, TActorId> healthyJobs;
+        THashSet<TActorId> flakyJobs;
+        TBlobStorageGroupInfo::TGroupVDisks durable(&info->GetTopology());
+        std::unique_ptr<IEventHandle> slowPage;
+        bool holdSlow = true, osiris = false;
+        ui32 flakyDrains = 0;
+        TActorId firstProvider;
+        std::optional<TSyncState> checkpoint, resumed;
+        env.Runtime->FilterFunction = [&](ui32 current, std::unique_ptr<IEventHandle>& ev) {
+            const auto type = ev->GetTypeRewrite();
+            if (current == node && !osiris) {
+                if (type == TEvBlobStorage::EvVSyncFullResult) {
+                    const auto& record = ev->Get<TEvBlobStorage::TEvVSyncFullResult>()->Record;
+                    const auto disk = VDiskIDFromVDiskID(record.GetVDiskID());
+                    if (record.HasSessionReady()) {
+                        const auto id = ev->GetRecipientRewrite();
+                        if (disk == flaky) {
+                            flakyJobs.insert(id);
+                        } else {
+                            UNIT_ASSERT_VALUES_EQUAL_C(healthyJobs.emplace(disk, id).first->second, id, disk);
+                        }
+                    }
+                    if (holdSlow && disk == slow && record.GetFinished()) {
+                        slowPage = std::move(ev);
+                        return false;
+                    }
+                } else if (type == TEvBlobStorage::EvDrainFullSyncTail && flakyJobs.contains(ev->GetRecipientRewrite())) {
+                    ++flakyDrains;
+                    return false;
+                } else if (type == TEvBlobStorage::EvSyncerFullSyncedWithPeer) {
+                    const auto& msg = *ev->Get<TEvSyncerFullSyncedWithPeer>();
+                    durable |= TBlobStorageGroupInfo::TGroupVDisks(&info->GetTopology(), msg.VDiskId);
+                    if (!checkpoint) {
+                        firstProvider = info->GetActorId(msg.VDiskId);
+                        checkpoint = msg.State.SyncState;
+                    }
+                } else if (type == TEvBlobStorage::EvCallOsiris) {
+                    osiris = true;
+                }
+            }
+            if (osiris && !resumed && ev->Recipient == firstProvider && type == TEvBlobStorage::EvVSync) {
+                const auto& record = ev->Get<TEvBlobStorage::TEvVSync>()->Record;
+                if (!record.HasReadAfter() && VDiskIDFromVDiskID(record.GetSourceVDiskID()) == recoveringDisk) {
+                    resumed = SyncStateFromSyncState(record.GetSyncState());
+                }
+            }
+            return true;
+        };
+        env.Sim(TDuration::Minutes(1));
+        UNIT_ASSERT(slowPage && flakyDrains == 1 && !osiris);
+        UNIT_ASSERT_VALUES_EQUAL(durable.GetNumSetItems(), 5);
+        const auto flakyNode = info->GetActorId(flaky).NodeId();
+        env.RestartNode(flakyNode);
+        env.Sim(TDuration::Minutes(1));
+        UNIT_ASSERT(flakyDrains >= 2 && !osiris);
+        env.StopNode(flakyNode);
+        holdSlow = false;
+        env.Runtime->Send(std::move(slowPage), node);
+        env.Sim(TDuration::Minutes(2));
+        UNIT_ASSERT(osiris && checkpoint && resumed);
+        UNIT_ASSERT(info->GetQuorumChecker().CheckQuorumForGroup(durable));
+        UNIT_ASSERT(!durable[info->GetOrderNumber(flaky)]);
+        UNIT_ASSERT(resumed->Guid == checkpoint->Guid && resumed->SyncedLsn >= checkpoint->SyncedLsn);
+        env.Runtime->FilterFunction = {};
+    }
+
+    Y_UNIT_TEST(SchedulerResumesAdoptedTailAfterOsiris) { TestSchedulerAdoptsRecoveredCursor(ERecoveryPeer::ReturningRealm); }
+    Y_UNIT_TEST(SchedulerResumesSerialPeerFromCommittedCursor) { TestSchedulerAdoptsRecoveredCursor(ERecoveryPeer::Serial); }
     Y_UNIT_TEST(DuringFullSync) { TestRestart(ERestartPoint::FullSync); }
     Y_UNIT_TEST(DuringOsiris) { TestRestart(ERestartPoint::OsirisWriteReply); }
     Y_UNIT_TEST(AfterOsirisBeforeFinalCommit) { TestRestart(ERestartPoint::OsirisDone); }

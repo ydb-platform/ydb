@@ -3,6 +3,7 @@ GTEST()
 
 SRCS(
     consumer_offset_tracker_ut.cpp
+    key_range_autopartitioning_manager_ut.cpp
     message_id_deduplicator_ut.cpp
 )
 

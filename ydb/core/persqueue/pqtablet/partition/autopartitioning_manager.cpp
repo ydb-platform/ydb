@@ -1,4 +1,5 @@
 #include "autopartitioning_manager.h"
+#include "key_range_autopartitioning_manager.h"
 
 #include <memory>
 #include <type_traits>
@@ -575,11 +576,14 @@ IAutopartitioningManager* CreateAutopartitioningManager(const NKikimrPQ::TPQTabl
     }
 
     if (partitionId.IsSupportivePartition()) {
+        if (config.GetSplitByPartitionKey()) {
+            return new TNoneAutopartitioningManager(config);
+        }
         return new TSupportiveAutopartitioningManager(config, partitionId.OriginalPartitionId);
     }
 
     if (config.GetSplitByPartitionKey()) {
-        return new TNoneAutopartitioningManager(config);
+        return CreateKeyRangeAutopartitioningManager(config, partitionId.OriginalPartitionId);
     }
 
     return new TStatefulAutopartitioningManager(config, partitionId.OriginalPartitionId);

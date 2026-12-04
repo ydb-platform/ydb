@@ -432,6 +432,8 @@ message TSelfManagementConfig {
     // node ids onto which state storage scheme board may be relocated during self-heal;
     // empty list means no restriction
     repeated uint32 SchemeBoardSelfHealAllowedNodes = 30;
+
+    optional bool EnableDistconfCommitBarrier = 31 [default = false];
 }
 
 message TBlobStorageFormatConfig {
@@ -1415,6 +1417,8 @@ message TQueryServiceConfig {
     reserved 24;
     optional TStreamingQueriesConfig StreamingQueries = 25;
     reserved 26;
+    // Legacy field retained for configuration compatibility. The embedder ignores it.
+    map<string, string> RemoteEmbedderSecretOrigins = 27;
 }
 
 // Config describes immediate controls and allows
@@ -2986,6 +2990,8 @@ message THiveConfig {
     optional ECountersExportMode CountersExportMode = 98 [default = COUNTERS_EXPORT_MODE_BASIC, (ParamDescription) = "Which balancing counters Hive and Locals of its nodes export. Each mode includes the previous ones. Per-node counters produce one counter group per node."];
     optional EBridgeTabletPlacement BridgeTabletPlacement = 99 [default = PRIMARY_PILE_ONLY, (ParamDescription) = "In bridge mode, which piles tablets may run in. Tablets in piles no longer allowed are moved away."];
     optional bool TrackResourceBrokerUsage = 100 [default = true, (ParamDescription) = "Whether Locals track resource broker queue usage and report it as rb/* named resources. When turned off, Locals stop polling the resource broker and reset the usage and queue limits they have reported."];
+    optional double DataCenterImbalanceToBalance = 101 [default = 0.05, (ParamDescription) = "Threshold for data center imbalance: the difference between the largest and smallest per-node tablet counts of data centers, relative to the largest one. Above it, tablets are moved between data centers so that each data center runs a share of the tablets proportional to its number of nodes; tablets with data center preferences are not counted or moved. 1 disables the balancing."];
+    optional uint64 MaxMovementsOnDataCenterBalancer = 102 [default = 10, (ParamDescription) = "Maximum number of tablet movements per data center balancing iteration. Zero means no limit."];
 }
 
 message THealthCheckConfig {
@@ -3177,13 +3183,13 @@ message TColumnShardConfig {
     optional TBackupSettings BackupSettings = 79;
 
     message TDeferredPortionLoadingSettings {
-        // For benchmarks only: needs the index table of portions and the portion ids in the operations, both filled by the normalizer
         optional bool Enabled = 1 [default = false];
         // a batch also takes the rest of the portions sharing its last key
         optional uint32 PortionsPerBatch = 2 [default = 1000];
     }
 
     optional TDeferredPortionLoadingSettings DeferredPortionLoadingSettings = 80;
+    optional uint32 SubColumnsHeaderPrefetchBytes = 81 [default = 4096];
 }
 
 // Cluster config for the database-wide small-blobs quota. Per-database limits are derived from

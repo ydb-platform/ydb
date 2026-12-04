@@ -1,12 +1,13 @@
 #pragma once
-#include "defs.h"
 
 #include "observer/methods.h"
 
 #include <ydb/library/actors/util/unordered_cache.h>
 #include <library/cpp/threading/chunk_queue/queue.h>
-#include <util/system/mutex.h>
+#include <util/generic/ptr.h>
+#include <util/system/spinlock.h>
 
+#include <algorithm>
 #include <atomic>
 #include <optional>
 

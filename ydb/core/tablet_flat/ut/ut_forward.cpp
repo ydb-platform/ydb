@@ -49,6 +49,11 @@ namespace {
         NPageCollection::TGlobId Glob(ui32) const override { Y_TABLET_ERROR("Not implemented"); }
         bool Verify(ui32, TArrayRef<const char>) const override { return true; }
         bool Verify(const TPageLocation&, TArrayRef<const char>) const override { return true; }
+
+        ui64 GetMetadataMemoryUsage() const noexcept override {
+            return sizeof(TBlobPageCollection);
+        }
+
         size_t BackingSize() const noexcept override { return 0; }
 
         NTable::NPage::TPageLocation GetLocation(ui32 pageId) const override {
@@ -234,6 +239,10 @@ namespace {
 
         bool Verify(const TPageLocation& location, TArrayRef<const char> data) const override {
             return data.size() == location.Size;
+        }
+
+        ui64 GetMetadataMemoryUsage() const noexcept override {
+            return sizeof(TTestPageCollection);
         }
 
         size_t BackingSize() const noexcept override {

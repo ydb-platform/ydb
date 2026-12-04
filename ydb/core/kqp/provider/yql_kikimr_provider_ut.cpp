@@ -1,3 +1,4 @@
+#include "generated_column.h"
 #include "yql_kikimr_provider_impl.h"
 #include "yql_kikimr_provider.h"
 #include "yql_kikimr_settings.h"
@@ -9,7 +10,9 @@
 #include <ydb/library/testlib/helpers.h>
 
 #include <yql/essentials/ast/yql_expr.h>
+#include <yql/essentials/core/type_ann/type_ann_expr.h>
 #include <yql/essentials/core/yql_expr_type_annotation.h>
+#include <yql/essentials/core/yql_type_annotation.h>
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
 #include <yql/essentials/minikql/mkql_function_registry.h>
 #include <yql/essentials/providers/common/provider/yql_provider.h>
@@ -69,9 +72,170 @@ void Find(const TAstNode* node, const std::function<bool(const TAstNode*)>& pred
     }
 }
 
+size_t CountOccurrences(TStringBuf text, TStringBuf needle) {
+    size_t count = 0;
+    size_t pos = 0;
+    while ((pos = text.find(needle, pos)) != TStringBuf::npos) {
+        ++count;
+        pos += needle.size();
+    }
+    return count;
+}
+
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(KikimrProvider) {
+    Y_UNIT_TEST(DefaultCompileTimeEvaluationRejectsRuntimeInputs) {
+        TExprContext ctx;
+        TTypeAnnotationContext types;
+        const auto pos = TPositionHandle();
+        const auto* type = ctx.MakeType<TDataExprType>(EDataSlot::Uint64);
+        auto argument = ctx.NewArgument(pos, "x");
+        auto arguments = ctx.NewArguments(pos, {argument});
+        auto identity = ctx.NewLambda(pos, std::move(arguments), std::move(argument));
+        UNIT_ASSERT(UpdateLambdaAllArgumentsTypes(identity, {type}, ctx));
+        UNIT_ASSERT(InstantAnnotateTypes(identity, ctx, false, types));
+        UNIT_ASSERT(CanEvaluateDefaultAtCompileTime(*identity));
+        UNIT_ASSERT(!CanEvaluateDefaultAtCompileTime(identity->Head().Head()));
+        for (const TStringBuf callable : {"RandomNumber", "CurrentUtcTimestamp", "CurrentActorId",
+                "HostRuntimeSetting", "UdfRuntimeSetting", "Parameter"})
+        {
+            auto node = ctx.NewCallable(pos, callable, {});
+            node->SetTypeAnn(type);
+            UNIT_ASSERT_C(!CanEvaluateDefaultAtCompileTime(*node), callable);
+        }
+    }
+
+    Y_UNIT_TEST(DefaultExpressionBatchCompilesInProjectionOrder) {
+        auto config = MakeIntrusive<TKikimrConfiguration>();
+        IModuleResolver::TPtr modules;
+
+        const TVector<TString> expressions = {
+            "RandomNumber(1) * 0ul + 11ul -- trailing comment",
+            "(RandomNumber(2) * 0ul + 2ul) IN AsList(1ul, NULL)",
+        };
+        const TVector<TString> columnNames = {"default_number", "default_bool"};
+        const TString query = AssembleDefaultQuery(expressions);
+
+        UNIT_ASSERT_VALUES_EQUAL(CountOccurrences(query, "SELECT"), 1);
+        UNIT_ASSERT_VALUES_EQUAL(CountOccurrences(query, "AsTuple"), 1);
+        UNIT_ASSERT_VALUES_EQUAL(CountOccurrences(query, "__yql_generated_column_source"), 0);
+        UNIT_ASSERT_C(query.find("11ul") < query.find("AsList"), query);
+
+        TExprContext ctx;
+        NKikimr::NKqp::TKqpTranslationSettingsBuilder settings(
+            EKikimrQueryType::Query, "/Root", query, config->GetYqlBindingsMode(), nullptr);
+        settings.SetFromConfig(*config);
+
+        auto lambdas = CompileDefaultExprs(query, columnNames, ctx, settings, modules);
+        UNIT_ASSERT_C(lambdas, ctx.IssueManager.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(lambdas->size(), expressions.size());
+
+        for (const auto& lambda : *lambdas) {
+            THashSet<TString> refs;
+            CollectColumnRefs(lambda->Tail(), &lambda->Head().Head(), refs);
+            UNIT_ASSERT(refs.empty());
+        }
+    }
+
+    Y_UNIT_TEST(SingleDefaultExpressionUsesScalarCompilation) {
+        auto config = MakeIntrusive<TKikimrConfiguration>();
+        IModuleResolver::TPtr modules;
+
+        const TVector<TString> expressions = {"RandomNumber(1) * 0ul + 11ul"};
+        const TVector<TString> columnNames = {"default_number"};
+        const TString query = AssembleDefaultQuery(expressions);
+        UNIT_ASSERT_VALUES_EQUAL(query, "SELECT RandomNumber(1) * 0ul + 11ul;");
+
+        TExprContext ctx;
+        NKikimr::NKqp::TKqpTranslationSettingsBuilder settings(
+            EKikimrQueryType::Query, "/Root", query, config->GetYqlBindingsMode(), nullptr);
+        settings.SetFromConfig(*config);
+
+        auto lambdas = CompileDefaultExprs(query, columnNames, ctx, settings, modules);
+        UNIT_ASSERT_C(lambdas, ctx.IssueManager.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(lambdas->size(), 1);
+        UNIT_ASSERT(!lambdas->front()->Tail().IsList());
+    }
+
+    Y_UNIT_TEST(GeneratedExpressionBatchCompilesInProjectionOrder) {
+        auto config = MakeIntrusive<TKikimrConfiguration>();
+        IModuleResolver::TPtr modules;
+
+        const TVector<TString> expressions = {
+            "left_value + 1",
+            "right_value + 2 -- trailing comment",
+        };
+        const TVector<TString> columnNames = {"generated_left", "generated_right"};
+        const TString query = AssembleGeneratedQuery(expressions);
+
+        UNIT_ASSERT_VALUES_EQUAL(CountOccurrences(query, "SELECT"), 1);
+        UNIT_ASSERT_VALUES_EQUAL(CountOccurrences(query, "AsTuple"), 1);
+        UNIT_ASSERT_VALUES_EQUAL(CountOccurrences(query, "__yql_generated_column_source"), 1);
+        UNIT_ASSERT_C(query.find("left_value") < query.find("right_value"), query);
+
+        TExprContext ctx;
+        NKikimr::NKqp::TKqpTranslationSettingsBuilder settings(
+            EKikimrQueryType::Query, "/Root", query, config->GetYqlBindingsMode(), nullptr);
+        settings.SetFromConfig(*config);
+
+        auto lambdas = CompileGeneratedExprs(query, columnNames, ctx, settings, modules);
+        UNIT_ASSERT_C(lambdas, ctx.IssueManager.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(lambdas->size(), expressions.size());
+
+        for (size_t i = 0; i < lambdas->size(); ++i) {
+            THashSet<TString> refs;
+            const auto& lambda = lambdas->at(i);
+            CollectColumnRefs(lambda->Tail(), &lambda->Head().Head(), refs);
+            UNIT_ASSERT_VALUES_EQUAL(refs.size(), 1);
+            UNIT_ASSERT(refs.contains(i == 0 ? "left_value" : "right_value"));
+        }
+    }
+
+    Y_UNIT_TEST(SingleGeneratedExpressionUsesScalarCompilation) {
+        auto config = MakeIntrusive<TKikimrConfiguration>();
+        IModuleResolver::TPtr modules;
+
+        const TVector<TString> expressions = {"left_value + 1"};
+        const TVector<TString> columnNames = {"generated_value"};
+        const TString query = AssembleGeneratedQuery(expressions);
+        UNIT_ASSERT_VALUES_EQUAL(query, "SELECT left_value + 1 FROM `__yql_generated_column_source`;");
+
+        TExprContext ctx;
+        NKikimr::NKqp::TKqpTranslationSettingsBuilder settings(
+            EKikimrQueryType::Query, "/Root", query, config->GetYqlBindingsMode(), nullptr);
+        settings.SetFromConfig(*config);
+
+        auto lambdas = CompileGeneratedExprs(query, columnNames, ctx, settings, modules);
+        UNIT_ASSERT_C(lambdas, ctx.IssueManager.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(lambdas->size(), 1);
+        UNIT_ASSERT(!lambdas->front()->Tail().IsList());
+
+        THashSet<TString> refs;
+        CollectColumnRefs(lambdas->front()->Tail(), &lambdas->front()->Head().Head(), refs);
+        UNIT_ASSERT_VALUES_EQUAL(refs.size(), 1);
+        UNIT_ASSERT(refs.contains("left_value"));
+    }
+
+    Y_UNIT_TEST(ColumnExpressionBatchRejectsProjectionCountMismatch) {
+        auto config = MakeIntrusive<TKikimrConfiguration>();
+        IModuleResolver::TPtr modules;
+
+        const TVector<TString> expressions = {"1", "2"};
+        const TString query = AssembleDefaultQuery(expressions);
+
+        TExprContext ctx;
+        NKikimr::NKqp::TKqpTranslationSettingsBuilder settings(
+            EKikimrQueryType::Query, "/Root", query, config->GetYqlBindingsMode(), nullptr);
+        settings.SetFromConfig(*config);
+
+        const TVector<TString> columnNames = {"only_one"};
+        UNIT_ASSERT(!CompileDefaultExprs(query, columnNames, ctx, settings, modules));
+        UNIT_ASSERT_STRING_CONTAINS(
+            ctx.IssueManager.GetIssues().ToString(),
+            "Column expression batch expected 1 projection, but got 2");
+    }
+
     Y_UNIT_TEST_TWIN(CreateGeneratedColumnMetadataOutlivesContext, Stored) {
         for (bool newRbo : {false, true}) {
             auto registry = NKikimr::NMiniKQL::CreateFunctionRegistry(NKikimr::NMiniKQL::CreateBuiltinRegistry());
@@ -116,7 +280,9 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
                 TExprNode::TPtr output;
                 UNIT_ASSERT_VALUES_EQUAL_C(transformer->Transform(create, output, ctx), IGraphTransformer::TStatus::Ok,
                     ctx.IssueManager.GetIssues().ToString());
-                metadata = session->Tables().GetTable("kikimr", "/Root/Generated").Metadata;
+                const auto& tableDescription = session->Tables().GetTable("kikimr", "/Root/Generated");
+                UNIT_ASSERT(tableDescription.DefaultExpressionLambdas.empty());
+                metadata = tableDescription.Metadata;
             }
 
             // Metadata remains useful without keeping any validation AST alive.
@@ -126,7 +292,6 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
             UNIT_ASSERT_VALUES_EQUAL(generated->Stored, Stored);
             UNIT_ASSERT_VALUES_EQUAL(generated->Dependencies.size(), 1);
             UNIT_ASSERT_VALUES_EQUAL(generated->Dependencies.front(), "k");
-            UNIT_ASSERT(!generated->Expr);
             session.Reset();
             metadata.Reset();
         }

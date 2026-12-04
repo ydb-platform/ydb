@@ -604,6 +604,20 @@
             "uri": "https://{canondata_backend}/1773845/c64331fbabc4115113182d66ef39ca53f27417a2/resource.tar.gz#test.test_expr-dynamic_variant-default.txt-Results_/results.txt"
         }
     ],
+    "test.test[expr-evaluate_expr_cache_struct_members-default.txt-Debug]": [
+        {
+            "checksum": "e65d7b51e400456060984bc0aed37190",
+            "size": 422,
+            "uri": "https://{canondata_backend}/1903885/030a72482eff1b7261ef9295de3c9dba46cf08a8/resource.tar.gz#test.test_expr-evaluate_expr_cache_struct_members-default.txt-Debug_/opt.yql"
+        }
+    ],
+    "test.test[expr-evaluate_expr_cache_struct_members-default.txt-Results]": [
+        {
+            "checksum": "86a8e2251916d8a4ff01c2850f089751",
+            "size": 3149,
+            "uri": "https://{canondata_backend}/1903885/030a72482eff1b7261ef9295de3c9dba46cf08a8/resource.tar.gz#test.test_expr-evaluate_expr_cache_struct_members-default.txt-Results_/results.txt"
+        }
+    ],
     "test.test[expr-fallback_filternullmembers-default.txt-Debug]": [
         {
             "checksum": "6aa8fdec00206b4ba3019fd3a8b90456",
@@ -1378,6 +1392,20 @@
             "checksum": "f325e456750cb4b34c49a5a3231fd9a6",
             "size": 2457,
             "uri": "https://{canondata_backend}/1773845/c64331fbabc4115113182d66ef39ca53f27417a2/resource.tar.gz#test.test_select_yql-grouping_sets_a_explicit_tuple-default.txt-Results_/results.txt"
+        }
+    ],
+    "test.test[select_yql-join_on_merged_key_identity-default.txt-Debug]": [
+        {
+            "checksum": "1b2518d927e17d92e2f6662b32fd0ee1",
+            "size": 831,
+            "uri": "https://{canondata_backend}/1925842/9e0ede8ecc1b0efe0ac30821aefa1b6d024e36a4/resource.tar.gz#test.test_select_yql-join_on_merged_key_identity-default.txt-Debug_/opt.yql"
+        }
+    ],
+    "test.test[select_yql-join_on_merged_key_identity-default.txt-Results]": [
+        {
+            "checksum": "a2f4c38db050c668bc51a9bca737055d",
+            "size": 981,
+            "uri": "https://{canondata_backend}/1925842/9e0ede8ecc1b0efe0ac30821aefa1b6d024e36a4/resource.tar.gz#test.test_select_yql-join_on_merged_key_identity-default.txt-Results_/results.txt"
         }
     ],
     "test.test[select_yql-join_v1_compat_inner_star_legacy-default.txt-Debug]": [

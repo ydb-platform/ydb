@@ -22,6 +22,9 @@
 namespace NKikimr {
     namespace NFreshSegment {
 
+        // Packing runs in a single batch-pool activation and visits each node at most twice.
+        constexpr size_t MaxIndexPackingNodes = 10'000;
+
         class TIndexPackingReservation : TNonCopyable {
         public:
             explicit TIndexPackingReservation(size_t bytes);
@@ -121,6 +124,10 @@ namespace NKikimr {
 
         bool Insert(const TIdxKey &key) {
             return Idx.Insert(key);
+        }
+
+        size_t GetSize() const {
+            return Idx.GetSize();
         }
 
         void HoldPackingReservation(NFreshSegment::TIndexPackingReservation&& reservation) {
@@ -243,7 +250,11 @@ namespace NKikimr {
 
         // The last writer/data owner calls this after releasing the ropes. All
         // remaining registrations belong to index readers, and can only disappear.
-        void Pack(TSkipList& skipList, TMemoryConsumer consumer) {
+        void Pack(TSkipList& skipList, ui64 lastLsn, TMemoryConsumer consumer) {
+            const size_t nodes = skipList.GetSize();
+            if (nodes > NFreshSegment::MaxIndexPackingNodes) {
+                return;
+            }
             ui64 cutoff;
             with_lock (Mutex) {
                 if (Cutoffs.Empty()) {
@@ -253,7 +264,7 @@ namespace NKikimr {
             }
 
             const size_t available = NFreshSegment::TIndexPackingReservation::GetAvailableBytes();
-            if (!available) {
+            if (!available || (cutoff == lastLsn && nodes > available / TPackedIndex::RecordBytes)) {
                 return;
             }
 
@@ -378,7 +389,7 @@ namespace NKikimr {
     TFreshIndexAndData<TKey, TMemRec>::~TFreshIndexAndData() {
         if (IndexHandle) {
             RopeData.reset();
-            IndexHandle->Pack(*Index, TMemoryConsumer(HullCtx->VCtx->FreshIndex));
+            IndexHandle->Pack(*Index, LastLsn, TMemoryConsumer(HullCtx->VCtx->FreshIndex));
         }
     }
 

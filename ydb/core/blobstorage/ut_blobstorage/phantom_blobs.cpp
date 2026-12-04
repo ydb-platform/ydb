@@ -246,11 +246,11 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
             UNIT_FAIL("Could not place a primary part on the provider VDisk");
             return TLogoBlobID{};
         };
-        auto freshBytes = [&] {
+        auto memHullBytes = [&](const char* counter) {
             return env.AggregateVDiskCounters(env.StoragePoolName, ctx.NodeCount, ctx.PDiskLayout.size(),
-                ctx.GroupId, ctx.PDiskLayout, "memhull", "MemTotal:FreshData");
+                ctx.GroupId, ctx.PDiskLayout, "memhull", counter);
         };
-        const auto emptyFreshBytes = freshBytes();
+        const auto emptyFreshBytes = memHullBytes("MemTotal:FreshData");
 
         env.WithQueueId(target, NKikimrBlobStorage::PutTabletLog, [&](TActorId queue) {
             auto put = [&](const TLogoBlobID& id) {
@@ -260,12 +260,18 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
                 UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus(), NKikimrProto::OK);
             };
 
+            // Leave enough Blocks to keep the session open after its final LogoBlob page.
+            for (ui64 blockTablet = 1; blockTablet <= 100; ++blockTablet) {
+                const auto block = env.SyncQuery<TEvBlobStorage::TEvVBlockResult, TEvBlobStorage::TEvVBlock>(
+                    queue, blockTablet, 1, target, TInstant::Max());
+                UNIT_ASSERT_VALUES_EQUAL(block->Record.GetStatus(), NKikimrProto::OK);
+            }
             TVector<TLogoBlobID> baseline;
             for (ui32 step = 1; step <= initialBlobs; ++step) {
                 baseline.push_back(blobAt(step));
                 put(baseline.back());
             }
-            UNIT_ASSERT_VALUES_EQUAL(freshBytes(), emptyFreshBytes + initialBlobs * bytes.size());
+            UNIT_ASSERT_VALUES_EQUAL(memHullBytes("MemTotal:FreshData"), emptyFreshBytes + initialBlobs * bytes.size());
 
             const TFullSyncRequests fullSync{env, edge, source, target};
             auto initial = fullSync.Request(targetActor, {}, 0, NKikimrBlobStorage::FullSyncOpen);
@@ -302,7 +308,7 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
                 queue, tablet, 1, 1, 0, false, 0, 0, false, &keep, nullptr, target, TInstant::Max());
             UNIT_ASSERT_VALUES_EQUAL(updated->Record.GetStatus(), NKikimrProto::OK);
             put(blobAt(initialBlobs + 1));
-            UNIT_ASSERT_VALUES_EQUAL(freshBytes(), emptyFreshBytes + (initialBlobs + 1) * bytes.size());
+            UNIT_ASSERT_VALUES_EQUAL(memHullBytes("MemTotal:FreshData"), emptyFreshBytes + (initialBlobs + 1) * bytes.size());
 
             const TActorId compactor = env.Runtime->AllocateEdgeActor(targetActor.NodeId());
             env.Runtime->Send(new IEventHandle(targetActor, compactor,
@@ -310,12 +316,20 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
             UNIT_ASSERT_C(env.WaitForEdgeActorEvent<TEvCompactVDiskResult>(compactor, true,
                 env.Now() + TDuration::Minutes(1)), "Fresh compaction did not finish");
             env.Sim();
-            UNIT_ASSERT_VALUES_EQUAL(freshBytes(), emptyFreshBytes);
+            UNIT_ASSERT_VALUES_EQUAL(memHullBytes("MemTotal:FreshData"), emptyFreshBytes);
+            const auto indexBytesWithRetiredBlobs = memHullBytes("MemTotal:FreshIndex");
 
+            bool sawBlocksPage = false;
             for (ui64 cookie = 1; !record.GetFinished() && cookie <= initialBlobs; ++cookie) {
                 record = fullSync.Request(targetActor, snapshotState, cookie, NKikimrBlobStorage::FullSyncPage)->Get()->Record;
                 checkPage();
+                if (!sawBlocksPage && record.GetStage() == NKikimrBlobStorage::Blocks) {
+                    UNIT_ASSERT(!record.GetFinished());
+                    UNIT_ASSERT_LT(memHullBytes("MemTotal:FreshIndex"), indexBytesWithRetiredBlobs);
+                    sawBlocksPage = true;
+                }
             }
+            UNIT_ASSERT(sawBlocksPage);
             UNIT_ASSERT(record.GetFinished());
             UNIT_ASSERT_VALUES_EQUAL(received, baseline.size());
         });

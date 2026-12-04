@@ -242,12 +242,16 @@ namespace NKikimr {
             TPriorityTestEnv env;
             const auto indexBytes = env.Contexts.GetVCtx()->FreshIndex.GetCounter();
             const NHullComp::TSelectorParams params = {env.Boundaries, 1.0, TInstant::Zero(), {}};
+            TTestActorRuntimeBase runtime;
+            runtime.Initialize();
+            runtime.GetLogSettings(0)->Append(NKikimrServices::EServiceKikimr_MIN, NKikimrServices::EServiceKikimr_MAX,
+                NKikimrServices::EServiceKikimr_Name);
+            const auto recipient = runtime.AllocateEdgeActor();
             auto check = [&]<class TKey, class TMemRec>(auto& index, const TKey& key, const TMemRec& memRec) {
                 const i64 beforeWrites = indexBytes->Val();
                 index.PutToFresh(1, key, memRec);
-                NHullComp::TTask<TKey, TMemRec> task;
-                NHullComp::TStrategy<TKey, TMemRec> strategy(env.Ds->HullCtx, params, index.GetSliceSnapshot(),
-                    std::nullopt, &task, false);
+                std::unique_ptr<IActor> selector(NHullComp::CreateSelectorActor(false, *env.Ds, index, params,
+                    recipient, std::make_unique<NHullComp::TTask<TKey, TMemRec>>(), false));
 
                 UNIT_ASSERT(index.NeedsFreshCompaction(0, true));
                 auto segment = index.FindFreshSegmentForCompaction();
@@ -255,7 +259,9 @@ namespace NKikimr {
                 index.FreshCompactionFinished();
 
                 UNIT_ASSERT_VALUES_EQUAL(indexBytes->Val(), beforeWrites);
-                const auto action = SelectInActorContext(strategy);
+                runtime.Register(selector.release());
+                const auto selected = runtime.GrabEdgeEvent<NHullComp::TSelected<TKey, TMemRec>>(recipient);
+                const auto action = selected->Get()->Action;
                 UNIT_ASSERT_C(action == NHullComp::ActNothing, NHullComp::ActionToStr(action));
             };
             check(*env.Ds->Blocks, TKeyBlock(1), TMemRecBlock(1));
@@ -681,6 +687,40 @@ namespace NKikimr {
                     &task, true);
             AssertAction(SelectInActorContext(strategy), NHullComp::ActDeleteSsts);
             AssertStrategy(task.SelectStrategy, NHullComp::ESelectStrategy::DelSst);
+        }
+
+        Y_UNIT_TEST(LogoBlobSelectionReleasesFreshBeforeScanningDeletableSst) {
+            TSynthHull hull(1);
+            auto& index = *hull.Ds->LogoBlobs;
+            const auto bytes = hull.Ctx.GetVCtx()->FreshIndex.GetCounter();
+            const i64 beforeWrites = bytes->Val();
+            index.PutToFresh(1, TKeyLogoBlob(TLogoBlobID(2, 1, 1, 0, 1, 0)), TMemRecLogoBlob());
+            const auto now = TAppData::TimeProvider->Now();
+            auto ratio = MakeIntrusive<NHullComp::TSstRatio>(now);
+            ratio->IndexItemsTotal = 128;
+            auto sst = hull.MakeSst(1, 1, 128, 10, 100, ratio);
+            sst->StorageRatio.Set(ratio, now);
+            hull.PutLevel(0, sst);
+
+            RunInActorContext([&] {
+                bool retired = false;
+                NHullComp::TCompactionYield yield(TDuration::Zero(), [&] {
+                    if (!retired) {
+                        UNIT_ASSERT(index.NeedsFreshCompaction(0, true));
+                        auto segment = index.FindFreshSegmentForCompaction();
+                        index.FreshCompactionSstCreated(std::move(segment));
+                        index.FreshCompactionFinished();
+                        UNIT_ASSERT_VALUES_EQUAL(bytes->Val(), beforeWrites);
+                        retired = true;
+                    }
+                });
+                TTask task;
+                NHullComp::TSelectorParams params = {hull.Boundaries, 1.0, TInstant::Zero(), {}};
+                TStrategy strategy(hull.Ds->HullCtx, params, index.GetIndexSnapshot(),
+                    hull.Ds->Barriers->GetMemViewSnapshot(), &task, true, &yield);
+                AssertAction(strategy.Select(), NHullComp::ActDeleteSsts);
+                UNIT_ASSERT(retired);
+            });
         }
 
         // An sst whose huge data is mostly garbage, so TStrategyFreeSpace wants to squeeze

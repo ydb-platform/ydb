@@ -796,8 +796,40 @@ namespace NKikimr {
             pinned.reset();
             fresh.Put(3, key, memRec);
             auto next = fresh.GetSnapshot(EFreshSnapshot::Index);
+            fresh.Put(4, key, memRec); // only one of the two versions needs packed space
             UNIT_ASSERT_LT(RetireFresh(fresh, indexBytes), 0);
             UNIT_ASSERT_VALUES_EQUAL(Scan<true>(hullCtx, next, key).size(), 1);
+
+            fresh.Put(5, key, memRec);
+            fresh.Put(6, key, memRec);
+            auto both = fresh.GetSnapshot(EFreshSnapshot::Index);
+            UNIT_ASSERT_VALUES_EQUAL(RetireFresh(fresh, indexBytes), 0);
+            UNIT_ASSERT_VALUES_EQUAL(Scan<true>(hullCtx, both, key).size(), 2);
+        }
+
+        Y_UNIT_TEST(PackingScanLimitIncludesPostCutoffNodes) {
+            TTestContexts ctx;
+            const auto hullCtx = ctx.GetHullCtx();
+            const auto indexBytes = hullCtx->VCtx->FreshIndex.GetCounter();
+            auto retire = [&](size_t nodes) {
+                TFreshData<TKeyLogoBlob, TMemRecLogoBlob> fresh(ctx.GetLevelIndexSettings(),
+                    CreateDefaultTimeProvider(), Arena);
+                const TKeyLogoBlob key(TLogoBlobID(1, 1, 1, 0, 1, 0));
+                const TMemRecLogoBlob memRec;
+                fresh.Put(1, key, memRec);
+                auto snap = fresh.GetSnapshot(EFreshSnapshot::Index);
+                for (size_t lsn = 2; lsn <= nodes; ++lsn) {
+                    fresh.Put(lsn, key, memRec);
+                }
+
+                const i64 delta = RetireFresh(fresh, indexBytes);
+                const auto visible = Scan<true>(hullCtx, snap, key);
+                UNIT_ASSERT_VALUES_EQUAL(visible.size(), 1);
+                UNIT_ASSERT_EQUAL(visible.front(), std::tuple(key, ui64(1), Describe(memRec)));
+                return delta;
+            };
+            UNIT_ASSERT_LT(retire(NFreshSegment::MaxIndexPackingNodes), 0);
+            UNIT_ASSERT_VALUES_EQUAL(retire(NFreshSegment::MaxIndexPackingNodes + 1), 0);
         }
 
         Y_UNIT_TEST(PinnedLookupDoesNotPackRetiredIndex) {

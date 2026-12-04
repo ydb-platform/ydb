@@ -7,7 +7,7 @@
 #include "hulldb_compstrat_yield.h"
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/actor_coroutine.h>
-#include <ydb/core/blobstorage/vdisk/hulldb/hull_ds_all_snap.h>
+#include <ydb/core/blobstorage/vdisk/hulldb/hull_ds_all.h>
 
 #include <util/datetime/cputimer.h>
 #include <util/stream/file.h>
@@ -260,6 +260,24 @@ namespace NKikimr {
                     ActorActivityType())
             {}
         };
+
+        template <class TKey, class TMemRec>
+        IActor* CreateSelectorActor(bool useCoroutine, const THullDs& hullDs, TLevelIndex<TKey, TMemRec>& index,
+                const TSelectorParams& params, const TActorId& recipient, std::unique_ptr<TTask<TKey, TMemRec>> task,
+                bool allowGarbageCollection) {
+            // Only LogoBlob storage ratios merge SSTs with Fresh and consult barriers.
+            std::optional<NBarriers::TMemViewSnap> barriers;
+            if constexpr (std::is_same_v<TKey, TKeyLogoBlob>) {
+                barriers.emplace(hullDs.Barriers->GetMemViewSnapshot());
+            }
+            auto levelSnap = std::is_same_v<TKey, TKeyLogoBlob> ? index.GetIndexSnapshot() : index.GetSliceSnapshot();
+            if (useCoroutine) {
+                return new TSelectorActorCoro<TKey, TMemRec>(hullDs.HullCtx, params, std::move(levelSnap),
+                    std::move(barriers), recipient, std::move(task), allowGarbageCollection);
+            }
+            return new TSelectorActor<TKey, TMemRec>(hullDs.HullCtx, params, std::move(levelSnap),
+                std::move(barriers), recipient, std::move(task), allowGarbageCollection);
+        }
 
     } // NHullComp
 

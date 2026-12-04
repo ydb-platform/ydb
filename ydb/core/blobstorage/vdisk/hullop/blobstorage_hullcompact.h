@@ -423,14 +423,12 @@ namespace NKikimr {
             return NKikimrServices::TActivity::VDISK_COMPACTION;
         }
 
-        THullCompaction(THullCtxPtr hullCtx,
+        THullCompaction(const THullDs& hullDs,
                         const std::shared_ptr<TLevelIndexRunTimeCtx> &rtCtx,
                         THugeBlobCtxPtr hugeBlobCtx,
                         ui32 minHugeBlobInBytes,
                         TIntrusivePtr<TFreshSegment> freshSegment,
                         std::shared_ptr<TFreshSegmentSnapshot> freshSegmentSnap,
-                        std::optional<NBarriers::TMemViewSnap>&& barriersMemViewSnap,
-                        std::optional<TLevelIndexSnapshot>&& levelSnap,
                         const TIterator &it,
                         ui64 firstLsn,
                         ui64 lastLsn,
@@ -440,13 +438,11 @@ namespace NKikimr {
                         bool useThrottle,
                         bool planned = false)
             : TActorBootstrapped<TThis>()
-            , HullCtx(std::move(hullCtx))
+            , HullCtx(hullDs.HullCtx)
             , PDiskCtx(rtCtx->PDiskCtx)
             , LIActor(rtCtx->LevelIndex->LIActor)
             , FreshSegment(std::move(freshSegment))
             , FreshSegmentSnap(std::move(freshSegmentSnap))
-            , BarriersMemViewSnap(std::move(barriersMemViewSnap))
-            , LevelSnap(std::move(levelSnap))
             , Hmp(CreateHandoffMap<TKey, TMemRec>(HullCtx, rtCtx->RunHandoff, rtCtx->SkeletonId))
             , It(it)
             , Worker(HullCtx, PDiskCtx, hugeBlobCtx, minHugeBlobInBytes, rtCtx->LevelIndex, it,
@@ -455,6 +451,13 @@ namespace NKikimr {
             , SkeletonId(rtCtx->SkeletonId)
             , HugeKeeperId(rtCtx->HugeKeeperId)
         {
+            // Capture on the level index mailbox before the worker enters the batch pool.
+            if constexpr (!std::is_same_v<TKey, TKeyBlock>) {
+                BarriersMemViewSnap.emplace(hullDs.Barriers->GetMemViewSnapshot());
+            }
+            if constexpr (std::is_same_v<TKey, TKeyLogoBlob>) {
+                LevelSnap.emplace(rtCtx->LevelIndex->GetIndexSnapshot());
+            }
             if (!(bool)FreshSegment && useThrottle) {
                 Throttler = std::make_shared<TEventsQuoter>();
             }

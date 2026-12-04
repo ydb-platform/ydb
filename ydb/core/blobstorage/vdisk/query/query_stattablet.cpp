@@ -355,7 +355,7 @@ namespace NKikimr {
     ////////////////////////////////////////////////////////////////////////////
     void TTabletStatActor::ProcessLogoBlobs(IOutputStream &str, ui64 tabletId, bool pretty) {
         TAggr aggr(str, tabletId, pretty, TIngress::IngressMode(HullCtx->VCtx->Top->GType));
-        TraverseDbWithoutMerge(HullCtx, &aggr, FullSnap.LogoBlobsSnap);
+        TraverseDbWithoutMerge(HullCtx, &aggr, std::move(FullSnap.LogoBlobsSnap));
     }
 
     ////////////////////////////////////////////////////////////////////////////

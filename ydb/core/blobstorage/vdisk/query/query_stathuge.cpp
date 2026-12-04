@@ -388,7 +388,7 @@ namespace NKikimr {
     ////////////////////////////////////////////////////////////////////////////
     void THugeStatActor::CalculateUsedHugeChunks(IOutputStream &str, bool pretty) {
         TAggr aggr(str, HugeBlobCtx, pretty, HullCtx->ChunkSize);
-        TraverseDbWithoutMerge(HullCtx, &aggr, FullSnap.LogoBlobsSnap);
+        TraverseDbWithoutMerge(HullCtx, &aggr, std::move(FullSnap.LogoBlobsSnap));
     }
 
     ////////////////////////////////////////////////////////////////////////////

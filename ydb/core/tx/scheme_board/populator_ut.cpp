@@ -1319,7 +1319,8 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
             }
             auto completed = runtime.GrabEdgeEvent<NStorage::TEvNodeConfigInvokeOnRootResult>(warden, timeout);
             UNIT_ASSERT(completed);
-            UNIT_ASSERT_VALUES_EQUAL(completed->Get()->Record.GetStatus(), NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK);
+            const auto& result = completed->Get()->Record;
+            UNIT_ASSERT_C(result.GetStatus() == result.OK, result.DebugString());
             UNIT_ASSERT_VALUES_EQUAL(current.RingGroupsSize(), 1);
             UNIT_ASSERT_VALUES_EQUAL(current.GetRingGroups(0).GetUseRingIndexForNodeSelection(),
                 destination.GetRingGroups(0).GetUseRingIndexForNodeSelection());

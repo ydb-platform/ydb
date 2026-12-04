@@ -45,7 +45,8 @@ void TGetImpl::PrepareReply(NKikimrProto::EReplyStatus status, TString errorReas
             outResponse.Id = query.Id;
             outResponse.PartMap = blobState.PartMap;
             outResponse.LooksLikePhantom = PhantomCheck
-                ? std::make_optional(blobState.WholeSituation == TBlobState::ESituation::Absent)
+                ? std::make_optional(blobState.LooksLikePhantom.value_or(
+                    blobState.WholeSituation == TBlobState::ESituation::Absent))
                 : std::nullopt;
 
             // fill in keep/doNotKeep flags
@@ -325,7 +326,7 @@ EStrategyOutcome TGetImpl::RunBoldStrategy(TLogContext &logCtx) {
 EStrategyOutcome TGetImpl::RunMirror3dcStrategy(TLogContext &logCtx) {
     return MustRestoreFirst
         ? Blackboard.RunStrategy(logCtx, TMirror3dcGetWithRestoreStrategy(), AccelerationParams)
-        : Blackboard.RunStrategy(logCtx, TMirror3dcBasicGetStrategy(NodeLayout, PhantomCheck), AccelerationParams);
+        : Blackboard.RunStrategy(logCtx, TMirror3dcBasicGetStrategy(MirrorReadDistances, PhantomCheck), AccelerationParams);
 }
 
 EStrategyOutcome TGetImpl::RunMirror3of4Strategy(TLogContext &logCtx) {

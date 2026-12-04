@@ -8,13 +8,10 @@ using namespace NYql::NNodes;
 
 namespace {
 
+// Only a synchronous secondary index has one row in its implementation table per row of the main table. The posting
+// table of a full-text index, for example, has a row per token, so a lookup into it would duplicate or lose rows.
 bool IsValidIndex(const TIndexDescription& index) {
-    return index.Type != TIndexDescription::EType::GlobalAsync
-        && index.Type != TIndexDescription::EType::GlobalJson
-        && index.Type != TIndexDescription::EType::GlobalJsonCompact
-        && index.Type != TIndexDescription::EType::LocalMinMax
-        && index.Type != TIndexDescription::EType::LocalBloomFilter
-        && index.Type != TIndexDescription::EType::LocalBloomNgramFilter
+    return (index.Type == TIndexDescription::EType::GlobalSync || index.Type == TIndexDescription::EType::GlobalSyncUnique)
         && index.State == TIndexDescription::EIndexState::Ready;
 }
 
@@ -298,7 +295,9 @@ std::optional<TLookupJoinTarget> ChooseLookupJoinTarget(const TOpRead& read, con
         Y_ENSURE(readTable, "No metadata of the index " << read.ForceIndex);
     }
 
-    const bool autoIndexSelection = read.ForceIndex.empty() && kqpCtx.Config->IsAutoIndexSelectionForIndexLookupJoinEnabled();
+    // VIEW PRIMARY KEY keeps the lookup on the main table, as it keeps the read there
+    const bool autoIndexSelection = read.ForceIndex.empty() && !read.ForcePrimary
+        && kqpCtx.Config->IsAutoIndexSelectionForIndexLookupJoinEnabled();
     const bool allPointPrefixes = kqpCtx.Config->GetEnableLookupJoinPointPrefixes();
     const bool costBased = IsCostBasedLookupJoinSelectionEnabled(kqpCtx);
 

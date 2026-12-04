@@ -955,9 +955,13 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
     YQL_CLOG(TRACE, ProviderKqp) << "[NEW RBO] Extracted ranges: " << KqpExprToPrettyString(*chosen.ComputeNode, ctx);
     YQL_CLOG(TRACE, ProviderKqp) << "[NEW RBO] Pruned lambda: " << KqpExprToPrettyString(*chosen.PrunedLambda, ctx);
 
-    if (!allPointPrefixes) {
-        addPointPrefix(chosenIndexMeta ? *chosenIndexMeta : mainMeta, chosen.PointPrefixLen,
-                       chosen.ExpectedMaxRanges ? TMaybe<size_t>(*chosen.ExpectedMaxRanges) : TMaybe<size_t>(), chosenKeyColumns);
+    // The prefix of the chosen table only. It is extracted, not predicted: the ranges of the read count the points over the
+    // whole key, while a lookup join limits the points of the prefix columns alone.
+    if (!allPointPrefixes && read->GetTableStorageType() == NYql::EStorageType::RowStorage) {
+        if (auto prefix = ExtractPointPrefix(chosen.PointPrefixLen, lambda.Ptr(), schemeType, possibleKeys, chosenKeyColumns,
+                                             chosenIndexMeta ? *chosenIndexMeta : mainMeta, settings, rboCtx)) {
+            pointPrefixes.push_back(std::move(*prefix));
+        }
     }
 
     TOpRead::TRangeInfo rangeInfo{

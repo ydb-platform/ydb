@@ -449,6 +449,13 @@ void TOpIndexLookupJoin::ComputeStatistics(TRBOContext& ctx, TPlanProps& planPro
     Props.Statistics->Selectivity = CBOStats.Selectivity;
     Props.Cost = CBOStats.Cost;
 
+    // The join estimate is bounded by left * right rows, so an empty right side would give 0, but a left join emits
+    // every left row, and a left only join emits all of them when nothing matches
+    if (JoinKind == "Left" || (JoinKind == "LeftOnly" && rightStats->Nrows == 0)) {
+        Props.Statistics->ERows = std::max(Props.Statistics->ERows, leftStats->Nrows);
+        Props.Statistics->EBytes = std::max(Props.Statistics->EBytes, leftStats->ByteSize);
+    }
+
     // As in the CBO, a cost-based lookup join costs the lookups of its left rows instead of reading the right side
     if (IsCostBasedLookupJoinSelectionEnabled(ctx.KqpCtx)) {
         const size_t prefixLen = probe.LookupKeys.Items().size() + (probe.Prefix ? probe.Prefix->Columns.size() : 0);

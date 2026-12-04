@@ -4713,6 +4713,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         bool reportPoolMode = true;
         bool inlinePeersRemoved = false;
         bool proxyPeersRemoved = false;
+        THashSet<ui32> pool2Groups{8};
         auto isPoolBridged = [&](ui64 poolId) { return poolId == 1 && pool1Bridged; };
         auto poolsObserver = runtime.AddObserver<NSysView::TEvSysView::TEvGetStoragePoolsResponse>([&](auto& ev) {
             if (dynamic_cast<TStorageGroups*>(runtime.FindActor(ev->GetRecipientRewrite()))) {
@@ -4722,6 +4723,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
                     auto* pool = record.AddEntries();
                     pool->MutableKey()->SetBoxId(1);
                     pool->MutableKey()->SetStoragePoolId(poolId);
+                    pool->MutableInfo()->SetName(TStringBuilder() << "pool" << poolId);
                     if (reportPoolMode) {
                         pool->MutableInfo()->SetBridgeMode(isPoolBridged(poolId));
                     }
@@ -4743,7 +4745,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
                 entry->MutableKey()->SetGroupId(id);
                 auto* info = entry->MutableInfo();
                 info->SetBoxId(1);
-                info->SetStoragePoolId(id == 8 ? 2 : 1);
+                info->SetStoragePoolId(pool2Groups.contains(id) ? 2 : 1);
                 info->SetErasureSpeciesV2("none");
                 if (id <= 3) {
                     info->SetBridgePileId(id);
@@ -4857,6 +4859,25 @@ Y_UNIT_TEST_SUITE(Viewer) {
 
         pool1Bridged = true;
         checkModeOrder({"8"}, 4);
+
+        // A proxy and its retained part can belong to different pools after a group move.
+        pool2Groups.insert(4);
+        for (ui32 id : {4, 6}) {
+            const auto json = get(TStringBuilder() << "?group_id=" << id << "&fields_required=BridgeMode,PoolName");
+            const auto& rows = json["StorageGroups"].GetArray();
+            UNIT_ASSERT_VALUES_EQUAL(rows.size(), 1);
+            const auto& row = rows.front();
+            UNIT_ASSERT_VALUES_EQUAL(row["GroupId"].GetString(), ToString(id));
+            UNIT_ASSERT_VALUES_EQUAL(row["PoolName"].GetString(), id == 4 ? "pool2" : "pool1");
+            UNIT_ASSERT(row.Has("BridgeMode"));
+            UNIT_ASSERT_C(!row["BridgeMode"].GetBoolean(), id);
+        }
+        checkModeOrder({"4", "6", "8"}, 4);
+
+        pool2Groups.erase(4);
+        pool2Groups.insert(6);
+        checkModeOrder({"8"}, 4);
+
         pool1Bridged = false;
         reportPoolMode = false;
         checkModeOrder({"8"}, 4);

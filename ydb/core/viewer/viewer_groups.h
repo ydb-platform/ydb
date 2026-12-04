@@ -1804,6 +1804,20 @@ public:
                     const NKikimrSysView::TStoragePoolInfo& pool = entry.GetInfo();
                     indexStoragePool.emplace(std::make_pair(key.GetBoxId(), key.GetStoragePoolId()), &pool);
                 }
+                if (FieldsRequired.test(+EGroupFields::BridgeMode) && !BridgeGroups.empty()) {
+                    // A filter can hide the logical group, whose pool determines the mode of its retained part.
+                    for (TGroup& group : GroupData) {
+                        const auto parts = BridgeGroups.find(group.GroupId);
+                        if (parts == BridgeGroups.end() || parts->second.size() != 1) {
+                            continue;
+                        }
+                        const auto pool = indexStoragePool.find({group.BoxId, group.PoolId});
+                        if (pool != indexStoragePool.end() && pool->second->HasBridgeMode() && !pool->second->GetBridgeMode()) {
+                            group.IsSinglePileOrdinaryGroup = true;
+                            parts->second.front()->IsSinglePileOrdinaryGroup = true;
+                        }
+                    }
+                }
                 ui64 rootSchemeshardId = AppData()->DomainsInfo->Domain->SchemeRoot;
                 for (TGroup* group : GroupView) {
                     if (group->BoxId == 0 && group->PoolId == 0) {
@@ -1817,11 +1831,6 @@ public:
                         auto itStoragePool = indexStoragePool.find({group->BoxId, group->PoolId});
                         if (itStoragePool != indexStoragePool.end()) {
                             const NKikimrSysView::TStoragePoolInfo* pool = itStoragePool->second;
-                            if (pool->HasBridgeMode() && !pool->GetBridgeMode()) {
-                                // The proxy and its physical parts share the logical group ID in this index.
-                                const auto parts = BridgeGroups.find(group->GetBridgeGroupId());
-                                group->IsSinglePileOrdinaryGroup = parts != BridgeGroups.end() && parts->second.size() == 1;
-                            }
                             group->PoolName = pool->GetName();
                             group->Kind = pool->GetKind();
                             group->SchemeShardId = pool->GetSchemeshardId();
@@ -3140,8 +3149,8 @@ public:
             "Bridge synchronization status from BSC: NOT_REQUIRED, SYNCED, SYNCING, UNKNOWN or PENDING. "
             "Omitted when unavailable. Groups without an observed status use UNKNOWN for grouping and sorting.";
         storageGroupProperties["BridgeMode"]["description"] =
-            "Whether the group belongs to a bridge group. In an ordinary pool, a group with one physical part reports false "
-            "for both the logical and physical IDs. Omitted without BSC data.";
+            "Whether the group belongs to a bridge group. If the logical group's pool is ordinary and only one physical part "
+            "remains, both IDs report false, even when the part belongs to another pool. Omitted without BSC data.";
         storageGroupProperties["BridgeGroups"]["description"] =
             "Other physical parts of the same logical group, with GroupId, PileName and the observed BridgeSyncStatus when available. "
             "Includes peers outside the current filter or page. A proxy in an ordinary pool still links to its retained part. "

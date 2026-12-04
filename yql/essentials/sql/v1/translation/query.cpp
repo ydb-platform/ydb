@@ -166,7 +166,7 @@ enum class ETableSettingsParsingMode {
 
 namespace {
 
-INode::TPtr CreateStorageSettingsDesc(const TStorageSettingsEntry& storage, const INode& node) {
+INode::TPtr CreateDataPlacementSettingsDesc(const TDataPlacementSettingsEntry& storage, const INode& node) {
     auto description = node.Y();
     description = node.L(description, node.Q(node.Y(node.Q("name"), BuildQuotedAtom(storage.Name.Pos, storage.Name.Name))));
     if (storage.Data) {
@@ -1356,7 +1356,7 @@ public:
                     ctx.Error(family.Name.Pos) << "Family " << family.Name.Name << " specified more than once";
                     return false;
                 }
-                columnFamilies = L(columnFamilies, Q(CreateStorageSettingsDesc(family, *this)));
+                columnFamilies = L(columnFamilies, Q(CreateDataPlacementSettingsDesc(family, *this)));
             }
             opts = L(opts, Q(Y(Q("columnFamilies"), Q(columnFamilies))));
         }
@@ -1370,7 +1370,7 @@ public:
                     ctx.Error(tier.Name.Pos) << "Tier " << tier.Name.Name << " specified more than once";
                     return false;
                 }
-                tiers = L(tiers, Q(CreateStorageSettingsDesc(tier, *this)));
+                tiers = L(tiers, Q(CreateDataPlacementSettingsDesc(tier, *this)));
             }
             opts = L(opts, Q(Y(Q("tiers"), Q(tiers))));
         }
@@ -1925,7 +1925,7 @@ public:
         if (Params_.AddColumnFamilies) {
             auto columnFamilies = Y();
             for (const auto& family : Params_.AddColumnFamilies) {
-                columnFamilies = L(columnFamilies, Q(CreateStorageSettingsDesc(family, *this)));
+                columnFamilies = L(columnFamilies, Q(CreateDataPlacementSettingsDesc(family, *this)));
             }
             actions = L(actions, Q(Y(Q("addColumnFamilies"), Q(columnFamilies))));
         }
@@ -1933,7 +1933,7 @@ public:
         if (Params_.AlterColumnFamilies) {
             auto columnFamilies = Y();
             for (const auto& family : Params_.AlterColumnFamilies) {
-                columnFamilies = L(columnFamilies, Q(CreateStorageSettingsDesc(family, *this)));
+                columnFamilies = L(columnFamilies, Q(CreateDataPlacementSettingsDesc(family, *this)));
             }
             actions = L(actions, Q(Y(Q("alterColumnFamilies"), Q(columnFamilies))));
         }
@@ -1941,7 +1941,7 @@ public:
         if (Params_.AddTiers) {
             auto tiers = Y();
             for (const auto& tier : Params_.AddTiers) {
-                tiers = L(tiers, Q(CreateStorageSettingsDesc(tier, *this)));
+                tiers = L(tiers, Q(CreateDataPlacementSettingsDesc(tier, *this)));
             }
             actions = L(actions, Q(Y(Q("addTiers"), Q(tiers))));
         }
@@ -1949,7 +1949,7 @@ public:
         if (Params_.AlterTiers) {
             auto tiers = Y();
             for (const auto& tier : Params_.AlterTiers) {
-                tiers = L(tiers, Q(CreateStorageSettingsDesc(tier, *this)));
+                tiers = L(tiers, Q(CreateDataPlacementSettingsDesc(tier, *this)));
             }
             actions = L(actions, Q(Y(Q("alterTiers"), Q(tiers))));
         }

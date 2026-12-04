@@ -211,8 +211,8 @@ protected:
     TMaybe<TColumnSchema> ColumnSchemaImpl(const TRule_column_schema& node);
     bool CreateTableEntry(const TRule_create_table_entry& node, TCreateTableParameters& params, bool isCreateTableAs);
 
-    bool FillStorageSettingsEntry(const TRule_family_settings_entry& settingNode, TStorageSettingsEntry& storage);
-    bool FillStorageSettings(const TRule_family_settings& settingsNode, TStorageSettingsEntry& storage);
+    bool FillDataPlacementSettingsEntry(const TRule_family_settings_entry& settingNode, TDataPlacementSettingsEntry& storage);
+    bool FillDataPlacementSettings(const TRule_family_settings& settingsNode, TDataPlacementSettingsEntry& storage);
     bool CreateTableSettings(const TRule_with_table_settings& settingsNode, TCreateTableParameters& params);
     bool StoreTableSettingsEntry(const TIdentifier& id, const TRule_table_setting_value* value, TTableSettings& settings,
                                  ETableType tableType, bool alter, bool reset);

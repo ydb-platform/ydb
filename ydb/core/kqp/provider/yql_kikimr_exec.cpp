@@ -2481,7 +2481,7 @@ public:
                                 alterTableRequest.add_add_column_families() :
                                 alterTableRequest.add_alter_column_families();
 
-                            if (!ParseStorageSettings(maybeTupleList.Cast(), f, "column family", ctx)) {
+                            if (!ParseDataPlacementSettings(maybeTupleList.Cast(), f, "column family", ctx)) {
                                 return SyncError();
                             }
                         }
@@ -2500,7 +2500,7 @@ public:
                                 alterTableRequest.add_add_tiers() :
                                 alterTableRequest.add_alter_tiers();
 
-                            if (!ParseStorageSettings(maybeTupleList.Cast(), f, "tier", ctx)) {
+                            if (!ParseDataPlacementSettings(maybeTupleList.Cast(), f, "tier", ctx)) {
                                 return SyncError();
                             }
                         }
@@ -4353,7 +4353,7 @@ public:
 
 private:
     template <typename TProto>
-    bool ParseStorageSettings(TCoNameValueTupleList settings, TProto* proto, TStringBuf entity, TExprContext& ctx)
+    bool ParseDataPlacementSettings(TCoNameValueTupleList settings, TProto* proto, TStringBuf entity, TExprContext& ctx)
     {
         for (auto setting : settings) {
             const auto name = setting.Name().Value();

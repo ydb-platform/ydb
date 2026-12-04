@@ -132,7 +132,7 @@ bool ConvertDataSlotToYdbTypedValue(NYql::EDataSlot fromType, const TString& fro
 }
 
 template <typename TSettings, typename TProto>
-bool ConvertStorageSettingsToProto(const TSettings& settings, TProto* proto, TStringBuf entity,
+bool ConvertDataPlacementSettingsToProto(const TSettings& settings, TProto* proto, TStringBuf entity,
     Ydb::StatusIds::StatusCode& code, TString& error)
 {
     proto->set_name(settings.Name);
@@ -176,14 +176,14 @@ bool ConvertCreateTableSettingsToProto(NYql::TKikimrTableMetadataPtr metadata, Y
 {
     for (const auto& family : metadata->ColumnFamilies) {
         auto* familyProto = proto.add_column_families();
-        if (!ConvertStorageSettingsToProto(family, familyProto, "column family", code, error)) {
+        if (!ConvertDataPlacementSettingsToProto(family, familyProto, "column family", code, error)) {
             return false;
         }
     }
 
     for (const auto& tier : metadata->Tiers) {
         auto* tierProto = proto.add_tiers();
-        if (!ConvertStorageSettingsToProto(tier, tierProto, "tier", code, error)) {
+        if (!ConvertDataPlacementSettingsToProto(tier, tierProto, "tier", code, error)) {
             return false;
         }
     }

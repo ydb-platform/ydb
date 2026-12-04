@@ -66,7 +66,7 @@ void TSqlQuery::AddStatementToBlocks(TVector<TNodePtr>& blocks, TNodePtr node) {
 namespace {
 
 template <typename TEntry>
-TStorageSettingsEntry& FindOrAddStorageSettings(TVector<TEntry>& entries, const TIdentifier& name) {
+TDataPlacementSettingsEntry& FindOrAddDataPlacementSettings(TVector<TEntry>& entries, const TIdentifier& name) {
     for (auto& entry : entries) {
         if (entry.Name.Name == name.Name) {
             return entry;
@@ -2288,7 +2288,7 @@ bool TSqlQuery::AlterTableAlterColumn(const TRule_alter_table_alter_column& node
 
 bool TSqlQuery::AlterTableAddFamily(const TRule_family_entry& node, TAlterTableParameters& params) {
     TFamilyEntry family(IdEx(node.GetRule_an_id2(), *this));
-    if (!FillStorageSettings(node.GetRule_family_settings3(), family)) {
+    if (!FillDataPlacementSettings(node.GetRule_family_settings3(), family)) {
         return false;
     }
     params.AddColumnFamilies.push_back(family);
@@ -2299,14 +2299,14 @@ bool TSqlQuery::AlterTableAlterFamily(const TRule_alter_table_alter_column_famil
                                       TAlterTableParameters& params)
 {
     const auto name = IdEx(node.GetRule_an_id3(), *this);
-    auto& entry = FindOrAddStorageSettings(params.AlterColumnFamilies, name);
-    return AlterTableStorageSetting(entry, IdEx(node.GetRule_an_id5(), *this),
+    auto& entry = FindOrAddDataPlacementSettings(params.AlterColumnFamilies, name);
+    return AlterTableDataPlacementSetting(entry, IdEx(node.GetRule_an_id5(), *this),
         node.GetRule_family_setting_value6(), "column family");
 }
 
 bool TSqlQuery::AlterTableAddTier(const TRule_tier_entry& node, TAlterTableParameters& params) {
     TTierEntry tier(IdEx(node.GetRule_an_id2(), *this));
-    if (!FillStorageSettings(node.GetRule_family_settings3(), tier)) {
+    if (!FillDataPlacementSettings(node.GetRule_family_settings3(), tier)) {
         return false;
     }
     params.AddTiers.push_back(tier);
@@ -2317,12 +2317,12 @@ bool TSqlQuery::AlterTableAlterTier(const TRule_alter_table_alter_tier& node,
                                       TAlterTableParameters& params)
 {
     const auto name = IdEx(node.GetRule_an_id3(), *this);
-    auto& entry = FindOrAddStorageSettings(params.AlterTiers, name);
-    return AlterTableStorageSetting(entry, IdEx(node.GetRule_an_id5(), *this),
+    auto& entry = FindOrAddDataPlacementSettings(params.AlterTiers, name);
+    return AlterTableDataPlacementSetting(entry, IdEx(node.GetRule_an_id5(), *this),
         node.GetRule_family_setting_value6(), "tier");
 }
 
-bool TSqlQuery::AlterTableStorageSetting(TStorageSettingsEntry& entry, const TIdentifier& settingName,
+bool TSqlQuery::AlterTableDataPlacementSetting(TDataPlacementSettingsEntry& entry, const TIdentifier& settingName,
         const TRule_family_setting_value& value, TStringBuf entity)
 {
     const auto name = to_lower(settingName.Name);

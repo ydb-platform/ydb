@@ -1287,8 +1287,8 @@ struct TTableSettings {
     }
 };
 
-struct TStorageSettingsEntry {
-    explicit TStorageSettingsEntry(TIdentifier name)
+struct TDataPlacementSettingsEntry {
+    explicit TDataPlacementSettingsEntry(TIdentifier name)
         : Name(std::move(name))
     {
     }
@@ -1300,12 +1300,12 @@ struct TStorageSettingsEntry {
     TNodePtr CacheMode;
 };
 
-struct TFamilyEntry : TStorageSettingsEntry {
-    using TStorageSettingsEntry::TStorageSettingsEntry;
+struct TFamilyEntry : TDataPlacementSettingsEntry {
+    using TDataPlacementSettingsEntry::TDataPlacementSettingsEntry;
 };
 
-struct TTierEntry : TStorageSettingsEntry {
-    using TStorageSettingsEntry::TStorageSettingsEntry;
+struct TTierEntry : TDataPlacementSettingsEntry {
+    using TDataPlacementSettingsEntry::TDataPlacementSettingsEntry;
 };
 
 struct TIndexDescription {

@@ -1226,7 +1226,7 @@ public:
     }
 
 private:
-    static bool ParseStorageSettings(TCoNameValueTupleList settings, TColumnFamilySettings& result,
+    static bool ParseDataPlacementSettings(TCoNameValueTupleList settings, TDataPlacementSettings& result,
         TStringBuf entity, TExprContext& ctx)
     {
         for (auto setting : settings) {
@@ -2280,7 +2280,7 @@ private:
         for (auto columnFamily : create.ColumnFamilies()) {
             if (auto maybeTupleList = columnFamily.Maybe<TCoNameValueTupleList>()) {
                 TColumnFamily family;
-                if (!ParseStorageSettings(maybeTupleList.Cast(), family, "column family", ctx)) {
+                if (!ParseDataPlacementSettings(maybeTupleList.Cast(), family, "column family", ctx)) {
                     return TStatus::Error;
                 }
                 meta->ColumnFamilies.push_back(family);
@@ -2290,7 +2290,7 @@ private:
         for (auto tierNode : create.Tiers()) {
             if (auto maybeTupleList = tierNode.Maybe<TCoNameValueTupleList>()) {
                 TTier tier;
-                if (!ParseStorageSettings(maybeTupleList.Cast(), tier, "tier", ctx)) {
+                if (!ParseDataPlacementSettings(maybeTupleList.Cast(), tier, "tier", ctx)) {
                     return TStatus::Error;
                 }
                 meta->Tiers.push_back(tier);

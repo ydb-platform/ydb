@@ -2050,7 +2050,7 @@ bool StoreInt(const TRule_family_setting_value& from, TNodePtr& to, TContext& ct
     return true;
 }
 
-bool TSqlTranslation::FillStorageSettingsEntry(const TRule_family_settings_entry& settingNode, TStorageSettingsEntry& storage) {
+bool TSqlTranslation::FillDataPlacementSettingsEntry(const TRule_family_settings_entry& settingNode, TDataPlacementSettingsEntry& storage) {
     TIdentifier id = IdEx(settingNode.GetRule_an_id1(), *this);
     const TRule_family_setting_value& value = settingNode.GetRule_family_setting_value3();
     const auto name = to_lower(id.Name);
@@ -2081,15 +2081,15 @@ bool TSqlTranslation::FillStorageSettingsEntry(const TRule_family_settings_entry
     return true;
 }
 
-bool TSqlTranslation::FillStorageSettings(const TRule_family_settings& settingsNode, TStorageSettingsEntry& storage) {
+bool TSqlTranslation::FillDataPlacementSettings(const TRule_family_settings& settingsNode, TDataPlacementSettingsEntry& storage) {
     // family_settings: LPAREN (family_settings_entry (COMMA family_settings_entry)*)? RPAREN;
     if (settingsNode.HasBlock2()) {
         auto& settings = settingsNode.GetBlock2();
-        if (!FillStorageSettingsEntry(settings.GetRule_family_settings_entry1(), storage)) {
+        if (!FillDataPlacementSettingsEntry(settings.GetRule_family_settings_entry1(), storage)) {
             return false;
         }
         for (auto& block : settings.GetBlock2()) {
-            if (!FillStorageSettingsEntry(block.GetRule_family_settings_entry2(), storage)) {
+            if (!FillDataPlacementSettingsEntry(block.GetRule_family_settings_entry2(), storage)) {
                 return false;
             }
         }
@@ -2218,7 +2218,7 @@ bool TSqlTranslation::CreateTableEntry(const TRule_create_table_entry& node, TCr
             // family_entry
             auto& family_entry = node.GetAlt_create_table_entry4().GetRule_family_entry1();
             TFamilyEntry family(IdEx(family_entry.GetRule_an_id2(), *this));
-            if (!FillStorageSettings(family_entry.GetRule_family_settings3(), family)) {
+            if (!FillDataPlacementSettings(family_entry.GetRule_family_settings3(), family)) {
                 return false;
             }
             params.ColumnFamilies.push_back(family);
@@ -2260,7 +2260,7 @@ bool TSqlTranslation::CreateTableEntry(const TRule_create_table_entry& node, TCr
             }
             const auto& tierEntry = node.GetAlt_create_table_entry8().GetRule_tier_entry1();
             TTierEntry tier(IdEx(tierEntry.GetRule_an_id2(), *this));
-            if (!FillStorageSettings(tierEntry.GetRule_family_settings3(), tier)) {
+            if (!FillDataPlacementSettings(tierEntry.GetRule_family_settings3(), tier)) {
                 return false;
             }
             params.Tiers.push_back(tier);

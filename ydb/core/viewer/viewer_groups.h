@@ -339,7 +339,7 @@ public:
         float DiskSpaceUsage = 0; // the highest
         TString PileName;
         const NKikimrSysView::TGroupInfo* BscInfo = nullptr;
-        bool IsRetainedInlineGroup = false;
+        bool IsSinglePileOrdinaryGroup = false;
         float MaxPDiskUsage = 0;
         float MaxVDiskSlotUsage = 0;
         float MaxVDiskRawUsage = 0;
@@ -352,9 +352,9 @@ public:
             return BscInfo && BscInfo->HasProxyGroupId() ? BscInfo->GetProxyGroupId() : GroupId;
         }
 
-        bool IsBridgeGroup(bool hasPeers) const {
-            return BscInfo && !IsRetainedInlineGroup &&
-                (BscInfo->HasBridgePileId() || BscInfo->HasProxyGroupId() || hasPeers);
+        bool IsBridgeGroup(bool hasIndexedParts) const {
+            return BscInfo && !IsSinglePileOrdinaryGroup &&
+                (BscInfo->HasBridgePileId() || BscInfo->HasProxyGroupId() || hasIndexedParts);
         }
 
         static TString PrintDomains(const std::vector<ui8>& failedDomains) {
@@ -1818,10 +1818,9 @@ public:
                         if (itStoragePool != indexStoragePool.end()) {
                             const NKikimrSysView::TStoragePoolInfo* pool = itStoragePool->second;
                             if (pool->HasBridgeMode() && !pool->GetBridgeMode()) {
-                                // The inline group is itself one of its physical parts. Keep peer links until it is alone.
-                                const auto parts = BridgeGroups.find(group->GroupId);
-                                group->IsRetainedInlineGroup = parts != BridgeGroups.end() &&
-                                    parts->second.size() == 1 && parts->second.front() == group;
+                                // The proxy and its physical parts share the logical group ID in this index.
+                                const auto parts = BridgeGroups.find(group->GetBridgeGroupId());
+                                group->IsSinglePileOrdinaryGroup = parts != BridgeGroups.end() && parts->second.size() == 1;
                             }
                             group->PoolName = pool->GetName();
                             group->Kind = pool->GetKind();
@@ -3141,11 +3140,12 @@ public:
             "Bridge synchronization status from BSC: NOT_REQUIRED, SYNCED, SYNCING, UNKNOWN or PENDING. "
             "Omitted when unavailable. Groups without an observed status use UNKNOWN for grouping and sorting.";
         storageGroupProperties["BridgeMode"]["description"] =
-            "Whether the group belongs to a bridge group. A lone inline group retained in an ordinary pool reports false. "
-            "Omitted without BSC data.";
+            "Whether the group belongs to a bridge group. In an ordinary pool, a group with one physical part reports false "
+            "for both the logical and physical IDs. Omitted without BSC data.";
         storageGroupProperties["BridgeGroups"]["description"] =
-            "Other physical parts of the same bridge group, with GroupId, PileName and the observed BridgeSyncStatus when available. "
-            "Excludes this group; includes peers outside the current filter or page. Omitted when empty or unavailable.";
+            "Other physical parts of the same logical group, with GroupId, PileName and the observed BridgeSyncStatus when available. "
+            "Includes peers outside the current filter or page. A proxy in an ordinary pool still links to its retained part. "
+            "Omitted when empty or unavailable.";
         storageGroupProperties["BridgeSyncStage"]["description"] =
             "Bridge synchronization stage as reported by the storage controller. Omitted when unavailable.";
         storageGroupProperties["BridgeSyncLastError"]["description"] =

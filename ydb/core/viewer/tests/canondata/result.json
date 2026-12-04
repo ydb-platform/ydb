@@ -9303,8 +9303,8 @@
     },
     "test.TestViewer.test_viewer_groups_group_by_capacity_alert": [
         {
-            "FieldsAvailable": "11111111111111111110111111011111011110001",
-            "FieldsRequired": "11111111111110100000000010000000000000001",
+            "FieldsAvailable": "11111111111111111110111111011111111111111",
+            "FieldsRequired": "11111111111110100000000010000000000000011",
             "FoundGroups": 5,
             "StorageGroupGroups": [
                 {
@@ -9323,8 +9323,8 @@
             "TotalGroups": 5
         },
         {
-            "FieldsAvailable": "11111111111111111110111111011111011110001",
-            "FieldsRequired": "11111111111110100000000010000000000000001",
+            "FieldsAvailable": "11111111111111111110111111011111111111111",
+            "FieldsRequired": "11111111111110100000000010000000000000011",
             "FoundGroups": 5,
             "StorageGroups": [
                 {

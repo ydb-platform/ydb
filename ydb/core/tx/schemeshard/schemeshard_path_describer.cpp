@@ -26,6 +26,11 @@ void FillPartitionConfig(const NKikimrSchemeOp::TPartitionConfig& in, NKikimrSch
 namespace NKikimr {
 namespace NSchemeShard {
 
+// Entries per describe cache chunk: ~1000 entries keep the per-string overhead
+// negligible (~26 KB payload blocks) while a dirty chunk rebuild stays ~0.3 ms
+// (partitions) / ~1.7 ms (stats-shaped sections at K=1000)
+ui32 DescribeChunkEntries = 1000;
+
 static void FillAggregatedStats(NKikimrSchemeOp::TPathDescription& pathDescription, const TAggregatedStats& stats) {
     FillTableStats(pathDescription.MutableTableStats(), stats.Aggregated);
     FillTableMetrics(pathDescription.MutableTabletMetrics(), stats.Aggregated);
@@ -345,16 +350,24 @@ void FillTableBoundaries(
     }
 }
 
-static void BuildTableBoundaryElem(
+static void RebuildBoundaryChunk(
     const TTableInfo& tableInfo,
-    const TTableShardInfo& p,
     NKikimrSchemeOp::TTableDescription& wrap,
-    TString& entry
+    TDescribeChunk& chunk,
+    ui64 firstPos
 ) {
-    // One Table.SplitBoundary element as a ready wire entry: [tag + len + payload]
+    // Re-serialize the chunk's SplitBoundary entries: boundary i is the end
+    // of range key of partition i (one-element wrapper serializations
+    // appended one after another)
     wrap.Clear();
-    FillBoundaryKeyPrefix(tableInfo, p, wrap.AddSplitBoundary()->MutableKeyPrefix());
-    Y_PROTOBUF_SUPPRESS_NODISCARD wrap.SerializeToString(&entry);
+    chunk.Bytes.clear();
+    chunk.Bytes.reserve(chunk.Count * 24);
+    const auto* partitions = tableInfo.GetPartitions().data();
+    for (ui32 i = 0; i < chunk.Count; ++i) {
+        FillBoundaryKeyPrefix(tableInfo, *partitions[firstPos + i], wrap.AddSplitBoundary()->MutableKeyPrefix());
+        Y_PROTOBUF_SUPPRESS_NODISCARD wrap.AppendToString(&chunk.Bytes);
+        wrap.Clear();
+    }
 }
 
 static void FillTablePartition(
@@ -402,18 +415,80 @@ void FillTablePartitions(
     }
 }
 
-static void BuildTablePartitionElem(
-    const TTableShardInfo& p,
+static void RebuildPartitionChunk(
+    const TTableInfo& tableInfo,
     const THashMap<TShardIdx, TShardInfo>& shardInfos,
     bool includeKeys,
     bool allowMissingTabletId,
     NKikimrSchemeOp::TPathDescription& wrap,
-    TString& entry
+    TDescribeChunk& chunk,
+    ui64 firstPos
 ) {
-    // One TablePartitions element as a ready wire entry (see the assembly block below)
+    // Re-serialize the chunk's TablePartitions entries (one-element wrapper
+    // serializations appended one after another)
     wrap.Clear();
-    FillTablePartition(p, shardInfos, includeKeys, allowMissingTabletId, wrap.AddTablePartitions());
-    Y_PROTOBUF_SUPPRESS_NODISCARD wrap.SerializeToString(&entry);
+    chunk.Bytes.clear();
+    chunk.Bytes.reserve(chunk.Count * 40);
+    const auto* partitions = tableInfo.GetPartitions().data();
+    for (ui32 i = 0; i < chunk.Count; ++i) {
+        FillTablePartition(
+            *partitions[firstPos + i], shardInfos, includeKeys, allowMissingTabletId, wrap.AddTablePartitions()
+        );
+        Y_PROTOBUF_SUPPRESS_NODISCARD wrap.AppendToString(&chunk.Bytes);
+        wrap.Clear();
+    }
+}
+
+// Split a chunk that grew past 2K entries (repeated split/merge operations
+// on the same positions add one entry to the chunk per operation) at entry
+// boundaries: walk the
+// wire entries (tag + len varints) and cut after every DescribeChunkEntries
+// entries. Called right after a rebuild, so Bytes is complete and non-empty.
+void SplitOversizedChunk(TVector<TDescribeChunk>& chunks, size_t idx) {
+    TDescribeChunk& chunk = chunks[idx];
+    const char* data = chunk.Bytes.data();
+    size_t pos = 0;
+    ui32 entry = 0;
+    TVector<size_t> cuts = {0};
+    while (entry < chunk.Count) {
+        // tag varint, then length varint, then the payload; the bytes are
+        // self-produced complete wire, but a future caller with truncated
+        // bytes must fail loudly instead of reading out of bounds
+        Y_ABORT_UNLESS(pos < chunk.Bytes.size());
+        while (ui8(data[pos]) & 0x80) {
+            ++pos;
+            Y_ABORT_UNLESS(pos < chunk.Bytes.size());
+        }
+        ++pos;
+        ui64 len = 0;
+        int shift = 0;
+        while (true) {
+            Y_ABORT_UNLESS(pos < chunk.Bytes.size());
+            const ui8 b = ui8(data[pos++]);
+            len |= ui64(b & 0x7F) << shift;
+            if (!(b & 0x80)) {
+                break;
+            }
+            shift += 7;
+        }
+        pos += len;
+        Y_ABORT_UNLESS(pos <= chunk.Bytes.size());
+        ++entry;
+        if (entry % DescribeChunkEntries == 0 && entry < chunk.Count) {
+            cuts.push_back(pos);
+        }
+    }
+    cuts.push_back(chunk.Bytes.size());
+    TVector<TDescribeChunk> pieces;
+    pieces.reserve(cuts.size() - 1);
+    for (size_t j = 0; j + 1 < cuts.size(); ++j) {
+        TDescribeChunk piece;
+        piece.Bytes = chunk.Bytes.substr(cuts[j], cuts[j + 1] - cuts[j]);
+        piece.Count = Min<ui32>(DescribeChunkEntries, chunk.Count - ui32(j * DescribeChunkEntries));
+        pieces.push_back(std::move(piece));
+    }
+    chunks.erase(chunks.begin() + idx);
+    chunks.insert(chunks.begin() + idx, pieces.begin(), pieces.end());
 }
 
 // Why hand-assembly at all: a describe would otherwise re-fill and
@@ -421,13 +496,14 @@ static void BuildTablePartitionElem(
 // serialized response as a whole does not help: split/merge of a single
 // shard re-keys the partitioning and invalidates the entire blob — on every
 // step of a split campaign, exactly when clients are polling describes.
-// So the response is cached per element: the describe reuses every
-// untouched shard and rebuilds only the touched positions. Each cache
-// slot holds one ready wire entry — [tag + length + payload], the exact
-// bytes protobuf writes for one repeated-field element. The builders
-// above get these bytes from protobuf itself: they serialize a wrapper
-// message containing exactly one element, and the wrapper's repeated
-// field is literally the element's wire entry.
+// So the response is cached per element, grouped into chunks of ~1000
+// entries (DescribeChunkEntries): the describe reuses every untouched
+// shard and rebuilds only the dirty chunks. Each entry holds one ready
+// wire entry — [tag + length + payload], the exact bytes protobuf writes
+// for one repeated-field element. The builders above get these bytes from
+// protobuf itself: they serialize a wrapper message containing exactly one
+// element, and the wrapper's repeated field is literally the element's
+// wire entry.
 //
 // The describe concatenates the cached entries of all requested sections
 // into a single PathDescription part of the response, in field-number order
@@ -555,63 +631,73 @@ size_t BuildTableDescribe(
     size_t statsSize = 0;       // framed TablePartitionStats entries
     size_t metricsSize = 0;     // framed TablePartitionMetrics entries
 
+    // Tiling check: the chunk Counts must sum to the section's entry count -
+    // otherwise the chunk vector is stale and gets rebuilt from scratch
+    auto tilesSection = [](const TVector<TDescribeChunk>& chunks, ui64 entryCount) {
+        ui64 total = 0;
+        for (const auto& chunk : chunks) {
+            total += chunk.Count;
+        }
+        return total == entryCount;
+    };
+
     if (opts.ReturnBoundaries && partitionsCount >= 2) {
         // split keys without shard tablet-ids, one entry per position
-        auto& elems = tableInfo.PreserializedTableSplitBoundariesElems;
-        auto& compact = tableInfo.PreserializedTableSplitBoundariesCompact;
-        // A valid compact (built since the last mutation, which always clears
-        // it) implies every entry is present: pass 1 shrinks to its size
-        if (!compact.empty() && elems.size() == partitionsCount) {
-            tableBlockSize = compact.size();
-        } else {
-            if (elems.size() != partitionsCount) {
-                elems.clear();
-                elems.resize(partitionsCount);
+        auto& chunks = tableInfo.PreserializedTableSplitBoundariesChunks;
+        const ui64 boundaryCount = partitionsCount - 1;
+        if (!tilesSection(chunks, boundaryCount)) {
+            chunks.clear();
+            for (ui64 left = boundaryCount; left;) {
+                TDescribeChunk chunk;
+                chunk.Count = ui32(Min<ui64>(left, DescribeChunkEntries));
+                chunks.push_back(std::move(chunk));
+                left -= chunks.back().Count;
             }
-            // Clear() retains one cleared element, so bulk rebuilds do not allocate per element
-            NKikimrSchemeOp::TTableDescription boundaryWrap;
-            const size_t boundaryCount = partitionsCount - 1;
-            for (size_t i = 0; i < boundaryCount; ++i) {
-                TString& entry = elems[i];
-                if (entry.empty()) {
-                    BuildTableBoundaryElem(tableInfo, *tableInfo.GetPartitions()[i], boundaryWrap, entry);
-                    compact.clear();
+        }
+        NKikimrSchemeOp::TTableDescription boundaryWrap;
+        ui64 firstPos = 0;
+        for (size_t ci = 0; ci < chunks.size(); ++ci) {
+            auto& chunk = chunks[ci];
+            if (chunk.Bytes.empty()) {
+                RebuildBoundaryChunk(tableInfo, boundaryWrap, chunk, firstPos);
+                if (chunk.Count > 2 * DescribeChunkEntries) {
+                    SplitOversizedChunk(chunks, ci);
                 }
-                tableBlockSize += entry.size();
             }
+            tableBlockSize += chunks[ci].Bytes.size();
+            firstPos += chunks[ci].Count;
         }
     }
 
     if (opts.ReturnPartitioning && partitionsCount) {
         // shard tablet-ids with/without range keys
-        auto& elems = opts.ReturnRangeKey
-            ? tableInfo.PreserializedTablePartitionsElems
-            : tableInfo.PreserializedTablePartitionsNoKeysElems;
-        auto& compact = opts.ReturnRangeKey
-            ? tableInfo.PreserializedTablePartitionsCompact
-            : tableInfo.PreserializedTablePartitionsNoKeysCompact;
-        // A valid compact (built since the last mutation, which always clears
-        // it) implies every entry is present: pass 1 shrinks to its size
-        if (!compact.empty() && elems.size() == partitionsCount) {
-            partitionsSize = compact.size();
-        } else {
-            if (elems.size() != partitionsCount) {
-                elems.clear();
-                elems.resize(partitionsCount);
+        auto& chunks = opts.ReturnRangeKey
+            ? tableInfo.PreserializedTablePartitionsChunks
+            : tableInfo.PreserializedTablePartitionsNoKeysChunks;
+        if (!tilesSection(chunks, partitionsCount)) {
+            chunks.clear();
+            for (ui64 left = partitionsCount; left;) {
+                TDescribeChunk chunk;
+                chunk.Count = ui32(Min<ui64>(left, DescribeChunkEntries));
+                chunks.push_back(std::move(chunk));
+                left -= chunks.back().Count;
             }
-            // Clear() retains one cleared element, so bulk rebuilds do not allocate per element
-            NKikimrSchemeOp::TPathDescription partitionWrap;
-            for (size_t i = 0; i < partitionsCount; ++i) {
-                TString& entry = elems[i];
-                if (entry.empty()) {
-                    BuildTablePartitionElem(
-                        *tableInfo.GetPartitions()[i], shardInfos, opts.ReturnRangeKey,
-                        !opts.CreateFinished, partitionWrap, entry
-                    );
-                    compact.clear();
+        }
+        NKikimrSchemeOp::TPathDescription partitionWrap;
+        ui64 firstPos = 0;
+        for (size_t ci = 0; ci < chunks.size(); ++ci) {
+            auto& chunk = chunks[ci];
+            if (chunk.Bytes.empty()) {
+                RebuildPartitionChunk(
+                    tableInfo, shardInfos, opts.ReturnRangeKey,
+                    !opts.CreateFinished, partitionWrap, chunk, firstPos
+                );
+                if (chunk.Count > 2 * DescribeChunkEntries) {
+                    SplitOversizedChunk(chunks, ci);
                 }
-                partitionsSize += entry.size();
             }
+            partitionsSize += chunks[ci].Bytes.size();
+            firstPos += chunks[ci].Count;
         }
     }
 
@@ -667,49 +753,19 @@ size_t BuildTableDescribe(
             + pdContentSize
         );
         AppendSectionHeader(result.PreSerializedData, numbers.ResultPathDescription, pdContentSize);
-        // In-flux tables self-clear their caches after every describe, so a
-        // compact would be built and immediately discarded - append the
-        // entries directly instead
-        const bool useCompact = opts.CreateFinished;
         if (hasTableBlock) {
             AppendSectionHeader(result.PreSerializedData, numbers.PdTable, tableBlockSize);
-            auto& elems = tableInfo.PreserializedTableSplitBoundariesElems;
-            auto& compact = tableInfo.PreserializedTableSplitBoundariesCompact;
-            if (useCompact && compact.size() == tableBlockSize) {
-                result.PreSerializedData += compact;
-            } else if (useCompact) {
-                compact.clear();
-                compact.reserve(tableBlockSize);
-                for (size_t i = 0; i < partitionsCount - 1; ++i) {
-                    compact += elems[i];
-                }
-                result.PreSerializedData += compact;
-            } else {
-                for (size_t i = 0; i < partitionsCount - 1; ++i) {
-                    result.PreSerializedData += elems[i];
-                }
+            // chunks are bulk-append units: one memcpy per ~1000 entries
+            for (const auto& chunk : tableInfo.PreserializedTableSplitBoundariesChunks) {
+                result.PreSerializedData += chunk.Bytes;
             }
         }
         if (partitionsSize) {
-            auto& elems = opts.ReturnRangeKey
-                ? tableInfo.PreserializedTablePartitionsElems
-                : tableInfo.PreserializedTablePartitionsNoKeysElems;
-            auto& compact = opts.ReturnRangeKey
-                ? tableInfo.PreserializedTablePartitionsCompact
-                : tableInfo.PreserializedTablePartitionsNoKeysCompact;
-            if (useCompact && compact.size() == partitionsSize) {
-                result.PreSerializedData += compact;
-            } else if (useCompact) {
-                compact.clear();
-                compact.reserve(partitionsSize);
-                for (size_t i = 0; i < partitionsCount; ++i) {
-                    compact += elems[i];
-                }
-                result.PreSerializedData += compact;
-            } else {
-                for (size_t i = 0; i < partitionsCount; ++i) {
-                    result.PreSerializedData += elems[i];
-                }
+            auto& chunks = opts.ReturnRangeKey
+                ? tableInfo.PreserializedTablePartitionsChunks
+                : tableInfo.PreserializedTablePartitionsNoKeysChunks;
+            for (const auto& chunk : chunks) {
+                result.PreSerializedData += chunk.Bytes;
             }
         }
         if (statsSize || metricsSize) {
@@ -727,13 +783,10 @@ size_t BuildTableDescribe(
 
     // KIKIMR-4337: table info is in flux until table is finally created
     if (!opts.CreateFinished) {
-        tableInfo.PreserializedTablePartitionsElems.clear();
-        tableInfo.PreserializedTablePartitionsNoKeysElems.clear();
-        tableInfo.PreserializedTableSplitBoundariesElems.clear();
+        tableInfo.PreserializedTablePartitionsChunks.clear();
+        tableInfo.PreserializedTablePartitionsNoKeysChunks.clear();
+        tableInfo.PreserializedTableSplitBoundariesChunks.clear();
         tableInfo.PreserializedTablePartitionStatsElems.clear();
-        tableInfo.PreserializedTablePartitionsCompact.clear();
-        tableInfo.PreserializedTablePartitionsNoKeysCompact.clear();
-        tableInfo.PreserializedTableSplitBoundariesCompact.clear();
     }
 
     return zeroFilledStatsElements;

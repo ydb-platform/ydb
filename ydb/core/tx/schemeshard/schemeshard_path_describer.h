@@ -10,6 +10,11 @@
 namespace NKikimr {
 namespace NSchemeShard {
 
+// Entries per describe cache chunk (see the PreserializedTable*Chunks members
+// on TTableInfo). Settable for tests; ~1000 keeps the per-string overhead
+// negligible while a dirty chunk rebuild stays sub-millisecond.
+extern ui32 DescribeChunkEntries;
+
 struct TTableDescribeOptions {
     // Whether the described path element reports IsCreateFinished(); controls the
     // KIKIMR-4337 self-clearing of per-table pre-serialization caches
@@ -39,6 +44,13 @@ void FillTablePartitions(
     bool includeKeys,
     bool allowMissingTabletId
 );
+
+// Split chunks[i] (grown past 2K entries by repeated split/merge operations
+// concentrated on the same positions) at
+// entry boundaries: pieces of DescribeChunkEntries entries each, bytes
+// preserved verbatim. Directly unit-testable: the cut positions only shape
+// the per-piece Counts, which end-to-end response comparisons cannot see.
+void SplitOversizedChunk(TVector<TDescribeChunk>& chunks, size_t idx);
 void FillTableBoundaries(
     google::protobuf::RepeatedPtrField<NKikimrSchemeOp::TSplitBoundary>* result,
     const TTableInfo& tableInfo

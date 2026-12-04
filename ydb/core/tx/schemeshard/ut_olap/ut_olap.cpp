@@ -1171,6 +1171,9 @@ Y_UNIT_TEST_SUITE(TOlap) {
         auto csController = NYDBTest::TControllers::RegisterCSControllerGuard<NYDBTest::NColumnShard::TController>();
         csController->SetForcedGenerateInternalPathId(!Transfer);
         runtime.GetAppData().ColumnShardConfig.SetGenerateInternalPathId(!Transfer);
+        if (Transfer) {
+            runtime.GetAppData().ColumnShardConfig.MutableDeferredPortionLoadingSettings()->SetEnabled(false);
+        }
         ui64 txId = 100;
 
         TestCreateOlapStore(runtime, ++txId, "/MyRoot", R"(

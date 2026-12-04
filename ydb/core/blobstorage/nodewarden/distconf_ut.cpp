@@ -5167,10 +5167,11 @@ selector_config: []
         const auto root = fixture.Root();
         const auto edge = runtime.AllocateEdgeActor(1);
         std::optional<NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult> response;
+        auto previousFilter = std::move(runtime.FilterFunction);
         runtime.FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
             return !HandleReplaceEvent(runtime, nodeId, *ev, edge, response);
         };
-        Y_DEFER { runtime.FilterFunction = {}; };
+        Y_DEFER { runtime.FilterFunction = std::move(previousFilter); };
         auto request = fixture.MakeReplaceRequest(version, "none", suffix, automaticSchemeBoard);
         runtime.Send(new IEventHandle(root, edge, request.release()), 1);
         UNIT_ASSERT(SimUntil(runtime, [&] { return response.has_value(); }));
@@ -5236,40 +5237,80 @@ selector_config: []
         return request;
     }
 
-    Y_UNIT_TEST(SelfHealRingIndexSelectionHonorsLiveSchemeBoardOptOut) {
+    enum class ESchemeBoardOptOut { BeforeMigration, AfterWriteOnlyCommit, DisableAndReenable };
+
+    void CheckSelfHealRingIndexSchemeBoardOptOut(ESchemeBoardOptOut optOut) {
+        const bool disableDuringMigration = optOut != ESchemeBoardOptOut::BeforeMigration;
         TCommitConfirmationFixture fixture(true);
         fixture.Start();
-        const auto replaced = ReplaceStateStorageYaml(fixture, 0, "  domains_config:\n"
-            "    state_storage: [{ssid: 1, ring_groups: [{nto_select: 3, ring: [{node: [1]}, {node: [2]}, {node: [3]}]}]}]\n",
-            false);
+        const TString layout = "  domains_config:\n"
+            "    state_storage: [{ssid: 1, ring_groups: [{nto_select: 3, ring: [{node: [1]}, {node: [2]}, {node: [3]}]}]}]\n";
+        const auto replaced = ReplaceStateStorageYaml(fixture, 0, layout, disableDuringMigration);
         UNIT_ASSERT_C(replaced.GetStatus() == replaced.OK, replaced.DebugString());
         auto& runtime = fixture.Runtime;
         const auto root = fixture.Root();
         const auto before = QueryKeeper(runtime, root).GetQueryConfig().GetConfig();
-        UNIT_ASSERT(!before.GetSelfManagementConfig().GetAutomaticSchemeBoardManagement());
-        UNIT_ASSERT_VALUES_EQUAL(before.GetSchemeBoardConfig().RingGroupsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(before.GetSelfManagementConfig().GetAutomaticSchemeBoardManagement(), disableDuringMigration);
+        auto frozenSchemeBoard = before.GetSchemeBoardConfig();
+        UNIT_ASSERT_VALUES_EQUAL(frozenSchemeBoard.RingGroupsSize(), 1);
         UNIT_ASSERT(runtime.WrapInActorContext(root, [](IActor*) {
             AppData()->FeatureFlags.SetEnableStateStorageSelfHealRingIndexSelection(true);
         }));
 
-        runtime.FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+        std::unique_ptr<IEventHandle> readWriteStep;
+        unsigned stepCount = 0;
+        const auto forwardSelfHeal = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
             SetMetadataDiskGuid(nodeId, *ev);
             if (ev->GetTypeRewrite() == NStorage::TEvNodeConfigInvokeOnRoot::EventType &&
                     ev->Recipient == MakeBlobStorageNodeWardenID(root.NodeId()) &&
                     ev->Get<NStorage::TEvNodeConfigInvokeOnRoot>()->Record.HasReconfigStateStorage()) {
                 ev->Rewrite(NStorage::TEvNodeConfigInvokeOnRoot::EventType, root);
+                if (disableDuringMigration && ++stepCount == 2) {
+                    readWriteStep = std::move(ev);
+                    return false;
+                }
             }
             return true;
         };
+        runtime.FilterFunction = forwardSelfHeal;
         Y_DEFER { runtime.FilterFunction = {}; };
         InvokeKeeper(runtime, root, MakeThreeNodeStateStorageSelfHealRequest(true));
+        if (disableDuringMigration) {
+            UNIT_ASSERT(SimUntil(runtime, [&] { return readWriteStep != nullptr; }));
+            frozenSchemeBoard = QueryKeeper(runtime, root).GetQueryConfig().GetConfig().GetSchemeBoardConfig();
+            UNIT_ASSERT_VALUES_EQUAL(frozenSchemeBoard.RingGroupsSize(), 2);
+            UNIT_ASSERT(frozenSchemeBoard.GetRingGroups(1).GetWriteOnly());
+            UNIT_ASSERT(frozenSchemeBoard.GetRingGroups(1).GetUseRingIndexForNodeSelection());
+            const auto response = ReplaceStateStorageYaml(fixture, 1, layout, false);
+            UNIT_ASSERT_C(response.GetStatus() == response.OK, response.DebugString());
+            if (optOut == ESchemeBoardOptOut::DisableAndReenable) {
+                // A fresh SelfHeal may resume this subsystem. The old plan may not skip phases.
+                const auto enabled = ReplaceStateStorageYaml(fixture, 2, layout, true);
+                UNIT_ASSERT_C(enabled.GetStatus() == enabled.OK, enabled.DebugString());
+            }
+            runtime.Send(readWriteStep.release(), root.NodeId());
+        }
         UNIT_ASSERT(SimUntil(runtime, [&] {
             const auto& board = fixture.Metadata(root.NodeId()).GetCommittedStorageConfig().GetStateStorageBoardConfig();
             // A completed non-Bridge migration stores its single group in Ring.
             return board.HasRing() && board.GetRing().GetUseRingIndexForNodeSelection();
         }));
         const auto after = QueryKeeper(runtime, root).GetQueryConfig().GetConfig();
-        UNIT_ASSERT_VALUES_EQUAL(after.GetSchemeBoardConfig().SerializeAsString(), before.GetSchemeBoardConfig().SerializeAsString());
+        UNIT_ASSERT_VALUES_EQUAL(after.GetSelfManagementConfig().GetAutomaticSchemeBoardManagement(),
+            optOut == ESchemeBoardOptOut::DisableAndReenable);
+        UNIT_ASSERT_VALUES_EQUAL(after.GetSchemeBoardConfig().SerializeAsString(), frozenSchemeBoard.SerializeAsString());
+    }
+
+    Y_UNIT_TEST(SelfHealRingIndexSelectionHonorsLiveSchemeBoardOptOut) {
+        CheckSelfHealRingIndexSchemeBoardOptOut(ESchemeBoardOptOut::BeforeMigration);
+    }
+
+    Y_UNIT_TEST(SelfHealRingIndexMigrationStopsSchemeBoardAfterWriteOnlyCommit) {
+        CheckSelfHealRingIndexSchemeBoardOptOut(ESchemeBoardOptOut::AfterWriteOnlyCommit);
+    }
+
+    Y_UNIT_TEST(SelfHealRingIndexMigrationNeedsFreshPlanAfterReenable) {
+        CheckSelfHealRingIndexSchemeBoardOptOut(ESchemeBoardOptOut::DisableAndReenable);
     }
 
     Y_UNIT_TEST(NodeWardenRestartsWithPromotedExplicitSchemeBoard) {

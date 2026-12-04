@@ -525,7 +525,10 @@ TString ValidateStateStorageConfigLayout(const char* name, const NKikimrConfig::
     if (TString error = ValidateStateStorageStructure(name, "New", config, true)) {
         return error;
     }
-    return ValidateStateStorageConfigSelection(config);
+    if (TString error = ValidateStateStorageConfigSelection(config)) {
+        return TStringBuilder() << "New " << name << ' ' << error;
+    }
+    return {};
 }
 
 TString ValidateStateStorageConfig(

@@ -489,6 +489,9 @@ Y_UNIT_TEST_SUITE(StateStorageConfigValidation) {
         group->SetUseRingIndexForNodeSelection(true);
         group->MutableRing(0)->SetIsDisabled(true);
         UNIT_ASSERT(ValidateStateStorageConfigLayout("SchemeBoard", config).empty());
+        group->SetNToSelect(4);
+        UNIT_ASSERT_STRING_CONTAINS(ValidateStateStorageConfigLayout("SchemeBoard", config), "SchemeBoard RingGroups[0].NToSelect");
+        group->SetNToSelect(3);
         group->SetWriteOnly(true);
         UNIT_ASSERT_STRING_CONTAINS(ValidateStateStorageConfigLayout("SchemeBoard", config), "WriteOnly");
     }

@@ -56,7 +56,10 @@ namespace NKikimr::NStorage {
 
     struct TEvNodeConfigInvokeOnRoot
         : TEventPB<TEvNodeConfigInvokeOnRoot, NKikimrBlobStorage::TEvNodeConfigInvokeOnRoot, TEvBlobStorage::EvNodeConfigInvokeOnRoot>
-    {};
+    {
+        // Steps belong to the originating local root and must never be forwarded to another root.
+        bool LocalStateStorageSelfHealStep = false;
+    };
 
     struct TEvNodeConfigInvokeOnRootResult
         : TEventPB<TEvNodeConfigInvokeOnRootResult, NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult, TEvBlobStorage::EvNodeConfigInvokeOnRootResult>

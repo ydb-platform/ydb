@@ -196,6 +196,7 @@ namespace NKikimr::NStorage {
             Self->Send(new IEventHandle(TEvents::TSystem::Poison, 0, Self->StateStorageSelfHealActor.value(), Self->SelfId(), nullptr, 0));
             Self->StateStorageSelfHealActor.reset();
         }
+        Self->StateStorageSelfHealPermissions = {};
         enum ReconfigType {
             NONE,
             ONE_NODE,
@@ -448,6 +449,35 @@ namespace NKikimr::NStorage {
         Self->StateStorageSelfHealActor = RegisterWithSameMailbox(new TStateStorageSelfhealActor(op->Sender, op->Cookie,
             TDuration::Seconds(waitForConfigStep), std::move(currentConfig), std::move(targetConfig), prepareCurrentConfig));
         Finish(TResult::OK, std::nullopt);
+    }
+
+    void TInvokeRequestHandlerActor::FilterStateStorageSelfHealStep(TQuery& command) const {
+        const auto& allowed = Self->StateStorageSelfHealPermissions;
+        if (command.HasReconfigStateStorage()) {
+            auto& step = *command.MutableReconfigStateStorage();
+            if (!allowed.StateStorage) {
+                step.ClearStateStorageConfig();
+            }
+            if (!allowed.StateStorageBoard) {
+                step.ClearStateStorageBoardConfig();
+            }
+            if (!allowed.SchemeBoard) {
+                step.ClearSchemeBoardConfig();
+            }
+            if (step.HasStateStorageConfig() || step.HasStateStorageBoardConfig() || step.HasSchemeBoardConfig()) {
+                return;
+            }
+        } else {
+            Y_ABORT_UNLESS(command.HasReassignStateStorageNode());
+            auto& step = *command.MutableReassignStateStorageNode();
+            step.SetStateStorage(step.GetStateStorage() && allowed.StateStorage);
+            step.SetStateStorageBoard(step.GetStateStorageBoard() && allowed.StateStorageBoard);
+            step.SetSchemeBoard(step.GetSchemeBoard() && allowed.SchemeBoard);
+            if (step.GetStateStorage() || step.GetStateStorageBoard() || step.GetSchemeBoard()) {
+                return;
+            }
+        }
+        throw TExRace() << "Automatic management was disabled for all subsystems in the State Storage self-heal step";
     }
 
     void TInvokeRequestHandlerActor::ReconfigStateStorage(const NKikimrBlobStorage::TStateStorageConfig& cmd) {

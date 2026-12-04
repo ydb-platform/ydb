@@ -4,6 +4,7 @@ PY3_LIBRARY()
         allure_utils.py
         compaction.py
         errors_report.py
+        fill_tables.py
         results_processor.py
         remote_execution.py
         tpcc_deviation.py
@@ -13,7 +14,13 @@ PY3_LIBRARY()
         ydb_cli.py
     )
 
+    RESOURCE_FILES(
+        PREFIX ydb/tests/olap/lib/
+        allure-html-plugin/static/styles.css
+    )
+
     PEERDIR(
+        library/python/resource
         contrib/python/allure-pytest
         contrib/python/allure-python-commons
         contrib/python/PyYAML

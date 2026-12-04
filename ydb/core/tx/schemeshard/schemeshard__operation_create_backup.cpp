@@ -1,10 +1,114 @@
 #include "schemeshard__operation_backup_restore_common.h"
 #include "schemeshard_billing_helpers.h"
 
+#include <ydb/core/backup/common/omit_backup.h>
+
+#include <util/generic/algorithm.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 namespace NKikimr {
 namespace NSchemeShard {
+
+namespace {
+
+// A feed covers the exported data only if it existed when that data was read. The boundary is the
+// copy's creation, which holds only for the copy an export makes: a direct backup scans a live
+// table long after it was created, and judging against that would refuse feeds the backup is in
+// fact covered by. Derived on every proposal, as BackupSettings persists none of these fields.
+void AddCoveringFeed(google::protobuf::RepeatedPtrField<NKikimrSchemeOp::TAsyncReplicationFeed>& out,
+        const NKikimrSchemeOp::TCdcStreamDescription& stream, const TVirtualTimestamp& snapshot,
+        TOperationContext& context)
+{
+    // A disabled stream generates no change records, so it covers nothing.
+    if (stream.GetState() == NKikimrSchemeOp::ECdcStreamStateDisabled) {
+        return;
+    }
+    const bool isReplicationFeed = AnyOf(stream.GetUserAttributes(), [](const auto& attr) {
+        return attr.GetKey() == NBackup::ASYNC_REPLICATION_ATTRIBUTE;
+    });
+    if (!isReplicationFeed) {
+        return;
+    }
+    const auto* path = context.SS->PathsById.FindPtr(TPathId::FromProto(stream.GetPathId()));
+    if (!path) {
+        return;
+    }
+    const auto created = TVirtualTimestamp((*path)->StepCreated, (*path)->CreateTxId);
+    // Not yet committed, so it cannot predate the copy.
+    if (created.Empty() || snapshot < created) {
+        return;
+    }
+    auto& feed = *out.Add();
+    feed.SetName(stream.GetName());
+    feed.SetCreateStep(created.Step);
+    feed.SetCreateTxId(created.TxId);
+}
+
+// Exported index implementation tables share the parent's consistent copy, so the same boundary
+// applies. Async indexes are not exported, so they get no entry.
+void FillIndexAsyncReplicationFeeds(NKikimrSchemeOp::TBackupTask& backup, const TVirtualTimestamp& snapshot,
+        TOperationContext& context)
+{
+    const auto& self = backup.GetTable().GetSelf();
+    const auto* source = context.SS->PathsById.FindPtr(TPathId(self.GetSchemeshardId(), self.GetPathId()));
+    if (!source) {
+        return;
+    }
+
+    for (const auto& [indexName, indexPathId] : (*source)->GetChildren()) {
+        const auto* index = context.SS->PathsById.FindPtr(indexPathId);
+        if (!index || (*index)->Dropped() || !(*index)->IsTableIndex()) {
+            continue;
+        }
+        const auto* indexInfo = context.SS->Indexes.FindPtr(indexPathId);
+        if (!indexInfo || (*indexInfo)->Type == NKikimrSchemeOp::EIndexTypeGlobalAsync) {
+            continue;
+        }
+
+        for (const auto& [implName, implPathId] : (*index)->GetChildren()) {
+            const auto* impl = context.SS->PathsById.FindPtr(implPathId);
+            if (!impl || (*impl)->Dropped()) {
+                continue;
+            }
+            auto& entry = *backup.AddIndexAsyncReplicationFeeds();
+            entry.SetImplTablePrefix(TStringBuilder() << indexName << "/" << implName);
+
+            for (const auto& [streamName, streamPathId] : (*impl)->GetChildren()) {
+                const auto* streamPath = context.SS->PathsById.FindPtr(streamPathId);
+                const auto* streamInfo = context.SS->CdcStreams.FindPtr(streamPathId);
+                if (!streamPath || (*streamPath)->Dropped() || !(*streamPath)->IsCdcStream() || !streamInfo) {
+                    continue;
+                }
+                NKikimrSchemeOp::TCdcStreamDescription stream;
+                context.SS->DescribeCdcStream(streamPathId, streamName, *streamInfo, stream);
+                AddCoveringFeed(*entry.MutableFeeds(), stream, snapshot, context);
+            }
+        }
+    }
+}
+
+void FillAsyncReplicationFeeds(NKikimrSchemeOp::TBackupTask& backup, const TPath& targetPath,
+        const TTableInfo& table, TOperationContext& context)
+{
+    backup.ClearAsyncReplicationFeeds();
+    backup.ClearAsyncReplicationFeedsKnown();
+    backup.ClearIndexAsyncReplicationFeeds();
+
+    const auto snapshot = TVirtualTimestamp(
+        targetPath.Base()->StepCreated, targetPath.Base()->CreateTxId);
+    if (!table.IsBackup || !snapshot) {
+        return;
+    }
+
+    backup.SetAsyncReplicationFeedsKnown(true);
+    for (const auto& stream : backup.GetTable().GetTable().GetCdcStreams()) {
+        AddCoveringFeed(*backup.MutableAsyncReplicationFeeds(), stream, snapshot, context);
+    }
+    FillIndexAsyncReplicationFeeds(backup, snapshot, context);
+}
+
+} // namespace
 
 struct TBackup {
     static constexpr const char* Name() {
@@ -38,6 +142,8 @@ struct TBackup {
         Y_ABORT_UNLESS(context.SS->ColumnTables.contains(pathId));
         auto table = context.SS->ColumnTables.at(pathId);
         NKikimrSchemeOp::TBackupTask backup = table->BackupSettings;
+        // Derive this on every proposal, including after a SchemeShard restart.
+        backup.SetSourceDatabase(TPath::Init(pathId, context.SS).GetDomainPathString());
         backup.SetSnapshotStep(snapshotTime.Step);
         backup.SetSnapshotTxId(snapshotTime.TxId);
 
@@ -69,8 +175,11 @@ struct TBackup {
         Y_ABORT_UNLESS(context.SS->Tables.contains(pathId));
         TTableInfo::TPtr table = context.SS->Tables.at(pathId);
         NKikimrSchemeOp::TBackupTask backup = table->BackupSettings;
+        const TPath targetPath = TPath::Init(pathId, context.SS);
+        backup.SetSourceDatabase(targetPath.GetDomainPathString());
         backup.SetSnapshotStep(snapshotTime.Step);
         backup.SetSnapshotTxId(snapshotTime.TxId);
+        FillAsyncReplicationFeeds(backup, targetPath, *table, context);
 
         const auto seqNo = context.SS->StartRound(txState);
         for (ui32 i = 0; i < txState.Shards.size(); ++i) {

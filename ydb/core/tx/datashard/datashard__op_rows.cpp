@@ -16,6 +16,7 @@ class TTxDirectBase : public TTransactionBase<TDataShard> {
     TOperation::TPtr Op;
     TVector<EExecutionUnitKind> CompleteList;
     bool WaitComplete = false;
+    bool KeyedOperation = false;
 
 public:
     TTxDirectBase(TDataShard* ds, TEvRequest ev)
@@ -23,6 +24,8 @@ public:
         , Ev(ev)
     {
     }
+
+    bool IsKeyedOperation() const override { return KeyedOperation; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         YDB_LOG_INFO_CTX(ctx, "TTxDirectBase Execute",
@@ -36,6 +39,7 @@ public:
         if (Ev) {
             const ui64 tieBreaker = Self->NextTieBreakerIndex++;
             Op = new TDirectTransaction(ctx.Now(), tieBreaker, Ev);
+            KeyedOperation = Op->HasUserTableKeys();
             Op->BuildExecutionPlan(false);
             Self->Pipeline.GetExecutionUnit(Op->GetCurrentUnit()).AddOperation(Op);
 
@@ -199,6 +203,19 @@ static bool TryDelayS3UploadRows(TDataShard*, TEvDataShard::TEvEraseRowsRequest:
     return false;
 }
 
+template <typename TEvRequest>
+static bool AllowExecuteAtReplicated(TDataShard*, TEvRequest&) {
+    return false;
+}
+
+static bool AllowExecuteAtReplicated(TDataShard* self, TEvDataShard::TEvUploadRowsRequest::TPtr& ev) {
+    return self->IsImportingReplica() && ev->Get()->Record.GetWriteToTableShadow();
+}
+
+static bool AllowExecuteAtReplicated(TDataShard* self, TEvDataShard::TEvS3UploadRowsRequest::TPtr&) {
+    return self->IsImportingReplica();
+}
+
 template <typename TEvResponse>
 using TSetStatusFunc = void(*)(TEvResponse&);
 
@@ -232,7 +249,7 @@ static bool MaybeReject(TDataShard* self, TEvRequest& ev, const TActorContext& c
     ERejectReasons rejectReasons = ERejectReasons::None;
     TString rejectDescription;
 
-    if (self->IsReplicated()) {
+    if (self->IsReplicated() && !AllowExecuteAtReplicated(self, ev)) {
         rejectReasons = ERejectReasons::WrongState;
         rejectDescription = TStringBuilder() << "Can't execute " << txDesc << " at replicated table";
         Reject<TEvResponse, TEvRequest>(self, ev, txDesc, rejectReasons, rejectDescription, &Replicated, ctx, logThrottlerType);

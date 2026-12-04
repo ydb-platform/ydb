@@ -5,21 +5,17 @@ import codecs
 import yatest.common
 
 from ydb.tests.fq.tools.kqprun import KqpRun
+from ydb.tests.library.common.issues import text_without_rbo_fallback
 
-from yql_utils import (
-    get_supported_providers,
-    is_xfail,
-    log,
-    normalize_source_code_path)
+from yql_utils import get_supported_providers, is_xfail, log, normalize_source_code_path
 
-from test_utils import (
-    get_config,
-    pytest_generate_tests_for_run)
+from test_utils import get_config, pytest_generate_tests_for_run
 
 DATA_PATH = yatest.common.source_path('ydb/library/yql/tests/sql/suites')
 
 
 def sanitize_issues(s):
+    s = text_without_rbo_fallback(s)
     # 2022-08-13T16:11:21Z -> ISOTIME
     # 2022-08-13T16:11:21.549879Z -> ISOTIME
     s = re.sub(r"2\d{3}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(.\d+)?Z", "ISOTIME", s)
@@ -60,13 +56,15 @@ def test(suite, case, cfg, solomon_emulator):
 
     validate_sql(sql_query)
 
-    kqprun = KqpRun(config_file=os.path.join('ydb/tests/fq/solomon/cfg', 'kqprun_config.conf'),
-                    scheme_file=os.path.join('ydb/tests/fq/solomon/cfg', 'kqprun_scheme.sql'))
+    kqprun = KqpRun(
+        config_file=os.path.join('ydb/tests/fq/solomon/cfg', 'kqprun_config.conf'),
+        scheme_file=os.path.join('ydb/tests/fq/solomon/cfg', 'kqprun_scheme.sql'),
+    )
     yqlrun_res = kqprun.yql_exec(
         yql_program=sql_query,
         var_templates=['SOLOMON_HTTP_ENDPOINT', 'SOLOMON_GRPC_ENDPOINT'],
         verbose=True,
-        check_error=not xfail
+        check_error=not xfail,
     )
 
     if xfail:

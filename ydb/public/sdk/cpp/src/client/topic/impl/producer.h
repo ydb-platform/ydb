@@ -18,6 +18,7 @@
 namespace NYdb::inline Dev::NTopic {
 
 struct TProducerMessageInfoTestHelper;
+struct TProducerRetryPolicyTestHelper;
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // TProducer
@@ -26,6 +27,7 @@ class TProducer : public IProducer,
                   public TContinuationTokenIssuer,
                   public std::enable_shared_from_this<TProducer> {
     friend struct TProducerMessageInfoTestHelper;
+    friend struct TProducerRetryPolicyTestHelper;
 
 private:
     static constexpr size_t MAX_EPOCH = 1'000'000'000;
@@ -131,21 +133,6 @@ private:
         NotInitialized,
         WithoutSeqNo,
         WithSeqNo,
-    };
-
-    ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-    // Custom retry policy
-
-    struct TProducerRetryPolicy : public ::IRetryPolicy<EStatus> {
-        using TSelf = TProducerRetryPolicy;
-        using TPtr = std::shared_ptr<TSelf>;
-
-        TProducerRetryPolicy(TProducer* producer);
-        ~TProducerRetryPolicy() = default;
-        typename IRetryState::TPtr CreateRetryState() const override;
-
-    private:
-        TProducer* Producer;
     };
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -514,7 +501,6 @@ private:
     std::unordered_map<std::uint32_t, std::shared_ptr<TSplittedPartitionWorker>> SplittedPartitionWorkers;
     std::unordered_map<std::uint32_t, std::shared_ptr<TSplittedPartitionWorker>> ReadySplittedPartitionWorkers;
     std::shared_ptr<TMessagesWorker> MessagesWorker;
-    std::shared_ptr<TProducerRetryPolicy> RetryPolicy;
 
     // TFuture::Subscribe may invoke callback synchronously when the future is already ready.
     // Also, callbacks may arrive concurrently with the attempt to go idle.

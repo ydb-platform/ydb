@@ -1,44 +1,38 @@
 #include "controller_impl.h"
 
-#include <variant>
+#include <ydb/core/base/appdata.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
 
+namespace {
+
+void PersistAssignedTxIds(NIceDb::TNiceDb& db, const TGlobalWriteTxsDiff& changes) {
+    using Schema = TControllerSchema;
+    for (const auto& version : changes.Deleted) {
+        db.Table<Schema::TxIds>().Key(version.Step, version.TxId).Delete();
+    }
+    for (const auto& [range, writeTxId] : changes.Inserted) {
+        db.Table<Schema::TxIds>().Key(range.To.Step, range.To.TxId).Update(
+            NIceDb::TUpdate<Schema::TxIds::WriteTxId>(writeTxId),
+            NIceDb::TUpdate<Schema::TxIds::FromVersionStep>(range.From.Step),
+            NIceDb::TUpdate<Schema::TxIds::FromVersionTxId>(range.From.TxId)
+        );
+    }
+}
+
+}
+
 class TController::TTxAssignTxId: public TTxBase {
     THashMap<ui32, THolder<TEvService::TEvTxIdResult>> Result;
     bool TxIdsExhausted = false;
+    ui64 CommitIntervalMs = 0;
 
-    struct TTxId {
-        ui64 Value;
-
-        TTxId() = default;
-        TTxId(ui64 value)
-            : Value(value)
-        {}
-    };
-
-    enum class EError {
-        TooManyOpenTxIds,
-        TxIdsExhausted,
-    };
-
-    using TAssignResult = std::variant<TTxId, EError>;
-
-    template <typename TAssignFunc>
-    TAssignResult Process(TAssignFunc assignFunc) {
-        TAssignResult result;
-
-        for (auto it = Self->PendingTxId.begin(); it != Self->PendingTxId.end();) {
-            result = assignFunc(it->first);
-            ui64 txId = 0;
-
-            if (const auto* x = std::get_if<TTxId>(&result)) {
-                txId = x->Value;
-            } else {
-                return result;
-            }
+    void Reply(const TVector<ui64>& pendingWriteTxIds) {
+        auto it = Self->PendingTxId.begin();
+        for (const auto writeTxId : pendingWriteTxIds) {
+            Y_ABORT_UNLESS(it != Self->PendingTxId.end());
 
             for (const auto nodeId : it->second) {
                 auto& ev = Result[nodeId];
@@ -48,13 +42,14 @@ class TController::TTxAssignTxId: public TTxBase {
 
                 auto& item = *ev->Record.AddVersionTxIds();
                 it->first.ToProto(item.MutableVersion());
-                item.SetTxId(txId);
+                if (CommitIntervalMs) {
+                    TRowVersion(it->first.Step - CommitIntervalMs, 0).ToProto(item.MutableBegin());
+                }
+                item.SetTxId(writeTxId);
             }
 
             Self->PendingTxId.erase(it++);
         }
-
-        return result;
     }
 
 public:
@@ -71,90 +66,35 @@ public:
         YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
         YDB_LOG_DEBUG_CTX(ctx, "Execute",
             {"pending", Self->PendingTxId.size()},
-            {"assigned", Self->AssignedTxIds.size()},
-            {"allocated", Self->AllocatedTxIds.size()});
+            {"assigned", Self->GlobalWriteTxs.GetAssignedTxIds().size()},
+            {"allocated", Self->AllocatedTxIds->Count()});
 
-        NIceDb::TNiceDb db(txc.DB);
-
-        auto result = Process([&](const TRowVersion& version) -> TAssignResult {
-            auto it = Self->IndexBuilds.empty()
-                ? Self->AssignedTxIds.find(version) : Self->AssignedTxIds.lower_bound(version);
-            if (it != Self->AssignedTxIds.end()) {
-                return it->second;
-            }
-
-            if (Self->AssignedTxIds.size() >= MaxOpenTxIds) {
-                Self->TabletCounters->Cumulative()[COUNTER_TOO_MANY_OPEN_TX_IDS] += 1;
-                return EError::TooManyOpenTxIds;
-            }
-
-            if (Self->AllocatedTxIds.empty()) {
-                Self->TabletCounters->Cumulative()[COUNTER_TX_IDS_EXHAUSTED] += 1;
-                return EError::TxIdsExhausted;
-            }
-
-            const ui64 txId = Self->AllocatedTxIds.front();
-            Self->AllocatedTxIds.pop_front();
-
-            db.Table<Schema::TxIds>().Key(version.Step, version.TxId).Update(
-                NIceDb::TUpdate<Schema::TxIds::WriteTxId>(txId)
-            );
-            it = Self->AssignedTxIds.emplace(version, txId).first;
-
-            return txId;
-        });
-
-        if (const auto* x = std::get_if<EError>(&result); x && *x == EError::TxIdsExhausted) {
-            TxIdsExhausted = true;
+        const auto replication = Self->GetSingle();
+        if (replication && Self->ReplicationsWithSourceOffsetMismatch.contains(replication->GetId())) {
+            Self->PendingTxId.clear();
             return true;
         }
-
-        if (auto it = Self->PendingTxId.rbegin(); it != Self->PendingTxId.rend()
-                && Self->AssignedTxIds.rbegin()->first < it->first) {
-            Y_ABORT_UNLESS(std::holds_alternative<EError>(result));
-            Y_ABORT_UNLESS(std::get<EError>(result) == EError::TooManyOpenTxIds);
-
-            const auto previousEnd = Self->AssignedTxIds.rbegin()->first;
-            bool crossesJoin = false;
-            for (const auto& [_, build] : Self->IndexBuilds) {
-                if (build.HasJoinVersion()) {
-                    const auto join = TRowVersion::FromProto(build.GetJoinVersion());
-                    crossesJoin |= previousEnd <= join && join < it->first;
-                }
-            }
-            if (crossesJoin) {
-                // C is a fixed boundary. At the open-transaction limit a
-                // separate suffix is necessary instead of extending across C.
-                if (Self->AllocatedTxIds.empty()) {
-                    TxIdsExhausted = true;
-                    return true;
-                }
-
-                const auto txId = Self->AllocatedTxIds.front();
-                Self->AllocatedTxIds.pop_front();
-                Self->AssignedTxIds.emplace(it->first, txId);
-                db.Table<Schema::TxIds>().Key(it->first.Step, it->first.TxId).Update(
-                    NIceDb::TUpdate<Schema::TxIds::WriteTxId>(txId)
-                );
-            } else {
-                auto nh = Self->AssignedTxIds.extract(Self->AssignedTxIds.rbegin()->first);
-                db.Table<Schema::TxIds>().Key(nh.key().Step, nh.key().TxId).Delete();
-
-                nh.key() = it->first;
-                db.Table<Schema::TxIds>().Key(nh.key().Step, nh.key().TxId).Update(
-                    NIceDb::TUpdate<Schema::TxIds::WriteTxId>(nh.mapped())
-                );
-                Self->AssignedTxIds.insert(std::move(nh));
-            }
+        if (replication && AppData()->FeatureFlags.GetEnableCdcKeyRangePartitioning()) {
+            CommitIntervalMs = replication->GetConfig().GetConsistencySettings()
+                .GetGlobal().GetCommitIntervalMilliSeconds();
         }
 
-        result = Process([&](const TRowVersion& version) -> TAssignResult {
-            auto it = Self->AssignedTxIds.lower_bound(version);
-            Y_ABORT_UNLESS(it != Self->AssignedTxIds.end());
-            return it->second;
-        });
+        NIceDb::TNiceDb db(txc.DB);
+        const auto assignment = Self->GlobalWriteTxs.AssignTableWriteTxs(Self->PendingTxId, Self->IndexBuilds);
+        Self->SaveGlobalWriteTxs(db);
+        Reply(assignment.PendingWriteTxIds);
 
-        Y_ABORT_UNLESS(std::holds_alternative<TTxId>(result));
+        switch (assignment.StopReason) {
+        case EWriteTxAssignStop::TooManyOpenTxIds:
+            Self->TabletCounters->Cumulative()[COUNTER_TOO_MANY_OPEN_TX_IDS] += 1;
+            break;
+        case EWriteTxAssignStop::TxIdsExhausted:
+            Self->TabletCounters->Cumulative()[COUNTER_TX_IDS_EXHAUSTED] += 1;
+            break;
+        case EWriteTxAssignStop::None:
+            break;
+        }
+        TxIdsExhausted = !Self->PendingTxId.empty();
         return true;
     }
 
@@ -162,16 +102,18 @@ public:
         YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
         YDB_LOG_DEBUG_CTX(ctx, "Complete",
             {"pending", Self->PendingTxId.size()},
-            {"assigned", Self->AssignedTxIds.size()},
-            {"allocated", Self->AllocatedTxIds.size()},
+            {"assigned", Self->GlobalWriteTxs.GetAssignedTxIds().size()},
+            {"allocated", Self->AllocatedTxIds->Count()},
             {"exhausted", TxIdsExhausted});
 
         Self->TabletCounters->Simple()[COUNTER_PENDING_VERSIONS] = Self->PendingTxId.size();
-        Self->TabletCounters->Simple()[COUNTER_ALLOCATED_TX_IDS] = Self->AllocatedTxIds.size();
-        Self->TabletCounters->Simple()[COUNTER_ASSIGNED_TX_IDS] = Self->AssignedTxIds.size();
+        Self->TabletCounters->Simple()[COUNTER_ALLOCATED_TX_IDS] = Self->AllocatedTxIds->Count();
+        Self->TabletCounters->Simple()[COUNTER_ASSIGNED_TX_IDS] = Self->GlobalWriteTxs.GetAssignedTxIds().size();
 
-        for (auto& [nodeId, ev] : Result) {
-            ctx.Send(MakeReplicationServiceId(nodeId), std::move(ev));
+        if (Self->ReplicationsWithSourceOffsetMismatch.empty()) {
+            for (auto& [nodeId, ev] : Result) {
+                ctx.Send(MakeReplicationServiceId(nodeId), std::move(ev));
+            }
         }
 
         Self->AllocateTxIds(ctx);
@@ -186,12 +128,20 @@ public:
 }; // TTxAssignTxId
 
 void TController::AllocateTxIds(const TActorContext& ctx) {
-    if (AllocateTxIdInFlight || AllocatedTxIds.size() >= MinAllocatedTxIds) {
+    const auto replication = GetSingle();
+    if (replication && ReplicationsWithSourceOffsetMismatch.contains(replication->GetId())) {
+        return;
+    }
+    if (AllocateTxIdInFlight || !AllocatedTxIds->NeedsRefill()) {
         return;
     }
 
     AllocateTxIdInFlight = true;
     ctx.Send(TxAllocatorClient, new TEvTxAllocatorClient::TEvAllocate(MaxOpenTxIds));
+}
+
+void TController::SaveGlobalWriteTxs(NIceDb::TNiceDb& db) {
+    PersistAssignedTxIds(db, GlobalWriteTxs.ExtractChanges());
 }
 
 void TController::RunTxAssignTxId(const TActorContext& ctx) {
@@ -205,10 +155,10 @@ void TController::Handle(TEvTxAllocatorClient::TEvAllocateResult::TPtr& ev, cons
     YDB_LOG_TRACE_CTX(ctx, "Handle",
         {"ev", ev->Get()->ToString()});
 
-    std::copy(ev->Get()->TxIds.begin(), ev->Get()->TxIds.end(), std::back_inserter(AllocatedTxIds));
+    AllocatedTxIds->Add(ev->Get()->TxIds);
     AllocateTxIdInFlight = false;
 
-    TabletCounters->Simple()[COUNTER_ALLOCATED_TX_IDS] = AllocatedTxIds.size();
+    TabletCounters->Simple()[COUNTER_ALLOCATED_TX_IDS] = AllocatedTxIds->Count();
     RunTxAssignTxId(ctx);
     RunTxIndexBuild(ctx);
 }

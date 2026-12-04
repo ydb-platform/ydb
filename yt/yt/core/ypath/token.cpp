@@ -103,11 +103,11 @@ bool IsSpecialCharacter(char ch)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TErrorOr<TYPath> TryEscapeNonAsciiYPathLiterals(const TYPath& unparsedYPath)
+TErrorOr<TYPath> TryEscapeNonAsciiYPathLiterals(TYPathBuf unparsedYPath)
 {
     // Fast path.
     if (unparsedYPath.empty()) {
-        return {unparsedYPath};
+        return TYPath{};
     }
 
     try {

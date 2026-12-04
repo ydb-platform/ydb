@@ -32,7 +32,8 @@
             "Children": [
                 {"Index": 0, "Name": "World", "Type": "TExprBase"},
                 {"Index": 1, "Name": "DataSink", "Type": "TKiDataSink"},
-                {"Index": 2, "Name": "TablePath", "Type": "TCoAtom"}
+                {"Index": 2, "Name": "TablePath", "Type": "TCoAtom"},
+                {"Index": 3, "Name": "Settings", "Type": "TCoNameValueTupleList"}
             ]
         },
         {
@@ -65,6 +66,17 @@
                 {"Index": 0, "Name": "World", "Type": "TExprBase"},
                 {"Index": 1, "Name": "DataSource", "Type": "TKiDataSource"},
                 {"Index": 2, "Name": "TableKey", "Type": "TExprBase"}
+            ]
+        },
+        {
+            "Name": "TKiChecksumTable",
+            "Base": "TCallable",
+            "Match": {"Type": "Callable", "Name": "KiChecksumTable!"},
+            "Children": [
+                {"Index": 0, "Name": "World", "Type": "TExprBase"},
+                {"Index": 1, "Name": "DataSource", "Type": "TKiDataSource"},
+                {"Index": 2, "Name": "TableKey", "Type": "TExprBase"},
+                {"Index": 3, "Name": "Settings", "Type": "TCoNameValueTupleList"}
             ]
         },
         {
@@ -170,6 +182,17 @@
                 {"Index": 2, "Name": "Table", "Type": "TCoAtom"},
                 {"Index": 3, "Name": "Actions", "Type": "TCoNameValueTupleList"},
                 {"Index": 4, "Name": "TableType", "Type": "TCoAtom"}
+            ]
+        },
+        {
+            "Name": "TKiSetDefaultValue",
+            "Base": "TExprBase",
+            "Match": {"Type": "Tuple"},
+            "Children": [
+                {"Index": 0, "Name": "Name", "Type": "TCoAtom"},
+                {"Index": 1, "Name": "Expression", "Type": "TExprBase"},
+                {"Index": 2, "Name": "ContextPrefix", "Type": "TCoAtom", "Optional": true},
+                {"Index": 3, "Name": "SqlText", "Type": "TCoAtom", "Optional": true}
             ]
         },
         {
@@ -535,7 +558,8 @@
                 {"Index": 0, "Name": "World", "Type": "TExprBase"},
                 {"Index": 1, "Name": "DataSink", "Type": "TKiDataSink"},
                 {"Index": 2, "Name": "Replication", "Type": "TCoAtom"},
-                {"Index": 3, "Name": "Cascade", "Type":  "TCoAtom"}
+                {"Index": 3, "Name": "Cascade", "Type":  "TCoAtom"},
+                {"Index": 4, "Name": "SourceCleanup", "Type": "TCoAtom", "Optional": true}
             ]
         },
         {

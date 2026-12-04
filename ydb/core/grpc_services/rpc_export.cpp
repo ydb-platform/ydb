@@ -8,12 +8,14 @@
 #include <ydb/public/api/protos/ydb_export.pb.h>
 #include <ydb/core/backup/common/encryption.h>
 #include <ydb/core/backup/common/feature_flags.h>
+#include <ydb/core/backup/common/omit_backup.h>
 #include <ydb/core/backup/regexp/regexp.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/tx/schemeshard/schemeshard_export.h>
 #include <ydb/core/ydb_convert/compression.h>
 
 #include <ydb/library/actors/core/hfunc.h>
+#include <ydb/library/naming_conventions/scheme_object_names.h>
 
 #include <util/folder/path.h>
 #include <util/generic/ptr.h>
@@ -172,6 +174,10 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
     }
 
     static bool IsItemSupportedInExport(const NSchemeCache::TSchemeCacheNavigate::TEntry& entry) {
+        if (NBackup::IsOmittedFromBackup(entry.Attributes)) {
+            return false;
+        }
+
         switch (entry.Kind) {
             case NSchemeCache::TSchemeCacheNavigate::KindTable: {
                 auto it = entry.Attributes.find("__async_replica");
@@ -180,6 +186,8 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
             }
             case NSchemeCache::TSchemeCacheNavigate::KindTopic:
                 return true;
+            case NSchemeCache::TSchemeCacheNavigate::KindKesus:
+                return AppData()->Icb->BackupControls.S3Controls.EnableKesusExport.AtomicLoad()->Get();
             case NSchemeCache::TSchemeCacheNavigate::KindReplication:
                 return AppData()->Icb->BackupControls.S3Controls.EnableAsyncReplicationExport.AtomicLoad()->Get();
             case NSchemeCache::TSchemeCacheNavigate::KindTransfer:
@@ -189,7 +197,7 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
             case NSchemeCache::TSchemeCacheNavigate::KindExternalTable:
                 return AppData()->Icb->BackupControls.S3Controls.EnableExternalTableExport.AtomicLoad()->Get();
             case NSchemeCache::TSchemeCacheNavigate::KindSysView:
-                return AppData()->FeatureFlags.GetEnableSysViewPermissionsExport();
+                return AppData()->Icb->BackupControls.S3Controls.EnableSysViewPermissionsExport.AtomicLoad()->Get();
             case NSchemeCache::TSchemeCacheNavigate::KindColumnTable:
                 return AppData()->FeatureFlags.GetEnableColumnTablesBackup();
             case NSchemeCache::TSchemeCacheNavigate::KindView:
@@ -247,16 +255,18 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
         paths.reserve(settings.items_size() + 3);
         paths.emplace_back(this->GetDatabaseName()); // first entry is database
         paths.emplace_back(CommonSourcePath); // second entry is common source path
+        TStringBuf sourceBase;
+        if constexpr (TTraits::HasSourcePath) {
+            sourceBase = TTraits::GetSourcePath(settings);
+        }
         for (const auto& item : TTraits::GetItems(settings)) {
-            TString userSpecifiedPath = CanonizePath(
-                this->Request->NormalizePath(item.source_path()));
-            TString fullPath;
-            if (HasCommonSourcePathPrefix(userSpecifiedPath) || userSpecifiedPath == CommonSourcePath) {
-                fullPath = userSpecifiedPath; // Full path
-            } else {
-                fullPath = CommonSourcePath + userSpecifiedPath; // Relative path
+            TString fullPath = CanonizePath(this->Request->NormalizePath(item.source_path(), sourceBase));
+            if (!AppData()->FeatureFlags.GetEnableRelativePaths()
+                && !HasCommonSourcePathPrefix(fullPath) && fullPath != CommonSourcePath) {
+                fullPath = CommonSourcePath + fullPath;
             }
-            if (IsExcludedFromExport(fullPath)) {
+            // The common source may be a directory that still needs to be expanded.
+            if (fullPath != CommonSourcePath && IsExcludedFromExport(fullPath)) {
                 continue;
             }
             paths.emplace_back(fullPath);
@@ -405,8 +415,22 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
                 }
                 it->second.Resolved = true;
                 const NSchemeCache::TSchemeCacheNavigate::EKind kind = entry.Kind;
+                if (NBackup::IsOmittedFromBackup(entry.Attributes)) {
+                    // Older clients can expand directories without checking
+                    // attributes, so an omitted item is dropped, not refused.
+                    YDB_LOG_INFO("Skip item omitted from export",
+                        {"logPrefix", GetLogPrefix()},
+                        {"selfId", this->SelfId()},
+                        {"txId", this->TxId},
+                        {"path", path});
+                    ExportItems.erase(it);
+                    continue;
+                }
                 if (IsLikeDirectory(kind)) {
                     DirectoryItems[path] = it->second;
+                } else if (path == CommonSourcePath && IsExcludedFromExport(path)) {
+                    ExportItems.erase(it);
+                    continue;
                 }
                 if (!IsItemSupportedInExport(entry)) {
                     if (IsLikeDirectory(kind)) { // If directories/databases are not supported => it is OK, they are expanded and then thrown
@@ -436,12 +460,7 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
                     const NSchemeCache::TSchemeCacheNavigate::EKind kind = child.Kind;
                     if (isRoot && kind == NSchemeCache::TSchemeCacheNavigate::KindPath) {
                         // Skip children that we don't want to export
-                        if (child.Name.StartsWith("~")
-                            || child.Name.StartsWith(".sys")
-                            || child.Name.StartsWith(".tmp")
-                            || child.Name.StartsWith(".metadata")
-                            || child.Name.StartsWith("export-"))
-                        {
+                        if (NNaming::IsInternalName(child.Name)) {
                             continue;
                         }
                     }
@@ -473,6 +492,9 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
                     if (i == 0) { // database
                         access = NACLib::GenericRead | NACLib::GenericWrite;
                     } else if (i == 1) { // common source path => don't check, it is only a prefix
+                        access = 0;
+                    } else if (!IsLikeDirectory(entry.Kind) && !ExportItems.contains(CanonizePath(entry.Path))) {
+                        // Objects omitted during resolution are not exported. Directories still need access checks.
                         access = 0;
                     }
                 }
@@ -532,9 +554,8 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
     void InitCommonSourcePath() {
         const auto& settings = this->GetProtoRequest()->settings();
         if constexpr (TTraits::HasSourcePath) {
-            // /Foo/Bar, but empty result for empty source_path
             CommonSourcePath = CanonizePath(
-                this->Request->NormalizePath(settings.source_path()));
+                this->Request->NormalizePath(settings.source_path(), {}));
         }
         if (CommonSourcePath.empty()) {
             CommonSourcePath = CanonizePath(this->GetDatabaseName());
@@ -562,7 +583,9 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
 
     bool IsExcludedFromExport(const TString& exportPath) const {
         const char* path = exportPath.c_str();
-        if (HasCommonSourcePathPrefix(exportPath)) {
+        if (exportPath == CommonSourcePath) {
+            path += CommonSourcePath.size(); // The source root has an empty relative path.
+        } else if (HasCommonSourcePathPrefix(exportPath)) {
             path += CommonSourcePath.size() + 1; // prefix + /
         }
         for (const auto& regexp : ExcludeRegexps) {

@@ -13,6 +13,19 @@ using NKqp::TKikimrSettings;
 using TDescriptionPromise = NThreading::TPromise<NKqp::TEvDescribeSecretsResponse::TDescription>;
 
 Y_UNIT_TEST_SUITE(DescribeSchemaSecretsService) {
+    Y_UNIT_TEST(DescriptionRequiresMatchingRevisions) {
+        using TDescription = NKqp::TEvDescribeSecretsResponse::TDescription;
+        const std::vector<TString> values = {"first", "second"};
+        const TDescription legacy(values);
+        UNIT_ASSERT_VALUES_EQUAL(legacy.Status, Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(legacy.SecretValues, values);
+        UNIT_ASSERT(!legacy.SecretRevisions);
+
+        const std::vector<NKqp::TSecretRevision> incomplete = {{1, 2, 0}};
+        UNIT_ASSERT_EXCEPTION(TDescription(values, incomplete), yexception);
+        UNIT_ASSERT_EXCEPTION(TDescription(values, {}), yexception);
+    }
+
     Y_UNIT_TEST(GetNewValue) {
         TKikimrRunner kikimr;
         kikimr.GetTestServer().GetRuntime()->GetAppData(0).FeatureFlags.SetEnableSchemaSecrets(true);
@@ -48,6 +61,33 @@ Y_UNIT_TEST_SUITE(DescribeSchemaSecretsService) {
 
             auto promise = ResolveSecret("/Root/secret-name", kikimr);
             AssertSecretValue(newSecretValue, promise);
+        }
+    }
+
+    Y_UNIT_TEST(RevisionIsCoherentWithValueIncludingEqualValueAlter) {
+        TKikimrRunner kikimr;
+        kikimr.GetTestServer().GetRuntime()->GetAppData(0).FeatureFlags.SetEnableSchemaSecrets(true);
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        const TString name = "/Root/revision-secret";
+        CreateSchemaSecret(name, "first", session);
+        const auto first = ResolveSecret(name, kikimr).GetFuture().GetValueSync();
+        UNIT_ASSERT(first.SecretRevisions);
+        UNIT_ASSERT_VALUES_EQUAL(first.SecretRevisions->size(), 1);
+        const auto& firstRevision = first.SecretRevisions->front();
+        UNIT_ASSERT(firstRevision.PathOwnerId && firstRevision.LocalPathId);
+        UNIT_ASSERT_VALUES_EQUAL(firstRevision.Version, 0);
+        ui64 previousVersion = firstRevision.Version;
+        for (const auto& value : {TString("first"), TString("second")}) {
+            AlterSchemaSecret(name, value, session);
+            const auto next = ResolveSecret(name, kikimr).GetFuture().GetValueSync();
+            UNIT_ASSERT_VALUES_EQUAL(next.SecretValues[0], value);
+            UNIT_ASSERT(next.SecretRevisions);
+            UNIT_ASSERT_VALUES_EQUAL(next.SecretRevisions->size(), 1);
+            const auto& nextRevision = next.SecretRevisions->front();
+            UNIT_ASSERT_VALUES_EQUAL(nextRevision.PathOwnerId, firstRevision.PathOwnerId);
+            UNIT_ASSERT_VALUES_EQUAL(nextRevision.LocalPathId, firstRevision.LocalPathId);
+            UNIT_ASSERT_GT(nextRevision.Version, previousVersion);
+            previousVersion = nextRevision.Version;
         }
     }
 
@@ -420,8 +460,29 @@ Y_UNIT_TEST_SUITE(DescribeSchemaSecretsService) {
         CreateSchemaSecret(secretName, secretValue, session);
 
         TDescribeSecretSettings describeSettings;
-        describeSettings.RetryPolicy = MakeShortRetryPolicy();
         auto promise = ResolveSecret(secretName, kikimr, /* userToken */ nullptr, std::move(describeSettings));
+        AssertSecretValue(secretValue, promise);
+    }
+
+    Y_UNIT_TEST(SchemeShardRetryWithDefaultPolicy) {
+        TKikimrSettings settings;
+        auto schemeShardStatusGetter = MakeHolder<TTestSchemeShardStatusGetter>(
+            /* statusOverwriteRemainingCount */ 1,
+            NKikimrScheme::EStatus::StatusNotAvailable);
+        auto factory = std::make_shared<TTestDescribeSchemaSecretsServiceFactory>(
+            /* secretUpdateListener */ nullptr,
+            /* schemeCacheStatusGetter */ nullptr,
+            schemeShardStatusGetter.Get());
+        settings.SetDescribeSchemaSecretsServiceFactory(factory);
+        TKikimrRunner kikimr(settings);
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+
+        const TString secretName = "/Root/secret-name";
+        const TString secretValue = "secret-value";
+        CreateSchemaSecret(secretName, secretValue, session);
+
+        auto promise = ResolveSecret(secretName, kikimr, /* userToken */ nullptr, /* settings */ {});
         AssertSecretValue(secretValue, promise);
     }
 
@@ -447,9 +508,7 @@ Y_UNIT_TEST_SUITE(DescribeSchemaSecretsService) {
             CreateSchemaSecret(secretNames[i], secretValues[i], session);
         }
 
-        TDescribeSecretSettings describeSettings;
-        describeSettings.RetryPolicy = MakeShortRetryPolicy();
-        auto promise = ResolveSecrets(secretNames, kikimr, /* userToken */ nullptr, describeSettings);
+        auto promise = ResolveSecrets(secretNames, kikimr, /* userToken */ nullptr, TDescribeSecretSettings{});
         AssertSecretValues(secretValues, promise);
     }
 
@@ -479,9 +538,7 @@ Y_UNIT_TEST_SUITE(DescribeSchemaSecretsService) {
             CreateSchemaSecret(secretNames.back(), secretValues.back(), session);
         }
 
-        TDescribeSecretSettings describeSettings;
-        describeSettings.RetryPolicy = MakeShortRetryPolicy();
-        auto promise = ResolveSecrets(secretNames, kikimr, /* userToken */ nullptr, describeSettings);
+        auto promise = ResolveSecrets(secretNames, kikimr, /* userToken */ nullptr, TDescribeSecretSettings{});
         AssertSecretValues(secretValues, promise);
     }
 
@@ -510,9 +567,7 @@ Y_UNIT_TEST_SUITE(DescribeSchemaSecretsService) {
             CreateSchemaSecret(secretNames.back(), secretValues.back(), session);
         }
 
-        TDescribeSecretSettings describeSettings;
-        describeSettings.RetryPolicy = MakeShortRetryPolicy();
-        auto promise = ResolveSecrets(secretNames, kikimr, /* userToken */ nullptr, describeSettings);
+        auto promise = ResolveSecrets(secretNames, kikimr, /* userToken */ nullptr, TDescribeSecretSettings{});
         AssertSecretValues(secretValues, promise);
     }
 
@@ -536,12 +591,12 @@ Y_UNIT_TEST_SUITE(DescribeSchemaSecretsService) {
         CreateSchemaSecret(secretName, "secret-value", session);
 
         TDescribeSecretSettings describeSettings;
-        describeSettings.RetryPolicy = MakeLongRetryPolicy();
+        describeSettings.RetryPolicy = ERetryPolicy::LongRetries;
         auto promise = ResolveSecret(secretName, kikimr, /* userToken */ nullptr, describeSettings);
         AssertBadRequest(promise, "<main>: Error: Secret `/Root/secret-name` not found\n");
     }
 
-    Y_UNIT_TEST(SchemeShardNotAvailableWithoutRetryPolicy) {
+    Y_UNIT_TEST(SchemeShardNotAvailableWithExplicitNoRetryPolicy) {
         TKikimrSettings settings;
         auto schemeShardStatusGetter = MakeHolder<TTestSchemeShardStatusGetter>(
             /* statusOverwriteRemainingCount */ 1,
@@ -558,7 +613,9 @@ Y_UNIT_TEST_SUITE(DescribeSchemaSecretsService) {
         const TString secretName = "/Root/secret-name";
         CreateSchemaSecret(secretName, "secret-value", session);
 
-        auto promise = ResolveSecret(secretName, kikimr);
+        TDescribeSecretSettings describeSettings;
+        describeSettings.RetryPolicy = ERetryPolicy::NoRetries;
+        auto promise = ResolveSecret(secretName, kikimr, /* userToken */ nullptr, describeSettings);
         AssertBadRequest(
             promise,
             "<main>: Error: Schemeshard is not available for secret `/Root/secret-name`\n",

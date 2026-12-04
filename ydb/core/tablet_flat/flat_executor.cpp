@@ -192,8 +192,8 @@ TActorContext TExecutor::OwnerCtx() const {
 void TExecutor::Registered(TActorSystem *sys, const TActorId&)
 {
     Logger = new NUtil::TLogger(sys, NKikimrServices::TABLET_EXECUTOR);
-    Broker = new TBroker(this, Emitter);
-    Scans = new TScans(Logger.Get(), this, Emitter, Owner, OwnerActorId);
+    Broker = new TBroker(this, Emitter, Owner->TabletID(), FollowerId);
+    Scans = new TScans(Logger.Get(), this, Emitter, Owner, OwnerActorId, FollowerId);
     Memory = new TMemory(Logger.Get(), this, Emitter, Sprintf(" at tablet %" PRIu64, Owner->TabletID()));
     MemTableMemoryConsumersCollection = new TMemTableMemoryConsumersCollection(NActors::TActivationContext::ActorSystem(), SelfId());
     auto& icb = *AppData()->Icb;
@@ -236,7 +236,7 @@ void TExecutor::PassAway() {
     Scans->Drop();
     Owner = nullptr;
 
-    Send(MakeSharedPageCacheId(), new NSharedCache::TEvUnregister());
+    Send(MakeSharedPageCacheId(), PageCache.MakeUnregisterRequest());
 
     return TActor::PassAway();
 }
@@ -269,11 +269,10 @@ void TExecutor::Broken(EBrokenReason reason) {
     return PassAway();
 }
 
-void TExecutor::RecreatePrivateCache()
+void TExecutor::ReRegisterPageCollections()
 {
     // Sticky notifications from the old cache may have been discarded during boot.
-    const bool replayStickyWalks = bool(PrivatePageCache);
-    PrivatePageCache = MakeHolder<TPrivatePageCache>();
+    const bool replayStickyWalks = PageCache.PrepareRegistration();
 
     Stats->PacksMetaBytes = 0;
 
@@ -475,7 +474,7 @@ void TExecutor::ActivateFollower(const TActorContext &ctx) {
     PendingBlobQueue.Config.NoDataCounter = GetServiceCounters(AppData()->Counters, "tablets")->GetCounter("alerts_pending_nodata", true);
 
     ReadResourceProfile();
-    RecreatePrivateCache();
+    ReRegisterPageCollections();
     ReflectSchemeSettings();
 
     UpdateCachePagesForDatabase();
@@ -526,7 +525,7 @@ void TExecutor::Active(const TActorContext &ctx) {
     PendingBlobQueue.Config.NoDataCounter = GetServiceCounters(AppData()->Counters, "tablets")->GetCounter("alerts_pending_nodata", true);
 
     ReadResourceProfile();
-    RecreatePrivateCache();
+    ReRegisterPageCollections();
     ReflectSchemeSettings();
 
     UpdateCachePagesForDatabase();
@@ -538,7 +537,7 @@ void TExecutor::Active(const TActorContext &ctx) {
     CompactionLogic->Start();
 
     for (const auto &it: Database->GetScheme().Tables)
-        CompactionLogic->UpdateInMemStatsStep(it.first, 0, Database->GetTableMemSize(it.first));
+        CompactionLogic->UpdateInMemStatsStep(it.first, 0, Database->GetTableMemAllocatedSize(it.first));
 
     UpdateCompactions();
 
@@ -559,7 +558,7 @@ void TExecutor::Active(const TActorContext &ctx) {
         auto alter = Database->GetScheme().GetSnapshot();
         alter->SetRewrite(true);
         auto change = alter->SerializeAsString();
-        Database->RollUp(stamp, change, {}, {});
+        Database->RollUp(stamp, change, {}, {}, {});
         auto commit = CommitManager->Begin(true, ECommit::Misc, {});
         LogicAlter->Clear();
         LogicAlter->WriteLog(*commit, std::move(change));
@@ -689,7 +688,8 @@ void TExecutor::PlanTransactionActivation() {
     }
 }
 
-void TExecutor::TryActivateWaitingTransaction(TIntrusivePtr<NPageCollection::TPagesWaitPad>&& waitPad, TVector<NSharedCache::TEvResult::TLoaded>&& loadedPages, TPrivatePageCache::TPageCollection* pageCollection) {
+void TExecutor::TryActivateWaitingTransaction(
+    TIntrusivePtr<NPageCollection::TPagesWaitPad>&& waitPad, NActors::IEventBase* result) {
     Y_ENSURE(waitPad);
     Y_ENSURE(waitPad->PendingRequests);
     --waitPad->PendingRequests;
@@ -700,12 +700,8 @@ void TExecutor::TryActivateWaitingTransaction(TIntrusivePtr<NPageCollection::TPa
     }
     TTransactionWaitPad& transaction = *it->second;
 
-    if (pageCollection) {
-        auto &pinnedCollection = transaction.Seat->Pinned[pageCollection->Id];
-        for (auto& loaded : loadedPages) {
-            auto inserted = pinnedCollection.insert(std::make_pair(loaded.Offset, TPrivatePageCache::TPinnedPage(std::move(loaded.Page))));
-            Y_ENSURE(inserted.second);
-        }
+    if (result) {
+        PageCache.AdoptLoadedPages(*transaction.Seat, result);
     }
 
     if (waitPad->PendingRequests) {
@@ -752,23 +748,36 @@ void TExecutor::LogWaitingTransaction(const TTransactionWaitPad& transaction) {
 
 namespace {
 
+// A page collection is sticky when its leader group is sticky.
+bool IsStickySlot(const NTable::TPartStore& partStore, ui32 slot, const TVector<bool>& stickyGroups) {
+    return stickyGroups[partStore.Slots.SlotLeaderGroup(slot)];
+}
+
 // The shared cache walks a group's B-tree when one of its collections is in memory or it is sticky.
-TVector<NSharedCache::TEvAttach::TBtreeSeed> MakeBtreeSeeds(const NTable::TPartStore& partStore,
-    size_t groupIndex, const TVector<bool>& stickyGroups)
+TVector<NPageCollection::TBtreeSeed> MakeBtreeSeeds(const NTable::TPartStore& partStore,
+    size_t groupIndex, const TVector<bool>& stickyGroups, const TVector<ECacheMode>& collectionModes)
 {
     const auto& indexes = partStore.IndexPages;
     if (!indexes.HasBTree()) {
         return {};
     }
 
+    // Historic pages of a group share the page collections of its current pages
+    const NTable::NPage::TGroupId groupId(groupIndex);
+    const ui32 indexSlot = partStore.IndexSlot(groupId);
+    const ui32 dataSlot = partStore.DataSlot(groupId);
+    Y_DEBUG_ABORT_UNLESS(indexSlot == partStore.IndexSlot(NTable::NPage::TGroupId(groupIndex, true)));
+    Y_DEBUG_ABORT_UNLESS(dataSlot == partStore.DataSlot(NTable::NPage::TGroupId(groupIndex, true)));
+
     const bool sticky = stickyGroups[groupIndex];
-    const bool keepIndexPages = partStore.PageCollections[0]->GetCacheMode() == ECacheMode::TryKeepInMemory;
-    const bool keepDataPages = partStore.PageCollections[groupIndex]->GetCacheMode() == ECacheMode::TryKeepInMemory;
-    if (!keepIndexPages && !keepDataPages && !sticky && !stickyGroups[0]) {
+    const bool indexSticky = IsStickySlot(partStore, indexSlot, stickyGroups);
+    const bool keepIndexPages = collectionModes[indexSlot] == ECacheMode::TryKeepInMemory;
+    const bool keepDataPages = collectionModes[dataSlot] == ECacheMode::TryKeepInMemory;
+    if (!keepIndexPages && !keepDataPages && !sticky && !indexSticky) {
         return {};
     }
 
-    TVector<NSharedCache::TEvAttach::TBtreeSeed> seeds;
+    TVector<NPageCollection::TBtreeSeed> seeds;
     // At most two seeds per group, always current then historic.
     for (bool historic : {false, true}) {
         const auto& metas = historic ? indexes.BTreeHistoric : indexes.BTreeGroups;
@@ -780,13 +789,13 @@ TVector<NSharedCache::TEvAttach::TBtreeSeed> MakeBtreeSeeds(const NTable::TPartS
             continue;
         }
         seeds.push_back({
-            .IndexCollectionId = partStore.PageCollections[0]->Id,
-            .DataCollectionId = partStore.PageCollections[groupIndex]->Id,
+            .IndexCollectionId = partStore.GetPageCollection(indexSlot)->Label(),
+            .DataCollectionId = partStore.GetPageCollection(dataSlot)->Label(),
             .Root = meta.RootV2,
             .LevelCount = meta.LevelCount(),
             .QueueDataPages = keepDataPages || sticky,
             .Sticky = sticky,
-            .IndexCollectionSticky = stickyGroups[0],
+            .IndexCollectionSticky = indexSticky,
         });
     }
     return seeds;
@@ -812,6 +821,17 @@ TVector<bool> MakeStickyGroups(const NTable::TPartView& partView, const THashSet
 
 } // namespace
 
+TVector<ECacheMode> TExecutor::GetPartStoreCacheModes(
+    const NTable::TPartView& partView, const THashMap<NTable::TTag, ECacheMode>& cacheModes) {
+    const auto* partStore = partView.As<NTable::TPartStore>();
+    TVector<ECacheMode> collectionModes(partStore->GetPageCollectionCount(), ECacheMode::Regular);
+    for (ui32 slot : xrange(partStore->Slots.SlotsCount())) {
+        const size_t groupIndex = partStore->Slots.SlotLeaderGroup(slot);
+        collectionModes[slot] = GetCacheMode(partView->Scheme->Groups[groupIndex].Columns, cacheModes);
+    }
+    return collectionModes;
+}
+
 void TExecutor::AddPartStorePageCollections(const NTable::TPartView &partView, const THashMap<NTable::TTag, ECacheMode>& cacheModes,
     const THashSet<NTable::TTag>& stickyColumns, bool replayStickyWalks)
 {
@@ -825,37 +845,37 @@ void TExecutor::AddPartStorePageCollections(const NTable::TPartView &partView, c
             Stats->PacksMetaBytes += pack->Meta.Raw.size();
     }
 
+    auto collectionModes = GetPartStoreCacheModes(partView, cacheModes);
+    PageCache.PrepareCollectionModes(*partStore, collectionModes, stickyGroups);
+
+    // B-tree seeds of a group are attached with the page collection of its data pages
+    TVector<TVector<NPageCollection::TBtreeSeed>> slotSeeds(partStore->GetPageCollectionCount());
     for (size_t groupIndex : xrange(partView->GroupsCount)) {
-        partStore->PageCollections[groupIndex]->SetCacheMode(
-            GetCacheMode(partView->Scheme->Groups[groupIndex].Columns, cacheModes)
-        );
+        auto& seeds = slotSeeds.at(partStore->DataSlot(NTable::NPage::TGroupId(groupIndex)));
+        for (auto& seed : MakeBtreeSeeds(*partStore, groupIndex, stickyGroups, collectionModes)) {
+            seeds.push_back(std::move(seed));
+        }
     }
 
-    for (size_t groupIndex = 0; groupIndex < partStore->PageCollections.size(); ++groupIndex) {
-        auto& cache = partStore->PageCollections[groupIndex];
-        auto seeds = groupIndex < partView->GroupsCount
-            ? MakeBtreeSeeds(*partStore, groupIndex, stickyGroups)
-            : TVector<NSharedCache::TEvAttach::TBtreeSeed>{};
+    const auto send = [this](THolder<IEventBase> event) {
+        Send(MakeSharedPageCacheId(), std::move(event));
+    };
+    for (size_t slot = 0; slot < partStore->GetPageCollectionCount(); ++slot) {
+        auto seeds = std::move(slotSeeds[slot]);
         const bool replayStickyWalk = replayStickyWalks && std::any_of(seeds.begin(), seeds.end(), [](const auto& seed) {
             return seed.Sticky || seed.IndexCollectionSticky;
         });
-        AddPageCollection(cache, std::move(seeds), replayStickyWalk);
+        PageCache.RegisterCollection(*partStore, slot, collectionModes[slot], std::move(seeds), replayStickyWalk, send);
     }
 
-    if (const auto &blobs = partStore->Pseudo)
-        AddPageCollection(blobs);
+    if (partStore->GetPseudoPageCollection())
+        PageCache.RegisterPseudoCollection(*partStore, send);
 }
 
-void TExecutor::AddPageCollection(const TIntrusivePtr<TPrivatePageCache::TPageCollection> &pageCollection,
-    TVector<NSharedCache::TEvAttach::TBtreeSeed> btreeSeeds, bool replayStickyWalk)
-{
-    auto syncPages = PrivatePageCache->AddPageCollection(pageCollection);
-    Send(MakeSharedPageCacheId(), new NSharedCache::TEvAttach(pageCollection->PageCollection, pageCollection->GetCacheMode(),
-        std::move(btreeSeeds), replayStickyWalk));
-
-    if (syncPages) {
-        Send(MakeSharedPageCacheId(), new NSharedCache::TEvSync(std::move(syncPages)));
-    }
+TPageCacheStats TExecutor::GetPageCollectionStats() const {
+    TPageCacheStats stats;
+    PageCache.ReadStats(stats);
+    return stats;
 }
 
 void TExecutor::DropPartStorePageCollections(const NTable::TPart &part)
@@ -869,22 +889,20 @@ void TExecutor::DropPartStorePageCollections(const NTable::TPart &part)
             NUtil::SubSafe(Stats->PacksMetaBytes, ui64(pack->Meta.Raw.size()));
     }
 
-    for (auto &cache : partStore->PageCollections)
-        DropPageCollection(cache->Id);
+    for (ui32 slot : xrange(partStore->GetPageCollectionCount()))
+        DropPageCollection(partStore->GetPageCollectionRef(slot)->Label());
 
-    if (const auto &blobs = partStore->Pseudo)
-        DropPageCollection(blobs->Id);
+    if (const auto* blobs = partStore->GetPseudoPageCollection())
+        DropPageCollection(blobs->Label());
 }
 
 void TExecutor::DropPageCollection(const TLogoBlobID &pageCollectionId)
 {
-    auto pageCollection = PrivatePageCache->GetPageCollection(pageCollectionId);
-
-    PrivatePageCache->DropPageCollection(pageCollection);
+    auto request = PageCache.DetachCollection(pageCollectionId);
 
     // Note: Shared Cache will send TEvResult with NKikimrProto::RACE status
     // it activates all transactions that are waiting for being dropped page collection
-    Send(MakeSharedPageCacheId(), new NSharedCache::TEvDetach(pageCollectionId));
+    Send(MakeSharedPageCacheId(), std::move(request));
 }
 
 void TExecutor::UpdateCachePagesForDatabase(bool pendingOnly) {
@@ -905,7 +923,7 @@ void TExecutor::UpdateCachePagesForDatabase(bool pendingOnly) {
                     UpdateCacheModesForPartStore(partView, cacheModes, stickyColumns);
                 }
                 if (requestStickyColumns) {
-                    RequestStickyPagesForPartStore(partView, stickyColumns);
+                    RequestStickyPagesForPartStore(partView, cacheModes, stickyColumns);
                 }
             }
         }
@@ -922,9 +940,7 @@ TExecutorCaches TExecutor::CleanupState() {
         BootLogic->Cancel();
         caches = BootLogic->DetachCaches();
     } else {
-        if (PrivatePageCache) {
-            caches.PageCollections = PrivatePageCache->DetachPrivatePageCache();
-        }
+        PageCache.CaptureForRestart(caches.PageCollections);
         if (Database) {
             Database->EnumerateTxStatusParts([&caches](const TIntrusiveConstPtr<NTable::TTxStatusPart>& txStatus) {
                 caches.TxStatusCaches[txStatus->Label] = txStatus->TxStatusPage->GetRaw();
@@ -933,9 +949,11 @@ TExecutorCaches TExecutor::CleanupState() {
     }
 
     BootLogic.Destroy();
+    CancelPendingMetadata();
     PendingBlobQueue.Clear();
     PostponedFollowerUpdates.clear();
     PendingPartSwitches.clear();
+    ActiveMetadataWorkingSet.Drop();
     ReadyPartSwitches = 0;
     Y_ENSURE(!LogicRedo);
     Database.Destroy();
@@ -966,6 +984,7 @@ void TExecutor::Boot(TEvTablet::TEvBoot::TPtr &ev, const TActorContext &ctx) {
     Become(&TThis::StateBoot);
     Stats->IsActive = false;
     Stats->FollowerId = 0;
+    FollowerId = 0; // a follower promoted to leader, broker and scans owner must become the leader
 
     TEvTablet::TEvBoot *msg = ev->Get();
     Generation0 = msg->Generation;
@@ -977,7 +996,7 @@ void TExecutor::Boot(TEvTablet::TEvBoot::TPtr &ev, const TActorContext &ctx) {
 
     auto executorCaches = CleanupState();
 
-    BootLogic.Reset(new TExecutorBootLogic(this, SelfId(), ++BootAttempt, Owner->Info(), maxBootBytesInFly));
+    BootLogic.Reset(new TExecutorBootLogic(this, PageCache, SelfId(), ++BootAttempt, Owner->Info(), maxBootBytesInFly));
 
     ProcessIoStats(
         NBlockIO::EDir::Read, NBlockIO::EPriority::Fast,
@@ -1018,7 +1037,7 @@ void TExecutor::FollowerBoot(TEvTablet::TEvFBoot::TPtr &ev, const TActorContext 
 
     auto executorCaches = CleanupState();
 
-    BootLogic.Reset(new TExecutorBootLogic(this, SelfId(), ++BootAttempt, Owner->Info(), maxBootBytesInFly));
+    BootLogic.Reset(new TExecutorBootLogic(this, PageCache, SelfId(), ++BootAttempt, Owner->Info(), maxBootBytesInFly));
 
     ProcessIoStats(
         NBlockIO::EDir::Read, NBlockIO::EPriority::Fast,
@@ -1238,11 +1257,20 @@ void TExecutor::ApplyFollowerUpdate(THolder<TEvTablet::TFUpdateBody> update) {
         }
     }
 
-    if (schemeUpdate || dataUpdate || annex) {
+    NKikimrExecutorFlat::TFollowerPartSwitchAux auxProto;
+    if (update->AuxPayload) {
+        const TString auxBody = NPageCollection::TSlicer::Lz4()->Decode(update->AuxPayload);
+        Y_ENSURE(auxProto.ParseFromString(auxBody));
+        Y_ENSURE(auxProto.BySwitchAuxSize() <= partSwitches.size());
+    }
+
+    const TArrayRef<const ui32> truncatedTables = auxProto.GetTruncatedTables();
+    if (schemeUpdate || dataUpdate || annex || truncatedTables) {
         if (dataUpdate)
             dataUpdate = NPageCollection::TSlicer::Lz4()->Decode(dataUpdate);
 
-        for (auto &subset : Database->RollUp(Stamp(), schemeUpdate, dataUpdate, annex))
+        for (auto &subset : Database->RollUp(Stamp(), schemeUpdate, dataUpdate, annex,
+                truncatedTables, Owner->GetFollowerRedoObserver()))
             for (auto &partView: subset->Flatten)
                 DropPartStorePageCollections(*partView);
 
@@ -1269,14 +1297,6 @@ void TExecutor::ApplyFollowerUpdate(THolder<TEvTablet::TFUpdateBody> update) {
     }
 
     if (partSwitches) {
-        NKikimrExecutorFlat::TFollowerPartSwitchAux auxProto;
-
-        if (update->AuxPayload) {
-            const TString auxBody = NPageCollection::TSlicer::Lz4()->Decode(update->AuxPayload);
-            Y_ENSURE(auxProto.ParseFromString(auxBody));
-            Y_ENSURE(auxProto.BySwitchAuxSize() <= partSwitches.size());
-        }
-
         bool hadPendingPartSwitches = bool(PendingPartSwitches);
 
         ui32 nextAuxIdx = 0;
@@ -1289,9 +1309,11 @@ void TExecutor::ApplyFollowerUpdate(THolder<TEvTablet::TFUpdateBody> update) {
             if (proto.HasIntroducedParts() || proto.HasIntroducedTxStatus()) {
                 Y_ENSURE(nextAuxIdx < auxProto.BySwitchAuxSize());
                 aux = &auxProto.GetBySwitchAux(nextAuxIdx++);
+                Owner->OnFollowerPartsReplaced(proto.GetTableId());
             }
 
             const ui32 followerGcStep = update->NeedFollowerGcAck ? Step0 : 0;
+
             AddFollowerPartSwitch(proto, aux, followerGcStep, Step0);
 
             // Row version changes are rolled up immediately (similar to schema changes)
@@ -1327,15 +1349,151 @@ void TExecutor::ApplyFollowerAuxUpdate(const TString &auxBody) {
     }
 }
 
+struct TExecutor::TPartMetadataIO {
+    TExecutor& Executor;
+    TPendingPartSwitch& Switch;
+    TPendingPartSwitch::TNewBundle& Bundle;
+
+    void LoadRawMetadata(ui32 slot, const NPageCollection::TLargeGlobId& descriptor) {
+        auto* stage = Bundle.GetLoaderStage();
+        auto it = stage->Loaders.emplace(stage->Loaders.end(), slot, descriptor);
+        for (const auto& id : it->State.GetBlobs()) {
+            if (Switch.AddPendingBlob(id, TPendingPartSwitch::TBlobWaiter{ &Bundle, it })) {
+                Executor.PendingBlobQueue.Enqueue(
+                    id, descriptor.Group, &Executor, reinterpret_cast<uintptr_t>(&Switch));
+            }
+        }
+    }
+
+    bool SendMetadataRequest(ui32 slot, const void* request, THolder<NActors::IEventBase> event) {
+        Y_ENSURE(Executor.PendingMetadataLoads.emplace(request, TPendingMetadataLoad{ &Switch, &Bundle, slot }).second);
+        Executor.Send(MakeSharedPageCacheId(), std::move(event));
+        return true;
+    }
+
+    void SendMetadataUpdate(THolder<NActors::IEventBase> event) {
+        Executor.Send(MakeSharedPageCacheId(), std::move(event));
+    }
+
+    NTable::TMetadataLoadContext Context() {
+        return { *this, TActivationContext::ActorSystem(), Executor.SelfId(), 0, NBlockIO::EPriority::Fast,
+            Switch.MetadataWorkingSet.Get() };
+    }
+};
+
+TPendingPartSwitch& TExecutor::NewPartSwitch(ui32 step) {
+    auto workingSet = !PendingPartSwitches.empty() && PendingPartSwitches.back().Step == step
+                          ? PendingPartSwitches.back().MetadataWorkingSet
+                          : PageCache.MakeMetadataWorkingSet();
+    auto& partSwitch = PendingPartSwitches.emplace_back();
+    partSwitch.Step = step;
+    partSwitch.MetadataWorkingSet = std::move(workingSet);
+    return partSwitch;
+}
+
+void TExecutor::ActivateMetadataWorkingSet(TPendingPartSwitch& partSwitch) {
+    if (!partSwitch.MetadataWorkingSet || ActiveMetadataWorkingSet == partSwitch.MetadataWorkingSet) {
+        return;
+    }
+    ActiveMetadataWorkingSet = partSwitch.MetadataWorkingSet;
+    if (Stats->IsFollower()) {
+        for (const auto& [tableId, _] : Scheme().Tables) {
+            const auto subset = Database->Subset(tableId, NTable::TEpoch::Max(), {}, {});
+            for (const auto& part : subset->Flatten) {
+                ActiveMetadataWorkingSet->AddPart(*part.As<NTable::TPartStore>());
+            }
+        }
+    }
+}
+
+void TExecutor::StartPendingMetadata() {
+    if (!PendingPartSwitches || !PendingPartSwitches.front().MetadataWorkingSet) {
+        return;
+    }
+    const auto step = PendingPartSwitches.front().Step;
+    for (auto& partSwitch : PendingPartSwitches) {
+        if (partSwitch.Step != step) {
+            break;
+        }
+        for (auto& bundle : partSwitch.NewBundles) {
+            if (auto* stage = bundle.GetLoaderStage()) {
+                ActivateMetadataWorkingSet(partSwitch);
+                TPartMetadataIO io{ *this, partSwitch, bundle };
+                if (PageCache.BeginPartMetadata(stage->Loader, io.Context(), true) && stage->Loader.MetadataReady()) {
+                    PrepareExternalPart(partSwitch, bundle);
+                }
+            }
+        }
+    }
+    PendingBlobQueue.SendRequests(SelfId());
+}
+
+void TExecutor::CancelPendingMetadata() noexcept {
+    decltype(PendingMetadataLoads) loads;
+    loads.swap(PendingMetadataLoads);
+    for (const auto& [_, load] : loads) {
+        if (auto* stage = load.Bundle->GetLoaderStage()) {
+            stage->Loader.CancelMetadata();
+        }
+    }
+}
+
+void TExecutor::HandlePartMetadata(const TPageCacheMetadataResult& metadata, NActors::IEventHandle& ev) {
+    const auto it = PendingMetadataLoads.find(metadata.Request);
+    if (it == PendingMetadataLoads.end()) {
+        return;
+    }
+    const auto load = it->second;
+    PendingMetadataLoads.erase(it);
+    auto* stage = load.Bundle->GetLoaderStage();
+    Y_ENSURE(stage, "Collection metadata for a completed part");
+    TPartMetadataIO io{ *this, *load.Switch, *load.Bundle };
+    NTable::TLoader* current = &stage->Loader;
+    try {
+        const auto result = current->AcceptMetadata(load.Slot, metadata, *ev.GetBase(), io.Context());
+        if (result == NTable::EMetadataLoadResult::Error) {
+            if (auto logl = Logger->Log(ELnLev::Error)) {
+                logl << NFmt::Do(*this) << " Collection metadata load failed for " << metadata.CollectionId
+                     << " at slot " << load.Slot << ": " << metadata.Error;
+            }
+            if (metadata.Status == NKikimrProto::NODATA) {
+                GetServiceCounters(AppData()->Counters, "tablets")->GetCounter("alerts_pending_nodata", true)->Inc();
+            }
+            current->CancelMetadata();
+            CancelPendingMetadata();
+            return Broken(EBrokenReason::Storage);
+        }
+        if (result != NTable::EMetadataLoadResult::Ignored && current->MetadataReady() &&
+            !PrepareExternalPart(*load.Switch, *load.Bundle)) {
+            current = nullptr;
+            AdvancePendingPartSwitches();
+        }
+    } catch (const yexception& ex) {
+        if (current) {
+            current->CancelMetadata();
+        }
+        CancelPendingMetadata();
+        if (auto logl = Logger->Log(ELnLev::Error)) {
+            logl << NFmt::Do(*this) << " Broken while loading collection metadata: " << ex.what();
+        }
+        return Broken(EBrokenReason::Storage);
+    } catch (...) {
+        if (current) {
+            current->CancelMetadata();
+        }
+        CancelPendingMetadata();
+        throw;
+    }
+}
+
 void TExecutor::AddFollowerPartSwitch(
         const NKikimrExecutorFlat::TTablePartSwitch &switchProto,
         const NKikimrExecutorFlat::TFollowerPartSwitchAux::TBySwitch *aux,
         ui32 updateStep, ui32 step)
 {
-    auto& partSwitch = PendingPartSwitches.emplace_back();
+    auto& partSwitch = NewPartSwitch(step);
     partSwitch.FollowerUpdateStep = updateStep;
     partSwitch.TableId = switchProto.GetTableId();
-    partSwitch.Step = step;
 
     if (switchProto.HasIntroducedParts() && switchProto.GetIntroducedParts().BundlesSize()) {
         Y_ENSURE(aux && aux->HotBundlesSize() == switchProto.GetIntroducedParts().BundlesSize());
@@ -1420,38 +1578,33 @@ bool TExecutor::PrepareExternalPart(TPendingPartSwitch &partSwitch, NTable::TPar
         }
     }
 
-    auto &bundle = partSwitch.NewBundles.emplace_back(std::move(pc));
-
+    if (partSwitch.MetadataWorkingSet) {
+        partSwitch.MetadataWorkingSet->AddCollections(pc.PageCollectionComponents);
+    }
+    auto& bundle = partSwitch.NewBundles.emplace_back(PageCache.MakeLoaderEnvironment(), std::move(pc));
+    ++partSwitch.PendingParts;
     return PrepareExternalPart(partSwitch, bundle);
 }
 
 bool TExecutor::PrepareExternalPart(TPendingPartSwitch &partSwitch, TPendingPartSwitch::TNewBundle &bundle) {
-    if (auto* stage = bundle.GetStage<TPendingPartSwitch::TMetaStage>()) {
-        if (!stage->Finished()) {
-            // N.B. this should only happen at most once per bundle
-            for (auto it = stage->Loaders.begin(); it != stage->Loaders.end(); ++it) {
-                auto group = it->LargeGlobId.Group;
-                for (const TLogoBlobID& id : it->State.GetBlobs()) {
-                    if (partSwitch.AddPendingBlob(id, TPendingPartSwitch::TBlobWaiter{ &bundle, it })) {
-                        // First time we see this blob, enqueue the fetch operation
-                        PendingBlobQueue.Enqueue(id, group, this, reinterpret_cast<uintptr_t>(&partSwitch));
-                    }
-                }
-            }
+    if (auto* stage = bundle.GetLoaderStage()) {
+        const bool frontStep = partSwitch.Step == PendingPartSwitches.front().Step;
+        if (frontStep) {
+            ActivateMetadataWorkingSet(partSwitch);
+        }
+        TPartMetadataIO io{ *this, partSwitch, bundle };
+        PageCache.BeginPartMetadata(stage->Loader, io.Context(), frontStep);
+        if (!stage->Loader.MetadataReady()) {
             PendingBlobQueue.SendRequests(SelfId());
             return true;
         }
-
-        auto pc = std::move(stage->PartComponents);
-        bundle.Stage.emplace<TPendingPartSwitch::TLoaderStage>(std::move(pc));
-    }
-
-    if (auto* stage = bundle.GetStage<TPendingPartSwitch::TLoaderStage>()) {
+        if (stage->Fetching) {
+            return true;
+        }
         if (auto fetch = stage->Loader.Run({.PreloadIndex = true, .PreloadData = PreloadTablesData.contains(partSwitch.TableId)})) {
             stage->Fetching = fetch.PageCollection.Get();
 
-            Send(MakeSharedPageCacheId(), new NSharedCache::TEvRequest(
-                NBlockIO::EPriority::Fast, std::move(fetch.PageCollection), std::move(fetch.Pages)),
+            Send(MakeSharedPageCacheId(), stage->Loader.MakeRequest(NBlockIO::EPriority::Fast, std::move(fetch)),
                 0, ui64(ERequestTypeCookie::PendingInit));
 
             ++partSwitch.PendingLoads;
@@ -1459,7 +1612,8 @@ bool TExecutor::PrepareExternalPart(TPendingPartSwitch &partSwitch, TPendingPart
         }
 
         auto partView = stage->Loader.Result();
-        bundle.Stage.emplace<TPendingPartSwitch::TResultStage>(std::move(partView));
+        bundle.SetResult(std::move(partView));
+        --partSwitch.PendingParts;
         return false;
     }
 
@@ -1514,11 +1668,11 @@ void TExecutor::OnBlobLoaded(const TLogoBlobID& id, TString body, uintptr_t cook
 
     for (auto& waiter : waiters) {
         if (auto* r = waiter.GetWaiter<TPendingPartSwitch::TNewBundleWaiter>()) {
-            auto* stage = r->Bundle->GetStage<TPendingPartSwitch::TMetaStage>();
-            Y_ENSURE(stage && !stage->Finished(),
+            auto* stage = r->Bundle->GetLoaderStage();
+            Y_ENSURE(stage && !stage->Loader.MetadataReady(),
                 "Loaded blob " << id << " for a bundle in an unexpected state");
             if (stage->Accept(r->Loader, id, body)) {
-                Y_ENSURE(stage->Finished());
+                Y_ENSURE(stage->Loader.MetadataReady());
                 waiting |= PrepareExternalPart(partSwitch, *r->Bundle);
             }
             continue;
@@ -1571,6 +1725,7 @@ void TExecutor::AdvancePendingPartSwitches() {
 
     // could be border change
     if (PendingPartSwitches.empty()) {
+        ActiveMetadataWorkingSet.Drop();
         PlanTransactionActivation();
         MaybeRelaxRejectProbability();
 
@@ -1583,9 +1738,10 @@ void TExecutor::AdvancePendingPartSwitches() {
 
 bool TExecutor::ApplyReadyPartSwitches() {
     while (PendingPartSwitches) {
+        StartPendingMetadata();
         auto step = PendingPartSwitches.front().Step;
         auto last = PendingPartSwitches.begin() + ReadyPartSwitches;
-        while (last != PendingPartSwitches.end() && !last->PendingBlobs && !last->PendingLoads) {
+        while (last != PendingPartSwitches.end() && !last->PendingBlobs && !last->PendingLoads && !last->PendingParts) {
             ++ReadyPartSwitches;
             ++last;
         }
@@ -1602,6 +1758,7 @@ bool TExecutor::ApplyReadyPartSwitches() {
         }
     }
 
+    ActiveMetadataWorkingSet.Drop();
     return true;
 }
 
@@ -1610,51 +1767,64 @@ void TExecutor::UpdateCacheModesForPartStore(NTable::TPartView& partView, const 
     Y_DEBUG_ABORT_UNLESS(cacheModes);
 
     auto* partStore = partView.As<NTable::TPartStore>();
+    const auto& protocol = PageCache.Protocol();
     const auto stickyGroups = MakeStickyGroups(partView, stickyColumns);
-    TVector<bool> modeChanged(Reserve(partView->GroupsCount));
-    bool indexModeChanged = false;
+    auto collectionModes = GetPartStoreCacheModes(partView, cacheModes);
+    const auto modeChanged = PageCache.UpdateCollectionModes(*partStore, collectionModes, stickyGroups);
 
-    for (size_t groupIndex : xrange(partView->GroupsCount)) {
-        ECacheMode cacheMode = GetCacheMode(partView->Scheme->Groups[groupIndex].Columns, cacheModes);
-        auto* pageCollection = partStore->PageCollections[groupIndex].Get();
-
-        modeChanged.push_back(PrivatePageCache->UpdateCacheMode(cacheMode, pageCollection));
-        if (groupIndex == 0) {
-            indexModeChanged = modeChanged.back();
-        }
+    // A separate descriptor page collection has no data pages to attach B-tree seeds with
+    if (const ui32 slot = partStore->DescriptorSlot(); slot != partStore->DataSlot({ }) && modeChanged[slot]) {
+        const auto& pageCollection = partStore->GetPageCollectionRef(slot);
+        Send(MakeSharedPageCacheId(), protocol.MakeCollectionUpdate(pageCollection, collectionModes[slot]));
     }
 
-    // The B-trees of all groups live in the main collection, so its mode change re-seeds them all.
+    // A group is re-seeded when the mode of the collection with its data or index pages changes.
     for (size_t groupIndex : xrange(partView->GroupsCount)) {
-        if (!modeChanged[groupIndex] && !indexModeChanged) {
+        const NTable::NPage::TGroupId groupId(groupIndex);
+        if (!modeChanged[partStore->DataSlot(groupId)] && !modeChanged[partStore->IndexSlot(groupId)]) {
             continue;
         }
 
-        auto* pageCollection = partStore->PageCollections[groupIndex].Get();
-        Send(MakeSharedPageCacheId(), new NSharedCache::TEvAttach(pageCollection->PageCollection, pageCollection->GetCacheMode(),
-            MakeBtreeSeeds(*partStore, groupIndex, stickyGroups)));
+        const ui32 slot = partStore->DataSlot(groupId);
+        const auto& pageCollection = partStore->GetPageCollectionRef(slot);
+        Send(MakeSharedPageCacheId(), protocol.MakeCollectionUpdate(pageCollection, collectionModes[slot],
+                                          MakeBtreeSeeds(*partStore, groupIndex, stickyGroups, collectionModes)));
     }
 }
 
-void TExecutor::RequestStickyPagesForPartStore(NTable::TPartView& partView, const THashSet<NTable::TTag>& stickyColumns) {
+void TExecutor::RequestStickyPagesForPartStore(NTable::TPartView& partView,
+    const THashMap<NTable::TTag, ECacheMode>& cacheModes, const THashSet<NTable::TTag>& stickyColumns) {
     Y_DEBUG_ABORT_UNLESS(stickyColumns);
 
     auto partStore = partView.As<NTable::TPartStore>();
+    const auto& protocol = PageCache.Protocol();
     const auto stickyGroups = MakeStickyGroups(partView, stickyColumns);
+    auto collectionModes = GetPartStoreCacheModes(partView, cacheModes);
+    PageCache.ReadCollectionModes(*partStore, collectionModes, stickyGroups);
 
     // The V2 trees are not enumerable from the part, so the shared cache walks the sticky groups.
     for (size_t groupIndex : xrange(partView->GroupsCount)) {
-        auto* pageCollection = partStore->PageCollections[groupIndex].Get();
-        if (auto seeds = MakeBtreeSeeds(*partStore, groupIndex, stickyGroups); seeds) {
-            Send(MakeSharedPageCacheId(), new NSharedCache::TEvAttach(pageCollection->PageCollection,
-                pageCollection->GetCacheMode(), std::move(seeds)));
+        const NTable::NPage::TGroupId groupId(groupIndex);
+        const ui32 slot = partStore->DataSlot(groupId);
+        const auto& pageCollection = partStore->GetPageCollectionRef(slot);
+        if (auto seeds = MakeBtreeSeeds(*partStore, groupIndex, stickyGroups, collectionModes); seeds) {
+            Send(MakeSharedPageCacheId(),
+                protocol.MakeCollectionUpdate(pageCollection, collectionModes[slot], std::move(seeds)));
         }
 
         if (stickyGroups[groupIndex]) {
-            Send(MakeSharedPageCacheId(), new NSharedCache::TEvRequest(
-                NBlockIO::EPriority::Bkgr, pageCollection->PageCollection, partStore->GetPages(groupIndex)),
+            Send(MakeSharedPageCacheId(),
+                protocol.MakePageRequest(NBlockIO::EPriority::Bkgr, pageCollection, partStore->GetPages(slot, groupId)),
                 0, ui64(ERequestTypeCookie::StickyPages));
         }
+    }
+
+    // A separate descriptor page collection has no data pages and is sticky with the main group, as page
+    // collection 0 of the old layout, so V1 indexes kept in it stay in memory
+    if (const ui32 slot = partStore->DescriptorSlot(); slot != partStore->DataSlot({ }) && IsStickySlot(*partStore, slot, stickyGroups)) {
+        const auto& pageCollection = partStore->GetPageCollectionRef(slot);
+        Send(MakeSharedPageCacheId(), protocol.MakePageRequest(NBlockIO::EPriority::Bkgr, pageCollection,
+                                          partStore->GetPages(slot, {})), 0, ui64(ERequestTypeCookie::StickyPages));
     }
 }
 
@@ -1711,13 +1881,13 @@ void TExecutor::ApplyExternalPartSwitch(TPendingPartSwitch &partSwitch) {
     const auto& cacheModes = GetCacheModes(partSwitch.TableId);
 
     for (auto &bundle : partSwitch.NewBundles) {
-        auto* stage = bundle.GetStage<TPendingPartSwitch::TResultStage>();
-        Y_ENSURE(stage && stage->PartView, "Missing bundle result in part switch");
-        AddPartStorePageCollections(stage->PartView, cacheModes, stickyColumns);
+        auto* result = bundle.GetResult();
+        Y_ENSURE(result && *result, "Missing bundle result in part switch");
+        AddPartStorePageCollections(*result, cacheModes, stickyColumns);
         if (stickyColumns) {
-            RequestStickyPagesForPartStore(stage->PartView, stickyColumns);
+            RequestStickyPagesForPartStore(*result, cacheModes, stickyColumns);
         }
-        newParts.push_back(std::move(stage->PartView));
+        newParts.push_back(std::move(*result));
     }
 
     TVector<TIntrusiveConstPtr<NTable::TColdPart>> newColdParts = std::move(partSwitch.NewColdParts);
@@ -2026,7 +2196,7 @@ bool TExecutor::CanExecuteTransaction() const {
 
 ui64 TExecutor::DoExecute(TAutoPtr<ITransaction> self, ETxMode mode) {
     ui64 uniqId = ++TransactionUniqCounter;
-    TSeat* seat = (Transactions[uniqId] = std::make_unique<TSeat>(uniqId, self)).get();
+    TSeat* seat = (Transactions[uniqId] = PageCache.MakeSeat(uniqId, self)).get();
     seat->LowPriority = mode == ETxMode::LowPriority;
     seat->Self->SetupTxSpanName();
 
@@ -2104,6 +2274,34 @@ ui64 TExecutor::EnqueueLowPriority(TAutoPtr<ITransaction> self) {
     return DoExecute(self, ETxMode::LowPriority);
 }
 
+bool TExecutor::TryExecuteReadyTransaction() {
+    if (ActiveTransaction || !CanExecuteTransaction()) {
+        return false;
+    }
+
+    TSeat* seat;
+    if (ActivationQueue) {
+        seat = ActivationQueue.PopFront();
+        Y_ENSURE(seat->State == ESeatState::Active);
+        Y_ENSURE(ActivateTransactionWaiting > 0);
+        --ActivateTransactionWaiting;
+    } else if (ActivationLowQueue) {
+        seat = ActivationLowQueue.PopFront();
+        Y_ENSURE(seat->State == ESeatState::ActiveLow);
+        Y_ENSURE(ActivateLowTransactionWaiting > 0);
+        --ActivateLowTransactionWaiting;
+    } else {
+        return false;
+    }
+
+    // Posted activation events remain in the mailbox; only their handlers
+    // decrement the corresponding InFlight counters.
+    seat->State = ESeatState::None;
+    seat->FinishEnqueuedSpan();
+    ExecuteTransaction(seat);
+    return true;
+}
+
 bool TExecutor::CancelTransaction(ui64 id) {
     auto it = Transactions.find(id);
     if (it == Transactions.end()) {
@@ -2160,12 +2358,19 @@ void TExecutor::ExecuteTransaction(TSeat* seat) {
 
     THPTimer cpuTimer;
 
-    TPageCollectionTxEnv env(*Database, *PrivatePageCache, *seat);
+    PageCache.WithTransactionPages(*Database, *seat, [&](ITransactionPages& pages, TTransactionEnv& txEnv) {
 
-    TTransactionContext txc(Owner->TabletID(), Generation(), Step(), *Database, env, seat->CurrentTxDataLimit, seat->TaskId, seat->Self->TxSpan);
+        ExecuteTransaction(seat, pages, txEnv, cpuTimer, activeTransaction);
+    });
+}
+
+void TExecutor::ExecuteTransaction(TSeat* seat, ITransactionPages& pages, TTransactionEnv& txEnv, THPTimer& cpuTimer,
+    TActiveTransactionZone& activeTransaction) {
+    TTransactionContext txc(Owner->TabletID(), Generation(), Step(), *Database, txEnv, seat->CurrentTxDataLimit,
+        seat->TaskId, seat->Self->TxSpan);
     txc.NotEnoughMemory(seat->NotEnoughMemoryCount);
 
-    Database->Begin(Stamp(), env);
+    Database->Begin(Stamp(), pages);
 
     LWTRACK(TransactionExecuteBegin, seat->Self->Orbit, seat->UniqID);
 
@@ -2198,6 +2403,7 @@ void TExecutor::ExecuteTransaction(TSeat* seat) {
 
     auto *annex = CommitManager ? CommitManager->Annex.Get() : nullptr;
     auto prod = Database->Commit(Stamp(), done && !failed, annex);
+    auto rollbackAffects = std::move(prod.Change->RollbackAffects);
 
     if (auto logl = Logger->Log(ELnLev::Debug)) {
         logl
@@ -2241,14 +2447,22 @@ void TExecutor::ExecuteTransaction(TSeat* seat) {
         Y_ENSURE(!txc.IsRescheduled());
         Y_ENSURE(!seat->RequestedMemory);
         seat->OnPersistent = std::move(prod.OnPersistent);
-        CommitTransactionLog(RemoveTransaction(seat->UniqID), env, prod.Change, cpuTimer);
+        CommitTransactionLog(RemoveTransaction(seat->UniqID), pages, txEnv, prod.Change, cpuTimer);
     } else {
         Y_ENSURE(!seat->CapturedMemory);
-        if (!env.GetStats().ToLoadPages && !seat->RequestedMemory && !txc.IsRescheduled()) {
+        if (!pages.GetStats().ToLoadPages && !seat->RequestedMemory && !txc.IsRescheduled()) {
             Y_TABLET_ERROR(NFmt::Do(*this) << " " << NFmt::Do(*seat) << " type "
                     << NFmt::Do(*seat->Self) << " postponed w/o demands");
         }
-        PostponeTransaction(seat, env, prod.Change, cpuTimer);
+        PostponeTransaction(seat, pages, txEnv, prod.Change, cpuTimer);
+    }
+
+    if (CompactionLogic) {
+        for (ui32 table : rollbackAffects) {
+            if (Scheme().Tables.contains(table)) {
+                CompactionLogic->UpdateInMemStatsStep(table, 0, Database->GetTableMemAllocatedSize(table));
+            }
+        }
     }
 
     activeTransaction.Done();
@@ -2259,7 +2473,7 @@ void TExecutor::UnpinTransactionPages(TSeat &seat) {
     Y_ENSURE(TransactionPagesMemory >= seat.MemoryTouched);
     TransactionPagesMemory -= seat.MemoryTouched;
 
-    seat.Pinned.clear();
+    PageCache.ReleasePins(seat);
     seat.MemoryTouched = 0;
 
     Counters->Simple()[TExecutorCounters::CACHE_TOTAL_USED] = TransactionPagesMemory;
@@ -2282,17 +2496,16 @@ void TExecutor::ReleaseTxData(TSeat &seat, ui64 requested)
     Memory->ReleaseTxData(seat);
 }
 
-void TExecutor::PostponeTransaction(TSeat* seat, TPageCollectionTxEnv &env,
-                                    TAutoPtr<NTable::TChange> change,
-                                    THPTimer &bookkeepingTimer)
+void TExecutor::PostponeTransaction(TSeat* seat, ITransactionPages& pages, TTransactionEnv& txEnv,
+    TAutoPtr<NTable::TChange> change, THPTimer& bookkeepingTimer)
 {
     TTxType txType = seat->TxType;
 
-    seat->MemoryTouched += env.GetStats().NewlyPinnedBytes;
-    TransactionPagesMemory += env.GetStats().NewlyPinnedBytes;
+    seat->MemoryTouched += pages.GetStats().NewlyPinnedBytes;
+    TransactionPagesMemory += pages.GetStats().NewlyPinnedBytes;
 
-    seat->MemoryTouched += env.GetStats().ToLoadBytes;
-    TransactionPagesMemory += env.GetStats().ToLoadBytes;
+    seat->MemoryTouched += pages.GetStats().ToLoadBytes;
+    TransactionPagesMemory += pages.GetStats().ToLoadBytes;
 
     if (seat->AttachedMemory)
         Memory->AttachMemory(*seat);
@@ -2303,10 +2516,10 @@ void TExecutor::PostponeTransaction(TSeat* seat, TPageCollectionTxEnv &env,
     if (auto logl = Logger->Log(ELnLev::Debug)) {
         logl
             << NFmt::Do(*this) << " " << NFmt::Do(*seat)
-            << " pin " << env.GetStats().NewlyPinnedPages
-            << " (" << env.GetStats().NewlyPinnedBytes << " b)"
-            << " load " << env.GetStats().ToLoadPages
-            << " (" << env.GetStats().ToLoadBytes << " b)";
+            << " pin " << pages.GetStats().NewlyPinnedPages
+            << " (" << pages.GetStats().NewlyPinnedBytes << " b)"
+            << " load " << pages.GetStats().ToLoadPages
+            << " (" << pages.GetStats().ToLoadBytes << " b)";
     }
 
     // Check if additional resources should be requested.
@@ -2322,7 +2535,7 @@ void TExecutor::PostponeTransaction(TSeat* seat, TPageCollectionTxEnv &env,
         }
 
         seat->TerminationReason = ETerminationReason::MemoryLimitExceeded;
-        CommitTransactionLog(RemoveTransaction(seat->UniqID), env, change, bookkeepingTimer);
+        CommitTransactionLog(RemoveTransaction(seat->UniqID), pages, txEnv, change, bookkeepingTimer);
         return;
     } else if (totalMemory > seat->CurrentMemoryLimit) {
 
@@ -2359,7 +2572,7 @@ void TExecutor::PostponeTransaction(TSeat* seat, TPageCollectionTxEnv &env,
 
     // If memory was allocated and there is nothing to load
     // then tx may be re-activated.
-    if (!env.GetStats().ToLoadPages) {
+    if (!pages.GetStats().ToLoadPages) {
         EnqueueActivation(seat, CanExecuteTransaction());
         return;
     }
@@ -2369,7 +2582,7 @@ void TExecutor::PostponeTransaction(TSeat* seat, TPageCollectionTxEnv &env,
     auto waitPad = MakeIntrusive<TTransactionWaitPad>(seat);
     TransactionWaitPads[waitPad.Get()] = waitPad;
 
-    auto toLoad = env.ObtainToLoad();
+    auto toLoad = PageCache.PreparePageRequests(*seat, pages, *waitPad);
     for (auto &[pageCollectionId, locations] : toLoad) {
         Y_DEBUG_ABORT_UNLESS(locations);
 
@@ -2379,18 +2592,17 @@ void TExecutor::PostponeTransaction(TSeat* seat, TPageCollectionTxEnv &env,
                 << " pages " << locations;
         }
 
-        auto request = new NSharedCache::TEvRequest(NBlockIO::EPriority::Fast, PrivatePageCache->GetPageCollection(pageCollectionId)->PageCollection, std::move(locations));
-        request->TraceId = waitPad->GetWaitingTraceId();
-        request->WaitPad = waitPad;
+        auto request = PageCache.MakeTransactionRequest(
+            pageCollectionId, std::move(locations), waitPad, waitPad->GetWaitingTraceId());
         ++waitPad->PendingRequests;
-        Send(MakeSharedPageCacheId(), request, 0, ui64(ERequestTypeCookie::Transaction));
+        Send(MakeSharedPageCacheId(), std::move(request), 0, ui64(ERequestTypeCookie::Transaction));
     }
 
     if (auto logl = Logger->Log(ELnLev::Debug)) {
         logl
             << NFmt::Do(*this) << " " << NFmt::Do(*seat) << " postponed"
-            << ", loading " << env.GetStats().ToLoadPages << " pages, " << env.GetStats().ToLoadBytes << " bytes"
-            << ", newly pinned " << env.GetStats().NewlyPinnedPages << " pages, " << env.GetStats().NewlyPinnedBytes << " bytes";
+            << ", loading " << pages.GetStats().ToLoadPages << " pages, " << pages.GetStats().ToLoadBytes << " bytes"
+            << ", newly pinned " << pages.GetStats().NewlyPinnedPages << " pages, " << pages.GetStats().NewlyPinnedBytes << " bytes";
     }
 
     seat->CPUBookkeepingTime += bookkeepingTimer.PassedReset();
@@ -2400,36 +2612,37 @@ void TExecutor::PostponeTransaction(TSeat* seat, TPageCollectionTxEnv &env,
         AppTxCounters->TxCumulative(txType, COUNTER_TT_POSTPONED).Increment(1);
 
     // Note: previously counted non-unique cache hits for all retries
-    Counters->Cumulative()[TExecutorCounters::TX_CACHE_HITS].Increment(env.GetStats().NewlyPinnedPages);
-    Counters->Cumulative()[TExecutorCounters::TX_BYTES_CACHED].Increment(env.GetStats().NewlyPinnedBytes);
+    Counters->Cumulative()[TExecutorCounters::TX_CACHE_HITS].Increment(pages.GetStats().NewlyPinnedPages);
+    Counters->Cumulative()[TExecutorCounters::TX_BYTES_CACHED].Increment(pages.GetStats().NewlyPinnedBytes);
     if (seat->Retries == 1) {
         Counters->Cumulative()[TExecutorCounters::TX_RETRIED].Increment(1);
     }
 
-    Counters->Cumulative()[TExecutorCounters::TX_CACHE_MISSES].Increment(env.GetStats().ToLoadPages);
-    Counters->Cumulative()[TExecutorCounters::TX_BYTES_READ].Increment(env.GetStats().ToLoadBytes);
+    Counters->Cumulative()[TExecutorCounters::TX_CACHE_MISSES].Increment(pages.GetStats().ToLoadPages);
+    Counters->Cumulative()[TExecutorCounters::TX_BYTES_READ].Increment(pages.GetStats().ToLoadBytes);
     if (AppTxCounters && txType != UnknownTxType) {
-        AppTxCounters->TxCumulative(txType, COUNTER_TT_LOADED_BLOCKS).Increment(env.GetStats().ToLoadPages);
-        AppTxCounters->TxCumulative(txType, COUNTER_TT_BYTES_READ).Increment(env.GetStats().ToLoadBytes);
+        AppTxCounters->TxCumulative(txType, COUNTER_TT_LOADED_BLOCKS).Increment(pages.GetStats().ToLoadPages);
+        AppTxCounters->TxCumulative(txType, COUNTER_TT_BYTES_READ).Increment(pages.GetStats().ToLoadBytes);
     }
 
     Counters->Simple()[TExecutorCounters::CACHE_TOTAL_USED] = TransactionPagesMemory;
 }
 
-void TExecutor::CommitTransactionLog(std::unique_ptr<TSeat> seat, TPageCollectionTxEnv &env,
-                    TAutoPtr<NTable::TChange> change, THPTimer &bookkeepingTimer) {
-    const bool isReadOnly = !(change->HasAny() || env.HasChanges());
+void TExecutor::CommitTransactionLog(std::unique_ptr<TSeat> seat, ITransactionPages& pages, TTransactionEnv& txEnv,
+    TAutoPtr<NTable::TChange> change, THPTimer& bookkeepingTimer) {
+    const bool isReadOnly = !(change->HasAny() || txEnv.HasChanges());
     const TTxType txType = seat->TxType;
+    const bool isKeyedOperation = seat->Self->IsKeyedOperation();
 
     // Note: previously counted count (not size), but it requires an additional counter
-    size_t touchedBlocks = env.GetStats().NewlyPinnedBytes + seat->MemoryTouched;
+    size_t touchedBlocks = pages.GetStats().NewlyPinnedBytes + seat->MemoryTouched;
     Counters->Percentile()[TExecutorCounters::TX_PERCENTILE_TOUCHED_BLOCKS].IncrementFor(touchedBlocks);
     if (AppTxCounters && txType != UnknownTxType)
         AppTxCounters->TxCumulative(txType, COUNTER_TT_TOUCHED_BLOCKS).Increment(touchedBlocks);
 
     // Note: previously counted non-unique cache hits for all retries
-    Counters->Cumulative()[TExecutorCounters::TX_CACHE_HITS].Increment(env.GetStats().NewlyPinnedPages);
-    Counters->Cumulative()[TExecutorCounters::TX_BYTES_CACHED].Increment(env.GetStats().NewlyPinnedBytes);
+    Counters->Cumulative()[TExecutorCounters::TX_CACHE_HITS].Increment(pages.GetStats().NewlyPinnedPages);
+    Counters->Cumulative()[TExecutorCounters::TX_BYTES_CACHED].Increment(pages.GetStats().NewlyPinnedBytes);
 
     UnpinTransactionPages(*seat);
 
@@ -2459,20 +2672,20 @@ void TExecutor::CommitTransactionLog(std::unique_ptr<TSeat> seat, TPageCollectio
             || change->Annex  /* Required for replication to followers */
             || change->RemovedRowVersions  /* Required for replication to followers */
             || change->Truncated
-            || env.MakeSnap
-            || env.DropSnap
-            || env.LoanBundle
-            || env.LoanTxStatus
-            || env.LoanConfirmation
-            || env.BorrowUpdates
-            || env.AttachedParts;
+            || txEnv.MakeSnap
+            || txEnv.DropSnap
+            || txEnv.LoanBundle
+            || txEnv.LoanTxStatus
+            || txEnv.LoanConfirmation
+            || txEnv.BorrowUpdates
+            || txEnv.AttachedParts;
 
         auto commitResult = LogicRedo->CommitRWTransaction(std::move(seat), *change, force);
 
         Y_ENSURE(!force || commitResult.Commit);
         auto *commit = commitResult.Commit.Get(); // could be nullptr
 
-        for (auto& pr : env.MakeSnap) {
+        for (auto& pr : txEnv.MakeSnap) {
             const ui32 table = pr.first;
             auto& snap = pr.second;
 
@@ -2591,7 +2804,7 @@ void TExecutor::CommitTransactionLog(std::unique_ptr<TSeat> seat, TPageCollectio
 
         NKikimrExecutorFlat::TFollowerPartSwitchAux aux;
 
-        if (auto *snap = env.DropSnap.Get()) {
+        if (auto *snap = txEnv.DropSnap.Get()) {
             auto result = snap->SnapContext->Impl->Release();
 
             if (result.Step != commit->Step && result.Bundles) {
@@ -2727,6 +2940,7 @@ void TExecutor::CommitTransactionLog(std::unique_ptr<TSeat> seat, TPageCollectio
             for (auto& record : truncated) {
                 ui32 table = record.Table;
                 TAutoPtr<NTable::TSubset> subset = std::move(record.Subset);
+                aux.AddTruncatedTables(table);
 
                 // Serialize removed subset as if it was compacted into nothing
                 NKikimrExecutorFlat::TTablePartSwitch proto;
@@ -2788,11 +3002,10 @@ void TExecutor::CommitTransactionLog(std::unique_ptr<TSeat> seat, TPageCollectio
 
         bool hadPendingPartSwitches = bool(PendingPartSwitches);
 
-        aux.MutableBySwitchAux()->Reserve(aux.BySwitchAuxSize() + env.LoanBundle.size() + env.LoanTxStatus.size());
-        for (auto &loaned : env.LoanBundle) {
-            auto& partSwitch = PendingPartSwitches.emplace_back();
+        aux.MutableBySwitchAux()->Reserve(aux.BySwitchAuxSize() + txEnv.LoanBundle.size() + txEnv.LoanTxStatus.size());
+        for (auto &loaned : txEnv.LoanBundle) {
+            auto& partSwitch = NewPartSwitch(commit->Step);
             partSwitch.TableId = loaned->LocalTableId;
-            partSwitch.Step = commit->Step;
 
             Y_ENSURE(loaned->PartComponents.PageCollectionComponents, "Loaned PartComponents without any page collections");
 
@@ -2835,10 +3048,9 @@ void TExecutor::CommitTransactionLog(std::unique_ptr<TSeat> seat, TPageCollectio
 
             PrepareExternalPart(partSwitch, std::move(loaned->PartComponents));
         }
-        for (auto &loaned : env.LoanTxStatus) {
-            auto& partSwitch = PendingPartSwitches.emplace_back();
+        for (auto &loaned : txEnv.LoanTxStatus) {
+            auto& partSwitch = NewPartSwitch(commit->Step);
             partSwitch.TableId = loaned->LocalTableId;
-            partSwitch.Step = commit->Step;
 
             BorrowLogic->LoanTxStatus(
                 loaned->DataId.Lead, *loaned, commit);
@@ -2890,9 +3102,20 @@ void TExecutor::CommitTransactionLog(std::unique_ptr<TSeat> seat, TPageCollectio
             PrepareExternalTxStatus(partSwitch, loaned->DataId, loaned->Epoch, loaned->Data);
         }
 
-        for (auto &attached : env.AttachedParts) {
+        for (auto &attached : txEnv.AttachedParts) {
             const ui32 attachTableId = attached.TableId;
             auto &result = attached.Result;
+
+            if (result->Parts.empty()) {
+                // An empty writer has no blobs to attach or protect until commit.
+                // Leave the table's epoch and redo log intact, and do not persist
+                // a part switch without any introduced parts.
+                ReleaseWritePart(result->Step);
+                if (result->YellowMoveChannels || result->YellowStopChannels) {
+                    CheckYellow(std::move(result->YellowMoveChannels), std::move(result->YellowStopChannels));
+                }
+                continue;
+            }
 
             // Place the part at the table's current head epoch and advance the
             // head above it, so it merges below the (new) mutable memtable. For
@@ -2973,13 +3196,13 @@ void TExecutor::CommitTransactionLog(std::unique_ptr<TSeat> seat, TPageCollectio
             ApplyReadyPartSwitches(); // safe to apply switches right now
         }
 
-        if (aux.BySwitchAuxSize()) {
+        if (aux.BySwitchAuxSize() || aux.TruncatedTablesSize()) {
             commit->FollowerAux = NPageCollection::TSlicer::Lz4()->Encode(aux.SerializeAsString());
         }
 
-        if (env.BorrowUpdates) {
+        if (txEnv.BorrowUpdates) {
             commit->WaitFollowerGcAck = true;
-            for (auto &borrowUpdate : env.BorrowUpdates) {
+            for (auto &borrowUpdate : txEnv.BorrowUpdates) {
                 BorrowLogic->UpdateBorrow(
                     borrowUpdate.first,
                     borrowUpdate.second,
@@ -2987,9 +3210,9 @@ void TExecutor::CommitTransactionLog(std::unique_ptr<TSeat> seat, TPageCollectio
             }
         }
 
-        if (env.LoanConfirmation) {
+        if (txEnv.LoanConfirmation) {
             commit->WaitFollowerGcAck = true;
-            for (auto &xupd : env.LoanConfirmation) {
+            for (auto &xupd : txEnv.LoanConfirmation) {
                 BorrowLogic->ConfirmUpdateLoan(
                     xupd.first,
                     xupd.second.BorrowId,
@@ -3009,7 +3232,7 @@ void TExecutor::CommitTransactionLog(std::unique_ptr<TSeat> seat, TPageCollectio
         }
 
         for (auto &affectedTable : change->Affects)
-            CompactionLogic->UpdateInMemStatsStep(affectedTable, 1, Database->GetTableMemSize(affectedTable));
+            CompactionLogic->UpdateInMemStatsStep(affectedTable, 1, Database->GetTableMemAllocatedSize(affectedTable));
 
         if (commitResult.NeedFlush && !LogBatchFlushScheduled) {
             LogBatchFlushScheduled = true;
@@ -3046,7 +3269,9 @@ void TExecutor::CommitTransactionLog(std::unique_ptr<TSeat> seat, TPageCollectio
     }
 
     if (ResourceMetrics) {
-        ResourceMetrics->CPU.Increment(bookkeepingTimeuS + execTimeuS, Time->Now());
+        const ui64 cpuTimeuS = bookkeepingTimeuS + execTimeuS;
+        const TInstant now = Time->Now();
+        ResourceMetrics->CPU.Increment(cpuTimeuS, isKeyedOperation, now);
         ResourceMetrics->TryUpdate(SelfCtx());
     }
 
@@ -3184,11 +3409,7 @@ void TExecutor::Handle(TEvPrivate::TEvActivateExecution::TPtr &ev, const TActorC
         seat->FinishEnqueuedSpan();
         ExecuteTransaction(seat);
     } else {
-        // N.B. it should actually never happen, since ActivationQueue size
-        // is always exactly equal to ActivateTransactionWaiting and we never
-        // have more ActivateTransactionInFlight events that these waiting
-        // transactions, so when we handle this event we must have at least
-        // one transaction in queue.
+        // Cancellation or helping may have consumed the queued transactions.
         Y_ENSURE(ActivateTransactionWaiting == 0);
     }
 }
@@ -3245,14 +3466,15 @@ void TExecutor::Handle(TEvents::TEvFlushLog::TPtr &ev) {
     CompactionLogic->UpdateLogUsage(LogicRedo->GrabLogUsage());
 }
 
-void TExecutor::Handle(NSharedCache::TEvResult::TPtr &ev) {
-    NSharedCache::TEvResult *msg = ev->Get();
-    const bool failed = (msg->Status != NKikimrProto::OK);
-    const auto requestType = ERequestTypeCookie(ev->Cookie);
+void TExecutor::HandlePageCacheResult(NActors::IEventHandle& ev) {
+    auto& event = *ev.GetBase();
+    const auto msg = PageCache.Protocol().ReadResult(event);
+    const bool failed = (msg.Status != NKikimrProto::OK);
+    const auto requestType = ERequestTypeCookie(ev.Cookie);
 
     if (auto logl = Logger->Log(failed ? ELnLev::Info : ELnLev::Debug)) {
         logl
-            << NFmt::Do(*this) << " got result " << NFmt::Do(*ev->Get())
+            << NFmt::Do(*this) << " got result " << NFmt::Do(msg)
             << ", type " << ui64(requestType);
     }
 
@@ -3261,50 +3483,41 @@ void TExecutor::Handle(NSharedCache::TEvResult::TPtr &ev) {
     case ERequestTypeCookie::StickyPages:
     case ERequestTypeCookie::TryKeepInMemPages:
         {
-            TPrivatePageCache::TPageCollection *pageCollection = PrivatePageCache->FindPageCollection(msg->PageCollection->Label());
-            if (!pageCollection) {
+            const auto result = PageCache.ProcessLoadedPages(event, requestType == ERequestTypeCookie::StickyPages);
+            if (result == EPageResultStatus::Ignored) {
                 if (requestType == ERequestTypeCookie::Transaction) {
-                    TryActivateWaitingTransaction(std::move(msg->WaitPad), std::move(msg->Pages), pageCollection);
+                    TryActivateWaitingTransaction(std::move(msg.WaitPad), nullptr);
                 }
                 return;
             }
 
-            if (msg->Status != NKikimrProto::OK) { // collection is still active but we got bs error. no choice then die
+            if (result == EPageResultStatus::Error) { // collection is still active but we got bs error. no choice then die
                 if (auto logl = Logger->Log(ELnLev::Error)) {
-                    logl << NFmt::Do(*this) << " Broken on page collection request error " << NFmt::Do(*ev->Get());
+                    logl << NFmt::Do(*this) << " Broken on page collection request error " << NFmt::Do(msg);
                 }
 
-                if (msg->Status == NKikimrProto::NODATA) {
+                if (msg.Status == NKikimrProto::NODATA) {
                     GetServiceCounters(AppData()->Counters, "tablets")->GetCounter("alerts_req_nodata", true)->Inc();
                 }
 
                 return Broken(EBrokenReason::Storage);
             }
 
-            if (requestType == ERequestTypeCookie::StickyPages) {
-                for (auto& loaded : msg->Pages) {
-                    PrivatePageCache->AddStickyPage(loaded.Offset, loaded.Size, std::move(loaded.Page), pageCollection);
-                }
-            } else { // requestType == ERequestTypeCookie::Transaction or ERequestTypeCookie::TryKeepInMemPages
-                for (auto& loaded : msg->Pages) {
-                    PrivatePageCache->AddPage(loaded.Offset, loaded.Size, loaded.Page, pageCollection);
-                }
-                if (requestType == ERequestTypeCookie::Transaction) {
-                    TryActivateWaitingTransaction(std::move(msg->WaitPad), std::move(msg->Pages), pageCollection);
-                }
+            if (requestType == ERequestTypeCookie::Transaction) {
+                TryActivateWaitingTransaction(std::move(msg.WaitPad), &event);
             }
         }
         return;
 
     case ERequestTypeCookie::PendingInit:
         {
-            const auto *pageCollection = msg->PageCollection.Get();
+            const auto *pageCollection = msg.PageCollection;
             TPendingPartSwitch *foundSwitch = nullptr;
             TPendingPartSwitch::TNewBundle *foundBundle = nullptr;
             TPendingPartSwitch::TLoaderStage *foundStage = nullptr;
             for (auto &p : PendingPartSwitches) {
                 for (auto &bundle : p.NewBundles) {
-                    if (auto *stage = bundle.GetStage<TPendingPartSwitch::TLoaderStage>()) {
+                    if (auto* stage = bundle.GetLoaderStage()) {
                         if (stage->Fetching == pageCollection) {
                             foundSwitch = &p;
                             foundBundle = &bundle;
@@ -3323,20 +3536,20 @@ void TExecutor::Handle(NSharedCache::TEvResult::TPtr &ev) {
 
             foundStage->Fetching = nullptr;
 
-            if (msg->Status != NKikimrProto::OK) {
+            if (msg.Status != NKikimrProto::OK) {
                 if (auto logl = Logger->Log(ELnLev::Error)) {
-                    logl << NFmt::Do(*this) << " Broken while pending part init" << NFmt::Do(*ev->Get());
+                    logl << NFmt::Do(*this) << " Broken while pending part init" << NFmt::Do(msg);
                 }
 
-                if (msg->Status == NKikimrProto::NODATA) {
+                if (msg.Status == NKikimrProto::NODATA) {
                     GetServiceCounters(AppData()->Counters, "tablets")->GetCounter("alerts_pending_nodata", true)->Inc();
                 }
 
                 return Broken(EBrokenReason::Storage);
             }
 
-            Y_ENSURE(msg->Cookie == 0);
-            foundStage->Loader.Save(std::move(msg->Pages));
+            Y_ENSURE(msg.Cookie == 0);
+            foundStage->Loader.Save(event);
             foundSwitch->PendingLoads--;
 
             if (PrepareExternalPart(*foundSwitch, *foundBundle)) {
@@ -3353,30 +3566,31 @@ void TExecutor::Handle(NSharedCache::TEvResult::TPtr &ev) {
         return;
 
     default:
-        Y_DEBUG_ABORT_S("Unexpected request " << ev->Cookie);
+        Y_DEBUG_ABORT_S("Unexpected request " << ev.Cookie);
         break;
     }
 }
 
-void TExecutor::Handle(NSharedCache::TEvUpdated::TPtr &ev) {
-    const auto *msg = ev->Get();
-
-    for (auto &kv : msg->DroppedPages) {
-        if (auto *pageCollection = PrivatePageCache->FindPageCollection(kv.first)) {
-            for (auto offset : kv.second) {
-                PrivatePageCache->DropPage(offset, pageCollection);
-            }
-        }
+void TExecutor::HandlePageCacheEvent(NActors::IEventHandle& ev) {
+    TPageCacheMetadataResult metadata;
+    if (PageCache.Protocol().ReadMetadataResult(ev, metadata)) {
+        return HandlePartMetadata(metadata, ev);
     }
-}
-
-void TExecutor::Handle(NSharedCache::TEvStickyCollectionPages::TPtr &ev) {
-    const auto *msg = ev->Get();
-
-    if (auto *pageCollection = PrivatePageCache->FindPageCollection(msg->CollectionId)) {
-        Send(MakeSharedPageCacheId(), new NSharedCache::TEvRequest(
-            NBlockIO::EPriority::Bkgr, pageCollection->PageCollection, msg->Locations),
-            0, ui64(ERequestTypeCookie::StickyPages));
+    switch (PageCache.Protocol().EventKind(ev.GetTypeRewrite())) {
+        case EPageCacheEvent::Result:
+            HandlePageCacheResult(ev);
+            break;
+        case EPageCacheEvent::Updated:
+            PageCache.ProcessCacheUpdate(*ev.GetBase());
+            break;
+        case EPageCacheEvent::StickyPages:
+            if (auto request = PageCache.MakeStickyPageRequest(*ev.GetBase())) {
+                Send(MakeSharedPageCacheId(), std::move(request), 0, ui64(ERequestTypeCookie::StickyPages));
+            }
+            break;
+        case EPageCacheEvent::Ready:
+        case EPageCacheEvent::Unhandled:
+            break;
     }
 }
 
@@ -3845,7 +4059,8 @@ void TExecutor::Handle(NOps::TEvScanStat::TPtr &ev, const TActorContext &ctx) {
     auto *msg = ev->Get();
 
     if (ResourceMetrics) {
-        ResourceMetrics->CPU.Increment(msg->ElapsedUs, Time->Now());
+        const TInstant now = Time->Now();
+        ResourceMetrics->CPU.Increment(msg->ElapsedUs, now);
         ResourceMetrics->TryUpdate(ctx);
     }
 }
@@ -4041,12 +4256,7 @@ void TExecutor::Handle(NOps::TEvResult *ops, TProdCompact *msg, bool cancelled) 
 
     // We have applied all effects, time to notify compaction of completion
 
-    auto compactionResult = MakeHolder<NTable::TCompactionResult>(
-        results ? results.front().Part.Epoch() : NTable::TEpoch::Max(),
-        results.size());
-    for (const auto& result : results) {
-        compactionResult->Parts.emplace_back(result.Part);
-    }
+    auto compactionResult = TProdCompact::MakeCompactionResult(results);
 
     const auto logicResult = CompactionLogic->CompleteCompaction(
         ops->Serial,
@@ -4065,11 +4275,23 @@ void TExecutor::Handle(NOps::TEvResult *ops, TProdCompact *msg, bool cancelled) 
 
     if (results) {
         auto *snap = proto.MutableIntroducedParts();
+        const auto& levels = logicResult.Changes.NewPartLevels;
+        Y_ENSURE(levels.empty() || levels.size() == results.size(),
+            "Compaction levels do not cover all output parts");
 
         for (const auto &result : results) {
             const auto &newPart = result.Part;
 
-            TPageCollectionProtoHelper::Snap(snap, newPart, tableId, logicResult.Changes.NewPartsLevel);
+            ui32 level = logicResult.Changes.NewPartsLevel;
+            if (!levels.empty()) {
+                const auto* partLevel = levels.FindPtr(newPart->Label);
+                Y_ENSURE(partLevel, "Compaction levels do not cover all output parts: missing level for part " << newPart->Label);
+                level = *partLevel;
+            }
+            TPageCollectionProtoHelper::Snap(snap, newPart, tableId, level);
+            if (!levels.empty()) {
+                snap->MutableBundles(snap->BundlesSize() - 1)->SetCompactionLevel(level);
+            }
             TPageCollectionProtoHelper(true).Do(bySwitchAux->AddHotBundles(), newPart);
         }
     }
@@ -4115,7 +4337,7 @@ void TExecutor::Handle(NOps::TEvResult *ops, TProdCompact *msg, bool cancelled) 
     CommitManager->Commit(commit);
 
     if (hadFrozen || logicResult.MemCompacted)
-        CompactionLogic->UpdateInMemStatsStep(tableId, 0, Database->GetTableMemSize(tableId));
+        CompactionLogic->UpdateInMemStatsStep(tableId, 0, Database->GetTableMemAllocatedSize(tableId), true);
 
     CompactionLogic->UpdateLogUsage(LogicRedo->GrabLogUsage());
 
@@ -4152,8 +4374,7 @@ void TExecutor::UpdateUsedTabletMemory() {
     UsedTabletMemory = 50_KB;
 
     // Count the number of bytes that can't be offloaded right now:
-    if (PrivatePageCache) {
-        const auto &stats = PrivatePageCache->GetStats();
+    if (TPageCacheStats stats; PageCache.ReadStats(stats)) {
         UsedTabletMemory += stats.StickyBytes;
         UsedTabletMemory += stats.TryKeepInMemoryBytes;
     }
@@ -4260,8 +4481,7 @@ void TExecutor::UpdateCounters(const TActorContext &ctx) {
                 Counters->Simple()[TExecutorCounters::GC_BARRIERS_ACTIVE].Set(gcInfo.BarriersSetSize);
             }
 
-            if (PrivatePageCache) {
-                const auto &stats = PrivatePageCache->GetStats();
+            if (TPageCacheStats stats; PageCache.ReadStats(stats)) {
                 Counters->Simple()[TExecutorCounters::CACHE_TOTAL_COLLECTIONS].Set(stats.PageCollections);
                 Counters->Simple()[TExecutorCounters::CACHE_TOTAL_SHARED_BODY].Set(stats.SharedBodyBytes);
                 Counters->Simple()[TExecutorCounters::CACHE_TOTAL_STICKY].Set(stats.StickyBytes);
@@ -4618,9 +4838,6 @@ STFUNC(TExecutor::StateWork) {
         cFunc(TEvPrivate::EvVacuumProgress, DriveVacuumProgress);
         HFunc(TEvents::TEvWakeup, Wakeup);
         hFunc(TEvents::TEvFlushLog, Handle);
-        hFunc(NSharedCache::TEvResult, Handle);
-        hFunc(NSharedCache::TEvUpdated, Handle);
-        hFunc(NSharedCache::TEvStickyCollectionPages, Handle);
         HFunc(TEvTablet::TEvDropLease, Handle);
         HFunc(TEvTablet::TEvCommitResult, Handle);
         HFunc(TEvTablet::TEvSnapshotConfirmed, Handle);
@@ -4642,6 +4859,7 @@ STFUNC(TExecutor::StateWork) {
         hFunc(NBackup::TEvSnapshotStats, Handle);
         hFunc(NBackup::TEvChangelogStats, Handle);
     default:
+        HandlePageCacheEvent(*ev);
         break;
     }
 }
@@ -4655,15 +4873,13 @@ STFUNC(TExecutor::StateFollower) {
         HFunc(TEvPrivate::TEvBrokenTransaction, Handle);
         CFunc(TEvPrivate::EvUpdateCounters, UpdateCounters);
         HFunc(TEvents::TEvWakeup, Wakeup);
-        hFunc(NSharedCache::TEvResult, Handle);
-        hFunc(NSharedCache::TEvUpdated, Handle);
-        hFunc(NSharedCache::TEvStickyCollectionPages, Handle);
         HFunc(TEvBlobStorage::TEvGetResult, Handle);
         hFunc(TEvResourceBroker::TEvResourceAllocated, Handle);
         HFunc(NOps::TEvScanStat, Handle);
         hFunc(NOps::TEvResult, Handle);
         HFunc(NBlockIO::TEvStat, Handle);
     default:
+        HandlePageCacheEvent(*ev);
         break;
     }
 }
@@ -4893,11 +5109,12 @@ void TExecutor::RenderHtmlPage(NMon::TEvRemoteHttpInfo::TPtr &ev) const {
             if (CompactionLogic)
                 CompactionLogic->OutputHtml(str, *scheme, cgi);
 
+            const auto stats = GetPageCollectionStats();
             TAG(TH3) {str << "Page collection cache:";}
-            DIV_CLASS("row") {str << "Total collections: " << PrivatePageCache->GetStats().PageCollections; }
-            DIV_CLASS("row") {str << "Total bytes in shared cache: " << PrivatePageCache->GetStats().SharedBodyBytes; }
-            DIV_CLASS("row") {str << "Total bytes marked as sticky: " << PrivatePageCache->GetStats().StickyBytes; }
-            DIV_CLASS("row") {str << "Total bytes for try-keep-in-memory mode: " << PrivatePageCache->GetStats().TryKeepInMemoryBytes; }
+            DIV_CLASS("row") {str << "Total collections: " << stats.PageCollections; }
+            DIV_CLASS("row") {str << "Total bytes in shared cache: " << stats.SharedBodyBytes; }
+            DIV_CLASS("row") {str << "Total bytes marked as sticky: " << stats.StickyBytes; }
+            DIV_CLASS("row") {str << "Total bytes for try-keep-in-memory mode: " << stats.TryKeepInMemoryBytes; }
             DIV_CLASS("row") {str << "Total bytes currently in use: " << TransactionPagesMemory; }
 
             if (GcLogic) {
@@ -4946,13 +5163,24 @@ void TExecutor::RegisterExternalTabletCounters(TAutoPtr<TTabletCountersBase> app
 void TExecutor::GetTabletCounters(TEvTablet::TEvGetCounters::TPtr &ev) {
     TAutoPtr<TEvTablet::TEvGetCountersResponse> response = new TEvTablet::TEvGetCountersResponse();
     Counters->OutputProto(*response->Record.MutableTabletCounters()->MutableExecutorCounters());
-    AppCounters->OutputProto(*response->Record.MutableTabletCounters()->MutableAppCounters());
+    if (AppCounters) {
+        AppCounters->OutputProto(*response->Record.MutableTabletCounters()->MutableAppCounters());
+    }
     Send(ev->Sender, response.Release(), 0, ev->Cookie);
 }
 
 void TExecutor::UpdateConfig(TEvTablet::TEvUpdateConfig::TPtr &ev) {
     Memory->SetProfiles(ev->Get()->ResourceProfiles);
     ReadResourceProfile();
+}
+
+ui32 TExecutor::CreateFollowerSnapshotCheckpoint() {
+    Y_ENSURE(Stats->IsActive && !Stats->IsFollower());
+    // A detached batch may keep accepting writes at Step() - 1. Seal it
+    // before exporting; otherwise a later write could fall inside the
+    // advertised checkpoint without appearing in the exported journal.
+    LogicRedo->FlushBatchedLog();
+    return Step() - 1;
 }
 
 void TExecutor::SendUserAuxUpdateToFollowers(TString upd, const TActorContext &ctx) {
@@ -5134,7 +5362,7 @@ bool TExecutor::HasSchemaChanges(const NTable::TPartView& partView, const NTable
             const auto* schemeGroupRoom = tableInfo.Rooms.FindPtr(family.Room);
             Y_ENSURE(schemeGroupRoom, "Cannot find room " << family.Room << " in table " << tableInfo.Id);
 
-            ui32 partGroupChannel = partView.Part->GetGroupChannel(NTable::NPage::TGroupId(index));
+            ui32 partGroupChannel = partView.Part->GetDataChannel(NTable::NPage::TGroupId(index));
             if (partGroupChannel != schemeGroupRoom->Main) {
                 return true;
             }
@@ -5208,6 +5436,8 @@ THolder<TDirectPartWriter> TExecutor::BeginWritePart(ui32 tableId)
         }
     };
 
+    ui8 descriptorChannel = NTable::TScheme::DefaultChannel;
+
     for (size_t group : xrange(rowScheme->Families.size())) {
         auto familyId = rowScheme->Families[group];
         static const NTable::TScheme::TFamily defaultFamilySettings;
@@ -5220,6 +5450,7 @@ THolder<TDirectPartWriter> TExecutor::BeginWritePart(ui32 tableId)
         auto& writeGroup = cfg.Writer.Groups.at(group);
 
         pageGroup.Codec = family.Codec;
+        pageGroup.CodecLevel = family.CodecLevel;
         pageGroup.PageSize = policy->MinDataPageSize;
         pageGroup.BTreeIndexNodeTargetSize = policy->MinBTreeIndexNodeSize;
         pageGroup.BTreeIndexNodeKeysMin = policy->MinBTreeIndexNodeKeys;
@@ -5240,7 +5471,15 @@ THolder<TDirectPartWriter> TExecutor::BeginWritePart(ui32 tableId)
             addChannel(room->Outer);
 
             cfg.Writer.ChannelsShares = NUtil::TChannelsShares(Database->Counters().NormalizedFreeSpaceShareByChannel);
+
+            descriptorChannel = room->Main;
         }
+    }
+
+    if (NWriter::ApplyDescriptorChannel(cfg.Layout, cfg.Writer, descriptorChannel)) {
+        // The descriptor channel differs from the main group channel then and may be missing from
+        // the slots (e.g. of a tier output); a slot of an already added channel is merged
+        addChannel(descriptorChannel);
     }
 
     cfg.DataKind = DataKindByTabletType(Owner->TabletType());
@@ -5287,28 +5526,29 @@ ui64 TExecutor::BeginCompaction(THolder<NTable::TCompactionParams> params)
     const ECache cache = params->KeepInCache ? ECache::Once : ECache::None;
 
     TAutoPtr<TCompactCfg> comp = new TCompactCfg(std::move(params));
+    auto& output = comp->Outputs.emplace_back();
 
     comp->Epoch = snapshot->Subset->Epoch(); /* narrows requested to actual */
-    comp->Layout.Final = comp->Params->IsFinal;
+    output.Layout.Final = comp->Params->IsFinal;
     const bool writeBTreeIndexV1 = AppData()->FeatureFlags.GetEnableLocalDBBtreeIndex();
     const bool writeBTreeIndexV2 = AppData()->FeatureFlags.GetEnableLocalDBBtreeIndexV2();
     const bool writeBTreeIndex = writeBTreeIndexV1 || writeBTreeIndexV2;
-    comp->Layout.WriteBTreeIndexV1 = writeBTreeIndexV1;
-    comp->Layout.WriteBTreeIndexV2 = writeBTreeIndexV2;
+    output.Layout.WriteBTreeIndexV1 = writeBTreeIndexV1;
+    output.Layout.WriteBTreeIndexV2 = writeBTreeIndexV2;
     // V2 b-tree index replaces the flat index
-    comp->Layout.WriteFlatIndex = !writeBTreeIndexV2 && AppData()->FeatureFlags.GetEnableLocalDBFlatIndex();
-    comp->Writer.StickyFlatIndex = !writeBTreeIndex;
-    comp->Writer.WriteBTreeIndexV1 = writeBTreeIndexV1;
-    comp->Writer.WriteBTreeIndexV2 = writeBTreeIndexV2;
-    comp->Layout.MaxRows = snapshot->Subset->MaxRows();
+    output.Layout.WriteFlatIndex = !writeBTreeIndexV2 && AppData()->FeatureFlags.GetEnableLocalDBFlatIndex();
+    output.Writer.StickyFlatIndex = !writeBTreeIndex;
+    output.Writer.WriteBTreeIndexV1 = writeBTreeIndexV1;
+    output.Writer.WriteBTreeIndexV2 = writeBTreeIndexV2;
+    output.Layout.MaxRows = snapshot->Subset->MaxRows();
     for (const auto& p : tableInfo->ByKeyFilterPrefixes) {
-        comp->Layout.ByKeyFilterPrefixes.push_back({p.PrefixLength, p.FalsePositiveProbability});
+        output.Layout.ByKeyFilterPrefixes.push_back({p.PrefixLength, p.FalsePositiveProbability});
     }
-    comp->Layout.UnderlayMask = comp->Params->UnderlayMask.Get();
-    comp->Layout.SplitKeys = comp->Params->SplitKeys.Get();
-    comp->Layout.MinRowVersion = snapshot->Subset->MinRowVersion();
-    comp->Layout.Groups.resize(rowScheme->Families.size());
-    comp->Writer.Groups.resize(rowScheme->Families.size());
+    output.Layout.UnderlayMask = comp->Params->UnderlayMask.Get();
+    output.Layout.SplitKeys = comp->Params->SplitKeys.Get();
+    output.Layout.MinRowVersion = snapshot->Subset->MinRowVersion();
+    output.Layout.Groups.resize(rowScheme->Families.size());
+    output.Writer.Groups.resize(rowScheme->Families.size());
 
     // Detect fulltext compact tables
     if (tableInfo->SpecialTableType == NKikimrSchemeOp::ESpecialTableType::ESpecialTableTypeFulltextCompact ||
@@ -5335,7 +5575,7 @@ ui64 TExecutor::BeginCompaction(THolder<NTable::TCompactionParams> params)
     auto addChannel = [&](ui8 channel) {
         auto group = Owner->Info()->GroupFor(channel, Generation());
 
-        comp->Writer.Slots.emplace_back(channel, group);
+        output.Writer.Slots.emplace_back(channel, group);
     };
 
     auto addChannels = [&](const std::vector<ui8>& channels) {
@@ -5343,6 +5583,8 @@ ui64 TExecutor::BeginCompaction(THolder<NTable::TCompactionParams> params)
             addChannel(channel);
         }
     };
+
+    ui8 descriptorChannel = NTable::TScheme::DefaultChannel;
 
     for (size_t group : xrange(rowScheme->Families.size())) {
         auto familyId = rowScheme->Families[group];
@@ -5352,10 +5594,11 @@ ui64 TExecutor::BeginCompaction(THolder<NTable::TCompactionParams> params)
         auto* room = tableInfo->Rooms.FindPtr(family.Room);
         Y_ENSURE(room, "Cannot find room " << family.Room << " in table " << table);
 
-        auto& pageGroup = comp->Layout.Groups.at(group);
-        auto& writeGroup = comp->Writer.Groups.at(group);
+        auto& pageGroup = output.Layout.Groups.at(group);
+        auto& writeGroup = output.Writer.Groups.at(group);
 
         pageGroup.Codec = family.Codec;
+        pageGroup.CodecLevel = family.CodecLevel;
         pageGroup.PageSize = policy->MinDataPageSize;
         pageGroup.BTreeIndexNodeTargetSize = policy->MinBTreeIndexNodeSize;
         pageGroup.BTreeIndexNodeKeysMin = policy->MinBTreeIndexNodeKeys;
@@ -5368,17 +5611,32 @@ ui64 TExecutor::BeginCompaction(THolder<NTable::TCompactionParams> params)
 
         if (group == 0) {
             // Small/Large edges are taken from the leader family
-            comp->Layout.SmallEdge = family.Small;
-            comp->Layout.LargeEdge = family.Large;
+            output.Layout.SmallEdge = family.Small;
+            output.Layout.LargeEdge = family.Large;
+            output.MaterializeExtEdge = family.Large;
 
             // Small/Large channels are taken from the leader family
-            comp->Writer.BlobsChannels = room->Blobs;
-            comp->Writer.OuterChannel = room->Outer;
+            output.Writer.BlobsChannels = room->Blobs;
+            output.Writer.OuterChannel = room->Outer;
             addChannels(room->Blobs);
             addChannel(room->Outer);
 
-            comp->Writer.ChannelsShares = NUtil::TChannelsShares(Database->Counters().NormalizedFreeSpaceShareByChannel);
+            output.Writer.ChannelsShares = NUtil::TChannelsShares(Database->Counters().NormalizedFreeSpaceShareByChannel);
+
+            descriptorChannel = room->Main;
         }
+    }
+
+    // Transaction status uses the extra channel even when the leader family
+    // stores its data in another room.
+    addChannel(output.Writer.ExtraChannel);
+
+    // Data of the main group is written to the leader family channel too until tier compaction,
+    // so parts keep descriptor pages and main group data in a single page collection
+    if (NWriter::ApplyDescriptorChannel(output.Layout, output.Writer, descriptorChannel)) {
+        // The descriptor channel differs from the main group channel then and may be missing from
+        // the slots (e.g. of a tier output); a slot of an already added channel is merged
+        addChannel(descriptorChannel);
     }
 
     if (const auto& ranges = Database->GetRemovedRowVersions(table)) {
@@ -5387,7 +5645,7 @@ ui64 TExecutor::BeginCompaction(THolder<NTable::TCompactionParams> params)
         comp->RemovedRowVersions = ranges.Snapshot();
 
         // We have to adjust MinRowVersion, so it correctly expects an adjusted version
-        comp->Layout.MinRowVersion = comp->RemovedRowVersions.AdjustDown(comp->Layout.MinRowVersion);
+        output.Layout.MinRowVersion = comp->RemovedRowVersions.AdjustDown(output.Layout.MinRowVersion);
     }
 
     bool compactTxStatus = false;
@@ -5427,7 +5685,7 @@ ui64 TExecutor::BeginCompaction(THolder<NTable::TCompactionParams> params)
     TLogoBlobID mask(Owner->TabletID(), Generation(),
                     snapshot->Barrier->Step, Max<ui8>(), 0, 0);
 
-    auto *scan = new TOpsCompact(SelfId(), mask, comp);
+    auto *scan = new TOpsCompact(SelfId(), mask, comp, MakeHolder<TDefaultCompactionRouter>());
 
     NOps::TConf conf;
 

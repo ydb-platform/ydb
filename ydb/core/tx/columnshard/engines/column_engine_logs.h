@@ -14,7 +14,6 @@
 #include <ydb/core/tx/columnshard/common/scalars.h>
 #include <ydb/core/tx/columnshard/counters/common_data.h>
 #include <ydb/core/tx/columnshard/counters/engine_logs.h>
-#include <ydb/core/tx/columnshard/counters/portion_index.h>
 #include <ydb/core/tx/columnshard/data_accessor/manager.h>
 
 namespace NKikimr::NArrow {
@@ -56,6 +55,7 @@ class TColumnEngineForLogs: public IColumnEngine {
 
 private:
     bool ActualizationStarted = false;
+    bool AllPortionsLoaded = true;
     const NColumnShard::TEngineLogsCounters SignalCounters;
     std::shared_ptr<TGranulesStorage> GranulesStorage;
     std::shared_ptr<NDataAccessorControl::IDataAccessorsManager> DataAccessorsManager;
@@ -66,6 +66,7 @@ private:
     TVersionedPresetSchemas VersionedSchemas;
 
     void InitDerivedState();
+    void RegisterSchemaVersion(const TSnapshot& snapshot, TObjectCache<TSchemaVersionId, TIndexInfo>::TEntryGuard&& indexInfo);
 
 public:
     NMonitoring::TDynamicCounters::TCounterPtr GetBadPortionsCounter() const {
@@ -96,6 +97,11 @@ public:
         return &LastPortion;
     }
 
+    TInsertWriteId BuildNextInsertWriteId(IDbWrapper& db) {
+        db.WriteCounter(LAST_INSERT_WRITE_ID, ++LastInsertWriteId);
+        return TInsertWriteId(LastInsertWriteId);
+    }
+
     enum ETableIdx {
         GRANULES = 0,
     };
@@ -105,6 +111,7 @@ public:
         LAST_GRANULE,
         LAST_PLAN_STEP,
         LAST_TX_ID,
+        LAST_INSERT_WRITE_ID,
     };
 
     enum class EStatsUpdateType {
@@ -115,11 +122,11 @@ public:
     TColumnEngineForLogs(const ui64 tabletId, const std::shared_ptr<TSchemaObjectsCache>& schemaCache,
         const std::shared_ptr<NDataAccessorControl::IDataAccessorsManager>& dataAccessorsManager,
         const std::shared_ptr<IStoragesManager>& storagesManager, const TSnapshot& snapshot, const ui64 presetId,
-        const TSchemaInitializationData& schema, const std::shared_ptr<NColumnShard::TPortionIndexStats>& counters);
+        const TSchemaVersionView& schema, const std::shared_ptr<NColumnShard::TShardDataStats>& dataStats);
     TColumnEngineForLogs(const ui64 tabletId, const std::shared_ptr<TSchemaObjectsCache>& schemaCache,
         const std::shared_ptr<NDataAccessorControl::IDataAccessorsManager>& dataAccessorsManager,
         const std::shared_ptr<IStoragesManager>& storagesManager, const TSnapshot& snapshot, TIndexInfo&& schema,
-        const std::shared_ptr<NColumnShard::TPortionIndexStats>& counters);
+        const std::shared_ptr<NColumnShard::TShardDataStats>& dataStats);
 
     void OnTieringModified(const std::optional<NOlap::TTiering>& ttl, const TInternalPathId pathId) override;
     void OnTieringModified(const THashMap<TInternalPathId, NOlap::TTiering>& ttl) override;
@@ -132,7 +139,7 @@ public:
         return LastSnapshot;
     }
 
-    virtual void DoRegisterTable(const TInternalPathId pathId) override;
+    virtual void DoRegisterTable(const TInternalPathId pathId, TLoadedKeyRanges&& loadedKeyRanges) override;
 
     void DoFetchDataAccessors(const std::shared_ptr<TDataAccessorsRequest>& request) const override {
         GranulesStorage->FetchDataAccessors(request);
@@ -142,12 +149,27 @@ public:
     bool LoadCounters(IDbWrapper& db);
 
 public:
-    virtual std::shared_ptr<ITxReader> BuildLoader(const std::shared_ptr<IBlobGroupSelector>& dsGroupSelector) override;
-    bool FinishLoading();
+    // loadPortions false: the portions stay on disk for TDeferredPortionLoader, the tables stay at Nothing
+    virtual std::shared_ptr<ITxReader> BuildLoader(const std::shared_ptr<IBlobGroupSelector>& dsGroupSelector,
+        std::vector<TPortionAddress>&& uncommittedPortions, const bool loadPortions) override;
+    bool FinishLoading(const bool portionsLoaded = true);
+
+    void OnAllPortionsLoaded() {
+        AllPortionsLoaded = true;
+    }
+
+    void AddPortionLoadedOnStart(TGranuleMeta& granule, const TPortionInfo::TPtr& portion);
+    // a batch of TDeferredPortionLoader: skips the portions already in memory
+    void AddPortionsLoadedInBatch(
+        const TInternalPathId pathId, const std::vector<TPortionInfo::TPtr>& portions, TLoadedKeyRanges&& loadedKeyRanges);
+
+    void PrefetchPortionsMetadata();
     bool StartActualization(const THashMap<TInternalPathId, TTiering>& specialPathEviction);
+    // ALTER TABLE ... COMPACT WITH (CASCADE = true): true rewrites every portion to the current schema, false stops that
+    void SetSchemeNeedActualization(const bool value);
 
     virtual bool IsOverloadedByMetadata(const ui64 limit) const override {
-        return limit < TGranulesStat::GetSumMetadataMemoryPortionsSize();
+        return limit < NColumnShard::TShardDataStats::GetAllShardsPortionsMetadataRamBytes();
     }
 
     virtual std::vector<TCSMetadataRequest> CollectMetadataRequests() const override {
@@ -176,12 +198,14 @@ public:
     virtual bool ApplyChangesOnExecute(
         IDbWrapper& db, std::shared_ptr<TColumnEngineChanges> indexChanges, const TSnapshot& snapshot) noexcept override;
 
-    void RegisterSchemaVersion(const TSnapshot& snapshot, TIndexInfo&& info) override;
-    void RegisterSchemaVersion(const TSnapshot& snapshot, const ui64 presetId, const TSchemaInitializationData& schema) override;
-    void RegisterOldSchemaVersion(const TSnapshot& snapshot, const ui64 presetId, const TSchemaInitializationData& schema) override;
+    void RegisterSchemaVersion(const TSnapshot& snapshot, const ui64 presetId, const TSchemaVersionView& schema) override;
+    void RegisterOldSchemaVersion(const TSnapshot& snapshot, const ui64 presetId, const TSchemaVersionView& schema) override;
 
     std::vector<TSelectedPortionInfo> Select(TInternalPathId pathId, const NReader::TReadDescription& readDescription,
         const std::shared_ptr<NDataLocks::TManager>& dataLocksManager) const override;
+    bool ArePortionsLoaded(const TInternalPathId pathId, const TPKRangesFilter& ranges) const override;
+    bool ArePortionsLoadedFrom(const TInternalPathId pathId, const NArrow::TSimpleRow& key) const override;
+    bool AreAllPortionsLoaded(const std::optional<TInternalPathId> pathId) const override;
 
     bool IsPortionExists(const TInternalPathId pathId, const ui64 portionId) const {
         return !!GranulesStorage->GetPortionOptional(pathId, portionId);
@@ -196,7 +220,7 @@ public:
 
     virtual bool HasDataInPathId(const TInternalPathId pathId) const override {
         auto g = GetGranuleOptional(pathId);
-        return g && (g->GetPortions().size() || g->GetInsertedPortions().size());
+        return g && !g->IsErasable();
     }
 
     bool IsGranuleExists(const TInternalPathId pathId) const {
@@ -212,12 +236,17 @@ public:
     }
 
     bool HasDataWithSchemaVersion(const ui64 fromVersion, const ui64 version) const {
-        return GranulesStorage->GetStats()->HasSchemaVersion(fromVersion, version);
+        return DataStats->HasSchemaVersion(fromVersion, version);
+    }
+
+    const std::shared_ptr<NColumnShard::TShardDataStats>& GetDataStats() const {
+        return DataStats;
     }
 
     std::shared_ptr<TGranuleMeta> GetGranulePtrVerified(const TInternalPathId pathId) const {
         auto result = GetGranuleOptional(pathId);
-        AFL_VERIFY(result)("path_id", pathId);
+        YDB_LOG_VERIFY(result,
+            {"pathId", pathId});
         return result;
     }
 
@@ -238,7 +267,7 @@ public:
     }
 
     void AddCleanupPortion(const TPortionInfo::TConstPtr& info) {
-        AFL_VERIFY(info->HasRemoveSnapshot());
+        YDB_LOG_VERIFY(info->HasRemoveSnapshot());
         CleanupPortions[info->GetRemoveSnapshotVerified().GetPlanInstant()].emplace_back(info);
     }
 
@@ -250,12 +279,8 @@ public:
 
     template <class TModifier>
     void ModifyPortionOnComplete(const TPortionInfo::TConstPtr& portion, const TModifier& modifier) {
-        auto exPortion = portion->MakeCopy();
-        AFL_VERIFY(portion);
-        auto granule = GetGranulePtrVerified(portion->GetPathId());
-        granule->ModifyPortionOnComplete(portion, modifier);
-        Counters->AddPortion(*portion);
-        Counters->RemovePortion(*exPortion);
+        YDB_LOG_VERIFY(portion);
+        GetGranulePtrVerified(portion->GetPathId())->ModifyPortionOnComplete(portion, modifier);
     }
 
     void AppendPortion(const std::shared_ptr<TPortionDataAccessor>& portionInfo);
@@ -264,14 +289,22 @@ public:
 private:
     ui64 TabletId;
     std::map<TInstant, std::vector<TPortionInfo::TConstPtr>> CleanupPortions;
-    std::shared_ptr<NColumnShard::TPortionIndexStats> Counters;
+    std::shared_ptr<NColumnShard::TShardDataStats> DataStats;
     ui64 LastPortion;
     ui64 LastGranule;
+    ui64 LastInsertWriteId = 0;
     TSnapshot LastSnapshot = TSnapshot::Zero();
     bool Loaded = false;
 
 private:
-    bool ErasePortion(const TPortionInfo& portionInfo, bool updateStats = true);
+    bool ErasePortion(const TPortionInfo& portionInfo);
+
+    template <class TPortionPtr>
+    void RegisterPortion(const TPortionPtr& portion) {
+        if (portion->HasRemoveSnapshot()) {
+            AddCleanupPortion(portion);
+        }
+    }
 };
 
 }   // namespace NKikimr::NOlap

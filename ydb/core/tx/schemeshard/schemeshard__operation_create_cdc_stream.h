@@ -7,6 +7,8 @@
 #include <ydb/core/engine/mkql_proto.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
 
+#include <optional>
+
 namespace NKikimr::NSchemeShard::NCdc {
 
 struct TStreamPaths {
@@ -21,7 +23,8 @@ std::variant<TStreamPaths, ISubOperation::TPtr> DoNewStreamPathChecks(
     const TString& tableName,
     const TString& streamName,
     bool acceptExisted,
-    bool restore = false);
+    bool internal = false,
+    bool isAsyncReplication = false);
 
 void DoCreateStreamImpl(
     TVector<ISubOperation::TPtr>& result,
@@ -29,7 +32,8 @@ void DoCreateStreamImpl(
     const TOperationId& opId,
     const TPath& tablePath,
     const bool acceptExisted,
-    const bool initialScan);
+    const bool initialScan,
+    const bool internal = false);
 
 void DoCreateStream(
     TVector<ISubOperation::TPtr>& result,
@@ -38,12 +42,31 @@ void DoCreateStream(
     const TPath& workingDirPath,
     const TPath& tablePath,
     const bool acceptExisted,
-    const bool initialScan);
+    const bool initialScan,
+    const bool internal = false);
+
+std::pair<std::optional<NKikimrSchemeOp::ECdcStreamPartitioningMode>, TString> ChoosePartitioningMode(
+    const NKikimrSchemeOp::TCreateCdcStream& op,
+    const TFeatureFlags& featureFlags);
+
+class TConfigureParts: public TSubOperationState {
+public:
+    virtual const char* Name() const override final { return "TConfigureParts"; }
+
+    explicit TConfigureParts(TOperationId id);
+
+    bool ProgressState(TOperationContext& context) override;
+
+private:
+    const TOperationId OperationId;
+
+}; // TConfigureParts
 
 struct TCdcPqPartParams {
     ui32 TotalGroupCount = 0;
     ui32 PartitionPerTablet = 2;
     bool ReplicationAutoPartitioning = false;
+    bool KeyRangeAutoPartitioning = false;
     ui32 MinPartitionCount = 0;
     ui32 MaxPartitionCount = 0;
 };
@@ -51,7 +74,8 @@ struct TCdcPqPartParams {
 // Decides the changefeed topic shape from the source table size.
 // Replication autopartitioning caps max at maxShardsInPath and min at that limit / 4.
 // An explicit TopicPartitions stays the initial count and the strategy minimum, capped by that max.
-TCdcPqPartParams MakeCdcPqPartParams(const NKikimrSchemeOp::TCreateCdcStream& op, ui64 tablePartitionCount, ui64 maxShardsInPath);
+TCdcPqPartParams MakeCdcPqPartParams(const NKikimrSchemeOp::TCreateCdcStream& op, ui64 tablePartitionCount,
+    ui64 maxShardsInPath, const TFeatureFlags& featureFlags);
 
 void DoCreatePqPart(
     TVector<ISubOperation::TPtr>& result,

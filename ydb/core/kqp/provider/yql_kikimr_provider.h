@@ -45,6 +45,7 @@ namespace NKqp {
 
 struct TUserRequestContext;
 class TQueryData;
+class TCompileTrace;
 
 } // namespace NKqp
 
@@ -177,6 +178,11 @@ struct TKikimrQueryContext : TThrRefBase {
 
     NSQLTranslation::TTranslationSettings TranslationSettings;
 
+    // Spans of the query compilation, if it is traced.
+    TIntrusivePtr<NKikimr::NKqp::TCompileTrace> CompileTrace;
+
+    ~TKikimrQueryContext();
+
     void Reset();
 };
 
@@ -190,6 +196,9 @@ public:
     TKikimrTableMetadataPtr Metadata = nullptr;
     const TStructExprType* SchemeNode = nullptr;
     TMaybe<TString> RelativePath;
+
+    // These lambdas belong to the current query's expression context.
+    THashMap<TString, TExprNode::TPtr> DefaultExpressionLambdas;
 
     bool Load(TExprContext& ctx, bool withVirtualColumns = false);
     void ToYson(NYson::TYsonWriter& writer) const;
@@ -229,6 +238,7 @@ public:
         ETableType tableType = ETableType::Table, bool sysViewRewritten = false);
     TKikimrTableDescription& GetTable(const TString& cluster, const TString& table);
 
+    TKikimrTableDescription* EnsureTableExists(const TString& cluster, const TString& table, TPositionHandle pos, TExprContext& ctx);
     const TKikimrTableDescription* EnsureTableExists(const TString& cluster, const TString& table,
         TPositionHandle pos, TExprContext& ctx) const;
 

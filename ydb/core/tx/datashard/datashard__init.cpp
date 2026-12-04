@@ -25,6 +25,8 @@ public:
 
     TTxType GetTxType() const override { return TXTYPE_INIT; }
 
+    bool IsKeyedOperation() const override { return false; }
+
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override;
     void Complete(const TActorContext &ctx) override;
 
@@ -42,6 +44,8 @@ public:
 
     TTxType GetTxType() const override { return TXTYPE_INIT_RESTORED; }
 
+    bool IsKeyedOperation() const override { return false; }
+
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override;
     void Complete(const TActorContext& ctx) override;
 
@@ -56,6 +60,10 @@ bool TDataShard::TTxInit::Execute(TTransactionContext& txc, const TActorContext&
 
     try {
         Self->State = TShardState::Unknown;
+        Self->DatabaseFreeze.Clear();
+        Self->DatabaseFreeze.SetStage(NKikimrTxDataShard::TDatabaseFreezeState::OPEN);
+        Self->DatabaseFreezeAcceptedTxIds.clear();
+        Self->DatabaseFreezeLocalWrites = 0;
         Self->LastLocalTid = Schema::MinLocalTid;
         Self->LastLoanTableTid = 0;
         Self->NextSeqno = 1;
@@ -81,7 +89,7 @@ bool TDataShard::TTxInit::Execute(TTransactionContext& txc, const TActorContext&
         bool done = ReadEverything(txc);
 
         if (done && Self->State != TShardState::Offline) {
-            Self->SnapshotManager.Fix_KIKIMR_14259(txc.DB);
+            Self->SnapshotManager.CleanupRowVersionsBelowLowWatermark(txc.DB);
             for (const auto& pr : Self->TableInfos) {
                 pr.second->Fix_KIKIMR_17222(txc.DB);
             }
@@ -350,6 +358,19 @@ bool TDataShard::TTxInit::ReadEverything(TTransactionContext &txc) {
 
     // Reads from Sys table
     LOAD_SYS_UI64(db, Schema::Sys_State, Self->State);
+    {
+        TString data;
+        LOAD_SYS_BYTES(db, Schema::Sys_DatabaseFreeze, data);
+        if (data) {
+            Y_ENSURE(Self->DatabaseFreeze.ParseFromString(data),
+                "Cannot parse Sys_DatabaseFreeze"
+                << ": tabletId# " << Self->TabletID()
+                << " bytes# " << data.size());
+            for (const auto txId : Self->DatabaseFreeze.GetAcceptedTxIds()) {
+                Self->DatabaseFreezeAcceptedTxIds.insert(txId);
+            }
+        }
+    }
     LOAD_SYS_UI64(db, Schema::Sys_LastLocalTid, Self->LastLocalTid);
     LOAD_SYS_UI64(db, Schema::Sys_LastLoanTableTid, Self->LastLoanTableTid);
     LOAD_SYS_UI64(db, Schema::Sys_NextSeqno, Self->NextSeqno);
@@ -739,6 +760,8 @@ public:
 
     TTxType GetTxType() const override { return TXTYPE_INIT_SCHEMA; }
 
+    bool IsKeyedOperation() const override { return false; }
+
     bool Execute(TTransactionContext &txc, const TActorContext &ctx) override {
         Y_UNUSED(txc);
         YDB_LOG_DEBUG_CTX(ctx, "TxInitSchema.Execute");
@@ -820,6 +843,8 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_INIT_SCHEMA_DEFAULTS; }
+
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext &txc, const TActorContext &ctx) override {
         YDB_LOG_DEBUG_CTX(ctx, "TxInitSchemaDefaults.Execute");
@@ -1001,6 +1026,7 @@ bool TDataShard::SyncSchemeOnFollower(TTransactionContext &txc, const TActorCont
             }
         }
 
+        InvalidateHnswIndexes();
         TableInfos.clear();
         for (auto& table : tables) {
             AddUserTable(table.TableId, std::move(table.Table));
@@ -1037,6 +1063,7 @@ public:
     { }
 
     TTxType GetTxType() const override { return TXTYPE_SYNC_SCHEME_ON_FOLLOWER; }
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         // The follower might have been promoted to the leader meanwhile

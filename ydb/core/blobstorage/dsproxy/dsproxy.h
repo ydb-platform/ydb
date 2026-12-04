@@ -12,6 +12,7 @@
 #include <ydb/core/blobstorage/vdisk/ingress/blobstorage_ingress.h>
 #include <ydb/core/blobstorage/base/batched_vec.h>
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
+#include <ydb/core/blobstorage/base/dsproxy_events.h>
 #include <ydb/core/blobstorage/base/transparent.h>
 #include <ydb/core/blobstorage/backpressure/queue_backpressure_client.h>
 #include <ydb/core/blobstorage/common/immediate_control_defaults.h>
@@ -121,20 +122,6 @@ NActors::NLog::EPriority PriorityForStatusOutbound(NKikimrProto::EReplyStatus st
 NActors::NLog::EPriority PriorityForStatusResult(NKikimrProto::EReplyStatus status);
 NActors::NLog::EPriority PriorityForStatusInbound(NKikimrProto::EReplyStatus status);
 
-#define DSPROXY_ENUM_EVENTS(XX) \
-    XX(TEvBlobStorage::TEvPut) \
-    XX(TEvBlobStorage::TEvGet) \
-    XX(TEvBlobStorage::TEvBlock) \
-    XX(TEvBlobStorage::TEvGetBlock) \
-    XX(TEvBlobStorage::TEvDiscover) \
-    XX(TEvBlobStorage::TEvRange) \
-    XX(TEvBlobStorage::TEvCollectGarbage) \
-    XX(TEvBlobStorage::TEvStatus) \
-    XX(TEvBlobStorage::TEvPatch) \
-    XX(TEvBlobStorage::TEvAssimilate) \
-    XX(TEvBlobStorage::TEvCheckIntegrity) \
-//
-
 #define DSPROXY_ENUM_DISK_EVENTS(XX) \
     XX(TEvBlobStorage::TEvVMovedPatch) \
     XX(TEvBlobStorage::TEvVPatchStart) \
@@ -231,6 +218,7 @@ public:
         , ParentSpan(TWilson::BlobStorage, std::move(params.Common.TraceId), params.TypeSpecific.Name)
         , RestartCounter(params.Common.RestartCounter)
         , DataKind(DataKindOf(params.Common.Event))
+        , IsProxySubrequest(params.Common.Event && params.Common.Event->IsProxySubrequest)
         , CostModel(GroupQueues->CostModel)
         , RequestStartTime(params.Common.Now)
         , Source(params.Common.Source)
@@ -307,7 +295,16 @@ public:
     static TLogoBlobID GetBlobId(TEvBlobStorage::TEvVPatchStart& ev);
     static TLogoBlobID GetBlobId(TEvBlobStorage::TEvVPatchDiff& ev);
 
-    void SendToProxy(std::unique_ptr<IEventBase> event, ui64 cookie = 0, NWilson::TTraceId traceId = {});
+    template<typename TEvent>
+    void SendToProxy(std::unique_ptr<TEvent> event, ui64 cookie = 0, NWilson::TTraceId traceId = {}) {
+        if constexpr (std::is_base_of_v<TEvBlobStorage::TEvRequestCommon, TEvent>) {
+            event->IsProxySubrequest = true;
+            event->ForceGroupGeneration = ForceGroupGeneration;
+            event->DataKind = DataKind;
+        }
+        Send(ProxyActorId, event.release(), 0, cookie, std::move(traceId));
+    }
+
     void SendResponseAndDie(std::unique_ptr<IEventBase>&& ev, TBlobStorageGroupProxyTimeStats *timeStats, TActorId source, ui64 cookie);
     void SendResponseAndDie(std::unique_ptr<IEventBase>&& ev, TBlobStorageGroupProxyTimeStats *timeStats = nullptr);
 
@@ -347,6 +344,7 @@ protected:
     // its own -- notably the parts a MustRestoreFirst read rewrites -- and every internal request it
     // spawns on the way there.
     const NKikimrBlobStorage::TDataKind::E DataKind = NKikimrBlobStorage::TDataKind::USER;
+    const bool IsProxySubrequest;
     std::shared_ptr<const TCostModel> CostModel;
     const TMonotonic RequestStartTime;
     THashMap<ui32, TActorId> NodeSubscriptions;
@@ -372,6 +370,11 @@ private:
 
 protected:
     const bool EnableStorageRetroTraceCollectionSlowRequests = false;
+
+    // the request has raced with the group of this generation somewhere else (e.g. in the remote pile it was sent to)
+    void AccountRacingGeneration(ui32 generation) {
+        RacingGeneration = Max(RacingGeneration, generation);
+    }
 };
 
 void Encrypt(char *destination, const char *source, size_t shift, size_t sizeBytes, const TLogoBlobID &id,

@@ -338,7 +338,7 @@ size_t WriteYson(char* buffer, const TUnversionedValue& unversionedValue)
 {
     // TODO(psushin): get rid of output stream.
     TMemoryOutput output(buffer, GetYsonSize(unversionedValue));
-    TYsonWriter writer(&output, EYsonFormat::Binary);
+    TBufferedYsonWriter writer(&output, EYsonFormat::Binary);
     switch (unversionedValue.Type) {
         case EValueType::Int64:
             writer.OnInt64Scalar(unversionedValue.Data.Int64);
@@ -366,6 +366,7 @@ size_t WriteYson(char* buffer, const TUnversionedValue& unversionedValue)
         default:
             YT_ABORT();
     }
+    writer.Flush();
     return output.Buf() - buffer;
 }
 
@@ -1506,16 +1507,15 @@ static TLegacyOwningKey MakeSentinelKey(EValueType type)
     return builder.FinishRow();
 }
 
-static const TLegacyOwningKey CachedMinKey = MakeSentinelKey(EValueType::Min);
-static const TLegacyOwningKey CachedMaxKey = MakeSentinelKey(EValueType::Max);
-
 const TLegacyOwningKey MinKey()
 {
+    static const TLegacyOwningKey CachedMinKey = MakeSentinelKey(EValueType::Min);
     return CachedMinKey;
 }
 
 const TLegacyOwningKey MaxKey()
 {
+    static const TLegacyOwningKey CachedMaxKey = MakeSentinelKey(EValueType::Max);
     return CachedMaxKey;
 }
 
@@ -1525,10 +1525,9 @@ static TLegacyOwningKey MakeEmptyKey()
     return builder.FinishRow();
 }
 
-static const TLegacyOwningKey CachedEmptyKey = MakeEmptyKey();
-
 const TLegacyOwningKey EmptyKey()
 {
+    static const TLegacyOwningKey CachedEmptyKey = MakeEmptyKey();
     return CachedEmptyKey;
 }
 

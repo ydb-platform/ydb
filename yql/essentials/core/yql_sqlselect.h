@@ -5,12 +5,15 @@
 
 namespace NYql {
 
+// Keep duplicate output names assigned to the same source columns in typechecking and execution.
+TVector<const TItemExprType*> GetSqlStarItems(const TStructExprType& type, const TColumnOrder& order);
+
 using TAggsRewriter = std::function<TExprNode::TPtr(TExprNode::TPtr arg, TExprNode::TPtr row)>;
 
 TExprNode::TPtr ExpandYqlTraitsFactory(
     const TExprNode::TPtr& factory,
     TExprNode::TPtr listType,
-    TExprNode::TPtr extractor,
+    TExprNode::TListType extractors,
     TExprContext& ctxExpr,
     TTypeAnnotationContext& ctxTypes);
 

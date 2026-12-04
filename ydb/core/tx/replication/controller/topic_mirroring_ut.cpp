@@ -498,9 +498,6 @@ public:
     }
 
 private:
-<<<<<<< HEAD
-    static NYdb::TStatus CommitConsumerOffset(TEnv<>& env, const TString& topic, ui64 offset) {
-=======
     static void AdminExec(TEnv<>& env, const TString& query) {
         env.GetRuntime().GetAppData().AdministrationAllowedSIDs = {"root@builtin"};
         NYdb::TDriver driver(NYdb::TDriverConfig()
@@ -513,8 +510,7 @@ private:
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
     }
 
-    static NYdb::TStatus CommitConsumerOffset(TEnv<>& env, const TString& topic, ui64 offset, ui32 partitionId) {
->>>>>>> 1fc3d8afb02 ([KIKIMR-27955] Support switchover for standalone topics (#61599))
+    static NYdb::TStatus CommitConsumerOffset(TEnv<>& env, const TString& topic, ui64 offset) {
         NYdb::NTopic::TTopicClient client(env.GetDriver());
         return client.CommitOffset(topic, 0, Consumer, offset).GetValueSync();
     }
@@ -799,8 +795,6 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         test.ReadDestinationAsConsumer({"after-failover"}, end);
     }
 
-<<<<<<< HEAD
-=======
     Y_UNIT_TEST_TWIN(SwitchoverClaimsLegacyDetachedTopic, PausedOwner) {
         TTopicMirroringFixture test("[::1]");
         test.CheckSwitchoverClaim(PausedOwner);
@@ -812,53 +806,6 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         test.CheckReverseSwitchover();
     }
 
-    Y_UNIT_TEST(TopicFailoverAcrossPartitions) {
-        constexpr ui32 partitionCount = 3;
-        constexpr ui32 laggingPartition = partitionCount - 1;
-        TMirrorReaderFactory mirrorReader;
-        TTopicMirroringFixture test("[::1]", false, &mirrorReader, {},
-            TTopicMirroringFixture::EStart::Deferred, partitionCount);
-
-        TVector<TVector<TString>> unread(partitionCount);
-        TVector<ui64> ends(partitionCount);
-        for (ui32 partition = 0; partition < partitionCount; ++partition) {
-            TVector<TString> consumed(partition + 1, TStringBuilder() << "consumed-" << partition);
-            for (ui32 index = 0; index < (partition + 1) * 32; ++index) {
-                unread[partition].push_back(TStringBuilder() << "unread-" << partition << "-" << index);
-            }
-            test.Write(consumed, partition);
-            const auto commit = test.CommitSourceConsumerOffset(consumed.size(), partition);
-            UNIT_ASSERT_C(commit.IsSuccess(), commit.GetIssues().ToString());
-            test.Write(unread[partition], partition);
-            ends[partition] = consumed.size() + unread[partition].size();
-        }
-
-        mirrorReader.Pause(laggingPartition);
-        Y_DEFER { mirrorReader.Resume(); };
-        test.Start("[::1]");
-        test.Source.GetRuntime().GetAppData().FeatureFlags.SetEnableClientModifications(false);
-
-        for (ui32 partition = 0; partition < laggingPartition; ++partition) {
-            test.WaitForOffsets(ends[partition], partition + 1, partition);
-        }
-        test.CheckBacklog(0, ends[laggingPartition], laggingPartition);
-        mirrorReader.Resume();
-        test.WaitForOffsets(ends[laggingPartition], laggingPartition + 1, laggingPartition);
-
-        test.Done();
-        test.WaitMirror(false);
-        for (ui32 partition = 0; partition < partitionCount; ++partition) {
-            test.ReadDestinationAsConsumer(unread[partition], partition + 1, partition);
-            const auto commit = test.CommitDestinationConsumerOffset(ends[partition], partition);
-            UNIT_ASSERT_C(commit.IsSuccess(), commit.GetIssues().ToString());
-
-            const TVector<TString> local = {TStringBuilder() << "local-" << partition};
-            test.WriteDestination(local, partition);
-            test.ReadDestinationAsConsumer(local, ends[partition], partition);
-        }
-    }
-
->>>>>>> 1fc3d8afb02 ([KIKIMR-27955] Support switchover for standalone topics (#61599))
     Y_UNIT_TEST(DrainsBurstBacklog) {
         TMirrorReaderFactory mirrorReader;
         TTopicMirroringFixture test("[::1]", false, &mirrorReader);

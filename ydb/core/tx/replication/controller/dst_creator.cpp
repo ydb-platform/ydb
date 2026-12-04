@@ -8,12 +8,8 @@
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/cms/console/configs_dispatcher.h>
-<<<<<<< HEAD
 #include <ydb/core/persqueue/public/schema/schema_propose.h>
-=======
-#include <ydb/core/persqueue/public/schema/schema.h>
 #include <ydb/core/persqueue/public/utils.h>
->>>>>>> 1fc3d8afb02 ([KIKIMR-27955] Support switchover for standalone topics (#61599))
 #include <ydb/core/protos/console_config.pb.h>
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/protos/replication.pb.h>
@@ -1209,13 +1205,8 @@ IActor* CreateDstTopicCreator(const TActorId& parent, ui64 schemeShardId, const 
         TTopicMirrorSettings&& topicMirror, bool switchover)
 {
     return new TDstCreator(parent, schemeShardId, proxy, pathId, rid, tid, TReplication::ETargetKind::Topic,
-<<<<<<< HEAD
-        srcPath, dstPath, EReplicationMode::ReadOnly, EConsistencyLevel::Row, database, true,
-        TReplication::EState::Ready, false, std::move(topicMirror));
-=======
         srcPath, dstPath, EReplicationMode::ReadOnly, EConsistencyLevel::Row, database, !switchover,
-        TReplication::EState::Ready, switchover, std::move(topicMirror), {}, {});
->>>>>>> 1fc3d8afb02 ([KIKIMR-27955] Support switchover for standalone topics (#61599))
+        TReplication::EState::Ready, switchover, std::move(topicMirror));
 }
 
 }

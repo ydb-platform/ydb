@@ -1,5 +1,6 @@
 #include "table_digest.h"
 
+#include <ydb/core/scheme/scheme_type_info.h>
 #include <ydb/library/table_digest/json_document.h>
 
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
@@ -105,9 +106,13 @@ struct TAccumulator::TImpl {
     members.reserve(ColumnOrder.size());
     for (const size_t index : ColumnOrder) {
       const auto &column = columns[index];
-      Y_ENSURE(
-          NScheme::NTypeIds::IsYqlType(column.Type.GetTypeId()),
-          "Unsupported TableDigest cell type: " << column.Type.GetTypeId());
+      if (!NScheme::NTypeIds::IsYqlType(column.Type.GetTypeId())) {
+        const auto typeName = NScheme::TypeName(column.Type);
+        ythrow yexception()
+            << "Unsupported table checksum column '" << column.Name << "' of type '"
+            << (typeName.empty() ? ToString(column.Type.GetTypeId()) : typeName)
+            << "'";
+      }
       NMiniKQL::TType *type;
       if (column.Type.GetTypeId() == NScheme::NTypeIds::Decimal) {
         const auto &decimal = column.Type.GetDecimalType();

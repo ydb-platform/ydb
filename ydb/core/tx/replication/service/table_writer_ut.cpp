@@ -486,66 +486,41 @@ Y_UNIT_TEST_SUITE(LocalTableWriter) {
     }
 
     Y_UNIT_TEST(WaitTxIds) {
-        class TMockWorker: public TActor<TMockWorker> {
-            void Handle(TEvWorker::TEvHandshake::TPtr& ev) {
-                if (ev->Sender == Edge) {
-                    ev->Sender = SelfId();
-                    Send(ev->Forward(Writer));
-                } else {
-                    Send(ev->Forward(Edge));
-                }
-            }
-
-            void Handle(TEvService::TEvGetTxId::TPtr& ev) {
-                Send(ev->Forward(Edge));
-            }
-
-            void Handle(TEvWorker::TEvPoll::TPtr& ev) {
-                UNIT_ASSERT(++Polls < 2);
-                Send(ev->Forward(Edge));
-            }
-
-        public:
-            explicit TMockWorker(const TActorId& writer, const TActorId& edge)
-                : TActor(&TThis::StateWork)
-                , Writer(writer)
-                , Edge(edge)
+        struct TObservedWriter : TTestDecorator {
+            TObservedWriter(THolder<IActor> writer, TVector<bool>& pollsAfterSecondAssignment)
+                : TTestDecorator(std::move(writer))
+                , PollsAfterSecondAssignment(pollsAfterSecondAssignment)
             {}
 
-            STATEFN(StateWork) {
-                switch (ev->GetTypeRewrite()) {
-                    hFunc(TEvWorker::TEvHandshake, Handle);
-                    hFunc(TEvService::TEvGetTxId, Handle);
-                    hFunc(TEvWorker::TEvPoll, Handle);
+            bool SecondAssignmentReceived = false;
+            TVector<bool>& PollsAfterSecondAssignment;
+
+            bool DoBeforeReceiving(TAutoPtr<IEventHandle>& ev, const TActorContext&) override {
+                if (ev->GetTypeRewrite() == TEvService::TEvTxIdResult::EventType) {
+                    for (const auto& assignment : ev->Get<TEvService::TEvTxIdResult>()->Record.GetVersionTxIds()) {
+                        if (assignment.GetTxId() == 2) {
+                            SecondAssignmentReceived = true;
+                        }
+                    }
                 }
+                return true;
             }
 
-        private:
-            const TActorId Writer;
-            const TActorId Edge;
-            ui32 Polls = 0;
+            bool DoBeforeSending(TAutoPtr<IEventHandle>& ev) override {
+                if (ev->GetTypeRewrite() == TEvWorker::TEvPoll::EventType) {
+                    PollsAfterSecondAssignment.push_back(SecondAssignmentReceived);
+                }
+                return true;
+            }
         };
 
-        TEnv env;
-        env.GetRuntime().SetLogPriority(NKikimrServices::REPLICATION_SERVICE, NLog::PRI_DEBUG);
+        TVector<bool> pollsAfterSecondAssignment;
+        TEnv env(true, ERuntimeMode::Simulated);
+        CreateConsistentTable(env);
+        const auto writer = env.GetRuntime().Register(new TObservedWriter(THolder<IActor>(CreateLocalTableWriter(
+            "/Root", env.GetPathId("/Root/Table"), EWriteMode::Consistent)), pollsAfterSecondAssignment));
 
-        env.CreateTable("/Root", *MakeTableDescription(TTestTableDescription{
-            .Name = "Table",
-            .KeyColumns = {"key"},
-            .Columns = {
-                {.Name = "key", .Type = "Uint32"},
-                {.Name = "value", .Type = "Utf8"},
-            },
-            .ReplicationConfig = TTestTableDescription::TReplicationConfig{
-                .Mode = TTestTableDescription::TReplicationConfig::MODE_READ_ONLY,
-                .ConsistencyLevel = TTestTableDescription::TReplicationConfig::CONSISTENCY_LEVEL_GLOBAL,
-            },
-        }));
-
-        auto writer = env.GetRuntime().Register(CreateLocalTableWriter("/Root", env.GetPathId("/Root/Table"), EWriteMode::Consistent));
-        auto worker = env.GetRuntime().Register(new TMockWorker(writer, env.GetSender()));
-
-        env.Send<TEvWorker::TEvHandshake>(worker, new TEvWorker::TEvHandshake());
+        env.Send<TEvWorker::TEvHandshake>(writer, new TEvWorker::TEvHandshake());
         env.Send<TEvService::TEvGetTxId>(writer, new TEvWorker::TEvData(0, "TestSource", {
             TRecord(1, R"({"key":[1], "update":{"value":"10"}, "ts":[1,0]})"),
             TRecord(2, R"({"key":[2], "update":{"value":"20"}, "ts":[11,0]})"),
@@ -553,10 +528,17 @@ Y_UNIT_TEST_SUITE(LocalTableWriter) {
         env.SendAsync(writer, MakeTxIdResult({
             {TRowVersion(10, 0), 1},
         }));
-        Sleep(TDuration::Seconds(1));
+        // Let the first record finish while the second record is still waiting for its tx id.
+        TDispatchOptions options;
+        options.FinalEvents.emplace_back([&](IEventHandle& ev) {
+            return ev.GetRecipientRewrite() == writer
+                && ev.GetTypeRewrite() == NChangeExchange::TEvChangeExchange::TEvRemoveRecords::EventType;
+        });
+        env.GetRuntime().DispatchEvents(options);
         env.Send<TEvWorker::TEvPoll>(writer, MakeTxIdResult({
             {TRowVersion(20, 0), 2},
         }));
+        UNIT_ASSERT_VALUES_EQUAL(pollsAfterSecondAssignment, TVector<bool>({true}));
     }
 
     Y_UNIT_TEST(DataAlongWithHeartbeat) {

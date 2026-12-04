@@ -1122,7 +1122,8 @@ namespace NActors {
             return notice;
         };
 
-        LOG_NOTICE_SOURCELESS(ctx, NActorsServices::INTERCONNECT, "[YDBE-02001] %s", makeNotice().data());
+        YDB_LOG_NOTICE_CTX(ctx, "[YDBE-02001]",
+            {"notice", makeNotice()});
     }
 
     void TInterconnectProxyTCP::AppendSuppressedErrorStateLogs(TStringBuilder& stream, ui64 globalSuppressed, ui64 perPeerSuppressed) const {
@@ -1179,7 +1180,8 @@ namespace NActors {
                     AppendHandshakeFailDebugInfo(notice, "ICP32", explanation);
                     return notice;
                 };
-                LOG_NOTICE_SOURCELESS(ctx, NActorsServices::INTERCONNECT, "[YDBE-02001] %s", makeNotice().data());
+                YDB_LOG_NOTICE_CTX(ctx, "[YDBE-02001]",
+                    {"notice", makeNotice()});
 
                 YDB_LOG_DEBUG_COMP(::NActorsServices::INTERCONNECT, "Transit to hold-by-error state",
                     {"logPrefix", LogPrefix},

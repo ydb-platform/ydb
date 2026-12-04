@@ -596,6 +596,123 @@ Y_UNIT_TEST_SUITE(TSchemeShardInfoTypesTest) {
             expected.DebugString());
     }
 
+    Y_UNIT_TEST_FLAG(DefaultTierCodecMergingIsOrderIndependent, CodecThroughTier) {
+        using namespace NKikimrSchemeOp;
+        TTieringPolicyTestEnv env;
+        env.Runtime.GetAppData().FeatureFlags.SetEnableRowTableZstdCompression(true);
+        auto table = MakeTieringPolicyTable();
+        auto* config = table.MutablePartitionConfig();
+        config->ClearTiers();
+        config->ClearTieringPolicy();
+        auto* originalFamily = config->AddColumnFamilies();
+        originalFamily->SetId(0);
+        originalFamily->SetColumnCodec(ColumnCodecZSTD);
+        originalFamily->SetColumnCodecLevel(7);
+        originalFamily->SetColumnCache(ColumnCacheEver);
+        originalFamily->MutableStorageConfig()->MutableExternal()->SetPreferredPoolKind("external-pool");
+        auto prepared = env.Prepare(table);
+        UNIT_ASSERT_C(prepared, env.Error);
+        TTableInfo::TPtr source(new TTableInfo(std::move(*prepared)));
+        auto lz4Table = table;
+        lz4Table.MutablePartitionConfig()->MutableColumnFamilies(0)->SetColumnCodec(ColumnCodecLZ4);
+        lz4Table.MutablePartitionConfig()->MutableColumnFamilies(0)->ClearColumnCodecLevel();
+        prepared = env.Prepare(lz4Table);
+        UNIT_ASSERT_C(prepared, env.Error);
+        TTableInfo::TPtr lz4Source(new TTableInfo(std::move(*prepared)));
+
+        enum class ECase {
+            SplitLz4, CombinedLz4, SplitZstd, CombinedZstd, InheritedLevel,
+            CodecConflict, LevelConflict, InvalidLevel, MissingCodec,
+        };
+        for (const bool alter : {false, true}) {
+            for (const auto test : {ECase::SplitLz4, ECase::CombinedLz4, ECase::SplitZstd,
+                    ECase::CombinedZstd, ECase::InheritedLevel, ECase::CodecConflict,
+                    ECase::LevelConflict, ECase::InvalidLevel, ECase::MissingCodec}) {
+                auto request = alter ? TTableDescription{} : table;
+                request.SetName("Table");
+                auto* changes = request.MutablePartitionConfig();
+                auto* family = alter ? changes->AddColumnFamilies() : changes->MutableColumnFamilies(0);
+                family->SetId(0);
+                family->ClearColumnCodec();
+                family->ClearColumnCodecLevel();
+                auto* tier = changes->AddTiers()->MutableFamily();
+                tier->SetName("default");
+                tier->MutableStorageConfig()->MutableData()->SetPreferredPoolKind("data-pool");
+                auto* codec = CodecThroughTier ? tier : family;
+                auto* level = CodecThroughTier ? family : tier;
+                EColumnCodec expectedCodec = ColumnCodecLZ4;
+                const char* expectedError = nullptr;
+                switch (test) {
+                    case ECase::SplitLz4:
+                        codec->SetColumnCodec(ColumnCodecLZ4);
+                        level->SetColumnCodecLevel(4);
+                        break;
+                    case ECase::CombinedLz4:
+                        codec->SetColumnCodec(ColumnCodecLZ4);
+                        codec->SetColumnCodecLevel(4);
+                        break;
+                    case ECase::SplitZstd:
+                        codec->SetColumnCodec(ColumnCodecZSTD);
+                        level->SetColumnCodecLevel(4);
+                        expectedCodec = ColumnCodecZSTD;
+                        break;
+                    case ECase::CombinedZstd:
+                        codec->SetColumnCodec(ColumnCodecZSTD);
+                        codec->SetColumnCodecLevel(4);
+                        expectedCodec = ColumnCodecZSTD;
+                        break;
+                    case ECase::InheritedLevel:
+                        codec->SetColumnCodec(ColumnCodecLZ4);
+                        break;
+                    case ECase::CodecConflict:
+                        codec->SetColumnCodec(ColumnCodecZSTD);
+                        level->SetColumnCodec(ColumnCodecLZ4);
+                        expectedError = "Conflicting settings for the default tier and the default column family";
+                        break;
+                    case ECase::LevelConflict:
+                        codec->SetColumnCodec(ColumnCodecZSTD);
+                        family->SetColumnCodecLevel(4);
+                        tier->SetColumnCodecLevel(5);
+                        expectedError = "Conflicting settings for the default tier and the default column family";
+                        break;
+                    case ECase::InvalidLevel:
+                        codec->SetColumnCodec(ColumnCodecZSTD);
+                        level->SetColumnCodecLevel(-1);
+                        expectedError = "COMPRESSION_LEVEL for ZSTD must be in range";
+                        break;
+                    case ECase::MissingCodec:
+                        level->SetColumnCodecLevel(4);
+                        expectedError = "COMPRESSION_LEVEL is supported only for ZSTD compression";
+                        break;
+                }
+                const TTableInfo::TPtr previous = alter
+                    ? (test == ECase::MissingCodec ? lz4Source : source) : TTableInfo::TPtr{};
+                const TString original = previous ? previous->PartitionConfig().SerializeAsString() : TString();
+                const auto result = env.Prepare(request, previous);
+                if (expectedError) {
+                    UNIT_ASSERT(!result);
+                    UNIT_ASSERT_STRING_CONTAINS(env.Error, expectedError);
+                } else {
+                    UNIT_ASSERT_C(result, env.Error);
+                    const auto* merged = FindIfPtr(result->PartitionConfigFull().GetColumnFamilies(),
+                        [](const auto& value) { return value.GetId() == 0; });
+                    UNIT_ASSERT(merged);
+                    UNIT_ASSERT_VALUES_EQUAL(merged->GetColumnCodec(), expectedCodec);
+                    UNIT_ASSERT_VALUES_EQUAL(merged->HasColumnCodecLevel(), expectedCodec == ColumnCodecZSTD);
+                    if (expectedCodec == ColumnCodecZSTD) {
+                        UNIT_ASSERT_VALUES_EQUAL(merged->GetColumnCodecLevel(), 4);
+                    }
+                    UNIT_ASSERT_VALUES_EQUAL(merged->GetColumnCache(), ColumnCacheEver);
+                    UNIT_ASSERT_VALUES_EQUAL(merged->GetStorageConfig().GetExternal().GetPreferredPoolKind(), "external-pool");
+                    UNIT_ASSERT_VALUES_EQUAL(merged->GetStorageConfig().GetData().GetPreferredPoolKind(), "data-pool");
+                }
+                if (previous) {
+                    UNIT_ASSERT_VALUES_EQUAL(previous->PartitionConfig().SerializeAsString(), original);
+                }
+            }
+        }
+    }
+
     Y_UNIT_TEST(OrdinaryFamiliesCannotUseTheNamedTierMarker) {
         TTieringPolicyTestEnv env;
         auto table = MakeTieringPolicyTable();

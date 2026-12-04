@@ -1104,22 +1104,22 @@ Y_UNIT_TEST_SUITE(TPartLayoutLoader) {
         }
     }
 
-    Y_UNIT_TEST_TWIN(VersionedGroupIndexPlacement, Legacy) {
+    void CheckVersionedGroupIndexPlacement(bool legacy) {
         for (bool zstd : { false, true }) {
-            const ui32 evolution = Legacy ? (zstd ? 32u : 31u) : 33u;
+            const ui32 evolution = legacy ? (zstd ? 32u : 31u) : 33u;
             for (bool keyInDescriptor : { false, true }) {
                 const TPartLayout layout{
                     .SeparateDescriptorCollection = true,
                     .KeyIndexInDescriptor = keyInDescriptor,
                     .GroupIndexesInDescriptor = false,
-                    .LegacyGroupIndexPlacement = Legacy,
+                    .LegacyGroupIndexPlacement = legacy,
                 };
                 for (auto index : AllIndexes) {
                     const auto message = TStringBuilder() << Describe(layout, index) << " evolution " << evolution;
                     // The fixture uses the actual pre-33 placement, not just an old ABI label on new pages.
                     // Below, collection numbers are checked independently of the shared slot mapper.
                     const auto bundlePart = WriteBundlePart(layout, index, [=](NProto::TRoot& root) {
-                        if (Legacy) {
+                        if (legacy) {
                             root.MutableEvol()->SetHead(evolution);
                         }
                     }, false, [=](NPage::TConf& conf) {
@@ -1131,7 +1131,7 @@ Y_UNIT_TEST_SUITE(TPartLayoutLoader) {
                     });
                     const auto root = ReadBundleRoot(bundlePart);
                     UNIT_ASSERT_VALUES_EQUAL_C(root.GetEvol().GetTail(), evolution, message);
-                    if (Legacy) {
+                    if (legacy) {
                         UNIT_ASSERT_VALUES_EQUAL(root.GetEvol().GetHead(), evolution);
                     } else {
                         // Readers with a maximum ABI of 32 must reject this layout before accessing pages.
@@ -1147,7 +1147,7 @@ Y_UNIT_TEST_SUITE(TPartLayoutLoader) {
                             }
                         }
                         const bool expected = slot == (keyInDescriptor ? 0u : 1u)
-                            || (Legacy ? slot >= 2 : slot == 1);
+                            || (legacy ? slot >= 2 : slot == 1);
                         UNIT_ASSERT_VALUES_EQUAL_C(indexes > 0, expected, message << " slot " << slot);
                     }
                     for (bool readV2 : { false, true }) {
@@ -1163,14 +1163,14 @@ Y_UNIT_TEST_SUITE(TPartLayoutLoader) {
                         UNIT_ASSERT_VALUES_EQUAL(partView->HistoricGroupsCount, 3u);
                         for (ui32 group : xrange(3)) {
                             const ui32 indexSlot = group == 0 ? (keyInDescriptor ? 0u : 1u)
-                                : (Legacy ? group + 1 : 1u);
+                                : (legacy ? group + 1 : 1u);
                             UNIT_ASSERT_VALUES_EQUAL_C(partView->IndexSlot(NPage::TGroupId(group)), indexSlot, message);
                             UNIT_ASSERT_VALUES_EQUAL_C(partView->IndexSlot(NPage::TGroupId(group, true)), indexSlot, message);
                         }
                         if (index == EIndex::V2WithV1Shadow) {
                             for (ui32 slot : xrange(4)) {
                                 const bool hasIndex = slot == (keyInDescriptor ? 0u : 1u)
-                                    || (Legacy ? slot >= 2 : slot == 1);
+                                    || (legacy ? slot >= 2 : slot == 1);
                                 UNIT_ASSERT_VALUES_EQUAL_C(
                                     partView->GetPageCollection(slot)->SkipBTreeIndexV1Shadow(), readV2 && hasIndex, message);
                             }
@@ -1180,6 +1180,14 @@ Y_UNIT_TEST_SUITE(TPartLayoutLoader) {
                 }
             }
         }
+    }
+
+    Y_UNIT_TEST(LegacyGroupIndexPlacement31And32) {
+        CheckVersionedGroupIndexPlacement(true);
+    }
+
+    Y_UNIT_TEST(SharedGroupIndexPlacement33) {
+        CheckVersionedGroupIndexPlacement(false);
     }
 
     Y_UNIT_TEST(WrongPageCollectionsCount) {

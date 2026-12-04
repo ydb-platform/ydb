@@ -53,7 +53,10 @@ ui64 GetFailProbability() {
     return result;
 }
 
-bool ShouldFailOnLegacyInvalidRegexp(const std::string_view regexp) {
+bool ShouldFailOnInvalidRegexp(const std::string_view regexp, NYql::TLangVersion currentLangVersion) {
+    if (currentLangVersion >= NYql::NFeature::ValidateRegexp.MinLangVer) {
+        return true;
+    }
     THashType hash = GetStringHash(regexp) % 100;
     static ui64 FailProbability = GetFailProbability();
     return hash < FailProbability;
@@ -123,14 +126,13 @@ public:
             EMode mode,
             const TOptionsSchema& optionsSchema,
             TSourcePosition pos,
-            NYql::TLangVersion currentLangVersion,
-            TRegexpGroups regexpGroups = TRegexpGroups(),
-            bool validateRegexp = false)
+            NYql::TLangVersion currentlangVersion,
+            TRegexpGroups regexpGroups = TRegexpGroups())
             : Mode_(mode)
             , OptionsSchema_(optionsSchema)
             , Pos_(pos)
             , RegexpGroups_(std::move(regexpGroups))
-            , ValidateRegexp_(validateRegexp || currentLangVersion >= NYql::NFeature::ValidateRegexp.MinLangVer)
+            , CurrentLangVersion_(currentlangVersion)
         {
         }
 
@@ -147,14 +149,14 @@ public:
                     posix,
                     OptionsSchema_,
                     Pos_,
-                    ValidateRegexp_));
+                    CurrentLangVersion_));
         }
 
         EMode Mode_;
         const TOptionsSchema OptionsSchema_;
         TSourcePosition Pos_;
         const TRegexpGroups RegexpGroups_;
-        bool ValidateRegexp_;
+        NYql::TLangVersion CurrentLangVersion_;
     };
 
     static const TStringRef& Name(EMode mode) {
@@ -190,12 +192,13 @@ public:
         bool posix,
         const TOptionsSchema& optionsSchema,
         TSourcePosition pos,
-        bool validateRegexp)
+        NYql::TLangVersion currentLangVersion)
         : RegexpGroups_(regexpGroups)
         , Mode_(mode)
         , Captured_()
         , OptionsSchema_(optionsSchema)
         , Pos_(pos)
+        , CurrentLangVersion_(currentLangVersion)
     {
         try {
             auto patternValue = runConfig.GetElement(0);
@@ -205,7 +208,7 @@ public:
             RE2::Options options = ExtractOptions(pattern, optionsValue, OptionsSchema_, posix);
             Regexp_ = std::make_unique<RE2>(StringPiece(pattern.data(), pattern.size()), options);
 
-            if (!Regexp_->ok() && (validateRegexp || ShouldFailOnLegacyInvalidRegexp(pattern))) {
+            if (!Regexp_->ok() && ShouldFailOnInvalidRegexp(pattern, CurrentLangVersion_)) {
                 throw yexception() << FormatRegexpError(*Regexp_);
             }
 
@@ -304,6 +307,7 @@ private:
     std::unique_ptr<StringPiece[]> Captured_; // NOLINT(modernize-avoid-c-arrays)
     const TOptionsSchema OptionsSchema_;
     TSourcePosition Pos_;
+    NYql::TLangVersion CurrentLangVersion_;
 
     TUnboxedValue BuildEmptyStruct(const IValueBuilder* valueBuilder) const {
         TUnboxedValue* items = nullptr;
@@ -538,9 +542,6 @@ TType* MakeRunConfigType(IFunctionTypeInfoBuilder& builder, TType* optOptionsStr
     return builder.Tuple()->Add<char*>().Add(optOptionsStructType).Build();
 }
 
-// Generated-column LIKE uses the same matcher with fixed invalid-pattern behavior.
-constexpr auto MatchWithValidation = TStringRef::Of("MatchWithValidation");
-
 template <bool posix>
 class TRe2Module: public IUdfModule {
 public:
@@ -553,9 +554,6 @@ public:
 
     void GetAllFunctions(IFunctionsSink& sink) const final {
         sink.Add(TRe2Udf::Name(TRe2Udf::EMode::MATCH));
-        if constexpr (!posix) {
-            sink.Add(MatchWithValidation);
-        }
         sink.Add(TRe2Udf::Name(TRe2Udf::EMode::GREP));
         auto capture = sink.Add(TRe2Udf::Name(TRe2Udf::EMode::CAPTURE));
         capture->SetTypeAwareness();
@@ -609,8 +607,7 @@ public:
         auto optOptionsStructType = builder.Optional()->Item(optionsSchema.StructType).Build();
 
         bool typesOnly = (flags & TFlags::TypesOnly);
-        const bool validateMatch = !posix && MatchWithValidation == name;
-        bool isMatch = validateMatch || TRe2Udf::Name(TRe2Udf::EMode::MATCH) == name;
+        bool isMatch = (TRe2Udf::Name(TRe2Udf::EMode::MATCH) == name);
         bool isGrep = (TRe2Udf::Name(TRe2Udf::EMode::GREP) == name);
         bool isCapture = (TRe2Udf::Name(TRe2Udf::EMode::CAPTURE) == name);
         bool isReplace = (TRe2Udf::Name(TRe2Udf::EMode::REPLACE) == name);
@@ -623,8 +620,7 @@ public:
 
             if (!typesOnly) {
                 const auto mode = isMatch ? TRe2Udf::EMode::MATCH : TRe2Udf::EMode::GREP;
-                builder.Implementation(new TRe2Udf::TFactory<posix>(
-                    mode, optionsSchema, builder.GetSourcePosition(), builder.GetCurrentLangVer(), TRegexpGroups{}, validateMatch));
+                builder.Implementation(new TRe2Udf::TFactory<posix>(mode, optionsSchema, builder.GetSourcePosition(), builder.GetCurrentLangVer()));
             }
         } else if (isCapture) {
             TRegexpGroups groups;

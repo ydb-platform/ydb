@@ -10,7 +10,6 @@
 #include <yql/essentials/minikql/computation/mkql_computation_list_adapter.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 
-#include <bit>
 #include <cfloat>
 #include <utility>
 
@@ -645,35 +644,6 @@ Y_UNIT_TEST_LLVM(TestAggrMinMaxFloats) {
 
     UNIT_ASSERT(!iterator.Next(item));
     UNIT_ASSERT(!iterator.Next(item));
-}
-
-Y_UNIT_TEST_LLVM(TestAggrMinMaxKeepsLeftNaNPayload) {
-    const auto check = []<typename TFloat, typename TBits>(TBits firstBits, TBits secondBits) {
-        TSetup<LLVM> setup;
-        auto& pb = *setup.PgmBuilder;
-
-        const auto first = std::bit_cast<TFloat>(firstBits);
-        const auto second = std::bit_cast<TFloat>(secondBits);
-        const auto list = NTest::ConvertValueToLiteralNode(pb, TVector<std::tuple<TFloat, TFloat>>{{first, second}, {second, first}});
-        const auto result = pb.Map(list, [&](TRuntimeNode item) {
-            const auto left = pb.Nth(item, 0);
-            const auto right = pb.Nth(item, 1);
-            return pb.NewTuple({pb.AggrMin(left, right), pb.AggrMax(left, right)});
-        });
-
-        const auto graph = setup.BuildGraph(result);
-        const auto iterator = graph->GetValue().GetListIterator();
-        NUdf::TUnboxedValue item;
-        for (const auto expected : {firstBits, secondBits}) {
-            UNIT_ASSERT(iterator.Next(item));
-            UNIT_ASSERT_VALUES_EQUAL(std::bit_cast<TBits>(item.GetElement(0).Get<TFloat>()), expected);
-            UNIT_ASSERT_VALUES_EQUAL(std::bit_cast<TBits>(item.GetElement(1).Get<TFloat>()), expected);
-        }
-        UNIT_ASSERT(!iterator.Next(item));
-    };
-
-    check.template operator()<float>(ui32{0x7fc00001}, ui32{0x7fc00002});
-    check.template operator()<double>(ui64{0x7ff8000000000001}, ui64{0x7ff8000000000002});
 }
 
 Y_UNIT_TEST_LLVM(TestUuidMinMax) {

@@ -1,12 +1,15 @@
 #include "row_expression_pg_determinism.h"
 
+#include <library/cpp/resource/resource.h>
 #include <ydb/core/kqp/common/pg_policy/pg_policy.h>
 #include <yql/essentials/ast/yql_expr.h>
 #include <yql/essentials/core/expr_nodes/yql_expr_nodes.h>
+#include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/core/yql_expr_type_annotation_pg.h>
 #include <yql/essentials/parser/pg_catalog/catalog.h>
 
 #include <util/generic/hash_set.h>
+#include <util/string/builder.h>
 #include <util/string/cast.h>
 
 #include <algorithm>
@@ -14,8 +17,68 @@
 namespace NYql {
 namespace {
 
+ui32 ReadImmutableOid(TStringBuf entry) {
+    ui32 oid = 0;
+    // pg_proc.h uses BKI_DEFAULT(i) for omitted provolatile fields.
+    while (!entry.empty()) {
+        entry.Skip(entry.find_first_not_of(" ,\n\r\t"));
+        if (entry.StartsWith('}')) {
+            return oid;
+        }
+
+        const auto key = entry.NextTok(" => '");
+        size_t end = 0;
+        while (end < entry.size() && entry[end] != '\'') {
+            end += entry[end] == '\\' ? 2 : 1;
+        }
+        if (end >= entry.size()) {
+            return 0;
+        }
+
+        const auto value = entry.Head(end);
+        if (key == "oid" && !TryFromString(value, oid)) {
+            return 0;
+        }
+        if (key == "provolatile" && value != "i") {
+            return 0;
+        }
+        entry.Skip(end + 1);
+    }
+    return 0;
+}
+
+THashSet<ui32> LoadImmutableProcIds() {
+    // Use the same embedded PostgreSQL catalog as NPg::LookupProc. The public
+    // procedure descriptor and the planner compatibility layer omit volatility.
+    TString data;
+    if (!NResource::FindExact("pg_proc.dat", &data)) {
+        return {};
+    }
+
+    THashSet<ui32> result;
+    TStringBuf entries(data);
+    entries.NextTok("\n{ ");
+    while (!entries.empty()) {
+        if (const auto oid = ReadImmutableOid(entries.NextTok("\n{ "))) {
+            result.insert(oid);
+        }
+    }
+    return result;
+}
+
+bool IsImmutableBuiltinProc(const NPg::TProcDesc& proc) {
+    static const auto immutable = LoadImmutableProcIds();
+    // These output procedures consult bytea_output or extra_float_digits.
+    return !proc.ExtensionIndex && proc.Lang == NPg::LangInternal && immutable.contains(proc.ProcId)
+        && proc.Src != "byteaout" && proc.Src != "float4out" && proc.Src != "float8out";
+}
+
+bool IsImmutableScalarProc(const NPg::TProcDesc& proc) {
+    return proc.Kind == NPg::EProcKind::Function && !proc.ReturnSet && IsImmutableBuiltinProc(proc);
+}
+
 bool IsImmutableProc(ui32 procId) {
-    return procId && NPg::IsImmutableBuiltinProc(NPg::LookupProc(procId));
+    return procId && IsImmutableBuiltinProc(NPg::LookupProc(procId));
 }
 
 bool IsTrustedPgType(const NPg::TTypeDesc& type) {
@@ -86,8 +149,8 @@ bool IsImmutableCast(ui32 sourceId, ui32 targetId, bool hasTypeMod) {
     }
 
     if (sourceArray != targetArray) {
-        return sourceArray ? NPg::IsImmutableBuiltinProc(NPg::LookupProc("array_out", {0}))
-                           : NPg::IsImmutableBuiltinProc(NPg::LookupProc("array_in", {0, 0, 0}));
+        return sourceArray ? IsImmutableBuiltinProc(NPg::LookupProc("array_out", {0}))
+                           : IsImmutableBuiltinProc(NPg::LookupProc("array_in", {0, 0, 0}));
     }
     return sourceElement.Category == 'S' || sourceId == NPg::UnknownOid
         ? IsImmutableProc(targetElement.InFuncId) : IsImmutableProc(sourceElement.OutFuncId);
@@ -224,6 +287,77 @@ bool IsRowPgScalarCallable(const TExprNode& node) {
         "PgAnyResolvedOp", "PgAllResolvedOp"});
 }
 
+std::optional<IGraphTransformer::TStatus> CheckRowPgCallBeforeAnnotation(
+    const TExprNode& node, TExprContext& ctx, TStringBuf columnName)
+{
+    const bool resolved = node.IsCallable({"PgResolvedCall", "PgResolvedCallCtx"});
+    if (!resolved && !node.IsCallable("PgCall")) {
+        return {};
+    }
+
+    const size_t argsStart = resolved ? 3 : 2;
+    if (node.ChildrenSize() < argsStart || !node.Head().IsAtom() || !node.Child(argsStart - 1)->IsList()) {
+        return {};
+    }
+
+    const auto name = node.Head().Content();
+    try {
+        const NPg::TProcDesc* proc;
+        if (resolved) {
+            ui32 oid = 0;
+            if (!node.Child(1)->IsAtom() || !TryFromString(node.Child(1)->Content(), oid)) {
+                return {};
+            }
+            proc = &NPg::LookupProc(oid);
+        } else {
+            TVector<ui32> argTypes;
+            argTypes.reserve(node.ChildrenSize() - argsStart);
+            for (size_t i = argsStart; i < node.ChildrenSize(); ++i) {
+                const auto& arg = *node.Child(i);
+                ui32 type;
+                bool convertToPg;
+                bool isUniversal;
+                if (!ExtractPgType(arg.GetTypeAnn(), type, convertToPg, arg.Pos(), ctx, isUniversal)) {
+                    return IGraphTransformer::TStatus::Error;
+                }
+                if (isUniversal) {
+                    return {};
+                }
+                argTypes.push_back(type);
+            }
+            // PgCallWrapper uses this resolution before it can substitute a
+            // SQL-language procedure body and discard the source call.
+            const auto resolution = NPg::LookupProcWithCasts(TString(name), argTypes);
+            const auto* matched = std::get_if<const NPg::TProcDesc*>(&resolution);
+            if (!matched) {
+                return {};
+            }
+            proc = *matched;
+        }
+
+        const auto settings = node.Child(argsStart - 1)->Children();
+        const bool range = std::any_of(settings.begin(), settings.end(), [](const auto& setting) {
+            return setting->IsList() && setting->ChildrenSize() && setting->Head().IsAtom("range");
+        });
+        if (!range && !node.IsCallable("PgResolvedCallCtx") && IsImmutableScalarProc(*proc)) {
+            return {};
+        }
+    } catch (const yexception&) {
+        // Let the standard callable annotator report resolution errors.
+        return {};
+    }
+
+    TStringBuilder message;
+    message << "Generated column";
+    if (!columnName.empty()) {
+        message << ' ' << columnName;
+    }
+    message << " expression must be deterministic, but PostgreSQL function " << name
+        << " is not an immutable scalar function";
+    ctx.AddError(TIssue(ctx.GetPosition(node.Pos()), message));
+    return IGraphTransformer::TStatus::Error;
+}
+
 bool IsDeterministicRowPgOperation(const TExprNode& node) {
     if (!node.IsCallable()) {
         return true;
@@ -239,8 +373,7 @@ bool IsDeterministicRowPgOperation(const TExprNode& node) {
                 return false;
             }
             if (isCall) {
-                const auto& proc = NPg::LookupProc(oid);
-                return proc.Kind == NPg::EProcKind::Function && !proc.ReturnSet && NPg::IsImmutableBuiltinProc(proc);
+                return IsImmutableScalarProc(NPg::LookupProc(oid));
             }
             return IsImmutableOperator(NPg::LookupOper(oid));
         }
@@ -250,7 +383,7 @@ bool IsDeterministicRowPgOperation(const TExprNode& node) {
                 return false;
             }
             if (NPg::IsArrayType(type)) {
-                return NPg::IsImmutableBuiltinProc(NPg::LookupProc("array_in", {0, 0, 0}))
+                return IsImmutableBuiltinProc(NPg::LookupProc("array_in", {0, 0, 0}))
                     && IsImmutableProc(NPg::LookupType(type.ElementTypeId).InFuncId);
             }
             return IsImmutableProc(type.InFuncId);

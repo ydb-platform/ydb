@@ -54,10 +54,10 @@ struct TFloatAggrMax: public TSimpleArithmeticBinary<TType, TType, TType, TFloat
 #ifndef MKQL_DISABLE_CODEGEN
     static Value* Gen(Value* left, Value* right, const TCodegenContext&, BasicBlock*& block)
     {
-        const auto greater = CmpInst::Create(Instruction::FCmp, FCmpInst::FCMP_OGT, left, right, "greater", block);
-        const auto leftNaN = CmpInst::Create(Instruction::FCmp, FCmpInst::FCMP_UNO, left, left, "left_nan", block);
-        const auto keepLeft = BinaryOperator::CreateOr(greater, leftNaN, "keep_left", block);
-        return SelectInst::Create(keepLeft, left, right, "max", block);
+        const auto ugt = CmpInst::Create(Instruction::FCmp, FCmpInst::FCMP_UGT, left, right, "greater", block);
+        const auto ord = CmpInst::Create(Instruction::FCmp, FCmpInst::FCMP_ORD, ConstantFP::get(right->getType(), 0.0), right, "ordered", block);
+        const auto both = BinaryOperator::CreateAnd(ugt, ord, "and", block);
+        return SelectInst::Create(both, left, right, "max", block);
     }
 #endif
 };

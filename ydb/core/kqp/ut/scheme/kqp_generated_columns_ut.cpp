@@ -1811,6 +1811,8 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
 
     Y_UNIT_TEST_TWIN(LikeWithRe2IsRowDeterministic, Stored) {
         const char* mode = Stored ? "STORED" : "VIRTUAL";
+        auto config = GeneratedColumnsAppConfig();
+        config.MutableTableServiceConfig()->SetDefaultLangVer(NYql::MakeLangVersion(2025, 4));
         const TString ddl = TStringBuilder() << R"(
             CREATE TABLE TestTable (
                 k Int32 NOT NULL, s String, pattern String,
@@ -1823,9 +1825,19 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         TTestFixture fixture(ddl, R"(
             INSERT INTO TestTable (k, s, pattern) VALUES
                 (1, 'xidAAA-BBB000x', 'x_d%'), (2, 'other', 'n_%'), (3, NULL, '%');
-        )");
+        )", config);
         fixture.Check("SELECT k, matched, matched_ignore_case, matched_dynamic FROM TestTable ORDER BY k;",
             "[[1;[%true];[%true];[%true]];[2;[%false];[%false];[%false]];[3;#;#;#]]");
+    }
+
+    Y_UNIT_TEST_TWIN(LegacyLikeCannotUseEnvironmentDependentRegex, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        auto config = GeneratedColumnsAppConfig();
+        config.MutableTableServiceConfig()->SetDefaultLangVer(NYql::MakeLangVersion(2025, 1));
+        CheckGeneratedColumnsRejected({{
+            GeneratedColumnDDL("IF(s LIKE CAST(k AS String), k, 0)", "", mode),
+            "no determinism contract for UDF Re2.Match",
+        }}, config);
     }
 
     Y_UNIT_TEST_TWIN(LexicographicNextValueIsRowDeterministic, Stored) {
@@ -2400,6 +2412,34 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 PRIMARY KEY (k)
             );
         )", "DictKeys");
+    }
+
+    Y_UNIT_TEST_TWIN(GeneratedFloatAggregatesPreserveNanPayload, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        const TString ddl = TStringBuilder() << R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL, lhs Double, rhs Double,
+                minimum String GENERATED ALWAYS AS (ToBytes(YQL::AggrMin(lhs, rhs))) )" << mode << R"(,
+                maximum String GENERATED ALWAYS AS (ToBytes(YQL::AggrMax(lhs, rhs))) )" << mode << R"(,
+                list_minimum String GENERATED ALWAYS AS (ToBytes(ListMin(AsList(lhs, rhs)))) )" << mode << R"(,
+                list_maximum String GENERATED ALWAYS AS (ToBytes(ListMax(AsList(lhs, rhs)))) )" << mode << R"(,
+                PRIMARY KEY (k)
+            );
+        )";
+        TTestFixture fixture(ddl);
+        for (const auto* useLlvm : {"true", "false"}) {
+            const TString pragma = TStringBuilder() << "PRAGMA ydb.UseLlvm = \"" << useLlvm << "\";\n";
+            fixture.Exec(pragma + R"(
+                $first = FromBytes("\x01\x00\x00\x00\x00\x00\xf8\x7f", Double);
+                $second = FromBytes("\x02\x00\x00\x00\x00\x00\xf8\x7f", Double);
+                UPSERT INTO TestTable (k, lhs, rhs) VALUES (1, $first, $second), (2, $second, $first);
+            )");
+            fixture.Check(pragma + R"(
+                SELECT k, ToBytes(lhs) != ToBytes(rhs), minimum = ToBytes(lhs), maximum = ToBytes(lhs),
+                    list_minimum = ToBytes(lhs), list_maximum = ToBytes(lhs)
+                FROM TestTable ORDER BY k;
+            )", "[[1;[%true];[%true];[%true];[%true];[%true]];[2;[%true];[%true];[%true];[%true];[%true]]]");
+        }
     }
 
     Y_UNIT_TEST_TWIN(GeneratedStringAndDigestFunctionsAreRowLocal, Stored) {

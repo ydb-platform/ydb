@@ -275,9 +275,7 @@ public:
     void Add(NUdf::TUnboxedValue&& key, NUdf::TUnboxedValue&& payload) final {
         if constexpr (OptionalKey) {
             if (!key) {
-                if (!NullPayload_.has_value()) {
-                    NullPayload_.emplace(std::move(payload));
-                }
+                NullPayload_.emplace(std::move(payload));
                 return;
             }
         }
@@ -585,9 +583,7 @@ public:
     void Add(NUdf::TUnboxedValue&& key, NUdf::TUnboxedValue&& payload) final {
         if constexpr (OptionalKey) {
             if (!key) {
-                if (!NullPayload_.has_value()) {
-                    NullPayload_ = AddSmallValue(Pool_, PayloadPacker_->Pack(payload));
-                }
+                NullPayload_ = AddSmallValue(Pool_, PayloadPacker_->Pack(payload));
                 return;
             }
         }

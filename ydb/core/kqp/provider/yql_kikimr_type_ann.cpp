@@ -1,6 +1,7 @@
 #include "generated_column.h"
 #include "generated_column_rewrites.h"
 #include "row_expression_determinism.h"
+#include "row_expression_pg_determinism.h"
 #include "yql_kikimr_provider_impl.h"
 #include "yql_kikimr_settings.h"
 #include "yql_kikimr_type_ann_pg.h"
@@ -283,17 +284,19 @@ bool AnnotateGeneratedColumn(TExprNode::TPtr& lambda, TExprContext& ctx, TTypeAn
     bool disablePgCompatibility, TRowExpressionTypeChecks* typeChecks = nullptr, TStringBuf columnName = {})
 {
     const auto previousMode = typeCtx.GetDecimalConversionMode();
-    const bool requireImmutablePgCalls = typeCtx.RequireImmutablePgCalls;
     typeCtx.UpdateDecimalConversionMode(EDecimalConversionMode::WithCommonTypeFixup);
-    typeCtx.RequireImmutablePgCalls = true;
     Y_DEFER {
         typeCtx.UpdateDecimalConversionMode(previousMode);
-        typeCtx.RequireImmutablePgCalls = requireImmutablePgCalls;
     };
 
     auto annotate = [&](const TExprNode& node, TExprNode::TPtr& output, TExprContext& ctx)
         -> std::optional<IGraphTransformer::TStatus>
     {
+        if (!disablePgCompatibility) {
+            if (const auto status = CheckRowPgCallBeforeAnnotation(node, ctx, columnName)) {
+                return status;
+            }
+        }
         if (typeChecks) {
             if (const auto status = typeChecks->Annotate(node, output, ctx, typeCtx, columnName)) {
                 return status;

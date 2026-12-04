@@ -207,10 +207,9 @@ ERowUdfDeterminism ClassifyRowUdf(const TExprNode& node, const TTypeAnnotationCo
         return EContract::Unknown;
     }
 
-    const bool validatedMatch = module == "Re2" && function == "MatchWithValidation";
-    const bool regexp = validatedMatch || UsesRegexpRunConfig(module, function);
+    const bool regexp = UsesRegexpRunConfig(module, function);
     auto contract = FindContract(module, function);
-    if (validatedMatch || (regexp && types->LangVer >= NFeature::ValidateRegexp.MinLangVer)) {
+    if (regexp && types->LangVer >= NFeature::ValidateRegexp.MinLangVer) {
         // Older versions consult a process environment setting on invalid patterns.
         contract = EContract::Deterministic;
     }

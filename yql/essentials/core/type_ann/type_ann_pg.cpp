@@ -317,23 +317,6 @@ IGraphTransformer::TStatus PgCallWrapper(const TExprNode::TPtr& input, TExprNode
         return IGraphTransformer::TStatus::Repeat;
     }
 
-    const auto validateDeterminism = [&](const NPg::TProcDesc& proc) {
-        if (!ctx.Types.RequireImmutablePgCalls) {
-            return true;
-        }
-
-        if (!rangeFunction && !input->IsCallable("PgResolvedCallCtx") && !proc.ReturnSet
-            && proc.Kind == NPg::EProcKind::Function && NPg::IsImmutableBuiltinProc(proc))
-        {
-            return true;
-        }
-
-        ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(input->Pos()),
-            TStringBuilder() << "Generated column expression must be deterministic, but PostgreSQL function "
-                << proc.Name << " is not an immutable scalar function"));
-        return false;
-    };
-
     if (isResolved) {
         auto procId = FromString<ui32>(input->Child(1)->Content());
         const auto& proc = NPg::LookupProc(procId, argTypes);
@@ -352,10 +335,6 @@ IGraphTransformer::TStatus PgCallWrapper(const TExprNode::TPtr& input, TExprNode
         if (proc.Kind == NPg::EProcKind::Aggregate) {
             ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(input->Pos()),
                 TStringBuilder() << "Aggregate function " << name << " cannot be called directly"));
-            return IGraphTransformer::TStatus::Error;
-        }
-
-        if (!validateDeterminism(proc)) {
             return IGraphTransformer::TStatus::Error;
         }
 
@@ -413,10 +392,6 @@ IGraphTransformer::TStatus PgCallWrapper(const TExprNode::TPtr& input, TExprNode
             const auto& resolutionVal = resolution.GetRef();
             if (const auto* procRes = resolutionVal.AsProc()) {
                 const auto& proc = *procRes->Proc;
-                if (!validateDeterminism(proc)) {
-                    return IGraphTransformer::TStatus::Error;
-                }
-
                 const auto& fargTypes = proc.ArgTypes;
                 auto children = input->ChildrenList();
                 auto idNode = ctx.Expr.NewAtom(input->Pos(), ToString(proc.ProcId));

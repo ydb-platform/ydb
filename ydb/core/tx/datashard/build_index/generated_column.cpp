@@ -37,7 +37,6 @@ class TGeneratedColumnProgram final : public IGeneratedColumnProgram {
 public:
     TGeneratedColumnProgram(const TUserTable& table, const NKikimrIndexBuilder::TColumnBuildSetting& setting,
         TVector<ui32>& scanTags)
-        : AnsiInForEmptyOrNullableItemsCollections(setting.default_from_expression().GetAnsiInForEmptyOrNullableItemsCollections())
     {
         THashSet<TString> seen;
         for (size_t i = 0; i < table.KeyColumnIds.size(); ++i) {
@@ -77,7 +76,7 @@ public:
         if (Program) {
             return true;
         }
-        auto result = NSqlRowProgram::CompileSqlProgram(Query, InputSchema, OutputSchema, AnsiInForEmptyOrNullableItemsCollections);
+        auto result = NSqlRowProgram::CompileSqlProgram(Query, InputSchema, OutputSchema);
         issues.AddIssues(result.Issues);
         if (IsCancelled()) {
             return false;
@@ -113,7 +112,6 @@ private:
     TVector<NSqlRowProgram::TSqlColumn> InputSchema;
     TVector<NSqlRowProgram::TSqlColumn> OutputSchema;
     TString Query;
-    const bool AnsiInForEmptyOrNullableItemsCollections;
     const std::shared_ptr<std::atomic<bool>> Cancelled = std::make_shared<std::atomic<bool>>(false);
     THolder<NSqlRowProgram::ISqlProgram> Program;
 };

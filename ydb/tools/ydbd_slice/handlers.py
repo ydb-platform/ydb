@@ -29,8 +29,8 @@ class CalledProcessError(subprocess.CalledProcessError):
 
 
 def _list_kikimr_pids_command(include_regex=None, exclude_regex=None):
-    """Remote awk: pids of /Berkanavt/kikimr/bin/kikimr, optionally filtered by args."""
-    clauses = [r'$0 ~ /[k]ikimr\/bin\/kikimr/']
+    """List processes launched via the shared binary, a slot link or a version override."""
+    clauses = [r'$0 ~ /[k]ikimr(_[0-9]+)?\/bin\/(pinned_versions(_override)?\/[^[:space:]]+\/)?kikimr/']
     if include_regex:
         clauses.append('$0 ~ /%s/' % include_regex.replace('/', r'\/'))
     if exclude_regex:
@@ -341,6 +341,8 @@ class Slice:
 
     def _deploy_slot_config_for_tenant(self, slot, tenant, node):
         slot_dir = "/Berkanavt/kikimr_{slot}".format(slot=slot.slot)
+        bin_dir = slot_dir + "/bin"
+        slot_binary = bin_dir + "/kikimr"
         logs_dir = slot_dir + "/logs"
         slot_cfg = slot_dir + "/slot_cfg"
         env_txt = slot_dir + "/env.txt"
@@ -362,14 +364,12 @@ mon={mon}""".format(
 
         escaped_cmd = cfg.encode('unicode_escape').decode()
 
-        cmd = "sudo sh -c 'mkdir -p {logs_dir}; sudo chown syslog {logs_dir}; touch {env_txt}; /bin/echo -e \"{cfg}\" > {slot_cfg};'".format(
-            logs_dir=logs_dir,
-            env_txt=env_txt,
-            cfg=escaped_cmd,
-            slot_cfg=slot_cfg,
+        cmd = (
+            f"sudo sh -ec 'mkdir -p {logs_dir} {bin_dir}; "
+            f"test -f {slot_binary} || test -L {slot_binary} || ln -sT {self.slice_kikimr_path} {slot_binary}; "
+            f"chown syslog {logs_dir}; touch {env_txt}; /bin/echo -e \"{escaped_cmd}\" > {slot_cfg}'"
         )
-
-        self.nodes.execute_async(cmd, check_retcode=False, nodes=[node])
+        self.nodes.execute_async(cmd, nodes=[node])
 
         profile_id = self._profile_id_for_slot(node, slot)
         if profile_id:

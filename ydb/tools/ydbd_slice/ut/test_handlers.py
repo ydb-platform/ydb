@@ -1,3 +1,4 @@
+import subprocess
 from types import SimpleNamespace
 from unittest import TestCase, mock
 
@@ -235,9 +236,15 @@ static_erasure: none
     def test_list_kikimr_pids_command_filters(self):
         static_cmd = handlers._static_pids_command()
         dynamic_cmd = handlers._dynamic_pids_command()
-        self.assertIn('--node static', static_cmd)
-        self.assertIn('--ic-port', dynamic_cmd)
-        self.assertIn('!~ /--node static/', dynamic_cmd)
+        processes = (
+            "10 /Berkanavt/kikimr/bin/kikimr --node static --ic-port 1\n"
+            "11 /Berkanavt/kikimr/bin/kikimr --ic-port 2\n"
+            "12 /Berkanavt/kikimr_31003/bin/kikimr --ic-port 3\n"
+            "13 /Berkanavt/kikimr/bin/pinned_versions_override/dynamic/kikimr --ic-port 4\n"
+        )
+        for cmd, expected in [(static_cmd, ['10']), (dynamic_cmd, ['11', '12', '13'])]:
+            output = subprocess.check_output("ps() { cat; }; " + cmd, shell=True, input=processes, text=True)
+            self.assertEqual(output.split(), expected)
         self.assertEqual(handlers._pid_count('10 20\n30'), 3)
         self.assertEqual(handlers._parse_pids(' 11 22 '), ['11', '22'])
 

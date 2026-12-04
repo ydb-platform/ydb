@@ -14,7 +14,6 @@ HAPPY_PATH = {
     'query_text': 'SELECT 1;',
 }
 
-# Missing query_id must still compile (dump must not force GetStringSafe on the id).
 HAPPY_PATH_NO_QUERY_ID = {
     'query_text': 'SELECT 1;',
 }

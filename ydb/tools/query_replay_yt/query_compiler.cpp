@@ -39,7 +39,6 @@ static void MaybeDumpReplayGuc(const TGUCSettings& gucSettings, const NJson::TJs
     if (GetEnv("YDB_QUERY_REPLAY_DUMP_GUC") != "1") {
         return;
     }
-    // Read query_id only when dumping — missing id must not abort ordinary --query.
     TString queryId = "<missing>";
     if (replayDetails.Has("query_id") && replayDetails["query_id"].IsString()) {
         queryId = replayDetails["query_id"].GetStringRobust();

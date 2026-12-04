@@ -149,7 +149,6 @@ KNOWN_FALSE_POSITIVE_CASES = (
         id='update-indexes',
     ),
     # Base-table Lookup matches stream-index old-val read; only index writes differ.
-    # expected_mismatch_substr keeps XFAIL aimed at ExtraWriting direction, not TableMissing.
     *_xfail_both(
         {
             'query_id': 'plan-extra-writing-new-index',

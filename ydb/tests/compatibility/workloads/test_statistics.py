@@ -136,17 +136,11 @@ class TestStatisticsFollowersRollingUpdate(RollingUpgradeAndDowngradeFixture):
         )
 
     def write_data(self, session_pool):
-        def operation(session):
-            for _ in range(100):
-                random_key = random.randint(1, 1000)
-                session.transaction().execute(
-                    f"""
-                    UPSERT INTO {TABLE_NAME} (key, value) VALUES ({random_key}, 'Hello, YDB {random_key}!')
-                    """,
-                    commit_tx=True
-                )
-
-        session_pool.retry_operation_sync(operation)
+        for _ in range(100):
+            random_key = random.randint(1, 1000)
+            session_pool.execute_with_retries(
+                f"UPSERT INTO {TABLE_NAME} (key, value) VALUES ({random_key}, 'Hello, YDB {random_key}!')"
+            )
 
     def check_statistics(self, session_pool):
         result_sets = session_pool.execute_with_retries("SELECT * FROM `.sys/partition_stats`")

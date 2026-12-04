@@ -1393,7 +1393,7 @@ namespace NKikimr {
                     }
                 }
 
-                const THullDsSnap* namedSnapshot = nullptr;
+                const THullQuerySnap* namedSnapshot = nullptr;
                 if (record.HasSnapshotId()) {
                     const auto it = Snapshots.find(record.GetSnapshotId());
                     if (it == Snapshots.end()) {
@@ -1401,9 +1401,7 @@ namespace NKikimr {
                     }
                     namedSnapshot = &*it->second.Snap;
                 }
-                auto querySnap = namedSnapshot
-                    ? THullQuerySnap{namedSnapshot->LogoBlobsSnap, namedSnapshot->BarriersSnap.GetMemViewSnap()}
-                    : Hull->GetQuerySnapshot();
+                auto querySnap = namedSnapshot ? *namedSnapshot : Hull->GetQuerySnapshot();
 
                 TMaybe<ui64> cookie;
                 if (record.HasCookie())
@@ -2228,9 +2226,10 @@ namespace NKikimr {
             // Alternatively we can make a barrier and wait until all data is written
             // and confirmed.
             const ui64 confirmedLsn = Db->LsnMngr->GetConfirmedLsnForHull();
-            THullDsSnap fullSnap = Hull->GetIndexSnapshot();
-            IActor *actor = CreateHullOsiris(notifyId, ctx.SelfID, ctx.SelfID, GInfo, std::move(fullSnap), confirmedLsn,
-                    Config->AnubisOsirisMaxInFly);
+            const auto& hullDs = Hull->GetHullDs();
+            IActor *actor = CreateHullOsiris(notifyId, ctx.SelfID, ctx.SelfID, GInfo, hullDs->HullCtx,
+                hullDs->LogoBlobs->GetIndexSnapshot(), hullDs->Barriers->GetMemViewSnapshot(),
+                confirmedLsn, Config->AnubisOsirisMaxInFly);
             const TActorId aid = ctx.Register(actor);
             ActiveActors.Insert(aid, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
             return aid;
@@ -3468,7 +3467,7 @@ namespace NKikimr {
                 NKikimrProto::EReplyStatus status = NKikimrProto::OK;
                 if (inserted) {
                     snapshot.SnapshotId = it->first;
-                    snapshot.Snap.emplace(Hull->GetSnapshot());
+                    snapshot.Snap.emplace(Hull->GetQuerySnapshot());
                     snapshot.ExpirationIt = SnapshotExpirationMap.emplace(expirationTimestamp, &snapshot);
                 } else {
                     status = NKikimrProto::ALREADY;
@@ -4080,7 +4079,7 @@ namespace NKikimr {
 
         struct TSnapshotInfo {
             std::string_view SnapshotId;
-            std::optional<THullDsSnap> Snap;
+            std::optional<THullQuerySnap> Snap;
             TSnapshotExpirationMap::iterator ExpirationIt;
         };
 

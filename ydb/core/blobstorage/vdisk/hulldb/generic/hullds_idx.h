@@ -203,9 +203,11 @@ namespace NKikimr {
         TCompactedLsn CompactedLsn;
         // DataInplaced aggregated from all levels
         ui64 AllLevelsDataInplaced = 0;
-        TLevelIndexSnapshot PrivateGetSnapshot(TActorSystem *actorSystemToNotifyLevelIndex, EFreshSnapshot mode) {
+        TLevelIndexSnapshot PrivateGetSnapshot(TActorSystem *actorSystemToNotifyLevelIndex,
+                std::optional<EFreshSnapshot> mode) {
             Y_DEBUG_ABORT_UNLESS(Loaded);
-            return TLevelIndexSnapshot(CurSlice, Fresh.GetSnapshot(mode), CurSlice->Level0CurSstsNum(),
+            return TLevelIndexSnapshot(CurSlice, mode ? Fresh.GetSnapshot(*mode) : TFreshDataSnapshot(),
+                    CurSlice->Level0CurSstsNum(),
                     AllLevelsDataInplaced, actorSystemToNotifyLevelIndex, DelayedCompactionDeleterInfo);
         }
 
@@ -262,6 +264,14 @@ namespace NKikimr {
 
         TLevelIndexSnapshot GetIndexSnapshot() {
             return PrivateGetSnapshot(nullptr, EFreshSnapshot::Index);
+        }
+
+        TLevelIndexSnapshot GetSliceSnapshot() {
+            return PrivateGetSnapshot(nullptr, std::nullopt);
+        }
+
+        ui64 GetAllLevelsDataInplaced() const {
+            return AllLevelsDataInplaced;
         }
 
         //////////////////////////////////////////////////////////////////////////////////////

@@ -48,7 +48,7 @@ public:
         this->Become(&TThis::Receive);
         for (auto& input : Inputs) {
             this->Register(new TSelector<TKeyLogoBlob, TMemRecLogoBlob>(input->HullCtx, input->Params,
-                input->Index->GetIndexSnapshot(), input->Ds->Barriers->GetIndexSnapshot(), this->SelfId(),
+                input->Index->GetIndexSnapshot(), input->Ds->Barriers->GetMemViewSnapshot(), this->SelfId(),
                 std::make_unique<TTask<TKeyLogoBlob, TMemRecLogoBlob>>(), false));
         }
     }

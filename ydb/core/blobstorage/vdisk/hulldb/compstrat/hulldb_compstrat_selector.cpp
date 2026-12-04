@@ -30,8 +30,8 @@ namespace NKikimr {
             using TStrategyEmergency = NHullComp::TStrategyEmergency<TKeyLogoBlob, TMemRecLogoBlob>;
 
             // calculate storage ratio and gather space consumption statistics
-            TIntrusivePtr<TBarriersSnapshot::TBarriersEssence> barriersEssence = BarriersSnap.CreateEssence(HullCtx);
-            BarriersSnap.Destroy();
+            Y_ABORT_UNLESS(BarriersMemViewSnap);
+            auto barriersEssence = NGcOpt::TBarriersEssence::Create(HullCtx, *BarriersMemViewSnap);
             TStrategyStorageRatio(HullCtx, LevelSnap, std::move(barriersEssence), AllowGarbageCollection, Yield).Work();
 
             // delete free ssts
@@ -93,9 +93,6 @@ namespace NKikimr {
 
             EAction action = ActNothing;
 
-            // free barriers snapshot: don't need it
-            BarriersSnap.Destroy();
-
             // try to promote ssts on higher levels w/o merging
             action = TStrategyPromoteSsts(HullCtx, Params.Boundaries, LevelSnap, Task, Yield).Select();
             if (action != ActNothing) {
@@ -126,9 +123,6 @@ namespace NKikimr {
             using TStrategyPromoteSsts = ::NKikimr::NHullComp::TStrategyPromoteSsts<TKeyBarrier, TMemRecBarrier>;
 
             EAction action = ActNothing;
-
-            // free barriers snapshot: don't need it
-            BarriersSnap.Destroy();
 
             // try to promote ssts on higher levels w/o merging
             action = TStrategyPromoteSsts(HullCtx, Params.Boundaries, LevelSnap, Task, Yield).Select();

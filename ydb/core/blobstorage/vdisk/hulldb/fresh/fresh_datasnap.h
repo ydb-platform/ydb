@@ -38,6 +38,7 @@ namespace NKikimr {
         class TBackwardCurDregSegsMerger;   // backward iterator, merges Cur and Dreg
 
     public:
+        TFreshDataSnapshot() = default;
         TFreshDataSnapshot(const TFreshDataSnapshot &snap) = default;
         TFreshDataSnapshot &operator=(const TFreshDataSnapshot &) = default;
         TFreshDataSnapshot(TFreshDataSnapshot &&) = default;

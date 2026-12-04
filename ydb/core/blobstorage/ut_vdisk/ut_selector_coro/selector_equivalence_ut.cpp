@@ -104,8 +104,15 @@ TSelectionResult<TKey, TMemRec> RunSelector(TEnvironment& env, TInput<TKey, TMem
     std::promise<TAutoPtr<IEventHandle>> suspended;
     auto suspension = suspended.get_future();
     const auto recipient = env.System->Register(new TResultReceiver<TKey, TMemRec>(std::move(promise)));
+    std::optional<NBarriers::TMemViewSnap> barriersMemViewSnap;
+    if constexpr (std::is_same_v<TKey, TKeyLogoBlob>) {
+        barriersMemViewSnap.emplace(input.Ds->Barriers->GetMemViewSnapshot());
+    }
+    auto levelSnap = std::is_same_v<TKey, TKeyLogoBlob>
+        ? input.Index->GetIndexSnapshot()
+        : input.Index->GetSliceSnapshot();
     auto* selector = new TSelector<TKey, TMemRec>(input.HullCtx, input.Params,
-        input.Index->GetIndexSnapshot(), input.Ds->Barriers->GetIndexSnapshot(), recipient,
+        std::move(levelSnap), std::move(barriersMemViewSnap), recipient,
         std::make_unique<TTask<TKey, TMemRec>>(), input.AllowGarbageCollection);
     env.System->Register(new TResumeCounter(selector, resumes, whileSuspended ? &suspended : nullptr), TMailboxType::HTSwap, 0);
     if (whileSuspended) {
@@ -266,7 +273,7 @@ void CheckSuspendedCleanup(bool poison) {
     const auto recipient = env.System->Register(
         new TResultReceiver<TKeyLogoBlob, TMemRecLogoBlob>(std::move(promise)));
     auto* selector = new TSelectorActorCoro<TKeyLogoBlob, TMemRecLogoBlob>(input.HullCtx, input.Params,
-        input.Index->GetIndexSnapshot(), input.Ds->Barriers->GetIndexSnapshot(), recipient,
+        input.Index->GetIndexSnapshot(), input.Ds->Barriers->GetMemViewSnapshot(), recipient,
         std::make_unique<TTask<TKeyLogoBlob, TMemRecLogoBlob>>(), input.AllowGarbageCollection);
     const auto id = env.System->Register(new TResumeCounter(selector, resumes, &suspended, &destroyed),
         TMailboxType::HTSwap, 0);

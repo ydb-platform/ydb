@@ -90,8 +90,8 @@ namespace NKikimr {
             }
         }
 
-        TBarriersDsSnapshot TBarriersDs::GetSnapshot(TActorSystem *as) {
-            return TBarriersDsSnapshot(TBase::GetSnapshot(as), GetMemViewSnapshot());
+        TBarriersDsSnapshot TBarriersDs::GetSnapshot(TActorSystem *) {
+            return GetIndexSnapshot();
         }
 
         TBarriersDsSnapshot TBarriersDs::GetIndexSnapshot() {

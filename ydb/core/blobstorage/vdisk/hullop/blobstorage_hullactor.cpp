@@ -119,11 +119,14 @@ namespace NKikimr {
         Y_VERIFY_S(freshSegment, hullCtx->VCtx->VDiskLogPrefix);
 
         // prepare snapshots
-        std::optional<TBarriersSnapshot> barriersSnap;
+        std::optional<NBarriers::TMemViewSnap> barriersMemViewSnap;
         if constexpr (!std::is_same_v<TKey, TKeyBlock>) {
-            barriersSnap.emplace(hullDs->Barriers->GetIndexSnapshot());
+            barriersMemViewSnap.emplace(hullDs->Barriers->GetMemViewSnapshot());
         }
-        auto levelSnap = rtCtx->LevelIndex->GetIndexSnapshot();
+        std::optional<TLevelIndexSnapshot<TKey, TMemRec>> levelSnap;
+        if constexpr (std::is_same_v<TKey, TKeyLogoBlob>) {
+            levelSnap.emplace(rtCtx->LevelIndex->GetIndexSnapshot());
+        }
 
         // prepare iterator and first/last lsns
         auto freshSegmentSnap = std::make_shared<TFreshSegmentSnapshot>(freshSegment->GetSnapshot(EFreshSnapshot::Data));
@@ -133,7 +136,7 @@ namespace NKikimr {
         ui64 lastLsn = freshSegment->GetLastLsn();
         std::unique_ptr<TFreshCompaction> compaction(new TFreshCompaction(
             hullCtx, rtCtx, std::move(hugeBlobCtx), minHugeBlobInBytes, freshSegment, freshSegmentSnap,
-            std::move(barriersSnap), std::move(levelSnap), it, firstLsn, lastLsn, TDuration::Max(), {},
+            std::move(barriersMemViewSnap), std::move(levelSnap), it, firstLsn, lastLsn, TDuration::Max(), {},
             allowGarbageCollection, false));
         // It writes into the chunks reserved for this segment before its records were admitted. A retry after an
         // abort finds none left, since the aborted attempt forgot them, and reserves for itself.
@@ -406,8 +409,14 @@ namespace NKikimr {
 
             //////////////////////// CHOOSE WHAT TO COMPACT ///////////////////////////////
             RTCtx->LevelIndex->SetCompState(TLevelIndexBase::StateCompPolicyAtWork);
-            auto barriersSnap = HullDs->Barriers->GetIndexSnapshot();
-            auto levelSnap = RTCtx->LevelIndex->GetIndexSnapshot();
+            std::optional<NBarriers::TMemViewSnap> barriersMemViewSnap;
+            // LogoBlob storage ratios merge each SST with the whole index, including Fresh.
+            if constexpr (std::is_same_v<TKey, TKeyLogoBlob>) {
+                barriersMemViewSnap.emplace(HullDs->Barriers->GetMemViewSnapshot());
+            }
+            auto levelSnap = std::is_same_v<TKey, TKeyLogoBlob>
+                ? RTCtx->LevelIndex->GetIndexSnapshot()
+                : RTCtx->LevelIndex->GetSliceSnapshot();
             const double rateThreshold = Config->HullCompLevelRateThreshold;
             auto fullCompactionAttrs = FullCompactionState.GetFullCompactionAttrsForLevelCompactionSelector(RTCtx);
             NHullComp::TSelectorParams params = {Boundaries, rateThreshold, TInstant::Seconds(0), fullCompactionAttrs};
@@ -447,10 +456,10 @@ namespace NKikimr {
             IActor* selector;
             if (AppData()->FeatureFlags.GetEnableCoroutineCompactionSelector()) {
                 selector = new TSelectorActorCoro(HullDs->HullCtx, params, std::move(levelSnap),
-                    std::move(barriersSnap), ctx.SelfID, std::move(CompactionTask), AllowGarbageCollection);
+                    std::move(barriersMemViewSnap), ctx.SelfID, std::move(CompactionTask), AllowGarbageCollection);
             } else {
                 selector = new TSelectorActor(HullDs->HullCtx, params, std::move(levelSnap),
-                    std::move(barriersSnap), ctx.SelfID, std::move(CompactionTask), AllowGarbageCollection);
+                    std::move(barriersMemViewSnap), ctx.SelfID, std::move(CompactionTask), AllowGarbageCollection);
             }
             auto aid = RunInBatchPool(ctx, selector);
             ActiveActors.Insert(aid, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
@@ -518,11 +527,14 @@ namespace NKikimr {
             }
 
             // prepare snapshots
-            std::optional<TBarriersSnapshot> barriersSnap;
+            std::optional<NBarriers::TMemViewSnap> barriersMemViewSnap;
             if constexpr (!std::is_same_v<TKey, TKeyBlock>) {
-                barriersSnap.emplace(HullDs->Barriers->GetIndexSnapshot());
+                barriersMemViewSnap.emplace(HullDs->Barriers->GetMemViewSnapshot());
             }
-            auto levelSnap = RTCtx->LevelIndex->GetIndexSnapshot();
+            std::optional<TLevelIndexSnapshot<TKey, TMemRec>> levelSnap;
+            if constexpr (std::is_same_v<TKey, TKeyLogoBlob>) {
+                levelSnap.emplace(RTCtx->LevelIndex->GetIndexSnapshot());
+            }
             // set up iterator
             TLevelSliceForwardIterator it(HullDs->HullCtx, vec);
             it.SeekToFirst();
@@ -530,7 +542,7 @@ namespace NKikimr {
             bool useThrottler = isFullCompaction;
 
             std::unique_ptr<TLevelCompaction> compaction(new TLevelCompaction(HullDs->HullCtx, RTCtx, HugeBlobCtx,
-                MinHugeBlobInBytes, nullptr, nullptr, std::move(barriersSnap), std::move(levelSnap),
+                MinHugeBlobInBytes, nullptr, nullptr, std::move(barriersMemViewSnap), std::move(levelSnap),
                 it, firstLsn, lastLsn, TDuration::Minutes(2), {}, AllowGarbageCollection, useThrottler, planned));
             NActors::TActorId actorId = RunInBatchPool(ctx, compaction.release());
             ActiveActors.Insert(actorId, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);

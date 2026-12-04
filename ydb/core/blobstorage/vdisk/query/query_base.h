@@ -31,16 +31,15 @@ namespace NKikimr {
         TLevelIndexQueryBase(
                 std::shared_ptr<TQueryCtx> &queryCtx,
                 const TActorId &parentId,
-                TLogoBlobsSnapshot &&logoBlobsSnapshot,
-                NBarriers::TMemViewSnap &&barriersMemViewSnap,
+                THullQuerySnap &&querySnap,
                 TEvBlobStorage::TEvVGet::TPtr &ev,
                 std::unique_ptr<TEvBlobStorage::TEvVGetResult> result,
                 TActorId replSchedulerId,
                 const char* name)
             : QueryCtx(queryCtx)
             , ParentId(parentId)
-            , LogoBlobsSnapshot(std::move(logoBlobsSnapshot))
-            , BarriersMemViewSnap(std::move(barriersMemViewSnap))
+            , LogoBlobsSnapshot(std::move(querySnap.LogoBlobsSnap))
+            , BarriersMemViewSnap(std::move(querySnap.BarriersMemViewSnap))
             , BatcherCtx(new TReadBatcherCtx(QueryCtx->HullCtx->VCtx, QueryCtx->PDiskCtx, ev, QueryCtx->ReplMonGroup))
             , Record(BatcherCtx->OrigEv->Get()->Record)
             , ShowInternals(Record.GetShowInternals())

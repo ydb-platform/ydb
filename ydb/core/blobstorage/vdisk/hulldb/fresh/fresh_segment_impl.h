@@ -15,11 +15,28 @@
 #include <util/system/align.h>
 #include <util/system/mutex.h>
 
+#include <new>
 #include <variant>
 
 
 namespace NKikimr {
     namespace NFreshSegment {
+
+        class TIndexPackingReservation : TNonCopyable {
+        public:
+            explicit TIndexPackingReservation(size_t bytes);
+            TIndexPackingReservation(TIndexPackingReservation&& other) noexcept;
+            ~TIndexPackingReservation();
+
+            explicit operator bool() const {
+                return Bytes != 0;
+            }
+
+            static size_t GetAvailableBytes();
+
+        private:
+            size_t Bytes = 0;
+        };
 
         /////////////////////////////////////////////////////////////////////////////////////////
         // NFreshSegment::TIdxKey
@@ -106,7 +123,13 @@ namespace NKikimr {
             return Idx.Insert(key);
         }
 
+        void HoldPackingReservation(NFreshSegment::TIndexPackingReservation&& reservation) {
+            PackingReservation.emplace(std::move(reservation));
+        }
+
     private:
+        // Return the overlap reservation after the skiplist arena is freed.
+        std::optional<NFreshSegment::TIndexPackingReservation> PackingReservation;
         TTransparentMemoryPool LocalArena;
         TSkipList Idx;
     };
@@ -220,7 +243,7 @@ namespace NKikimr {
 
         // The last writer/data owner calls this after releasing the ropes. All
         // remaining registrations belong to index readers, and can only disappear.
-        void Pack(TMemoryConsumer consumer) {
+        void Pack(TSkipList& skipList, TMemoryConsumer consumer) {
             ui64 cutoff;
             with_lock (Mutex) {
                 if (Cutoffs.Empty()) {
@@ -229,47 +252,61 @@ namespace NKikimr {
                 cutoff = Cutoffs.Back()->Lsn;
             }
 
-            const auto& skipList = std::get<std::shared_ptr<const TSkipList>>(Index);
-            typename TSkipList::TIterator it(skipList.get());
-            auto walk = [&](auto&& visit) {
-                for (it.SeekToFirst(); it.Valid(); it.Next()) {
-                    if (it.GetLsn() <= cutoff) {
-                        visit(it);
-                    }
-                }
-            };
+            const size_t available = NFreshSegment::TIndexPackingReservation::GetAvailableBytes();
+            if (!available) {
+                return;
+            }
 
-            // Count first to allocate the final arrays directly.
+            // Count first to allocate the final arrays directly and stop if they cannot fit.
             size_t records = 0;
             size_t highKeys = 0;
-            if constexpr (std::is_same_v<TKey, TKeyLogoBlob>) {
-                std::optional<NLogoBlobIndex::TLogoBlobIdHigh> previous;
-                walk([&](const auto& cursor) {
-                    const NLogoBlobIndex::TLogoBlobIdHigh high(cursor.GetKey().LogoBlobID());
+            size_t bytes = 0;
+            std::optional<NLogoBlobIndex::TLogoBlobIdHigh> previous;
+            typename TSkipList::TIterator it(&skipList);
+            for (it.SeekToFirst(); it.Valid(); it.Next()) {
+                if (it.GetLsn() > cutoff) {
+                    continue;
+                }
+                ++records;
+                bytes += TPackedIndex::RecordBytes;
+                if constexpr (std::is_same_v<TKey, TKeyLogoBlob>) {
+                    const NLogoBlobIndex::TLogoBlobIdHigh high(it.GetKey().LogoBlobID());
                     if (NLogoBlobIndex::StartsHighRun(high, previous)) {
                         ++highKeys;
+                        bytes += sizeof(NLogoBlobIndex::TRecHigh);
                         previous = high;
                     }
-                    ++records;
-                });
-            } else {
-                walk([&](const auto&) { ++records; });
+                }
+                if (bytes > available) {
+                    return;
+                }
             }
             with_lock (Mutex) {
                 if (Cutoffs.Empty()) {
                     return;
                 }
             }
-            auto packed = std::make_shared<TPackedIndex>(std::move(consumer), records, highKeys);
-            walk([&](const auto& cursor) {
-                TMemRec memRec = cursor.GetMemRec();
-                ClearFreshRopeAddress(memRec);
-                packed->Put(cursor.GetKey(), memRec, cursor.GetLsn());
-            });
+            NFreshSegment::TIndexPackingReservation reservation(bytes);
+            if (!reservation) {
+                return;
+            }
+            std::shared_ptr<TPackedIndex> packed;
+            try {
+                packed = std::make_shared<TPackedIndex>(consumer, records, highKeys);
+            } catch (const std::bad_alloc&) {
+                return;
+            }
+            for (it.SeekToFirst(); it.Valid(); it.Next()) {
+                if (it.GetLsn() <= cutoff) {
+                    TMemRec memRec = it.GetMemRec();
+                    ClearFreshRopeAddress(memRec);
+                    packed->Put(it.GetKey(), memRec, it.GetLsn());
+                }
+            }
 
-            TIndex retired = std::move(packed);
+            skipList.HoldPackingReservation(std::move(reservation));
             with_lock (Mutex) {
-                Index.swap(retired);
+                Index = std::move(packed);
             }
         }
 
@@ -341,8 +378,7 @@ namespace NKikimr {
     TFreshIndexAndData<TKey, TMemRec>::~TFreshIndexAndData() {
         if (IndexHandle) {
             RopeData.reset();
-            Index.reset();
-            IndexHandle->Pack(TMemoryConsumer(HullCtx->VCtx->FreshIndex));
+            IndexHandle->Pack(*Index, TMemoryConsumer(HullCtx->VCtx->FreshIndex));
         }
     }
 

@@ -14,8 +14,7 @@ namespace NKikimr {
     IActor *CreateLevelIndexExtremeQueryActor(
                 std::shared_ptr<TQueryCtx> &queryCtx,
                 const TActorId &parentId,
-                TLogoBlobsSnapshot &&logoBlobsSnapshot,
-                NBarriers::TMemViewSnap &&barriersMemViewSnap,
+                THullQuerySnap &&querySnap,
                 TEvBlobStorage::TEvVGet::TPtr &ev,
                 std::unique_ptr<TEvBlobStorage::TEvVGetResult> result,
                 TActorId replSchedulerId);
@@ -24,8 +23,7 @@ namespace NKikimr {
     IActor *CreateLevelIndexRangeQueryActor(
                 std::shared_ptr<TQueryCtx> &queryCtx,
                 const TActorId &parentId,
-                TLogoBlobsSnapshot &&logoBlobsSnapshot,
-                NBarriers::TMemViewSnap &&barriersMemViewSnap,
+                THullQuerySnap &&querySnap,
                 TEvBlobStorage::TEvVGet::TPtr &ev,
                 std::unique_ptr<TEvBlobStorage::TEvVGetResult> result,
                 TActorId replSchedulerId);
@@ -93,11 +91,11 @@ namespace NKikimr {
         if (record.HasRangeQuery()) {
             // we pass barriers snap to the query actor when we are doing range read -- we need barriers
             // to ensure that no blobs that are subject to GC are reported to the request origin actor
-            return CreateLevelIndexRangeQueryActor(queryCtx, parentId,
-                    std::move(querySnap.LogoBlobsSnap), std::move(querySnap.BarriersMemViewSnap), ev, std::move(result), replSchedulerId);
+            return CreateLevelIndexRangeQueryActor(queryCtx, parentId, std::move(querySnap), ev, std::move(result),
+                    replSchedulerId);
         } else if (record.ExtremeQueriesSize() > 0) {
-            return CreateLevelIndexExtremeQueryActor(queryCtx, parentId,
-                    std::move(querySnap.LogoBlobsSnap), std::move(querySnap.BarriersMemViewSnap), ev, std::move(result), replSchedulerId);
+            return CreateLevelIndexExtremeQueryActor(queryCtx, parentId, std::move(querySnap), ev, std::move(result),
+                    replSchedulerId);
         } else {
             Y_ABORT_S(queryCtx->HullCtx->VCtx->VDiskLogPrefix << "Impossible case");
         }

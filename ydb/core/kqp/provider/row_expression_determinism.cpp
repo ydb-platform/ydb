@@ -54,7 +54,8 @@ bool IsReviewedCallable(const TExprNode& node) {
         "<", "<=", ">", ">=", "==", "!=", "Less", "LessOrEqual", "Greater", "GreaterOrEqual",
         "Equals", "NotEquals", "AggrEquals", "AggrNotEquals", "IsDistinctFrom", "IsNotDistinctFrom",
         "And", "Or", "Xor", "Not", "Min", "Max", "Concat", "SqlConcat", "Substring", "Size",
-        "StartsWith", "EndsWith", "StringContains", "ByteAt", "Find", "ToBytes", "FromBytes",
+        "StartsWith", "EndsWith", "StringContains", "ByteAt", "Find", "RFind", "ToBytes", "FromBytes",
+        "AddTimezone", "TimezoneId",
 
         // Optional values, casts and type descriptors
         "If", "IfStrict", "IfPresent", "Exists", "Coalesce", "NullIf", "Just", "Nothing", "Null", "Void",
@@ -76,7 +77,7 @@ bool IsReviewedCallable(const TExprNode& node) {
         "ListSkip", "ListTake", "ListSort", "ListTakeWhile", "ListSkipWhile", "ListTakeWhileInclusive",
         "ListSkipWhileInclusive", "ListFromRange", "ListExtract", "ListZip", "ListZipAll", "ListEnumerate",
         "ListCollect", "ListNotNull", "ListFlatten", "ListUniqStable", "ListExtend", "ListExtendStrict",
-        "Replicate", "Append", "Prepend", "ToList", "ToOptional",
+        "Append", "Prepend", "ToList", "ToOptional",
 
         // SQL JSON operations and application metadata
         "JsonExists", "JsonValue", "JsonQuery", "JsonVariables", "DependsOn", "AssumeStrict", "PositionalArgs",
@@ -115,14 +116,37 @@ bool HasDefaultUdfConfiguration(const TExprNode& node) {
     });
 }
 
-bool IsTrustedUdf(const TExprNode& node, TStringBuf name, const TTypeAnnotationContext* types) {
+bool HasJsonArgument(const TExprNode& udf) {
+    const auto type = udf.GetTypeAnn();
+    if (!type || type->GetKind() != ETypeAnnotationKind::Callable) {
+        return false;
+    }
+
+    const auto& args = type->Cast<TCallableExprType>()->GetArguments();
+    if (args.empty()) {
+        return false;
+    }
+
+    const auto* argType = RemoveOptionalType(args.front().Type);
+    return argType->GetKind() == ETypeAnnotationKind::Data
+        && argType->Cast<TDataExprType>()->GetSlot() == NKikimr::NUdf::EDataSlot::Json;
+}
+
+bool IsReviewedUdf(const TExprNode& node, TStringBuf name) {
     static const THashSet<TStringBuf> methods = {
-        "Unicode.ToLower",
+        "String.AsciiToLower", "Unicode.ToLower", "Unicode.ToUpper",
+        "Digest.Crc32c", "Math.IsFinite", "DateTime2.ToSeconds", "Re2.IsValidRegexp",
         "Json2.Parse", "Json2.SqlExists", "Json2.JsonDocumentSqlExists", "Json2.DoubleAsJsonNode",
         "Json2.Utf8AsJsonNode", "Json2.BoolAsJsonNode", "Json2.JsonAsJsonNode",
+        "Yson2.Lookup", "Yson2.Options",
     };
 
-    if (!methods.contains(name) || !types || !types->UdfResolver || !HasDefaultUdfConfiguration(node)) {
+    // The Json overload parses input already validated by the same JSON reader.
+    return methods.contains(name) || (name == "Yson2.ParseJson" && HasJsonArgument(node));
+}
+
+bool IsTrustedUdf(const TExprNode& node, TStringBuf name, const TTypeAnnotationContext* types) {
+    if (!IsReviewedUdf(node, name) || !types || !types->UdfResolver || !HasDefaultUdfConfiguration(node)) {
         return false;
     }
 
@@ -202,9 +226,14 @@ TStringBuf ErrorOperation(const TExprNode& node) {
     if (node.IsCallable({"Unwrap", "Ensure", "RaiseError", "Error", "FailMe"})) {
         return node.Content();
     }
+    if (node.IsCallable("Replicate")) {
+        return "ListReplicate";
+    }
     if (node.IsCallable({"SqlCall", "Udf"})) {
         const auto name = GetUdfName(node);
-        if (name == "Json2.CompilePath" || name == "Json2.SqlTryExists" || name == "Json2.JsonDocumentSqlTryExists") {
+        if (name == "Json2.CompilePath" || name == "Json2.SqlTryExists" || name == "Json2.JsonDocumentSqlTryExists"
+            || name == "Re2.Match" || name == "Re2.Grep" || name == "Re2.PatternFromLike")
+        {
             return name;
         }
     }

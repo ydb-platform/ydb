@@ -11,6 +11,7 @@ enum class ERowExpressionDeterminism {
     Unknown,
     ContainsNonRepeatableOperation,
     ContainsErrorOperation,
+    TooComplex,
 };
 
 struct TRowExpressionFinding {

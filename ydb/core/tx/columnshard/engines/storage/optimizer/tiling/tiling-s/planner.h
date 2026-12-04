@@ -200,6 +200,11 @@ struct TTask {
 /// the engine removes them, or until a task request finds them unlocked, which means that the task was aborted.
 /// A forced compaction (ALTER TABLE ... COMPACT) puts a marker at the snapshot of its request: until the request is
 /// answered the advance works up to the marker whatever the delay settings say.
+/// When the advance runs by itself depends on the two delay settings. With a delay overload it is a source like the
+/// others, its level rising from the trigger to the overload. With a trigger alone it is the last source of its shard,
+/// taken when nothing else is due, and the shards of the node share it by delay buckets: bucket 0 is a lag of S below
+/// the trigger, bucket n a lag in [trigger * 2^(n-1), trigger * 2^n). The buckets continue the scale of the overload
+/// levels downwards, the node's highest bucket right under level 0, and the gap rule runs across both.
 /// TPortion must provide GetPortionId, IndexKeyStart, IndexKeyEnd, GetTotalBlobBytes, GetTotalRawBytes, GetCompactionLevel,
 /// GetProduced and RecordSnapshotMin; the unit tests use a plain struct, the engine uses TPortionInfo.
 template <std::totally_ordered TKey, typename TPortion, std::totally_ordered TSnapshot>
@@ -312,6 +317,8 @@ public:
         // The sources in priority order, composed one at a time until one succeeds; at equal priorities the tree levels
         // from the bottom, then the accumulator, then the advance. A source below the node's gap is not composed; the
         // advance is when a forced compaction may be waiting for it, and the gap is asked again once its target is known.
+        // The advance by delay buckets has level 0, below every other source at its trigger, and its own reading of the
+        // gap.
         struct TSource {
             TOptimizationPriority Priority;
             /// A tree level, ACCUMULATOR_LEVEL, or LINE_LEVEL for the advance.
@@ -337,12 +344,15 @@ public:
         const auto belowGap = [&](const TOptimizationPriority& priority) {
             return priority.GetLevel() + static_cast<i64>(Settings.MaxPriorityGap) < maxOverloadLevel;
         };
+        const auto advanceBelowGap = [&](const TOptimizationPriority& priority) {
+            return AdvancesByBuckets() ? IsBucketAdvanceHeldBack() : belowGap(priority);
+        };
         bool heldBack = false;
         for (const TSource& source : sources) {
             std::optional<TTask> task;
             TConstPtr advanceTarget;
             if (source.Level == LINE_LEVEL) {
-                if (!IsForcedTarget(*OutsideUnlocked.begin()) && belowGap(source.Priority)) {
+                if (!IsForcedTarget(*OutsideUnlocked.begin()) && advanceBelowGap(source.Priority)) {
                     heldBack = true;
                     continue;
                 }
@@ -367,7 +377,7 @@ public:
                 continue;
             }
             const bool forced = advanceTarget && IsForcedTarget(advanceTarget);
-            if (!forced && belowGap(task->Priority)) {
+            if (!forced && (advanceTarget ? advanceBelowGap(task->Priority) : belowGap(task->Priority))) {
                 heldBack = true;
                 continue;
             }
@@ -480,6 +490,7 @@ public:
     }
 
     /// The highest priority among the sources at or above their triggers, the lag of S included; nothing when none is.
+    /// An advance by delay buckets that yields to other shards is not counted: the shard has nothing to ask a slot for.
     std::optional<TOptimizationPriority> GetTaskPriority() const {
         std::optional<TOptimizationPriority> best;
         const auto consider = [&best](const std::optional<TOptimizationPriority>& candidate) {
@@ -491,8 +502,50 @@ public:
             consider(LevelPriority(level));
         }
         consider(AccumulatorPriority());
-        consider(AdvancePriority());
+        if (const auto advance = AdvancePriority()) {
+            const bool yields = AdvancesByBuckets() && !IsForcedTarget(*OutsideUnlocked.begin()) && IsBucketAdvanceHeldBack();
+            if (!yields) {
+                consider(advance);
+            }
+        }
         return best;
+    }
+
+    /// Whether the advance, when not forced, goes by the delay buckets: a delay trigger without a delay overload.
+    bool AdvancesByBuckets() const {
+        return Settings.DelayTrigger && !Settings.DelayOverload;
+    }
+
+    /// The delay bucket this planner reports to the node: 0 for a lag of S below the trigger, n for a lag in
+    /// [trigger * 2^(n-1), trigger * 2^n), the last bucket open-ended. Also 0 when the advance does not go by buckets or
+    /// cannot act on its lag, stalled or without a settled target: a bucket nobody works on would make every other
+    /// shard of the node yield to it.
+    ui32 GetDelayBucket() const {
+        if (!AdvancesByBuckets() || AdvanceStalled || !HasAdvanceTarget()) {
+            return 0;
+        }
+        const ui64 trigger = std::max<ui64>(1, Settings.DelayTrigger->Seconds());
+        ui64 ratio = GetDelaySeconds() / trigger;
+        if (!ratio) {
+            return 0;
+        }
+        ui32 bucket = 1;
+        while (ratio > 1 && bucket + 1 < NTiling::TILING_DELAY_BUCKET_COUNT) {
+            ratio /= 2;
+            ++bucket;
+        }
+        return bucket;
+    }
+
+    /// The gap rule for the advance by buckets. The buckets continue the scale of the overload levels downwards, the
+    /// node's highest bucket right under level 0, so with the default gap of 3: when no shard of the node has a source at
+    /// its trigger, the three highest buckets advance; with level 1 somewhere, the two highest; with level 2, the
+    /// highest; with level 3 or more, none.
+    bool IsBucketAdvanceHeldBack() const {
+        const i64 own = GetDelayBucket();
+        const i64 highest = std::max<i64>(own, Counters.DelayBuckets->GetMax());
+        const i64 overloadLevel = Counters.GetTilingCounters().Portions->GetMaxOverloadLevel();
+        return own + static_cast<i64>(Settings.MaxPriorityGap) < highest + 1 + overloadLevel;
     }
 
     /// The priority the shard schedules by: the highest source priority, or at least the one remembered from the running
@@ -779,6 +832,7 @@ public:
         result.InsertValue("y", Y ? TString(TStringBuilder() << *Y) : TString("none"));
         result.InsertValue("forced_marker", ForcedMarker ? TString(TStringBuilder() << *ForcedMarker) : TString("none"));
         result.InsertValue("advance_stalled", AdvanceStalled);
+        result.InsertValue("delay_bucket", (ui64)GetDelayBucket());
         return result;
     }
 
@@ -953,9 +1007,11 @@ private:
         return Settings.DelayTrigger && GetDelaySeconds() >= Settings.DelayTrigger->Seconds();
     }
 
-    /// The advance as a source, while it is not stalled and has a settled target: level 1 from the delay trigger, with
-    /// the lag as its weight, or rising linearly to critical at the delay overload when one is set. Under a forced
-    /// compaction it is a source without the trigger too, at level 1, while its target is at or below the marker.
+    /// The advance as a source, while it is not stalled and has a settled target. With a delay overload: from the delay
+    /// trigger on, rising linearly from level 1 to critical at the overload. With a trigger alone: from the trigger on,
+    /// level 0, below every other source at its trigger, with the delay bucket as its weight, so that among the shards
+    /// that ask a slot for nothing else the one furthest behind goes first. Under a forced compaction it is a source
+    /// without the trigger too, at level 1, while its target is at or below the marker.
     std::optional<TOptimizationPriority> AdvancePriority() const {
         if (AdvanceStalled || !HasAdvanceTarget()) {
             return std::nullopt;
@@ -965,8 +1021,11 @@ private:
         if (triggered && Settings.DelayOverload) {
             return NormalizePriority(Settings.DelayTrigger->Seconds(), Settings.DelayOverload->Seconds(), delay);
         }
-        if (triggered || IsForcedTarget(*OutsideUnlocked.begin())) {
+        if (IsForcedTarget(*OutsideUnlocked.begin())) {
             return TOptimizationPriority::LevelOptimization(static_cast<i64>(delay));
+        }
+        if (triggered) {
+            return TOptimizationPriority::Optimization(std::max<ui32>(1, GetDelayBucket()));
         }
         return std::nullopt;
     }
@@ -1385,10 +1444,12 @@ private:
     /// right grows the window, so overlapping neighbours chain until a gap or the budget. The sweep stops at the first
     /// portion that does not fit or that another task holds, and the window is cut at its start: everything inside is
     /// absorbed whole, so the slice inside can enter the line, and the parts beyond are remainders placed as arrivals.
+    /// No cut goes through a taken line portion: where one would, the window closes at the last key of the last taken
+    /// line portion instead, so that no row that was in the line leaves it.
     /// A held line portion blocks the target when it covers the left border or is met before anything was taken, since
     /// the cut window would then hold nothing but a prefix of the target. When the portion that does not fit covers the left
-    /// border itself, no cut leaves a non-empty window, so the window closes at the end of the first line portion, before
-    /// it when none was taken, or at the target's end without the line.
+    /// border itself and no line portion was taken, no cut leaves a non-empty window, so the window closes before the
+    /// first line portion, or at the target's end without the line.
     /// Locked tree portions inside the window are passed over, up to as many as the dry sweep may consider; beyond that
     /// the window is cut too.
     std::optional<TWindow> SweepWindow(TTask& task, const TConstPtr& target, TIsLocked isLocked) const {
@@ -1479,11 +1540,16 @@ private:
                 window.IdealCapped = true;
             }
         }
-        if (window.Cut && !(window.Left < *window.Cut)) {
+        if (window.Cut && lineEnd && !(*lineEnd < *window.Cut)) {
+            // The cut falls inside a taken line portion, at the start of a tree portion that did not fit or was passed
+            // over. Cut there, and the rows of the line portion beyond it would leave the line with the remainder and
+            // take S back to their snapshots. The window closes at the portion's last key instead; the portions left
+            // out start before that key and go on overlapping the line, as tree portions may.
             window.Cut.reset();
-            if (lineEnd) {
-                window.Right = *lineEnd;
-            } else if (firstLineStart && window.Left < *firstLineStart) {
+            window.Right = *lineEnd;
+        } else if (window.Cut && !(window.Left < *window.Cut)) {
+            window.Cut.reset();
+            if (firstLineStart && window.Left < *firstLineStart) {
                 window.Cut = *firstLineStart;
             } else {
                 window.Right = end;
@@ -1663,10 +1729,15 @@ private:
         if (!window) {
             return std::nullopt;
         }
+        // Where the slice that enters the line ends when the window was cut: before the cut, or at the window's last key.
         std::optional<TKey> limit;
+        std::optional<TKey> lastKey;
         if (task.Portions.size() > 1) {
             ApplyWindow(task, *window);
             limit = window->Cut;
+            if (!window->Complete && !window->Cut) {
+                lastKey = window->Right;
+            }
         } else {
             bool neighbourTaken = false;
             if (!Line.empty()) {
@@ -1704,7 +1775,7 @@ private:
         }
         for (auto it = Accumulator.lower_bound(spanStart); it != Accumulator.end() && !(spanEnd < (*it)->IndexKeyEnd()); ++it) {
             const TConstPtr& p = *it;
-            if (IsFull(task) || (limit && !(p->IndexKeyEnd() < *limit))) {
+            if (IsFull(task) || (limit && !(p->IndexKeyEnd() < *limit)) || (lastKey && *lastKey < p->IndexKeyEnd())) {
                 break;
             }
             if (p == target || p->IndexKeyStart() < spanStart || isLocked(p)) {
@@ -1839,9 +1910,10 @@ private:
         }
     }
 
-    /// The planner's highest source level in the shared tiling category; the delay source moves with the clock, so this
-    /// runs on clock updates as well as on portion changes.
+    /// The planner's delay bucket, then its highest source level in the shared tiling category; the delay source moves
+    /// with the clock, so this runs on clock updates as well as on portion changes.
     void PublishHighestLevel() const {
+        Counters.DelayBuckets->Set(GetDelayBucket());
         const auto highest = GetTaskPriority();
         Counters.GetTilingCounters().Portions->SetOverload(highest ? highest->GetLevel() : 0);
     }

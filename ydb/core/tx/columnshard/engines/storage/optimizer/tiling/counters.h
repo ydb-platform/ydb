@@ -16,6 +16,7 @@ namespace NKikimr::NOlap::NStorageOptimizer::NTiling {
 
 static constexpr ui32 TILING_LAYERS_COUNT = 10;
 static constexpr ui32 TILING_PRIORITY_LEVEL_COUNT = 11;
+static constexpr ui32 TILING_DELAY_BUCKET_COUNT = 20;
 
 class TPortionCategoryCounterAgents: public NColumnShard::TPortionCategoryCounterAgents {
 private:
@@ -223,6 +224,86 @@ public:
     }
 };
 
+/// The node-wide view of how far the compacted snapshots of the tiling-s planners lag, in buckets that double: bucket 0
+/// is a lag below the planner's delay trigger, bucket n a lag in [trigger * 2^(n-1), trigger * 2^n), the last one
+/// open-ended. A planner whose advance goes by these buckets yields to the planners in higher ones. Counted like the
+/// overload levels: atomics shared by the shards of the node, nothing under a lock.
+class TDelayBucketAgents {
+private:
+    static std::set<i64> BucketBorders() {
+        std::set<i64> result;
+        for (ui32 bucket = 0; bucket < TILING_DELAY_BUCKET_COUNT; ++bucket) {
+            result.insert(bucket);
+        }
+        return result;
+    }
+
+public:
+    using TNodeCounts = std::array<std::atomic<i64>, TILING_DELAY_BUCKET_COUNT>;
+
+    const std::shared_ptr<TNodeCounts> NodeCounts = std::make_shared<TNodeCounts>();
+    const NMonitoring::TDynamicCounters::TCounterPtr MaxBucket;
+    /// The planners of the node per bucket, for the graphs: the sensor "(n-1,n]" is bucket n, "(-Inf,0]" is bucket 0.
+    const NColumnShard::TIncrementalHistogram Histogram;
+
+    explicit TDelayBucketAgents(const NColumnShard::TCommonCountersOwner& owner)
+        : MaxBucket(owner.GetValue("Snapshot/Compacted/MaxDelayBucket"))
+        , Histogram(owner.GetModuleId(), "Snapshot/Compacted/DelayBucket", "", BucketBorders())
+    {
+    }
+};
+
+/// One planner's report of its delay bucket.
+class TDelayBucketCounters {
+private:
+    const std::shared_ptr<TDelayBucketAgents::TNodeCounts> NodeCounts;
+    const NMonitoring::TDynamicCounters::TCounterPtr MaxBucket;
+    /// Takes the planner out of its bucket's sensor when the planner goes.
+    const std::shared_ptr<NColumnShard::TIncrementalHistogram::TGuard> Histogram;
+    std::optional<ui32> Last;
+
+public:
+    explicit TDelayBucketCounters(const TDelayBucketAgents& agents)
+        : NodeCounts(agents.NodeCounts)
+        , MaxBucket(agents.MaxBucket)
+        , Histogram(agents.Histogram.BuildGuard())
+    {
+    }
+
+    ~TDelayBucketCounters() {
+        if (Last) {
+            (*NodeCounts)[*Last].fetch_sub(1);
+        }
+    }
+
+    void Set(const ui32 bucket) {
+        const ui32 clamped = std::min<ui32>(bucket, TILING_DELAY_BUCKET_COUNT - 1);
+        if (Last == clamped) {
+            return;
+        }
+        // Add before subtracting, as with the overload levels: a reader must not see the planner in no bucket.
+        (*NodeCounts)[clamped].fetch_add(1);
+        Histogram->Add(clamped, 1);
+        if (Last) {
+            (*NodeCounts)[*Last].fetch_sub(1);
+            Histogram->Sub(*Last, 1);
+        }
+        Last = clamped;
+    }
+
+    /// The highest bucket any planner of the node reports.
+    ui32 GetMax() const {
+        for (ui32 bucket = TILING_DELAY_BUCKET_COUNT - 1; bucket > 0; --bucket) {
+            if ((*NodeCounts)[bucket].load() > 0) {
+                MaxBucket->Set(bucket);
+                return bucket;
+            }
+        }
+        MaxBucket->Set(0);
+        return 0;
+    }
+};
+
 /// Why the composition of a tiling-s task stopped, per task kind: the portion cap, the byte cap, a run-out of portions,
 /// or, for the advance, a line portion another task holds.
 class TTaskStopCounters {
@@ -271,6 +352,7 @@ private:
     const NMonitoring::THistogramPtr PlannerNextTaskUs;
     const NMonitoring::THistogramPtr PlannerOverloadedUs;
     const std::shared_ptr<TCompactedSnapshotCounters> CompactedSnapshot;
+    const std::shared_ptr<TDelayBucketAgents> DelayBuckets;
 
 public:
     TGlobalCounters()
@@ -291,6 +373,7 @@ public:
         , PlannerNextTaskUs(TBase::GetHistogram("Planner/NextTaskUs", NMonitoring::ExponentialHistogram(22, 2)))
         , PlannerOverloadedUs(TBase::GetHistogram("Planner/OverloadedUs", NMonitoring::ExponentialHistogram(22, 2)))
         , CompactedSnapshot(std::make_shared<TCompactedSnapshotCounters>(*this))
+        , DelayBuckets(std::make_shared<TDelayBucketAgents>(*this))
     {
         for (ui32 i = 0; i < TILING_LAYERS_COUNT; ++i) {
             Levels.emplace_back(std::make_shared<TLevelAgents>("level=" + ::ToString(i), *this));
@@ -388,6 +471,10 @@ public:
     static const std::shared_ptr<TCompactedSnapshotCounters>& GetCompactedSnapshotCounters() {
         return Singleton<TGlobalCounters>()->CompactedSnapshot;
     }
+
+    static std::shared_ptr<TDelayBucketCounters> BuildDelayBucketClient() {
+        return std::make_shared<TDelayBucketCounters>(*Singleton<TGlobalCounters>()->DelayBuckets);
+    }
 };
 
 class TLevelCounters {
@@ -423,6 +510,8 @@ public:
     const NMonitoring::THistogramPtr PlannerNextTaskUs;
     const NMonitoring::THistogramPtr PlannerOverloadedUs;
     const std::shared_ptr<TCompactedSnapshotCounters> CompactedSnapshot;
+    /// This planner's delay bucket among the node's, for the tiling-s advance.
+    const std::shared_ptr<TDelayBucketCounters> DelayBuckets;
 
     TCounters()
         : LastLevel(TGlobalCounters::BuildLastClient())
@@ -443,6 +532,7 @@ public:
         , PlannerNextTaskUs(TGlobalCounters::GetPlannerNextTaskUs())
         , PlannerOverloadedUs(TGlobalCounters::GetPlannerOverloadedUs())
         , CompactedSnapshot(TGlobalCounters::GetCompactedSnapshotCounters())
+        , DelayBuckets(TGlobalCounters::BuildDelayBucketClient())
     {
         for (ui32 i = 0; i < TILING_LAYERS_COUNT; ++i) {
             Levels.emplace_back(TGlobalCounters::BuildLevelClient(i));

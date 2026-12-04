@@ -869,26 +869,29 @@ Y_UNIT_TEST_SUITE(TilingSDelay) {
     }
 
     Y_UNIT_TEST(DelayTriggerAndOverloadAreOptional) {
-        // Without an overload the lag is a source at level 1 with the lag as its weight, however long, and no overload.
+        // Without an overload the lag is a source at level 0 with its delay bucket as the weight, however long: it is
+        // no overload and does not show in the node's overload levels.
         auto settings = DelaySettings();
         settings.DelayOverload.reset();
         {
             TFixture f(settings);
             f.Load({ Portion(1, 0, 9, 10) });
             f.Add(Portion(2, 5, 14, 950));
-            for (const ui64 now : { 1'050ull, 100'950ull }) {
+            // Lags of 100 and of 100 000 against a trigger of 100: buckets 1 and 10.
+            for (const auto& [now, bucket] : std::vector<std::pair<ui64, ui32>>{ { 1'050, 1 }, { 100'950, 10 } }) {
                 f.Core.UpdateClock({ .Now = now, .SettledBefore = now - 10 });
+                UNIT_ASSERT_VALUES_EQUAL(f.Core.GetDelayBucket(), bucket);
                 const auto priority = f.Core.GetTaskPriority();
                 UNIT_ASSERT(priority);
-                UNIT_ASSERT_VALUES_EQUAL(priority->GetLevel(), 1);
-                UNIT_ASSERT_VALUES_EQUAL(priority->GetInternalLevelWeight(), static_cast<i64>(now - 950));
+                UNIT_ASSERT_VALUES_EQUAL(priority->GetLevel(), 0);
+                UNIT_ASSERT_VALUES_EQUAL(priority->GetInternalLevelWeight(), static_cast<i64>(bucket));
                 UNIT_ASSERT(!f.Core.IsOverloaded());
-                UNIT_ASSERT_VALUES_EQUAL(f.Counters.GetTilingCounters().Portions->GetMaxOverloadLevel(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(f.Counters.GetTilingCounters().Portions->GetMaxOverloadLevel(), 0);
             }
             const auto task = f.Take();
             UNIT_ASSERT(task);
             UNIT_ASSERT(task->Reason == ETaskReason::AdvanceMerge);
-            UNIT_ASSERT_VALUES_EQUAL(task->Priority.GetLevel(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(task->Priority.GetLevel(), 0);
         }
         // Without a trigger the lag is no source at all; a forced compaction still runs the advance.
         settings.DelayTrigger.reset();
@@ -906,6 +909,153 @@ Y_UNIT_TEST_SUITE(TilingSDelay) {
             UNIT_ASSERT(task->Reason == ETaskReason::AdvanceMerge);
             UNIT_ASSERT_EQUAL(f.Ids(*task), (std::vector<ui64>{ 1, 2 }));
         }
+    }
+
+    /// A trigger of 100 without an overload: the advance goes by delay buckets.
+    TSnapshotTilingSettings BucketSettings() {
+        auto settings = DelaySettings();
+        settings.DelayOverload.reset();
+        return settings;
+    }
+
+    /// A planner with one line portion and one target outside it whose snapshot is that far behind the clock of 1000.
+    std::unique_ptr<TFixture> Lagging(const ui64 lag) {
+        auto f = std::make_unique<TFixture>(BucketSettings());
+        f->Load({ Portion(1, 0, 9, 10) });
+        f->Add(Portion(2, 5, 14, 1'000 - lag));
+        return f;
+    }
+
+    Y_UNIT_TEST(DelayBucketsDouble) {
+        TFixture f(BucketSettings());
+        f.Load({ Portion(1, 0, 9, 10) });
+        f.Add(Portion(2, 5, 14, 1'000));
+        const std::vector<std::pair<ui64, ui32>> cases{ { 99, 0 }, { 100, 1 }, { 199, 1 }, { 200, 2 }, { 399, 2 }, { 400, 3 }, { 799, 3 },
+            { 800, 4 }, { (100ull << 18) - 1, 18 }, { 100ull << 18, 19 }, { 100ull << 30, 19 } };
+        for (const auto& [lag, bucket] : cases) {
+            f.Core.UpdateClock({ .Now = 1'000 + lag, .SettledBefore = 990 + lag });
+            UNIT_ASSERT_VALUES_EQUAL_C(f.Core.GetDelayBucket(), bucket, lag);
+            // Published to the node with the clock, as the overload levels are.
+            UNIT_ASSERT_VALUES_EQUAL_C(f.Counters.DelayBuckets->GetMax(), bucket, lag);
+        }
+        // With an overload the lag goes by the overload levels and reports no bucket; without a trigger there is none.
+        for (const bool withOverload : { true, false }) {
+            auto settings = DelaySettings();
+            if (!withOverload) {
+                settings.DelayTrigger.reset();
+                settings.DelayOverload.reset();
+            }
+            TFixture other(settings);
+            other.Load({ Portion(1, 0, 9, 10) });
+            other.Add(Portion(2, 5, 14, 500));
+            UNIT_ASSERT_VALUES_EQUAL(other.Core.GetDelaySeconds(), 500);
+            UNIT_ASSERT_VALUES_EQUAL(other.Core.GetDelayBucket(), 0);
+        }
+    }
+
+    Y_UNIT_TEST(AdvanceByBucketsIsTheLastSource) {
+        TFixture f(BucketSettings());
+        f.Load({ Portion(1, 0, 9, 10) });
+        // A lag of 200: bucket 2. And a tree level at its trigger height, level 1 with a weight of 10.
+        f.Add(Portion(2, 5, 14, 800));
+        for (ui64 i = 0; i < 10; ++i) {
+            f.Add(Portion(10 + i, 100, 110, 900));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(f.Core.GetDelayBucket(), 2);
+        // The level goes first, though the lag is far above its weight.
+        const auto level = f.Take();
+        UNIT_ASSERT(level);
+        UNIT_ASSERT(level->Reason == ETaskReason::Level);
+        // With nothing else due the advance is taken, at level 0: it is neither an overload nor an overload level.
+        const auto advance = f.Take();
+        UNIT_ASSERT(advance);
+        UNIT_ASSERT(advance->Reason == ETaskReason::AdvanceMerge);
+        UNIT_ASSERT_EQUAL(f.Ids(*advance), (std::vector<ui64>{ 1, 2 }));
+        UNIT_ASSERT_VALUES_EQUAL(advance->Priority.GetLevel(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(advance->Priority.GetInternalLevelWeight(), 2);
+        UNIT_ASSERT(!f.Core.IsOverloaded());
+        UNIT_ASSERT_VALUES_EQUAL(f.Counters.GetTilingCounters().Portions->GetMaxOverloadLevel(), 0);
+    }
+
+    Y_UNIT_TEST(AdvanceYieldsToHigherBucketsAndToOverloadLevels) {
+        // Three planners of one node: lags of 800, 200 and 100 against the trigger of 100 are buckets 4, 2 and 1.
+        const auto far = Lagging(800);
+        const auto middle = Lagging(200);
+        const auto near = Lagging(100);
+        UNIT_ASSERT_VALUES_EQUAL(far->Core.GetDelayBucket(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(middle->Core.GetDelayBucket(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(near->Core.GetDelayBucket(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(near->Counters.DelayBuckets->GetMax(), 4);
+        const auto asks = [](const std::unique_ptr<TFixture>& f) {
+            return f->Core.GetSchedulingPriority().has_value();
+        };
+        // No shard has a source at its trigger: the three highest buckets advance, 4, 3 and 2. Bucket 1 yields: it asks
+        // for no slot, and given one it takes nothing and does not stall.
+        UNIT_ASSERT(asks(far));
+        UNIT_ASSERT(asks(middle));
+        UNIT_ASSERT(!asks(near));
+        const i64 skipped = near->Counters.TasksSkippedByPriorityGap->Val();
+        UNIT_ASSERT(!near->Take());
+        UNIT_ASSERT_VALUES_EQUAL(near->Counters.TasksSkippedByPriorityGap->Val(), skipped + 1);
+        UNIT_ASSERT(!near->Core.IsAdvanceStalled());
+        UNIT_ASSERT_VALUES_EQUAL(near->Core.GetDelayBucket(), 1);
+
+        // Another planner of the node with a tree level at height 10, overload level 1: the two highest buckets, 4 and 3.
+        TFixture busy;
+        busy.Load({ Portion(1, 1'000, 1'009, 10) });
+        for (ui64 i = 0; i < 10; ++i) {
+            busy.Add(Portion(10 + i, 0, 10, 11 + i));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(busy.Counters.GetTilingCounters().Portions->GetMaxOverloadLevel(), 1);
+        UNIT_ASSERT(asks(far));
+        UNIT_ASSERT(!asks(middle));
+        // Height 11, level 2: the highest bucket alone.
+        busy.Add(Portion(20, 0, 10, 21));
+        UNIT_ASSERT_VALUES_EQUAL(busy.Counters.GetTilingCounters().Portions->GetMaxOverloadLevel(), 2);
+        UNIT_ASSERT(asks(far));
+        // Height 12, level 4: no advance by buckets at all.
+        busy.Add(Portion(21, 0, 10, 22));
+        UNIT_ASSERT_VALUES_EQUAL(busy.Counters.GetTilingCounters().Portions->GetMaxOverloadLevel(), 4);
+        UNIT_ASSERT(!asks(far));
+        UNIT_ASSERT(!far->Take());
+
+        // The busy planner's task takes its stack off the unlocked view, and the advance of the furthest planner goes.
+        UNIT_ASSERT(busy.Take());
+        const auto task = far->Take();
+        UNIT_ASSERT(task);
+        UNIT_ASSERT(task->Reason == ETaskReason::AdvanceMerge);
+        // Its target is handed out: on the unlocked view it lags by nothing and leaves its bucket. The highest is now 2,
+        // and bucket 1 is within the gap of it.
+        UNIT_ASSERT_VALUES_EQUAL(far->Core.GetDelayBucket(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(near->Counters.DelayBuckets->GetMax(), 2);
+        UNIT_ASSERT(asks(near));
+        UNIT_ASSERT(near->Take());
+    }
+
+    Y_UNIT_TEST(AdvanceThatCannotActLeavesItsBucket) {
+        const auto far = Lagging(800);
+        const auto near = Lagging(100);
+        UNIT_ASSERT(!near->Core.GetSchedulingPriority());
+        // The furthest planner's target is locked by something else, an eviction, say: its advance stalls. A bucket
+        // nobody works on would hold back every other shard of the node, so it reports none.
+        far->Locked.insert(2);
+        UNIT_ASSERT(!far->Take());
+        UNIT_ASSERT(far->Core.IsAdvanceStalled());
+        UNIT_ASSERT_VALUES_EQUAL(far->Core.GetDelayBucket(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(near->Counters.DelayBuckets->GetMax(), 1);
+        UNIT_ASSERT(near->Take());
+    }
+
+    Y_UNIT_TEST(ForcedCompactionIsNotHeldBackByTheBuckets) {
+        const auto far = Lagging(800);
+        const auto near = Lagging(100);
+        UNIT_ASSERT(!near->Take());
+        // The request's marker covers the target: the advance runs whatever the other shards' buckets are.
+        near->Core.StartForcedCompaction(1, 950);
+        const auto task = near->Take();
+        UNIT_ASSERT(task);
+        UNIT_ASSERT_EQUAL(near->Ids(*task), (std::vector<ui64>{ 1, 2 }));
+        UNIT_ASSERT_VALUES_EQUAL(task->Priority.GetLevel(), 1);
     }
 
     Y_UNIT_TEST(StalledAdvanceStopsCountingUntilPortionsChange) {
@@ -1318,6 +1468,34 @@ Y_UNIT_TEST_SUITE(TilingSAdvance) {
         }
     }
 
+    Y_UNIT_TEST(CutInsideATakenLinePortionMovesToItsEnd) {
+        // Three line portions. The target reaches over all of them and beyond; a second tree portion starts inside the
+        // second line portion and is the first that does not fit the budget of 64 000.
+        TFixture f;
+        const auto second = Portion(2, 100, 199, 10);
+        second->RawBytes = 52'000;
+        f.Load({ Portion(1, 0, 99, 10), second, Portion(3, 200, 299, 10) });
+        f.Add(Portion(4, 50, 900, 11));
+        const auto late = Portion(5, 150, 800, 12);
+        late->RawBytes = 8'000;
+        f.Add(late);
+        const auto task = f.TakeAdvance();
+        UNIT_ASSERT(task);
+        UNIT_ASSERT(task->Reason == ETaskReason::AdvancePrefix);
+        UNIT_ASSERT(task->StopCause == EStopCause::BytesLimit);
+        UNIT_ASSERT_EQUAL(f.Ids(*task), (std::vector<ui64>{ 1, 2, 4 }));
+        UNIT_ASSERT_VALUES_EQUAL(task->TargetLevel, LINE_LEVEL);
+        // Cut at 150, where the portion that did not fit starts, the rows of the second line portion from 150 on would
+        // leave the line with the remainder. The window closes at that portion's last key instead.
+        UNIT_ASSERT_VALUES_EQUAL(f.Cuts(*task), "]199 ");
+        // The slice up to 199 enters the line. The remainder holds rows of the target only; it intersects the third
+        // line portion and stays outside, so nothing older than the target is outside the line.
+        f.Finish(*task, { LinePortion(6, 0, 199, 10), LinePortion(7, 200, 900, 11) });
+        UNIT_ASSERT_VALUES_EQUAL(f.LevelOf(6), LINE_LEVEL);
+        UNIT_ASSERT(f.LevelOf(7) != LINE_LEVEL);
+        UNIT_ASSERT_VALUES_EQUAL(*f.Core.GetForcedCompactedSnapshot(), 11);
+    }
+
     Y_UNIT_TEST(IdealSweepStopsAtItsCap) {
         // The dry sweep behind IdealBytes goes ideal_sweep_budgets budgets far, eight of 64'000 here: 128 portions.
         for (const ui64 chain : { 100, 200 }) {
@@ -1516,10 +1694,12 @@ Y_UNIT_TEST_SUITE(TilingSAdvance) {
         const auto task = f.TakeAdvance();
         UNIT_ASSERT(task);
         UNIT_ASSERT_EQUAL(f.Ids(*task), (std::vector<ui64>{ 1, 2 }));
-        // Eight are passed over; the window is cut at the start of the ninth.
+        // Eight are passed over and the walk stops at the ninth, which starts at 90, inside the taken line portion. A
+        // cut there would send the line portion's rows from 90 on out of the line, so the window closes at its last
+        // key, 999, which is the task's right border: no cut is left.
         UNIT_ASSERT(task->Reason == ETaskReason::AdvancePrefix);
         UNIT_ASSERT(task->StopCause == EStopCause::PortionsLimit);
-        UNIT_ASSERT_VALUES_EQUAL(f.Cuts(*task), "[90 ");
+        UNIT_ASSERT_VALUES_EQUAL(f.Cuts(*task), "");
         UNIT_ASSERT_C(f.LockQueries <= 12, f.LockQueries);
     }
 

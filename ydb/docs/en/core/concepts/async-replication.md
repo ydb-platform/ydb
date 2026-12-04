@@ -152,7 +152,7 @@ replication-scope preserves the original section address and is linked from the 
 * {{ ydb-short-name }} supports the following types of replicated objects:
 
   * [row-based tables](datamodel/table.md#row-oriented-tables), including those with synchronous secondary indexes (unique indexes are supported; vector indexes are excluded)
-  * [user topics](datamodel/topic.md) with a fixed set of partitions, explicitly specified when replication is created, with the `EnableTopicReplication` flag enabled and the `ROW` consistency level
+  * [user topics](datamodel/topic.md), explicitly specified when replication is created, with the `EnableTopicReplication` flag enabled and the `ROW` consistency level. Auto-partitioning must be disabled; all partitions must be active, have consecutive IDs starting at zero, and have no parent or child partitions
   * [directories](datamodel/dir.md)
 
     {{ ydb-short-name }} will replicate all row-based tables that are located in the given directories and subdirectories at the time the asynchronous replication instance is created.

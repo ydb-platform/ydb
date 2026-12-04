@@ -14,7 +14,6 @@ INCLUDE(${ARCADIA_ROOT}/ydb/public/tools/ydb_recipe/recipe.inc)
 IF (SANITIZER_TYPE == "thread")
     SUPPRESSIONS(
         ${ARCADIA_ROOT}/ydb/tests/tsan.supp
-        ${ARCADIA_ROOT}/ydb/tests/suppressions/grpcio/tsan.supp
     )
 ENDIF()
 

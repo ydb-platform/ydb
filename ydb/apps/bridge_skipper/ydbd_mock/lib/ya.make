@@ -35,8 +35,4 @@ PEERDIR(
     contrib/python/aiohttp
 )
 
-IF (SANITIZER_TYPE == "thread")
-    SUPPRESSIONS(${ARCADIA_ROOT}/ydb/tests/suppressions/grpcio/tsan.supp)
-ENDIF()
-
 END()

@@ -189,7 +189,13 @@ bool IsLookupJoinApplicableDetailed(const std::shared_ptr<TRelOptimizerNode>& no
     }
 
     // The rewrite rule has to be able to rewrite every lookup join chosen here, so both use one chooser.
-    const auto target = ChooseLookupJoinTarget(*read, columns, rightJoinKeys, joinKind == EJoinKind::InnerJoin, ctx.KqpCtx, ctx.TypeCtx);
+    // The points the chooser builds are kept in the prefix, which the rewrite rule reads again
+    std::optional<TLookupPointsContext> pointsCtx;
+    if (ctx.TypeCtx) {
+        pointsCtx.emplace(TLookupPointsContext{ctx.ExprCtx, *ctx.TypeCtx});
+    }
+    const auto target = ChooseLookupJoinTarget(*read, columns, rightJoinKeys, joinKind == EJoinKind::InnerJoin, ctx.KqpCtx, ctx.TypeCtx,
+                                               pointsCtx ? &*pointsCtx : nullptr);
     if (target) {
         if (IsCostBasedLookupJoinSelectionEnabled(ctx.KqpCtx)) {
             costPerLeftRow = target->CostPerLeftRow;

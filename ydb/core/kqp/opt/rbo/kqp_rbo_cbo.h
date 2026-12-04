@@ -57,7 +57,7 @@ struct TRBORelOptimizerNode : public TRelOptimizerNode {
 
 struct TRBOProviderContext : public TKqpProviderContext {
     TRBOProviderContext(const TKqpOptimizeContext& kqpCtx, const int optLevel, bool useBlockHashJoin, const TColumnLineage& lineage,
-                        TExprContext& exprCtx, const NYql::TTypeAnnotationContext* typeCtx = nullptr)
+                        TExprContext& exprCtx, NYql::TTypeAnnotationContext* typeCtx = nullptr)
         : TKqpProviderContext(kqpCtx, optLevel, useBlockHashJoin)
         , Lineage(lineage)
         , ExprCtx(exprCtx)
@@ -87,8 +87,8 @@ struct TRBOProviderContext : public TKqpProviderContext {
     const TColumnLineage& Lineage;
     // Resolves the names of the columns to check the types of the join keys
     TExprContext& ExprCtx;
-    // Column statistics for the lookup costs, if any
-    const NYql::TTypeAnnotationContext* TypeCtx;
+    // Column statistics for the lookup costs, if any; the lookup join chooser builds the points of prefixes with it
+    NYql::TTypeAnnotationContext* TypeCtx;
 
 private:
     // The cost per left row of the target IsJoinApplicable chose, by the right join keys and the join kind. The solver

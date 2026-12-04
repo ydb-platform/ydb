@@ -266,7 +266,8 @@ std::optional<THashSet<TString>> GetLookupJoinKeyColumns(const TOpRead& read, co
 std::optional<TLookupJoinTarget> ChooseLookupJoinTarget(const TOpRead& read, const TVector<TString>& readColumns,
                                                         const THashSet<TString>& joinKeyColumns, bool innerJoin,
                                                         const NOpt::TKqpOptimizeContext& kqpCtx,
-                                                        const NYql::TTypeAnnotationContext* typeCtx) {
+                                                        const NYql::TTypeAnnotationContext* typeCtx,
+                                                        const TLookupPointsContext* pointsCtx) {
     // Only supports row storage tables.
     if (read.GetTableStorageType() != NYql::EStorageType::RowStorage) {
         return std::nullopt;
@@ -310,9 +311,12 @@ std::optional<TLookupJoinTarget> ChooseLookupJoinTarget(const TOpRead& read, con
     }
 
     const size_t pointsLimit = kqpCtx.Config->GetIdxLookupJoinPointsLimit();
-    std::optional<TLookupJoinTarget> best;
-    // The longest looked up key prefix wins, and a covering table wins a tie, because it needs a single lookup.
-    std::pair<size_t, bool> bestScore;
+    struct TCandidate {
+        TLookupJoinTarget Target;
+        // The longest looked up key prefix wins, and a covering table wins a tie, because it needs a single lookup.
+        std::pair<size_t, bool> Score;
+    };
+    TVector<TCandidate> candidates;
 
     // Candidates are considered in the order of preference, so the first one wins a tie.
     auto consider = [&](const TIntrusivePtr<TKikimrTableMetadata>& meta, const TOpRead::TPointPrefix* prefix) {
@@ -342,26 +346,12 @@ std::optional<TLookupJoinTarget> ChooseLookupJoinTarget(const TOpRead& read, con
             return;
         }
 
+        double cost = 0;
         if (costBased) {
             const double points = prefix && prefix->ExpectedMaxPoints ? static_cast<double>(*prefix->ExpectedMaxPoints) : 1.0;
-            const double cost = EstimateLookupCostPerLeftRow(*meta, *mainTableDesc.Metadata, !mainTable, len, points, typeCtx);
-
-            // Costs closer than the relative epsilon are a tie, so estimation noise does not flip the choice
-            if (best && cost >= best->CostPerLeftRow * (1 - 1e-9)) {
-                return;
-            }
-
-            best = TLookupJoinTarget{meta, prefix, mainTable, cost};
-            return;
+            cost = EstimateLookupCostPerLeftRow(*meta, *mainTableDesc.Metadata, !mainTable, len, points, typeCtx);
         }
-
-        const std::pair<size_t, bool> score{len, !mainTable};
-        if (best && score <= bestScore) {
-            return;
-        }
-
-        best = TLookupJoinTarget{meta, prefix, mainTable};
-        bestScore = score;
+        candidates.push_back(TCandidate{TLookupJoinTarget{meta, prefix, mainTable, cost}, {len, !mainTable}});
     };
 
     // The read table is preferred, so the read is not redirected without a reason.
@@ -411,7 +401,46 @@ std::optional<TLookupJoinTarget> ChooseLookupJoinTarget(const TOpRead& read, con
         }
     }
 
-    return best;
+    // The prefix of a target is chosen by its predicted points. The extractor may count more, e.g. one per branch of an Or
+    // which the prediction merged, so the points are built for the winner only and checked as the rewrite uses them.
+    const size_t joinPointsLimit = innerJoin ? pointsLimit : std::min<size_t>(pointsLimit, 1);
+    auto pointsHold = [&](const TOpRead::TPointPrefix* prefix) {
+        if (!prefix || !pointsCtx) {
+            return true;
+        }
+        const auto points = prefix->GetPoints(pointsCtx->ExprCtx, pointsCtx->TypeCtx);
+        return points && points->ExpectedMaxPoints && *points->ExpectedMaxPoints <= joinPointsLimit;
+    };
+
+    TVector<bool> rejected(candidates.size(), false);
+    while (true) {
+        std::optional<size_t> best;
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            if (rejected[i]) {
+                continue;
+            }
+            if (!best) {
+                best = i;
+                continue;
+            }
+            const auto& candidate = candidates[i];
+            const auto& current = candidates[*best];
+            // Costs closer than the relative epsilon are a tie, so estimation noise does not flip the choice
+            const bool better = costBased ? candidate.Target.CostPerLeftRow < current.Target.CostPerLeftRow * (1 - 1e-9)
+                                          : candidate.Score > current.Score;
+            if (better) {
+                best = i;
+            }
+        }
+
+        if (!best) {
+            return std::nullopt;
+        }
+        if (pointsHold(candidates[*best].Target.PointPrefix)) {
+            return candidates[*best].Target;
+        }
+        rejected[*best] = true;
+    }
 }
 
 TExprNode::TPtr BuildTableCallable(const TKikimrTableMetadata& meta, TPositionHandle pos, TExprContext& ctx) {

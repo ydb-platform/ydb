@@ -995,6 +995,93 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         }
     }
 
+    // The prefix of the primary key is predicted to one point, a = 2, but the extractor counts one per branch of the Or, two,
+    // which is over the limit of a left join. The chooser has to take the next target, the prefix c = 1 of the index, instead
+    // of giving up the lookup join.
+    Y_UNIT_TEST(LookupJoinPrefixFallback) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        appConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(3);
+        appConfig.MutableTableServiceConfig()->SetDefaultEnableShuffleElimination(false);
+        appConfig.MutableTableServiceConfig()->SetEnableAutoIndexSelectionForIndexLookupJoin(true);
+        appConfig.MutableTableServiceConfig()->SetEnableLookupJoinPointPrefixes(true);
+        appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
+
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+
+        auto schemeResult = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/l` (
+                k Int64 NOT NULL,
+                PRIMARY KEY (k)
+            );
+
+            CREATE TABLE `/Root/r` (
+                a Int64 NOT NULL,
+                b Int64 NOT NULL,
+                c Int64,
+                v Int64,
+                PRIMARY KEY (a, b)
+            );
+        )").GetValueSync();
+        UNIT_ASSERT_C(schemeResult.IsSuccess(), schemeResult.GetIssues().ToString());
+
+        {
+            NYdb::TValueBuilder rows;
+            rows.BeginList();
+            for (i64 k : {1, 2, 3}) {
+                rows.AddListItem().BeginStruct().AddMember("k").Int64(k).EndStruct();
+            }
+            rows.EndList();
+            auto upsertResult = db.BulkUpsert("/Root/l", rows.Build()).GetValueSync();
+            UNIT_ASSERT_C(upsertResult.IsSuccess(), upsertResult.GetIssues().ToString());
+        }
+
+        {
+            NYdb::TValueBuilder rows;
+            rows.BeginList();
+            for (const auto& [a, b, c, v] : TVector<std::tuple<i64, i64, i64, i64>>{{2, 1, 1, 10}, {2, 2, 1, 20}, {1, 1, 1, 30}, {2, 3, 0, 40}}) {
+                rows.AddListItem().BeginStruct()
+                    .AddMember("a").Int64(a)
+                    .AddMember("b").Int64(b)
+                    .AddMember("c").OptionalInt64(c)
+                    .AddMember("v").OptionalInt64(v)
+                    .EndStruct();
+            }
+            rows.EndList();
+            auto upsertResult = db.BulkUpsert("/Root/r", rows.Build()).GetValueSync();
+            UNIT_ASSERT_C(upsertResult.IsSuccess(), upsertResult.GetIssues().ToString());
+        }
+
+        // Added after the rows, since BulkUpsert does not write to a table with a synchronous index
+        schemeResult = session.ExecuteSchemeQuery("ALTER TABLE `/Root/r` ADD INDEX ix_cb GLOBAL ON (c, b) COVER (v);").GetValueSync();
+        UNIT_ASSERT_C(schemeResult.IsSuccess(), schemeResult.GetIssues().ToString());
+
+        const TString query = R"(
+            SELECT l.k, r.v
+            FROM `/Root/l` AS l
+            LEFT JOIN (SELECT b, v FROM `/Root/r` WHERE (a = 1 OR a = 2) AND a >= 2 AND c = 1) AS r
+              ON l.k = r.b
+            ORDER BY l.k;
+        )";
+
+        auto querySession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        auto result = querySession.ExecuteQuery(query, NYdb::NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(result.GetResultSet(0)), R"([[1;[10]];[2;[20]];[3;#]])");
+
+        auto explained = querySession.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(),
+                NYdb::NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).ExtractValueSync();
+        UNIT_ASSERT_C(explained.IsSuccess(), explained.GetIssues().ToString());
+        const auto ast = TString{*explained.GetStats()->GetAst()};
+
+        UNIT_ASSERT_C(ast.Contains("KqpIndexLookupJoin"), ast);
+        UNIT_ASSERT_C(!StreamLookupsInto(ast, "/Root/r/ix_cb/indexImplTable").empty(), ast);
+    }
+
     Y_UNIT_TEST(LookupJoins_newRbo) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);

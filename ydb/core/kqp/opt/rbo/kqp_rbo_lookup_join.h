@@ -52,10 +52,19 @@ std::optional<THashSet<TString>> GetLookupJoinKeyColumns(const TOpRead& read, co
 double EstimateLookupJoinCost(const NOpt::TKqpProviderContext& joinCostModel, const TOptimizerStatistics& leftStats,
                               const TOptimizerStatistics& rightStats, double outputRows, double outputByteSize, double costPerLeftRow);
 
+// What the points of a predicted prefix are built with
+struct TLookupPointsContext {
+    NYql::TExprContext& ExprCtx;
+    NYql::TTypeAnnotationContext& TypeCtx;
+};
+
+// With pointsCtx, the points of the winner's prefix are built before it is taken. A prediction which does not hold, for
+// example more points than the limit, drops the winner and the next best target is taken instead.
 std::optional<TLookupJoinTarget> ChooseLookupJoinTarget(const TOpRead& read, const TVector<TString>& readColumns,
                                                         const THashSet<TString>& joinKeyColumns, bool innerJoin,
                                                         const NOpt::TKqpOptimizeContext& kqpCtx,
-                                                        const NYql::TTypeAnnotationContext* typeCtx);
+                                                        const NYql::TTypeAnnotationContext* typeCtx,
+                                                        const TLookupPointsContext* pointsCtx = nullptr);
 
 TExprNode::TPtr BuildTableCallable(const NYql::TKikimrTableMetadata& meta, NYql::TPositionHandle pos, NYql::TExprContext& ctx);
 

@@ -201,7 +201,8 @@ TIntrusivePtr<IOperator> TRewriteJoinToIndexLookupJoinRule::SimpleMatchAndApply(
     }
 
     // The same column statistics the CBO costed the targets with, so a cost-based choice gives the target the CBO costed
-    const auto target = ChooseLookupJoinTarget(*read, readColumns, *joinKeyColumns, joinKind == "Inner", ctx.KqpCtx, &ctx.TypeCtx);
+    const TLookupPointsContext pointsCtx{ctx.ExprCtx, ctx.TypeCtx};
+    const auto target = ChooseLookupJoinTarget(*read, readColumns, *joinKeyColumns, joinKind == "Inner", ctx.KqpCtx, &ctx.TypeCtx, &pointsCtx);
     if (!target) {
         return input;
     }
@@ -218,8 +219,7 @@ TIntrusivePtr<IOperator> TRewriteJoinToIndexLookupJoinRule::SimpleMatchAndApply(
 
     const auto table = TKqpTable(read->GetTable());
 
-    // The points of the chosen prefix are built here, the only place which needs them.
-    // The prediction the target was chosen by may not hold, then the lookup goes without the prefix.
+    // The chooser built the points of the chosen prefix and checked them, so this only takes them from the prefix.
     std::optional<TOpRead::TPointPrefix::TPoints> points;
     if (const auto* pointPrefix = target->PointPrefix) {
         points = pointPrefix->GetPoints(ctx.ExprCtx, ctx.TypeCtx);

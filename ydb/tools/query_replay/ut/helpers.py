@@ -24,11 +24,8 @@ REPLAY_GUC_MARKER = 'Replay GUC:'
 
 
 class PlanMismatchError(AssertionError):
-    """Recorded plan still disagrees with the recomputed one.
+    """Recorded vs recomputed plan disagree (known-FP xfails use raises=)."""
 
-    Known-FP xfails use ``raises=PlanMismatchError`` so compile/process
-    failures stay hard fails; drop those xfails once the ticket is fixed.
-    """
 
 # Opt-in only; never set in production QR pipelines (may contain ydb_user).
 DUMP_GUC_ENV = {'YDB_QUERY_REPLAY_DUMP_GUC': '1'}
@@ -109,7 +106,6 @@ def table_meta(*tables):
 
 
 def _table_dict_to_proto(table):
-    """Build TKqpTableMetadataProto from the same dict shape as table_meta JSON."""
     proto = kqp_pb2.TKqpTableMetadataProto()
     proto.DoesExist = table['DoesExist']
     proto.Cluster = table['Cluster']
@@ -131,11 +127,7 @@ def _table_dict_to_proto(table):
 
 
 def table_meta_encoded_proto(*tables):
-    """Capture-style metadata (EMetaSerializationType::EncodedProto).
-
-    Production AddMessageToReplayLog stores table_metadata as a JSON *string*
-    whose value is an array of base64-encoded TKqpTableMetadataProto blobs.
-    """
+    """EncodedProto: table_metadata is a JSON string of base64 protos."""
     encoded = [
         base64.b64encode(_table_dict_to_proto(table).SerializeToString()).decode('ascii')
         for table in tables
@@ -164,7 +156,6 @@ def run_replay(binary, query, *options, timeout=60, env=None):
         **query,
     }
     run_env = os.environ.copy()
-    # Do not inherit dump flag from the parent; tests opt in via env=.
     run_env.pop('YDB_QUERY_REPLAY_DUMP_GUC', None)
     if env:
         run_env.update(env)
@@ -213,10 +204,7 @@ def assert_local_plan_ok(query):
 
 
 def assert_local_retry_ok(query):
-    """Local compile succeeds and StartCompilation ran twice (NewRBO→legacy).
-
-    Local CLI has no TRACE fallback line; opt-in GUC dumps once per StartCompilation.
-    """
+    """Local retry: two opt-in GUC dumps (NewRBO then legacy StartCompilation)."""
     output = assert_local_compile_ok(query, env=DUMP_GUC_ENV)
     dumps = guc_dump_bodies(output)
     assert len(dumps) >= 2, _msg(
@@ -230,8 +218,6 @@ def assert_yt_ok(query, *options):
     result = run_replay(YT_BINARY, query, *options)
     output = result.stdout
     assert result.returncode == 0, _msg(query, output)
-    # Raise PlanMismatchError before unspecified checks so known-FP xfails
-    # do not swallow compile_error / missing success as the same XFAIL.
     if PLAN_MISMATCH_MARKER in output:
         raise PlanMismatchError(_msg(query, output))
     lines = output.splitlines()

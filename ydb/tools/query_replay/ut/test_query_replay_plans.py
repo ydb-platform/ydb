@@ -1,10 +1,4 @@
-"""
-Compare the recorded plan against stats recomputed by the compiler.
-
-Matching fixtures must pass without `Found plan mismatch`.
-Deliberate mismatch is detected via diagnostic (local Success stays true).
-Known tooling false-positives are the same check, marked xfail until fixed.
-"""
+"""Recorded vs recomputed plan: match, deliberate mismatch, known FP xfails."""
 
 import json
 
@@ -100,7 +94,6 @@ DELIBERATE_PLAN_MISMATCH = {
 
 
 def _xfail(kind, query, reason, *, id):
-    # raises=PlanMismatchError: crash/compile_error stay hard fails; XPASS when fixed.
     return pytest.param(
         kind,
         query,
@@ -130,7 +123,6 @@ INSERT_RETURNING_PLAN = {
     **table_meta(TABLE_T1),
 }
 
-# Same assert_plan_ok as MATCHING_PLANS; xfail until ticket fix — then remove the mark.
 KNOWN_FALSE_POSITIVE_CASES = (
     _xfail(
         'yt',

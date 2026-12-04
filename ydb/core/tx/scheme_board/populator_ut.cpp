@@ -1278,7 +1278,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
             auto desc = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
             desc->Record = GenerateDescribe(path, pathId, ++version);
             desc->Record.SetStatus(NKikimrScheme::StatusSuccess);
-            runtime.Send(new IEventHandle(populator, writer, desc.Release(), 0, version));
+            runtime.Send(new IEventHandle(populator, writer, desc.Release(), 0, version), 0, true);
             auto ack = runtime.GrabEdgeEvent<TUpdateAck>(writer, timeout);
             UNIT_ASSERT(ack);
             UNIT_ASSERT_VALUES_EQUAL(ack->Cookie, version);

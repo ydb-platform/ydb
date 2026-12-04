@@ -112,7 +112,7 @@ The `ToBinaryStringBit` function maps coordinates that are greater than `0` to `
 
 ### Text embedder {#applyremoteembedder}
 
-`ApplyRemoteEmbedder` calls a remote model from YQL to convert text into numeric vectors for vector search. The function accepts a single string or a stream of rows. It sends rows from the stream to the service in batches. The service must support the [OpenAI Embeddings API](https://developers.openai.com/api/reference/resources/embeddings/methods/create). See the [text embedding examples](#applyremoteembedder-examples).
+`ApplyRemoteEmbedder` calls a remote model from YQL to convert text into numeric vectors for vector search. The function accepts a single string or a batch of rows. It sends rows from the table to the service in batches. The service must support the [OpenAI Embeddings API](https://developers.openai.com/api/reference/resources/embeddings/methods/create). See the [text embedding examples](#applyremoteembedder-examples).
 
 #### Scalar signature {#applyremoteembedder-scalar}
 
@@ -125,7 +125,7 @@ Knn::ApplyRemoteEmbedder(
 ) -> Struct<Embedding: String, Status: Uint32>
 ```
 
-#### Stream signature {#applyremoteembedder-batch}
+#### Batch signature {#applyremoteembedder-batch}
 
 ```text
 Knn::ApplyRemoteEmbedder(
@@ -149,7 +149,7 @@ To store the token, use the [CREATE SECRET](../../syntax/create-secret.md) state
 
 For each omitted optional `Uint32?` argument, the function uses the value in the Default column.
 
-#### Input stream and batch parameters
+#### Batch parameters
 
 Each row in `InputStream` must contain exactly two fields.
 
@@ -161,7 +161,7 @@ Each row in `InputStream` must contain exactly two fields.
 | Argument | Default | Effect |
 | --- | --- | --- |
 | `BatchSize` | `32` | Maximum rows per request. Must be greater than zero. |
-| `MaxTokensPerSecond` | `0` (unlimited) | Target number of input tokens per second for each stream. |
+| `MaxTokensPerSecond` | `0` (unlimited) | Target number of input tokens per second. |
 
 #### Implementation details
 
@@ -195,7 +195,7 @@ The YQL query fails in the following cases.
 | Invalid arguments | For example, `Timeout` is zero. |
 | Unavailable secret | The function cannot retrieve the secret specified by `AuthSecretName`. |
 | Text size limit | The input text exceeds 1 MiB in a scalar call. |
-| Row size limit | An input stream row exceeds the batch size limit in bytes. |
+| Row size limit | An input row batch exceeds the size limit in bytes. |
 | Time limit | The delay required by the token rate limit reaches or exceeds the time remaining for the batch. |
 
 {% endif %}

@@ -17,6 +17,8 @@
 #include <ydb/services/workload_manager/common/helpers.h>
 #include <ydb/services/workload_manager/tables/table_queries.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_WORKLOAD_SERVICE
+
 namespace NKikimr::NWorkloadManager {
 
 namespace {
@@ -80,7 +82,7 @@ public:
     }
 
     void HandlePoison() {
-        YDB_LOG_WARN_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Got poison, stop workload service",
+        YDB_LOG_WARN("[WorkloadService] Got poison, stop workload service",
             {"logPrefix", LogPrefix()});
 
         // Unsubscribe from all scheme cache watches
@@ -101,7 +103,7 @@ public:
     }
 
     void HandleSetConfigSubscriptionResponse() const {
-        YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Subscribed for config changes",
+        YDB_LOG_DEBUG("[WorkloadService] Subscribed for config changes",
             {"logPrefix", LogPrefix()});
     }
 
@@ -116,11 +118,11 @@ public:
         // TODO: On disable, clear WM pool policy and subscriptions in the scheduler, preserving live query accounting.
         // Ignore late updates from old subscriptions and rediscover pools on enable as on first startup.
         if (EnabledResourcePools) {
-            YDB_LOG_INFO_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Resource pools was enabled",
+            YDB_LOG_INFO("[WorkloadService] Resource pools was enabled",
                 {"logPrefix", LogPrefix()});
             InitializeWorkloadService();
         } else {
-            YDB_LOG_INFO_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Resource pools was disabled",
+            YDB_LOG_INFO("[WorkloadService] Resource pools was disabled",
                 {"logPrefix", LogPrefix()});
         }
 
@@ -130,7 +132,7 @@ public:
 
     void Handle(TEvTenantNodeEnumerator::TEvLookupResult::TPtr& ev) {
         if (!ev->Get()->Success) {
-            YDB_LOG_WARN_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Failed to discover tenant nodes",
+            YDB_LOG_WARN("[WorkloadService] Failed to discover tenant nodes",
                 {"logPrefix", LogPrefix()});
             return;
         }
@@ -138,7 +140,7 @@ public:
         NodeCount = ev->Get()->AssignedNodes.size();
         ScheduleNodeInfoRequest();
 
-        YDB_LOG_TRACE_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Updated node info, node",
+        YDB_LOG_TRACE("[WorkloadService] Updated node info, node",
             {"logPrefix", LogPrefix()},
             {"count", NodeCount});
     }
@@ -146,23 +148,23 @@ public:
     void Handle(TEvents::TEvUndelivered::TPtr& ev) const {
         switch (ev->Get()->SourceType) {
             case NConsole::TEvConfigsDispatcher::EvSetConfigSubscriptionRequest:
-                YDB_LOG_CRIT_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Failed to deliver subscription request to config dispatcher",
+                YDB_LOG_CRIT("[WorkloadService] Failed to deliver subscription request to config dispatcher",
                     {"logPrefix", LogPrefix()});
                 break;
 
             case NConsole::TEvConsole::EvConfigNotificationResponse:
-                YDB_LOG_ERROR_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Failed to deliver config notification response",
+                YDB_LOG_ERROR("[WorkloadService] Failed to deliver config notification response",
                     {"logPrefix", LogPrefix()});
                 break;
 
             case TEvInterconnect::EvListNodes:
-                YDB_LOG_WARN_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Failed to deliver list nodes request",
+                YDB_LOG_WARN("[WorkloadService] Failed to deliver list nodes request",
                     {"logPrefix", LogPrefix()});
                 ScheduleNodeInfoRequest();
                 break;
 
             default:
-                YDB_LOG_ERROR_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Undelivered event with unexpected source",
+                YDB_LOG_ERROR("[WorkloadService] Undelivered event with unexpected source",
                     {"logPrefix", LogPrefix()},
                     {"type", ev->Get()->SourceType});
                 break;
@@ -177,7 +179,7 @@ public:
             return;
         }
 
-        YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Received subscription request",
+        YDB_LOG_DEBUG("[WorkloadService] Received subscription request",
             {"logPrefix", LogPrefix()},
             {"databaseId", databaseId},
             {"poolId", poolId});
@@ -193,7 +195,7 @@ public:
         }
 
         const TString& databaseId = ev->Get()->DatabaseId;
-        YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Received new request",
+        YDB_LOG_DEBUG("[WorkloadService] Received new request",
             {"logPrefix", LogPrefix()},
             {"workerActorId", workerActorId},
             {"databaseId", databaseId},
@@ -207,7 +209,7 @@ public:
         const TString& poolId = ev->Get()->PoolId;
         const TString& sessionId = ev->Get()->SessionId;
         if (GetOrCreateDatabaseState(databaseId)->PendingSessionIds.contains(sessionId)) {
-            YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Finished request with worker actor wait for place request",
+            YDB_LOG_DEBUG("[WorkloadService] Finished request with worker actor wait for place request",
                 {"logPrefix", LogPrefix()},
                 {"sender", ev->Sender},
                 {"databaseId", databaseId},
@@ -223,7 +225,7 @@ public:
             return;
         }
 
-        YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Finished request with worker actor",
+        YDB_LOG_DEBUG("[WorkloadService] Finished request with worker actor",
             {"logPrefix", LogPrefix()},
             {"sender", ev->Sender},
             {"databaseId", databaseId},
@@ -288,7 +290,7 @@ private:
         const TString& databaseId = ev->Get()->DatabaseId;
 
         if (ev->Get()->Status == Ydb::StatusIds::SUCCESS) {
-            YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Successfully fetched database info",
+            YDB_LOG_DEBUG("[WorkloadService] Successfully fetched database info",
                 {"logPrefix", LogPrefix()},
                 {"databaseId", databaseId},
                 {"serverless", ev->Get()->Serverless},
@@ -303,14 +305,14 @@ private:
 
                 Send(MakeSchemeCacheID(), subscribeEvent);
 
-                YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Subscribed to scheme cache watch",
+                YDB_LOG_DEBUG("[WorkloadService] Subscribed to scheme cache watch",
                     {"logPrefix", LogPrefix()},
                     {"database", databaseId},
                     {"pathId", ev->Get()->PathId},
                     {"watchKey", databaseState->WatchKey});
             }
         } else {
-            YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Failed to fetch database info",
+            YDB_LOG_DEBUG("[WorkloadService] Failed to fetch database info",
                 {"logPrefix", LogPrefix()},
                 {"databaseId", databaseId},
                 {"status", ev->Get()->Status},
@@ -325,7 +327,7 @@ private:
     ///
     void Handle(TEvTxProxySchemeCache::TEvWatchNotifyDeleted::TPtr& ev) {
         const TString& databasePath = ev->Get()->Path;
-        YDB_LOG_WARN_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Database Cleaning all related states",
+        YDB_LOG_WARN("[WorkloadService] Database Cleaning all related states",
             {"logPrefix", LogPrefix()},
             {"deleted", databasePath});
 
@@ -339,7 +341,7 @@ private:
 
         // Cleaning all pools and database state for each matching database ID
         for (const TString& databaseId : databaseIdsToRemove) {
-            YDB_LOG_INFO_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Removing database state",
+            YDB_LOG_INFO("[WorkloadService] Removing database state",
                 {"logPrefix", LogPrefix()},
                 {"for", databaseId});
             CleanupDatabasePools(databaseId);
@@ -356,7 +358,7 @@ private:
 
         for (const auto& [poolKey, poolState] : PoolIdToState) {
             if (poolKey.StartsWith(prefix)) {
-                YDB_LOG_INFO_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Cleaning pool handler",
+                YDB_LOG_INFO("[WorkloadService] Cleaning pool handler",
                     {"logPrefix", LogPrefix()},
                     {"for", poolKey});
                 Send(poolState.PoolHandler, new TEvPrivate::TEvStopPoolHandler(true));
@@ -385,13 +387,13 @@ private:
 
         TActorId poolHandler;
         if (ev->Get()->Status == Ydb::StatusIds::SUCCESS) {
-            YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Successfully fetched",
+            YDB_LOG_DEBUG("[WorkloadService] Successfully fetched",
                 {"logPrefix", LogPrefix()},
                 {"pool", poolId},
                 {"databaseId", databaseId});
             poolHandler = GetOrCreatePoolState(databaseId, poolId, ev->Get()->PoolConfig)->PoolHandler;
         } else {
-            YDB_LOG_WARN_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Failed to fetch database",
+            YDB_LOG_WARN("[WorkloadService] Failed to fetch database",
                 {"logPrefix", LogPrefix()},
                 {"pool", poolId},
                 {"id", databaseId},
@@ -426,7 +428,7 @@ private:
             return;
         }
 
-        YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Successfully fetched pool",
+        YDB_LOG_DEBUG("[WorkloadService] Successfully fetched pool",
             {"logPrefix", LogPrefix()},
             {"poolId", poolId},
             {"databaseId", databaseId},
@@ -441,7 +443,7 @@ private:
         const TString& databaseId = ev->Get()->DatabaseId;
         const TString& poolId = ev->Get()->PoolId;
         const TString& sessionId = ev->Get()->SessionId;
-        YDB_LOG_TRACE_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Request placed into pool",
+        YDB_LOG_TRACE("[WorkloadService] Request placed into pool",
             {"logPrefix", LogPrefix()},
             {"databaseId", databaseId},
             {"poolId", poolId},
@@ -471,7 +473,7 @@ private:
         const auto& event = ev->Get()->Record;
         const TString& databaseId = event.GetDatabase();
         const TString& poolId = event.GetPoolId();
-        YDB_LOG_TRACE_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Got remote refresh request",
+        YDB_LOG_TRACE("[WorkloadService] Got remote refresh request",
             {"logPrefix", LogPrefix()},
             {"databaseId", databaseId},
             {"poolId", poolId},
@@ -485,7 +487,7 @@ private:
     void Handle(TEvPrivate::TEvCpuQuotaRequest::TPtr& ev) {
         const TActorId& poolHandler = ev->Sender;
         const double maxClusterLoad = ev->Get()->MaxClusterLoad;
-        YDB_LOG_TRACE_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Requested cpu quota from handler",
+        YDB_LOG_TRACE("[WorkloadService] Requested cpu quota from handler",
             {"logPrefix", LogPrefix()},
             {"poolHandler", poolHandler},
             {"maxClusterLoad", maxClusterLoad});
@@ -497,7 +499,7 @@ private:
     void Handle(TEvPrivate::TEvFinishRequestInPool::TPtr& ev) {
         const TString& databaseId = ev->Get()->DatabaseId;
         const TString& poolId = ev->Get()->PoolId;
-        YDB_LOG_TRACE_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Request finished in pool",
+        YDB_LOG_TRACE("[WorkloadService] Request finished in pool",
             {"logPrefix", LogPrefix()},
             {"databaseId", databaseId},
             {"poolId", poolId},
@@ -517,7 +519,7 @@ private:
     void Handle(TEvPrivate::TEvPrepareTablesRequest::TPtr& ev) {
         const TString& databaseId = ev->Get()->DatabaseId;
         const TString& poolId = ev->Get()->PoolId;
-        YDB_LOG_TRACE_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Got create teables request",
+        YDB_LOG_TRACE("[WorkloadService] Got create teables request",
             {"logPrefix", LogPrefix()},
             {"databaseId", databaseId},
             {"poolId", poolId});
@@ -538,11 +540,11 @@ private:
 
     void Handle(TEvPrivate::TEvCleanupTablesFinished::TPtr& ev) {
         if (ev->Get()->Success) {
-            YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Cleanup completed, tables",
+            YDB_LOG_DEBUG("[WorkloadService] Cleanup completed, tables",
                 {"logPrefix", LogPrefix()},
                 {"exists", ev->Get()->TablesExists});
         } else {
-            YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Failed to cleanup tables",
+            YDB_LOG_DEBUG("[WorkloadService] Failed to cleanup tables",
                 {"logPrefix", LogPrefix()},
                 {"issues", ev->Get()->Issues.ToOneLineString()});
         }
@@ -560,13 +562,13 @@ private:
         TablesCreationStatus = ev->Get()->Success ? ETablesCreationStatus::Finished : ETablesCreationStatus::NotStarted;
 
         if (ev->Get()->Success) {
-            YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Succefully created tables, send response to handlers",
+            YDB_LOG_DEBUG("[WorkloadService] Succefully created tables, send response to handlers",
                 {"logPrefix", LogPrefix()});
             OnTabelsCreated(true);
             return;
         }
 
-        YDB_LOG_ERROR_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Failed to create tables",
+        YDB_LOG_ERROR("[WorkloadService] Failed to create tables",
             {"logPrefix", LogPrefix()},
             {"issues", ev->Get()->Issues.ToOneLineString()});
         NYql::TIssues issues = GroupIssues(ev->Get()->Issues, "Failed to create workload service tables");
@@ -576,12 +578,12 @@ private:
     void Handle(TEvPrivate::TEvCpuLoadResponse::TPtr& ev) {
         const bool success = ev->Get()->Status == Ydb::StatusIds::SUCCESS;
         if (!success) {
-            YDB_LOG_ERROR_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Failed to fetch cpu load",
+            YDB_LOG_ERROR("[WorkloadService] Failed to fetch cpu load",
                 {"logPrefix", LogPrefix()},
                 {"status", ev->Get()->Status},
                 {"issues", ev->Get()->Issues.ToOneLineString()});
         } else {
-            YDB_LOG_TRACE_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Succesfully fetched cpu %, cpu",
+            YDB_LOG_TRACE("[WorkloadService] Succesfully fetched cpu %, cpu",
                 {"logPrefix", LogPrefix()},
                 {"load", 100.0 * ev->Get()->InstantLoad},
                 {"number", ev->Get()->CpuNumber});
@@ -595,7 +597,7 @@ private:
     void Handle(TEvPrivate::TEvResignPoolHandler::TPtr& ev) {
         const TString& databaseId = ev->Get()->DatabaseId;
         const TString& poolId = ev->Get()->PoolId;
-        YDB_LOG_TRACE_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Got resign request",
+        YDB_LOG_TRACE("[WorkloadService] Got resign request",
             {"logPrefix", LogPrefix()},
             {"databaseId", databaseId},
             {"poolId", poolId});
@@ -612,7 +614,7 @@ private:
     void Handle(TEvPrivate::TEvStopPoolHandlerResponse::TPtr& ev) {
         const TString& databaseId = ev->Get()->DatabaseId;
         const TString& poolId = ev->Get()->PoolId;
-        YDB_LOG_TRACE_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Got stop pool handler response",
+        YDB_LOG_TRACE("[WorkloadService] Got stop pool handler response",
             {"logPrefix", LogPrefix()},
             {"databaseId", databaseId},
             {"poolId", poolId});
@@ -630,7 +632,7 @@ private:
         }
         ServiceInitialized = true;
 
-        YDB_LOG_INFO_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Started workload service initialization",
+        YDB_LOG_INFO("[WorkloadService] Started workload service initialization",
             {"logPrefix", LogPrefix()});
         Register(CreateCleanupTablesActor());
         RunNodeInfoRequest();
@@ -642,7 +644,7 @@ private:
         }
 
         if (TablesCreationStatus == ETablesCreationStatus::NotStarted) {
-            YDB_LOG_INFO_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Started workload service tables creation",
+            YDB_LOG_INFO("[WorkloadService] Started workload service tables creation",
                 {"logPrefix", LogPrefix()});
             TablesCreationStatus = ETablesCreationStatus::Pending;
             Register(CreateTablesCreator());
@@ -736,12 +738,12 @@ private:
 
     void ReplyContinueError(const TActorId& replyActorId, ui64 queryId, Ydb::StatusIds::StatusCode status, NYql::TIssues issues) const {
         if (status == Ydb::StatusIds::UNSUPPORTED) {
-            YDB_LOG_TRACE_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Reply unsupported",
+            YDB_LOG_TRACE("[WorkloadService] Reply unsupported",
                 {"logPrefix", LogPrefix()},
                 {"replyActorId", replyActorId},
                 {"issues", issues.ToOneLineString()});
         } else {
-            YDB_LOG_WARN_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Reply continue error",
+            YDB_LOG_WARN("[WorkloadService] Reply continue error",
                 {"logPrefix", LogPrefix()},
                 {"status", status},
                 {"replyActorId", replyActorId},
@@ -751,7 +753,7 @@ private:
     }
 
     void ReplyCleanupError(const TActorId& replyActorId, Ydb::StatusIds::StatusCode status, const TString& message) const {
-        YDB_LOG_WARN_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Reply cleanup error",
+        YDB_LOG_WARN("[WorkloadService] Reply cleanup error",
             {"logPrefix", LogPrefix()},
             {"status", status},
             {"replyActorId", replyActorId},
@@ -766,7 +768,7 @@ private:
             return &databaseIt->second;
         }
 
-        YDB_LOG_INFO_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Creating new database state for id",
+        YDB_LOG_INFO("[WorkloadService] Creating new database state for id",
             {"logPrefix", LogPrefix()},
             {"databaseId", databaseId});
         return &DatabaseToState
@@ -782,7 +784,7 @@ private:
             return poolState;
         }
 
-        YDB_LOG_INFO_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Creating new handler for pool",
+        YDB_LOG_INFO("[WorkloadService] Creating new handler for pool",
             {"logPrefix", LogPrefix()},
             {"poolKey", poolKey});
 

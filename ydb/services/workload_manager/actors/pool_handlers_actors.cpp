@@ -10,6 +10,8 @@
 #include <ydb/services/workload_manager/session_updater.h>
 #include <ydb/services/workload_manager/tables/table_queries.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_WORKLOAD_SERVICE
+
 namespace NKikimr::NWorkloadManager {
 
 namespace {
@@ -183,13 +185,13 @@ public:
 
 private:
     void HandlePoison() {
-        YDB_LOG_WARN_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Got poison, stop pool handler",
+        YDB_LOG_WARN("[WorkloadService] Got poison, stop pool handler",
             {"logPrefix", LogPrefix()});
         this->PassAway();
     }
 
     void Handle(TEvPrivate::TEvStopPoolHandler::TPtr& ev) {
-        YDB_LOG_INFO_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Got stop pool handler request, waiting for requests",
+        YDB_LOG_INFO("[WorkloadService] Got stop pool handler request, waiting for requests",
             {"logPrefix", LogPrefix()},
             {"localSessionsSize", LocalSessions.size()});
         ResetCountersOnStrop = ev->Get()->ResetCounters;
@@ -224,7 +226,7 @@ private:
             return;
         }
 
-        YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Received new request, request",
+        YDB_LOG_DEBUG("[WorkloadService] Received new request, request",
             {"logPrefix", LogPrefix()},
             {"workerId", workerActorId},
             {"sessionId", sessionId},
@@ -270,7 +272,7 @@ private:
 
         request->State = TRequest::EState::Canceling;
 
-        YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Cancel request by deadline",
+        YDB_LOG_DEBUG("[WorkloadService] Cancel request by deadline",
             {"logPrefix", LogPrefix()},
             {"workerId", request->WorkerActorId},
             {"sessionId", request->SessionId});
@@ -293,20 +295,20 @@ private:
 
         const auto& result = ev->Get()->Result;
         if (!result) {
-            YDB_LOG_WARN_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Got empty notification",
+            YDB_LOG_WARN("[WorkloadService] Got empty notification",
                 {"logPrefix", LogPrefix()});
             return;
         }
 
         if (result->GetStatus() != NKikimrScheme::StatusSuccess) {
-            YDB_LOG_WARN_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Got bad watch notification",
+            YDB_LOG_WARN("[WorkloadService] Got bad watch notification",
                 {"logPrefix", LogPrefix()},
                 {"status", result->GetStatus()},
                 {"reason", result->GetReason()});
             return;
         }
 
-        YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Got watch notification",
+        YDB_LOG_DEBUG("[WorkloadService] Got watch notification",
             {"logPrefix", LogPrefix()});
 
         NResourcePool::TPoolSettings poolConfig;
@@ -327,7 +329,7 @@ private:
             return;
         }
 
-        YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Got delete notification",
+        YDB_LOG_DEBUG("[WorkloadService] Got delete notification",
             {"logPrefix", LogPrefix()});
         SendPoolInfoUpdate(std::nullopt, std::nullopt, Subscribers);
     }
@@ -360,7 +362,7 @@ public:
                 Counters.Cancelled->Inc();
             } else {
                 Counters.ContinueError->Inc();
-                YDB_LOG_WARN_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Reply continue error to session request",
+                YDB_LOG_WARN("[WorkloadService] Reply continue error to session request",
                     {"logPrefix", LogPrefix()},
                     {"status", status},
                     {"workerActorId", request->WorkerActorId},
@@ -444,7 +446,7 @@ protected:
 
         LocalSessions.erase(request->SessionId);
         if (StopHandler && LocalSessions.empty()) {
-            YDB_LOG_INFO_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] All requests finished, stop handler",
+            YDB_LOG_INFO("[WorkloadService] All requests finished, stop handler",
                 {"logPrefix", LogPrefix()});
             PassAway();
         }
@@ -484,14 +486,14 @@ private:
         if (status == Ydb::StatusIds::SUCCESS) {
             Counters.CleanupOk->Inc();
             Counters.CollectRequestLatency(request->ContinueTime);
-            YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Reply cleanup success to session local",
+            YDB_LOG_DEBUG("[WorkloadService] Reply cleanup success to session local",
                 {"logPrefix", LogPrefix()},
                 {"workerActorId", request->WorkerActorId},
                 {"id", request->SessionId},
                 {"flight", LocalInFlight});
         } else {
             Counters.CleanupError->Inc();
-            YDB_LOG_WARN_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Reply cleanup error to session",
+            YDB_LOG_WARN("[WorkloadService] Reply cleanup error to session",
                 {"logPrefix", LogPrefix()},
                 {"status", status},
                 {"workerActorId", request->WorkerActorId},
@@ -507,7 +509,7 @@ private:
 
         Counters.Cancelled->Inc();
         Counters.CollectRequestLatency(request->ContinueTime);
-        YDB_LOG_INFO_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Cancel request for worker session local",
+        YDB_LOG_INFO("[WorkloadService] Cancel request for worker session local",
             {"logPrefix", LogPrefix()},
             {"workerActorId", request->WorkerActorId},
             {"id", request->SessionId},
@@ -520,7 +522,7 @@ private:
         }
 
         if (WatchPathId) {
-            YDB_LOG_INFO_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Pool path has changed, new path",
+            YDB_LOG_INFO("[WorkloadService] Pool path has changed, new path",
                 {"logPrefix", LogPrefix()},
                 {"id", pathId});
             this->Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvWatchRemove(WatchKey));
@@ -528,7 +530,7 @@ private:
             WatchPathId = nullptr;
         }
 
-        YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Subscribed on schemeboard notifications",
+        YDB_LOG_DEBUG("[WorkloadService] Subscribed on schemeboard notifications",
             {"logPrefix", LogPrefix()},
             {"path", pathId});
         WatchPathId = std::make_unique<TPathId>(pathId);
@@ -540,7 +542,7 @@ private:
         if (PoolConfig == poolConfig) {
             return;
         }
-        YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Pool config has changed, queue in flight",
+        YDB_LOG_DEBUG("[WorkloadService] Pool config has changed, queue in flight",
             {"logPrefix", LogPrefix()},
             {"size", poolConfig.QueueSize},
             {"limit", poolConfig.ConcurrentQueryLimit});
@@ -717,7 +719,7 @@ protected:
 
         PendingRequests.emplace_back(request->SessionId);
         FifoCounters.PendingRequestsCount->Inc();
-        YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Request placed into pending queue, session request queue",
+        YDB_LOG_DEBUG("[WorkloadService] Request placed into pending queue, session request queue",
             {"logPrefix", LogPrefix()},
             {"id", request->SessionId},
             {"text", request->RequestText},
@@ -774,7 +776,7 @@ protected:
 private:
     void HandleRefreshState() {
         RefreshScheduled = false;
-        YDB_LOG_TRACE_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Try to start scheduled refresh",
+        YDB_LOG_TRACE("[WorkloadService] Try to start scheduled refresh",
             {"logPrefix", LogPrefix()});
 
         RefreshState();
@@ -784,7 +786,7 @@ private:
     }
 
     void HandleExternalRefreshState() {
-        YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Got remote refresh request",
+        YDB_LOG_DEBUG("[WorkloadService] Got remote refresh request",
             {"logPrefix", LogPrefix()});
         RefreshState(true);
     }
@@ -794,7 +796,7 @@ private:
         LastNodesInfoRefreshTime = TInstant::Now();
         NodeCount = ev->Get()->NodeCount;
 
-        YDB_LOG_TRACE_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Updated node info, node",
+        YDB_LOG_TRACE("[WorkloadService] Updated node info, node",
             {"logPrefix", LogPrefix()},
             {"count", NodeCount});
     }
@@ -819,7 +821,7 @@ private:
         RunningOperation = false;
 
         if (ev->Get()->Status != Ydb::StatusIds::SUCCESS) {
-            YDB_LOG_ERROR_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] refresh pool state failed",
+            YDB_LOG_ERROR("[WorkloadService] refresh pool state failed",
                 {"logPrefix", LogPrefix()},
                 {"status", ev->Get()->Status},
                 {"issues", ev->Get()->Issues.ToOneLineString()});
@@ -838,7 +840,7 @@ private:
             ScheduleRefresh();
         }
         FifoCounters.UpdateGlobalState(GlobalState);
-        YDB_LOG_TRACE_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] successfully refreshed pool state",
+        YDB_LOG_TRACE("[WorkloadService] successfully refreshed pool state",
             {"logPrefix", LogPrefix()},
             {"flight", GlobalState.RunningRequests},
             {"delayed", GlobalState.DelayedRequests});
@@ -879,7 +881,7 @@ private:
         ScheduleRefresh();
 
         if (ev->Get()->Status != Ydb::StatusIds::SUCCESS) {
-            YDB_LOG_ERROR_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] failed to delay request session",
+            YDB_LOG_ERROR("[WorkloadService] failed to delay request session",
                 {"logPrefix", LogPrefix()},
                 {"status", ev->Get()->Status},
                 {"id", ev->Get()->SessionId},
@@ -903,7 +905,7 @@ private:
                 request->WmSessionUpdater->SetRequestState(ISessionUpdater::EState::DELAYED, TActivationContext::Now());
             }
         } else {
-            YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] successfully delayed request, session",
+            YDB_LOG_DEBUG("[WorkloadService] successfully delayed request, session",
                 {"logPrefix", LogPrefix()},
                 {"id", sessionId});
         }
@@ -916,7 +918,7 @@ private:
         RunningOperation = false;
 
         if (!ev->Get()->QuotaAccepted) {
-            YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Skipped request start due to load cpu threshold",
+            YDB_LOG_DEBUG("[WorkloadService] Skipped request start due to load cpu threshold",
                 {"logPrefix", LogPrefix()});
             if (static_cast<EStartRequestCase>(ev->Cookie) == EStartRequestCase::Pending) {
                 NYql::TIssues issues = GroupIssues(
@@ -956,7 +958,7 @@ private:
 
         const TString& sessionId = ev->Get()->SessionId;
         if (ev->Get()->Status != Ydb::StatusIds::SUCCESS) {
-            YDB_LOG_ERROR_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] failed start request session",
+            YDB_LOG_ERROR("[WorkloadService] failed start request session",
                 {"logPrefix", LogPrefix()},
                 {"status", ev->Get()->Status},
                 {"id", sessionId},
@@ -972,7 +974,7 @@ private:
 
         const ui32 nodeId = ev->Get()->NodeId;
         if (SelfId().NodeId() != nodeId) {
-            YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] first request in queue is remote, send notification to node",
+            YDB_LOG_DEBUG("[WorkloadService] first request in queue is remote, send notification to node",
                 {"logPrefix", LogPrefix()},
                 {"nodeId", nodeId});
             auto event = std::make_unique<TEvPrivate::TEvRefreshPoolState>();
@@ -983,7 +985,7 @@ private:
             return;
         }
 
-        YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] started request, session",
+        YDB_LOG_DEBUG("[WorkloadService] started request, session",
             {"logPrefix", LogPrefix()},
             {"id", sessionId});
         bool requestFound = false;
@@ -1015,14 +1017,14 @@ private:
         RunningOperation = false;
 
         if (ev->Get()->Status != Ydb::StatusIds::SUCCESS) {
-            YDB_LOG_ERROR_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] cleanup requests failed",
+            YDB_LOG_ERROR("[WorkloadService] cleanup requests failed",
                 {"logPrefix", LogPrefix()},
                 {"status", ev->Get()->Status},
                 {"issues", ev->Get()->Issues.ToOneLineString()});
         }
 
         for (const TString& sessionId : ev->Get()->SesssionIds) {
-            YDB_LOG_TRACE_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] cleanuped request, session",
+            YDB_LOG_TRACE("[WorkloadService] cleanuped request, session",
                 {"logPrefix", LogPrefix()},
                 {"id", sessionId});
             if (TRequest* request = GetRequestSafe(sessionId)) {

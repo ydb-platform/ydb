@@ -159,7 +159,7 @@ public:
         TablePathsToCheck.clear();
         for (const auto& result : results) {
             const TString& fullPath = CanonizePath(result.Path);
-            YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Describe table status",
+            YDB_LOG_DEBUG("[WorkloadService] Describe table status",
                 {"logPrefix", LogPrefix()},
                 {"fullPath", fullPath},
                 {"status", result.Status});
@@ -189,7 +189,7 @@ public:
                     TablesExists = false;
                     break;
                 case EStatus::Ok:
-                    YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Start cleanup for table",
+                    YDB_LOG_DEBUG("[WorkloadService] Start cleanup for table",
                         {"logPrefix", LogPrefix()},
                         {"fullPath", fullPath});
                     CleanupQueriesInFlight++;
@@ -204,7 +204,7 @@ public:
         Y_ABORT_UNLESS(CleanupQueriesInFlight);
         CleanupQueriesInFlight--;
 
-        YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Cleanup finished for table",
+        YDB_LOG_DEBUG("[WorkloadService] Cleanup finished for table",
             {"logPrefix", LogPrefix()},
             {"path", ev->Get()->Path},
             {"status", ev->Get()->Status},
@@ -228,7 +228,7 @@ public:
 
 protected:
     void StartRequest() override {
-        YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Start check tables existence, number",
+        YDB_LOG_DEBUG("[WorkloadService] Start check tables existence, number",
             {"logPrefix", LogPrefix()},
             {"paths", TablePathsToCheck.size()});
         Send(MakeSchemeCacheID(),
@@ -278,10 +278,10 @@ private:
         }
 
         if (Success) {
-            YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Successfully finished",
+            YDB_LOG_DEBUG("[WorkloadService] Successfully finished",
                 {"logPrefix", LogPrefix()});
         } else {
-            YDB_LOG_ERROR_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Failed with",
+            YDB_LOG_ERROR("[WorkloadService] Failed with",
                 {"logPrefix", LogPrefix()},
                 {"issues", Issues.ToOneLineString()});
         }
@@ -824,7 +824,7 @@ public:
 
         auto& param = params.AddParam("$session_ids").BeginList();
         for (const TString& sessionId : SessionIds) {
-            YDB_LOG_TRACE_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Cleanup request with session",
+            YDB_LOG_TRACE("[WorkloadService] Cleanup request with session",
                 {"logPrefix", LogPrefix()},
                 {"id", sessionId});
             param.AddListItem().Utf8(sessionId);

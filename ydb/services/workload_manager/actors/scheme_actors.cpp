@@ -12,6 +12,8 @@
 #include <ydb/services/workload_manager/common/helpers.h>
 #include <ydb/services/workload_manager/common/service_id.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_WORKLOAD_SERVICE
+
 namespace NKikimr::NWorkloadManager {
 
 namespace {
@@ -37,7 +39,7 @@ public:
     }
 
     void StartPoolFetchRequest() const {
-        YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Start pool fetching",
+        YDB_LOG_DEBUG("[WorkloadService] Start pool fetching",
             {"logPrefix", LogPrefix()});
         Register(
             CreatePoolFetcherActor(SelfId(), Event->Get()->DatabaseId, Event->Get()->PoolId, Event->Get()->UserToken, WorkloadManagerConfig));
@@ -51,7 +53,7 @@ public:
         }
 
         if (ev->Get()->Status != Ydb::StatusIds::SUCCESS) {
-            YDB_LOG_ERROR_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Failed to fetch pool info",
+            YDB_LOG_ERROR("[WorkloadService] Failed to fetch pool info",
                 {"logPrefix", LogPrefix()},
                 {"status", ev->Get()->Status},
                 {"issues", ev->Get()->Issues.ToOneLineString()});
@@ -64,7 +66,7 @@ public:
     }
 
     void StartCreateDefaultPoolRequest() const {
-        YDB_LOG_INFO_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Start default pool creation",
+        YDB_LOG_INFO("[WorkloadService] Start default pool creation",
             {"logPrefix", LogPrefix()});
 
         NACLib::TDiffACL diffAcl;
@@ -87,7 +89,7 @@ public:
 
     void Handle(TEvPrivate::TEvCreatePoolResponse::TPtr& ev) {
         if (ev->Get()->Status != Ydb::StatusIds::SUCCESS) {
-            YDB_LOG_ERROR_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Failed to create default pool",
+            YDB_LOG_ERROR("[WorkloadService] Failed to create default pool",
                 {"logPrefix", LogPrefix()},
                 {"status", ev->Get()->Status},
                 {"issues", ev->Get()->Issues.ToOneLineString()});
@@ -96,7 +98,7 @@ public:
             return;
         }
 
-        YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Successfully created default pool",
+        YDB_LOG_DEBUG("[WorkloadService] Successfully created default pool",
             {"logPrefix", LogPrefix()});
         DefaultPoolCreated = true;
         StartPoolFetchRequest();
@@ -114,7 +116,7 @@ private:
     }
 
     void Reply(NResourcePool::TPoolSettings poolConfig, TPathId pathId) {
-        YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Pool info successfully resolved",
+        YDB_LOG_DEBUG("[WorkloadService] Pool info successfully resolved",
             {"logPrefix", LogPrefix()});
 
         Send(NWorkloadManager::MakeServiceId(SelfId().NodeId()),
@@ -123,7 +125,7 @@ private:
     }
 
     void Reply(Ydb::StatusIds::StatusCode status, NYql::TIssues issues) {
-        YDB_LOG_WARN_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Failed to resolve pool",
+        YDB_LOG_WARN("[WorkloadService] Failed to resolve pool",
             {"logPrefix", LogPrefix()},
             {"status", status},
             {"issues", issues.ToOneLineString()});
@@ -200,7 +202,7 @@ public:
 
 protected:
     void StartRequest() override {
-        YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Start pool fetching",
+        YDB_LOG_DEBUG("[WorkloadService] Start pool fetching",
             {"logPrefix", LogPrefix()});
         auto event = NTableCreator::BuildSchemeCacheNavigateRequest(
             { { ".metadata/workload_manager/pools", PoolId } }, DatabaseIdToDatabase(DatabaseId), UserToken);
@@ -237,10 +239,10 @@ private:
 
     void Reply(Ydb::StatusIds::StatusCode status, NYql::TIssues issues = {}) {
         if (status == Ydb::StatusIds::SUCCESS) {
-            YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Pool info successfully fetched",
+            YDB_LOG_DEBUG("[WorkloadService] Pool info successfully fetched",
                 {"logPrefix", LogPrefix()});
         } else {
-            YDB_LOG_WARN_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Failed to fetch pool info",
+            YDB_LOG_WARN("[WorkloadService] Failed to fetch pool info",
                 {"logPrefix", LogPrefix()},
                 {"status", status},
                 {"issues", issues.ToOneLineString()});
@@ -296,7 +298,7 @@ private:
     }
 
     void ReplyError(Ydb::StatusIds::StatusCode status, NYql::TIssues issues) {
-        YDB_LOG_WARN_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Failed to fetch static pool info",
+        YDB_LOG_WARN("[WorkloadService] Failed to fetch static pool info",
             {"logPrefix", LogPrefix()},
             {"status", status},
             {"issues", issues.ToOneLineString()});
@@ -305,7 +307,7 @@ private:
     }
 
     void Reply(const NResourcePool::TPoolSettings& poolConfig) {
-        YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Static Pool info successfully fetched",
+        YDB_LOG_DEBUG("[WorkloadService] Static Pool info successfully fetched",
             {"logPrefix", LogPrefix()});
         Send(ReplyActorId, new TEvPrivate::TEvFetchPoolResponse(Ydb::StatusIds::SUCCESS, DatabaseId, PoolId, poolConfig, {}, {}));
         PassAway();
@@ -375,7 +377,7 @@ public:
 
     void Handle(TEvTabletPipe::TEvClientConnected::TPtr& ev) {
         if (ev->Get()->Status == NKikimrProto::OK) {
-            YDB_LOG_TRACE_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Tablet to pipe successfully connected",
+            YDB_LOG_TRACE("[WorkloadService] Tablet to pipe successfully connected",
                 {"logPrefix", LogPrefix()});
             return;
         }
@@ -408,7 +410,7 @@ public:
 
 protected:
     void StartRequest() override {
-        YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Start pool creating",
+        YDB_LOG_DEBUG("[WorkloadService] Start pool creating",
             {"logPrefix", LogPrefix()});
         const auto& database = DatabaseIdToDatabase(DatabaseId);
 
@@ -453,7 +455,7 @@ private:
         auto request = MakeHolder<NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion>();
         request->Record.SetTxId(txId);
         NTabletPipe::SendData(SelfId(), SchemePipeActorId, std::move(request));
-        YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Subscribe on create pool",
+        YDB_LOG_DEBUG("[WorkloadService] Subscribe on create pool",
             {"logPrefix", LogPrefix()},
             {"tx", txId});
     }
@@ -504,10 +506,10 @@ private:
 
     void Reply(Ydb::StatusIds::StatusCode status, NYql::TIssues issues = {}) {
         if (status == Ydb::StatusIds::SUCCESS) {
-            YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Pool successfully created",
+            YDB_LOG_DEBUG("[WorkloadService] Pool successfully created",
                 {"logPrefix", LogPrefix()});
         } else {
-            YDB_LOG_WARN_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Failed to create pool",
+            YDB_LOG_WARN("[WorkloadService] Failed to create pool",
                 {"logPrefix", LogPrefix()},
                 {"status", status},
                 {"issues", issues.ToOneLineString()});
@@ -605,7 +607,7 @@ public:
 
 protected:
     void StartRequest() override {
-        YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Start database fetching",
+        YDB_LOG_DEBUG("[WorkloadService] Start database fetching",
             {"logPrefix", LogPrefix()});
         auto event = NTableCreator::BuildSchemeCacheNavigateRequest({ {} }, Database ? Database : AppData()->TenantName, UserToken);
         event->ResultSet[0].Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
@@ -628,11 +630,11 @@ private:
 
     void Reply(Ydb::StatusIds::StatusCode status, NYql::TIssues issues = {}) {
         if (status == Ydb::StatusIds::SUCCESS) {
-            YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Database info successfully fetched",
+            YDB_LOG_DEBUG("[WorkloadService] Database info successfully fetched",
                 {"logPrefix", LogPrefix()},
                 {"serverless", Serverless});
         } else {
-            YDB_LOG_WARN_COMP(NKikimrServices::KQP_WORKLOAD_SERVICE, "[WorkloadService] Failed to fetch database info",
+            YDB_LOG_WARN("[WorkloadService] Failed to fetch database info",
                 {"logPrefix", LogPrefix()},
                 {"status", status},
                 {"issues", issues.ToOneLineString()});

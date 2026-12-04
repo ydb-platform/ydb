@@ -122,8 +122,56 @@ class Workload:
                     LEFT JOIN `{self.prefix}/join_column_table` AS jc ON f.level = jc.level
                 );
 
+                $joined = (
+                    SELECT f.*, jr.descr IS NOT DISTINCT FROM row_descr AS row_descr_slj, jc.descr IS NOT DISTINCT FROM col_descr AS col_descr_slj
+                    FROM $joined AS f
+                    LEFT JOIN /*+streamlookup(TTL 1)*/ `{self.prefix}/join_row_table` AS jr ON f.level = jr.level
+                    LEFT JOIN /*+streamlookup(TTL 1)*/ `{self.prefix}/join_column_table` AS jc ON f.level = jc.level
+                );
+
+                $joined = (
+                    SELECT f.*, jr.descr IS NOT DISTINCT FROM row_descr AS row_descr_slj_any, jc.descr IS NOT DISTINCT FROM col_descr AS col_descr_slj_any
+                    FROM $joined AS f
+                    LEFT JOIN /*+streamlookup(TTL 1)*/ ANY `{self.prefix}/join_row_table` AS jr ON f.level = jr.level
+                    LEFT JOIN /*+streamlookup(TTL 1)*/ ANY `{self.prefix}/join_column_table` AS jc ON f.level = jc.level
+                );
+
+                $joined = (
+                    SELECT f.*, jr.descr IS NOT DISTINCT FROM row_descr AS row_descr_slj_full0, jc.descr IS NOT DISTINCT FROM col_descr AS col_descr_slj_full0
+                    FROM $joined AS f
+                    LEFT JOIN /*+streamlookup(TTL 1 FullscanLimit 0)*/ `{self.prefix}/join_row_table` AS jr ON f.level = jr.level
+                    LEFT JOIN /*+streamlookup(TTL 1 FullscanLimit 0)*/ `{self.prefix}/join_column_table` AS jc ON f.level = jc.level
+                );
+
+                $joined = (
+                    SELECT f.*, jr.descr IS NOT DISTINCT FROM row_descr AS row_descr_slj_maxcache0, jc.descr IS NOT DISTINCT FROM col_descr AS col_descr_slj_maxcache0
+                    FROM $joined AS f
+                    LEFT JOIN /*+streamlookup(TTL 1 FullscanLimit 0 MaxCachedRows 1)*/ `{self.prefix}/join_row_table` AS jr ON f.level = jr.level
+                    LEFT JOIN /*+streamlookup(TTL 1 FullscanLimit 0 MaxCachedRows 1)*/ `{self.prefix}/join_column_table` AS jc ON f.level = jc.level
+                );
+
+                $joined = (
+                    SELECT f.*, jr.descr IS NOT DISTINCT FROM row_descr AS row_descr_slj_map, jc.descr IS NOT DISTINCT FROM col_descr AS col_descr_slj_map
+                    FROM $joined AS f
+                    LEFT JOIN /*+streamlookup(TTL 1 FullscanLimit 0 ShuffleMode Map)*/ `{self.prefix}/join_row_table` AS jr ON f.level = jr.level
+                    LEFT JOIN /*+streamlookup(TTL 1 FullscanLimit 0 ShuffleMode Map)*/ `{self.prefix}/join_column_table` AS jc ON f.level = jc.level
+                );
+
+                $joined = (
+                    SELECT f.*, jr.descr IS NOT DISTINCT FROM row_descr AS row_descr_slj_hash, jc.descr IS NOT DISTINCT FROM col_descr AS col_descr_slj_hash
+                    FROM $joined AS f
+                    LEFT JOIN /*+streamlookup(TTL 1 FullscanLimit 0 ShuffleMode Hash)*/ `{self.prefix}/join_row_table` AS jr ON f.level = jr.level
+                    LEFT JOIN /*+streamlookup(TTL 1 FullscanLimit 0 ShuffleMode Hash)*/ `{self.prefix}/join_column_table` AS jc ON f.level = jc.level
+                );
+
                 $number_errors = (
                     SELECT COUNT(*) AS error_count, CAST(HOP_START() AS String) AS ts, SOME(row_descr) AS row_descr, SOME(col_descr) AS col_descr
+                    , COUNT_IF(row_descr_slj) AS row_descr_slj, COUNT_IF(col_descr_slj) AS col_descr_slj
+                    , COUNT_IF(row_descr_slj_any) AS row_descr_slj_any, COUNT_IF(col_descr_slj_any) AS col_descr_slj_any
+                    , COUNT_IF(row_descr_slj_full0) AS row_descr_slj_full0, COUNT_IF(col_descr_slj_full0) AS col_descr_slj_full0
+                    , COUNT_IF(row_descr_slj_maxcache0) AS row_descr_slj_maxcache0, COUNT_IF(col_descr_slj_maxcache0) AS col_descr_slj_maxcache0
+                    , COUNT_IF(row_descr_slj_map) AS row_descr_slj_map, COUNT_IF(col_descr_slj_map) AS col_descr_slj_map
+                    , COUNT_IF(row_descr_slj_hash) AS row_descr_slj_hash, COUNT_IF(col_descr_slj_hash) AS col_descr_slj_hash
                     FROM $joined
                     GROUP BY
                         HoppingWindow(CAST(time AS Timestamp), 'PT1S', 'PT1S')

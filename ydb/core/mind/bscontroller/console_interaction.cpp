@@ -85,14 +85,14 @@ namespace NKikimr::NBsController {
         // check if switch_to_config_v2 is set in the committed YAML config
         bool switchToConfigV2 = false;
         if (Self.YamlConfig) {
+            const auto& [yaml, configVersion, yamlReturnedByFetch] = *Self.YamlConfig;
             try {
-                const auto& [yaml, configVersion, yamlReturnedByFetch] = *Self.YamlConfig;
                 NKikimrConfig::TAppConfig appConfig = ParseStoredConfig(yamlReturnedByFetch);
                 switchToConfigV2 = appConfig.GetFeatureFlags().GetSwitchToConfigV2();
             } catch (const std::exception& ex) {
                 YDB_LOG_ERROR("Failed to parse YAML config for V2 migration check",
                     {"marker", "BSC43"},
-                    {"errorReason", ex.what()});
+                    {"errorReason", NYaml::ConfigErrorForDiagnostics(yamlReturnedByFetch, ex.what(), "failed to parse YAML config")});
             }
         }
 
@@ -171,10 +171,11 @@ namespace NKikimr::NBsController {
                     MaybeDisableConfigV2();
                 }
             } catch (const std::exception& ex) {
+                const auto diagnosticConfig = NYaml::ConfigTextForDiagnostics(yamlReturnedByFetch);
                 YDB_LOG_ERROR("Failed to parse config obtained from Console",
                     {"marker", "BSC26"},
-                    {"errorReason", ex.what()},
-                    {"yaml", yamlReturnedByFetch});
+                    {"errorReason", diagnosticConfig == yamlReturnedByFetch ? ex.what() : "failed to parse YAML config"},
+                    {"yaml", diagnosticConfig});
             }
         };
 
@@ -233,8 +234,8 @@ namespace NKikimr::NBsController {
                 } else {
                     YDB_LOG_CRIT("ReverseCommit status received when BSC has YamlConfig/StorageYamlConfig",
                         {"marker", "BSC29"},
-                        {"yamlConfig", Self.YamlConfig},
-                        {"storageYamlConfig", Self.StorageYamlConfig},
+                        {"hasYamlConfig", Self.YamlConfig.has_value()},
+                        {"hasStorageYamlConfig", Self.StorageYamlConfig.has_value()},
                         {"record", record});
                     Y_DEBUG_ABORT();
                 }
@@ -445,6 +446,16 @@ namespace NKikimr::NBsController {
             return IssueGRpcResponse(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::Success);
         }
 
+        const auto clusterMismatch = [](TStringBuf kind, const TString& yaml, const std::optional<TString>& cluster) -> TString {
+            TStringBuilder message;
+            message << kind << " YAML config cluster name mismatch";
+            if (NYaml::CanReportConfigError(yaml)) {
+                message << " got# " << cluster;
+            }
+            message << " expected# " << AppData()->ClusterName;
+            return message;
+        };
+
         if (PendingYamlConfig) {
             const ui64 expected = ExpectedYamlConfigVersion.value_or(Self.YamlConfig ? GetVersion(*Self.YamlConfig) + 1 : 0);
 
@@ -457,8 +468,7 @@ namespace NKikimr::NBsController {
                          << " expected# " << expected);
            } else if (meta.Cluster != AppData()->ClusterName) {
                 return IssueGRpcResponse(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::InvalidRequest,
-                     TStringBuilder() << "cluster YAML config cluster name mismatch got# " << meta.Cluster
-                         << " expected# " << AppData()->ClusterName);
+                    clusterMismatch("cluster", *PendingYamlConfig, meta.Cluster));
            }
         }
 
@@ -474,8 +484,7 @@ namespace NKikimr::NBsController {
                         << " expected# " << expected);
            } else if (meta.Cluster != AppData()->ClusterName) {
                 return IssueGRpcResponse(NKikimrBlobStorage::TEvControllerReplaceConfigResponse::InvalidRequest,
-                     TStringBuilder() << "storage YAML config cluster name mismatch got# " << meta.Cluster
-                         << " expected# " << AppData()->ClusterName);
+                    clusterMismatch("storage", **PendingStorageYamlConfig, meta.Cluster));
            }
         }
 
@@ -495,7 +504,8 @@ namespace NKikimr::NBsController {
         }
 
         auto validateConfigEv = std::make_unique<TEvBlobStorage::TEvControllerValidateConfigRequest>();
-        validateConfigEv->Record.SetYAML(record.GetClusterYaml());
+        ValidationYamlConfig = record.GetClusterYaml();
+        validateConfigEv->Record.SetYAML(ValidationYamlConfig);
         validateConfigEv->Record.SetAllowUnknownFields(record.GetAllowUnknownFields());
         validateConfigEv->Record.SetBypassMetadataChecks(record.GetBypassMetadataChecks());
         YDB_LOG_DEBUG("Sending TEvControllerValidateConfigRequest to console",
@@ -599,6 +609,7 @@ namespace NKikimr::NBsController {
             return;
         }
         ++ExpectedValidationTimeoutCookie; // spoil validation timeout cookie to prevent event from firing
+        const TString validationYaml = std::exchange(ValidationYamlConfig, {});
         using TResponseProto = NKikimrBlobStorage::TEvControllerReplaceConfigResponse;
         auto& record = ev->Get()->Record;
         switch (auto status = record.GetStatus()) {
@@ -608,7 +619,8 @@ namespace NKikimr::NBsController {
                 return;
 
             case NKikimrBlobStorage::TEvControllerValidateConfigResponse::ConfigNotValid:
-                return IssueGRpcResponse(TResponseProto::ConsoleInvalidConfig, record.GetErrorReason());
+                return IssueGRpcResponse(TResponseProto::ConsoleInvalidConfig,
+                    NYaml::ConfigErrorForDiagnostics(validationYaml, record.GetErrorReason(), "MainConfig validation failed"));
 
             case NKikimrBlobStorage::TEvControllerValidateConfigResponse::ConfigIsValid:
                 break;
@@ -633,7 +645,7 @@ namespace NKikimr::NBsController {
                         }
                     }
                 } catch (const std::exception& ex) {
-                    throw TExError(TStringBuilder() << "failed to parse YAML config: " << ex.what() << "\n" << yaml);
+                    throw TExError(TStringBuilder() << "failed to parse YAML config: " << NYaml::ConfigErrorForDiagnostics(yaml, ex.what(), "details omitted"));
                 }
             };
 
@@ -760,6 +772,7 @@ namespace NKikimr::NBsController {
         ClientId = {};
         ++ExpectedValidationTimeoutCookie; // spoil validation cookie as incoming GRPC request has expired
         PendingYamlConfig.reset();
+        ValidationYamlConfig.clear();
         PendingStorageYamlConfig.reset();
         ExpectedYamlConfigVersion.reset();
         PendingReplaceRequest.Reset();

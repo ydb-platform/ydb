@@ -2,6 +2,7 @@
 #include "util.h"
 #include "http.h"
 
+#include <ydb/library/yaml_config/yaml_config_helpers.h>
 #include <ydb/core/actorlib_impl/long_timer.h>
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/cms/console/validators/registry.h>
@@ -81,7 +82,7 @@ public:
 
         YDB_LOG_TRACE_CTX(ctx, "TTabletConfigSender Send",
             {"subscriptionId", Subscription->Id},
-            {"ev", request->Record.ShortDebugString()});
+            {"ev", request->ToString()});
 
         NTabletPipe::SendData(ctx, Pipe, request.Release(), Subscription->Cookie);
     }
@@ -199,7 +200,7 @@ public:
 
         YDB_LOG_TRACE_CTX(ctx, "TServiceConfigSender Send",
             {"subscriptionId", Subscription->Id},
-            {"ev", request->Record.ShortDebugString()});
+            {"ev", request->ToString()});
 
         ctx.Send(Subscription->Subscriber.ServiceId, request.Release(),
                  IEventHandle::FlagTrackDelivery | IEventHandle::FlagSubscribeOnSession,
@@ -375,7 +376,7 @@ public:
 
         YDB_LOG_TRACE_CTX(ctx, "TSubscriptionClientSender send",
             {"subscriber", Subscription->Subscriber},
-            {"ev", notification.Get()->Record.ShortDebugString()});
+            {"ev", notification->ToString()});
 
         const float mbytes = notification.Get()->GetCachedByteSize() / 1'000'000.f;
         Schedule(TDuration::MilliSeconds(100) * mbytes, new TEvents::TEvWakeup());
@@ -788,14 +789,14 @@ void TConfigsProvider::DumpStateHTML(IOutputStream &os) const {
                     os << "Presistent Config" << Endl;
                 }
                 PRE() {
-                    os << MainYamlConfig;
+                    os << NYaml::ConfigTextForDiagnostics(MainYamlConfig);
                 }
                 for (auto &[id, config] : VolatileYamlConfigs) {
                     TAG(TH5) {
                         os << "Volatile Config #" << id << Endl;
                     }
                     PRE() {
-                        os << config;
+                        os << NYaml::ConfigTextForDiagnostics(config);
                     }
                 }
             }
@@ -1068,7 +1069,7 @@ void TConfigsProvider::Handle(TEvConsole::TEvGetConfigItemsRequest::TPtr &ev, co
         item->Serialize(*response->Record.AddConfigItems());
 
     YDB_LOG_TRACE_CTX(ctx, "Send",
-        {"ev", response->Record.ShortDebugString()});
+        {"ev", response->ToString()});
 
     ctx.Send(ev->Sender, response.Release(), 0, ev->Cookie);
 }
@@ -1137,7 +1138,7 @@ void TConfigsProvider::Handle(TEvConsole::TEvGetNodeConfigItemsRequest::TPtr &ev
         item->Serialize(*response->Record.AddConfigItems());
 
     YDB_LOG_TRACE_CTX(ctx, "Send",
-        {"ev", response->Record.ShortDebugString()});
+        {"ev", response->ToString()});
 
     ctx.Send(ev->Sender, response.Release(), 0, ev->Cookie);
 }
@@ -1209,7 +1210,7 @@ void TConfigsProvider::Handle(TEvConsole::TEvGetNodeConfigRequest::TPtr &ev, con
     }
 
     YDB_LOG_TRACE_CTX(ctx, "Send",
-        {"ev", response->Record.ShortDebugString()});
+        {"ev", response->ToString()});
 
     if (serveYaml) {
         response->Record.SetMainYamlConfig(MainYamlConfig);

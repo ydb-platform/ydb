@@ -257,6 +257,7 @@ struct TAllowList {
 };
 
 struct TDebugInfo {
+    bool HideFetchedConfig = false;
     NKikimrConfig::TAppConfig StaticConfig;
     NKikimrConfig::TAppConfig OldDynConfig;
     NKikimrConfig::TAppConfig NewDynConfig;

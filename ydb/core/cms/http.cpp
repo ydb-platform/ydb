@@ -90,8 +90,8 @@ public:
             ApiHandlers["/api/console/configure"] = new TApiMethodHandler<TJsonProxyConsole<NConsole::TEvConsole::TEvConfigureRequest,
                                                                                             NConsole::TEvConsole::TEvConfigureResponse, true>>;
             ApiHandlers["/api/json/log"] = new TApiMethodHandler<TJsonProxyLog>;
-            ApiHandlers["/api/json/console/log"] = new TApiMethodHandler<TJsonProxyConsoleLog>;
-            ApiHandlers["/api/json/configitems"] = new TApiMethodHandler<TJsonProxyConfigItems>;
+            ApiHandlers[CONSOLE_LOG_API_PATH] = new TApiMethodHandler<TJsonProxyConsoleLog>;
+            ApiHandlers[CONFIG_ITEMS_API_PATH] = new TApiMethodHandler<TJsonProxyConfigItems>;
             ApiHandlers["/api/json/configvalidators"] = new TApiMethodHandler<TJsonProxyConfigValidators>;
             ApiHandlers["/api/json/toggleconfigvalidator"] = new TApiMethodHandler<TJsonProxyToggleConfigValidator>;
             ApiHandlers["/api/json/configupdates"] = new TApiMethodHandler<TJsonProxyConfigUpdates>;

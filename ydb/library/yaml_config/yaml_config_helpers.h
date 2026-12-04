@@ -17,6 +17,10 @@
 #include <memory>
 #include <span>
 
+namespace NKikimrConfig {
+class TAppConfig;
+}
+
 namespace NKikimr::NYaml {
 
 NJson::TJsonValue* Traverse(NJson::TJsonValue& json, const TStringBuf& path, TString* lastName = nullptr);
@@ -42,6 +46,18 @@ void IterateMut(
 void IterateMut(NJson::TJsonValue& json, const TStringBuf& path, std::function<void(const std::vector<ui32>&, NJson::TJsonValue&)> onElem);
 
 ui64 GetConfigHash(const TString& config);
+
+// Hide S3 credential values and YAML comments in configuration diagnostics.
+TString ConfigTextForDiagnostics(const TString& config);
+bool CanReportConfigError(const TString& config, const std::exception* error = nullptr);
+TString ConfigBundleTextForDiagnostics(const TString& mainConfig, const TString& storageConfig);
+TString ConfigErrorForDiagnostics(const TString& config, TStringBuf error, TStringBuf fallback);
+inline constexpr TStringBuf RedactedConfig = R"("[REDACTED]")";
+// A credential can have escaped its field in a resolved or typed view of this source.
+bool ConfigHasUnsafeReferences(const TString& config);
+bool ConfigHasUnsafeReferences(const TString& main, const std::optional<TString>& database, const TMap<ui64, TString>& overlays);
+
+NKikimrConfig::TAppConfig AppConfigForDiagnostics(const NKikimrConfig::TAppConfig& appConfig);
 
 // Default Nkikimr::NConfig::TOpaqueConfigParser implementation template.
 // Parses YAML string into template-parameter specified proto message.

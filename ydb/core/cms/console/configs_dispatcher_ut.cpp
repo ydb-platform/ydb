@@ -16,6 +16,7 @@
 #include <ydb/library/yaml_config/yaml_config_helpers.h>
 #include <library/cpp/protobuf/json/json2proto.h>
 
+#include <library/cpp/getopt/small/last_getopt_parse_result.h>
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/monlib/service/mon_service_http_request.h>
 
@@ -23,6 +24,17 @@
 #include <util/string/subst.h>
 
 #include <ydb/core/protos/netclassifier.pb.h>
+#include <ydb/core/protos/s3_settings.pb.h>
+
+#ifdef _unix_
+#include <util/stream/file.h>
+#include <util/system/tempfile.h>
+
+#include <csignal>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::CONFIGS_DISPATCHER
 
@@ -1211,6 +1223,62 @@ selector_config:
         UNIT_ASSERT_VALUES_EQUAL(expectedConfig.ShortDebugString(), reply->Config.ShortDebugString());
     }
 
+#ifdef _unix_
+    Y_UNIT_TEST(TestForcedYamlParseFailureRedactsS3Credentials) {
+        for (const bool withCredential : {false, true}) {
+            const TString yaml = TString(R"(
+metadata:
+  kind: MainConfig
+  cluster: ""
+  version: 0
+config:
+  yaml_config_enabled: true
+  column_shard_config:
+    s3_client:
+)") + (withCredential
+                ? "      secret_key: &credential fake_s3_secret_for_dispatcher_test\n"
+                  "      scheme: *credential\n"
+                : "      scheme: unsupported_s3_scheme # Invalid enum value\n");
+
+            TTempFileHandle diagnostic;
+            const pid_t pid = fork();
+            UNIT_ASSERT(pid >= 0);
+            if (!pid) {
+                const rlimit noCore{0, 0};
+                setrlimit(RLIMIT_CORE, &noCore);
+                std::signal(SIGABRT, SIG_DFL);
+                alarm(30);
+                Y_ABORT_UNLESS(dup2(diagnostic.GetHandle(), STDERR_FILENO) >= 0);
+                try {
+                    TTenantTestRuntime runtime(DefaultConsoleTestConfig());
+                    InitConfigsDispatcher(runtime);
+                    AddSubscriber(runtime, {(ui32)NKikimrConsole::TConfigItem::ColumnShardConfigItem});
+                    TAutoPtr<IEventHandle> handle;
+                    runtime.GrabEdgeEventRethrow<TEvPrivate::TEvGotNotification>(handle);
+                    CheckForceReplaceConfig(runtime, Ydb::StatusIds::SUCCESS, yaml);
+                    runtime.GrabEdgeEventRethrow<TEvPrivate::TEvGotNotification>(handle, TDuration::Seconds(1));
+                } catch (...) {
+                    Cerr << CurrentExceptionMessage() << Endl;
+                    _exit(1);
+                }
+                _exit(0);
+            }
+            int status = 0;
+            UNIT_ASSERT_VALUES_EQUAL(waitpid(pid, &status, 0), pid);
+            const auto output = TFileInput(diagnostic.Name()).ReadAll();
+            UNIT_ASSERT_C(WIFSIGNALED(status), output);
+            UNIT_ASSERT_VALUES_EQUAL(WTERMSIG(status), SIGABRT);
+            UNIT_ASSERT_STRING_CONTAINS(output, "Failed to parse resolved YAML config into proto:");
+            if (withCredential) {
+                UNIT_ASSERT_STRING_CONTAINS(output, "into proto: details omitted");
+                UNIT_ASSERT(!output.Contains("fake_s3_secret_for_dispatcher_test"));
+            } else {
+                UNIT_ASSERT_STRING_CONTAINS(output, "Invalid string value of JSON enum field: unsupported_s3_scheme");
+            }
+        }
+    }
+#endif
+
     Y_UNIT_TEST(TestYamlFeatureFlagsTriboolBoolDeliveredInFull) {
         // End-to-end regression for the FeatureFlags truncation bug: a YAML config
         // that sets a Tribool feature flag (enable_mvcc) as a boolean together with
@@ -1885,11 +1953,9 @@ Y_UNIT_TEST_SUITE(TConfigsDispatcherObservabilityTests) {
         UNIT_ASSERT_VALUES_EQUAL(databaseCounter->Val(), 0);
     }
 
-    Y_UNIT_TEST(TestStartupReplayDoesNotAccumulateConfigTrace) {
+    NConfig::TConfigsDispatcherInitInfo MakeStaticStartupTestInfo() {
         auto recorded = std::make_shared<NConfig::TRecordedInitialConfiguratorDeps>();
-        recorded->ErrorCollector = NConfig::MakeDefaultErrorCollector();
         auto files = std::make_unique<NConfig::TProtoConfigFileProviderMock>();
-        NConfig::AddProtoConfigOptions(*files);
         files->SavedFiles["config.yaml"] = R"(
 metadata:
   kind: MainConfig
@@ -1915,6 +1981,8 @@ allowed_labels: {}
 selector_config: []
 )";
         files->SavedFiles["kikimr.token"] = "StaffApiUserToken: \"test-token\"";
+        recorded->ErrorCollector = NConfig::MakeDefaultErrorCollector();
+        NConfig::AddProtoConfigOptions(*files);
         recorded->ProtoConfigFileProvider = std::move(files);
         recorded->ConfigUpdateTracer = NConfig::MakeDefaultConfigUpdateTracer();
         recorded->MemLogInit = NConfig::MakeNoopMemLogInitializer();
@@ -1935,6 +2003,12 @@ selector_config: []
             "--mbus-worker-count=4", "--mbus-max-in-flight", "10000",
             "--mbus-max-in-flight-by-size", "5000000000", "--mbus-max-message-size", "140000000"};
 
+        return initInfo;
+    }
+
+    Y_UNIT_TEST(TestStartupReplayDoesNotAccumulateConfigTrace) {
+        auto initInfo = MakeStaticStartupTestInfo();
+        auto recorded = initInfo.RecordedInitialConfiguratorDeps;
         TTenantTestRuntime runtime(ConfigWithoutDispatcher());
         auto dispatcherId = runtime.Register(CreateConfigsDispatcher(initInfo));
         runtime.EnableScheduleForActor(dispatcherId, true);
@@ -1961,6 +2035,106 @@ selector_config: []
                 UNIT_ASSERT_VALUES_EQUAL(trace.at(kind).Updates.size(), info.Updates.size());
             }
         }
+    }
+
+    Y_UNIT_TEST(TestCandidateStartupConfigDiffRedactsS3Credentials) {
+        auto initInfo = MakeStaticStartupTestInfo();
+        auto recorded = initInfo.RecordedInitialConfiguratorDeps;
+        auto& files = static_cast<NConfig::TProtoConfigFileProviderMock&>(*recorded->ProtoConfigFileProvider);
+        auto& localYaml = files.SavedFiles.at("config.yaml");
+        const TString yamlBase = localYaml;
+        SubstGlobal(localYaml, "  log_config:", R"(  column_shard_config:
+    s3_client:
+      access_key: old_access_key_value
+      secret_key: old_secret_key_value
+  log_config:)");
+        const TString originalYaml = localYaml;
+        std::vector<const char*> args;
+        for (const auto& arg : initInfo.Args) {
+            args.push_back(arg.c_str());
+        }
+        {
+            NConfig::TInitialConfigurator configurator(recorded->GetDeps());
+            NLastGetopt::TOpts options;
+            configurator.RegisterCliOptions(options);
+            recorded->ProtoConfigFileProvider->RegisterCliOptions(options);
+            NLastGetopt::TOptsParseResultException parsed(&options, args.size(), args.data());
+            configurator.ValidateOptions(options, parsed);
+            configurator.Parse(parsed.GetFreeArgs(), nullptr);
+            NKikimrConfig::TAppConfig config;
+            ui32 nodeId;
+            TKikimrScopeId scopeId;
+            TString tenantName;
+            TBasicKikimrServicesMask servicesMask;
+            bool tinyMode;
+            TString clusterName;
+            configurator.Apply(config, nodeId, scopeId, tenantName, servicesMask, tinyMode, clusterName, initInfo);
+        }
+
+        TTenantTestRuntime runtime(ConfigWithoutDispatcher());
+        const auto dispatcherId = runtime.Register(CreateConfigsDispatcher(initInfo));
+        runtime.EnableScheduleForActor(dispatcherId, true);
+        TDispatchOptions options;
+        options.FinalEvents.emplace_back(TEvConsole::EvConfigSubscriptionNotification);
+        runtime.DispatchEvents(options);
+        QueryState(runtime, dispatcherId);
+
+        const auto changed = GetServiceCounters(runtime.GetDynamicCounters(0), "config")
+            ->GetSubgroup("subsystem", "configs_dispatcher")->FindCounter("StartupConfigChanged");
+        UNIT_ASSERT(changed);
+        auto publishAndRead = [&](const TString& yaml) {
+            localYaml = yaml;
+            auto notification = MakeHolder<TEvConsole::TEvConfigSubscriptionNotification>();
+            notification->Record.SetMainYamlConfig(yaml);
+            runtime.Send(new IEventHandle(dispatcherId, runtime.Sender, notification.Release()));
+            QueryState(runtime, dispatcherId);
+
+            TString html;
+            for (const bool json : {false, true}) {
+                THttpRequest request(HTTP_METHOD_GET);
+                if (json) {
+                    request.HttpHeaders.AddHeader("Content-Type", "application/json");
+                }
+                NMonitoring::TMonService2HttpRequest monRequest(nullptr, &request, nullptr, nullptr, "", nullptr);
+                runtime.Send(new IEventHandle(dispatcherId, runtime.Sender, new NMon::TEvHttpInfo(monRequest)));
+                TAutoPtr<IEventHandle> handle;
+                const auto answer = runtime.GrabEdgeEventRethrow<NMon::TEvHttpInfoRes>(handle)->Answer;
+                for (const char* secret : {"old_access_key_value", "old_secret_key_value", "new_access_key_value", "new_secret_key_value"}) {
+                    UNIT_ASSERT(!answer.Contains(secret));
+                }
+                if (json) {
+                    UNIT_ASSERT_STRING_CONTAINS(answer, "resolved_json_config");
+                } else {
+                    html = answer;
+                }
+            }
+            return html;
+        };
+
+        UNIT_ASSERT_STRING_CONTAINS(publishAndRead(originalYaml), "Configs are same.");
+        UNIT_ASSERT_VALUES_EQUAL(changed->Val(), 0);
+
+        auto rotatedYaml = originalYaml;
+        SubstGlobal(rotatedYaml, "old_access_key_value", "new_access_key_value");
+        SubstGlobal(rotatedYaml, "old_secret_key_value", "new_secret_key_value");
+        UNIT_ASSERT_STRING_CONTAINS(publishAndRead(rotatedYaml), "Redacted config values differ.");
+        UNIT_ASSERT_VALUES_EQUAL(changed->Val(), 1);
+
+        auto shared = rotatedYaml;
+        SubstGlobal(shared, "secret_key: new_secret_key_value", "secret_key: &cred new_secret_key_value\n      bucket: *cred");
+        UNIT_ASSERT_STRING_CONTAINS(publishAndRead(shared), "redacted");
+        TAutoPtr<IEventHandle> handle;
+        runtime.Send(new IEventHandle(dispatcherId, runtime.Sender,
+            new TEvConfigsDispatcher::TEvGetConfigRequest(NKikimrConsole::TConfigItem::ColumnShardConfigItem)));
+        const auto* delivered = runtime.GrabEdgeEventRethrow<TEvConfigsDispatcher::TEvGetConfigResponse>(handle);
+        UNIT_ASSERT_VALUES_EQUAL(delivered->Config->GetColumnShardConfig().GetS3Client().GetBucket(), "new_secret_key_value");
+
+        TString withoutS3 = yamlBase;
+        SubstGlobal(withoutS3, "default_level: 5", "default_level: 5\n    cluster_name: changed_cluster");
+        const auto removed = publishAndRead(withoutS3);
+        UNIT_ASSERT_STRING_CONTAINS(removed, "deleted: ColumnShardConfig:");
+        UNIT_ASSERT_STRING_CONTAINS(removed, "changed_cluster");
+        UNIT_ASSERT_VALUES_EQUAL(changed->Val(), 1);
     }
 
     Y_UNIT_TEST(TestGetStateRequestResponse) {

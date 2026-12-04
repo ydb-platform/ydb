@@ -3,6 +3,7 @@
 #include <ydb/library/yaml_config/public/yaml_config.h>
 
 #include <ydb/core/protos/config.pb.h>
+#include <ydb/library/grpc/server/actors/logger.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/test_client.h>
 #include <ydb/core/testlib/tablet_helpers.h>
@@ -29,6 +30,7 @@
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/testing/unittest/tests_data.h>
 #include <library/cpp/logger/backend.h>
+#include <library/cpp/logger/stream.h>
 
 #include <grpcpp/client_context.h>
 #include <grpcpp/create_channel.h>
@@ -37,7 +39,11 @@
 #include <util/string/printf.h>
 #include <util/system/thread.h>
 
+#include <algorithm>
 #include <functional>
+#include <memory>
+#include <string>
+#include <vector>
 
 #define UNIT_ASSERT_CHECK_STATUS(got, exp) \
     UNIT_ASSERT_C(got.status() == exp, "exp# " << Ydb::StatusIds::StatusCode_Name(exp) \
@@ -105,15 +111,18 @@ public:
     TBasicKikimrWithGrpcAndRootSchema(
             NKikimrConfig::TAppConfig appConfig = {},
             TAutoPtr<TLogBackend> logBackend = {},
-            bool useRealThreads = true)
+            bool useRealThreads = true,
+            std::shared_ptr<std::vector<std::string>> auditLines = {})
     {
         ui16 port = PortManager.GetPort(2134);
         ui16 grpc = PortManager.GetPort(2135);
         ServerSettings = new NKikimr::Tests::TServerSettings(port);
         ServerSettings->SetGrpcPort(grpc);
+        const bool captureGrpc = bool(logBackend);
         ServerSettings->SetLogBackend(logBackend);
         ServerSettings->SetDomainName("Root");
         ServerSettings->SetUseRealThreads(useRealThreads);
+        ServerSettings->SetAuditLogBackendLines(std::move(auditLines));
         ServerSettings->SetDynamicNodeCount(1);
         if (TestSettings::PrecreatePools) {
             ServerSettings->AddStoragePool("ssd");
@@ -159,6 +168,11 @@ public:
             grpcOption.SetUseAuth(true);
         }
         grpcOption.SetPort(grpc);
+        if (captureGrpc) {
+            auto* runtime = Server_->GetRuntime();
+            runtime->SetLogPriority(NKikimrServices::GRPC_SERVER, NActors::NLog::PRI_DEBUG);
+            grpcOption.SetLogger(NYdbGrpc::CreateActorSystemLogger(*runtime->GetActorSystem(0), NKikimrServices::GRPC_SERVER));
+        }
         Server_->EnableGRpc(grpcOption);
 
         NKikimr::Tests::TClient annoyingClient(*ServerSettings);
@@ -304,11 +318,22 @@ config:
         grpc::ClientContext context;
         AdjustCtxForDB(context);
 
-        stub->ReplaceConfig(&context, request, &response);
-        UNIT_ASSERT_CHECK_STATUS(response.operation(), Ydb::StatusIds::SUCCESS);
+        auto replace = [&] {
+            const auto status = stub->ReplaceConfig(&context, request, &response);
+            UNIT_ASSERT_C(status.ok(), status.error_message());
+            UNIT_ASSERT_CHECK_STATUS(response.operation(), Ydb::StatusIds::SUCCESS);
+        };
+        auto& runtime = *server->GetRuntime();
+        auto isConfigV2 = [&] { return runtime.GetAppData(0).FeatureFlags.GetSwitchToConfigV2(); };
+        if (!runtime.IsRealThreads()) {
+            Dispatched(runtime, replace);
+            runtime.WaitFor("SwitchToConfigV2 to be applied on the gRPC node", isConfigV2, TDuration::Seconds(10));
+            return;
+        }
 
+        replace();
         const auto deadline = TInstant::Now() + TDuration::Seconds(10);
-        while (!server->GetRuntime()->GetAppData(0).FeatureFlags.GetSwitchToConfigV2()) {
+        while (!isConfigV2()) {
             UNIT_ASSERT_C(TInstant::Now() < deadline,
                 "SwitchToConfigV2 was not applied on the gRPC node");
             Sleep(TDuration::MilliSeconds(10));
@@ -439,6 +464,134 @@ config:
         });
         UNIT_ASSERT(forwardedYaml);
         UNIT_ASSERT_VALUES_EQUAL(*forwardedYaml, yaml);
+    }
+
+    // BSC parses the main YAML with the hosts of the cluster, so each YAML of these tests has the host of the test node.
+    // Its drive keeps the type of the static PDisk, ROT: a new type changes the device type of the static group without
+    // a new generation of the group, and BSC sends the group to the cache of distconf anew when it restarts.
+    TString HostsYaml(TTestActorRuntime& runtime) {
+        return Sprintf(R"(  host_configs:
+  - host_config_id: 1
+    drive:
+    - path: %s
+      type: ROT
+  hosts:
+  - host: ::1
+    port: 12001
+    host_config_id: 1
+)", (runtime.GetTempDir() + "pdisk_1.dat").c_str());
+    }
+
+    Y_UNIT_TEST(BscConfigDiagnostics) {
+        NKikimr::TTestActorRuntimeBase::ResetFirstNodeId();
+
+        TStringStream log;
+        auto auditLines = std::make_shared<std::vector<std::string>>();
+        TKikimrWithGrpcAndRootSchema server({}, new TStreamLogBackend(&log), false, auditLines);
+        EnableConfigV2(&server);
+        auto& runtime = *server.GetRuntime();
+        auto& channel = server.GetChannel();
+        const TString storageSettings = HostsYaml(runtime);
+        const auto makeMain = [&storageSettings](ui32 version) {
+            return Sprintf(R"(
+metadata: {kind: MainConfig, cluster: "", version: %u}
+config:
+  feature_flags:
+    switch_to_config_v2: true
+)", version) + storageSettings;
+        };
+        const auto checkSuccess = [](const auto& resp) {
+            UNIT_ASSERT_CHECK_STATUS(resp.operation(), Ydb::StatusIds::SUCCESS);
+        };
+        const TString withCredential = "allowed_labels: {zone: {type: &credential console-validation-credential}}\n"
+            + makeMain(1) + "  column_shard_config:\n    s3_client: {secret_key: *credential}\n";
+        auto legacyConsole = runtime.AddObserver<TEvBlobStorage::TEvControllerValidateConfigResponse>([](auto& ev) {
+            ev->Get()->Record.SetErrorReason("Unsupported label type: console-validation-credential");
+        });
+        Dispatched(runtime, [&] {
+            ReplaceConfig(channel, withCredential, {}, {}, false, false, [](const auto& resp) {
+                UNIT_ASSERT_CHECK_STATUS(resp.operation(), Ydb::StatusIds::INTERNAL_ERROR);
+                UNIT_ASSERT_STRING_CONTAINS(resp.operation().issues(0).message(), "MainConfig validation failed");
+                UNIT_ASSERT(!resp.operation().issues(0).message().Contains("console-validation-credential"));
+            });
+        });
+        legacyConsole.Remove();
+        Dispatched(runtime, [&] {
+            const TString config = makeMain(1) + "  column_shard_config: {s3_client: {secret_key: grpc-fetch-test-key}}\n";
+            ReplaceConfig(channel, config, {}, {}, false, false, checkSuccess);
+            std::optional<TString> main, storage;
+            FetchConfig(channel, false, false, main, storage);
+            UNIT_ASSERT(main && main->Contains("grpc-fetch-test-key"));
+        });
+
+        // A newer configuration from Console can have been force-set without schema validation.
+        auto proposal = std::make_unique<TEvBlobStorage::TEvControllerProposeConfigResponse>();
+        proposal->Record.SetStatus(NKikimrBlobStorage::TEvControllerProposeConfigResponse::UnexpectedConfig);
+        proposal->Record.SetProposedConfigVersion(1);
+        proposal->Record.SetConsoleConfigVersion(3);
+        proposal->Record.SetYAML(R"(
+metadata: {kind: MainConfig, cluster: "", version: 3}
+defaults: {storage_key: &storage-key stored-example-value}
+config:
+  column_shard_config:
+    s3_client: {secret_key: *storage-key, scheme: unsupported-scheme}
+)");
+        runtime.SendToPipe(MakeBSControllerID(), runtime.AllocateEdgeActor(), proposal.release());
+        runtime.WaitFor("the stored configuration parse error", [&] { return log.Str().Contains("BSC26"); },
+            TDuration::Seconds(10));
+        UNIT_ASSERT_STRING_CONTAINS(log.Str(), "failed to parse YAML config");
+        UNIT_ASSERT(!log.Str().Contains("stored-example-value"));
+
+        const TString storageS3 = R"(
+metadata: {kind: StorageConfig, cluster: "", version: 0}
+config:
+  column_shard_config:
+    s3_client:
+      bucket: retained-storage-bucket
+      access_key: diagnostic-access-key
+      secret_key: &storage-key diagnostic-secret-key
+)";
+        const auto storageConfig = storageS3 + storageSettings;
+        Dispatched(runtime, [&] {
+            ReplaceConfig(channel, makeMain(2), storageS3 + "      scheme: *storage-key\n" + storageSettings,
+                true, true, true, [](const auto& resp) {
+                    UNIT_ASSERT_CHECK_STATUS(resp.operation(), Ydb::StatusIds::INTERNAL_ERROR);
+                    UNIT_ASSERT_STRING_CONTAINS(resp.operation().issues(0).message(), "failed to parse YAML config");
+                    UNIT_ASSERT(!resp.operation().issues(0).message().Contains("diagnostic-secret-key"));
+                });
+            ReplaceConfig(channel, makeMain(2), storageConfig, true, true, false, checkSuccess);
+        });
+        runtime.WaitFor("BSC audit record for dedicated storage", [&] {
+            return std::any_of(auditLines->begin(), auditLines->end(), [](const auto& line) {
+                return TStringBuf(line).Contains("component=bsc,") && TStringBuf(line).Contains("retained-storage-bucket");
+            });
+        }, TDuration::Seconds(10));
+        for (const auto& line : *auditLines) {
+            UNIT_ASSERT(!TStringBuf(line).Contains("diagnostic-access-key"));
+            UNIT_ASSERT(!TStringBuf(line).Contains("diagnostic-secret-key"));
+        }
+        Dispatched(runtime, [&] {
+            auto stub = Ydb::DynamicConfig::V1::DynamicConfigService::NewStub(channel);
+            Ydb::DynamicConfig::ResolveAllConfigRequest request;
+            request.set_config("config: {}\nallowed_labels: {zone: {type: diagnostic-issue-value}}\n");
+            Ydb::DynamicConfig::ResolveAllConfigResponse response;
+            grpc::ClientContext context;
+            AdjustCtxForDB(context);
+            UNIT_ASSERT(stub->ResolveAllConfig(&context, request, &response).ok());
+            UNIT_ASSERT_CHECK_STATUS(response.operation(), Ydb::StatusIds::BAD_REQUEST);
+            UNIT_ASSERT_STRING_CONTAINS(response.operation().issues(0).message(), "diagnostic-issue-value");
+        });
+
+        const auto checkGrpcLog = [&](TStringBuf method, TStringBuf status, TStringBuf secret) {
+            const TString prefix = TStringBuilder() << "issuing response Name# " << method << " data# ";
+            runtime.WaitFor("gRPC response log", [&] { return log.Str().Contains(prefix); }, TDuration::Seconds(10));
+            const auto record = TStringBuf(log.Str()).SubStr(log.Str().find(prefix) + prefix.size()).Before('\n');
+            UNIT_ASSERT_STRING_CONTAINS(record, status);
+            UNIT_ASSERT_STRING_CONTAINS(record, "***");
+            UNIT_ASSERT(!record.Contains(secret));
+        };
+        checkGrpcLog("Ydb.Config.V1.ConfigService/FetchConfig", "SUCCESS", "grpc-fetch-test-key");
+        checkGrpcLog("Ydb.DynamicConfig.V1.DynamicConfigService/ResolveAllConfig", "BAD_REQUEST", "diagnostic-issue-value");
     }
 
     Y_UNIT_TEST(ReplaceConfigRejectsInvalidConfigSection) {
@@ -1071,22 +1224,6 @@ config:
 // replacements of the configuration overlapping with each other and with the replies of Console
 Y_UNIT_TEST_SUITE(ConfigGRPCServiceReplaceRaces) {
     using namespace NTestSuiteConfigGRPCService;
-
-    // BSC parses the main YAML with the hosts of the cluster, so each YAML of these tests has the host of the test node.
-    // Its drive keeps the type of the static PDisk, ROT: a new type changes the device type of the static group without
-    // a new generation of the group, and BSC sends the group to the cache of distconf anew when it restarts.
-    TString HostsYaml(TTestActorRuntime& runtime) {
-        return Sprintf(R"(  host_configs:
-  - host_config_id: 1
-    drive:
-    - path: %s
-      type: ROT
-  hosts:
-  - host: ::1
-    port: 12001
-    host_config_id: 1
-)", (runtime.GetTempDir() + "pdisk_1.dat").c_str());
-    }
 
     // dispatches events until the condition holds
     void WaitFor(TTestActorRuntime& runtime, std::function<bool()> condition) {

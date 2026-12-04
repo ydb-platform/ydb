@@ -7,6 +7,7 @@ import sys
 import time
 
 import pytest
+import yaml
 
 from ydb.tests.oss.ydb_sdk_import import ydb
 
@@ -15,7 +16,7 @@ from ydb.draft import DynamicConfigClient
 from ydb.tests.library.harness.util import LogLevels
 from ydb.tests.library.fixtures import ydb_database_ctx
 
-from helpers import cluster_endpoint, CaptureFileOutput
+from helpers import cluster_endpoint, CaptureFileOutput, CanonicalCaptureAuditFileOutput
 
 logger = logging.getLogger(__name__)
 
@@ -388,9 +389,12 @@ selector_config: []
     '''
 
 
+AUDIT_TEST_SECRET = 'audit-test-secret'
+
+
 @pytest.fixture(scope='module')
 def _bad_dynconfig():
-    return '''
+    return f'''
 ---
 123metadata:
   kind: MainConfig
@@ -398,6 +402,7 @@ def _bad_dynconfig():
   version: %s
 config:
   yaml_config_enabled: true
+  secret_key: {AUDIT_TEST_SECRET}
 allowed_labels:
   node_id:
     type: string
@@ -420,6 +425,35 @@ def test_dynconfig(ydb_cluster, prepared_test_env, _client_session_pool_with_aut
     assert cfg in capture_audit.captured
 
 
+def test_dynconfig_s3_credentials_round_trip(ydb_cluster, ydb_root, _good_dynconfig):
+    settings = {'bucket': 'audit-bucket', 'access_key': 'audit-access', 'secret_key': AUDIT_TEST_SECRET}
+    with Driver(DriverConfig(cluster_endpoint(ydb_cluster), ydb_root, auth_token='root@builtin')) as driver:
+        driver.wait(timeout=30)
+        client = DynamicConfigClient(driver)
+        current = client.get_config()
+        config = yaml.safe_load(_good_dynconfig)
+        config['metadata'].update(cluster=current.cluster, version=current.version)
+        config['config']['column_shard_config'] = {'s3_client': settings}
+        with CanonicalCaptureAuditFileOutput(ydb_cluster.config.audit_file_path) as audit:
+            client.replace_config(yaml.safe_dump(config), dry_run=False, allow_unknown_fields=False)
+            current = client.get_config()
+            config = yaml.safe_load(current.config)
+            assert config['config']['column_shard_config']['s3_client'] == settings
+            config['metadata']['version'] = current.version
+            config['allowed_labels']['audit_zone'] = {'type': 'string'}
+            client.replace_config(yaml.safe_dump(config), dry_run=False, allow_unknown_fields=False)
+
+    assert settings['access_key'] not in audit.captured
+    assert settings['secret_key'] not in audit.captured
+    records = [r for r in map(json.loads, audit.captured.splitlines())
+               if r['component'] == 'console' and r['operation'] == 'REPLACE DYNCONFIG']
+    first, second = records
+    for snapshot in (first['new_config'], second['old_config'], second['new_config']):
+        s3 = yaml.safe_load(snapshot)['config']['column_shard_config']['s3_client']
+        assert s3 == dict(settings, access_key='[REDACTED]', secret_key='[REDACTED]')
+    assert 'audit_zone' in yaml.safe_load(second['new_config'])['allowed_labels']
+
+
 @pytest.mark.parametrize('config_fixture', ["_bad_dynconfig", "_good_dynconfig"])
 @pytest.mark.parametrize('pool_fixture', ["_client_session_pool_with_auth_root", "_client_session_pool_no_auth", "_client_session_pool_bad_auth", "_client_session_pool_with_auth_other"])
 def test_broken_dynconfig(ydb_cluster, prepared_test_env, pool_fixture, config_fixture, request):
@@ -433,8 +467,9 @@ def test_broken_dynconfig(ydb_cluster, prepared_test_env, pool_fixture, config_f
             pass
 
     print(capture_audit.captured, file=sys.stderr)
-    cfg = json.dumps(config)
-    assert cfg in capture_audit.captured
+    assert AUDIT_TEST_SECRET not in capture_audit.captured
+    expected_config = '"[REDACTED]"' if config_fixture == '_bad_dynconfig' else config
+    assert json.dumps(expected_config) in capture_audit.captured
 
 
 def test_create_and_remove_tenant(ydb_cluster):

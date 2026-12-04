@@ -10,6 +10,7 @@ SRCS(
 PEERDIR(
     ydb/core/base
     ydb/core/protos
+    ydb/library/protobuf_printer
     ydb/library/yverify_stream
     ydb/public/api/protos
 )

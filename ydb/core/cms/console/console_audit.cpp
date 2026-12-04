@@ -1,5 +1,6 @@
 #include "console_audit.h"
 
+#include <ydb/library/yaml_config/yaml_config_helpers.h>
 #include <ydb/core/audit/audit_log.h>
 #include <ydb/core/util/address_classifier.h>
 
@@ -27,8 +28,10 @@ void AuditLogReplaceConfigTransaction(
         AUDIT_PART("status", success ? "SUCCESS" : "ERROR")
         AUDIT_PART("reason", reason, !reason.empty())
         AUDIT_PART("operation", "REPLACE DYNCONFIG")
-        AUDIT_PART("old_config", oldConfig)
-        AUDIT_PART("new_config", newConfig)
+        const auto oldConfigForAudit = NYaml::ConfigTextForDiagnostics(oldConfig);
+        const auto newConfigForAudit = NYaml::ConfigTextForDiagnostics(newConfig);
+        AUDIT_PART("old_config", oldConfigForAudit)
+        AUDIT_PART("new_config", newConfigForAudit)
     );
 }
 
@@ -49,12 +52,14 @@ void AuditLogReplaceDatabaseConfigTransaction(
         AUDIT_PART("remote_address", (!peerName.empty() ? peerName : EMPTY_VALUE))
         AUDIT_PART("subject", (!userSID.empty() ? userSID : EMPTY_VALUE))
         AUDIT_PART("sanitized_token", (!sanitizedToken.empty() ? sanitizedToken : EMPTY_VALUE))
-        AUDIT_PART("database", (!database.empty() ? database : EMPTY_VALUE))
         AUDIT_PART("status", success ? "SUCCESS" : "ERROR")
         AUDIT_PART("reason", reason, !reason.empty())
         AUDIT_PART("operation", "REPLACE DATABASE CONFIG")
-        AUDIT_PART("old_config", oldConfig)
-        AUDIT_PART("new_config", newConfig)
+        const auto oldConfigForAudit = NYaml::ConfigTextForDiagnostics(oldConfig);
+        const auto newConfigForAudit = NYaml::ConfigTextForDiagnostics(newConfig);
+        AUDIT_PART("database", newConfigForAudit == NYaml::RedactedConfig ? "[REDACTED]" : (!database.empty() ? database : EMPTY_VALUE))
+        AUDIT_PART("old_config", oldConfigForAudit)
+        AUDIT_PART("new_config", newConfigForAudit)
     );
 }
 

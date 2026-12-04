@@ -1,6 +1,7 @@
 #include "distconf_invoke.h"
 #include "distconf_quorum.h"
 
+#include <ydb/library/yaml_config/yaml_config_helpers.h>
 #include <ydb/core/audit/audit_log.h>
 #include <ydb/core/blobstorage/base/data_center_states.h>
 #include <ydb/core/util/address_classifier.h>
@@ -546,23 +547,13 @@ namespace NKikimr::NStorage {
                 AUDIT_LOG(
                     const auto& replaceConfig = record.GetReplaceStorageConfig();
 
-                    const TString oldConfig = TStringBuilder()
-                        << Self->MainConfigYaml
-                        << Self->StorageConfigYaml.value_or("");
-
-                    TStringBuilder newConfig;
-                    if (replaceConfig.HasYAML()) {
-                        newConfig << replaceConfig.GetYAML();
-                    } else {
-                        newConfig << Self->MainConfigYaml;
-                    }
-                    if (replaceConfig.HasStorageYAML()) {
-                        newConfig << replaceConfig.GetStorageYAML();
-                    } else if (replaceConfig.HasSwitchDedicatedStorageSection() && !replaceConfig.GetSwitchDedicatedStorageSection()) {
-                        // dedicated storage YAML is switched off by this operation -- no storage config will be set
-                    } else if (Self->StorageConfigYaml) {
-                        newConfig << *Self->StorageConfigYaml;
-                    }
+                    const TString empty;
+                    const TString& oldStorageConfig = Self->StorageConfigYaml ? *Self->StorageConfigYaml : empty;
+                    const TString& newMainConfig = replaceConfig.HasYAML() ? replaceConfig.GetYAML() : Self->MainConfigYaml;
+                    const bool disableDedicatedStorage = replaceConfig.HasSwitchDedicatedStorageSection() &&
+                        !replaceConfig.GetSwitchDedicatedStorageSection();
+                    const TString& newStorageConfig = replaceConfig.HasStorageYAML() ? replaceConfig.GetStorageYAML() :
+                        (disableDedicatedStorage ? empty : oldStorageConfig);
 
                     NACLib::TUserToken userToken(replaceConfig.GetUserToken());
 
@@ -575,8 +566,10 @@ namespace NKikimr::NStorage {
                     AUDIT_PART("status", "SUCCESS")
                     AUDIT_PART("reason", TString(), false)
                     AUDIT_PART("operation", "REPLACE CONFIG")
-                    AUDIT_PART("old_config", oldConfig)
-                    AUDIT_PART("new_config", newConfig)
+                    const auto oldConfigForAudit = NYaml::ConfigBundleTextForDiagnostics(Self->MainConfigYaml, oldStorageConfig);
+                    const auto newConfigForAudit = NYaml::ConfigBundleTextForDiagnostics(newMainConfig, newStorageConfig);
+                    AUDIT_PART("old_config", oldConfigForAudit)
+                    AUDIT_PART("new_config", newConfigForAudit)
                 );
             }
         }

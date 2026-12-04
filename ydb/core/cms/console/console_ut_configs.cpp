@@ -7,13 +7,16 @@
 #include <ydb/core/node_whiteboard/node_whiteboard.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/cms/console/validators/registry.h>
+#include <ydb/core/protos/s3_settings.pb.h>
 #include <ydb/core/tablet/bootstrapper.h>
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
 #include <ydb/core/testlib/tablet_helpers.h>
+#include <ydb/core/testlib/tx_helpers.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/audit_helpers/audit_helper.h>
 
 #include <ydb/library/actors/interconnect/interconnect_impl.h>
+#include <ydb/library/mkql_proto/protos/minikql.pb.h>
 
 #include <ydb/core/testlib/tenant_runtime.h>
 #include <ydb/library/testlib/helpers.h>
@@ -23,6 +26,8 @@
 
 #include <util/system/hostname.h>
 #include <util/generic/algorithm.h>
+#include <util/string/hex.h>
+#include <util/string/printf.h>
 #include <util/string/subst.h>
 
 namespace NKikimr {
@@ -1155,9 +1160,195 @@ TVector<ui64> CheckConfigureLogAffected(TTenantTestRuntime &runtime,
     return {reply->Record.GetAddedItemIds().begin(), reply->Record.GetAddedItemIds().end()};
 }
 
+void InsertLegacyLogRecord(TTenantTestRuntime& runtime, ui64 id, const NKikimrConsole::TLogRecordData& data) {
+    const auto query = Sprintf(R"(
+        (
+            (let key '('('Id (Uint64 '%s))))
+            (let row '('('Timestamp (Uint64 '1)) '('UserSID (String '"legacy")) '('Data (String 'x"%s"))))
+            (return (AsList (UpdateRow 'LogRecords key row)))
+        )
+    )", ToString(id).c_str(), HexEncode(data.SerializeAsString()).c_str());
+    NKikimrMiniKQL::TResult result;
+    UNIT_ASSERT_VALUES_EQUAL(LocalQuery(runtime, MakeConsoleID(), query, result), NKikimrProto::OK);
+}
+
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TConsoleConfigTests) {
+    Y_UNIT_TEST(TypedConfigHistoryRedactsCredentials) {
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig());
+        NKikimrConsole::TConfigItem item;
+        item.SetKind(NKikimrConsole::TConfigItem::ColumnShardConfigItem);
+        item.SetCookie("typed-config-item");
+        auto* s3 = item.MutableConfig()->MutableColumnShardConfig()->MutableS3Client();
+        s3->SetBucket("old-bucket");
+        s3->SetAccessKey("old-access-credential");
+        s3->SetSecretKey("old-secret-credential");
+        const auto oldConfig = item.GetConfig();
+
+        const auto ids = CheckConfigure(runtime, Ydb::StatusIds::SUCCESS, MakeAddAction(item));
+        UNIT_ASSERT_VALUES_EQUAL(ids.size(), 1);
+        item.MutableId()->SetId(ids.front());
+        item.MutableId()->SetGeneration(1);
+        s3->SetBucket("new-bucket");
+        s3->SetAccessKey("new-access-credential");
+        s3->SetSecretKey("new-secret-credential");
+
+        auto configure = MakeHolder<TEvConsole::TEvConfigureRequest>();
+        configure->Record.SetFillAffectedConfigs(true);
+        *configure->Record.AddActions() = MakeModifyAction(item);
+        const auto eventLog = configure->ToString();
+        UNIT_ASSERT_STRING_CONTAINS(eventLog, "new-bucket");
+        UNIT_ASSERT(!eventLog.Contains("-credential"));
+        const auto itemLog = TConfigItem(item).ToString();
+        UNIT_ASSERT_STRING_CONTAINS(itemLog, "typed-config-item");
+        UNIT_ASSERT_STRING_CONTAINS(itemLog, "new-bucket");
+        UNIT_ASSERT(!itemLog.Contains("-credential"));
+        runtime.SendToConsole(configure.Release());
+        auto configured = runtime.GrabEdgeEventRethrow<TEvConsole::TEvConfigureResponse>(runtime.Sender);
+        const auto& configureResponse = configured->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(configureResponse.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT(configureResponse.SerializeAsString().Contains("new-secret-credential"));
+        UNIT_ASSERT(!configured->Get()->ToString().Contains("-credential"));
+
+        auto fetch = MakeHolder<TEvConsole::TEvGetConfigItemsRequest>();
+        fetch->Record.AddItemIds(ids.front());
+        runtime.SendToConsole(fetch.Release());
+        auto fetched = runtime.GrabEdgeEventRethrow<TEvConsole::TEvGetConfigItemsResponse>(runtime.Sender);
+        const auto& configItems = fetched->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(configItems.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(configItems.ConfigItemsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(configItems.GetConfigItems(0).GetId().GetGeneration(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(configItems.GetConfigItems(0).GetConfig().SerializeAsString(), item.GetConfig().SerializeAsString());
+        const auto fetchedLog = fetched->Get()->ToString();
+        UNIT_ASSERT_STRING_CONTAINS(fetchedLog, "new-bucket");
+        UNIT_ASSERT(!fetchedLog.Contains("-credential"));
+
+        const auto getLatestRecord = [&] {
+            auto request = MakeHolder<TEvConsole::TEvGetLogTailRequest>();
+            request->Record.MutableLogFilter()->SetLimit(1);
+            request->Record.MutableLogFilter()->AddAffectedKinds(item.GetKind());
+            runtime.SendToConsole(request.Release());
+            auto response = runtime.GrabEdgeEventRethrow<TEvConsole::TEvGetLogTailResponse>(runtime.Sender);
+            const auto& record = response->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL(record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(record.LogRecordsSize(), 1);
+            return record.GetLogRecords(0);
+        };
+        const auto assertHistory = [&](const NKikimrConsole::TLogRecordData& data) {
+            UNIT_ASSERT(!data.SerializeAsString().Contains("-credential"));
+            const auto& changed = data.GetAction().GetActions(0).GetModifyConfigItem().GetConfigItem();
+            UNIT_ASSERT_VALUES_EQUAL(changed.GetId().GetId(), ids.front());
+            UNIT_ASSERT_VALUES_EQUAL(changed.GetCookie(), "typed-config-item");
+            UNIT_ASSERT_VALUES_EQUAL(changed.GetConfig().GetColumnShardConfig().GetS3Client().GetBucket(), "new-bucket");
+            UNIT_ASSERT_VALUES_EQUAL(data.AffectedConfigsSize(), 1);
+            const auto& affected = data.GetAffectedConfigs(0);
+            UNIT_ASSERT_VALUES_EQUAL(affected.GetOldConfig().GetColumnShardConfig().GetS3Client().GetBucket(), "old-bucket");
+            UNIT_ASSERT_VALUES_EQUAL(affected.GetNewConfig().GetColumnShardConfig().GetS3Client().GetBucket(), "new-bucket");
+        };
+
+        const auto current = getLatestRecord();
+        const auto readHistory = Sprintf(R"(
+            (
+                (let key '('('Id (Uint64 '%s))))
+                (return (AsList (SetResult 'History (SelectRow 'LogRecords key '('Data)))))
+            )
+        )", ToString(current.GetId()).c_str());
+        NKikimrMiniKQL::TResult result;
+        UNIT_ASSERT_VALUES_EQUAL(LocalQuery(runtime, MakeConsoleID(), readHistory, result), NKikimrProto::OK);
+        NKikimrConsole::TLogRecordData persisted;
+        const auto& row = result.GetValue().GetStruct(0).GetOptional();
+        UNIT_ASSERT(row.HasOptional());
+        const auto& value = row.GetOptional().GetStruct(0);
+        UNIT_ASSERT(value.HasOptional());
+        UNIT_ASSERT(persisted.ParseFromString(value.GetOptional().GetBytes()));
+        assertHistory(persisted);
+
+        auto legacy = persisted;
+        *legacy.MutableAction()->MutableActions(0)->MutableModifyConfigItem()->MutableConfigItem() = item;
+        *legacy.MutableAffectedConfigs(0)->MutableOldConfig() = oldConfig;
+        *legacy.MutableAffectedConfigs(0)->MutableNewConfig() = item.GetConfig();
+        InsertLegacyLogRecord(runtime, 100, legacy);
+        const auto historical = getLatestRecord();
+        UNIT_ASSERT_VALUES_EQUAL(historical.GetId(), 100);
+        UNIT_ASSERT_VALUES_EQUAL(historical.GetUser(), "legacy");
+        assertHistory(historical.GetData());
+    }
+
+    Y_UNIT_TEST(LegacyYamlLogTailRedactsCredentials) {
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig());
+        NKikimrConsole::TLogRecordData mainData;
+        auto* mainChange = mainData.MutableMainYamlConfigChange();
+        mainChange->SetOldYamlConfig(YAML_CONFIG_1_UPDATED);
+        mainChange->SetNewYamlConfig(YAML_CONFIG_2_UPDATED);
+        auto* oldVolatile = mainChange->AddOldVolatileYamlConfigs();
+        oldVolatile->SetId(42);
+        oldVolatile->SetConfig(R"(
+- description: volatile overlay
+  selector: {tenant: /slice}
+  config:
+    column_shard_config:
+      s3_client: {bucket: volatile-bucket, access_key: old-volatile-credential}
+)");
+
+        NKikimrConsole::TLogRecordData databaseData;
+        auto* databaseChange = databaseData.MutableDatabaseYamlConfigChange();
+        databaseChange->SetDatabase(TENANT1_1_NAME);
+        databaseChange->SetOldYamlConfig(R"(
+metadata: {kind: DatabaseConfig, database: /dc-1/users/tenant-1, version: 1}
+config:
+  column_shard_config:
+    s3_client: {bucket: database-bucket, secret_key: old-database-credential}
+)");
+        databaseChange->SetNewYamlConfig(DATABASE_1_YAML_CONFIG_2_UPDATED);
+
+        InsertLegacyLogRecord(runtime, 100, mainData);
+        InsertLegacyLogRecord(runtime, 101, databaseData);
+
+        auto request = MakeHolder<TEvConsole::TEvGetLogTailRequest>();
+        request->Record.MutableLogFilter()->SetReverse(true);
+        request->Record.MutableLogFilter()->SetFromId(100);
+        runtime.SendToConsole(request.Release());
+        auto response = runtime.GrabEdgeEventRethrow<TEvConsole::TEvGetLogTailResponse>(runtime.Sender);
+        const auto& record = response->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(record.LogRecordsSize(), 2);
+        const auto& main = record.GetLogRecords(1).GetData().GetMainYamlConfigChange();
+        const auto& database = record.GetLogRecords(0).GetData().GetDatabaseYamlConfigChange();
+        UNIT_ASSERT_VALUES_EQUAL(record.GetLogRecords(1).GetId(), 100);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetLogRecords(0).GetId(), 101);
+        UNIT_ASSERT_VALUES_EQUAL(main.OldVolatileYamlConfigsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(main.GetOldVolatileYamlConfigs(0).GetId(), 42);
+        UNIT_ASSERT_STRING_CONTAINS(main.GetOldVolatileYamlConfigs(0).GetConfig(), "volatile-bucket");
+        UNIT_ASSERT_VALUES_EQUAL(database.GetDatabase(), TENANT1_1_NAME);
+        UNIT_ASSERT(!record.SerializeAsString().Contains("-credential"));
+        UNIT_ASSERT_STRING_CONTAINS(database.GetOldYamlConfig(), "database-bucket");
+        UNIT_ASSERT_VALUES_EQUAL(database.GetNewYamlConfig(), databaseChange->GetNewYamlConfig());
+    }
+
+    Y_UNIT_TEST(ConfigEventDiagnosticsRedactYaml) {
+        TEvConsole::TEvSetYamlConfigRequest set;
+        set.Record.MutableRequest()->set_config("access_key: set-config-secret");
+        set.Record.SetUserToken("config-user-secret");
+        set.Record.MutableRequest()->set_dry_run(true);
+        const auto setLog = set.ToString();
+        UNIT_ASSERT_STRING_CONTAINS(setLog, "dry_run: true");
+        UNIT_ASSERT(!setLog.Contains("set-config-secret"));
+        UNIT_ASSERT(!setLog.Contains("config-user-secret"));
+        UNIT_ASSERT_VALUES_EQUAL(set.Record.GetRequest().config(), "access_key: set-config-secret");
+
+        TEvConsole::TEvConfigSubscriptionNotification notification;
+        notification.Record.SetGeneration(42);
+        notification.Record.SetMainYamlConfig("secret_key: main-config-secret");
+        notification.Record.SetDatabaseYamlConfig("secret_key: database-config-secret");
+        notification.Record.AddVolatileConfigs()->SetConfig("secret_key: volatile-config-secret");
+        const auto original = notification.Record.SerializeAsString();
+        const auto notificationLog = notification.ToString();
+        UNIT_ASSERT_STRING_CONTAINS(notificationLog, "Generation: 42");
+        UNIT_ASSERT(!notificationLog.Contains("-config-secret"));
+        UNIT_ASSERT_VALUES_EQUAL(notification.Record.SerializeAsString(), original);
+    }
+
     Y_UNIT_TEST(TestMainConfigAuditUnknownKeys) {
         std::vector<std::string> auditLines;
         TTenantTestRuntime runtime(DefaultConsoleTestConfig());
@@ -1195,6 +1386,42 @@ config:
         UNIT_ASSERT_STRING_CONTAINS(line, TStringBuilder() << "reason=" << reason);
         UNIT_ASSERT_STRING_CONTAINS(line, "/config/feature_flags/unknown_audit_option_a");
         UNIT_ASSERT_STRING_CONTAINS(line, "/config/feature_flags/unknown_audit_option_b");
+    }
+
+    Y_UNIT_TEST(TestMainConfigAuditClusterMismatchRedactsCredential) {
+        std::vector<std::string> auditLines;
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig());
+        runtime.RegisterService(NAudit::MakeAuditServiceID(), runtime.Register(
+            NAudit::CreateAuditWriter(Tests::CreateTestAuditLogBackends(auditLines)).release()));
+
+        auto* request = new TEvConsole::TEvReplaceYamlConfigRequest;
+        request->Record.MutableRequest()->set_config(R"(
+metadata: {kind: MainConfig, cluster: wrong-cluster-example, version: 0}
+config:
+  column_shard_config:
+    s3_client:
+      secret_key: wrong-cluster-example
+)");
+        runtime.SendToConsole(request);
+        TAutoPtr<IEventHandle> handle;
+        const auto* error = runtime.GrabEdgeEventRethrow<TEvConsole::TEvGenericError>(handle);
+        const auto& record = error->Record;
+        UNIT_ASSERT_VALUES_EQUAL(record.GetYdbStatus(), Ydb::StatusIds::BAD_REQUEST);
+        UNIT_ASSERT_VALUES_EQUAL(record.IssuesSize(), 1);
+        const auto& reason = record.GetIssues(0).message();
+        UNIT_ASSERT_VALUES_EQUAL(reason, "MainConfig validation failed");
+        UNIT_ASSERT(!reason.Contains("wrong-cluster-example"));
+
+        runtime.WaitFor("failed main config audit record", [&] {
+            return AnyOf(auditLines, [](const auto& line) {
+                return line.find("operation=REPLACE DYNCONFIG") != std::string::npos;
+            });
+        }, TDuration::Seconds(10));
+        const auto line = Tests::FindAuditLine(auditLines, "operation=REPLACE DYNCONFIG");
+        UNIT_ASSERT(!TStringBuf(line).Contains("wrong-cluster-example"));
+        UNIT_ASSERT_STRING_CONTAINS(line, "[REDACTED]");
+        UNIT_ASSERT_STRING_CONTAINS(line, "status=ERROR");
+        UNIT_ASSERT_STRING_CONTAINS(line, TStringBuilder() << "reason=" << reason << ", ");
     }
 
     // Unit test for the unknown/deprecated -> proto conversion helper.
@@ -1280,6 +1507,7 @@ config:
 
         CheckReplaceConfig(runtime, Ydb::StatusIds::BAD_REQUEST, R"(
 ---
+# Base config and its tenant overrides.
 metadata:
   cluster: ""
   version: 0
@@ -5651,7 +5879,10 @@ config:
         CheckCreateTenant(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS, {{"hdd", 1}});
         CheckSetTenantAttribute(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS,
             PermissiveTenantUserAttribute, "true");
-        CheckReplaceConfig(runtime, Ydb::StatusIds::SUCCESS, MainConfigForSelectors);
+        CheckReplaceConfig(runtime, Ydb::StatusIds::SUCCESS, MainConfigForSelectors + R"(
+  column_shard_config:
+    s3_client: {bucket: test-bucket, access_key: test-access, secret_key: test-secret}
+)");
         CheckReplaceDatabaseConfig(runtime, Ydb::StatusIds::BAD_REQUEST, R"(
 metadata:
   kind: DatabaseConfig

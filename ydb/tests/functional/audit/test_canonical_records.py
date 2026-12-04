@@ -168,6 +168,12 @@ def test_replace_config(ydb_cluster):
     with capture_audit:
         call_replace_config(OTHER_TOKEN)
         call_replace_config(TOKEN)
+    # Console and the gRPC proxy independently enqueue their successful completion.
+    lines = capture_audit.captured.splitlines(keepends=True)
+    last = [json.loads(line) for line in lines[-2:]]
+    if [(r['component'], r['status']) for r in last] == [('grpc-proxy', 'SUCCESS'), ('console', 'SUCCESS')]:
+        lines[-2], lines[-1] = lines[-1], lines[-2]
+        capture_audit.captured = ''.join(lines)
     return capture_audit.canonize()
 
 

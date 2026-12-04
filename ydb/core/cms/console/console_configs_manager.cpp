@@ -12,7 +12,9 @@
 #include <ydb/core/base/feature_flags.h>
 #include <ydb/public/api/protos/draft/ydb_dynamic_config.pb.h>
 
+#include <ydb/library/protobuf_printer/security_printer.h>
 #include <ydb/library/yaml_config/yaml_config.h>
+#include <ydb/library/yaml_config/yaml_config_helpers.h>
 #include <yql/essentials/public/issue/protos/issue_severity.pb.h>
 
 #include <util/generic/bitmap.h>
@@ -59,9 +61,9 @@ bool TConfigsManager::CheckConfig(const NKikimrConsole::TConfigsConfig &config,
     return true;
 }
 
-void TConfigsManager::ReplaceMainConfigMetadata(const TString &config, bool force, TUpdateConfigOpContext& opCtx) {
+void TConfigsManager::PrepareMainConfig(const TString& config, bool bypassMetadataChecks, bool validate, TUpdateConfigOpContext& opCtx) {
     try {
-        if (!force) {
+        if (!bypassMetadataChecks) {
             auto metadata = NYamlConfig::GetMainMetadata(config);
             opCtx.Cluster = metadata.Cluster.value_or(ClusterName);
             opCtx.Version = metadata.Version.value_or(0);
@@ -75,7 +77,11 @@ void TConfigsManager::ReplaceMainConfigMetadata(const TString &config, bool forc
                 .Cluster = opCtx.Cluster,
             });
     } catch (const yexception &e) {
-        opCtx.Error = e.what();
+        opCtx.Error = NYaml::ConfigErrorForDiagnostics(config, e.what(), "Invalid MainConfig metadata");
+        return;
+    }
+    if (validate) {
+        ValidateMainConfig(config, opCtx);
     }
 }
 
@@ -101,7 +107,7 @@ void BuildYamlConfigUnknownFields(
     }
 }
 
-void TConfigsManager::ValidateMainConfig(TUpdateConfigOpContext& opCtx) {
+void TConfigsManager::ValidateMainConfig(const TString& config, TUpdateConfigOpContext& opCtx) {
     try {
         // Re-applying an unchanged body with the same version is silently accepted
         // (idempotent fast path)
@@ -168,14 +174,13 @@ void TConfigsManager::ValidateMainConfig(TUpdateConfigOpContext& opCtx) {
             const auto validator = NYamlConfig::CreateDefaultConfigSwissKnife();
             NYamlConfig::ValidateConfig(tree, validator.get());
         }
-    } catch (const yexception &e) {
-        opCtx.Error = e.what();
     } catch (const std::exception& e) {
-        opCtx.Error = e.what();
+        opCtx.Error = NYaml::CanReportConfigError(config, &e)
+            ? e.what() : "MainConfig validation failed";
     }
 }
 
-void TConfigsManager::ReplaceDatabaseConfigMetadata(const TString &config, bool force, TUpdateDatabaseConfigOpContext& opCtx) {
+void TConfigsManager::PrepareDatabaseConfig(const TString& config, bool force, TUpdateDatabaseConfigOpContext& opCtx) {
     try {
         auto metadata = NYamlConfig::GetDatabaseMetadata(config);
 
@@ -201,11 +206,16 @@ void TConfigsManager::ReplaceDatabaseConfigMetadata(const TString &config, bool 
                 .Database = opCtx.TargetDatabase,
             });
     } catch (const yexception &e) {
-        opCtx.Error = e.what();
+        opCtx.Error = NYaml::ConfigErrorForDiagnostics(config, e.what(), "Invalid DatabaseConfig metadata");
+        return;
+    }
+    if (!force) {
+        ValidateDatabaseConfig(config, opCtx);
     }
 }
 
-void TConfigsManager::ValidateDatabaseConfig(TUpdateDatabaseConfigOpContext& opCtx) {
+void TConfigsManager::ValidateDatabaseConfig(const TString& config, TUpdateDatabaseConfigOpContext& opCtx) {
+    bool validatingMergedConfig = false;
     try {
         TString currentConfig;
         ui32 currentVersion = 0;
@@ -277,6 +287,7 @@ void TConfigsManager::ValidateDatabaseConfig(TUpdateDatabaseConfigOpContext& opC
                 }
             }
 
+            validatingMergedConfig = true;
             auto tree = NFyaml::TDocument::Parse(MainYamlConfig);
             NYamlConfig::AppendDatabaseConfig(tree, databaseTree);
             NYamlConfig::ValidateConfig(tree, AppData()->ConfigSwissKnife, unknownFieldsCollector);
@@ -292,7 +303,9 @@ void TConfigsManager::ValidateDatabaseConfig(TUpdateDatabaseConfigOpContext& opC
             }
         }
     } catch (const yexception &e) {
-        opCtx.Error = e.what();
+        const bool canReport = NYaml::CanReportConfigError(config, &e)
+            && (!validatingMergedConfig || NYaml::CanReportConfigError(MainYamlConfig, &e));
+        opCtx.Error = canReport ? e.what() : "DatabaseConfig validation failed";
     }
 }
 
@@ -505,7 +518,7 @@ void TConfigsManager::DumpStateHTML(IOutputStream &os) const
                                        << "Merge: " << item->MergeStrategyName() << Endl
                                        << "Cookie: " << item->Cookie << Endl
                                        << "Config: " << Endl
-                                       << item->Config.DebugString();
+                                       << SecureDebugStringMultiline(item->Config);
                                 }
                             }
                         }
@@ -552,7 +565,7 @@ void TConfigsManager::DumpStateHTML(IOutputStream &os) const
                                        << "Worker: " << subscription->Worker << Endl
                                        << "Cookie: " << subscription->Cookie << Endl
                                        << "Current config:" << Endl
-                                       << subscription->CurrentConfig.DebugString();
+                                       << SecureDebugStringMultiline(subscription->CurrentConfig);
                                 }
                             }
                         }
@@ -938,15 +951,16 @@ void TConfigsManager::Handle(TEvConsole::TEvReplaceYamlConfigRequest::TPtr &ev, 
             },
             [&](const NYamlConfig::TError& error) {
                 NACLib::TUserToken token(ev->Get()->Record.GetUserToken());
+                const auto reason = NYaml::ConfigErrorForDiagnostics(request.config(), error.Error, "Invalid configuration metadata");
                 AuditLogReplaceConfigTransaction(
                     /* peer = */ ev->Get()->Record.GetPeerName(),
                     /* userSID = */ token.GetUserSID(),
                     /* sanitizedToken = */ token.GetSanitizedToken(),
                     /* oldConfig = */ MainYamlConfig,
                     /* newConfig = */ ev->Get()->Record.GetRequest().config(),
-                    /* reason = */ error.Error,
+                    /* reason = */ reason,
                     /* success = */ false);
-                return FailReplaceConfig(ev->Sender, error.Error, ctx);
+                return FailReplaceConfig(ev->Sender, reason, ctx);
             }
         }, metadata);
 }
@@ -971,15 +985,16 @@ void TConfigsManager::Handle(TEvConsole::TEvSetYamlConfigRequest::TPtr &ev, cons
             },
             [&](const NYamlConfig::TError& error) {
                 NACLib::TUserToken token(ev->Get()->Record.GetUserToken());
+                const auto reason = NYaml::ConfigErrorForDiagnostics(request.config(), error.Error, "Invalid configuration metadata");
                 AuditLogReplaceConfigTransaction(
                     /* peer = */ ev->Get()->Record.GetPeerName(),
                     /* userSID = */ token.GetUserSID(),
                     /* sanitizedToken = */ token.GetSanitizedToken(),
                     /* oldConfig = */ MainYamlConfig,
                     /* newConfig = */ ev->Get()->Record.GetRequest().config(),
-                    /* reason = */ error.Error,
+                    /* reason = */ reason,
                     /* success = */ false);
-                return FailReplaceConfig(ev->Sender, error.Error, ctx);
+                return FailReplaceConfig(ev->Sender, reason, ctx);
             }
         }, metadata);
 }

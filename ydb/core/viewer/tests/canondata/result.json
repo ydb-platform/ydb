@@ -6874,8 +6874,7 @@
                     ],
                     "DefaultUsers": [
                         {
-                            "Name": "root",
-                            "Password": "1234"
+                            "Name": "root"
                         }
                     ],
                     "EnforceUserTokenCheckRequirement": true,
@@ -7928,8 +7927,7 @@
                     ],
                     "DefaultUsers": [
                         {
-                            "Name": "root",
-                            "Password": "1234"
+                            "Name": "root"
                         }
                     ],
                     "EnforceUserTokenCheckRequirement": true,
@@ -8982,8 +8980,7 @@
                     ],
                     "DefaultUsers": [
                         {
-                            "Name": "root",
-                            "Password": "1234"
+                            "Name": "root"
                         }
                     ],
                     "EnforceUserTokenCheckRequirement": true,

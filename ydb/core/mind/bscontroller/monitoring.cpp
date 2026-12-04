@@ -1,4 +1,5 @@
 #include "impl.h"
+#include "bsc_audit.h"
 #include "cluster_balancing.h"
 
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_util_space_color.h>
@@ -63,6 +64,15 @@ struct TOperationLogEntry {
     T::Request::Type Request;
     T::Response::Type Response;
     T::ExecutionTime::Type ExecutionTime;
+
+    std::pair<TString, TString> FormatForDisplay() const {
+        NKikimrBlobStorage::TConfigRequest request;
+        NKikimrBlobStorage::TConfigResponse response;
+        Y_PROTOBUF_SUPPRESS_NODISCARD request.ParseFromString(Request);
+        Y_PROTOBUF_SUPPRESS_NODISCARD response.ParseFromString(Response);
+        RedactOperationLogEntry(response);
+        return {RedactAndFormatOperationLogRequest(request), response.DebugString()};
+    }
 };
 
 class TBlobStorageController::TTxMonEvent_OperationLog : public TTransactionBase<TBlobStorageController> {
@@ -156,10 +166,7 @@ public:
                     for (size_t id = 0; id < Logs.size(); ++id) {
                         TABLER() {
                             const auto &entry = Logs[id];
-                            NKikimrBlobStorage::TConfigRequest request;
-                            NKikimrBlobStorage::TConfigResponse response;
-                            Y_PROTOBUF_SUPPRESS_NODISCARD request.ParseFromString(entry.Request);
-                            Y_PROTOBUF_SUPPRESS_NODISCARD response.ParseFromString(entry.Response);
+                            const auto [request, response] = entry.FormatForDisplay();
                             TABLED() {
                                 out << "<a href='?TabletID=" << Self->TabletID() << "&page=OperationLogEntry"
                                     "&RowIndex=" << entry.Index << "'>" << entry.Index << "</a>";
@@ -175,12 +182,12 @@ public:
                             TABLED() {
                                 out << "<input class='hide' id='request-" << id << "' type='checkbox'>"
                                    "<label for='request-" << id << "'>Show</label>"
-                                   "<pre>" << limitString(request.DebugString()) << "</pre>";
+                                   "<pre>" << limitString(request) << "</pre>";
                             }
                             TABLED() {
                                 out << "<input class='hide' id='response-" << id << "' type='checkbox'>"
                                    "<label for='response-" << id << "'>Show</label>"
-                                   "<pre>" << limitString(response.DebugString()) << "</pre>";
+                                   "<pre>" << limitString(response) << "</pre>";
                             }
                             TABLED() {
                                 out << entry.ExecutionTime;
@@ -300,14 +307,11 @@ private:
                 if (HasEntry) {
                     TABLEBODY() {
                         TABLER() {
-                            NKikimrBlobStorage::TConfigRequest request;
-                            NKikimrBlobStorage::TConfigResponse response;
-                            Y_PROTOBUF_SUPPRESS_NODISCARD request.ParseFromString(Entry.Request);
-                            Y_PROTOBUF_SUPPRESS_NODISCARD response.ParseFromString(Entry.Response);
+                            const auto [request, response] = Entry.FormatForDisplay();
                             TABLED() { out << Entry.Index; }
                             TABLED() { out << Entry.Timestamp.ToRfc822String(); }
-                            TABLED() { out << "<pre>" << request.DebugString() << "</pre>"; }
-                            TABLED() { out << "<pre>" << response.DebugString() << "</pre>"; }
+                            TABLED() { out << "<pre>" << request << "</pre>"; }
+                            TABLED() { out << "<pre>" << response << "</pre>"; }
                             TABLED() { out << Entry.ExecutionTime; }
                         }
                     }

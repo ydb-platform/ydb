@@ -134,10 +134,7 @@ public:
         NIceDb::TNiceDb db(txc.DB);
 
         TUpdateConfigOpContext opCtx;
-        Self->ReplaceMainConfigMetadata(Config, Force, opCtx);
-        if (!Force) {
-            Self->ValidateMainConfig(opCtx);
-        }
+        Self->PrepareMainConfig(Config, Force, !Force, opCtx);
 
         bool hasForbiddenUnknown = !opCtx.UnknownFields.empty() && !AllowUnknownFields;
         if (opCtx.Error) {
@@ -257,7 +254,7 @@ public:
             oldVolatileConfig.SetConfig(config);
         }
 
-        Self->Logger.DbLogData(UserToken.GetUserSID(), logData, txc, ctx);
+        Self->Logger.DbLogData(UserToken.GetUserSID(), std::move(logData), txc, ctx);
     }
 
 private:
@@ -291,10 +288,7 @@ public:
         NIceDb::TNiceDb db(txc.DB);
 
         TUpdateDatabaseConfigOpContext opCtx;
-        Self->ReplaceDatabaseConfigMetadata(Config, Force, opCtx);
-        if (!Force) {
-            Self->ValidateDatabaseConfig(opCtx);
-        }
+        Self->PrepareDatabaseConfig(Config, Force, opCtx);
 
         bool hasForbiddenUnknown = !opCtx.UnknownFields.empty() && !AllowUnknownFields;
         if (opCtx.Error) {
@@ -381,7 +375,7 @@ public:
         databaseConfigChange.SetOldYamlConfig(oldConfig);
         databaseConfigChange.SetNewYamlConfig(UpdatedDatabaseConfig);
 
-        Self->Logger.DbLogData(UserToken.GetUserSID(), logData, txc, ctx);
+        Self->Logger.DbLogData(UserToken.GetUserSID(), std::move(logData), txc, ctx);
     }
 
     void Complete(const TActorContext &ctx) override

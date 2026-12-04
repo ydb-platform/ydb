@@ -26,6 +26,7 @@
 #include <ydb/library/actors/core/log_iface.h>
 #include <ydb/library/yaml_config/yaml_config.h>
 #include <ydb/library/yaml_config/yaml_config_parser.h>
+#include <ydb/library/yaml_config/yaml_config_helpers.h>
 #include <ydb/public/lib/deprecated/kicli/kicli.h>
 #include <ydb/public/lib/ydb_cli/common/common.h>
 
@@ -1166,7 +1167,7 @@ TString DeduceNodeDomain(const NConfig::TCommonAppOptions& cf, const NKikimrConf
 ui32 NextValidKind(ui32 kind);
 bool HasCorrespondingManagedKind(ui32 kind, const NKikimrConfig::TAppConfig& appConfig);
 NClient::TKikimr GetKikimr(const TGrpcSslSettings& cf, const TString& addr, const IEnv& env);
-NKikimrConfig::TAppConfig GetYamlConfigFromResult(const IConfigurationResult& result, const TMap<TString, TString>& labels);
+NKikimrConfig::TAppConfig GetYamlConfigFromResult(const IConfigurationResult& result, const TMap<TString, TString>& labels, bool& hideConfig);
 NKikimrConfig::TAppConfig GetActualDynConfig(
     const NKikimrConfig::TAppConfig& yamlConfig,
     const NKikimrConfig::TAppConfig& regularConfig,
@@ -1179,6 +1180,7 @@ NYdb::TDriverConfig CreateDriverConfig(const TGrpcSslSettings& settings, const T
 // =====
 
 struct TAppInitDebugInfo {
+    bool HideFetchedConfig = false;
     NKikimrConfig::TAppConfig OldConfig;
     NKikimrConfig::TAppConfig YamlConfig;
     THashMap<ui32, TConfigItemInfo> ConfigTransformInfo;
@@ -1619,7 +1621,7 @@ public:
             return;
         }
 
-        NKikimrConfig::TAppConfig yamlConfig = GetYamlConfigFromResult(*result, Labels);
+        NKikimrConfig::TAppConfig yamlConfig = GetYamlConfigFromResult(*result, Labels, InitDebug.HideFetchedConfig);
         const auto nodesOverride = NYamlConfig::ReplaceUnmanagedKinds(result->GetConfig(), yamlConfig, AppConfig);
 
         InitDebug.OldConfig.CopyFrom(result->GetConfig());
@@ -1674,6 +1676,7 @@ public:
         configsDispatcherInitInfo.ItemsServeRules = std::monostate{},
         configsDispatcherInitInfo.Labels = Labels;
         configsDispatcherInitInfo.DebugInfo = TDebugInfo {
+            .HideFetchedConfig = InitDebug.HideFetchedConfig,
             .InitInfo = InitDebug.ConfigTransformInfo,
         };
         auto& debugInfo = *configsDispatcherInitInfo.DebugInfo;
@@ -1823,6 +1826,7 @@ public:
 
         const TString& sourceAddress = cfgResult->GetSourceAddress();
         NKikimrConfig::TAppConfig yamlConfig;
+        InitDebug.HideFetchedConfig = NYaml::ConfigHasUnsafeReferences(*mainYaml);
         NYamlConfig::ResolveAndParseYamlConfig(*mainYaml, {}, Labels, yamlConfig);
 
         yamlConfig.SetYamlConfigEnabled(true);

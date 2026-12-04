@@ -4,6 +4,7 @@
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/node_whiteboard/node_whiteboard.h>
+#include <ydb/library/protobuf_printer/security_printer.h>
 
 #include <util/stream/file.h>
 #include <util/system/fs.h>
@@ -81,7 +82,7 @@ void TConfigsCache::Bootstrap(const TActorContext &ctx) {
     Load(CurrentConfig);
 
     YDB_LOG_DEBUG("Restored configuration",
-        {"config", CurrentConfig.ShortDebugString()});
+        {"config", SecureDebugString(CurrentConfig)});
 
     const auto minKind = NKikimrConsole::TConfigItem::EKind_MIN;
     const auto maxKind = NKikimrConsole::TConfigItem::EKind_MAX;
@@ -109,7 +110,7 @@ void TConfigsCache::Handle(TEvConsole::TEvConfigSubscriptionNotification::TPtr &
     CurrentConfig.Swap(rec.MutableConfig());
 
     YDB_LOG_DEBUG("Saving configuration",
-        {"config", CurrentConfig.ShortDebugString()});
+        {"config", SecureDebugString(CurrentConfig)});
 
     Save(CurrentConfig);
 

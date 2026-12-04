@@ -12,6 +12,7 @@ PEERDIR(
     ydb/core/base
     ydb/core/blobstorage/base
     ydb/core/blobstorage/nodewarden
+    ydb/library/grpc/server/actors
     ydb/core/protos
     ydb/core/testlib/basics
     ydb/core/testlib/default

@@ -934,15 +934,13 @@ NClient::TKikimr GetKikimr(const TGrpcSslSettings& cf, const TString& addr, cons
     return NClient::TKikimr(grpcConfig);
 }
 
-NKikimrConfig::TAppConfig GetYamlConfigFromResult(const IConfigurationResult& result, const TMap<TString, TString>& labels) {
+NKikimrConfig::TAppConfig GetYamlConfigFromResult(const IConfigurationResult& result, const TMap<TString, TString>& labels, bool& hideConfig) {
     NKikimrConfig::TAppConfig appConfig;
-    if (const auto& config = result.GetMainYamlConfig(); config && *config) {
-        NYamlConfig::ResolveAndParseYamlConfig(
-            *config,
-            result.GetVolatileYamlConfigs(),
-            labels,
-            appConfig,
-            result.HasDatabaseYamlConfig() ? std::optional{result.GetDatabaseYamlConfig()} : std::nullopt);
+    if (const auto& main = result.GetMainYamlConfig(); main && *main) {
+        const auto volatileConfigs = result.GetVolatileYamlConfigs();
+        const auto database = result.HasDatabaseYamlConfig() ? std::optional{result.GetDatabaseYamlConfig()} : std::nullopt;
+        hideConfig = NYaml::ConfigHasUnsafeReferences(*main, database, volatileConfigs);
+        NYamlConfig::ResolveAndParseYamlConfig(*main, volatileConfigs, labels, appConfig, database);
     }
     return appConfig;
 }

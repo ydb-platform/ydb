@@ -82,18 +82,26 @@ public:
 
 class TFailingDescribePartitionService final : public TOverloadedWriteService {
 public:
-    grpc::Status DescribePartition(grpc::ServerContext*, const Ydb::Topic::DescribePartitionRequest*,
+    grpc::Status DescribePartition(grpc::ServerContext*, const Ydb::Topic::DescribePartitionRequest* request,
                                    Ydb::Topic::DescribePartitionResponse* response) override {
         if (!AllowFailure.GetFuture().Wait(Timeout)) {
             return grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED, "Test did not release DescribePartition");
         }
         auto* operation = response->mutable_operation();
         operation->set_ready(true);
-        operation->set_status(Ydb::StatusIds::BAD_REQUEST);
+        if (OmitLocation) {
+            Ydb::Topic::DescribePartitionResult result;
+            result.mutable_partition()->set_partition_id(request->partition_id());
+            operation->set_status(Ydb::StatusIds::SUCCESS);
+            operation->mutable_result()->PackFrom(result);
+        } else {
+            operation->set_status(Ydb::StatusIds::BAD_REQUEST);
+        }
         return grpc::Status::OK;
     }
 
     NThreading::TPromise<void> AllowFailure = NThreading::NewPromise<void>();
+    bool OmitLocation = false;
 };
 
 void WriteAndFlush(IProducer& producer) {
@@ -114,8 +122,9 @@ std::shared_ptr<IProducer> StartProducer(const NTests::TTopicSdkTestSetup& setup
 } // namespace
 
 Y_UNIT_TEST_SUITE(ProducerRetryPolicy) {
-    Y_UNIT_TEST(ReleasesLastProducerOwnerOnDescribePartitionError) {
+    static void CheckProducerTeardownOnDescribePartitionFailure(bool omitLocation, EStatus expectedStatus) {
         TFailingDescribePartitionService service;
+        service.OmitLocation = omitLocation;
         const auto port = NTesting::GetFreePort();
         const std::string endpoint = "localhost:" + std::to_string(static_cast<ui16>(port));
         auto server = grpc::ServerBuilder()
@@ -155,8 +164,16 @@ Y_UNIT_TEST_SUITE(ProducerRetryPolicy) {
         service.AllowFailure.SetValue();
         auto status = closed.GetFuture();
         UNIT_ASSERT_C(status.Wait(Timeout), "Producer did not report the partition error");
-        UNIT_ASSERT_VALUES_EQUAL(status.GetValue(), EStatus::BAD_REQUEST);
+        UNIT_ASSERT_VALUES_EQUAL(status.GetValue(), expectedStatus);
         UNIT_ASSERT_C(destroyed.GetFuture().Wait(Timeout), "Producer did not release its handlers");
+    }
+
+    Y_UNIT_TEST(ReleasesLastProducerOwnerOnDescribePartitionError) {
+        CheckProducerTeardownOnDescribePartitionFailure(false, EStatus::BAD_REQUEST);
+    }
+
+    Y_UNIT_TEST(ReleasesLastProducerOwnerOnMissingPartitionLocation) {
+        CheckProducerTeardownOnDescribePartitionFailure(true, EStatus::INTERNAL_ERROR);
     }
 
     Y_UNIT_TEST(RetriesTemporaryOverload) {

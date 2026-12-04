@@ -2,7 +2,7 @@
 
 * Added opt-in long polling for endpoint discovery via `SetDiscoveryLongPolling(true)`.
 
-* Fixed a deadlock when a write-session callback releases the last owner of a Topic producer.
+* Fixed a Topic producer teardown deadlock after a terminal `DescribePartition` error.
 
 ## v3.28.0
 

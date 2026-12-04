@@ -137,37 +137,22 @@ bool HasJsonArgument(const TExprNode& udf) {
     return !args.empty() && IsJsonType(args.front().Type);
 }
 
-bool HasKnownJsonSqlArgument(const TExprNode& call, const TExprNode& row) {
+const TExprNode* GetParseJsonArgument(const TExprNode& call) {
     if (!call.IsCallable("SqlCall") || call.ChildrenSize() != 2 || !call.Tail().IsList()
         || call.Tail().ChildrenSize() != 1)
     {
-        return false;
+        return nullptr;
     }
 
     const auto& args = call.Tail().Head();
     if (!args.IsCallable("PositionalArgs") || args.ChildrenSize() < 1 || args.ChildrenSize() > 2) {
-        return false;
+        return nullptr;
     }
 
-    const auto& value = args.Head();
-    const auto* rowType = row.GetTypeAnn().Get();
-    if (rowType && rowType->GetKind() == ETypeAnnotationKind::Struct && IsColumnReference(value, &row)) {
-        const auto* schema = rowType->Cast<TStructExprType>();
-        const auto index = schema->FindItem(value.Tail().Content());
-        return index && IsJsonType(schema->GetItems()[*index]->GetItemType());
-    }
-
-    if (value.IsCallable("SafeCast") && value.ChildrenSize() == 2) {
-        const auto& type = value.Tail();
-        return type.IsAtom("Json")
-            || (type.IsCallable("DataType") && type.ChildrenSize() == 1 && type.Head().IsAtom("Json"));
-    }
-
-    return IsJsonType(value.GetTypeAnn())
-        || (value.IsCallable("Json") && value.ChildrenSize() == 1 && value.Head().IsAtom());
+    return args.Child(0);
 }
 
-bool IsReviewedUdf(const TExprNode& node, TStringBuf name, const TExprNode* row) {
+bool IsReviewedUdf(const TExprNode& node, TStringBuf name) {
     static const THashSet<TStringBuf> methods = {
         "String.AsciiToLower", "Unicode.ToLower", "Unicode.ToUpper",
         "Digest.Crc32c", "Math.IsFinite", "DateTime2.ToSeconds", "Re2.IsValidRegexp",
@@ -177,12 +162,11 @@ bool IsReviewedUdf(const TExprNode& node, TStringBuf name, const TExprNode* row)
     };
 
     // The Json overload parses input already validated by the same JSON reader.
-    return methods.contains(name) || (name == "Yson2.ParseJson"
-        && (HasJsonArgument(node) || (row && HasKnownJsonSqlArgument(node, *row))));
+    return methods.contains(name) || (name == "Yson2.ParseJson" && HasJsonArgument(node));
 }
 
-bool IsTrustedUdf(const TExprNode& node, TStringBuf name, const TTypeAnnotationContext* types, const TExprNode* row = nullptr) {
-    if (!IsReviewedUdf(node, name, row) || !types || !types->UdfResolver || !HasDefaultUdfConfiguration(node)) {
+bool HasTrustedUdfBinding(const TExprNode& node, TStringBuf name, const TTypeAnnotationContext* types) {
+    if (!types || !types->UdfResolver || !HasDefaultUdfConfiguration(node)) {
         return false;
     }
 
@@ -194,6 +178,10 @@ bool IsTrustedUdf(const TExprNode& node, TStringBuf name, const TTypeAnnotationC
     auto binding = types->UdfResolver->GetSystemModulePath(module);
     const TString staticPath = TStringBuilder() << NKikimr::NMiniKQL::StaticModulePrefix << module;
     return binding && binding->Path == staticPath;
+}
+
+bool IsTrustedUdf(const TExprNode& node, TStringBuf name, const TTypeAnnotationContext* types) {
+    return IsReviewedUdf(node, name) && HasTrustedUdfBinding(node, name, types);
 }
 
 TStringBuf GetUdfName(const TExprNode& node) {
@@ -339,9 +327,10 @@ struct TScope {
 
 class TRowExpressionAnalyzer {
 public:
-    TRowExpressionAnalyzer(const TExprNode& rowArg, const TTypeAnnotationContext* types)
+    TRowExpressionAnalyzer(const TExprNode& rowArg, const TTypeAnnotationContext* types, TRowExpressionTypeChecks* typeChecks)
         : RowArg(rowArg)
         , Types(types)
+        , TypeChecks(typeChecks)
     {}
 
     TRowExpressionFinding Analyze(const TExprNode& body) {
@@ -414,6 +403,18 @@ private:
         return false;
     }
 
+    bool IsAcceptedUdf(const TExprNode& node, TStringBuf name) {
+        if (node.IsCallable("ScriptUdf")) {
+            return false;
+        }
+        if (IsTrustedUdf(node, name, Types)) {
+            return true;
+        }
+
+        return TypeChecks && name == "Yson2.ParseJson" && GetParseJsonArgument(node)
+            && HasTrustedUdfBinding(node, name, Types) && TypeChecks->Defer(node);
+    }
+
     void Classify(const TExprNode& node, const TScope& scope) {
         if (const auto operation = NonRepeatableOperation(node); !operation.empty()) {
             Record(EResult::ContainsNonRepeatableOperation, node, TString(operation));
@@ -421,7 +422,7 @@ private:
             Record(EResult::Unknown, node, &node == &RowArg ? "whole-row reference" : "unbound argument");
         } else if (IsUdf(node)) {
             const auto name = GetUdfName(node);
-            if (node.IsCallable("ScriptUdf") || !IsTrustedUdf(node, name, Types, &RowArg)) {
+            if (!IsAcceptedUdf(node, name)) {
                 Record(EResult::Unknown, node, TStringBuilder() << "UDF " << name);
             }
         } else if (node.IsCallable({"Apply", "NamedApply"})) {
@@ -465,14 +466,52 @@ private:
 
     const TExprNode& RowArg;
     const TTypeAnnotationContext* Types;
+    TRowExpressionTypeChecks* TypeChecks;
     size_t RemainingWork = MaxWork;
     TRowExpressionFinding Finding;
 };
 
 } // namespace
 
+bool TRowExpressionTypeChecks::Defer(const TExprNode& call) {
+    const auto [it, inserted] = Sites.try_emplace(call.Child(0), TSite{call.HeadPtr(), call.UniqueId()});
+    return inserted || it->second.CallId == call.UniqueId();
+}
+
+bool TRowExpressionTypeChecks::Empty() const {
+    return Sites.empty();
+}
+
+TRowExpressionFinding TRowExpressionTypeChecks::CheckCallable(const TExprNode& call) {
+    if (!call.IsCallable("SqlCall") || !call.ChildrenSize()) {
+        return {};
+    }
+
+    const auto it = Sites.find(call.Child(0));
+    if (it == Sites.end()) {
+        return {};
+    }
+
+    const auto* argument = GetParseJsonArgument(call);
+    if (!argument || !IsJsonType(argument->GetTypeAnn())) {
+        return {EResult::Unknown, &call, "UDF Yson2.ParseJson"};
+    }
+
+    it->second.Checked = true;
+    return {};
+}
+
+TRowExpressionFinding TRowExpressionTypeChecks::CheckComplete() const {
+    for (const auto& [name, site] : Sites) {
+        if (!site.Checked) {
+            return {EResult::Unknown, site.Name.Get(), "UDF Yson2.ParseJson"};
+        }
+    }
+    return {};
+}
+
 TRowExpressionFinding AnalyzeRowExpression(const TExprNode& body, const TExprNode& rowArg,
-    const TTypeAnnotationContext* types)
+    const TTypeAnnotationContext* types, TRowExpressionTypeChecks* typeChecks)
 {
     TRowExpressionFinding finding;
     VisitExpr(body, [&](const TExprNode& node) {
@@ -489,7 +528,7 @@ TRowExpressionFinding AnalyzeRowExpression(const TExprNode& body, const TExprNod
         return finding;
     }
 
-    return TRowExpressionAnalyzer(rowArg, types).Analyze(body);
+    return TRowExpressionAnalyzer(rowArg, types, typeChecks).Analyze(body);
 }
 
 TRowExpressionFinding CheckResolvedRowExpression(const TExprNode& body, const TTypeAnnotationContext* types) {

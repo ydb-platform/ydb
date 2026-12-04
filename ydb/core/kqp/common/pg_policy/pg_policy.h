@@ -4,6 +4,8 @@
 
 #include <util/generic/strbuf.h>
 
+#include <functional>
+
 namespace NKikimr::NKqp {
 
 bool IsPgCallable(TStringBuf name);
@@ -11,6 +13,10 @@ bool IsPgCallable(TStringBuf name);
 bool ValidateOptimizedKqpPgTypes(const NYql::TExprNode::TPtr& root, NYql::TExprContext& ctx);
 
 NYql::TTypeAnnCallableFactory CreateKqpTypeAnnCallableFactory(NYql::TTypeAnnotationContext& types, bool disablePgCompatibility);
-bool InstantAnnotateKqpTypes(NYql::TExprNode::TPtr& root, NYql::TExprContext& ctx, NYql::TTypeAnnotationContext& types, bool disablePgCompatibility);
+
+using TKqpCallableValidator = std::function<bool(const NYql::TExprNode&, NYql::TExprContext&)>;
+
+bool InstantAnnotateKqpTypes(NYql::TExprNode::TPtr& root, NYql::TExprContext& ctx, NYql::TTypeAnnotationContext& types,
+    bool disablePgCompatibility, TKqpCallableValidator validateCallable = {});
 
 } // namespace NKikimr::NKqp

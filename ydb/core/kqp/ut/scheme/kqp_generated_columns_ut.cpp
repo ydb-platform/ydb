@@ -1500,6 +1500,13 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 "no determinism contract for UDF Yson2.ParseJson"},
             {GeneratedColumnDDL("IF(FALSE AND Yson2::ParseJson(s) IS NOT NULL, 0, k)", "", mode),
                 "no determinism contract for UDF Yson2.ParseJson"},
+            {GeneratedColumnDDL("IF(Yson2::ParseJson(COALESCE(s, '{}')) IS NOT NULL, 1, 0)", "", mode),
+                "no determinism contract for UDF Yson2.ParseJson"},
+            {GeneratedColumnDDL("(($value, $unused) -> { RETURN $value; })(k, Yson2::ParseJson(s))", "", mode),
+                "no determinism contract for UDF Yson2.ParseJson"},
+            {GeneratedColumnDDL(
+                "(($value, $unused) -> { RETURN $value; })(IF(Yson2::ParseJson(CAST(s AS Json)) IS NULL, 0, k), Yson2::ParseJson(s))",
+                "", mode), "no determinism contract for UDF Yson2.ParseJson"},
             {GeneratedColumnDDL("CAST(TestUdfs::RandString(3u) AS Int32)", "", mode),
                 "no determinism contract for UDF TestUdfs.RandString"},
             {GeneratedColumnDDL("CAST(Pg::random() AS Int32)", "", mode),
@@ -1896,16 +1903,30 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 has_valid_text Bool GENERATED ALWAYS AS (
                     Yson2::ParseJson(CAST(raw AS Json)) IS NOT NULL
                 ) )" << mode << R"(,
+                has_composed_document Bool GENERATED ALWAYS AS (
+                    Yson2::ParseJson(COALESCE(doc, Json('{}'))) IS NOT NULL
+                ) )" << mode << R"(,
+                has_lambda_document Bool GENERATED ALWAYS AS (
+                    (($value) -> { RETURN Yson2::ParseJson(COALESCE($value, Json('{}'))) IS NOT NULL; })(doc)
+                ) )" << mode << R"(,
                 PRIMARY KEY (k)
             );
         )";
-        TTestFixture fixture(ddl, R"(
+        const TString seed = R"(
             UPSERT INTO TestTable (k, doc, raw) VALUES
                 (1, Json(@@{"a":1}@@), '{"a":1}'),
                 (2, NULL, 'invalid');
-        )");
-        fixture.Check("SELECT k, has_document, has_valid_text FROM TestTable ORDER BY k;",
-            "[[1;[%true];[%true]];[2;[%false];[%false]]]");
+        )";
+
+        for (const bool disablePg : {false, true}) {
+            auto appConfig = GeneratedColumnsAppConfig();
+            appConfig.MutableFeatureFlags()->SetDisablePgCompatibility(disablePg);
+            TTestFixture fixture(ddl, seed, appConfig);
+            fixture.Check(R"(
+                SELECT k, has_document, has_valid_text, has_composed_document, has_lambda_document
+                FROM TestTable ORDER BY k;
+            )", "[[1;[%true];[%true];[%true];[%true]];[2;[%false];[%false];[%true];[%true]]]");
+        }
     }
 
     Y_UNIT_TEST_TWIN(JsonValueAcceptsRepresentableIntegerDefaults, Stored) {

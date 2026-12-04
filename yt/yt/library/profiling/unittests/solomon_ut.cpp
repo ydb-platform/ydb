@@ -1613,6 +1613,105 @@ TEST_P(TSummaryImplementationTest, CountAccumulatesAcrossCollectionTicks)
     EXPECT_DOUBLE_EQ(GetOrCrash(values, "avg.count{}")[0].second, 10.0);
 }
 
+TEST_P(TSummaryImplementationTest, RecordBatchPreservesSumAndCount)
+{
+    auto registry = New<TSolomonRegistry>();
+    registry->SetWindowSize(12);
+    auto summary = TProfiler(registry, /*prefix*/ "", /*namespace*/ "").WithDense().WithHot(GetParam()).Summary(
+        "avg",
+        ESummaryPolicy::Sum | ESummaryPolicy::Count);
+    auto firstIteration = registry->GetNextIteration();
+
+    summary.RecordBatch(/*count*/ 2, /*sum*/ 6.0, /*min*/ 0.0, /*max*/ 0.0, /*last*/ 0.0);
+    summary.RecordBatch(/*count*/ 4, /*sum*/ 0.0, /*min*/ 0.0, /*max*/ 0.0, /*last*/ 0.0);
+    summary.RecordBatch(/*count*/ 0, /*sum*/ 100.0, /*min*/ 0.0, /*max*/ 0.0, /*last*/ 0.0);
+    summary.Record(-5.0);
+    registry->Collect();
+
+    summary.RecordBatch(/*count*/ 2, /*sum*/ -3.0, /*min*/ 0.0, /*max*/ 0.0, /*last*/ 0.0);
+    registry->Collect();
+
+    auto values = ReadSummaryWindow(
+        registry,
+        firstIteration,
+        /*slotCount*/ 2,
+        /*gridSeconds*/ 15,
+        /*groupSize*/ 1,
+        /*spack*/ false).Points;
+    ASSERT_EQ(values.size(), 2u);
+    const auto& sums = GetOrCrash(values, "avg.sum{}");
+    const auto& counts = GetOrCrash(values, "avg.count{}");
+    ASSERT_EQ(sums.size(), 2u);
+    ASSERT_EQ(counts.size(), 2u);
+    EXPECT_DOUBLE_EQ(sums[0].second, 1.0);
+    EXPECT_DOUBLE_EQ(counts[0].second, 7.0);
+    EXPECT_DOUBLE_EQ(sums[1].second, -3.0);
+    EXPECT_DOUBLE_EQ(counts[1].second, 2.0);
+
+    auto totals = ReadSummaryWindow(
+        registry,
+        firstIteration,
+        /*slotCount*/ 2,
+        /*gridSeconds*/ 15,
+        /*groupSize*/ 2,
+        /*spack*/ false).Points;
+    EXPECT_DOUBLE_EQ(GetOrCrash(totals, "avg.sum{}")[0].second, -2.0);
+    EXPECT_DOUBLE_EQ(GetOrCrash(totals, "avg.count{}")[0].second, 9.0);
+}
+
+TEST_P(TSummaryImplementationTest, RecordBatchPreservesSparseFiltering)
+{
+    auto registry = New<TSolomonRegistry>();
+    registry->SetWindowSize(12);
+    auto summary = TProfiler(registry, /*prefix*/ "", /*namespace*/ "").WithSparse().WithHot(GetParam()).Summary(
+        "avg",
+        ESummaryPolicy::Sum | ESummaryPolicy::Count);
+    auto collect = [&] {
+        registry->Collect();
+        return ReadSummaryWindow(
+            registry,
+            registry->GetNextIteration() - 1,
+            /*slotCount*/ 1,
+            /*gridSeconds*/ 15,
+            /*groupSize*/ 1,
+            /*spack*/ false).Points;
+    };
+
+    summary.RecordBatch(/*count*/ 4, /*sum*/ 0.0, /*min*/ 0.0, /*max*/ 0.0, /*last*/ 0.0);
+    EXPECT_TRUE(collect().empty());
+
+    summary.RecordBatch(/*count*/ 2, /*sum*/ 6.0, /*min*/ 2.0, /*max*/ 4.0, /*last*/ 4.0);
+    auto positive = collect();
+    ASSERT_EQ(positive.size(), 2u);
+    EXPECT_DOUBLE_EQ(GetOrCrash(positive, "avg.sum{}")[0].second, 6.0);
+    EXPECT_DOUBLE_EQ(GetOrCrash(positive, "avg.count{}")[0].second, 2.0);
+
+    summary.RecordBatch(/*count*/ 1, /*sum*/ -3.0, /*min*/ -3.0, /*max*/ -3.0, /*last*/ -3.0);
+    summary.RecordBatch(/*count*/ 2, /*sum*/ 3.0, /*min*/ 1.0, /*max*/ 2.0, /*last*/ 2.0);
+    auto cancelling = collect();
+    ASSERT_EQ(cancelling.size(), 2u);
+    EXPECT_DOUBLE_EQ(GetOrCrash(cancelling, "avg.sum{}")[0].second, 0.0);
+    EXPECT_DOUBLE_EQ(GetOrCrash(cancelling, "avg.count{}")[0].second, 3.0);
+}
+
+TEST_P(TSummaryImplementationTest, RecordBatchPreservesSnapshotFields)
+{
+    auto registry = New<TSolomonRegistry>();
+    TSensorOptions options;
+    options.Hot = GetParam();
+    auto summary = registry->RegisterSummary("summary", {}, options);
+
+    summary->RecordBatch(/*count*/ 4, /*sum*/ 7.0, /*min*/ -3.0, /*max*/ 4.0, /*last*/ -3.0);
+
+    const auto snapshot = summary->GetSummaryAndReset();
+    EXPECT_EQ(snapshot.Count(), 4);
+    EXPECT_DOUBLE_EQ(snapshot.Sum(), 7.0);
+    EXPECT_DOUBLE_EQ(snapshot.Min(), -3.0);
+    EXPECT_DOUBLE_EQ(snapshot.Max(), 4.0);
+    EXPECT_DOUBLE_EQ(snapshot.Last(), -3.0);
+    EXPECT_EQ(summary->GetSummary().Count(), 0);
+}
+
 INSTANTIATE_TEST_SUITE_P(SimpleAndPerCpu, TSummaryImplementationTest, testing::Bool());
 
 class TSummaryEncodingTest

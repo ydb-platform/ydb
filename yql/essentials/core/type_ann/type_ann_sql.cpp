@@ -4,6 +4,8 @@
 #include "type_ann_pg.h"
 #include "type_ann_yql.h"
 #include "type_ann_yql_flatten.h"
+#include "type_ann_yql_projection.h"
+#include "type_ann_yql_without.h"
 
 #include <yql/essentials/core/yql_expr_csee.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
@@ -11,6 +13,8 @@
 #include <yql/essentials/core/yql_sqlselect.h>
 
 #include <util/string/join.h>
+
+#include <algorithm>
 
 namespace NYql::NTypeAnnImpl {
 
@@ -39,28 +43,10 @@ TMaybe<ui32> TInput::FindColumn(TStringBuf name, bool* isVirtual) const {
     return Type->FindItem(YqlVirtualPrefix + name);
 }
 
-namespace {
-
-struct TUsingColumn {
-    TString Name;
-    const TTypeAnnotationNode* Type = nullptr;
-    size_t Order = Max<size_t>();
-    THashSet<TString> InputColumns = {};
-    TString PhysicalName;
-    // Repeated keys retain input identity; FULL JOIN creates a distinct coalesce for each key.
-    TString ValueIdentity;
-
-    static TString InputColumnName(TStringBuf alias, TStringBuf name) {
-        return MakeAliasedColumn(alias, to_lower(TString(name)));
-    }
-
-    bool Contains(TStringBuf alias, TStringBuf name) const {
-        // Explicit non-ANSI USING keeps its existing name-based handling.
-        return InputColumns.empty() || InputColumns.contains(InputColumnName(alias, name));
-    }
-};
-
-using TUsingColumns = THashMap<TString, TUsingColumn>;
+bool TUsingColumn::Contains(TStringBuf alias, TStringBuf physicalName) const {
+    // Explicit non-ANSI USING keeps its existing name-based handling.
+    return InputColumns.empty() || InputColumns.contains(MakeAliasedColumn(alias, physicalName));
+}
 
 const TUsingColumn* FindUsingColumn(const TUsingColumns& columns, TStringBuf name, TStringBuf alias, TStringBuf physicalName) {
     const auto lower = to_lower(TString(name));
@@ -72,21 +58,7 @@ const TUsingColumn* FindUsingColumn(const TUsingColumns& columns, TStringBuf nam
     return nullptr;
 }
 
-const TUsingColumn* FindUniqueUsingColumn(const TUsingColumns& columns, TStringBuf name) {
-    const auto lower = to_lower(TString(name));
-    const TUsingColumn* result = nullptr;
-    for (const auto& [key, column] : columns) {
-        if (to_lower(column.Name) == lower) {
-            if (result && (column.ValueIdentity.empty() || column.ValueIdentity != result->ValueIdentity)) {
-                return nullptr;
-            }
-            if (!result || column.Order < result->Order) {
-                result = &column;
-            }
-        }
-    }
-    return result;
-}
+namespace {
 
 TVector<TString> UsingColumnOrder(const TUsingColumns& columns) {
     TVector<TString> names;
@@ -98,6 +70,21 @@ TVector<TString> UsingColumnOrder(const TUsingColumns& columns) {
 }
 
 void ScanSublinks(TExprNode::TPtr root, TNodeSet& sublinks, bool& isUniversal);
+
+// A qualified star uses the first matching input at the highest visible priority.
+const TInput* FindQualifiedStarInput(const TInputs& inputs, TStringBuf alias) {
+    if (alias.empty()) {
+        return nullptr;
+    }
+
+    const TInput* match = nullptr;
+    for (const TInput& input : inputs) {
+        if (input.Alias == alias && (!match || input.Priority > match->Priority)) {
+            match = &input;
+        }
+    }
+    return match;
+}
 
 enum class ESqlColumnRefStatus {
     Found,
@@ -550,6 +537,23 @@ bool IsUsingColumnMatch(const TSqlColumnRefMatch& match, const TUsingColumn& col
     });
 }
 
+const TUsingColumn* FindUniqueUsingColumn(const TUsingColumns& columns, TStringBuf name, const TSqlColumnRefMatch& match) {
+    const auto lower = to_lower(TString(name));
+    const TUsingColumn* result = nullptr;
+    // Physical input identities distinguish native keys such as Key and key.
+    for (const auto& [key, column] : columns) {
+        if (to_lower(column.Name) == lower && IsUsingColumnMatch(match, column)) {
+            if (result && (column.ValueIdentity.empty() || column.ValueIdentity != result->ValueIdentity)) {
+                return nullptr;
+            }
+            if (!result || column.Order < result->Order) {
+                result = &column;
+            }
+        }
+    }
+    return result;
+}
+
 bool ScanColumns(
     TExprNode::TPtr root,
     TInputs& inputs,
@@ -635,26 +639,15 @@ bool ScanColumns(
                 return false;
             }
 
-            for (ui32 priority : {TInput::Projection, TInput::Current, TInput::External}) {
-                for (auto& x : inputs) {
-                    if (priority != x.Priority) {
-                        continue;
-                    }
-
-                    if (x.Alias.empty() || alias != x.Alias) {
-                        continue;
-                    }
-
-                    for (const auto& item : x.Type->GetItems()) {
-                        if (!item->GetName().StartsWith("_yql_")) {
-                            (*qualifiedRefs)[alias].insert(TString(item->GetName()));
-                            if (x.Priority == TInput::External) {
-                                x.UsedExternalColumns.insert(TString(item->GetName()));
-                            }
+            if (const TInput* match = FindQualifiedStarInput(inputs, alias)) {
+                TInput& starInput = inputs[match - inputs.data()];
+                for (const auto* item : starInput.Type->GetItems()) {
+                    if (!item->GetName().StartsWith("_yql_")) {
+                        (*qualifiedRefs)[alias].insert(TString(item->GetName()));
+                        if (starInput.Priority == TInput::External) {
+                            starInput.UsedExternalColumns.insert(TString(item->GetName()));
                         }
                     }
-
-                    break;
                 }
             }
         } else if (node->IsCallable({"YqlColumnRef", "YqlColumnRefOrType", "YqlColumnRefOrDefault", "PgColumnRef"})) {
@@ -672,9 +665,8 @@ bool ScanColumns(
             hasColumnRef = true;
             const auto match = ResolveSqlColumnRef(*reference, inputs, possibleAliases, scanColumnsOnly, projectionRefsResolved, allowProjection);
             const auto deferred = columnOrType && match.Status != ESqlColumnRefStatus::AmbiguousTable;
-            auto lcase = to_lower(TString(reference->Tail().Content()));
-            if (const auto* column = FindUniqueUsingColumn(usedInUsing, lcase);
-                reference->ChildrenSize() == 1 && column && IsUsingColumnMatch(match, *column))
+            if (const auto* column = FindUniqueUsingColumn(usedInUsing, reference->Tail().Content(), match);
+                reference->ChildrenSize() == 1 && column)
             {
                 refs.insert(column->Name);
                 return true;
@@ -1531,27 +1523,19 @@ IGraphTransformer::TStatus RebuildLambdaColumns(
                 }
             }
 
-            decltype(aliased) aliasedRightUsingOrder;
-            const bool explicitOrder = AnyOf(usedInUsing, [](const auto& entry) { return entry.second.Order != Max<size_t>(); });
-            for (const auto& column : aliased) {
-                if (!explicitOrder && column.Using) {
-                    aliasedRightUsingOrder.push_back(column);
-                }
-            }
-            for (const auto& column : aliased) {
-                if (!column.Using) {
-                    aliasedRightUsingOrder.push_back(column);
-                }
-            }
-            if (explicitOrder) {
+            const bool hasExplicitUsingOrder = AnyOf(usedInUsing, [](const auto& entry) { return entry.second.Order != Max<size_t>(); });
+            if (hasExplicitUsingOrder) {
+                EraseIf(aliased, [](const auto& column) { return column.Using != nullptr; });
                 for (const auto& key : UsingColumnOrder(usedInUsing)) {
                     const auto& column = usedInUsing.at(key);
-                    const auto offset = Min(column.Order, aliasedRightUsingOrder.size());
-                    aliasedRightUsingOrder.insert(aliasedRightUsingOrder.begin() + offset,
+                    const auto offset = Min(column.Order, aliased.size());
+                    aliased.insert(aliased.begin() + offset,
                         TStarColumn{.Alias = {}, .Name = column.Name, .PhysicalName = column.PhysicalName, .Using = &column});
                 }
+            } else if (!node->IsCallable("YqlStar")) {
+                // YqlStar keeps the first source position of an implicit USING key.
+                std::ranges::stable_partition(aliased, [](const auto& column) { return column.Using != nullptr; });
             }
-            aliased = std::move(aliasedRightUsingOrder);
 
             for (const auto& [alias, name, physicalName, usingColumn] : aliased) {
                 if (!hasExternalInput) {
@@ -1608,10 +1592,9 @@ IGraphTransformer::TStatus RebuildLambdaColumns(
             if (hasDefault && (match.Status == ESqlColumnRefStatus::Missing || match.Status == ESqlColumnRefStatus::NoFrom)) {
                 return node->HeadPtr();
             }
-            if (const auto* column = FindUniqueUsingColumn(usedInUsing, columnRef->Tail().Content());
+            if (const auto* column = FindUniqueUsingColumn(usedInUsing, columnRef->Tail().Content(), match);
                 columnRef->ChildrenSize() == 1 && column &&
-                (column->Type || usedInUsing.contains(columnRef->Tail().Content())) &&
-                IsUsingColumnMatch(match, *column)) {
+                (column->Type || usedInUsing.contains(columnRef->Tail().Content()))) {
                 // clang-format off
                 return wrapColumn(ctx.Expr.Builder(columnRef->Pos())
                             .Callable("Member")
@@ -1672,58 +1655,45 @@ IGraphTransformer::TStatus RebuildLambdaColumns(
         }
 
         if (node->IsCallable({"YqlQualifiedStar", "PgQualifiedStar"})) {
+            const TInput* starInput = FindQualifiedStarInput(inputs, node->Head().Content());
+            YQL_ENSURE(starInput, "missing input");
+
             TExprNode::TListType members;
-            for (ui32 priority : { TInput::Projection, TInput::Current, TInput::External }) {
-                for (const auto& x : inputs) {
-                    if (priority != x.Priority) {
-                        continue;
+            TExprNode::TListType orderAtoms;
+            const TStringBuf outputAlias = hasExternalInput ? TStringBuf(starInput->Alias) : TStringBuf();
+            for (const auto* item : starInput->Type->GetItems()) {
+                if (!item->GetName().StartsWith("_yql_")) {
+                    if (!starInput->Order) {
+                        orderAtoms.push_back(ctx.Expr.NewAtom(node->Pos(), MakeAliasedColumn(outputAlias, item->GetName())));
                     }
 
-                    if (x.Alias.empty() || node->Head().Content() != x.Alias) {
-                        continue;
-                    }
-
-                    auto order = x.Order;
-                    TExprNode::TListType orderAtoms;
-                    for (const auto& item : x.Type->GetItems()) {
-                        if (!item->GetName().StartsWith("_yql_")) {
-                            if (!order) {
-                                orderAtoms.push_back(ctx.Expr.NewAtom(node->Pos(),
-                                    NTypeAnnImpl::MakeAliasedColumn(hasExternalInput ? x.Alias : "", item->GetName())));
-                            }
-
-                            // clang-format off
-                            members.push_back(ctx.Expr.Builder(node->Pos())
-                                .List()
-                                    .Atom(0, NTypeAnnImpl::MakeAliasedColumn(hasExternalInput ? x.Alias : "", item->GetName()))
-                                    .Callable(1, "Member")
-                                        .Add(0, argNode)
-                                        .Atom(1, MakeAliasedColumn(x.Alias, item->GetName()))
-                                    .Seal()
-                                .Seal()
-                                .Build());
-                            // clang-format on
-                        }
-                    }
-
-                    if (order) {
-                        for (const auto& [o, gen_col] : *order) {
-                            if (!o.StartsWith("_yql_")) {
-                                orderAtoms.push_back(ctx.Expr.NewAtom(node->Pos(),
-                                    NTypeAnnImpl::MakeAliasedColumn(hasExternalInput ? x.Alias : "", o)));
-                            }
-                        }
-                    }
-
-                    if (expandedColumns) {
-                        *expandedColumns = ctx.Expr.NewList(node->Pos(), std::move(orderAtoms));
-                    }
-
-                    return ctx.Expr.NewCallable(node->Pos(), "AsStruct", std::move(members));
+                    // clang-format off
+                    members.push_back(ctx.Expr.Builder(node->Pos())
+                        .List()
+                            .Atom(0, MakeAliasedColumn(outputAlias, item->GetName()))
+                            .Callable(1, "Member")
+                                .Add(0, argNode)
+                                .Atom(1, MakeAliasedColumn(starInput->Alias, item->GetName()))
+                            .Seal()
+                        .Seal()
+                        .Build());
+                    // clang-format on
                 }
             }
 
-            YQL_ENSURE(false, "missing input");
+            if (starInput->Order) {
+                for (const auto& column : *starInput->Order) {
+                    if (!column.LogicalName.StartsWith("_yql_")) {
+                        orderAtoms.push_back(ctx.Expr.NewAtom(node->Pos(), MakeAliasedColumn(outputAlias, column.LogicalName)));
+                    }
+                }
+            }
+
+            if (expandedColumns) {
+                *expandedColumns = ctx.Expr.NewList(node->Pos(), std::move(orderAtoms));
+            }
+
+            return ctx.Expr.NewCallable(node->Pos(), "AsStruct", std::move(members));
         }
 
         return node;
@@ -2362,7 +2332,7 @@ TUsingColumn ResolveUsingColumn(const TExprNode& reference, const TJoinScope& sc
             if (MakeAliasedColumn(input.Alias, item->GetName()) == reference.Content()) {
                 const auto physicalName = TString(item->GetName());
                 const auto logicalName = input.Order ? input.Order->Find(physicalName) : physicalName;
-                return {.Name=logicalName, .Type=item->GetItemType(), .Order=Max<size_t>(), .InputColumns={TUsingColumn::InputColumnName(input.Alias, physicalName)}};
+                return {.Name=logicalName, .Type=item->GetItemType(), .Order=Max<size_t>(), .InputColumns={MakeAliasedColumn(input.Alias, physicalName)}};
             }
         }
     }
@@ -3455,7 +3425,7 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
         // pass 2 - ext_types/final_ext_types, final_extra_sort_columns, projection_order or result
         // pass 3 - where, group_by, group_exprs, group_sets
         // pass 4 - having, window
-        // pass 5 - result
+        // pass 5 - finalize projection and derive result type
         // pass 6 - distinct_all, distinct_on
         // pass 7 - sort
         for (ui32 pass = 0; pass < 8; ++pass) {
@@ -3609,13 +3579,27 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
                         }
                     }
 
+                    if (isYql && pass == 5 && !scanColumnsOnly) {
+                        auto settings = RewriteYqlProjection(options, data, joinInputs, repeatedColumnsInUsing, ctx.Expr);
+                        if (!settings.Defined()) {
+                            return IGraphTransformer::TStatus::Error;
+                        }
+
+                        if (*settings) {
+                            output = ctx.Expr.ChangeChild(*input, 0, std::move(*settings));
+                            return IGraphTransformer::TStatus::Repeat;
+                        }
+                    }
+
                     THashMap<TString, size_t> outputItemIndex;
                     TVector<const TItemExprType*> outputItems;
                     TExprNode::TListType newResult;
                     bool hasNewResult = false;
                     bool hasStar = false;
                     bool hasColumnRef = false;
+
                     projectionOrders.resize(data.ChildrenSize());
+
                     bool updateProjectionOrders = false;
                     for (ui32 index = 0; index < data.ChildrenSize(); ++index) {
                         const auto& column = data.Child(index);
@@ -3680,47 +3664,28 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
                                             }
                                         }
                                     } else if (lambda.Tail().IsCallable({"YqlQualifiedStar", "PgQualifiedStar"})) {
-                                        auto alias = lambda.Tail().Head().Content();
-                                        bool found = false;
-                                        for (ui32 priority : {TInput::Projection, TInput::Current, TInput::External}) {
-                                            for (const auto& x : joinInputs) {
-                                                if (priority != x.Priority) {
-                                                    continue;
-                                                }
-
-                                                if (x.Alias.empty() || alias != x.Alias) {
-                                                    continue;
-                                                }
-
-                                                auto addColumn = [&](TStringBuf name) {
-                                                    if (!name.StartsWith("_yql_")) {
-                                                        o.AddColumn(MakeAliasedColumn(x.Alias, name));
-                                                    }
-                                                };
-                                                if (isYql && !x.Order) {
-                                                    for (const auto* item : x.Type->GetItems()) {
-                                                        addColumn(item->GetName());
-                                                    }
-                                                } else {
-                                                    YQL_ENSURE(x.Order);
-                                                    for (const auto& column : *x.Order) {
-                                                        addColumn(column.LogicalName);
-                                                    }
-                                                }
-
-                                                found = true;
-                                                break;
-                                            }
-
-                                            if (found) {
-                                                break;
-                                            }
-                                        }
-
-                                        if (!found) {
+                                        const TStringBuf alias = lambda.Tail().Head().Content();
+                                        const TInput* starInput = FindQualifiedStarInput(joinInputs, alias);
+                                        if (!starInput) {
                                             ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(input->Pos()),
                                                 TStringBuilder() << "Alias `" << alias << "` not found."));
                                             return IGraphTransformer::TStatus::Error;
+                                        }
+
+                                        const auto addColumn = [&](TStringBuf name) {
+                                            if (!name.StartsWith("_yql_")) {
+                                                o.AddColumn(MakeAliasedColumn(starInput->Alias, name));
+                                            }
+                                        };
+                                        if (isYql && !starInput->Order) {
+                                            for (const auto* item : starInput->Type->GetItems()) {
+                                                addColumn(item->GetName());
+                                            }
+                                        } else {
+                                            YQL_ENSURE(starInput->Order);
+                                            for (const auto& column : *starInput->Order) {
+                                                addColumn(column.LogicalName);
+                                            }
                                         }
                                     } else {
                                         isExpr = true;
@@ -3830,31 +3795,11 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
                             } else {
                                 // star or qualified star
                                 TColumnOrder localOrder;
-                                TColumnOrder sourceOrder;
-                                THashMap<TString, TString> withRemovedAlias;
-                                for (auto& e: column->Head().Children()) {
-                                    if (e->IsAtom()) {
-                                        localOrder.AddColumn(TString(e->Content()));
-                                        sourceOrder.AddColumn(TString(e->Content()));
-                                    } else {
-                                        localOrder.AddColumn(TString(e->HeadPtr()->Content()));
-                                        withRemovedAlias[sourceOrder.AddColumn(TString(e->TailPtr()->Content()))] = e->HeadPtr()->Content();
-                                    }
-                                }
-                                auto starItems = GetSqlStarItems(
-                                    *column->Tail().GetTypeAnn()->Cast<TStructExprType>(), sourceOrder);
-                                if (isYql) {
-                                    if (auto status = ApplyYqlWithoutToStar(*input, joinInputs, starItems, ctx);
-                                        status != IGraphTransformer::TStatus::Ok) {
-                                        return status;
-                                    }
-                                }
-                                for (const auto& item : starItems) {
-                                    auto name = TString(item->GetName());
-                                    if (/* auto it = */ withRemovedAlias.FindPtr(name)) {
-                                        name = withRemovedAlias[name];
-                                    }
-                                    auto rightName = localOrder.Find(name);
+                                for (const TSqlStarItem& starItem : GetSqlStarItems(
+                                    *column->Tail().GetTypeAnn()->Cast<TStructExprType>(), column->Head(), {}, &localOrder)) {
+                                    const auto* item = starItem.Field;
+                                    const TStringBuf name = starItem.HasExplicitOutputName ? *starItem.OutputName : item->GetName();
+                                    auto rightName = localOrder.Find(TString(name));
 
                                     auto itemType = item->GetItemType();
                                     if (isYql && !itemType->IsPersistable()) {
@@ -3959,10 +3904,12 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
                         if (!hasUnknownsAllowed) {
                             AdjustPgUnknownType(outputItems, ctx.Expr);
                         }
+
                         outputRowType = ctx.Expr.MakeType<TStructExprType>(outputItems);
                         if (!outputRowType->Validate(data.Pos(), ctx.Expr)) {
                             return IGraphTransformer::TStatus::Error;
                         }
+
                         if (isYql) {
                             outputColumnOrder = std::move(order);
                         }
@@ -4463,11 +4410,11 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
                                 if (ansiJoins) {
                                     if (inputs[inputIndex].Order) {
                                         for (const auto& [name, generated] : *inputs[inputIndex].Order) {
-                                            scope.Columns.push_back({name, TUsingColumn::InputColumnName(inputs[inputIndex].Alias, generated), {}, MakeAliasedColumn(inputs[inputIndex].Alias, generated)});
+                                            scope.Columns.push_back({name, MakeAliasedColumn(inputs[inputIndex].Alias, generated), {}, MakeAliasedColumn(inputs[inputIndex].Alias, generated)});
                                         }
                                     } else {
                                         for (const auto* item : inputs[inputIndex].Type->GetItems()) {
-                                            scope.Columns.push_back({TString(item->GetName()), TUsingColumn::InputColumnName(inputs[inputIndex].Alias, item->GetName()), {}, MakeAliasedColumn(inputs[inputIndex].Alias, item->GetName())});
+                                            scope.Columns.push_back({TString(item->GetName()), MakeAliasedColumn(inputs[inputIndex].Alias, item->GetName()), {}, MakeAliasedColumn(inputs[inputIndex].Alias, item->GetName())});
                                         }
                                     }
                                 }
@@ -4639,7 +4586,8 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
                                             for (const auto& reference : entry->Children()) {
                                                 TString alias;
                                                 const auto columnName = RemoveAlias(reference->Content(), alias);
-                                                column.InputColumns.insert(TUsingColumn::InputColumnName(alias, columnName));
+                                                // Join inference has already resolved the physical member spelling.
+                                                column.InputColumns.insert(MakeAliasedColumn(alias, columnName));
                                             }
                                         }
                                     }
@@ -4799,7 +4747,6 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
                                         if (auto status = InferYqlImplicitUsingJoinColumns(
                                             child->Tail().Child(1)->TailPtr(),
                                             groupInputs, leftSide, rightSide,
-                                            *input,
                                             implicitUsingAll, ctx);
                                             status != IGraphTransformer::TStatus::Ok)
                                         {
@@ -6291,7 +6238,11 @@ IGraphTransformer::TStatus SqlSubLinkWrapper(const TExprNode::TPtr& input, TExpr
                 }
 
                 const auto& settings = x->Head();
-                auto withTypes = AddSetting(settings, x->Pos(), "ext_types", input->ChildPtr(1), ctx.Expr);
+                // YQL can look up an outer star while deriving the preliminary projection order.
+                auto items = settings.ChildrenList();
+                const auto extTypes = ctx.Expr.NewList(x->Pos(), {ctx.Expr.NewAtom(x->Pos(), "ext_types"), input->ChildPtr(1)});
+                items.insert(isYql ? items.begin() : items.end(), extTypes);
+                auto withTypes = ctx.Expr.ChangeChildren(settings, std::move(items));
                 x = ctx.Expr.ChangeChild(*x, 0, std::move(withTypes));
             }
 

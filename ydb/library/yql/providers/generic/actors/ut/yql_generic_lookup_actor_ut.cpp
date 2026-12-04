@@ -138,7 +138,7 @@ Y_UNIT_TEST_SUITE(GenericProviderLookupActor) {
         const std::string yqlToken, const TVector<bool>& pattern);
 
     Y_UNIT_TEST_QUAD(Lookup, MultiMatches, Fullscan) {
-        NKikimr::NMiniKQL::TMemoryUsageInfo memUsage("TestMemUsage");
+        NKikimr::NMiniKQL::TMemoryUsageHolder memUsage("TestMemUsage");
         auto alloc = std::make_shared<NKikimr::NMiniKQL::TScopedAlloc>(__LOCATION__, NKikimr::TAlignedPagePoolCounters(), false);
         NKikimr::NMiniKQL::THolderFactory holderFactory(alloc->Ref(), memUsage);
         auto loggerConfig = NYql::NProto::TLoggingConfig();
@@ -329,7 +329,7 @@ Y_UNIT_TEST_SUITE(GenericProviderLookupActor) {
 
     Y_UNIT_TEST(LookupWithErrors) {
         auto alloc = std::make_shared<NKikimr::NMiniKQL::TScopedAlloc>(__LOCATION__, NKikimr::TAlignedPagePoolCounters(), false);
-        NKikimr::NMiniKQL::TMemoryUsageInfo memUsage("TestMemUsage");
+        NKikimr::NMiniKQL::TMemoryUsageHolder memUsage("TestMemUsage");
         NKikimr::NMiniKQL::THolderFactory holderFactory(alloc->Ref(), memUsage);
 
         auto loggerConfig = NYql::NProto::TLoggingConfig();
@@ -517,7 +517,7 @@ Y_UNIT_TEST_SUITE(GenericProviderLookupActor) {
 
     Y_UNIT_TEST_TWIN(LookupWithFatalAuthErrors, ListSplitsOrReadError) {
         auto alloc = std::make_shared<NKikimr::NMiniKQL::TScopedAlloc>(__LOCATION__, NKikimr::TAlignedPagePoolCounters(), false);
-        NKikimr::NMiniKQL::TMemoryUsageInfo memUsage("TestMemUsage");
+        NKikimr::NMiniKQL::TMemoryUsageHolder memUsage("TestMemUsage");
         NKikimr::NMiniKQL::THolderFactory holderFactory(alloc->Ref(), memUsage);
 
         auto loggerConfig = NYql::NProto::TLoggingConfig();
@@ -753,7 +753,7 @@ Y_UNIT_TEST_SUITE(GenericProviderLookupActor) {
 
     Y_UNIT_TEST(LookupWithAuthErrors) {
         auto alloc = std::make_shared<NKikimr::NMiniKQL::TScopedAlloc>(__LOCATION__, NKikimr::TAlignedPagePoolCounters(), false);
-        NKikimr::NMiniKQL::TMemoryUsageInfo memUsage("TestMemUsage");
+        NKikimr::NMiniKQL::TMemoryUsageHolder memUsage("TestMemUsage");
         NKikimr::NMiniKQL::THolderFactory holderFactory(alloc->Ref(), memUsage);
 
         auto loggerConfig = NYql::NProto::TLoggingConfig();

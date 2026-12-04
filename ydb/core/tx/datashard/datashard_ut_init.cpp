@@ -381,7 +381,7 @@ Y_UNIT_TEST_SUITE(TTxDataShardTestInit) {
         auto& unbound = *unbind.MutablePartitionConfig()->MutableCompactionPolicy();
         table.CompactionPolicy->Serialize(unbound);
         unbound.MutableGeneration(unbound.GenerationSize() - 1)->ClearTierId();
-        checkRejected(std::move(unbind), "tier 42 that has no compaction generation");
+        checkRejected(std::move(unbind), "Existing compaction tier slots must not be removed or reordered");
     }
 
     Y_UNIT_TEST(DeleteTtlDoesNotSetTieringPolicy) {

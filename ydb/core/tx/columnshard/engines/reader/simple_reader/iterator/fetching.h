@@ -299,6 +299,7 @@ private:
     private:
         std::unique_ptr<NCommon::TDataSourceLease> SourceLease;
         TFetchingScriptCursor Step;
+        const std::optional<ui32> OutputResourceId;
         NColumnShard::TCounterGuard TaskGuard;
 
         void ReportTracing(NCommon::IDataSource& source) const;
@@ -310,21 +311,29 @@ private:
         private:
             const NActors::TActorId DuplicatesManager;
             const TFetchingScriptCursor Step;
+            const std::optional<ui32> OutputResourceId;
 
         public:
-            TStartJob(const NActors::TActorId& duplicatesManager, const TFetchingScriptCursor& step)
+            TStartJob(const NActors::TActorId& duplicatesManager, const TFetchingScriptCursor& step, const std::optional<ui32> outputResourceId)
                 : DuplicatesManager(duplicatesManager)
                 , Step(step)
+                , OutputResourceId(outputResourceId)
             {
             }
 
             virtual void Start(std::unique_ptr<NCommon::TDataSourceLease> sourceLease) override;
         };
 
-        TFilterSubscriber(std::unique_ptr<NCommon::TDataSourceLease> sourceLease, const TFetchingScriptCursor& step);
+        TFilterSubscriber(std::unique_ptr<NCommon::TDataSourceLease> sourceLease, const TFetchingScriptCursor& step,
+            const std::optional<ui32> outputResourceId);
     };
 
+    static TConclusion<TExecutionResult> Start(
+        NCommon::IDataSource& source, const TFetchingScriptCursor& step, const std::optional<ui32> outputResourceId);
+
 public:
+    static TConclusion<TExecutionResult> StartInProgram(NCommon::IDataSource& source, const ui32 outputResourceId);
+
     virtual TConclusion<TExecutionResult> DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const override;
 
     TDuplicateFilter()

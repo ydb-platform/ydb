@@ -2139,18 +2139,24 @@ Y_UNIT_TEST_SUITE(CredentialResolution) {
         TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
         const auto info = StartPausedReplicationWithSourceStreams(env);
+        const auto targets = DescribeReplication(env, info);
+        UNIT_ASSERT_VALUES_EQUAL(targets->Get()->Record.TargetsSize(), 1);
+        CompleteDestinationImport(env, info, targets->Get()->Record.GetTargets(0).GetId());
+        const auto destinationId = env.GetPathId("/Root/replica1");
         TCredentialResultGate credentials(env);
         auto done = MakeResolutionRequest(info, 134, false);
         done->Record.MutableSwitchState()->MutableDone()->SetFailoverMode(
             NKikimrReplication::TReplicationState::TDone::FAILOVER_MODE_FORCE);
         Alter(env, info, std::move(done));
-        AssertEventuallyDone(env, info);
+        runtime.WaitFor("replication to reach DONE", [&] {
+            return DescribeReplication(env, info)->Get()->Record.GetState().HasDone();
+        }, TDuration::Seconds(30));
         UNIT_ASSERT(credentials.Pending.empty());
-        const auto destinationId = env.GetPathId("/Root/replica1");
         RestartController(env, info.ControllerId);
         auto drop = MakeHolder<TEvController::TEvDropReplication>();
         info.PathId.ToProto(drop->Record.MutablePathId());
         drop->Record.MutableOperationId()->SetTxId(135);
+        drop->Record.SetCascade(false);
         env.SendAsync(info.ControllerId, std::move(drop));
         credentials.Wait(1);
         credentials.Deliver(info, 0, true);

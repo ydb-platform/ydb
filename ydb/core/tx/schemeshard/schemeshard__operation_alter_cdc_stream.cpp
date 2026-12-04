@@ -620,6 +620,16 @@ TVector<ISubOperation::TPtr> CreateAlterCdcStream(TOperationId opId, const TTxTr
 
     const auto [tablePath, streamPath] = std::get<TStreamPaths>(checksResult);
 
+    const bool alterIndex = workingDirPath.IsTableIndex() && !streamName.EndsWith("_continuousBackupImpl");
+    if (alterIndex) {
+        // Streams on sibling implementation tables also change this index's state.
+        const auto checks = workingDirPath.Check();
+        checks.NotUnderOperation();
+        if (!checks) {
+            return {CreateReject(opId, checks.GetStatus(), checks.GetError())};
+        }
+    }
+
     TString errStr;
     if (!context.SS->CheckApplyIf(tx, errStr)) {
         return {CreateReject(opId, NKikimrScheme::StatusPreconditionFailed, errStr)};
@@ -643,7 +653,7 @@ TVector<ISubOperation::TPtr> CreateAlterCdcStream(TOperationId opId, const TTxTr
         result.push_back(DropLock(NextPartId(opId, result), outTx));
     }
 
-    if (workingDirPath.IsTableIndex() && !streamName.EndsWith("_continuousBackupImpl")) {
+    if (alterIndex) {
         auto outTx = TransactionTemplate(workingDirPath.Parent().PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpAlterTableIndex);
         outTx.MutableAlterTableIndex()->SetName(workingDirPath.LeafName());
         outTx.MutableAlterTableIndex()->SetState(NKikimrSchemeOp::EIndexState::EIndexStateReady);

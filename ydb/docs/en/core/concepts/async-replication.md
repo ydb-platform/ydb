@@ -121,9 +121,11 @@ $$
 
 You can also get the replication lag from the [description](../reference/ydb-cli/commands/scheme-describe.md) of the asynchronous replication instance with the `--stats` option. If a consumer stops, loses its session, or does not report fresh statistics for 60 seconds, the lag value becomes unavailable. A missing value means that the lag is unknown, not zero.
 
+<!-- availability-period is linked from the CREATE reference and initial synchronization guide.
+changefeed-storage preserves the previous section address and is linked from the migration recipe resource checklist. -->
 ## Storing Changes in the Source {#availability-period} {#changefeed-storage}
 
-Changefeeds can significantly increase storage consumption on the source database, especially during an initial scan or replication lag. Messages that replication has not processed remain until their processing is acknowledged.
+Changefeeds can significantly increase storage consumption on the source database, especially during an initial scan or replication lag.
 
 The [AVAILABILITY_PERIOD](../yql/reference/syntax/create-async-replication.md#params) parameter determines how long changefeeds retain messages whose processing has not yet been acknowledged by replication. It is set when replication is created and cannot be changed using `ALTER ASYNC REPLICATION`.
 
@@ -142,6 +144,8 @@ The availability period applies to the age of messages, not the duration of the 
 
 With `'UNLIMITED'`, replication uses an [important consumer](datamodel/topic.md#important-consumer). With a finite period, it uses a consumer with a specified [message availability period](datamodel/topic.md#availability-period-consumer). This allows unacknowledged messages to be retained longer than the [topic message retention period](datamodel/topic.md#retention-time).
 
+<!-- restrictions is linked from the initial synchronization guide.
+replication-scope preserves the original section address and is linked from the migration recipe prerequisites. -->
 ## Restrictions {#restrictions} {#replication-scope}
 
 * The set of replicated objects is immutable and is generated when {{ ydb-short-name }} creates an asynchronous replication instance.
@@ -155,9 +159,9 @@ With `'UNLIMITED'`, replication uses an [important consumer](datamodel/topic.md#
 * During asynchronous replication, you cannot [add or delete columns](../yql/reference/syntax/alter_table/columns.md) in the source tables.
 * During asynchronous replication, replicas are available only for reading.
 
-When migrating, separately plan the transfer of objects outside row-table replication. These include column tables and their stores, coordination nodes, secrets, views, external data sources and tables, transfers, streaming queries, backup collections, resource pools and their classifiers, and other schema objects, including empty directories. Check support for index types and sequences in the versions used by both databases.
-
-Scanning tables does not transfer definitions of user topics and changefeeds. These definitions can be restored from a backup, but messages and subsequent changes in these streams are not replicated. For permissions and owners, see [Initialization](#init). Handle schema, permission, and owner changes made after replication starts separately.
+* Scanning tables does not transfer definitions of user topics and changefeeds. These definitions can be restored from a backup.
+* Messages and subsequent changes in user topics and changefeeds are not replicated.
+* Schema, permission, and owner changes made after replication starts are not transferred automatically. For permissions and owners, see [Initialization](#init).
 
 ## Error Handling During Asynchronous Replication {#error-handling}
 
@@ -168,7 +172,7 @@ Possible errors during asynchronous replication can be grouped into the followin
 
 {% note warning %}
 
-After fixing the cause of a critical error, you can resume asynchronous replication without dropping the instance.
+After fixing the cause of a critical error, you can resume asynchronous replication.
 
 [Error handling](../recipes/async-replication/migration.md#replication-overload).
 

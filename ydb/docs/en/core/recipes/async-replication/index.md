@@ -2,12 +2,12 @@
 
 This section provides an overview of methods for migrating a {{ ydb-short-name }} database between clusters.
 
-## Introduction {#vvedenie}
+## Introduction {#intro} {#vvedenie}
 
 Migrating a database between clusters involves transferring data and switching the application to a new database. This article describes two migration methods that differ in write downtime:
 
-* **Backup and restore.** Writes to the source database stop before copying begins and resume on the target after restoring data and switching the application.
-* **Asynchronous replication.** Most data is transferred while the application is running, significantly reducing downtime compared with backup and restore. Writes stop only to apply the remaining changes, verify data, complete replication, and switch the application.
+* **[Backup and restore](#backup-restore).** Writes to the source database stop before copying begins and resume on the target after restoring data and switching the application.
+* **[Asynchronous replication](#async-replication).** Most data is transferred while the application is running, significantly reducing downtime compared with backup and restore. Writes stop only to apply the remaining changes, verify data, complete replication, and switch the application.
 
 For asynchronous replication, see the [DDL migration recipe](migration.md).
 
@@ -95,9 +95,11 @@ An initial scan is simpler to set up and suits small datasets. For large dataset
 
 ## Choosing Tables for Replication {#replication-scope}
 
-Use two principles when choosing replication contents:
+First determine the application's read consistency requirements. If changes to multiple rows or tables must become visible atomically, include them in one replication instance with `CONSISTENCY_LEVEL = 'GLOBAL'`. The `ROW` mode preserves the order of changes to one key but does not provide atomic visibility of changes to multiple rows. For details, see [consistency levels](../../concepts/async-replication.md#consistency-levels).
+
+When choosing replication contents:
 
 * If a database stores tables for different applications, create a separate replication instance for each application. List one application's tables together in its `FOR` clause.
-* Replicate large tables belonging to one application in separate instances.
+* Large tables belonging to one application can use separate instances if the application can read them independently. Atomic visibility of changes is not provided across different instances.
 
 Monitor changefeed data volume and the source database's free storage quota to detect the risk of running out of space in time.

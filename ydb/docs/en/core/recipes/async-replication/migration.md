@@ -23,8 +23,13 @@ Before following the recipe:
 
 * Prepare the target database and the `source` and `target` [CLI profiles](../../reference/ydb-cli/profile/index.md). Check the endpoint, full database path, and authentication in the profiles.
 * Record the tables to transfer: new tables are not added to an existing replication instance automatically. The future target table paths must be unused.
-* Separately prepare application permissions and objects not transferred by replication: column tables, user topics, coordination nodes, and external data sources. Check support for the required indexes.
-* Assess the additional load on both databases and space for changefeeds on the source. Before migration, choose data checks and agree on write downtime.
+* Separately prepare application permissions and objects not transferred by replication, for example: column tables, user topics, coordination nodes, and external data sources. Check support for the required indexes.
+
+  When migrating, separately plan the transfer of objects outside row-table replication. These include column tables and their stores, coordination nodes, secrets, views, external data sources and tables, transfers, streaming queries, backup collections, resource pools and their classifiers, and other schema objects, including empty directories. Check support for index types and sequences in the versions used by both databases.
+
+  For replication capabilities, see [Restrictions](../../concepts/async-replication.md#replication-scope).
+
+* Assess the additional load on both databases and space for [changefeeds on the source](../../concepts/async-replication.md#changefeed-storage). Before migration, choose data checks and agree on write downtime.
 
 {% note warning "Source Resources for Backup-Based Transfer" %}
 
@@ -33,7 +38,7 @@ If a backup is selected for the initial transfer, prepare the source resources *
 1. Account for the source serving the application, writing changes to CDC, and creating a backup at the same time. Allow **more than twice** the IOPS and disk bandwidth of the source's peak load without CDC.
 1. Keep **25–30% of CPU and memory free** at peak load. Check the load of individual nodes. If there is not enough headroom, increase resources before starting.
 
-Calculate backup storage capacity separately from space for tables and CDC streams.
+Calculate backup storage capacity separately from space for tables and changefeeds.
 
 {% endnote %}
 
@@ -54,15 +59,17 @@ Choose **one** initial synchronization method:
 
 Identify the replication and secret owners. Grant them and the application the required permissions according to the table. Permission names use the [GRANT syntax](../../yql/reference/syntax/grant.md#permissions-list):
 
-| Purpose | Access |
-| --- | --- |
-| Connect and inspect objects | `CONNECT` on each database; `DESCRIBE SCHEMA` on the directories and objects used |
-| Replication access to the source | `ALTER SCHEMA` on source tables and changefeed topics, and `SELECT ROW` on topics, for the user account that is used to connect to the source database. The user of the `source` CLI profile also needs these permissions when configuring changefeeds manually |
-| Create target objects | `CREATE TABLE` on the target directory; `CREATE DIRECTORY` on the parent when subdirectories are needed |
-| Manage replication | `ALTER SCHEMA` on the replication instance; `REMOVE SCHEMA` to delete it; for restored tables, `ALTER SCHEMA` for the replication owner |
-| Read the secret | `SELECT ROW` on `source_token` for the replication owner |
-| Verify data | `SELECT ROW` on the source and target tables for the users performing verification |
-| Application access to the target | `SELECT ROW`, `UPDATE ROW`, and `ERASE ROW` as required by the application |
+| Purpose | Principal | Object | Required permissions |
+| --- | --- | --- | --- |
+| Connect and inspect objects | Users connecting to the respective database | The database and its directories and objects | `CONNECT` on the database; `DESCRIBE SCHEMA` on directories and objects |
+| Create, alter, and drop changefeeds | The account replication uses to connect to the source; also the `source` profile user for manual configuration | Source tables | `ALTER SCHEMA` |
+| Configure consumers and read changefeeds | The account replication uses to connect to the source; also the `source` profile user for manual configuration | Changefeed topics | `ALTER SCHEMA` to configure consumers and retention; `SELECT ROW` to read changes |
+| Create target objects | Users creating the secret, replication instance, and target tables | The target directory; the parent directory when creating subdirectories | `CREATE TABLE`; `CREATE DIRECTORY` when subdirectories are needed |
+| Manage replication | The user changing the state or dropping the instance | `my_replication` | `ALTER SCHEMA` to change the state; `REMOVE SCHEMA` to drop the instance |
+| Attach restored tables | The replication owner | Restored target tables | `ALTER SCHEMA` |
+| Read the secret | The replication owner | `source_token` | `SELECT ROW`. Check secret permissions separately |
+| Verify data | Users performing verification | Source and target tables | `SELECT ROW` |
+| Application access to the target | The application account | Target tables | `SELECT ROW`, `UPDATE ROW`, and `ERASE ROW` as required by the application |
 
 For the backup method, also prepare the export and import permissions described in the [initial synchronization guide](../../devops/async-replication-initial-sync.md#prerequisites).
 
@@ -102,9 +109,11 @@ Run it **on the target**:
 
 Verify that the replication owner can read the secret. Remove the local file according to your team's credential handling rules.
 
-## 2. Create Replication with an Initial Scan {#create}
+## 2. Start Replication {#create}
 
-Run this section only for `INITIAL_SCAN = TRUE`. For backup-based synchronization, go directly to [section 3.2](#export-import-sync).
+Choose one of the following paths for the selected initial synchronization method. Each path creates the replication instance once.
+
+### 2.1. Create an Instance with an Initial Scan {#create-initial-scan}
 
 When choosing replication contents, follow the [table selection recommendations](index.md#replication-scope).
 
@@ -125,7 +134,7 @@ Where:
 
 * `<source-host>:<port>` is the source database endpoint.
 * `original_table AS replica_table` maps the source table to the target table.
-* `CONSISTENCY_LEVEL = 'ROW'` is the recommended mode. It preserves the order of changes to one key, but does not provide atomic visibility of changes to multiple rows.
+* `CONSISTENCY_LEVEL = 'ROW'` preserves the order of changes to one key but does not provide atomic visibility of changes to multiple rows. If the application requires atomic visibility, choose `GLOBAL` and include related tables in one instance; see [table selection](index.md#replication-scope).
 * `INITIAL_SCAN = TRUE` enables the initial CDC scan. For S3 transfer, follow the [separate option](#export-import-sync).
 
 To transfer multiple tables, list all path pairs in `FOR`. Other parameters are described in [CREATE ASYNC REPLICATION](../../yql/reference/syntax/create-async-replication.md#params).
@@ -149,6 +158,20 @@ Check the result:
 
 Resolve any reported error before proceeding. On `UNIMPLEMENTED`, agree with your installation's support team on an available way to inspect the object: an interface error does not prove that the object is absent. Do not repeat `CREATE` to diagnose it.
 
+### 2.2. Create an Instance and Restore a Backup {#create-backup}
+
+For this method, **do not create the instance from section 2.1**. First complete the [initial synchronization prerequisites](../../devops/async-replication-initial-sync.md#prerequisites): prepare S3 storage, access credentials, an unused prefix, and the change availability period. The `source_token` secret was already created in section 1; reuse it instead of creating a second secret. Then complete steps 1–5 of the same guide: create replication with `INITIAL_SCAN = FALSE`, verify CDC readiness, export, import, and start change replication.
+
+Use the same names: `my_replication`, `replica_table`, `source_token`, `original_table`, and the `source` and `target` profiles. After the instance enters `running`, continue with [lag assessment](#replication-lag).
+
+<!-- Keep the s3-* direct step addresses from the original migration recipe when moving this section. -->
+Individual steps in the guide:
+
+- [Check changefeed readiness](../../devops/async-replication-initial-sync.md#wait-for-changefeeds). {#s3-changefeeds}
+- [Export the source data](../../devops/async-replication-initial-sync.md#export). {#s3-export}
+- [Import into the target](../../devops/async-replication-initial-sync.md#import). {#s3-import}
+- [Start applying changes](../../devops/async-replication-initial-sync.md#start-replication). {#s3-start-replication}
+
 ## 3. Transfer the Initial Data {#initial-sync}
 
 Follow the section matching the selected `INITIAL_SCAN` value.
@@ -170,16 +193,7 @@ A completed scan does not prove that accumulated changes have been applied. Cont
 
 ### 3.2. Synchronization Using a Backup {#export-import-sync}
 
-For the backup method, **do not run section 2 above**. First complete the [initial synchronization prerequisites](../../devops/async-replication-initial-sync.md#prerequisites): prepare S3 storage, access credentials, an unused prefix, and the change availability period. The `source_token` secret was already created in section 1; reuse it instead of creating a second secret. Then complete steps 1–5 of the same guide: create replication with `INITIAL_SCAN = FALSE`, verify CDC readiness, export, import, and start change replication.
-
-Use the same names: `my_replication`, `replica_table`, `source_token`, `original_table`, and the `source` and `target` profiles. After the instance enters `running`, return to [lag assessment](#replication-lag) below.
-
-Individual steps in the guide:
-
-- [Check changefeed readiness](../../devops/async-replication-initial-sync.md#wait-for-changefeeds). {#s3-changefeeds}
-- [Export the source data](../../devops/async-replication-initial-sync.md#export). {#s3-export}
-- [Import into the target](../../devops/async-replication-initial-sync.md#import). {#s3-import}
-- [Start applying changes](../../devops/async-replication-initial-sync.md#start-replication). {#s3-start-replication}
+Verify that [startup and restore from a backup](#create-backup) completed successfully. Do not create the instance or start the import again. After a successful import and starting change application, wait for `running` and continue with [lag assessment](#replication-lag).
 
 ### 3.3. Assess Replication Lag {#replication-lag}
 
@@ -203,10 +217,7 @@ A missing lag value does not mean zero lag. Even `0s` does not replace [final ve
 
 ### 3.4. Errors and Stopped Replication {#replication-overload}
 
-Possible errors during asynchronous replication can be grouped into the following classes:
-
-* **Temporary failures**, such as transport errors, system overload, etc. Requests will be resent until they are processed successfully.
-* **Critical errors**, such as access violation errors, schema errors, etc. Replication will be aborted, and the [description](../../reference/ydb-cli/commands/scheme-describe.md) of the asynchronous replication instance will include the text of the error.
+If the instance description contains `error`, read the message and resolve the cause. Error classes are described in the [conceptual article](../../concepts/async-replication.md#error-handling).
 
 After fixing the cause of a critical error, you can resume asynchronous replication without dropping the instance. First pause it, then set its state to `STANDBY`:
 
@@ -219,7 +230,7 @@ Make sure the pause and processing of accumulated changes fit within the [record
 
 ## 4. Verify Readiness for Cutover {#readiness}
 
-Completion of asynchronous replication might be an end goal of data migration from one database to another. In this case the client stops writing data to the source, waits for the zero replication lag, and completes replication. After the replication process is completed, replicas become available both for reading and writing. Then you can switch the load from the source database to the target database and complete data migration.
+Before completing replication, stop writes on the source, wait for the remaining changes to be applied, and verify data on the target.
 
 This procedure requires an available source. Otherwise, use the [source failure guidance](#source-unavailable).
 
@@ -233,7 +244,7 @@ Before completing replication, get an up-to-date lag value using `scheme describ
 
 Get the replication state and statistics for its streams.
 
-For an item corresponding to a synchronous or unique index, `source_path` points to the index. Its implementation table is located at `source_path/indexImplTable`. Check the `changefeeds` array in the description of that table.
+For an ordinary synchronous secondary index, including a unique index, `source_path` points to the index. An example implementation table path is `source_path/indexImplTable`. Check the `changefeeds` array in that table description. This path example does not apply to other index types.
 
 The changefeed path depends on the object:
 
@@ -258,7 +269,7 @@ REPL_CONSUMER='<replication-consumer-name>'
 {{ ydb-cli }} -p source topic consumer describe "$CDC_TOPIC" --consumer "$REPL_CONSUMER" --partition-stats
 ```
 
-Check the following values for every partition:
+Monitor the following values for every partition:
 
 | Value | Meaning |
 | --- | --- |
@@ -309,7 +320,7 @@ SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');
 
 Wait until `done` replaces `running`. Using application credentials, perform an agreed test write, read it, and remove the test data on the target. All required tables must be writable. A successful SQL query does not replace checking the state and table availability.
 
-Switch application endpoints, database paths, TLS/CA settings, and authentication to the target. Check absolute SQL paths, `PRAGMA TablePathPrefix`, migration tools, and background jobs. Prepare missing objects and indexes before running dependent queries, then recreate connections using the application's deployment procedure.
+Switch application endpoints, database paths, TLS/CA settings, and authentication to the target. Check absolute SQL paths, `PRAGMA TablePathPrefix`, migration tools, and background jobs. Prepare missing objects and indexes before running dependent queries, then recreate connections using the application's deployment procedure. Also check relative SQL table names: in this example, replace the source query `SELECT * FROM original_table` with `SELECT * FROM replica_table` on the target.
 
 Enable writes **only on the target** and verify real application scenarios. **This is the end of write downtime.** Keep source writes disabled. After new target writes, returning to the source requires reconciling new changes; changing the endpoint back is insufficient.
 
@@ -320,8 +331,8 @@ Deletion is optional after cutover. Run it separately after verifying the target
 | Goal | Action |
 | --- | --- |
 | Keep target tables writable | First complete replication through `DONE` and test writes |
-| Remove replication but preserve target tables | Run ordinary `DROP ASYNC REPLICATION` after completion; source changefeeds are also removed |
-| Remove replication and target tables | Use `CASCADE` only when intentionally deleting target data |
+| Remove the replication instance but preserve target tables | Run ordinary `DROP ASYNC REPLICATION` after completion; source changefeeds are also removed |
+| Remove the replication instance and target tables | Use `CASCADE` only when intentionally deleting target data |
 
 Run [DROP ASYNC REPLICATION](../../yql/reference/syntax/drop-async-replication.md) **on the target**:
 
@@ -331,13 +342,13 @@ DROP ASYNC REPLICATION my_replication;
 
 Keep source permissions until cleanup finishes. Verify removal of the instance and its changefeeds, preservation of target tables, and removal of source schema restrictions. Remove secrets and access only after checking that other users no longer need them.
 
-If the source is unavailable or deletion stalls, contact your installation's support team. Do not retry with `CASCADE`. Provide database paths, replication name, server and CLI versions, time and error text, instance state, and last known positions. Do not include credentials.
+If the source is unavailable or deletion stalls, contact your cluster administrator. If help from {{ ydb-short-name }} developers is needed, open an [issue on GitHub](https://github.com/ydb-platform/ydb/issues/new). Do not retry with `CASCADE`. Provide database paths, replication name, server and CLI versions, time and error text, instance state, and last known offsets. Do not include credentials.
 
 ## If the Source Is Unavailable {#source-unavailable}
 
 For a temporary failure, preserve the ability to resume replication and monitor CDC history availability. Do not complete or recreate replication to fix a connection error.
 
-If the source cannot be restored in time, the application owner must decide what data loss is acceptable for an emergency cutover. Record available tables, last known applied positions, and checks that cannot be performed. Prevent source writers from resuming when it recovers.
+If the source cannot be restored in time, the application owner must decide what data loss is acceptable for an emergency cutover. Record available tables, last known applied offsets, and checks that cannot be performed. Prevent source writers from resuming when it recovers.
 
 The target state alone cannot prove that all latest source writes arrived. `DONE/FORCE` cannot recover undelivered changes. Before completion, agree with support on whether the transition is possible for the current version and state. Afterward, verify writes and application behavior as for a planned cutover.
 

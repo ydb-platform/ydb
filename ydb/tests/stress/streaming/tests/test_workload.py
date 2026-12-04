@@ -19,6 +19,7 @@ class TestYdbWorkload(StressFixture):
             extra_feature_flags={
                 "enable_external_data_sources": True,
                 "enable_streaming_queries": True,
+                "enable_streaming_queries_counters": True,
                 "enable_topics_sql_io_operations": True,
                 "enable_dq_source_stream_lookup_join_fullscan": True,
                 "enable_dq_source_stream_lookup_join_shuffle_mode": True,
@@ -54,4 +55,7 @@ class TestYdbWorkload(StressFixture):
             "--prefix",
             "streaming_stress",
         ]
+        nodes = self.cluster.slots or self.cluster.nodes
+        for node in nodes.values():
+            cmd.extend(["--monitoring-endpoint", f"http://localhost:{node.mon_port}"])
         yatest.common.execute(cmd, wait=True)

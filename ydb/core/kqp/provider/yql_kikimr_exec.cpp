@@ -2122,8 +2122,6 @@ public:
                                     auto& expression = *columnBuild->mutable_default_from_expression();
                                     expression.SetExprText(TString(generated.Child(1)->Content()));
                                     expression.SetStored(true);
-                                    expression.SetAnsiInForEmptyOrNullableItemsCollections(
-                                        SessionCtx->Query().TranslationSettings.Flags.contains("AnsiInForEmptyOrNullableItemsCollections"));
                                     add_column->SetDefaultKind(NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_EXPRESSION);
                                     auto& metadata = *add_column->MutableDefaultFromExpression();
                                     metadata.SetExprText(expression.GetExprText());

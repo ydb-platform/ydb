@@ -1031,6 +1031,13 @@ namespace {
                 return IGraphTransformer::TStatus::Error;
             }
 
+            if (existingRowType && stored) {
+                if (const auto in = FindNode(lambda->TailPtr(), [](const TExprNode::TPtr& node) { return node->IsCallable("SqlIn"); })) {
+                    ctx.AddError(TIssue(ctx.GetPosition(in->Pos()), "IN is not supported in ADD GENERATED STORED expressions"));
+                    return IGraphTransformer::TStatus::Error;
+                }
+            }
+
             THashSet<TString> refs;
             CollectColumnRefs(lambda->Tail(), &lambda->Head().Head(), refs);
 

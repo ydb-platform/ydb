@@ -1812,128 +1812,6 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             fixture.QueryYson("SELECT decimal_value, s FROM TestTable;"));
     }
 
-    /* TODO: Backlog: generated-column compilation settings and legacy ANSI IN semantics.
-    Y_UNIT_TEST_TWIN(CompilerPreservesLegacyAnsiSemantics, NotNull) {
-        TKikimrRunner kikimr(TKikimrSettings(GeneratedColumnsAppConfig())
-            .SetWithSampleTables(false).SetUseRealThreads(false));
-        auto& runtime = *kikimr.GetTestServer().GetRuntime();
-        auto session = kikimr.RunCall([&] {
-            return kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
-        });
-        const auto execute = [&](const std::string& sql) {
-            auto result = kikimr.RunCall([&] {
-                return session.ExecuteDataQuery(sql,
-                    NYdb::NTable::TTxControl::BeginTx(NYdb::NTable::TTxSettings::SerializableRW()).CommitTx()).GetValueSync();
-            });
-            UNIT_ASSERT_C(result.IsSuccess(), sql << ": " << result.GetIssues().ToString());
-            return result;
-        };
-        const std::vector<std::string> names = {"LegacyWithoutSettings", "LegacyWithoutAnsiSetting"};
-        for (size_t i = 0; i < names.size(); ++i) {
-            // A raw schema simulates definitions created before the ANSI marker.
-            NKikimrSchemeOp::TTableDescription table;
-            table.SetName(names[i].c_str());
-            auto* key = table.AddColumns();
-            key->SetName("k");
-            key->SetType("Int32");
-            key->SetNotNull(true);
-            table.AddKeyColumnNames("k");
-            auto* generated = table.AddColumns();
-            generated->SetName("g");
-            generated->SetType("Bool");
-            generated->SetNotNull(NotNull);
-            auto* expression = generated->MutableDefaultFromExpression();
-            expression->SetExprText("k IN (2,3,NULL)");
-            expression->SetStored(true);
-            expression->AddDependencyColumnNames("k");
-            if (i) {
-                // Presence of other settings must not invent an ANSI override.
-                expression->MutableCompilationSettings()->SetLangVersion(202501);
-            }
-            UNIT_ASSERT_VALUES_EQUAL(kikimr.RunCall([&] {
-                return kikimr.GetTestClient().CreateTable("/Root", table);
-            }), NMsgBusProxy::MSTATUS_OK);
-            execute("UPSERT INTO " + names[i] + "(k) VALUES(1),(2);");
-            CompareYson(NotNull ? "[[1;%false];[2;%true]]" : "[[1;[%false]];[2;[%true]]]",
-                FormatResultSetYson(execute("SELECT k,g FROM " + names[i] + " ORDER BY k;").GetResultSet(0)));
-        }
-        RebootTablet(runtime, Tests::SchemeRoot, runtime.AllocateEdgeActor());
-        for (const auto& table : names) {
-            const auto described = kikimr.RunCall([&] {
-                return kikimr.GetTestClient().Ls(TStringBuilder() << "/Root/" << table);
-            });
-            bool found = false;
-            for (const auto& column : described->Record.GetPathDescription().GetTable().GetColumns()) {
-                if (column.HasDefaultFromExpression()) {
-                    found = true;
-                    const auto& expression = column.GetDefaultFromExpression();
-                    UNIT_ASSERT_VALUES_EQUAL(expression.HasCompilationSettings(), table == names[1]);
-                    if (expression.HasCompilationSettings()) {
-                        UNIT_ASSERT_VALUES_EQUAL(expression.GetCompilationSettings().GetLangVersion(), 202501u);
-                        UNIT_ASSERT(!expression.GetCompilationSettings().HasAnsiInForEmptyOrNullableItemsCollections());
-                    }
-                }
-            }
-            UNIT_ASSERT(found);
-            execute("UPSERT INTO " + table + "(k) VALUES(4);");
-            CompareYson(NotNull ? "[[1;%false];[2;%true];[4;%false]]" : "[[1;[%false]];[2;[%true]];[4;[%false]]]",
-                FormatResultSetYson(execute("SELECT k,g FROM " + table + " ORDER BY k;").GetResultSet(0)));
-        }
-    }
-
-    */
-
-    Y_UNIT_TEST(TableApiCreateKeepsNonAnsiGeneratedInSemantics) {
-        TKikimrRunner kikimr(TKikimrSettings(GeneratedColumnsAppConfig()).SetWithSampleTables(false));
-        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
-        auto ddl = session.ExecuteSchemeQuery(R"(
-            CREATE TABLE LegacyIn (
-                k Int32 NOT NULL,
-                g Bool NOT NULL GENERATED ALWAYS AS (k IN (2,3,NULL)) STORED,
-                PRIMARY KEY (k)
-            );
-        )").GetValueSync();
-        UNIT_ASSERT_C(ddl.IsSuccess(), ddl.GetIssues().ToString());
-        auto write = session.ExecuteDataQuery("UPSERT INTO LegacyIn(k) VALUES(1),(2);",
-            NYdb::NTable::TTxControl::BeginTx(NYdb::NTable::TTxSettings::SerializableRW()).CommitTx()).GetValueSync();
-        UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
-        auto read = session.ExecuteDataQuery("SELECT k,g FROM LegacyIn ORDER BY k;",
-            NYdb::NTable::TTxControl::BeginTx(NYdb::NTable::TTxSettings::SerializableRW()).CommitTx()).GetValueSync();
-        UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());
-        CompareYson("[[1;%false];[2;%true]]", FormatResultSetYson(read.GetResultSet(0)));
-
-        const auto tableDdl = session.ExecuteSchemeQuery(
-            "CREATE TABLE TableDeclared(k Int32 NOT NULL,g Bool GENERATED ALWAYS AS(k IN (2,3,NULL)) STORED,PRIMARY KEY(k));").GetValueSync();
-        UNIT_ASSERT_C(tableDdl.IsSuccess(), tableDdl.GetIssues().ToString());
-        auto queryClient = kikimr.GetQueryClient();
-        const auto query = [&](const std::string& sql) {
-            auto result = queryClient.ExecuteQuery(sql, TTxControl::NoTx()).GetValueSync();
-            UNIT_ASSERT_C(result.IsSuccess(), sql << ": " << result.GetIssues().ToString());
-            return result;
-        };
-        query("UPSERT INTO TableDeclared(k) VALUES(1),(2);");
-        CompareYson("[[1;#];[2;[%true]]]", FormatResultSetYson(query("SELECT k,g FROM TableDeclared ORDER BY k;").GetResultSet(0)));
-
-        query("CREATE TABLE QueryDeclared(k Int32 NOT NULL,g Bool GENERATED ALWAYS AS(k IN (2,3,NULL)) STORED,PRIMARY KEY(k));");
-        auto crossWrite = session.ExecuteDataQuery("UPSERT INTO QueryDeclared(k) VALUES(1),(2);",
-            NYdb::NTable::TTxControl::BeginTx(NYdb::NTable::TTxSettings::SerializableRW()).CommitTx()).GetValueSync();
-        UNIT_ASSERT_C(crossWrite.IsSuccess(), crossWrite.GetIssues().ToString());
-        CompareYson("[[1;[%false]];[2;[%true]]]", FormatResultSetYson(query("SELECT k,g FROM QueryDeclared ORDER BY k;").GetResultSet(0)));
-
-        query("CREATE TABLE VirtualDeclared(k Int32 NOT NULL,g Bool GENERATED ALWAYS AS(k IN (2,3,NULL)) VIRTUAL,PRIMARY KEY(k));");
-        for (const TString table : {"TableDeclared", "QueryDeclared", "VirtualDeclared"}) {
-            const auto described = kikimr.GetTestClient().Ls(TStringBuilder() << "/Root/" << table);
-            bool found = false;
-            for (const auto& column : described->Record.GetPathDescription().GetTable().GetColumns()) {
-                if (column.GetName() == "g") {
-                    UNIT_ASSERT(column.HasDefaultFromExpression());
-                    found = true;
-                }
-            }
-            UNIT_ASSERT_C(found, table);
-        }
-    }
-
     Y_UNIT_TEST(AddGeneratedStoredRequiresItsOwnFeatureFlag) {
         auto config = GeneratedColumnsAppConfig();
         config.MutableFeatureFlags()->SetEnableAddColumnGeneratedStored(false);
@@ -1967,81 +1845,35 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         }
     }
 
-    Y_UNIT_TEST_TWIN(AlterAddCompilerParityAcrossApis, TableApiDdl) {
-        TKikimrRunner kikimr(TKikimrSettings(GeneratedColumnsAppConfig())
-            .SetWithSampleTables(false).SetUseRealThreads(false));
+    Y_UNIT_TEST_TWIN(AlterAddRejectsInAcrossApis, TableApiDdl) {
+        TKikimrRunner kikimr(TKikimrSettings(GeneratedColumnsAppConfig()).SetWithSampleTables(false));
         auto queryClient = kikimr.GetQueryClient();
-        auto tableSession = kikimr.RunCall([&] {
-            return kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
-        });
-        const auto query = [&](const std::string& sql) {
-            auto result = kikimr.RunCall([&] {
-                return queryClient.ExecuteQuery(sql, TTxControl::NoTx()).GetValueSync();
-            });
-            UNIT_ASSERT_C(result.IsSuccess(), sql << ": " << result.GetIssues().ToString());
+        const auto execute = [&](const TString& sql) {
+            auto result = queryClient.ExecuteQuery(sql, TTxControl::NoTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             return result;
         };
-        const auto ddl = [&](const std::string& sql, bool success = true) {
+
+        execute("CREATE TABLE Building(k Int32 NOT NULL, PRIMARY KEY(k));");
+        execute("UPSERT INTO Building(k) VALUES(1),(2);");
+
+        const auto checkRejected = [](const auto& result) {
+            UNIT_ASSERT_C(!result.IsSuccess(), "ADD GENERATED accepted IN");
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "IN is not supported in ADD GENERATED STORED expressions");
+        };
+        auto tableSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        for (const TStringBuf expression : {"k IN (2, 3, NULL)", "k NOT IN (2, 3)", "k > 0 AND k IN (2, 3)"}) {
+            const TString sql = TStringBuilder() << "ALTER TABLE Building ADD COLUMN g Bool GENERATED ALWAYS AS (" << expression << ") STORED;";
             if (TableApiDdl) {
-                const auto result = kikimr.RunCall([&] { return tableSession.ExecuteSchemeQuery(sql).GetValueSync(); });
-                UNIT_ASSERT_VALUES_EQUAL_C(result.IsSuccess(), success, sql << ": " << result.GetIssues().ToString());
-                if (!success) {
-                    UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "expression can evaluate to NULL");
-                }
+                checkRejected(tableSession.ExecuteSchemeQuery(sql).GetValueSync());
             } else {
-                const auto result = kikimr.RunCall([&] {
-                    return queryClient.ExecuteQuery(sql, TTxControl::NoTx()).GetValueSync();
-                });
-                UNIT_ASSERT_VALUES_EQUAL_C(result.IsSuccess(), success, sql << ": " << result.GetIssues().ToString());
-                if (!success) {
-                    UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "expression can evaluate to NULL");
-                }
-            }
-        };
-        const auto tableWrite = [&](const std::string& sql) {
-            const auto result = kikimr.RunCall([&] {
-                return tableSession.ExecuteDataQuery(sql,
-                    NYdb::NTable::TTxControl::BeginTx(NYdb::NTable::TTxSettings::SerializableRW()).CommitTx()).GetValueSync();
-            });
-            UNIT_ASSERT_C(result.IsSuccess(), sql << ": " << result.GetIssues().ToString());
-        };
-        const std::string generated = "g Bool GENERATED ALWAYS AS(k IN (2,3,NULL)) STORED";
-        ddl("CREATE TABLE Reference(k Int32 NOT NULL," + generated + ",PRIMARY KEY(k));");
-        ddl("CREATE TABLE Building(k Int32 NOT NULL,PRIMARY KEY(k));");
-        const auto declarationApiWrite = [&](const std::string& sql) {
-            if (TableApiDdl) {
-                tableWrite(sql);
-            } else {
-                query(sql);
-            }
-        };
-        for (const std::string table : {"Reference", "Building"}) {
-            declarationApiWrite("UPSERT INTO " + table + "(k) VALUES(1),(2);");
-        }
-        ddl("ALTER TABLE Building ADD COLUMN " + generated + ";");
-        const auto check = [&] {
-            CompareYson(FormatResultSetYson(query("SELECT k,g FROM Reference ORDER BY k;").GetResultSet(0)),
-                FormatResultSetYson(query("SELECT k,g FROM Building ORDER BY k;").GetResultSet(0)));
-        };
-        check();
-        for (const std::string table : {"Reference", "Building"}) {
-            declarationApiWrite("UPSERT INTO " + table + "(k) VALUES(3),(4);");
-        }
-        check();
-        for (const std::string table : {"Reference", "Building"}) {
-            if (TableApiDdl) {
-                query("UPSERT INTO " + table + "(k) VALUES(5);");
-            } else {
-                tableWrite("UPSERT INTO " + table + "(k) VALUES(5);");
+                checkRejected(queryClient.ExecuteQuery(sql, TTxControl::NoTx()).GetValueSync());
             }
         }
-        check();
-        CompareYson(TableApiDdl
-                ? "[[1;[%false]];[2;[%true]];[3;[%true]];[4;[%false]];[5;#]]"
-                : "[[1;#];[2;[%true]];[3;[%true]];[4;#];[5;[%false]]]",
-            FormatResultSetYson(query("SELECT k,g FROM Building ORDER BY k;").GetResultSet(0)));
-        ddl("ALTER TABLE Building ADD COLUMN invalid Bool NOT NULL GENERATED ALWAYS AS(k IN (2,3,NULL)) STORED;", TableApiDdl);
-        ddl("CREATE TABLE Invalid(k Int32 NOT NULL,g Bool NOT NULL GENERATED ALWAYS AS(k IN (2,3,NULL)) STORED,PRIMARY KEY(k));", TableApiDdl);
+
+        execute("ALTER TABLE Building ADD COLUMN g Bool GENERATED ALWAYS AS (k = 2) STORED;");
+        const auto rows = execute("SELECT k,g FROM Building ORDER BY k;");
+        CompareYson("[[1;[%false]];[2;[%true]]]", FormatResultSetYson(rows.GetResultSet(0)));
     }
 
     Y_UNIT_TEST(AlterAddPublishesAfterBothSourceShardsFinish) {
@@ -2140,8 +1972,6 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             UNIT_ASSERT(expression.HasCompilationSettings());
             const auto& settings = expression.GetCompilationSettings();
             UNIT_ASSERT_VALUES_EQUAL(settings.GetLangVersion(), 202602u);
-            UNIT_ASSERT(settings.HasAnsiInForEmptyOrNullableItemsCollections());
-            UNIT_ASSERT(settings.GetAnsiInForEmptyOrNullableItemsCollections());
         };
         checkSettings();
         if (RestartSchemeShard) {
@@ -2229,7 +2059,6 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             "g_stamp Uint64 GENERATED ALWAYS AS (CAST(stamp AS Uint64)) STORED",
             "g_constant Uint32 NOT NULL GENERATED ALWAYS AS (42u) STORED",
             "g_digest Uint64 GENERATED ALWAYS AS (Digest::Crc64(COALESCE(s, \"\"))) STORED",
-            "g_in Bool GENERATED ALWAYS AS (k IN (2, 3, NULL)) STORED",
             "g_like Bool GENERATED ALWAYS AS (s LIKE \"%2%\") STORED",
         };
         std::string generatedDDL;
@@ -2249,7 +2078,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         for (const auto& column : generated) {
             fixture.Exec("ALTER TABLE Building ADD COLUMN " + column + ";");
         }
-        const std::string projection = "k,part,g_wide,g_cast,g_text,g_bool,g_decimal,g_stamp,g_constant,g_digest,g_in,g_like";
+        const std::string projection = "k,part,g_wide,g_cast,g_text,g_bool,g_decimal,g_stamp,g_constant,g_digest,g_like";
         fixture.Check("SELECT " + projection + " FROM Building ORDER BY k,part;",
             fixture.QueryYson("SELECT " + projection + " FROM Reference ORDER BY k,part;"));
         // Compare the reusable backfill compiler with the normal generated write

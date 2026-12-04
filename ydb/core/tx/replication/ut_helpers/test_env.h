@@ -307,7 +307,7 @@ public:
 
     template <typename... Args>
     auto CreateTableWithIndex(Args&&... args) {
-        return Client.CreateTableWithUniformShardedIndex(std::forward<Args>(args)...);
+        return RunCall([&] { return Client.CreateTableWithUniformShardedIndex(std::forward<Args>(args)...); });
     }
 
     template <typename... Args>

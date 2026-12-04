@@ -378,6 +378,10 @@ private:
             if (!node.ChildrenSize() || !HasKnownCallee(node.Head(), scope)) {
                 Record(EResult::Unknown, node, "indirect callable");
             }
+        } else if (IsRowPgFunctionCall(node) && TypeChecks) {
+            if (!node.ChildrenSize() || !node.Head().IsAtom() || !TypeChecks->Defer(node)) {
+                Record(EResult::Unknown, node, "PostgreSQL function");
+            }
         } else if (node.IsCallable() && !IsReviewedCallable(node) && !IsRowPgScalarCallable(node) && !IsKnownLocalAggregate(node)
             && !IsOrderSensitiveCollection(node))
         {
@@ -431,12 +435,13 @@ private:
 } // namespace
 
 bool TRowExpressionTypeChecks::Defer(const TExprNode& call) {
-    const auto [it, inserted] = Sites.try_emplace(call.Child(0), TSite{call.HeadPtr(), call.UniqueId()});
+    const auto description = IsRowPgFunctionCall(call) ? "PostgreSQL function "_sb : "UDF "_sb;
+    const auto [it, inserted] = Sites.try_emplace(call.Child(0), TSite{call.HeadPtr(), call.UniqueId(), description});
     return inserted || it->second.CallId == call.UniqueId();
 }
 
 bool TRowExpressionTypeChecks::IsDeferredCall(const TExprNode& call) const {
-    return call.IsCallable("SqlCall") && call.ChildrenSize() && Sites.contains(call.Child(0));
+    return (call.IsCallable("SqlCall") || IsRowPgFunctionCall(call)) && call.ChildrenSize() && Sites.contains(call.Child(0));
 }
 
 bool TRowExpressionTypeChecks::PrepareForAnnotation(TExprNode::TPtr& root, TExprContext& ctx) const {
@@ -466,13 +471,14 @@ bool TRowExpressionTypeChecks::PrepareForAnnotation(TExprNode::TPtr& root, TExpr
         || RemapExpr(root, root, replacements, ctx, TOptimizeExprSettings(nullptr)) != TStatus::Error;
 }
 
-TExprNode::TPtr TRowExpressionTypeChecks::KeepEmptyCollectionTypeChecks(const TExprNode& node, TExprContext& ctx) {
+TExprNode::TPtr TRowExpressionTypeChecks::KeepDiscardedLambdaTypeChecks(const TExprNode& node, TExprContext& ctx) {
     if (Sites.empty() || !node.ChildrenSize() || GuardedCollections.contains(node.UniqueId())) {
         return {};
     }
 
     const auto* type = node.Head().GetTypeAnn().Get();
-    const bool mayDiscardLambda = node.IsCallable({"IfPresent", "StructIntersection", "StructSymmetricDifference"});
+    const bool mayDiscardLambda = node.IsCallable({"IfPresent", "StaticMap", "StaticFold", "StaticFold1",
+        "StructUnion", "StructIntersection", "StructSymmetricDifference"});
     if (!mayDiscardLambda && (!type || (!IsNull(*type) && !IsEmptyList(*RemoveOptionalType(type))))) {
         return {};
     }
@@ -517,16 +523,16 @@ TExprNode::TPtr TRowExpressionTypeChecks::KeepEmptyCollectionTypeChecks(const TE
 }
 
 std::optional<TStatus> TRowExpressionTypeChecks::Annotate(const TExprNode& node, TExprNode::TPtr& output,
-    TExprContext& ctx, TTypeAnnotationContext& types, TStringBuf columnName)
+    TExprContext& ctx, TTypeAnnotationContext& types, TStringBuf columnName, bool pgCallChecked)
 {
-    if (!ReportGeneratedColumnDeterminism(CheckCallable(node), columnName, ctx)) {
+    if (!ReportGeneratedColumnDeterminism(CheckCallable(node, pgCallChecked), columnName, ctx)) {
         return TStatus::Error;
     }
     if (node.IsCallable(CheckedCollection)) {
         output = node.TailPtr();
         return TStatus::Repeat;
     }
-    if (auto checked = KeepEmptyCollectionTypeChecks(node, ctx)) {
+    if (auto checked = KeepDiscardedLambdaTypeChecks(node, ctx)) {
         output = std::move(checked);
         return TStatus::Repeat;
     }
@@ -539,19 +545,19 @@ std::optional<TStatus> TRowExpressionTypeChecks::Annotate(const TExprNode& node,
     return ExpandApplyNoRepeat(apply, output, ctx, types) == TStatus::Error ? TStatus::Error : TStatus::Repeat;
 }
 
-TRowExpressionFinding TRowExpressionTypeChecks::CheckCallable(const TExprNode& call) {
-    if (!call.IsCallable("SqlCall") || !call.ChildrenSize()) {
+TRowExpressionFinding TRowExpressionTypeChecks::CheckCallable(const TExprNode& call, bool pgCallChecked) {
+    if (!IsDeferredCall(call)) {
         return {};
     }
 
     const auto it = Sites.find(call.Child(0));
-    if (it == Sites.end()) {
-        return {};
-    }
-
     const auto name = call.Head().Content();
-    if (!CheckRowUdfArguments(name, GetSqlCallArguments(call))) {
-        return {EResult::Unknown, &call, TStringBuilder() << "UDF " << name};
+    if (call.IsCallable("SqlCall")) {
+        if (!CheckRowUdfArguments(name, GetSqlCallArguments(call))) {
+            return {EResult::Unknown, &call, TStringBuilder() << it->second.Description << name};
+        }
+    } else if (!pgCallChecked) {
+        return {};
     }
 
     it->second.Checked = true;
@@ -561,7 +567,7 @@ TRowExpressionFinding TRowExpressionTypeChecks::CheckCallable(const TExprNode& c
 TRowExpressionFinding TRowExpressionTypeChecks::CheckComplete() const {
     for (const auto& [name, site] : Sites) {
         if (!site.Checked) {
-            return {EResult::Unknown, site.Name.Get(), TStringBuilder() << "UDF " << site.Name->Content()};
+            return {EResult::Unknown, site.Name.Get(), TStringBuilder() << site.Description << site.Name->Content()};
         }
     }
     return {};

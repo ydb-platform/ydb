@@ -292,13 +292,17 @@ bool AnnotateGeneratedColumn(TExprNode::TPtr& lambda, TExprContext& ctx, TTypeAn
     auto annotate = [&](const TExprNode& node, TExprNode::TPtr& output, TExprContext& ctx)
         -> std::optional<IGraphTransformer::TStatus>
     {
+        bool pgCallChecked = false;
         if (!disablePgCompatibility) {
             if (const auto status = CheckRowPgCallBeforeAnnotation(node, ctx, columnName)) {
-                return status;
+                if (status->Level == IGraphTransformer::TStatus::Error) {
+                    return status;
+                }
+                pgCallChecked = true;
             }
         }
         if (typeChecks) {
-            if (const auto status = typeChecks->Annotate(node, output, ctx, typeCtx, columnName)) {
+            if (const auto status = typeChecks->Annotate(node, output, ctx, typeCtx, columnName, pgCallChecked)) {
                 return status;
             }
         }

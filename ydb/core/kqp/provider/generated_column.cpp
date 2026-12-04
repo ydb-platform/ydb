@@ -115,6 +115,60 @@ TStringBuf ErrorRaisingFunction(TStringBuf name) {
     return {};
 }
 
+bool CheckGeneratedCall(TStringBuf name, TPosition pos, bool qualified, TIssues& issues) {
+    if (const auto operation = ErrorRaisingFunction(name); !operation.empty()) {
+        issues.AddIssue(TIssue(pos, TStringBuilder()
+            << "Generated column expression contains an operation that can raise an error: " << operation));
+        return false;
+    }
+
+    if (qualified) {
+        const auto lower = to_lower(TString(name));
+        if (lower.StartsWith("aggregate") || lower.StartsWith("aggregation") || lower.StartsWith("aggapply")
+            || lower.StartsWith("pgaggregationtraits") || lower == "aggoverstate" || lower == "multiaggregate"
+            || lower == "sqlaggregateall")
+        {
+            issues.AddIssue(TIssue(pos, TStringBuilder()
+                << "Generated column expression has no determinism contract for aggregate " << name));
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool CheckEmbeddedYql(TStringBuf text, TPosition pos, TIssues& issues) {
+    const TString source = TStringBuilder() << '(' << text << ')';
+    const auto ast = ParseAst(source);
+    if (!ast.IsOk() || !ast.Root->IsListOfSize(1)) {
+        return true; // SQL translation reports malformed embedded YQL.
+    }
+
+    TVector<const TAstNode*> pending{ast.Root->GetChild(0)};
+    while (!pending.empty()) {
+        const auto& node = *pending.back();
+        pending.pop_back();
+        if (!node.IsList() || !node.GetChildrenCount()) {
+            continue;
+        }
+
+        const auto& head = *node.GetChild(0);
+        if (head.IsAtom() && head.GetContent() == "quote") {
+            if (node.IsListOfSize(2) && node.GetChild(1)->IsList()) {
+                const auto elements = node.GetChild(1)->GetChildren();
+                pending.insert(pending.end(), elements.begin(), elements.end());
+            }
+            continue;
+        }
+        if (head.IsAtom() && !CheckGeneratedCall(head.GetContent(), pos, true, issues)) {
+            return false;
+        }
+        pending.insert(pending.end(), node.GetChildren().begin(), node.GetChildren().end());
+    }
+
+    return true;
+}
+
 bool CheckGeneratedSqlCalls(const TString& sqlText, const NSQLTranslation::TTranslationSettings& settings,
     NSQLTranslation::ITranslator& translator, TIssues& issues)
 {
@@ -160,24 +214,13 @@ bool CheckGeneratedSqlCalls(const TString& sqlText, const NSQLTranslation::TTran
             continue;
         }
         auto name = nameAt(i);
-        if (!qualified && NormalizeName(position(i), name)) {
-            continue;
-        }
-        if (const auto operation = ErrorRaisingFunction(name); !operation.empty()) {
-            issues.AddIssue(TIssue(position(i), TStringBuilder()
-                << "Generated column expression contains an operation that can raise an error: " << operation));
-            return false;
-        }
-        if (qualified) {
-            const auto lower = to_lower(name);
-            if (lower.StartsWith("aggregate") || lower.StartsWith("aggregation") || lower.StartsWith("aggapply")
-                || lower.StartsWith("pgaggregationtraits") || lower == "aggoverstate" || lower == "multiaggregate"
-                || lower == "sqlaggregateall")
-            {
-                issues.AddIssue(TIssue(position(i), TStringBuilder()
-                    << "Generated column expression has no determinism contract for aggregate " << name));
+        const auto pos = position(i);
+        if (qualified && token.Name == "STRING_VALUE" && !(settings.AnsiLexer && token.Content.StartsWith('"'))) {
+            if (!CheckEmbeddedYql(name, pos, issues)) {
                 return false;
             }
+        } else if ((qualified || !NormalizeName(pos, name)) && !CheckGeneratedCall(name, pos, qualified, issues)) {
+            return false;
         }
     }
     return true;

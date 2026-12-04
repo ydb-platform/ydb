@@ -33,17 +33,18 @@ public:
     bool Defer(const TExprNode& call);
     bool PrepareForAnnotation(TExprNode::TPtr& root, TExprContext& ctx) const;
     std::optional<IGraphTransformer::TStatus> Annotate(const TExprNode& node, TExprNode::TPtr& output,
-        TExprContext& ctx, TTypeAnnotationContext& types, TStringBuf columnName);
+        TExprContext& ctx, TTypeAnnotationContext& types, TStringBuf columnName, bool pgCallChecked);
     TRowExpressionFinding CheckComplete() const;
 
 private:
     bool IsDeferredCall(const TExprNode& call) const;
-    TExprNode::TPtr KeepEmptyCollectionTypeChecks(const TExprNode& node, TExprContext& ctx);
-    TRowExpressionFinding CheckCallable(const TExprNode& call);
+    TExprNode::TPtr KeepDiscardedLambdaTypeChecks(const TExprNode& node, TExprContext& ctx);
+    TRowExpressionFinding CheckCallable(const TExprNode& call, bool pgCallChecked);
 
     struct TSite {
         TExprNode::TPtr Name;
         ui64 CallId;
+        TStringBuf Description;
         bool Checked = false;
     };
 

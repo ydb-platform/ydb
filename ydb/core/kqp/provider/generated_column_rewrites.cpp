@@ -1,0 +1,222 @@
+#include "generated_column_rewrites.h"
+
+#include <yql/essentials/core/yql_opt_utils.h>
+
+#include <util/string/builder.h>
+
+namespace NYql {
+namespace {
+
+using TStatus = IGraphTransformer::TStatus;
+
+constexpr TStringBuf ChooseMembers = "KqpGeneratedChooseMembers";
+constexpr TStringBuf ListFromTuple = "KqpGeneratedListFromTuple";
+
+bool IsAtom(const TAstNode& node, TStringBuf value) {
+    return node.IsAtom() && node.GetContent() == value;
+}
+
+TStringBuf GeneratedBinding(const TAstNode& node) {
+    if (!node.IsListOfSize(3) || !IsAtom(*node.GetChild(0), "bind") || !IsAtom(*node.GetChild(1), "core_module")) {
+        return {};
+    }
+
+    const auto& symbol = *node.GetChild(2);
+    if (!symbol.IsListOfSize(2) || !IsAtom(*symbol.GetChild(0), "quote")) {
+        return {};
+    }
+    if (IsAtom(*symbol.GetChild(1), "ChooseMembers")) {
+        return ChooseMembers;
+    }
+    if (IsAtom(*symbol.GetChild(1), "ListFromTuple")) {
+        return ListFromTuple;
+    }
+    return {};
+}
+
+TAstNode* RewriteBindings(TAstNode* node, TMemoryPool& pool) {
+    if (node->IsAtom()) {
+        return node;
+    }
+
+    const auto pos = node->GetPosition();
+    if (const auto name = GeneratedBinding(*node); !name.empty()) {
+        const auto atom = [&](TStringBuf value) { return TAstNode::NewLiteralAtom(pos, value, pool); };
+        auto* value = atom("value");
+        auto* fields = atom("fields");
+        auto* args = name == ChooseMembers ? TAstNode::NewList(pos, pool, value, fields) : TAstNode::NewList(pos, pool, value);
+        auto* body = name == ChooseMembers ? TAstNode::NewList(pos, pool, atom(name), value, fields)
+            : TAstNode::NewList(pos, pool, atom(name), value);
+        return TAstNode::NewList(pos, pool, atom("lambda"), TAstNode::Quote(pos, pool, args), body);
+    }
+
+    TVector<TAstNode*> children;
+    children.reserve(node->GetChildrenCount());
+    bool changed = false;
+    for (auto* child : node->GetChildren()) {
+        auto* rewritten = RewriteBindings(child, pool);
+        changed |= rewritten != child;
+        children.push_back(rewritten);
+    }
+    return changed ? TAstNode::NewList(pos, children.data(), children.size(), pool) : node;
+}
+
+TExprNode::TPtr Nth(TPositionHandle pos, const TExprNode::TPtr& tuple, ui32 index, TExprContext& ctx) {
+    return ctx.NewCallable(pos, "Nth", {tuple, ctx.NewAtom(pos, ToString(index))});
+}
+
+TExprNode::TPtr MakeTupleList(const TExprNode::TPtr& input, const TTypeAnnotationNode& type, TExprContext& ctx) {
+    const auto pos = input->Pos();
+    TExprNode::TListType items;
+    if (type.GetKind() == ETypeAnnotationKind::Tuple) {
+        const auto* tuple = type.Cast<TTupleExprType>();
+        items.reserve(tuple->GetSize());
+        for (ui32 i = 0; i < tuple->GetSize(); ++i) {
+            items.push_back(Nth(pos, input, i, ctx));
+        }
+    }
+    return ctx.NewCallable(pos, "AsList", std::move(items));
+}
+
+TExprNode::TPtr ChooseStructMembers(const TExprNode::TPtr& input, const TTypeAnnotationNode& type,
+    const TExprNode& fields, TExprContext& ctx)
+{
+    const auto pos = fields.Pos();
+    if (type.GetKind() != ETypeAnnotationKind::Struct) {
+        ctx.AddError(TIssue(ctx.GetPosition(input->Pos()), "ChooseMembers expects a struct"));
+        return {};
+    }
+
+    if (!fields.IsCallable({"AsList", "EmptyList"})) {
+        ctx.AddError(TIssue(ctx.GetPosition(pos), "ChooseMembers in a generated column expects a literal list of member names"));
+        return {};
+    }
+
+    TExprNode::TListType members;
+    members.reserve(fields.ChildrenSize());
+    for (const auto& field : fields.Children()) {
+        if (!field->IsCallable({"String", "Utf8"}) || field->ChildrenSize() != 1 || !field->Head().IsAtom()) {
+            ctx.AddError(TIssue(ctx.GetPosition(field->Pos()), "ChooseMembers expects a literal member name"));
+            return {};
+        }
+
+        auto name = field->HeadPtr();
+        auto value = ctx.NewCallable(pos, "Member", {input, name});
+        members.push_back(ctx.NewList(pos, {std::move(name), std::move(value)}));
+    }
+    return ctx.NewCallable(pos, "AsStruct", std::move(members));
+}
+
+void AppendSortKey(const TExprNode::TPtr& directions, const TExprNode::TPtr& key,
+    TExprNode::TListType& sortDirections, TExprNode::TListType& sortKeys, TExprContext& ctx)
+{
+    if (directions->GetTypeAnn()->GetKind() != ETypeAnnotationKind::Tuple) {
+        sortDirections.push_back(directions);
+        sortKeys.push_back(key);
+        return;
+    }
+
+    const auto pos = directions->Pos();
+    const auto count = directions->GetTypeAnn()->Cast<TTupleExprType>()->GetSize();
+    for (ui32 i = 0; i < count; ++i) {
+        sortDirections.push_back(Nth(pos, directions, i, ctx));
+        sortKeys.push_back(count == 1 ? key : Nth(pos, key, i, ctx));
+    }
+}
+
+TExprNode::TPtr StabilizeSort(const TExprNode& node, TExprContext& ctx) {
+    // Keep ties in input order whether Take is fused into the sort or executed separately.
+    const auto pos = node.Pos();
+    const auto dirIndex = node.ChildrenSize() - 2;
+    const auto item = ctx.NewArgument(pos, "item");
+    const auto key = ctx.NewCallable(pos, "Apply", {node.TailPtr(), Nth(pos, item, 1, ctx)});
+
+    TExprNode::TListType directions;
+    TExprNode::TListType keys;
+    AppendSortKey(node.ChildPtr(dirIndex), key, directions, keys, ctx);
+    directions.push_back(ctx.NewCallable(pos, "Bool", {ctx.NewAtom(pos, "true")}));
+    keys.push_back(Nth(pos, item, 0, ctx));
+
+    auto children = node.ChildrenList();
+    children[0] = ctx.NewCallable(pos, "ListEnumerate", {node.HeadPtr()});
+    children[dirIndex] = ctx.NewList(pos, std::move(directions));
+    children.back() = ctx.NewLambda(pos, ctx.NewArguments(pos, {item}), ctx.NewList(pos, std::move(keys)));
+    auto sorted = ctx.ChangeChildren(node, std::move(children));
+
+    auto pair = ctx.NewArgument(pos, "pair");
+    auto value = ctx.NewLambda(pos, ctx.NewArguments(pos, {pair}), Nth(pos, pair, 1, ctx));
+    return ctx.NewCallable(pos, "OrderedMap", {std::move(sorted), std::move(value)});
+}
+
+} // namespace
+
+TAstParseResult RewriteGeneratedColumnBindings(const TAstParseResult& ast) {
+    TAstParseResult rewritten;
+    if (auto* root = RewriteBindings(ast.Root, *ast.Pool); root != ast.Root) {
+        rewritten.Root = root;
+    }
+    return rewritten;
+}
+
+std::optional<TStatus> AnnotateGeneratedColumnBuiltin(const TExprNode& node, TExprNode::TPtr& output, TExprContext& ctx) {
+    const bool choose = node.IsCallable(ChooseMembers);
+    if (!choose && !node.IsCallable(ListFromTuple)) {
+        return std::nullopt;
+    }
+
+    const TStringBuf name = choose ? "ChooseMembers" : "ListFromTuple";
+    if (node.ChildrenSize() != (choose ? 2 : 1) || !node.Head().GetTypeAnn()) {
+        ctx.AddError(TIssue(ctx.GetPosition(node.Pos()), TStringBuilder() << "Invalid arguments to " << name));
+        return TStatus::Error;
+    }
+
+    const auto type = node.Head().GetTypeAnn();
+    const auto pos = node.Pos();
+    if (type->GetKind() == ETypeAnnotationKind::Null) {
+        output = node.HeadPtr();
+        return TStatus::Repeat;
+    }
+
+    const auto expand = [&](const TExprNode::TPtr& value, const TTypeAnnotationNode& type) {
+        return choose ? ChooseStructMembers(value, type, node.Tail(), ctx) : MakeTupleList(value, type, ctx);
+    };
+
+    if (type->GetKind() == ETypeAnnotationKind::Optional) {
+        auto item = ctx.NewArgument(pos, "value");
+        auto body = expand(item, *type->Cast<TOptionalExprType>()->GetItemType());
+        if (!body) {
+            return TStatus::Error;
+        }
+        auto lambda = ctx.NewLambda(pos, ctx.NewArguments(pos, {item}), std::move(body));
+        output = ctx.NewCallable(pos, "Map", {node.HeadPtr(), std::move(lambda)});
+    } else {
+        output = expand(node.HeadPtr(), *type);
+        if (!output) {
+            return TStatus::Error;
+        }
+    }
+    return TStatus::Repeat;
+}
+
+TStatus StabilizeGeneratedColumnSorts(TExprNode::TPtr& lambda, TExprContext& ctx) {
+    TNodeOnNodeOwnedMap replacements;
+    VisitExpr(lambda, [&](const TExprNode::TPtr& node) {
+        if (node->IsCallable({"Sort", "TopSort"})) {
+            replacements.emplace(node.Get(), StabilizeSort(*node, ctx));
+        }
+        return true;
+    });
+
+    if (replacements.empty()) {
+        return TStatus::Ok;
+    }
+
+    auto rewritten = lambda;
+    const auto status = RemapExpr(lambda, rewritten, replacements, ctx, TOptimizeExprSettings(nullptr));
+    if (status != TStatus::Error) {
+        lambda = std::move(rewritten);
+    }
+    return status;
+}
+
+} // namespace NYql

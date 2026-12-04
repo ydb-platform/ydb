@@ -65,19 +65,22 @@ bool IsReviewedCallable(const TExprNode& node) {
         "SafeCast", "StrictCast", "BitCast", "Convert", "Decimal", "DataType", "PgType", "NullType", "VoidType",
         "OptionalType", "ListType", "DictType", "TupleType", "StructType", "VariantType", "CallableType", "ResourceType",
         "TypeOf", "ListItemType", "DictKeyType", "DictPayloadType", "OptionalItemType", "TupleElementType",
-        "StructMemberType", "EnsureType", "EnsureConvertibleTo", "EnsureTupleSize",
+        "StructMemberType", "EnsureType", "EnsureConvertibleTo", "EnsureTupleSize", "FormatType",
 
         // Constructors, projections and local collections
         "AsTuple", "AsStruct", "AsStructUnordered", "AsList", "AsListMayWarn", "AsListStrict", "List",
         "AsDict", "AsDictMayWarn",
         "AsDictStrict", "Dict", "EmptyList", "EmptyDict", "AsSet", "AsSetMayWarn", "AsSetStrict",
         "Member", "Nth", "SqlAccess",
-        "Variant", "VariantItem", "Guess", "Visit", "AddMember", "ReplaceMember", "RemoveMember",
-        "ForceRemoveMember", "StructMembers", "StructUnion", "Length", "HasItems", "Lookup", "Contains",
+        "Variant", "VariantItem", "SqlVariantItem", "Guess", "Visit", "AsTagged", "Untag",
+        "AddMember", "ReplaceMember", "RemoveMember", "ForceRemoveMember", "StructMembers", "StructUnion",
+        "StructIntersection", "KqpGeneratedChooseMembers", "KqpGeneratedListFromTuple", "Length", "HasItems",
+        "Lookup", "Contains",
         "SqlBetween", "SqlIn", "ListMap", "ListFlatMap", "ListFilter", "Map", "FlatMap", "Filter",
         "ListSum", "ListAvg", "ListMin", "ListMax", "ListAny", "ListAll", "ListHas", "ListConcat",
         "ListFold", "ListFold1", "ListFoldMap", "ListFold1Map", "ListHead", "ListLast", "ListReverse",
-        "ListSkip", "ListTake", "ListSort", "ListTopSort", "ListTakeWhile", "ListSkipWhile", "ListTakeWhileInclusive",
+        "ListSkip", "ListTake", "ListSort", "ListTopSort", "ListTopSortAsc", "ListTopSortDesc",
+        "ListTakeWhile", "ListSkipWhile", "ListTakeWhileInclusive",
         "ListSkipWhileInclusive", "ListFromRange", "ListExtract", "ListZip", "ListZipAll", "ListEnumerate",
         "ListCollect", "ListNotNull", "ListFlatten", "ListUniqStable", "ListExtend", "ListExtendStrict", "ListUnionAll",
         "Append", "Prepend", "ToList", "ToOptional", "StablePickle",
@@ -139,7 +142,19 @@ const TTypeAnnotationNode* GetFirstUdfArgumentType(const TExprNode& udf) {
     return args.empty() ? nullptr : args.front().Type;
 }
 
-const TExprNode* GetParseJsonArgument(const TExprNode& call) {
+bool IsPlainDateType(const TTypeAnnotationNode* type) {
+    if (!type || RemoveOptionalType(type)->GetKind() != ETypeAnnotationKind::Data) {
+        return false;
+    }
+
+    const auto slot = RemoveOptionalType(type)->Cast<TDataExprType>()->GetSlot();
+    return slot == EDataSlot::Date || slot == EDataSlot::Datetime || slot == EDataSlot::Timestamp;
+}
+
+const TExprNode* GetDeferredUdfArgument(const TExprNode& call, TStringBuf name) {
+    if (name != "Yson2.ParseJson" && name != "DateTime2.Split") {
+        return nullptr;
+    }
     if (!call.IsCallable("SqlCall") || call.ChildrenSize() != 2 || !call.Tail().IsList()
         || call.Tail().ChildrenSize() != 1)
     {
@@ -147,7 +162,8 @@ const TExprNode* GetParseJsonArgument(const TExprNode& call) {
     }
 
     const auto& args = call.Tail().Head();
-    if (!args.IsCallable("PositionalArgs") || args.ChildrenSize() < 1 || args.ChildrenSize() > 2) {
+    const size_t maxArgs = name == "Yson2.ParseJson" ? 2 : 1;
+    if (!args.IsCallable("PositionalArgs") || args.ChildrenSize() < 1 || args.ChildrenSize() > maxArgs) {
         return nullptr;
     }
 
@@ -156,16 +172,19 @@ const TExprNode* GetParseJsonArgument(const TExprNode& call) {
 
 bool IsReviewedUdf(const TExprNode& node, TStringBuf name) {
     static const THashSet<TStringBuf> methods = {
-        "String.AsciiToLower", "String.AsciiToUpper", "Unicode.ToLower", "Unicode.ToUpper", "Unicode.GetLength",
+        "String.AsciiToLower", "String.AsciiToUpper", "String.Strip", "String.Reverse", "String.AsciiContainsIgnoreCase",
+        "Unicode.ToLower", "Unicode.ToUpper", "Unicode.GetLength", "Unicode.Reverse",
         "Digest.Crc32c", "Digest.Sha256", "Digest.Md5Hex", "Digest.CityHash",
-        "Math.IsFinite", "Math.IsNaN", "Math.IsInf", "Math.Sqrt",
-        "DateTime2.ToSeconds", "DateTime2.ToMilliseconds", "DateTime2.ToMicroseconds", "DateTime2.GetYear",
+        "Math.IsFinite", "Math.IsNaN", "Math.IsInf", "Math.Sqrt", "Math.Abs", "Math.Floor", "Math.Ceil",
+        "DateTime2.ToSeconds", "DateTime2.ToMilliseconds", "DateTime2.ToMicroseconds",
+        "DateTime2.GetYear", "DateTime2.GetMonth", "DateTime2.GetDayOfMonth",
         "Re2.IsValidRegexp",
         "Json2.Parse", "Json2.SqlExists", "Json2.JsonDocumentSqlExists", "Json2.DoubleAsJsonNode",
         "Json2.Utf8AsJsonNode", "Json2.BoolAsJsonNode", "Json2.JsonAsJsonNode",
         "Yson2.Lookup", "Yson2.Options", "Yson2.IsDict", "Yson2.IsList", "Yson2.IsEntity",
         "Yson2.IsString", "Yson2.IsBool", "Yson2.IsInt64", "Yson2.IsUint64", "Yson2.IsDouble",
         "Yson2.TryAsInt64", "Yson2.TryAsString", "Yson2.TryAsBool",
+        "Yson2.TryAsUint64", "Yson2.TryAsDouble", "Yson2.TryAsUtf8",
     };
 
     if (name == "Yson2.ParseJson") {
@@ -174,12 +193,7 @@ bool IsReviewedUdf(const TExprNode& node, TStringBuf name) {
     }
     if (name == "DateTime2.Split") {
         // Timezone conversion can move narrow dates outside the supported range.
-        const auto* type = GetFirstUdfArgumentType(node);
-        if (!type || type->GetKind() != ETypeAnnotationKind::Data) {
-            return false;
-        }
-        const auto slot = type->Cast<TDataExprType>()->GetSlot();
-        return slot == EDataSlot::Date || slot == EDataSlot::Datetime || slot == EDataSlot::Timestamp;
+        return IsPlainDateType(GetFirstUdfArgumentType(node));
     }
     return methods.contains(name);
 }
@@ -471,7 +485,7 @@ private:
             return true;
         }
 
-        return TypeChecks && name == "Yson2.ParseJson" && GetParseJsonArgument(node)
+        return TypeChecks && GetDeferredUdfArgument(node, name)
             && HasTrustedUdfBinding(node, name, Types) && TypeChecks->Defer(node);
     }
 
@@ -538,10 +552,6 @@ bool TRowExpressionTypeChecks::Defer(const TExprNode& call) {
     return inserted || it->second.CallId == call.UniqueId();
 }
 
-bool TRowExpressionTypeChecks::Empty() const {
-    return Sites.empty();
-}
-
 TRowExpressionFinding TRowExpressionTypeChecks::CheckCallable(const TExprNode& call) {
     if (!call.IsCallable("SqlCall") || !call.ChildrenSize()) {
         return {};
@@ -552,9 +562,11 @@ TRowExpressionFinding TRowExpressionTypeChecks::CheckCallable(const TExprNode& c
         return {};
     }
 
-    const auto* argument = GetParseJsonArgument(call);
-    if (!argument || !IsJsonType(argument->GetTypeAnn())) {
-        return {EResult::Unknown, &call, "UDF Yson2.ParseJson"};
+    const auto name = call.Head().Content();
+    const auto* argument = GetDeferredUdfArgument(call, name);
+    const auto* type = argument ? argument->GetTypeAnn().Get() : nullptr;
+    if (!(name == "Yson2.ParseJson" ? IsJsonType(type) : IsPlainDateType(type))) {
+        return {EResult::Unknown, &call, TStringBuilder() << "UDF " << name};
     }
 
     it->second.Checked = true;
@@ -564,7 +576,7 @@ TRowExpressionFinding TRowExpressionTypeChecks::CheckCallable(const TExprNode& c
 TRowExpressionFinding TRowExpressionTypeChecks::CheckComplete() const {
     for (const auto& [name, site] : Sites) {
         if (!site.Checked) {
-            return {EResult::Unknown, site.Name.Get(), "UDF Yson2.ParseJson"};
+            return {EResult::Unknown, site.Name.Get(), TStringBuilder() << "UDF " << site.Name->Content()};
         }
     }
     return {};

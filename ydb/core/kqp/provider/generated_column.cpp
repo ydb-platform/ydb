@@ -1,4 +1,5 @@
 #include "generated_column.h"
+#include "generated_column_rewrites.h"
 
 #include <ydb/core/kqp/sql/translator.h>
 
@@ -102,7 +103,8 @@ namespace {
 using namespace NNodes;
 
 TExprNode::TPtr CompileText(const TString& sqlText, TExprContext& ctx,
-    NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver)
+    NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver,
+    bool generated)
 {
     auto translationSettings = settingsBuilder.Build(ctx);
     translationSettings.Mode = NSQLTranslation::ESqlMode::LIMITED_VIEW;
@@ -117,9 +119,10 @@ TExprNode::TPtr CompileText(const TString& sqlText, TExprContext& ctx,
     if (!queryAst.IsOk()) {
         return nullptr;
     }
-
+    auto rewrittenAst = generated ? RewriteGeneratedColumnBindings(queryAst) : TAstParseResult{};
+    auto* root = rewrittenAst.Root ? rewrittenAst.Root : queryAst.Root;
     TExprNode::TPtr queryGraph;
-    if (!CompileExpr(*queryAst.Root, queryGraph, ctx, moduleResolver.get(), nullptr)) {
+    if (!CompileExpr(*root, queryGraph, ctx, moduleResolver.get(), nullptr)) {
         return nullptr;
     }
 
@@ -406,13 +409,13 @@ TExprNode::TPtr CompileScalarExpr(const TString& sqlText, const TDiagnostics& di
     TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder,
     const IModuleResolver::TPtr& moduleResolver)
 {
-    auto queryGraph = CompileText(sqlText, ctx, settingsBuilder, moduleResolver);
+    const bool isGenerated = IsGenerated(kind);
+    auto queryGraph = CompileText(sqlText, ctx, settingsBuilder, moduleResolver, isGenerated);
     if (!queryGraph) {
         ctx.AddError(TIssue(diagnostics.CompileFailure));
         return nullptr;
     }
 
-    const bool isGenerated = IsGenerated(kind);
     const ui32 expectedReads = isGenerated ? 1 : 0;
     auto checks = CollectFindings(queryGraph);
 

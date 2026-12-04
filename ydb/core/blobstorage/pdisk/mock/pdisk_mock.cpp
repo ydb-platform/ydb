@@ -344,22 +344,47 @@ struct TPDiskMockState::TImpl {
         }
     }
 
-    void ReleaseChunks(std::set<ui32>& chunks) {
-        if (ChunkNonces) {
-            for (TChunkIdx idx : chunks) {
-                ChunkNonces->Set(idx, 0);
+    void ReleaseBlock(const TString& block) {
+        const auto it = Blocks.find(block);
+        Y_VERIFY(it != Blocks.end() && it->second);
+        if (!--it->second) {
+            Blocks.erase(it);
+        }
+    }
+
+    void ClearChunk(TOwner& owner, TChunkIdx chunkIdx) {
+        if (const auto it = owner.ChunkData.find(chunkIdx); it != owner.ChunkData.end()) {
+            for (const auto& [blockIdx, block] : it->second.Blocks) {
+                ReleaseBlock(*block);
             }
+            owner.ChunkData.erase(it);
+        }
+        if (ChunkNonces) {
+            ChunkNonces->Set(chunkIdx, 0);
+        }
+    }
+
+    void ReleaseChunks(TOwner& owner, std::set<ui32>& chunks) {
+        for (const TChunkIdx idx : chunks) {
+            ClearChunk(owner, idx);
         }
         FreeChunks.merge(chunks);
     }
 
     void ResetOwnerReservedChunks(TOwner& owner) {
-        for (const TChunkIdx chunkIdx : owner.ReservedChunks) {
-            owner.ChunkData.erase(chunkIdx);
-        }
-
-        ReleaseChunks(owner.ReservedChunks);
+        ReleaseChunks(owner, owner.ReservedChunks);
         AdjustFreeChunks();
+    }
+
+    void SlayOwner(TOwner& owner) {
+        owner.Slain = true;
+        ReleaseChunks(owner, owner.ReservedChunks);
+        ReleaseChunks(owner, owner.CommittedChunks);
+        AdjustFreeChunks();
+        owner.Log.clear();
+        owner.LogDataSize = 0;
+        owner.LastLsn = 0;
+        owner.StartingPoints.clear();
     }
 
     void CommitChunk(TOwner& owner, TChunkIdx chunkIdx) {
@@ -372,10 +397,7 @@ struct TPDiskMockState::TImpl {
     void DeleteChunk(TOwner& owner, TChunkIdx chunkIdx) {
         const ui32 num = owner.ReservedChunks.erase(chunkIdx) + owner.CommittedChunks.erase(chunkIdx);
         Y_VERIFY(num);
-        owner.ChunkData.erase(chunkIdx);
-        if (ChunkNonces) {
-            ChunkNonces->Set(chunkIdx, 0);
-        }
+        ClearChunk(owner, chunkIdx);
         const bool inserted = FreeChunks.insert(chunkIdx).second;
         Y_ABORT_UNLESS(inserted);
 
@@ -503,6 +525,10 @@ void TPDiskMockState::SetCorruptedArea(ui32 chunkIdx, ui32 begin, ui32 end, bool
 
 bool TPDiskMockState::HasCorruptedArea(ui32 chunkIdx, ui32 begin, ui32 end) {
     return Impl->HasCorruptedArea(chunkIdx, begin, end);
+}
+
+size_t TPDiskMockState::GetNumStoredBlocks() const {
+    return Impl->Blocks.size();
 }
 
 std::set<ui32> TPDiskMockState::GetChunks() {
@@ -836,15 +862,7 @@ public:
                 found = true;
                 break;
             } else {
-                owner.Slain = true;
-                Impl.ReleaseChunks(owner.ReservedChunks);
-                Impl.ReleaseChunks(owner.CommittedChunks);
-                Impl.AdjustFreeChunks();
-                owner.ChunkData.clear();
-                owner.Log.clear();
-                owner.LogDataSize = 0;
-                owner.LastLsn = 0;
-                owner.StartingPoints.clear();
+                Impl.SlayOwner(owner);
                 DropCompactionBidders(ownerId);
                 found = true;
                 break;
@@ -1363,11 +1381,7 @@ public:
                             auto&& [it, inserted] = Impl.Blocks.try_emplace(std::move(currentBlock), 0);
                             ++it->second;
                             if (const TString *prev = std::exchange(chunk.Blocks[blockIdx++], &it->first)) {
-                                const auto it = Impl.Blocks.find(*prev);
-                                Y_VERIFY(it != Impl.Blocks.end());
-                                if (!--it->second) {
-                                    Impl.Blocks.erase(it);
-                                }
+                                Impl.ReleaseBlock(*prev);
                             }
                             currentBlock = {};
                         }
@@ -1473,11 +1487,7 @@ public:
                         ++it->second;
                         if (const TString *prev = std::exchange(chunk.Blocks[blockIdx++], &it->first)) {
                             Y_ABORT_UNLESS(prev->size() == Impl.SectorSize || prev->size() == Impl.AppendBlockSize);
-                            const auto it = Impl.Blocks.find(*prev);
-                            Y_VERIFY(it != Impl.Blocks.end());
-                            if (!--it->second) {
-                                Impl.Blocks.erase(it);
-                            }
+                            Impl.ReleaseBlock(*prev);
                         }
                         currentBlock = {};
                     }
@@ -1505,9 +1515,11 @@ public:
         if (it == Impl.Owners.end()) {
             res->Status = NKikimrProto::ALREADY;
             res->ErrorReason = "not found";
+            Send(ev->Sender, res.release());
+            return;
         }
 
-        auto owner = it->second;
+        auto& owner = it->second;
 
         if (owner.Slain) {
             res->Status = NKikimrProto::ALREADY; // already slain or not found
@@ -1517,15 +1529,7 @@ public:
             res->ErrorReason = TStringBuilder() << "Message OwnerRound# " << msg->OwnerRound << " actual OwnerRound# "
                 << owner.OwnerRound << " race detected";
         } else {
-            owner.Slain = true;
-            Impl.ReleaseChunks(owner.ReservedChunks);
-            Impl.ReleaseChunks(owner.CommittedChunks);
-            Impl.AdjustFreeChunks();
-            owner.ChunkData.clear();
-            owner.Log.clear();
-            owner.LogDataSize = 0;
-            owner.LastLsn = 0;
-            owner.StartingPoints.clear();
+            Impl.SlayOwner(owner);
             DropCompactionBidders(msg->Owner);
         }
 
@@ -1920,6 +1924,7 @@ public:
         Y_VERIFY(!State->Impl->FormatContext == !Impl.FormatContext);
         Impl.Blocks = State->Impl->Blocks;
         Impl.Owners = State->Impl->Owners;
+        Impl.AdjustRefs();
         Impl.PDiskGuid = State->Impl->PDiskGuid;
         Impl.CopyChunkNoncesFrom(*State->Impl);
         Impl.NextChunkNonce = State->Impl->NextChunkNonce;

@@ -773,11 +773,81 @@ Y_UNIT_TEST_SUITE(PDiskMockInterfaces) {
             return {res->Get()->ChunkIds.front(), nonce};
         }
 
+        void WriteBlock(TChunkIdx idx, char value) {
+            Send(new NPDisk::TEvChunkWrite(Owner, OwnerRound, idx, 0,
+                new NPDisk::TEvChunkWrite::TAlignedParts(TString(AppendBlockSize, value)), nullptr, true, 0));
+            UNIT_ASSERT_VALUES_EQUAL(Wait<NPDisk::TEvChunkWriteResult>()->Get()->Status, NKikimrProto::OK);
+        }
+
+        void Forget(TChunkIdx idx) {
+            Send(new NPDisk::TEvChunkForget(Owner, OwnerRound, {idx}));
+            UNIT_ASSERT_VALUES_EQUAL(Wait<NPDisk::TEvChunkForgetResult>()->Get()->Status, NKikimrProto::OK);
+        }
+
         ui32 GetFreeChunks() {
             Send(new NPDisk::TEvCheckSpace(Owner, OwnerRound));
             return Wait<NPDisk::TEvCheckSpaceResult>()->Get()->FreeChunks;
         }
     };
+
+    Y_UNIT_TEST(ForgetReleasesLastBlockReference) {
+        TMockOwner mock(false);
+        const auto first = mock.Reserve().first;
+        const auto second = mock.Reserve().first;
+        mock.WriteBlock(first, 'a');
+        mock.WriteBlock(second, 'a');
+        UNIT_ASSERT_VALUES_EQUAL(mock.State->GetNumStoredBlocks(), 1);
+        mock.Forget(first);
+        UNIT_ASSERT_VALUES_EQUAL(mock.State->GetNumStoredBlocks(), 1);
+        mock.WriteBlock(second, 'b');
+        UNIT_ASSERT_VALUES_EQUAL(mock.State->GetNumStoredBlocks(), 1);
+        mock.Forget(second);
+        UNIT_ASSERT_VALUES_EQUAL(mock.State->GetNumStoredBlocks(), 0);
+    }
+
+    Y_UNIT_TEST(NewRoundReleasesReservedBlocks) {
+        TMockOwner mock(false);
+        const auto committed = mock.Reserve().first;
+        const auto reserved = mock.Reserve().first;
+        mock.WriteBlock(committed, 'a');
+        mock.WriteBlock(reserved, 'b');
+        NPDisk::TCommitRecord commit;
+        commit.CommitChunks.push_back(committed);
+        mock.Send(new NPDisk::TEvLog(mock.Owner, mock.OwnerRound, TLogSignature(1),
+            commit, TRcBuf(), TLsnSeg(1, 1), nullptr));
+        UNIT_ASSERT_VALUES_EQUAL(mock.Wait<NPDisk::TEvLogResult>()->Get()->Status, NKikimrProto::OK);
+        mock.Send(new NPDisk::TEvYardInit(mock.OwnerRound + 1,
+            TVDiskID(TGroupId::FromValue(1), 1, 0, 0, 0), mock.Guid, mock.Edge));
+        UNIT_ASSERT_VALUES_EQUAL(mock.Wait<NPDisk::TEvYardInitResult>()->Get()->Status, NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(mock.State->GetNumStoredBlocks(), 1);
+        UNIT_ASSERT(mock.State->GetChunks() == std::set<ui32>{committed});
+    }
+
+    Y_UNIT_TEST(SlayReleasesOwnerBlocks) {
+        TMockOwner mock(false);
+        mock.WriteBlock(mock.Reserve().first, 'a');
+        mock.Send(new NPDisk::TEvSlay(TVDiskID(TGroupId::FromValue(1), 1, 0, 0, 0), mock.OwnerRound + 1, 1, 0));
+        UNIT_ASSERT_VALUES_EQUAL(mock.Wait<NPDisk::TEvSlayResult>()->Get()->Status, NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(mock.State->GetNumStoredBlocks(), 0);
+    }
+
+    Y_UNIT_TEST(HarakiriReleasesOwnerOnce) {
+        TMockOwner mock(false);
+        mock.WriteBlock(mock.Reserve().first, 'a');
+        mock.Send(new NPDisk::TEvHarakiri(mock.Owner, mock.OwnerRound + 1));
+        UNIT_ASSERT_VALUES_EQUAL(mock.Wait<NPDisk::TEvHarakiriResult>()->Get()->Status, NKikimrProto::OK);
+        UNIT_ASSERT(mock.State->GetChunks().empty());
+        UNIT_ASSERT_VALUES_EQUAL(mock.State->GetNumStoredBlocks(), 0);
+        mock.Send(new NPDisk::TEvHarakiri(mock.Owner, mock.OwnerRound + 1));
+        UNIT_ASSERT_VALUES_EQUAL(mock.Wait<NPDisk::TEvHarakiriResult>()->Get()->Status, NKikimrProto::ALREADY);
+    }
+
+    Y_UNIT_TEST(HarakiriReportsMissingOwner) {
+        TMockOwner mock(false);
+        mock.Send(new NPDisk::TEvHarakiri(mock.Owner + 1, mock.OwnerRound + 1));
+        const auto result = mock.Wait<NPDisk::TEvHarakiriResult>();
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::ALREADY);
+    }
 
     Y_UNIT_TEST(PlainMockHasNoFormatContext) {
         TMockOwner mock(false);

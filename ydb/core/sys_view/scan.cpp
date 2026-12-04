@@ -210,10 +210,27 @@ THolder<NActors::IActor> CreateSystemViewScanImpl(
     if (ranges.size() == 1) {
         return CreateSystemViewScanImpl(ownerId, scanId, database, sysViewInfo, tableId, tablePath, ranges[0].ToTableRange(),
                                     columns, std::move(userToken), reverse);
-    } else {
-        return MakeHolder<TSysViewRangesReader>(ownerId, scanId, database, sysViewInfo, tableId, tablePath, ranges,
-                                                columns, std::move(userToken), reverse);
     }
+
+    if (ranges.empty()) {
+        ESysViewType viewType{};
+        if (sysViewInfo) {
+            viewType = static_cast<ESysViewType>(sysViewInfo->GetType());
+        } else if (const auto* legacyType = Registry.SysViewTypesMap.FindPtr(tableId.SysViewInfo)) {
+            viewType = *legacyType;
+        }
+
+        if (viewType == ESysViewType::EAuthGroups || viewType == ESysViewType::EAuthGroupMembers) {
+            // Run the group scanner's administrator check with an interval that excludes every key.
+            const TCell minKey[] = {TCell()};
+            const TTableRange emptyRange(minKey, true, minKey, false);
+            return CreateSystemViewScanImpl(ownerId, scanId, database, sysViewInfo, tableId, tablePath, emptyRange,
+                columns, std::move(userToken), reverse);
+        }
+    }
+
+    return MakeHolder<TSysViewRangesReader>(ownerId, scanId, database, sysViewInfo, tableId, tablePath, std::move(ranges),
+        columns, std::move(userToken), reverse);
 }
 
 THolder<NActors::IActor> CreateSystemViewScanImpl(

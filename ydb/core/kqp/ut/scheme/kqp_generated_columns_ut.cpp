@@ -2020,6 +2020,133 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             "Decimal common type fix must be enabled");
     }
 
+    Y_UNIT_TEST_TWIN(GeneratedExpressionsIgnoreQueryWarningPolicy, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        const TString ddl = TStringBuilder() << R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL, a Int32 NOT NULL, b Uint32 NOT NULL,
+                g Int64 GENERATED ALWAYS AS (CAST(a + b AS Int64)) )" << mode << R"(,
+                PRIMARY KEY (k)
+            );
+        )";
+        TTestFixture fixture(ddl, "INSERT INTO TestTable (k, a, b) VALUES (1, -1, 2u);");
+        const TString pragma = R"(PRAGMA warning("error", "1107"); )";
+
+        fixture.Exec(pragma + "INSERT INTO TestTable (k, a, b) VALUES (2, -1, 2u);");
+        fixture.Check(pragma + "SELECT k FROM TestTable ORDER BY k;", "[[1];[2]]");
+        fixture.Check(pragma + "SELECT k, g FROM TestTable ORDER BY k;", "[[1;[1]];[2;[1]]]");
+        fixture.Rejects(pragma + "SELECT a + b FROM TestTable;", "Integral type implicit bitcast");
+    }
+
+    Y_UNIT_TEST(GeneratedSortTiesKeepInputOrder) {
+        TTestFixture fixture(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL,
+                head_value Int32 GENERATED ALWAYS AS (
+                    ListHead(ListTake(ListSort(AsList(k+2,k+4,k+6,k+8,k+10,k+12),
+                        ($x) -> { RETURN $x % 2; }), 1ul))
+                ) VIRTUAL,
+                shared Int32 GENERATED ALWAYS AS (
+                    (($key, $sorted) -> {
+                        RETURN IF($key > 100, ListLast($sorted), ListHead(ListTake($sorted, 1ul)));
+                    })(k, ListSort(AsList(k+2,k+4,k+6,k+8,k+10,k+12), ($x) -> { RETURN $x % 2; }))
+                ) VIRTUAL,
+                materialized Int32 GENERATED ALWAYS AS (
+                    ListHead(ListTake(ListSort(AsList(k+2,k+4,k+6,k+8,k+10,k+12),
+                        ($x) -> { RETURN $x % 2; }), 1ul))
+                ) STORED,
+                top Int32 GENERATED ALWAYS AS (
+                    ListHead(ListTopSortDesc(AsList(k+2,k+4,k+6,k+8,k+10,k+12), 1ul,
+                        ($x) -> { RETURN $x % 2; }))
+                ) STORED,
+                top_asc Int32 GENERATED ALWAYS AS (
+                    ListHead(ListTopSortAsc(AsList(k+2,k+4,k+6,k+8,k+10,k+12), 1ul,
+                        ($x) -> { RETURN $x % 2; }))
+                ) VIRTUAL,
+                tuple_directions Int32 GENERATED ALWAYS AS (
+                    ListHead(YQL::ListSort(AsList(k+2,k+4,k+1,k+3), AsTuple(FALSE,TRUE),
+                        ($x) -> { RETURN AsTuple($x % 2,$x % 2); }))
+                ) VIRTUAL,
+                PRIMARY KEY (k)
+            );
+        )", "INSERT INTO TestTable (k) VALUES (0), (1);");
+        fixture.Check("SELECT k, head_value FROM TestTable ORDER BY k;", "[[0;[2]];[1;[3]]]");
+        fixture.Check("SELECT k, head_value, shared, materialized, top, top_asc, tuple_directions FROM TestTable ORDER BY k;",
+            "[[0;[2];[2];[2];[2];[2];[1]];[1;[3];[3];[3];[3];[3];[3]]]");
+    }
+
+    Y_UNIT_TEST_TWIN(GeneratedVariantsAndProjectionsAreRowLocal, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        const TString ddl = TStringBuilder() << R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL, a Int32,
+                chosen Int32 GENERATED ALWAYS AS (ChooseMembers(AsStruct(k AS id, a AS value), ['id']).id) )" << mode << R"(,
+                chosen_optional Int32 GENERATED ALWAYS AS (
+                    ChooseMembers(Just(AsStruct(k AS id, a AS value)), AsList('value')).value
+                ) )" << mode << R"(,
+                from_tuple Int32 GENERATED ALWAYS AS (ListLast(ListFromTuple(AsTuple(k, COALESCE(a, 0))))) )" << mode << R"(,
+                intersected Int32 GENERATED ALWAYS AS (
+                    StructIntersection(AsStruct(a AS value, k AS id), AsStruct(Just(k) AS value)).value
+                ) )" << mode << R"(,
+                variant_value Int32 GENERATED ALWAYS AS (VariantItem(Variant(k, '0', VariantType(TupleType(Int32, Int32))))) )" << mode << R"(,
+                untagged Int32 GENERATED ALWAYS AS (Untag(AsTagged(k, 'id'), 'id')) )" << mode << R"(,
+                type_name Utf8 GENERATED ALWAYS AS (CAST(FormatType(TypeOf(k)) AS Utf8)) )" << mode << R"(,
+                PRIMARY KEY (k)
+            );
+        )";
+        TTestFixture fixture(ddl, "INSERT INTO TestTable (k, a) VALUES (1, 5), (2, NULL);");
+        fixture.Check(R"(
+            SELECT k, chosen, chosen_optional, from_tuple, intersected, variant_value, untagged, type_name
+            FROM TestTable ORDER BY k;
+        )", R"([[1;[1];[5];[5];[5];[1];[1];["Int32"]];[2;[2];#;[0];#;[2];[2];["Int32"]]])");
+
+        fixture.Rejects(TStringBuilder() << R"(
+            CREATE TABLE BadIntersection (
+                k Int32 NOT NULL, a Int32,
+                g Int32 GENERATED ALWAYS AS (
+                    StructIntersection(AsStruct(a AS value), AsStruct(k AS value)).value
+                ) )" << mode << R"(,
+                PRIMARY KEY (k)
+            );
+        )", "an operation that can raise an error: Unwrap");
+    }
+
+    Y_UNIT_TEST_TWIN(GeneratedMoreStaticUdfsAreRowLocal, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        const TString ddl = TStringBuilder() << R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL, ts Timestamp, s String, u Utf8, dc Double, j Json,
+                year Uint16 GENERATED ALWAYS AS (DateTime::GetYear(DateTime::Split(ts))) )" << mode << R"(,
+                month Uint8 GENERATED ALWAYS AS (DateTime::GetMonth(ts)) )" << mode << R"(,
+                day Uint8 GENERATED ALWAYS AS (DateTime::GetDayOfMonth(ts)) )" << mode << R"(,
+                trimmed String GENERATED ALWAYS AS (String::Strip(s)) )" << mode << R"(,
+                contains Bool GENERATED ALWAYS AS (String::AsciiContainsIgnoreCase(s, 'Be')) )" << mode << R"(,
+                reversed Utf8 GENERATED ALWAYS AS (Unicode::Reverse(u)) )" << mode << R"(,
+                bytes_reversed String GENERATED ALWAYS AS (String::Reverse(s)) )" << mode << R"(,
+                rounded Double GENERATED ALWAYS AS (Math::Floor(dc) + Math::Ceil(dc) + Math::Abs(dc)) )" << mode << R"(,
+                parsed_u Uint64 GENERATED ALWAYS AS (Yson::TryAsUint64(Yson2::ParseJson(j))) )" << mode << R"(,
+                parsed_d Double GENERATED ALWAYS AS (Yson::TryAsDouble(Yson2::ParseJson(j))) )" << mode << R"(,
+                parsed_s Utf8 GENERATED ALWAYS AS (Yson::TryAsUtf8(Yson2::ParseJson(j))) )" << mode << R"(,
+                PRIMARY KEY (k)
+            );
+        )";
+        TTestFixture fixture(ddl, R"(
+            INSERT INTO TestTable (k, ts, s, u, dc, j) VALUES
+                (1, Timestamp('2001-02-03T00:00:00Z'), ' aBe ', 'ёж'u, -1.5, Json(@@"test"@@)),
+                (2, NULL, NULL, NULL, NULL, Json('18446744073709551615')),
+                (3, NULL, NULL, NULL, NULL, Json('1.5'));
+        )");
+        fixture.Check(R"(
+            SELECT k, year, month, day, trimmed, contains, reversed, bytes_reversed,
+                CAST(rounded AS String), parsed_u, CAST(parsed_d AS String), parsed_s
+            FROM TestTable ORDER BY k;
+        )", R"([
+            [1;[2001u];[2u];[3u];["aBe"];[%true];["жё"];[" eBa "];["-1.5"];#;#;["test"]];
+            [2;#;#;#;#;[%false];#;#;#;[18446744073709551615u];#;#];
+            [3;#;#;#;#;[%false];#;#;#;#;["1.5"];#]
+        ])");
+    }
+
     Y_UNIT_TEST_TWIN(JsonQueryRejectsPotentiallyNonFinitePassingValues, Stored) {
         const char* mode = Stored ? "STORED" : "VIRTUAL";
         std::vector<std::pair<std::string, TString>> cases;

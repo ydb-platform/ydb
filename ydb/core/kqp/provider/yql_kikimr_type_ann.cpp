@@ -1,4 +1,5 @@
 #include "generated_column.h"
+#include "generated_column_rewrites.h"
 #include "row_expression_determinism.h"
 #include "yql_kikimr_provider_impl.h"
 #include "yql_kikimr_settings.h"
@@ -278,7 +279,7 @@ TColumnExpressionBatch CollectDefaultExpressions(const TKikimrTableDescription& 
 }
 
 bool AnnotateGeneratedColumn(TExprNode::TPtr& lambda, TExprContext& ctx, TTypeAnnotationContext& typeCtx,
-    bool disablePgCompatibility, NKikimr::NKqp::TKqpCallableValidator validateCallable = {})
+    bool disablePgCompatibility, TRowExpressionTypeChecks* typeChecks = nullptr, TStringBuf columnName = {})
 {
     const auto previousMode = typeCtx.GetDecimalConversionMode();
     typeCtx.UpdateDecimalConversionMode(EDecimalConversionMode::WithCommonTypeFixup);
@@ -286,8 +287,15 @@ bool AnnotateGeneratedColumn(TExprNode::TPtr& lambda, TExprContext& ctx, TTypeAn
         typeCtx.UpdateDecimalConversionMode(previousMode);
     };
 
-    return NKikimr::NKqp::InstantAnnotateKqpTypes(lambda, ctx, typeCtx, disablePgCompatibility,
-        std::move(validateCallable));
+    auto annotate = [&](const TExprNode& node, TExprNode::TPtr& output, TExprContext& ctx)
+        -> std::optional<IGraphTransformer::TStatus>
+    {
+        if (typeChecks && !ReportGeneratedColumnDeterminism(typeChecks->CheckCallable(node), columnName, ctx)) {
+            return IGraphTransformer::TStatus::Error;
+        }
+        return AnnotateGeneratedColumnBuiltin(node, output, ctx);
+    };
+    return NKikimr::NKqp::InstantAnnotateKqpTypes(lambda, ctx, typeCtx, disablePgCompatibility, annotate);
 }
 
 IGraphTransformer::TStatus CoerceColumnLambdaToColumnType(TExprNode::TPtr& lambda, const TTypeAnnotationNode* rowType,
@@ -299,9 +307,14 @@ IGraphTransformer::TStatus CoerceColumnLambdaToColumnType(TExprNode::TPtr& lambd
     }
 
     const bool generated = column.DefaultExpression->IsGenerated();
-    // Keep the inferred casts when the outer query uses legacy decimal semantics.
-    const bool keepDecimalCoercions = generated
-        && typeCtx.GetDecimalConversionMode() != EDecimalConversionMode::WithCommonTypeFixup;
+    if (generated) {
+        ctx.IssueManager.Mute(true);
+    }
+    Y_DEFER {
+        if (generated) {
+            ctx.IssueManager.Unmute();
+        }
+    };
 
     auto probe = ctx.DeepCopyLambda(*lambda);
     if (!UpdateLambdaAllArgumentsTypes(probe, {rowType}, ctx)) {
@@ -319,7 +332,7 @@ IGraphTransformer::TStatus CoerceColumnLambdaToColumnType(TExprNode::TPtr& lambd
     // Keep the existing GENERATED coercion, whose consumers handle the optional wrapper.
     if (IsSameAnnotation(generated ? RemoveOptionality(columnType) : columnType,
             generated ? RemoveOptionality(*probe->GetTypeAnn()) : *probe->GetTypeAnn())) {
-        if (keepDecimalCoercions) {
+        if (generated) {
             lambda = std::move(probe);
         }
         return IGraphTransformer::TStatus::Ok;
@@ -334,7 +347,7 @@ IGraphTransformer::TStatus CoerceColumnLambdaToColumnType(TExprNode::TPtr& lambd
 
     if (converted != probe->TailPtr()) {
         lambda = ctx.NewLambda(probe->Pos(), probe->HeadPtr(), std::move(converted));
-    } else if (keepDecimalCoercions) {
+    } else if (generated) {
         lambda = std::move(probe);
     }
 
@@ -358,6 +371,9 @@ IGraphTransformer::TStatus PrepareAndStoreGeneratedLambdas(TKikimrTableDescripti
             if (status != IGraphTransformer::TStatus::Ok) {
                 return status;
             }
+        }
+        if (StabilizeGeneratedColumnSorts(lambda, ctx) == IGraphTransformer::TStatus::Error) {
+            return IGraphTransformer::TStatus::Error;
         }
 
         table.DefaultExpressionLambdas.emplace(batch.ColumnNames[i], std::move(lambda));
@@ -1097,14 +1113,8 @@ namespace {
                 return IGraphTransformer::TStatus::Error;
             }
 
-            NKikimr::NKqp::TKqpCallableValidator validateCallable;
-            if (!typeChecks.Empty()) {
-                validateCallable = [&typeChecks, &columnName](const TExprNode& node, TExprContext& annotationCtx) {
-                    return ReportGeneratedColumnDeterminism(typeChecks.CheckCallable(node), columnName, annotationCtx);
-                };
-            }
             if (!AnnotateGeneratedColumn(lambda, ctx, typeCtx,
-                sessionCtx.Config().FeatureFlags.GetDisablePgCompatibility(), std::move(validateCallable))
+                sessionCtx.Config().FeatureFlags.GetDisablePgCompatibility(), &typeChecks, columnName)
                 || !ReportGeneratedColumnDeterminism(typeChecks.CheckComplete(), columnName, ctx))
             {
                 return IGraphTransformer::TStatus::Error;

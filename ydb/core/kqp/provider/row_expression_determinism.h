@@ -23,7 +23,6 @@ struct TRowExpressionFinding {
 class TRowExpressionTypeChecks {
 public:
     bool Defer(const TExprNode& call);
-    bool Empty() const;
     TRowExpressionFinding CheckCallable(const TExprNode& call);
     TRowExpressionFinding CheckComplete() const;
 

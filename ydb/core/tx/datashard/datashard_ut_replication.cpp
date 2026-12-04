@@ -733,8 +733,8 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
             request->Record.MutableChanges(0)->SetWriteTxId(123);
             runtime.SendToPipe(shards1.at(0), sender, request.Release(), 0, GetPipeConfigWithRetries());
             const auto applied = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvApplyReplicationChangesResult>(sender);
-            UNIT_ASSERT_VALUES_EQUAL(applied->Get()->Record.GetStatus(),
-                NKikimrTxDataShard::TEvApplyReplicationChangesResult::STATUS_OK);
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(applied->Get()->Record.GetStatus()),
+                static_cast<ui32>(NKikimrTxDataShard::TEvApplyReplicationChangesResult::STATUS_OK));
         }
         UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"), "");
         UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-2"), "");

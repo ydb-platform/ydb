@@ -37,7 +37,8 @@ void CollectColumnRefs(const TExprNode& body, const TExprNode* rowArg, THashSet<
 // Compiles the stored SQL text of a GENERATED column into a normalized
 // `(lambda '(row) <expr>)` whose single argument is the table row.
 TExprNode::TPtr CompileGeneratedExpr(const TString& sqlText, const TString& columnName, TExprContext& ctx,
-    NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver);
+    NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver,
+    const TPosition& expressionPosition = {});
 
 // Compiles an assembled GENERATED query into one row lambda per column, in columnNames order.
 TMaybe<TVector<TExprNode::TPtr>> CompileGeneratedExprs(const TString& sqlText, TConstArrayRef<TString> columnNames, TExprContext& ctx,

@@ -868,8 +868,7 @@ namespace {
         return true;
     }
 
-    // Find the SQL text captured alongside a default constraint.
-    const TExprNode* FindDefaultSourceConstraint(const TExprList& columnTuple) {
+    const TExprNode* FindColumnConstraintValue(const TExprList& columnTuple, TStringBuf name) {
         if (columnTuple.Size() <= 2) {
             return nullptr;
         }
@@ -885,14 +884,18 @@ namespace {
         }
 
         for (const auto& item : constraintList.Cast()) {
-            if (item.Name().Value() != "defaultSource" || !item.Value().IsValid()) {
-                continue;
+            if (item.Name().Value() == name && item.Value().IsValid()) {
+                return &item.Value().Cast().Ref();
             }
+        }
 
-            const TExprNode& source = item.Value().Cast().Ref();
-            if (source.ChildrenSize() == 2 && source.Child(0)->IsAtom() && source.Child(1)->IsAtom()) {
-                return &source;
-            }
+        return nullptr;
+    }
+
+    const TExprNode* FindDefaultSourceConstraint(const TExprList& columnTuple) {
+        const auto* source = FindColumnConstraintValue(columnTuple, "defaultSource");
+        if (source && source->ChildrenSize() == 2 && source->Child(0)->IsAtom() && source->Child(1)->IsAtom()) {
+            return source;
         }
 
         return nullptr;
@@ -1028,7 +1031,10 @@ namespace {
 
             // CREATE metadata can outlive ctx in asynchronous gateway callbacks.
             // Keep the validation lambda local; persist only its text and dependencies.
-            auto lambda = CompileGeneratedExpr(generatedQuery, columnName, ctx, settingsBuilder, typeCtx.Modules);
+            const auto* generated = FindColumnConstraintValue(columnTuple, "generated");
+            YQL_ENSURE(generated && generated->ChildrenSize() >= 3);
+            const auto expressionPosition = ctx.GetPosition(generated->Child(1)->Pos());
+            auto lambda = CompileGeneratedExpr(generatedQuery, columnName, ctx, settingsBuilder, typeCtx.Modules, expressionPosition);
             if (!lambda) {
                 return IGraphTransformer::TStatus::Error;
             }

@@ -52,10 +52,10 @@ bool IsReviewedCallable(const TExprNode& node) {
         "<", "<=", ">", ">=", "==", "!=", "Less", "LessOrEqual", "Greater", "GreaterOrEqual",
         "Equals", "NotEquals", "AggrEquals", "AggrNotEquals", "IsDistinctFrom", "IsNotDistinctFrom",
         "And", "Or", "Xor", "Not", "Min", "Max", "Concat", "SqlConcat", "Substring", "Size",
-        "StartsWith", "EndsWith", "StringContains", "ToBytes", "FromBytes",
+        "StartsWith", "EndsWith", "StringContains", "ByteAt", "Find", "ToBytes", "FromBytes",
 
         // Optional values, casts and type descriptors
-        "If", "IfStrict", "IfPresent", "Exists", "Coalesce", "Unwrap", "Just", "Nothing", "Null", "Void",
+        "If", "IfStrict", "IfPresent", "Exists", "Coalesce", "NullIf", "Unwrap", "Just", "Nothing", "Null", "Void",
         "SafeCast", "StrictCast", "BitCast", "Convert", "Decimal", "DataType", "PgType", "NullType", "VoidType",
         "OptionalType", "ListType", "DictType", "TupleType", "StructType", "VariantType", "CallableType", "ResourceType",
         "TypeOf", "ListItemType", "DictKeyType", "DictPayloadType", "OptionalItemType", "TupleElementType",
@@ -67,7 +67,7 @@ bool IsReviewedCallable(const TExprNode& node) {
         "AsDictStrict", "Dict", "EmptyList", "EmptyDict", "AsSet", "AsSetMayWarn", "AsSetStrict",
         "Member", "Nth", "SqlAccess",
         "Variant", "VariantItem", "Guess", "Visit", "AddMember", "ReplaceMember", "RemoveMember",
-        "ForceRemoveMember", "StructMembers", "Length", "HasItems", "Lookup", "Contains", "SqlIn",
+        "ForceRemoveMember", "StructMembers", "Length", "HasItems", "Lookup", "Contains",
         "SqlBetween", "ListMap", "ListFlatMap", "ListFilter", "Map", "FlatMap", "Filter",
         "ListSum", "ListAvg", "ListMin", "ListMax", "ListAny", "ListAll", "ListHas", "ListConcat",
         "ListFold", "ListFold1", "ListFoldMap", "ListFold1Map", "ListHead", "ListLast", "ListReverse",
@@ -151,8 +151,7 @@ bool HasUnreviewedPgOverload(const TExprNode& node) {
     }
 
     if (!NNodes::TCoCompare::Match(&node) && !node.IsCallable({"Min", "Max", "AggrMin", "AggrMax",
-        "SqlIn", "ListHas", "Contains", "Lookup", "ToDict", "Dict", "AsDict", "Sort", "Top", "TopSort",
-        "ListUniqStable"}))
+        "ListHas", "Contains", "Lookup", "ToDict", "Dict", "AsDict", "Sort", "Top", "TopSort", "UniqStable"}))
     {
         return false;
     }
@@ -259,6 +258,10 @@ private:
         if (Finding.Result == EResult::ContainsNonRepeatableOperation || (!application && !scope.Visited.insert(&node).second)
             || IsColumnReference(node, &RowArg))
         {
+            return;
+        }
+
+        if (node.IsCallable("TypeOf") && node.ChildrenSize() == 1) {
             return;
         }
 

@@ -470,7 +470,7 @@ INode::TPtr CreateEncodingsListSettings(const TVector<TEncoding>& columnEncoding
 INode::TPtr CreateGeneratedValue(const TGeneratedColumn& generated, TPosition pos, const INode& node) {
     const ui32 flags = NYql::TAstNodeFlags::ArbitraryContent | NYql::TAstNodeFlags::UnstableFormat;
     auto contextText = BuildQuotedAtom(pos, generated.ContextPrefix, flags);
-    auto exprText = BuildQuotedAtom(pos, generated.ExprBody, flags);
+    auto exprText = BuildQuotedAtom(generated.ExprPosition, generated.ExprBody, flags);
     return node.Q(node.Y(contextText, exprText, node.Q(generated.Stored ? "stored" : "virtual")));
 }
 

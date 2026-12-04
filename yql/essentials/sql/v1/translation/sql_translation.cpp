@@ -1923,6 +1923,7 @@ TMaybe<TColumnOptions> ColumnOptions(const TRule_column_schema& node, TSqlTransl
                     generated = TGeneratedColumn{
                         .ContextPrefix = std::move(contextPrefix),
                         .ExprBody = std::move(exprBody),
+                        .ExprPosition = ctx.Context().Position(opt.GetRule_expr4()),
                         .Stored = generatedStored,
                     };
 

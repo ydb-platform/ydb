@@ -43,6 +43,10 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
 
     static constexpr TDuration MAX_TIMEOUT = TDuration::Minutes(5);
 
+    static bool IsStoredGenerated(const TSysTables::TTableColumnInfo& column) {
+        return column.IsDefaultFromExpression() && column.DefaultExpression->IsGenerated() && column.DefaultExpression->Stored;
+    }
+
     static TVector<NScheme::TTypeInfo> MakeKeyColumnTypes(const TNavigate::TEntry& entry) {
         TVector<NScheme::TTypeInfo> result;
 
@@ -169,9 +173,7 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
         }
 
         for (const auto& [_, column] : entry.Columns) {
-            if (column.IsBuildInProgress && column.IsDefaultFromExpression()
-                && column.DefaultExpression->IsGenerated() && column.DefaultExpression->Stored)
-            {
+            if (column.IsBuildInProgress && IsStoredGenerated(column)) {
                 return Reply(StatusIds::SCHEME_ERROR, TIssuesIds::DEFAULT_ERROR,
                     TStringBuilder() << "Cannot import data while generated column '" << column.Name << "' is being built");
             }
@@ -304,9 +306,7 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
         }
 
         for (const auto& [name, column] : Columns) {
-            if (column.IsDefaultFromExpression() && column.DefaultExpression->IsGenerated()
-                && column.DefaultExpression->Stored && !importedColumnIds.contains(column.Id))
-            {
+            if (IsStoredGenerated(column) && !importedColumnIds.contains(column.Id)) {
                 Reply(StatusIds::BAD_REQUEST, TIssuesIds::DEFAULT_ERROR,
                     TStringBuilder() << "Missing STORED generated column '" << name << "' in imported data");
                 return false;

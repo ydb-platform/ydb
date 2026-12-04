@@ -160,6 +160,13 @@ void TDBGFixture::CompleteConnectionsAndListPBuffers(
     dbg->DoListPBuffers(THostMask::MakeAll(dbg->Connections.GetSlotCount()));
 }
 
+void TDBGFixture::HandleBlockedGeneration(
+    const std::shared_ptr<TDirectBlockGroup>& dbg,
+    THostIndex hostIndex)
+{
+    dbg->HandleBlockedGeneration(hostIndex, "test");
+}
+
 void TDBGFixture::WaitDirtyMapReady(
     const TExecutorPtr& executor,
     const std::shared_ptr<TVChunk>& vchunk)

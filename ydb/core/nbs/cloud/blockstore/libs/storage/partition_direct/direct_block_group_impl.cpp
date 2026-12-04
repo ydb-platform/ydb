@@ -1982,6 +1982,11 @@ TString TDirectBlockGroup::ValidateRemoveHost(THostIndex hostIndex) const
         }
     }
 
+    // Before the restore is published the drain check below sees no records.
+    if (!RestoredPBuffersPromise.HasValue()) {
+        return "the PBuffer restore is not finished";
+    }
+
     if (GetPBuffersUsage(hostIndex).Size != 0) {
         return "the removed host's pbuffer is not drained";
     }
@@ -1992,17 +1997,16 @@ TString TDirectBlockGroup::ValidateRemoveHost(THostIndex hostIndex) const
 void TDirectBlockGroup::DoListPBuffers(THostMask hosts)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+
+    if (BlockedGenerationDetected) {
+        return;   // the tablet generation is stale, suicide in progress
+    }
+
     THostMask hostsToList;
     for (const auto host: hosts) {
         if (!Connections.IsSlotDead(host)) {
             hostsToList.Set(host);
         }
-    }
-
-    // Every host that is left to list has been removed from the group.
-    if (hostsToList.Empty()) {
-        RestoredPBuffersPromise.SetValue();
-        return;
     }
 
     auto restoreExecutor = std::make_shared<TRestoreRequestExecutor>(
@@ -2029,6 +2033,10 @@ void TDirectBlockGroup::OnPBuffersListed(
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
+    if (BlockedGenerationDetected) {
+        return;   // the tablet generation is stale, suicide in progress
+    }
+
     for (const auto& [hostIndex, metaVector]: response.ListOk) {
         for (const auto& meta: metaVector) {
             RestoredPBuffers[meta.VChunkIndex].Meta.push_back(
@@ -2049,10 +2057,6 @@ void TDirectBlockGroup::OnPBuffersListed(
         "%s PBuffer list failed on %s",
         LogTitle.GetWithTime().c_str(),
         response.ListFailed.Print().c_str());
-
-    if (BlockedGenerationDetected) {
-        return;   // the tablet generation is stale, suicide in progress
-    }
 
     // A failed list may hide a copy, so the list is published only after the
     // failed hosts answer.

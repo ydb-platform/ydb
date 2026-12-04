@@ -202,7 +202,10 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
         auto transport = std::make_shared<TStorageTransportMock>();
         const auto pbuffers = transport->GetPBufferIds();
 
+        const TPBufferKey firstKey{.Generation = 1, .Lsn = 16};
         const TPBufferKey key{.Generation = 1, .Lsn = 17};
+        transport->ListResponsesByPBufferId[pbuffers.front()] =
+            MakeFuture(TStorageTransportMock::MakeListing({firstKey}));
         auto failedListPromise = NewPromise<TListPersistentBufferResult>();
         transport->ListResponsesByPBufferId[pbuffers.back()] =
             failedListPromise.GetFuture();
@@ -244,27 +247,30 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
 
         retriedListPromise.SetValue(TStorageTransportMock::MakeListing({key}));
         const auto response = WaitFuture(executor, restored, WaitTimeout);
-        UNIT_ASSERT_VALUES_EQUAL(1, response.Meta.size());
+
+        // The record of the first attempt is kept next to the retried one.
+        UNIT_ASSERT_VALUES_EQUAL(2, response.Meta.size());
+        UNIT_ASSERT_VALUES_EQUAL(
+            0u,
+            static_cast<ui32>(response.Meta[0].HostIndex));
+        UNIT_ASSERT_VALUES_EQUAL(firstKey.Lsn, response.Meta[0].PBufferKey.Lsn);
         UNIT_ASSERT_VALUES_EQUAL(
             4u,
-            static_cast<ui32>(response.Meta[0].HostIndex));
-        UNIT_ASSERT_VALUES_EQUAL(key.Lsn, response.Meta[0].PBufferKey.Lsn);
+            static_cast<ui32>(response.Meta[1].HostIndex));
+        UNIT_ASSERT_VALUES_EQUAL(key.Lsn, response.Meta[1].PBufferKey.Lsn);
     }
 
-    Y_UNIT_TEST_F(ShouldNotListRemovedFailedHostAgainOnStartup, TDBGFixture)
+    Y_UNIT_TEST_F(ShouldNotListAgainAfterBlockedGeneration, TDBGFixture)
     {
-        constexpr ui32 hostCount = DirectBlockGroupHostCount + 1;
-
         auto executor = MakeExecutor();
         auto transport = std::make_shared<TStorageTransportMock>();
-        const auto ddisks = MakeDDiskIds(100, hostCount);
-        const auto pbuffers = MakeDDiskIds(200, hostCount);
+        const auto pbuffers = transport->GetPBufferIds();
 
-        auto firstListPromise = NewPromise<TListPersistentBufferResult>();
-        transport->ListResponsesByPBufferId[pbuffers[4]] =
-            firstListPromise.GetFuture();
+        auto failedListPromise = NewPromise<TListPersistentBufferResult>();
+        transport->ListResponsesByPBufferId[pbuffers.back()] =
+            failedListPromise.GetFuture();
 
-        auto dbg = MakeDirectBlockGroup(executor, transport, ddisks, pbuffers);
+        auto dbg = MakeDirectBlockGroup(executor, transport);
         WaitReady(
             executor,
             RunAndGetInitialReady(dbg, false /* dropScheduledCallbacks */));
@@ -274,40 +280,77 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
                             [dbg] { return dbg->RestoreDBGPBuffers(0); })
                             .GetValue(WaitTimeout);
 
-        // Arm the second list of the host before the first one fails.
-        auto secondListPromise = NewPromise<TListPersistentBufferResult>();
-        transport->ListResponsesByPBufferId[pbuffers[4]] =
-            secondListPromise.GetFuture();
-
-        TListPersistentBufferResult failedList;
-        failedList.SetStatus(NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR);
-        firstListPromise.SetValue(failedList);
-
-        // Drain the failed list (queues the retry), then the retry itself.
-        DrainExecutor(executor);
-        DrainExecutor(executor);
-        UNIT_ASSERT_VALUES_EQUAL(false, restored.HasValue());
-
-        // The host is removed while its second list is in flight.
+        // A newer tablet generation blocks this one while a list is failing.
         RunOnExecutor(
             executor,
             [dbg]
             {
-                dbg->OnRemoveHostSucceeded(4, 1);
+                TDBGFixture::HandleBlockedGeneration(dbg, 0);
                 return true;
             })
             .GetValue(WaitTimeout);
-        secondListPromise.SetValue(failedList);
 
-        // Nobody is left to ask, so the list is published without the host.
-        const auto response = WaitFuture(executor, restored, WaitTimeout);
-        UNIT_ASSERT_VALUES_EQUAL(0, response.Meta.size());
+        TListPersistentBufferResult failedList;
+        failedList.SetStatus(NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR);
+        failedListPromise.SetValue(std::move(failedList));
+        DrainExecutor(executor);
+        DrainExecutor(executor);
+
+        // The stale tablet neither asks the host again nor publishes.
+        UNIT_ASSERT_VALUES_EQUAL(false, restored.HasValue());
         const auto requested =
             RunOnExecutor(
                 executor,
                 [transport] { return transport->RequestedPBufferIds; })
                 .GetValue(WaitTimeout);
-        UNIT_ASSERT_VALUES_EQUAL(pbuffers.size() + 1, requested.size());
+        UNIT_ASSERT_VALUES_EQUAL(pbuffers.size(), requested.size());
+    }
+
+    // Before the restore is published the dirty maps are empty, so the drain
+    // check cannot see the host's records and the removal is refused.
+    Y_UNIT_TEST_F(ShouldRejectRemoveHostUntilPBuffersRestored, TDBGFixture)
+    {
+        constexpr ui32 grownHostCount = DirectBlockGroupHostCount + 1;
+
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        const auto ddisks = MakeDDiskIds(100, grownHostCount);
+        const auto pbuffers = MakeDDiskIds(200, grownHostCount);
+
+        auto listPromise = NewPromise<TListPersistentBufferResult>();
+        transport->ListResponsesByPBufferId[pbuffers.back()] =
+            listPromise.GetFuture();
+
+        auto dbg = MakeDirectBlockGroup(executor, transport, ddisks, pbuffers);
+        WaitReady(executor, RunAndGetInitialReady(dbg));
+
+        auto restored = RunOnExecutor(
+                            executor,
+                            [dbg] { return dbg->RestoreDBGPBuffers(0); })
+                            .GetValue(WaitTimeout);
+
+        RunOnExecutor(
+            executor,
+            [dbg]
+            {
+                dbg->QueryRemoveHost(2);
+                return true;
+            })
+            .GetValue(WaitTimeout);
+        UNIT_ASSERT_VALUES_EQUAL(0u, Service->RemoveHostRequests.size());
+
+        listPromise.SetValue(TStorageTransportMock::MakeListing({}));
+        WaitFuture(executor, restored, WaitTimeout);
+
+        RunOnExecutor(
+            executor,
+            [dbg]
+            {
+                dbg->QueryRemoveHost(2);
+                return true;
+            })
+            .GetValue(WaitTimeout);
+        UNIT_ASSERT_VALUES_EQUAL(1u, Service->RemoveHostRequests.size());
     }
 
     Y_UNIT_TEST_F(ShouldSkipRemovedSlotWhenRestoringPBuffers, TDBGFixture)
@@ -2323,6 +2366,15 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
         auto initialReady = RunAndGetInitialReady(dbg);
         WaitReady(executor, initialReady);
 
+        // A host is removed only after the PBuffer restore is published.
+        WaitFuture(
+            executor,
+            RunOnExecutor(
+                executor,
+                [dbg] { return dbg->RestoreDBGPBuffers(0); })
+                .GetValue(WaitTimeout),
+            WaitTimeout);
+
         auto config = TVChunkConfig::MakeDefault(
             100,
             grownHostCount,
@@ -2381,6 +2433,15 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
 
         auto initialReady = RunAndGetInitialReady(dbg);
         WaitReady(executor, initialReady);
+
+        // A host is removed only after the PBuffer restore is published.
+        WaitFuture(
+            executor,
+            RunOnExecutor(
+                executor,
+                [dbg] { return dbg->RestoreDBGPBuffers(0); })
+                .GetValue(WaitTimeout),
+            WaitTimeout);
 
         auto config =
             TVChunkConfig::MakeDefault(0, grownHostCount, DefaultPrimaryCount);

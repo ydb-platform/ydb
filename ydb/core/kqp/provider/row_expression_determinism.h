@@ -4,6 +4,7 @@
 #include <yql/essentials/core/yql_graph_transformer.h>
 
 #include <optional>
+#include <unordered_set>
 
 namespace NYql {
 
@@ -33,7 +34,7 @@ public:
 
 private:
     bool IsDeferredCall(const TExprNode& call) const;
-    TExprNode::TPtr KeepEmptyListTypeChecks(const TExprNode& node, TExprContext& ctx) const;
+    TExprNode::TPtr KeepEmptyCollectionTypeChecks(const TExprNode& node, TExprContext& ctx);
     TRowExpressionFinding CheckCallable(const TExprNode& call);
 
     struct TSite {
@@ -44,6 +45,7 @@ private:
 
     // The name atom survives lambda expansion and identifies the original call.
     TNodeMap<TSite> Sites;
+    std::unordered_set<ui64> GuardedCollections;
 };
 
 // Inspect the original scalar body before annotation or optimization can erase dependencies.

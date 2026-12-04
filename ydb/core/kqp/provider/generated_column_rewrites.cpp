@@ -212,7 +212,16 @@ TExprNode::TPtr MakeFirstWinsDict(const TExprNode& node, size_t firstPair, TExpr
         auto pair = ctx.NewArgument(pos, "pair");
         return ctx.NewLambda(pos, ctx.NewArguments(pos, {pair}), Nth(pos, pair, index, ctx));
     };
-    auto settings = ctx.NewList(pos, {ctx.NewAtom(pos, "Auto"), ctx.NewAtom(pos, "One")});
+
+    TStringBuf implementation = "Auto";
+    if (const auto* type = node.GetTypeAnn().Get(); type && type->GetKind() == ETypeAnnotationKind::Dict) {
+        const auto* key = type->Cast<TDictExprType>()->GetKeyType();
+        if (key->GetKind() == ETypeAnnotationKind::Optional && key->IsComparable()) {
+            // The fixed-key hash accumulator overwrites the payload for a null key.
+            implementation = "Sorted";
+        }
+    }
+    auto settings = ctx.NewList(pos, {ctx.NewAtom(pos, implementation), ctx.NewAtom(pos, "One")});
     return ctx.NewCallable(pos, "ToDict", {std::move(list), select(0), select(1), std::move(settings)});
 }
 

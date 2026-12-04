@@ -24,7 +24,7 @@ using TStatus = IGraphTransformer::TStatus;
 
 constexpr TStringBuf CheckedApply = "KqpGeneratedCheckedApply";
 constexpr TStringBuf CheckedNamedApply = "KqpGeneratedCheckedNamedApply";
-constexpr TStringBuf CheckedEmptyList = "KqpGeneratedCheckedEmptyList";
+constexpr TStringBuf CheckedCollection = "KqpGeneratedCheckedCollection";
 
 TStringBuf NonRepeatableOperation(const TExprNode& node) {
     if (node.IsWorld()) {
@@ -624,30 +624,53 @@ bool TRowExpressionTypeChecks::PrepareForAnnotation(TExprNode::TPtr& root, TExpr
         || RemapExpr(root, root, replacements, ctx, TOptimizeExprSettings(nullptr)) != TStatus::Error;
 }
 
-TExprNode::TPtr TRowExpressionTypeChecks::KeepEmptyListTypeChecks(const TExprNode& node, TExprContext& ctx) const {
-    if (Sites.empty() || !node.IsCallable({"Map", "OrderedMap", "Filter", "OrderedFilter",
-            "FlatMap", "OrderedFlatMap", "OrderedFlatMapWarn"})
-        || node.ChildrenSize() != 2 || !IsEmptyList(node.Head()) || !node.Tail().IsLambda())
-    {
+TExprNode::TPtr TRowExpressionTypeChecks::KeepEmptyCollectionTypeChecks(const TExprNode& node, TExprContext& ctx) {
+    if (Sites.empty() || !node.ChildrenSize() || GuardedCollections.contains(node.UniqueId())) {
         return {};
     }
 
-    // The empty list has no item type. Check calls that can be typed without one.
-    TExprNode::TListType children = {node.HeadPtr()};
-    TNodeSet usesUntypedArgument;
-    VisitExpr(node.TailPtr(), {}, [&](const TExprNode::TPtr& child) {
-        const auto untyped = [&](const TExprNode::TPtr& input) { return usesUntypedArgument.contains(input.Get()); };
+    const auto* type = node.Head().GetTypeAnn().Get();
+    if (!type || (!IsNull(*type) && !IsEmptyList(*RemoveOptionalType(type)))) {
+        return {};
+    }
+
+    TExprNode::TListType checks;
+    TNodeSet visited;
+    TNodeSet usesLocalOrUntypedArgument;
+    const auto collect = [&](const TExprNode::TPtr& child) {
+        if (child->IsArguments()) {
+            for (const auto& arg : child->Children()) {
+                usesLocalOrUntypedArgument.insert(arg.Get());
+            }
+        }
+
+        const auto unavailable = [&](const TExprNode::TPtr& input) {
+            return usesLocalOrUntypedArgument.contains(input.Get());
+        };
         if ((child->IsArgument() && !child->GetTypeAnn())
-            || std::any_of(child->Children().begin(), child->Children().end(), untyped))
+            || std::any_of(child->Children().begin(), child->Children().end(), unavailable))
         {
-            usesUntypedArgument.insert(child.Get());
+            usesLocalOrUntypedArgument.insert(child.Get());
         } else if (IsDeferredCall(*child)) {
-            children.push_back(child);
+            checks.push_back(child);
         }
         return true;
-    });
+    };
 
-    return children.size() > 1 ? ctx.NewCallable(node.Pos(), CheckedEmptyList, std::move(children)) : nullptr;
+    for (const auto& child : node.Children()) {
+        if (child->IsLambda()) {
+            VisitExpr(child, {}, collect, visited);
+        }
+    }
+    if (checks.empty()) {
+        return {};
+    }
+
+    // Let normal annotation choose the collection result while retaining these calls.
+    auto collection = ctx.ShallowCopy(node);
+    GuardedCollections.insert(collection->UniqueId());
+    checks.push_back(std::move(collection));
+    return ctx.NewCallable(node.Pos(), CheckedCollection, std::move(checks));
 }
 
 std::optional<TStatus> TRowExpressionTypeChecks::Annotate(const TExprNode& node, TExprNode::TPtr& output,
@@ -656,11 +679,11 @@ std::optional<TStatus> TRowExpressionTypeChecks::Annotate(const TExprNode& node,
     if (!ReportGeneratedColumnDeterminism(CheckCallable(node), columnName, ctx)) {
         return TStatus::Error;
     }
-    if (node.IsCallable(CheckedEmptyList)) {
-        output = node.HeadPtr();
+    if (node.IsCallable(CheckedCollection)) {
+        output = node.TailPtr();
         return TStatus::Repeat;
     }
-    if (auto checked = KeepEmptyListTypeChecks(node, ctx)) {
+    if (auto checked = KeepEmptyCollectionTypeChecks(node, ctx)) {
         output = std::move(checked);
         return TStatus::Repeat;
     }

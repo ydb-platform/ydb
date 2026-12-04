@@ -69,7 +69,7 @@ public:
         while (itemIt != msg->Items.end() || stateIt != State.ConfirmedState.end()) {
             const bool itemValid = itemIt != msg->Items.end();
             const bool stateValid = stateIt != State.ConfirmedState.end();
-            if (!itemValid || stateIt->second.Lsn < itemIt->Lsn) {
+            if (!itemValid || (stateValid && stateIt->second.Lsn < itemIt->Lsn)) {
                 // we have an entry in confirmed state that is not in msg->Items; this happens only if we had delete
                 // request in flight that succeeded, but we haven't received reply
                 YDB_LOG_DEBUG_CTX_COMP(ctx, NActorsServices::TEST, "Deleted",

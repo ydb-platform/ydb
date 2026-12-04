@@ -8,7 +8,6 @@
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/schemeshard/schemeshard_private.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
-#include <ydb/library/testlib/helpers.h>
 #include <ydb/public/lib/value/value.h>
 
 #include <library/cpp/json/json_reader.h>
@@ -3296,7 +3295,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         });
     }
 
-    Y_UNIT_TEST_TWIN(ShouldRejectImplTableStreamWhenSiblingImplTableStreamAltersIndex, VectorIndex) {
+    Y_UNIT_TEST_FLAG(ShouldRejectImplTableStreamWhenSiblingImplTableStreamAltersIndex, VectorIndex) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableChangefeedsOnIndexTables(true));

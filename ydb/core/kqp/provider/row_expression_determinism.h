@@ -31,20 +31,20 @@ struct TRowExpressionFinding {
 class TRowExpressionTypeChecks {
 public:
     bool Defer(const TExprNode& call);
+    bool NeedsAnnotation() const;
     bool PrepareForAnnotation(TExprNode::TPtr& root, TExprContext& ctx) const;
     std::optional<IGraphTransformer::TStatus> Annotate(const TExprNode& node, TExprNode::TPtr& output,
-        TExprContext& ctx, TTypeAnnotationContext& types, TStringBuf columnName, bool pgCallChecked);
+        TExprContext& ctx, TTypeAnnotationContext& types, TStringBuf columnName);
     TRowExpressionFinding CheckComplete() const;
 
 private:
     bool IsDeferredCall(const TExprNode& call) const;
     TExprNode::TPtr KeepDiscardedLambdaTypeChecks(const TExprNode& node, TExprContext& ctx);
-    TRowExpressionFinding CheckCallable(const TExprNode& call, bool pgCallChecked);
+    TRowExpressionFinding CheckCallable(const TExprNode& call);
 
     struct TSite {
         TExprNode::TPtr Name;
         ui64 CallId;
-        TStringBuf Description;
         bool Checked = false;
     };
 

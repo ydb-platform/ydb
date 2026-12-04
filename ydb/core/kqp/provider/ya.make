@@ -5,7 +5,6 @@ SRCS(
     read_attributes_utils.cpp
     rewrite_io_utils.cpp
     row_expression_determinism.cpp
-    row_expression_pg_determinism.cpp
     row_expression_udf_determinism.cpp
     sql_path_aliases.cpp
     yql_kikimr_constraints.cpp
@@ -70,7 +69,6 @@ PEERDIR(
     yql/essentials/core/sql_types
     yql/essentials/core/type_ann
     yql/essentials/minikql
-    yql/essentials/parser/pg_catalog
     yql/essentials/parser/pg_wrapper/interface
     yql/essentials/providers/common/codec
     yql/essentials/providers/common/config

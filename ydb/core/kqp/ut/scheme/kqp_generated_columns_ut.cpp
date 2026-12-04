@@ -1533,11 +1533,14 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         const char* mode = Stored ? "STORED" : "VIRTUAL";
         const std::pair<const char*, const char*> expressions[] = {
             {"Unwrap(a)", "Unwrap"},
+            {"Unwrap(Just(k))", "Unwrap"},
             {"Unwrap(Just(k), 'missing value')", "Unwrap"},
             {"Ensure(k, a > 0, 'expected a positive value')", "Ensure"},
             {"YQL::Ensure(k, a > 0)", "Ensure"},
             {"YQL::RaiseError('bad')", "RaiseError"},
             {"CAST(YQL::FailMe(AsAtom('expr')) AS Int32)", "FailMe"},
+            {"YQL::StrictFromString(s, AsAtom('Int32'))", "StrictFromString"},
+            {"YQL::@@(lambda '(x) (StrictFromString x 'Int32))@@(s)", "StrictFromString"},
             {"IF(FALSE, Unwrap(a), k)", "Unwrap"},
             {"(($x) -> { RETURN Unwrap($x); })(a)", "Unwrap"},
             {"YQL::@@(lambda '(x) (Unwrap x))@@(a)", "Unwrap"},
@@ -1558,8 +1561,21 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         CheckGeneratedColumnsAccepted({
             {"YQL::@@(lambda '(x) (+ x (Int32 '1)))@@(k)", ""},
             {"YQL::@@(lambda '(Unwrap) Unwrap)@@(k)", ""},
+            {"YQL::@@(lambda '(PgCall) PgCall)@@(k)", ""},
             {"CAST(YQL::@@(Size (String 'Unwrap))@@ AS Int32)", ""},
         }, Stored ? "STORED" : "VIRTUAL");
+    }
+
+    Y_UNIT_TEST_TWIN(ExplicitCompilerHelpersRejected, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        CheckGeneratedColumnsRejected({
+            {GeneratedColumnDDL("YQL::AssumeStrict(k)", "", mode), "does not support explicit AssumeStrict"},
+            {GeneratedColumnDDL("YQL::@@(AssumeNonStrict (Int32 '1))@@", "", mode), "does not support explicit AssumeNonStrict"},
+            {GeneratedColumnDDL("YQL::WithSideEffectsMode(k, AsAtom('None'))", "", mode),
+                "does not support explicit WithSideEffectsMode"},
+            {GeneratedColumnDDL("CAST(ListLength(YQL::StructTypeComponents(YQL::TypeHandle(Int32))) AS Int32)", "", mode),
+                "does not support explicit TypeHandle"},
+        });
     }
 
     Y_UNIT_TEST_TWIN(JsonErrorHandlersRejected, Stored) {
@@ -2234,6 +2250,16 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         fixture.Check("SELECT intersected_mixed FROM TestTable WHERE k = 1;", "[[[5]]]");
     }
 
+    Y_UNIT_TEST_TWIN(GeneratedInstanceOfRequiresTypeOnlyUse, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        CheckGeneratedColumnsAccepted({
+            {"IF(FormatType(TypeOf(InstanceOf(Int32))) == 'Int32', k, 0)", ""},
+        }, mode);
+        CheckGeneratedColumnsRejected({
+            {GeneratedColumnDDL("k + InstanceOf(Int32)", "", mode), "InstanceOf used as a value"},
+        });
+    }
+
     Y_UNIT_TEST_TWIN(GeneratedProjectionsRequiringCodeEvaluationRejected, Stored) {
         const char* mode = Stored ? "STORED" : "VIRTUAL";
         CheckGeneratedColumnsRejected({
@@ -2737,82 +2763,53 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             "[[1;[%true];[%true]];[2;[%false];[%false]];[3;#;#]]");
     }
 
-    Y_UNIT_TEST_TWIN(PgFunctionsInDiscardedArgumentsAreValidated, Stored) {
+    Y_UNIT_TEST_TWIN(PgFunctionsAreRejectedInGeneratedColumns, Stored) {
         const char* mode = Stored ? "STORED" : "VIRTUAL";
-        const TString ddl = TStringBuilder() << R"(
-            CREATE TABLE TestTable (
-                k Int32 NOT NULL,
-                g Int32 GENERATED ALWAYS AS (
-                    (($value, $unused) -> ($value))(k, Pg::abs(ToPg(k)))
-                ) )" << mode << R"(,
-                PRIMARY KEY (k)
-            );
-        )";
-        const auto config = GeneratedColumnsPgAppConfig();
-        TTestFixture fixture(ddl, "INSERT INTO TestTable (k) VALUES (1), (2);", config);
-        fixture.Check("SELECT k, g FROM TestTable ORDER BY k;", "[[1;[1]];[2;[2]]]");
-
         CheckGeneratedColumnsRejected({
-            {GeneratedColumnDDL("(($value, $unused) -> ($value))(k, Pg::random())", "", mode),
-                "random"},
+            {GeneratedColumnDDL("FromPg(Pg::abs(ToPg(k)))", "", mode), "does not support PostgreSQL function abs"},
+            {GeneratedColumnDDL("FromPg(PgCall('abs', ToPg(k)))", "", mode), "does not support PostgreSQL function abs"},
+            {GeneratedColumnDDL("CAST(SimplePg::round(CAST(k AS Double)) AS Int32)", "", mode),
+                "does not support PostgreSQL function round"},
+            {GeneratedColumnDDL("(($value, $unused) -> ($value))(k, Pg::abs(ToPg(k)))", "", mode),
+                "does not support PostgreSQL function abs"},
+            {GeneratedColumnDDL("(($value) -> { $_unused = Pg::random(); RETURN $value; })(k)", "", mode),
+                "does not support PostgreSQL function random"},
+            {GeneratedColumnDDL("YQL::@@(block '((let f 'random) (let unused (PgCall f '())) (return (Int32 '1))))@@", "", mode),
+                "does not support PostgreSQL function PgCall"},
             {GeneratedColumnDDL("YQL::IfPresent(NULL, ($unused) -> (IF(Pg::clock_timestamp() IS NOT NULL, 1, 0)), k)", "", mode),
-                "PostgreSQL function clock_timestamp"},
-        }, config);
-    }
-
-    Y_UNIT_TEST_TWIN(PgFloatingPointRoundingModeRejected, Stored) {
-        const char* mode = Stored ? "STORED" : "VIRTUAL";
-        CheckGeneratedColumnsRejected({
-            {GeneratedColumnDDL("CAST(FromPg(Pg::round(ToPg(CAST(k AS Double)))) AS Int32)", "", mode),
-                "PostgreSQL function round"},
-            {GeneratedColumnDDL("FromPg(CAST(ToPg(CAST(k AS Double)) AS PgInt4))", "", mode),
-                "PostgreSQL operation PgCast"},
+                "does not support PostgreSQL function clock_timestamp"},
+            {GeneratedColumnDDL("COALESCE(Nothing(OptionalType(TypeOf(Pg::abs(ToPg(k))))), k)", "", mode),
+                "does not support PostgreSQL function abs"},
         }, GeneratedColumnsPgAppConfig());
     }
 
-    Y_UNIT_TEST_TWIN(PgSortChecksSelectorResult, Stored) {
+    Y_UNIT_TEST_TWIN(PgOperatorsAndCastsAreRejectedInGeneratedColumns, Stored) {
         const char* mode = Stored ? "STORED" : "VIRTUAL";
-        auto appConfig = GeneratedColumnsPgAppConfig();
-        appConfig.MutableFeatureFlags()->SetEnableTablePgTypes(true);
-        const TString ddl = TStringBuilder() << R"(
-            CREATE TABLE TestTable (
-                k Int32 NOT NULL, lhs PgText, rhs PgText,
-                sorted Int32 GENERATED ALWAYS AS (
-                    ListHead(ListSort(AsList(AsTuple(k + 1, lhs), AsTuple(k, rhs)), ($x) -> ($x.1))).0
-                ) )" << mode << R"(,
-                PRIMARY KEY (k)
-            );
-        )";
-        TTestFixture fixture(ddl, "INSERT INTO TestTable (k, lhs, rhs) VALUES (1, 'a'pt, 'z'pt);", appConfig);
-        fixture.Check("SELECT sorted FROM TestTable;", "[[[2]]]");
-    }
+        auto config = GeneratedColumnsPgAppConfig();
+        config.MutableFeatureFlags()->SetEnableTablePgTypes(true);
+        const auto makeTable = [&](TStringBuf expression) -> TString {
+            return TStringBuilder() << R"(
+                CREATE TABLE TestTable (
+                    k Int32 NOT NULL, lhs PgText, rhs PgText,
+                    g Int32 GENERATED ALWAYS AS ()" << expression << ") " << mode << R"(,
+                    PRIMARY KEY (k)
+                );
+            )";
+        };
 
-    Y_UNIT_TEST_TWIN(PgComparisonsAndCollectionsAreRowDeterministic, Stored) {
-        const char* mode = Stored ? "STORED" : "VIRTUAL";
-        auto appConfig = GeneratedColumnsPgAppConfig();
-        appConfig.MutableFeatureFlags()->SetEnableTablePgTypes(true);
+        CheckGeneratedColumnsRejected({
+            {makeTable("IF(lhs < rhs, k, 0)"), "no determinism contract"},
+            {makeTable("IF(lhs IN AsList(rhs), k, 0)"), "no determinism contract"},
+            {makeTable("IF(YQL::AggrLess(lhs, rhs), k, 0)"), "PostgreSQL operation"},
+            {makeTable("CAST(DictLength(AsSet(lhs, rhs)) AS Int32)"), "PostgreSQL operation"},
+            {makeTable("ListHead(ListSort(AsList(AsTuple(k + 1, lhs), AsTuple(k, rhs)), ($x) -> ($x.1))).0"),
+                "PostgreSQL operation"},
+            {makeTable("FromPg(CAST(ToPg(CAST(k AS Double)) AS PgInt4))"), "no determinism contract"},
+        }, config);
 
-        const TString ddl = TStringBuilder() << R"(
-            CREATE TABLE TestTable (
-                k Int32 NOT NULL, lhs PgText, rhs PgText,
-                less_than Int32 GENERATED ALWAYS AS (IF(lhs < rhs, k, 0)) )" << mode << R"(,
-                member Int32 GENERATED ALWAYS AS (IF(lhs IN AsList(rhs), k, 0)) )" << mode << R"(,
-                distinct_value Bool GENERATED ALWAYS AS (lhs IS DISTINCT FROM rhs) )" << mode << R"(,
-                equal_value Bool GENERATED ALWAYS AS (lhs IS NOT DISTINCT FROM rhs) )" << mode << R"(,
-                set_size Uint64 GENERATED ALWAYS AS (DictLength(AsSet(lhs, rhs))) )" << mode << R"(,
-                strict_set_size Uint64 GENERATED ALWAYS AS (DictLength(AsSetStrict(lhs, rhs))) )" << mode << R"(,
-                unique_count Uint64 GENERATED ALWAYS AS (ListLength(ListUniqStable(AsList(lhs, rhs)))) )" << mode << R"(,
-                pg_length Int32 GENERATED ALWAYS AS (FromPg(Pg::length(lhs))) )" << mode << R"(,
-                PRIMARY KEY (k)
-            );
-        )";
-        TTestFixture fixture(ddl, R"(
-            INSERT INTO TestTable (k, lhs, rhs) VALUES (1, 'a'pt, 'z'pt), (2, 'same'pt, 'same'pt);
-        )", appConfig);
-        fixture.Check(R"(
-            SELECT k, less_than, member, distinct_value, equal_value, set_size, strict_set_size, unique_count, pg_length
-            FROM TestTable ORDER BY k;
-        )", "[[1;[1];[0];[%true];[%false];[2u];[2u];[2u];[1]];[2;[0];[2];[%false];[%true];[1u];[1u];[1u];[4]]]");
+        TTestFixture fixture(makeTable("IF(k IN AsDict(AsTuple(k, lhs)), k + 1, 0)"),
+            "INSERT INTO TestTable (k, lhs) VALUES (1, 'a'pt);", config);
+        fixture.Check("SELECT k, g, FromPg(Pg::abs(ToPg(-k))) FROM TestTable;", "[[1;[2];[1]]]");
     }
 
     Y_UNIT_TEST(DeterminismErrorNamesColumnAndFunction) {

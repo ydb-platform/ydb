@@ -1,8 +1,8 @@
 #include "row_expression_determinism.h"
 #include "generated_column.h"
-#include "row_expression_pg_determinism.h"
 #include "row_expression_udf_determinism.h"
 
+#include <ydb/core/kqp/common/pg_policy/pg_policy.h>
 #include <yql/essentials/core/expr_nodes/yql_expr_nodes.h>
 #include <yql/essentials/core/type_ann/type_ann_core.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
@@ -75,7 +75,7 @@ bool IsReviewedCallable(const TExprNode& node) {
 
         // Optional values, casts and type descriptors
         "If", "IfStrict", "IfPresent", "Exists", "Coalesce", "NullIf", "Just", "AsOptional", "Nothing", "Null", "Void",
-        "SafeCast", "StrictCast", "Cast", "BitCast", "Convert", "WidenIntegral", "DataType", "PgType",
+        "SafeCast", "StrictCast", "Cast", "BitCast", "Convert", "WidenIntegral", "DataType", "PgType", "FromPg",
         "NullType", "VoidType", "UnitType", "ScalarType", "TaggedType", "VariantUnderlyingType",
         "OptionalType", "ListType", "DictType", "TupleType", "StructType", "VariantType", "CallableType", "ResourceType",
         "TypeOf", "ListItemType", "DictKeyType", "DictPayloadType", "OptionalItemType", "TupleElementType",
@@ -314,10 +314,68 @@ bool HashDictCanReplaceNullPayload(const TExprNode& node, const TDictExprType& t
     return hashed && single;
 }
 
+bool HasPostgreSqlType(const TTypeAnnotationNode* type) {
+    class TVisitor : public TDefaultTypeAnnotationVisitor {
+    public:
+        void Visit(const TPgExprType&) final {
+            Found = true;
+        }
+
+        bool Found = false;
+    };
+
+    TVisitor visitor;
+    if (type) {
+        type->Accept(visitor);
+    }
+    return visitor.Found;
+}
+
+bool UsesPostgreSqlOperation(const TExprNode& node) {
+    if (!node.IsCallable()) {
+        return false;
+    }
+    if (NKikimr::NKqp::IsPgCallable(node.Content()) && !node.IsCallable({"PgType", "FromPg"})) {
+        return true;
+    }
+    if (node.IsCallable({"Sort", "Top", "TopSort"})) {
+        return HasPostgreSqlType(node.Tail().Tail().GetTypeAnn().Get());
+    }
+    if (node.IsCallable({"ToDict", "Dict", "AsDict", "AsSet", "DictFromKeys"})) {
+        const auto* type = node.GetTypeAnn().Get();
+        return type && type->GetKind() == ETypeAnnotationKind::Dict
+            && HasPostgreSqlType(type->Cast<TDictExprType>()->GetKeyType());
+    }
+    if (node.IsCallable({"Contains", "Lookup"})) {
+        return node.ChildrenSize() > 1 && HasPostgreSqlType(node.Tail().GetTypeAnn().Get());
+    }
+    if (node.IsCallable("SqlIn") && node.ChildrenSize() > 1) {
+        const auto* collection = RemoveAllOptionals(node.Head().GetTypeAnn().Get());
+        if (collection && collection->GetKind() == ETypeAnnotationKind::Dict) {
+            return HasPostgreSqlType(collection->Cast<TDictExprType>()->GetKeyType())
+                || HasPostgreSqlType(node.Child(1)->GetTypeAnn().Get());
+        }
+    }
+
+    // Native callables that can invoke PostgreSQL casts, comparisons or hashing.
+    return (NNodes::TCoCompare::Match(&node) || node.IsCallable({
+        "FromPg", "Cast", "SafeCast", "StrictCast", "Convert", "SqlIn", "SqlBetween", "UniqStable", "ListUniqStable",
+        "ListHas", "Equal", "NotEqual", "Equals", "NotEquals", "AggrEquals", "AggrNotEquals",
+        "OptAggrEquals", "OptAggrNotEquals", "AggrLess", "AggrLessOrEqual", "AggrGreater", "AggrGreaterOrEqual",
+        "IsDistinctFrom", "IsNotDistinctFrom", "Min", "Max", "AggrMin", "AggrMax",
+    })) && std::any_of(node.Children().begin(), node.Children().end(), [](const auto& child) {
+        return HasPostgreSqlType(child->GetTypeAnn().Get());
+    });
+}
+
 TStringBuf UnsupportedResolvedOperation(const TExprNode& node) {
     const auto* type = node.GetTypeAnn().Get();
     if (!type) {
         return {};
+    }
+
+    if (node.IsCallable("InstanceOf")) {
+        return "InstanceOf used as a value";
     }
 
     if (node.IsCallable({"Map", "FlatMap", "Filter"}) && RemoveAllOptionals(type)->GetKind() == ETypeAnnotationKind::List) {
@@ -521,11 +579,7 @@ private:
             if (!node.ChildrenSize() || !HasKnownCallee(node.Head(), scope)) {
                 Record(EResult::Unknown, node, "indirect callable");
             }
-        } else if (IsRowPgFunctionCall(node) && TypeChecks) {
-            if (!node.ChildrenSize() || !node.Head().IsAtom() || !TypeChecks->Defer(node)) {
-                Record(EResult::Unknown, node, "PostgreSQL function");
-            }
-        } else if (node.IsCallable() && !IsReviewedCallable(node) && !IsRowPgScalarCallable(node) && !IsKnownLocalAggregate(node)
+        } else if (node.IsCallable() && !IsReviewedCallable(node) && !IsKnownLocalAggregate(node)
             && !IsOrderSensitiveCollection(node))
         {
             Record(EResult::Unknown, node, TString(node.Content()));
@@ -578,13 +632,16 @@ private:
 } // namespace
 
 bool TRowExpressionTypeChecks::Defer(const TExprNode& call) {
-    const auto description = IsRowPgFunctionCall(call) ? "PostgreSQL function "_sb : "UDF "_sb;
-    const auto [it, inserted] = Sites.try_emplace(call.Child(0), TSite{call.HeadPtr(), call.UniqueId(), description});
+    const auto [it, inserted] = Sites.try_emplace(call.Child(0), TSite{call.HeadPtr(), call.UniqueId()});
     return inserted || it->second.CallId == call.UniqueId();
 }
 
+bool TRowExpressionTypeChecks::NeedsAnnotation() const {
+    return !Sites.empty();
+}
+
 bool TRowExpressionTypeChecks::IsDeferredCall(const TExprNode& call) const {
-    return (call.IsCallable("SqlCall") || IsRowPgFunctionCall(call)) && call.ChildrenSize() && Sites.contains(call.Child(0));
+    return call.IsCallable("SqlCall") && call.ChildrenSize() && Sites.contains(call.Child(0));
 }
 
 bool TRowExpressionTypeChecks::PrepareForAnnotation(TExprNode::TPtr& root, TExprContext& ctx) const {
@@ -666,9 +723,9 @@ TExprNode::TPtr TRowExpressionTypeChecks::KeepDiscardedLambdaTypeChecks(const TE
 }
 
 std::optional<TStatus> TRowExpressionTypeChecks::Annotate(const TExprNode& node, TExprNode::TPtr& output,
-    TExprContext& ctx, TTypeAnnotationContext& types, TStringBuf columnName, bool pgCallChecked)
+    TExprContext& ctx, TTypeAnnotationContext& types, TStringBuf columnName)
 {
-    if (!ReportGeneratedColumnDeterminism(CheckCallable(node, pgCallChecked), columnName, ctx)) {
+    if (!ReportGeneratedColumnDeterminism(CheckCallable(node), columnName, ctx)) {
         return TStatus::Error;
     }
     if (node.IsCallable(CheckedCollection)) {
@@ -688,19 +745,15 @@ std::optional<TStatus> TRowExpressionTypeChecks::Annotate(const TExprNode& node,
     return ExpandApplyNoRepeat(apply, output, ctx, types) == TStatus::Error ? TStatus::Error : TStatus::Repeat;
 }
 
-TRowExpressionFinding TRowExpressionTypeChecks::CheckCallable(const TExprNode& call, bool pgCallChecked) {
+TRowExpressionFinding TRowExpressionTypeChecks::CheckCallable(const TExprNode& call) {
     if (!IsDeferredCall(call)) {
         return {};
     }
 
     const auto it = Sites.find(call.Child(0));
     const auto name = call.Head().Content();
-    if (call.IsCallable("SqlCall")) {
-        if (!CheckRowUdfArguments(name, GetSqlCallArguments(call))) {
-            return {EResult::Unknown, &call, TStringBuilder() << it->second.Description << name};
-        }
-    } else if (!pgCallChecked) {
-        return {};
+    if (!CheckRowUdfArguments(name, GetSqlCallArguments(call))) {
+        return {EResult::Unknown, &call, TStringBuilder() << "UDF " << name};
     }
 
     it->second.Checked = true;
@@ -710,7 +763,7 @@ TRowExpressionFinding TRowExpressionTypeChecks::CheckCallable(const TExprNode& c
 TRowExpressionFinding TRowExpressionTypeChecks::CheckComplete() const {
     for (const auto& [name, site] : Sites) {
         if (!site.Checked) {
-            return {EResult::Unknown, site.Name.Get(), TStringBuilder() << site.Description << site.Name->Content()};
+            return {EResult::Unknown, site.Name.Get(), TStringBuilder() << "UDF " << site.Name->Content()};
         }
     }
     return {};
@@ -756,7 +809,7 @@ TRowExpressionFinding CheckResolvedRowExpression(const TExprNode& body, const TT
         } else if (!finding.Node) {
             if (const auto operation = UnsupportedResolvedOperation(node); !operation.empty()) {
                 finding = {EResult::Unknown, &node, TString(operation)};
-            } else if (!IsDeterministicRowPgOperation(node)) {
+            } else if (UsesPostgreSqlOperation(node)) {
                 finding = {EResult::Unknown, &node, TStringBuilder() << "PostgreSQL operation " << node.Content()};
             } else if (IsUdf(node) && ClassifyRowUdf(node, types, registry) == ERowUdfDeterminism::Unknown) {
                 finding = {EResult::Unknown, &node, TStringBuilder() << "UDF " << GetUdfName(node)};

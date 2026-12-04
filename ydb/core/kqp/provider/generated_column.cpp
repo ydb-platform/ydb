@@ -106,7 +106,7 @@ TStringBuf ErrorRaisingFunction(TStringBuf name) {
     if (AsciiEqualsIgnoreCase(name, "Ensure") || AsciiEqualsIgnoreCase(name, "EnsureWarn")) {
         return "Ensure";
     }
-    for (const TStringBuf operation : {"Unwrap"_sb, "RaiseError"_sb, "FailMe"_sb, "Error"_sb}) {
+    for (const TStringBuf operation : {"Unwrap"_sb, "RaiseError"_sb, "FailMe"_sb, "Error"_sb, "StrictFromString"_sb}) {
         if (AsciiEqualsIgnoreCase(name, operation)) {
             return operation;
         }
@@ -119,6 +119,14 @@ bool CheckGeneratedCall(TStringBuf name, TPosition pos, bool qualified, TIssues&
         issues.AddIssue(TIssue(pos, TStringBuilder()
             << "Generated column expression contains an operation that can raise an error: " << operation));
         return false;
+    }
+
+    for (const TStringBuf operation : {"AssumeStrict"_sb, "AssumeNonStrict"_sb, "WithSideEffectsMode"_sb, "TypeHandle"_sb}) {
+        if (AsciiEqualsIgnoreCase(name, operation)) {
+            issues.AddIssue(TIssue(pos, TStringBuilder()
+                << "Generated column expression does not support explicit " << operation));
+            return false;
+        }
     }
 
     if (qualified) {
@@ -229,7 +237,31 @@ bool IsAtom(const TAstNode& node, TStringBuf name) {
     return node.IsAtom() && node.GetContent() == name;
 }
 
-bool CheckGeneratedAggregateFactories(const TAstNode& root, TIssues& issues) {
+TStringBuf GetPostgreSqlFunction(const TAstNode& node) {
+    if (!node.GetChildrenCount() || !node.GetChild(0)->IsAtom()) {
+        return {};
+    }
+
+    const auto callable = node.GetChild(0)->GetContent();
+    TStringBuf name;
+    if (node.GetChildrenCount() > 1) {
+        const auto& quotedName = *node.GetChild(1);
+        if (quotedName.IsListOfSize(2) && IsAtom(*quotedName.GetChild(0), "quote") && quotedName.GetChild(1)->IsAtom()) {
+            name = quotedName.GetChild(1)->GetContent();
+        }
+    }
+
+    if (callable == "PgCall" || callable == "PgResolvedCall" || callable == "PgResolvedCallCtx") {
+        return name.empty() ? callable : name;
+    }
+    constexpr TStringBuf simplePgPrefix = "SimplePg.";
+    if ((callable == "SqlCall" || callable == "Udf") && name.StartsWith(simplePgPrefix)) {
+        return name.SubStr(simplePgPrefix.size());
+    }
+    return {};
+}
+
+bool CheckGeneratedAst(const TAstNode& root, TIssues& issues) {
     static const THashSet<TStringBuf> reviewed = {
         "count_traits_factory", "count_if_traits_factory", "sum_traits_factory", "checked_sum_traits_factory",
         "sum_if_traits_factory", "checked_sum_if_traits_factory", "min_traits_factory", "max_traits_factory",
@@ -243,6 +275,18 @@ bool CheckGeneratedAggregateFactories(const TAstNode& root, TIssues& issues) {
         pending.pop_back();
         if (node.IsAtom()) {
             continue;
+        }
+        if (node.IsListOfSize(2) && IsAtom(*node.GetChild(0), "quote")) {
+            if (node.GetChild(1)->IsList()) {
+                const auto elements = node.GetChild(1)->GetChildren();
+                pending.insert(pending.end(), elements.begin(), elements.end());
+            }
+            continue;
+        }
+        if (const auto name = GetPostgreSqlFunction(node); !name.empty()) {
+            issues.AddIssue(TIssue(node.GetPosition(), TStringBuilder()
+                << "Generated column expression does not support PostgreSQL function " << name));
+            return false;
         }
         pending.insert(pending.end(), node.GetChildren().begin(), node.GetChildren().end());
 
@@ -319,7 +363,7 @@ TExprNode::TPtr CompileText(const TString& sqlText, TExprContext& ctx,
     }
     if (generated) {
         TIssues issues;
-        if (!CheckGeneratedAggregateFactories(*queryAst.Root, issues)) {
+        if (!CheckGeneratedAst(*queryAst.Root, issues)) {
             ctx.IssueManager.AddIssues(issues);
             return nullptr;
         }

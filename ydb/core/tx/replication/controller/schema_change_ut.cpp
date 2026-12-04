@@ -4641,9 +4641,10 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
             TFeatureFlags flags;
             flags.SetEnableChangefeedsOnIndexTables(true);
             flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(schemaChanges);
-            TEnv env(flags);
+            TEnv env(flags, true, NTestHelpers::ERuntimeMode::Simulated);
+            auto& runtime = env.GetRuntime();
             const auto info = StartReplication(env, 1, "root@builtin", true, true);
-            const auto checkWorkers = [&] {
+            const auto checkWorkers = [&](std::optional<TWorkerId> knownBase = {}) {
                 std::optional<TWorkerId> base;
                 bool foundIndex = false;
                 for (ui32 i = 0; i < 2; ++i) {
@@ -4657,9 +4658,9 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
                     }
 
                     UNIT_ASSERT_VALUES_EQUAL(reader.GetRetryOnSchemeError(), isIndex && schemaChanges);
-                    if (isIndex && base) {
+                    if (isIndex && knownBase) {
                         // Discovery must be durable before an index starts.
-                        UNIT_ASSERT(ReadStreamSchemaChanges(env, info.ControllerId, *base) == schemaChanges);
+                        UNIT_ASSERT(ReadStreamSchemaChanges(env, info.ControllerId, *knownBase) == schemaChanges);
                     }
                 }
 
@@ -4673,15 +4674,52 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
             // The current flag deliberately disagrees with the actual stream.
             env.GetRuntime().GetAppData().FeatureFlags.SetEnableAsyncReplicationSchemaChanges(!schemaChanges);
 
-            RestartController(env, info.ControllerId);
-            env.SendAsync(info.ControllerId, new TEvService::TEvStatus());
-            UNIT_ASSERT_VALUES_EQUAL(checkWorkers(), base);
+            {
+                IEventHandle::TPtr discovery;
+                auto hold = runtime.AddObserver([&](IEventHandle::TPtr& ev) {
+                    if (ev->HasEvent()) {
+                        const auto* result = dynamic_cast<TEvPrivate::TEvCreateStreamResult*>(ev->GetBase());
+                        if (result && result->ReplicationId == base.ReplicationId() && result->TargetId == base.TargetId()) {
+                            UNIT_ASSERT(result->IsSuccess());
+                            UNIT_ASSERT(!discovery);
+                            discovery = std::move(ev);
+                        }
+                    }
+                });
+                RestartController(env, info.ControllerId);
+                const auto controller = ResolveTablet(runtime, info.ControllerId);
+                bool baseStarted = false;
+                bool indexStarted = false;
+                auto previous = runtime.SetEventFilter([&](auto&, auto& ev) {
+                    if (ev->Sender == controller && ev->GetTypeRewrite() == TEvService::TEvRunWorker::EventType) {
+                        const auto& id = ev->template Get<TEvService::TEvRunWorker>()->Record.GetWorker();
+                        if (TWorkerId::Parse(id) == base) {
+                            baseStarted = true;
+                        } else {
+                            indexStarted = true;
+                        }
+                    }
+                    return false;
+                });
+                Y_DEFER { runtime.SetEventFilter(std::move(previous)); };
+                env.SendAsync(info.ControllerId, new TEvService::TEvStatus());
+                runtime.WaitFor("base worker started and discovery held", [&] { return baseStarted && discovery; });
+                UNIT_ASSERT(!ReadStreamSchemaChanges(env, info.ControllerId, base).has_value());
+
+                // Give both persisted workers a boot pass in the same ready service session.
+                runtime.Send(controller, env.GetSender(), new TEvPrivate::TEvBootPersistedWorkers());
+                runtime.Send(controller, env.GetSender(), new TEvPrivate::TEvProcessQueues());
+                UNIT_ASSERT_C(!indexStarted, "Index worker started before base stream capability discovery");
+                hold.Remove();
+                runtime.Send(discovery.Release());
+            }
+            UNIT_ASSERT_VALUES_EQUAL(checkWorkers(base), base);
             UNIT_ASSERT(ReadStreamSchemaChanges(env, info.ControllerId, base) == schemaChanges);
 
             // The discovered value survives another restart as a known value.
             RestartController(env, info.ControllerId);
             env.SendAsync(info.ControllerId, new TEvService::TEvStatus());
-            UNIT_ASSERT_VALUES_EQUAL(checkWorkers(), base);
+            UNIT_ASSERT_VALUES_EQUAL(checkWorkers(base), base);
             UNIT_ASSERT(ReadStreamSchemaChanges(env, info.ControllerId, base) == schemaChanges);
         }
     }

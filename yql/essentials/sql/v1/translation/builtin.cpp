@@ -3035,6 +3035,7 @@ struct TBuiltinFactoryCallback {
     TCallback Callback;
     TMaybe<size_t> ArgCount;
     TMaybe<size_t> OptionalArgCount;
+    bool AllowZeroArgsInDefault = false;
 };
 
 struct TBuiltinFuncInfo {
@@ -3153,6 +3154,12 @@ TBuiltinFactoryCallback BuildNamedDepsArgcBuiltinFactoryCallback(ui32 reqArgsCou
     return [reqArgsCount, name, minArgs, maxArgs](TPosition pos, const TVector<TNodePtr>& args) -> TNodePtr {
         return new TType(reqArgsCount, pos, name, minArgs, maxArgs, args);
     };
+}
+
+TBuiltinFactoryCallback BuildRandomBuiltinFactoryCallback(const TString& name) {
+    auto callback = BuildNamedDepsArgcBuiltinFactoryCallback<TCallNodeDepArgs>(0, name, 1, -1);
+    callback.AllowZeroArgsInDefault = true;
+    return callback;
 }
 
 template <typename TType>
@@ -3517,9 +3524,9 @@ struct TBuiltinFuncData {
             {"likely", {"Likely", "Normal", BuildNamedArgcBuiltinFactoryCallback<TCallNodeImpl>("Likely", 1, -1)}},
             {"assumestrict", {"AssumeStrict", "Normal", BuildNamedArgcBuiltinFactoryCallback<TCallNodeImpl>("AssumeStrict", 1, 1)}},
             {"assumenonstrict", {"AssumeNonStrict", "Normal", BuildNamedArgcBuiltinFactoryCallback<TCallNodeImpl>("AssumeNonStrict", 1, 1)}},
-            {"random", {"Random", "Normal", BuildNamedDepsArgcBuiltinFactoryCallback<TCallNodeDepArgs>(0, "Random", 1, -1)}},
-            {"randomnumber", {"RandomNumber", "Normal", BuildNamedDepsArgcBuiltinFactoryCallback<TCallNodeDepArgs>(0, "RandomNumber", 1, -1)}},
-            {"randomuuid", {"RandomUuid", "Normal", BuildNamedDepsArgcBuiltinFactoryCallback<TCallNodeDepArgs>(0, "RandomUuid", 1, -1)}},
+            {"random", {"Random", "Normal", BuildRandomBuiltinFactoryCallback("Random")}},
+            {"randomnumber", {"RandomNumber", "Normal", BuildRandomBuiltinFactoryCallback("RandomNumber")}},
+            {"randomuuid", {"RandomUuid", "Normal", BuildRandomBuiltinFactoryCallback("RandomUuid")}},
             {"tablepath", {"TablePath", "Normal", BuildNamedBuiltinFactoryCallback<TCallDirectRow>("TablePath")}},
             {"tablerecordindex", {"TableRecordIndex", "Normal", BuildNamedBuiltinFactoryCallback<TCallDirectRow>("TableRecord")}},
             {"tablerow", {"TableRow", "Normal", BuildSimpleBuiltinFactoryCallback<TTableRow<false>>()}},
@@ -4426,6 +4433,10 @@ TNodeResult BuildBuiltinFunc(
 
             if (isYqlSelect && normalizedName == "weakfield") {
                 return UnsupportedYqlSelect(ctx, "WeakField");
+            }
+
+            if (args.empty() && funcInfo.Callback.AllowZeroArgsInDefault && ctx.Settings.IsDefaultExpression) {
+                return Wrap(TNodePtr(new TCallNodeImpl(pos, TString(funcInfo.CanonicalSqlName), args)));
             }
 
             return WrapWithLangVerProxy(

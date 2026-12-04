@@ -2437,15 +2437,87 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         fixture.Check("SELECT k, other, v FROM TestTable VIEW idx_v ORDER BY k;", "[[1u;11;7u];[1500000000u;20;43u]]");
     }
 
-    Y_UNIT_TEST(RandomDefaultWithConstantDependencyIsSharedBetweenRows) {
+    Y_UNIT_TEST(RandomDefaultWithConstantDependencyIsEvaluatedPerRow) {
+        TScopedEpochRandomProvider random;
         TTestFixture fixture;
         fixture.Exec(DefaultExprDDL("r Uint64 NOT NULL DEFAULT RandomNumber(1)"));
 
         fixture.Exec("INSERT INTO TestTable (k) VALUES (1), (2), (3), (4), (5), (6), (7), (8);");
-        UNIT_ASSERT_VALUES_EQUAL(fixture.QueryUint64("SELECT COUNT(*) FROM TestTable;"), 8u);
+        fixture.Check("SELECT COUNT(*), COUNT(DISTINCT r) FROM TestTable;", "[[8u;8u]]");
+    }
 
-        UNIT_ASSERT_VALUES_EQUAL_C(fixture.QueryUint64("SELECT COUNT(DISTINCT r) FROM TestTable;"), 1u,
-            "RandomNumber() DEFAULT with a constant dependency must be shared between rows of one write");
+    Y_UNIT_TEST(RandomDefaultWithoutDependenciesIsEvaluatedPerRow) {
+        TTestFixture fixture;
+        fixture.Exec(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL,
+                r Double NOT NULL DEFAULT ABS(Random()),
+                n Uint64 NOT NULL,
+                PRIMARY KEY (k)
+            );
+        )");
+        fixture.Exec("ALTER TABLE TestTable ALTER COLUMN n SET DEFAULT RandomNumber();");
+        fixture.Exec("INSERT INTO TestTable (k) VALUES (1), (2), (3), (4);");
+        fixture.Check("SELECT COUNT(*), COUNT(DISTINCT r), COUNT(DISTINCT n) FROM TestTable;", "[[4u;4u;4u]]");
+        fixture.Rejects("SELECT RandomNumber();", "RandomNumber() requires at least 1 arguments");
+    }
+
+    Y_UNIT_TEST_QUAD(RandomDefaultUuidPrimaryKey, ConstantDependency, Upsert) {
+        TTestFixture fixture;
+        const TString expression = ConstantDependency ? "RandomUuid(1)" : "RandomUuid()";
+        fixture.Exec(TStringBuilder() << R"(
+            CREATE TABLE TestTable (
+                k Uuid NOT NULL DEFAULT )" << expression << R"(,
+                v Int32 NOT NULL,
+                PRIMARY KEY (k)
+            );
+        )");
+        AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "k"), expression);
+
+        fixture.Exec(TStringBuilder() << (Upsert ? "UPSERT" : "INSERT") << " INTO TestTable (v) VALUES (100), (200);");
+        fixture.Check("SELECT v FROM TestTable ORDER BY v;", "[[100];[200]]");
+        fixture.Check("SELECT COUNT(*), COUNT(DISTINCT k) FROM TestTable;", "[[2u;2u]]");
+    }
+
+    Y_UNIT_TEST_QUAD(RandomDefaultUuidFromMultiShardSelect, ConstantDependency, Upsert) {
+        TTestFixture fixture;
+        fixture.Exec(R"(
+            CREATE TABLE Source (
+                k Int32 NOT NULL,
+                v Int32 NOT NULL,
+                PRIMARY KEY (k)
+            ) WITH (PARTITION_AT_KEYS = (3, 5));
+        )");
+        fixture.Exec("INSERT INTO Source (k, v) VALUES (1, 100), (2, 100), (3, 100), (4, 100), (5, 100), (6, 100);");
+        fixture.Exec(TStringBuilder() << R"(
+            CREATE TABLE TestTable (
+                k Uuid NOT NULL DEFAULT )" << (ConstantDependency ? "RandomUuid(1)" : "RandomUuid()") << R"(,
+                v Int32 NOT NULL,
+                PRIMARY KEY (k)
+            );
+        )");
+
+        fixture.Exec(TStringBuilder() << (Upsert ? "UPSERT" : "INSERT") << " INTO TestTable (v) SELECT v FROM Source;");
+        fixture.Check("SELECT COUNT(*), COUNT(DISTINCT k), COUNT_IF(v = 100) FROM TestTable;", "[[6u;6u;6u]]");
+    }
+
+    Y_UNIT_TEST(RandomDefaultLeavesExplicitInsertDependenciesUnchanged) {
+        TScopedEpochRandomProvider random;
+        TTestFixture fixture;
+        fixture.Exec(R"(
+            CREATE TABLE Source (k Int32 NOT NULL, PRIMARY KEY (k));
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL,
+                r Uint64 NOT NULL,
+                row_r Uint64 NOT NULL,
+                PRIMARY KEY (k)
+            );
+        )");
+        fixture.Exec("INSERT INTO Source (k) VALUES (1), (2), (3), (4);");
+        fixture.Exec("INSERT INTO TestTable (k, r, row_r) SELECT k, RandomNumber(1), RandomNumber(k) FROM Source;");
+        fixture.Check("SELECT COUNT(*), COUNT(DISTINCT r), COUNT(DISTINCT row_r) FROM TestTable;", "[[4u;1u;4u]]");
+        fixture.Exec("INSERT INTO TestTable (k, r, row_r) VALUES (5, RandomNumber(1), 0ul), (6, RandomNumber(1), 0ul);");
+        fixture.Check("SELECT COUNT(*), COUNT(DISTINCT r) FROM TestTable WHERE k >= 5;", "[[2u;1u]]");
     }
 
     Y_UNIT_TEST(UpdateAndDeleteRequireDefaultedKey) {
@@ -2511,6 +2583,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
     }
 
     Y_UNIT_TEST(RandomDefaultConsistentWithReturningAndIndex) {
+        TScopedEpochRandomProvider random;
         TTestFixture fixture(TFixtureOptions{.GeneratedStored = true});
         constexpr TStringBuf columns = "k, a, v, g";
         fixture.Exec(R"(
@@ -2532,8 +2605,8 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             CompareYsonUnordered(returned, fixture.QueryYson(
                 TStringBuilder() << "SELECT " << columns << " FROM TestTable VIEW idx_a WHERE " << predicate << ";"));
             fixture.Check(TStringBuilder() << "SELECT k, a FROM TestTable WHERE " << predicate << " ORDER BY k;", expectedKeys);
-            fixture.Check(TStringBuilder() << "SELECT COUNT(*) FROM TestTable WHERE " << predicate << " AND v = g;",
-                TStringBuilder() << "[[" << expectedCount << "u]]");
+            fixture.Check(TStringBuilder() << "SELECT COUNT(*), COUNT(DISTINCT v) FROM TestTable WHERE " << predicate << " AND v = g;",
+                TStringBuilder() << "[[" << expectedCount << "u;" << expectedCount << "u]]");
         };
         checkWrite("INSERT INTO TestTable (k, a) VALUES (1, 10), (2, 20), (3, 30)",
             "k <= 3", "[[1;10];[2;20];[3;30]]", 3);
@@ -2548,6 +2621,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
     }
 
     Y_UNIT_TEST(RandomDefaultKeyConsistentWithReturningAndIndex) {
+        TScopedEpochRandomProvider random;
         TTestFixture fixture;
         fixture.Exec(R"(
             CREATE TABLE TestTable (
@@ -2558,11 +2632,11 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
                 INDEX idx_a GLOBAL SYNC ON (a) COVER (v)
             );
         )");
-        // A constant dependency may be shared between rows, so use a single-row write.
-        const TString returned = fixture.QueryYson("INSERT INTO TestTable (a) VALUES (10) RETURNING k, a, v;");
-        CompareYson(returned, fixture.QueryYson("SELECT k, a, v FROM TestTable;"));
-        CompareYson(returned, fixture.QueryYson("SELECT k, a, v FROM TestTable VIEW idx_a;"));
-        fixture.Check("SELECT a FROM TestTable;", "[[10]]");
+        const TString returned = fixture.QueryYson("INSERT INTO TestTable (a) VALUES (10), (20) RETURNING k, a, v;");
+        CompareYsonUnordered(returned, fixture.QueryYson("SELECT k, a, v FROM TestTable;"));
+        CompareYsonUnordered(returned, fixture.QueryYson("SELECT k, a, v FROM TestTable VIEW idx_a;"));
+        fixture.Check("SELECT a FROM TestTable ORDER BY a;", "[[10];[20]]");
+        fixture.Check("SELECT COUNT(*), COUNT(DISTINCT k), COUNT(DISTINCT v) FROM TestTable;", "[[2u;2u;2u]]");
     }
 
     Y_UNIT_TEST(StatementTimestampDefaultAcrossShards) {
@@ -2602,7 +2676,6 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
 
         TStringBuilder expected;
         expected << "[";
-        // A constant random dependency can be shared across rows in one statement.
         for (i32 key = 1; key <= 3; ++key) {
             random.SetEpoch(key);
             auto query = TStringBuilder() << "INSERT INTO TestTable (k) VALUES (" << key << ") RETURNING k, v;";
@@ -2641,7 +2714,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "v"), "RandomNumber(1) >> 60");
         fixture.Exec("INSERT INTO TestTable (k, bucket, v) VALUES (0, 20, 3ul);");
 
-        // The input has distinct index keys even though the rows share one random draw.
+        // The epoch makes the defaulted part of each index key equal to 3.
         random.SetEpoch(3);
         const auto result = fixture.QuerySession().ExecuteQuery(
             "INSERT INTO TestTable (k, bucket) VALUES (1, 10), (2, 20), (3, 30);", TTxControl::NoTx()).ExtractValueSync();
@@ -2692,8 +2765,11 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 1u);
             UNIT_ASSERT_VALUES_EQUAL(result.GetResultSet(0).RowsCount(), 2u);
             TResultSetParser draws(result.GetResultSet(0));
+            THashSet<ui64> values;
             while (draws.TryNextRow()) {
-                UNIT_ASSERT_VALUES_EQUAL(draws.ColumnParser("v").GetUint64() >> 60, epoch);
+                const ui64 value = draws.ColumnParser("v").GetUint64();
+                UNIT_ASSERT_VALUES_EQUAL(value >> 60, epoch);
+                UNIT_ASSERT(values.insert(value).second);
             }
             const TString returned = FormatResultSetYson(result.GetResultSet(0));
             const TString predicate = TStringBuilder() << "k IN (" << key << ", " << key + 1 << ")";

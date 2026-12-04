@@ -591,7 +591,9 @@ message TStorageGroupInfo {
     optional uint64 BridgeSyncLastErrorTimestamp = 39; // last failure report observed by BSC, in Unix microseconds
     optional uint32 BridgeSyncErrorCount = 40; // reported failures on the current stage
     optional NKikimrBridge.ESynchronizationStatus BridgeSyncStatus = 41;
-    optional bool BridgeMode = 42; // belongs to a bridge group; omitted without BSC data
+    // Whether the group belongs to a bridge group. A lone inline group retained in an ordinary pool reports false.
+    // Omitted without BSC data.
+    optional bool BridgeMode = 42;
     repeated TBridgeGroupLink BridgeGroups = 43; // other physical parts of the same bridge group, excluding this group
     optional uint64 BridgeSyncSecondsLeft = 44; // estimated from a complete remaining-byte estimate and a positive copy rate
 }

@@ -339,6 +339,7 @@ public:
         float DiskSpaceUsage = 0; // the highest
         TString PileName;
         const NKikimrSysView::TGroupInfo* BscInfo = nullptr;
+        bool IsRetainedInlineGroup = false;
         float MaxPDiskUsage = 0;
         float MaxVDiskSlotUsage = 0;
         float MaxVDiskRawUsage = 0;
@@ -352,7 +353,8 @@ public:
         }
 
         bool IsBridgeGroup(bool hasPeers) const {
-            return BscInfo && (BscInfo->HasBridgePileId() || BscInfo->HasProxyGroupId() || hasPeers);
+            return BscInfo && !IsRetainedInlineGroup &&
+                (BscInfo->HasBridgePileId() || BscInfo->HasProxyGroupId() || hasPeers);
         }
 
         static TString PrintDomains(const std::vector<ui8>& failedDomains) {
@@ -804,6 +806,7 @@ public:
                                                    .set(+EGroupFields::Write);
 
     const std::unordered_map<EGroupFields, TFieldsType> DependentFields = {
+        { EGroupFields::BridgeMode, TFieldsType().set(+EGroupFields::PoolName) },
         { EGroupFields::DiskSpaceUsage, TFieldsType().set(+EGroupFields::PDisk)
                                                      .set(+EGroupFields::VDisk) },
         { EGroupFields::Available, TFieldsType().set(+EGroupFields::PDisk)
@@ -1526,6 +1529,9 @@ public:
                     SortCollection(GroupView, [](const TGroup* group) { return group->GetBridgeSyncStatus(); }, ReverseSort);
                     break;
                 case EGroupFields::BridgeMode:
+                    if (GetStoragePoolsResponse && !GetStoragePoolsResponseProcessed) {
+                        return;
+                    }
                     std::stable_partition(GroupView.begin(), GroupView.end(), [this](const TGroup* group) {
                         return group->IsBridgeGroup(BridgeGroups.contains(group->GetBridgeGroupId())) == ReverseSort;
                     });
@@ -1811,6 +1817,12 @@ public:
                         auto itStoragePool = indexStoragePool.find({group->BoxId, group->PoolId});
                         if (itStoragePool != indexStoragePool.end()) {
                             const NKikimrSysView::TStoragePoolInfo* pool = itStoragePool->second;
+                            if (pool->HasBridgeMode() && !pool->GetBridgeMode()) {
+                                // The inline group is itself one of its physical parts. Keep peer links until it is alone.
+                                const auto parts = BridgeGroups.find(group->GroupId);
+                                group->IsRetainedInlineGroup = parts != BridgeGroups.end() &&
+                                    parts->second.size() == 1 && parts->second.front() == group;
+                            }
                             group->PoolName = pool->GetName();
                             group->Kind = pool->GetKind();
                             group->SchemeShardId = pool->GetSchemeshardId();
@@ -1831,11 +1843,11 @@ public:
                     }
                 }
                 FieldsAvailable |= FieldsBsPools;
-                ApplyEverything();
             } else {
                 AddProblem("bsc-storage-pools-no-data");
             }
             GetStoragePoolsResponseProcessed = true;
+            ApplyEverything();
         }
         if (FieldsAvailable.test(+EGroupFields::GroupId) && GetVSlotsResponse && GetVSlotsResponse->IsDone() && !GetVSlotsResponseProcessed) {
             if (GetVSlotsResponse->IsOk()) {
@@ -3129,7 +3141,8 @@ public:
             "Bridge synchronization status from BSC: NOT_REQUIRED, SYNCED, SYNCING, UNKNOWN or PENDING. "
             "Omitted when unavailable. Groups without an observed status use UNKNOWN for grouping and sorting.";
         storageGroupProperties["BridgeMode"]["description"] =
-            "Whether the group belongs to a bridge group, including inline and proxy groups. Omitted without BSC data.";
+            "Whether the group belongs to a bridge group. A lone inline group retained in an ordinary pool reports false. "
+            "Omitted without BSC data.";
         storageGroupProperties["BridgeGroups"]["description"] =
             "Other physical parts of the same bridge group, with GroupId, PileName and the observed BridgeSyncStatus when available. "
             "Excludes this group; includes peers outside the current filter or page. Omitted when empty or unavailable.";

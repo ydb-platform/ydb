@@ -141,13 +141,15 @@ class StreamLookupWorkload:
             self.create_table(scenario)
         for scenario in SCENARIOS:
             condition = "i.key = r.grp" if scenario.multi_match else "i.tenant = r.tenant AND i.key = r.id"
+            # Allow partition skew during lookup/checkpoint recovery before
+            # closing windows; check_windows keeps probing until they close.
             self.pool.execute_with_retries(f"""
                 CREATE STREAMING QUERY `{self.prefix}/slj_{scenario.name}` AS DO BEGIN
                     $input = SELECT * FROM `{self.input_topic}` WITH (
                         FORMAT='json_each_row',
                         SCHEMA (seq Uint64 NOT NULL, batch Uint64 NOT NULL,
                                 key Uint32, tenant Uint32 NOT NULL, time Uint64 NOT NULL),
-                        WATERMARK = CAST(time AS Timestamp) - Interval('PT0S'),
+                        WATERMARK = CAST(time AS Timestamp) - Interval('PT30S'),
                         WATERMARK_GRANULARITY = "PT1S");
                     $joined = SELECT i.seq AS seq, i.batch AS batch, i.time AS time,
                         "{scenario.name}" AS scenario, r.id AS right_id, r.payload AS payload

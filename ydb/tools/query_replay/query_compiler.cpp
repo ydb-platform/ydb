@@ -327,9 +327,10 @@ private:
         });
         auto gucSettings = std::make_shared<TGUCSettings>();
         gucSettings->ImportFromJson(ReplayDetails);
-        MaybeDumpReplayGuc(*gucSettings, ReplayDetails["query_id"].GetStringSafe());
         KqpHost = CreateKqpHost(Gateway, TString(Query->Cluster()), TString(Query->Database()), Config, ModuleResolverState->ModuleResolver,
             federatedQuerySetup, nullptr, gucSettings, NKikimrConfig::TQueryServiceConfig(), Nothing(), FunctionRegistry, false);
+        // Dump the same shared_ptr passed into the host (incl. legacy retry StartCompilation).
+        MaybeDumpReplayGuc(*gucSettings, ReplayDetails["query_id"].GetStringSafe());
 
         IKqpHost::TPrepareSettings prepareSettings;
         prepareSettings.DocumentApiRestricted = false;

@@ -15,6 +15,7 @@ from helpers import (
     KINDS,
     LOCAL_BINARY,
     PLAN_MISMATCH_MARKER,
+    PlanMismatchError,
     TABLE_T1,
     TABLE_T1_INDEXED,
     YT_BINARY,
@@ -98,20 +99,25 @@ DELIBERATE_PLAN_MISMATCH = {
 }
 
 
-def _xfail(kind, query, ticket, *, id):
+def _xfail(kind, query, reason, *, id):
+    # raises=PlanMismatchError: crash/compile_error stay hard fails; XPASS when fixed.
     return pytest.param(
         kind,
         query,
-        marks=pytest.mark.xfail(reason=ticket, strict=True),
+        marks=pytest.mark.xfail(
+            reason=reason,
+            strict=True,
+            raises=PlanMismatchError,
+        ),
         id=f'{id}-{kind}',
     )
 
 
-def _xfail_both(query, ticket, *, id):
-    return tuple(_xfail(kind, query, ticket, id=id) for kind in KINDS)
+def _xfail_both(query, reason, *, id):
+    return tuple(_xfail(kind, query, reason, id=id) for kind in KINDS)
 
 
-# Historical INSERT RETURNING lists the data column; local now matches, yt still FP.
+# YT still compares MultiInsert; local ExtractTableStats drops it → no local plan signal.
 INSERT_RETURNING_PLAN = {
     'query_id': 'plan-insert-returning',
     'query_text': 'INSERT INTO `/Root/t1` (id, val) VALUES (1u, 2u) RETURNING id;',
@@ -124,11 +130,15 @@ INSERT_RETURNING_PLAN = {
     **table_meta(TABLE_T1),
 }
 
-# Same assert_plan_ok as MATCHING_PLANS; xfail until QR compare normalizes these shapes.
+# Same assert_plan_ok as MATCHING_PLANS; xfail until ticket fix — then remove the mark.
 KNOWN_FALSE_POSITIVE_CASES = (
-    # Local matches current compiler; keep yt xfail (YDBBUGS-1318).
-    _xfail('yt', INSERT_RETURNING_PLAN, 'YDBBUGS-1318', id='insert-returning'),
-    # Historical UPDATE uses schema column names; current often emits new/old (+ UpdateIndexes).
+    _xfail(
+        'yt',
+        INSERT_RETURNING_PLAN,
+        'YDBBUGS-1318: YT flags MultiInsert write-column drift on INSERT RETURNING; '
+        'drop xfail after compare/normalize (local ignores MultiInsert entirely)',
+        id='insert-returning',
+    ),
     *_xfail_both(
         {
             'query_id': 'plan-update-indexes',
@@ -142,10 +152,11 @@ KNOWN_FALSE_POSITIVE_CASES = (
             }),
             **table_meta(TABLE_T1_INDEXED),
         },
-        'YDBBUGS-1275',
+        'YDBBUGS-1275: UPDATE on indexed table — historical schema columns vs '
+        'new/old (+ UpdateIndexes) write shape; drop xfail after normalize',
         id='update-indexes',
     ),
-    # Old plan has no index write ops; new may add writes on indexImplTable.
+    # Base-table Lookup matches stream-index old-val read; only index writes differ.
     *_xfail_both(
         {
             'query_id': 'plan-extra-writing-new-index',
@@ -154,6 +165,7 @@ KNOWN_FALSE_POSITIVE_CASES = (
                 'tables': [
                     {
                         'name': '/Root/t1',
+                        'reads': [{'type': 'Lookup', 'columns': ['id', 'val']}],
                         'writes': [{'type': 'MultiUpsert', 'columns': ['val']}],
                     },
                     {
@@ -164,10 +176,10 @@ KNOWN_FALSE_POSITIVE_CASES = (
             }),
             **table_meta(TABLE_T1_INDEXED),
         },
-        'YDBBUGS-1316',
+        'YDBBUGS-1316: ExtraWriting on indexImplTable (old empty writes vs new '
+        'index-maintain writes); drop xfail after compare accepts / normalizes',
         id='extra-writing-new-index',
     ),
-    # Old plan still lists a separate index write; new may fold it away / shrink writes.
     *_xfail_both(
         {
             'query_id': 'plan-extra-writing-old-index',
@@ -176,6 +188,7 @@ KNOWN_FALSE_POSITIVE_CASES = (
                 'tables': [
                     {
                         'name': '/Root/t1',
+                        'reads': [{'type': 'Lookup', 'columns': ['id', 'val']}],
                         'writes': [{'type': 'MultiUpsert', 'columns': ['val']}],
                     },
                     {
@@ -186,7 +199,8 @@ KNOWN_FALSE_POSITIVE_CASES = (
             }),
             **table_meta(TABLE_T1_INDEXED),
         },
-        'YDBBUGS-1317',
+        'YDBBUGS-1317: ExtraWriting — old plan keeps a separate index write that '
+        'new may fold away; drop xfail after compare accepts / normalizes',
         id='extra-writing-old-index',
     ),
 )

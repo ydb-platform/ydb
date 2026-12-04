@@ -22,6 +22,14 @@ EMPTY_PLAN = json.dumps({'tables': []})
 PLAN_MISMATCH_MARKER = 'Found plan mismatch'
 REPLAY_GUC_MARKER = 'Replay GUC:'
 
+
+class PlanMismatchError(AssertionError):
+    """Recorded plan still disagrees with the recomputed one.
+
+    Known-FP xfails use ``raises=PlanMismatchError`` so compile/process
+    failures stay hard fails; drop those xfails once the ticket is fixed.
+    """
+
 # Opt-in only; never set in production QR pipelines (may contain ydb_user).
 DUMP_GUC_ENV = {'YDB_QUERY_REPLAY_DUMP_GUC': '1'}
 
@@ -199,7 +207,8 @@ def assert_local_compile_ok(query, **run_kwargs):
 
 def assert_local_plan_ok(query):
     output = assert_local_compile_ok(query)
-    assert PLAN_MISMATCH_MARKER not in output, _msg(query, output)
+    if PLAN_MISMATCH_MARKER in output:
+        raise PlanMismatchError(_msg(query, output))
     return output
 
 
@@ -221,10 +230,13 @@ def assert_yt_ok(query, *options):
     result = run_replay(YT_BINARY, query, *options)
     output = result.stdout
     assert result.returncode == 0, _msg(query, output)
+    # Raise PlanMismatchError before unspecified checks so known-FP xfails
+    # do not swallow compile_error / missing success as the same XFAIL.
+    if PLAN_MISMATCH_MARKER in output:
+        raise PlanMismatchError(_msg(query, output))
     lines = output.splitlines()
     assert 'unspecified' in lines, _msg(query, output)
     assert 'compile_error' not in lines, _msg(query, output)
-    assert PLAN_MISMATCH_MARKER not in output, _msg(query, output)
     return output
 
 

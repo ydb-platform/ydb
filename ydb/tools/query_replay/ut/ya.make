@@ -1,6 +1,7 @@
 PY3TEST()
 
 PY_SRCS(
+    TOP_LEVEL
     helpers.py
 )
 

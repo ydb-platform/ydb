@@ -1503,6 +1503,9 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 "no determinism contract for UDF Yson2.ParseJson"},
             {GeneratedColumnDDL("IF(Yson2::ParseJson(COALESCE(s, '{}')) IS NOT NULL, 1, 0)", "", mode),
                 "no determinism contract for UDF Yson2.ParseJson"},
+            {GeneratedColumnDDL(R"(
+                CAST(ListLength(ListMap(EmptyList(), ($item) -> (Yson2::ParseJson('{}') IS NOT NULL))) AS Int32)
+            )", "", mode), "no determinism contract for UDF Yson2.ParseJson"},
             {GeneratedColumnDDL("(($value, $unused) -> { RETURN $value; })(k, Yson2::ParseJson(s))", "", mode),
                 "no determinism contract for UDF Yson2.ParseJson"},
             {GeneratedColumnDDL(R"(
@@ -2247,6 +2250,29 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         )", "[[1;[12];[3];[4];[15];[6]];[2;[13];[4];[5];#;#]]");
     }
 
+    Y_UNIT_TEST_TWIN(GeneratedDictLookupKeepsFirstValue, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        const TString ddl = TStringBuilder() << R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL, a Int32 NOT NULL,
+                literal Int32 GENERATED ALWAYS AS (
+                    DictLookup(AsDict(AsTuple(a, 10), AsTuple(k, 20)), k)
+                ) )" << mode << R"(,
+                typed Int32 GENERATED ALWAYS AS (
+                    DictLookup(YQL::Dict(DictType(Int32, Int32), (a, 10), (k, 20)), k)
+                ) )" << mode << R"(,
+                conditional Int32 GENERATED ALWAYS AS (
+                    DictLookup(IF(k > 0, AsDict(AsTuple(a, 10), AsTuple(k, 20)), AsDict(AsTuple(k, 30))), k)
+                ) )" << mode << R"(,
+                PRIMARY KEY (k)
+            );
+        )";
+        TTestFixture fixture(ddl, "INSERT INTO TestTable (k,a) VALUES (-1,-1),(1,1),(2,3);");
+        fixture.Check(R"(
+            SELECT k, literal, typed, conditional FROM TestTable ORDER BY k;
+        )", "[[-1;[10];[10];[30]];[1;[10];[10];[10]];[2;[20];[20];[20]]]");
+    }
+
     Y_UNIT_TEST_TWIN(GeneratedStringAndDigestFunctionsAreRowLocal, Stored) {
         const char* mode = Stored ? "STORED" : "VIRTUAL";
         const TString ddl = TStringBuilder() << R"(
@@ -2410,6 +2436,16 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 ignores_named_document Int32 GENERATED ALWAYS AS (
                     YQL::NamedApply(($value, $unused) -> ($value), (k + 2, Yson2::ParseJson(doc)), <||>)
                 ) )" << mode << R"(,
+                maps_empty_list Uint64 GENERATED ALWAYS AS (
+                    ListLength(ListMap(EmptyList(), ($item) -> (Yson2::ParseJson(Json('{}')) IS NOT NULL)))
+                ) )" << mode << R"(,
+                filters_empty_list Uint64 GENERATED ALWAYS AS (
+                    (($doc) -> {
+                        RETURN ListLength(ListFilter(EmptyList(), ($item) -> (
+                            Yson2::ParseJson(COALESCE($doc, Json('{}'))) IS NOT NULL
+                        )));
+                    })(doc)
+                ) )" << mode << R"(,
                 PRIMARY KEY (k)
             );
         )";
@@ -2425,10 +2461,10 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             TTestFixture fixture(ddl, seed, appConfig);
             fixture.Check(R"(
                 SELECT k, has_document, has_valid_text, has_composed_document, has_lambda_document,
-                    ignores_document, ignores_nested_document, ignores_named_document
+                    ignores_document, ignores_nested_document, ignores_named_document, maps_empty_list, filters_empty_list
                 FROM TestTable ORDER BY k;
-            )", R"([[1;[%true];[%true];[%true];[%true];[1];[2];[3]];
-                     [2;[%false];[%false];[%true];[%true];[2];[3];[4]]])");
+            )", R"([[1;[%true];[%true];[%true];[%true];[1];[2];[3];[0u];[0u]];
+                     [2;[%false];[%false];[%true];[%true];[2];[3];[4];[0u];[0u]]])");
         }
     }
 

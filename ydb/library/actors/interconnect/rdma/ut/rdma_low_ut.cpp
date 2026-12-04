@@ -265,7 +265,7 @@ void DoReadInOneProcess(TString bindTo, NInterconnect::NRdma::ECqMode mode) {
 
     ReadOneMemRegion(rdma, rdma->Qp2, reg1->GetAddr(), reg1->GetRKey(rdma->Ctx->GetDeviceIndex()), MEM_REG_SZ, reg2);
 
-    ASSERT_TRUE(strncmp((char*)reg1->GetAddr(), (char*)reg2->GetAddr(), MEM_REG_SZ) == 0);
+    ASSERT_EQ(memcmp(reg1->GetAddr(), reg2->GetAddr(), MEM_REG_SZ), 0);
 }
 
 void DoSendReceiveInOneProcess(TString bindTo, NInterconnect::NRdma::ECqMode mode) {
@@ -759,7 +759,7 @@ TEST_P(TCqMode, ReadInOneProcessWithQpInterruption) {
         switch (readResult) {
             case EReadResult::OK: // corruptor fired too late, just check data is ok
                 {
-                    ASSERT_TRUE(strncmp(expected.data(), (char*)reg2->GetAddr(), MEM_REG_SZ) == 0);
+                    ASSERT_EQ(memcmp(expected.data(), reg2->GetAddr(), MEM_REG_SZ), 0);
                     // Additional check CQ has no leaked WR after async completion callback returns.
                     // In CQ processing we call wr->Reply(...) first and ReturnWr(wr) second. ReadOneMemRegion()
                     // unblocks on the callback from Reply(), so immediately after it returns we may observe

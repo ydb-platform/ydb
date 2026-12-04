@@ -1036,6 +1036,10 @@ namespace {
                 return IGraphTransformer::TStatus::Error;
             }
 
+            if (!UpdateLambdaAllArgumentsTypes(lambda, {rowType}, ctx)) {
+                return IGraphTransformer::TStatus::Error;
+            }
+
             const auto finding = AnalyzeRowExpression(lambda->Tail(), lambda->Head().Head(), &typeCtx);
             if (!ReportGeneratedColumnDeterminism(finding, columnName, ctx)) {
                 return IGraphTransformer::TStatus::Error;
@@ -1067,11 +1071,6 @@ namespace {
             // Persist the dependency columns
             columnMeta.DefaultExpression->Dependencies.assign(refs.begin(), refs.end());
             Sort(columnMeta.DefaultExpression->Dependencies);
-
-            // Type the expression against the row struct
-            if (!UpdateLambdaAllArgumentsTypes(lambda, {rowType}, ctx)) {
-                return IGraphTransformer::TStatus::Error;
-            }
 
             // Type the expression body
             if (!NKikimr::NKqp::InstantAnnotateKqpTypes(lambda, ctx, typeCtx,

@@ -130,6 +130,26 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
         UNIT_ASSERT_VALUES_EQUAL(finding.Node, opaque.Get());
     }
 
+    Y_UNIT_TEST(RowDeterminismLimitsWorkAcrossLambdaCalls) {
+        TExprContext ctx;
+        const auto pos = TPositionHandle();
+        const auto row = ctx.NewArgument(pos, "row");
+        const auto argument = ctx.NewArgument(pos, "value");
+        const auto identity = ctx.NewLambda(pos, ctx.NewArguments(pos, {argument}), TExprNode::TPtr(argument));
+        const auto value = ctx.NewCallable(pos, "Member", {row, ctx.NewAtom(pos, "value")});
+
+        TExprNodeList calls;
+        calls.reserve(50'000);
+        for (size_t i = 0; i < 50'000; ++i) {
+            calls.push_back(ctx.NewCallable(pos, "Apply", {identity, value}));
+        }
+
+        const auto tuple = ctx.NewList(pos, std::move(calls));
+        const auto finding = AnalyzeRowExpression(*tuple, *row);
+        UNIT_ASSERT(!ReportGeneratedColumnDeterminism(finding, "result", ctx));
+        UNIT_ASSERT_STRING_CONTAINS(ctx.IssueManager.GetIssues().ToString(), "too complex to check for determinism");
+    }
+
     Y_UNIT_TEST(RowDeterminismPrefersFirstNonRepeatableOperation) {
         TExprContext ctx;
         const auto pos = TPositionHandle();

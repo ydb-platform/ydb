@@ -7,6 +7,7 @@
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/core/yql_type_annotation.h>
 #include <yql/essentials/minikql/mkql_function_registry.h>
+#include <yql/essentials/minikql/mkql_type_ops.h>
 
 #include <util/string/builder.h>
 
@@ -116,6 +117,16 @@ bool HasDefaultUdfConfiguration(const TExprNode& node) {
     });
 }
 
+bool IsJsonType(const TTypeAnnotationNode* type) {
+    if (!type) {
+        return false;
+    }
+
+    type = RemoveOptionalType(type);
+    return type->GetKind() == ETypeAnnotationKind::Data
+        && type->Cast<TDataExprType>()->GetSlot() == EDataSlot::Json;
+}
+
 bool HasJsonArgument(const TExprNode& udf) {
     const auto type = udf.GetTypeAnn();
     if (!type || type->GetKind() != ETypeAnnotationKind::Callable) {
@@ -123,16 +134,40 @@ bool HasJsonArgument(const TExprNode& udf) {
     }
 
     const auto& args = type->Cast<TCallableExprType>()->GetArguments();
-    if (args.empty()) {
+    return !args.empty() && IsJsonType(args.front().Type);
+}
+
+bool HasKnownJsonSqlArgument(const TExprNode& call, const TExprNode& row) {
+    if (!call.IsCallable("SqlCall") || call.ChildrenSize() != 2 || !call.Tail().IsList()
+        || call.Tail().ChildrenSize() != 1)
+    {
         return false;
     }
 
-    const auto* argType = RemoveOptionalType(args.front().Type);
-    return argType->GetKind() == ETypeAnnotationKind::Data
-        && argType->Cast<TDataExprType>()->GetSlot() == NKikimr::NUdf::EDataSlot::Json;
+    const auto& args = call.Tail().Head();
+    if (!args.IsCallable("PositionalArgs") || args.ChildrenSize() < 1 || args.ChildrenSize() > 2) {
+        return false;
+    }
+
+    const auto& value = args.Head();
+    const auto* rowType = row.GetTypeAnn().Get();
+    if (rowType && rowType->GetKind() == ETypeAnnotationKind::Struct && IsColumnReference(value, &row)) {
+        const auto* schema = rowType->Cast<TStructExprType>();
+        const auto index = schema->FindItem(value.Tail().Content());
+        return index && IsJsonType(schema->GetItems()[*index]->GetItemType());
+    }
+
+    if (value.IsCallable("SafeCast") && value.ChildrenSize() == 2) {
+        const auto& type = value.Tail();
+        return type.IsAtom("Json")
+            || (type.IsCallable("DataType") && type.ChildrenSize() == 1 && type.Head().IsAtom("Json"));
+    }
+
+    return IsJsonType(value.GetTypeAnn())
+        || (value.IsCallable("Json") && value.ChildrenSize() == 1 && value.Head().IsAtom());
 }
 
-bool IsReviewedUdf(const TExprNode& node, TStringBuf name) {
+bool IsReviewedUdf(const TExprNode& node, TStringBuf name, const TExprNode* row) {
     static const THashSet<TStringBuf> methods = {
         "String.AsciiToLower", "Unicode.ToLower", "Unicode.ToUpper",
         "Digest.Crc32c", "Math.IsFinite", "DateTime2.ToSeconds", "Re2.IsValidRegexp",
@@ -142,11 +177,12 @@ bool IsReviewedUdf(const TExprNode& node, TStringBuf name) {
     };
 
     // The Json overload parses input already validated by the same JSON reader.
-    return methods.contains(name) || (name == "Yson2.ParseJson" && HasJsonArgument(node));
+    return methods.contains(name) || (name == "Yson2.ParseJson"
+        && (HasJsonArgument(node) || (row && HasKnownJsonSqlArgument(node, *row))));
 }
 
-bool IsTrustedUdf(const TExprNode& node, TStringBuf name, const TTypeAnnotationContext* types) {
-    if (!IsReviewedUdf(node, name) || !types || !types->UdfResolver || !HasDefaultUdfConfiguration(node)) {
+bool IsTrustedUdf(const TExprNode& node, TStringBuf name, const TTypeAnnotationContext* types, const TExprNode* row = nullptr) {
+    if (!IsReviewedUdf(node, name, row) || !types || !types->UdfResolver || !HasDefaultUdfConfiguration(node)) {
         return false;
     }
 
@@ -172,15 +208,30 @@ bool HasErrorHandler(const TExprNode& node, size_t index) {
     return index < node.ChildrenSize() && node.Child(index)->IsAtom("Error");
 }
 
+bool IsRepresentableIntegerLiteral(const TExprNode& fallback, const TTypeAnnotationNode* target) {
+    if (target->GetKind() != ETypeAnnotationKind::Data) {
+        return false;
+    }
+
+    const auto& value = fallback.IsCallable("Just") && fallback.ChildrenSize() == 1 ? fallback.Head() : fallback;
+    const auto slot = target->Cast<TDataExprType>()->GetSlot();
+    return IsDataTypeIntegral(slot) && NNodes::TCoIntegralCtor::Match(&value)
+        && value.ChildrenSize() == 1 && value.Head().IsAtom()
+        && NKikimr::NMiniKQL::IsValidStringValue(slot, value.Head().Content());
+}
+
 bool JsonValueErrorDefaultMayFail(const TExprNode& node) {
     const auto result = node.GetTypeAnn();
     if (!result || node.ChildrenSize() <= NNodes::TCoJsonValue::idx_OnError) {
         return false;
     }
 
-    const auto fallback = node.Child(NNodes::TCoJsonValue::idx_OnError)->GetTypeAnn();
-    return fallback && fallback->GetKind() != ETypeAnnotationKind::Null
-        && (CastResult<false>(RemoveOptionalType(fallback), RemoveOptionalType(result)) & NKikimr::NUdf::ECastOptions::MayFail);
+    const auto* fallback = node.Child(NNodes::TCoJsonValue::idx_OnError);
+    const auto fallbackType = fallback->GetTypeAnn();
+    const auto* target = RemoveOptionalType(result);
+    return fallbackType && fallbackType->GetKind() != ETypeAnnotationKind::Null
+        && (CastResult<false>(RemoveOptionalType(fallbackType), target) & NKikimr::NUdf::ECastOptions::MayFail)
+        && !IsRepresentableIntegerLiteral(*fallback, target);
 }
 
 TStringBuf JsonErrorOperation(const TExprNode& node) {
@@ -252,7 +303,8 @@ bool HasUnreviewedPgOverload(const TExprNode& node) {
     }
 
     if (!NNodes::TCoCompare::Match(&node) && !node.IsCallable({"Min", "Max", "AggrMin", "AggrMax",
-        "SqlIn", "ListHas", "Contains", "Lookup", "ToDict", "Dict", "AsDict", "Sort", "Top", "TopSort", "UniqStable"}))
+        "IsDistinctFrom", "IsNotDistinctFrom", "SqlIn", "ListHas", "Contains", "Lookup",
+        "ToDict", "Dict", "AsDict", "AsSet", "Sort", "Top", "TopSort", "UniqStable"}))
     {
         return false;
     }
@@ -278,43 +330,12 @@ bool HasUnreviewedPgOverload(const TExprNode& node) {
     return false;
 }
 
-const TExprNode& UnwrapCallee(const TExprNode& node) {
-    if ((node.IsCallable({"AssumeStrict", "AssumeNonStrict"}) && node.ChildrenSize() == 1)
-        || (node.IsCallable("WithOptionalArgs") && node.ChildrenSize() == 2))
-    {
-        return UnwrapCallee(node.Head());
-    }
-    return node;
-}
-
 struct TScope {
     const TScope* Parent = nullptr;
     const TExprNode* Arguments = nullptr;
     const TExprNode* Application = nullptr;
     TNodeSet Visited;
-
-    std::pair<const TScope*, size_t> FindBinder(const TExprNode& argument) const {
-        for (auto scope = this; scope && scope->Arguments; scope = scope->Parent) {
-            for (size_t i = 0; i < scope->Arguments->ChildrenSize(); ++i) {
-                if (scope->Arguments->Child(i) == &argument) {
-                    return {scope, i};
-                }
-            }
-        }
-        return {nullptr, 0};
-    }
 };
-
-bool HasKnownCallee(const TExprNode& node, const TScope& scope) {
-    const auto& callee = UnwrapCallee(node);
-    if (!callee.IsArgument()) {
-        return callee.IsLambda() || callee.IsCallable("Udf");
-    }
-
-    const auto [binder, index] = scope.FindBinder(callee);
-    return binder && binder->Application && index + 1 < binder->Application->ChildrenSize()
-        && HasKnownCallee(*binder->Application->Child(index + 1), *binder->Parent);
-}
 
 class TRowExpressionAnalyzer {
 public:
@@ -330,20 +351,77 @@ public:
     }
 
 private:
+    static constexpr size_t MaxWork = 100'000;
+
     void Record(EResult result, const TExprNode& node, TString reason) {
         if (result > Finding.Result) {
             Finding = {result, &node, std::move(reason)};
         }
     }
 
+    bool CanContinue() const {
+        return Finding.Result < EResult::ContainsNonRepeatableOperation;
+    }
+
+    bool TakeStep(const TExprNode& node) {
+        if (RemainingWork == 0) {
+            Record(EResult::TooComplex, node, {});
+            return false;
+        }
+
+        --RemainingWork;
+        return true;
+    }
+
+    std::pair<const TScope*, size_t> FindBinder(const TExprNode& argument, const TScope& useScope) {
+        for (auto scope = &useScope; scope && scope->Arguments && TakeStep(argument); scope = scope->Parent) {
+            for (size_t i = 0; i < scope->Arguments->ChildrenSize() && TakeStep(argument); ++i) {
+                if (scope->Arguments->Child(i) == &argument) {
+                    return {scope, i};
+                }
+            }
+        }
+        return {nullptr, 0};
+    }
+
+    const TExprNode& UnwrapCallee(const TExprNode& node) {
+        auto* callee = &node;
+        while (((callee->IsCallable({"AssumeStrict", "AssumeNonStrict"}) && callee->ChildrenSize() == 1)
+            || (callee->IsCallable("WithOptionalArgs") && callee->ChildrenSize() == 2)) && TakeStep(*callee))
+        {
+            callee = callee->Child(0);
+        }
+        return *callee;
+    }
+
+    bool HasKnownCallee(const TExprNode& node, const TScope& scope) {
+        auto* callee = &node;
+        auto* useScope = &scope;
+        while (CanContinue()) {
+            callee = &UnwrapCallee(*callee);
+            if (!callee->IsArgument()) {
+                return callee->IsLambda() || callee->IsCallable("Udf");
+            }
+
+            const auto [binder, index] = FindBinder(*callee, *useScope);
+            if (!binder || !binder->Application || index + 1 >= binder->Application->ChildrenSize()) {
+                return false;
+            }
+
+            callee = binder->Application->Child(index + 1);
+            useScope = binder->Parent;
+        }
+        return false;
+    }
+
     void Classify(const TExprNode& node, const TScope& scope) {
         if (const auto operation = NonRepeatableOperation(node); !operation.empty()) {
             Record(EResult::ContainsNonRepeatableOperation, node, TString(operation));
-        } else if (node.IsArgument() && (&node == &RowArg || !scope.FindBinder(node).first)) {
+        } else if (node.IsArgument() && (&node == &RowArg || !FindBinder(node, scope).first)) {
             Record(EResult::Unknown, node, &node == &RowArg ? "whole-row reference" : "unbound argument");
         } else if (IsUdf(node)) {
             const auto name = GetUdfName(node);
-            if (node.IsCallable("ScriptUdf") || !IsTrustedUdf(node, name, Types)) {
+            if (node.IsCallable("ScriptUdf") || !IsTrustedUdf(node, name, Types, &RowArg)) {
                 Record(EResult::Unknown, node, TStringBuilder() << "UDF " << name);
             }
         } else if (node.IsCallable({"Apply", "NamedApply"})) {
@@ -356,7 +434,7 @@ private:
     }
 
     void Visit(const TExprNode& node, TScope& scope, const TExprNode* application = nullptr) {
-        if (Finding.Result == EResult::ContainsNonRepeatableOperation || (!application && !scope.Visited.insert(&node).second)
+        if (!CanContinue() || !TakeStep(node) || (!application && !scope.Visited.insert(&node).second)
             || IsColumnReference(node, &RowArg))
         {
             return;
@@ -369,11 +447,11 @@ private:
         Classify(node, scope);
         if (node.IsLambda()) {
             TScope nested{.Parent = &scope, .Arguments = node.Child(0), .Application = application, .Visited = {}};
-            for (size_t i = 1; i < node.ChildrenSize(); ++i) {
+            for (size_t i = 1; i < node.ChildrenSize() && CanContinue(); ++i) {
                 Visit(*node.Child(i), nested);
             }
         } else {
-            for (size_t i = 0; i < node.ChildrenSize(); ++i) {
+            for (size_t i = 0; i < node.ChildrenSize() && CanContinue(); ++i) {
                 const auto& child = *node.Child(i);
                 const auto* directCall = i == 0 && node.IsCallable("Apply") && UnwrapCallee(child).IsLambda() ? &node : nullptr;
                 Visit(child, scope, i == 0 && application ? application : directCall);
@@ -387,6 +465,7 @@ private:
 
     const TExprNode& RowArg;
     const TTypeAnnotationContext* Types;
+    size_t RemainingWork = MaxWork;
     TRowExpressionFinding Finding;
 };
 
@@ -450,7 +529,9 @@ bool ReportGeneratedColumnDeterminism(const TRowExpressionFinding& finding, TStr
 
     TStringBuilder message;
     message << "Generated column " << columnName << " expression ";
-    if (finding.Result == EResult::ContainsErrorOperation) {
+    if (finding.Result == EResult::TooComplex) {
+        message << "is too complex to check for determinism";
+    } else if (finding.Result == EResult::ContainsErrorOperation) {
         message << "contains an operation that can raise an error: ";
     } else if (finding.Result == EResult::ContainsNonRepeatableOperation) {
         message << "must be deterministic, but it contains a non-repeatable operation: ";

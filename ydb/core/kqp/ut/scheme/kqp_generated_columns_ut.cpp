@@ -189,8 +189,9 @@ void CheckGeneratedColumnAnsiIn(bool stored, bool createThroughTableApi) {
     CompareYson(expected, FormatResultSetYson(tableResult.GetResultSet(0)));
 }
 
-void CheckGeneratedColumnsRejected(const std::vector<std::pair<std::string, TString>>& cases) {
-    auto appConfig = GeneratedColumnsAppConfig();
+void CheckGeneratedColumnsRejected(const std::vector<std::pair<std::string, TString>>& cases,
+    const NKikimrConfig::TAppConfig& appConfig = GeneratedColumnsAppConfig())
+{
     TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));
 
     auto db = kikimr.GetQueryClient();
@@ -1497,6 +1498,8 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 "no determinism contract for UDF Unicode.UnknownMethod"},
             {GeneratedColumnDDL("IF(Yson2::ParseJson(s) IS NULL, 0, 1)", "", mode),
                 "no determinism contract for UDF Yson2.ParseJson"},
+            {GeneratedColumnDDL("IF(FALSE AND Yson2::ParseJson(s) IS NOT NULL, 0, k)", "", mode),
+                "no determinism contract for UDF Yson2.ParseJson"},
             {GeneratedColumnDDL("CAST(TestUdfs::RandString(3u) AS Int32)", "", mode),
                 "no determinism contract for UDF TestUdfs.RandString"},
             {GeneratedColumnDDL("CAST(Pg::random() AS Int32)", "", mode),
@@ -1545,6 +1548,12 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             {GeneratedColumnDDL("JSON_VALUE(CAST(s AS Json), '$.a' RETURNING Int32 ERROR ON ERROR)", "", mode),
                 "an operation that can raise an error: JSON_VALUE ERROR ON ERROR"},
             {GeneratedColumnDDL("JSON_VALUE(CAST(s AS Json), '$.a' RETURNING Int32 DEFAULT s ON ERROR)", "", mode),
+                "an operation that can raise an error: JSON_VALUE DEFAULT ON ERROR conversion"},
+            {GeneratedColumnDDL("JSON_VALUE(CAST(s AS Json), '$.a' RETURNING Uint8 DEFAULT 256 ON ERROR)", "", mode),
+                "an operation that can raise an error: JSON_VALUE DEFAULT ON ERROR conversion"},
+            {GeneratedColumnDDL("JSON_VALUE(CAST(s AS Json), '$.a' RETURNING Uint8 DEFAULT -1 ON ERROR)", "", mode),
+                "an operation that can raise an error: JSON_VALUE DEFAULT ON ERROR conversion"},
+            {GeneratedColumnDDL("JSON_VALUE(CAST(s AS Json), '$.a' RETURNING Uint8 DEFAULT k ON ERROR)", "", mode),
                 "an operation that can raise an error: JSON_VALUE DEFAULT ON ERROR conversion"},
             {GeneratedColumnDDL("IF(JSON_QUERY(CAST(s AS Json), '$.a' ERROR ON EMPTY) IS NULL, 0, 1)", "", mode),
                 "an operation that can raise an error: JSON_QUERY ERROR ON EMPTY"},
@@ -1876,6 +1885,54 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         fixture.Check("SELECT k, has_key FROM TestTable ORDER BY k;", "[[1;[%true]];[2;[%false]];[3;[%false]]]");
     }
 
+    Y_UNIT_TEST_TWIN(ParseJsonAcceptsJsonArguments, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        const TString ddl = TStringBuilder() << R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL,
+                doc Json,
+                raw String,
+                has_document Bool GENERATED ALWAYS AS (Yson2::ParseJson(doc) IS NOT NULL) )" << mode << R"(,
+                has_valid_text Bool GENERATED ALWAYS AS (
+                    Yson2::ParseJson(CAST(raw AS Json)) IS NOT NULL
+                ) )" << mode << R"(,
+                PRIMARY KEY (k)
+            );
+        )";
+        TTestFixture fixture(ddl, R"(
+            UPSERT INTO TestTable (k, doc, raw) VALUES
+                (1, Json(@@{"a":1}@@), '{"a":1}'),
+                (2, NULL, 'invalid');
+        )");
+        fixture.Check("SELECT k, has_document, has_valid_text FROM TestTable ORDER BY k;",
+            "[[1;[%true];[%true]];[2;[%false];[%false]]]");
+    }
+
+    Y_UNIT_TEST_TWIN(JsonValueAcceptsRepresentableIntegerDefaults, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        const TString ddl = TStringBuilder() << R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL,
+                doc Json,
+                zero_fallback Uint8 GENERATED ALWAYS AS (
+                    JSON_VALUE(doc, '$.a' RETURNING Uint8 DEFAULT 0 ON ERROR)
+                ) )" << mode << R"(,
+                max_fallback Uint8 GENERATED ALWAYS AS (
+                    JSON_VALUE(doc, '$.a' RETURNING Uint8 DEFAULT 255 ON ERROR)
+                ) )" << mode << R"(,
+                min_fallback Int8 GENERATED ALWAYS AS (
+                    JSON_VALUE(doc, '$.a' RETURNING Int8 DEFAULT -128 ON ERROR)
+                ) )" << mode << R"(,
+                PRIMARY KEY (k)
+            );
+        )";
+        TTestFixture fixture(ddl, R"(
+            UPSERT INTO TestTable (k, doc) VALUES (1, Json(@@{"a":"bad"}@@)), (2, Json(@@{"a":3}@@));
+        )");
+        fixture.Check("SELECT k, zero_fallback, max_fallback, min_fallback FROM TestTable ORDER BY k;",
+            "[[1;[0u];[255u];[-128]];[2;[3u];[3u];[3]]]");
+    }
+
     Y_UNIT_TEST_TWIN(JsonExistsIsRowDeterministic, Stored) {
         const char* mode = Stored ? "STORED" : "VIRTUAL";
         const TString ddl = TStringBuilder() << R"(
@@ -1905,7 +1962,13 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
 
     Y_UNIT_TEST_TWIN(UnreviewedPgComparisonRejected, Stored) {
         const char* mode = Stored ? "STORED" : "VIRTUAL";
-        for (const char* predicate : {"lhs < rhs", "lhs IN AsList(rhs)"}) {
+        auto appConfig = GeneratedColumnsPgAppConfig();
+        appConfig.MutableFeatureFlags()->SetEnableTablePgTypes(true);
+
+        std::vector<std::pair<std::string, TString>> cases;
+        for (const char* predicate : {"lhs < rhs", "lhs IN AsList(rhs)",
+                "lhs IS DISTINCT FROM rhs", "lhs IS NOT DISTINCT FROM rhs"})
+        {
             const TString ddl = TStringBuilder() << R"(
                 CREATE TABLE TestTable (
                     k Int32 NOT NULL,
@@ -1915,8 +1978,30 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                     PRIMARY KEY (k)
                 );
             )";
-            CheckGeneratedColumnRejected(ddl, "no determinism contract for PostgreSQL operation", GeneratedColumnsPgAppConfig());
+            cases.emplace_back(ddl, "no determinism contract for PostgreSQL operation");
         }
+        CheckGeneratedColumnsRejected(cases, appConfig);
+    }
+
+    Y_UNIT_TEST_TWIN(UnreviewedPgSetKeysRejected, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        auto appConfig = GeneratedColumnsPgAppConfig();
+        appConfig.MutableFeatureFlags()->SetEnableTablePgTypes(true);
+
+        std::vector<std::pair<std::string, TString>> cases;
+        for (const char* constructor : {"AsSet", "AsSetStrict"}) {
+            const TString ddl = TStringBuilder() << R"(
+                CREATE TABLE TestTable (
+                    k Int32 NOT NULL,
+                    lhs PgText,
+                    rhs PgText,
+                    v Uint64 GENERATED ALWAYS AS (DictLength()" << constructor << "(lhs, rhs))) " << mode << R"(,
+                    PRIMARY KEY (k)
+                );
+            )";
+            cases.emplace_back(ddl, "no determinism contract for PostgreSQL operation AsSet");
+        }
+        CheckGeneratedColumnsRejected(cases, appConfig);
     }
 
     Y_UNIT_TEST_TWIN(UnreviewedPgUniquenessRejected, Stored) {

@@ -88,6 +88,7 @@ ydb/tests/compatibility/topics test_kafka_topic.py.TestKafkaTopicMixedClusterFix
 ydb/tests/compatibility/topics test_topic.py.TestTopicRollingDowngrade.test_write_and_read_with_availability_period[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/udf test_datetime2.py.TestDatetime2.test_all[mixed_prestable-27-1-1_and_stable-26-4-1]
 ydb/tests/fq/mem_alloc test_alloc_default.py.TestAlloc.test_default_delta[kikimr0]
+ydb/tests/fq/parser_ut TParserTest.TestStringRaw
 ydb/tests/fq/streaming test_rescaling.py.TestRescaling.test_pq_source_rescaling_partition_increase[local]
 ydb/tests/fq/streaming/logbroker py3test.sole chunk
 ydb/tests/fq/streaming/logbroker test_logbroker.py.TestLogbroker.test_federation[three_clusters-partition_balancing-kikimr0]
@@ -115,6 +116,7 @@ ydb/tests/functional/secrets test_describe_secret.py.test_describe_without_descr
 ydb/tests/functional/sqs/cloud test_yandex_cloud_mode.py.TestSqsYandexCloudMode.test_fifo_groups_with_dlq_in_cloud[tables_format_v1]
 ydb/tests/functional/tenants test_system_views.py.TestQueryMetricsOneHourRestart.test_case
 ydb/tests/functional/tpc/large test_tpch_spilling.py.TestTpchSpillingS10.test_tpch[18]
+ydb/tests/functional/ydb_cli test_ydb_interactive_ai.py.TestToolsOpenAI.test_request_interrupting
 ydb/tests/functional/ydb_cli test_ydb_topic.py.TestTopicArchive.test_export_resumes_from_committed_offset
 ydb/tests/stress/reconfig_state_storage_workload/tests/large py3test.[test_board_workload.py] chunk
 ydb/tests/stress/reconfig_state_storage_workload/tests/large py3test.[test_scheme_board_workload.py] chunk

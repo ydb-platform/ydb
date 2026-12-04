@@ -110,6 +110,8 @@ private:
     bool NameAssignmentInProcess = false;
     TActorId StreamCreator;
     TActorId StreamRemover;
+    // The controller itself when it cancelled a create that DONE cannot send without a source connection.
+    TActorId CreateCanceller;
 
 }; // TTargetWithStream
 

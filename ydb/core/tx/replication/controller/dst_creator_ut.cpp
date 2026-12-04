@@ -1833,6 +1833,109 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         UNIT_ASSERT_VALUES_EQUAL(originalTable.TablePartitionsSize(), replicatedTable.TablePartitionsSize());
     }
 
+    void StampOwner(TEnv<>& env, const TString& path, const TPathId& owner) {
+        const auto schemeShardId = env.GetSchemeshardId(path);
+        static std::atomic<ui64> nextTxId{300500};
+        const ui64 txId = nextTxId++;
+        auto request = MakeHolder<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction>(txId, schemeShardId);
+        auto& tx = *request->Record.AddTransaction();
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
+        tx.SetInternal(true);
+        env.GetPathId(path).ToProto(tx.MutableAlterTable()->MutablePathId());
+        auto& config = *tx.MutableAlterTable()->MutableReplicationConfig();
+        FillReplicationConfig(config, EReplicationMode::ReadOnly, EConsistencyLevel::Row);
+        owner.ToProto(config.MutableOwnerPathId());
+        auto result = env.Send<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransactionResult>(schemeShardId, std::move(request));
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted, result->Get()->Record.GetReason());
+        env.Send<NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletionResult>(schemeShardId,
+            new NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion(txId));
+    }
+
+    TEvPrivate::TEvCreateDstResult::TPtr CreateStrict(TEnv<>& env, TReplication::ETargetKind kind,
+            const TString& src, const TString& dst)
+    {
+        env.GetRuntime().Register(CreateDstCreator(
+            env.GetSender(), env.GetSchemeshardId("/Root"), env.GetYdbProxy(),
+            "/Root", env.GetPathId("/Root"), 1, kind == TReplication::ETargetKind::Table ? 1 : 2, kind, src, dst,
+            EReplicationMode::ReadOnly, EConsistencyLevel::Row, true, TReplication::EState::Ready, false,
+            {}, {}, true));
+        return env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
+    }
+
+    void CreateIndexedPair(TEnv<>& env, bool dst) {
+        auto table = TTestTableDescription{
+            .Name = "Source",
+            .KeyColumns = {"key"},
+            .Columns = {
+                {.Name = "key", .Type = "Uint32"},
+                {.Name = "value", .Type = "Uint32"},
+            },
+            .ReplicationConfig = Nothing(),
+        };
+        env.CreateTableWithIndex("/Root", *MakeTableDescription(table),
+            "by_value", TVector<TString>{"value"}, NKikimrSchemeOp::EIndexTypeGlobal);
+        if (dst) {
+            table.Name = "Dst";
+            env.CreateTableWithIndex("/Root", *MakeTableDescription(table),
+                "by_value", TVector<TString>{"value"}, NKikimrSchemeOp::EIndexTypeGlobal);
+        }
+    }
+
+    Y_UNIT_TEST(StrictOwnershipRefusesForeignIndexTable) {
+        TFeatureFlags flags;
+        flags.SetEnableChangefeedsOnIndexTables(true);
+        TEnv env(flags);
+        CreateIndexedPair(env, true);
+
+        const auto ev = CreateStrict(env, TReplication::ETargetKind::IndexTable,
+            "/Root/Source/by_value/indexImplTable", "/Root/Dst/by_value/indexImplTable");
+        UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Status, NKikimrScheme::StatusPreconditionFailed, ev->Get()->Error);
+        UNIT_ASSERT_STRING_CONTAINS(ev->Get()->Error, "not owned by this replication");
+    }
+
+    Y_UNIT_TEST(StrictOwnershipAcceptsOwnIndexTable) {
+        TFeatureFlags flags;
+        flags.SetEnableChangefeedsOnIndexTables(true);
+        TEnv env(flags);
+        CreateIndexedPair(env, true);
+
+        auto ev = CreateStrict(env, TReplication::ETargetKind::Table, "/Root/Source", "/Root/Replicated");
+        UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Status, NKikimrScheme::StatusSuccess, ev->Get()->Error);
+        ev = CreateStrict(env, TReplication::ETargetKind::IndexTable,
+            "/Root/Source/by_value/indexImplTable", "/Root/Replicated/by_value/indexImplTable");
+        UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Status, NKikimrScheme::StatusSuccess, ev->Get()->Error);
+
+        // An unmarked impl table (as an index build leaves it) is ours through its table.
+        StampOwner(env, "/Root/Dst", env.GetPathId("/Root"));
+        ev = CreateStrict(env, TReplication::ETargetKind::IndexTable,
+            "/Root/Source/by_value/indexImplTable", "/Root/Dst/by_value/indexImplTable");
+        UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Status, NKikimrScheme::StatusSuccess, ev->Get()->Error);
+        UNIT_ASSERT_VALUES_EQUAL(ev->Get()->DstPathId, env.GetPathId("/Root/Dst/by_value/indexImplTable"));
+    }
+
+    Y_UNIT_TEST(StrictOwnershipErrorReportsOwnDestination) {
+        TEnv env;
+        auto table = TTestTableDescription{
+            .Name = "Dst",
+            .KeyColumns = {"key"},
+            .Columns = {{.Name = "key", .Type = "Uint32"}},
+            .ReplicationConfig = Nothing(),
+        };
+        env.CreateTable("/Root", *MakeTableDescription(table));
+        table.Name = "Foreign";
+        env.CreateTable("/Root", *MakeTableDescription(table));
+
+        // The source is gone: the creator fails before it looks at the destination.
+        auto ev = CreateStrict(env, TReplication::ETargetKind::Table, "/Root/Missing", "/Root/Foreign");
+        UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Status, NKikimrScheme::StatusSchemeError, ev->Get()->Error);
+        UNIT_ASSERT(!ev->Get()->DstPathId);
+
+        StampOwner(env, "/Root/Dst", env.GetPathId("/Root"));
+        ev = CreateStrict(env, TReplication::ETargetKind::Table, "/Root/Missing", "/Root/Dst");
+        UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Status, NKikimrScheme::StatusSchemeError, ev->Get()->Error);
+        UNIT_ASSERT_VALUES_EQUAL(ev->Get()->DstPathId, env.GetPathId("/Root/Dst"));
+    }
+
     Y_UNIT_TEST(NonExistentSrc) {
         TEnv env;
         env.GetRuntime().SetLogPriority(NKikimrServices::REPLICATION_CONTROLLER, NLog::PRI_TRACE);

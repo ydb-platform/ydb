@@ -5,6 +5,7 @@
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/kqp/common/pg_policy/pg_policy.h>
+#include <ydb/core/kqp/expr_nodes/kqp_expr_nodes.h>
 
 #include <ydb/core/base/fulltext.h>
 #include <ydb/public/lib/scheme_types/scheme_type_id.h>
@@ -321,13 +322,21 @@ IGraphTransformer::TStatus CoerceColumnLambdaToColumnType(TExprNode::TPtr& lambd
     return IGraphTransformer::TStatus::Ok;
 }
 
-TString CompileGeneratedRowProgram(const TExprNode& lambda, TExprContext& ctx, TTypeAnnotationContext& typeCtx, ui32 langVersion) {
-    auto body = lambda.TailPtr();
+TString CompileGeneratedRowProgram(const TExprNode::TPtr& lambda, TExprContext& ctx, TTypeAnnotationContext& typeCtx, ui32 langVersion) {
+    const auto pos = lambda->Pos();
+    const TVector<const TTypeAnnotationNode*> argumentTypes{lambda->Head().Head().GetTypeAnn()};
+    auto closure = Build<TKqpPredicateClosure>(ctx, pos)
+        .Lambda(lambda)
+        .ArgsType(ExpandType(pos, *ctx.MakeType<TTupleExprType>(argumentTypes), ctx))
+        .Done();
+
+    TExprNode::TPtr optimized;
     bool hasNonDeterministicFunctions = false;
-    const auto status = PeepHoleOptimizeNode(body, body, ctx, typeCtx, nullptr, hasNonDeterministicFunctions, {});
+    const auto status = PeepHoleOptimizeNode(closure.Ptr(), optimized, ctx, typeCtx, nullptr, hasNonDeterministicFunctions);
     if (status != IGraphTransformer::TStatus::Ok) {
         return {};
     }
+    const auto optimizedLambda = TExprBase(optimized).Cast<TKqpPredicateClosure>().Lambda();
 
     try {
         NKikimr::NMiniKQL::TScopedAlloc alloc(__LOCATION__);
@@ -336,18 +345,15 @@ TString CompileGeneratedRowProgram(const TExprNode& lambda, TExprContext& ctx, T
         NKikimr::NMiniKQL::TProgramBuilder builder(env, *NKikimr::AppData()->FunctionRegistry, false, langVersion);
         TMkqlCommonCallableCompiler compiler;
 
-        const auto& rowArg = lambda.Head().Head();
+        const auto& rowArg = optimizedLambda.Args().Arg(0).Ref();
         const auto row = builder.Arg(BuildType(rowArg, *rowArg.GetTypeAnn(), builder));
-        TMkqlBuildContext::TArgumentsMap arguments;
-        arguments.emplace(&rowArg, row);
-        TMkqlBuildContext buildContext(compiler, builder, ctx, lambda.UniqueId(), std::move(arguments));
-        const auto result = MkqlBuildExpr(*body, buildContext);
+        TMkqlBuildContext buildContext(compiler, builder, ctx);
+        const auto result = MkqlBuildLambda(optimizedLambda.Ref(), buildContext, {row});
         return NKikimr::NGeneratedColumns::SerializeRowProgram(row, result, env, langVersion);
     } catch (const NKikimr::TMemoryLimitExceededException&) {
-        ctx.AddError(TIssue(ctx.GetPosition(lambda.Pos()), "Memory limit exceeded while compiling generated column"));
+        ctx.AddError(TIssue(ctx.GetPosition(pos), "Memory limit exceeded while compiling generated column"));
     } catch (const std::exception& error) {
-        ctx.AddError(TIssue(ctx.GetPosition(lambda.Pos()), TStringBuilder()
-            << "Failed to compile generated column: " << error.what()));
+        ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder() << "Failed to compile generated column: " << error.what()));
     }
     return {};
 }
@@ -1147,7 +1153,7 @@ namespace {
                 if (!NKikimr::NKqp::InstantAnnotateKqpTypes(lambda, ctx, typeCtx, disablePgCompatibility)) {
                     return IGraphTransformer::TStatus::Error;
                 }
-                *generatedProgram = CompileGeneratedRowProgram(*lambda, ctx, typeCtx, sessionCtx.Config().GetDefaultLangVer());
+                *generatedProgram = CompileGeneratedRowProgram(lambda, ctx, typeCtx, sessionCtx.Config().GetDefaultLangVer());
                 if (generatedProgram->empty()) {
                     return IGraphTransformer::TStatus::Error;
                 }

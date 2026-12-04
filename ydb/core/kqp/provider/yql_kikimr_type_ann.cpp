@@ -31,6 +31,7 @@
 #include <library/cpp/containers/absl/flat_hash_set.h>
 
 #include <util/generic/is_in.h>
+#include <util/generic/scope.h>
 
 #include <algorithm>
 #include <functional>
@@ -276,6 +277,19 @@ TColumnExpressionBatch CollectDefaultExpressions(const TKikimrTableDescription& 
     return batch;
 }
 
+bool AnnotateGeneratedColumn(TExprNode::TPtr& lambda, TExprContext& ctx, TTypeAnnotationContext& typeCtx,
+    bool disablePgCompatibility, NKikimr::NKqp::TKqpCallableValidator validateCallable = {})
+{
+    const auto previousMode = typeCtx.GetDecimalConversionMode();
+    typeCtx.UpdateDecimalConversionMode(EDecimalConversionMode::WithCommonTypeFixup);
+    Y_DEFER {
+        typeCtx.UpdateDecimalConversionMode(previousMode);
+    };
+
+    return NKikimr::NKqp::InstantAnnotateKqpTypes(lambda, ctx, typeCtx, disablePgCompatibility,
+        std::move(validateCallable));
+}
+
 IGraphTransformer::TStatus CoerceColumnLambdaToColumnType(TExprNode::TPtr& lambda, const TTypeAnnotationNode* rowType,
     const TTypeAnnotationNode& columnType, const TKikimrColumnMetadata& column, TExprContext& ctx,
     TTypeAnnotationContext& typeCtx, bool disablePgCompatibility)
@@ -284,12 +298,18 @@ IGraphTransformer::TStatus CoerceColumnLambdaToColumnType(TExprNode::TPtr& lambd
         return IGraphTransformer::TStatus::Ok;
     }
 
-    // Annotate a copy so the stored lambda is left as-is (and un-annotated) when no rewrite is needed
+    const bool generated = column.DefaultExpression->IsGenerated();
+    // Keep the inferred casts when the outer query uses legacy decimal semantics.
+    const bool keepDecimalCoercions = generated
+        && typeCtx.GetDecimalConversionMode() != EDecimalConversionMode::WithCommonTypeFixup;
+
     auto probe = ctx.DeepCopyLambda(*lambda);
     if (!UpdateLambdaAllArgumentsTypes(probe, {rowType}, ctx)) {
         return IGraphTransformer::TStatus::Error;
     }
-    if (!NKikimr::NKqp::InstantAnnotateKqpTypes(probe, ctx, typeCtx, disablePgCompatibility) || !probe->GetTypeAnn()) {
+    const bool annotated = generated ? AnnotateGeneratedColumn(probe, ctx, typeCtx, disablePgCompatibility)
+        : NKikimr::NKqp::InstantAnnotateKqpTypes(probe, ctx, typeCtx, disablePgCompatibility);
+    if (!annotated || !probe->GetTypeAnn()) {
         ctx.AddError(TIssue(ctx.GetPosition(lambda->Pos()), TStringBuilder()
             << ColumnExpressionSubject(column) << " has no inferred type"));
         return IGraphTransformer::TStatus::Error;
@@ -297,9 +317,11 @@ IGraphTransformer::TStatus CoerceColumnLambdaToColumnType(TExprNode::TPtr& lambd
 
     // DEFAULT values are inserted directly into the write row and must match its optionality.
     // Keep the existing GENERATED coercion, whose consumers handle the optional wrapper.
-    const bool generated = column.DefaultExpression->IsGenerated();
     if (IsSameAnnotation(generated ? RemoveOptionality(columnType) : columnType,
             generated ? RemoveOptionality(*probe->GetTypeAnn()) : *probe->GetTypeAnn())) {
+        if (keepDecimalCoercions) {
+            lambda = std::move(probe);
+        }
         return IGraphTransformer::TStatus::Ok;
     }
 
@@ -312,6 +334,8 @@ IGraphTransformer::TStatus CoerceColumnLambdaToColumnType(TExprNode::TPtr& lambd
 
     if (converted != probe->TailPtr()) {
         lambda = ctx.NewLambda(probe->Pos(), probe->HeadPtr(), std::move(converted));
+    } else if (keepDecimalCoercions) {
+        lambda = std::move(probe);
     }
 
     return IGraphTransformer::TStatus::Ok;
@@ -1079,7 +1103,7 @@ namespace {
                     return ReportGeneratedColumnDeterminism(typeChecks.CheckCallable(node), columnName, annotationCtx);
                 };
             }
-            if (!NKikimr::NKqp::InstantAnnotateKqpTypes(lambda, ctx, typeCtx,
+            if (!AnnotateGeneratedColumn(lambda, ctx, typeCtx,
                 sessionCtx.Config().FeatureFlags.GetDisablePgCompatibility(), std::move(validateCallable))
                 || !ReportGeneratedColumnDeterminism(typeChecks.CheckComplete(), columnName, ctx))
             {

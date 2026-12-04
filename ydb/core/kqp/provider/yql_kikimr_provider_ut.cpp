@@ -242,6 +242,36 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
         UNIT_ASSERT_VALUES_EQUAL(CheckResolvedRowExpression(*parent).Node, effect.Get());
     }
 
+    Y_UNIT_TEST(RowDeterminismChecksWhetherCoalescePreservesAnOptional) {
+        TExprContext ctx;
+        const auto pos = TPositionHandle();
+        const auto* string = ctx.MakeType<TDataExprType>(EDataSlot::String);
+        const auto* optional = ctx.MakeType<TOptionalExprType>(string);
+        const auto* nested = ctx.MakeType<TOptionalExprType>(optional);
+        const auto empty = ctx.NewCallable(pos, "Nothing", {ExpandType(pos, *optional, ctx)});
+        empty->SetTypeAnn(optional);
+
+        const auto left = ctx.NewCallable(pos, "Just", {empty});
+        left->SetTypeAnn(nested);
+        const auto literal = ctx.NewCallable(pos, "String", {ctx.NewAtom(pos, "fallback")});
+        const auto right = ctx.NewCallable(pos, "Just", {literal});
+        right->SetTypeAnn(optional);
+
+        const auto narrowed = ctx.NewCallable(pos, "Coalesce", {left, right});
+        narrowed->SetTypeAnn(optional);
+        const auto preserved = ctx.NewCallable(pos, "Coalesce", {left, left});
+        preserved->SetTypeAnn(nested);
+        const auto unsafe = ctx.NewCallable(pos, "Unwrap", {narrowed});
+        const auto safe = ctx.NewCallable(pos, "Unwrap", {preserved});
+
+        using enum ERowExpressionDeterminism;
+        UNIT_ASSERT(CheckResolvedRowExpression(*unsafe).Result == ContainsErrorOperation);
+        UNIT_ASSERT(CheckResolvedRowExpression(*safe).Result == RowDeterministic);
+
+        const auto row = ctx.NewArgument(pos, "row");
+        UNIT_ASSERT(AnalyzeRowExpression(*safe, *row).Result == ContainsErrorOperation);
+    }
+
     Y_UNIT_TEST(DefaultCompileTimeEvaluationRejectsRuntimeInputs) {
         TExprContext ctx;
         TTypeAnnotationContext types;

@@ -409,7 +409,7 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         }
 
         if (Switchover) {
-            SwitchoverSourceTopic = source;
+            SwitchoverSourceTopic.emplace(source);
             return AllocateTxId();
         }
 

@@ -777,6 +777,19 @@ void SendWorkerStopped(TTestEnv& env, ui64 controllerId, const TWorkerId& worker
         NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED));
 }
 
+void AcknowledgeWorkerStops(TTestEnv& env, ui64 controllerId, const TWorkerId& first, const TWorkerId& second) {
+    THashSet<TWorkerId> stopped;
+    for (ui32 i = 0; i < 2; ++i) {
+        const auto stop = env.GetRuntime().GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender());
+        stopped.insert(TWorkerId::Parse(stop->Get()->Record.GetWorker()));
+    }
+    UNIT_ASSERT_C(stopped.contains(first), "Missing stop command for " << first);
+    UNIT_ASSERT_C(stopped.contains(second), "Missing stop command for " << second);
+    for (const auto& worker : stopped) {
+        SendWorkerStopped(env, controllerId, worker);
+    }
+}
+
 void SendDataEnd(TTestEnv& env, ui64 controllerId, const TWorkerId& worker, const TVector<TWorkerId>& children) {
     auto dataEnd = MakeHolder<TEvService::TEvWorkerDataEnd>();
     worker.Serialize(*dataEnd->Record.MutableWorker());
@@ -4045,10 +4058,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         UNIT_ASSERT(DescribeReplication(env, info)->Get()->Record.GetState().HasError());
 
         RequestPause(env, info, 1000);
-        env.GetRuntime().GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender());
-        env.GetRuntime().GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender());
-        SendWorkerStopped(env, controllerId, first);
-        SendWorkerStopped(env, controllerId, second);
+        AcknowledgeWorkerStops(env, controllerId, first, second);
         WaitForPaused(env, info);
 
         RestartController(env, controllerId);
@@ -4114,14 +4124,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         UNIT_ASSERT(completed->Get()->Record.GetCompleted());
         UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(completed->Get()->Record.GetWorker()), second);
 
-        for (ui32 i = 0; i < 2; ++i) {
-            env.GetRuntime().GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender());
-        }
-
-        for (const auto& id : {first, second}) {
-            SendWorkerStopped(env, controllerId, id);
-        }
-
+        AcknowledgeWorkerStops(env, controllerId, first, second);
         WaitForPaused(env, info);
     }
 
@@ -4161,18 +4164,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         // including the healthy target's barrier worker.
         RestartController(env, controllerId);
         AttachWorkers(env, controllerId, {barrierWorker, failedWorker});
-        THashSet<TWorkerId> stopped;
-        for (ui32 i = 0; i < 2; ++i) {
-            const auto stop = env.GetRuntime().GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender());
-            stopped.insert(TWorkerId::Parse(stop->Get()->Record.GetWorker()));
-        }
-
-        UNIT_ASSERT(stopped.contains(barrierWorker));
-        UNIT_ASSERT(stopped.contains(failedWorker));
-        for (const auto& id : {barrierWorker, failedWorker}) {
-            SendWorkerStopped(env, controllerId, id);
-        }
-
+        AcknowledgeWorkerStops(env, controllerId, barrierWorker, failedWorker);
         UNIT_ASSERT(DescribeReplication(env, info)->Get()->Record.GetState().HasError());
 
         RequestPause(env, info, 1002);
@@ -4252,14 +4244,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto completed = env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
         UNIT_ASSERT(completed->Get()->Record.GetCompleted());
 
-        for (ui32 i = 0; i < 2; ++i) {
-            env.GetRuntime().GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender());
-        }
-
-        for (const auto& id : {barrierWorker, failedWorker}) {
-            SendWorkerStopped(env, controllerId, id);
-        }
-
+        AcknowledgeWorkerStops(env, controllerId, barrierWorker, failedWorker);
         WaitForPaused(env, info);
     }
 

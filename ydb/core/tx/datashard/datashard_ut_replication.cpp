@@ -677,6 +677,70 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         }
     }
 
+    Y_UNIT_TEST_TWIN(UncommittedChangesSurviveColumnAlter, DropColumn) {
+        TPortManager pm;
+        TServerSettings serverSettings(pm.GetPort(2134));
+        serverSettings.SetDomainName("Root")
+            .SetUseRealThreads(false);
+
+        Tests::TServer::TPtr server = new TServer(serverSettings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+
+        const auto options = TShardedTableOptions()
+            .Replicated(true)
+            .ReplicationConsistencyLevel(EConsistencyLevel::Global);
+        CreateShardedTable(server, sender, "/Root", "table-1", options);
+        CreateShardedTable(server, sender, "/Root", "table-2", options);
+        const auto shards1 = GetTableShards(server, sender, "/Root/table-1");
+        const auto shards2 = GetTableShards(server, sender, "/Root/table-2");
+
+        ApplyChanges(server, shards1.at(0), ResolveTableId(server, sender, "/Root/table-1"), "my-source", {
+            TChange{ .Offset = 0, .WriteTxId = 123, .Key = 1, .Value = 11 },
+        });
+        ApplyChanges(server, shards2.at(0), ResolveTableId(server, sender, "/Root/table-2"), "my-source", {
+            TChange{ .Offset = 0, .WriteTxId = 123, .Key = 2, .Value = 22 },
+        });
+
+        auto request = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
+        auto& tx = *request->Record.MutableTransaction()->MutableModifyScheme();
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
+        tx.SetWorkingDir("/Root");
+        tx.SetInternal(true);
+        auto& desc = *tx.MutableAlterTable();
+        desc.SetName("table-1");
+        if (DropColumn) {
+            desc.AddDropColumns()->SetName("value");
+        } else {
+            auto& column = *desc.AddColumns();
+            column.SetName("extra");
+            column.SetType("Uint32");
+        }
+        runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
+        const auto altered = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
+        UNIT_ASSERT_VALUES_EQUAL(altered->Get()->Record.GetStatus(),
+            TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecInProgress);
+        WaitTxNotification(server, sender, altered->Get()->Record.GetTxId());
+        RebootTablet(runtime, shards1.at(0), sender);
+
+        if (!DropColumn) {
+            ApplyChanges(server, shards1.at(0), ResolveTableId(server, sender, "/Root/table-1"), "my-source", {
+                TChange{ .Offset = 1, .WriteTxId = 123, .Key = 3, .Value = 33 },
+            });
+        }
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"), "");
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-2"), "");
+
+        CommitWrites(server, { "/Root/table-1", "/Root/table-2" }, 123);
+
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"), DropColumn
+            ? "key = 1\n"
+            : "key = 1, value = 11, extra = (empty maybe)\n"
+              "key = 3, value = 33, extra = (empty maybe)\n");
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-2"), "key = 2, value = 22\n");
+    }
+
     Y_UNIT_TEST(ReplicatedTable) {
         TPortManager pm;
         TServerSettings serverSettings(pm.GetPort(2134));

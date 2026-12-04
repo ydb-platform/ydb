@@ -224,26 +224,17 @@ bool TController::AdvanceCollectingSchemaBarrier(
         {"targetId", key.second},
         {"workers", barrier.ExpectedWorkers.size()});
     auto replication = Find(key.first);
-    NKikimrReplicationController::TSchemaBarrierFlushTxIds flushTxIds;
-    const bool pendingWrites = replication
-        && IsGlobalConsistency(*replication)
-        && !GlobalWriteTxs.GetAssignedTxIds().empty();
-    if (pendingWrites && !barrier.Schema.HasIndexes()) {
-        // Commit the old-schema writes to this destination before its
-        // DDL. Keep the IDs globally assigned so the next ordinary
-        // commit remains an idempotent all-target operation.
-        barrier.Phase = ESchemaBarrierPhase::FlushingTarget;
-        barrier.TargetFlushTxIds.reserve(GlobalWriteTxs.GetAssignedTxIds().size());
+    NKikimrReplicationController::TSchemaBarrierFlushTxIds capturedTxIds;
+    if (replication && IsGlobalConsistency(*replication)) {
         for (const auto& [_, writeTxId] : GlobalWriteTxs.GetAssignedTxIds()) {
-            barrier.TargetFlushTxIds.push_back(writeTxId);
-            flushTxIds.AddWriteTxIds(writeTxId);
+            barrier.CapturedTxIds.push_back(writeTxId);
+            capturedTxIds.AddWriteTxIds(writeTxId);
         }
-    } else {
-        barrier.Phase = ESchemaBarrierPhase::Altering;
     }
+    barrier.Phase = ESchemaBarrierPhase::Altering;
     db.Table<Schema::Targets>().Key(key.first, key.second).Update(
         NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(static_cast<ui8>(barrier.Phase)),
-        NIceDb::TUpdate<Schema::Targets::SchemaBarrierFlushTxIds>(flushTxIds.SerializeAsString()));
+        NIceDb::TUpdate<Schema::Targets::SchemaBarrierFlushTxIds>(capturedTxIds.SerializeAsString()));
     return true;
 }
 
@@ -253,9 +244,7 @@ void TController::StartCollectedSchemaBarrier(const std::pair<ui64, ui64>& key, 
         return;
     }
 
-    if (it->second.Phase == ESchemaBarrierPhase::FlushingTarget) {
-        StartSchemaChangeTargetFlush(key, ctx);
-    } else if (it->second.Phase == ESchemaBarrierPhase::Altering) {
+    if (it->second.Phase == ESchemaBarrierPhase::Altering) {
         StartSchemaChangeDstAlter(key, ctx);
     }
 }
@@ -305,7 +294,6 @@ class TController::TTxSchemaChangeReport: public TTxBase {
     EReporterReply ReporterReply = EReporterReply::None;
     bool StartAlter = false;
     bool RestartAlter = false;
-    bool StartTargetFlush = false;
     bool ResumeDeferredAlters = false;
     bool RecheckHeartbeats = false;
     bool ProgressReplication = false;
@@ -542,7 +530,6 @@ class TController::TTxSchemaChangeReport: public TTxBase {
             const TActorContext& ctx)
     {
         switch (barrier.Phase) {
-        case ESchemaBarrierPhase::FlushingTarget:
         case ESchemaBarrierPhase::Altering:
             if (relation != ESchemaChangeRelation::Same) {
                 YDB_LOG_NOTICE_CTX(ctx, "Defer schema report until destination alter completes",
@@ -694,7 +681,6 @@ class TController::TTxSchemaChangeReport: public TTxBase {
         }
 
         if (Self->AdvanceCollectingSchemaBarrier(key, barrier, db, ctx)) {
-            StartTargetFlush = barrier.Phase == ESchemaBarrierPhase::FlushingTarget && !Self->CommittingTxId;
             StartAlter = barrier.Phase == ESchemaBarrierPhase::Altering;
         }
     }
@@ -783,25 +769,23 @@ public:
                     NIceDb::TUpdate<Schema::Targets::SchemaBarrierChange>(barrier.Schema.SerializeAsString())
                 );
                 RemoveDroppedIndexTargets(key, barrier.Schema, db);
-                if (barrier.Phase != ESchemaBarrierPhase::FlushingTarget) {
-                    const bool oldAlterMayBeActive = barrier.Phase == ESchemaBarrierPhase::Altering;
-                    barrier.Phase = ESchemaBarrierPhase::Altering;
-                    // Workers may have advanced their durable topic offsets.
-                    // Their apply and completion acknowledgements cannot be
-                    // replayed from the original schema record.
-                    // An active alter may already own a DDL transaction; keep
-                    // its id so the replacement waits for its completion.
-                    if (!oldAlterMayBeActive) {
-                        barrier.DstAlterTxId = 0;
-                    }
-
-                    db.Table<Schema::Targets>().Key(key.first, key.second).Update(
-                        NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(static_cast<ui8>(barrier.Phase)),
-                        NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(barrier.DstAlterTxId)
-                    );
-                    RestartAlter = true;
-                    StartAlter = true;
+                const bool oldAlterMayBeActive = barrier.Phase == ESchemaBarrierPhase::Altering;
+                barrier.Phase = ESchemaBarrierPhase::Altering;
+                // Workers may have advanced their durable topic offsets.
+                // Their apply and completion acknowledgements cannot be
+                // replayed from the original schema record.
+                // An active alter may already own a DDL transaction; keep
+                // its id so the replacement waits for its completion.
+                if (!oldAlterMayBeActive) {
+                    barrier.DstAlterTxId = 0;
                 }
+
+                db.Table<Schema::Targets>().Key(key.first, key.second).Update(
+                    NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(static_cast<ui8>(barrier.Phase)),
+                    NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(barrier.DstAlterTxId)
+                );
+                RestartAlter = true;
+                StartAlter = true;
             }
         }
 
@@ -869,11 +853,6 @@ public:
             Self->RunTxHeartbeat(ctx);
         }
 
-        if (StartTargetFlush) {
-            Self->StartSchemaChangeTargetFlush({id.ReplicationId(), id.TargetId()}, ctx);
-            return;
-        }
-
         if (!StartAlter) {
             return;
         }
@@ -899,13 +878,9 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
         return;
     }
 
-    const bool global = IsGlobalConsistency(*replication);
     const TSchemaChangeDstAlterSettings settings{
         .TxId = it->second.DstAlterTxId,
-        .RequireTargetFlush = global
-            && !GlobalWriteTxs.GetAssignedTxIds().empty()
-            && it->second.TargetFlushTxIds.empty(),
-        .GlobalConsistency = global,
+        .GlobalConsistency = IsGlobalConsistency(*replication),
     };
     const auto actorId = ctx.Register(CreateSchemaChangeDstAlterer(ctx.SelfID, replication->GetSchemeShardId(),
         key.first, key.second, target->GetKind(), target->GetDstPathId(), it->second.Schema, settings));
@@ -973,66 +948,6 @@ void TController::RunTxSchemaChangeDstAlterTxId(TEvPrivate::TEvSchemaChangeDstAl
     Execute(new TTxSchemaChangeDstAlterTxId(this, ev), ctx);
 }
 
-void TController::StartSchemaChangeTargetFlush(const std::pair<ui64, ui64>& key, const TActorContext& ctx) {
-    if (ReplicationsWithSourceOffsetMismatch.contains(key.first)) {
-        return;
-    }
-    const auto barrierIt = SchemaBarriers.find(key);
-    if (CommittingTxId || barrierIt == SchemaBarriers.end()) {
-        return;
-    }
-
-    if (barrierIt->second.Phase != ESchemaBarrierPhase::FlushingTarget) {
-        return;
-    }
-
-    auto& barrier = barrierIt->second;
-    YDB_LOG_TRACE_CTX(ctx, "Start schema change target flush",
-        {"replicationId", key.first},
-        {"targetId", key.second},
-        {"nextTxId", barrier.NextTargetFlushTxId},
-        {"txIds", barrier.TargetFlushTxIds.size()});
-    if (ActiveSchemaTargetFlush && *ActiveSchemaTargetFlush != key) {
-        return;
-    }
-
-    if (barrier.NextTargetFlushTxId == barrier.TargetFlushTxIds.size()) {
-        ActiveSchemaTargetFlush.reset();
-        barrier.Phase = ESchemaBarrierPhase::Altering;
-        StartSchemaChangeDstAlter(key, ctx);
-        return;
-    }
-
-    const ui64 writeTxId = barrier.TargetFlushTxIds[barrier.NextTargetFlushTxId];
-    auto replication = Find(key.first);
-    auto* target = FindTarget(TWorkerId(key.first, key.second, 0));
-    if (!replication || replication->GetState() == TReplication::EState::Removing) {
-        return;
-    }
-
-    if (!target || SchemaTargetFlushes.contains(writeTxId)) {
-        return;
-    }
-
-    ActiveSchemaTargetFlush = key;
-    SchemaTargetFlushes.emplace(writeTxId, key);
-    ctx.Send(MakeTxProxyID(), MakeCommitProposal(writeTxId, {target->GetDstPath()}).Release(), 0, writeTxId);
-}
-
-void TController::StopSchemaChangeTargetFlush(const std::pair<ui64, ui64>& key) {
-    if (ActiveSchemaTargetFlush == key) {
-        ActiveSchemaTargetFlush.reset();
-    }
-
-    for (auto it = SchemaTargetFlushes.begin(); it != SchemaTargetFlushes.end();) {
-        if (it->second == key) {
-            SchemaTargetFlushes.erase(it++);
-        } else {
-            ++it;
-        }
-    }
-}
-
 void TController::RunTxSchemaChangeReport(TEvService::TEvSchemaChangeReport::TPtr& ev, const TActorContext& ctx) {
     Execute(new TTxSchemaChangeReport(this, ev), ctx);
 }
@@ -1095,14 +1010,11 @@ class TController::TTxSchemaChangeDstAlterResult : public TTxBase {
     THashMap<TWorkerId, ui64> ReleaseOffsets;
     NKikimrReplication::TSchemaChange Schema;
     bool AwaitPostSchemaHeartbeats = false;
-    bool StartTargetFlush = false;
-    bool RestartAlter = false;
     bool Failed = false;
 
     bool ResetsHeartbeats() const {
         const auto replication = Self->Find(Event->Get()->ReplicationId);
-        return Event->Get()->IsSuccess() && !Event->Get()->RequiresTargetFlush
-            && replication && IsGlobalConsistency(*replication);
+        return Event->Get()->IsSuccess() && replication && IsGlobalConsistency(*replication);
     }
 
 public:
@@ -1168,28 +1080,6 @@ public:
                     NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
                     NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
             }
-            return true;
-        }
-
-        if (Event->Get()->RequiresTargetFlush) {
-            auto& barrier = it->second;
-            // The last global commit can complete while the alterer describes
-            // the destination. Persist an alter restart if no writes remain.
-            barrier.Phase = Self->GlobalWriteTxs.GetAssignedTxIds().empty()
-                ? ESchemaBarrierPhase::Altering : ESchemaBarrierPhase::FlushingTarget;
-            barrier.TargetFlushTxIds.clear();
-            barrier.NextTargetFlushTxId = 0;
-            NKikimrReplicationController::TSchemaBarrierFlushTxIds flushTxIds;
-            for (const auto& [_, writeTxId] : Self->GlobalWriteTxs.GetAssignedTxIds()) {
-                barrier.TargetFlushTxIds.push_back(writeTxId);
-                flushTxIds.AddWriteTxIds(writeTxId);
-            }
-            db.Table<Schema::Targets>().Key(key.first, key.second).Update(
-                NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(static_cast<ui8>(barrier.Phase)),
-                NIceDb::TUpdate<Schema::Targets::SchemaBarrierFlushTxIds>(flushTxIds.SerializeAsString())
-            );
-            StartTargetFlush = !Self->GlobalWriteTxs.GetAssignedTxIds().empty();
-            RestartAlter = !StartTargetFlush;
             return true;
         }
 
@@ -1272,16 +1162,6 @@ public:
             Self->SchemaChangeDstAlterers.erase(alterer);
         }
 
-        if (RestartAlter) {
-            Self->StartSchemaChangeDstAlter(key, ctx);
-            return;
-        }
-
-        if (StartTargetFlush) {
-            Self->StartSchemaChangeTargetFlush(key, ctx);
-            return;
-        }
-
         if (Failed) {
             if (auto replication = Self->Find(Event->Get()->ReplicationId)) {
                 replication->Progress(ctx);
@@ -1294,12 +1174,6 @@ public:
 
         for (const auto& id : Release) {
             Self->SendSchemaChangeResult(id, Schema, ReleaseOffsets.at(id), false, false, ctx);
-        }
-
-        for (const auto& [key, barrier] : Self->SchemaBarriers) {
-            if (barrier.Phase == ESchemaBarrierPhase::FlushingTarget) {
-                Self->StartSchemaChangeTargetFlush(key, ctx);
-            }
         }
 
         Self->RunTxIndexBuild(ctx);

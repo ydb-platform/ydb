@@ -161,15 +161,16 @@ class TController::TTxInit: public TTxBase {
             const auto barrierPhase = rowset.GetValueOrDefault<Schema::Targets::SchemaBarrierPhase>(0);
             if (barrierPhase) {
                 auto& barrier = Self->SchemaBarriers[{rid, tid}];
-                barrier.Phase = static_cast<ESchemaBarrierPhase>(barrierPhase);
+                barrier.Phase = barrierPhase == LegacyFlushingTargetPhase
+                    ? ESchemaBarrierPhase::Altering
+                    : static_cast<ESchemaBarrierPhase>(barrierPhase);
                 Y_ABORT_UNLESS(barrier.Schema.ParseFromString(
                     rowset.GetValue<Schema::Targets::SchemaBarrierChange>()));
                 barrier.DstAlterTxId = rowset.GetValueOrDefault<Schema::Targets::DstAlterTxId>(0);
-                NKikimrReplicationController::TSchemaBarrierFlushTxIds flushTxIds;
-                Y_ABORT_UNLESS(flushTxIds.ParseFromString(
+                NKikimrReplicationController::TSchemaBarrierFlushTxIds capturedTxIds;
+                Y_ABORT_UNLESS(capturedTxIds.ParseFromString(
                     rowset.GetValueOrDefault<Schema::Targets::SchemaBarrierFlushTxIds>(TString())));
-                Y_ABORT_UNLESS(barrier.Phase != ESchemaBarrierPhase::FlushingTarget || flushTxIds.WriteTxIdsSize());
-                barrier.TargetFlushTxIds.assign(flushTxIds.GetWriteTxIds().begin(), flushTxIds.GetWriteTxIds().end());
+                barrier.CapturedTxIds.assign(capturedTxIds.GetWriteTxIds().begin(), capturedTxIds.GetWriteTxIds().end());
             }
 
             if (!rowset.Next()) {

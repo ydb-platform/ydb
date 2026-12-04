@@ -116,22 +116,39 @@ namespace NKikimr::NStorage {
     };
 
     struct TEvNodeWardenWriteMetadata : TEventLocal<TEvNodeWardenWriteMetadata, TEvBlobStorage::EvNodeWardenWriteMetadata> {
+        struct TVote {
+            NKikimrBlobStorage::TConfigBallot Ballot;
+            std::optional<NKikimrBlobStorage::TStorageConfig> Config;
+        };
+
         TString Path;
         NKikimrBlobStorage::TPDiskMetadataRecord Record;
+        std::unique_ptr<TVote> Vote;
 
         TEvNodeWardenWriteMetadata(TString path, NKikimrBlobStorage::TPDiskMetadataRecord record)
             : Path(std::move(path))
             , Record(std::move(record))
+        {}
+
+        TEvNodeWardenWriteMetadata(TString path, NKikimrBlobStorage::TConfigBallot ballot,
+                std::optional<NKikimrBlobStorage::TStorageConfig> config)
+            : Path(std::move(path))
+            , Vote(std::make_unique<TVote>(std::move(ballot), std::move(config)))
         {}
     };
 
     struct TEvNodeWardenWriteMetadataResult : TEventLocal<TEvNodeWardenWriteMetadataResult, TEvBlobStorage::EvNodeWardenWriteMetadataResult> {
         std::optional<ui64> Guid;
         NPDisk::EPDiskMetadataOutcome Outcome;
+        bool Rejected;
+        std::optional<NKikimrBlobStorage::TConfigBallotState> BallotState;
 
-        TEvNodeWardenWriteMetadataResult(std::optional<ui64> guid, NPDisk::EPDiskMetadataOutcome outcome)
+        TEvNodeWardenWriteMetadataResult(std::optional<ui64> guid, NPDisk::EPDiskMetadataOutcome outcome,
+                bool rejected = false, std::optional<NKikimrBlobStorage::TConfigBallotState> ballotState = {})
             : Guid(guid)
             , Outcome(outcome)
+            , Rejected(rejected)
+            , BallotState(std::move(ballotState))
         {}
     };
 

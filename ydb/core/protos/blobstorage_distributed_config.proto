@@ -43,10 +43,22 @@ message TStorageConfig { // contents of storage metadata
     TDataCenterStates DataCenterStates = 19;
 }
 
+message TConfigBallot {
+    uint64 Round = 1;
+    bytes RootId = 2;
+}
+
+message TConfigBallotState {
+    TConfigBallot Promised = 1;
+    TConfigBallot Accepted = 2;
+    TStorageConfig AcceptedConfig = 3;
+}
+
 message TPDiskMetadataRecord {
     TStorageConfig CommittedStorageConfig = 1; // currently active storage config
     TStorageConfig ProposedStorageConfig = 2; // proposed storage config
     bytes CommitPendingFingerprint = 3; // durable commit of the matching proposal, awaiting publication
+    TConfigBallotState BallotState = 4;
 }
 
 message TCacheUpdate {

@@ -3,6 +3,7 @@
 #include <ydb/core/base/tablet_resolver.h>
 #include <ydb/core/base/statestorage_impl.h>
 #include <ydb/core/blobstorage/base/infer_pdisk_slot_count_settings.h>
+#include <ydb/core/blobstorage/nodewarden/distconf.h>
 #include <ydb/core/blobstorage/nodewarden/node_warden.h>
 #include <ydb/core/blobstorage/nodewarden/node_warden_impl.h>
 #include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
@@ -1711,6 +1712,88 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         TestInferPDiskSlotCount(3199'556'648'960, c_160GB, 24, 20, 1u, 0.001);
         TestInferPDiskSlotCount(6399'968'935'936, c_160GB, 24, 20, 2u, 0.001);
         TestInferPDiskSlotCount(17999'117'418'496, c_2000GB, 24, 9, 1u, 0.001);
+    }
+
+    Y_UNIT_TEST(DiskBallotPreservesVoteAcrossRootChangeAndRestart) {
+        using namespace NKikimrBlobStorage;
+        using TWrite = NStorage::TEvNodeWardenWriteMetadata;
+        using TResult = NStorage::TEvNodeWardenWriteMetadataResult;
+
+        const TString path = "SectorMap:ballot";
+        const auto disk = MakeIntrusive<NPDisk::TSectorMap>(ui64{32} << 30);
+        disk->ZeroInit(32);
+        TPDiskMetadataRecord initial;
+        auto* base = initial.MutableCommittedStorageConfig();
+        base->SetGeneration(41);
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(base);
+        TStorageConfig x = *base;
+        x.SetGeneration(42);
+        NStorage::SetStorageConfigParent(x, *base);
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(&x);
+        TStorageConfig y = x;
+        y.SetSelfAssemblyUUID("conflicting value");
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(&y);
+        TConfigBallot oldRoot;
+        oldRoot.SetRound(7);
+        oldRoot.SetRootId("A");
+        TConfigBallot newRoot;
+        newRoot.SetRound(8);
+        newRoot.SetRootId("B");
+
+        for (const bool restarted : {false, true}) {
+            TTestBasicRuntime runtime(1, false);
+            Setup(runtime, path, disk, [](TAppPrepare& app) {
+                app.FeatureFlags.SetForceDistconfDisable(true);
+            }, {}, /*setupController=*/false, /*strandPDisk=*/false);
+            const auto warden = MakeBlobStorageNodeWardenID(runtime.GetNodeId(0));
+            const auto send = [&](TWrite* request) {
+                const auto edge = runtime.AllocateEdgeActor();
+                runtime.Send(new IEventHandle(warden, edge, request));
+                return edge;
+            };
+            const auto receive = [&](TActorId edge, bool rejected = false) {
+                auto result = runtime.GrabEdgeEventRethrow<TResult>(edge, TDuration::Seconds(30));
+                UNIT_ASSERT(result);
+                UNIT_ASSERT_VALUES_EQUAL(result->Get()->Outcome, rejected
+                    ? NPDisk::EPDiskMetadataOutcome::ERROR : NPDisk::EPDiskMetadataOutcome::OK);
+                UNIT_ASSERT_VALUES_EQUAL(result->Get()->Rejected, rejected);
+                if (rejected) {
+                    UNIT_ASSERT(!result->Get()->BallotState);
+                }
+                return std::move(result->Get()->BallotState);
+            };
+            const auto checkNewRoot = [&] {
+                const auto state = receive(send(new TWrite(path, newRoot, std::nullopt)));
+                UNIT_ASSERT(state);
+                UNIT_ASSERT_VALUES_EQUAL(state->GetPromised().SerializeAsString(), newRoot.SerializeAsString());
+                UNIT_ASSERT_VALUES_EQUAL(state->GetAccepted().SerializeAsString(), oldRoot.SerializeAsString());
+                UNIT_ASSERT_VALUES_EQUAL(state->GetAcceptedConfig().SerializeAsString(), x.SerializeAsString());
+            };
+
+            if (restarted) {
+                receive(send(new TWrite(path, oldRoot, std::nullopt)), true);
+                checkNewRoot();
+                break;
+            }
+            auto pending = initial;
+            pending.MutableProposedStorageConfig()->CopyFrom(x);
+            receive(send(new TWrite(path, pending)));
+            receive(send(new TWrite(path, oldRoot, std::nullopt)), true);
+            receive(send(new TWrite(path, initial)));
+            receive(send(new TWrite(path, oldRoot, x)), true);
+            receive(send(new TWrite(path, oldRoot, std::nullopt)));
+            receive(send(new TWrite(path, oldRoot, x)));
+            receive(send(new TWrite(path, oldRoot, x)));
+            receive(send(new TWrite(path, oldRoot, y)), true);
+            TBlockEvents<NPDisk::TEvWriteMetadata> delayed(runtime,
+                [](const auto& ev) { return ev->Get()->ExpectedMetadata.has_value(); });
+            const auto stale = send(new TWrite(path, oldRoot, x));
+            runtime.WaitFor("old root's conditional write", [&] { return !delayed.empty(); }, TDuration::Seconds(30));
+            delayed.Stop();
+            checkNewRoot();
+            delayed.Unblock();
+            receive(stale, true);
+        }
     }
 
     void WaitForPDiskInitialization(TTestBasicRuntime& runtime, ui32 pdiskId) {

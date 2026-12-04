@@ -204,6 +204,54 @@ namespace NKikimr::NStorage {
         return CalculateFingerprint(config) == config.GetFingerprint();
     }
 
+    bool ApplyConfigBallot(NKikimrBlobStorage::TPDiskMetadataRecord& record,
+            const NKikimrBlobStorage::TConfigBallot& ballot, const NKikimrBlobStorage::TStorageConfig* config) {
+        const auto validBallot = [](const auto& b) { return b.GetRound() && !b.GetRootId().empty(); };
+        const auto order = [](const auto& b) { return std::pair{b.GetRound(), TStringBuf(b.GetRootId())}; };
+        const auto& base = record.GetCommittedStorageConfig();
+        if (!validBallot(ballot) || !base.GetGeneration() || !TDistributedConfigKeeper::CheckFingerprint(base)
+                || !record.GetCommitPendingFingerprint().empty()) {
+            return false;
+        }
+        if (record.HasProposedStorageConfig()) {
+            const auto& proposed = record.GetProposedStorageConfig();
+            if (proposed.GetGeneration() > base.GetGeneration() || !TDistributedConfigKeeper::CheckFingerprint(proposed)
+                    || (proposed.GetGeneration() == base.GetGeneration() && proposed.GetFingerprint() != base.GetFingerprint())) {
+                return false;
+            }
+        }
+
+        const auto isSuccessor = [&](const auto& next) {
+            return next.GetGeneration() && next.GetGeneration() - 1 == base.GetGeneration()
+                && TStorageConfigMeta(next.GetPrevConfig()) == TStorageConfigMeta(base)
+                && TDistributedConfigKeeper::CheckFingerprint(next);
+        };
+        const auto& state = record.GetBallotState();
+        const auto promised = order(state.GetPromised());
+        const auto requested = order(ballot);
+        if ((record.HasBallotState() && !validBallot(state.GetPromised())) || requested < promised
+                || state.HasAccepted() != state.HasAcceptedConfig()) {
+            return false;
+        }
+        if (state.HasAccepted() && (!validBallot(state.GetAccepted()) || order(state.GetAccepted()) > promised
+                || !isSuccessor(state.GetAcceptedConfig()))) {
+            return false;
+        }
+        if (!config) {
+            record.MutableBallotState()->MutablePromised()->CopyFrom(ballot);
+            return true;
+        }
+        if (requested != promised || !isSuccessor(*config)
+                || (state.HasAccepted() && requested == order(state.GetAccepted())
+                    && state.GetAcceptedConfig().GetFingerprint() != config->GetFingerprint())) {
+            return false;
+        }
+        auto* vote = record.MutableBallotState();
+        vote->MutableAccepted()->CopyFrom(ballot);
+        vote->MutableAcceptedConfig()->CopyFrom(*config);
+        return true;
+    }
+
     void TDistributedConfigKeeper::StartPersistWrite(const TString& path) {
         auto& item = PersistQ.at(path).front();
         PathsToRetry.erase(path);

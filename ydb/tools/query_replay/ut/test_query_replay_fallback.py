@@ -1,7 +1,6 @@
 """NewRBO→legacy optimizer retry evidence (local + YT) and GUC re-import on retry."""
 
 import json
-import unittest
 
 import pytest
 
@@ -70,7 +69,7 @@ GUC_FALLBACK_RETRY = {
 }
 
 
-class TestQueryReplayFallback(unittest.TestCase):
+class TestQueryReplayFallback:
     @pytest.mark.parametrize('kind', KINDS)
     @pytest.mark.parametrize(
         'fallback_marker,query',
@@ -78,14 +77,14 @@ class TestQueryReplayFallback(unittest.TestCase):
         ids=[query['query_id'] for _, query in REPLAY_CASES],
     )
     def test_replay_retries_with_legacy_optimizer(self, fallback_marker, query, kind):
-        assert_retry_ok(self, kind, query, fallback_marker)
+        assert_retry_ok(kind, query, fallback_marker)
 
     @pytest.mark.parametrize('kind', KINDS)
     def test_guc_survives_legacy_fallback_retry(self, kind):
         env = DUMP_GUC_ENV if kind == 'yt' else None
-        output = assert_retry_ok(self, kind, GUC_FALLBACK_RETRY, FORCED_FALLBACK, env=env)
-        assert_guc_on_retry_dump(self, output, GUC_FALLBACK_RETRY)
+        output = assert_retry_ok(kind, GUC_FALLBACK_RETRY, FORCED_FALLBACK, env=env)
+        assert_guc_on_retry_dump(output, GUC_FALLBACK_RETRY)
 
     @pytest.mark.parametrize('kind', KINDS)
     def test_guc_dump_off_by_default(self, kind):
-        assert_no_guc_dump(self, kind, GUC_FALLBACK_RETRY)
+        assert_no_guc_dump(kind, GUC_FALLBACK_RETRY)

@@ -5,8 +5,6 @@ If Query Replay starts returning compile_error on these queries,
 PR-check fails before nightly Arcadia QR.
 """
 
-import unittest
-
 import pytest
 
 from helpers import (
@@ -56,8 +54,8 @@ COMPILE_QUERIES = (
 )
 
 
-class TestQueryReplayCompile(unittest.TestCase):
+class TestQueryReplayCompile:
     @pytest.mark.parametrize('kind', KINDS)
     @pytest.mark.parametrize('query', COMPILE_QUERIES, ids=lambda q: q['query_id'])
     def test_compile_queries(self, query, kind):
-        assert_compile_ok(self, kind, query)
+        assert_compile_ok(kind, query)

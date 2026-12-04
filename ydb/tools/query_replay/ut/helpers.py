@@ -179,132 +179,134 @@ def guc_dump_bodies(output):
 
 
 def parse_guc_dump(dump_body):
-    """Dump line is `query_id=… {json}`; return the guc_settings object."""
+    """Dump suffix is `query_id=… {json}…`; decode only the first JSON value."""
     start = dump_body.find('{')
     assert start >= 0, dump_body
-    return json.loads(dump_body[start:])['guc_settings']
+    value, _ = json.JSONDecoder().raw_decode(dump_body[start:])
+    return value['guc_settings']
 
 
-def assert_local_compile_ok(test_case, query, **run_kwargs):
+def assert_local_compile_ok(query, **run_kwargs):
     """Local CLI compile success. Plan mismatch still leaves Success=true."""
     result = run_replay(LOCAL_BINARY, query, **run_kwargs)
     output = result.stdout
-    test_case.assertEqual(result.returncode, 0, _msg(query, output))
-    test_case.assertIn('Successful queries: 1', output.splitlines(), _msg(query, output))
-    test_case.assertIn('Failed queries: 0', output.splitlines(), _msg(query, output))
+    assert result.returncode == 0, _msg(query, output)
+    lines = output.splitlines()
+    assert 'Successful queries: 1' in lines, _msg(query, output)
+    assert 'Failed queries: 0' in lines, _msg(query, output)
     return output
 
 
-def assert_local_plan_ok(test_case, query):
-    output = assert_local_compile_ok(test_case, query)
-    test_case.assertNotIn(PLAN_MISMATCH_MARKER, output, _msg(query, output))
+def assert_local_plan_ok(query):
+    output = assert_local_compile_ok(query)
+    assert PLAN_MISMATCH_MARKER not in output, _msg(query, output)
     return output
 
 
-def assert_local_retry_ok(test_case, query):
+def assert_local_retry_ok(query):
     """Local compile succeeds and StartCompilation ran twice (NewRBO→legacy).
 
     Local CLI has no TRACE fallback line; opt-in GUC dumps once per StartCompilation.
     """
-    output = assert_local_compile_ok(test_case, query, env=DUMP_GUC_ENV)
+    output = assert_local_compile_ok(query, env=DUMP_GUC_ENV)
     dumps = guc_dump_bodies(output)
-    test_case.assertGreaterEqual(
-        len(dumps), 2,
-        _msg(query, f'expected >=2 Replay GUC dumps (retry), got {len(dumps)}\n{output}'),
+    assert len(dumps) >= 2, _msg(
+        query, f'expected >=2 Replay GUC dumps (retry), got {len(dumps)}\n{output}',
     )
     return output
 
 
-def assert_yt_ok(test_case, query, *options):
+def assert_yt_ok(query, *options):
     """YT --query always exits 0; success is fail_reason line `unspecified`."""
     result = run_replay(YT_BINARY, query, *options)
     output = result.stdout
-    test_case.assertEqual(result.returncode, 0, _msg(query, output))
-    test_case.assertIn('unspecified', output.splitlines(), _msg(query, output))
-    test_case.assertNotIn('compile_error', output.splitlines(), _msg(query, output))
-    test_case.assertNotIn(PLAN_MISMATCH_MARKER, output, _msg(query, output))
+    assert result.returncode == 0, _msg(query, output)
+    lines = output.splitlines()
+    assert 'unspecified' in lines, _msg(query, output)
+    assert 'compile_error' not in lines, _msg(query, output)
+    assert PLAN_MISMATCH_MARKER not in output, _msg(query, output)
     return output
 
 
-def assert_legacy_retry(test_case, output, fallback_marker, query):
+def assert_legacy_retry(output, fallback_marker, query):
     _, found, retry_output = output.partition(fallback_marker)
-    test_case.assertTrue(found, _msg(query, output))
-    test_case.assertIn('YqlTransformer:', retry_output, _msg(query, output))
+    assert found, _msg(query, output)
+    assert 'YqlTransformer:' in retry_output, _msg(query, output)
     return retry_output
 
 
-def assert_yt_legacy_retry_ok(test_case, query, fallback_marker, *, env=None):
+def assert_yt_legacy_retry_ok(query, fallback_marker, *, env=None):
     result = run_replay(YT_BINARY, query, '--log-level', 'TRACE', env=env)
     output = result.stdout
-    test_case.assertEqual(result.returncode, 0, _msg(query, output))
-    retry_output = assert_legacy_retry(test_case, output, fallback_marker, query)
-    test_case.assertIn('unspecified', retry_output.splitlines(), _msg(query, output))
+    assert result.returncode == 0, _msg(query, output)
+    retry_output = assert_legacy_retry(output, fallback_marker, query)
+    assert 'unspecified' in retry_output.splitlines(), _msg(query, output)
     return output, retry_output
 
 
-def assert_guc_on_retry_dump(test_case, output, query):
+def assert_guc_on_retry_dump(output, query):
     """Last Replay GUC dump (legacy retry) still has all three GUC maps."""
     dumps = guc_dump_bodies(output)
-    test_case.assertGreaterEqual(len(dumps), 2, _msg(query, output))
+    assert len(dumps) >= 2, _msg(query, output)
     actual = parse_guc_dump(dumps[-1])
     expected = GUC_SETTINGS['guc_settings']
     for key in ('settings', 'session_settings', 'rollback_settings'):
-        test_case.assertEqual(
-            actual.get(key), expected[key],
-            _msg(query, f'{key} mismatch on retry dump:\n{dumps[-1]}'),
+        assert actual.get(key) == expected[key], _msg(
+            query, f'{key} mismatch on retry dump:\n{dumps[-1]}',
         )
 
 
-def assert_local_sql_compile_error(test_case, query):
+def assert_local_sql_compile_error(query):
     result = run_replay(LOCAL_BINARY, query)
     output = result.stdout
-    test_case.assertEqual(result.returncode, 1, _msg(query, output))
-    test_case.assertIn('Failed to compile query:', output, _msg(query, output))
-    test_case.assertIn('Failed queries: 1', output.splitlines(), _msg(query, output))
+    assert result.returncode == 1, _msg(query, output)
+    assert 'Failed to compile query:' in output, _msg(query, output)
+    assert 'Failed queries: 1' in output.splitlines(), _msg(query, output)
     return output
 
 
-def assert_yt_sql_compile_error(test_case, query, *options):
+def assert_yt_sql_compile_error(query, *options):
     result = run_replay(YT_BINARY, query, *options)
     output = result.stdout
-    test_case.assertEqual(result.returncode, 0, _msg(query, output))
-    test_case.assertIn('compile_error', output.splitlines(), _msg(query, output))
-    test_case.assertNotIn('unspecified', output.splitlines(), _msg(query, output))
+    assert result.returncode == 0, _msg(query, output)
+    lines = output.splitlines()
+    assert 'compile_error' in lines, _msg(query, output)
+    assert 'unspecified' not in lines, _msg(query, output)
     return output
 
 
-def assert_compile_ok(test_case, kind, query):
+def assert_compile_ok(kind, query):
     if kind == 'local':
-        return assert_local_compile_ok(test_case, query)
-    return assert_yt_ok(test_case, query, '--log-level', 'ERROR')
+        return assert_local_compile_ok(query)
+    return assert_yt_ok(query, '--log-level', 'ERROR')
 
 
-def assert_plan_ok(test_case, kind, query):
+def assert_plan_ok(kind, query):
     if kind == 'local':
-        return assert_local_plan_ok(test_case, query)
-    return assert_yt_ok(test_case, query, '--log-level', 'ERROR')
+        return assert_local_plan_ok(query)
+    return assert_yt_ok(query, '--log-level', 'ERROR')
 
 
-def assert_sql_compile_error(test_case, kind, query):
+def assert_sql_compile_error(kind, query):
     if kind == 'local':
-        return assert_local_sql_compile_error(test_case, query)
-    return assert_yt_sql_compile_error(test_case, query, '--log-level', 'ERROR')
+        return assert_local_sql_compile_error(query)
+    return assert_yt_sql_compile_error(query, '--log-level', 'ERROR')
 
 
-def assert_retry_ok(test_case, kind, query, fallback_marker, *, env=None):
+def assert_retry_ok(kind, query, fallback_marker, *, env=None):
     if kind == 'local':
-        return assert_local_retry_ok(test_case, query)
-    output, _ = assert_yt_legacy_retry_ok(test_case, query, fallback_marker, env=env)
+        return assert_local_retry_ok(query)
+    output, _ = assert_yt_legacy_retry_ok(query, fallback_marker, env=env)
     return output
 
 
-def assert_no_guc_dump(test_case, kind, query):
+def assert_no_guc_dump(kind, query):
     """Dump flag absent: compile ok, no Replay GUC line, no fixture identities."""
     if kind == 'local':
-        output = assert_local_compile_ok(test_case, query)
+        output = assert_local_compile_ok(query)
     else:
-        output = assert_yt_ok(test_case, query, '--log-level', 'ERROR')
-    test_case.assertNotIn(REPLAY_GUC_MARKER, output, _msg(query, output))
+        output = assert_yt_ok(query, '--log-level', 'ERROR')
+    assert REPLAY_GUC_MARKER not in output, _msg(query, output)
     for marker in GUC_MARKER_USERS:
-        test_case.assertNotIn(marker, output, _msg(query, output))
+        assert marker not in output, _msg(query, output)
     return output

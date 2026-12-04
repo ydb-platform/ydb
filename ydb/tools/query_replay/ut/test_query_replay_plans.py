@@ -7,7 +7,6 @@ Known tooling false-positives are the same check, marked xfail until fixed.
 """
 
 import json
-import unittest
 
 import pytest
 
@@ -185,16 +184,16 @@ KNOWN_FALSE_POSITIVE_PLANS = (
 )
 
 
-class TestQueryReplayPlans(unittest.TestCase):
+class TestQueryReplayPlans:
     @pytest.mark.parametrize('kind', KINDS)
     @pytest.mark.parametrize('query', MATCHING_PLANS, ids=lambda q: q['query_id'])
     def test_matching_plans(self, query, kind):
-        assert_plan_ok(self, kind, query)
+        assert_plan_ok(kind, query)
 
     @pytest.mark.parametrize('kind', KINDS)
     @pytest.mark.parametrize('query', KNOWN_FALSE_POSITIVE_PLANS)
     def test_matching_plans_known_false_positives(self, query, kind):
-        assert_plan_ok(self, kind, query)
+        assert_plan_ok(kind, query)
 
     @pytest.mark.parametrize('kind', KINDS)
     def test_deliberate_plan_mismatch_is_detected(self, kind):
@@ -202,8 +201,9 @@ class TestQueryReplayPlans(unittest.TestCase):
             result = run_replay(LOCAL_BINARY, DELIBERATE_PLAN_MISMATCH)
         else:
             result = run_replay(YT_BINARY, DELIBERATE_PLAN_MISMATCH, '--log-level', 'ERROR')
-        self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn(PLAN_MISMATCH_MARKER, result.stdout, result.stdout)
+        assert result.returncode == 0, result.stdout
+        assert PLAN_MISMATCH_MARKER in result.stdout, result.stdout
         if kind == 'yt':
-            self.assertNotIn('unspecified', result.stdout.splitlines(), result.stdout)
-            self.assertIn('read_types_mismatch', result.stdout.splitlines(), result.stdout)
+            lines = result.stdout.splitlines()
+            assert 'unspecified' not in lines, result.stdout
+            assert 'read_types_mismatch' in lines, result.stdout

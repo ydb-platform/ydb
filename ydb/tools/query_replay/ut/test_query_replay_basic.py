@@ -1,7 +1,6 @@
 """Basic Query Replay CLI scenarios: happy path, metadata, compile errors."""
 
 import json
-import unittest
 
 import pytest
 
@@ -35,15 +34,15 @@ BROKEN_SQL = {
 }
 
 
-class TestQueryReplayBasic(unittest.TestCase):
+class TestQueryReplayBasic:
     @pytest.mark.parametrize('kind', KINDS)
     def test_happy_path(self, kind):
-        assert_compile_ok(self, kind, HAPPY_PATH)
+        assert_compile_ok(kind, HAPPY_PATH)
 
     @pytest.mark.parametrize('kind', KINDS)
     def test_static_table_metadata(self, kind):
-        assert_plan_ok(self, kind, ROW_TABLE_METADATA_QUERY)
+        assert_plan_ok(kind, ROW_TABLE_METADATA_QUERY)
 
     @pytest.mark.parametrize('kind', KINDS)
     def test_compile_error_is_reported(self, kind):
-        assert_sql_compile_error(self, kind, BROKEN_SQL)
+        assert_sql_compile_error(kind, BROKEN_SQL)

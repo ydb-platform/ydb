@@ -1818,45 +1818,6 @@ bool ParseCompressionSettings(
     return true;
 }
 
-void FillGeneratedAlterSchema(NKikimrKqp::TKqpAlterTableRequest& request, const TKikimrTableMetadata& table) {
-    auto& schema = *request.mutable_generated_alter_schema();
-    schema.SetTablePath(table.Name);
-    schema.SetSchemaVersion(table.SchemaVersion);
-    if (table.SchemaVersion) {
-        const NKikimr::TPathId pathId(table.PathId.OwnerId(), table.PathId.TableId());
-        pathId.ToProto(schema.MutablePathId());
-    } else {
-        schema.SetPendingTemporaryTable(table.Temporary);
-    }
-
-    for (const auto& key : table.KeyColumnNames) {
-        schema.AddKeyColumnNames(key);
-    }
-
-    THashSet<TString> dependencies;
-    for (const auto& column : request.add_columns()) {
-        for (const auto& name : column.GetDefaultFromExpression().GetDependencies()) {
-            dependencies.insert(name);
-        }
-    }
-
-    for (const auto& [_, column] : table.Columns) {
-        if (!dependencies.contains(column.Name)) {
-            continue;
-        }
-
-        auto& dependency = *schema.AddDependencies();
-        dependency.SetName(column.Name);
-        dependency.SetId(column.Id);
-        dependency.SetNotNull(column.NotNull);
-        const auto type = NKikimr::NScheme::ProtoColumnTypeFromTypeInfoMod(column.TypeInfo, column.TypeMod);
-        dependency.SetTypeId(type.TypeId);
-        if (type.TypeInfo) {
-            *dependency.MutableTypeInfo() = *type.TypeInfo;
-        }
-    }
-}
-
 class TKiSinkCallableExecutionTransformer : public TAsyncCallbackTransformer<TKiSinkCallableExecutionTransformer> {
 public:
     TKiSinkCallableExecutionTransformer(
@@ -1950,35 +1911,28 @@ public:
                 return SyncStatus(requireStatus);
             }
 
-            const auto create = maybeCreate.Cast();
-            const auto cluster = TString(create.DataSink().Cluster());
-            const bool temporary = create.Temporary().Value() == "true";
-            const auto declarationKey = TKikimrQueryContext::CreateTableDeclarationKey(ctx.GetPosition(create.Pos()), cluster, create.Table().Value(), temporary);
-            const auto& declarations = SessionCtx->Query().CreateTableDeclarations;
-            const auto declaration = declarations.find(declarationKey);
-            YQL_ENSURE(declaration != declarations.end(), "Missing CREATE TABLE metadata");
-            const auto& metadata = declaration->second;
+            auto cluster = TString(maybeCreate.Cast().DataSink().Cluster());
+            auto& table = SessionCtx->Tables().GetTable(cluster, TString(maybeCreate.Cast().Table()));
 
-            auto tableTypeItem = metadata->TableType;
+            auto tableTypeItem = table.Metadata->TableType;
             if (tableTypeItem == ETableType::ExternalTable && !SessionCtx->Config().FeatureFlags.GetEnableExternalDataSources()) {
                 ctx.AddError(TIssue(ctx.GetPosition(input->Pos()),
                     TStringBuilder() << "External tables are disabled. Please contact your system administrator to enable it"));
                 return SyncError();
             }
 
-            const bool isRegularTable = tableTypeItem == ETableType::Unknown || tableTypeItem == ETableType::Table;
-            if (isRegularTable && !ApplyDdlOperation(cluster, input->Pos(), metadata->Name, TYdbOperation::CreateTable, ctx)) {
+            if ((tableTypeItem == ETableType::Unknown || tableTypeItem == ETableType::Table) && !ApplyDdlOperation(cluster, input->Pos(), table.Metadata->Name, TYdbOperation::CreateTable, ctx)) {
                 return SyncError();
             }
 
             NThreading::TFuture<IKikimrGateway::TGenericResult> future;
-            bool isColumn = (metadata->StoreType == EStoreType::Column);
-            bool existingOk = (create.ExistingOk().Value() == "1");
-            bool replaceIfExists = (create.ReplaceIfExists().Value() == "1");
+            bool isColumn = (table.Metadata->StoreType == EStoreType::Column);
+            bool existingOk = (maybeCreate.ExistingOk().Cast().Value() == "1");
+            bool replaceIfExists = (maybeCreate.ReplaceIfExists().Cast().Value() == "1");
             switch (tableTypeItem) {
                 case ETableType::ExternalTable: {
                     future = Gateway->CreateExternalTable(cluster,
-                        ParseCreateExternalTableSettings(create, metadata->TableSettings), true, existingOk, replaceIfExists);
+                        ParseCreateExternalTableSettings(maybeCreate.Cast(), table.Metadata->TableSettings), true, existingOk, replaceIfExists);
                     break;
                 }
                 case ETableType::TableStore: {
@@ -1987,13 +1941,13 @@ public:
                             TStringBuilder() << "TABLESTORE with not COLUMN store"));
                         return SyncError();
                     }
-                    future = Gateway->CreateTableStore(cluster, ParseCreateTableStoreSettings(create, *metadata), existingOk);
+                    future = Gateway->CreateTableStore(cluster, ParseCreateTableStoreSettings(maybeCreate.Cast(), *table.Metadata), existingOk);
                     break;
                 }
                 case ETableType::Table:
                 case ETableType::Unknown: {
-                    future = isColumn ? Gateway->CreateColumnTable(metadata, true, existingOk)
-                        : Gateway->CreateTable(metadata, true, existingOk);
+                    future = isColumn ? Gateway->CreateColumnTable(table.Metadata, true, existingOk)
+                        : Gateway->CreateTable(table.Metadata, true, existingOk);
                     break;
                 }
             }
@@ -3677,13 +3631,10 @@ public:
                     requestType = NKikimr::NDocApi::RequestType;
                 }
 
-                if (hasGeneratedColumns) {
-                    if (indexBuildSettings.has_column_build_operation()) {
-                        ctx.AddError(TIssue(ctx.GetPosition(input->Pos()),
-                            "Adding VIRTUAL GENERATED columns together with columns requiring a build is not supported"));
-                        return SyncError();
-                    }
-                    FillGeneratedAlterSchema(alterTableRequest, *table.Metadata);
+                if (hasGeneratedColumns && indexBuildSettings.has_column_build_operation()) {
+                    ctx.AddError(TIssue(ctx.GetPosition(input->Pos()),
+                        "Adding VIRTUAL GENERATED columns together with columns requiring a build is not supported"));
+                    return SyncError();
                 }
 
                 future = Gateway->AlterTable(cluster, std::move(alterTableRequest), requestType, alterTableFlags, std::move(indexBuildSettings));

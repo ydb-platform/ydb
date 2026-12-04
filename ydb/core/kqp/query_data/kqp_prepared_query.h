@@ -27,19 +27,11 @@ class TType;
 }
 }
 
-namespace NKikimrSchemeOp {
-class TModifyScheme;
-class TTableDescription;
-}
-
 namespace NKqpProto {
 class TKqpPhyTx;
 }
 
 namespace NKikimr::NKqp {
-
-NKikimrSchemeOp::TTableDescription* GetRowTableCreateDescription(NKikimrSchemeOp::TModifyScheme& create);
-std::optional<std::pair<TString, TString>> GetTemporaryCreateTablePath(const NKqpProto::TKqpPhyTx& tx);
 
 struct TTableConstInfo;
 

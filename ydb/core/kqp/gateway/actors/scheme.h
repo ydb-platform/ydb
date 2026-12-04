@@ -27,12 +27,10 @@ public:
         , FailedOnAlreadyExists(failedOnAlreadyExists)
         {}
 
-    TSchemeOpRequestHandler(TRequest* request, NThreading::TPromise<TResult> promise, bool failedOnAlreadyExists, bool successOnNotExist,
-        NWilson::TTraceId traceId = {}, bool abortOnSchemaChange = false)
+    TSchemeOpRequestHandler(TRequest* request, NThreading::TPromise<TResult> promise, bool failedOnAlreadyExists, bool successOnNotExist, NWilson::TTraceId traceId = {})
         : TBase(request, promise, {}, std::move(traceId))
         , FailedOnAlreadyExists(failedOnAlreadyExists)
         , SuccessOnNotExist(successOnNotExist)
-        , AbortOnSchemaChange(abortOnSchemaChange)
         {}
 
 
@@ -56,8 +54,6 @@ public:
 
         switch (status) {
             case TEvTxUserProxy::TResultStatus::ExecInProgress: {
-                // Use the proposed transaction ID after the completion notification.
-                PathCreateTxId = response.GetTxId();
                 ui64 schemeShardTabletId = response.GetSchemeShardTabletId();
                 IActor* pipeActor = NTabletPipe::CreateClient(ctx.SelfID, schemeShardTabletId);
                 Y_ABORT_UNLESS(pipeActor);
@@ -94,19 +90,22 @@ public:
                     YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::KQP_GATEWAY, "Successful completion of scheme request",
                         {"txId", response.GetTxId()});
 
-                    TResult result;
-                    result.SetSuccess();
                     if (!response.GetIssues().empty()) {
                         NYql::TIssues issues;
                         NYql::IssuesFromMessage(response.GetIssues(), issues);
-                        result = NYql::NCommon::ResultFromIssues<TResult>(NYql::TIssuesIds::SUCCESS, "", issues);
+                        auto result = NYql::NCommon::ResultFromIssues<TResult>(NYql::TIssuesIds::SUCCESS, "", issues);
+                        if (response.HasSchemeShardOperationId()) {
+                            result.OperationId = response.GetSchemeShardOperationId();
+                        }
+                        Promise.SetValue(std::move(result));
+                    } else {
+                        TResult result;
+                        result.SetSuccess();
+                        if (response.HasSchemeShardOperationId()) {
+                            result.OperationId = response.GetSchemeShardOperationId();
+                        }
+                        Promise.SetValue(std::move(result));
                     }
-                    if (response.HasSchemeShardOperationId()) {
-                        result.OperationId = response.GetSchemeShardOperationId();
-                    }
-                    // An existing path keeps its original CREATE transaction ID.
-                    result.PathCreateTxId = response.HasPathCreateTxId() ? response.GetPathCreateTxId() : response.GetTxId();
-                    Promise.SetValue(std::move(result));
 
                     this->Die(ctx);
                     return;
@@ -131,8 +130,8 @@ public:
                     Promise.SetValue(std::move(result));
                     this->Die(ctx);
                 } else {
-                    const auto issueCode = AbortOnSchemaChange ? NYql::TIssuesIds::KIKIMR_OPERATION_ABORTED : NYql::TIssuesIds::KIKIMR_SCHEME_ERROR;
-                    Promise.SetValue(NYql::NCommon::ResultFromIssues<TResult>(issueCode, response.GetSchemeShardReason(), {}));
+                    Promise.SetValue(NYql::NCommon::ResultFromIssues<TResult>(NYql::TIssuesIds::KIKIMR_SCHEME_ERROR,
+                        response.GetSchemeShardReason(), {}));
                     this->Die(ctx);
                 }
                 return;
@@ -185,10 +184,8 @@ public:
                     }
 
                     case NKikimrScheme::EStatus::StatusPreconditionFailed: {
-                        const auto& reason = response.GetSchemeShardReason();
-                        const bool schemaChanged = AbortOnSchemaChange && IsApplyIfFailure(reason);
-                        const auto issueCode = schemaChanged ? NYql::TIssuesIds::KIKIMR_OPERATION_ABORTED : NYql::TIssuesIds::KIKIMR_PRECONDITION_FAILED;
-                        Promise.SetValue(NYql::NCommon::ResultFromIssues<TResult>(issueCode, reason, {}));
+                        Promise.SetValue(NYql::NCommon::ResultFromIssues<TResult>(NYql::TIssuesIds::KIKIMR_PRECONDITION_FAILED,
+                            response.GetSchemeShardReason(), {}));
                         this->Die(ctx);
                         return;
                     }
@@ -238,7 +235,6 @@ public:
         if (!OperationId.empty()) {
             result.OperationId = OperationId;
         }
-        result.PathCreateTxId = PathCreateTxId;
         Promise.SetValue(std::move(result));
         NTabletPipe::CloseClient(ctx, ShemePipeActorId);
         this->Die(ctx);
@@ -259,17 +255,10 @@ public:
     }
 
 private:
-    static bool IsApplyIfFailure(TStringBuf reason) {
-        return reason.StartsWith("fail user constraint in ApplyIf section:")
-            || reason.StartsWith("fail user constraint: ApplyIf section:");
-    }
-
     TActorId ShemePipeActorId;
     TString OperationId;
-    ui64 PathCreateTxId = 0;
     bool FailedOnAlreadyExists = false;
     bool SuccessOnNotExist = false;
-    bool AbortOnSchemaChange = false;
 };
 
 } // namespace NKqp

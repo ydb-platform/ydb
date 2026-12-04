@@ -143,55 +143,49 @@ bool TKqpPhyTxHolder::IsLiteralTx() const {
     return LiteralTx;
 }
 
-namespace {
-
-const NKikimrSchemeOp::TTableDescription* FindRowTableCreateDescription(const NKikimrSchemeOp::TModifyScheme& create) {
-    switch (create.GetOperationType()) {
-        case NKikimrSchemeOp::ESchemeOpCreateTable:
-            return &create.GetCreateTable();
-        case NKikimrSchemeOp::ESchemeOpCreateIndexedTable:
-            return &create.GetCreateIndexedTable().GetTableDescription();
-        default:
-            return nullptr;
-    }
-}
-
-} // namespace
-
-NKikimrSchemeOp::TTableDescription* GetRowTableCreateDescription(NKikimrSchemeOp::TModifyScheme& create) {
-    switch (create.GetOperationType()) {
-        case NKikimrSchemeOp::ESchemeOpCreateTable:
-            return create.MutableCreateTable();
-        case NKikimrSchemeOp::ESchemeOpCreateIndexedTable:
-            return create.MutableCreateIndexedTable()->MutableTableDescription();
-        default:
-            return nullptr;
-    }
-}
-
-std::optional<std::pair<TString, TString>> GetTemporaryCreateTablePath(const NKqpProto::TKqpPhyTx& tx) {
-    if (tx.GetType() != NKqpProto::TKqpPhyTx::TYPE_SCHEME || !tx.GetSchemeOperation().HasCreateTable()) {
-        return std::nullopt;
-    }
-
-    const auto& create = tx.GetSchemeOperation().GetCreateTable();
-    if (const auto* row = FindRowTableCreateDescription(create); row && row->GetTemporary()) {
-        return {{create.GetWorkingDir(), row->GetName()}};
-    }
-    if (create.GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateColumnTable && create.GetCreateColumnTable().GetTemporary()) {
-        return {{create.GetWorkingDir(), create.GetCreateColumnTable().GetName()}};
-    }
-    return std::nullopt;
-}
-
 std::optional<std::pair<bool, std::pair<TString, TString>>>
 TKqpPhyTxHolder::GetSchemeOpTempTablePath() const {
-    if (auto create = GetTemporaryCreateTablePath(*Proto)) {
-        return {{true, std::move(*create)}};
+    if (GetType() != NKqpProto::TKqpPhyTx::TYPE_SCHEME) {
+        return std::nullopt;
     }
-    if (GetType() == NKqpProto::TKqpPhyTx::TYPE_SCHEME && GetSchemeOperation().HasDropTable()) {
-        const auto& drop = GetSchemeOperation().GetDropTable();
-        return {{false, {drop.GetWorkingDir(), drop.GetDrop().GetName()}}};
+    auto& schemeOperation = GetSchemeOperation();
+    switch (schemeOperation.GetOperationCase()) {
+        case NKqpProto::TKqpSchemeOperation::kCreateTable: {
+            const auto& modifyScheme = schemeOperation.GetCreateTable();
+            const NKikimrSchemeOp::TTableDescription* tableDesc = nullptr;
+            switch (modifyScheme.GetOperationType()) {
+                case NKikimrSchemeOp::ESchemeOpCreateTable: {
+                    tableDesc = &modifyScheme.GetCreateTable();
+                    break;
+                }
+                case NKikimrSchemeOp::ESchemeOpCreateIndexedTable: {
+                    tableDesc = &modifyScheme.GetCreateIndexedTable().GetTableDescription();
+                    break;
+                }
+                case NKikimrSchemeOp::ESchemeOpCreateColumnTable: {
+                    if (modifyScheme.GetCreateColumnTable().HasTemporary() && modifyScheme.GetCreateColumnTable().GetTemporary()) {
+                        return {{true, {modifyScheme.GetWorkingDir(), modifyScheme.GetCreateColumnTable().GetName()}}};
+                    }
+                    break;
+                }
+                default:
+                    return std::nullopt;
+            }
+            if (tableDesc && tableDesc->HasTemporary()) {
+                if (tableDesc->GetTemporary()) {
+                    return {{true, {modifyScheme.GetWorkingDir(), tableDesc->GetName()}}};
+                }
+            }
+            break;
+        }
+        case NKqpProto::TKqpSchemeOperation::kDropTable: {
+            auto modifyScheme = schemeOperation.GetDropTable();
+            auto* dropTable = modifyScheme.MutableDrop();
+
+            return {{false, {modifyScheme.GetWorkingDir(), dropTable->GetName()}}};
+        }
+        default:
+            return std::nullopt;
     }
     return std::nullopt;
 }

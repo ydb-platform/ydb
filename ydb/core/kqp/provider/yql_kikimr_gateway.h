@@ -1738,7 +1738,6 @@ public:
 
     struct TGenericResult : public NCommon::TOperationResult {
         TMaybe<TString> OperationId;
-        ui64 PathCreateTxId = 0;
     };
 
     struct TListPathResult : public TGenericResult {

@@ -1,12 +1,10 @@
 #include "kqp_host_impl.h"
 
-#include <ydb/core/base/path.h>
 #include <ydb/core/formats/arrow/accessor/common/const.h>
 #include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
 #include <ydb/core/formats/arrow/serializer/parsing.h>
 #include <ydb/core/formats/arrow/serializer/utils.h>
 #include <ydb/core/grpc_services/table_settings.h>
-#include <ydb/core/kqp/common/simple/temp_tables.h>
 #include <ydb/core/kqp/gateway/utils/scheme_helpers.h>
 #include <ydb/core/protos/metrics_config.pb.h>
 #include <ydb/core/protos/set_column_constraint.pb.h>
@@ -25,8 +23,6 @@
 #include <ydb/services/metadata/manager/abstract.h>
 
 #include <util/generic/algorithm.h>
-#include <util/generic/hash.h>
-#include <util/generic/hash_set.h>
 #include <util/generic/overloaded.h>
 
 namespace NKikimr::NKqp {
@@ -910,114 +906,6 @@ TConnectionData GetDataFromConnectionString(const std::string& connectionString)
         return PrepareUnsupported<TGenericResult>(#name); \
     }
 
-enum class ETableLifetimeChange {
-    None,
-    Removed,
-    RenamedInto,
-};
-
-ETableLifetimeChange GetTableLifetimeChange(const NKqpProto::TKqpSchemeOperation& scheme, const TString& tablePath) {
-    if (scheme.HasDropTable()) {
-        const auto& drop = scheme.GetDropTable();
-        if (NKikimr::CanonizePath(JoinPath({drop.GetWorkingDir(), drop.GetDrop().GetName()})) == tablePath) {
-            return ETableLifetimeChange::Removed;
-        }
-    }
-
-    if (scheme.GetAlterTable().HasMoveTable()) {
-        const auto& move = scheme.GetAlterTable().GetMoveTable();
-        if (NKikimr::CanonizePath(move.GetDstPath()) == tablePath) {
-            return ETableLifetimeChange::RenamedInto;
-        }
-        if (NKikimr::CanonizePath(move.GetSrcPath()) == tablePath) {
-            return ETableLifetimeChange::Removed;
-        }
-    }
-    return ETableLifetimeChange::None;
-}
-
-struct TColumnChanges {
-    THashSet<TString> Dropped;
-    THashMap<TString, bool> NotNull;
-
-    void Collect(const NKqpProto::TKqpSchemeOperation& scheme, const TString& tablePath) {
-        if (scheme.HasSetColumnConstraint()) {
-            const auto& constraint = scheme.GetSetColumnConstraint();
-            if (NKikimr::CanonizePath(constraint.GetTablePath()) == tablePath) {
-                for (const auto& column : constraint.GetNotNullColumns()) {
-                    NotNull.try_emplace(column, true);
-                }
-            }
-            return;
-        }
-
-        const auto& modify = scheme.GetAlterTable();
-        if (modify.GetOperationType() != NKikimrSchemeOp::ESchemeOpAlterTable || !modify.HasAlterTable() || modify.HasMoveTable()) {
-            return;
-        }
-
-        const auto& alter = modify.GetAlterTable();
-        if (NKikimr::CanonizePath(JoinPath({modify.GetWorkingDir(), alter.GetName()})) != tablePath) {
-            return;
-        }
-        for (const auto& column : alter.GetDropColumns()) {
-            Dropped.insert(column.GetName());
-        }
-        for (const auto& column : alter.GetColumns()) {
-            if (!column.HasType() && column.HasNotNull()) {
-                NotNull.try_emplace(column.GetName(), column.GetNotNull());
-            }
-        }
-    }
-
-    TString CheckDependencies(const NKqpProto::TKqpGeneratedAlterSchema& schema) const {
-        for (const auto& dependency : schema.GetDependencies()) {
-            if (Dropped.contains(dependency.GetName())) {
-                return TStringBuilder() << "The batch drops generated column dependency '" << dependency.GetName()
-                    << "' before adding the generated column.";
-            }
-            const auto* notNull = NotNull.FindPtr(dependency.GetName());
-            if (notNull && *notNull != dependency.GetNotNull()) {
-                return TStringBuilder() << "Change the nullability of a generated column dependency in a separate query. The batch changes '"
-                    << dependency.GetName() << "'.";
-            }
-        }
-        return {};
-    }
-};
-
-TString CheckGeneratedAlterBatch(const NKqpProto::TKqpPhyQuery& query, const NKqpProto::TKqpGeneratedAlterSchema& expected,
-    const TKqpTempTablesState* tempTables)
-{
-    if (expected.GetPendingTemporaryTable() && !tempTables) {
-        return {};
-    }
-
-    const auto tablePath = expected.GetPendingTemporaryTable()
-        ? GetTempTablePath(tempTables->Database, tempTables->TempDirName, expected.GetTablePath())
-        : NKikimr::CanonizePath(expected.GetTablePath());
-
-    // Walking backward keeps the last nullability change within this table's lifetime.
-    TColumnChanges changes;
-    for (int i = query.TransactionsSize(); i > 0; --i) {
-        const auto& tx = query.GetTransactions(i - 1);
-        if (tx.GetType() != NKqpProto::TKqpPhyTx::TYPE_SCHEME) {
-            continue;
-        }
-
-        const auto& scheme = tx.GetSchemeOperation();
-        const auto lifetimeChange = GetTableLifetimeChange(scheme, tablePath);
-        if (lifetimeChange == ETableLifetimeChange::RenamedInto) {
-            return "Rename the table in a separate query before adding a generated column.";
-        }
-        if (lifetimeChange == ETableLifetimeChange::Removed) {
-            break;
-        }
-        changes.Collect(scheme, tablePath);
-    }
-    return changes.CheckDependencies(expected);
-}
-
 class TKqpGatewayProxy : public IKikimrGateway {
 public:
     TKqpGatewayProxy(const TIntrusivePtr<IKqpGateway>& gateway,
@@ -1145,9 +1033,6 @@ public:
         TString tableName;
         {
             auto metadata = SessionCtx->Tables().GetTable(cluster, settings.TablePath).Metadata;
-            if (auto error = CheckUnresolvedTemporaryTableDdl(metadata->Name, "Truncate the temporary table in a separate query after creating it.")) {
-                return std::move(*error);
-            }
 
             std::pair<TString, TString> pathPair;
             TString error;
@@ -1424,7 +1309,7 @@ public:
         return tablePromise.GetFuture();
     }
 
-    TFuture<TGenericResult> PrepareAlterTable(const TString&, NKikimrKqp::TKqpAlterTableRequest&& req,
+    TFuture<TGenericResult> PrepareAlterTable(const TString& cluster, NKikimrKqp::TKqpAlterTableRequest&& req,
         const TMaybe<TString>&, ui64 flags, NKikimrIndexBuilder::TIndexBuildSettings&& buildSettings)
     {
         YQL_ENSURE(SessionCtx->Query().PreparingQuery);
@@ -1438,13 +1323,6 @@ public:
             errResult.SetStatus(NYql::YqlStatusFromYdbStatus(code));
             promise.SetValue(errResult);
             return promise.GetFuture();
-        }
-
-        // Ordinary ALTER cannot bind the logical path to a temporary table created earlier in this batch.
-        if (!req.has_generated_alter_schema()) {
-            if (auto error = CheckUnresolvedTemporaryTableDdl(req.path(), "Alter the temporary table in a separate query after creating it.")) {
-                return MakeFuture(std::move(*error));
-            }
         }
 
         const auto opType = *ops.begin();
@@ -1547,10 +1425,24 @@ public:
             return tablePromise.GetFuture();
         }
 
+        TPathId generatedColumnTableId;
+        ui64 generatedColumnTableVersion = 0;
+        if (AnyOf(req.add_columns(), [](const auto& column) {
+            return column.HasDefaultFromExpression() && !column.GetDefaultFromExpression().GetWritable();
+        })) {
+            const auto& table = *SessionCtx->Tables().GetTable(cluster, req.path()).Metadata;
+            if (!table.SchemaVersion) {
+                return MakeFuture(ResultFromIssues<TGenericResult>(TIssuesIds::KIKIMR_BAD_REQUEST,
+                    "Add a VIRTUAL GENERATED column in a separate query after creating the table.", {}));
+            }
+            generatedColumnTableId = TPathId(table.PathId.OwnerId(), table.PathId.TableId());
+            generatedColumnTableVersion = table.SchemaVersion;
+        }
+
         auto profilesFuture = Gateway->GetTableProfiles();
         auto sessionCtx = SessionCtx;
         profilesFuture.Subscribe(
-            [tablePromise, sessionCtx, alterReq = std::move(req), buildSettings = std::move(buildSettings)](
+            [tablePromise, sessionCtx, generatedColumnTableId, generatedColumnTableVersion, alterReq = std::move(req), buildSettings = std::move(buildSettings)](
                 const TFuture<IKqpGateway::TKqpTableProfilesResult> &future) mutable {
                 auto profilesResult = future.GetValue();
                 if (!profilesResult.Success()) {
@@ -1559,12 +1451,10 @@ public:
                     return;
                 }
 
-                auto& phyQuery = *sessionCtx->Query().PreparingQuery->MutablePhysicalQuery();
-                // Earlier DDL may advance the table version.
-                const bool hasPriorSchemeTx = alterReq.has_generated_alter_schema()
-                    && AnyOf(phyQuery.GetTransactions(), [](const auto& prior) {
-                        return prior.GetType() == NKqpProto::TKqpPhyTx::TYPE_SCHEME;
-                    });
+                auto &phyQuery =
+                    *sessionCtx->Query().PreparingQuery->MutablePhysicalQuery();
+                auto &phyTx = *phyQuery.AddTransactions();
+                phyTx.SetType(NKqpProto::TKqpPhyTx::TYPE_SCHEME);
 
                 NKikimrSchemeOp::TModifyScheme modifyScheme;
                 const TPathId invalidPathId;
@@ -1578,20 +1468,8 @@ public:
                     return;
                 }
 
-                NKqpProto::TKqpSchemeOperation schemeOperation;
-                if (alterReq.has_generated_alter_schema()) {
-                    const auto& expected = alterReq.generated_alter_schema();
-                    if (expected.GetSchemaVersion() && !hasPriorSchemeTx) {
-                        NSchemeHelpers::SetAlterTableVersionGuard(
-                            modifyScheme, TPathId::FromProto(expected.GetPathId()), expected.GetSchemaVersion());
-                    } else {
-                        const auto batchError = CheckGeneratedAlterBatch(phyQuery, expected, sessionCtx->GetTempTablesState().get());
-                        if (!batchError.empty()) {
-                            tablePromise.SetValue(ResultFromIssues<TGenericResult>(TIssuesIds::KIKIMR_BAD_REQUEST, batchError, {}));
-                            return;
-                        }
-                        schemeOperation.MutableGeneratedAlterSchema()->CopyFrom(expected);
-                    }
+                if (generatedColumnTableVersion) {
+                    NSchemeHelpers::SetAlterTableVersionGuard(modifyScheme, generatedColumnTableId, generatedColumnTableVersion);
                 }
 
                 if (buildSettings.has_column_build_operation()) {
@@ -1606,14 +1484,10 @@ public:
                         return;
                     }
                     buildSettings.MutableAlterMainTablePayload()->PackFrom(modifyScheme);
-                    schemeOperation.MutableBuildOperation()->Swap(&buildSettings);
+                    phyTx.MutableSchemeOperation()->MutableBuildOperation()->CopyFrom(buildSettings);
                 } else {
-                    schemeOperation.MutableAlterTable()->Swap(&modifyScheme);
+                    phyTx.MutableSchemeOperation()->MutableAlterTable()->CopyFrom(modifyScheme);
                 }
-
-                auto& phyTx = *phyQuery.AddTransactions();
-                phyTx.SetType(NKqpProto::TKqpPhyTx::TYPE_SCHEME);
-                phyTx.MutableSchemeOperation()->Swap(&schemeOperation);
 
                 TGenericResult result;
                 result.SetSuccess();
@@ -1691,9 +1565,6 @@ public:
     TFuture<TGenericResult> RenameTable(const TString& src, const TString& dst, const TString& cluster) override {
         CHECK_PREPARED_DDL(RenameTable);
 
-        if (auto error = CheckUnresolvedTemporaryTableDdl(src, "Cannot rename a temporary table created earlier in the same query.")) {
-            return MakeFuture(std::move(*error));
-        }
         auto metadata = SessionCtx->Tables().GetTable(cluster, src).Metadata;
 
         std::pair<TString, TString> pathPair;
@@ -1742,9 +1613,6 @@ public:
         CHECK_PREPARED_DDL(DropTable);
 
         auto metadata = SessionCtx->Tables().GetTable(cluster, settings.Table).Metadata;
-        if (auto error = CheckUnresolvedTemporaryTableDdl(metadata->Name, "Drop the temporary table in a separate query after creating it.")) {
-            return MakeFuture(std::move(*error));
-        }
 
         std::pair<TString, TString> pathPair;
         TString error;
@@ -2766,9 +2634,6 @@ public:
             return MakeFuture(errResult);
         }
 
-        if (auto error = CheckUnresolvedTemporaryTableDdl(req.path(), "Alter the temporary table in a separate query after creating it.")) {
-            return MakeFuture(std::move(*error));
-        }
         const auto opType = *ops.begin();
 
         auto& phyQuery = *SessionCtx->Query().PreparingQuery->MutablePhysicalQuery();
@@ -4057,23 +3922,6 @@ public:
     }
 
 private:
-    TMaybe<TGenericResult> CheckUnresolvedTemporaryTableDdl(const TString& path, TStringBuf message) const {
-        if (!IsPrepare() || !SessionCtx->Query().PreparingQuery) {
-            return Nothing();
-        }
-
-        const auto tablePath = NKikimr::CanonizePath(path);
-        const auto& query = SessionCtx->Query().PreparingQuery->GetPhysicalQuery();
-        const bool hasTemporaryCreate = AnyOf(query.GetTransactions(), [&](const auto& tx) {
-            const auto create = GetTemporaryCreateTablePath(tx);
-            return create && NKikimr::CanonizePath(JoinPath({create->first, create->second})) == tablePath;
-        });
-        if (hasTemporaryCreate) {
-            return ResultFromIssues<TGenericResult>(TIssuesIds::KIKIMR_BAD_REQUEST, TString(message), {});
-        }
-        return Nothing();
-    }
-
     TMaybe<TGenericResult> CheckOldSecretCreationDisabled(const TString& typeId) const {
         if (!AppData()->FeatureFlags.GetDisableOldSecretCreation() || to_lower(typeId) != "secret") {
             return Nothing();

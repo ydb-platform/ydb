@@ -13,13 +13,10 @@
 #include <util/datetime/base.h>
 #include <util/generic/flags.h>
 #include <util/generic/hash.h>
-#include <util/generic/map.h>
 #include <util/generic/maybe.h>
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
 #include <util/string/builder.h>
-
-#include <tuple>
 
 class ITimeProvider;
 class IRandomProvider;
@@ -169,14 +166,6 @@ struct TKikimrQueryContext : TThrRefBase {
     std::shared_ptr<const NKikimrKqp::TPreparedQuery> PreparedQuery;
     std::shared_ptr<NKikimr::NKqp::TQueryData> QueryData;
 
-    // Keyed by statement position, cluster, table name and temporary scope.
-    using TCreateTableDeclarationKey = std::tuple<TPosition, TString, TString, bool>;
-
-    static TCreateTableDeclarationKey CreateTableDeclarationKey(TPosition position, TStringBuf cluster, TStringBuf table, bool temporary) {
-        return {position, TString(cluster), TString(table), temporary};
-    }
-
-    TMap<TCreateTableDeclarationKey, TKikimrTableMetadataPtr> CreateTableDeclarations;
     THashMap<ui64, IKikimrQueryExecutor::TQueryResult> Results;
     THashMap<ui64, TIntrusivePtr<IKikimrQueryExecutor::TAsyncQueryResult>> InProgress;
     TVector<ui64> ExecutionOrder;

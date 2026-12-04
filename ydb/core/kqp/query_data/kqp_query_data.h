@@ -208,7 +208,6 @@ private:
     TTxAllocatorState::TPtr AllocState;
     THashSet<ui32> BuiltResultIndexes;
     mutable TPartitionedParamMap PartitionedParams;
-    THashMap<TString, ui64> CreatedTableTxIds;
 
 public:
     using TPtr = std::shared_ptr<TQueryData>;
@@ -232,14 +231,6 @@ public:
     bool MaterializeParamValue(bool ensure, const NKqpProto::TKqpPhyParamBinding& paramBinding);
     void AddTxResults(ui32 txIndex, TVector<TKqpExecuterTxResult>&& results);
     void AddTxHolders(TVector<TKqpPhyTxHolder::TConstPtr>&& holders);
-
-    void RememberCreatedTable(TString canonicalPath, ui64 createTxId) {
-        CreatedTableTxIds.insert_or_assign(std::move(canonicalPath), createTxId);
-    }
-
-    const ui64* FindCreatedTableTxId(const TString& canonicalPath) const {
-        return CreatedTableTxIds.FindPtr(canonicalPath);
-    }
 
     bool AddShardParam(ui64 shardId, const TString& name, NKikimr::NMiniKQL::TType* type, NKikimr::NMiniKQL::TUnboxedValueVector&& value);
     void ClearPrunedParams();

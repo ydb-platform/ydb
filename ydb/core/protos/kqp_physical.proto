@@ -7,7 +7,6 @@ option java_package = "ru.yandex.kikimr.proto";
 import "google/protobuf/any.proto";
 import "ydb/core/protos/flat_scheme_op.proto";
 import "ydb/core/scheme/protos/pathid.proto";
-import "ydb/core/scheme/protos/type_info.proto";
 
 
 import "ydb/core/protos/kqp_physical_types.proto";
@@ -701,25 +700,6 @@ message TKqpKillSession {
     }
 }
 
-// Schema used to type-check generated expressions at preparation time.
-message TKqpGeneratedAlterSchema {
-    message TDependency {
-        string Name = 1;
-        uint32 Id = 2;
-        uint32 TypeId = 3;
-        NKikimrProto.TTypeInfo TypeInfo = 4;
-        bool NotNull = 5;
-    }
-
-    string TablePath = 1;
-    NKikimrProto.TPathID PathId = 2;
-    uint64 SchemaVersion = 3;
-    // The logical path still needs to be resolved in the session directory.
-    bool PendingTemporaryTable = 4;
-    repeated string KeyColumnNames = 5;
-    repeated TDependency Dependencies = 6;
-}
-
 message TKqpSchemeOperation {
     enum EFlags {
         FLAG_UNSPECIFIED = 0;
@@ -732,9 +712,6 @@ message TKqpSchemeOperation {
     // and in that case modification will be through
     // NMetadata::IClassBehaviour way
     string ObjectType = 100;
-
-    // Present on ALTER TABLE when its dependencies must be rechecked at execution.
-    TKqpGeneratedAlterSchema GeneratedAlterSchema = 101;
 
     oneof Operation {
         NKikimrSchemeOp.TModifyScheme CreateTable = 1;

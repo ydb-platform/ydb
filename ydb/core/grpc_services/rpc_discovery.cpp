@@ -45,14 +45,15 @@ public:
     {}
 
     void Bootstrap() {
-        // request endpoints
-        const TString& database = Request->GetProtoRequest()->database();
+        const TString& requestedDatabase = Request->GetProtoRequest()->database();
         const TString resolvedDatabase = AppData()->FeatureFlags.GetEnableRelativePaths()
-            ? PrependDomainIfNeeded(TString("/") + AppData()->DomainsInfo->GetDomain()->Name, database)
-            : database;
+            ? PrependDomainIfNeeded(TString("/") + AppData()->DomainsInfo->GetDomain()->Name, requestedDatabase)
+            : requestedDatabase;
+        const TString database = Request->NormalizePath(resolvedDatabase);
+
+        // request endpoints
         Discoverer = Register(CreateDiscoverer(&MakeEndpointsBoardPath,
-            Request->NormalizePath(resolvedDatabase),
-            Request->GetEndpointId().empty() && Request->GetProtoRequest()->Getservice().empty(),
+            database, Request->GetEndpointId().empty() && Request->GetProtoRequest()->Getservice().empty(),
             SelfId(), CacheId));
 
         // request self node info

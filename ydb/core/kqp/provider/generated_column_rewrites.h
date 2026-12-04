@@ -11,6 +11,6 @@ TAstParseResult RewriteGeneratedColumnBindings(const TAstParseResult& ast);
 std::optional<IGraphTransformer::TStatus> AnnotateGeneratedColumnBuiltin(
     const TExprNode& node, TExprNode::TPtr& output, TExprContext& ctx);
 
-IGraphTransformer::TStatus StabilizeGeneratedColumnSorts(TExprNode::TPtr& lambda, TExprContext& ctx);
+IGraphTransformer::TStatus StabilizeGeneratedColumnExpression(TExprNode::TPtr& lambda, TExprContext& ctx);
 
 } // namespace NYql

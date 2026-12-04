@@ -32,6 +32,8 @@ public:
     TRowExpressionFinding CheckComplete() const;
 
 private:
+    bool IsDeferredCall(const TExprNode& call) const;
+    TExprNode::TPtr KeepEmptyListTypeChecks(const TExprNode& node, TExprContext& ctx) const;
     TRowExpressionFinding CheckCallable(const TExprNode& call);
 
     struct TSite {

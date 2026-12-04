@@ -374,7 +374,7 @@ IGraphTransformer::TStatus PrepareAndStoreGeneratedLambdas(TKikimrTableDescripti
                 return status;
             }
         }
-        if (StabilizeGeneratedColumnSorts(lambda, ctx) == IGraphTransformer::TStatus::Error) {
+        if (StabilizeGeneratedColumnExpression(lambda, ctx) == IGraphTransformer::TStatus::Error) {
             return IGraphTransformer::TStatus::Error;
         }
 

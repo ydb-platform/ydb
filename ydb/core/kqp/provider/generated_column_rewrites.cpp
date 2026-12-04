@@ -203,6 +203,19 @@ TStringBuf OrderedListOperation(const TExprNode& node) {
     return {};
 }
 
+TExprNode::TPtr MakeFirstWinsDict(const TExprNode& node, size_t firstPair, TExprContext& ctx) {
+    // Lookup can fold a dictionary literal to a later matching key. ToDict keeps the first pair.
+    const auto pos = node.Pos();
+    const auto pairs = node.Children();
+    auto list = ctx.NewCallable(pos, "AsList", TExprNode::TListType(pairs.begin() + firstPair, pairs.end()));
+    const auto select = [&](ui32 index) {
+        auto pair = ctx.NewArgument(pos, "pair");
+        return ctx.NewLambda(pos, ctx.NewArguments(pos, {pair}), Nth(pos, pair, index, ctx));
+    };
+    auto settings = ctx.NewList(pos, {ctx.NewAtom(pos, "Auto"), ctx.NewAtom(pos, "One")});
+    return ctx.NewCallable(pos, "ToDict", {std::move(list), select(0), select(1), std::move(settings)});
+}
+
 } // namespace
 
 TAstParseResult RewriteGeneratedColumnBindings(const TAstParseResult& ast) {
@@ -266,11 +279,15 @@ std::optional<TStatus> AnnotateGeneratedColumnBuiltin(const TExprNode& node, TEx
     return TStatus::Repeat;
 }
 
-TStatus StabilizeGeneratedColumnSorts(TExprNode::TPtr& lambda, TExprContext& ctx) {
+TStatus StabilizeGeneratedColumnExpression(TExprNode::TPtr& lambda, TExprContext& ctx) {
     TNodeOnNodeOwnedMap replacements;
     VisitExpr(lambda, [&](const TExprNode::TPtr& node) {
         if (node->IsCallable({"Sort", "TopSort"})) {
             replacements.emplace(node.Get(), StabilizeSort(*node, ctx));
+        } else if (node->IsCallable("AsDict") && node->ChildrenSize() > 1) {
+            replacements.emplace(node.Get(), MakeFirstWinsDict(*node, 0, ctx));
+        } else if (node->IsCallable("Dict") && node->ChildrenSize() > 2) {
+            replacements.emplace(node.Get(), MakeFirstWinsDict(*node, 1, ctx));
         }
         return true;
     });

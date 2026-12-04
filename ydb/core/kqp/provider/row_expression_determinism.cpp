@@ -24,6 +24,7 @@ using TStatus = IGraphTransformer::TStatus;
 
 constexpr TStringBuf CheckedApply = "KqpGeneratedCheckedApply";
 constexpr TStringBuf CheckedNamedApply = "KqpGeneratedCheckedNamedApply";
+constexpr TStringBuf CheckedEmptyList = "KqpGeneratedCheckedEmptyList";
 
 TStringBuf NonRepeatableOperation(const TExprNode& node) {
     if (node.IsWorld()) {
@@ -592,6 +593,10 @@ bool TRowExpressionTypeChecks::Defer(const TExprNode& call) {
     return inserted || it->second.CallId == call.UniqueId();
 }
 
+bool TRowExpressionTypeChecks::IsDeferredCall(const TExprNode& call) const {
+    return call.IsCallable("SqlCall") && call.ChildrenSize() && Sites.contains(call.Child(0));
+}
+
 bool TRowExpressionTypeChecks::PrepareForAnnotation(TExprNode::TPtr& root, TExprContext& ctx) const {
     if (Sites.empty()) {
         return true;
@@ -601,9 +606,7 @@ bool TRowExpressionTypeChecks::PrepareForAnnotation(TExprNode::TPtr& root, TExpr
     TNodeOnNodeOwnedMap replacements;
     VisitExpr(*root, {}, [&](const TExprNode& node) {
         const auto contains = [&](const TExprNode::TPtr& child) { return containsDeferredCall.contains(child.Get()); };
-        if ((node.IsCallable("SqlCall") && node.ChildrenSize() && Sites.contains(node.Child(0)))
-            || std::any_of(node.Children().begin(), node.Children().end(), contains))
-        {
+        if (IsDeferredCall(node) || std::any_of(node.Children().begin(), node.Children().end(), contains)) {
             containsDeferredCall.insert(&node);
         }
 
@@ -621,11 +624,45 @@ bool TRowExpressionTypeChecks::PrepareForAnnotation(TExprNode::TPtr& root, TExpr
         || RemapExpr(root, root, replacements, ctx, TOptimizeExprSettings(nullptr)) != TStatus::Error;
 }
 
+TExprNode::TPtr TRowExpressionTypeChecks::KeepEmptyListTypeChecks(const TExprNode& node, TExprContext& ctx) const {
+    if (Sites.empty() || !node.IsCallable({"Map", "OrderedMap", "Filter", "OrderedFilter",
+            "FlatMap", "OrderedFlatMap", "OrderedFlatMapWarn"})
+        || node.ChildrenSize() != 2 || !IsEmptyList(node.Head()) || !node.Tail().IsLambda())
+    {
+        return {};
+    }
+
+    // The empty list has no item type. Check calls that can be typed without one.
+    TExprNode::TListType children = {node.HeadPtr()};
+    TNodeSet usesUntypedArgument;
+    VisitExpr(node.TailPtr(), {}, [&](const TExprNode::TPtr& child) {
+        const auto untyped = [&](const TExprNode::TPtr& input) { return usesUntypedArgument.contains(input.Get()); };
+        if ((child->IsArgument() && !child->GetTypeAnn())
+            || std::any_of(child->Children().begin(), child->Children().end(), untyped))
+        {
+            usesUntypedArgument.insert(child.Get());
+        } else if (IsDeferredCall(*child)) {
+            children.push_back(child);
+        }
+        return true;
+    });
+
+    return children.size() > 1 ? ctx.NewCallable(node.Pos(), CheckedEmptyList, std::move(children)) : nullptr;
+}
+
 std::optional<TStatus> TRowExpressionTypeChecks::Annotate(const TExprNode& node, TExprNode::TPtr& output,
     TExprContext& ctx, TTypeAnnotationContext& types, TStringBuf columnName)
 {
     if (!ReportGeneratedColumnDeterminism(CheckCallable(node), columnName, ctx)) {
         return TStatus::Error;
+    }
+    if (node.IsCallable(CheckedEmptyList)) {
+        output = node.HeadPtr();
+        return TStatus::Repeat;
+    }
+    if (auto checked = KeepEmptyListTypeChecks(node, ctx)) {
+        output = std::move(checked);
+        return TStatus::Repeat;
     }
     if (!node.IsCallable({CheckedApply, CheckedNamedApply})) {
         return std::nullopt;

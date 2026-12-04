@@ -557,6 +557,57 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
     }
 
+    Y_UNIT_TEST(SaturatedProbeDeadlineWaitsForAnOutcomeWithoutATimer) {
+        TFixture f;
+        f.FailNewCall();
+        f.Wait(TDuration::Max() - TDuration::MicroSeconds(1));
+        f.AdvanceTo(f.Backoff.GetNextAllowedAt());
+        UNIT_ASSERT_VALUES_EQUAL(f.Pending.front().GetDeadline(), TMonotonic::Max());
+        const auto wakeups = f.ScheduledWakeups;
+        f.Wait();
+        UNIT_ASSERT_VALUES_EQUAL(f.ScheduledWakeups, wakeups);
+
+        // A finite caller deadline still needs its own wakeup.
+        const auto finite = f.Runtime.GetCurrentMonotonicTime() + TDuration::Seconds(1);
+        bool expired = false;
+        f.Actor.RunAsync([&]() -> async<void> {
+            UNIT_ASSERT_EXCEPTION((co_await f.Backoff.Wait(TFixture::RequestTimeout, finite)).ReleaseUnused(),
+                TAsyncBackoff::TWaitTimeout);
+            expired = true;
+        });
+        f.AdvanceTo(finite);
+        UNIT_ASSERT(expired);
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
+        f.Actor.RunSync([&] { f.Take().OnSuccess(); });
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 2u);
+    }
+
+    Y_UNIT_TEST(NearMaxFiniteDeadlineUsesAnIntermediateWakeup) {
+        TDuration delay;
+        TFixture f;
+        f.FailNewCall();
+        const auto deadline = TMonotonic::Max() - TDuration::MicroSeconds(1);
+        f.Wait(TDuration::Max() - TDuration::MicroSeconds(1), deadline);
+        f.AdvanceTo(f.Backoff.GetNextAllowedAt());
+        UNIT_ASSERT_VALUES_EQUAL(f.Pending.front().GetDeadline(), deadline);
+
+        f.Runtime.SetScheduledEventFilter([&](auto&, auto& ev, TDuration scheduledDelay, auto&) {
+            if (ev->GetTypeRewrite() == TEvents::TSystem::ResumeRunnable) {
+                delay = scheduledDelay;
+            }
+            return false;
+        });
+        f.Wait();
+        const auto now = f.Runtime.GetCurrentMonotonicTime();
+        UNIT_ASSERT(delay > TDuration::Zero());
+        UNIT_ASSERT(now + delay < deadline);
+        f.AdvanceTo(now + delay);
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
+        UNIT_ASSERT_VALUES_EQUAL(f.Backoff.GetNextAllowedAt(), deadline);
+        f.Actor.RunSync([&] { f.Take().OnSuccess(); });
+        UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 2u);
+    }
+
     Y_UNIT_TEST(CallerExpiresBetweenSchedulerTicks) {
         TFixture f;
         const auto deadline = f.Runtime.GetCurrentMonotonicTime() + TDuration::MicroSeconds(1);

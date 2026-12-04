@@ -183,7 +183,12 @@ NActors::async<TAsyncBackoff::TAdmission> TAsyncBackoff::Wait(TDuration requestT
         if (now >= Backoff.GetNextAllowedAt()) {
             WakeNextWaiter();
         } else {
-            ScheduleWakeup(Min(Backoff.GetNextAllowedAt(), Waiters.rbegin()->first));
+            const auto wakeAt = Min(Backoff.GetNextAllowedAt(), Waiters.rbegin()->first);
+            if (wakeAt != NActors::TMonotonic::Max()) {
+                // Leave room for the scheduler to round up far-future deadlines.
+                // A wakeup only rechecks the gate, so the logical deadline stays exact.
+                ScheduleWakeup(Min(wakeAt, now + TDuration::Max() / 2));
+            }
         }
         co_await waiter.Ready.Wait();
     }

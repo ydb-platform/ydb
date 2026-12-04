@@ -159,8 +159,7 @@ replication-scope preserves the original section address and is linked from the 
 * During asynchronous replication, you cannot [add or delete columns](../yql/reference/syntax/alter_table/columns.md) in the source tables.
 * During asynchronous replication, replicas are available only for reading.
 
-* Scanning tables does not transfer definitions of user topics and changefeeds. These definitions can be restored from a backup.
-* When replicating tables, messages and subsequent changes to the definitions of user topics and changefeeds are not transferred, even if their definitions have been restored from a backup.
+* User-defined changefeeds are not replicated along with tables. Their definitions can be restored from a backup, but their messages and subsequent changes to these definitions are not transferred.
 * Schema, permission, and owner changes made after replication starts are not transferred automatically. For permissions and owners, see [Initialization](#init).
 
 ## Error Handling During Asynchronous Replication {#error-handling}

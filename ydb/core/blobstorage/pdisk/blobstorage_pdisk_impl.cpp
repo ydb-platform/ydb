@@ -5232,6 +5232,7 @@ bool TPDisk::HandleReadOnlyIfWrite(TRequestBase *request) {
         case ERequestType::RequestStopDevice:
         case ERequestType::RequestReadMetadata:
         case ERequestType::RequestInitialReadMetadataResult:
+        case ERequestType::RequestWriteMetadataResult:
         case ERequestType::RequestUndelivered:
         case ERequestType::RequestNop:
         case ERequestType::RequestConfigureScheduler:
@@ -5289,7 +5290,9 @@ bool TPDisk::HandleReadOnlyIfWrite(TRequestBase *request) {
             return true;
 
         case ERequestType::RequestWriteMetadata:
-        case ERequestType::RequestWriteMetadataResult:
+            request->Abort(PCtx->ActorSystem);
+            return true;
+
         case ERequestType::RequestTryTrimChunk:
         case ERequestType::RequestReleaseChunks:
         case ERequestType::RequestChunkWritePiece:

@@ -11,7 +11,7 @@
 
 namespace NYql {
 
-TDataProviderInitializer GetPqDataProviderInitializer(IPqGateway::TPtr gateway, bool supportRtmrMode,
+TDataProviderInitializer GetPqDataProviderInitializer(IPqGateway::TPtr gateway,
     std::shared_ptr<NYql::IDatabaseAsyncResolver> dbResolver, const NPq::NProto::StreamingDisposition& disposition,
     const std::vector<std::pair<TString, TString>>& taskSensorLabels, const std::vector<ui64>& nodeIds, bool useActorSystemThreadsInTopicClient,
     bool allowYtflowEngine, bool addTransparentPrefixToTransparentSystemColumns) {
@@ -29,7 +29,6 @@ TDataProviderInitializer GetPqDataProviderInitializer(IPqGateway::TPtr gateway, 
         Y_UNUSED(qContext);
 
         auto state = MakeIntrusive<TPqState>(sessionId, typeCtx->StrictConfigValidation);
-        state->SupportRtmrMode = supportRtmrMode;
         state->UseActorSystemThreadsInTopicClient = useActorSystemThreadsInTopicClient;
         state->AddTransparentPrefixToTransparentSystemColumns = addTransparentPrefixToTransparentSystemColumns;
         state->Types = typeCtx.Get();
@@ -78,16 +77,6 @@ TPqState::TPqState(const TString& sessionId, bool strictConfigValidation)
     : SessionId(sessionId)
     , Configuration(MakeIntrusive<TPqConfiguration>(strictConfigValidation))
 {
-}
-
-bool TPqState::IsRtmrMode() const {
-    if (!SupportRtmrMode) {
-        return false;
-    }
-    if (IsYtflowEngine()) {
-        return false;
-    }
-    return Configuration->PqReadByRtmrCluster_.Get() != "dq";
 }
 
 bool TPqState::IsYtflowEngine() const {

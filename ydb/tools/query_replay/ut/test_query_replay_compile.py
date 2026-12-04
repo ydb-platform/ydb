@@ -1,8 +1,8 @@
 """
-Компиляция типовых SQL-форм с пустым recorded plan.
+Compilation of common SQL shapes with an empty recorded plan.
 
-Если offline replay начнёт отдавать compile_error на этих запросах —
-PR-check покраснеет до nightly QR.
+If offline replay starts returning compile_error on these queries,
+PR-check fails before nightly QR.
 """
 
 import unittest

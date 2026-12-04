@@ -1,9 +1,9 @@
 """
-Сравнение recorded plan со статистикой, пересчитанной компилятором.
+Compare the recorded plan against stats recomputed by the compiler.
 
-Matching-фикстуры должны проходить без `Found plan mismatch`.
-Отдельный кейс проверяет, что намеренный mismatch детектится
-(local Success остаётся true — смотрим на диагностику).
+Matching fixtures must pass without `Found plan mismatch`.
+A separate case checks that a deliberate mismatch is detected
+(local Success stays true — assert on the diagnostic).
 """
 
 import json

@@ -1,4 +1,4 @@
-"""NewRBO → legacy optimizer retry: forced pragma, row-table и DML/SELECT evidence."""
+"""NewRBO→legacy optimizer retry: forced pragma, row-table, and DML/SELECT evidence."""
 
 import json
 import unittest

@@ -1,4 +1,4 @@
-"""Базовые сценарии offline QR CLI: happy path, metadata, GUC, ошибка компиляции."""
+"""Basic offline QR CLI scenarios: happy path, metadata, GUC, compile errors."""
 
 import json
 import unittest

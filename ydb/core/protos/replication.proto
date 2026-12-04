@@ -386,8 +386,6 @@ message TSchemaSyncState {
     repeated TObject Objects = 8;
     // Paths seen in scope and not replicated: other kinds, nested databases, indexes of kinds not followed.
     repeated string NotReplicated = 9;
-    // Topics under the source paths are followed too.
-    optional bool FollowTopics = 10;
 }
 
 message TControllerIdentity {

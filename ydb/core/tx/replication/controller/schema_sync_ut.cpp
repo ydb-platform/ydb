@@ -77,9 +77,8 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         UNIT_ASSERT(!state.FindBySrcPath("/Root/src/d"));
 
         NKikimrReplication::TSchemaSyncState out;
-        state.Serialize(out, false);
+        state.Serialize(out);
         UNIT_ASSERT(!out.HasEnabled());
-        UNIT_ASSERT(!out.GetFollowTopics());
         UNIT_ASSERT_VALUES_EQUAL(out.GetVersion(), 7);
         UNIT_ASSERT(out.GetInitialRoundDone());
         UNIT_ASSERT_VALUES_EQUAL(out.GetLastRoundTime().seconds(), 1700000000);
@@ -102,8 +101,7 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         state.SetNotReplicatedIndexes("/Root/src/t", TVector<TString>{"a", "b"});
         state.SetNotReplicatedIndexes("/Root/src/t", std::nullopt);
         NKikimrReplication::TSchemaSyncState out;
-        state.Serialize(out, true);
-        UNIT_ASSERT(out.GetFollowTopics());
+        state.Serialize(out);
         UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", out.GetNotReplicated()), "/Root/src/t/a,/Root/src/t/b");
 
         state.SetNotReplicatedIndexes("/Root/src/t", TVector<TString>{});

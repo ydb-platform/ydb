@@ -67,9 +67,7 @@ Y_UNIT_TEST_SUITE(ReplicationDescription) {
         UNIT_ASSERT(out.has_schema_sync());
         UNIT_ASSERT(!out.schema_sync().has_last_round_time());
         UNIT_ASSERT_VALUES_EQUAL(out.schema_sync().round_issues_size(), 0);
-        UNIT_ASSERT(!out.schema_sync().follow_topics());
 
-        state.SetFollowTopics(true);
         state.SetInitialRoundDone(true);
         state.MutableLastRoundTime()->set_seconds(100);
         state.MutableLastWalkTime()->set_seconds(50);
@@ -97,7 +95,6 @@ Y_UNIT_TEST_SUITE(ReplicationDescription) {
         FillReplicationDescription(out, controller);
         const auto& sync = out.schema_sync();
         UNIT_ASSERT(sync.initial_round_done());
-        UNIT_ASSERT(sync.follow_topics());
         UNIT_ASSERT_VALUES_EQUAL(sync.last_round_time().seconds(), 100);
         UNIT_ASSERT_VALUES_EQUAL(sync.last_walk_time().seconds(), 50);
         UNIT_ASSERT_VALUES_EQUAL(sync.round_issues_size(), 1);

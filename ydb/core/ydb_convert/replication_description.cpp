@@ -233,7 +233,6 @@ void ConvertSchemaSync(
     for (const auto& path : from.GetNotReplicated()) {
         to.add_not_replicated(path);
     }
-    to.set_follow_topics(from.GetFollowTopics());
 }
 
 template <NKikimrReplication::TReplicationConfig::TargetCase CorrectTargetCase>

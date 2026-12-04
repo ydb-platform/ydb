@@ -83,25 +83,24 @@ namespace NKikimr {
     };
 
     template <>
-    class TFreshPackedIndex<TKeyLogoBlob, TMemRecLogoBlob> {
-        NLogoBlobIndex::TSplitIndex Index;
+    class TFreshPackedIndex<TKeyLogoBlob, TMemRecLogoBlob> : private NLogoBlobIndex::TSplitIndex {
         TTrackableVector<ui64> Lsns;
 
     public:
         using THighKey = NLogoBlobIndex::TLogoBlobIdHigh;
 
         TFreshPackedIndex(const TMemoryConsumer& consumer, size_t records, size_t highKeys)
-            : Index(consumer)
+            : TSplitIndex(consumer)
             , Lsns(TMemoryConsumer(consumer))
         {
             Y_ABORT_UNLESS(records <= Max<ui32>());
-            Index.IndexHigh.reserve(highKeys);
-            Index.IndexLow.reserve(records);
+            IndexHigh.reserve(highKeys);
+            IndexLow.reserve(records);
             Lsns.reserve(records);
         }
 
         void Put(const TKeyLogoBlob& key, const TMemRecLogoBlob& memRec, ui64 lsn) {
-            Index.Append(key, memRec);
+            Append(key, memRec);
             Lsns.push_back(lsn);
         }
 
@@ -112,8 +111,7 @@ namespace NKikimr {
             TIterator() = default;
 
             explicit TIterator(const TFreshPackedIndex* index)
-                : TBase(index ? &index->Index : nullptr)
-                , Index(index)
+                : TBase(index)
             {}
 
             using TBase::GetKey;
@@ -126,11 +124,8 @@ namespace NKikimr {
             using TBase::Valid;
 
             ui64 GetLsn() const {
-                return Index->Lsns[GetPosition()];
+                return static_cast<const TFreshPackedIndex*>(GetIndex())->Lsns[GetPosition()];
             }
-
-        private:
-            const TFreshPackedIndex* Index = nullptr;
         };
     };
 

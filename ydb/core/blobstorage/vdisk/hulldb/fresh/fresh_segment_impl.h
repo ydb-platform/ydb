@@ -10,8 +10,9 @@
 #include <ydb/core/blobstorage/vdisk/hulldb/base/blobstorage_blob.h>
 #include <library/cpp/threading/skip_list/skiplist.h>
 #include <library/cpp/monlib/service/pages/templates.h>
-#include <util/system/align.h>
+#include <util/generic/intrlist.h>
 #include <util/generic/set.h>
+#include <util/system/align.h>
 #include <util/system/mutex.h>
 
 #include <variant>
@@ -184,21 +185,30 @@ namespace NKikimr {
         using TSkipList = TFreshIndex<TKey, TMemRec>;
         using TPackedIndex = TFreshPackedIndex<TKey, TMemRec>;
         using TIndex = std::variant<std::shared_ptr<const TSkipList>, std::shared_ptr<const TPackedIndex>>;
-        using TCutoff = typename TMultiSet<ui64>::const_iterator;
+
+        struct TCutoff : TIntrusiveListItem<TCutoff> {
+            explicit TCutoff(ui64 lsn)
+                : Lsn(lsn)
+            {}
+
+            const ui64 Lsn;
+        };
 
         explicit TFreshIndexHandle(std::shared_ptr<const TSkipList> index)
             : Index(std::move(index))
         {}
 
-        TCutoff Register(ui64 lsn) {
+        void Register(TCutoff& cutoff) {
             with_lock (Mutex) {
-                return Cutoffs.insert(lsn);
+                // Snapshot capture follows the writer's nondecreasing LSN.
+                Y_DEBUG_ABORT_UNLESS(Cutoffs.Empty() || Cutoffs.Back()->Lsn <= cutoff.Lsn);
+                Cutoffs.PushBack(&cutoff);
             }
         }
 
-        void Unregister(TCutoff cutoff) {
+        void Unregister(TCutoff& cutoff) {
             with_lock (Mutex) {
-                Cutoffs.erase(cutoff);
+                cutoff.Unlink();
             }
         }
 
@@ -213,10 +223,10 @@ namespace NKikimr {
         void Pack(TMemoryConsumer consumer) {
             ui64 cutoff;
             with_lock (Mutex) {
-                if (Cutoffs.empty()) {
+                if (Cutoffs.Empty()) {
                     return;
                 }
-                cutoff = *Cutoffs.rbegin();
+                cutoff = Cutoffs.Back()->Lsn;
             }
 
             const auto& skipList = std::get<std::shared_ptr<const TSkipList>>(Index);
@@ -246,6 +256,11 @@ namespace NKikimr {
             } else {
                 walk([&](const auto&) { ++records; });
             }
+            with_lock (Mutex) {
+                if (Cutoffs.Empty()) {
+                    return;
+                }
+            }
             auto packed = std::make_shared<TPackedIndex>(std::move(consumer), records, highKeys);
             walk([&](const auto& cursor) {
                 TMemRec memRec = cursor.GetMemRec();
@@ -261,7 +276,7 @@ namespace NKikimr {
 
     private:
         TMutex Mutex;
-        TMultiSet<ui64> Cutoffs;
+        TIntrusiveList<TCutoff> Cutoffs;
         TIndex Index;
     };
 
@@ -272,8 +287,10 @@ namespace NKikimr {
     public:
         TFreshIndexSnapshot(std::shared_ptr<THandle> handle, ui64 lsn)
             : Handle(std::move(handle))
-            , Cutoff(Handle->Register(lsn))
-        {}
+            , Cutoff(lsn)
+        {
+            Handle->Register(Cutoff);
+        }
 
         ~TFreshIndexSnapshot() {
             Handle->Unregister(Cutoff);
@@ -523,8 +540,10 @@ namespace NKikimr {
 
         TMemRec ReadMemRec(const auto& cursor) const {
             TMemRec memRec = cursor.GetMemRec();
-            if (!Data) {
-                ClearFreshRopeAddress(memRec);
+            if constexpr (std::is_same_v<std::decay_t<decltype(cursor)>, typename TSkipList::TIterator>) {
+                if (!Data) {
+                    ClearFreshRopeAddress(memRec);
+                }
             }
             return memRec;
         }

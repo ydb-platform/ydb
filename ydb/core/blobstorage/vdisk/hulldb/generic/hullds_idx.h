@@ -490,14 +490,12 @@ namespace NKikimr {
 
     template <>
     inline TLevelIndexSnapshot<TKeyBlock, TMemRecBlock> TLevelIndex<TKeyBlock, TMemRecBlock>::GetSnapshot(TActorSystem *) {
-        // Block snapshots need no chunk deletion notifier.
-        return PrivateGetSnapshot(nullptr, EFreshSnapshot::Data);
+        return GetIndexSnapshot();
     }
 
     template <>
     inline TLevelIndexSnapshot<TKeyBarrier, TMemRecBarrier> TLevelIndex<TKeyBarrier, TMemRecBarrier>::GetSnapshot(TActorSystem *) {
-        // Barrier snapshots need no chunk deletion notifier.
-        return PrivateGetSnapshot(nullptr, EFreshSnapshot::Data);
+        return GetIndexSnapshot();
     }
 
     ///////////////////////////////////////////////////////////////////////////////////////////

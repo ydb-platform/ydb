@@ -2,12 +2,68 @@
 
 #include <ydb/core/blobstorage/vdisk/hulldb/base/hullds_arena.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/base/hullds_ut.h>
+#include <ydb/core/blobstorage/vdisk/hulldb/hull_ds_all.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
 namespace NKikimr {
 
 Y_UNIT_TEST_SUITE(TLevelIndexMonitoring) {
+    Y_UNIT_TEST(FullHullSnapshotReleasesRetiredMetadataSkipLists) {
+        TTestContexts context;
+        const auto hullCtx = context.GetHullCtx();
+        const auto arena = std::make_shared<TRopeArena>(&TRopeArenaBackend::Allocate);
+        const auto& settings = context.GetLevelIndexSettings();
+        THullDs hull(hullCtx);
+        hull.LogoBlobs = MakeIntrusive<TLogoBlobsDs>(settings, arena);
+        hull.Blocks = MakeIntrusive<TBlocksDs>(settings, arena);
+        hull.Barriers = MakeIntrusive<TBarriersDs>(settings, arena);
+        hull.LogoBlobs->LoadCompleted();
+        hull.Blocks->LoadCompleted();
+        hull.Barriers->LoadCompleted();
+
+        const auto indexBytes = context.GetVCtx()->FreshIndex.GetCounter();
+        const TKeyBlock block(1);
+        const TKeyBarrier barrier(1, 0, 1, 1, false);
+        const TBarrierIngress ingress(ui8(0));
+        hull.Blocks->PutToFresh(1, block, TMemRecBlock(1));
+        hull.Barriers->PutToFresh(2, barrier, TMemRecBarrier(1, 2, ingress));
+        auto snapshot = hull.GetSnapshot(nullptr);
+        hull.Blocks->PutToFresh(3, block, TMemRecBlock(2));
+        hull.Barriers->PutToFresh(4, barrier, TMemRecBarrier(1, 2, TBarrierIngress(ui8(1))));
+        hull.Blocks->PutToFresh(5, TKeyBlock(2), TMemRecBlock(1));
+        hull.Barriers->PutToFresh(6, TKeyBarrier(2, 0, 1, 1, false), TMemRecBarrier(1, 2, ingress));
+
+        auto retire = [&](auto& index) {
+            UNIT_ASSERT(index.NeedsFreshCompaction(0, true));
+            auto segment = index.FindFreshSegmentForCompaction();
+            const i64 beforeRetirement = indexBytes->Val();
+            index.FreshCompactionSstCreated(std::move(segment));
+            index.FreshCompactionFinished();
+            UNIT_ASSERT_LT(indexBytes->Val(), beforeRetirement);
+        };
+        retire(*hull.Blocks);
+        retire(*hull.Barriers);
+
+        TBlocksSnapshot::TIndexForwardIterator blocks(hullCtx, &snapshot.BlocksSnap);
+        blocks.SeekToFirst();
+        UNIT_ASSERT(blocks.Valid());
+        UNIT_ASSERT(blocks.GetCurKey() == block);
+        UNIT_ASSERT_VALUES_EQUAL(blocks.GetMemRec().BlockedGeneration, 1);
+        blocks.Next();
+        UNIT_ASSERT(!blocks.Valid());
+
+        TBarriersSnapshot::TIndexForwardIterator barriers(hullCtx, &snapshot.BarriersSnap);
+        barriers.SeekToFirst();
+        UNIT_ASSERT(barriers.Valid());
+        UNIT_ASSERT(barriers.GetCurKey() == barrier);
+        UNIT_ASSERT_VALUES_EQUAL(barriers.GetMemRec().CollectGen, 1);
+        UNIT_ASSERT_VALUES_EQUAL(barriers.GetMemRec().CollectStep, 2);
+        UNIT_ASSERT_VALUES_EQUAL(barriers.GetMemRec().Ingress.Raw(), ingress.Raw());
+        barriers.Next();
+        UNIT_ASSERT(!barriers.Valid());
+    }
+
     Y_UNIT_TEST(SortedTotalsIncludeLevelsBeyondCounterLimit) {
         using TIndex = TLevelIndex<TKeyLogoBlob, TMemRecLogoBlob>;
         using TSst = TIndex::TLevelSegment;

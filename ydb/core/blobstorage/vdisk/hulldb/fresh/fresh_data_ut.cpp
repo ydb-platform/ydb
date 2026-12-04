@@ -686,13 +686,13 @@ namespace NKikimr {
                 UNIT_ASSERT_VALUES_EQUAL(payload.Bytes, original);
             }
 
-            i64 peakIndexBytes;
+            i64 overlapIndexBytes;
             {
                 TFreshDataSnapshot<TKeyLogoBlob, TMemRecLogoBlob>::TForwardIterator pinned(hullCtx, &a);
                 pinned.Seek(TKeyLogoBlob::First());
                 auto pinnedCopy = pinned;
                 data.Destroy();
-                peakIndexBytes = indexBytes->Val() - indexBaseline;
+                overlapIndexBytes = indexBytes->Val() - indexBaseline;
                 UNIT_ASSERT_VALUES_EQUAL(dataBytes->Val(), dataBaseline);
                 const auto packedA = scanBoth(a);
                 UNIT_ASSERT_EQUAL(packedA, beforeA);
@@ -715,12 +715,12 @@ namespace NKikimr {
             const i64 packedBytes = indexBytes->Val() - indexBaseline;
             // B is the newest live cutoff, with two distinct high prefixes among its records.
             UNIT_ASSERT_VALUES_EQUAL(packedBytes, 36 * (fillerCount + 3) + 20 * 2);
-            UNIT_ASSERT_VALUES_EQUAL(peakIndexBytes, skipListBytes + packedBytes);
+            UNIT_ASSERT_VALUES_EQUAL(overlapIndexBytes, skipListBytes + packedBytes);
             UNIT_ASSERT(packedBytes < skipListBytes);
             UNIT_ASSERT_EQUAL(scanBoth(b), beforeB);
             Cerr << "Retired fresh bytes with shared prefixes (" << fillerCount + 3 << " versions, 2 runs)"
                 << " before conversion " << skipListBytes + retainedData
-                << ", peak conversion index " << peakIndexBytes << ", packed " << packedBytes << Endl;
+                << ", overlapping indexes " << overlapIndexBytes << ", packed " << packedBytes << Endl;
             a.Destroy();
             b.Destroy();
             UNIT_ASSERT_VALUES_EQUAL(indexBytes->Val(), indexBaseline);

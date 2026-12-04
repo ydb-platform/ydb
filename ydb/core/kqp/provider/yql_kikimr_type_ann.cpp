@@ -1036,11 +1036,8 @@ namespace {
                 return IGraphTransformer::TStatus::Error;
             }
 
-            if (!UpdateLambdaAllArgumentsTypes(lambda, {rowType}, ctx)) {
-                return IGraphTransformer::TStatus::Error;
-            }
-
-            const auto finding = AnalyzeRowExpression(lambda->Tail(), lambda->Head().Head(), &typeCtx);
+            TRowExpressionTypeChecks typeChecks;
+            const auto finding = AnalyzeRowExpression(lambda->Tail(), lambda->Head().Head(), &typeCtx, &typeChecks);
             if (!ReportGeneratedColumnDeterminism(finding, columnName, ctx)) {
                 return IGraphTransformer::TStatus::Error;
             }
@@ -1072,9 +1069,20 @@ namespace {
             columnMeta.DefaultExpression->Dependencies.assign(refs.begin(), refs.end());
             Sort(columnMeta.DefaultExpression->Dependencies);
 
-            // Type the expression body
+            if (!UpdateLambdaAllArgumentsTypes(lambda, {rowType}, ctx)) {
+                return IGraphTransformer::TStatus::Error;
+            }
+
+            NKikimr::NKqp::TKqpCallableValidator validateCallable;
+            if (!typeChecks.Empty()) {
+                validateCallable = [&typeChecks, &columnName](const TExprNode& node, TExprContext& annotationCtx) {
+                    return ReportGeneratedColumnDeterminism(typeChecks.CheckCallable(node), columnName, annotationCtx);
+                };
+            }
             if (!NKikimr::NKqp::InstantAnnotateKqpTypes(lambda, ctx, typeCtx,
-                sessionCtx.Config().FeatureFlags.GetDisablePgCompatibility())) {
+                sessionCtx.Config().FeatureFlags.GetDisablePgCompatibility(), std::move(validateCallable))
+                || !ReportGeneratedColumnDeterminism(typeChecks.CheckComplete(), columnName, ctx))
+            {
                 return IGraphTransformer::TStatus::Error;
             }
 

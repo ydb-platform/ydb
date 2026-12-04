@@ -75,12 +75,23 @@ void AddPgCompatibilityIssue(const NYql::TExprNode& node, NYql::TExprContext& ct
 
 class TKqpTypeAnnCallableTransformer: public NYql::IGraphTransformer {
 public:
-    explicit TKqpTypeAnnCallableTransformer(NYql::TTypeAnnotationContext& types)
+    TKqpTypeAnnCallableTransformer(NYql::TTypeAnnotationContext& types,
+        bool disablePgCompatibility, TKqpCallableValidator validateCallable = {})
         : Inner_(NYql::CreateExtCallableTypeAnnotationTransformer(types))
+        , DisablePgCompatibility_(disablePgCompatibility)
+        , ValidateCallable_(std::move(validateCallable))
     {
     }
 
     TStatus Transform(NYql::TExprNode::TPtr input, NYql::TExprNode::TPtr& output, NYql::TExprContext& ctx) final {
+        if (ValidateCallable_ && !ValidateCallable_(*input, ctx)) {
+            output = input;
+            return TStatus::Error;
+        }
+        if (!DisablePgCompatibility_) {
+            return Inner_->Transform(std::move(input), output, ctx);
+        }
+
         const auto name = input->Content();
         const bool pgType = input->IsCallable("PgType");
         // YQL rewrites can emit FromPg as an identity on native values.
@@ -128,6 +139,8 @@ public:
 
 private:
     TAutoPtr<NYql::IGraphTransformer> Inner_;
+    const bool DisablePgCompatibility_;
+    const TKqpCallableValidator ValidateCallable_;
 };
 
 } // namespace
@@ -154,15 +167,21 @@ NYql::TTypeAnnCallableFactory CreateKqpTypeAnnCallableFactory(NYql::TTypeAnnotat
         return {};
     }
     return [&types]() -> TAutoPtr<NYql::IGraphTransformer> {
-        return new TKqpTypeAnnCallableTransformer(types);
+        return new TKqpTypeAnnCallableTransformer(types, true);
     };
 }
 
-bool InstantAnnotateKqpTypes(NYql::TExprNode::TPtr& root, NYql::TExprContext& ctx, NYql::TTypeAnnotationContext& types, bool disablePgCompatibility) {
-    if (!disablePgCompatibility) {
+bool InstantAnnotateKqpTypes(NYql::TExprNode::TPtr& root, NYql::TExprContext& ctx, NYql::TTypeAnnotationContext& types,
+    bool disablePgCompatibility, TKqpCallableValidator validateCallable)
+{
+    if (!disablePgCompatibility && !validateCallable) {
         return NYql::InstantAnnotateTypes(root, ctx, false, types);
     }
-    auto transformer = NYql::TTransformationPipeline(&types, CreateKqpTypeAnnCallableFactory(types, disablePgCompatibility))
+
+    auto factory = [&types, disablePgCompatibility, validateCallable = std::move(validateCallable)]() -> TAutoPtr<NYql::IGraphTransformer> {
+        return new TKqpTypeAnnCallableTransformer(types, disablePgCompatibility, validateCallable);
+    };
+    auto transformer = NYql::TTransformationPipeline(&types, std::move(factory))
         .AddPreTypeAnnotation()
         .Add(NYql::CreateFunctorTransformer([](const NYql::TExprNode::TPtr& input, NYql::TExprNode::TPtr& output, NYql::TExprContext& ctx) {
             output = input;

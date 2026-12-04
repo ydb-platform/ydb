@@ -3,6 +3,7 @@
 #include <yql/essentials/ast/yql_pos_handle.h>
 
 #include <util/digest/multi.h>
+#include <util/generic/maybe.h>
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
 
@@ -11,6 +12,13 @@
 #include <memory>
 
 namespace NKikimr::NKqp {
+
+bool IsFdwTablePath(TStringBuf path);
+
+// During compilation a pool table is named `<directory>/__fdw_slot_<N>`; N indexes TFdwPlanRequest::PoolNames.
+constexpr TStringBuf FdwSlotPrefix = "__fdw_slot_";
+TString FdwSlotName(size_t slot);
+TMaybe<size_t> FdwSlotOfName(TStringBuf name);
 
 class TFdwGenericPlanKey {
 public:
@@ -88,6 +96,8 @@ struct TFdwPlanRequest {
     ui64 ConfigGeneration = 0;
     TString Key;
     TVector<TString> Paths;
+    // Original last path component of each slot in the query template.
+    TVector<TString> PoolNames;
     TVector<NYql::TPositionHandle> SourcePositions;
     std::shared_ptr<const TFdwGenericPlan> Candidate;
     std::shared_ptr<const TFdwGenericPlan> Captured;

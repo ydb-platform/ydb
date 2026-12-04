@@ -91,7 +91,6 @@ private:
     virtual TStatus HandleDropSecret(NNodes::TKiDropSecret node, TExprContext& ctx) = 0;
 };
 
-bool IsFdwTablePath(TStringBuf path);
 void RecordFdwTableKey(TKikimrQueryContext& query, const TExprNode& key, TString path);
 TExprNode::TPtr NormalizeFdwProgram(TKikimrQueryContext& query, const NNodes::TKiDataQueryBlocks& blocks, TExprContext& ctx);
 

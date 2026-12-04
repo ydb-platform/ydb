@@ -1,6 +1,7 @@
 #include "kqp_fdw_plan.h"
 
 #include <library/cpp/json/json_reader.h>
+#include <library/cpp/json/json_writer.h>
 #include <library/cpp/json/writer/json.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/kqp/host/kqp_transform.h>
@@ -13,6 +14,7 @@
 #include <util/generic/algorithm.h>
 #include <util/stream/str.h>
 #include <util/string/cast.h>
+#include <util/string/subst.h>
 #include <util/ysaveload.h>
 
 namespace NKikimr::NKqp {
@@ -276,6 +278,43 @@ bool BuildFdwPlanKey(TKikimrQueryContext& query, const TKiDataQueryBlocks& block
     });
     request->Key = std::move(key);
     return true;
+}
+
+TAutoPtr<NYql::IGraphTransformer> CreateKqpBindFdwSlotsTransformer(TIntrusivePtr<TKikimrSessionContext> session, TKqlTransformContext* newRbo) {
+    return CreateSinglePassFunctorTransformer([session, newRbo](const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {
+        output = input;
+        auto& tables = session->Tables();
+        if (!tables.HasFdwSlots()) {
+            return IGraphTransformer::TStatus::Ok;
+        }
+        tables.BindFdwSlots();
+        TNodeOnNodeOwnedMap replace;
+        VisitExpr(input, [&](const TExprNode::TPtr& node) {
+            if (node->IsAtom()) {
+                const auto real = tables.ResolveFdwSlotPath(node->Content());
+                if (real != node->Content()) {
+                    replace[node.Get()] = ctx.NewAtom(node->Pos(), real, node->Flags());
+                }
+            }
+            return true;
+        });
+        if (!replace.empty()) {
+            output = ctx.ReplaceNodes(TExprNode::TPtr(input), replace);
+        }
+        // The new optimizer has built its explain plan already, with slot names in it.
+        if (newRbo && newRbo->PlanJson) {
+            auto plan = NJson::WriteJson(&*newRbo->PlanJson, false);
+            const auto& poolNames = session->Query().FdwPlan->PoolNames;
+            for (size_t slot = 0; slot < poolNames.size(); ++slot) {
+                SubstGlobal(plan, FdwSlotName(slot), poolNames[slot]);
+            }
+            NJson::TJsonValue bound;
+            if (NJson::ReadJsonTree(plan, &bound)) {
+                newRbo->PlanJson = std::move(bound);
+            }
+        }
+        return IGraphTransformer::TStatus::Ok;
+    }).Release();
 }
 
 TAutoPtr<NYql::IGraphTransformer> WrapFdwPlanOptimizer(TAutoPtr<NYql::IGraphTransformer> optimizer, TAutoPtr<NYql::IGraphTransformer> annotateBoundPlan,

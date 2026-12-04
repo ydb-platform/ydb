@@ -1771,7 +1771,7 @@ private:
                 }
                 if (queryType == EKikimrQueryType::Query && settings.FdwPlan) {
                     SessionCtx->Query().FdwPlan = settings.FdwPlan;
-                    SessionCtx->Query().FdwPlanProgram = compileResult.QueryExpr;
+                    SessionCtx->Tables().SetFdwPoolNames(settings.FdwPlan->PoolNames);
                 }
                 auto& yqlTransformer = SessionCtx->Config().GetEnableNewRBO() ? *YqlTransformerNewRBO : *YqlTransformer;
                 return MakeIntrusive<TAsyncPrepareYqlResult>(compileResult.QueryExpr.Get(), ctx, yqlTransformer, SessionCtx->QueryPtr(),

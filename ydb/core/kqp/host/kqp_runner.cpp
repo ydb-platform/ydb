@@ -27,7 +27,6 @@
 #include <yql/essentials/core/peephole_opt/yql_opt_peephole_physical.h>
 #include <yql/essentials/core/services/yql_transform_pipeline.h>
 #include <yql/essentials/core/type_ann/type_ann_expr.h>
-#include <yql/essentials/core/yql_expr_csee.h>
 #include <yql/essentials/core/yql_gc_transformer.h>
 #include <yql/essentials/core/yql_graph_transformer.h>
 #include <yql/essentials/core/yql_opt_proposed_by_data.h>
@@ -307,10 +306,6 @@ private:
         const TKiDataQueryBlocks& dataQueryBlocks, TExprContext& ctx,
         const IKikimrQueryExecutor::TExecuteSettings& settings)
     {
-        auto& fdwPlan = SessionCtx->Query().FdwPlan;
-        if (fdwPlan && !BuildFdwPlanKey(SessionCtx->Query(), dataQueryBlocks, ctx)) {
-            fdwPlan.reset();
-        }
         CreateGraphTransformer(&TypesCtx, SessionCtx, FunctionRegistry);
 
         YQL_ENSURE(cluster == Cluster);
@@ -421,23 +416,13 @@ private:
                 .Add(CreateKqpSinkPrecomputeTransformer(OptimizeCtx), "KqpSinkPrecompute")
                 .Add(CreateKqpCheckPhysicalQueryTransformer(OptimizeCtx), "CheckKqlPhysicalQuery");
         };
-        const bool useFdwPlan = queryCtx->FdwPlan && !OptimizeCtx->GetOverrideStatistics();
-        if (useFdwPlan && !Config->GetEnableNewRBO()) {
-            auto fdwOptimization = TTransformationPipeline(typesCtx, CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()));
-            addOptimizationStages(fdwOptimization);
-            auto annotateBoundPlan = TTransformationPipeline(typesCtx, CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
-                .AddTypeAnnotationTransformer()
-                .Add(CreateKqpStatisticsTransformer(OptimizeCtx, *typesCtx, Config, Pctx), "Statistics");
-            physicalOptimizePipeline.Add(WrapFdwPlanOptimizer(fdwOptimization.Build(false), annotateBoundPlan.Build(false),
-                sessionCtx, Cluster, *typesCtx), "FdwPlanOptimizer");
-        } else {
-            addOptimizationStages(physicalOptimizePipeline);
-        }
+        addOptimizationStages(physicalOptimizePipeline);
         auto physicalOptimizeTransformer = CreateKqpQueryBlocksTransformer(physicalOptimizePipeline.Build(false));
 
         auto physicalBuildTxsTransformer = CreateKqpQueryBlocksTransformer(TTransformationPipeline(typesCtx, CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
             .AddServiceTransformers()
             .Add(Log("PhysicalBuildTxs"), "LogPhysicalBuildTxs")
+            .Add(CreateKqpBindFdwSlotsTransformer(sessionCtx), "BindFdwSlots")
             .AddTypeAnnotationTransformer()
             .AddPostTypeAnnotation(/* forSubgraph */ true)
             .Add(
@@ -522,17 +507,6 @@ private:
             //    .Add(CreateKqpStatisticsTransformer(OptimizeCtx, *typesCtx, Config, Pctx), "Statistics")
             //    .Build(false);
 
-            TWrapRboOptimization wrapOptimization;
-            if (useFdwPlan && !OptimizeCtx->OptimizerInput.CacheSnapshot && !OptimizeCtx->OptimizerInput.PeepholeLookup) {
-                wrapOptimization = [&](TAutoPtr<IGraphTransformer> optimizer) {
-                    auto annotate = TTransformationPipeline(typesCtx, CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
-                        .AddTypeAnnotationTransformer()
-                        .Add(CreateFunctorTransformer(UpdateCompletness).Release(), "UpdateLambdaScopes")
-                        .Build(false);
-                    return WrapFdwPlanOptimizer(optimizer, annotate, sessionCtx, Cluster, *typesCtx, TransformCtx.Get());
-                };
-            }
-
             auto newRBOPhysicalOptimizeTransformer = TTransformationPipeline(typesCtx, CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
                 .AddServiceTransformers()
                 .Add(Log("NewRBOPhysicalOptimize"), "LogNewRBOPhysicalOptimize")
@@ -553,7 +527,7 @@ private:
                 .Add(traced(CreateKqpRewriteSelectTransformer(OptimizeCtx, *typesCtx), "Rewrite select",
                     TCompileTraceLevels::Step), "RewriteSelect")
                 .Add(traced(CreateKqpNewRBOTransformer(OptimizeCtx, *typesCtx, std::move(rboKqpTypeAnnTransformer),
-                    SessionCtx->Tables(), Cluster, sessionCtx->GetDatabase(), ActorSystem, funcRegistry, TransformCtx, std::move(wrapOptimization)),
+                    SessionCtx->Tables(), Cluster, sessionCtx->GetDatabase(), ActorSystem, funcRegistry, TransformCtx),
                     "Run new RBO", TCompileTraceLevels::Step), "NewRBOTransformer")
                 .Add(CreateKqpRBOCleanupTransformer(*typesCtx), "RBOCleanupTransformer")
                 .Add(CreateCompileTraceEnd(getTrace, "Optimize query", &optimization),
@@ -574,10 +548,17 @@ private:
                 funcRegistry,
                 Config)), "Compile physical query");
 
+            // Replaced atoms lose their type annotations, so the bound graph is annotated again.
+            auto newRBOBindFdwSlotsTransformer = TTransformationPipeline(typesCtx, CreateKqpTypeAnnCallableFactory(*typesCtx, Config->FeatureFlags.GetDisablePgCompatibility()))
+                .Add(CreateKqpBindFdwSlotsTransformer(sessionCtx, TransformCtx.Get()), "BindFdwSlots")
+                .AddTypeAnnotationTransformer()
+                .Build(false);
+
             NewRBOTransformer = CreateCompositeGraphTransformer(
                 {
                     TTransformStage{newRBOPhysicalOptimizeTransformer, "NewRBOPhysicalOptimize", TIssuesIds::DEFAULT_ERROR},
                     LogStage("NewRBOPhysicalOptimize"),
+                    TTransformStage{newRBOBindFdwSlotsTransformer, "NewRBOBindFdwSlots", TIssuesIds::DEFAULT_ERROR},
                     // TTransformStage{ newRBOPhysicalBuildTxsTransformer, "NewRBOPhysicalBuildTxs", TIssuesIds::DEFAULT_ERROR },
                     // LogStage("NewRBOPhysicalBuildTxs"),
                     // TTransformStage{ newRBOPhysicalBuildQueryTransformer, "NewRBOPhysicalBuildQuery", TIssuesIds::DEFAULT_ERROR },

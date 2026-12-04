@@ -301,6 +301,25 @@ private:
     TTypeAnnotationContext& Types;
 };
 
+// Copies the metadata of a pool table and of its index tables under the slot name. The loaded
+// objects stay as they are; the copies get the real names back in TKikimrTablesData::BindFdwSlots.
+TIntrusivePtr<TKikimrTableMetadata> RenameFdwSlotTable(const TKikimrTableMetadata& loaded, const TString& slotPath) {
+    auto table = MakeIntrusive<TKikimrTableMetadata>(loaded);
+    const auto realPath = NKikimr::CanonizePath(loaded.Name);
+    table->Name = slotPath;
+    for (auto& impl : table->ImplTables) {
+        for (auto* link = &impl; *link; link = &(*link)->Next) {
+            auto copy = MakeIntrusive<TKikimrTableMetadata>(**link);
+            const auto implPath = NKikimr::CanonizePath(copy->Name);
+            if (implPath.size() > realPath.size() && implPath[realPath.size()] == '/' && implPath.StartsWith(realPath)) {
+                copy->Name = slotPath + implPath.substr(realPath.size());
+            }
+            *link = std::move(copy);
+        }
+    }
+    return table;
+}
+
 class TKiSourceLoadTableMetadataTransformer : public TGraphTransformerBase {
 public:
     TKiSourceLoadTableMetadataTransformer(
@@ -372,7 +391,7 @@ public:
                         trace->Pop(dependency);
                     }
                 };
-                return Gateway->LoadTableMetadata(clusterName, tableName,
+                return Gateway->LoadTableMetadata(clusterName, SessionCtx->Tables().ResolveFdwSlotPath(tableName),
                     IKikimrGateway::TLoadTableMetadataSettings()
                                 .WithTableStats(table.GetNeedsStats())
                                 .WithPrivateTables(IsInternalCall)
@@ -514,6 +533,11 @@ public:
                     tablePath = *res.Metadata->QueryName;
                 } else {
                     tablePath = it.first.second;
+                }
+                // A pool table is loaded by its real path and compiled under its slot name.
+                if (const auto realPath = SessionCtx->Tables().ResolveFdwSlotPath(tablePath); realPath != tablePath) {
+                    res.Metadata = RenameFdwSlotTable(*res.Metadata, tablePath);
+                    SessionCtx->Tables().RecordFdwSlot(tablePath, realPath);
                 }
                 TKikimrTableDescription* tableDesc = &SessionCtx->Tables().GetTable(cluster, tablePath);
 

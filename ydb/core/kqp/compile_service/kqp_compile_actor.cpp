@@ -1,4 +1,6 @@
 #include "kqp_compile_service.h"
+
+#include <ydb/core/kqp/compile_service/fdw_template/fdw_template.h>
 #include <ydb/core/kqp/common/warmup/warmup.h>
 
 #include <ydb/core/kqp/tracing/kqp_compile_trace.h>
@@ -354,6 +356,7 @@ private:
     }
 
     void StartCompilationWithSettings(IKqpHost::TPrepareSettings& prepareSettings) {
+        const TKqpQueryRef& QueryRef = FdwTemplateRef ? *FdwTemplateRef : this->QueryRef;
         NCpuTime::TCpuTimer timer(CompileCpuTime);
 
         switch (QueryId.Settings().QueryType) {
@@ -448,6 +451,21 @@ private:
         }
         prepareSettings.UsePessimisticLocks = UsePessimisticLocks;
         prepareSettings.CompileTrace = CompileTrace;
+        if (FdwPlan && !FdwTemplateRef) {
+            // Pool tables are renamed to slots once; a retry after a failure compiles the original text.
+            const auto queryType = QueryId.Settings().QueryType;
+            if (QueryId.Settings().Syntax == Ydb::Query::Syntax::SYNTAX_YQL_V1 && !SplitExpr
+                && (queryType == NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY || queryType == NKikimrKqp::QUERY_TYPE_SQL_GENERIC_CONCURRENT_QUERY)) {
+                if (auto fdwTemplate = MakeFdwQueryTemplate(QueryId.Text())) {
+                    FdwTemplateText = std::move(fdwTemplate->Text);
+                    FdwPlan->PoolNames = std::move(fdwTemplate->PoolNames);
+                    FdwTemplateRef.emplace(FdwTemplateText, QueryId.QueryParameterTypes());
+                }
+            }
+            if (!FdwTemplateRef) {
+                FdwPlan.reset();
+            }
+        }
         prepareSettings.FdwPlan = FdwPlan;
 
         switch (QueryId.Settings().Syntax) {
@@ -634,19 +652,18 @@ private:
             return;
         }
 
-        // A generic plan for PostgreSQL FDW temporary tables can fail after rebinding.
-        // Fall back to one full compilation before execution, including for writes.
-        if (FdwPlan && FdwPlan->Reused && (status == Ydb::StatusIds::INTERNAL_ERROR || status == Ydb::StatusIds::GENERIC_ERROR ||
-            status == Ydb::StatusIds::BAD_REQUEST || status == Ydb::StatusIds::SCHEME_ERROR || status == Ydb::StatusIds::PRECONDITION_FAILED)) {
+        // The query was compiled as a template over FDW pool tables. Compile the original text once
+        // before reporting an error, so that issues name the real tables.
+        if (FdwPlan && (status == Ydb::StatusIds::INTERNAL_ERROR || status == Ydb::StatusIds::GENERIC_ERROR
+            || status == Ydb::StatusIds::BAD_REQUEST || status == Ydb::StatusIds::SCHEME_ERROR
+            || status == Ydb::StatusIds::PRECONDITION_FAILED || status == Ydb::StatusIds::UNSUPPORTED)) {
             // Only remove the generic plan we actually tried. A concurrent compilation may have replaced it.
-            if (status != Ydb::StatusIds::SCHEME_ERROR && status != Ydb::StatusIds::PRECONDITION_FAILED) {
+            if (FdwPlan->Reused && status != Ydb::StatusIds::SCHEME_ERROR && status != Ydb::StatusIds::PRECONDITION_FAILED) {
                 FdwPlan->Reject(*FdwPlan->Candidate);
             }
-            FdwPlan->Lookup = {};
-            FdwPlan->Candidate.reset();
-            FdwPlan->Reused = false;
-            FdwPlan->Captured.reset();
-            RebuildConfigAndStartCompilation(ctx, "Retry compilation without the FDW generic plan", status, kqpResult.Issues());
+            FdwPlan.reset();
+            FdwTemplateRef.reset();
+            RebuildConfigAndStartCompilation(ctx, "Retry compilation without the FDW query template", status, kqpResult.Issues());
             return;
         }
         if (IsSuitableToFallbackToYqlOptimizer(status)) {
@@ -841,6 +858,8 @@ private:
     bool EnableFallbackToYqlOptimizer;
     bool UsePessimisticLocks;
     std::shared_ptr<TFdwPlanRequest> FdwPlan;
+    TString FdwTemplateText;
+    std::optional<TKqpQueryRef> FdwTemplateRef; // refers to FdwTemplateText
 };
 
 IActor* CreateKqpCompileActor(const TActorId& owner, const TKqpSettings::TConstPtr& kqpSettings,

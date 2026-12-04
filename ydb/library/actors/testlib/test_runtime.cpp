@@ -262,10 +262,8 @@ namespace NActors {
         TSchedulerThreadStub(TTestActorRuntimeBase* runtime, TTestActorRuntimeBase::TNodeDataBase* node)
             : Runtime(runtime)
             , Node(node)
-        {}
-
-        TMonotonic MonotonicNow() const override {
-            return Runtime->GetCurrentMonotonicTime();
+        {
+            Y_UNUSED(Runtime);
         }
 
         void Prepare(TActorSystem *actorSystem, volatile ui64 *currentTimestamp, volatile ui64 *currentMonotonic) override {

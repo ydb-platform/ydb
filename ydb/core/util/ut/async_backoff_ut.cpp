@@ -6,6 +6,7 @@
 
 #include <util/generic/deque.h>
 #include <util/generic/scope.h>
+#include <util/system/event.h>
 #include <util/system/platform.h>
 
 #include <type_traits>
@@ -27,9 +28,9 @@ using namespace NAsyncTest;
 struct TBackoffActor : TAsyncTestActor {
     TAsyncBackoff Backoff;
 
-    TBackoffActor(TState& state, TDuration initial, TDuration maximum)
+    TBackoffActor(TState& state, TDuration initial, TDuration maximum, TIntrusivePtr<IMonotonicTimeProvider> clock)
         : TAsyncTestActor(state)
-        , Backoff(initial, maximum)
+        , Backoff(initial, maximum, std::move(clock))
     {}
 };
 
@@ -56,7 +57,7 @@ struct TFixture {
     TAsyncTestActorRuntime::TAsyncActorOperations Actor;
 
     explicit TFixture(TDuration initial = TDuration::Seconds(1), TDuration maximum = TDuration::Seconds(8))
-        : Owner(new TBackoffActor(State, initial, maximum))
+        : Owner(new TBackoffActor(State, initial, maximum, Runtime.GetMonotonicTimeProvider()))
         , Actor(Runtime, Runtime.Register(Owner))
     {
         Runtime.EnableScheduleForActor(Owner->SelfId());
@@ -559,6 +560,27 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         UNIT_ASSERT_VALUES_EQUAL(f.Admitted, 1u);
     }
 
+    Y_UNIT_TEST(RealSchedulerDeliversARecoveryProbeAfterCooldown) {
+        TManualEvent done;
+        TAsyncTestActor::TState state;
+        bool onTime = false;
+        TTestActorRuntimeBase runtime(1, true);
+        runtime.Initialize();
+        runtime.Register(new TAsyncTestActor(state, [&](auto*) -> async<void> {
+            TAsyncBackoff backoff(TDuration::MilliSeconds(20), TDuration::MilliSeconds(20));
+            (co_await backoff.Wait(TDuration::Seconds(1))).OnError();
+            const auto due = backoff.GetNextAllowedAt();
+            auto admission = co_await backoff.Wait(TDuration::Seconds(1));
+            const auto observed = TMonotonic::Now();
+            onTime = admission.GetDeadline() >= due + TDuration::Seconds(1)
+                && admission.GetDeadline() <= observed + TDuration::Seconds(1);
+            admission.OnSuccess();
+            done.Signal();
+        }));
+        UNIT_ASSERT(done.WaitT(TDuration::Seconds(30)));
+        UNIT_ASSERT(onTime);
+    }
+
     Y_UNIT_TEST(SaturatedProbeDeadlineWaitsForAnOutcomeWithoutATimer) {
         TFixture f;
         f.FailNewCall();
@@ -755,7 +777,7 @@ Y_UNIT_TEST_SUITE(AsyncBackoff) {
         TMonotonic due;
         bool retired = false;
         f.Actor.RunAsync([&]() -> async<void> {
-            TAsyncBackoff local;
+            TAsyncBackoff local(TBackoff::DefaultInitialDelay, TBackoff::DefaultMaxDelay, f.Runtime.GetMonotonicTimeProvider());
             (co_await local.Wait(TFixture::RequestTimeout)).OnError();
             due = local.GetNextAllowedAt();
             co_await cancel.Wrap([&]() -> async<void> {

@@ -9,14 +9,6 @@
 
 namespace NKikimr {
 
-namespace {
-
-NActors::TMonotonic MonotonicNow() {
-    return NActors::TActivationContext::ActorSystem()->MonotonicNow();
-}
-
-} // namespace
-
 namespace NPrivate {
 
 TSharedBackoff::TSharedBackoff(TDuration initialDelay, TDuration maxDelay)
@@ -111,9 +103,15 @@ struct TAsyncBackoff::TTimer final : TThrRefBase, NActors::TActorRunnableItem::T
     }
 };
 
-TAsyncBackoff::TAsyncBackoff(TDuration initialDelay, TDuration maxDelay)
-    : Backoff(initialDelay, maxDelay)
+TAsyncBackoff::TAsyncBackoff(TDuration initialDelay, TDuration maxDelay,
+                             TIntrusivePtr<NActors::IMonotonicTimeProvider> timeProvider)
+    : TimeProvider(std::move(timeProvider))
+    , Backoff(initialDelay, maxDelay)
 {
+}
+
+NActors::TMonotonic TAsyncBackoff::Now() const {
+    return TimeProvider ? TimeProvider->Now() : NActors::TMonotonic::Now();
 }
 
 TAsyncBackoff::~TAsyncBackoff() {
@@ -165,7 +163,7 @@ NActors::async<TAsyncBackoff::TAdmission> TAsyncBackoff::Wait(TDuration requestT
         // turn. TAwaiterProxy unwinds an already-cancelled caller before it starts
         // this continuation because it has await_cancel and no await_cancelled.
         co_await NActors::WithAsyncContinuation<void>([](auto resume) { resume.Resume(); });
-        const auto now = MonotonicNow();
+        const auto now = Now();
         if (now >= deadline) {
             ythrow TWaitTimeout() << "Backoff admission deadline exceeded";
         }
@@ -224,14 +222,14 @@ void TAsyncBackoff::ScheduleWakeup(NActors::TMonotonic deadline) {
 }
 
 void TAsyncBackoff::TAdmission::ReleaseUnused() noexcept {
-    if (auto* owner = Finish(); owner && owner->Backoff.ReleaseUnused(Version, MonotonicNow())) {
+    if (auto* owner = Finish(); owner && owner->Backoff.ReleaseUnused(Version, owner->Now())) {
         owner->WakeNextWaiter();
     }
 }
 
 void TAsyncBackoff::TAdmission::OnError() noexcept {
     if (auto* owner = Finish()) {
-        const auto update = owner->Backoff.OnFailure(Version, MonotonicNow());
+        const auto update = owner->Backoff.OnFailure(Version, owner->Now());
         if (update == NPrivate::TSharedBackoff::EUpdate::Applied) {
             owner->WakeNextWaiter();
         }
@@ -240,7 +238,7 @@ void TAsyncBackoff::TAdmission::OnError() noexcept {
 
 void TAsyncBackoff::TAdmission::OnSuccess() noexcept {
     if (auto* owner = Finish()) {
-        const auto update = owner->Backoff.OnSuccess(Version, MonotonicNow());
+        const auto update = owner->Backoff.OnSuccess(Version, owner->Now());
         if (update == NPrivate::TSharedBackoff::EUpdate::Applied && owner->Backoff.GetVersion() != Version) {
             for (const auto& entry : owner->Waiters) {
                 entry.second->Ready.NotifyOne();

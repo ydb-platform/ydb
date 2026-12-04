@@ -3,7 +3,7 @@
 #include "backoff.h"
 
 #include <ydb/library/actors/async/event.h>
-#include <ydb/library/actors/core/monotonic.h>
+#include <ydb/library/actors/core/monotonic_provider.h>
 
 #include <util/generic/noncopyable.h>
 #include <util/generic/ptr.h>
@@ -91,8 +91,11 @@ public:
         const NActors::TMonotonic Deadline;
     };
 
+    // Defaults to the process monotonic clock. For a virtual scheduler, pass
+    // its time provider so admission deadlines and scheduled wakeups share a clock.
     explicit TAsyncBackoff(TDuration initialDelay = TBackoff::DefaultInitialDelay,
-                           TDuration maxDelay = TBackoff::DefaultMaxDelay);
+                           TDuration maxDelay = TBackoff::DefaultMaxDelay,
+                           TIntrusivePtr<NActors::IMonotonicTimeProvider> timeProvider = {});
     ~TAsyncBackoff();
 
     // requestTimeout starts at admission. The optional caller deadline caps both
@@ -108,10 +111,12 @@ private:
     struct TTimer;
     using TWaiters = std::multimap<NActors::TMonotonic, TWaiter*, std::greater<>>;
 
+    NActors::TMonotonic Now() const;
     void ExpireWaiters(NActors::TMonotonic deadline);
     void WakeNextWaiter();
     void ScheduleWakeup(NActors::TMonotonic deadline);
 
+    TIntrusivePtr<NActors::IMonotonicTimeProvider> TimeProvider;
     NPrivate::TSharedBackoff Backoff;
     TWaiters Waiters;
     std::map<NActors::TMonotonic, TIntrusivePtr<TTimer>> Timers;

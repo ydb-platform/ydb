@@ -1,4 +1,3 @@
-#include <ydb/core/kqp/common/events/scan.h>
 #include <ydb/core/tx/columnshard/counters/scan.h>
 #include <ydb/core/tx/columnshard/test_helper/helper.h>
 
@@ -363,37 +362,5 @@ Y_UNIT_TEST_SUITE(TestScanStatsSnapshot) {
         take();
         UNIT_ASSERT(consistent);
         UNIT_ASSERT_VALUES_EQUAL(observedCalls, Iterations);
-    }
-}
-
-Y_UNIT_TEST_SUITE(TestScanStatsTransport) {
-    template <class TEvent>
-    std::unique_ptr<TEvent> RoundTrip(const TEvent& event) {
-        NActors::TAllocChunkSerializer serializer;
-        UNIT_ASSERT(event.SerializeToArcadiaStream(&serializer));
-        auto data = serializer.Release(event.CreateSerializationInfo(false));
-        auto decoded = std::unique_ptr<TEvent>(TEvent::Load(data.Get()));
-        UNIT_ASSERT(decoded);
-        return decoded;
-    }
-
-    Y_UNIT_TEST(TerminalScanDataKeepsStatsLocal) {
-        using namespace NKikimr::NColumnShard;
-        const TConcreteScanCounters counters(TScanCounters("TestScript"), nullptr);
-        counters.RegisterSteps({ { "fetch", TFetchColumnsStepDetails{} } });
-
-        NKqp::TEvKqpCompute::TEvScanData final(7, 11);
-        final.Finished = true;
-        final.ScanStats = std::make_shared<const TCsScanStats>(TCsScanStats{
-            .Steps = counters.GetStepStats(),
-        });
-        UNIT_ASSERT_VALUES_EQUAL(final.ScanStats->Steps.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(final.ScanStats->Steps.front().Name, "fetch");
-
-        const auto decoded = RoundTrip(final);
-        UNIT_ASSERT(decoded->Finished);
-        UNIT_ASSERT_VALUES_EQUAL(decoded->ScanId, 7);
-        UNIT_ASSERT_VALUES_EQUAL(decoded->Generation, 11);
-        UNIT_ASSERT(!decoded->ScanStats);
     }
 }

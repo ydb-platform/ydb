@@ -324,13 +324,8 @@ struct TStepCounters {
     TStepDetails Details;
 };
 
-struct TCsScanStats {
-    std::vector<TStepCounters> Steps;
-};
-
 class TConcreteScanCounters: public TScanCounters {
     using TStepList = std::list<TStepCounters>;
-
     std::shared_ptr<TThreadSafeValue<TStepList>> FetchingStepCounters = std::make_shared<TThreadSafeValue<TStepList>>();
 
 public:

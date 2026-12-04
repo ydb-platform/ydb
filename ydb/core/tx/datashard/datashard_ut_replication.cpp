@@ -725,9 +725,16 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         RebootTablet(runtime, shards1.at(0), sender);
 
         if (!DropColumn) {
-            ApplyChanges(server, shards1.at(0), ResolveTableId(server, sender, "/Root/table-1"), "my-source", {
+            const auto tableId = ResolveTableId(server, sender, "/Root/table-1");
+            ApplyChanges(server, shards1.at(0), tableId, "my-source", {
                 TChange{ .Offset = 1, .WriteTxId = 123, .Key = 3, .Value = 33 },
             });
+            auto request = MakeApplyRequest(tableId, 0, 3, ui32(44));
+            request->Record.MutableChanges(0)->SetWriteTxId(123);
+            runtime.SendToPipe(shards1.at(0), sender, request.Release(), 0, GetPipeConfigWithRetries());
+            const auto applied = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvApplyReplicationChangesResult>(sender);
+            UNIT_ASSERT_VALUES_EQUAL(applied->Get()->Record.GetStatus(),
+                NKikimrTxDataShard::TEvApplyReplicationChangesResult::STATUS_OK);
         }
         UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"), "");
         UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-2"), "");
@@ -736,7 +743,7 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
 
         UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"), DropColumn
             ? "key = 1\n"
-            : "key = 1, value = 11, extra = (empty maybe)\n"
+            : "key = 1, value = 11, extra = 44\n"
               "key = 3, value = 33, extra = (empty maybe)\n");
         UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-2"), "key = 2, value = 22\n");
     }

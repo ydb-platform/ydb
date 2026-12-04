@@ -5093,6 +5093,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
 
         const auto schema = MakeSchemaChange();
         env.SendAsync(controllerId, MakeSchemaChangeReport(barrierWorker, schema));
+        UNIT_ASSERT(!runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender(), TDuration::MilliSeconds(100)));
         const auto release = runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
         UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(release->Get()->Record.GetWorker()), barrierWorker);
         WaitForColumnCount(env, "/Root/replica1", 3);

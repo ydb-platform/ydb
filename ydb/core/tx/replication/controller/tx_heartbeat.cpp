@@ -73,11 +73,10 @@ bool TController::HasPendingCapturedTxId(const TSchemaBarrier& barrier) const {
 
 bool TController::BlocksGlobalCommit(const TSchemaBarrier& barrier) const {
     switch (barrier.Phase) {
-    case ESchemaBarrierPhase::Altering:
-        return !barrier.Schema.HasIndexes();
     case ESchemaBarrierPhase::Verifying:
         return !HasFreshHeartbeatQuorum(barrier);
     case ESchemaBarrierPhase::Collecting:
+    case ESchemaBarrierPhase::Altering:
     case ESchemaBarrierPhase::Applied:
     case ESchemaBarrierPhase::Error:
         return false;

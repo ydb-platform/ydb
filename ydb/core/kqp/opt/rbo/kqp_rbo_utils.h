@@ -33,6 +33,7 @@ bool SortMatchesKeyOrder(const TVector<TString>& sortColumns, const TVector<TStr
 std::optional<bool> GetKeyReadDirection(const TSortIUs& sortElements);
 
 bool IsCostBasedIndexSelectionEnabled(const NOpt::TKqpOptimizeContext& kqpCtx);
+bool IsCostBasedLookupJoinSelectionEnabled(const NOpt::TKqpOptimizeContext& kqpCtx);
 
 }
 }

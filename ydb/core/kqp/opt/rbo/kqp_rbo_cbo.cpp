@@ -153,7 +153,7 @@ bool IsLookupJoinApplicableDetailed(const std::shared_ptr<TRelOptimizerNode>& no
     // The rewrite rule has to be able to rewrite every lookup join chosen here, so both use one chooser.
     const auto target = ChooseLookupJoinTarget(*read, columns, rightJoinKeys, joinKind == EJoinKind::InnerJoin, ctx.KqpCtx, ctx.TypeCtx);
     if (target) {
-        if (IsCostBasedIndexSelectionEnabled(ctx.KqpCtx)) {
+        if (IsCostBasedLookupJoinSelectionEnabled(ctx.KqpCtx)) {
             costPerLeftRow = target->CostPerLeftRow;
         }
         return true;
@@ -164,7 +164,7 @@ bool IsLookupJoinApplicableDetailed(const std::shared_ptr<TRelOptimizerNode>& no
     }
 
     // The rewrite rule builds a lookup join only into a target the chooser gives, so a cost-based choice takes no other
-    if (IsCostBasedIndexSelectionEnabled(ctx.KqpCtx)) {
+    if (IsCostBasedLookupJoinSelectionEnabled(ctx.KqpCtx)) {
         return false;
     }
 
@@ -259,7 +259,7 @@ bool TRBOProviderContext::IsJoinApplicable(const std::shared_ptr<IBaseOptimizerN
 
     switch( joinAlgo ) {
         case EJoinAlgoType::LookupJoin: {
-            const bool costBased = IsCostBasedIndexSelectionEnabled(KqpCtx);
+            const bool costBased = IsCostBasedLookupJoinSelectionEnabled(KqpCtx);
             // The cost of the lookups decides instead of the size of the left side
             if (!costBased && (OptLevel != 3) && (left->Stats.Nrows > 5000)) {
                 return false;
@@ -307,8 +307,9 @@ TOptimizerStatistics TRBOProviderContext::ComputeJoinStats(
 
     auto stats = TKqpProviderContext::ComputeJoinStats(leftStats, rightStats, leftJoinKeys, rightJoinKeys, joinAlgo, joinKind, maybeHint);
 
-    // OptLevel 3 forces lookup joins through a negative cost
-    if (joinAlgo != EJoinAlgoType::LookupJoin || OptLevel == 3 || !IsCostBasedIndexSelectionEnabled(KqpCtx)) {
+    // A lookup join whose target was chosen by cost is costed by its lookups. Below level 4 (and when hinted) it keeps
+    // the cost of the base context, which forces it at OptLevel 3.
+    if (joinAlgo != EJoinAlgoType::LookupJoin || !IsCostBasedLookupJoinSelectionEnabled(KqpCtx)) {
         return stats;
     }
 

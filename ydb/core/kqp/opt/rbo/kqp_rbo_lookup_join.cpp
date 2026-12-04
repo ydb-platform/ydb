@@ -300,7 +300,7 @@ std::optional<TLookupJoinTarget> ChooseLookupJoinTarget(const TOpRead& read, con
 
     const bool autoIndexSelection = read.ForceIndex.empty() && kqpCtx.Config->IsAutoIndexSelectionForIndexLookupJoinEnabled();
     const bool allPointPrefixes = kqpCtx.Config->GetEnableLookupJoinPointPrefixes();
-    const bool costBased = IsCostBasedIndexSelectionEnabled(kqpCtx);
+    const bool costBased = IsCostBasedLookupJoinSelectionEnabled(kqpCtx);
 
     // Without a pushed predicate the read can be redirected to a covering index whose key starts with join keys.
     // The cost-based choice considers those indexes among the other candidates.

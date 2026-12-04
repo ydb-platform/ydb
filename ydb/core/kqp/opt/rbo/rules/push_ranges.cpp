@@ -387,6 +387,10 @@ bool HasNoResidualPredicate(const TExprNode::TPtr& prunedLambda) {
         return false;
     }
 
+    if (IsPrunedToTrue(prunedLambda)) {
+        return true;
+    }
+
     const auto body = TCoLambda(prunedLambda).Body();
     if (const auto cond = body.Maybe<TCoConditionalValueBase>()) {
         const auto boolLit = cond.Cast().Predicate().Maybe<TCoBool>();

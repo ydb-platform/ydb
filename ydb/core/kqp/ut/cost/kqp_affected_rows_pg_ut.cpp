@@ -1,3 +1,4 @@
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 
 #include <ydb/core/kqp/counters/kqp_counters.h>
@@ -326,8 +327,7 @@ Y_UNIT_TEST_SUITE(KqpAffectedRowsPg) {
         auto config = GetAppConfig();
         auto* tableConfig = config.MutableTableServiceConfig();
         tableConfig->SetEnableNewRBO(NewRbo);
-        tableConfig->SetEnableFallbackToYqlOptimizer(false);
-        tableConfig->SetEnableFallbackOnDML(false);
+        DisableRowTableDmlFallbacks(*tableConfig);
         TKikimrRunner kikimr(TKikimrSettings(config).SetWithSampleTables(false));
         auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
         CreateTestTable(session);

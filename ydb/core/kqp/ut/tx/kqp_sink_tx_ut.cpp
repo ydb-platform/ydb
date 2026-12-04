@@ -4,6 +4,7 @@
 #include <ydb/core/cms/console/console.h>
 #include <ydb/core/kqp/common/buffer/events.h>
 #include <ydb/core/kqp/common/simple/services.h>
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/simple/user_request_context.h>
@@ -46,8 +47,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
         config->SetEnableStreamWrite(true);
         config->SetEnableIndexStreamWrite(true);
         config->SetEnableNewRBO(NewRbo);
-        config->SetEnableFallbackToYqlOptimizer(false);
-        config->SetEnableFallbackOnDML(false);
+        DisableRowTableDmlFallbacks(*config);
         config->MutableWriteActorSettings()->SetInFlightMemoryLimitPerActorBytes(2 * sizeof(TCell));
         TKikimrRunner kikimr(settings);
         auto client = kikimr.GetQueryClient();
@@ -118,7 +118,9 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
         auto read = kikimr.RunInThreadPool([&] {
             return session.ExecuteQuery("SELECT Key FROM Items ORDER BY Key", TTxControl::Tx(*tx)).ExtractValueSync();
         });
-        runtime.WaitFor("read-your-writes flush", [&] { return bool(buffer); }, TDuration::Seconds(30));
+        runtime.WaitFor("read-your-writes flush", [&] { return buffer || read.IsReady(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_C(!read.IsReady(), "Read finished before flush with status " << read.GetValue().GetStatus()
+            << ". " << read.GetValue().GetIssues().ToString());
         runtime.SimulateSleep(TDuration::MilliSeconds(1));
         UNIT_ASSERT_VALUES_EQUAL(reports, 0);
 

@@ -1,3 +1,4 @@
+* Fixed crashes and hangs in `ydb import file parquet` for `LargeString` and `LargeBinary` columns, batches with zero data size, and rows exceeding `--batch-bytes`.
 * Include external data sources when expanding objects for `export s3`, `export nfs`, and `import s3`.
 
 ## 2.36.0 ##

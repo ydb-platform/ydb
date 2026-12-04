@@ -481,7 +481,7 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
         ev->Get()->Buffer.AsString(Buffer);
         DataChecksum = std::move(ev->Get()->Checksum);
         if (Last) {
-            TableShardDigest = std::move(ev->Get()->TableShardDigest);
+            DataDigest = std::move(ev->Get()->DataDigest);
         }
 
         UploadData();
@@ -578,8 +578,8 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
                     return UploadData();
 
                 case TS3Upload::EStatus::Complete: {
-                    TableShardDigest = std::move(ev->Get()->TableShardDigest);
-                    if (ComputeTableShardDigest && TableShardDigest.empty()) {
+                    DataDigest = std::move(ev->Get()->DataDigest);
+                    if (ComputeDataDigest && DataDigest.empty()) {
                         return Finish(false, "Completed multipart upload has no table digest");
                     }
                     CurrentObjectKey = Settings.GetDataKey(DataFormat, CompressionCodec);
@@ -682,7 +682,7 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
             {"key", CurrentObjectKey},
             {"error", error});
         if (error.GetErrorType() == Aws::S3::S3Errors::NO_SUCH_UPLOAD) {
-            if (ComputeTableShardDigest) {
+            if (ComputeDataDigest) {
                 // An object at this key may belong to a previous export
                 if (Attempt < Retries) {
                     ForceNewUpload = true;
@@ -868,9 +868,9 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
             if (success) {
                 auto event = MakeHolder<TEvDataShard::TEvChangeS3UploadStatus>(
                     this->SelfId(), TxId, TS3Upload::EStatus::Complete, std::move(Parts));
-                if (TableShardDigest) {
-                    event->PendingTableShardDigest.SetUploadId(*UploadId);
-                    event->PendingTableShardDigest.SetDigest(std::move(TableShardDigest));
+                if (DataDigest) {
+                    event->PendingDataDigest.SetUploadId(*UploadId);
+                    event->PendingDataDigest.SetDigest(std::move(DataDigest));
                 }
                 this->Send(DataShard, std::move(event));
             } else {
@@ -889,8 +889,8 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
         if (Scanner) {
             auto event =
                 MakeHolder<TEvExportScan::TEvFinish>(Error.Empty(), Error.GetOrElse(TString()));
-            if (ComputeTableShardDigest && Error.Empty()) {
-                event->TableShardDigest = std::move(TableShardDigest);
+            if (ComputeDataDigest && Error.Empty()) {
+                event->DataDigest = std::move(DataDigest);
             }
             this->Send(Scanner, std::move(event));
         }
@@ -943,7 +943,7 @@ public:
         , Scheme(std::move(scheme))
         , Changefeeds(std::move(changefeeds))
         , Metadata(std::move(metadata))
-        , ComputeTableShardDigest(task.GetComputeTableChecksum())
+        , ComputeDataDigest(task.GetComputeTableChecksum())
         , Permissions(std::move(permissions))
         , Retries(task.GetNumberOfRetries())
         , Attempt(0)
@@ -1110,8 +1110,8 @@ private:
     const TMaybe<Ydb::Table::CreateTableRequest> Scheme;
     const TVector<TChangefeedExportDescriptions> Changefeeds;
     const TString Metadata;
-    const bool ComputeTableShardDigest;
-    TString TableShardDigest;
+    const bool ComputeDataDigest;
+    TString DataDigest;
     const TMaybe<Ydb::Scheme::ModifyPermissionsRequest> Permissions;
 
     const ui32 Retries;

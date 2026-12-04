@@ -21,9 +21,9 @@ bool TDataShard::TTxGetS3Upload::Execute(TTransactionContext& txc, const TActorC
         Reply.Reset(new TEvDataShard::TEvS3Upload(*upload));
         if (upload->Status == TS3Upload::EStatus::Complete) {
             if (const auto* op = Self->FindSchemaTx(Ev->Get()->TxId); op && !op->Done) {
-                const auto& pending = op->TableShardDigest.GetPending();
+                const auto& pending = op->DataDigest.GetPending();
                 if (pending.GetUploadId() == upload->Id) {
-                    Reply->TableShardDigest = pending.GetDigest();
+                    Reply->DataDigest = pending.GetDigest();
                 }
             }
         }
@@ -79,17 +79,17 @@ bool TDataShard::TTxChangeS3UploadStatus::Execute(TTransactionContext& txc, cons
     if (auto* op = Self->FindSchemaTx(msg.TxId); op && !op->Done) {
         NIceDb::TNiceDb db(txc.DB);
         auto row = db.Table<Schema::SchemaOperations>().Key(msg.TxId);
-        auto& pending = msg.PendingTableShardDigest;
+        auto& pending = msg.PendingDataDigest;
         if (msg.Status == TS3Upload::EStatus::Complete
             && pending.GetUploadId() == upload.Id
             && !pending.GetDigest().empty()) {
-            Reply->TableShardDigest = pending.GetDigest();
-            *op->TableShardDigest.MutablePending() = std::move(pending);
+            Reply->DataDigest = pending.GetDigest();
+            *op->DataDigest.MutablePending() = std::move(pending);
             row.Update<Schema::SchemaOperations::TableShardDigest>(
-                op->TableShardDigest.SerializeAsString());
-        } else if (op->TableShardDigest.HasPending()) {
+                op->DataDigest.SerializeAsString());
+        } else if (op->DataDigest.HasPending()) {
             // An abandoned upload must not leave a digest for its replacement
-            op->TableShardDigest.Clear();
+            op->DataDigest.Clear();
             row.UpdateToNull<Schema::SchemaOperations::TableShardDigest>();
         }
     }

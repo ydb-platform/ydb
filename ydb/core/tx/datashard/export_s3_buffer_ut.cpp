@@ -156,16 +156,16 @@ public:
 };
 
 Y_UNIT_TEST_SUITE_F(ExportS3BufferTest, TExportS3BufferFixture) {
-    Y_UNIT_TEST(TableShardDigestRestartsWithMultipartScan) {
+    Y_UNIT_TEST(DataDigestRestartsWithMultipartScan) {
         const auto format = EDataFormat::YdbDump;
-        Settings().ComputeTableShardDigest = true;
+        Settings().ComputeDataDigest = true;
         auto* buffer = Buffer(format);
         const auto flush = [&](bool last) {
             NExportScan::IBuffer::TStats stats;
             THolder<NActors::IEventBase> event(buffer->PrepareEvent(last, stats));
             const auto* batch = dynamic_cast<const TEvExportScan::TEvBuffer<TBuffer>*>(event.Get());
             UNIT_ASSERT(batch);
-            return batch->TableShardDigest;
+            return batch->DataDigest;
         };
         const auto restart = [&] {
             buffer->Clear();

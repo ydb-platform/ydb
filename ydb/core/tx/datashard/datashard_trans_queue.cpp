@@ -164,9 +164,9 @@ bool TTransQueue::Load(NIceDb::TNiceDb& db) {
             auto saved = SchemaOps.insert(std::make_pair(op.TxId, op));
             TSchemaOperation * savedOp = &saved.first->second;
             if (rowset.HaveValue<Schema::SchemaOperations::TableShardDigest>()) {
-                if (!savedOp->TableShardDigest.ParseFromString(
+                if (!savedOp->DataDigest.ParseFromString(
                         rowset.GetValue<Schema::SchemaOperations::TableShardDigest>())) {
-                    savedOp->TableShardDigest.Clear();
+                    savedOp->DataDigest.Clear();
                 }
             }
             if (schemaTxs.contains(txId)) { // is not done yet

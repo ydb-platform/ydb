@@ -563,8 +563,8 @@ class TS3Downloader: public TActorBootstrapped<TS3Downloader<TSettings>> {
     }
 
     void StoreDownloadInfo() {
-        if (TableShardDigest) {
-            DownloadState.SetTableShardDigest(TableShardDigest->GetState().Serialize());
+        if (DataDigest) {
+            DownloadState.SetTableShardDigest(DataDigest->GetState().Serialize());
         }
         this->Send(DataShard, new TEvDataShard::TEvStoreS3DownloadInfo(TxId, {
             ETag, ProcessedBytes, WrittenBytes, WrittenRows, ProcessedChecksumState, DownloadState
@@ -593,8 +593,8 @@ class TS3Downloader: public TActorBootstrapped<TS3Downloader<TSettings>> {
             if (Checksum && !preserveLiveEngineState) {
                 Checksum->SetState(info.ProcessedChecksumState);
             }
-            if (TableShardDigest && !preserveLiveEngineState) {
-                TableShardDigest->Reset();
+            if (DataDigest && !preserveLiveEngineState) {
+                DataDigest->Reset();
                 const auto& saved = DownloadState.GetTableShardDigest();
                 try {
                     if (!saved.empty()) {
@@ -602,7 +602,7 @@ class TS3Downloader: public TActorBootstrapped<TS3Downloader<TSettings>> {
                         Y_ENSURE(
                             state.GetCount() == info.WrittenRows,
                             "Table digest does not match restore progress");
-                        TableShardDigest->Merge(state);
+                        DataDigest->Merge(state);
                     } else {
                         Y_ENSURE(!info.WrittenRows, "Committed restore rows have no table digest");
                     }
@@ -629,7 +629,7 @@ class TS3Downloader: public TActorBootstrapped<TS3Downloader<TSettings>> {
         }
 
         if (!ContentLength || ProcessedBytes >= ContentLength) {
-            if (TableShardDigest && !WrittenRows && DownloadState.GetTableShardDigest().empty()) {
+            if (DataDigest && !WrittenRows && DownloadState.GetTableShardDigest().empty()) {
                 // A legacy checkpoint for an empty shard has no digest
                 return StoreDownloadInfo();
             }
@@ -791,11 +791,11 @@ class TS3Downloader: public TActorBootstrapped<TS3Downloader<TSettings>> {
                 RequestBuilder.AddRow(keys, values);
             }
 
-            if (TableShardDigest) {
+            if (DataDigest) {
                 DigestCells.assign(keys.begin(), keys.end());
                 DigestCells.insert(DigestCells.end(), values.begin(), values.end());
                 try {
-                    TableShardDigest->AddRow(DigestCells);
+                    DataDigest->AddRow(DigestCells);
                 } catch (const std::exception& e) {
                     return std::unexpected(TString(e.what()));
                 }
@@ -825,9 +825,9 @@ class TS3Downloader: public TActorBootstrapped<TS3Downloader<TSettings>> {
             Y_ENSURE(!PendingBatchId, "new import batch while another batch is in flight");
             ProcessedBytes = result->Batch.ProcessedBytesAfter;
             auto& checkpoint = result->Batch.DownloadStateAfter;
-            if (TableShardDigest) {
+            if (DataDigest) {
                 if (result->Batch.Checkpoint) {
-                    checkpoint.SetTableShardDigest(TableShardDigest->GetState().Serialize());
+                    checkpoint.SetTableShardDigest(DataDigest->GetState().Serialize());
                 } else if (DownloadState.HasTableShardDigest()) {
                     // A partial batch is replayed after restart with the previous checkpoint
                     checkpoint.SetTableShardDigest(
@@ -970,8 +970,8 @@ class TS3Downloader: public TActorBootstrapped<TS3Downloader<TSettings>> {
         info.WrittenRows = WrittenRows;
         info.ProcessedChecksumState = ProcessedChecksumState;
         info.DownloadState = DownloadState;
-        if (TableShardDigest) {
-            info.DownloadState.SetTableShardDigest(TableShardDigest->GetState().Serialize());
+        if (DataDigest) {
+            info.DownloadState.SetTableShardDigest(DataDigest->GetState().Serialize());
         }
 
         YDB_LOG_INFO("[Import] Direct import completed",
@@ -1354,7 +1354,7 @@ public:
                 for (ui32 id : TableInfo.GetValueColumnIds(names)) {
                     add(id);
                 }
-                TableShardDigest = std::make_unique<NTableDigest::TAccumulator>(
+                DataDigest = std::make_unique<NTableDigest::TAccumulator>(
                     std::move(columns), NYql::NDigest::ParseAlgorithm(TableChecksumAlgorithm));
             } catch (const std::exception& e) {
                 this->Send(
@@ -1463,7 +1463,7 @@ private:
     const TTableInfo TableInfo;
     const NKikimrSchemeOp::TTableDescription Scheme;
     const TString TableChecksumAlgorithm;
-    std::unique_ptr<NTableDigest::TAccumulator> TableShardDigest;
+    std::unique_ptr<NTableDigest::TAccumulator> DataDigest;
     TVector<TCell> DigestCells;
     TMaybe<TNotNullColumns> NotNullColumns; // set by the first row: the scheme is checked by then
 

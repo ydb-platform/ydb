@@ -86,7 +86,7 @@ protected:
             if (const auto* download = DataShard.FindS3Download(op->GetTxId()); download
                 && download->WrittenRows == result->RowsWritten
                 && download->DownloadState.HasTableShardDigest()) {
-                schemeOp->TableShardDigest.SetConfirmed(download->DownloadState.GetTableShardDigest());
+                schemeOp->DataDigest.SetConfirmed(download->DownloadState.GetTableShardDigest());
             }
         }
 

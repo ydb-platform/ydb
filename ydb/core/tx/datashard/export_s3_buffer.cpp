@@ -113,8 +113,8 @@ private:
     const ui64 RowsLimit;
     const ui64 MinBytes;
     const ui64 MaxBytes;
-    const bool ComputeTableShardDigest;
-    std::unique_ptr<NTableDigest::TAccumulator> TableShardDigest;
+    const bool ComputeDataDigest;
+    std::unique_ptr<NTableDigest::TAccumulator> DataDigest;
     std::unique_ptr<IExportDataFormat> DataFormat;
 
 protected:
@@ -137,7 +137,7 @@ TS3Buffer::TS3Buffer(TS3ExportBufferSettings&& settings, std::unique_ptr<IExport
     , RowsLimit(settings.MaxRows)
     , MinBytes(settings.MinBytes)
     , MaxBytes(settings.MaxBytes)
-    , ComputeTableShardDigest(settings.ComputeTableShardDigest)
+    , ComputeDataDigest(settings.ComputeDataDigest)
     , DataFormat(std::move(dataFormat))
     , ChecksumCreator(GenChecksumCreator(settings.ChecksumSettings))
     , Checksum(ChecksumCreator())
@@ -180,7 +180,7 @@ TZStdCompressionProcessor* TS3Buffer::CreateCompression(const TMaybe<TS3ExportBu
 
 void TS3Buffer::ColumnsOrder(const TVector<ui32>& tags) {
     Y_ENSURE(DataFormat->ColumnsOrder(tags), DataFormat->GetError());
-    if (ComputeTableShardDigest) {
+    if (ComputeDataDigest) {
         TVector<NTableDigest::TColumn> columns;
         columns.reserve(tags.size());
         for (ui32 tag : tags) {
@@ -188,15 +188,15 @@ void TS3Buffer::ColumnsOrder(const TVector<ui32>& tags) {
             columns.push_back({ column.Name, column.Type, !column.NotNull,
                   IsExcludedFromBackupDigest(column.Name) });
         }
-        TableShardDigest = std::make_unique<NTableDigest::TAccumulator>(std::move(columns));
+        DataDigest = std::make_unique<NTableDigest::TAccumulator>(std::move(columns));
     }
 }
 
 bool TS3Buffer::Collect(const NTable::IScan::TRow& row) {
     ErrorString.clear();
 
-    if (TableShardDigest) {
-        TableShardDigest->AddRow(*row);
+    if (DataDigest) {
+        DataDigest->AddRow(*row);
     }
 
     const size_t beforeSize = Buffer.Size();
@@ -280,8 +280,8 @@ IEventBase* TS3Buffer::PrepareEvent(bool last, NExportScan::IBuffer::TStats& sta
     if (last && Checksum) {
         event->Checksum = Checksum->Finalize();
     }
-    if (last && TableShardDigest) {
-        event->TableShardDigest = TableShardDigest->GetState().Serialize();
+    if (last && DataDigest) {
+        event->DataDigest = DataDigest->GetState().Serialize();
     }
     return event.Release();
 }
@@ -457,7 +457,7 @@ IExport::IBuffer* TS3Export::CreateBuffer() const {
         : Task.GetFSSettings().GetLimits().GetMinWriteBatchSize();
 
     TS3ExportBufferSettings bufferSettings;
-    bufferSettings.ComputeTableShardDigest = Task.GetComputeTableChecksum();
+    bufferSettings.ComputeDataDigest = Task.GetComputeTableChecksum();
     bufferSettings
         .WithColumns(Columns)
         .WithMaxRows(maxRows)

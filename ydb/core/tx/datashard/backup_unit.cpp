@@ -148,10 +148,10 @@ protected:
                 schemeOp->Error = std::move(result->Error);
                 schemeOp->BytesProcessed = result->BytesRead;
                 schemeOp->RowsProcessed = result->RowsRead;
-                if (schemeOp->Success && result->TableShardDigest) {
-                    schemeOp->TableShardDigest.SetConfirmed(std::move(result->TableShardDigest));
+                if (schemeOp->Success && result->DataDigest) {
+                    schemeOp->DataDigest.SetConfirmed(std::move(result->DataDigest));
                 } else {
-                    schemeOp->TableShardDigest.Clear();
+                    schemeOp->DataDigest.Clear();
                 }
             } else {
                 Y_ENSURE(false, "Cannot find schema tx: " << op->GetTxId());

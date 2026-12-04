@@ -683,6 +683,7 @@ public:
         return TablesManager;
     }
 
+    void OnGcDeletesCommitted();
     void OnFirstGC(ui32 completedBarrierGeneration, const TActorContext& ctx);
     void TryStartFindEmptyHistoryIntervals(const TActorContext& ctx);
 

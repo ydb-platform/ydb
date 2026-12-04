@@ -3,9 +3,12 @@
 #include "events.h"
 #include "portion_queue.h"
 
+#include <ydb/core/tx/columnshard/maintenance/cut_history/intervals/intervals.h>
+
 #include <util/generic/hash_set.h>
 
 #include <deque>
+#include <optional>
 
 namespace NKikimr::NColumnShard {
 
@@ -19,14 +22,24 @@ private:
         THashSet<ui32> Groups;
     };
 
+    struct TRequestState {
+        TRequestState(TRequest&& request, const TTabletStorageInfo& info);
+
+        TRequest Request;
+        NFindEmptyHistoryIntervals::THistoryIntervals TargetIntervals;
+        TPortionQueue Portions;
+        TActorId ScanActor;
+        size_t Pending = 0;
+        bool VacuumCompleted = false;
+        bool DeleteCheckInFlight = false;
+        bool WaitingForGC = false;
+    };
+
+    class TTxCheckDeletes;
     TColumnShard* Self;
     std::deque<TRequest> Requests;
-    TPortionQueue Portions;
+    std::optional<TRequestState> State;
     bool AllPortionsLoaded = false;
-    bool RequestRunning = false;
-    bool VacuumCompleted = false;
-    TActorId ScanActor;
-    size_t Pending = 0;
     bool PokeScheduled = false;
 
     void TryStartNextRequest(const TActorContext& ctx);
@@ -36,6 +49,7 @@ private:
         Vacuum,
         Portions,
         SharedBlobs,
+        PendingBlobDeletes,
     };
 
     ECompletionBlocker GetCompletionBlocker() const;
@@ -51,12 +65,13 @@ public:
     }
 
     bool IsActive() const {
-        return RequestRunning;
+        return State.has_value();
     }
 
     void AcceptRequest(const TActorId& sender, THashSet<ui32> requested, const TActorContext& ctx);
     void OnAllPortionsLoaded(const TActorContext& ctx);
     void Stop(const TActorContext& ctx);
+    void OnGcDeletesCommitted(const TActorContext& ctx);
     void OnVacuumCompleted(const TActorContext& ctx);
     void RequestStep(const TActorContext& ctx);
     void OnPoke(const TActorContext& ctx);

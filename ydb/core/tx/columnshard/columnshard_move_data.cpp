@@ -50,6 +50,10 @@ void TColumnShard::Handle(TEvTablet::TEvMoveData::TPtr& ev, const TActorContext&
     MoveDataCoordinator->AcceptRequest(ev->Sender, std::move(groups), ctx);
 }
 
+void TColumnShard::OnGcDeletesCommitted() {
+    MoveDataCoordinator->OnGcDeletesCommitted(ActorContext());
+}
+
 void TColumnShard::MoveDataCompleted(const TActorContext& ctx) {
     if (MoveDataCoordinator->IsActive()) {
         MoveDataCoordinator->OnVacuumCompleted(ctx);

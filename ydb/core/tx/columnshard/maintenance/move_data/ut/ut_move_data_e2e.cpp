@@ -160,6 +160,35 @@ public:
         TabletActorId = BootTablet(Runtime, MakeTabletInfo(TabletId, History), Launcher);
     }
 
+    void RestartAndWaitForCut(ui32 channel) {
+        auto& flags = Runtime.GetAppData().FeatureFlags;
+        flags.SetEnableCutHistory(true);
+        flags.SetEnableColumnshardCutHistory(true);
+        flags.SetEnableColumnshardCutHistorySending(true);
+
+        auto previous = Runtime.SetScheduledEventFilter({});
+        Runtime.SetScheduledEventFilter(
+            [previous](TTestActorRuntimeBase& r, TAutoPtr<IEventHandle>& event, TDuration delay, TInstant& deadline) {
+                if (event->HasEvent() && dynamic_cast<TEvFindEmptyHistoryIntervals::TEvContinue*>(event->GetBase())) {
+                    return false;
+                }
+                return previous(r, event, delay, deadline);
+            });
+        bool cut = false;
+        auto observer = Runtime.AddObserver<TEvTablet::TEvCutTabletHistory>([&](auto& ev) {
+            const auto& request = ev->Get()->Record;
+            if (ev->Recipient == Launcher && request.GetGroupID() == OldGroup && request.GetChannel() == channel) {
+                cut = true;
+            }
+        });
+        Restart();
+        for (ui32 i = 0; i < 30 && !cut; ++i) {
+            Wakeup(Runtime, Sender, TabletId);
+            Runtime.SimulateSleep(TDuration::Seconds(1));
+        }
+        UNIT_ASSERT_C(cut, "CutHistory missed the evacuated interval after restart");
+    }
+
     size_t WriteAndReassignPastData() {
         Write(1, 0, 1000);
         Controller->WaitCompactions(TDuration::Seconds(10));
@@ -484,15 +513,18 @@ Y_UNIT_TEST_SUITE(TColumnShardMoveDataE2E) {
         f.AssertSuccess(response);
     }
 
-    Y_UNIT_TEST(SuccessBeforeGCIsDurableAcrossRestart) {
-        auto controller = NYDBTest::TControllers::RegisterCSControllerGuard<TGCTrackingController>();
+    Y_UNIT_TEST(SuccessAfterTargetDeletesAreCollectedSurvivesRestart) {
         TMoveDataFixture f;
         f.Controller->DisableBackground(EBackground::TTL);
         f.Write(1, 0, 1000);
         f.Controller->WaitCompactions(TDuration::Seconds(10));
         f.Controller->DisableBackground(EBackground::Compaction);
         f.Controller->DisableBackground(EBackground::GC);
-        f.ReassignPastWrittenData();
+        UNIT_ASSERT_GT(f.ReassignPastWrittenData(), 1u);
+        const auto oldBlobs = LivePortionBlobs(*f.OldGroupProxy, TabletId);
+        const NOlap::TUnifiedBlobId heldBlob(OldGroup, oldBlobs.front());
+        auto tracker = f.Controller->GetTheOnlyShard()->GetStoragesManager()->GetDefaultOperator()->GetBlobsTracker();
+        tracker->UseBlob(heldBlob);
 
         // Blob PUTs have finished, but the replacement metadata and Keep intents are not committed yet.
         bool holdRewrite = true;
@@ -517,21 +549,21 @@ Y_UNIT_TEST_SUITE(TColumnShardMoveDataE2E) {
         }
         UNIT_ASSERT_C(!f.DriveGateWithWrite(150, 2, 0, 1), "Success while cleanup was disabled");
         f.Controller->EnableBackground(EBackground::Cleanup);
+        UNIT_ASSERT_C(!f.DriveGate(150), "Success while target deletes were still pending");
+        f.Controller->EnableBackground(EBackground::GC);
+        UNIT_ASSERT_C(!f.DriveGate(150, {}, [&] {
+            return LivePortionBlobs(*f.OldGroupProxy, TabletId).size() == 1;
+        }), "Success before GC collected the held blob");
+        UNIT_ASSERT_VALUES_EQUAL(LivePortionBlobs(*f.OldGroupProxy, TabletId), std::vector<TLogoBlobID>{ heldBlob.GetLogoBlobId() });
+        UNIT_ASSERT(!f.DriveGate(10));
+        tracker->FreeBlob(heldBlob);
         const auto response = f.DriveGate(150);
-        UNIT_ASSERT_C(response, "no Success after cleanup committed");
         f.AssertSuccess(response);
-        UNIT_ASSERT_C(!LivePortionBlobs(*f.OldGroupProxy, TabletId).empty(), "GC must still be pending at Success");
+        UNIT_ASSERT_C(LivePortionBlobs(*f.OldGroupProxy, TabletId).empty(), "old blobs still live at Success");
         UNIT_ASSERT_C(!LivePortionBlobs(*f.NewGroupProxy, TabletId).empty(), "no replacement blobs were written");
         UNIT_ASSERT_VALUES_EQUAL(f.ReadRows(), 1000);
 
-        // Hive can restart us immediately. Recover the Keep intents, finish GC, then read the rewritten data again.
-        f.Restart();
-        UNIT_ASSERT_VALUES_EQUAL(f.ReadRows(), 1000);
-        f.WaitForFirstGC();
-        f.DriveGateWithWrite(150, 5, 9000, 9001, [&] {
-            return LivePortionBlobs(*f.OldGroupProxy, TabletId).empty();
-        });
-        UNIT_ASSERT_C(LivePortionBlobs(*f.OldGroupProxy, TabletId).empty(), "old blobs were not collected after restart");
+        f.RestartAndWaitForCut(heldBlob.Channel());
         UNIT_ASSERT_VALUES_EQUAL(f.ReadRows(), 1000);
     }
 

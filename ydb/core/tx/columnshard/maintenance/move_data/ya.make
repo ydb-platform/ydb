@@ -17,6 +17,7 @@ PEERDIR(
     ydb/core/tx/columnshard/hooks/abstract
     ydb/core/tx/columnshard/data_accessor/cache_policy
     ydb/core/tx/columnshard/engines/storage/actualizer/move
+    ydb/core/tx/columnshard/maintenance/cut_history/intervals
     ydb/core/tx/general_cache/usage
     ydb/library/actors/core
 )

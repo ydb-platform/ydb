@@ -417,6 +417,7 @@ namespace NKikimr::NStorage {
         void CancelStateStorageSelfHealRefresh();
 
         TActorId StaticGroupStateActor;
+        TActorId StartupBridgeFailoverActor;
         THashMap<ui32, ui32> StaticGroupRepairGenerations;
         void RefreshStaticGroupRepairs();
         void StopStaticGroupRepairs();
@@ -521,6 +522,7 @@ namespace NKikimr::NStorage {
         void Handle(TEvNodeWardenUpdateConfigFromPeer::TPtr ev);
         void HandleConfigConfirm(STATEFN_SIG);
         void ReportStorageConfigToNodeWarden();
+        void StartBridgeFailoverOnStartup();
 
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
         // PDisk configuration retrieval and storing

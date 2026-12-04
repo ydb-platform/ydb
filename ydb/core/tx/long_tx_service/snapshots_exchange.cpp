@@ -658,6 +658,8 @@ private:
         }
 
         SubscriberRetryDelay = TDuration::Zero();
+        PublisherIdToExchangeActorId.clear();
+        ExchangeActorIdToDataCenterId.clear();
         UpdateNodes(ev->Get()->InfoEntries);
 
         if (CurrentStateFunc() == &TThis::StatePrepare) {

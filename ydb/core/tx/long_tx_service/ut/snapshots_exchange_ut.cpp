@@ -403,6 +403,24 @@ Y_UNIT_TEST_SUITE(SnapshotExchangeSubscription) {
         UNIT_ASSERT_VALUES_EQUAL(test.CollectRequests, 1);
     }
 
+    Y_UNIT_TEST(FullBoardSnapshotRemovesMissingPeers) {
+        TSnapshotSubscriptionTest test;
+        test.Runtime.GetAppData().FeatureFlags.SetEnableSnapshotsLocking(true);
+        test.Runtime.GetAppData().LongTxServiceConfig.SetSnapshotsExchangeIntervalSeconds(1);
+        test.StartHealthy();
+        test.Runtime.WaitFor("initial snapshot round", [&] { return test.RemoteStorage->GetGeneration() > 0; }, TDuration::Seconds(3));
+
+        test.Peer = test.Runtime.AllocateEdgeActor(1);
+        const auto publisher = test.PublishPeer();
+        UNIT_ASSERT(test.Exchanger < test.Peer);
+        const auto generation = test.RemoteStorage->GetGeneration();
+        UNIT_ASSERT_VALUES_EQUAL(test.Subscribers.size(), 1);
+
+        test.SendBoardInfo(*test.Subscribers.begin(), EBoardStatus::Ok);
+        test.Runtime.WaitFor("new round after full board snapshot", [&] { return test.RemoteStorage->GetGeneration() > generation; }, TDuration::Seconds(3));
+        test.Runtime.Send(new IEventHandle(publisher, {}, new TEvents::TEvPoisonPill()), 1, true);
+    }
+
     Y_UNIT_TEST(DroppedCollectionDoesNotBlockLaterRounds) {
         TSnapshotSubscriptionTest test;
         auto& appData = test.Runtime.GetAppData();

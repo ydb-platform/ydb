@@ -1,6 +1,7 @@
 #include "build_index_scan_manager.h"
 #include "common_helper.h"
 #include "generated_column.h"
+
 #include "../datashard_impl.h"
 #include "../range_ops.h"
 #include "../scan_common.h"
@@ -18,6 +19,7 @@
 #include <ydb/core/tx/tx_proxy/upload_rows.h>
 #include <ydb/core/tx/sequenceproxy/public/events.h>
 
+#include <yql/essentials/minikql/aligned_page_pool.h>
 #include <yql/essentials/public/issue/yql_issue_message.h>
 
 #include <ydb/core/ydb_convert/ydb_convert.h>
@@ -636,11 +638,17 @@ public:
 
     EScan Feed(TArrayRef<const TCell> key, const TRow& row) final {
         if (GeneratedProgram) {
-            auto serialized = GeneratedProgram->Evaluate(key, *row);
-            const TSerializedCellVec value(serialized);
-            return FeedImpl(key, row, [&] {
-                ReadBuf.AddRow(key, value.GetCells(), std::move(serialized), key);
-            });
+            try {
+                auto serialized = GeneratedProgram->Evaluate(key, *row);
+                const TSerializedCellVec value(serialized);
+                return FeedImpl(key, row, [&] {
+                    ReadBuf.AddRow(key, value.GetCells(), std::move(serialized), key);
+                });
+            } catch (const TMemoryLimitExceededException&) {
+                UploadStatus.StatusCode = Ydb::StatusIds::BAD_REQUEST;
+                UploadStatus.Issues.AddIssue(NYql::TIssue("Generated column evaluation exceeded its memory limit"));
+                return EScan::Final;
+            }
         }
 
         if (!SequenceColumns.empty()) {

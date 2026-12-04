@@ -19,7 +19,6 @@ public:
     // Thread-safe. Marks the compiled result for discarding.
     virtual void Cancel() = 0;
     virtual bool IsCancelled() const = 0;
-    virtual TStringBuf GetQuery() const = 0;
     virtual TString Evaluate(TConstArrayRef<TCell> key, TConstArrayRef<TCell> row) = 0;
 };
 

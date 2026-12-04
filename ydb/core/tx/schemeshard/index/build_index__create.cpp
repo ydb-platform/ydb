@@ -16,6 +16,7 @@
 namespace NKikimr::NSchemeShard {
 
 static constexpr ui32 DefaultMaxShardsInFlight = 32;
+static constexpr size_t MaxGeneratedProgramSize = 1024 * 1024;
 
 using namespace NTabletFlatExecutor;
 using NKikimrSchemeOp::EIndexType;
@@ -346,7 +347,9 @@ public:
                 }
 
                 if (colInfo.has_default_from_expression()) {
-                    buildInfo->BuildColumns.back().DefaultFromExpression = colInfo.default_from_expression();
+                    auto& column = buildInfo->BuildColumns.back();
+                    column.DefaultFromExpression = colInfo.default_from_expression();
+                    column.GeneratedProgram = colInfo.GetGeneratedProgram();
                 }
             }
         } else {
@@ -479,6 +482,13 @@ private:
             if (it->second.IsGenerated()) {
                 return TYdbConclusionStatus::Fail("Generated expression references another generated column");
             }
+        }
+
+        if (column.GetGeneratedProgram().empty()) {
+            return TYdbConclusionStatus::Fail("Missing MiniKQL program for STORED GENERATED column");
+        }
+        if (column.GetGeneratedProgram().size() > MaxGeneratedProgramSize) {
+            return TYdbConclusionStatus::Fail("MiniKQL program for STORED GENERATED column exceeds 1 MiB");
         }
         return TYdbConclusionStatus::Success();
     }

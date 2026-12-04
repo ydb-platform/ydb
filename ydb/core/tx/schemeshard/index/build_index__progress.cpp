@@ -1809,7 +1809,11 @@ private:
         ev->Record.SetPathId(buildInfo.TablePathId.LocalPathId);
 
         if (buildInfo.IsBuildColumns()) {
-            buildInfo.SerializeToProto(Self, ev->Record.MutableColumnBuildSettings());
+            auto* settings = ev->Record.MutableColumnBuildSettings();
+            buildInfo.SerializeToProto(Self, settings);
+            if (buildInfo.IsBuildGeneratedColumn()) {
+                settings->mutable_column(0)->SetGeneratedProgram(buildInfo.BuildColumns.front().GeneratedProgram);
+            }
         } else {
             if (buildInfo.TargetName.empty()) {
                 TPath implTable = GetBuildPath(Self, buildInfo,

@@ -71,11 +71,12 @@ namespace {
         NKikimrIndexBuilder::TColumnBuildSetting& build)
     {
         const auto& generated = constraint.Value().Cast().Ref();
-        YQL_ENSURE(generated.ChildrenSize() == 4);
+        YQL_ENSURE(generated.ChildrenSize() == 5);
         const TString expressionText(generated.Child(1)->Content());
         const auto& dependencyNodes = generated.Child(3)->Children();
 
         build.SetColumnName(column.GetName());
+        build.SetGeneratedProgram(TString(generated.Child(4)->Content()));
         const auto typeInfo = NKikimr::NScheme::TypeInfoModFromProtoColumnType(
             column.GetTypeId(), column.HasTypeInfo() ? &column.GetTypeInfo() : nullptr);
         NKikimr::NScheme::ProtoFromTypeInfo(typeInfo.TypeInfo, *build.mutable_default_from_literal()->mutable_type());

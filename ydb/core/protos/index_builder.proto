@@ -28,6 +28,8 @@ message TColumnBuildSetting {
     optional NKikimrSchemeOp.TDefaultExpressionColumnDescription default_from_expression = 7;
     // Immutable identity of the column created by a generated-column build.
     optional uint32 ColumnId = 8;
+    // MiniKQL program supplied by KQP and used only during the generated-column build.
+    optional bytes GeneratedProgram = 9;
 }
 
 message TColumnBuildSettings {

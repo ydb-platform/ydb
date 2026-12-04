@@ -46,6 +46,7 @@ PEERDIR(
     ydb/core/util
     ydb/library/aclib
     ydb/library/aclib/protos
+    ydb/library/generated_columns
     ydb/library/table_digest
     ydb/library/ydb_issue/proto
     ydb/library/yql/dq/common
@@ -69,6 +70,7 @@ PEERDIR(
     yql/essentials/providers/common/codec
     yql/essentials/providers/common/config
     yql/essentials/providers/common/gateway
+    yql/essentials/providers/common/mkql
     yql/essentials/providers/common/proto
     yql/essentials/providers/common/provider
     yql/essentials/providers/common/schema/expr

@@ -12,8 +12,11 @@
 
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h> // Y_UNIT_TEST_(TWIN|QUAD)
 #include <ydb/core/mind/local.h>
+#include <ydb/library/generated_columns/row_program.h>
 
+#include <yql/essentials/minikql/mkql_alloc.h>
 #include <yql/essentials/minikql/mkql_node_printer.h>
+#include <yql/essentials/minikql/mkql_program_builder.h>
 
 #include <util/generic/algorithm.h>
 
@@ -176,6 +179,15 @@ namespace {
             return new TServer(settings);
         }
 
+        TString MakeGeneratedValueProgram() const {
+            NMiniKQL::TScopedAlloc alloc(__LOCATION__);
+            NMiniKQL::TTypeEnvironment env(alloc);
+            NMiniKQL::TProgramBuilder builder(env, *Runtime.GetAppData().FunctionRegistry);
+            auto* valueType = builder.NewOptionalType(builder.NewDataType(NUdf::EDataSlot::Uint32));
+            const auto row = builder.Arg(NMiniKQL::TStructTypeBuilder(env).Add("value", valueType).Build());
+            return NGeneratedColumns::SerializeRowProgram(row, builder.Member(row, "value"), env);
+        }
+
         TPortManager Ports;
 
     public:
@@ -221,6 +233,7 @@ namespace {
             expression->SetExprText("value");
             expression->SetStored(true);
             expression->AddDependencyColumnNames("value");
+            column->SetGeneratedProgram(MakeGeneratedValueProgram());
             Runtime.SendToPipe(TableId.PathId.OwnerId, Sender,
                 new TEvIndexBuilder::TEvCreateRequest(buildId, "/Root", std::move(settings)), 0, GetPipeConfigWithRetries());
             const auto created = Runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(Sender);

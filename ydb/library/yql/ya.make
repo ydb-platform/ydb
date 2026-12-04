@@ -2,7 +2,6 @@ RECURSE(
     dq
     providers
     public
-    purecalc_compiler
     tools
     udfs
     utils

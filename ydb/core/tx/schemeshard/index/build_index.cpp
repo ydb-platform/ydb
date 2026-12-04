@@ -226,7 +226,8 @@ void TSchemeShard::PersistCreateBuildIndex(NIceDb::TNiceDb& db, const TIndexBuil
             NIceDb::TUpdate<Schema::BuildColumnOperationSettings::DefaultFromSequence>(column.DefaultFromSequence),
             NIceDb::TUpdate<Schema::BuildColumnOperationSettings::BitReverseSequenceValue>(column.BitReverseSequenceValue),
             NIceDb::TUpdate<Schema::BuildColumnOperationSettings::DefaultFromExpression>(
-                column.DefaultFromExpression ? column.DefaultFromExpression->SerializeAsString() : TString{})
+                column.DefaultFromExpression ? column.DefaultFromExpression->SerializeAsString() : TString{}),
+            NIceDb::TUpdate<Schema::BuildColumnOperationSettings::GeneratedProgram>(column.GeneratedProgram)
         );
     }
 }

@@ -162,6 +162,7 @@ struct TIndexBuildInfo: public TSimpleRefCount<TIndexBuildInfo> {
         TString DefaultFromSequence;
         bool BitReverseSequenceValue = false;
         TMaybe<NKikimrSchemeOp::TDefaultExpressionColumnDescription> DefaultFromExpression;
+        TString GeneratedProgram;
 
         TColumnBuildInfo(const TString& name, const TString& serializedLiteral, bool notNull, const TString& familyName)
             : ColumnName(name)
@@ -605,6 +606,7 @@ public:
         if (!expression.empty()) {
             Y_ENSURE(column.DefaultFromExpression.ConstructInPlace().ParseFromString(expression));
         }
+        column.GeneratedProgram = row.template GetValueOrDefault<Schema::BuildColumnOperationSettings::GeneratedProgram>();
     }
 
     template<class TRowSetType>

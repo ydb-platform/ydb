@@ -2120,6 +2120,7 @@ struct Schema : NIceDb::Schema {
         struct BitReverseSequenceValue : Column<8, NScheme::NTypeIds::Bool> {};
         struct DefaultFromExpression : Column<9, NScheme::NTypeIds::String> {};
         struct BuildColumnId : Column<10, NScheme::NTypeIds::Uint32> {};
+        struct GeneratedProgram : Column<11, NScheme::NTypeIds::String> {};
 
         using TKey = TableKey<Id, ColumnNo>;
         using TColumns = TableColumns<
@@ -2132,7 +2133,8 @@ struct Schema : NIceDb::Schema {
             DefaultFromSequence,
             BitReverseSequenceValue,
             DefaultFromExpression,
-            BuildColumnId
+            BuildColumnId,
+            GeneratedProgram
         >;
     };
 

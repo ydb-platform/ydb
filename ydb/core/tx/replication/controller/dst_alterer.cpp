@@ -114,7 +114,11 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
         auto& partition = *updated.MutablePartitionConfig();
         if (startMirror) {
             updated.SetReplicationSourceConsumer(consumer);
-            partition.MutableMirrorFrom()->CopyFrom(*TopicMirror.Config);
+            auto& mirror = *partition.MutableMirrorFrom();
+            mirror.CopyFrom(*TopicMirror.Config);
+            if (Kind == TReplication::ETargetKind::CdcTopic) {
+                mirror.SetMirrorProducerId(false);
+            }
         } else if (owned) {
             partition.ClearMirrorFrom();
             if (DesiredState == TReplication::EState::Removing) {
@@ -146,6 +150,7 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
             tx.MutableAlterTable()->MutableReplicationConfig()->SetMode(
                 NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE);
             break;
+        case TReplication::ETargetKind::CdcTopic:
         case TReplication::ETargetKind::Topic:
             tx.CopyFrom(TopicTx);
             tx.SetInternal(true);
@@ -343,6 +348,7 @@ public:
                 case TReplication::ETargetKind::Table:
                 case TReplication::ETargetKind::IndexTable:
                     return AllocateTxId();
+                case TReplication::ETargetKind::CdcTopic:
                 case TReplication::ETargetKind::Topic:
                 case TReplication::ETargetKind::Transfer:
                     return Success();

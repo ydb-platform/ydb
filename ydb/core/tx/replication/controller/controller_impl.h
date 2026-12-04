@@ -94,10 +94,8 @@ private:
             return Phase == ESchemaBarrierPhase::Verifying || Phase == ESchemaBarrierPhase::Applied;
         }
 
-        size_t ExpectedWorkerCount() const;
-
         bool AreAllWorkersCompleted() const {
-            return CompletedWorkers.size() == ExpectedWorkerCount();
+            return CompletedWorkers.size() == ExpectedWorkers.size();
         }
 
         void EraseWorker(const TWorkerId& id) {

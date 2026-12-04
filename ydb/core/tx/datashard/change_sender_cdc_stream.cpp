@@ -10,13 +10,11 @@
 #include <ydb/core/change_exchange/resolve_partition.h>
 #include <ydb/core/change_exchange/util.h>
 #include <ydb/core/persqueue/public/partition_key_range/partition_key_range.h>
-#include <ydb/core/persqueue/writer/common.h>
 #include <ydb/core/persqueue/writer/source_id_encoding.h>
 #include <ydb/core/persqueue/writer/writer.h>
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/core/tx/scheme_cache/helpers.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
-
 #include <ydb/library/aclib/user_context.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
@@ -24,9 +22,6 @@
 #include <ydb/services/lib/sharding/sharding.h>
 
 #include <library/cpp/json/json_writer.h>
-
-#include <algorithm>
-#include <iterator>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::CHANGE_EXCHANGE
 
@@ -70,110 +65,6 @@ TVector<ui64> MakeIntersectingPartitionIds(const TVector<TKeyDesc::TPartitionInf
     }
     return partitionIds;
 }
-
-bool IsChecksumRecord(const NChangeExchange::IChangeRecord& record) {
-    using EKind = TChangeRecord::EKind;
-    return record.GetKind() == EKind::CdcChecksumCheckpoint || record.GetKind() == EKind::CdcChecksumResult;
-}
-
-// The stream sender and its partition writers share a mailbox. Writers see the
-// most recent membership even for records queued before the refresh.
-struct TTopicLayout {
-    TPathId TopicId;
-    THashMap<ui32, ui64> PartitionToShard;
-    ui64 MembershipVersion = 0;
-
-    void Update(const TPathId& topicId, const NKikimrSchemeOp::TPersQueueGroupDescription& description) {
-        THashMap<ui32, ui64> active;
-        for (const auto& partition : description.GetPartitions()) {
-            if (partition.GetStatus() == NKikimrPQ::ETopicPartitionStatus::Active) {
-                active.emplace(partition.GetPartitionId(), partition.GetTabletId());
-            }
-        }
-        if (TopicId != topicId || PartitionToShard.size() != active.size() || AnyOf(active, [&](const auto& partition) {
-                return !PartitionToShard.contains(partition.first);
-            })) {
-            ++MembershipVersion;
-        }
-        TopicId = topicId;
-        PartitionToShard.swap(active);
-    }
-};
-
-// All partitions of a broadcast share this record. A redelivery gets a new validation.
-class TValidatedChecksum final: public TChangeRecord {
-    using TCmdWrite = NKikimrClient::TPersQueuePartitionRequest::TCmdWrite;
-
-public:
-    TValidatedChecksum(const TChangeRecord& record, std::shared_ptr<const TTopicLayout> layout, IChangeRecordSerializer& serializer)
-        : TChangeRecord(record)
-        , Layout(std::move(layout))
-        , MembershipVersion(Layout->MembershipVersion)
-    {
-        NKikimrChangeExchange::TChangeRecord proto;
-        record.Serialize(proto);
-        const bool checkpoint = proto.HasCdcChecksumCheckpoint();
-        const auto& metadata = checkpoint ? proto.GetCdcChecksumCheckpoint().GetMeta() : proto.GetCdcChecksumResult().GetMeta();
-        const auto* stream = metadata.StreamsSize() == 1 ? &metadata.GetStreams(0) : nullptr;
-        serializer.Serialize(Command, record);
-        if (stream) {
-            TopicId = TPathId::FromProto(stream->GetTopicId());
-        }
-        if (checkpoint && stream) {
-            Members.insert(stream->GetPartitionIds().begin(), stream->GetPartitionIds().end());
-        }
-        if (stream && TopicId == Layout->TopicId &&
-            (!checkpoint || (Members.size() == Layout->PartitionToShard.size() && AllOf(Members, [&](ui32 id) {
-                return Layout->PartitionToShard.contains(id);
-            })))) {
-            return;
-        }
-
-        SetLayoutFailure(metadata, serializer);
-    }
-
-    const TCmdWrite* NextWrite(ui32 partitionId, i64 maxSeqNo, IChangeRecordSerializer& serializer) {
-        if (!LayoutFailure && Command.HasSchemaChange() && MembershipVersion != Layout->MembershipVersion) {
-            NKikimrChangeExchange::TChangeRecord proto;
-            Serialize(proto);
-            SetLayoutFailure(proto.GetCdcChecksumCheckpoint().GetMeta(), serializer);
-        }
-        if (LayoutFailure) {
-            if (Command.HasSchemaChange() && TopicId == Layout->TopicId && Members.contains(partitionId) && maxSeqNo < GetSeqNo()) {
-                // A surviving partition may still need our vote. Replay the original
-                // barrier at its own sequence number, then append the failure after its ACK.
-                return &Command;
-            }
-            return &*LayoutFailure;
-        }
-        if (Command.HasSchemaChange() && !Members.contains(partitionId)) {
-            return nullptr;   // Refresh the stale writer's route.
-        }
-        return &Command;
-    }
-
-private:
-    void SetLayoutFailure(const NKikimrChangeExchange::TCdcChecksumMetadata& metadata, IChangeRecordSerializer& serializer) {
-        NKikimrChangeExchange::TCdcChecksumResult failure;
-        *failure.MutableMeta() = metadata;
-        failure.SetStatus(Ydb::StatusIds::PRECONDITION_FAILED);
-        failure.AddIssues()->set_message("Changefeed partition layout changed during delivery");
-        const auto result = TChangeRecordBuilder(EKind::CdcChecksumResult)
-            .WithOrder(GetKind() == EKind::CdcChecksumCheckpoint ? GetOrder() + 1 : GetOrder())
-            .WithStep(GetStep())
-            .WithTxId(GetTxId())
-            .WithBody(failure.SerializeAsString())
-            .Build();
-        serializer.Serialize(LayoutFailure.emplace(), *result);
-    }
-
-    const std::shared_ptr<const TTopicLayout> Layout;
-    const ui64 MembershipVersion;
-    TPathId TopicId;
-    THashSet<ui32> Members;
-    TCmdWrite Command;
-    std::optional<TCmdWrite> LayoutFailure;
-};
 
 } // anonymous
 
@@ -252,52 +143,34 @@ class TCdcChangeSenderPartition: public TActorBootstrapped<TCdcChangeSenderParti
         YDB_LOG_DEBUG("Handle",
             {"eventDetails", ev->Get()->ToString()});
         NKikimrClient::TPersQueueRequest request;
-        auto& partition = *request.MutablePartitionRequest();
-        for (const auto& record : ev->Get()->Records) {
-            if (IsChecksumRecord(*record)) {
-                if (!AppendChecksumWrite(partition, static_cast<TValidatedChecksum&>(*record))) {
-                    return Leave();
-                }
-            } else if (static_cast<i64>(record->GetOrder()) > MaxSeqNo) {
-                auto& cmd = *partition.AddCmdWrite();
-                Serializer->Serialize(cmd, *record);
-                TrackWrite(cmd);
+
+        for (auto recordPtr : ev->Get()->Records) {
+            const auto& record = *recordPtr;
+            const auto seqNo = static_cast<i64>(record.GetOrder());
+
+            if (seqNo <= MaxSeqNo) {
+                continue;
             }
+
+            auto& cmd = *request.MutablePartitionRequest()->AddCmdWrite();
+            cmd.SetSourceId(NSourceIdEncoding::EncodeSimple(SourceId));
+            cmd.SetIgnoreQuotaDeadline(true);
+
+            Serializer->Serialize(cmd, record);
+
+            Pending.push_back(seqNo);
+        }
+
+        if (!Pending) {
+            return Ready();
         }
 
         Write(std::move(request));
     }
 
-    bool AppendChecksumWrite(NKikimrClient::TPersQueuePartitionRequest& partition, TValidatedChecksum& checksum) {
-        const auto* command = checksum.NextWrite(PartitionId, MaxSeqNo, *Serializer);
-        if (!command) {
-            return false; // The writer's route is stale.
-        }
-
-        if (command->GetSeqNo() > MaxSeqNo) {
-            auto& cmd = *partition.AddCmdWrite();
-            cmd = *command;
-            TrackWrite(cmd);
-            if (cmd.HasSchemaChange()) {
-                InFlightCheckpoint = &checksum;
-            }
-        }
-        return true;
-    }
-
     /// Write
 
-    void TrackWrite(NKikimrClient::TPersQueuePartitionRequest::TCmdWrite& cmd) {
-        cmd.SetSourceId(NSourceIdEncoding::EncodeSimple(SourceId));
-        cmd.SetIgnoreQuotaDeadline(true);
-        Pending.push_back(cmd.GetSeqNo());
-    }
-
     void Write(NKikimrClient::TPersQueueRequest&& request) {
-        if (Pending.empty()) {
-            return Ready();
-        }
-
         auto ev = MakeHolder<TEvPartitionWriter::TEvWriteRequest>();
         ev->Record = std::move(request);
         ev->Record.MutablePartitionRequest()->SetCookie(++Cookie);
@@ -358,16 +231,6 @@ class TCdcChangeSenderPartition: public TActorBootstrapped<TCdcChangeSenderParti
             return Leave();
         }
 
-        // A refresh may have invalidated the checkpoint while PQ was writing it.
-        // Finish the reserved invalidation write before acknowledging the broadcast.
-        if (auto checkpoint = std::exchange(InFlightCheckpoint, {})) {
-            Pending.clear();
-            NKikimrClient::TPersQueueRequest request;
-            if (!AppendChecksumWrite(*request.MutablePartitionRequest(), *checkpoint)) {
-                return Leave();
-            }
-            return Write(std::move(request));
-        }
         Ready();
     }
 
@@ -480,7 +343,6 @@ private:
     TActorId Writer;
     i64 MaxSeqNo = 0;
     TVector<i64> Pending;
-    TIntrusivePtr<TValidatedChecksum> InFlightCheckpoint;
     ui64 Cookie = 0;
 
 }; // TCdcChangeSenderPartition
@@ -715,11 +577,7 @@ class TCdcChangeSenderMain
 
     void ResolveTopic() {
         auto request = MakeHolder<TNavigate>();
-        auto& entry = request->ResultSet.emplace_back(MakeNavigateEntry(TopicPathId, TNavigate::OpTopic));
-        if (ValidatingChecksums.empty()) {
-            ValidatingChecksums.swap(PendingChecksums);
-        }
-        entry.SyncVersion = !ValidatingChecksums.empty();
+        request->ResultSet.emplace_back(MakeNavigateEntry(TopicPathId, TNavigate::OpTopic));
 
         Send(MakeSchemeCacheID(), new TEvNavigate(request.Release()));
         Become(&TThis::StateResolveTopic);
@@ -773,16 +631,25 @@ class TCdcChangeSenderMain
         }
 
         const auto topicVersion = entry.Self->Info.GetVersion().GetGeneralVersion();
-        if (TopicVersion && TopicVersion == topicVersion && Layout->TopicId == TopicPathId) {
+        if (TopicVersion && TopicVersion == topicVersion) {
             // PQ may have retired a partition before SchemeCache received the new layout.
             // Recreate the writer now and space out lookups if it fails again.
             EarliestLayoutRefresh = TActivationContext::Monotonic() + ResolveRetryInterval;
             CreateSenders();
-            return FinishTopicResolution();
+            return Become(&TThis::StateMain);
         }
+
+        TopicVersion = topicVersion;
 
         const auto& pqDesc = entry.PQGroupInfo->Description;
         const auto& pqConfig = pqDesc.GetPQTabletConfig();
+
+        PartitionToShard.clear();
+        for (const auto& partition : pqDesc.GetPartitions()) {
+            if (NKikimrPQ::ETopicPartitionStatus::Active == partition.GetStatus()) {
+                PartitionToShard.emplace(partition.GetPartitionId(), partition.GetTabletId());
+            }
+        }
 
         const bool topicAutoPartitioning = IsTopicAutoPartitioningEnabled(pqConfig.GetPartitionStrategy().GetPartitionStrategyType());
         if (!topicAutoPartitioning && !entry.PQGroupInfo->Schema) {
@@ -808,26 +675,9 @@ class TCdcChangeSenderMain
             SetPartitionResolver(new TMd5PartitionResolver(KeyDesc->GetPartitions().size()));
         }
 
-        Layout->Update(TopicPathId, pqDesc);
-        TopicVersion = topicVersion;
         EarliestLayoutRefresh = TMonotonic::Zero();
         CreateSenders(partitionIds);
-        FinishTopicResolution();
-    }
-
-    void FinishTopicResolution() {
         Become(&TThis::StateMain);
-        if (!ValidatingChecksums.empty()) {
-            const auto serializer = CreateCdcStreamSerializer(Stream, DataShard.TabletId);
-            auto records = std::exchange(ValidatingChecksums, {});
-            for (auto& record : records) {
-                record = MakeIntrusive<TValidatedChecksum>(static_cast<const TChangeRecord&>(*record), Layout, *serializer);
-            }
-            ProcessRecords(std::move(records));
-        }
-        if (!PendingChecksums.empty() && !IsResolving()) {
-            ResolveTopic();
-        }
     }
 
     static bool IsTopicAutoPartitioningEnabled(NKikimrPQ::TPQTabletConfig::TPartitionStrategyType strategy) {
@@ -854,8 +704,8 @@ class TCdcChangeSenderMain
     }
 
     IActor* CreateSender(ui64 partitionId) const override {
-        Y_ENSURE(Layout->PartitionToShard.contains(partitionId));
-        const auto shardId = Layout->PartitionToShard.at(partitionId);
+        Y_ENSURE(PartitionToShard.contains(partitionId));
+        const auto shardId = PartitionToShard.at(partitionId);
         return new TCdcChangeSenderPartition(SelfId(), DataShard, partitionId, shardId, Stream);
     }
 
@@ -868,17 +718,7 @@ class TCdcChangeSenderMain
     void Handle(NChangeExchange::TEvChangeExchange::TEvRecords::TPtr& ev) {
         YDB_LOG_DEBUG("Handle",
             {"eventDetails", ev->Get()->ToString()});
-        auto records = std::move(ev->Get()->Records);
-        auto controls = std::partition(records.begin(), records.end(), [](const auto& record) {
-            return !IsChecksumRecord(*record);
-        });
-        std::move(controls, records.end(), std::back_inserter(PendingChecksums));
-        records.erase(controls, records.end());
-        // PendingBody keeps later records behind the checksum until validation completes.
-        ProcessRecords(std::move(records));
-        if (!PendingChecksums.empty() && !IsResolving()) {
-            ResolveTopic();
-        }
+        ProcessRecords(std::move(ev->Get()->Records));
     }
 
     void Handle(NChangeExchange::TEvChangeExchange::TEvForgetRecords::TPtr& ev) {
@@ -985,9 +825,7 @@ private:
     ui64 TopicVersion;
     TMonotonic EarliestLayoutRefresh;
     THolder<NKikimr::TKeyDesc> KeyDesc;
-    const std::shared_ptr<TTopicLayout> Layout = std::make_shared<TTopicLayout>();
-    TVector<NChangeExchange::IChangeRecord::TPtr> PendingChecksums;
-    TVector<NChangeExchange::IChangeRecord::TPtr> ValidatingChecksums;
+    THashMap<ui32, ui64> PartitionToShard;
 
 }; // TCdcChangeSenderMain
 

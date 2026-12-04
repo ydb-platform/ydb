@@ -102,14 +102,7 @@ TMaybe<NYql::NDigest::EAlgorithm> ParseChecksumMetadata(const NJson::TJsonValue&
 }
 
 bool ParseChecksumCheckpoint(const NJson::TJsonValue& json, NKikimrChangeExchange::TCdcChecksumCheckpoint& checkpoint) {
-    const auto& value = json["checksum_checkpoint"];
-    const auto& count = value["partition_count"];
-    if (json.Has("checksum_result") || !count.IsUInteger() || !count.GetUInteger() || count.GetUInteger() > Max<ui32>() ||
-        !ParseChecksumMetadata(value, *checkpoint.MutableMeta())) {
-        return false;
-    }
-    checkpoint.SetPartitionCount(count.GetUInteger());
-    return true;
+    return !json.Has("checksum_result") && ParseChecksumMetadata(json["checksum_checkpoint"], *checkpoint.MutableMeta());
 }
 
 bool ParseChecksumResult(const NJson::TJsonValue& json, NKikimrChangeExchange::TCdcChecksumResult& result) {

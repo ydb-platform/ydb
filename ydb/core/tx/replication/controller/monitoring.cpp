@@ -515,7 +515,7 @@ bool TController::RenderMonitoring(TStringStream& out, ui64 replicationId, ui32 
             case ESchemaBarrierPhase::Verifying: phase = "Verifying"; break;
             }
             table.Row(key.first, key.second, phase, barrier.Schema.GetSourceSchemaVersion(),
-                barrier.Schema.GetVersion().ShortDebugString(), barrier.ExpectedWorkerCount(), barrier.ReportedWorkers.size(),
+                barrier.Schema.GetVersion().ShortDebugString(), barrier.ExpectedWorkers.size(), barrier.ReportedWorkers.size(),
                 barrier.IndexMetadataWorkers.size(), barrier.AppliedWorkers.size(), barrier.CompletedWorkers.size(), barrier.DstAlterTxId,
                 barrier.WriteTxIdsBeforeSchemaChange.size(), BlocksGlobalCommit(barrier));
         }

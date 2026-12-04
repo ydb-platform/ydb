@@ -105,11 +105,8 @@ public:
             return reject("Checksum table schema version changed");
         }
 
-        for (const auto& stream : metadata.GetStreams()) {
-            const auto feedId = TPathId::FromProto(stream.GetPathId());
-            if (stream.GetPartitionIds().empty()) {
-                return reject(TStringBuilder() << "Missing checksum partition membership for changefeed " << feedId);
-            }
+        for (const auto& pathId : metadata.GetStreamPathIds()) {
+            const auto feedId = TPathId::FromProto(pathId);
             const auto* feed = table.CdcStreams.FindPtr(feedId);
             if (!feed) {
                 return reject(TStringBuilder() << "Changefeed " << feedId << " does not exist on the checksum table", TError::SCHEME_ERROR);

@@ -589,7 +589,6 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         metadata->SetSnapshotTxId(20);
         metadata->SetAlgorithm("CityHash64");
         metadata->SetAlgorithmVersion(1);
-        checkpoint.SetPartitionCount(2);
         NKikimrChangeExchange::TCdcChecksumResult terminal;
         *terminal.MutableMeta() = *metadata;
         terminal.SetStatus(Ydb::StatusIds::SUCCESS);
@@ -600,10 +599,9 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
                 ? SerializeChecksumRecord(TChangeRecord::EKind::CdcChecksumResult, terminal)
                 : SerializeChecksumRecord(TChangeRecord::EKind::CdcChecksumCheckpoint, checkpoint);
             const auto& value = json[result ? "checksum_result" : "checksum_checkpoint"];
-            for (const auto* removed : { "id", "table", "schema", "snapshot", "partitions", "version" }) {
+            for (const auto* removed : { "id", "table", "schema", "snapshot", "partitions", "partition_count", "version" }) {
                 UNIT_ASSERT(!value.Has(removed));
             }
-            UNIT_ASSERT_VALUES_EQUAL(value.Has("partition_count"), !result);
             UNIT_ASSERT_VALUES_EQUAL(value["ts"][0].GetUInteger(), 100);
             UNIT_ASSERT_VALUES_EQUAL(value["ts"][1].GetUInteger(), 20);
             auto record = TChangeRecordBuilder().WithBody(NJson::WriteJson(json)).Build();
@@ -616,9 +614,6 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
             TString error;
             UNIT_ASSERT_C(record->TryGetSchemaChange(parsed, error), error);
             UNIT_ASSERT_VALUES_EQUAL(parsed.HasChecksumCheckpoint(), !result);
-            if (!result) {
-                UNIT_ASSERT_VALUES_EQUAL(parsed.GetChecksumCheckpoint().GetPartitionCount(), 2);
-            }
             UNIT_ASSERT(!(result ? parsed.GetChecksumResult().GetMeta() : parsed.GetChecksumCheckpoint().GetMeta()).HasTableId());
             UNIT_ASSERT_VALUES_EQUAL(parsed.HasChecksumResult(), result);
             if (result) {
@@ -627,26 +622,6 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
                     parsed.GetChecksumResult().GetChecksum().SerializeAsString(), terminal.GetChecksum().SerializeAsString());
             }
         }
-    }
-
-    Y_UNIT_TEST(ChecksumCheckpointRequiresPositivePartitionCount) {
-        NKikimrChangeExchange::TCdcChecksumCheckpoint control;
-        control.MutableMeta()->SetSnapshotStep(100);
-        control.MutableMeta()->SetSnapshotTxId(20);
-        control.SetPartitionCount(1);
-        const auto checkpoint = SerializeChecksumRecord(TChangeRecord::EKind::CdcChecksumCheckpoint, control);
-        NKikimrReplication::TSchemaChange parsed;
-        TString error;
-        for (const auto count : {-1ll, 0ll, 0x100000000ll}) {
-            auto json = checkpoint;
-            json["checksum_checkpoint"]["partition_count"] = count;
-            const auto record = TChangeRecordBuilder().WithBody(NJson::WriteJson(json)).Build();
-            UNIT_ASSERT(!record->TryGetSchemaChange(parsed, error));
-        }
-        auto missing = checkpoint;
-        missing["checksum_checkpoint"].EraseValue("partition_count");
-        const auto record = TChangeRecordBuilder().WithBody(NJson::WriteJson(missing)).Build();
-        UNIT_ASSERT(!record->TryGetSchemaChange(parsed, error));
     }
 
     Y_UNIT_TEST(RejectMalformedChecksumControls) {
@@ -735,7 +710,6 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         NKikimrChangeExchange::TCdcChecksumCheckpoint first;
         first.MutableMeta()->SetSnapshotStep(100);
         first.MutableMeta()->SetSnapshotTxId(20);
-        first.SetPartitionCount(1);
         const auto checkpoint =
             NDataShard::TChangeRecordBuilder(TSourceRecord::EKind::CdcChecksumCheckpoint).WithBody(first.SerializeAsString()).Build();
         UNIT_ASSERT(checkpoint->IsBroadcast());

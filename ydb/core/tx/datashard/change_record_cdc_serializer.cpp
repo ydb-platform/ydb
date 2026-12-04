@@ -579,10 +579,7 @@ protected:
         NKikimrChangeExchange::TChangeRecord proto;
         record.Serialize(proto);
         if (proto.HasCdcChecksumCheckpoint()) {
-            const auto& checkpoint = proto.GetCdcChecksumCheckpoint();
-            auto& value = json["checksum_checkpoint"];
-            SerializeChecksumMetadata(value, checkpoint.GetMeta());
-            value["partition_count"] = checkpoint.GetPartitionCount();
+            SerializeChecksumMetadata(json["checksum_checkpoint"], proto.GetCdcChecksumCheckpoint().GetMeta());
             return;
         }
 

@@ -101,11 +101,10 @@ bool TController::ObserveChecksum(const TKey& key, const NKikimrReplication::TSc
     if (schema.HasChecksumResult()) {
         const auto& result = schema.GetChecksumResult();
         if (!attempt && result.GetStatus() != Ydb::StatusIds::SUCCESS) {
-            // A new partition can receive the invalidation before an original worker reports its checkpoint.
+            // A terminal failure may arrive before the first checkpoint report.
             attempt = &attempts[version];
             attempt->SetDeadlineUs((now + TDuration::Hours(1)).MicroSeconds());
         }
-        // A completed comparison is final, even if another partition later reports a split.
         if (attempt && !attempt->HasFinishedAtUs()) {
             if (attempt->HasCheckpoint() && !SameAlgorithm(attempt->GetCheckpoint().GetMeta(), result.GetMeta())) {
                 Fail(*attempt, Ydb::StatusIds::PRECONDITION_FAILED, "Conflicting checksum result metadata");
@@ -129,8 +128,7 @@ bool TController::ObserveChecksum(const TKey& key, const NKikimrReplication::TSc
         {
             Fail(*attempt, Ydb::StatusIds::UNSUPPORTED, "Checksum comparisons are disabled or unsupported for this target");
         }
-    } else if (!attempt->HasFinishedAtUs() && (!SameAlgorithm(attempt->GetCheckpoint().GetMeta(), checkpoint.GetMeta()) ||
-                                                  attempt->GetCheckpoint().GetPartitionCount() != checkpoint.GetPartitionCount())) {
+    } else if (!attempt->HasFinishedAtUs() && !SameAlgorithm(attempt->GetCheckpoint().GetMeta(), checkpoint.GetMeta())) {
         Fail(*attempt, Ydb::StatusIds::PRECONDITION_FAILED, "Conflicting checksum checkpoint metadata");
     }
     if (!attempt->HasFinishedAtUs()) {

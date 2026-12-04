@@ -9,8 +9,7 @@ namespace NKikimr::NDataShard {
 
 IDataShardChangeCollector::TChange TDataShard::PersistChecksumRecord(NIceDb::TNiceDb& db, TChangeRecord::EKind kind, TRowVersion version,
     const TPathId& tableId, ui64 schemaVersion, const TPathId& streamId, TString body) {
-    // Reserve the following PQ sequence number for a possible checkpoint invalidation.
-    const ui64 order = AllocateChangeRecordOrder(db, kind == TChangeRecord::EKind::CdcChecksumCheckpoint ? 2 : 1);
+    const ui64 order = AllocateChangeRecordOrder(db);
     auto record = TChangeRecordBuilder(kind)
                       .WithOrder(order)
                       .WithGroup(0)
@@ -64,7 +63,7 @@ public:
         const auto algorithm = NYql::NDigest::TryParseAlgorithm(meta.GetAlgorithm());
         if (!AppData(ctx)->FeatureFlags.GetEnableAsyncReplicationChecksumCheck() || !table || tableId.OwnerId != Self->GetPathOwnerId() ||
             (*table)->IsBackup || (*table)->IsReplicated() || !algorithm || meta.GetAlgorithmVersion() != 1 || !meta.GetSnapshotStep() ||
-            !meta.GetSnapshotTxId() || !meta.StreamsSize() || result.GetStatus() == Ydb::StatusIds::STATUS_CODE_UNSPECIFIED ||
+            !meta.GetSnapshotTxId() || !meta.StreamPathIdsSize() || result.GetStatus() == Ydb::StatusIds::STATUS_CODE_UNSPECIFIED ||
             (success && !NYql::NDigest::IsValidHexDigest(*algorithm, result.GetChecksum().GetHash()))) {
             Status = Ydb::StatusIds::BAD_REQUEST;
             return true;
@@ -83,11 +82,11 @@ public:
             Status = Ydb::StatusIds::OVERLOADED;
             return true;
         }
-        auto readyFeed = [&](const auto& stream) {
-            const auto* feed = (*table)->CdcStreams.FindPtr(TPathId::FromProto(stream.GetPathId()));
+        auto readyFeed = [&](const auto& pathId) {
+            const auto* feed = (*table)->CdcStreams.FindPtr(TPathId::FromProto(pathId));
             return feed && feed->State == NKikimrSchemeOp::ECdcStreamStateReady && feed->Format == NKikimrSchemeOp::ECdcStreamFormatJson;
         };
-        if (success && (meta.GetTableSchemaVersion() != (*table)->GetTableSchemaVersion() || !AllOf(meta.GetStreams(), readyFeed))) {
+        if (success && (meta.GetTableSchemaVersion() != (*table)->GetTableSchemaVersion() || !AllOf(meta.GetStreamPathIds(), readyFeed))) {
             Status = Ydb::StatusIds::PRECONDITION_FAILED;
             return true;
         }
@@ -95,14 +94,13 @@ public:
         // The queue order is allocated here. The payload keeps the source checkpoint version.
         const auto version = Self->GetMvccTxVersion(EMvccTxMode::ReadWrite);
         NIceDb::TNiceDb db(txc.DB);
-        auto perFeed = result;
-        perFeed.MutableMeta()->ClearStreams();
-        auto* selected = perFeed.MutableMeta()->AddStreams();
-        for (const auto& stream : meta.GetStreams()) {
-            if (readyFeed(stream)) {
-                *selected = stream;
+        auto record = result;
+        record.MutableMeta()->ClearStreamPathIds();
+        const auto body = record.SerializeAsString();
+        for (const auto& pathId : meta.GetStreamPathIds()) {
+            if (readyFeed(pathId)) {
                 Changes.push_back(Self->PersistChecksumRecord(db, TChangeRecord::EKind::CdcChecksumResult, version, tableId,
-                    (*table)->GetTableSchemaVersion(), TPathId::FromProto(stream.GetPathId()), perFeed.SerializeAsString()));
+                    (*table)->GetTableSchemaVersion(), TPathId::FromProto(pathId), body));
             }
         }
         snapshots.PersistAddSnapshotFlags(db, checkpoint, TSnapshot::FlagChecksumResultPublished);

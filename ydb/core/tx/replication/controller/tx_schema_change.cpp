@@ -23,9 +23,7 @@ bool IsValidSchemaChange(const NKikimrReplication::TSchemaChange& schema) {
         const auto& metadata = schema.HasChecksumResult() ? schema.GetChecksumResult().GetMeta() : schema.GetChecksumCheckpoint().GetMeta();
         return schema.HasVersion() && metadata.GetSnapshotStep() && metadata.GetSnapshotTxId() &&
                TRowVersion::FromProto(schema.GetVersion()) == TRowVersion(metadata.GetSnapshotStep(), metadata.GetSnapshotTxId()) &&
-               (schema.HasChecksumResult()
-                   ? schema.GetChecksumResult().GetStatus() != Ydb::StatusIds::STATUS_CODE_UNSPECIFIED
-                   : schema.GetChecksumCheckpoint().GetPartitionCount() > 0);
+               (!schema.HasChecksumResult() || schema.GetChecksumResult().GetStatus() != Ydb::StatusIds::STATUS_CODE_UNSPECIFIED);
     }
     if (!schema.HasVersion() || !schema.GetSourceSchemaVersion()) {
         return false;
@@ -175,10 +173,6 @@ void DeleteSchemaBarrierWorker(NIceDb::TNiceDb& db, const TWorkerId& id) {
 
 } // anonymous namespace
 
-size_t TController::TSchemaBarrier::ExpectedWorkerCount() const {
-    return Schema.HasChecksumCheckpoint() ? Schema.GetChecksumCheckpoint().GetPartitionCount() : ExpectedWorkers.size();
-}
-
 bool TController::IsReadingWorker(const TWorkerId& id) const {
     if (SplitMergeTransitions.IsParentRemovalRequested(id) || SplitMergeTransitions.IsTransitionCompleted(id)) {
         return false;
@@ -204,7 +198,7 @@ void TController::AddReadingSchemaBarrierWorker(TSchemaBarrier& barrier, const T
 bool TController::EraseSchemaBarrierWorker(const TWorkerId& id, NIceDb::TNiceDb& db, const TActorContext& ctx) {
     const auto key = std::make_pair(id.ReplicationId(), id.TargetId());
     const auto it = SchemaBarriers.find(key);
-    if (it == SchemaBarriers.end() || it->second.Schema.HasChecksumCheckpoint() || !it->second.ExpectedWorkers.contains(id)) {
+    if (it == SchemaBarriers.end() || !it->second.ExpectedWorkers.contains(id)) {
         return false;
     }
 
@@ -229,7 +223,7 @@ bool TController::AdvanceCollectingSchemaBarrier(
         const TActorContext& ctx)
 {
     if (barrier.Phase != ESchemaBarrierPhase::Collecting || barrier.ExpectedWorkers.empty()
-        || barrier.ReportedWorkers.size() != barrier.ExpectedWorkerCount())
+        || barrier.ReportedWorkers.size() != barrier.ExpectedWorkers.size())
     {
         return false;
     }
@@ -356,7 +350,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
         }
 
         if (it == Self->SchemaBarriers.end()) {
-            if (!schema.HasChecksumCheckpoint() && !Self->IsReadingWorker(id)) {
+            if (!Self->IsReadingWorker(id)) {
                 YDB_LOG_ERROR_CTX(ctx, "Cannot establish schema barrier membership",
                     {"worker", id});
                 return nullptr;
@@ -365,19 +359,21 @@ class TController::TTxSchemaChangeReport: public TTxBase {
             TSchemaBarrier barrier;
             barrier.Schema.CopyFrom(schema);
 
-            // A checksum describes a historical cut, independent of the current
-            // worker roster. Descendants may start only after their parents drain.
-            if (!schema.HasChecksumCheckpoint()) {
-                for (const auto& [workerId, _] : Self->Workers) {
-                    if (workerId.ReplicationId() == id.ReplicationId() && workerId.TargetId() == id.TargetId()) {
-                        Self->AddReadingSchemaBarrierWorker(barrier, workerId, db);
-                    }
+            // Snapshot the complete current target membership before recording
+            // the first report. It is persisted in this same transaction, so
+            // recovery cannot observe a partially collected barrier.
+            for (const auto& [workerId, _] : Self->Workers) {
+                if (workerId.ReplicationId() != id.ReplicationId() || workerId.TargetId() != id.TargetId()) {
+                    continue;
                 }
-                if (!barrier.ExpectedWorkers.contains(id)) {
-                    YDB_LOG_ERROR_CTX(ctx, "Cannot establish schema barrier membership",
-                        {"worker", id});
-                    return nullptr;
-                }
+
+                Self->AddReadingSchemaBarrierWorker(barrier, workerId, db);
+            }
+
+            if (barrier.ExpectedWorkers.empty() || !barrier.ExpectedWorkers.contains(id)) {
+                YDB_LOG_ERROR_CTX(ctx, "Cannot establish schema barrier membership",
+                    {"worker", id});
+                return nullptr;
             }
 
             db.Table<Schema::Targets>().Key(key.first, key.second).Update(
@@ -651,11 +647,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
             NIceDb::TNiceDb& db,
             const TActorContext& ctx)
     {
-        // The source publishes this checkpoint only to the captured partitions.
-        // Each matching observation identifies one of them, even after a split.
-        if (relation == ESchemaChangeRelation::Same && barrier.Schema.HasChecksumCheckpoint()) {
-            barrier.ExpectedWorkers.insert(id);
-        } else if (!barrier.ExpectedWorkers.contains(id)) {
+        if (!barrier.ExpectedWorkers.contains(id)) {
             YDB_LOG_ERROR_CTX(ctx, "Schema report from outside barrier membership",
                 {"worker", id});
             return;
@@ -753,9 +745,7 @@ public:
                     : EReporterReply::Release;
             return true;
         }
-        // Schema changes need the complete current roster. A checksum counts
-        // the partitions at publication, including workers that start later.
-        if (!schema.HasChecksumCheckpoint() && !Self->CompleteWorkerSets.contains(key)) {
+        if (!Self->CompleteWorkerSets.contains(key)) {
             YDB_LOG_NOTICE_CTX(ctx, "Schema report before complete worker set is ready",
                 {"worker", id});
             return true;

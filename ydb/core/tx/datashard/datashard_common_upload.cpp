@@ -97,23 +97,25 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
     const bool upsertIfExists = record.GetUpsertIfExists();
     const bool writeToTableShadow = record.GetWriteToTableShadow();
     const bool fillIfUnset = record.GetFillIfUnset();
+
     if (fillIfUnset && (!upsertIfExists || !record.GetDisableChangeCollection() || writeToTableShadow
         || record.GetRowScheme().ValueColumnIdsSize() != 1)) {
         SetError(NKikimrTxDataShard::TError::BAD_ARGUMENT, "Invalid conditional column upload");
         return true;
     }
+
     if (fillIfUnset) {
         const ui32 columnId = record.GetFillIfUnsetColumnId();
+        const ui64 buildIndexId = record.GetFillIfUnsetBuildIndexId();
         const auto* column = tableInfo.Columns.FindPtr(columnId);
-        if (!record.GetFillIfUnsetBuildIndexId() || !columnId
-            || record.GetRowScheme().GetValueColumnIds(0) != columnId
-            || !column || !column->IsBuildInProgress
-            || column->BuildIndexId != record.GetFillIfUnsetBuildIndexId())
+        if (!columnId || record.GetRowScheme().GetValueColumnIds(0) != columnId
+            || !column || !column->MatchesActiveBuild(buildIndexId))
         {
             SetError(NKikimrTxDataShard::TError::SCHEME_CHANGED, "Generated-column build is no longer active for this column");
             return true;
         }
     }
+
     const ui32 writeTableId = writeToTableShadow && shadowTableId ? shadowTableId : localTableId;
 
     const bool breakWriteConflicts = BreakLocks && (
@@ -201,8 +203,7 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
                 continue;
             }
             if (fillIfUnset && rowState.GetCellOp(0) != NTable::ECellOp::Empty) {
-                // A newer writer (or a previous scan attempt) already computed it.
-                // Test the cell operation, not IsNull(): an explicit NULL must win too.
+                // An explicit NULL counts as a value already written.
                 continue;
             }
         }

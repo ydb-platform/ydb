@@ -63,8 +63,10 @@ public:
         } else {
             tableInfo = DataShard.AlterTableSchemaVersion(ctx, txc, pathId, version, false);
             if (const auto columnId = params.GetBuildColumnId()) {
-                schemaChanged = tableInfo->FinishColumnBuilding(columnId, params.GetBuildIndexId(),
-                    params.GetOutcome().HasApplyColumn());
+                const auto outcome = params.GetOutcome().HasApplyColumn()
+                    ? TUserTable::EColumnBuildOutcome::Apply
+                    : TUserTable::EColumnBuildOutcome::Cancel;
+                schemaChanged = tableInfo->FinishColumnBuilding(columnId, params.GetBuildIndexId(), outcome);
             } else {
                 schemaChanged = tableInfo->FinishColumnBuilding();
             }

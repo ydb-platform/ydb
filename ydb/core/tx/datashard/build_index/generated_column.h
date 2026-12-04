@@ -16,8 +16,7 @@ public:
     using TPtr = TIntrusivePtr<IGeneratedColumnProgram>;
 
     virtual bool Compile(NYql::TIssues& issues) = 0;
-    // Thread-safe, and independent of the compiler actor's busy mailbox.
-    // Marks the result for discarding; in-flight SQL compilation runs to completion.
+    // Thread-safe. Marks the compiled result for discarding.
     virtual void Cancel() = 0;
     virtual bool IsCancelled() const = 0;
     virtual TStringBuf GetQuery() const = 0;

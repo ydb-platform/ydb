@@ -3,7 +3,7 @@
 #include "../datashard_user_table.h"
 
 #include <ydb/core/protos/generated_column.pb.h>
-#include <ydb/library/yql/sql_row_program/sql_program.h>
+#include <ydb/library/generated_columns/sql_program.h>
 
 #include <yql/essentials/ast/yql_ast_escaping.h>
 
@@ -18,7 +18,7 @@
 namespace NKikimr::NDataShard {
 namespace {
 
-NSqlRowProgram::TSqlColumn MakeColumnSchema(const TUserTable::TUserColumn& column) {
+NGeneratedColumns::TSqlColumn MakeColumnSchema(const TUserTable::TUserColumn& column) {
     return {column.Name, column.Type, column.NotNull, column.TypeMod};
 }
 
@@ -26,6 +26,15 @@ TString QuoteIdentifier(const TString& name) {
     TStringStream result;
     NYql::EscapeArbitraryAtom(name, '`', &result);
     return result.Str();
+}
+
+TString BuildQuery(const TString& expression, const TString& outputName, NScheme::TTypeInfo outputType) {
+    TString value = TStringBuilder() << '(' << expression << ')';
+    if (outputType.GetTypeId() == NScheme::NTypeIds::JsonDocument) {
+        // PureCalc's limited view returns Json from JSON_QUERY.
+        value = TStringBuilder() << "CAST(" << value << " AS JsonDocument)";
+    }
+    return TStringBuilder() << "SELECT " << value << " AS " << QuoteIdentifier(outputName) << " FROM Input;";
 }
 
 class TGeneratedColumnProgram final : public IGeneratedColumnProgram {
@@ -45,28 +54,26 @@ public:
             InputSchema.push_back(MakeColumnSchema(column));
             seen.insert(column.Name);
         }
-        for (const auto& name : setting.default_from_expression().GetDependencyColumnNames()) {
-            if (seen.insert(name).second) {
-                const auto column = FindIf(table.Columns, [&](const auto& entry) { return entry.second.Name == name; });
-                Y_ENSURE(column != table.Columns.end(), "Unknown generated dependency: " << name);
-                InputColumns.push_back({scanTags.size(), false});
-                InputSchema.push_back(MakeColumnSchema(column->second));
-                scanTags.push_back(column->first);
-            }
-        }
-        const auto column = FindIf(table.Columns,
-            [&](const auto& entry) { return entry.second.Name == setting.GetColumnName(); });
-        Y_ENSURE(column != table.Columns.end(), "Unknown generated output column");
-        OutputSchema.push_back(MakeColumnSchema(column->second));
-        InputCells.reserve(InputColumns.size());
+
         const auto& expression = setting.default_from_expression();
-        TString value = TStringBuilder() << '(' << expression.GetExprText() << ')';
-        if (column->second.Type.GetTypeId() == NScheme::NTypeIds::JsonDocument) {
-            // PureCalc's limited view returns Json from JSON_QUERY.
-            value = TStringBuilder() << "CAST(" << value << " AS JsonDocument)";
+        for (const auto& name : expression.GetDependencyColumnNames()) {
+            if (!seen.insert(name).second) {
+                continue;
+            }
+
+            const auto column = FindIf(table.Columns, [&](const auto& entry) { return entry.second.Name == name; });
+            Y_ENSURE(column != table.Columns.end(), "Unknown generated dependency: " << name);
+            InputColumns.push_back({scanTags.size(), false});
+            InputSchema.push_back(MakeColumnSchema(column->second));
+            scanTags.push_back(column->first);
         }
-        Query = TStringBuilder() << "SELECT " << value << " AS "
-            << QuoteIdentifier(setting.GetColumnName()) << " FROM Input;";
+        InputCells.reserve(InputColumns.size());
+
+        const auto& outputName = setting.GetColumnName();
+        const auto outputColumn = FindIf(table.Columns, [&](const auto& entry) { return entry.second.Name == outputName; });
+        Y_ENSURE(outputColumn != table.Columns.end(), "Unknown generated output column");
+        OutputSchema.push_back(MakeColumnSchema(outputColumn->second));
+        Query = BuildQuery(expression.GetExprText(), outputName, outputColumn->second.Type);
     }
 
     bool Compile(NYql::TIssues& issues) override {
@@ -76,7 +83,7 @@ public:
         if (Program) {
             return true;
         }
-        auto result = NSqlRowProgram::CompileSqlProgram(Query, InputSchema, OutputSchema);
+        auto result = NGeneratedColumns::CompileSqlProgram(Query, InputSchema, OutputSchema);
         issues.AddIssues(result.Issues);
         if (IsCancelled()) {
             return false;
@@ -109,11 +116,11 @@ public:
 private:
     TVector<TInputColumn> InputColumns;
     TVector<TCell> InputCells;
-    TVector<NSqlRowProgram::TSqlColumn> InputSchema;
-    TVector<NSqlRowProgram::TSqlColumn> OutputSchema;
+    TVector<NGeneratedColumns::TSqlColumn> InputSchema;
+    TVector<NGeneratedColumns::TSqlColumn> OutputSchema;
     TString Query;
     const std::shared_ptr<std::atomic<bool>> Cancelled = std::make_shared<std::atomic<bool>>(false);
-    THolder<NSqlRowProgram::ISqlProgram> Program;
+    THolder<NGeneratedColumns::ISqlProgram> Program;
 };
 
 }

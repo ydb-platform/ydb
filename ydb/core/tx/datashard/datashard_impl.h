@@ -324,7 +324,6 @@ class TDataShard
     friend class THnswIndexBuildUnit;
     friend class TReadTableScan;
     friend class TWaitForStreamClearanceUnit;
-    friend class TFinalizeBuildIndexUnit;
     friend class TInitiateBuildIndexUnit;
     friend class TBuildIndexScan;
     friend class TReadColumnsScan;

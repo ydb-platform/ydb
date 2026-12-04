@@ -57,8 +57,7 @@ bool CheckAllowedFields(const TMessage& message, THashSet<TString>&& allowedFiel
     return true;
 }
 
-bool MatchesGeneratedColumnBuild(const TTxTransaction& tx, TOperationId operationId, TPathId pathId,
-                                 const TSchemeShard& ss) {
+bool MatchesGeneratedColumnBuild(const TTxTransaction& tx, TOperationId operationId, TPathId pathId, const TSchemeShard& ss) {
     const auto& alter = tx.GetAlterTable();
     if (!tx.GetInternal() || tx.GetOperationType() != NKikimrSchemeOp::ESchemeOpAlterTable
         || operationId.GetSubTxId() != FirstSubTxId || alter.ColumnsSize() != 1

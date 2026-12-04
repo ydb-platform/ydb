@@ -40,8 +40,7 @@ struct TEvGeneratedColumnCompiled : TEventLocal<TEvGeneratedColumnCompiled, TEve
     NYql::TIssues Issues;
 };
 
-// Compilation is CPU work. Keep it off the DataShard's scan mailbox, while
-// retaining the compiled worker for every row of this scan attempt.
+// Compile off the scan mailbox.
 class TGeneratedColumnCompiler final : public TActorBootstrapped<TGeneratedColumnCompiler> {
 public:
     TGeneratedColumnCompiler(TActorId owner, IGeneratedColumnProgram::TPtr program)
@@ -575,10 +574,11 @@ public:
         UploadColumnsTypes = BuildTypes(tableInfo, columnBuildSettings);
         UploadMode = NTxProxy::EUploadRowsMode::UpsertIfExists;
 
-        if (columnBuildSettings.column(0).has_default_from_expression()) {
+        const auto& firstColumn = columnBuildSettings.column(0);
+        if (firstColumn.has_default_from_expression()) {
             Y_ENSURE(columnBuildSettings.columnSize() == 1);
-            GeneratedProgram = CreateGeneratedColumnProgram(tableInfo, columnBuildSettings.column(0), ScanTags);
-            ColumnBuild = NTxProxy::TColumnBuildTarget{buildIndexId, columnBuildSettings.column(0).GetColumnId()};
+            GeneratedProgram = CreateGeneratedColumnProgram(tableInfo, firstColumn, ScanTags);
+            ColumnBuild = NTxProxy::TColumnBuildTarget{buildIndexId, firstColumn.GetColumnId()};
             return;
         }
 
@@ -605,16 +605,17 @@ public:
     TInitialState Prepare(IDriver* driver, TIntrusiveConstPtr<TScheme> scheme) override {
         auto state = TBuildScanUpload::Prepare(driver, scheme);
         if (GeneratedProgram) {
-            this->Become(&TBuildColumnsScan::SequenceStateFunc);
+            this->Become(&TBuildColumnsScan::StateBuildColumns);
             CompileActor = this->Register(new TGeneratedColumnCompiler(this->SelfId(), GeneratedProgram),
                 TMailboxType::HTSwap, AppData()->BatchPoolId);
             return {EScan::Sleep, {}};
         }
+
         if (SequenceColumns.empty()) {
             return state;
         }
-        // Switch to a StateWork that also handles TEvNextValResult.
-        this->Become(&TBuildColumnsScan::SequenceStateFunc);
+
+        this->Become(&TBuildColumnsScan::StateBuildColumns);
         ScanWaitingForSequences = true;
         TopUpSequenceRequests();
         return {EScan::Sleep, {}};
@@ -641,6 +642,7 @@ public:
                 ReadBuf.AddRow(key, value.GetCells(), std::move(serialized), key);
             });
         }
+
         if (!SequenceColumns.empty()) {
             // Drain any keys deferred from earlier sleeps before processing this row.
             DrainPendingIfReady();
@@ -691,7 +693,7 @@ public:
     }
 
 private:
-    STFUNC(SequenceStateFunc) {
+    STFUNC(StateBuildColumns) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvGeneratedColumnCompiled, HandleCompile);
             HFunc(NSequenceProxy::TEvSequenceProxy::TEvNextValResult, HandleNextVal);
@@ -705,10 +707,12 @@ private:
         if (!Driver || ev->Sender != CompileActor || GeneratedProgram->IsCancelled()) {
             return;
         }
+
         CompileActor = {};
-        if (!ev->Get()->Success) {
+        const auto& result = *ev->Get();
+        if (!result.Success) {
             UploadStatus.StatusCode = Ydb::StatusIds::BAD_REQUEST;
-            UploadStatus.Issues.AddIssues(ev->Get()->Issues);
+            UploadStatus.Issues.AddIssues(result.Issues);
             Driver->Touch(EScan::Final);
         } else {
             Driver->Touch(EScan::Feed);
@@ -964,17 +968,15 @@ void TDataShard::Handle(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, cons
 
 void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, const TActorContext& ctx) {
     auto& request = ev->Get()->Record;
-    const ui64 id = request.GetId();
+    const ui64 buildIndexId = request.GetId();
     const auto& columns = request.GetColumnBuildSettings();
     const bool generated = columns.columnSize() == 1 && columns.column(0).has_default_from_expression();
-    const TRowVersion rowVersion = generated
-        ? TRowVersion::Max()
-        : TRowVersion(request.GetSnapshotStep(), request.GetSnapshotTxId());
+    const TRowVersion rowVersion = generated ? TRowVersion::Max() : TRowVersion(request.GetSnapshotStep(), request.GetSnapshotTxId());
     TScanRecord::TSeqNo seqNo = {request.GetSeqNoGeneration(), request.GetSeqNoRound()};
 
     try {
         auto response = MakeHolder<TEvDataShard::TEvBuildIndexProgressResponse>();
-        FillScanResponseCommonFields(*response, request.GetId(), TabletID(), seqNo);
+        FillScanResponseCommonFields(*response, buildIndexId, TabletID(), seqNo);
 
         YDB_LOG_NOTICE("Starting secondary index build scan",
             {"tabletId", TabletID()},
@@ -1024,11 +1026,11 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
 
         // 2. Validating request fields
         if (generated) {
-            const ui32 columnId = columns.column(0).GetColumnId();
+            const auto& columnSetting = columns.column(0);
+            const ui32 columnId = columnSetting.GetColumnId();
             const auto* column = userTable.Columns.FindPtr(columnId);
-            if (!id || columns.GetBuildIndexId() != id || !columnId || !column
-                || !column->IsBuildInProgress || column->BuildIndexId != id
-                || column->Name != columns.column(0).GetColumnName())
+            if (columns.GetBuildIndexId() != buildIndexId || !columnId || !column
+                || !column->MatchesActiveBuild(buildIndexId) || column->Name != columnSetting.GetColumnName())
             {
                 badRequest("Generated-column build is no longer active for this column");
             }
@@ -1073,7 +1075,7 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
         }
 
         // 3. Creating scan
-        TAutoPtr<NTable::IScan> scan = CreateBuildIndexScan(id,
+        TAutoPtr<NTable::IScan> scan = CreateBuildIndexScan(buildIndexId,
             request.GetDatabaseName(),
             request.GetTargetName(),
             seqNo,
@@ -1086,9 +1088,9 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
             userTable,
             request.GetScanSettings());
 
-        StartScan(this, std::move(scan), id, seqNo, rowVersion, userTable.LocalTid);
+        StartScan(this, std::move(scan), buildIndexId, seqNo, rowVersion, userTable.LocalTid);
     } catch (const std::exception& exc) {
-        FailScan<TEvDataShard::TEvBuildIndexProgressResponse>(id, TabletID(), ev->Sender, seqNo, exc, "TBuildIndexScan");
+        FailScan<TEvDataShard::TEvBuildIndexProgressResponse>(buildIndexId, TabletID(), ev->Sender, seqNo, exc, "TBuildIndexScan");
     }
 }
 

@@ -51,21 +51,8 @@ public:
             tableInfo = DataShard.AlterTableAddIndex(ctx, txc, pathId, version, indexDesc);
         } else {
             tableInfo = DataShard.AlterTableSchemaVersion(ctx, txc, pathId, version, false);
-            if (params.GetBuildColumnId()) {
-                Y_ENSURE(params.GetBuildIndexId());
-                auto& column = tableInfo->Columns.at(params.GetBuildColumnId());
-                Y_ENSURE(column.IsBuildInProgress);
-                Y_ENSURE(!column.BuildIndexId || column.BuildIndexId == params.GetBuildIndexId());
-                column.BuildIndexId = params.GetBuildIndexId();
-
-                NKikimrSchemeOp::TTableDescription schema;
-                tableInfo->GetSchema(schema);
-                for (auto& column : *schema.MutableColumns()) {
-                    if (column.GetId() == params.GetBuildColumnId()) {
-                        column.SetBuildIndexId(params.GetBuildIndexId());
-                    }
-                }
-                tableInfo->SetSchema(schema);
+            if (const auto columnId = params.GetBuildColumnId()) {
+                tableInfo->InitiateGeneratedColumnBuild(columnId, params.GetBuildIndexId());
             }
             NIceDb::TNiceDb db(txc.DB);
             DataShard.PersistUserTable(db, pathId.LocalPathId, *tableInfo);

@@ -88,6 +88,11 @@ ISubOperation::TPtr DropIndexImplTable(const TPath& index, const TOperationId& n
     return CreateDropTable(partId, transaction);
 }
 
+const TIndexBuildInfo* FindBuildInfo(const TSchemeShard& ss, ui64 buildIndexId) {
+    const auto* build = ss.IndexBuilds.FindPtr(TIndexBuildId(buildIndexId));
+    return build ? build->get() : nullptr;
+}
+
 }
 
 TVector<ISubOperation::TPtr> ApplyBuildIndex(TOperationId nextId, const TTxTransaction& tx, TOperationContext& context) {
@@ -120,9 +125,8 @@ TVector<ISubOperation::TPtr> ApplyBuildIndex(TOperationId nextId, const TTxTrans
             "Replication index finalization requires an internal operation on a replica")};
     }
 
-    const auto* buildInfo = context.SS->IndexBuilds.FindPtr(TIndexBuildId(config.GetBuildIndexId()));
-    const ui32 buildColumnId = buildInfo && (*buildInfo)->IsBuildGeneratedColumn()
-        ? (*buildInfo)->BuildColumns.front().ColumnId : 0;
+    const auto* buildInfo = FindBuildInfo(*context.SS, config.GetBuildIndexId());
+    const ui32 buildColumnId = buildInfo && buildInfo->IsBuildGeneratedColumn() ? buildInfo->BuildColumns.front().ColumnId : 0;
 
     TVector<ISubOperation::TPtr> result;
     {
@@ -248,9 +252,8 @@ TVector<ISubOperation::TPtr> CancelBuildIndex(TOperationId nextId, const TTxTran
             "Replication index cancellation requires an internal operation on a replica")};
     }
 
-    const auto* buildInfo = context.SS->IndexBuilds.FindPtr(TIndexBuildId(config.GetBuildIndexId()));
-    const ui32 buildColumnId = buildInfo && (*buildInfo)->IsBuildGeneratedColumn()
-        ? (*buildInfo)->BuildColumns.front().ColumnId : 0;
+    const auto* buildInfo = FindBuildInfo(*context.SS, config.GetBuildIndexId());
+    const ui32 buildColumnId = buildInfo && buildInfo->IsBuildGeneratedColumn() ? buildInfo->BuildColumns.front().ColumnId : 0;
 
     TVector<ISubOperation::TPtr> result;
 
@@ -267,8 +270,7 @@ TVector<ISubOperation::TPtr> CancelBuildIndex(TOperationId nextId, const TTxTran
             op->SetBuildColumnId(buildColumnId);
         }
 
-        const auto* buildInfoPtr = context.SS->IndexBuilds.FindPtr(TIndexBuildId(config.GetBuildIndexId()));
-        if (buildInfoPtr && *buildInfoPtr && (*buildInfoPtr)->IsBuildVectorIndex()) {
+        if (buildInfo && buildInfo->IsBuildVectorIndex()) {
             // Drop the delta scan snapshot if the build already took it.
             const auto tablePathId = table.Base()->PathId;
             if (auto it = context.SS->TablesWithSnapshots.find(tablePathId); it != context.SS->TablesWithSnapshots.end()) {

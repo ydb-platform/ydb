@@ -1238,24 +1238,36 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
         }
         UNIT_ASSERT(!path.empty());
 
-        THashSet<TActorId> registered;
+        THashSet<TActorId> active;
         auto apply = [&](const NKikimrConfig::TStateStorageConfig& layout) {
             auto info = BuildSchemeBoardInfo(layout);
+            THashSet<TActorId> next;
             ui32 index = 0;
             for (const auto& replica : info->SelectAllReplicas()) {
                 const ui32 node = replica.NodeId() - runtime.GetNodeId(0);
-                if (registered.insert(replica).second) {
+                if (active.contains(replica)) {
+                    runtime.Send(replica, node ? reader : writer,
+                        new TEvStateStorage::TEvUpdateGroupConfig(nullptr, nullptr, info), node);
+                } else {
                     const auto actor = runtime.Register(CreateSchemeBoardReplica(info, index), node);
                     runtime.RegisterService(replica, actor, node);
-                } else {
-                    runtime.Send(replica, writer, new TEvStateStorage::TEvUpdateGroupConfig(nullptr, nullptr, info));
                 }
+                next.insert(replica);
                 ++index;
             }
             for (ui32 node : xrange(runtime.GetNodeCount())) {
                 runtime.Send(MakeStateStorageProxyID(), node ? reader : writer,
                     new TEvStateStorage::TEvUpdateGroupConfig(nullptr, nullptr, info), node);
             }
+            for (const auto& replica : active) {
+                if (!next.contains(replica)) {
+                    const ui32 node = replica.NodeId() - runtime.GetNodeId(0);
+                    const auto retired = runtime.GetActorSystem(node)->RegisterLocalService(replica, {});
+                    UNIT_ASSERT(retired);
+                    runtime.Send(retired, node ? reader : writer, new TEvents::TEvPoison, node);
+                }
+            }
+            active = std::move(next);
         };
         apply(current);
         constexpr ui64 owner = TTestTxConfig::SchemeShard;

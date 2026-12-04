@@ -5309,6 +5309,12 @@ selector_config: []
         const auto error = NStorage::TDistributedConfigKeeper::UpdateConfigComposite(fixture.Config, yaml, yaml);
         UNIT_ASSERT_C(!error, error.value_or(""));
 
+        // The other two subsystems also have live layouts used by the recommendation query below.
+        auto* stateStorage = fixture.Config.MutableStateStorageConfig()->MutableRing();
+        stateStorage->SetNToSelect(1);
+        stateStorage->AddNode(1);
+        *fixture.Config.MutableStateStorageBoardConfig() = fixture.Config.GetStateStorageConfig();
+
         // The committed group has completed a policy-only SelfHeal migration since the YAML was installed.
         auto *group = fixture.Config.MutableSchemeBoardConfig()->AddRingGroups();
         group->SetNToSelect(1);

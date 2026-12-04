@@ -96,8 +96,10 @@ namespace NKikimr::NStorage {
             }
         };
         #define F(NAME) \
-            process(#NAME, &NKikimrBlobStorage::TStorageConfig::Get##NAME##Config, \
-                &NKikimrBlobStorage::TStateStorageConfig::Mutable##NAME##Config, &NKikimr::Build##NAME##Info);
+            if (config.GetSelfManagementConfig().GetAutomatic##NAME##Management()) { \
+                process(#NAME, &NKikimrBlobStorage::TStorageConfig::Get##NAME##Config, \
+                    &NKikimrBlobStorage::TStateStorageConfig::Mutable##NAME##Config, &NKikimr::Build##NAME##Info); \
+            }
         F(StateStorage)
         F(StateStorageBoard)
         F(SchemeBoard)

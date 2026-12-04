@@ -505,6 +505,44 @@ private:
     TVector<TAutoPtr<IEventHandle>> Pending;
 };
 
+// Keep the destination WriteOnly until the test observes the recovered controller.
+class TIndexApplyGate: public TDecorator {
+public:
+    TIndexApplyGate(THolder<IActor> actor, TActorId notify)
+        : TDecorator(std::move(actor))
+        , Notify(notify)
+    {}
+
+    bool DoBeforeReceiving(TAutoPtr<IEventHandle>& ev, const TActorContext& ctx) override {
+        if (Holding && ev->GetTypeRewrite() == NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction::EventType) {
+            for (const auto& tx : ev->Get<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction>()->Record.GetTransaction()) {
+                const auto& apply = tx.GetApplyIndexBuild();
+                if (apply.GetForReplication() && apply.GetTablePath() == "/Root/replica1" && apply.GetIndexName() == "by_value") {
+                    if (Pending.empty()) {
+                        ctx.Send(Notify, new TEvents::TEvWakeup());
+                    }
+                    Pending.push_back(std::move(ev));
+                    return false;
+                }
+            }
+        }
+        if (ev->Sender == Notify && ev->GetTypeRewrite() == TEvents::TEvWakeup::EventType) {
+            Holding = false;
+            for (auto& pending : Pending) {
+                ctx.Send(pending.Release());
+            }
+            Pending.clear();
+            return false;
+        }
+        return true;
+    }
+
+private:
+    const TActorId Notify;
+    bool Holding = true;
+    TVector<TAutoPtr<IEventHandle>> Pending;
+};
+
 class TWorkerStartCounter: public TDecorator {
 public:
     TWorkerStartCounter(THolder<IActor> actor, TActorId notify, std::shared_ptr<std::atomic<ui32>> starts)
@@ -548,33 +586,33 @@ private:
 };
 
 template <typename TMakeGate>
-TActorId InstallControllerGate(TTestEnv& env, ui64 controllerId, TMakeGate makeGate) {
+TActorId InstallTabletGate(TTestEnv& env, ui64 tabletId, TMakeGate makeGate) {
     TTestActorRuntime& runtime = env.GetRuntime();
-    const TActorId controller = ResolveTablet(runtime, controllerId);
+    const TActorId tablet = ResolveTablet(runtime, tabletId);
     const TActorId installed = runtime.AllocateEdgeActor();
-    THolder<IActor> installer(new TFunctorActor([controller, makeGate, notify = env.GetSender()] {
+    THolder<IActor> installer(new TFunctorActor([tablet, makeGate, notify = env.GetSender()] {
         const TActorContext& ctx = TActivationContext::AsActorContext();
         TMailbox& mailbox = ctx.Mailbox;
-        THolder<IActor> actor(mailbox.DetachActor(controller.LocalId()));
+        THolder<IActor> actor(mailbox.DetachActor(tablet.LocalId()));
         THolder<IActor> gate(makeGate(std::move(actor), notify));
-        DoActorInit(TActivationContext::ActorSystem(), gate.Get(), controller, {});
-        mailbox.AttachActor(controller.LocalId(), gate.Release());
+        DoActorInit(TActivationContext::ActorSystem(), gate.Get(), tablet, {});
+        mailbox.AttachActor(tablet.LocalId(), gate.Release());
     }, installed));
 
-    // Both registering the installer and replacing the controller must run
-    // on the controller's mailbox. Runtime observers cannot intercept its
+    // Both registering the installer and replacing the tablet must run
+    // on the tablet's mailbox. Runtime observers cannot intercept its
     // self-sent events when the test uses real actor threads.
     using TInstallEvent = TEvents::TEvResumeRunnable;
     THolder<TInstallEvent> request = MakeHolder<TInstallEvent>(nullptr);
     request->Item = new TRegisterGateInstaller(std::move(installer));
-    runtime.Send(new IEventHandle(controller, installed, request.Release(), TInstallEvent::EventFlags));
+    runtime.Send(new IEventHandle(tablet, installed, request.Release(), TInstallEvent::EventFlags));
     UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(installed, TDuration::Seconds(30)),
-        "Timed out installing the gate on controller " << controller);
-    return controller;
+        "Timed out installing the gate on tablet " << tablet);
+    return tablet;
 }
 
 TActorId InstallWorkerRemovalGate(TTestEnv& env, ui64 controllerId, const TWorkerId& worker) {
-    return InstallControllerGate(
+    return InstallTabletGate(
         env,
         controllerId,
         [worker](THolder<IActor> actor, TActorId notify) {
@@ -583,7 +621,7 @@ TActorId InstallWorkerRemovalGate(TTestEnv& env, ui64 controllerId, const TWorke
 }
 
 void InstallRunWorkerBlocker(TTestEnv& env, ui64 controllerId, const THashSet<TWorkerId>& workers) {
-    InstallControllerGate(
+    InstallTabletGate(
         env,
         controllerId,
         [workers](THolder<IActor> actor, TActorId) {
@@ -1432,7 +1470,7 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
         const auto stream = before->Get()->Record.GetTargets(0).GetSrcStreamName();
         UNIT_ASSERT(stream);
 
-        const auto gate = InstallControllerGate(
+        const auto gate = InstallTabletGate(
             env,
             info.ControllerId,
             [](THolder<IActor> actor, TActorId notify) {
@@ -3150,7 +3188,7 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
         const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
         const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
         AttachWorkers(env, info.ControllerId, {worker});
-        const auto controller = InstallControllerGate(
+        const auto controller = InstallTabletGate(
             env,
             info.ControllerId,
             [](THolder<IActor> actor, TActorId notify) {
@@ -3493,7 +3531,7 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
         UNIT_ASSERT(streamBefore.Contains(streamName));
         UNIT_ASSERT(streamBefore.Contains("replicationConsumer"));
 
-        const auto controllerGate = InstallControllerGate(
+        const auto controllerGate = InstallTabletGate(
             env,
             info.ControllerId,
             [](THolder<IActor> actor, TActorId notify) {
@@ -4524,7 +4562,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         UNIT_ASSERT_C(indexId, initial->Get()->Record.DebugString());
         assertPersistedTargets(2);
 
-        const auto controller = InstallControllerGate(env, info.ControllerId,
+        const auto controller = InstallTabletGate(env, info.ControllerId,
             [indexId](THolder<IActor> actor, TActorId notify) {
                 return new TCompleteWorkerSetGate(std::move(actor), indexId, notify);
             });
@@ -6607,7 +6645,12 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
     Y_UNIT_TEST(SourceAddSyncIndexWithGlobalConsistency) {
         TEnv env(MakeIndexReplicationFlags());
         const auto info = StartReplication(env, 1, "root@builtin", true, false,
-            NKikimrSchemeOp::EIndexTypeGlobal, false);
+            NKikimrSchemeOp::EIndexTypeGlobal, false, Nothing(), std::make_shared<std::atomic<ui32>>(0));
+        auto& runtime = env.GetRuntime();
+        const auto gateEdge = runtime.AllocateEdgeActor();
+        const auto schemeShard = InstallTabletGate(env, env.GetSchemeshardId("/Root"), [gateEdge](THolder<IActor> actor, TActorId) {
+            return new TIndexApplyGate(std::move(actor), gateEdge);
+        });
         NYdb::NTable::TTableClient client(env.GetDriver(), NYdb::NTable::TClientSettings()
             .DiscoveryEndpoint(env.GetEndpoint())
             .Database(env.GetDatabase()));
@@ -6641,32 +6684,22 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
             UNIT_ASSERT(config.HasCompactionPolicy());
             UNIT_ASSERT(!config.GetCompactionPolicy().GetKeepEraseMarkers());
         };
-        bool restartedDuringBuild = false;
-        const bool ready = WaitFor([&] {
+        UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(gateEdge, TDuration::Minutes(2)),
+            "Timed out waiting for the destination index apply proposal");
+        const auto indexState = [&] {
             const auto description = env.GetDescription("/Root/replica1");
             const auto& table = description.GetPathDescription().GetTable();
-            const auto* index = table.TableIndexesSize() == 1 ? &table.GetTableIndexes(0) : nullptr;
-            const bool filling = index && index->GetState() == NKikimrSchemeOp::EIndexStateWriteOnly;
-            if (!restartedDuringBuild && filling) {
-                assertCompactionPolicy();
-                env.SendAsync(info.ControllerId, new TEvents::TEvPoisonPill());
-                InvalidateTabletResolverCache(env.GetRuntime(), info.ControllerId);
-                restartedDuringBuild = true;
-            }
-
-            if (index && index->GetState() == NKikimrSchemeOp::EIndexStateReady) {
-                return true;
-            }
-
-            if (!restartedDuringBuild) {
-                const auto replication = DescribeReplication(env, info);
-                UNIT_ASSERT_C(!replication->Get()->Record.GetState().HasError(), replication->Get()->Record.DebugString());
-            }
-
-            return false;
-        }, 1200);
-        UNIT_ASSERT_C(ready, "Timed out waiting for replicated ADD SYNC INDEX");
-        UNIT_ASSERT(restartedDuringBuild);
+            UNIT_ASSERT_VALUES_EQUAL(table.TableIndexesSize(), 1);
+            return table.GetTableIndexes(0).GetState();
+        };
+        UNIT_ASSERT_VALUES_EQUAL(indexState(), NKikimrSchemeOp::EIndexStateWriteOnly);
+        assertCompactionPolicy();
+        UNIT_ASSERT_GT(RestartController(env, info.ControllerId), info.Generation);
+        UNIT_ASSERT_VALUES_EQUAL(indexState(), NKikimrSchemeOp::EIndexStateWriteOnly);
+        runtime.Send(new IEventHandle(schemeShard, gateEdge, new TEvents::TEvWakeup()));
+        UNIT_ASSERT_C(WaitFor([&] {
+            return indexState() == NKikimrSchemeOp::EIndexStateReady;
+        }, 1200), "Timed out waiting for replicated ADD SYNC INDEX");
         assertCompactionPolicy();
 
         InvalidateTabletResolverCache(env.GetRuntime(), info.ControllerId);

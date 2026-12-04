@@ -237,7 +237,9 @@ namespace NActors {
                 continue;
             }
 
-            if (semaphore.OldSemaphore == 0) {
+            // A consumer may pop an activation before its producer increments
+            // Semaphore. A pending credit is not a reason to spin on an empty queue.
+            if (semaphore.OldSemaphore <= 0) {
                 semaphore.CurrentSleepThreadCount++;
                 if (semaphore.CurrentSleepThreadCount == AtomicLoad(&ThreadCount)) {
                     AllThreadsSleep.store(true);
@@ -296,8 +298,8 @@ namespace NActors {
 
             TAtomic semaphoreRaw = AtomicGet(Semaphore);
             TSemaphore semaphore = TSemaphore::GetSemaphore(semaphoreRaw);
-            if (!semaphore.OldSemaphore || workerId >= 0 && semaphore.CurrentSleepThreadCount < 0) {
-                EXECUTOR_POOL_BASIC_DEBUG(EDebugLevel::Activation, "semaphore.OldSemaphore == 0 or workerId >= 0 && semaphore.CurrentSleepThreadCount < 0");
+            if (semaphore.OldSemaphore <= 0 || (workerId >= 0 && semaphore.CurrentSleepThreadCount < 0)) {
+                EXECUTOR_POOL_BASIC_DEBUG(EDebugLevel::Activation, "semaphore.OldSemaphore <= 0 or workerId >= 0 && semaphore.CurrentSleepThreadCount < 0");
                 if (!TlsThreadContext->ExecutionContext.IsNeededToWaitNextActivation) {
                     EXECUTOR_POOL_BASIC_DEBUG(EDebugLevel::Activation, "wctx.ExecutionContext.IsNeededToWaitNextActivation == false");
                     return nullptr;

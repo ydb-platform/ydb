@@ -1,5 +1,4 @@
 #include "generated_column.h"
-#include "generated_column_rewrites.h"
 
 #include <ydb/core/kqp/sql/translator.h>
 
@@ -325,10 +324,8 @@ TExprNode::TPtr CompileText(const TString& sqlText, TExprContext& ctx,
             return nullptr;
         }
     }
-    auto rewrittenAst = generated ? RewriteGeneratedColumnBindings(queryAst) : TAstParseResult{};
-    auto* root = rewrittenAst.Root ? rewrittenAst.Root : queryAst.Root;
     TExprNode::TPtr queryGraph;
-    if (!CompileExpr(*root, queryGraph, ctx, moduleResolver.get(), nullptr)) {
+    if (!CompileExpr(*queryAst.Root, queryGraph, ctx, moduleResolver.get(), nullptr)) {
         return nullptr;
     }
 

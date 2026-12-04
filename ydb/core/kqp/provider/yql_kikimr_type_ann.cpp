@@ -1,5 +1,4 @@
 #include "generated_column.h"
-#include "generated_column_rewrites.h"
 #include "row_expression_determinism.h"
 #include "row_expression_pg_determinism.h"
 #include "yql_kikimr_provider_impl.h"
@@ -301,12 +300,7 @@ bool AnnotateGeneratedColumn(TExprNode::TPtr& lambda, TExprContext& ctx, TTypeAn
                 pgCallChecked = true;
             }
         }
-        if (typeChecks) {
-            if (const auto status = typeChecks->Annotate(node, output, ctx, typeCtx, columnName, pgCallChecked)) {
-                return status;
-            }
-        }
-        return AnnotateGeneratedColumnBuiltin(node, output, ctx);
+        return typeChecks ? typeChecks->Annotate(node, output, ctx, typeCtx, columnName, pgCallChecked) : std::nullopt;
     };
     return NKikimr::NKqp::InstantAnnotateKqpTypes(lambda, ctx, typeCtx, disablePgCompatibility, annotate);
 }

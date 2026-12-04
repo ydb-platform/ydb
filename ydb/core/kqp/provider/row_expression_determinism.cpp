@@ -130,9 +130,6 @@ bool IsReviewedCallable(const TExprNode& node) {
     }();
     static const THashSet<TStringBuf> compilerCallables = {
         "AsTuple", "Decimal", "Equals", "NotEquals", "NthArg", "StructMembers", "SqlBetween",
-        "KqpGeneratedChooseMembers", "KqpGeneratedStructMembers",
-        "KqpGeneratedGatherMembers", "KqpGeneratedListFromTuple", "KqpGeneratedRemoveMembers",
-        "KqpGeneratedForceRemoveMembers", "KqpGeneratedRenameMembers", "KqpGeneratedForceRenameMembers",
     };
 
     return registered.contains(node.Content()) || compilerCallables.contains(node.Content())

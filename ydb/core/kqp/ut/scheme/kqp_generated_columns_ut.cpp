@@ -2214,14 +2214,6 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         const TString ddl = TStringBuilder() << R"(
             CREATE TABLE TestTable (
                 k Int32 NOT NULL, a Int32,
-                chosen Int32 GENERATED ALWAYS AS (ChooseMembers(AsStruct(k AS id, a AS value), ['id']).id) )" << mode << R"(,
-                chosen_optional Int32 GENERATED ALWAYS AS (
-                    ChooseMembers(Just(AsStruct(k AS id, a AS value)), AsList('value')).value
-                ) )" << mode << R"(,
-                chosen_from_members Int32 GENERATED ALWAYS AS (
-                    ChooseMembers(AsStruct(k AS id, a AS value), StructMembers(AsStruct(k AS id))).id
-                ) )" << mode << R"(,
-                from_tuple Int32 GENERATED ALWAYS AS (ListLast(ListFromTuple(AsTuple(k, COALESCE(a, 0))))) )" << mode << R"(,
                 intersected Int32 GENERATED ALWAYS AS (
                     StructIntersection(AsStruct(a AS value, k AS id), AsStruct(Just(k) AS value)).value
                 ) )" << mode << R"(,
@@ -2236,20 +2228,19 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         )";
         TTestFixture fixture(ddl, "INSERT INTO TestTable (k, a) VALUES (1, 5), (2, NULL);");
         fixture.Check(R"(
-            SELECT k, chosen, chosen_optional, chosen_from_members, from_tuple, intersected, variant_value, untagged, type_name
+            SELECT k, intersected, variant_value, untagged, type_name
             FROM TestTable ORDER BY k;
-        )", R"([[1;[1];[5];[1];[5];[5];[1];[1];["Int32"]];[2;[2];#;[2];[0];#;[2];[2];["Int32"]]])");
+        )", R"([[1;[5];[1];[1];["Int32"]];[2;#;[2];[2];["Int32"]]])");
         fixture.Check("SELECT intersected_mixed FROM TestTable WHERE k = 1;", "[[[5]]]");
+    }
 
-        fixture.Rejects(TStringBuilder() << R"(
-            CREATE TABLE DynamicMember (
-                k Int32 NOT NULL, field String NOT NULL,
-                g Int32 GENERATED ALWAYS AS (
-                    ChooseMembers(AsStruct(k AS id), YQL::List(ListType(String), field)).id
-                ) )" << mode << R"(,
-                PRIMARY KEY (k)
-            );
-        )", "ChooseMembers expects a literal member name");
+    Y_UNIT_TEST_TWIN(GeneratedProjectionsRequiringCodeEvaluationRejected, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        CheckGeneratedColumnsRejected({
+            {GeneratedColumnDDL("ChooseMembers(AsStruct(k AS id), ['id']).id", "", mode), "EvaluateCode"},
+            {GeneratedColumnDDL("CAST(ListLength(GatherMembers(AsStruct(k AS id))) AS Int32)", "", mode), "EvaluateCode"},
+            {GeneratedColumnDDL("ListHead(ListFromTuple(AsTuple(k, k + 1)))", "", mode), "EvaluateCode"},
+        });
     }
 
     Y_UNIT_TEST_TWIN(GeneratedMoreStaticUdfsAreRowLocal, Stored) {
@@ -2311,15 +2302,6 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 first_member String GENERATED ALWAYS AS (
                     ListHead(StructMembers(Just(AsStruct(k AS id, v AS value))))
                 ) )" << mode << R"(,
-                projected Int32 GENERATED ALWAYS AS (
-                    RemoveMembers(AsStruct(k AS id, v AS value), AsList('value')).id
-                ) )" << mode << R"(,
-                renamed Int32 GENERATED ALWAYS AS (
-                    RenameMembers(AsStruct(k AS id, v AS value), AsList(AsTuple('id', 'new_id'))).new_id
-                ) )" << mode << R"(,
-                gather_count Uint64 GENERATED ALWAYS AS (
-                    ListLength(GatherMembers(AsStruct(k AS id, k+1 AS other)))
-                ) )" << mode << R"(,
                 difference Int32 GENERATED ALWAYS AS (
                     StructDifference(AsStruct(k AS id, v AS value), AsStruct(k AS excluded)).id
                 ) )" << mode << R"(,
@@ -2338,10 +2320,10 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         )";
         TTestFixture fixture(ddl, "INSERT INTO TestTable (k,v) VALUES (1,2),(2,NULL);");
         fixture.Check(R"(
-            SELECT k, first_member, projected, renamed, gather_count, difference, symmetric_difference, optional_value,
+            SELECT k, first_member, difference, symmetric_difference, optional_value,
                 tag, item_index, set_count, dict_count FROM TestTable ORDER BY k;
-        )", R"([[1;["id"];[1];[1];[2u];[1];[2];[2];["entry"];[1u];[2u];[2u]];
-                 [2;["id"];[2];[2];[2u];[2];[3];#;["entry"];#;[2u];[2u]]])");
+        )", R"([[1;["id"];[1];[2];[2];["entry"];[1u];[2u];[2u]];
+                 [2;["id"];[2];[3];#;["entry"];#;[2u];[2u]]])");
     }
 
     Y_UNIT_TEST_TWIN(GeneratedListOperationsRequireOrder, Stored) {

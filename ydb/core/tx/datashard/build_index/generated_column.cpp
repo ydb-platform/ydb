@@ -61,7 +61,12 @@ public:
         OutputSchema.push_back(MakeColumnSchema(column->second));
         InputCells.reserve(InputColumns.size());
         const auto& expression = setting.default_from_expression();
-        Query = TStringBuilder() << "SELECT (" << expression.GetExprText() << ") AS "
+        TString value = TStringBuilder() << '(' << expression.GetExprText() << ')';
+        if (column->second.Type.GetTypeId() == NScheme::NTypeIds::JsonDocument) {
+            // PureCalc's limited view returns Json from JSON_QUERY.
+            value = TStringBuilder() << "CAST(" << value << " AS JsonDocument)";
+        }
+        Query = TStringBuilder() << "SELECT " << value << " AS "
             << QuoteIdentifier(setting.GetColumnName()) << " FROM Input;";
     }
 

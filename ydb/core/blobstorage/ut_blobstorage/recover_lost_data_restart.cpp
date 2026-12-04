@@ -434,7 +434,7 @@ Y_UNIT_TEST_SUITE(RecoverLostDataRestart) {
         });
     }
 
-    Y_UNIT_TEST(OsirisWaitsForOutstandingWriteFromUnselectedPeer) {
+    Y_UNIT_TEST(OsirisWaitsForUnselectedWriteAndDiscardsItsStagedBarrier) {
         TEnvironmentSetup env({
             .NodeCount = 8,
             .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
@@ -444,7 +444,11 @@ Y_UNIT_TEST_SUITE(RecoverLostDataRestart) {
         env.Sim(TDuration::Minutes(1));
         const auto info = env.GetGroupInfo(env.GetGroups().front());
         const ui32 node = info->GetActorId(0).NodeId();
+        const TVDiskID recoveringDisk = info->GetVDiskId(0);
         const TVDiskID slow = info->GetVDiskId(1);
+        const TActorId slowService = info->GetActorId(1);
+        const TLogoBlobID blob(555, 1, 1, 0, 1024, 0);
+        env.PutBlob(info->GroupID.GetRawId(), blob, TString(blob.BlobSize(), 'B'));
         env.WithQueueId(slow, NKikimrBlobStorage::PutTabletLog, [&](TActorId queue) {
             const auto response = env.SyncQuery<TEvBlobStorage::TEvVBlockResult, TEvBlobStorage::TEvVBlock>(
                     queue, 42, 1, slow, TInstant::Max());
@@ -455,16 +459,56 @@ Y_UNIT_TEST_SUITE(RecoverLostDataRestart) {
         std::unique_ptr<IEventHandle> write;
         std::vector<std::unique_ptr<IEventHandle>> ready;
         bool hold = true;
-        TActorId coordinator;
+        TActorId coordinator, slowJob, spool;
+        std::optional<TSyncState> barrierEnd;
+        bool staged = false;
+        auto containsBarrier = [&](const TString& data) {
+            bool found = false;
+            auto ignore = [](const auto*) {};
+            auto barrier = [&](const NSyncLog::TBarrierRec* rec) {
+                found |= rec->TabletId == blob.TabletID() && rec->Channel == blob.Channel() && !rec->Hard &&
+                        rec->CollectGeneration == blob.Generation() && rec->CollectStep == blob.Step();
+            };
+            if (!data.empty()) {
+                NSyncLog::TFragmentReader(data).ForEach(ignore, ignore, barrier, ignore);
+            }
+            return found;
+        };
         THashMap<TActorId, ui32> approvals;
         TBlobStorageGroupInfo::TGroupVDisks committed(&info->GetTopology());
         ui32 osiris = 0;
         env.Runtime->FilterFunction = [&](ui32 current, std::unique_ptr<IEventHandle>& ev) {
+            // Other peers cannot supply the barrier during recovery. The selected peers stay connected to R.
+            if (current == slowService.NodeId() && ev->Recipient == slowService &&
+                    ev->GetTypeRewrite() == TEvBlobStorage::EvVSync && !ev->Get<TEvBlobStorage::TEvVSync>()->Record.HasReadAfter()) {
+                return false;
+            }
             if (current != node) {
                 return true;
             }
             switch (ev->GetTypeRewrite()) {
+                case TEvBlobStorage::EvVSyncFullResult: {
+                    const auto& record = ev->Get<TEvBlobStorage::TEvVSyncFullResult>()->Record;
+                    if (record.HasSessionReady() && VDiskIDFromVDiskID(record.GetVDiskID()) == slow) {
+                        slowJob = ev->GetRecipientRewrite();
+                    }
+                    break;
+                }
+                case NSyncer::TEvTailAppend::EventType: {
+                    const auto& fragment = *ev->Get<NSyncer::TEvTailAppend>();
+                    if (ev->Sender == slowJob && containsBarrier(fragment.Data)) {
+                        spool = ev->GetRecipientRewrite();
+                        barrierEnd = fragment.End;
+                    }
+                    break;
+                }
+                case NSyncer::TEvTailAppended::EventType:
+                    if (barrierEnd && ev->Sender == spool && ev->Get<NSyncer::TEvTailAppended>()->End == *barrierEnd) {
+                        staged = true;
+                    }
+                    break;
                 case TEvBlobStorage::EvLocalSyncData:
+                    UNIT_ASSERT(!containsBarrier(ev->Get<TEvLocalSyncData>()->Data));
                     if (hold && !write && ev->Get<TEvLocalSyncData>()->VDiskID == slow) {
                         write = std::move(ev);
                         return false;
@@ -494,6 +538,16 @@ Y_UNIT_TEST_SUITE(RecoverLostDataRestart) {
         env.Sim(TDuration::Minutes(1));
         UNIT_ASSERT(write);
         UNIT_ASSERT(!ready.empty());
+        UNIT_ASSERT(slowJob);
+
+        env.WithQueueId(slow, NKikimrBlobStorage::PutTabletLog, [&](TActorId queue) {
+            const auto response = env.SyncQuery<TEvBlobStorage::TEvVCollectGarbageResult, TEvBlobStorage::TEvVCollectGarbage>(
+                    queue, blob.TabletID(), 1, 1, blob.Channel(), true, blob.Generation(), blob.Step(), false,
+                    nullptr, nullptr, slow, TInstant::Max());
+            UNIT_ASSERT_VALUES_EQUAL(response->Record.GetStatus(), NKikimrProto::OK);
+        });
+        env.Sim(TDuration::Seconds(2));
+        UNIT_ASSERT_C(staged, "The slow peer must stage the covering soft barrier before quorum selection");
 
         hold = false;
         auto lastBaseline = std::move(ready.back());
@@ -512,6 +566,13 @@ Y_UNIT_TEST_SUITE(RecoverLostDataRestart) {
         env.Runtime->Send(std::move(write), node);
         env.Sim(TDuration::Minutes(1));
         UNIT_ASSERT_VALUES_EQUAL(osiris, 1);
+        const TKeyBarrier barrier(blob.TabletID(), blob.Channel(), 1, 1, false);
+        env.WithQueueId(recoveringDisk, NKikimrBlobStorage::GetFastRead, [&](TActorId queue) {
+            auto result = env.SyncQuery<TEvBlobStorage::TEvVGetBarrierResult, TEvBlobStorage::TEvVGetBarrier>(
+                    queue, recoveringDisk, barrier, barrier, nullptr, false);
+            UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus(), NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(result->Record.KeysSize(), 0);
+        });
         env.Runtime->FilterFunction = {};
     }
 

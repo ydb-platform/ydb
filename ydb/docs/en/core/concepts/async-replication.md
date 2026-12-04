@@ -152,6 +152,7 @@ replication-scope preserves the original section address and is linked from the 
 * {{ ydb-short-name }} supports the following types of replicated objects:
 
   * [row-based tables](datamodel/table.md#row-oriented-tables), including those with synchronous secondary indexes (unique indexes are supported; vector indexes are excluded)
+  * [user topics](datamodel/topic.md) with a fixed set of partitions, explicitly specified when replication is created, with the `EnableTopicReplication` flag enabled and the `ROW` consistency level
   * [directories](datamodel/dir.md)
 
     {{ ydb-short-name }} will replicate all row-based tables that are located in the given directories and subdirectories at the time the asynchronous replication instance is created.
@@ -159,7 +160,7 @@ replication-scope preserves the original section address and is linked from the 
 * During asynchronous replication, you cannot [add or delete columns](../yql/reference/syntax/alter_table/columns.md) in the source tables.
 * During asynchronous replication, replicas are available only for reading.
 
-* User-defined changefeeds are not replicated along with tables. Their definitions can be restored from a backup, but their messages and subsequent changes to these definitions are not transferred.
+* [Changefeeds (CDC)](cdc.md) are not supported as independent replication source objects and are not created automatically along with tables in the destination. If changefeed definitions have been restored from a backup along with the destination tables, these tables can be connected to replication. Messages from the source CDC streams are not copied in this case.
 * Schema, permission, and owner changes made after replication starts are not transferred automatically. For permissions and owners, see [Initialization](#init).
 
 ## Error Handling During Asynchronous Replication {#error-handling}

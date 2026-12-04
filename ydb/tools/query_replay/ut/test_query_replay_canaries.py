@@ -21,7 +21,9 @@ from helpers import (
     assert_legacy_retry,
     assert_local_compile_ok,
     assert_local_plan_ok,
+    assert_local_sql_compile_error,
     assert_yt_ok,
+    assert_yt_sql_compile_error,
     run_replay,
     table_meta,
 )
@@ -213,20 +215,15 @@ class TestQueryReplayMustNotSilentFail(unittest.TestCase):
     """Broken SQL must surface as an error, not as success."""
 
     def test_local_broken_sql_is_error(self):
-        result = run_replay(LOCAL_BINARY, {
+        assert_local_sql_compile_error(self, {
             'query_id': 'canary-broken-sql',
             'query_text': 'SELECT FROM;',
             'query_plan': EMPTY_PLAN,
         })
-        self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn('Failed queries: 1', result.stdout.splitlines(), result.stdout)
 
     def test_yt_broken_sql_is_compile_error(self):
-        result = run_replay(YT_BINARY, {
+        assert_yt_sql_compile_error(self, {
             'query_id': 'canary-broken-sql',
             'query_text': 'SELECT FROM;',
             'query_plan': EMPTY_PLAN,
         }, '--log-level', 'ERROR')
-        self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn('compile_error', result.stdout.splitlines(), result.stdout)
-        self.assertNotIn('unspecified', result.stdout.splitlines(), result.stdout)

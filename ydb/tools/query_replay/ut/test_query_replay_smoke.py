@@ -2,15 +2,16 @@ import json
 import unittest
 
 from helpers import (
-    GUC_MARKER_USER,
+    DUMP_GUC_ENV,
     GUC_SETTINGS,
-    LOCAL_BINARY,
     YT_BINARY,
-    assert_guc_imported,
+    assert_guc_imported_on_retry,
     assert_legacy_retry,
     assert_local_compile_ok,
     assert_local_plan_ok,
+    assert_local_sql_compile_error,
     assert_yt_ok,
+    assert_yt_sql_compile_error,
     run_replay,
     table_meta,
 )
@@ -70,32 +71,26 @@ class TestQueryReplaySmoke(unittest.TestCase):
         assert_yt_ok(self, METADATA_CANARY, '--log-level', 'ERROR')
 
     def test_local_guc_survives_legacy_fallback_retry(self):
-        output = assert_local_compile_ok(self, GUC_FALLBACK_RETRY)
+        output = assert_local_compile_ok(self, GUC_FALLBACK_RETRY, env=DUMP_GUC_ENV)
         # OptFallback forces NewRBO→legacy retry → StartCompilation twice.
-        # SerializeToString() is multi-line JSON, so look for the marker in the
-        # full log, not only on the "Replay GUC: {" line.
-        self.assertGreaterEqual(output.count('Replay GUC:'), 2, output)
-        self.assertGreaterEqual(output.count(GUC_MARKER_USER), 2, output)
+        # Assert the *retry* dump (last Replay GUC body) still has the marker.
+        assert_guc_imported_on_retry(self, output)
 
     def test_yt_guc_survives_legacy_fallback_retry(self):
-        result = run_replay(YT_BINARY, GUC_FALLBACK_RETRY, '--log-level', 'TRACE')
+        result = run_replay(
+            YT_BINARY, GUC_FALLBACK_RETRY, '--log-level', 'TRACE', env=DUMP_GUC_ENV
+        )
         self.assertEqual(result.returncode, 0, result.stdout)
         retry_output = assert_legacy_retry(
             self, result.stdout, 'Forced fallback to legacy optimizer'
         )
         self.assertIn('unspecified', retry_output.splitlines(), result.stdout)
-        # Marker must appear on the rebuilt host after the retry, not only on the first attempt.
-        assert_guc_imported(
+        assert_guc_imported_on_retry(
             self, result.stdout, after='Forced fallback to legacy optimizer'
         )
 
     def test_local_compile_error_is_reported(self):
-        result = run_replay(LOCAL_BINARY, BROKEN_SQL)
-        self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn('Failed queries: 1', result.stdout.splitlines(), result.stdout)
-        self.assertIn('Successful queries: 0', result.stdout.splitlines(), result.stdout)
+        assert_local_sql_compile_error(self, BROKEN_SQL)
 
     def test_yt_compile_error_is_reported(self):
-        result = run_replay(YT_BINARY, BROKEN_SQL, '--log-level', 'ERROR')
-        self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn('compile_error', result.stdout.splitlines(), result.stdout)
+        assert_yt_sql_compile_error(self, BROKEN_SQL, '--log-level', 'ERROR')

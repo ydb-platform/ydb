@@ -20,6 +20,7 @@
 #include <ydb/core/client/minikql_compile/mkql_compile_service.h>
 #include <util/string/escape.h>
 #include <util/string/strip.h>
+#include <util/system/env.h>
 
 #include <ydb/core/client/scheme_cache_lib/yql_db_scheme_resolver.h>
 
@@ -27,6 +28,19 @@
 #include <memory>
 
 static const TString YqlName = "CompileActor";
+
+// Opt-in UT/diagnostic only: real captures can contain ydb_user and other session
+// identity. Never dump GUC values on the default compile path.
+static void MaybeDumpReplayGuc(const TGUCSettings& gucSettings) {
+    if (GetEnv("YDB_QUERY_REPLAY_DUMP_GUC") != "1") {
+        return;
+    }
+    try {
+        Cerr << "Replay GUC: " << gucSettings.SerializeToString() << Endl;
+    } catch (...) {
+        // Best-effort: a full/broken stderr sink must not abort compilation.
+    }
+}
 
 using namespace NKikimrConfig;
 using namespace NThreading;
@@ -312,9 +326,7 @@ private:
         });
         auto gucSettings = std::make_shared<TGUCSettings>();
         gucSettings->ImportFromJson(ReplayDetails);
-        // Observable on every StartCompilation (including NewRBO→legacy retry) so UTs
-        // can assert recorded session settings were re-imported into the rebuilt host.
-        Cerr << "Replay GUC: " << gucSettings->SerializeToString() << Endl;
+        MaybeDumpReplayGuc(*gucSettings);
         KqpHost = CreateKqpHost(Gateway, TString(Query->Cluster()), TString(Query->Database()), Config, ModuleResolverState->ModuleResolver,
             federatedQuerySetup, nullptr, gucSettings, NKikimrConfig::TQueryServiceConfig(), Nothing(), FunctionRegistry, false);
 

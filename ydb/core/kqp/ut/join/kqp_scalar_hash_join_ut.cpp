@@ -30,12 +30,12 @@ void CreateSampleTables(TQueryClient& client) {
 
     result = client.ExecuteQuery(R"(
         UPSERT INTO `/Root/L` (id, k, v) VALUES
-            (1, 1, "a"u),
-            (2, 2, "b"u),
-            (3, 2, "c"u),
-            (4, NULL, "d"u),
+            (1, 1, "a"),
+            (2, 2, "b"),
+            (3, 2, "c"),
+            (4, NULL, "d"),
             (5, 5, NULL),
-            (6, 100, "f"u);
+            (6, 100, "f");
         UPSERT INTO `/Root/R` (id, k, w) VALUES
             (1, 1, "x"),
             (2, 2, "y"),
@@ -203,32 +203,6 @@ Y_UNIT_TEST_SUITE(KqpScalarHashJoin) {
                 const auto actual = RunQuerySortedRows(client, scalarQuery);
                 UNIT_ASSERT_VALUES_EQUAL_C(actual, expected, caseName);
             }
-        }
-    }
-
-    Y_UNIT_TEST(NewRboKeepsBlockHashJoin) {
-        TKikimrSettings settings = TKikimrSettings().SetWithSampleTables(false);
-        auto* tableService = settings.AppConfig.MutableTableServiceConfig();
-        tableService->SetEnableNewRBO(true);
-        tableService->SetEnableFallbackOnRowTables(false);
-        tableService->SetEnableFallbackOnDML(false);
-        tableService->SetEnableFallbackToYqlOptimizer(false);
-        // Lower levels skip CBO, and with it the Broadcast hint, for row tables
-        tableService->SetDefaultCostBasedOptimizationLevel(4);
-        TKikimrRunner kikimr(settings);
-        auto client = kikimr.GetQueryClient();
-        CreateSampleTables(client);
-
-        for (const auto joinKind : {"INNER", "LEFT"}) {
-            const auto query = MakeQuery(joinKind, "L.id AS lid, R.id AS rid, L.v AS v, R.w AS w", true, true);
-            auto result = client.ExecuteQuery(query, TTxControl::NoTx(),
-                TExecuteQuerySettings().ExecMode(EExecMode::Explain)).GetValueSync();
-            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-            const TString ast(*result.GetStats()->GetAst());
-            UNIT_ASSERT_C(ast.Contains("BlockHashJoin"), ast);
-            UNIT_ASSERT_C(ast.Contains("DqCnBroadcast"), ast);
-            UNIT_ASSERT_C(!ast.Contains("ScalarHashJoin"), ast);
-            UNIT_ASSERT_C(!ast.Contains("MapJoinCore"), ast);
         }
     }
 

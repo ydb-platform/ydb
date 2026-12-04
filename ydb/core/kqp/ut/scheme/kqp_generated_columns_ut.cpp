@@ -1540,6 +1540,9 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             {"CAST(YQL::FailMe(AsAtom('expr')) AS Int32)", "FailMe"},
             {"IF(FALSE, Unwrap(a), k)", "Unwrap"},
             {"(($x) -> { RETURN Unwrap($x); })(a)", "Unwrap"},
+            {"YQL::@@(lambda '(x) (Unwrap x))@@(a)", "Unwrap"},
+            {"YQL::@@(Unwrap (Just (Int32 '1)))@@", "Unwrap"},
+            {"YQL::@@(Nth '((Unwrap (Just (Int32 '1)))) '0)@@", "Unwrap"},
             {"COALESCE(Nothing(OptionalType(TypeOf(Unwrap(a)))), k)", "Unwrap"},
         };
 
@@ -1549,6 +1552,14 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 TStringBuilder() << "an operation that can raise an error: " << callable);
         }
         CheckGeneratedColumnsRejected(cases);
+    }
+
+    Y_UNIT_TEST_TWIN(EmbeddedYqlCanUseRowValues, Stored) {
+        CheckGeneratedColumnsAccepted({
+            {"YQL::@@(lambda '(x) (+ x (Int32 '1)))@@(k)", ""},
+            {"YQL::@@(lambda '(Unwrap) Unwrap)@@(k)", ""},
+            {"CAST(YQL::@@(Size (String 'Unwrap))@@ AS Int32)", ""},
+        }, Stored ? "STORED" : "VIRTUAL");
     }
 
     Y_UNIT_TEST_TWIN(JsonErrorHandlersRejected, Stored) {
@@ -1878,9 +1889,8 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         const TString ddl = TStringBuilder() << R"(
             CREATE TABLE TestTable (
                 r Uint64 NOT NULL, embedding String,
-                distance Float GENERATED ALWAYS AS (
-                    Knn::EuclideanDistance(Knn::ToBinaryStringFloat(AsList(CAST(r AS Float), 0.0f)),
-                        Knn::ToBinaryStringFloat(AsList(0.0f, 0.0f)))
+                vector_head Float GENERATED ALWAYS AS (
+                    ListHead(Knn::FloatFromBinaryString(Knn::ToBinaryStringFloat(AsList(CAST(r AS Float), 0.0f))))
                 ) )" << mode << R"(,
                 valid_vector Bool GENERATED ALWAYS AS (
                     Knn::VectorFormatError(COALESCE(embedding, ''), 1ut, 2u) IS NULL
@@ -1895,7 +1905,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             INSERT INTO TestTable (r, embedding) VALUES
                 (1ul, Untag(Knn::ToBinaryStringFloat(AsList(1.0f, 0.0f)), 'FloatVector')), (2ul, 'invalid');
         )");
-        fixture.Check("SELECT r, CAST(distance AS Int32), valid_vector, CAST(score AS Int32) FROM TestTable ORDER BY r;",
+        fixture.Check("SELECT r, CAST(vector_head AS Int32), valid_vector, CAST(score AS Int32) FROM TestTable ORDER BY r;",
             "[[1u;[1];[%true];[2]];[2u;[2];[%false];[1]]]");
 
         fixture.Rejects(TStringBuilder() << R"(
@@ -1907,6 +1917,49 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 PRIMARY KEY (k)
             );
         )", "ApplyRemoteEmbedder");
+    }
+
+    Y_UNIT_TEST_TWIN(VectorMetricsWithWorkerDependentFloatArithmeticRejected, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        std::vector<std::pair<std::string, TString>> cases;
+        for (const TStringBuf function : {"InnerProductSimilarity", "CosineSimilarity", "CosineDistance",
+                "ManhattanDistance", "EuclideanDistance"})
+        {
+            const TString expr = TStringBuilder() << "CAST(Knn::" << function << R"((
+                Knn::ToBinaryStringFloat(AsList(CAST(k AS Float), 0.0f)),
+                Knn::ToBinaryStringFloat(ListReplicate(1.0f, 2ul))
+            ) AS Int32))";
+            cases.emplace_back(GeneratedColumnDDL(expr, "", mode),
+                TStringBuilder() << "no determinism contract for UDF Knn." << function);
+        }
+        CheckGeneratedColumnsRejected(cases);
+    }
+
+    Y_UNIT_TEST_TWIN(DateTimeParseChecksFormatForSharedState, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        auto config = GeneratedColumnsAppConfig();
+        config.MutableTableServiceConfig()->SetDefaultLangVer(NYql::MakeLangVersion(2025, 5));
+
+        const TString ddl = TStringBuilder() << R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL, s String NOT NULL,
+                day Uint8 GENERATED ALWAYS AS (
+                    DateTime::GetDayOfMonth(DateTime::Parse('%%z %Y-%m-%d')(s))
+                ) )" << mode << R"(,
+                PRIMARY KEY (k)
+            );
+        )";
+        TTestFixture fixture(ddl, "INSERT INTO TestTable (k, s) VALUES (1, '%z 2024-01-02');", config);
+        fixture.Check("SELECT k, day FROM TestTable;", "[[1;[2u]]]");
+
+        CheckGeneratedColumnsRejected({
+            {GeneratedColumnDDL("CAST(DateTime::GetDayOfMonth(DateTime::Parse('%Y-%m-%dT%H:%M:%S%z')(s)) AS Int32)", "", mode),
+                "no determinism contract for UDF DateTime2.Parse"},
+            {GeneratedColumnDDL("CAST(DateTime::GetDayOfMonth(DateTime::Parse64('%Y-%m-%dT%H:%M:%S%z')(s)) AS Int32)", "", mode),
+                "no determinism contract for UDF DateTime2.Parse64"},
+            {GeneratedColumnDDL("CAST(DateTime::GetDayOfMonth(DateTime::Parse(COALESCE(s, '%Y-%m-%d'))('2024-01-02')) AS Int32)", "", mode),
+                "no determinism contract for UDF DateTime2.Parse"},
+        }, config);
     }
 
     Y_UNIT_TEST_TWIN(BitmapOperationsCheckInPlaceOption, Stored) {
@@ -2664,11 +2717,22 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                         ($name, $left, $right) -> (Url::BuildQueryString(AsList(AsTuple('id', CAST($key AS String)))))
                     )))))(k)
                 ) )" << mode << R"(,
+                mapped_fields Uint64 GENERATED ALWAYS AS (
+                    ListLength(StructMembers(StaticMap(AsStruct(), ($item) -> (
+                        Url::BuildQueryString(AsList(AsTuple('id', CAST(k AS String))))
+                    ))))
+                ) )" << mode << R"(,
+                merged_fields Uint64 GENERATED ALWAYS AS (
+                    ListLength(StructMembers(StructUnion(AsStruct(), AsStruct(), ($name, $left, $right) -> (
+                        Url::BuildQueryString(AsList(AsTuple('id', CAST(k AS String))))
+                    ))))
+                ) )" << mode << R"(,
                 PRIMARY KEY (k)
             );
         )";
         TTestFixture fixture(ddl, "INSERT INTO TestTable (k) VALUES (1), (2);");
-        fixture.Check("SELECT k, missing, common_fields FROM TestTable ORDER BY k;", "[[1;[1];[0u]];[2;[2];[0u]]]");
+        fixture.Check("SELECT k, missing, common_fields, mapped_fields, merged_fields FROM TestTable ORDER BY k;",
+            "[[1;[1];[0u];[0u];[0u]];[2;[2];[0u];[0u];[0u]]]");
 
         fixture.Rejects(TStringBuilder() << R"(
             CREATE TABLE DiscardedUrlDictionary (
@@ -2740,6 +2804,39 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         )");
         fixture.Check("SELECT k, a, b FROM TestTable ORDER BY k;",
             "[[1;[%true];[%true]];[2;[%false];[%false]];[3;#;#]]");
+    }
+
+    Y_UNIT_TEST_TWIN(PgFunctionsInDiscardedArgumentsAreValidated, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        const TString ddl = TStringBuilder() << R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL,
+                g Int32 GENERATED ALWAYS AS (
+                    (($value, $unused) -> ($value))(k, Pg::abs(ToPg(k)))
+                ) )" << mode << R"(,
+                PRIMARY KEY (k)
+            );
+        )";
+        const auto config = GeneratedColumnsPgAppConfig();
+        TTestFixture fixture(ddl, "INSERT INTO TestTable (k) VALUES (1), (2);", config);
+        fixture.Check("SELECT k, g FROM TestTable ORDER BY k;", "[[1;[1]];[2;[2]]]");
+
+        CheckGeneratedColumnsRejected({
+            {GeneratedColumnDDL("(($value, $unused) -> ($value))(k, Pg::random())", "", mode),
+                "random"},
+            {GeneratedColumnDDL("YQL::IfPresent(NULL, ($unused) -> (IF(Pg::clock_timestamp() IS NOT NULL, 1, 0)), k)", "", mode),
+                "PostgreSQL function clock_timestamp"},
+        }, config);
+    }
+
+    Y_UNIT_TEST_TWIN(PgFloatingPointRoundingModeRejected, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        CheckGeneratedColumnsRejected({
+            {GeneratedColumnDDL("CAST(FromPg(Pg::round(ToPg(CAST(k AS Double)))) AS Int32)", "", mode),
+                "PostgreSQL function round"},
+            {GeneratedColumnDDL("FromPg(CAST(ToPg(CAST(k AS Double)) AS PgInt4))", "", mode),
+                "PostgreSQL operation PgCast"},
+        }, GeneratedColumnsPgAppConfig());
     }
 
     Y_UNIT_TEST_TWIN(PgSortChecksSelectorResult, Stored) {

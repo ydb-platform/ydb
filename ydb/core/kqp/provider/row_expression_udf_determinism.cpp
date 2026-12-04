@@ -17,6 +17,10 @@ namespace {
 using EContract = ERowUdfDeterminism;
 using NKikimr::NMiniKQL::IFunctionRegistry;
 
+bool IsDateTimeParser(TStringBuf module, TStringBuf function) {
+    return module == "DateTime2" && (function == "Parse" || function == "Parse64");
+}
+
 EContract FindContract(TStringBuf module, TStringBuf function) {
     // Review by exported function so a new entry in a static module needs its own contract.
     static const THashMap<TStringBuf, THashSet<TStringBuf>> functions = {
@@ -71,7 +75,7 @@ EContract FindContract(TStringBuf module, TStringBuf function) {
             "Interval64FromMicroseconds", "ToDays", "ToHours", "ToMinutes", "StartOfYear", "StartOfQuarter",
             "StartOfMonth", "StartOfWeek", "StartOfDay", "StartOf", "TimeOfDay", "ShiftYears", "ShiftQuarters",
             "ShiftMonths", "EndOfYear", "EndOfQuarter", "EndOfMonth", "EndOfWeek", "EndOfDay", "EndOf",
-            "ToSeconds", "ToMilliseconds", "ToMicroseconds", "Format", "Parse", "Parse64", "ParseRfc822",
+            "ToSeconds", "ToMilliseconds", "ToMicroseconds", "Format", "ParseRfc822",
             "ParseIso8601", "ParseHttp", "ParseX509",
         }},
         {"Ip", {
@@ -112,11 +116,11 @@ EContract FindContract(TStringBuf module, TStringBuf function) {
         {"Compress", {"Gzip", "Zlib", "Brotli", "Lzma", "BZip2", "Snappy", "Zstd"}},
         {"Decompress", {"Gzip", "Zlib", "Brotli", "Lzma", "BZip2", "Snappy", "Zstd", "Xz"}},
         {"TryDecompress", {"Gzip", "Zlib", "Brotli", "Lzma", "BZip2", "Snappy", "Zstd", "Xz"}},
+        // Distance and similarity functions dispatch floating-point reductions by worker CPU.
         {"Knn", {
             "ToBinaryStringFloat", "ToBinaryStringFloat16", "ToBinaryStringBFloat16", "ToBinaryStringFloat8E4M3",
             "ToBinaryStringFloat8E5M2", "ToBinaryStringUint4", "ToBinaryStringInt4", "ToBinaryStringInt8",
             "ToBinaryStringUint8", "ToBinaryStringBit", "FloatFromBinaryString", "VectorFormatError",
-            "InnerProductSimilarity", "CosineSimilarity", "CosineDistance", "ManhattanDistance", "EuclideanDistance",
         }},
         {"HybridSearch", {"RRF", "LinearFuse"}},
         // Serialize also optimizes the source bitmap in place.
@@ -136,7 +140,7 @@ EContract FindContract(TStringBuf module, TStringBuf function) {
     static const THashSet<TStringBuf> bitmapOperations = {
         "Or", "OrWithBinary", "And", "AndWithBinary", "AndNot", "AndNotWithBinary",
     };
-    if ((module == "Roaring" && bitmapOperations.contains(function))
+    if (IsDateTimeParser(module, function) || (module == "Roaring" && bitmapOperations.contains(function))
         || (module == "Url" && function == "BuildQueryString"))
     {
         return EContract::NeedsArguments;
@@ -193,6 +197,21 @@ bool IsFalseOrNull(const TExprNode& node) {
         || (value.IsCallable("Bool") && value.ChildrenSize() == 1 && value.Head().IsAtom({"false", "0"}));
 }
 
+bool HasStatelessDateTimeFormat(const TExprNode& node) {
+    if (!node.IsCallable({"String", "Utf8"}) || node.ChildrenSize() != 1 || !node.Head().IsAtom()) {
+        return false;
+    }
+
+    // The %z scanner can reuse an offset from an earlier call. Skip escaped percent signs.
+    const auto format = node.Head().Content();
+    for (size_t i = format.find('%'); i != TStringBuf::npos && i + 1 < format.size(); i = format.find('%', i + 2)) {
+        if (format[i + 1] == 'z') {
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 ERowUdfDeterminism ClassifyRowUdf(const TExprNode& node, const TTypeAnnotationContext* types,
@@ -213,7 +232,6 @@ ERowUdfDeterminism ClassifyRowUdf(const TExprNode& node, const TTypeAnnotationCo
         // Older versions consult a process environment setting on invalid patterns.
         contract = EContract::Deterministic;
     }
-
     const bool allowRunConfig = regexp || (module == "Dsv" && function == "ReadRecord");
     if (contract == EContract::Unknown || !HasSupportedConfiguration(node, allowRunConfig)
         || !HasTrustedBinding(module, function, *types, *registry))
@@ -224,6 +242,9 @@ ERowUdfDeterminism ClassifyRowUdf(const TExprNode& node, const TTypeAnnotationCo
 }
 
 bool CheckRowUdfArguments(TStringBuf name, TConstArrayRef<TExprNode::TPtr> args) {
+    if (name == "DateTime2.Parse" || name == "DateTime2.Parse64") {
+        return args.size() == 1 && HasStatelessDateTimeFormat(*args.front());
+    }
     if (name.StartsWith("Roaring.")) {
         // The optional third parameter mutates the left bitmap when true.
         return args.size() == 2 || (args.size() == 3 && IsFalseOrNull(*args[2]));

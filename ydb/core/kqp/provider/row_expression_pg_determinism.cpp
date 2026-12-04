@@ -68,9 +68,13 @@ THashSet<ui32> LoadImmutableProcIds() {
 
 bool IsImmutableBuiltinProc(const NPg::TProcDesc& proc) {
     static const auto immutable = LoadImmutableProcIds();
-    // These output procedures consult bytea_output or extra_float_digits.
+    static const THashSet<TStringBuf> readsRuntimeState = {
+        "byteaout", "float4out", "float8out",
+        // These procedures use rint, which reads the active rounding mode.
+        "dround", "dtoi2", "dtoi4", "dtoi8", "ftoi2", "ftoi4", "ftoi8",
+    };
     return !proc.ExtensionIndex && proc.Lang == NPg::LangInternal && immutable.contains(proc.ProcId)
-        && proc.Src != "byteaout" && proc.Src != "float4out" && proc.Src != "float8out";
+        && !readsRuntimeState.contains(proc.Src);
 }
 
 bool IsImmutableScalarProc(const NPg::TProcDesc& proc) {
@@ -287,22 +291,30 @@ bool IsRowPgScalarCallable(const TExprNode& node) {
         "PgAnyResolvedOp", "PgAllResolvedOp"});
 }
 
+bool IsRowPgFunctionCall(const TExprNode& node) {
+    return node.IsCallable({"PgCall", "PgResolvedCall", "PgResolvedCallCtx"});
+}
+
 std::optional<IGraphTransformer::TStatus> CheckRowPgCallBeforeAnnotation(
     const TExprNode& node, TExprContext& ctx, TStringBuf columnName)
 {
-    const bool resolved = node.IsCallable({"PgResolvedCall", "PgResolvedCallCtx"});
-    if (!resolved && !node.IsCallable("PgCall")) {
+    if (!IsRowPgFunctionCall(node)) {
         return {};
     }
 
+    const bool resolved = !node.IsCallable("PgCall");
     const size_t argsStart = resolved ? 3 : 2;
     if (node.ChildrenSize() < argsStart || !node.Head().IsAtom() || !node.Child(argsStart - 1)->IsList()) {
         return {};
     }
 
     const auto name = node.Head().Content();
+    const auto settings = node.Child(argsStart - 1)->Children();
+    const bool range = std::any_of(settings.begin(), settings.end(), [](const auto& setting) {
+        return setting->IsList() && setting->ChildrenSize() && setting->Head().IsAtom("range");
+    });
     try {
-        const NPg::TProcDesc* proc;
+        const NPg::TProcDesc* proc = nullptr;
         if (resolved) {
             ui32 oid = 0;
             if (!node.Child(1)->IsAtom() || !TryFromString(node.Child(1)->Content(), oid)) {
@@ -328,19 +340,18 @@ std::optional<IGraphTransformer::TStatus> CheckRowPgCallBeforeAnnotation(
             // PgCallWrapper uses this resolution before it can substitute a
             // SQL-language procedure body and discard the source call.
             const auto resolution = NPg::LookupProcWithCasts(TString(name), argTypes);
-            const auto* matched = std::get_if<const NPg::TProcDesc*>(&resolution);
-            if (!matched) {
-                return {};
+            if (const auto* matched = std::get_if<const NPg::TProcDesc*>(&resolution)) {
+                proc = *matched;
+            } else {
+                const auto* type = std::get<const NPg::TTypeDesc*>(resolution);
+                if (!range && argTypes.size() == 1 && IsImmutableCast(argTypes.front(), type->TypeId, false)) {
+                    return IGraphTransformer::TStatus::Ok;
+                }
             }
-            proc = *matched;
         }
 
-        const auto settings = node.Child(argsStart - 1)->Children();
-        const bool range = std::any_of(settings.begin(), settings.end(), [](const auto& setting) {
-            return setting->IsList() && setting->ChildrenSize() && setting->Head().IsAtom("range");
-        });
-        if (!range && !node.IsCallable("PgResolvedCallCtx") && IsImmutableScalarProc(*proc)) {
-            return {};
+        if (proc && !range && !node.IsCallable("PgResolvedCallCtx") && IsImmutableScalarProc(*proc)) {
+            return IGraphTransformer::TStatus::Ok;
         }
     } catch (const yexception&) {
         // Let the standard callable annotator report resolution errors.

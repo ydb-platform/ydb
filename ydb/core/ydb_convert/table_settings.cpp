@@ -690,6 +690,52 @@ TConclusionStatus FillLegacyTtlMode(
         column, unit, expireAfterSeconds);
 }
 
+TConclusionStatus FillPublicTtlAction(Ydb::Table::TtlTier& out, const NKikimrSchemeOp::TTTLSettings::TTier& in) {
+    switch (in.GetActionCase()) {
+        case NKikimrSchemeOp::TTTLSettings::TTier::kDelete:
+            out.mutable_delete_();
+            return TConclusionStatus::Success();
+        case NKikimrSchemeOp::TTTLSettings::TTier::kEvictToExternalStorage:
+            out.mutable_evict_to_external_storage()->set_storage(in.GetEvictToExternalStorage().GetStorage());
+            if (in.GetEvictToExternalStorage().HasObjectKeyPrefix()) {
+                out.mutable_evict_to_external_storage()->set_object_key_prefix(in.GetEvictToExternalStorage().GetObjectKeyPrefix());
+            }
+            return TConclusionStatus::Success();
+        case NKikimrSchemeOp::TTTLSettings::TTier::kMoveToTier:
+            if (in.GetMoveToTier().GetTierName().empty()) {
+                return TConclusionStatus::Fail("Missing target tier name");
+            }
+            out.mutable_move_to_tier()->set_tier_name(in.GetMoveToTier().GetTierName());
+            return TConclusionStatus::Success();
+        case NKikimrSchemeOp::TTTLSettings::TTier::ACTION_NOT_SET:
+            return TConclusionStatus::Fail("Undefined tier action");
+    }
+    return TConclusionStatus::Fail("Undefined tier action");
+}
+
+TConclusionStatus FillSchemeTtlAction(NKikimrSchemeOp::TTTLSettings::TTier& out, const Ydb::Table::TtlTier& in) {
+    switch (in.action_case()) {
+        case Ydb::Table::TtlTier::kDelete:
+            out.MutableDelete();
+            return TConclusionStatus::Success();
+        case Ydb::Table::TtlTier::kEvictToExternalStorage:
+            out.MutableEvictToExternalStorage()->SetStorage(in.evict_to_external_storage().storage());
+            if (in.evict_to_external_storage().has_object_key_prefix()) {
+                out.MutableEvictToExternalStorage()->SetObjectKeyPrefix(in.evict_to_external_storage().object_key_prefix());
+            }
+            return TConclusionStatus::Success();
+        case Ydb::Table::TtlTier::kMoveToTier:
+            if (in.move_to_tier().tier_name().empty()) {
+                return TConclusionStatus::Fail("Missing target tier name");
+            }
+            out.MutableMoveToTier()->SetTierName(in.move_to_tier().tier_name());
+            return TConclusionStatus::Success();
+        case Ydb::Table::TtlTier::ACTION_NOT_SET:
+            return TConclusionStatus::Fail("Tier action is undefined");
+    }
+    return TConclusionStatus::Fail("Tier action is undefined");
+}
+
 }   // namespace
 
 template <typename TTtl>
@@ -729,21 +775,14 @@ bool FillPublicTtlSettingsImpl(Ydb::Table::TtlSettings& out, const TTtl& in, Ydb
                 return bad_request(exprStatus.GetErrorMessage());
             }
 
-            switch (inTier.GetActionCase()) {
-            case NKikimrSchemeOp::TTTLSettings::TTier::ActionCase::kMoveToTier:
-                return bad_request("MoveToTier is not supported by the public TTL API");
-            case NKikimrSchemeOp::TTTLSettings::TTier::ActionCase::kDelete:
-                outTier.mutable_delete_();
-                break;
-            case NKikimrSchemeOp::TTTLSettings::TTier::ActionCase::kEvictToExternalStorage:
-                outTier.mutable_evict_to_external_storage()->set_storage(inTier.GetEvictToExternalStorage().GetStorage());
-                if (inTier.GetEvictToExternalStorage().HasObjectKeyPrefix()) {
-                    outTier.mutable_evict_to_external_storage()->set_object_key_prefix(inTier.GetEvictToExternalStorage().GetObjectKeyPrefix());
+            if constexpr (!std::is_same_v<TTtl, NKikimrSchemeOp::TTTLSettings::TEnabled>) {
+                if (inTier.HasMoveToTier()) {
+                    return bad_request("MoveToTier is supported only for row tables");
                 }
-
-                break;
-            case NKikimrSchemeOp::TTTLSettings::TTier::ActionCase::ACTION_NOT_SET:
-                return bad_request("Undefined tier action");
+            }
+            const auto actionStatus = FillPublicTtlAction(outTier, inTier);
+            if (actionStatus.IsFail()) {
+                return bad_request(actionStatus.GetErrorMessage());
             }
         }
     }
@@ -861,19 +900,14 @@ bool FillSchemeTtlSettingsImpl(TTtl& out, const Ydb::Table::TtlSettings& in, Ydb
                     expressionType = inTier.expression_case();
                 }
 
-                switch (inTier.action_case()) {
-                    case Ydb::Table::TtlTier::kDelete:
-                        outTier->MutableDelete();
-                        break;
-                    case Ydb::Table::TtlTier::kEvictToExternalStorage:
-                        outTier->MutableEvictToExternalStorage()->SetStorage(inTier.evict_to_external_storage().storage());
-                        if (inTier.evict_to_external_storage().has_object_key_prefix()) {
-                            outTier->MutableEvictToExternalStorage()->SetObjectKeyPrefix(inTier.evict_to_external_storage().object_key_prefix());
-                        }
-
-                        break;
-                    case Ydb::Table::TtlTier::ACTION_NOT_SET:
-                        return bad_request("Tier action is undefined");
+                if constexpr (!std::is_same_v<TTtl, NKikimrSchemeOp::TTTLSettings::TEnabled>) {
+                    if (inTier.has_move_to_tier()) {
+                        return unsupported("MoveToTier is supported only for row tables");
+                    }
+                }
+                const auto actionStatus = FillSchemeTtlAction(*outTier, inTier);
+                if (actionStatus.IsFail()) {
+                    return bad_request(actionStatus.GetErrorMessage());
                 }
             }
 

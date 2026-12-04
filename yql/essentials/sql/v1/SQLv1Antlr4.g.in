@@ -969,13 +969,18 @@ table_setting_value:
     | ttl_tier_list ON an_id (AS (SECONDS | MILLISECONDS | MICROSECONDS | NANOSECONDS))?
     | bool_value
     | real
+    | ttl_tier_settings_list
 ;
 
 ttl_tier_list: expr (ttl_tier_action (COMMA expr ttl_tier_action)*)?;
+// A single entry is covered by ttl_tier_list followed by ON above.
+ttl_tier_settings_list: ttl_tier_settings (COMMA ttl_tier_settings)+;
+ttl_tier_settings: expr ttl_tier_action? ON an_id (AS (SECONDS | MILLISECONDS | MICROSECONDS | NANOSECONDS))?;
 // The optional suffix is an object key prefix, not a cluster-qualified object_ref.
 ttl_tier_action:
       TO EXTERNAL DATA SOURCE an_id (DOT an_id)?
     | DELETE
+    | TO an_id
 ;
 
 family_entry: FAMILY an_id family_settings;

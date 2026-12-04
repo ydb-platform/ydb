@@ -4213,6 +4213,8 @@ std::optional<TTtlTierSettings> TTtlTierSettings::FromProto(const Ydb::Table::Tt
             tier.evict_to_external_storage().has_object_key_prefix()
                 ? std::make_optional(tier.evict_to_external_storage().object_key_prefix()) : std::nullopt);
         break;
+    case Ydb::Table::TtlTier::kMoveToTier:
+        return std::nullopt;
     case Ydb::Table::TtlTier::ACTION_NOT_SET:
         return std::nullopt;
     }

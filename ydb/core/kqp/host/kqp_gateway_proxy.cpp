@@ -17,6 +17,7 @@
 #include <ydb/core/tx/columnshard/engines/storage/indexes/min_max/misc/misc.h>
 #include <ydb/core/ydb_convert/table_description.h>
 #include <ydb/core/ydb_convert/column_families.h>
+#include <ydb/core/ydb_convert/table_settings.h>
 #include <ydb/core/ydb_convert/tiers.h>
 #include <ydb/core/ydb_convert/ydb_convert.h>
 #include <ydb/library/formats/arrow/protos/accessor.pb.h>
@@ -821,23 +822,10 @@ bool FillCreateColumnTableDesc(NYql::TKikimrTableMetadataPtr metadata,
 
     if (metadata->TableSettings.TtlSettings.Defined() && metadata->TableSettings.TtlSettings.IsSet()) {
         const auto& inputSettings = metadata->TableSettings.TtlSettings.GetValueSet();
-        auto& resultSettings = *tableDesc.MutableTtlSettings();
-        resultSettings.MutableEnabled()->SetColumnName(inputSettings.ColumnName);
-        for (auto&& tier : inputSettings.Tiers) {
-            auto* tierProto = resultSettings.MutableEnabled()->AddTiers();
-            tierProto->SetApplyAfterSeconds(tier.ApplyAfter.Seconds());
-            if (tier.StorageName) {
-                tierProto->MutableEvictToExternalStorage()->SetStorage(*tier.StorageName);
-                if (tier.ObjectKeyPrefix) {
-                    tierProto->MutableEvictToExternalStorage()->SetObjectKeyPrefix(*tier.ObjectKeyPrefix);
-                }
-            } else {
-                tierProto->MutableDelete();
-            }
-        }
-
-        if (inputSettings.ColumnUnit) {
-            resultSettings.MutableEnabled()->SetColumnUnit(static_cast<NKikimrSchemeOp::TTTLSettings::EUnit>(*inputSettings.ColumnUnit));
+        Ydb::Table::TtlSettings ttl;
+        ConvertTtlSettingsToProto(inputSettings, ttl);
+        if (!NKikimr::FillTtlSettings(*tableDesc.MutableTtlSettings()->MutableEnabled(), ttl, code, error)) {
+            return false;
         }
     }
 

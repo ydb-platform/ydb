@@ -1342,6 +1342,8 @@ bool TCreateTableFormatter::Format(const Ydb::Table::TtlSettings& ttlSettings, T
                             settings.has_object_key_prefix() ? std::make_optional(TString(settings.object_key_prefix())) : std::nullopt);
                         break;
                     }
+                    case Ydb::Table::TtlTier::kMoveToTier:
+                        ythrow TFormatFail(Ydb::StatusIds::UNSUPPORTED, "SHOW CREATE TABLE does not support named tier policies");
                     case Ydb::Table::TtlTier::ACTION_NOT_SET:
                         ythrow TFormatFail(Ydb::StatusIds::INTERNAL_ERROR, "Tier action is undefined");
                 }

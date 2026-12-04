@@ -1246,9 +1246,11 @@ struct TTtlSettings {
         TNodePtr EvictionDelay;
         std::optional<TIdentifier> StorageName;
         std::optional<TIdentifier> ObjectKeyPrefix;
+        std::optional<TIdentifier> TierName;
 
         explicit TTierSettings(TNodePtr evictionDelay, const std::optional<TIdentifier>& storageName = std::nullopt,
-                               const std::optional<TIdentifier>& objectKeyPrefix = std::nullopt);
+                               const std::optional<TIdentifier>& objectKeyPrefix = std::nullopt,
+                               const std::optional<TIdentifier>& tierName = std::nullopt);
     };
 
     TIdentifier ColumnName;

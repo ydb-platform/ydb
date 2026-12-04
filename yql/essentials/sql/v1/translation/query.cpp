@@ -282,6 +282,9 @@ INode::TPtr CreateTableSettings(const TTableSettings& tableSettings, ETableSetti
                 if (tier.StorageName) {
                     tierDesc = L(tierDesc, Q(Y(Q("storageName"), BuildQuotedAtom(tier.StorageName->Pos, tier.StorageName->Name))));
                 }
+                if (tier.TierName) {
+                    tierDesc = L(tierDesc, Q(Y(Q("tierName"), BuildQuotedAtom(tier.TierName->Pos, tier.TierName->Name))));
+                }
                 tiersDesc = L(tiersDesc, Q(tierDesc));
             }
             opts = L(opts, Q(Y(Q("tiers"), Q(tiersDesc))));

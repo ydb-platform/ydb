@@ -2424,6 +2424,7 @@ bool ParseAlterIndexSettingValue(
             parsedValue = to_lower(ctx.Token(value.GetAlt_table_setting_value3().GetRule_integer1().GetToken1()));
             return true;
         case TRule_table_setting_value::kAltTableSettingValue5:
+        case TRule_table_setting_value::kAltTableSettingValue8:
             ctx.Error() << to_upper(id.Name) << " setting does not support ttl value";
             return false;
         case TRule_table_setting_value::kAltTableSettingValue6:

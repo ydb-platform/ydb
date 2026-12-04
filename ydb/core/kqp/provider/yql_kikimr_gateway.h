@@ -571,6 +571,7 @@ struct TTtlSettings {
         TDuration ApplyAfter;
         std::optional<TString> StorageName;
         std::optional<TString> ObjectKeyPrefix;
+        std::optional<TString> TierName;
     };
 
     TString ColumnName;

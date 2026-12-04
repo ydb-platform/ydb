@@ -2993,23 +2993,19 @@ private:
                 if (needIndent) {
                     NewLine();
                     PushCurrentIndent();
-                    Visit(tierList.GetRule_expr1());
-                    VisitTtlTierAction(tierList.GetBlock2().GetRule_ttl_tier_action1());
+                    VisitTtlTier(tierList.GetRule_expr1(), &tierList.GetBlock2().GetRule_ttl_tier_action1());
 
                     for (const auto& tierEntry : tierList.GetBlock2().GetBlock2()) {
                         Visit(tierEntry.GetToken1()); // comma
                         NewLine();
-                        Visit(tierEntry.GetRule_expr2());
-                        VisitTtlTierAction(tierEntry.GetRule_ttl_tier_action3());
+                        VisitTtlTier(tierEntry.GetRule_expr2(), &tierEntry.GetRule_ttl_tier_action3());
                     }
 
                     PopCurrentIndent();
                     NewLine();
                 } else {
-                    Visit(tierList.GetRule_expr1());
-                    if (tierList.HasBlock2()) {
-                        VisitTtlTierAction(tierList.GetBlock2().GetRule_ttl_tier_action1());
-                    }
+                    VisitTtlTier(tierList.GetRule_expr1(), tierList.HasBlock2()
+                        ? &tierList.GetBlock2().GetRule_ttl_tier_action1() : nullptr);
                 }
 
                 VisitKeyword(ttlSettings.GetToken2());
@@ -3019,8 +3015,38 @@ private:
                     VisitKeyword(ttlSettings.GetBlock4().GetToken2());
                 }
             } break;
+            case TRule_table_setting_value::kAltTableSettingValue8: {
+                const auto& list = msg.GetAlt_table_setting_value8().GetRule_ttl_tier_settings_list1();
+                NewLine();
+                PushCurrentIndent();
+                VisitTtlTierSettings(list.GetRule_ttl_tier_settings1());
+                for (const auto& entry : list.GetBlock2()) {
+                    Visit(entry.GetToken1()); // comma
+                    NewLine();
+                    VisitTtlTierSettings(entry.GetRule_ttl_tier_settings2());
+                }
+                PopCurrentIndent();
+            } break;
             default:
                 VisitAllFields(TRule_table_setting_value::GetDescriptor(), msg);
+        }
+    }
+
+    void VisitTtlTier(const TRule_expr& interval, const TRule_ttl_tier_action* action) {
+        Visit(interval);
+        if (action) {
+            VisitTtlTierAction(*action);
+        }
+    }
+
+    void VisitTtlTierSettings(const TRule_ttl_tier_settings& settings) {
+        VisitTtlTier(settings.GetRule_expr1(), settings.HasBlock2()
+            ? &settings.GetBlock2().GetRule_ttl_tier_action1() : nullptr);
+        VisitKeyword(settings.GetToken3()); // ON
+        Visit(settings.GetRule_an_id4());
+        if (settings.HasBlock5()) {
+            VisitKeyword(settings.GetBlock5().GetToken1()); // AS
+            VisitKeyword(settings.GetBlock5().GetToken2());
         }
     }
 
@@ -3041,6 +3067,11 @@ private:
             case TRule_ttl_tier_action::kAltTtlTierAction2:
                 // | DELETE
                 VisitKeyword(msg.GetAlt_ttl_tier_action2().GetToken1());
+                break;
+            case TRule_ttl_tier_action::kAltTtlTierAction3:
+                // | TO an_id
+                VisitKeyword(msg.GetAlt_ttl_tier_action3().GetToken1());
+                Visit(msg.GetAlt_ttl_tier_action3().GetRule_an_id2());
                 break;
             case TRule_ttl_tier_action::ALT_NOT_SET:
                 YQL_ENSURE(false, "Unreachable");

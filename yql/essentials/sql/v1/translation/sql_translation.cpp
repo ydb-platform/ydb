@@ -2487,19 +2487,45 @@ bool FillTieringInterval(const TRule_expr& from, TNodePtr& tieringInterval, TSql
     return true;
 }
 
-bool FillTierAction(const TRule_ttl_tier_action& from, std::optional<TIdentifier>& storageName, std::optional<TIdentifier>& objectKeyPrefix, TTranslation& txc) {
+bool FillTierAction(const TRule_ttl_tier_action& from, TTtlSettings::TTierSettings& tier, TTranslation& txc) {
     switch (from.GetAltCase()) {
         case TRule_ttl_tier_action::kAltTtlTierAction1:
-            storageName = IdEx(from.GetAlt_ttl_tier_action1().GetRule_an_id5(), txc);
+            tier.StorageName = IdEx(from.GetAlt_ttl_tier_action1().GetRule_an_id5(), txc);
             if (from.GetAlt_ttl_tier_action1().HasBlock6()) {
-                objectKeyPrefix = IdEx(from.GetAlt_ttl_tier_action1().GetBlock6().GetRule_an_id2(), txc);
+                tier.ObjectKeyPrefix = IdEx(from.GetAlt_ttl_tier_action1().GetBlock6().GetRule_an_id2(), txc);
             }
             break;
         case TRule_ttl_tier_action::kAltTtlTierAction2:
-            storageName.reset();
+            break;
+        case TRule_ttl_tier_action::kAltTtlTierAction3:
+            tier.TierName = IdEx(from.GetAlt_ttl_tier_action3().GetRule_an_id2(), txc);
             break;
         case TRule_ttl_tier_action::ALT_NOT_SET:
             YQL_ENSURE(false, "Unreachable");
+    }
+    return true;
+}
+
+bool FillTtlTier(const TRule_expr& interval, const TRule_ttl_tier_action* action,
+        std::vector<TTtlSettings::TTierSettings>& tiers, TSqlExpression& expr, TContext& ctx, TTranslation& txc) {
+    TNodePtr intervalExpr;
+    if (!FillTieringInterval(interval, intervalExpr, expr, ctx)) {
+        return false;
+    }
+    TTtlSettings::TTierSettings tier(std::move(intervalExpr));
+    if (action && !FillTierAction(*action, tier, txc)) {
+        return false;
+    }
+    tiers.push_back(std::move(tier));
+    return true;
+}
+
+bool FillTtlColumnUnit(const TToken& token, TMaybe<TTtlSettings::EUnit>& columnUnit, TContext& ctx) {
+    const TString unit = to_lower(ctx.Token(token));
+    columnUnit.ConstructInPlace();
+    if (!TryFromString<TTtlSettings::EUnit>(unit, *columnUnit)) {
+        ctx.Error(ctx.TokenPosition(token)) << "Invalid unit: " << unit;
+        return false;
     }
     return true;
 }
@@ -2511,47 +2537,70 @@ bool StoreTtlSettings(const TRule_table_setting_value& from, TResetableSetting<T
             auto columnName = IdEx(from.GetAlt_table_setting_value5().GetRule_an_id3(), txc);
             auto tiersLiteral = from.GetAlt_table_setting_value5().GetRule_ttl_tier_list1();
 
-            TNodePtr firstInterval;
-            if (!FillTieringInterval(tiersLiteral.GetRule_expr1(), firstInterval, expr, ctx)) {
+            std::vector<TTtlSettings::TTierSettings> tiers;
+            const auto* firstAction = tiersLiteral.HasBlock2()
+                ? &tiersLiteral.GetBlock2().GetRule_ttl_tier_action1() : nullptr;
+            if (!FillTtlTier(tiersLiteral.GetRule_expr1(), firstAction, tiers, expr, ctx, txc)) {
                 return false;
             }
-
-            std::vector<TTtlSettings::TTierSettings> tiers;
-            if (!tiersLiteral.HasBlock2()) {
-                tiers.emplace_back(firstInterval);
-            } else {
-                std::optional<TIdentifier> firstStorageName;
-                std::optional<TIdentifier> firstObjectKeyPrefix;
-                if (!FillTierAction(tiersLiteral.GetBlock2().GetRule_ttl_tier_action1(), firstStorageName, firstObjectKeyPrefix, txc)) {
-                    return false;
-                }
-                tiers.emplace_back(firstInterval, firstStorageName, firstObjectKeyPrefix);
-
+            if (tiersLiteral.HasBlock2()) {
                 for (const auto& tierLiteral : tiersLiteral.GetBlock2().GetBlock2()) {
-                    TNodePtr intervalExpr;
-                    if (!FillTieringInterval(tierLiteral.GetRule_expr2(), intervalExpr, expr, ctx)) {
+                    if (!FillTtlTier(tierLiteral.GetRule_expr2(), &tierLiteral.GetRule_ttl_tier_action3(), tiers, expr, ctx, txc)) {
                         return false;
                     }
-                    std::optional<TIdentifier> storageName;
-                    std::optional<TIdentifier> objectKeyPrefix;
-                    if (!FillTierAction(tierLiteral.GetRule_ttl_tier_action3(), storageName, objectKeyPrefix, txc)) {
-                        return false;
-                    }
-                    tiers.emplace_back(intervalExpr, storageName, objectKeyPrefix);
                 }
             }
 
             TMaybe<TTtlSettings::EUnit> columnUnit;
-            if (from.GetAlt_table_setting_value5().HasBlock4()) {
-                const TString unit = to_lower(ctx.Token(from.GetAlt_table_setting_value5().GetBlock4().GetToken2()));
-                columnUnit.ConstructInPlace();
-                if (!TryFromString<TTtlSettings::EUnit>(unit, *columnUnit)) {
-                    ctx.Error(ctx.TokenPosition(from.GetAlt_table_setting_value5().GetBlock4().GetToken2())) << "Invalid unit: " << unit;
+            if (from.GetAlt_table_setting_value5().HasBlock4()
+                    && !FillTtlColumnUnit(from.GetAlt_table_setting_value5().GetBlock4().GetToken2(), columnUnit, ctx)) {
+                return false;
+            }
+
+            to.Set(TTtlSettings(columnName, tiers, columnUnit));
+            break;
+        }
+        case TRule_table_setting_value::kAltTableSettingValue8: {
+            const auto& list = from.GetAlt_table_setting_value8().GetRule_ttl_tier_settings_list1();
+            std::optional<TIdentifier> columnName;
+            TMaybe<TTtlSettings::EUnit> columnUnit;
+            std::vector<TTtlSettings::TTierSettings> tiers;
+
+            const auto appendTier = [&](const TRule_ttl_tier_settings& settings) {
+                const auto tierColumn = IdEx(settings.GetRule_an_id4(), txc);
+                TMaybe<TTtlSettings::EUnit> tierUnit;
+                if (settings.HasBlock5() && !FillTtlColumnUnit(settings.GetBlock5().GetToken2(), tierUnit, ctx)) {
+                    return false;
+                }
+                if (!columnName) {
+                    columnName = tierColumn;
+                    columnUnit = tierUnit;
+                } else {
+                    if (columnName->Name != tierColumn.Name) {
+                        ctx.Error(tierColumn.Pos) << "TTL columns must be the same for all tiers: "
+                            << columnName->Name << " != " << tierColumn.Name;
+                        return false;
+                    }
+                    if (columnUnit.Defined() != tierUnit.Defined()
+                            || (columnUnit && *columnUnit != *tierUnit)) {
+                        ctx.Error(tierColumn.Pos) << "TTL column units must be the same for all tiers";
+                        return false;
+                    }
+                }
+                const auto* action = settings.HasBlock2() ? &settings.GetBlock2().GetRule_ttl_tier_action1() : nullptr;
+                return FillTtlTier(settings.GetRule_expr1(), action, tiers, expr, ctx, txc);
+            };
+
+            if (!appendTier(list.GetRule_ttl_tier_settings1())) {
+                return false;
+            }
+            for (const auto& entry : list.GetBlock2()) {
+                if (!appendTier(entry.GetRule_ttl_tier_settings2())) {
                     return false;
                 }
             }
 
-            to.Set(TTtlSettings(columnName, tiers, columnUnit));
+            to.Set(TTtlSettings(*columnName, tiers, columnUnit));
             break;
         }
         default:

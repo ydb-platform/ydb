@@ -916,6 +916,11 @@ message ValueSinceUnixEpochModeSettings {
     uint32 expire_after_seconds = 3;
 }
 
+message MoveToTierSettings {
+    // Name of a named cold tier configured for the row table.
+    string tier_name = 1;
+}
+
 message TtlTier {
     oneof expression {
         DateTypeColumnModeSettings date_type_column = 1;
@@ -925,6 +930,7 @@ message TtlTier {
     oneof action {
         google.protobuf.Empty delete = 3;
         EvictionToExternalStorageSettings evict_to_external_storage = 4;
+        MoveToTierSettings move_to_tier = 5;
     }
 }
 

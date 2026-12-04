@@ -480,6 +480,54 @@ TFuture<IKikimrGateway::TGenericResult> IKikimrGateway::CreatePath(const TString
 }
 
 
+namespace {
+
+bool ParseTtlTier(const NNodes::TCoNameValueTupleList& node, TTtlSettings::TTier& tier, TString& error) {
+    using namespace NNodes;
+
+    for (const auto& field : node) {
+        const auto name = field.Name().Value();
+        std::optional<TString>* target = nullptr;
+        if (name == "storageName") {
+            target = &tier.StorageName;
+        } else if (name == "objectKeyPrefix") {
+            target = &tier.ObjectKeyPrefix;
+        } else if (name == "tierName") {
+            target = &tier.TierName;
+        } else if (name == "evictionDelay") {
+            YQL_ENSURE(field.Value().Maybe<TCoInterval>());
+            const auto value = FromString<i64>(field.Value().Cast<TCoInterval>().Literal().Value());
+            if (value < 0) {
+                error = "Interval value cannot be negative";
+                return false;
+            }
+            tier.ApplyAfter = TDuration::FromValue(value);
+            continue;
+        } else {
+            error = TStringBuilder() << "Unknown field: " << name;
+            return false;
+        }
+        YQL_ENSURE(field.Value().Maybe<TCoAtom>());
+        *target = field.Value().Cast<TCoAtom>().StringValue();
+    }
+
+    if (tier.TierName && tier.TierName->empty()) {
+        error = "Missing tier name";
+        return false;
+    }
+    if (tier.TierName && (tier.StorageName || tier.ObjectKeyPrefix)) {
+        error = "A TTL action cannot target both a named tier and an external data source";
+        return false;
+    }
+    if (tier.ObjectKeyPrefix && !tier.StorageName) {
+        error = "An object key prefix requires an external data source";
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
 bool TTtlSettings::TryParse(const NNodes::TCoNameValueTupleList& node, TTtlSettings& settings, TString& error) {
     using namespace NNodes;
 
@@ -494,34 +542,12 @@ bool TTtlSettings::TryParse(const NNodes::TCoNameValueTupleList& node, TTtlSetti
 
             for (size_t i = 0; i < listNode.Size(); ++i) {
                 auto tierNode = listNode.Item(i);
-
-                std::optional<TString> storageName;
-                std::optional<TString> objectKeyPrefix;
-                TDuration evictionDelay;
                 YQL_ENSURE(tierNode.Maybe<TCoNameValueTupleList>());
-                for (const auto& tierField : tierNode.Cast<TCoNameValueTupleList>()) {
-                    auto tierFieldName = tierField.Name().Value();
-                    if (tierFieldName == "storageName") {
-                        YQL_ENSURE(tierField.Value().Maybe<TCoAtom>());
-                        storageName = tierField.Value().Cast<TCoAtom>().StringValue();
-                    } else if (tierFieldName == "objectKeyPrefix") {
-                        YQL_ENSURE(tierField.Value().Maybe<TCoAtom>());
-                        objectKeyPrefix = tierField.Value().Cast<TCoAtom>().StringValue();
-                    } else if (tierFieldName == "evictionDelay") {
-                        YQL_ENSURE(tierField.Value().Maybe<TCoInterval>());
-                        auto value = FromString<i64>(tierField.Value().Cast<TCoInterval>().Literal().Value());
-                        if (value < 0) {
-                            error = "Interval value cannot be negative";
-                            return false;
-                        }
-                        evictionDelay = TDuration::FromValue(value);
-                    } else {
-                        error = TStringBuilder() << "Unknown field: " << tierFieldName;
-                        return false;
-                    }
+                TTier tier;
+                if (!ParseTtlTier(tierNode.Cast<TCoNameValueTupleList>(), tier, error)) {
+                    return false;
                 }
-
-                settings.Tiers.emplace_back(evictionDelay, storageName, objectKeyPrefix);
+                settings.Tiers.push_back(std::move(tier));
             }
         } else if (name == "columnUnit") {
             YQL_ENSURE(field.Value().Maybe<TCoAtom>());
@@ -729,7 +755,9 @@ void ConvertTtlSettingsToProto(const NYql::TTtlSettings& settings, Ydb::Table::T
             expr.set_column_unit(static_cast<Ydb::Table::ValueSinceUnixEpochModeSettings::Unit>(*settings.ColumnUnit));
             expr.set_expire_after_seconds(tier.ApplyAfter.Seconds());
         }
-        if (tier.StorageName) {
+        if (tier.TierName) {
+            outTier->mutable_move_to_tier()->set_tier_name(*tier.TierName);
+        } else if (tier.StorageName) {
             outTier->mutable_evict_to_external_storage()->set_storage(*tier.StorageName);
             if (tier.ObjectKeyPrefix) {
                 outTier->mutable_evict_to_external_storage()->set_object_key_prefix(*tier.ObjectKeyPrefix);

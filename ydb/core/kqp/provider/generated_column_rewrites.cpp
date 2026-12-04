@@ -1,8 +1,9 @@
 #include "generated_column_rewrites.h"
 
+#include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/core/yql_opt_utils.h>
 
-#include <util/string/builder.h>
+#include <util/string/cast.h>
 
 namespace NYql {
 namespace {
@@ -10,6 +11,8 @@ namespace {
 using TStatus = IGraphTransformer::TStatus;
 
 constexpr TStringBuf ChooseMembers = "KqpGeneratedChooseMembers";
+constexpr TStringBuf StructMembers = "KqpGeneratedStructMembers";
+constexpr TStringBuf GatherMembers = "KqpGeneratedGatherMembers";
 constexpr TStringBuf ListFromTuple = "KqpGeneratedListFromTuple";
 
 bool IsAtom(const TAstNode& node, TStringBuf value) {
@@ -27,6 +30,12 @@ TStringBuf GeneratedBinding(const TAstNode& node) {
     }
     if (IsAtom(*symbol.GetChild(1), "ChooseMembers")) {
         return ChooseMembers;
+    }
+    if (IsAtom(*symbol.GetChild(1), "StructMembers")) {
+        return StructMembers;
+    }
+    if (IsAtom(*symbol.GetChild(1), "GatherMembers")) {
+        return GatherMembers;
     }
     if (IsAtom(*symbol.GetChild(1), "ListFromTuple")) {
         return ListFromTuple;
@@ -76,6 +85,34 @@ TExprNode::TPtr MakeTupleList(const TExprNode::TPtr& input, const TTypeAnnotatio
         }
     }
     return ctx.NewCallable(pos, "AsList", std::move(items));
+}
+
+TExprNode::TPtr MakeStructMemberList(const TExprNode::TPtr& input, const TTypeAnnotationNode& type,
+    bool gather, TExprContext& ctx)
+{
+    const auto pos = input->Pos();
+    TExprNode::TListType items;
+    if (!gather) {
+        auto* list = ctx.MakeType<TListExprType>(ctx.MakeType<TDataExprType>(EDataSlot::String));
+        items.push_back(ExpandType(pos, *list, ctx));
+    }
+
+    if (type.GetKind() == ETypeAnnotationKind::Struct) {
+        for (const auto* field : type.Cast<TStructExprType>()->GetItems()) {
+            auto name = ctx.NewAtom(pos, field->GetName());
+            auto key = ctx.NewCallable(pos, "String", {name});
+            if (gather) {
+                auto value = ctx.NewCallable(pos, "Member", {input, std::move(name)});
+                items.push_back(ctx.NewList(pos, {std::move(key), std::move(value)}));
+            } else {
+                items.push_back(std::move(key));
+            }
+        }
+    } else if (type.GetKind() != ETypeAnnotationKind::Null) {
+        ctx.AddError(TIssue(ctx.GetPosition(pos), gather ? "GatherMembers expects a struct" : "StructMembers expects a struct"));
+        return {};
+    }
+    return ctx.NewCallable(pos, gather ? "AsList" : "List", std::move(items));
 }
 
 TExprNode::TPtr ChooseStructMembers(const TExprNode::TPtr& input, const TTypeAnnotationNode& type,
@@ -160,25 +197,33 @@ TAstParseResult RewriteGeneratedColumnBindings(const TAstParseResult& ast) {
 
 std::optional<TStatus> AnnotateGeneratedColumnBuiltin(const TExprNode& node, TExprNode::TPtr& output, TExprContext& ctx) {
     const bool choose = node.IsCallable(ChooseMembers);
-    if (!choose && !node.IsCallable(ListFromTuple)) {
+    const bool names = node.IsCallable(StructMembers);
+    const bool gather = node.IsCallable(GatherMembers);
+    if (!choose && !names && !gather && !node.IsCallable(ListFromTuple)) {
         return std::nullopt;
     }
 
-    const TStringBuf name = choose ? "ChooseMembers" : "ListFromTuple";
     if (node.ChildrenSize() != (choose ? 2 : 1) || !node.Head().GetTypeAnn()) {
-        ctx.AddError(TIssue(ctx.GetPosition(node.Pos()), TStringBuilder() << "Invalid arguments to " << name));
+        ctx.AddError(TIssue(ctx.GetPosition(node.Pos()), "Invalid arguments to generated column builtin"));
         return TStatus::Error;
     }
 
     const auto type = node.Head().GetTypeAnn();
     const auto pos = node.Pos();
+    if (names) {
+        output = MakeStructMemberList(node.HeadPtr(), *RemoveOptionalType(type), false, ctx);
+        return output ? TStatus::Repeat : TStatus::Error;
+    }
     if (type->GetKind() == ETypeAnnotationKind::Null) {
-        output = node.HeadPtr();
+        output = gather ? ctx.NewCallable(pos, "EmptyList", {}) : node.HeadPtr();
         return TStatus::Repeat;
     }
 
     const auto expand = [&](const TExprNode::TPtr& value, const TTypeAnnotationNode& type) {
-        return choose ? ChooseStructMembers(value, type, node.Tail(), ctx) : MakeTupleList(value, type, ctx);
+        if (choose) {
+            return ChooseStructMembers(value, type, node.Tail(), ctx);
+        }
+        return gather ? MakeStructMemberList(value, type, true, ctx) : MakeTupleList(value, type, ctx);
     };
 
     if (type->GetKind() == ETypeAnnotationKind::Optional) {

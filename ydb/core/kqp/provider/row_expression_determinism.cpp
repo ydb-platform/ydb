@@ -61,7 +61,7 @@ bool IsReviewedCallable(const TExprNode& node) {
         "AddTimezone", "RemoveTimezone", "TimezoneId",
 
         // Optional values, casts and type descriptors
-        "If", "IfStrict", "IfPresent", "Exists", "Coalesce", "NullIf", "Just", "Nothing", "Null", "Void",
+        "If", "IfStrict", "IfPresent", "Exists", "Coalesce", "NullIf", "Just", "AsOptional", "Nothing", "Null", "Void",
         "SafeCast", "StrictCast", "BitCast", "Convert", "Decimal", "DataType", "PgType", "NullType", "VoidType",
         "OptionalType", "ListType", "DictType", "TupleType", "StructType", "VariantType", "CallableType", "ResourceType",
         "TypeOf", "ListItemType", "DictKeyType", "DictPayloadType", "OptionalItemType", "TupleElementType",
@@ -70,18 +70,19 @@ bool IsReviewedCallable(const TExprNode& node) {
         // Constructors, projections and local collections
         "AsTuple", "AsStruct", "AsStructUnordered", "AsList", "AsListMayWarn", "AsListStrict", "List",
         "AsDict", "AsDictMayWarn",
-        "AsDictStrict", "Dict", "EmptyList", "EmptyDict", "AsSet", "AsSetMayWarn", "AsSetStrict",
+        "AsDictStrict", "Dict", "ToDict", "EmptyList", "EmptyDict", "AsSet", "AsSetMayWarn", "AsSetStrict",
         "Member", "Nth", "SqlAccess",
-        "Variant", "VariantItem", "SqlVariantItem", "Guess", "Visit", "AsTagged", "Untag",
+        "Variant", "AsVariant", "VariantItem", "SqlVariantItem", "Way", "Guess", "Visit", "AsTagged", "Untag",
         "AddMember", "ReplaceMember", "RemoveMember", "ForceRemoveMember", "StructMembers", "StructUnion",
-        "StructIntersection", "KqpGeneratedChooseMembers", "KqpGeneratedListFromTuple", "Length", "HasItems",
+        "StructIntersection", "StructDifference", "StructSymmetricDifference", "KqpGeneratedChooseMembers",
+        "KqpGeneratedStructMembers", "KqpGeneratedGatherMembers", "KqpGeneratedListFromTuple", "Length", "HasItems",
         "Lookup", "Contains",
         "SqlBetween", "SqlIn", "ListMap", "ListFlatMap", "ListFilter", "Map", "FlatMap", "Filter",
         "ListSum", "ListAvg", "ListMin", "ListMax", "ListAny", "ListAll", "ListHas", "ListConcat",
         "ListFold", "ListFold1", "ListFoldMap", "ListFold1Map", "ListHead", "ListLast", "ListReverse",
         "ListSkip", "ListTake", "ListSort", "ListTopSort", "ListTopSortAsc", "ListTopSortDesc",
         "ListTakeWhile", "ListSkipWhile", "ListTakeWhileInclusive",
-        "ListSkipWhileInclusive", "ListFromRange", "ListExtract", "ListZip", "ListZipAll", "ListEnumerate",
+        "ListSkipWhileInclusive", "ListFromRange", "ListExtract", "ListZip", "ListZipAll", "ListEnumerate", "Enumerate",
         "ListCollect", "ListNotNull", "ListFlatten", "ListUniqStable", "ListExtend", "ListExtendStrict", "ListUnionAll",
         "Append", "Prepend", "ToList", "ToOptional", "StablePickle",
 
@@ -122,14 +123,14 @@ bool HasDefaultUdfConfiguration(const TExprNode& node) {
     });
 }
 
-bool IsJsonType(const TTypeAnnotationNode* type) {
+bool HasDataSlot(const TTypeAnnotationNode* type, EDataSlot slot) {
     if (!type) {
         return false;
     }
 
     type = RemoveOptionalType(type);
     return type->GetKind() == ETypeAnnotationKind::Data
-        && type->Cast<TDataExprType>()->GetSlot() == EDataSlot::Json;
+        && type->Cast<TDataExprType>()->GetSlot() == slot;
 }
 
 const TTypeAnnotationNode* GetFirstUdfArgumentType(const TExprNode& udf) {
@@ -173,23 +174,27 @@ const TExprNode* GetDeferredUdfArgument(const TExprNode& call, TStringBuf name) 
 bool IsReviewedUdf(const TExprNode& node, TStringBuf name) {
     static const THashSet<TStringBuf> methods = {
         "String.AsciiToLower", "String.AsciiToUpper", "String.Strip", "String.Reverse", "String.AsciiContainsIgnoreCase",
+        "String.AsciiEqualsIgnoreCase", "String.AsciiStartsWithIgnoreCase", "String.ReplaceAll",
+        "String.HexEncode", "String.Base64Encode",
         "Unicode.ToLower", "Unicode.ToUpper", "Unicode.GetLength", "Unicode.Reverse",
-        "Digest.Crc32c", "Digest.Sha256", "Digest.Md5Hex", "Digest.CityHash",
+        "Digest.Crc32c", "Digest.Sha1", "Digest.Sha256", "Digest.Sha512", "Digest.Md5Hex", "Digest.Md5Raw",
+        "Digest.CityHash", "Digest.FarmHashFingerprint64",
         "Math.IsFinite", "Math.IsNaN", "Math.IsInf", "Math.Sqrt", "Math.Abs", "Math.Floor", "Math.Ceil",
         "DateTime2.ToSeconds", "DateTime2.ToMilliseconds", "DateTime2.ToMicroseconds",
         "DateTime2.GetYear", "DateTime2.GetMonth", "DateTime2.GetDayOfMonth",
+        "DateTime2.GetHour", "DateTime2.GetDayOfWeek", "DateTime2.GetWeekOfYear", "DateTime2.GetWeekOfYearIso8601",
         "Re2.IsValidRegexp",
         "Json2.Parse", "Json2.SqlExists", "Json2.JsonDocumentSqlExists", "Json2.DoubleAsJsonNode",
         "Json2.Utf8AsJsonNode", "Json2.BoolAsJsonNode", "Json2.JsonAsJsonNode",
         "Yson2.Lookup", "Yson2.Options", "Yson2.IsDict", "Yson2.IsList", "Yson2.IsEntity",
         "Yson2.IsString", "Yson2.IsBool", "Yson2.IsInt64", "Yson2.IsUint64", "Yson2.IsDouble",
         "Yson2.TryAsInt64", "Yson2.TryAsString", "Yson2.TryAsBool",
-        "Yson2.TryAsUint64", "Yson2.TryAsDouble", "Yson2.TryAsUtf8",
+        "Yson2.TryAsUint64", "Yson2.TryAsDouble", "Yson2.TryAsUtf8", "Yson2.TryAsList", "Yson2.TryAsDict",
     };
 
     if (name == "Yson2.ParseJson") {
         // The Json overload parses input already validated by the same JSON reader.
-        return IsJsonType(GetFirstUdfArgumentType(node));
+        return HasDataSlot(GetFirstUdfArgumentType(node), EDataSlot::Json);
     }
     if (name == "DateTime2.Split") {
         // Timezone conversion can move narrow dates outside the supported range.
@@ -309,8 +314,15 @@ TStringBuf JsonErrorOperation(const TExprNode& node) {
         if (HasErrorHandler(node, TCoJsonQuery::idx_OnError)) {
             return "JSON_QUERY ERROR ON ERROR";
         }
-        if (node.GetTypeAnn() && JsonQueryVariablesMayBeNonFinite(node)) {
-            return "JSON_QUERY PASSING can produce non-finite numbers";
+        if (node.GetTypeAnn()) {
+            const auto& json = *node.Child(TCoJsonQuery::idx_Json);
+            // FromBytes validates the binary number index.
+            if (HasDataSlot(json.GetTypeAnn(), EDataSlot::JsonDocument) && !json.IsCallable("FromBytes")) {
+                return "JSON_QUERY on unchecked JsonDocument can produce non-finite numbers";
+            }
+            if (JsonQueryVariablesMayBeNonFinite(node)) {
+                return "JSON_QUERY PASSING can produce non-finite numbers";
+            }
         }
     }
 
@@ -463,7 +475,13 @@ private:
         while (CanContinue()) {
             callee = &UnwrapCallee(*callee);
             if (!callee->IsArgument()) {
-                return callee->IsLambda() || callee->IsCallable("Udf");
+                if (callee->IsLambda() || callee->IsCallable("Udf")) {
+                    return true;
+                }
+                // A direct application can produce a closure over its arguments.
+                return callee->IsCallable("Apply") && callee->ChildrenSize()
+                    && callee->Head().IsLambda() && callee->Head().ChildrenSize() == 2
+                    && callee->Head().Tail().IsLambda();
             }
 
             const auto [binder, index] = FindBinder(*callee, *useScope);
@@ -565,7 +583,7 @@ TRowExpressionFinding TRowExpressionTypeChecks::CheckCallable(const TExprNode& c
     const auto name = call.Head().Content();
     const auto* argument = GetDeferredUdfArgument(call, name);
     const auto* type = argument ? argument->GetTypeAnn().Get() : nullptr;
-    if (!(name == "Yson2.ParseJson" ? IsJsonType(type) : IsPlainDateType(type))) {
+    if (!(name == "Yson2.ParseJson" ? HasDataSlot(type, EDataSlot::Json) : IsPlainDateType(type))) {
         return {EResult::Unknown, &call, TStringBuilder() << "UDF " << name};
     }
 

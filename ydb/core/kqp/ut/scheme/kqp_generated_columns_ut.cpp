@@ -1478,6 +1478,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             {"CAST(ListLength(ListSampleN(AsList(k, a), 1ul)) AS Int32)", "ListSampleN"},
             {"CAST(ListLength(ListShuffle(AsList(k, a))) AS Int32)", "ListShuffle"},
             {"CAST(ListSum(ListMap(AsList(k, a), ($x) -> { RETURN RandomNumber($x); })) AS Int32)", "RandomNumber"},
+            {"CAST(ListIndexOf(AsList(k, k + 1), CAST(RandomNumber(k) AS Int32)) AS Int32)", "RandomNumber"},
             {"CAST(UnknownModule::Score(RandomNumber(k)) AS Int32)", "RandomNumber"},
         };
 
@@ -2145,6 +2146,128 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             [2;#;#;#;#;[%false];#;#;#;[18446744073709551615u];#;#];
             [3;#;#;#;#;[%false];#;#;#;#;["1.5"];#]
         ])");
+    }
+
+    Y_UNIT_TEST_TWIN(GeneratedTimestampChecksImplicitConversionAtCreate, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        const auto makeTable = [&](TStringBuf name, TStringBuf expression) -> TString {
+            return TStringBuilder() << "CREATE TABLE " << name << R"((
+                k Uint64 NOT NULL,
+                g Timestamp GENERATED ALWAYS AS ()" << expression << ") " << mode << R"(,
+                PRIMARY KEY (k)
+            );)";
+        };
+        TTestFixture fixture(makeTable("TestTable", "CAST(k AS Timestamp)"),
+            "INSERT INTO TestTable (k) VALUES (42ul);");
+        fixture.Check("SELECT k, CAST(g AS Uint64) FROM TestTable;", "[[42u;[42u]]]");
+        fixture.Rejects(makeTable("ImplicitTimestamp", "k"), "Unsafe timestamp cast restricted from SQL v1");
+    }
+
+    Y_UNIT_TEST_TWIN(GeneratedStructAndCollectionFunctionsAreRowLocal, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        const TString ddl = TStringBuilder() << R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL, v Int32,
+                first_member String GENERATED ALWAYS AS (
+                    ListHead(StructMembers(Just(AsStruct(k AS id, v AS value))))
+                ) )" << mode << R"(,
+                gather_count Uint64 GENERATED ALWAYS AS (
+                    ListLength(GatherMembers(AsStruct(k AS id, k+1 AS other)))
+                ) )" << mode << R"(,
+                difference Int32 GENERATED ALWAYS AS (
+                    StructDifference(AsStruct(k AS id, v AS value), AsStruct(k AS excluded)).id
+                ) )" << mode << R"(,
+                symmetric_difference Int32 GENERATED ALWAYS AS (
+                    StructSymmetricDifference(AsStruct(k AS id, v AS value), AsStruct(k AS id, k+1 AS other)).other
+                ) )" << mode << R"(,
+                optional_value Int32 GENERATED ALWAYS AS (AsOptional(v)) )" << mode << R"(,
+                tag Utf8 GENERATED ALWAYS AS (Way(AsVariant(k, 'entry'))) )" << mode << R"(,
+                item_index Uint64 GENERATED ALWAYS AS (ListIndexOf(AsList(k,k+1),v)) )" << mode << R"(,
+                set_count Uint64 GENERATED ALWAYS AS (DictLength(ToSet(AsList(k,k,k+1)))) )" << mode << R"(,
+                dict_count Uint64 GENERATED ALWAYS AS (
+                    DictLength(ToDict(AsList(AsTuple(k,1),AsTuple(k+1,2))))
+                ) )" << mode << R"(,
+                PRIMARY KEY (k)
+            );
+        )";
+        TTestFixture fixture(ddl, "INSERT INTO TestTable (k,v) VALUES (1,2),(2,NULL);");
+        fixture.Check(R"(
+            SELECT k, first_member, gather_count, difference, symmetric_difference, optional_value,
+                tag, item_index, set_count, dict_count FROM TestTable ORDER BY k;
+        )", R"([[1;["id"];[2u];[1];[2];[2];["entry"];[1u];[2u];[2u]];
+                 [2;["id"];[2u];[2];[3];#;["entry"];#;[2u];[2u]]])");
+    }
+
+    Y_UNIT_TEST_TWIN(GeneratedStringAndDigestFunctionsAreRowLocal, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        const TString ddl = TStringBuilder() << R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL, s String,
+                equals_ignore_case Bool GENERATED ALWAYS AS (String::AsciiEqualsIgnoreCase(s,'abc')) )" << mode << R"(,
+                starts_ignore_case Bool GENERATED ALWAYS AS (String::AsciiStartsWithIgnoreCase(s,'ab')) )" << mode << R"(,
+                replaced String GENERATED ALWAYS AS (String::ReplaceAll(s,'A','x')) )" << mode << R"(,
+                hex String GENERATED ALWAYS AS (String::HexEncode(s)) )" << mode << R"(,
+                base64 String GENERATED ALWAYS AS (String::Base64Encode(s)) )" << mode << R"(,
+                md5 String GENERATED ALWAYS AS (Digest::Md5Raw(s)) )" << mode << R"(,
+                sha1 String GENERATED ALWAYS AS (Digest::Sha1(s)) )" << mode << R"(,
+                sha512 String GENERATED ALWAYS AS (Digest::Sha512(s)) )" << mode << R"(,
+                fingerprint Uint64 GENERATED ALWAYS AS (Digest::FarmHashFingerprint64(s)) )" << mode << R"(,
+                PRIMARY KEY (k)
+            );
+        )";
+        TTestFixture fixture(ddl, "INSERT INTO TestTable (k,s) VALUES (1,'ABC'),(2,'z');");
+        fixture.Check(R"(
+            SELECT k, equals_ignore_case, starts_ignore_case, replaced, hex, base64,
+                md5 = Digest::Md5Raw(s), sha1 = Digest::Sha1(s), sha512 = Digest::Sha512(s),
+                fingerprint = Digest::FarmHashFingerprint64(s) FROM TestTable ORDER BY k;
+        )", R"([[1;[%true];[%true];["xBC"];["414243"];["QUJD"];[%true];[%true];[%true];[%true]];
+                 [2;[%false];[%false];["z"];["7A"];["eg=="];[%true];[%true];[%true];[%true]]])");
+    }
+
+    Y_UNIT_TEST_TWIN(GeneratedDateAndYsonFunctionsAreRowLocal, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        const TString ddl = TStringBuilder() << R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL, ts Timestamp, doc Json,
+                hour_of_day Uint8 GENERATED ALWAYS AS (DateTime::GetHour(ts)) )" << mode << R"(,
+                weekday Uint8 GENERATED ALWAYS AS (DateTime::GetDayOfWeek(ts)) )" << mode << R"(,
+                week Uint8 GENERATED ALWAYS AS (DateTime::GetWeekOfYear(ts)) )" << mode << R"(,
+                list_size Uint64 GENERATED ALWAYS AS (ListLength(Yson::TryAsList(Yson2::ParseJson(doc)))) )" << mode << R"(,
+                dict_size Uint64 GENERATED ALWAYS AS (DictLength(Yson::TryAsDict(Yson2::ParseJson(doc)))) )" << mode << R"(,
+                PRIMARY KEY (k)
+            );
+        )";
+        TTestFixture fixture(ddl, R"(
+            INSERT INTO TestTable (k,ts,doc) VALUES
+                (1,Timestamp('2001-02-03T04:05:06Z'),Json('[1,2]')),
+                (2,NULL,Json(@@{"a":1}@@)),(3,NULL,Json('42'));
+        )");
+        fixture.Check("SELECT k, hour_of_day, weekday, week, list_size, dict_size FROM TestTable ORDER BY k;",
+            "[[1;[4u];[6u];[5u];[2u];#];[2;#;#;#;#;[1u]];[3;#;#;#;#;#]]");
+    }
+
+    Y_UNIT_TEST_TWIN(JsonQueryChecksBinaryDocumentInput, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        const TString ddl = TStringBuilder() << R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL, doc JsonDocument,
+                g JsonDocument GENERATED ALWAYS AS (JSON_QUERY(doc, '$' NULL ON ERROR)) )" << mode << R"(,
+                PRIMARY KEY (k)
+            );
+        )";
+        CheckGeneratedColumnRejected(ddl, "JSON_QUERY on unchecked JsonDocument can produce non-finite numbers");
+
+        const TString checkedDdl = TStringBuilder() << R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL, doc JsonDocument,
+                g JsonDocument GENERATED ALWAYS AS (
+                    JSON_QUERY(YQL::FromBytes(ToBytes(doc), AsAtom('JsonDocument')), '$' NULL ON ERROR)
+                ) )" << mode << R"(,
+                PRIMARY KEY (k)
+            );
+        )";
+        TTestFixture fixture(checkedDdl, "INSERT INTO TestTable (k,doc) VALUES (1,JsonDocument('[1]')),(2,NULL);");
+        fixture.Check("SELECT k, CAST(g AS String) FROM TestTable ORDER BY k;", R"([[1;["[1]"]];[2;#]])");
     }
 
     Y_UNIT_TEST_TWIN(JsonQueryRejectsPotentiallyNonFinitePassingValues, Stored) {

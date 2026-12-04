@@ -547,14 +547,16 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         vdisk.InitFull();
         auto* pdisk = testCtx.GetPDisk();
         pdisk->PDiskThread.StopSync();
-        // Pair legacy and DDisk requests in every queue.
-        for (const bool isDDisk : {false, true}) {
+        enum class EClient { DDisk, VDisk, FullSyncSpool };
+        for (const auto client : {EClient::DDisk, EClient::VDisk, EClient::FullSyncSpool}) {
             for (ui64 queue = 1; queue <= 5; ++queue) {
-                const ui64 cookie = queue + (isDDisk ? 0 : 10);
+                const ui64 cookie = queue + 10 * static_cast<ui64>(client);
                 if (queue <= 2) {
                     NPDisk::TEvChunkReserve ev(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound, 1);
                     UNIT_ASSERT(!ev.IsDDisk);
-                    ev.IsDDisk = isDDisk;
+                    UNIT_ASSERT(!ev.ReplyOnStop);
+                    ev.IsDDisk = client == EClient::DDisk;
+                    ev.ReplyOnStop = client == EClient::FullSyncSpool;
                     auto* request = pdisk->ReqCreator.CreateFromEv<NPDisk::TChunkReserve>(ev, testCtx.Sender, cookie);
                     if (queue == 1) {
                         pdisk->InputRequest(request);
@@ -564,7 +566,9 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
                 } else {
                     NPDisk::TEvChunkForget ev(vdisk.PDiskParams->Owner,
                         vdisk.PDiskParams->OwnerRound, TVector<ui32>{123});
-                    ev.IsDDisk = isDDisk;
+                    UNIT_ASSERT(!ev.ReplyOnStop);
+                    ev.IsDDisk = client == EClient::DDisk;
+                    ev.ReplyOnStop = client == EClient::FullSyncSpool;
                     auto* request = pdisk->ReqCreator.CreateFromEv<NPDisk::TChunkForget>(ev, testCtx.Sender, cookie);
                     if (queue == 3) {
                         pdisk->InputRequest(request);
@@ -592,7 +596,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             UNIT_ASSERT_C(replies.insert(handle->Cookie).second, "duplicate terminal reply");
             UNIT_ASSERT_VALUES_EQUAL(reserve ? reserve->Status : forget->Status, NKikimrProto::CORRUPTED);
         }
-        UNIT_ASSERT(replies == std::set<ui64>({1, 2, 3, 4, 5}));
+        UNIT_ASSERT(replies == std::set<ui64>({1, 2, 3, 4, 5, 21, 22, 23, 24, 25}));
     }
 
     Y_UNIT_TEST(ChunkForgetTransitionalRejectionsPreserveStateAndSeverity) {

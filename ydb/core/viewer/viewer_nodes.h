@@ -146,6 +146,7 @@ class TJsonNodes : public TViewerPipeClient {
     bool RestrictToDatabaseNodes = false; // the filter by RestrictedNodeIds is required, even if the set is empty
     std::unordered_set<TNodeId> FilterNodeIds;
     bool FilterByNodeIds = false; // the filter by FilterNodeIds is required, even if the set is empty
+    bool StorageFilterNotApplied = false; // the filter by database pools, storage pools or groups was dropped
     std::unordered_set<ui32> FilterGroupIds;
     std::optional<std::size_t> Offset;
     std::optional<std::size_t> Limit;
@@ -2560,7 +2561,7 @@ public:
             if (databaseResolved) {
                 // The nodes are not limited to the database, and nothing else in the response tells it.
                 // A database that was not resolved has a problem of its own and an empty list.
-                AddProblem("filter-not-applied");
+                StorageFilterNotApplied = true;
             }
             FilterStorageStage = GetStorageStageWithoutPools();
         }
@@ -2580,7 +2581,7 @@ public:
             } else {
                 AddProblem("bsc-storage-pools-no-data");
                 if (!FilterStoragePools.empty()) {
-                    AddProblem("filter-not-applied");
+                    StorageFilterNotApplied = true;
                 }
                 FilterStorageStage = GetStorageStageWithoutPools();
             }
@@ -2599,7 +2600,7 @@ public:
                 FilterStorageStage = EFilterStorageStage::VSlots;
             } else {
                 AddProblem("bsc-storage-groups-no-data");
-                AddProblem("filter-not-applied");
+                StorageFilterNotApplied = true;
                 FilterStorageStage = GetStorageStageWithoutPools();
             }
         }
@@ -2636,7 +2637,7 @@ public:
             } else {
                 AddProblem("bsc-storage-slots-no-data");
                 if (!FilterGroupIds.empty()) {
-                    AddProblem("filter-not-applied");
+                    StorageFilterNotApplied = true;
                 }
             }
             FilterStorageStage = EFilterStorageStage::None;
@@ -3675,8 +3676,8 @@ public:
     void ReplyAndPassAway() override {
         AddEvent("ReplyAndPassAway");
         ApplyEverything();
-        if (!NodeView.empty()) {
-            if (NeedFilter || !PreFilterDone() || FilterStorageStage != EFilterStorageStage::None) {
+        if (FoundNodes != 0) {
+            if (NeedFilter || !PreFilterDone() || FilterStorageStage != EFilterStorageStage::None || StorageFilterNotApplied) {
                 AddProblem("filter-not-applied");
             }
             if (NeedGroup) {

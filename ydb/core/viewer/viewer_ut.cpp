@@ -6343,6 +6343,10 @@ Y_UNIT_TEST_SUITE(Viewer) {
                 CheckNodesStorageFilterCase(runtime, vslotsResponses, vslotsAvailable,
                     TStringBuilder() << fields << filter << "&node_id=" << secondNodeId,
                     vslotsAvailable ? noNodeIds : std::vector<TNodeId>{secondNodeId}, true, true);
+                // A node that does not exist leaves no nodes: nothing is reported as not applied for an empty list.
+                CheckNodesStorageFilterCase(runtime, vslotsResponses, vslotsAvailable,
+                    TStringBuilder() << fields << filter << "&node_id=" << (nodeWithoutVSlotsId + 1000),
+                    noNodeIds, true, false);
             }
             // The storage nodes of a database are the nodes of its storage pools, whether disks are requested or not:
             // requesting VSlots for the disks must not replace the pool filter of the database.

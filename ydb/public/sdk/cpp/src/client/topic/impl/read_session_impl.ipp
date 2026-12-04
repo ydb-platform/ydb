@@ -3892,6 +3892,8 @@ void TDeferredActions<UseMigrationProtocol>::DeferDestroyDecompressionInfos(std:
 
 template<bool UseMigrationProtocol>
 void TDeferredActions<UseMigrationProtocol>::DoActions() {
+    // Before StartExecutorTasks(): a synchronous handler executor runs user code there.
+    ScheduleMetricsFlush();
     Read();
     DirectRead();
     DirectReadScheduleCallback();
@@ -3903,7 +3905,6 @@ void TDeferredActions<UseMigrationProtocol>::DoActions() {
     StartSessions();
     OnUserRetrievedEvent();
     DestroyDecompressionInfos();
-    ScheduleMetricsFlush();
 }
 
 template<bool UseMigrationProtocol>

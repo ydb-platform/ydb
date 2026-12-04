@@ -11,12 +11,13 @@ namespace NObs = NObservability;
 
 namespace {
 
-// Shared by all readers and stopped only at process exit, so a flush never stops its own thread.
+// Shared by all readers and intentionally never destroyed: a flush never stops its own thread,
+// and readers owned by static objects can still schedule flushes during static destruction.
 IExecutor& GetMetricsExecutor() {
-    static const IExecutor::TPtr executor = [] {
-        auto executor = CreateThreadPoolExecutor(1);
-        executor->Start();
-        return executor;
+    static IExecutor* const executor = [] {
+        auto* executor = new IExecutor::TPtr(CreateThreadPoolExecutor(1));
+        (*executor)->Start();
+        return executor->get();
     }();
     return *executor;
 }
@@ -104,6 +105,8 @@ std::shared_ptr<TReaderMetrics> TReaderMetrics::Create(
     if (!settings.WithoutConsumer_) {
         labels.emplace(std::string(NObs::MetricLabel::kConsumer), settings.ConsumerName_);
     }
+    // Start the thread here, so that a failure is reported to the caller and not from a callback.
+    GetMetricsExecutor();
     return std::make_shared<TReaderMetrics>(std::move(registry), std::move(labels));
 }
 

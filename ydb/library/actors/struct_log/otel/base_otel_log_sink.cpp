@@ -231,8 +231,8 @@ void TBaseOtelLogSink::RemoveActiveRequest(ui64 requestId) {
     {
         std::lock_guard<std::mutex> lock(ActiveRequestsMutex);
         ActiveRequests.erase(requestId);
-        AutoFlushOnCompleteRequest = false;
         shouldAutoFlush = AutoFlushOnCompleteRequest;
+        AutoFlushOnCompleteRequest = false;
     }
 
     if (shouldAutoFlush) {

@@ -182,10 +182,9 @@ public:
         const TTableInfo::TPtr tableInfo = context.SS->Tables.at(txState->TargetPathId);
         tableInfo->AlterVersion += 1;
 
-        for(auto& column: tableInfo->Columns) {
-            if (txState->BuildColumnId && (column.first != txState->BuildColumnId
-                || !txState->BuildIndexOutcome || !txState->BuildIndexOutcome->HasApplyColumn()))
-            {
+        const bool applyColumn = txState->BuildIndexOutcome && txState->BuildIndexOutcome->HasApplyColumn();
+        for (auto& column : tableInfo->Columns) {
+            if (txState->BuildColumnId && (column.first != txState->BuildColumnId || !applyColumn)) {
                 continue;
             }
             if (column.second.IsDropped())

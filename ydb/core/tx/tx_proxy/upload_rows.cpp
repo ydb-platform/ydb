@@ -46,12 +46,7 @@ public:
                 break;
         }
 
-        if (columnBuild) {
-            ColumnBuild = columnBuild;
-            UpsertIfExists = true;
-            DisableChangeCollection = true;
-        }
-
+        ColumnBuild = columnBuild;
         Backoff = backoff;
     }
 
@@ -149,7 +144,7 @@ IActor* CreateUploadColumnBuild(const TActorId& sender,
         std::move(types),
         std::move(rows),
         NACLib::TUserContextBuilder().Build(),
-        EUploadRowsMode::Normal,
+        EUploadRowsMode::UpsertIfExists,
         true /*writeToPrivateTable*/,
         true /*writeToIndexImplTable*/,
         true /*disableChangeCollection*/,

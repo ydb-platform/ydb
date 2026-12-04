@@ -592,11 +592,12 @@ private:
             }
         }
 
-        if (ColumnBuild && (!ColumnBuild->BuildId || !ColumnBuild->ColumnId
-            || isColumnTable || ValueColumnPositions.size() != 1
-            || ValueColumnPositions.front().ColId != ColumnBuild->ColumnId))
-        {
-            return TConclusionStatus::Fail("Generated-column build target changed");
+        if (ColumnBuild) {
+            const bool matchesValueColumns = ValueColumnPositions.size() == 1
+                && ValueColumnPositions.front().ColId == ColumnBuild->ColumnId;
+            if (!ColumnBuild->BuildId || !ColumnBuild->ColumnId || isColumnTable || !matchesValueColumns) {
+                return TConclusionStatus::Fail("Generated-column build target changed");
+            }
         }
 
         std::unordered_set<std::string_view> UpdatingValueColumns;

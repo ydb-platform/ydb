@@ -48,12 +48,12 @@ ISubOperation::TPtr CreateBuildColumn(TOperationId opId, const TTxTransaction& t
         *outTx.MutableLockGuard() = tx.GetLockGuard();
         outTx.SetInternal(tx.GetInternal());
 
-        auto& snapshot = *outTx.MutableInitiateBuildIndexMainTable();
-        snapshot.SetTableName(tablePath.LeafName());
+        auto& initiate = *outTx.MutableInitiateBuildIndexMainTable();
+        initiate.SetTableName(tablePath.LeafName());
         if (generated) {
             Y_ENSURE(op.GetBuildIndexId() && columns[0].GetColumnId());
-            snapshot.SetBuildIndexId(op.GetBuildIndexId());
-            snapshot.SetBuildColumnId(columns[0].GetColumnId());
+            initiate.SetBuildIndexId(op.GetBuildIndexId());
+            initiate.SetBuildColumnId(columns[0].GetColumnId());
         }
 
         return CreateInitializeBuildIndexMainTable(opId, outTx);

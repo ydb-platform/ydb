@@ -211,9 +211,11 @@ struct TIndexBuildInfo: public TSimpleRefCount<TIndexBuildInfo> {
             } else {
                 setting->mutable_default_from_literal()->CopyFrom(DefaultFromLiteral);
             }
+
             if (DefaultFromExpression) {
                 *setting->mutable_default_from_expression() = *DefaultFromExpression;
             }
+
             setting->SetNotNull(NotNull);
             setting->SetFamily(FamilyName);
         }
@@ -594,14 +596,15 @@ public:
         TString familyName = row.template GetValue<Schema::BuildColumnOperationSettings::FamilyName>();
         TString defaultFromSequence = row.template GetValueOrDefault<Schema::BuildColumnOperationSettings::DefaultFromSequence>(TString{});
         bool bitReverseSequenceValue = row.template GetValueOrDefault<Schema::BuildColumnOperationSettings::BitReverseSequenceValue>(false);
-        auto& back = BuildColumns.emplace_back(columnName, defaultFromLiteral, notNull, familyName);
-        back.ColumnId = row.template GetValueOrDefault<Schema::BuildColumnOperationSettings::BuildColumnId>();
-        back.DefaultFromSequence = defaultFromSequence;
+        auto& column = BuildColumns.emplace_back(columnName, defaultFromLiteral, notNull, familyName);
+        column.ColumnId = row.template GetValueOrDefault<Schema::BuildColumnOperationSettings::BuildColumnId>();
+        column.DefaultFromSequence = defaultFromSequence;
+        column.BitReverseSequenceValue = bitReverseSequenceValue;
+
         const auto expression = row.template GetValueOrDefault<Schema::BuildColumnOperationSettings::DefaultFromExpression>(TString{});
         if (!expression.empty()) {
-            Y_ENSURE(back.DefaultFromExpression.ConstructInPlace().ParseFromString(expression));
+            Y_ENSURE(column.DefaultFromExpression.ConstructInPlace().ParseFromString(expression));
         }
-        back.BitReverseSequenceValue = bitReverseSequenceValue;
     }
 
     template<class TRowSetType>

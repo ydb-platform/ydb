@@ -106,22 +106,43 @@ bool TUserTable::ResetTableSchemaVersion()
     return false;
 }
 
-bool TUserTable::FinishColumnBuilding(ui32 columnId, ui64 buildIndexId, bool apply) {
+void TUserTable::InitiateGeneratedColumnBuild(ui32 columnId, ui64 buildIndexId) {
+    Y_ENSURE(buildIndexId);
+    auto& column = Columns.at(columnId);
+    Y_ENSURE(column.IsBuildInProgress);
+    Y_ENSURE(!column.BuildIndexId || column.BuildIndexId == buildIndexId);
+    column.BuildIndexId = buildIndexId;
+
+    NKikimrSchemeOp::TTableDescription schema;
+    GetSchema(schema);
+    for (auto& columnDescription : *schema.MutableColumns()) {
+        if (columnDescription.GetId() == columnId) {
+            columnDescription.SetBuildIndexId(buildIndexId);
+        }
+    }
+    SetSchema(schema);
+}
+
+bool TUserTable::FinishColumnBuilding() {
+    return FinishColumnBuilding(0, 0, EColumnBuildOutcome::Apply);
+}
+
+bool TUserTable::FinishColumnBuilding(ui32 columnId, ui64 buildIndexId, EColumnBuildOutcome outcome) {
     NKikimrSchemeOp::TTableDescription schema;
     GetSchema(schema);
 
     bool changed = false;
-    for (auto& column : *schema.MutableColumns()) {
-        if (column.GetBuildIndexId() != buildIndexId || (columnId && column.GetId() != columnId)) {
+    for (auto& columnDescription : *schema.MutableColumns()) {
+        if (columnDescription.GetBuildIndexId() != buildIndexId || (columnId && columnDescription.GetId() != columnId)) {
             continue;
         }
         if (columnId) {
-            column.ClearBuildIndexId();
+            columnDescription.ClearBuildIndexId();
             Columns.at(columnId).BuildIndexId = 0;
         }
-        if (apply && column.GetIsBuildInProgress()) {
-            Columns.at(column.GetId()).IsBuildInProgress = false;
-            column.SetIsBuildInProgress(false);
+        if (outcome == EColumnBuildOutcome::Apply && columnDescription.GetIsBuildInProgress()) {
+            Columns.at(columnDescription.GetId()).IsBuildInProgress = false;
+            columnDescription.SetIsBuildInProgress(false);
             changed = true;
         }
     }

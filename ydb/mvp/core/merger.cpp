@@ -6,6 +6,8 @@
 #include "filter.h"
 #include <library/cpp/string_utils/quote/quote.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT EService::MVP
+
 using namespace NMVP;
 
 void NMVP::JoinJsonValues(NJson::TJsonValue& output, NJson::TJsonValue input) {
@@ -158,7 +160,7 @@ public:
                 peerState.ParseStartTime = ctx.Now();
                 StartMap(peer, std::move(peer.ParsedDocument), ctx);
             } else {
-                YDB_LOG_DEBUG_CTX_COMP(ctx, EService::MVP, "Requesting",
+                YDB_LOG_DEBUG_CTX(ctx, "Requesting",
                     {"peerURL", peer.URL});
                 NHttp::THttpOutgoingRequestPtr httpRequest = new NHttp::THttpOutgoingRequest(peer.Method, peer.URL, "HTTP", "1.1");
                 httpRequest->Set<&NHttp::THttpRequest::Accept>("*/*");
@@ -274,7 +276,7 @@ public:
                     OnMapDone(ctx);
                 }
             }
-            YDB_LOG_DEBUG_CTX_COMP(ctx, EService::MVP, "",
+            YDB_LOG_DEBUG_CTX(ctx, "",
                 {"log", log});
             ++ReceivedResponses;
             if (ReceivedResponses == Peers.size()) {
@@ -302,7 +304,7 @@ public:
 
     void OnMapDone(const NActors::TActorContext& ctx) {
         --MapsToGo;
-        YDB_LOG_DEBUG_CTX_COMP(ctx, EService::MVP, "Map done (step / maps to go)",
+        YDB_LOG_DEBUG_CTX(ctx, "Map done (step / maps to go)",
             {"stepPlus1", Step + 1},
             {"rulesSize", Rules.size()},
             {"mapsToGo", MapsToGo});
@@ -318,7 +320,7 @@ public:
         const TJsonMergePeer& peer(event->Get()->Peer);
         TPeerState& peerState(PeerState[&peer]);
         peerState.ParseTime = ctx.Now() - peerState.ParseStartTime;
-        YDB_LOG_DEBUG_CTX_COMP(ctx, EService::MVP, "Parse done ms",
+        YDB_LOG_DEBUG_CTX(ctx, "Parse done ms",
             {"peerStateParseTimeMilliSeconds", peerState.ParseTime.MilliSeconds()},
             {"peerName", peer.GetName()});
 
@@ -354,7 +356,7 @@ public:
             const TJsonMergePeer& peer(*itPeerState->second);
             TPeerState& peerState(PeerState[&peer]);
             peerState.MapTime = ctx.Now() - peerState.MapStartTime;
-            YDB_LOG_DEBUG_CTX_COMP(ctx, EService::MVP, "Map done ms",
+            YDB_LOG_DEBUG_CTX(ctx, "Map done ms",
                 {"peerStateMapTimeMilliSeconds", peerState.MapTime.MilliSeconds()},
                 {"peerName", peer.GetName()});
             if (!event->Get()->Error.empty()) {
@@ -381,7 +383,7 @@ public:
             const TJsonMergePeer& peer(*itPeerState->second);
             TPeerState& peerState(PeerState[&peer]);
             peerState.ReduceTime = ctx.Now() - peerState.ReduceStartTime;
-            YDB_LOG_DEBUG_CTX_COMP(ctx, EService::MVP, "Reducer done ms",
+            YDB_LOG_DEBUG_CTX(ctx, "Reducer done ms",
                 {"peerStateReduceTimeMilliSeconds", peerState.ReduceTime.MilliSeconds()},
                 {"peerName", peer.GetName()});
             if (!event->Get()->Error.empty()) {
@@ -397,7 +399,7 @@ public:
                 ++Requests;
             }
         } else {
-            YDB_LOG_DEBUG_CTX_COMP(ctx, EService::MVP, "Reducer done (step ",
+            YDB_LOG_DEBUG_CTX(ctx, "Reducer done (step ",
                 {"stepPlus1", Step + 1},
                 {"rulesSize", Rules.size()});
             TJsonMergeContextPtr filterContext = event->Get()->Context; // we reuse reducer context for filter
@@ -418,7 +420,7 @@ public:
             const TJsonMergePeer& peer(*itPeerState->second);
             TPeerState& peerState(PeerState[&peer]);
             peerState.FilterTime = ctx.Now() - peerState.FilterStartTime;
-            YDB_LOG_DEBUG_CTX_COMP(ctx, EService::MVP, "Filter done ms",
+            YDB_LOG_DEBUG_CTX(ctx, "Filter done ms",
                 {"peerStateFilterTimeMilliSeconds", peerState.FilterTime.MilliSeconds()},
                 {"peerName", peer.GetName()});
             if (!event->Get()->Error.empty()) {
@@ -443,7 +445,7 @@ public:
             }
             ContextPeer.erase(itPeerState);
         } else {
-            YDB_LOG_DEBUG_CTX_COMP(ctx, EService::MVP, "Filter done (step ",
+            YDB_LOG_DEBUG_CTX(ctx, "Filter done (step ",
                 {"stepPlus1", Step + 1},
                 {"rulesSize", Rules.size()});
             ++Step;
@@ -515,12 +517,12 @@ public:
                     TInstant now(TInstant::Now());
                     TString body(NJson::WriteJson(Result, false));
                     Response = Request->CreateResponseOK(body, "application/json; charset=utf-8");
-                    YDB_LOG_DEBUG_CTX_COMP(ctx, EService::MVP, "Renderer lag ms",
+                    YDB_LOG_DEBUG_CTX(ctx, "Renderer lag ms",
                         {"lagMs", (TInstant::Now() - now).MilliSeconds()});
                 }
             }
             ctx.Send(IncomingConnectionId, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(Response));
-            YDB_LOG_DEBUG_CTX_COMP(ctx, EService::MVP, "Response",
+            YDB_LOG_DEBUG_CTX(ctx, "Response",
                 {"responseBodySize", Response->Body.size()},
                 {"lagMilliSeconds", (ctx.Now() - TimeOfLastResponse).MilliSeconds()},
                 {"totalTimeMilliSeconds", (ctx.Now() - TimeOfRequest).MilliSeconds()});

@@ -5,6 +5,8 @@
 
 #include <util/string/builder.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT EService::MVP
+
 namespace NMVP {
 
 TMvpTokenator* TMvpTokenator::CreateTokenator(const NMvp::TTokensConfig& tokensConfig,  const NActors::TActorId& httpProxy) {
@@ -72,7 +74,7 @@ void TMvpTokenator::HandlePeriodic() {
 
 void TMvpTokenator::Handle(TEvPrivate::TEvRefreshToken::TPtr event) {
     TString name = event->Get()->Name;
-    YDB_LOG_DEBUG_COMP(EService::MVP, "Refreshing token",
+    YDB_LOG_DEBUG("Refreshing token",
         {"logPrefix", GetLogPrefix()},
         {"name", name});
     const NMvp::TOAuth2Exchange* tokenExchangeInfo = TokenConfigs.GetOAuth2ExchangeConfig(name);
@@ -95,7 +97,7 @@ void TMvpTokenator::Handle(TEvPrivate::TEvRefreshToken::TPtr event) {
         UpdateStaticCredentialsToken(staticCredentialsInfo);
         return;
     }
-    YDB_LOG_ERROR_COMP(EService::MVP, "Token not found",
+    YDB_LOG_ERROR("Token not found",
         {"logPrefix", GetLogPrefix()},
         {"name", name});
 }
@@ -103,7 +105,7 @@ void TMvpTokenator::Handle(TEvPrivate::TEvRefreshToken::TPtr event) {
 void TMvpTokenator::Handle(TEvPrivate::TEvUpdateIamTokenYandex::TPtr event) {
     TDuration refreshPeriod = SUCCESS_REFRESH_PERIOD;
     if (event->Get()->Status.Ok()) {
-        YDB_LOG_DEBUG_COMP(EService::MVP, "Updating token",
+        YDB_LOG_DEBUG("Updating token",
             {"logPrefix", GetLogPrefix()},
             {"evName", event->Get()->Name},
             {"evResponseSubject", event->Get()->Response.subject()});
@@ -112,7 +114,7 @@ void TMvpTokenator::Handle(TEvPrivate::TEvUpdateIamTokenYandex::TPtr event) {
             Tokens[event->Get()->Name] = "Bearer " + std::move(event->Get()->Response.iam_token());
         }
     } else {
-        YDB_LOG_ERROR_COMP(EService::MVP, "Error refreshing token",
+        YDB_LOG_ERROR("Error refreshing token",
             {"logPrefix", GetLogPrefix()},
             {"evName", event->Get()->Name},
             {"status", event->Get()->Status.GRpcStatusCode},
@@ -129,7 +131,7 @@ void TMvpTokenator::Handle(TEvPrivate::TEvUpdateIamTokenNebius::TPtr event) {
         if (responseRefresh > 0) {
             refreshPeriod = TDuration::Seconds(responseRefresh);
         }
-        YDB_LOG_DEBUG_COMP(EService::MVP, "Updating token",
+        YDB_LOG_DEBUG("Updating token",
             {"logPrefix", GetLogPrefix()},
             {"evName", event->Get()->Name});
         {
@@ -137,7 +139,7 @@ void TMvpTokenator::Handle(TEvPrivate::TEvUpdateIamTokenNebius::TPtr event) {
             Tokens[event->Get()->Name] = "Bearer " + std::move(event->Get()->Response.access_token());
         }
     } else {
-        YDB_LOG_ERROR_COMP(EService::MVP, "Error refreshing token",
+        YDB_LOG_ERROR("Error refreshing token",
             {"logPrefix", GetLogPrefix()},
             {"evName", event->Get()->Name},
             {"status", event->Get()->Status.GRpcStatusCode},
@@ -150,7 +152,7 @@ void TMvpTokenator::Handle(TEvPrivate::TEvUpdateIamTokenNebius::TPtr event) {
 void TMvpTokenator::Handle(TEvPrivate::TEvUpdateStaticCredentialsToken::TPtr event) {
     TDuration refreshPeriod = SUCCESS_REFRESH_PERIOD;
     if (event->Get()->Status.Ok() && event->Get()->Response.operation().has_result()) {
-        YDB_LOG_DEBUG_COMP(EService::MVP, "Updating token",
+        YDB_LOG_DEBUG("Updating token",
             {"logPrefix", GetLogPrefix()},
             {"evName", event->Get()->Name});
         {
@@ -168,7 +170,7 @@ void TMvpTokenator::Handle(TEvPrivate::TEvUpdateStaticCredentialsToken::TPtr eve
                 error += " " + issue.DebugString();
             }
         }
-        YDB_LOG_ERROR_COMP(EService::MVP, "Error refreshing token",
+        YDB_LOG_ERROR("Error refreshing token",
             {"logPrefix", GetLogPrefix()},
             {"evName", event->Get()->Name},
             {"error", error});
@@ -222,7 +224,7 @@ void TMvpTokenator::Handle(NHttp::TEvHttpProxy::TEvHttpIncomingResponse::TPtr ev
     TStringBuilder requestInfo;
     requestInfo << "host " << request->Host << ", url: " << request->URL;
     if (httpRequstsIt == HttpRequestNames.end()) {
-        YDB_LOG_ERROR_COMP(EService::MVP, "Unknown http",
+        YDB_LOG_ERROR("Unknown http",
             {"logPrefix", GetLogPrefix()},
             {"request", requestInfo});
         return;
@@ -236,15 +238,15 @@ void TMvpTokenator::Handle(NHttp::TEvHttpProxy::TEvHttpIncomingResponse::TPtr ev
             if (NJson::ReadJsonTree(response->Body, &JsonConfig, &jsonValue)) {
                 auto jsonValueMap = jsonValue.GetMap();
                 if (auto it = jsonValueMap.find("access_token"); it == jsonValueMap.end()) {
-                    YDB_LOG_ERROR_COMP(EService::MVP, "Result doesn't contain access_token",
+                    YDB_LOG_ERROR("Result doesn't contain access_token",
                         {"logPrefix", GetLogPrefix()},
                         {"request", requestInfo});
                 } else if (TString ticket = it->second.GetStringSafe(); ticket.empty()) {
-                    YDB_LOG_ERROR_COMP(EService::MVP, "Got empty ticket",
+                    YDB_LOG_ERROR("Got empty ticket",
                         {"logPrefix", GetLogPrefix()},
                         {"request", requestInfo});
                 } else {
-                    YDB_LOG_DEBUG_COMP(EService::MVP, "Updating metadata token",
+                    YDB_LOG_DEBUG("Updating metadata token",
                         {"logPrefix", GetLogPrefix()});
                     {
                         auto guard = Guard(TokensLock);
@@ -252,7 +254,7 @@ void TMvpTokenator::Handle(NHttp::TEvHttpProxy::TEvHttpIncomingResponse::TPtr ev
                     }
                 }
                 if (auto it = jsonValueMap.find("expires_in"); it == jsonValueMap.end()) {
-                    YDB_LOG_ERROR_COMP(EService::MVP, "Result doesn't contain expires_in",
+                    YDB_LOG_ERROR("Result doesn't contain expires_in",
                         {"logPrefix", GetLogPrefix()},
                         {"request", requestInfo});
                     refreshPeriod = ERROR_REFRESH_PERIOD;
@@ -261,14 +263,14 @@ void TMvpTokenator::Handle(NHttp::TEvHttpProxy::TEvHttpIncomingResponse::TPtr ev
                 }
             }
         } else {
-            YDB_LOG_ERROR_COMP(EService::MVP, "Error refreshing metadata token",
+            YDB_LOG_ERROR("Error refreshing metadata token",
                 {"logPrefix", GetLogPrefix()},
                 {"status", response->Status},
                 {"error", response->Message});
             refreshPeriod = ERROR_REFRESH_PERIOD;
         }
     } else {
-        YDB_LOG_ERROR_COMP(EService::MVP, "Error refreshing metadata token",
+        YDB_LOG_ERROR("Error refreshing metadata token",
             {"logPrefix", GetLogPrefix()},
             {"error", event->Get()->Error});
         refreshPeriod = ERROR_REFRESH_PERIOD;
@@ -280,7 +282,7 @@ void TMvpTokenator::Handle(NHttp::TEvHttpProxy::TEvHttpIncomingResponse::TPtr ev
 void TMvpTokenator::UpdateOAuth2ExchangeToken(const NMvp::TOAuth2Exchange* tokenExchangeInfo) {
     TString endpoint = tokenExchangeInfo->GetTokenEndpoint();
     if (endpoint.empty()) {
-        YDB_LOG_ERROR_COMP(EService::MVP, "Token endpoint is empty for token",
+        YDB_LOG_ERROR("Token endpoint is empty for token",
             {"logPrefix", GetLogPrefix()},
             {"tokenExchangeInfoName", tokenExchangeInfo->GetName()});
         RefreshQueue.push({TInstant::Now() + ERROR_REFRESH_PERIOD, tokenExchangeInfo->GetName()});
@@ -290,7 +292,7 @@ void TMvpTokenator::UpdateOAuth2ExchangeToken(const NMvp::TOAuth2Exchange* token
     TOAuth2ExchangeData prepared;
     TString error;
     if (!TryBuildOAuth2ExchangeData(tokenExchangeInfo, prepared, error)) {
-        YDB_LOG_ERROR_COMP(EService::MVP, "",
+        YDB_LOG_ERROR("",
             {"logPrefix", GetLogPrefix()},
             {"error", error});
         RefreshQueue.push({TInstant::Now() + ERROR_REFRESH_PERIOD, tokenExchangeInfo->GetName()});
@@ -299,7 +301,7 @@ void TMvpTokenator::UpdateOAuth2ExchangeToken(const NMvp::TOAuth2Exchange* token
 
     if (TokenConfigs.AccessServiceType == NMvp::yandex_v2) {
         if (prepared.SubjectToken.empty()) {
-            YDB_LOG_ERROR_COMP(EService::MVP, "Failed to build JWT for yandex_v2 oauth2_token_exchange token",
+            YDB_LOG_ERROR("Failed to build JWT for yandex_v2 oauth2_token_exchange token",
                 {"logPrefix", GetLogPrefix()},
                 {"tokenExchangeInfoName", tokenExchangeInfo->GetName()});
             RefreshQueue.push({TInstant::Now() + ERROR_REFRESH_PERIOD, tokenExchangeInfo->GetName()});
@@ -353,7 +355,7 @@ void TMvpTokenator::UpdateOAuth2ExchangeToken(const NMvp::TOAuth2Exchange* token
         return;
     }
 
-    YDB_LOG_ERROR_COMP(EService::MVP, "Unsupported access service type for oauth2_token_exchange token",
+    YDB_LOG_ERROR("Unsupported access service type for oauth2_token_exchange token",
         {"logPrefix", GetLogPrefix()},
         {"tokenExchangeInfoName", tokenExchangeInfo->GetName()});
     RefreshQueue.push({TInstant::Now() + ERROR_REFRESH_PERIOD, tokenExchangeInfo->GetName()});

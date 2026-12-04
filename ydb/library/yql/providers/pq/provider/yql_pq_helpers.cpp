@@ -6,6 +6,8 @@
 #include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/utils/log/log.h>
 
+#include <util/generic/hash_set.h>
+
 namespace NYql {
 
 using namespace NNodes;
@@ -40,6 +42,21 @@ bool EnsureWatermarkExpr(const TPosition pos, TCoArgument arg, TExprBase body, T
 }
 
 }   // anonymous namespace
+
+std::pair<TString, TString> AdjustDatabaseAndTopicPaths(const TString& requestedDatabase, const TString& requestedPath) {
+    static const THashSet<TStringBuf> needToAdjustPaths = {
+        "/Root/logbroker-federation/",
+        "/logbroker-federation/",
+    };
+
+    if (needToAdjustPaths.contains(requestedDatabase)) {
+        auto pos = requestedPath.find('/');
+        Y_ENSURE(pos != TString::npos, "topic name is expected in format <account>/<path>");
+        return {requestedDatabase + requestedPath.substr(0, pos), requestedPath.substr(pos + 1)};
+    }
+
+    return {requestedDatabase, requestedPath};
+}
 
 void Add(TVector<TCoNameValueTuple>& settings, TStringBuf name, TStringBuf value, TPositionHandle pos, TExprContext& ctx) {
     settings.push_back(Build<TCoNameValueTuple>(ctx, pos).Name().Build(name) .Value<TCoAtom>().Build(value) .Done());

@@ -737,8 +737,7 @@ public:
                 return result;
             }
 
-            const bool partitionHeartbeats = stream->ResolvedTimestamps != TDuration::Zero()
-                && stream->HeartbeatMode != NKikimrSchemeOp::ECdcStreamHeartbeatModeAggregated;
+            const bool partitionHeartbeats = stream->ResolvedTimestamps != TDuration::Zero();
             if (attachCdcTopic && (partitionHeartbeats || stream->SchemaChanges)) {
                 result->SetError(NKikimrScheme::StatusPreconditionFailed,
                     "Managed CDC attachment does not support partition heartbeats or schema changes");

@@ -772,7 +772,7 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
 
     struct TCdcAttachmentFixture {
         TTestBasicRuntime Runtime;
-        TTestEnv Env{Runtime, TTestEnvOptions().InitYdbDriver(true).EnableProtoSourceIdInfo(true).EnableCdcKeyRangeHeartbeats(true)};
+        TTestEnv Env{Runtime, TTestEnvOptions().InitYdbDriver(true).EnableProtoSourceIdInfo(true)};
         const ui64 SchemeShard = TTestTxConfig::SchemeShard;
         ui64 TxId = 100;
         NKikimr::TPathId Owner;
@@ -872,20 +872,6 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
 
     Y_UNIT_TEST_TWIN(CdcTopicAttachmentRejectsPartitionQuorum, SchemaChanges) {
         TCdcAttachmentFixture test(SchemaChanges ? "SchemaChanges: true" : "ResolvedTimestampsIntervalMs: 1000");
-        test.Attach(NKikimrScheme::StatusPreconditionFailed);
-    }
-
-    Y_UNIT_TEST(CdcTopicAttachmentRejectsKeyRangeHeartbeats) {
-        TCdcAttachmentFixture test(R"(
-            ResolvedTimestampsIntervalMs: 1000
-            UserAttributes {
-                Key: "__async_replication"
-                Value: '{"id":"1","path":"/MyRoot/Owner","supports_key_range_autopartitioning":true}'
-            }
-        )");
-        TestDescribeResult(DescribePrivatePath(test.Runtime, "/MyRoot/Table/Feed"), {
-            NLs::StreamHeartbeatMode(NKikimrSchemeOp::ECdcStreamHeartbeatModeKeyRange),
-        });
         test.Attach(NKikimrScheme::StatusPreconditionFailed);
     }
 

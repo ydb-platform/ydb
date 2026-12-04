@@ -6530,7 +6530,7 @@ Y_UNIT_TEST_SUITE(TPDiskPrefailureDiskTest) {
             ui32 sectorsPerChunk = chunkInfo.Sectors.size();
             ui32 sectorOffset = Random.GenRand() % sectorsPerChunk;
             ui32 initialSectorOffset = sectorOffset;
-            while (!chunkInfo.Sectors[sectorOffset].WasWritten && sectorOffset < sectorsPerChunk) {
+            while (sectorOffset < sectorsPerChunk && !chunkInfo.Sectors[sectorOffset].WasWritten) {
                 sectorOffset++;
             }
             if (sectorOffset >= sectorsPerChunk) {
@@ -6664,6 +6664,13 @@ Y_UNIT_TEST_SUITE(TPDiskPrefailureDiskTest) {
             Cerr << "Test duration: " << (TInstant::Now() - TestStartTime).Seconds() << " seconds" << Endl;
         }
     };
+
+    Y_UNIT_TEST(SkipChunkWithNoWrittenSectors) {
+        TPdt pdt;
+        pdt.ChunkInfos.emplace_back(1, 1);
+        pdt.RandomReadWithPDisk();
+        UNIT_ASSERT_VALUES_EQUAL(pdt.ReadCount, 0);
+    }
 
     Y_UNIT_TEST(TestWriteReadRepeat) {
         // Check for prefailure_path.txt file

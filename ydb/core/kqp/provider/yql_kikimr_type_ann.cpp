@@ -229,6 +229,19 @@ struct TColumnExpressionBatch {
     size_t Size() const {
         return Columns.size();
     }
+
+    TMaybe<ui32> GetExprTextVersion(TExprContext& ctx) const {
+        const ui32 version = Columns.front()->DefaultExpression->ExprTextVersion;
+        for (const auto* column : Columns) {
+            const ui32 columnVersion = column->DefaultExpression->ExprTextVersion;
+            if (columnVersion != version) {
+                ctx.AddError(TIssue(TStringBuilder() << ColumnExpressionSubject(*column) << " has expression text version "
+                    << columnVersion << ", but the batch uses version " << version));
+                return Nothing();
+            }
+        }
+        return version;
+    }
 };
 
 TColumnExpressionBatch CollectGeneratedExpressions(const TKikimrTableDescription& table) {
@@ -348,13 +361,17 @@ IGraphTransformer::TStatus CompileGeneratedLambdas(TKikimrTableDescription& tabl
     if (batch.Empty()) {
         return IGraphTransformer::TStatus::Ok;
     }
+    const auto exprTextVersion = batch.GetExprTextVersion(ctx);
+    if (!exprTextVersion) {
+        return IGraphTransformer::TStatus::Error;
+    }
 
     const TString generatedQuery = AssembleGeneratedQuery(batch.Expressions);
     NKikimr::NKqp::TKqpTranslationSettingsBuilder settingsBuilder(
         sessionCtx.Query().Type, cluster, generatedQuery, sessionCtx.Config().GetYqlBindingsMode(), nullptr);
     settingsBuilder.SetFromConfig(sessionCtx.Config());
 
-    auto lambdas = CompileGeneratedExprs(generatedQuery, batch.ColumnNames, ctx, settingsBuilder, typeCtx.Modules);
+    auto lambdas = CompileGeneratedExprs(generatedQuery, *exprTextVersion, batch.ColumnNames, ctx, settingsBuilder, typeCtx.Modules);
     if (!lambdas) {
         return IGraphTransformer::TStatus::Error;
     }
@@ -454,7 +471,7 @@ IGraphTransformer::TStatus CompileDefaultColumnLambda(const TKikimrColumnMetadat
     NKikimr::NKqp::TKqpTranslationSettingsBuilder settingsBuilder(
         EKikimrQueryType::Query, cluster, query, sessionCtx.Config().GetYqlBindingsMode(), nullptr);
     settingsBuilder.SetFromConfig(sessionCtx.Config());
-    lambda = CompileDefaultExpr(query, column.Name, ctx, settingsBuilder, typeCtx.Modules);
+    lambda = CompileDefaultExpr(query, column.DefaultExpression->ExprTextVersion, column.Name, ctx, settingsBuilder, typeCtx.Modules);
     return PrepareDefaultColumnLambda(column, columnType, sessionCtx, typeCtx, ctx, lambda);
 }
 
@@ -467,13 +484,17 @@ IGraphTransformer::TStatus CompileDefaultExpressionLambdas(TKikimrTableDescripti
     if (batch.Empty()) {
         return IGraphTransformer::TStatus::Ok;
     }
+    const auto exprTextVersion = batch.GetExprTextVersion(ctx);
+    if (!exprTextVersion) {
+        return IGraphTransformer::TStatus::Error;
+    }
 
     const TString query = AssembleDefaultQuery(batch.Expressions);
     NKikimr::NKqp::TKqpTranslationSettingsBuilder settingsBuilder(
         EKikimrQueryType::Query, cluster, query, sessionCtx.Config().GetYqlBindingsMode(), nullptr);
     settingsBuilder.SetFromConfig(sessionCtx.Config());
 
-    auto lambdas = CompileDefaultExprs(query, batch.ColumnNames, ctx, settingsBuilder, typeCtx.Modules);
+    auto lambdas = CompileDefaultExprs(query, *exprTextVersion, batch.ColumnNames, ctx, settingsBuilder, typeCtx.Modules);
     if (!lambdas) {
         return IGraphTransformer::TStatus::Error;
     }
@@ -1021,8 +1042,9 @@ namespace {
             settingsBuilder.SetFromConfig(sessionCtx.Config());
 
             // CREATE metadata can outlive ctx in asynchronous gateway callbacks.
-            // Keep the validation lambda local; persist only its text and dependencies.
-            auto lambda = CompileGeneratedExpr(generatedQuery, columnName, ctx, settingsBuilder, typeCtx.Modules);
+            // Keep the validation lambda local to this call.
+            auto lambda = CompileGeneratedExpr(generatedQuery, columnMeta.DefaultExpression->ExprTextVersion, columnName,
+                ctx, settingsBuilder, typeCtx.Modules);
             if (!lambda) {
                 return IGraphTransformer::TStatus::Error;
             }

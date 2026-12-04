@@ -2417,6 +2417,7 @@ public:
                                     alter_columns->SetDefaultKind(NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_EXPRESSION);
                                     auto* expression = alter_columns->MutableDefaultFromExpression();
                                     expression->SetExprText(TString(setDefault.SqlText().Cast().Value()));
+                                    expression->SetExprTextVersion(TDefaultExpressionColumnInfo::CurrentExprTextVersion);
                                     expression->SetStored(true);
                                     expression->SetWritable(true);
                                 } else {

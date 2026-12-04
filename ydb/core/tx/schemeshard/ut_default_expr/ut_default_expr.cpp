@@ -58,6 +58,8 @@ void CheckDefaultExpression(const NKikimrScheme::TEvDescribeSchemeResult& descri
     UNIT_ASSERT(defaultExpression.GetStored());
     UNIT_ASSERT(defaultExpression.GetWritable());
     UNIT_ASSERT_VALUES_EQUAL(defaultExpression.GetExprText(), expectedExprText);
+    UNIT_ASSERT(defaultExpression.HasExprTextVersion());
+    UNIT_ASSERT_VALUES_EQUAL(defaultExpression.GetExprTextVersion(), 1u);
     UNIT_ASSERT_VALUES_EQUAL_C(defaultExpression.DependencyColumnNamesSize(), 0u,
         "a DEFAULT expression must not have dependencies: " << defaultExpression.ShortDebugString());
 }

@@ -1,3 +1,11 @@
+<<<<<<< HEAD
+=======
+* `ydb scheme describe` shows the schema sync section of an asynchronous replication: last round, object count, objects that are not active and paths that are not replicated.
+* Include external data sources when expanding objects for `export s3`, `export nfs`, and `import s3`.
+
+## 2.36.0 ##
+
+>>>>>>> 8345aa284fc (feat: show schema sync state in replication describe and CLI (#61692))
 * Added support for relative database paths in CLI commands. Workload and backup commands still require an absolute database path.
 * Fixed `ydb import s3` stripping trailing dots from destination table names.
 * Fixed `ydb export s3` and `ydb export nfs` incorrectly excluding absolute `--include` paths when using a relative database name. Empty `--exclude` patterns are now rejected.

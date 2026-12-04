@@ -1,8 +1,18 @@
 UNITTEST_FOR(ydb/public/lib/ydb_cli/common)
 
+<<<<<<< HEAD
+=======
+PEERDIR(
+    contrib/libs/jwt-cpp
+    ydb/public/sdk/cpp/tests/unit/client/oauth2_token_exchange/helpers
+    ydb/public/lib/ydb_cli/dump/util
+)
+
+>>>>>>> 8345aa284fc (feat: show schema sync state in replication describe and CLI (#61692))
 SRCS(
     build_info_ut.cpp
     cert_format_converter_ut.cpp
+    describe_ut.cpp
     config_ut.cpp
     csv_parser_ut.cpp
     duration_ut.cpp

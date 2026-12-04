@@ -690,7 +690,123 @@ message TEvVCheckReadinessResult {
     optional TVDiskCostSettings CostSettings = 4;
     optional bool ExtraBlockChecksSupport = 5;
     optional bool Checksumming = 6;
+    optional uint32 LeaderElectionProtocolVersion = 7 [default = 0];
     optional NKikimrBlobStorage.TGroupInfo RecentGroup = 100; // filled in by VDisk on RACE when VDisk has newer generation
+}
+
+message TVDiskOperatingState {
+    optional EVDiskStatus Status = 1;
+}
+
+message TVDiskLeaderElectionQuorumSnapshot {
+    optional uint64 QuorumEpoch = 1; // monotonic per leader incarnation
+    repeated TVDiskID ConnectedVDisks = 2;
+    optional bool HasQuorum = 3;
+}
+
+// RunGuid identifies the sending participant.
+// Cookie correlates request/response exchanges or connection attempts.
+// LeaderRunGuid identifies or echoes the elected leader token.
+// StateSeq is monotonic per source participant run.
+message TEvVDiskLeaderElectionHello {
+    optional uint32 ProtocolVersion = 1;
+    optional TVDiskID SourceVDiskID = 2;
+    optional TVDiskID TargetVDiskID = 3;
+    optional fixed64 RunGuid = 4;
+    optional fixed64 Cookie = 5;
+    optional google.protobuf.Any State = 6;
+    optional uint64 StateSeq = 7;
+}
+
+message TEvVDiskLeaderElectionHelloResult {
+    optional uint32 ProtocolVersion = 1;
+    optional TVDiskID SourceVDiskID = 2;
+    optional TVDiskID TargetVDiskID = 3;
+    optional fixed64 RunGuid = 4;
+    optional fixed64 Cookie = 5;
+    optional fixed64 PeerRunGuid = 6; // echoes the Hello sender's RunGuid
+    optional google.protobuf.Any State = 7;
+    optional uint64 StateSeq = 8;
+}
+
+message TEvVDiskLeaderElectionRequestVote {
+    optional uint32 ProtocolVersion = 1;
+    optional TVDiskID SourceVDiskID = 2;
+    optional TVDiskID TargetVDiskID = 3;
+    optional fixed64 RunGuid = 4;
+    optional fixed64 Cookie = 5;
+    optional uint64 Term = 6;
+}
+
+message TEvVDiskLeaderElectionRequestVoteResult {
+    optional uint32 ProtocolVersion = 1;
+    optional TVDiskID SourceVDiskID = 2;
+    optional TVDiskID TargetVDiskID = 3;
+    optional fixed64 RunGuid = 4;
+    optional fixed64 Cookie = 5;
+    optional uint64 Term = 6;
+    optional bool VoteGranted = 7;
+    optional google.protobuf.Any State = 8;
+    optional uint64 StateSeq = 9;
+}
+
+message TEvVDiskLeaderElectionHeartbeat {
+    optional uint32 ProtocolVersion = 1;
+    optional TVDiskID SourceVDiskID = 2;
+    optional TVDiskID TargetVDiskID = 3;
+    optional fixed64 RunGuid = 4;
+    optional fixed64 Cookie = 5;
+    optional uint64 Term = 6;
+    reserved 7;
+    optional uint64 HeartbeatSeq = 8;
+    optional TVDiskLeaderElectionQuorumSnapshot QuorumSnapshot = 9;
+}
+
+message TEvVDiskLeaderElectionHeartbeatResult {
+    optional uint32 ProtocolVersion = 1;
+    optional TVDiskID SourceVDiskID = 2;
+    optional TVDiskID TargetVDiskID = 3;
+    optional fixed64 RunGuid = 4;
+    optional fixed64 Cookie = 5;
+    optional uint64 Term = 6;
+    optional fixed64 LeaderRunGuid = 7;
+    optional uint64 HeartbeatSeq = 8;
+    optional google.protobuf.Any State = 9;
+    optional uint64 StateSeq = 10;
+}
+
+message TEvVDiskLeaderElectionLeaderRemoved {
+    enum EReason {
+        UNKNOWN = 0;
+        QUORUM_LOST = 1;
+        STEP_DOWN = 2;
+        HEARTBEAT_TIMEOUT = 3;
+        HIGHER_TERM = 4;
+        GENERATION_CHANGED = 5;
+        LEADER_REPLACED = 6;
+        reserved 7;
+    }
+
+    optional uint32 ProtocolVersion = 1;
+    optional TVDiskID SourceVDiskID = 2;
+    optional TVDiskID TargetVDiskID = 3;
+    optional fixed64 RunGuid = 4;
+    optional fixed64 Cookie = 5;
+    optional uint64 Term = 6;
+    reserved 7, 8;
+    optional EReason Reason = 9 [default = UNKNOWN];
+}
+
+message TEvVDiskLeaderElectionStateReport {
+    optional uint32 ProtocolVersion = 1;
+    optional TVDiskID SourceVDiskID = 2;
+    optional TVDiskID TargetVDiskID = 3;
+    optional fixed64 RunGuid = 4;
+    optional fixed64 Cookie = 5;
+    optional uint64 Term = 6;
+    optional fixed64 LeaderRunGuid = 7;
+    optional google.protobuf.Any State = 8;
+    optional uint64 StateSeq = 9;
 }
 
 message TEvVReadyNotify {

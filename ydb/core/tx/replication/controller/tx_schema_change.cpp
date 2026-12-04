@@ -1,4 +1,5 @@
 #include "controller_impl.h"
+#include "index_replication.h"
 #include "dst_schema_changer.h"
 #include "target_table.h"
 
@@ -163,7 +164,8 @@ void SaveSchemaBarrierWorker(NIceDb::TNiceDb& db, const TWorkerId& id) {
             NIceDb::TUpdate<Schema::SchemaBarrierWorkers::Applied>(false),
             NIceDb::TUpdate<Schema::SchemaBarrierWorkers::Completed>(false),
             NIceDb::TUpdate<Schema::SchemaBarrierWorkers::Offset>(0),
-            NIceDb::TUpdate<Schema::SchemaBarrierWorkers::IndexMetadata>(false));
+            NIceDb::TUpdate<Schema::SchemaBarrierWorkers::IndexMetadata>(false),
+            NIceDb::TUpdate<Schema::SchemaBarrierWorkers::FulltextIndexMetadata>(false));
 }
 
 void DeleteSchemaBarrierWorker(NIceDb::TNiceDb& db, const TWorkerId& id) {
@@ -260,6 +262,18 @@ void TController::StartCollectedSchemaBarrier(const std::pair<ui64, ui64>& key, 
     }
 }
 
+void TController::TSchemaBarrier::FilterSchemaForWorker(
+        const TWorkerId& id, NKikimrReplication::TSchemaChange& schema) const
+{
+    const auto metadata = IndexMetadataWorkers.find(id);
+    if (metadata == IndexMetadataWorkers.end()) {
+        // Old workers compare serialized schemas, including unknown fields.
+        schema.ClearIndexes();
+    } else if (metadata->second == EIndexMetadataLevel::Indexes) {
+        ClearFulltextIndexMetadata(schema);
+    }
+}
+
 void TController::SendSchemaChangeResult(
         const TWorkerId& id,
         const NKikimrReplication::TSchemaChange& schema,
@@ -275,11 +289,11 @@ void TController::SendSchemaChangeResult(
 
     auto event = MakeHolder<TEvService::TEvSchemaChangeResult>();
     id.Serialize(*event->Record.MutableWorker());
-    event->Record.MutableSchema()->CopyFrom(schema);
+    auto& resultSchema = *event->Record.MutableSchema();
+    resultSchema.CopyFrom(schema);
     const auto barrier = SchemaBarriers.find({id.ReplicationId(), id.TargetId()});
-    if (barrier != SchemaBarriers.end() && !barrier->second.IndexMetadataWorkers.contains(id)) {
-        // Old workers compare serialized schemas, including unknown fields.
-        event->Record.MutableSchema()->ClearIndexes();
+    if (barrier != SchemaBarriers.end()) {
+        barrier->second.FilterSchemaForWorker(id, resultSchema);
     }
 
     event->Record.SetOffset(offset);
@@ -310,6 +324,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
     bool RecheckHeartbeats = false;
     bool ProgressReplication = false;
     bool ProgressRemovedIndexes = false;
+    TVector<TActorId> IndexReadyActorsToStop;
 
     static bool CanReplaceBarrier(const TSchemaBarrier& barrier, const NKikimrReplication::TSchemaChange& schema) {
         return barrier.IsDestinationSchemaReady()
@@ -603,7 +618,6 @@ class TController::TTxSchemaChangeReport: public TTxBase {
             retained.insert(CanonizePath(ChildPath(SplitPath(table->GetSrcPath()), index.GetName())));
         }
 
-        const auto tablePath = CanonizePath(table->GetSrcPath());
         for (auto* target : replication->GetTargets()) {
             const auto kind = target->GetKind();
             const auto state = target->GetDstState();
@@ -612,8 +626,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
             }
 
             const auto sourcePath = target->GetSrcIndexPath();
-            const auto parentPath = CanonizePath(TString(ExtractParent(sourcePath)));
-            if (parentPath != tablePath || retained.contains(sourcePath)) {
+            if (replication->FindBaseTableTarget(*target) != table || retained.contains(sourcePath)) {
                 continue;
             }
 
@@ -621,6 +634,13 @@ class TController::TTxSchemaChangeReport: public TTxBase {
             // The source DROP has already removed the index stream.
             target->SetDstState(TReplication::EDstState::Removing);
             target->SetStreamState(TReplication::EStreamState::Removed);
+            if (target->GetConfig()->IsFulltextOrJsonIndex() || target->GetConfig()->IsRowIdIndex()) {
+                const auto actor = Self->IndexReadyActors.find(std::make_pair(key.first, target->GetId()));
+                if (actor != Self->IndexReadyActors.end()) {
+                    IndexReadyActorsToStop.push_back(actor->second);
+                    Self->IndexReadyActors.erase(actor);
+                }
+            }
             db.Table<Schema::Targets>().Key(key.first, target->GetId()).Update(
                 NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState())
             );
@@ -675,8 +695,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
             return;
         }
 
-        if (!barrier.Schema.HasIndexes() && record.GetSchema().HasIndexes()) {
-            barrier.Schema.MutableIndexes()->CopyFrom(record.GetSchema().GetIndexes());
+        if (MergeSchemaIndexMetadata(barrier.Schema, record.GetSchema())) {
             db.Table<Schema::Targets>().Key(key.first, key.second).Update(
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierChange>(barrier.Schema.SerializeAsString())
             );
@@ -761,24 +780,28 @@ public:
         auto& barrier = *barrierPtr;
         const auto relation = CompareSchemaChanges(schema, barrier.Schema);
         if (relation == ESchemaChangeRelation::Same && barrier.ExpectedWorkers.contains(id)) {
+            auto level = EIndexMetadataLevel::None;
             if (schema.HasIndexes()) {
-                barrier.IndexMetadataWorkers.insert(id);
+                level = HasFulltextIndexMetadata(schema)
+                    ? EIndexMetadataLevel::IndexesWithFulltextSettings
+                    : EIndexMetadataLevel::Indexes;
+                barrier.IndexMetadataWorkers[id] = level;
             } else {
                 barrier.IndexMetadataWorkers.erase(id);
             }
 
             db.Table<Schema::SchemaBarrierWorkers>()
                 .Key(id.ReplicationId(), id.TargetId(), id.WorkerId()).Update(
-                    NIceDb::TUpdate<Schema::SchemaBarrierWorkers::IndexMetadata>(schema.HasIndexes()));
+                    NIceDb::TUpdate<Schema::SchemaBarrierWorkers::IndexMetadata>(level != EIndexMetadataLevel::None),
+                    NIceDb::TUpdate<Schema::SchemaBarrierWorkers::FulltextIndexMetadata>(
+                        level == EIndexMetadataLevel::IndexesWithFulltextSettings));
 
             const auto phase = barrier.Phase;
             const bool pastCollection = phase != ESchemaBarrierPhase::Collecting && phase != ESchemaBarrierPhase::Error;
-            const bool missingIndexes = !barrier.Schema.HasIndexes() && schema.HasIndexes();
-            if (pastCollection && missingIndexes) {
+            if (pastCollection && MergeSchemaIndexMetadata(barrier.Schema, schema)) {
                 // A barrier written by an older controller may already have
-                // left collection without the index snapshot. Reconcile it
+                // left collection without complete index metadata. Reconcile it
                 // before accepting another report or releasing its workers.
-                barrier.Schema.MutableIndexes()->CopyFrom(schema.GetIndexes());
                 db.Table<Schema::Targets>().Key(key.first, key.second).Update(
                     NIceDb::TUpdate<Schema::Targets::SchemaBarrierChange>(barrier.Schema.SerializeAsString())
                 );
@@ -825,6 +848,9 @@ public:
     }
 
     void Complete(const TActorContext& ctx) override {
+        for (const auto& actor : IndexReadyActorsToStop) {
+            ctx.Send(actor, new TEvents::TEvPoison());
+        }
         if (ProgressReplication) {
             const auto id = TWorkerId::Parse(Event->Get()->Record.GetWorker());
             if (auto replication = Self->Find(id.ReplicationId())) {
@@ -950,7 +976,7 @@ public:
         }
 
         TxId = it->second.DstAlterTxId;
-        if (!TxId) {
+        if (!TxId || (Event->Get()->PreviousTxId && TxId == Event->Get()->PreviousTxId)) {
             TxId = Event->Get()->TxId;
             it->second.DstAlterTxId = TxId;
             NIceDb::TNiceDb db(txc.DB);
@@ -1198,35 +1224,55 @@ public:
             auto* base = replication->FindTarget(key.second);
             if (base && base->GetKind() == TReplication::ETargetKind::Table) {
                 for (const auto& index : it->second.Schema.GetIndexes().GetItems()) {
-                    if (index.GetType() != "GlobalSync") {
+                    const auto type = GetSchemaIndexType(index);
+                    const bool fulltext = NTableIndex::IsCompactFulltextIndex(type) && index.HasFulltextSettings();
+                    const bool rowId = IsFulltextRowIdIndex(index);
+                    if (index.GetType() != "GlobalSync" && !fulltext && !rowId) {
                         continue;
                     }
 
-                    const auto src = CanonizePath(ChildPath(SplitPath(base->GetSrcPath()), index.GetName()));
+                    const auto indexPath = CanonizePath(ChildPath(SplitPath(base->GetSrcPath()), index.GetName()));
                     bool exists = false;
                     for (const auto* target : replication->GetTargets()) {
                         exists |= target->GetKind() == TReplication::ETargetKind::IndexTable
                             && target->GetDstState() != TReplication::EDstState::Removing
-                            && target->GetSrcIndexPath() == src;
+                            && target->GetSrcIndexPath() == indexPath
+                            && replication->FindBaseTableTarget(*target) == base;
                     }
                     if (exists) {
                         continue;
                     }
 
-                    const auto dst = CanonizePath(ChildPath(SplitPath(base->GetDstPath()),
-                        {index.GetName(), "indexImplTable"}));
-                    auto config = std::make_shared<TTargetIndexTable::TIndexTableConfig>(src, dst, false);
-                    const auto tid = replication->AddTarget(TReplication::ETargetKind::IndexTable, config);
-                    replication->FindTarget(tid)->SetIndexBuild(true);
-                    auto& build = Self->IndexBuilds[{key.first, tid}];
-                    build.SetPhase(NKikimrReplication::TIndexBuildState::FILLING);
-                    build.SetSnapshotTxId(it->second.DstAlterTxId);
-                    db.Table<Schema::Targets>().Key(key.first, tid).Update(
-                        NIceDb::TUpdate<Schema::Targets::Kind>(TReplication::ETargetKind::IndexTable),
-                        NIceDb::TUpdate<Schema::Targets::SrcPath>(src),
-                        NIceDb::TUpdate<Schema::Targets::DstPath>(dst),
-                        NIceDb::TUpdate<Schema::Targets::IndexBuild>(build.SerializeAsString())
-                    );
+                    TVector<TString> keys(index.GetIndexColumns().begin(), index.GetIndexColumns().end());
+                    ui64 groupId = 0;
+                    for (const auto impl : NTableIndex::GetImplTables(type, keys)) {
+                        const TString tableName(impl);
+                        const auto src = fulltext
+                            ? CanonizePath(ChildPath(SplitPath(indexPath), tableName)) : indexPath;
+                        const auto dst = CanonizePath(ChildPath(SplitPath(base->GetDstPath()),
+                            {index.GetName(), tableName}));
+                        auto config = std::make_shared<TTargetIndexTable::TIndexTableConfig>(src, dst, fulltext, rowId, fulltext);
+                        const auto tid = replication->AddTarget(TReplication::ETargetKind::IndexTable, config);
+                        groupId = groupId ? groupId : tid;
+                        replication->FindTarget(tid)->SetIndexBuild(true);
+                        auto& build = Self->IndexBuilds[{key.first, tid}];
+                        build.SetPhase(NKikimrReplication::TIndexBuildState::FILLING);
+                        if (!fulltext && !rowId) {
+                            build.SetSnapshotTxId(it->second.DstAlterTxId);
+                        }
+                        if (fulltext || rowId) {
+                            build.SetIndexGroupId(groupId);
+                        }
+                        db.Table<Schema::Targets>().Key(key.first, tid).Update(
+                            NIceDb::TUpdate<Schema::Targets::Kind>(TReplication::ETargetKind::IndexTable),
+                            NIceDb::TUpdate<Schema::Targets::SrcPath>(src),
+                            NIceDb::TUpdate<Schema::Targets::DstPath>(dst),
+                            NIceDb::TUpdate<Schema::Targets::SrcIsImpl>(fulltext),
+                            NIceDb::TUpdate<Schema::Targets::FulltextOrJsonIndex>(fulltext),
+                            NIceDb::TUpdate<Schema::Targets::RowIdIndex>(rowId),
+                            NIceDb::TUpdate<Schema::Targets::IndexBuild>(build.SerializeAsString())
+                        );
+                    }
                 }
                 db.Table<Schema::Replications>().Key(key.first).Update(
                     NIceDb::TUpdate<Schema::Replications::NextTargetId>(replication->GetNextTargetId())

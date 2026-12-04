@@ -1,5 +1,6 @@
 #include "controller_impl.h"
 #include "controller.h"
+#include "index_replication.h"
 #include "dst_alterer.h"
 #include "dst_creator.h"
 #include "dst_schema_changer.h"
@@ -1128,7 +1129,7 @@ struct TSchemaAltererTestEnv {
     NKikimrReplication::TSchemaChange Schema;
 
     TSchemaAltererTestEnv(const NKikimrReplication::TSchemaChange& schema, ui64 dstAlterTxId,
-            bool requireTargetFlush = false, bool globalConsistency = false)
+            bool requireTargetFlush = false, bool globalConsistency = false, const TString& readyIndex = {})
         : Schema(schema)
     {
         Runtime.Initialize(TAppPrepare().Unwrap());
@@ -1141,6 +1142,7 @@ struct TSchemaAltererTestEnv {
             .TxId = dstAlterTxId,
             .RequireTargetFlush = requireTargetFlush,
             .GlobalConsistency = globalConsistency,
+            .IndexName = readyIndex,
         };
         Alterer = Runtime.Register(CreateSchemaChangeDstAlterer(Parent, DstPathId.OwnerId,
             1, 1, TReplication::ETargetKind::Table, DstPathId, Schema, settings));
@@ -3660,6 +3662,37 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
 Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
     using namespace NTestHelpers;
 
+    Y_UNIT_TEST(RowIdIndexCompletesAfterFeatureFlagDisabled) {
+        const TString name(NTableIndex::NFulltext::RowIdUniqueIndexName);
+        TSchemaAltererTestEnv env({}, 0, false, false, name);
+        env.Runtime.GetAppData().FeatureFlags.SetEnableChangeFeedDrivenIndexBuilds(false);
+        const auto reply = [&](NKikimrSchemeOp::EIndexState state) {
+            env.Runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(env.PipeCache);
+            auto result = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
+            result->Record.SetStatus(NKikimrScheme::StatusSuccess);
+            result->Record.SetPath("/Root/replica1");
+            auto* index = result->Record.MutablePathDescription()->MutableTable()->AddTableIndexes();
+            index->SetName(name);
+            index->SetType(NKikimrSchemeOp::EIndexTypeGlobalUnique);
+            index->SetState(state);
+            index->AddKeyColumnNames(NTableIndex::NFulltext::RowIdColumn);
+            env.Runtime.Send(env.Alterer, env.PipeCache, result.Release());
+        };
+        reply(NKikimrSchemeOp::EIndexStateWriteOnly);
+        const auto txId = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterTxId>(env.Parent);
+        env.Runtime.Send(env.Alterer, env.Parent,
+            new TEvPrivate::TEvSchemaChangeDstAlterTxIdSaved(txId->Get()->TxId));
+        const auto alter = env.GrabAlter();
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(alter.GetOperationType()),
+            static_cast<int>(NKikimrSchemeOp::ESchemeOpApplyIndexBuild));
+        UNIT_ASSERT_VALUES_EQUAL(alter.GetApplyIndexBuild().GetIndexName(), name);
+        env.CompleteAlter(1);
+        reply(NKikimrSchemeOp::EIndexStateReady);
+        const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
+        UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
+        env.ExpectUnlink();
+    }
+
     Y_UNIT_TEST(AddSyncIndexCreatesWriteOnlyReplicaAndReconcilesAfterCompletion) {
         const auto schema = MakeSyncIndexSchemaChange();
         TSchemaAltererTestEnv env(schema, 100, true, true);
@@ -4825,7 +4858,11 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         for (ui32 i = 0; i < 2; ++i) {
             const auto release = runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
             const bool isBase = TWorkerId::Parse(release->Get()->Record.GetWorker()) == base;
-            UNIT_ASSERT_VALUES_EQUAL(release->Get()->Record.GetSchema().HasIndexes(), isBase != legacyFirst);
+            const auto& releasedSchema = release->Get()->Record.GetSchema();
+            UNIT_ASSERT_VALUES_EQUAL(releasedSchema.HasIndexes(), isBase != legacyFirst);
+            if (emptyIndexes) {
+                UNIT_ASSERT_VALUES_EQUAL(releasedSchema.GetIndexes().ItemsSize(), 0);
+            }
         }
 
         UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/replica1").GetPathDescription().GetTable().TableIndexesSize(), !emptyIndexes);
@@ -4856,6 +4893,68 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
 
     Y_UNIT_TEST(MixedWorkersAcceptLegacyReportAfterIndexMetadata) {
         CheckLegacyIndexMetadataBarrier(true, false);
+    }
+
+    Y_UNIT_TEST(MixedWorkerIndexMetadataRepliesAndRecovery) {
+        TEnv env(MakeIndexReplicationFlags());
+        const auto info = StartReplication(env, 1, "root@builtin", true, true);
+        const auto controllerId = info.ControllerId;
+        auto& runtime = env.GetRuntime();
+        const auto [base, index] = AttachBaseAndIndexWorkers(env, info);
+        const TWorkerId legacyWorker(base.ReplicationId(), base.TargetId(), base.WorkerId() + 1);
+        const TWorkerId indexMetadataWorker(base.ReplicationId(), base.TargetId(), base.WorkerId() + 2);
+        for (const auto& worker : {legacyWorker, indexMetadataWorker}) {
+            auto run = MakeHolder<TEvService::TEvRunWorker>();
+            worker.Serialize(*run->Record.MutableWorker());
+            env.SendAsync(controllerId, run.Release());
+        }
+        env.SendAsync(controllerId, new TEvPrivate::TEvCompleteWorkerSet(base.ReplicationId(), base.TargetId()));
+        AttachWorkers(env, controllerId, {base, legacyWorker, indexMetadataWorker, index});
+
+        const auto indexes = MakeSyncIndexSchemaChange();
+        auto fulltext = indexes;
+        // Use the existing index to exercise reply filtering without an index build.
+        fulltext.MutableIndexes()->MutableItems(0)->MutableFulltextSettings();
+        auto legacy = indexes;
+        legacy.ClearIndexes();
+
+        const auto checkReplies = [&](THashMap<TWorkerId, const NKikimrReplication::TSchemaChange*> expected,
+                bool applied) {
+            while (!expected.empty()) {
+                const auto reply = runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
+                const auto& record = reply->Get()->Record;
+                const auto worker = TWorkerId::Parse(record.GetWorker());
+                const auto it = expected.find(worker);
+                UNIT_ASSERT_C(it != expected.end(), record.DebugString());
+                UNIT_ASSERT_VALUES_EQUAL(record.GetApplied(), applied);
+                UNIT_ASSERT_VALUES_EQUAL(record.GetSchema().DebugString(), it->second->DebugString());
+                expected.erase(it);
+            }
+        };
+
+        env.SendAsync(controllerId, MakeSchemaChangeReport(legacyWorker, legacy));
+        env.SendAsync(controllerId, MakeSchemaChangeReport(base, fulltext));
+        env.SendAsync(controllerId, MakeSchemaChangeReport(indexMetadataWorker, indexes));
+        checkReplies({{legacyWorker, &legacy}, {base, &fulltext}, {indexMetadataWorker, &indexes}}, false);
+
+        env.SendAsync(controllerId, MakeSchemaChangeReport(base, fulltext, true));
+        checkReplies({{base, &fulltext}}, true);
+        env.SendAsync(controllerId, MakeSchemaChangeReport(base, indexes, true));
+        env.SendAsync(controllerId, MakeSchemaChangeReport(indexMetadataWorker, indexes, true));
+        checkReplies({{base, &indexes}, {indexMetadataWorker, &indexes}}, true);
+
+        // Simulate a row written before the FulltextIndexMetadata column existed.
+        NKikimrMiniKQL::TResult result;
+        const auto status = LocalQuery(runtime, controllerId, Sprintf(R"((
+            (let key '('('ReplicationId (Uint64 '%lu)) '('TargetId (Uint64 '%lu)) '('WorkerId (Uint64 '%lu))))
+            (return (AsList (UpdateRow 'SchemaBarrierWorkers key '('('FulltextIndexMetadata (Null))))))
+        ))", indexMetadataWorker.ReplicationId(), indexMetadataWorker.TargetId(),
+            indexMetadataWorker.WorkerId()), result);
+        UNIT_ASSERT_VALUES_EQUAL(status, NKikimrProto::OK);
+
+        RestartController(env, controllerId);
+        AttachWorkers(env, controllerId, {base, legacyWorker, indexMetadataWorker, index});
+        checkReplies({{base, &indexes}, {indexMetadataWorker, &indexes}}, true);
     }
 
     Y_UNIT_TEST(RecoversEstablishedLegacyDropIndexBarrier) {

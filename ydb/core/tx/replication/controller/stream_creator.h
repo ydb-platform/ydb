@@ -16,6 +16,6 @@ IActor* CreateStreamCreator(const TActorId& parent, const TActorId& proxy, ui64 
     TDuration streamRetentionPeriod = TDuration::Seconds(1),
     TDuration consumerAvailabilityPeriod = TDuration::Days(1),
     bool consumerImportant = false, bool enableOmitBackupAttribute = false,
-    bool supportsKeyRangeAutopartitioning = false);
+    bool supportsKeyRangeAutopartitioning = false, bool retryOnSchemeError = false);
 
 }

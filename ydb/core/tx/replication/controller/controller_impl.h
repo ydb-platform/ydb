@@ -72,12 +72,18 @@ private:
         Verifying = 6,
     };
 
+    enum class EIndexMetadataLevel: ui8 {
+        None,
+        Indexes,
+        IndexesWithFulltextSettings,
+    };
+
     struct TSchemaBarrier {
         ESchemaBarrierPhase Phase = ESchemaBarrierPhase::Collecting;
         NKikimrReplication::TSchemaChange Schema;
         THashSet<TWorkerId> ExpectedWorkers;
         THashSet<TWorkerId> ReportedWorkers;
-        THashSet<TWorkerId> IndexMetadataWorkers;
+        THashMap<TWorkerId, EIndexMetadataLevel> IndexMetadataWorkers;
         THashSet<TWorkerId> AppliedWorkers;
         THashSet<TWorkerId> CompletedWorkers;
         THashMap<TWorkerId, ui64> WorkerOffsets;
@@ -87,6 +93,8 @@ private:
         // The next ordinary global commit retires them across all targets.
         TVector<ui64> TargetFlushTxIds;
         size_t NextTargetFlushTxId = 0;
+
+        void FilterSchemaForWorker(const TWorkerId& id, NKikimrReplication::TSchemaChange& schema) const;
 
         bool IsDestinationSchemaReady() const {
             return Phase == ESchemaBarrierPhase::Verifying || Phase == ESchemaBarrierPhase::Applied;
@@ -156,6 +164,7 @@ private:
     void Handle(TEvPrivate::TEvCreateStreamResult::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvDropStreamResult::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvCreateDstResult::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPrivate::TEvSourceStatus::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvAlterDstResult::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvDropDstResult::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvResolveSecretResult::TPtr& ev, const TActorContext& ctx);
@@ -219,6 +228,7 @@ private:
     void SaveGlobalWriteTxs(NIceDb::TNiceDb& db);
     TVector<TString> GetCommitTablePaths(const TRowVersion& version) const;
     bool CanCommitIndexBuilds(const TRowVersion& version) const;
+    TVector<std::pair<ui64, ui64>> GetIndexBuildGroup(const std::pair<ui64, ui64>& key) const;
     void UpdateLag(const TWorkerId& id, TDuration lag);
     void UpdateLagCounters();
     void InvalidateLag(const TWorkerId& id);

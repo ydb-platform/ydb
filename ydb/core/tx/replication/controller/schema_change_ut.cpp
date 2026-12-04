@@ -3451,7 +3451,7 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
     }
 
     void DoneDuringSourceSetup(bool restart, bool missingSecret) {
-        TTestEnv env;
+        TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
         runtime.GetAppData().ReplicationConfig.SetInitialScan(false);
         runtime.GetAppData().ReplicationConfig.MutableSchemeOperationLimits()->SetInflightCreateStreamLimit(1);
@@ -3466,10 +3466,22 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
             runtime.RegisterService(MakeTxProxyID(), txProxy);
         };
         runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
+        TActorId streamCreator;
+        TActorId permissionRecipient;
+        auto permission = runtime.AddObserver([&](IEventHandle::TPtr& ev) {
+            if (ev->HasEvent() && dynamic_cast<TEvPrivate::TEvRequestCreateStream*>(ev->GetBase())) {
+                streamCreator = ev->Sender;
+                permissionRecipient = ev->GetRecipientRewrite();
+            }
+        });
         const auto info = StartReplication(env);
         const auto createStream = runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender());
         runtime.RegisterService(MakeTxProxyID(), txProxy);
 
+        permission.Remove();
+        const auto controller = ResolveTablet(runtime, info.ControllerId);
+        UNIT_ASSERT(streamCreator);
+        UNIT_ASSERT_VALUES_EQUAL(permissionRecipient, controller);
         const auto description = DescribeReplication(env, info);
         UNIT_ASSERT_VALUES_EQUAL(description->Get()->Record.TargetsSize(), 1);
         const auto targetId = description->Get()->Record.GetTargets(0).GetId();
@@ -3493,12 +3505,14 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
         UNIT_ASSERT(streamBefore.Contains(streamName));
         UNIT_ASSERT(streamBefore.Contains("replicationConsumer"));
 
-        const auto controllerGate = InstallControllerGate(
-            env,
-            info.ControllerId,
-            [](THolder<IActor> actor, TActorId notify) {
-                return new TDstAlterResultGate(std::move(actor), notify);
-            });
+        IEventHandle::TPtr heldCleanup;
+        auto cleanup = runtime.AddObserver([&](IEventHandle::TPtr& ev) {
+            if (ev->GetRecipientRewrite() == controller && ev->HasEvent()
+                    && dynamic_cast<TEvPrivate::TEvAlterDstResult*>(ev->GetBase())) {
+                UNIT_ASSERT(!heldCleanup);
+                heldCleanup = std::move(ev);
+            }
+        });
         auto done = MakeDoneRequest(info, 114);
         if (missingSecret) {
             auto& credentials = *done->Record.MutableConfig()->MutableSrcConnectionParams()->MutableOAuthToken();
@@ -3509,20 +3523,23 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
         UNIT_ASSERT_VALUES_EQUAL(
             altered->Get()->Record.GetStatus(),
             NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
-        UNIT_ASSERT_VALUES_EQUAL(
-            runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender())->Get()->Tag,
-            TDstAlterResultGate::Blocked);
+        runtime.WaitFor("destination cleanup result", [&] { return bool(heldCleanup); });
+        cleanup.Remove();
         AssertDestinationWritable(env);
 
         const auto checkLateResults = [&](bool isDone) {
+            const auto currentController = ResolveTablet(runtime, info.ControllerId);
             for (const auto status : {NYdb::EStatus::SCHEME_ERROR, NYdb::EStatus::SUCCESS}) {
-                env.SendAsync(
-                    info.ControllerId,
+                runtime.Send(new IEventHandle(
+                    currentController, streamCreator,
                     new TEvPrivate::TEvCreateStreamResult(
                         1,
                         targetId,
-                        NYdb::TStatus(status, NYdb::NIssue::TIssues())));
-                UNIT_ASSERT_VALUES_EQUAL(DescribeReplication(env, info)->Get()->Record.GetState().HasDone(), isDone);
+                        NYdb::TStatus(status, NYdb::NIssue::TIssues()))));
+                const auto description = DescribeReplication(env, info);
+                const auto& state = description->Get()->Record.GetState();
+                UNIT_ASSERT_C(!state.HasError(), state.DebugString());
+                UNIT_ASSERT_VALUES_EQUAL(state.HasDone(), isDone);
                 UNIT_ASSERT_VALUES_EQUAL(readStream(), streamBefore);
             }
         };
@@ -3533,7 +3550,7 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
             // Crash after DONE was persisted but before local cleanup completed.
             RestartController(env, info.ControllerId);
         } else {
-            env.SendAsync(controllerGate, new TEvents::TEvWakeup(TDstAlterResultGate::Release));
+            runtime.Send(heldCleanup.Release());
         }
         AssertEventuallyDone(env, info);
         checkLateResults(true);

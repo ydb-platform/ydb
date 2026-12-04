@@ -53,6 +53,7 @@ PEERDIR(
     yql/essentials/parser/pg_wrapper
     yql/essentials/public/udf
     yql/essentials/udfs/common/set
+    yql/essentials/udfs/common/yson2
 )
 
 YQL_LAST_ABI_VERSION()

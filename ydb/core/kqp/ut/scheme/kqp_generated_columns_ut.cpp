@@ -1433,6 +1433,8 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 "no determinism contract for UDF UnknownModule.Score"},
             {GeneratedColumnDDL("Unicode::UnknownMethod(s)", "", mode),
                 "no determinism contract for UDF Unicode.UnknownMethod"},
+            {GeneratedColumnDDL("IF(Yson2::ParseJson(s) IS NULL, 0, 1)", "", mode),
+                "no determinism contract for UDF Yson2.ParseJson"},
             {GeneratedColumnDDL("CAST(TestUdfs::RandString(3u) AS Int32)", "", mode),
                 "no determinism contract for UDF TestUdfs.RandString"},
             {GeneratedColumnDDL("CAST(Pg::random() AS Int32)", "", mode),
@@ -1456,6 +1458,11 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             {"IF(FALSE, Unwrap(a), k)", "Unwrap"},
             {"(($x) -> { RETURN Unwrap($x); })(a)", "Unwrap"},
             {"COALESCE(Nothing(OptionalType(TypeOf(Unwrap(a)))), k)", "Unwrap"},
+            {"ListHead(ListReplicate(k, COALESCE(CAST(k AS Uint64), 0ul)))", "ListReplicate"},
+            {"IF(s LIKE '_id%000_', k, 0)", "Re2.Match"},
+            {"IF(s ILIKE '%AAA%bbb%', k, 0)", "Re2.Match"},
+            {R"(IF(s LIKE '_\xFF_', k, 0))", "Re2.Match"},
+            {"IF(COALESCE(s, '') LIKE (CAST(k AS String) || '%_'), k, 0)", "Re2.Match"},
         };
 
         std::vector<std::pair<std::string, TString>> cases;
@@ -1751,6 +1758,9 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 s String,
                 first_byte Uint8 GENERATED ALWAYS AS (ByteAt(s, 0u)) )" << mode << R"(,
                 x_position Uint32 GENERATED ALWAYS AS (Find(s, 'x')) )" << mode << R"(,
+                last_x Uint32 GENERATED ALWAYS AS (RFIND(s, 'x')) )" << mode << R"(,
+                has_zone Bool GENERATED ALWAYS AS (AddTimezone(CAST(k AS Datetime), 'Europe/Moscow') IS NOT NULL) )" << mode << R"(,
+                has_prefix Bool GENERATED ALWAYS AS (s LIKE 'a%') )" << mode << R"(,
                 nonzero Int32 GENERATED ALWAYS AS (NULLIF(k, 0)) )" << mode << R"(,
                 type_only Uint64 GENERATED ALWAYS AS (
                     COALESCE(Nothing(OptionalType(TypeOf(RandomNumber(k)))), 42ul)
@@ -1760,9 +1770,61 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             );
         )";
         TTestFixture fixture(ddl, "", config);
-        fixture.Exec("UPSERT INTO TestTable (k, s) VALUES (0, 'axb'), (1, '');");
-        fixture.Check("SELECT k, first_byte, x_position, nonzero, type_only, distinct_count FROM TestTable ORDER BY k;",
-            "[[0;[97u];[1u];#;[42u];[2u]];[1;#;#;[1];[42u];[2u]]]");
+        fixture.Exec("UPSERT INTO TestTable (k, s) VALUES (0, 'axbx'), (1, '');");
+        fixture.Check(R"(
+            SELECT k, first_byte, x_position, last_x, has_zone, has_prefix, nonzero, type_only, distinct_count
+            FROM TestTable ORDER BY k;
+        )", "[[0;[97u];[1u];[3u];[%true];[%true];#;[42u];[2u]];[1;#;#;#;[%true];[%false];[1];[42u];[2u]]]");
+    }
+
+    Y_UNIT_TEST_TWIN(StaticUdfsAreRowDeterministic, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        const TString ddl = TStringBuilder() << R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL,
+                s String,
+                u Utf8,
+                d Double,
+                ts Timestamp,
+                ascii_lower String GENERATED ALWAYS AS (String::AsciiToLower(s)) )" << mode << R"(,
+                unicode_upper Utf8 GENERATED ALWAYS AS (Unicode::ToUpper(u)) )" << mode << R"(,
+                checksum Uint32 GENERATED ALWAYS AS (Digest::Crc32c(s)) )" << mode << R"(,
+                finite Bool GENERATED ALWAYS AS (Math::IsFinite(d)) )" << mode << R"(,
+                seconds Uint32 GENERATED ALWAYS AS (DateTime::ToSeconds(ts)) )" << mode << R"(,
+                valid_pattern Bool GENERATED ALWAYS AS (Re2::IsValidRegexp(s)) )" << mode << R"(,
+                PRIMARY KEY (k)
+            );
+        )";
+        TTestFixture fixture(ddl);
+        fixture.Exec(R"(
+            UPSERT INTO TestTable (k, s, u, d, ts) VALUES
+                (1, '[A-Z]+', 'ёж'u, 1.0, Timestamp('1970-01-01T00:00:02Z')),
+                (2, '[', NULL, NULL, NULL);
+        )");
+        fixture.Check(R"(
+            SELECT k, ascii_lower, unicode_upper, checksum = Digest::Crc32c(s), finite, seconds, valid_pattern
+            FROM TestTable ORDER BY k;
+        )", R"([[1;["[a-z]+"];["ЁЖ"];[%true];[%true];[2u];[%true]];[2;["["];#;[%true];#;#;[%false]]])");
+    }
+
+    Y_UNIT_TEST_TWIN(JsonAccessIsRowDeterministic, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        const TString ddl = TStringBuilder() << R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL,
+                doc Json,
+                has_key Bool GENERATED ALWAYS AS (doc['a'] IS NOT NULL) )" << mode << R"(,
+                PRIMARY KEY (k)
+            );
+        )";
+        TTestFixture fixture(ddl);
+        fixture.Exec(R"(
+            UPSERT INTO TestTable (k, doc) VALUES
+                (1, Json(@@{"a":1}@@)),
+                (2, Json(@@{"b":2}@@)),
+                (3, NULL);
+        )");
+        fixture.Check("SELECT k, has_key FROM TestTable ORDER BY k;", "[[1;[%true]];[2;[%false]];[3;[%false]]]");
     }
 
     Y_UNIT_TEST_TWIN(JsonExistsIsRowDeterministic, Stored) {

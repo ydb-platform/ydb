@@ -97,9 +97,9 @@ namespace NKikimr {
         THullDsSnap GetIndexSnapshot() const {
             return THullDsSnap {
                 HullCtx,
-                LogoBlobs->GetSnapshot(nullptr),
-                Blocks->GetSnapshot(nullptr),
-                Barriers->GetSnapshot(nullptr)
+                LogoBlobs->GetIndexSnapshot(),
+                Blocks->GetIndexSnapshot(),
+                Barriers->GetIndexSnapshot()
             };
         }
     };

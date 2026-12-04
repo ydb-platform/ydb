@@ -126,7 +126,7 @@ namespace NKikimr {
         auto levelSnap = rtCtx->LevelIndex->GetIndexSnapshot();
 
         // prepare iterator and first/last lsns
-        auto freshSegmentSnap = std::make_shared<TFreshSegmentSnapshot>(freshSegment->GetSnapshot());
+        auto freshSegmentSnap = std::make_shared<TFreshSegmentSnapshot>(freshSegment->GetSnapshot(EFreshSnapshot::Data));
         TIterator it(hullCtx, freshSegmentSnap.get());
         it.SeekToFirst();
         ui64 firstLsn = freshSegment->GetFirstLsn();

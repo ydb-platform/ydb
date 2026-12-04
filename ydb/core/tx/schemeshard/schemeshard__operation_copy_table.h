@@ -1,5 +1,7 @@
 #pragma once
 
+#include "schemeshard__pipe_messages.h"
+
 #include <ydb/core/tx/schemeshard/schemeshard_info_types.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/message_seqno.h>
@@ -16,11 +18,13 @@
 // (see the benchmark and the equivalence ut).
 namespace NKikimr::NSchemeShard::NCopyTable {
 
-// A built datashard proposal plus its pipe routing (destination tablet and shard).
+// A staged datashard proposal plus its pipe routing (destination tablet and
+// shard): wire fragments composing one TEvProposeTransaction, with the
+// pass-invariant parts shared by refcount.
 struct TShardProposal {
     TTabletId TabletId;
     TShardIdx ShardIdx;
-    THolder<TEvDataShard::TEvProposeTransaction> Event;
+    TPipeMessageFragments Fragments;
 };
 
 // Plain-data inputs for the ConfigureParts proposal builders, extracted from the
@@ -58,12 +62,19 @@ struct TShardProposalInputs {
 
 void ApplyPartitionConfigStoragePatch(
     NKikimrSchemeOp::TPartitionConfig& config,
-    const NKikimrSchemeOp::TPartitionConfig& patch);
+    const NKikimrSchemeOp::TPartitionConfig& patch
+);
 
 void FillTableDescription(
     TTableInfo& tableInfo, ui32 partitionIdx, ui64 schemaVersion,
     const TString& path, const TString& name, TPathId pathId,
-    NKikimrSchemeOp::TTableDescription* tableDescr);
+    NKikimrSchemeOp::TTableDescription* tableDescr
+);
+
+// The TxBody field header (tag 3, wire type LEN) plus the body size: the wire
+// fragments that follow are the TxBody payload. Composed by hand because a
+// proto serializer cannot emit a length-delimited header without its payload.
+TRcBuf MakeTxBodyOpener(ui64 bodySize);
 
 TVector<TShardProposal> BuildConfigurePartsProposals(const TShardProposalInputs& in);
 

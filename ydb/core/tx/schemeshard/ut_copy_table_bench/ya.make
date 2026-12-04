@@ -1,5 +1,9 @@
 G_BENCHMARK(schemeshard_ut_copy_table_bench)
 
+SIZE(MEDIUM)
+
+TAG(ya:manual)
+
 SRCS(
     b_copy_table.cpp
 )
@@ -18,5 +22,7 @@ PEERDIR(
 )
 
 YQL_LAST_ABI_VERSION()
+
+BENCHMARK_OPTS(--benchmark_min_time=1s)
 
 END()

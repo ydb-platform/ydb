@@ -1,8 +1,11 @@
 #include <ydb/core/tx/schemeshard/schemeshard__operation_copy_table.h> // for TShardProposal and TShardProposalInputs
+#include <ydb/core/tx/schemeshard/schemeshard__operation.h> // for TOperation::TPreSerializedMessage
 
 #include <benchmark/benchmark.h>
+#include <ydb/library/actors/core/event_pb.h> // for TAllocChunkSerializer
 
 #include <util/generic/hash.h>
+#include <util/generic/hash_set.h>
 #include <util/string/builder.h>
 
 using namespace NKikimr;
@@ -112,13 +115,101 @@ BENCHMARK_DEFINE_F(TCopyTableBenchFixture, BuildConfigureParts)(benchmark::State
         auto proposals = NCopyTable::BuildConfigurePartsProposals(*Inputs);
         benchmark::DoNotOptimize(proposals);
     }
+
+    // Staged wire accounting over one round: logical bytes (fragment sizes
+    // summed over all messages) vs unique payload bytes (shared parts counted
+    // once). Keyed by pointer IDENTITY as uintptr_t: THashSet<const char*>
+    // would hash the string content at the address, not the address.
+    auto proposals = NCopyTable::BuildConfigurePartsProposals(*Inputs);
+    i64 wireBytes = 0;
+    i64 uniqueBytes = 0;
+    THashSet<size_t> seen;
+    for (const auto& p : proposals) {
+        for (const auto& fragment : p.Fragments.Items) {
+            wireBytes += static_cast<i64>(fragment.GetSize());
+            if (fragment.GetSize() && seen.insert(reinterpret_cast<uintptr_t>(fragment.GetData())).second) {
+                uniqueBytes += static_cast<i64>(fragment.GetSize());
+            }
+        }
+    }
+    state.counters["wireBytes"] = wireBytes;
+    state.counters["uniqueBytes"] = uniqueBytes;
+}
+
+// Partition axis mirrors the describe bench (up to 100k partitions).
+const auto ArgPartitionCols = [](::benchmark::Benchmark* b) {
+    for (int64_t partitions : {1, 4, 16, 64, 256, 1'024, 4'096, 16'384, 65'536, 100'000}) {
+        for (int64_t cols : {4, 16, 64}) {
+            b->Args({partitions, cols});
+        }
+    }
+};
+
+// The full staged round, production-shaped: build the staged proposals, move
+// each fragment list into a TPreSerializedMessage (as BindMsgToPipe does) and
+// materialize it (as DoBindMsg does) — no per-message copies. The delivery-only
+// share is the difference against the BuildConfigureParts row of the same shape.
+BENCHMARK_DEFINE_F(TCopyTableBenchFixture, BuildStageMaterialize)(benchmark::State& state) {
+    const TOperationId opId(TTxId(42), 0);
+    for (auto _ : state) {
+        auto proposals = NCopyTable::BuildConfigurePartsProposals(*Inputs);
+        for (auto& p : proposals) {
+            TOperation::TPreSerializedMessage msg(
+                TEvDataShard::TEvProposeTransaction::EventType,
+                std::move(p.Fragments),
+                opId
+            );
+            benchmark::DoNotOptimize(msg.Materialize());
+        }
+    }
+}
+
+// The delivery-side cost of the pre-fragments form: the full event (SetTxBody
+// copy + ProcessingParams copy) serialized eagerly by TAllocChunkSerializer —
+// what DoBindMsg did per message before the fragments staging. The bodies are
+// precomputed once (the builder side of the old form is a separate measurement,
+// recorded in plans/copy_table_proposal_optimization.md).
+BENCHMARK_DEFINE_F(TCopyTableBenchFixture, LegacyBuildAndSerialize)(benchmark::State& state) {
+    struct TMsg {
+        TString Body;
+    };
+    TVector<TMsg> msgs;
+    {
+        auto proposals = NCopyTable::BuildConfigurePartsProposals(*Inputs);
+        msgs.reserve(proposals.size());
+        for (auto& p : proposals) {
+            TString wire;
+            for (const auto& fragment : p.Fragments.Items) {
+                wire.append(TStringBuf(fragment.GetData(), fragment.GetSize()));
+            }
+            NKikimrTxDataShard::TEvProposeTransaction rec;
+            Y_ABORT_UNLESS(rec.ParseFromString(wire));
+            msgs.push_back({TString(rec.GetTxBody())});
+        }
+    }
+
+    for (auto _ : state) {
+        for (const auto& m : msgs) {
+            auto ev = MakeHolder<TEvDataShard::TEvProposeTransaction>(
+                NKikimrTxDataShard::TX_KIND_SCHEME, Inputs->SelfTabletId, Inputs->SelfId,
+                ui64(TTxId(42)), m.Body, Inputs->DstProcessingParams
+            );
+            TAllocChunkSerializer serializer;
+            const bool ok = ev->SerializeToArcadiaStream(&serializer);
+            Y_ABORT_UNLESS(ok);
+            benchmark::DoNotOptimize(serializer.Release(ev->CreateSerializationInfo(false)));
+        }
+    }
 }
 
 BENCHMARK_REGISTER_F(TCopyTableBenchFixture, BuildConfigureParts)
-    ->ArgsProduct({
-        {1, 4, 16, 64, 256},   // partition count
-        {4, 16, 64}             // value column count
-    })
+    ->Apply(ArgPartitionCols)
+    ->Unit(benchmark::kMicrosecond);
+BENCHMARK_REGISTER_F(TCopyTableBenchFixture, BuildStageMaterialize)
+    ->Apply(ArgPartitionCols)
+    ->Unit(benchmark::kMicrosecond);
+BENCHMARK_REGISTER_F(TCopyTableBenchFixture, LegacyBuildAndSerialize)
+    ->Apply(ArgPartitionCols)
     ->Unit(benchmark::kMicrosecond);
 
 } // namespace

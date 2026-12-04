@@ -1,14 +1,17 @@
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
 #include "schemeshard__operation_states.h"
+#include "schemeshard__operation_copy_table.h"  // for TShardProposal and TShardProposalInputs
 #include "schemeshard_cdc_stream_common.h"
 #include "schemeshard_impl.h"
 #include "schemeshard_tx_infly.h"
 #include "schemeshard__tenant_shred_manager.h"
-#include "schemeshard__operation_copy_table.h"  // for TShardProposal and TShardProposalInputs
 
 #include <ydb/core/base/subdomain.h>
 #include <ydb/core/mind/hive/hive.h>
+
+#include <google/protobuf/io/coded_stream.h>
+#include <google/protobuf/io/zero_copy_stream_impl_lite.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
@@ -76,7 +79,8 @@ void FillTableDescriptionForShardIdx(
     if (const auto* patch = tableInfo.PerShardPartitionConfig.FindPtr(shardIdx)) {
         ApplyPartitionConfigStoragePatch(
             *tableDescr->MutablePartitionConfig(),
-            *patch);
+            *patch
+        );
     }
 
     if (tableInfo.IsBackup) {
@@ -119,50 +123,59 @@ void FillTableDescription(
         std::move(rangeBegin),
         std::move(rangeEnd),
         true /* rangeBeginInclusive */, false /* rangeEndInclusive */,
-        path, name, pathId);
+        path, name, pathId
+    );
     tableDescr->SetTableSchemaVersion(schemaVersion);
 }
 
-// The event is created with an empty TxBody; the caller appends serialized pieces
-// directly into Record.MutableTxBody().
-THolder<TEvDataShard::TEvProposeTransaction> MakeDataShardProposal(
-    ui64 tabletId,
+// The event envelope: all Record fields except TxBody, filled by the
+// body-less TEvProposeTransaction constructor (datashard.h) and serialized
+// once per pass; every staged message references it by refcount.
+static TString BuildEnvelopeRecord(
+    ui64 selfTabletId,
     const TActorId& selfId,
     TTxId txId,
-    const NKikimrSubDomains::TProcessingParams& processingParams
+    const NKikimrSubDomains::TProcessingParams& processingParams,
+    ui64 subDomainPathId
 ) {
-    return MakeHolder<TEvDataShard::TEvProposeTransaction>(
-        NKikimrTxDataShard::TX_KIND_SCHEME, tabletId, selfId,
-        ui64(txId), TStringBuf(""), processingParams
+    auto ev = MakeHolder<TEvDataShard::TEvProposeTransaction>(
+        NKikimrTxDataShard::TX_KIND_SCHEME, selfTabletId, selfId,
+        ui64(txId), processingParams
     );
+    if (subDomainPathId) {
+        ev->Record.SetSubDomainPathId(subDomainPathId);
+    }
+    return ev->Record.SerializeAsString();
+}
+
+TRcBuf MakeTxBodyOpener(ui64 bodySize) {
+    TString buf;
+    {
+        google::protobuf::io::StringOutputStream stream(&buf);
+        google::protobuf::io::CodedOutputStream coded(&stream);
+        coded.WriteTag((NKikimrTxDataShard::TEvProposeTransaction::kTxBodyFieldNumber << 3) | 0x02);
+        coded.WriteVarint64(bodySize);
+    }
+    return MakePipeMessageFragment(std::move(buf));
 }
 
 namespace {
 
-// A "piece" is a serialized TFlatSchemeTransaction with exactly one top-level
-// field set. Protobuf parse semantics make concatenating pieces equivalent to
-// merging the messages (repeated fields concatenate, scalars last-win, message
-// fields merge), so the body is assembled as invariant pieces plus a
-// per-partition delta. The delta must contain no repeated fields, and
-// PartitionConfig must live in the delta only (a duplicated message field
-// merges instead of overriding).
+// A "piece" is a serialized TFlatSchemeTransaction; concatenating pieces of the
+// common part and the per-partition delta inside the TxBody region merges them
+// on parse (repeated fields concatenate, scalars last-win, message fields
+// merge). The delta must contain no repeated fields present in the common
+// part, and PartitionConfig must live in the delta only (a duplicated message
+// field merges instead of overriding).
 void SerializePiece(TString& out, NKikimrTxDataShard::TFlatSchemeTransaction& t) {
     out.clear();
     Y_PROTOBUF_SUPPRESS_NODISCARD t.SerializeToString(&out);
 }
 
-// SeqNo is identical for all partitions in one round.
-TString BuildSeqNoPiece(const TShardProposalInputs& in) {
-    NKikimrTxDataShard::TFlatSchemeTransaction t;
-    TSchemeShard::FillSeqNo(t, in.SeqNo);
-    TString piece;
-    SerializePiece(piece, t);
-    return piece;
-}
-
-// Invariant part of the dst CreateTable description; per-partition fields
-// (range, schema version, PartitionConfig) are supplied by the delta.
-TString BuildCreateTableCommonPiece(const TShardProposalInputs& in) {
+// Shared body of the dst proposal: the CreateTable description minus the
+// per-partition fields (supplied by the delta), the ReceiveSnapshot table id
+// (the ReceiveFrom list is per-partition) and the SeqNo.
+TString BuildDstBodyCommon(const TShardProposalInputs& in) {
     NKikimrTxDataShard::TFlatSchemeTransaction t;
     auto* createTable = t.MutableCreateTable();
     // Partition 0's full description minus the delta fields; PartitionConfig is
@@ -184,28 +197,23 @@ TString BuildCreateTableCommonPiece(const TShardProposalInputs& in) {
     if (in.DstChildrenTemplate.SequencesSize()) {
         createTable->MutableSequences()->CopyFrom(in.DstChildrenTemplate.GetSequences());
     }
-    TString piece;
-    SerializePiece(piece, t);
-    return piece;
-}
 
-// Invariant part of the dst ReceiveSnapshot: the target table id. The
-// ReceiveFrom list is per-partition (repeated — concatenates).
-TString BuildReceiveSnapshotCommonPiece(const TShardProposalInputs& in) {
-    NKikimrTxDataShard::TFlatSchemeTransaction t;
     auto* snapshot = t.MutableReceiveSnapshot();
     snapshot->SetTableId_Deprecated(in.TargetPathId.LocalPathId);
     snapshot->MutableTableId()->SetOwnerId(in.TargetPathId.OwnerId);
     snapshot->MutableTableId()->SetTableId(in.TargetPathId.LocalPathId);
+
+    TSchemeShard::FillSeqNo(t, in.SeqNo);
+
     TString piece;
     SerializePiece(piece, t);
     return piece;
 }
 
-// Invariant part of the src proposal: SendSnapshot + ReadOnly for a plain copy,
-// or CreateIncrementalBackupSrc with the drop/create notices for an incremental
-// backup. The SendTo shard is per-partition (repeated — concatenates).
-TString BuildSrcCommonPiece(const TShardProposalInputs& in) {
+// Shared body of the src proposal: SendSnapshot + ReadOnly for a plain copy, or
+// CreateIncrementalBackupSrc with the drop/create notices for an incremental
+// backup (the SendTo shard is per-partition), plus the SeqNo.
+TString BuildSrcBodyCommon(const TShardProposalInputs& in) {
     NKikimrTxDataShard::TFlatSchemeTransaction t;
     if (in.UseIncrementalBackup) {
         auto& combined = *t.MutableCreateIncrementalBackupSrc();
@@ -238,6 +246,9 @@ TString BuildSrcCommonPiece(const TShardProposalInputs& in) {
         snapshot.MutableTableId()->SetTableId(in.SourcePathId.LocalPathId);
         t.SetReadOnly(true);
     }
+
+    TSchemeShard::FillSeqNo(t, in.SeqNo);
+
     TString piece;
     SerializePiece(piece, t);
     return piece;
@@ -289,11 +300,17 @@ TVector<TShardProposal> BuildConfigurePartsProposals(const TShardProposalInputs&
     }
     proposals.reserve(dstPartitions.size() * 2);
 
-    // Invariant pieces, serialized once per call and shared by all partitions.
-    const TString seqNoPiece = BuildSeqNoPiece(in);
-    const TString createTableCommon = BuildCreateTableCommonPiece(in);
-    const TString receiveSnapshotCommon = BuildReceiveSnapshotCommonPiece(in);
-    const TString srcCommon = BuildSrcCommonPiece(in);
+    // Shared per-pass fragments: the event envelope (Record fields sans TxBody)
+    // and the body common part. Every staged message references them by
+    // refcount (see the lifecycle comment in schemeshard__pipe_messages.h).
+    const TRcBuf dstEnvelope = MakePipeMessageFragment(BuildEnvelopeRecord(
+        in.SelfTabletId, in.SelfId, in.TxId, in.DstProcessingParams, in.DstSubDomainPathId)
+    );
+    const TRcBuf srcEnvelope = MakePipeMessageFragment(BuildEnvelopeRecord(
+        in.SelfTabletId, in.SelfId, in.TxId, in.DstProcessingParams, 0)
+    );
+    const TRcBuf dstBodyCommon = MakePipeMessageFragment(BuildDstBodyCommon(in));
+    const TRcBuf srcBodyCommon = MakePipeMessageFragment(BuildSrcBodyCommon(in));
 
     // Scratch message on a per-call arena: Clear() between partitions keeps the
     // allocated string storage instead of freeing and reallocating it.
@@ -307,32 +324,25 @@ TVector<TShardProposal> BuildConfigurePartsProposals(const TShardProposalInputs&
         const TShardIdx dstShardIdx = dstPartitions[i]->ShardIdx;
         const TTabletId dstDatashardId = in.ShardToTablet(dstShardIdx);
 
-        // Dst "CreateTable + ReceiveParts" proposal.
+        // Dst "CreateTable + ReceiveParts" proposal: envelope | TxBody opener |
+        // common body | delta (CreateTable delta + ReceiveFrom).
         {
             scratchTx->Clear();
             BuildCreateTableDelta(in, i, *scratchTx);
-            SerializePiece(scratch, *scratchTx);
-
-            auto ev = MakeDataShardProposal(in.SelfTabletId, in.SelfId, in.TxId, in.DstProcessingParams);
-            TString& body = *ev->Record.MutableTxBody();
-            body.append(createTableCommon);
-            body.append(scratch);
-            body.append(receiveSnapshotCommon);
-
-            scratchTx->Clear();
             scratchTx->MutableReceiveSnapshot()->AddReceiveFrom()->SetShard(ui64(srcDatashardId));
             SerializePiece(scratch, *scratchTx);
-            body.append(scratch);
 
-            body.append(seqNoPiece);
-
-            if (in.DstSubDomainPathId) {
-                ev->Record.SetSubDomainPathId(in.DstSubDomainPathId);
-            }
-            proposals.push_back({dstDatashardId, dstShardIdx, std::move(ev)});
+            TPipeMessageFragments fragments;
+            fragments.Items.reserve(4);
+            fragments.Items.push_back(dstEnvelope);
+            fragments.Items.push_back(MakeTxBodyOpener(dstBodyCommon.GetSize() + scratch.size()));
+            fragments.Items.push_back(dstBodyCommon);
+            fragments.Items.push_back(MakePipeMessageFragment(std::move(scratch)));
+            proposals.push_back({dstDatashardId, dstShardIdx, std::move(fragments)});
         }
 
-        // Src "SendParts" / incremental-backup proposal.
+        // Src "SendParts" / incremental-backup proposal: envelope | TxBody
+        // opener | common body | delta (SendTo).
         {
             scratchTx->Clear();
             if (in.UseIncrementalBackup) {
@@ -342,12 +352,13 @@ TVector<TShardProposal> BuildConfigurePartsProposals(const TShardProposalInputs&
             }
             SerializePiece(scratch, *scratchTx);
 
-            auto ev = MakeDataShardProposal(in.SelfTabletId, in.SelfId, in.TxId, in.DstProcessingParams);
-            TString& body = *ev->Record.MutableTxBody();
-            body.append(srcCommon);
-            body.append(scratch);
-            body.append(seqNoPiece);
-            proposals.push_back({srcDatashardId, srcShardIdx, std::move(ev)});
+            TPipeMessageFragments fragments;
+            fragments.Items.reserve(4);
+            fragments.Items.push_back(srcEnvelope);
+            fragments.Items.push_back(MakeTxBodyOpener(srcBodyCommon.GetSize() + scratch.size()));
+            fragments.Items.push_back(srcBodyCommon);
+            fragments.Items.push_back(MakePipeMessageFragment(std::move(scratch)));
+            proposals.push_back({srcDatashardId, srcShardIdx, std::move(fragments)});
         }
     }
 
@@ -498,7 +509,9 @@ public:
                 {"seqNo", seqNo},
             );
 
-            context.OnComplete.BindMsgToPipe(OperationId, p.TabletId, p.ShardIdx, p.Event.Release());
+            context.OnComplete.BindMsgToPipe(OperationId, p.TabletId, p.ShardIdx,
+                TEvDataShard::TEvProposeTransaction::EventType, std::move(p.Fragments)
+            );
         }
 
         txState->UpdateShardsInProgress();

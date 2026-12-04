@@ -1,4 +1,7 @@
 #include <ydb/core/tx/schemeshard/schemeshard__operation_copy_table.h> // for TShardProposal and TShardProposalInputs
+#include <ydb/core/tx/schemeshard/schemeshard__operation.h> // for TOperation::TPreSerializedMessage
+
+#include <ydb/library/actors/core/event_load.h> // for TEventSerializedData
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -106,17 +109,19 @@ void RefFillSeqNo(NKikimrTxDataShard::TFlatSchemeTransaction& tx, TMessageSeqNo 
 
 THolder<TEvDataShard::TEvProposeTransaction> RefMakeProposal(
     ui64 tabletId, const TActorId& selfId, TTxId txId,
-    const TString& body, const NKikimrSubDomains::TProcessingParams& params)
+    const TString& body, const NKikimrSubDomains::TProcessingParams& params
+)
 {
     return MakeHolder<TEvDataShard::TEvProposeTransaction>(
         NKikimrTxDataShard::TX_KIND_SCHEME, tabletId, selfId,
-        ui64(txId), body, params);
+        ui64(txId), body, params
+    );
 }
 
 struct TRefProposal {
     TTabletId TabletId;
     TShardIdx ShardIdx;
-    TString Body;  // serialized TFlatSchemeTransaction
+    TString Body;  // full serialized TEvProposeTransaction record
 };
 
 TVector<TRefProposal> RefBuildProposals(const NCopyTable::TShardProposalInputs& in) {
@@ -140,7 +145,8 @@ TVector<TRefProposal> RefBuildProposals(const NCopyTable::TShardProposalInputs& 
             auto* createTable = newShardTx.MutableCreateTable();
             NCopyTable::FillTableDescription(
                 in.DstTable, i, in.DstSchemaVersion,
-                in.DstPath, in.DstName, in.TargetPathId, createTable);
+                in.DstPath, in.DstName, in.TargetPathId, createTable
+            );
             if (in.DstChildrenTemplate.TableIndexesSize()) {
                 createTable->MutableTableIndexes()->CopyFrom(in.DstChildrenTemplate.GetTableIndexes());
             }
@@ -157,11 +163,12 @@ TVector<TRefProposal> RefBuildProposals(const NCopyTable::TShardProposalInputs& 
             newShardTx.MutableReceiveSnapshot()->AddReceiveFrom()->SetShard(ui64(srcDatashardId));
 
             auto ev = RefMakeProposal(in.SelfTabletId, in.SelfId, in.TxId,
-                newShardTx.SerializeAsString(), in.DstProcessingParams);
+                newShardTx.SerializeAsString(), in.DstProcessingParams
+            );
             if (in.DstSubDomainPathId) {
                 ev->Record.SetSubDomainPathId(in.DstSubDomainPathId);
             }
-            proposals.push_back({dstDatashardId, dstShardIdx, ev->Record.GetTxBody()});
+            proposals.push_back({dstDatashardId, dstShardIdx, ev->Record.SerializeAsString()});
         }
 
         // --- src proposal: SendSnapshot / CreateIncrementalBackupSrc ---
@@ -202,37 +209,82 @@ TVector<TRefProposal> RefBuildProposals(const NCopyTable::TShardProposalInputs& 
             }
 
             auto ev = RefMakeProposal(in.SelfTabletId, in.SelfId, in.TxId,
-                oldShardTx.SerializeAsString(), in.DstProcessingParams);
-            proposals.push_back({srcDatashardId, srcShardIdx, ev->Record.GetTxBody()});
+                oldShardTx.SerializeAsString(), in.DstProcessingParams
+            );
+            proposals.push_back({srcDatashardId, srcShardIdx, ev->Record.SerializeAsString()});
         }
     }
 
     return proposals;
 }
 
-// Canonical comparison: parse both bodies and compare the re-serialization, so
-// field ordering / concatenation differences do not matter, only semantics.
+// Chain the staged fragments into the full wire bytes of the proposal event.
+TString ChainFragments(const NCopyTable::TShardProposal& proposal) {
+    TString wire;
+    for (const auto& fragment : proposal.Fragments.Items) {
+        wire.append(TStringBuf(fragment.GetData(), fragment.GetSize()));
+    }
+    return wire;
+}
+
+// Read the wire bytes back from a chunked event form, chunk by chunk.
+static TString ReadChunks(TRope::TConstIterator it) {
+    TString out;
+    for (; it.Valid(); it.AdvanceToNextContiguousBlock()) {
+        out.append(it.ContiguousData(), it.ContiguousSize());
+    }
+    return out;
+}
+
+// Whole-message equivalence: the chained staged fragments must parse to the same
+// event the full-build reference produces. TxBody is compared at the
+// TFlatSchemeTransaction level (the staged common+delta concat is not canonical),
+// the envelope after clearing TxBody. The staged bytes are additionally checked
+// through their chunked forms: the production materialization (one rope chunk per
+// fragment) and a re-chunking into 3-byte pieces (transport-style small chunks).
 void AssertProposalsEquivalent(
     const TVector<NCopyTable::TShardProposal>& actual,
-    const TVector<TRefProposal>& expected)
+    const TVector<TRefProposal>& expected
+)
 {
     UNIT_ASSERT_VALUES_EQUAL(actual.size(), expected.size());
     for (size_t i = 0; i < actual.size(); ++i) {
         UNIT_ASSERT_VALUES_EQUAL(ui64(actual[i].TabletId), ui64(expected[i].TabletId));
         UNIT_ASSERT_VALUES_EQUAL(actual[i].ShardIdx, expected[i].ShardIdx);
 
-        NKikimrTxDataShard::TFlatSchemeTransaction actualTx, expectedTx;
-        UNIT_ASSERT(actualTx.ParseFromString(actual[i].Event->Record.GetTxBody()));
-        UNIT_ASSERT(expectedTx.ParseFromString(expected[i].Body));
-        UNIT_ASSERT_VALUES_EQUAL(
-            actualTx.SerializeAsString(),
-            expectedTx.SerializeAsString());
+        TString actualWire = ChainFragments(actual[i]);
 
-        // Event envelope fields must match too.
-        UNIT_ASSERT_VALUES_EQUAL(
-            ui64(actual[i].Event->Record.GetTxId()), ui64(42));
-        UNIT_ASSERT_VALUES_EQUAL(
-            actual[i].Event->Record.GetSchemeShardId(), 72057594046678944ull);
+        // Production chunking: materialize the staged fragment list the way
+        // TPreSerializedMessage::Materialize() does and read the chunks back.
+        TOperation::TPreSerializedMessage msg(
+            TEvDataShard::TEvProposeTransaction::EventType,
+            TPipeMessageFragments(actual[i].Fragments),
+            TOperationId(TTxId(42), 0)
+        );
+        UNIT_ASSERT_VALUES_EQUAL(ReadChunks(msg.Materialize()->GetBeginIter()), actualWire);
+
+        // Small-chunk stress: re-chunk the wire into 3-byte pieces.
+        {
+            TRope rope;
+            for (size_t j = 0; j < actualWire.size(); j += 3) {
+                rope.Insert(rope.End(), TRope(TRcBuf(TString(actualWire.substr(j, 3)))));
+            }
+            NActors::TEventSerializedData chunked(std::move(rope), NActors::TEventSerializationInfo{});
+            UNIT_ASSERT_VALUES_EQUAL(ReadChunks(chunked.GetBeginIter()), actualWire);
+        }
+
+        NKikimrTxDataShard::TEvProposeTransaction actualRec, expectedRec;
+        UNIT_ASSERT(actualRec.ParseFromString(actualWire));
+        UNIT_ASSERT(expectedRec.ParseFromString(expected[i].Body));
+
+        NKikimrTxDataShard::TFlatSchemeTransaction actualBody, expectedBody;
+        UNIT_ASSERT(actualBody.ParseFromString(actualRec.GetTxBody()));
+        UNIT_ASSERT(expectedBody.ParseFromString(expectedRec.GetTxBody()));
+        UNIT_ASSERT_VALUES_EQUAL(actualBody.SerializeAsString(), expectedBody.SerializeAsString());
+
+        actualRec.ClearTxBody();
+        expectedRec.ClearTxBody();
+        UNIT_ASSERT_VALUES_EQUAL(actualRec.SerializeAsString(), expectedRec.SerializeAsString());
     }
 }
 
@@ -241,7 +293,7 @@ void AssertProposalsEquivalent(
 Y_UNIT_TEST_SUITE(TCopyTableProposalsEquivalence) {
 
     Y_UNIT_TEST(Basic) {
-        for (ui32 n : {1u, 4u, 16u}) {
+        for (ui32 n : {1u, 4u, 16u, 64u, 256u}) {
             for (bool withPatch : {false, true}) {
                 auto in = MakeTestInputs(n, withPatch);
                 auto inputs = in.MakeInputs();
@@ -255,15 +307,20 @@ Y_UNIT_TEST_SUITE(TCopyTableProposalsEquivalence) {
                 if (withPatch) {
                     for (size_t p = 0; p < n; ++p) {
                         const auto& proposal = actual[2 * p];
+                        NKikimrTxDataShard::TEvProposeTransaction rec;
+                        UNIT_ASSERT(rec.ParseFromString(ChainFragments(proposal)));
                         NKikimrTxDataShard::TFlatSchemeTransaction tx;
-                        UNIT_ASSERT(tx.ParseFromString(proposal.Event->Record.GetTxBody()));
+                        UNIT_ASSERT(tx.ParseFromString(rec.GetTxBody()));
                         UNIT_ASSERT_C(tx.GetCreateTable().HasPartitionConfig(),
-                            "patched proposal must carry PartitionConfig");
+                            "patched proposal must carry PartitionConfig"
+                        );
                         UNIT_ASSERT_VALUES_EQUAL(
-                            tx.GetCreateTable().GetPartitionConfig().StorageRoomsSize(), 1);
+                            tx.GetCreateTable().GetPartitionConfig().StorageRoomsSize(), 1
+                        );
                         UNIT_ASSERT_VALUES_EQUAL(
                             tx.GetCreateTable().GetPartitionConfig().GetStorageRooms(0).GetRoomId(),
-                            p % 2);
+                            p % 2
+                        );
                     }
                 }
             }
@@ -277,27 +334,32 @@ Y_UNIT_TEST_SUITE(TCopyTableProposalsEquivalence) {
         auto inputs = in.MakeInputs();
         AssertProposalsEquivalent(
             NCopyTable::BuildConfigurePartsProposals(inputs),
-            RefBuildProposals(inputs));
+            RefBuildProposals(inputs)
+        );
     }
 
     Y_UNIT_TEST(ReplicationConfig) {
         auto in = MakeTestInputs(4, false);
         in.DstTable->MutableReplicationConfig().SetMode(
-            NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY);
+            NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY
+        );
         auto inputs = in.MakeInputs();
         AssertProposalsEquivalent(
             NCopyTable::BuildConfigurePartsProposals(inputs),
-            RefBuildProposals(inputs));
+            RefBuildProposals(inputs)
+        );
     }
 
     Y_UNIT_TEST(IncrementalBackupConfig) {
         auto in = MakeTestInputs(4, false);
         in.DstTable->MutableIncrementalBackupConfig().SetMode(
-            NKikimrSchemeOp::TTableIncrementalBackupConfig::RESTORE_MODE_INCREMENTAL_BACKUP);
+            NKikimrSchemeOp::TTableIncrementalBackupConfig::RESTORE_MODE_INCREMENTAL_BACKUP
+        );
         auto inputs = in.MakeInputs();
         AssertProposalsEquivalent(
             NCopyTable::BuildConfigurePartsProposals(inputs),
-            RefBuildProposals(inputs));
+            RefBuildProposals(inputs)
+        );
     }
 
     Y_UNIT_TEST(IncrementalBackupSrcPath) {
@@ -309,10 +371,12 @@ Y_UNIT_TEST_SUITE(TCopyTableProposalsEquivalence) {
         auto inputs = in.MakeInputs(
             /*useIncrementalBackup=*/true,
             /*coordVersion=*/99,
-            /*cdcPathId=*/TPathId(1, 13));
+            /*cdcPathId=*/TPathId(1, 13)
+        );
         AssertProposalsEquivalent(
             NCopyTable::BuildConfigurePartsProposals(inputs),
-            RefBuildProposals(inputs));
+            RefBuildProposals(inputs)
+        );
     }
 
     Y_UNIT_TEST(ChildrenTemplate) {
@@ -324,7 +388,23 @@ Y_UNIT_TEST_SUITE(TCopyTableProposalsEquivalence) {
         auto inputs = in.MakeInputs();
         AssertProposalsEquivalent(
             NCopyTable::BuildConfigurePartsProposals(inputs),
-            RefBuildProposals(inputs));
+            RefBuildProposals(inputs)
+        );
+    }
+
+    Y_UNIT_TEST(TxBodyOpener) {
+        // The hand-composed opener must parse as the TxBody field header for
+        // bodies of every varint width.
+        for (ui64 size : {0ull, 127ull, 128ull, 16383ull, 16384ull, 2097151ull, 2097152ull}) {
+            const TString body(size, 'x');
+            const auto opener = NCopyTable::MakeTxBodyOpener(body.size());
+            TString wire = TString(opener.GetData(), opener.GetSize());
+            wire += body;
+
+            NKikimrTxDataShard::TEvProposeTransaction rec;
+            UNIT_ASSERT_C(rec.ParseFromString(wire), "bodySize=" << size);
+            UNIT_ASSERT_VALUES_EQUAL_C(rec.GetTxBody(), body, "bodySize=" << size);
+        }
     }
 
 } // Y_UNIT_TEST_SUITE(TCopyTableProposalsEquivalence)

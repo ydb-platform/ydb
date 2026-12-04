@@ -5,14 +5,12 @@
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/schemeshard/index/build_index.h>
-#include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/tx.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/protos/index_builder.pb.h>
 
-#include <ydb/public/api/grpc/draft/ydb_object_storage_v1.grpc.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/operation/operation.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/import/import.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
@@ -20,11 +18,10 @@
 
 #include <library/cpp/json/json_reader.h>
 
-#include <grpcpp/client_context.h>
-#include <grpcpp/create_channel.h>
-#include <grpcpp/security/credentials.h>
+#include <util/string/join.h>
 
 #include <initializer_list>
+#include <iterator>
 
 namespace NKikimr::NKqp {
 
@@ -283,14 +280,17 @@ TString RowsYson(std::initializer_list<const char*> rows) {
     return result;
 }
 
-enum class ECreateGenerated { Create, Alter };
+enum class EGeneratedColumnSetup {
+    CreateTable,
+    AlterTable,
+};
 
 class TTestFixture {
 public:
-    explicit TTestFixture(ECreateGenerated mode, const std::string& seed = MultiGeneratedSeed)
-        : TTestFixture(mode == ECreateGenerated::Alter ? MultiGeneratedBaseTableDDL : MultiGeneratedTableDDL, seed)
+    explicit TTestFixture(EGeneratedColumnSetup setup, const std::string& seed = MultiGeneratedSeed)
+        : TTestFixture(setup == EGeneratedColumnSetup::AlterTable ? MultiGeneratedBaseTableDDL : MultiGeneratedTableDDL, seed)
     {
-        if (mode == ECreateGenerated::Alter) {
+        if (setup == EGeneratedColumnSetup::AlterTable) {
             Exec("ALTER TABLE TestTable ADD COLUMN g1 Int32 GENERATED ALWAYS AS (COALESCE(a, 0) + COALESCE(b, 0)) STORED;");
             Exec("ALTER TABLE TestTable ADD COLUMN g2 Int32 GENERATED ALWAYS AS (COALESCE(b, 0) * 10 + COALESCE(c, 0)) STORED;");
         }
@@ -821,8 +821,6 @@ void CheckVirtualReturningWithFulltextIndex(bool compact) {
         "[[1;21]]");
 }
 
-// Every phase writes to rows in each of three scan batches. Thus middle/end
-// writes cover both committed backfill and stale batches still awaiting upload.
 enum class EGeneratedBuildFailure {
     None,
     RestartScan,
@@ -830,19 +828,170 @@ enum class EGeneratedBuildFailure {
     LoseUploadAck,
 };
 
+enum class EDmlOperation {
+    Upsert,
+    Insert,
+    Replace,
+    UpdateWhere,
+    UpdateOn,
+    DeleteWhere,
+    DeleteOn,
+};
+
+constexpr EDmlOperation DmlOperations[] = {
+    EDmlOperation::Upsert,
+    EDmlOperation::Insert,
+    EDmlOperation::Replace,
+    EDmlOperation::UpdateWhere,
+    EDmlOperation::UpdateOn,
+    EDmlOperation::DeleteWhere,
+    EDmlOperation::DeleteOn,
+};
+constexpr int DmlOperationCount = std::size(DmlOperations);
+constexpr int ScanBatches = 3;
+constexpr int Payloads = 8; // subsets of a, b, and c
+constexpr int WritePhases = ScanBatches + 1;
+constexpr int RowsPerBatch = DmlOperationCount * Payloads * WritePhases + 1;
+constexpr int BatchKeyStride = 1000;
+constexpr int FirstInsertedKey = 10000;
+constexpr int InsertedPhaseStride = 1000;
+constexpr int InsertedOperationStride = 100;
+constexpr int InsertedPayloadStride = 10;
+
+TExecuteQueryResult ExecuteOnRuntime(TKikimrRunner& kikimr, TQueryClient& client, const TString& query, bool success = true) {
+    auto result = kikimr.RunCall([&] { return client.ExecuteQuery(query, TTxControl::NoTx()).GetValueSync(); });
+    UNIT_ASSERT_VALUES_EQUAL_C(result.IsSuccess(), success, query << ": " << result.GetIssues().ToString());
+    return result;
+}
+
+bool IsGeneratedScan(const NKikimrTxDataShard::TEvBuildIndexCreateRequest& request) {
+    const auto& columns = request.GetColumnBuildSettings();
+    return columns.columnSize() == 1 && columns.column(0).has_default_from_expression();
+}
+
+i32 ReadInt32Key(const TString& key) {
+    return TSerializedCellVec(key).GetCells().at(0).AsValue<i32>();
+}
+
+struct TDmlKeys {
+    TVector<int> Existing;
+    TVector<int> All;
+};
+
+TDmlKeys MakeDmlKeys(int phase, int operationIndex, int payload) {
+    TDmlKeys keys;
+    const int row = (phase * DmlOperationCount + operationIndex) * Payloads + payload + 1;
+    for (int batch = 0; batch < ScanBatches; ++batch) {
+        keys.Existing.push_back(batch * BatchKeyStride + row);
+    }
+    keys.All = keys.Existing;
+    for (int batch = 0; batch < ScanBatches; ++batch) {
+        keys.All.push_back(FirstInsertedKey + phase * InsertedPhaseStride + operationIndex * InsertedOperationStride
+            + payload * InsertedPayloadStride + batch);
+    }
+    return keys;
+}
+
+TStringBuf DmlPrefix(EDmlOperation operation) {
+    switch (operation) {
+        case EDmlOperation::Upsert: return "UPSERT INTO ";
+        case EDmlOperation::Insert: return "INSERT INTO ";
+        case EDmlOperation::Replace: return "REPLACE INTO ";
+        case EDmlOperation::UpdateWhere:
+        case EDmlOperation::UpdateOn: return "UPDATE ";
+        case EDmlOperation::DeleteWhere:
+        case EDmlOperation::DeleteOn: return "DELETE FROM ";
+    }
+    Y_ABORT("Unknown DML operation");
+}
+
+TString MakeDmlQuery(EDmlOperation operation, TStringBuf table, const TVector<int>& keys, int phase, int payload) {
+    const bool writeA = payload & 1;
+    const bool writeB = payload & 2;
+    const bool writeC = payload & 4;
+    const int spare = 10 + phase;
+    const int a = 10 + phase;
+    const int b = 20 + phase;
+    const int c = 30 + phase;
+
+    TStringBuilder query;
+    query << DmlPrefix(operation) << table;
+    if (operation == EDmlOperation::UpdateWhere) {
+        query << " SET spare = " << spare;
+        if (writeA) {
+            // Set a to NULL for keys in the middle batch.
+            query << ", a = IF(k IN (" << keys[1] << "," << keys[ScanBatches + 1] << "), NULL, " << a << ")";
+        }
+        if (writeB) {
+            query << ", b = " << b;
+        }
+        if (writeC) {
+            query << ", c = " << c;
+        }
+    }
+    if (operation == EDmlOperation::UpdateWhere || operation == EDmlOperation::DeleteWhere) {
+        return query << " WHERE k IN (" << JoinSeq(",", keys) << ");";
+    }
+
+    const bool onKeys = operation == EDmlOperation::UpdateOn || operation == EDmlOperation::DeleteOn;
+    const bool writeValues = operation != EDmlOperation::DeleteOn;
+    query << (onKeys ? " ON (k" : " (k");
+    if (writeValues) {
+        query << ", spare";
+        if (writeA) {
+            query << ", a";
+        }
+        if (writeB) {
+            query << ", b";
+        }
+        if (writeC) {
+            query << ", c";
+        }
+    }
+    query << ") VALUES ";
+    for (size_t i = 0; i < keys.size(); ++i) {
+        query << (i ? ",(" : "(") << keys[i];
+        if (writeValues) {
+            query << "," << spare;
+            if (writeA) {
+                query << "," << (i % ScanBatches == 1 ? TString("NULL") : ToString(a));
+            }
+            if (writeB) {
+                query << "," << b;
+            }
+            if (writeC) {
+                query << "," << c;
+            }
+        }
+        query << ")";
+    }
+    return query << ";";
+}
+
+void CheckUploadValues(const NKikimrTxDataShard::TEvUploadRowsRequest& upload, const TResultSet& expected) {
+    UNIT_ASSERT_VALUES_EQUAL(upload.RowsSize(), expected.RowsCount());
+    TResultSetParser parser(expected);
+    for (const auto& row : upload.GetRows()) {
+        UNIT_ASSERT(parser.TryNextRow());
+        UNIT_ASSERT_VALUES_EQUAL(ReadInt32Key(row.GetKeyColumns()), parser.ColumnParser("k").GetInt32());
+        const TSerializedCellVec values(row.GetValueColumns());
+        const auto value = parser.ColumnParser("g").GetOptionalInt32();
+        UNIT_ASSERT_VALUES_EQUAL(values.GetCells().at(0).IsNull(), !value.has_value());
+        if (value) {
+            UNIT_ASSERT_VALUES_EQUAL(values.GetCells().at(0).AsValue<i32>(), *value);
+        }
+    }
+    UNIT_ASSERT(!parser.TryNextRow());
+}
+
 void CheckGeneratedBuildConcurrentWrites(const TString& expression, int initialValue, EGeneratedBuildFailure failure) {
-    constexpr int Operations = 7;
-    constexpr int Payloads = 8; // all subsets of a, b, c, encoded as a bit mask
-    constexpr int Phases = 4;
-    constexpr int RowsPerBatch = Operations * Payloads * Phases + 1;
     TKikimrRunner kikimr(TKikimrSettings(GeneratedColumnsAppConfig()).SetWithSampleTables(false).SetUseRealThreads(false));
     auto client = kikimr.GetQueryClient();
     auto& runtime = *kikimr.GetTestServer().GetRuntime();
     const auto execute = [&](const TString& query, bool success = true) {
-        auto result = kikimr.RunCall([&] { return client.ExecuteQuery(std::string(query), TTxControl::NoTx()).GetValueSync(); });
-        UNIT_ASSERT_VALUES_EQUAL_C(result.IsSuccess(), success, query << ": " << result.GetIssues().ToString());
-        return result;
+        return ExecuteOnRuntime(kikimr, client, query, success);
     };
+
     for (const TString table : {"Building", "Reference"}) {
         execute(TStringBuilder() << "CREATE TABLE " << table
             << " (k Int32 NOT NULL, a Int32, b Int32, c Int32, spare Int32, "
@@ -850,9 +999,9 @@ void CheckGeneratedBuildConcurrentWrites(const TString& expression, int initialV
             << "PRIMARY KEY (k));");
         TStringBuilder seed;
         seed << "UPSERT INTO " << table << " (k, a, b, c, spare) VALUES ";
-        for (int batch = 0; batch < 3; ++batch) {
+        for (int batch = 0; batch < ScanBatches; ++batch) {
             for (int row = 1; row <= RowsPerBatch; ++row) {
-                seed << (batch || row > 1 ? "," : "") << "(" << batch * 1000 + row << ",1,2,3,0)";
+                seed << (batch || row > 1 ? "," : "") << "(" << batch * BatchKeyStride + row << ",1,2,3,0)";
             }
         }
         execute(seed << ";");
@@ -868,9 +1017,7 @@ void CheckGeneratedBuildConcurrentWrites(const TString& expression, int initialV
     TVector<int> acknowledgedKeys;
     TBlockEvents<TEvDataShard::TEvBuildIndexCreateRequest> scans(runtime, [&](const auto& event) {
         auto& record = event->Get()->Record;
-        if (record.GetColumnBuildSettings().columnSize() != 1
-            || !record.GetColumnBuildSettings().column(0).has_default_from_expression())
-        {
+        if (!IsGeneratedScan(record)) {
             return false;
         }
         record.MutableScanSettings()->SetMaxBatchRows(rowsPerScanBatch - 1);
@@ -889,7 +1036,7 @@ void CheckGeneratedBuildConcurrentWrites(const TString& expression, int initialV
     TBlockEvents<TEvDataShard::TEvUploadRowsRequest> uploads(runtime, [&](const auto& event) {
         const auto& record = event->Get()->Record;
         return record.GetFillIfUnset()
-            && TSerializedCellVec(record.GetRows(0).GetKeyColumns()).GetCells()[0].AsValue<i32>() / 1000 > allowedBatch;
+            && ReadInt32Key(record.GetRows(0).GetKeyColumns()) / BatchKeyStride > allowedBatch;
     });
     TActorId failedUploader;
     ui32 failedUploads = 0;
@@ -910,86 +1057,38 @@ void CheckGeneratedBuildConcurrentWrites(const TString& expression, int initialV
         }
         if (event->GetRecipientRewrite() == shardActor) {
             UNIT_ASSERT_GT(record.GetRowsDelta(), 0);
-            acknowledgedKeys.push_back(TSerializedCellVec(record.GetLastKeyAck()).GetCells().at(0).AsValue<i32>());
+            acknowledgedKeys.push_back(ReadInt32Key(record.GetLastKeyAck()));
         } else if (event->GetRecipientRewrite() == schemeShardActor) {
-            schemeShardAck = TSerializedCellVec(record.GetLastKeyAck()).GetCells().at(0).AsValue<i32>();
+            schemeShardAck = ReadInt32Key(record.GetLastKeyAck());
         }
     });
     TBlockEvents<TEvDataShard::TEvBuildIndexProgressResponse> finished(runtime, [&](const auto& event) {
         return event->Get()->Record.GetId() == buildId && event->GetRecipientRewrite() == shardActor
             && event->Get()->Record.GetStatus() == NKikimrIndexBuilder::DONE;
     });
+    const TString addGenerated = TStringBuilder()
+        << "ALTER TABLE Building ADD COLUMN g Int32 GENERATED ALWAYS AS (" << expression << ") STORED;";
     auto altered = kikimr.RunInThreadPool([&] {
-        return client.ExecuteQuery(std::string(TStringBuilder()
-            << "ALTER TABLE Building ADD COLUMN g Int32 GENERATED ALWAYS AS (" << expression << ") STORED;"),
-            TTxControl::NoTx()).GetValueSync();
+        return client.ExecuteQuery(addGenerated, TTxControl::NoTx()).GetValueSync();
     });
     runtime.WaitFor("generated build installed before scan", [&] { return !scans.empty(); }, TDuration::Seconds(30));
     UNIT_ASSERT(acknowledgedKeys.empty());
     UNIT_ASSERT_VALUES_EQUAL(execute("SELECT * FROM Building;").GetResultSet(0).ColumnsCount(), 5u);
 
+    // Each phase writes across committed batches and batches still awaiting upload.
     const auto writePhase = [&](int phase) {
-        // Keep the runtime's scheduling budget local to each DML phase.
         runtime.ResetScheduledCount();
-        for (int op = 0; op < Operations; ++op) {
+        for (int operationIndex = 0; operationIndex < DmlOperationCount; ++operationIndex) {
+            const auto operation = DmlOperations[operationIndex];
             for (int payload = 0; payload < Payloads; ++payload) {
-                TVector<int> existing, keys;
-                for (int batch = 0; batch < 3; ++batch) {
-                    existing.push_back(batch * 1000 + phase * Operations * Payloads + op * Payloads + payload + 1);
-                }
-                keys = existing;
-                for (int batch = 0; batch < 3; ++batch) {
-                    keys.push_back(10000 + phase * 1000 + op * 100 + payload * 10 + batch);
-                }
-                const auto keyList = [](const TVector<int>& values) {
-                    TStringBuilder text;
-                    for (size_t i = 0; i < values.size(); ++i) {
-                        text << (i ? "," : "") << values[i];
+                const auto keys = MakeDmlKeys(phase, operationIndex, payload);
+                for (const TStringBuf table : {"Reference", "Building"}) {
+                    if (operation == EDmlOperation::Insert) {
+                        // Duplicate INSERT fails. Deleting first exercises a new row incarnation.
+                        execute(MakeDmlQuery(operation, table, keys.Existing, phase, payload), false);
+                        execute(MakeDmlQuery(EDmlOperation::DeleteWhere, table, keys.Existing, phase, payload));
                     }
-                    return TString(text);
-                };
-                const auto sql = [&](const TString& table, const TVector<int>& rowKeys) {
-                    TStringBuilder query;
-                    if (op == 3 || op == 5) {
-                        query << (op == 3 ? "UPDATE " : "DELETE FROM ") << table;
-                        if (op == 3) {
-                            query << " SET spare = " << 10 + phase;
-                            if (payload & 1) {
-                                query << ", a = IF(k IN (" << keys[1] << "," << keys[4] << "), NULL, " << 10 + phase << ")";
-                            }
-                            if (payload & 2) query << ", b = " << 20 + phase;
-                            if (payload & 4) query << ", c = " << 30 + phase;
-                        }
-                        return TString(query << " WHERE k IN (" << keyList(rowKeys) << ");");
-                    }
-                    static constexpr const char* prefixes[] = {"UPSERT INTO ", "INSERT INTO ", "REPLACE INTO ", "", "UPDATE ", "", "DELETE FROM "};
-                    query << prefixes[op] << table << (op >= 4 ? " ON (k" : " (k");
-                    if (op != 6) {
-                        query << ", spare";
-                        if (payload & 1) query << ", a";
-                        if (payload & 2) query << ", b";
-                        if (payload & 4) query << ", c";
-                    }
-                    query << ") VALUES ";
-                    for (size_t i = 0; i < rowKeys.size(); ++i) {
-                        query << (i ? ",(" : "(") << rowKeys[i];
-                        if (op != 6) {
-                            query << "," << 10 + phase;
-                            if (payload & 1) query << "," << (i % 3 == 1 ? TString("NULL") : ToString(10 + phase));
-                            if (payload & 2) query << "," << 20 + phase;
-                            if (payload & 4) query << "," << 30 + phase;
-                        }
-                        query << ")";
-                    }
-                    return TString(query << ";");
-                };
-                for (const TString table : {"Reference", "Building"}) {
-                    if (op == 1) {
-                        // Duplicate INSERT must fail; delete+insert exercises a new row incarnation.
-                        execute(sql(table, existing), false);
-                        execute(TStringBuilder() << "DELETE FROM " << table << " WHERE k IN (" << keyList(existing) << ");");
-                    }
-                    execute(sql(table, keys));
+                    execute(MakeDmlQuery(operation, table, keys.All, phase, payload));
                 }
             }
         }
@@ -1003,640 +1102,189 @@ void CheckGeneratedBuildConcurrentWrites(const TString& expression, int initialV
     if (failure != EGeneratedBuildFailure::RestartScan) {
         scans.Stop();
     }
+
+    const auto checkBatch = [&](const auto& record, const auto& original, int batch) {
+        UNIT_ASSERT_VALUES_EQUAL(record.RowsSize(), rowsPerScanBatch);
+        UNIT_ASSERT_VALUES_EQUAL(ReadInt32Key(record.GetRows(0).GetKeyColumns()), batch * BatchKeyStride + 1);
+        UNIT_ASSERT_VALUES_EQUAL(ReadInt32Key(record.GetRows(record.RowsSize() - 1).GetKeyColumns()), batch * BatchKeyStride + RowsPerBatch);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetFillIfUnsetBuildIndexId(), buildId);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetFillIfUnsetColumnId(), buildColumnId);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetRowScheme().SerializeAsString(), original.GetRowScheme().SerializeAsString());
+        if (failure != EGeneratedBuildFailure::RestartScan) {
+            for (size_t row = 0; row < record.RowsSize(); ++row) {
+                UNIT_ASSERT_VALUES_EQUAL(record.GetRows(row).SerializeAsString(), original.GetRows(row).SerializeAsString());
+            }
+        }
+    };
+
+    const auto restartScan = [&](int batch) {
+        if (batch) {
+            runtime.WaitFor("SchemeShard received committed progress", [&] {
+                return schemeShardAck == acknowledgedKeys.back();
+            }, TDuration::Seconds(30));
+            // A read after the progress transaction fences its persistence.
+            const auto sender = runtime.AllocateEdgeActor();
+            runtime.Send(new IEventHandle(schemeShardActor, sender,
+                new NSchemeShard::TEvIndexBuilder::TEvGetRequest("/Root", buildId)));
+            const auto status = runtime.GrabEdgeEventRethrow<NSchemeShard::TEvIndexBuilder::TEvGetResponse>(sender);
+            UNIT_ASSERT_VALUES_EQUAL(status->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        }
+        const auto attemptsBeforeRestart = scanAttempts;
+        uploads.clear(); // requests addressed to the old scan's uploaders
+        // Earlier deletes shrink each batch while its original key range stays fixed.
+        rowsPerScanBatch = RowsPerBatch - batch * 2 * Payloads;
+        RebootTablet(runtime, shardId, runtime.AllocateEdgeActor());
+        runtime.WaitFor("scan restarted after DataShard reboot", [&] { return !scans.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_GT(scanAttempts, attemptsBeforeRestart);
+        const auto& restarted = scans.back()->Get()->Record;
+        const auto sequence = std::pair(restarted.GetSeqNoGeneration(), restarted.GetSeqNoRound());
+        UNIT_ASSERT(sequence > lastSequence);
+        lastSequence = sequence;
+        TSerializedTableRange range;
+        range.Load(restarted.GetKeyRange());
+        if (batch) {
+            UNIT_ASSERT_VALUES_EQUAL(range.From.GetCells().at(0).AsValue<i32>(), acknowledgedKeys.back());
+            UNIT_ASSERT(!range.FromInclusive);
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL(restarted.GetKeyRange().GetFrom(), initialRange.GetFrom());
+            UNIT_ASSERT_VALUES_EQUAL(range.FromInclusive, initialRange.GetFromInclusive());
+        }
+        scans.Unblock();
+        runtime.WaitFor("upload from resumed scan", [&] { return !uploads.empty(); }, TDuration::Seconds(30));
+    };
+
+    const auto retryUpload = [&] {
+        // Older uploaders may have reached their deadlines.
+        auto attempt = std::move(uploads.back());
+        uploads.clear();
+        uploads.push_back(std::move(attempt));
+        failedUploader = uploads.front()->Sender;
+        const auto errorsBeforeRetry = failedUploads;
+        if (failure == EGeneratedBuildFailure::LoseUploadAck) {
+            uploads.Unblock(1);
+            runtime.WaitFor("committed upload whose acknowledgement is lost", [&] { return !lostAcks.empty(); }, TDuration::Seconds(30));
+            UNIT_ASSERT_VALUES_EQUAL(lostAcks.front()->Get()->Record.GetStatus(), ui32(NKikimrTxDataShard::TError::OK));
+            lostAcks.clear();
+            runtime.Send(new IEventHandle(failedUploader, shardActor,
+                new TEvPipeCache::TEvDeliveryProblem(shardId, false)));
+        } else {
+            const auto cookie = uploads.front()->Cookie;
+            uploads.pop_front();
+            runtime.Send(new IEventHandle(failedUploader, shardActor,
+                new TEvDataShard::TEvUploadRowsResponse(shardId, NKikimrTxDataShard::TError::WRONG_SHARD_STATE), 0, cookie));
+        }
+        runtime.WaitFor("new uploader retries failed batch", [&] {
+            return failedUploads > errorsBeforeRetry && !uploads.empty() && uploads.back()->Sender != failedUploader;
+        }, TDuration::Seconds(30));
+    };
+
     ui32 forcedRetries = 0;
-    for (int batch = 0; batch < 3; ++batch) {
+    for (int batch = 0; batch < ScanBatches; ++batch) {
         runtime.WaitFor("next backfill batch", [&] { return !uploads.empty(); }, TDuration::Seconds(30));
         const auto original = uploads.front()->Get()->Record;
         if (!buildColumnId) {
             buildColumnId = original.GetFillIfUnsetColumnId();
             UNIT_ASSERT(buildColumnId);
         }
-        const auto checkBatch = [&](const auto& record) {
-            UNIT_ASSERT_VALUES_EQUAL(record.RowsSize(), rowsPerScanBatch);
-            UNIT_ASSERT_VALUES_EQUAL(TSerializedCellVec(record.GetRows(0).GetKeyColumns()).GetCells().at(0).AsValue<i32>(), batch * 1000 + 1);
-            UNIT_ASSERT_VALUES_EQUAL(TSerializedCellVec(record.GetRows(record.RowsSize() - 1).GetKeyColumns()).GetCells().at(0).AsValue<i32>(), batch * 1000 + RowsPerBatch);
-            UNIT_ASSERT_VALUES_EQUAL(record.GetFillIfUnsetBuildIndexId(), buildId);
-            UNIT_ASSERT_VALUES_EQUAL(record.GetFillIfUnsetColumnId(), buildColumnId);
-            UNIT_ASSERT_VALUES_EQUAL(record.GetRowScheme().SerializeAsString(), original.GetRowScheme().SerializeAsString());
-            if (failure != EGeneratedBuildFailure::RestartScan) {
-                for (size_t row = 0; row < record.RowsSize(); ++row) {
-                    UNIT_ASSERT_VALUES_EQUAL(record.GetRows(row).SerializeAsString(), original.GetRows(row).SerializeAsString());
-                }
-            }
-        };
-        checkBatch(original);
+
+        checkBatch(original, original, batch);
         if (failure == EGeneratedBuildFailure::RestartScan) {
-            if (batch) {
-                runtime.WaitFor("SchemeShard received committed progress", [&] {
-                    return schemeShardAck == acknowledgedKeys.back();
-                }, TDuration::Seconds(30));
-                // A read after the progress transaction fences its persistence.
-                const auto sender = runtime.AllocateEdgeActor();
-                runtime.Send(new IEventHandle(schemeShardActor, sender,
-                    new NSchemeShard::TEvIndexBuilder::TEvGetRequest("/Root", buildId)));
-                const auto status = runtime.GrabEdgeEventRethrow<NSchemeShard::TEvIndexBuilder::TEvGetResponse>(sender);
-                UNIT_ASSERT_VALUES_EQUAL(status->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
-            }
-            const auto attemptsBeforeRestart = scanAttempts;
-            uploads.clear(); // requests addressed to the old scan's uploaders
-            // Earlier DML phases removed two sets of Payloads rows from every
-            // source range. A fresh scan must skip those rows, so keep each
-            // checkpoint at the end of its original source-key range.
-            rowsPerScanBatch = RowsPerBatch - batch * 2 * Payloads;
-            RebootTablet(runtime, shardId, runtime.AllocateEdgeActor());
-            runtime.WaitFor("scan restarted after DataShard reboot", [&] { return !scans.empty(); }, TDuration::Seconds(30));
-            UNIT_ASSERT_GT(scanAttempts, attemptsBeforeRestart);
-            const auto& restarted = scans.back()->Get()->Record;
-            const auto sequence = std::pair(restarted.GetSeqNoGeneration(), restarted.GetSeqNoRound());
-            UNIT_ASSERT(sequence > lastSequence);
-            lastSequence = sequence;
-            TSerializedTableRange range;
-            range.Load(restarted.GetKeyRange());
-            if (batch) {
-                UNIT_ASSERT_VALUES_EQUAL(range.From.GetCells().at(0).AsValue<i32>(), acknowledgedKeys.back());
-                UNIT_ASSERT(!range.FromInclusive);
-            } else {
-                UNIT_ASSERT_VALUES_EQUAL(restarted.GetKeyRange().GetFrom(), initialRange.GetFrom());
-                UNIT_ASSERT_VALUES_EQUAL(range.FromInclusive, initialRange.GetFromInclusive());
-            }
-            scans.Unblock();
-            runtime.WaitFor("upload from resumed scan", [&] { return !uploads.empty(); }, TDuration::Seconds(30));
-            // Inspect the attempted values, not only the final cells: conditional
-            // uploads alone could mask an incorrectly reused old read version.
-            const auto expected = execute(TStringBuilder() << "SELECT k,g FROM Reference WHERE k >= "
-                << batch * 1000 + 1 << " AND k <= " << batch * 1000 + RowsPerBatch << " ORDER BY k;");
+            restartScan(batch);
+            // Inspect attempted values to catch resumes that use an old read version.
+            const int firstKey = batch * BatchKeyStride + 1;
+            const int lastKey = batch * BatchKeyStride + RowsPerBatch;
+            const TString referenceQuery = TStringBuilder() << "SELECT k,g FROM Reference WHERE k >= "
+                << firstKey << " AND k <= " << lastKey << " ORDER BY k;";
+            const auto expected = execute(referenceQuery).GetResultSet(0);
             for (const auto& upload : uploads) {
                 const auto& record = upload->Get()->Record;
-                checkBatch(record);
-                UNIT_ASSERT_VALUES_EQUAL(record.RowsSize(), expected.GetResultSet(0).RowsCount());
-                TResultSetParser parser(expected.GetResultSet(0));
-                for (const auto& row : record.GetRows()) {
-                    UNIT_ASSERT(parser.TryNextRow());
-                    UNIT_ASSERT_VALUES_EQUAL(TSerializedCellVec(row.GetKeyColumns()).GetCells().at(0).AsValue<i32>(),
-                        parser.ColumnParser("k").GetInt32());
-                    const TSerializedCellVec values(row.GetValueColumns());
-                    const auto value = parser.ColumnParser("g").GetOptionalInt32();
-                    UNIT_ASSERT_VALUES_EQUAL(values.GetCells().at(0).IsNull(), !value.has_value());
-                    if (value) {
-                        UNIT_ASSERT_VALUES_EQUAL(values.GetCells().at(0).AsValue<i32>(), *value);
-                    }
-                }
-                UNIT_ASSERT(!parser.TryNextRow());
+                checkBatch(record, original, batch);
+                CheckUploadValues(record, expected);
             }
-            writePhase(batch);
-            ++forcedRetries;
         } else if (failure != EGeneratedBuildFailure::None) {
-            // Older held requests may belong to uploaders whose deadline expired.
-            auto attempt = std::move(uploads.back());
-            uploads.clear();
-            uploads.push_back(std::move(attempt));
-            failedUploader = uploads.front()->Sender;
-            const auto errorsBeforeRetry = failedUploads;
-            if (failure == EGeneratedBuildFailure::LoseUploadAck) {
-                uploads.Unblock(1);
-                runtime.WaitFor("committed upload whose acknowledgement is lost", [&] { return !lostAcks.empty(); }, TDuration::Seconds(30));
-                UNIT_ASSERT_VALUES_EQUAL(lostAcks.front()->Get()->Record.GetStatus(), ui32(NKikimrTxDataShard::TError::OK));
-                lostAcks.clear();
-                // The write committed, but its reply was lost on disconnection.
-                runtime.Send(new IEventHandle(failedUploader, shardActor,
-                    new TEvPipeCache::TEvDeliveryProblem(shardId, false)));
-            } else {
-                const auto cookie = uploads.front()->Cookie;
-                uploads.pop_front();
-                runtime.Send(new IEventHandle(failedUploader, shardActor,
-                    new TEvDataShard::TEvUploadRowsResponse(shardId, NKikimrTxDataShard::TError::WRONG_SHARD_STATE), 0, cookie));
-            }
-            runtime.WaitFor("new uploader retries failed batch", [&] {
-                return failedUploads > errorsBeforeRetry && !uploads.empty() && uploads.back()->Sender != failedUploader;
-            }, TDuration::Seconds(30));
+            retryUpload();
             UNIT_ASSERT_VALUES_EQUAL(acknowledgedKeys.size(), size_t(batch));
-            writePhase(batch);
+        }
+
+        writePhase(batch);
+        if (failure != EGeneratedBuildFailure::None) {
             ++forcedRetries;
-        } else {
-            writePhase(batch); // earlier batches committed; this batch is still held
         }
         for (const auto& upload : uploads) {
-            checkBatch(upload->Get()->Record);
+            checkBatch(upload->Get()->Record, original, batch);
         }
-        // DML may advance simulated time past an uploader's deadline. Allow
-        // retries of this batch too, while keeping the next batch blocked.
+        // Let this batch retry if DML passed its uploader deadline.
         allowedBatch = batch;
         uploads.Unblock();
         runtime.WaitFor("committed backfill batch", [&] { return acknowledgedKeys.size() == size_t(batch + 1); }, TDuration::Seconds(30));
-        UNIT_ASSERT_VALUES_EQUAL(acknowledgedKeys.back(), batch * 1000 + RowsPerBatch);
+        UNIT_ASSERT_VALUES_EQUAL(acknowledgedKeys.back(), batch * BatchKeyStride + RowsPerBatch);
     }
-    UNIT_ASSERT_VALUES_EQUAL(forcedRetries, failure == EGeneratedBuildFailure::None ? 0u : 3u);
+    UNIT_ASSERT_VALUES_EQUAL(forcedRetries, failure == EGeneratedBuildFailure::None ? 0u : ui32(ScanBatches));
     if (failure == EGeneratedBuildFailure::RejectUpload || failure == EGeneratedBuildFailure::LoseUploadAck) {
-        UNIT_ASSERT_VALUES_EQUAL(failedUploads, 3u);
+        UNIT_ASSERT_VALUES_EQUAL(failedUploads, ui32(ScanBatches));
     }
-    // Fresh attempts also see rows inserted beyond the original three ranges.
+    // A resumed scan may see inserts beyond the original ranges.
     allowedBatch = Max<int>();
     uploads.Unblock();
     runtime.WaitFor("scan done before schema finalization", [&] { return !finished.empty(); }, TDuration::Seconds(30));
-    writePhase(3);
+    writePhase(ScanBatches);
     uploads.Stop();
     finished.Stop().Unblock();
     const auto result = kikimr.RunCall([&] { return altered.GetValueSync(); });
     UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+
     const auto actual = execute("SELECT k, a, b, c, spare, g FROM Building ORDER BY k;");
     const auto expected = execute("SELECT k, a, b, c, spare, g FROM Reference ORDER BY k;");
     CompareYson(FormatResultSetYson(expected.GetResultSet(0)), FormatResultSetYson(actual.GetResultSet(0)));
-    UNIT_ASSERT_VALUES_EQUAL(actual.GetResultSet(0).RowsCount(), 3 * RowsPerBatch + Phases * Payloads * 3);
+    UNIT_ASSERT_VALUES_EQUAL(actual.GetResultSet(0).RowsCount(), ScanBatches * (RowsPerBatch + WritePhases * Payloads));
     CompareYson(TStringBuilder() << "[[[" << initialValue << "];[10]];[[" << initialValue << "];[0]]]",
         FormatResultSetYson(execute("SELECT g, spare FROM Building WHERE k IN (25, 225) ORDER BY k;").GetResultSet(0)));
     CompareYson("[]", FormatResultSetYson(execute("SELECT k FROM Building WHERE k IN (41, 10300);").GetResultSet(0)));
-    CompareYson("[[2;[10];[2];[3];[10]];[9;#;#;#;[10]];[10;[10];#;#;[10]];[18;[10];#;#;[10]];[1002;#;[2];[3];[10]];[1010;#;#;#;[10]]]",
+    CompareYson(RowsYson({"[2;[10];[2];[3];[10]]", "[9;#;#;#;[10]]", "[10;[10];#;#;[10]]",
+            "[18;[10];#;#;[10]]", "[1002;#;[2];[3];[10]]", "[1010;#;#;#;[10]]"}),
         FormatResultSetYson(execute("SELECT k, a, b, c, spare FROM Building WHERE k IN (2, 9, 10, 18, 1002, 1010) ORDER BY k;").GetResultSet(0)));
-    CompareYson("[[0u]]", FormatResultSetYson(execute(TStringBuilder() << "SELECT COUNT(*) FROM Building WHERE "
-        << "(g IS NULL) != ((" << expression << ") IS NULL) OR COALESCE(g != (" << expression << "), FALSE);").GetResultSet(0)));
+    const TString mismatchedRows = TStringBuilder() << "SELECT COUNT(*) FROM Building WHERE "
+        << "(g IS NULL) != ((" << expression << ") IS NULL) OR COALESCE(g != (" << expression << "), FALSE);";
+    CompareYson("[[0u]]", FormatResultSetYson(execute(mismatchedRows).GetResultSet(0)));
 }
 
-
-/* Backlog: https://github.com/ydb-platform/ydb/issues/59559
-void CheckBuildingColumnChangefeed(bool generated, bool images, bool restartDataShard, bool failBuild = false) {
-    auto settings = TKikimrSettings(GeneratedColumnsAppConfig());
-    settings.SetWithSampleTables(false).SetUseRealThreads(false).SetPQConfig(GeneratedColumnsPQConfig());
-    TKikimrRunner kikimr(settings);
-    auto client = kikimr.GetQueryClient();
-    auto& runtime = *kikimr.GetTestServer().GetRuntime();
-    const auto exec = [&](const std::string& sql) {
-        auto result = kikimr.RunCall([&] { return client.ExecuteQuery(sql, TTxControl::NoTx()).GetValueSync(); });
-        UNIT_ASSERT_C(result.IsSuccess(), sql << ": " << result.GetIssues().ToString());
-        return result;
-    };
-    exec("CREATE TABLE Target (k Int32 NOT NULL, a Int32, spare Int32, PRIMARY KEY(k));");
-    exec("UPSERT INTO Target(k,a,spare) VALUES(1,10,0),(2,30,0);");
-    exec(std::string("ALTER TABLE Target ADD CHANGEFEED feed WITH (MODE='")
-        + (images ? "NEW_AND_OLD_IMAGES" : "UPDATES") + "', FORMAT='JSON', SCHEMA_CHANGES=TRUE);");
-    exec("ALTER TOPIC `/Root/Target/feed` ADD CONSUMER test_consumer;");
-    TBlockEvents<TEvDataShard::TEvUploadRowsRequest> backfill(runtime, [](const auto& event) {
-        return event->Get()->Record.GetUpsertIfExists() && event->Get()->Record.GetDisableChangeCollection();
-    });
-    auto uploadError = runtime.AddObserver<TEvTxUserProxy::TEvUploadRowsResponse>([&](const auto& event) {
-        if (failBuild) {
-            UNIT_ASSERT_VALUES_EQUAL(event->Get()->Status, Ydb::StatusIds::SUCCESS);
-            event->Get()->Status = Ydb::StatusIds::BAD_REQUEST;
-            event->Get()->Issues.AddIssue(NYql::TIssue("injected backfill failure"));
-        }
-    });
-    auto altered = kikimr.RunInThreadPool([&] {
-        return client.ExecuteQuery(std::string("ALTER TABLE Target ADD COLUMN g Int32 ")
-            + (generated ? "GENERATED ALWAYS AS(a+1) STORED;" : "DEFAULT 42;"), TTxControl::NoTx()).GetValueSync();
-    });
-    runtime.WaitFor("column upload held", [&] { return !backfill.empty(); }, TDuration::Seconds(30));
-    const auto reboot = [&] {
-        const auto sender = runtime.AllocateEdgeActor();
-        const auto shards = GetTableShards(&kikimr.GetTestServer(), sender, "/Root/Target");
-        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1u);
-        RebootTablet(runtime, shards.front(), sender);
-    };
-    if (restartDataShard) {
-        const auto held = backfill.size();
-        reboot();
-        runtime.WaitFor("column upload resumed after reboot", [&] { return backfill.size() > held; }, TDuration::Seconds(30));
-    }
-    exec("UPDATE Target SET spare=1 WHERE k=1;");
-    // Hide g even when ordinary writes have already filled this particular row.
-    exec("UPDATE Target SET a=20, spare=2 WHERE k=1;");
-    exec("INSERT INTO Target(k,a,spare) VALUES(3,50,1);");
-    backfill.Stop().Unblock();
-    const auto built = kikimr.RunCall([&] { return altered.GetValueSync(); });
-    if (failBuild) {
-        UNIT_ASSERT_C(!built.IsSuccess(), built.GetIssues().ToString());
-        UNIT_ASSERT_STRING_CONTAINS(built.GetIssues().ToString(), "injected backfill failure");
-        UNIT_ASSERT_VALUES_EQUAL(exec("SELECT * FROM Target;").GetResultSet(0).ColumnsCount(), 3u);
-        CompareYson("[[1;[20]];[2;[30]];[3;[50]]]",
-            FormatResultSetYson(exec("SELECT k,a FROM Target ORDER BY k;").GetResultSet(0)));
-    } else {
-        UNIT_ASSERT_C(built.IsSuccess(), built.GetIssues().ToString());
-        CompareYson(generated ? "[[1;[20];[21]];[2;[30];[31]];[3;[50];[51]]]" : "[[1;[20];[42]];[2;[30];[42]];[3;[50];[42]]]",
-            FormatResultSetYson(exec("SELECT k,a,g FROM Target ORDER BY k;").GetResultSet(0)));
-    }
-    if (restartDataShard) {
-        reboot();
-    }
-    exec("REPLACE INTO Target(k,a,spare) VALUES(1,40,3);");
-
-    NYdb::NTopic::TTopicClient topicClient(kikimr.GetDriver());
-    NYdb::NTopic::TReadSessionSettings readSettings;
-    readSettings.ConsumerName("test_consumer");
-    readSettings.AppendTopics(NYdb::NTopic::TTopicReadSettings().Path("/Root/Target/feed"));
-    auto read = topicClient.CreateReadSession(readSettings);
-    const size_t expectedMessages = failBuild ? 4 : 5;
-    const auto messages = kikimr.RunCall([&] {
-        TVector<TString> result;
-        const auto deadline = TInstant::Now() + TDuration::Seconds(20);
-        while (TInstant::Now() < deadline && result.size() < expectedMessages) {
-            if (!read->WaitEvent().Wait(TDuration::Seconds(1))) {
-                continue;
-            }
-            for (auto& event : read->GetEvents(false)) {
-                if (auto* data = std::get_if<NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent>(&event)) {
-                    for (auto& message : data->GetMessages()) {
-                        result.emplace_back(message.GetData());
-                    }
-                    data->Commit();
-                } else if (auto* start = std::get_if<NYdb::NTopic::TReadSessionEvent::TStartPartitionSessionEvent>(&event)) {
-                    start->Confirm();
-                } else if (auto* stop = std::get_if<NYdb::NTopic::TReadSessionEvent::TStopPartitionSessionEvent>(&event)) {
-                    stop->Confirm();
-                }
-            }
-        }
-        return result;
-    });
-    // Only ordinary writes and a successfully built schema may produce CDC records.
-    UNIT_ASSERT_VALUES_EQUAL_C(messages.size(), expectedMessages, JoinSeq("\n", messages));
-    for (size_t i = 0; i < messages.size(); ++i) {
-        NJson::TJsonValue json;
-        UNIT_ASSERT_C(NJson::ReadJsonTree(messages[i], &json), messages[i]);
-        if (!failBuild && i == 3) {
-            UNIT_ASSERT_C(json.Has("tableChanges"), messages[i]);
-            const auto& columns = json["tableChanges"][0]["table"]["columns"];
-            UNIT_ASSERT_VALUES_EQUAL_C(columns.GetMap().size(), 4u, messages[i]);
-            UNIT_ASSERT_C(columns.Has("g"), messages[i]);
-            continue;
-        }
-        UNIT_ASSERT_C(!json.Has("tableChanges"), messages[i]);
-        const auto& value = images ? json["newImage"] : (json.Has("reset") ? json["reset"] : json["update"]);
-        UNIT_ASSERT_VALUES_EQUAL_C(json["key"][0].GetInteger(), i == 2 ? 3 : 1, messages[i]);
-        UNIT_ASSERT_VALUES_EQUAL_C(value["spare"].GetInteger(), i == 0 || i == 2 ? 1 : (i == 1 ? 2 : 3), messages[i]);
-        if (i < 3 || failBuild) {
-            UNIT_ASSERT_C(!value.Has("g"), messages[i]);
-            if (json.Has("oldImage")) {
-                UNIT_ASSERT_C(!json["oldImage"].Has("g"), messages[i]);
-            }
-        } else {
-            UNIT_ASSERT_C(value.Has("g"), messages[i]);
-            UNIT_ASSERT_VALUES_EQUAL_C(value["g"].GetInteger(), generated ? 41 : 42, messages[i]);
-            if (images) {
-                UNIT_ASSERT_VALUES_EQUAL_C(json["oldImage"]["g"].GetInteger(), generated ? 21 : 42, messages[i]);
-            }
-        }
-    }
-}
-
-*/
 }   // namespace
 
 Y_UNIT_TEST_SUITE(GeneratedStored) {
 
-    /* Backlog: https://github.com/ydb-platform/ydb/issues/59560
-    Y_UNIT_TEST(AlterAddReadTableHidesBuildingGeneratedColumn) {
+    // ReadTable visibility during a column build: https://github.com/ydb-platform/ydb/issues/59560
+    // ReadRows and Listing visibility during a column build: https://github.com/ydb-platform/ydb/issues/59554
+    // TODO: Restore the ImportData stale-metadata tests when automatic schema refresh is supported.
+
+    Y_UNIT_TEST(ImportDataRejectsGeneratedColumnBuild) {
         TKikimrRunner kikimr(TKikimrSettings(GeneratedColumnsAppConfig()).SetWithSampleTables(false).SetUseRealThreads(false));
         auto client = kikimr.GetQueryClient();
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
-        const auto exec = [&](const std::string& sql) {
-            auto result = kikimr.RunCall([&] { return client.ExecuteQuery(sql, TTxControl::NoTx()).GetValueSync(); });
-            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-            return result;
-        };
-        exec("CREATE TABLE Target (k Int32 NOT NULL, a Int32, PRIMARY KEY(k));");
-        exec("UPSERT INTO Target(k,a) VALUES(1,10);");
-        auto session = kikimr.RunCall([&] { return kikimr.GetTableClient().CreateSession().GetValueSync().GetSession(); });
-        TBlockEvents<TEvDataShard::TEvUploadRowsRequest> uploads(runtime, [](const auto& event) {
-            return event->Get()->Record.GetFillIfUnset();
-        });
-        auto altered = kikimr.RunInThreadPool([&] {
-            return client.ExecuteQuery("ALTER TABLE Target ADD COLUMN g Int32 GENERATED ALWAYS AS(a+1) STORED;",
-                TTxControl::NoTx()).GetValueSync();
-        });
-        runtime.WaitFor("generated column backfill", [&] { return !uploads.empty(); }, TDuration::Seconds(30));
-        auto iterator = kikimr.RunCall([&] { return session.ReadTable("/Root/Target").GetValueSync(); });
-        UNIT_ASSERT_C(iterator.IsSuccess(), iterator.GetIssues().ToString());
-        auto part = kikimr.RunCall([&] { return iterator.ReadNext().GetValueSync(); });
-        UNIT_ASSERT_C(part.IsSuccess(), part.GetIssues().ToString());
-        auto rows = part.ExtractPart();
-        UNIT_ASSERT_VALUES_EQUAL(rows.GetColumnsMeta().size(), 2u);
-        for (const auto& column : rows.GetColumnsMeta()) {
-            UNIT_ASSERT_C(column.Name != "g", "ReadTable exposed a column still being built");
-        }
-        TResultSetParser parser(rows);
-        UNIT_ASSERT(parser.TryNextRow());
-        UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("a").GetOptionalInt32().value(), 10);
-        auto hidden = kikimr.RunCall([&] {
-            return session.ReadTable("/Root/Target", NYdb::NTable::TReadTableSettings().AppendColumns("g")).GetValueSync();
-        });
-        const auto status = hidden.IsSuccess()
-            ? kikimr.RunCall([&] { return hidden.ReadNext().GetValueSync().GetStatus(); }) : hidden.GetStatus();
-        UNIT_ASSERT_VALUES_EQUAL(status, EStatus::SCHEME_ERROR);
-        uploads.Stop().Unblock();
-        const auto built = kikimr.RunCall([&] { return altered.GetValueSync(); });
-        UNIT_ASSERT_C(built.IsSuccess(), built.GetIssues().ToString());
-        CompareYson("[[[11]]]", FormatResultSetYson(exec("SELECT g FROM Target;").GetResultSet(0)));
-    }
-
-    */
-    /* Backlog: https://github.com/ydb-platform/ydb/issues/59554
-    Y_UNIT_TEST_TWIN(AlterAddReadRowsHidesBuildingColumn, Generated) {
-        TKikimrRunner kikimr(TKikimrSettings(GeneratedColumnsAppConfig()).SetWithSampleTables(false).SetUseRealThreads(false));
-        auto client = kikimr.GetQueryClient();
-        auto tableClient = kikimr.GetTableClient();
-        auto& runtime = *kikimr.GetTestServer().GetRuntime();
-        const auto exec = [&](const std::string& sql) {
-            const auto result = kikimr.RunCall([&] { return client.ExecuteQuery(sql, TTxControl::NoTx()).GetValueSync(); });
-            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-        };
-        exec("CREATE TABLE Target (k Int32 NOT NULL, a Int32, PRIMARY KEY(k));");
-        exec("UPSERT INTO Target(k,a) VALUES(1,10);");
-        TBlockEvents<TEvDataShard::TEvUploadRowsRequest> uploads(runtime, [](const auto& event) {
-            return event->Get()->Record.GetUpsertIfExists() && event->Get()->Record.GetDisableChangeCollection();
-        });
-        auto altered = kikimr.RunInThreadPool([&] {
-            return client.ExecuteQuery(std::string("ALTER TABLE Target ADD COLUMN g Int32 ")
-                + (Generated ? "GENERATED ALWAYS AS(a+1) STORED;" : "DEFAULT 42;"), TTxControl::NoTx()).GetValueSync();
-        });
-        runtime.WaitFor("column backfill", [&] { return !uploads.empty(); }, TDuration::Seconds(30));
-        exec("INSERT INTO Target(k,a) VALUES(2,20);");
-        const auto read = [&](const std::vector<std::string>& columns) {
-            return kikimr.RunCall([&] {
-                TValueBuilder keys;
-                keys.BeginList();
-                for (i32 k : {1, 2}) {
-                    keys.AddListItem().BeginStruct().AddMember("k").Int32(k).EndStruct();
-                }
-                keys.EndList();
-                return tableClient.ReadRows("/Root/Target", keys.Build(), columns).GetValueSync();
-            });
-        };
-        const auto hidden = read({"g"});
-        auto visible = read({});
-        auto ordinary = read({"a"});
-        uploads.Stop().Unblock();
-        const auto built = kikimr.RunCall([&] { return altered.GetValueSync(); });
-        UNIT_ASSERT_C(built.IsSuccess(), built.GetIssues().ToString());
-        UNIT_ASSERT_VALUES_EQUAL_C(hidden.GetStatus(), EStatus::SCHEME_ERROR, hidden.GetIssues().ToString());
-        UNIT_ASSERT_STRING_CONTAINS(hidden.GetIssues().ToString(), "under build operation");
-        UNIT_ASSERT_C(visible.IsSuccess(), visible.GetIssues().ToString());
-        const auto visibleRows = visible.GetResultSet();
-        UNIT_ASSERT_VALUES_EQUAL(visibleRows.ColumnsCount(), 2u);
-        for (const auto& column : visibleRows.GetColumnsMeta()) {
-            UNIT_ASSERT_C(column.Name != "g", "ReadRows exposed a column still being built");
-        }
-        UNIT_ASSERT_C(ordinary.IsSuccess(), ordinary.GetIssues().ToString());
-        CompareYson("[[[10]];[[20]]]", FormatResultSetYson(ordinary.GetResultSet()));
-        auto ready = read({"g"});
-        UNIT_ASSERT_C(ready.IsSuccess(), ready.GetIssues().ToString());
-        CompareYson(Generated ? "[[[11]];[[21]]]" : "[[[42]];[[42]]]", FormatResultSetYson(ready.GetResultSet()));
-    }
-
-    Y_UNIT_TEST_QUAD(AlterAddListingRejectsBuildingColumn, Generated, Filter) {
-        TKikimrRunner kikimr(TKikimrSettings(GeneratedColumnsAppConfig()).SetWithSampleTables(false).SetUseRealThreads(false));
-        auto client = kikimr.GetQueryClient();
-        auto& runtime = *kikimr.GetTestServer().GetRuntime();
-        const auto exec = [&](const std::string& sql) {
-            const auto result = kikimr.RunCall([&] { return client.ExecuteQuery(sql, TTxControl::NoTx()).GetValueSync(); });
-            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-        };
-        exec("CREATE TABLE Target (k Utf8 NOT NULL, a Int32, PRIMARY KEY(k));");
-        exec("UPSERT INTO Target(k,a) VALUES('/one',10);");
-        auto stub = Ydb::ObjectStorage::V1::ObjectStorageService::NewStub(
-            grpc::CreateChannel(kikimr.GetEndpoint(), grpc::InsecureChannelCredentials()));
-        const auto list = [&](bool generatedColumn) {
-            return kikimr.RunCall([&] {
-                Ydb::ObjectStorage::ListingRequest request;
-                request.set_table_name("/Root/Target");
-                request.mutable_key_prefix()->mutable_type()->mutable_tuple_type();
-                request.mutable_key_prefix()->mutable_value();
-                request.mutable_start_after_key_suffix()->mutable_type()->mutable_tuple_type();
-                request.mutable_start_after_key_suffix()->mutable_value();
-                request.set_path_column_prefix("/");
-                request.set_path_column_delimiter("/");
-                request.set_max_keys(10);
-                request.add_columns_to_return(generatedColumn && !Filter ? "g" : "a");
-                if (generatedColumn && Filter) {
-                    auto* filter = request.mutable_matching_filter();
-                    auto* type = filter->mutable_type()->mutable_tuple_type();
-                    type->add_elements()->mutable_list_type()->mutable_item()->set_type_id(Ydb::Type::STRING);
-                    type->add_elements()->mutable_list_type()->mutable_item()->set_type_id(Ydb::Type::UINT32);
-                    type->add_elements()->mutable_tuple_type()->add_elements()->set_type_id(Ydb::Type::INT32);
-                    auto* value = filter->mutable_value();
-                    value->add_items()->add_items()->set_text_value("g");
-                    value->add_items()->add_items()->set_uint32_value(Ydb::ObjectStorage::ListingRequest::EQUAL);
-                    value->add_items()->add_items()->set_int32_value(Generated ? 11 : 42);
-                }
-                grpc::ClientContext context;
-                context.AddMetadata("x-ydb-database", "/Root");
-                Ydb::ObjectStorage::ListingResponse response;
-                const auto status = stub->List(&context, request, &response);
-                UNIT_ASSERT_C(status.ok(), status.error_message());
-                return response;
-            });
-        };
-        TBlockEvents<TEvDataShard::TEvUploadRowsRequest> uploads(runtime, [](const auto& event) {
-            return event->Get()->Record.GetUpsertIfExists() && event->Get()->Record.GetDisableChangeCollection();
-        });
-        auto altered = kikimr.RunInThreadPool([&] {
-            return client.ExecuteQuery(std::string("ALTER TABLE Target ADD COLUMN g Int32 ")
-                + (Generated ? "GENERATED ALWAYS AS(a+1) STORED;" : "DEFAULT 42;"), TTxControl::NoTx()).GetValueSync();
-        });
-        runtime.WaitFor("column backfill", [&] { return !uploads.empty(); }, TDuration::Seconds(30));
-        exec("INSERT INTO Target(k,a) VALUES('/two',20);");
-        const auto hidden = list(true);
-        const auto visible = list(false);
-        uploads.Stop().Unblock();
-        const auto built = kikimr.RunCall([&] { return altered.GetValueSync(); });
-        UNIT_ASSERT_C(built.IsSuccess(), built.GetIssues().ToString());
-        UNIT_ASSERT_VALUES_EQUAL_C(hidden.status(), Ydb::StatusIds::BAD_REQUEST, hidden.DebugString());
-        UNIT_ASSERT_STRING_CONTAINS(hidden.DebugString(), "under build operation");
-        UNIT_ASSERT_VALUES_EQUAL_C(visible.status(), Ydb::StatusIds::SUCCESS, visible.DebugString());
-        UNIT_ASSERT_VALUES_EQUAL(visible.contents().columns_size(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(visible.contents().rows_size(), 2);
-        const auto ready = list(true);
-        UNIT_ASSERT_VALUES_EQUAL_C(ready.status(), Ydb::StatusIds::SUCCESS, ready.DebugString());
-        const TResultSet rows(ready.contents());
-        UNIT_ASSERT_VALUES_EQUAL(rows.RowsCount(), Generated && Filter ? 1u : 2u);
-        TResultSetParser parser(rows);
-        UNIT_ASSERT(parser.TryNextRow());
-        UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("g").GetOptionalInt32().value(), Generated ? 11 : 42);
-        if (!Generated || !Filter) {
-            UNIT_ASSERT(parser.TryNextRow());
-            UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("g").GetOptionalInt32().value(), Generated ? 21 : 42);
-        }
-    }
-
-    */
-
-
-    /* TODO: Backlog: automatic schema refresh in ImportData.
-    Y_UNIT_TEST_TWIN(ImportDataRefreshesSchemaOnce, AlwaysStale) {
-        TKikimrRunner kikimr(TKikimrSettings(GeneratedColumnsAppConfig()).SetWithSampleTables(false).SetUseRealThreads(false));
-        auto client = kikimr.GetQueryClient();
-        auto& runtime = *kikimr.GetTestServer().GetRuntime();
-        const auto created = kikimr.RunCall([&] {
-            return client.ExecuteQuery("CREATE TABLE Target (k Int32 NOT NULL, a Int32, PRIMARY KEY(k));",
-                TTxControl::NoTx()).GetValueSync();
-        });
-        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
-
-        size_t navigations = 0;
-        size_t synchronizedNavigations = 0;
-        const auto navigationObserver = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySet>([&](auto& ev) {
-            for (const auto& entry : ev->Get()->Request->ResultSet) {
-                if (entry.Operation == NSchemeCache::TSchemeCacheNavigate::OpTable
-                    && entry.Path == TVector<TString>{"Root", "Target"})
-                {
-                    ++navigations;
-                    synchronizedNavigations += entry.SyncVersion;
-                }
-            }
-        });
-        NYdb::NImport::TImportClient importer(kikimr.GetDriver());
-        const auto importData = [&](const std::string& data) {
-            return kikimr.RunCall([&] {
-                return importer.ImportData("/Root/Target", data,
-                    NYdb::NImport::TImportYdbDumpDataSettings().AppendColumns("k").AppendColumns("a")).GetValueSync();
-            });
-        };
-        // Both cold and warm ordinary-table imports can use cached metadata.
-        for (size_t attempt = 0; attempt < 2; ++attempt) {
-            const auto result = importData("1,10\n");
-            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-        }
-        UNIT_ASSERT_VALUES_EQUAL(navigations, 2u);
-        UNIT_ASSERT_VALUES_EQUAL(synchronizedNavigations, 0u);
-
-        navigations = 0;
-        size_t uploads = 0;
-        ui64 deadline = 0;
-        const auto uploadObserver = runtime.AddObserver<TEvDataShard::TEvUploadRowsRequest>([&](auto& ev) {
-            auto& record = ev->Get()->Record;
-            UNIT_ASSERT(record.GetSchemaVersion());
-            ++uploads;
-            if (uploads == 1) {
-                deadline = record.GetCancelDeadlineMs();
-            } else {
-                UNIT_ASSERT_VALUES_EQUAL(record.GetCancelDeadlineMs(), deadline);
-            }
-            if (AlwaysStale || uploads == 1) {
-                // Exercise the real shard rejection before any row is written.
-                record.SetSchemaVersion(record.GetSchemaVersion() + 1);
-            }
-        });
-        const auto result = importData("1,100\n");
-        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), AlwaysStale ? EStatus::SCHEME_ERROR : EStatus::SUCCESS,
-            result.GetIssues().ToString());
-        UNIT_ASSERT_VALUES_EQUAL(uploads, 2u);
-        UNIT_ASSERT_VALUES_EQUAL(navigations, 2u);
-        UNIT_ASSERT_VALUES_EQUAL(synchronizedNavigations, 1u);
-        const auto rows = kikimr.RunCall([&] {
-            return client.ExecuteQuery("SELECT k,a FROM Target;", TTxControl::NoTx()).GetValueSync();
-        });
-        UNIT_ASSERT_C(rows.IsSuccess(), rows.GetIssues().ToString());
-        CompareYson(AlwaysStale ? "[[1;[10]]]" : "[[1;[100]]]", FormatResultSetYson(rows.GetResultSet(0)));
-    }
-
-    Y_UNIT_TEST_TWIN(ImportDataRefreshesStaleColumnMetadata, MissingColumn) {
-        TKikimrRunner kikimr(TKikimrSettings(GeneratedColumnsAppConfig()).SetWithSampleTables(false).SetUseRealThreads(false));
-        auto client = kikimr.GetQueryClient();
-        auto& runtime = *kikimr.GetTestServer().GetRuntime();
-        const auto created = kikimr.RunCall([&] {
-            return client.ExecuteQuery("CREATE TABLE Target (k Int32 NOT NULL, a Int32, "
-                "g Int32 GENERATED ALWAYS AS(a+1) STORED, PRIMARY KEY(k));", TTxControl::NoTx()).GetValueSync();
-        });
-        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
-
-        size_t navigations = 0;
-        size_t synchronizedNavigations = 0;
-        const auto navigationObserver = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySet>([&](auto& ev) {
-            for (const auto& entry : ev->Get()->Request->ResultSet) {
-                if (entry.Operation == NSchemeCache::TSchemeCacheNavigate::OpTable
-                    && entry.Path == TVector<TString>{"Root", "Target"})
-                {
-                    ++navigations;
-                    synchronizedNavigations += entry.SyncVersion;
-                }
-            }
-        });
-        bool suppliedStaleMetadata = false;
-        const auto resultObserver = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySetResult>([&](auto& ev) {
-            for (auto& entry : ev->Get()->Request->ResultSet) {
-                if (!suppliedStaleMetadata && entry.Operation == NSchemeCache::TSchemeCacheNavigate::OpTable
-                    && entry.Path == TVector<TString>{"Root", "Target"})
-                {
-                    UNIT_ASSERT_VALUES_EQUAL(entry.Status, NSchemeCache::TSchemeCacheNavigate::EStatus::Ok);
-                    UNIT_ASSERT(!entry.SyncVersion);
-                    for (auto it = entry.Columns.begin(); it != entry.Columns.end(); ++it) {
-                        if (it->second.Name == "g") {
-                            if (MissingColumn) {
-                                entry.Columns.erase(it);
-                            } else {
-                                it->second.IsBuildInProgress = true;
-                            }
-                            suppliedStaleMetadata = true;
-                            break;
-                        }
-                    }
-                    UNIT_ASSERT(suppliedStaleMetadata);
-                }
-            }
-        });
-        NYdb::NImport::TImportClient importer(kikimr.GetDriver());
-        const auto result = kikimr.RunCall([&] {
-            return importer.ImportData("/Root/Target", std::string("1,100,101\n"),
-                NYdb::NImport::TImportYdbDumpDataSettings().AppendColumns("k").AppendColumns("a").AppendColumns("g")).GetValueSync();
-        });
-        UNIT_ASSERT(suppliedStaleMetadata);
-        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-        UNIT_ASSERT_VALUES_EQUAL(navigations, 2u);
-        UNIT_ASSERT_VALUES_EQUAL(synchronizedNavigations, 1u);
-        const auto rows = kikimr.RunCall([&] {
-            return client.ExecuteQuery("SELECT k,a,g FROM Target;", TTxControl::NoTx()).GetValueSync();
-        });
-        UNIT_ASSERT_C(rows.IsSuccess(), rows.GetIssues().ToString());
-        CompareYson("[[1;[100];[101]]]", FormatResultSetYson(rows.GetResultSet(0)));
-    }
-
-    */
-
-    void CheckImportDataRejectsGeneratedColumnBuild(bool PreparedBeforeBuild) {
-        TKikimrRunner kikimr(TKikimrSettings(GeneratedColumnsAppConfig()).SetWithSampleTables(false).SetUseRealThreads(false));
-        auto client = kikimr.GetQueryClient();
-        auto& runtime = *kikimr.GetTestServer().GetRuntime();
-        const auto exec = [&](const std::string& sql) {
-            auto result = kikimr.RunCall([&] { return client.ExecuteQuery(sql, TTxControl::NoTx()).GetValueSync(); });
-            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-            return result;
+        const auto exec = [&](const TString& query) {
+            return ExecuteOnRuntime(kikimr, client, query);
         };
         exec("CREATE TABLE Target (k Int32 NOT NULL, a Int32, PRIMARY KEY(k));");
         exec("UPSERT INTO Target(k,a) VALUES(1,10);");
 
         NYdb::NImport::TImportClient importer(kikimr.GetDriver());
-        const auto startImport = [&] {
-            return importer.ImportData("/Root/Target", std::string("1,100\n"),
-                NYdb::NImport::TImportYdbDumpDataSettings().AppendColumns("k").AppendColumns("a"));
-        };
-        TBlockEvents<TEvDataShard::TEvUploadRowsRequest> imports(runtime, [PreparedBeforeBuild](const auto& event) {
-            return PreparedBeforeBuild && !event->Get()->Record.GetFillIfUnset();
-        });
         TBlockEvents<TEvDataShard::TEvUploadRowsRequest> backfill(runtime, [](const auto& event) {
             return event->Get()->Record.GetFillIfUnset();
         });
-        auto imported = PreparedBeforeBuild ? startImport() : NYdb::NImport::TAsyncImportDataResult();
-        if (PreparedBeforeBuild) {
-            runtime.WaitFor("import prepared before ALTER", [&] { return !imports.empty(); }, TDuration::Seconds(30));
-        }
         auto altered = kikimr.RunInThreadPool([&] {
             return client.ExecuteQuery("ALTER TABLE Target ADD COLUMN g Int32 GENERATED ALWAYS AS(a+1) STORED;",
                 TTxControl::NoTx()).GetValueSync();
         });
         runtime.WaitFor("generated upload held", [&] { return !backfill.empty(); }, TDuration::Seconds(30));
-        if (PreparedBeforeBuild) {
-            imports.Stop().Unblock();
-        } else {
-            imported = startImport();
-        }
+        auto imported = importer.ImportData("/Root/Target", std::string("1,100\n"),
+            NYdb::NImport::TImportYdbDumpDataSettings().AppendColumns("k").AppendColumns("a"));
         const auto result = kikimr.RunCall([&] { return imported.GetValueSync(); });
         backfill.Stop().Unblock();
         const auto built = kikimr.RunCall([&] { return altered.GetValueSync(); });
         UNIT_ASSERT_C(built.IsSuccess(), built.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SCHEME_ERROR, result.GetIssues().ToString());
-        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), PreparedBeforeBuild
-            ? "Schema version mismatch"
-            : "Cannot import data while generated column");
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Cannot import data while generated column");
         CompareYson("[[1;[10];[11]]]", FormatResultSetYson(exec("SELECT k,a,g FROM Target;").GetResultSet(0)));
 
-        // A complete dump must remain importable once the generated column is ready.
         const auto restored = kikimr.RunCall([&] {
             return importer.ImportData("/Root/Target", std::string("1,100,101\n2,200,201\n"),
                 NYdb::NImport::TImportYdbDumpDataSettings().AppendColumns("k").AppendColumns("a").AppendColumns("g")).GetValueSync();
@@ -1646,15 +1294,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             FormatResultSetYson(exec("SELECT k,a,g FROM Target ORDER BY k;").GetResultSet(0)));
     }
 
-    Y_UNIT_TEST(ImportDataRejectsGeneratedColumnBuild) {
-        CheckImportDataRejectsGeneratedColumnBuild(false);
-    }
-
-    /* Backlog: https://github.com/ydb-platform/ydb/issues/59902
-    Y_UNIT_TEST(ImportDataRejectsSchemaResolvedBeforeGeneratedColumnBuild) {
-        CheckImportDataRejectsGeneratedColumnBuild(true);
-    }
-    */
+    // ImportData that resolves the schema before a generated build: https://github.com/ydb-platform/ydb/issues/59902
 
     Y_UNIT_TEST_TWIN(ImportDataRequiresStoredGeneratedColumns, AddGeneratedByAlter) {
         TKikimrRunner kikimr(TKikimrSettings(GeneratedColumnsAppConfig()).SetWithSampleTables(false));
@@ -1664,32 +1304,46 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             return result;
         };
-        exec(std::string("CREATE TABLE Target (k Int32 NOT NULL, a Int32, ")
-            + (AddGeneratedByAlter ? "" : "g Int32 GENERATED ALWAYS AS(a+1) STORED, h Int32 GENERATED ALWAYS AS(a+2) STORED, ")
+        const std::string storedColumns = AddGeneratedByAlter
+            ? ""
+            : "g Int32 GENERATED ALWAYS AS(a+1) STORED, h Int32 GENERATED ALWAYS AS(a+2) STORED, ";
+        exec("CREATE TABLE Target (k Int32 NOT NULL, a Int32, " + storedColumns
             + "v Int32 GENERATED ALWAYS AS(a+3) VIRTUAL, PRIMARY KEY(k));");
         exec("UPSERT INTO Target(k,a) VALUES(1,10);");
         if (AddGeneratedByAlter) {
             exec("ALTER TABLE Target ADD COLUMN g Int32 GENERATED ALWAYS AS(a+1) STORED;");
             exec("ALTER TABLE Target ADD COLUMN h Int32 GENERATED ALWAYS AS(a+2) STORED;");
         }
+
+        struct TIncompleteDump {
+            std::string MissingColumn;
+            std::string IncludedColumn;
+            std::string Csv;
+        };
+        const TIncompleteDump incompleteDumps[] = {
+            {"g", "h", "1,100,102\n2,200,202\n"},
+            {"h", "g", "1,100,101\n2,200,201\n"},
+        };
+        const std::string readRows = "SELECT k,a,g,h,v FROM Target ORDER BY k;";
         NYdb::NImport::TImportClient importer(kikimr.GetDriver());
-        for (const std::string missing : {"g", "h"}) {
-            const auto result = importer.ImportData("/Root/Target",
-                missing == "g" ? std::string("1,100,102\n2,200,202\n") : std::string("1,100,101\n2,200,201\n"),
+        for (const auto& [missingColumn, includedColumn, csv] : incompleteDumps) {
+            const auto result = importer.ImportData("/Root/Target", csv,
                 NYdb::NImport::TImportYdbDumpDataSettings().AppendColumns("k").AppendColumns("a")
-                    .AppendColumns(missing == "g" ? "h" : "g")).GetValueSync();
+                    .AppendColumns(includedColumn)).GetValueSync();
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::BAD_REQUEST, result.GetIssues().ToString());
             UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Missing STORED generated column");
-            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "'" + missing + "'");
-            CompareYson("[[1;[10];[11];[12];[13]]]",
-                FormatResultSetYson(exec("SELECT k,a,g,h,v FROM Target ORDER BY k;").GetResultSet(0)));
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "'" + missingColumn + "'");
+
+            CompareYson("[[1;[10];[11];[12];[13]]]", FormatResultSetYson(exec(readRows).GetResultSet(0)));
         }
+
         const auto restored = importer.ImportData("/Root/Target", std::string("1,100,101,102\n2,200,201,202\n"),
             NYdb::NImport::TImportYdbDumpDataSettings().AppendColumns("k").AppendColumns("a")
                 .AppendColumns("g").AppendColumns("h")).GetValueSync();
         UNIT_ASSERT_C(restored.IsSuccess(), restored.GetIssues().ToString());
+
         CompareYson("[[1;[100];[101];[102];[103]];[2;[200];[201];[202];[203]]]",
-            FormatResultSetYson(exec("SELECT k,a,g,h,v FROM Target ORDER BY k;").GetResultSet(0)));
+            FormatResultSetYson(exec(readRows).GetResultSet(0)));
     }
 
     Y_UNIT_TEST(ImportDataRestoresStoredGeneratedValue) {
@@ -1703,33 +1357,19 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             );
         )", TTxControl::NoTx()).GetValueSync();
         UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+
         NYdb::NImport::TImportClient importer(kikimr.GetDriver());
         const auto result = importer.ImportData("/Root/TestTable", std::string("1,10,123\n"),
             NYdb::NImport::TImportYdbDumpDataSettings().AppendColumns("k").AppendColumns("a").AppendColumns("g")).GetValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+
         const auto rows = client.ExecuteQuery("SELECT k,a,g FROM TestTable;", TTxControl::NoTx()).GetValueSync();
         UNIT_ASSERT_C(rows.IsSuccess(), rows.GetIssues().ToString());
         CompareYson("[[1;[10];123u]]", FormatResultSetYson(rows.GetResultSet(0)));
     }
 
-    /* Backlog: https://github.com/ydb-platform/ydb/issues/59559
-    Y_UNIT_TEST_TWIN(AlterAddGeneratedHidesBuildingColumnsFromChangefeed, Images) {
-        CheckBuildingColumnChangefeed(true, Images, false);
-    }
+    // Changefeed visibility during column builds, restart, and rollback: https://github.com/ydb-platform/ydb/issues/59559
 
-    Y_UNIT_TEST_TWIN(AlterAddDefaultHidesBuildingColumnsFromChangefeed, Images) {
-        CheckBuildingColumnChangefeed(false, Images, false);
-    }
-
-    Y_UNIT_TEST_TWIN(AlterAddHidesBuildingColumnsAfterDataShardRestart, Images) {
-        CheckBuildingColumnChangefeed(true, Images, true);
-    }
-
-    Y_UNIT_TEST_TWIN(AlterAddRollbackHidesBuildingColumnsFromChangefeed, Images) {
-        CheckBuildingColumnChangefeed(true, Images, false, true);
-    }
-
-    */
     Y_UNIT_TEST_TWIN(AlterConcurrentWritesConstant, RestartScan) {
         CheckGeneratedBuildConcurrentWrites("42", 42, RestartScan ? EGeneratedBuildFailure::RestartScan : EGeneratedBuildFailure::None);
     }
@@ -1881,12 +1521,8 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             .SetWithSampleTables(false).SetUseRealThreads(false));
         auto client = kikimr.GetQueryClient();
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
-        const auto execute = [&](const std::string& sql) {
-            auto result = kikimr.RunCall([&] {
-                return client.ExecuteQuery(sql, TTxControl::NoTx()).GetValueSync();
-            });
-            UNIT_ASSERT_C(result.IsSuccess(), sql << ": " << result.GetIssues().ToString());
-            return result;
+        const auto execute = [&](const TString& query) {
+            return ExecuteOnRuntime(kikimr, client, query);
         };
         execute(R"(
             CREATE TABLE Building(k Int32 NOT NULL, a Int32, PRIMARY KEY(k))
@@ -1900,8 +1536,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         TActorId schemeShardActor;
         TBlockEvents<TEvDataShard::TEvBuildIndexCreateRequest> heldScan(runtime, [&](const auto& event) {
             const auto& record = event->Get()->Record;
-            const auto& columns = record.GetColumnBuildSettings();
-            if (columns.columnSize() != 1 || !columns.column(0).has_default_from_expression()) {
+            if (!IsGeneratedScan(record)) {
                 return false;
             }
             schemeShardActor = event->Sender;
@@ -1936,112 +1571,8 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             FormatResultSetYson(execute("SELECT k,a,g FROM Building ORDER BY k;").GetResultSet(0)));
     }
 
-    /* TODO: Backlog: pass the system language version to the backfill compiler.
-    Y_UNIT_TEST_TWIN(AlterAddCompilerLanguageVersion, RestartSchemeShard) {
-        auto config = GeneratedColumnsAppConfig();
-        config.MutableTableServiceConfig()->SetDefaultLangVer(202602);
-        config.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_Released);
-        TKikimrRunner kikimr(TKikimrSettings(config).SetWithSampleTables(false).SetUseRealThreads(false));
-        auto client = kikimr.GetQueryClient();
-        auto& runtime = *kikimr.GetTestServer().GetRuntime();
-        const auto query = [&](const std::string& sql) {
-            auto result = kikimr.RunCall([&] { return client.ExecuteQuery(sql, TTxControl::NoTx()).GetValueSync(); });
-            UNIT_ASSERT_C(result.IsSuccess(), sql << ": " << result.GetIssues().ToString());
-            return result;
-        };
-        // Decimal/integral arithmetic is gated on 2026.02 and cannot be backported.
-        const std::string generated = "g Decimal(35,9) GENERATED ALWAYS AS(amount+k) STORED";
-        query("CREATE TABLE Reference(k Int32 NOT NULL,amount Decimal(22,9)," + generated + ",PRIMARY KEY(k));");
-        query("CREATE TABLE Building(k Int32 NOT NULL,amount Decimal(22,9),PRIMARY KEY(k));");
-        for (const std::string table : {"Reference", "Building"}) {
-            query("UPSERT INTO " + table + "(k,amount) VALUES(1,Decimal(\"2.5\",22,9)),(2,NULL);");
-        }
-        TBlockEvents<TEvDataShard::TEvBuildIndexCreateRequest> scans(runtime, [](const auto& event) {
-            const auto& columns = event->Get()->Record.GetColumnBuildSettings();
-            return columns.columnSize() == 1 && columns.column(0).has_default_from_expression();
-        });
-        auto altered = kikimr.RunInThreadPool([&] {
-            return client.ExecuteQuery("ALTER TABLE Building ADD COLUMN " + generated + ";", TTxControl::NoTx()).GetValueSync();
-        });
-        runtime.WaitFor("generated compiler scan", [&] { return !scans.empty(); }, TDuration::Seconds(30));
-        const auto buildId = scans.front()->Get()->Record.GetId();
-        const auto schemeShard = scans.front()->Get()->Record.GetOwnerId();
-        const auto checkSettings = [&] {
-            UNIT_ASSERT_VALUES_EQUAL(scans.front()->Get()->Record.GetId(), buildId);
-            const auto& expression = scans.front()->Get()->Record.GetColumnBuildSettings().column(0).default_from_expression();
-            UNIT_ASSERT(expression.HasCompilationSettings());
-            const auto& settings = expression.GetCompilationSettings();
-            UNIT_ASSERT_VALUES_EQUAL(settings.GetLangVersion(), 202602u);
-        };
-        checkSettings();
-        if (RestartSchemeShard) {
-            scans.clear(); // No scan has started compiling yet.
-            RebootTablet(runtime, schemeShard, runtime.AllocateEdgeActor());
-            runtime.WaitFor("scan restored with compiler settings", [&] { return !scans.empty(); }, TDuration::Seconds(30));
-            checkSettings();
-        }
-        const auto sender = runtime.AllocateEdgeActor();
-        runtime.SendToPipe(schemeShard, sender,
-            new NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion(buildId), 0, GetPipeConfigWithRetries());
-        scans.Stop().Unblock();
-        runtime.GrabEdgeEventRethrow<NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletionResult>(sender, TDuration::Seconds(30));
-        runtime.SendToPipe(schemeShard, sender,
-            new NSchemeShard::TEvIndexBuilder::TEvGetRequest("/Root", buildId), 0, GetPipeConfigWithRetries());
-        const auto completed = runtime.GrabEdgeEventRethrow<NSchemeShard::TEvIndexBuilder::TEvGetResponse>(sender);
-        const auto& status = completed->Get()->Record;
-        UNIT_ASSERT_VALUES_EQUAL_C(status.GetStatus(), Ydb::StatusIds::SUCCESS, status.DebugString());
-        UNIT_ASSERT_VALUES_EQUAL_C(status.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE,
-            status.DebugString());
-        const auto built = kikimr.RunCall([&] { return altered.GetValueSync(); });
-        // The SDK may replay the DDL after losing its response during reboot.
-        // Check that original build's authoritative result before accepting this replay error.
-        UNIT_ASSERT_C(built.IsSuccess() || (RestartSchemeShard &&
-            built.GetIssues().ToString().find("Column: \"g\" already exists") != std::string::npos), built.GetIssues().ToString());
-        const auto check = [&] {
-            CompareYson(FormatResultSetYson(query("SELECT k,g FROM Reference ORDER BY k;").GetResultSet(0)),
-                FormatResultSetYson(query("SELECT k,g FROM Building ORDER BY k;").GetResultSet(0)));
-        };
-        check();
-        for (const std::string table : {"Reference", "Building"}) {
-            query("UPSERT INTO " + table + "(k,amount) VALUES(3,Decimal(\"-4.5\",22,9));");
-        }
-        check();
-    }
-
-    */
-
-    /* TODO: Restore when PureCalc can honor the generated column's backport mode.
-    Y_UNIT_TEST_TWIN(AlterAddCompilerBackportMode, AllBackports) {
-        auto config = GeneratedColumnsAppConfig();
-        config.MutableTableServiceConfig()->SetDefaultLangVer(202501);
-        config.MutableTableServiceConfig()->SetBackportMode(AllBackports
-            ? NKikimrConfig::TTableServiceConfig_EBackportMode_All
-            : NKikimrConfig::TTableServiceConfig_EBackportMode_Released);
-        TTestFixture fixture("CREATE TABLE Anchor(k Int32 NOT NULL,PRIMARY KEY(k));", "", config);
-        const std::vector<std::string> generated = {
-            "g_null Int32 GENERATED ALWAYS AS(NULLIF(k,0)) STORED",
-            "g_text String GENERATED ALWAYS AS(Concat(COALESCE(s,\"\"),\":\",CAST(k AS String))) STORED",
-        };
-        fixture.Exec("CREATE TABLE Reference(k Int32 NOT NULL,s String," + generated[0] + "," + generated[1] + ",PRIMARY KEY(k));");
-        fixture.Exec("CREATE TABLE Building(k Int32 NOT NULL,s String,PRIMARY KEY(k));");
-        for (const std::string table : {"Reference", "Building"}) {
-            fixture.Exec("UPSERT INTO " + table + "(k,s) VALUES(0,\"zero\"),(1,NULL),(2,\"two\");");
-        }
-        for (const auto& column : generated) {
-            fixture.Exec("ALTER TABLE Building ADD COLUMN " + column + ";");
-        }
-        const auto check = [&] {
-            fixture.Check("SELECT k,g_null,g_text FROM Building ORDER BY k;",
-                fixture.QueryYson("SELECT k,g_null,g_text FROM Reference ORDER BY k;"));
-        };
-        check();
-        for (const std::string table : {"Reference", "Building"}) {
-            fixture.Exec("UPSERT INTO " + table + "(k,s) VALUES(3,\"three\");");
-        }
-        check();
-    }
-
-    */
+    // TODO: Restore compiler parity coverage for the configured SQL language version and backport mode.
+    // TODO: Restore runtime UDF registry and compilation cancellation tests from kqp_generated_columns_compiler_ut.cpp in b55e19f1dfd.
 
     Y_UNIT_TEST(AlterAddCompilerParity) {
         TTestFixture fixture("CREATE TABLE Anchor(k Int32 NOT NULL, PRIMARY KEY(k));");
@@ -2050,7 +1581,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             s String, amount Decimal(22, 9), stamp Timestamp,
             unused Int32,
         )";
-        const std::vector<std::string> generated = {
+        const TVector<TString> generated = {
             "g_wide Int64 GENERATED ALWAYS AS (COALESCE(a, -1) + z + k) STORED",
             "g_cast Int32 GENERATED ALWAYS AS (CAST(s AS Int32)) STORED",
             "g_text String GENERATED ALWAYS AS (COALESCE(part, \"key\") || \":\" || COALESCE(s, \"missing\")) STORED",
@@ -2061,10 +1592,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             "g_digest Uint64 GENERATED ALWAYS AS (Digest::Crc64(COALESCE(s, \"\"))) STORED",
             "g_like Bool GENERATED ALWAYS AS (s LIKE \"%2%\") STORED",
         };
-        std::string generatedDDL;
-        for (const auto& column : generated) {
-            generatedDDL += column + ",";
-        }
+        const std::string generatedDDL = std::string(JoinSeq(",", generated)) + ",";
         fixture.Exec("CREATE TABLE Reference (" + columns + generatedDDL + "PRIMARY KEY(k, part));");
         fixture.Exec("CREATE TABLE Building (" + columns + "PRIMARY KEY(k, part));");
         const std::string values = R"((z,k,part,a,s,amount,stamp,unused) VALUES
@@ -2076,30 +1604,29 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             fixture.Exec("UPSERT INTO " + table + values);
         }
         for (const auto& column : generated) {
-            fixture.Exec("ALTER TABLE Building ADD COLUMN " + column + ";");
+            fixture.Exec("ALTER TABLE Building ADD COLUMN " + std::string(column) + ";");
         }
         const std::string projection = "k,part,g_wide,g_cast,g_text,g_bool,g_decimal,g_stamp,g_constant,g_digest,g_like";
-        fixture.Check("SELECT " + projection + " FROM Building ORDER BY k,part;",
-            fixture.QueryYson("SELECT " + projection + " FROM Reference ORDER BY k,part;"));
-        // Compare the reusable backfill compiler with the normal generated write
-        // path once more after partial writes, NULLs and a fresh row incarnation.
+        const auto checkParity = [&] {
+            fixture.Check("SELECT " + projection + " FROM Building ORDER BY k,part;",
+                fixture.QueryYson("SELECT " + projection + " FROM Reference ORDER BY k,part;"));
+        };
+        checkParity();
+
         for (const std::string table : {"Reference", "Building"}) {
             fixture.Exec("UPDATE " + table + " SET s=\"42\",a=NULL WHERE k=1;");
             fixture.Exec("DELETE FROM " + table + " WHERE k=2;");
             fixture.Exec("INSERT INTO " + table + R"((k,z,part,s) VALUES(2,300,"new","7"),(3,400,NULL,NULL);)");
         }
-        fixture.Check("SELECT " + projection + " FROM Building ORDER BY k,part;",
-            fixture.QueryYson("SELECT " + projection + " FROM Reference ORDER BY k,part;"));
+        checkParity();
     }
 
     Y_UNIT_TEST_TWIN(AlterAddKeepsNewerWrites, RestartDataShard) {
         TKikimrRunner kikimr(TKikimrSettings(GeneratedColumnsAppConfig()).SetWithSampleTables(false).SetUseRealThreads(false));
         auto client = kikimr.GetQueryClient();
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
-        const auto execute = [&](const std::string& query) {
-            auto result = kikimr.RunCall([&] { return client.ExecuteQuery(query, TTxControl::NoTx()).GetValueSync(); });
-            UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
-            return result;
+        const auto execute = [&](const TString& query) {
+            return ExecuteOnRuntime(kikimr, client, query);
         };
         execute(R"(
             CREATE TABLE TestTable (
@@ -2155,8 +1682,11 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         TTestFixture fixture(R"(
             CREATE TABLE TestTable (k Int32 NOT NULL, s String, PRIMARY KEY (k));
         )", R"(UPSERT INTO TestTable (k, s) VALUES (1, "12"), (2, "bad"), (3, NULL);)");
-        fixture.Rejects("ALTER TABLE TestTable ADD COLUMN g Int32 NOT NULL GENERATED ALWAYS AS (Unwrap(CAST(s AS Int32), \"invalid generated value\")) STORED;",
-            "invalid generated value");
+        const std::string addFailingColumn = R"(
+            ALTER TABLE TestTable ADD COLUMN g Int32 NOT NULL
+                GENERATED ALWAYS AS (Unwrap(CAST(s AS Int32), "invalid generated value")) STORED;
+        )";
+        fixture.Rejects(addFailingColumn, "invalid generated value");
         fixture.Check("SELECT k FROM TestTable ORDER BY k;", "[[1];[2];[3]]");
         fixture.Exec("ALTER TABLE TestTable ADD COLUMN g Int32 GENERATED ALWAYS AS (CAST(s AS Int32)) STORED;");
         fixture.Check("SELECT k, g FROM TestTable ORDER BY k;", "[[1;[12]];[2;#];[3;#]]");
@@ -2167,54 +1697,46 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             .SetWithSampleTables(false).SetUseRealThreads(false));
         auto client = kikimr.GetQueryClient();
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
-        const auto exec = [&](const std::string& sql) {
-            auto result = kikimr.RunCall([&] {
-                return client.ExecuteQuery(sql, TTxControl::NoTx()).GetValueSync();
-            });
-            UNIT_ASSERT_C(result.IsSuccess(), sql << ": " << result.GetIssues().ToString());
-            return result;
+        const auto exec = [&](const TString& query) {
+            return ExecuteOnRuntime(kikimr, client, query);
         };
         exec("CREATE TABLE Anchor(k Int32 NOT NULL,PRIMARY KEY(k));");
         exec("CREATE TABLE TestTable(k Int32 NOT NULL,s String,a Int32,PRIMARY KEY(k));");
         exec("ALTER TABLE TestTable ADD INDEX idx_a GLOBAL ON(a);");
         exec(R"(UPSERT INTO Anchor(k) VALUES(1);
             UPSERT INTO TestTable(k,s) VALUES(1,"12"),(2,"22"),(3,"32"),(4,"42"),(5,"bad"),(6,NULL);)");
-        auto session = kikimr.RunCall([&] { return client.GetSession().GetValueSync().GetSession(); });
-        const auto start = kikimr.RunCall([&] {
-            return session.ExecuteQuery("SELECT k FROM Anchor;", TTxControl::BeginTx(TTxSettings::SnapshotRO())).GetValueSync();
-        });
-        UNIT_ASSERT_C(start.IsSuccess(), start.GetIssues().ToString());
-        UNIT_ASSERT(start.GetTransaction());
 
-        exec("UPDATE TestTable SET a=k*10 WHERE k IN (1,2);");
-        const auto begin = [&] {
-            auto readSession = kikimr.RunCall([&] { return client.GetSession().GetValueSync().GetSession(); });
-            auto first = kikimr.RunCall([&] {
-                return readSession.ExecuteQuery("SELECT k FROM Anchor;",
+        const auto beginSnapshot = [&] {
+            auto session = kikimr.RunCall([&] { return client.GetSession().GetValueSync().GetSession(); });
+            const auto first = kikimr.RunCall([&] {
+                return session.ExecuteQuery("SELECT k FROM Anchor;",
                     TTxControl::BeginTx(TTxSettings::SnapshotRO())).GetValueSync();
             });
             UNIT_ASSERT_C(first.IsSuccess(), first.GetIssues().ToString());
             UNIT_ASSERT(first.GetTransaction());
-            return std::make_pair(readSession, *first.GetTransaction());
+            return std::pair{session, *first.GetTransaction()};
         };
-        std::vector<decltype(begin())> snapshots;
-        for (ui32 i = 0; i < 6; ++i) {
-            snapshots.push_back(begin());
-        }
+        auto snapshotBeforeWrites = beginSnapshot();
+
+        exec("UPDATE TestTable SET a=k*10 WHERE k IN (1,2);");
+        auto snapshotsDuringBuild = std::pair{beginSnapshot(), beginSnapshot()};
+        auto snapshotsAfterRollback = std::pair{beginSnapshot(), beginSnapshot()};
+        auto snapshotsAfterReboot = std::pair{beginSnapshot(), beginSnapshot()};
         exec("UPDATE TestTable SET a=a+20 WHERE k IN (1,2);");
-        size_t nextSnapshot = 0;
-        const auto checkOldReads = [&] {
-            for (const auto& query : std::vector<std::string>{
-                "SELECT k,a FROM TestTable WHERE k IN (1,2) ORDER BY k;",
-                "SELECT k,a FROM TestTable VIEW idx_a WHERE a<25 ORDER BY k;"})
-            {
-                auto& [readSession, tx] = snapshots.at(nextSnapshot++);
-                const auto result = kikimr.RunCall([&] {
-                    return readSession.ExecuteQuery(query, TTxControl::Tx(tx).CommitTx()).GetValueSync();
-                });
-                UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
-                CompareYson("[[1;[10]];[2;[20]]]", FormatResultSetYson(result.GetResultSet(0)));
-            }
+
+        const auto readSnapshot = [&](auto& snapshot, const std::string& query) {
+            auto& [session, tx] = snapshot;
+            const auto result = kikimr.RunCall([&] {
+                return session.ExecuteQuery(query, TTxControl::Tx(tx).CommitTx()).GetValueSync();
+            });
+            UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
+            return FormatResultSetYson(result.GetResultSet(0));
+        };
+        const auto checkOldReads = [&](auto& snapshots) {
+            auto& [baseSnapshot, indexSnapshot] = snapshots;
+            const TString expected = "[[1;[10]];[2;[20]]]";
+            CompareYson(expected, readSnapshot(baseSnapshot, "SELECT k,a FROM TestTable WHERE k IN (1,2) ORDER BY k;"));
+            CompareYson(expected, readSnapshot(indexSnapshot, "SELECT k,a FROM TestTable VIEW idx_a WHERE a<25 ORDER BY k;"));
         };
 
         ui64 buildId = 0;
@@ -2222,11 +1744,8 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         TActorId shardActor;
         auto scans = runtime.AddObserver<TEvDataShard::TEvBuildIndexCreateRequest>([&](const auto& event) {
             auto& record = event->Get()->Record;
-            if (record.GetColumnBuildSettings().columnSize() == 1
-                && record.GetColumnBuildSettings().column(0).has_default_from_expression())
-            {
-                // Two rows in each buffer: k=5 cannot be evaluated until the
-                // first buffer's upload is acknowledged and the scan resumes.
+            if (IsGeneratedScan(record)) {
+                // Acknowledge the first two-row batch before the scan evaluates k=5.
                 record.MutableScanSettings()->SetMaxBatchRows(1);
                 buildId = record.GetId();
                 shardId = record.GetTabletId();
@@ -2241,7 +1760,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 return;
             }
             if (record.GetStatus() == NKikimrIndexBuilder::IN_PROGRESS) {
-                acknowledgedKeys.push_back(TSerializedCellVec(record.GetLastKeyAck()).GetCells().at(0).AsValue<i32>());
+                acknowledgedKeys.push_back(ReadInt32Key(record.GetLastKeyAck()));
             } else if (record.GetStatus() == NKikimrIndexBuilder::BUILD_ERROR) {
                 UNIT_ASSERT_C(!acknowledgedKeys.empty(), "Evaluation failed before any acknowledged upload");
                 failedAfterAcknowledgement = true;
@@ -2256,17 +1775,18 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 TTxControl::NoTx()).GetValueSync();
         });
         runtime.WaitFor("first valid backfill batch", [&] { return !uploads.empty(); }, TDuration::Seconds(30));
-        checkOldReads(); // The building column does not block historical base/index reads.
+        checkOldReads(snapshotsDuringBuild);
         UNIT_ASSERT(acknowledgedKeys.empty());
         UNIT_ASSERT(!failedAfterAcknowledgement);
         const auto& first = uploads.front()->Get()->Record;
         UNIT_ASSERT_GT(first.RowsSize(), 0);
         UNIT_ASSERT_LE(first.RowsSize(), 2);
         for (const auto& row : first.GetRows()) {
-            const i32 key = TSerializedCellVec(row.GetKeyColumns()).GetCells().at(0).AsValue<i32>();
+            const i32 key = ReadInt32Key(row.GetKeyColumns());
             UNIT_ASSERT_LE(key, 2);
             UNIT_ASSERT_VALUES_EQUAL(TSerializedCellVec(row.GetValueColumns()).GetCells().at(0).AsValue<i32>(), key * 10 + 2);
         }
+
         uploads.Unblock(1);
         runtime.WaitFor("late evaluation failure after an acknowledged upload", [&] {
             return failedAfterAcknowledgement;
@@ -2293,18 +1813,15 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 FormatResultSetYson(exec("SELECT k,s FROM TestTable ORDER BY k;").GetResultSet(0)));
         };
         checkCleanup();
-        checkOldReads();
+        checkOldReads(snapshotsAfterRollback);
+
         const auto sender = runtime.AllocateEdgeActor();
         RebootTablet(runtime, Tests::SchemeRoot, sender);
         RebootTablet(runtime, shardId, sender);
         checkCleanup();
-        checkOldReads();
-        const auto oldSnapshot = kikimr.RunCall([&] {
-            return session.ExecuteQuery("SELECT k FROM TestTable ORDER BY k;",
-                TTxControl::Tx(*start.GetTransaction()).CommitTx()).GetValueSync();
-        });
-        UNIT_ASSERT_C(oldSnapshot.IsSuccess(), oldSnapshot.GetIssues().ToString());
-        CompareYson("[[1];[2];[3];[4];[5];[6]]", FormatResultSetYson(oldSnapshot.GetResultSet(0)));
+        checkOldReads(snapshotsAfterReboot);
+        CompareYson("[[1];[2];[3];[4];[5];[6]]", readSnapshot(snapshotBeforeWrites, "SELECT k FROM TestTable ORDER BY k;"));
+
         exec(R"(UPDATE TestTable SET s="50" WHERE k=5; INSERT INTO TestTable(k,s) VALUES(7,"70");)");
         exec(R"(ALTER TABLE TestTable ADD COLUMN g Int32 NOT NULL
             GENERATED ALWAYS AS(COALESCE(CAST(s AS Int32),0)+1000) STORED;)");
@@ -3292,7 +2809,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
     }
 
     Y_UNIT_TEST_TWIN(UpdateSetGeneratedRejected, AddGeneratedByAlter) {
-        TTestFixture fixture(AddGeneratedByAlter ? ECreateGenerated::Alter : ECreateGenerated::Create, MultiGeneratedSeed);
+        TTestFixture fixture(AddGeneratedByAlter ? EGeneratedColumnSetup::AlterTable : EGeneratedColumnSetup::CreateTable, MultiGeneratedSeed);
 
         fixture.Rejects("UPDATE TestTable SET g1 = 5 WHERE k = 1;", "cannot be set explicitly");
         fixture.Rejects("UPDATE TestTable SET g2 = 5 WHERE k = 1;", "cannot be set explicitly");
@@ -3314,7 +2831,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
     }
 
     Y_UNIT_TEST_TWIN(UpdateSetOneDependency, AddGeneratedByAlter) {
-        TTestFixture fixture(AddGeneratedByAlter ? ECreateGenerated::Alter : ECreateGenerated::Create, MultiGeneratedSeed);
+        TTestFixture fixture(AddGeneratedByAlter ? EGeneratedColumnSetup::AlterTable : EGeneratedColumnSetup::CreateTable, MultiGeneratedSeed);
 
         // g1 = COALESCE(10, 0) + COALESCE(2, 0) = 12, g2 untouched (b, c unchanged) = 23
         fixture.Exec("UPDATE TestTable SET a = 10 WHERE k = 1;");
@@ -3324,7 +2841,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
     }
 
     Y_UNIT_TEST_TWIN(UpdateSetAllDependencies, AddGeneratedByAlter) {
-        TTestFixture fixture(AddGeneratedByAlter ? ECreateGenerated::Alter : ECreateGenerated::Create, MultiGeneratedSeed);
+        TTestFixture fixture(AddGeneratedByAlter ? EGeneratedColumnSetup::AlterTable : EGeneratedColumnSetup::CreateTable, MultiGeneratedSeed);
 
         // g1 = 5 + 6 = 11, g2 = 6*10 + 7 = 67
         fixture.Exec("UPDATE TestTable SET a = 5, b = 6, c = 7 WHERE k = 1;");
@@ -3354,7 +2871,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
     }
 
     Y_UNIT_TEST_TWIN(UpdateSetNonDependency, AddGeneratedByAlter) {
-        TTestFixture fixture(AddGeneratedByAlter ? ECreateGenerated::Alter : ECreateGenerated::Create, MultiGeneratedSeed);
+        TTestFixture fixture(AddGeneratedByAlter ? EGeneratedColumnSetup::AlterTable : EGeneratedColumnSetup::CreateTable, MultiGeneratedSeed);
 
         fixture.Exec("UPDATE TestTable SET d = 42 WHERE k = 1;");
 
@@ -3363,7 +2880,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
     }
 
     Y_UNIT_TEST_TWIN(UpdateSetDependencyToNull, AddGeneratedByAlter) {
-        TTestFixture fixture(AddGeneratedByAlter ? ECreateGenerated::Alter : ECreateGenerated::Create, MultiGeneratedSeed);
+        TTestFixture fixture(AddGeneratedByAlter ? EGeneratedColumnSetup::AlterTable : EGeneratedColumnSetup::CreateTable, MultiGeneratedSeed);
 
         // g1 = 1 + 0 = 1, g2 = 0*10 + 3 = 3
         fixture.Exec("UPDATE TestTable SET b = NULL WHERE k = 1;");
@@ -3511,7 +3028,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
     }
 
     Y_UNIT_TEST_TWIN(UpdateReturningBothGeneratedSharedDependency, AddGeneratedByAlter) {
-        TTestFixture fixture(AddGeneratedByAlter ? ECreateGenerated::Alter : ECreateGenerated::Create, MultiGeneratedSeed3);
+        TTestFixture fixture(AddGeneratedByAlter ? EGeneratedColumnSetup::AlterTable : EGeneratedColumnSetup::CreateTable, MultiGeneratedSeed3);
 
         fixture.CheckReturning(
             "UPDATE TestTable SET b = 50 WHERE k < 3 RETURNING k, g1, g2;",
@@ -3566,7 +3083,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
     }
 
     Y_UNIT_TEST_TWIN(UpdateOnOneDependency, AddGeneratedByAlter) {
-        TTestFixture fixture(AddGeneratedByAlter ? ECreateGenerated::Alter : ECreateGenerated::Create, MultiGeneratedSeed3);
+        TTestFixture fixture(AddGeneratedByAlter ? EGeneratedColumnSetup::AlterTable : EGeneratedColumnSetup::CreateTable, MultiGeneratedSeed3);
 
         // g1 = 10 + 2 = 12, g2 = 2*10 + 3 = 23
         fixture.Exec("UPDATE TestTable ON (k, a) VALUES (1, 10);");
@@ -3643,7 +3160,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
     }
 
     Y_UNIT_TEST_TWIN(UpdateOnMissingAndExistingRows, AddGeneratedByAlter) {
-        TTestFixture fixture(AddGeneratedByAlter ? ECreateGenerated::Alter : ECreateGenerated::Create, MultiGeneratedSeed3);
+        TTestFixture fixture(AddGeneratedByAlter ? EGeneratedColumnSetup::AlterTable : EGeneratedColumnSetup::CreateTable, MultiGeneratedSeed3);
 
         // Only k=1 exists: g1 = 10 + 2 = 12
         fixture.Exec("UPDATE TestTable ON (k, a) VALUES (1, 10), (99, 1);");
@@ -7346,7 +6863,6 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                 ALTER TABLE TestTable ADD COLUMN virtual_value
                     Int32 GENERATED ALWAYS AS (COALESCE(a, 0) + 1) VIRTUAL;
             )", expectedError);
-
         }
 
         Y_UNIT_TEST(ChangefeedExcludesVirtualColumn) {

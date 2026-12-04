@@ -17,6 +17,54 @@ using namespace NYdb::NQuery;
 
 namespace {
 
+bool HasReadSetDecision(const NKikimrTx::TEvReadSet& record) {
+    return !(record.GetFlags() & NKikimrTx::TEvReadSet::FLAG_EXPECT_READSET);
+}
+
+void CheckReadSetDecisions(const TBlockEvents<TEvTxProcessing::TEvReadSet>& readSets,
+    const TRowVersion& transactionVersion, ui64 peerShard, bool abortTx)
+{
+    for (const auto& event : readSets) {
+        const auto& record = event->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(record.GetStep(), transactionVersion.Step);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetTxId(), transactionVersion.TxId);
+        if (!HasReadSetDecision(record)) {
+            continue;
+        }
+
+        const bool expectsAbort = abortTx && record.GetTabletSource() == peerShard;
+        if (record.GetFlags() & NKikimrTx::TEvReadSet::FLAG_NO_DATA) {
+            UNIT_ASSERT(expectsAbort);
+        } else {
+            NKikimrTx::TReadSetData data;
+            UNIT_ASSERT(data.ParseFromString(record.GetReadSet()));
+            const auto expectedDecision = expectsAbort ? NKikimrTx::TReadSetData::DECISION_ABORT : NKikimrTx::TReadSetData::DECISION_COMMIT;
+            UNIT_ASSERT_VALUES_EQUAL(ui32(data.GetDecision()), ui32(expectedDecision));
+        }
+    }
+}
+
+TMap<i32, i32> ReadAttemptedUploadRows(const TBlockEvents<TEvDataShard::TEvUploadRowsRequest>& uploads, ui64 buildId) {
+    TMap<i32, i32> attempted;
+    for (const auto& event : uploads) {
+        const auto& record = event->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(record.GetFillIfUnsetBuildIndexId(), buildId);
+        UNIT_ASSERT(record.GetFillIfUnsetColumnId());
+        for (const auto& row : record.GetRows()) {
+            const TSerializedCellVec key(row.GetKeyColumns());
+            const TSerializedCellVec values(row.GetValueColumns());
+            UNIT_ASSERT_VALUES_EQUAL(key.GetCells().size(), 1u);
+            UNIT_ASSERT_VALUES_EQUAL(values.GetCells().size(), 1u);
+            UNIT_ASSERT(!values.GetCells().at(0).IsNull());
+            const i32 k = key.GetCells().at(0).AsValue<i32>();
+            const i32 g = values.GetCells().at(0).AsValue<i32>();
+            const auto [it, inserted] = attempted.emplace(k, g);
+            UNIT_ASSERT_C(inserted || it->second == g, "retry changed the attempted value for key " << k);
+        }
+    }
+    return attempted;
+}
+
 void CheckGeneratedBackfillPendingTransaction(bool volatileTx, bool abortTx) {
     NKikimrConfig::TAppConfig appConfig;
     auto& flags = *appConfig.MutableFeatureFlags();
@@ -36,9 +84,11 @@ void CheckGeneratedBackfillPendingTransaction(bool volatileTx, bool abortTx) {
         UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
         return result;
     };
+
     execute("CREATE TABLE Target (k Int32 NOT NULL, a Int32, b Int32, PRIMARY KEY(k));");
     execute("CREATE TABLE Peer (k Int32 NOT NULL, value Int32, PRIMARY KEY(k));");
     execute("UPSERT INTO Target(k,a,b) VALUES(1,1,2),(2,3,4); UPSERT INTO Peer(k,value) VALUES(1,10);");
+
     const auto sender = runtime.AllocateEdgeActor();
     const auto targetShards = GetTableShards(&kikimr.GetTestServer(), sender, "/Root/Target");
     const auto peerShards = GetTableShards(&kikimr.GetTestServer(), sender, "/Root/Peer");
@@ -81,8 +131,7 @@ void CheckGeneratedBackfillPendingTransaction(bool volatileTx, bool abortTx) {
     UNIT_ASSERT_C(started.IsSuccess(), started.GetIssues().ToString());
     UNIT_ASSERT(started.GetTransaction());
     auto transaction = *started.GetTransaction();
-    // Force the deferred effects to DataShard and prove they are visible inside
-    // this still-uncommitted transaction before the scan is allowed to start.
+    // Send deferred writes to DataShard and verify their visibility inside the transaction.
     const auto ownRows = kikimr.RunCall([&] {
         return session.ExecuteQuery("SELECT k,a,b FROM Target ORDER BY k; SELECT k,value FROM Peer ORDER BY k;",
             TTxControl::Tx(transaction)).GetValueSync();
@@ -91,8 +140,7 @@ void CheckGeneratedBackfillPendingTransaction(bool volatileTx, bool abortTx) {
     CompareYson("[[1;[7];[8]];[3;[9];[10]]]", FormatResultSetYson(ownRows.GetResultSet(0)));
     CompareYson("[[1;[10]];[2;[200]]]", FormatResultSetYson(ownRows.GetResultSet(1)));
     if (abortTx) {
-        // Only the peer's read lock is broken. Target must remain a live
-        // participant until it receives the peer's genuine abort decision.
+        // Break the peer's read lock while Target still participates in the transaction.
         execute("UPSERT INTO Peer(k,value) VALUES(1,11);");
     }
 
@@ -121,8 +169,7 @@ void CheckGeneratedBackfillPendingTransaction(bool volatileTx, bool abortTx) {
         return (record.GetTabletSource() == targetShard && record.GetTabletDest() == peerShard)
             || (record.GetTabletSource() == peerShard && record.GetTabletDest() == targetShard);
     });
-    // A local abort can report to KQP before the other participant has received
-    // its decision. Keep completion replies behind the same barrier as readsets.
+    // Keep early abort replies from reaching KQP before both participants exchange readsets.
     TBlockEvents<NEvents::TDataEvents::TEvWriteResult> completions(runtime, [&](const auto& event) {
         const auto& record = event->Get()->Record;
         return transactionVersion && record.GetTxId() == transactionVersion->TxId
@@ -135,9 +182,7 @@ void CheckGeneratedBackfillPendingTransaction(bool volatileTx, bool abortTx) {
     const auto hasDecision = [&](ui64 source) {
         for (const auto& event : readSets) {
             const auto& record = event->Get()->Record;
-            if (record.GetTabletSource() == source
-                && !(record.GetFlags() & NKikimrTx::TEvReadSet::FLAG_EXPECT_READSET))
-            {
+            if (record.GetTabletSource() == source && HasReadSetDecision(record)) {
                 return true;
             }
         }
@@ -149,23 +194,7 @@ void CheckGeneratedBackfillPendingTransaction(bool volatileTx, bool abortTx) {
     UNIT_ASSERT(targetPrepared);
     UNIT_ASSERT(transactionVersion);
     UNIT_ASSERT(!committed.HasValue());
-    for (const auto& event : readSets) {
-        const auto& record = event->Get()->Record;
-        UNIT_ASSERT_VALUES_EQUAL(record.GetStep(), transactionVersion->Step);
-        UNIT_ASSERT_VALUES_EQUAL(record.GetTxId(), transactionVersion->TxId);
-        if (record.GetFlags() & NKikimrTx::TEvReadSet::FLAG_EXPECT_READSET) {
-            continue;
-        }
-        const bool expectsAbort = abortTx && record.GetTabletSource() == peerShard;
-        if (record.GetFlags() & NKikimrTx::TEvReadSet::FLAG_NO_DATA) {
-            UNIT_ASSERT(expectsAbort);
-        } else {
-            NKikimrTx::TReadSetData data;
-            UNIT_ASSERT(data.ParseFromString(record.GetReadSet()));
-            UNIT_ASSERT_VALUES_EQUAL(ui32(data.GetDecision()), ui32(expectsAbort
-                ? NKikimrTx::TReadSetData::DECISION_ABORT : NKikimrTx::TReadSetData::DECISION_COMMIT));
-        }
-    }
+    CheckReadSetDecisions(readSets, *transactionVersion, peerShard, abortTx);
 
     scans.Stop().Unblock();
     runtime.WaitFor("generated upload while the transaction remains unresolved", [&] {
@@ -174,28 +203,11 @@ void CheckGeneratedBackfillPendingTransaction(bool volatileTx, bool abortTx) {
     UNIT_ASSERT(!committed.HasValue());
     UNIT_ASSERT(hasDecision(targetShard) && hasDecision(peerShard));
 
-    TMap<i32, i32> attempted;
-    for (const auto& event : uploads) {
-        const auto& record = event->Get()->Record;
-        UNIT_ASSERT_VALUES_EQUAL(record.GetFillIfUnsetBuildIndexId(), buildId);
-        UNIT_ASSERT(record.GetFillIfUnsetColumnId());
-        for (const auto& row : record.GetRows()) {
-            const TSerializedCellVec key(row.GetKeyColumns());
-            const TSerializedCellVec values(row.GetValueColumns());
-            UNIT_ASSERT_VALUES_EQUAL(key.GetCells().size(), 1u);
-            UNIT_ASSERT_VALUES_EQUAL(values.GetCells().size(), 1u);
-            UNIT_ASSERT(!values.GetCells().at(0).IsNull());
-            const i32 k = key.GetCells().at(0).AsValue<i32>();
-            const i32 g = values.GetCells().at(0).AsValue<i32>();
-            const auto [it, inserted] = attempted.emplace(k, g);
-            UNIT_ASSERT_C(inserted || it->second == g, "retry changed the attempted value for key " << k);
-        }
-    }
-    // Only committed seed rows are visible while the transaction is pending:
-    // 1 + 10*2 = 21 and 3 + 10*4 = 43. The inserted key 3 is still uncommitted.
-    const TMap<i32, i32> expected = {{1, 21}, {2, 43}};
-    UNIT_ASSERT_VALUES_EQUAL(attempted.size(), expected.size());
-    for (const auto& [key, value] : expected) {
+    const auto attempted = ReadAttemptedUploadRows(uploads, buildId);
+    // Only the committed seed rows are visible while the transaction is pending.
+    const TMap<i32, i32> expectedSeedRows = {{1, 21}, {2, 43}};
+    UNIT_ASSERT_VALUES_EQUAL(attempted.size(), expectedSeedRows.size());
+    for (const auto& [key, value] : expectedSeedRows) {
         UNIT_ASSERT(attempted.contains(key));
         UNIT_ASSERT_VALUES_EQUAL(attempted.at(key), value);
     }
@@ -226,11 +238,10 @@ void CheckGeneratedBackfillPendingTransaction(bool volatileTx, bool abortTx) {
     uploads.Stop().Unblock();
     const auto built = kikimr.RunCall([&] { return altered.GetValueSync(); });
     UNIT_ASSERT_C(built.IsSuccess(), built.GetIssues().ToString());
-    CompareYson(abortTx ? "[[1;[1];[2];[21]];[2;[3];[4];[43]]]"
-        : "[[1;[7];[8];[87]];[3;[9];[10];[109]]]",
-        FormatResultSetYson(execute("SELECT k,a,b,g FROM Target ORDER BY k;").GetResultSet(0)));
-    CompareYson(abortTx ? "[[1;[11]]]" : "[[1;[10]];[2;[200]]]",
-        FormatResultSetYson(execute("SELECT k,value FROM Peer ORDER BY k;").GetResultSet(0)));
+    const TString expectedTarget = abortTx ? "[[1;[1];[2];[21]];[2;[3];[4];[43]]]" : "[[1;[7];[8];[87]];[3;[9];[10];[109]]]";
+    const TString expectedPeer = abortTx ? "[[1;[11]]]" : "[[1;[10]];[2;[200]]]";
+    CompareYson(expectedTarget, FormatResultSetYson(execute("SELECT k,a,b,g FROM Target ORDER BY k;").GetResultSet(0)));
+    CompareYson(expectedPeer, FormatResultSetYson(execute("SELECT k,value FROM Peer ORDER BY k;").GetResultSet(0)));
 }
 
 } // namespace

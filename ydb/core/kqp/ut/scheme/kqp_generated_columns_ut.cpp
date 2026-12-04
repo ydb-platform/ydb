@@ -1510,6 +1510,15 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 "", mode), "no determinism contract for UDF Yson2.ParseJson"},
             {GeneratedColumnDDL("CAST(TestUdfs::RandString(3u) AS Int32)", "", mode),
                 "no determinism contract for UDF TestUdfs.RandString"},
+            {GeneratedColumnDDL(R"(
+                ListLast(ListUnionAll(
+                    AsList(AsStruct(k AS x)),
+                    AsList(AsStruct(k + 1 AS x, s AS payload)),
+                    AsList(AsStruct(k + 2 AS x))
+                )).x
+            )", "", mode), "no determinism contract for ListUnionAll"},
+            {GeneratedColumnDDL("CAST(Length(StablePickle(AsTuple(k, s))) AS Int32)", "", mode),
+                "no determinism contract for StablePickle"},
             {GeneratedColumnDDL("CAST(Pg::random() AS Int32)", "", mode),
                 "no determinism contract for Pg"},
             {GeneratedColumnDDL("CAST(CurrentAuthenticatedUser() AS Int32)", "", mode),
@@ -1974,24 +1983,19 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             ])");
     }
 
-    Y_UNIT_TEST_TWIN(StructListAndStablePickleAreRowDeterministic, Stored) {
+    Y_UNIT_TEST_TWIN(StructUnionAndListTopSortAreRowDeterministic, Stored) {
         const char* mode = Stored ? "STORED" : "VIRTUAL";
         const TString ddl = TStringBuilder() << R"(
             CREATE TABLE TestTable (
                 k Int32 NOT NULL,
                 s String,
                 merged String GENERATED ALWAYS AS (StructUnion(AsStruct(k AS id), AsStruct(s AS payload)).payload) )" << mode << R"(,
-                union_length Uint64 GENERATED ALWAYS AS (
-                    ListLength(ListUnionAll(AsList(AsStruct(k AS x)), AsList(AsStruct(s AS y))))
-                ) )" << mode << R"(,
                 top Int32 GENERATED ALWAYS AS (ListHead(ListTopSort(AsList(k + 1, k), 1ul))) )" << mode << R"(,
-                pickle String GENERATED ALWAYS AS (StablePickle(AsTuple(k, s))) )" << mode << R"(,
                 PRIMARY KEY (k)
             );
         )";
         TTestFixture fixture(ddl, "UPSERT INTO TestTable (k, s) VALUES (1, 'x'), (2, NULL);");
-        fixture.Check("SELECT k, merged, union_length, top, pickle = StablePickle(AsTuple(k, s)) FROM TestTable ORDER BY k;",
-            R"([[1;["x"];[2u];[1];[%true]];[2;#;[2u];[2];[%true]]])");
+        fixture.Check("SELECT k, merged, top FROM TestTable ORDER BY k;", R"([[1;["x"];[1]];[2;#;[2]]])");
     }
 
     Y_UNIT_TEST_TWIN(GeneratedDecimalExpressionsUseFixedCommonType, Stored) {
@@ -2085,6 +2089,9 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 chosen_optional Int32 GENERATED ALWAYS AS (
                     ChooseMembers(Just(AsStruct(k AS id, a AS value)), AsList('value')).value
                 ) )" << mode << R"(,
+                chosen_from_members Int32 GENERATED ALWAYS AS (
+                    ChooseMembers(AsStruct(k AS id, a AS value), StructMembers(AsStruct(k AS id))).id
+                ) )" << mode << R"(,
                 from_tuple Int32 GENERATED ALWAYS AS (ListLast(ListFromTuple(AsTuple(k, COALESCE(a, 0))))) )" << mode << R"(,
                 intersected Int32 GENERATED ALWAYS AS (
                     StructIntersection(AsStruct(a AS value, k AS id), AsStruct(Just(k) AS value)).value
@@ -2097,9 +2104,19 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         )";
         TTestFixture fixture(ddl, "INSERT INTO TestTable (k, a) VALUES (1, 5), (2, NULL);");
         fixture.Check(R"(
-            SELECT k, chosen, chosen_optional, from_tuple, intersected, variant_value, untagged, type_name
+            SELECT k, chosen, chosen_optional, chosen_from_members, from_tuple, intersected, variant_value, untagged, type_name
             FROM TestTable ORDER BY k;
-        )", R"([[1;[1];[5];[5];[5];[1];[1];["Int32"]];[2;[2];#;[0];#;[2];[2];["Int32"]]])");
+        )", R"([[1;[1];[5];[1];[5];[5];[1];[1];["Int32"]];[2;[2];#;[2];[0];#;[2];[2];["Int32"]]])");
+
+        fixture.Rejects(TStringBuilder() << R"(
+            CREATE TABLE DynamicMember (
+                k Int32 NOT NULL, field String NOT NULL,
+                g Int32 GENERATED ALWAYS AS (
+                    ChooseMembers(AsStruct(k AS id), YQL::List(ListType(String), field)).id
+                ) )" << mode << R"(,
+                PRIMARY KEY (k)
+            );
+        )", "ChooseMembers expects a literal member name");
 
         fixture.Rejects(TStringBuilder() << R"(
             CREATE TABLE BadIntersection (
@@ -2273,7 +2290,9 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
     Y_UNIT_TEST_TWIN(JsonQueryRejectsPotentiallyNonFinitePassingValues, Stored) {
         const char* mode = Stored ? "STORED" : "VIRTUAL";
         std::vector<std::pair<std::string, TString>> cases;
-        for (const char* value : {"CAST(s AS Double)", "CAST(s AS Float)", "CAST(CAST(s AS Decimal(4,2)) AS Double)"}) {
+        for (const char* value : {"CAST(s AS Double)", "CAST(s AS Float)", "CAST(CAST(s AS Decimal(4,2)) AS Double)",
+                "Double('nan')", "Double('inf')", "Float('-inf')", "1.5 / CAST(k AS Double)"})
+        {
             const TString expression = TStringBuilder() << R"(
                 IF(JSON_QUERY(CAST(s AS Json), 'strict $v' PASSING )" << value << R"( AS v
                     WITH UNCONDITIONAL ARRAY WRAPPER NULL ON ERROR) IS NULL, 0, 1)
@@ -2292,11 +2311,23 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 g JsonDocument GENERATED ALWAYS AS (
                     JSON_QUERY(doc, 'strict $v' PASSING k AS v WITH UNCONDITIONAL ARRAY WRAPPER NULL ON ERROR)
                 ) )" << mode << R"(,
+                fractional JsonDocument GENERATED ALWAYS AS (
+                    JSON_QUERY(doc, 'strict $v' PASSING 1.5 AS v WITH UNCONDITIONAL ARRAY WRAPPER NULL ON ERROR)
+                ) )" << mode << R"(,
+                negative JsonDocument GENERATED ALWAYS AS (
+                    JSON_QUERY(doc, 'strict $v' PASSING -2.5 AS v WITH UNCONDITIONAL ARRAY WRAPPER NULL ON ERROR)
+                ) )" << mode << R"(,
+                float_literal JsonDocument GENERATED ALWAYS AS (
+                    JSON_QUERY(doc, 'strict $v' PASSING Float('3.5') AS v WITH UNCONDITIONAL ARRAY WRAPPER NULL ON ERROR)
+                ) )" << mode << R"(,
                 PRIMARY KEY (k)
             );
         )";
         TTestFixture fixture(ddl, "UPSERT INTO TestTable (k, doc) VALUES (1, Json('{}'));");
-        fixture.Check("SELECT CAST(FromBytes(ToBytes(g), JsonDocument) AS String) FROM TestTable;", R"([[["[1]"]]])");
+        fixture.Check(R"(
+            SELECT CAST(FromBytes(ToBytes(g), JsonDocument) AS String), CAST(fractional AS String),
+                CAST(negative AS String), CAST(float_literal AS String) FROM TestTable;
+        )", R"([[["[1]"];["[1.5]"];["[-2.5]"];["[3.5]"]]])");
     }
 
     Y_UNIT_TEST_TWIN(JsonAccessIsRowDeterministic, Stored) {

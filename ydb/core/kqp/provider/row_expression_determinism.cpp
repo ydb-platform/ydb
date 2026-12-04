@@ -14,6 +14,7 @@
 #include <util/string/builder.h>
 
 #include <algorithm>
+#include <cmath>
 
 namespace NYql {
 namespace {
@@ -83,8 +84,8 @@ bool IsReviewedCallable(const TExprNode& node) {
         "ListSkip", "ListTake", "ListSort", "ListTopSort", "ListTopSortAsc", "ListTopSortDesc",
         "ListTakeWhile", "ListSkipWhile", "ListTakeWhileInclusive",
         "ListSkipWhileInclusive", "ListFromRange", "ListExtract", "ListZip", "ListZipAll", "ListEnumerate", "Enumerate",
-        "ListCollect", "ListNotNull", "ListFlatten", "ListUniqStable", "ListExtend", "ListExtendStrict", "ListUnionAll",
-        "Append", "Prepend", "ToList", "ToOptional", "StablePickle",
+        "ListCollect", "ListNotNull", "ListFlatten", "ListUniqStable", "ListExtend", "ListExtendStrict",
+        "Append", "Prepend", "ToList", "ToOptional",
 
         // SQL JSON operations and application metadata
         "JsonExists", "JsonValue", "JsonQuery", "JsonVariables", "DependsOn", "AssumeStrict", "PositionalArgs",
@@ -260,6 +261,21 @@ bool JsonValueErrorDefaultMayFail(const TExprNode& node) {
         && !IsRepresentableIntegerLiteral(*fallback, target);
 }
 
+bool IsFiniteFloatLiteral(const TExprNode& value, EDataSlot slot) {
+    const auto* literal = &value;
+    while (literal->ChildrenSize() == 1 && literal->IsCallable({"Just", "Plus", "Minus"})) {
+        literal = literal->Child(0);
+    }
+
+    const bool isFloat = slot == EDataSlot::Float;
+    if (!literal->IsCallable(isFloat ? "Float" : "Double") || literal->ChildrenSize() != 1 || !literal->Head().IsAtom()) {
+        return false;
+    }
+
+    const auto parsed = NKikimr::NMiniKQL::ValueFromString(slot, literal->Head().Content());
+    return parsed && std::isfinite(isFloat ? parsed.Get<float>() : parsed.Get<double>());
+}
+
 bool JsonQueryVariablesMayBeNonFinite(const TExprNode& node) {
     const auto* variables = node.Child(NNodes::TCoJsonQuery::idx_Variables);
     if (!variables->GetTypeAnn() || variables->GetTypeAnn()->GetKind() == ETypeAnnotationKind::EmptyDict) {
@@ -272,10 +288,11 @@ bool JsonQueryVariablesMayBeNonFinite(const TExprNode& node) {
     }
 
     for (const auto& variable : NNodes::TCoJsonVariables(variables)) {
-        const auto* type = RemoveOptionalType(variable.Value().Ref().GetTypeAnn());
+        const auto& value = variable.Value().Ref();
+        const auto* type = RemoveOptionalType(value.GetTypeAnn());
         if (type->GetKind() == ETypeAnnotationKind::Data) {
             const auto slot = type->Cast<TDataExprType>()->GetSlot();
-            if (IsDataTypeFloat(slot)) {
+            if (IsDataTypeFloat(slot) && !IsFiniteFloatLiteral(value, slot)) {
                 return true;
             }
         }

@@ -124,14 +124,16 @@ TExprNode::TPtr ChooseStructMembers(const TExprNode::TPtr& input, const TTypeAnn
         return {};
     }
 
-    if (!fields.IsCallable({"AsList", "EmptyList"})) {
+    if (!fields.IsCallable({"AsList", "EmptyList", "List"})) {
         ctx.AddError(TIssue(ctx.GetPosition(pos), "ChooseMembers in a generated column expects a literal list of member names"));
         return {};
     }
 
     TExprNode::TListType members;
     members.reserve(fields.ChildrenSize());
-    for (const auto& field : fields.Children()) {
+    const ui32 firstItem = fields.IsCallable("List") ? 1 : 0;
+    for (ui32 i = firstItem; i < fields.ChildrenSize(); ++i) {
+        const auto* field = fields.Child(i);
         if (!field->IsCallable({"String", "Utf8"}) || field->ChildrenSize() != 1 || !field->Head().IsAtom()) {
             ctx.AddError(TIssue(ctx.GetPosition(field->Pos()), "ChooseMembers expects a literal member name"));
             return {};

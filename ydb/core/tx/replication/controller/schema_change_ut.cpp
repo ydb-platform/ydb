@@ -615,7 +615,10 @@ void AssertDestinationMode(
         const TString& path,
         NKikimrSchemeOp::TTableReplicationConfig::EReplicationMode expected)
 {
-    const auto actual = env.GetDescription(path).GetPathDescription().GetTable().GetReplicationConfig().GetMode();
+    const auto desc = env.GetDescription(path);
+    UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemeStatus(), NKikimrScheme::StatusSuccess, path);
+    UNIT_ASSERT_C(desc.GetPathDescription().HasTable(), path);
+    const auto actual = desc.GetPathDescription().GetTable().GetReplicationConfig().GetMode();
     UNIT_ASSERT_VALUES_EQUAL_C(actual, expected, "Destination replication mode differs: " << path);
 }
 
@@ -1298,9 +1301,7 @@ void AssertEventuallyDone(TTestEnv& env, const TReplicationTestInfo& info) {
 }
 
 void AssertDestinationWritable(TTestEnv& env) {
-    UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/replica1").GetPathDescription()
-        .GetTable().GetReplicationConfig().GetMode(),
-        NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE);
+    AssertDestinationMode(env, "/Root/replica1", NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE);
 }
 
 void AssertIndexCancellationCleanedUp(TIndexBuildTestEnv& env) {
@@ -2138,17 +2139,24 @@ Y_UNIT_TEST_SUITE(CredentialResolution) {
         TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
         const auto info = StartPausedReplicationWithSourceStreams(env);
+        const auto targets = DescribeReplication(env, info);
+        UNIT_ASSERT_VALUES_EQUAL(targets->Get()->Record.TargetsSize(), 1);
+        CompleteDestinationImport(env, info, targets->Get()->Record.GetTargets(0).GetId());
+        const auto destinationId = env.GetPathId("/Root/replica1");
         TCredentialResultGate credentials(env);
         auto done = MakeResolutionRequest(info, 134, false);
         done->Record.MutableSwitchState()->MutableDone()->SetFailoverMode(
             NKikimrReplication::TReplicationState::TDone::FAILOVER_MODE_FORCE);
         Alter(env, info, std::move(done));
-        AssertEventuallyDone(env, info);
+        runtime.WaitFor("replication to reach DONE", [&] {
+            return DescribeReplication(env, info)->Get()->Record.GetState().HasDone();
+        }, TDuration::Seconds(30));
         UNIT_ASSERT(credentials.Pending.empty());
         RestartController(env, info.ControllerId);
         auto drop = MakeHolder<TEvController::TEvDropReplication>();
         info.PathId.ToProto(drop->Record.MutablePathId());
         drop->Record.MutableOperationId()->SetTxId(135);
+        drop->Record.SetCascade(false);
         env.SendAsync(info.ControllerId, std::move(drop));
         credentials.Wait(1);
         credentials.Deliver(info, 0, true);
@@ -2157,6 +2165,7 @@ Y_UNIT_TEST_SUITE(CredentialResolution) {
         UNIT_ASSERT(result->Get()->Record.GetStatus() == NKikimrReplication::TEvDropReplicationResult::SUCCESS);
         UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/table1").GetPathDescription().GetTable().CdcStreamsSize(), 0);
         AssertDestinationWritable(env);
+        UNIT_ASSERT_VALUES_EQUAL(env.GetPathId("/Root/replica1"), destinationId);
     }
 
     Y_UNIT_TEST(OrdinaryActiveDropCleansSourceAndRetainsReadonlyDestination) {

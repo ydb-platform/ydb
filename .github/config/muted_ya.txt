@@ -5,6 +5,7 @@ ydb/core/blobstorage/ut_blobstorage GroupAllocation.DiskScopeUniformDistribution
 ydb/core/blobstorage/ut_blobstorage GroupAllocation.PartialDiskScopeMarkdown
 ydb/core/blobstorage/ut_blobstorage SpaceCheckForDiskReassign.Basic
 ydb/core/blobstorage/ut_blobstorage unittest.[*/*] chunk
+ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.BlobDeletedBeforeMove
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.CheckIntegrityAfterMove
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.CopyNodataAfterDelete
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.CopyNodataAfterOverwrite
@@ -26,6 +27,7 @@ ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.ValueChainCh
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot unittest.sole chunk
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRollback.RollbackAfterPileAddedAndRemoved
 ydb/core/blobstorage/vdisk/synclog/ut_real_pdisk TBlobStorageSyncLogRealPDisk.SyncLogMemOverflowSwapsDoNotFragmentDiskIndex
+ydb/core/blobstorage/vdisk/synclog/ut_real_pdisk TBlobStorageSyncLogRealPDisk.VCompactCutLogPassesRecordInFlightToKeeper
 ydb/core/blobstorage/vdisk/synclog/ut_real_pdisk TBlobStorageSyncLogRealPDisk.VCompactCutLogRecordMissingFromSyncLogAfterRestart
 ydb/core/client/ut TObjectStorageListingTest.TestSkipShards
 ydb/core/external_sources/hive_metastore/ut unittest.sole chunk
@@ -38,6 +40,8 @@ ydb/core/kqp/ut/federated_query/scheme KqpSchemeExternalTable.ExternalTableDataS
 ydb/core/kqp/ut/olap KqpOlapColumnDefaults.CompactionAndActualizationKeepFill
 ydb/core/kqp/ut/olap KqpOlapColumnDefaults.SparsedDefaultChangeViaPlainKeepsValues
 ydb/core/kqp/ut/olap/storage KqpOlapDictionary.DictCompactionAndActualization
+ydb/core/kqp/ut/query KqpAnalyze.AnalyzeTable+ColumnStore
+ydb/core/kqp/ut/query KqpAnalyze.AnalyzeTable-ColumnStore
 ydb/core/kqp/ut/query KqpLimits.QueryExecTimeout
 ydb/core/kqp/ut/query KqpLimits.StreamWrite+Allowed
 ydb/core/kqp/ut/query KqpLimits.StreamWrite+Allowed+NewRbo

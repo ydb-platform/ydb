@@ -434,7 +434,8 @@ public:
                 const auto* clusterDesc = State_->Configuration->ClustersConfigurationSettings.FindPtr(cluster);
                 YQL_ENSURE(clusterDesc, "Unknown cluster " << cluster);
                 srcDesc.SetClusterType(ToClusterType(clusterDesc->ClusterType));
-                auto [databasePath, topicPath] = AdjustDatabaseAndTopicPaths(topic.Database().StringValue(), topic.Path().StringValue());
+                auto [databasePath, topicPath] = AdjustDatabaseAndTopicPaths(
+                    topic.Database().StringValue(), topic.Path().StringValue(), State_->DatabasePathsToAdjust);
                 srcDesc.SetTopicPath(topicPath);
                 srcDesc.SetDatabase(databasePath);
                 srcDesc.SetDatabaseId(clusterDesc->DatabaseId);
@@ -685,7 +686,8 @@ public:
                 const auto* clusterDesc = State_->Configuration->ClustersConfigurationSettings.FindPtr(cluster);
                 YQL_ENSURE(clusterDesc, "Unknown cluster " << cluster);
                 sinkDesc.SetClusterType(ToClusterType(clusterDesc->ClusterType));
-                auto [databasePath, topicPath] = AdjustDatabaseAndTopicPaths(topic.Database().StringValue(), topic.Path().StringValue());
+                auto [databasePath, topicPath] = AdjustDatabaseAndTopicPaths(
+                    topic.Database().StringValue(), topic.Path().StringValue(), State_->DatabasePathsToAdjust);
                 sinkDesc.SetTopicPath(topicPath);
                 sinkDesc.SetDatabase(databasePath);
 

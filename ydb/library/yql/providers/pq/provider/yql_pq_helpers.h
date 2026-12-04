@@ -9,7 +9,8 @@
 
 namespace NYql {
 
-std::pair<TString, TString> AdjustDatabaseAndTopicPaths(const TString& requestedDatabase, const TString& requestedPath);
+std::pair<TString, TString> AdjustDatabaseAndTopicPaths(
+    const TString& requestedDatabase, const TString& requestedPath, const THashSet<TString>& databasePathsToAdjust);
 
 void Add(TVector<NNodes::TCoNameValueTuple>& settings, TStringBuf name, TStringBuf value, TPositionHandle pos, TExprContext& ctx);
 

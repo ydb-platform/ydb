@@ -14,7 +14,7 @@ namespace NYql {
 TDataProviderInitializer GetPqDataProviderInitializer(IPqGateway::TPtr gateway, bool supportRtmrMode,
     std::shared_ptr<NYql::IDatabaseAsyncResolver> dbResolver, const NPq::NProto::StreamingDisposition& disposition,
     const std::vector<std::pair<TString, TString>>& taskSensorLabels, const std::vector<ui64>& nodeIds, bool useActorSystemThreadsInTopicClient,
-    bool allowYtflowEngine, bool addTransparentPrefixToTransparentSystemColumns) {
+    bool allowYtflowEngine, bool addTransparentPrefixToTransparentSystemColumns, const THashSet<TString>& databasePathsToAdjust) {
     return [=](const TString& userName, const TString& sessionId, const TGatewaysConfig* gatewaysConfig,
                const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry, TIntrusivePtr<IRandomProvider> randomProvider,
                TIntrusivePtr<TTypeAnnotationContext> typeCtx, const TOperationProgressWriter& progressWriter,
@@ -38,6 +38,7 @@ TDataProviderInitializer GetPqDataProviderInitializer(IPqGateway::TPtr gateway, 
         state->Disposition = disposition;
         state->TaskSensorLabels = taskSensorLabels;
         state->NodeIds = nodeIds;
+        state->DatabasePathsToAdjust = databasePathsToAdjust;
         if (gatewaysConfig) {
             state->Configuration->Init(gatewaysConfig->GetPq(), typeCtx, dbResolver, state->DatabaseIds);
         }

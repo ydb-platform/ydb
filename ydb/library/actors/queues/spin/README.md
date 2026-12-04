@@ -1,6 +1,6 @@
 # MPMC ring queue model
 
-`queue_v4_model_v2.pml` models [`TMPMCRingQueue`](../mpmc_ring_queue.h).
+`queue_v4_model_v2.pml` models [`TMPMCRingQueueV4Correct`](../mpmc_ring_queue_v4_correct.h).
 It models the signed per-slot overtake counter, the shared overtake flag and
 counter, the reader safety margin, and the full-queue return from `TryPush`.
 The verifier checks for duplicate reads and drains every value accepted by

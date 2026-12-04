@@ -50,7 +50,7 @@ namespace NActors {
         const i16 PoolThreads;
         alignas(64) TIntrusivePtr<TAffinity> ThreadsAffinity;
         alignas(64) TAtomic Semaphore = 0;
-        alignas(64) TActivationQueue Activations;
+        alignas(64) TRingActivationQueueV4 Activations;
         std::atomic_bool StopFlag = false;
     public:
         TExecutorPoolBase(ui32 poolId, ui32 threads, TAffinity* affinity);

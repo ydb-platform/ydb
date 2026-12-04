@@ -14,7 +14,7 @@
 namespace NActors {
 
 template <ui32 MaxSizeBits, typename TObserver=void>
-struct TMPMCRingQueue {
+struct TMPMCRingQueueV4Correct {
 
 #define HAS_OBSERVE_METHOD(ENTRY_POINT) \
     HasStaticMethodObserve ## ENTRY_POINT <TObserver>
@@ -80,7 +80,7 @@ struct TMPMCRingQueue {
         return (idx & ~0xff) | ((idx & 0xf) << 4) | ((idx >> 4) & 0xf);
     }
 
-    TMPMCRingQueue(ui64 readerCount)
+    TMPMCRingQueueV4Correct(ui64 readerCount)
         : Buffer(new std::atomic<ui64>[MaxSize])
         , SafeOverhead(readerCount / 2)
     {
@@ -89,7 +89,7 @@ struct TMPMCRingQueue {
         }
     }
 
-    ~TMPMCRingQueue() {
+    ~TMPMCRingQueueV4Correct() {
         ui64 overTakenSlots = OvertakenSlots.load(std::memory_order_acquire) & ~OvertakenBit;
         for (ui32 idx = 0; idx < overTakenSlots; ++idx) {
             OvertakenQueue.Pop(idx);

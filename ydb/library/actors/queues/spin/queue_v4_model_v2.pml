@@ -1,4 +1,4 @@
-/* Bounded model of TMPMCRingQueue in ../mpmc_ring_queue.h. */
+/* Bounded model of TMPMCRingQueueV4Correct in ../mpmc_ring_queue_v4_correct.h. */
 #ifndef QUEUE_SIZE
 #define QUEUE_SIZE 2
 #endif

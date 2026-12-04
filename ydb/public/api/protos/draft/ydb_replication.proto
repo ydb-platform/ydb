@@ -121,10 +121,17 @@ message DescribeReplicationResult {
                 STATE_DROPPING = 4;
             }
 
+            enum Kind {
+                KIND_UNSPECIFIED = 0;
+                KIND_TABLE = 1;
+                KIND_TOPIC = 2;
+            }
+
             string source_path = 1;
             string destination_path = 2;
             State state = 3;
             repeated Ydb.Issue.IssueMessage issues = 4;
+            Kind kind = 5;
         }
 
         // Whether the first round, which takes in the initial set of tables, has completed.

@@ -304,7 +304,7 @@ Y_UNIT_TEST_SUITE(KqpRboGlobalIUs) {
             if (allowed) {
                 TAssignStagesStage().RunStage(*root, f.RboCtx);
                 UNIT_ASSERT(left->Props.StageId == right->Props.StageId);
-                UNIT_ASSERT(left->Props.StageOutputIndex != right->Props.StageOutputIndex);
+                UNIT_ASSERT(GetReplicateOutputIndex(*left) != GetReplicateOutputIndex(*right));
             } else {
                 UNIT_ASSERT_EXCEPTION_CONTAINS(TAssignStagesStage().RunStage(*root, f.RboCtx),
                     yexception, "with channel spilling disabled");
@@ -317,6 +317,7 @@ Y_UNIT_TEST_SUITE(KqpRboGlobalIUs) {
             const bool spilling = serviceSpilling && querySpilling;
             NKikimrConfig::TAppConfig config;
             config.MutableTableServiceConfig()->SetEnableNewRBO(true);
+            config.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
             config.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
             config.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
             config.MutableTableServiceConfig()->SetEnableQueryServiceSpilling(serviceSpilling);

@@ -8,6 +8,8 @@
 #include "blobstorage_pdisk_crypto.h"
 #include "blobstorage_pdisk_data.h"
 #include "blobstorage_pdisk_delayed_cost_loop.h"
+#include "blobstorage_pdisk_chunk_nonces.h"
+#include "blobstorage_pdisk_format_context.h"
 #include "blobstorage_pdisk_drivemodel.h"
 #include "blobstorage_pdisk_free_chunks.h"
 #include "blobstorage_pdisk_gate.h"
@@ -384,13 +386,14 @@ public:
     void DeleteChunk(ui32 chunkIdx, TOwner owner);
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
     // Log reading
-    void ProcessReadLogRecord(TLogRecordHeader &header, TString &data, TOwner owner, ui64 nonce,
+    bool ProcessReadLogRecord(TLogRecordHeader &header, TString &data, TOwner owner, ui64 nonce,
         TEvReadLogResult* result, TMap<ui32, TChunkState> *outChunkOwnerMap, bool isInitial,
         bool parseCommitMessage);
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
     // Chunk writing
     bool ChunkWritePiece(TChunkWrite *evChunkWrite, ui32 pieceShift, ui32 pieceSize);
     void ChunkWritePiecePlain(TChunkWrite *evChunkWrite);
+    bool ChunkWritePiecePreformatted(TChunkWrite *evChunkWrite, ui32 pieceShift, ui32 pieceSize);
     bool ChunkWritePieceEncrypted(TChunkWrite *evChunkWrite, TChunkWriter &writer, ui32 bytesAvailable);
     void SendChunkWriteError(TChunkWrite &evChunkWrite, const TString &errorReason, NKikimrProto::EReplyStatus status);
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -446,6 +449,12 @@ public:
     bool YardInitStart(TYardInit &evYardInit);
     void YardInitFinish(TYardInit &evYardInit);
     ui32 ReleaseUncommittedChunks(TOwner owner);
+    // Format context and chunk nonces for an owner that builds and checks its sectors itself.
+    // StateMutex must be held by the caller.
+    void FillFormatContext(NPDisk::TEvYardInitResult &result);
+    std::shared_ptr<TChunkNonces> ChunkNonces;
+    void ReturnChunkToFreeList(TOwner owner, TChunkIdx chunkIdx);
+    TFormatContextPtr FormatContextCache; // created on first use; the format does not change afterwards
     bool YardInitForKnownVDisk(TYardInit &evYardInit, TOwner owner);
     void AttachSharedUringRouter(const TYardInit& evYardInit, TEvYardInitResult& result);
     void EnsureSharedUringRouter(ui32 idleSpinUs, bool devNullMode);
@@ -548,11 +557,16 @@ public:
     void InitiateReadSysLog(const TActorId &pDiskActor); // Called by actor
     void ProcessReadLogResult(const TEvReadLogResult &evReadLogResult, const TActorId &pDiskActor);
 
-    NKikimrProto::EReplyStatus ValidateRequest(TLogWrite *logWrite, TStringStream& outErrorReason);
+    NKikimrProto::EReplyStatus ValidateRequest(const TLogWrite *logWrite) const;
+    // Describe why ValidateRequest has refused the request
+    void PrintValidationError(const TLogWrite *logWrite, IOutputStream& outErrorReason) const;
     void PrepareLogError(TLogWrite *logWrite, TStringStream& errorReason, NKikimrProto::EReplyStatus status);
     template<typename T>
     bool PreprocessRequestImpl(T *req); // const;
-    NKikimrProto::EReplyStatus CheckOwnerAndRound(TRequestBase* req, TStringStream& err);
+    NKikimrProto::EReplyStatus CheckOwnerAndRound(const TRequestBase* req) const;
+    // Describe why CheckOwnerAndRound has refused the request
+    void PrintOwnerAndRoundError(const TRequestBase* req, IOutputStream& err) const;
+    NKikimrProto::EReplyStatus CheckOwnerAndRound(const TRequestBase* req, IOutputStream& err) const;
     bool PreprocessRequest(TRequestBase *request);
     void PushRequestToScheduler(TRequestBase *request);
     void AddJobToScheduler(TRequestBase *request, NSchLab::EJobKind jobKind);

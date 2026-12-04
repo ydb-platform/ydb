@@ -47,11 +47,13 @@ SRCS(
     node_warden_resource.cpp
     node_warden_scrub.cpp
     node_warden_stat_aggr.cpp
+    node_warden_syncer.cpp
     node_warden_vdisk.cpp
 )
 
 PEERDIR(
     contrib/libs/xxhash
+    library/cpp/containers/absl
     library/cpp/json
     library/cpp/openssl/crypto
     ydb/core/base
@@ -59,10 +61,12 @@ PEERDIR(
     ydb/core/blob_depot/agent
     ydb/core/blobstorage/base
     ydb/core/blobstorage/bridge/proxy
-    ydb/core/blobstorage/bridge/syncer
+    ydb/core/blobstorage/syncer
     ydb/core/blobstorage/common
     ydb/core/blobstorage/crypto
     ydb/core/blobstorage/ddisk
+    ydb/core/blobstorage/dsproxy
+    ydb/core/blobstorage/dsproxy/mock
     ydb/core/blobstorage/groupinfo
     ydb/core/blobstorage/pdisk
     ydb/core/blobstorage/vdisk/localrecovery

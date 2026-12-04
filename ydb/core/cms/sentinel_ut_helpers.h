@@ -65,12 +65,93 @@ class TTestEnv: public TCmsTestEnv {
 
     void WaitForSentinelBoot() {
         TDispatchOptions options;
-        options.FinalEvents.emplace_back(TEvSentinel::TEvConfigUpdated::EventType);
-        options.FinalEvents.emplace_back(TEvSentinel::TEvStateUpdated::EventType);
+        options.FinalEvents.emplace_back([this](IEventHandle& ev) {
+            return ev.GetRecipientRewrite() == Sentinel
+                && ev.GetTypeRewrite() == TEvSentinel::TEvConfigUpdated::EventType;
+        });
+        options.FinalEvents.emplace_back([this](IEventHandle& ev) {
+            return ev.GetRecipientRewrite() == Sentinel
+                && ev.GetTypeRewrite() == TEvSentinel::TEvStateUpdated::EventType;
+        });
         UNIT_ASSERT(DispatchEvents(options));
     }
 
 public:
+    void RestartSentinel() {
+        Send(new IEventHandle(Sentinel, TActorId(), new TEvents::TEvPoisonPill));
+        WaitFor("Sentinel termination", [this] { return !FindActor(Sentinel); }, TDuration::Seconds(1));
+        EnableScheduleForActor(Sentinel, false);
+
+        Sentinel = Register(CreateSentinel(State));
+        EnableScheduleForActor(Sentinel, true);
+        WaitForSentinelBoot();
+    }
+
+    void SetEvictVDisksStatus(EEvictVDisksStatus status) {
+        State->Config.SentinelConfig.EvictVDisksStatus = status;
+    }
+
+    void SetBscMaintenanceStatus(const TPDiskID& id, EMaintenanceStatus::E status) {
+        TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+        auto* config = TFakeNodeWhiteboardService::Config.MutableResponse()->MutableStatus(0)->MutableBaseConfig();
+        for (auto& pdisk : *config->MutablePDisk()) {
+            if (pdisk.GetNodeId() == id.NodeId && pdisk.GetPDiskId() == id.DiskId) {
+                pdisk.SetMaintenanceStatus(status);
+                return;
+            }
+        }
+        UNIT_FAIL("Target PDisk is missing from BSC config");
+    }
+
+    // collects maintenance statuses Sentinel asks BSC to set for the PDisk
+    auto ObserveMaintenanceRequests(const TPDiskID& id, TVector<EMaintenanceStatus::E>& requested) {
+        return AddObserver<TEvBlobStorage::TEvControllerConfigRequest>([this, id, &requested](TEvBlobStorage::TEvControllerConfigRequest::TPtr& event) {
+            if (event->Sender != Sentinel) {
+                return;
+            }
+            for (const auto& command : event->Get()->Record.GetRequest().GetCommand()) {
+                if (!command.HasUpdateDriveStatus()) {
+                    continue;
+                }
+                const auto& update = command.GetUpdateDriveStatus();
+                if (update.GetHostKey().GetNodeId() == id.NodeId
+                        && update.GetPDiskId() == id.DiskId
+                        && update.GetMaintenanceStatus() != EMaintenanceStatus::NOT_SET) {
+                    requested.push_back(update.GetMaintenanceStatus());
+                }
+            }
+        });
+    }
+
+    void UpdateConfig() {
+        Send(new IEventHandle(Sentinel, TActorId(), new TEvSentinel::TEvUpdateConfig));
+        TDispatchOptions options;
+        options.FinalEvents.emplace_back(TEvSentinel::TEvConfigUpdated::EventType);
+        UNIT_ASSERT(DispatchEvents(options));
+    }
+
+    TSet<TPDiskID> GetSentinelPDisks() {
+        auto request = MakeHolder<TEvCms::TEvGetSentinelStateRequest>();
+        request->Record.SetShow(NKikimrCms::TGetSentinelStateRequest::ALL);
+        auto* range = request->Record.AddRanges();
+        range->SetBegin(0);
+        range->SetEnd(Max<ui32>());
+        Send(new IEventHandle(Sentinel, GetSender(), request.Release()));
+
+        TAutoPtr<IEventHandle> handle;
+        auto* response = GrabEdgeEventRethrow<TEvCms::TEvGetSentinelStateResponse>(handle);
+        UNIT_ASSERT_VALUES_EQUAL(response->Record.GetStatus().GetCode(), NKikimrCms::TStatus::OK);
+        TSet<TPDiskID> result;
+        for (const auto& pdisk : response->Record.GetPDisks()) {
+            result.emplace(pdisk.GetId().GetNodeId(), pdisk.GetId().GetDiskId());
+        }
+        return result;
+    }
+
+    TActorId GetSentinelActor() const {
+        return Sentinel;
+    }
+
     void SetPDiskStateImpl(const TSet<TPDiskID>& ids, EPDiskState state) {
         for (const auto& id : ids) {
             Y_ABORT_UNLESS(MockNodes.contains(id.NodeId));
@@ -117,7 +198,7 @@ public:
                         NCms::TCms::AddHostState(State->ClusterInfo, *nodeInfo, record, State->ClusterInfo->GetTimestamp());
                     }
                 }
-                Send(ev->Sender, TActorId(), response.Release());
+                Send(ev->Sender, TActorId(), response.Release(), 0, true);
                 return TTestActorRuntime::EEventAction::DROP;
             }
 
@@ -145,6 +226,24 @@ public:
             info->PileId = id % numPiles;
             State->ClusterInfo->NodeIdToPileId[id] = *info->PileId;
         }
+    }
+
+    // bridge info as node warden reports it, with piles assigned the way MockBridgeModePiles() does; piles without the
+    // state given are synchronized
+    void MockBridgeInfo(ui32 numPiles, const std::vector<NKikimrBridge::TClusterState::EPileState>& states = {}) {
+        auto info = std::make_shared<TBridgeInfo>();
+        info->Piles.resize(numPiles);
+        for (ui32 i = 0; i < numPiles; ++i) {
+            auto& pile = info->Piles[i];
+            pile.BridgePileId = TBridgePileId::FromPileIndex(i);
+            pile.State = i < states.size() ? states[i] : NKikimrBridge::TClusterState::SYNCHRONIZED;
+        }
+        for (const auto& [id, _] : State->ClusterInfo->AllNodes()) {
+            auto& pile = info->Piles[id % numPiles];
+            pile.StaticNodeIds.push_back(id);
+            info->StaticNodeIdToPile[id] = &pile;
+        }
+        State->BridgeInfo = std::move(info);
     }
 
     TPDiskID RandomPDiskID() const {

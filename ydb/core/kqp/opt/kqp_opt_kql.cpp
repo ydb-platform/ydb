@@ -2,7 +2,7 @@
 #include "kqp_opt_generated_columns.h"
 
 #include <ydb/core/kqp/common/kqp_batch_operations.h>
-#include <ydb/core/kqp/common/kqp_user_request_context.h>
+#include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider_impl.h>
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
@@ -72,9 +72,16 @@ std::pair<TExprBase, TCoAtomList> ExtendInputRowsWithAbsentNullColumns(const TKi
 {
     TVector<TString> maybeMissingColumnsToReplace;
     const auto op = GetTableOp(write);
+    THashSet<TStringBuf> inputColumnsSet;
+    for (const auto& name : inputColumns) {
+        inputColumnsSet.insert(name.Value());
+    }
     if (op == TYdbOperation::Replace) {
         for (const auto& [name, column] : tableDesc.Metadata->Columns) {
             if (column.IsDefaultFromExpression() && !column.DefaultExpression->Stored) {
+                continue;
+            }
+            if (tableDesc.Metadata->Kind == EKikimrTableKind::Olap && column.IsDefaultFromLiteral() && !inputColumnsSet.contains(name)) {
                 continue;
             }
             maybeMissingColumnsToReplace.push_back(name);
@@ -92,11 +99,6 @@ std::pair<TExprBase, TCoAtomList> ExtendInputRowsWithAbsentNullColumns(const TKi
 
     if (maybeMissingColumnsToReplace.size() == 0) {
         return {input, inputColumns};
-    }
-
-    THashSet<TStringBuf> inputColumnsSet;
-    for (const auto& name : inputColumns) {
-        inputColumnsSet.insert(name.Value());
     }
 
     auto rowArg = Build<TCoArgument>(ctx, pos)
@@ -166,11 +168,12 @@ TExprBase BuildYqlLiteralFromTypedValue(const Ydb::TypedValue& proto, TPositionH
     return TExprBase(NYql::NCommon::ValueToExprLiteral(typeAnnotation, unboxedValue, ctx, pos));
 }
 
-// Appends DEFAULT_KIND_LITERAL column values to every row in the input stream.
-std::pair<TExprBase, TCoAtomList> ExtendInputRowsWithDefaultLiteralColumns(const TExprBase& input, const TCoAtomList& inputColumns,
-    const TCoAtomList& literalDefaultColumns, const TKikimrTableDescription& tableDesc, TPositionHandle pos, TExprContext& ctx)
+// Appends both literal and expression defaults in one projection, after sequence generation.
+std::pair<TExprBase, TCoAtomList> ExtendInputRowsWithDefaultColumns(const TExprBase& input, const TCoAtomList& inputColumns,
+    const TCoAtomList& literalDefaultColumns, const TCoAtomList& defaultExprColumns,
+    const TKikimrTableDescription& tableDesc, TPositionHandle pos, TExprContext& ctx)
 {
-    if (literalDefaultColumns.Ref().ChildrenSize() == 0) {
+    if (literalDefaultColumns.Empty() && defaultExprColumns.Empty()) {
         return {input, inputColumns};
     }
 
@@ -202,7 +205,7 @@ std::pair<TExprBase, TCoAtomList> ExtendInputRowsWithDefaultLiteralColumns(const
         YQL_ENSURE(colType);
 
         TExprBase memberValue = literalExpr;
-        if (colType->IsOptionalOrNull()) {
+        if (colType->IsOptionalOrNull() && !colMeta->DefaultFromLiteral.type().has_optional_type()) {
             memberValue = Build<TCoJust>(ctx, pos)
                 .Input(literalExpr)
                 .Done();
@@ -215,6 +218,11 @@ std::pair<TExprBase, TCoAtomList> ExtendInputRowsWithDefaultLiteralColumns(const
                 .Name(nameAtom)
                 .Value(memberValue)
                 .Done());
+    }
+
+    for (const auto& member : BuildDefaultExpressionMembers(defaultExprColumns, tableDesc, pos, ctx)) {
+        allColumns.push_back(member.Cast<TCoNameValueTuple>().Name());
+        allMembers.push_back(member);
     }
 
     auto writeData = Build<TCoMap>(ctx, pos)
@@ -258,6 +266,8 @@ TString IndexTypeToName(NYql::TIndexDescription::EType type) {
             return "global sync unique secondary";
         case NYql::TIndexDescription::EType::GlobalSyncVectorKMeansTree:
             return "global sync vector_kmeans_tree";
+        case NYql::TIndexDescription::EType::GlobalSyncHnsw:
+            return "global sync hnsw";
         case NYql::TIndexDescription::EType::GlobalFulltextPlain:
         case NYql::TIndexDescription::EType::GlobalFulltextCompact:
             return "global sync fulltext_plain";
@@ -430,45 +440,47 @@ TBuildWriteInputResult BuildWriteInput(const TKiWriteTable& write, const TKikimr
     TPositionHandle pos, TExprContext& ctx, TKqpOptimizeContext& kqpCtx, bool generatedLookup)
 {
     TExprBase input = write.Input();
-    std::optional<TCoAtomList> inputCols;
 
-    // Split autoIncrement into sequence columns (handled at runtime by TKqlSequencer) and
-    // literal defaults (inlined at compile time into the row struct via TCoMap/TCoAsStruct).
-    if (kqpCtx.Config->GetEnableCompileTimeDefaults()) {
-        TVector<TExprNode::TPtr> sequenceColNodes;
-        TVector<TExprNode::TPtr> literalDefaultColNodes;
+    TVector<TExprNode::TPtr> sequenceColNodes;
+    TVector<TExprNode::TPtr> literalDefaultColNodes;
+    TVector<TExprNode::TPtr> defaultExprColNodes;
 
-        for (const auto& colAtom : autoIncrement) {
-            const auto* colMeta = table.Metadata->Columns.FindPtr(TString(colAtom.Value()));
-            if (colMeta && colMeta->IsDefaultFromLiteral() && !colMeta->DefaultFromLiteral.type().has_pg_type()) {
-                literalDefaultColNodes.push_back(colAtom.Ptr());
-            } else {
-                sequenceColNodes.push_back(colAtom.Ptr());
-            }
+    const bool isOlap = table.Metadata->Kind == EKikimrTableKind::Olap;
+    const bool compileTimeLiteralDefaults = kqpCtx.Config->GetEnableCompileTimeDefaults();
+
+    for (const auto& colAtom : autoIncrement) {
+        const TString name(colAtom.Value());
+        const auto* colMeta = table.Metadata->Columns.FindPtr(name);
+        if (isOlap && colMeta && colMeta->IsDefaultFromLiteral() && !table.GetKeyColumnIndex(name)) {
+            continue;
         }
-
-        auto sequenceCols = Build<TCoAtomList>(ctx, pos).Add(sequenceColNodes).Done();
-        auto literalDefaultCols = Build<TCoAtomList>(ctx, pos).Add(literalDefaultColNodes).Done();
-
-        TCoAtomList inputColsAfterSequencer = BuildUpsertInputColumns(inputColumns, sequenceCols, pos, ctx);
-
-        if (sequenceCols.Ref().ChildrenSize() > 0) {
-            input = BuildKqlSequencer(input, table, inputColsAfterSequencer, sequenceCols, pos, ctx);
-        }
-
-        std::tie(input, inputCols) = ExtendInputRowsWithDefaultLiteralColumns(input, inputColsAfterSequencer,
-            literalDefaultCols, table, pos, ctx);
-    } else {
-        inputCols = BuildUpsertInputColumns(inputColumns, autoIncrement, pos, ctx);
-        if (autoIncrement.Ref().ChildrenSize() > 0) {
-            input = BuildKqlSequencer(input, table, inputCols.value(), autoIncrement, pos, ctx);
+        if (colMeta && colMeta->IsDefaultFromExpression()) {
+            defaultExprColNodes.push_back(colAtom.Ptr());
+        } else if (compileTimeLiteralDefaults && colMeta && colMeta->IsDefaultFromLiteral()
+            && !colMeta->DefaultFromLiteral.type().has_pg_type())
+        {
+            literalDefaultColNodes.push_back(colAtom.Ptr());
+        } else {
+            sequenceColNodes.push_back(colAtom.Ptr());
         }
     }
 
-    YQL_ENSURE(inputCols.has_value());
+    auto sequenceCols = Build<TCoAtomList>(ctx, pos).Add(sequenceColNodes).Done();
+    auto literalDefaultCols = Build<TCoAtomList>(ctx, pos).Add(literalDefaultColNodes).Done();
+    auto defaultExprCols = Build<TCoAtomList>(ctx, pos).Add(defaultExprColNodes).Done();
 
-    std::tie(input, inputCols) = ExtendInputRowsWithAbsentNullColumns(write, input, inputCols.value(), table, write.Pos(), ctx, kqpCtx);
-    auto generatedRewrite = ExtendInputRowsWithStoredGeneratedColumns(write, input, inputCols.value(), table, pos, ctx, generatedLookup);
+    auto columnsWithSequences = BuildUpsertInputColumns(inputColumns, sequenceCols, pos, ctx);
+
+    if (!sequenceCols.Empty()) {
+        input = BuildKqlSequencer(input, table, columnsWithSequences, sequenceCols, pos, ctx);
+    }
+
+    auto [rowsWithDefaults, columnsWithDefaults] = ExtendInputRowsWithDefaultColumns(input, columnsWithSequences,
+        literalDefaultCols, defaultExprCols, table, pos, ctx);
+    auto [rowsWithNulls, columnsWithNulls] = ExtendInputRowsWithAbsentNullColumns(write, rowsWithDefaults,
+        columnsWithDefaults, table, write.Pos(), ctx, kqpCtx);
+    auto generatedRewrite = ExtendInputRowsWithStoredGeneratedColumns(write, rowsWithNulls, columnsWithNulls, table, pos, ctx,
+        generatedLookup);
 
     auto baseInput = Build<TKqpWriteConstraint>(ctx, pos)
         .Input(generatedRewrite.Input)
@@ -499,7 +511,7 @@ TCoAtomList ExtendGenerateOnInsertColumnsList(const TKiWriteTable& write, TCoAto
 TExprBase BuildFillTable(const TKiWriteTable& write, TExprContext& ctx)
 {
     auto originalPathNode = GetSetting(write.Settings().Ref(), "OriginalPath");
-    AFL_ENSURE(originalPathNode);
+    YDB_LOG_ENSURE(originalPathNode);
     auto builder = Build<TKqlFillTable>(ctx, write.Pos())
         .Input(write.Input())
         .Table(write.Table())
@@ -507,7 +519,7 @@ TExprBase BuildFillTable(const TKiWriteTable& write, TExprContext& ctx)
         .OriginalPath(TCoNameValueTuple(originalPathNode).Value().Cast<TCoAtom>());
     if (const auto& node = GetSetting(write.Settings().Ref(), "CtasShardingColumns")) {
         const auto& columns = TCoNameValueTuple(node).Value().Cast<TCoAtomList>();
-        AFL_ENSURE(columns.Ref().ChildrenSize() > 0);
+        YDB_LOG_ENSURE(columns.Ref().ChildrenSize() > 0);
         builder.CtasShardingColumns(columns);
     }
     return builder.Done();
@@ -539,8 +551,18 @@ TExprBase BuildUpsertTable(const TKiWriteTable& write, const TCoAtomList& inputC
         settings = AddSetting(*settings, write.Pos(), "IsConditionalUpdate", nullptr, ctx);
     }
 
-    const bool useStreamIndex = kqpCtx.Config->GetEnableIndexStreamWrite();
-    if (!useStreamIndex && generateColumnsIfInsert.Ref().ChildrenSize() > 0) {
+    const auto isExpressionDefault = [&table](const TCoAtom& name) {
+        const auto& column = table.Metadata->Columns.at(TString(name.Value()));
+        return column.IsDefaultFromExpression() && column.DefaultExpression->Writable;
+    };
+
+    // A plain DataShard UPSERT can apply omitted expression defaults at insert even with index stream writes disabled.
+    const bool needsLegacyDefaultLookup = !kqpCtx.Config->GetEnableIndexStreamWrite() && table.Metadata->Kind != EKikimrTableKind::Olap
+        && !generateColumnsIfInsert.Empty()
+        && (table.Metadata->Kind != EKikimrTableKind::Datashard || !write.ReturningColumns().Empty()
+            || std::ranges::any_of(table.Metadata->Indexes, &TIndexDescription::ItUsedForWrite)
+            || std::none_of(generateColumnsIfInsert.begin(), generateColumnsIfInsert.end(), isExpressionDefault));
+    if (needsLegacyDefaultLookup) {
         return Build<TKqlInsertOnConflictUpdateRows>(ctx, write.Pos())
             .Table(BuildTableMeta(table, write.Pos(), ctx))
             .Input(input.Ptr())
@@ -590,10 +612,7 @@ TExprBase BuildUpsertTableWithIndex(const TKiWriteTable& write, const TCoAtomLis
                 return BuildTableMeta(meta, pos, ctx);
             });
         const auto onlyStreamIndexes = std::all_of(indexes.begin(), indexes.end(), [](const auto& index) {
-            return index.second->Type != TIndexDescription::EType::GlobalSyncVectorKMeansTree
-                && index.second->Type != TIndexDescription::EType::GlobalFulltextPlain
-                && index.second->Type != TIndexDescription::EType::GlobalFulltextRelevance
-                && index.second->Type != TIndexDescription::EType::GlobalJson;
+            return !TIndexDescription::NeedsWritePrecompute(index.second->Type);
         });
 
         if (onlyStreamIndexes) {
@@ -940,7 +959,7 @@ TVector<TExprBase> BuildUpdatedRowMembers(const TKikimrTableDescription& tableDa
     if (!generatedColumns.empty()) {
         auto dependencyRow = BuildGeneratedDependencyRow(generatedColumns, updateStructType, updateStruct, rowArg, pos, ctx);
 
-        auto generated = BuildGeneratedColumnMembers(generatedColumns, dependencyRow, pos, ctx);
+        auto generated = BuildGeneratedColumnMembers(generatedColumns, tableData, dependencyRow, pos, ctx);
         for (auto& member : generated.Members) {
             members.push_back(member);
         }
@@ -1070,7 +1089,7 @@ THashSet<TStringBuf> GetUpdateLookupColumns(const TKikimrTableDescription& table
         }
 
         if (indexDesc.Type != TIndexDescription::EType::GlobalSync) {
-            AFL_ENSURE(indexDesc.Type == TIndexDescription::EType::GlobalAsync);
+            YDB_LOG_ENSURE(indexDesc.Type == TIndexDescription::EType::GlobalAsync);
             continue;
         }
 
@@ -1208,6 +1227,7 @@ TExprBase BuildUpdateTableWithIndex(const TKiUpdateTable& update, const TKikimrT
                 return false;
             case TIndexDescription::EType::GlobalSyncUnique:
             case TIndexDescription::EType::GlobalSyncVectorKMeansTree:
+            case TIndexDescription::EType::GlobalSyncHnsw:
             case TIndexDescription::EType::GlobalFulltextPlain:
             case TIndexDescription::EType::GlobalFulltextRelevance:
             case TIndexDescription::EType::GlobalJson:
@@ -1225,7 +1245,7 @@ TExprBase BuildUpdateTableWithIndex(const TKiUpdateTable& update, const TKikimrT
     const bool needsKqpEffect = std::any_of(indexes.begin(), indexes.end(), idxNeedsKqpEffect);
 
     const bool useStreamIndex = kqpCtx.Config->GetEnableIndexStreamWrite();
-    AFL_ENSURE(!kqpCtx.UsePessimisticLocks || useStreamIndex);
+    YDB_LOG_ENSURE(!kqpCtx.UsePessimisticLocks || useStreamIndex);
 
     // For unique or vector index rewrite UPDATE to UPDATE ON
     if (needsKqpEffect) {
@@ -1657,6 +1677,14 @@ TMaybe<TKqlQueryList> BuildKqlQuery(TKiDataQueryBlocks dataQueryBlocks, const TK
         TVector<TExprBase> kqlEffects;
         TNodeOnNodeOwnedMap effectsMap;
         for (const auto& effect : block.Effects()) {
+            if (auto truncate = effect.Maybe<TKiTruncateTable>()) {
+                YQL_ENSURE(block.Results().Empty() && block.Effects().ArgCount() == 1,
+                    "Unsafe truncate must occupy a separate query block");
+                kqlEffects.emplace_back(Build<TKqlUnsafeTruncate>(ctx, effect.Pos())
+                    .TablePath(truncate.Cast().TablePath())
+                    .Done());
+            }
+
             if (auto maybeWrite = effect.Maybe<TKiWriteTable>()) {
                 auto writeOp = HandleWriteTable(maybeWrite.Cast(), ctx, *kqpCtx, tablesData);
                 if (!writeOp) {

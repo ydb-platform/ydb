@@ -242,7 +242,6 @@ protected:
         Alloc = std::make_shared<NKikimr::NMiniKQL::TScopedAlloc>(
                     __LOCATION__,
                     NKikimr::TAlignedPagePoolCounters(),
-                    true,
                     false
         );
 
@@ -290,11 +289,17 @@ protected:
 
     void InitializeLogPrefix() {
         TStringBuilder prefixBuilder;
-        prefixBuilder << "SelfId: " << this->SelfId() << ", TxId: " << TxId << ", task: " << Task.GetId() << ". ";
-        if (RequestContext) {
-            prefixBuilder << "Ctx: " << *RequestContext << ". ";
+        prefixBuilder << "SelfId: " << this->SelfId();
+        const size_t selfIdEnd = prefixBuilder.size();
+        if (LogPrefix.empty()) {
+            prefixBuilder << ", TxId: " << TxId << ", task: " << Task.GetId() << ". Ctx: "
+                << TRequestContext(Task.GetRequestContext()) << ". ";
+        } else {
+            // Registration only changes SelfId; reuse the already formatted suffix.
+            prefixBuilder << TStringBuf(LogPrefix).SubStr(LogPrefixSelfIdEnd);
         }
         LogPrefix = std::move(prefixBuilder);
+        LogPrefixSelfIdEnd = selfIdEnd;
 
         WatermarksTracker.SetLogPrefix(LogPrefix);
         WatermarkGeneratorTracker.SetLogPrefix(LogPrefix);
@@ -1804,6 +1809,17 @@ protected:
                 }
                 ExtraMonitoringInfo(str, cgi);
 
+                for (const auto& [id, source] : SourcesMap) {
+                    if (source.AsyncInput) {
+                        const auto debugInfo = source.AsyncInput->GetDebugInfo();
+                        if (!debugInfo.empty()) {
+                            str << Endl << "  Source Id: " << id
+                                << " Type: " << NHtml::EscapeText(source.Type) << Endl
+                                << NHtml::EscapeText(debugInfo);
+                        }
+                    }
+                }
+
                 COLLAPSED_BUTTON_CONTENT("ProcessOutputsState", TStringBuilder() << "ProcessOutputsState: " << ProcessOutputsState.LastRunTime << ' ' << ProcessOutputsState.LastRunStatus) {
                     str << "  Inflight: " << ProcessOutputsState.Inflight << Endl;
                     str << "  ChannelsReady: " << ProcessOutputsState.ChannelsReady << Endl;
@@ -2509,8 +2525,6 @@ protected:
             OutputChannelSize->Add(OutputChannelsMap.size() * MemoryLimits.ChannelBufferSize);
         }
 
-        RequestContext = MakeIntrusive<NYql::NDq::TRequestContext>(Task.GetRequestContext());
-
         InitializeLogPrefix(); // note: SelfId is not initialized here
     }
 
@@ -2571,6 +2585,15 @@ public:
         return result;
     }
 
+    void AddProgressBytesCounter(const TString& counterName, ui64 total, ui64& reported) {
+        if (total <= reported) {
+            return;
+        }
+
+        Stat->AddCounter(counterName, static_cast<i64>(total - reported));
+        reported = total;
+    }
+
     void FillStats(NDqProto::TDqComputeActorStats* dst, bool last) {
         if (RuntimeSettings.CollectNone()) {
             return;
@@ -2593,6 +2616,33 @@ public:
 
         if (Stat) { // for task_runner_actor
             Y_ABORT_UNLESS(!dst->HasExtra());
+
+            ui64 ingressBytes = 0;
+            for (const auto& [inputIndex, sourceInfo] : SourcesMap) {
+                if (sourceInfo.AsyncInput) {
+                    ingressBytes += sourceInfo.AsyncInput->GetIngressStats().Bytes;
+                }
+            }
+
+            ui64 egressBytes = 0;
+            for (const auto& [outputIndex, sinkInfo] : SinksMap) {
+                if (sinkInfo.AsyncOutput) {
+                    egressBytes += sinkInfo.AsyncOutput->GetEgressStats().Bytes;
+                }
+            }
+
+            if (IngressBytesCounterName.empty()) {
+                const std::map<TString, TString> labels = {
+                    {"Task", ToString(Task.GetId())},
+                    {"Stage", ToString(Task.GetStageId())}
+                };
+                IngressBytesCounterName = NYql::TCounters::GetCounterName("TaskRunner", labels, "IngressBytes");
+                EgressBytesCounterName = NYql::TCounters::GetCounterName("TaskRunner", labels, "EgressBytes");
+            }
+
+            AddProgressBytesCounter(IngressBytesCounterName, ingressBytes, ReportedIngressBytes);
+            AddProgressBytesCounter(EgressBytesCounterName, egressBytes, ReportedEgressBytes);
+
             NDqProto::TExtraStats extraStats;
             for (const auto& [name, entry]: Stat->Get()) {
                 NDqProto::TDqStatsAggr metric;
@@ -2835,10 +2885,10 @@ public:
 
 protected:
     void ReportStats() {
-        auto now = TInstant::Now();
+        const auto now = NActors::TActivationContext::Monotonic();
         if ((State != NDqProto::COMPUTE_STATE_EXECUTING && !Task.GetCreateSuspended())      // non streaming queries
             || !RuntimeSettings.ReportStatsSettings
-            || now - LastSendStatsTime < RuntimeSettings.ReportStatsSettings->MinInterval) {
+            || (LastSendStatsTime && now - *LastSendStatsTime < RuntimeSettings.ReportStatsSettings->MinInterval)) {
             return;
         }
         auto evState = std::make_unique<TEvDqCompute::TEvState>();
@@ -2877,6 +2927,7 @@ protected:
     // TODO(atarasov5): Resolve naming similarity between RuntimeSettings and CoreRuntimeSettings.
     TRuntimeSettings::TConstPtr CoreRuntimeSettings;
     TString LogPrefix;
+    size_t LogPrefixSelfIdEnd = 0;
     const TComputeRuntimeSettings RuntimeSettings;
     TComputeMemoryLimits MemoryLimits;
     const IDqAsyncIoFactory::TPtr AsyncIoFactory;
@@ -2893,7 +2944,6 @@ protected:
     THashMap<ui64, TAsyncOutputTransformInfo> OutputTransformsMap; // Output index -> Transforms info
     bool ResumeEventScheduled = false;
     NDqProto::EComputeState State;
-    TIntrusivePtr<NYql::NDq::TRequestContext> RequestContext;
     ui64 ComputeActorElapsedTicks = 0;
     ui64 TaskRunnerActorElapsedTicks = 0;
 
@@ -2935,7 +2985,7 @@ private:
     TInstant StartTime;
     TMonotonic TimeoutDeadline;
     bool Running = true;
-    TInstant LastSendStatsTime;
+    std::optional<TMonotonic> LastSendStatsTime;
     bool PassExceptions = false;
     bool Terminated = false;
 protected:
@@ -2944,6 +2994,10 @@ protected:
     ::NMonitoring::TDynamicCounters::TCounterPtr SourceCpuTimeMs;
     ::NMonitoring::TDynamicCounters::TCounterPtr InputTransformCpuTimeMs;
     THolder<NYql::TCounters> Stat;
+    TString IngressBytesCounterName;
+    TString EgressBytesCounterName;
+    ui64 ReportedIngressBytes = 0;
+    ui64 ReportedEgressBytes = 0;
     TDuration CpuTimeSpent;
 };
 

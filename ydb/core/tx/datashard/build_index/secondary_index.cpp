@@ -47,7 +47,8 @@ static std::shared_ptr<NTxProxy::TUploadTypes> BuildTypes(const TUserTable& tabl
     }
     for (size_t i = 0; i < buildSettings.columnSize(); i++) {
         const auto& column = buildSettings.column(i);
-        result->emplace_back(column.GetColumnName(), column.default_from_literal().type());
+        const auto& type = column.default_from_literal().type();
+        result->emplace_back(column.GetColumnName(), type.has_optional_type() ? type.optional_type().item() : type);
     }
     return result;
 }
@@ -780,7 +781,9 @@ public:
         , Ev(std::move(ev)) {
     }
 
-    bool Execute(TTransactionContext& txc, const TActorContext& ctx) {
+    bool IsKeyedOperation() const override { return false; }
+
+    bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         auto& request = Ev->Get()->Record;
         const ui64 buildId = request.GetId();
         const ui64 seqNoGeneration = request.GetSeqNoGeneration();
@@ -808,7 +811,7 @@ public:
         return true;
     }
 
-    void Complete(const TActorContext&) {
+    void Complete(const TActorContext&) override {
         // nothing
     }
 
@@ -823,7 +826,9 @@ public:
         , Ev(std::move(ev)) {
     }
 
-    bool Execute(TTransactionContext& txc, const TActorContext&) {
+    bool IsKeyedOperation() const override { return false; }
+
+    bool Execute(TTransactionContext& txc, const TActorContext&) override {
         auto& record = Ev->Get()->Record;
         BuildId = record.GetId();
         const ui64 seqNoGeneration = record.GetRequestSeqNoGeneration();
@@ -844,7 +849,7 @@ public:
         return true;
     }
 
-    void Complete(const TActorContext& ctx) {
+    void Complete(const TActorContext& ctx) override {
         if (!ShouldSkip) {
             auto copy = MakeHolder<TEvDataShard::TEvBuildIndexProgressResponse>();
             copy->Record = Ev->Get()->Record;
@@ -923,7 +928,7 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
         if (request.GetTabletId() != TabletID()) {
             badRequest(TStringBuilder() << "Wrong shard " << request.GetTabletId() << " this is " << TabletID());
         }
-        if (!IsStateActive()) {
+        if (!IsStateActive() || IsUserTableWriteBlocked()) {
             badRequest(TStringBuilder() << "Shard " << TabletID() << " is " << State << " and not ready for requests");
         }
         if (!GetUserTables().contains(tableId.PathId.LocalPathId)) {
@@ -999,4 +1004,3 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
 
 
 #undef YDB_LOG_THIS_FILE_COMPONENT
-

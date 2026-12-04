@@ -188,7 +188,7 @@ public:
 class TPartialUdfResolver final: public IUdfResolver {
 public:
     TPartialUdfResolver(
-        const IUdfMeta* udfMeta,
+        const TUdfMeta* udfMeta,
         TTypeParser typeParser,
         TTypeWriter typeWriter)
         : UdfMeta_(udfMeta)
@@ -325,7 +325,7 @@ public:
     }
 
 private:
-    const IUdfMeta* UdfMeta_;
+    const TUdfMeta* UdfMeta_;
     const TTypeParser TypeParser_;
     const TTypeWriter TypeWriter_;
 };
@@ -433,6 +433,22 @@ bool PartiallyAnnotateTypes(
     typeCtx.AddDataSource(ConfigProviderName, configProvider);
     auto callableTypeAnnTransformer = CreateExtCallableTypeAnnotationTransformer(typeCtx);
     TVector<TTransformStage> transformers;
+
+    // Quoted expressions are code, not values. Hide them before expanding applications
+    // or annotating types: their validity may depend on later code generation.
+    transformers.push_back(TTransformStage(
+        CreateFunctorTransformer([&typeCtx](TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) {
+            TOptimizeExprSettings settings(&typeCtx);
+            return OptimizeExpr(input, output, [](const TExprNode::TPtr& node, TExprContext& ctx) {
+                if (node->IsCallable("QuoteCode")) {
+                    return ctx.NewCallable(node->Pos(), "InstanceOf", {ctx.NewCallable(node->Pos(), "UniversalType", {})});
+                }
+
+                return node;
+            }, ctx, settings);
+        }),
+        "RewriteQuotedCode",
+        TIssuesIds::CORE_PRE_TYPE_ANN));
 
     transformers.push_back(TTransformStage(
         CreateFunctorTransformer([&typeCtx](const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {

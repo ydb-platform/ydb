@@ -8,11 +8,13 @@
 #include <ydb/public/api/protos/ydb_cms.pb.h>
 #include <ydb/public/api/protos/ydb_rate_limiter.pb.h>
 #include <ydb/public/api/protos/ydb_table.pb.h>
+#include <ydb/public/lib/ydb_cli/common/normalize_path.h>
 #include <ydb/public/lib/ydb_cli/common/recursive_list.h>
 #include <ydb/public/lib/ydb_cli/common/recursive_remove.h>
 #include <ydb/public/lib/ydb_cli/common/retry_func.h>
 #include <ydb/public/lib/ydb_cli/common/sys.h>
 #include <ydb/public/lib/ydb_cli/dump/files/files.h>
+#include <ydb/public/lib/ydb_cli/dump/util/compatibility/compatibility.h>
 #include <ydb/public/lib/ydb_cli/dump/util/external_data_source_utils.h>
 #include <ydb/public/lib/ydb_cli/dump/util/external_table_utils.h>
 #include <ydb/public/lib/ydb_cli/dump/util/log.h>
@@ -433,6 +435,7 @@ TRestoreClient::TRestoreClient(const TDriver& driver, const std::shared_ptr<TLog
     , TableClient(driver)
     , TopicClient(driver)
     , CoordinationNodeClient(driver)
+    , Remover(NInternal::CreateDefaultRemover(driver, {}))
     , RateLimiterClient(driver)
     , QueryClient(driver)
     , CmsClient(driver)
@@ -446,8 +449,28 @@ TRestoreClient::TRestoreClient(const TDriver& driver, const std::shared_ptr<TLog
 TRestoreResult TRestoreClient::Restore(const TString& fsPath, const TString& dbPath, const TRestoreSettings& settings) {
     LOG_I("Restore " << fsPath.Quote() << " to " << dbPath.Quote());
 
-    // Find first existing path on the way from the dbPath to the root of the cluster.
-    TPathSplitUnix dbPathSplit(dbPath);
+    if (dbPath.empty()) {
+        return Result<TRestoreResult>(dbPath, EStatus::BAD_REQUEST, "Restore destination must not be empty");
+    }
+
+    // Restore queries and directory listings must use the same absolute paths.
+    TString dbRestorePath = dbPath;
+    if (!dbRestorePath.StartsWith('/')) {
+        TString databasePath(DriverConfig.GetDatabase());
+        if (!databasePath.StartsWith('/')) {
+            if (auto result = FindClusterRootPath(); !result.IsSuccess()) {
+                return result;
+            }
+            databasePath = Join('/', ClusterRootPath, databasePath);
+        }
+        dbRestorePath = Join('/', databasePath, dbRestorePath);
+    }
+
+    const TString normalizedPath = NormalizePath(dbRestorePath);
+    dbRestorePath = normalizedPath.empty() && dbRestorePath.StartsWith('/') ? "/" : normalizedPath;
+
+    // Find first existing path on the way from the dbRestorePath to the root of the cluster.
+    TPathSplitUnix dbPathSplit(dbRestorePath);
 
     while (true) {
         auto result = DescribePath(SchemeClient, dbPathSplit.Reconstruct());
@@ -472,7 +495,7 @@ TRestoreResult TRestoreClient::Restore(const TString& fsPath, const TString& dbP
     const TString dbBasePath = dbPathSplit.Reconstruct();
     LOG_D("Resolved db base path: " << dbBasePath.Quote());
 
-    auto oldDirectoryList = RecursiveList(SchemeClient, dbBasePath, TRecursiveListSettings().SkipSys(false));
+    auto oldDirectoryList = RecursiveList(SchemeClient, dbBasePath, TRecursiveListSettings().SkipMode(ERecursiveListSkipMode::None));
     if (const auto& status = oldDirectoryList.Status; !status.IsSuccess()) {
         LOG_E("Error listing db base path: " << dbBasePath.Quote() << ": " << status.GetIssues().ToOneLineString());
         return Result<TRestoreResult>(dbBasePath, EStatus::SCHEME_ERROR, "Can not list existing directory");
@@ -487,9 +510,9 @@ TRestoreResult TRestoreClient::Restore(const TString& fsPath, const TString& dbP
     // restore
     auto restoreResult = Result<TRestoreResult>();
     if (settings.Replace_) {
-        restoreResult = DropAndRestore(fsPath, dbPath, settings);
+        restoreResult = DropAndRestore(fsPath, dbRestorePath, settings);
     } else {
-        restoreResult = RestoreFolder(fsPath, dbPath, settings);
+        restoreResult = RestoreFolder(fsPath, dbRestorePath, settings);
     }
     if (auto result = DelayedRestoreManager.RestoreDelayed(); !result.IsSuccess()) {
         restoreResult = result;
@@ -511,7 +534,7 @@ TRestoreResult TRestoreClient::Restore(const TString& fsPath, const TString& dbP
 
     LOG_I("Cleanup");
 
-    auto newListing = RecursiveList(SchemeClient, dbBasePath, TRecursiveListSettings().SkipSys(false));
+    auto newListing = RecursiveList(SchemeClient, dbBasePath, TRecursiveListSettings().SkipMode(ERecursiveListSkipMode::None));
     if (!newListing.Status.IsSuccess()) {
         return restoreResult;
     }
@@ -527,13 +550,9 @@ TRestoreResult TRestoreClient::Restore(const TString& fsPath, const TString& dbP
     // RecursiveList outputs elements in pre-order: root, root's children, ...
     // We reverse it to delete scheme objects before directories.
     auto cleanupResult = RemovePathsRecursive(
-        SchemeClient,
-        TableClient,
-        TopicClient,
-        QueryClient,
-        CoordinationNodeClient,
         newListing.Entries.rbegin(),
-        newListing.Entries.rend()
+        newListing.Entries.rend(),
+        Remover
     );
     if (!cleanupResult.IsSuccess()) {
         LOG_E("Error on cleanup, issues: " << cleanupResult.GetIssues().ToOneLineString());
@@ -786,6 +805,13 @@ TRestoreResult TRestoreClient::RestoreDatabaseImpl(const TString& fsPath, const 
         }
     }
 
+    if (!dbPath.empty() && !dbPath.StartsWith('/')) {
+        if (auto result = FindClusterRootPath(); !result.IsSuccess()) {
+            return result;
+        }
+        dbPath = NormalizePath(Join('/', ClusterRootPath, dbPath));
+    }
+
     LOG_I("Restore database from " << fsPath.Quote() << " to " << dbPath.Quote());
 
     if (auto result = CreateDatabase(CmsClient, dbPath, TCreateDatabaseSettings(dbDesc)); !result.IsSuccess()) {
@@ -825,14 +851,15 @@ TRestoreResult TRestoreClient::RestoreDatabaseImpl(const TString& fsPath, const 
     }
 
     if (settings.WithContent_) {
-        ExistingEntries.emplace(dbPath, ESchemeEntryType::SubDomain);
+        TRestoreClient dbRestoreClient(dbDriver, Log);
+        dbRestoreClient.ExistingEntries.emplace(dbPath, ESchemeEntryType::SubDomain);
         TRestoreSettings restoreSettings;
         restoreSettings.ReplaceSysACL(true);
-        auto restoreResult = RestoreFolder(fsPath, dbPath, restoreSettings);
-        if (auto result = DelayedRestoreManager.RestoreDelayed(); !result.IsSuccess()) {
+        auto restoreResult = dbRestoreClient.RestoreFolder(fsPath, dbPath, restoreSettings);
+        if (auto result = dbRestoreClient.DelayedRestoreManager.RestoreDelayed(); !result.IsSuccess()) {
             restoreResult = result;
         }
-        if (auto result = RestorePendingConsumers(); !result.IsSuccess()) {
+        if (auto result = dbRestoreClient.RestorePendingConsumers(); !result.IsSuccess()) {
             restoreResult = result;
         }
         return restoreResult;
@@ -1118,11 +1145,10 @@ TRestoreResult TRestoreClient::Drop(ESchemeEntryType type, const TString& path, 
         return Result<TRestoreResult>();
     }
 
-    auto remover = NInternal::CreateDefaultRemover(SchemeClient, TableClient, TopicClient, QueryClient, CoordinationNodeClient, {});
     TSchemeEntry entry;
     entry.Type = type;
     entry.Name = path;
-    TStatus result = remover(entry);
+    TStatus result = Remover(entry);
 
     if (result.IsSuccess()) {
         LOG_D("Dropped " << path.Quote());
@@ -2387,7 +2413,7 @@ TRestoreResult TRestoreClient::RestoreDir(
     }
 
     TPathSplitUnix dbPathSplit(dbPath);
-    if (IsSystemName(dbPathSplit.back())) {
+    if (IsInternalName(dbPathSplit.back())) {
         if (auto result = CheckExistenceAndType(dbPath, ESchemeEntryType::Directory); !result.IsSuccess()) {
             LOG_D("System dir " << dbPath.Quote() << " does not exist, skipping");
             return Result<TRestoreResult>();

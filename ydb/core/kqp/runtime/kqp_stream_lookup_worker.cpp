@@ -3,7 +3,7 @@
 #include "kqp_vector_index_levels_cache.h"
 
 #include <ydb/core/kqp/common/kqp_resolve.h>
-#include <ydb/core/kqp/common/kqp_types.h>
+#include <ydb/core/scheme/mkql/type_info.h>
 #include <ydb/core/kqp/runtime/kqp_scan_data.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
 #include <ydb/core/tx/datashard/range_ops.h>
@@ -137,6 +137,39 @@ public:
                 ? std::move(vectorIndexLevelsCache)
                 : nullptr)
     {
+        if (!VectorIndexLevelsCache) {
+            return;
+        }
+        if (!FillLevelCacheFormat()) {
+            VectorIndexLevelsCache = nullptr;
+        }
+    }
+
+    bool FillLevelCacheFormat() {
+        // Vector index levels cache contains rows in [id, centroid] format,
+        // but the stream lookup expects and reads them in a different order,
+        // so we have to convert the order.
+        const size_t lookupKeySize = std::min(Settings.KeyColumns.size(), Settings.InputColumns.size());
+        if (lookupKeySize != 1 ||
+            Settings.InputColumns[0].KeyOrder != 0 ||
+            Settings.InputColumns[0].Name != NTableIndex::NKMeans::ParentColumn) {
+            // Only __ydb_parent lookups can be cached
+            return false;
+        }
+        for (ui32 i = 0; i < Settings.Columns.size(); ++i) {
+            const auto& name = Settings.Columns[i].Name;
+            if (name == NTableIndex::NKMeans::IdColumn) {
+                VectorCacheIdColumn = i;
+            } else if (name == NTableIndex::NKMeans::CentroidColumn) {
+                VectorCacheCentroidColumn = i;
+            } else if (name == NTableIndex::NKMeans::ParentColumn) {
+                VectorCacheParentColumn = i;
+            } else {
+                // Unknown column requested, can't use cache
+                return false;
+            }
+        }
+        return (VectorCacheIdColumn >= 0 && VectorCacheCentroidColumn >= 0);
     }
 
     virtual ~TKqpLookupRows() = default;
@@ -156,13 +189,13 @@ public:
         for (size_t colId = 0; colId < Settings.InputColumns.size(); ++colId) {
             const auto& lookupKeyColumn = Settings.InputColumns[colId];
             if (0 <= lookupKeyColumn.KeyOrder) {
-                AFL_ENSURE(lookupKeyColumn.KeyOrder < static_cast<i64>(keyCells.size()));
+                YDB_LOG_ENSURE(lookupKeyColumn.KeyOrder < static_cast<i64>(keyCells.size()));
                 // when making a cell we don't really need to make a copy of data, because
                 // TOwnedCellVec will make its' own copy.
                 keyCells[lookupKeyColumn.KeyOrder] = MakeCell(lookupKeyColumn.PType,
                     inputRow.GetElement(colId), backend, /* copy */ false);
             } else {
-                AFL_ENSURE(Settings.LookupStrategy == NKqpProto::EStreamLookupStrategy::LOCK_AND_LOOKUP);
+                YDB_LOG_ENSURE(Settings.LookupStrategy == NKqpProto::EStreamLookupStrategy::LOCK_AND_LOOKUP);
             }
         }
 
@@ -177,10 +210,10 @@ public:
         for (size_t colId = 0; colId < Settings.InputColumns.size(); ++colId) {
             const auto& lookupKeyColumn = Settings.InputColumns[colId];
             if (0 <= lookupKeyColumn.KeyOrder) {
-                AFL_ENSURE(lookupKeyColumn.KeyOrder < static_cast<i64>(keyCells.size()));
+                YDB_LOG_ENSURE(lookupKeyColumn.KeyOrder < static_cast<i64>(keyCells.size()));
                 keyCells[lookupKeyColumn.KeyOrder] = inputRow[colId];
             } else {
-                AFL_ENSURE(Settings.LookupStrategy == NKqpProto::EStreamLookupStrategy::LOCK_AND_LOOKUP);
+                YDB_LOG_ENSURE(Settings.LookupStrategy == NKqpProto::EStreamLookupStrategy::LOCK_AND_LOOKUP);
             }
         }
 
@@ -193,7 +226,7 @@ public:
             cacheKey = TSerializedCellVec::Serialize(keyCells);
             auto result = VectorIndexLevelsCache->Get(Settings.TableId.PathId, cacheKey.value());
             if (result && !result->BatchRows.empty()) {
-                PendingBatches.push_back(result);
+                PendingBatches.push_back(RestoreCachedBatch(*result, keyCells));
                 return;
             }
         }
@@ -217,6 +250,28 @@ public:
         if (cacheKey.has_value()) {
             CacheKeys.emplace_back(std::move(cacheKey.value()));
         }
+    }
+
+    // Convert the canonical cached rows ([id, centroid]) into the column order
+    // this worker produces, restoring the extra key columns from the lookup key.
+    TEvKqp::TCachedLevelTableDataPtr RestoreCachedBatch(
+        const TEvKqp::TCachedLevelTableData& data, TConstArrayRef<TCell> keyCells)
+    {
+        auto batch = MakeIntrusive<TEvKqp::TCachedLevelTableData>();
+        TVector<TCell> cells(Settings.Columns.size());
+        for (TConstArrayRef<TCell> row : data.BatchRows) {
+            for (i32 i = 0; i < static_cast<i32>(cells.size()); ++i) {
+                if (i == VectorCacheIdColumn) {
+                    cells[i] = row[0];
+                } else if (i == VectorCacheCentroidColumn) {
+                    cells[i] = row[1];
+                } else if (i == VectorCacheParentColumn) {
+                    cells[i] = keyCells[0]; // __ydb_parent
+                }
+            }
+            batch->BatchRows.Append(cells);
+        }
+        return batch;
     }
 
     void RebuildRequest(const ui64 shardId, const ui64& prevReadId, ui64& newReadId) final {
@@ -455,11 +510,12 @@ public:
                         auto& entry = entryIt->second;
                         entry.PendingReads--;
                         for(ui32 idx = 0; idx < result.ReadResult->Get()->GetRowsCount(); idx++) {
-                            entry.Batch.Append(result.ReadResult->Get()->GetCells(idx));
+                            const auto row = result.ReadResult->Get()->GetCells(idx);
+                            const TCell cacheRow[2] = {row[VectorCacheIdColumn], row[VectorCacheCentroidColumn]};
+                            entry.Batch.Append(TConstArrayRef<TCell>(cacheRow, 2));
                         }
-
                         if (entry.PendingReads == 0) {
-                            auto ptr = MakeIntrusive<TCachedLevelTableData>();
+                            auto ptr = MakeIntrusive<TEvKqp::TCachedLevelTableData>();
                             ptr->BatchRows = std::move(entry.Batch);
                             VectorIndexLevelsCache->Put(Settings.TableId.PathId, it->second.CacheKey.value(), ptr);
                             CacheKeysMap.erase(entryIt);
@@ -606,7 +662,10 @@ private:
     std::deque<TStreamLookupShardReadResult> ReadResults;
     std::unordered_set<TString> UniqueKeys;
     TIntrusivePtr<TVectorIndexLevelsCache> VectorIndexLevelsCache;
-    std::deque<TCachedLevelTableDataPtr> PendingBatches;
+    std::deque<TEvKqp::TCachedLevelTableDataPtr> PendingBatches;
+    i32 VectorCacheIdColumn = -1;
+    i32 VectorCacheCentroidColumn = -1;
+    i32 VectorCacheParentColumn = -1;
 };
 
 class TKqpJoinRows : public TKqpStreamLookupWorker {
@@ -620,6 +679,9 @@ public:
         , InputRowSeqNoLast((taskId + 1) << SEQNO_SPACE)
     {
         YQL_ENSURE(taskId < MaxTaskIdForCookieVersion(Settings.CookieFormatVersion));
+        if (KeepRowsOrder() && !IsInputTriplet()) {
+            CurrentResultSeqNo = InputRowSeqNo;
+        }
         // read columns should contain join key and result columns
         for (const auto& joinKey : Settings.InputColumns) {
             ReadColumns.emplace(joinKey.Name, joinKey);
@@ -627,6 +689,13 @@ public:
 
         for (auto column : Settings.Columns) {
             ReadColumns.emplace(column.Name, column);
+        }
+
+        size_t position = 0;
+        for (const auto& [name, column] : ReadColumns) {
+            if (!IsSystemColumn(name)) {
+                ReadColumnPositions.emplace(name, position++);
+            }
         }
     }
 
@@ -702,6 +771,7 @@ public:
             it->second.ResultSeqNos.push_back(resultBatch);
             resultBatch->AddJoinKey(it->second.JoinKeyId);
             if (!success) {
+                YQL_ENSURE(!Settings.LookupJoinUniqueKeys, "Duplicate key in a unique-key stream lookup");
                 for (const auto& cachedRow : it->second.CachedRows) {
                     resultBatch->TryBuildResultRow(cachedRow);
                 }
@@ -936,14 +1006,16 @@ public:
 
             std::vector<TCell> joinKeyCells(Settings.InputColumns.size());
             for (size_t joinKeyColumn = 0; joinKeyColumn < Settings.InputColumns.size(); ++joinKeyColumn) {
-                auto columnIt = ReadColumns.find(Settings.InputColumns[joinKeyColumn].Name);
-                YQL_ENSURE(columnIt != ReadColumns.end());
-                joinKeyCells[Settings.InputColumns[joinKeyColumn].KeyOrder] = row[std::distance(ReadColumns.begin(), columnIt)];
+                const auto& column = Settings.InputColumns[joinKeyColumn];
+                joinKeyCells[column.KeyOrder] = row[ReadColumnPositions.at(column.Name)];
             }
 
             auto leftRowIt = PendingLeftRowsByKey.find(joinKeyCells);
             YQL_ENSURE(leftRowIt != PendingLeftRowsByKey.end());
-            auto rightRow = leftRowIt->second.AttachRightRow(HolderFactory, Settings, ReadColumns, row);
+            auto rightRow = leftRowIt->second.BuildRightRow(HolderFactory, Settings, ReadColumnPositions, row, result.ShardId);
+            if (!Settings.LookupJoinUniqueKeys) {
+                leftRowIt->second.CachedRows.push_back(rightRow);
+            }
             for(TIntrusivePtr<TResultBatch>& resultRows: leftRowIt->second.ResultSeqNos) {
                 resultRows->TryBuildResultRow(rightRow);
             }
@@ -1191,31 +1263,24 @@ private:
             return Completed();
         }
 
-        TSizedUnboxedValue AttachRightRow(const NMiniKQL::THolderFactory& HolderFactory, const TLookupSettings& Settings,
-            const std::map<std::string, TSysTables::TTableColumnInfo>& ReadColumns,
-            TConstArrayRef<TCell> rightRow,
-            TMaybe<ui64> shardId = {})
+        static TSizedUnboxedValue BuildRightRow(const NMiniKQL::THolderFactory& HolderFactory, const TLookupSettings& Settings,
+            const THashMap<TStringBuf, size_t>& positions, TConstArrayRef<TCell> rightRow, ui64 shardId)
         {
             NUdf::TUnboxedValue* rightRowItems = nullptr;
-            CachedRows.emplace_back();
-            TSizedUnboxedValue& row = CachedRows.back();
+            TSizedUnboxedValue row;
             row.Data = std::move(HolderFactory.CreateDirectArrayHolder(Settings.Columns.size(), rightRowItems));
             row.ComputeSize = 0;
             row.StorageBytes = 0;
 
             for (size_t colIndex = 0; colIndex < Settings.Columns.size(); ++colIndex) {
                 const auto& column = Settings.Columns[colIndex];
-                auto it = ReadColumns.find(column.Name);
-                YQL_ENSURE(it != ReadColumns.end());
-
                 if (IsSystemColumn(column.Name)) {
-                    YQL_ENSURE(shardId);
-                    NMiniKQL::FillSystemColumn(rightRowItems[colIndex], *shardId, column.Id, column.PType);
+                    NMiniKQL::FillSystemColumn(rightRowItems[colIndex], shardId, column.Id, column.PType);
                     row.ComputeSize += sizeof(NUdf::TUnboxedValue);
                 } else {
-                    row.StorageBytes += rightRow[std::distance(ReadColumns.begin(), it)].Size();
-                    rightRowItems[colIndex] = NMiniKQL::GetCellValue(rightRow[std::distance(ReadColumns.begin(), it)],
-                        column.PType);
+                    const auto& cell = rightRow[positions.at(column.Name)];
+                    row.StorageBytes += cell.Size();
+                    rightRowItems[colIndex] = NMiniKQL::GetCellValue(cell, column.PType);
                     row.ComputeSize += NMiniKQL::GetUnboxedValueSize(rightRowItems[colIndex], column.PType).AllocatedBytes;
                 }
             }
@@ -1326,6 +1391,7 @@ private:
     std::deque<TOwnedTableRange> UnprocessedKeys;
     std::unordered_map<ui64, TReadState> ReadStateByReadId;
     std::deque<std::pair<ui64, THolder<TEvDataShard::TEvRead>>> ScheduledReads;
+    THashMap<TStringBuf, size_t> ReadColumnPositions;
     absl::flat_hash_map<TOwnedCellVec, TJoinKeyInfo, NKikimr::TCellVectorsHash, NKikimr::TCellVectorsEquals> PendingLeftRowsByKey;
     absl::flat_hash_map<ui64, TIntrusivePtr<TResultBatch>> ResultRowsBySeqNo;
     std::deque<TResultBatch::TResultRow> FlushedResultRows;
@@ -1353,6 +1419,7 @@ std::unique_ptr<TKqpStreamLookupWorker> CreateStreamLookupWorker(NKikimrKqp::TKq
     }
 
     preparedSettings.AllowNullKeysPrefixSize = settings.HasAllowNullKeysPrefixSize() ? settings.GetAllowNullKeysPrefixSize() : 0;
+    preparedSettings.LookupJoinUniqueKeys = settings.GetLookupJoinUniqueKeys();
     preparedSettings.KeepRowsOrder = settings.HasKeepRowsOrder() && settings.GetKeepRowsOrder();
     preparedSettings.CookieFormatVersion = settings.GetCookieFormatVersion();
     preparedSettings.LookupStrategy = settings.GetLookupStrategy();
@@ -1385,18 +1452,18 @@ std::unique_ptr<TKqpStreamLookupWorker> CreateStreamLookupWorker(NKikimrKqp::TKq
             itKey == std::end(preparedSettings.KeyColumns) ? -1 : itKey->second.KeyOrder
         });
 
-        AFL_ENSURE(preparedSettings.LookupStrategy == NKqpProto::EStreamLookupStrategy::LOCK_AND_LOOKUP
+        YDB_LOG_ENSURE(preparedSettings.LookupStrategy == NKqpProto::EStreamLookupStrategy::LOCK_AND_LOOKUP
             || preparedSettings.KeyColumns.contains(inputColumn.GetName()));
     }
 
     if (settings.GetInputColumns().empty()) {
         // For compatibility with old versions
-        AFL_ENSURE(preparedSettings.InputColumns.empty());
+        YDB_LOG_ENSURE(preparedSettings.InputColumns.empty());
         for (const auto& lookupKey : settings.GetLookupKeyColumns()) {
             auto columnIt = preparedSettings.KeyColumns.find(lookupKey);
-            AFL_ENSURE(columnIt != preparedSettings.KeyColumns.end());
+            YDB_LOG_ENSURE(columnIt != preparedSettings.KeyColumns.end());
             preparedSettings.InputColumns.push_back(columnIt->second);
-            AFL_ENSURE(columnIt->second.KeyOrder >= 0);
+            YDB_LOG_ENSURE(columnIt->second.KeyOrder >= 0);
         }
     }
 
@@ -1433,7 +1500,7 @@ std::unique_ptr<TKqpStreamLookupWorker> CreateStreamLookupWorker(NKikimrKqp::TKq
     }
 
     if (preparedSettings.LookupStrategy != NKqpProto::EStreamLookupStrategy::LOCK_AND_LOOKUP) {
-        AFL_ENSURE(preparedSettings.InputColumns.size() <= preparedSettings.KeyColumns.size());
+        YDB_LOG_ENSURE(preparedSettings.InputColumns.size() <= preparedSettings.KeyColumns.size());
     }
 
     if (settings.HasVectorTopK()) {
@@ -1455,11 +1522,11 @@ std::unique_ptr<TKqpStreamLookupWorker> CreateStreamLookupWorker(NKikimrKqp::TKq
 
 std::unique_ptr<TKqpStreamLookupWorker> CreateLookupWorker(TLookupSettings&& settings,
     const NMiniKQL::TTypeEnvironment& typeEnv, const NMiniKQL::THolderFactory& holderFactory) {
-    AFL_ENSURE(settings.LookupStrategy == NKqpProto::EStreamLookupStrategy::LOOKUP
+    YDB_LOG_ENSURE(settings.LookupStrategy == NKqpProto::EStreamLookupStrategy::LOOKUP
             || settings.LookupStrategy == NKqpProto::EStreamLookupStrategy::UNIQUE);
-    AFL_ENSURE(!settings.KeepRowsOrder);
-    AFL_ENSURE(!settings.AllowNullKeysPrefixSize);
-    AFL_ENSURE(settings.InputColumns.size() <= settings.KeyColumns.size());
+    YDB_LOG_ENSURE(!settings.KeepRowsOrder);
+    YDB_LOG_ENSURE(!settings.AllowNullKeysPrefixSize);
+    YDB_LOG_ENSURE(settings.InputColumns.size() <= settings.KeyColumns.size());
 
     return std::make_unique<TKqpLookupRows>(std::move(settings), typeEnv, holderFactory, nullptr);
 }

@@ -13,7 +13,9 @@
 #include <ydb/library/yql/providers/dq/expr_nodes/dqs_expr_nodes.h>
 #include <ydb/library/yql/dq/opt/dq_opt_stat.h>
 #include <yql/essentials/core/yql_cost_function.h>
-#include <util/generic/hash_set.h>
+
+#include <util/generic/algorithm.h>
+#include <util/generic/set.h>
 
 
 namespace NYql::NDq {
@@ -442,73 +444,6 @@ TExprNode::TPtr BuildSortForPartitionsByKeys(const TPartition& partition, const 
 }
 
 template <typename TPartition>
-bool TryCollectNarrowPartitionFields(
-    const TPartition& partition,
-    TVector<const TItemExprType*>& items)
-{
-    const auto* itemType = GetSeqItemType(partition.Input().Ref().GetTypeAnn());
-    if (!itemType || itemType->GetKind() != ETypeAnnotationKind::Struct) {
-        return false;
-    }
-    const auto& inputStruct = *itemType->template Cast<TStructExprType>();
-
-    const auto collect = [&](const TExprNode& root, THashSet<TStringBuf>& dst) {
-        VisitExpr(root, [&](const TExprNode& node) {
-            if (node.IsCallable("Member") && node.Tail().IsAtom() && inputStruct.FindItem(node.Tail().Content())) {
-                dst.emplace(node.Tail().Content());
-            }
-            return true;
-        });
-    };
-
-    // Condense1 is a full-frame aggregate. Chopper copies the whole row.
-    bool hasCondense = false;
-    bool hasChopper = false;
-    VisitExpr(partition.ListHandlerLambda().Ptr(), [&](const TExprNode::TPtr& node) {
-        if (node->IsCallable("Chopper")) {
-            hasChopper = true;
-            return false;
-        }
-        hasCondense = hasCondense || node->IsCallable({"Condense1", "WideCondense1"});
-        return true;
-    });
-    if (hasChopper || !hasCondense) {
-        return false;
-    }
-
-    THashSet<TStringBuf> used;
-    collect(partition.ListHandlerLambda().Ref(), used);
-    THashSet<TStringBuf> keys;
-    collect(partition.KeySelectorLambda().Ref(), keys);
-    for (const auto name : keys) {
-        used.emplace(name);
-    }
-    if (const auto sort = partition.SortKeySelectorLambda().template Maybe<TCoLambda>()) {
-        collect(sort.Cast().Ref(), used);
-    }
-
-    // Keys only: the any-join PartitionsByKeys on {joinKey, total} would drop total.
-    bool hasPayload = false;
-    for (const auto name : used) {
-        if (!keys.contains(name)) {
-            hasPayload = true;
-            break;
-        }
-    }
-    if (!hasPayload || used.empty() || used.size() >= inputStruct.GetSize()) {
-        return false;
-    }
-
-    items.clear();
-    for (const auto* item : inputStruct.GetItems()) {
-        if (used.contains(item->GetName())) {
-            items.push_back(item);
-        }
-    }
-    return !items.empty();
-}
-
-template <typename TPartition>
 TExprBase DqBuildPartitionsStageStub(
     TExprBase node,
     TExprContext& ctx,
@@ -614,21 +549,6 @@ TExprBase DqBuildPartitionsStageStub(
                 .Input(newConn.Cast())
                 .KeySelectorLambda(keyLambda)
                 .ListHandlerLambda(handlerLambda)
-                .Done();
-        }
-
-        if (TVector<const TItemExprType*> items; TryCollectNarrowPartitionFields(partition, items)) {
-            TExprNode::TListType members;
-            members.reserve(items.size());
-            for (const auto* item : items) {
-                members.push_back(ctx.NewAtom(partition.Pos(), item->GetName()));
-            }
-            return Build<TPartition>(ctx, node.Pos())
-                .InitFrom(partition)
-                .template Input<TCoExtractMembers>()
-                    .Input(dqUnion)
-                    .Members(ctx.NewList(partition.Pos(), std::move(members)))
-                    .Build()
                 .Done();
         }
 
@@ -1654,6 +1574,76 @@ TExprBase DqBuildPartitionsStage(
 )
 {
     return DqBuildPartitionsStageStub<TCoPartitionsByKeys>(std::move(node), ctx, optCtx, parentsMap, allowStageMultiUsage, typeCtx, enableShuffleElimination, useSortForPartitionsByKeys);
+}
+
+TExprBase DqNarrowPartitionsByKeysInput(TExprBase node, TExprContext& ctx, const TParentsMap& parentsMap,
+    bool allowStageMultiUsage)
+{
+    const auto partition = node.Cast<TCoPartitionsByKeys>();
+    const auto dqUnion = partition.Input().Maybe<TDqCnUnionAll>();
+    if (!dqUnion || !IsSingleConsumerConnection(dqUnion.Cast(), parentsMap, allowStageMultiUsage)) {
+        return node;
+    }
+    const auto* itemType = GetSeqItemType(partition.Input().Ref().GetTypeAnn());
+    if (!itemType || itemType->GetKind() != ETypeAnnotationKind::Struct) {
+        return node;
+    }
+    const auto& rowType = *itemType->Cast<TStructExprType>();
+    if (rowType.GetSize() < 2) {
+        return node;
+    }
+
+    const auto& stream = partition.ListHandlerLambda().Args().Arg(0).Ref();
+    const auto streamParents = parentsMap.find(&stream);
+    if (streamParents == parentsMap.end() || streamParents->second.size() != 1) {
+        return node;
+    }
+    const auto* condense = *streamParents->second.begin();
+    if (!condense->IsCallable(TCoCondense1::CallableName()) || &condense->Head() != &stream) {
+        return node;
+    }
+
+    TSet<TStringBuf> fields;
+    const auto collect = [&](const TExprNode& lambda) {
+        // DependsOn(row) has the type and value of row, so Member(DependsOn(row), ...) reads a field too.
+        return HaveFieldsSubset(lambda.TailPtr(), lambda.Head().Head(), fields, parentsMap, /*allowDependsOn=*/false);
+    };
+    const auto* switchLambda = condense->Child(TCoCondense1::idx_SwitchHandler);
+    const auto& row = switchLambda->Head().Head();
+    const auto& switchBody = switchLambda->Tail();
+    if (switchBody.IsCallable("IsKeySwitch") && &switchBody.Head() == &row && switchBody.Child(1) != &row
+        && parentsMap.at(&row).size() == 1)
+    {
+        switchLambda = switchBody.Child(2);
+    }
+    if (!collect(partition.KeySelectorLambda().Ref()) || !collect(*switchLambda)
+        || !collect(*condense->Child(TCoCondense1::idx_InitHandler))
+        || !collect(*condense->Child(TCoCondense1::idx_UpdateHandler))
+        || (partition.SortKeySelectorLambda().Maybe<TCoLambda>() && !collect(partition.SortKeySelectorLambda().Ref())))
+    {
+        return node;
+    }
+
+    if (fields.empty()) {
+        const auto& items = rowType.GetItems();
+        const auto fixed = FindIf(items, [](const TItemExprType* item) { return IsFixedSizeData(item->GetItemType()); });
+        fields.insert((fixed != items.end() ? *fixed : items.front())->GetName());
+    }
+    if (fields.size() >= rowType.GetSize()) {
+        return node;
+    }
+
+    TExprNode::TListType members;
+    for (const auto& name : fields) {
+        members.push_back(ctx.NewAtom(partition.Pos(), name));
+    }
+    return Build<TCoPartitionsByKeys>(ctx, node.Pos())
+        .InitFrom(partition)
+        .Input<TCoExtractMembers>()
+            .Input(partition.Input())
+            .Members(ctx.NewList(partition.Pos(), std::move(members)))
+            .Build()
+        .Done();
 }
 
 TExprBase DqBuildPartitionStage(
@@ -3265,7 +3255,7 @@ TExprBase DqBuildJoin(
     bool shuffleEliminationWithMap,
     bool buildCollectStage,
     bool blockHashJoinBuildSideLeft,
-    bool enableBlockHashJoinEqualNulls,
+    bool useScalarHashJoin,
     bool useScalarHashJoinForMap
 ) {
     if (!node.Maybe<TDqJoin>()) {
@@ -3326,7 +3316,7 @@ TExprBase DqBuildJoin(
             shuffleEliminationWithMap,
             useBlockHashJoin,
             blockHashJoinBuildSideLeft,
-            enableBlockHashJoinEqualNulls);
+            useScalarHashJoin);
     }
 
     if (joinType == "Full"sv || joinType == "Exclusion"sv) {
@@ -3337,7 +3327,7 @@ TExprBase DqBuildJoin(
     // separate stage to receive data from both sides of join.
     // TODO: We can push MapJoin to existing stage for data query, if it doesn't have table reads. This
     //       requires some additional knowledge, probably with use of constraints.
-    useScalarHashJoinForMap = useScalarHashJoinForMap && DqCanUseScalarHashJoinForMap(join, ctx);
+    useScalarHashJoinForMap = useScalarHashJoinForMap && DqCanUseScalarHashJoin(join, ctx);
     return DqBuildPhyJoin(join, pushLeftStage, ctx, optCtx, useGraceCoreForMap, buildCollectStage, useScalarHashJoinForMap);
 }
 

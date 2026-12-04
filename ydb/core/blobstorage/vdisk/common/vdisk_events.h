@@ -2,6 +2,7 @@
 #include "defs.h"
 
 #include <ydb/core/blobstorage/base/blobstorage_syncstate.h>
+#include <ydb/core/blobstorage/contracts/blobstorage_proxy_config.h>
 #include <ydb/core/blobstorage/base/blobstorage_oos_defs.h>
 #include <ydb/core/blobstorage/base/utility.h>
 #include <ydb/core/blobstorage/base/vdisk_priorities.h>
@@ -511,15 +512,22 @@ namespace NKikimr {
         template<typename TQueryRecord>
         TEvVResultBaseWithQoSPB(TInstant now, const ::NMonitoring::TDynamicCounters::TCounterPtr &counterPtr,
                 const NVDiskMon::TLtcHistoPtr &histoPtr, ui32 channel,
-                ui32 recByteSize, TQueryRecord *queryRecord, const TActorIDPtr &skeletonFrontIDPtr)
+                ui32 recByteSize, TQueryRecord *queryRecord, const TActorIDPtr &skeletonFrontIDPtr,
+                bool consumeMsgQoS = false)
             : TBase(GetReceivedTimestamp(queryRecord, now), counterPtr, histoPtr, channel)
             , MsgCtx(queryRecord ? TVMsgContext(recByteSize, queryRecord->GetMsgQoS()) : TVMsgContext())
             , SkeletonFrontIDPtr(skeletonFrontIDPtr)
         {
+            // the received timestamp and MsgCtx are already taken from MsgQoS of the request
             if (queryRecord) {
                 Y_ABORT_UNLESS(queryRecord->HasMsgQoS());
-                auto *resultQoS = TBase::Record.MutableMsgQoS();
-                resultQoS->Swap(queryRecord->MutableMsgQoS());
+                if (consumeMsgQoS) {
+                    // the request is left without MsgQoS
+                    TBase::Record.set_allocated_msgqos(queryRecord->release_msgqos());
+                } else {
+                    TBase::Record.MutableMsgQoS()->Swap(queryRecord->MutableMsgQoS());
+                }
+                NKikimrBlobStorage::TMsgQoS *resultQoS = TBase::Record.MutableMsgQoS();
                 resultQoS->ClearDeadlineSeconds();
                 resultQoS->ClearSendMeCostSettings();
                 resultQoS->ClearInternalMessageId();
@@ -802,6 +810,16 @@ namespace NKikimr {
                 const ::NMonitoring::TDynamicCounters::TCounterPtr &counterPtr, const NVDiskMon::TLtcHistoPtr &histoPtr,
                 const ui64 bufferSizeBytes, ui64 incarnationGuid, const TString& errorReason);
 
+        // Creates a result with status OK out of submessages of the request instead of allocating new ones. The request
+        // loses MsgQoS, BlobID, VDiskID and Timestamps; all other fields stay. The caller must not read these fields or
+        // use the request as a whole (for a retry, an error reply, a log message) after the call. The result does not
+        // refer to the request, so its status can be changed later, when the request does not exist any more.
+        static std::unique_ptr<TEvVPutResult> CreateOkConsumingRequest(const TLogoBlobID &logoBlobId, const TVDiskID &vdisk,
+                const ui64 *cookie, TOutOfSpaceStatus oosStatus, const TInstant &now, ui32 recByteSize,
+                NKikimrBlobStorage::TEvVPut &request, const TActorIDPtr &skeletonFrontIDPtr,
+                const ::NMonitoring::TDynamicCounters::TCounterPtr &counterPtr, const NVDiskMon::TLtcHistoPtr &histoPtr,
+                const ui64 bufferSizeBytes, ui64 incarnationGuid);
+
         TString ToString() const override {
             return ToString(Record);
         }
@@ -853,6 +871,13 @@ namespace NKikimr {
                 Record.MutableTimestamps()->CopyFrom(request.GetTimestamps());
             }
         }
+
+    private:
+        TEvVPutResult(const NKikimrProto::EReplyStatus status, const TLogoBlobID &logoBlobId, const TVDiskID &vdisk,
+                const ui64 *cookie, TOutOfSpaceStatus oosStatus, const TInstant &now, ui32 recByteSize,
+                NKikimrBlobStorage::TEvVPut *queryRecord, const TActorIDPtr &skeletonFrontIDPtr,
+                const ::NMonitoring::TDynamicCounters::TCounterPtr &counterPtr, const NVDiskMon::TLtcHistoPtr &histoPtr,
+                const ui64 bufferSizeBytes, ui64 incarnationGuid, const TString& errorReason, bool consumeRequest);
     };
 
     struct TEvBlobStorage::TEvVMultiPut
@@ -1161,6 +1186,8 @@ namespace NKikimr {
         , TEventWithRelevanceTracker
     {
         bool IsInternal = false;
+        // Local read checks can report CORRUPTED without starting recovery. Not serialized.
+        bool SuppressCorruptedBlobRestoration = false;
 
         TEvVGet() = default;
 
@@ -1966,7 +1993,7 @@ namespace NKikimr {
                 Record.SetGeneration(actual->ActualGen);
             }
             VDiskIDFromVDiskID(vdisk, Record.MutableVDiskID());
-            if (status == NKikimrProto::OK) {
+            if (status == NKikimrProto::OK || status == NKikimrProto::ALREADY) {
                 Record.SetIncarnationGuid(incarnationGuid);
             }
         }
@@ -3029,7 +3056,8 @@ namespace NKikimr {
 
         TEvVSyncFullResult(const NKikimrProto::EReplyStatus status, const TVDiskID &vdisk, const TSyncState &syncState,
                 ui64 cookie, const TInstant &now, const ::NMonitoring::TDynamicCounters::TCounterPtr &counterPtr,
-                const NVDiskMon::TLtcHistoPtr &histoPtr, ui32 channel, NKikimrBlobStorage::EFullSyncProtocol protocol)
+                const NVDiskMon::TLtcHistoPtr &histoPtr, ui32 channel, NKikimrBlobStorage::EFullSyncProtocol protocol,
+                NPDisk::TStatusFlags flags)
             : TEvVResultBasePB(now, counterPtr, histoPtr, channel)
         {
             Record.SetStatus(status);
@@ -3037,17 +3065,20 @@ namespace NKikimr {
             Record.SetCookie(cookie);
             SyncStateFromSyncState(syncState, Record.MutableSyncState());
             Record.SetProtocol(protocol);
+            Record.SetStatusFlags(flags);
         }
 
         TEvVSyncFullResult(const NKikimrProto::EReplyStatus status, const TVDiskID &vdisk, ui64 cookie,
                 const TInstant &now, const ::NMonitoring::TDynamicCounters::TCounterPtr &counterPtr,
-                const NVDiskMon::TLtcHistoPtr &histoPtr, ui32 channel, NKikimrBlobStorage::EFullSyncProtocol protocol)
+                const NVDiskMon::TLtcHistoPtr &histoPtr, ui32 channel, NKikimrBlobStorage::EFullSyncProtocol protocol,
+                NPDisk::TStatusFlags flags)
             : TEvVResultBasePB(now, counterPtr, histoPtr, channel)
         {
             Record.SetStatus(status);
             VDiskIDFromVDiskID(vdisk, Record.MutableVDiskID());
             Record.SetCookie(cookie);
             Record.SetProtocol(protocol);
+            Record.SetStatusFlags(flags);
         }
 
         TString ToString() const override {
@@ -3106,57 +3137,6 @@ namespace NKikimr {
         TString ToString() const override {
             return TStringBuilder() << "{TEvVGenerationChange NewVDiskId# " << NewVDiskId << " NewInfo# "
                 << NewInfo->ToString() << "}" ;
-        }
-    };
-
-    struct TNodeLayoutInfo : TThrRefBase {
-        // indexed by NodeId
-        TNodeLocation SelfLocation;
-        TVector<TNodeLocation> LocationPerOrderNumber;
-
-        TNodeLayoutInfo(const TNodeLocation& selfLocation, const TIntrusivePtr<TBlobStorageGroupInfo>& info,
-                THashMap<ui32, TNodeLocation>& map)
-            : SelfLocation(selfLocation)
-            , LocationPerOrderNumber(info->GetTotalVDisksNum())
-        {
-            for (ui32 i = 0; i < LocationPerOrderNumber.size(); ++i) {
-                LocationPerOrderNumber[i] = map[info->GetActorId(i).NodeId()];
-            }
-        }
-    };
-
-    using TNodeLayoutInfoPtr = TIntrusivePtr<TNodeLayoutInfo>;
-
-    struct TEvBlobStorage::TEvConfigureProxy
-        : public TEventLocal<TEvBlobStorage::TEvConfigureProxy, TEvBlobStorage::EvConfigureProxy>
-    {
-        TIntrusivePtr<TBlobStorageGroupInfo> Info;
-        TNodeLayoutInfoPtr NodeLayoutInfo;
-        TIntrusivePtr<TStoragePoolCounters> StoragePoolCounters;
-
-        TEvConfigureProxy(TIntrusivePtr<TBlobStorageGroupInfo> info, TNodeLayoutInfoPtr nodeLayoutInfo,
-                TIntrusivePtr<TStoragePoolCounters> storagePoolCounters = nullptr)
-            : Info(std::move(info))
-            , NodeLayoutInfo(std::move(nodeLayoutInfo))
-            , StoragePoolCounters(std::move(storagePoolCounters))
-        {}
-
-        TString ToString() const override {
-            TStringStream str;
-            str << "{TEvConfigureProxy Info# ";
-            if (Info) {
-                str << Info->ToString();
-            } else {
-                str << "nullptr";
-            }
-            str << " StoragePoolCounters# ";
-            if (StoragePoolCounters) {
-                str << "specified";
-            } else {
-                str << "nullptr";
-            }
-            str << "}";
-            return str.Str();
         }
     };
 

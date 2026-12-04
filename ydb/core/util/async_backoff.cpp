@@ -1,7 +1,7 @@
 #include "async_backoff.h"
 
 #include <ydb/library/actors/async/continuation.h>
-#include <ydb/library/actors/core/actorsystem.h>
+#include <ydb/library/actors/core/actor.h>
 #include <ydb/library/actors/core/events.h>
 #include <util/generic/scope.h>
 

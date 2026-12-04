@@ -3,6 +3,7 @@
 #include "backoff.h"
 
 #include <ydb/library/actors/async/event.h>
+#include <ydb/library/actors/core/monotonic.h>
 #include <ydb/library/actors/core/monotonic_provider.h>
 
 #include <util/generic/noncopyable.h>

@@ -906,6 +906,22 @@ Y_UNIT_TEST(AlterTableAlterColumnSetDefaultKeepsExprTree) {
     UNIT_ASSERT_STRING_CONTAINS(program, R"#((Int32 '"42") '"USE ydb;\n" '"42"))#");
 }
 
+Y_UNIT_TEST(AnsiInIsScopedToDefaults) {
+    const auto res = SqlToYql(R"sql(
+        USE ydb;
+        CREATE TABLE tbl (key Int32, v Bool DEFAULT 2 IN (1, NULL), PRIMARY KEY (key));
+        ALTER TABLE tbl ADD COLUMN added Bool DEFAULT NULL IN ();
+        ALTER TABLE tbl ALTER COLUMN v SET DEFAULT 2 NOT IN (1, NULL);
+        SELECT 2 IN (1, NULL);
+    )sql");
+    UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+
+    TWordCountHive counts{"'('ansi)", "'('warnNoAnsi)"};
+    VerifyProgram(res, counts);
+    UNIT_ASSERT_VALUES_EQUAL(counts.at("'('ansi)"), 3);
+    UNIT_ASSERT_VALUES_EQUAL(counts.at("'('warnNoAnsi)"), 1);
+}
+
 Y_UNIT_TEST(AlterTableSetDefaultBeforeNextAction) {
     auto res = SqlToYql(R"sql(
         USE ydb;
@@ -990,7 +1006,7 @@ Y_UNIT_TEST(CreateTableDefaultWithSubqueryNamedNodeRefKeepsRead) {
 
     const auto program = GetPrettyPrint(res);
     UNIT_ASSERT_STRING_CONTAINS(program, R"#((Read! world (DataSource '"ydb" '"ydb") (Key '('table (String '"other"))))#");
-    UNIT_ASSERT_STRING_CONTAINS(program, R"#('('default (SqlIn subquery0 (Int32 '"1") '('('tableSource) '('warnNoAnsi)))))#");
+    UNIT_ASSERT_STRING_CONTAINS(program, R"#('('default (SqlIn subquery0 (Int32 '"1") '('('tableSource) '('ansi)))))#");
     UNIT_ASSERT_STRING_CONTAINS(program, R"#('('defaultSource '('"USE ydb;\n$ids = (SELECT id FROM other);\n" '"1 IN $ids")))#");
 }
 
@@ -1004,7 +1020,7 @@ Y_UNIT_TEST(AlterTableAlterColumnSetDefaultWithSubqueryNamedNodeRefKeepsRead) {
 
     const auto program = GetPrettyPrint(res);
     UNIT_ASSERT_STRING_CONTAINS(program, R"#((Read! world (DataSource '"ydb" '"ydb") (Key '('table (String '"other"))))#");
-    UNIT_ASSERT_STRING_CONTAINS(program, R"#('('setDefaultValue (SqlIn subquery0 (Int32 '"1") '('('tableSource) '('warnNoAnsi))#");
+    UNIT_ASSERT_STRING_CONTAINS(program, R"#('('setDefaultValue (SqlIn subquery0 (Int32 '"1") '('('tableSource) '('ansi))#");
     UNIT_ASSERT_STRING_CONTAINS(program, R"#('"USE ydb;\n$ids = (SELECT id FROM other);\n" '"1 IN $ids")#");
 }
 
@@ -1021,7 +1037,7 @@ Y_UNIT_TEST(CreateTableDefaultWithInlineSubqueryKeepsRead) {
 
     const auto program = GetPrettyPrint(res);
     UNIT_ASSERT_STRING_CONTAINS(program, R"#((Read! world (DataSource '"ydb" '"ydb") (Key '('table (String '"other"))))#");
-    UNIT_ASSERT_STRING_CONTAINS(program, R"#('('default (SqlIn subquery0 (Int32 '"1") '('('tableSource) '('warnNoAnsi)))))#");
+    UNIT_ASSERT_STRING_CONTAINS(program, R"#('('default (SqlIn subquery0 (Int32 '"1") '('('tableSource) '('ansi)))))#");
     UNIT_ASSERT_STRING_CONTAINS(program, R"#('('defaultSource '('"USE ydb;\n" '"1 IN (SELECT id FROM other)")))#");
 }
 
@@ -1035,7 +1051,7 @@ Y_UNIT_TEST(AlterTableAddColumnDefaultWithInlineSubqueryKeepsRead) {
     const auto program = GetPrettyPrint(res);
     UNIT_ASSERT_STRING_CONTAINS(program, "addColumns");
     UNIT_ASSERT_STRING_CONTAINS(program, R"#((Read! world (DataSource '"ydb" '"ydb") (Key '('table (String '"other"))))#");
-    UNIT_ASSERT_STRING_CONTAINS(program, R"#('('default (SqlIn subquery0 (Int32 '"1") '('('tableSource) '('warnNoAnsi)))))#");
+    UNIT_ASSERT_STRING_CONTAINS(program, R"#('('default (SqlIn subquery0 (Int32 '"1") '('('tableSource) '('ansi)))))#");
     UNIT_ASSERT_STRING_CONTAINS(program, R"#('('defaultSource '('"USE ydb;\n" '"1 IN (SELECT id FROM other)")))#");
 }
 

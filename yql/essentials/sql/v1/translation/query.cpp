@@ -10,6 +10,7 @@
 #include <library/cpp/charset/ci_string.h>
 
 #include <util/digest/fnv.h>
+#include <util/generic/scope.h>
 #include <util/generic/string.h>
 #include <yql/essentials/public/issue/yql_issue.h>
 
@@ -472,6 +473,16 @@ INode::TPtr CreateGeneratedValue(const TGeneratedColumn& generated, TPosition po
     auto contextText = BuildQuotedAtom(pos, generated.ContextPrefix, flags);
     auto exprText = BuildQuotedAtom(generated.ExprPosition, generated.ExprBody, flags);
     return node.Q(node.Y(contextText, exprText, node.Q(generated.Stored ? "stored" : "virtual")));
+}
+
+bool InitDefaultExpression(const TDefaultExpression& defaultExpr, TContext& ctx, ISource* src) {
+    // Match the dialect used to recompile persisted defaults.
+    const auto ansiIn = std::exchange(ctx.AnsiInForEmptyOrNullableItemsCollections, TMaybe<bool>(true));
+    Y_DEFER {
+        ctx.AnsiInForEmptyOrNullableItemsCollections = ansiIn;
+    };
+
+    return defaultExpr.Expr->Init(ctx, src);
 }
 
 std::pair<INode::TPtr, INode::TPtr> BuildDefaultExpressionSource(
@@ -1379,7 +1390,7 @@ public:
 
                 if (col.Default && col.Default->Expr) {
                     const auto& defaultExpr = *col.Default;
-                    if (!defaultExpr.Expr->Init(ctx, src)) {
+                    if (!InitDefaultExpression(defaultExpr, ctx, src)) {
                         return false;
                     }
 
@@ -1750,7 +1761,7 @@ public:
 
                 if (col.Default && col.Default->Expr) {
                     const auto& defaultExpr = *col.Default;
-                    if (!defaultExpr.Expr->Init(ctx, src)) {
+                    if (!InitDefaultExpression(defaultExpr, ctx, src)) {
                         return false;
                     }
 
@@ -1854,7 +1865,7 @@ public:
                         YQL_ENSURE(col.Default->Expr);
 
                         const auto& defaultExpr = *col.Default;
-                        if (!defaultExpr.Expr->Init(ctx, src)) {
+                        if (!InitDefaultExpression(defaultExpr, ctx, src)) {
                             return false;
                         }
 

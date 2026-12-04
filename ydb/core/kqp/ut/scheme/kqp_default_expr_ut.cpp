@@ -598,7 +598,15 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
     Y_UNIT_TEST_TWIN(DefaultDialectIsStableAcrossApis, CreateThroughTableApi) {
         TTestFixture fixture;
         const TString expression = "(RandomNumber(1) * 0ul + 2ul) IN AsList(1ul, NULL)";
-        const auto ddl = DefaultExprDDL(TStringBuilder() << "v Bool DEFAULT " << expression);
+        const TString ddl = TStringBuilder() << R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL,
+                nullable_in Bool DEFAULT EnsureType(2 IN (1, NULL), Bool?),
+                nullable_not_in Bool DEFAULT 2 NOT IN (1, NULL),
+                v Bool DEFAULT )" << expression << R"(,
+                PRIMARY KEY (k)
+            );
+        )";
         auto tableClient = fixture.Runner().GetTableClient();
         if (CreateThroughTableApi) {
             auto schemeSession = tableClient.CreateSession().ExtractValueSync().GetSession();
@@ -609,8 +617,6 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         }
         AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "v"), expression);
 
-        // The unmatched value is NULL under the canonical Query dialect. The legacy
-        // Table dialect would produce false, even though both fit the nullable column.
         fixture.Exec("INSERT INTO TestTable (k) VALUES (1);");
         auto dataSession = tableClient.CreateSession().ExtractValueSync().GetSession();
         auto dataResult = dataSession.ExecuteDataQuery(
@@ -630,7 +636,36 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             NYdb::NTable::TTxControl::BeginTx().CommitTx(), params).ExtractValueSync();
         UNIT_ASSERT_C(preparedResult.IsSuccess(), preparedResult.GetIssues().ToString());
 
-        fixture.Check("SELECT k, v FROM TestTable ORDER BY k;", "[[1;#];[2;#];[3;#]]");
+        fixture.Check("SELECT k, nullable_in, nullable_not_in, v FROM TestTable ORDER BY k;",
+            "[[1;#;#;#];[2;#;#;#];[3;#;#;#]]");
+    }
+
+    Y_UNIT_TEST_TWIN(AlterDefaultDialectIsStableAcrossApis, AlterThroughTableApi) {
+        TTestFixture fixture;
+        fixture.Exec(DefaultExprDDL("v Bool DEFAULT true, empty_in Bool DEFAULT true"));
+
+        auto tableClient = fixture.Runner().GetTableClient();
+        auto session = tableClient.CreateSession().ExtractValueSync().GetSession();
+        const auto alter = [&](const TString& query) {
+            if constexpr (AlterThroughTableApi) {
+                const auto result = session.ExecuteSchemeQuery(query).ExtractValueSync();
+                UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            } else {
+                fixture.Exec(query);
+            }
+        };
+
+        alter("ALTER TABLE TestTable ALTER COLUMN v SET DEFAULT 2 IN (1, NULL);");
+        alter("ALTER TABLE TestTable ALTER COLUMN empty_in SET DEFAULT NULL IN ();");
+        auto result = session.ExecuteDataQuery("INSERT INTO `/Root/TestTable` (k) VALUES (1);",
+            NYdb::NTable::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        fixture.Check("SELECT k, v, empty_in FROM TestTable;", "[[1;#;[%false]]]");
+
+        const TString expression = "(RandomNumber(1) * 0ul + 2ul) NOT IN AsList(1ul, NULL)";
+        alter(TStringBuilder() << "ALTER TABLE TestTable ALTER COLUMN v SET DEFAULT " << expression << ";");
+        AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "v"), expression);
+        fixture.Check("INSERT INTO TestTable (k) VALUES (2) RETURNING k, v, empty_in;", "[[2;#;[%false]]]");
     }
 
     Y_UNIT_TEST(CreateCommitAndWriteNullableDefaultsInScript) {

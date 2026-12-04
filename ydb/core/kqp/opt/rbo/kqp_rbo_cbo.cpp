@@ -94,6 +94,44 @@ bool IsSharedRelNode(const std::shared_ptr<IBaseOptimizerNode>& node) {
     return op->Kind == EOperator::Replicate;
 }
 
+const TTypeAnnotationNode* StripOptional(const TTypeAnnotationNode* type) {
+    return type && type->GetKind() == ETypeAnnotationKind::Optional ? type->Cast<TOptionalExprType>()->GetItemType() : type;
+}
+
+// The type of a join key, from the leaf of the subtree that outputs it
+const TTypeAnnotationNode* FindJoinKeyType(const std::shared_ptr<IBaseOptimizerNode>& node, TInfoUnitId id, TExprContext& ctx) {
+    if (node->Kind == EOptimizerNodeKind::JoinNodeType) {
+        const auto join = std::static_pointer_cast<TJoinOptimizerNode>(node);
+        const auto* type = FindJoinKeyType(join->LeftArg, id, ctx);
+        return type ? type : FindJoinKeyType(join->RightArg, id, ctx);
+    }
+
+    const auto& op = std::static_pointer_cast<TRBORelOptimizerNode>(node)->Op;
+    if (!op->Type || !op->GetOutputIUs().Contains(id)) {
+        return nullptr;
+    }
+    return StripOptional(op->GetIUType(id, ctx));
+}
+
+// The rewrite rule builds no lookup join over keys of different types. Rejected there, the join would fall back to a map
+// join that is never checked against the size of its right side, so the CBO has to reject it here.
+bool JoinKeyTypesMatch(const std::shared_ptr<IBaseOptimizerNode>& left, const std::shared_ptr<IBaseOptimizerNode>& right,
+    const TVector<TJoinColumn>& leftJoinKeys, const TVector<TJoinColumn>& rightJoinKeys, TExprContext& ctx) {
+    if (leftJoinKeys.size() != rightJoinKeys.size()) {
+        return false;
+    }
+
+    for (size_t i = 0; i < leftJoinKeys.size(); ++i) {
+        const auto* leftType = FindJoinKeyType(left, GetCBOColumnId(leftJoinKeys[i]), ctx);
+        const auto* rightType = FindJoinKeyType(right, GetCBOColumnId(rightJoinKeys[i]), ctx);
+        // Types are interned in the expression context, so equal types are one node
+        if (!leftType || !rightType || leftType != rightType) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // The key of the lookup cost of a target: the right join keys name the right relation and its columns
 TString MakeLookupCostKey(const TVector<TJoinColumn>& rightJoinKeys, EJoinKind joinKind) {
     TVector<TString> keys;
@@ -216,8 +254,6 @@ bool IsLookupJoinApplicable(std::shared_ptr<IBaseOptimizerNode> left,
     const TColumnLineage& lineage,
     std::optional<double>& costPerLeftRow
 ) {
-    Y_UNUSED(leftJoinKeys);
-
     // We need to follow rewrite rule.
     if (IsSharedRelNode(left)) {
         return false;
@@ -234,6 +270,10 @@ bool IsLookupJoinApplicable(std::shared_ptr<IBaseOptimizerNode> left,
     }
 
     if (rightStats.Type != NKikimr::NKqp::EStatisticsType::BaseTable) {
+        return false;
+    }
+
+    if (!JoinKeyTypesMatch(left, right, leftJoinKeys, rightJoinKeys, ctx.ExprCtx)) {
         return false;
     }
 

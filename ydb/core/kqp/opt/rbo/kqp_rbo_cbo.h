@@ -57,9 +57,10 @@ struct TRBORelOptimizerNode : public TRelOptimizerNode {
 
 struct TRBOProviderContext : public TKqpProviderContext {
     TRBOProviderContext(const TKqpOptimizeContext& kqpCtx, const int optLevel, bool useBlockHashJoin, const TColumnLineage& lineage,
-                        const NYql::TTypeAnnotationContext* typeCtx = nullptr)
+                        TExprContext& exprCtx, const NYql::TTypeAnnotationContext* typeCtx = nullptr)
         : TKqpProviderContext(kqpCtx, optLevel, useBlockHashJoin)
         , Lineage(lineage)
+        , ExprCtx(exprCtx)
         , TypeCtx(typeCtx)
     {}
 
@@ -84,6 +85,8 @@ struct TRBOProviderContext : public TKqpProviderContext {
         TCardinalityHints::TCardinalityHint* maybeHint = nullptr) const override;
 
     const TColumnLineage& Lineage;
+    // Resolves the names of the columns to check the types of the join keys
+    TExprContext& ExprCtx;
     // Column statistics for the lookup costs, if any
     const NYql::TTypeAnnotationContext* TypeCtx;
 

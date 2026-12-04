@@ -906,6 +906,95 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         Cerr << "REVIEW-CHECK ast:\n" << ast << Endl;
     }
 
+    // The rewrite builds no lookup join over join keys of different types, so the CBO must not choose one: the rewrite
+    // would fall back to a map join and broadcast the whole right table.
+    Y_UNIT_TEST_TWIN(LookupJoinKeyTypes, SameKeyType) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        appConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(4);
+        appConfig.MutableTableServiceConfig()->SetDefaultEnableShuffleElimination(false);
+        appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
+
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+
+        auto schemeResult = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/l` (
+                id  Int64 NOT NULL,
+                k32 Int32,
+                k64 Int64,
+                PRIMARY KEY (id)
+            );
+
+            CREATE TABLE `/Root/r` (
+                id Int64 NOT NULL,
+                v  Int64,
+                PRIMARY KEY (id)
+            );
+        )").GetValueSync();
+        UNIT_ASSERT_C(schemeResult.IsSuccess(), schemeResult.GetIssues().ToString());
+
+        {
+            NYdb::TValueBuilder rows;
+            rows.BeginList();
+            for (i64 id = 0; id < 10; ++id) {
+                rows.AddListItem().BeginStruct()
+                    .AddMember("id").Int64(id)
+                    .AddMember("k32").OptionalInt32(id * 2)
+                    .AddMember("k64").OptionalInt64(id * 2)
+                    .EndStruct();
+            }
+            rows.EndList();
+            auto upsertResult = db.BulkUpsert("/Root/l", rows.Build()).GetValueSync();
+            UNIT_ASSERT_C(upsertResult.IsSuccess(), upsertResult.GetIssues().ToString());
+        }
+
+        {
+            NYdb::TValueBuilder rows;
+            rows.BeginList();
+            for (i64 id = 0; id < 10; ++id) {
+                rows.AddListItem().BeginStruct()
+                    .AddMember("id").Int64(id)
+                    .AddMember("v").OptionalInt64(id + 100)
+                    .EndStruct();
+            }
+            rows.EndList();
+            auto upsertResult = db.BulkUpsert("/Root/r", rows.Build()).GetValueSync();
+            UNIT_ASSERT_C(upsertResult.IsSuccess(), upsertResult.GetIssues().ToString());
+        }
+
+        // Over 5000 left rows, so only the cost decides, and a right side too large for a map join
+        const TString query = TStringBuilder() << R"(
+            PRAGMA ydb.OptimizerHints = 'Rows(l # 100000) Bytes(l # 2400000) Rows(r # 100000000) Bytes(r # 1600000000)';
+            SELECT l.id, r.v
+            FROM `/Root/l` AS l
+            JOIN `/Root/r` AS r
+              ON l.)" << (SameKeyType ? "k64" : "k32") << R"( = r.id
+            ORDER BY l.id;
+        )";
+
+        auto querySession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        auto result = querySession.ExecuteQuery(query, NYdb::NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(result.GetResultSet(0)), R"([[0;[100]];[1;[102]];[2;[104]];[3;[106]];[4;[108]]])");
+
+        auto explained = querySession.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(),
+                NYdb::NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).ExtractValueSync();
+        UNIT_ASSERT_C(explained.IsSuccess(), explained.GetIssues().ToString());
+        const auto ast = TString{*explained.GetStats()->GetAst()};
+
+        if (SameKeyType) {
+            UNIT_ASSERT_C(ast.Contains("KqpIndexLookupJoin"), ast);
+        } else {
+            UNIT_ASSERT_C(!ast.Contains("KqpIndexLookupJoin"), ast);
+            // The fallback of the rewrite is a map join, which broadcasts the right side
+            UNIT_ASSERT_C(!ast.Contains("DqCnBroadcast"), ast);
+        }
+    }
+
     Y_UNIT_TEST(LookupJoins_newRbo) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);

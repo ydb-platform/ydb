@@ -779,6 +779,35 @@ Y_UNIT_TEST_SUITE(PDiskMockInterfaces) {
         }
     };
 
+    Y_UNIT_TEST(MoveDriveKeepsDestinationState) {
+        TMockOwner mock(false);
+        auto source = mock.State->Snapshot();
+        mock.Send(new TEvMoveDrive(source));
+        mock.Env.Runtime->Send(new IEventHandle(EvBecomeError, 0, mock.PDisk, mock.Edge, nullptr, 0), 1);
+        mock.Send(new NPDisk::TEvReadLog(mock.Owner, mock.OwnerRound));
+        const auto result = mock.Wait<NPDisk::TEvReadLogResult>();
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::CORRUPTED);
+        UNIT_ASSERT(!mock.State->GetStateErrorReason().empty());
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->ErrorReason, mock.State->GetStateErrorReason());
+        UNIT_ASSERT(source->GetStateErrorReason().empty());
+    }
+
+    Y_UNIT_TEST(MoveDriveUsesSelectedChunkAllocator) {
+        TMockOwner mock(true);
+        mock.Reserve();
+        auto source = mock.State->Snapshot();
+        const auto expectedFree = mock.GetFreeChunks();
+        const auto expectedNext = mock.Reserve();
+
+        auto move = std::make_unique<TEvMoveDrive>(source);
+        source = mock.State;
+        mock.Send(move.release());
+        UNIT_ASSERT_VALUES_EQUAL(mock.GetFreeChunks(), expectedFree);
+        const auto next = mock.Reserve();
+        UNIT_ASSERT_VALUES_EQUAL(next.first, expectedNext.first);
+        UNIT_ASSERT_VALUES_EQUAL(next.second, expectedNext.second);
+    }
+
     Y_UNIT_TEST(PlainMockHasNoFormatContext) {
         TMockOwner mock(false);
         UNIT_ASSERT(!mock.FormatContext);

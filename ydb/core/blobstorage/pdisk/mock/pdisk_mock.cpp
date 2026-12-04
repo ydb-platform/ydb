@@ -591,7 +591,7 @@ class TPDiskMockActor : public TActorBootstrapped<TPDiskMockActor> {
 
     using TImpl = TPDiskMockState::TImpl;
 
-    TPDiskMockState::TPtr State;
+    const TPDiskMockState::TPtr State;
     TImpl& Impl;
     const TString Prefix;
 
@@ -1915,14 +1915,23 @@ public:
     }
 
     void Handle(TEvMoveDrive::TPtr& ev) {
-        State = ev->Get()->State;
-        // the blocks are laid out by the format, so a drive moves only between mocks of the same kind
-        Y_VERIFY(!State->Impl->FormatContext == !Impl.FormatContext);
-        Impl.Blocks = State->Impl->Blocks;
-        Impl.Owners = State->Impl->Owners;
-        Impl.PDiskGuid = State->Impl->PDiskGuid;
-        Impl.CopyChunkNoncesFrom(*State->Impl);
-        Impl.NextChunkNonce = State->Impl->NextChunkNonce;
+        const auto& source = *ev->Get()->State->Impl;
+        if (&source == &Impl) {
+            return;
+        }
+
+        // Keep the destination state registered at this node and copy the medium into it.
+        Y_VERIFY(!source.FormatContext == !Impl.FormatContext);
+        Impl.Blocks = source.Blocks;
+        Impl.Owners = source.Owners;
+        Impl.AdjustRefs();
+        Impl.PDiskGuid = source.PDiskGuid;
+        Impl.FreeChunks = source.FreeChunks;
+        Impl.NextFreeChunk = source.NextFreeChunk;
+        Impl.LockedChunks = source.LockedChunks;
+        Impl.CopyChunkNoncesFrom(source);
+        Impl.NextChunkNonce = source.NextChunkNonce;
+        Impl.UpdateStatusFlags();
     }
 
     void HandleMoveToErrorState() {

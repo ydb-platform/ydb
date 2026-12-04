@@ -20,6 +20,10 @@ from helpers import (
 )
 
 
+def _xfail(query, ticket, *, id):
+    return pytest.param(query, marks=pytest.mark.xfail(reason=ticket, strict=True), id=id)
+
+
 # Historical INSERT RETURNING write columns still list the data column.
 # Current plan after RETURNING/output-transform often keeps only PK → strip → [].
 INSERT_RETURNING = {
@@ -87,36 +91,19 @@ UPSERT_INDEX_EXTRA_OLD = {
     **table_meta(TABLE_T1_INDEXED),
 }
 
+KNOWN_FPS = (
+    _xfail(INSERT_RETURNING, 'YDBBUGS-1318', id='insert-returning'),
+    _xfail(UPDATE_WITH_INDEX, 'YDBBUGS-1275', id='update-indexes'),
+    _xfail(UPSERT_INDEX_EXTRA_NEW, 'YDBBUGS-1316', id='extra-writing-new-index'),
+    _xfail(UPSERT_INDEX_EXTRA_OLD, 'YDBBUGS-1317', id='extra-writing-old-index'),
+)
+
 
 class TestQueryReplayKnownFalsePositives(unittest.TestCase):
-    @pytest.mark.xfail(reason='YDBBUGS-1318', strict=True)
-    def test_local_insert_returning_plan_matches(self):
-        assert_local_plan_ok(self, INSERT_RETURNING)
-
-    @pytest.mark.xfail(reason='YDBBUGS-1318', strict=True)
-    def test_yt_insert_returning_plan_matches(self):
-        assert_yt_ok(self, INSERT_RETURNING, '--log-level', 'ERROR')
-
-    @pytest.mark.xfail(reason='YDBBUGS-1275', strict=True)
-    def test_local_update_with_index_plan_matches(self):
-        assert_local_plan_ok(self, UPDATE_WITH_INDEX)
-
-    @pytest.mark.xfail(reason='YDBBUGS-1275', strict=True)
-    def test_yt_update_with_index_plan_matches(self):
-        assert_yt_ok(self, UPDATE_WITH_INDEX, '--log-level', 'ERROR')
-
-    @pytest.mark.xfail(reason='YDBBUGS-1316', strict=True)
-    def test_local_index_extra_writing_new_plan_matches(self):
-        assert_local_plan_ok(self, UPSERT_INDEX_EXTRA_NEW)
-
-    @pytest.mark.xfail(reason='YDBBUGS-1316', strict=True)
-    def test_yt_index_extra_writing_new_plan_matches(self):
-        assert_yt_ok(self, UPSERT_INDEX_EXTRA_NEW, '--log-level', 'ERROR')
-
-    @pytest.mark.xfail(reason='YDBBUGS-1317', strict=True)
-    def test_local_index_extra_writing_old_plan_matches(self):
-        assert_local_plan_ok(self, UPSERT_INDEX_EXTRA_OLD)
-
-    @pytest.mark.xfail(reason='YDBBUGS-1317', strict=True)
-    def test_yt_index_extra_writing_old_plan_matches(self):
-        assert_yt_ok(self, UPSERT_INDEX_EXTRA_OLD, '--log-level', 'ERROR')
+    @pytest.mark.parametrize('kind', ['local', 'yt'])
+    @pytest.mark.parametrize('query', KNOWN_FPS)
+    def test_plan_matches(self, query, kind):
+        if kind == 'local':
+            assert_local_plan_ok(self, query)
+        else:
+            assert_yt_ok(self, query, '--log-level', 'ERROR')

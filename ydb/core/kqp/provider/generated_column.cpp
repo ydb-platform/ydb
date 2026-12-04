@@ -109,6 +109,9 @@ TExprNode::TPtr CompileText(const TString& sqlText, TExprContext& ctx,
     auto translationSettings = settingsBuilder.Build(ctx);
     translationSettings.Mode = NSQLTranslation::ESqlMode::LIMITED_VIEW;
     translationSettings.Flags.insert("AnsiInForEmptyOrNullableItemsCollections");
+    if (generated) {
+        translationSettings.Flags.insert("GeneratedColumnExpression");
+    }
 
     NSQLTranslation::TTranslators translators(nullptr,
         NKikimr::NKqp::MakeKqpSqlV1Translator(settingsBuilder.GetIsAmbiguityError(), /*enableRemoteEmbedderAlias=*/false),
@@ -243,7 +246,9 @@ struct TGeneratedFindings {
     TExprNode::TPtr ProjectionLambda;
 };
 
-TGeneratedFindings CollectFindings(const TExprNode::TPtr& root) {
+TGeneratedFindings CollectFindings(const TExprNode::TPtr& root, bool allowLocalAggregates = false,
+    bool visitProjection = true)
+{
     TGeneratedFindings findings;
 
     VisitExpr(root, [&](const TExprNode::TPtr& node) {
@@ -260,7 +265,7 @@ TGeneratedFindings CollectFindings(const TExprNode::TPtr& root) {
         if (name == "SqlProjectItem") {
             ++findings.ProjectionItems;
             findings.ProjectionLambda = node->ChildPtr(2);
-            return true;
+            return visitProjection;
         }
 
         if (name == "Read!") {
@@ -269,7 +274,7 @@ TGeneratedFindings CollectFindings(const TExprNode::TPtr& root) {
 
         if (IsReadsDataNode(*node)) {
             findings.ReadsData = true;
-        } else if (IsAggregationNode(*node)) {
+        } else if (!allowLocalAggregates && IsAggregationNode(*node)) {
             findings.HasAggregation = true;
         } else if (IsWindowNode(*node)) {
             findings.HasWindow = true;
@@ -417,7 +422,7 @@ TExprNode::TPtr CompileScalarExpr(const TString& sqlText, const TDiagnostics& di
     }
 
     const ui32 expectedReads = isGenerated ? 1 : 0;
-    auto checks = CollectFindings(queryGraph);
+    auto checks = CollectFindings(queryGraph, false, !isGenerated);
 
     if (checks.HasStar || checks.Reads > expectedReads || checks.ProjectionItems > 1) {
         ctx.AddError(TIssue(ctx.GetPosition(queryGraph->Pos()), TStringBuilder()
@@ -435,7 +440,7 @@ TExprNode::TPtr CompileScalarExpr(const TString& sqlText, const TDiagnostics& di
         return nullptr;
     }
 
-    const TGeneratedFindings body = CollectFindings(checks.ProjectionLambda->TailPtr());
+    const TGeneratedFindings body = CollectFindings(checks.ProjectionLambda->TailPtr(), isGenerated);
     if (EmitOutOfRowError(body, /* readsDataIsSubquery */ true, diagnostics, ctx, checks.ProjectionLambda->Pos())) {
         return nullptr;
     }

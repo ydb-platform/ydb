@@ -3960,6 +3960,14 @@ TNodeResult BuildBuiltinFunc(
     }
 
     TString lowerName = to_lower(name);
+    const bool generated = ctx.Settings.Flags.contains("GeneratedColumnExpression");
+    if (generated && (ns.empty() || ns == "yql" || ns == "@yql")
+        && EqualToOneOf(lowerName, "ensure", "ensurewarn", "unwrap", "raiseerror", "failme", "error"))
+    {
+        const auto operation = lowerName == "ensurewarn" ? TStringBuf("Ensure") : TStringBuf(name);
+        return TNonNull(TNodePtr(new TInvalidBuiltin(pos, TStringBuilder()
+            << "Generated column expression contains an operation that can raise an error: " << operation)));
+    }
 
     TString moduleResource;
     if (ctx.Settings.ModuleMapping.contains(ns)) {
@@ -4271,6 +4279,14 @@ TNodeResult BuildBuiltinFunc(
 
             if (aggMode == EAggregateMode::Distinct || aggMode == EAggregateMode::OverWindowDistinct) {
                 return TNonNull(TNodePtr(new TInvalidBuiltin(pos, "DISTINCT can only be used in aggregation functions")));
+            }
+
+            if (generated && !EqualToOneOf(aggNormalizedName, "count", "countif", "sum", "checked_sum", "sumif",
+                    "checked_sumif", "min", "max", "avg", "avgif", "every", "booland", "boolor", "boolxor",
+                    "bitand", "bitor", "bitxor"))
+            {
+                return TNonNull(TNodePtr(new TInvalidBuiltin(pos, TStringBuilder()
+                    << "Generated column expression has no determinism contract for aggregate " << aggNormalizedName)));
             }
 
             if (to_lower(*args[0]->GetLiteral("String")).StartsWith("pg::")) {

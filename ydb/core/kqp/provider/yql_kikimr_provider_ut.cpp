@@ -187,7 +187,7 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
         FillStaticModules(*registry);
         types.UdfResolver = NCommon::CreateSimpleUdfResolver(registry.Get());
         types.UserDataStorage = MakeIntrusive<TUserDataStorage>(nullptr, TUserDataTable(), nullptr, nullptr);
-        UNIT_ASSERT(AnalyzeRowExpression(*call, *row, &types).Result == RowDeterministic);
+        UNIT_ASSERT(AnalyzeRowExpression(*call, *row, &types, nullptr, registry.Get()).Result == RowDeterministic);
 
         auto typed = ctx.NewLambda(pos, ctx.NewArguments(pos, {row}), TExprNode::TPtr(call));
         const auto* jsonType = ctx.MakeType<TDataExprType>(EDataSlot::Json);
@@ -196,17 +196,17 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
         });
         UNIT_ASSERT(UpdateLambdaAllArgumentsTypes(typed, {rowType}, ctx));
         UNIT_ASSERT_C(InstantAnnotateTypes(typed, ctx, false, types), ctx.IssueManager.GetIssues().ToString());
-        UNIT_ASSERT(CheckResolvedRowExpression(typed->Tail(), &types).Result == RowDeterministic);
+        UNIT_ASSERT(CheckResolvedRowExpression(typed->Tail(), &types, registry.Get()).Result == RowDeterministic);
 
         const auto random = ctx.NewCallable(pos, "Random", {});
         const auto withRandom = ctx.NewCallable(pos, "Apply", {udf, random});
-        UNIT_ASSERT_VALUES_EQUAL(AnalyzeRowExpression(*withRandom, *row, &types).Node, random.Get());
+        UNIT_ASSERT_VALUES_EQUAL(AnalyzeRowExpression(*withRandom, *row, &types, nullptr, registry.Get()).Node, random.Get());
 
         const auto configured = ctx.NewCallable(pos, "Udf", {udf->HeadPtr(), json});
-        UNIT_ASSERT(AnalyzeRowExpression(*configured, *row, &types).Result == Unknown);
+        UNIT_ASSERT(AnalyzeRowExpression(*configured, *row, &types, nullptr, registry.Get()).Result == Unknown);
 
         types.UdfModules.emplace("Json2", TUdfInfo{.FileAlias = "import.so", .Prefix = {}});
-        UNIT_ASSERT(AnalyzeRowExpression(*call, *row, &types).Result == Unknown);
+        UNIT_ASSERT(AnalyzeRowExpression(*call, *row, &types, nullptr, registry.Get()).Result == Unknown);
     }
 
     Y_UNIT_TEST(RowDeterminismRejectsContextAndUnresolvedCallables) {
@@ -242,34 +242,16 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
         UNIT_ASSERT_VALUES_EQUAL(CheckResolvedRowExpression(*parent).Node, effect.Get());
     }
 
-    Y_UNIT_TEST(RowDeterminismChecksWhetherCoalescePreservesAnOptional) {
+    Y_UNIT_TEST(RowDeterminismAcceptsInternalUnwrap) {
         TExprContext ctx;
         const auto pos = TPositionHandle();
-        const auto* string = ctx.MakeType<TDataExprType>(EDataSlot::String);
-        const auto* optional = ctx.MakeType<TOptionalExprType>(string);
-        const auto* nested = ctx.MakeType<TOptionalExprType>(optional);
-        const auto empty = ctx.NewCallable(pos, "Nothing", {ExpandType(pos, *optional, ctx)});
-        empty->SetTypeAnn(optional);
-
-        const auto left = ctx.NewCallable(pos, "Just", {empty});
-        left->SetTypeAnn(nested);
-        const auto literal = ctx.NewCallable(pos, "String", {ctx.NewAtom(pos, "fallback")});
-        const auto right = ctx.NewCallable(pos, "Just", {literal});
-        right->SetTypeAnn(optional);
-
-        const auto narrowed = ctx.NewCallable(pos, "Coalesce", {left, right});
-        narrowed->SetTypeAnn(optional);
-        const auto preserved = ctx.NewCallable(pos, "Coalesce", {left, left});
-        preserved->SetTypeAnn(nested);
-        const auto unsafe = ctx.NewCallable(pos, "Unwrap", {narrowed});
-        const auto safe = ctx.NewCallable(pos, "Unwrap", {preserved});
+        const auto row = ctx.NewArgument(pos, "row");
+        const auto optional = ctx.NewCallable(pos, "Member", {row, ctx.NewAtom(pos, "value")});
+        const auto unwrap = ctx.NewCallable(pos, "Unwrap", {optional});
 
         using enum ERowExpressionDeterminism;
-        UNIT_ASSERT(CheckResolvedRowExpression(*unsafe).Result == ContainsErrorOperation);
-        UNIT_ASSERT(CheckResolvedRowExpression(*safe).Result == RowDeterministic);
-
-        const auto row = ctx.NewArgument(pos, "row");
-        UNIT_ASSERT(AnalyzeRowExpression(*safe, *row).Result == ContainsErrorOperation);
+        UNIT_ASSERT(AnalyzeRowExpression(*unwrap, *row).Result == RowDeterministic);
+        UNIT_ASSERT(CheckResolvedRowExpression(*unwrap).Result == RowDeterministic);
     }
 
     Y_UNIT_TEST(DefaultCompileTimeEvaluationRejectsRuntimeInputs) {

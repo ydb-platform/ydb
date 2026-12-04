@@ -410,6 +410,28 @@ Y_UNIT_TEST_LLVM(TestDictCompactMultiWithOptionalDataKey) {
     TestDictWithDataKeyImpl<LLVM>(/*optionalKey*/ true, /*multi*/ true, /*compact*/ true, /*withNull*/ false, /*withData*/ false); // empty dict
 }
 
+Y_UNIT_TEST_LLVM(TestSingleDictKeepsFirstNullKeyPayload) {
+    TSetup<LLVM> setup;
+    auto& pb = *setup.PgmBuilder;
+
+    using TOptionalInt = TMaybe<i32>;
+    using TRow = std::tuple<TOptionalInt, TOptionalInt>;
+    const auto list = NTest::ConvertValueToLiteralNode(pb, TVector<TRow>{
+        {TOptionalInt{}, TOptionalInt{}},
+        {TOptionalInt{}, TOptionalInt{42}},
+    });
+    const auto nullKey = NTest::ConvertValueToLiteralNode(pb, TOptionalInt{});
+    const auto key = [&](TRuntimeNode row) { return pb.Nth(row, 0); };
+    const auto payload = [&](TRuntimeNode row) { return pb.Nth(row, 1); };
+    const auto sorted = pb.ToSortedDict(list, /*all=*/false, key, payload);
+    const auto hashed = pb.ToHashedDict(list, /*all=*/false, key, payload);
+    const auto compact = pb.ToHashedDict(list, /*all=*/false, key, payload, /*isCompact=*/true);
+
+    const auto graph = setup.BuildGraph(pb.NewTuple({pb.Lookup(sorted, nullKey), pb.Lookup(hashed, nullKey), pb.Lookup(compact, nullKey)}));
+    const TMaybe<TOptionalInt> expected{TOptionalInt{}};
+    AssertUnboxedValueElementEqual(graph->GetValue(), std::make_tuple(expected, expected, expected));
+}
+
 template <bool LLVM>
 void TestSetWithDataKeyImpl(bool optionalKey, bool compact, bool withNull, bool withData) {
     TSetup<LLVM> setup;

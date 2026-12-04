@@ -59,6 +59,13 @@ enum class EProcKind: char {
     Window = 'w'
 };
 
+enum class EProcVolatility: char {
+    Unknown = '\0',
+    Immutable = 'i',
+    Stable = 's',
+    Volatile = 'v',
+};
+
 constexpr ui32 LangInternal = 12;
 constexpr ui32 LangC = 13;
 constexpr ui32 LangSQL = 14;
@@ -73,6 +80,7 @@ struct TProcDesc {
     ui32 ResultType = 0;
     bool IsStrict = true;
     EProcKind Kind = EProcKind::Function;
+    EProcVolatility Volatility = EProcVolatility::Unknown;
     bool ReturnSet = false;
     TVector<TString> OutputArgNames;
     TVector<ui32> OutputArgTypes;
@@ -305,6 +313,7 @@ struct TLanguageDesc {
 const TProcDesc& LookupProc(const TString& name, const TVector<ui32>& argTypeIds);
 const TProcDesc& LookupProc(ui32 procId, const TVector<ui32>& argTypeIds);
 const TProcDesc& LookupProc(ui32 procId);
+bool IsImmutableBuiltinProc(const TProcDesc& proc);
 std::variant<const TProcDesc*, const TTypeDesc*> LookupProcWithCasts(const TString& name, const TVector<ui32>& argTypeIds);
 bool HasReturnSetProc(const TString& name);
 void EnumProc(std::function<void(ui32, const TProcDesc&)> f);

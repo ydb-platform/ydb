@@ -6,6 +6,10 @@
 #include <optional>
 #include <unordered_set>
 
+namespace NKikimr::NMiniKQL {
+class IFunctionRegistry;
+}
+
 namespace NYql {
 
 struct TTypeAnnotationContext;
@@ -51,10 +55,12 @@ private:
 // Inspect the original scalar body before annotation or optimization can erase dependencies.
 // When typeChecks is supplied, complete its deferred checks during and after annotation.
 TRowExpressionFinding AnalyzeRowExpression(const TExprNode& body, const TExprNode& rowArg,
-    const TTypeAnnotationContext* types = nullptr, TRowExpressionTypeChecks* typeChecks = nullptr);
+    const TTypeAnnotationContext* types = nullptr, TRowExpressionTypeChecks* typeChecks = nullptr,
+    const NKikimr::NMiniKQL::IFunctionRegistry* registry = nullptr);
 
 // Check overloads and effects introduced by annotation after the original body has passed.
-TRowExpressionFinding CheckResolvedRowExpression(const TExprNode& body, const TTypeAnnotationContext* types = nullptr);
+TRowExpressionFinding CheckResolvedRowExpression(const TExprNode& body, const TTypeAnnotationContext* types = nullptr,
+    const NKikimr::NMiniKQL::IFunctionRegistry* registry = nullptr);
 
 bool ReportGeneratedColumnDeterminism(const TRowExpressionFinding& finding, TStringBuf columnName, TExprContext& ctx);
 

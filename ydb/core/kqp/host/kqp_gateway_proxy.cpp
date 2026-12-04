@@ -131,76 +131,60 @@ bool ConvertDataSlotToYdbTypedValue(NYql::EDataSlot fromType, const TString& fro
     return true;
 }
 
+template <typename TSettings, typename TProto>
+bool ConvertStorageSettingsToProto(const TSettings& settings, TProto* proto, TStringBuf entity,
+    Ydb::StatusIds::StatusCode& code, TString& error)
+{
+    proto->set_name(settings.Name);
+    if (settings.Data) {
+        proto->mutable_data()->set_media(settings.Data.GetRef());
+    }
+    if (settings.Compression) {
+        const auto compression = to_lower(settings.Compression.GetRef());
+        if (compression == "off") {
+            proto->set_compression(TProto::COMPRESSION_NONE);
+        } else if (compression == "lz4") {
+            proto->set_compression(TProto::COMPRESSION_LZ4);
+        } else if (compression == "zstd") {
+            proto->set_compression(TProto::COMPRESSION_ZSTD);
+        } else {
+            code = Ydb::StatusIds::BAD_REQUEST;
+            error = TStringBuilder() << "Unknown compression '" << settings.Compression.GetRef() << "' for a " << entity;
+            return false;
+        }
+    }
+    if (settings.CompressionLevel) {
+        proto->set_compression_level(settings.CompressionLevel.GetRef());
+    }
+    if (settings.CacheMode) {
+        const auto cacheMode = to_lower(settings.CacheMode.GetRef());
+        if (cacheMode == "regular") {
+            proto->set_cache_mode(TProto::CACHE_MODE_REGULAR);
+        } else if (cacheMode == "in_memory") {
+            proto->set_cache_mode(TProto::CACHE_MODE_IN_MEMORY);
+        } else {
+            code = Ydb::StatusIds::BAD_REQUEST;
+            error = TStringBuilder() << "Unknown cache mode '" << settings.CacheMode.GetRef() << "' for a " << entity;
+            return false;
+        }
+    }
+    return true;
+}
+
 bool ConvertCreateTableSettingsToProto(NYql::TKikimrTableMetadataPtr metadata, Ydb::Table::CreateTableRequest& proto,
     Ydb::StatusIds::StatusCode& code, TString& error)
 {
     for (const auto& family : metadata->ColumnFamilies) {
         auto* familyProto = proto.add_column_families();
-        familyProto->set_name(family.Name);
-        if (family.Data) {
-            familyProto->mutable_data()->set_media(family.Data.GetRef());
-        }
-        if (family.Compression) {
-            if (to_lower(family.Compression.GetRef()) == "off") {
-                familyProto->set_compression(Ydb::Table::ColumnFamily::COMPRESSION_NONE);
-            } else if (to_lower(family.Compression.GetRef()) == "lz4") {
-                familyProto->set_compression(Ydb::Table::ColumnFamily::COMPRESSION_LZ4);
-            } else if (to_lower(family.Compression.GetRef()) == "zstd") {
-                familyProto->set_compression(Ydb::Table::ColumnFamily::COMPRESSION_ZSTD);
-            } else {
-                code = Ydb::StatusIds::BAD_REQUEST;
-                error = TStringBuilder() << "Unknown compression '" << family.Compression.GetRef() << "' for a column family";
-                return false;
-            }
-        }
-        if (family.CompressionLevel) {
-            familyProto->set_compression_level(family.CompressionLevel.GetRef());
-        }
-        if (family.CacheMode) {
-            if (to_lower(family.CacheMode.GetRef()) == "regular") {
-                familyProto->set_cache_mode(Ydb::Table::ColumnFamily::CACHE_MODE_REGULAR);
-            } else if (to_lower(family.CacheMode.GetRef()) == "in_memory") {
-                familyProto->set_cache_mode(Ydb::Table::ColumnFamily::CACHE_MODE_IN_MEMORY);
-            } else {
-                code = Ydb::StatusIds::BAD_REQUEST;
-                error = TStringBuilder() << "Unknown cache mode '" << family.CacheMode.GetRef() << "' for a column family";
-                return false;
-            }
+        if (!ConvertStorageSettingsToProto(family, familyProto, "column family", code, error)) {
+            return false;
         }
     }
 
     for (const auto& tier : metadata->Tiers) {
         auto* tierProto = proto.add_tiers();
-        tierProto->set_name(tier.Name);
-        if (tier.Data) {
-            tierProto->mutable_data()->set_media(tier.Data.GetRef());
-        }
-        if (tier.Compression) {
-            if (to_lower(tier.Compression.GetRef()) == "off") {
-                tierProto->set_compression(Ydb::Table::Tier::COMPRESSION_NONE);
-            } else if (to_lower(tier.Compression.GetRef()) == "lz4") {
-                tierProto->set_compression(Ydb::Table::Tier::COMPRESSION_LZ4);
-            } else if (to_lower(tier.Compression.GetRef()) == "zstd") {
-                tierProto->set_compression(Ydb::Table::Tier::COMPRESSION_ZSTD);
-            } else {
-                code = Ydb::StatusIds::BAD_REQUEST;
-                error = TStringBuilder() << "Unknown compression '" << tier.Compression.GetRef() << "' for a tier";
-                return false;
-            }
-        }
-        if (tier.CompressionLevel) {
-            tierProto->set_compression_level(tier.CompressionLevel.GetRef());
-        }
-        if (tier.CacheMode) {
-            if (to_lower(tier.CacheMode.GetRef()) == "regular") {
-                tierProto->set_cache_mode(Ydb::Table::Tier::CACHE_MODE_REGULAR);
-            } else if (to_lower(tier.CacheMode.GetRef()) == "in_memory") {
-                tierProto->set_cache_mode(Ydb::Table::Tier::CACHE_MODE_IN_MEMORY);
-            } else {
-                code = Ydb::StatusIds::BAD_REQUEST;
-                error = TStringBuilder() << "Unknown cache mode '" << tier.CacheMode.GetRef() << "' for a tier";
-                return false;
-            }
+        if (!ConvertStorageSettingsToProto(tier, tierProto, "tier", code, error)) {
+            return false;
         }
     }
 

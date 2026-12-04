@@ -5179,9 +5179,10 @@ selector_config: []
 
     Y_UNIT_TEST(UnrelatedYamlReplacementPreservesSelfHealedSchemeBoard) {
         TCommitConfirmationFixture fixture(true);
-        const TString layout = "  domains_config:\n"
-            "    explicit_scheme_board_config:\n"
-            "      ring_groups: [{nto_select: 1, ring: [{node: [1, 2]}]}]\n";
+        const TString section = "  domains_config:\n    explicit_scheme_board_config:\n";
+        const TString layout = section + "      ring_groups: [{nto_select: 1, ring: [{node: [1, 2]}]}]\n";
+        const TString explicitDefaults = section + "      ssid: 1\n"
+            "      ring_groups: [{nto_select: 1, write_only: false, ring: [{node: [1, 2], is_disabled: false}]}]\n";
         const TString yaml = fixture.MakeReplacementYaml(0) + layout;
         const auto error = NStorage::TDistributedConfigKeeper::UpdateConfigComposite(fixture.Config, yaml, yaml);
         UNIT_ASSERT_C(!error, error.value_or(""));
@@ -5201,9 +5202,9 @@ selector_config: []
         fixture.Start();
         using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
         for (ui64 version : {1, 2}) {
-            const TString extra = version == 1 ? "      ssid: 1\n" : "";
+            const TString& declared = version == 1 ? explicitDefaults : layout;
             const auto response = ReplaceStateStorageYaml(fixture, version,
-                layout + extra + "  log_config: {default_level: 5}\n", version == 1);
+                declared + "  log_config: {default_level: 5}\n", version == 1);
             UNIT_ASSERT_C(response.GetStatus() == TResult::OK, response.DebugString());
             const auto committed = QueryKeeper(fixture.Runtime, fixture.Root()).GetQueryConfig().GetConfig();
             UNIT_ASSERT_VALUES_EQUAL(committed.GetGeneration(), fixture.Config.GetGeneration() + version);
@@ -5217,6 +5218,57 @@ selector_config: []
             "      ring_groups: [{nto_select: 1, ring: [{node: [2, 1]}]}]\n", false);
         UNIT_ASSERT_C(response.GetStatus() == TResult::ERROR, response.DebugString());
         UNIT_ASSERT_STRING_CONTAINS(response.GetErrorReason(), "SchemeBoard");
+    }
+
+    auto MakeThreeNodeStateStorageSelfHealRequest(bool pileupReplicas) {
+        auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
+        auto *heal = request->Record.MutableSelfHealNodesStateUpdate();
+        heal->SetEnableSelfHealStateStorage(true);
+        heal->SetPileupReplicas(pileupReplicas);
+        heal->SetWaitForConfigStep(1);
+        heal->SetOverrideRingsCount(3);
+        heal->SetOverrideReplicasInRingCount(1);
+        for (ui32 nodeId : {1, 2, 3}) {
+            auto *node = heal->AddNodesState();
+            node->SetNodeId(nodeId);
+            node->SetState(0);
+        }
+        return request;
+    }
+
+    Y_UNIT_TEST(SelfHealRingIndexSelectionHonorsLiveSchemeBoardOptOut) {
+        TCommitConfirmationFixture fixture(true);
+        fixture.Start();
+        const auto replaced = ReplaceStateStorageYaml(fixture, 0, "  domains_config:\n"
+            "    state_storage: [{ssid: 1, ring_groups: [{nto_select: 3, ring: [{node: [1]}, {node: [2]}, {node: [3]}]}]}]\n",
+            false);
+        UNIT_ASSERT_C(replaced.GetStatus() == replaced.OK, replaced.DebugString());
+        auto& runtime = fixture.Runtime;
+        const auto root = fixture.Root();
+        const auto before = QueryKeeper(runtime, root).GetQueryConfig().GetConfig();
+        UNIT_ASSERT(!before.GetSelfManagementConfig().GetAutomaticSchemeBoardManagement());
+        UNIT_ASSERT_VALUES_EQUAL(before.GetSchemeBoardConfig().RingGroupsSize(), 1);
+        UNIT_ASSERT(runtime.WrapInActorContext(root, [](IActor*) {
+            AppData()->FeatureFlags.SetEnableStateStorageSelfHealRingIndexSelection(true);
+        }));
+
+        runtime.FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            SetMetadataDiskGuid(nodeId, *ev);
+            if (ev->GetTypeRewrite() == NStorage::TEvNodeConfigInvokeOnRoot::EventType &&
+                    ev->Recipient == MakeBlobStorageNodeWardenID(root.NodeId()) &&
+                    ev->Get<NStorage::TEvNodeConfigInvokeOnRoot>()->Record.HasReconfigStateStorage()) {
+                ev->Rewrite(NStorage::TEvNodeConfigInvokeOnRoot::EventType, root);
+            }
+            return true;
+        };
+        Y_DEFER { runtime.FilterFunction = {}; };
+        InvokeKeeper(runtime, root, MakeThreeNodeStateStorageSelfHealRequest(true));
+        UNIT_ASSERT(SimUntil(runtime, [&] {
+            const auto& board = fixture.Metadata(root.NodeId()).GetCommittedStorageConfig().GetStateStorageBoardConfig();
+            return board.RingGroupsSize() == 1 && board.GetRingGroups(0).GetUseRingIndexForNodeSelection();
+        }));
+        const auto after = QueryKeeper(runtime, root).GetQueryConfig().GetConfig();
+        UNIT_ASSERT_VALUES_EQUAL(after.GetSchemeBoardConfig().SerializeAsString(), before.GetSchemeBoardConfig().SerializeAsString());
     }
 
     Y_UNIT_TEST(NodeWardenRestartsWithPromotedExplicitSchemeBoard) {
@@ -9615,18 +9667,7 @@ selector_config: []
             }));
         }
         edge = runtime.AllocateEdgeActor(1);
-        auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
-        auto *command = request->Record.MutableSelfHealNodesStateUpdate();
-        command->SetEnableSelfHealStateStorage(true);
-        command->SetWaitForConfigStep(1);
-        command->SetPileupReplicas(!migrateSelection);
-        command->SetOverrideRingsCount(3);
-        command->SetOverrideReplicasInRingCount(1);
-        for (ui32 nodeId : {1, 2, 3}) {
-            auto *nodeState = command->AddNodesState();
-            nodeState->SetNodeId(nodeId);
-            nodeState->SetState(0);
-        }
+        auto request = MakeThreeNodeStateStorageSelfHealRequest(!migrateSelection);
         runtime.Send(new IEventHandle(fixture.Keepers.front(), edge, request.release()), 1);
         if (advanceCase != EBoardHealAdvance::None) {
             UNIT_ASSERT(SimUntil(runtime, [&] { return releaseCommit.has_value(); }));

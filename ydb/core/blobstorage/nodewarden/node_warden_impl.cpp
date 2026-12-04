@@ -1870,6 +1870,30 @@ static void CleanupRemovedNodeEntries(NKikimrBlobStorage::TStorageConfig& config
     }
 }
 
+// Compare declarations by value for settings whose consumers use protobuf defaults.
+// Keep presence for fields such as BridgePileId and fields forbidden on nested rings.
+static NKikimrConfig::TStateStorageConfig NormalizeStateStorageDeclaration(NKikimrConfig::TStateStorageConfig config) {
+    config.SetSSId(config.GetSSId());
+    config.SetStateStorageVersion(config.GetStateStorageVersion());
+    const auto normalizeGroup = [](auto& group) {
+        group.SetWriteOnly(group.GetWriteOnly());
+        group.SetRingGroupActorIdOffset(group.GetRingGroupActorIdOffset());
+        group.SetUseRingIndexForNodeSelection(group.GetUseRingIndexForNodeSelection());
+        for (auto& ring : *group.MutableRing()) {
+            ring.SetIsDisabled(ring.GetIsDisabled());
+            ring.SetUseSingleNodeActorId(ring.GetUseSingleNodeActorId());
+            ring.SetUseRingSpecificNodeSelection(ring.GetUseRingSpecificNodeSelection());
+        }
+    };
+    if (config.HasRing()) {
+        normalizeGroup(*config.MutableRing());
+    }
+    for (auto& group : *config.MutableRingGroups()) {
+        normalizeGroup(group);
+    }
+    return config;
+}
+
 bool NKikimr::NStorage::DeriveStorageConfig(const NKikimrConfig::TAppConfig& appConfig,
         NKikimrBlobStorage::TStorageConfig *config, TString *errorReason, const NKikimrConfig::TDomainsConfig *previousDomains) {
     // copy blob storage config
@@ -2170,14 +2194,12 @@ bool NKikimr::NStorage::DeriveStorageConfig(const NKikimrConfig::TAppConfig& app
             }
             if (previousDomains && hasCurrent) {
                 const TConfig *previous = getDeclared(*previousDomains, previousShared);
-                if (previous && previous->GetSSId() == declared->GetSSId()) {
-                    // An omitted SSId has the same value as an explicit ssid: 1.
-                    NProtoBuf::util::MessageDifferencer diff;
-                    diff.IgnoreField(TConfig::descriptor()->FindFieldByNumber(TConfig::kSSIdFieldNumber));
-                    if (diff.Compare(*previous, *declared)) {
-                        // SelfHeal may have replaced this layout since the operator last edited it.
-                        return true;
-                    }
+                using NProtoBuf::util::MessageDifferencer;
+                if (previous && (MessageDifferencer::Equals(*previous, *declared) ||
+                        MessageDifferencer::Equals(NormalizeStateStorageDeclaration(*previous),
+                            NormalizeStateStorageDeclaration(*declared)))) {
+                    // SelfHeal may have replaced this layout since the operator last edited it.
+                    return true;
                 }
             }
 

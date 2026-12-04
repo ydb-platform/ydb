@@ -14,6 +14,7 @@ namespace NKikimr::NStorage {
 
     bool TInvokeRequestHandlerActor::GetRecommendedStateStorageConfig(NKikimrBlobStorage::TStateStorageConfig* currentConfig, bool pileupReplicas, ui32 overrideReplicasInRingCount, ui32 overrideRingsCount, ui32 replicasSpecificVolume) {
         const NKikimrBlobStorage::TStorageConfig& config = *Self->StorageConfig;
+        const auto& selfManagement = config.GetSelfManagementConfig();
         bool result = true;
         std::unordered_set<ui32> usedNodes;
         const bool enableRingIndexSelection = AppData()->FeatureFlags.GetEnableStateStorageSelfHealRingIndexSelection();
@@ -35,12 +36,9 @@ namespace NKikimr::NStorage {
 
 #define GENERATE_CONFIG(NAME) \
     { \
-        std::unordered_set<ui32> nodesToUse; \
-        if (Self->Cfg->SelfManagementConfig && Self->Cfg->SelfManagementConfig->NAME##SelfHealAllowedNodesSize()) { \
-            const auto& allowedNodes = Self->Cfg->SelfManagementConfig->Get##NAME##SelfHealAllowedNodes(); \
-            nodesToUse.insert(allowedNodes.begin(), allowedNodes.end()); \
-        } \
-        const bool automaticManagement = !Self->Cfg->SelfManagementConfig || Self->Cfg->SelfManagementConfig->GetAutomatic##NAME##Management(); \
+        const auto& allowedNodes = selfManagement.Get##NAME##SelfHealAllowedNodes(); \
+        const std::unordered_set<ui32> nodesToUse(allowedNodes.begin(), allowedNodes.end()); \
+        const bool automaticManagement = selfManagement.GetAutomatic##NAME##Management(); \
         result &= Self->GenerateStateStorageConfig(currentConfig->Mutable##NAME##Config(), config, usedNodes, nodesToUse, &config.Get##NAME##Config(), automaticManagement, overrideReplicasInRingCount, overrideRingsCount, replicasSpecificVolume); \
         if (automaticManagement) { \
             setSelectionPolicy(config.Get##NAME##Config(), *currentConfig->Mutable##NAME##Config()); \
@@ -180,12 +178,12 @@ namespace NKikimr::NStorage {
                 throw TExError() << "Failed to generate a nonempty " << name << " configuration";
             }
         };
-        const auto *selfManagement = Self->Cfg->SelfManagementConfig.get();
-        ensureGenerated(!selfManagement || selfManagement->GetAutomaticStateStorageManagement(),
+        const auto& selfManagement = Self->StorageConfig->GetSelfManagementConfig();
+        ensureGenerated(selfManagement.GetAutomaticStateStorageManagement(),
             targetConfig.GetStateStorageConfig(), "StateStorage");
-        ensureGenerated(!selfManagement || selfManagement->GetAutomaticStateStorageBoardManagement(),
+        ensureGenerated(selfManagement.GetAutomaticStateStorageBoardManagement(),
             targetConfig.GetStateStorageBoardConfig(), "StateStorageBoard");
-        ensureGenerated(!selfManagement || selfManagement->GetAutomaticSchemeBoardManagement(),
+        ensureGenerated(selfManagement.GetAutomaticSchemeBoardManagement(),
             targetConfig.GetSchemeBoardConfig(), "SchemeBoard");
         if (!goodConfig && !forceHeal) {
             throw TExError() << "Recommended configuration has faulty nodes and can not be applyed";
@@ -361,7 +359,7 @@ namespace NKikimr::NStorage {
             return ReconfigType::FULL;
         };
         #define NEED_RECONFIG(NAME) needReconfig( \
-            !Self->Cfg->SelfManagementConfig || Self->Cfg->SelfManagementConfig->GetAutomatic##NAME##Management(), \
+            selfManagement.GetAutomatic##NAME##Management(), \
             &NKikimrBlobStorage::TStateStorageConfig::Clear##NAME##Config, \
             &NKikimrBlobStorage::TStateStorageConfig::Mutable##NAME##Config, &NKikimr::Build##NAME##Info)
         auto needReconfigSS = NEED_RECONFIG(StateStorage);

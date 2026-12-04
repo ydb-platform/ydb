@@ -89,6 +89,27 @@ Y_UNIT_TEST(TestName) {                                                         
     TestRun<ClassName, Setup>(&test, TIMEOUT, DefChunkSize, DefDiskSize, 8, 1, NKikimr::TBlobStorageGroupType::Erasure4Plus2Block);                                   \
 }
 
+Y_UNIT_TEST_SUITE(TBlobGenerator) {
+    Y_UNIT_TEST(ReusedDataMatchesBlobSize) {
+        const auto group = MakeIntrusive<NKikimr::TBlobStorageGroupInfo>(NKikimr::TBlobStorageGroupType::ErasureNone);
+        constexpr ui32 numBlobs = 32;
+        TAutoPtr<IDataGenerator> generator(CreateBlobGenerator(64 * numBlobs, numBlobs, 32, 64, 1, 1,
+            group, {group->GetVDiskId(0)}, true));
+
+        TDataItem item;
+        ui32 previousSize = 0;
+        bool sawSmallerBlob = false;
+        for (ui32 i = 0; i < numBlobs; ++i) {
+            UNIT_ASSERT(generator->Next(item));
+            const ui32 size = item.Id.BlobSize();
+            UNIT_ASSERT_VALUES_EQUAL(item.Data.size(), size);
+            sawSmallerBlob |= size < previousSize;
+            previousSize = size;
+        }
+        UNIT_ASSERT_C(sawSmallerBlob, "expected a smaller blob after a larger one");
+    }
+};
+
 ///////////////////////////////////////////////////////////////////////////////////////////////////////
 // SIMPLE BS
 ///////////////////////////////////////////////////////////////////////////////////////////////////////

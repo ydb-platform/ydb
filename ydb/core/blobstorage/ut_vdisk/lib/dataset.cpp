@@ -179,8 +179,9 @@ IDataGenerator* CreateBlobGenerator(ui64 maxCumSize, ui32 maxNumBlobs, ui32 minB
 
         TString GenerateData(ui32 size) {
             if (ReuseData) {
-                if (size > ReusedDataBuf.size())
+                if (size != ReusedDataBuf.size()) {
                     ReusedDataBuf.resize(size);
+                }
                 return ReusedDataBuf;
             } else {
                 // generate pseudorandom data with step and size seed

@@ -1758,16 +1758,17 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
                     ? NPDisk::EPDiskMetadataOutcome::ERROR : NPDisk::EPDiskMetadataOutcome::OK);
                 UNIT_ASSERT_VALUES_EQUAL(result->Get()->Rejected, rejected);
                 if (rejected) {
-                    UNIT_ASSERT(!result->Get()->BallotState);
+                    UNIT_ASSERT(!result->Get()->Record);
                 }
-                return std::move(result->Get()->BallotState);
+                return std::move(result->Get()->Record);
             };
             const auto checkNewRoot = [&] {
-                const auto state = receive(send(new TWrite(path, newRoot, std::nullopt)));
-                UNIT_ASSERT(state);
-                UNIT_ASSERT_VALUES_EQUAL(state->GetPromised().SerializeAsString(), newRoot.SerializeAsString());
-                UNIT_ASSERT_VALUES_EQUAL(state->GetAccepted().SerializeAsString(), oldRoot.SerializeAsString());
-                UNIT_ASSERT_VALUES_EQUAL(state->GetAcceptedConfig().SerializeAsString(), x.SerializeAsString());
+                const auto record = receive(send(new TWrite(path, newRoot, std::nullopt)));
+                UNIT_ASSERT(record);
+                UNIT_ASSERT_VALUES_EQUAL(record->GetPromisedBallot().SerializeAsString(), newRoot.SerializeAsString());
+                UNIT_ASSERT_VALUES_EQUAL(record->GetAcceptedBallot().SerializeAsString(), oldRoot.SerializeAsString());
+                UNIT_ASSERT_VALUES_EQUAL(record->GetProposedStorageConfig().SerializeAsString(), x.SerializeAsString());
+                UNIT_ASSERT_VALUES_EQUAL(record->GetCommittedStorageConfig().SerializeAsString(), base->SerializeAsString());
             };
 
             if (restarted) {

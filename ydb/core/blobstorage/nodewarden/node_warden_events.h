@@ -141,14 +141,14 @@ namespace NKikimr::NStorage {
         std::optional<ui64> Guid;
         NPDisk::EPDiskMetadataOutcome Outcome;
         bool Rejected;
-        std::optional<NKikimrBlobStorage::TConfigBallotState> BallotState;
+        std::optional<NKikimrBlobStorage::TPDiskMetadataRecord> Record;
 
         TEvNodeWardenWriteMetadataResult(std::optional<ui64> guid, NPDisk::EPDiskMetadataOutcome outcome,
-                bool rejected = false, std::optional<NKikimrBlobStorage::TConfigBallotState> ballotState = {})
+                bool rejected = false, std::optional<NKikimrBlobStorage::TPDiskMetadataRecord> record = {})
             : Guid(guid)
             , Outcome(outcome)
             , Rejected(rejected)
-            , BallotState(std::move(ballotState))
+            , Record(std::move(record))
         {}
     };
 

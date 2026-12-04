@@ -1038,7 +1038,7 @@ namespace NKikimr::NStorage {
         const char* const EventType;
         std::optional<TString> ReadPath;
         std::unique_ptr<IEventHandle> Forward;
-        std::optional<NKikimrBlobStorage::TConfigBallotState> PendingBallot;
+        std::optional<NKikimrBlobStorage::TPDiskMetadataRecord> PendingRecord;
 
     public:
         TPDiskMetadataInteractionActor(TPDiskKey pdiskKey, std::weak_ptr<TPDiskRecord::TLifetimeToken> pdiskLifetime,
@@ -1098,7 +1098,7 @@ namespace NKikimr::NStorage {
                 }
                 TString data;
                 Y_ABORT_UNLESS(record.SerializeToString(&data));
-                PendingBallot.emplace(std::move(*record.MutableBallotState()));
+                PendingRecord.emplace(std::move(record));
                 Send(PDiskActorId, new NPDisk::TEvWriteMetadata(TRcBuf(std::move(data)), std::move(msg->Metadata)),
                     IEventHandle::FlagTrackDelivery);
                 return;
@@ -1121,10 +1121,10 @@ namespace NKikimr::NStorage {
 
         void ReplyWrite(std::optional<ui64> guid, NPDisk::EPDiskMetadataOutcome outcome, bool rejected = false) {
             if (outcome != NPDisk::EPDiskMetadataOutcome::OK) {
-                PendingBallot.reset();
+                PendingRecord.reset();
             }
             Forward = std::make_unique<IEventHandle>(OriginalEv->Sender, SelfId(),
-                new TEvNodeWardenWriteMetadataResult(guid, outcome, rejected, std::move(PendingBallot)), 0, OriginalEv->Cookie);
+                new TEvNodeWardenWriteMetadataResult(guid, outcome, rejected, std::move(PendingRecord)), 0, OriginalEv->Cookie);
             PassAway();
         }
 
@@ -1310,7 +1310,7 @@ namespace NKikimr::NStorage {
                     result.Guid.reset();
                     result.Outcome = NPDisk::EPDiskMetadataOutcome::ERROR;
                     result.Rejected = false;
-                    result.BallotState.reset();
+                    result.Record.reset();
                     break;
                 }
                 default:

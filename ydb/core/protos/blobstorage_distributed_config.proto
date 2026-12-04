@@ -48,17 +48,12 @@ message TConfigBallot {
     bytes RootId = 2;
 }
 
-message TConfigBallotState {
-    TConfigBallot Promised = 1;
-    TConfigBallot Accepted = 2;
-    TStorageConfig AcceptedConfig = 3;
-}
-
 message TPDiskMetadataRecord {
     TStorageConfig CommittedStorageConfig = 1; // currently active storage config
     TStorageConfig ProposedStorageConfig = 2; // proposed storage config
     bytes CommitPendingFingerprint = 3; // durable commit of the matching proposal, awaiting publication
-    TConfigBallotState BallotState = 4;
+    TConfigBallot PromisedBallot = 4;
+    TConfigBallot AcceptedBallot = 5; // ballot that accepted ProposedStorageConfig
 }
 
 message TCacheUpdate {

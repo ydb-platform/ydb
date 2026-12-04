@@ -68,6 +68,14 @@ namespace NKikimr::NStorage {
         return config.GetPrevConfig().GetSelfManagementConfig().GetEnableDistconfCommitBarrier();
     }
 
+    inline bool HasLegacyProposal(const NKikimrBlobStorage::TPDiskMetadataRecord& record) {
+        return record.HasProposedStorageConfig() && !record.HasAcceptedBallot();
+    }
+
+    inline bool HasConfigBallot(const NKikimrBlobStorage::TPDiskMetadataRecord& record) {
+        return record.HasPromisedBallot() || record.HasAcceptedBallot();
+    }
+
     void SetStorageConfigParent(NKikimrBlobStorage::TStorageConfig& config, const NKikimrBlobStorage::TStorageConfig& parent);
     bool ApplyConfigBallot(NKikimrBlobStorage::TPDiskMetadataRecord& record,
         const NKikimrBlobStorage::TConfigBallot& ballot, const NKikimrBlobStorage::TStorageConfig* config);

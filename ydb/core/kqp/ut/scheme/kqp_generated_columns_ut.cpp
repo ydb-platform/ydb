@@ -6488,6 +6488,21 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             fixture.Check("SELECT k FROM TestTable;", "[[1]]");
         }
 
+        Y_UNIT_TEST(VirtualColumnRejectsFulltextRowId) {
+            TTestFixture fixture(
+                "CREATE TABLE TestTable (k Utf8 NOT NULL, PRIMARY KEY (k));",
+                "INSERT INTO TestTable (k) VALUES ('key'u);");
+
+            const TString error = "Column '__ydb_row_id' cannot be VIRTUAL GENERATED";
+            for (const std::string column : {"__ydb_row_id Uint64 AS (1ul)", "__ydb_row_id Uint64 NOT NULL AS (1ul)"}) {
+                fixture.Rejects("CREATE TABLE WithVirtual (k Utf8 NOT NULL, " + column + ", PRIMARY KEY (k));", error);
+                fixture.Rejects("ALTER TABLE TestTable ADD COLUMN " + column + ";", error);
+            }
+
+            fixture.Exec("ALTER TABLE TestTable ADD COLUMN __ydb_row_id Uint64 NOT NULL;");
+            fixture.Check("SELECT k, __ydb_row_id IS NOT NULL FROM TestTable;", R"([["key";%true]])");
+        }
+
         Y_UNIT_TEST_TWIN(UnsupportedVirtualColumnUsagesAreRejected, AlterAddColumn) {
             auto appConfig = GeneratedColumnsAppConfig();
             TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));

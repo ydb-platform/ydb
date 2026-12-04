@@ -1472,6 +1472,38 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "v"));
     }
 
+    Y_UNIT_TEST(VirtualColumnRejectsFulltextRowId) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableNotNullDataColumns(true));
+        EnableGeneratedColumns(runtime);
+
+        const TString table = R"(
+            Name: "Table"
+            SystemColumnNamesAllowed: true
+        )";
+        const TString key = R"(
+            Columns { Name: "key" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+        )";
+        const TString virtualRowId = R"(
+            Columns {
+                Name: "__ydb_row_id"
+                Type: "Uint64"
+                NotNull: true
+                DefaultFromExpression { ExprText: "1ul" Stored: false }
+            }
+        )";
+        const TString error = "Column '__ydb_row_id' cannot be VIRTUAL GENERATED";
+
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", table + key + virtualRowId, {{NKikimrScheme::StatusSchemeError, error}});
+        TestCreateTable(runtime, ++txId, "/MyRoot", table + key);
+        env.TestWaitNotification(runtime, txId);
+
+        TestAlterTable(runtime, ++txId, "/MyRoot", table + virtualRowId, {{NKikimrScheme::StatusInvalidParameter, error}});
+        UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "__ydb_row_id"));
+    }
+
     Y_UNIT_TEST(AlterCannotAddStoredGeneratedColumnWithoutBackfill) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);

@@ -584,6 +584,11 @@ bool ValidateNewColumnExpression(const NKikimrSchemeOp::TColumnDescription& col,
         return false;
     }
 
+    if (!defaultExpression.GetWritable() && !stored && colName == NTableIndex::NFulltext::RowIdColumn) {
+        errStr = Sprintf("Column '%s' cannot be VIRTUAL GENERATED", colName.c_str());
+        return false;
+    }
+
     if (!defaultExpression.GetWritable() && !stored && isPgType) {
         errStr = "VIRTUAL GENERATED columns with PostgreSQL result types are not supported";
         return false;

@@ -991,6 +991,12 @@ namespace {
                 return IGraphTransformer::TStatus::Error;
             }
 
+            if (!stored && IsSystemGeneratedColumn(columnName)) {
+                ctx.AddError(TIssue(ctx.GetPosition(columnTuple.Pos()), TStringBuilder()
+                    << "Column '" << columnName << "' cannot be VIRTUAL GENERATED"));
+                return IGraphTransformer::TStatus::Error;
+            }
+
             if (!stored && columnMeta.TypeInfo.GetTypeId() == NKikimr::NScheme::NTypeIds::Pg) {
                 ctx.AddError(TIssue(ctx.GetPosition(columnTuple.Item(1).Pos()),
                     "VIRTUAL GENERATED columns with PostgreSQL result types are not supported"));

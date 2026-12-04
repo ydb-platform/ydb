@@ -21,6 +21,10 @@ public:
 
     TSqlExpression(const TSqlExpression&) = default;
 
+    void SetTtlExpressionMode() {
+        IsTtlExpression_ = true;
+    }
+
     TNodeResult BuildSourceOrNode(const TRule_expr& node);
     TNodeResult Build(const TRule_tuple_or_expr& node);
     TNodeResult Build(const TRule_expr& node);

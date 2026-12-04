@@ -921,10 +921,28 @@ message MoveToTierSettings {
     string tier_name = 1;
 }
 
+message AbsoluteTimeRange {
+    // UTC boundaries in microseconds since the Unix epoch, including pre-1970 values.
+    // An omitted boundary leaves that side of the range open.
+    optional int64 from_micros = 1;
+    optional int64 to_micros = 2;
+    // The lower boundary is inclusive; the upper boundary is exclusive by default.
+    bool to_inclusive = 3;
+}
+
+message AbsoluteTimeRangesModeSettings {
+    string column_name = 1;
+    // Leave unspecified for date/time columns; specify the unit for numeric columns.
+    ValueSinceUnixEpochModeSettings.Unit column_unit = 2;
+    repeated AbsoluteTimeRange ranges = 3;
+}
+
 message TtlTier {
     oneof expression {
         DateTypeColumnModeSettings date_type_column = 1;
         ValueSinceUnixEpochModeSettings value_since_unix_epoch = 2;
+        // Absolute ranges can only move rows to a named tier of a row table.
+        AbsoluteTimeRangesModeSettings absolute_time_ranges = 6;
     }
 
     oneof action {

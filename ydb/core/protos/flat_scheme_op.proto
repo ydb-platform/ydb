@@ -344,6 +344,9 @@ message TTieringPolicySettings {
     optional TTTLSettings.EUnit Unit = 2;
     repeated TTierRuleSettings Rules = 3;
     optional string ColumnName = 4; // Request-only, resolved by SchemeShard.
+    // Absolute cooling rules compiled from TTL are stored separately from DELETE.
+    // Retain their origin so ALTER/RESET cannot implicitly discard them.
+    optional bool FromTTL = 5 [default = false];
 }
 
 // One async replication changefeed instance. A recreated feed keeps its name, not its version.

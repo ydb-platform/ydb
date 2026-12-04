@@ -572,6 +572,7 @@ struct TTtlSettings {
         std::optional<TString> StorageName;
         std::optional<TString> ObjectKeyPrefix;
         std::optional<TString> TierName;
+        std::optional<std::pair<i64, i64>> AbsoluteRange;
     };
 
     TString ColumnName;

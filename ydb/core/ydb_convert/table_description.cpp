@@ -1224,8 +1224,9 @@ void FillColumnDescriptionImpl(TYdbProto& out,
             if (in.GetTTLSettings().HasEnabled()) {
                 const auto* ttl = &in.GetTTLSettings().GetEnabled();
                 NKikimrSchemeOp::TTTLSettings::TEnabled publicTtl;
+                const bool hasMoveActions = AnyOf(ttl->GetTiers(), [](const auto& tier) { return tier.HasMoveToTier(); });
                 if constexpr (std::is_same_v<TYdbProto, Ydb::Table::DescribeTableResult>) {
-                    if (AnyOf(ttl->GetTiers(), [](const auto& tier) { return tier.HasMoveToTier(); })) {
+                    if (hasMoveActions) {
                         // Describe the supported TTL settings until the public API exposes tiers.
                         // Schema export must continue using the strict conversion below.
                         publicTtl.CopyFrom(*ttl);
@@ -1240,6 +1241,8 @@ void FillColumnDescriptionImpl(TYdbProto& out,
                         }
                         ttl = &publicTtl;
                     }
+                } else if (hasMoveActions) {
+                    ythrow yexception() << "Schema export of named tier policies is not supported";
                 }
                 Ydb::StatusIds::StatusCode code;
                 TString error;

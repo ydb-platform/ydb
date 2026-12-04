@@ -275,7 +275,12 @@ INode::TPtr CreateTableSettings(const TTableSettings& tableSettings, ETableSetti
             auto tiersDesc = Y();
             for (const auto& tier : ttlSettings.Tiers) {
                 auto tierDesc = Y();
-                tierDesc = L(tierDesc, Q(Y(Q("evictionDelay"), tier.EvictionDelay)));
+                if (tier.AbsoluteRange) {
+                    tierDesc = L(tierDesc, Q(Y(Q("fromMicros"), tier.AbsoluteRange->first)));
+                    tierDesc = L(tierDesc, Q(Y(Q("toMicros"), tier.AbsoluteRange->second)));
+                } else {
+                    tierDesc = L(tierDesc, Q(Y(Q("evictionDelay"), tier.EvictionDelay)));
+                }
                 if (const auto& objectKeyPrefix = tier.ObjectKeyPrefix) {
                     tierDesc = L(tierDesc, Q(Y(Q("objectKeyPrefix"), BuildQuotedAtom(objectKeyPrefix->Pos, objectKeyPrefix->Name))));
                 }

@@ -485,6 +485,9 @@ namespace {
 bool ParseTtlTier(const NNodes::TCoNameValueTupleList& node, TTtlSettings::TTier& tier, TString& error) {
     using namespace NNodes;
 
+    std::optional<i64> fromMicros;
+    std::optional<i64> toMicros;
+    bool hasDelay = false;
     for (const auto& field : node) {
         const auto name = field.Name().Value();
         std::optional<TString>* target = nullptr;
@@ -494,6 +497,11 @@ bool ParseTtlTier(const NNodes::TCoNameValueTupleList& node, TTtlSettings::TTier
             target = &tier.ObjectKeyPrefix;
         } else if (name == "tierName") {
             target = &tier.TierName;
+        } else if (name == "fromMicros" || name == "toMicros") {
+            YQL_ENSURE(field.Value().Maybe<TCoInt64>());
+            auto& bound = name == "fromMicros" ? fromMicros : toMicros;
+            bound = FromString<i64>(field.Value().Cast<TCoInt64>().Literal().Value());
+            continue;
         } else if (name == "evictionDelay") {
             YQL_ENSURE(field.Value().Maybe<TCoInterval>());
             const auto value = FromString<i64>(field.Value().Cast<TCoInterval>().Literal().Value());
@@ -502,6 +510,7 @@ bool ParseTtlTier(const NNodes::TCoNameValueTupleList& node, TTtlSettings::TTier
                 return false;
             }
             tier.ApplyAfter = TDuration::FromValue(value);
+            hasDelay = true;
             continue;
         } else {
             error = TStringBuilder() << "Unknown field: " << name;
@@ -511,6 +520,20 @@ bool ParseTtlTier(const NNodes::TCoNameValueTupleList& node, TTtlSettings::TTier
         *target = field.Value().Cast<TCoAtom>().StringValue();
     }
 
+    if (fromMicros || toMicros) {
+        if (!fromMicros || !toMicros || *fromMicros >= *toMicros) {
+            error = "RANGE requires both bounds and its lower bound must be less than its upper bound";
+            return false;
+        }
+        if (hasDelay || !tier.TierName) {
+            error = "RANGE is supported only for a named tier and cannot be combined with an Interval";
+            return false;
+        }
+        tier.AbsoluteRange = std::make_pair(*fromMicros, *toMicros);
+    } else if (!hasDelay) {
+        error = "Missing TTL interval or RANGE";
+        return false;
+    }
     if (tier.TierName && tier.TierName->empty()) {
         error = "Missing tier name";
         return false;
@@ -570,6 +593,17 @@ bool TTtlSettings::TryParse(const NNodes::TCoNameValueTupleList& node, TTtlSetti
         }
     }
 
+    std::optional<bool> absolute;
+    for (const auto& tier : settings.Tiers) {
+        if (tier.TierName) {
+            const bool isAbsolute = tier.AbsoluteRange.has_value();
+            if (absolute && *absolute != isAbsolute) {
+                error = "Relative and absolute tiering bounds cannot be mixed in one policy";
+                return false;
+            }
+            absolute = isAbsolute;
+        }
+    }
     return true;
 }
 
@@ -745,7 +779,16 @@ bool ConvertReadReplicasSettingsToProto(const TString settings, Ydb::Table::Read
 void ConvertTtlSettingsToProto(const NYql::TTtlSettings& settings, Ydb::Table::TtlSettings& proto) {
     for (const auto& tier : settings.Tiers) {
         auto* outTier = proto.mutable_tiered_ttl()->add_tiers();
-        if (!settings.ColumnUnit) {
+        if (tier.AbsoluteRange) {
+            auto* expression = outTier->mutable_absolute_time_ranges();
+            expression->set_column_name(settings.ColumnName);
+            if (settings.ColumnUnit) {
+                expression->set_column_unit(static_cast<Ydb::Table::ValueSinceUnixEpochModeSettings::Unit>(*settings.ColumnUnit));
+            }
+            auto* range = expression->add_ranges();
+            range->set_from_micros(tier.AbsoluteRange->first);
+            range->set_to_micros(tier.AbsoluteRange->second);
+        } else if (!settings.ColumnUnit) {
             auto& expr = *outTier->mutable_date_type_column();
             expr.set_column_name(settings.ColumnName);
             expr.set_expire_after_seconds(tier.ApplyAfter.Seconds());

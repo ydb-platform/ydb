@@ -4198,6 +4198,7 @@ std::optional<TTtlTierSettings> TTtlTierSettings::FromProto(const Ydb::Table::Tt
             TProtoAccessor::FromProto(tier.value_since_unix_epoch().column_unit()),
             TDuration::Seconds(tier.value_since_unix_epoch().expire_after_seconds()));
         break;
+    case Ydb::Table::TtlTier::kAbsoluteTimeRanges:
     case Ydb::Table::TtlTier::EXPRESSION_NOT_SET:
         return std::nullopt;
     }

@@ -1034,8 +1034,9 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
         }
 
         if (source && source->PartitionConfig().HasTieringPolicy()) {
-            const bool hadMoveActions = AnyOf(source->TTLSettings().GetEnabled().GetTiers(),
-                [](const auto& tier) { return tier.HasMoveToTier(); });
+            const bool hadMoveActions = source->PartitionConfig().GetTieringPolicy().GetFromTTL()
+                || AnyOf(source->TTLSettings().GetEnabled().GetTiers(),
+                    [](const auto& tier) { return tier.HasMoveToTier(); });
             const bool hasMoveActions = AnyOf(ttl.GetEnabled().GetTiers(),
                 [](const auto& tier) { return tier.HasMoveToTier(); });
             if (hadMoveActions && !hasMoveActions && !tieringPolicySpecified && !changesTieringPolicy) {

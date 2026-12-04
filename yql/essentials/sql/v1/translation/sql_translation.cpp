@@ -15,6 +15,7 @@
 
 #include <yql/essentials/sql/settings/partitioning.h>
 #include <yql/essentials/core/langver/feature.gen.h>
+#include <yql/essentials/minikql/mkql_type_ops.h>
 #include <yql/essentials/utils/yql_paths.h>
 
 #include <util/generic/scope.h>
@@ -2472,19 +2473,44 @@ bool StoreSplitBoundaries(const TRule_table_setting_value& from, TVector<TVector
     return true;
 }
 
-bool FillTieringInterval(const TRule_expr& from, TNodePtr& tieringInterval, TSqlExpression& expr, TContext& ctx) {
-    auto exprNode = Unwrap(expr.Build(from));
-    if (!exprNode) {
-        return false;
+std::optional<i64> ParseTtlRangeBound(const TNodePtr& node, TContext& ctx) {
+    const auto* call = node->GetCallNode();
+    const auto slot = NKikimr::NUdf::FindDataSlot(node->GetOpName());
+    using EDataSlot = NKikimr::NUdf::EDataSlot;
+    if (!call || call->GetArgs().size() != 1 || !slot
+            || !EqualToOneOf(*slot, EDataSlot::Date, EDataSlot::Datetime, EDataSlot::Timestamp,
+                EDataSlot::Date32, EDataSlot::Datetime64, EDataSlot::Timestamp64)) {
+        ctx.Error(node->GetPos()) << "RANGE bounds must be Date, Datetime, Timestamp, Date32, Datetime64 or Timestamp64 literals";
+        return std::nullopt;
     }
-
-    if (exprNode->GetOpName() != "Interval") {
-        ctx.Error(from) << "Literal of Interval type is expected for TTL";
-        return false;
+    const auto* literal = call->GetArgs().front()->GetLiteral("String");
+    if (!literal) {
+        ctx.Error(node->GetPos()) << "RANGE bounds require a literal string argument";
+        return std::nullopt;
     }
-
-    tieringInterval = exprNode;
-    return true;
+    const auto value = NKikimr::NMiniKQL::ValueFromString(*slot, *literal);
+    if (!value) {
+        ctx.Error(node->GetPos()) << "Invalid RANGE bound " << literal->Quote() << " for type " << node->GetOpName();
+        return std::nullopt;
+    }
+    constexpr i64 microsPerSecond = 1000000;
+    constexpr i64 microsPerDay = 86400 * microsPerSecond;
+    switch (*slot) {
+        case EDataSlot::Date:
+            return i64(value.Get<ui16>()) * microsPerDay;
+        case EDataSlot::Datetime:
+            return i64(value.Get<ui32>()) * microsPerSecond;
+        case EDataSlot::Timestamp:
+            return i64(value.Get<ui64>());
+        case EDataSlot::Date32:
+            return i64(value.Get<i32>()) * microsPerDay;
+        case EDataSlot::Datetime64:
+            return value.Get<i64>() * microsPerSecond;
+        case EDataSlot::Timestamp64:
+            return value.Get<i64>();
+        default:
+            YQL_ENSURE(false, "Unexpected RANGE bound type");
+    }
 }
 
 bool FillTierAction(const TRule_ttl_tier_action& from, TTtlSettings::TTierSettings& tier, TTranslation& txc) {
@@ -2506,15 +2532,46 @@ bool FillTierAction(const TRule_ttl_tier_action& from, TTtlSettings::TTierSettin
     return true;
 }
 
-bool FillTtlTier(const TRule_expr& interval, const TRule_ttl_tier_action* action,
+bool FillTtlTier(const TRule_expr& expression, const TRule_ttl_tier_action* action,
         std::vector<TTtlSettings::TTierSettings>& tiers, TSqlExpression& expr, TContext& ctx, TTranslation& txc) {
-    TNodePtr intervalExpr;
-    if (!FillTieringInterval(interval, intervalExpr, expr, ctx)) {
-        return false;
-    }
-    TTtlSettings::TTierSettings tier(std::move(intervalExpr));
+    TTtlSettings::TTierSettings tier(nullptr);
     if (action && !FillTierAction(*action, tier, txc)) {
         return false;
+    }
+    TSqlExpression ttlExpression(expr);
+    ttlExpression.SetTtlExpressionMode();
+    auto node = Unwrap(ttlExpression.Build(expression));
+    if (!node) {
+        return false;
+    }
+    if (node->GetOpName() == "TtlRange") {
+        if (!tier.TierName) {
+            ctx.Error(expression) << "RANGE is supported only for movement to a named tier";
+            return false;
+        }
+        const auto& args = node->GetCallNode()->GetArgs();
+        if (args.size() != 2) {
+            ctx.Error(expression) << "RANGE requires exactly two boundaries";
+            return false;
+        }
+        const auto from = ParseTtlRangeBound(args[0], ctx);
+        const auto to = ParseTtlRangeBound(args[1], ctx);
+        if (!from || !to) {
+            return false;
+        }
+        if (*from >= *to) {
+            ctx.Error(expression) << "RANGE lower bound must be less than its upper bound";
+            return false;
+        }
+        tier.AbsoluteRange = std::make_pair(
+            TNodePtr(new TLiteralNode(args[0]->GetPos(), "Int64", ToString(*from))),
+            TNodePtr(new TLiteralNode(args[1]->GetPos(), "Int64", ToString(*to))));
+    } else {
+        if (node->GetOpName() != "Interval") {
+            ctx.Error(expression) << "Literal of Interval type is expected for TTL";
+            return false;
+        }
+        tier.EvictionDelay = std::move(node);
     }
     tiers.push_back(std::move(tier));
     return true;

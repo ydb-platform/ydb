@@ -1308,6 +1308,8 @@ bool TCreateTableFormatter::Format(const Ydb::Table::TtlSettings& ttlSettings, T
                         }
                         break;
                     }
+                    case Ydb::Table::TtlTier::kAbsoluteTimeRanges:
+                        ythrow TFormatFail(Ydb::StatusIds::UNSUPPORTED, "SHOW CREATE TABLE does not support absolute tier policies");
                     case Ydb::Table::TtlTier::EXPRESSION_NOT_SET:
                         ythrow TFormatFail(Ydb::StatusIds::INTERNAL_ERROR, "Tier expression is undefined");
                 }

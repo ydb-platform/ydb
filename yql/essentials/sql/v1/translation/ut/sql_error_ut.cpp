@@ -1665,7 +1665,7 @@ Y_UNIT_TEST(InvalidTtlUnit) {
     )";
     auto res = SqlToYql(req);
     UNIT_ASSERT(!res.IsOk());
-    UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "mismatched input 'PICOSECONDS' expecting {MICROSECONDS, MILLISECONDS, NANOSECONDS, SECONDS}");
+    UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "no viable alternative at input 'Interval(\"P1D\") On CreatedAt AS PICOSECONDS'");
 }
 
 Y_UNIT_TEST(InvalidChangefeedSink) {

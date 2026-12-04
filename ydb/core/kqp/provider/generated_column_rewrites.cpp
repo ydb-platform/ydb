@@ -187,6 +187,22 @@ TExprNode::TPtr StabilizeSort(const TExprNode& node, TExprContext& ctx) {
     return ctx.NewCallable(pos, "OrderedMap", {std::move(sorted), std::move(value)});
 }
 
+TStringBuf OrderedListOperation(const TExprNode& node) {
+    if (node.IsCallable("FlatMap")) {
+        // An optional input can also produce a list.
+        return "OrderedFlatMap";
+    }
+    if (node.IsCallable("Filter")) {
+        return "OrderedFilter";
+    }
+    if (node.IsCallable("Map") && node.ChildrenSize() && node.Head().GetTypeAnn()
+        && node.Head().GetTypeAnn()->GetKind() == ETypeAnnotationKind::List)
+    {
+        return "OrderedMap";
+    }
+    return {};
+}
+
 } // namespace
 
 TAstParseResult RewriteGeneratedColumnBindings(const TAstParseResult& ast) {
@@ -198,6 +214,11 @@ TAstParseResult RewriteGeneratedColumnBindings(const TAstParseResult& ast) {
 }
 
 std::optional<TStatus> AnnotateGeneratedColumnBuiltin(const TExprNode& node, TExprNode::TPtr& output, TExprContext& ctx) {
+    if (const auto ordered = OrderedListOperation(node); !ordered.empty()) {
+        output = ctx.RenameNode(node, ordered);
+        return TStatus::Repeat;
+    }
+
     const bool choose = node.IsCallable(ChooseMembers);
     const bool names = node.IsCallable(StructMembers);
     const bool gather = node.IsCallable(GatherMembers);

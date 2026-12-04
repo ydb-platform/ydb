@@ -15,6 +15,22 @@ namespace NKikimr {
 
 Y_UNIT_TEST_SUITE(TYardTest) {
 
+YARD_UNIT_TEST(TestFindLastDifferingBytes) {
+    constexpr ui32 size = 4;
+    NPDisk::TAlignedData before(size);
+    NPDisk::TAlignedData after(size);
+    memset(before.Get(), 0, size);
+    memset(after.Get(), 0, size);
+
+    UNIT_ASSERT_VALUES_EQUAL(FindLastDifferingBytes(before, after, size), Max<i64>());
+    after.Get()[0] = 1;
+    UNIT_ASSERT_VALUES_EQUAL(FindLastDifferingBytes(before, after, 0), Max<i64>());
+    UNIT_ASSERT_VALUES_EQUAL(FindLastDifferingBytes(before, after, size), 0);
+    after.Get()[size - 1] = 1;
+    UNIT_ASSERT_VALUES_EQUAL(FindLastDifferingBytes(before, after, size), size - 1);
+    UNIT_ASSERT_VALUES_EQUAL(FindLastDifferingBytes(before, after, size - 1), 0);
+}
+
 /*
 YARD_UNIT_TEST(TestLotsOfNonceJumps) {
     TTestContext tc(true);

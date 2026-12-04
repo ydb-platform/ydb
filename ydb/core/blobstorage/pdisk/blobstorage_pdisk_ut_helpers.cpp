@@ -117,12 +117,12 @@ void ReadPdiskFile(TTestContext *tc, ui32 dataSize, NPDisk::TAlignedData &outDat
 i64 FindLastDifferingBytes(NPDisk::TAlignedData &dataBefore, NPDisk::TAlignedData &dataAfter, ui32 dataSize) {
     ui8 *before = dataBefore.Get();
     ui8 *after = dataAfter.Get();
-    for (i64 i = dataSize-1; i < dataSize; --i) {
+    for (i64 i = static_cast<i64>(dataSize) - 1; i >= 0; --i) {
         if (before[i] != after[i]) {
             return i;
         }
     }
-    return 0x7fffffffffffffffull;
+    return Max<i64>();
 }
 
 ui64 DestroyLastSectors(TTestContext *tc, NPDisk::TAlignedData &dataBefore, NPDisk::TAlignedData &dataAfter,

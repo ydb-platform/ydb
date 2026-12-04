@@ -1002,6 +1002,30 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         test.ReadBack(burst, 1);
         test.WaitForOffsets(end, end);
     }
+
+    Y_UNIT_TEST(SourceSchemaRestrictionsPreserveTopicReplication) {
+        TTopicMirroringFixture test("localhost", false, nullptr, {}, TTopicMirroringFixture::EStart::Deferred);
+        auto& appData = test.Source.GetRuntime().GetAppData();
+        // The controller authenticates to the source as root@builtin. Make that
+        // database owner an ordinary client, so an admin bypass cannot hide a failure.
+        appData.AdministrationAllowedSIDs = {"admin@builtin"};
+        appData.FeatureFlags.SetEnableClientSchemaRestrictions(true);
+        test.Start("localhost");
+        test.WriteAndReadBack("first", 0);
+        test.CommitAndWaitForConsumerOffset(1);
+        test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'PAUSED');");
+        test.WaitMirror(false);
+        test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'STANDBY');");
+        test.WaitMirror(true);
+        test.WriteAndReadBack("second", 1);
+        test.CommitAndWaitForConsumerOffset(2);
+        test.Exec("DROP ASYNC REPLICATION `/Root/replication`;");
+        const auto source = test.Source.GetDescription("/Root/src/topic");
+        const auto& consumers = source.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig().GetConsumers();
+        UNIT_ASSERT_VALUES_EQUAL(consumers.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(consumers.Get(0).GetName(), "application");
+    }
+
 }
 }
 }

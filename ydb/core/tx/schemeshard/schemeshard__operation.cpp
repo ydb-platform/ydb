@@ -280,6 +280,9 @@ bool IsAsyncReplicationOperation(const NKikimrSchemeOp::TModifyScheme& tx, TSche
     }
 }
 
+bool IsRestrictedClientOperationAllowed(
+    const NKikimrScheme::TEvModifySchemeTransaction& request, TSchemeShard* ss, const TAppData* appData);
+
 } // anonymous namespace
 
 THolder<TEvSchemeShard::TEvModifySchemeTransactionResult> TSchemeShard::IgniteOperation(TEvSchemeShard::TEvModifySchemeTransaction& request, TProposeContext& context) {
@@ -296,17 +299,13 @@ THolder<TEvSchemeShard::TEvModifySchemeTransactionResult> TSchemeShard::IgniteOp
         return response;
     }
 
-    if (!AppData(context.Ctx)->FeatureFlags.GetEnableClientModifications()
-        && context.UserToken
-        && !context.UserToken->IsSystemUser()
-        && !IsAdministrator(AppData(context.Ctx), context.UserToken.Get())
-        && !(record.TransactionSize() && AllOf(record.GetTransaction(), [this](const auto& tx) {
-            return IsAsyncReplicationOperation(tx, this);
-        })))
+    const auto* appData = AppData(context.Ctx);
+    if (!IsClientSchemaModificationAllowed(appData, context.UserToken.Get())
+        && !IsRestrictedClientOperationAllowed(record, this, appData))
     {
         return MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>(
             NKikimrScheme::StatusPreconditionFailed, ui64(txId), ui64(selfId),
-            "Client schema modifications are disabled for non-administrators");
+            ClientSchemaModificationsDisabled);
     }
 
     TOperation::TPtr operation = new TOperation(txId);
@@ -1786,6 +1785,45 @@ ui64 TOperation::CountWaitPublication(TOperationId opId) const {
 
     return it->second.size();
 }
+
+namespace {
+
+bool IsRestrictedClientOperationAllowed(
+    const NKikimrScheme::TEvModifySchemeTransaction& request, TSchemeShard* ss, const TAppData* appData)
+{
+    if (!request.TransactionSize()) {
+        return false;
+    }
+
+    const auto& flags = appData->FeatureFlags;
+    const bool schemaOnlyRestrictions = flags.GetEnableClientSchemaRestrictions() && flags.GetEnableClientModifications();
+    for (const auto& tx : request.GetTransaction()) {
+        if (IsAsyncReplicationOperation(tx, ss)) {
+            continue;
+        }
+        if (!schemaOnlyRestrictions) {
+            return false;
+        }
+
+        switch (tx.GetOperationType()) {
+        case NKikimrSchemeOp::ESchemeOpTruncateTable:
+            // TxProxy still checks EraseRow; this operation changes data, not the schema.
+            break;
+        case NKikimrSchemeOp::ESchemeOpAlterPersQueueGroup:
+            // TAlterPQ checks the effective config before changing state. A successful
+            // propose cannot be rolled back if a later operation in a batch is rejected.
+            if (request.TransactionSize() != 1) {
+                return false;
+            }
+            break;
+        default:
+            return false;
+        }
+    }
+    return true;
+}
+
+} // anonymous namespace
 
 }
 

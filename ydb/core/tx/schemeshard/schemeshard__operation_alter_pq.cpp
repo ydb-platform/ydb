@@ -7,9 +7,11 @@
 #include <library/cpp/containers/absl/flat_hash_set.h>
 #include <library/cpp/containers/top_keeper/top_keeper.h>
 
+#include <ydb/core/base/auth.h>
 #include <ydb/core/base/subdomain.h>
 #include <ydb/core/mind/hive/hive.h>
 #include <ydb/core/persqueue/public/config.h>
+#include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/persqueue/public/partition_key_range/partition_key_range.h>
 #include <ydb/core/persqueue/public/partition_key_range/partition_key_range_sequence.h>
 #include <ydb/core/persqueue/public/partition_index_generator/partition_index_generator.h>
@@ -129,6 +131,13 @@ void ComputeAlterPartitionCounts(
     alterData->TotalPartitionCount = CountTopicTotalPartitions(topic) + alterData->PartitionsToAdd.size();
     alterData->ActivePartitionCount = ComputeAlterActivePartitionCount(topic, alterData);
 }
+
+bool IsReplicationConsumerOnlyAlter(
+        NKikimrPQ::TPQTabletConfig oldConfig,
+        NKikimrPQ::TPQTabletConfig newConfig,
+        const TTopicInfo& topic,
+        const TTopicInfo& alterData,
+        const NKikimrSchemeOp::TPersQueueGroupDescription& alter);
 
 class TAlterPQ: public TSubOperation {
     virtual const char* Name() const override final { return "TAlterPQ"; }
@@ -762,6 +771,19 @@ public:
         if (!alterData) {
             result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);
             return result;
+        }
+
+        if (AppData()->FeatureFlags.GetEnableClientSchemaRestrictions()
+            && !IsClientSchemaModificationAllowed(AppData(), context.UserToken.Get()))
+        {
+            const auto parent = path.Parent();
+            const bool replicationFeed = parent.IsResolved()
+                && parent.Base()->PathType == NKikimrSchemeOp::EPathTypeCdcStream
+                && parent.Base()->UserAttrs->Attrs.contains(ATTR_ASYNC_REPLICATION);
+            if (!replicationFeed && !IsReplicationConsumerOnlyAlter(tabletConfig, newTabletConfig, *topic, *alterData, alter)) {
+                result->SetError(NKikimrScheme::StatusPreconditionFailed, ClientSchemaModificationsDisabled);
+                return result;
+            }
         }
 
         if (cdcTopic && alter.MergeSize() && tabletConfig.GetSplitByPartitionKey()
@@ -1432,6 +1454,73 @@ public:
         context.OnComplete.DoneOperation(OperationId);
     }
 };
+
+// Compare effective configs after ParseParams has preserved SchemeShard-owned fields.
+// Dropping the replication consumers from both sides leaves every client-visible topic
+// setting and ordinary consumer protected, including mixed consumer/config alters.
+bool IsReplicationConsumerOnlyAlter(
+        NKikimrPQ::TPQTabletConfig oldConfig,
+        NKikimrPQ::TPQTabletConfig newConfig,
+        const TTopicInfo& topic,
+        const TTopicInfo& alterData,
+        const NKikimrSchemeOp::TPersQueueGroupDescription& alter)
+{
+    // An absent MetricsLevel uses default metrics, while an explicit zero disables them.
+    // EQUIVALENT below ignores this presence difference.
+    if (oldConfig.HasMetricsLevel() != newConfig.HasMetricsLevel()) {
+        return false;
+    }
+
+    if ((alterData.TotalGroupCount && alterData.TotalGroupCount != topic.TotalGroupCount)
+        || (alterData.MaxPartsPerTablet && alterData.MaxPartsPerTablet != topic.MaxPartsPerTablet)
+        || !alterData.PartitionsToAdd.empty() || !alterData.PartitionsToDelete.empty()
+        || !alterData.KeyRangesToChange.empty()
+        || alter.SplitSize() || alter.MergeSize() || alter.RootPartitionBoundariesSize()
+        || alter.PartitionsToAddSize() || alter.PartitionsToDeleteSize())
+    {
+        return false;
+    }
+
+    bool hasReplicationConsumer = false;
+    auto normalize = [&](NKikimrPQ::TPQTabletConfig& config) {
+        NPQ::Migrate(config);
+        THashSet<TString> replicationConsumers;
+        auto* consumers = config.MutableConsumers();
+        for (int i = consumers->size() - 1; i >= 0; --i) {
+            if (consumers->Get(i).GetType() == NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION) {
+                replicationConsumers.insert(consumers->Get(i).GetName());
+                consumers->DeleteSubrange(i, 1);
+                hasReplicationConsumer = true;
+            }
+        }
+        // Older configs may omit the service type, which the public API fills on alter.
+        for (auto& consumer : *consumers) {
+            if (!consumer.HasServiceType()) {
+                consumer.SetServiceType(AppData()->PQConfig.GetDefaultClientServiceType().GetName());
+            }
+        }
+        auto* quotas = config.MutablePartitionConfig()->MutableReadQuota();
+        for (int i = quotas->size() - 1; i >= 0; --i) {
+            const auto& clientId = quotas->Get(i).GetClientId();
+            // This ID protects a topic setting, even if a replication consumer has the same name.
+            if (clientId != NPQ::CLIENTID_WITHOUT_CONSUMER && replicationConsumers.contains(clientId)) {
+                quotas->DeleteSubrange(i, 1);
+            }
+        }
+        // These are populated by SchemeShard, not by the consumer alter.
+        config.ClearPartitionIds();
+        config.ClearPartitions();
+        config.ClearVersion();
+    };
+    normalize(oldConfig);
+    normalize(newConfig);
+    google::protobuf::util::MessageDifferencer differencer;
+    differencer.set_message_field_comparison(google::protobuf::util::MessageDifferencer::EQUIVALENT);
+    differencer.TreatAsMap(
+        NKikimrPQ::TPartitionConfig::descriptor()->FindFieldByName("ReadQuota"),
+        NKikimrPQ::TPartitionConfig::TReadQuota::descriptor()->FindFieldByName("ClientId"));
+    return hasReplicationConsumer && differencer.Compare(oldConfig, newConfig);
+}
 
 }
 

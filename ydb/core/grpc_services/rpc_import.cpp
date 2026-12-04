@@ -142,6 +142,14 @@ public:
     using TRpcOperationRequestActor<TDerived, TEvRequest, true>::TRpcOperationRequestActor;
 
     void Bootstrap() {
+        // Later schema work runs without the client token; reject before accepting it.
+        if (AppData()->FeatureFlags.GetEnableClientSchemaRestrictions()
+            && !IsClientSchemaModificationAllowed(AppData(), this->UserToken.Get()))
+        {
+            return this->Reply(StatusIds::PRECONDITION_FAILED, TIssuesIds::DEFAULT_ERROR,
+                ClientSchemaModificationsDisabled);
+        }
+
         const auto& request = *(this->GetProtoRequest());
         if (request.operation_params().has_forget_after() && request.operation_params().operation_mode() != Ydb::Operations::OperationParams::SYNC) {
             return this->Reply(StatusIds::UNSUPPORTED, TIssuesIds::DEFAULT_ERROR, "forget_after is not supported for this type of operation");

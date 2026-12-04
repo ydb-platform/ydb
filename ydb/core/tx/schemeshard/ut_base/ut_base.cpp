@@ -14588,23 +14588,25 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
             )", {TEvSchemeShard::EStatus::StatusInvalidParameter});
     }
 
-    Y_UNIT_TEST_TWIN(ClientModificationsUserToken, enableClientModifications) {
+    Y_UNIT_TEST_QUAD(ClientModificationsUserToken, enableClientModifications, schemaRestrictions) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         runtime.GetAppData().FeatureFlags.SetEnableClientModifications(enableClientModifications);
+        runtime.GetAppData().FeatureFlags.SetEnableClientSchemaRestrictions(schemaRestrictions);
         runtime.GetAppData().AdministrationAllowedSIDs = {"admin@builtin", "admins@builtin"};
 
         const NACLib::TUserToken admin("admin@builtin", {});
         const TVector<TString> tokens = {
             admin.SerializeAsString(),
             NACLib::TUserToken("member@builtin", {"admins@builtin"}).SerializeAsString(),
+            NACLib::TSystemUsers::Tmp().SerializeAsString(),
             NACLib::TUserToken("user@builtin", {}).SerializeAsString(),
             TString(),
         };
 
         ui64 txId = 100;
         for (size_t i = 0; i < tokens.size(); ++i) {
-            const bool allowed = enableClientModifications || i < 2 || tokens[i].empty();
+            const bool allowed = (enableClientModifications && !schemaRestrictions) || i < 3 || tokens[i].empty();
             const TString name = TStringBuilder() << "dir" << i;
 
             auto* request = MkDirRequest(++txId, "/MyRoot", name);

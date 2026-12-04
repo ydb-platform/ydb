@@ -142,4 +142,12 @@ TString ChooseAppropriateOwner(const NKikimrScheme::TEvModifySchemeTransaction& 
     }
 }
 
+bool IsClientSchemaModificationAllowed(const TAppData* appData, const NACLib::TUserToken* userToken) {
+    return (appData->FeatureFlags.GetEnableClientModifications()
+            && !appData->FeatureFlags.GetEnableClientSchemaRestrictions())
+        || !userToken
+        || userToken->IsSystemUser()
+        || IsAdministrator(appData, userToken);
+}
+
 } // namespace NKikimr

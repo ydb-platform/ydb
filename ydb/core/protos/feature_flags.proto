@@ -525,4 +525,5 @@ message TFeatureFlags {
     optional bool EnableTopicSchemaReplication = 414 [default = false];
     optional bool EnableVDiskLeaderElection = 415 [default = false, (RequireRestart) = true];
     optional bool EnableCsDeduplicationInSsa = 416 [default = true];
+    optional bool EnableClientSchemaRestrictions = 417 [default = false];
 }

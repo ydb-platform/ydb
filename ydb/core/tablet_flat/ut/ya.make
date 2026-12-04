@@ -12,6 +12,7 @@ ENDIF()
 
 SRCS(
     ../cache/ut/cache_accounting_ut.cpp
+    ../cache/ut/cache_cyclic_buffer_ut.cpp
     ../cache/ut/cache_space_ut.cpp
     flat_cxx_database_ut.cpp
     ut_db_iface.cpp

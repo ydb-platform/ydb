@@ -19,12 +19,9 @@ bool TDataShard::TTxGetS3Upload::Execute(TTransactionContext& txc, const TActorC
 
     if (const auto* upload = Self->S3Uploads.Find(Ev->Get()->TxId)) {
         Reply.Reset(new TEvDataShard::TEvS3Upload(*upload));
-        if (upload->Status == TS3Upload::EStatus::Complete) {
-            if (const auto* op = Self->FindSchemaTx(Ev->Get()->TxId); op && !op->Done) {
-                const auto& pending = op->DataDigest.GetPending();
-                if (pending.GetUploadId() == upload->Id) {
-                    Reply->DataDigest = pending.GetDigest();
-                }
+        if (upload->DataDigest) {
+            if (const auto* op = Self->FindSchemaTx(Ev->Get()->TxId); !op || op->Done) {
+                Reply->Upload->DataDigest.clear();
             }
         }
     } else {
@@ -74,26 +71,18 @@ bool TDataShard::TTxChangeS3UploadStatus::Execute(TTransactionContext& txc, cons
     txc.DB.NoMoreReadsForTx();
 
     auto& msg = *Ev->Get();
-    const auto& upload = Self->S3Uploads.ChangeStatus(txc.DB, msg.TxId, msg.Status, std::move(msg.Error), std::move(msg.Parts));
-    Reply.Reset(new TEvDataShard::TEvS3Upload(upload));
-    if (auto* op = Self->FindSchemaTx(msg.TxId); op && !op->Done) {
-        NIceDb::TNiceDb db(txc.DB);
-        auto row = db.Table<Schema::SchemaOperations>().Key(msg.TxId);
-        auto& pending = msg.PendingDataDigest;
-        if (msg.Status == TS3Upload::EStatus::Complete
-            && pending.GetUploadId() == upload.Id
-            && !pending.GetDigest().empty())
-        {
-            Reply->DataDigest = pending.GetDigest();
-            *op->DataDigest.MutablePending() = std::move(pending);
-            row.Update<Schema::SchemaOperations::TableShardDigest>(
-                op->DataDigest.SerializeAsString());
-        } else if (op->DataDigest.HasPending()) {
-            // An abandoned upload must not leave a digest for its replacement
-            op->DataDigest.Clear();
-            row.UpdateToNull<Schema::SchemaOperations::TableShardDigest>();
+    if (!msg.PendingDataDigest.GetDigest().empty()) {
+        const auto* upload = Self->S3Uploads.Find(msg.TxId);
+        const auto* op = Self->FindSchemaTx(msg.TxId);
+        if (!upload || upload->Id != msg.PendingDataDigest.GetUploadId() || !op || op->Done) {
+            Reply.Reset(new TEvDataShard::TEvS3Upload);
+            return true;
         }
     }
+    const auto& upload = Self->S3Uploads.ChangeStatus(
+        txc.DB, msg.TxId, msg.Status, std::move(msg.Error), std::move(msg.Parts),
+        std::move(msg.PendingDataDigest));
+    Reply.Reset(new TEvDataShard::TEvS3Upload(upload));
 
     return true;
 }

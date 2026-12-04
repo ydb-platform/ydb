@@ -861,9 +861,10 @@ class TDataShard
             struct UploadId :        Column<2, NScheme::NTypeIds::String> { using Type = TString; };
             struct Status :          Column<3, NScheme::NTypeIds::Uint8> { using Type = TS3Upload::EStatus; static constexpr Type Default = TS3Upload::EStatus::UploadParts; };
             struct Error :           Column<4, NScheme::NTypeIds::Utf8> { using Type = TString; };
+            struct PendingDataDigest : Column<5, NScheme::NTypeIds::String> { using Type = TString; };
 
             using TKey = TableKey<TxId>;
-            using TColumns = TableColumns<TxId, UploadId, Status, Error>;
+            using TColumns = TableColumns<TxId, UploadId, Status, Error, PendingDataDigest>;
         };
 
         // deprecated

@@ -553,6 +553,10 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
             {"upload", upload});
 
         if (!upload) {
+            if (UploadId) {
+                Error = "Multipart upload no longer accepts this completion request";
+                return PassAway();
+            }
             CreateMultipartUpload();
         } else if (ForceNewUpload) {
             ForceNewUpload = false;
@@ -578,7 +582,7 @@ class TS3Uploader: public TActorBootstrapped<TS3Uploader<TSettings>> {
                     return UploadData();
 
                 case TS3Upload::EStatus::Complete: {
-                    DataDigest = std::move(ev->Get()->DataDigest);
+                    DataDigest = std::move(upload->DataDigest);
                     if (ComputeDataDigest && DataDigest.empty()) {
                         return Finish(false, "Completed multipart upload has no table digest");
                     }

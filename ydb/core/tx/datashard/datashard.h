@@ -1419,7 +1419,6 @@ namespace TEvDataShard {
         using TS3Upload = NDataShard::TS3Upload;
 
         TMaybe<TS3Upload> Upload;
-        TString DataDigest;
 
         TEvS3Upload() = default;
 

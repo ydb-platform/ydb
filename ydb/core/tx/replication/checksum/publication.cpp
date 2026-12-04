@@ -17,7 +17,6 @@ class TPublication: public TActorBootstrapped<TPublication> {
     using TNavigate = NSchemeCache::TSchemeCacheNavigate;
     enum class EPhase {
         Table,
-        Topics,
         Checkpoint,
         Scan,
         Result
@@ -50,37 +49,13 @@ class TPublication: public TActorBootstrapped<TPublication> {
         Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
     }
 
-    void NavigateTopics() {
-        auto request = MakeHolder<TNavigate>();
-        request->DatabaseName = Settings.Database;
-        for (const auto& stream : Result.GetMeta().GetStreams()) {
-            auto& entry = request->ResultSet.emplace_back();
-            entry.Path = SplitPath(Settings.Path);
-            entry.Path.push_back(stream.GetName());
-            entry.Path.emplace_back("streamImpl");
-            entry.Operation = TNavigate::OpTopic;
-            entry.SyncVersion = entry.ShowPrivatePath = true;
-        }
-        Phase = EPhase::Topics;
-        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
-    }
-
-    void ProposeCheckpoint(const TNavigate::TResultSet& topics) {
+    void ProposeCheckpoint() {
         NKikimrTxUserProxy::TTransaction proposal;
         auto* snapshot = proposal.MutableCreateVolatileSnapshot();
         snapshot->AddTables()->SetTablePath(Settings.Path);
         auto* checkpoint = snapshot->MutableChecksumCheckpoint();
         checkpoint->SetDeadlineUs(ResultDeadline.MicroSeconds());
-        auto& meta = *checkpoint->MutableMeta();
-        meta = Result.GetMeta();
-        for (size_t i = 0; i < topics.size(); ++i) {
-            auto* stream = meta.MutableStreams(i);
-            for (const auto& partition : topics[i].PQGroupInfo->Description.GetPartitions()) {
-                if (partition.GetStatus() == NKikimrPQ::ETopicPartitionStatus::Active) {
-                    stream->AddPartitionIds(partition.GetPartitionId());
-                }
-            }
-        }
+        *checkpoint->MutableMeta() = Result.GetMeta();
         Phase = EPhase::Checkpoint;
         Child = Register(ProposeChecksum(SelfId(), Settings, Settings.Deadline, std::move(proposal)));
     }
@@ -135,30 +110,6 @@ class TPublication: public TActorBootstrapped<TPublication> {
 
     void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
         const auto& entries = ev->Get()->Request->ResultSet;
-        if (Phase == EPhase::Topics) {
-            if (entries.size() != static_cast<size_t>(Result.GetMeta().StreamsSize())) {
-                return Fail(Ydb::StatusIds::SCHEME_ERROR, "Missing changefeed topic metadata");
-            }
-            for (size_t i = 0; i < entries.size(); ++i) {
-                const auto& entry = entries[i];
-                auto& stream = *Result.MutableMeta()->MutableStreams(i);
-                if (entry.Status != TNavigate::EStatus::Ok || !entry.PQGroupInfo) {
-                    return Fail(Ydb::StatusIds::PRECONDITION_FAILED, "Selected changefeed topic disappeared");
-                }
-                const auto& partitions = entry.PQGroupInfo->Description.GetPartitions();
-                if (!AnyOf(partitions,
-                        [](const auto& partition) {
-                            return partition.GetStatus() == NKikimrPQ::ETopicPartitionStatus::Active;
-                        }) ||
-                    (Settings.Snapshot && TPathId::FromProto(stream.GetTopicId()) != entry.TableId.PathId)) {
-                    return Fail(Ydb::StatusIds::PRECONDITION_FAILED, "Selected changefeed topic changed");
-                }
-                if (!Settings.Snapshot) {
-                    entry.TableId.PathId.ToProto(stream.MutableTopicId());
-                }
-            }
-            return Settings.Snapshot ? ProposeResult() : ProposeCheckpoint(entries);
-        }
         if (Phase != EPhase::Table) {
             return;
         }
@@ -181,9 +132,9 @@ class TPublication: public TActorBootstrapped<TPublication> {
             if (!Settings.TableId.HasSamePath(table.TableId) || Settings.Schema != schema) {
                 return Fail(Ydb::StatusIds::PRECONDITION_FAILED, "Checksum table changed");
             }
-            for (const auto& selected : Result.GetMeta().GetStreams()) {
+            for (const auto& selected : Result.GetMeta().GetStreamPathIds()) {
                 if (!AnyOf(table.CdcStreams, [&](const auto& stream) {
-                        return TPathId::FromProto(stream.GetPathId()) == TPathId::FromProto(selected.GetPathId()) &&
+                        return TPathId::FromProto(stream.GetPathId()) == TPathId::FromProto(selected) &&
                                stream.GetState() == NKikimrSchemeOp::ECdcStreamStateReady;
                     })) {
                     return Fail(Ydb::StatusIds::PRECONDITION_FAILED, "Selected changefeed changed");
@@ -201,9 +152,7 @@ class TPublication: public TActorBootstrapped<TPublication> {
                     return Fail(Ydb::StatusIds::PRECONDITION_FAILED,
                         TStringBuilder() << "Selected changefeed must be ready and use native JSON: " << stream.GetName());
                 }
-                auto& selected = *Result.MutableMeta()->AddStreams();
-                *selected.MutablePathId() = stream.GetPathId();
-                selected.SetName(stream.GetName());
+                *Result.MutableMeta()->AddStreamPathIds() = stream.GetPathId();
             }
             if (!RequestedFeeds.empty()) {
                 return Fail(
@@ -211,7 +160,11 @@ class TPublication: public TActorBootstrapped<TPublication> {
             }
         }
         Result.MutableMeta()->SetTableSchemaVersion(table.TableId.SchemaVersion);
-        NavigateTopics();
+        if (Settings.Snapshot) {
+            ProposeResult();
+        } else {
+            ProposeCheckpoint();
+        }
     }
 
     void Handle(TEvSnapshot::TPtr& ev) {

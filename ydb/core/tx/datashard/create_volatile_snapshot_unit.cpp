@@ -95,8 +95,8 @@ private:
             return "Checksum table changed since prepare";
         }
 
-        for (const auto& stream : metadata.GetStreams()) {
-            const auto feedId = TPathId::FromProto(stream.GetPathId());
+        for (const auto& pathId : metadata.GetStreamPathIds()) {
+            const auto feedId = TPathId::FromProto(pathId);
             const auto* feed = (*table)->CdcStreams.FindPtr(feedId);
             if (!feed) {
                 return TStringBuilder() << "Changefeed " << feedId << " disappeared since prepare";
@@ -123,19 +123,17 @@ private:
 
     void PersistCheckpointRecords(const TOperation::TPtr& op, const NKikimrChangeExchange::TCdcChecksumCheckpoint& checkpoint,
             const TPathId& tableId, TRowVersion version, TTransactionContext& txc) {
-        auto perFeed = checkpoint;
-        auto& metadata = *perFeed.MutableMeta();
+        auto record = checkpoint;
+        auto& metadata = *record.MutableMeta();
         metadata.SetSnapshotStep(version.Step);
         metadata.SetSnapshotTxId(version.TxId);
-        metadata.ClearStreams();
-        auto* selected = metadata.AddStreams();
+        metadata.ClearStreamPathIds();
+        const auto body = record.SerializeAsString();
 
         NIceDb::TNiceDb db(txc.DB);
-        for (const auto& stream : checkpoint.GetMeta().GetStreams()) {
-            *selected = stream;
-            perFeed.SetPartitionCount(stream.PartitionIdsSize());
+        for (const auto& pathId : checkpoint.GetMeta().GetStreamPathIds()) {
             op->ChangeRecords().push_back(DataShard.PersistChecksumRecord(db, TChangeRecord::EKind::CdcChecksumCheckpoint, version, tableId,
-                metadata.GetTableSchemaVersion(), TPathId::FromProto(stream.GetPathId()), perFeed.SerializeAsString()));
+                metadata.GetTableSchemaVersion(), TPathId::FromProto(pathId), body));
         }
     }
 };

@@ -291,7 +291,7 @@ Y_UNIT_TEST_SUITE(LocalTableWriter) {
         }
         auto writer = StartIndexBuildWriter(env, settings);
         const TTopicMessage checkpoint({ 0, "", 0, {}, {}, nullptr, nullptr, 0, "", 3 },
-            R"({"checksum_checkpoint":{"ts":[200,1],"algorithm":"CityHash64","algorithm_version":1,"partition_count":1}})");
+            R"({"checksum_checkpoint":{"ts":[200,1],"algorithm":"CityHash64","algorithm_version":1}})");
         const auto skipped = env.Send<TEvService::TEvIndexBuildProgress>(writer, new TEvWorker::TEvData(0, "TestSource", { checkpoint }));
         auto expected = settings.GetIndexBuildProgress();
         expected.SetOffset(3);

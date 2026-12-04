@@ -884,21 +884,23 @@ std::string MakeDeepAttributesJson(int depth)
 TEST(TJsonParserTest, ParseDeepAttributesNoExcept)
 {
     TStringStream yson;
-    NYT::NYson::TYsonWriter writer(&yson);
+    NYT::NYson::TBufferedYsonWriter writer(&yson);
     auto config = NYT::New<TJsonFormatConfig>();
     config->NestingLevelLimit = 20;
     TJsonParser parser(&writer, config, EYsonType::Node);
     EXPECT_NO_THROW(parser.Read(MakeDeepAttributesJson(config->NestingLevelLimit)));
+    writer.Flush();
 }
 
 TEST(TJsonParserTest, ParseDeepAttributesExcept)
 {
     TStringStream yson;
-    NYT::NYson::TYsonWriter writer(&yson);
+    NYT::NYson::TBufferedYsonWriter writer(&yson);
     auto config = NYT::New<TJsonFormatConfig>();
     config->NestingLevelLimit = 20;
     TJsonParser parser(&writer, config, EYsonType::Node);
     EXPECT_THROW(parser.Read(MakeDeepAttributesJson(config->NestingLevelLimit + 1)), NYT::TErrorException);
+    writer.Flush();
 }
 
 // Each level of a deep JSON document is enclosed in a (prefix, suffix) wrapper.

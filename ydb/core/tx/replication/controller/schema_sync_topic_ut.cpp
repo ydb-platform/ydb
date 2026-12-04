@@ -1,5 +1,6 @@
 #include "schema_sync_ut_env.h"
 
+#include <ydb/core/persqueue/events/internal.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 
 #include <ydb/core/protos/replication.pb.h>
@@ -74,6 +75,20 @@ public:
     size_t PartitionCount(TEnv& env, const TString& path) {
         const auto desc = DescribeTopic(env, path);
         return desc ? desc->GetPartitions().size() : 0;
+    }
+
+    void SplitSourcePartition(const TString& path, ui32 partition) {
+        AlterTopic(Source, path, NYdb::NTopic::TAlterTopicSettings()
+            .BeginAlterPartitioningSettings()
+                .MaxActivePartitions(4)
+                .BeginAlterAutoPartitioningSettings()
+                    .Strategy(NYdb::NTopic::EAutoPartitioningStrategy::ScaleUp)
+                .EndAlterAutoPartitioningSettings()
+            .EndAlterTopicPartitioningSettings());
+        const ui64 balancer = Source.GetDescription(path).GetPathDescription().GetPersQueueGroup().GetBalancerTabletID();
+        Source.GetRuntime().SendToPipe(balancer, Source.GetSender(),
+            new TEvPQ::TEvPartitionScaleStatusChanged(partition, NKikimrPQ::EScaleStatus::NEED_SPLIT));
+        WaitFor([&] { return PartitionCount(Source, path) > 1; }, "source partition split");
     }
 
     void SetPartitions(const TString& path, ui64 count) {
@@ -331,19 +346,13 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         env.CheckOneTopicTarget();
     }
 
-    Y_UNIT_TEST(AutoPartitioningFailsReplicationAndKeepsDestination) {
+    Y_UNIT_TEST(SplitFailsReplicationAndKeepsDestination) {
         TTopicSyncEnv env({"CREATE TOPIC `/Root/src/topic`;"});
         env.WriteTopic(env.Source, SrcTopic, {"a"});
         env.WaitMirrored({"a"});
         const auto dstId = env.Destination.GetPathId(DstTopic);
 
-        env.AlterTopic(env.Source, SrcTopic, NYdb::NTopic::TAlterTopicSettings()
-            .BeginAlterPartitioningSettings()
-                .MaxActivePartitions(4)
-                .BeginAlterAutoPartitioningSettings()
-                    .Strategy(NYdb::NTopic::EAutoPartitioningStrategy::ScaleUp)
-                .EndAlterAutoPartitioningSettings()
-            .EndAlterTopicPartitioningSettings());
+        env.SplitSourcePartition(SrcTopic, 0);
         env.WaitFor([&] { return env.ReplicationIssue().Contains("Source topic cannot be followed"); }, "replication error");
 
         Sleep(TDuration::Seconds(3));
@@ -375,23 +384,17 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         env.CheckOneTopicTarget();
     }
 
-    Y_UNIT_TEST(TopicSchemaReplicationKeepsAutoPartitionedTopicFollowed) {
+    Y_UNIT_TEST(TopicSchemaReplicationKeepsSplitTopicFollowed) {
         TTopicSyncEnv env({"CREATE TOPIC `/Root/src/topic`;"}, TopicSchemaReplicationFlags());
         env.WriteTopic(env.Source, SrcTopic, {"a"});
         env.WaitMirrored({"a"});
 
-        env.AlterTopic(env.Source, SrcTopic, NYdb::NTopic::TAlterTopicSettings()
-            .BeginAlterPartitioningSettings()
-                .MaxActivePartitions(4)
-                .BeginAlterAutoPartitioningSettings()
-                    .Strategy(NYdb::NTopic::EAutoPartitioningStrategy::ScaleUp)
-                .EndAlterAutoPartitioningSettings()
-            .EndAlterTopicPartitioningSettings());
+        const auto dstId = env.Destination.GetPathId(DstTopic);
 
+        env.SplitSourcePartition(SrcTopic, 0);
         env.WaitRound();
         env.WaitRound();
-        env.WriteTopic(env.Source, SrcTopic, {"b"});
-        env.WaitMirrored({"a", "b"});
+        UNIT_ASSERT_VALUES_EQUAL(env.Destination.GetPathId(DstTopic), dstId);
         const auto desc = env.Describe();
         UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
         UNIT_ASSERT(!env.ReplicationIssue().Contains("Source topic cannot be followed"));

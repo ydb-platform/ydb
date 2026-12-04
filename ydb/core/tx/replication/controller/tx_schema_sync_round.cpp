@@ -202,7 +202,9 @@ private:
 
     // The stored count is the one acted on: a restart re-runs the alter, which only adds up to it.
     void FollowPartitions(NIceDb::TNiceDb& db, TSchemaObject& object, const TSeenObject& seen, const TActorContext& ctx) {
-        if (object.Kind != TReplication::ETargetKind::Topic || seen.PartitionCount <= object.PartitionCount) {
+        if (object.Kind != TReplication::ETargetKind::Topic || seen.PartitionCount <= object.PartitionCount
+            || AppData()->FeatureFlags.GetEnableTopicSchemaReplication())
+        {
             return;
         }
         auto* target = Replication->FindTarget(object.TargetId);

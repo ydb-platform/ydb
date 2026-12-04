@@ -427,6 +427,7 @@ IActor* CreateDstAlterer(TReplication* replication, ui64 targetId, const TActorC
             target->GetSrcPath(), target->GetStreamConsumerName());
         const auto desiredState = removing ? TReplication::EState::Removing : replication->GetDesiredState();
         const auto* object = IsSchemaSync(replication->GetConfig()) && desiredState == TReplication::EState::Ready
+            && !AppData()->FeatureFlags.GetEnableTopicSchemaReplication()
             ? replication->GetSchemaSync().FindByTargetId(targetId) : nullptr;
         return CreateDstTopicAlterer(ctx.SelfID, replication->GetSchemeShardId(),
             replication->GetId(), target->GetId(), target->GetDstPathId(), desiredState, std::move(topicMirror),

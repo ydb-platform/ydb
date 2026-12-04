@@ -355,6 +355,49 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         UNIT_ASSERT_VALUES_EQUAL(env.ReadTopic(env.Destination, DstTopic, 1), (TVector<TString>{"a"}));
     }
 
+    static NTestHelpers::TFeatureFlags TopicSchemaReplicationFlags() {
+        auto flags = TSchemaSyncEnv::TopicFlags();
+        flags.FeatureFlags.SetEnableTopicSchemaReplication(true);
+        return flags;
+    }
+
+    Y_UNIT_TEST(TopicSchemaReplicationOwnsPartitionIncrease) {
+        TTopicSyncEnv env({"CREATE TOPIC `/Root/src/topic`;"}, TopicSchemaReplicationFlags());
+        env.WriteTopic(env.Source, SrcTopic, {"a"});
+        env.WaitMirrored({"a"});
+
+        env.SetPartitions(SrcTopic, 3);
+        env.WriteTopic(env.Source, SrcTopic, {"p2-a"}, 2);
+        env.WaitFor([&] { return env.PartitionCount(env.Destination, DstTopic) == 3; }, "destination partitions");
+        env.WaitFor([&] { return env.EndOffset(env.Destination, DstTopic, 2) == 1u; }, "new partition mirrored");
+        const auto desc = env.Describe();
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        env.CheckOneTopicTarget();
+    }
+
+    Y_UNIT_TEST(TopicSchemaReplicationKeepsAutoPartitionedTopicFollowed) {
+        TTopicSyncEnv env({"CREATE TOPIC `/Root/src/topic`;"}, TopicSchemaReplicationFlags());
+        env.WriteTopic(env.Source, SrcTopic, {"a"});
+        env.WaitMirrored({"a"});
+
+        env.AlterTopic(env.Source, SrcTopic, NYdb::NTopic::TAlterTopicSettings()
+            .BeginAlterPartitioningSettings()
+                .MaxActivePartitions(4)
+                .BeginAlterAutoPartitioningSettings()
+                    .Strategy(NYdb::NTopic::EAutoPartitioningStrategy::ScaleUp)
+                .EndAlterAutoPartitioningSettings()
+            .EndAlterTopicPartitioningSettings());
+
+        env.WaitRound();
+        env.WaitRound();
+        env.WriteTopic(env.Source, SrcTopic, {"b"});
+        env.WaitMirrored({"a", "b"});
+        const auto desc = env.Describe();
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT(!env.ReplicationIssue().Contains("Source topic cannot be followed"));
+        env.CheckOneTopicTarget();
+    }
+
     Y_UNIT_TEST(RestartDuringPartitionAlterConverges) {
         TTopicSyncEnv env({"CREATE TOPIC `/Root/src/topic`;"});
         env.WriteTopic(env.Source, SrcTopic, {"a"});

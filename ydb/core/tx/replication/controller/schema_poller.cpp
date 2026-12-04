@@ -8,6 +8,7 @@
 #include "topic_mirror.h"
 #include "util.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/core/util/backoff.h>
@@ -331,7 +332,10 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 {"reason", error});
             auto& topic = Result->Objects[req->ObjectIdx];
             if (Known.contains(std::make_pair(topic.SrcPath, topic.Identity))) {
-                topic.Issue = error;
+                // PQ carries splits and partition changes of a followed topic itself.
+                if (!AppData()->FeatureFlags.GetEnableTopicSchemaReplication()) {
+                    topic.Issue = error;
+                }
                 return MaybeDone();
             }
             // A known path is still checked: a topic where a table was is the table gone.

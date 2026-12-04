@@ -6,7 +6,8 @@
 #include <ydb/library/actors/core/event_local.h>
 
 #include <util/datetime/base.h>
-#include <util/generic/maybe.h>
+
+#include <optional>
 
 namespace NKikimr {
 
@@ -32,7 +33,7 @@ struct TVDiskLeaderElectionSettings {
 };
 
 NActors::IActor* CreateVDiskLeaderElectionParticipant(TIntrusivePtr<TBlobStorageGroupInfo> info,
-    TVDiskID selfVDiskId, TMaybe<NKikimrVDiskData::TElectionState> recoveredElection,
+    TVDiskID selfVDiskId, std::optional<NKikimrVDiskData::TElectionState> recoveredElection,
     const NActors::TActorId& skeleton, const NActors::TActorId& metadataActor, ui64 stateSeq,
     google::protobuf::Any state, TVDiskLeaderElectionSettings settings = {});
 

@@ -10,6 +10,8 @@
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <functional>
+#include <optional>
+#include <vector>
 
 namespace NKikimr {
 namespace {
@@ -49,7 +51,7 @@ void CheckRemovalReason(EVDiskLeaderRemovalReason actual, EVDiskLeaderRemovalRea
     UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(actual), static_cast<int>(expected));
 }
 
-TIntrusivePtr<TBlobStorageGroupInfo> MakeInfo(ui32 generation, const TVector<TActorId>& actors) {
+TIntrusivePtr<TBlobStorageGroupInfo> MakeInfo(ui32 generation, const std::vector<TActorId>& actors) {
     TBlobStorageGroupInfo::TTopology topology(TBlobStorageGroupType::Erasure4Plus2Block, 1, 6, 1);
     TBlobStorageGroupInfo::TDynamicInfo dynamic(GroupId, generation);
     for (const auto& actor : actors) {
@@ -67,7 +69,7 @@ TElectionState MakeElection(ui32 generation, ui64 term, ui32 votedFor, ui64 runG
     state.SetGroupId(GroupId.GetRawId());
     state.SetGroupGeneration(generation);
     state.SetCurrentTerm(term);
-    auto info = MakeInfo(generation, TVector<TActorId>(6));
+    auto info = MakeInfo(generation, std::vector<TActorId>(6));
     VDiskIDFromVDiskID(info->GetVDiskId(votedFor), state.MutableVotedFor());
     state.SetCandidateRunGuid(runGuid);
     return state;
@@ -75,11 +77,11 @@ TElectionState MakeElection(ui32 generation, ui64 term, ui32 votedFor, ui64 runG
 
 struct TParticipantFixture {
     TTestActorRuntime Runtime;
-    TVector<TActorId> ServiceIds;
-    TVector<TActorId> RemoteParticipants;
-    TVector<TActorId> PeerActors = TVector<TActorId>(6);
-    TVector<ui64> PeerEpochs = TVector<ui64>(6, 0);
-    TVector<ui64> ConnectionCookies = TVector<ui64>(6, 0);
+    std::vector<TActorId> ServiceIds;
+    std::vector<TActorId> RemoteParticipants;
+    std::vector<TActorId> PeerActors = std::vector<TActorId>(6);
+    std::vector<ui64> PeerEpochs = std::vector<ui64>(6, 0);
+    std::vector<ui64> ConnectionCookies = std::vector<ui64>(6, 0);
     TIntrusivePtr<TBlobStorageGroupInfo> Info;
     TActorId Skeleton;
     TActorId Metadata;
@@ -87,7 +89,7 @@ struct TParticipantFixture {
     ui64 ParticipantRunGuid = 0;
     NKikimrBlobStorage::TEvVDiskLeaderElectionHello LastHello;
 
-    explicit TParticipantFixture(TMaybe<TElectionState> recovered = Nothing(), ui32 generation = 2,
+    explicit TParticipantFixture(std::optional<TElectionState> recovered = std::nullopt, ui32 generation = 2,
             NKikimrBlobStorage::EVDiskStatus status = NKikimrBlobStorage::EVDiskStatus::READY) {
         Runtime.Initialize(TAppPrepare().Unwrap());
         Runtime.SetScheduledEventFilter([](TTestActorRuntimeBase&, TAutoPtr<IEventHandle>&, TDuration, TInstant&) {
@@ -118,7 +120,7 @@ struct TParticipantFixture {
         return 1000 + orderNumber;
     }
 
-    TActorId RegisterParticipant(const TVDiskID& selfVDiskId, TMaybe<TElectionState> recovered,
+    TActorId RegisterParticipant(const TVDiskID& selfVDiskId, std::optional<TElectionState> recovered,
             const TActorId& skeleton, const TActorId& metadata, google::protobuf::Any state) {
         const auto participant = Runtime.Register(CreateVDiskLeaderElectionParticipant(Info, selfVDiskId,
             std::move(recovered), skeleton, metadata, InitialStateSeq, std::move(state), Settings()));
@@ -382,7 +384,7 @@ struct TParticipantFixture {
         return event;
     }
 
-    void CheckSelfElection(const TVector<ui32>& voters) {
+    void CheckSelfElection(const std::vector<ui32>& voters) {
         auto elected = GrabLeader();
         UNIT_ASSERT(elected->Get()->LeaderId == Info->GetVDiskId(0));
         UNIT_ASSERT_VALUES_EQUAL(elected->Get()->Term, 1u);
@@ -410,14 +412,14 @@ struct TParticipantFixture {
         }
     }
 
-    void ElectSelf(const TVector<ui32>& voters = {1, 2, 3}) {
+    void ElectSelf(const std::vector<ui32>& voters = {1, 2, 3}) {
         for (ui32 voter : voters) {
             Connect(voter);
         }
         AdvanceElection();
         auto commit = GrabMetadata();
         CompleteMetadata(commit);
-        TVector<TRequestVote::TPtr> requests;
+        std::vector<TRequestVote::TPtr> requests;
         for (ui32 voter : voters) {
             requests.push_back(GrabOutboundVote(voter));
         }
@@ -428,7 +430,7 @@ struct TParticipantFixture {
     }
 
     std::unique_ptr<THeartbeat> MakeRemoteHeartbeat(ui32 source, ui32 target, ui64 term, ui64 leaderRunGuid,
-            ui64 cookie, ui64 heartbeatSeq, ui64 quorumEpoch, const TVector<ui32>& connected, bool hasQuorum) const {
+            ui64 cookie, ui64 heartbeatSeq, ui64 quorumEpoch, const std::vector<ui32>& connected, bool hasQuorum) const {
         auto request = std::make_unique<THeartbeat>();
         auto& record = request->Record;
         record.SetProtocolVersion(VDiskLeaderElectionProtocolVersion);
@@ -757,7 +759,7 @@ Y_UNIT_TEST(CompetingSameTermCandidatesCannotBothWin) {
     TParticipantFixture fixture;
     const auto secondSkeleton = fixture.Runtime.AllocateEdgeActor();
     const auto secondMetadata = fixture.Runtime.AllocateEdgeActor();
-    const auto second = fixture.RegisterParticipant(fixture.Info->GetVDiskId(2), Nothing(), secondSkeleton,
+    const auto second = fixture.RegisterParticipant(fixture.Info->GetVDiskId(2), std::nullopt, secondSkeleton,
         secondMetadata, MakeState(NKikimrBlobStorage::EVDiskStatus::READY));
 
     fixture.AdvanceElection();
@@ -879,11 +881,11 @@ Y_UNIT_TEST(HeartbeatResultAddsPeerAndTrueToTrueChangesPreserveLeadership) {
 Y_UNIT_TEST(OneBroadcastBehindHeartbeatResultsRenewLeases) {
     TParticipantFixture fixture;
     fixture.ElectSelf();
-    TVector<THeartbeat::TPtr> previous(6);
+    std::vector<THeartbeat::TPtr> previous(6);
 
     for (ui32 round = 0; round != 4; ++round) {
         fixture.AdvanceHeartbeat();
-        TVector<THeartbeat::TPtr> current(6);
+        std::vector<THeartbeat::TPtr> current(6);
         for (ui32 orderNumber : {1, 2, 3}) {
             current[orderNumber] = fixture.GrabHeartbeat(orderNumber);
         }
@@ -910,7 +912,7 @@ Y_UNIT_TEST(MembershipBurstKeepsHeartbeatRepliesWithinLease) {
     fixture.Connect(5);
     fixture.AdvanceHeartbeat();
 
-    TVector<THeartbeat::TPtr> earliest(6);
+    std::vector<THeartbeat::TPtr> earliest(6);
     for (ui32 orderNumber : {1, 2, 3, 4, 5}) {
         earliest[orderNumber] = fixture.GrabHeartbeat(orderNumber);
     }
@@ -1006,7 +1008,7 @@ Y_UNIT_TEST(RemoteLeaderPropagatesNewerQuorumEpochs) {
     TParticipantFixture fixture;
     const auto skeleton = fixture.Runtime.AllocateEdgeActor();
     const auto metadata = fixture.Runtime.AllocateEdgeActor();
-    const auto participant = fixture.RegisterParticipant(fixture.Info->GetVDiskId(5), Nothing(), skeleton,
+    const auto participant = fixture.RegisterParticipant(fixture.Info->GetVDiskId(5), std::nullopt, skeleton,
         metadata, MakeState(NKikimrBlobStorage::EVDiskStatus::READY));
     fixture.AcceptRemoteLeader(1, 5, 3, 3001, 4, participant, skeleton, metadata, 700);
 
@@ -1236,7 +1238,7 @@ Y_UNIT_TEST(GenerationChangeRemovesRemoteLeaderBeforeReset) {
 }
 
 Y_UNIT_TEST(IneligibleStateRejectsVotesAndDoesNotCampaign) {
-    TParticipantFixture fixture(Nothing(), 2, NKikimrBlobStorage::EVDiskStatus::INIT_PENDING);
+    TParticipantFixture fixture(std::nullopt, 2, NKikimrBlobStorage::EVDiskStatus::INIT_PENDING);
     fixture.SendRequest(fixture.MakeRequest(1, 1, TParticipantFixture::RemoteRunGuid(1), 91), 1, 101);
     auto result = fixture.GrabVoteResult(1);
     UNIT_ASSERT(!result->Get()->Record.GetVoteGranted());

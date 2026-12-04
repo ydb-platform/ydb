@@ -3,6 +3,8 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <vector>
+
 namespace NKikimr {
 namespace {
 
@@ -36,7 +38,7 @@ void Elect(TVDiskLeaderState& state, const TVDiskID& leaderId = SelfVDiskId, ui6
     state.Handle(TEvVDiskLeaderElected(leaderId, term, leaderRunGuid));
 }
 
-void ChangeQuorum(TVDiskLeaderState& state, ui64 epoch, TVector<TVDiskID> connected, bool hasQuorum,
+void ChangeQuorum(TVDiskLeaderState& state, ui64 epoch, std::vector<TVDiskID> connected, bool hasQuorum,
         const TVDiskID& leaderId = SelfVDiskId, ui64 term = 3, ui64 leaderRunGuid = 100) {
     state.Handle(TEvVDiskLeaderQuorumChanged(leaderId, term, leaderRunGuid, epoch, std::move(connected), hasQuorum));
 }

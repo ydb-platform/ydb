@@ -3,16 +3,15 @@
 #include <ydb/core/base/blobstorage.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_log_context.h>
 
-#include <util/generic/maybe.h>
-
+#include <optional>
 #include <utility>
 
 namespace NKikimr {
 
 struct TEvCommitVDiskMetadata : public TEventLocal<TEvCommitVDiskMetadata, TEvBlobStorage::EvCommitVDiskMetadata> {
-    TMaybe<NKikimrVDiskData::TElectionState> ElectionState;
+    std::optional<NKikimrVDiskData::TElectionState> ElectionState;
 
-    explicit TEvCommitVDiskMetadata(TMaybe<NKikimrVDiskData::TElectionState> electionState = Nothing())
+    explicit TEvCommitVDiskMetadata(std::optional<NKikimrVDiskData::TElectionState> electionState = std::nullopt)
         : ElectionState(std::move(electionState))
     {}
 };

@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <tuple>
+#include <vector>
 
 namespace NKikimr {
 
@@ -30,7 +31,7 @@ struct TVDiskLeaderVDiskState {
 struct TVDiskLeaderStateSnapshot {
     std::optional<TVDiskLeaderToken> LeaderToken;
     ui64 QuorumEpoch = 0;
-    TVector<TVDiskID> ConnectedVDisks;
+    std::vector<TVDiskID> ConnectedVDisks;
     bool HasQuorum = false;
     THashMap<TVDiskIdShort, TVDiskLeaderVDiskState> VDiskStates;
 };

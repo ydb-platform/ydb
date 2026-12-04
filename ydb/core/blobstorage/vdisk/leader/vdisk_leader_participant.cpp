@@ -8,11 +8,12 @@
 #include <ydb/core/blobstorage/vdisk/metadata/metadata_actor.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
-#include <util/generic/deque.h>
 #include <util/random/random.h>
 
 #include <algorithm>
+#include <deque>
 #include <optional>
+#include <vector>
 
 namespace NKikimr {
 namespace {
@@ -64,7 +65,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         ui64 RemoteRunGuid = 0;
         ui64 ConnectionEpoch = 0;
         ui64 ConnectionCookie = 0;
-        TMaybe<ui64> RunGuidProbeAfterEpoch;
+        std::optional<ui64> RunGuidProbeAfterEpoch;
         TActorId IncomingActorId{};
         ui64 IncomingRunGuid = 0;
         ui64 IncomingConnectionEpoch = 0;
@@ -75,7 +76,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         ui64 StateSeq = 0;
         google::protobuf::Any State;
         TMonotonic LeaseDeadline;
-        TDeque<THeartbeatCorrelation> OutstandingHeartbeats;
+        std::deque<THeartbeatCorrelation> OutstandingHeartbeats;
     };
 
     struct TRemoteLeader {
@@ -114,9 +115,9 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
     const TActorId MetadataActor;
     const TVDiskLeaderElectionSettings Settings;
     const ui64 RunGuid;
-    TVector<TPeer> Peers;
+    std::vector<TPeer> Peers;
 
-    TMaybe<TElectionState> RecoveredElection;
+    std::optional<TElectionState> RecoveredElection;
     bool RecoveryOutstanding;
     bool RecoveryInvalid = false;
     bool GenerationDurable = false;
@@ -135,7 +136,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
     ui64 LeaderEpoch = 0;
     ui64 HeartbeatSeq = 0;
     ui64 LeaderQuorumEpoch = 0;
-    TVector<TVDiskID> LeaderConnectedVDisks;
+    std::vector<TVDiskID> LeaderConnectedVDisks;
     bool LeaderHasQuorum = false;
     std::optional<TRemoteLeader> RemoteLeader;
     std::optional<TRemoteLeader> RemovedRemoteLeader;
@@ -373,8 +374,8 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         ctx.Send(peer.ActorId, new TEvVDiskLeaderPeerSend(std::move(event)));
     }
 
-    TVector<TVDiskID> CollectLeaderConnectedVDisks() const {
-        TVector<TVDiskID> connected{SelfVDiskId};
+    std::vector<TVDiskID> CollectLeaderConnectedVDisks() const {
+        std::vector<TVDiskID> connected{SelfVDiskId};
         for (const auto& peer : Peers) {
             if (peer.LeaderConnected) {
                 connected.push_back(peer.VDiskId);
@@ -383,7 +384,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         return connected;
     }
 
-    bool CheckLeaderQuorum(const TVector<TVDiskID>& connected) const {
+    bool CheckLeaderQuorum(const std::vector<TVDiskID>& connected) const {
         TBlobStorageGroupInfo::TGroupVDisks disks(&Info->GetTopology());
         for (const auto& id : connected) {
             disks += TBlobStorageGroupInfo::TGroupVDisks(&Info->GetTopology(), id);
@@ -678,7 +679,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         }
         const auto& snapshot = record.GetQuorumSnapshot();
         if (RemoteLeader->QuorumEpoch < snapshot.GetQuorumEpoch()) {
-            TVector<TVDiskID> connected;
+            std::vector<TVDiskID> connected;
             connected.reserve(snapshot.ConnectedVDisksSize());
             for (const auto& id : snapshot.GetConnectedVDisks()) {
                 connected.push_back(VDiskIDFromVDiskID(id));
@@ -887,7 +888,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
                 peer->IncomingConnectionCookie = 0;
             }
             peer->IncomingRunGuid = ev->Get()->RunGuid;
-            peer->RunGuidProbeAfterEpoch = Nothing();
+            peer->RunGuidProbeAfterEpoch = std::nullopt;
         } else if (peer->IncomingRunGuid && peer->IncomingRunGuid != ev->Get()->RunGuid) {
             peer->RunGuidProbeAfterEpoch = ev->Get()->ConnectionEpoch;
             ctx.Send(peer->ActorId, new TEvVDiskLeaderPeerReset(ev->Get()->ConnectionEpoch));
@@ -1150,7 +1151,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
             peer.RemoteRunGuid = 0;
             peer.ConnectionEpoch = 0;
             peer.ConnectionCookie = 0;
-            peer.RunGuidProbeAfterEpoch = Nothing();
+            peer.RunGuidProbeAfterEpoch = std::nullopt;
             peer.IncomingActorId = {};
             peer.IncomingRunGuid = 0;
             peer.IncomingConnectionEpoch = 0;
@@ -1200,7 +1201,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
 
 public:
     TVDiskLeaderElectionParticipant(TIntrusivePtr<TBlobStorageGroupInfo> info, TVDiskID selfVDiskId,
-            TMaybe<TElectionState> recoveredElection, const TActorId& skeleton, const TActorId& metadataActor,
+            std::optional<TElectionState> recoveredElection, const TActorId& skeleton, const TActorId& metadataActor,
             ui64 stateSeq, google::protobuf::Any state, TVDiskLeaderElectionSettings settings)
         : TActorBootstrapped<TVDiskLeaderElectionParticipant>("VDISK_LEADER_ELECTION")
         , Info(std::move(info))
@@ -1249,7 +1250,7 @@ public:
 } // namespace
 
 IActor* CreateVDiskLeaderElectionParticipant(TIntrusivePtr<TBlobStorageGroupInfo> info,
-        TVDiskID selfVDiskId, TMaybe<TElectionState> recoveredElection, const TActorId& skeleton,
+        TVDiskID selfVDiskId, std::optional<TElectionState> recoveredElection, const TActorId& skeleton,
         const TActorId& metadataActor, ui64 stateSeq, google::protobuf::Any state,
         TVDiskLeaderElectionSettings settings) {
     return new TVDiskLeaderElectionParticipant(std::move(info), selfVDiskId, std::move(recoveredElection),

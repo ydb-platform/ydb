@@ -6,9 +6,8 @@
 
 #include <google/protobuf/any.pb.h>
 
-#include <util/generic/vector.h>
-
 #include <utility>
+#include <vector>
 
 namespace NKikimr {
 
@@ -73,11 +72,11 @@ struct TEvVDiskLeaderQuorumChanged : TEventLocal<TEvVDiskLeaderQuorumChanged,
     ui64 Term;
     ui64 LeaderRunGuid;
     ui64 QuorumEpoch;
-    TVector<TVDiskID> ConnectedVDisks;
+    std::vector<TVDiskID> ConnectedVDisks;
     bool HasQuorum;
 
     TEvVDiskLeaderQuorumChanged(const TVDiskID& leaderId, ui64 term, ui64 leaderRunGuid,
-            ui64 quorumEpoch, TVector<TVDiskID> connectedVDisks, bool hasQuorum)
+            ui64 quorumEpoch, std::vector<TVDiskID> connectedVDisks, bool hasQuorum)
         : LeaderId(leaderId)
         , Term(term)
         , LeaderRunGuid(leaderRunGuid)

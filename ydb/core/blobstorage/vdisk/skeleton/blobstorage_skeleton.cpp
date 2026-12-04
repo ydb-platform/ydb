@@ -68,6 +68,8 @@
 #include <util/generic/intrlist.h>
 #include <util/generic/scope.h>
 
+#include <optional>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BS_SKELETON
 
 using namespace NKikimrServices;
@@ -2709,7 +2711,7 @@ namespace NKikimr {
                 google::protobuf::Any state;
                 state.PackFrom(operatingState);
                 LeaderParticipantId = ctx.Register(CreateVDiskLeaderElectionParticipant(GInfo, SelfVDiskId,
-                    std::exchange(RecoveredElection, Nothing()), SelfId(), MetadataActorId, LeaderStateSeq,
+                    std::exchange(RecoveredElection, std::nullopt), SelfId(), MetadataActorId, LeaderStateSeq,
                     std::move(state)));
                 ActiveActors.Insert(LeaderParticipantId, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
             }
@@ -4110,7 +4112,7 @@ namespace NKikimr {
         TVDiskID SelfVDiskId;
         TVDiskLeaderState LeaderState;
         TActorId LeaderParticipantId;
-        TMaybe<NKikimrVDiskData::TElectionState> RecoveredElection;
+        std::optional<NKikimrVDiskData::TElectionState> RecoveredElection;
         NKikimrBlobStorage::EVDiskStatus CurrentVDiskStatus = NKikimrBlobStorage::INIT_PENDING;
         ui64 LeaderStateSeq = 1;
         ::NMonitoring::TDynamicCounters::TCounterPtr LeaderRole;

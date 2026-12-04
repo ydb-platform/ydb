@@ -3,8 +3,8 @@
 #include <ydb/core/blobstorage/vdisk/common/blobstorage_dblogcutter.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk.h>
 
-#include <util/generic/deque.h>
-
+#include <deque>
+#include <optional>
 #include <utility>
 
 namespace NKikimr {
@@ -16,13 +16,13 @@ class TMetadataActor : public TActor<TMetadataActor> {
     struct TPendingCommit {
         TActorId Sender;
         ui64 Cookie;
-        TMaybe<NKikimrVDiskData::TElectionState> ElectionState;
+        std::optional<NKikimrVDiskData::TElectionState> ElectionState;
     };
 
     ui64 CurEntryPointLsn = 0;
-    TDeque<TPendingCommit> PendingCommits;
+    std::deque<TPendingCommit> PendingCommits;
     bool CommitInFlight = false;
-    TMaybe<TPendingCommit> InFlightCommit;
+    std::optional<TPendingCommit> InFlightCommit;
 
     void WriteEntryPoint() {
         if (CommitInFlight) {
@@ -36,7 +36,7 @@ class TMetadataActor : public TActor<TMetadataActor> {
                 MetadataEntryPoint.MutableElection()->CopyFrom(*InFlightCommit->ElectionState);
             }
         } else {
-            InFlightCommit = Nothing();
+            InFlightCommit = std::nullopt;
         }
 
         NPDisk::TCommitRecord commitRecord;
@@ -74,7 +74,7 @@ class TMetadataActor : public TActor<TMetadataActor> {
         CHECK_PDISK_RESPONSE(LogCtx->VCtx, ev, TActivationContext::AsActorContext());
 
         CommitInFlight = false;
-        auto inFlightCommit = std::exchange(InFlightCommit, Nothing());
+        auto inFlightCommit = std::exchange(InFlightCommit, std::nullopt);
 
         if (ev->Get()->Status == NKikimrProto::OK) {
             CurEntryPointLsn = ev->Get()->Results.back().Lsn;

@@ -3,7 +3,8 @@
 #include <ydb/core/blobstorage/vdisk/leader/vdisk_leader_events.h>
 #include <ydb/core/blobstorage/vdisk/leader/vdisk_leader_state.h>
 
-#include <util/generic/hash_set.h>
+#include <unordered_set>
+#include <vector>
 
 namespace NKikimr {
 namespace {
@@ -77,8 +78,8 @@ public:
         return {};
     }
 
-    TVector<TLeaderSnapshot> GetSnapshots(const THashSet<ui32>& skipped = {}) {
-        TVector<TLeaderSnapshot> result;
+    std::vector<TLeaderSnapshot> GetSnapshots(const std::unordered_set<ui32>& skipped = {}) {
+        std::vector<TLeaderSnapshot> result;
         for (ui32 i = 0; i != Info->GetTotalVDisksNum(); ++i) {
             if (!skipped.contains(i) && !StoppedNodes.contains(Info->GetActorId(i).NodeId())) {
                 result.push_back(GetSnapshot(i));
@@ -87,7 +88,7 @@ public:
         return result;
     }
 
-    std::optional<TVDiskLeaderToken> WaitForLeader(const THashSet<ui32>& skipped = {}) {
+    std::optional<TVDiskLeaderToken> WaitForLeader(const std::unordered_set<ui32>& skipped = {}) {
         std::optional<TVDiskLeaderToken> leader;
         WaitUntil([&] {
             leader.reset();
@@ -268,7 +269,7 @@ public:
 
     TEnvironmentSetup Env;
     TIntrusivePtr<TBlobStorageGroupInfo> Info;
-    THashSet<ui32> StoppedNodes;
+    std::unordered_set<ui32> StoppedNodes;
     std::unique_ptr<IEventHandle> CapturedHeartbeat;
 
 private:
@@ -407,7 +408,7 @@ Y_UNIT_TEST(FollowerRejoinAndRequiredPeerLoss) {
     test.Start(follower);
     test.WaitForPeerState(leaderOrder, follower, true);
 
-    THashSet<ui32> stopped{follower};
+    std::unordered_set<ui32> stopped{follower};
     test.Stop(follower);
     while (stopped.size() != 3) {
         const ui32 order = test.GetFollowerOrder(leaderOrder);
@@ -483,7 +484,7 @@ Y_UNIT_TEST(Mirror3dcRealmChangeUsesCurrentGroupInfo) {
 
     auto next = test.MakeNextGeneration(0);
     test.SendGeneration(next);
-    THashSet<ui32> excluded;
+    std::unordered_set<ui32> excluded;
     for (ui32 i = 0; i != next->GetTotalVDisksNum(); ++i) {
         if (next->GetVDiskId(i).FailRealm == 0) {
             excluded.insert(i);
@@ -555,7 +556,7 @@ Y_UNIT_TEST(DisabledAndIncapablePeersReceiveNoElectionWireEvents) {
 
 Y_UNIT_TEST(PersistedVoteRejectsConflictingSameTermRequestAfterRestart) {
     const ui32 targetNode = 2;
-    TVector<NKikimrBlobStorage::TEvVDiskLeaderElectionRequestVote> requests;
+    std::vector<NKikimrBlobStorage::TEvVDiskLeaderElectionRequestVote> requests;
     std::optional<NKikimrBlobStorage::TEvVDiskLeaderElectionRequestVote> savedRequest;
     std::optional<ui64> crashLsn;
     bool crashObserved = false;

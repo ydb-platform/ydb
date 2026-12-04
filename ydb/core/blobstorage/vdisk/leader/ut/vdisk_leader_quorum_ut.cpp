@@ -3,6 +3,7 @@
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <algorithm>
+#include <vector>
 
 namespace NKikimr {
 namespace {
@@ -47,7 +48,7 @@ ui32 CountEligibleVotes(const TBlobStorageGroupInfo& info, const TGroupVDisks& d
     return votes;
 }
 
-void CheckPairwiseIntersections(const TVector<ui64>& accepted, EMirror3dcGroupState state, ui32 numFailDomains) {
+void CheckPairwiseIntersections(const std::vector<ui64>& accepted, EMirror3dcGroupState state, ui32 numFailDomains) {
     for (size_t i = 0; i < accepted.size(); ++i) {
         for (size_t j = i + 1; j < accepted.size(); ++j) {
             UNIT_ASSERT_C(accepted[i] & accepted[j],
@@ -62,7 +63,7 @@ void CheckMirrorConfiguration(EMirror3dcGroupState state, const TMirror3dcFailRe
     const auto info = MakeMirrorInfo(state, realms, numFailDomains);
     const ui32 total = info.GetTotalVDisksNum();
     const ui64 fullMask = (1ULL << total) - 1;
-    TVector<ui64> accepted;
+    std::vector<ui64> accepted;
     for (ui64 mask = 0; mask <= fullMask; ++mask) {
         const auto disks = MakeDisks(info, mask);
         ui32 eligible = 0;
@@ -98,7 +99,7 @@ Y_UNIT_TEST(OrdinaryErasuresRequireStorageQuorumAndMajority) {
         const TBlobStorageGroupInfo info(erasure);
         const ui32 total = info.GetTotalVDisksNum();
         const ui64 fullMask = (1ULL << total) - 1;
-        TVector<ui64> accepted;
+        std::vector<ui64> accepted;
         for (ui64 mask = 0; mask <= fullMask; ++mask) {
             const auto disks = MakeDisks(info, mask);
             const bool expected = info.GetTopology().GetQuorumChecker().CheckQuorumForGroup(disks)
@@ -135,7 +136,7 @@ Y_UNIT_TEST(Normal3x4FullSyncQuorumsHaveStrictMajority) {
     const ui32 total = info.GetTotalVDisksNum();
     const ui64 fullMask = (1ULL << total) - 1;
     ui32 minimalSize = total + 1;
-    TVector<ui64> storageQuorums;
+    std::vector<ui64> storageQuorums;
     for (ui64 mask = 0; mask <= fullMask; ++mask) {
         const auto disks = MakeDisks(info, mask);
         if (!TMirror3dcWriteQuorumChecker::CheckQuorumForFullSync(info, disks)) {

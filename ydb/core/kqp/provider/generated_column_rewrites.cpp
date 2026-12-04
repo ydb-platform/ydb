@@ -3,6 +3,7 @@
 #include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/core/yql_opt_utils.h>
 
+#include <util/generic/hash_set.h>
 #include <util/string/cast.h>
 
 namespace NYql {
@@ -10,10 +11,20 @@ namespace {
 
 using TStatus = IGraphTransformer::TStatus;
 
+constexpr TStringBuf GeneratedPrefix = "KqpGenerated";
 constexpr TStringBuf ChooseMembers = "KqpGeneratedChooseMembers";
+constexpr TStringBuf RemoveMembers = "KqpGeneratedRemoveMembers";
+constexpr TStringBuf ForceRemoveMembers = "KqpGeneratedForceRemoveMembers";
+constexpr TStringBuf RenameMembers = "KqpGeneratedRenameMembers";
+constexpr TStringBuf ForceRenameMembers = "KqpGeneratedForceRenameMembers";
 constexpr TStringBuf StructMembers = "KqpGeneratedStructMembers";
 constexpr TStringBuf GatherMembers = "KqpGeneratedGatherMembers";
 constexpr TStringBuf ListFromTuple = "KqpGeneratedListFromTuple";
+
+bool IsStructProjection(TStringBuf name) {
+    return name == ChooseMembers || name == RemoveMembers || name == ForceRemoveMembers
+        || name == RenameMembers || name == ForceRenameMembers;
+}
 
 bool IsAtom(const TAstNode& node, TStringBuf value) {
     return node.IsAtom() && node.GetContent() == value;
@@ -28,17 +39,11 @@ TStringBuf GeneratedBinding(const TAstNode& node) {
     if (!symbol.IsListOfSize(2) || !IsAtom(*symbol.GetChild(0), "quote")) {
         return {};
     }
-    if (IsAtom(*symbol.GetChild(1), "ChooseMembers")) {
-        return ChooseMembers;
-    }
-    if (IsAtom(*symbol.GetChild(1), "StructMembers")) {
-        return StructMembers;
-    }
-    if (IsAtom(*symbol.GetChild(1), "GatherMembers")) {
-        return GatherMembers;
-    }
-    if (IsAtom(*symbol.GetChild(1), "ListFromTuple")) {
-        return ListFromTuple;
+    for (const auto name : {ChooseMembers, RemoveMembers, ForceRemoveMembers, RenameMembers,
+                            ForceRenameMembers, StructMembers, GatherMembers, ListFromTuple}) {
+        if (IsAtom(*symbol.GetChild(1), name.SubStr(GeneratedPrefix.size()))) {
+            return name;
+        }
     }
     return {};
 }
@@ -53,8 +58,9 @@ TAstNode* RewriteBindings(TAstNode* node, TMemoryPool& pool) {
         const auto atom = [&](TStringBuf value) { return TAstNode::NewLiteralAtom(pos, value, pool); };
         auto* value = atom("value");
         auto* fields = atom("fields");
-        auto* args = name == ChooseMembers ? TAstNode::NewList(pos, pool, value, fields) : TAstNode::NewList(pos, pool, value);
-        auto* body = name == ChooseMembers ? TAstNode::NewList(pos, pool, atom(name), value, fields)
+        const bool hasFields = IsStructProjection(name);
+        auto* args = hasFields ? TAstNode::NewList(pos, pool, value, fields) : TAstNode::NewList(pos, pool, value);
+        auto* body = hasFields ? TAstNode::NewList(pos, pool, atom(name), value, fields)
             : TAstNode::NewList(pos, pool, atom(name), value);
         return TAstNode::NewList(pos, pool, atom("lambda"), TAstNode::Quote(pos, pool, args), body);
     }
@@ -115,35 +121,85 @@ TExprNode::TPtr MakeStructMemberList(const TExprNode::TPtr& input, const TTypeAn
     return ctx.NewCallable(pos, gather ? "AsList" : "List", std::move(items));
 }
 
-TExprNode::TPtr ChooseStructMembers(const TExprNode::TPtr& input, const TTypeAnnotationNode& type,
-    const TExprNode& fields, TExprContext& ctx)
+TExprNode::TPtr LiteralMemberName(const TExprNode& node, TStringBuf operation, TExprContext& ctx) {
+    if (node.IsCallable({"String", "Utf8"}) && node.ChildrenSize() == 1 && node.Head().IsAtom()) {
+        return node.HeadPtr();
+    }
+    ctx.AddError(TIssue(ctx.GetPosition(node.Pos()), TString(operation) + " expects a literal member name"));
+    return {};
+}
+
+TExprNode::TPtr MakeProjectedMember(const TExprNode::TPtr& input, const TExprNode::TPtr& source,
+    const TExprNode::TPtr& target, TExprContext& ctx)
 {
-    const auto pos = fields.Pos();
+    auto value = ctx.NewCallable(source->Pos(), "Member", {input, source});
+    return ctx.NewList(target->Pos(), {target, std::move(value)});
+}
+
+TExprNode::TPtr RenameStructMembers(const TExprNode::TPtr& input, const TStructExprType& type,
+    TConstArrayRef<TExprNode::TPtr> rules, TPositionHandle pos, TStringBuf operation, bool force, TExprContext& ctx)
+{
+    THashSet<TStringBuf> renamed;
+    TExprNode::TListType members;
+    for (const auto& rule : rules) {
+        if ((!rule->IsList() && !rule->IsCallable("AsTuple")) || rule->ChildrenSize() != 2) {
+            ctx.AddError(TIssue(ctx.GetPosition(rule->Pos()), TString(operation) + " expects pairs of literal member names"));
+            return {};
+        }
+        auto source = LiteralMemberName(rule->Head(), operation, ctx);
+        auto target = LiteralMemberName(rule->Tail(), operation, ctx);
+        if (!source || !target) {
+            return {};
+        }
+        if (force && !type.FindItem(source->Content())) {
+            continue;
+        }
+        renamed.insert(source->Content());
+        members.push_back(MakeProjectedMember(input, source, target, ctx));
+    }
+    for (const auto* field : type.GetItems()) {
+        if (!renamed.contains(field->GetName())) {
+            auto name = ctx.NewAtom(pos, field->GetName());
+            members.push_back(MakeProjectedMember(input, name, name, ctx));
+        }
+    }
+    return ctx.NewCallable(pos, "AsStruct", std::move(members));
+}
+
+TExprNode::TPtr ProjectStructMembers(const TExprNode::TPtr& input, const TTypeAnnotationNode& type,
+    const TExprNode& fields, TStringBuf projection, TExprContext& ctx)
+{
+    const auto operation = projection.SubStr(GeneratedPrefix.size());
     if (type.GetKind() != ETypeAnnotationKind::Struct) {
-        ctx.AddError(TIssue(ctx.GetPosition(input->Pos()), "ChooseMembers expects a struct"));
+        ctx.AddError(TIssue(ctx.GetPosition(input->Pos()), TString(operation) + " expects a struct"));
         return {};
     }
 
-    if (!fields.IsCallable({"AsList", "EmptyList", "List"})) {
-        ctx.AddError(TIssue(ctx.GetPosition(pos), "ChooseMembers in a generated column expects a literal list of member names"));
+    const auto pos = fields.Pos();
+    const bool rename = projection == RenameMembers || projection == ForceRenameMembers;
+    if (!fields.IsCallable({"AsList", "EmptyList", "List"}) || (fields.IsCallable("List") && !fields.ChildrenSize())) {
+        ctx.AddError(TIssue(ctx.GetPosition(pos), TString(operation) + " in a generated column expects a literal list of "
+            + (rename ? "rename pairs" : "member names")));
         return {};
+    }
+    const auto items = fields.Children().subspan(fields.IsCallable("List") ? 1U : 0U);
+    if (rename) {
+        return RenameStructMembers(input, *type.Cast<TStructExprType>(), items, pos, operation, projection == ForceRenameMembers, ctx);
     }
 
     TExprNode::TListType members;
-    members.reserve(fields.ChildrenSize());
-    const ui32 firstItem = fields.IsCallable("List") ? 1 : 0;
-    for (ui32 i = firstItem; i < fields.ChildrenSize(); ++i) {
-        const auto* field = fields.Child(i);
-        if (!field->IsCallable({"String", "Utf8"}) || field->ChildrenSize() != 1 || !field->Head().IsAtom()) {
-            ctx.AddError(TIssue(ctx.GetPosition(field->Pos()), "ChooseMembers expects a literal member name"));
+    members.reserve(items.size());
+    for (const auto& field : items) {
+        auto name = LiteralMemberName(*field, operation, ctx);
+        if (!name) {
             return {};
         }
-
-        auto name = field->HeadPtr();
-        auto value = ctx.NewCallable(pos, "Member", {input, name});
-        members.push_back(ctx.NewList(pos, {std::move(name), std::move(value)}));
+        members.push_back(projection == ChooseMembers ? MakeProjectedMember(input, name, name, ctx) : std::move(name));
     }
-    return ctx.NewCallable(pos, "AsStruct", std::move(members));
+    if (projection == ChooseMembers) {
+        return ctx.NewCallable(pos, "AsStruct", std::move(members));
+    }
+    return ctx.NewCallable(pos, operation, {input, ctx.NewList(pos, std::move(members))});
 }
 
 void AppendSortKey(const TExprNode::TPtr& directions, const TExprNode::TPtr& key,
@@ -213,15 +269,7 @@ TExprNode::TPtr MakeFirstWinsDict(const TExprNode& node, size_t firstPair, TExpr
         return ctx.NewLambda(pos, ctx.NewArguments(pos, {pair}), Nth(pos, pair, index, ctx));
     };
 
-    TStringBuf implementation = "Auto";
-    if (const auto* type = node.GetTypeAnn().Get(); type && type->GetKind() == ETypeAnnotationKind::Dict) {
-        const auto* key = type->Cast<TDictExprType>()->GetKeyType();
-        if (key->GetKind() == ETypeAnnotationKind::Optional && key->IsComparable()) {
-            // The fixed-key hash accumulator overwrites the payload for a null key.
-            implementation = "Sorted";
-        }
-    }
-    auto settings = ctx.NewList(pos, {ctx.NewAtom(pos, implementation), ctx.NewAtom(pos, "One")});
+    auto settings = ctx.NewList(pos, {ctx.NewAtom(pos, "Auto"), ctx.NewAtom(pos, "One")});
     return ctx.NewCallable(pos, "ToDict", {std::move(list), select(0), select(1), std::move(settings)});
 }
 
@@ -241,14 +289,14 @@ std::optional<TStatus> AnnotateGeneratedColumnBuiltin(const TExprNode& node, TEx
         return TStatus::Repeat;
     }
 
-    const bool choose = node.IsCallable(ChooseMembers);
+    const bool projection = node.IsCallable() && IsStructProjection(node.Content());
     const bool names = node.IsCallable(StructMembers);
     const bool gather = node.IsCallable(GatherMembers);
-    if (!choose && !names && !gather && !node.IsCallable(ListFromTuple)) {
+    if (!projection && !names && !gather && !node.IsCallable(ListFromTuple)) {
         return std::nullopt;
     }
 
-    if (node.ChildrenSize() != (choose ? 2 : 1) || !node.Head().GetTypeAnn()) {
+    if (node.ChildrenSize() != (projection ? 2 : 1) || !node.Head().GetTypeAnn()) {
         ctx.AddError(TIssue(ctx.GetPosition(node.Pos()), "Invalid arguments to generated column builtin"));
         return TStatus::Error;
     }
@@ -265,8 +313,8 @@ std::optional<TStatus> AnnotateGeneratedColumnBuiltin(const TExprNode& node, TEx
     }
 
     const auto expand = [&](const TExprNode::TPtr& value, const TTypeAnnotationNode& type) {
-        if (choose) {
-            return ChooseStructMembers(value, type, node.Tail(), ctx);
+        if (projection) {
+            return ProjectStructMembers(value, type, node.Tail(), node.Content(), ctx);
         }
         return gather ? MakeStructMemberList(value, type, true, ctx) : MakeTupleList(value, type, ctx);
     };

@@ -54,10 +54,10 @@ struct TFloatAggrMin: public TSimpleArithmeticBinary<TType, TType, TType, TFloat
 #ifndef MKQL_DISABLE_CODEGEN
     static Value* Gen(Value* left, Value* right, const TCodegenContext&, BasicBlock*& block)
     {
-        const auto ult = CmpInst::Create(Instruction::FCmp, FCmpInst::FCMP_ULT, left, right, "less", block);
-        const auto ord = CmpInst::Create(Instruction::FCmp, FCmpInst::FCMP_ORD, ConstantFP::get(left->getType(), 0.0), left, "ordered", block);
-        const auto both = BinaryOperator::CreateAnd(ult, ord, "and", block);
-        return SelectInst::Create(both, left, right, "min", block);
+        const auto less = CmpInst::Create(Instruction::FCmp, FCmpInst::FCMP_OLT, left, right, "less", block);
+        const auto rightNaN = CmpInst::Create(Instruction::FCmp, FCmpInst::FCMP_UNO, right, right, "right_nan", block);
+        const auto keepLeft = BinaryOperator::CreateOr(less, rightNaN, "keep_left", block);
+        return SelectInst::Create(keepLeft, left, right, "min", block);
     }
 #endif
 };

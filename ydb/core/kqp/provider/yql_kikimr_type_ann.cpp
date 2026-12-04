@@ -7,6 +7,7 @@
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/kqp/common/pg_policy/pg_policy.h>
+#include <ydb/core/kqp/query_data/kqp_query_data.h>
 
 #include <ydb/core/base/fulltext.h>
 #include <ydb/public/lib/scheme_types/scheme_type_id.h>
@@ -282,9 +283,12 @@ bool AnnotateGeneratedColumn(TExprNode::TPtr& lambda, TExprContext& ctx, TTypeAn
     bool disablePgCompatibility, TRowExpressionTypeChecks* typeChecks = nullptr, TStringBuf columnName = {})
 {
     const auto previousMode = typeCtx.GetDecimalConversionMode();
+    const bool requireImmutablePgCalls = typeCtx.RequireImmutablePgCalls;
     typeCtx.UpdateDecimalConversionMode(EDecimalConversionMode::WithCommonTypeFixup);
+    typeCtx.RequireImmutablePgCalls = true;
     Y_DEFER {
         typeCtx.UpdateDecimalConversionMode(previousMode);
+        typeCtx.RequireImmutablePgCalls = requireImmutablePgCalls;
     };
 
     auto annotate = [&](const TExprNode& node, TExprNode::TPtr& output, TExprContext& ctx)
@@ -407,7 +411,8 @@ IGraphTransformer::TStatus CompileGeneratedLambdas(TKikimrTableDescription& tabl
 
 IGraphTransformer::TStatus ValidateColumnExprType(const TKikimrColumnMetadata& column,
     const TTypeAnnotationNode& columnType, const TExprNode& lambda, TExprContext& ctx,
-    TTypeAnnotationContext& typeCtx, bool disablePgCompatibility)
+    TTypeAnnotationContext& typeCtx, bool disablePgCompatibility,
+    const NKikimr::NMiniKQL::IFunctionRegistry* registry = nullptr)
 {
     const bool generated = column.DefaultExpression->IsGenerated();
     const TTypeAnnotationNode* exprType = lambda.GetTypeAnn();
@@ -442,7 +447,7 @@ IGraphTransformer::TStatus ValidateColumnExprType(const TKikimrColumnMetadata& c
             {
                 return IGraphTransformer::TStatus::Error;
             }
-            if (!ReportGeneratedColumnDeterminism(CheckResolvedRowExpression(converted->Tail(), &typeCtx), column.Name, ctx)) {
+            if (!ReportGeneratedColumnDeterminism(CheckResolvedRowExpression(converted->Tail(), &typeCtx, registry), column.Name, ctx)) {
                 return IGraphTransformer::TStatus::Error;
             }
             exprType = converted->GetTypeAnn().Get();
@@ -1088,7 +1093,8 @@ namespace {
             }
 
             TRowExpressionTypeChecks typeChecks;
-            const auto finding = AnalyzeRowExpression(lambda->Tail(), lambda->Head().Head(), &typeCtx, &typeChecks);
+            const auto* registry = sessionCtx.Query().QueryData->HolderFactory().GetFunctionRegistry();
+            const auto finding = AnalyzeRowExpression(lambda->Tail(), lambda->Head().Head(), &typeCtx, &typeChecks, registry);
             if (!ReportGeneratedColumnDeterminism(finding, columnName, ctx)) {
                 return IGraphTransformer::TStatus::Error;
             }
@@ -1137,13 +1143,13 @@ namespace {
                 return IGraphTransformer::TStatus::Error;
             }
 
-            if (!ReportGeneratedColumnDeterminism(CheckResolvedRowExpression(lambda->Tail(), &typeCtx), columnName, ctx)) {
+            if (!ReportGeneratedColumnDeterminism(CheckResolvedRowExpression(lambda->Tail(), &typeCtx, registry), columnName, ctx)) {
                 return IGraphTransformer::TStatus::Error;
             }
 
             const auto* columnAnnType = columnTuple.Item(1).Ref().GetTypeAnn()->Cast<TTypeExprType>()->GetType();
             if (auto status = ValidateColumnExprType(columnMeta, *columnAnnType, *lambda, ctx, typeCtx,
-                    sessionCtx.Config().FeatureFlags.GetDisablePgCompatibility());
+                    sessionCtx.Config().FeatureFlags.GetDisablePgCompatibility(), registry);
                 status != IGraphTransformer::TStatus::Ok)
             {
                 return status;

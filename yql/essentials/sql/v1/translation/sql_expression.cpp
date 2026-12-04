@@ -2003,7 +2003,9 @@ TNodeResult TSqlExpression::SubExpr(const TRule_xor_subexpr& node, const TTraili
                     auto list = new TAstListNodeImpl(pos, {escapedPattern, optionsApply});
                     auto runConfig = new TAstListNodeImpl(pos, {new TAstAtomNodeImpl(pos, "quote", 0), list});
 
-                    const TNodePtr matcher = new TCallNodeImpl(pos, "AssumeStrict", {BuildUdf(Ctx_, pos, "Re2", "Match", {runConfig})});
+                    const auto* matcherName = Ctx_.Settings.Flags.contains("GeneratedColumnExpression")
+                        ? "MatchWithValidation" : "Match";
+                    const TNodePtr matcher = new TCallNodeImpl(pos, "AssumeStrict", {BuildUdf(Ctx_, pos, "Re2", matcherName, {runConfig})});
                     isMatch = new TCallNodeImpl(pos, "Apply", {matcher, *res});
 
                     bool isUtf8 = false;

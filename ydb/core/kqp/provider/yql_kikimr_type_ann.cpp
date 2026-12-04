@@ -33,6 +33,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <type_traits>
 
 namespace NYql {
 namespace {
@@ -1226,11 +1227,20 @@ public:
     }
 
 private:
-    static bool ParseDataPlacementSettings(TCoNameValueTupleList settings, TDataPlacementSettings& result,
+    template <typename TSettings>
+    static bool ParseDataPlacementSettings(TCoNameValueTupleList settings, TSettings& result,
         TStringBuf entity, TExprContext& ctx)
     {
         for (auto setting : settings) {
             const auto name = setting.Name().Value();
+            if constexpr (std::is_same_v<TSettings, TTier>) {
+                if (name == "key_index_in_descriptor" || name == "group_indexes_in_descriptor") {
+                    auto& target = name == "key_index_in_descriptor"
+                        ? result.KeyIndexInDescriptor : result.GroupIndexesInDescriptor;
+                    target = FromString<bool>(setting.Value().Cast<TCoBool>().Literal().Value());
+                    continue;
+                }
+            }
             if (name == "name") {
                 result.Name = TString(setting.Value().Cast<TCoAtom>().Value());
             } else if (name == "data") {

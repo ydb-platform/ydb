@@ -211,8 +211,10 @@ protected:
     TMaybe<TColumnSchema> ColumnSchemaImpl(const TRule_column_schema& node);
     bool CreateTableEntry(const TRule_create_table_entry& node, TCreateTableParameters& params, bool isCreateTableAs);
 
-    bool FillDataPlacementSettingsEntry(const TRule_family_settings_entry& settingNode, TDataPlacementSettingsEntry& storage);
-    bool FillDataPlacementSettings(const TRule_family_settings& settingsNode, TDataPlacementSettingsEntry& storage);
+    bool FillDataPlacementSettingsEntry(const TRule_family_settings_entry& settingNode, TDataPlacementSettingsEntry& storage,
+        bool isTier);
+    bool FillDataPlacementSettings(const TRule_family_settings& settingsNode, TDataPlacementSettingsEntry& storage,
+        bool isTier = false);
     bool CreateTableSettings(const TRule_with_table_settings& settingsNode, TCreateTableParameters& params);
     bool StoreTableSettingsEntry(const TIdentifier& id, const TRule_table_setting_value* value, TTableSettings& settings,
                                  ETableType tableType, bool alter, bool reset);
@@ -330,6 +332,7 @@ TNodePtr LiteralNumber(TContext& ctx, const TRule_integer& node);
 
 bool StoreString(const TRule_family_setting_value& from, TNodePtr& to, TContext& ctx);
 bool StoreInt(const TRule_family_setting_value& from, TNodePtr& to, TContext& ctx);
+bool StoreBool(const TRule_family_setting_value& from, TNodePtr& to, TContext& ctx);
 bool StoreString(const TRule_table_setting_value& from, TDeferredAtom& to, TContext& ctx, const TString& errorPrefix = {});
 bool StoreStringOrInt(const TNodePtr& from, NYql::TResetableSetting<TNodePtr, void>& to);
 

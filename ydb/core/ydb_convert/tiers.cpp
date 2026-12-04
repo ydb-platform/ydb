@@ -44,6 +44,12 @@ bool ApplyCreateTableTierSettings(
         if (defaultTier->HasColumnCacheMode()) {
             family.ClearColumnCacheMode();
         }
+        if (defaultTier->HasKeyIndexInDescriptor()) {
+            family.ClearKeyIndexInDescriptor();
+        }
+        if (defaultTier->HasGroupIndexesInDescriptor()) {
+            family.ClearGroupIndexesInDescriptor();
+        }
         if (defaultTier->GetStorageConfig().HasData()
             && family.HasStorageConfig() && family.GetStorageConfig().HasData()) {
             auto* data = family.MutableStorageConfig()->MutableData();

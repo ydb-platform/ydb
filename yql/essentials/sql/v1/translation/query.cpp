@@ -181,6 +181,12 @@ INode::TPtr CreateDataPlacementSettingsDesc(const TDataPlacementSettingsEntry& s
     if (storage.CacheMode) {
         description = node.L(description, node.Q(node.Y(node.Q("cache_mode"), storage.CacheMode)));
     }
+    if (storage.KeyIndexInDescriptor) {
+        description = node.L(description, node.Q(node.Y(node.Q("key_index_in_descriptor"), storage.KeyIndexInDescriptor)));
+    }
+    if (storage.GroupIndexesInDescriptor) {
+        description = node.L(description, node.Q(node.Y(node.Q("group_indexes_in_descriptor"), storage.GroupIndexesInDescriptor)));
+    }
     return description;
 }
 

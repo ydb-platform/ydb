@@ -554,7 +554,10 @@ struct TDataPlacementSettings {
 
 struct TColumnFamily : TDataPlacementSettings {};
 
-struct TTier : TDataPlacementSettings {};
+struct TTier : TDataPlacementSettings {
+    TMaybe<bool> KeyIndexInDescriptor;
+    TMaybe<bool> GroupIndexesInDescriptor;
+};
 
 struct TTtlSettings {
     enum class EUnit: ui32 {

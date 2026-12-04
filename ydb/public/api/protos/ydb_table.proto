@@ -1036,6 +1036,13 @@ message Tier {
     // Only supported for ZSTD compression, with the same limits as column families.
     optional int32 compression_level = 4;
     CacheMode cache_mode = 5;
+
+    // Index placement defaults to true for a new cold tier. Omitted flags preserve
+    // their current values on ALTER. Both flags must be false for the default tier.
+    // Store the primary key index in the descriptor instead of the tier's data channel.
+    optional bool key_index_in_descriptor = 6;
+    // Store group indexes in the descriptor instead of their data channels.
+    optional bool group_indexes_in_descriptor = 7;
 }
 
 message PartitioningSettings {

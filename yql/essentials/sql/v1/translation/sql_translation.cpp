@@ -2050,7 +2050,21 @@ bool StoreInt(const TRule_family_setting_value& from, TNodePtr& to, TContext& ct
     return true;
 }
 
-bool TSqlTranslation::FillDataPlacementSettingsEntry(const TRule_family_settings_entry& settingNode, TDataPlacementSettingsEntry& storage) {
+bool StoreBool(const TRule_family_setting_value& from, TNodePtr& to, TContext& ctx) {
+    if (from.Alt_case() != TRule_family_setting_value::kAltFamilySettingValue3) {
+        return false;
+    }
+    const auto& node = from.GetAlt_family_setting_value3().GetRule_bool_value1();
+    const auto value = ParseBool(ctx, node);
+    if (!value) {
+        return false;
+    }
+    to = BuildLiteralBool(ctx.Position(node), *value);
+    return true;
+}
+
+bool TSqlTranslation::FillDataPlacementSettingsEntry(const TRule_family_settings_entry& settingNode,
+        TDataPlacementSettingsEntry& storage, bool isTier) {
     TIdentifier id = IdEx(settingNode.GetRule_an_id1(), *this);
     const TRule_family_setting_value& value = settingNode.GetRule_family_setting_value3();
     const auto name = to_lower(id.Name);
@@ -2074,6 +2088,12 @@ bool TSqlTranslation::FillDataPlacementSettingsEntry(const TRule_family_settings
             Ctx_.Error(value) << to_upper(id.Name) << " value should be a string literal";
             return false;
         }
+    } else if (isTier && (name == "key_index_in_descriptor" || name == "group_indexes_in_descriptor")) {
+        auto& target = name == "key_index_in_descriptor" ? storage.KeyIndexInDescriptor : storage.GroupIndexesInDescriptor;
+        if (!StoreBool(value, target, Ctx_)) {
+            Ctx_.Error(value) << to_upper(id.Name) << " value should be a boolean literal";
+            return false;
+        }
     } else {
         Ctx_.Error(id.Pos) << "Unknown table setting: " << id.Name;
         return false;
@@ -2081,15 +2101,16 @@ bool TSqlTranslation::FillDataPlacementSettingsEntry(const TRule_family_settings
     return true;
 }
 
-bool TSqlTranslation::FillDataPlacementSettings(const TRule_family_settings& settingsNode, TDataPlacementSettingsEntry& storage) {
+bool TSqlTranslation::FillDataPlacementSettings(const TRule_family_settings& settingsNode,
+        TDataPlacementSettingsEntry& storage, bool isTier) {
     // family_settings: LPAREN (family_settings_entry (COMMA family_settings_entry)*)? RPAREN;
     if (settingsNode.HasBlock2()) {
         auto& settings = settingsNode.GetBlock2();
-        if (!FillDataPlacementSettingsEntry(settings.GetRule_family_settings_entry1(), storage)) {
+        if (!FillDataPlacementSettingsEntry(settings.GetRule_family_settings_entry1(), storage, isTier)) {
             return false;
         }
         for (auto& block : settings.GetBlock2()) {
-            if (!FillDataPlacementSettingsEntry(block.GetRule_family_settings_entry2(), storage)) {
+            if (!FillDataPlacementSettingsEntry(block.GetRule_family_settings_entry2(), storage, isTier)) {
                 return false;
             }
         }
@@ -2260,7 +2281,7 @@ bool TSqlTranslation::CreateTableEntry(const TRule_create_table_entry& node, TCr
             }
             const auto& tierEntry = node.GetAlt_create_table_entry8().GetRule_tier_entry1();
             TTierEntry tier(IdEx(tierEntry.GetRule_an_id2(), *this));
-            if (!FillDataPlacementSettings(tierEntry.GetRule_family_settings3(), tier)) {
+            if (!FillDataPlacementSettings(tierEntry.GetRule_family_settings3(), tier, true)) {
                 return false;
             }
             params.Tiers.push_back(tier);

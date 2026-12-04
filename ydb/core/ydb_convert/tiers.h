@@ -57,6 +57,13 @@ namespace NKikimr {
                 }
             }
 
+            if (tierSettings.has_key_index_in_descriptor()) {
+                tier->SetKeyIndexInDescriptor(tierSettings.key_index_in_descriptor());
+            }
+            if (tierSettings.has_group_indexes_in_descriptor()) {
+                tier->SetGroupIndexesInDescriptor(tierSettings.group_indexes_in_descriptor());
+            }
+
             if (!NPrivate::ApplyFamilyCompressionSettings(tierSettings, tier, "tier", code, error)) {
                 return false;
             }

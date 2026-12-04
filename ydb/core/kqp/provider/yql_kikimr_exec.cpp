@@ -30,6 +30,8 @@
 #include <yql/essentials/public/issue/yql_issue.h>
 #include <yql/essentials/utils/log/log.h>
 
+#include <type_traits>
+
 namespace NYql {
 
 namespace {
@@ -4357,6 +4359,17 @@ private:
     {
         for (auto setting : settings) {
             const auto name = setting.Name().Value();
+            if constexpr (std::is_same_v<TProto, Ydb::Table::Tier>) {
+                if (name == "key_index_in_descriptor" || name == "group_indexes_in_descriptor") {
+                    const bool value = FromString<bool>(setting.Value().Cast<TCoBool>().Literal().Value());
+                    if (name == "key_index_in_descriptor") {
+                        proto->set_key_index_in_descriptor(value);
+                    } else {
+                        proto->set_group_indexes_in_descriptor(value);
+                    }
+                    continue;
+                }
+            }
             if (name == "name") {
                 proto->set_name(TString(setting.Value().Cast<TCoAtom>().Value()));
             } else if (name == "data") {

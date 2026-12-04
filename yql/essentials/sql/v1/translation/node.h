@@ -1298,6 +1298,8 @@ struct TDataPlacementSettingsEntry {
     TNodePtr Compression;
     TNodePtr CompressionLevel;
     TNodePtr CacheMode;
+    TNodePtr KeyIndexInDescriptor;
+    TNodePtr GroupIndexesInDescriptor;
 };
 
 struct TFamilyEntry : TDataPlacementSettingsEntry {

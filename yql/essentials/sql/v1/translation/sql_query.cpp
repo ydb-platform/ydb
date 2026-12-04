@@ -2306,7 +2306,7 @@ bool TSqlQuery::AlterTableAlterFamily(const TRule_alter_table_alter_column_famil
 
 bool TSqlQuery::AlterTableAddTier(const TRule_tier_entry& node, TAlterTableParameters& params) {
     TTierEntry tier(IdEx(node.GetRule_an_id2(), *this));
-    if (!FillDataPlacementSettings(node.GetRule_family_settings3(), tier)) {
+    if (!FillDataPlacementSettings(node.GetRule_family_settings3(), tier, true)) {
         return false;
     }
     params.AddTiers.push_back(tier);
@@ -2335,6 +2335,10 @@ bool TSqlQuery::AlterTableDataPlacementSetting(TDataPlacementSettingsEntry& entr
         target = &entry.CompressionLevel;
     } else if (name == "cache_mode") {
         target = &entry.CacheMode;
+    } else if (entity == "tier" && name == "key_index_in_descriptor") {
+        target = &entry.KeyIndexInDescriptor;
+    } else if (entity == "tier" && name == "group_indexes_in_descriptor") {
+        target = &entry.GroupIndexesInDescriptor;
     } else {
         Ctx_.Error() << "Unknown table setting: " << settingName.Name;
         return false;
@@ -2345,9 +2349,12 @@ bool TSqlQuery::AlterTableDataPlacementSetting(TDataPlacementSettingsEntry& entr
         return false;
     }
     const bool isInteger = name == "compression_level";
-    if (!(isInteger ? StoreInt(value, *target, Ctx_) : StoreString(value, *target, Ctx_))) {
+    const bool isBoolean = name == "key_index_in_descriptor" || name == "group_indexes_in_descriptor";
+    const bool stored = isInteger ? StoreInt(value, *target, Ctx_)
+        : isBoolean ? StoreBool(value, *target, Ctx_) : StoreString(value, *target, Ctx_);
+    if (!stored) {
         Ctx_.Error() << to_upper(settingName.Name) << " value should be "
-                     << (isInteger ? "an integer" : "a string literal");
+                     << (isInteger ? "an integer" : isBoolean ? "a boolean literal" : "a string literal");
         return false;
     }
     return true;

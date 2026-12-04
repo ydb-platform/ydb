@@ -25,6 +25,8 @@
 
 #include <util/generic/overloaded.h>
 
+#include <type_traits>
+
 namespace NKikimr::NKqp {
 
 using namespace NThreading;
@@ -166,6 +168,14 @@ bool ConvertDataPlacementSettingsToProto(const TSettings& settings, TProto* prot
             code = Ydb::StatusIds::BAD_REQUEST;
             error = TStringBuilder() << "Unknown cache mode '" << settings.CacheMode.GetRef() << "' for a " << entity;
             return false;
+        }
+    }
+    if constexpr (std::is_same_v<TSettings, NYql::TTier>) {
+        if (settings.KeyIndexInDescriptor.Defined()) {
+            proto->set_key_index_in_descriptor(settings.KeyIndexInDescriptor.GetRef());
+        }
+        if (settings.GroupIndexesInDescriptor.Defined()) {
+            proto->set_group_indexes_in_descriptor(settings.GroupIndexesInDescriptor.GetRef());
         }
     }
     return true;

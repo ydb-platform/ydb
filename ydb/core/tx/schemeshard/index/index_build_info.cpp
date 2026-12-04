@@ -29,10 +29,7 @@ bool TIndexBuildInfo::TColumnBuildInfo::FillAlterColumnDescription(NKikimrScheme
     column.SetType(NScheme::TypeName(typeInfo, typeMod));
     column.SetName(ColumnName);
     if (DefaultFromExpression) {
-        auto* expression = column.MutableDefaultFromExpression();
-        *expression = *DefaultFromExpression;
-        // Keep the compilation option scoped to the build scan.
-        expression->ClearAnsiInForEmptyOrNullableItemsCollections();
+        *column.MutableDefaultFromExpression() = *DefaultFromExpression;
     } else if (IsFromSequence()) {
         // Use the table-local leaf name, matching the create-table convention.
         column.SetDefaultFromSequence(DefaultFromSequence);

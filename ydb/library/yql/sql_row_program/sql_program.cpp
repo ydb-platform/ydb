@@ -139,8 +139,7 @@ class TSqlProgram final : public ISqlProgram {
     };
 
 public:
-    TSqlProgram(TString sql, TConstArrayRef<TSqlColumn> inputSchema, TConstArrayRef<TSqlColumn> outputSchema,
-        bool ansiInForEmptyOrNullableItemsCollections)
+    TSqlProgram(TString sql, TConstArrayRef<TSqlColumn> inputSchema, TConstArrayRef<TSqlColumn> outputSchema)
         : InputColumns(inputSchema.begin(), inputSchema.end())
     {
         Y_ENSURE(!outputSchema.empty(), "SQL row expression requires an output schema");
@@ -162,12 +161,7 @@ public:
         TProgramFactoryOptions options;
         options.SetLLVMSettings("OFF");
         auto factory = MakeProgramFactory(options);
-        TStringBuilder query;
-        query << "PRAGMA JsonQueryReturnsJsonDocument;\nPRAGMA AnsiLike;\n";
-        if (ansiInForEmptyOrNullableItemsCollections) {
-            query << "PRAGMA AnsiInForEmptyOrNullableItemsCollections;\n";
-        }
-        sql = query << sql;
+        sql = TStringBuilder() << "PRAGMA JsonQueryReturnsJsonDocument;\nPRAGMA AnsiLike;\n" << sql;
         Program = factory->MakePushStreamProgram(TInputSpec(MakeSchema(inputSchema)),
             TOutputSpec(MakeSchema(outputSchema)), std::move(sql), ETranslationMode::SQL);
         Worker = Program->Apply(MakeHolder<TOutputConsumer>(*this));
@@ -217,13 +211,11 @@ private:
 }
 
 TSqlProgramCompileResult CompileSqlProgram(TString sql,
-    TConstArrayRef<TSqlColumn> inputSchema, TConstArrayRef<TSqlColumn> outputSchema,
-    bool ansiInForEmptyOrNullableItemsCollections)
+    TConstArrayRef<TSqlColumn> inputSchema, TConstArrayRef<TSqlColumn> outputSchema)
 {
     TSqlProgramCompileResult result;
     try {
-        result.Program = MakeHolder<TSqlProgram>(std::move(sql), inputSchema, outputSchema,
-            ansiInForEmptyOrNullableItemsCollections);
+        result.Program = MakeHolder<TSqlProgram>(std::move(sql), inputSchema, outputSchema);
     } catch (const TCompileError& error) {
         result.Issues.AddIssue(NYql::TIssue(TStringBuilder()
             << "Failed to compile SQL row expression: " << error.what() << ": " << error.GetIssues()));

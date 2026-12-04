@@ -11,7 +11,8 @@ namespace NSchemeShardUT_Private {
 
 using namespace NKikimr;
 
-inline auto AdvanceFakeMediatorSteps(TTestActorRuntime& runtime) {
+// Keep the returned observer handles alive until the test finishes.
+[[nodiscard]] inline auto AdvanceFakeMediatorSteps(TTestActorRuntime& runtime) {
     // The fake timecast ignores WaitPlanStep. Advance its shared entry and send
     // the notification that also releases the DataShard's pending subscription.
     auto observedStep = std::make_shared<ui64>(0);

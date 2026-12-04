@@ -21,7 +21,6 @@ void EnableGeneratedColumns(TTestActorRuntime& runtime) {
     runtime.GetAppData().FeatureFlags.SetEnableGeneratedVirtual(true);
 }
 
-
 const NKikimrSchemeOp::TColumnDescription* FindColumn(const NKikimrScheme::TEvDescribeSchemeResult& describe, const TString& name) {
     const auto& table = describe.GetPathDescription().GetTable();
     for (const auto& column : table.GetColumns()) {
@@ -85,13 +84,36 @@ void CheckGeneratedColumn(const NKikimrScheme::TEvDescribeSchemeResult& describe
     }
 }
 
+std::unique_ptr<TEvIndexBuilder::TEvCreateRequest> MakeStoredGeneratedBuildRequest(ui64 buildId, const TString& expr, const TString& dependency) {
+    Ydb::TypedValue type;
+    type.mutable_type()->set_type_id(Ydb::Type::INT32);
+    auto request = CreateBuildColumnRequest(buildId, "/MyRoot", "/MyRoot/Table", "g", type);
+    auto* column = request->Record.MutableSettings()->mutable_column_build_operation()->mutable_column(0);
+    auto* expression = column->mutable_default_from_expression();
+    expression->SetExprText(expr);
+    expression->SetStored(true);
+    expression->AddDependencyColumnNames(dependency);
+    return request;
+}
+
+NKikimrIndexBuilder::TEvCreateResponse SendStoredGeneratedBuildRequest(
+    TTestActorRuntime& runtime, const TActorId& sender, std::unique_ptr<TEvIndexBuilder::TEvCreateRequest> request,
+    Ydb::StatusIds::StatusCode expected = Ydb::StatusIds::SUCCESS)
+{
+    ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, request.release());
+    const auto response = runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(sender);
+    const auto& record = response->Get()->Record;
+    UNIT_ASSERT_VALUES_EQUAL_C(record.GetStatus(), expected, record.DebugString());
+    return record;
+}
+
 }   // namespace
 
 Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
     Y_UNIT_TEST(AddStoredGeneratedRequiresSeparateFeatureFlag) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
-        auto planSteps = AdvanceFakeMediatorSteps(runtime);
+        const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
         runtime.GetAppData().FeatureFlags.SetEnableGeneratedStored(true);
         UNIT_ASSERT(!runtime.GetAppData().FeatureFlags.GetEnableAddColumnGeneratedStored());
 
@@ -117,78 +139,19 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         ))", written, error), NKikimrProto::OK);
         UNIT_ASSERT_C(error.empty(), error);
 
-        Ydb::TypedValue type;
-        type.mutable_type()->set_type_id(Ydb::Type::INT32);
         const auto sender = runtime.AllocateEdgeActor();
-        const auto makeRequest = [&](ui64 id) {
-            auto request = CreateBuildColumnRequest(id, "/MyRoot", "/MyRoot/Table", "g", type);
-            auto* expression = request->Record.MutableSettings()->mutable_column_build_operation()
-                ->mutable_column(0)->mutable_default_from_expression();
-            expression->SetExprText("a + 1");
-            expression->SetStored(true);
-            expression->AddDependencyColumnNames("a");
-            return request;
-        };
-
-        auto disabled = makeRequest(++txId);
-        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, disabled.release());
-        auto response = runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(sender);
-        UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->Record.GetStatus(), Ydb::StatusIds::PRECONDITION_FAILED,
-            response->Get()->Record.DebugString());
+        SendStoredGeneratedBuildRequest(runtime, sender, MakeStoredGeneratedBuildRequest(++txId, "a + 1", "a"),
+            Ydb::StatusIds::PRECONDITION_FAILED);
         UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "g"));
         UNIT_ASSERT(!FindDataShardColumn(GetDataShardTableDescription(runtime, "/MyRoot/Table"), "g"));
 
         runtime.GetAppData().FeatureFlags.SetEnableAddColumnGeneratedStored(true);
-        runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
-        auto writable = makeRequest(++txId);
-        auto* defaultExpression = writable->Record.MutableSettings()->mutable_column_build_operation()
-            ->mutable_column(0)->mutable_default_from_expression();
-        defaultExpression->SetWritable(true);
-        defaultExpression->SetExprText("42");
-        defaultExpression->ClearDependencyColumnNames();
-        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, writable.release());
-        response = runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(sender);
-        UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->Record.GetStatus(), Ydb::StatusIds::BAD_REQUEST,
-            response->Get()->Record.DebugString());
-        UNIT_ASSERT_STRING_CONTAINS(response->Get()->Record.DebugString(),
-            "Column addition with a DEFAULT expression is not supported");
-        UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "g"));
-
-        Ydb::Type listType;
-        *listType.mutable_list_type()->mutable_item() = type.type();
-        Ydb::Type unspecifiedType;
-        unspecifiedType.set_type_id(Ydb::Type::PRIMITIVE_TYPE_ID_UNSPECIFIED);
-        const Ydb::Type* invalidTypes[] = {nullptr, &listType, &unspecifiedType};
-        for (const auto* invalidType : invalidTypes) {
-            auto invalid = makeRequest(++txId);
-            auto* literal = invalid->Record.MutableSettings()->mutable_column_build_operation()
-                ->mutable_column(0)->mutable_default_from_literal();
-            if (invalidType) {
-                *literal->mutable_type() = *invalidType;
-            } else {
-                literal->clear_type();
-            }
-            ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, invalid.release());
-            response = runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(sender);
-            UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->Record.GetStatus(), Ydb::StatusIds::BAD_REQUEST,
-                response->Get()->Record.DebugString());
-            ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, GetBuildIndexRequest("/MyRoot", txId));
-            const auto get = runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvGetResponse>(sender);
-            UNIT_ASSERT_VALUES_EQUAL_C(get->Get()->Record.GetStatus(), Ydb::StatusIds::PRECONDITION_FAILED,
-                get->Get()->Record.DebugString());
-        }
-        UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "g"));
-
         const auto buildId = ++txId;
-        auto enabled = makeRequest(buildId);
         TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> alter(runtime, [](const auto& event) {
             const auto& transactions = event->Get()->Record.GetTransaction();
             return transactions.size() == 1 && transactions[0].GetOperationType() == NKikimrSchemeOp::ESchemeOpAlterTable;
         });
-        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, enabled.release());
-        response = runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(sender);
-        UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS,
-            response->Get()->Record.DebugString());
+        SendStoredGeneratedBuildRequest(runtime, sender, MakeStoredGeneratedBuildRequest(buildId, "a + 1", "a"));
         runtime.WaitFor("generated column schema installation", [&] { return !alter.empty(); }, TDuration::Seconds(30));
         UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "g"));
         runtime.GetAppData().FeatureFlags.SetEnableGeneratedStored(false);
@@ -203,10 +166,60 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         UNIT_ASSERT_STRING_CONTAINS(ReadTable(runtime, shard, "Table", {"key"}, {"key", "g"}).DebugString(), "Int32: 42");
     }
 
+    Y_UNIT_TEST(AddStoredGeneratedRejectsInvalidBuildSettings) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableGeneratedStored(true);
+        runtime.GetAppData().FeatureFlags.SetEnableAddColumnGeneratedStored(true);
+        runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
+
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "a" Type: "Int32" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const auto sender = runtime.AllocateEdgeActor();
+
+        auto writable = MakeStoredGeneratedBuildRequest(++txId, "a + 1", "a");
+        auto* defaultExpression = writable->Record.MutableSettings()->mutable_column_build_operation()
+            ->mutable_column(0)->mutable_default_from_expression();
+        defaultExpression->SetWritable(true);
+        defaultExpression->SetExprText("42");
+        defaultExpression->ClearDependencyColumnNames();
+        const auto rejected = SendStoredGeneratedBuildRequest(runtime, sender, std::move(writable), Ydb::StatusIds::BAD_REQUEST);
+        UNIT_ASSERT_STRING_CONTAINS(rejected.DebugString(), "Column addition with a DEFAULT expression is not supported");
+        UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "g"));
+
+        Ydb::Type listType;
+        listType.mutable_list_type()->mutable_item()->set_type_id(Ydb::Type::INT32);
+        Ydb::Type unspecifiedType;
+        unspecifiedType.set_type_id(Ydb::Type::PRIMITIVE_TYPE_ID_UNSPECIFIED);
+        const Ydb::Type* invalidTypes[] = {nullptr, &listType, &unspecifiedType};
+        for (const auto* invalidType : invalidTypes) {
+            auto invalid = MakeStoredGeneratedBuildRequest(++txId, "a + 1", "a");
+            auto* literal = invalid->Record.MutableSettings()->mutable_column_build_operation()
+                ->mutable_column(0)->mutable_default_from_literal();
+            if (invalidType) {
+                *literal->mutable_type() = *invalidType;
+            } else {
+                literal->clear_type();
+            }
+            SendStoredGeneratedBuildRequest(runtime, sender, std::move(invalid), Ydb::StatusIds::BAD_REQUEST);
+            ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, GetBuildIndexRequest("/MyRoot", txId));
+            const auto get = runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvGetResponse>(sender);
+            UNIT_ASSERT_VALUES_EQUAL_C(get->Get()->Record.GetStatus(), Ydb::StatusIds::PRECONDITION_FAILED,
+                get->Get()->Record.DebugString());
+        }
+        UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "g"));
+    }
+
     Y_UNIT_TEST_TWIN(BuildStoredGeneratedKeepsProtocolWhenFeatureIsDisabled, EnableDefaults) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(EnableDefaults));
-        auto planSteps = AdvanceFakeMediatorSteps(runtime);
+        const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
         EnableGeneratedColumns(runtime);
 
         ui64 txId = 100;
@@ -228,16 +241,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         ))", written, error), NKikimrProto::OK);
         UNIT_ASSERT_C(error.empty(), error);
 
-        Ydb::TypedValue type;
-        type.mutable_type()->set_type_id(Ydb::Type::INT32);
         const auto buildId = ++txId;
-        auto request = CreateBuildColumnRequest(buildId, "/MyRoot", "/MyRoot/Table", "g", type);
-        auto* expression = request->Record.MutableSettings()->mutable_column_build_operation()
-            ->mutable_column(0)->mutable_default_from_expression();
-        expression->SetExprText("a + 1");
-        expression->SetStored(true);
-        expression->AddDependencyColumnNames("a");
-
         TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> initiation(runtime, [](const auto& event) {
             for (const auto& tx : event->Get()->Record.GetTransaction()) {
                 if (tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateColumnBuild) {
@@ -247,10 +251,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
             return false;
         });
         const auto sender = runtime.AllocateEdgeActor();
-        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, request.release());
-        auto response = runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(sender);
-        UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS,
-            response->Get()->Record.DebugString());
+        SendStoredGeneratedBuildRequest(runtime, sender, MakeStoredGeneratedBuildRequest(buildId, "a + 1", "a"));
         runtime.WaitFor("generated column build initiation", [&] { return !initiation.empty(); }, TDuration::Seconds(30));
         const auto during = DescribePath(runtime, "/MyRoot/Table");
         UNIT_ASSERT(FindColumn(during, "g"));
@@ -288,11 +289,10 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         UNIT_ASSERT_VALUES_EQUAL_C(index.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE, index.DebugString());
     }
 
-
     Y_UNIT_TEST(CancelledGeneratedColumnUploadCannotWriteIntoNextBuild) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
-        auto planSteps = AdvanceFakeMediatorSteps(runtime);
+        const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
         EnableGeneratedColumns(runtime);
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
@@ -313,19 +313,9 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
 
         const auto sender = runtime.AllocateEdgeActor();
         const auto startBuild = [&](const TString& expr) {
-            Ydb::TypedValue type;
-            type.mutable_type()->set_type_id(Ydb::Type::INT32);
-            auto request = CreateBuildColumnRequest(++txId, "/MyRoot", "/MyRoot/Table", "g", type);
-            auto* expression = request->Record.MutableSettings()->mutable_column_build_operation()
-                ->mutable_column(0)->mutable_default_from_expression();
-            expression->SetExprText(expr);
-            expression->SetStored(true);
-            expression->AddDependencyColumnNames("key");
-            ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, request.release());
-            const auto response = runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(sender);
-            UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS,
-                response->Get()->Record.DebugString());
-            return txId;
+            const auto buildId = ++txId;
+            SendStoredGeneratedBuildRequest(runtime, sender, MakeStoredGeneratedBuildRequest(buildId, expr, "key"));
+            return buildId;
         };
         TBlockEvents<TEvDataShard::TEvBuildIndexCreateRequest> scans(runtime);
         TBlockEvents<TEvDataShard::TEvUploadRowsRequest> uploads(runtime, [](const auto& event) {
@@ -335,9 +325,6 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         runtime.WaitFor("first generated column scan", [&] { return !scans.empty(); }, TDuration::Seconds(30));
         UNIT_ASSERT(!scans.front()->Get()->Record.HasSnapshotStep());
         UNIT_ASSERT(!scans.front()->Get()->Record.HasSnapshotTxId());
-        /* Backlog: https://github.com/ydb-platform/ydb/issues/59562
-        const auto firstScan = scans.front()->Get()->Record;
-        */
         scans.Unblock(1);
         runtime.WaitFor("first generated column upload", [&] { return !uploads.empty(); }, TDuration::Seconds(30));
         const auto firstRequest = uploads.front()->Get()->Record;
@@ -364,8 +351,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         const auto secondColumnId = FindColumn(secondSchema, "g")->GetId();
         UNIT_ASSERT_VALUES_UNEQUAL(firstColumnId, secondColumnId);
         RebootTablet(runtime, shard, sender);
-        // Model an old uploader whose first name resolution completes after cancellation:
-        // it sees the new column id/schema version, but still carries the old scan's rows.
+
+        // Resolve the reused column name with the cancelled build's upload identity.
         auto types = std::make_shared<NTxProxy::TUploadTypes>();
         Ydb::Type keyType, valueType;
         keyType.set_type_id(Ydb::Type::UINT32);
@@ -384,7 +371,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         UNIT_ASSERT(staleRequests.empty()); // reject retargeting before sending rows
         staleRequests.Stop();
 
-        const auto sendDirect = [&](ui64 buildId, ui32 columnId, ui64 schemaVersion) {
+        const auto checkDirectUploadRejected = [&](ui64 buildId, ui32 columnId, ui64 schemaVersion) {
             auto request = MakeHolder<TEvDataShard::TEvUploadRowsRequest>();
             request->Record = firstRequest;
             request->Record.SetSchemaVersion(schemaVersion);
@@ -398,41 +385,37 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
                 response->Get()->Record.DebugString());
         };
         const auto secondVersion = secondSchema.GetPathDescription().GetTable().GetTableSchemaVersion();
-        // DataShard checks both identities independently, even after reboot and
-        // even when an uploader has obtained the current schema version.
-        sendDirect(firstBuild, secondColumnId, secondVersion);
-        sendDirect(secondBuild, firstColumnId, secondVersion);
-        sendDirect(0, secondColumnId, secondVersion);
+        // Send each stale identity directly to DataShard with the current schema version.
+        checkDirectUploadRejected(firstBuild, secondColumnId, secondVersion);
+        checkDirectUploadRejected(secondBuild, firstColumnId, secondVersion);
+        checkDirectUploadRejected(0, secondColumnId, secondVersion);
+
         TBlockEvents<TEvDataShard::TEvUploadRowsRequest> secondUploads(runtime, [](const auto& event) {
             return event->Get()->Record.GetFillIfUnset();
         });
         scans.Stop().Unblock();
         runtime.WaitFor("second build has an active scan", [&] { return !secondUploads.empty(); }, TDuration::Seconds(30));
-        /* Backlog: https://github.com/ydb-platform/ydb/issues/59562
-        // A delayed duplicate from the cancelled build must also be rejected
-        // while the scan manager belongs to the next build.
-        auto delayedScan = MakeHolder<TEvDataShard::TEvBuildIndexCreateRequest>();
-        delayedScan->Record = firstScan;
-        runtime.SendToPipe(shard, uploadSender, delayedScan.Release(), 0, GetPipeConfigWithRetries());
-        const auto delayed = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvBuildIndexProgressResponse>(uploadSender);
-        UNIT_ASSERT_VALUES_EQUAL_C(delayed->Get()->Record.GetStatus(), NKikimrIndexBuilder::BAD_REQUEST,
-            delayed->Get()->Record.DebugString());
-        */
+        // Replay of the cancelled scan while its replacement is active is tracked in https://github.com/ydb-platform/ydb/issues/59562.
         secondUploads.Stop().Unblock();
         env.TestWaitNotification(runtime, secondBuild);
         const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", secondBuild);
         UNIT_ASSERT_VALUES_EQUAL_C(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE, build.DebugString());
-        const auto result = ReadTable(runtime, shard, "Table", {"key"}, {"key", "g"});
-        UNIT_ASSERT_STRING_CONTAINS(result.DebugString(), "Int32: 21");
+        const auto checkSecondBuildValue = [&] {
+            const auto result = ReadTable(runtime, shard, "Table", {"key"}, {"key", "g"});
+            UNIT_ASSERT_STRING_CONTAINS(result.DebugString(), "Int32: 21");
+        };
+        checkSecondBuildValue();
+
+        // A replay of the completed build's upload must leave the published value intact.
         const auto ready = DescribePath(runtime, "/MyRoot/Table");
-        sendDirect(secondBuild, secondColumnId, ready.GetPathDescription().GetTable().GetTableSchemaVersion());
-        UNIT_ASSERT_STRING_CONTAINS(ReadTable(runtime, shard, "Table", {"key"}, {"key", "g"}).DebugString(), "Int32: 21");
+        checkDirectUploadRejected(secondBuild, secondColumnId, ready.GetPathDescription().GetTable().GetTableSchemaVersion());
+        checkSecondBuildValue();
     }
 
     Y_UNIT_TEST_TWIN(BuildStoredGeneratedColumnSurvivesRestart, RestartDataShard) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true));
-        auto planSteps = AdvanceFakeMediatorSteps(runtime);
+        const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
         EnableGeneratedColumns(runtime);
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
@@ -453,26 +436,18 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         ))", written, error), NKikimrProto::OK);
         UNIT_ASSERT_C(error.empty(), error);
 
-        Ydb::TypedValue type;
-        type.mutable_type()->set_type_id(Ydb::Type::INT32);
-        auto request = CreateBuildColumnRequest(++txId, "/MyRoot", "/MyRoot/Table", "g", type);
-        auto* expression = request->Record.MutableSettings()->mutable_column_build_operation()->mutable_column(0)->mutable_default_from_expression();
-        expression->SetExprText("a + 1");
-        expression->SetStored(true);
-        expression->AddDependencyColumnNames("a");
+        const auto buildId = ++txId;
         TBlockEvents<TEvDataShard::TEvBuildIndexCreateRequest> scans(runtime);
         const auto sender = runtime.AllocateEdgeActor();
-        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, request.release());
-        auto response = runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(sender);
-        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        SendStoredGeneratedBuildRequest(runtime, sender, MakeStoredGeneratedBuildRequest(buildId, "a + 1", "a"));
         runtime.WaitFor("generated column scan", [&] { return !scans.empty(); }, TDuration::Seconds(30));
         CheckGeneratedColumn(DescribePath(runtime, "/MyRoot/Table"), "g", "a + 1", true, {"a"});
         const auto building = GetDataShardTableDescription(runtime, "/MyRoot/Table");
-        UNIT_ASSERT_VALUES_EQUAL(FindDataShardColumn(building, "g")->GetBuildIndexId(), txId);
+        UNIT_ASSERT_VALUES_EQUAL(FindDataShardColumn(building, "g")->GetBuildIndexId(), buildId);
         RebootTablet(runtime, RestartDataShard ? shard : TTestTxConfig::SchemeShard, sender);
         scans.Stop().Unblock();
-        env.TestWaitNotification(runtime, txId);
-        const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", txId);
+        env.TestWaitNotification(runtime, buildId);
+        const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
         UNIT_ASSERT_VALUES_EQUAL_C(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE, build.DebugString());
         const auto after = DescribePath(runtime, "/MyRoot/Table");
         CheckGeneratedColumn(after, "g", "a + 1", true, {"a"});
@@ -482,161 +457,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         UNIT_ASSERT_STRING_CONTAINS(rows.DebugString(), "Int32: 42");
     }
 
-    /* Backlog: https://github.com/ydb-platform/ydb/issues/59901
-    Y_UNIT_TEST_TWIN(BuildStoredGeneratedColumnRollbackWaitsForBusySchemeShard, Cancel) {
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true));
-        auto planSteps = AdvanceFakeMediatorSteps(runtime);
-        EnableGeneratedColumns(runtime);
-        ui64 txId = 100;
-        for (const TString name : {"Table", "Blocker"}) {
-            TestCreateTable(runtime, ++txId, "/MyRoot", TStringBuilder()
-                << "Name: \"" << name << "\" Columns { Name: \"key\" Type: \"Uint32\" } Columns { Name: \"a\" Type: \"Uint32\" } KeyColumnNames: [\"key\"]");
-            env.TestWaitNotification(runtime, txId);
-        }
-        const auto shard = DescribePath(runtime, "/MyRoot/Table", true)
-            .GetPathDescription().GetTablePartitions(0).GetDatashardId();
-        NKikimrMiniKQL::TResult written;
-        TString error;
-        UNIT_ASSERT_VALUES_EQUAL(LocalMiniKQL(runtime, shard, R"((
-            (let key '('('key (Uint32 '1))))
-            (return (AsList (UpdateRow '__user__Table key '('('a (Uint32 '41))))))
-        ))", written, error), NKikimrProto::OK);
-        UNIT_ASSERT_C(error.empty(), error);
-        const auto snapshot = CreateVolatileSnapshot(runtime, {"/MyRoot/Table"}, TDuration::Hours(1));
-        UNIT_ASSERT_VALUES_EQUAL(LocalMiniKQL(runtime, shard, R"((
-            (let key '('('key (Uint32 '1))))
-            (return (AsList (UpdateRow '__user__Table key '('('a (Uint32 '43))))))
-        ))", written, error), NKikimrProto::OK);
-        UNIT_ASSERT_C(error.empty(), error);
-        ui64 readId = 0;
-        const auto checkOldRead = [&] {
-            const auto description = DescribePath(runtime, "/MyRoot/Table").GetPathDescription();
-            auto request = MakeHolder<TEvDataShard::TEvRead>();
-            auto& record = request->Record;
-            record.SetReadId(++readId);
-            record.MutableTableId()->SetOwnerId(description.GetSelf().GetSchemeshardId());
-            record.MutableTableId()->SetTableId(description.GetSelf().GetPathId());
-            record.MutableTableId()->SetSchemaVersion(description.GetTable().GetTableSchemaVersion());
-            for (const auto& column : description.GetTable().GetColumns()) {
-                if (column.GetName() == "a") {
-                    record.AddColumns(column.GetId());
-                }
-            }
-            UNIT_ASSERT_VALUES_EQUAL(record.ColumnsSize(), 1);
-            snapshot.ToProto(record.MutableSnapshot());
-            record.SetResultFormat(NKikimrDataEvents::FORMAT_CELLVEC);
-            const auto edge = TSerializedCellVec::Serialize(TVector<TCell>{});
-            request->Ranges.emplace_back(edge, edge, true, true);
-            const auto reader = runtime.AllocateEdgeActor();
-            runtime.SendToPipe(shard, reader, request.Release());
-            const auto response = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvReadResult>(reader);
-            UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->Record.GetStatus().GetCode(),
-                Ydb::StatusIds::SUCCESS, response->Get()->Record.DebugString());
-            UNIT_ASSERT_VALUES_EQUAL(response->Get()->GetRowsCount(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(response->Get()->GetCells(0)[0].AsValue<ui32>(), 41u);
-        };
-        auto* limit = runtime.GetAppData().SchemeShardConfig.AddInFlightCounterConfig();
-        limit->SetType(COUNTER_IN_FLIGHT_OPS_TxAlterTable);
-        limit->SetInFlightLimit(1);
-        const auto sender = runtime.AllocateEdgeActor();
-        RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
-
-        TBlockEvents<TEvDataShard::TEvBuildIndexCreateRequest> scans(runtime);
-        Ydb::TypedValue type;
-        type.mutable_type()->set_type_id(Ydb::Type::INT32);
-        const auto buildId = ++txId;
-        auto request = CreateBuildColumnRequest(buildId, "/MyRoot", "/MyRoot/Table", "g", type);
-        auto* expression = request->Record.MutableSettings()->mutable_column_build_operation()
-            ->mutable_column(0)->mutable_default_from_expression();
-        expression->SetExprText(Cancel ? "CAST(key AS Int32)" : "unknown_function(key)");
-        expression->SetStored(true);
-        expression->AddDependencyColumnNames("key");
-        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, request.release());
-        const auto response = runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(sender);
-        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
-        runtime.WaitFor("generated column installed before scan", [&] { return !scans.empty(); }, TDuration::Seconds(30));
-
-        checkOldRead();
-        ui32 finalizes = 0;
-        auto finalization = runtime.AddObserver<TEvDataShard::TEvProposeTransaction>([&](const auto& event) {
-            if (event->Get()->Record.GetTxKind() == NKikimrTxDataShard::TX_KIND_SCHEME) {
-                NKikimrTxDataShard::TFlatSchemeTransaction tx;
-                UNIT_ASSERT(tx.ParseFromString(event->Get()->Record.GetTxBody()));
-                finalizes += tx.HasFinalizeBuildIndex();
-            }
-        });
-        TBlockEvents<TEvDataShard::TEvProposeTransaction> blocker(runtime, [](const auto& event) {
-            if (event->Get()->Record.GetTxKind() != NKikimrTxDataShard::TX_KIND_SCHEME) {
-                return false;
-            }
-            NKikimrTxDataShard::TFlatSchemeTransaction tx;
-            UNIT_ASSERT(tx.ParseFromString(event->Get()->Record.GetTxBody()));
-            return tx.HasAlterTable() && tx.GetAlterTable().GetName() == "Blocker";
-        });
-        const auto blockerTxId = ++txId;
-        TestAlterTable(runtime, blockerTxId, "/MyRoot", R"(
-            Name: "Blocker" Columns { Name: "b" Type: "Uint32" }
-        )");
-        runtime.WaitFor("another ALTER occupies the only slot", [&] { return !blocker.empty(); }, TDuration::Seconds(30));
-
-        THashSet<ui64> dropTxIds;
-        ui32 dropAttempts = 0;
-        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> drops(runtime, [&](const auto& event) {
-            for (const auto& tx : event->Get()->Record.GetTransaction()) {
-                if (tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpDropColumnBuild) {
-                    dropTxIds.insert(event->Get()->Record.GetTxId());
-                    return ++dropAttempts > 1;
-                }
-            }
-            return false;
-        });
-        ui32 rejectedDrops = 0;
-        auto failures = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransactionResult>([&](const auto& event) {
-            const auto& record = event->Get()->Record;
-            if (dropTxIds.contains(record.GetTxId()) && record.GetStatus() == NKikimrScheme::StatusResourceExhausted) {
-                ++rejectedDrops;
-            }
-        });
-        if (Cancel) {
-            TestCancelBuildIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
-        } else {
-            scans.Stop().Unblock();
-        }
-        runtime.WaitFor("cleanup rejected by the real in-flight limit", [&] { return rejectedDrops > 0; }, TDuration::Seconds(30));
-        runtime.WaitFor("cleanup retry or unsafe finalization", [&] { return !drops.empty() || finalizes > 0; }, TDuration::Seconds(30));
-        if (finalizes) {
-            env.TestWaitNotification(runtime, buildId);
-        }
-        const auto pending = DescribePath(runtime, "/MyRoot/Table");
-        UNIT_ASSERT_VALUES_EQUAL_C(finalizes, 0u, "cleanup failure must not publish g: " << pending.DebugString());
-        const auto* column = FindColumn(pending, "g");
-        UNIT_ASSERT(column && column->GetIsBuildInProgress());
-
-        checkOldRead();
-        const auto held = drops.size();
-        RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
-        runtime.WaitFor("pending cleanup restored after restart", [&] { return drops.size() > held; }, TDuration::Seconds(30));
-        UNIT_ASSERT_VALUES_EQUAL(finalizes, 0u);
-        const auto recovered = DescribePath(runtime, "/MyRoot/Table");
-        const auto* recoveredColumn = FindColumn(recovered, "g");
-        UNIT_ASSERT_C(recoveredColumn && recoveredColumn->GetIsBuildInProgress(), recovered.DebugString());
-        checkOldRead();
-        blocker.Stop().Unblock();
-        env.TestWaitNotification(runtime, blockerTxId);
-        drops.Stop().Unblock();
-        env.TestWaitNotification(runtime, buildId);
-        const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
-        UNIT_ASSERT_VALUES_EQUAL_C(build.GetIndexBuild().GetState(), Cancel
-            ? Ydb::Table::IndexBuildState::STATE_CANCELLED : Ydb::Table::IndexBuildState::STATE_REJECTED, build.DebugString());
-        checkOldRead();
-        const auto after = DescribePath(runtime, "/MyRoot/Table");
-        UNIT_ASSERT(!FindColumn(after, "g"));
-        const auto local = GetDataShardTableDescription(runtime, "/MyRoot/Table");
-        UNIT_ASSERT(!FindDataShardColumn(local, "g"));
-    }
-
-    */
+    // Rollback during a concurrent ALTER with a pre-build snapshot is tracked in https://github.com/ydb-platform/ydb/issues/59901.
 
     Y_UNIT_TEST_TWIN(BuildStoredGeneratedColumnRollsBack, Cancel) {
         TTestBasicRuntime runtime;
@@ -649,19 +470,11 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
             KeyColumnNames: ["key"]
         )");
         env.TestWaitNotification(runtime, txId);
-        Ydb::TypedValue type;
-        type.mutable_type()->set_type_id(Ydb::Type::INT32);
-        auto request = CreateBuildColumnRequest(++txId, "/MyRoot", "/MyRoot/Table", "g", type);
-        auto* expression = request->Record.MutableSettings()->mutable_column_build_operation()->mutable_column(0)->mutable_default_from_expression();
-        expression->SetExprText(Cancel ? "CAST(key AS Int32)" : "unknown_function(key)");
-        expression->SetStored(true);
-        expression->AddDependencyColumnNames("key");
-        const auto buildId = txId;
+        const auto buildId = ++txId;
+        const TString expr = Cancel ? "CAST(key AS Int32)" : "unknown_function(key)";
         TBlockEvents<TEvDataShard::TEvBuildIndexCreateRequest> scans(runtime);
         const auto sender = runtime.AllocateEdgeActor();
-        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, request.release());
-        auto response = runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(sender);
-        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        SendStoredGeneratedBuildRequest(runtime, sender, MakeStoredGeneratedBuildRequest(buildId, expr, "key"));
         if (Cancel) {
             runtime.WaitFor("generated column scan", [&] { return !scans.empty(); }, TDuration::Seconds(30));
             TestCancelBuildIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", buildId);

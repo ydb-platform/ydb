@@ -662,6 +662,41 @@ class TestFailover(unittest.TestCase):
         self.assertIn('does not follow the newest committed configuration', err)
         self.assertNotIn('Chosen:', out)
 
+    def test_choose_two_histories_on_own_pdisks(self):
+        # pile2 is down; pile0 holds committed 5 (fingerprint 41) that has taken pile1 down, pile1 holds committed 5
+        # (fingerprint 42) that has taken pile0 down. Each selects only its own PDisks, so neither the order of the
+        # index nor a tie-break may decide between them
+        names = ('pile0', 'pile1', 'pile2')
+        a = make_config(names, states=['SYNCHRONIZED', 'DISCONNECTED', 'SYNCHRONIZED'], cs_generation=2, primary=1)
+        a['Fingerprint'] = base64.b64encode(b'A').decode()
+        b = make_config(names, states=['DISCONNECTED', 'SYNCHRONIZED', 'SYNCHRONIZED'], cs_generation=2, primary=2)
+        b['Fingerprint'] = base64.b64encode(b'B').decode()
+        rows = []
+        for n in a['AllNodes']:
+            host = n['Host']
+            rec = {'CommittedStorageConfig': a} if host.startswith('host-pile0') else \
+                {'CommittedStorageConfig': b} if host.startswith('host-pile1') else None
+            rows.append((host, '/dev/disk/by-partlabel/ydb_disk_1',
+                         self.write('%s.json' % host, rec) if rec is not None else ''))
+        a_first = self.write_index(rows)
+        os.rename(a_first, a_first + '.a')
+        b_first = self.write_index(rows[3:6] + rows[:3] + rows[6:])
+        for index in (a_first + '.a', b_first):
+            code, out, err = run('choose', '--index', index, '--pile', 'pile2')
+            self.assertEqual(code, 1, out + err)
+            self.assertIn('the PDisks read hold 2 committed histories that do not continue one another', err)
+            self.assertNotIn('Chosen:', out)
+            for fp, pile in (('42', 'pile1'), ('41', 'pile0')):
+                code, out, err = run('choose', '--index', index, '--pile', 'pile2', '--force-use-fingerprint', fp)
+                self.assertEqual(code, 0, out + err)
+                self.assertIn('fingerprint %s' % fp, out)
+                self.assertIn('host-%s-' % pile, out.split('Chosen:')[1])
+                self.assertIn('--force-use-fingerprint', err)
+            code, out, err = run('choose', '--index', index, '--pile', 'pile2', '--force-use-fingerprint', '43')
+            self.assertEqual(code, 1, out + err)
+            self.assertIn('is not the newest configuration of any of them', err)
+            self.assertNotIn('Chosen:', out)
+
     def test_choose_next_command_from_proposal(self):
         # the committed configuration has pile0 primary, the chosen proposal makes pile1 primary, and pile1 is down:
         # the next command needs --new-primary of the proposal

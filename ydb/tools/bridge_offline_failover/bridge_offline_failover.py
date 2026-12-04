@@ -1431,6 +1431,21 @@ def do_plan(args):
 ########################################################################################################################
 # choose
 
+def config_extends(c, base_key, configs_by_key):
+    """True if `c` continues the configuration `base_key` = (generation, fingerprint) through PrevConfig links (the
+    `extends` check of ProcessCollectConfigs, distconf_fsm.cpp). `configs_by_key` gives the configurations met on the
+    way by their keys."""
+    while c.get('PrevConfig'):
+        prev = c['PrevConfig']
+        key = (u64(prev.get('Generation')), fingerprint_of(prev))
+        if key == base_key:
+            return True
+        if key[0] <= base_key[0] or key[0] >= u64(c.get('Generation')) or key not in configs_by_key:
+            return False
+        c = configs_by_key[key]
+    return False
+
+
 def report_conflict(committed, tops):
     """Describe committed configurations of the same generation with different fingerprints."""
     configs = []
@@ -1531,22 +1546,78 @@ def do_choose(args):
                       if args.force_use_fingerprint and e[2].get('CommittedStorageConfig') is not None and
                       fingerprint_hex(e[2]['CommittedStorageConfig']) == args.force_use_fingerprint]
 
-    ok = read
-    for _ in range(10):
-        committed, proposed, top = collect(ok, strict=False)
-        piles, down, readable, filtered = select(committed[top][0][2]['CommittedStorageConfig'])
-        if [id(e) for e in filtered] == [id(e) for e in ok]:
-            break
-        ok = filtered
-    else:
+    def settle(config):
+        """The PDisks to use, starting from the piles of `config`: (piles, down, readable, PDisks) once the newest
+        committed configuration on the PDisks selected by it selects the same PDisks, or None if that does not
+        happen."""
+        ok = None
+        for _ in range(10):
+            piles, down, readable, filtered = select(config)
+            if ok is not None and [id(e) for e in filtered] == [id(e) for e in ok]:
+                return piles, down, readable, ok
+            ok = filtered
+            committed, _, top = collect(ok, strict=False)
+            config = committed[top][0][2]['CommittedStorageConfig']
+        return None
+
+    all_committed, _, first = collect(read, strict=False)
+    settled = settle(all_committed[first][0][2]['CommittedStorageConfig'])
+    if settled is None:
         msg = 'cannot settle the set of PDisks to use: configurations on them disagree on the cluster state'
         if not forced_configs:
             report_all_and_fail(msg)
         warn(msg + '; the PDisks are selected by the configuration %s (--force-use-fingerprint)'
              % args.force_use_fingerprint)
-        piles, down, readable, ok = select(forced_configs[0])
+        settled = select(forced_configs[0])
+    else:
+        # Each committed configuration selects its own PDisks. If another one, started from, settles on PDisks whose
+        # newest configuration is neither the one found above nor its ancestor, the PDisks hold two histories (for
+        # example, each pile has taken the other one down), and the order of the index must not decide between them.
+        all_configs = {}
+        for e in read:
+            for name in ('CommittedStorageConfig', 'ProposedStorageConfig'):
+                c = e[2].get(name)
+                if c is not None:
+                    all_configs.setdefault((u64(c.get('Generation')), fingerprint_of(c)), c)
+        histories = {}  # PDisks used -> (newest committed configurations of the newest generation on them, settled)
+        for k in sorted(all_committed, reverse=True):
+            try:
+                s = settle(all_committed[k][0][2]['CommittedStorageConfig'])
+            except Fail:
+                s = None
+            if s is None:
+                continue
+            used = tuple(sorted((e[0], e[1]) for e in s[3]))
+            if used not in histories:
+                c, _, _ = collect(s[3], strict=False)
+                max_gen = max(g for g, _ in c)
+                histories[used] = ([t for t in c if t[0] == max_gen], s)
+        # a history whose newest configuration another one continues is the same history read on fewer PDisks
+        heads = set(t for tops, _ in histories.values() for t in tops)
+        heads = sorted((t for t in heads
+                        if not any(t != o and config_extends(all_configs[o], t, all_configs) for o in heads)),
+                       reverse=True)
+        # several newest configurations on the same PDisks are reported as conflicting committed configurations below
+        if len([1 for tops, _ in histories.values() if any(t in heads for t in tops)]) > 1:
+            forced = [s for tops, s in histories.values()
+                      if any(fingerprint_hex(all_configs[t]) == args.force_use_fingerprint for t in tops)]
+            newest = ', '.join('generation %d fingerprint %s' % (t[0], fingerprint_hex(all_configs[t])) for t in heads)
+            msg = ('the PDisks read hold %d committed histories that do not continue one another (newest: %s), each '
+                   'on its own PDisks' % (len(heads), newest))
+            if not args.force_use_fingerprint:
+                report_all_and_fail(msg)
+            if not forced:
+                report_all_and_fail(msg + '; --force-use-fingerprint %s is not the newest configuration of any of them'
+                                    % args.force_use_fingerprint)
+            warn(msg + '; going on with %s (--force-use-fingerprint), the other history is lost'
+                 % args.force_use_fingerprint)
+            settled = forced[0]
+    piles, down, readable, ok = settled
     committed, proposed, top = collect(ok)
     config = committed[top][0][2]['CommittedStorageConfig']
+    if args.force_use_fingerprint and fingerprint_hex(config) != args.force_use_fingerprint:
+        report_all_and_fail('--force-use-fingerprint %s is given, but the newest committed configuration on the PDisks '
+                            'used is %s' % (args.force_use_fingerprint, fingerprint_hex(config)))
     if readable_piles(config, piles, down) != readable:
         msg = ('the chosen configuration %s puts other piles into the configuration quorum than the one used to '
                'select the PDisks' % fingerprint_hex(config))
@@ -1622,17 +1693,7 @@ def do_choose(args):
         configs_by_key.setdefault(k, items[0][2]['ProposedStorageConfig'])
 
     def extends(c, base_key):
-        """True if `c` continues the configuration `base_key` through PrevConfig links (the `extends` check of
-        ProcessCollectConfigs, distconf_fsm.cpp)."""
-        while c.get('PrevConfig'):
-            prev = c['PrevConfig']
-            key = (u64(prev.get('Generation')), fingerprint_of(prev))
-            if key == base_key:
-                return True
-            if key[0] <= base_key[0] or key[0] >= u64(c.get('Generation')) or key not in configs_by_key:
-                return False
-            c = configs_by_key[key]
-        return False
+        return config_extends(c, base_key, configs_by_key)
 
     def may_be_accepted(p, having):
         """Could the proposal `p` have reached the configuration quorum? As ProcessCollectConfigs does: the PDisks
@@ -1802,10 +1863,11 @@ def run(argv=None):
     p.add_argument('--pile', action='append', default=[], help='name of a pile that is down (repeatable)')
     p.add_argument('--pile-names')
     p.add_argument('--force-use-fingerprint', metavar='FINGERPRINT',
-                   help='when committed configurations of the newest generation conflict (different fingerprints), '
-                   'use the one with this fingerprint (hex, as printed by choose); the other history is lost. Also '
-                   'when the configurations disagree on the piles of the configuration quorum: select the PDisks by '
-                   'this configuration, or go on with it as the newest one')
+                   help='when committed configurations of the newest generation conflict (different fingerprints), or '
+                   'the PDisks hold two histories, each on its own PDisks, use the one with this fingerprint (hex, as '
+                   'printed by choose); the other history is lost. Also when the configurations disagree on the piles '
+                   'of the configuration quorum: select the PDisks by this configuration, or go on with it as the '
+                   'newest one. choose stops if it is not the newest committed configuration on the PDisks used')
     p.add_argument('--ignore-diverged-proposals', action='store_true',
                    help='ignore a ProposedStorageConfig newer than the chosen committed configuration that does not '
                    'follow it, even if it may have been accepted')

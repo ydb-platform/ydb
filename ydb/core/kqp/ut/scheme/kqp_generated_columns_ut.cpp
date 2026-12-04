@@ -6301,6 +6301,17 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             fixture.Check("SELECT k, v FROM TestTable;", "[[1;[11]]]");
         }
 
+        Y_UNIT_TEST(AlterAddNotNullVirtualColumnWithOptionalType) {
+            TTestFixture fixture(
+                "CREATE TABLE TestTable (k Int32 NOT NULL, a Int32, PRIMARY KEY (k));",
+                "INSERT INTO TestTable (k, a) VALUES (1, NULL);");
+
+            fixture.Rejects("ALTER TABLE TestTable ADD COLUMN v Optional<Int32> NOT NULL AS (a);", "expression can evaluate to NULL");
+
+            fixture.Exec("ALTER TABLE TestTable ADD COLUMN v Optional<Int32> NOT NULL AS (COALESCE(a, 0));");
+            fixture.Check("SELECT k, a, v FROM TestTable;", "[[1;#;0]]");
+        }
+
         Y_UNIT_TEST(AlterAddVirtualColumnDropAndReadd) {
             TTestFixture fixture(R"(
                 CREATE TABLE TestTable (k Int32 NOT NULL, a Int32, PRIMARY KEY (k));

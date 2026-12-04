@@ -908,7 +908,7 @@ namespace {
 
     IGraphTransformer::TStatus ValidateColumnExpressions(TExprNode::TChildrenType columnDefinitions,
         TMap<TString, TKikimrColumnMetadata>& columns, const TVector<TString>& keyColumnNames, ETableType tableType,
-        TExprContext& ctx, TTypeAnnotationContext& typeCtx, const TString& cluster, TKikimrSessionContext& sessionCtx)
+        TExprContext& ctx, TTypeAnnotationContext& typeCtx, const TString& cluster, TKikimrSessionContext& sessionCtx, bool isAddColumn = false)
     {
         THashSet<TString> generatedColumns;
         THashSet<TString> expressionColumns;
@@ -1064,7 +1064,8 @@ namespace {
             }
 
             const auto* columnAnnType = columnTuple.Item(1).Ref().GetTypeAnn()->Cast<TTypeExprType>()->GetType();
-            if (auto status = ValidateColumnExprType(columnMeta, *columnAnnType, *lambda, ctx, typeCtx);
+            const auto& columnType = isAddColumn && columnMeta.NotNull ? RemoveOptionality(*columnAnnType) : *columnAnnType;
+            if (auto status = ValidateColumnExprType(columnMeta, columnType, *lambda, ctx, typeCtx);
                 status != IGraphTransformer::TStatus::Ok)
             {
                 return status;
@@ -3117,7 +3118,7 @@ private:
         }
 
         if (auto status = ValidateColumnExpressions(addedColumns, effectiveColumns, table.KeyColumnNames,
-                ETableType::Table, ctx, Types, table.Cluster, *SessionCtx);
+                ETableType::Table, ctx, Types, table.Cluster, *SessionCtx, /* isAddColumn */ true);
             status != TStatus::Ok)
         {
             return status;

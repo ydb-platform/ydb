@@ -1,6 +1,5 @@
 #include "generated_column.h"
 #include "row_expression_determinism.h"
-#include "row_expression_pg_determinism.h"
 #include "yql_kikimr_provider_impl.h"
 #include "yql_kikimr_settings.h"
 #include "yql_kikimr_type_ann_pg.h"
@@ -20,6 +19,8 @@
 #include <ydb/library/yql/dq/type_ann/dq_type_ann.h>
 #include <ydb/services/metadata/optimization/abstract.h>
 
+#include <yql/essentials/core/services/yql_transform_pipeline.h>
+#include <yql/essentials/core/type_ann/type_ann_core.h>
 #include <yql/essentials/core/type_ann/type_ann_expr.h>
 #include <yql/essentials/core/type_ann/type_ann_impl.h>
 #include <yql/essentials/core/type_ann/type_ann_list.h>
@@ -279,6 +280,43 @@ TColumnExpressionBatch CollectDefaultExpressions(const TKikimrTableDescription& 
     return batch;
 }
 
+class TGeneratedUdfTypeAnnotation final : public IGraphTransformer {
+public:
+    TGeneratedUdfTypeAnnotation(TAutoPtr<IGraphTransformer> inner, TRowExpressionTypeChecks& checks,
+        TTypeAnnotationContext& types, TStringBuf columnName)
+        : Inner(std::move(inner))
+        , Checks(checks)
+        , Types(types)
+        , ColumnName(columnName)
+    {}
+
+    TStatus Transform(TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) override {
+        output = input;
+        if (const auto status = Checks.Annotate(*input, output, ctx, Types, ColumnName)) {
+            return *status;
+        }
+        return Inner->Transform(std::move(input), output, ctx);
+    }
+
+    NThreading::TFuture<void> GetAsyncFuture(const TExprNode& input) override {
+        return Inner->GetAsyncFuture(input);
+    }
+
+    TStatus ApplyAsyncChanges(TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) override {
+        return Inner->ApplyAsyncChanges(std::move(input), output, ctx);
+    }
+
+    void Rewind() override {
+        Inner->Rewind();
+    }
+
+private:
+    TAutoPtr<IGraphTransformer> Inner;
+    TRowExpressionTypeChecks& Checks;
+    TTypeAnnotationContext& Types;
+    TStringBuf ColumnName;
+};
+
 bool AnnotateGeneratedColumn(TExprNode::TPtr& lambda, TExprContext& ctx, TTypeAnnotationContext& typeCtx,
     bool disablePgCompatibility, TRowExpressionTypeChecks* typeChecks = nullptr, TStringBuf columnName = {})
 {
@@ -288,21 +326,26 @@ bool AnnotateGeneratedColumn(TExprNode::TPtr& lambda, TExprContext& ctx, TTypeAn
         typeCtx.UpdateDecimalConversionMode(previousMode);
     };
 
-    auto annotate = [&](const TExprNode& node, TExprNode::TPtr& output, TExprContext& ctx)
-        -> std::optional<IGraphTransformer::TStatus>
-    {
-        bool pgCallChecked = false;
-        if (!disablePgCompatibility) {
-            if (const auto status = CheckRowPgCallBeforeAnnotation(node, ctx, columnName)) {
-                if (status->Level == IGraphTransformer::TStatus::Error) {
-                    return status;
-                }
-                pgCallChecked = true;
-            }
-        }
-        return typeChecks ? typeChecks->Annotate(node, output, ctx, typeCtx, columnName, pgCallChecked) : std::nullopt;
+    if (!typeChecks || !typeChecks->NeedsAnnotation()) {
+        return NKikimr::NKqp::InstantAnnotateKqpTypes(lambda, ctx, typeCtx, disablePgCompatibility);
+    }
+
+    auto callableFactory = NKikimr::NKqp::CreateKqpTypeAnnCallableFactory(typeCtx, disablePgCompatibility);
+    auto factory = [&]() -> TAutoPtr<IGraphTransformer> {
+        auto inner = callableFactory ? callableFactory() : CreateExtCallableTypeAnnotationTransformer(typeCtx);
+        return new TGeneratedUdfTypeAnnotation(std::move(inner), *typeChecks, typeCtx, columnName);
     };
-    return NKikimr::NKqp::InstantAnnotateKqpTypes(lambda, ctx, typeCtx, disablePgCompatibility, annotate);
+    auto transformer = TTransformationPipeline(&typeCtx, factory)
+        .AddPreTypeAnnotation()
+        .Add(CreateFunctorTransformer([](const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {
+            output = input;
+            ctx.Step.Done(TExprStep::ExprEval);
+            return IGraphTransformer::TStatus::Ok;
+        }), "EvaluateExpression", TIssuesIds::CORE_PRE_TYPE_ANN)
+        .AddIOAnnotation()
+        .AddTypeAnnotationTransformer()
+        .Build();
+    return InstantTransform(*transformer, lambda, ctx) == IGraphTransformer::TStatus::Ok;
 }
 
 IGraphTransformer::TStatus CoerceColumnLambdaToColumnType(TExprNode::TPtr& lambda, const TTypeAnnotationNode* rowType,

@@ -55,6 +55,7 @@ struct TScopedState: public TThrRefBase {
     TDeferredAtom CurrCluster;
     bool PragmaClassicDivision = true;
     bool PragmaCheckedOps = false;
+    TMaybe<TStringBuf> TestBitImplementation;
     bool StrictJoinKeyTypes = false;
     bool UnicodeLiterals = false;
     bool WarnUntypedStringLiterals = false;

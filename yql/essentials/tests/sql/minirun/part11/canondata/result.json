@@ -562,6 +562,20 @@
             "uri": "https://{canondata_backend}/1773845/c64331fbabc4115113182d66ef39ca53f27417a2/resource.tar.gz#test.test_expr-cast_decimal_integral_implicit-default.txt-Results_/results.txt"
         }
     ],
+    "test.test[expr-core_func_test_bit-legacy-Debug]": [
+        {
+            "checksum": "bbc56b765ccba7eb5f71d8b60475c8b5",
+            "size": 1894,
+            "uri": "https://{canondata_backend}/1942525/4c46421536402bfb37fc87ff1fba158df26b1aa1/resource.tar.gz#test.test_expr-core_func_test_bit-legacy-Debug_/opt.yql"
+        }
+    ],
+    "test.test[expr-core_func_test_bit-legacy-Results]": [
+        {
+            "checksum": "eea09f514f8f52b5a0b988bb2f70d9fc",
+            "size": 5118,
+            "uri": "https://{canondata_backend}/1942525/4c46421536402bfb37fc87ff1fba158df26b1aa1/resource.tar.gz#test.test_expr-core_func_test_bit-legacy-Results_/results.txt"
+        }
+    ],
     "test.test[expr-current_tz-default.txt-Debug]": [
         {
             "checksum": "8ec725465e5dea178d3bf19a128cef19",
@@ -1235,20 +1249,6 @@
             "checksum": "bddc491706202596ccf6eb6e7aca9265",
             "size": 5315,
             "uri": "https://{canondata_backend}/1773845/c64331fbabc4115113182d66ef39ca53f27417a2/resource.tar.gz#test.test_select-autogen_columns_conflict-default.txt-Results_/results.txt"
-        }
-    ],
-    "test.test[select-core_func_test_bit-default.txt-Debug]": [
-        {
-            "checksum": "77122d9689e5286e7f1072e93e70a723",
-            "size": 613,
-            "uri": "https://{canondata_backend}/1773845/c64331fbabc4115113182d66ef39ca53f27417a2/resource.tar.gz#test.test_select-core_func_test_bit-default.txt-Debug_/opt.yql"
-        }
-    ],
-    "test.test[select-core_func_test_bit-default.txt-Results]": [
-        {
-            "checksum": "8791a4ea0f5e77b4c4d2acc54f0f3568",
-            "size": 1371,
-            "uri": "https://{canondata_backend}/1773845/c64331fbabc4115113182d66ef39ca53f27417a2/resource.tar.gz#test.test_select-core_func_test_bit-default.txt-Results_/results.txt"
         }
     ],
     "test.test[select-digits--Debug]": [

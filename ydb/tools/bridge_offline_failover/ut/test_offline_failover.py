@@ -32,11 +32,14 @@ m = load_module(SOURCE)
 
 
 def make_config(pile_names=('pile0', 'pile1'), states=None, inline=True, generation=5, cs_generation=1,
-                primary=1, promoted=None, prev_style='parent'):
-    """Bridged storage config: per pile 3 nodes in 3 DCs, one PDisk each; static bridge proxy group 0 with a
-    mirror-3-dc part in every pile (group 0 itself is the inline part in the first pile when inline=True).
-    PrevConfig is written as SetStorageConfigParent does (prev_style='parent') or as the whole previous configuration,
-    as older ydbd do (prev_style='full')."""
+                primary=1, promoted=None, prev_style='parent', erasure='mirror-3-dc'):
+    """Bridged storage config: per pile 3 nodes in 3 DCs (erasure='mirror-3-dc') or 8 nodes in one DC
+    (erasure='block-4-2'), one PDisk each; static bridge proxy group 0 with a part of that erasure in every pile (group
+    0 itself is the inline part in the first pile when inline=True). PrevConfig is written as SetStorageConfigParent
+    does (prev_style='parent') or as the whole previous configuration, as older ydbd do (prev_style='full')."""
+    block = erasure == 'block-4-2'
+    per_pile = 8 if block else 3
+    species = 4 if block else 9
     n_piles = len(pile_names)
     states = list(states or ['SYNCHRONIZED'] * n_piles)
     nodes = []
@@ -50,25 +53,32 @@ def make_config(pile_names=('pile0', 'pile1'), states=None, inline=True, generat
         part_ids.append(part_id)
     proxy = {'GroupID': 0, 'GroupGeneration': 1, 'BridgeGroupState': {'Pile': []}}
     if inline:
-        proxy.update({'ErasureSpecies': 9, 'Rings': []})
+        proxy.update({'ErasureSpecies': species, 'Rings': []})
     groups.append(proxy)
     for p, name in enumerate(pile_names):
-        part = proxy if (inline and p == 0) else {'GroupID': part_ids[p], 'GroupGeneration': 1, 'ErasureSpecies': 9,
-                                                  'Rings': [], 'BridgeProxyGroupId': 0, 'BridgePileId': p + 1}
+        part = proxy if (inline and p == 0) else {'GroupID': part_ids[p], 'GroupGeneration': 1,
+                                                  'ErasureSpecies': species, 'Rings': [], 'BridgeProxyGroupId': 0,
+                                                  'BridgePileId': p + 1}
         if part is not proxy:
             groups.append(part)
         proxy['BridgeGroupState']['Pile'].append({'GroupId': part_ids[p], 'GroupGeneration': 1, 'Stage': 'SYNCED'})
-        for dc in range(3):
-            node_id = p * 3 + dc + 1
-            host = 'host-%s-%d.example' % (name, dc)
+        if block:
+            part['Rings'].append({'FailDomains': []})
+        for i in range(per_pile):
+            node_id = p * per_pile + i + 1
+            host = 'host-%s-%d.example' % (name, i)
             nodes.append({'Host': host, 'Port': 19001, 'NodeId': node_id,
-                          'Location': {'BridgePileName': name, 'DataCenter': 'dc-%d' % (dc + 1)}})
+                          'Location': {'BridgePileName': name, 'DataCenter': 'dc-%d' % (1 if block else i + 1)}})
             hosts.append({'Key': {'Fqdn': host, 'IcPort': 19001}, 'HostConfigId': '1', 'EnforcedNodeId': node_id})
             pdisks.append({'NodeID': node_id, 'PDiskID': 1, 'Path': '/dev/disk/by-partlabel/ydb_disk_1',
                            'PDiskGuid': str(1000 + node_id), 'PDiskCategory': '1'})
             location = {'NodeID': node_id, 'PDiskID': 1, 'VDiskSlotID': 0, 'PDiskGuid': str(1000 + node_id)}
-            part['Rings'].append({'FailDomains': [{'VDiskLocations': [location]}]})
-            vdisks.append({'VDiskID': {'GroupID': part_ids[p], 'GroupGeneration': 1, 'Ring': dc, 'Domain': 0,
+            if block:  # one ring of 8 fail domains
+                part['Rings'][0]['FailDomains'].append({'VDiskLocations': [location]})
+            else:  # a ring (fail realm) per DC
+                part['Rings'].append({'FailDomains': [{'VDiskLocations': [location]}]})
+            ring, domain = (0, i) if block else (i, 0)
+            vdisks.append({'VDiskID': {'GroupID': part_ids[p], 'GroupGeneration': 1, 'Ring': ring, 'Domain': domain,
                                        'VDisk': 0},
                            'VDiskLocation': {'NodeID': node_id, 'PDiskID': 1, 'VDiskSlotID': 0,
                                              'PDiskGuid': str(1000 + node_id)}})
@@ -84,7 +94,7 @@ def make_config(pile_names=('pile0', 'pile1'), states=None, inline=True, generat
         history.append({'ClusterState': cs.to_json()})
 
     def state_storage():
-        return {'RingGroups': [{'NToSelect': 3, 'Ring': [{'Node': [p * 3 + i + 1]} for i in range(3)],
+        return {'RingGroups': [{'NToSelect': 3, 'Ring': [{'Node': [p * per_pile + i + 1]} for i in range(3)],
                                 'BridgePileId': p + 1, 'PileState': 'SYNCHRONIZED'} for p in range(n_piles)],
                 'ClusterStateGeneration': str(cs.generation), 'ClusterStateGuid': str(cs.guid)}
 
@@ -541,6 +551,97 @@ class TestFailover(unittest.TestCase):
         self.assertEqual(code, 0, out + err)
         self.assertIn('host-pile1-2.example.json', out.split('Chosen:')[1])
         self.assertIn('--force-use-fingerprint', err)
+
+    def index_of(self, base, records):
+        """Index of the PDisks of `base`: records[host] is the metadata read from its PDisk, a host not in records
+        is not read."""
+        rows = []
+        for n in base['AllNodes']:
+            host = n['Host']
+            rec = records.get(host)
+            rows.append((host, '/dev/disk/by-partlabel/ydb_disk_1',
+                         self.write('%s.json' % host, rec) if rec is not None else ''))
+        return self.write_index(rows)
+
+    def test_choose_competing_proposals(self):
+        # two different proposals of generation 6 with the same parent are on two PDisks of the surviving pile, the
+        # third PDisk is not read: either may have been accepted, and nothing tells which one
+        base = make_config(cs_generation=2)
+        first = make_config(cs_generation=2, generation=6)
+        second = copy.deepcopy(first)
+        second['Fingerprint'] = base64.b64encode(b'second').decode()
+        records = {'host-pile1-0.example': {'CommittedStorageConfig': base, 'ProposedStorageConfig': first},
+                   'host-pile1-1.example': {'CommittedStorageConfig': base, 'ProposedStorageConfig': second}}
+        index = self.index_of(base, records)
+        code, out, err = run('choose', '--index', index, '--pile', 'pile0')
+        self.assertEqual(code, 1, out + err)
+        self.assertEqual(out.count('may have been accepted'), 2, out)
+        self.assertIn('none of them continues the other', err)
+        self.assertIn('host-pile1-0.example.json', err)
+        self.assertIn('host-pile1-1.example.json', err)
+        self.assertNotIn('Chosen:', out)
+        # the operator may pick one
+        code, out, err = run('choose', '--index', index, '--pile', 'pile0', '--use-proposed-fingerprint',
+                             m.fingerprint_hex(second))
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('host-pile1-1.example.json', out.split('Chosen:')[1])
+        # the third PDisk read without either proposal: no majority of the data centers of the pile could have accepted
+        # them (HasDiskQuorum), the committed configuration is chosen
+        records['host-pile1-2.example'] = {'CommittedStorageConfig': base}
+        code, out, err = run('choose', '--index', self.index_of(base, records), '--pile', 'pile0')
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(out.count('could not have been accepted'), 2, out)
+        self.assertIn('Chosen: committed', out)
+
+    def test_choose_group_quorum_rule(self):
+        # block-4-2: a proposal is accepted only with 6 of 8 VDisks; 5 of 8 is a majority, but not a quorum
+        base = make_config(cs_generation=2, erasure='block-4-2')
+        proposal = make_config(cs_generation=2, erasure='block-4-2', generation=6)
+        for holders, accepted in ((5, False), (6, True)):
+            records = {}
+            for i in range(8):
+                rec = {'CommittedStorageConfig': base}
+                if i < holders:
+                    rec['ProposedStorageConfig'] = proposal
+                records['host-pile1-%d.example' % i] = rec
+            code, out, err = run('choose', '--index', self.index_of(base, records), '--pile', 'pile0')
+            self.assertEqual(code, 0, out + err)
+            self.assertIn('static group 1: read 8 of 8 PDisks', out)
+            if accepted:
+                self.assertIn('may have been accepted', out)
+                self.assertIn('Chosen: proposed', out)
+            else:
+                self.assertIn('could not have been accepted', out)
+                self.assertIn('Chosen: committed', out)
+        # the rules of distconf (TQuorumChecker*)
+        group = {'ErasureSpecies': 9, 'Rings': [{'FailDomains': [{'VDiskLocations': [{}]}] * 3}] * 3}
+        every = set((r, d, 0) for r in range(3) for d in range(3))
+        self.assertTrue(m.group_quorum(group, every - {(0, 0, 0), (0, 1, 0), (0, 2, 0), (1, 0, 0)}))
+        self.assertFalse(m.group_quorum(group, every - {(0, 0, 0), (0, 1, 0), (1, 0, 0), (1, 1, 0)}))
+        self.assertFalse(m.group_quorum(group, every - {(0, 0, 0), (1, 0, 0), (2, 0, 0)}))
+        with self.assertRaises(m.Fail):
+            m.group_quorum({'ErasureSpecies': 1, 'Rings': []}, set())
+
+    def test_choose_next_command_from_proposal(self):
+        # the committed configuration has pile0 primary, the chosen proposal makes pile1 primary, and pile1 is down:
+        # the next command needs --new-primary of the proposal
+        base = make_config(cs_generation=2)
+        proposal = make_config(cs_generation=3, generation=6, primary=2)
+        records = dict(('host-pile0-%d.example' % i, {'CommittedStorageConfig': base, 'ProposedStorageConfig': proposal})
+                       for i in range(3))
+        code, out, err = run('choose', '--index', self.index_of(base, records), '--pile', 'pile1')
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('Chosen: proposed', out)
+        self.assertIn('Cluster state of the chosen proposal', out)
+        cmd = [line for line in out.splitlines() if line.startswith('Next:')][0].split()[2:]
+        self.assertIn('--new-primary pile0', ' '.join(cmd))
+        new_file = os.path.join(self.tmp, 'new.json')
+        cmd[cmd.index('--out') + 1] = new_file
+        code, _, err = run(*cmd)
+        self.assertEqual(code, 0, err)
+        with open(new_file) as f:
+            new = json.load(f)['CommittedStorageConfig']
+        self.assertEqual(new['PrevConfig']['Generation'], '6')
 
 
 if __name__ == '__main__':

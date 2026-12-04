@@ -35,25 +35,41 @@ def subst(block, **kw):
     for k, v in kw.items():
         block = block.replace('<%s>' % k, v)
     return block
+def check(ok, what):
+    if not ok:
+        print('SIMULATION FAILED: ' + what)
+        sys.exit(1)
+def last_line(text):
+    lines = text.strip().splitlines()
+    return lines[-1] if lines else ''
 
 # scenario A, from the admin machine
 first = find('--tsv > drives.tsv').replace('<host>', 'host-pile1-0.example').replace('nvme_01', 'ydb_disk_1').replace(' [--pile pileN ...]', '')
-sh(first, 'step 2A.1: first read + plan')
-sh(find(': > index.tsv'), 'step 2A.2: collect')
+rc, _ = sh(first, 'step 2A.1: first read + plan')
+check(rc == 0, 'first read + plan')
+rc, _ = sh(find(': > index.tsv'), 'step 2A.2: collect')
+check(rc == 0, 'collect')
 rc, out = sh('cat index.tsv; python3 $SCRIPT choose --index index.tsv --pile pile0', 'step 2A.3: choose')
+check(rc == 0, 'choose')
 m = re.search(r'Chosen: committed configuration from (\S+) \((\S+) (\S+)\)', out)
+check(m is not None, 'choose has chosen the committed configuration')
 fname, host, path = m.group(1), m.group(2), m.group(3)
 home = os.path.join(store, host, 'home'); os.makedirs(home)
 shutil.copy(fname, home); shutil.copy(env['SCRIPT'], home)
 meta = os.path.basename(fname)
 
 # on the worker node
-sh('python3 bridge_offline_failover.py failover --metadata %s --pile pile0 --new-primary pile1 --out new-metadata.json'
-   % meta, 'step 3: failover on ' + host, cwd=home, host=host)
-sh(subst(find('written.json'), PATH=path), 'step 4: write + verify', cwd=home, host=host)
+rc, _ = sh('python3 bridge_offline_failover.py failover --metadata %s --pile pile0 --new-primary pile1 --out new-metadata.json'
+           % meta, 'step 3: failover on ' + host, cwd=home, host=host)
+check(rc == 0, 'failover')
+rc, out = sh(subst(find('written.json'), PATH=path), 'step 4: write + verify', cwd=home, host=host)
+check(rc == 0 and last_line(out) == 'OK', 'write + verify must end with OK')
 rc, _ = sh(subst(find('--from-json <файл с исходными метаданными>').replace('<файл с исходными метаданными>', meta),
                  PATH=path), 'rollback', cwd=home, host=host)
-rc, _ = sh(subst(find('written.json'), PATH=path).split('\n', 1)[1], 'verify after rollback (must be MISMATCH)',
-           cwd=home, host=host)
+check(rc == 0, 'rollback')
+rc, out = sh(subst(find('written.json'), PATH=path).split('\n', 1)[1], 'verify after rollback (must be MISMATCH)',
+             cwd=home, host=host)
+check(rc == 1 and last_line(out) == 'MISMATCH', 'verify after rollback must end with MISMATCH')
 print('systemctl calls:'); print(open(os.path.join(store, 'systemctl.log')).read())
 shutil.rmtree(tmp)
+print('SIMULATION OK')

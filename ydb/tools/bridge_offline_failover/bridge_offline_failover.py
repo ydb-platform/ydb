@@ -545,6 +545,81 @@ def static_vdisks(config):
     return res
 
 
+# Quorum rules of the static groups (TTopology::CreateQuorumChecker, blobstorage_groupinfo.cpp). For TQuorumCheckerOrdinary
+# and TQuorumCheckerMirror3of4: ErasureSpecies -> the number of fail domains that may fail.
+ERASURE_FAILED_DOMAINS = {
+    0: 0,   # ErasureNone
+    4: 2,   # Erasure4Plus2Block
+    10: 3,  # Erasure4Plus3Block
+    12: 3,  # Erasure3Plus3Block
+    18: 2,  # ErasureMirror3of4
+    19: 2,  # Erasure8Plus2Block
+}
+ERASURE_MIRROR_3DC = 9
+
+
+def group_quorum(group, confirmed):
+    """CheckQuorumForGroup: True if the VDisks in `confirmed` ((ring, domain, vdisk) of the group) make a quorum of the
+    group. A fail domain counts only when all its VDisks are confirmed; the others are failed."""
+    species = u64(group.get('ErasureSpecies'))
+    failed = []  # number of failed fail domains in every ring (fail realm)
+    for r, ring in enumerate(group.get('Rings', [])):
+        n = 0
+        for d, domain in enumerate(ring.get('FailDomains', [])):
+            if any((r, d, v) not in confirmed for v in range(len(domain.get('VDiskLocations', [])))):
+                n += 1
+        failed.append(n)
+    if species == ERASURE_MIRROR_3DC:  # TQuorumCheckerMirror3dc
+        return sum(1 for n in failed if n >= 1) <= 2 and sum(1 for n in failed if n >= 2) <= 1
+    if species not in ERASURE_FAILED_DOMAINS:
+        raise Fail('static group %d has erasure species %d unknown to this script' % (group_id(group), species))
+    return sum(failed) <= ERASURE_FAILED_DOMAINS[species]
+
+
+def has_storage_quorum(config, disks):
+    """HasStorageQuorum (distconf_quorum.cpp) for the PDisks `disks` ({(host, path)}): every static group with VDisks
+    of its own has a quorum, except the pile parts of the piles outside the configuration quorum of `config`."""
+    cs = ClusterState(config.get('ClusterState'))
+    group_piles = static_group_piles(config)
+    confirmed = {}  # groupId -> {(ring, domain, vdisk)}
+    for gid, v, pdisk, node in static_vdisks(config):
+        if ((node or {}).get('Host'), (pdisk or {}).get('Path')) in disks:
+            vid = v.get('VDiskID', {})
+            confirmed.setdefault(gid, set()).add((u64(vid.get('Ring')), u64(vid.get('Domain')), u64(vid.get('VDisk'))))
+    for group in service_set(config).get('Groups', []):
+        gid = group_id(group)
+        if 'BridgeGroupState' in group and not group.get('Rings'):
+            continue  # a bridge proxy group has no VDisks of its own
+        pile_id = group_piles.get(gid)
+        if pile_id and not REQUIRES_CONFIG_QUORUM[cs.pile_state(pile_id)]:
+            continue
+        if not group_quorum(group, confirmed.get(gid, set())):
+            return False
+    return True
+
+
+def has_disk_quorum(config, piles, disks):
+    """HasDiskQuorum (distconf_quorum.cpp) for the drives `disks` ({(host, path)}): in every pile of the configuration
+    quorum of `config`, a strict majority of the data centers has a strict majority of its drives
+    (EnumerateConfigDrives) in `disks`. None if the configuration lists no drives."""
+    drives = enumerate_config_drives(config)
+    if not drives:
+        return None
+    cs = ClusterState(config.get('ClusterState'))
+    status = dict((i + 1, {}) for i, state in enumerate(cs.per_pile) if REQUIRES_CONFIG_QUORUM[state])
+    for node, path in drives:
+        location = node.get('Location', {})
+        pile_id = piles.pile_of_location(location)
+        if pile_id in status:
+            dc = status[pile_id].setdefault(location.get('DataCenter', ''), [0, 0])
+            dc[0 if (node.get('Host'), path) in disks else 1] += 1
+    for dcs in status.values():
+        good = sum(1 for ok, err in dcs.values() if ok > err)
+        if good <= len(dcs) - good:
+            return False
+    return True
+
+
 def node_name(node):
     if node is None:
         return '?'
@@ -1538,6 +1613,40 @@ def do_choose(args):
              'whatever its relation to the committed configuration; the history it does not continue is lost'
              % (key[0], args.use_proposed_fingerprint))
         choice = ('proposed', proposed[key][0])
+
+    configs_by_key = {}  # (generation, fingerprint) -> configuration, to follow PrevConfig chains
+    for k, items in committed.items():
+        configs_by_key[k] = items[0][2]['CommittedStorageConfig']
+    for k, items in proposed.items():
+        configs_by_key.setdefault(k, items[0][2]['ProposedStorageConfig'])
+
+    def extends(c, base_key):
+        """True if `c` continues the configuration `base_key` through PrevConfig links (the `extends` check of
+        ProcessCollectConfigs, distconf_fsm.cpp)."""
+        while c.get('PrevConfig'):
+            prev = c['PrevConfig']
+            key = (u64(prev.get('Generation')), fingerprint_of(prev))
+            if key == base_key:
+                return True
+            if key[0] <= base_key[0] or key[0] >= u64(c.get('Generation')) or key not in configs_by_key:
+                return False
+            c = configs_by_key[key]
+        return False
+
+    def may_be_accepted(p, having):
+        """Could the proposal `p` have reached the configuration quorum? As ProcessCollectConfigs does: the PDisks
+        holding it plus every drive not read must make HasConfigQuorum (drives and static groups) of `p`."""
+        not_having = read_keys - having
+        drives = set(((node or {}).get('Host'), path) for node, path in enumerate_config_drives(p))
+        drives |= set(static_pdisk_piles(p))
+        possible = drives - not_having
+        disk_quorum = has_disk_quorum(p, Piles(p, args.pile_names), possible)
+        if disk_quorum is None:
+            warn('the proposal of generation %d lists no drives (BlobStorageConfig.DefineBox): only the quorum of its '
+                 'static groups is checked' % u64(p.get('Generation')))
+        return disk_quorum is not False and has_storage_quorum(p, possible)
+
+    candidates = []  # possibly accepted proposals that continue the committed configuration
     for key in newer:
         p_entries = proposed[key]
         p = p_entries[0][2]['ProposedStorageConfig']
@@ -1546,25 +1655,15 @@ def do_choose(args):
                       % (key[0], fingerprint_hex(p), len(p_entries),
                          ': chosen (--use-proposed-fingerprint)' if key == forced_proposal[0] else ''))
             continue
-        prev = p.get('PrevConfig', {})
-        extends = u64(prev.get('Generation')) == top[0] and fingerprint_of(prev) == top[1]
-        having = set((e[0], e[1]) for e in p_entries)
-        possible = True
-        for gid in sorted(by_group):
-            pile_id = group_piles.get(gid, 0)
-            if pile_id and (pile_id in down or not REQUIRES_CONFIG_QUORUM[cs.pile_state(pile_id)]):
-                continue
-            disks = by_group[gid]
-            without = sum(1 for d in disks if d in read_keys and d not in having)
-            if len(disks) - without < len(disks) // 2 + 1:
-                possible = False
+        extends_top = extends(p, top)
+        possible = may_be_accepted(p, set((e[0], e[1]) for e in p_entries))
         out.write('Proposed configuration of generation %d (fingerprint %s) on %d PDisk(s): %s, %s\n'
                   % (key[0], fingerprint_hex(p), len(p_entries),
-                     'extends the committed one' if extends else 'does NOT extend the committed one',
+                     'extends the committed one' if extends_top else 'does NOT extend the committed one',
                      'may have been accepted' if possible else 'could not have been accepted'))
-        if possible and extends and choice[0] == 'committed':
-            choice = ('proposed', p_entries[0])
-        elif possible and not extends:
+        if possible and extends_top:
+            candidates.append(key)
+        elif possible and not extends_top:
             msg = ('a proposal of generation %d (fingerprint %s, files %s) may have been accepted, but it does not '
                    'follow the newest committed configuration' % (key[0], fingerprint_hex(p),
                                                                   ', '.join(e[3] for e in p_entries)))
@@ -1573,9 +1672,32 @@ def do_choose(args):
                            'to drop it, or with --use-proposed-fingerprint %s to go on with it'
                            % fingerprint_hex(p))
             warn(msg + '; ignored (--ignore-diverged-proposals)')
+    if candidates:
+        # the newest one; every other possibly accepted proposal must be on its history ("Conflicting possibly chosen
+        # configurations" in ProcessCollectConfigs)
+        best = max(candidates)
+        rivals = [k for k in candidates if k != best and not extends(configs_by_key[best], k)]
+        if rivals:
+            for k in [best] + rivals:
+                info('Proposal of generation %d, fingerprint %s, may have been accepted; found in:'
+                     % (k[0], fingerprint_hex(configs_by_key[k])))
+                for e in proposed[k]:
+                    info('    %s %s  file %s' % (e[0], e[1], e[3]))
+            raise Fail('proposals %s may each have been accepted, and none of them continues the other: the PDisks '
+                       'read do not tell which one was. Read more PDisks (the static group PDisks not read yet) and '
+                       'run choose again, or pick one by --use-proposed-fingerprint <FINGERPRINT> (the history of the '
+                       'other one is lost)' % ', '.join(fingerprint_hex(configs_by_key[k]) for k in [best] + rivals))
+        choice = ('proposed', proposed[best][0])
 
     host, path, _, fname = choice[1]
     out.write('\nChosen: %s configuration from %s (%s %s)\n' % (choice[0], fname, host, path))
+    # the next step works on the chosen configuration: take the primary pile and the candidates from it
+    chosen = choice[1][2]['CommittedStorageConfig' if choice[0] == 'committed' else 'ProposedStorageConfig']
+    chosen_piles = Piles(chosen, args.pile_names)
+    chosen_cs = ClusterState(chosen['ClusterState'])
+    chosen_down = set(chosen_piles.id_by_name(n) for n in args.pile)
+    if choice[0] == 'proposed':
+        out.write('Cluster state of the chosen proposal: %s\n' % describe_cluster_state(chosen_cs, chosen_piles))
     out.write('Do the rest on node %s: build the new metadata and write it to %s there, then start ydbd there '
               'first.\n' % (host, path))
     cmd = ['bridge_offline_failover.py', 'failover', '--metadata', fname]
@@ -1583,9 +1705,14 @@ def do_choose(args):
         cmd += ['--base', choice[0]]
     for name in args.pile:
         cmd += ['--pile', name]
-    if cs.primary in down:
-        candidates = [piles.name(i + 1) for i, s in enumerate(cs.per_pile) if s == SYNCHRONIZED and i + 1 not in down]
-        cmd += ['--new-primary', '<one of: %s>' % ', '.join(candidates) if candidates else '<no SYNCHRONIZED pile left>']
+    if chosen_cs.primary in chosen_down:
+        new_primary = [chosen_piles.name(i + 1) for i, s in enumerate(chosen_cs.per_pile)
+                       if s == SYNCHRONIZED and i + 1 not in chosen_down]
+        if len(new_primary) == 1:
+            cmd += ['--new-primary', new_primary[0]]
+        else:
+            cmd += ['--new-primary', '<one of: %s>' % ', '.join(new_primary) if new_primary
+                    else '<no SYNCHRONIZED pile left>']
     if max_seen + 1 > max_generation_in(load_record(fname)) + 1:
         cmd += ['--min-generation', str(max_seen + 1)]
     cmd += ['--out', 'new-metadata.json']

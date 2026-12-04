@@ -876,15 +876,16 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         AssertSpawn(release);
         AssertLink(release, compile, NKqp::FollowsFromRelation);
 
-        // Conversion errors are returned as status, not thrown out of the compiler.
-        const TString failureTrace = "00-77777777777777777777777777777777-7777777777777777-01";
-        auto failed = client.ExecuteQuery("SELECT Id FROM `/Root/Customers`; SELECT Id FROM `/Root/Orders`;",
+        // The multi-statement policy enables a legacy retry; the failed conversion stays in the trace.
+        const TString fallbackTrace = "00-77777777777777777777777777777777-7777777777777777-01";
+        auto result = client.ExecuteQuery("SELECT Id FROM `/Root/Customers`; SELECT Id FROM `/Root/Orders`;",
             NYdb::NQuery::TTxControl::NoTx(), NYdb::NQuery::TExecuteQuerySettings()
-                .ExecMode(NYdb::NQuery::EExecMode::Explain).TraceParent(failureTrace)).GetValueSync();
-        UNIT_ASSERT(!failed.IsSuccess());
-        const auto failure = WaitForExternalTrace(runtime, failureTrace, {"Compile query", "Convert to new RBO operators"});
-        AssertStatus(failure, "Convert to new RBO operators", NTraceProto::Status::STATUS_CODE_ERROR);
-        AssertStatus(failure, "Compile query", NTraceProto::Status::STATUS_CODE_ERROR);
+                .ExecMode(NYdb::NQuery::EExecMode::Explain).TraceParent(fallbackTrace)).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Fallback due to multiple statements flag");
+        const auto fallback = WaitForExternalTrace(runtime, fallbackTrace, {"Compile query", "Convert to new RBO operators"});
+        AssertStatus(fallback, "Convert to new RBO operators", NTraceProto::Status::STATUS_CODE_ERROR);
+        AssertStatus(fallback, "Compile query", NTraceProto::Status::STATUS_CODE_OK);
     }
 
     Y_UNIT_TEST(IndexMetadataDependencies) {

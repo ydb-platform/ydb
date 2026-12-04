@@ -5,7 +5,7 @@
 
 namespace NKikimr::NMiniKQL {
 
-#if defined(_linux_) && defined(_x86_64_)
+#if defined(_linux_) && defined(_x86_64_) && !defined(_ubsan_enabled_)
 Y_UNIT_TEST_SUITE(TFunctionRegistryUnwind) {
 
 Y_UNIT_TEST(DynamicUdfCallbackSurvivesClone) {

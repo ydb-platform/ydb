@@ -21,12 +21,8 @@ bool TDataShard::HasDatabaseFreezeWrites() const {
             return true;
         }
     }
-    for (const auto& [_, op] : Pipeline.GetImmediateOps()) {
-        if (!op->IsReadOnly()) {
-            return true;
-        }
-    }
-    return DatabaseFreezeLocalWrites
+    return Pipeline.HasImmediateWriteOps()
+        || DatabaseFreezeLocalWrites
         || bool(VolatileTxManager.GetTxMap())
         || Pipeline.HasCommittingOpsBelow(TRowVersion::Max())
         || !CommittingChangeRecords.empty();

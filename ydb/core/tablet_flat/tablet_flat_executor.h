@@ -522,6 +522,10 @@ namespace NFlatExecutorSetup {
         // memory usage excluding transactions and executor cache.
         virtual ui64 GetMemoryUsage() const { return 50 << 10; }
 
+        // Append tablet-specific, on-demand status to a counters response.
+        virtual void OnTabletCounters(const NKikimrTabletBase::TEvGetCounters&,
+            NKikimrTabletBase::TEvGetCountersResponse&) const {}
+
         virtual void OnLeaderUserAuxUpdate(TString) { /* default */ }
 
         virtual bool ReadOnlyLeaseEnabled();

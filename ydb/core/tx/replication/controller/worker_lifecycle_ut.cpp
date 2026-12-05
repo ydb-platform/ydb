@@ -16,6 +16,7 @@
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/scope.h>
 #include <util/string/printf.h>
 
 namespace NKikimr::NReplication::NController {
@@ -27,24 +28,47 @@ namespace NKikimr::NReplication::NController {
 Y_UNIT_TEST_SUITE(WorkerLifecycle) {
     using namespace NTestHelpers;
 
-    ui32 WaitForControllerGeneration(TTestActorRuntime& runtime, ui64 controllerId, ui32 after) {
+    ui32 WaitForControllerGeneration(TTestActorRuntimeBase& runtime, ui64 controllerId, ui32 after,
+            TDuration timeout = TDuration::Seconds(30), TActorId proxy = MakeStateStorageProxyID()) {
         const auto edge = runtime.AllocateEdgeActor();
-        const auto deadline = TMonotonic::Now() + TDuration::Seconds(30);
+        const auto deadline = TMonotonic::Now() + timeout;
         ui32 generation = 0;
-        for (auto now = TMonotonic::Now(); now < deadline; now = TMonotonic::Now()) {
-            runtime.Send(new IEventHandle(MakeStateStorageProxyID(), edge,
-                new TEvStateStorage::TEvLookup(controllerId, 0)));
-            const auto info = runtime.GrabEdgeEvent<TEvStateStorage::TEvInfo>(edge, deadline - now);
-            if (info && info->Get()->Status == NKikimrProto::OK) {
-                generation = info->Get()->CurrentGeneration;
-                if (generation > after) {
-                    break;
-                }
+        while (TMonotonic::Now() < deadline) {
+            runtime.Send(new IEventHandle(proxy, edge, new TEvStateStorage::TEvLookup(controllerId, 0)));
+            const auto remaining = deadline - TMonotonic::Now();
+            if (!remaining) {
+                break;
             }
-            Sleep(TDuration::MilliSeconds(100));
+            const auto previousTimeout = runtime.SetDispatchTimeout(remaining);
+            Y_DEFER { runtime.SetDispatchTimeout(previousTimeout); };
+            try {
+                const auto info = runtime.GrabEdgeEvent<TEvStateStorage::TEvInfo>(edge, remaining);
+                if (info && info->Get()->Status == NKikimrProto::OK) {
+                    generation = info->Get()->CurrentGeneration;
+                    if (generation > after && TMonotonic::Now() < deadline) {
+                        return generation;
+                    }
+                }
+            } catch (const TEmptyEventQueueException&) {
+                break;
+            }
+            Sleep(Min(TDuration::MilliSeconds(100), deadline - TMonotonic::Now()));
         }
-        UNIT_ASSERT_GT_C(generation, after, "Controller " << controllerId);
-        return generation;
+        ythrow yexception() << "Timed out waiting for controller " << controllerId
+            << " generation after " << after << ", last observed " << generation;
+    }
+
+    Y_UNIT_TEST(SilentControllerLookupTimesOut) {
+        TTestActorRuntimeBase runtime(1, true);
+        runtime.Initialize();
+        const auto silentProxy = runtime.AllocateEdgeActor();
+        const auto previousTimeout = TDuration::Seconds(10);
+        runtime.SetDispatchTimeout(previousTimeout);
+        const auto start = TMonotonic::Now();
+        UNIT_ASSERT_EXCEPTION_CONTAINS(WaitForControllerGeneration(runtime, 42, 0,
+            TDuration::MilliSeconds(100), silentProxy), yexception, "Timed out waiting for controller 42");
+        UNIT_ASSERT_LT(TMonotonic::Now() - start, TDuration::Seconds(3));
+        UNIT_ASSERT_VALUES_EQUAL(runtime.SetDispatchTimeout(previousTimeout), previousTimeout);
     }
 
     // RebootTablet waits for TEvBoot through the dispatcher, which is unavailable with real threads.

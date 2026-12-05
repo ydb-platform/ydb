@@ -85,6 +85,7 @@ public:
         if (Replication) {
             Replication->Progress(ctx);
         }
+        Self->MaybeResumeDeferredAlter(Ev->Get()->ReplicationId, ctx);
     }
 
 }; // TTxDropStreamResult

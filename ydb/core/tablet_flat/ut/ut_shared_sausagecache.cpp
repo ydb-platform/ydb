@@ -2184,7 +2184,7 @@ Y_UNIT_TEST(TryKeepInMemoryMode_AfterCompaction) {
     UNIT_ASSERT_VALUES_EQUAL(retried, (TVector<ui32>{100, 100, 14, 2}));
     UNIT_ASSERT_DOUBLES_EQUAL(counters->ActiveBytes->Val(), static_cast<i64>(10_MB), static_cast<i64>(1_MB / 3));
     // Metadata shares the 10 MiB budget, reducing the number of retained index pages.
-    UNIT_ASSERT_VALUES_EQUAL(counters->ActivePages->Val(), 135);
+    UNIT_ASSERT_VALUES_EQUAL(counters->ActivePages->Val(), 136);
     CheckCacheUsageWithMetadata(*counters);
     UNIT_ASSERT_DOUBLES_EQUAL(counters->PassiveBytes->Val(), static_cast<i64>(0_MB), static_cast<i64>(1_MB / 3));
     UNIT_ASSERT_VALUES_EQUAL(counters->PassivePages->Val(), 1);
@@ -2203,7 +2203,7 @@ Y_UNIT_TEST(TryKeepInMemoryMode_AfterCompaction) {
     LogCounters(counters);
     UNIT_ASSERT_VALUES_EQUAL(retried, (TVector<ui32>{100}));
     UNIT_ASSERT_DOUBLES_EQUAL(counters->ActiveBytes->Val(), static_cast<i64>(10_MB), static_cast<i64>(1_MB / 3));
-    UNIT_ASSERT_VALUES_EQUAL(counters->ActivePages->Val(), 135);
+    UNIT_ASSERT_VALUES_EQUAL(counters->ActivePages->Val(), 136);
     CheckCacheUsageWithMetadata(*counters);
     UNIT_ASSERT_DOUBLES_EQUAL(counters->PassiveBytes->Val(), static_cast<i64>(0_MB), static_cast<i64>(1_MB / 3));
     UNIT_ASSERT_VALUES_EQUAL(counters->PassivePages->Val(), 1);

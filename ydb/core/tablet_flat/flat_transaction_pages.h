@@ -133,6 +133,7 @@ enum class EPageCacheEvent {
 
 enum class EPageCacheResultKind {
     Pages,
+    SharedMetadata,
     WorkingSetTooLarge,
     ResourcesReady,
     ResourcePressure,
@@ -196,6 +197,10 @@ public:
     virtual THolder<NActors::IEventBase> MakeCollectionUpdate(
         TIntrusiveConstPtr<NPageCollection::IPageCollection> collection, NTable::NPage::ECacheMode mode,
         TVector<NPageCollection::TBtreeSeed> btreeSeeds = {}) const = 0;
+    virtual THolder<NActors::IEventBase> MakeSharedMetadataRequest(NBlockIO::EPriority,
+        TIntrusiveConstPtr<NPageCollection::IPageCollection>, ui64 = 0) const {
+        return {};
+    }
     virtual THolder<NActors::IEventBase> MakeUnregisterRequest() const = 0;
 };
 
@@ -203,6 +208,8 @@ public:
 class IExecutorPageCache {
 public:
     virtual ~IExecutorPageCache() = default;
+    virtual void TrackPendingMetadata(const TLogoBlobID&) {}
+    virtual void ReleasePendingMetadata(const IPageCacheRestartState*, TPageCacheEventSender) {}
 
     // Returns whether previously registered Sticky walks need replay
     virtual bool PrepareRegistration() = 0;

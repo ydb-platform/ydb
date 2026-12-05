@@ -324,13 +324,20 @@ TLoader::TFetch TLoader::StageCreatePartView(bool preloadIndex)
         }
     }
 
-    for (auto pageId: { SchemeId, GlobsId, SmallId, LargeId, ByKeyId, GarbageStatsId, TxIdStatsId }) {
+    for (auto pageId: { SchemeId, SmallId, LargeId, ByKeyId, GarbageStatsId, TxIdStatsId }) {
         Y_DEBUG_ABORT_UNLESS(pageId == Max<TPageId>() || NeedIn(EPage(LoaderEnv->GetCollection(slots.DescriptorSlot())->Page(pageId).Type)));
         getPage(pageId);
     }
 
     for (const auto& meta : ByKeyPrefixMetas) {
         getPage(meta.PageId);
+    }
+
+    TIntrusiveConstPtr<NPage::TExtBlobs> blobs;
+    if (GlobsId != Max<TPageId>()) {
+        const ui32 slot = slots.DescriptorSlot();
+        const auto& collection = *LoaderEnv->GetCollection(slot);
+        blobs = LoaderEnv->TryGetBlobs(slot, collection.GetLocation(GlobsId));
     }
 
     if (auto fetch = LoaderEnv->GetFetch()) {
@@ -340,7 +347,6 @@ TLoader::TFetch TLoader::StageCreatePartView(bool preloadIndex)
     auto *scheme = getPage(SchemeId);
     auto *large = getPage(LargeId);
     auto *small = getPage(SmallId);
-    auto *blobs = getPage(GlobsId);
     auto *byKey = getPage(ByKeyId);
     auto *garbageStats = getPage(GarbageStatsId);
     auto *txIdStats = getPage(TxIdStatsId);
@@ -352,8 +358,6 @@ TLoader::TFetch TLoader::StageCreatePartView(bool preloadIndex)
     } else if (small && LoaderEnv->GetCollectionCount() != slots.OuterSlot() + 1) {
         Y_TABLET_ERROR("TPart has small blobs, " << LoaderEnv->GetCollectionCount() << " page collections");
     }
-
-    const auto extra = BlobsLabelFor(LoaderEnv->GetCollection(slots.DescriptorSlot())->Label());
 
     auto *stat = Root.HasStat() ? &Root.GetStat() : nullptr;
 
@@ -407,7 +411,7 @@ TLoader::TFetch TLoader::StageCreatePartView(bool preloadIndex)
             epoch,
             std::move(partScheme),
             { FlatGroupIndexes, FlatHistoricIndexes, BTreeGroupIndexes, BTreeHistoricIndexes },
-            blobs ? new NPage::TExtBlobs(*blobs, extra) : nullptr,
+            std::move(blobs),
             std::move(byKeyPrefixes),
             large ? new NPage::TFrames(*large) : nullptr,
             small ? new NPage::TFrames(*small) : nullptr,
@@ -555,7 +559,10 @@ TLoader::TFetch TLoader::StagePreloadData()
 
         for (TPageId pageId : xrange(total)) {
             const auto type = EPage(pageCollection->Page(pageId).Type);
-            if (type == EPage::Skip || (skipV1Shadow && type == EPage::BTreeIndex)) {
+            if (type == EPage::Skip
+                || type == EPage::Globs
+                || (skipV1Shadow && type == EPage::BTreeIndex))
+            {
                 continue;
             }
             LoaderEnv->TryGetSlotPage(slot, pageCollection->GetLocation(pageId));
@@ -567,11 +574,55 @@ TLoader::TFetch TLoader::StagePreloadData()
 
 void TLoader::Save(NActors::IEventBase& event)
 {
+    if ((Stage == EStage::Root || Stage == EStage::Meta)
+        && LoaderEnv->SaveSharedMetadata(Components.PageCollectionComponents, event)) {
+        return;
+    }
     if (Stage == EStage::PartView || Stage == EStage::Slice || Stage == EStage::PreloadData) {
         LoaderEnv->Save(event);
     } else {
         Y_TABLET_ERROR("Unexpected pages save on stage " << int(Stage));
     }
+}
+
+TLoader::TFetch TLoader::TLoaderEnv::ShareMetadata(
+    TConstArrayRef<TPageCollectionComponents> components,
+    bool hasOuter)
+{
+    if (!ShareMetadataEnabled) {
+        return {};
+    }
+    Y_ENSURE(!MetadataRequest);
+    while (MetadataSlot < components.size()) {
+        if (MetadataSlot < GetCollectionCount() && HasCollection(MetadataSlot)) {
+            ++MetadataSlot;
+            continue;
+        }
+        const bool outer = hasOuter && MetadataSlot + 1 == components.size();
+        MetadataRequest = components[MetadataSlot].MakePageCollection(outer);
+        return { .PageCollection = MetadataRequest, .MetaOnly = true };
+    }
+    return {};
+}
+
+bool TLoader::TLoaderEnv::SaveSharedMetadata(
+    TArrayRef<TPageCollectionComponents> components, NActors::IEventBase& event)
+{
+    if (!MetadataRequest) {
+        return false;
+    }
+    auto& result = *CheckedCast<NSharedCache::TEvResult*>(&event);
+    auto& component = components[MetadataSlot];
+    Y_ENSURE(
+        result.PageCollection == MetadataRequest
+        && result.Pages.empty()
+        && result.SharedCollection);
+    Y_ENSURE(result.SharedCollection->Label() == component.Id.Label());
+    component.SharedCollection = std::move(result.SharedCollection);
+    component.RawMeta = {};
+    MetadataRequest.Reset();
+    ++MetadataSlot;
+    return true;
 }
 
 bool TLoader::TLoaderEnv::BeginMetadata(
@@ -585,10 +636,10 @@ bool TLoader::TLoaderEnv::BeginMetadata(
         ResizeCollections(components.size());
     }
     for (ui32 slot = 0; slot < components.size(); ++slot) {
-        MetadataRemaining += !HasCollection(slot) && !components[slot].RawMeta;
+        MetadataRemaining += !HasCollection(slot) && !components[slot].GetRawMeta();
     }
     for (ui32 slot = 0; slot < components.size(); ++slot) {
-        if (!HasCollection(slot) && !components[slot].RawMeta) {
+        if (!HasCollection(slot) && !components[slot].GetRawMeta()) {
             context.LoadRaw(slot, components[slot].Id.LargeGlobId);
         }
     }
@@ -602,7 +653,7 @@ EMetadataLoadResult TLoader::TLoaderEnv::SaveMetadata(
         return EMetadataLoadResult::Ignored;
     }
     Y_ENSURE(slot < components.size(), "Metadata slot is out of range");
-    if (HasCollection(slot) || components[slot].RawMeta) {
+    if (HasCollection(slot) || components[slot].GetRawMeta()) {
         return EMetadataLoadResult::Ignored;
     }
     if (!data) {
@@ -616,9 +667,9 @@ EMetadataLoadResult TLoader::TLoaderEnv::SaveMetadata(
 void TLoader::TLoaderEnv::PrepareCollection(ui32 slot, TPageCollectionComponents& components, bool outer)
 {
     if (outer) {
-        Y_ENSURE(components.RawMeta, "Outer blob slot has no raw meta data");
+        Y_ENSURE(components.GetRawMeta(), "Outer blob slot has no metadata");
     } else {
-        Y_ENSURE(components.RawMeta, "Slot " << slot << " has no raw meta data");
+        Y_ENSURE(components.GetRawMeta(), "Slot " << slot << " has no metadata");
     }
     auto collection = MakeIntrusive<TPageCollection>(components.MakePageCollection(outer));
     for (auto& page : components.StickyPages) {
@@ -641,6 +692,36 @@ void TLoader::TLoaderEnv::Initialize(TPartSlots slots)
     NeedPages.resize(Slots.SlotsCount());
 }
 
+TIntrusiveConstPtr<NPage::TExtBlobs> TLoader::TLoaderEnv::TryGetBlobs(
+    ui32 slot,
+    const TPageLocation& location)
+{
+    if (Blobs || BlobsRequest) {
+        return Blobs;
+    }
+    if (const auto* raw = TryGetSlotPage(slot, location)) {
+        const auto& source = GetCollection(slot)->Label();
+        auto candidate = MakeIntrusiveConst<NPage::TExtBlobs>(
+            *raw, NPage::TExtBlobs::CollectionLabel(source),
+            NPage::TExtBlobs::TOrigin{ source, location });
+        SavedPages[slot].erase(location.Offset);
+        if (ShareMetadataEnabled) {
+            BlobsRequest = std::move(candidate);
+        } else {
+            Blobs = std::move(candidate);
+        }
+    }
+    return Blobs;
+}
+
+TLoader::TFetch TLoader::TLoaderEnv::GetFetch()
+{
+    if (BlobsRequest) {
+        return { .PageCollection = BlobsRequest, .MetaOnly = true };
+    }
+    return TPartLoaderPages::GetFetch();
+}
+
 TPartStore* TLoader::TLoaderEnv::CreatePart(TPart::TParams params, TPart::TStat stat)
 {
     auto* partStore = new TPrivatePartStore(Collections().front()->PageCollection->Label(), std::move(params), stat);
@@ -655,6 +736,15 @@ TPartStore* TLoader::TLoaderEnv::CreatePart(TPart::TParams params, TPart::TStat 
 void TLoader::TLoaderEnv::Save(NActors::IEventBase& event)
 {
     auto& result = *CheckedCast<NSharedCache::TEvResult*>(&event);
+    if (BlobsRequest) {
+        Y_ENSURE(result.PageCollection == BlobsRequest && result.Pages.empty());
+        const auto* canonical =
+            dynamic_cast<const NPage::TExtBlobs*>(result.SharedCollection.Get());
+        Y_ENSURE(canonical && canonical->Label() == BlobsRequest->Label());
+        Blobs.Reset(const_cast<NPage::TExtBlobs*>(canonical));
+        BlobsRequest.Reset();
+        return;
+    }
     for (auto& page : result.Pages) {
         Save(std::move(page));
     }

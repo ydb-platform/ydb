@@ -22,7 +22,6 @@ on:
         options:
           - release
           - relwithdebinfo
-          - profile
         default: release
       ref:
         description: 'S3 ref to compare against (e.g. main, stable-26-1-1)'
@@ -153,6 +152,23 @@ jobs:
         with:
           ref: ${{ steps.resolve-ref.outputs.checkout_ref }}
 
+      - name: Resolve shared comparison profile
+        env:
+          INPUT_BUILD_PRESET: ${{ inputs.build_preset || 'release' }}
+        run: |
+          PROFILE_DIR=$(mktemp -d "$RUNNER_TEMP/comparison-profile.XXXXXX")
+          python3 -m pip install PyYAML
+          PROFILE_HELPER=ydb/ci/build_profiles/build_profile.py
+          # Older source revisions may lack the helper. Read it from the
+          # workflow revision while leaving the source checkout in place.
+          if [[ ! -f "$PROFILE_HELPER" ]]; then
+            PROFILE_HELPER="$PROFILE_DIR/build_profile.py"
+            git fetch --no-tags --depth=1 origin "$GITHUB_WORKFLOW_SHA"
+            git show "$GITHUB_WORKFLOW_SHA:ydb/ci/build_profiles/build_profile.py" > "$PROFILE_HELPER"
+          fi
+          python3 "$PROFILE_HELPER" --preset "$INPUT_BUILD_PRESET" --output-dir "$PROFILE_DIR"
+          echo "COMPARISON_PROFILE_DIR=$PROFILE_DIR" >> "$GITHUB_ENV"
+
       - name: Build baseline ydbd
         id: build-baseline
         if: ${{ inputs.build_baseline != 'false' }}
@@ -170,7 +186,8 @@ jobs:
           git fetch --depth=1 origin "$BASELINE_SHA"
           git worktree add ../baseline "$BASELINE_SHA"
           cd ../baseline
-          ./ya make -DDEBUGINFO_LINES_ONLY --build "$INPUT_BUILD_PRESET" ydb/apps/ydbd
+          mapfile -t PROFILE_ARGS < "$COMPARISON_PROFILE_DIR/args"
+          ./ya make "${PROFILE_ARGS[@]}" ydb/apps/ydbd
           BINARY=$(find . -name ydbd -path '*/ydb/apps/ydbd/ydbd' -not -path '*/ydb/apps/ydbd/ydbd/*' 2>/dev/null | head -1)
           BINARY=$(realpath "$BINARY")
           echo "binary=$BINARY" >> "$GITHUB_OUTPUT"
@@ -228,7 +245,8 @@ jobs:
             fi
           fi
 
-          ./ya make -DDEBUGINFO_LINES_ONLY --build "$INPUT_BUILD_PRESET" -tA --test-disable-timeout \
+          mapfile -t PROFILE_ARGS < "$COMPARISON_PROFILE_DIR/args"
+          ./ya make "${PROFILE_ARGS[@]}" -tA --test-disable-timeout \
             ydb/tests/stress/compare_index_performance/tests \
             --test-param compare_duration="$INPUT_DURATION" \
             --test-param compare_build_preset="$INPUT_BUILD_PRESET" \

@@ -2,6 +2,7 @@
 #include "schemeshard__conditional_erase.h"
 
 #include <util/string/join.h>
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 
@@ -138,7 +139,7 @@ struct TSchemeShard::TTxRunConditionalErase: public TSchemeShard::TRwTxBase {
             : Self->MaxTTLShardsInFlight
         );
 
-        if (HasUnsafeVectorIndexes(tablePathId)) {
+        if (HasUnsafeIndexes(tablePathId)) {
             YDB_LOG_ERROR_CTX(ctx, "Skip TTL for table with an unfinished vector index",
                 {"pathId", tablePathId},
                 {"schemeshard", Self->TabletID()},
@@ -229,6 +230,7 @@ struct TSchemeShard::TTxRunConditionalErase: public TSchemeShard::TRwTxBase {
         }
 
         FillVectorIndexes(shardInfo.PathId, request);
+        FillFulltextIndexes(shardInfo.PathId, request);
 
         request.MutableExpiration()->SetColumnId(tableInfo->GetTTLColumnId());
         request.MutableExpiration()->SetWallClockTimestamp(wallClock.GetValue());
@@ -304,6 +306,9 @@ private:
             auto index = GetIndex(childPath);
             if (index->Type == NKikimrSchemeOp::EIndexTypeGlobalAsync
                 || index->Type == NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree
+                || index->Type == NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact
+                || index->Type == NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance
+                || index->Type == NKikimrSchemeOp::EIndexTypeGlobalJsonCompact
                 || !DoesIndexSupportTTL(index->Type)) {
                 continue;
             }
@@ -320,7 +325,7 @@ private:
         return result;
     }
 
-    bool HasUnsafeVectorIndexes(const TPathId& mainPathId) {
+    bool HasUnsafeIndexes(const TPathId& mainPathId) {
         Y_ABORT_UNLESS(Self->PathsById.contains(mainPathId));
         auto mainPath = Self->PathsById.at(mainPathId);
 
@@ -346,7 +351,19 @@ private:
                 } else if (index->State != NKikimrSchemeOp::EIndexStateReady) {
                     return true;
                 }
+            } else if (index->Type == NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact ||
+                index->Type == NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance ||
+                index->Type == NKikimrSchemeOp::EIndexTypeGlobalJsonCompact) {
+                if (!AppData()->FeatureFlags.GetEnableFulltextIndexTtl()) {
+                    return true;
+                }
+                if (index->State == NKikimrSchemeOp::EIndexStateNotReady) {
+                    // Does not happen in practice (index is either WriteOnly or Ready),
+                    // but left for the future
+                    return true;
+                }
             }
+
         }
         return false;
     }
@@ -383,7 +400,7 @@ private:
             // TTL erases posting rows by recomputing cluster ids from the level
             // table, so it may only touch an index whose level table is complete.
             if (index->State == NKikimrSchemeOp::EIndexStateWriteOnly) {
-                // Filtered above by HasUnsafeVectorIndexes()
+                // Filtered above by HasUnsafeIndexes()
                 Y_ENSURE(Self->EnableConsistentVectorIndexBuild);
             } else {
                 Y_ENSURE(index->State == NKikimrSchemeOp::EIndexStateReady);
@@ -476,6 +493,207 @@ private:
                 ? settings.overlap_clusters() : NTableIndex::NKMeans::DefaultOverlapClusters));
             result.SetOverlapRatio(settings.has_overlap_ratio()
                 ? settings.overlap_ratio() : NTableIndex::NKMeans::DefaultOverlapRatio);
+        }
+    }
+
+    void FillFulltextIndexes(
+        const TPathId& mainPathId,
+        NKikimrTxDataShard::TEvConditionalEraseRowsRequest& request
+    ) const {
+        if (!AppData()->FeatureFlags.GetEnableFulltextIndexTtl()) {
+            return;
+        }
+
+        Y_ABORT_UNLESS(Self->PathsById.contains(mainPathId));
+        auto mainPath = Self->PathsById.at(mainPathId);
+
+        Y_ABORT_UNLESS(Self->Tables.contains(mainPathId));
+        auto mainTable = Self->Tables.at(mainPathId);
+
+        THashMap<TString, ui32> mainColumns;
+
+        for (const auto& [_, childPathId] : mainPath->GetChildren()) {
+            Y_ABORT_UNLESS(Self->PathsById.contains(childPathId));
+            auto childPath = Self->PathsById.at(childPathId);
+
+            if (!childPath->IsTableIndex() || childPath->Dropped() || !childPath->IsCreateFinished()) {
+                continue;
+            }
+
+            auto index = GetIndex(childPath);
+            const bool isJson = index->Type == NKikimrSchemeOp::EIndexTypeGlobalJsonCompact;
+            if (index->Type != NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact
+                && index->Type != NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance
+                && !isJson)
+            {
+                continue;
+            }
+
+            const auto* fulltextDescription = std::get_if<NKikimrSchemeOp::TFulltextIndexDescription>(
+                &index->SpecializedIndexDescription);
+            if (!fulltextDescription && !isJson) {
+                continue;
+            }
+
+            const auto& indexKeys = index->IndexKeys;
+            if (indexKeys.empty()) {
+                continue;
+            }
+
+            THashMap<TString, TPathElement::TPtr> implPaths;
+            for (const auto& [__, implPathId] : childPath->GetChildren()) {
+                auto implPathCandidate = Self->PathsById.at(implPathId);
+                if (!implPathCandidate->Dropped()) {
+                    implPaths[implPathCandidate->Name] = implPathCandidate;
+                }
+            }
+
+            auto implPathIt = implPaths.find(NTableIndex::ImplTable);
+            if (implPathIt == implPaths.end() || !Self->Tables.contains(implPathIt->second->PathId)) {
+                continue;
+            }
+            const auto& implPath = implPathIt->second;
+
+            auto implTable = Self->Tables.at(implPath->PathId);
+            const auto implColumns = MakeColumnNameToId(implTable->Columns);
+
+            if (!mainColumns.size()) {
+                mainColumns = MakeColumnNameToId(mainTable->Columns);
+            }
+
+            const TString& textColumn = indexKeys.back();
+            if (!mainColumns.contains(textColumn)
+                || !implColumns.contains(NTableIndex::NFulltext::TokenColumn)
+                || !implColumns.contains(NTableIndex::NFulltext::GenColumn)
+                || !implColumns.contains(NTableIndex::NFulltext::MaxIdColumn)
+                || !implColumns.contains(NTableIndex::NFulltext::AddedColumn)
+                || !implColumns.contains(NTableIndex::NFulltext::SegmentColumn))
+            {
+                continue;
+            }
+
+            // Document ids must fit the compact delta format: either a single
+            // integer primary key or __ydb_row_id in row-id mode.
+            TString docIdColumn;
+            NScheme::TTypeId docIdType = 0;
+            if (fulltextDescription && fulltextDescription->GetUseRowIdAsDocId()) {
+                docIdColumn = NTableIndex::NFulltext::RowIdColumn;
+                docIdType = NScheme::NTypeIds::Uint64;
+            } else if (mainTable->KeyColumnIds.size() == 1) {
+                const auto columnIt = mainTable->Columns.find(mainTable->KeyColumnIds.at(0));
+                if (columnIt != mainTable->Columns.end()) {
+                    docIdColumn = columnIt->second.Name;
+                    docIdType = columnIt->second.PType.GetTypeId();
+                    switch (docIdType) {
+                    case NScheme::NTypeIds::Uint64:
+                    case NScheme::NTypeIds::Int64:
+                    case NScheme::NTypeIds::Uint32:
+                    case NScheme::NTypeIds::Int32:
+                        break;
+                    default:
+                        docIdColumn.clear();
+                    }
+                }
+            }
+
+            if (docIdColumn.empty() || !mainColumns.contains(docIdColumn)) {
+                continue;
+            }
+
+            const auto textColumnIt = mainTable->Columns.find(mainColumns.at(textColumn));
+            if (textColumnIt == mainTable->Columns.end()) {
+                continue;
+            }
+
+            auto& result = *request.AddFulltextIndexes();
+            result.SetOwnerId(implPath->PathId.OwnerId);
+            result.SetPathId(implPath->PathId.LocalPathId);
+            result.SetSchemaVersion(implTable->AlterVersion);
+
+            for (size_t i = 0; i + 1 < indexKeys.size(); ++i) {
+                Y_ABORT_UNLESS(implColumns.contains(indexKeys[i]));
+                result.AddKeyColumnIds(implColumns.at(indexKeys[i]));
+                result.AddPrefixColumnIds(mainColumns.at(indexKeys[i]));
+            }
+            result.AddKeyColumnIds(implColumns.at(NTableIndex::NFulltext::TokenColumn));
+            result.AddKeyColumnIds(implColumns.at(NTableIndex::NFulltext::GenColumn));
+            result.AddKeyColumnIds(implColumns.at(NTableIndex::NFulltext::MaxIdColumn));
+
+            result.SetAddedColumnId(implColumns.at(NTableIndex::NFulltext::AddedColumn));
+            result.SetSegmentColumnId(implColumns.at(NTableIndex::NFulltext::SegmentColumn));
+
+            result.SetTextColumnId(mainColumns.at(textColumn));
+            result.SetDocIdColumnId(mainColumns.at(docIdColumn));
+            result.SetDocIdTypeId(docIdType);
+            result.SetTextTypeId(textColumnIt->second.PType.GetTypeId());
+            result.SetGenSequencePath(TStringBuilder()
+                << TPath::Init(implPath->PathId, Self).PathString()
+                << "/" << NTableIndex::NFulltext::GenSequence);
+
+            const bool withFreq = index->Type == NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance;
+            result.SetWithFreq(withFreq);
+
+            if (withFreq) {
+                auto implTableByName = [&](const char* name) -> TTableInfo::TPtr {
+                    auto it = implPaths.find(name);
+                    if (it == implPaths.end() || !Self->Tables.contains(it->second->PathId)) {
+                        return nullptr;
+                    }
+                    return Self->Tables.at(it->second->PathId);
+                };
+
+                // Docs table: the key is the document id, rows are erased when
+                // the document expires.
+                if (auto docsTable = implTableByName(NTableIndex::NFulltext::DocsTable)) {
+                    const auto docsColumns = MakeColumnNameToId(docsTable->Columns);
+                    if (docsColumns.contains(docIdColumn)) {
+                        const auto& docsPath = implPaths.at(NTableIndex::NFulltext::DocsTable);
+                        auto& docs = *result.MutableDocsTable();
+                        docs.SetOwnerId(docsPath->PathId.OwnerId);
+                        docs.SetPathId(docsPath->PathId.LocalPathId);
+                        docs.SetSchemaVersion(docsTable->AlterVersion);
+                        docs.AddKeyColumnIds(docsColumns.at(docIdColumn));
+                    }
+                }
+
+                // Stats table: the key is the prefix (or __ydb_id) and document
+                // counters are incremented per deleted document.
+                if (auto statsTable = implTableByName(NTableIndex::NFulltext::StatsTable)) {
+                    const auto statsColumns = MakeColumnNameToId(statsTable->Columns);
+                    bool ok = statsColumns.contains(NTableIndex::NFulltext::DocCountColumn)
+                        && statsColumns.contains(NTableIndex::NFulltext::SumDocLengthColumn);
+                    TVector<ui32> statsKeyIds;
+                    if (indexKeys.size() > 1) {
+                        for (size_t i = 0; i + 1 < indexKeys.size() && ok; ++i) {
+                            if (statsColumns.contains(indexKeys[i])) {
+                                statsKeyIds.push_back(statsColumns.at(indexKeys[i]));
+                            } else {
+                                ok = false;
+                            }
+                        }
+                    } else if (statsColumns.contains(NTableIndex::NFulltext::IdColumn)) {
+                        statsKeyIds.push_back(statsColumns.at(NTableIndex::NFulltext::IdColumn));
+                    } else {
+                        ok = false;
+                    }
+
+                    if (ok) {
+                        const auto& statsPath = implPaths.at(NTableIndex::NFulltext::StatsTable);
+                        auto& stats = *result.MutableStatsTable();
+                        stats.SetOwnerId(statsPath->PathId.OwnerId);
+                        stats.SetPathId(statsPath->PathId.LocalPathId);
+                        stats.SetSchemaVersion(statsTable->AlterVersion);
+                        for (const ui32 columnId : statsKeyIds) {
+                            stats.AddKeyColumnIds(columnId);
+                        }
+                        stats.AddValueColumnIds(statsColumns.at(NTableIndex::NFulltext::DocCountColumn));
+                        stats.AddValueColumnIds(statsColumns.at(NTableIndex::NFulltext::SumDocLengthColumn));
+                    }
+                }
+            }
+            if (fulltextDescription) {
+                result.MutableSettings()->CopyFrom(fulltextDescription->GetSettings());
+            }
         }
     }
 

@@ -58,9 +58,9 @@ Y_UNIT_TEST_SUITE(TRestoreRequestTest)
         }
 
         const auto& response = future.GetValue();
-        UNIT_ASSERT_VALUES_EQUAL(S_OK, response.Error.GetCode());
-        UNIT_ASSERT_VALUES_EQUAL(6, response.Meta.size());
-        for (const auto& [host, entries]: response.Meta) {
+        UNIT_ASSERT_VALUES_EQUAL(true, response.ListFailed.Empty());
+        UNIT_ASSERT_VALUES_EQUAL(6, response.ListOk.size());
+        for (const auto& [host, entries]: response.ListOk) {
             for (const auto& entry: entries) {
                 DirtyMap->RestorePBuffer(entry.PBufferKey, entry.Range, host);
             }
@@ -90,18 +90,21 @@ Y_UNIT_TEST_SUITE(TRestoreRequestTest)
 
         UNIT_ASSERT_VALUES_EQUAL(hosts.Print(), requested.Print());
         UNIT_ASSERT_VALUES_EQUAL(true, future.HasValue());
-        UNIT_ASSERT_VALUES_EQUAL(S_OK, future.GetValue().Error.GetCode());
-        UNIT_ASSERT_VALUES_EQUAL(hosts.Count(), future.GetValue().Meta.size());
+        UNIT_ASSERT_VALUES_EQUAL(true, future.GetValue().ListFailed.Empty());
+        UNIT_ASSERT_VALUES_EQUAL(
+            hosts.Count(),
+            future.GetValue().ListOk.size());
     }
 
-    Y_UNIT_TEST_F(ShouldPropagateAddedHostListError, TBaseFixture)
+    Y_UNIT_TEST_F(ShouldReportFailedHostAfterAllHostsAnswer, TBaseFixture)
     {
         Init();
-        auto addedHost = NewPromise<TListPBufferResponse>();
-        DirectBlockGroup->ListPBuffersHandler = [addedHost](THostIndex host)
+        TMap<THostIndex, TPromise<TListPBufferResponse>> promises;
+        DirectBlockGroup->ListPBuffersHandler = [&promises](THostIndex host)
         {
-            return host == THostIndex{5} ? addedHost.GetFuture()
-                                         : MakeFuture(TListPBufferResponse{});
+            auto promise = NewPromise<TListPBufferResponse>();
+            promises.emplace(host, promise);
+            return promise.GetFuture();
         };
         const auto request = std::make_shared<TRestoreRequestExecutor>(
             Runtime->GetActorSystem(0),
@@ -109,11 +112,18 @@ Y_UNIT_TEST_SUITE(TRestoreRequestTest)
             THostMask::MakeAll(6));
         const auto future = request->GetFuture();
         request->Run();
+        UNIT_ASSERT_VALUES_EQUAL(6, promises.size());
+
+        // A failed host does not end the list, the other hosts still answer.
+        promises.at(THostIndex{0}).SetValue({.Error = MakeError(E_FAIL)});
         UNIT_ASSERT_VALUES_EQUAL(false, future.HasValue());
 
-        addedHost.SetValue({.Error = MakeError(E_FAIL)});
+        for (THostIndex host = 1; host < 6; ++host) {
+            promises.at(host).SetValue({});
+        }
         UNIT_ASSERT_VALUES_EQUAL(true, future.HasValue());
-        UNIT_ASSERT_VALUES_EQUAL(E_FAIL, future.GetValue().Error.GetCode());
+        UNIT_ASSERT_VALUES_EQUAL("[H0]", future.GetValue().ListFailed.Print());
+        UNIT_ASSERT_VALUES_EQUAL(5, future.GetValue().ListOk.size());
     }
 }
 

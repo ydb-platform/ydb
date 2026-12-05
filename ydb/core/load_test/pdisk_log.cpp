@@ -461,7 +461,7 @@ public:
             if (IsDying) {
                 YDB_LOG_INFO_CTX(ctx, "Last TEvReadLogResult, all workers is initialized, but so starting death process",
                     {"tag", Tag},
-                    {"isDying", isDying});
+                    {"isDying", IsDying});
                 StartDeathProcess(ctx);
             } else {
                 YDB_LOG_INFO_CTX(ctx, "Last TEvReadLogResult, all workers is initialized, start test",

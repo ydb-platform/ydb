@@ -376,15 +376,19 @@ jobs:
         run: rm -f -- /tmp/ydb_service_account.json
 
   patch:
-    name: Check if patch coverage is sufficient
+    name: Publish patch coverage checks
     needs: [detect, coverage]
     if: >-
       github.event_name == 'pull_request_target' &&
       needs.detect.result == 'success' &&
       needs.detect.outputs.should_run == 'true' &&
       needs.coverage.result == 'success'
-    # Deliberately non-required: this workflow does not change merge rules or
-    # checks_integrated. The upload/HTML jobs remain successful below the target.
+    # Only the trusted publisher can write checks; the job that builds PR code cannot.
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+      checks: write
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -413,6 +417,7 @@ jobs:
           merge-multiple: true
 
       - name: Check every affected component
+        id: measure
         env:
           MATRIX: ${{ needs.detect.outputs.matrix }}
           PR_BASE_SHA: ${{ needs.detect.outputs.base_sha }}
@@ -431,6 +436,9 @@ jobs:
             echo "Expected at least one coverage component" >&2
             exit 1
           fi
+          # Keep trusted verdicts separate from the downloaded artifacts.
+          result_dir=$(mktemp -d "$RUNNER_TEMP/patch-results.XXXXXX")
+          echo "result_dir=$result_dir" >> "$GITHUB_OUTPUT"
           failed=0
           for suite in "${suites[@]}"; do
             case "$suite" in
@@ -443,11 +451,25 @@ jobs:
               --upload-receipt "$RUNNER_TEMP/codecov-uploads/codecov-upload-${suite}.json" \
               --coverage-report "$RUNNER_TEMP/codecov-uploads/codecov-upload-${suite}.lcov" \
               --changed-lines-file "$RUNNER_TEMP/codecov-patch/codecov-patch.json" \
-              --policy-file "$RUNNER_TEMP/codecov-policy.json"; then
+              --policy-file "$RUNNER_TEMP/codecov-policy.json" \
+              --check-result "$result_dir/${suite}.json"; then
               failed=1
             fi
           done
           exit "$failed"
+
+      - name: Publish results on the measured PR commit
+        if: ${{ !cancelled() && steps.measure.outputs.result_dir != '' }}
+        uses: actions/github-script@v8
+        env:
+          MATRIX: ${{ needs.detect.outputs.matrix }}
+          PR_HEAD_SHA: ${{ needs.detect.outputs.report_sha }}
+          RESULT_DIR: ${{ steps.measure.outputs.result_dir }}
+        with:
+          script: |
+            const publish = require('./.github/scripts/codecov/publish_patch_checks.js');
+            await publish({github, context, core, suites: JSON.parse(process.env.MATRIX),
+              head: process.env.PR_HEAD_SHA, resultDir: process.env.RESULT_DIR});
 
       - name: Explain main baseline availability
         # Project comparisons are informational context, not a prerequisite for

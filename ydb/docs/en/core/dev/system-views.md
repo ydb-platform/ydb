@@ -661,7 +661,7 @@ The following system views contain information about users, access groups, user 
 
 The `auth_users` view contains a list of local [users](../concepts/glossary.md#access-user) {{ ydb-short-name }}. It does not include users authenticated through external systems such as LDAP.
 
-Administrators have full access to this view. Regular users can only view their own data.
+[Administrators](../security/builtin-security.md#roles) have full access to this view. Regular users can only view their own data.
 
 Table structure:
 

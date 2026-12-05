@@ -1074,6 +1074,7 @@ message TConfigResponse {
             kReassignNotViable = 12;
             kGroupGenerationMismatch = 13;
             kGroupLayoutIncorrect = 14;
+            kInsufficientStorageCapacity = 15;
         }
 
         message TFailParam {

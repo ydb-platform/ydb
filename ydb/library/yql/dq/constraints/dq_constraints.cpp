@@ -195,6 +195,9 @@ TStatus ConstraintDqPhyHashJoin(const TExprNode::TPtr& input, TExprContext& ctx)
         ctx.AddError(TIssue(ctx.GetPosition(input->Pos()), TStringBuilder() << "Streaming inputs are not supported for " << input->Content()));
         return TStatus::Error;
     }
+    if (TDqPhyScalarHashJoin::Match(input.Get())) {
+        return ConstraintDqJoin(input, ctx);
+    }
     return TStatus::Ok;
 }
 

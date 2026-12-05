@@ -6,6 +6,8 @@
 #include <ydb/library/actors/async/timeout.h>
 #include <ydb/library/actors/async/wait_for_event.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
+#include <ydb/library/actors/core/scheduler_cookie.h>
+#include <ydb/library/actors/interconnect/poller/poller_actor.h>
 #include <ydb/library/actors/testlib/test_runtime.h>
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -52,7 +54,7 @@ void AssertResponse(const TEv::TEvHttpIncomingResponse& response, THttpOutgoingR
 }
 
 struct TSocketFixture {
-    TTestActorRuntimeBase Runtime{1, true};
+    TTestActorRuntimeBase Runtime;
     TPortManager Ports;
     TIpPort Port = Ports.GetTcpPort();
     TActorId Proxy;
@@ -60,9 +62,14 @@ struct TSocketFixture {
     TActorId Caller;
     EProtocol Protocol;
 
-    explicit TSocketFixture(EProtocol protocol)
-        : Protocol(protocol)
+    explicit TSocketFixture(EProtocol protocol, bool useRealThreads = true)
+        : Runtime(1, useRealThreads)
+        , Protocol(protocol)
     {
+        if (!useRealThreads) {
+            // Let the socket poller make progress without advancing simulated time.
+            Runtime.SetFastSimulatedTime(false);
+        }
         Runtime.Initialize();
         Proxy = Runtime.Register(CreateHttpProxy());
         Server = Runtime.AllocateEdgeActor();
@@ -87,8 +94,9 @@ struct TSocketFixture {
         return event;
     }
 
-    void SendRequest(TActorId destination, THttpOutgoingRequestPtr request, ui64 cookie) {
+    void SendRequest(TActorId destination, THttpOutgoingRequestPtr request, ui64 cookie, TDuration timeout = TDuration::Zero()) {
         auto* event = RequestEvent(request);
+        event->Timeout = timeout;
         // Exercise the legacy omitted-cookie constructor as well.
         Runtime.Send(cookie ? new IEventHandle(destination, Caller, event, 0, cookie)
                             : new IEventHandle(destination, Caller, event), 0, true);
@@ -105,6 +113,72 @@ struct TSocketFixture {
         AssertResponse(*response, request, body);
         UNIT_ASSERT_VALUES_EQUAL(handle->Cookie, cookie);
         return handle->Sender;
+    }
+};
+
+struct TConnectionTimeoutFixture : TSocketFixture {
+    const TActorId Control;
+    TScheduledEventsList Timers;
+
+    TConnectionTimeoutFixture()
+        : TSocketFixture(EProtocol::Http1, false)
+        , Control(Runtime.AllocateEdgeActor())
+    {
+        Runtime.SetScheduledEventFilter([](auto&, auto&, TDuration, TInstant&) { return false; });
+        // Tests explicitly advance time and deliver timers; socket I/O still uses the real poller.
+        Runtime.SetScheduledEventsSelectorFunc([](auto&, auto&, auto&) {});
+    }
+
+    void Barrier(TActorId actor) {
+        Runtime.Send(new IEventHandle(TEvents::TSystem::CheckActorLiveness,
+            TEvents::TEvCheckActorLiveness::RequestFlags, actor, Control, nullptr, 0), 0, true);
+        Receive<TEvents::TEvActorAlive>(Runtime, Control);
+    }
+
+    TActorId CompleteRequest(TStringBuf tag, TDuration timeout = TDuration::Zero()) {
+        // Ensure the proxy has processed the preceding connection-available notification.
+        Barrier(Proxy);
+        auto request = Request(tag);
+        SendRequest(Proxy, request, CookieA, timeout);
+        auto incoming = Receive<TEv::TEvHttpIncomingRequest>(Runtime, Server);
+        Reply(incoming, "ok");
+        return ExpectResponse(request, CookieA, "ok");
+    }
+
+    const TScheduledEventQueueItem& ActiveTimer(TActorId connection) {
+        auto scheduled = Runtime.CaptureScheduledEvents();
+        Timers.merge(scheduled);
+        const TScheduledEventQueueItem* active = nullptr;
+        for (const auto& timer : Timers) {
+            if (!timer.Event || timer.Event->GetRecipientRewrite() != connection ||
+                timer.Event->GetTypeRewrite() != TEvents::TEvWakeup::EventType) {
+                continue;
+            }
+            if (timer.Cookie->Get() && !timer.Cookie->Get()->IsArmed()) {
+                continue;
+            }
+            UNIT_ASSERT_C(!active, "Multiple active connection timers");
+            active = &timer;
+        }
+        UNIT_ASSERT_C(active, "Missing active connection timer");
+        return *active;
+    }
+
+    TAutoPtr<IEventHandle> TakeTimer(TActorId connection) {
+        const auto& timer = ActiveTimer(connection);
+        if (timer.Cookie->Get()) {
+            // Model the scheduler releasing its cookie before delivery to the mailbox.
+            UNIT_ASSERT(timer.Cookie->Detach());
+        }
+        return timer.Event;
+    }
+
+    auto IgnoreSocketEvents(TActorId connection) {
+        return Runtime.AddObserver<NActors::TEvPollerReady>([connection](NActors::TEvPollerReady::TPtr& event) {
+            if (event->GetRecipientRewrite() == connection) {
+                event.Reset();
+            }
+        });
     }
 };
 
@@ -278,6 +352,83 @@ Y_UNIT_TEST_SUITE(HttpProxyCookies) {
                 Receive<TEvents::TEvActorAlive>(f.Runtime, control);
             }
         }
+    }
+
+    Y_UNIT_TEST(UnavailablePooledConnectionRetriesRequestWithOriginalCookie) {
+        TSocketFixture f(EProtocol::Http1);
+        auto request = f.Request("retry-after-nondelivery");
+        const TActorId missingConnection(0, TStringBuf("closed-http"));
+        // Model a connection that has gone away before the proxy processes its closed notification.
+        f.Runtime.Send(new IEventHandle(f.Proxy, f.Caller,
+            new TEv::TEvHttpOutgoingConnectionAvailable(missingConnection, request->GetDestination())), 0, true);
+
+        f.SendRequest(f.Proxy, request, CookieB);
+        auto incoming = Receive<TEv::TEvHttpIncomingRequest>(f.Runtime, f.Server);
+        UNIT_ASSERT_VALUES_EQUAL(THeaders(incoming->Get()->Request->Headers).Get("X-Test-Request"), "retry-after-nondelivery");
+        f.Reply(incoming, "retried");
+        const auto connection = f.ExpectResponse(request, CookieB, "retried");
+        UNIT_ASSERT_VALUES_UNEQUAL(connection, missingConnection);
+    }
+
+    Y_UNIT_TEST(ReusedConnectionKeepsOnlyOneActiveTimeout) {
+        TConnectionTimeoutFixture f;
+        const auto connection = f.CompleteRequest("first");
+        f.ActiveTimer(connection);
+        for (size_t i = 0; i < 10; ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(f.CompleteRequest("reuse"), connection);
+            f.ActiveTimer(connection);
+        }
+    }
+
+    Y_UNIT_TEST(ReusedConnectionIgnoresAlreadyDeliveredOldTimeout) {
+        TConnectionTimeoutFixture f;
+        const auto connection = f.CompleteRequest("first");
+        auto stale = f.TakeTimer(connection);
+        UNIT_ASSERT_VALUES_EQUAL(f.CompleteRequest("reuse"), connection);
+        const auto generation = f.ActiveTimer(connection).Event->Get<TEvents::TEvWakeup>()->Tag;
+
+        f.Runtime.Send(stale, 0, true);
+        f.Barrier(connection);
+        UNIT_ASSERT_VALUES_EQUAL(f.ActiveTimer(connection).Event->Get<TEvents::TEvWakeup>()->Tag, generation);
+    }
+
+    Y_UNIT_TEST(ReusedConnectionAppliesShorterRequestTimeout) {
+        TConnectionTimeoutFixture f;
+        const auto connection = f.CompleteRequest("first");
+        f.Barrier(f.Proxy);
+        auto request = f.Request("short-timeout");
+        f.SendRequest(f.Proxy, request, CookieB, TDuration::Seconds(5));
+        Receive<TEv::TEvHttpIncomingRequest>(f.Runtime, f.Server);
+        f.Barrier(connection);
+        const auto& timer = f.ActiveTimer(connection);
+        UNIT_ASSERT_VALUES_EQUAL(timer.Deadline, f.Runtime.GetCurrentTime() + TDuration::Seconds(5));
+
+        auto observer = f.IgnoreSocketEvents(connection);
+        f.Runtime.AdvanceCurrentTime(TDuration::Seconds(5));
+        f.Runtime.Send(f.TakeTimer(connection), 0, true);
+        TAutoPtr<IEventHandle> handle;
+        const auto* response = ReceiveReply<TEv::TEvHttpIncomingResponse>(f.Runtime, f.Caller, handle);
+        UNIT_ASSERT_VALUES_EQUAL(response->Request.Get(), request.Get());
+        UNIT_ASSERT_VALUES_EQUAL(response->Error, "Connection timed out");
+        UNIT_ASSERT_VALUES_EQUAL(handle->Cookie, CookieB);
+    }
+
+    Y_UNIT_TEST(ReusedConnectionClosesAfterIdleTimeout) {
+        TConnectionTimeoutFixture f;
+        const auto connection = f.CompleteRequest("first");
+        UNIT_ASSERT_VALUES_EQUAL(f.CompleteRequest("reuse", TDuration::Seconds(5)), connection);
+        auto observer = f.IgnoreSocketEvents(connection);
+
+        f.Runtime.AdvanceCurrentTime(TDuration::Seconds(59));
+        f.Runtime.Send(f.TakeTimer(connection), 0, true);
+        f.Barrier(connection);
+        f.ActiveTimer(connection);
+
+        f.Runtime.AdvanceCurrentTime(TDuration::Seconds(1));
+        f.Runtime.Send(f.TakeTimer(connection), 0, true);
+        f.Runtime.Send(new IEventHandle(TEvents::TSystem::CheckActorLiveness,
+            TEvents::TEvCheckActorLiveness::RequestFlags, connection, f.Control, nullptr, 0), 0, true);
+        Receive<TEvents::TEvActorDead>(f.Runtime, f.Control);
     }
 
     Y_UNIT_TEST(ResolveFailureEchoesOutgoingRequestCookie) {

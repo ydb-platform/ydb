@@ -62,6 +62,22 @@ namespace NKikimr::NDDisk {
             creds.TabletId,
             creds.DirectBlockGroupIndex
         };
+        const auto isObsolete = [&](ui32 generation, ui64 ddiskSessionSeqNo) {
+            return creds.Generation < generation ||
+                (!IsPersistentBufferActor &&
+                 creds.Generation == generation &&
+                 creds.DDiskSessionSeqNo < ddiskSessionSeqNo);
+        };
+
+        if (const auto lost = LostConnections.find(connectionKey); lost != LostConnections.end()) {
+            // there is no connection: it was lost with its interconnect session and not superseded yet
+            if (isObsolete(lost->second.Generation, lost->second.DDiskSessionSeqNo)) {
+                SendReply(*ev, std::make_unique<TEvConnectResult>(NKikimrBlobStorage::NDDisk::TReplyStatus::BLOCKED));
+                return;
+            }
+            LostConnections.erase(lost);
+        }
+
         auto [it, inserted] = ConnectionIndexBySession.try_emplace(connectionKey);
 
         if (inserted) {
@@ -80,12 +96,7 @@ namespace NKikimr::NDDisk {
         bool sameSession = false;
 
         if (!inserted && connection.Active) {
-            bool obsoleteSession =
-                creds.Generation < connection.Generation ||
-                (!IsPersistentBufferActor &&
-                 creds.Generation == connection.Generation &&
-                 creds.DDiskSessionSeqNo < connection.DDiskSessionSeqNo);
-            if (obsoleteSession) {
+            if (isObsolete(connection.Generation, connection.DDiskSessionSeqNo)) {
                 // this is definitely obsolete tablet/session trying to reach us, reject
                 SendReply(*ev, std::make_unique<TEvConnectResult>(NKikimrBlobStorage::NDDisk::TReplyStatus::BLOCKED));
                 return;
@@ -123,8 +134,9 @@ namespace NKikimr::NDDisk {
                 DDiskInstanceGuid, connection.Token);
         SendReply(*ev, std::move(result));
 
-        if (ev->InterconnectSession) {
-            // subscribe to session to check for disconnections (if not yet)
+        if (ev->InterconnectSession && SubscribedInterconnectSessions.insert(ev->InterconnectSession).second) {
+            // the session reports its loss with TEvNodeDisconnected, or the subscription comes back undelivered
+            Send(ev->InterconnectSession, new TEvents::TEvSubscribe, IEventHandle::FlagTrackDelivery);
         }
     }
 
@@ -142,18 +154,65 @@ namespace NKikimr::NDDisk {
         auto &connectionDict = ConnectionIndexBySession;
 
         if (auto it = connectionDict.find(connectionKey); it != connectionDict.end()) {
-            TConnectionInfo& connection = Connections[it->second];
-            RememberConnectionToken( connection, EConnectionTokenInvalidationReason::Disconnect);
-            if (!IsPersistentBufferActor) {
-                TabletStats.AddSessions(connection.TabletId, -1, TActivationContext::Monotonic());
-                NotifyTabletStats();
-            }
-            connection.Active = false;
-            connection.Token = {};
-            FreeConnectionIndices.push_back(it->second);
-            connectionDict.erase(it);
+            DeactivateConnection(it, EConnectionTokenInvalidationReason::Disconnect);
         }
         SendReply(*ev, std::make_unique<TEvDisconnectResult>(NKikimrBlobStorage::NDDisk::TReplyStatus::OK));
+    }
+
+    void TDDiskActor::DeactivateConnection(THashMap<TConnectionKey, ui32>::iterator it, EConnectionTokenInvalidationReason reason) {
+        TConnectionInfo& connection = Connections[it->second];
+        RememberConnectionToken(connection, reason);
+        if (!IsPersistentBufferActor) {
+            TabletStats.AddSessions(connection.TabletId, -1, TActivationContext::Monotonic());
+            NotifyTabletStats();
+        }
+        connection.Active = false;
+        connection.Token = {};
+        FreeConnectionIndices.push_back(it->second);
+        ConnectionIndexBySession.erase(it);
+    }
+
+    void TDDiskActor::Handle(TEvInterconnect::TEvNodeDisconnected::TPtr ev) {
+        HandleInterconnectSessionLost(ev->Sender);
+    }
+
+    void TDDiskActor::HandleInterconnectSessionLost(const TActorId& sessionId) {
+        SubscribedInterconnectSessions.erase(sessionId);
+
+        // A connection that has already moved to another session keeps working.
+        ui32 deactivated = 0;
+        for (auto it = ConnectionIndexBySession.begin(); it != ConnectionIndexBySession.end(); ) {
+            const auto current = it++;
+            const TConnectionInfo& connection = Connections[current->second];
+            if (connection.InterconnectSessionId == sessionId) {
+                LostConnections[current->first] = {connection.Generation, connection.DDiskSessionSeqNo};
+                DeactivateConnection(current, EConnectionTokenInvalidationReason::InterconnectSessionLost);
+                ++deactivated;
+            }
+        }
+
+        YDB_LOG_DEBUG("TDDiskActor: interconnect session lost",
+            {"marker", "BSDD12"},
+            {"DDiskId", DDiskId},
+            {"ICSession", sessionId},
+            {"deactivatedConnections", deactivated});
+    }
+
+    void TDDiskActor::DropTabletConnections(ui64 tabletId, ui32 generation) {
+        for (auto it = LostConnections.begin(); it != LostConnections.end(); ) {
+            const auto current = it++;
+            if (current->first.first == tabletId && current->second.Generation <= generation) {
+                LostConnections.erase(current);
+            }
+        }
+
+        for (auto it = ConnectionIndexBySession.begin(); it != ConnectionIndexBySession.end(); ) {
+            const auto current = it++;
+            // a newer generation may have connected while the deletion was in flight
+            if (current->first.first == tabletId && Connections[current->second].Generation <= generation) {
+                DeactivateConnection(current, EConnectionTokenInvalidationReason::TabletChunksDeleted);
+            }
+        }
     }
 
     TDDiskActor::EConnectionResolution TDDiskActor::ResolveConnection(const TQueryCredentials& requestCreds, TQueryCredentials* resolvedCreds) const {
@@ -211,6 +270,10 @@ namespace NKikimr::NDDisk {
                     if (!isValid) {
                         return EConnectionResolution::InvalidToken;
                     }
+                } else if (const auto lost = LostConnections.find(connectionKey);
+                        lost != LostConnections.end() && requestCreds.Generation < lost->second.Generation) {
+                    // the connection was lost with its interconnect session; an older generation stays fenced
+                    return EConnectionResolution::InvalidToken;
                 }
             } else {
                 // A token-resolved request may re-enter the production
@@ -262,6 +325,10 @@ namespace NKikimr::NDDisk {
                 return "reconnect";
             case EConnectionTokenInvalidationReason::Disconnect:
                 return "disconnect";
+            case EConnectionTokenInvalidationReason::InterconnectSessionLost:
+                return "interconnect session lost";
+            case EConnectionTokenInvalidationReason::TabletChunksDeleted:
+                return "tablet chunks deleted";
         }
         Y_UNREACHABLE();
     }

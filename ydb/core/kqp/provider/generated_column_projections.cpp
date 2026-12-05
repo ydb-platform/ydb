@@ -88,18 +88,23 @@ TStringBuf GetProjection(const TAstNode& node) {
     return {};
 }
 
-TAstNode* RewriteBindings(TAstNode& node, TMemoryPool& pool, bool quotedList = false) {
+TAstNode* RewriteBindings(TAstNode& node, TMemoryPool& pool, const THashMap<const TAstNode*, bool>& typeOnlyApplications,
+    bool quotedList = false)
+{
     if (node.IsAtom()) {
         return &node;
     }
 
     // Match compiler-emitted bindings before CompileExpr substitutes the library bodies.
     const auto pos = node.GetPosition();
-    if (const auto projection = quotedList ? TStringBuf{} : GetProjection(node); !projection.empty()) {
+    const auto projection = quotedList ? TStringBuf{} : GetProjection(node);
+    // Type inference can use the normal aggregate factory without choosing a runtime reduction.
+    const auto* typeOnly = projection == ListSum ? typeOnlyApplications.FindPtr(&node) : nullptr;
+    if (!projection.empty() && !(typeOnly && *typeOnly)) {
         auto* name = TAstNode::NewLiteralAtom(pos, projection, pool);
-        auto* input = RewriteBindings(*node.GetChild(2), pool);
+        auto* input = RewriteBindings(*node.GetChild(2), pool, typeOnlyApplications);
         if (projection == ChooseMembers || projection == ListIndexOf) {
-            return TAstNode::NewList(pos, pool, name, input, RewriteBindings(*node.GetChild(3), pool));
+            return TAstNode::NewList(pos, pool, name, input, RewriteBindings(*node.GetChild(3), pool, typeOnlyApplications));
         }
         return TAstNode::NewList(pos, pool, name, input);
     }
@@ -109,7 +114,7 @@ TAstNode* RewriteBindings(TAstNode& node, TMemoryPool& pool, bool quotedList = f
     bool changed = false;
     const auto* quoted = quotedList ? nullptr : Unquote(node);
     for (auto* child : node.GetChildren()) {
-        auto* rewritten = RewriteBindings(*child, pool, child == quoted);
+        auto* rewritten = RewriteBindings(*child, pool, typeOnlyApplications, child == quoted);
         changed |= rewritten != child;
         children.push_back(rewritten);
     }
@@ -257,8 +262,10 @@ bool IsGeneratedColumnProjection(const TExprNode& node) {
     return node.IsCallable() && IsGeneratedColumnProjectionMarker(node.Content());
 }
 
-TAstNode* RewriteGeneratedColumnProjectionBindings(TAstNode& root, TMemoryPool& pool) {
-    return RewriteBindings(root, pool);
+TAstNode* RewriteGeneratedColumnProjectionBindings(TAstNode& root, TMemoryPool& pool,
+    const THashMap<const TAstNode*, bool>& typeOnlyApplications)
+{
+    return RewriteBindings(root, pool, typeOnlyApplications);
 }
 
 std::optional<TStatus> AnnotateGeneratedColumnProjection(

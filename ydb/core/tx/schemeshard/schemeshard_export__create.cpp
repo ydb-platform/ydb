@@ -526,7 +526,7 @@ struct TSchemeShard::TExport::TTxProgress: public TSchemeShard::TXxport::TTxBase
         YDB_LOG_DEBUG("TExport::TTxProgress: DoExecute");
 
         if (AllocateResult) {
-            OnAllocateResult();
+            OnAllocateResult(txc);
         } else if (ModifyResult) {
             OnModifyResult(txc, ctx);
         } else if (SchemeUploadResult) {
@@ -549,14 +549,39 @@ struct TSchemeShard::TExport::TTxProgress: public TSchemeShard::TXxport::TTxBase
     }
 
 private:
-    void MkDir(const TExportInfo& exportInfo, TTxId txId) {
+    void MkDir(const TExportInfo& exportInfo) {
+        const TTxId txId = exportInfo.MkDirTxId;
         YDB_LOG_INFO("TExport::TTxProgress: MkDir propose",
             {"info", exportInfo.ToString()},
             {"txId", txId},
         );
 
         Y_ABORT_UNLESS(exportInfo.WaitTxId == InvalidTxId);
+        Self->TxIdToExport[txId] = {exportInfo.Id, Max<ui32>()};
         Send(Self->SelfId(), MkDirPropose(Self, txId, exportInfo));
+    }
+
+    void OnMkDirResult(const TExportInfo::TPtr& exportInfo, TTxId txId, NIceDb::TNiceDb& db) {
+        const auto dir = TPath::Init(exportInfo->DomainPathId, Self).Child(ExportDirName(exportInfo->Id));
+        // A replay can return Accepted without a path id, or AlreadyExists after the mkdir committed.
+        const bool owned = dir.Check().IsResolved().NotDeleted().NotUnderDeleting() && dir->CreateTxId == txId;
+        exportInfo->ExportPathId = owned ? dir->PathId : InvalidPathId;
+        Self->PersistExportPathId(db, *exportInfo);
+        if (owned) {
+            exportInfo->WaitTxId = txId;
+            Self->PersistExportState(db, *exportInfo);
+            return SubscribeTx(*exportInfo);
+        }
+
+        Self->TxIdToExport.erase(txId);
+        exportInfo->WaitTxId = InvalidTxId;
+        if (exportInfo->Issue.empty()) {
+            const auto& reason = ModifyResult->Get()->Record.GetReason();
+            exportInfo->Issue = reason.empty()
+                ? TStringBuilder() << "Cannot verify ownership of export directory " << dir.PathString()
+                : reason;
+        }
+        EndExport(exportInfo, EState::Cancelled, db);
     }
 
     void CopyTables(const TExportInfo& exportInfo, TTxId txId) {
@@ -1160,6 +1185,11 @@ private:
 
         switch (exportInfo->State) {
         case EState::CreateExportDir:
+            if (exportInfo->MkDirTxId != InvalidTxId && exportInfo->WaitTxId == InvalidTxId) {
+                MkDir(*exportInfo);
+                break;
+            }
+            [[fallthrough]];
         case EState::CopyTables:
             if (exportInfo->WaitTxId == InvalidTxId) {
                 AllocateTxId(*exportInfo);
@@ -1273,7 +1303,7 @@ private:
         AuditLogExportEnd(*exportInfo, Self);
     }
 
-    void OnAllocateResult() {
+    void OnAllocateResult(TTransactionContext& txc) {
         Y_ABORT_UNLESS(AllocateResult);
 
         const auto txId = TTxId(AllocateResult->Get()->TxIds.front());
@@ -1295,9 +1325,16 @@ private:
         ui32 itemIdx = Max<ui32>();
 
         switch (exportInfo->State) {
-        case EState::CreateExportDir:
-            MkDir(*exportInfo, txId);
-            break;
+        case EState::CreateExportDir: {
+            if (exportInfo->MkDirTxId != InvalidTxId) {
+                return;
+            }
+            NIceDb::TNiceDb db(txc.DB);
+            exportInfo->MkDirTxId = txId;
+            db.Table<Schema::Exports>().Key(id).Update(NIceDb::TUpdate<Schema::Exports::MkDirTxId>(txId));
+            MkDir(*exportInfo);
+            return;
+        }
 
         case EState::CopyTables:
             CopyTables(*exportInfo, txId);
@@ -1371,17 +1408,22 @@ private:
         TExportInfo::TPtr exportInfo = Self->Exports.at(id);
         NIceDb::TNiceDb db(txc.DB);
 
-        if (record.GetStatus() != NKikimrScheme::StatusAccepted) {
+        if (exportInfo->State == EState::CreateExportDir
+            || (exportInfo->IsCancelling() && itemIdx == Max<ui32>() && exportInfo->ExportPathId == InvalidPathId))
+        {
+            return OnMkDirResult(exportInfo, txId, db);
+        }
+
+        const auto status = record.GetStatus();
+        if (status != NKikimrScheme::StatusAccepted) {
             Self->TxIdToExport.erase(txId);
             txId = InvalidTxId;
 
-            const auto status = record.GetStatus();
             const bool isMultipleMods = status == NKikimrScheme::StatusMultipleModifications;
             const bool isAlreadyExists = status == NKikimrScheme::StatusAlreadyExists;
             const bool isNotExist = status == NKikimrScheme::StatusPathDoesNotExist;
 
             switch (exportInfo->State) {
-            case EState::CreateExportDir:
             case EState::CopyTables:
                 if (isMultipleMods || isAlreadyExists) {
                     if (record.GetPathCreateTxId()) {
@@ -1492,14 +1534,6 @@ private:
         }
 
         switch (exportInfo->State) {
-        case EState::CreateExportDir:
-            exportInfo->ExportPathId = Self->MakeLocalId(TLocalPathId(record.GetPathId()));
-            Self->PersistExportPathId(db, *exportInfo);
-
-            exportInfo->WaitTxId = txId;
-            Self->PersistExportState(db, *exportInfo);
-            break;
-
         case EState::CopyTables:
             exportInfo->WaitTxId = txId;
             Self->PersistExportState(db, *exportInfo);

@@ -1990,6 +1990,7 @@ void TTenantsManager::AddTenant(TTenant::TPtr tenant)
 
 void TTenantsManager::RemoveTenant(TTenant::TPtr tenant)
 {
+    Self.ForgetRediscovery(tenant->DomainId);
     Tenants.erase(tenant->Path);
     TenantIdToName.erase(tenant->DomainId);
     SlotStats.DeallocateSlots(tenant->Slots);
@@ -3295,6 +3296,7 @@ void TTenantsManager::DbRemoveTenantAndPools(TTenant::TPtr tenant,
             {"poolName", pr.second->Config.GetName()});
         db.Table<Schema::TenantPools>().Key(tenant->Path, pr.second->Kind).Delete();
     }
+    db.Table<Schema::RediscoveryMarkers>().Key(tenant->DomainId.OwnerId, tenant->DomainId.LocalPathId).Delete();
     db.Table<Schema::Tenants>().Key(tenant->Path).Delete();
 }
 

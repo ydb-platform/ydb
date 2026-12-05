@@ -670,6 +670,7 @@ IActor* CreateBoardPublishActor(
     const TString &path, const TString &payload, const TActorId &owner, ui32 ttlMs, bool reg,
     TBoardRetrySettings boardRetrySettings = {});
 
+TString MakeRediscoveryBoardPath(const TPathId& database);
 TString MakeEndpointsBoardPath(const TString &database);
 
 void RegisterStateStorageEventScopes(const std::shared_ptr<TEventFilter>& filter);

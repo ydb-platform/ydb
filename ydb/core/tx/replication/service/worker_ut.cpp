@@ -4,6 +4,7 @@
 #include "service.h"
 
 #include <ydb/core/scheme/scheme_pathid.h>
+#include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
 #include <ydb/core/tx/replication/common/schema_change.h>
 
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
@@ -14,6 +15,7 @@
 #include <ydb/services/persqueue_v1/actors/events.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
+#include <ydb/library/actors/core/monotonic.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
 
@@ -1514,11 +1516,23 @@ Y_UNIT_TEST_SUITE(Worker) {
         };
 
         auto worker = env.GetRuntime().Register(CreateWorker(env.GetSender(), std::move(createReaderFn), std::move(createWriterFn)));
-        Y_UNUSED(worker);
 
         UNIT_ASSERT(WriteTopic(env, "/Root/topic", R"({"key":[1], "update":{"value":"10"}})"));
         UNIT_ASSERT(WriteTopic(env, "/Root/topic", R"({"key":[2], "update":{"value":"20"}})"));
         UNIT_ASSERT(WriteTopic(env, "/Root/topic", R"({"key":[3], "update":{"value":"30"}})"));
+
+        const TString expected = "key = 1, value = 10\nkey = 2, value = 20\nkey = 3, value = 30\n";
+        const auto deadline = TMonotonic::Now() + TDuration::Seconds(30);
+        TString rows;
+        for (;;) {
+            rows = ReadShardedTable(env.GetRuntime(), "/Root/Table");
+            if (rows == expected || TMonotonic::Now() >= deadline) {
+                break;
+            }
+            Sleep(TDuration::MilliSeconds(100));
+        }
+        env.SendAsync(worker, new TEvents::TEvPoison());
+        UNIT_ASSERT_STRINGS_EQUAL(rows, expected);
     }
 
     void CheckReaderRetryLimit(ui32 successfulBatches) {

@@ -234,10 +234,9 @@ public:
             if (record.GetIndexOnly()) {
                 // do not allow duplicates when executing index-only query
                 if (prevGenericId && fullId == *prevGenericId) {
-                    return;
-                } else {
-                    prevGenericId = fullId;
+                    return false;
                 }
+                prevGenericId = fullId;
             }
 
             // get the ingress for this blob
@@ -292,6 +291,7 @@ public:
                     response->AddResult(status, id, offset, TRope(std::move(data)), cookie, pingr);
                 }
             }
+            return true;
         };
 
         // process ranged queries
@@ -323,8 +323,9 @@ public:
                 if (!forward) {
                     --it;
                 }
-                addResult(it->first, it->second, 0, 0, record.HasCookie() ? &rangeCookie : nullptr);
-                ++numResults;
+                if (addResult(it->first, it->second, 0, 0, record.HasCookie() ? &rangeCookie : nullptr)) {
+                    ++numResults;
+                }
                 if (forward) {
                     ++it;
                 }

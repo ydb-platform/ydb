@@ -5,26 +5,11 @@ import traceback
 
 import pytest
 
+from ydb.tests.stress.simple_queue.tests.fixtures import SimpleQueueFixture
 from ydb.tests.stress.simple_queue.workload import Workload
-from ydb.tests.library.stress.fixtures import StressFixture
 
 
-class TestYdbWorkload(StressFixture):
-    @pytest.fixture(autouse=True, scope="function")
-    def setup(self):
-        yield from self.setup_cluster(
-            extra_feature_flags=[
-                "enable_add_colums_with_defaults",
-                "enable_table_cache_modes",
-                "enable_set_drop_default_value",
-                "enable_forced_compactions",
-            ],
-            table_service_config={
-                "allow_olap_data_query": True,
-                "enable_batch_updates": True,
-            }
-        )
-
+class TestYdbWorkload(SimpleQueueFixture):
     def _dead_nodes(self):
         return [node_id for node_id, node in self.cluster.nodes.items() if not node.is_alive()]
 

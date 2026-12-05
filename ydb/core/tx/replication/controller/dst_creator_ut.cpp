@@ -768,7 +768,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
     }
 
     Y_UNIT_TEST(AttachTable) {
-        TEnv env;
+        TEnv env(true, ERuntimeMode::Simulated);
         const auto table = TTestTableDescription{
             .Name = "Source",
             .KeyColumns = {"key"},
@@ -785,20 +785,36 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         SetImportState(env, "/Root/Dst", NKikimrSchemeOp::TTableReplicationConfig::IMPORTED, EConsistencyLevel::Global);
         const auto pathId = env.GetPathId("/Root/Dst");
 
-        auto observer = env.GetRuntime().AddObserver([](IEventHandle::TPtr& ev) {
-            UNIT_ASSERT_C(ev->GetTypeRewrite() != NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction::EventType,
-                "Attaching an imported table must not modify its schema");
+        using namespace NSchemeShard;
+        TActorId creator;
+        bool sawDestinationDescribe = false;
+        ui32 schemaModifications = 0;
+        auto& runtime = env.GetRuntime();
+        auto observer = runtime.AddObserver<TEvPipeCache::TEvForward>([&](TEvPipeCache::TEvForward::TPtr& ev) {
+            const auto* request = ev->Get()->Ev.Get();
+            if (ev->Sender != creator || !request) {
+                return;
+            }
+            if (request->Type() == TEvSchemeShard::TEvDescribeScheme::EventType) {
+                const auto& describe = static_cast<const TEvSchemeShard::TEvDescribeScheme&>(*request);
+                if (describe.Record.GetPath() == "/Root/Dst") {
+                    sawDestinationDescribe = true;
+                }
+            } else if (request->Type() == TEvSchemeShard::TEvModifySchemeTransaction::EventType) {
+                ++schemaModifications;
+            }
         });
 
-        env.GetRuntime().Register(CreateDstCreator(
+        creator = runtime.Register(CreateDstCreator(
             env.GetSender(), env.GetSchemeshardId("/Root/Source"), env.GetYdbProxy(),
             "/Root", env.GetPathId("/Root"), 1, 1, TReplication::ETargetKind::Table,
             "/Root/Source", "/Root/Dst", EReplicationMode::ReadOnly, EConsistencyLevel::Global, false));
 
-
-        auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
+        auto ev = runtime.GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
         UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Status, NKikimrScheme::StatusSuccess);
         UNIT_ASSERT_VALUES_EQUAL(ev->Get()->DstPathId, pathId);
+        UNIT_ASSERT_C(sawDestinationDescribe, "Expected the creator to describe /Root/Dst");
+        UNIT_ASSERT_VALUES_EQUAL(schemaModifications, 0);
         UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/Dst").GetPathDescription().GetTable()
             .GetReplicationConfig().GetImportState(), NKikimrSchemeOp::TTableReplicationConfig::IMPORTED);
         CheckTableReplica(table, env.GetDescription("/Root/Dst").GetPathDescription().GetTable(),

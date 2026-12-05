@@ -130,7 +130,9 @@ private:
     void Handle(TEvents::TEvUndelivered::TPtr& ev) {
         switch (ev->Get()->SourceType) {
             case NConsole::TEvConfigsDispatcher::EvSetConfigSubscriptionRequest:
-                YDB_LOG_CRIT("[WorkloadService]",
+                YDB_LOG_CRIT("[WorkloadService]"
+                    "Failed to deliver config subscription request to configs dispatcher; "
+                    "workload manager state actor will run with stale flags",
                     {"logPrefix", LogPrefix()});
                 break;
             default:

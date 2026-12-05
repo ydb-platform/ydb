@@ -490,7 +490,7 @@ private:
                 {"logPrefix", LogPrefix()},
                 {"workerActorId", request->WorkerActorId},
                 {"sessionId", request->SessionId},
-                {"flight", LocalInFlight});
+                {"localInFlight", LocalInFlight});
         } else {
             Counters.CleanupError->Inc();
             YDB_LOG_WARN("[WorkloadService] Reply cleanup error to session",
@@ -509,11 +509,11 @@ private:
 
         Counters.Cancelled->Inc();
         Counters.CollectRequestLatency(request->ContinueTime);
-        YDB_LOG_INFO("[WorkloadService] Cancel request for worker session local",
+        YDB_LOG_INFO("[WorkloadService] Cancel request for worker session",
             {"logPrefix", LogPrefix()},
             {"workerActorId", request->WorkerActorId},
             {"sessionId", request->SessionId},
-            {"flight", LocalInFlight});
+            {"localInFlight", LocalInFlight});
     }
 
     bool UpdateSchemeboardSubscription(TPathId pathId) {
@@ -522,9 +522,9 @@ private:
         }
 
         if (WatchPathId) {
-            YDB_LOG_INFO("[WorkloadService] Pool path has changed, new path",
+            YDB_LOG_INFO("[WorkloadService] Pool path has changed",
                 {"logPrefix", LogPrefix()},
-                {"pathId", pathId});
+                {"newPathId", pathId});
             this->Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvWatchRemove(WatchKey));
             WatchKey++;
             WatchPathId = nullptr;
@@ -542,10 +542,10 @@ private:
         if (PoolConfig == poolConfig) {
             return;
         }
-        YDB_LOG_DEBUG("[WorkloadService] Pool config has changed, queue in flight",
+        YDB_LOG_DEBUG("[WorkloadService] Pool config has changed",
             {"logPrefix", LogPrefix()},
-            {"size", poolConfig.QueueSize},
-            {"limit", poolConfig.ConcurrentQueryLimit});
+            {"queueSize", poolConfig.QueueSize},
+            {"inFlightLimit", poolConfig.ConcurrentQueryLimit});
 
         PoolConfig = poolConfig;
         QueueSizeLimit = GetMaxQueueSize(poolConfig);
@@ -719,11 +719,11 @@ protected:
 
         PendingRequests.emplace_back(request->SessionId);
         FifoCounters.PendingRequestsCount->Inc();
-        YDB_LOG_DEBUG("[WorkloadService] Request placed into pending queue, session request queue",
+        YDB_LOG_DEBUG("[WorkloadService] Request placed into pending queue",
             {"logPrefix", LogPrefix()},
             {"sessionId", request->SessionId},
-            {"text", request->RequestText},
-            {"size", PendingRequests.size()});
+            {"requestText", request->RequestText},
+            {"pendingRequestsSize", PendingRequests.size()});
 
         // Notify proxy that request entered WM pending queue via shared interface
         if (request->WmSessionUpdater) {
@@ -796,9 +796,9 @@ private:
         LastNodesInfoRefreshTime = TInstant::Now();
         NodeCount = ev->Get()->NodeCount;
 
-        YDB_LOG_TRACE("[WorkloadService] Updated node info, node",
+        YDB_LOG_TRACE("[WorkloadService] Updated node info",
             {"logPrefix", LogPrefix()},
-            {"count", NodeCount});
+            {"nodeCount", NodeCount});
     }
 
     void Handle(TEvPrivate::TEvTablesCreationFinished::TPtr& ev) {

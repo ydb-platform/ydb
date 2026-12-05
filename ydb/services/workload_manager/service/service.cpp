@@ -140,9 +140,9 @@ public:
         NodeCount = ev->Get()->AssignedNodes.size();
         ScheduleNodeInfoRequest();
 
-        YDB_LOG_TRACE("[WorkloadService] Updated node info, node",
+        YDB_LOG_TRACE("[WorkloadService] Updated node info",
             {"logPrefix", LogPrefix()},
-            {"count", NodeCount});
+            {"nodeCount", NodeCount});
     }
 
     void Handle(TEvents::TEvUndelivered::TPtr& ev) const {
@@ -164,7 +164,7 @@ public:
                 break;
 
             default:
-                YDB_LOG_ERROR("[WorkloadService] Undelivered event with unexpected source",
+                YDB_LOG_ERROR("[WorkloadService] Undelivered event with unexpected source type",
                     {"logPrefix", LogPrefix()},
                     {"type", ev->Get()->SourceType});
                 break;
@@ -327,9 +327,9 @@ private:
     ///
     void Handle(TEvTxProxySchemeCache::TEvWatchNotifyDeleted::TPtr& ev) {
         const TString& databasePath = ev->Get()->Path;
-        YDB_LOG_WARN("[WorkloadService] Database Cleaning all related states",
+        YDB_LOG_WARN("[WorkloadService] Database deleted. Cleaning all related states",
             {"logPrefix", LogPrefix()},
-            {"deleted", databasePath});
+            {"databasePath", databasePath});
 
         // Find all database states for this path
         std::vector<TString> databaseIdsToRemove;
@@ -341,9 +341,9 @@ private:
 
         // Cleaning all pools and database state for each matching database ID
         for (const TString& databaseId : databaseIdsToRemove) {
-            YDB_LOG_INFO("[WorkloadService] Removing database state",
+            YDB_LOG_INFO("[WorkloadService] Removing database state for database",
                 {"logPrefix", LogPrefix()},
-                {"for", databaseId});
+                {"databaseId", databaseId});
             CleanupDatabasePools(databaseId);
             DatabaseToState.erase(databaseId);
         }
@@ -389,13 +389,13 @@ private:
         if (ev->Get()->Status == Ydb::StatusIds::SUCCESS) {
             YDB_LOG_DEBUG("[WorkloadService] Successfully fetched",
                 {"logPrefix", LogPrefix()},
-                {"pool", poolId},
+                {"poolId", poolId},
                 {"databaseId", databaseId});
             poolHandler = GetOrCreatePoolState(databaseId, poolId, ev->Get()->PoolConfig)->PoolHandler;
         } else {
-            YDB_LOG_WARN("[WorkloadService] Failed to fetch database",
+            YDB_LOG_WARN("[WorkloadService] Failed to fetch",
                 {"logPrefix", LogPrefix()},
-                {"pool", poolId},
+                {"poolId", poolId},
                 {"databaseId", databaseId},
                 {"status", ev->Get()->Status},
                 {"issues", ev->Get()->Issues.ToOneLineString()});
@@ -540,9 +540,9 @@ private:
 
     void Handle(TEvPrivate::TEvCleanupTablesFinished::TPtr& ev) {
         if (ev->Get()->Success) {
-            YDB_LOG_DEBUG("[WorkloadService] Cleanup completed, tables",
+            YDB_LOG_DEBUG("[WorkloadService] Cleanup completed",
                 {"logPrefix", LogPrefix()},
-                {"exists", ev->Get()->TablesExists});
+                {"tablesExists", ev->Get()->TablesExists});
         } else {
             YDB_LOG_DEBUG("[WorkloadService] Failed to cleanup tables",
                 {"logPrefix", LogPrefix()},
@@ -583,10 +583,10 @@ private:
                 {"status", ev->Get()->Status},
                 {"issues", ev->Get()->Issues.ToOneLineString()});
         } else {
-            YDB_LOG_TRACE("[WorkloadService] Succesfully fetched cpu %, cpu",
+            YDB_LOG_TRACE("[WorkloadService] Succesfully fetched",
                 {"logPrefix", LogPrefix()},
-                {"load", 100.0 * ev->Get()->InstantLoad},
-                {"number", ev->Get()->CpuNumber});
+                {"cpuLoad", 100.0 * ev->Get()->InstantLoad},
+                {"cpuCount", ev->Get()->CpuNumber});
         }
 
         CpuQuotaManager->CpuLoadRequestRunning = false;

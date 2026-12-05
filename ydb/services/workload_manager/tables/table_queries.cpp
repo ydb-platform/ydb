@@ -228,9 +228,9 @@ public:
 
 protected:
     void StartRequest() override {
-        YDB_LOG_DEBUG("[WorkloadService] Start check tables existence, number",
+        YDB_LOG_DEBUG("[WorkloadService] Start check tables existence",
             {"logPrefix", LogPrefix()},
-            {"paths", TablePathsToCheck.size()});
+            {"pathsCount", TablePathsToCheck.size()});
         Send(MakeSchemeCacheID(),
             new TEvTxProxySchemeCache::TEvNavigateKeySet(NTableCreator::BuildSchemeCacheNavigateRequest(TablePathsToCheck).Release()),
             IEventHandle::FlagTrackDelivery);
@@ -281,7 +281,7 @@ private:
             YDB_LOG_DEBUG("[WorkloadService] Successfully finished",
                 {"logPrefix", LogPrefix()});
         } else {
-            YDB_LOG_ERROR("[WorkloadService] Failed with",
+            YDB_LOG_ERROR("[WorkloadService] Failed",
                 {"logPrefix", LogPrefix()},
                 {"issues", Issues.ToOneLineString()});
         }

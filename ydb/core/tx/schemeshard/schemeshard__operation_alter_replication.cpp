@@ -182,6 +182,7 @@ public:
         {
             // The controller fell back to the fixed set of targets.
             alterData->Description.MutableConfig()->MutableSchemaSync()->SetEnabled(false);
+            alterData->Description.MutableConfig()->MutableSchemaSync()->ClearFollowTopics();
             context.SS->PersistReplicationAlter(db, txState->TargetPathId, *alterData);
         }
 
@@ -493,7 +494,9 @@ public:
         }
 
         if (schemaSyncFallback && alterData->Description.GetConfig().HasSchemaSync()) {
-            alterData->Description.MutableConfig()->MutableSchemaSync()->SetEnabled(false);
+            auto& schemaSync = *alterData->Description.MutableConfig()->MutableSchemaSync();
+            schemaSync.SetEnabled(false);
+            schemaSync.ClearFollowTopics();
         }
 
         if (op.HasConfig()) {

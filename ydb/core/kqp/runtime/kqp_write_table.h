@@ -130,27 +130,23 @@ bool IsEqual(
 // The view and its cells are borrowed from the row batch.
 TRowsRef GetRows(const IDataBatchPtr& batch);
 
-// The caller owns the batches across retries. A rejected row remains at the cursor.
+// Retry a rejected row in the same batch. After a successful drain the cursor is ready for the next batch.
 class TReturningRowsCursor {
 public:
     template<class TConsumer>
-    bool Consume(TConstArrayRef<IDataBatchPtr> batches, TConsumer&& consumer) {
-        while (Batch < batches.size()) {
-            const auto rows = GetRows(batches[Batch]);
-            while (Row < rows.size()) {
-                if (!consumer(rows[Row])) {
-                    return false;
-                }
-                ++Row;
+    bool Consume(const IDataBatchPtr& batch, TConsumer&& consumer) {
+        const auto rows = GetRows(batch);
+        while (Row < rows.size()) {
+            if (!consumer(rows[Row])) {
+                return false;
             }
-            Row = 0;
-            ++Batch;
+            ++Row;
         }
+        Row = 0;
         return true;
     }
 
 private:
-    size_t Batch = 0;
     size_t Row = 0;
 };
 

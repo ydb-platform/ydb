@@ -10,6 +10,7 @@
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <memory>
+#include <queue>
 
 namespace {
 
@@ -336,29 +337,34 @@ Y_UNIT_TEST_SUITE(KqpWriteTable) {
     Y_UNIT_TEST(ReturningResumesOneRowAtATime) {
         auto alloc = std::make_shared<NMiniKQL::TScopedAlloc>(__LOCATION__);
         auto batcher = CreateRowsBatcher(1, alloc);
-        TVector<IDataBatchPtr> batches;
+        std::queue<IDataBatchPtr> batches;
         for (ui64 value = 0; value < 6; ++value) {
             batcher->AddCell(TCell::Make(value));
             batcher->AddRow();
             if (value % 3 == 2) {
-                batches.push_back(batcher->Flush());
+                batches.push(batcher->Flush());
             }
         }
 
         TReturningRowsCursor cursor;
         for (ui64 expected = 0; expected < 6; ++expected) {
-            bool accepted = false;
-            const bool drained = cursor.Consume(batches, [&](TConstArrayRef<TCell> row) {
-                if (accepted) {
-                    return false;
-                }
-                UNIT_ASSERT_VALUES_EQUAL(row[0].AsValue<ui64>(), expected);
-                accepted = true;
-                return true;
-            });
-            UNIT_ASSERT(accepted);
-            UNIT_ASSERT_VALUES_EQUAL(drained, expected == 5);
+            UNIT_ASSERT(!batches.empty());
+            TVector<ui64> attempted;
+            auto acceptOne = [&](TConstArrayRef<TCell> row) {
+                attempted.push_back(row[0].AsValue<ui64>());
+                return attempted.size() == 1;
+            };
+            // A ready notification allows one row, even when draining continues into the next batch.
+            while (!batches.empty() && cursor.Consume(batches.front(), acceptOne)) {
+                batches.pop();
+            }
+            TVector<ui64> expectedAttempts{expected};
+            if (expected < 5) {
+                expectedAttempts.push_back(expected + 1);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(attempted, expectedAttempts);
         }
+        UNIT_ASSERT(batches.empty());
     }
 
     Y_UNIT_TEST(SupersededWriteResultFilter) {

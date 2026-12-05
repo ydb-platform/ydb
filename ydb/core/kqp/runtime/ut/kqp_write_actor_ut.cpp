@@ -24,6 +24,7 @@
 #include <ydb/library/testlib/helpers.h>
 
 #include <yql/essentials/minikql/mkql_string_util.h>
+#include <yql/essentials/public/issue/protos/issue_id.pb.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -99,13 +100,15 @@ struct TCallbacks : IDqComputeActorAsyncOutput::ICallbacks {
     TVector<ui64> ReturnedKeys;
     size_t ReturningRowLimit = std::numeric_limits<size_t>::max();
     bool Finished = false;
+    NYql::NDqProto::StatusIds::StatusCode ErrorStatus = NYql::NDqProto::StatusIds::UNSPECIFIED;
     NYql::TIssues Errors;
 
     void ResumeExecution(EResumeSource) override {
         ++Resumes;
     }
 
-    void OnAsyncOutputError(ui64, const NYql::TIssues& issues, NYql::NDqProto::StatusIds::StatusCode) override {
+    void OnAsyncOutputError(ui64, const NYql::TIssues& issues, NYql::NDqProto::StatusIds::StatusCode status) override {
+        ErrorStatus = status;
         Errors.AddIssues(issues);
     }
 
@@ -726,6 +729,91 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
         const auto writeBytes = write(false);
         UNIT_ASSERT(writeBytes > 0);
         UNIT_ASSERT_VALUES_EQUAL(write(true), writeBytes);
+    }
+
+    Y_UNIT_TEST(ReturningReportsReceiverMemoryLimitAsOverloaded) {
+        const auto previous = GetWriteActorSettings();
+        Y_DEFER { SetWriteActorSettings(MakeIntrusive<TWriteActorSettings>(previous)); };
+        auto limits = MakeIntrusive<TWriteActorSettings>(previous);
+        limits->MaxForwardedSize = 1;
+        // One two-cell input frame fits. Closing with a second frame flushes both under pressure.
+        limits->InFlightMemoryLimitPerActorBytes = 3 * sizeof(TCell);
+        SetWriteActorSettings(limits);
+
+        TCallbacks callbacks;
+        callbacks.ReturningRowLimit = 0;
+        ui64 receiverLimit = 0;
+        TTestActorRuntime runtime;
+        runtime.Initialize(TAppPrepare().Unwrap());
+        runtime.SetDispatchTimeout(TDuration::Seconds(5));
+        const auto edge = runtime.AllocateEdgeActor();
+        const auto pipe = runtime.AllocateEdgeActor();
+        runtime.RegisterService(MakePipePerNodeCacheID(false), pipe);
+        TKeyDesc::TPartitionInfo partition(ShardId);
+        partition.Range.ConstructInPlace();
+        auto manager = CreateKqpTransactionManager();
+        manager->SetIsolationLevel(NKqpProto::ISOLATION_LEVEL_SERIALIZABLE);
+        manager->SetTableMeta(TableId, {
+            std::make_shared<TPartitioning>(TVector<TKeyDesc::TPartitionInfo>{partition}, 1),
+            {NScheme::TTypeInfo(NScheme::NTypeIds::Uint64)}});
+        const auto buffer = StartBufferWriter(runtime, edge, manager);
+        THashMap<TActorId, size_t> replies;
+        auto observer = CountBufferWriteResults(runtime, buffer, replies);
+        auto settings = MakeBufferSinkSettings(runtime, buffer, manager->GetIsolationLevel());
+        *settings.AddReturningColumns() = settings.GetColumns(0);
+        const auto owner = runtime.Register(new TSinkOwner(callbacks, settings));
+        SendBufferFrame(runtime, edge, owner, {41}, false);
+        runtime.WaitFor("first frame acknowledged", [&] { return callbacks.Resumes > 0; });
+        runtime.Send(owner, edge, new TSinkOwner::TEvExecute([&receiverLimit](auto& sink, auto& factory) {
+            sink.SendData(MakeData(factory, {42}), 0, Nothing(), true);
+            // Admit exactly the first RETURNING batch, independently of the allocator's page size.
+            auto& pool = factory.GetPagePool();
+            pool.SetLimit(1);
+            pool.SetIncreaseMemoryLimitCallback([&pool, &receiverLimit](ui64, ui64 required) {
+                if (!receiverLimit) {
+                    receiverLimit = required;
+                    pool.SetLimit(required);
+                }
+            });
+        }), 0, /*viaActorSystem=*/true);
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
+        runtime.WaitFor("RETURNING receiver quota error", [&] { return !callbacks.Errors.Empty() || callbacks.Finished; });
+        UNIT_ASSERT_C(callbacks.ErrorStatus == NYql::NDqProto::StatusIds::OVERLOADED,
+            NYql::NDqProto::StatusIds_StatusCode_Name(callbacks.ErrorStatus));
+        UNIT_ASSERT_VALUES_EQUAL(callbacks.Errors.Size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(callbacks.Errors.back().GetCode(),
+            static_cast<NYql::TIssueCode>(NYql::TIssuesIds::KIKIMR_PRECONDITION_FAILED));
+        UNIT_ASSERT_STRING_CONTAINS(callbacks.Errors.back().GetMessage(), "Memory limit exceeded");
+        UNIT_ASSERT(receiverLimit > 0);
+        UNIT_ASSERT_STRING_CONTAINS(callbacks.Errors.back().GetMessage(), TStringBuilder() << receiverLimit << " bytes");
+        UNIT_ASSERT_VALUES_EQUAL(replies.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(replies.begin()->second, 2);
+
+        callbacks.ReturningRowLimit = 2;
+        const auto resumes = callbacks.Resumes;
+        runtime.Send(owner, edge, new TSinkOwner::TEvExecute([](auto& sink, auto& factory) {
+            factory.GetPagePool().SetLimit(0);
+            factory.GetPagePool().SetIncreaseMemoryLimitCallback({});
+            sink.OnOutputConsumerReady();
+        }));
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
+        UNIT_ASSERT(callbacks.ReturnedKeys.empty());
+
+        auto request = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipe);
+        UNIT_ASSERT(request);
+        runtime.Send(new IEventHandle(request->Sender, pipe,
+            NEvents::TDataEvents::TEvWriteResult::BuildCompleted(ShardId).release(), 0, request->Cookie));
+        runtime.WaitFor("closing ACK delivered after quota error", [&] { return replies.begin()->second == 3; });
+        runtime.Send(owner, edge, new TSinkOwner::TEvExecute([](auto& sink, auto&) {
+            UNIT_ASSERT_VALUES_EQUAL(sink.GetEgressStats().Chunks, 1);
+        }), 0, /*viaActorSystem=*/true);
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
+        UNIT_ASSERT(!callbacks.Finished);
+        UNIT_ASSERT_VALUES_EQUAL(callbacks.Resumes, resumes);
+        UNIT_ASSERT_VALUES_EQUAL(callbacks.Errors.Size(), 1);
+        runtime.Send(buffer, edge, new TEvKqpBuffer::TEvTerminate());
+        runtime.Send(owner, edge, new TEvents::TEvPoison());
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
     }
 
     Y_UNIT_TEST(ReturningFinishesAfterFinalMessageAndOutputDrain) {

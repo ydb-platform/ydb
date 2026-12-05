@@ -4283,14 +4283,14 @@ public:
                 .DeleteKeysIndexes = indexSettings.NeedDeleteOldRows
                             ? columns.GetIndexes(
                                 isCompact ? indexSettings.Columns : indexSettings.KeyColumns,
-                                /* preferAdditionalInputColumns */ true)
+                                /*preferLookup=*/true)
                             : std::vector<ui32>{},
                 .NewColumnsIndexes = columns.GetIndexes(
                             indexSettings.Columns,
-                            /* preferAdditionalInputColumns */ false),
+                            /*preferLookup=*/false),
                 .OldColumnsIndexes = columns.GetIndexes(
                             indexSettings.Columns,
-                            /* preferAdditionalInputColumns */ true),
+                            /*preferLookup=*/true),
                 .WriteActor = writeInfo.Actors.at(indexSettings.TableId.PathId).WriteActor,
                 .ColumnTypes = BuildColumnTypes(indexSettings.Columns),
                 .DataColumnCount = indexSettings.DataColumnCount,
@@ -4340,10 +4340,10 @@ public:
                             TConstArrayRef{
                                 indexSettings.KeyColumns.data(),
                                 indexSettings.KeyPrefixSize},
-                            /* preferAdditionalInputColumns */ false),
+                            /*preferLookup=*/false),
                         .FullKeyIndexes = columns.GetIndexes( // full secondary table keys
                             indexSettings.KeyColumns,
-                            /* preferAdditionalInputColumns */ false),
+                            /*preferLookup=*/false),
                         .PrimaryInFullKeyIndexes = [&](){ // primary key in full secondary table keys
                             THashMap<TStringBuf, ui32> ColumnNameToIndex;
                             for (ui32 index = 0; index < indexSettings.KeyColumns.size(); ++index) {
@@ -4359,7 +4359,7 @@ public:
                                 TConstArrayRef{
                                     indexSettings.KeyColumns.data(),
                                     indexSettings.KeyPrefixSize},
-                                /* preferAdditionalInputColumns */ true),
+                                /*preferLookup=*/true),
                         .Lookup = lookupActor,
                         .SkipMissingRows = false,
                     });
@@ -4402,10 +4402,10 @@ public:
             .DeleteKeysIndexes = {},
             .NewColumnsIndexes = columns.GetIndexes(
                         settings.Columns,
-                        /* preferAdditionalInputColumns */ false),
+                        /*preferLookup=*/false),
             .OldColumnsIndexes = columns.GetIndexes(
                         settings.Columns,
-                        /* preferAdditionalInputColumns */ true),
+                        /*preferLookup=*/true),
             .WriteActor = writeInfo.Actors.at(settings.TableId.PathId).WriteActor,
             .ColumnTypes = BuildColumnTypes(settings.Columns),
             .NeedWriteProjection = !settings.LookupColumns.empty(),
@@ -4463,7 +4463,7 @@ public:
             returningInfo->ForwardActorId = forwardActorId;
             returningInfo->ColumnsIndexes = columns.GetIndexes(
                 settings.ReturningColumns,
-                /* preferAdditionalInputColumns */ false);
+                /*preferLookup=*/false);
         }
 
         for (const auto& lock : locks) {
@@ -6966,6 +6966,9 @@ public:
 
 private:
     STFUNC(StateFuncFwd) {
+        if (Failed) {
+            return;
+        }
         try {
             switch (ev->GetTypeRewrite()) {
                 hFunc(TEvBufferWriteResult, Handle);
@@ -6973,6 +6976,12 @@ private:
                 YDB_LOG_ENSURE(false,
                     {"unknownMessage", ev->GetTypeRewrite()});
             }
+        } catch (const TMemoryLimitExceededException&) {
+            RuntimeError(
+                TStringBuilder() << "Memory limit exceeded while receiving RETURNING rows (limit "
+                    << Alloc->GetLimit() << " bytes)",
+                NYql::NDqProto::StatusIds::OVERLOADED,
+                NYql::TIssuesIds::KIKIMR_PRECONDITION_FAILED);
         } catch (...) {
             RuntimeError(
                 CurrentExceptionMessage(),
@@ -7029,14 +7038,13 @@ private:
             TransformOutput->Consume(std::move(outputRow));
             return true;
         };
-        while (!PendingReturning.empty() && ReturningCursor.Consume({&PendingReturning.front(), 1}, consumeRow)) {
+        while (!PendingReturning.empty() && ReturningCursor.Consume(PendingReturning.front(), consumeRow)) {
             PendingReturning.pop();
-            ReturningCursor = {};
         }
     }
 
     void OnOutputConsumerReady() final {
-        if (!PendingReturning.empty()) {
+        if (!Failed && !PendingReturning.empty()) {
             AdvanceOutput();
         }
     }
@@ -7217,7 +7225,7 @@ private:
 
     i64 GetFreeSpace() const final {
         // Stop accepting more input while the output consumer catches up with RETURNING.
-        return InFlight || Closed || !PendingReturning.empty()
+        return Failed || InFlight || Closed || !PendingReturning.empty()
             ? std::numeric_limits<i64>::min()
             : MessageSettings.MaxForwardedSize - DataSize;
     }
@@ -7227,6 +7235,9 @@ private:
     }
 
     void SendData(NMiniKQL::TUnboxedValueBatch&& data, i64, const TMaybe<NYql::NDqProto::TCheckpoint>&, bool finished) final {
+        if (Failed) {
+            return;
+        }
         YQL_ENSURE(!data.IsWide(), "Wide stream is not supported yet");
         YDB_LOG_ENSURE(!InFlight && !Closed);
         Closed = finished;
@@ -7242,16 +7253,17 @@ private:
         }
     }
 
-    void RuntimeError(const TString& message, NYql::NDqProto::StatusIds::StatusCode statusCode, const NYql::TIssues& subIssues = {}) {
+    void RuntimeError(const TString& message, NYql::NDqProto::StatusIds::StatusCode statusCode,
+            NYql::EYqlIssueCode id = NYql::TIssuesIds::DEFAULT_ERROR) {
+        // DQ handles the error asynchronously. A consumer-ready callback or final ACK may still arrive.
+        Failed = true;
         ForwardWriteActorSpan.EndError(message);
 
         YDB_LOG_ERROR("Forward write actor reported runtime error.",
             {"logPrefix", this->LogPrefix},
             {"runtimeError", message});
         NYql::TIssue issue(message);
-        for (const auto& i : subIssues) {
-            issue.AddSubIssue(MakeIntrusive<NYql::TIssue>(i));
-        }
+        SetIssueCode(id, issue);
 
         NYql::TIssues issues;
         issues.AddIssue(std::move(issue));
@@ -7298,6 +7310,7 @@ private:
     i64 DataSize = 0;
     bool Closed = false;
     bool InFlight = false;
+    bool Failed = false;
 
     const ui64 TxId;
     const TTableId TableId;

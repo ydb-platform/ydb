@@ -42,11 +42,16 @@ bool IsSumFactory(const TAstNode& node) {
     }
 
     const auto* args = Unquote(*node.GetChild(1));
+    if (!args || !args->IsListOfSize(2) || !args->GetChild(0)->IsAtom() || !args->GetChild(1)->IsAtom()) {
+        return false;
+    }
+
     const auto& body = *node.GetChild(2);
-    if (!args || !args->IsListOfSize(2) || !args->GetChild(0)->IsAtom() || !args->GetChild(1)->IsAtom()
-        || !body.IsListOfSize(4) || !IsAtom(*body.GetChild(0), "Apply")
-        || LookupBinding(*body.GetChild(1), "aggregate_module", node.GetPosition()) != "sum_traits_factory")
-    {
+    if (!body.IsListOfSize(4) || !IsAtom(*body.GetChild(0), "Apply")) {
+        return false;
+    }
+
+    if (LookupBinding(*body.GetChild(1), "aggregate_module", node.GetPosition()) != "sum_traits_factory") {
         return false;
     }
 
@@ -100,11 +105,13 @@ TAstNode* RewriteBindings(TAstNode& node, TMemoryPool& pool, const THashMap<cons
     const auto projection = quotedList ? TStringBuf{} : GetProjection(node);
     // Type inference can use the normal aggregate factory without choosing a runtime reduction.
     const auto* typeOnly = projection == ListSum ? typeOnlyApplications.FindPtr(&node) : nullptr;
-    if (!projection.empty() && !(typeOnly && *typeOnly)) {
+    const bool typeOnlySum = typeOnly && *typeOnly;
+    if (!projection.empty() && !typeOnlySum) {
         auto* name = TAstNode::NewLiteralAtom(pos, projection, pool);
         auto* input = RewriteBindings(*node.GetChild(2), pool, typeOnlyApplications);
         if (projection == ChooseMembers || projection == ListIndexOf) {
-            return TAstNode::NewList(pos, pool, name, input, RewriteBindings(*node.GetChild(3), pool, typeOnlyApplications));
+            auto* argument = RewriteBindings(*node.GetChild(3), pool, typeOnlyApplications);
+            return TAstNode::NewList(pos, pool, name, input, argument);
         }
         return TAstNode::NewList(pos, pool, name, input);
     }
@@ -129,11 +136,13 @@ TExprNode::TPtr BuildListIndexOf(const TExprNode& node, TExprContext& ctx) {
     const auto pos = node.Pos();
     auto list = ctx.NewCallable(pos, "Coalesce", {node.HeadPtr(), ctx.NewCallable(pos, "EmptyList", {})});
     auto enumerated = ctx.NewCallable(pos, "Enumerate", {std::move(list)});
+
     auto pair = ctx.NewArgument(pos, "pair");
     auto equal = ctx.NewCallable(pos, "==", {Nth(pos, pair, "1", ctx), node.TailPtr()});
     auto falseValue = ctx.NewCallable(pos, "Bool", {ctx.NewAtom(pos, "0")});
     auto predicate = ctx.NewCallable(pos, "Coalesce", {std::move(equal), std::move(falseValue)});
     auto lambda = ctx.NewLambda(pos, ctx.NewArguments(pos, {pair}), std::move(predicate));
+
     auto filtered = ctx.NewCallable(pos, "OrderedFilter", {std::move(enumerated), std::move(lambda)});
     return Nth(pos, ctx.NewCallable(pos, "ToOptional", {std::move(filtered)}), "0", ctx);
 }
@@ -143,40 +152,52 @@ TExprNode::TPtr StrictCast(TExprNode::TPtr input, TExprNode::TListType typeArgs,
     return ctx.NewCallable(pos, "StrictCast", {std::move(input), ctx.NewCallable(pos, "DataType", std::move(typeArgs))});
 }
 
-TExprNode::TPtr BuildListSum(const TExprNode& node, const TTypeAnnotationNode& type, TExprContext& ctx) {
-    const auto pos = node.Pos();
-    const auto* listType = RemoveOptionalType(&type);
-    if (listType->GetKind() == ETypeAnnotationKind::EmptyList || type.GetKind() == ETypeAnnotationKind::Null) {
-        return ctx.NewCallable(pos, "Null", {});
-    }
-
-    const auto* itemType = listType->GetKind() == ETypeAnnotationKind::List
-        ? RemoveOptionalType(listType->Cast<TListExprType>()->GetItemType()) : nullptr;
+std::optional<EDataSlot> GetListSumItemSlot(const TTypeAnnotationNode& listType, TPositionHandle pos, TExprContext& ctx) {
+    const auto* itemType = listType.GetKind() == ETypeAnnotationKind::List
+        ? RemoveOptionalType(listType.Cast<TListExprType>()->GetItemType()) : nullptr;
     if (!itemType || itemType->GetKind() != ETypeAnnotationKind::Data) {
         ctx.AddError(TIssue(ctx.GetPosition(pos), "ListAggregate with Sum in a generated column expects numeric or interval items"));
         return {};
     }
 
     const auto slot = itemType->Cast<TDataExprType>()->GetSlot();
-    const bool interval = IsDataTypeInterval(slot);
-    if (!interval && !IsDataTypeIntegral(slot) && !IsDataTypeDecimal(slot)) {
+    if (!IsDataTypeInterval(slot) && !IsDataTypeIntegral(slot) && !IsDataTypeDecimal(slot)) {
         ctx.AddError(TIssue(ctx.GetPosition(pos), "ListAggregate with Sum supports integer, decimal, and interval items in a generated column"));
         return {};
     }
+    return slot;
+}
 
+TExprNode::TPtr BuildListSum(const TExprNode& node, EDataSlot slot, TExprContext& ctx) {
+    const auto pos = node.Pos();
+    const bool interval = IsDataTypeInterval(slot);
     auto item = ctx.NewArgument(pos, "item");
-    auto widened = interval
-        ? StrictCast(StrictCast(item, {ctx.NewAtom(pos, "Int64")}, ctx),
-            {ctx.NewAtom(pos, "Decimal"), ctx.NewAtom(pos, "35"), ctx.NewAtom(pos, "0")}, ctx)
-        : ctx.NewCallable(pos, "WidenIntegral", {item});
+    TExprNode::TPtr widened;
+    if (interval) {
+        auto intervalAsInt64 = StrictCast(item, {ctx.NewAtom(pos, "Int64")}, ctx);
+        widened = StrictCast(std::move(intervalAsInt64),
+            {ctx.NewAtom(pos, "Decimal"), ctx.NewAtom(pos, "35"), ctx.NewAtom(pos, "0")}, ctx);
+    } else {
+        widened = ctx.NewCallable(pos, "WidenIntegral", {item});
+    }
     auto lambda = ctx.NewLambda(pos, ctx.NewArguments(pos, {item}), std::move(widened));
     auto values = ctx.NewCallable(pos, "ListMap", {node.HeadPtr(), std::move(lambda)});
     auto sum = ctx.NewCallable(pos, "ListSum", {std::move(values)});
     if (interval) {
-        return StrictCast(StrictCast(std::move(sum), {ctx.NewAtom(pos, "Int64")}, ctx),
-            {ctx.NewAtom(pos, slot == EDataSlot::Interval ? "Interval" : "Interval64")}, ctx);
+        auto sumAsInt64 = StrictCast(std::move(sum), {ctx.NewAtom(pos, "Int64")}, ctx);
+        return StrictCast(std::move(sumAsInt64), {ctx.NewAtom(pos, slot == EDataSlot::Interval ? "Interval" : "Interval64")}, ctx);
     }
     return sum;
+}
+
+TExprNode::TPtr ExpandListSum(const TExprNode& node, const TTypeAnnotationNode& type, TExprContext& ctx) {
+    const auto* listType = RemoveOptionalType(&type);
+    if (listType->GetKind() == ETypeAnnotationKind::EmptyList || type.GetKind() == ETypeAnnotationKind::Null) {
+        return ctx.NewCallable(node.Pos(), "Null", {});
+    }
+
+    const auto slot = GetListSumItemSlot(*listType, node.Pos(), ctx);
+    return slot ? BuildListSum(node, *slot, ctx) : TExprNode::TPtr{};
 }
 
 TExprNode::TPtr BuildChosenMembers(const TExprNode::TPtr& value, const TTypeAnnotationNode& type,
@@ -188,12 +209,13 @@ TExprNode::TPtr BuildChosenMembers(const TExprNode::TPtr& value, const TTypeAnno
         return {};
     }
 
-    if (!fields.IsCallable({"AsList", "EmptyList", "List"}) || (fields.IsCallable("List") && !fields.ChildrenSize())) {
+    const bool typedList = fields.IsCallable("List");
+    if (!fields.IsCallable({"AsList", "EmptyList", "List"}) || (typedList && !fields.ChildrenSize())) {
         ctx.AddError(TIssue(ctx.GetPosition(pos), "ChooseMembers in a generated column expects a literal list of member names"));
         return {};
     }
 
-    const auto names = fields.Children().subspan(fields.IsCallable("List") ? 1U : 0U);
+    const auto names = fields.Children().subspan(typedList ? 1U : 0U);
     TExprNode::TListType members;
     members.reserve(names.size());
     for (const auto& name : names) {
@@ -251,6 +273,41 @@ TExprNode::TPtr BuildGatheredMembers(const TExprNode::TPtr& value, const TTypeAn
     return ctx.NewCallable(pos, "AsList", std::move(items));
 }
 
+TStatus ExpandNullableProjection(const TExprNode& node, const TTypeAnnotationNode& type, TExprNode::TPtr& output, TExprContext& ctx) {
+    const auto pos = node.Pos();
+    const bool choose = node.IsCallable(ChooseMembers);
+    const bool gather = node.IsCallable(GatherMembers);
+    if (type.GetKind() == ETypeAnnotationKind::Null) {
+        output = gather ? ctx.NewCallable(pos, "EmptyList", {}) : node.HeadPtr();
+        return TStatus::Repeat;
+    }
+
+    const auto expand = [&](const TExprNode::TPtr& value, const TTypeAnnotationNode& valueType) {
+        if (choose) {
+            return BuildChosenMembers(value, valueType, node.Tail(), ctx);
+        }
+        if (gather) {
+            return BuildGatheredMembers(value, valueType, ctx);
+        }
+        return valueType.GetKind() == ETypeAnnotationKind::Tuple
+            ? ctx.NewCallable(pos, "ToList", {value})
+            : ctx.NewCallable(pos, "EmptyList", {});
+    };
+
+    if (type.GetKind() == ETypeAnnotationKind::Optional) {
+        auto item = ctx.NewArgument(pos, "item");
+        auto body = expand(item, *type.Cast<TOptionalExprType>()->GetItemType());
+        if (!body) {
+            return TStatus::Error;
+        }
+        auto lambda = ctx.NewLambda(pos, ctx.NewArguments(pos, {item}), std::move(body));
+        output = ctx.NewCallable(pos, "Map", {node.HeadPtr(), std::move(lambda)});
+    } else {
+        output = expand(node.HeadPtr(), type);
+    }
+    return output ? TStatus::Repeat : TStatus::Error;
+}
+
 } // namespace
 
 bool IsGeneratedColumnProjectionMarker(TStringBuf name) {
@@ -268,9 +325,7 @@ TAstNode* RewriteGeneratedColumnProjectionBindings(TAstNode& root, TMemoryPool& 
     return RewriteBindings(root, pool, typeOnlyApplications);
 }
 
-std::optional<TStatus> AnnotateGeneratedColumnProjection(
-    TExprNode& node, TExprNode::TPtr& output, TExprContext& ctx)
-{
+std::optional<TStatus> AnnotateGeneratedColumnProjection(TExprNode& node, TExprNode::TPtr& output, TExprContext& ctx) {
     if (!IsGeneratedColumnProjection(node)) {
         return std::nullopt;
     }
@@ -282,18 +337,20 @@ std::optional<TStatus> AnnotateGeneratedColumnProjection(
         ctx.AddError(TIssue(ctx.GetPosition(pos), "Invalid arguments to generated column projection"));
         return TStatus::Error;
     }
+
     const auto* type = node.Head().GetTypeAnn().Get();
     if (type->GetKind() == ETypeAnnotationKind::Universal) {
         node.SetTypeAnn(type);
         return TStatus::Ok;
     }
+
     if (index) {
         output = BuildListIndexOf(node, ctx);
         return TStatus::Repeat;
     }
 
     if (node.IsCallable(ListSum)) {
-        output = BuildListSum(node, *type, ctx);
+        output = ExpandListSum(node, *type, ctx);
         return output ? TStatus::Repeat : TStatus::Error;
     }
 
@@ -302,35 +359,7 @@ std::optional<TStatus> AnnotateGeneratedColumnProjection(
         return output ? TStatus::Repeat : TStatus::Error;
     }
 
-    const bool gather = node.IsCallable(GatherMembers);
-    if (type->GetKind() == ETypeAnnotationKind::Null) {
-        output = gather ? ctx.NewCallable(pos, "EmptyList", {}) : node.HeadPtr();
-        return TStatus::Repeat;
-    }
-    const auto expand = [&](const TExprNode::TPtr& value, const TTypeAnnotationNode& valueType) {
-        if (choose) {
-            return BuildChosenMembers(value, valueType, node.Tail(), ctx);
-        }
-        if (gather) {
-            return BuildGatheredMembers(value, valueType, ctx);
-        }
-        return valueType.GetKind() == ETypeAnnotationKind::Tuple
-            ? ctx.NewCallable(pos, "ToList", {value})
-            : ctx.NewCallable(pos, "EmptyList", {});
-    };
-
-    if (type->GetKind() == ETypeAnnotationKind::Optional) {
-        auto item = ctx.NewArgument(pos, "item");
-        auto body = expand(item, *type->Cast<TOptionalExprType>()->GetItemType());
-        if (!body) {
-            return TStatus::Error;
-        }
-        auto lambda = ctx.NewLambda(pos, ctx.NewArguments(pos, {item}), std::move(body));
-        output = ctx.NewCallable(pos, "Map", {node.HeadPtr(), std::move(lambda)});
-    } else {
-        output = expand(node.HeadPtr(), *type);
-    }
-    return output ? TStatus::Repeat : TStatus::Error;
+    return ExpandNullableProjection(node, *type, output, ctx);
 }
 
 } // namespace NYql

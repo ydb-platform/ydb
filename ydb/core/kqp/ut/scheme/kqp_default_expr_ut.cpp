@@ -316,15 +316,29 @@ private:
     NYdb::NQuery::TSession Session;
 };
 
-std::string DefaultExprDDL(const std::string& columnDef, const std::string& prefix = "") {
+enum class EOtherColumn {
+    Include,
+    Omit,
+};
+
+std::string DefaultExprDDL(const std::string& columnDef, const std::string& prefix = "", EOtherColumn other = EOtherColumn::Include) {
     return prefix + R"(
         CREATE TABLE TestTable (
             k Int32 NOT NULL,
-            other Int32,
-            )" + columnDef + R"(,
+            )" + (other == EOtherColumn::Include ? "other Int32,\n            " : "") + columnDef + R"(,
             PRIMARY KEY (k)
         );
     )";
+}
+
+template <bool ThroughTableApi>
+void ExecuteDdlThroughApi(TTestFixture& fixture, const TString& query, auto&& getTableSession) {
+    if constexpr (ThroughTableApi) {
+        const auto result = getTableSession().ExecuteSchemeQuery(query).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    } else {
+        fixture.Exec(query);
+    }
 }
 
 // The table the value tests use: `v` is filled by DefaultExpr when it is absent from the write
@@ -598,23 +612,15 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
     Y_UNIT_TEST_TWIN(DefaultDialectIsStableAcrossApis, CreateThroughTableApi) {
         TTestFixture fixture;
         const TString expression = "(RandomNumber(1) * 0ul + 2ul) IN AsList(1ul, NULL)";
-        const TString ddl = TStringBuilder() << R"(
-            CREATE TABLE TestTable (
-                k Int32 NOT NULL,
-                nullable_in Bool DEFAULT 2 IN (1, NULL),
-                nullable_not_in Bool DEFAULT 2 NOT IN (1, NULL),
-                v Bool DEFAULT )" << expression << R"(,
-                PRIMARY KEY (k)
-            );
-        )";
+        const TString ddl = DefaultExprDDL(TStringBuilder()
+            << "nullable_in Bool DEFAULT 2 IN (1, NULL),\n"
+            << "nullable_not_in Bool DEFAULT 2 NOT IN (1, NULL),\n"
+            << "v Bool DEFAULT " << expression, "", EOtherColumn::Omit);
         auto tableClient = fixture.Runner().GetTableClient();
-        if (CreateThroughTableApi) {
-            auto schemeSession = tableClient.CreateSession().ExtractValueSync().GetSession();
-            auto result = schemeSession.ExecuteSchemeQuery(ddl).ExtractValueSync();
-            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-        } else {
-            fixture.Exec(ddl);
-        }
+        ExecuteDdlThroughApi<CreateThroughTableApi>(fixture, ddl, [&] {
+            return tableClient.CreateSession().ExtractValueSync().GetSession();
+        });
+
         AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "nullable_in"), "2 IN (1, NULL)");
         AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "nullable_not_in"), "2 NOT IN (1, NULL)");
         AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "v"), expression);
@@ -659,19 +665,16 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         auto tableClient = fixture.Runner().GetTableClient();
         auto session = tableClient.CreateSession().ExtractValueSync().GetSession();
         const auto alter = [&](const TString& query) {
-            if constexpr (AlterThroughTableApi) {
-                const auto result = session.ExecuteSchemeQuery(query).ExtractValueSync();
-                UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-            } else {
-                fixture.Exec(query);
-            }
+            ExecuteDdlThroughApi<AlterThroughTableApi>(fixture, query, [&]() -> auto& { return session; });
         };
 
         alter("ALTER TABLE TestTable ALTER COLUMN v SET DEFAULT 2 IN (1, NULL);");
         const TString emptyIn = "IF(RandomNumber(1) * 0ul = 0ul, NULL, 2) IN ()";
         alter(TStringBuilder() << "ALTER TABLE TestTable ALTER COLUMN empty_in SET DEFAULT " << emptyIn << ";");
+
         AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "v"), "2 IN (1, NULL)");
         AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "empty_in"), emptyIn);
+
         auto result = session.ExecuteDataQuery("INSERT INTO `/Root/TestTable` (k) VALUES (1);",
             NYdb::NTable::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
@@ -679,6 +682,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
 
         const TString expression = "(RandomNumber(1) * 0ul + 2ul) NOT IN AsList(1ul, NULL)";
         alter(TStringBuilder() << "ALTER TABLE TestTable ALTER COLUMN v SET DEFAULT " << expression << ";");
+
         AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "v"), expression);
         fixture.Check("INSERT INTO TestTable (k) VALUES (2) RETURNING k, v, empty_in;", "[[2;#;[%false]]]");
     }
@@ -686,17 +690,18 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
     Y_UNIT_TEST(FoldedDefaultInUsesDdlDialect) {
         TTestFixture fixture;
         const TString legacyIn = "PRAGMA DisableAnsiInForEmptyOrNullableItemsCollections;\n";
+        const auto assertDefault = [&](bool expected) {
+            const auto column = fixture.ColumnDesc("/Root/TestTable", "v");
+            UNIT_ASSERT_C(column.HasDefaultFromLiteral(), column.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(column.GetDefaultFromLiteral().value().bool_value(), expected);
+        };
 
         fixture.Exec(DefaultExprDDL("v Bool DEFAULT EvaluateExpr(2 IN (1, NULL))", legacyIn));
-        auto column = fixture.ColumnDesc("/Root/TestTable", "v");
-        UNIT_ASSERT_C(column.HasDefaultFromLiteral(), column.ShortDebugString());
-        UNIT_ASSERT(!column.GetDefaultFromLiteral().value().bool_value());
+        assertDefault(false);
         fixture.Exec("INSERT INTO TestTable (k) VALUES (1);");
 
         fixture.Exec(legacyIn + "ALTER TABLE TestTable ALTER COLUMN v SET DEFAULT EvaluateExpr(2 NOT IN (1, NULL));");
-        column = fixture.ColumnDesc("/Root/TestTable", "v");
-        UNIT_ASSERT_C(column.HasDefaultFromLiteral(), column.ShortDebugString());
-        UNIT_ASSERT(column.GetDefaultFromLiteral().value().bool_value());
+        assertDefault(true);
         fixture.Exec("INSERT INTO TestTable (k) VALUES (2);");
 
         fixture.Check("SELECT k, v FROM TestTable ORDER BY k;", "[[1;[%false]];[2;[%true]]]");

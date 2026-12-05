@@ -117,21 +117,28 @@ bool IsEvaluationCall(TStringBuf name) {
         || AsciiEqualsIgnoreCase(name, "EvaluateExprIfPure");
 }
 
+bool IsAggregateImplementation(TStringBuf name) {
+    return name.StartsWith("aggregate") || name.StartsWith("aggregation") || name.StartsWith("aggapply")
+        || name.StartsWith("pgaggregationtraits") || name == "aggoverstate" || name == "multiaggregate"
+        || name == "sqlaggregateall";
+}
+
 bool CheckGeneratedCall(TStringBuf name, TPosition pos, bool qualified, TIssues& issues) {
+    const auto rejectExplicit = [&](TStringBuf operation) {
+        issues.AddIssue(TIssue(pos, TStringBuilder() << "Generated column expression does not support explicit " << operation));
+        return false;
+    };
+
     for (const TStringBuf operation : {"AssumeStrict"_sb, "AssumeNonStrict"_sb, "WithSideEffectsMode"_sb,
         "TypeHandle"_sb, "RemoveSystemMembers"_sb, "RemovePrefixMembers"_sb})
     {
         if (AsciiEqualsIgnoreCase(name, operation)) {
-            issues.AddIssue(TIssue(pos, TStringBuilder()
-                << "Generated column expression does not support explicit " << operation));
-            return false;
+            return rejectExplicit(operation);
         }
     }
 
     if (IsEvaluationCall(name)) {
-        issues.AddIssue(TIssue(pos, TStringBuilder()
-            << "Generated column expression does not support explicit " << name));
-        return false;
+        return rejectExplicit(name);
     }
 
     if (AsciiEqualsIgnoreCase(name, "JoinTableRow")) {
@@ -147,14 +154,10 @@ bool CheckGeneratedCall(TStringBuf name, TPosition pos, bool qualified, TIssues&
     if (qualified) {
         const auto lower = to_lower(TString(name));
         if (lower == "bind" || lower == "import") {
-            issues.AddIssue(TIssue(pos, TStringBuilder()
-                << "Generated column expression does not support explicit " << name));
-            return false;
+            return rejectExplicit(name);
         }
-        if (lower.StartsWith("aggregate") || lower.StartsWith("aggregation") || lower.StartsWith("aggapply")
-            || lower.StartsWith("pgaggregationtraits") || lower == "aggoverstate" || lower == "multiaggregate"
-            || lower == "sqlaggregateall")
-        {
+
+        if (IsAggregateImplementation(lower)) {
             issues.AddIssue(TIssue(pos, TStringBuilder()
                 << "Generated column expression has no determinism contract for aggregate " << name));
             return false;
@@ -182,9 +185,14 @@ public:
         : Check(check)
     {}
 
-    bool VisitRoot(const TAstNode& root, bool block) const {
+    bool VisitProgram(const TAstNode& root) const {
         TUses uses;
-        return block ? VisitBlock(root, false, uses) : Visit(root, false, uses);
+        return VisitBlock(root, false, uses);
+    }
+
+    bool VisitExpression(const TAstNode& expression) const {
+        TUses uses;
+        return Visit(expression, false, uses);
     }
 
 private:
@@ -213,6 +221,16 @@ private:
         return true;
     }
 
+    bool VisitLetBinding(const TAstNode& statement, bool typeOnly, TUses& uses) const {
+        const auto use = uses.find(statement.GetChild(1)->GetContent());
+        const bool bindingTypeOnly = typeOnly || (use != uses.end() && use->second);
+        if (use != uses.end()) {
+            uses.erase(use);
+        }
+
+        return VisitChildren(statement.GetChildren().subspan(2), bindingTypeOnly, uses);
+    }
+
     bool VisitBlock(const TAstNode& block, bool typeOnly, TUses& parent) const {
         TUses uses;
         const auto statements = block.GetChildren();
@@ -222,18 +240,14 @@ private:
             if (statement.IsList() && statement.GetChildrenCount() >= 3 && IsAtom(*statement.GetChild(0), "let")
                 && statement.GetChild(1)->IsAtom())
             {
-                const auto use = uses.find(statement.GetChild(1)->GetContent());
-                const bool bindingTypeOnly = typeOnly || (use != uses.end() && use->second);
-                if (use != uses.end()) {
-                    uses.erase(use);
-                }
-                if (!VisitChildren(statement.GetChildren().subspan(2), bindingTypeOnly, uses)) {
+                if (!VisitLetBinding(statement, typeOnly, uses)) {
                     return false;
                 }
             } else if (!Visit(statement, typeOnly, uses)) {
                 return false;
             }
         }
+
         MergeUses(parent, uses);
         return true;
     }
@@ -271,15 +285,12 @@ private:
             const auto* list = UnquoteList(node);
             return !list || VisitChildren(list->GetChildren(), typeOnly, uses);
         }
-        if (children.size() > 1) {
-            if (const auto* list = UnquoteList(*children[1])) {
-                if (name == "lambda") {
-                    return VisitLambda(node, *list, typeOnly, uses);
-                }
-                if (name == "block") {
-                    return VisitBlock(*list, typeOnly, uses);
-                }
-            }
+        const auto* quotedBody = children.size() > 1 ? UnquoteList(*children[1]) : nullptr;
+        if (quotedBody && name == "lambda") {
+            return VisitLambda(node, *quotedBody, typeOnly, uses);
+        }
+        if (quotedBody && name == "block") {
+            return VisitBlock(*quotedBody, typeOnly, uses);
         }
         if (name == "bind" || name == "import") {
             return true;
@@ -301,7 +312,29 @@ bool CheckEmbeddedYql(TStringBuf text, TPosition pos, TIssues& issues) {
     const auto check = [&](const TAstNode&, TStringBuf name, bool typeOnly) {
         return typeOnly || CheckGeneratedCall(name, pos, true, issues);
     };
-    return TGeneratedAstVisitor(check).VisitRoot(*ast.Root->GetChild(0), false);
+    return TGeneratedAstVisitor(check).VisitExpression(*ast.Root->GetChild(0));
+}
+
+bool IsSqlStringLiteral(const NSQLTranslation::TParsedToken& token, bool ansiLexer) {
+    return token.Name == "STRING_VALUE" && !(ansiLexer && token.Content.StartsWith('"'));
+}
+
+bool IsUnqualifiedSqlCall(const NSQLTranslation::TParsedTokenList& tokens, size_t index, bool ansiLexer) {
+    return tokens[index + 1].Name == "LPAREN" && !IsSqlStringLiteral(tokens[index], ansiLexer)
+        && (index == 0 || (tokens[index - 1].Name != "DOT" && tokens[index - 1].Name != "DOLLAR"));
+}
+
+size_t SkipParenthesizedArguments(const NSQLTranslation::TParsedTokenList& tokens, size_t opening) {
+    size_t depth = 1;
+    for (size_t i = opening + 1; i < tokens.size(); ++i) {
+        if (tokens[i].Name == "LPAREN") {
+            ++depth;
+        } else if (tokens[i].Name == "RPAREN" && --depth == 0) {
+            return i;
+        }
+    }
+
+    return tokens.size();
 }
 
 bool CheckGeneratedSqlCalls(const TString& sqlText, const NSQLTranslation::TTranslationSettings& settings,
@@ -343,26 +376,19 @@ bool CheckGeneratedSqlCalls(const TString& sqlText, const NSQLTranslation::TTran
             if (!AsciiEqualsIgnoreCase(nameAt(i - 2), "YQL")) {
                 continue;
             }
-        } else if (tokens[i + 1].Name != "LPAREN" || (i && (tokens[i - 1].Name == "DOT" || tokens[i - 1].Name == "DOLLAR"))
-            || (token.Name == "STRING_VALUE" && !(settings.AnsiLexer && token.Content.StartsWith('"')))) {
+        } else if (!IsUnqualifiedSqlCall(tokens, i, settings.AnsiLexer)) {
             continue;
         }
+
         auto name = nameAt(i);
         const auto pos = position(i);
-        if (qualified && token.Name == "STRING_VALUE" && !(settings.AnsiLexer && token.Content.StartsWith('"'))) {
+        if (qualified && IsSqlStringLiteral(token, settings.AnsiLexer)) {
             if (!CheckEmbeddedYql(name, pos, issues)) {
                 return false;
             }
         } else if (qualified || !NormalizeName(pos, name)) {
             if (IsTypeOnlyCall(name) && tokens[i + 1].Name == "LPAREN") {
-                size_t depth = 1;
-                for (i += 2; i < tokens.size(); ++i) {
-                    if (tokens[i].Name == "LPAREN") {
-                        ++depth;
-                    } else if (tokens[i].Name == "RPAREN" && --depth == 0) {
-                        break;
-                    }
-                }
+                i = SkipParenthesizedArguments(tokens, i + 1);
             } else if (!CheckGeneratedCall(name, pos, qualified, issues)) {
                 return false;
             }
@@ -423,7 +449,7 @@ bool CheckTranslatedGeneratedCalls(const TAstNode& root, THashMap<const TAstNode
         }
         return true;
     };
-    return TGeneratedAstVisitor(check).VisitRoot(root, true);
+    return TGeneratedAstVisitor(check).VisitProgram(root);
 }
 
 TExprNode::TPtr CompileText(const TString& sqlText, TExprContext& ctx,
@@ -449,10 +475,12 @@ TExprNode::TPtr CompileText(const TString& sqlText, TExprContext& ctx,
             return nullptr;
         }
     }
+
     ctx.IssueManager.AddIssues(queryAst.Issues);
     if (!queryAst.IsOk()) {
         return nullptr;
     }
+
     auto* root = queryAst.Root;
     if (generated) {
         TIssues issues;
@@ -589,7 +617,22 @@ struct TGeneratedFindings {
     TExprNode::TPtr ProjectionLambda;
 };
 
-TGeneratedFindings CollectFindings(const TExprNode::TPtr& root, bool visitProjection = true, bool generated = false) {
+enum class EColumnExpressionKind {
+    Default,
+    Generated,
+};
+
+bool IsGenerated(EColumnExpressionKind kind) {
+    return kind == EColumnExpressionKind::Generated;
+}
+
+enum class EFindingsScope {
+    Query,
+    Expression,
+};
+
+TGeneratedFindings CollectFindings(const TExprNode::TPtr& root, EColumnExpressionKind kind, EFindingsScope scope) {
+    const bool generated = IsGenerated(kind);
     TGeneratedFindings findings;
 
     VisitExpr(root, [&](const TExprNode::TPtr& node) {
@@ -601,6 +644,7 @@ TGeneratedFindings CollectFindings(const TExprNode::TPtr& root, bool visitProjec
         if (generated && node->IsCallable("TypeOf")) {
             return false;
         }
+
         findings.HasSqlProjection |= node->IsCallable({"SqlProject", "OrderedSqlProject"});
         if (name == "SqlProjectStarItem") {
             findings.HasStar = true;
@@ -610,7 +654,7 @@ TGeneratedFindings CollectFindings(const TExprNode::TPtr& root, bool visitProjec
         if (name == "SqlProjectItem") {
             ++findings.ProjectionItems;
             findings.ProjectionLambda = node->ChildPtr(2);
-            return visitProjection;
+            return scope == EFindingsScope::Expression || !generated;
         }
 
         if (name == "Read!") {
@@ -626,7 +670,8 @@ TGeneratedFindings CollectFindings(const TExprNode::TPtr& root, bool visitProjec
         } else if (TCoParameter::Match(node.Get())) {
             findings.HasParameter = true;
         } else if (!findings.NonRowNode && node->IsCallable({"SqlCall", "Udf"}) && node->ChildrenSize()
-            && node->Head().IsAtom() && node->Head().Content() == "Knn.ApplyRemoteEmbedder") {
+            && node->Head().IsAtom("Knn.ApplyRemoteEmbedder"))
+        {
             findings.NonRowNode = node.Get();
             findings.NonRowCallable = "Knn::ApplyRemoteEmbedder";
         } else if (!findings.NonRowNode && IsNonRowNode(*node) && !(generated && IsEvaluationCall(name))) {
@@ -662,20 +707,11 @@ bool UsesWholeRow(const TExprNode& node, const TExprNode* rowArg, TNodeSet& visi
     return false;
 }
 
-enum class EColumnExpressionKind {
-    Default,
-    Generated,
-};
-
 struct TDiagnostics {
     TString Subject;
     TString CompileFailure;
     TStringBuf Scope;
 };
-
-bool IsGenerated(EColumnExpressionKind kind) {
-    return kind == EColumnExpressionKind::Generated;
-}
 
 TDiagnostics GeneratedDiagnostics(const TString& columnName) {
     return {
@@ -755,8 +791,7 @@ bool EmitOutOfRowError(const TGeneratedFindings& findings, bool readsDataIsSubqu
 
 bool CheckTypeAnnotationEffects(const TExprNode::TPtr& body, TExprContext& ctx) {
     const auto effect = FindNode(body, [](const TExprNode::TPtr& node) {
-        return node->IsCallable("FailMe") && node->ChildrenSize()
-            && node->Head().IsAtom({"exception", "oom", "crash"});
+        return node->IsCallable("FailMe") && node->ChildrenSize() && node->Head().IsAtom({"exception", "oom", "crash"});
     });
     if (!effect) {
         return true;
@@ -767,18 +802,21 @@ bool CheckTypeAnnotationEffects(const TExprNode::TPtr& body, TExprContext& ctx) 
     return false;
 }
 
+bool PrefixesKeepField(const TExprNode& prefixes, TStringBuf field) {
+    return prefixes.IsList() && std::none_of(prefixes.Children().begin(), prefixes.Children().end(), [&](const auto& prefix) {
+        return !prefix->IsAtom() || field.StartsWith(prefix->Content());
+    });
+}
+
 bool IsProjectedTableRow(const TExprNode& node, const TExprNode& row, TStringBuf field) {
     const auto* source = &node;
     if (source->IsCallable("RemovePrefixMembers") && source->ChildrenSize() == 2) {
-        const auto& prefixes = source->Tail();
-        if (!prefixes.IsList() || std::any_of(prefixes.Children().begin(), prefixes.Children().end(), [&](const auto& prefix) {
-                return !prefix->IsAtom() || field.StartsWith(prefix->Content());
-            }))
-        {
+        if (!PrefixesKeepField(source->Tail(), field)) {
             return false;
         }
         source = source->Child(0);
     }
+
     if (source->IsCallable("RemoveSystemMembers") && source->ChildrenSize() == 1) {
         if (field.StartsWith("_yql_")) {
             return false;
@@ -798,15 +836,27 @@ bool HasPlainFieldAccessOptions(const TExprNode& node) {
     });
 }
 
+TExprNode::TPtr GetProjectedTableRowField(const TExprNode& access, const TExprNode& row) {
+    if (!access.IsCallable("SqlAccess") || (access.ChildrenSize() != 3 && access.ChildrenSize() != 4)
+        || !access.Head().IsAtom("struct"))
+    {
+        return {};
+    }
+
+    const auto& field = access.ChildPtr(2);
+    if (!field->IsAtom() || !HasPlainFieldAccessOptions(access) || !IsProjectedTableRow(*access.Child(1), row, field->Content())) {
+        return {};
+    }
+    return field;
+}
+
 bool NormalizeTableRowAccess(TExprNode::TPtr& lambda, TExprContext& ctx) {
-    const auto& row = lambda->Head().Head();
+    const auto row = lambda->Head().HeadPtr();
     TNodeOnNodeOwnedMap replacements;
+
     VisitExpr(lambda->Tail(), [&](const TExprNode& node) {
-        if (node.IsCallable("SqlAccess") && (node.ChildrenSize() == 3 || node.ChildrenSize() == 4)
-            && node.Head().IsAtom("struct") && node.Child(2)->IsAtom()
-            && HasPlainFieldAccessOptions(node) && IsProjectedTableRow(*node.Child(1), row, node.Child(2)->Content()))
-        {
-            replacements.emplace(&node, ctx.NewCallable(node.Pos(), "Member", {lambda->Head().HeadPtr(), node.ChildPtr(2)}));
+        if (auto field = GetProjectedTableRowField(node, *row)) {
+            replacements.emplace(&node, ctx.NewCallable(node.Pos(), "Member", {row, std::move(field)}));
         }
         return true;
     });
@@ -830,7 +880,7 @@ TExprNode::TPtr CompileScalarExpr(const TString& sqlText, const TDiagnostics& di
     }
 
     const ui32 expectedReads = isGenerated ? 1 : 0;
-    auto checks = CollectFindings(queryGraph, !isGenerated, isGenerated);
+    auto checks = CollectFindings(queryGraph, kind, EFindingsScope::Query);
 
     if (checks.HasStar || checks.Reads > expectedReads || checks.ProjectionItems > 1) {
         ctx.AddError(TIssue(ctx.GetPosition(queryGraph->Pos()), TStringBuilder()
@@ -857,16 +907,14 @@ TExprNode::TPtr CompileScalarExpr(const TString& sqlText, const TDiagnostics& di
         }
     }
 
-    const TGeneratedFindings body = CollectFindings(lambda->TailPtr(), true, isGenerated);
-    if (EmitOutOfRowError(body, /* readsDataIsSubquery */ true, diagnostics, ctx, checks.ProjectionLambda->Pos())) {
+    const auto body = CollectFindings(lambda->TailPtr(), kind, EFindingsScope::Expression);
+    if (EmitOutOfRowError(body, /* readsDataIsSubquery */ true, diagnostics, ctx, lambda->Pos())) {
         return nullptr;
     }
 
     TNodeSet visited;
-    if (checks.ProjectionLambda->Head().ChildrenSize() != 1
-        || UsesWholeRow(lambda->Tail(), &lambda->Head().Head(), visited, isGenerated))
-    {
-        ctx.AddError(TIssue(ctx.GetPosition(checks.ProjectionLambda->Pos()), TStringBuilder()
+    if (lambda->Head().ChildrenSize() != 1 || UsesWholeRow(lambda->Tail(), &lambda->Head().Head(), visited, isGenerated)) {
+        ctx.AddError(TIssue(ctx.GetPosition(lambda->Pos()), TStringBuilder()
             << diagnostics.Subject << " must reference columns by name,"
             << " but it uses the whole row (for example TableRow() or JoinTableRow())"));
         return nullptr;
@@ -952,8 +1000,7 @@ bool ValidateDefaultColumnReferences(const TExprNode& lambda, const TString& col
 TExprNode::TPtr CompileGeneratedExpr(const TString& sqlText, const TString& columnName, TExprContext& ctx,
     NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver)
 {
-    return CompileScalarExpr(sqlText, GeneratedDiagnostics(columnName), EColumnExpressionKind::Generated,
-        ctx, settingsBuilder, moduleResolver);
+    return CompileScalarExpr(sqlText, GeneratedDiagnostics(columnName), EColumnExpressionKind::Generated, ctx, settingsBuilder, moduleResolver);
 }
 
 TMaybe<TVector<TExprNode::TPtr>> CompileGeneratedExprs(const TString& sqlText, TConstArrayRef<TString> columnNames,

@@ -307,8 +307,10 @@ class TestMirror3DCDiscovery(object):
     def setup_class(cls):
         cls.cluster = KiKiMR(KikimrConfigGenerator(
             erasure=types.Erasure.MIRROR_3_DC, use_in_memory_pdisks=False,
-            extra_feature_flags=["enable_discovery_long_polling"],
+            use_self_management=True, use_config_store=True, separate_node_configs=True, simple_config=True,
         ))
+        # Distconf generates the Board at bootstrap on this cluster.
+        cls.cluster.config.yaml_config["feature_flags"] = {"enable_discovery_long_polling": True}
         cls.cluster.start()
 
     @classmethod

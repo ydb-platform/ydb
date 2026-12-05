@@ -1,3 +1,4 @@
+import "ydb/core/protos/base.proto";
 import "ydb/core/protos/bind_channel_storage_pool.proto";
 import "ydb/core/protos/blob_depot_config.proto";
 import "ydb/core/protos/blockstore_config.proto";
@@ -527,6 +528,7 @@ message TOlapColumnDiff {
     optional bool NotNull = 10;
     optional NKikimrColumnShardColumnDefaults.TColumnDefault DefaultScalar = 11;
     optional bool DropDefault = 12;
+    optional bool SetNotNullInProgress = 13;
 }
 
 message TOlapColumnDescription {
@@ -550,6 +552,8 @@ message TOlapColumnDescription {
     optional uint32 ColumnFamilyId = 14 [deprecated = true];
     optional string ColumnFamilyName = 15 [deprecated = true];
     optional NKikimrColumnShardColumnDefaults.TColumnDefault CreatedDefaultValue = 16;
+    // Internal write constraint; reads remain nullable until validation completes.
+    optional bool SetNotNullInProgress = 17 [default = false];
 }
 
 message TIndexDataExtractor {
@@ -1141,6 +1145,9 @@ message TColumnTableDescription {
     optional bool IsBackup = 17;
 
     repeated TMultiColumnStatisticsDescription MultiColumnStatistics = 18;
+
+    // First snapshot compatible with the most recent nullable to NOT NULL transition.
+    optional NKikimrProto.TRowVersion NotNullSince = 19;
 }
 
 message TAlterColumnTable {

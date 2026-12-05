@@ -300,6 +300,8 @@ class TColumnShard: public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TCo
     void Handle(TEvColumnShard::TEvNotifyTxCompletion::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvTxProcessing::TEvPlanStep::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvKqpScan::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvColumnShard::TEvValidateRowConditionRequest::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPrivate::TEvColumnConstraintValidationFinished::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvColumnShard::TEvInternalScan::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvMediatorTimecast::TEvRegisterTabletResult::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvMediatorTimecast::TEvNotifyPlanStep::TPtr& ev, const TActorContext& ctx);
@@ -538,6 +540,16 @@ private:
     NBackgroundTasks::TControlInterfaceContainer<NOlap::NColumnFetching::TColumnDataManager> ColumnDataManager;
 
     std::vector<TActorId> ActorsToStop;
+
+    struct TColumnConstraintValidation {
+        TSchemeShardLocalPathId PathId;
+        TMessageSeqNo SeqNo;
+        TActorId ActorId;
+
+        void Stop(TColumnShard& shard) const;
+    };
+
+    THashMap<ui64, TColumnConstraintValidation> ColumnConstraintValidators;
 
     TInFlightReadsTracker InFlightReadsTracker;
     TTablesManager TablesManager;

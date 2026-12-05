@@ -134,6 +134,21 @@ bool TOperationsManager::HasWriteOperations(const TInternalPathId pathId) const 
     return false;
 }
 
+void TOperationsManager::NotifyWhenWritesBeforeSchemaFinish(TActorId subscriber, TInternalPathId pathId, ui64 schemaVersion) {
+    THashSet<TOperationWriteId> pending;
+    for (const auto& [writeId, operation] : Operations) {
+        if (operation->GetPathId().InternalPathId == pathId && operation->GetSchemaVersion() < schemaVersion) {
+            pending.insert(writeId);
+        }
+    }
+
+    if (pending.empty()) {
+        TActivationContext::AsActorContext().Send(subscriber, new TEvents::TEvWakeup());
+    } else {
+        Y_ABORT_UNLESS(WriteCompletionSubscribers.emplace(subscriber, std::move(pending)).second);
+    }
+}
+
 void TOperationsManager::BreakConflictingTxs(const TLockFeatures& lock) {
     for (auto&& lockIdToBreak : lock.GetBreakOnCommit()) {
         if (auto lockToBreak = GetLockOptional(lockIdToBreak)) {
@@ -267,6 +282,15 @@ void TOperationsManager::RemoveOperationOnComplete(const TWriteOperation::TPtr& 
         {"event", "remove_operation"},
         {"operationId", op->GetWriteId()});
     Operations.erase(op->GetWriteId());
+
+    for (auto it = WriteCompletionSubscribers.begin(); it != WriteCompletionSubscribers.end();) {
+        if (it->second.erase(op->GetWriteId()) && it->second.empty()) {
+            TActivationContext::AsActorContext().Send(it->first, new TEvents::TEvWakeup());
+            WriteCompletionSubscribers.erase(it++);
+        } else {
+            ++it;
+        }
+    }
 }
 
 TOperationWriteId TOperationsManager::BuildNextOperationWriteId() {

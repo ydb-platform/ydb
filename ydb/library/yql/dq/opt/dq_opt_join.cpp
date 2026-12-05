@@ -10,6 +10,8 @@
 #include <yql/essentials/providers/common/provider/yql_provider.h>
 #include <yql/essentials/utils/log/log.h>
 
+#include <util/generic/algorithm.h>
+
 namespace NYql::NDq {
 
 using namespace NYql::NNodes;
@@ -1516,6 +1518,7 @@ bool BlocksBlockHashJoin(const TTypeAnnotationNode* type) {
         case ETypeAnnotationKind::Dict:
         case ETypeAnnotationKind::Variant:
         case ETypeAnnotationKind::Resource:
+        case ETypeAnnotationKind::Pg:
             return true;
         case ETypeAnnotationKind::Struct:
             for (const auto* item : type->Cast<TStructExprType>()->GetItems()) {
@@ -1555,8 +1558,16 @@ TExprBase DqBuildHashJoin(
     const auto joinAlgo = FromString<EJoinAlgoType>(join.JoinAlgo().StringValue());
     YQL_ENSURE(joinType != "Cross"sv);
 
-    useBlockHashJoin = useBlockHashJoin
-        && (joinType == "Inner"sv || joinType == "Left"sv || joinType == "LeftSemi"sv || joinType == "LeftOnly"sv);
+    TExprNode::TListType flags;
+    if (const auto maybeFlags = join.Flags()) {
+        flags = maybeFlags.Cast().Ref().ChildrenList();
+    }
+
+    const bool hasAny = AnyOf(flags, [](const auto& flag) { return flag->IsAtom({"LeftAny", "RightAny"}); });
+    const bool allowBlockHashJoinWithFallback = useBlockHashJoin
+        && (mode == EHashJoinMode::Grace || mode == EHashJoinMode::GraceAndSelf)
+        && (joinType == "Inner"sv || joinType == "Left"sv || joinType == "LeftSemi"sv || joinType == "LeftOnly"sv)
+        && !hasAny;
 
     auto leftIn = join.LeftInput().Cast<TDqCnUnionAll>().Output();
     auto rightIn = join.RightInput().Cast<TDqCnUnionAll>().Output();
@@ -1564,12 +1575,12 @@ TExprBase DqBuildHashJoin(
     const auto leftStructType = GetSequenceItemType(leftIn, false, ctx)->Cast<TStructExprType>();
     const auto rightStructType = GetSequenceItemType(rightIn, false, ctx)->Cast<TStructExprType>();
 
-    for (const auto* item : leftStructType->GetItems()) {
-        useBlockHashJoin = useBlockHashJoin && !BlocksBlockHashJoin(item->GetItemType());
-    }
-    for (const auto* item : rightStructType->GetItems()) {
-        useBlockHashJoin = useBlockHashJoin && !BlocksBlockHashJoin(item->GetItemType());
-    }
+    const auto supportsBlockHashJoin = [](const TStructExprType* type) {
+        return AllOf(type->GetItems(), [](const TItemExprType* item) { return !BlocksBlockHashJoin(item->GetItemType()); });
+    };
+    useBlockHashJoin = allowBlockHashJoinWithFallback && supportsBlockHashJoin(leftStructType) && supportsBlockHashJoin(rightStructType);
+    const bool useScalarHashJoinFallback = allowBlockHashJoinWithFallback && !useBlockHashJoin && DqCanUseScalarHashJoin(join, ctx);
+    const bool useBlockOrScalarHashJoin = useBlockHashJoin || useScalarHashJoinFallback;
 
     const auto& leftItems = leftStructType->GetItems();
     const auto& rightItems = rightStructType->GetItems();
@@ -1592,8 +1603,16 @@ TExprBase DqBuildHashJoin(
     const bool leftKind = joinType.starts_with("Left"sv);
     const bool rightKind = joinType.starts_with("Right"sv);
     TModifyKeysList remapLeft, remapRight;
-    bool shuffleLeftSide = !join.ShuffleLeftSideBy() || !join.ShuffleLeftSideBy().Cast().Empty() || !shuffleElimination;
-    bool shuffleRightSide = !join.ShuffleRightSideBy() || !join.ShuffleRightSideBy().Cast().Empty() || !shuffleElimination;
+    const auto leftShuffleBy = join.ShuffleLeftSideBy();
+    const auto rightShuffleBy = join.ShuffleRightSideBy();
+    if (hasAny && shuffleElimination && leftShuffleBy && rightShuffleBy
+        && leftShuffleBy.Cast().Empty() && rightShuffleBy.Cast().Empty()) {
+        // A stage accepts at most one map connection. Repartition both inputs by
+        // their join keys so GraceJoin can deduplicate ANY rows within each task.
+        shuffleElimination = false;
+    }
+    const bool shuffleLeftSide = !leftShuffleBy || !leftShuffleBy.Cast().Empty() || !shuffleElimination;
+    const bool shuffleRightSide = !rightShuffleBy || !rightShuffleBy.Cast().Empty() || !shuffleElimination;
     THashMap<TString, TString> leftColumnRemap;
     THashMap<TString, TString> rightColumnRemap;
     if (shuffleLeftSide && shuffleRightSide /* for columnshardhashv1 (shuffle elimination) it is important to save original types for join predicate */) {
@@ -1790,13 +1809,13 @@ TExprBase DqBuildHashJoin(
     std::transform(leftJoinKeys.cbegin(), leftJoinKeys.cend(), std::back_inserter(leftKeys), [&](const std::string_view& name) { return leftNames[name]; });
     std::transform(rightJoinKeys.cbegin(), rightJoinKeys.cend(), std::back_inserter(rightKeys), [&](const std::string_view& name) { return rightNames[name]; });
 
-    const auto buildShuffle = [&ctx, &join, useBlockHashJoin](const TDqOutput& input, const TVector<TCoAtom>& keys) {
+    const auto buildShuffle = [&ctx, &join, useBlockOrScalarHashJoin](const TDqOutput& input, const TVector<TCoAtom>& keys) {
         return Build<TDqCnHashShuffle>(ctx, join.Pos())
                 .Output(input)
                 .KeyColumns()
                     .Add(keys)
                     .Build()
-                .UseSpilling().Build(!useBlockHashJoin)
+                .UseSpilling().Build(!useBlockOrScalarHashJoin)
                 .Done().Ptr();
     };
 
@@ -1893,7 +1912,7 @@ TExprBase DqBuildHashJoin(
     TString callableName = "GraceJoinCore";
     int shift = 2;
     bool selfJoin = false;
-    if (mode == EHashJoinMode::GraceAndSelf && leftIn.Stage().Ptr() == rightIn.Stage().Ptr()) {
+    if (!useBlockOrScalarHashJoin && mode == EHashJoinMode::GraceAndSelf && leftIn.Stage().Ptr() == rightIn.Stage().Ptr()) {
         callableName = "GraceSelfJoinCore";
         shift = 1;
         selfJoin = true;
@@ -1913,18 +1932,11 @@ TExprBase DqBuildHashJoin(
     if (singleSide && leftKind)
         rightNames.clear();
 
-    TExprNode::TListType flags;
-    if (const auto maybeJoin = join.Maybe<TDqJoin>()) {
-        if (const auto maybeFlags = maybeJoin.Cast().Flags()) {
-            flags = maybeFlags.Cast().Ref().ChildrenList();
-        }
-    }
-
     TExprNode::TPtr hashJoin;
     switch (mode) {
         case EHashJoinMode::GraceAndSelf:
         case EHashJoinMode::Grace:
-            if (useBlockHashJoin) {
+            if (useBlockOrScalarHashJoin) {
                 const auto joinSettings = BuildBlockHashJoinSettings(join.Pos(), joinAlgo, ctx);
 
                 hashJoin = Build<TDqPhyBlockHashJoin>(ctx, join.Pos())
@@ -1940,7 +1952,9 @@ TExprBase DqBuildHashJoin(
                         .Add(joinSettings)
                         .Build()
                     .Done().Ptr();
-                if (useScalarHashJoin && DqCanUseScalarHashJoin(join, ctx)) {
+                if (useScalarHashJoinFallback) {
+                    hashJoin = ctx.RenameNode(*hashJoin, TDqPhyScalarHashJoin::CallableName());
+                } else if (useScalarHashJoin && DqCanUseScalarHashJoin(join, ctx)) {
                     hashJoin = ctx.RenameNode(*hashJoin, TDqPhyHashJoin::CallableName());
                 }
                 break;
@@ -2177,7 +2191,7 @@ TExprBase DqBuildHashJoin(
             ythrow yexception() << "Invalid hash join mode: " << mode;
     }
 
-    if (!useBlockHashJoin) {
+    if (!useBlockOrScalarHashJoin) {
         std::vector<TString> fullColNames;
         for (const auto& v: leftNames) {
             if (leftTableName.empty()) {

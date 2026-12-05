@@ -463,6 +463,7 @@ public:
 
     UNIT_TEST_SUITE(KqpRm);
         UNIT_TEST(SingleTask);
+        UNIT_TEST(AllocationBacktraceFlag);
         UNIT_TEST(ManyTasks);
         UNIT_TEST(NotEnoughMemory);
         UNIT_TEST(NotEnoughExecutionUnits);
@@ -542,6 +543,7 @@ public:
     UNIT_TEST_SUITE_END();
 
     void SingleTask();
+    void AllocationBacktraceFlag();
     void ManyTasks();
     void NotEnoughMemory();
     void NotEnoughExecutionUnits();
@@ -630,6 +632,31 @@ private:
 };
 UNIT_TEST_SUITE_REGISTRATION(KqpRm);
 
+
+void KqpRm::AllocationBacktraceFlag() {
+    StartRms();
+    NKikimr::TActorSystemStub stub;
+    auto rm = GetKqpResourceManager(ResourceManagers.front().NodeId());
+
+    for (bool collectBacktrace : {false, true}) {
+        {
+            auto tx = MakeIntrusive<NRm::TTxState>(rm, ui64{1} + collectBacktrace,
+                TInstant::Now(), "", 100.0, "", collectBacktrace);
+            ui64 task = 0;
+            ui64 maxAllocation = 0;
+            for (ui64 memory : {100, 50, 200}) {
+                NRm::TKqpResourcesRequest request{.ExecutionUnits = 1, .Memory = memory};
+                UNIT_ASSERT(rm->AllocateResources(*tx, ++task, request));
+                maxAllocation = Max(maxAllocation, memory);
+                UNIT_ASSERT_VALUES_EQUAL(tx->TxMaxAllocationSize.load(), maxAllocation);
+                UNIT_ASSERT_VALUES_EQUAL(tx->TxMaxAllocationBacktrace.load() != nullptr, collectBacktrace);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(tx->ToString().Contains("TxMaxAllocationBacktrace:"), collectBacktrace);
+            AssertResourceManagerStats(rm, 650, 97);
+        }
+        AssertResourceManagerStats(rm, 1000, 100);
+    }
+}
 
 void KqpRm::SingleTask() {
     StartRms();

@@ -95,8 +95,8 @@ public:
     {}
 };
 
-template<class TKey, class TMemRec, template<class, class> class TSelector>
-TSelectionResult<TKey, TMemRec> RunSelector(TEnvironment& env, TInput<TKey, TMemRec>& input,
+template<class TKey, class TMemRec>
+TSelectionResult<TKey, TMemRec> RunSelector(TEnvironment& env, TInput<TKey, TMemRec>& input, bool useCoroutine,
         std::function<void()> whileSuspended = {}) {
     std::promise<TSelectionResult<TKey, TMemRec>> promise;
     auto future = promise.get_future();
@@ -104,8 +104,7 @@ TSelectionResult<TKey, TMemRec> RunSelector(TEnvironment& env, TInput<TKey, TMem
     std::promise<TAutoPtr<IEventHandle>> suspended;
     auto suspension = suspended.get_future();
     const auto recipient = env.System->Register(new TResultReceiver<TKey, TMemRec>(std::move(promise)));
-    auto* selector = new TSelector<TKey, TMemRec>(input.HullCtx, input.Params,
-        input.Index->GetIndexSnapshot(), input.Ds->Barriers->GetIndexSnapshot(), recipient,
+    auto* selector = CreateSelectorActor(useCoroutine, *input.Ds, *input.Index, input.Params, recipient,
         std::make_unique<TTask<TKey, TMemRec>>(), input.AllowGarbageCollection);
     env.System->Register(new TResumeCounter(selector, resumes, whileSuspended ? &suspended : nullptr), TMailboxType::HTSwap, 0);
     if (whileSuspended) {
@@ -218,8 +217,9 @@ TSelectionResult<TKey, TMemRec> CheckEquivalent(TSetup setup, EAction action,
     TInput<TKey, TMemRec> coroInput(env.System.get());
     setup(syncInput);
     setup(coroInput);
-    auto sync = RunSelector<TKey, TMemRec, TSelectorActor>(env, syncInput);
-    auto coro = RunSelector<TKey, TMemRec, TSelectorActorCoro>(env, coroInput, whileSuspended ? std::function<void()>([&] { whileSuspended(coroInput); }) : std::function<void()>{});
+    auto sync = RunSelector(env, syncInput, false);
+    auto coro = RunSelector(env, coroInput, true,
+        whileSuspended ? std::function<void()>([&] { whileSuspended(coroInput); }) : std::function<void()>{});
     UNIT_ASSERT_VALUES_EQUAL(TString(ActionToStr(sync.Action)), TString(ActionToStr(action)));
     UNIT_ASSERT_VALUES_EQUAL(TString(ActionToStr(coro.Action)), TString(ActionToStr(action)));
     UNIT_ASSERT(sync.Task && coro.Task);
@@ -265,8 +265,7 @@ void CheckSuspendedCleanup(bool poison) {
     auto result = promise.get_future();
     const auto recipient = env.System->Register(
         new TResultReceiver<TKeyLogoBlob, TMemRecLogoBlob>(std::move(promise)));
-    auto* selector = new TSelectorActorCoro<TKeyLogoBlob, TMemRecLogoBlob>(input.HullCtx, input.Params,
-        input.Index->GetIndexSnapshot(), input.Ds->Barriers->GetIndexSnapshot(), recipient,
+    auto* selector = CreateSelectorActor(true, *input.Ds, *input.Index, input.Params, recipient,
         std::make_unique<TTask<TKeyLogoBlob, TMemRecLogoBlob>>(), input.AllowGarbageCollection);
     const auto id = env.System->Register(new TResumeCounter(selector, resumes, &suspended, &destroyed),
         TMailboxType::HTSwap, 0);
@@ -425,7 +424,7 @@ Y_UNIT_TEST_SUITE(SelectorEquivalence) {
     }
 
     Y_UNIT_TEST(StorageRatioComputationConsumesBudget) {
-        const auto check = []<template<class, class> class TSelector>() {
+        const auto check = [](bool useCoroutine) {
             TEnvironment env(1, TDuration::MilliSeconds(1));
             // Even with no budget, finish the current SST before stopping. The long scan
             // lets the real scheduler clock advance within a single activation.
@@ -436,19 +435,18 @@ Y_UNIT_TEST_SUITE(SelectorEquivalence) {
                 sst->StorageRatio.Get()->Time = TInstant::Zero();
                 sst->StorageRatio.SetCalculationTime(TInstant::Zero());
             }
-            auto result = RunSelector<TKeyLogoBlob, TMemRecLogoBlob, TSelector>(env, input);
+            auto result = RunSelector(env, input, useCoroutine);
             ui32 recalculated = 0;
             for (const auto& ratio : result.Ratios) {
                 recalculated += ratio->Time != TInstant::Zero();
             }
             UNIT_ASSERT_VALUES_EQUAL(recalculated, 1);
-            if constexpr (std::is_same_v<TSelector<TKeyLogoBlob, TMemRecLogoBlob>,
-                    TSelectorActorCoro<TKeyLogoBlob, TMemRecLogoBlob>>) {
+            if (useCoroutine) {
                 UNIT_ASSERT(result.Resumes > 0);
             }
         };
-        check.template operator()<TSelectorActor>();
-        check.template operator()<TSelectorActorCoro>();
+        check(false);
+        check(true);
     }
 
     Y_UNIT_TEST(SnapshotChangesWhileSuspended) {

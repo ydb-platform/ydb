@@ -198,7 +198,7 @@ namespace NKikimr {
 
     void THullDbRecovery::UpdateBarrierCache(const TKeyBarrier& key) {
         // take a snapshot of the database including new record's LSN
-        TBarriersSnapshot snapshot(HullDs->Barriers->GetIndexSnapshot());
+        auto snapshot = HullDs->Barriers->GetSnapshotForLocalRead();
 
         // create an iterator and seek to the just added key
         TBarriersSnapshot::TForwardIterator it(HullDs->HullCtx, &snapshot);

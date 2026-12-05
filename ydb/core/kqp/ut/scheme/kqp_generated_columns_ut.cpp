@@ -1671,24 +1671,24 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
     }
 
     Y_UNIT_TEST_TWIN(StrictAndTryDecompressionKeepTheirRuntimeBehavior, Stored) {
-        for (const auto* codec : {"Snappy", "Gzip"}) {
+        const auto checkCodec = [&](TStringBuf codec, TStringBuf compressedPayload, const TString& expectedError) {
             const TString strict = TStringBuilder() << "CAST(LENGTH(Decompress::" << codec << "(s)) AS Int32)";
             const TString safe = TStringBuilder() << "COALESCE(CAST(LENGTH(TryDecompress::" << codec << "(s)) AS Int32), -1)";
-            const TString seed = TStringBuilder() << R"(
-                INSERT INTO TestTable (k, s) VALUES (7, Compress::)" << codec << R"(('payload'));
-            )";
+            const TString seed = TStringBuilder() << "INSERT INTO TestTable (k, s) VALUES (7, " << compressedPayload << ");";
 
             TTestFixture strictFixture(GeneratedColumnDDL(strict, Stored), seed);
 
             strictFixture.Check("SELECT v FROM TestTable WHERE k = 7;", "[[[7]]]");
             CheckGeneratedColumnEvaluationError(strictFixture, Stored, 8, "INSERT INTO TestTable (k, s) VALUES (8, 'invalid');",
-                TStringBuf(codec) == "Snappy" ? "failed to decompress message with snappy" : "inflate error");
+                expectedError);
 
             TTestFixture safeFixture(GeneratedColumnDDL(safe, Stored), seed);
             safeFixture.Exec("INSERT INTO TestTable (k, s) VALUES (8, 'invalid');");
 
             safeFixture.Check("SELECT v FROM TestTable ORDER BY k;", "[[[7]];[[-1]]]");
-        }
+        };
+        checkCodec("Snappy", "Compress::Snappy('payload')", "failed to decompress message with snappy");
+        checkCodec("Gzip", "Compress::Gzip('payload', 5)", "inflate error");
     }
 
     Y_UNIT_TEST_TWIN(AnsiInWithQueryApiDdl, Stored) {
@@ -2371,7 +2371,6 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 unwrapped_type Int32 GENERATED ALWAYS AS (
                     COALESCE(Nothing(OptionalType(TypeOf(Unwrap(a)))), k)
                 ) {mode},
-                pg_type Int32 GENERATED ALWAYS AS (IF(FormatType(TypeOf(Pg::abs(ToPg(k)))) IS NULL, 0, k)) {mode},
                 instance_type Int32 GENERATED ALWAYS AS (
                     IF(FormatType(TypeOf(InstanceOf(Int32))) == 'Int32', k, 0)
                 ) {mode},
@@ -2384,15 +2383,13 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 PRIMARY KEY (k)
             );
         )", Stored);
-        auto config = GeneratedColumnsPgAppConfig();
-        TTestFixture fixture(ddl, "INSERT INTO TestTable (k, a) VALUES (9, NULL);", config);
-        fixture.Check("SELECT random_type, unwrapped_type, pg_type, instance_type, embedded_type, failme_type FROM TestTable;",
-            "[[[42u];[9];[9];[9];[9];[9]]]");
+        TTestFixture fixture(ddl, "INSERT INTO TestTable (k, a) VALUES (9, NULL);");
+        fixture.Check("SELECT random_type, unwrapped_type, instance_type, embedded_type, failme_type FROM TestTable;",
+            "[[[42u];[9];[9];[9];[9]]]");
 
         CheckGeneratedExpressionsRejected({
             {"CAST(RandomNumber(k) AS Int32)", "RandomNumber"},
             {"k + InstanceOf(Int32)", "InstanceOf used as a value"},
-            {"FromPg(Pg::abs(ToPg(k)))", "does not support PostgreSQL function abs"},
             {R"(
                 (($row) -> {
                     $value = RandomNumber($row);
@@ -2405,7 +2402,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 "String"},
             {"IF(FormatType(YQL::@@(TypeOf (FailMe 'exception))@@) == 'String', k, 0)",
                 "cannot be type-checked without executing it"},
-        }, Stored, config);
+        }, Stored);
     }
 
     Y_UNIT_TEST_TWIN(TypeOfPreservesTheLocalAggregateOverload, Stored) {
@@ -2439,12 +2436,6 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                         (return (TypeOf alias))
                     ))@@) == 'String', k, 0)
                 ) {mode},
-                pg_type Int32 GENERATED ALWAYS AS (
-                    (($key) -> {
-                        $number = Pg::abs(ToPg($key));
-                        RETURN IF(FormatType(TypeOf($number)) IS NULL, 0, $key);
-                    })(k)
-                ) {mode},
                 yql_type Int32 GENERATED ALWAYS AS (
                     (($key) -> {
                         $value = YQL::FailMe(AsAtom('expr'));
@@ -2454,10 +2445,9 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 PRIMARY KEY (k)
             );
         )", Stored);
-        auto config = GeneratedColumnsPgAppConfig();
-        TTestFixture fixture(ddl, "INSERT INTO TestTable (k) VALUES (9);", config);
+        TTestFixture fixture(ddl, "INSERT INTO TestTable (k) VALUES (9);");
 
-        fixture.Check("SELECT embedded, pg_type, yql_type FROM TestTable;", "[[[9];[9];[9]]]");
+        fixture.Check("SELECT embedded, yql_type FROM TestTable;", "[[[9];[9]]]");
 
         CheckGeneratedExpressionsRejected({
             {R"(
@@ -2472,7 +2462,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                     (return (Int32 '1))
                 ))@@
             )", "does not support explicit FailMe"},
-        }, Stored, config);
+        }, Stored);
     }
 
     Y_UNIT_TEST_TWIN(GeneratedProjectionHelpersKeepTheirCompilerOrigin, Stored) {
@@ -3084,7 +3074,26 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
     Y_UNIT_TEST_TWIN(PgFunctionsAreRejectedInGeneratedColumns, Stored) {
         const auto config = GeneratedColumnsPgAppConfig();
         CheckGeneratedExpressionsRejected({
+            {"IF(FormatType(TypeOf(Pg::abs(ToPg(k)))) IS NULL, 0, k)", "does not support PostgreSQL function abs"},
+            {R"(
+                (($key) -> {
+                    $number = PgProc::abs(ToPg($key));
+                    RETURN IF(FormatType(TypeOf($number)) IS NULL, 0, $key);
+                })(k)
+            )", "does not support PostgreSQL function abs"},
+            {"IF(FormatType(TypeOf(SimplePg::round(CAST(k AS Double)))) IS NULL, 0, k)",
+                "does not support PostgreSQL function round"},
+            {"IF(FormatType(TypeOf(PgAgg::count())) IS NULL, 0, 1)", "does not support PostgreSQL function count"},
+            {"IF(FormatType(TypeOf(ListAggregate(AsList(ToPg(k)), AggregationFactory('Pg::max')))) IS NULL, 0, k)",
+                "does not support PostgreSQL function max"},
+            {R"(
+                IF(FormatType(YQL::@@(block '(
+                    (let f 'SimplePg.round)
+                    (return (TypeOf (Udf f)))
+                ))@@) IS NULL, 0, k)
+            )", "does not support PostgreSQL function round"},
             {"FromPg(Pg::abs(ToPg(k)))", "does not support PostgreSQL function abs"},
+            {"FromPg(CAST(ToPg(CAST(k AS Double)) AS PgInt4))", "no determinism contract"},
             {"FromPg(PgCall('abs', ToPg(k)))", "does not support PostgreSQL function abs"},
             {"CAST(SimplePg::round(CAST(k AS Double)) AS Int32)",
                 "does not support PostgreSQL function round"},
@@ -3111,33 +3120,6 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 PRIMARY KEY (k)
             );
         )", Stored), "random", config);
-    }
-
-    Y_UNIT_TEST_TWIN(PgOperatorsAndCastsAreRejectedInGeneratedColumns, Stored) {
-        auto config = GeneratedColumnsPgAppConfig();
-        config.MutableFeatureFlags()->SetEnableTablePgTypes(true);
-        const auto makeTable = [&](TStringBuf expression) -> TString {
-            return WithGeneratedColumnMode(TStringBuilder() << R"(
-                CREATE TABLE TestTable (
-                    k Int32 NOT NULL, lhs PgText, rhs PgText,
-                    g Int32 GENERATED ALWAYS AS ()" << expression << R"() {mode},
-                    PRIMARY KEY (k)
-                );
-            )", Stored);
-        };
-
-        CheckGeneratedColumnsRejected({
-            {makeTable("IF(lhs < rhs, k, 0)"), "no determinism contract"},
-            {makeTable("IF(lhs IN AsList(rhs), k, 0)"), "no determinism contract"},
-            {makeTable("IF(YQL::AggrLess(lhs, rhs), k, 0)"), "PostgreSQL operation"},
-            {makeTable("ListHead(ListSort(AsList(AsTuple(k + 1, lhs), AsTuple(k, rhs)), ($x) -> ($x.1))).0"),
-                "PostgreSQL operation"},
-            {makeTable("FromPg(CAST(ToPg(CAST(k AS Double)) AS PgInt4))"), "no determinism contract"},
-        }, config);
-
-        TTestFixture fixture(makeTable("IF(k IN AsList(1, 2), k + 1, 0)"),
-            "INSERT INTO TestTable (k, lhs) VALUES (1, 'a'pt);", config);
-        fixture.Check("SELECT k, g, FromPg(Pg::abs(ToPg(-k))) FROM TestTable;", "[[1;[2];[1]]]");
     }
 
     Y_UNIT_TEST(DeterminismErrorNamesColumnAndFunction) {

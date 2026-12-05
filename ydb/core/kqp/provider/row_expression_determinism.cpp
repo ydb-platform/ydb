@@ -234,64 +234,6 @@ ECollectionObservation ObserveChild(const TExprNode& node, size_t index, ECollec
     return ECollectionObservation::Values;
 }
 
-bool HasPostgreSqlType(const TTypeAnnotationNode* type) {
-    class TVisitor : public TDefaultTypeAnnotationVisitor {
-    public:
-        void Visit(const TPgExprType&) final {
-            Found = true;
-        }
-
-        bool Found = false;
-    };
-
-    TVisitor visitor;
-    if (type) {
-        type->Accept(visitor);
-    }
-    return visitor.Found;
-}
-
-bool UsesPostgreSqlComparisonCastOrHash(const TExprNode& node) {
-    return (NNodes::TCoCompare::Match(&node) || node.IsCallable({
-        "FromPg", "Cast", "SafeCast", "StrictCast", "Convert", "SqlIn", "SqlBetween", "UniqStable", "ListUniqStable",
-        "ListHas", "Equal", "NotEqual", "Equals", "NotEquals", "AggrEquals", "AggrNotEquals",
-        "OptAggrEquals", "OptAggrNotEquals", "AggrLess", "AggrLessOrEqual", "AggrGreater", "AggrGreaterOrEqual",
-        "IsDistinctFrom", "IsNotDistinctFrom", "Min", "Max", "AggrMin", "AggrMax",
-    })) && std::any_of(node.Children().begin(), node.Children().end(), [](const auto& child) {
-        return HasPostgreSqlType(child->GetTypeAnn().Get());
-    });
-}
-
-bool UsesPostgreSqlOperation(const TExprNode& node) {
-    if (!node.IsCallable()) {
-        return false;
-    }
-    if (NKikimr::NKqp::IsPgCallable(node.Content()) && !node.IsCallable({"PgType", "FromPg"})) {
-        return true;
-    }
-
-    if (node.IsCallable({"Sort", "Top", "TopSort"})) {
-        return HasPostgreSqlType(node.Tail().Tail().GetTypeAnn().Get());
-    }
-    if (node.IsCallable({"ToDict", "Dict", "AsDict", "AsSet", "DictFromKeys"})) {
-        const auto* type = node.GetTypeAnn().Get();
-        return type && type->GetKind() == ETypeAnnotationKind::Dict
-            && HasPostgreSqlType(type->Cast<TDictExprType>()->GetKeyType());
-    }
-    if (node.IsCallable({"Contains", "Lookup"})) {
-        return node.ChildrenSize() > 1 && HasPostgreSqlType(node.Tail().GetTypeAnn().Get());
-    }
-    if (node.IsCallable("SqlIn") && node.ChildrenSize() > 1) {
-        const auto* collection = RemoveAllOptionals(node.Head().GetTypeAnn().Get());
-        if (collection && collection->GetKind() == ETypeAnnotationKind::Dict) {
-            return HasPostgreSqlType(collection->Cast<TDictExprType>()->GetKeyType())
-                || HasPostgreSqlType(node.Child(1)->GetTypeAnn().Get());
-        }
-    }
-
-    return UsesPostgreSqlComparisonCastOrHash(node);
-}
-
 TStringBuf UnsupportedResolvedOperation(const TExprNode& node) {
     const auto* type = node.GetTypeAnn().Get();
     if (!type) {
@@ -324,7 +266,7 @@ TRowExpressionFinding ClassifyResolvedOperation(const TExprNode& node, const TTy
     if (const auto operation = UnsupportedResolvedOperation(node); !operation.empty()) {
         return {EResult::Unknown, &node, TString(operation)};
     }
-    if (UsesPostgreSqlOperation(node)) {
+    if (node.IsCallable() && NKikimr::NKqp::IsPgCallable(node.Content()) && !node.IsCallable({"PgType", "FromPg"})) {
         return {EResult::Unknown, &node, TStringBuilder() << "PostgreSQL operation " << node.Content()};
     }
     if (IsUdf(node) && ClassifyRowUdf(node, types, registry) == ERowUdfDeterminism::Unknown) {

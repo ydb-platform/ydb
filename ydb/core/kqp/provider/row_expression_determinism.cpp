@@ -1,5 +1,6 @@
 #include "row_expression_determinism.h"
 #include "generated_column.h"
+#include "generated_column_projections.h"
 #include "row_expression_udf_determinism.h"
 
 #include <ydb/core/kqp/common/pg_policy/pg_policy.h>
@@ -79,20 +80,26 @@ bool IsReviewedCallable(const TExprNode& node) {
         "TypeOf", "ListItemType", "DictKeyType", "DictPayloadType", "OptionalItemType", "TupleElementType",
         "StructMemberType", "EnsureType", "EnsureConvertibleTo", "EnsureTupleSize", "FormatType",
         "EnsureTypeKind", "EnsurePersistable", "InstanceOf", "TypeKind", "MatchType", "IfType", "TypeHandle",
-        "ParseType", "FormatTypeDiff", "CallableArgumentType", "CallableResultType",
+        "ParseType", "FormatTypeDiff", "CallableArgumentType", "CallableResultType", "CastStruct",
+        "StructTypeComponents", "TupleTypeComponents",
         "EmptyListType", "EmptyDictType", "AsOptionalType", "DataOrOptionalData", "Data",
-        "Optional", "OptionalReduce", "HasNull", "Nvl", "Unwrap", "Ensure", "EnsureWarn", "RaiseError", "FailMe", "Error",
+        "Optional", "OptionalReduce", "HasNull", "Nvl", "Unwrap", "Ensure", "EnsureWarn",
         "OptionalIf", "FlatOptionalIf", "ListIf", "FlatListIf",
 
         // Constructors, projections and local collections
         "AsStruct", "AsStructUnordered", "AsList", "AsListMayWarn", "AsListStrict", "List",
         "EmptyList", "EmptyDict", "Member", "Nth", "SqlAccess", "AsTagged", "Untag",
+        "AsDict", "AsDictMayWarn", "AsDictStrict", "Dict", "ToDict", "AsSet", "AsSetMayWarn",
+        "AsSetStrict", "DictFromKeys", "ToIndexDict",
+        "Variant", "AsVariant", "VariantItem", "SqlVariantItem", "StructUnion", "StructIntersection", "StaticMap",
         "Length", "HasItems", "Lookup", "Contains", "Extract", "TryMember", "Struct",
+        "ExtractMembers", "SelectMembers", "FilterMembers",
         "SqlIn", "ListMap", "ListFlatMap", "ListFilter", "Map", "FlatMap", "Filter",
         "OrderedMap", "OrderedFlatMap", "OrderedFilter",
         "ListSum", "ListAvg", "ListMin", "ListMax", "ListAny", "ListAll", "ListHas", "ListConcat",
         "ListFold", "ListFold1", "ListFoldMap", "ListFold1Map", "ListHead", "ListLast", "ListReverse",
-        "ListSkip", "ListTake", "ListSort",
+        "ListSkip", "ListTake", "ListSort", "ListTopSort", "ListTopSortAsc", "ListTopSortDesc",
+        "TopSort", "Replicate", "ReplicateScalar",
         "ListTakeWhile", "ListSkipWhile", "ListTakeWhileInclusive",
         "ListSkipWhileInclusive", "ListFromRange",
         "Fold", "Fold1", "FoldMap", "Fold1Map", "Chain1Map", "TakeWhile", "SkipWhile",
@@ -173,23 +180,48 @@ bool CheckResolvedUdfApplication(const TExprNode& node, const TTypeAnnotationCon
     return CheckRowUdfArguments(GetUdfName(callee), node.Children().Slice(1));
 }
 
-bool IsOrderSensitiveCollection(const TExprNode& node) {
-    return node.IsCallable({"ListUniq", "Uniq", "Unordered", "Extend", "ListUnionAll", "MultiMap"});
+enum class ECollectionObservation {
+    Values,
+    Cardinality,
+};
+
+bool IteratesDictionary(const TExprNode& node) {
+    return node.IsCallable({"DictKeys", "DictItems", "DictPayloads"});
 }
 
-bool MayHaveObservableSortTies(const TExprNode& node) {
-    const auto& key = node.Tail();
-    if (!IsIdentityLambda(key)) {
-        return true;
+bool HasOrderedDictionaryIteration(const TExprNode& node) {
+    if (!IteratesDictionary(node) || node.ChildrenSize() != 1) {
+        return false;
     }
 
-    const auto* type = key.Tail().GetTypeAnn().Get();
-    if (!type || type->GetKind() != ETypeAnnotationKind::Data) {
-        return true;
+    const auto& dict = node.Head();
+    if (dict.IsCallable("ToDict") && dict.ChildrenSize() == 4 && dict.Tail().IsList()) {
+        const auto settings = dict.Tail().Children();
+        const auto implementation = std::find_if(settings.rbegin(), settings.rend(), [](const auto& option) {
+            return option->IsAtom({"Sorted", "Hashed", "Auto"});
+        });
+        return implementation != settings.rend() && (*implementation)->IsAtom("Sorted");
     }
 
-    const auto slot = type->Cast<TDataExprType>()->GetSlot();
-    return !IsDataTypeIntegral(slot) && slot != EDataSlot::Bool && slot != EDataSlot::String && slot != EDataSlot::Utf8;
+    return dict.IsCallable("EmptyDict")
+        || (dict.IsCallable({"AsDict", "AsDictMayWarn", "AsDictStrict", "AsSet", "AsSetMayWarn", "AsSetStrict"})
+            && dict.ChildrenSize() <= 1)
+        || (dict.IsCallable("Dict") && dict.ChildrenSize() <= 2);
+}
+
+bool MayReorderCollection(const TExprNode& node) {
+    return node.IsCallable({"ListUniq", "Uniq", "Unordered", "Extend", "ListUnionAll", "MultiMap"})
+        || IteratesDictionary(node);
+}
+
+ECollectionObservation ObserveChild(const TExprNode& node, size_t index, ECollectionObservation observation) {
+    if (index == 0 && node.IsCallable({"Length", "HasItems"})) {
+        return ECollectionObservation::Cardinality;
+    }
+    if (index == 0 && node.IsCallable({"Reverse", "Take", "Skip", "Enumerate", "Collect"})) {
+        return observation;
+    }
+    return ECollectionObservation::Values;
 }
 
 bool HasPostgreSqlType(const TTypeAnnotationNode* type) {
@@ -260,31 +292,7 @@ TStringBuf UnsupportedResolvedOperation(const TExprNode& node) {
         return "list operation with unspecified order";
     }
 
-    if (node.IsCallable({"Top", "TopSort"}) && MayHaveObservableSortTies(node)) {
-        return "sort with unspecified tie order";
-    }
-    // Take can turn a stable Sort into TopSort during optimization.
-    if (node.IsCallable("Take") && FindNode(node.HeadPtr(), [](const TExprNode::TPtr& input) {
-        return input->IsCallable("Sort") && MayHaveObservableSortTies(*input);
-    })) {
-        return "limit over sort with unspecified tie order";
-    }
-
-    if (node.IsCallable({"AggrMin", "AggrMax"})) {
-        const auto* data = RemoveAllOptionals(type);
-        if (data->GetKind() == ETypeAnnotationKind::Data) {
-            const auto slot = data->Cast<TDataExprType>()->GetSlot();
-            if (slot == EDataSlot::Float || slot == EDataSlot::Double) {
-                return "floating-point aggregate with backend-dependent NaN selection";
-            }
-        }
-    }
-
     return {};
-}
-
-bool ConsumesOnlyCollectionSize(const TExprNode& node) {
-    return node.IsCallable({"Length", "HasItems"});
 }
 
 bool ReturnsKnownUdfCallable(const TExprNode& node) {
@@ -292,45 +300,12 @@ bool ReturnsKnownUdfCallable(const TExprNode& node) {
         && node.Head().IsAtom({"DateTime2.Format", "DateTime2.Parse", "DateTime2.Parse64"});
 }
 
-bool HasErrorHandler(const TExprNode& node, size_t index) {
-    return index < node.ChildrenSize() && node.Child(index)->IsAtom("Error");
-}
-
-TStringBuf JsonErrorOperation(const TExprNode& node) {
-    using namespace NNodes;
-
-    if (!TCoJsonQueryBase::Match(&node)) {
-        return {};
-    }
-
-    if (node.IsCallable("JsonExists") && node.ChildrenSize() == TCoJsonExists::idx_OnError) {
-        return "JSON_EXISTS ERROR ON ERROR";
-    }
-    if (node.IsCallable("JsonValue")) {
-        if (HasErrorHandler(node, TCoJsonValue::idx_OnEmptyMode)) {
-            return "JSON_VALUE ERROR ON EMPTY";
-        }
-        if (HasErrorHandler(node, TCoJsonValue::idx_OnErrorMode)) {
-            return "JSON_VALUE ERROR ON ERROR";
-        }
-    }
-    if (node.IsCallable("JsonQuery")) {
-        if (HasErrorHandler(node, TCoJsonQuery::idx_OnEmpty)) {
-            return "JSON_QUERY ERROR ON EMPTY";
-        }
-        if (HasErrorHandler(node, TCoJsonQuery::idx_OnError)) {
-            return "JSON_QUERY ERROR ON ERROR";
-        }
-    }
-
-    return {};
-}
-
 struct TScope {
     const TScope* Parent = nullptr;
     const TExprNode* Arguments = nullptr;
     const TExprNode* Application = nullptr;
-    TNodeSet Visited;
+    TNodeSet VisitedValues;
+    TNodeSet VisitedCardinalities;
 };
 
 class TRowExpressionAnalyzer {
@@ -443,30 +418,38 @@ private:
             if (!node.ChildrenSize() || !HasKnownCallee(node.Head(), scope)) {
                 Record(EResult::Unknown, node, "indirect callable");
             }
-        } else if (node.IsCallable() && !IsReviewedCallable(node) && !IsOrderSensitiveCollection(node))
+        } else if (node.IsCallable() && !IsReviewedCallable(node)
+            && !MayReorderCollection(node) && !IsGeneratedColumnProjection(node))
         {
             Record(EResult::Unknown, node, TString(node.Content()));
         }
     }
 
-    void Visit(const TExprNode& node, TScope& scope, const TExprNode* application = nullptr, bool onlySize = false) {
+    void Visit(const TExprNode& node, TScope& scope, const TExprNode* application = nullptr,
+        ECollectionObservation observation = ECollectionObservation::Values) {
         if (!CanContinue() || !TakeStep(node) || IsColumnReference(node, &RowArg)) {
             return;
         }
-        if (IsOrderSensitiveCollection(node) && !onlySize) {
-            Record(EResult::Unknown, node, TStringBuilder() << node.Content() << " with unspecified order");
-        }
-        if (!application && !scope.Visited.insert(&node).second) {
+        auto& visited = observation == ECollectionObservation::Cardinality ? scope.VisitedCardinalities : scope.VisitedValues;
+        if ((!application && !visited.insert(&node).second) || node.IsCallable("TypeOf")) {
             return;
         }
 
-        if (node.IsCallable("TypeOf") && node.ChildrenSize() == 1) {
-            return;
+        if (observation == ECollectionObservation::Values && MayReorderCollection(node)
+            && !HasOrderedDictionaryIteration(node))
+        {
+            Record(EResult::Unknown, node, TStringBuilder() << node.Content() << " with unspecified order");
         }
 
         Classify(node, scope);
         if (node.IsLambda()) {
-            TScope nested{.Parent = &scope, .Arguments = node.Child(0), .Application = application, .Visited = {}};
+            TScope nested{
+                .Parent = &scope,
+                .Arguments = node.Child(0),
+                .Application = application,
+                .VisitedValues = {},
+                .VisitedCardinalities = {},
+            };
             for (size_t i = 1; i < node.ChildrenSize() && CanContinue(); ++i) {
                 Visit(*node.Child(i), nested);
             }
@@ -475,7 +458,7 @@ private:
                 const auto& child = *node.Child(i);
                 const auto* directCall = i == 0 && node.IsCallable("Apply") && UnwrapCallee(child).IsLambda() ? &node : nullptr;
                 Visit(child, scope, i == 0 && application ? application : directCall,
-                    i == 0 && ConsumesOnlyCollectionSize(node));
+                    ObserveChild(node, i, observation));
             }
         }
 
@@ -540,7 +523,7 @@ TExprNode::TPtr TRowExpressionTypeChecks::KeepDiscardedLambdaTypeChecks(const TE
     }
 
     const auto* type = node.Head().GetTypeAnn().Get();
-    const bool mayDiscardLambda = node.IsCallable("IfPresent");
+    const bool mayDiscardLambda = node.IsCallable({"IfPresent", "StructIntersection"});
     if (!mayDiscardLambda && (!type || (!IsNull(*type) && !IsEmptyList(*RemoveOptionalType(type))))) {
         return {};
     }
@@ -635,21 +618,6 @@ TRowExpressionFinding AnalyzeRowExpression(const TExprNode& body, const TExprNod
     const TTypeAnnotationContext* types, TRowExpressionTypeChecks* typeChecks,
     const NKikimr::NMiniKQL::IFunctionRegistry* registry)
 {
-    TRowExpressionFinding finding;
-    VisitExpr(body, [&](const TExprNode& node) {
-        if (finding.Node) {
-            return false;
-        }
-        if (const auto operation = JsonErrorOperation(node); !operation.empty()) {
-            finding = {EResult::ContainsErrorOperation, &node, TString(operation)};
-            return false;
-        }
-        return true;
-    });
-    if (finding.Node) {
-        return finding;
-    }
-
     return TRowExpressionAnalyzer(rowArg, types, typeChecks, registry).Analyze(body);
 }
 
@@ -658,7 +626,7 @@ TRowExpressionFinding CheckResolvedRowExpression(const TExprNode& body, const TT
 {
     TRowExpressionFinding finding;
     VisitExpr(body, [&](const TExprNode& node) {
-        if (finding.Result >= EResult::ContainsNonRepeatableOperation) {
+        if (finding.Result >= EResult::ContainsNonRepeatableOperation || node.IsCallable("TypeOf")) {
             return false;
         }
 
@@ -694,8 +662,6 @@ bool ReportGeneratedColumnDeterminism(const TRowExpressionFinding& finding, TStr
     message << "Generated column " << columnName << " expression ";
     if (finding.Result == EResult::TooComplex) {
         message << "is too complex to check for determinism";
-    } else if (finding.Result == EResult::ContainsErrorOperation) {
-        message << "contains an operation that can raise an error: ";
     } else if (finding.Result == EResult::ContainsNonRepeatableOperation) {
         message << "must be deterministic, but it contains a non-repeatable operation: ";
     } else {

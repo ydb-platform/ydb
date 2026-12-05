@@ -1,4 +1,6 @@
 #include "generated_column.h"
+#include "generated_column_collection_rewrites.h"
+#include "generated_column_projections.h"
 #include "row_expression_determinism.h"
 #include "yql_kikimr_provider_impl.h"
 #include "yql_kikimr_settings.h"
@@ -280,9 +282,9 @@ TColumnExpressionBatch CollectDefaultExpressions(const TKikimrTableDescription& 
     return batch;
 }
 
-class TGeneratedUdfTypeAnnotation final : public IGraphTransformer {
+class TGeneratedColumnTypeAnnotation final : public IGraphTransformer {
 public:
-    TGeneratedUdfTypeAnnotation(TAutoPtr<IGraphTransformer> inner, TRowExpressionTypeChecks& checks,
+    TGeneratedColumnTypeAnnotation(TAutoPtr<IGraphTransformer> inner, TRowExpressionTypeChecks& checks,
         TTypeAnnotationContext& types, TStringBuf columnName)
         : Inner(std::move(inner))
         , Checks(checks)
@@ -293,6 +295,9 @@ public:
     TStatus Transform(TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) override {
         output = input;
         if (const auto status = Checks.Annotate(*input, output, ctx, Types, ColumnName)) {
+            return *status;
+        }
+        if (const auto status = AnnotateGeneratedColumnProjection(*input, output, ctx)) {
             return *status;
         }
         return Inner->Transform(std::move(input), output, ctx);
@@ -326,14 +331,18 @@ bool AnnotateGeneratedColumn(TExprNode::TPtr& lambda, TExprContext& ctx, TTypeAn
         typeCtx.UpdateDecimalConversionMode(previousMode);
     };
 
-    if (!typeChecks || !typeChecks->NeedsAnnotation()) {
+    const bool hasProjections = !!FindNode(lambda, [](const TExprNode::TPtr& node) {
+        return IsGeneratedColumnProjection(*node);
+    });
+    if (!hasProjections && (!typeChecks || !typeChecks->NeedsAnnotation())) {
         return NKikimr::NKqp::InstantAnnotateKqpTypes(lambda, ctx, typeCtx, disablePgCompatibility);
     }
 
+    TRowExpressionTypeChecks emptyChecks;
     auto callableFactory = NKikimr::NKqp::CreateKqpTypeAnnCallableFactory(typeCtx, disablePgCompatibility);
     auto factory = [&]() -> TAutoPtr<IGraphTransformer> {
         auto inner = callableFactory ? callableFactory() : CreateExtCallableTypeAnnotationTransformer(typeCtx);
-        return new TGeneratedUdfTypeAnnotation(std::move(inner), *typeChecks, typeCtx, columnName);
+        return new TGeneratedColumnTypeAnnotation(std::move(inner), typeChecks ? *typeChecks : emptyChecks, typeCtx, columnName);
     };
     auto transformer = TTransformationPipeline(&typeCtx, factory)
         .AddPreTypeAnnotation()
@@ -421,6 +430,9 @@ IGraphTransformer::TStatus PrepareAndStoreGeneratedLambdas(TKikimrTableDescripti
             if (status != IGraphTransformer::TStatus::Ok) {
                 return status;
             }
+        }
+        if (auto status = StabilizeGeneratedColumnCollections(lambda, ctx); status == IGraphTransformer::TStatus::Error) {
+            return status;
         }
         table.DefaultExpressionLambdas.emplace(batch.ColumnNames[i], std::move(lambda));
     }

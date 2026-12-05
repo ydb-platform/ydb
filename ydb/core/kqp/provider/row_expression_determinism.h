@@ -18,7 +18,6 @@ enum class ERowExpressionDeterminism {
     RowDeterministic,
     Unknown,
     ContainsNonRepeatableOperation,
-    ContainsErrorOperation,
     TooComplex,
 };
 

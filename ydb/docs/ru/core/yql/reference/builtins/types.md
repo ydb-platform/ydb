@@ -1,14 +1,17 @@
 
 # Функции для работы с типами данных
 
-Помимо обычных функций, которые работают с конкретными значениями (типа FIND, COALESCE), YQL поддерживает функции для работами с [типами](../types/index.md).
+Помимо обычных функций, которые работают с конкретными значениями (типа FIND, COALESCE), YQL поддерживает функции для работы с [типами](../types/index.md).
 Функции позволяют узнать тип произвольного выражения, проанализировать контейнерный тип и создать новый контейнерный тип на основе имеющегося.
 
 ## Примеры
 
 ```yql
+$item = 1;
+$foo = [1u, 2u];
 $itemType = TypeOf($item);
-SELECT CAST($foo AS ListType($itemType));  -- каст $foo к типу List<$itemType>
+$listType = ListType($itemType);
+SELECT CAST($foo AS $listType); -- [1, 2], тип List<Int32>
 ```
 
 ## FormatType {#formattype}
@@ -49,7 +52,7 @@ ParseType(String)->Type
 ### Примеры
 
 ```yql
-SELECT FormatType(ParseType("List<Int32>"));  -- List<int32>
+SELECT FormatType(ParseType("List<Int32>"));  -- List<Int32>
 ```
 
 ## TypeOf {#typeof}
@@ -400,7 +403,7 @@ SELECT FormatType(LinearItemType(
 ### Сигнатура
 
 ```yql
-DictKetType(DictType)->тип ключа словаря
+DictKeyType(DictType)->тип ключа словаря
 DictPayloadType(DictType)->тип значения словаря
 ```
 
@@ -565,7 +568,7 @@ ParseTypeHandle(String)->хэндл типа
 #### Примеры
 
 ```yql
-SELECT FormatType(ParseTypeHandle("List<Int32>"));  -- List<int32>
+SELECT FormatType(ParseTypeHandle("List<Int32>"));  -- List<Int32>
 ```
 
 ### TypeKind

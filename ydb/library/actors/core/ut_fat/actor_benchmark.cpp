@@ -63,14 +63,26 @@ Y_UNIT_TEST_SUITE(HeavyActorBenchmark) {
         // 500 outgoing messages across three followers, in finite mode.
         const auto result = TBenchmark::BenchStarContentedThreads(1, 1, TBenchmark::EPoolType::Basic,
             ESendingType::Common, TDuration::Zero(), 3);
-        UNIT_ASSERT(result.SentEvents > 0);
+        UNIT_ASSERT_VALUES_EQUAL(result.SentEvents, 500 + 497);
     }
 
     Y_UNIT_TEST(FiniteStarFinishesWhenBootstrapSpendsBudget) {
         using TBenchmark = ::NActors::NTests::TActorBenchmark<>;
         const ui32 fanout = TActorBenchmarkSettings::TotalEventsAmountPerThread / 2 + 1;
-        TBenchmark::BenchStarContentedThreads(1, 1, TBenchmark::EPoolType::Basic,
+        const auto result = TBenchmark::BenchStarContentedThreads(1, 1, TBenchmark::EPoolType::Basic,
             ESendingType::Common, TDuration::Zero(), fanout);
+        UNIT_ASSERT_VALUES_EQUAL(result.SentEvents, fanout - 1);
+    }
+
+    Y_UNIT_TEST(FiniteStarCountsEveryShortLeader) {
+        using TBenchmark = ::NActors::NTests::TActorBenchmark<>;
+        const auto result = TBenchmark::BenchStarContentedThreads(2, 100, TBenchmark::EPoolType::Basic,
+            ESendingType::Common, TDuration::Zero(), 3);
+        // Each leader sends ten pings and processes seven replies before it stops.
+        UNIT_ASSERT_VALUES_EQUAL(result.MinPairSentEvents, 17);
+        UNIT_ASSERT_VALUES_EQUAL(result.MaxPairSentEvents, 17);
+        UNIT_ASSERT_VALUES_EQUAL(result.SentEvents, 1700);
+        UNIT_ASSERT(result.ElapsedTime > 0);
     }
 
     Y_UNIT_TEST(StarSendActivateReceiveCSVManual) {

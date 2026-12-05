@@ -48,8 +48,16 @@ struct TEvDiscovery {
 
 namespace NDiscovery {
 
+struct TDiscoveryPoll {
+    TString SnapshotHash;
+    bool Ssl = false;
+};
+
 class TCachedMessageData {
 public:
+    bool LongPollingEnabled = false;
+    TString SnapshotHash;
+    TString SnapshotHashSsl;
     TString CachedMessage;
     TString CachedMessageSsl;
 
@@ -74,12 +82,13 @@ public:
                         const TBridgeInfo::TPtr& bridgeInfo,
                         const TString& endpointId = {},
                         const TSet<TString>& services = {},
-                        TEvStateStorage::TEvBoardInfo::EStatus status = TEvStateStorage::TEvBoardInfo::EStatus::Ok)
+                        TEvStateStorage::TEvBoardInfo::EStatus status = TEvStateStorage::TEvBoardInfo::EStatus::Ok,
+                        bool longPolling = false)
         : InfoEntries(std::move(infoEntries))
         , BridgeInfo(bridgeInfo)
         , Status(status)
     {
-        UpdateCache(nameserviceResponse, bridgeInfo, endpointId, services);
+        UpdateCache(nameserviceResponse, bridgeInfo, endpointId, services, longPolling);
     }
 
     void UpdateEntries(TMap<TActorId, TEvStateStorage::TBoardInfoEntry>&& newInfoEntries);
@@ -87,9 +96,9 @@ public:
     void UpdateCache(const THolder<TEvInterconnect::TEvNodeInfo>& nameserviceResponse,
                         const TBridgeInfo::TPtr& bridgeInfo,
                         const TString& endpointId = {},
-                        const TSet<TString>& services = {});
+                        const TSet<TString>& services = {}, bool longPolling = false);
 
-    TEvDiscovery::TEvDiscoveryData* ToEvent(bool returnSerializedMessage) const;
+    TEvDiscovery::TEvDiscoveryData* ToEvent(bool returnSerializedMessage, bool allowEmpty = false) const;
 };
 
 }
@@ -104,7 +113,9 @@ IActor* CreateDiscoverer(
     const TString& database,
     bool returnSerializedMessage,
     const TActorId& replyTo,
-    const TActorId& cacheId);
+    const TActorId& cacheId, NDiscovery::TDiscoveryPoll poll = {});
+
+bool IsDiscoveryLongPollingEnabled();
 
 // Used to reduce number of requests to Board
 IActor* CreateDiscoveryCache(const TString& endpointId = {}, const TMaybe<TActorId>& nameserviceActorId = {});

@@ -1,8 +1,14 @@
+* Added draft `TBridgeClient::SetBackupCredentials()` to install or rotate the S3 keys for a backup pile.
+
 * Added `TSchemeEntry::Version`, the database schema version, set only for a database.
 
 * Fixed the C++ SDK dropping literal defaults when copying table schemas.
 
+* Draft bridge diagnostics now expose backup pile types, virtual group identities and configuration revisions.
+
 * Added `TOperationRequestSettings::Labels`/`AddLabel()`, sent as `operation_params.labels`; the server treats the `uid` label as an idempotency key for long-running operations.
+
+* Added `TReplaceConfigSettings::ConfirmS3RouteChangeForPiles` to confirm an S3 routing change for a provisioned bridge backup pile.
 
 * Endpoint discovery automatically long polls when the server returns a snapshot hash. The default deadline is one minute. After repeated poll failures, the SDK falls back to periodic refreshes and backs off before probing again. Use `SetDiscoveryLongPolling(false)` to disable it.
 

@@ -21,6 +21,7 @@ PEERDIR(
     ydb/public/api/grpc
     ydb/public/api/grpc/draft
     ydb/public/api/protos
+    ydb/public/sdk/cpp/src/client/config
     ydb/public/sdk/cpp/src/client/resources
     ydb/public/sdk/cpp/src/library/grpc/client
     ydb/services/dynamic_config

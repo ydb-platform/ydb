@@ -23,6 +23,7 @@
 #include <ydb/public/api/protos/ydb_cms.pb.h>
 #include <ydb/services/dynamic_config/grpc_service.h>
 
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/config/config.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/resources/ydb_resources.h>
 
 #include <ydb/public/sdk/cpp/src/library/grpc/client/grpc_client_low.h>
@@ -423,10 +424,13 @@ config:
   hosts: [{host: "::1", port: 12001, host_config_id: 1}]
 )";
         std::optional<TString> forwardedYaml;
+        std::vector<TString> confirmedPiles;
         auto observer = runtime.AddObserver<NStorage::TEvNodeConfigInvokeOnRoot>([&](auto& ev) {
             const auto& record = ev->Get()->Record;
             if (record.HasReplaceStorageConfig()) {
                 forwardedYaml = record.GetReplaceStorageConfig().GetYAML();
+                const auto& names = record.GetReplaceStorageConfig().GetConfirmS3RouteChangeForPiles();
+                confirmedPiles.assign(names.begin(), names.end());
                 auto reply = std::make_unique<NStorage::TEvNodeConfigInvokeOnRootResult>();
                 reply->Record.SetStatus(NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK);
                 runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, reply.release(), 0, ev->Cookie));
@@ -439,6 +443,17 @@ config:
         });
         UNIT_ASSERT(forwardedYaml);
         UNIT_ASSERT_VALUES_EQUAL(*forwardedYaml, yaml);
+        UNIT_ASSERT(confirmedPiles.empty());
+        Dispatched(runtime, [&] {
+            NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint("localhost:" + std::to_string(server.GetPort()))
+                .SetDiscoveryMode(NYdb::EDiscoveryMode::Off).SetAuthToken("root@builtin"));
+            NYdb::NConfig::TConfigClient client(driver);
+            NYdb::NConfig::TReplaceConfigSettings settings;
+            settings.AppendConfirmS3RouteChangeForPiles("archive-a").AppendConfirmS3RouteChangeForPiles("archive-b");
+            const auto response = client.ReplaceConfig(std::string(yaml), settings).GetValueSync();
+            UNIT_ASSERT_C(response.IsSuccess(), response.GetIssues().ToString());
+        });
+        UNIT_ASSERT_VALUES_EQUAL(confirmedPiles, (std::vector<TString>{"archive-a", "archive-b"}));
     }
 
     Y_UNIT_TEST(ReplaceConfigRejectsInvalidConfigSection) {

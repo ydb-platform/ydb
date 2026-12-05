@@ -721,7 +721,8 @@ struct TStorageSetup : TSetup {
 
     TStorageSetup() {
         Runtime.SetObserverFunc([this](TAutoPtr<IEventHandle>& event) {
-            if (event->Type == TEvBlobStorage::TEvControllerQueryBridgeStorage::EventType &&
+            if ((event->Type == TEvBlobStorage::TEvControllerQueryBridgeStorage::EventType ||
+                    event->Type == TEvBlobStorage::TEvControllerSetBackupCredentials::EventType) &&
                     event->GetRecipientRewrite() != Bsc) {
                 // Count the logical request before redirection, not its subsequent edge-mailbox observation.
                 ++BscRequests;
@@ -735,13 +736,14 @@ struct TStorageSetup : TSetup {
     }
 
     template<class TRequest, class TResponse>
-    auto StartRpc(TRequest request, void (*handler)(std::unique_ptr<IRequestOpCtx>, const IFacilityProvider&)) {
+    auto StartRpc(TRequest request, void (*handler)(std::unique_ptr<IRequestOpCtx>, const IFacilityProvider&),
+            const TMaybe<TString>& token = Nothing()) {
         using TCall = TGrpcRequestOperationCall<TRequest, TResponse>;
         NRpcService::SetRequestSyncOperationMode(request);
         auto promise = NThreading::NewPromise<typename TCall::TResponse>();
         using TCb = NRpcService::TPromiseWrapper<typename TCall::TResponse>;
         auto ctx = std::make_unique<NRpcService::TLocalRpcCtx<TCall, TCb>>(
-            std::move(request), TCb(promise), "/Root", Nothing(), Nothing(), false);
+            std::move(request), TCb(promise), "/Root", token, Nothing(), false);
         Runtime.Register(new TStartRequest(std::move(ctx), handler));
         return promise.GetFuture();
     }
@@ -879,6 +881,50 @@ Ydb::Bridge::ListDatabaseSynchronizationResult GetStorageResult(const Ydb::Bridg
 }
 
 } // namespace
+
+Y_UNIT_TEST_SUITE(BridgeBackupCredentials) {
+    Y_UNIT_TEST(OnlyAnAdministratorCanSubmitThePairAndTheReplyIsWriteOnly) {
+        TStorageSetup setup;
+        setup.Runtime.GetAppData().AdministrationAllowedSIDs = {"admins"};
+        using TRequest = Ydb::Bridge::SetBackupCredentialsRequest;
+        using TResponse = Ydb::Bridge::SetBackupCredentialsResponse;
+        TRequest request;
+        request.set_pile_name("archive");
+        request.set_access_key("test-backup-access");
+        request.set_secret_key("test-backup-secret");
+        const TString token = NACLib::TUserToken("alice", {"admins"}).SerializeAsString();
+        auto denied = setup.StartRpc<TRequest, TResponse>(request, DoSetBackupCredentials);
+        UNIT_ASSERT_VALUES_EQUAL(setup.Runtime.WaitFuture(denied).operation().status(), Ydb::StatusIds::UNAUTHORIZED);
+        UNIT_ASSERT_VALUES_EQUAL(setup.BscRequests, 0);
+
+        auto incomplete = request;
+        incomplete.clear_secret_key();
+        auto bad = setup.StartRpc<TRequest, TResponse>(incomplete, DoSetBackupCredentials, token);
+        UNIT_ASSERT_VALUES_EQUAL(setup.Runtime.WaitFuture(bad).operation().status(), Ydb::StatusIds::BAD_REQUEST);
+        UNIT_ASSERT_VALUES_EQUAL(setup.BscRequests, 0);
+
+        auto future = setup.StartRpc<TRequest, TResponse>(request, DoSetBackupCredentials, token);
+        const auto submission = setup.Runtime.GrabEdgeEvent<TEvBlobStorage::TEvControllerSetBackupCredentials>(setup.Bsc);
+        UNIT_ASSERT(submission);
+        const auto& body = submission->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(body.GetPileName(), "archive");
+        UNIT_ASSERT(body.GetAccessKey() == request.access_key() && body.GetSecretKey() == request.secret_key());
+        UNIT_ASSERT(!submission->Get()->ToString().Contains(request.secret_key()));
+        TEvBlobStorage::TEvControllerBackupCredentials delivery;
+        delivery.Record.SetAccessKey(request.access_key());
+        delivery.Record.SetSecretKey(request.secret_key());
+        UNIT_ASSERT(!delivery.ToString().Contains(request.access_key()) && !delivery.ToString().Contains(request.secret_key()));
+        UNIT_ASSERT_VALUES_EQUAL(NACLib::TUserToken(body.GetUserToken()).GetUserSID(), "alice");
+        auto result = std::make_unique<TEvBlobStorage::TEvControllerSetBackupCredentialsResult>();
+        result->Record.SetStatus(Ydb::StatusIds::SUCCESS);
+        setup.Runtime.Send(new IEventHandle(submission->Sender, setup.Bsc, result.release()), 0, true);
+        const auto response = setup.Runtime.WaitFuture(future);
+        const auto applied = OperationResult<Ydb::Bridge::SetBackupCredentialsResult>(response);
+        UNIT_ASSERT(applied.SerializeAsString().empty());
+        UNIT_ASSERT(!response.SerializeAsString().Contains(request.access_key()));
+        UNIT_ASSERT(!response.SerializeAsString().Contains(request.secret_key()));
+    }
+}
 
 Y_UNIT_TEST_SUITE(BridgeStorageDiagnostics) {
     Y_UNIT_TEST(SelectedExternalDatabaseUsesActiveTenantRoot) {
@@ -1153,6 +1199,7 @@ Y_UNIT_TEST_SUITE(BridgeStorageDiagnostics) {
         summary->set_unattributed_storage_pools(4);
         auto* pile = summary->add_piles();
         pile->set_pile_name("");
+        pile->set_pending_backup_configs(3);
         auto* counts = pile->mutable_databases();
         counts->set_total(120);
         counts->set_synced(80);
@@ -1171,6 +1218,7 @@ Y_UNIT_TEST_SUITE(BridgeStorageDiagnostics) {
         UNIT_ASSERT_VALUES_EQUAL(result.piles_size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(result.unattributed_storage_pools(), 4);
         const auto& row = result.piles(0);
+        UNIT_ASSERT_VALUES_EQUAL(row.pending_backup_configs(), 3);
         UNIT_ASSERT(row.has_pile_name());
         UNIT_ASSERT_VALUES_EQUAL(row.pile_name(), "");
         UNIT_ASSERT_VALUES_EQUAL(row.databases().total(), 120);
@@ -1217,6 +1265,36 @@ Y_UNIT_TEST_SUITE(BridgeStorageDiagnostics) {
         UNIT_ASSERT(result.groups(0).pile_name().empty());
         UNIT_ASSERT(!result.groups(0).has_storage_pool());
         UNIT_ASSERT(result.groups(0).sync_status() == Ydb::Bridge::SYNCED);
+    }
+
+    Y_UNIT_TEST(BackupMemberConfigurationReachesTheGroupView) {
+        TStorageSetup setup;
+        Ydb::Bridge::ListGroupSynchronizationRequest query;
+        query.set_pile_name("archive");
+        auto future = setup.Start(query);
+        const auto request = setup.GrabStorageQuery();
+        NKikimrBridge::TStorageState state;
+        state.SetStatus(Ydb::StatusIds::SUCCESS);
+        auto* backup = state.MutableGroups()->add_groups();
+        backup->set_group_id(100);
+        backup->set_pile_name("archive");
+        backup->set_virtual_group_id(2);
+        backup->set_blob_depot_id(42);
+        backup->set_virtual_group_state("WORKING");
+        backup->set_desired_config_revision(2);
+        backup->set_applied_config_revision(1);
+        backup->set_provisioning_error("configuration pending");
+        setup.ReplyWithStorage(request->Sender, state);
+        const auto result = OperationResult<Ydb::Bridge::ListGroupSynchronizationResult>(setup.Runtime.WaitFuture(future));
+        UNIT_ASSERT_VALUES_EQUAL(result.groups_size(), 1);
+        const auto& member = result.groups(0);
+        UNIT_ASSERT(!member.has_physical_group_id());
+        UNIT_ASSERT_VALUES_EQUAL(member.virtual_group_id(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(member.blob_depot_id(), 42);
+        UNIT_ASSERT_VALUES_EQUAL(member.virtual_group_state(), "WORKING");
+        UNIT_ASSERT_VALUES_EQUAL(member.desired_config_revision(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(member.applied_config_revision(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(member.provisioning_error(), "configuration pending");
     }
 
     Y_UNIT_TEST(ControllerObservationDoesNotRequireLocalClusterState) {

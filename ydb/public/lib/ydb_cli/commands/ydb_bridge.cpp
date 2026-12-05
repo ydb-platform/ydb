@@ -54,6 +54,7 @@ TCommandBridge::TCommandBridge(bool allowEmptyDatabase)
     AddCommand(std::make_unique<TCommandBridgeTakedown>(allowEmptyDatabase));
     AddCommand(std::make_unique<TCommandBridgeJoinPile>(allowEmptyDatabase));
     AddCommand(std::make_unique<TCommandBridgeConvert>(allowEmptyDatabase));
+    AddCommand(std::make_unique<TCommandBridgeSetBackupCredentials>(allowEmptyDatabase));
     AddCommand(std::make_unique<TCommandBridgeProvisionPile>(allowEmptyDatabase));
     AddCommand(std::make_unique<TCommandBridgeDestroyPile>(allowEmptyDatabase));
     AddCommand(std::make_unique<TCommandBridgeRollback>(allowEmptyDatabase));
@@ -423,6 +424,41 @@ int TCommandBridgeConvert::Run(TConfig& config) {
 
     Cout << "Cluster converted to bridge mode successfully." << Endl;
 
+    return EXIT_SUCCESS;
+}
+
+TCommandBridgeSetBackupCredentials::TCommandBridgeSetBackupCredentials(bool allowEmptyDatabase)
+    : TYdbCommand("set-backup-credentials", {}, "Install or rotate the S3 credentials for a backup pile.")
+    , AllowEmptyDatabase(allowEmptyDatabase)
+{}
+
+void TCommandBridgeSetBackupCredentials::Config(TConfig& config) {
+    TYdbCommand::Config(config);
+    config.AllowEmptyDatabase = AllowEmptyDatabase;
+    config.SetFreeArgsNum(1);
+    SetFreeArgTitle(0, "<pile>", "Name of the backup pile.");
+    config.Opts->AddLongOption("from-stdin", "Read a JSON object with access_key and secret_key from standard input. "
+        "Use the global -y option to confirm the operation non-interactively.")
+        .Required().NoArgument();
+}
+
+int TCommandBridgeSetBackupCredentials::Run(TConfig& config) {
+    if (IsStdinInteractive()) {
+        ythrow TMisuseException() << "Redirect a credential file or pipe to --from-stdin.";
+    }
+    NJson::TJsonValue keys;
+    if (!NJson::ReadJsonTree(&Cin, &keys) || !keys.IsMap() || keys.GetMapSafe().size() != 2 ||
+            !keys["access_key"].IsString() || keys["access_key"].GetString().empty() ||
+            !keys["secret_key"].IsString() || keys["secret_key"].GetString().empty()) {
+        ythrow TMisuseException() << "Expected a JSON object with nonempty access_key and secret_key strings on standard input.";
+    }
+
+    auto driver = CreateDriver(config);
+    NBridge::TBridgeClient client(driver);
+    const auto result = client.SetBackupCredentials(config.ParseResult->GetFreeArgs()[0],
+        keys["access_key"].GetString(), keys["secret_key"].GetString()).GetValueSync();
+    NStatusHelpers::ThrowOnErrorOrPrintIssues(result);
+    Cout << "Backup pile credentials updated." << Endl;
     return EXIT_SUCCESS;
 }
 

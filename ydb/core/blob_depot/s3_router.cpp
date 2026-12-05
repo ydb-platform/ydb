@@ -202,6 +202,10 @@ namespace NKikimr::NBlobDepot {
 
         const NKikimrBlobDepot::TS3BackendSettings Settings;
         const TString DeleteRoute;
+        const TActorId CredentialSource;
+        ui64 CredentialRevision = 0;
+        TString AccessKey;
+        TString SecretKey;
         ui64 TabletId = 0;
         TString LogId;
         const std::shared_ptr<TS3BalancerEndpoint> LastEndpoint;
@@ -542,8 +546,44 @@ namespace NKikimr::NBlobDepot {
             }
         }
 
-        void BuildInnerWrapper(const TString& endpoint) {
+        bool CanOpenS3Client() const {
+            return !Settings.HasCredentialRef() || CredentialRevision != 0;
+        }
+
+        NKikimrSchemeOp::TS3Settings ClientSettings() const {
             auto settings = Settings.GetSettings();
+            if (Settings.HasCredentialRef()) {
+                settings.SetAccessKey(AccessKey);
+                settings.SetSecretKey(SecretKey);
+            }
+            return settings;
+        }
+
+        void Handle(NStorage::TEvNodeWardenBlobDepotS3Credentials::TPtr ev) {
+            const auto& msg = *ev->Get();
+            if (!Settings.HasCredentialRef() || !CredentialSource || ev->Sender != CredentialSource ||
+                    msg.Revision <= CredentialRevision || msg.AccessKey.empty() || msg.SecretKey.empty()) {
+                return;
+            }
+            CredentialRevision = msg.Revision;
+            AccessKey = std::move(ev->Get()->AccessKey);
+            SecretKey = std::move(ev->Get()->SecretKey);
+            OpenS3Client();
+        }
+
+        void OpenS3Client() {
+            if (!BalancerEnabled()) {
+                BuildInnerWrapper(OriginalEndpoint);
+            } else if (LastEndpoint) {
+                const auto [host, port] = LastEndpoint->Get();
+                if (!host.empty()) {
+                    BuildInnerWrapperViaProxy(host, port);
+                }
+            }
+        }
+
+        void BuildInnerWrapper(const TString& endpoint) {
+            auto settings = ClientSettings();
             settings.SetEndpoint(endpoint);
             RegisterInnerWrapper(NWrappers::IExternalStorageConfig::Construct(
                 AppData()->AwsClientConfig, settings),
@@ -560,7 +600,7 @@ namespace NKikimr::NBlobDepot {
 
         void BuildInnerWrapperViaProxy(const TString& host, ui16 port) {
             const TString prevEndpoint = CurrentEndpoint;
-            auto settings = Settings.GetSettings();
+            auto settings = ClientSettings();
             settings.SetEndpoint(OriginalEndpoint);
             settings.SetProxyHost(host);
             settings.SetProxyPort(port);
@@ -678,7 +718,7 @@ namespace NKikimr::NBlobDepot {
                         LastEndpoint->Set(host, port);
                     }
                     const TString endpoint = TStringBuilder() << host << ':' << port;
-                    if (endpoint != CurrentEndpoint) {
+                    if (CanOpenS3Client() && endpoint != CurrentEndpoint) {
                         BuildInnerWrapperViaProxy(host, port);
                     }
                 }
@@ -842,12 +882,14 @@ namespace NKikimr::NBlobDepot {
         }
 
         TBlobDepotS3Router(NKikimrBlobDepot::TS3BackendSettings settings, ui64 tabletId,
-                std::shared_ptr<TS3BalancerEndpoint> lastEndpoint)
+                std::shared_ptr<TS3BalancerEndpoint> lastEndpoint, TActorId credentialSource)
             : Settings(std::move(settings))
             , DeleteRoute(TS3DeleteContext::MakeRouteKey(Settings))
+            , CredentialSource(credentialSource)
             , TabletId(tabletId)
             , LogId(TStringBuilder() << '{' << tabletId << ":s3r}")
-            , LastEndpoint(std::move(lastEndpoint))
+            , LastEndpoint(!lastEndpoint && Settings.HasCredentialRef() && BalancerEnabled()
+                ? std::make_shared<TS3BalancerEndpoint>() : std::move(lastEndpoint))
         {}
 
         void Bootstrap() {
@@ -869,17 +911,12 @@ namespace NKikimr::NBlobDepot {
                 {"balancerEnabled", BalancerEnabled()},
                 {"balancerHost", BalancerEnabled() ? Settings.GetBalancerHost() : TString()});
 
+            if (CanOpenS3Client()) {
+                OpenS3Client();
+            }
             if (BalancerEnabled()) {
-                if (LastEndpoint) {
-                    const auto [host, port] = LastEndpoint->Get();
-                    if (!host.empty()) {
-                        BuildInnerWrapperViaProxy(host, port);
-                    }
-                }
                 IssueBalancerRequest();
                 ScheduleNextRefresh();
-            } else {
-                BuildInnerWrapper(endpoint);
             }
 
             Become(&TThis::StateWork);
@@ -925,6 +962,7 @@ namespace NKikimr::NBlobDepot {
                 return;
             }
             switch (type) {
+                hFunc(NStorage::TEvNodeWardenBlobDepotS3Credentials, Handle);
                 hFunc(NHttp::TEvHttpProxy::TEvHttpIncomingResponse, Handle);
                 hFunc(TEvents::TEvGone, [&](TEvents::TEvGone::TPtr ev) {
                     std::erase_if(PendingRequests, [&](const TPendingRequest& pending) {
@@ -944,8 +982,8 @@ namespace NKikimr::NBlobDepot {
     } // anonymous
 
     IActor* CreateBlobDepotS3Router(NKikimrBlobDepot::TS3BackendSettings settings, ui64 tabletId,
-            std::shared_ptr<TS3BalancerEndpoint> lastEndpoint) {
-        return new TBlobDepotS3Router(std::move(settings), tabletId, std::move(lastEndpoint));
+            std::shared_ptr<TS3BalancerEndpoint> lastEndpoint, TActorId credentialSource) {
+        return new TBlobDepotS3Router(std::move(settings), tabletId, std::move(lastEndpoint), credentialSource);
     }
 
 } // NKikimr::NBlobDepot

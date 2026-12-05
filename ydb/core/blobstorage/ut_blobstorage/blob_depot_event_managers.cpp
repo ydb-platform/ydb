@@ -360,7 +360,7 @@ void VerifyTEvRangeResult(TAutoPtr<TEventHandle<TEvBlobStorage::TEvRangeResult>>
             ui32 hardCollectGen = state[blob.Id.TabletID()].Channels[blob.Id.Channel()].HardCollectGen;
             ui32 hardCollectStep = state[blob.Id.TabletID()].Channels[blob.Id.Channel()].HardCollectStep;
             if ((blob.Status == TBlobInfo::EStatus::WRITTEN) &&  !IsCollected(blob, softCollectGen, softCollectStep, hardCollectGen, hardCollectStep) &&
-                blob.Id >= from && blob.Id <= to && expected.find(blob.Id) == expected.end()) {
+                blob.Id >= from && blob.Id <= to && !found.contains(blob.Id)) {
                 UNIT_FAIL(TStringBuilder() << "TEvRange didn't find blob " << blob.Id.ToString());
             }
         }
@@ -456,8 +456,8 @@ void VerifyTEvDiscoverResult(TAutoPtr<TEventHandle<TEvBlobStorage::TEvDiscoverRe
             } else if (discoveredBlob->Status == TBlobInfo::EStatus::WRITTEN) {
                 UNIT_ASSERT(maxBlob);
                 UNIT_ASSERT_VALUES_EQUAL(discoveredBlob->Id, maxBlob->Id);
-                if (maxBlob->Id && readBody) {
-                    UNIT_ASSERT_VALUES_EQUAL(discoveredBlob->Data, maxBlob->Data);
+                if (readBody) {
+                    UNIT_ASSERT_VALUES_EQUAL(res->Get()->Buffer, maxBlob->Data);
                 }
             }
         }

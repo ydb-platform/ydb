@@ -1,5 +1,9 @@
 UNITTEST_FOR(ydb/core/tx/columnshard/engines)
 
+IF (OS_LINUX)
+    LINKER_SCRIPT(${ARCADIA_ROOT}/ydb/apps/ydbd/strip_debug.ld)
+ENDIF()
+
 FORK_SUBTESTS()
 
 SPLIT_FACTOR(60)
@@ -25,6 +29,7 @@ PEERDIR(
     ydb/core/formats/arrow/accessor/abstract
     ydb/core/formats/arrow/program
     ydb/core/tx/columnshard/engines/storage/indexes/min_max
+    ydb/core/tx/columnshard/engines/storage/indexes/bits_storage
     ydb/core/tx/columnshard/engines/storage/indexes/bloom
     ydb/core/tx/columnshard/engines/storage/indexes/bloom_ngramm
 

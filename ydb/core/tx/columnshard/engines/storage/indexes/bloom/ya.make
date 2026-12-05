@@ -7,6 +7,7 @@ SRCS(
 )
 
 PEERDIR(
+    ydb/core/local_indexes/bloom
     ydb/core/protos
     ydb/core/formats/arrow
     ydb/core/tx/columnshard/engines/storage/indexes/portions
@@ -14,3 +15,5 @@ PEERDIR(
 )
 
 END()
+
+RECURSE_FOR_TESTS(ut)

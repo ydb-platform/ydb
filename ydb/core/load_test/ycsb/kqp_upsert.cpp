@@ -116,7 +116,7 @@ public:
 
     void Bootstrap(const TActorContext& ctx) {
         YDB_LOG_NOTICE_CTX(ctx, "Bootstrap",
-            {"TKqpUpsertActor", Id},
+            {"actorId", Id},
             {"called", ConfingString});
 
         Become(&TKqpUpsertActor::StateFunc);
@@ -127,7 +127,7 @@ private:
     void CreateSession(const TActorContext& ctx) {
         auto kqpProxy = NKqp::MakeKqpProxyID(ctx.SelfID.NodeId());
         YDB_LOG_TRACE_CTX(ctx, "Sends event for session creation",
-            {"TKqpUpsertActor", Id},
+            {"actorId", Id},
             {"proxy", kqpProxy});
 
         auto ev = MakeHolder<NKqp::TEvKqp::TEvCreateSessionRequest>();
@@ -141,7 +141,7 @@ private:
 
         auto kqpProxy = NKqp::MakeKqpProxyID(ctx.SelfID.NodeId());
         YDB_LOG_TRACE_CTX(ctx, "Sends session close query",
-            {"TKqpUpsertActor", Id},
+            {"actorId", Id},
             {"proxy", kqpProxy});
 
         auto ev = MakeHolder<NKqp::TEvKqp::TEvCloseSessionRequest>();
@@ -156,8 +156,8 @@ private:
 
             auto kqpProxy = NKqp::MakeKqpProxyID(ctx.SelfID.NodeId());
             YDB_LOG_TRACE_CTX(ctx, "Send",
-                {"TKqpUpsertActor", Id},
-                {"request", CurrentRequest},
+                {"actorId", Id},
+                {"currentRequest", CurrentRequest},
                 {"proxy", kqpProxy},
                 {"request", request->ToString()});
 
@@ -195,7 +195,7 @@ private:
             ctx.Send(Parent, response.release());
 
             YDB_LOG_NOTICE_CTX(ctx, "Finished",
-                {"TKqpUpsertActor", Id},
+                {"actorId", Id},
                 {"delta", delta},
                 {"errors", Errors});
             Die(ctx);
@@ -204,7 +204,7 @@ private:
 
     void HandlePoison(const TActorContext& ctx) {
         YDB_LOG_DEBUG_CTX(ctx, "Tablet received PoisonPill, going to die",
-            {"TKqpUpsertActor", Id});
+            {"actorId", Id});
         CloseSession(ctx);
         Die(ctx);
     }
@@ -215,7 +215,7 @@ private:
         if (response.GetYdbStatus() == Ydb::StatusIds_StatusCode_SUCCESS) {
             Session = response.GetResponse().GetSessionId();
             YDB_LOG_DEBUG_CTX(ctx, "",
-                {"TKqpUpsertActor", Id},
+                {"actorId", Id},
                 {"session", Session});
             SendRows(ctx);
         } else {
@@ -225,7 +225,7 @@ private:
 
     void Handle(NKqp::TEvKqp::TEvQueryResponse::TPtr& ev, const TActorContext& ctx) {
         YDB_LOG_TRACE_CTX(ctx, "Received",
-            {"TKqpUpsertActor", Id},
+            {"actorId", Id},
             {"sender", ev->Sender},
             {"ev", ev->Get()->Record.DebugString()});
 
@@ -310,7 +310,7 @@ public:
 
     void Bootstrap(const TActorContext& ctx) {
         YDB_LOG_NOTICE_CTX(ctx, "Bootstrap",
-            {"TKqpUpsertActorMultiSession", Id},
+            {"actorId", Id},
             {"called", ConfingString});
 
         Become(&TKqpUpsertActorMultiSession::StateFunc);
@@ -374,7 +374,7 @@ private:
         }
 
         YDB_LOG_NOTICE_CTX(ctx, "Actors each with",
-            {"TKqpUpsertActorMultiSession", Id},
+            {"actorId", Id},
             {"started", actorsCount},
             {"inflight", requestsPerActor});
     }
@@ -412,7 +412,7 @@ private:
             ctx.Send(Parent, response.release());
 
             YDB_LOG_NOTICE_CTX(ctx, "Finished",
-                {"TKqpUpsertActorMultiSession", Id},
+                {"actorId", Id},
                 {"delta", delta},
                 {"oks", Oks},
                 {"errors", Errors});
@@ -431,13 +431,13 @@ private:
 
     void HandlePoison(const TActorContext& ctx) {
         YDB_LOG_INFO_CTX(ctx, "Tablet received PoisonPill, going to die",
-            {"TKqpUpsertActorMultiSession", Id});
+            {"actorId", Id});
         Stop(ctx);
     }
 
     void StopWithError(const TActorContext& ctx, const TString& reason) {
         YDB_LOG_ERROR_CTX(ctx, "Stopped with",
-            {"TKqpUpsertActorMultiSession", Id},
+            {"actorId", Id},
             {"error", reason});
 
         ctx.Send(Parent, new TEvDataShardLoad::TEvTestLoadFinished(Id.SubTag, reason));

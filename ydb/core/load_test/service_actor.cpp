@@ -304,7 +304,7 @@ private:
                 return tag;
             } else {
                 YDB_LOG_NOTICE("Received legacy request with assigning it a proper tag in a regular way",
-                    {"tag", "0,"});
+                    {"tag", "0"});
             }
         }
         while (TakenTags.contains(NextTag)) {

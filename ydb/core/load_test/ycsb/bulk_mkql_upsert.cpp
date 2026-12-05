@@ -168,12 +168,12 @@ private:
     void Connect(const TActorContext &ctx) {
         if (ReconnectLimit != RECONNECT_LIMIT) {
             YDB_LOG_DEBUG_CTX(ctx, "Will reconnect to retries",
-                {"TUpsertActor", Id},
+                {"actorId", Id},
                 {"tablet", Target.GetTabletId()},
                 {"left", (ReconnectLimit - 1)});
         } else {
             YDB_LOG_TRACE_CTX(ctx, "Will connect",
-                {"TUpsertActor", Id},
+                {"actorId", Id},
                 {"tablet", Target.GetTabletId()});
         }
 
@@ -228,8 +228,8 @@ private:
                 Target.GetTableName());
 
             YDB_LOG_TRACE_CTX(ctx, "Sends with",
-                {"TUpsertActor", Id},
-                {"request", CurrentRow},
+                {"actorId", Id},
+                {"currentRow", CurrentRow},
                 {"batchSize", batchSize},
                 {"request", request->ToString()});
 

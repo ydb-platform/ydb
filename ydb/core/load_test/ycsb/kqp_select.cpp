@@ -130,7 +130,7 @@ public:
 
     void Bootstrap(const TActorContext& ctx) {
         YDB_LOG_INFO_CTX(ctx, "Bootstrap called",
-            {"TKqpSelectActor", Id});
+            {"actorId", Id});
 
         Rng.seed(SelfId().Hash());
         KqpProxyId = NKqp::MakeKqpProxyID(ctx.SelfID.NodeId());
@@ -142,7 +142,7 @@ public:
 private:
     void CreateSession(const TActorContext& ctx) {
         YDB_LOG_DEBUG_CTX(ctx, "Sends event for session creation",
-            {"TKqpSelectActor", Id},
+            {"actorId", Id},
             {"proxy", KqpProxyId});
 
         auto ev = MakeHolder<NKqp::TEvKqp::TEvCreateSessionRequest>();
@@ -155,7 +155,7 @@ private:
             return;
 
         YDB_LOG_DEBUG_CTX(ctx, "Sends session close query",
-            {"TKqpSelectActor", Id},
+            {"actorId", Id},
             {"proxy", KqpProxyId});
 
         auto ev = MakeHolder<NKqp::TEvKqp::TEvCloseSessionRequest>();
@@ -171,7 +171,7 @@ private:
         request->Record.MutableRequest()->SetSessionId(Session);
 
         YDB_LOG_TRACE_CTX(ctx, "Send",
-            {"TKqpSelectActor", Id},
+            {"actorId", Id},
             {"keysRead", KeysRead},
             {"proxy", KqpProxyId},
             {"request", request->ToString()});
@@ -201,7 +201,7 @@ private:
             ctx.Send(Parent, response.release());
 
             YDB_LOG_NOTICE_CTX(ctx, "Finished",
-                {"TKqpSelectActor", Id},
+                {"actorId", Id},
                 {"delta", delta},
                 {"errors", Errors});
             Die(ctx);
@@ -210,7 +210,7 @@ private:
 
     void HandlePoison(const TActorContext& ctx) {
         YDB_LOG_DEBUG_CTX(ctx, "Tablet received PoisonPill, going to die",
-            {"TKqpSelectActor", Id});
+            {"actorId", Id});
         CloseSession(ctx);
         Die(ctx);
     }
@@ -221,7 +221,7 @@ private:
         if (response.GetYdbStatus() == Ydb::StatusIds_StatusCode_SUCCESS) {
             Session = response.GetResponse().GetSessionId();
             YDB_LOG_DEBUG_CTX(ctx, "",
-                {"TKqpSelectActor", Id},
+                {"actorId", Id},
                 {"session", Session});
             StartTs = TInstant::Now();
             ReadRow(ctx);
@@ -232,7 +232,7 @@ private:
 
     void Handle(NKqp::TEvKqp::TEvQueryResponse::TPtr& ev, const TActorContext& ctx) {
         YDB_LOG_TRACE_CTX(ctx, "Received",
-            {"TKqpSelectActor", Id},
+            {"actorId", Id},
             {"sender", ev->Sender},
             {"ev", ev->Get()->Record.DebugString()});
 
@@ -333,7 +333,7 @@ public:
 
     void Bootstrap(const TActorContext& ctx) {
         YDB_LOG_NOTICE_CTX(ctx, "Bootstrap",
-            {"TKqpSelectActorMultiSession", Id},
+            {"actorId", Id},
             {"called", ConfingString});
 
         Become(&TKqpSelectActorMultiSession::StateFunc);
@@ -376,7 +376,7 @@ private:
         }
 
         YDB_LOG_INFO_CTX(ctx, "Will work with with with resolved for / with",
-            {"TKqpSelectActorMultiSession", Id},
+            {"actorId", Id},
             {"tabletId", TabletId},
             {"ownerId", OwnerId},
             {"tableId", TableId},
@@ -417,7 +417,7 @@ private:
         Actors.emplace_back(ctx.Register(actor));
 
         YDB_LOG_DEBUG_CTX(ctx, "Started fullscan",
-            {"TKqpSelectActorMultiSession", Id},
+            {"actorId", Id},
             {"actor", Actors.back()});
     }
 
@@ -434,7 +434,7 @@ private:
         }
 
         YDB_LOG_INFO_CTX(ctx, "Received",
-            {"TKqpSelectActorMultiSession", Id},
+            {"actorId", Id},
             {"keyCount", Keys.size()});
 
         StartActors(ctx);
@@ -464,7 +464,7 @@ private:
         }
 
         YDB_LOG_NOTICE_CTX(ctx, "Actors each with",
-            {"TKqpSelectActorMultiSession", Id},
+            {"actorId", Id},
             {"started", Inflight},
             {"inflight", "1"});
     }
@@ -482,7 +482,7 @@ private:
         }
 
         YDB_LOG_DEBUG_CTX(ctx, "",
-            {"TKqpSelectActorMultiSession", Id},
+            {"actorId", Id},
             {"finished", ev->Get()->ToString()});
 
         Errors += record.GetReport().GetOperationsError();
@@ -502,7 +502,7 @@ private:
             ctx.Send(Parent, response.release());
 
             YDB_LOG_NOTICE_CTX(ctx, "Finished",
-                {"TKqpSelectActorMultiSession", Id},
+                {"actorId", Id},
                 {"delta", delta},
                 {"oks", Oks},
                 {"errors", Errors});
@@ -521,13 +521,13 @@ private:
 
     void HandlePoison(const TActorContext& ctx) {
         YDB_LOG_DEBUG_CTX(ctx, "Tablet received PoisonPill, going to die",
-            {"TKqpSelectActorMultiSession", Id});
+            {"actorId", Id});
         Stop(ctx);
     }
 
     void StopWithError(const TActorContext& ctx, const TString& reason) {
         YDB_LOG_WARN_CTX(ctx, "Stopped with",
-            {"TKqpSelectActorMultiSession", Id},
+            {"actorId", Id},
             {"error", reason});
 
         ctx.Send(Parent, new TEvDataShardLoad::TEvTestLoadFinished(Id.SubTag, reason));

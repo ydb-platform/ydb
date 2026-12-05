@@ -78,7 +78,7 @@ public:
 
     void Bootstrap(const TActorContext& ctx) {
         YDB_LOG_NOTICE_CTX(ctx, "Bootstrap called, will read",
-            {"TReadIteratorPoints", Id},
+            {"actorId", Id},
             {"keys", Points.size()});
 
         Become(&TReadIteratorPoints::StateFunc);
@@ -92,12 +92,12 @@ private:
     void Connect(const TActorContext &ctx) {
         if (ReconnectLimit != RECONNECT_LIMIT) {
             YDB_LOG_DEBUG_CTX(ctx, "Will reconnect to retries",
-                {"TReadIteratorPoints", Id},
+                {"actorId", Id},
                 {"tablet", TabletId},
                 {"left", (ReconnectLimit - 1)});
         } else {
             YDB_LOG_TRACE_CTX(ctx, "Will connect",
-                {"TReadIteratorPoints", Id},
+                {"actorId", Id},
                 {"tablet", TabletId});
         }
 
@@ -114,7 +114,7 @@ private:
         TEvTabletPipe::TEvClientConnected *msg = ev->Get();
 
         YDB_LOG_TRACE_CTX(ctx, "Handle TEvClientConnected called",
-            {"TReadIteratorPoints", Id},
+            {"actorId", Id},
             {"status", msg->Status});
 
         if (msg->Status != NKikimrProto::OK) {
@@ -129,7 +129,7 @@ private:
 
     void Handle(TEvTabletPipe::TEvClientDestroyed::TPtr, const TActorContext& ctx) {
         YDB_LOG_DEBUG_CTX(ctx, "Handle TEvClientDestroyed called",
-            {"TReadIteratorPoints", Id});
+            {"actorId", Id});
 
         // sanity check
         if (!WasConnected) {
@@ -159,7 +159,7 @@ private:
         AddKeyQuery(*request, currentKeyCells);
 
         YDB_LOG_TRACE_CTX(ctx, "Sends",
-            {"TReadIteratorPoints", Id},
+            {"actorId", Id},
             {"pointsRead", PointsRead},
             {"request", request->ToString()});
 
@@ -174,7 +174,7 @@ private:
         const auto& record = msg->Record;
 
         YDB_LOG_TRACE_CTX(ctx, "Received",
-            {"TReadIteratorPoints", Id},
+            {"actorId", Id},
             {"sender", ev->Sender},
             {"msg", msg->ToString()});
 
@@ -219,7 +219,7 @@ private:
 
     void StopWithError(const TActorContext& ctx, const TString& reason) {
         YDB_LOG_ERROR_CTX(ctx, "stopped with",
-            {"TReadIteratorPoints", Id},
+            {"actorId", Id},
             {"error", reason});
 
         ctx.Send(Parent, new TEvDataShardLoad::TEvTestLoadFinished(0, reason));
@@ -229,7 +229,7 @@ private:
 
     void HandlePoison(const TActorContext& ctx) {
         YDB_LOG_INFO_CTX(ctx, "Tablet received PoisonPill, going to die",
-            {"TReadIteratorPoints", Id});
+            {"actorId", Id});
 
         // TODO: cancel iterator
         return Die(ctx);

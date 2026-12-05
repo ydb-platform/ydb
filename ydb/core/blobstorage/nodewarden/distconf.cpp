@@ -164,6 +164,13 @@ namespace NKikimr::NStorage {
                 Y_ABORT_UNLESS(!BridgeInfo);
             }
 
+            if (StateStorageSelfHealActor) {
+                // A re-enabled subsystem needs a fresh plan starting from its last committed phase.
+                const auto& policy = config.GetSelfManagementConfig();
+                StateStorageSelfHealPermissions.StateStorage &= policy.GetAutomaticStateStorageManagement();
+                StateStorageSelfHealPermissions.StateStorageBoard &= policy.GetAutomaticStateStorageBoardManagement();
+                StateStorageSelfHealPermissions.SchemeBoard &= policy.GetAutomaticSchemeBoardManagement();
+            }
             StorageConfig = std::make_shared<NKikimrBlobStorage::TStorageConfig>(config);
 
             if (IsSelfStatic) {

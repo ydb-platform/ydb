@@ -1724,10 +1724,10 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         disk->ZeroInit(32);
         TPDiskMetadataRecord initial;
         auto* base = initial.MutableCommittedStorageConfig();
-        base->SetGeneration(41);
+        base->SetGeneration(1);
         NStorage::TDistributedConfigKeeper::UpdateFingerprint(base);
         TStorageConfig x = *base;
-        x.SetGeneration(42);
+        x.SetGeneration(6);
         NStorage::SetStorageConfigParent(x, *base);
         NStorage::TDistributedConfigKeeper::UpdateFingerprint(&x);
         TStorageConfig y = x;
@@ -1783,6 +1783,25 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             receive(send(new TWrite(path, initial)));
             receive(send(new TWrite(path, oldRoot, x)), true);
             receive(send(new TWrite(path, oldRoot, std::nullopt)));
+            {
+                bool injected = false;
+                auto fallback = runtime.AddObserver<NPDisk::TEvReadMetadataResult>([&](auto& ev) {
+                    if (!injected && ev->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::OK) {
+                        ev->Get()->Metadata = TRcBuf(initial.SerializeAsString());
+                        ev->Get()->Uncertain = true;
+                        injected = true;
+                    }
+                });
+                const auto edge = send(new TWrite(path, oldRoot, x));
+                const auto result = runtime.GrabEdgeEventRethrow<TResult>(edge, TDuration::Seconds(30));
+                UNIT_ASSERT(result && injected);
+                UNIT_ASSERT_VALUES_EQUAL(result->Get()->Outcome, NPDisk::EPDiskMetadataOutcome::ERROR);
+                UNIT_ASSERT(!result->Get()->Rejected && !result->Get()->Record);
+            }
+            auto wrongParent = x;
+            wrongParent.MutablePrevConfig()->SetFingerprint("another parent");
+            NStorage::TDistributedConfigKeeper::UpdateFingerprint(&wrongParent);
+            receive(send(new TWrite(path, oldRoot, wrongParent)), true);
             receive(send(new TWrite(path, oldRoot, x)));
             receive(send(new TWrite(path, oldRoot, x)));
             receive(send(new TWrite(path, oldRoot, y)), true);

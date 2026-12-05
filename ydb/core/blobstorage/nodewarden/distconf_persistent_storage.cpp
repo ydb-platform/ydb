@@ -214,7 +214,7 @@ namespace NKikimr::NStorage {
             return false;
         }
         const auto isSuccessor = [&](const auto& next) {
-            return next.GetGeneration() && next.GetGeneration() - 1 == base.GetGeneration()
+            return next.GetGeneration() > base.GetGeneration()
                 && TStorageConfigMeta(next.GetPrevConfig()) == TStorageConfigMeta(base)
                 && TDistributedConfigKeeper::CheckFingerprint(next);
         };

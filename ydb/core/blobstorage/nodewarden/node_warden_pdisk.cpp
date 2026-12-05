@@ -1090,7 +1090,7 @@ namespace NKikimr::NStorage {
             }
             if (OriginalEv->GetTypeRewrite() == TEvNodeWardenWriteMetadata::EventType) {
                 const auto& vote = *OriginalEv->Get<TEvNodeWardenWriteMetadata>()->Vote;
-                if (msg->Outcome != NPDisk::EPDiskMetadataOutcome::OK) {
+                if (msg->Outcome != NPDisk::EPDiskMetadataOutcome::OK || msg->Uncertain) {
                     return ReplyWrite(msg->PDiskGuid, NPDisk::EPDiskMetadataOutcome::ERROR);
                 }
                 if (!ApplyConfigBallot(record, vote.Ballot, vote.Config ? &*vote.Config : nullptr)) {

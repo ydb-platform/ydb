@@ -549,6 +549,10 @@ public:
         }
 
         if (ClearProposed) {
+            if (rec.HasAcceptedBallot()) {
+                Cerr << "--clear-proposed would discard the configuration accepted in a ballot" << Endl;
+                return EXIT_FAILURE;
+            }
             rec.ClearProposedStorageConfig();
         }
 

@@ -735,6 +735,12 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         TestLoadPutAndGet(tenv, 100, tenv.BlobDepot, 100, 1 << 10, 500);
     }
 
+    Y_UNIT_TEST(LoadPutAndReadSingleBlob) {
+        TBlobDepotTestEnvironment tenv(1);
+        // Issue one GET, then collect its response on the final iteration.
+        TestLoadPutAndGet(tenv, 100, tenv.BlobDepot, 1, 1024, 2, false, 0, {1, 0, 0, 0, 0, 0});
+    }
+
     Y_UNIT_TEST(DecommitPutAndRead) {
         ui32 seed;
         LoadSeed(seed);

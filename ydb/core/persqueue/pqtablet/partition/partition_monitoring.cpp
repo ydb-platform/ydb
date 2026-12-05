@@ -295,7 +295,7 @@ void TPartition::HandleMonitoring(TEvPQ::TEvMonRequest::TPtr& ev, const TActorCo
                             for (const auto& [sourceId, sourceIdInfo]: SourceIdStorage.GetInMemorySourceIds()) {
                                 TABLER() {
                                     TABLED() {out << EncodeHtmlPcdata(EscapeC(sourceId));}
-                                    TABLED() {out << sourceIdInfo.SeqNo;}
+                                    TABLED() {out << sourceIdInfo.GetCommittedSeqNo(LastEmittedSchemaChange);}
                                     TABLED() {out << sourceIdInfo.Offset;}
                                     TABLED() {out << ToStringLocalTimeUpToSeconds(sourceIdInfo.WriteTimestamp);}
                                     TABLED() {out << ToStringLocalTimeUpToSeconds(sourceIdInfo.CreateTimestamp);}

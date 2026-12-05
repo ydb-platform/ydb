@@ -565,19 +565,23 @@ Y_UNIT_TEST_SUITE(TSourceIdTests) {
         TSourceIdStorage storage;
         ui64 offset = 0;
 
+        auto vote = [&](TSourceIdWriter& batch, const TString& id, TSchemaChangeInfo change) {
+            batch.RegisterSourceId(id, storage.GetInMemorySourceIds().at(id).Updated(std::move(change), TRowVersion::Min()));
+        };
+
         for (ui64 i = 1; i <= 2; ++i) {
             storage.RegisterSourceId(TestSourceId(i), MakeExplicitSourceIdInfo(++offset));
         }
         {
-            TSchemaChangeEmitter emitter(storage);
-            UNIT_ASSERT(!emitter.CanEmit().Defined());
+            TSourceIdWriter batch(ESourceIdFormat::Proto);
+            UNIT_ASSERT(!storage.GetSchemaChangeToEmit(batch, TRowVersion::Min()).Defined());
 
-            emitter.Process(TestSourceId(1), MakeSchemaChange(1, "v1"));
-            UNIT_ASSERT(!emitter.CanEmit().Defined());
+            vote(batch, TestSourceId(1), MakeSchemaChange(1, "v1"));
+            UNIT_ASSERT(!storage.GetSchemaChangeToEmit(batch, TRowVersion::Min()).Defined());
 
-            emitter.Process(TestSourceId(2), MakeSchemaChange(1, "v1"));
+            vote(batch, TestSourceId(2), MakeSchemaChange(1, "v1"));
             {
-                const auto schemaChange = emitter.CanEmit();
+                const auto schemaChange = storage.GetSchemaChangeToEmit(batch, TRowVersion::Min());
                 UNIT_ASSERT(schemaChange.Defined());
                 UNIT_ASSERT_VALUES_EQUAL(schemaChange->Version, MakeSchemaChange(1).Version);
                 UNIT_ASSERT_VALUES_EQUAL(schemaChange->Data, "v1");
@@ -586,46 +590,73 @@ Y_UNIT_TEST_SUITE(TSourceIdTests) {
 
         storage.RegisterSourceId(TestSourceId(1), MakeExplicitSourceIdInfoWithSchemaChange(++offset, MakeSchemaChange(1, "v1")));
         {
-            TSchemaChangeEmitter emitter(storage);
-            UNIT_ASSERT(!emitter.CanEmit().Defined());
-            UNIT_ASSERT_VALUES_EQUAL(storage.GetCommittedSchemaChangeVersion(), TRowVersion::Min());
+            TSourceIdWriter batch(ESourceIdFormat::Proto);
+            UNIT_ASSERT(!storage.GetSchemaChangeToEmit(batch, TRowVersion::Min()).Defined());
+            UNIT_ASSERT_VALUES_EQUAL(storage.GetSchemaChangeQuorumVersion(), TRowVersion::Min());
 
-            emitter.Process(TestSourceId(2), MakeSchemaChange(1, "v1"));
+            vote(batch, TestSourceId(2), MakeSchemaChange(1, "v1"));
             {
-                const auto schemaChange = emitter.CanEmit();
+                const auto schemaChange = storage.GetSchemaChangeToEmit(batch, TRowVersion::Min());
                 UNIT_ASSERT(schemaChange.Defined());
                 UNIT_ASSERT_VALUES_EQUAL(schemaChange->Version, MakeSchemaChange(1).Version);
             }
         }
 
         storage.RegisterSourceId(TestSourceId(2), MakeExplicitSourceIdInfoWithSchemaChange(++offset, MakeSchemaChange(1, "v1")));
-        UNIT_ASSERT_VALUES_EQUAL(storage.GetCommittedSchemaChangeVersion(), MakeSchemaChange(1).Version);
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetSchemaChangeQuorumVersion(), MakeSchemaChange(1).Version);
         {
-            TSchemaChangeEmitter emitter(storage);
-            UNIT_ASSERT(!emitter.CanEmit().Defined());
+            TSourceIdWriter batch(ESourceIdFormat::Proto);
+            UNIT_ASSERT_VALUES_EQUAL(storage.GetSchemaChangeToEmit(batch, TRowVersion::Min())->Version, TRowVersion(1, 0));
+            UNIT_ASSERT(!storage.GetSchemaChangeToEmit(batch, TRowVersion(1, 0)).Defined());
 
-            emitter.Process(TestSourceId(1), MakeSchemaChange(1, "v1"));
-            emitter.Process(TestSourceId(2), MakeSchemaChange(1, "v1"));
-            UNIT_ASSERT(!emitter.CanEmit().Defined());
+            vote(batch, TestSourceId(1), MakeSchemaChange(1, "v1"));
+            vote(batch, TestSourceId(2), MakeSchemaChange(1, "v1"));
+            UNIT_ASSERT(!storage.GetSchemaChangeToEmit(batch, TRowVersion(1, 0)).Defined());
         }
 
         storage.RegisterSourceId(TestSourceId(1), MakeExplicitSourceIdInfoWithSchemaChange(++offset, MakeSchemaChange(3, "v3")));
-        UNIT_ASSERT_VALUES_EQUAL(storage.GetCommittedSchemaChangeVersion(), MakeSchemaChange(1).Version);
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetSchemaChangeQuorumVersion(), MakeSchemaChange(1).Version);
         storage.RegisterSourceId(TestSourceId(2), MakeExplicitSourceIdInfoWithSchemaChange(++offset, MakeSchemaChange(2, "v2")));
-        UNIT_ASSERT_VALUES_EQUAL(storage.GetCommittedSchemaChangeVersion(), MakeSchemaChange(2).Version);
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetSchemaChangeQuorumVersion(), MakeSchemaChange(2).Version);
 
         {
-            TSchemaChangeEmitter emitter(storage);
-            emitter.Process(TestSourceId(1), MakeSchemaChange(4, "v4"));
-            UNIT_ASSERT(!emitter.CanEmit().Defined());
-            emitter.Process(TestSourceId(2), MakeSchemaChange(4, "v4"));
+            TSourceIdWriter batch(ESourceIdFormat::Proto);
+            vote(batch, TestSourceId(1), MakeSchemaChange(4, "v4"));
+            UNIT_ASSERT_VALUES_EQUAL(storage.GetSchemaChangeToEmit(batch, TRowVersion(1, 0))->Version, TRowVersion(2, 0));
+            UNIT_ASSERT(!storage.GetSchemaChangeToEmit(batch, TRowVersion(2, 0)).Defined());
+            vote(batch, TestSourceId(2), MakeSchemaChange(4, "v4"));
             {
-                const auto schemaChange = emitter.CanEmit();
+                const auto schemaChange = storage.GetSchemaChangeToEmit(batch, TRowVersion(2, 0));
                 UNIT_ASSERT(schemaChange.Defined());
                 UNIT_ASSERT_VALUES_EQUAL(schemaChange->Version, MakeSchemaChange(4).Version);
                 UNIT_ASSERT_VALUES_EQUAL(schemaChange->Data, "v4");
             }
         }
+    }
+
+    Y_UNIT_TEST(SchemaChangeQuorumWithProducerReplacement) {
+        TSourceIdStorage storage;
+        storage.RegisterSourceId("A", MakeExplicitSourceIdInfoWithSchemaChange(0, MakeSchemaChange(100)));
+        storage.RegisterSourceId("B", MakeExplicitSourceIdInfo(0));
+        TSourceIdWriter batch(ESourceIdFormat::Proto);
+        batch.DeregisterSourceId("B");
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetSchemaChangeToEmit(batch, TRowVersion::Min())->Version, TRowVersion(100, 0));
+
+        batch.RegisterSourceId("C", MakeExplicitSourceIdInfo(0));
+        UNIT_ASSERT(!storage.GetSchemaChangeToEmit(batch, TRowVersion::Min()));
+        batch.RegisterSourceId("C", MakeExplicitSourceIdInfoWithSchemaChange(0, MakeSchemaChange(101)));
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetSchemaChangeToEmit(batch, TRowVersion::Min())->Version, TRowVersion(100, 0));
+        batch.DeregisterSourceId("A");
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetSchemaChangeToEmit(batch, TRowVersion::Min())->Version, TRowVersion(101, 0));
+        batch.DeregisterSourceId("C");
+        UNIT_ASSERT(!storage.GetSchemaChangeToEmit(batch, TRowVersion::Min()));
+
+        storage.DeregisterSourceId("B");
+        batch.Clear();
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetSchemaChangeQuorumVersion(), TRowVersion(100, 0));
+        storage.RegisterSourceId("A", MakeExplicitSourceIdInfo(0));
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetSchemaChangeQuorumVersion(), TRowVersion::Min());
+        UNIT_ASSERT(!storage.GetSchemaChangeToEmit(batch, TRowVersion::Min()));
     }
 
     Y_UNIT_TEST(SchemaChangeProtoRoundtrip) {
@@ -651,37 +682,19 @@ Y_UNIT_TEST_SUITE(TSourceIdTests) {
         UNIT_ASSERT_VALUES_EQUAL(it->second.LastSchemaChange->Data, "payload");
     }
 
-    Y_UNIT_TEST(SchemaChangeDeferredAckInvariants) {
-        // Release eligibility mirrors AnswerCurrentWrites deferred-ACK gating.
-        const auto v1 = MakeSchemaChange(1).Version;
-        const auto v2 = MakeSchemaChange(2).Version;
-        UNIT_ASSERT(!IsSchemaChangeVersionReleased(v2, TRowVersion::Min(), v1));
-        UNIT_ASSERT(IsSchemaChangeVersionReleased(v1, TRowVersion::Min(), v1));
-        UNIT_ASSERT(IsSchemaChangeVersionReleased(v1, v2, TRowVersion::Min())); // LastEmitted wins
-        UNIT_ASSERT(IsSchemaChangeVersionReleased(v2, v2, v1));
+    Y_UNIT_TEST(SchemaChangeCommittedSeqNo) {
+        auto source = MakeExplicitSourceIdInfo(10);
+        source.SeqNo = 41;
+        const TRowVersion v1(1, 0), v2(2, 0);
+        source = source.Updated({v1, "first", 42}, TRowVersion::Min());
+        UNIT_ASSERT_VALUES_EQUAL(source.GetCommittedSeqNo(TRowVersion::Min()), 41);
+        UNIT_ASSERT_VALUES_EQUAL(source.GetCommittedSeqNo(v1), 42);
 
-        // Prefer newer persisted LastSchemaChange when ACK-registering a deferred write.
-        const auto kept = SelectSchemaChangeForAck(MakeSchemaChange(1, "old"), MakeSchemaChange(3, "new"));
-        UNIT_ASSERT_VALUES_EQUAL(kept.Version, MakeSchemaChange(3).Version);
-        UNIT_ASSERT_VALUES_EQUAL(kept.Data, "new");
-        const auto proposed = SelectSchemaChangeForAck(MakeSchemaChange(4, "newer"), MakeSchemaChange(3, "old"));
-        UNIT_ASSERT_VALUES_EQUAL(proposed.Version, MakeSchemaChange(4).Version);
-        UNIT_ASSERT_VALUES_EQUAL(proposed.Data, "newer");
-
-        // SeqNo bump on ACK must not move GetCommittedSchemaChangeVersion (same SC version).
-        TSourceIdStorage storage;
-        storage.RegisterSourceId(TestSourceId(1), MakeExplicitSourceIdInfoWithSchemaChange(10, MakeSchemaChange(5, "v5")));
-        storage.RegisterSourceId(TestSourceId(2), MakeExplicitSourceIdInfoWithSchemaChange(20, MakeSchemaChange(5, "v5")));
-        UNIT_ASSERT_VALUES_EQUAL(storage.GetCommittedSchemaChangeVersion(), MakeSchemaChange(5).Version);
-
-        auto it = storage.GetInMemorySourceIds().find(TestSourceId(1));
-        UNIT_ASSERT_UNEQUAL(it, storage.GetInMemorySourceIds().end());
-        storage.RegisterSourceId(TestSourceId(1), it->second.Updated(
-            /*seqNo=*/42, /*offset=*/10, TInstant::Now(), MakeSchemaChange(5, "v5")));
-        UNIT_ASSERT_VALUES_EQUAL(storage.GetCommittedSchemaChangeVersion(), MakeSchemaChange(5).Version);
-        it = storage.GetInMemorySourceIds().find(TestSourceId(1));
-        UNIT_ASSERT_VALUES_EQUAL(it->second.SeqNo, 42);
-        UNIT_ASSERT_VALUES_EQUAL(it->second.Offset, 10);
+        source = source.Updated({v2, "second", 43}, v1);
+        UNIT_ASSERT_VALUES_EQUAL(source.SeqNo, 42);
+        UNIT_ASSERT_VALUES_EQUAL(source.GetCommittedSeqNo(v1), 42);
+        UNIT_ASSERT_VALUES_EQUAL(source.GetCommittedSeqNo(v2), 43);
+        UNIT_ASSERT_VALUES_EQUAL(source.Offset, 10);
     }
 
 } // TSourceIdTests

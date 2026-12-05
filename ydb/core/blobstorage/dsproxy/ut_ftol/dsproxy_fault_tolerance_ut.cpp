@@ -43,7 +43,44 @@ void RunTest(TBlobStorageGroupType groupType, bool minimum = false, ui32 testPar
     }
 }
 
+namespace {
+
+class TMockRangeBoundsTest : public TFaultToleranceTestBase<TMockRangeBoundsTest> {
+public:
+    using TFaultToleranceTestBase::TFaultToleranceTestBase;
+
+    void RunTestAction() {
+        const auto blob = [](ui32 step) { return TLogoBlobID(1, 1, step, 0, 1, 0); };
+        for (ui32 step : {1u, 4u}) {
+            UNIT_ASSERT_VALUES_EQUAL(PutToVDisk(0, TLogoBlobID(blob(step), 1), "x"), NKikimrProto::OK);
+        }
+        const auto check = [&](ui32 from, ui32 to, const TVector<ui32>& expected) {
+            auto query = TEvBlobStorage::TEvVGet::CreateRangeIndexQuery(Info->GetVDiskId(0), TInstant::Max(),
+                NKikimrBlobStorage::FastRead, TEvBlobStorage::TEvVGet::EFlags::None, Nothing(), blob(from), blob(to));
+            Send(Info->GetActorId(0), query.release());
+            const auto ev = WaitForSpecificEvent<TEvBlobStorage::TEvVGetResult>(&TMockRangeBoundsTest::ProcessUnexpectedEvent);
+            const auto& record = ev->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(record.ResultSize(), expected.size());
+            for (ui32 i = 0; i < expected.size(); ++i) {
+                UNIT_ASSERT_VALUES_EQUAL(LogoBlobIDFromLogoBlobID(record.GetResult(i).GetBlobID()), blob(expected[i]));
+            }
+        };
+        check(2, 3, {});
+        check(3, 2, {});
+        check(4, 4, {4});
+        check(1, 4, {1, 4});
+        check(4, 1, {4, 1});
+    }
+};
+
+} // anonymous namespace
+
 Y_UNIT_TEST_SUITE(TBsProxyFaultToleranceTest) {
+    Y_UNIT_TEST(MockRangeBounds) {
+        RunTest<TMockRangeBoundsTest>(TBlobStorageGroupType::ErasureNone, true);
+    }
+
 
 #define FAULT_TOLERANCE_TEST(ERASURE, T) \
     Y_UNIT_TEST(Check##T##ERASURE) { \

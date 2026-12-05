@@ -266,7 +266,7 @@ Y_UNIT_TEST(ShutdownPreservesStateAndRejectsPoolReturn) {
                     NSessionPool::TSessionPool pool(1);
                     if (closedPool) pool.Drain([](auto&&) { return true; }, true);
                     auto expectRejected = [&] {
-                        const bool returned = pool.ReturnSession(session.get(), false);
+                        const bool returned = pool.ReturnIdleSession(session.get(), false);
                         if (returned) session.release();
                         UNIT_ASSERT(!returned);
                     };
@@ -302,6 +302,7 @@ Y_UNIT_TEST(CloseReasonCommandsAreCompleteAndDeduplicated) {
         {&NSessionPool::NSessionCloseCommands::AttachClosed, "attach_closed"},
         {&NSessionPool::NSessionCloseCommands::TransportError, "transport_error"},
         {&NSessionPool::NSessionCloseCommands::NodeShutdown, "node_shutdown"},
+        {&NSessionPool::NSessionCloseCommands::NodeRemoved, "node_removed"},
         {&NSessionPool::NSessionCloseCommands::SessionShutdown, "session_shutdown"},
         {&NSessionPool::NSessionCloseCommands::BadSession, "bad_session"},
         {&NSessionPool::NSessionCloseCommands::SessionBusy, "session_busy"},
@@ -316,11 +317,11 @@ Y_UNIT_TEST(CloseReasonCommandsAreCompleteAndDeduplicated) {
         command->Execute(session, client.get());
         UNIT_ASSERT(session.GetState() == TKqpSessionCommon::S_BROKEN);
     }
-    UNIT_ASSERT_VALUES_EQUAL(client->CloseMetrics, 10);
+    UNIT_ASSERT_VALUES_EQUAL(client->CloseMetrics, 11);
 
     TKqpSessionCommon standalone("", "", false);
     NSessionPool::NSessionCloseCommands::BadSession.Execute(standalone, client.get());
-    UNIT_ASSERT_VALUES_EQUAL(client->CloseMetrics, 10);
+    UNIT_ASSERT_VALUES_EQUAL(client->CloseMetrics, 11);
     UNIT_ASSERT(!NSessionPool::NSessionCloseCommands::FromStatus(TStatus(EStatus::SESSION_EXPIRED, {})));
 }
 

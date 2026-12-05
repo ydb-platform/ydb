@@ -10,7 +10,6 @@ constexpr auto LONG_POLL_MIN_INTERVAL = std::chrono::milliseconds(250);
 }
 
 class TEndpointPool::TRpcContexts : public std::enable_shared_from_this<TRpcContexts> {
-    using TCallGroup = NYdbGrpc::TEndpointCallGroup;
 public:
     explicit TRpcContexts(IInternalClient& client)
         : Client_(client)
@@ -19,7 +18,7 @@ public:
     void Update(std::vector<TEndpointRecord>& records) {
         std::unordered_set<std::string_view> present;
         std::vector<std::string> removed;
-        std::vector<std::shared_ptr<TCallGroup>> overdue;
+        std::vector<std::stop_source> overdue;
         const auto now = TDeadline::Now();
         const auto deadline = now + TDeadline::SafeDurationCast(Client_.GetEndpointRemovalGracePeriod());
         {
@@ -29,10 +28,10 @@ public:
                 auto& entry = Entries_[record.Endpoint];
                 if (entry.RemoveAt && *entry.RemoveAt <= now) {
                     // The address returned after its deadline, ahead of the timer callback.
-                    overdue.emplace_back(std::exchange(entry.Calls, std::make_shared<TCallGroup>()));
+                    overdue.emplace_back(std::exchange(entry.Calls, std::stop_source{}));
                 }
                 entry.RemoveAt.reset();
-                record.Calls = entry.Calls;
+                record.EndpointStop = entry.Calls.get_token();
             }
             for (auto& [address, entry] : Entries_) {
                 if (!entry.RemoveAt && !present.contains(address)) {
@@ -41,8 +40,8 @@ public:
                 }
             }
         }
-        for (const auto& calls : overdue) {
-            calls->Cancel();
+        for (auto& calls : overdue) {
+            calls.request_stop();
         }
         if (removed.empty()) {
             return;
@@ -51,7 +50,7 @@ public:
             if (!ok) {
                 return;
             }
-            std::vector<std::shared_ptr<TCallGroup>> expired;
+            std::vector<std::stop_source> expired;
             {
                 std::lock_guard guard(self->Mutex_);
                 for (const auto& address : removed) {
@@ -63,8 +62,8 @@ public:
                     }
                 }
             }
-            for (const auto& calls : expired) {
-                calls->Cancel();
+            for (auto& calls : expired) {
+                calls.request_stop();
             }
         };
         const auto delay = std::chrono::ceil<std::chrono::microseconds>(deadline.GetTimePoint() - TDeadline::Clock::now());
@@ -77,7 +76,7 @@ public:
 
 private:
     struct TEntry {
-        std::shared_ptr<TCallGroup> Calls = std::make_shared<TCallGroup>();
+        std::stop_source Calls;
         std::optional<TDeadline> RemoveAt;
     };
     IInternalClient& Client_;

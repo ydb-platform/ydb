@@ -1140,34 +1140,16 @@ TAsyncStatus TTableClient::TImpl::CloseInternal(const TKqpSessionCommon* session
 }
 
 bool TTableClient::TImpl::ReturnSession(TKqpSessionCommon* sessionImpl) {
-    Y_ABORT_UNLESS(sessionImpl->GetState() == TSession::TImpl::S_ACTIVE ||
-            sessionImpl->GetState() == TSession::TImpl::S_IDLE);
-
     if (RequestMigrator_.DoCheckAndMigrate(sessionImpl)) {
         SessionRemovedDueBalancing.Inc();
         return false;
     }
 
-    bool needUpdateCounter = sessionImpl->NeedUpdateActiveCounter();
-    // Also removes NeedUpdateActiveCounter flag
-    if (!sessionImpl->MarkIdle()) {
-        return false;
-    }
-    if (!SessionPool_.ReturnSession(sessionImpl, needUpdateCounter)) {
-        sessionImpl->SetNeedUpdateActiveCounter(needUpdateCounter);
-        return false;
-    }
-    return true;
+    return SessionPool_.ReturnSession(sessionImpl);
 }
 
 void TTableClient::TImpl::DeleteSession(TKqpSessionCommon* sessionImpl) {
-    if (SessionPool_.CheckAndFeedWaiterNewSession(*sessionImpl)) {
-        sessionImpl->SetNeedUpdateActiveCounter(false);
-    }
-
-    if (sessionImpl->NeedUpdateActiveCounter()) {
-        SessionPool_.DecrementActiveCounter();
-    }
+    SessionPool_.OnSessionDeleted(*sessionImpl);
 
     if (!sessionImpl->GetId().empty()) {
         if (!sessionImpl->IsOwnerRemoved()) {

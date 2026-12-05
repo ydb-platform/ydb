@@ -429,34 +429,12 @@ public:
     }
 
     void DeleteSession(TKqpSessionCommon* sessionImpl) override {
-        if (SessionPool_.CheckAndFeedWaiterNewSession(*sessionImpl)) {
-            sessionImpl->SetNeedUpdateActiveCounter(false);
-        }
-
-        if (sessionImpl->NeedUpdateActiveCounter()) {
-            SessionPool_.DecrementActiveCounter();
-        }
-
+        SessionPool_.OnSessionDeleted(*sessionImpl);
         delete sessionImpl;
     }
 
     bool ReturnSession(TKqpSessionCommon* sessionImpl) override {
-        const auto state = sessionImpl->GetState();
-        if (state != TSession::TImpl::S_ACTIVE && state != TSession::TImpl::S_IDLE) {
-            return false;
-        }
-
-        //TODO: Remove this copy-paste from table client
-        bool needUpdateCounter = sessionImpl->NeedUpdateActiveCounter();
-        // Also removes NeedUpdateActiveCounter flag
-        if (!sessionImpl->MarkIdle()) {
-            return false;
-        }
-        if (!SessionPool_.ReturnSession(sessionImpl, needUpdateCounter)) {
-            sessionImpl->SetNeedUpdateActiveCounter(needUpdateCounter);
-            return false;
-        }
-        return true;
+        return SessionPool_.ReturnSession(sessionImpl);
     }
 
     void PessimizeNode(std::uint64_t nodeId) override {

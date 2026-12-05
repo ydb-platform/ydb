@@ -411,11 +411,11 @@ void TGRpcConnectionsImpl::AddPeriodicTask(TPeriodicCb&& cb, TDeadline::Duration
 }
 
 void TGRpcConnectionsImpl::PostToResponseQueue(std::function<void()>&& f) {
-    auto driverScope = DriverScope_;
-    ResponseQueue_->Post([f = std::move(f), driverScope = std::move(driverScope)]() mutable {
-        driverScope->RunGuarded(
-            [&] { auto callback = std::move(f); callback(); },
-            [] {});
+    ResponseQueue_->Post([f = std::exchange(f, nullptr), scope = DriverScope_]() mutable {
+        scope->RunGuarded([&] {
+            auto callback = std::exchange(f, nullptr);
+            callback();
+        }, [] {});
     });
 }
 
@@ -425,9 +425,7 @@ void TGRpcConnectionsImpl::ScheduleDelayedTask(TSimpleCb&& fn, TDeadline deadlin
             return;
         }
 
-        // Enqueue to user pool
-        auto resp = new TSimpleCbResult(std::move(fn));
-        EnqueueResponse(resp);
+        PostToResponseQueue(std::move(fn));
     };
 
     std::shared_ptr<IQueueClientContext> context;
@@ -695,21 +693,6 @@ void TGRpcConnectionsImpl::SetDiscoveryMutator(IDiscoveryMutatorApi::TMutatorCb&
 
 const TLog& TGRpcConnectionsImpl::GetLog() const {
     return Log;
-}
-
-void TGRpcConnectionsImpl::EnqueueResponse(IObjectInQueue* action) {
-    auto driverScope = DriverScope_;
-    ResponseQueue_->Post([action, driverScope = std::move(driverScope)]() {
-        driverScope->RunGuarded(
-            [&] { action->Process(nullptr); },
-            [&] {
-                if (auto* response = dynamic_cast<TQueueResponse*>(action)) {
-                    response->Cancel();
-                } else {
-                    delete action;
-                }
-            });
-    });
 }
 
 void TGRpcConnectionsImpl::StopResponseQueue() {

@@ -113,9 +113,8 @@ private:
     public:
         TWaitersQueue(std::uint32_t maxQueueSize);
 
-        // returns true and gets ownership if queue size less than limit
-        // otherwise returns false and doesn't not touch ctx
-        IGetSessionCtx* TryPush(std::unique_ptr<IGetSessionCtx>& p);
+        // On success the queue owns the request and schedules its deadline cleanup.
+        bool TryPush(std::unique_ptr<IGetSessionCtx>& ctx);
         std::unique_ptr<IGetSessionCtx> TryGet();
         void GetOld(TDeadline deadline, std::vector<std::unique_ptr<IGetSessionCtx>>& oldWaiters);
         std::uint32_t Size() const;
@@ -132,12 +131,9 @@ public:
     // Extracts session from pool or creates new one ising given ctx
     void GetSession(std::unique_ptr<IGetSessionCtx> ctx);
 
-    // Returns true if session returned to pool successfully
-    bool ReturnSession(TKqpSessionCommon* impl, bool active);
-
-    // Returns trun if has waiter and scheduled to create new session
-    // too feed it
-    bool CheckAndFeedWaiterNewSession(const TKqpSessionCommon& session);
+    bool ReturnSession(TKqpSessionCommon* impl);
+    bool ReturnIdleSession(TKqpSessionCommon* impl, bool active);
+    void OnSessionDeleted(TKqpSessionCommon& session);
 
     void ClearOldWaiters();
     void RemoveSessionsOnMissingNodes(std::shared_ptr<ISessionClient> client);
@@ -146,8 +142,6 @@ public:
     std::int64_t GetActiveSessions() const;
     std::int64_t GetActiveSessionsLimit() const;
     std::int64_t GetCurrentPoolSize() const;
-    void DecrementActiveCounter();
-    void IncrementActiveCounterUnsafe();
 
     void Drain(std::function<bool(std::unique_ptr<TKqpSessionCommon>&&)> cb, bool close);
     void SetStatCollector(NSdkStats::TStatCollector::TSessionPoolStatCollector collector);

@@ -94,9 +94,7 @@ private:
     std::atomic<IServerCloseHandler*> CloseHandler_;
     // Indicate session was in active state, but state was changed
     // (need to decrement active session counter)
-    // TODO: suboptimal because need lock for atomic change from interceptor
-    // Rewrite with bit field
-    bool NeedUpdateActiveCounter_;
+    std::atomic<bool> NeedUpdateActiveCounter_;
 };
 
 } // namespace NYdb

@@ -147,6 +147,30 @@ struct TProcessorFixture {
 
 } // anonymous namespace
 
+Y_UNIT_TEST_SUITE(UnaryProcessorTests) {
+    Y_UNIT_TEST(SimpleAndAdvancedCallbacksCompleteOnce) {
+        using TSimple = TSimpleRequestProcessor<TTestStub, grpc::ByteBuffer, grpc::ByteBuffer>;
+        using TAdvanced = TAdvancedRequestProcessor<TTestStub, grpc::ByteBuffer, grpc::ByteBuffer>;
+        for (const bool ok : {false, true}) {
+            int simpleCalls = 0, advancedCalls = 0;
+            {
+                auto simple = MakeIntrusive<TSimple>([&](TGrpcStatus&& status, grpc::ByteBuffer&&) {
+                    UNIT_ASSERT_VALUES_EQUAL(status.Ok(), ok);
+                    ++simpleCalls;
+                });
+                auto advanced = MakeIntrusive<TAdvanced>([&](const grpc::ClientContext&, TGrpcStatus&& status, grpc::ByteBuffer&&) {
+                    UNIT_ASSERT_VALUES_EQUAL(status.Ok(), ok);
+                    ++advancedCalls;
+                });
+                simple->Execute(ok);
+                advanced->Execute(ok);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(simpleCalls, 1);
+            UNIT_ASSERT_VALUES_EQUAL(advancedCalls, 1);
+        }
+    }
+}
+
 Y_UNIT_TEST_SUITE(StreamWriteTests) {
     Y_UNIT_TEST(DroppedRequestsAreReleasedBeforeCallbacks) {
         TServiceConnection<TTestStub>::CheckDroppedWriteLifetime(false);

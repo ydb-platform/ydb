@@ -122,54 +122,17 @@ grpc_socket_mutator_vtable TGRpcSocketMutator::VTable =
     };
 #endif
 
-void TEndpointCallGroup::Register(const TGRpcRequestProcessorCommon* call, const IQueueClientContextPtr& context) {
-    {
-        std::lock_guard guard(Mutex_);
-        if (!Cancelled_) {
-            Calls_.emplace(call, context);
-            return;
-        }
-    }
-    // Discovery may expire the group between endpoint selection and dispatch.
-    context->Cancel();
-}
-
-void TEndpointCallGroup::Forget(const TGRpcRequestProcessorCommon* call) {
-    std::lock_guard guard(Mutex_);
-    Calls_.erase(call);
-}
-
-void TEndpointCallGroup::Cancel() {
-    decltype(Calls_) calls;
-    {
-        std::lock_guard guard(Mutex_);
-        Cancelled_ = true;
-        calls.swap(Calls_);
-    }
-    for (const auto& [call, weak] : calls) {
-        if (auto context = weak.lock()) {
-            context->Cancel();
-        }
-    }
-}
-
-TGRpcRequestProcessorCommon::~TGRpcRequestProcessorCommon() {
-    if (EndpointCalls_) {
-        EndpointCalls_->Forget(this);
-    }
-}
-
-IQueueClientContextPtr TGRpcRequestProcessorCommon::CreateCallContext(IQueueClientContextProvider* provider) {
+IQueueClientContextPtr TGRpcRequestProcessorCommon::CreateCallContext(IQueueClientContextProvider* provider, const TCallMeta& meta) {
+    ApplyMeta(meta);
     CallbackGuardFactory_ = provider->GetCallbackGuardFactory();
     auto call = provider->CreateContext();
-    if (call && EndpointCalls_) {
-        EndpointCalls_->Register(this, call);
+    if (call && meta.EndpointStop.stop_possible()) {
+        EndpointStop_.emplace(meta.EndpointStop, TCancelCall{call});
     }
     return call;
 }
 
-void TGRpcRequestProcessorCommon::ApplyMeta(const TCallMeta& meta, const std::shared_ptr<TEndpointCallGroup>& calls) {
-    EndpointCalls_ = calls;
+void TGRpcRequestProcessorCommon::ApplyMeta(const TCallMeta& meta) {
     for (const auto& rec : meta.Aux) {
         Context.AddMetadata(NYdb::TStringType{rec.first}, NYdb::TStringType{rec.second});
     }

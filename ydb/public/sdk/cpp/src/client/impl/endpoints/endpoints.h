@@ -3,14 +3,11 @@
 #include <atomic>
 #include <memory>
 #include <shared_mutex>
+#include <stop_token>
 #include <unordered_map>
 #include <vector>
 #include <string>
 #include <ydb/public/sdk/cpp/src/client/impl/stats/stats.h>
-
-namespace NYdbGrpc::inline Dev {
-class TEndpointCallGroup;
-}
 
 namespace NYdb::inline Dev {
 
@@ -20,7 +17,7 @@ struct TEndpointRecord {
     std::string SslTargetNameOverride;
     std::uint64_t NodeId = 0;
     std::string Location;
-    std::shared_ptr<NYdbGrpc::TEndpointCallGroup> Calls;
+    std::stop_token EndpointStop;
 
     TEndpointRecord()
         : Endpoint()

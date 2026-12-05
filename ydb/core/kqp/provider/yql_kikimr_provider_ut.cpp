@@ -82,6 +82,24 @@ size_t CountOccurrences(TStringBuf text, TStringBuf needle) {
     return count;
 }
 
+bool HasTopLevelIssue(const TIssues& issues, TStringBuf message) {
+    for (const auto& issue : issues) {
+        if (issue.GetMessage() == message) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool HasTopLevelIssueCode(const TIssues& issues, ui32 code) {
+    for (const auto& issue : issues) {
+        if (issue.GetCode() == code) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(KikimrProvider) {
@@ -123,8 +141,7 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
         UNIT_ASSERT_C(query.find("11ul") < query.find("AsList"), query);
 
         TExprContext ctx;
-        NKikimr::NKqp::TKqpTranslationSettingsBuilder settings(
-            EKikimrQueryType::Query, "/Root", query, config->GetYqlBindingsMode(), nullptr);
+        NKikimr::NKqp::TKqpTranslationSettingsBuilder settings(EKikimrQueryType::Query, "/Root", query, config->GetYqlBindingsMode(), nullptr);
         settings.SetFromConfig(*config);
 
         auto lambdas = CompileDefaultExprs(query, columnNames, ctx, settings, modules);
@@ -138,6 +155,32 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
         }
     }
 
+    Y_UNIT_TEST(SuccessfulDefaultBatchKeepsTranslationWarningsAtTopLevel) {
+        auto config = MakeIntrusive<TKikimrConfiguration>();
+        IModuleResolver::TPtr modules;
+
+        const TVector<TString> expressions = {"YQL::RandomNumber()", "1ul"};
+        const TVector<TString> columnNames = {"random_default", "literal_default"};
+        const TString query = AssembleDefaultQuery(expressions);
+
+        TExprContext ctx;
+        NKikimr::NKqp::TKqpTranslationSettingsBuilder settings(EKikimrQueryType::Query, "/Root", query, config->GetYqlBindingsMode(), nullptr);
+        settings.SetFromConfig(*config);
+
+        {
+            TIssueScopeGuard typeAnnotationScope(ctx.IssueManager, [] {
+                auto issue = MakeIntrusive<TIssue>("Type annotation");
+                issue->SetCode(TIssuesIds::CORE_TYPE_ANN, TSeverityIds::S_ERROR);
+                return issue;
+            });
+            UNIT_ASSERT(CompileDefaultExprs(query, columnNames, ctx, settings, modules));
+        }
+
+        const auto issues = ctx.IssueManager.GetIssues();
+        UNIT_ASSERT_C(HasTopLevelIssueCode(issues, TIssuesIds::YQL_S_EXPRESSIONS_CALL), issues.ToString());
+        UNIT_ASSERT_C(!HasTopLevelIssueCode(issues, TIssuesIds::CORE_TYPE_ANN), issues.ToString());
+    }
+
     Y_UNIT_TEST(SingleDefaultExpressionUsesScalarCompilation) {
         auto config = MakeIntrusive<TKikimrConfiguration>();
         IModuleResolver::TPtr modules;
@@ -148,14 +191,106 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
         UNIT_ASSERT_VALUES_EQUAL(query, "SELECT RandomNumber(1) * 0ul + 11ul;");
 
         TExprContext ctx;
-        NKikimr::NKqp::TKqpTranslationSettingsBuilder settings(
-            EKikimrQueryType::Query, "/Root", query, config->GetYqlBindingsMode(), nullptr);
+        NKikimr::NKqp::TKqpTranslationSettingsBuilder settings(EKikimrQueryType::Query, "/Root", query, config->GetYqlBindingsMode(), nullptr);
         settings.SetFromConfig(*config);
 
         auto lambdas = CompileDefaultExprs(query, columnNames, ctx, settings, modules);
         UNIT_ASSERT_C(lambdas, ctx.IssueManager.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(lambdas->size(), 1);
         UNIT_ASSERT(!lambdas->front()->Tail().IsList());
+    }
+
+    Y_UNIT_TEST(DefaultExpressionBatchPreservesCompilerError) {
+        auto config = MakeIntrusive<TKikimrConfiguration>();
+        IModuleResolver::TPtr modules;
+
+        const TVector<TString> expressions = {"1ul", "unknown_default_value"};
+        const TVector<TString> columnNames = {"valid_default", "broken_default"};
+        const TString query = AssembleDefaultQuery(expressions);
+
+        TExprContext ctx;
+        NKikimr::NKqp::TKqpTranslationSettingsBuilder settings(EKikimrQueryType::Query, "/Root", query, config->GetYqlBindingsMode(), nullptr);
+        settings.SetFromConfig(*config);
+
+        {
+            TIssueScopeGuard typeAnnotationScope(ctx.IssueManager, [] {
+                auto issue = MakeIntrusive<TIssue>("Type annotation");
+                issue->SetCode(TIssuesIds::CORE_TYPE_ANN, TSeverityIds::S_ERROR);
+                return issue;
+            });
+            UNIT_ASSERT(!CompileDefaultExprs(query, columnNames, ctx, settings, modules));
+        }
+
+        const auto issues = ctx.IssueManager.GetIssues();
+        UNIT_ASSERT_C(HasTopLevelIssue(issues, "Column references are not allowed without FROM"), issues.ToString());
+        UNIT_ASSERT_C(HasTopLevelIssue(issues, "Column reference 'unknown_default_value'"), issues.ToString());
+        UNIT_ASSERT_C(!HasTopLevelIssueCode(issues, TIssuesIds::CORE_TYPE_ANN), issues.ToString());
+        UNIT_ASSERT_C(!issues.ToString().Contains("Failed to compile DEFAULT expressions"), issues.ToString());
+        UNIT_ASSERT_C(!issues.ToString().Contains("broken_default"), issues.ToString());
+    }
+
+    Y_UNIT_TEST(DefaultExpressionBatchPreservesCompilerErrorWithMultipleInvalidDefaults) {
+        auto config = MakeIntrusive<TKikimrConfiguration>();
+        IModuleResolver::TPtr modules;
+
+        const TVector<TString> expressions = {"unknown_first", "unknown_second"};
+        const TVector<TString> columnNames = {"first_default", "second_default"};
+        const TString query = AssembleDefaultQuery(expressions);
+
+        TExprContext ctx;
+        NKikimr::NKqp::TKqpTranslationSettingsBuilder settings(EKikimrQueryType::Query, "/Root", query, config->GetYqlBindingsMode(), nullptr);
+        settings.SetFromConfig(*config);
+
+        UNIT_ASSERT(!CompileDefaultExprs(query, columnNames, ctx, settings, modules));
+        const auto issues = ctx.IssueManager.GetIssues();
+        UNIT_ASSERT_C(HasTopLevelIssue(issues, "Column references are not allowed without FROM"), issues.ToString());
+        UNIT_ASSERT_C(HasTopLevelIssue(issues, "Column reference 'unknown_first'"), issues.ToString());
+        UNIT_ASSERT_C(!issues.ToString().Contains("Failed to compile DEFAULT expressions"), issues.ToString());
+        UNIT_ASSERT_C(!issues.ToString().Contains("first_default"), issues.ToString());
+        UNIT_ASSERT_C(!issues.ToString().Contains("second_default"), issues.ToString());
+    }
+
+    Y_UNIT_TEST(DefaultExpressionBatchCompileFailureHonorsExhaustedIssueLimit) {
+        auto config = MakeIntrusive<TKikimrConfiguration>();
+        IModuleResolver::TPtr modules;
+
+        const TVector<TString> expressions = {"1ul", "unknown_default_value"};
+        const TVector<TString> columnNames = {"valid_default", "broken_default"};
+        const TString query = AssembleDefaultQuery(expressions);
+
+        TExprContext ctx;
+        ctx.IssueManager.SetIssueCountLimit(1);
+        ctx.AddError(TIssue("preexisting error"));
+        NKikimr::NKqp::TKqpTranslationSettingsBuilder settings(EKikimrQueryType::Query, "/Root", query, config->GetYqlBindingsMode(), nullptr);
+        settings.SetFromConfig(*config);
+
+        UNIT_ASSERT(!CompileDefaultExprs(query, columnNames, ctx, settings, modules));
+        const auto issues = ctx.IssueManager.GetIssues();
+        UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), "preexisting error");
+        UNIT_ASSERT_C(!HasTopLevelIssue(issues, "Failed to compile the DEFAULT expression of column broken_default"), issues.ToString());
+        UNIT_ASSERT_C(!HasTopLevelIssue(issues, "Failed to compile DEFAULT expressions"), issues.ToString());
+    }
+
+    Y_UNIT_TEST(DefaultExpressionBatchWarningHonorsExhaustedIssueLimit) {
+        auto config = MakeIntrusive<TKikimrConfiguration>();
+        IModuleResolver::TPtr modules;
+
+        const TVector<TString> expressions = {"YQL::RandomNumber()", "unknown_default_value"};
+        const TVector<TString> columnNames = {"warning_default", "broken_default"};
+        const TString query = AssembleDefaultQuery(expressions);
+
+        TExprContext ctx;
+        ctx.IssueManager.SetIssueCountLimit(1);
+        ctx.AddError(TIssue("preexisting error"));
+        NKikimr::NKqp::TKqpTranslationSettingsBuilder settings(EKikimrQueryType::Query, "/Root", query, config->GetYqlBindingsMode(), nullptr);
+        settings.SetFromConfig(*config);
+
+        UNIT_ASSERT(!CompileDefaultExprs(query, columnNames, ctx, settings, modules));
+        const auto issues = ctx.IssueManager.GetIssues();
+        UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), "preexisting error");
+        UNIT_ASSERT_C(HasTopLevelIssueCode(issues, TIssuesIds::YQL_S_EXPRESSIONS_CALL), issues.ToString());
+        UNIT_ASSERT_C(!HasTopLevelIssue(issues, "Failed to compile the DEFAULT expression of column broken_default"), issues.ToString());
+        UNIT_ASSERT_C(!HasTopLevelIssue(issues, "Failed to compile DEFAULT expressions"), issues.ToString());
     }
 
     Y_UNIT_TEST(GeneratedExpressionBatchCompilesInProjectionOrder) {

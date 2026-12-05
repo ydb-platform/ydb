@@ -100,7 +100,27 @@ namespace {
 
 using namespace NNodes;
 
-TExprNode::TPtr CompileText(const TString& sqlText, TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder,
+bool HasError(const TIssues& issues) {
+    for (const auto& issue : issues) {
+        if (issue.GetSeverity() <= TSeverityIds::S_ERROR) {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct TCompileTextResult {
+    TExprNode::TPtr QueryGraph;
+    bool CompilerProducedError = false;
+};
+
+TCompileTextResult FailedCompile(bool compilerProducedError) {
+    return {
+        .CompilerProducedError = compilerProducedError,
+    };
+}
+
+TCompileTextResult CompileText(const TString& sqlText, TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder,
     const IModuleResolver::TPtr& moduleResolver)
 {
     auto translationSettings = settingsBuilder.Build(ctx);
@@ -111,17 +131,20 @@ TExprNode::TPtr CompileText(const TString& sqlText, TExprContext& ctx, NKikimr::
         nullptr);
 
     auto queryAst = NSQLTranslation::SqlToYql(translators, sqlText, translationSettings);
+    const bool compilerProducedError = HasError(queryAst.Issues);
     ctx.IssueManager.AddIssues(queryAst.Issues);
     if (!queryAst.IsOk()) {
-        return nullptr;
+        return FailedCompile(compilerProducedError);
     }
 
     TExprNode::TPtr queryGraph;
     if (!CompileExpr(*queryAst.Root, queryGraph, ctx, moduleResolver.get(), nullptr)) {
-        return nullptr;
+        return FailedCompile(true);
     }
 
-    return queryGraph;
+    return {
+        .QueryGraph = std::move(queryGraph),
+    };
 }
 
 const THashSet<TStringBuf>& NonRowCallables() {
@@ -311,6 +334,7 @@ struct TDiagnostics {
     TString Subject;
     TString CompileFailure;
     TStringBuf Scope;
+    bool PreserveCompilerErrors = false;
 };
 
 enum class EColumnExpressionKind {
@@ -351,6 +375,7 @@ TDiagnostics BatchDiagnostics(EColumnExpressionKind kind) {
         .Subject = "DEFAULT expression batch",
         .CompileFailure = "Failed to compile DEFAULT expressions",
         .Scope = "must not depend on table data",
+        .PreserveCompilerErrors = true,
     };
 }
 
@@ -401,14 +426,16 @@ bool EmitOutOfRowError(const TGeneratedFindings& findings, bool readsDataIsSubqu
 // Compiles `SELECT <expr> [FROM <source>];` down to the projection lambda and rejects
 // everything that is not a scalar expression over the row
 TExprNode::TPtr CompileScalarExpr(const TString& sqlText, const TDiagnostics& diagnostics, EColumnExpressionKind kind,
-    TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder,
-    const IModuleResolver::TPtr& moduleResolver)
+    TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver)
 {
-    auto queryGraph = CompileText(sqlText, ctx, settingsBuilder, moduleResolver);
-    if (!queryGraph) {
-        ctx.AddError(TIssue(diagnostics.CompileFailure));
+    auto compilation = CompileText(sqlText, ctx, settingsBuilder, moduleResolver);
+    if (!compilation.QueryGraph) {
+        if (!diagnostics.PreserveCompilerErrors || !compilation.CompilerProducedError) {
+            ctx.AddError(TIssue(diagnostics.CompileFailure));
+        }
         return nullptr;
     }
+    auto queryGraph = std::move(compilation.QueryGraph);
 
     const bool isGenerated = IsGenerated(kind);
     const ui32 expectedReads = isGenerated ? 1 : 0;
@@ -619,8 +646,8 @@ TExprNode::TPtr CompileDefaultExpr(const TString& sqlText, const TString& column
     return lambda;
 }
 
-TMaybe<TVector<TExprNode::TPtr>> CompileDefaultExprs(const TString& sqlText, TConstArrayRef<TString> columnNames,
-    TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver)
+TMaybe<TVector<TExprNode::TPtr>> CompileDefaultExprs(const TString& sqlText, TConstArrayRef<TString> columnNames, TExprContext& ctx,
+    NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver)
 {
     auto lambdas = CompileExpressionBatch(sqlText, columnNames, EColumnExpressionKind::Default, ctx, settingsBuilder, moduleResolver);
     if (!lambdas) {

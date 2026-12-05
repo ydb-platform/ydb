@@ -1222,10 +1222,18 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         appConfig.MutableFeatureFlags()->SetDisablePgCompatibility(false);
         TTestFixture fixture(TKikimrSettings(appConfig).SetWithSampleTables(false));
         const TString expression = TStringBuilder() << "COALESCE(FromPg(ToPg(CAST(" << DefaultExpr << " AS Int32))), 0)";
-        fixture.Exec(DefaultExprDDL(TStringBuilder() << "v Int32 DEFAULT " << expression));
+        fixture.Exec(TStringBuilder() << R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL,
+                v Int32 DEFAULT )" << expression << R"(,
+                w Int32 DEFAULT )" << expression << R"(,
+                PRIMARY KEY (k)
+            );
+        )");
         AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "v"), expression);
+        AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "w"), expression);
         fixture.Exec("INSERT INTO TestTable (k) VALUES (1);");
-        fixture.Check("SELECT k, v FROM TestTable;", "[[1;[42]]]");
+        fixture.Check("SELECT k, v, w FROM TestTable;", "[[1;[42];[42]]]");
 
         auto& runtime = *fixture.Runner().GetTestServer().GetRuntime();
         for (ui32 node = 0; node < runtime.GetNodeCount(); ++node) {
@@ -1234,10 +1242,15 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             runtime.GetAppData(node).UpdateRuntimeFlags(flags);
         }
         fixture.RestartSchemeShard("/Root/TestTable");
-        fixture.Rejects("INSERT INTO TestTable (k) VALUES (2);", "PostgreSQL compatibility is disabled");
-        fixture.Exec("INSERT INTO TestTable (k, v) VALUES (2, 7);");
-        fixture.Check("SELECT k, v FROM TestTable ORDER BY k;", "[[1;[42]];[2;[7]]]");
+        for (const TStringBuf operation : {"INSERT", "UPSERT"}) {
+            const TString query = TStringBuilder() << operation << " INTO TestTable (k) VALUES (2);";
+            const TString issues = fixture.Rejects(query, "PostgreSQL compatibility is disabled");
+            UNIT_ASSERT_C(!issues.Contains("Failed to compile DEFAULT expressions"), issues);
+        }
+        fixture.Exec("INSERT INTO TestTable (k, v, w) VALUES (2, 7, 8);");
+        fixture.Check("SELECT k, v, w FROM TestTable ORDER BY k;", "[[1;[42];[42]];[2;[7];[8]]]");
         AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "v"), expression);
+        AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "w"), expression);
     }
 
     Y_UNIT_TEST(FeatureFlagDisabledPreservesLiteralDefaultsAndWrites) {

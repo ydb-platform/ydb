@@ -146,6 +146,16 @@ private:
     bool SkipStoragePoolConversion = false;
 };
 
+class TCommandBridgeSetBackupCredentials : public TYdbCommand {
+public:
+    explicit TCommandBridgeSetBackupCredentials(bool allowEmptyDatabase);
+    void Config(TConfig& config) override;
+    int Run(TConfig& config) override;
+
+private:
+    bool AllowEmptyDatabase;
+};
+
 class TCommandBridgeProvisionPile : public TYdbCommand {
 public:
     TCommandBridgeProvisionPile(bool allowEmptyDatabase);

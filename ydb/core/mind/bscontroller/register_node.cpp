@@ -257,6 +257,7 @@ public:
         Self->ProcessVDiskStatus(record.GetVDiskStatus());
 
         // the node resubscribes to database space state after every registration
+        Self->GetNode(nodeId).BackupCredentialRefs.clear();
         Self->DatabaseSpace.UnsubscribeNode(nodeId);
 
         Response = std::make_unique<TEvBlobStorage::TEvControllerNodeServiceSetUpdate>(NKikimrProto::OK, nodeId);
@@ -647,6 +648,7 @@ void TBlobStorageController::OnWardenDisconnected(TNodeId nodeId, TActorId serve
     node.ConnectedServerId = {};
     node.InterconnectSessionId = {};
     node.Registered = false;
+    node.BackupCredentialRefs.clear();
     DatabaseSpace.UnsubscribeNode(nodeId);
     OnStandbyWriterLost(nodeId);
 

@@ -91,6 +91,7 @@ public:
     std::atomic<size_t> ModeCalls{0};
     std::atomic<size_t> JoinCalls{0};
     std::atomic<size_t> ProvisionCalls{0};
+    std::atomic<size_t> BackupCredentialsCalls{0};
     std::atomic<size_t> DestroyCalls{0};
     std::atomic<size_t> RollbackCalls{0};
     std::atomic<bool> SkipBscValidation{false};
@@ -150,6 +151,15 @@ public:
                   request->updates(0).pile_name() == "secondary" &&
                   request->updates(0).state() == Ydb::Bridge::PileState::NOT_SYNCHRONIZED,
                   "Joining must mark the requested pile as not synchronized");
+        return ReplySuccess(context, response);
+    }
+
+    grpc::Status SetBackupCredentials(grpc::ServerContext* context, const Ydb::Bridge::SetBackupCredentialsRequest* request,
+            Ydb::Bridge::SetBackupCredentialsResponse* response) override {
+        ++BackupCredentialsCalls;
+        CHECK_EXP(request->pile_name() == "archive", "Backup credentials must target the named pile");
+        CHECK_EXP(request->access_key() == "test-access" && request->secret_key() == "test-secret",
+            "The credential pair must reach the service");
         return ReplySuccess(context, response);
     }
 
@@ -1152,4 +1162,18 @@ Y_UNIT_TEST_SUITE(BridgeCli) {
         UNIT_ASSERT_VALUES_EQUAL(service.ClusterCalls.load(), 3);
         UNIT_ASSERT_VALUES_EQUAL(service.LegacyRollbackStatus.Calls.load(), 3);
     }
+    Y_UNIT_TEST_F(BackupCredentialsAreReadFromStdin, TBridgeCliFixture) {
+        const TList<TString> args{"-e", GetEndpoint(), "-d", GetDatabase(), "-y", "admin", "cluster", "bridge",
+            "set-backup-credentials", "archive", "--from-stdin"};
+        const THashMap<TString, TString> env{{"YDB_TOKEN", "bridge-admin-token"}};
+        const auto output = RunCliWithInput(args, R"({"access_key":"test-access","secret_key":"test-secret"})", env);
+        UNIT_ASSERT_VALUES_EQUAL(output, "Backup pile credentials updated.\n");
+        for (const char* invalid : {"test-secret", R"({"access_key":"test-access"})",
+                R"({"access_key":"test-access","secret_key":""})"}) {
+            ExpectFail();
+            UNIT_ASSERT(RunCliWithInput(args, invalid, env).empty());
+        }
+        UNIT_ASSERT_VALUES_EQUAL(Service<TBridgeService>().BackupCredentialsCalls.load(), 1);
+    }
+
 }

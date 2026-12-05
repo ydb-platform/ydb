@@ -194,6 +194,8 @@ STATEFN(TNodeWarden::StateOnline) {
         hFunc(TEvGroupStatReport, Handle);
 
         hFunc(TEvBlobStorage::TEvControllerNodeServiceSetUpdate, Handle);
+        hFunc(TEvBlobStorage::TEvControllerBackupCredentials, Handle);
+        hFunc(TEvBlobStorage::TEvControllerBackupCredentialsChanged, Handle);
         hFunc(TEvBlobStorage::TEvUpdateGroupInfo, Handle);
         hFunc(TEvBlobStorage::TEvControllerUpdateDiskStatus, Handle);
         hFunc(TEvBlobStorage::TEvControllerGroupMetricsExchange, Handle);
@@ -1135,8 +1137,11 @@ void TNodeWarden::Handle(TEvBlobStorage::TEvControllerNodeServiceSetUpdate::TPtr
         InstanceId.emplace(record.GetInstanceId());
     }
 
-    if (record.GetComprehensive() && !RegisteredAtController) { // this is the response to RegisterNode
-        OnRegisteredAtController();
+    if (record.GetComprehensive() && !RegisteredController) { // this is the response to RegisterNode
+        OnRegisteredAtController(ev->Sender);
+        for (auto& [tabletId, rec] : BlobDepotS3Routers) {
+            RequestBackupCredentials(tabletId, rec);
+        }
     }
 
     if (record.HasServiceSet() || record.GetComprehensive()) {

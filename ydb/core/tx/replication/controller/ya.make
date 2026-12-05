@@ -45,6 +45,8 @@ SRCS(
     partition_split_merge_transitions.cpp
     private_events.cpp
     replication.cpp
+    schema_sync.cpp
+    schema_sync_reporter.cpp
     resource_id_resolver.cpp
     dst_schema_changer.cpp
     secret_resolver.cpp
@@ -52,6 +54,7 @@ SRCS(
     stream_consumer_remover.cpp
     stream_creator.cpp
     stream_remover.cpp
+    schema_poller.cpp
     sys_params.cpp
     target_base.cpp
     target_discoverer.cpp
@@ -76,6 +79,7 @@ SRCS(
     tx_index_build.cpp
     tx_init.cpp
     tx_schema_change.cpp
+    tx_schema_sync_round.cpp
     tx_init_schema.cpp
     tx_resolve_resource_id_result.cpp
     tx_resolve_secret_result.cpp
@@ -94,6 +98,7 @@ RECURSE_FOR_TESTS(
     ut_dst_creator
     ut_replication
     ut_schema_change
+    ut_schema_sync
     ut_stream_creator
     ut_target_discoverer
     ut_worker_lifecycle

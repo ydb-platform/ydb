@@ -2,6 +2,7 @@
 #include "public_events.h"
 #include "dst_alterer.h"
 #include "dst_remover.h"
+#include "mirror_reader_factory_ut.h"
 #include "stream_remover.h"
 #include "topic_mirror.h"
 
@@ -33,102 +34,6 @@
 namespace NKikimr::NReplication::NController {
 namespace {
 using namespace NTestHelpers;
-
-class TMirrorReaderFactory : public NPQ::TPersQueueMirrorReaderFactory {
-    class TReadSession final: public NYdb::NTopic::IReadSession {
-        using TEvent = NYdb::NTopic::TReadSessionEvent::TEvent;
-        using TSettings = NYdb::NTopic::TReadSessionGetEventSettings;
-
-    public:
-        TReadSession(const TMirrorReaderFactory& factory, ui32 partition, std::shared_ptr<NYdb::NTopic::IReadSession> session)
-            : Factory(factory)
-            , Partition(partition)
-            , Session(std::move(session))
-        {}
-
-        NThreading::TFuture<void> WaitEvent() override {
-            TGuard<TMutex> guard(Factory.Mutex);
-            if (Factory.IsPaused(Partition)) {
-                return Factory.Resumed.GetFuture();
-            }
-            return Session->WaitEvent();
-        }
-
-        std::optional<TEvent> GetEvent(bool block, size_t maxByteSize) override {
-            TGuard<TMutex> guard(Factory.Mutex);
-            if (Factory.IsPaused(Partition)) {
-                return std::nullopt;
-            }
-            return Session->GetEvent(block, maxByteSize);
-        }
-
-        std::optional<TEvent> GetEvent(const TSettings& settings) override {
-            return Session->GetEvent(settings);
-        }
-
-        std::vector<TEvent> GetEvents(bool block, std::optional<size_t> maxEventsCount, size_t maxByteSize) override {
-            return Session->GetEvents(block, maxEventsCount, maxByteSize);
-        }
-
-        std::vector<TEvent> GetEvents(const TSettings& settings) override {
-            return Session->GetEvents(settings);
-        }
-
-        bool Close(TDuration timeout) override {
-            return Session->Close(timeout);
-        }
-
-        NYdb::NTopic::TReaderCounters::TPtr GetCounters() const override {
-            return Session->GetCounters();
-        }
-
-        std::string GetSessionId() const override {
-            return Session->GetSessionId();
-        }
-
-    private:
-        const TMirrorReaderFactory& Factory;
-        const ui32 Partition;
-        std::shared_ptr<NYdb::NTopic::IReadSession> Session;
-    };
-
-public:
-    std::shared_ptr<NYdb::NTopic::IReadSession> GetReadSession(
-            const NKikimrPQ::TMirrorPartitionConfig& config, ui32 partition,
-            std::shared_ptr<NYdb::ICredentialsProviderFactory> credentials,
-            ui64 maxMemoryUsageBytes, TMaybe<TLog> logger = Nothing()) const override
-    {
-        return std::make_shared<TReadSession>(*this, partition, TPersQueueMirrorReaderFactory::GetReadSession(
-            config, partition, std::move(credentials), maxMemoryUsageBytes, std::move(logger)));
-    }
-
-    void Pause(std::optional<ui32> partition = std::nullopt) {
-        TGuard<TMutex> guard(Mutex);
-        UNIT_ASSERT(!Resumed.Initialized());
-        PausedPartition = partition;
-        Resumed = NThreading::NewPromise<void>();
-    }
-
-    void Resume() {
-        NThreading::TPromise<void> resumed;
-        {
-            TGuard<TMutex> guard(Mutex);
-            resumed = std::exchange(Resumed, {});
-        }
-        if (resumed.Initialized()) {
-            resumed.SetValue();
-        }
-    }
-
-private:
-    bool IsPaused(ui32 partition) const {
-        return Resumed.Initialized() && (!PausedPartition || *PausedPartition == partition);
-    }
-
-    mutable TMutex Mutex;
-    std::optional<ui32> PausedPartition;
-    NThreading::TPromise<void> Resumed;
-};
 
 class TTopicMirroringFixture {
     static constexpr const char* Consumer = "application";
@@ -179,7 +84,7 @@ public:
         Deferred,
     };
 
-    // The simulated runtime installs a process-wide clock, so the DONE test uses one cluster.
+    // The simulated runtime installs a process-wide clock, so simulated tests use one cluster.
     explicit TTopicMirroringFixture(const TString& sourceHost = "localhost", bool stopBeforeCreateResult = false,
             TMirrorReaderFactory* mirrorReaderFactory = nullptr, const TString& sourceWriteMode = {},
             EStart start = EStart::Immediate, ui32 partitionCount = 1)
@@ -689,6 +594,84 @@ private:
 };
 
 Y_UNIT_TEST_SUITE(TopicMirroring) {
+    Y_UNIT_TEST(CreatesAllRootsAfterSourceMinimumDecreased) {
+        // Use the fixture's single-cluster simulated mode so the proposal observer is invoked.
+        TTopicMirroringFixture test("localhost", true, nullptr, {},
+            TTopicMirroringFixture::EStart::Deferred, 3);
+        NYdb::NTopic::TTopicClient sourceClient(test.Source.GetDriver());
+
+        NYdb::NTopic::TAlterTopicSettings enable;
+        enable.BeginAlterPartitioningSettings()
+            .MinActivePartitions(3)
+            .MaxActivePartitions(8)
+            .BeginAlterAutoPartitioningSettings()
+                .Strategy(NYdb::NTopic::EAutoPartitioningStrategy::ScaleUp)
+            .EndAlterAutoPartitioningSettings()
+        .EndAlterTopicPartitioningSettings();
+        const auto enabled = test.Source.RunCall([&] {
+            return sourceClient.AlterTopic("/Root/src/topic", enable).GetValueSync();
+        });
+        UNIT_ASSERT_C(enabled.IsSuccess(), enabled.GetIssues().ToString());
+
+        const auto checkRoots = [](const NYdb::NTopic::TTopicDescription& description, ui64 minimum, ui64 maximum) {
+            const auto& settings = description.GetPartitioningSettings();
+            UNIT_ASSERT_VALUES_EQUAL(settings.GetMinActivePartitions(), minimum);
+            UNIT_ASSERT_VALUES_EQUAL(settings.GetMaxActivePartitions(), maximum);
+            UNIT_ASSERT(settings.GetAutoPartitioningSettings().GetStrategy()
+                == NYdb::NTopic::EAutoPartitioningStrategy::ScaleUp);
+            TVector<ui64> ids;
+            for (const auto& partition : description.GetPartitions()) {
+                UNIT_ASSERT(partition.GetParentPartitionIds().empty());
+                UNIT_ASSERT(partition.GetChildPartitionIds().empty());
+                UNIT_ASSERT(partition.GetActive());
+                ids.push_back(partition.GetPartitionId());
+            }
+            Sort(ids);
+            UNIT_ASSERT_VALUES_EQUAL(ids.size(), 3);
+            for (ui64 id = 0; id < ids.size(); ++id) {
+                UNIT_ASSERT_VALUES_EQUAL(ids[id], id);
+            }
+        };
+        const auto initial = test.Source.RunCall([&] {
+            return sourceClient.DescribeTopic("/Root/src/topic").GetValueSync();
+        });
+        UNIT_ASSERT_C(initial.IsSuccess(), initial.GetIssues().ToString());
+        checkRoots(initial.GetTopicDescription(), 3, 8);
+
+        NYdb::NTopic::TAlterTopicSettings decrease;
+        decrease.BeginAlterPartitioningSettings().MinActivePartitions(1).EndAlterTopicPartitioningSettings();
+        const auto altered = test.Source.RunCall([&] {
+            return sourceClient.AlterTopic("/Root/src/topic", decrease).GetValueSync();
+        });
+        UNIT_ASSERT_C(altered.IsSuccess(), altered.GetIssues().ToString());
+        const auto source = test.Source.RunCall([&] {
+            return sourceClient.DescribeTopic("/Root/src/topic").GetValueSync();
+        });
+        UNIT_ASSERT_C(source.IsSuccess(), source.GetIssues().ToString());
+        checkRoots(source.GetTopicDescription(), 1, 8);
+
+        // Check the initial creation too: later graph reconciliation must not hide a wrong root count.
+        ui32 createdRootCount = 0;
+        auto observer = test.Destination.GetRuntime().AddObserver<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction>(
+            [&](auto& ev) {
+                for (const auto& tx : ev->Get()->Record.GetTransaction()) {
+                    if (tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpCreatePersQueueGroup
+                        && tx.GetWorkingDir() == "/Root" && tx.GetCreatePersQueueGroup().GetName() == "topic") {
+                        createdRootCount = tx.GetCreatePersQueueGroup().GetTotalGroupCount();
+                    }
+                }
+            });
+        test.Start("localhost");
+        UNIT_ASSERT_VALUES_EQUAL(createdRootCount, 3);
+
+        NYdb::NTopic::TTopicClient destinationClient(test.Destination.GetDriver());
+        const auto destination = test.Destination.RunCall([&] {
+            return destinationClient.DescribeTopic("/Root/topic").GetValueSync();
+        });
+        UNIT_ASSERT_C(destination.IsSuccess(), destination.GetIssues().ToString());
+        checkRoots(destination.GetTopicDescription(), 3, 3);
+    }
+
     Y_UNIT_TEST(CreatesMissingDestinationParent) {
         TTopicMirroringFixture test("localhost", false, nullptr, {}, TTopicMirroringFixture::EStart::Deferred);
         const auto parent = test.Destination.Send<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>(test.SchemeShard,

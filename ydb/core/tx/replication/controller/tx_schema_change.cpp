@@ -905,7 +905,6 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
         .RequireTargetFlush = global
             && !GlobalWriteTxs.GetAssignedTxIds().empty()
             && it->second.TargetFlushTxIds.empty(),
-        .GlobalConsistency = global,
     };
     const auto actorId = ctx.Register(CreateSchemaChangeDstAlterer(ctx.SelfID, replication->GetSchemeShardId(),
         key.first, key.second, target->GetKind(), target->GetDstPathId(), it->second.Schema, settings));
@@ -1010,7 +1009,7 @@ void TController::StartSchemaChangeTargetFlush(const std::pair<ui64, ui64>& key,
         return;
     }
 
-    if (!target || SchemaTargetFlushes.contains(writeTxId)) {
+    if (!target || SchemaTargetFlushes.contains(writeTxId) || AbandonedSchemaTargetFlushes.contains(writeTxId)) {
         return;
     }
 
@@ -1026,11 +1025,35 @@ void TController::StopSchemaChangeTargetFlush(const std::pair<ui64, ui64>& key) 
 
     for (auto it = SchemaTargetFlushes.begin(); it != SchemaTargetFlushes.end();) {
         if (it->second == key) {
+            AbandonedSchemaTargetFlushes.insert(it->first);
             SchemaTargetFlushes.erase(it++);
         } else {
             ++it;
         }
     }
+}
+
+void TController::EraseSchemaBarrier(NIceDb::TNiceDb& db, const std::pair<ui64, ui64>& key) {
+    const auto it = SchemaBarriers.find(key);
+    if (it == SchemaBarriers.end()) {
+        return;
+    }
+
+    for (const auto& workerId : it->second.ExpectedWorkers) {
+        db.Table<Schema::SchemaBarrierWorkers>()
+            .Key(workerId.ReplicationId(), workerId.TargetId(), workerId.WorkerId()).Delete();
+    }
+    db.Table<Schema::Targets>().Key(key.first, key.second).Update(
+        NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(0),
+        NIceDb::TUpdate<Schema::Targets::SchemaBarrierChange>(TString()),
+        NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(0),
+        NIceDb::TUpdate<Schema::Targets::SchemaBarrierFlushTxIds>(TString()));
+    StopSchemaChangeTargetFlush(key);
+    if (const auto alterer = SchemaChangeDstAlterers.find(key); alterer != SchemaChangeDstAlterers.end()) {
+        Send(alterer->second, new TEvents::TEvPoison());
+        SchemaChangeDstAlterers.erase(alterer);
+    }
+    SchemaBarriers.erase(it);
 }
 
 void TController::RunTxSchemaChangeReport(TEvService::TEvSchemaChangeReport::TPtr& ev, const TActorContext& ctx) {
@@ -1194,6 +1217,18 @@ public:
         }
 
         auto replication = Self->Find(key.first);
+        if (replication && IsSchemaSync(replication->GetConfig())) {
+            auto* base = replication->FindTarget(key.second);
+            auto* object = base && base->GetKind() == TReplication::ETargetKind::Table
+                ? Self->FindSchemaObject(*replication, *base) : nullptr;
+            // without index metadata the alterer did not look at indexes
+            if (object && SetNotReplicatedIndexes(*object, it->second.Schema.HasIndexes()
+                    ? std::make_optional(Event->Get()->NotReplicatedIndexes) : std::nullopt))
+            {
+                PersistSchemaObject(db, key.first, *object);
+            }
+        }
+
         if (replication && it->second.Schema.HasIndexes()) {
             auto* base = replication->FindTarget(key.second);
             if (base && base->GetKind() == TReplication::ETargetKind::Table) {

@@ -534,6 +534,20 @@ class TLocalTableWriter
                 break;
             }
 
+            if (Mode != EWriteMode::Consistent && IndexBuild
+                && record->GetKind() == NChangeExchange::IChangeRecord::EKind::CdcHeartbeat)
+            {
+                // ROW: the first heartbeat of a partition ends its initial scan.
+                BuildProgress.SetOffset(offset + r.GetLogicalMessageCount());
+                TRowVersion(record->GetStep(), record->GetTxId()).ToProto(BuildProgress.MutableHeartbeat());
+                if (!BuildProgress.HasSwitchOffset()) {
+                    BuildProgress.SetSwitchOffset(BuildProgress.GetOffset());
+                    break;
+                }
+
+                continue;
+            }
+
             if (Mode == EWriteMode::Consistent) {
                 const auto version = TRowVersion(record->GetStep(), record->GetTxId());
 

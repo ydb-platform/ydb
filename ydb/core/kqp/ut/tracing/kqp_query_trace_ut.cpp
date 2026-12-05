@@ -164,6 +164,163 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         return sessionId;
     }
 
+    Y_UNIT_TEST(CancellationCorrelationIsAbsentWithoutDetailedTracing) {
+        auto [runtime, server, sender] = CreateServer(2);
+        auto* uploader = RegisterUploader(runtime);
+        Y_UNUSED(uploader);
+        const auto cancellationActor = runtime.AllocateEdgeActor(0);
+        const auto session = CreateSession(runtime, sender, NKikimrKqp::QUERY_TYPE_SQL_DML);
+        for (const ui32 requestNode : {0u, 1u}) {
+            for (const ui8 level : {0, 9, 10, 15}) {
+                ui32 subscriptions = 0;
+                const auto observer = runtime.AddObserver<NGRpcService::TEvSubscribeGrpcCancel>(
+                    [&](NGRpcService::TEvSubscribeGrpcCancel::TPtr& ev) {
+                        ++subscriptions;
+                        const auto& record = ev->Get()->Record;
+                        UNIT_ASSERT_VALUES_EQUAL(record.HasRequestId(), level >= 10);
+                        UNIT_ASSERT_VALUES_EQUAL(ev->Cookie, record.GetRequestId());
+                        const auto subscriber = ActorIdFromProto(record.GetSubscriber());
+                        NGRpcService::TEvSubscribeGrpcCancel legacy(subscriber);
+                        if (level < 10) {
+                            UNIT_ASSERT_VALUES_EQUAL(record.ByteSizeLong(), legacy.Record.ByteSizeLong());
+                            NGRpcService::TEvClientLost finish(0);
+                            UNIT_ASSERT(!finish.Record.HasRequestId());
+                            UNIT_ASSERT_VALUES_EQUAL(finish.Record.ByteSizeLong(), 0u);
+                        } else {
+                            UNIT_ASSERT(record.GetRequestId());
+                            UNIT_ASSERT(record.ByteSizeLong() > legacy.Record.ByteSizeLong());
+                            NGRpcService::TEvClientLost finish(record.GetRequestId());
+                            UNIT_ASSERT_VALUES_EQUAL(finish.Record.GetRequestId(), record.GetRequestId());
+                        }
+                        // This edge actor models the RPC subscription endpoint.
+                        ev.Reset();
+                    });
+                auto request = MakeSQLRequest("SELECT 1;", true);
+                request->Record.MutableRequest()->SetSessionId(session);
+                request->Record.MutableRequest()->SetKeepSession(true);
+                ActorIdToProto(cancellationActor, request->Record.MutableCancelationActor());
+                ExecRequest(runtime, sender, std::move(request), level,
+                    Ydb::StatusIds::SUCCESS, requestNode);
+                UNIT_ASSERT_VALUES_EQUAL(subscriptions, 1u);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(SnapshotAcquisitionHasASeparateDetailedSpan) {
+        auto [runtime, server, sender] = CreateServer();
+        auto* uploader = RegisterUploader(runtime);
+        for (const ui8 level : {0, 9, 10}) {
+            ClearUploader(*uploader);
+            const auto manager = runtime.Register(NKqp::CreateKqpSnapshotManager("/Root", TDuration::Seconds(30)));
+            runtime.SimulateSleep(TDuration::MilliSeconds(1));
+            auto trace = level ? TTraceId::NewTraceId(level, 4095) : TTraceId();
+            runtime.Send(new IEventHandle(manager, sender,
+                new NKqp::TEvKqpSnapshot::TEvCreateSnapshotRequest(TVector<TTableId>{}, 17),
+                0, 0, nullptr, std::move(trace)));
+            const auto response = runtime.GrabEdgeEventRethrow<NKqp::TEvKqpSnapshot::TEvCreateSnapshotResponse>(sender);
+            UNIT_ASSERT_VALUES_EQUAL(response->Cookie, 17u);
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(response->Get()->Status), static_cast<int>(NKikimrIssues::TStatusIds::SUCCESS));
+            runtime.SimulateSleep(TDuration::Seconds(1));
+            const auto* span = FindSpan(*uploader, "Snapshot acquisition");
+            UNIT_ASSERT_VALUES_EQUAL(bool(span), level >= 10);
+            if (span) {
+                UNIT_ASSERT_VALUES_EQUAL(span->events_size(), 4);
+                UNIT_ASSERT_VALUES_EQUAL(span->events(0).name(), "request received");
+                UNIT_ASSERT_VALUES_EQUAL(span->events(1).name(), "acquire dispatched");
+                UNIT_ASSERT_VALUES_EQUAL(span->events(2).name(), "acquire result received");
+                UNIT_ASSERT_VALUES_EQUAL(span->events(3).name(), "response dispatched");
+                UNIT_ASSERT(FindAttribute(*span, "ydb.snapshot.step"));
+                UNIT_ASSERT(!FindAttribute(*span, "database"));
+            }
+        }
+    }
+
+    Y_UNIT_TEST(SnapshotBatchLinksCoalescedRequests) {
+        auto [runtime, server, sender] = CreateServer();
+        auto* uploader = RegisterUploader(runtime);
+        const auto service = NLongTxService::MakeLongTxServiceID(runtime.GetNodeId());
+        const TActorId requesters[] = {sender, runtime.AllocateEdgeActor()};
+        ui64 cookie = 0;
+        for (const auto requester : requesters) {
+            runtime.Send(new IEventHandle(service, requester,
+                new NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot("/Root"),
+                0, ++cookie, nullptr, TTraceId::NewTraceId(11, 4095)));
+        }
+        for (const auto requester : requesters) {
+            const auto response = runtime.GrabEdgeEventRethrow<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshotResult>(requester);
+            UNIT_ASSERT_VALUES_EQUAL(response->Get()->Status, Ydb::StatusIds::SUCCESS);
+        }
+        runtime.SimulateSleep(TDuration::Seconds(1));
+        size_t requests = 0;
+        size_t batches = 0;
+        for (const auto& span : uploader->Spans) {
+            if (span.name() == "Snapshot request queue") {
+                ++requests;
+                UNIT_ASSERT_VALUES_EQUAL(span.links_size(), 1);
+            } else if (span.name() == "Acquire snapshot batch") {
+                ++batches;
+                UNIT_ASSERT_VALUES_EQUAL(span.links_size(), 2);
+                UNIT_ASSERT_VALUES_EQUAL(FindAttribute(span, "ydb.snapshot.request_count")->value().int_value(), 2);
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(requests, 2u);
+        UNIT_ASSERT_VALUES_EQUAL(batches, 1u);
+        UNIT_ASSERT(FindSpan(*uploader, "Resolve snapshot coordinators"));
+        UNIT_ASSERT(FindSpan(*uploader, "Wait for Coordinator read step"));
+    }
+
+    Y_UNIT_TEST(DistributedWriteHasDatashardPipeline) {
+        auto [runtime, server, sender] = CreateServer();
+        CreateShardedTable(server, sender, "/Root", "table-1", 2, false);
+        auto* uploader = RegisterUploader(runtime);
+        for (ui8 level : {0, 11, 12}) {
+            ClearUploader(*uploader);
+            ExecSQL(runtime, sender,
+                "UPSERT INTO `/Root/table-1` (key, value) VALUES (1u, 10u), (4000000000u, 20u);", level);
+            const auto* pipeline = FindSpan(*uploader, "Datashard pipeline");
+            UNIT_ASSERT_VALUES_EQUAL(bool(pipeline), level >= 12);
+            if (pipeline) {
+                UNIT_ASSERT(FindAttribute(*pipeline, "ydb.tx_id"));
+                bool selected = false;
+                bool planReady = false;
+                bool executionStarted = false;
+                bool executionReturned = false;
+                for (const auto& event : pipeline->events()) {
+                    selected |= event.name() == "operation selected";
+                    executionStarted |= event.name() == "unit execution started";
+                    if (event.name() == "unit execution returned") {
+                        executionReturned = true;
+                        UNIT_ASSERT(std::ranges::any_of(event.attributes(), [](const auto& attribute) {
+                            return attribute.key() == "execution_status";
+                        }));
+                    }
+                    planReady |= event.name() == "plan queue: ready candidate" || event.name() == "plan queue: ready";
+                }
+                UNIT_ASSERT(selected);
+                UNIT_ASSERT(planReady);
+                UNIT_ASSERT(executionStarted && executionReturned);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(DistributedWriteHasCoordinatorPlanLifecycle) {
+        auto [runtime, server, sender] = CreateServer();
+        CreateShardedTable(server, sender, "/Root", "table-1", 2, false);
+        auto* uploader = RegisterUploader(runtime);
+        for (ui8 level : {10, 11}) {
+            ClearUploader(*uploader);
+            ExecSQL(runtime, sender,
+                "UPSERT INTO `/Root/table-1` (key, value) VALUES (1u, 10u), (4000000000u, 20u);", level);
+            const auto* plan = FindSpan(*uploader, "Coordinator plan lifecycle");
+            UNIT_ASSERT_VALUES_EQUAL(bool(plan), level >= 11);
+            if (plan) {
+                UNIT_ASSERT(FindAttribute(*plan, "ydb.plan.participant_count")->value().int_value() >= 2);
+                UNIT_ASSERT_VALUES_EQUAL(FindAttribute(*plan, "ydb.plan.end_boundary")->value().string_value(),
+                    "all_plan_acknowledgments_received");
+            }
+        }
+    }
+
     Y_UNIT_TEST(CommonTreeIncludesKqpAndDatashard) {
         auto [runtime, server, sender] = CreateServer();
         CreateShardedTable(server, sender, "/Root", "table-1", 1, false);
@@ -212,6 +369,93 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         UNIT_ASSERT(!std::ranges::empty(StageSpans(*uploader)));
         UNIT_ASSERT(FindAttribute(*FindSpan(*uploader, "Task: "), "ydb.task_id"));
         UNIT_ASSERT(!FindSpan(*uploader, "Session.query.QUERY_ACTION_EXECUTE"));
+        const auto* lifecycle = FindSpan(*uploader, "ComputeActor lifecycle");
+        UNIT_ASSERT(lifecycle);
+        UNIT_ASSERT_VALUES_EQUAL(FindAttribute(*lifecycle, "ydb.compute.end_boundary")->value().string_value(), "terminate_completed");
+        const auto* handler = FindSpan(*uploader, "Compute resume handler");
+        UNIT_ASSERT(handler);
+        UNIT_ASSERT(FindAttribute(*handler, "ydb.handler.wall_us"));
+        UNIT_ASSERT(FindAttribute(*handler, "ydb.handler.thread_cpu_us"));
+    }
+
+    Y_UNIT_TEST(ReadResultHandoffFollowsDatashardReplies) {
+        auto [runtime, server, sender] = CreateServer();
+        CreateShardedTable(server, sender, "/Root", "table-1", 1, false);
+        ExecSQL(runtime, sender,
+            "UPSERT INTO `/Root/table-1` (key, value) VALUES (1u, 100u), (2u, 200u), (3u, 300u);", 0);
+        auto* uploader = RegisterUploader(runtime);
+
+        // Force several replies from the same DataShard iterator.
+        const auto reads = runtime.AddObserver<TEvDataShard::TEvRead>([](auto& ev) {
+            ev->Get()->Record.SetMaxRows(1);
+        });
+        const auto acks = runtime.AddObserver<TEvDataShard::TEvReadAck>([](auto& ev) {
+            ev->Get()->Record.SetMaxRows(1);
+        });
+        using TReply = std::tuple<TString, i64, i64>;
+        std::set<TReply> replies;
+        const auto results = runtime.AddObserver<TEvDataShard::TEvReadResult>([&](auto& ev) {
+            if (ev->Get()->GetRowsCount() > 0 && ev->TraceId) {
+                const auto& record = ev->Get()->Record;
+                replies.emplace(TString(static_cast<const char*>(ev->TraceId.GetSpanIdPtr()),
+                    ev->TraceId.GetSpanIdSize()), record.GetReadId(), record.GetSeqNo());
+            }
+        });
+
+        const TString sql = "SELECT SUM(value) FROM `/Root/table-1` WHERE key > 0u;";
+        ExecSQL(runtime, sender, sql, TWilsonTablet::TabletDetailed - 1);
+        UNIT_ASSERT_VALUES_EQUAL(replies.size(), 3u);
+        UNIT_ASSERT(FindSpan(*uploader, "Read table"));
+        UNIT_ASSERT(!FindSpan(*uploader, "Read table: hand off shard result"));
+        ClearUploader(*uploader);
+        replies.clear();
+
+        ExecSQL(runtime, sender, sql, TWilsonTablet::TabletDetailed);
+        UNIT_ASSERT(uploader->BuildTraceTrees());
+        UNIT_ASSERT_VALUES_EQUAL(replies.size(), 3u);
+
+        for (const auto& handoff : uploader->Spans) {
+            if (handoff.name() != "Read table: hand off shard result") {
+                continue;
+            }
+            const auto* send = FindParent(*uploader, handoff);
+            UNIT_ASSERT(send);
+            UNIT_ASSERT_VALUES_EQUAL(send->name(), "Datashard.SendWithConfirmedReadOnlyLease");
+            const auto* datashard = FindParent(*uploader, *send);
+            UNIT_ASSERT(datashard);
+            UNIT_ASSERT_VALUES_EQUAL(datashard->name(), "Datashard.Read");
+            const auto* readId = FindAttribute(handoff, "ydb.read_id");
+            const auto* seqNo = FindAttribute(handoff, "ydb.read_seq_no");
+            UNIT_ASSERT(readId && seqNo);
+            UNIT_ASSERT_VALUES_EQUAL(replies.erase({send->span_id(), readId->value().int_value(),
+                seqNo->value().int_value()}), 1u);
+            UNIT_ASSERT(send->start_time_unix_nano() <= handoff.start_time_unix_nano());
+            UNIT_ASSERT(handoff.start_time_unix_nano() <= handoff.end_time_unix_nano());
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(handoff.status().code()),
+                static_cast<int>(NTraceProto::Status::STATUS_CODE_OK));
+        }
+        UNIT_ASSERT(replies.empty());
+    }
+
+    Y_UNIT_TEST(ReadResultHandoffReportsItsSpanLimit) {
+        auto [runtime, server, sender] = CreateServer();
+        CreateShardedTable(server, sender, "/Root", "table-1", 1, false);
+        TStringBuilder fill;
+        fill << "UPSERT INTO `/Root/table-1` (key, value) VALUES ";
+        for (ui32 key = 0; key < 40; ++key) {
+            fill << (key ? "," : "") << "(" << key << "u,1u)";
+        }
+        fill << ";";
+        ExecSQL(runtime, sender, fill, 0);
+        auto* uploader = RegisterUploader(runtime);
+        const auto reads = runtime.AddObserver<TEvDataShard::TEvRead>([](auto& ev) { ev->Get()->Record.SetMaxRows(1); });
+        const auto acks = runtime.AddObserver<TEvDataShard::TEvReadAck>([](auto& ev) { ev->Get()->Record.SetMaxRows(1); });
+        ExecSQL(runtime, sender, "SELECT SUM(value) FROM `/Root/table-1`;", 12);
+        const auto* read = FindSpan(*uploader, "Read table");
+        UNIT_ASSERT(read);
+        UNIT_ASSERT_VALUES_EQUAL(FindAttribute(*read, "ydb.handoff.spans_recorded")->value().int_value(), 32);
+        UNIT_ASSERT(FindAttribute(*read, "ydb.handoff.spans_dropped")->value().int_value() > 0);
+        UNIT_ASSERT(FindAttribute(*read, "ydb.handoff.truncated")->value().bool_value());
     }
 
     Y_UNIT_TEST(CommonLevelsAndDisabledTracing) {
@@ -1003,10 +1247,15 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         for (bool traced : {false, true}) {
             auto traceId = traced ? NWilson::TTraceId::NewTraceId(15, 4095) : NWilson::TTraceId();
             const auto manager = runtime.Register(NKqp::CreateKqpSnapshotManager("/Root", TDuration::Seconds(30)));
+            runtime.SimulateSleep(TDuration::MilliSeconds(1));
             bool forwarded = false;
             const auto checkTrace = [&](auto& ev) {
                 if (ev->Sender == manager) {
-                    UNIT_ASSERT(ev->TraceId == traceId);
+                    UNIT_ASSERT_VALUES_EQUAL(bool(ev->TraceId), bool(traceId));
+                    if (traceId) {
+                        UNIT_ASSERT(TString(static_cast<const char*>(ev->TraceId.GetTraceIdPtr()), ev->TraceId.GetTraceIdSize())
+                            == TString(static_cast<const char*>(traceId.GetTraceIdPtr()), traceId.GetTraceIdSize()));
+                    }
                     forwarded = true;
                 }
             };
@@ -1817,6 +2066,38 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         }
     }
 
+    Y_UNIT_TEST(LookupLifecycleSeparatesSummaryAndDetailedEvents) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableTableServiceConfig()->SetEnableKqpDataQueryStreamIdxLookupJoin(true);
+        auto [runtime, server, sender] = CreateServer(1, config);
+        CreateShardedTable(server, sender, "/Root", "table-1", 1, false);
+        ExecSQL(runtime, sender, "UPSERT INTO `/Root/table-1` (key, value) VALUES (1u, 10u);", 0);
+        auto* uploader = RegisterUploader(runtime);
+        for (ui8 level : {0, 6, 10, 12}) {
+            ClearUploader(*uploader);
+            ExecSQL(runtime, sender, R"(
+                $keys = AsList(AsStruct(1u AS key), AsStruct(4000000000u AS key));
+                SELECT b.value FROM AS_TABLE($keys) AS a JOIN `/Root/table-1` AS b ON a.key = b.key;
+            )", level);
+            const auto* lookup = FindSpan(*uploader, "Lookup rows");
+            if (!level) {
+                UNIT_ASSERT(!lookup);
+                continue;
+            }
+            UNIT_ASSERT(lookup);
+            UNIT_ASSERT(FindAttribute(*lookup, "ydb.lookup.upstream_eof_observed")->value().bool_value());
+            UNIT_ASSERT(FindAttribute(*lookup, "ydb.lookup.finished_reported")->value().bool_value());
+            bool state = false;
+            bool perRead = false;
+            for (const auto& event : lookup->events()) {
+                state |= event.name() == "lookup poll returned";
+                perRead |= event.name() == "lookup read result handled";
+            }
+            UNIT_ASSERT_VALUES_EQUAL(state, level >= 10);
+            UNIT_ASSERT_VALUES_EQUAL(perRead, level >= 12);
+        }
+    }
+
     Y_UNIT_TEST_TWIN(RetriedReadAppearsInTaskDiagnostics, Lookup) {
         NKikimrConfig::TAppConfig config;
         config.MutableTableServiceConfig()->SetEnableKqpDataQueryStreamIdxLookupJoin(true);
@@ -2132,7 +2413,9 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
                 }
                 if (ev->GetTypeRewrite() == NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot::EventType
                         && ev->Sender == snapshotManager) {
-                    UNIT_ASSERT(ev->TraceId == snapshotParent);
+                    UNIT_ASSERT(ev->TraceId);
+                    UNIT_ASSERT(TString(static_cast<const char*>(ev->TraceId.GetTraceIdPtr()), ev->TraceId.GetTraceIdSize())
+                        == TString(static_cast<const char*>(snapshotParent.GetTraceIdPtr()), snapshotParent.GetTraceIdSize()));
                     snapshotForwarded = true;
                 }
                 if (!blockedSnapshot && ev->GetTypeRewrite() == NKqp::TEvKqpSnapshot::TEvCreateSnapshotResponse::EventType) {
@@ -2211,7 +2494,7 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         runtime.SetEventFilter(std::move(previousFilter));
 
         runtime.Send(new IEventHandle(sessionActor, sender,
-            new NGRpcService::TEvClientLost()));
+            new NGRpcService::TEvClientLost(tracing ? 42 : 0)));
         runtime.SimulateSleep(TDuration::Seconds(1));
 
         const auto cancelled = runtime.GrabEdgeEventRethrow<NKqp::TEvKqp::TEvQueryResponse>(sender);
@@ -2220,6 +2503,26 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
             UNIT_ASSERT(uploader->BuildTraceTrees());
             UNIT_ASSERT_VALUES_EQUAL(uploader->Traces.size(), 1u);
             AssertStatus(*uploader, "Query session", NTraceProto::Status::STATUS_CODE_ERROR);
+            const auto* cancellation = FindSpan(*uploader, "Query cancellation handling");
+            UNIT_ASSERT(cancellation);
+            UNIT_ASSERT_VALUES_EQUAL(FindAttribute(*cancellation, "ydb.cancel.origin")->value().string_value(), "unknown");
+            UNIT_ASSERT_VALUES_EQUAL(cancellation->events(0).name(), "cancellation handled");
+            bool sourceSeen = false;
+            bool mismatchSeen = false;
+            for (const auto& attribute : cancellation->events(0).attributes()) {
+                if (attribute.key() == "source_query_id") {
+                    UNIT_ASSERT_VALUES_EQUAL(attribute.value().int_value(), 42);
+                    sourceSeen = true;
+                } else if (attribute.key() == "source_matches_current_query") {
+                    UNIT_ASSERT(!attribute.value().bool_value());
+                    mismatchSeen = true;
+                }
+            }
+            UNIT_ASSERT(sourceSeen && mismatchSeen);
+            const auto* cleanup = FindSpan(*uploader, "Session query cleanup");
+            UNIT_ASSERT(cleanup);
+            UNIT_ASSERT(FindAttribute(*cleanup, "ydb.cleanup.resources_finished")->value().bool_value());
+            UNIT_ASSERT_VALUES_EQUAL(cleanup->events(cleanup->events_size() - 1).name(), "cleanup boundary reached");
         } else {
             UNIT_ASSERT(uploader->Spans.empty());
         }

@@ -266,7 +266,9 @@ bool TPipeline::IsReadyOp(TOperation::TPtr op)
     }
 
     auto &unit = GetExecutionUnit(op->GetCurrentUnit());
-    return unit.IsReadyToExecute(op);
+    const bool ready = unit.IsReadyToExecute(op);
+    op->TracePipelineEvent(ready ? "unit ready" : "unit blocked");
+    return ready;
 }
 
 TOperation::TPtr TPipeline::GetNextActiveOp(bool dryRun)
@@ -292,6 +294,7 @@ TOperation::TPtr TPipeline::GetNextActiveOp(bool dryRun)
             TOperation::TPtr res = NextActiveOp;
             if (!dryRun)
                 NextActiveOp = nullptr;
+            res->TracePipelineEvent(dryRun ? "ready probe" : "operation selected", nullptr, dryRun);
             return res;
         } else {
             YDB_LOG_DEBUG_CTX(TActivationContext::AsActorContext(), "Cached ready operation is not ready anymore",
@@ -317,6 +320,7 @@ TOperation::TPtr TPipeline::GetNextActiveOp(bool dryRun)
                 {"currentUnit", op->GetCurrentUnit()});
             if (dryRun)
                 NextActiveOp = op;
+            op->TracePipelineEvent(dryRun ? "ready probe" : "operation selected", nullptr, dryRun);
             return op;
         }
 
@@ -346,6 +350,7 @@ TOperation::TPtr TPipeline::GetNextActiveOp(bool dryRun)
                 {"tabletId", Self->TabletID()});
             if (dryRun)
                 NextActiveOp = op;
+            op->TracePipelineEvent(dryRun ? "ready probe" : "operation selected", nullptr, dryRun);
             return op;
         }
 
@@ -385,6 +390,7 @@ TOperation::TPtr TPipeline::GetNextActiveOp(bool dryRun)
                 {"operation", *op});
             if (dryRun)
                 NextActiveOp = op;
+            op->TracePipelineEvent(dryRun ? "ready probe" : "operation selected", nullptr, dryRun);
             return op;
         }
 
@@ -413,6 +419,7 @@ TOperation::TPtr TPipeline::GetNextActiveOp(bool dryRun)
                 {"tabletId", Self->TabletID()});
             if (dryRun)
                 NextActiveOp = op;
+            op->TracePipelineEvent(dryRun ? "ready probe" : "operation selected", nullptr, dryRun);
             return op;
         }
 
@@ -496,6 +503,7 @@ void TPipeline::AddActiveOp(TOperation::TPtr op)
                    << "] already on shard");
     }
 
+    op->TracePipelineEvent("operation activated");
     auto inserted = ActiveOps.emplace(op->GetStepOrder(), op);
     Y_ENSURE(inserted.second,
                " cannot activate " << op->GetKind() << " operation " << *op << " at "
@@ -510,6 +518,7 @@ void TPipeline::AddActiveOp(TOperation::TPtr op)
 
 void TPipeline::RemoveActiveOp(TOperation::TPtr op)
 {
+    op->TracePipelineEvent("operation deactivated");
     UnblockNormalDependencies(op);
     UnblockSpecialDependencies(op);
 
@@ -538,6 +547,7 @@ void TPipeline::UnblockNormalDependencies(const TOperation::TPtr &op)
     // N.B. we only need to walk Dependents since operations only
     // wait for their Dependencies, never for their Depenents
     for (auto &dep : op->GetDependents()) {
+        dep->TracePipelineEvent("normal dependency released", op.Get());
         if (dep->GetDependencies().size() == 1) {
             Y_ENSURE(op == *dep->GetDependencies().begin());
             if (dep->GetSpecialDependencies().empty()) {
@@ -558,6 +568,7 @@ void TPipeline::UnblockNormalDependencies(const TOperation::TPtr &op)
 void TPipeline::UnblockSpecialDependencies(const TOperation::TPtr &op)
 {
     for (auto &dep : op->GetSpecialDependents()) {
+        dep->TracePipelineEvent("special dependency released", op.Get());
         if (dep->GetSpecialDependencies().size() == 1) {
             Y_ENSURE(op == *dep->GetSpecialDependencies().begin());
             if (dep->GetDependencies().empty()) {
@@ -1112,6 +1123,7 @@ void TPipeline::PlanTxImpl(ui64 step, ui64 txId, TTransactionContext &txc, const
 
     NIceDb::TNiceDb db(txc.DB);
     Self->TransQueue.PlanTx(op, step, db);
+    op->TracePipelineEvent("plan applied");
 
     // Execute WaitForPlan unit here to correctly compute operation
     // profile. Otherwise profile might count time spent in plan
@@ -1151,6 +1163,7 @@ void TPipeline::SaveLastPlannedTx(NIceDb::TNiceDb& db, TStepOrder stepTxId) {
 }
 
 void TPipeline::CompleteTx(const TOperation::TPtr op, TTransactionContext& txc, const TActorContext &ctx) {
+    op->TracePipelineEvent("transaction execution complete");
     NIceDb::TNiceDb db(txc.DB);
     using Schema = TDataShard::Schema;
 
@@ -1955,6 +1968,7 @@ EExecutionStatus TPipeline::RunExecutionUnit(TOperation::TPtr op, TTransactionCo
         {"unitKind", unit.GetKind()});
 
     if (!unit.IsReadyToExecute(op)) {
+        op->TracePipelineEvent("execution readiness blocked");
         YDB_LOG_TRACE_CTX(ctx, "Operation is not ready to execute on unit",
             {"operation", *op},
             {"tabletId", Self->TabletID()},
@@ -1962,9 +1976,11 @@ EExecutionStatus TPipeline::RunExecutionUnit(TOperation::TPtr op, TTransactionCo
         return EExecutionStatus::Continue;
     }
 
+    op->TracePipelineEvent("unit execution started");
     NCpuTime::TCpuTimer timer;
     auto status = unit.Execute(op, txc, ctx);
     op->AddExecutionTime(timer.GetTime());
+    op->TracePipelineEvent("unit execution returned", nullptr, false, 0, static_cast<ui32>(status));
 
     YDB_LOG_TRACE_CTX(ctx, "Execution status for operation",
         {"operation", *op},
@@ -1995,6 +2011,7 @@ EExecutionStatus TPipeline::RunExecutionPlan(TOperation::TPtr op,
             {"unitKind", unit.GetKind()});
 
         if (!unit.IsReadyToExecute(op)) {
+            op->TracePipelineEvent("execution readiness blocked");
             YDB_LOG_TRACE_CTX(ctx, "Operation is not ready to execute on unit",
                 {"operation", *op},
                 {"tabletId", Self->TabletID()},
@@ -2011,14 +2028,17 @@ EExecutionStatus TPipeline::RunExecutionPlan(TOperation::TPtr op,
                 {"tabletId", Self->TabletID()},
                 {"unitKind", unit.GetKind()});
 
+            op->TracePipelineEvent("unit execution rescheduled: restart forbidden");
             return EExecutionStatus::Reschedule;
         }
 
         NWilson::TSpan unitSpan(TWilsonTablet::TabletDetailed, txc.TransactionExecutionSpan.GetTraceId(), "Datashard.Unit");
 
+        op->TracePipelineEvent("unit execution started");
         NCpuTime::TCpuTimer timer;
         auto status = unit.Execute(op, txc, ctx);
         op->AddExecutionTime(timer.GetTime());
+        op->TracePipelineEvent("unit execution returned", nullptr, false, 0, static_cast<ui32>(status));
 
         if (unitSpan) {
             unitSpan.Attribute("Type", TypeName(unit))
@@ -2220,7 +2240,7 @@ TPipeline::TWaitingDataTxOp::TWaitingDataTxOp(TAutoPtr<IEventHandle>&& ev)
     : Event(std::move(ev))
 {
     if (Event->TraceId) {
-        Span = NWilson::TSpan(15 /*max verbosity*/, std::move(Event->TraceId), "DataShard.WaitSnapshot");
+        Span = NWilson::TSpan(12 /*tablet detail*/, std::move(Event->TraceId), "DataShard.WaitSnapshot");
         Event->TraceId = Span.GetTraceId();
     }
 }
@@ -2231,11 +2251,22 @@ bool TPipeline::AddWaitingTxOp(TEvDataShard::TEvProposeTransaction::TPtr& ev, co
 
     Y_DEBUG_ABORT_UNLESS(ev->Get()->Record.HasMvccSnapshot());
     TRowVersion snapshot(ev->Get()->Record.GetMvccSnapshot().GetStep(), ev->Get()->Record.GetMvccSnapshot().GetTxId());
-    WaitingDataTxOps.emplace(snapshot, IEventHandle::Upcast<TEvDataShard::TEvProposeTransaction>(std::move(ev)));
+    auto waiting = WaitingDataTxOps.emplace(snapshot, IEventHandle::Upcast<TEvDataShard::TEvProposeTransaction>(std::move(ev)));
     const ui64 waitStep = snapshot.Step;
-    TRowVersion unreadableEdge;
-    if (!Self->WaitPlanStep(waitStep) && snapshot < (unreadableEdge = GetUnreadableEdge())) {
-        ActivateWaitingTxOps(unreadableEdge, ctx);  // Async MediatorTimeCastEntry update, need to reschedule the op
+    auto& span = waiting->second.Span;
+    span.Attribute("ydb.tablet_id", static_cast<i64>(Self->TabletID()));
+    span.Attribute("ydb.snapshot.step", static_cast<i64>(snapshot.Step));
+    span.Attribute("ydb.snapshot.tx_id", static_cast<i64>(snapshot.TxId));
+    const bool waitPlanStep = Self->WaitPlanStep(waitStep);
+    span.Attribute("ydb.visibility.plan_step_wait_registered", waitPlanStep);
+    span.Event("visibility wait entered");
+    if (!waitPlanStep) {
+        const auto unreadableEdge = GetUnreadableEdge();
+        span.Attribute("ydb.visibility.initial_unreadable_step", static_cast<i64>(unreadableEdge.Step));
+        span.Attribute("ydb.visibility.initial_unreadable_tx_id", static_cast<i64>(unreadableEdge.TxId));
+        if (snapshot < unreadableEdge) {
+            ActivateWaitingTxOps(unreadableEdge, ctx);
+        }
     }
 
     return true;
@@ -2247,11 +2278,22 @@ bool TPipeline::AddWaitingTxOp(NEvents::TDataEvents::TEvWrite::TPtr& ev, const T
 
     Y_DEBUG_ABORT_UNLESS(ev->Get()->Record.HasMvccSnapshot());
     TRowVersion snapshot(ev->Get()->Record.GetMvccSnapshot().GetStep(), ev->Get()->Record.GetMvccSnapshot().GetTxId());
-    WaitingDataTxOps.emplace(snapshot, IEventHandle::Upcast<NEvents::TDataEvents::TEvWrite>(std::move(ev)));
+    auto waiting = WaitingDataTxOps.emplace(snapshot, IEventHandle::Upcast<NEvents::TDataEvents::TEvWrite>(std::move(ev)));
     const ui64 waitStep = snapshot.Step;
-    TRowVersion unreadableEdge;
-    if (!Self->WaitPlanStep(waitStep) && snapshot < (unreadableEdge = GetUnreadableEdge())) {
-        ActivateWaitingTxOps(unreadableEdge, ctx);  // Async MediatorTimeCastEntry update, need to reschedule the op
+    auto& span = waiting->second.Span;
+    span.Attribute("ydb.tablet_id", static_cast<i64>(Self->TabletID()));
+    span.Attribute("ydb.snapshot.step", static_cast<i64>(snapshot.Step));
+    span.Attribute("ydb.snapshot.tx_id", static_cast<i64>(snapshot.TxId));
+    const bool waitPlanStep = Self->WaitPlanStep(waitStep);
+    span.Attribute("ydb.visibility.plan_step_wait_registered", waitPlanStep);
+    span.Event("visibility wait entered");
+    if (!waitPlanStep) {
+        const auto unreadableEdge = GetUnreadableEdge();
+        span.Attribute("ydb.visibility.initial_unreadable_step", static_cast<i64>(unreadableEdge.Step));
+        span.Attribute("ydb.visibility.initial_unreadable_tx_id", static_cast<i64>(unreadableEdge.TxId));
+        if (snapshot < unreadableEdge) {
+            ActivateWaitingTxOps(unreadableEdge, ctx);
+        }
     }
 
     return true;
@@ -2337,6 +2379,9 @@ void TPipeline::ActivateWaitingTxOps(TRowVersion edge, const TActorContext& ctx)
                 minWait = it->first;
                 break;
             }
+            it->second.Span.Attribute("ydb.visibility.release_edge_step", static_cast<i64>(edge.Step));
+            it->second.Span.Attribute("ydb.visibility.release_edge_tx_id", static_cast<i64>(edge.TxId));
+            it->second.Span.Event("visibility wait released");
             it->second.Span.EndOk();
             ctx.Send(it->second.Event.Release());
             it = WaitingDataTxOps.erase(it);
@@ -2348,6 +2393,9 @@ void TPipeline::ActivateWaitingTxOps(TRowVersion edge, const TActorContext& ctx)
                 minWait = Min(minWait, it->first);
                 break;
             }
+            it->second.Span.Attribute("ydb.visibility.release_edge_step", static_cast<i64>(edge.Step));
+            it->second.Span.Attribute("ydb.visibility.release_edge_tx_id", static_cast<i64>(edge.TxId));
+            it->second.Span.Event("visibility wait released");
             it->second.Span.EndOk();
             ctx.Send(it->second.Event.Release());
             it = WaitingDataReadIterators.erase(it);
@@ -2392,7 +2440,7 @@ TPipeline::TWaitingReadIterator::TWaitingReadIterator(TEvDataShard::TEvRead::TPt
     : Event(std::move(ev))
 {
     if (Event->TraceId) {
-        Span = NWilson::TSpan(15 /*max verbosity*/, std::move(Event->TraceId), "DataShard.Read.WaitSnapshot");
+        Span = NWilson::TSpan(12 /*tablet detail*/, std::move(Event->TraceId), "DataShard.Read.WaitSnapshot");
         Event->TraceId = Span.GetTraceId();
     }
 }
@@ -2406,13 +2454,25 @@ void TPipeline::AddWaitingReadIterator(
     RegisterWaitingReadIterator(TReadIteratorId(ev->Sender, ev->Get()->Record.GetReadId()), ev->Get());
 
     auto readId = ev->Get()->Record.GetReadId();
-    WaitingDataReadIterators.emplace(version, std::move(ev));
+    auto waiting = WaitingDataReadIterators.emplace(version, std::move(ev));
 
     const ui64 waitStep = version.Step;
+    auto& span = waiting->second.Span;
+    span.Attribute("ydb.tablet_id", static_cast<i64>(Self->TabletID()));
+    span.Attribute("ydb.read_id", static_cast<i64>(readId));
+    span.Attribute("ydb.snapshot.step", static_cast<i64>(version.Step));
+    span.Attribute("ydb.snapshot.tx_id", static_cast<i64>(version.TxId));
+    const bool waitPlanStep = Self->WaitPlanStep(waitStep);
+    span.Attribute("ydb.visibility.plan_step_wait_registered", waitPlanStep);
+    span.Event("visibility wait entered");
     TRowVersion unreadableEdge = TRowVersion::Min();
-    if (!Self->WaitPlanStep(waitStep) && version < (unreadableEdge = GetUnreadableEdge())) {
-        // Async MediatorTimeCastEntry update, need to reschedule transaction
-        ActivateWaitingTxOps(unreadableEdge, ctx);
+    if (!waitPlanStep) {
+        unreadableEdge = GetUnreadableEdge();
+        span.Attribute("ydb.visibility.initial_unreadable_step", static_cast<i64>(unreadableEdge.Step));
+        span.Attribute("ydb.visibility.initial_unreadable_tx_id", static_cast<i64>(unreadableEdge.TxId));
+        if (version < unreadableEdge) {
+            ActivateWaitingTxOps(unreadableEdge, ctx);
+        }
     }
 
     YDB_LOG_TRACE_CTX(ctx, "Put read iterator to wait version",

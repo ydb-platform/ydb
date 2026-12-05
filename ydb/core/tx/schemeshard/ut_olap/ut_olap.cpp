@@ -1171,6 +1171,9 @@ Y_UNIT_TEST_SUITE(TOlap) {
         auto csController = NYDBTest::TControllers::RegisterCSControllerGuard<NYDBTest::NColumnShard::TController>();
         csController->SetForcedGenerateInternalPathId(!Transfer);
         runtime.GetAppData().ColumnShardConfig.SetGenerateInternalPathId(!Transfer);
+        if (Transfer) {
+            runtime.GetAppData().ColumnShardConfig.MutableDeferredPortionLoadingSettings()->SetEnabled(false);
+        }
         ui64 txId = 100;
 
         TestCreateOlapStore(runtime, ++txId, "/MyRoot", R"(
@@ -2349,6 +2352,118 @@ Y_UNIT_TEST_SUITE(TOlap) {
                 }
             }
         )", {NKikimrScheme::StatusSchemeError});
+    }
+
+    Y_UNIT_TEST(ResetSchemaOptions) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateColumnTable(runtime, ++txId, "/MyRoot", defaultTableSchema);
+        env.TestWaitNotification(runtime, txId);
+
+        auto describeOptions = [&]() {
+            auto descr = DescribePrivatePath(runtime, "/MyRoot/ColumnTable");
+            return descr.GetPathDescription().GetColumnTableDescription().GetSchema().GetOptions();
+        };
+
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "ColumnTable"
+            AlterSchema {
+                Options {
+                    ScanReaderPolicyName: "SIMPLE"
+                    DeduplicationEnabled: false
+                    CacheBlobsAfterWrite: true
+                    InsertOptions { BuildIndexesEnabled: true BuildIndexesMinBlobBytes: 1024 }
+                    CompactionPlannerConstructor { ClassName: "tiling" Tiling { } }
+                    MetadataManagerConstructor { ClassName: "local_db" LocalDB { } }
+                }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        {
+            const auto options = describeOptions();
+            UNIT_ASSERT_VALUES_EQUAL(options.GetScanReaderPolicyName(), "SIMPLE");
+            UNIT_ASSERT(options.HasDeduplicationEnabled());
+            UNIT_ASSERT(!options.GetDeduplicationEnabled());
+            UNIT_ASSERT(options.GetCacheBlobsAfterWrite());
+            UNIT_ASSERT(options.GetInsertOptions().GetBuildIndexesEnabled());
+            UNIT_ASSERT_VALUES_EQUAL(options.GetInsertOptions().GetBuildIndexesMinBlobBytes(), 1024u);
+            UNIT_ASSERT(options.HasCompactionPlannerConstructor());
+            UNIT_ASSERT(options.HasMetadataManagerConstructor());
+        }
+
+        // an alter that does not mention an option keeps its value
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "ColumnTable"
+            AlterSchema { Options { ScanReaderPolicyName: "PLAIN" } }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        {
+            const auto options = describeOptions();
+            UNIT_ASSERT(options.GetCacheBlobsAfterWrite());
+            UNIT_ASSERT_VALUES_EQUAL(options.GetScanReaderPolicyName(), "PLAIN");
+        }
+
+        // A rejected request leaves the options as they were, including its resets that are fine by themselves
+        // (DEDUPLICATION_ENABLED here). Explicit false and zero values conflict with a reset too.
+        const TVector<std::pair<TString, TString>> rejectedRequests = {
+            {R"(ResetOptions: "UNKNOWN")", "unknown option 'UNKNOWN'; known options: COMPACTION_PLANNER, COMPACTION_PLANNER.CLASS_NAME"},
+            {R"(ResetOptions: "SCHEME_NEED_ACTUALIZATION")", "unknown option 'SCHEME_NEED_ACTUALIZATION'"},
+            {R"(CompactionPlannerConstructor { ClassName: "tiling" Tiling { } } ResetOptions: "COMPACTION_PLANNER")",
+                "option COMPACTION_PLANNER is both set and reset"},
+            {R"(CompactionPlannerConstructor { ClassName: "tiling" Tiling { } } ResetOptions: "COMPACTION_PLANNER.CLASS_NAME")",
+                "option COMPACTION_PLANNER.CLASS_NAME is both set and reset"},
+            {R"(MetadataManagerConstructor { ClassName: "local_db" LocalDB { } } ResetOptions: "METADATA_MEMORY_MANAGER")",
+                "option METADATA_MEMORY_MANAGER is both set and reset"},
+            {R"(ScanReaderPolicyName: "SIMPLE" ResetOptions: "SCAN_READER_POLICY_NAME")", "option SCAN_READER_POLICY_NAME is both set and reset"},
+            {R"(CacheBlobsAfterWrite: false ResetOptions: "CACHE_BLOBS_AFTER_WRITE")", "option CACHE_BLOBS_AFTER_WRITE is both set and reset"},
+            {R"(InsertOptions { BuildIndexesEnabled: false } ResetOptions: "INSERT_OPTIONS")", "option INSERT_OPTIONS is both set and reset"},
+            {R"(InsertOptions { BuildIndexesMinBlobBytes: 0 } ResetOptions: "INSERT_OPTIONS")", "option INSERT_OPTIONS is both set and reset"},
+            {R"(DeduplicationEnabled: false)", "option DEDUPLICATION_ENABLED is both set and reset"},
+        };
+        const auto optionsBeforeRejected = describeOptions().SerializeAsString();
+        for (const auto& [options, reason] : rejectedRequests) {
+            TestAlterColumnTable(runtime, ++txId, "/MyRoot", TStringBuilder() << R"(
+                Name: "ColumnTable"
+                AlterSchema { Options { ResetOptions: "DEDUPLICATION_ENABLED" )" << options << R"( } }
+            )", {{NKikimrScheme::StatusSchemeError, reason}});
+            UNIT_ASSERT_VALUES_EQUAL(describeOptions().SerializeAsString(), optionsBeforeRejected);
+        }
+
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "ColumnTable"
+            AlterSchema { Options { ResetOptions: "DEDUPLICATION_ENABLED" } }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        {
+            const auto options = describeOptions();
+            UNIT_ASSERT(!options.HasDeduplicationEnabled());
+            UNIT_ASSERT_VALUES_EQUAL(options.GetScanReaderPolicyName(), "PLAIN");
+            UNIT_ASSERT(options.HasCompactionPlannerConstructor());
+        }
+
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "ColumnTable"
+            AlterSchema {
+                Options {
+                    ResetOptions: "SCAN_READER_POLICY_NAME"
+                    ResetOptions: "INSERT_OPTIONS"
+                    ResetOptions: "COMPACTION_PLANNER"
+                    ResetOptions: "METADATA_MEMORY_MANAGER.CLASS_NAME"
+                    ResetOptions: "CACHE_BLOBS_AFTER_WRITE"
+                }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        {
+            const auto options = describeOptions();
+            UNIT_ASSERT(!options.HasScanReaderPolicyName());
+            UNIT_ASSERT(!options.HasInsertOptions());
+            UNIT_ASSERT(!options.HasCompactionPlannerConstructor());
+            UNIT_ASSERT(!options.HasMetadataManagerConstructor());
+            UNIT_ASSERT(!options.HasCacheBlobsAfterWrite());
+        }
     }
 
     Y_UNIT_TEST(AlterTtl) {

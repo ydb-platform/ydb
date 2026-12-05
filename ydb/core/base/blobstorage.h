@@ -200,11 +200,19 @@ struct TEvBlobStorage {
         EvVSync,
         EvVSyncFull,
         EvVSyncGuid,
+        EvVDiskLeaderElectionHello,
+        EvVDiskLeaderElectionRequestVote,
+        EvVDiskLeaderElectionHeartbeat,
+        EvVDiskLeaderElectionLeaderRemoved,
+        EvVDiskLeaderElectionStateReport,
 
         EvVDiskReply = EvPut + 5 * 512,                         /// 268 634 624
         EvVSyncResult,
         EvVSyncFullResult,
         EvVSyncGuidResult,
+        EvVDiskLeaderElectionHelloResult,
+        EvVDiskLeaderElectionRequestVoteResult,
+        EvVDiskLeaderElectionHeartbeatResult,
 
         // vdisk <-> controller interface,
         EvCnt = EvPut + 6 * 512,                                /// 268 635 136
@@ -435,6 +443,11 @@ struct TEvBlobStorage {
         EvFullSyncIdle,
         EvSyncLogReserveFullSync,
         EvSyncLogWatch,
+        EvSyncerTailAppend,
+        EvSyncerTailAppended,
+        EvSyncerTailRead,
+        EvSyncerTailFragment,
+        EvSyncerTailSpoolError,
 
         EvYardInitResult = EvPut + 9 * 512,                     /// 268 636 672
         EvLogResult,
@@ -514,6 +527,11 @@ struct TEvBlobStorage {
         EvCompactionArbiter,
         EvSyncLogReserveFullSyncResult,
         EvSyncLogChanged,
+        EvFullSyncTailCommitted,
+        EvFullSyncBaselineReady,
+        EvDrainFullSyncTail,
+        EvCancelFullSyncJob,
+        EvAdoptFullSyncTail,
 
         // internal proxy interface
         EvUnusedLocal1 = EvPut + 10 * 512, // Not used.    /// 268 637 184
@@ -693,6 +711,18 @@ struct TEvBlobStorage {
         EvMirror3dcRepairScanResult,
         EvRunMirror3dcRepair,
         EvRunMirror3dcRepairResult,
+
+        EvVDiskLeaderElected,
+        EvVDiskLeaderRemoved,
+        EvVDiskLeaderQuorumChanged,
+        EvVDiskLeaderVDiskConnected,
+        EvVDiskLeaderVDiskDisconnected,
+        EvVDiskLeaderVDiskStateChanged,
+        EvVDiskLeaderPeerSend,
+        EvUnusedLocal5,
+        EvVDiskLeaderPeerMessage,
+        EvVDiskLeaderUpdateState,
+        EvVDiskLeaderPeerReset,
 
         EvEnd
     };
@@ -2772,6 +2802,14 @@ struct TEvBlobStorage {
     struct TEvVTakeSnapshotResult;
     struct TEvVReleaseSnapshot;
     struct TEvVReleaseSnapshotResult;
+    struct TEvVDiskLeaderElectionHello;
+    struct TEvVDiskLeaderElectionHelloResult;
+    struct TEvVDiskLeaderElectionRequestVote;
+    struct TEvVDiskLeaderElectionRequestVoteResult;
+    struct TEvVDiskLeaderElectionHeartbeat;
+    struct TEvVDiskLeaderElectionHeartbeatResult;
+    struct TEvVDiskLeaderElectionLeaderRemoved;
+    struct TEvVDiskLeaderElectionStateReport;
 
 
     struct TEvControllerRegisterNode;

@@ -144,6 +144,19 @@ def create_table(session, path, table_type):
     session.execute_scheme(query)
 
 
+def test_tools_infer_csv_quotes_identifiers(tmp_path):
+    csv_path = tmp_path / "input.csv"
+    csv_path.write_text("1,2\n3,4\n")
+    result = yatest.common.execute([
+        ydb_bin(), "tools", "infer", "csv", str(csv_path),
+        "--columns", "key\az,qty", "--path", "sales??2026\\`archive\\",
+    ])
+    ddl = result.std_out.decode("utf-8")
+    assert r"CREATE TABLE `sales??2026\x5C``archive\x5C`" in ddl
+    assert r"`key\az` Int64 NOT NULL" in ddl
+    assert r"PRIMARY KEY (`key\az`)" in ddl
+
+
 @pytest.mark.parametrize("table_type", ["row", "column"])
 class TestImpex(BaseCliTestWithDatabase):
 

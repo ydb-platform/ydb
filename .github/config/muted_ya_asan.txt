@@ -11,7 +11,6 @@ ydb/core/blobstorage/ut_blobstorage/ut_replication Replication.Phantoms_block4_2
 ydb/core/blobstorage/ut_blobstorage/ut_replication Replication.Phantoms_block4_2_disk3
 ydb/core/blobstorage/ut_blobstorage/ut_replication Replication.Phantoms_block4_2_disk6
 ydb/core/blobstorage/ut_blobstorage/ut_replication Replication.Phantoms_block4_2_disk7
-ydb/core/blobstorage/ut_blobstorage/ut_replication Replication.Phantoms_block4_2_disk8
 ydb/core/blobstorage/ut_blobstorage/ut_replication Replication.Phantoms_mirror3dc
 ydb/core/blobstorage/ut_blobstorage/ut_replication Replication.Phantoms_mirror3of4
 ydb/core/blobstorage/ut_blobstorage/ut_replication unittest.[*/*] chunk

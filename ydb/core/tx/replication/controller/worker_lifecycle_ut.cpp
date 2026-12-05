@@ -537,7 +537,13 @@ Y_UNIT_TEST_SUITE(WorkerLifecycle) {
 
         s.RebootController();
         const TWorkerId child(s.Root.ReplicationId(), s.Root.TargetId(), children.at(0));
-        s.Handshake({s.Root, child, TWorkerId(s.Root.ReplicationId(), s.Root.TargetId(), children.at(1))});
+        s.Handshake({s.Root, child});
+
+        // The persisted sibling is absent from the service. Wait for the startup
+        // scan to boot it before stopping the child that the service adopted.
+        const auto sibling = children.at(1);
+        UNIT_ASSERT_VALUES_EQUAL_C(s.WaitStarted({sibling}, TDuration::Seconds(30)).size(), 1,
+            "startup scan did not boot the missing sibling");
 
         s.Env.SendAsync(s.ControllerId, new TEvService::TEvWorkerStatus(child, NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED));
 

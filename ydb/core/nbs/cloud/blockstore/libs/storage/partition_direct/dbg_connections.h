@@ -43,7 +43,25 @@ struct TDDiskConnection
 
     ui64 ConfirmedSessionSeqNo = 0;
 
+    // The connect attempt whose disconnect notification is current, 0 if
+    // none. The transport also reports a disconnect for an attempt that
+    // failed or was still pending at the disconnect, so a notification from
+    // an earlier attempt must not trigger another reconnect.
+    ui64 ConnectAttempt = 0;
+
+    // How many times the connection was lost with its interconnect session.
+    // Such a connection is re-established, so a waiter compares the count to
+    // tell the loss from a failed connect.
+    ui64 DisconnectCount = 0;
+
     void ResetSession();
+
+    // Releases the waiters of a pending connect with the error and makes its
+    // result ignored. Nothing is done when the connect has completed.
+    void AbandonPendingConnect(const NProto::TError& error);
+
+    // The last connect succeeded and the connection has not been reset since.
+    [[nodiscard]] bool IsConnected() const;
     [[nodiscard]] const TFuture& GetFuture() const;
     [[nodiscard]] TString DebugPrint() const;
 };
@@ -68,6 +86,9 @@ public:
         ui32 dbgConnectionsConfigGeneration);
 
     void MarkSlotDead(THostIndex host, ui32 dbgConnectionsConfigGeneration);
+
+    // Abandons the pending connects of all slots.
+    void AbandonPendingConnects(const NProto::TError& error);
 
     [[nodiscard]] ui32 GetGeneration() const;
     [[nodiscard]] size_t GetSlotCount() const;

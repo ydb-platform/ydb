@@ -67,6 +67,10 @@ public:
     // PBuffer IDs requested for listing, in request order.
     TVector<TDDiskId> RequestedPBufferIds;
 
+    // The connection token sent with the last listing request to a PBuffer.
+    TMap<TDDiskId, std::optional<NKikimr::NDDisk::TConnectionToken>>
+        LastListRequestTokens;
+
     // Captures the ordered persistentBufferIds of the last WriteToManyPBuffers
     // call (the first element is expected to be the coordinator's DDisk).
     TVector<NKikimrBlobStorage::NDDisk::TDDiskId>
@@ -117,7 +121,8 @@ public:
     [[nodiscard]] TVector<NKikimr::NDDisk::TQueryCredentials>
     GetConnectCredentials(EConnectionType type, const TDDiskId& ddiskId) const;
 
-    // Simulates an IC break for the given host.
+    // Simulates an IC break for the given host: resolves the disconnect
+    // futures of all Connect() calls since the previous break.
     void FireDisconnect(
         EConnectionType type,
         const TDDiskId& ddiskId,
@@ -226,8 +231,11 @@ private:
     // observed for the given (type, ddiskId), ordered by call.
     TMap<TKey, TVector<NKikimr::NDDisk::TQueryCredentials>> ConnectCredentials;
 
-    // disconnectCB stored per host during Connect().
-    TMap<TKey, NThreading::TPromise<ui32>> StoredDisconnectFutures;
+    // disconnectCB of every Connect() per host. Like the IC transport, a
+    // disconnect fires those of all attempts since the previous disconnect,
+    // failed and pending attempts included (the IC transport skips only
+    // undelivered connects).
+    TMap<TKey, TVector<NThreading::TPromise<ui32>>> StoredDisconnectFutures;
 
     // In-flight pending DDisk reads/writes.
     TMap<TKey, TReadPromise> PendingReadsFromDDisk;

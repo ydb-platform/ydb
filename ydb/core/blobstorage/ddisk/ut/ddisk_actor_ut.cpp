@@ -2022,10 +2022,11 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                 UNIT_ASSERT(ctx.ConsumeUnsolicitedPDiskEvent(event));
             }
         }
+        // The successful deletion has already dropped the tablet's connection and its session.
         auto disconnect = std::make_unique<NDDisk::TEvDisconnect>();
         creds.SerializeForRequest(disconnect->Record.MutableCredentials());
         AssertStatus(SendToDDiskAndWait<NDDisk::TEvDisconnectResult>(ctx, disk.ServiceId,
-            disconnect.release()), TReplyStatus::OK);
+            disconnect.release()), TReplyStatus::SESSION_MISMATCH);
         advance(TDuration::Seconds(4));
         UNIT_ASSERT(query()->Get()->Tablets.empty());
     }
@@ -13667,6 +13668,12 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             UNIT_ASSERT_VALUES_EQUAL(result->Cookie, 701);
             AssertNoClientReplyBeforeSentinel(ctx, "session replacement must not produce a second deletion reply");
 
+            // The deletion drops only the connections of its own or an older generation: the generation 2
+            // connection made while it was in flight stays active, so a generation 1 connect is still BLOCKED.
+            AssertStatus(SendToDDiskAndWait<NDDisk::TEvConnectResult>(ctx, disk.ServiceId,
+                new NDDisk::TEvConnect(NDDisk::TQueryCredentials::ToDDisk(229, 1, 0, std::nullopt, 0))),
+                TReplyStatus::BLOCKED);
+
             SendToDDisk(ctx, disk.ServiceId, new NDDisk::TEvDeleteTabletChunks(freshCreds), 702);
             auto retry = WaitFromDDisk<NDDisk::TEvDeleteTabletChunksResult>(ctx);
             AssertStatus(retry, TReplyStatus::OK);
@@ -13705,6 +13712,8 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             WaitFromDDisk<NDDisk::TEvDeleteTabletChunksResult>(ctx), TReplyStatus::OK);
 
         // A later sync can allocate the vchunk again and receives a fresh extent generation.
+        // The successful deletion dropped the tablet's connection, so reconnect first.
+        creds = Connect(ctx, disk.ServiceId, 229, 1);
         constexpr ui32 SourcePDiskId = 88;
         const TActorId sourceEdge = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
         ctx.Runtime.RegisterService(
@@ -16077,6 +16086,294 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             AssertStatus(WaitFromDDisk<NDDisk::TEvDeleteTabletChunksResult>(ctx), TReplyStatus::OK);
             UNIT_ASSERT_VALUES_EQUAL(sampleDataBytes(), 0);
         }
+    }
+
+    namespace {
+
+    // Delivers a TEvConnect to the service as if it arrived over the given interconnect session.
+    void SendConnectOverSession(TTestContext& ctx, const TActorId& serviceId, const TActorId& session,
+            const NDDisk::TQueryCredentials& creds) {
+        auto serialized = IEventHandle(serviceId, session, new NDDisk::TEvConnect(creds)).GetChainBuffer();
+        ctx.Runtime.Send(new IEventHandle(session, NDDisk::TEvConnect::EventType, IEventHandle::TEventFlags(0),
+            serviceId, session, std::move(serialized), 0, TScopeId(), NWilson::TTraceId()), NodeId);
+    }
+
+    // A real session acknowledges a subscription; the actor must tolerate that in its strict state function.
+    void AckSessionSubscription(TTestContext& ctx, const TActorId& serviceId, const TActorId& session) {
+        ctx.Runtime.Send(new IEventHandle(serviceId, session, new TEvInterconnect::TEvNodeConnected(NodeId)), NodeId);
+        AdvanceDDiskTestTime(ctx, TDuration::MilliSeconds(1));
+    }
+
+    void LoseSession(TTestContext& ctx, const TActorId& serviceId, const TActorId& session) {
+        ctx.Runtime.Send(new IEventHandle(serviceId, session, new TEvInterconnect::TEvNodeDisconnected(NodeId)), NodeId);
+        AdvanceDDiskTestTime(ctx, TDuration::MilliSeconds(1));
+    }
+
+    void AssertConnectStatus(TTestContext& ctx, const TActorId& serviceId, const NDDisk::TQueryCredentials& creds,
+            TReplyStatus::E status) {
+        AssertStatus(SendToDDiskAndWait<NDDisk::TEvConnectResult>(ctx, serviceId, new NDDisk::TEvConnect(creds)), status);
+    }
+
+    // The credentials of the connection established by a connect reply.
+    NDDisk::TQueryCredentials WithConnectResult(NDDisk::TQueryCredentials creds, IEventHandle& reply) {
+        const auto& record = reply.Get<NDDisk::TEvConnectResult>()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(record.GetStatus()), static_cast<int>(TReplyStatus::OK));
+        creds.DDiskInstanceGuid = record.GetDDiskInstanceGuid();
+        creds.ConnectionToken.emplace(record.GetConnectionToken());
+        return creds;
+    }
+
+    // The connection's token is accepted while it is active and rejected once it is deactivated.
+    void AssertReadStatus(TTestContext& ctx, const TActorId& serviceId, const NDDisk::TQueryCredentials& creds,
+            TReplyStatus::E status) {
+        AssertStatus(SendToDDiskAndWait<NDDisk::TEvReadResult>(ctx, serviceId,
+            new NDDisk::TEvRead(creds, {0, 0, BlockSize}, NDDisk::TReadInstruction(true))), status);
+    }
+
+    // Connects through a fake interconnect session, loses the session and checks that the connection is gone
+    // while an older generation stays blocked.
+    void CheckConnectionDeactivatedOnSessionLoss(bool persistentBuffer) {
+        TTestContext ctx;
+        const auto disk = ctx.CreateDDisk(130, 1);
+        const TActorId& serviceId = persistentBuffer ? disk.PBServiceId : disk.ServiceId;
+        const TActorId session = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
+        const auto makeCreds = [&](ui32 generation) {
+            return persistentBuffer
+                ? NDDisk::TQueryCredentials::ToPersistentBuffer(77, generation, std::nullopt, 0)
+                : NDDisk::TQueryCredentials::ToDDisk(77, generation, 0, std::nullopt, 0);
+        };
+
+        ui32 subscriptions = 0;
+        ctx.Runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvents::TEvSubscribe::EventType && ev->Recipient == session) {
+                ++subscriptions;
+                return false; // the fake session absorbs the subscription; its edge actor captures only awaited events
+            }
+            return true;
+        };
+
+        // The connect arrives over the interconnect session, so the reply is forwarded back through it.
+        SendConnectOverSession(ctx, serviceId, session, makeCreds(5));
+        const auto connected = WithConnectResult(makeCreds(5), *ctx.Runtime.WaitForEdgeActorEvent({session}));
+        AdvanceDDiskTestTime(ctx, TDuration::MilliSeconds(1));
+
+        UNIT_ASSERT_VALUES_EQUAL_C(subscriptions, 1, "the connection must subscribe to its interconnect session");
+        AckSessionSubscription(ctx, serviceId, session);
+        AssertConnectStatus(ctx, serviceId, makeCreds(4), TReplyStatus::BLOCKED);
+
+        // The connection must be deactivated when its interconnect session is lost: its token is rejected.
+        LoseSession(ctx, serviceId, session);
+        auto disconnect = std::make_unique<NDDisk::TEvDisconnect>();
+        connected.SerializeForRequest(disconnect->Record.MutableCredentials());
+        AssertStatus(SendToDDiskAndWait<NDDisk::TEvDisconnectResult>(ctx, serviceId, disconnect.release()),
+            TReplyStatus::SESSION_MISMATCH);
+
+        // The client did not disconnect, so an older generation is still blocked until the tablet reconnects.
+        AssertConnectStatus(ctx, serviceId, makeCreds(4), TReplyStatus::BLOCKED);
+        AssertConnectStatus(ctx, serviceId, makeCreds(5), TReplyStatus::OK);
+        AssertConnectStatus(ctx, serviceId, makeCreds(4), TReplyStatus::BLOCKED);
+    }
+
+    } // anonymous namespace
+
+    Y_UNIT_TEST(DDiskConnectionDeactivatedOnSessionLoss) {
+        CheckConnectionDeactivatedOnSessionLoss(false);
+    }
+
+    Y_UNIT_TEST(PersistentBufferConnectionDeactivatedOnSessionLoss) {
+        CheckConnectionDeactivatedOnSessionLoss(true);
+    }
+
+    Y_UNIT_TEST(SessionLossKeepsOlderDDiskSessionBlocked) {
+        TTestContext ctx;
+        const auto disk = ctx.CreateDDisk(135, 1);
+        const TActorId session = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
+        ctx.Runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            return ev->Recipient != session; // the fake session absorbs forwarded replies and subscriptions
+        };
+
+        SendConnectOverSession(ctx, disk.ServiceId, session, NDDisk::TQueryCredentials::ToDDisk(82, 5, 3, std::nullopt, 0));
+        AdvanceDDiskTestTime(ctx, TDuration::MilliSeconds(1));
+        LoseSession(ctx, disk.ServiceId, session);
+
+        AssertConnectStatus(ctx, disk.ServiceId, NDDisk::TQueryCredentials::ToDDisk(82, 5, 2, std::nullopt, 0),
+            TReplyStatus::BLOCKED);
+        AssertConnectStatus(ctx, disk.ServiceId, NDDisk::TQueryCredentials::ToDDisk(82, 5, 3, std::nullopt, 0),
+            TReplyStatus::OK);
+    }
+
+    Y_UNIT_TEST(SessionLossKeepsOlderGenerationInternalRequestsFenced) {
+        TTestContext ctx;
+        const auto disk = ctx.CreateDDisk(137, 1);
+        const TActorId session = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
+        ctx.Runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            return ev->Recipient != session; // the fake session absorbs forwarded replies and subscriptions
+        };
+
+        SendConnectOverSession(ctx, disk.ServiceId, session, NDDisk::TQueryCredentials::ToDDisk(84, 5, 0, std::nullopt, 0));
+        AdvanceDDiskTestTime(ctx, TDuration::MilliSeconds(1));
+        LoseSession(ctx, disk.ServiceId, session);
+
+        // Forwarding on behalf of an older generation is rejected as it was while the connection was active.
+        AssertReadStatus(ctx, disk.ServiceId, NDDisk::TQueryCredentials::ForInternal(84, 4, std::nullopt, 0),
+            TReplyStatus::SESSION_MISMATCH);
+        AssertReadStatus(ctx, disk.ServiceId, NDDisk::TQueryCredentials::ForInternal(84, 5, std::nullopt, 0),
+            TReplyStatus::OK);
+    }
+
+    Y_UNIT_TEST(DeleteTabletChunksDropsTabletConnections) {
+        TTestContext ctx;
+        const auto disk = ctx.CreateDDisk(131, 1);
+        const auto creds = Connect(ctx, disk.ServiceId, 78, 1);
+        const auto secondGroup = Connect(ctx, disk.ServiceId, 78, 1, 1);
+        const auto otherTablet = Connect(ctx, disk.ServiceId, 79, 1);
+
+        AssertStatus(SendToDDiskAndWait<NDDisk::TEvDeleteTabletChunksResult>(ctx, disk.ServiceId,
+            new NDDisk::TEvDeleteTabletChunks(creds)), TReplyStatus::OK);
+
+        // The connections of every direct block group of the tablet are dropped.
+        AssertReadStatus(ctx, disk.ServiceId, creds, TReplyStatus::SESSION_MISMATCH);
+        AssertReadStatus(ctx, disk.ServiceId, secondGroup, TReplyStatus::SESSION_MISMATCH);
+        AssertReadStatus(ctx, disk.ServiceId, otherTablet, TReplyStatus::OK);
+    }
+
+    Y_UNIT_TEST(DeleteTabletChunksClearsSessionLossBlock) {
+        TTestContext ctx;
+        const auto disk = ctx.CreateDDisk(136, 1);
+        const TActorId session = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
+        ctx.Runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            return ev->Recipient != session; // the fake session absorbs forwarded replies and subscriptions
+        };
+
+        // The connection of the second direct block group is lost with its session.
+        SendConnectOverSession(ctx, disk.ServiceId, session, NDDisk::TQueryCredentials::ToDDisk(83, 5, 0, std::nullopt, 1));
+        AdvanceDDiskTestTime(ctx, TDuration::MilliSeconds(1));
+        LoseSession(ctx, disk.ServiceId, session);
+        AssertConnectStatus(ctx, disk.ServiceId, NDDisk::TQueryCredentials::ToDDisk(83, 4, 0, std::nullopt, 1),
+            TReplyStatus::BLOCKED);
+
+        // The tablet is deleted through another group: nothing is left to protect.
+        const auto creds = Connect(ctx, disk.ServiceId, 83, 5);
+        AssertStatus(SendToDDiskAndWait<NDDisk::TEvDeleteTabletChunksResult>(ctx, disk.ServiceId,
+            new NDDisk::TEvDeleteTabletChunks(creds)), TReplyStatus::OK);
+        AssertConnectStatus(ctx, disk.ServiceId, NDDisk::TQueryCredentials::ToDDisk(83, 4, 0, std::nullopt, 1),
+            TReplyStatus::OK);
+    }
+
+    Y_UNIT_TEST(ConnectionMovedToAnotherSessionSurvivesOldSessionLoss) {
+        TTestContext ctx;
+        const auto disk = ctx.CreateDDisk(132, 1);
+        const TActorId oldSession = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
+        const TActorId newSession = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
+        const auto creds = NDDisk::TQueryCredentials::ToDDisk(80, 5, 0, std::nullopt, 0);
+        std::map<TActorId, ui32> subscriptions;
+        std::optional<NDDisk::TQueryCredentials> connected;
+        ctx.Runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            // the fake sessions absorb forwarded replies and subscriptions
+            if (ev->GetTypeRewrite() == TEvents::TEvSubscribe::EventType) {
+                ++subscriptions[ev->Recipient];
+            } else if (ev->Type == NDDisk::TEvConnectResult::EventType && ev->Recipient == newSession) {
+                connected = WithConnectResult(creds, *ev);
+            }
+            return ev->Recipient != oldSession && ev->Recipient != newSession;
+        };
+
+        // The same client reconnects over another session: the connection is rebound to it.
+        SendConnectOverSession(ctx, disk.ServiceId, oldSession, creds);
+        AdvanceDDiskTestTime(ctx, TDuration::MilliSeconds(1));
+        SendConnectOverSession(ctx, disk.ServiceId, newSession, creds);
+        AdvanceDDiskTestTime(ctx, TDuration::MilliSeconds(1));
+        UNIT_ASSERT(connected);
+
+        // The rebound connection must be subscribed to the session it now lives on.
+        UNIT_ASSERT_VALUES_EQUAL(subscriptions[oldSession], 1);
+        UNIT_ASSERT_VALUES_EQUAL(subscriptions[newSession], 1);
+        AckSessionSubscription(ctx, disk.ServiceId, oldSession);
+        AckSessionSubscription(ctx, disk.ServiceId, newSession);
+
+        // Losing the old session must not deactivate a connection that moved to another one.
+        LoseSession(ctx, disk.ServiceId, oldSession);
+        AssertReadStatus(ctx, disk.ServiceId, *connected, TReplyStatus::OK);
+
+        LoseSession(ctx, disk.ServiceId, newSession);
+        AssertReadStatus(ctx, disk.ServiceId, *connected, TReplyStatus::SESSION_MISMATCH);
+    }
+
+    Y_UNIT_TEST(SessionLossDeactivatesEveryConnectionOfSession) {
+        TTestContext ctx;
+        const auto disk = ctx.CreateDDisk(138, 1);
+        const TActorId session = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
+        const TActorId otherSession = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
+        std::map<TActorId, ui32> subscriptions;
+        ctx.Runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvents::TEvSubscribe::EventType) {
+                ++subscriptions[ev->Recipient];
+                return false; // the fake sessions absorb the subscriptions; their edge actors capture only awaited events
+            }
+            return true;
+        };
+        // The connect arrives over the interconnect session, so the reply is forwarded back through it.
+        const auto connect = [&](const TActorId& via, const NDDisk::TQueryCredentials& creds) {
+            SendConnectOverSession(ctx, disk.ServiceId, via, creds);
+            return WithConnectResult(creds, *ctx.Runtime.WaitForEdgeActorEvent({via}));
+        };
+
+        // Two direct block groups of one tablet and another tablet share a session.
+        const auto firstGroup = connect(session, NDDisk::TQueryCredentials::ToDDisk(85, 5, 0, std::nullopt, 0));
+        const auto secondGroup = connect(session, NDDisk::TQueryCredentials::ToDDisk(85, 5, 0, std::nullopt, 1));
+        const auto otherTablet = connect(session, NDDisk::TQueryCredentials::ToDDisk(86, 5, 0, std::nullopt, 0));
+        const auto control = connect(otherSession, NDDisk::TQueryCredentials::ToDDisk(87, 5, 0, std::nullopt, 0));
+        AdvanceDDiskTestTime(ctx, TDuration::MilliSeconds(1));
+        UNIT_ASSERT_VALUES_EQUAL_C(subscriptions[session], 1, "one subscription per interconnect session");
+        UNIT_ASSERT_VALUES_EQUAL(subscriptions[otherSession], 1);
+
+        // Every connection of the lost session is deactivated; the other session's one is kept.
+        LoseSession(ctx, disk.ServiceId, session);
+        AssertReadStatus(ctx, disk.ServiceId, firstGroup, TReplyStatus::SESSION_MISMATCH);
+        AssertReadStatus(ctx, disk.ServiceId, secondGroup, TReplyStatus::SESSION_MISMATCH);
+        AssertReadStatus(ctx, disk.ServiceId, otherTablet, TReplyStatus::SESSION_MISMATCH);
+        AssertReadStatus(ctx, disk.ServiceId, control, TReplyStatus::OK);
+    }
+
+    Y_UNIT_TEST(ConnectionDeactivatedWhenSessionSubscriptionIsUndelivered) {
+        TTestContext ctx;
+        const auto disk = ctx.CreateDDisk(133, 1);
+        // The session actor is already gone: nothing is registered under this id.
+        const TActorId deadSession(NodeId, "deadsess");
+        const auto connected = Connect(ctx, disk.ServiceId, 81, 5);
+
+        // The same session moves to the dead interconnect session and keeps its token.
+        SendConnectOverSession(ctx, disk.ServiceId, deadSession, NDDisk::TQueryCredentials::ToDDisk(81, 5, 0, std::nullopt, 0));
+        AdvanceDDiskTestTime(ctx, TDuration::MilliSeconds(1));
+
+        // The connection must be deactivated when its session cannot be subscribed to.
+        AssertReadStatus(ctx, disk.ServiceId, connected, TReplyStatus::SESSION_MISMATCH);
+    }
+
+    Y_UNIT_TEST(ShutdownUnsubscribesFromClientSessions) {
+        TTestContext ctx;
+        const auto disk = ctx.CreateDDisk(134, 1);
+        const TActorId session = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
+        const TActorId ddiskId = ctx.Runtime.GetNode(NodeId)->ActorSystem->LookupLocalService(disk.ServiceId);
+        ui32 unsubscriptions = 0;
+        ctx.Runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            // the fake session absorbs forwarded replies and subscriptions
+            if (ev->GetTypeRewrite() == TEvents::TEvUnsubscribe::EventType && ev->Recipient == session) {
+                UNIT_ASSERT_VALUES_EQUAL(ev->Sender, ddiskId);
+                ++unsubscriptions;
+            }
+            return ev->Recipient != session;
+        };
+
+        SendConnectOverSession(ctx, disk.ServiceId, session,
+            NDDisk::TQueryCredentials::ToDDisk(82, 5, 0, std::nullopt, 0));
+        AdvanceDDiskTestTime(ctx, TDuration::MilliSeconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(unsubscriptions, 0);
+
+        ctx.Runtime.RegisterService(MakeBlobStorageNodeWardenID(NodeId), ctx.Edge);
+        SendToDDisk(ctx, disk.ServiceId, new TEvents::TEvPoison());
+        WaitFromDDisk<TEvents::TEvGone>(ctx);
+        UNIT_ASSERT_VALUES_EQUAL_C(unsubscriptions, 1, "a stopping actor must unsubscribe from the client's session");
     }
 
 } // Y_UNIT_TEST_SUITE

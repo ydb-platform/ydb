@@ -6,8 +6,11 @@ using namespace NYdb;
 using namespace NYdb::NTable;
 
 Y_UNIT_TEST_SUITE(KqpRelativePathPrefix) {
-    Y_UNIT_TEST(LiteralRelativePath) {
-        TKikimrRunner kikimr(TKikimrSettings().SetWithSampleTables(false));
+    Y_UNIT_TEST_TWIN(LiteralRelativePath, enableRelativePaths) {
+        TKikimrSettings settings;
+        settings.SetWithSampleTables(false);
+        settings.FeatureFlags.SetEnableRelativePaths(enableRelativePaths);
+        TKikimrRunner kikimr(settings);
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 

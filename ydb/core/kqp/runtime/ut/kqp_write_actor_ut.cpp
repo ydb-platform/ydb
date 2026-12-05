@@ -3,6 +3,7 @@
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/common/buffer/buffer.h>
 #include <ydb/core/kqp/common/kqp_shard_meta.h>
+#include <ydb/core/kqp/common/simple/kqp_event_ids.h>
 #include <ydb/core/kqp/runtime/kqp_lock_logging.h>
 #include <ydb/core/kqp/runtime/kqp_write_actor.h>
 #include <ydb/core/kqp/runtime/kqp_write_actor_settings.h>
@@ -571,6 +572,14 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
         UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
     }
 
+    auto CountBufferWriteResults(TTestActorRuntime& runtime, TActorId buffer, THashMap<TActorId, size_t>& counts) {
+        return runtime.AddObserver([buffer, &counts](IEventHandle::TPtr& ev) {
+            if (ev->Sender == buffer && ev->GetTypeRewrite() == TKqpEvents::EvBufferWriteResult) {
+                ++counts[ev->Recipient];
+            }
+        });
+    }
+
     void CheckProducerCanContinueWriting(EOpenFrame scenario) {
         const bool returning = scenario == EOpenFrame::Returning;
         const auto previous = GetWriteActorSettings();
@@ -687,6 +696,8 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
                 {NScheme::TTypeInfo(NScheme::NTypeIds::Uint64)}});
             auto alloc = std::make_shared<TScopedAlloc>(__LOCATION__, TAlignedPagePoolCounters(), false);
             const auto buffer = StartBufferWriter(runtime, edge, manager, alloc);
+            THashMap<TActorId, size_t> replies;
+            auto observer = CountBufferWriteResults(runtime, buffer, replies);
             auto settings = MakeBufferSinkSettings(runtime, buffer, manager->GetIsolationLevel());
             if (returning) {
                 *settings.AddReturningColumns() = settings.GetColumns(0);
@@ -699,6 +710,9 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
                 NEvents::TDataEvents::TEvWriteResult::BuildCompleted(ShardId).release(), 0, request->Cookie));
             runtime.WaitFor("write finished", [&] { return callbacks.Finished || !callbacks.Errors.Empty(); });
             UNIT_ASSERT_C(callbacks.Errors.Empty(), callbacks.Errors.ToOneLineString());
+            UNIT_ASSERT_VALUES_EQUAL(replies.size(), 1);
+            // Under pressure the closing ACK follows the rows and carries IsFinal itself.
+            UNIT_ASSERT_VALUES_EQUAL(replies.begin()->second, returning ? 2 : 1);
             if (returning) {
                 UNIT_ASSERT_VALUES_EQUAL(callbacks.ReturnedKeys, (TVector<ui64>{42}));
             }
@@ -733,6 +747,8 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
         *settings.AddReturningColumns() = settings.GetColumns(0);
 
         // Priority one can have its closing frame acknowledged before priority zero registers.
+        THashMap<TActorId, size_t> replies;
+        auto observer = CountBufferWriteResults(runtime, buffer, replies);
         settings.SetPriority(1);
         const auto owner = runtime.Register(new TSinkOwner(returning, settings));
         SendBufferFrame(runtime, edge, owner, {41, 42, 43}, true);
@@ -742,6 +758,9 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
         }));
         UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
         UNIT_ASSERT(!returning.Finished && returning.ReturnedKeys.empty());
+        UNIT_ASSERT_VALUES_EQUAL(replies.size(), 1);
+        const auto forward = replies.begin()->first;
+        UNIT_ASSERT_VALUES_EQUAL(replies.at(forward), 1);
 
         settings.SetPriority(0);
         const auto firstOwner = runtime.Register(new TSinkOwner(first, settings));
@@ -765,6 +784,8 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
             UNIT_ASSERT_VALUES_EQUAL(returning.Finished, limit == 3);
         }
         UNIT_ASSERT_VALUES_EQUAL(returning.ReturnedKeys, (TVector<ui64>{41, 42, 43}));
+        // After the early closing ACK, one message carries both the rows and IsFinal.
+        UNIT_ASSERT_VALUES_EQUAL(replies.at(forward), 2);
         UNIT_ASSERT_C(returning.Errors.Empty(), returning.Errors.ToOneLineString());
         runtime.Send(buffer, edge, new TEvKqpBuffer::TEvTerminate());
         for (const auto id : {firstOwner, owner}) {

@@ -2202,6 +2202,8 @@ public:
         std::vector<ui32> ColumnsIndexes;
         // Handed to the forward actor after each Process() that produces rows.
         std::vector<IDataBatchPtr> Rows;
+        // Once the closing ACK is sent, the task can mark its last RETURNING result as final.
+        bool ClosingAckSent = false;
     };
 
     struct TPathLockInfo {
@@ -3663,8 +3665,8 @@ struct TEvBufferWriteResult : public TEventLocal<TEvBufferWriteResult, TKqpEvent
     TWriteToken Token;
     // Acknowledge one input frame and allow the producer to continue writing.
     bool Ack = false;
-    // With RETURNING, the buffer actor sends IsFinal after all rows and the closing frame's ACK.
-    // The forward actor's local mailbox preserves that order (FIFO). Rows and the ACK may arrive in either order.
+    // The local mailbox is FIFO: all rows and the closing ACK arrive before or with IsFinal.
+    // If both were sent before the task finished, the final message is empty.
     // Without RETURNING, the closing ACK carries IsFinal itself.
     bool IsFinal = false;
     std::vector<IDataBatchPtr> Data;
@@ -4653,10 +4655,7 @@ public:
             --OpenInputTasks;
             task.Close();
         }
-        // A sink without RETURNING can finish as soon as its closing frame is acknowledged.
-        // A transform can still receive rows while the write task is finishing.
-        TQueuedWriteResult ack{.ForwardActorId = ev->Sender, .Token = token, .Ack = true,
-            .IsFinal = ev->Get()->Close && !task.GetReturningInfo()};
+        TQueuedWriteAck ack{.ForwardActorId = ev->Sender, .Token = token, .Close = ev->Get()->Close};
         if (task.IsBlocked()) {
             // Each forward actor can have only one unacknowledged frame.
             YDB_LOG_ENSURE(BlockedAcks.emplace(token.Cookie, std::move(ack)).second);
@@ -4760,17 +4759,13 @@ public:
                 }
                 SendGenSequenceRequests(cookie, writeTask);
                 if (auto& returning = writeTask.GetReturningInfo()) {
-                    const TWriteToken token{writeTask.GetPathId(), cookie};
-                    if (!returning->Rows.empty()) {
+                    const bool isFinal = writeTask.IsFinished() && returning->ClosingAckSent;
+                    if (isFinal || !returning->Rows.empty()) {
                         auto result = std::make_unique<TEvBufferWriteResult>();
-                        result->Token = token;
+                        result->Token = {writeTask.GetPathId(), cookie};
+                        result->IsFinal = isFinal;
                         result->Data.swap(returning->Rows);
                         Send(returning->ForwardActorId, result.release());
-                    }
-                    if (writeTask.IsFinished()) {
-                        // Queue the final marker behind the closing frame's ACK, even under pressure.
-                        AckQueue.push({.ForwardActorId = returning->ForwardActorId, .Token = token,
-                            .Ack = false, .IsFinal = true});
                     }
                 }
                 if (writeTask.IsFinished()) {
@@ -4820,8 +4815,17 @@ public:
             const auto& item = AckQueue.front();
             auto result = std::make_unique<TEvBufferWriteResult>();
             result->Token = item.Token;
-            result->Ack = item.Ack;
-            result->IsFinal = item.IsFinal;
+            result->Ack = true;
+            if (item.Close) {
+                if (auto* task = WriteTasks.FindPtr(item.Token.Cookie); task && task->GetReturningInfo()) {
+                    auto& returning = *task->GetReturningInfo();
+                    YDB_LOG_ENSURE(task->IsClosed() && !returning.ClosingAckSent);
+                    returning.ClosingAckSent = true;
+                } else {
+                    // A finished RETURNING task was erased after sending its rows. A plain sink only needs this ACK.
+                    result->IsFinal = true;
+                }
+            }
             Send(item.ForwardActorId, result.release());
             AckQueue.pop();
         }
@@ -6814,17 +6818,16 @@ private:
     NKikimr::NMiniKQL::TMemoryUsageHolder MemInfo;
     std::shared_ptr<NMiniKQL::THolderFactory> HolderFactory;
 
-    struct TQueuedWriteResult {
+    struct TQueuedWriteAck {
         TActorId ForwardActorId;
         TWriteToken Token;
-        bool Ack;
-        bool IsFinal;
+        bool Close;
     };
 
-    // Input ACKs and final markers retain their send order while waiting for memory.
-    std::queue<TQueuedWriteResult> AckQueue;
+    // Input ACKs wait here until there is enough memory to acknowledge their frames.
+    std::queue<TQueuedWriteAck> AckQueue;
     // Hold one ACK per blocked task until it starts or memory is available.
-    THashMap<ui64, TQueuedWriteResult> BlockedAcks;
+    THashMap<ui64, TQueuedWriteAck> BlockedAcks;
     // Initialized once the first send pass succeeds. A retry of an interrupted first
     // pass must still visit writers whose messages have never been submitted.
     std::optional<THashSet<const TKqpTableWriteActor*>> PendingFlushWriters;

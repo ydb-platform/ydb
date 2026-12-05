@@ -95,9 +95,28 @@ SELECT
     DateTime::GetDayOfWeekName($tm) as WeekDay; -- "Wednesday"
 ```
 
+## Init/Init64 {#init}
+
+Available since version [YQL 2026.03](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2026.03.md#datetime-module).
+
+Creates an internal date-time representation. Unspecified or NULL components default to year 1970, month 1, day 1, and zero for all remaining components. An unspecified or unknown time zone uses GMT. `Timezone` is accepted only as a named argument. Returns NULL for invalid numeric components or invalid dates.
+
+### List of functions
+
+```yql
+DateTime::Init([ Year:Uint16?, Month:Uint8?, Day:Uint8?, Hour:Uint8?, Minute:Uint8?, Second:Uint8?, Microsecond:Uint32?, Timezone:String? ]) -> Resource<TM>?
+DateTime::Init64([ Year:Int32?, Month:Uint8?, Day:Uint8?, Hour:Uint8?, Minute:Uint8?, Second:Uint8?, Microsecond:Uint32?, Timezone:String? ]) -> Resource<TM64>?
+```
+
+```yql
+SELECT DateTime::MakeTimestamp(DateTime::Init(2024 as Year, 2 as Month, 29 as Day)); -- 2024-02-29T00:00:00Z
+```
+
 ## Update {#update}
 
 Updating one or more components in the internal representation. Returns either an updated copy or NULL, if an update produces an invalid date or other inconsistencies.
+
+`Timezone` can only be passed as a named argument.
 
 ### List of functions
 
@@ -270,10 +289,22 @@ Get a string representation of a time using an arbitrary formatting string.
 
 ### List of functions
 
+<<<<<<< HEAD
 * `DateTime::Format(String, alwaysWriteFractionalSeconds:Bool?) -> (Resource<TM>{Flags:AutoMap}) -> String`
+=======
+* Signature:
+
+  ```text
+  DateTime::Format(String, [AlwaysWriteFractionalSeconds:Bool?, WriteOffsetWithColon:Bool?])
+  -> (Resource<TM64>{Flags:AutoMap}) -> String
+  ```
+>>>>>>> 897c6ae5901 (docs: adapt shared YQL reference to YDB and remove YT-only guidance (#59993))
+
+The `WriteOffsetWithColon` parameter is available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#datetime-module).
 
 A set of specifiers is implemented for the formatting string:
 
+<<<<<<< HEAD
 * `%%`: % character.
 * `%Y`: 4-digit year.
 * `%m`: 2-digit month.
@@ -285,6 +316,19 @@ A set of specifiers is implemented for the formatting string:
 * `%Z`: IANA name of the timezone.
 * `%b`: A short three-letter English name of the month (Jan).
 * `%B`: A full English name of the month (January).
+=======
+* `%%`: % character
+* `%Y`: year, 1–6 digits and sign for BC dates
+* `%m`: 2-digit month
+* `%d`: 2-digit day
+* `%H`: 2-digit hour
+* `%M`: 2-digit minutes
+* `%S`: 2-digit seconds. Non-zero microseconds add a fractional part of up to 6 digits. When `AlwaysWriteFractionalSeconds` is `True`, the fractional part always contains exactly 6 digits, including `.000000` for whole seconds.
+* `%z`: `+hhmm` or `-hhmm` by default; `+hh:mm` or `-hh:mm` when `WriteOffsetWithColon` is `True`.
+* `%Z`: IANA name of the timezone
+* `%b`: A short three-letter English name of the month (Jan)
+* `%B`: A full English name of the month (January)
+>>>>>>> 897c6ae5901 (docs: adapt shared YQL reference to YDB and remove YT-only guidance (#59993))
 
 All other characters in the format string are passed on without changes.
 
@@ -306,8 +350,11 @@ Parse a string into an internal representation using an arbitrary formatting str
 
 * `DateTime::Parse(String) -> (String{Flags:AutoMap}) -> Resource<TM>?`
 
+The `%z` specifier in `DateTime::Parse` and `DateTime::Parse64` is available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#datetime-module).
+
 Implemented specifiers:
 
+<<<<<<< HEAD
 * `%%`: the % character.
 * `%Y`: 4-digit year (1970).
 * `%m`: 2-digit month (1).
@@ -318,6 +365,19 @@ Implemented specifiers:
 * `%Z`: The IANA name of the timezone (GMT).
 * `%b`: A short three-letter case-insensitive English name of the month (Jan).
 * `%B`: A full case-insensitive English name of the month (January).
+=======
+* `%%`: the % character
+* `%Y`: 4-digit year when using `Parse`, or 1–6 digits and sign for BC dates when using `Parse64`
+* `%m`: 2-digit month
+* `%d`: 2-digit day
+* `%H`: 2-digit hour
+* `%M`: 2-digit minutes
+* `%S`: Seconds, can also accept microseconds in the formats from `XX` up to `XX.XXXXXX`
+* `%z`: time zone offset in the format `±hh:mm`, `±hhmm`, or `±hh`.
+* `%Z`: The IANA name of the timezone (e.g., GMT)
+* `%b`: A short three-letter case-insensitive English name of the month (e.g., Jan)
+* `%B`: A full case-insensitive English name of the month (January)
+>>>>>>> 897c6ae5901 (docs: adapt shared YQL reference to YDB and remove YT-only guidance (#59993))
 
 ### Examples
 

@@ -849,10 +849,6 @@ Only connections with matching [producer and message group](../../concepts/topic
 
    {% endlist %}
 
-<<<<<<< HEAD
-=======
-  {% endlist %}
-
   To write by key to multiple partitions, use `topic_client.multiwriter()` (Python SDK 3.37.0 or later). Pass a string key in the `key` parameter of each message. The SDK selects the partition by key and preserves the order of messages with the same key.
 
   {% list tabs %}
@@ -880,7 +876,6 @@ Only connections with matching [producer and message group](../../concepts/topic
   - `ydb.TopicWriterPartitionByKeyBound()` selects the partition whose key range contains the hashed key. The SDK uses this strategy by default when auto-partitioning is enabled or the topic description includes key ranges.
   - `ydb.TopicWriterPartitionByKeyKafka()` uses a Kafka-compatible key hash modulo the partition count. This is the default for topics with a fixed partition count and no key ranges. This strategy rejects partitions with key ranges. For topics with auto-partitioning, use `ydb.TopicWriterPartitionByKeyBound()`.
 
->>>>>>> c0c60cff7b6 (Document writing topic messages by key in the Python SDK (#61695))
 - Java
 
   {% list tabs %}

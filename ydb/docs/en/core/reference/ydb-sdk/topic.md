@@ -521,31 +521,6 @@ Only connections with matching [producer and message group](../../concepts/topic
      ])
    ```
 
-- Java (sync)
-
-  Method `send` blocks until a message is put into writers sending queue.
-  Putting a message into this queue means that the writer will do its best to deliver it.
-  For example, if a writing session will be accidentally closed, the writer will reconnect and try to resend this message on a new session.
-  But putting a message into message queue has no guarantees that this message will be written.
-  For example, there could be errors that will lead to writer shutdown before messages from the queue are sent.
-  If you have to be sure for each message that it is written, use async writer and check status returned by `send` method.
-
-  ```java
-  writer.send(Message.of("11".getBytes()));
-
-<<<<<<< HEAD
-  long timeoutSeconds = 5; // How long should we wait for a message to be put into sending buffer
-  try {
-=======
-    ```python
-    writer = driver.topic_client.writer(topic_path)
-    await writer.write("mess")
-    await writer.write(bytes([1, 2, 3]))
-    await writer.write(["mess-1", "mess-2"])
-    ```
-
-  {% endlist %}
-
   To write by key to multiple partitions, use `topic_client.multiwriter()` (Python SDK 3.37.0 or later). Pass a string key in the `key` parameter of each message. The SDK selects the partition by key and preserves the order of messages with the same key.
 
   {% list tabs %}
@@ -573,26 +548,20 @@ Only connections with matching [producer and message group](../../concepts/topic
   - `ydb.TopicWriterPartitionByKeyBound()` selects the partition whose key range contains the hashed key. The SDK uses this strategy by default when auto-partitioning is enabled or the topic description includes key ranges.
   - `ydb.TopicWriterPartitionByKeyKafka()` uses a Kafka-compatible key hash modulo the partition count. This is the default for topics with a fixed partition count and no key ranges. This strategy rejects partitions with key ranges. For topics with auto-partitioning, use `ydb.TopicWriterPartitionByKeyBound()`.
 
-- Java
+- Java (sync)
 
-  {% list tabs %}
+  Method `send` blocks until a message is put into writers sending queue.
+  Putting a message into this queue means that the writer will do its best to deliver it.
+  For example, if a writing session will be accidentally closed, the writer will reconnect and try to resend this message on a new session.
+  But putting a message into message queue has no guarantees that this message will be written.
+  For example, there could be errors that will lead to writer shutdown before messages from the queue are sent.
+  If you have to be sure for each message that it is written, use async writer and check status returned by `send` method.
 
-  - Synchronous API
+  ```java
+  writer.send(Message.of("11".getBytes()));
 
-    The `send` method blocks control until the message is placed in the send queue.
-    Placing a message in this queue means that the writer will do everything possible to deliver the message.
-    For example, if the write session is interrupted for some reason, the writer will re-establish the connection and try to send this message on a new session.
-    However, placing a message in the send queue does not guarantee that the message will eventually be written.
-    For example, errors may occur that cause the writer to terminate before the messages from the queue are sent.
-    If you need confirmation of successful writing for each message, use an asynchronous writer and check the status returned by the `send` method.
-
-
-    ```java
-    writer.send(Message.of("11".getBytes()));
-
-    long timeoutSeconds = 5; // How long should we wait for a message to be put into sending buffer
-    try {
->>>>>>> c0c60cff7b6 (Document writing topic messages by key in the Python SDK (#61695))
+  long timeoutSeconds = 5; // How long should we wait for a message to be put into sending buffer
+  try {
       writer.send(
               Message.newBuilder()
                       .setData("22".getBytes())

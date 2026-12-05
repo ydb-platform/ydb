@@ -1441,6 +1441,8 @@ Y_UNIT_TEST_SUITE(Http2Integration) {
 
             // Step 2: Read 101 Switching Protocols response
             TString responseBuffer;
+            TStringBuf headers;
+            TStringBuf bufferedFrames;
             {
                 auto deadline = TInstant::Now() + TDuration::Seconds(5);
                 char readBuf[4096];
@@ -1453,7 +1455,7 @@ Y_UNIT_TEST_SUITE(Http2Integration) {
                     ssize_t n = ::recv(fd, readBuf, sizeof(readBuf), 0);
                     if (n > 0) {
                         responseBuffer.append(readBuf, n);
-                        if (responseBuffer.Contains("\r\n\r\n")) {
+                        if (TStringBuf(responseBuffer).TrySplit("\r\n\r\n", headers, bufferedFrames)) {
                             break;
                         }
                     } else if (n == 0) {
@@ -1469,7 +1471,7 @@ Y_UNIT_TEST_SUITE(Http2Integration) {
                         return;
                     }
                 }
-                if (!responseBuffer.StartsWith("HTTP/1.1 101")) {
+                if (!headers.StartsWith("HTTP/1.1 101")) {
                     clientError = "expected 101, got: " + responseBuffer;
                     ::close(fd);
                     clientDone = true;
@@ -1503,6 +1505,10 @@ Y_UNIT_TEST_SUITE(Http2Integration) {
             // reserved for the upgrade response — we don't send a new HEADERS frame
             // for it. Just register that we expect a response on stream 1.
             session.RegisterUpgradeStream("/h2upgrade", "localhost");
+
+            if (!bufferedFrames.empty()) {
+                session.Feed(bufferedFrames.data(), bufferedFrames.size());
+            }
 
             // Flush client preface + SETTINGS
             if (!outputData.empty()) {

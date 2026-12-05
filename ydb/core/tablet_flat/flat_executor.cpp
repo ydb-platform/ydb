@@ -287,6 +287,10 @@ void TExecutor::ReRegisterPageCollections()
         }
     }
 
+    PageCache.ReleasePendingMetadata(nullptr, [this](THolder<IEventBase> event) {
+        Send(MakeSharedPageCacheId(), std::move(event));
+    });
+
     if (TransactionWaitPads) {
         auto it = TransactionWaitPads.begin();
         while (it != TransactionWaitPads.end()) {
@@ -989,6 +993,11 @@ TExecutorCaches TExecutor::CleanupState() {
     BorrowLogic.Destroy();
     VacuumLogic.Destroy();
 
+    // Preserve reusable cores; retire abandoned lookups before the next boot can issue requests
+    PageCache.ReleasePendingMetadata(caches.PageCollections.Get(), [this](THolder<IEventBase> event) {
+        Send(MakeSharedPageCacheId(), std::move(event));
+    });
+
     return caches;
 }
 
@@ -1022,7 +1031,9 @@ void TExecutor::Boot(TEvTablet::TEvBoot::TPtr &ev, const TActorContext &ctx) {
 
     auto executorCaches = CleanupState();
 
-    BootLogic.Reset(new TExecutorBootLogic(this, PageCache, SelfId(), ++BootAttempt, Owner->Info(), maxBootBytesInFly));
+    BootLogic.Reset(new TExecutorBootLogic(
+        this, PageCache, SelfId(), ++BootAttempt, LastPartLoadCookie, Owner->Info(),
+        maxBootBytesInFly));
 
     ProcessIoStats(
         NBlockIO::EDir::Read, NBlockIO::EPriority::Fast,
@@ -1063,7 +1074,9 @@ void TExecutor::FollowerBoot(TEvTablet::TEvFBoot::TPtr &ev, const TActorContext 
 
     auto executorCaches = CleanupState();
 
-    BootLogic.Reset(new TExecutorBootLogic(this, PageCache, SelfId(), ++BootAttempt, Owner->Info(), maxBootBytesInFly));
+    BootLogic.Reset(new TExecutorBootLogic(
+        this, PageCache, SelfId(), ++BootAttempt, LastPartLoadCookie, Owner->Info(),
+        maxBootBytesInFly));
 
     ProcessIoStats(
         NBlockIO::EDir::Read, NBlockIO::EPriority::Fast,
@@ -1629,13 +1642,19 @@ bool TExecutor::PrepareExternalPart(TPendingPartSwitch &partSwitch, TPendingPart
             PendingBlobQueue.SendRequests(SelfId());
             return true;
         }
-        if (stage->Fetching) {
+        if (stage->FetchCookie) {
             return true;
         }
         if (auto fetch = stage->Loader.Run({.PreloadIndex = true, .PreloadData = PreloadTablesData.contains(partSwitch.TableId)})) {
-            stage->Fetching = fetch.PageCollection.Get();
+            stage->FetchCookie = ++LastPartLoadCookie;
 
-            Send(MakeSharedPageCacheId(), stage->Loader.MakeRequest(NBlockIO::EPriority::Fast, std::move(fetch)),
+            if (fetch.MetaOnly) {
+                PageCache.TrackPendingMetadata(fetch.PageCollection->Label());
+            }
+            Send(
+                MakeSharedPageCacheId(),
+                stage->Loader.MakeRequest(
+                    NBlockIO::EPriority::Fast, std::move(fetch), stage->FetchCookie),
                 0, ui64(ERequestTypeCookie::PendingInit));
 
             ++partSwitch.PendingLoads;
@@ -3570,14 +3589,16 @@ void TExecutor::HandlePageCacheResult(NActors::IEventHandle& ev) {
 
     case ERequestTypeCookie::PendingInit:
         {
-            const auto *pageCollection = msg.PageCollection;
+            if (!msg.Cookie) {
+                return;
+            }
             TPendingPartSwitch *foundSwitch = nullptr;
             TPendingPartSwitch::TNewBundle *foundBundle = nullptr;
             TPendingPartSwitch::TLoaderStage *foundStage = nullptr;
             for (auto &p : PendingPartSwitches) {
                 for (auto &bundle : p.NewBundles) {
                     if (auto* stage = bundle.GetLoaderStage()) {
-                        if (stage->Fetching == pageCollection) {
+                        if (stage->FetchCookie == msg.Cookie) {
                             foundSwitch = &p;
                             foundBundle = &bundle;
                             foundStage = stage;
@@ -3593,7 +3614,7 @@ void TExecutor::HandlePageCacheResult(NActors::IEventHandle& ev) {
             if (!foundStage)
                 return;
 
-            foundStage->Fetching = nullptr;
+            foundStage->FetchCookie = 0;
 
             if (msg.Status != NKikimrProto::OK) {
                 if (auto logl = Logger->Log(ELnLev::Error)) {
@@ -3607,7 +3628,6 @@ void TExecutor::HandlePageCacheResult(NActors::IEventHandle& ev) {
                 return Broken(EBrokenReason::Storage);
             }
 
-            Y_ENSURE(msg.Cookie == 0);
             foundStage->Loader.Save(event);
             foundSwitch->PendingLoads--;
 

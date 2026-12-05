@@ -6,6 +6,7 @@
 #include "util_deref.h"
 #include "util_fmt_abort.h"
 #include <array>
+#include <optional>
 
 namespace NKikimr {
 namespace NTable {
@@ -29,11 +30,24 @@ namespace NPage {
             ui64 Bytes;
         };
 
+        struct TOrigin {
+            TLogoBlobID CollectionId;
+            TPageLocation Location;
+        };
+
+        static TLogoBlobID CollectionLabel(const TLogoBlobID& source) noexcept {
+            // Blocks writer leaves a gap after each metadata lead blob for its Globs collection
+            return TLogoBlobID(
+                source.TabletID(), source.Generation(), source.Step(), source.Channel(), 0,
+                source.Cookie() + 1);
+        }
+
         static_assert(sizeof(TEntry) == 32, "Invalid TExtBlobs entry unit");
         static_assert(sizeof(THeader) == 40, "Invalid TExtBlobs header unit");
 
-        TExtBlobs(TSharedData raw, const TLogoBlobID &label)
+        TExtBlobs(TSharedData raw, const TLogoBlobID& label, std::optional<TOrigin> origin = {})
             : Raw(std::move(raw))
+            , Origin(std::move(origin))
             , Label_(label)
         {
             Y_ENSURE(uintptr_t(Raw.data()) % alignof(TEntry) == 0);
@@ -128,6 +142,7 @@ namespace NPage {
 
     public:
         const TSharedData Raw;
+        const std::optional<TOrigin> Origin;
 
     private:
         const TLogoBlobID Label_;

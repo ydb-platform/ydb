@@ -20,44 +20,87 @@ namespace NKikimr::NReplication::NService {
 Y_UNIT_TEST_SUITE(RemoteTopicReader) {
     using namespace NTestHelpers;
 
-    template <typename Env>
-    TActorId CreateReader(Env& env, const TEvYdbProxy::TTopicReaderSettings& settings) {
-        do {
-            auto reader = env.GetRuntime().Register(CreateRemoteTopicReader(env.GetYdbProxy(), settings));
-            env.SendAsync(reader, new TEvWorker::TEvHandshake());
+    constexpr TDuration ReaderTimeout = TDuration::Seconds(60);
 
+    template <typename TReply>
+    TAutoPtr<IEventHandle> WaitForReaderReply(TTestActorRuntimeBase& runtime, TActorId reader, TMonotonic deadline) {
+        while (true) {
+            const auto now = TMonotonic::Now();
+            Y_ENSURE(now < deadline, "Timed out waiting for topic reader " << reader);
             TAutoPtr<IEventHandle> ev;
-            do {
-                env.GetRuntime().template GrabEdgeEvents<TEvWorker::TEvHandshake, TEvWorker::TEvGone>(ev);
-            } while (ev->Sender != reader);
-
-            switch (ev->GetTypeRewrite()) {
-            case TEvWorker::EvHandshake:
-                return reader;
-            case TEvWorker::EvGone:
+            const auto remaining = deadline - now;
+            const auto previousTimeout = runtime.SetDispatchTimeout(remaining);
+            Y_DEFER { runtime.SetDispatchTimeout(previousTimeout); };
+            try {
+                runtime.GrabEdgeEvents<TReply, TEvWorker::TEvGone>(ev, remaining);
+            } catch (const TEmptyEventQueueException&) {
+                // A real-thread runtime can reach its dispatch timeout before simulated time advances.
+            }
+            Y_ENSURE(ev, "Timed out waiting for topic reader " << reader);
+            if (ev->Sender != reader) {
                 continue;
             }
-        } while (true);
+            if (ev->GetTypeRewrite() == TReply::EventType) {
+                return ev;
+            }
+            const auto& gone = *ev->Get<TEvWorker::TEvGone>();
+            Y_ENSURE(gone.Status == TEvWorker::TEvGone::UNAVAILABLE, gone.ToString());
+            Y_ENSURE(TMonotonic::Now() < deadline, "Topic reader retry deadline expired: " << gone.ToString());
+            return {};
+        }
+    }
+
+    template <typename Env>
+    TActorId CreateReader(Env& env, const TEvYdbProxy::TTopicReaderSettings& settings,
+            TMonotonic deadline = TMonotonic::Now() + ReaderTimeout) {
+        while (true) {
+            Y_ENSURE(TMonotonic::Now() < deadline, "Topic reader handshake retry deadline expired");
+            const auto reader = env.GetRuntime().Register(CreateRemoteTopicReader(env.GetYdbProxy(), settings));
+            env.SendAsync(reader, new TEvWorker::TEvHandshake());
+            if (WaitForReaderReply<TEvWorker::TEvHandshake>(env.GetRuntime(), reader, deadline)) {
+                return reader;
+            }
+        }
     }
 
     template <typename Env>
     auto ReadData(Env& env, TActorId& reader, const TEvYdbProxy::TTopicReaderSettings& settings) {
-        do {
-            reader = CreateReader(env, settings);
+        const auto deadline = TMonotonic::Now() + ReaderTimeout;
+        while (true) {
+            reader = CreateReader(env, settings, deadline);
             env.SendAsync(reader, new TEvWorker::TEvPoll());
-
-            TAutoPtr<IEventHandle> ev;
-            do {
-                env.GetRuntime().template GrabEdgeEvents<TEvWorker::TEvData, TEvWorker::TEvGone>(ev);
-            } while (ev->Sender != reader);
-
-            switch (ev->GetTypeRewrite()) {
-            case TEvWorker::EvData:
-                return ev->Get<TEvWorker::TEvData>()->Records;
-            case TEvWorker::EvGone:
-                continue;
+            if (auto ev = WaitForReaderReply<TEvWorker::TEvData>(env.GetRuntime(), reader, deadline)) {
+                return ev->template Get<TEvWorker::TEvData>()->Records;
             }
-        } while (true);
+        }
+    }
+
+    Y_UNIT_TEST(ReaderGoneDuringHandshakeOrPoll) {
+        TTestActorRuntimeBase runtime;
+        runtime.Initialize();
+        const auto worker = runtime.AllocateEdgeActor();
+        const auto reader = runtime.AllocateEdgeActor();
+        const auto deadline = TMonotonic::Now() + ReaderTimeout;
+
+        runtime.Send(worker, reader, new TEvWorker::TEvGone(TEvWorker::TEvGone::SCHEME_ERROR, "missing topic"));
+        UNIT_ASSERT_EXCEPTION_CONTAINS(WaitForReaderReply<TEvWorker::TEvHandshake>(runtime, reader, deadline),
+            yexception, "missing topic");
+        runtime.Send(worker, reader, new TEvWorker::TEvGone(TEvWorker::TEvGone::DATA_ERROR, "bad record"));
+        UNIT_ASSERT_EXCEPTION_CONTAINS(WaitForReaderReply<TEvWorker::TEvData>(runtime, reader, deadline),
+            yexception, "bad record");
+        runtime.Send(worker, reader, new TEvWorker::TEvGone(TEvWorker::TEvGone::UNAVAILABLE));
+        UNIT_ASSERT(!WaitForReaderReply<TEvWorker::TEvData>(runtime, reader, deadline));
+    }
+
+    Y_UNIT_TEST(SilentReaderTimesOut) {
+        TTestActorRuntimeBase runtime(1, true);
+        runtime.Initialize();
+        const auto reader = runtime.AllocateEdgeActor();
+        const auto previousTimeout = TDuration::Seconds(2);
+        runtime.SetDispatchTimeout(previousTimeout);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(WaitForReaderReply<TEvWorker::TEvData>(
+            runtime, reader, TMonotonic::Now() + TDuration::MilliSeconds(100)), yexception, "Timed out waiting for topic reader");
+        UNIT_ASSERT_VALUES_EQUAL(runtime.SetDispatchTimeout(previousTimeout), previousTimeout);
     }
 
     Y_UNIT_TEST_QUAD(ReadTopic, Compress, InternalDecompression) {

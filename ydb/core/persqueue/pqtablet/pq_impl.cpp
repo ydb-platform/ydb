@@ -398,6 +398,24 @@ bool TPersQueue::IsConsumerOffsetCommitDisabled(const TString& consumerName, con
     return !consumer || consumer->GetReplicateOffsets();
 }
 
+bool TPersQueue::IsReplicationOffsetCommitTransaction(const NKikimrPQ::TDataTransaction& txBody) const {
+    if (txBody.OperationsSize() == 0) {
+        return false;
+    }
+
+    return AllOf(txBody.GetOperations(), [this](const auto& operation) {
+        const bool isOffsetCommit = (HasKafkaReadCommit(operation)
+                && operation.GetRead().GetKafka().HasCommitOffsetsEnd())
+            || (HasTopicReadCommit(operation) && !GetReadOnlyCheckCommitedToFinish(operation));
+        if (!isOffsetCommit) {
+            return false;
+        }
+
+        const auto* consumer = GetConsumer(Config, GetReadConsumer(operation));
+        return consumer && consumer->GetType() == NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION;
+    });
+}
+
 void TPersQueue::ReplyError(const TActorContext& ctx, const ui64 responseCookie, NPersQueue::NErrorCode::EErrorCode errorCode, const TString& error, bool closeSession)
 {
     ReplyPersQueueError(
@@ -3281,12 +3299,14 @@ void TPersQueue::Handle(TEvPersQueue::TEvProposeTransaction::TPtr& ev, const TAc
 
     switch (event.GetTxBodyCase()) {
     case NKikimrPQ::TEvProposeTransaction::kData:
+        EnsureCanonical(*ev->Get()->MutableRecord()->MutableData());
         if (const auto error = GetWriteModeError(Config);
             (IsTopicMutateDisabled(ctx) || error)
             && !Txs.contains(event.GetTxId())
             && !AnyOf(EvProposeTransactionQueue, [&](const auto& pending) {
                 return pending->GetRecord().GetTxId() == event.GetTxId();
-            }))
+            })
+            && !IsReplicationOffsetCommitTransaction(event.GetData()))
         {
             // Retries of accepted proposals must continue the transaction protocol.
             const TString reason = error ? error->Reason : "Topic mutations are temporarily disabled";

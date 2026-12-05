@@ -1,9 +1,12 @@
+#include <ydb/core/persqueue/ut/common/autoscaling_ut_common.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/query/client.h>
 #include <ydb/public/sdk/cpp/src/client/persqueue_public/include/client.h>
 #include <ydb/public/sdk/cpp/src/client/topic/ut/ut_utils/topic_sdk_test_setup.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <ydb/library/testlib/helpers.h>
+
+#include <optional>
 
 namespace NKikimr::NPersQueueTests {
 namespace {
@@ -21,20 +24,25 @@ public:
     NYdb::TDriver Driver;
     TTopicClient Client;
 
-    explicit TSourceTopicMutateEnv(bool replicationConsumer = false)
+    explicit TSourceTopicMutateEnv(bool replicationConsumer = false, bool autoPartitioning = false)
         : Setup("SourceTopicMutate", MakeSettings(), false)
         , Driver(Setup.MakeDriverConfig())
         , Client(Driver)
     {
         if (replicationConsumer) {
             NYdb::NPersQueue::TPersQueueClient pqClient(Driver);
-            const auto result = pqClient.CreateTopic(TOPIC, NYdb::NPersQueue::TCreateTopicSettings()
+            auto settings = NYdb::NPersQueue::TCreateTopicSettings()
                 .PartitionsCount(1)
                 .ReadRules({
                     NYdb::NPersQueue::TReadRuleSettings().ConsumerName(CONSUMER),
                     NYdb::NPersQueue::TReadRuleSettings().ConsumerName(REPLICATION_CONSUMER),
                 })
-                .ReplicationConsumer(REPLICATION_CONSUMER)).GetValueSync();
+                .ReplicationConsumer(REPLICATION_CONSUMER);
+            if (autoPartitioning) {
+                settings.MaxPartitionsCount(100)
+                    .AutoPartitioningStrategy(Ydb::PersQueue::V1::AUTO_PARTITIONING_STRATEGY_SCALE_UP);
+            }
+            const auto result = pqClient.CreateTopic(TOPIC, settings).GetValueSync();
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             return;
         }
@@ -70,7 +78,8 @@ public:
         UNIT_ASSERT(writer->Close(TDuration::Seconds(30)));
     }
 
-    void AssertOffsets(ui64 committedOffset, ui64 endOffset, const TString& consumer = CONSUMER) {
+    void AssertOffsets(ui64 committedOffset, ui64 endOffset, const TString& consumer = CONSUMER,
+                       std::optional<ui32> partitionId = std::nullopt) {
         auto reader = Client.CreateReadSession(TReadSessionSettings()
             .ConsumerName(consumer).AppendTopics(TTopicReadSettings(TOPIC))
             .RetryPolicy(NYdb::NTopic::IRetryPolicy::GetNoRetryPolicy()));
@@ -81,6 +90,10 @@ public:
             auto event = reader->GetEvent(false);
             UNIT_ASSERT(event);
             if (auto* start = std::get_if<NYdb::NTopic::TReadSessionEvent::TStartPartitionSessionEvent>(&*event)) {
+                if (partitionId && start->GetPartitionSession()->GetPartitionId() != *partitionId) {
+                    start->Confirm();
+                    continue;
+                }
                 // Session offsets are authoritative, unlike cached Describe statistics.
                 UNIT_ASSERT_VALUES_EQUAL(start->GetCommittedOffset(), committedOffset);
                 UNIT_ASSERT_VALUES_EQUAL(start->GetEndOffset(), endOffset);
@@ -195,6 +208,30 @@ Y_UNIT_TEST_SUITE(TSourceTopicMutateRestricted) {
         const auto resumed = env.Client.CommitOffset(TOPIC, 0, CONSUMER, 2, commitSettings).GetValueSync();
         UNIT_ASSERT_C(resumed.IsSuccess(), resumed.GetIssues().ToString());
         env.AssertOffsets(2, 2, CONSUMER);
+    }
+
+    Y_UNIT_TEST(AllowOnlyReplicationOffsetCommitAfterSplit) {
+        TSourceTopicMutateEnv env(true, true);
+        env.Write(1);
+        env.Write(2);
+        const auto commitSettings = TCommitOffsetSettings().ClientTimeout(TDuration::Seconds(10));
+        for (const auto& consumer : {CONSUMER, REPLICATION_CONSUMER}) {
+            const auto initial = env.Client.CommitOffset(TOPIC, 0, consumer, 1, commitSettings).GetValueSync();
+            UNIT_ASSERT_C(initial.IsSuccess(), initial.GetIssues().ToString());
+            env.AssertOffsets(1, 2, consumer);
+        }
+
+        ui64 splitTxId = 1000;
+        NPQ::NTest::SplitPartition(env.Setup.GetRuntime(), splitTxId, "/Root", "source", 0, "a");
+        env.SetRestricted(true);
+
+        const auto rejected = env.Client.CommitOffset(TOPIC, 0, CONSUMER, 2, commitSettings).GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(rejected.GetStatus(), NYdb::EStatus::ABORTED, rejected.GetIssues().ToString());
+        env.AssertOffsets(1, 2, CONSUMER, 0);
+
+        const auto committed = env.Client.CommitOffset(TOPIC, 0, REPLICATION_CONSUMER, 2, commitSettings).GetValueSync();
+        UNIT_ASSERT_C(committed.IsSuccess(), committed.GetIssues().ToString());
+        env.AssertOffsets(2, 2, REPLICATION_CONSUMER, 0);
     }
 
     Y_UNIT_TEST_TWIN(ReplicationConsumerCommitsWithClientModificationsDisabled, largeMessage) {

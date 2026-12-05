@@ -1136,7 +1136,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
     Y_UNIT_TEST_TWIN(AttachIndexTable, ConcurrentRecovery) {
         TFeatureFlags flags;
         flags.SetEnableChangefeedsOnIndexTables(true);
-        TEnv env(flags);
+        TEnv env(flags, true, ConcurrentRecovery ? ERuntimeMode::Simulated : ERuntimeMode::RealThreads);
         auto table = TTestTableDescription{
             .Name = "Source",
             .KeyColumns = {"key"},
@@ -1176,9 +1176,21 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         if (ConcurrentRecovery) {
             const auto pathId = env.GetPathId("/Root/Dst/by_value/indexImplTable");
             const auto databasePathId = env.GetPathId("/Root");
-            // Concurrent attachment retries must validate the same imported index.
+            auto& runtime = env.GetRuntime();
+            THashSet<TActorId> creators;
+            THashMap<TActorId, TAutoPtr<IEventHandle>> heldReplies;
+            using TDescribeResult = NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult;
+            auto observer = runtime.AddObserver<TDescribeResult>([&](TDescribeResult::TPtr& ev) {
+                const auto recipient = ev->GetRecipientRewrite();
+                if (creators.contains(recipient)) {
+                    const auto& record = ev->Get()->GetRecord();
+                    UNIT_ASSERT_VALUES_EQUAL(TPathId(record.GetPathOwnerId(), record.GetPathId()), pathId);
+                    UNIT_ASSERT(!heldReplies.contains(recipient));
+                    heldReplies[recipient].Reset(ev.Release());
+                }
+            });
             for (ui32 i = 0; i < 2; ++i) {
-                env.GetRuntime().Register(CreateDstCreator(
+                creators.insert(runtime.Register(CreateDstCreator(
                     env.GetSender(),
                     pathId.OwnerId,
                     env.GetYdbProxy(),
@@ -1191,10 +1203,17 @@ Y_UNIT_TEST_SUITE(DstCreator) {
                     "/Root/Dst/by_value/indexImplTable",
                     EReplicationMode::ReadOnly,
                     EConsistencyLevel::Row,
-                    false));
+                    false)));
             }
-            for (ui32 i = 0; i < 2; ++i) {
-                const auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
+            runtime.WaitFor("both index describe replies", [&] { return heldReplies.size() == 2; }, TDuration::Seconds(30));
+            observer.Remove();
+            for (auto& [_, reply] : heldReplies) {
+                runtime.Send(reply.Release());
+            }
+
+            while (!creators.empty()) {
+                const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
+                UNIT_ASSERT_C(creators.erase(result->Sender), "Unexpected result sender " << result->Sender);
                 UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
                 UNIT_ASSERT_VALUES_EQUAL(result->Get()->DstPathId, pathId);
             }

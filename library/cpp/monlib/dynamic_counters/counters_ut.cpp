@@ -295,6 +295,46 @@ Y_UNIT_TEST_SUITE(TDynamicCountersTest) {
         }
     }
 
+    Y_UNIT_TEST(ExpiringSubgroup) {
+        TDynamicCounterPtr rootGroup{new TDynamicCounters()};
+
+        {
+            auto g = rootGroup->GetExpiringSubgroup("exp", "ggg");
+            g->GetCounter("foo");
+            {
+                auto h = g->GetExpiringHistogram("bar", ExplicitHistogram({1, 42}));
+                h->Collect(15);
+
+                TStringStream ss;
+                TCountersPrinter printer(&ss);
+                rootGroup->Accept("root", "counters", printer);
+                UNIT_ASSERT_STRINGS_EQUAL(ss.Str(),
+                                          "root:counters {\n"
+                                          "  exp:ggg {\n"
+                                          "    sensor:bar = {1: 0, 42: 1, inf: 0}\n"
+                                          "    sensor:foo = 0\n"
+                                          "  }\n"
+                                          "}\n");
+            }
+            TStringStream ss;
+            TCountersPrinter printer(&ss);
+            rootGroup->Accept("root", "counters", printer);
+            UNIT_ASSERT_STRINGS_EQUAL(ss.Str(),
+                    "root:counters {\n"
+                    "  exp:ggg {\n"
+                    "    sensor:foo = 0\n"
+                    "  }\n"
+                    "}\n");
+        }
+
+        TStringStream ss;
+        TCountersPrinter printer(&ss);
+        rootGroup->Accept("root", "counters", printer);
+        UNIT_ASSERT_STRINGS_EQUAL(ss.Str(),
+                                  "root:counters {\n"
+                                  "}\n");
+    }
+
     Y_UNIT_TEST(HistogramCounter) {
         TDynamicCounterPtr rootGroup(new TDynamicCounters());
 

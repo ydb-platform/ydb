@@ -114,6 +114,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
     public:
         explicit TDatabase(const TDatabaseId& id, const TStaticAttributes& attrs = {});
 
+        bool HasExplicitCpuGuarantee = false;
         NSnapshot::TDatabase* TakeSnapshot() override;
     };
 

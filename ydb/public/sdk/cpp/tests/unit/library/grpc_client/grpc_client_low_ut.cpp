@@ -27,6 +27,24 @@ struct TStreamRequestReadWriteProcessorTestAccess {
 template <>
 class TServiceConnection<TTestStub> {
 public:
+    static void CheckReadFinishJoinsCancellation() {
+        using TProcessor = TStreamRequestReadProcessor<TTestStub, grpc::ByteBuffer, grpc::ByteBuffer>;
+        auto processor = MakeIntrusive<TProcessor>([](TGrpcStatus&&, auto) {});
+        // Cancel posted Finish. Its completion has not run yet.
+        processor->Callback = nullptr;
+        processor->Started = true;
+        processor->Cancelled = true;
+        processor->ReadFinished = true;
+        size_t calls = 0;
+        processor->Finish([&](TGrpcStatus&& status) {
+            UNIT_ASSERT_VALUES_EQUAL(status.GRpcStatusCode, static_cast<int>(grpc::StatusCode::CANCELLED));
+            ++calls;
+        });
+        UNIT_ASSERT_VALUES_EQUAL(calls, 0);
+        processor->OnFinished(false);
+        UNIT_ASSERT_VALUES_EQUAL(calls, 1);
+    }
+
     static void CheckDroppedWriteLifetime(bool finishOk) {
         using TProcessor = TStreamRequestReadWriteProcessor<TTestStub, grpc::ByteBuffer, grpc::ByteBuffer>;
         size_t destroyed = 0;
@@ -76,6 +94,7 @@ public:
     }
 
     void Finish(grpc::Status* status, void* tag) override {
+        UNIT_ASSERT(!FinishTag);
         FinishStatus = status;
         FinishTag = tag;
     }
@@ -168,6 +187,12 @@ Y_UNIT_TEST_SUITE(UnaryProcessorTests) {
             UNIT_ASSERT_VALUES_EQUAL(simpleCalls, 1);
             UNIT_ASSERT_VALUES_EQUAL(advancedCalls, 1);
         }
+    }
+}
+
+Y_UNIT_TEST_SUITE(StreamReadTests) {
+    Y_UNIT_TEST(FinishJoinsPendingCancellation) {
+        TServiceConnection<TTestStub>::CheckReadFinishJoinsCancellation();
     }
 }
 
@@ -285,6 +310,19 @@ Y_UNIT_TEST_SUITE(StreamRequestReadWriteProcessorTests) {
         UNIT_ASSERT_VALUES_EQUAL(writesDoneStatuses.front().GRpcStatusCode, static_cast<int>(grpc::StatusCode::INTERNAL));
         UNIT_ASSERT_VALUES_EQUAL(finishStatuses.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(finishStatuses.front().GRpcStatusCode, static_cast<int>(grpc::StatusCode::INTERNAL));
+    }
+
+    Y_UNIT_TEST(FinishJoinsPendingCancellation) {
+        TProcessorFixture fixture;
+        size_t calls = 0;
+        fixture.Processor->Cancel();
+        fixture.Processor->Finish([&](TGrpcStatus&& status) {
+            UNIT_ASSERT_VALUES_EQUAL(status.GRpcStatusCode, static_cast<int>(grpc::StatusCode::CANCELLED));
+            ++calls;
+        });
+        UNIT_ASSERT_VALUES_EQUAL(calls, 0);
+        fixture.Stream->CompleteFinish(grpc::Status(grpc::StatusCode::CANCELLED, "cancelled"));
+        UNIT_ASSERT_VALUES_EQUAL(calls, 1);
     }
 
     Y_UNIT_TEST(CancelWhileWritesDoneIsInFlight) {

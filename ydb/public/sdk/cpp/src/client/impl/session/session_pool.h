@@ -5,6 +5,8 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/core_facility/core_facility.h>
 
 #include <exception>
+#include <mutex>
+#include <optional>
 
 namespace NYdb::inline Dev {
 
@@ -18,7 +20,6 @@ public:
     virtual void ReplySessionToUser(TKqpSessionCommon* session) = 0;
     virtual void ReplyError(TStatus status) = 0;
     virtual void ReplyNewSession() = 0;
-    virtual void ScheduleOnDeadlineWaiterCleanup() = 0;
     virtual TDeadline GetDeadline() const = 0;
 };
 
@@ -113,8 +114,7 @@ private:
     public:
         TWaitersQueue(std::uint32_t maxQueueSize);
 
-        // On success the queue owns the request and schedules its deadline cleanup.
-        bool TryPush(std::unique_ptr<IGetSessionCtx>& ctx);
+        std::optional<TDeadline> TryPush(std::unique_ptr<IGetSessionCtx>& ctx);
         std::unique_ptr<IGetSessionCtx> TryGet();
         void GetOld(TDeadline deadline, std::vector<std::unique_ptr<IGetSessionCtx>>& oldWaiters);
         std::uint32_t Size() const;
@@ -128,11 +128,10 @@ public:
     using TDeletePredicate = std::function<bool(TKqpSessionCommon* s, size_t sessionsCount)>;
     TSessionPool(std::uint32_t maxActiveSessions, std::uint32_t minPoolSize = 0);
 
-    // Extracts session from pool or creates new one ising given ctx
-    void GetSession(std::unique_ptr<IGetSessionCtx> ctx);
+    // A queued request returns the deadline at which the caller should clear expired waiters.
+    [[nodiscard]] std::optional<TDeadline> GetSession(std::unique_ptr<IGetSessionCtx> ctx);
 
     bool ReturnSession(TKqpSessionCommon* impl);
-    bool ReturnIdleSession(TKqpSessionCommon* impl, bool active);
     void OnSessionDeleted(TKqpSessionCommon& session);
 
     void ClearOldWaiters();
@@ -143,23 +142,27 @@ public:
     std::int64_t GetActiveSessionsLimit() const;
     std::int64_t GetCurrentPoolSize() const;
 
-    void Drain(std::function<bool(std::unique_ptr<TKqpSessionCommon>&&)> cb, bool close);
+    using TIdleSessions = std::multimap<TInstant, std::unique_ptr<TKqpSessionCommon>>;
+    TIdleSessions Drain();
     void SetStatCollector(NSdkStats::TStatCollector::TSessionPoolStatCollector collector);
 
     void RecordConnectionCreateTime(double seconds);
     void RecordSessionClosed(std::string_view reason);
 
-    void OnCloseSession(const TKqpSessionCommon*, std::shared_ptr<ISessionClient>,
-        std::string_view) override;
+    std::unique_ptr<TKqpSessionCommon> TakeClosedSession(const TKqpSessionCommon*) override;
 
 private:
-    void UpdateStats();
+    std::unique_ptr<TKqpSessionCommon> TakeIdleSession();
+    void UpdateStats(std::unique_lock<std::mutex> guard);
     static void ReplySessionToUser(TKqpSessionCommon* session, std::unique_ptr<IGetSessionCtx> ctx);
 
     mutable std::mutex Mtx_;
     bool Closed_;
+    bool CollectPoolSizes_ = false;
+    bool PublishingStats_ = false;
+    bool UnpublishedIdleRemoval_ = false;
 
-    std::multimap<TInstant, std::unique_ptr<TKqpSessionCommon>> Sessions_;
+    TIdleSessions Sessions_;
     TWaitersQueue WaitersQueue_;
 
     std::int64_t ActiveSessions_;

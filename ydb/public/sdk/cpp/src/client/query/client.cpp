@@ -526,7 +526,7 @@ public:
         public:
             TQueryClientGetSessionCtx(std::shared_ptr<TQueryClient::TImpl> client, const TCreateSessionSettings& settings)
                 : Promise(NThreading::NewPromise<TCreateSessionResult>())
-                , Client(client)
+                , Client(std::move(client))
                 , RpcSettings(TRpcRequestSettings::Make(settings))
             {}
 
@@ -581,15 +581,6 @@ public:
                 }
             }
 
-            void ScheduleOnDeadlineWaiterCleanup() override {
-                Client->Connections_->ScheduleDelayedTask(
-                    [client = Client]() {
-                        client->SessionPool_.ClearOldWaiters();
-                    },
-                    GetDeadline()
-                );
-            }
-
             TDeadline GetDeadline() const override {
                 return std::min(RpcSettings.Deadline, TDeadline::AfterDuration(NSessionPool::MAX_WAIT_SESSION_TIMEOUT));
             }
@@ -604,9 +595,14 @@ public:
             const TRpcRequestSettings RpcSettings;
         };
 
-        auto ctx = std::make_unique<TQueryClientGetSessionCtx>(shared_from_this(), settings);
+        auto self = shared_from_this();
+        auto ctx = std::make_unique<TQueryClientGetSessionCtx>(self, settings);
         auto future = ctx->GetFuture();
-        SessionPool_.GetSession(std::move(ctx));
+        if (auto deadline = SessionPool_.GetSession(std::move(ctx))) {
+            Connections_->ScheduleDelayedTask([client = std::move(self)] {
+                client->SessionPool_.ClearOldWaiters();
+            }, *deadline);
+        }
 
         return future;
     }

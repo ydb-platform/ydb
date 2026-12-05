@@ -1,9 +1,12 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <shared_mutex>
 #include <stop_token>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 #include <string>
@@ -93,7 +96,8 @@ public:
 
 private:
     friend class TEndpointElectorSafe;
-    bool Update(const std::vector<TEndpointRecord>& records);
+    bool Update(const std::vector<TEndpointRecord*>& records, bool topologyChanged = true,
+                const std::vector<std::string>& removed = {});
     struct TNodes;
     std::shared_ptr<const TNodes> Nodes_;
 };
@@ -116,7 +120,8 @@ public:
     TEndpointElectorSafe() = default;
 
     // Sets new endpoints, returns removed
-    std::vector<std::string> SetNewState(std::vector<TEndpointRecord>&& records);
+    std::vector<std::string> SetNewState(std::vector<TEndpointRecord> records,
+        std::function<void(const std::vector<std::string>&)> onRemoved = {});
     void ObserveNodeRemoval(std::weak_ptr<INodeRemovalObserver> observer);
 
     // Allows to get stats
@@ -150,23 +155,26 @@ public:
     class TObjRegistry;
 private:
     // Move endpoint to the end
-    bool PessimizeEndpointUnlocked(const std::string& endpoint);
+    bool PessimizeEndpointUnlocked(TEndpointRecord& record);
 
     using TTaggedObjRegistry = std::unordered_map<const void*, std::shared_ptr<TObjRegistry>>;
 
     struct TKnownEndpoint {
-        TEndpointRecord Record;
+        TEndpointRecord* Record = nullptr;
         TTaggedObjRegistry TaggedObjs;
     };
 
 private:
     mutable std::shared_mutex Mutex_;
-    TSessionNodeSnapshot SessionNodes_;
+    mutable std::once_flag InitSessionNodes_;
+    mutable TSessionNodeSnapshot SessionNodes_;
     std::vector<std::weak_ptr<INodeRemovalObserver>> NodeObservers_;
+    // Own the strings and records referenced by both indexes and the priority order.
     std::vector<TEndpointRecord> Records_;
-    std::unordered_map<std::string, TEndpointRecord> KnownEndpoints_;
+    std::unordered_map<std::string_view, TEndpointRecord*> KnownEndpoints_;
+    std::vector<TEndpointRecord*> PriorityOrder_;
     std::unordered_map<ui64, TKnownEndpoint> KnownEndpointsByNodeId_;
-    std::int32_t BestK_ = -1;
+    size_t BestCount_ = 0;
     size_t PessimizedEndpointCount_ = 0;
     std::atomic_int PessimizationRatio_ = 0;
     NSdkStats::TAtomicCounter<::NMonitoring::TIntGauge> EndpointCountGauge_;

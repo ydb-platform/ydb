@@ -8,6 +8,8 @@
 #include <util/random/random.h>
 #include <util/string/builder.h>
 
+#include <barrier>
+#include <future>
 #include <limits>
 #include <unordered_set>
 
@@ -128,13 +130,40 @@ Y_UNIT_TEST_SUITE(EndpointElector) {
         UNIT_ASSERT_VALUES_EQUAL(TStringBuilder() << TEndpointKey("One", 1), "{ Endpoint: One, NodeId: 1}");
     }
 
+    Y_UNIT_TEST(DuplicateAddressesKeepFirstOwnerWhileReorderingPriorities) {
+        TEndpointElectorSafe elector;
+        const std::string longAddress = "node.example.test:2135";
+        elector.SetNewState({{"a", 9, "", 1}, {"a", 0, "", 9}, {longAddress, 3, "", 2},
+                             {longAddress, 0, "", 9}, {"b", 1, "", 1}});
+        UNIT_ASSERT(!elector.GetEndpoint(9, true));
+        UNIT_ASSERT_VALUES_EQUAL(elector.GetEndpoint({"a", 0}, true).NodeId, 1);
+        UNIT_ASSERT_VALUES_EQUAL(elector.GetEndpoint({}).Endpoint, "b");
+        elector.PessimizeNode(1);
+        UNIT_ASSERT_VALUES_EQUAL(elector.GetEndpoint({}).Endpoint, longAddress);
+        UNIT_ASSERT_VALUES_EQUAL(elector.GetEndpoint({"a", 0}, true).Priority, Max<i32>());
+        UNIT_ASSERT_VALUES_EQUAL(elector.GetEndpoint({"b", 0}, true).Priority, Max<i32>());
+        UNIT_ASSERT_VALUES_EQUAL(elector.GetEndpoint({longAddress, 0}, true).Priority, 3);
+    }
+
     Y_UNIT_TEST(DiffOnRemove) {
         TEndpointElectorSafe elector;
-        auto removed = elector.SetNewState(std::vector<TEndpointRecord>{{"Two", 2}, {"One", 1}});
+        TTestObj linked;
+        size_t callbacks = 0;
+        const auto onRemoved = [&](const std::vector<std::string>& addresses) {
+            ++callbacks;
+            UNIT_ASSERT_VALUES_EQUAL(addresses.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(addresses.front(), "Two");
+            UNIT_ASSERT(!elector.GetEndpoint({"Two", 2}, true));
+            UNIT_ASSERT(!linked.HostRemoved());
+        };
+        auto removed = elector.SetNewState({{"Two", 2, "", 2}, {"One", 1, "", 1}}, onRemoved);
         UNIT_ASSERT_VALUES_EQUAL(removed.size(), 0);
-        removed = elector.SetNewState(std::vector<TEndpointRecord>{{"One", 1}});
+        UNIT_ASSERT(elector.LinkObjToEndpoint(2, &linked, nullptr));
+        removed = elector.SetNewState({{"One", 1, "", 1}}, onRemoved);
         UNIT_ASSERT_VALUES_EQUAL(removed.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(removed[0], std::string("Two"));
+        UNIT_ASSERT_VALUES_EQUAL(callbacks, 1);
+        UNIT_ASSERT(linked.HostRemoved());
     }
 
     Y_UNIT_TEST(SessionOwnerSurvivesAddressChanges) {
@@ -163,6 +192,102 @@ Y_UNIT_TEST_SUITE(EndpointElector) {
         UNIT_ASSERT(after.Find({"joined", 99}) == unlisted);
         elector.SetNewState({{"second", 0, "", 42}});
         UNIT_ASSERT(unlisted->Removed.load());
+    }
+
+    Y_UNIT_TEST(ProxyReplyAfterUnlistedOwnerWasRemoved) {
+        TEndpointElectorSafe elector;
+        elector.SetNewState({{"proxy", 0, "", 7}});
+        TSessionNodeSnapshot before, after;
+        elector.GetEndpoint({}, false, &before);
+        elector.SetNewState({{"proxy", 0, "", 7}, {"node", 0, "", 99}});
+        elector.SetNewState({{"proxy", 0, "", 7}});
+        elector.GetEndpoint({}, false, &after);
+        UNIT_ASSERT(before.Find({"proxy", 99})->Removed.load());
+        const auto owner = after.Find({"proxy", 99});
+        UNIT_ASSERT(!owner->Removed.load());
+        elector.SetNewState({{"proxy", 0, "", 7}, {"node", 0, "", 99}});
+        elector.SetNewState({{"node", 0, "", 99}, {"proxy", 9, "", 7}});
+        UNIT_ASSERT(before.Find({"proxy", 99})->Removed.load());
+        UNIT_ASSERT(after.Find({"proxy", 99}) == owner);
+        elector.SetNewState({{"node", 0, "", 101}, {"proxy", 9, "", 7}});
+        UNIT_ASSERT(owner->Removed.load());
+    }
+
+    Y_UNIT_TEST(ConcurrentSessionReplyUsesOwnerAtSelection) {
+        TEndpointElectorSafe elector;
+        const std::vector<TEndpointRecord> listed{{"proxy", 0, "", 1}, {"owner", 0, "", 2}};
+        elector.SetNewState(listed);
+        std::barrier phase(2);
+        constexpr size_t iterations = 100;
+        auto replies = std::async(std::launch::async, [&] {
+            bool allRetired = true;
+            for (size_t i = 0; i < iterations; ++i) {
+                TSessionNodeSnapshot nodes;
+                elector.GetEndpoint(1, true, &nodes);
+                phase.arrive_and_wait();
+                auto owner = nodes.Find({"proxy", 2});
+                phase.arrive_and_wait();
+                allRetired &= owner && owner->Removed.load();
+            }
+            return allRetired;
+        });
+        for (size_t i = 0; i < iterations; ++i) {
+            phase.arrive_and_wait();
+            elector.SetNewState({{"proxy", 0, "", 1}});
+            elector.SetNewState(listed);
+            phase.arrive_and_wait();
+        }
+        UNIT_ASSERT(replies.get());
+    }
+
+    Y_UNIT_TEST(LegacySessionOwnerFollowsItsAddress) {
+        TEndpointElectorSafe elector;
+        elector.SetNewState({{"legacy", 0}, {"other", 0}});
+        TSessionNodeSnapshot before, after;
+        elector.GetEndpoint({}, false, &before);
+        const auto legacy = before.Find({"legacy", 42});
+        const auto other = before.Find({"other", 0});
+        UNIT_ASSERT(legacy && other && legacy != other);
+        elector.SetNewState({{"legacy", 1, "", 42}, {"other", 0}});
+        elector.GetEndpoint({}, false, &after);
+        UNIT_ASSERT(legacy->Removed.load());
+        UNIT_ASSERT(!other->Removed.load());
+        UNIT_ASSERT_VALUES_EQUAL(after.Find({"legacy", 42})->Id, 42);
+        elector.SetNewState({{"legacy", 1, "", 42}});
+        UNIT_ASSERT(other->Removed.load());
+    }
+
+    Y_UNIT_TEST(OverlappingCreatesResolveTheirOriginalOwners) {
+        TEndpointElectorSafe elector;
+        const auto capture = [&] {
+            TSessionNodeSnapshot snapshot;
+            elector.GetEndpoint({"proxy", 7}, true, &snapshot);
+            return snapshot;
+        };
+        std::weak_ptr<const TSessionNode> firstOwner;
+        {
+            elector.SetNewState({{"proxy", 0, "", 7}, {"legacy", 0}});
+            const auto before = capture();
+            elector.SetNewState({{"proxy", 0, "", 7}, {"legacy", 0}, {"node", 0, "", 99}});
+            const auto listed = capture();
+            const auto first = listed.Find({"proxy", 99});
+            UNIT_ASSERT(first);
+            firstOwner = first;
+            elector.SetNewState({{"proxy", 0, "", 7}, {"legacy", 0, "", 42}, {"node", 0, "", 100}});
+            const auto absent = capture();
+            elector.SetNewState({{"proxy", 0, "", 7}, {"legacy", 0, "", 7}, {"node", 0, "", 99}});
+            const auto current = capture();
+            UNIT_ASSERT(first->Removed.load());
+            UNIT_ASSERT(before.Find({"proxy", 99}) == first);
+            UNIT_ASSERT_VALUES_EQUAL(before.Find({"legacy", 99})->Id, 0);
+            UNIT_ASSERT(listed.Find({"legacy", 99}) == first);
+            UNIT_ASSERT(absent.Find({"legacy", 99}) == current.Find({"node", 99}));
+            UNIT_ASSERT(absent.Find({"legacy", 99}) != first);
+            UNIT_ASSERT_VALUES_EQUAL(absent.Find({"legacy", 0})->Id, 42);
+            UNIT_ASSERT(listed.Find({"proxy", 100})->Removed.load());
+        }
+        elector.SetNewState({{"proxy", 0, "", 7}, {"legacy", 0, "", 7}, {"node", 0, "", 99}});
+        UNIT_ASSERT(firstOwner.expired());
     }
 
     Y_UNIT_TEST(Pessimization) {

@@ -3,102 +3,46 @@
 
 #define INCLUDE_YDB_INTERNAL_H
 #include <ydb/public/sdk/cpp/src/client/impl/internal/plain_status/status.h>
-#include <ydb/public/sdk/cpp/src/client/impl/session/session_pool.h>
 #undef INCLUDE_YDB_INTERNAL_H
 
 #include <ydb/public/sdk/cpp/src/library/issue/yql_issue_message.h>
-#include <thread>
+#include <mutex>
 
 namespace NYdb::inline Dev::NQuery {
 
-// Custom lock primitive to protect session from destroying
-// during async read execution.
-// The problem is TSession::TImpl holds grpc stream processor by IntrusivePtr
-// and this processor already refcounted by internal code.
-// That mean during TSession::TImpl dtor no guarantee to grpc processor will be destroyed.
-// StreamProcessor_->Cancel() doesn't help it just start async cancellation but we have no way
-// to wait cancellation has done.
-// So we need some way to protect access to raw session impl pointer
-// from async reader (processor callback). We can't use shared/weak ptr here because TSession::TImpl
-// stores as unique_ptr inside session pool and as shared_ptr in the TSession
-// when user got session (see GetSmartDeleter related code).
-
-// Why just not std::mutex? - Requirement does not destroy a mutex while it is locked
-// makes it difficult to use here. Moreover we need to allow recursive lock.
-
-// Why recursive lock? - In happy path we destroy session from CloseFromServer call,
-// so the session dtor called from thread which already got the lock.
-
-// TODO: Probably we can add sync version of Cancel method in to grpc stream processor to make sure
-// no more callback will be called.
-
-class TSafeTSessionImplHolder {
-    TSession::TImpl* Ptr;
-    std::atomic_uint32_t Semaphore;
-    std::atomic<std::thread::id> OwnerThread;
-public:
-    TSafeTSessionImplHolder(TSession::TImpl* p)
-        : Ptr(p)
-        , Semaphore(0)
-        , OwnerThread(std::thread::id())
+// A read callback can outlive the session. Pool eviction and callbacks run after this lock is released.
+struct TSession::TImpl::TAttachReader {
+    explicit TAttachReader(TImpl* session)
+        : Session(session)
     {}
 
-    TSession::TImpl* TrySharedOwning() noexcept {
-        auto old = Semaphore.fetch_add(1);
-        if (old == 0) {
-            OwnerThread.store(std::this_thread::get_id());
-            return Ptr;
-        } else {
-            return nullptr;
-        }
-    }
-
-    void Release() noexcept {
-        OwnerThread.store(std::thread::id());
-        Semaphore.store(0);
-    }
-
-    void WaitAndLock() noexcept {
-        if (OwnerThread.load() == std::this_thread::get_id()) {
-            return;
-        }
-
-        uint32_t cur = 0;
-        uint32_t newVal = 1;
-        while (!Semaphore.compare_exchange_weak(cur, newVal)) {
-            std::this_thread::yield();
-            cur = 0;
-        }
-    }
+    std::mutex Mutex;
+    TImpl* Session;
 };
 
 void TSession::TImpl::StartAsyncRead(TStreamProcessorPtr ptr, std::weak_ptr<ISessionClient> client,
-    std::shared_ptr<TSafeTSessionImplHolder> holder)
+    std::shared_ptr<TAttachReader> reader, bool shutdownReceived)
 {
     auto resp = std::make_shared<Ydb::Query::SessionState>();
-    ptr->Read(resp.get(), [resp, ptr, client, holder](NYdbGrpc::TGrpcStatus grpcStatus) mutable {
-        switch (grpcStatus.GRpcStatusCode) {
-            case grpc::StatusCode::OK: {
-                auto impl = holder->TrySharedOwning();
-                if (impl) {
-                    const auto action = HandleAttachSessionState(*resp, impl, client.lock());
-                    if (action == EAttachStreamReadAction::Continue) {
-                        StartAsyncRead(ptr, client, holder);
-                    }
-                    holder->Release();
-                }
-                break;
+    ptr->Read(resp.get(), [resp, ptr, client, reader, shutdownReceived](NYdbGrpc::TGrpcStatus grpcStatus) {
+        const bool reading = grpcStatus.GRpcStatusCode == grpc::StatusCode::OK;
+        auto strongClient = client.lock();
+        std::optional<TAttachSessionClose> close;
+        {
+            std::lock_guard guard(reader->Mutex);
+            if (!reader->Session) {
+                return;
             }
-            default: {
-                auto impl = holder->TrySharedOwning();
-                if (impl) {
-                    const auto& closeCommand = grpcStatus.GRpcStatusCode == grpc::StatusCode::OUT_OF_RANGE
-                        ? NSessionPool::NSessionCloseCommands::AttachClosed
-                        : NSessionPool::NSessionCloseCommands::TransportError;
-                    impl->CloseFromServer(client, closeCommand.Reason);
-                    holder->Release();
-                }
+            if (!shutdownReceived || !reading) {
+                close = PrepareAttachSessionClose(*resp, grpcStatus.GRpcStatusCode, reader->Session, strongClient.get());
             }
+        }
+        const bool keepReading = reading && !(close && close->IdleSession);
+        if (close) {
+            close->Complete(strongClient.get());
+        }
+        if (keepReading) {
+            StartAsyncRead(ptr, client, reader, shutdownReceived || close.has_value());
         }
     });
 }
@@ -108,12 +52,12 @@ TSession::TImpl::TImpl(TStreamProcessorPtr ptr, const std::string& sessionId, co
     : TKqpSessionCommon(sessionId, endpoint, true, std::move(owner))
     , StreamProcessor_(ptr)
     , SessionClient_(client)
-    , SessionHolder(std::make_shared<TSafeTSessionImplHolder>(this))
+    , AttachReader_(std::make_shared<TAttachReader>(this))
 {
     if (ptr) {
         MarkActive();
         SetNeedUpdateActiveCounter(true);
-        StartAsyncRead(StreamProcessor_, SessionClient_, SessionHolder);
+        StartAsyncRead(StreamProcessor_, SessionClient_, AttachReader_);
     } else {
         MarkBroken();
         SetNeedUpdateActiveCounter(true);
@@ -125,10 +69,13 @@ std::shared_ptr<ISessionClient> TSession::TImpl::GetSessionClient() const {
 }
 
 TSession::TImpl::~TImpl() {
+    {
+        std::lock_guard guard(AttachReader_->Mutex);
+        AttachReader_->Session = nullptr;
+    }
     if (StreamProcessor_) {
         StreamProcessor_->Cancel();
     }
-    SessionHolder->WaitAndLock();
 }
 
 void TSession::TImpl::MakeImplAsync(TStreamProcessorPtr ptr, std::shared_ptr<TAttachSessionArgs> args) {
@@ -156,7 +103,9 @@ void TSession::TImpl::MakeImplAsync(TStreamProcessorPtr ptr, std::shared_ptr<TAt
 void TSession::TImpl::NewSmartShared(TStreamProcessorPtr ptr, std::shared_ptr<TAttachSessionArgs> args, NYdb::TStatus st) {
     auto* impl = new TSession::TImpl(ptr, args->SessionId, args->Endpoint, args->SessionClient, std::move(args->OwnerNode));
     TSession session(args->Client, impl);
-    if (impl->IsOwnerRemoved()) {
+    if (impl->IsAttachClosed()) {
+        st = TStatus(TPlainStatus(EStatus::BAD_SESSION, "Session attach stream is closed"));
+    } else if (impl->IsOwnerRemoved()) {
         st = TStatus(TPlainStatus(EStatus::BAD_SESSION, "Session node was removed from discovery"));
     }
     args->Promise.SetValue(TCreateSessionResult(std::move(st), std::move(session)));

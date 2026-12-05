@@ -4,18 +4,23 @@
 
 #include <ydb/public/api/protos/ydb_query.pb.h>
 
+#include <cstdint>
 #include <memory>
+#include <optional>
+#include <string_view>
 
 namespace NYdb::inline Dev::NQuery {
 
-enum class EAttachStreamReadAction {
-    Continue,
-    Stop,
+struct TAttachSessionClose {
+    std::string_view Reason;
+    std::uint64_t NodeToPessimize = 0;
+    bool RecordClose = false;
+    std::unique_ptr<TKqpSessionCommon> IdleSession;
+
+    void Complete(ISessionClient* client);
 };
 
-EAttachStreamReadAction HandleAttachSessionState(
-    const Ydb::Query::SessionState& state,
-    TKqpSessionCommon* session,
-    const std::shared_ptr<ISessionClient>& client);
+std::optional<TAttachSessionClose> PrepareAttachSessionClose(const Ydb::Query::SessionState& state,
+    int grpcStatus, TKqpSessionCommon* session, ISessionClient* client);
 
 }

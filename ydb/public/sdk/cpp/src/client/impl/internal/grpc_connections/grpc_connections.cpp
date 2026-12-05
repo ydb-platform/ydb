@@ -411,11 +411,16 @@ void TGRpcConnectionsImpl::AddPeriodicTask(TPeriodicCb&& cb, TDeadline::Duration
 }
 
 void TGRpcConnectionsImpl::PostToResponseQueue(std::function<void()>&& f) {
-    ResponseQueue_->Post([f = std::exchange(f, nullptr), scope = DriverScope_]() mutable {
+    struct TWork : TAtomicRefCount<TWork> {
+        std::function<void()> Callback;
+    };
+    auto work = MakeIntrusive<TWork>();
+    work->Callback.swap(f);
+    ResponseQueue_->Post([work = std::move(work), scope = DriverScope_] {
         scope->RunGuarded([&] {
-            auto callback = std::exchange(f, nullptr);
+            auto callback = std::exchange(work->Callback, nullptr);
             callback();
-        }, [] {});
+        }, [&] { work->Callback = nullptr; });
     });
 }
 

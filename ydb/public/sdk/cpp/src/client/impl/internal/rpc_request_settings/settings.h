@@ -20,6 +20,7 @@ struct TRpcRequestSettings {
         UsePreferredEndpointStrictly,   // Use only the preferred endpoint
         UseDiscoveryEndpoint            // Use single discovery endpoint
     } EndpointPolicy = TEndpointPolicy::UsePreferredEndpointOptionally;
+    bool SessionAttachClosed = false;
     bool UseAuth = true;
     bool IncludeObservabilityInBuildInfo = false;
     bool DiscoveryLongPoll = false;
@@ -49,7 +50,15 @@ struct TRpcRequestSettings {
         return *this;
     }
 
+    const char* GetSessionError() const {
+        if (SessionAttachClosed) {
+            return "Session attach stream is closed";
+        }
+        return SessionNode && SessionNode->Removed.load() ? "Session node was removed from discovery" : nullptr;
+    }
+
     TRpcRequestSettings& WithSession(const TKqpSessionCommon& session) {
+        SessionAttachClosed = session.IsAttachClosed();
         SessionNode = session.GetOwnerNode();
         return TryUpdateDeadline(session.PropagatedDeadline_);
     }

@@ -1,10 +1,11 @@
 #include "endpoints.h"
 
 #include <library/cpp/monlib/metrics/metric_registry.h>
-#include <library/cpp/string_utils/quote/quote.h>
-#include <ranges>
 #include <util/random/random.h>
 
+#include <algorithm>
+#include <deque>
+#include <limits>
 #include <set>
 #include <unordered_set>
 
@@ -54,61 +55,76 @@ private:
 
 constexpr std::int32_t PessimizedPriority = std::numeric_limits<std::int32_t>::max();
 
-// Returns index of last resord with same priority or -1 in case of empty input
-static std::int32_t GetBestK(const std::vector<TEndpointRecord>& records) {
+static size_t SortByPriority(std::vector<TEndpointRecord*>& records) {
+    std::ranges::sort(records, {}, &TEndpointRecord::Priority);
     if (records.empty()) {
-        return -1;
+        return 0;
     }
-
-    const std::int32_t bestPriority = records[0].Priority;
-
-    size_t pos = 1;
-    while (pos < records.size()) {
-        if (records[pos].Priority != bestPriority) {
-            break;
-        }
-        ++pos;
-    }
-    return pos - 1;
+    return std::ranges::upper_bound(records, records.front()->Priority, {}, &TEndpointRecord::Priority) - records.begin();
 }
 
 struct TSessionNodeSnapshot::TNodes {
-    // A proxy can create a session on a node before discovery advertises it.
-    // Share that owner's lifetime with the first snapshot that contains its ID.
-    struct TNodeIds {
-        std::shared_ptr<TSessionNode> Get(uint64_t id) {
-            std::lock_guard guard(Mutex);
-            auto& weak = Owners[id];
-            auto owner = weak.lock();
-            if (!owner || owner->Removed.load()) {
-                owner = std::make_shared<TSessionNode>(id);
-                weak = owner;
-            }
-            return owner;
-        }
+    using TOwner = std::shared_ptr<TSessionNode>;
+    using TAddresses = std::unordered_map<std::string, TOwner>;
 
-        void Prune() {
-            std::lock_guard guard(Mutex);
-            std::erase_if(Owners, [](const auto& entry) { return entry.second.expired(); });
-        }
-
-        std::mutex Mutex;
-        std::unordered_map<uint64_t, std::weak_ptr<TSessionNode>> Owners;
+    struct TOriginalNode {
+        TOwner Owner;
+        bool Listed;
+    };
+    struct TChanges {
+        std::weak_ptr<const TNodes> Snapshot;
+        TAddresses Addresses;
+        std::unordered_map<uint64_t, TOriginalNode> Nodes;
+    };
+    struct TState {
+        struct TListed {
+            TOwner Owner;
+            size_t Addresses = 0;
+        };
+        std::shared_mutex Mutex;
+        TAddresses Addresses;
+        std::unordered_map<uint64_t, TListed> Listed;
+        std::unordered_map<uint64_t, std::weak_ptr<TSessionNode>> Unlisted;
+        std::deque<TChanges> Changes;
+        uint64_t NextChange = 0;
     };
 
-    std::shared_ptr<TNodeIds> Ids;
-    std::unordered_map<uint64_t, std::shared_ptr<TSessionNode>> ById;
-    std::unordered_map<std::string, std::shared_ptr<TSessionNode>> ByAddress;
+    std::shared_ptr<TState> State;
+    uint64_t FirstChange;
 
-    std::shared_ptr<TSessionNode> Find(const TEndpointKey& owner) const {
-        if (auto it = ById.find(owner.NodeId); it != ById.end()) {
-            return it->second;
+    template<class TKey, class TValue>
+    const TValue* FindChange(const TKey& key, std::unordered_map<TKey, TValue> TChanges::* field) const {
+        const auto first = State->NextChange - State->Changes.size();
+        for (auto index = FirstChange; index < State->NextChange; ++index) {
+            const auto& values = State->Changes[index - first].*field;
+            if (auto it = values.find(key); it != values.end()) {
+                return &it->second;
+            }
         }
-        auto it = ByAddress.find(owner.Endpoint);
-        if (it != ByAddress.end() && (!owner.NodeId || !it->second->Id)) {
-            return it->second;
+        return nullptr;
+    }
+
+    TOwner Find(const TEndpointKey& key) const {
+        const auto* original = key.NodeId ? FindChange(key.NodeId, &TChanges::Nodes) : nullptr;
+        if (original && original->Listed) {
+            return original->Owner;
         }
-        return {};
+        if (!original) {
+            if (auto it = State->Listed.find(key.NodeId); it != State->Listed.end()) {
+                return it->second.Owner;
+            }
+        }
+        const auto* address = FindChange(key.Endpoint, &TChanges::Addresses);
+        if (!address) {
+            if (auto it = State->Addresses.find(key.Endpoint); it != State->Addresses.end()) {
+                address = &it->second;
+            }
+        }
+        if (address && *address && (!key.NodeId || !(*address)->Id)) {
+            return *address;
+        }
+        // A proxy may have selected an unlisted node that joined and left before its reply.
+        return original ? original->Owner : nullptr;
     }
 };
 
@@ -116,35 +132,100 @@ std::shared_ptr<const TSessionNode> TSessionNodeSnapshot::Find(const TEndpointKe
     if (!Nodes_) {
         return {};
     }
-    auto node = Nodes_->Find(owner);
-    return !node && owner.NodeId ? Nodes_->Ids->Get(owner.NodeId) : node;
+    auto& state = *Nodes_->State;
+    {
+        std::shared_lock guard(state.Mutex);
+        if (auto node = Nodes_->Find(owner); node || !owner.NodeId) {
+            return node;
+        }
+    }
+    std::unique_lock guard(state.Mutex);
+    if (auto node = Nodes_->Find(owner)) {
+        return node;
+    }
+    auto& weak = state.Unlisted[owner.NodeId];
+    auto node = weak.lock();
+    if (!node) {
+        weak = node = std::make_shared<TSessionNode>(owner.NodeId);
+    }
+    return node;
 }
 
-bool TSessionNodeSnapshot::Update(const std::vector<TEndpointRecord>& records) {
-    auto next = std::make_shared<TNodes>();
-    next->Ids = Nodes_ ? Nodes_->Ids : std::make_shared<TNodes::TNodeIds>();
-    for (const auto& record : records) {
-        auto& node = record.NodeId ? next->ById[record.NodeId] : next->ByAddress[record.Endpoint];
-        if (!node) {
-            node = Nodes_ ? Nodes_->Find({record.Endpoint, record.NodeId}) : nullptr;
-            if (!node || node->Id != record.NodeId) {
-                node = record.NodeId ? next->Ids->Get(record.NodeId) : std::make_shared<TSessionNode>(0);
+bool TSessionNodeSnapshot::Update(const std::vector<TEndpointRecord*>& records, bool topologyChanged,
+                                  const std::vector<std::string>& removed) {
+    auto state = Nodes_ ? Nodes_->State : std::make_shared<TNodes::TState>();
+    std::unique_lock guard(state->Mutex);
+    std::erase_if(state->Unlisted, [](const auto& entry) { return entry.second.expired(); });
+    while (!state->Changes.empty() && state->Changes.front().Snapshot.expired()) {
+        state->Changes.pop_front();
+    }
+    if (!topologyChanged) {
+        return false;
+    }
+    if (Nodes_ && Nodes_.use_count() > 1) {
+        state->Changes.push_back({Nodes_, {}, {}});
+        ++state->NextChange;
+    }
+    // Consecutive refreshes can share a delta until another snapshot is captured.
+    auto* changes = state->Changes.empty() ? nullptr : &state->Changes.back();
+
+    bool retired = false;
+    std::vector<uint64_t> lostAddresses;
+    const auto replace = [&](const std::string& address, TNodes::TOwner& previous, TNodes::TOwner next) {
+        if (changes) {
+            changes->Addresses.try_emplace(address, previous);
+        }
+        if (previous && !previous->Id) {
+            previous->Removed.store(true);
+            retired = true;
+        } else if (previous && !--state->Listed.at(previous->Id).Addresses) {
+            lostAddresses.emplace_back(previous->Id);
+        }
+        previous = std::move(next);
+    };
+    for (const auto* record : records) {
+        auto& current = state->Addresses[record->Endpoint];
+        if (current && current->Id == record->NodeId) {
+            continue;
+        }
+        if (!record->NodeId) {
+            replace(record->Endpoint, current, std::make_shared<TSessionNode>(0));
+            continue;
+        }
+        auto [it, added] = state->Listed.try_emplace(record->NodeId);
+        auto& listed = it->second;
+        if (added) {
+            if (auto prior = state->Unlisted.extract(record->NodeId)) {
+                listed.Owner = prior.mapped().lock();
+            }
+            if (!listed.Owner) {
+                listed.Owner = std::make_shared<TSessionNode>(record->NodeId);
+            }
+            if (changes) {
+                changes->Nodes.try_emplace(record->NodeId, listed.Owner, false);
             }
         }
-        next->ByAddress[record.Endpoint] = node;
+        ++listed.Addresses;
+        replace(record->Endpoint, current, listed.Owner);
     }
-    bool removed = false;
-    if (Nodes_) {
-        for (const auto& [address, node] : Nodes_->ByAddress) {
-            if (next->Find({address, node->Id}) != node) {
-                node->Removed.store(true);
-                removed = true;
+    for (const auto& address : removed) {
+        auto entry = state->Addresses.extract(address);
+        replace(address, entry.mapped(), {});
+    }
+    for (auto id : lostAddresses) {
+        auto it = state->Listed.find(id);
+        if (it != state->Listed.end() && !it->second.Addresses) {
+            auto owner = std::move(it->second.Owner);
+            owner->Removed.store(true);
+            retired = true;
+            if (changes) {
+                changes->Nodes.try_emplace(id, std::move(owner), true);
             }
+            state->Listed.erase(it);
         }
     }
-    Nodes_ = std::move(next);
-    Nodes_->Ids->Prune();
-    return removed;
+    Nodes_ = std::make_shared<TNodes>(state, state->NextChange);
+    return retired;
 }
 
 void TEndpointElectorSafe::ObserveNodeRemoval(std::weak_ptr<INodeRemovalObserver> observer) {
@@ -153,68 +234,88 @@ void TEndpointElectorSafe::ObserveNodeRemoval(std::weak_ptr<INodeRemovalObserver
     NodeObservers_.push_back(std::move(observer));
 }
 
-std::vector<std::string> TEndpointElectorSafe::SetNewState(std::vector<TEndpointRecord>&& records) {
-    std::unordered_set<std::string> index;
-    std::unordered_set<uint64_t> nodeIds;
-    std::vector<TEndpointRecord> uniqRec;
-
-    for (auto&& record : records) {
-        if (index.insert(record.Endpoint).second) {
-            nodeIds.insert(record.NodeId);
-            uniqRec.emplace_back(std::move(record));
+std::vector<std::string> TEndpointElectorSafe::SetNewState(std::vector<TEndpointRecord> records,
+        std::function<void(const std::vector<std::string>&)> onRemoved) {
+    decltype(KnownEndpoints_) addresses;
+    std::vector<TEndpointRecord*> order;
+    addresses.reserve(records.size());
+    order.reserve(records.size());
+    for (auto& record : records) {
+        // Keep the first record for each address. Accepted slots stay in place for the indexes.
+        auto& slot = records[order.size()];
+        if (&slot != &record) {
+            slot = std::move(record);
+        }
+        if (addresses.emplace(slot.Endpoint, &slot).second) {
+            order.push_back(&slot);
         }
     }
-
-    Sort(uniqRec.begin(), uniqRec.end());
-
-    auto bestK = GetBestK(uniqRec);
+    records.resize(order.size());
+    const auto bestCount = SortByPriority(order);
 
     std::vector<std::string> removed;
     std::vector<std::shared_ptr<TObjRegistry>> notifyRemoved;
     std::vector<std::shared_ptr<INodeRemovalObserver>> observers;
-
     {
         std::unique_lock guard(Mutex_);
-        if (SessionNodes_.Update(uniqRec)) {
+        std::unordered_set<uint64_t> lostNodes;
+        for (const auto* old : PriorityOrder_) {
+            auto it = addresses.find(old->Endpoint);
+            if (it == addresses.end()) {
+                removed.push_back(old->Endpoint);
+            } else if (old->NodeId == it->second->NodeId) {
+                continue;
+            }
+            lostNodes.insert(old->NodeId);
+        }
+
+        const bool topologyChanged = KnownEndpoints_.size() != addresses.size() || !lostNodes.empty();
+        if (topologyChanged) {
+            decltype(KnownEndpointsByNodeId_) added;
+            for (const auto* record : order) {
+                lostNodes.erase(record->NodeId);
+                if (!KnownEndpointsByNodeId_.contains(record->NodeId)) {
+                    added.try_emplace(record->NodeId);
+                }
+            }
+            for (auto id : lostNodes) {
+                for (const auto& [tag, registry] : KnownEndpointsByNodeId_.at(id).TaggedObjs) {
+                    notifyRemoved.push_back(registry);
+                }
+            }
+            // Allocate any new nodes before replacing pointers into the published record vector.
+            if (!added.empty()) {
+                KnownEndpointsByNodeId_.reserve(KnownEndpointsByNodeId_.size() + added.size());
+                KnownEndpointsByNodeId_.merge(added);
+            }
+            for (auto id : lostNodes) {
+                KnownEndpointsByNodeId_.erase(id);
+            }
+        }
+        for (auto* record : order) {
+            KnownEndpointsByNodeId_.at(record->NodeId).Record = record;
+        }
+        Records_.swap(records);
+        KnownEndpoints_.swap(addresses);
+        PriorityOrder_.swap(order);
+        EndpointCountGauge_.SetValue(Records_.size());
+        EndpointActiveGauge_.SetValue(Records_.size());
+        BestCount_ = bestCount;
+        PessimizedEndpointCount_ = 0;
+        PessimizationRatio_.store(0);
+        PessimizationRatioGauge_.SetValue(0);
+        if (SessionNodes_.Nodes_ && SessionNodes_.Update(PriorityOrder_, topologyChanged, removed)) {
             for (const auto& weak : NodeObservers_) {
                 if (auto observer = weak.lock()) {
                     observers.emplace_back(std::move(observer));
                 }
             }
         }
-        for (const auto& record : Records_) {
-            if (index.find(record.Endpoint) == index.end()) {
-                removed.emplace_back(record.Endpoint);
-
-                auto it = KnownEndpoints_.find(record.Endpoint);
-                Y_ABORT_UNLESS(it != KnownEndpoints_.end());
-                KnownEndpoints_.erase(it);
-            }
-        }
-        std::erase_if(KnownEndpointsByNodeId_, [&](const auto& entry) {
-            if (nodeIds.contains(entry.first)) {
-                return false;
-            }
-            for (const auto& [tag, registry] : entry.second.TaggedObjs) {
-                notifyRemoved.push_back(registry);
-            }
-            return true;
-        });
-        // Find endpoints which were added
-        Records_ = std::move(uniqRec);
-        for (const auto& record : Records_) {
-            KnownEndpoints_[record.Endpoint] = record;
-            KnownEndpointsByNodeId_[record.NodeId].Record = record;
-        }
-        Y_ABORT_UNLESS(Records_.size() == KnownEndpoints_.size());
-        EndpointCountGauge_.SetValue(Records_.size());
-        EndpointActiveGauge_.SetValue(Records_.size());
-        BestK_ = bestK;
-        PessimizedEndpointCount_ = 0;
-        PessimizationRatio_.store(0);
-        PessimizationRatioGauge_.SetValue(0);
     }
 
+    if (onRemoved && !removed.empty()) {
+        onRemoved(removed);
+    }
     for (auto& obj : notifyRemoved) {
         obj->NotifyEndpointRemoved();
     }
@@ -229,56 +330,35 @@ TEndpointRecord TEndpointElectorSafe::GetEndpoint(const TEndpointKey& preferredE
                                                  TSessionNodeSnapshot* sessionNodes) const {
     std::shared_lock guard(Mutex_);
     if (sessionNodes) {
+        std::call_once(InitSessionNodes_, [this] { SessionNodes_.Update(PriorityOrder_); });
         *sessionNodes = SessionNodes_;
     }
 
     if (preferredEndpoint.GetNodeId()) {
         auto it = KnownEndpointsByNodeId_.find(preferredEndpoint.GetNodeId());
         if (it != KnownEndpointsByNodeId_.end()) {
-            return it->second.Record;
+            return *it->second.Record;
         }
     }
 
     if (!preferredEndpoint.GetEndpoint().empty()) {
         auto it = KnownEndpoints_.find(preferredEndpoint.GetEndpoint());
         if (it != KnownEndpoints_.end()) {
-            return it->second;
+            return *it->second;
         }
     }
 
-    if(onlyPreferred)
+    if (onlyPreferred || !BestCount_) {
         return {};
-
-    if (BestK_ == -1) {
-        Y_ASSERT(Records_.empty());
-        return {};
-    } else {
-        // returns value in range [0, n)
-        auto idx = RandomNumber<size_t>(BestK_ + 1);
-        return Records_[idx];
     }
+    return *PriorityOrder_[RandomNumber<size_t>(BestCount_)];
 }
-bool TEndpointElectorSafe::PessimizeEndpointUnlocked(const std::string& endpoint) {
-    const auto recordIt = std::ranges::find_if(Records_, [&](const TEndpointRecord& r) {
-        return r.Endpoint == endpoint && r.Priority != PessimizedPriority;
-    });
-    if (recordIt == Records_.end()) {
+
+bool TEndpointElectorSafe::PessimizeEndpointUnlocked(TEndpointRecord& record) {
+    if (record.Priority == PessimizedPriority) {
         return false;
     }
-
-    const auto nodeId = recordIt->NodeId;
-    recordIt->Priority = PessimizedPriority;
-
-    if (auto it = KnownEndpoints_.find(endpoint); it != KnownEndpoints_.end()) {
-        it->second.Priority = PessimizedPriority;
-    }
-
-    if (auto it = KnownEndpointsByNodeId_.find(nodeId); it != KnownEndpointsByNodeId_.end()
-        && it->second.Record.Endpoint == endpoint)
-    {
-        it->second.Record.Priority = PessimizedPriority;
-    }
-
+    record.Priority = PessimizedPriority;
     ++PessimizedEndpointCount_;
     const auto newRatio = PessimizedEndpointCount_ * 100 / Records_.size();
     PessimizationRatio_.store(newRatio);
@@ -290,9 +370,9 @@ bool TEndpointElectorSafe::PessimizeEndpointUnlocked(const std::string& endpoint
 
 void TEndpointElectorSafe::PessimizeEndpoint(const std::string& endpoint) {
     std::unique_lock guard(Mutex_);
-    if (PessimizeEndpointUnlocked(endpoint)) {
-        Sort(Records_.begin(), Records_.end());
-        BestK_ = GetBestK(Records_);
+    auto it = KnownEndpoints_.find(endpoint);
+    if (it != KnownEndpoints_.end() && PessimizeEndpointUnlocked(*it->second)) {
+        BestCount_ = SortByPriority(PriorityOrder_);
     }
 }
 
@@ -300,25 +380,15 @@ void TEndpointElectorSafe::PessimizeNode(const std::uint64_t nodeId) {
     if (nodeId == 0) {
         return;
     }
-
     std::unique_lock guard(Mutex_);
-
-    auto endpoints = Records_
-        | std::views::filter([nodeId](const TEndpointRecord& r) {
-            return r.NodeId == nodeId && r.Priority != PessimizedPriority;
-        })
-        | std::views::transform([](const TEndpointRecord& r) {
-            return r.Endpoint;
-        });
-
     bool changed = false;
-    for (const auto& endpoint : endpoints) {
-        changed |= PessimizeEndpointUnlocked(endpoint);
+    for (auto& record : Records_) {
+        if (record.NodeId == nodeId) {
+            changed |= PessimizeEndpointUnlocked(record);
+        }
     }
-
     if (changed) {
-        Sort(Records_.begin(), Records_.end());
-        BestK_ = GetBestK(Records_);
+        BestCount_ = SortByPriority(PriorityOrder_);
     }
 }
 
@@ -363,24 +433,16 @@ bool TEndpointElectorSafe::LinkObjToEndpoint(const TEndpointKey& endpoint, TEndp
 void TEndpointElectorSafe::ForEachEndpoint(const THandleCb& cb, std::int32_t minPriority, std::int32_t maxPriority, const void* tag) const {
     std::shared_lock guard(Mutex_);
 
-    auto it = std::lower_bound(Records_.begin(), Records_.end(), minPriority, [](const TEndpointRecord& l, std::int32_t r) {
-        return l.Priority < r;
-    });
-
-    while (it != Records_.end()) {
-        if (it->Priority > maxPriority)
-            break;
-
-        const TTaggedObjRegistry& taggedObjs = KnownEndpointsByNodeId_.at(it->NodeId).TaggedObjs;
-
+    auto it = std::ranges::lower_bound(PriorityOrder_, minPriority, {}, &TEndpointRecord::Priority);
+    for (; it != PriorityOrder_.end() && (*it)->Priority <= maxPriority; ++it) {
+        const auto nodeId = (*it)->NodeId;
+        const auto& taggedObjs = KnownEndpointsByNodeId_.at(nodeId).TaggedObjs;
         auto registry = taggedObjs.find(tag);
         if (registry != taggedObjs.end()) {
-            cb(it->NodeId, *registry->second);
+            cb(nodeId, *registry->second);
         } else {
-            cb(it->NodeId, TObjRegistry(it->NodeId));
+            cb(nodeId, TObjRegistry(nodeId));
         }
-
-        it++;
     }
 }
 

@@ -2,34 +2,47 @@
 
 #include <ydb/public/sdk/cpp/src/client/impl/session/session_pool.h>
 
+#include <grpcpp/support/status.h>
+
 namespace NYdb::inline Dev::NQuery {
 
-EAttachStreamReadAction HandleAttachSessionState(
-    const Ydb::Query::SessionState& state,
-    TKqpSessionCommon* session,
-    const std::shared_ptr<ISessionClient>& client)
+std::optional<TAttachSessionClose> PrepareAttachSessionClose(const Ydb::Query::SessionState& state,
+    int grpcStatus, TKqpSessionCommon* session, ISessionClient* client)
 {
-    if (state.has_session_shutdown() || state.has_node_shutdown()) {
-        if (!session) {
-            return EAttachStreamReadAction::Stop;
-        }
-        const auto& closeCommand = state.has_node_shutdown()
-            ? NSessionPool::NSessionCloseCommands::NodeShutdown
-            : NSessionPool::NSessionCloseCommands::SessionShutdown;
-        if (state.has_node_shutdown()) {
-            const auto nodeId = session->GetEndpointKey().GetNodeId();
-            if (nodeId != 0 && client) {
-                client->PessimizeNode(nodeId);
-            }
-        }
-        closeCommand.Execute(*session, client.get());
-        if (client) {
-            session->CloseFromServer(client, closeCommand.Reason);
-        }
-        return EAttachStreamReadAction::Stop;
+    using namespace NSessionPool::NSessionCloseCommands;
+    const bool attachClosed = grpcStatus != grpc::StatusCode::OK;
+    TAttachSessionClose close;
+    if (attachClosed) {
+        close.Reason = grpcStatus == grpc::StatusCode::OUT_OF_RANGE ? AttachClosed.Reason : TransportError.Reason;
+    } else if (state.has_node_shutdown()) {
+        close.Reason = NodeShutdown.Reason;
+        close.NodeToPessimize = session ? session->GetEndpointKey().GetNodeId() : 0;
+    } else if (state.has_session_shutdown()) {
+        close.Reason = SessionShutdown.Reason;
+    } else {
+        return {};
     }
+    if (session) {
+        close.RecordClose = session->RequestClose(attachClosed) && session->IsOwnedBySessionPool();
+        if (client) {
+            close.IdleSession = session->TakeFromPoolOnClose();
+        }
+    }
+    return close;
+}
 
-    return EAttachStreamReadAction::Continue;
+void TAttachSessionClose::Complete(ISessionClient* client) {
+    if (client) {
+        if (NodeToPessimize) {
+            client->PessimizeNode(NodeToPessimize);
+        }
+        if (IdleSession) {
+            client->DeleteSession(IdleSession.release());
+        }
+        if (RecordClose) {
+            client->RecordSessionClosed(Reason);
+        }
+    }
 }
 
 }

@@ -30,6 +30,7 @@ public:
     virtual TDuration GetEndpointRemovalGracePeriod() const = 0;
     virtual NThreading::TFuture<TListEndpointsResult> GetEndpoints(std::shared_ptr<TDbDriverState> dbState) = 0;
     virtual void AddPeriodicTask(TPeriodicCb&& cb, TDeadline::Duration period) = 0;
+    virtual NYdbGrpc::IQueueClientContextPtr CreateContext() = 0;
     virtual void ScheduleCallback(TDuration timeout, std::function<void(bool)> callback,
                                   NYdbGrpc::IQueueClientContextPtr context) = 0;
     virtual void PostToResponseQueue(std::function<void()>&& f) = 0;

@@ -122,16 +122,6 @@ grpc_socket_mutator_vtable TGRpcSocketMutator::VTable =
     };
 #endif
 
-IQueueClientContextPtr TGRpcRequestProcessorCommon::CreateCallContext(IQueueClientContextProvider* provider, const TCallMeta& meta) {
-    ApplyMeta(meta);
-    CallbackGuardFactory_ = provider->GetCallbackGuardFactory();
-    auto call = provider->CreateContext();
-    if (call && meta.EndpointStop.stop_possible()) {
-        EndpointStop_.emplace(meta.EndpointStop, TCancelCall{call});
-    }
-    return call;
-}
-
 void TGRpcRequestProcessorCommon::ApplyMeta(const TCallMeta& meta) {
     for (const auto& rec : meta.Aux) {
         Context.AddMetadata(NYdb::TStringType{rec.first}, NYdb::TStringType{rec.second});

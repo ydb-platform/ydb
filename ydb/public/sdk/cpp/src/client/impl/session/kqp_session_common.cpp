@@ -59,27 +59,40 @@ const TEndpointKey& TKqpSessionCommon::GetEndpointKey() const {
 // Can be called from interceptor, need lock
 bool TKqpSessionCommon::MarkBroken() {
     std::lock_guard guard(Lock_);
-    const bool firstTerminal = !CloseRequested_ && State_ != EState::S_BROKEN;
+    const bool firstTerminal = CloseRequest_.load(std::memory_order_relaxed) == ECloseRequest::None && State_ != S_BROKEN;
     if (State_ == EState::S_ACTIVE) {
-        NeedUpdateActiveCounter_ = true;
+        SetNeedUpdateActiveCounter(true);
     }
     State_ = EState::S_BROKEN;
     return firstTerminal;
 }
 
 bool TKqpSessionCommon::MarkAsClosing() {
+    return RequestClose(false);
+}
+
+bool TKqpSessionCommon::IsAttachClosed() const {
+    return CloseRequest_.load(std::memory_order_relaxed) == ECloseRequest::AttachClosed;
+}
+
+bool TKqpSessionCommon::RequestClose(bool attachClosed) {
     std::lock_guard guard(Lock_);
-    if (CloseRequested_ || State_ == S_BROKEN) {
+    const auto previous = CloseRequest_.load(std::memory_order_relaxed);
+    if (attachClosed) {
+        CloseRequest_.store(ECloseRequest::AttachClosed, std::memory_order_relaxed);
+    }
+    if (previous != ECloseRequest::None || State_ == S_BROKEN) {
         return false;
     }
-    CloseRequested_ = true;
-    // Idle sessions may already be selected for checkout. Leave their state
-    // intact, but remember shutdown even before the pool installs its handler.
+    if (!attachClosed) {
+        CloseRequest_.store(ECloseRequest::Graceful, std::memory_order_relaxed);
+    }
+    // The pool owns idle sessions until it unlinks them.
     if (State_ == S_IDLE) {
         return true;
     }
     if (State_ == EState::S_ACTIVE) {
-        NeedUpdateActiveCounter_ = true;
+        SetNeedUpdateActiveCounter(true);
     }
 
     State_ = EState::S_CLOSING;
@@ -92,23 +105,20 @@ bool TKqpSessionCommon::MarkActive() {
         return false;
     }
     State_ = EState::S_ACTIVE;
-    NeedUpdateActiveCounter_ = false;
+    SetNeedUpdateActiveCounter(false);
     return true;
 }
 
-bool TKqpSessionCommon::MarkIdle() {
+bool TKqpSessionCommon::TrySetPoolState(EState state) {
+    Y_ASSERT(state == S_IDLE || state == S_ACTIVE);
     std::lock_guard guard(Lock_);
-    if (CloseRequested_ || State_ == EState::S_BROKEN || IsOwnerRemoved()) {
+    if ((State_ != S_ACTIVE && State_ != S_IDLE) || IsOwnerRemoved()
+        || CloseRequest_.load(std::memory_order_relaxed) != ECloseRequest::None) {
         return false;
     }
-    State_ = EState::S_IDLE;
-    NeedUpdateActiveCounter_ = false;
+    State_ = state;
+    SetNeedUpdateActiveCounter(state == S_ACTIVE);
     return true;
-}
-
-bool TKqpSessionCommon::CanReturnToPool() const {
-    std::lock_guard guard(Lock_);
-    return State_ == S_IDLE && !CloseRequested_ && !IsOwnerRemoved();
 }
 
 bool TKqpSessionCommon::IsOwnedBySessionPool() const {
@@ -122,11 +132,11 @@ TKqpSessionCommon::EState TKqpSessionCommon::GetState() const {
 }
 
 void TKqpSessionCommon::SetNeedUpdateActiveCounter(bool flag) {
-    NeedUpdateActiveCounter_ = flag;
+    NeedUpdateActiveCounter_.store(flag, std::memory_order_relaxed);
 }
 
 bool TKqpSessionCommon::NeedUpdateActiveCounter() const {
-    return NeedUpdateActiveCounter_;
+    return NeedUpdateActiveCounter_.load(std::memory_order_relaxed);
 }
 
 // We need lock here because this method can be called from different thread
@@ -163,21 +173,12 @@ TInstant TKqpSessionCommon::GetTimeInPastFast() const {
 }
 
 void TKqpSessionCommon::UpdateServerCloseHandler(IServerCloseHandler* handler) {
-    CloseHandler_.store(handler);
+    CloseHandler_.store(handler, std::memory_order_release);
 }
 
-void TKqpSessionCommon::CloseFromServer(std::weak_ptr<ISessionClient> client, std::string_view reason) noexcept {
-    auto strong = client.lock();
-    if (!strong) {
-        // Session closed on the server after stopping client - do nothing
-        // moreover pool maybe destoyed now
-        return;
-    }
-
-    IServerCloseHandler* h = CloseHandler_.load();
-    if (h) {
-        h->OnCloseSession(this, strong, reason);
-    }
+std::unique_ptr<TKqpSessionCommon> TKqpSessionCommon::TakeFromPoolOnClose() {
+    auto* handler = CloseHandler_.load(std::memory_order_acquire);
+    return handler ? handler->TakeClosedSession(this) : nullptr;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -69,9 +69,9 @@ private:
     std::function<void()> PrepareRenewal(TDeadline::TimePoint at);
 
 private:
-    class TRpcContexts;
+    class TEndpointCalls;
     TListEndpointsResultProvider Provider_;
-    std::shared_ptr<TRpcContexts> RpcContexts_;
+    std::shared_ptr<TEndpointCalls> EndpointCalls_;
     std::mutex Mutex_;
     std::string SnapshotHash_;
     TLongPollCallback LongPollCallback_;

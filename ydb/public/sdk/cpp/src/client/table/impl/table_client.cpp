@@ -107,16 +107,9 @@ void TTableClient::TImpl::InitStopper() {
 }
 
 NThreading::TFuture<void> TTableClient::TImpl::Drain() {
-    std::vector<std::unique_ptr<TKqpSessionCommon>> sessions;
-    // No realocations under lock
-    sessions.reserve(Settings_.SessionPoolSettings_.MaxActiveSessions_);
-    auto drainer = [&sessions](std::unique_ptr<TKqpSessionCommon>&& impl) mutable {
-        sessions.push_back(std::move(impl));
-        return true;
-    };
-    SessionPool_.Drain(drainer, true);
+    auto sessions = SessionPool_.Drain();
     std::vector<TAsyncStatus> closeResults;
-    for (auto& s : sessions) {
+    for (auto& [_, s] : sessions) {
         if (!s->GetId().empty()) {
             closeResults.push_back(CloseInternal(s.get()));
             DbDriverState_->StatCollector.DecSessionsOnHost(s->GetEndpoint());
@@ -345,7 +338,7 @@ TAsyncCreateSessionResult TTableClient::TImpl::GetSession(const TCreateSessionSe
         TTableClientGetSessionCtx(std::shared_ptr<TTableClient::TImpl> client,
                                   const TCreateSessionSettings& createSessionSettings)
             : Promise(NewPromise<TCreateSessionResult>())
-            , Client(client)
+            , Client(std::move(client))
             , CreateSessionSettings(createSessionSettings)
             , RpcSettings(TRpcRequestSettings::Make(createSessionSettings))
         {
@@ -381,15 +374,6 @@ TAsyncCreateSessionResult TTableClient::TImpl::GetSession(const TCreateSessionSe
             sessionResult.Subscribe(TSession::TImpl::GetSessionInspector(Promise, Client, CreateSessionSettings, RpcSettings, 0, true));
         }
 
-        void ScheduleOnDeadlineWaiterCleanup() override {
-            Client->Connections_->ScheduleDelayedTask(
-                [client = Client]() {
-                    client->SessionPool_.ClearOldWaiters();
-                },
-                GetDeadline()
-            );
-        }
-
         TDeadline GetDeadline() const override {
             return std::min(RpcSettings.Deadline, TDeadline::AfterDuration(NSessionPool::MAX_WAIT_SESSION_TIMEOUT));
         }
@@ -408,9 +392,14 @@ TAsyncCreateSessionResult TTableClient::TImpl::GetSession(const TCreateSessionSe
         TRpcRequestSettings RpcSettings;
     };
 
-    auto ctx = std::make_unique<TTableClientGetSessionCtx>(shared_from_this(), settings);
+    auto self = shared_from_this();
+    auto ctx = std::make_unique<TTableClientGetSessionCtx>(self, settings);
     auto future = ctx->GetFuture();
-    SessionPool_.GetSession(std::move(ctx));
+    if (auto deadline = SessionPool_.GetSession(std::move(ctx))) {
+        Connections_->ScheduleDelayedTask([client = std::move(self)] {
+            client->SessionPool_.ClearOldWaiters();
+        }, *deadline);
+    }
     return future;
 }
 

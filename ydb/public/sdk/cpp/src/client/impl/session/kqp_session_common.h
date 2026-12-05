@@ -20,8 +20,7 @@ class IServerCloseHandler {
 public:
     virtual ~IServerCloseHandler() = default;
     // called when session should be closed by server signal
-    virtual void OnCloseSession(const TKqpSessionCommon*, std::shared_ptr<ISessionClient>,
-        std::string_view) = 0;
+    virtual std::unique_ptr<TKqpSessionCommon> TakeClosedSession(const TKqpSessionCommon*) = 0;
 };
 
 class TKqpSessionCommon : public TEndpointObj {
@@ -49,9 +48,10 @@ public:
     bool MarkBroken();
     // Returns true for the first close request; idle sessions keep S_IDLE until pool removal.
     bool MarkAsClosing();
+    bool RequestClose(bool attachClosed);
+    bool IsAttachClosed() const;
     bool MarkActive();
-    bool MarkIdle();
-    bool CanReturnToPool() const;
+    bool TrySetPoolState(EState state);
     bool IsOwnedBySessionPool() const;
     EState GetState() const;
     void SetNeedUpdateActiveCounter(bool flag);
@@ -69,8 +69,7 @@ public:
     // Shoult be called under session pool lock
     void UpdateServerCloseHandler(IServerCloseHandler*);
 
-    // Called asynchronously from grpc thread.
-    void CloseFromServer(std::weak_ptr<ISessionClient> client, std::string_view reason) noexcept;
+    std::unique_ptr<TKqpSessionCommon> TakeFromPoolOnClose();
 
 public:
     std::optional<TDeadline> PropagatedDeadline_;
@@ -85,15 +84,15 @@ private:
     const bool IsOwnedBySessionPool_;
 
     EState State_;
-    bool CloseRequested_ = false;
+    enum class ECloseRequest : std::uint8_t { None, Graceful, AttachClosed };
+    std::atomic<ECloseRequest> CloseRequest_ = ECloseRequest::None;
     // This time is used during async close session handling which does not lock the session
     // so we need to be able to read this value atomicaly
     std::atomic<TInstant> TimeToTouch_;
     TInstant TimeInPast_;
 
     std::atomic<IServerCloseHandler*> CloseHandler_;
-    // Indicate session was in active state, but state was changed
-    // (need to decrement active session counter)
+    // Whether deletion releases an active slot. The pool and session locks synchronize handoffs.
     std::atomic<bool> NeedUpdateActiveCounter_;
 };
 

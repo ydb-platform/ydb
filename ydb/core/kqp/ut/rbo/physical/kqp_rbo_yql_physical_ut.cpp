@@ -1052,16 +1052,16 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         UNIT_ASSERT(GetLiveIn(joined, 0) == (TUnorderedIUs{a, b}));
         UNIT_ASSERT(GetLiveIn(joined, 1) == TUnorderedIUs{rightA});
         const TPhysicalNames names(root->PlanProps.InfoUnitRegistry);
-        auto build = [&](bool blocks) {
+        auto build = [&](EHashJoinImplementation implementation) {
             return TPhysicalJoinBuilder(*joined, f.ExprCtx, f.Pos, names).BuildPhysicalOp(
-                f.ExprCtx.NewArgument(f.Pos, "left"), f.ExprCtx.NewArgument(f.Pos, "right"), blocks, f.TypeCtx).AsNarrow(f.ExprCtx);
+                f.ExprCtx.NewArgument(f.Pos, "left"), f.ExprCtx.NewArgument(f.Pos, "right"), implementation, f.TypeCtx).AsNarrow(f.ExprCtx);
         };
-        auto physical = build(false);
+        auto physical = build(EHashJoinImplementation::None);
         TExprNode::TListType cores;
         CollectCallableNodes(physical, "GraceJoinCore", cores);
         UNIT_ASSERT_VALUES_EQUAL(cores.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(cores.front()->Child(6)->ChildrenSize(), 0);
-        physical = build(true);
+        physical = build(EHashJoinImplementation::Block);
         cores.clear();
         CollectCallableNodes(physical, "BlockHashJoinCore", cores);
         UNIT_ASSERT_VALUES_EQUAL(cores.size(), 1);
@@ -1076,6 +1076,31 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         UNIT_ASSERT_VALUES_EQUAL(lambda->ChildrenSize(), 2);
         UNIT_ASSERT(lambda->Tail().IsCallable("Member"));
         UNIT_ASSERT_VALUES_EQUAL(lambda->Tail().Tail().Content(), names.Get(rightA));
+    }
+
+    Y_UNIT_TEST(HashJoinImplementationForResourceColumns) {
+        for (const bool resourceIsKey : {false, true}) {
+            NTests::TIdTestContext f;
+            const auto leftKey = f.Id("left_key"), rightKey = f.Id("right_key"), resource = f.Id("resource");
+            auto left = f.Read({leftKey, resource});
+            auto right = f.Read({rightKey});
+            const TVector<const TItemExprType*> fields = {
+                f.ExprCtx.MakeType<TItemExprType>(f.ExprCtx.GetIndexAsString(leftKey), f.ExprCtx.MakeType<TDataExprType>(EDataSlot::Int32)),
+                f.ExprCtx.MakeType<TItemExprType>(f.ExprCtx.GetIndexAsString(resource), f.ExprCtx.MakeType<TResourceExprType>("Test.Resource")),
+            };
+            left->Type = f.ExprCtx.MakeType<TListExprType>(f.ExprCtx.MakeType<TStructExprType>(fields));
+            f.SetType(*right);
+            auto join = MakeIntrusive<TOpJoin>(std::move(left), std::move(right), f.Pos, "Inner",
+                TPairedIUs{{resourceIsKey ? resource : leftKey, rightKey}});
+            join->Props.HashJoinImplementation = EHashJoinImplementation::Block;
+            auto root = f.Root(join, {{resource, "resource"}});
+            ComputePlanLiveness(*root);
+
+            ResolveHashJoinImplementation(*join, f.ExprCtx);
+
+            const auto expected = resourceIsKey ? EHashJoinImplementation::None : EHashJoinImplementation::Scalar;
+            UNIT_ASSERT(join->Props.HashJoinImplementation == expected);
+        }
     }
 
     Y_UNIT_TEST(PhysicalAggregationDoesNotEmitDeadKeyColumns) {

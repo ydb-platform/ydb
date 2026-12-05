@@ -84,7 +84,7 @@ public:
         : TPhysicalOpBuilder(ctx, pos, names) {
     }
 
-    virtual NPhysicalConvertionUtils::TStageBody BuildPhysicalOp(TExprNode::TPtr leftInput, TExprNode::TPtr rightInput, bool useBlockHashJoin, const TTypeAnnotationContext& typesCtx) = 0;
+    virtual NPhysicalConvertionUtils::TStageBody BuildPhysicalOp(TExprNode::TPtr leftInput, TExprNode::TPtr rightInput, EHashJoinImplementation implementation, const TTypeAnnotationContext& typesCtx) = 0;
 };
 
 class TPhysicalUnaryOpBuilderWithMemLimit: public TPhysicalOpBuilder {

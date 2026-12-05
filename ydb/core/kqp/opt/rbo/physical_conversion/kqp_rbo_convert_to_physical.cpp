@@ -299,11 +299,11 @@ TExprNode::TPtr ConvertToPhysical(const TVector<TIntrusivePtr<TOpRoot>>& roots, 
                 YQL_CLOG(TRACE, CoreDq) << "Converted Window " << opStageId;
             } else if (op->Kind == EOperator::Join) {
                 auto& join = CastOperator<TOpJoin>(*op);
-                Y_ENSURE(join.Props.UseBlockHashJoin.has_value(), "Physical join implementation has not been selected");
+                Y_ENSURE(join.Props.HashJoinImplementation.has_value(), "Physical join implementation has not been selected");
 
                 const auto leftInput = makeStageInput(*op);
                 const auto rightInput = makeStageInput(*op, 1);
-                currentStageBody = Build<TPhysicalJoinBuilder>(join, ctx, op->Pos, names, leftInput, rightInput, *join.Props.UseBlockHashJoin, rboCtx.TypeCtx);
+                currentStageBody = Build<TPhysicalJoinBuilder>(join, ctx, op->Pos, names, leftInput, rightInput, *join.Props.HashJoinImplementation, rboCtx.TypeCtx);
 
                 stageBodies[opStageId] = currentStageBody;
                 stagePos[opStageId] = op->Pos;

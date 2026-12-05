@@ -1586,7 +1586,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         TOpJoin join(f.Read({leftKey, leftValue}), f.Read({rightKey, rightValue}), f.Pos, "Inner",
             {{leftKey, rightKey}}, {MakeBinaryPredicate("<", f.Column(leftValue), f.Column(rightValue))});
         join.Props.JoinAlgo = EJoinAlgoType::GraceJoin;
-        join.Props.UseBlockHashJoin = false;
+        join.Props.HashJoinImplementation = EHashJoinImplementation::None;
         // Explain is built after display names are frozen, where unique names stay plain.
         f.Props.InfoUnitRegistry.FinalizeDisplayNames({leftKey, rightKey, leftValue, rightValue});
         auto json = join.ToJson(0, f.Props.InfoUnitRegistry);

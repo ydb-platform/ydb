@@ -278,6 +278,9 @@ TExprNode::TPtr TRuleBasedOptimizer::Optimize(const TVector<TIntrusivePtr<TOpRoo
         TUnorderedIUs live;
         for (const auto& item : root) {
             live.UnionWith(GetLiveOut(item.Current));
+            if (item.Current->Kind == EOperator::Join) {
+                ResolveHashJoinImplementation(CastOperator<TOpJoin>(*item.Current), ctx);
+            }
         }
         root.PlanProps.InfoUnitRegistry.FinalizeDisplayNames(live);
         if (needToLog) {

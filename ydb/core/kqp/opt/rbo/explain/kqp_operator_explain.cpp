@@ -284,10 +284,13 @@ TString GetJoinAlgoName(NKqp::EJoinAlgoType joinAlgo) {
 
 TString GetExplainJoinAlgoName(const TPhysicalOpProps& props) {
     Y_ENSURE(props.JoinAlgo.has_value(), "Join algorithm has not been selected");
-    Y_ENSURE(props.UseBlockHashJoin.has_value(), "Physical join implementation has not been selected");
+    Y_ENSURE(props.HashJoinImplementation.has_value(), "Physical join implementation has not been selected");
 
-    if (*props.UseBlockHashJoin) {
+    if (props.HashJoinImplementation == EHashJoinImplementation::Block) {
         return "BlockHash";
+    }
+    if (props.HashJoinImplementation == EHashJoinImplementation::Scalar) {
+        return "ScalarHash";
     }
 
     const auto joinAlgo = *props.JoinAlgo;

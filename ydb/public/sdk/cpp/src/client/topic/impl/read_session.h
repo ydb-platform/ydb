@@ -71,6 +71,7 @@ private:
     std::shared_ptr<TTopicClient::TImpl> Client;
     std::shared_ptr<TGRpcConnectionsImpl> Connections;
     TDbDriverStatePtr DbDriverState;
+    std::shared_ptr<TReaderMetrics> ReaderMetrics;
     TAdaptiveLock Lock;
     std::shared_ptr<TReadSessionEventsQueue<false>> EventsQueue;
 

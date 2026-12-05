@@ -685,7 +685,7 @@ TGeneratedFindings CollectFindings(const TExprNode::TPtr& root, EColumnExpressio
     return findings;
 }
 
-bool UsesWholeRow(const TExprNode& node, const TExprNode* rowArg, TNodeSet& visited, bool generated) {
+bool UsesWholeRow(const TExprNode& node, const TExprNode* rowArg, TNodeSet& visited) {
     if (&node == rowArg) {
         return true;
     }
@@ -694,12 +694,12 @@ bool UsesWholeRow(const TExprNode& node, const TExprNode* rowArg, TNodeSet& visi
         return false;
     }
 
-    if (IsColumnReference(node, rowArg) || (generated && node.IsCallable("TypeOf"))) {
+    if (IsColumnReference(node, rowArg)) {
         return false;
     }
 
     for (const auto& child : node.Children()) {
-        if (UsesWholeRow(*child, rowArg, visited, generated)) {
+        if (UsesWholeRow(*child, rowArg, visited)) {
             return true;
         }
     }
@@ -913,7 +913,8 @@ TExprNode::TPtr CompileScalarExpr(const TString& sqlText, const TDiagnostics& di
     }
 
     TNodeSet visited;
-    if (lambda->Head().ChildrenSize() != 1 || UsesWholeRow(lambda->Tail(), &lambda->Head().Head(), visited, isGenerated)) {
+    // TypeOf still needs named column dependencies to recompile after schema changes.
+    if (lambda->Head().ChildrenSize() != 1 || UsesWholeRow(lambda->Tail(), &lambda->Head().Head(), visited)) {
         ctx.AddError(TIssue(ctx.GetPosition(lambda->Pos()), TStringBuilder()
             << diagnostics.Subject << " must reference columns by name,"
             << " but it uses the whole row (for example TableRow() or JoinTableRow())"));

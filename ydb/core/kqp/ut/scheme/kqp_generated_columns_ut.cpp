@@ -1804,6 +1804,14 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         fixture.Check("SELECT v FROM TestTable ORDER BY k;", "[[[7]];[#]]");
     }
 
+    Y_UNIT_TEST_TWIN(TypeOfTableRowFieldKeepsColumnDependency, Stored) {
+        const auto ddl = GeneratedColumnDDL("COALESCE(Nothing(TypeOf(TableRow().a)), 42)", Stored);
+        TTestFixture fixture(ddl, "INSERT INTO TestTable (k) VALUES (1);");
+
+        fixture.Check("SELECT v FROM TestTable;", "[[[42]]]");
+        fixture.Rejects("ALTER TABLE TestTable DROP COLUMN a;", "used by generated column");
+    }
+
     Y_UNIT_TEST_TWIN(TableRowRejectsWholeRowAndInvalidDependencies, Stored) {
         CheckGeneratedExpressionsRejected({
             {"TableRow()", "uses the whole row"},
@@ -1826,14 +1834,21 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         )", Stored), "references another generated column: g1");
     }
 
+    Y_UNIT_TEST_TWIN(TypeOfRejectsWholeRow, Stored) {
+        CheckGeneratedExpressionsRejected({
+            {"IF(FormatType(TypeOf(TableRow())) IS NOT NULL, k, 0)", "uses the whole row"},
+            {"IF(FormatType(TypeOf(ChooseMembers(TableRow(), ['a']))) IS NOT NULL, k, 0)", "uses the whole row"},
+        }, Stored);
+    }
+
     Y_UNIT_TEST_TWIN(EmbeddedFieldAccessKeepsOrdinaryTypeChecks, Stored) {
         CheckGeneratedExpressionsRejected({
             {"YQL::@@(SqlAccess 'struct row 'k '('bad))@@", "uses the whole row"},
             {R"(
-                IF(FormatType(YQL::@@(TypeOf (SqlAccess 'struct row 'k '('bad)))@@) == 'Int32', k, 0)
+                IF(FormatType(YQL::@@(TypeOf (SqlAccess 'struct (AsStruct '('k (Int32 '1))) 'k '('bad)))@@) == 'Int32', k, 0)
             )", "Unknown SqlAccess option: bad"},
             {R"(
-                IF(FormatType(YQL::@@(TypeOf (SqlAccess 'struct (RemovePrefixMembers row '('k)) 'k))@@)
+                IF(FormatType(YQL::@@(TypeOf (SqlAccess 'struct (RemovePrefixMembers (AsStruct '('k (Int32 '1))) '('k)) 'k))@@)
                     == 'Int32', k, 0)
             )", "Member not found: k"},
         }, Stored);

@@ -1,3 +1,5 @@
+* Added draft `TBridgeClient::SetBackupCredentials()` to install or rotate the S3 keys for a backup pile.
+
 * Added `TSchemeEntry::Version`, the database schema version, set only for a database.
 
 * Fixed the C++ SDK dropping literal defaults when copying table schemas.

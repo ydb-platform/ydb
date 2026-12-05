@@ -1126,6 +1126,7 @@ public:
         std::map<TString, NPDisk::TDriveData> KnownDrives;
         THashSet<TGroupId> WaitingForGroups;
         THashSet<TGroupId> GroupsRequested;
+        std::set<std::pair<TString, TString>> BackupCredentialRefs; // (pile, reference) requested on this registration
         bool DeclarativePDiskManagement = false;
         bool Registered = false;
 
@@ -2630,6 +2631,8 @@ private:
         bool bridged) const;
     NKikimrBridge::ESynchronizationStatus GetBridgeSyncStatus(TGroupId groupId);
     void Handle(TEvBlobStorage::TEvControllerQueryBridgeStorage::TPtr& ev);
+    void Handle(TEvBlobStorage::TEvControllerSetBackupCredentials::TPtr ev);
+    void Handle(TEvBlobStorage::TEvControllerGetBackupCredentials::TPtr ev);
     Ydb::StatusIds::StatusCode SelectBridgeStoragePools(const NKikimrBridge::TStorageQuery& query,
         std::set<TBoxStoragePoolId>& selected, NBridgeStorage::TReportBudget& budget, TString& error) const;
 
@@ -2819,6 +2822,7 @@ public:
             case TEvBlobStorage::EvControllerScrubQuantumFinished:
             case TEvBlobStorage::EvControllerScrubReportQuantumInProgress:
             case TEvBlobStorage::EvControllerUpdateNodeDrives:
+            case TEvBlobStorage::EvControllerGetBackupCredentials:
             case TEvBlobStorage::EvControllerSubscribeDatabaseSpace:
             case TEvBlobStorage::EvControllerNodeReport: {
                 if (const auto pipeIt = PipeServerToNode.find(ev.Recipient); pipeIt == PipeServerToNode.end()) {
@@ -2853,6 +2857,8 @@ public:
             hFunc(TEvBlobStorage::TEvControllerRegisterNode, Handle);
             hFunc(TEvBlobStorage::TEvControllerGetGroup, Handle);
             hFunc(TEvBlobStorage::TEvControllerQueryBridgeStorage, Handle);
+            hFunc(TEvBlobStorage::TEvControllerSetBackupCredentials, Handle);
+            hFunc(TEvBlobStorage::TEvControllerGetBackupCredentials, Handle);
             hFunc(TEvBlobStorage::TEvControllerSelectGroups, Handle);
             hFunc(TEvBlobStorage::TEvControllerUpdateDiskStatus, Handle);
             hFunc(TEvBlobStorage::TEvControllerUpdateGroupStat, Handle);

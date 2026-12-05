@@ -18,6 +18,9 @@ namespace NKikimr::NBsController {
 
     namespace {
         void SetS3BackendSettings(NKikimrBlobDepot::TBlobDepotConfig& config, const NKikimrBlobDepot::TS3BackendSettings& next) {
+            if (next.HasCredentialRef() && !config.HasBridgeGroupGeneration()) {
+                throw TExError() << "S3 credential references require a managed backup pile group";
+            }
             const auto& previous = config.GetS3BackendSettings();
             // Credential rotation must remain possible for depots with legacy cooling settings.
             if (previous.GetSettings().GetBucket() != next.GetSettings().GetBucket() ||

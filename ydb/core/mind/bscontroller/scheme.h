@@ -542,6 +542,17 @@ struct Schema : NIceDb::Schema {
 
     // Table 137 was used for retired BlobDepot S3 namespaces.
 
+    struct BackupPileCredentials : Table<138> {
+        struct PileName : Column<1, NScheme::NTypeIds::Utf8> {};
+        struct CredentialRef : Column<2, NScheme::NTypeIds::Utf8> {};
+        struct Revision : Column<3, NScheme::NTypeIds::Uint64> {};
+        struct AccessKey : Column<4, NScheme::NTypeIds::String> {};
+        struct SecretKey : Column<5, NScheme::NTypeIds::String> {};
+
+        using TKey = TableKey<PileName, CredentialRef>;
+        using TColumns = TableColumns<PileName, CredentialRef, Revision, AccessKey, SecretKey>;
+    };
+
     using TTables = SchemaTables<
         Node,
         PDisk,
@@ -570,7 +581,8 @@ struct Schema : NIceDb::Schema {
         DirectBlockGroupTabletState,
         DirectBlockGroupClaims,
         DatabaseSpaceExhaustedPool,
-        BoxStoragePoolPDiskFilterV2
+        BoxStoragePoolPDiskFilterV2,
+        BackupPileCredentials
     >;
 
     using TSettings = SchemaSettings<

@@ -1,6 +1,7 @@
 #include "pqrb_ut_common.h"
 
 #include <ydb/core/persqueue/pqrb/partition_scale_manager.h>
+#include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/control_plane.h>
@@ -21,6 +22,7 @@ enum EEv {
     EvTrySend,
     EvMirrorHandled,
     EvReady,
+    EvSendConfig,
 };
 
 struct TEvScaleStatus : TEventLocal<TEvScaleStatus, EvScaleStatus> {
@@ -55,6 +57,10 @@ struct TEvMirrorHandled : TEventLocal<TEvMirrorHandled, EvMirrorHandled> {
 };
 
 struct TEvReady : TEventLocal<TEvReady, EvReady> {};
+
+struct TEvSendConfig : TEventLocal<TEvSendConfig, EvSendConfig> {
+    NKikimrPQ::TPQTabletConfig Config;
+};
 
 NKikimrPQ::TPQTabletConfig MakeScaleConfig(
     ui32 maxPartitions,
@@ -141,6 +147,7 @@ public:
         hFunc(TEvAbort, Handle);
         hFunc(TEvDieMgr, Handle);
         hFunc(TEvTrySend, Handle);
+        hFunc(TEvSendConfig, Handle);
         hFunc(TEvPQ::TEvMirrorTopicDescription, Handle);
         hFunc(TPartitionScaleRequest::TEvPartitionScaleRequestDone, Handle);
         hFunc(TEvents::TEvWakeup, Handle);
@@ -176,6 +183,10 @@ private:
 
     void Handle(TEvTrySend::TPtr&) {
         Manager.TrySendScaleRequest(ActorContext());
+    }
+
+    void Handle(TEvSendConfig::TPtr& ev) {
+        Manager.TrySendConfigUpdate(std::move(ev->Get()->Config), ActorContext());
     }
 
     void Handle(TEvPQ::TEvMirrorTopicDescription::TPtr& ev) {
@@ -241,9 +252,105 @@ void SendScale(
     DispatchFor(tc);
 }
 
+void SendConfig(TTestContext& tc, const TActorId& host, const NKikimrPQ::TPQTabletConfig& config) {
+    auto ev = MakeHolder<TEvSendConfig>();
+    ev->Config = config;
+    tc.Runtime->Send(new IEventHandle(host, tc.Edge, ev.Release()));
+    DispatchFor(tc);
+}
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(TPqrbPartitionScaleManager) {
+
+Y_UNIT_TEST(ConfigUpdateWithoutScaling) {
+    TTestContext tc;
+    tc.Prepare();
+
+    TProposeCapture captured;
+    InstallProposeCapture(tc, captured);
+    auto config = MakeScaleConfig(1, 1);
+    config.MutablePartitionStrategy()->SetPartitionStrategyType(NKikimrPQ::TPQTabletConfig::DISABLED);
+    auto host = StartHost(tc, config);
+    // The manager receives an alter config already prepared by PQRB.
+    config.ClearPartitionIds();
+    config.ClearPartitions();
+    config.ClearAllPartitions();
+    config.SetReplicatedConfigVersion(17);
+    config.MutablePartitionConfig()->SetLifetimeSeconds(3600);
+    SendConfig(tc, host, config);
+    WaitProposes(tc, captured);
+
+    const auto& proposal = captured.Records.front();
+    const auto& modify = proposal.GetTransaction().GetModifyScheme();
+    const auto& group = modify.GetAlterPersQueueGroup();
+    UNIT_ASSERT_VALUES_EQUAL(proposal.GetDatabaseName(), "/Root");
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(modify.GetOperationType()),
+        static_cast<int>(NKikimrSchemeOp::ESchemeOpAlterPersQueueGroup));
+    UNIT_ASSERT(modify.GetInternal());
+    UNIT_ASSERT_VALUES_EQUAL(modify.ApplyIfSize(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(modify.GetApplyIf(0).GetPathId(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(modify.GetApplyIf(0).GetPathVersion(), 1);
+    UNIT_ASSERT(modify.GetApplyIf(0).GetCheckEntityVersion());
+    UNIT_ASSERT_VALUES_EQUAL(group.GetName(), "topic");
+    UNIT_ASSERT_VALUES_EQUAL(group.GetPQTabletConfig().SerializeAsString(), config.SerializeAsString());
+    UNIT_ASSERT_VALUES_EQUAL(group.SplitSize(), 0);
+    UNIT_ASSERT_VALUES_EQUAL(group.MergeSize(), 0);
+    UNIT_ASSERT_VALUES_EQUAL(group.RootPartitionBoundariesSize(), 0);
+}
+
+Y_UNIT_TEST(ConfigAndSplitShareInflightRequest) {
+    TTestContext tc;
+    tc.Prepare();
+
+    TProposeCapture captured;
+    InstallProposeCapture(tc, captured);
+    auto config = MakeScaleConfig(10, 1);
+    auto host = StartHost(tc, config);
+    config.SetReplicatedConfigVersion(1);
+    SendConfig(tc, host, config);
+    WaitProposes(tc, captured);
+
+    SendScale(tc, host, 0);
+    UNIT_ASSERT_VALUES_EQUAL(captured.Records.size(), 1u);
+    tc.Runtime->Send(new IEventHandle(host, tc.Edge,
+        new TPartitionScaleRequest::TEvPartitionScaleRequestDone(TEvTxUserProxy::TResultStatus::ExecComplete)));
+    WaitProposes(tc, captured, 2);
+    const auto& split = captured.Records.back().GetTransaction().GetModifyScheme().GetAlterPersQueueGroup();
+    UNIT_ASSERT_VALUES_EQUAL(split.SplitSize(), 1);
+    UNIT_ASSERT(!split.HasPQTabletConfig());
+
+    config.SetReplicatedConfigVersion(2);
+    SendConfig(tc, host, config);
+    UNIT_ASSERT_VALUES_EQUAL(captured.Records.size(), 2u);
+}
+
+Y_UNIT_TEST(FailedConfigUpdateUsesBackoff) {
+    TTestContext tc;
+    tc.Prepare();
+    tc.Runtime->SetScheduledLimit(10000);
+
+    TProposeCapture captured;
+    InstallProposeCapture(tc, captured);
+    auto config = MakeScaleConfig(1, 1);
+    config.MutablePartitionStrategy()->SetPartitionStrategyType(NKikimrPQ::TPQTabletConfig::DISABLED);
+    config.SetReplicatedConfigVersion(1);
+    auto host = StartHost(tc, config);
+    SendConfig(tc, host, config);
+    WaitProposes(tc, captured);
+
+    tc.Runtime->Send(new IEventHandle(host, tc.Edge,
+        new TPartitionScaleRequest::TEvPartitionScaleRequestDone(TEvTxUserProxy::TResultStatus::ExecError)));
+    DispatchFor(tc);
+    SendConfig(tc, host, config);
+    UNIT_ASSERT_VALUES_EQUAL(captured.Records.size(), 1u);
+
+    tc.Runtime->AdvanceCurrentTime(TDuration::Seconds(2));
+    SendConfig(tc, host, config);
+    WaitProposes(tc, captured, 2);
+    UNIT_ASSERT_VALUES_EQUAL(captured.Records.back().GetTransaction().GetModifyScheme()
+        .GetAlterPersQueueGroup().GetPQTabletConfig().GetReplicatedConfigVersion(), 1);
+}
 
 Y_UNIT_TEST(EmptyDatabasePathDoesNotSendUntilUpdated) {
     TTestContext tc;
@@ -289,6 +396,24 @@ Y_UNIT_TEST(SplitWithoutBoundaryUsesMiddleOfRange) {
     WaitProposes(tc, blocked);
     UNIT_ASSERT_VALUES_EQUAL(GroupOf(blocked).SplitSize(), 1u);
     UNIT_ASSERT(!GroupOf(blocked).GetSplit(0).GetSplitBoundary().empty());
+}
+
+Y_UNIT_TEST(SplitWithBoundaryDoesNotRequireBytewiseOrderedRange) {
+    TTestContext tc;
+    tc.Prepare();
+    tc.Runtime->SetScheduledLimit(10000);
+
+    TProposeCapture blocked;
+    InstallProposeCapture(tc, blocked);
+    auto config = MakeScaleConfig(10, 1);
+    auto* keyRange = config.MutableAllPartitions(0)->MutableKeyRange();
+    keyRange->SetFromBound(TString("\xff\x00", 2));
+    keyRange->SetToBound(TString("\x00\x02", 2));
+    auto host = StartHost(tc, config);
+    SendScale(tc, host, 0, NKikimrPQ::EScaleStatus::NEED_SPLIT, TString("\x00\x01", 2));
+    WaitProposes(tc, blocked);
+    UNIT_ASSERT_VALUES_EQUAL(GroupOf(blocked).SplitSize(), 1u);
+    UNIT_ASSERT_VALUES_EQUAL(GroupOf(blocked).GetSplit(0).GetSplitBoundary(), TString("\x00\x01", 2));
 }
 
 Y_UNIT_TEST(EmptySplitBoundaryIsDropped) {

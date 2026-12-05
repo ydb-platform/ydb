@@ -37,7 +37,7 @@ namespace {
 
 using namespace NPrivate;
 
-class TRunScriptActor final: public TActorBootstrapped<TRunScriptActor>, IActorExceptionHandler {
+class TRunScriptActor final: public NActors::TActorWithExceptionHandler<TActorBootstrapped<TRunScriptActor>> {
     struct TSessionState {
         bool WaitCreation = false;
         bool SessionOpen = false;
@@ -121,6 +121,7 @@ private:
         auto ev = std::make_unique<TEvKqp::TEvQueryRequest>();
         ev->Record = request;
         ev->SetSaveQueryPhysicalGraph(settings.SaveQueryPhysicalGraph);
+        ev->DisablePgCompatibility = settings.DisablePgCompatibility;
         ev->SetDisableDefaultTimeout(settings.DisableDefaultTimeout);
 
         if (settings.PhysicalGraph) {

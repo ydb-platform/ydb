@@ -346,6 +346,7 @@ auto DispatchNonComplexWireType(NSkiff::EWireType wireType, TFunction&& function
         CASE(Double)
         CASE(String32)
         CASE(StringVar)
+        CASE(Utf8Var)
         CASE(Yson32)
         CASE(StringFixed)
 #undef CASE

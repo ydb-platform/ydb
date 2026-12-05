@@ -42,7 +42,8 @@ struct TGetPipelineSpecResult
 struct TSetPipelineSpecOptions
     : public TTimeoutOptions
 {
-    // Update spec even if pipeline is not stopped, just paused.
+    // Update the static spec of a pipeline that is not stopped, restarting its jobs; rejected for a
+    // completed pipeline, and outside paused requires FlowCoreTarget to be set.
     bool Force = false;
     std::optional<NFlow::TVersion> ExpectedVersion;
 };
@@ -97,6 +98,7 @@ struct TPipelineDynamicSpecPatch
     std::vector<TPipelineDynamicSpecPatchChange> Changes;
     std::optional<std::string> Comment;
     TInstant Timestamp;
+    std::optional<bool> ZeroDiff;
 };
 
 struct TGetPipelineDynamicSpecPatchesOptions

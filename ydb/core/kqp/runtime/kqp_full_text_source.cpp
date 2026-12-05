@@ -59,6 +59,7 @@
 
 #include <ydb/core/kqp/gateway/kqp_gateway.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
+#include <ydb/core/protos/kqp_physical_types.pb.h>
 #include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/datashard/range_ops.h>
@@ -957,7 +958,7 @@ class TCompactTokenStream: public TTokenStream<TDocId> {
                     Reader.SetMaxId((ui64)std::numeric_limits<TDocId>::max());
                     Started = true;
                     Reader.Start();
-                    if (Reader.Read(CurDocId, CurFreq)) {
+                    if (Reader.ReadPositive(CurDocId, CurFreq)) {
                         TotalFreq++;
                         break;
                     }
@@ -978,7 +979,7 @@ class TCompactTokenStream: public TTokenStream<TDocId> {
                 Reader.SetMaxId((ui64)maxId);
                 Started = true;
                 Reader.Start();
-                if (!Reader.Read(CurDocId, CurFreq)) {
+                if (!Reader.ReadPositive(CurDocId, CurFreq)) {
                     // Segment may be logically empty, then we have to switch to the next one
                     FreeReader();
                 } else {
@@ -1059,7 +1060,7 @@ public:
         if (!Started) {
             return StartReader();
         }
-        if (!Reader.Read(CurDocId, CurFreq)) {
+        if (!Reader.ReadPositive(CurDocId, CurFreq)) {
             FreeReader();
             return StartReader();
         }
@@ -2417,14 +2418,14 @@ public:
  *   - TEvDeliveryProblem (pipe broken): schedule shard-level retry.
  *   - TEvReadResult with error status: per-status retry or abort.
  *   - Retries use exponential backoff with a per-shard retry counter.
- *   - Unhandled exceptions are caught by IActorExceptionHandler and reported
+ *   - Unhandled exceptions are caught by TActorWithExceptionHandler and reported
  *     as INTERNAL_ERROR to the compute actor.
  */
 template <typename TDocId>
-class TFullTextSource : public TActorBootstrapped<TFullTextSource<TDocId>>, public NYql::NDq::IDqComputeActorAsyncInput, public NActors::IActorExceptionHandler {
+class TFullTextSource : public NActors::TActorWithExceptionHandler<TActorBootstrapped<TFullTextSource<TDocId>>>, public NYql::NDq::IDqComputeActorAsyncInput {
 private:
     using TThis = TFullTextSource<TDocId>;
-    using TBase = TActorBootstrapped<TThis>;
+    using TBase = NActors::TActorWithExceptionHandler<TActorBootstrapped<TThis>>;
     using TDocInfo = TDocumentInfo<TDocId>;
     using TDocInfoPtr = typename TDocInfo::TPtr;
     using TWordState = TWordReadState<TDocId>;

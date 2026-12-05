@@ -12,6 +12,7 @@ PEERDIR(
     ydb/core/scheme
     ydb/core/tablet
     ydb/core/tablet_flat
+    ydb/core/tablet_flat/test/libs/table
     ydb/core/tx/columnshard/counters
     ydb/core/tx/columnshard/engines/predicate
     yql/essentials/sql/pg_dummy
@@ -48,6 +49,7 @@ SRCS(
     ut_scan_actor.cpp
     ut_scan_cursor.cpp
     ut_script.cpp
+    ut_script_stats.cpp
     ut_minmax_index.cpp
     ut_sync_portion_index_reuse.cpp
     ut_portion_blob_validation.cpp
@@ -58,7 +60,11 @@ SRCS(
     ut_bloom_ngram_size.cpp
     ut_loaded_key_ranges.cpp
     ut_cleanup_tables.cpp
+    ut_index_key_order.cpp
+    ut_index_portions_by_last_key.cpp
     ut_insert_write_id.cpp
+    ut_shard_data_stats.cpp
+    ut_blob_manager_deletion.cpp
     helper.cpp
 )
 

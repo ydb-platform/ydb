@@ -11,6 +11,7 @@ import "ydb/core/scheme/protos/pathid.proto";
 
 import "ydb/core/protos/kqp_tablemetadata.proto";
 import "ydb/core/protos/kqp_physical.proto";
+import "ydb/core/protos/kqp_physical_types.proto";
 import "ydb/core/protos/kqp_stats.proto";
 import "ydb/core/protos/data_events.proto";
 import "ydb/public/api/protos/ydb_common.proto";
@@ -965,85 +966,6 @@ message TEvKqpOutputActorResultInfo {
     optional bool HasRead = 2;
 }
 
-message TKqpTableSinkIndexSettings {
-    optional NKqpProto.TKqpPhyTableId Table = 1;
-    repeated TKqpColumnMetadataProto KeyColumns = 2;
-    repeated TKqpColumnMetadataProto Columns = 3;
-    optional bool IsUniq = 4;
-    repeated uint32 WriteIndexes = 5;
-    optional uint32 KeyPrefixSize = 6;
-    optional TKqpTableSinkSettings.EType OperationType = 7;
-    optional bool NeedDeleteOldRows = 8;
-    optional string IndexName = 9;
-    optional NKqpProto.EKqpFullTextIndexType IndexType = 10;
-    optional Ydb.Table.FulltextIndexSettings FulltextSettings = 11;
-    repeated TKqpColumnMetadataProto ImplColumns = 12;
-    optional NKqpProto.TKqpPhyTableId DocsTable = 13;
-    repeated TKqpColumnMetadataProto DocsColumns = 14;
-    optional NKqpProto.TKqpPhyTableId DictTable = 15;
-    repeated TKqpColumnMetadataProto DictColumns = 16;
-    optional NKqpProto.TKqpPhyTableId StatsTable = 17;
-    repeated TKqpColumnMetadataProto StatsColumns = 18;
-    optional uint32 DataColumnCount = 19;
-}
-
-enum EInputRowFormat {
-    INPUT_ROW_FORMAT_FLAT = 0;
-    INPUT_ROW_FORMAT_STRUCT_OF_ROWS = 1;
-}
-
-// Unsafe truncate resolves the table and its synchronous indexes at execution time.
-message TKqpTableTruncateSettings {
-    optional string TablePath = 1;
-}
-
-message TKqpTableSinkSettings {
-    enum EType {
-        MODE_REPLACE = 0;
-        MODE_UPSERT = 1;
-        MODE_INSERT = 2;
-        MODE_DELETE = 3;
-        MODE_UPDATE = 4;
-        MODE_FILL = 5;
-        reserved 6; // deprecated MODE_UPDATE_CONDITIONAL (UPDATE WHERE)
-        MODE_UPSERT_INCREMENT = 7;
-    }
-
-    optional NKqpProto.TKqpPhyTableId Table = 3;
-    repeated TKqpColumnMetadataProto KeyColumns = 4;
-    repeated TKqpColumnMetadataProto Columns = 5;
-    optional uint64 LockTxId = 6;
-    optional uint64 LockNodeId = 7;
-    optional bool InconsistentTx = 8; // Write each batch in it's own single immediate tx
-    optional EType Type = 9;
-    optional NActorsProto.TActorId BufferActorId = 10;
-    optional int64 Priority = 11;
-    optional bool IsOlap = 12;
-    repeated uint32 WriteIndexes = 13;
-    optional NKikimrDataEvents.TMvccSnapshot MvccSnapshot = 14;
-    optional NKikimrDataEvents.ELockMode LockMode = 15;
-    optional bool EnableStreamWrite = 16;
-    optional bool IsBatch = 17;
-    repeated string InputColumns = 18; // Only for MODE_FILL
-    repeated TKqpTableSinkIndexSettings Indexes = 19;
-    repeated TKqpColumnMetadataProto LookupColumns = 20;
-    optional bool IsIndexImplTable = 21;
-    optional string Database = 22;
-    repeated uint32 DefaultColumnsIds = 23;
-    repeated TKqpColumnMetadataProto ReturningColumns = 24;
-    optional uint64 QuerySpanId = 25;
-    optional string UserSID = 26;
-    optional bool NeedLookup = 27;
-    optional bool SkipMissingRows = 28;
-    optional EInputRowFormat InputRowFormat = 29 [default = INPUT_ROW_FORMAT_FLAT];
-    optional bool CollectAffectedRows = 30;
-    // Do not take pessimistic locks (EvLock) for this query (ReadCommittedRW with
-    // PRAGMA kikimr.KqpDisablePessimisticLocks="true").
-    optional bool DisablePessimisticLocks = 31;
-    // Non-zero only for an execution that requested buffer lookup diagnostics.
-    optional uint64 BufferLookupDiagnosticsExecutionId = 32;
-}
-
 message TReadVectorTopK {
     // Top-K pushdown by vector distance between Column and TargetVector
     optional uint32 Column = 1;
@@ -1053,6 +975,7 @@ message TReadVectorTopK {
     repeated uint32 DistinctColumns = 5;
     // Logical HNSW index identity on the local table. Omitted by legacy callers.
     optional NKikimrProto.TPathID HnswIndexId = 6;
+    optional uint32 HnswEfSearch = 7 [default = 15];
 }
 
 message TKqpStreamLookupSettings {
@@ -1082,6 +1005,7 @@ message TKqpStreamLookupSettings {
     // Gated by the EnableStreamLookupJoinCookieV2 feature flag so the new format
     // is only emitted once every node in the cluster understands it.
     optional uint32 CookieFormatVersion = 23 [default = 0];
+    optional bool LookupJoinUniqueKeys = 24;
 }
 
 message TKqpFullTextSourceSettings {
@@ -1265,6 +1189,8 @@ message TQueryPhysicalGraph {
     optional TPreparedQuery PreparedQuery = 1;
     repeated TTask Tasks = 2;
     optional bool ZeroCheckpointSaved = 3;
+    // True only for a plan compiled with PostgreSQL compatibility disabled.
+    optional bool CompiledWithPgCompatibilityDisabled = 4;
 }
 
 /// KQP workload manager Events

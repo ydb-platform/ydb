@@ -6,12 +6,18 @@ RECURSE(
     fastcheck/impl
     issue
     langver
+    mkql_alloc
     purecalc
     result_format
+    sql_meta
     sql_format
     sql_format/abi/impl
     sql_format/impl
+    sql_inspect
+    sql_inspect/abi/impl
+    sql_inspect/impl
     types
+    terminate_exception
     udf
     udf_meta
     utf8
@@ -21,5 +27,6 @@ IF (OS_LINUX AND ARCH_X86_64 AND SANITIZER_TYPE != "undefined")
     RECURSE(
         fastcheck/abi/fat
         sql_format/abi/fat
+        sql_inspect/abi/fat
     )
 ENDIF()

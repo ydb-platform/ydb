@@ -4,12 +4,16 @@ import six
 import time
 import logging
 
+import grpc
+import pytest
 from hamcrest import assert_that, is_, not_
 
+from ydb.public.api.grpc.ydb_discovery_v1_pb2_grpc import DiscoveryServiceStub
+from ydb.public.api.protos import ydb_discovery_pb2 as discovery
 from ydb.tests.library.harness.kikimr_runner import KiKiMR
 from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
 from ydb.tests.library.common import types
-from ydb.tests.library.common.wait_for import wait_for
+from ydb.tests.library.common.wait_for import retry_assertions, wait_for, wait_for_and_assert
 from ydb.tests.oss.ydb_sdk_import import ydb
 
 
@@ -301,7 +305,10 @@ class TestDiscoveryFaultInjectionSlotStop(AbstractTestDiscoveryFaultInjection):
 class TestMirror3DCDiscovery(object):
     @classmethod
     def setup_class(cls):
-        cls.cluster = KiKiMR(KikimrConfigGenerator(erasure=types.Erasure.MIRROR_3_DC, use_in_memory_pdisks=False))
+        cls.cluster = KiKiMR(KikimrConfigGenerator(
+            erasure=types.Erasure.MIRROR_3_DC, use_in_memory_pdisks=False,
+            extra_feature_flags=["enable_discovery_long_polling"],
+        ))
         cls.cluster.start()
 
     @classmethod
@@ -315,9 +322,11 @@ class TestMirror3DCDiscovery(object):
         driver = ydb.Driver(driver_config)
         driver.wait(timeout=10)
 
-        while driver._store.size < 9:
-            driver._discovery_thread.execute_discovery()
-            time.sleep(1)
+        def wait_for_all_connections(stage):
+            # Periodic discovery in older SDKs can take up to 120 seconds between rounds.
+            wait_for_and_assert(lambda: driver._store.size, is_(9), message=stage, timeout_seconds=180)
+
+        wait_for_all_connections("Initial discovery")
 
         def ensure_locality(step_name):
             self_location_ports = [self.cluster.nodes[idx].grpc_port for idx in range(1, 10, 3)]
@@ -366,8 +375,38 @@ class TestMirror3DCDiscovery(object):
         for idx in range(1, 10, 3):
             self.cluster.nodes[idx].start()
 
-        while driver._store.size < 9:
-            driver._discovery_thread.execute_discovery()
-            time.sleep(1)
+        wait_for_all_connections("Discovery after local nodes restart")
 
         ensure_locality("Test finish")
+
+    def test_long_poll(self, request):
+        nodes = self.cluster.nodes
+        ports = {node.grpc_port for node in nodes.values()}
+        query = discovery.ListEndpointsRequest(database="/Root")
+
+        def snapshot(reply, expected_ports):
+            result = discovery.ListEndpointsResult()
+            assert reply.operation.result.Unpack(result), reply.operation
+            assert result.snapshot_hash
+            assert {ep.port for ep in result.endpoints} == expected_ports
+            return result
+
+        with grpc.insecure_channel(nodes[1].endpoint) as local, grpc.insecure_channel(nodes[2].endpoint) as remote:
+            first_rpc = DiscoveryServiceStub(local).ListEndpoints
+            discover = DiscoveryServiceStub(remote).ListEndpoints
+            first = retry_assertions(lambda: snapshot(first_rpc(query, timeout=5), ports))
+            peer = retry_assertions(lambda: snapshot(discover(query, timeout=5), ports))
+            assert first.self_location != peer.self_location
+            assert first.snapshot_hash == peer.snapshot_hash
+            query.snapshot_hash = first.snapshot_hash
+            with pytest.raises(grpc.RpcError) as expired:
+                discover(query, timeout=1)
+            assert expired.value.code() == grpc.StatusCode.DEADLINE_EXCEEDED
+
+            pending = discover.future(query, timeout=30)
+            with pytest.raises(grpc.FutureTimeoutError):
+                pending.result(timeout=0.25)
+            request.addfinalizer(nodes[3].start)
+            nodes[3].stop()
+            changed = snapshot(pending.result(), ports - {nodes[3].grpc_port})
+            assert changed.snapshot_hash != first.snapshot_hash

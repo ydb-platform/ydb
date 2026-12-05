@@ -5,8 +5,8 @@
 #include "secret_resolver.h"
 #include "target_discoverer.h"
 #include "target_table.h"
+#include "target_topic.h"
 #include "target_transfer.h"
-#include "tenant_resolver.h"
 #include "util.h"
 
 #include <ydb/core/base/path.h>
@@ -51,14 +51,6 @@ class TReplication::TImpl: public TLagProvider {
         SecretResolver = ctx.Register(CreateSecretResolver(ctx.SelfID, ReplicationId, PathId, secretName, ++SecretResolverCookie, Database));
     }
 
-    void ResolveDatabase(const TActorContext& ctx) {
-        if (TenantResolver) {
-            return;
-        }
-
-        TenantResolver = ctx.Register(CreateTenantResolver(ctx.SelfID, ReplicationId, PathId));
-    }
-
     bool HasSourceStreams() const {
         for (const auto& [_, target] : Targets) {
             if (target->GetStreamState() != EStreamState::Removed) {
@@ -96,6 +88,8 @@ class TReplication::TImpl: public TLagProvider {
             return new TTargetIndexTable(self, id, std::forward<Args>(args)...);
         case ETargetKind::Transfer:
             return new TTargetTransfer(self, id, std::forward<Args>(args)...);
+        case ETargetKind::Topic:
+            return new TTargetTopic(self, id, std::forward<Args>(args)...);
         }
     }
 
@@ -200,9 +194,6 @@ public:
         if (DesiredState == EState::Done && (State == EState::Ready || State == EState::Paused)) {
             // Forced DONE only needs local destination cleanup. In particular,
             // unresolved source credentials must not prevent it after restart.
-            if (!Database) {
-                ResolveDatabase(ctx);
-            }
             return ProgressTargets(ctx);
         }
 
@@ -253,10 +244,6 @@ public:
             }
         }
 
-        if (!Database) {
-            ResolveDatabase(ctx);
-        }
-
         switch (State) {
         case EState::Ready:
         case EState::Paused:
@@ -283,7 +270,7 @@ public:
             target->Shutdown(ctx);
         }
 
-        for (auto* x : TVector<TActorId*>{&SecretResolver, &ResourceIdResolver, &TargetDiscoverer, &TenantResolver, &YdbProxy}) {
+        for (auto* x : TVector<TActorId*>{&SecretResolver, &ResourceIdResolver, &TargetDiscoverer, &YdbProxy}) {
             if (auto actorId = std::exchange(*x, {})) {
                 ctx.Send(actorId, new TEvents::TEvPoison());
             }
@@ -385,7 +372,7 @@ private:
     const TPathId PathId;
 
     NKikimrReplication::TReplicationConfig Config;
-    TString Database;
+    const TString Database;
     EState State = EState::Ready;
     TString Issue;
     EState DesiredState = EState::Ready;
@@ -400,7 +387,6 @@ private:
     ui64 ResourceIdResolverRevision = 0;
     TActorId YdbProxy;
     THashSet<TActorId> TargetDescribers;
-    TActorId TenantResolver; // TODO: Remove in next major release
     TActorId TargetDiscoverer;
     ui64 TargetDiscovererRevision = 0;
     bool TargetDiscoveryComplete = false;
@@ -454,7 +440,7 @@ const TReplication::ITarget* TReplication::FindBaseTableTarget(const ITarget& in
         return nullptr;
     }
 
-    const auto path = CanonizePath(TString(ExtractParent(indexTarget.GetSrcPath())));
+    const auto path = CanonizePath(TString(ExtractParent(indexTarget.GetSrcIndexPath())));
     for (const auto* target : GetTargets()) {
         if (target->GetKind() == TReplication::ETargetKind::Table && CanonizePath(target->GetSrcPath()) == path) {
             return target;
@@ -535,17 +521,8 @@ const NKikimrReplication::TReplicationConfig& TReplication::GetConfig() const {
     return Impl->Config;
 }
 
-void TReplication::SetDatabase(const TString& value) {
-    Impl->Database = value;
-    Impl->TenantResolver = {};
-}
-
 const TString& TReplication::GetDatabase() const {
     return Impl->Database;
-}
-
-void TReplication::ResolveDatabase(const TActorContext& ctx) {
-    Impl->ResolveDatabase(ctx);
 }
 
 void TReplication::SetState(EState state, TString issue) {

@@ -111,7 +111,6 @@ bool TBlobStorageController::TGroupInfo::CalculateGroupStatus() {
 
 void TBlobStorageController::TGroupInfo::CalculateLayoutStatus(TBlobStorageController* self,
         const std::function<TGroupGeometryInfo()>& getGeom) {
-    LayoutCorrect = true;
     if (VDisksInGroup) {
         NLayoutChecker::TDomainMapper mapper;
         const TGroupGeometryInfo geom = getGeom();
@@ -121,22 +120,29 @@ void TBlobStorageController::TGroupInfo::CalculateLayoutStatus(TBlobStorageContr
 
         for (const TVSlotInfo* slot : VDisksInGroup) {
             const TPDiskId pdiskId = slot->VSlotId.ComprisingPDiskId();
-            const auto& location = self->HostRecords->GetLocation(pdiskId.NodeId);
+            const TNodeLocation* location = self->HostRecords->FindLocation(pdiskId.NodeId);
+            if (!location) {
+                self->GroupLayoutsAwaitHostRecords = true;
+                return;
+            }
             std::optional<TString> diskScope;
             if (slot->PDisk) {
                 diskScope = slot->PDisk->DiskScope;
             }
             const TVDiskIdShort vdiskId = slot->GetShortVDiskId();
             group[vdiskId.FailRealm][vdiskId.FailDomain][vdiskId.VDisk] = pdiskId;
-            pdisks.emplace(pdiskId, NLayoutChecker::TPDiskLayoutPosition(mapper, location, diskScope, pdiskId, geom));
+            pdisks.emplace(pdiskId, NLayoutChecker::TPDiskLayoutPosition(mapper, *location, diskScope, pdiskId, geom));
         }
 
         TString error;
         LayoutCorrect = CheckLayoutByGroupDefinition(group, pdisks, geom, self->AllowMultipleRealmsOccupation, error);
+    } else {
+        LayoutCorrect = true;
     }
 }
 
 void TBlobStorageController::UpdateGroupLayoutStatus() {
+    GroupLayoutsAwaitHostRecords = false;
     for (const auto& [groupId, group] : GroupMap) {
         group->CalculateLayoutStatus(this, [&] {
             return TGroupGeometryInfo::FromStoragePool(group->Topology->GType,
@@ -742,7 +748,7 @@ void TBlobStorageController::ReconcileDataCenterStates() {
         return;
     }
     std::expected<TDataCenterStates, TString> desired = ParseDataCenterStates(StorageConfig->GetDataCenterStates());
-    if (!desired || *desired == DataCenterStates) {
+    if (!desired || (HasDataCenterPolicy && *desired == DataCenterStates)) {
         return;
     }
     auto request = std::make_unique<TEvBlobStorage::TEvControllerConfigRequest>();
@@ -1046,6 +1052,16 @@ void TBlobStorageController::SetHostRecords(THostRecordMap hostRecords) {
     if (std::exchange(HostRecords, std::move(hostRecords))) {
         // we already had some host records, so this isn't the first time this function called
         Send(SelfHealId, new TEvPrivate::TEvUpdateHostRecords(HostRecords));
+        if (Loaded && GroupLayoutsAwaitHostRecords) {
+            UpdateGroupLayoutStatus();
+        }
+        if (GroupStateActorId && !DataCenterStates.empty()) {
+            for (const auto& [groupId, group] : GroupMap) {
+                if (group->ErasureSpecies == TErasureType::ErasureMirror3dc) {
+                    UpdateGroupStateActor(groupId);
+                }
+            }
+        }
         return;
     }
 
@@ -1183,6 +1199,7 @@ STFUNC(TBlobStorageController::StateWork) {
         fFunc(TEvBlobStorage::EvRequestControllerInfo, EnqueueIncomingEvent);
         fFunc(TEvBlobStorage::EvControllerNodeReport, EnqueueIncomingEvent);
         fFunc(TEvBlobStorage::EvControllerConfigRequest, EnqueueIncomingEvent);
+        fFunc(NGroupSyncer::TEvGroupState::EvPropose, EnqueueIncomingEvent);
         fFunc(TEvBlobStorage::EvControllerProposeGroupKey, EnqueueIncomingEvent);
         fFunc(NSysView::TEvSysView::EvGetPDisksRequest, ForwardToSystemViewsCollector);
         fFunc(NSysView::TEvSysView::EvGetVSlotsRequest, ForwardToSystemViewsCollector);
@@ -1312,7 +1329,7 @@ void TBlobStorageController::PassAway() {
 }
 
 TBlobStorageController::TBlobStorageController(const TActorId &tablet, TTabletStorageInfo *info)
-        : TActor(&TThis::StateInit)
+        : TTabletActor(&TThis::StateInit)
         , TTabletExecutedFlat(info, tablet, new NMiniKQL::TMiniKQLFactory)
         , ResponsivenessPinger(nullptr)
         , ScrubState(this)
@@ -1346,6 +1363,7 @@ ui32 TBlobStorageController::GetEventPriority(IEventHandle *ev) {
         case TEvBlobStorage::EvControllerScrubReportQuantumInProgress: return 2;
         case TEvBlobStorage::EvControllerUpdateNodeDrives:             return 2;
         case TEvBlobStorage::EvControllerShredRequest:                 return 2;
+        case NGroupSyncer::TEvGroupState::EvPropose:                   return 2;
 
         // hive-related commands
         case TEvBlobStorage::EvControllerSelectGroups:                 return 4;
@@ -1515,8 +1533,8 @@ TGroupGeometryInfo TBlobStorageController::GetStaticGroupGeometry(TBlobStorageGr
 }
 
 void TBlobStorageController::TStaticGroupInfo::UpdateLayoutCorrect(TBlobStorageController* controller) {
-    LayoutCorrect = true;
     if (!Info || (Info->IsBridged() && !Info->IsInlinePile()) || !controller->SelfManagementEnabled) {
+        LayoutCorrect = true;
         return;
     }
 
@@ -1530,6 +1548,11 @@ void TBlobStorageController::TStaticGroupInfo::UpdateLayoutCorrect(TBlobStorageC
         const auto [nodeId, pdiskId, vslotId] = DecomposeVDiskServiceId(
             Info->GetDynamicInfo().ServiceIdForOrderNumber[orderNumber]);
         const TPDiskId fullPDiskId(nodeId, pdiskId);
+        const TNodeLocation* location = controller->HostRecords->FindLocation(nodeId);
+        if (!location) {
+            controller->GroupLayoutsAwaitHostRecords = true;
+            return;
+        }
         std::optional<TString> diskScope;
         if (const TPDiskInfo* pdiskInfo = controller->FindPDisk(fullPDiskId)) {
             diskScope = pdiskInfo->DiskScope;
@@ -1538,8 +1561,7 @@ void TBlobStorageController::TStaticGroupInfo::UpdateLayoutCorrect(TBlobStorageC
         }
         const TVDiskIdShort vdiskId = Info->GetTopology().GetVDiskId(orderNumber);
         group[vdiskId.FailRealm][vdiskId.FailDomain][vdiskId.VDisk] = fullPDiskId;
-        pdisks.emplace(fullPDiskId, NLayoutChecker::TPDiskLayoutPosition(mapper,
-            controller->HostRecords->GetLocation(fullPDiskId.NodeId), diskScope, fullPDiskId, geom));
+        pdisks.emplace(fullPDiskId, NLayoutChecker::TPDiskLayoutPosition(mapper, *location, diskScope, fullPDiskId, geom));
     }
 
     TString error;

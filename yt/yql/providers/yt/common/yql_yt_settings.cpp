@@ -252,6 +252,7 @@ TYtConfiguration::TYtConfiguration(TTypeAnnotationContext& typeCtx, const TQCont
     REGISTER_SETTING(*this, UseDefaultTentativePoolTrees);
     REGISTER_SETTING(*this, IntermediateAccount).NonEmpty().IgnoreInFullReplay();
     REGISTER_SETTING(*this, IntermediateReplicationFactor).Lower(1).Upper(10);
+    REGISTER_SETTING(*this, _IntermediateOutputRecalculation);
     REGISTER_SETTING(*this, PublishedReplicationFactor).Lower(1).Upper(10);
     REGISTER_SETTING(*this, TemporaryReplicationFactor).Lower(1).Upper(10);
     REGISTER_SETTING(*this, AutoMerge).Enum({"relaxed", "economy", "disabled"})
@@ -376,6 +377,8 @@ TYtConfiguration::TYtConfiguration(TTypeAnnotationContext& typeCtx, const TQCont
     REGISTER_SETTING(*this, ConvertDynamicTablesToStatic).Parser([](const TString& v) { return FromString<EConvertDynamicTablesToStatic>(v); });
     REGISTER_SETTING(*this, _EnableDynamicTablesWrite);
     REGISTER_SETTING(*this, KeepMergeWithDynamicInput);
+    REGISTER_SETTING(*this, BypassMergeWithInputSettings);
+    REGISTER_SETTING(*this, BypassIdentityMapWithSysColumns);
     REGISTER_SETTING(*this, DisableOptimizers);
     REGISTER_SETTING(*this, MaxInputTables).Lower(2).Upper(3000); // 3000 - default max limit on YT clusters
     REGISTER_SETTING(*this, MaxOutputTables).Lower(1).Upper(100); // https://ml.yandex-team.ru/thread/yt/166633186212752141/

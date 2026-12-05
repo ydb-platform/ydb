@@ -217,7 +217,7 @@ TIntrusivePtr<TWriter> CreateAdaptedWriterForYson(
                 EYsonType::ListFragment,
                 true));
         } else {
-            return std::unique_ptr<IFlushableYsonConsumer>(new TYsonWriter(
+            return std::unique_ptr<IFlushableYsonConsumer>(new TBufferedYsonWriter(
                 buffer,
                 config->Format,
                 EYsonType::ListFragment));

@@ -164,7 +164,7 @@ Y_UNIT_TEST(TableHintsTableRef) {
             $input = SELECT 1 AS ts;
             SELECT * FROM $input WITH XLOCK;
         )sql",
-        "<main>:3:20: Error: Hint 'XLOCK' requires a table\n");
+        "<main>:3:39: Error: Hint 'XLOCK' requires a table\n");
 
     auto res = SqlToYql("$input = SELECT 1 AS ts; SELECT * FROM $input WITH WATERMARK = ts");
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
@@ -180,7 +180,7 @@ Y_UNIT_TEST(TableHintsSelect) {
         R"sql(
             SELECT * FROM (SELECT 1 AS ts) WITH XLOCK;
         )sql",
-        "<main>:2:20: Error: Hint 'XLOCK' requires a table\n");
+        "<main>:2:49: Error: Hint 'XLOCK' requires a table\n");
 
     auto res = SqlToYql("SELECT * FROM (SELECT 1 AS ts) WITH WATERMARK = ts");
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
@@ -277,7 +277,7 @@ Y_UNIT_TEST(TableRefSubqueryHintsRejected) {
             $input = SELECT 1 AS value;
             SELECT * FROM $input WITH XLOCK;
         )sql",
-        "<main>:3:20: Error: Hint 'XLOCK' requires a table\n");
+        "<main>:3:39: Error: Hint 'XLOCK' requires a table\n");
 }
 
 Y_UNIT_TEST(AsTableHintsRejected) {
@@ -641,7 +641,7 @@ Y_UNIT_TEST(Join3Table) {
 Y_UNIT_TEST(DisabledJoinCartesianProduct) {
     NYql::TAstParseResult res = SqlToYql("pragma DisableAnsiImplicitCrossJoin; use plato; select * from A,B,C");
     UNIT_ASSERT(!res.IsOk());
-    UNIT_ASSERT_STRINGS_EQUAL(Err2Str(res), "<main>:1:67: Error: Cartesian product of tables is disabled. Please use explicit CROSS JOIN or enable it via PRAGMA AnsiImplicitCrossJoin\n");
+    UNIT_ASSERT_STRINGS_EQUAL(Err2Str(res), "<main>:1:64: Error: Cartesian product of tables is disabled. Please use explicit CROSS JOIN or enable it via PRAGMA AnsiImplicitCrossJoin\n");
 }
 
 Y_UNIT_TEST(JoinCartesianProduct) {
@@ -1046,7 +1046,7 @@ Y_UNIT_TEST(JoinConflictingStrategyHint) {
     {
         NYql::TAstParseResult res = SqlToYql("SELECT * FROM plato.Input AS a JOIN /*+ StreamLookup() */ /*+ Merge() */   plato.Input AS b USING(key);");
         UNIT_ASSERT(!res.IsOk());
-        UNIT_ASSERT_STRINGS_EQUAL(Err2Str(res), "<main>:1:91: Error: Conflicting join strategy hints\n");
+        UNIT_ASSERT_STRINGS_EQUAL(Err2Str(res), "<main>:1:63: Error: Conflicting join strategy hints\n");
     }
 }
 
@@ -1054,7 +1054,7 @@ Y_UNIT_TEST(JoinDuplicatingStrategyHint) {
     {
         NYql::TAstParseResult res = SqlToYql("SELECT * FROM plato.Input AS a JOIN /*+ StreamLookup() */ /*+ StreamLookup() */   plato.Input AS b USING(key);");
         UNIT_ASSERT(!res.IsOk());
-        UNIT_ASSERT_STRINGS_EQUAL(Err2Str(res), "<main>:1:98: Error: Duplicate join strategy hint\n");
+        UNIT_ASSERT_STRINGS_EQUAL(Err2Str(res), "<main>:1:63: Error: Duplicate join strategy hint\n");
     }
 }
 
@@ -1067,7 +1067,7 @@ Y_UNIT_TEST(WarnCrossJoinStrategyHint) {
 Y_UNIT_TEST(WarnCartesianProductStrategyHint) {
     NYql::TAstParseResult res = SqlToYql("pragma AnsiImplicitCrossJoin; use plato; SELECT * FROM A, /*+ merge() */ B;");
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
-    UNIT_ASSERT_STRINGS_EQUAL(Err2Str(res), "<main>:1:74: Warning: Non-default join strategy will not be used for CROSS JOIN, code: 4534\n");
+    UNIT_ASSERT_STRINGS_EQUAL(Err2Str(res), "<main>:1:57: Warning: Non-default join strategy will not be used for CROSS JOIN, code: 4534\n");
 }
 
 Y_UNIT_TEST(WarnUnknownJoinStrategyHint) {
@@ -3086,7 +3086,7 @@ Y_UNIT_TEST(GroupByNoHopPq) {
             GROUP BY key;
         )", 10, TString(NYql::PqProviderName));
     UNIT_ASSERT(!res.IsOk());
-    UNIT_ASSERT_NO_DIFF(Err2Str(res), "<main>:3:22: Error: Streaming group by query must have a hopping window specification.\n");
+    UNIT_ASSERT_NO_DIFF(Err2Str(res), "<main>:3:13: Error: Streaming group by query must have a hopping window specification.\n");
 }
 
 Y_UNIT_TEST(KikimrInserts) {
@@ -4249,6 +4249,8 @@ Y_UNIT_TEST(ChangefeedParseCorrect) {
                     CHANGEFEED feedName WITH (
                         MODE = 'KEYS_ONLY',
                         FORMAT = 'json',
+                        COMPRESSION = 'zstd',
+                        COMPRESSION_LEVEL = 7,
                         INITIAL_SCAN = TRUE,
                         USER_SIDS = TRUE,
                         TRACE_IDS = TRUE,
@@ -4270,6 +4272,8 @@ Y_UNIT_TEST(ChangefeedParseCorrect) {
             UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("KEYS_ONLY"));
             UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("format"));
             UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("json"));
+            UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("compression"));
+            UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("compression_level"));
             UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("initial_scan"));
             UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("user_sids"));
             UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("trace_ids"));
@@ -4288,6 +4292,61 @@ Y_UNIT_TEST(ChangefeedParseCorrect) {
     TWordCountHive elementStat = {{TString("Write"), 0}};
     VerifyProgram(res, elementStat, verifyLine);
 
+    UNIT_ASSERT_VALUES_EQUAL(1, elementStat["Write"]);
+}
+
+Y_UNIT_TEST(ChangefeedCompressionParsing) {
+    auto parse = [](TStringBuf settings) {
+        return SqlToYql(TStringBuilder() << R"(
+            USE ydb;
+            CREATE TABLE tableName (
+                Key Uint32, PRIMARY KEY (Key),
+                CHANGEFEED feedName WITH (
+                    MODE = 'UPDATES',
+                    FORMAT = 'JSON',
+        )" << settings << R"(
+                )
+            );
+        )");
+    };
+
+    auto result = parse("COMPRESSION_LEVEL = 7");
+    UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
+
+    result = parse("COMPRESSION = 'NONE', COMPRESSION_LEVEL = 7");
+    UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
+
+    result = parse("COMPRESSION = 'LZ4'");
+    UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
+}
+
+Y_UNIT_TEST(ChangefeedCompressionSettingsAreInAst) {
+    const auto result = SqlToYql(R"(
+        USE ydb;
+        CREATE TABLE tableName (
+            Key Uint32,
+            PRIMARY KEY (Key),
+            CHANGEFEED feedName WITH (
+                MODE = 'UPDATES',
+                FORMAT = 'JSON',
+                COMPRESSION = 'zstd',
+                COMPRESSION_LEVEL = 9
+            )
+        );
+    )");
+    UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
+
+    TVerifyLineFunc verifyLine = [](const TString& word, const TString& line) {
+        if (word == "Write") {
+            UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("compression"));
+            UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("zstd"));
+            UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("compression_level"));
+            UNIT_ASSERT_VALUES_UNEQUAL(TString::npos, line.find("9"));
+        }
+    };
+
+    TWordCountHive elementStat = {{TString("Write"), 0}};
+    VerifyProgram(result, elementStat, verifyLine);
     UNIT_ASSERT_VALUES_EQUAL(1, elementStat["Write"]);
 }
 
@@ -4622,7 +4681,7 @@ Y_UNIT_TEST(AlterTableAddIndexWithIsSupported) {
 
 Y_UNIT_TEST(AlterTableAddIndexLocalIsNotSupported) {
     ExpectFailWithError("USE ydb;   ALTER TABLE table ADD INDEX idx LOCAL ON (col)",
-                        "<main>:1:40: Error: local index must specify subtype with USING\n");
+                        "<main>:1:44: Error: local index must specify subtype with USING\n");
 }
 
 Y_UNIT_TEST(AlterTableAddIndexLocalBloomFilter) {
@@ -4896,7 +4955,7 @@ Y_UNIT_TEST(AlterTableAddIndexGlobalMinMaxIsNotSupported) {
 
 Y_UNIT_TEST(AlterTableAddIndexLocalMinMaxCoverIsNotSupported) {
     ExpectFailWithError("USE ydb; ALTER TABLE table ADD INDEX idx LOCAL USING min_max ON (col) COVER (payload)",
-                        "<main>:1:66: Error: COVER is not supported for local MIN_MAX index\n");
+                        "<main>:1:71: Error: COVER is not supported for local MIN_MAX index\n");
 }
 
 Y_UNIT_TEST(MinMaxIndexAddDrop) {
@@ -5064,7 +5123,7 @@ Y_UNIT_TEST(AlterTableAddIndexDuplicatedSetting) {
                 ON (col) COVER (col)
                 WITH (distance=cosine, distance=42)
                 )sql",
-                        "<main>:5:49: Error: Duplicated distance\n");
+                        "<main>:5:40: Error: Duplicated distance\n");
 }
 
 Y_UNIT_TEST(AlterTableAddIndexUnknownSubtype) {
@@ -5112,7 +5171,7 @@ Y_UNIT_TEST(AlterTableRebuildIndexDuplicatedSettingFails) {
         R"sql(USE ydb;
             ALTER TABLE table REBUILD INDEX idx WITH (levels = 2, levels = 3)
         )sql",
-        "<main>:2:76: Error: Duplicated levels\n");
+        "<main>:2:67: Error: Duplicated levels\n");
 }
 
 Y_UNIT_TEST(AlterTableRebuildIndexWithColumnsIsNotSupported) {
@@ -5786,6 +5845,21 @@ Y_UNIT_TEST(ShowCreateExternalTable) {
     UNIT_ASSERT_VALUES_EQUAL(elementStat["showCreateExternalTable"], 1);
 }
 
+Y_UNIT_TEST(ShowCreateStreamingQuery) {
+    const auto res = SqlToYql(R"sql(
+        USE ydb;
+        SHOW CREATE STREAMING QUERY `folder/my_query`;
+    )sql");
+    UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+
+    TWordCountHive elements = {"Read!"};
+    VerifyProgram(res, elements, [](const TString&, const TString& line) {
+        UNIT_ASSERT_STRING_CONTAINS(line, "showCreateStreamingQuery");
+        UNIT_ASSERT_STRING_CONTAINS(line, "folder/my_query");
+    });
+    UNIT_ASSERT_VALUES_EQUAL(elements["Read!"], 1);
+}
+
 Y_UNIT_TEST(OptionalAliases) {
     UNIT_ASSERT(SqlToYql("USE plato; SELECT foo FROM (SELECT key foo FROM Input);").IsOk());
     UNIT_ASSERT(SqlToYql("USE plato; SELECT a.x FROM Input1 a JOIN Input2 b ON a.key = b.key;").IsOk());
@@ -5961,6 +6035,44 @@ Y_UNIT_TEST(AlterAsyncReplicationAvailabilityPeriod) {
     const auto res = SqlToYql("USE plato; ALTER ASYNC REPLICATION MyReplication SET (AVAILABILITY_PERIOD = 'UNLIMITED');");
     UNIT_ASSERT(!res.IsOk());
     UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "AVAILABILITY_PERIOD is not supported in ALTER");
+}
+
+Y_UNIT_TEST(CreateAsyncReplicationConsumerName) {
+    const auto res = SqlToYql("USE plato; CREATE ASYNC REPLICATION MyReplication FOR topic1 AS topic2 "
+                              "WITH (CONSUMER = 'account/replication-reader');");
+    UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+    TVerifyLineFunc verifyLine = [](const TString& word, const TString& line) {
+        if (word == "Write") {
+            UNIT_ASSERT_STRING_CONTAINS(line, "consumer");
+            UNIT_ASSERT_STRING_CONTAINS(line, "account/replication-reader");
+        }
+    };
+    TWordCountHive elementStat = {{TString("Write"), 0}};
+    VerifyProgram(res, elementStat, verifyLine);
+    UNIT_ASSERT_VALUES_EQUAL(elementStat["Write"], 1);
+}
+
+Y_UNIT_TEST(CreateAsyncReplicationInvalidConsumerName) {
+    for (const auto* value : {"1", "TRUE", "NULL", "''"}) {
+        const auto res = SqlToYql(TStringBuilder()
+                                  << "USE plato; CREATE ASYNC REPLICATION MyReplication FOR topic1 AS topic2 "
+                                  << "WITH (CONSUMER = " << value << ");");
+        UNIT_ASSERT(!res.IsOk());
+        UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "CONSUMER");
+    }
+}
+
+Y_UNIT_TEST(CreateAsyncReplicationDuplicateConsumerName) {
+    const auto res = SqlToYql("USE plato; CREATE ASYNC REPLICATION MyReplication FOR topic1 AS topic2 "
+                              "WITH (CONSUMER = 'one', consumer = 'two');");
+    UNIT_ASSERT(!res.IsOk());
+    UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "Duplicate replication setting: consumer");
+}
+
+Y_UNIT_TEST(AlterAsyncReplicationConsumerName) {
+    const auto res = SqlToYql("USE plato; ALTER ASYNC REPLICATION MyReplication SET (CONSUMER = 'new-reader');");
+    UNIT_ASSERT(!res.IsOk());
+    UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "CONSUMER is not supported in ALTER");
 }
 
 Y_UNIT_TEST(CreateAsyncReplicationInitialScan) {
@@ -6828,7 +6940,7 @@ Y_UNIT_TEST(CreateSecretIncorrect) {
             CREATE SECRET @tmp WITH (VALUE = "abc");
         )sql");
         UNIT_ASSERT(!res.IsOk());
-        UNIT_ASSERT_NO_DIFF(Err2Str(res), "<main>:3:28: Error: '@' is not allowed prefix for secret name\n");
+        UNIT_ASSERT_NO_DIFF(Err2Str(res), "<main>:3:27: Error: '@' is not allowed prefix for secret name\n");
     }
     { // empty secret name
         NYql::TAstParseResult res = SqlToYql(R"sql(
@@ -6960,7 +7072,7 @@ Y_UNIT_TEST(AlterSecretIncorrect) {
             ALTER SECRET @tmp WITH (VALUE = "abc");
         )sql");
         UNIT_ASSERT(!res.IsOk());
-        UNIT_ASSERT_NO_DIFF(Err2Str(res), "<main>:3:27: Error: '@' is not allowed prefix for secret name\n");
+        UNIT_ASSERT_NO_DIFF(Err2Str(res), "<main>:3:26: Error: '@' is not allowed prefix for secret name\n");
     }
 }
 
@@ -7022,7 +7134,7 @@ Y_UNIT_TEST(DropSecretIncorrect) {
             DROP SECRET @tmp;
         )sql");
         UNIT_ASSERT(!res.IsOk());
-        UNIT_ASSERT_NO_DIFF(Err2Str(res), "<main>:3:26: Error: '@' is not allowed prefix for secret name\n");
+        UNIT_ASSERT_NO_DIFF(Err2Str(res), "<main>:3:25: Error: '@' is not allowed prefix for secret name\n");
     }
 }
 
@@ -7272,7 +7384,7 @@ Y_UNIT_TEST(CreateSecretIfNotExistsIncorrect) {
             CREATE SECRET IF NOT EXISTS @tmp WITH (VALUE = "abc");
         )sql");
         UNIT_ASSERT(!res.IsOk());
-        UNIT_ASSERT_NO_DIFF(Err2Str(res), "<main>:3:42: Error: '@' is not allowed prefix for secret name\n");
+        UNIT_ASSERT_NO_DIFF(Err2Str(res), "<main>:3:41: Error: '@' is not allowed prefix for secret name\n");
     }
     { // empty secret name
         NYql::TAstParseResult res = SqlToYql(R"sql(
@@ -7307,7 +7419,7 @@ Y_UNIT_TEST(CreateSecretOrReplaceIncorrect) {
             CREATE OR REPLACE SECRET @tmp WITH (VALUE = "abc");
         )sql");
         UNIT_ASSERT(!res.IsOk());
-        UNIT_ASSERT_NO_DIFF(Err2Str(res), "<main>:3:39: Error: '@' is not allowed prefix for secret name\n");
+        UNIT_ASSERT_NO_DIFF(Err2Str(res), "<main>:3:38: Error: '@' is not allowed prefix for secret name\n");
     }
 }
 
@@ -7338,7 +7450,7 @@ Y_UNIT_TEST(AlterSecretIfExistsIncorrect) {
             ALTER SECRET IF EXISTS @tmp WITH (VALUE = "abc");
         )sql");
         UNIT_ASSERT(!res.IsOk());
-        UNIT_ASSERT_NO_DIFF(Err2Str(res), "<main>:3:37: Error: '@' is not allowed prefix for secret name\n");
+        UNIT_ASSERT_NO_DIFF(Err2Str(res), "<main>:3:36: Error: '@' is not allowed prefix for secret name\n");
     }
 }
 
@@ -7349,7 +7461,7 @@ Y_UNIT_TEST(DropSecretIfExistsIncorrect) {
             DROP SECRET IF EXISTS @tmp;
         )sql");
         UNIT_ASSERT(!res.IsOk());
-        UNIT_ASSERT_NO_DIFF(Err2Str(res), "<main>:3:36: Error: '@' is not allowed prefix for secret name\n");
+        UNIT_ASSERT_NO_DIFF(Err2Str(res), "<main>:3:35: Error: '@' is not allowed prefix for secret name\n");
     }
     { // WITH is not allowed for drop
         NYql::TAstParseResult res = SqlToYql(R"sql(

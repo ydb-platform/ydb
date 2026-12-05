@@ -24,6 +24,7 @@
 #include <ydb/library/workload/vector/vector.h>
 #include <ydb/public/lib/ydb_cli/commands/ydb_common.h>
 #include <ydb/public/lib/ydb_cli/common/colors.h>
+#include <ydb/public/lib/ydb_cli/common/normalize_path.h>
 #include <ydb/public/lib/ydb_cli/common/recursive_remove.h>
 #include <ydb/public/lib/yson_value/ydb_yson_value.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
@@ -87,6 +88,13 @@ TCommandWorkload::TCommandWorkload()
         } else {
             AddCommand(std::move(command));
         }
+    }
+}
+
+void TCommandWorkload::Validate(TConfig& config) {
+    TClientCommandTree::Validate(config);
+    if (!config.Database.empty() && !config.Database.StartsWith('/')) {
+        throw TMisuseException() << "Workload commands require an absolute database path.";
     }
 }
 
@@ -448,6 +456,9 @@ void TWorkloadCommandBase::CleanTables(NYdbWorkload::IWorkloadQueryGenerator& wo
     settings.NotExistsIsOk(true);
     settings.CreateProgressBar(true);
     for (const auto& path : pathsToDelete) {
+        if (NormalizePath("/" + TString(path)).empty() || TStringBuf(path).EndsWith("/.")) {
+            throw TMisuseException() << "Cannot remove the database root";
+        }
         Cout << "Remove path " << path << "..."  << Endl;
         auto fullPath = config.Database + "/" + path.c_str();
         if (DryRun) {
@@ -462,7 +473,7 @@ void TWorkloadCommandBase::CleanTables(NYdbWorkload::IWorkloadQueryGenerator& wo
 
 void TWorkloadCommandBase::RmParentIfEmpty(TStringBuf path, TConfig& config) {
     path.RNextTok('/');
-    if (!path) {
+    if (!path || NormalizePath("/" + TString(path)).empty()) {
         return;
     }
     auto fullPath = std::string(config.Database.c_str()) + "/" + std::string(path.cbegin(), path.cend());

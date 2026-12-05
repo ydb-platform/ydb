@@ -1,15 +1,13 @@
 UNITTEST_FOR(ydb/public/sdk/cpp/src/client/topic)
 
-REQUIREMENTS(ram:32 cpu:1)
+INCLUDE(${ARCADIA_ROOT}/ydb/public/sdk/cpp/tests/coverage.inc)
 
-IF (CLANG_COVERAGE AND OS_LINUX)
-    # Large coverage binaries can exceed the DWARF32 section-size limit.
-    LDFLAGS(-Wl,--strip-debug)
-ENDIF()
+REQUIREMENTS(ram:32 cpu:1)
 
 IF (SANITIZER_TYPE)
     SIZE(LARGE)
     INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
+    REQUIREMENTS(cpu:4)
 ELSE()
     SIZE(MEDIUM)
 ENDIF()
@@ -17,7 +15,10 @@ ENDIF()
 FORK_SUBTESTS()
 
 PEERDIR(
+    library/cpp/testing/common
     ydb/library/persqueue
+    ydb/public/api/grpc
+    ydb/public/api/protos
     ydb/public/sdk/cpp/adapters/executor
     ydb/public/sdk/cpp/src/client/topic/ut/ut_utils
     ydb/public/sdk/cpp/src/library/kafka

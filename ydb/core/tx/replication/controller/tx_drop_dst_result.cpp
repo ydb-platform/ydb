@@ -4,6 +4,17 @@
 
 namespace NKikimr::NReplication::NController {
 
+namespace {
+
+void DeleteCompletedSplitMergeWorkers(NIceDb::TNiceDb& db, const TVector<TWorkerId>& parents) {
+    using Schema = TControllerSchema;
+    for (const auto& parent : parents) {
+        db.Table<Schema::CompletedSplitMergeWorkers>().Key(parent.ReplicationId(), parent.TargetId(), parent.WorkerId()).Delete();
+    }
+}
+
+}
+
 class TController::TTxDropDstResult: public TTxBase {
     TEvPrivate::TEvDropDstResult::TPtr Ev;
     TReplication::TPtr Replication;
@@ -63,7 +74,27 @@ public:
         }
 
         NIceDb::TNiceDb db(txc.DB);
-        Self->RemoveTarget(db, *Replication, tid);
+        if (target->GetKind() == TReplication::ETargetKind::Topic && !Ev->Get()->IsSuccess()) {
+            target->SetDstState(TReplication::EDstState::Error);
+            target->SetIssue(TStringBuilder() << "Drop dst error: "
+                << NKikimrScheme::EStatus_Name(Ev->Get()->Status) << ", " << Ev->Get()->Error);
+            Self->SetReplicationError(*Replication, *target);
+            db.Table<Schema::Targets>().Key(rid, tid).Update(
+                NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
+                NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
+            db.Table<Schema::Replications>().Key(rid).Update(
+                NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
+                NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue()));
+            return true;
+        }
+        if (target->GetKind() == TReplication::ETargetKind::Topic
+            && target->GetStreamState() != TReplication::EStreamState::Removed)
+        {
+            target->SetDstState(TReplication::EDstState::Done);
+            db.Table<Schema::Targets>().Key(rid, tid).Update<Schema::Targets::DstState>(target->GetDstState());
+        } else {
+            Self->RemoveTarget(db, *Replication, tid);
+        }
 
         return true;
     }
@@ -86,6 +117,7 @@ void TController::RunTxDropDstResult(TEvPrivate::TEvDropDstResult::TPtr& ev, con
 void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, ui64 targetId) {
     const auto rid = replication.GetId();
     DeleteProcessedSourceOffsets(rid, targetId, db);
+    DeleteCompletedSplitMergeWorkers(db, SplitMergeTransitions.ClearTarget(rid, targetId));
     db.Table<Schema::Targets>().Key(rid, targetId).Delete();
     db.Table<Schema::SrcStreams>().Key(rid, targetId).Delete();
     for (const auto wid : replication.FindTarget(targetId)->GetWorkers()) {

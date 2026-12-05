@@ -1,11 +1,151 @@
 #include "interface.h"
+#include <yql/essentials/public/purecalc/interface/arrow.h>
+#include <yql/essentials/minikql/arrow/arrow_util.h>
+#include <yql/essentials/minikql/computation/mkql_custom_list.h>
 
 #include <yql/essentials/providers/common/codec/yql_codec_type_flags.h>
 #include <yql/essentials/public/purecalc/common/logger_init.h>
 #include <yql/essentials/public/purecalc/common/program_factory.h>
+#include <yql/essentials/minikql/mkql_type_builder.h>
+#include <yql/essentials/minikql/mkql_terminator.h>
+#include <yql/essentials/minikql/computation/mkql_computation_node.h>
 
 using namespace NYql;
 using namespace NYql::NPureCalc;
+
+NKikimr::NMiniKQL::TAllocatorApiV1 NYql::NPureCalc::GetAllocatorServiceApi() {
+    return NKikimr::NMiniKQL::MakeAllocatorApi();
+}
+
+TWorkerAllocatorHandle IWorker::GetAllocatorHandle() {
+    return TWorkerAllocatorHandle(&GetScopedAlloc());
+}
+
+IWorker::TExceptionMessageHandler IWorker::GetExceptionMessageHandler() const {
+    return [](TExceptionMessageConsumer consume) noexcept -> void* {
+        try {
+            const auto message = CurrentExceptionMessage();
+            return consume(message.data(), message.size());
+        } catch (...) {
+            static constexpr char message[] = "Could not allocate error diagnostic";
+            return consume(message, sizeof(message) - 1);
+        }
+    };
+}
+
+NKikimr::NMiniKQL::TAllocatorApiV1 IWorker::GetAllocatorApi() {
+    return NKikimr::NMiniKQL::MakeAllocatorApi(GetScopedAlloc());
+}
+
+NKikimr::NMiniKQL::TMemoryUsageApiV1* IWorker::GetMemoryUsageApi() {
+    return &GetGraph().GetMemInfo();
+}
+
+TWorkerAllocatorHandle::TWorkerAllocatorHandle(NKikimr::NMiniKQL::TScopedAlloc* allocator)
+    : Allocator_(allocator)
+{
+}
+
+TWorkerAllocatorUnguard TWorkerAllocatorHandle::Unbind() const {
+    return TWorkerAllocatorUnguard(*this);
+}
+
+TWorkerAllocatorUnguard::TWorkerAllocatorUnguard(TWorkerAllocatorHandle allocator)
+    : Allocator_(allocator.Allocator_)
+{
+    Allocator_->Release();
+}
+
+TWorkerAllocatorUnguard::~TWorkerAllocatorUnguard() {
+    Allocator_->Acquire();
+}
+
+const NKikimr::NUdf::TType* IWorker::GetUdfRawInputType(ui32 inputIndex) const {
+    return GetRawInputType(inputIndex);
+}
+
+const NKikimr::NUdf::TType* IWorker::GetUdfRawOutputType() const {
+    return GetRawOutputType();
+}
+
+NKikimr::NUdf::TUnboxedValue IWorker::MakeForwardList(NKikimr::NUdf::TUnboxedValue stream) {
+    return GetGraph().GetHolderFactory().Create<NKikimr::NMiniKQL::TForwardListValue>(std::move(stream));
+}
+
+NKikimr::NUdf::TUnboxedValue NYql::NPureCalc::MakeArrowBlock(IWorker& worker, arrow::Datum datum) {
+    return worker.GetGraph().GetHolderFactory().CreateArrowBlock(std::move(datum), NYql::DefaultDatumValidationMode);
+}
+
+arrow::Datum NYql::NPureCalc::ExportArrowBlock(NKikimr::NUdf::TUnboxedValuePod value, bool untrack) {
+    auto datum = NKikimr::NMiniKQL::TArrowBlock::From(value).GetDatum();
+    if (untrack) {
+        NKikimr::NMiniKQL::UntrackDatum(datum);
+    }
+    return datum;
+}
+
+void IWorker::AcquireAllocator() {
+    GetScopedAlloc().Acquire();
+}
+
+void IWorker::ReleaseAllocator() {
+    GetScopedAlloc().Release();
+}
+
+TWorkerAllocatorGuard IWorker::BindAllocator() {
+    return TWorkerAllocatorGuard(*this);
+}
+
+TWorkerTerminatorGuard IWorker::BindTerminator() {
+    return TWorkerTerminatorGuard(*this);
+}
+
+const NKikimr::NUdf::IValueBuilder* IWorker::GetValueBuilder() {
+    return GetGraph().GetContext().Builder;
+}
+
+const NKikimr::NUdf::ITypeInfoHelper::TPtr& IWorker::GetTypeInfoHelper() {
+    return GetGraph().GetContext().TypeInfoHelper;
+}
+
+const NKikimr::NUdf::TType* IWorker::GetUdfInputType(ui32 inputIndex) const {
+    return GetInputType(inputIndex);
+}
+
+const NKikimr::NUdf::TType* IWorker::GetUdfOutputType() const {
+    return GetOutputType();
+}
+
+const NKikimr::NUdf::TType* IWorker::MakeListType(const NKikimr::NUdf::TType* itemType) {
+    return NKikimr::NMiniKQL::TListType::Create(
+        const_cast<NKikimr::NMiniKQL::TType*>(static_cast<const NKikimr::NMiniKQL::TType*>(itemType)), GetTypeEnvironment());
+}
+
+const NKikimr::NUdf::TType* IWorker::MakeStreamType(const NKikimr::NUdf::TType* itemType) {
+    return NKikimr::NMiniKQL::TStreamType::Create(
+        const_cast<NKikimr::NMiniKQL::TType*>(static_cast<const NKikimr::NMiniKQL::TType*>(itemType)), GetTypeEnvironment());
+}
+
+TWorkerAllocatorGuard::TWorkerAllocatorGuard(IWorker& worker)
+    : Worker_(worker)
+{
+    Worker_.AcquireAllocator();
+}
+
+TWorkerAllocatorGuard::~TWorkerAllocatorGuard() {
+    Worker_.ReleaseAllocator();
+}
+
+TWorkerTerminatorGuard::TWorkerTerminatorGuard(IWorker& worker)
+    : PreviousTerminator_(std::exchange(
+          NKikimr::NMiniKQL::TBindTerminator::Terminator, worker.GetGraph().GetTerminator()))
+{
+}
+
+TWorkerTerminatorGuard::~TWorkerTerminatorGuard() {
+    NKikimr::NMiniKQL::TBindTerminator::Terminator =
+        static_cast<NKikimr::NMiniKQL::ITerminator*>(PreviousTerminator_);
+}
 
 TLoggingOptions::TLoggingOptions()
     : LogLevel(ELogPriority::TLOG_ERR)

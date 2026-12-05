@@ -50,10 +50,19 @@ public:
         const TString resolvedDatabase = AppData()->FeatureFlags.GetEnableRelativePaths()
             ? PrependDomainIfNeeded(TString("/") + AppData()->DomainsInfo->GetDomain()->Name, database)
             : database;
+        const auto& request = *Request->GetProtoRequest();
+        const bool longPolling = IsDiscoveryLongPollingEnabled();
+        const bool unfiltered = Request->GetEndpointId().empty() && request.service().empty();
+        NDiscovery::TDiscoveryPoll poll;
+        if (unfiltered && longPolling && !request.snapshot_hash().empty()) {
+            poll = {request.snapshot_hash(), Request->SslServer()};
+            Request->SetFinishAction([system = TActivationContext::ActorSystem(), self = SelfId()] {
+                system->Send(self, new TEvents::TEvPoisonPill);
+            });
+        }
         Discoverer = Register(CreateDiscoverer(&MakeEndpointsBoardPath,
             Request->NormalizePath(resolvedDatabase),
-            Request->GetEndpointId().empty() && Request->GetProtoRequest()->Getservice().empty(),
-            SelfId(), CacheId));
+            unfiltered && (Request->AllowLongPolling || !longPolling), SelfId(), CacheId, std::move(poll)));
 
         // request self node info
         Send(GetNameserviceActorId(), new TEvInterconnect::TEvGetNode(SelfId().NodeId()));
@@ -75,7 +84,13 @@ public:
             hFunc(TEvDiscovery::TEvDiscoveryData, Handle);
             hFunc(TEvInterconnect::TEvNodeInfo, Handle);
             hFunc(TEvDiscovery::TEvError, Handle);
+            sFunc(TEvents::TEvPoison, Cancel);
         }
+    }
+
+    void Cancel() {
+        Request->ReplyWithRpcStatus(grpc::StatusCode::CANCELLED, {}, {});
+        PassAway();
     }
 
     void Handle(TEvDiscovery::TEvDiscoveryData::TPtr &ev) {

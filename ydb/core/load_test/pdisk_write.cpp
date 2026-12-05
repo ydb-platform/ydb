@@ -1,4 +1,5 @@
 #include <util/random/shuffle.h>
+#include <util/string/builder.h>
 #include "service_actor.h"
 #include "util.h"
 #include <ydb/core/base/counters.h>
@@ -44,17 +45,17 @@ class TPDiskWriterLoadTestActor : public TActorBootstrapped<TPDiskWriterLoadTest
         TChunkIdx ChunkIdx;
         TInstant StartTime;
         TInstant LogStartTime;
-        bool DataWritten;
-        bool LogWritten;
+        bool DataWriteDone;
+        bool LogWriteDone;
 
-        TRequestInfo(ui32 size, TChunkIdx chunkIdx, TInstant startTime, TInstant logStartTime, bool dataWritten,
-                bool logWritten)
+        TRequestInfo(ui32 size, TChunkIdx chunkIdx, TInstant startTime, TInstant logStartTime, bool dataWriteDone,
+                bool logWriteDone)
             : Size(size)
             , ChunkIdx(chunkIdx)
             , StartTime(startTime)
             , LogStartTime(logStartTime)
-            , DataWritten(dataWritten)
-            , LogWritten(logWritten)
+            , DataWriteDone(dataWriteDone)
+            , LogWriteDone(logWriteDone)
         {}
 
         TRequestInfo(const TRequestInfo &) = default;
@@ -101,6 +102,7 @@ class TPDiskWriterLoadTestActor : public TActorBootstrapped<TPDiskWriterLoadTest
     bool Sequential;
     bool Reuse;
     bool IsWardenlessTest;
+    TString FailureReason;
     bool Harakiri = false;
     bool TestStarted = false;
 
@@ -244,16 +246,16 @@ public:
     // Chunk reservation
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-    ui64 NewTRequestInfo(ui32 size, TChunkIdx chunkIdx, TInstant startTime, TInstant logStartTime, bool dataWritten,
-                bool logWritten) {
+    ui64 NewTRequestInfo(ui32 size, TChunkIdx chunkIdx, TInstant startTime, TInstant logStartTime, bool dataWriteDone,
+                bool logWriteDone) {
         ui64 requestIdx = NextRequestIdx;
-        RequestInfo[requestIdx] = TRequestInfo(size, chunkIdx, startTime, logStartTime, dataWritten, logWritten);
+        RequestInfo[requestIdx] = TRequestInfo(size, chunkIdx, startTime, logStartTime, dataWriteDone, logWriteDone);
         NextRequestIdx++;
         return requestIdx;
     }
 
     void CheckForReserve(const TActorContext& ctx) {
-        if (!ReservePending && MaxInFlight) {
+        if (!ReservePending && MaxInFlight && FailureReason.empty()) {
             for (TChunkInfo& chunkInfo : Chunks) {
                 if (chunkInfo.WriteQueue.size() <= chunkInfo.NumSlots * 2 / 3) {
                     if (AllocationQueue) {
@@ -274,7 +276,12 @@ public:
 
     void Handle(NPDisk::TEvChunkReserveResult::TPtr& ev, const TActorContext& ctx) {
         auto msg = ev->Get();
-        Y_ABORT_UNLESS(msg->Status == NKikimrProto::OK);
+        if (msg->Status != NKikimrProto::OK) {
+            ReservePending = nullptr;
+            RecordFailure("chunk reserve", msg->Status, msg->ErrorReason);
+            CheckDie(ctx);
+            return;
+        }
         TChunkInfo& chunkInfo = *ReservePending;
         ReservePending = nullptr;
         for (TChunkIdx chunkIdx : msg->ChunkIds) {
@@ -316,8 +323,15 @@ public:
         CheckDie(ctx);
     }
 
+    void RecordFailure(const char* operation, NKikimrProto::EReplyStatus status, const TString& reason) {
+        if (FailureReason.empty()) {
+            FailureReason = TStringBuilder() << operation << " failed: " << NKikimrProto::EReplyStatus_Name(status)
+                << " " << reason;
+        }
+    }
+
     void CheckDie(const TActorContext& ctx) {
-        if (!MaxInFlight && !InFlight && !LogInFlight && !Harakiri) {
+        if ((!MaxInFlight || !FailureReason.empty()) && !ReservePending && !InFlight && !LogInFlight && !Harakiri) {
             if (PDiskParams) {
                 SendRequest(ctx, std::make_unique<NPDisk::TEvHarakiri>(PDiskParams->Owner, PDiskParams->OwnerRound));
                 Harakiri = true;
@@ -328,8 +342,16 @@ public:
         }
     }
 
-    void Handle(NPDisk::TEvHarakiriResult::TPtr& /*ev*/, const TActorContext& ctx) {
-        ctx.Send(Parent, new TEvLoad::TEvLoadTestFinished(Tag, Report, "OK"));
+    void Handle(NPDisk::TEvHarakiriResult::TPtr& ev, const TActorContext& ctx) {
+        const auto* msg = ev->Get();
+        if (msg->Status != NKikimrProto::OK) {
+            RecordFailure("harakiri", msg->Status, msg->ErrorReason);
+        }
+        if (FailureReason.empty()) {
+            ctx.Send(Parent, new TEvLoad::TEvLoadTestFinished(Tag, Report, "OK"));
+        } else {
+            ctx.Send(Parent, new TEvLoad::TEvLoadTestFinished(Tag, nullptr, FailureReason));
+        }
         Die(ctx);
     }
 
@@ -371,7 +393,7 @@ public:
             ctx.Schedule(TDuration::Seconds(DurationSeconds), new TEvents::TEvPoisonPill);
         }
 
-        while (InFlight < MaxInFlight) {
+        while (InFlight < MaxInFlight && FailureReason.empty()) {
             // Randomize interval (if required)
             if (!IntervalMs && IntervalMsMax && IntervalMsMin) {
                 IntervalMs = IntervalMsMin;
@@ -423,8 +445,8 @@ public:
             ui32 offset = slotIndex * size;
             const TInstant now = TAppData::TimeProvider->Now();
             // like the parallel mode, but log is treated already written
-            bool isLogWritten = (LogMode == NKikimr::TEvLoadTestRequest::LOG_NONE);
-            ui64 requestIdx = NewTRequestInfo(size, chunkIdx, now, now, false, isLogWritten);
+            bool isLogWriteDone = (LogMode == NKikimr::TEvLoadTestRequest::LOG_NONE);
+            ui64 requestIdx = NewTRequestInfo(size, chunkIdx, now, now, false, isLogWriteDone);
             SendRequest(ctx, std::make_unique<NPDisk::TEvChunkWrite>(PDiskParams->Owner, PDiskParams->OwnerRound,
                     chunkIdx, offset,
                     new TParts{DataBuffer.data() + Rng() % (DataBuffer.size() - size), size},
@@ -445,25 +467,25 @@ public:
 
     void Handle(NPDisk::TEvChunkWriteResult::TPtr& ev, const TActorContext& ctx) {
         auto msg = ev->Get();
+        const ui64 requestIdx = reinterpret_cast<ui64>(msg->Cookie);
+        auto& info = RequestInfo.at(requestIdx);
+        info.DataWriteDone = true;
         if (msg->Status == NKikimrProto::OK) {
             ++ChunkWrite_OK;
+            *BytesWritten += info.Size;
         } else {
             ++ChunkWrite_NonOK;
+            RecordFailure("chunk write", msg->Status, msg->ErrorReason);
         }
-        ui64 requestIdx = reinterpret_cast<ui64>(msg->Cookie);
-        TRequestInfo *info = &RequestInfo[requestIdx];
-        info->DataWritten = true;
-        *BytesWritten += info->Size;
 
-        if (info->LogWritten) {
-            // both data and log are written, this could happen only in LOG_PARALLEL mode; this request is done
+        if (info.LogWriteDone) {
             FinishRequest(ctx, requestIdx);
         } else if (LogMode == NKikimr::TEvLoadTestRequest::LOG_SEQUENTIAL) {
-            // in sequential mode we send log request after completion of data write request
-            SendLogRequest(ctx, requestIdx, msg->ChunkIdx);
-        } else if (LogMode == NKikimr::TEvLoadTestRequest::LOG_PARALLEL) {
-            // this is parallel mode and log is not written yet, so request is not complete; we release it to avoid
-            // being deleted
+            if (FailureReason.empty()) {
+                SendLogRequest(ctx, requestIdx, msg->ChunkIdx);
+            } else {
+                FinishRequest(ctx, requestIdx);
+            }
         }
 
         CheckDie(ctx);
@@ -487,18 +509,19 @@ public:
     void Handle(NPDisk::TEvLogResult::TPtr& ev, const TActorContext& ctx) {
         auto msg = ev->Get();
         TInstant now = TAppData::TimeProvider->Now();
+        if (msg->Status != NKikimrProto::OK) {
+            RecordFailure("log write", msg->Status, msg->ErrorReason);
+        }
         for (const auto& res : msg->Results) {
-            ui64 requestIdx = reinterpret_cast<ui64>(res.Cookie);
-            TRequestInfo *info = &RequestInfo[requestIdx];
-            info->LogWritten = true;
-            *LogEntriesWritten += 1;
-            LogResponseTimes.Increment((now - info->LogStartTime).MicroSeconds());
-            if (info->DataWritten) {
-                // both data and log are written, complete request and send another one if possible
+            const ui64 requestIdx = reinterpret_cast<ui64>(res.Cookie);
+            auto& info = RequestInfo.at(requestIdx);
+            info.LogWriteDone = true;
+            if (msg->Status == NKikimrProto::OK) {
+                *LogEntriesWritten += 1;
+                LogResponseTimes.Increment((now - info.LogStartTime).MicroSeconds());
+            }
+            if (info.DataWriteDone) {
                 FinishRequest(ctx, requestIdx);
-            } else {
-                // log is written, but data is not; this is parallel mode and this request will be deleted in chunk write
-                // completion handler
             }
             --LogInFlight;
         }
@@ -507,6 +530,12 @@ public:
     }
 
     void FinishRequest(const TActorContext& ctx, ui64 requestIdx) {
+        --InFlight;
+        if (!FailureReason.empty()) {
+            RequestInfo.erase(requestIdx);
+            return;
+        }
+
         TInstant now = TAppData::TimeProvider->Now();
         TRequestInfo *request = &RequestInfo[requestIdx];
 
@@ -534,7 +563,6 @@ public:
             }
             ChunkUsageCount.erase(it);
         }
-        --InFlight;
         RequestInfo.erase(requestIdx);
         SendWriteRequests(ctx);
     }

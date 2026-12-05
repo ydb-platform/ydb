@@ -117,7 +117,14 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
             partition.MutableMirrorFrom()->CopyFrom(*TopicMirror.Config);
         } else if (owned) {
             partition.ClearMirrorFrom();
+            const bool finished = DesiredState == TReplication::EState::Done
+                || DesiredState == TReplication::EState::Removing;
+            if (finished && partition.HasAfterReplicationMirrorFrom()) {
+                partition.MutableMirrorFrom()->CopyFrom(partition.GetAfterReplicationMirrorFrom());
+            }
             if (DesiredState == TReplication::EState::Removing) {
+                // Keep the saved config until ownership is released: DONE can be retried.
+                partition.ClearAfterReplicationMirrorFrom();
                 updated.ClearReplicationSourceConsumer();
             }
         }

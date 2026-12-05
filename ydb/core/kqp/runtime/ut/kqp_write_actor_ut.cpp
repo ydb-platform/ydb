@@ -3,10 +3,13 @@
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/common/buffer/buffer.h>
 #include <ydb/core/kqp/common/kqp_shard_meta.h>
+#include <ydb/core/kqp/common/simple/kqp_event_ids.h>
 #include <ydb/core/kqp/runtime/kqp_lock_logging.h>
 #include <ydb/core/kqp/runtime/kqp_write_actor.h>
 #include <ydb/core/kqp/runtime/kqp_write_actor_settings.h>
 #include <ydb/core/kqp/runtime/kqp_write_table.h>
+#include <ydb/core/kqp/runtime/kqp_write_stats.h>
+#include <ydb/core/kqp/runtime/kqp_write_tasks_planner.h>
 #include <ydb/core/protos/kqp_physical.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/protos/kqp_physical_types.pb.h>
@@ -18,6 +21,7 @@
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/tx_proxy/mon.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
+#include <ydb/library/testlib/helpers.h>
 
 #include <yql/essentials/minikql/mkql_string_util.h>
 
@@ -26,6 +30,7 @@
 #include <util/generic/scope.h>
 
 #include <functional>
+#include <limits>
 
 namespace NKikimr::NKqp {
 namespace {
@@ -91,6 +96,8 @@ TUnboxedValueBatch MakeData(THolderFactory& holderFactory, const TVector<ui64>& 
 struct TCallbacks : IDqComputeActorAsyncOutput::ICallbacks {
     ui64 Resumes = 0;
     TVector<ui64> SavedCheckpoints;
+    TVector<ui64> ReturnedKeys;
+    size_t ReturningRowLimit = std::numeric_limits<size_t>::max();
     bool Finished = false;
     NYql::TIssues Errors;
 
@@ -111,6 +118,30 @@ struct TCallbacks : IDqComputeActorAsyncOutput::ICallbacks {
     void OnAsyncOutputFinished(ui64) override {
         Finished = true;
     }
+};
+
+class TReturningKeys : public IDqOutputConsumer {
+public:
+    explicit TReturningKeys(TCallbacks& callbacks) : Callbacks(callbacks) {}
+
+    EDqFillLevel GetFillLevel() const override {
+        return Callbacks.ReturnedKeys.size() < Callbacks.ReturningRowLimit ? EDqFillLevel::NoLimit : EDqFillLevel::HardLimit;
+    }
+    void Consume(NUdf::TUnboxedValue&& value) override {
+        UNIT_ASSERT(!Finished && GetFillLevel() == EDqFillLevel::NoLimit);
+        Callbacks.ReturnedKeys.push_back(value.GetElement(0).Get<ui64>());
+    }
+    void WideConsume(NUdf::TUnboxedValue[], ui32) override { UNIT_FAIL("Unexpected wide output"); }
+    void Consume(NYql::NDqProto::TCheckpoint&&) override { UNIT_FAIL("Unexpected checkpoint"); }
+    void Consume(NYql::NDqProto::TWatermark&&) override { UNIT_FAIL("Unexpected watermark"); }
+    void Flush() override {}
+    void Finish() override { Finished = true; }
+    bool IsFinished() const override { return Finished; }
+    bool IsEarlyFinished() const override { return false; }
+
+private:
+    TCallbacks& Callbacks;
+    bool Finished = false;
 };
 
 // Invoke the public sink interface from its owner's mailbox, as sync CA does.
@@ -150,27 +181,47 @@ public:
         auto factory = MakeIntrusive<TDqAsyncIoFactory>();
         RegisterKqpWriteActor(*factory, MakeIntrusive<TKqpCounters>(MakeIntrusive<NMonitoring::TDynamicCounters>()));
         NYql::NDqProto::TTaskOutput output;
-        output.MutableSink()->SetType(TString(NYql::KqpTableSinkName));
-        output.MutableSink()->MutableSettings()->PackFrom(Settings);
         const THashMap<TString, TString> params;
-        auto [sink, actor] = factory->CreateDqSink({
-            .OutputDesc = output,
-            .OutputIndex = 0,
-            .StatsLevel = TCollectStatsLevel::None,
-            .TxId = ui64(1),
-            .TaskId = 1,
-            .Callback = &Callbacks,
-            .SecureParams = params,
-            .TaskParams = params,
-            .TypeEnv = TypeEnv,
-            .HolderFactory = HolderFactory,
-            .Alloc = Alloc,
-            .RandomProvider = nullptr,
-            .TraceId = {},
-            .TaskCounters = {},
-            .HasCheckpoints = true,
-        });
-        Sink = sink;
+        IActor* actor;
+        if (Settings.ReturningColumnsSize()) {
+            output.MutableTransform()->SetType(TString(NYql::KqpTableSinkName));
+            output.MutableTransform()->MutableSettings()->PackFrom(Settings);
+            std::tie(Sink, actor) = factory->CreateDqOutputTransform({
+                .OutputDesc = output,
+                .OutputIndex = 0,
+                .StatsLevel = TCollectStatsLevel::None,
+                .TxId = ui64(1),
+                .TaskId = 1,
+                .TransformOutput = MakeIntrusive<TReturningKeys>(Callbacks),
+                .Callback = &Callbacks,
+                .SecureParams = params,
+                .TaskParams = params,
+                .TypeEnv = TypeEnv,
+                .HolderFactory = HolderFactory,
+                .Alloc = Alloc,
+                .TraceId = {},
+            });
+        } else {
+            output.MutableSink()->SetType(TString(NYql::KqpTableSinkName));
+            output.MutableSink()->MutableSettings()->PackFrom(Settings);
+            std::tie(Sink, actor) = factory->CreateDqSink({
+                .OutputDesc = output,
+                .OutputIndex = 0,
+                .StatsLevel = TCollectStatsLevel::None,
+                .TxId = ui64(1),
+                .TaskId = 1,
+                .Callback = &Callbacks,
+                .SecureParams = params,
+                .TaskParams = params,
+                .TypeEnv = TypeEnv,
+                .HolderFactory = HolderFactory,
+                .Alloc = Alloc,
+                .RandomProvider = nullptr,
+                .TraceId = {},
+                .TaskCounters = {},
+                .HasCheckpoints = true,
+            });
+        }
         RegisterWithSameMailbox(actor);
         Become(&TSinkOwner::StateWork);
     }
@@ -477,6 +528,542 @@ private:
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
+    TActorId StartBufferWriter(TTestActorRuntime& runtime, TActorId edge, const IKqpTransactionManagerPtr& manager,
+            std::shared_ptr<TScopedAlloc> alloc = {}) {
+        if (!alloc) {
+            alloc = std::make_shared<TScopedAlloc>(__LOCATION__);
+            alloc->Release();
+        }
+        auto counters = MakeIntrusive<TKqpCounters>(MakeIntrusive<NMonitoring::TDynamicCounters>());
+        TActorId writer;
+        runtime.Register(new TBufferWriterBootstrap({
+            .SessionActorId = edge,
+            .TxManager = manager,
+            .Counters = counters,
+            .TxProxyMon = counters->TxProxyMon,
+            .Alloc = alloc,
+        }, writer));
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
+        return writer;
+    }
+
+    NKikimrKqp::TKqpTableSinkSettings MakeBufferSinkSettings(TTestActorRuntime& runtime, TActorId writer,
+            NKqpProto::EIsolationLevel isolation) {
+        auto settings = MakeSettings(ETableKind::Row);
+        ActorIdToProto(writer, settings.MutableBufferActorId());
+        settings.SetInconsistentTx(false);
+        settings.SetLockTxId(17);
+        settings.SetLockNodeId(runtime.GetNodeId());
+        const bool readCommitted = isolation == NKqpProto::ISOLATION_LEVEL_READ_COMMITTED_RW;
+        UNIT_ASSERT(readCommitted || isolation == NKqpProto::ISOLATION_LEVEL_SERIALIZABLE);
+        settings.SetLockMode(readCommitted ? NKikimrDataEvents::PESSIMISTIC_NONE : NKikimrDataEvents::OPTIMISTIC);
+        // RC permits skipping its separate lock actor; Serializable uses optimistic locks on the write.
+        settings.SetDisablePessimisticLocks(readCommitted);
+        return settings;
+    }
+
+    enum class EOpenFrame { Returning, NonzeroPriority, BlockedInput };
+
+    void SendBufferFrame(TTestActorRuntime& runtime, TActorId edge, TActorId owner, TVector<ui64> keys, bool close) {
+        // Queue the frame behind the owner's bootstrap, even for the first send after Register().
+        runtime.Send(owner, edge, new TSinkOwner::TEvExecute([=](auto& sink, auto& factory) {
+            sink.SendData(MakeData(factory, keys), 0, Nothing(), close);
+        }), 0, /*viaActorSystem=*/true);
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
+    }
+
+    auto CountBufferWriteResults(TTestActorRuntime& runtime, TActorId buffer, THashMap<TActorId, size_t>& counts) {
+        return runtime.AddObserver([buffer, &counts](IEventHandle::TPtr& ev) {
+            if (ev->Sender == buffer && ev->GetTypeRewrite() == TKqpEvents::EvBufferWriteResult) {
+                ++counts[ev->Recipient];
+            }
+        });
+    }
+
+    void CheckProducerCanContinueWriting(EOpenFrame scenario) {
+        const bool returning = scenario == EOpenFrame::Returning;
+        const auto previous = GetWriteActorSettings();
+        Y_DEFER { SetWriteActorSettings(MakeIntrusive<TWriteActorSettings>(previous)); };
+        auto limits = MakeIntrusive<TWriteActorSettings>(previous);
+        limits->MaxForwardedSize = 1;
+        limits->InFlightMemoryLimitPerActorBytes = returning ? 1024 : 1;
+        SetWriteActorSettings(limits);
+
+        TCallbacks first, callbacks;
+        TTestActorRuntime runtime;
+        runtime.Initialize(TAppPrepare().Unwrap());
+        runtime.SetDispatchTimeout(TDuration::Seconds(5));
+        const auto edge = runtime.AllocateEdgeActor();
+        const auto pipe = runtime.AllocateEdgeActor();
+        runtime.RegisterService(MakePipePerNodeCacheID(false), pipe);
+        TKeyDesc::TPartitionInfo partition(ShardId);
+        partition.Range.ConstructInPlace();
+        auto partitioning = std::make_shared<TPartitioning>(TVector<TKeyDesc::TPartitionInfo>{partition}, 1);
+        auto manager = CreateKqpTransactionManager();
+        manager->SetIsolationLevel(NKqpProto::ISOLATION_LEVEL_SERIALIZABLE);
+        manager->SetTableMeta(TableId, {partitioning, {NScheme::TTypeInfo(NScheme::NTypeIds::Uint64)}});
+        const auto buffer = StartBufferWriter(runtime, edge, manager);
+        auto settings = MakeBufferSinkSettings(runtime, buffer, manager->GetIsolationLevel());
+        auto acknowledgeWrite = [&] {
+            auto write = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipe);
+            UNIT_ASSERT(write);
+            UNIT_ASSERT_VALUES_EQUAL(write->Get()->TabletId, ShardId);
+            runtime.Send(new IEventHandle(write->Sender, pipe,
+                NEvents::TDataEvents::TEvWriteResult::BuildCompleted(ShardId).release(), 0, write->Cookie));
+        };
+        TActorId waiter;
+        if (scenario == EOpenFrame::BlockedInput) {
+            // Priority one fills the buffer before the owner of priority zero registers.
+            settings.SetPriority(1);
+            waiter = runtime.Register(new TSinkOwner(first, settings));
+            SendBufferFrame(runtime, edge, waiter, {43}, false);
+            settings.SetPriority(0);
+        } else if (returning) {
+            *settings.AddReturningColumns() = settings.GetColumns(0);
+        } else {
+            // Complete priority zero first. Only the open priority-one token owns data.
+            const auto primer = runtime.Register(new TSinkOwner(first, settings));
+            SendBufferFrame(runtime, edge, primer, {}, true);
+            runtime.WaitFor("empty first sink", [&] { return first.Finished; });
+            runtime.Send(primer, edge, new TEvents::TEvPoison());
+            UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
+            settings.SetPriority(1);
+        }
+        const auto owner = runtime.Register(new TSinkOwner(callbacks, settings));
+        SendBufferFrame(runtime, edge, owner, {42}, false);
+        if (!returning) {
+            acknowledgeWrite();
+        }
+        runtime.WaitFor("producer can continue writing", [&] { return callbacks.Resumes || !callbacks.Errors.Empty(); });
+        UNIT_ASSERT_C(callbacks.Errors.Empty(), callbacks.Errors.ToOneLineString());
+        if (returning) {
+            const auto firstResume = callbacks.Resumes;
+            SendBufferFrame(runtime, edge, owner, {43}, false);
+            runtime.WaitFor("producer can continue writing after second RETURNING frame", [&] {
+                return callbacks.Resumes > firstResume;
+            });
+        }
+        if (waiter) {
+            // The waiting producer's row alone exceeds the limit. Only the path owner can continue writing.
+            UNIT_ASSERT_VALUES_EQUAL(first.Resumes, 0);
+        }
+        SendBufferFrame(runtime, edge, owner, {}, true);
+        if (waiter) {
+            acknowledgeWrite();
+            runtime.WaitFor("producer can continue writing after acquiring the path", [&] {
+                return first.Resumes || !first.Errors.Empty();
+            });
+            UNIT_ASSERT_C(first.Errors.Empty(), first.Errors.ToOneLineString());
+            SendBufferFrame(runtime, edge, waiter, {}, true);
+            runtime.WaitFor("second producer finished", [&] { return first.Finished; });
+            runtime.Send(waiter, edge, new TEvents::TEvPoison());
+            UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
+        }
+        runtime.WaitFor("final acknowledgement", [&] { return callbacks.Finished; });
+        if (returning) {
+            UNIT_ASSERT_VALUES_EQUAL(callbacks.ReturnedKeys, (TVector<ui64>{42, 43}));
+        }
+        runtime.Send(buffer, edge, new TEvKqpBuffer::TEvTerminate());
+        runtime.Send(owner, edge, new TEvents::TEvPoison());
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
+    }
+
+    Y_UNIT_TEST(ReturningProducerCanContinueWritingBeforeClose) {
+        CheckProducerCanContinueWriting(EOpenFrame::Returning);
+    }
+
+    Y_UNIT_TEST(ReturningProjectionDoesNotChargeWriteBuffer) {
+        const auto previous = GetWriteActorSettings();
+        Y_DEFER { SetWriteActorSettings(MakeIntrusive<TWriteActorSettings>(previous)); };
+        auto limits = MakeIntrusive<TWriteActorSettings>(previous);
+        limits->InFlightMemoryLimitPerActorBytes = 1;
+        SetWriteActorSettings(limits);
+
+        auto write = [](bool returning) {
+            TCallbacks callbacks;
+            TTestActorRuntime runtime;
+            runtime.Initialize(TAppPrepare().Unwrap());
+            runtime.SetDispatchTimeout(TDuration::Seconds(5));
+            const auto edge = runtime.AllocateEdgeActor();
+            const auto pipe = runtime.AllocateEdgeActor();
+            runtime.RegisterService(MakePipePerNodeCacheID(false), pipe);
+            TKeyDesc::TPartitionInfo partition(ShardId);
+            partition.Range.ConstructInPlace();
+            auto manager = CreateKqpTransactionManager();
+            manager->SetIsolationLevel(NKqpProto::ISOLATION_LEVEL_SERIALIZABLE);
+            manager->SetTableMeta(TableId, {
+                std::make_shared<TPartitioning>(TVector<TKeyDesc::TPartitionInfo>{partition}, 1),
+                {NScheme::TTypeInfo(NScheme::NTypeIds::Uint64)}});
+            auto alloc = std::make_shared<TScopedAlloc>(__LOCATION__, TAlignedPagePoolCounters(), false);
+            const auto buffer = StartBufferWriter(runtime, edge, manager, alloc);
+            THashMap<TActorId, size_t> replies;
+            auto observer = CountBufferWriteResults(runtime, buffer, replies);
+            auto settings = MakeBufferSinkSettings(runtime, buffer, manager->GetIsolationLevel());
+            if (returning) {
+                *settings.AddReturningColumns() = settings.GetColumns(0);
+            }
+            const auto owner = runtime.Register(new TSinkOwner(callbacks, settings));
+            SendBufferFrame(runtime, edge, owner, {42}, true);
+            auto request = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipe);
+            UNIT_ASSERT(request);
+            runtime.Send(new IEventHandle(request->Sender, pipe,
+                NEvents::TDataEvents::TEvWriteResult::BuildCompleted(ShardId).release(), 0, request->Cookie));
+            runtime.WaitFor("write finished", [&] { return callbacks.Finished || !callbacks.Errors.Empty(); });
+            UNIT_ASSERT_C(callbacks.Errors.Empty(), callbacks.Errors.ToOneLineString());
+            UNIT_ASSERT_VALUES_EQUAL(replies.size(), 1);
+            // Under pressure the closing ACK follows the rows and carries IsFinal itself.
+            UNIT_ASSERT_VALUES_EQUAL(replies.begin()->second, returning ? 2 : 1);
+            if (returning) {
+                UNIT_ASSERT_VALUES_EQUAL(callbacks.ReturnedKeys, (TVector<ui64>{42}));
+            }
+            // Cumulative bytes also catch a projection charged during construction and detached before Send.
+            const auto bytes = alloc->Ref().GetOffloadedBytes();
+            runtime.Send(buffer, edge, new TEvKqpBuffer::TEvTerminate());
+            runtime.Send(owner, edge, new TEvents::TEvPoison());
+            UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
+            return bytes;
+        };
+        const auto writeBytes = write(false);
+        UNIT_ASSERT(writeBytes > 0);
+        UNIT_ASSERT_VALUES_EQUAL(write(true), writeBytes);
+    }
+
+    Y_UNIT_TEST(ReturningFinishesAfterFinalMessageAndOutputDrain) {
+        TCallbacks first, returning;
+        returning.ReturningRowLimit = 1;
+        TTestActorRuntime runtime;
+        runtime.Initialize(TAppPrepare().Unwrap());
+        runtime.SetDispatchTimeout(TDuration::Seconds(5));
+        const auto edge = runtime.AllocateEdgeActor();
+        TKeyDesc::TPartitionInfo partition(ShardId);
+        partition.Range.ConstructInPlace();
+        auto manager = CreateKqpTransactionManager();
+        manager->SetIsolationLevel(NKqpProto::ISOLATION_LEVEL_SERIALIZABLE);
+        manager->SetTableMeta(TableId, {
+            std::make_shared<TPartitioning>(TVector<TKeyDesc::TPartitionInfo>{partition}, 1),
+            {NScheme::TTypeInfo(NScheme::NTypeIds::Uint64)}});
+        const auto buffer = StartBufferWriter(runtime, edge, manager);
+        auto settings = MakeBufferSinkSettings(runtime, buffer, manager->GetIsolationLevel());
+        *settings.AddReturningColumns() = settings.GetColumns(0);
+
+        // Priority one can have its closing frame acknowledged before priority zero registers.
+        THashMap<TActorId, size_t> replies;
+        auto observer = CountBufferWriteResults(runtime, buffer, replies);
+        settings.SetPriority(1);
+        const auto owner = runtime.Register(new TSinkOwner(returning, settings));
+        SendBufferFrame(runtime, edge, owner, {41, 42, 43}, true);
+        runtime.SimulateSleep(TDuration::MilliSeconds(1));
+        runtime.Send(owner, edge, new TSinkOwner::TEvExecute([](auto& sink, auto&) {
+            UNIT_ASSERT_VALUES_EQUAL(sink.GetEgressStats().Chunks, 1);
+        }));
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
+        UNIT_ASSERT(!returning.Finished && returning.ReturnedKeys.empty());
+        UNIT_ASSERT_VALUES_EQUAL(replies.size(), 1);
+        const auto forward = replies.begin()->first;
+        UNIT_ASSERT_VALUES_EQUAL(replies.at(forward), 1);
+
+        settings.SetPriority(0);
+        const auto firstOwner = runtime.Register(new TSinkOwner(first, settings));
+        SendBufferFrame(runtime, edge, firstOwner, {}, true);
+        runtime.WaitFor("empty RETURNING finished and next producer delivered its first row", [&] {
+            return first.Finished && !returning.ReturnedKeys.empty();
+        });
+        UNIT_ASSERT(first.ReturnedKeys.empty());
+        runtime.SimulateSleep(TDuration::MilliSeconds(1));
+        UNIT_ASSERT(!returning.Finished);
+        UNIT_ASSERT_VALUES_EQUAL(returning.ReturnedKeys, (TVector<ui64>{41}));
+
+        for (size_t limit : {2, 3}) {
+            returning.ReturningRowLimit = limit;
+            runtime.Send(owner, edge, new TSinkOwner::TEvExecute([](auto& sink, auto&) {
+                sink.OnOutputConsumerReady();
+                UNIT_ASSERT_VALUES_EQUAL(sink.GetEgressStats().Chunks, 1);
+            }));
+            UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
+            UNIT_ASSERT_VALUES_EQUAL(returning.ReturnedKeys.size(), limit);
+            UNIT_ASSERT_VALUES_EQUAL(returning.Finished, limit == 3);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(returning.ReturnedKeys, (TVector<ui64>{41, 42, 43}));
+        // After the early closing ACK, one message carries both the rows and IsFinal.
+        UNIT_ASSERT_VALUES_EQUAL(replies.at(forward), 2);
+        UNIT_ASSERT_C(returning.Errors.Empty(), returning.Errors.ToOneLineString());
+        runtime.Send(buffer, edge, new TEvKqpBuffer::TEvTerminate());
+        for (const auto id : {firstOwner, owner}) {
+            runtime.Send(id, edge, new TEvents::TEvPoison());
+            UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
+        }
+    }
+
+    Y_UNIT_TEST(ReturningRowsArriveBeforeShardAck) {
+        const auto previous = GetWriteActorSettings();
+        Y_DEFER { SetWriteActorSettings(MakeIntrusive<TWriteActorSettings>(previous)); };
+        auto limits = MakeIntrusive<TWriteActorSettings>(previous);
+        limits->MaxForwardedSize = 1;
+        // Each input row and the RETURNING projection contain two inline cells.
+        limits->InFlightMemoryLimitPerActorBytes = 3 * sizeof(TCell);
+        SetWriteActorSettings(limits);
+
+        TCallbacks returning, other;
+        TTestActorRuntime runtime;
+        runtime.Initialize(TAppPrepare().Unwrap());
+        runtime.SetDispatchTimeout(TDuration::Seconds(5));
+        const auto edge = runtime.AllocateEdgeActor();
+        const auto pipe = runtime.AllocateEdgeActor();
+        runtime.RegisterService(MakePipePerNodeCacheID(false), pipe);
+        auto manager = CreateKqpTransactionManager();
+        manager->SetIsolationLevel(NKqpProto::ISOLATION_LEVEL_SERIALIZABLE);
+        const TTableId otherTable(TableId.PathId.OwnerId, TableId.PathId.LocalPathId + 1, TableId.SchemaVersion);
+        for (const auto& [table, shard] : {std::pair{TableId, ShardId}, std::pair{otherTable, OtherShardId}}) {
+            TKeyDesc::TPartitionInfo partition(shard);
+            partition.Range.ConstructInPlace();
+            manager->SetTableMeta(table, {
+                std::make_shared<TPartitioning>(TVector<TKeyDesc::TPartitionInfo>{partition}, 1),
+                {NScheme::TTypeInfo(NScheme::NTypeIds::Uint64)}});
+        }
+
+        const auto buffer = StartBufferWriter(runtime, edge, manager);
+        auto settings = MakeBufferSinkSettings(runtime, buffer, manager->GetIsolationLevel());
+        *settings.AddReturningColumns() = settings.GetColumns(0);
+        *settings.AddReturningColumns() = settings.GetColumns(1);
+        const auto producerA = runtime.Register(new TSinkOwner(returning, settings));
+        SendBufferFrame(runtime, edge, producerA, {42}, false);
+        runtime.WaitFor("early ACK for producer A", [&] { return returning.Resumes > 0; });
+        UNIT_ASSERT(returning.ReturnedKeys.empty());
+
+        settings.SetPriority(1);
+        settings.MutableTable()->SetTableId(otherTable.PathId.LocalPathId);
+        settings.MutableTable()->SetPath("/Root/Other");
+        const auto producerB = runtime.Register(new TSinkOwner(other, settings));
+        SendBufferFrame(runtime, edge, producerB, {43}, false);
+        auto writeA = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipe);
+        auto writeB = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipe);
+        UNIT_ASSERT(writeA && writeB);
+        if (writeA->Get()->TabletId != ShardId) {
+            std::swap(writeA, writeB);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(writeA->Get()->TabletId, ShardId);
+        UNIT_ASSERT_VALUES_EQUAL(writeB->Get()->TabletId, OtherShardId);
+        auto acknowledge = [&](const auto& write) {
+            runtime.Send(new IEventHandle(write->Sender, pipe,
+                NEvents::TDataEvents::TEvWriteResult::BuildCompleted(write->Get()->TabletId).release(), 0, write->Cookie));
+        };
+        runtime.WaitFor("both open producers receive their rows", [&] {
+            return !returning.ReturnedKeys.empty() && !other.ReturnedKeys.empty();
+        });
+        UNIT_ASSERT_VALUES_EQUAL(returning.ReturnedKeys, (TVector<ui64>{42}));
+        UNIT_ASSERT_VALUES_EQUAL(other.ReturnedKeys, (TVector<ui64>{43}));
+        // A's input was acknowledged before the flush. B has received only rows.
+        runtime.Send(producerB, edge, new TSinkOwner::TEvExecute([](auto& sink, auto&) {
+            UNIT_ASSERT(sink.GetFreeSpace() < 0);
+            UNIT_ASSERT_VALUES_EQUAL(sink.GetEgressStats().Chunks, 0);
+        }));
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
+        UNIT_ASSERT(!returning.Finished && !other.Finished);
+
+        const auto resumes = other.Resumes;
+        acknowledge(writeA);
+        runtime.WaitFor("producer B can continue writing once one shard drains", [&] { return other.Resumes > resumes; });
+        SendBufferFrame(runtime, edge, producerA, {}, true);
+        runtime.WaitFor("producer A finished", [&] { return returning.Finished; });
+        acknowledge(writeB);
+        SendBufferFrame(runtime, edge, producerB, {}, true);
+        runtime.WaitFor("producer B finished", [&] { return other.Finished; });
+        UNIT_ASSERT_C(returning.Errors.Empty(), returning.Errors.ToOneLineString());
+        UNIT_ASSERT_C(other.Errors.Empty(), other.Errors.ToOneLineString());
+        runtime.Send(buffer, edge, new TEvKqpBuffer::TEvTerminate());
+        for (const auto owner : {producerA, producerB}) {
+            runtime.Send(owner, edge, new TEvents::TEvPoison());
+            UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
+        }
+    }
+
+    Y_UNIT_TEST(NonzeroPriorityFlushesOpenFrameUnderPressure) {
+        CheckProducerCanContinueWriting(EOpenFrame::NonzeroPriority);
+    }
+
+    Y_UNIT_TEST(PathOwnerCanContinueWritingWithBlockedInput) {
+        CheckProducerCanContinueWriting(EOpenFrame::BlockedInput);
+    }
+
+    enum class EWriteResolveOrder { CommitAfterAck, CommitBeforeAck, FlushBeforeResolve, FlushDuringResolve };
+
+    void CheckWriteResolveBeforeCommit(EWriteResolveOrder order, bool retryTimer, bool transferLocks) {
+        const bool readCommitted = order == EWriteResolveOrder::FlushBeforeResolve
+            || order == EWriteResolveOrder::FlushDuringResolve;
+        const auto previous = GetWriteActorSettings();
+        Y_DEFER { SetWriteActorSettings(MakeIntrusive<TWriteActorSettings>(previous)); };
+        auto limits = MakeIntrusive<TWriteActorSettings>(previous);
+        limits->MaxWriteAttempts = 1;
+        limits->MaxRetryResolvesPerShard = 1;
+        // One row has two inline cells. Exactly filling the buffer sends the ordinary write
+        // under pressure and allows the sink to finish before its shard ACK.
+        limits->InFlightMemoryLimitPerActorBytes = order == EWriteResolveOrder::FlushBeforeResolve
+            ? 64_MB : 2 * sizeof(TCell);
+        limits->StartRetryDelay = TDuration::Seconds(1);
+        limits->MaxRetryDelay = TDuration::Seconds(1);
+        limits->UnsertaintyRatio = 0;
+        SetWriteActorSettings(limits);
+
+        TCallbacks callbacks;
+        TTestActorRuntime runtime;
+        TAppPrepare app;
+        app.FeatureFlags.SetEnableDataShardUncommittedWriteSeqNum(true);
+        app.FeatureFlags.SetEnableDataShardLocksTransferOnSplit(transferLocks);
+        runtime.Initialize(app.Unwrap());
+        runtime.SetDispatchTimeout(TDuration::Seconds(5));
+        const auto edge = runtime.AllocateEdgeActor();
+        const auto scheme = runtime.AllocateEdgeActor();
+        const auto pipe = runtime.AllocateEdgeActor();
+        runtime.RegisterService(MakeSchemeCacheID(), scheme);
+        runtime.RegisterService(MakePipePerNodeCacheID(false), pipe);
+        TKeyDesc::TPartitionInfo partition(ShardId);
+        partition.Range.ConstructInPlace();
+        auto topology = std::make_shared<TPartitioning>(TVector<TKeyDesc::TPartitionInfo>{partition}, 1);
+        auto manager = CreateKqpTransactionManager();
+        manager->SetIsolationLevel(readCommitted ? NKqpProto::ISOLATION_LEVEL_READ_COMMITTED_RW
+                                                 : NKqpProto::ISOLATION_LEVEL_SERIALIZABLE);
+        manager->SetHasSnapshot(true);
+        manager->SetTableMeta(TableId, {topology, {NScheme::TTypeInfo(NScheme::NTypeIds::Uint64)}});
+        const auto buffer = StartBufferWriter(runtime, edge, manager);
+        auto settings = MakeBufferSinkSettings(runtime, buffer, manager->GetIsolationLevel());
+        if (!readCommitted) {
+            *settings.AddReturningColumns() = settings.GetColumns(0);
+        }
+        const auto owner = runtime.Register(new TSinkOwner(callbacks, settings));
+        runtime.Send(owner, edge, new TSinkOwner::TEvExecute([](auto& sink, auto& factory) {
+            sink.SendData(MakeData(factory, {1}), 0, Nothing(), true);
+        }), 0, /*viaActorSystem=*/true);
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
+        runtime.WaitFor("sink finished before flush or commit", [&] {
+            return callbacks.Finished || !callbacks.Errors.Empty();
+        });
+        UNIT_ASSERT_C(callbacks.Errors.Empty(), callbacks.Errors.ToOneLineString());
+        auto flushStatement = [&] {
+            auto flush = MakeHolder<TEvKqpBuffer::TEvFlush>();
+            flush->ExecuterActorId = edge;
+            runtime.Send(buffer, edge, flush.Release());
+        };
+        auto commit = [&] {
+            auto event = MakeHolder<TEvKqpBuffer::TEvCommit>();
+            event->ExecuterActorId = edge;
+            event->TxId = 99;
+            runtime.Send(buffer, edge, event.Release());
+        };
+        if (order == EWriteResolveOrder::FlushBeforeResolve) {
+            flushStatement();
+        }
+
+        using TWrite = NEvents::TDataEvents::TEvWrite;
+        using TResult = NEvents::TDataEvents::TEvWriteResult;
+        using TResolve = TEvTxProxySchemeCache::TEvResolveKeySet;
+        auto write = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipe);
+        UNIT_ASSERT(write);
+        const auto& record = static_cast<const TWrite&>(*write->Get()->Ev).Record;
+        UNIT_ASSERT_VALUES_EQUAL(record.GetLockMode(),
+            readCommitted ? NKikimrDataEvents::PESSIMISTIC_NONE : NKikimrDataEvents::OPTIMISTIC);
+        UNIT_ASSERT_VALUES_EQUAL(record.OperationsSize(), 1);
+        const auto& operation = record.GetOperations(0);
+        UNIT_ASSERT(operation.HasWriteSeqNum());
+        runtime.EnableScheduleForActor(write->Sender);
+        runtime.Send(write->Sender, pipe, new TEvPipeCache::TEvDeliveryProblem(ShardId, false));
+        auto resolve = runtime.GrabEdgeEvent<TResolve>(scheme);
+        UNIT_ASSERT(resolve);
+        auto replyToResolve = [&](bool success) {
+            auto request = std::move(resolve->Get()->Request);
+            if (success) {
+                auto& entry = request->ResultSet.at(0);
+                entry.Status = NSchemeCache::TSchemeCacheRequest::EStatus::OkData;
+                entry.KeyDescription->Partitioning = topology;
+            } else {
+                request->ErrorCount = 1;
+            }
+            runtime.Send(resolve->Sender, scheme, new TEvTxProxySchemeCache::TEvResolveKeySetResult(request));
+        };
+        if (retryTimer) {
+            replyToResolve(false);
+        }
+        if (order == EWriteResolveOrder::CommitBeforeAck || order == EWriteResolveOrder::FlushDuringResolve) {
+            if (readCommitted) {
+                flushStatement();
+            } else {
+                commit();
+            }
+            // A forced flush and another delivery notification must leave the original cookie valid.
+            runtime.Send(write->Sender, pipe, new TEvPipeCache::TEvDeliveryProblem(ShardId, false));
+            runtime.SimulateSleep(TDuration::MilliSeconds(1));
+            for (const auto& event : runtime.CaptureMailboxEvents(pipe.Hint(), pipe.NodeId())) {
+                UNIT_ASSERT(event->GetTypeRewrite() != TEvPipeCache::EvForward);
+            }
+        }
+
+        NKikimrDataEvents::TLock lock;
+        lock.SetLockId(17);
+        lock.SetDataShard(ShardId);
+        lock.SetCreatedOn(ShardId);
+        lock.SetSchemeShard(TableId.PathId.OwnerId);
+        lock.SetPathId(TableId.PathId.LocalPathId);
+        lock.SetHasWrites(true);
+        *lock.AddWriteSeqNums() = operation.GetWriteSeqNum();
+        // Delivery was uncertain: the original write can still ACK while resolving.
+        runtime.Send(new IEventHandle(write->Sender, pipe,
+            TResult::BuildCompleted(ShardId, 0, lock).release(), 0, write->Cookie));
+        runtime.WaitFor("ordinary write lock collected", [&] { return manager->GetLocks(ShardId).size() == 1; });
+
+        if (order == EWriteResolveOrder::CommitAfterAck) {
+            commit();
+        }
+        runtime.SimulateSleep(TDuration::MilliSeconds(1));
+        UNIT_ASSERT(manager->GetState(ShardId) == IKqpTransactionManager::PROCESSING);
+        for (const auto& event : runtime.CaptureMailboxEvents(edge.Hint(), edge.NodeId())) {
+            UNIT_ASSERT(event->GetTypeRewrite() != TEvKqpBuffer::TEvResult::EventType);
+            UNIT_ASSERT(event->GetTypeRewrite() != TEvKqpBuffer::TEvError::EventType);
+        }
+        if (retryTimer) {
+            // Neither the last ACK nor the flush/commit may bypass the retry delay.
+            UNIT_ASSERT(runtime.CaptureMailboxEvents(scheme.Hint(), scheme.NodeId()).empty());
+            resolve = runtime.GrabEdgeEvent<TResolve>(scheme, TDuration::Seconds(2));
+            UNIT_ASSERT(resolve);
+        }
+        replyToResolve(true);
+        if (readCommitted) {
+            UNIT_ASSERT(runtime.GrabEdgeEvent<TEvKqpBuffer::TEvResult>(edge));
+            commit();
+        }
+        if (readCommitted && transferLocks) {
+            resolve = runtime.GrabEdgeEvent<TResolve>(scheme);
+            UNIT_ASSERT(resolve);
+            replyToResolve(true);
+        }
+        auto commitWrite = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipe);
+        UNIT_ASSERT(commitWrite);
+        const auto& locks = static_cast<const TWrite&>(*commitWrite->Get()->Ev).Record.GetLocks();
+        UNIT_ASSERT(locks.GetOp() == NKikimrDataEvents::TKqpLocks::Commit);
+        UNIT_ASSERT_VALUES_EQUAL(locks.LocksSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(locks.GetLocks(0).GetLockId(), lock.GetLockId());
+        runtime.Send(new IEventHandle(commitWrite->Sender, pipe,
+            TResult::BuildCompleted(ShardId, 99).release(), 0, commitWrite->Cookie));
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvKqpBuffer::TEvResult>(edge));
+        UNIT_ASSERT(manager->IsTxFinished());
+        runtime.Send(owner, edge, new TEvents::TEvPoison());
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
+    }
+
+    Y_UNIT_TEST_TWIN(CommitWaitsForWriteResolve, RetryTimer) {
+        CheckWriteResolveBeforeCommit(EWriteResolveOrder::CommitAfterAck, RetryTimer, /*transferLocks=*/false);
+    }
+
+    Y_UNIT_TEST_TWIN(CommitDuringWriteResolveKeepsOriginalAck, RetryTimer) {
+        CheckWriteResolveBeforeCommit(EWriteResolveOrder::CommitBeforeAck, RetryTimer, /*transferLocks=*/false);
+    }
+
+    Y_UNIT_TEST_TWIN(ReadCommittedFlushWaitsForWriteResolve, RetryTimer) {
+        CheckWriteResolveBeforeCommit(EWriteResolveOrder::FlushBeforeResolve, RetryTimer, /*transferLocks=*/true);
+    }
+
+    Y_UNIT_TEST_TWIN(ReadCommittedFlushDuringWriteResolveWithoutLockTransfer, RetryTimer) {
+        CheckWriteResolveBeforeCommit(EWriteResolveOrder::FlushDuringResolve, RetryTimer, /*transferLocks=*/false);
+    }
+
     enum class EResolveOutcome {
         Rollback,
         LateBootstrap,
@@ -559,26 +1146,8 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
             UNIT_ASSERT(manager->AddLock(ShardId, readLock));
         }
 
-        auto alloc = std::make_shared<TScopedAlloc>(__LOCATION__);
-        alloc->Release();
-        auto counters = MakeIntrusive<TKqpCounters>(MakeIntrusive<NMonitoring::TDynamicCounters>());
-        TActorId writer;
-        runtime.Register(new TBufferWriterBootstrap({
-            .SessionActorId = edge,
-            .TxManager = manager,
-            .Counters = counters,
-            .TxProxyMon = counters->TxProxyMon,
-            .Alloc = alloc,
-        }, writer));
-        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
-
-        auto settings = MakeSettings(ETableKind::Row);
-        ActorIdToProto(writer, settings.MutableBufferActorId());
-        settings.SetInconsistentTx(false);
-        settings.SetLockTxId(17);
-        settings.SetLockNodeId(runtime.GetNodeId());
-        settings.SetLockMode(NKikimrDataEvents::PESSIMISTIC_NONE);
-        settings.SetDisablePessimisticLocks(true);
+        const auto writer = StartBufferWriter(runtime, edge, manager);
+        auto settings = MakeBufferSinkSettings(runtime, writer, manager->GetIsolationLevel());
         TCallbacks callbacks;
         const auto owner = runtime.Register(new TSinkOwner(callbacks, settings));
         runtime.SimulateSleep(TDuration::MilliSeconds(1));
@@ -1010,6 +1579,251 @@ Y_UNIT_TEST_SUITE(KqpLockLogging) {
         UNIT_ASSERT_VALUES_EQUAL(
             FormatLocksForLog(result.GetTxLocks()),
             result.GetTxLocks(0).ShortDebugString() + result.GetTxLocks(1).ShortDebugString());
+    }
+}
+
+Y_UNIT_TEST_SUITE(KqpBufferWrite) {
+    using TCookies = TWriteTasksPlanner::TCookies;
+
+    Y_UNIT_TEST(SerialWritersAndIndependentTable) {
+        TWriteTasksPlanner planner;
+        TCookies cookies;
+        const TPathId a(1, 1), b(1, 2);
+        constexpr size_t count = 2000;
+        for (size_t i = 1; i < count; ++i) {
+            planner.AddTask(i, 1, i, {a});
+        }
+        planner.AddTask(count, 1, count, {b});
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT(cookies.empty());
+        planner.AddTask(0, 1, 0, {a});
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT_EQUAL(cookies, (TCookies{0, count}));
+        for (size_t i = 1; i < count; ++i) {
+            planner.ReleaseTask(i - 1);
+            planner.StartUnblockedTasks(cookies);
+            UNIT_ASSERT_EQUAL(cookies, (TCookies{i}));
+        }
+        planner.ReleaseTask(count - 1);
+        UNIT_ASSERT(!planner.GetPathOwner(a));
+        UNIT_ASSERT_VALUES_EQUAL(planner.GetPathOwner(b).value(), count);
+        planner.ReleaseTask(count);
+        UNIT_ASSERT(!planner.GetPathOwner(b));
+    }
+
+    Y_UNIT_TEST(IndependentWritersResumeOnlyOnTheirOwnReply) {
+        TWriteTasksPlanner planner;
+        TCookies cookies;
+        constexpr ui64 count = 256;
+        for (ui64 i = 0; i < count; ++i) {
+            planner.AddTask(i, 1, i, {TPathId(1, i + 1)});
+        }
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT_VALUES_EQUAL(cookies.size(), count);
+        for (ui64 i = 0; i < count; ++i) {
+            planner.TakeReadyTasks(planner.GetPathOwner(TPathId(1, i + 1)), false, cookies);
+            UNIT_ASSERT_EQUAL(cookies, (TCookies{i}));
+            planner.ReleaseTask(i);
+        }
+        planner.ResetPriorities();
+    }
+
+    Y_UNIT_TEST(MemoryPressureWakesOnlyTasksWithBufferedInput) {
+        TWriteTasksPlanner planner;
+        TCookies cookies;
+        const TPathId a(1, 1), b(1, 2), c(1, 3);
+        planner.AddTask(0, 1, 0, {a});
+        planner.AddTask(1, 1, 1, {b});
+        planner.AddTask(2, 1, 2, {c});
+        planner.AddTask(3, 1, 3, {a});
+        planner.StartUnblockedTasks(cookies);
+        planner.MarkTaskBuffered(0);
+        planner.MarkTaskBuffered(1);
+        // A producer can send to the blocked fourth task. Its input waits for the path.
+        planner.TakeReadyTasks(3, false, cookies);
+        UNIT_ASSERT(cookies.empty());
+        planner.TakeReadyTasks(0, true, cookies);
+        UNIT_ASSERT_EQUAL(cookies, (TCookies{0, 1}));
+        planner.TakeReadyTasks(std::nullopt, true, cookies);
+        UNIT_ASSERT(cookies.empty());
+        planner.ReleaseTask(0);
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT_EQUAL(cookies, (TCookies{3}));
+    }
+
+    Y_UNIT_TEST(AlternatingIndexesWakeOnlyTheNextTableWriter) {
+        TWriteTasksPlanner planner;
+        TCookies cookies;
+        const TPathId table(1, 1), indexA(1, 2), indexB(1, 3);
+        constexpr ui64 count = 128;
+        for (ui64 i = 0; i < count; ++i) {
+            planner.AddTask(i, 1, i, {table, i % 2 == 0 ? indexA : indexB});
+        }
+        for (ui64 i = count; i < 2 * count; ++i) {
+            planner.AddTask(i, 1, i, {table, indexA, indexB});
+        }
+
+        UNIT_ASSERT_VALUES_EQUAL(planner.StartUnblockedTasks(cookies), 2 * count);
+        UNIT_ASSERT_EQUAL(cookies, (TCookies{0}));
+        for (ui64 i = 1; i < 2 * count; ++i) {
+            planner.ReleaseTask(i - 1);
+            // Starting the next writer must not revisit the tail waiting for the table.
+            UNIT_ASSERT_VALUES_EQUAL(planner.StartUnblockedTasks(cookies), 1);
+            UNIT_ASSERT_EQUAL(cookies, (TCookies{i}));
+        }
+        planner.ReleaseTask(2 * count - 1);
+        planner.ResetPriorities();
+    }
+
+    Y_UNIT_TEST(MultiPathWriterWaitsForBothPaths) {
+        TWriteTasksPlanner planner;
+        TCookies cookies;
+        const TPathId a(1, 1), b(1, 2);
+        planner.AddTask(0, 1, 0, {b});
+        planner.AddTask(1, 1, 1, {a, b});
+        planner.AddTask(2, 1, 2, {a});
+        // A task blocked on B leaves A available until it can acquire both paths.
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT_EQUAL(cookies, (TCookies{0, 2}));
+        planner.ReleaseTask(0);
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT(cookies.empty());
+        planner.ReleaseTask(2);
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT_EQUAL(cookies, (TCookies{1}));
+        planner.ReleaseTask(1);
+        planner.AddTask(3, 2, 0, {a});
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT_EQUAL(cookies, (TCookies{3}));
+    }
+
+    Y_UNIT_TEST(FreePathWakesNextWaiter) {
+        TWriteTasksPlanner planner;
+        TCookies cookies;
+        const TPathId a(1, 1), b(1, 2);
+        planner.AddTask(0, 1, 0, {a});
+        planner.AddTask(1, 1, 1, {b});
+        planner.AddTask(2, 1, 2, {a, b});
+        planner.AddTask(3, 1, 3, {a});
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT_EQUAL(cookies, (TCookies{0, 1}));
+
+        planner.ReleaseTask(0);
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT_EQUAL(cookies, (TCookies{3}));
+
+        planner.ReleaseTask(1);
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT(cookies.empty());
+        planner.ReleaseTask(3);
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT_EQUAL(cookies, (TCookies{2}));
+        planner.ReleaseTask(2);
+    }
+
+    Y_UNIT_TEST(WideWriterRechecksPathsAcquiredWhileWaiting) {
+        TWriteTasksPlanner planner;
+        TCookies cookies;
+        TWriteTasksPlanner::TPaths paths;
+        constexpr ui64 count = 128;
+        for (ui64 i = 0; i < count; ++i) {
+            paths.emplace_back(1, i + 1);
+            planner.AddTask(i, 1, i, {paths.back()});
+        }
+        planner.AddTask(count, 1, count, paths);
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT_VALUES_EQUAL(cookies.size(), count);
+        for (ui64 i = 0; i + 1 < count; ++i) {
+            planner.ReleaseTask(i);
+            planner.StartUnblockedTasks(cookies);
+            UNIT_ASSERT(cookies.empty());
+        }
+        // The wide writer saw the first path free, then slept on the remaining ones.
+        planner.AddTask(count + 1, 1, count + 1, {paths.front()});
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT_EQUAL(cookies, (TCookies{count + 1}));
+        planner.ReleaseTask(count - 1);
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT(cookies.empty());
+        planner.ReleaseTask(count + 1);
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT_EQUAL(cookies, (TCookies{count}));
+        planner.ReleaseTask(count);
+        planner.ResetPriorities();
+    }
+
+    Y_UNIT_TEST(NextExecutorCanArriveOutOfOrderBeforePreviousTasksFinish) {
+        TWriteTasksPlanner planner;
+        TCookies cookies;
+        const TPathId table(1, 1);
+        planner.AddTask(0, 17, 0, {table});
+        planner.AddTask(1, 17, 1, {table});
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT_EQUAL(cookies, (TCookies{0}));
+
+        // The second executor registers its last sink first. Its priorities must
+        // neither collide with the old waiters nor jump ahead of its own first sink.
+        planner.AddTask(3, 23, 1, {table});
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT(cookies.empty());
+        planner.AddTask(2, 23, 0, {table});
+        planner.StartUnblockedTasks(cookies);
+        for (ui64 i = 1; i < 4; ++i) {
+            planner.ReleaseTask(i - 1);
+            planner.StartUnblockedTasks(cookies);
+            UNIT_ASSERT_EQUAL(cookies, (TCookies{i}));
+        }
+        planner.ReleaseTask(3);
+        planner.ResetPriorities();
+    }
+
+    Y_UNIT_TEST(ResetPrioritiesWaitsForFirstSinkOfNextGraph) {
+        TWriteTasksPlanner planner;
+        TCookies cookies;
+        const TPathId a(1, 1);
+        planner.AddTask(0, 1, 0, {a});
+        planner.AddTask(1, 1, 1, {a});
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT_EQUAL(cookies, (TCookies{0}));
+        planner.ReleaseTask(0);
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT_EQUAL(cookies, (TCookies{1}));
+        planner.ReleaseTask(1);
+
+        planner.ResetPriorities();
+        planner.AddTask(2, 2, 1, {a});
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT(cookies.empty());
+        planner.AddTask(3, 2, 0, {a});
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT_EQUAL(cookies, (TCookies{3}));
+        planner.ReleaseTask(3);
+        planner.StartUnblockedTasks(cookies);
+        UNIT_ASSERT_EQUAL(cookies, (TCookies{2}));
+    }
+
+    Y_UNIT_TEST(MergeExistingWriteStats) {
+        NYql::NDqProto::TDqTaskStats result;
+        auto* table = result.AddTables();
+        table->SetTablePath("/A");
+        table->SetWriteRows(2);
+        NKqpProto::TKqpTaskExtraStats extra;
+        extra.MutableLockStats()->AddBreakerQuerySpanIds(17);
+        result.MutableExtra()->PackFrom(extra);
+
+        TWriteStatsAccumulator stats(result);
+        stats.Table("/A").SetReadRows(3);
+        stats.Table("/B").SetWriteRows(1);
+        stats.LockStats().SetBrokenAsVictim(1);
+        stats.Finish();
+
+        UNIT_ASSERT_VALUES_EQUAL(result.TablesSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetTables(0).GetWriteRows(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetTables(0).GetReadRows(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetTables(1).GetTablePath(), "/B");
+        UNIT_ASSERT(result.GetExtra().UnpackTo(&extra));
+        UNIT_ASSERT_VALUES_EQUAL(extra.GetLockStats().GetBrokenAsVictim(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(extra.GetLockStats().GetBreakerQuerySpanIds(0), 17);
     }
 }
 

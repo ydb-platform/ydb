@@ -82,7 +82,7 @@ void THandlerSessionCreateYandex::HandleCreateSession(TEvPrivate::TEvCreateSessi
 }
 
 void THandlerSessionCreateYandex::HandleError(TEvPrivate::TEvErrorResponse::TPtr event) {
-    YDB_LOG_DEBUG("",
+    YDB_LOG_DEBUG("SessionService.Create() failed",
         {"logPrefix", GetLogPrefix()},
         {"status", event->Get()->Status});
     if (event->Get()->Status == "400") {

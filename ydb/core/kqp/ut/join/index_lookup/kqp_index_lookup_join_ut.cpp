@@ -374,6 +374,91 @@ Y_UNIT_TEST(Left) {
         ])", 2);
 }
 
+Y_UNIT_TEST(LeftAnyJoinPointLookup) {
+    auto settings = TKikimrSettings();
+    TKikimrRunner kikimr(settings);
+    auto db = kikimr.GetTableClient();
+    auto session = db.CreateSession().GetValueSync().GetSession();
+
+    UNIT_ASSERT(session.ExecuteSchemeQuery(R"(
+        CREATE TABLE `/Root/AnyLeft` (
+            Id Int32,
+            Payload String,
+            PRIMARY KEY (Id)
+        );
+        CREATE TABLE `/Root/AnyRight` (
+            Id Int32,
+            Seq Int32,
+            Payload String,
+            PRIMARY KEY (Id, Seq)
+        );
+    )").GetValueSync().IsSuccess());
+
+    UNIT_ASSERT(session.ExecuteDataQuery(R"(
+        REPLACE INTO `/Root/AnyLeft` (Id, Payload) VALUES
+            (1, "L1"),
+            (2, "L2"),
+            (3, "L3");
+        REPLACE INTO `/Root/AnyRight` (Id, Seq, Payload) VALUES
+            (1, 1, "A"),
+            (1, 2, "B"),
+            (2, 1, "C");
+    )", TTxControl::BeginTx().CommitTx()).GetValueSync().IsSuccess());
+
+    const TString query = R"(
+        SELECT l.Id, l.Payload, r.Seq, r.Payload
+        FROM `/Root/AnyLeft` AS l
+        LEFT JOIN ANY `/Root/AnyRight` AS r
+            ON l.Id = r.Id
+        ORDER BY l.Id
+    )";
+
+    // The first row of each Id prefix, in primary key order. Id 3 has no match.
+    const TString answer = R"([
+        [[1];["L1"];[1];["A"]];
+        [[2];["L2"];[1];["C"]];
+        [[3];["L3"];#;#]
+    ])";
+
+    auto assertPlan = [](const TString& ast) {
+        Cerr << ast << Endl;
+        UNIT_ASSERT_C(ast.Contains("KqpIndexLookupJoin"), ast);
+        UNIT_ASSERT_C(ast.Contains("LookupAny"), ast);
+        UNIT_ASSERT_C(!ast.Contains("PartitionsByKeys"), ast);
+        UNIT_ASSERT_C(!ast.Contains("MapJoinCore"), ast);
+    };
+
+    {
+        auto queryClient = kikimr.GetQueryClient();
+        auto querySession = queryClient.GetSession().GetValueSync().GetSession();
+        NYdb::NQuery::TExecuteQuerySettings execSettings;
+        execSettings.StatsMode(NQuery::EStatsMode::Full);
+        auto result = querySession.ExecuteQuery(
+            Q_(query),
+            NYdb::NQuery::TTxControl::BeginTx().CommitTx(),
+            execSettings).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+        UNIT_ASSERT_C(result.GetStats(), "Expected stats");
+        UNIT_ASSERT_C(result.GetStats()->GetAst(), "Expected AST");
+        assertPlan(TString(*result.GetStats()->GetAst()));
+        CompareYson(answer, FormatResultSetYson(result.GetResultSet(0)));
+    }
+
+    {
+        TExecDataQuerySettings execSettings;
+        execSettings.CollectQueryStats(ECollectQueryStatsMode::Full);
+        auto result = session.ExecuteDataQuery(
+            Q_(query),
+            TTxControl::BeginTx().CommitTx(),
+            execSettings).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT_C(result.GetStats(), "Expected stats");
+        UNIT_ASSERT_C(result.GetStats()->GetAst(), "Expected AST");
+        assertPlan(TString(*result.GetStats()->GetAst()));
+        CompareYson(answer, FormatResultSetYson(result.GetResultSet(0)));
+    }
+}
+
 Y_UNIT_TEST(LeftOnly) {
     Test(
         R"(

@@ -90,19 +90,12 @@ struct TVDiskDelayEmulator {
     }
 
     TDuration GetMsgDelay(ui32 vdiskNodeId) {
-        TDiskDelay& delay = DefaultDelay;
-        auto it = DelayByNode.find(vdiskNodeId);
-        if (it == DelayByNode.end()) {
-            if (!DelayByResponseOrder.empty()) {
-                delay = DelayByResponseOrder.front();
-                DelayByResponseOrder.pop_front();
-            }
-            DelayByNode[vdiskNodeId] = delay;
-        } else {
-            delay = it->second;
+        auto [it, inserted] = DelayByNode.try_emplace(vdiskNodeId,
+                DelayByResponseOrder.empty() ? DefaultDelay : DelayByResponseOrder.front());
+        if (inserted && !DelayByResponseOrder.empty()) {
+            DelayByResponseOrder.pop_front();
         }
-        TDuration rand = delay.GetRandom();
-        return rand;
+        return it->second.GetRandom();
     }
 
     TDuration DelayMsg(std::unique_ptr<IEventHandle>& ev) {

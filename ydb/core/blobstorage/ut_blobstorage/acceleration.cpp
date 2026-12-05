@@ -10,6 +10,33 @@
 
 #define Ctest Cnull
 
+Y_UNIT_TEST_SUITE(VDiskDelayEmulator) {
+    Y_UNIT_TEST(DelayByNodePreservesDefault) {
+        TVDiskDelayEmulator emulator(nullptr);
+        const auto fallback = TDuration::Seconds(2);
+        const auto slow = TDuration::Seconds(8);
+        emulator.DefaultDelay = fallback;
+        emulator.DelayByNode[1] = slow;
+
+        UNIT_ASSERT_VALUES_EQUAL(emulator.GetMsgDelay(1), slow);
+        UNIT_ASSERT_VALUES_EQUAL(emulator.GetMsgDelay(2), fallback);
+    }
+
+    Y_UNIT_TEST(DelayByResponseOrderPreservesDefault) {
+        TVDiskDelayEmulator emulator(nullptr);
+        const auto fallback = TDuration::Seconds(2);
+        const auto first = TDuration::Seconds(8);
+        const auto second = TDuration::Seconds(4);
+        emulator.DefaultDelay = fallback;
+        emulator.SetDelayByResponseOrder({first, second});
+
+        UNIT_ASSERT_VALUES_EQUAL(emulator.GetMsgDelay(1), first);
+        UNIT_ASSERT_VALUES_EQUAL(emulator.GetMsgDelay(1), first);
+        UNIT_ASSERT_VALUES_EQUAL(emulator.GetMsgDelay(2), second);
+        UNIT_ASSERT_VALUES_EQUAL(emulator.GetMsgDelay(3), fallback);
+    }
+}
+
 Y_UNIT_TEST_SUITE(Acceleration) {
 
     struct TestCtx {

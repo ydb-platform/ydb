@@ -135,6 +135,8 @@ message TRemoteSnapshots {
     optional uint64 BorderStep = 2;
     optional uint64 BorderTxId = 3;
     repeated TNodeRemoteSnapshotCollectionInfo NodesCollectionInfo = 4;
+    optional bool Complete = 5 [default = true];
+    optional uint64 Generation = 6;
 }
 
 message TPropagationTree {

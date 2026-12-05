@@ -1535,8 +1535,7 @@ Y_UNIT_TEST_SUITE(SnapshotsMonPage) {
             TVector<TRemoteSnapshotInfo> remoteSnapshots;
             remoteSnapshots.emplace_back(TRowVersion(7'500'000, 4), remoteSessionActor, tables);
             THashMap<ui32, TInstant> nodeIdToCollectionTime{{remoteSessionActor.NodeId(), now - TDuration::Seconds(5)}};
-            remoteStorage.Init(remoteSnapshots, nodeIdToCollectionTime);
-            remoteStorage.UpdateBorder(border);
+            remoteStorage.Init(remoteSnapshots, nodeIdToCollectionTime, true, border, 1);
         }
 
         {

@@ -34,6 +34,7 @@ message TSchemeLimits {
     optional uint64 MaxImports = 17;
 
     optional uint64 MaxColumnTableColumns = 18;
+    optional uint64 MaxTiers = 19; // Read-only. Inherited when a subdomain is created.
 }
 
 message TSubDomainSettings {

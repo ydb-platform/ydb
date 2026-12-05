@@ -1,10 +1,14 @@
 #include "generated_column.h"
+#include "generated_column_collection_rewrites.h"
+#include "generated_column_projections.h"
+#include "row_expression_determinism.h"
 #include "yql_kikimr_provider_impl.h"
 #include "yql_kikimr_settings.h"
 #include "yql_kikimr_type_ann_pg.h"
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/kqp/common/pg_policy/pg_policy.h>
+#include <ydb/core/kqp/query_data/kqp_query_data.h>
 
 #include <ydb/core/base/fulltext.h>
 #include <ydb/public/lib/scheme_types/scheme_type_id.h>
@@ -17,6 +21,7 @@
 #include <ydb/library/yql/dq/type_ann/dq_type_ann.h>
 #include <ydb/services/metadata/optimization/abstract.h>
 
+#include <yql/essentials/core/type_ann/type_ann_core.h>
 #include <yql/essentials/core/type_ann/type_ann_expr.h>
 #include <yql/essentials/core/type_ann/type_ann_impl.h>
 #include <yql/essentials/core/type_ann/type_ann_list.h>
@@ -30,6 +35,7 @@
 #include <library/cpp/containers/absl/flat_hash_set.h>
 
 #include <util/generic/is_in.h>
+#include <util/generic/scope.h>
 
 #include <algorithm>
 #include <functional>
@@ -275,6 +281,73 @@ TColumnExpressionBatch CollectDefaultExpressions(const TKikimrTableDescription& 
     return batch;
 }
 
+class TGeneratedColumnTypeAnnotation final : public IGraphTransformer {
+public:
+    TGeneratedColumnTypeAnnotation(TAutoPtr<IGraphTransformer> inner, TRowExpressionTypeChecks& checks,
+        TTypeAnnotationContext& types, TStringBuf columnName)
+        : Inner(std::move(inner))
+        , Checks(checks)
+        , Types(types)
+        , ColumnName(columnName)
+    {}
+
+    TStatus Transform(TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) override {
+        output = input;
+        if (const auto status = Checks.Annotate(*input, output, ctx, Types, ColumnName)) {
+            return *status;
+        }
+        if (const auto status = AnnotateGeneratedColumnProjection(*input, output, ctx)) {
+            return *status;
+        }
+        return Inner->Transform(std::move(input), output, ctx);
+    }
+
+    NThreading::TFuture<void> GetAsyncFuture(const TExprNode& input) override {
+        return Inner->GetAsyncFuture(input);
+    }
+
+    TStatus ApplyAsyncChanges(TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) override {
+        return Inner->ApplyAsyncChanges(std::move(input), output, ctx);
+    }
+
+    void Rewind() override {
+        Inner->Rewind();
+    }
+
+private:
+    TAutoPtr<IGraphTransformer> Inner;
+    TRowExpressionTypeChecks& Checks;
+    TTypeAnnotationContext& Types;
+    TStringBuf ColumnName;
+};
+
+bool AnnotateGeneratedColumn(TExprNode::TPtr& lambda, TExprContext& ctx, TTypeAnnotationContext& typeCtx,
+    bool disablePgCompatibility, TRowExpressionTypeChecks* typeChecks = nullptr, TStringBuf columnName = {})
+{
+    const auto previousMode = typeCtx.GetDecimalConversionMode();
+    typeCtx.UpdateDecimalConversionMode(EDecimalConversionMode::WithCommonTypeFixup);
+    Y_DEFER {
+        typeCtx.UpdateDecimalConversionMode(previousMode);
+    };
+
+    const bool hasProjections = !!FindNode(lambda, [](const TExprNode::TPtr& node) {
+        return IsGeneratedColumnProjection(*node);
+    });
+    if (!hasProjections && (!typeChecks || !typeChecks->NeedsAnnotation())) {
+        return NKikimr::NKqp::InstantAnnotateKqpTypes(lambda, ctx, typeCtx, disablePgCompatibility);
+    }
+
+    TRowExpressionTypeChecks emptyChecks;
+    auto& checks = typeChecks ? *typeChecks : emptyChecks;
+    auto callableFactory = NKikimr::NKqp::CreateKqpTypeAnnCallableFactory(typeCtx, disablePgCompatibility);
+    auto factory = [&]() -> TAutoPtr<IGraphTransformer> {
+        auto inner = callableFactory ? callableFactory() : CreateExtCallableTypeAnnotationTransformer(typeCtx);
+        return new TGeneratedColumnTypeAnnotation(std::move(inner), checks, typeCtx, columnName);
+    };
+
+    return NKikimr::NKqp::InstantAnnotateKqpTypes(lambda, ctx, typeCtx, factory);
+}
+
 IGraphTransformer::TStatus CoerceColumnLambdaToColumnType(TExprNode::TPtr& lambda, const TTypeAnnotationNode* rowType,
     const TTypeAnnotationNode& columnType, const TKikimrColumnMetadata& column, TExprContext& ctx,
     TTypeAnnotationContext& typeCtx, bool disablePgCompatibility)
@@ -283,12 +356,23 @@ IGraphTransformer::TStatus CoerceColumnLambdaToColumnType(TExprNode::TPtr& lambd
         return IGraphTransformer::TStatus::Ok;
     }
 
-    // Annotate a copy so the stored lambda is left as-is (and un-annotated) when no rewrite is needed
+    const bool generated = column.DefaultExpression->IsGenerated();
+    if (generated) {
+        ctx.IssueManager.Mute(true);
+    }
+    Y_DEFER {
+        if (generated) {
+            ctx.IssueManager.Unmute();
+        }
+    };
+
     auto probe = ctx.DeepCopyLambda(*lambda);
     if (!UpdateLambdaAllArgumentsTypes(probe, {rowType}, ctx)) {
         return IGraphTransformer::TStatus::Error;
     }
-    if (!NKikimr::NKqp::InstantAnnotateKqpTypes(probe, ctx, typeCtx, disablePgCompatibility) || !probe->GetTypeAnn()) {
+    const bool annotated = generated ? AnnotateGeneratedColumn(probe, ctx, typeCtx, disablePgCompatibility)
+        : NKikimr::NKqp::InstantAnnotateKqpTypes(probe, ctx, typeCtx, disablePgCompatibility);
+    if (!annotated || !probe->GetTypeAnn()) {
         ctx.AddError(TIssue(ctx.GetPosition(lambda->Pos()), TStringBuilder()
             << ColumnExpressionSubject(column) << " has no inferred type"));
         return IGraphTransformer::TStatus::Error;
@@ -296,9 +380,11 @@ IGraphTransformer::TStatus CoerceColumnLambdaToColumnType(TExprNode::TPtr& lambd
 
     // DEFAULT values are inserted directly into the write row and must match its optionality.
     // Keep the existing GENERATED coercion, whose consumers handle the optional wrapper.
-    const bool generated = column.DefaultExpression->IsGenerated();
     if (IsSameAnnotation(generated ? RemoveOptionality(columnType) : columnType,
             generated ? RemoveOptionality(*probe->GetTypeAnn()) : *probe->GetTypeAnn())) {
+        if (generated) {
+            lambda = std::move(probe);
+        }
         return IGraphTransformer::TStatus::Ok;
     }
 
@@ -311,6 +397,8 @@ IGraphTransformer::TStatus CoerceColumnLambdaToColumnType(TExprNode::TPtr& lambd
 
     if (converted != probe->TailPtr()) {
         lambda = ctx.NewLambda(probe->Pos(), probe->HeadPtr(), std::move(converted));
+    } else if (generated) {
+        lambda = std::move(probe);
     }
 
     return IGraphTransformer::TStatus::Ok;
@@ -333,6 +421,10 @@ IGraphTransformer::TStatus PrepareAndStoreGeneratedLambdas(TKikimrTableDescripti
             if (status != IGraphTransformer::TStatus::Ok) {
                 return status;
             }
+        }
+
+        if (auto status = StabilizeGeneratedColumnCollections(lambda, ctx); status == IGraphTransformer::TStatus::Error) {
+            return status;
         }
 
         table.DefaultExpressionLambdas.emplace(batch.ColumnNames[i], std::move(lambda));
@@ -362,9 +454,37 @@ IGraphTransformer::TStatus CompileGeneratedLambdas(TKikimrTableDescription& tabl
     return PrepareAndStoreGeneratedLambdas(table, batch, *lambdas, sessionCtx, typeCtx, ctx);
 }
 
+bool CheckResolvedGeneratedExpression(const TExprNode& body, TStringBuf columnName, TExprContext& ctx,
+    const TTypeAnnotationContext& typeCtx, const NKikimr::NMiniKQL::IFunctionRegistry* registry)
+{
+    const auto finding = CheckResolvedRowExpression(body, &typeCtx, registry);
+    return ReportGeneratedColumnDeterminism(finding, columnName, ctx);
+}
+
+const TTypeAnnotationNode* AnnotateGeneratedColumnConversion(const TExprNode& lambda, TExprNode::TPtr body,
+    TStringBuf columnName, TExprContext& ctx, TTypeAnnotationContext& typeCtx, bool disablePgCompatibility,
+    const NKikimr::NMiniKQL::IFunctionRegistry* registry)
+{
+    auto converted = ctx.DeepCopyLambda(lambda, std::move(body));
+    const auto* rowType = lambda.Head().Head().GetTypeAnn().Get();
+    if (!UpdateLambdaAllArgumentsTypes(converted, {rowType}, ctx)
+        || !AnnotateGeneratedColumn(converted, ctx, typeCtx, disablePgCompatibility)
+        || !converted->GetTypeAnn())
+    {
+        return nullptr;
+    }
+
+    if (!CheckResolvedGeneratedExpression(converted->Tail(), columnName, ctx, typeCtx, registry)) {
+        return nullptr;
+    }
+
+    return converted->GetTypeAnn().Get();
+}
+
 IGraphTransformer::TStatus ValidateColumnExprType(const TKikimrColumnMetadata& column,
     const TTypeAnnotationNode& columnType, const TExprNode& lambda, TExprContext& ctx,
-    const TTypeAnnotationContext& typeCtx)
+    TTypeAnnotationContext& typeCtx, bool disablePgCompatibility,
+    const NKikimr::NMiniKQL::IFunctionRegistry* registry = nullptr)
 {
     const bool generated = column.DefaultExpression->IsGenerated();
     const TTypeAnnotationNode* exprType = lambda.GetTypeAnn();
@@ -389,6 +509,14 @@ IGraphTransformer::TStatus ValidateColumnExprType(const TKikimrColumnMetadata& c
         if (status == IGraphTransformer::TStatus::Error) {
             ctx.AddError(TIssue(ctx.GetPosition(lambda.Pos()), typeMismatch()));
             return IGraphTransformer::TStatus::Error;
+        }
+
+        if (generated && scratch != lambda.TailPtr()) {
+            exprType = AnnotateGeneratedColumnConversion(lambda, std::move(scratch), column.Name, ctx, typeCtx,
+                disablePgCompatibility, registry);
+            if (!exprType) {
+                return IGraphTransformer::TStatus::Error;
+            }
         }
     }
 
@@ -417,7 +545,7 @@ IGraphTransformer::TStatus PrepareDefaultColumnLambda(const TKikimrColumnMetadat
     {
         return IGraphTransformer::TStatus::Error;
     }
-    if (auto status = ValidateColumnExprType(column, columnType, *lambda, ctx, typeCtx);
+    if (auto status = ValidateColumnExprType(column, columnType, *lambda, ctx, typeCtx, disablePgCompatibility);
         status != IGraphTransformer::TStatus::Ok)
     {
         return status;
@@ -862,8 +990,7 @@ namespace {
         return true;
     }
 
-    // Find the SQL text captured alongside a default constraint.
-    const TExprNode* FindDefaultSourceConstraint(const TExprList& columnTuple) {
+    const TExprNode* FindColumnConstraintValue(const TExprList& columnTuple, TStringBuf name) {
         if (columnTuple.Size() <= 2) {
             return nullptr;
         }
@@ -879,14 +1006,18 @@ namespace {
         }
 
         for (const auto& item : constraintList.Cast()) {
-            if (item.Name().Value() != "defaultSource" || !item.Value().IsValid()) {
-                continue;
+            if (item.Name().Value() == name && item.Value().IsValid()) {
+                return &item.Value().Cast().Ref();
             }
+        }
 
-            const TExprNode& source = item.Value().Cast().Ref();
-            if (source.ChildrenSize() == 2 && source.Child(0)->IsAtom() && source.Child(1)->IsAtom()) {
-                return &source;
-            }
+        return nullptr;
+    }
+
+    const TExprNode* FindDefaultSourceConstraint(const TExprList& columnTuple) {
+        const auto* source = FindColumnConstraintValue(columnTuple, "defaultSource");
+        if (source && source->ChildrenSize() == 2 && source->Child(0)->IsAtom() && source->Child(1)->IsAtom()) {
+            return source;
         }
 
         return nullptr;
@@ -1027,6 +1158,13 @@ namespace {
                 return IGraphTransformer::TStatus::Error;
             }
 
+            TRowExpressionTypeChecks typeChecks;
+            const auto* registry = sessionCtx.Query().QueryData->HolderFactory().GetFunctionRegistry();
+            const auto finding = AnalyzeRowExpression(lambda->Tail(), lambda->Head().Head(), &typeCtx, &typeChecks, registry);
+            if (!ReportGeneratedColumnDeterminism(finding, columnName, ctx)) {
+                return IGraphTransformer::TStatus::Error;
+            }
+
             THashSet<TString> refs;
             CollectColumnRefs(lambda->Tail(), &lambda->Head().Head(), refs);
 
@@ -1054,14 +1192,14 @@ namespace {
             columnMeta.DefaultExpression->Dependencies.assign(refs.begin(), refs.end());
             Sort(columnMeta.DefaultExpression->Dependencies);
 
-            // Type the expression against the row struct
-            if (!UpdateLambdaAllArgumentsTypes(lambda, {rowType}, ctx)) {
+            if (!typeChecks.PrepareForAnnotation(lambda, ctx) || !UpdateLambdaAllArgumentsTypes(lambda, {rowType}, ctx)) {
                 return IGraphTransformer::TStatus::Error;
             }
 
-            // Type the expression body
-            if (!NKikimr::NKqp::InstantAnnotateKqpTypes(lambda, ctx, typeCtx,
-                sessionCtx.Config().FeatureFlags.GetDisablePgCompatibility())) {
+            const bool disablePgCompatibility = sessionCtx.Config().FeatureFlags.GetDisablePgCompatibility();
+            if (!AnnotateGeneratedColumn(lambda, ctx, typeCtx, disablePgCompatibility, &typeChecks, columnName)
+                || !ReportGeneratedColumnDeterminism(typeChecks.CheckComplete(), columnName, ctx))
+            {
                 return IGraphTransformer::TStatus::Error;
             }
 
@@ -1071,8 +1209,12 @@ namespace {
                 return IGraphTransformer::TStatus::Error;
             }
 
+            if (!CheckResolvedGeneratedExpression(lambda->Tail(), columnName, ctx, typeCtx, registry)) {
+                return IGraphTransformer::TStatus::Error;
+            }
+
             const auto* columnAnnType = columnTuple.Item(1).Ref().GetTypeAnn()->Cast<TTypeExprType>()->GetType();
-            if (auto status = ValidateColumnExprType(columnMeta, *columnAnnType, *lambda, ctx, typeCtx);
+            if (auto status = ValidateColumnExprType(columnMeta, *columnAnnType, *lambda, ctx, typeCtx, disablePgCompatibility, registry);
                 status != IGraphTransformer::TStatus::Ok)
             {
                 return status;

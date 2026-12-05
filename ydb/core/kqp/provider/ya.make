@@ -2,8 +2,12 @@ YQL_LIBRARY()
 
 SRCS(
     generated_column.cpp
+    generated_column_collection_rewrites.cpp
+    generated_column_projections.cpp
     read_attributes_utils.cpp
     rewrite_io_utils.cpp
+    row_expression_determinism.cpp
+    row_expression_udf_determinism.cpp
     sql_path_aliases.cpp
     yql_kikimr_constraints.cpp
     yql_kikimr_datasink.cpp
@@ -61,9 +65,11 @@ PEERDIR(
     ydb/services/metadata/optimization
     yql/essentials/core
     yql/essentials/core/expr_nodes
+    yql/essentials/core/langver
     yql/essentials/core/peephole_opt
     yql/essentials/core/services
     yql/essentials/core/sql_types
+    yql/essentials/core/type_ann
     yql/essentials/minikql
     yql/essentials/parser/pg_wrapper/interface
     yql/essentials/providers/common/codec

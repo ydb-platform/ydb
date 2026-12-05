@@ -711,9 +711,12 @@ void S::RegisterMetadata(auto&& registrar)
 {
     PHOENIX_REGISTER_FIELD(1, A);
 
-    registrar.template VirtualField<2>("B", [] (TThis* /*this_*/, auto& context) {
-        Load<int>(context);
-    })
+    registrar.VirtualField(
+        /*tag*/ 2,
+        "B",
+        [] (TThis* /*this_*/, auto& context) {
+            Load<int>(context);
+        })
         .BeforeVersion(RemoveB)();
 
     PHOENIX_REGISTER_FIELD(3, C,
@@ -899,9 +902,12 @@ struct S
 
 void S::RegisterMetadata(auto&& registrar)
 {
-    registrar.template VirtualField<1>("a", [] (TThis* this_, auto& context) {
-        this_->A = Load<int>(context);
-    })();
+    registrar.VirtualField(
+        /*tag*/ 1,
+        "a",
+        [] (TThis* this_, auto& context) {
+            this_->A = Load<int>(context);
+        })();
 }
 
 PHOENIX_DEFINE_TYPE(S);
@@ -935,11 +941,15 @@ struct S
 
 void S::RegisterMetadata(auto&& registrar)
 {
-    registrar.template VirtualField<1>("a", [] (TThis* this_, auto& context) {
-        this_->A = Load<int>(context);
-    }, [] (const TThis* this_, auto& context) {
-        NYT::Save(context, this_->A);
-    })();
+    registrar.VirtualField(
+        /*tag*/ 1,
+        "a",
+        [] (TThis* this_, auto& context) {
+            this_->A = Load<int>(context);
+        },
+        [] (const TThis* this_, auto& context) {
+            NYT::Save(context, this_->A);
+        })();
 }
 
 PHOENIX_DEFINE_TYPE(S);
@@ -1052,7 +1062,6 @@ public:
         return SetACount_;
     }
 
-    // Persisted as its decimal representation.
     int C = 0;
 
 private:
@@ -1065,15 +1074,26 @@ private:
 
 void TWithAccessors::RegisterMetadata(auto&& registrar)
 {
-    registrar.template PropertyField<1, &TThis::GetA, &TThis::SetA>("A")();
-    registrar.template PropertyField<2, &TThis::GetB, &TThis::SetB>("B")();
-    registrar.template PropertyField<3,
-        [] (const TThis* this_) {
-            return std::to_string(this_->C);
+    registrar.PropertyField(
+        /*tag*/ 1,
+        "A",
+        &TThis::GetA,
+        &TThis::SetA)();
+    registrar.PropertyField(
+        /*tag*/ 2,
+        "B",
+        &TThis::GetB,
+        &TThis::SetB)();
+    auto prefix = std::string("property-");
+    registrar.PropertyField(
+        /*tag*/ 3,
+        "C",
+        [prefix] (const TThis* this_) {
+            return prefix + std::to_string(this_->C);
         },
-        [] (TThis* this_, std::string value) {
-            this_->C = std::stoi(value);
-        }>("C")();
+        [prefix] (TThis* this_, std::string value) {
+            this_->C = std::stoi(value.substr(prefix.size()));
+        })();
 }
 
 PHOENIX_DEFINE_TYPE(TWithAccessors);
@@ -1113,7 +1133,7 @@ TEST(TPhoenixTest, PropertyField)
     TPlain plain;
     plain.A = 123;
     plain.B = {"x", "y"};
-    plain.C = "456";
+    plain.C = "property-456";
     EXPECT_EQ(Serialize(plain), buffer);
 
     auto s2 = Deserialize<TWithAccessors>(buffer);
@@ -1121,6 +1141,33 @@ TEST(TPhoenixTest, PropertyField)
     EXPECT_EQ(s2.GetB(), (std::vector<std::string>{"x", "y"}));
     EXPECT_EQ(s2.C, 456);
     EXPECT_EQ(s2.GetSetACount(), 1);
+}
+
+TEST(TPhoenixTest, PropertyFieldCompatLoad)
+{
+    using namespace NPropertyField;
+
+    auto typeSchema = New<TTypeSchema>();
+    typeSchema->Tag = TWithAccessors::TypeTag;
+    for (auto tag : {3, 1, 2}) {
+        auto fieldSchema = New<TFieldSchema>();
+        fieldSchema->Tag = TFieldTag(tag);
+        typeSchema->Fields.push_back(std::move(fieldSchema));
+    }
+    auto schema = New<TUniverseSchema>();
+    schema->Types.push_back(std::move(typeSchema));
+    EXPECT_TRUE(NDetail::ComputeUniverseLoadSchedule(schema));
+
+    auto buffer = MakeBuffer([] (auto& context) {
+        Save(context, std::string("property-456"));
+        Save(context, 123);
+        Save(context, std::vector<std::string>{"x", "y"});
+    });
+    auto restored = Deserialize<TWithAccessors>(buffer, /*version*/ 0, schema);
+    EXPECT_EQ(restored.GetA(), 123);
+    EXPECT_EQ(restored.GetB(), (std::vector<std::string>{"x", "y"}));
+    EXPECT_EQ(restored.C, 456);
+    EXPECT_EQ(restored.GetSetACount(), 1);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1178,18 +1225,26 @@ void S::RegisterMetadata(auto&& registrar)
         .InVersions(IsOddVersion)
         .template Serializer<TMarkedSerializer>());
 
-    registrar.template VirtualField<4>("D", [] (TThis* this_, auto& context) {
-        this_->D = Load<int>(context);
-    }, [] (const TThis* this_, auto& context) {
-        NYT::Save(context, this_->D);
-    })
+    registrar.VirtualField(
+        /*tag*/ 4,
+        "D",
+        [] (TThis* this_, auto& context) {
+            this_->D = Load<int>(context);
+        },
+        [] (const TThis* this_, auto& context) {
+            NYT::Save(context, this_->D);
+        })
         .BeforeVersion(RemoveBD)();
 
-    registrar.template VirtualField<5>("E", [] (TThis* this_, auto& context) {
-        this_->E = Load<int>(context);
-    }, [] (const TThis* this_, auto& context) {
-        NYT::Save(context, this_->E);
-    })
+    registrar.VirtualField(
+        /*tag*/ 5,
+        "E",
+        [] (TThis* this_, auto& context) {
+            this_->E = Load<int>(context);
+        },
+        [] (const TThis* this_, auto& context) {
+            NYT::Save(context, this_->E);
+        })
         .InVersions(IsOddVersion)();
 }
 
@@ -1792,7 +1847,7 @@ struct B
 
 void B::RegisterMetadata(auto&& registrar)
 {
-    registrar.template Field<1, &B::V>("v")();
+    registrar.template Field<&B::V>(/*tag*/ 1, "v")();
 }
 
 PHOENIX_DEFINE_TYPE(B);
@@ -1850,7 +1905,7 @@ struct B
 
 void B::RegisterMetadata(auto&& registrar)
 {
-    registrar.template Field<1, &B::V>("v")();
+    registrar.template Field<&B::V>(/*tag*/ 1, "v")();
     PHOENIX_REGISTER_FIELD(2, W);
 }
 

@@ -85,8 +85,8 @@ public:
         , Consumer_(consumer)
     { }
 
-    template <TFieldTag::TUnderlying TagValue, auto Member>
-    TDummyFieldRegistrar Field(TStringBuf name)
+    template <auto Member>
+    TDummyFieldRegistrar Field(TFieldTag::TUnderlying /*tag*/, TStringBuf name)
     {
         Consumer_->OnKeyedItem(name);
         using NYTree::Serialize;

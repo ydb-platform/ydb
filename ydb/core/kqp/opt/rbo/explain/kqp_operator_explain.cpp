@@ -26,6 +26,22 @@ TString FormatIds(const TRange& ids, const TInfoUnitRegistry* registry = nullptr
     return result;
 }
 
+// Pre-order search: the first KqpOlapFilter reached holds the whole filter chain (inner filters are its Input).
+const TExprNode* FindOutermostOlapFilter(const TExprNode::TPtr& node, ui32 depth = 0) {
+    if (!node || depth > 32) {
+        return nullptr;
+    }
+    if (TKqpOlapFilter::Match(node.Get())) {
+        return node.Get();
+    }
+    for (const auto& child : node->Children()) {
+        if (const auto* found = FindOutermostOlapFilter(child, depth + 1)) {
+            return found;
+        }
+    }
+    return nullptr;
+}
+
 } // namespace
 
 NJson::TJsonValue IOperator::ToJson(ui32 explainFlags, const TInfoUnitRegistry&, TExplainContext*)
@@ -113,8 +129,32 @@ NJson::TJsonValue TOpRead::ToJson(ui32 explainFlags, const TInfoUnitRegistry& re
         res["Limit"] = *limit;
     }
 
-    if (OriginalPredicate && !RangeInfo) {
-        res["Predicate"] = OriginalPredicate->ToExplainString(registry);
+    // OriginalPredicate is the pre-pushdown filter kept for statistics; show what the scan
+    // actually evaluates. Anything not pushed stays in the Filter above this read.
+    std::optional<TString> pushedPredicate;
+    if (OlapFilterLambda) {
+        if (const auto* olapFilter = FindOutermostOlapFilter(OlapFilterLambda)) {
+            THashMap<TString, TString> columnNames;
+            auto addName = [&](TInfoUnitId id) { columnNames.emplace(::ToString(id), registry.GetDisplayName(id)); };
+            for (const auto id : Columns_) {
+                addName(id);
+            }
+            if (OriginalPredicate) {
+                for (const auto id : OriginalPredicate->GetInputIUs()) {
+                    addName(id);
+                }
+            }
+            auto formatted = NOpt::FormatOlapFilter(TKqpOlapFilter(olapFilter), {.ColumnNames = &columnNames, .MarkApply = true});
+            if (!formatted.empty()) {
+                pushedPredicate = std::move(formatted);
+            }
+        }
+    }
+    if (pushedPredicate) {
+        // Own key (not "Predicate") so the CLI labels it: TableFullScan (..., OlapFilter: <pushed part>).
+        res["OlapFilter"] = *pushedPredicate;
+    } else if (OriginalPredicate && !RangeInfo) {
+        res["Predicate"] = OriginalPredicate->ToExplainString(registry, true);
     }
 
     // Build ReadColumns: for range scans, list ranged key columns first, then remaining columns.
@@ -255,7 +295,7 @@ TString TOpFilter::ToString(TExprContext& ctx, const TInfoUnitRegistry&, TExplai
 
 NJson::TJsonValue TOpFilter::ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry, TExplainContext* explain) {
     auto res = IOperator::ToJson(explainFlags, registry, explain);
-    res["Predicate"] = FilterExpr.ToExplainString(registry);
+    res["Predicate"] = FilterExpr.ToExplainString(registry, true);
     return res;
 }
 
@@ -359,7 +399,7 @@ NJson::TJsonValue TOpJoin::ToJson(ui32 explainFlags, const TInfoUnitRegistry& re
     if (!JoinFilters.empty()) {
         NJson::TJsonValue filters(NJson::EJsonValueType::JSON_ARRAY);
         for (const auto& filter : JoinFilters) {
-            filters.AppendValue(filter.ToExplainString(registry));
+            filters.AppendValue(filter.ToExplainString(registry, true));
         }
         res["Filters"] = filters;
     }
@@ -488,7 +528,7 @@ NJson::TJsonValue TOpTableLookup::ToJson(ui32 explainFlags, const TInfoUnitRegis
         result["Condition"] = condition;
     }
     if (FetchedRowFilter) {
-        result["Predicate"] = FetchedRowFilter->ToExplainString(registry);
+        result["Predicate"] = FetchedRowFilter->ToExplainString(registry, true);
     }
     return result;
 }

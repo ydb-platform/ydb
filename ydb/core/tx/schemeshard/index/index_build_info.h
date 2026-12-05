@@ -155,11 +155,13 @@ struct TIndexBuildInfo: public TSimpleRefCount<TIndexBuildInfo> {
 
     struct TColumnBuildInfo {
         TString ColumnName;
+        ui32 ColumnId = 0;
         Ydb::TypedValue DefaultFromLiteral;
         bool NotNull = false;
         TString FamilyName;
         TString DefaultFromSequence;
         bool BitReverseSequenceValue = false;
+        TMaybe<NKikimrSchemeOp::TDefaultExpressionColumnDescription> DefaultFromExpression;
 
         TColumnBuildInfo(const TString& name, const TString& serializedLiteral, bool notNull, const TString& familyName)
             : ColumnName(name)
@@ -193,8 +195,13 @@ struct TIndexBuildInfo: public TSimpleRefCount<TIndexBuildInfo> {
             return !DefaultFromSequence.empty();
         }
 
+        bool FillAlterColumnDescription(NKikimrSchemeOp::TColumnDescription& column) const;
+
         void SerializeToProto(NKikimrIndexBuilder::TColumnBuildSetting* setting, const TString& tablePath) const {
             setting->SetColumnName(ColumnName);
+            if (ColumnId) {
+                setting->SetColumnId(ColumnId);
+            }
             if (IsFromSequence()) {
                 setting->set_default_from_sequence(JoinPath({tablePath, DefaultFromSequence}));
                 setting->set_bit_reverse_sequence_value(BitReverseSequenceValue);
@@ -204,6 +211,11 @@ struct TIndexBuildInfo: public TSimpleRefCount<TIndexBuildInfo> {
             } else {
                 setting->mutable_default_from_literal()->CopyFrom(DefaultFromLiteral);
             }
+
+            if (DefaultFromExpression) {
+                *setting->mutable_default_from_expression() = *DefaultFromExpression;
+            }
+
             setting->SetNotNull(NotNull);
             setting->SetFamily(FamilyName);
         }
@@ -584,9 +596,15 @@ public:
         TString familyName = row.template GetValue<Schema::BuildColumnOperationSettings::FamilyName>();
         TString defaultFromSequence = row.template GetValueOrDefault<Schema::BuildColumnOperationSettings::DefaultFromSequence>(TString{});
         bool bitReverseSequenceValue = row.template GetValueOrDefault<Schema::BuildColumnOperationSettings::BitReverseSequenceValue>(false);
-        auto& back = BuildColumns.emplace_back(columnName, defaultFromLiteral, notNull, familyName);
-        back.DefaultFromSequence = defaultFromSequence;
-        back.BitReverseSequenceValue = bitReverseSequenceValue;
+        auto& column = BuildColumns.emplace_back(columnName, defaultFromLiteral, notNull, familyName);
+        column.ColumnId = row.template GetValueOrDefault<Schema::BuildColumnOperationSettings::BuildColumnId>();
+        column.DefaultFromSequence = defaultFromSequence;
+        column.BitReverseSequenceValue = bitReverseSequenceValue;
+
+        const auto expression = row.template GetValueOrDefault<Schema::BuildColumnOperationSettings::DefaultFromExpression>(TString{});
+        if (!expression.empty()) {
+            Y_ENSURE(column.DefaultFromExpression.ConstructInPlace().ParseFromString(expression));
+        }
     }
 
     template<class TRowSetType>
@@ -939,6 +957,10 @@ public:
 
     bool IsBuildColumns() const {
         return BuildKind == EBuildKind::BuildColumns;
+    }
+
+    bool IsBuildGeneratedColumn() const {
+        return IsBuildColumns() && BuildColumns.size() == 1 && BuildColumns.front().DefaultFromExpression;
     }
 
     bool HasFromSequenceBuildColumn() const {

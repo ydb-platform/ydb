@@ -888,6 +888,11 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                     return nullptr;
                 }
 
+                if (!defaultExpression.GetWritable() && stored && source && !col.GetIsBuildInProgress()) {
+                    errStr = "Adding a STORED GENERATED column requires a column build operation";
+                    return nullptr;
+                }
+
                 if (!stored && columnFamily && columnFamily->GetId() != 0) {
                     errStr = Sprintf("Cannot set column family for virtual generated column '%s'", colName.c_str());
                     return nullptr;

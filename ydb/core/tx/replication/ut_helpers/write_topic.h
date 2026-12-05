@@ -19,10 +19,9 @@ bool WriteTopic(const Env& env, const TString& topicPath, Message&& data, NYdb::
         .Codec(codec)
     );
 
-    const auto result = session->Write(std::move(data));
-    session->Close();
-
-    return result;
+    const bool written = session->Write(std::move(data));
+    const bool closed = session->Close();
+    return written && closed;
 }
 } // namespace NImpl
 

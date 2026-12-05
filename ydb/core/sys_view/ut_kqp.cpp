@@ -3,6 +3,9 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer.h>
+#include <ydb/core/kqp/node_service/kqp_node_service.h>
+#include <ydb/core/protos/kqp.pb.h>
+#include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/core/sys_view/common/events.h>
 #include <ydb/core/sys_view/service/sysview_service.h>
 #include <ydb/library/testlib/common/test_utils.h>
@@ -460,6 +463,53 @@ Y_UNIT_TEST_SUITE(SystemView) {
 
             NKqp::CompareYson(expected, NKqp::StreamResultToYson(it));
         }
+    }
+
+    Y_UNIT_TEST_TWIN(EmptyScanRanges, UseSource) {
+        NKqp::TKikimrSettings settings = NKqp::TKikimrSettings().SetUseRealThreads(false).SetWithSampleTables(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableKqpSysViewSourceRead(UseSource);
+        NKqp::TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetTableClient();
+        constexpr auto table = "/Root/.sys/nodes";
+
+        UNIT_ASSERT_GT(kikimr.RunCall([&] { return GetRowCount(client, table); }), 0);
+
+        bool clearedRanges = false;
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        const auto observer = runtime.AddObserver<NKqp::TEvKqpNode::TEvStartKqpTasksRequest>([&](auto& ev) {
+            // The node service forwards this request to the query manager.
+            if (clearedRanges) {
+                return;
+            }
+
+            for (auto& task : *ev->Get()->Record.MutableTasks()) {
+                if constexpr (UseSource) {
+                    for (auto& input : *task.MutableInputs()) {
+                        NKikimrKqp::TKqpSysViewSourceSettings source;
+                        if (input.HasSource() && input.GetSource().GetSettings().UnpackTo(&source)) {
+                            UNIT_ASSERT_GT(source.KeyRangesSize(), 0);
+                            source.ClearKeyRanges();
+                            input.MutableSource()->MutableSettings()->PackFrom(source);
+                            clearedRanges = true;
+                            return;
+                        }
+                    }
+                } else {
+                    NKikimrTxDataShard::TKqpTransaction::TScanTaskMeta scan;
+                    if (task.GetMeta().UnpackTo(&scan)) {
+                        UNIT_ASSERT_VALUES_EQUAL(scan.ReadsSize(), 1);
+                        UNIT_ASSERT_GT(scan.GetReads(0).KeyRangesSize(), 0);
+                        scan.MutableReads(0)->ClearKeyRanges();
+                        task.MutableMeta()->PackFrom(scan);
+                        clearedRanges = true;
+                        return;
+                    }
+                }
+            }
+        });
+
+        UNIT_ASSERT_VALUES_EQUAL(kikimr.RunCall([&] { return GetRowCount(client, table); }), 0);
+        UNIT_ASSERT(clearedRanges);
     }
 
     Y_UNIT_TEST(QueryStats) {

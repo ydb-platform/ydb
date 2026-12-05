@@ -107,11 +107,17 @@ struct TCollection {
     ui64 TotalSize;
     ui64 AliveBytes; // Include sizes of all pages presented in the PageSet (Active + Passive + InFly)
     ui64 TotalPages = 0;
+    bool SkipV1IndexPreload = false;
     THashMap<TPageOffset, TPendingRequests> PendingRequests;
     TDeque<TPageOffset> DroppedPages;
 
     void AddRequest(TRequest& request);
     void RemoveRequest(TRequest& request);
+
+    Y_FORCE_INLINE bool CanPreload(EPage type) const {
+        return type != EPage::Skip && (!SkipV1IndexPreload || type != EPage::BTreeIndex);
+    }
+
     ECacheMode GetCacheMode() {
         return InMemoryOwners ? ECacheMode::TryKeepInMemory : ECacheMode::Regular;
     }

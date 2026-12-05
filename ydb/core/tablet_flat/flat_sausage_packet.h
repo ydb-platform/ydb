@@ -5,8 +5,6 @@
 #include "flat_sausage_gut.h"
 #include "util_fmt_abort.h"
 
-#include <atomic>
-
 namespace NKikimr {
 namespace NPageCollection {
 
@@ -92,16 +90,6 @@ namespace NPageCollection {
             return Meta.Raw;
         }
 
-        bool SkipBTreeIndexV1Shadow() const noexcept override
-        {
-            return SkipBTreeIndexV1Shadow_.load(std::memory_order_relaxed);
-        }
-
-        void SetSkipBTreeIndexV1Shadow(bool v) const noexcept override
-        {
-            SkipBTreeIndexV1Shadow_.store(v, std::memory_order_relaxed);
-        }
-
         template<typename TContainer>
         void SaveAllBlobIdsTo(TContainer &vec) const
         {
@@ -116,8 +104,6 @@ namespace NPageCollection {
         const TLargeGlobId LargeGlobId;
         const TMeta Meta;
         const ui32 SkippedInMeta;
-        // Set before the collection is handed to the shared cache; read afterwards by cache actors
-        mutable std::atomic<bool> SkipBTreeIndexV1Shadow_ = false;
     };
 
     /// Page-index TPageOffset to satisfy forward cache

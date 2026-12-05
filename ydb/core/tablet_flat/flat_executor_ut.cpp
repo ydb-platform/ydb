@@ -7744,6 +7744,15 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
         env->SimulateSleep(TDuration::MilliSeconds(1));
         UNIT_ASSERT(followerExecutor);
 
+        for (const auto& [collectionId, seeds] : originalSeeds) {
+            for (const auto& seed : seeds) {
+                const auto& peer = collectionId == seed.DataCollectionId ? seed.IndexCollectionId
+                                                                         : seed.DataCollectionId;
+                const auto& peerSeeds = originalSeeds.at(peer);
+                UNIT_ASSERT(std::find(peerSeeds.begin(), peerSeeds.end(), seed) != peerSeeds.end());
+            }
+        }
+
         THashMap<TLogoBlobID, THashSet<NTable::NPage::TPageOffset>> missingPages;
         bool hasIndexPages = false;
         bool hasDataPages = false;

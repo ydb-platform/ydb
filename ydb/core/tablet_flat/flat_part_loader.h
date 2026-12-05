@@ -7,7 +7,6 @@
 #include "util_fmt_abort.h"
 #include <ydb/core/tablet_flat/protos/flat_table_part.pb.h>
 #include <ydb/core/util/pb.h>
-#include <util/generic/bitmap.h>
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 #include <util/stream/mem.h>
@@ -115,8 +114,6 @@ namespace NTable {
         virtual void ResizeCollections(ui32 count) = 0;
         virtual bool HasCollection(ui32 slot) const noexcept = 0;
         virtual const TIntrusiveConstPtr<NPageCollection::IPageCollection>& GetCollection(ui32 slot) const = 0;
-        // Apply the shared index choice with backend accounting
-        virtual void SetSkipBTreeIndexV1Shadow(ui32 slot, bool skip) = 0;
         virtual void PrepareCollection(ui32 slot, TPageCollectionComponents& components, bool outer) = 0;
         virtual void Initialize(TPartSlots slots) = 0;
         virtual TPartStore* CreatePart(TPart::TParams params, TPart::TStat stat) = 0;
@@ -273,10 +270,6 @@ namespace NTable {
                 return Collections()[slot]->PageCollection;
             }
 
-            void SetSkipBTreeIndexV1Shadow(ui32 slot, bool skip) override {
-                GetCollection(slot)->SetSkipBTreeIndexV1Shadow(skip);
-            }
-
             void PrepareCollection(ui32 slot, TPageCollectionComponents& components, bool outer) override;
             void Initialize(TPartSlots slots) override;
             TPartStore* CreatePart(TPart::TParams params, TPart::TStat stat) override;
@@ -402,7 +395,6 @@ namespace NTable {
         }
 
         // Prepare the layout from slot 0 before other collection metadata arrives
-        // Index flags are published separately through the environment
         void PrepareRoot(bool preferBTreeIndex = false);
 
         bool HasOuterCollection() const {
@@ -538,7 +530,6 @@ namespace NTable {
         }
 
         bool PrepareMetadataRoot();
-        void ApplyIndexSelection();
         void StageParseMeta();
         TFetch StageCreatePartView(bool preloadIndex);
         TFetch StageSliceBounds();
@@ -572,7 +563,6 @@ namespace NTable {
         TRowVersion MinRowVersion;
         TRowVersion MaxRowVersion;
         TPartLayout PartLayout;
-        TDynBitMap StrippedV1ShadowSlots;
         NProto::TRoot Root;
         TPartView PartView;
         THolder<IEnv> LoaderEnv;

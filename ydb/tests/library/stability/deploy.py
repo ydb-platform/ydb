@@ -129,12 +129,8 @@ class StressUtilDeployer:
                 nemesis_log = [f"Workload preparation started at {prep_time}"]
 
                 # Install services (idempotent) and wait for orchestrator health
-                self.ensure_nemesis_installed(nemesis_log)
-
-                # Disable chaos schedules for a clean start
-                self._disable_nemesis(nemesis_log)
-
-                logging.info("Nemesis services ready, chaos schedules disabled")
+                if self.ensure_nemesis_installed(nemesis_log):
+                    self._disable_nemesis(nemesis_log)
 
                 allure.attach(
                     "\n".join(nemesis_log),
@@ -505,7 +501,7 @@ class StressUtilDeployer:
             )
             with urllib.request.urlopen(req, timeout=30) as resp:
                 body = json.loads(resp.read().decode())
-                if body.get("status") == "ok":
+                if body.get("status") == "ok" and (not enabled or body.get("scheduler", {}).get("running") is True):
                     nemesis_log.append(
                         f"Schedules {'enabled' if enabled else 'disabled'} successfully: {body}"
                     )
@@ -695,8 +691,8 @@ class StressUtilDeployer:
         Updates ``self.nemesis_started`` based on the outcome.
         """
         # Step 1: install services
+        self.nemesis_started = False
         if not self._install_nemesis_services(nemesis_log):
-            self.nemesis_started = False
             cluster_issue = create_cluster_issue(
                 "nemesis_startup_failed",
                 nemesis_log[-1],
@@ -714,7 +710,6 @@ class StressUtilDeployer:
 
         # Step 2: poll /health until orchestrator is ready
         if not self._poll_health(nemesis_log):
-            self.nemesis_started = False
             error_msg = "Nemesis orchestrator did not become healthy in time"
             nemesis_log.append(error_msg)
             cluster_issue = create_cluster_issue(
@@ -972,9 +967,11 @@ class StressUtilDeployer:
                     attachment_type=allure.attachment_type.TEXT,
                 )
                 logging.info("Calling _manage_nemesis(True) to start nemesis service")
-                self._manage_nemesis(
+                nemesis_log = self._manage_nemesis(
                     True, stress_util_names, f"Delayed start after {delay_seconds}s", nemesis_log
                 )
+                if not self.nemesis_started:
+                    raise RuntimeError(nemesis_log[-1])
 
             logging.info("Nemesis started successfully after delay")
 

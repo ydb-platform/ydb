@@ -1029,6 +1029,10 @@ message TKqpFullTextSourceSettings {
             optional NKqpProto.TKqpFullTextSource.TKqpQuerySettings.TPatternQuery.EMatchMode Mode = 3;
         }
         repeated TPatternQuery PatternQueries = 5;
+        reserved 6;
+        reserved "HasEmptyQuery";
+        // Individual resolved keyword arguments when the read has more than one.
+        repeated bytes QueryArguments = 7;
     }
 
     message TIndexTable {

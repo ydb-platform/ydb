@@ -74,34 +74,6 @@ Y_UNIT_TEST_SUITE(IncorrectQueries) {
         NKikimrProto::EReplyStatus ExpectedStatus;
     };
 
-    void SendEmptyMultiPut(TEnvironmentSetup& env, TTestInfo& test, const std::vector<TBlobInfo>& blobs, NKikimrProto::EReplyStatus status,
-                           NKikimrBlobStorage::TEvVMultiPut proto) {
-
-        std::unique_ptr<IEventBase> ev(new TEvBlobStorage::TEvVMultiPut(test.Info->GetVDiskId(0),
-                                TInstant::Max(), NKikimrBlobStorage::EPutHandleClass::TabletLog, false, nullptr));
-
-        for(auto [blob, data, status] : blobs) {
-            static_cast<TEvBlobStorage::TEvVMultiPut*>(ev.get())->AddVPut(blob, TRcBuf(data), nullptr, false, false,
-                false, nullptr, NWilson::TTraceId(), false);
-        }
-
-        static_cast<TEvBlobStorage::TEvVMultiPut*>(ev.get())->Record = proto;
-
-        env.WithQueueId(test.Info->GetVDiskId(0), NKikimrBlobStorage::EVDiskQueueId::PutTabletLog, [&](TActorId queueId) {
-            test.Edge = test.Runtime->AllocateEdgeActor(queueId.NodeId(), __FILE__, __LINE__);
-            test.Runtime->Send(new IEventHandle(queueId, test.Edge, ev.release()), queueId.NodeId());
-            auto handle = test.Runtime->WaitForEdgeActorEvent({test.Edge});
-            UNIT_ASSERT_EQUAL(handle->Type, TEvBlobStorage::EvVMultiPutResult);
-            TEvBlobStorage::TEvVMultiPutResult *putResult = handle->Get<TEvBlobStorage::TEvVMultiPutResult>();
-            UNIT_ASSERT_VALUES_EQUAL(putResult->Record.GetStatus(), status);
-
-            auto results = putResult->Record.GetItems();
-            for(int i = 0; i < results.size(); ++i) {
-                UNIT_ASSERT_VALUES_EQUAL(results[i].GetStatus(), blobs[i].ExpectedStatus);
-            }
-        });
-    }
-
     void SendMultiPut(TEnvironmentSetup& env, TTestInfo& test, NKikimrProto::EReplyStatus status, const std::vector<TBlobInfo>& blobs) {
         std::unique_ptr<IEventBase> ev(new TEvBlobStorage::TEvVMultiPut(test.Info->GetVDiskInSubgroup(0, blobs[0].BlobId.Hash()),
                                 TInstant::Max(), NKikimrBlobStorage::EPutHandleClass::TabletLog, false, nullptr));
@@ -226,22 +198,6 @@ Y_UNIT_TEST_SUITE(IncorrectQueries) {
         SendGet(env, test, vdiskId, blobId, data);
     }
 
-    Y_UNIT_TEST(EmptyGetTest) {
-        return;
-        TEnvironmentSetup env(true, GetErasureTypeByString("none"));
-        TTestInfo test = InitTest(env);
-
-        constexpr ui32 size = 10;
-        TLogoBlobID blobId(1, 1, 0, 0, size, 0, 1);
-        SendPut(env, test, blobId, NKikimrProto::OK, size);
-        const TString data(size, 'a');
-        auto vdiskId = test.Info->GetVDiskId(0);
-
-        SendGet(env, test, vdiskId, blobId, data, NKikimrProto::ERROR, true);
-        SendGet(env, test, vdiskId, blobId, data, NKikimrProto::OK, false, true);
-        SendGet(env, test, vdiskId, blobId, data, NKikimrProto::ERROR, true, true);
-    }
-
     Y_UNIT_TEST(WrongDataSize) {
         TEnvironmentSetup env(true, GetErasureTypeByString("none"));
         TTestInfo test = InitTest(env);
@@ -279,20 +235,6 @@ Y_UNIT_TEST_SUITE(IncorrectQueries) {
         auto vdiskId = test.Info->GetVDiskInSubgroup(0, blobId.Hash());
         SendGet(env, test, vdiskId, blobId, "a");
     }
-
-    Y_UNIT_TEST(ProtoQueryGet) {
-        return;
-        TEnvironmentSetup env(true, GetErasureTypeByString("none"));
-        TTestInfo test = InitTest(env);
-
-        constexpr ui32 size = 100;
-        TLogoBlobID blobId(1, 1, 0, 0, size, 0, 1);
-        SendPut(env, test, blobId, NKikimrProto::OK, size);
-        const TString data(size, 'a');
-        auto vdiskId = test.Info->GetVDiskId(0);
-        SendGet(env, test, vdiskId, blobId, data, NKikimrProto::ERROR, true);
-    }
-
 
     Y_UNIT_TEST(WrongPartId) {
         TEnvironmentSetup env(true, GetErasureTypeByString("block-4-2"));
@@ -402,89 +344,6 @@ Y_UNIT_TEST_SUITE(IncorrectQueries) {
         SendMultiPut(env, test, NKikimrProto::OK, blobs);
     }
 
-
-    Y_UNIT_TEST(MultiPutWithoutBlobs) {
-        return;
-        TEnvironmentSetup env(true, GetErasureTypeByString("none"));
-        TTestInfo test = InitTest(env);
-        std::unique_ptr<IEventBase> ev(new TEvBlobStorage::TEvVMultiPut(test.Info->GetVDiskId(0),
-                                TInstant::Max(), NKikimrBlobStorage::EPutHandleClass::TabletLog, false, nullptr));
-
-        env.WithQueueId(test.Info->GetVDiskId(0), NKikimrBlobStorage::EVDiskQueueId::PutTabletLog, [&](TActorId queueId) {
-            test.Edge = test.Runtime->AllocateEdgeActor(queueId.NodeId(), __FILE__, __LINE__);
-            test.Runtime->Send(new IEventHandle(queueId, test.Edge, ev.release()), queueId.NodeId());
-            auto handle = test.Runtime->WaitForEdgeActorEvent({test.Edge});
-            UNIT_ASSERT_EQUAL(handle->Type, TEvBlobStorage::EvVMultiPutResult);
-            TEvBlobStorage::TEvVMultiPutResult *putResult = handle->Get<TEvBlobStorage::TEvVMultiPutResult>();
-            UNIT_ASSERT_VALUES_EQUAL(putResult->Record.GetStatus(), NKikimrProto::ERROR);
-        });
-    }
-
-    Y_UNIT_TEST(ProtoHasOnlyVDiskId) {
-        return;
-        TEnvironmentSetup env(true, GetErasureTypeByString("none"));
-        TTestInfo test = InitTest(env);
-        NKikimrBlobStorage::TVDiskID VDiskId;
-        VDiskIDFromVDiskID(test.Info->GetVDiskId(0), &VDiskId);
-
-        NKikimrBlobStorage::TEvVMultiPut query;
-        auto VDisk = query.MutableVDiskID();
-        *VDisk = VDiskId;
-
-        SendEmptyMultiPut(env, test, {}, NKikimrProto::ERROR, query);
-
-        constexpr int blobCount = 1000;
-        constexpr int blobSize = 10;
-        TString data(blobSize, 'a');
-
-        std::vector<TBlobInfo> blobs(blobCount);
-        for(int i = 0; i < blobCount; ++i) {
-            TLogoBlobID blob(1, 1, i, 0, blobSize, 0, 1);
-            blobs[i] = {blob, data, NKikimrProto::OK};
-        }
-
-        SendEmptyMultiPut(env, test, blobs, NKikimrProto::ERROR, query);
-    }
-
-    Y_UNIT_TEST(ProtoHasVDiskAndExtQueue) {
-        return;
-        TEnvironmentSetup env(true, GetErasureTypeByString("none"));
-        TTestInfo test = InitTest(env);
-        NKikimrBlobStorage::TVDiskID VDiskId;
-        VDiskIDFromVDiskID(test.Info->GetVDiskId(0), &VDiskId);
-
-        NKikimrBlobStorage::TEvVMultiPut query;
-        auto VDisk = query.MutableVDiskID();
-        *VDisk = VDiskId;
-        auto msg = query.MutableMsgQoS();
-        msg->SetExtQueueId(NKikimrBlobStorage::EVDiskQueueId::PutTabletLog);
-
-        SendEmptyMultiPut(env, test, {}, NKikimrProto::ERROR, query);
-
-        constexpr int blobCount = 1000;
-        constexpr int blobSize = 10;
-        TString data(blobSize, 'a');
-
-        std::vector<TBlobInfo> blobs(blobCount);
-        for(int i = 0; i < blobCount; ++i) {
-            TLogoBlobID blob(1, 1, i, 0, blobSize, 0, 1);
-            blobs[i] = {blob, data, NKikimrProto::OK};
-            auto protoBlob = query.AddItems()->MutableBlobID();
-            LogoBlobIDFromLogoBlobID(blob, protoBlob);
-        }
-
-        SendEmptyMultiPut(env, test, blobs, NKikimrProto::OK, query);
-
-        for(int i = 0; i < 1000 * blobCount; ++i) {
-            TLogoBlobID blob(1, 1, i, 0, blobSize, 0, 1);
-            blobs.push_back({blob, data, NKikimrProto::OK});
-            auto protoBlob = query.AddItems()->MutableBlobID();
-            LogoBlobIDFromLogoBlobID(blob, protoBlob);
-        }
-
-        SendEmptyMultiPut(env, test, blobs, NKikimrProto::OK, query);
-    }
-
     Y_UNIT_TEST(EmptyProtoMultiPut) {
         TEnvironmentSetup env(true, GetErasureTypeByString("none"));
         TTestInfo test = InitTest(env);
@@ -502,49 +361,4 @@ Y_UNIT_TEST_SUITE(IncorrectQueries) {
         SendMultiPut(env, test, NKikimrProto::OK, blobs);
     }
 
-    Y_UNIT_TEST(ManyQueriesThroughOneBSQueue) {
-        return;
-        TEnvironmentSetup env(true, GetErasureTypeByString("none"));
-        TTestInfo test = InitTest(env);
-
-        constexpr int eventsCount = 10000;
-        constexpr int blobSize = 100;
-        const TString data(blobSize, 'a');
-        std::vector<std::unique_ptr<IEventBase>> events(eventsCount);
-
-        int goodCount = 0;
-        for(int i = 0; i < eventsCount; ++i) {
-            events[i].reset(new TEvBlobStorage::TEvVMultiPut(test.Info->GetVDiskId(0),
-                                TInstant::Max(), NKikimrBlobStorage::EPutHandleClass::TabletLog, false, nullptr));
-            if (i % 19 != 18) {
-                ++goodCount;
-                TLogoBlobID blob(i, 1, 0, 0, blobSize, 0, 1);
-                static_cast<TEvBlobStorage::TEvVMultiPut*>(events[i].get())->AddVPut(blob, TRcBuf(data), nullptr, false,
-                    false, false, nullptr, NWilson::TTraceId(), false);
-            }
-        }
-
-        env.WithQueueId(test.Info->GetVDiskId(0), NKikimrBlobStorage::EVDiskQueueId::PutTabletLog, [&](TActorId queueId) {
-            test.Edge = test.Runtime->AllocateEdgeActor(queueId.NodeId(), __FILE__, __LINE__);
-            for(int i = 0; i < eventsCount; ++i) {
-                test.Runtime->Send(new IEventHandle(queueId, test.Edge, events[i].release()), queueId.NodeId());
-            }
-
-            int okCount = 0;
-            int errorCount = 0;
-            for(int i = 0; i < eventsCount; ++i) {
-                auto handle = test.Runtime->WaitForEdgeActorEvent({test.Edge});
-                UNIT_ASSERT_EQUAL(handle->Type, TEvBlobStorage::EvVMultiPutResult);
-                TEvBlobStorage::TEvVMultiPutResult *putResult = handle->Get<TEvBlobStorage::TEvVMultiPutResult>();
-                if (putResult->Record.GetStatus() == NKikimrProto::OK) {
-                    ++okCount;
-                } else if (putResult->Record.GetStatus() == NKikimrProto::ERROR) {
-                    ++errorCount;
-                }
-            }
-
-                UNIT_ASSERT_VALUES_EQUAL(okCount, goodCount);
-                UNIT_ASSERT_VALUES_EQUAL(errorCount, eventsCount - goodCount);
-        });
-    }
 }

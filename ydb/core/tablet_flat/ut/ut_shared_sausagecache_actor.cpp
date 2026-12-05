@@ -1,4 +1,6 @@
 #include <shared_cache_counters.h>
+#include <flat_page_blobs.h>
+#include <flat_page_other.h>
 #include <shared_cache_events.h>
 #include <shared_sausagecache.h>
 #include <ydb/core/cms/console/console.h>
@@ -52,9 +54,11 @@ static TPageLocation _P(ui32 id, EPage type = EPage::Undef) {
 }
 
 struct TPageCollectionMock : public IPageCollection {
-    TPageCollectionMock(ui64 id, ui32 totalPages)
+    TPageCollectionMock(ui64 id, ui32 totalPages, ui64 memoryUsage = 0, TSharedData metadataBuffer = {})
         : Id(1, 1, id)
         , TotalPages(totalPages)
+        , MemoryUsage(memoryUsage)
+        , MetadataBuffer(std::move(metadataBuffer))
     {}
 
     const TLogoBlobID& Label() const noexcept override {
@@ -90,16 +94,20 @@ struct TPageCollectionMock : public IPageCollection {
         return data.size() == location.Size;
     }
 
-    ui64 GetMetadataMemoryUsage() const noexcept override {
-        return sizeof(TPageCollectionMock);
-    }
-
     size_t BackingSize() const noexcept override {
         return 10 * TotalPages;
     }
 
     TPageLocation GetLocation(ui32 pageId) const override {
         return TPageLocation::FromPageIndex(pageId, 10, EPage::Undef, pageId + 1);
+    }
+
+    ui64 GetMetadataMemoryUsage() const noexcept override {
+        return MemoryUsage;
+    }
+
+    const TSharedData& GetMetadataBuffer() const noexcept override {
+        return MetadataBuffer;
     }
 
     bool SkipBTreeIndexV1Shadow() const noexcept override {
@@ -112,6 +120,8 @@ struct TPageCollectionMock : public IPageCollection {
 private:
     TLogoBlobID Id;
     ui32 TotalPages;
+    const ui64 MemoryUsage;
+    const TSharedData MetadataBuffer;
 };
 
 struct TExecutorMock : public TActorBootstrapped<TExecutorMock> {
@@ -136,6 +146,14 @@ private:
     }
 
     std::deque<NSharedCache::TEvResult::TPtr>& Results;
+};
+
+struct TRecordingMemoryConsumer : public NMemory::IMemoryConsumer {
+    void SetReport(NMemory::TConsumerReport report) override {
+        Report = report;
+    }
+
+    NMemory::TConsumerReport Report;
 };
 
 struct TSharedPageCacheMock {
@@ -182,6 +200,13 @@ struct TSharedPageCacheMock {
         TWaitForFirstEvent<TKikimrEvents::TEvWakeup> waiter(Runtime);
         waiter.Wait();
 
+        return *this;
+    }
+
+    TSharedPageCacheMock& SetMemoryConsumer(TIntrusivePtr<NMemory::IMemoryConsumer> consumer) {
+        Send(Sender1, new NMemory::TEvConsumerRegistered(std::move(consumer)));
+        TWaitForFirstEvent<NMemory::TEvConsumerRegistered> waiter(Runtime);
+        waiter.Wait();
         return *this;
     }
 
@@ -1029,6 +1054,310 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 0);
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->Owners->Val(), 2);
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollectionOwners->Val(), 0);
+    }
+
+    Y_UNIT_TEST(Metadata_AttachmentLifetime) {
+        TSharedPageCacheMock sharedCache;
+        const i64 usage = 104;
+        sharedCache.Collection1 = new TPageCollectionMock(1, 100, usage);
+        const auto& counters = *sharedCache.Counters;
+        const auto check = [&](i64 attached, i64 detached, ui64 detachedCollections) {
+            UNIT_ASSERT_VALUES_EQUAL(counters.CollectionMetadataBytes->Val(), attached + detached);
+            UNIT_ASSERT_VALUES_EQUAL(counters.DetachedCollectionMetadataBytes->Val(), detached);
+            UNIT_ASSERT_VALUES_EQUAL(counters.DetachedPageCollections->Val(), detachedCollections);
+        };
+
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(1) });
+        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection1, { _P(1) } } });
+        sharedCache.Provide(sharedCache.Collection1, { _P(1) });
+        sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { _P(1) } } });
+        check(usage, 0, 0);
+
+        sharedCache.Attach(sharedCache.Sender2, sharedCache.Collection1);
+        check(usage, 0, 0);
+        sharedCache.Detach(sharedCache.Sender1, sharedCache.Collection1);
+        check(usage, 0, 0);
+        sharedCache.Detach(sharedCache.Sender1, sharedCache.Collection1);
+        check(usage, 0, 0);
+        sharedCache.Detach(sharedCache.Sender2, sharedCache.Collection1);
+        check(0, usage, 1);
+        sharedCache.Attach(sharedCache.Sender1, sharedCache.Collection1);
+        check(usage, 0, 0);
+        sharedCache.Unregister(sharedCache.Sender1);
+        check(0, usage, 1);
+        sharedCache.Unregister(sharedCache.Sender1);
+        check(0, usage, 1);
+
+        sharedCache.SetLimit(0).Wakeup();
+        check(0, 0, 0);
+    }
+
+    Y_UNIT_TEST_TWIN(Metadata_PreloadReservationReportedOnAttach, ReserveActivePages) {
+        auto config = TSharedPageCacheMock::DefaultConfig();
+        config.SetMemoryLimit(4096);
+        if (!ReserveActivePages) {
+            config.SetActivePagesReservationPercent(0);
+        }
+        TSharedPageCacheMock sharedCache(config);
+        auto collection =
+            MakeIntrusiveConst<TPageCollectionMock>(ui64{ 1 }, ui32{ 1 }, ui64{ 104 });
+        auto consumer = MakeIntrusive<TRecordingMemoryConsumer>();
+        sharedCache.SetMemoryConsumer(consumer);
+
+        sharedCache.Attach(sharedCache.Sender1, collection, ECacheMode::TryKeepInMemory);
+        const auto& counters = *sharedCache.Counters;
+        const ui64 metadataBytes = collection->GetMetadataMemoryUsage();
+        const ui64 usedBytes = metadataBytes + PAGE_TOTAL_SIZE;
+        UNIT_ASSERT_VALUES_EQUAL(counters.LoadInFlyBytes->Val(), PAGE_TOTAL_SIZE);
+        UNIT_ASSERT_VALUES_EQUAL(counters.MetadataBytes->Val(), metadataBytes);
+        UNIT_ASSERT_VALUES_EQUAL(counters.UsedBytes->Val(), usedBytes);
+        UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Used, usedBytes);
+        UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Reclaimable, 0);
+        sharedCache.CheckFetches({ TFetch{ 10, collection, { _P(0) } } });
+        sharedCache.Provide(collection, { _P(0) }, TRY_KEEP_IN_MEMORY_PRELOAD_COOKIE);
+        sharedCache.CheckResults({ TFetch{ 0, collection, { _P(0) } } });
+        UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Reclaimable, PAGE_TOTAL_SIZE);
+    }
+
+    Y_UNIT_TEST(Metadata_GlobsReadCountsAllocationsByIdentity) {
+        for (bool shared : { false, true }) {
+            TSharedPageCacheMock sharedCache;
+            auto raw = TSharedData::Copy("0123456789", 10);
+            sharedCache.Collection1 =
+                new TPageCollectionMock(1, 1, 100 + raw.GetAllocationSize(), raw);
+            const i64 metadataBytes = sharedCache.Collection1->GetMetadataMemoryUsage();
+            auto consumer = MakeIntrusive<TRecordingMemoryConsumer>();
+            sharedCache.SetMemoryConsumer(consumer);
+            const auto location = _P(0, EPage::Globs);
+            sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { location });
+            sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection1, { location } } });
+            UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->MetadataBytes->Val(), metadataBytes);
+            UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Used, metadataBytes + PAGE_TOTAL_SIZE);
+            for (const auto& [sender, pages] : sharedCache.TakeFetchActors(sharedCache.Collection1, { location })) {
+                auto data = new NBlockIO::TEvData(NKikimrProto::OK, sharedCache.Collection1, pages.size() * 10);
+                data->Pages.emplace_back(location.Offset, shared ? raw : TSharedData::Copy(raw.data(), raw.size()));
+                sharedCache.Send(sender, data, NO_QUEUE_COOKIE);
+            }
+            auto pages =
+                sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { _P(0) } } });
+            const i64 extraAllocation = shared ? 0 : raw.GetAllocationSize();
+            UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->MetadataBytes->Val(), metadataBytes + extraAllocation);
+            UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Used, metadataBytes + extraAllocation + sizeof(TPage));
+
+            sharedCache.SetLimit(0).Wakeup();
+            UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->ActivePages->Val(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PassivePages->Val(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(
+                sharedCache.Counters->MetadataBytes->Val(), metadataBytes + extraAllocation);
+            UNIT_ASSERT_VALUES_EQUAL(
+                consumer->Report.Used, metadataBytes + extraAllocation + sizeof(TPage));
+            pages.clear();
+            sharedCache.Wakeup();
+            UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PassivePages->Val(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->MetadataBytes->Val(), metadataBytes);
+            UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Used, metadataBytes);
+        }
+    }
+
+    Y_UNIT_TEST(Metadata_GlobsBodyIsChargedOnce) {
+        for (bool bodyFirst : { false, true }) {
+            auto config = TSharedPageCacheMock::DefaultConfig();
+            config.SetActivePagesReservationPercent(0);
+            TSharedPageCacheMock sharedCache(config);
+            auto consumer = MakeIntrusive<TRecordingMemoryConsumer>();
+            sharedCache.SetMemoryConsumer(consumer);
+            NTable::NPage::TExtBlobsWriter writer;
+            writer.Put(TGlobId(TLogoBlobID(1, 1, 1, 1, 100, 1), 1));
+            auto raw = writer.Make();
+            TIntrusiveConstPtr<IPageCollection> metadata =
+                new NTable::NPage::TExtBlobs(raw, TLogoBlobID(1, 1, 2, 1, raw.size(), 3));
+            const i64 metadataBytes = metadata->GetMetadataMemoryUsage();
+            const auto attachMetadata = [&] {
+                sharedCache.Send(sharedCache.Sender2, new TEvAttach(metadata, ECacheMode::Regular));
+                TWaitForFirstEvent<TEvAttach> waiter(sharedCache.Runtime);
+                waiter.Wait();
+            };
+            const auto provideBody = [&] {
+                auto saved = MakeHolder<TEvSaveCompactedPages>(sharedCache.Collection1);
+                auto page = MakeIntrusive<TPage>(_P(1).Offset, raw.size(), EPage::Globs, ui32{ 0 }, nullptr);
+                page->ProvideBody(raw);
+                saved->Pages.push_back(std::move(page));
+                sharedCache.Send(sharedCache.Sender1, saved.Release());
+                TWaitForFirstEvent<TEvSaveCompactedPages> waiter(sharedCache.Runtime);
+                waiter.Wait();
+            };
+            if (bodyFirst) {
+                provideBody();
+                attachMetadata();
+            } else {
+                attachMetadata();
+                provideBody();
+            }
+            UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Used, metadataBytes + sizeof(TPage));
+            UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Reclaimable, sizeof(TPage));
+            UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->MetadataBytes->Val(), metadataBytes);
+            UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->ActivePages->Val(), 1);
+            sharedCache.SetLimit(metadataBytes).Wakeup();
+            UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->ActivePages->Val(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Used, metadataBytes);
+            UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Reclaimable, 0);
+            sharedCache.Send(sharedCache.Sender2, new TEvDetach(metadata->Label()));
+            TWaitForFirstEvent<TEvDetach> waiter(sharedCache.Runtime);
+            waiter.Wait();
+            UNIT_ASSERT(metadata->GetMetadataBuffer().data() == raw.data());
+            UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->MetadataBytes->Val(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Used, 0);
+        }
+    }
+
+    Y_UNIT_TEST(Metadata_CacheOnlyGlobsBodyCanBeEvicted) {
+        auto config = TSharedPageCacheMock::DefaultConfig();
+        config.SetMemoryLimit(4096);
+        TSharedPageCacheMock sharedCache(config);
+        auto collection = MakeIntrusiveConst<TPageCollectionMock>(1ul, 1u);
+        auto saved = MakeHolder<TEvSaveCompactedPages>(collection);
+        auto globsBody = TSharedData::Copy(TString(2048, 'x'));
+        const auto bodyBytes = globsBody.size();
+        const auto allocationBytes = globsBody.GetAllocationSize();
+        auto globsPage =
+            MakeIntrusive<TPage>(_P(0).Offset, bodyBytes, EPage::Globs, ui32{ 0 }, nullptr);
+        globsPage->ProvideBody(std::move(globsBody));
+        saved->Pages.push_back(std::move(globsPage));
+        sharedCache.Send(sharedCache.Sender1, saved.Release());
+        {
+            TWaitForFirstEvent<TEvSaveCompactedPages> waiter(sharedCache.Runtime);
+            waiter.Wait();
+        }
+
+        const auto& counters = *sharedCache.Counters;
+        UNIT_ASSERT_VALUES_EQUAL(counters.ActivePages->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(counters.ActiveBytes->Val(), sizeof(TPage) + bodyBytes);
+        UNIT_ASSERT_VALUES_EQUAL(counters.MetadataBytes->Val(), allocationBytes);
+
+        // The default 50% reservation covers the page header but cannot protect the Globs body
+        const ui64 limitBytes = 1024;
+        sharedCache.SetLimit(limitBytes).Wakeup();
+        UNIT_ASSERT_VALUES_EQUAL(counters.ActiveLimitBytes->Val(), limitBytes);
+        UNIT_ASSERT_VALUES_EQUAL(counters.ActivePages->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters.PassivePages->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters.PageCollections->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters.MetadataBytes->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters.UsedBytes->Val(), 0);
+    }
+
+    Y_UNIT_TEST(Metadata_ExpiryUpdatesConsumption) {
+        auto config = TSharedPageCacheMock::DefaultConfig();
+        config.SetActivePagesReservationPercent(0);
+        TSharedPageCacheMock sharedCache(config);
+        sharedCache.Collection1 = new TPageCollectionMock(1, 100, 300);
+        sharedCache.Collection2 = new TPageCollectionMock(2, 100, 200);
+        auto consumer = MakeIntrusive<TRecordingMemoryConsumer>();
+        sharedCache.SetMemoryConsumer(consumer);
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(1) });
+        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection1, { _P(1) } } });
+        sharedCache.Provide(sharedCache.Collection1, { _P(1) });
+        sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { _P(1) } } });
+        sharedCache.Detach(sharedCache.Sender1, sharedCache.Collection1);
+        sharedCache.Request(sharedCache.Sender2, sharedCache.Collection2, { _P(1) });
+        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection2, { _P(1) } } });
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->DetachedPageCollections->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->CollectionMetadataBytes->Val(), 200);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->ActiveLimitBytes->Val(), DefaultMemoryLimit);
+        UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Used, 200 + PAGE_TOTAL_SIZE);
+        sharedCache.Provide(sharedCache.Collection2, { _P(1) });
+        sharedCache.CheckResults({ TFetch{ 2, sharedCache.Collection2, { _P(1) } } });
+        UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Used, 200 + PAGE_TOTAL_SIZE);
+    }
+
+    Y_UNIT_TEST(Metadata_ExpiryPreservesOtherCollections) {
+        auto config = TSharedPageCacheMock::DefaultConfig();
+        config.SetActivePagesReservationPercent(0);
+        TSharedPageCacheMock sharedCache(config);
+        sharedCache.Collection1 = new TPageCollectionMock(1, 100, 200);
+        sharedCache.Collection2 = new TPageCollectionMock(2, 0, 200);
+        TIntrusiveConstPtr<TPageCollectionMock> other = new TPageCollectionMock(3, 100, 50);
+        auto consumer = MakeIntrusive<TRecordingMemoryConsumer>();
+        sharedCache.SetMemoryConsumer(consumer);
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(1) });
+        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection1, { _P(1) } } });
+        sharedCache.Provide(sharedCache.Collection1, { _P(1) });
+        sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { _P(1) } } });
+        sharedCache.Detach(sharedCache.Sender1, sharedCache.Collection1);
+        sharedCache.Request(sharedCache.Sender1, other, { _P(1) });
+        sharedCache.CheckFetches({ TFetch{ 10, other, { _P(1) } } });
+        sharedCache.Provide(other, { _P(1) });
+        sharedCache.CheckResults({ TFetch{ 2, other, { _P(1) } } });
+        UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Used, 250 + 2 * PAGE_TOTAL_SIZE);
+        sharedCache.Attach(sharedCache.Sender2, sharedCache.Collection2, ECacheMode::TryKeepInMemory);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PageCollections->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->DetachedPageCollections->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->ActivePages->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Used, 250 + PAGE_TOTAL_SIZE);
+    }
+
+    Y_UNIT_TEST(Metadata_RespectsExistingPageReservation) {
+        auto config = TSharedPageCacheMock::DefaultConfig();
+        config.SetActivePagesReservationPercent(100);
+        TSharedPageCacheMock sharedCache(config);
+        sharedCache.Collection1 = new TPageCollectionMock(1, 100, 100);
+        sharedCache.Collection2 = new TPageCollectionMock(2, 100, 80);
+        auto consumer = MakeIntrusive<TRecordingMemoryConsumer>();
+        sharedCache.SetMemoryConsumer(consumer);
+        sharedCache.Request(sharedCache.Sender1, sharedCache.Collection1, { _P(1), _P(2) });
+        sharedCache.CheckFetches({ TFetch{ 20, sharedCache.Collection1, { _P(1), _P(2) } } });
+        sharedCache.Provide(sharedCache.Collection1, { _P(1), _P(2) });
+        sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { _P(1), _P(2) } } });
+        sharedCache.Detach(sharedCache.Sender1, sharedCache.Collection1);
+        sharedCache.Request(sharedCache.Sender2, sharedCache.Collection2, { _P(1) });
+        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection2, { _P(1) } } });
+        UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Used, 180 + 3 * PAGE_TOTAL_SIZE);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->ActivePages->Val(), 2);
+    }
+
+    Y_UNIT_TEST(Metadata_PinnedExcessTerminatesGC) {
+        TSharedPageCacheMock sharedCache;
+        sharedCache.Collection1 = new TPageCollectionMock(1, 100, DefaultMemoryLimit + 100);
+        auto consumer = MakeIntrusive<TRecordingMemoryConsumer>();
+        sharedCache.SetMemoryConsumer(consumer);
+        sharedCache.Attach(sharedCache.Sender1, sharedCache.Collection1);
+        UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Used, DefaultMemoryLimit + 100);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->ActiveLimitBytes->Val(), DefaultMemoryLimit);
+        sharedCache.Wakeup();
+        UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Used, DefaultMemoryLimit + 100);
+        sharedCache.Detach(sharedCache.Sender1, sharedCache.Collection1);
+        UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Used, 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->ActiveLimitBytes->Val(), DefaultMemoryLimit);
+    }
+
+    Y_UNIT_TEST(Metadata_SaveBeforeAttach) {
+        TSharedPageCacheMock sharedCache;
+        const i64 usage = 104;
+        sharedCache.Collection1 = new TPageCollectionMock(1, 100, usage);
+        const auto& counters = *sharedCache.Counters;
+        sharedCache.Send(sharedCache.Sender1, new TEvSaveCompactedPages(sharedCache.Collection1));
+        {
+            TWaitForFirstEvent<TEvSaveCompactedPages> waiter(sharedCache.Runtime);
+            waiter.Wait();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(counters.PageCollections->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters.MetadataBytes->Val(), 0);
+
+        auto saved = MakeHolder<TEvSaveCompactedPages>(sharedCache.Collection1);
+        auto page = MakeIntrusive<TPage>(_P(1).Offset, size_t{ 10 }, EPage::Undef, ui32{ 2 }, nullptr);
+        page->ProvideBody(TSharedData::Copy("0123456789", 10));
+        saved->Pages.push_back(std::move(page));
+        sharedCache.Send(sharedCache.Sender1, saved.Release());
+        TWaitForFirstEvent<TEvSaveCompactedPages> waiter(sharedCache.Runtime);
+        waiter.Wait();
+        UNIT_ASSERT_VALUES_EQUAL(counters.PageCollections->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(counters.DetachedPageCollections->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(counters.CollectionMetadataBytes->Val(), usage);
+        UNIT_ASSERT_VALUES_EQUAL(counters.DetachedCollectionMetadataBytes->Val(), usage);
+        sharedCache.Attach(sharedCache.Sender1, sharedCache.Collection1);
+        UNIT_ASSERT_VALUES_EQUAL(counters.DetachedPageCollections->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters.CollectionMetadataBytes->Val(), usage);
     }
 
     Y_UNIT_TEST(Detach_Cached) {

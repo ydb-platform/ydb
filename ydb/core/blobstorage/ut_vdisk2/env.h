@@ -54,7 +54,7 @@ namespace NKikimr {
                 if (items.at(0) != NKikimrConsole::TConfigItem::BlobStorageConfigItem) {
                     return;
                 }
-                Subscribers.emplace(ev->Sender);
+                Subscribers.emplace(ev->Get()->Subscriber ? ev->Get()->Subscriber : ev->Sender);
             }
 
             void Handle(NConsole::TEvConsole::TEvConfigNotificationRequest::TPtr& ev) {
@@ -71,7 +71,8 @@ namespace NKikimr {
             }
 
             void Handle(NConsole::TEvConfigsDispatcher::TEvRemoveConfigSubscriptionRequest::TPtr& ev) {
-                Send(ev->Sender, MakeHolder<NConsole::TEvConsole::TEvRemoveConfigSubscriptionResponse>().Release());
+                Subscribers.erase(ev->Get()->Subscriber ? ev->Get()->Subscriber : ev->Sender);
+                Send(ev->Sender, new NConsole::TEvConfigsDispatcher::TEvRemoveConfigSubscriptionResponse);
             }
         };
 

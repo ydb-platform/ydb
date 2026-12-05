@@ -69,10 +69,10 @@ namespace NKikimr {
     };
 
     struct TEvMoveDrive : TEventLocal<TEvMoveDrive, EvReplaceData> {
-        TIntrusivePtr<TPDiskMockState>& State;
+        const TPDiskMockState::TPtr State;
 
-        TEvMoveDrive(TIntrusivePtr<TPDiskMockState>& state)
-            : State(state)
+        explicit TEvMoveDrive(TPDiskMockState::TPtr state)
+            : State(std::move(state))
         {}
     };
 

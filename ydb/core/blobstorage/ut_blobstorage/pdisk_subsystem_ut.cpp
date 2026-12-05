@@ -833,12 +833,19 @@ Y_UNIT_TEST_SUITE(PDiskMockInterfaces) {
 
     Y_UNIT_TEST(HarakiriReleasesOwnerOnce) {
         TMockOwner mock(false);
-        mock.WriteBlock(mock.Reserve().first, 'a');
-        mock.Send(new NPDisk::TEvHarakiri(mock.Owner, mock.OwnerRound + 1));
+        const auto chunk = mock.Reserve().first;
+        mock.WriteBlock(chunk, 'a');
+        for (const auto round : {mock.OwnerRound - 1, mock.OwnerRound + 1}) {
+            mock.Send(new NPDisk::TEvHarakiri(mock.Owner, round));
+            UNIT_ASSERT_VALUES_EQUAL(mock.Wait<NPDisk::TEvHarakiriResult>()->Get()->Status, NKikimrProto::INVALID_ROUND);
+            UNIT_ASSERT(mock.State->GetChunks() == std::set<ui32>{chunk});
+            UNIT_ASSERT_VALUES_EQUAL(mock.State->GetNumStoredBlocks(), 1);
+        }
+        mock.Send(new NPDisk::TEvHarakiri(mock.Owner, mock.OwnerRound));
         UNIT_ASSERT_VALUES_EQUAL(mock.Wait<NPDisk::TEvHarakiriResult>()->Get()->Status, NKikimrProto::OK);
         UNIT_ASSERT(mock.State->GetChunks().empty());
         UNIT_ASSERT_VALUES_EQUAL(mock.State->GetNumStoredBlocks(), 0);
-        mock.Send(new NPDisk::TEvHarakiri(mock.Owner, mock.OwnerRound + 1));
+        mock.Send(new NPDisk::TEvHarakiri(mock.Owner, mock.OwnerRound));
         UNIT_ASSERT_VALUES_EQUAL(mock.Wait<NPDisk::TEvHarakiriResult>()->Get()->Status, NKikimrProto::ALREADY);
     }
 

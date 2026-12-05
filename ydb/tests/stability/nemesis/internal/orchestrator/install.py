@@ -22,7 +22,7 @@ def _get_app_dir() -> str:
 
 
 def _ssh_base():
-    return [
+    args = [
         "ssh",
         "-o",
         "StrictHostKeyChecking=no",
@@ -30,6 +30,9 @@ def _ssh_base():
         "UserKnownHostsFile=/dev/null",
         "-A",
     ]
+    if user := os.getenv("SSH_USER"):
+        args.extend(["-l", user])
+    return args
 
 
 def _run_external(argv: list, *, log_line: str, host: str | None = None) -> None:
@@ -91,7 +94,7 @@ def upload_binary(host, settings: Settings, is_orchestrator=False, yaml_config_l
     _require_local_path(nemesis_binary, kind="file")
 
     ssh_base = _ssh_base()
-    ssh_rsh = " ".join(ssh_base)
+    ssh_rsh = shlex.join(ssh_base)
     root = settings.install_root.rstrip("/")
 
     ensure_remote_install_dirs(host, settings, is_orchestrator=is_orchestrator)

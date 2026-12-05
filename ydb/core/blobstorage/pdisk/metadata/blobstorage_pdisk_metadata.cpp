@@ -161,7 +161,7 @@ void WritePDiskMetadata(const TString& path, const NKikimrBlobStorage::TPDiskMet
         previous.reset();
     }
 
-    if (adjustedRecord.HasCommittedStorageConfig()) {
+    if (adjustedRecord.HasCommittedStorageConfig() && !adjustedRecord.HasAcceptedBallot()) {
         auto* cfg = adjustedRecord.MutableCommittedStorageConfig();
         if (!cfg->HasPrevConfig() && previous && previous->HasCommittedStorageConfig()) {
             NStorage::SetStorageConfigParent(*cfg, previous->GetCommittedStorageConfig());

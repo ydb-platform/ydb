@@ -32,7 +32,7 @@ def run_cli(args, input_data=None, allow_nonzero=False):
     return res
 
 
-def test_clear_proposed_rejects_accepted_ballot(tmp_path):
+def test_config_modifiers_reject_accepted_ballot(tmp_path):
     disk = tmp_path / "pdisk"
     with disk.open("wb") as f:
         f.truncate(64 << 20)
@@ -55,10 +55,15 @@ def test_clear_proposed_rejects_accepted_ballot(tmp_path):
     run_cli(write)
     read = [*metadata, "read", str(disk), "--json"]
     before = json.loads(run_cli(read).stdout)
-    result = run_cli([*write, "--clear-proposed"], allow_nonzero=True)
-    assert result.returncode != 0
-    assert "--clear-proposed would discard the configuration accepted in a ballot" in result.stderr
+    run_cli(write)
     assert json.loads(run_cli(read).stdout) == before
+    config = tmp_path / "replacement.yaml"
+    config.write_text(yaml.safe_dump({"metadata": {"kind": "MainConfig", "version": 1, "cluster": ""}, "config": {}}))
+    for modifier in (["--clear-proposed"], ["--proposed-yaml", str(config)], ["--committed-yaml", str(config)]):
+        result = run_cli([*write, *modifier], allow_nonzero=True)
+        assert result.returncode != 0, modifier
+        assert "with an accepted ballot" in result.stderr, result.stderr
+        assert json.loads(run_cli(read).stdout) == before, modifier
 
 
 class TestPDiskMetadata(object):

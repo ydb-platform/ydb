@@ -396,7 +396,7 @@ private:
             YDB_LOG_WARN("[WorkloadService] Failed to fetch database",
                 {"logPrefix", LogPrefix()},
                 {"pool", poolId},
-                {"id", databaseId},
+                {"databaseId", databaseId},
                 {"status", ev->Get()->Status},
                 {"issues", ev->Get()->Issues.ToOneLineString()});
         }

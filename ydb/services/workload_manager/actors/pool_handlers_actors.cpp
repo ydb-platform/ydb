@@ -226,11 +226,11 @@ private:
             return;
         }
 
-        YDB_LOG_DEBUG("[WorkloadService] Received new request, request",
+        YDB_LOG_DEBUG("[WorkloadService] Received new request",
             {"logPrefix", LogPrefix()},
             {"workerId", workerActorId},
             {"sessionId", sessionId},
-            {"text", requestText});
+            {"requestText", requestText});
         if (auto cancelAfter = PoolConfig.QueryCancelAfter) {
             this->Schedule(cancelAfter, new TEvPrivate::TEvCancelRequest(sessionId));
         }
@@ -366,8 +366,8 @@ public:
                     {"logPrefix", LogPrefix()},
                     {"status", status},
                     {"workerActorId", request->WorkerActorId},
-                    {"id", request->SessionId},
-                    {"text", request->RequestText},
+                    {"sessionId", request->SessionId},
+                    {"requestText", request->RequestText},
                     {"issues", issues.ToOneLineString()});
             }
             RemoveRequest(request);
@@ -489,7 +489,7 @@ private:
             YDB_LOG_DEBUG("[WorkloadService] Reply cleanup success to session local",
                 {"logPrefix", LogPrefix()},
                 {"workerActorId", request->WorkerActorId},
-                {"id", request->SessionId},
+                {"sessionId", request->SessionId},
                 {"flight", LocalInFlight});
         } else {
             Counters.CleanupError->Inc();
@@ -497,7 +497,7 @@ private:
                 {"logPrefix", LogPrefix()},
                 {"status", status},
                 {"workerActorId", request->WorkerActorId},
-                {"id", request->SessionId},
+                {"sessionId", request->SessionId},
                 {"issues", issues.ToOneLineString()});
         }
     }
@@ -512,7 +512,7 @@ private:
         YDB_LOG_INFO("[WorkloadService] Cancel request for worker session local",
             {"logPrefix", LogPrefix()},
             {"workerActorId", request->WorkerActorId},
-            {"id", request->SessionId},
+            {"sessionId", request->SessionId},
             {"flight", LocalInFlight});
     }
 
@@ -524,7 +524,7 @@ private:
         if (WatchPathId) {
             YDB_LOG_INFO("[WorkloadService] Pool path has changed, new path",
                 {"logPrefix", LogPrefix()},
-                {"id", pathId});
+                {"pathId", pathId});
             this->Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvWatchRemove(WatchKey));
             WatchKey++;
             WatchPathId = nullptr;
@@ -721,7 +721,7 @@ protected:
         FifoCounters.PendingRequestsCount->Inc();
         YDB_LOG_DEBUG("[WorkloadService] Request placed into pending queue, session request queue",
             {"logPrefix", LogPrefix()},
-            {"id", request->SessionId},
+            {"sessionId", request->SessionId},
             {"text", request->RequestText},
             {"size", PendingRequests.size()});
 
@@ -884,7 +884,7 @@ private:
             YDB_LOG_ERROR("[WorkloadService] failed to delay request session",
                 {"logPrefix", LogPrefix()},
                 {"status", ev->Get()->Status},
-                {"id", ev->Get()->SessionId},
+                {"sessionId", ev->Get()->SessionId},
                 {"issues", ev->Get()->Issues.ToOneLineString()});
             NYql::TIssues issues = GroupIssues(ev->Get()->Issues, "Failed to put request in queue");
             ForUnfinished(ev->Get()->SessionId, [this, ev, issues](TRequest* request) {
@@ -907,7 +907,7 @@ private:
         } else {
             YDB_LOG_DEBUG("[WorkloadService] successfully delayed request, session",
                 {"logPrefix", LogPrefix()},
-                {"id", sessionId});
+                {"sessionId", sessionId});
         }
 
         DoStartDelayedRequest(GetLoadCpuThreshold());
@@ -961,7 +961,7 @@ private:
             YDB_LOG_ERROR("[WorkloadService] failed start request session",
                 {"logPrefix", LogPrefix()},
                 {"status", ev->Get()->Status},
-                {"id", sessionId},
+                {"sessionId", sessionId},
                 {"issues", ev->Get()->Issues.ToOneLineString()});
             NYql::TIssues issues = GroupIssues(ev->Get()->Issues, "Failed to start request");
             ForUnfinished(sessionId, [this, ev, issues](TRequest* request) {
@@ -987,7 +987,7 @@ private:
 
         YDB_LOG_DEBUG("[WorkloadService] started request, session",
             {"logPrefix", LogPrefix()},
-            {"id", sessionId});
+            {"sessionId", sessionId});
         bool requestFound = false;
         while (!DelayedRequests.empty() && !requestFound) {
             ForUnfinished(DelayedRequests.front(), [this, sessionId, &requestFound](TRequest* request) {
@@ -1026,7 +1026,7 @@ private:
         for (const TString& sessionId : ev->Get()->SesssionIds) {
             YDB_LOG_TRACE("[WorkloadService] cleanuped request, session",
                 {"logPrefix", LogPrefix()},
-                {"id", sessionId});
+                {"sessionId", sessionId});
             if (TRequest* request = GetRequestSafe(sessionId)) {
                 FinalReply(request, ev->Get()->Status, ev->Get()->Issues);
             }

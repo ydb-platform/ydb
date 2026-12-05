@@ -28,6 +28,7 @@ PEERDIR(
     ydb/core/blobstorage/pdisk
     ydb/core/blobstorage/pdisk/mock
     ydb/core/blobstorage/vdisk/common
+    ydb/core/grpc_services
     # Link counters used by SchemeShard and KQP runtime; a reverse PEERDIR would form a cycle.
     ydb/core/kqp/counters
     ydb/core/load_test/nbs
@@ -43,6 +44,7 @@ PEERDIR(
     ydb/core/tx/scheme_board
     ydb/core/util
     ydb/core/util/actorsys_test
+    ydb/services/metadata
     yql/essentials/minikql/comp_nodes/llvm16
     yql/essentials/public/udf/service/exception_policy
     yql/essentials/sql/pg_dummy

@@ -792,6 +792,44 @@ Y_UNIT_TEST_SUITE(PDiskMockInterfaces) {
         UNIT_ASSERT(source->GetStateErrorReason().empty());
     }
 
+    Y_UNIT_TEST(MoveDriveRequiresCompatibleGeometry) {
+        TMockOwner mock(false);
+        mock.Reserve();
+        const auto freeChunks = mock.GetFreeChunks();
+        for (auto [diskSize, chunkSize] : {std::pair{64ull << 30, 128u << 20}, std::pair{16ull << 30, 64u << 20}}) {
+            auto source = MakeIntrusive<TPDiskMockState>(1u, 2u, 67890ull, diskSize, chunkSize, false,
+                NPDisk::DEVICE_TYPE_NVME, TPDiskMockState::ESpaceColorPolicy::None, nullptr, false);
+            UNIT_ASSERT(!mock.State->TryMoveDriveFrom(*source));
+            UNIT_ASSERT_VALUES_EQUAL(mock.GetFreeChunks(), freeChunks);
+        }
+    }
+
+    Y_UNIT_TEST(MoveDriveReplacesMetadataAndCorruption) {
+        TMockOwner mock(false);
+        mock.Send(new NPDisk::TEvWriteMetadata(TRcBuf::Copy("old", 3)));
+        UNIT_ASSERT(mock.Wait<NPDisk::TEvWriteMetadataResult>()->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::OK);
+        auto metadata = std::make_shared<TPDiskMockState::TMetadata>(TRcBuf::Copy("new", 3));
+        constexpr ui64 sourceGuid = 67890;
+        auto source = MakeIntrusive<TPDiskMockState>(1u, 2u, sourceGuid, 32ull << 30, 128u << 20,
+            false, NPDisk::DEVICE_TYPE_NVME, TPDiskMockState::ESpaceColorPolicy::None, metadata, false);
+        source->SetCorruptedArea(1, 0, 100, true);
+        mock.State->SetCorruptedArea(2, 0, 100, true);
+        mock.Send(new TEvMoveDrive(source));
+        const auto checkMetadata = [&] {
+            mock.Send(new NPDisk::TEvReadMetadata);
+            const auto reply = mock.Wait<NPDisk::TEvReadMetadataResult>();
+            UNIT_ASSERT(reply->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::OK);
+            UNIT_ASSERT(reply->Get()->PDiskGuid == sourceGuid);
+            UNIT_ASSERT_VALUES_EQUAL(TStringBuf(reply->Get()->Metadata.data(), reply->Get()->Metadata.size()), "new");
+        };
+        checkMetadata();
+        metadata->reset();
+        source->SetCorruptedArea(1, 0, 100, false);
+        checkMetadata();
+        UNIT_ASSERT(mock.State->HasCorruptedArea(1, 0, 100));
+        UNIT_ASSERT(!mock.State->HasCorruptedArea(2, 0, 100));
+    }
+
     Y_UNIT_TEST(MoveDriveUsesSelectedChunkAllocator) {
         TMockOwner mock(true);
         mock.Reserve();

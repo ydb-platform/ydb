@@ -56,6 +56,7 @@ namespace NKikimr {
         TString& GetStateErrorReason();
         ui32 GetNumActiveSlots() const;
 
+        bool TryMoveDriveFrom(const TPDiskMockState& source);
         TPtr Snapshot(); // create a copy of PDisk whole state
 
         void SetReadOnly(const TVDiskID& vDiskId, bool isReadOnly);

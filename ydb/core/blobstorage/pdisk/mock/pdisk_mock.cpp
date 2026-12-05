@@ -509,6 +509,30 @@ std::set<ui32> TPDiskMockState::GetChunks() {
     return Impl->GetChunks();
 }
 
+bool TPDiskMockState::TryMoveDriveFrom(const TPDiskMockState& source) {
+    if (this == &source) {
+        return true;
+    }
+    if (Impl->TotalChunks != source.Impl->TotalChunks || Impl->RawChunkSize != source.Impl->RawChunkSize
+            || bool(Impl->FormatContext) != bool(source.Impl->FormatContext)) {
+        return false;
+    }
+
+    Impl->Blocks = source.Impl->Blocks;
+    Impl->Owners = source.Impl->Owners;
+    Impl->AdjustRefs();
+    Impl->PDiskGuid = source.Impl->PDiskGuid;
+    Impl->FreeChunks = source.Impl->FreeChunks;
+    Impl->NextFreeChunk = source.Impl->NextFreeChunk;
+    Impl->LockedChunks = source.Impl->LockedChunks;
+    Impl->CopyChunkNoncesFrom(*source.Impl);
+    Impl->NextChunkNonce = source.Impl->NextChunkNonce;
+    Impl->UpdateStatusFlags();
+    *Impl->Metadata = *source.Impl->Metadata;
+    Impl->Corrupted = source.Impl->Corrupted;
+    return true;
+}
+
 ui32 TPDiskMockState::GetChunkSize() const {
     return Impl->GetChunkSize();
 }
@@ -1915,23 +1939,7 @@ public:
     }
 
     void Handle(TEvMoveDrive::TPtr& ev) {
-        const auto& source = *ev->Get()->State->Impl;
-        if (&source == &Impl) {
-            return;
-        }
-
-        // Keep the destination state registered at this node and copy the medium into it.
-        Y_VERIFY(!source.FormatContext == !Impl.FormatContext);
-        Impl.Blocks = source.Blocks;
-        Impl.Owners = source.Owners;
-        Impl.AdjustRefs();
-        Impl.PDiskGuid = source.PDiskGuid;
-        Impl.FreeChunks = source.FreeChunks;
-        Impl.NextFreeChunk = source.NextFreeChunk;
-        Impl.LockedChunks = source.LockedChunks;
-        Impl.CopyChunkNoncesFrom(source);
-        Impl.NextChunkNonce = source.NextChunkNonce;
-        Impl.UpdateStatusFlags();
+        Y_VERIFY_S(State->TryMoveDriveFrom(*ev->Get()->State), "Incompatible mock PDisk geometry");
     }
 
     void HandleMoveToErrorState() {

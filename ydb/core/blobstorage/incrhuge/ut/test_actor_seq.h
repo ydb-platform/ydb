@@ -96,10 +96,8 @@ public:
             Y_ABORT_UNLESS(TLogoBlobID(itemIt->Meta.RawU64) == stateIt->second.LogoBlobId);
 
             // issue read request to verify data
-            if (!stateIt->second.Data) {
-                ctx.Send(KeeperId, new TEvIncrHugeRead(Owner, stateIt->second.Id, 0, 0), 0, stateIt->first);
-                ++NumReadsPending;
-            }
+            ctx.Send(KeeperId, new TEvIncrHugeRead(Owner, stateIt->second.Id, 0, 0), 0, stateIt->first);
+            ++NumReadsPending;
 
             // advance
             ++itemIt;

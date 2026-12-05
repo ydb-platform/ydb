@@ -98,14 +98,19 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
 
     Y_UNIT_TEST(NotReplicatedIndexes) {
         TSchemaSyncState state;
-        state.SetNotReplicatedIndexes("/Root/src/t", TVector<TString>{"a", "b"});
-        state.SetNotReplicatedIndexes("/Root/src/t", std::nullopt);
+        auto& object = state.Objects[1];
+        object.Id = 1;
+        object.SrcPath = "/Root/src/t";
+        object.State = ESchemaObjectState::Active;
+        UNIT_ASSERT(SetNotReplicatedIndexes(object, TVector<TString>{"a", "b"}));
+        UNIT_ASSERT(!SetNotReplicatedIndexes(object, std::nullopt));
+        UNIT_ASSERT(!SetNotReplicatedIndexes(object, TVector<TString>{"a", "b"}));
         NKikimrReplication::TSchemaSyncState out;
         state.Serialize(out);
         UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", out.GetNotReplicated()), "/Root/src/t/a,/Root/src/t/b");
 
-        state.SetNotReplicatedIndexes("/Root/src/t", TVector<TString>{});
-        UNIT_ASSERT(state.NotReplicatedIndexes.empty());
+        UNIT_ASSERT(SetNotReplicatedIndexes(object, TVector<TString>{}));
+        UNIT_ASSERT(object.NotReplicatedIndexes.empty());
     }
 
     Y_UNIT_TEST(PersistAndErase) {
@@ -143,7 +148,7 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         state.NextObjectId = 3;
         state.Objects[1] = TSchemaObject{.Id = 1, .SrcPath = "/Root/src/a", .DstPath = "/Root/dst/a",
             .SrcIdentity = "100", .State = ESchemaObjectState::Dropping, .TargetId = 5, .MissingCount = 2, .Issue = "gone",
-            .Kind = TReplication::ETargetKind::Topic, .PartitionCount = 4};
+            .NotReplicatedIndexes = {"x", "y"}, .Kind = TReplication::ETargetKind::Topic, .PartitionCount = 4};
         state.Objects[2] = TSchemaObject{.Id = 2, .SrcPath = "/Root/src/b", .DstPath = "/Root/dst/b"};
         run([&] {
             PersistSchemaSyncState(db, 7, state);
@@ -171,6 +176,7 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
             UNIT_ASSERT_VALUES_EQUAL(object.GetValue<Schema::SchemaObjects::TargetId>(), 5);
             UNIT_ASSERT_VALUES_EQUAL(object.GetValue<Schema::SchemaObjects::MissingCount>(), 2);
             UNIT_ASSERT_VALUES_EQUAL(object.GetValue<Schema::SchemaObjects::Issue>(), "gone");
+            UNIT_ASSERT_VALUES_EQUAL(object.GetValue<Schema::SchemaObjects::NotReplicatedIndexes>(), "x/y");
             UNIT_ASSERT(object.GetValueOrDefault<Schema::SchemaObjects::Kind>() == TReplication::ETargetKind::Topic);
             UNIT_ASSERT_VALUES_EQUAL(object.GetValueOrDefault<Schema::SchemaObjects::PartitionCount>(), 4);
 
@@ -415,6 +421,11 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         const auto dst = env.Destination.GetDescription("/Root/dst/table");
         UNIT_ASSERT_C(dst.GetPathDescription().HasTable(), dst.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL(dst.GetPathDescription().GetTable().TableIndexesSize(), 0);
+
+        env.RebootController();
+        const auto rebooted = PublicDescribe(env);
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", rebooted.GetReplicationDescription().GetSchemaSync()->NotReplicated),
+            "/Root/src/table/by_async");
     }
 }
 

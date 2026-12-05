@@ -6,6 +6,7 @@
 #include <google/protobuf/timestamp.pb.h>
 
 #include <util/string/builder.h>
+#include <util/string/join.h>
 
 namespace NKikimr::NReplication::NController {
 
@@ -54,15 +55,12 @@ TSchemaObject* TSchemaSyncState::FindByTargetId(ui64 targetId) {
     return FindObject(Objects, [&](const TSchemaObject& o) { return o.TargetId == targetId; });
 }
 
-void TSchemaSyncState::SetNotReplicatedIndexes(const TString& table, const std::optional<TVector<TString>>& indexes) {
-    if (!indexes) {
-        return;
+bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<TString>>& indexes) {
+    if (!indexes || object.NotReplicatedIndexes == *indexes) {
+        return false;
     }
-    if (indexes->empty()) {
-        NotReplicatedIndexes.erase(table);
-    } else {
-        NotReplicatedIndexes[table] = *indexes;
-    }
+    object.NotReplicatedIndexes = *indexes;
+    return true;
 }
 
 void TSchemaSyncState::Serialize(NKikimrReplication::TSchemaSyncState& out) const {
@@ -99,9 +97,9 @@ void TSchemaSyncState::Serialize(NKikimrReplication::TSchemaSyncState& out) cons
     for (const auto& path : NotReplicated) {
         out.AddNotReplicated(path);
     }
-    for (const auto& [table, indexes] : NotReplicatedIndexes) {
-        for (const auto& name : indexes) {
-            out.AddNotReplicated(TStringBuilder() << table << "/" << name);
+    for (const auto& [_, object] : Objects) {
+        for (const auto& name : object.NotReplicatedIndexes) {
+            out.AddNotReplicated(TStringBuilder() << object.SrcPath << "/" << name);
         }
     }
 }
@@ -116,6 +114,7 @@ void PersistSchemaObject(NIceDb::TNiceDb& db, ui64 rid, const TSchemaObject& obj
         NIceDb::TUpdate<Schema::SchemaObjects::TargetId>(object.TargetId),
         NIceDb::TUpdate<Schema::SchemaObjects::MissingCount>(object.MissingCount),
         NIceDb::TUpdate<Schema::SchemaObjects::Issue>(object.Issue),
+        NIceDb::TUpdate<Schema::SchemaObjects::NotReplicatedIndexes>(JoinSeq("/", object.NotReplicatedIndexes)),
         NIceDb::TUpdate<Schema::SchemaObjects::Kind>(object.Kind),
         NIceDb::TUpdate<Schema::SchemaObjects::PartitionCount>(object.PartitionCount));
 }

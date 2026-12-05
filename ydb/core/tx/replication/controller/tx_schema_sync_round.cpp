@@ -509,11 +509,31 @@ bool TController::IsParkedTable(const TReplication::ITarget& target) {
         && !target.GetDstPathId();
 }
 
-bool TController::IsSchemaSyncRemoval(const TReplication& replication, const TReplication::ITarget& target) {
-    return IsSchemaSync(replication.GetConfig())
-        && (target.GetDstState() == TReplication::EDstState::Removing
-            || target.GetStreamState() == TReplication::EStreamState::Removing
-            || target.GetStreamState() == TReplication::EStreamState::Removed);
+bool TController::IsSchemaSyncRemoval(TReplication& replication, const TReplication::ITarget& target) const {
+    if (!IsSchemaSync(replication.GetConfig())) {
+        return false;
+    }
+    if (target.GetDstState() == TReplication::EDstState::Removing
+        || target.GetStreamState() == TReplication::EStreamState::Removing
+        || target.GetStreamState() == TReplication::EStreamState::Removed)
+    {
+        return true;
+    }
+    // A removal that waits for an outstanding create shows only in its object.
+    const auto* object = FindSchemaObject(replication, target);
+    return object && (object->State == ESchemaObjectState::Dropping || object->State == ESchemaObjectState::Blocked);
+}
+
+bool TController::IsFailedSchemaSyncRemoval(TReplication& replication, const TReplication::ITarget& target) const {
+    return target.GetDstState() == TReplication::EDstState::Error && IsSchemaSyncRemoval(replication, target);
+}
+
+void TController::RetryFailedSchemaSyncRemovals(NIceDb::TNiceDb& db, TReplication& replication) {
+    for (auto* target : replication.GetTargets()) {
+        if (IsFailedSchemaSyncRemoval(replication, *target)) {
+            ResumeSchemaObjectRemoval(db, replication, *target);
+        }
+    }
 }
 
 void TController::EraseSchemaSyncOnDone(NIceDb::TNiceDb& db, TReplication& replication) {

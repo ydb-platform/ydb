@@ -115,6 +115,11 @@ TNodeResult TSqlCallExpr::BuildCall() {
         args.insert(args.end(), Args_.begin(), Args_.end());
     }
 
+    if (IsTtlExpression_ && !Node_ && Module_.empty() && !mustUseNamed && !IsExternalCall_
+        && AggMode_ == EAggregateMode::Normal && WindowName_.empty() && to_lower(Func_) == "range") {
+        return TNonNull(TNodePtr(new TCallNodeImpl(Pos_, "TtlRange", 2, 2, args)));
+    }
+
     auto result = BuildBuiltinFunc(Ctx_, Pos_, Func_, args,
                                    /*isYqlSelect=*/IsYqlSelectProduced_,
                                    Module_, AggMode_,

@@ -121,10 +121,6 @@ namespace NKikimr::NTabletFlatExecutor {
             output.Writer.WriteBTreeIndexV1 = settings.WriteBTreeIndexV1;
             output.Writer.WriteBTreeIndexV2 = settings.WriteBTreeIndexV2;
             output.Writer.ChannelsShares = settings.ChannelsShares;
-            if (tier) {
-                output.Layout.Layout.KeyIndexInDescriptor = tier->KeyIndexInDescriptor;
-                output.Layout.Layout.GroupIndexesInDescriptor = tier->GroupIndexesInDescriptor;
-            }
 
             auto addChannel = [&](ui8 channel) {
                 output.Writer.Slots.emplace_back(channel, groupForChannel(channel));
@@ -148,6 +144,8 @@ namespace NKikimr::NTabletFlatExecutor {
                 writerGroup.MaxBlobSize = settings.MaxBlobSize;
                 addChannel(room->Main);
                 if (group == 0) {
+                    output.Layout.Layout.KeyIndexInDescriptor = family.KeyIndexInDescriptor;
+                    output.Layout.Layout.GroupIndexesInDescriptor = family.GroupIndexesInDescriptor;
                     if (!tier) {
                         descriptorChannel = room->Main;
                     }

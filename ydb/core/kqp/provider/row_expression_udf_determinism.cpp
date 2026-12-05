@@ -1,6 +1,7 @@
 #include "row_expression_udf_determinism.h"
 
 #include <yql/essentials/core/langver/feature.gen.h>
+#include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/core/yql_type_annotation.h>
 #include <yql/essentials/minikql/mkql_function_registry.h>
@@ -191,6 +192,100 @@ bool HasTrustedBinding(TStringBuf module, TStringBuf function, const TTypeAnnota
         && registry.GetModuleFunctions(module).contains(TString(function));
 }
 
+constexpr TStringBuf NeverMatchesRegexp = R"(\b\B)";
+
+bool IsNamedUdf(const TExprNode& node, TStringBuf name) {
+    return node.IsCallable("Udf") && node.ChildrenSize() && node.Head().IsAtom(name);
+}
+
+const TExprNode& SkipJust(const TExprNode& node) {
+    return node.IsCallable("Just") && node.ChildrenSize() == 1 ? node.Head() : node;
+}
+
+// SQL LIKE and ILIKE both use the standard RE2 options and set only CaseSensitive.
+const TExprNode* FindLikeCaseSetting(const TExprNode& options) {
+    if (!options.IsCallable("NamedApply") || options.ChildrenSize() != 3 || !IsNamedUdf(options.Head(), "Re2.Options")
+        || !options.Child(1)->IsList() || options.Child(1)->ChildrenSize()
+        || !options.Tail().IsCallable("AsStruct") || options.Tail().ChildrenSize() != 1)
+    {
+        return nullptr;
+    }
+
+    const auto& setting = options.Tail().Head();
+    if (!setting.IsList() || setting.ChildrenSize() != 2 || !setting.Head().IsAtom("CaseSensitive")) {
+        return nullptr;
+    }
+    const auto& flag = SkipJust(setting.Tail());
+    return flag.IsCallable("Bool") && flag.ChildrenSize() == 1 && flag.Head().IsAtom({"true", "false", "1", "0"})
+        ? &setting : nullptr;
+}
+
+bool HasGuardedLikeRunConfig(const TExprNode& node, const TTypeAnnotationContext& types, const IFunctionRegistry& registry) {
+    if (!node.IsCallable("Udf") || node.ChildrenSize() < 2) {
+        return false;
+    }
+    const auto& config = *node.Child(1);
+    if (!config.IsList() || config.ChildrenSize() != 2 || !config.Head().IsCallable("If") || config.Head().ChildrenSize() != 3) {
+        return false;
+    }
+
+    const auto& options = SkipJust(config.Tail());
+    const auto& pattern = config.Head();
+    const auto& validator = pattern.Head();
+    // Validate the same pattern with the same options that Match will receive.
+    // The fallback is valid with the fixed LIKE options.
+    return FindLikeCaseSetting(options) && HasSupportedConfiguration(options.Head(), false)
+        && HasTrustedBinding("Re2", "Options", types, registry)
+        && pattern.Tail().IsCallable("String") && pattern.Tail().ChildrenSize() == 1
+        && pattern.Tail().Head().IsAtom(NeverMatchesRegexp)
+        && validator.IsCallable("Apply") && validator.ChildrenSize() == 3
+        && IsNamedUdf(validator.Head(), "Re2.IsValidRegexp")
+        && HasSupportedConfiguration(validator.Head(), false)
+        && HasTrustedBinding("Re2", "IsValidRegexp", types, registry)
+        && &SkipJust(*validator.Child(1)) == pattern.Child(1)
+        && validator.Child(2) == config.Child(1);
+}
+
+TExprNode::TPtr GuardLegacyLike(const TExprNode::TPtr& node, TExprContext& ctx) {
+    if (!IsNamedUdf(*node, "Re2.Match") || node->ChildrenSize() != 2) {
+        return node;
+    }
+    const auto& config = node->Tail();
+    if (!config.IsList() || config.ChildrenSize() != 2 || !config.Head().IsCallable("Apply")
+        || (config.Head().ChildrenSize() != 2 && config.Head().ChildrenSize() != 3)
+        || !IsNamedUdf(config.Head().Head(), "Re2.PatternFromLike"))
+    {
+        return node;
+    }
+    const auto& options = config.Tail();
+    const auto* caseSetting = FindLikeCaseSetting(options);
+    if (!caseSetting) {
+        return node;
+    }
+
+    const auto pos = node->Pos();
+    auto flag = caseSetting->TailPtr();
+    if (!flag->IsCallable("Just")) {
+        flag = ctx.NewCallable(pos, "Just", {std::move(flag)});
+    }
+    auto named = ctx.NewCallable(pos, "AsStruct", {ctx.NewList(pos, {caseSetting->HeadPtr(), std::move(flag)})});
+    auto preparedOptions = ctx.NewCallable(pos, "Just", {
+        ctx.ChangeChildren(options, {options.HeadPtr(), options.ChildPtr(1), std::move(named)})});
+    const auto& regexp = config.HeadPtr();
+    auto isValid = ctx.NewCallable(pos, "Apply", {
+        ctx.NewCallable(pos, "Udf", {ctx.NewAtom(pos, "Re2.IsValidRegexp")}),
+        ctx.NewCallable(pos, "Just", {regexp}),
+        preparedOptions});
+    // Escaping LIKE syntax can still produce an invalid RE2 program, for example
+    // from non-UTF-8 String bytes or a program exceeding RE2's memory limit.
+    // Use a valid pattern that always returns false, the default legacy result.
+    auto neverMatches = ctx.NewCallable(pos, "String", {ctx.NewAtom(pos, NeverMatchesRegexp)});
+    auto validRegexp = ctx.NewCallable(pos, "If", {std::move(isValid), regexp, std::move(neverMatches)});
+    return ctx.ChangeChildren(*node, {
+        node->HeadPtr(),
+        ctx.NewList(pos, {std::move(validRegexp), std::move(preparedOptions)})});
+}
+
 bool IsFalseOrNull(const TExprNode& node) {
     const auto& value = node.IsCallable("Just") && node.ChildrenSize() == 1 ? node.Head() : node;
     return value.IsCallable({"Null", "Nothing"})
@@ -214,6 +309,17 @@ bool HasStatelessDateTimeFormat(const TExprNode& node) {
 
 } // namespace
 
+TExprNode::TPtr PrepareGeneratedColumnLike(const TExprNode::TPtr& lambda, TLangVersion langVer, TExprContext& ctx) {
+    if (langVer >= NFeature::ValidateRegexp.MinLangVer) {
+        return lambda;
+    }
+    TExprNode::TPtr output;
+    TOptimizeExprSettings settings(nullptr);
+    settings.VisitChanges = true;
+    const auto status = OptimizeExpr(lambda, output, GuardLegacyLike, ctx, settings);
+    return status == IGraphTransformer::TStatus::Error ? nullptr : output;
+}
+
 ERowUdfDeterminism ClassifyRowUdf(const TExprNode& node, const TTypeAnnotationContext* types,
     const IFunctionRegistry* registry)
 {
@@ -228,8 +334,11 @@ ERowUdfDeterminism ClassifyRowUdf(const TExprNode& node, const TTypeAnnotationCo
 
     const bool regexp = UsesRegexpRunConfig(module, function);
     auto contract = FindContract(module, function);
-    if (regexp && types->LangVer >= NFeature::ValidateRegexp.MinLangVer) {
-        // Older versions consult a process environment setting on invalid patterns.
+    if (regexp && (types->LangVer >= NFeature::ValidateRegexp.MinLangVer
+        || (module == "Re2" && function == "Match" && HasGuardedLikeRunConfig(node, *types, *registry))))
+    {
+        // Before ValidateRegexp, an invalid regexp can consult
+        // YQL_RE2_REGEXP_PROBABILITY_FAIL. The guarded LIKE config prevents that.
         contract = EContract::Deterministic;
     }
     const bool allowRunConfig = regexp || (module == "Dsv" && function == "ReadRecord");

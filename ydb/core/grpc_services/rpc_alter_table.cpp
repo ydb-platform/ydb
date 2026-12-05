@@ -128,6 +128,8 @@ private:
            HFunc(NSchemeShard::TEvIndexBuilder::TEvGetResponse, Handle);
            HFunc(NSchemeShard::TEvForcedCompaction::TEvCreateResponse, Handle);
            HFunc(NSchemeShard::TEvForcedCompaction::TEvGetResponse, Handle);
+           HFunc(NSchemeShard::TEvSetColumnConstraint::TEvCreateResponse, Handle);
+           HFunc(NSchemeShard::TEvSetColumnConstraint::TEvGetResponse, Handle);
            default: TBase::StateWork(ev);
         }
     }
@@ -449,6 +451,8 @@ private:
             GetIndexStatus(ctx);
         } else if (OpType == EOp::Compact) {
             GetCompactionStatus(ctx);
+        } else if (OpType == EOp::SetColumnConstraint) {
+            GetSetColumnConstraintStatus(ctx);
         } else {
             TBase::OnNotifyTxCompletionResult(ev, ctx);
         }
@@ -535,6 +539,48 @@ private:
     NKikimrIndexBuilder::TIndexBuildSettings IndexBuildSettings;
     NKikimrForcedCompaction::TForcedCompactionSettings ForcedCompactionSettings;
     NKikimrSetColumnConstraint::TSetColumnConstraintSettings SetColumnConstraintSettings;
+
+    void Handle(NSchemeShard::TEvSetColumnConstraint::TEvCreateResponse::TPtr& ev, const TActorContext& ctx) {
+        const auto& response = ev->Get()->Record;
+
+        YDB_LOG_DEBUG_COMP(NKikimrServices::TX_PROXY, "Handle TEvSetColumnConstraint::TEvCreateResponse",
+            {"logPrefix", LogPrefix},
+            {"record", response.ShortDebugString()});
+
+        if (response.GetStatus() != Ydb::StatusIds::SUCCESS) {
+            Reply(response.GetStatus(), response.GetIssues(), ctx);
+        } else if (GetOperationMode() == Ydb::Operations::OperationParams::SYNC) {
+            DoSubscribe(ctx);
+        } else {
+            Ydb::Operations::Operation operation;
+            operation.set_id(NOperationId::ProtoToString(ToOperationId(response.GetSetColumnConstraint())));
+            operation.set_ready(false);
+            ReplyOperation(operation);
+        }
+    }
+
+    void GetSetColumnConstraintStatus(const TActorContext& ctx) {
+        auto request = std::make_unique<NSchemeShard::TEvSetColumnConstraint::TEvGetRequest>(DatabaseName, TxId);
+        ForwardToSchemeShard(ctx, std::move(request));
+    }
+
+    void Handle(NSchemeShard::TEvSetColumnConstraint::TEvGetResponse::TPtr& ev, const TActorContext& ctx) {
+        const auto& record = ev->Get()->Record;
+
+        YDB_LOG_DEBUG_COMP(NKikimrServices::TX_PROXY, "Handle TEvSetColumnConstraint::TEvGetResponse",
+            {"logPrefix", LogPrefix},
+            {"record", record.ShortDebugString()});
+
+        if (record.GetStatus() != Ydb::StatusIds::SUCCESS) {
+            Reply(record.GetStatus(), record.GetIssues(), ctx);
+        } else {
+            Ydb::Operations::Operation operation;
+            ::NKikimr::NGRpcService::ToOperation(record.GetSetColumnConstraint(), &operation);
+            operation.mutable_issues()->MergeFrom(record.GetIssues());
+            ReplyOperation(operation);
+        }
+    }
+
 };
 
 void DoAlterTableRequest(std::unique_ptr<IRequestOpCtx> p, const IFacilityProvider& f) {

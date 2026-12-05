@@ -473,6 +473,8 @@ void PrepareDropping(
 {
     Y_ABORT_UNLESS(IsIn({TExportInfo::EState::AutoDropping, TExportInfo::EState::Dropping}, droppingState));
 
+    exportInfo.DropIssue.clear();
+    exportInfo.PendingDropItems.clear();
     exportInfo.WaitTxId = InvalidTxId;
     exportInfo.State = droppingState;
     ss->PersistExportState(db, exportInfo);

@@ -501,7 +501,7 @@ Y_UNIT_TEST_SUITE(TBsLocalRecovery) {
 
     Y_UNIT_TEST(MultiPutWriteRestartRead) {
         auto vdiskSetup = std::make_shared<TFastVDiskSetup>();
-        auto settings = TMultiPutWriteRestartReadSettings::OneSetup(1000, 10, 10, UNK, vdiskSetup);
+        auto settings = TMultiPutWriteRestartReadSettings::OneSetup(1000, 10, 37, UNK, vdiskSetup);
         MultiPutWriteRestartRead(settings, TIMEOUT);
     }
 

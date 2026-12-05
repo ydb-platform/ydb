@@ -1065,4 +1065,41 @@ Y_UNIT_TEST_SUITE(TSchemeShardLoginTest) {
         TestIsAdmin( /* admins */ {"user-admin"}, /* testUser */ "user1", /* isAdmin */ false);
         TestIsAdmin( /* admins */ {"user1"}, /* testUser */ "user1", /* isAdmin */ true);
     }
+
+    Y_UNIT_TEST(GroupRenameDoesNotGrantAdmin) {
+        TTestBasicRuntime runtime;
+        runtime.AddAppDataInit([] (ui32, NKikimr::TAppData& appData) {
+            appData.AdministrationAllowedSIDs = {"admin"};
+        });
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        const auto userHashes = MakeTestPasswordHashes("password1");
+        CreateAlterLoginCreateUser(runtime, ++txId, "/MyRoot", "user1", userHashes.HashedPassword);
+        CreateAlterLoginCreateGroup(runtime, ++txId, "/MyRoot", "group1");
+        AlterLoginAddGroupMembership(runtime, ++txId, "/MyRoot", "user1", "group1");
+
+        auto resultLogin = Login(runtime, "user1", NLoginProto::ESaslAuthMech::Plain,
+            NLoginProto::EHashType::ScramSha256, userHashes.ScramServerKey);
+        UNIT_ASSERT_VALUES_EQUAL(resultLogin.error(), "");
+        UNIT_ASSERT_VALUES_EQUAL(resultLogin.GetIsAdmin(), false);
+
+        auto modifyTx = std::make_unique<TEvSchemeShard::TEvModifySchemeTransaction>(++txId, TTestTxConfig::SchemeShard);
+        auto transaction = modifyTx->Record.AddTransaction();
+        transaction->SetWorkingDir("/MyRoot");
+        transaction->SetOperationType(NKikimrSchemeOp::EOperationType::ESchemeOpAlterLogin);
+        auto renameGroup = transaction->MutableAlterLogin()->MutableRenameGroup();
+        renameGroup->SetGroup("group1");
+        renameGroup->SetNewName("admin");
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, modifyTx.release());
+        // A rejected rename is safe; an accepted rename must not grant admin rights.
+        TestModificationResults(runtime, txId, {{NKikimrScheme::StatusSuccess}, {NKikimrScheme::StatusPreconditionFailed}});
+
+        resultLogin = Login(runtime, "user1", NLoginProto::ESaslAuthMech::Plain,
+            NLoginProto::EHashType::ScramSha256, userHashes.ScramServerKey);
+        UNIT_ASSERT_VALUES_EQUAL(resultLogin.error(), "");
+        auto describe = DescribePath(runtime, TTestTxConfig::SchemeShard, "/MyRoot");
+        CheckToken(resultLogin.token(), describe, "user1");
+        UNIT_ASSERT_VALUES_EQUAL(resultLogin.GetIsAdmin(), false);
+    }
 }

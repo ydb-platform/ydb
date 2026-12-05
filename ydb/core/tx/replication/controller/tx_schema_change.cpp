@@ -905,7 +905,6 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
         .RequireTargetFlush = global
             && !GlobalWriteTxs.GetAssignedTxIds().empty()
             && it->second.TargetFlushTxIds.empty(),
-        .GlobalConsistency = global,
     };
     const auto actorId = ctx.Register(CreateSchemaChangeDstAlterer(ctx.SelfID, replication->GetSchemeShardId(),
         key.first, key.second, target->GetKind(), target->GetDstPathId(), it->second.Schema, settings));

@@ -1941,8 +1941,8 @@ void CheckStoppedWorker(bool gone) {
     fixture.Heartbeat(first, 100);
     fixture.Heartbeat(second, 100);
     fixture.Stop(1, gone);
-    fixture.AssignTxId(150);
-    fixture.Heartbeat(second, 110);
+    fixture.AssignTxId(150, 100);
+    fixture.Heartbeat(second, 150);
     // The remaining worker supplies the whole heartbeat quorum, allowing the
     // service to evict this assignment and ask the controller for it again.
     fixture.CheckTxId(second, 140, 150, false,
@@ -1953,12 +1953,12 @@ void CheckRecreatedWorkerWaitsForHeartbeat(bool gone) {
     TServiceFixture fixture;
     const auto first = fixture.Add(1);
     const auto second = fixture.Add(2);
-    fixture.Heartbeat(first, 100);
+    fixture.Heartbeat(first, 200);
     fixture.Heartbeat(second, 100);
     fixture.Stop(1, gone);
     UNIT_ASSERT_VALUES_UNEQUAL(fixture.Add(1), first);
-    fixture.AssignTxId(150);
-    fixture.Heartbeat(second, 110);
+    fixture.AssignTxId(150, 100);
+    fixture.Heartbeat(second, 160);
     // The replacement has not sent a heartbeat yet. Its predecessor must not
     // satisfy the quorum and enable eviction on the other worker's heartbeat.
     fixture.CheckTxId(second, 140, 150, true,
@@ -1972,13 +1972,13 @@ void CheckRecreatedWorker(bool gone) {
     fixture.Stop(1, gone);
     const auto replacement = fixture.Add(1);
     UNIT_ASSERT_VALUES_UNEQUAL(replacement, first);
-    fixture.AssignTxId(150);
+    fixture.AssignTxId(150, 100);
     fixture.Heartbeat(replacement, 200);
     // Only the replacement's heartbeat may affect eviction. A newly added
     // worker probes the assignment without having reported any progress yet.
     const auto probe = fixture.Add(2);
-    fixture.CheckTxId(probe, 140, 150, true,
-        "Previous incarnation's heartbeat evicted a cached tx-id assignment");
+    fixture.CheckTxId(probe, 140, 150, false,
+        "Previous incarnation's heartbeat kept a passed tx-id assignment cached");
 }
 
 } // anonymous namespace
@@ -2018,10 +2018,10 @@ Y_UNIT_TEST_SUITE(ReplicationServiceSession) {
             UNIT_ASSERT_VALUES_UNEQUAL(replacement, actor);
             actor = replacement;
             const ui64 boundary = 100 * i + 50;
-            fixture.AssignTxId(boundary);
+            fixture.AssignTxId(boundary, boundary - 50);
             fixture.Heartbeat(actor, 100 * (i + 1));
             const auto probe = fixture.Add(2);
-            fixture.CheckTxId(probe, boundary - 10, boundary, true,
+            fixture.CheckTxId(probe, boundary - 10, boundary, false,
                 "Repeated worker replacement retains an old heartbeat");
             fixture.Stop(2);
         }
@@ -2034,10 +2034,10 @@ Y_UNIT_TEST_SUITE(ReplicationServiceSession) {
         fixture.Heartbeat(actor, 200);
         fixture.CheckIgnoredHeartbeat(actor, 200);
         fixture.CheckIgnoredHeartbeat(actor, 150);
-        fixture.AssignTxId(150);
+        fixture.AssignTxId(150, 100);
         fixture.Heartbeat(actor, 210);
         const auto probe = fixture.Add(2);
-        fixture.CheckTxId(probe, 140, 150, true,
+        fixture.CheckTxId(probe, 140, 150, false,
             "A repeated or older heartbeat changed tx-id cache eviction");
     }
 
@@ -2049,8 +2049,8 @@ Y_UNIT_TEST_SUITE(ReplicationServiceSession) {
         UNIT_ASSERT_VALUES_UNEQUAL(first, second);
         fixture.Stop(1, true);
         const auto third = fixture.Add(1);
-        fixture.AssignTxId(150);
-        fixture.Heartbeat(third, 100);
+        fixture.AssignTxId(150, 100);
+        fixture.Heartbeat(third, 150);
         fixture.CheckTxId(third, 140, 150, false,
             "Stopping before the first heartbeat corrupted subsequent heartbeat quorum");
     }
@@ -2084,6 +2084,45 @@ Y_UNIT_TEST_SUITE(ReplicationServiceSession) {
 
         // then
         fixture.CheckTxIdRequest(65);
+    }
+
+    Y_UNIT_TEST(ShouldEvictIntervalWhenHeartbeatReachesItsEnd) {
+        // given
+        TServiceFixture fixture;
+        const auto worker = fixture.Add(1);
+        fixture.AssignTxId(100, 0);
+
+        // when
+        fixture.Heartbeat(worker, 100);
+
+        // then
+        fixture.CheckTxId(worker, 90, 100, false, "A passed interval must be evicted from the tx-id cache");
+    }
+
+    Y_UNIT_TEST(ShouldKeepIntervalWhenHeartbeatIsInsideIt) {
+        // given
+        TServiceFixture fixture;
+        const auto worker = fixture.Add(1);
+        fixture.AssignTxId(200, 100);
+
+        // when
+        fixture.Heartbeat(worker, 150);
+
+        // then
+        fixture.CheckTxId(worker, 160, 200, true, "An interval ahead of the heartbeat must stay in the tx-id cache");
+    }
+
+    Y_UNIT_TEST(ShouldRequestControllerWhenCachedIntervalHasNoBegin) {
+        // given
+        TServiceFixture fixture;
+        const auto worker = fixture.Add(1);
+        fixture.AssignTxId(200);
+
+        // when
+        fixture.RequestTxId(worker, 160);
+
+        // then
+        fixture.CheckTxIdRequest(160);
     }
 }
 

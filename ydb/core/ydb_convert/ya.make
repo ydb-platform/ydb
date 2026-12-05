@@ -29,10 +29,10 @@ PEERDIR(
     ydb/core/tablet_flat/base
     ydb/core/tx/columnshard/engines/scheme/defaults/common
     ydb/core/util
+    ydb/library/backup/restore_path
     ydb/library/conclusion
     ydb/library/mkql_proto/protos
     ydb/public/api/protos
-    ydb/public/lib/ydb_cli/dump/util
     yql/essentials/core
     yql/essentials/minikql/dom
     yql/essentials/providers/result/expr_nodes

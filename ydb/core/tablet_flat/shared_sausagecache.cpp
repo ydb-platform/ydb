@@ -25,6 +25,41 @@
 
 namespace NKikimr::NSharedCache {
 
+TRequest::~TRequest() {
+    ReleaseCollection();
+}
+
+void TRequest::ReleaseCollection() {
+    if (CollectionOwner) {
+        CollectionOwner->RemoveRequest(*this);
+    }
+}
+
+void TRequest::RetireQueuedWalk() {
+    Y_ENSURE(WalkCollectionId);
+    ReleaseCollection();
+    PageCollection.Reset();
+    MarkResponded();
+}
+
+TCollection::~TCollection() {
+    while (!Requests.Empty()) {
+        Requests.Front()->ReleaseCollection();
+    }
+}
+
+void TCollection::AddRequest(TRequest& request) {
+    Y_ENSURE(!request.CollectionOwner && request.PageCollection);
+    request.CollectionOwner = this;
+    Requests.PushBack(&request);
+}
+
+void TCollection::RemoveRequest(TRequest& request) {
+    Y_ENSURE(request.CollectionOwner == this);
+    request.CollectionOwner = nullptr;
+    request.TIntrusiveListItem<TRequest, TCollectionRequestTag>::Unlink();
+}
+
 TSharedCacheConfig ResolveSharedCacheConfig(const NKikimrConfig::TAppConfig& config, const TAppData* fallback) {
     TSharedCacheConfig result;
     if (config.HasBootstrapConfig() && config.GetBootstrapConfig().HasSharedCacheConfig()) {
@@ -136,9 +171,14 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
 
     THashMap<TLogoBlobID, TCollection> Collections;
     TCacheBTreeWalkController Walks{ *this };
-    // Keyed by the per-fetch TBlockIO actor returned by Start; removed when its TEvData arrives.
-    // A fetch that dies without reporting leaves both this entry and its run waiting for completion.
-    THashMap<TActorId, TLogoBlobID> WalkFetches;
+
+    struct TFetchInfo {
+        TLogoBlobID CollectionId;
+        TLogoBlobID WalkCollectionId;
+    };
+
+    // BIO owns its descriptor; this map tracks collection expiry and walk completion
+    THashMap<TActorId, TFetchInfo> Fetches;
     TPendingInMemoryPages PendingInMemoryPages;
     THashMap<TActorId, THashMap<TCollection*, TIntrusiveList<TRequest>>> Owners;
     TRequestQueue AsyncRequests{EBlockIOFetchTypeCookie::AsyncQueue};
@@ -502,15 +542,18 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
                 if (auto* collection = Collections.FindPtr(request->Label)) {
                     for (TPageOffset offset : request->QueuePagesToRequest) {
                         if (auto* page = collection->PageSet.FindPage(offset);
-                            page && page->State == PageStatePending) {
+                            page && page->State == PageStatePendingWalk)
+                        {
                             // Walk requests register no waiter. A live waiter here belongs to another
-                            // queued request; Fast/None requests promote Pending to Requested immediately.
+                            // queued request; Fast/None requests have already promoted the page.
                             const auto* pendingRequests = collection->PendingRequests.FindPtr(offset);
                             const bool hasLiveRequest =
                                 pendingRequests && AnyOf(*pendingRequests, [](const auto& item) {
                                     return !item.first->IsResponded();
                                 });
-                            if (!hasLiveRequest) {
+                            if (hasLiveRequest) {
+                                page->State = PageStatePending;
+                            } else {
                                 RemoveAlivePage(page);
                                 const bool erased = collection->PageSet.ErasePage(offset);
                                 Y_ENSURE(erased);
@@ -518,7 +561,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
                         }
                     }
                 }
-                request->MarkResponded();
+                request->RetireQueuedWalk();
             }
         }
     }
@@ -645,6 +688,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
             case PageStateRequested:
             case PageStateRequestedAsync:
             case PageStatePending:
+            case PageStatePendingWalk:
                 Counters.CacheMissPages->Inc();
                 Counters.CacheMissBytes->Add(page->Size);
                 if (page->CacheMode == NTable::NPage::ECacheMode::TryKeepInMemory) {
@@ -667,6 +711,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
         auto request = MakeIntrusive<TRequest>();
         request->Label = msg->PageCollection->Label();
         request->PageCollection = std::move(msg->PageCollection);
+        collection.AddRequest(*request);
         request->Sender = ev->Sender;
         request->Priority = msg->Priority;
         request->EventCookie = ev->Cookie;
@@ -718,6 +763,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
                     break;
                 case PageStateRequestedAsync:
                 case PageStatePending:
+                case PageStatePendingWalk:
                     if (!queue) {
                         pagesToRequest.emplace_back(offset, page->Size, page->Type, page->Crc32);
                         pagesToRequestBytes += page->Size;
@@ -790,8 +836,9 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
                     ++nthToRequest;
 
                     auto* page = collection->PageSet.FindPage(offset);
-                    if (!page || page->State != PageStatePending)
+                    if (!page || !page->IsPending()) {
                         continue;
+                    }
 
                     ++nthToLoad;
                     queue.InFly += page->Size;
@@ -805,8 +852,9 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
                     toLoad.reserve(nthToLoad);
                     for (TPageOffset offset : request.QueuePagesToRequest) {
                         auto* page = collection->PageSet.FindPage(offset);
-                        if (!page || page->State != PageStatePending)
+                        if (!page || !page->IsPending()) {
                             continue;
+                        }
 
                         toLoad.emplace_back(offset, page->Size, page->Type, page->Crc32);
                         page->State = PageStateRequestedAsync;
@@ -850,6 +898,28 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
         }
     }
 
+    EPage DropUnrequestedPendingPage(TCollection& collection, TPageOffset offset) {
+        auto* page = collection.PageSet.FindPage(offset);
+        if (!page || page->State != PageStatePending) {
+            return EPage::Undef;
+        }
+
+        const EPage type = page->Type;
+        if (page->CacheMode == ECacheMode::TryKeepInMemory
+            && collection.InMemoryOwners
+            && !NPageCollection::IsDeadPage(
+                type, collection.PageCollection->SkipBTreeIndexV1Shadow()))
+        {
+            // Preload may have deferred to the ordinary request
+            PendingInMemoryPages[collection.Id].emplace(
+                TPageLocation(offset, page->Size, type, page->Crc32));
+        }
+        RemoveAlivePage(page);
+        const bool erased = collection.PageSet.ErasePage(offset);
+        Y_ENSURE(erased);
+        return type;
+    }
+
     void DropPendingRequest(TIntrusivePtr<TRequest>& request) {
         // Note: pending requests that were responded during Unregister and Detach
         // should be removed from PendingRequests manually
@@ -866,15 +936,21 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
         auto *collection = Collections.FindPtr(request->Label);
         Y_ENSURE(collection);
 
+        bool indexPagesChanged = false;
         for (TPageOffset offset : request->QueuePagesToRequest) {
             auto pageRequestsIt = collection->PendingRequests.find(offset);
             if (pageRequestsIt != collection->PendingRequests.end()) {
                 if (pageRequestsIt->second.erase(request) && pageRequestsIt->second.empty()) {
                     collection->PendingRequests.erase(pageRequestsIt);
+                    indexPagesChanged |=
+                        DropUnrequestedPendingPage(*collection, offset) == EPage::BTreeIndexV2;
                 }
             }
         }
 
+        if (indexPagesChanged) {
+            Walks.IndexPagesChanged(collection->Id);
+        }
         TryDropExpiredCollection(*collection);
 
         // Note: sent request pages will be kept in PendingRequests until their pages are loaded
@@ -936,9 +1012,11 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
             }
             Counters.PageCollectionOwners->Dec();
 
-            TryMoveToRegularCache(*collection, ev->Sender);
             const TLogoBlobID pageCollectionId = collection->Id;
-            Walks.UpdateSeeds(*collection, ev->Sender, {});
+            TryMoveToRegularCache(*collection, ev->Sender);
+            if (auto* current = Collections.FindPtr(pageCollectionId)) {
+                Walks.UpdateSeeds(*current, ev->Sender, {});
+            }
 
             // Cancelling the last walk may already have expired the collection.
             // Its owner-map key is not dereferenced again before the owner entry is erased below.
@@ -988,7 +1066,9 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
         Counters.PageCollectionOwners->Dec();
 
         TryMoveToRegularCache(*collection, ev->Sender);
-        Walks.UpdateSeeds(*collection, ev->Sender, {});
+        if (auto* current = Collections.FindPtr(pageCollectionId)) {
+            Walks.UpdateSeeds(*current, ev->Sender, {});
+        }
 
         // Cancelling the last walk may already have expired the collection.
         if (auto* current = Collections.FindPtr(pageCollectionId)) {
@@ -998,11 +1078,19 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
 
     void Handle(NBlockIO::TEvData::TPtr &ev, const TActorContext& ctx) {
         auto *msg = ev->Get();
-        TLogoBlobID walkCollectionId;
-        if (auto it = WalkFetches.find(ev->Sender); it != WalkFetches.end()) {
-            walkCollectionId = it->second;
-            WalkFetches.erase(it);
+        TFetchInfo fetchInfo;
+        if (auto it = Fetches.find(ev->Sender); it != Fetches.end()) {
+            fetchInfo = it->second;
+            Fetches.erase(it);
         }
+        const auto walkCollectionId = fetchInfo.WalkCollectionId;
+        Y_DEFER {
+            if (auto* collection = Collections.FindPtr(fetchInfo.CollectionId)) {
+                Y_ENSURE(collection->InFlightFetches);
+                --collection->InFlightFetches;
+                TryDropExpiredCollection(*collection);
+            }
+        };
 
         LOG_TRACE_S(ctx, NKikimrServices::TABLET_SAUSAGECACHE, "Receive page collection " << msg->PageCollection->Label()
             << " status " << msg->Status
@@ -1141,10 +1229,15 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
         // Drop unnecessary collections from memory
         if (!collection.Owners &&
             !collection.PendingRequests &&
+            !collection.InFlightFetches &&
             Walks.IsIdle(collection.Id) &&
             collection.PageSet.empty())
         {
             Y_DEBUG_ABORT_UNLESS(collection.InMemoryOwners.empty());
+            // No waiters or fetches remain, so remaining registrations belong to redundant queued walks.
+            while (!collection.Requests.Empty()) {
+                collection.Requests.Front()->RetireQueuedWalk();
+            }
             auto pageCollectionId = collection.Id;
             LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::TABLET_SAUSAGECACHE, "Drop expired page collection " << pageCollectionId);
             Walks.EraseCollection(pageCollectionId);
@@ -1302,6 +1395,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
             return;
         }
 
+        request.ReleaseCollection();
         TAutoPtr<NSharedCache::TEvResult> result = new NSharedCache::TEvResult(std::move(request.PageCollection), NKikimrProto::OK, request.RequestCookie);
         result->Pages = std::move(request.ReadyPages);
         result->WaitPad = std::move(request.WaitPad);
@@ -1325,6 +1419,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
             return;
         }
 
+        request.ReleaseCollection();
         TAutoPtr<NSharedCache::TEvResult> result = new NSharedCache::TEvResult(std::move(request.PageCollection), error, request.RequestCookie);
         result->WaitPad = std::move(request.WaitPad);
 
@@ -1374,6 +1469,9 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
     }
 
     void SendRequest(TRequest& request, TVector<TPageLocation>&& pages, ui64 bytes, EBlockIOFetchTypeCookie cookie) {
+        Y_ENSURE(request.CollectionOwner);
+        ++request.CollectionOwner->InFlightFetches;
+        const TFetchInfo fetchInfo{ request.PageCollection->Label(), request.WalkCollectionId };
         if (request.WalkCollectionId) {
             Walks.FetchStarted(request.WalkCollectionId);
         }
@@ -1381,8 +1479,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
 
         // fetch cookie -> requested size
         // event cookie -> queue type
-        auto *fetch = new NBlockIO::TEvFetch(request.Priority, request.PageCollection,
-            std::move(pages), bytes);
+        auto* fetch = new NBlockIO::TEvFetch(
+            request.Priority, request.PageCollection, std::move(pages), bytes);
         if (cookie == EBlockIOFetchTypeCookie::AsyncQueue || cookie == EBlockIOFetchTypeCookie::ScanQueue) {
             // Note: queued requests can fetch multiple times, so copy trace id
             fetch->TraceId = NWilson::TTraceId(request.TraceId);
@@ -1390,10 +1488,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
             fetch->TraceId = std::move(request.TraceId);            
         }
         const TActorId bioActor = NBlockIO::Start(this, request.Sender, static_cast<ui64>(cookie), fetch);
-        if (request.WalkCollectionId) {
-            const bool inserted = WalkFetches.emplace(bioActor, request.WalkCollectionId).second;
-            Y_ENSURE(inserted);
-        }
+        const bool inserted = Fetches.emplace(bioActor, fetchInfo).second;
+        Y_ENSURE(inserted);
     }
 
     void DropCollection(TCollection &collection, NKikimrProto::EReplyStatus blobStorageError, EBlockIOFetchTypeCookie fetchType) {
@@ -1491,14 +1587,16 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
         AliveInMemoryBytes -= bytesToMove;
         ActualizeCacheSizeLimit();
 
-        PendingInMemoryPages.erase(collection.Id);
-        Walks.DropIndexOnlyWalks(collection.Id);
+        const TLogoBlobID pageCollectionId = collection.Id;
+        PendingInMemoryPages.erase(pageCollectionId);
         // TODO: move pages async and batched
         for (const auto& ptr : collection.PageSet) {
             TryChangeCacheMode(ptr.Get(), ECacheMode::Regular);
         }
 
         Evict(Cache.EnsureLimits());
+        // Walk cancellation can pump the request queues and expire this collection
+        Walks.DropIndexOnlyWalks(pageCollectionId);
     }
 
     void TryMoveToTryKeepInMemoryCache(TCollection& collection, TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection, const TActorId& owner) {
@@ -1622,18 +1720,23 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
         auto request = MakeIntrusive<TRequest>();
         request->Label = collection.Id;
         request->PageCollection = collection.PageCollection;
+        collection.AddRequest(*request);
         request->Priority = NBlockIO::EPriority::Bkgr;
         request->WalkCollectionId = walkCollectionId;
         if (collection.InMemoryOwners) {
             request->Sender = *collection.InMemoryOwners.begin();
         } else if (collection.Owners) {
             request->Sender = *collection.Owners.begin();
+        } else if (const auto* dataCollection = Collections.FindPtr(walkCollectionId);
+                   dataCollection && dataCollection->Owners)
+        {
+            request->Sender = *dataCollection->Owners.begin();
         }
 
         // No result is expected: the queue only sends the pages and bounds what is in flight.
         for (const auto& location : locations) {
             auto* page = EnsurePage(collection, location, ECacheMode::Regular);
-            page->State = PageStatePending;
+            page->State = PageStatePendingWalk;
             request->QueuePagesToRequest.push_back(location.Offset);
         }
 
@@ -1729,6 +1832,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
             if (pagesToRequest) {
                 TRequest request;
                 request.PageCollection = collection->PageCollection;
+                collection->AddRequest(request);
                 request.Sender = owner;
                 request.Priority = NBlockIO::EPriority::Bulk;
                 LOG_TRACE_S(*TlsActivationContext, NKikimrServices::TABLET_SAUSAGECACHE, "Request page collection " << request.PageCollection->Label()

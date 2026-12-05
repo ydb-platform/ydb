@@ -92,22 +92,32 @@ void TCacheBTreeWalkController::CancelWalkRun(TCollection& collection) {
 
 void TCacheBTreeWalkController::UpdateSeeds(TCollection& collection, const TActorId& owner,
     TVector<NSharedCache::TEvAttach::TBtreeSeed> seeds, bool replayStickyWalk) {
-    auto* current = State(collection.Id).SeedsByOwner.FindPtr(owner);
+    const TLogoBlobID dataId = collection.Id;
+    auto& state = State(dataId);
+    const auto* current = state.SeedsByOwner.FindPtr(owner);
     // Production seeds are ordered current then historic, with at most two per owner.
     const bool same = current ? *current == seeds : seeds.empty();
-    const bool unblock = State(collection.Id).ControllerState == EWalkControllerState::Blocked;
+    const bool unblock = state.ControllerState == EWalkControllerState::Blocked;
     if (same && !unblock && !replayStickyWalk) {
         return;
     }
 
     if (seeds) {
-        State(collection.Id).SeedsByOwner[owner] = std::move(seeds);
+        state.SeedsByOwner[owner] = std::move(seeds);
     } else {
-        State(collection.Id).SeedsByOwner.erase(owner);
+        state.SeedsByOwner.erase(owner);
     }
-    State(collection.Id).ControllerState = EWalkControllerState::Pending;
-    UpdateWalkIndex(collection.Id);
+    state.ControllerState = EWalkControllerState::Pending;
+    const TLogoBlobID oldIndexId = state.IndexCollectionId;
+    UpdateWalkIndex(dataId);
+    const bool recheckOldIndex =
+        oldIndexId && oldIndexId != dataId && oldIndexId != state.IndexCollectionId;
     CancelWalkRun(collection);
+    if (recheckOldIndex) {
+        if (auto* oldIndex = Host.FindWalkCollection(oldIndexId)) {
+            Host.TryDropExpiredCollection(*oldIndex);
+        }
+    }
 }
 
 void TCacheBTreeWalkController::RestartWalkRun(TCollection& collection) {
@@ -381,9 +391,22 @@ void TCacheBTreeWalkController::Advance() {
         [&](const TLogoBlobID& id) {
             auto* collection = Host.FindWalkCollection(id);
             Y_ENSURE(collection && State(collection->Id).Run);
-            return State(collection->Id).Run->Advance([&](TCacheBTreeWalk& walk) {
+            auto& run = *State(collection->Id).Run;
+            const auto result = run.Advance([&](TCacheBTreeWalk& walk) {
                 AdvanceWalk(walk, collection->Id);
             });
+            if (result == TWalkRun::EAdvanceResult::Draining) {
+                // Another read may have supplied pages the walk still has queued
+                const auto& indexId = run.Walks.front().Seed.IndexCollectionId;
+                if (auto* index = Host.FindWalkCollection(indexId)) {
+                    index->Requests.ForEach([&](TRequest* request) {
+                        if (request->WalkCollectionId == id) {
+                            request->RetireQueuedWalk();
+                        }
+                    });
+                }
+            }
+            return result;
         },
         [&](const TLogoBlobID& id) {
             if (auto* collection = Host.FindWalkCollection(id)) {

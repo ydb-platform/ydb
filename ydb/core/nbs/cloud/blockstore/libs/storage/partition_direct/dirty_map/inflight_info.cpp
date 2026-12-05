@@ -36,6 +36,7 @@ TInflightInfo::TInflightInfo(TInflightInfo&& other) noexcept
     , Disabled(other.Disabled)
     , WriteRequested(other.WriteRequested)
     , WriteConfirmed(other.WriteConfirmed)
+    , HostsWithAllWritesAnswered(other.HostsWithAllWritesAnswered)
     , FlushRequested(other.FlushRequested)
     , FlushConfirmed(other.FlushConfirmed)
     , EraseRequested(other.EraseRequested)
@@ -71,6 +72,7 @@ void TInflightInfo::RestorePBuffer(THostIndex host)
 
     WriteRequested.Set(host);
     WriteConfirmed.Set(host);
+    HostsWithAllWritesAnswered.Set(host);
 
     ApplyBytes(host, IReadyQueue::EPBufferCounter::Total, true);
 
@@ -89,18 +91,33 @@ void TInflightInfo::RestorePBuffer(THostIndex host)
 
 void TInflightInfo::OnWritten(
     THostMask writeRequested,
-    THostMask writeConfirmed)
+    THostMask writeConfirmed,
+    THostMask hostsWithAllWritesAnswered)
 {
     Y_ABORT_UNLESS(State == EState::PBufferPendingWrite);
     Y_ABORT_UNLESS(WriteConfirmed.Count() == 0);
     Y_ABORT_UNLESS(writeConfirmed.Count() >= QuorumDirectBlockGroupHostCount);
 
+    Y_ABORT_UNLESS(writeConfirmed.Exclude(writeRequested).Empty());
+    Y_ABORT_UNLESS(hostsWithAllWritesAnswered.Exclude(writeRequested).Empty());
+
     WriteRequested = writeRequested;
     WriteConfirmed = writeConfirmed;
+    HostsWithAllWritesAnswered = hostsWithAllWritesAnswered;
     SetState(EState::PBufferWritten);
 
     ApplyBytes(WriteRequested, IReadyQueue::EPBufferCounter::Total, true);
     ReadyQueue->Register(*this, IReadyQueue::EQueueType::Flush);
+}
+
+void TInflightInfo::MarkWritesAnswered(THostMask hosts)
+{
+    Y_ABORT_UNLESS(hosts.Exclude(WriteRequested).Empty());
+
+    HostsWithAllWritesAnswered = HostsWithAllWritesAnswered.Union(hosts);
+    if (State == EState::PBufferFlushed || State == EState::PBufferErasing) {
+        MaybeQueryErase();
+    }
 }
 
 TInflightInfo::EState TInflightInfo::GetState() const
@@ -224,6 +241,7 @@ void TInflightInfo::RequestErase(THostIndex host)
         State == EState::PBufferFlushed || State == EState::PBufferErasing);
 
     Y_ABORT_UNLESS(WriteRequested.Get(host));
+    Y_ABORT_UNLESS(HostsWithAllWritesAnswered.Get(host));
     Y_ABORT_UNLESS(!EraseRequested.Get(host));
     Y_ABORT_UNLESS(!EraseConfirmed.Get(host));
     Y_ABORT_UNLESS(FlushConfirmed.Count() >= QuorumDirectBlockGroupHostCount);
@@ -263,7 +281,8 @@ void TInflightInfo::EraseFailed(THostIndex host)
 
 THostMask TInflightInfo::GetEraseNeeded() const
 {
-    return WriteRequested.Exclude(Disabled)
+    return WriteRequested.LogicalAnd(HostsWithAllWritesAnswered)
+        .Exclude(Disabled)
         .Exclude(EraseRequested)
         .Exclude(EraseConfirmed);
 }
@@ -406,6 +425,7 @@ TString TInflightInfo::DebugPrint(TInstant now) const
            << ", dd:" << DesiredDDisks.Print() << ", d:" << Disabled.Print()
            << ", wr:" << WriteRequested.Print()
            << ", wc:" << WriteConfirmed.Print()
+           << ", wa:" << HostsWithAllWritesAnswered.Print()
            << ", fr:" << FlushRequested.Print()
            << ", fc:" << FlushConfirmed.Print()
            << ", er:" << EraseRequested.Print()
@@ -495,10 +515,13 @@ void TInflightInfo::CheckInvariants() const
         FlushRequested.Exclude(Disabled).Exclude(DesiredDDisks).Empty());
     Y_ABORT_UNLESS(EraseConfirmed.Exclude(EraseRequested).Empty());
     Y_ABORT_UNLESS(EraseRequested.Exclude(WriteRequested).Empty());
+    Y_ABORT_UNLESS(HostsWithAllWritesAnswered.Exclude(WriteRequested).Empty());
+    Y_ABORT_UNLESS(EraseRequested.Exclude(HostsWithAllWritesAnswered).Empty());
 
     switch (State) {
         case EState::PBufferPendingWrite:
             Y_ABORT_UNLESS(WriteRequested.Empty());
+            Y_ABORT_UNLESS(HostsWithAllWritesAnswered.Empty());
             Y_ABORT_UNLESS(WriteConfirmed.Empty());
             Y_ABORT_UNLESS(FlushRequested.Empty());
             Y_ABORT_UNLESS(FlushConfirmed.Empty());
@@ -577,9 +600,7 @@ void TInflightInfo::MaybeQueryErase()
     Y_ABORT_UNLESS(
         State == EState::PBufferFlushed || State == EState::PBufferErasing);
 
-    const auto hostsToErase =
-        WriteRequested.Exclude(Disabled).Exclude(EraseRequested);
-    if (!hostsToErase.Empty()) {
+    if (!GetEraseNeeded().Empty()) {
         ReadyQueue->Register(*this, IReadyQueue::EQueueType::Erase);
     }
 }

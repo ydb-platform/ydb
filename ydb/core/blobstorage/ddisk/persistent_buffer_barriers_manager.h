@@ -51,6 +51,15 @@ namespace NKikimr::NDDisk {
     struct TPersistentBufferBarriersManager {
         using TTabletKey = TPersistentBufferTabletKey;
 
+        // Barrier headers read from disk without a checksum are bounded by the configured MaxBarriersLimit,
+        // but never by less than this floor, so lowering the limit between restarts cannot discard
+        // barriers written under a higher one while a damaged RecordIdx still costs a bounded table.
+        static constexpr ui32 MinRecoveryBarriersLimit = 4096;
+
+        static constexpr ui32 RecoveryBarriersLimit(ui32 configuredLimit) {
+            return configuredLimit < MinRecoveryBarriersLimit ? MinRecoveryBarriersLimit : configuredLimit;
+        }
+
         static constexpr ui64 MaxRegistrations(ui32 barriersLimit) {
             return ui64(barriersLimit) * TPersistentBufferBarriers::MaxBarriersPerHeader;
         }
@@ -82,6 +91,8 @@ namespace NKikimr::NDDisk {
         ui32 FreeBarrierPosition = 0;
 
         void Initialize(ui64 uniqueId, ui32 nodeId, ui32 pdiskId, ui32 slotId);
+        // An empty barrier table entry that has no sector on disk yet (ChunkIdx/SectorIdx are Max<ui32>()).
+        TEraseBarrier MakeEmptyBarrierEntry(ui32 barrierIdx) const;
         bool CanMoveBarrier(ui64 tabletId, ui32 barriersLimit, ui8 directBlockGroupIndex = 0);
         bool HasBarrier(ui64 tabletId, ui8 directBlockGroupIndex = 0) const;
         TPersistentBufferBarrierRecord GetBarrier(ui64 tabletId, ui8 directBlockGroupIndex = 0) const;
@@ -94,7 +105,8 @@ namespace NKikimr::NDDisk {
         std::tuple<ui32, ui32, TEraseBarrier&> RemoveBarrier(ui64 tabletId, const TPersistentBufferSectorInfo& newSector, ui8 directBlockGroupIndex = 0);
         void RestoreBarriers(std::map<TPersistentBufferId, TPersistentBuffer> &persistentBuffers, TPersistentBufferSpaceAllocator& allocator);
         // Returns true when the header is a barrier header (it was either registered or, if its RecordIdx
-        // is not below barriersLimit, rejected as corrupted); false when it is not a barrier header.
+        // is not below barriersLimit or its RecordLsn is zero, rejected as corrupted); false when it is
+        // not a barrier header.
         bool AddBarrier(const TPersistentBufferHeader* header, ui32 chunkIdx, ui32 sectorIdx, ui32 barriersLimit);
 
         bool Compact(std::vector<ui64>& oldLsns, std::vector<ui64>& newLsns, TPersistentBufferFastErases& header);

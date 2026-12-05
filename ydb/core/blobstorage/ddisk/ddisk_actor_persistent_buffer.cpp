@@ -692,6 +692,11 @@ namespace NKikimr::NDDisk {
                         {"VDiskSlotId", BaseInfo.VDiskSlotId});
                     continue;
                 }
+                // Data sectors of a header that is skipped below keep its unique id stamp and become free, so
+                // the id must still be consumed, otherwise a later write could reuse it.
+                if (checksumsDisabled) {
+                    NextPersistentBufferHeaderUniqueId = Max(NextPersistentBufferHeaderUniqueId, header->HeaderUniqueId + 1);
+                }
                 // Batch layout fields are read from disk and are not covered by anything when checksums
                 // are disabled: do not trust them before they are known to fit the sector.
                 if (!(header->Flags & (TPersistentBufferHeader::IS_BARRIER | TPersistentBufferHeader::IS_ERASE))
@@ -705,10 +710,13 @@ namespace NKikimr::NDDisk {
                         {"checksumsDisabled", checksumsDisabled});
                     continue;
                 }
-                if (checksumsDisabled) {
-                    NextPersistentBufferHeaderUniqueId = Max(NextPersistentBufferHeaderUniqueId, header->HeaderUniqueId + 1);
-                }
-                if (PersistentBufferBarriersManager.AddBarrier(header, chunkIdx, sectorIdx, PersistentBufferFormat.MaxBarriersLimit)) {
+                // Only an unchecked header can carry a damaged RecordIdx; a header whose checksum matched is
+                // trusted. The bound for unchecked ones does not fall below a fixed floor, so a MaxBarriersLimit
+                // lowered across a restart does not drop barriers written under a higher one.
+                const ui32 barriersLimit = checksumsDisabled
+                    ? TPersistentBufferBarriersManager::RecoveryBarriersLimit(PersistentBufferFormat.MaxBarriersLimit)
+                    : Max<ui32>();
+                if (PersistentBufferBarriersManager.AddBarrier(header, chunkIdx, sectorIdx, barriersLimit)) {
                     continue;
                 }
                 if (header->Flags & TPersistentBufferHeader::IS_ERASE) {

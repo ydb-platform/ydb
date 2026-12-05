@@ -59,6 +59,21 @@ namespace NKikimr::NDDisk {
         SlotId = slotId;
     }
 
+    TEraseBarrier TPersistentBufferBarriersManager::MakeEmptyBarrierEntry(ui32 barrierIdx) const {
+        TEraseBarrier entry{Max<ui32>(), Max<ui32>(), {}};
+        memset(&entry.Header, 0, sizeof(TPersistentBufferBarriers));
+        memcpy(entry.Header.Header.Signature, TPersistentBufferHeader::PersistentBufferHeaderSignature, 16);
+        entry.Header.Header.Flags = TPersistentBufferHeader::IS_BARRIER;
+        entry.Header.Header.RecordLsn = 0;
+        entry.Header.Header.PersistentBufferUniqueId = PersistentBufferUniqueId;
+        entry.Header.Header.NodeId = NodeId;
+        entry.Header.Header.PDiskId = PDiskId;
+        entry.Header.Header.SlotId = SlotId;
+        entry.Header.Header.RecordIdx = barrierIdx;
+        entry.Header.Header.Version = 0;
+        return entry;
+    }
+
     bool TPersistentBufferBarriersManager::HasBarrier(ui64 tabletId, ui8 directBlockGroupIndex) const {
         return PersistentBufferBarriersLocation.contains({tabletId, directBlockGroupIndex});
     }
@@ -112,18 +127,7 @@ namespace NKikimr::NDDisk {
                 if (FreeBarrierPosition >= TPersistentBufferBarriers::MaxBarriersPerHeader || PersistentBufferBarriers.empty()) {
                     FreeBarrierPosition = 0;
 
-                    TPersistentBufferBarriers header;
-                    memset(&header, 0, sizeof(TPersistentBufferBarriers));
-                    memcpy(header.Header.Signature, TPersistentBufferHeader::PersistentBufferHeaderSignature, 16);
-                    header.Header.Flags = TPersistentBufferHeader::IS_BARRIER;
-                    header.Header.RecordLsn = 0;
-                    header.Header.PersistentBufferUniqueId = PersistentBufferUniqueId;
-                    header.Header.NodeId = NodeId;
-                    header.Header.PDiskId = PDiskId;
-                    header.Header.SlotId = SlotId;
-                    header.Header.RecordIdx = PersistentBufferBarriers.size();
-                    header.Header.Version = 0;
-                    PersistentBufferBarriers.push_back({Max<ui32>(), Max<ui32>(), std::move(header)});
+                    PersistentBufferBarriers.push_back(MakeEmptyBarrierEntry(PersistentBufferBarriers.size()));
                 }
                 barrierIdx = PersistentBufferBarriers.size() - 1;
                 pos = FreeBarrierPosition;
@@ -187,8 +191,16 @@ namespace NKikimr::NDDisk {
     void TPersistentBufferBarriersManager::RestoreBarriers(std::map<TPersistentBufferId, TPersistentBuffer> &persistentBuffers, TPersistentBufferSpaceAllocator& allocator) {
         for (ui32 pos = 0; pos < PersistentBufferBarriers.size(); pos++) {
             auto& b = PersistentBufferBarriers[pos];
-            const TPersistentBufferSectorInfo barrierSector{.ChunkIdx = b.ChunkIdx, .SectorIdx = b.SectorIdx};
-            allocator.MarkOccupied(std::span<const TPersistentBufferSectorInfo>(&barrierSector, 1));
+            if (b.ChunkIdx != Max<ui32>()) {
+                const TPersistentBufferSectorInfo barrierSector{.ChunkIdx = b.ChunkIdx, .SectorIdx = b.SectorIdx};
+                allocator.MarkOccupied(std::span<const TPersistentBufferSectorInfo>(&barrierSector, 1));
+            } else {
+                // A placeholder below an accepted RecordIdx has no header on disk yet: all its slots are
+                // free for new registrations, which write the header (and give it a sector) on first use.
+                for (ui32 position = TPersistentBufferBarriers::MaxBarriersPerHeader; position--; ) {
+                    PersistentBufferBarrierHoles.push_back({pos, position});
+                }
+            }
             ui32 endPosition = TPersistentBufferBarriers::MaxBarriersPerHeader;
             while (endPosition && !b.Header.Barriers[endPosition - 1].TabletId) {
                 --endPosition;
@@ -269,10 +281,25 @@ namespace NKikimr::NDDisk {
                 {"sectorIdx", sectorIdx});
             return true;
         }
+        // Every barrier header that was written has a nonzero RecordLsn (it is incremented before the
+        // write); a zero one cannot replace anything and must not grow the table.
+        if (header->RecordLsn == 0) {
+            YDB_LOG_ERROR("TPersistentBufferBarriersManager::AddBarrier barrier header with zero RecordLsn is skipped",
+                {"marker", "BSDD48"},
+                {"recordIdx", header->RecordIdx},
+                {"chunkIdx", chunkIdx},
+                {"sectorIdx", sectorIdx});
+            return true;
+        }
         TPersistentBufferBarriers* barriersHeader = (TPersistentBufferBarriers*)header;
         auto idx = header->RecordIdx;
         if (idx >= PersistentBufferBarriers.size()) {
-            PersistentBufferBarriers.resize(idx + 1);
+            PersistentBufferBarriers.reserve(idx + 1);
+        }
+        // Slots below idx that have no header on disk yet stay empty entries without a sector, so
+        // they are neither marked occupied nor written with a bogus header later.
+        while (PersistentBufferBarriers.size() <= idx) {
+            PersistentBufferBarriers.push_back(MakeEmptyBarrierEntry(PersistentBufferBarriers.size()));
         }
 
         if (PersistentBufferBarriers[idx].Header.Header.RecordLsn < header->RecordLsn) {

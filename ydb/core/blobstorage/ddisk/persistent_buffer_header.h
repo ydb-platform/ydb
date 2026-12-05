@@ -120,10 +120,11 @@ namespace NKikimr::NDDisk {
 
     // Checks that the record headers, sector location arrays and optional payload checksums that a
     // batch header sector claims (BatchSize records) lie inside the sector and that every record
-    // spans at most MaxSectorsPerBufferRecord sectors. The sector content is read from disk and,
+    // spans a whole number of sectors, between 1 and MaxSectorsPerBufferRecord. The sector content is read from disk and,
     // when checksums are disabled, nothing else protects it, so restore must call this before
     // walking the records.
     inline bool IsPersistentBufferBatchLayoutValid(const TPersistentBufferHeader& header, ui32 sectorSize) {
+        // Keeps `sectorSize - pos` below from underflowing; a real sector is always larger than the header.
         if (sectorSize < sizeof(TPersistentBufferHeader)) {
             return false;
         }
@@ -135,7 +136,10 @@ namespace NKikimr::NDDisk {
             }
             const auto* record = reinterpret_cast<const TPersistentBufferLsnRecordHeader*>(sector + pos);
             const ui32 sectorsCnt = record->Size / sectorSize;
-            if (sectorsCnt > TPersistentBufferLsnRecordHeader::MaxSectorsPerBufferRecord) {
+            // A written record is a whole, nonzero number of data sectors (the write handler rejects
+            // other selectors), and a read reassembles exactly Size bytes from them.
+            if (sectorsCnt == 0 || record->Size % sectorSize != 0
+                    || sectorsCnt > TPersistentBufferLsnRecordHeader::MaxSectorsPerBufferRecord) {
                 return false;
             }
             const size_t perSectorBytes = sizeof(TPersistentBufferSectorInfo)

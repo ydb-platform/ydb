@@ -378,7 +378,7 @@ TStringBuf UnsupportedResolvedOperation(const TExprNode& node) {
         return "InstanceOf used as a value";
     }
 
-    if (node.IsCallable({"Map", "FlatMap", "Filter"}) && RemoveAllOptionals(type)->GetKind() == ETypeAnnotationKind::List) {
+    if (node.IsCallable({"Map", "FlatMap", "Filter"}) && type->GetKind() == ETypeAnnotationKind::List) {
         return "list operation with unspecified order";
     }
 

@@ -482,6 +482,7 @@ struct TGeneratedFindings {
     ui32 ProjectionItems = 0;
     bool HasStar = false;
     bool ReadsData = false;
+    bool HasSqlProjection = false;
     bool HasAggregation = false;
     bool HasWindow = false;
     bool HasParameter = false;
@@ -501,6 +502,7 @@ TGeneratedFindings CollectFindings(const TExprNode::TPtr& root, bool allowLocalA
         }
 
         const TStringBuf name = node->Content();
+        findings.HasSqlProjection |= node->IsCallable({"SqlProject", "OrderedSqlProject"});
         if (name == "SqlProjectStarItem") {
             findings.HasStar = true;
             return true;
@@ -624,7 +626,7 @@ bool EmitOutOfRowError(const TGeneratedFindings& findings, bool readsDataIsSubqu
             << diagnostics.Subject << " " << diagnostics.Scope << ", but it uses " << dependency));
     };
 
-    if (readsDataIsSubquery && findings.ReadsData) {
+    if (readsDataIsSubquery && (findings.ReadsData || findings.HasSqlProjection)) {
         rejectDependency(pos, "a subquery");
         return true;
     }

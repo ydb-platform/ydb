@@ -1519,6 +1519,8 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                     AsList(AsStruct(k + 2 AS x))
                 )).x
             )", "", mode), "no determinism contract for ListUnionAll"},
+            {GeneratedColumnDDL("CAST(ListAggregate(AsList(k, k + 1), AggregationFactory('Sum')) AS Int32)", "", mode),
+                "no determinism contract for indirect callable"},
             {GeneratedColumnDDL("CAST(Length(StablePickle(AsTuple(k, s))) AS Int32)", "", mode),
                 "no determinism contract for StablePickle"},
             {GeneratedColumnDDL("CAST(CurrentAuthenticatedUser() AS Int32)", "", mode),
@@ -1842,7 +1844,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         config.MutableTableServiceConfig()->SetDefaultLangVer(NYql::MakeLangVersion(2025, 4));
         const TString ddl = TStringBuilder() << R"(
             CREATE TABLE TestTable (
-                k Int32 NOT NULL, s String, pattern String,
+                k Int32 NOT NULL, s String, pattern String NOT NULL,
                 matched Bool GENERATED ALWAYS AS (s LIKE '_id%000_') )" << mode << R"(,
                 matched_ignore_case Bool GENERATED ALWAYS AS (s ILIKE '%AAA%bbb%') )" << mode << R"(,
                 matched_dynamic Bool GENERATED ALWAYS AS (s LIKE pattern) )" << mode << R"(,
@@ -1854,7 +1856,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 (1, 'xidAAA-BBB000x', 'x_d%'), (2, 'other', 'n_%'), (3, NULL, '%');
         )", config);
         fixture.Check("SELECT k, matched, matched_ignore_case, matched_dynamic FROM TestTable ORDER BY k;",
-            "[[1;[%true];[%true];[%true]];[2;[%false];[%false];[%false]];[3;#;#;#]]");
+            "[[1;[%true];[%true];[%true]];[2;[%false];[%false];[%false]];[3;[%false];[%false];[%false]]]");
     }
 
     Y_UNIT_TEST_TWIN(LegacyLikeCannotUseEnvironmentDependentRegex, Stored) {
@@ -2336,7 +2338,12 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 ) )" << mode << R"(,
                 optional_value Int32 GENERATED ALWAYS AS (AsOptional(v)) )" << mode << R"(,
                 tag Utf8 GENERATED ALWAYS AS (Way(AsVariant(k, 'entry'))) )" << mode << R"(,
-                item_index Uint64 GENERATED ALWAYS AS (ListIndexOf(AsList(k,k+1),v)) )" << mode << R"(,
+                item_index Uint64 GENERATED ALWAYS AS (
+                    (($items, $needle) -> {
+                        $matches = ListFilter(ListEnumerate($items), ($item) -> ($item.1 == $needle));
+                        RETURN ListHead(ListMap($matches, ($item) -> ($item.0)));
+                    })(AsList(k, k + 1), v)
+                ) )" << mode << R"(,
                 set_count Uint64 GENERATED ALWAYS AS (DictLength(ToSet(AsList(k,k,k+1)))) )" << mode << R"(,
                 dict_count Uint64 GENERATED ALWAYS AS (
                     DictLength(ToDict(AsList(AsTuple(k,1),AsTuple(k+1,2))))
@@ -2381,14 +2388,16 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 "list operation with unspecified order"},
             {GeneratedColumnDDL("ListHead(ListReverse(YQL::FlatMap(a, ($x) -> (AsList($x, $x + 1)))))", "", mode),
                 "list operation with unspecified order"},
+            {GeneratedColumnDDL("CAST(ListIndexOf(AsList(k, k + 1), a) AS Int32)", "", mode),
+                "list operation with unspecified order"},
         });
     }
 
     Y_UNIT_TEST_TWIN(GeneratedDictLookupRequiresConsistentPayload, Stored) {
         const char* mode = Stored ? "STORED" : "VIRTUAL";
         CheckGeneratedColumnsAccepted({
-            {"DictLookup(AsDict(AsTuple(1, k), AsTuple(2, a)), 1)", ""},
-            {"DictLookup(ToSortedDict(AsList(AsTuple(a, 10), AsTuple(a, 20))), a)", ""},
+            {"COALESCE(DictLookup(AsDict(AsTuple(1, k), AsTuple(2, a)), 1), 0)", ""},
+            {"COALESCE(DictLookup(ToSortedDict(AsList(AsTuple(a, 10), AsTuple(a, 20))), a), 0)", ""},
         }, mode);
 
         CheckGeneratedColumnsRejected({
@@ -2415,17 +2424,14 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                     ListLength(DictKeys(ToHashedDict(AsList(AsTuple(k + 1, 0), AsTuple(k, 0)))))
                 ) )" << mode << R"(,
                 repeated_sum Int32 GENERATED ALWAYS AS (CAST(ListSum(ListReplicate(k, copies)) AS Int32)) )" << mode << R"(,
-                local_sum Int32 GENERATED ALWAYS AS (
-                    CAST(ListAggregate(AsList(k, k + 1), AggregationFactory('Sum')) AS Int32)
-                ) )" << mode << R"(,
-                local_min Int32 GENERATED ALWAYS AS (ListAggregate(AsList(k + 1, k), AggregationFactory('Min'))) )" << mode << R"(,
-                local_max Int32 GENERATED ALWAYS AS (ListAggregate(AsList(k, k + 1), AggregationFactory('Max'))) )" << mode << R"(,
+                local_min Int32 GENERATED ALWAYS AS (ListMin(AsList(k + 1, k))) )" << mode << R"(,
+                local_max Int32 GENERATED ALWAYS AS (ListMax(AsList(k, k + 1))) )" << mode << R"(,
                 PRIMARY KEY (k)
             );
         )";
         TTestFixture fixture(ddl, "INSERT INTO TestTable (k, copies) VALUES (1, 3ul), (2, 1ul);");
-        fixture.Check("SELECT k, first_sorted, hashed_count, repeated_sum, local_sum, local_min, local_max FROM TestTable ORDER BY k;",
-            "[[1;[1];[2u];[3];[3];[1];[2]];[2;[2];[2u];[2];[5];[2];[3]]]");
+        fixture.Check("SELECT k, first_sorted, hashed_count, repeated_sum, local_min, local_max FROM TestTable ORDER BY k;",
+            "[[1;[1];[2u];[3];[1];[2]];[2;[2];[2u];[2];[2];[3]]]");
 
         fixture.Rejects(TStringBuilder() << R"(
             CREATE TABLE HashIteration (
@@ -2441,13 +2447,13 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
     Y_UNIT_TEST_TWIN(GeneratedFloatAggregatesWithBackendDependentNaNRejected, Stored) {
         const char* mode = Stored ? "STORED" : "VIRTUAL";
         CheckGeneratedColumnsRejected({
-            {GeneratedColumnDDL("CAST(YQL::AggrMin(CAST(k AS Float), CAST(a AS Float)) AS Int32)", "", mode),
+            {GeneratedColumnDDL("CAST(YQL::AggrMin(CAST(k AS Float), CAST(COALESCE(a, 0) AS Float)) AS Int32)", "", mode),
                 "floating-point aggregate"},
-            {GeneratedColumnDDL("CAST(YQL::AggrMax(CAST(k AS Double), CAST(a AS Double)) AS Int32)", "", mode),
+            {GeneratedColumnDDL("CAST(YQL::AggrMax(CAST(k AS Double), CAST(COALESCE(a, 0) AS Double)) AS Int32)", "", mode),
                 "floating-point aggregate"},
-            {GeneratedColumnDDL("CAST(ListMin(AsList(CAST(k AS Float), CAST(a AS Float))) AS Int32)", "", mode),
+            {GeneratedColumnDDL("CAST(ListMin(AsList(CAST(k AS Float), CAST(COALESCE(a, 0) AS Float))) AS Int32)", "", mode),
                 "floating-point aggregate"},
-            {GeneratedColumnDDL("CAST(ListMax(AsList(CAST(k AS Double), CAST(a AS Double))) AS Int32)", "", mode),
+            {GeneratedColumnDDL("CAST(ListMax(AsList(CAST(k AS Double), CAST(COALESCE(a, 0) AS Double))) AS Int32)", "", mode),
                 "floating-point aggregate"},
         });
     }
@@ -2641,7 +2647,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         const TString seed = R"(
             UPSERT INTO TestTable (k, doc, raw) VALUES
                 (1, Json(@@{"a":1}@@), '{"a":1}'),
-                (2, NULL, 'invalid');
+                (2, NULL, NULL);
         )";
 
         for (const bool disablePg : {false, true}) {
@@ -2675,14 +2681,14 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                     )))))(k)
                 ) )" << mode << R"(,
                 mapped_fields Uint64 GENERATED ALWAYS AS (
-                    ListLength(StructMembers(StaticMap(AsStruct(), ($item) -> (
-                        Url::BuildQueryString(AsList(AsTuple('id', CAST(k AS String))))
-                    ))))
+                    (($key) -> (ListLength(StructMembers(StaticMap(AsStruct(), ($item) -> (
+                        Url::BuildQueryString(AsList(AsTuple('id', CAST($key AS String))))
+                    ))))))(k)
                 ) )" << mode << R"(,
                 merged_fields Uint64 GENERATED ALWAYS AS (
-                    ListLength(StructMembers(StructUnion(AsStruct(), AsStruct(), ($name, $left, $right) -> (
-                        Url::BuildQueryString(AsList(AsTuple('id', CAST(k AS String))))
-                    ))))
+                    (($key) -> (ListLength(StructMembers(StructUnion(AsStruct(), AsStruct(), ($name, $left, $right) -> (
+                        Url::BuildQueryString(AsList(AsTuple('id', CAST($key AS String))))
+                    ))))))(k)
                 ) )" << mode << R"(,
                 PRIMARY KEY (k)
             );

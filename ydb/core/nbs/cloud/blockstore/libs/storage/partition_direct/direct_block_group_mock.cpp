@@ -70,6 +70,17 @@ TDuration TOracleMock::GetHostReconnectDelay(THostIndex hostIndex)
     return TDuration::MilliSeconds(1);
 }
 
+void TOracleMock::OnPBufferConnected(THostIndex hostIndex)
+{
+    Y_UNUSED(hostIndex);
+}
+
+TDuration TOracleMock::GetPBufferReconnectDelay(THostIndex hostIndex)
+{
+    Y_UNUSED(hostIndex);
+    return TDuration::MilliSeconds(1);
+}
+
 THostIndex TOracleMock::SelectBestPBufferHost(
     THostMask hosts,
     EOperation operation) const

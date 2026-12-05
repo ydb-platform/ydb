@@ -207,12 +207,28 @@ private:
     void OnConnectResponse(
         EConnectionType connectionType,
         THostIndex hostIndex,
+        ui64 connectAttempt,
         ui64 seqNo,
         const NKikimrBlobStorage::NDDisk::TEvConnectResult& result);
     void ReEstablishConnection(
         EConnectionType connectionType,
         THostIndex hostIndex);
-    void OnNodeDisconnected(THostIndex hostIndex, ui32 nodeId);
+    // Lists the PBuffer of the host over its current connection and resolves
+    // the promise with the result. A listing lost with its connection is
+    // repeated over the re-established one.
+    void ListPBufferEntries(
+        THostIndex hostIndex,
+        NThreading::TPromise<TListPBufferResponse> promise);
+    // Whether the PBuffer connection was lost with its interconnect session
+    // after disconnectCount was read, or its host was removed.
+    [[nodiscard]] bool IsPBufferLostSince(
+        THostIndex hostIndex,
+        ui64 disconnectCount) const;
+    void OnNodeDisconnected(
+        EConnectionType connectionType,
+        THostIndex hostIndex,
+        ui64 connectAttempt,
+        ui32 nodeId);
 
     void MarkSlotDead(THostIndex slot, ui32 dbgConnectionsConfigGeneration);
 
@@ -313,6 +329,8 @@ private:
     IPartitionDirectService* Service = nullptr;
 
     TDBGConnections Connections;
+    // Source of TDDiskConnection::ConnectAttempt, unique within the group.
+    ui64 LastConnectAttempt = 0;
     TVector<TVChunkWeakPtr> VChunks;
     THashMap<ui32, THostIndex> PendingDDiskAllocations;
 

@@ -758,7 +758,7 @@ bool IsStickySlot(const NTable::TPartStore& partStore, ui32 slot, const TVector<
 }
 
 // The shared cache walks a group's B-tree when one of its collections is in memory or it is sticky.
-TVector<NPageCollection::TBtreeSeed> MakeBtreeSeeds(const NTable::TPartStore& partStore,
+TStackVec<NPageCollection::TBtreeSeed, 2> MakeBtreeSeeds(const NTable::TPartStore& partStore,
     size_t groupIndex, const TVector<bool>& stickyGroups, const TVector<ECacheMode>& collectionModes)
 {
     const auto& indexes = partStore.IndexPages;
@@ -781,7 +781,8 @@ TVector<NPageCollection::TBtreeSeed> MakeBtreeSeeds(const NTable::TPartStore& pa
         return {};
     }
 
-    TVector<NPageCollection::TBtreeSeed> seeds;
+    using EVersion = NPageCollection::TBtreeSeed::EVersion;
+    TStackVec<NPageCollection::TBtreeSeed, 2> seeds;
     // At most two seeds per group, always current then historic.
     for (bool historic : {false, true}) {
         const auto& metas = historic ? indexes.BTreeHistoric : indexes.BTreeGroups;
@@ -789,20 +790,42 @@ TVector<NPageCollection::TBtreeSeed> MakeBtreeSeeds(const NTable::TPartStore& pa
             continue;
         }
         const auto& meta = metas[groupIndex];
-        if (!meta.HasRootV2()) {
+        const bool v2 = meta.HasRootV2();
+        if (!v2 && !keepIndexPages && !keepDataPages) {
             continue;
         }
         seeds.push_back({
             .IndexCollectionId = partStore.GetPageCollection(indexSlot)->Label(),
             .DataCollectionId = partStore.GetPageCollection(dataSlot)->Label(),
-            .Root = meta.RootV2,
+            .Root = indexes.GetRootLocation(&partStore, NTable::NPage::TGroupId(groupIndex, historic)),
             .LevelCount = meta.LevelCount(),
             .QueueDataPages = keepDataPages || sticky,
             .Sticky = sticky,
             .IndexCollectionSticky = indexSticky,
+            .Version = v2 ? EVersion::V2 : EVersion::V1,
         });
     }
     return seeds;
+}
+
+TVector<TVector<NPageCollection::TBtreeSeed>> MakePartBtreeSeeds(
+    const NTable::TPartStore& partStore,
+    const TVector<bool>& stickyGroups,
+    const TVector<ECacheMode>& collectionModes)
+{
+    TVector<TVector<NPageCollection::TBtreeSeed>> slotSeeds(partStore.GetPageCollectionCount());
+    for (size_t groupIndex : xrange(partStore.GroupsCount)) {
+        const NTable::NPage::TGroupId groupId(groupIndex);
+        const ui32 dataSlot = partStore.DataSlot(groupId);
+        const ui32 indexSlot = partStore.IndexSlot(groupId);
+        for (auto& seed : MakeBtreeSeeds(partStore, groupIndex, stickyGroups, collectionModes)) {
+            if (indexSlot != dataSlot) {
+                slotSeeds[indexSlot].push_back(seed);
+            }
+            slotSeeds[dataSlot].push_back(std::move(seed));
+        }
+    }
+    return slotSeeds;
 }
 
 // The groups the owner keeps stickily, i.e. the groups with a column of a sticky family.
@@ -853,23 +876,20 @@ void TExecutor::AddPartStorePageCollections(ui32 tableId, const NTable::TPartVie
     auto collectionModes = GetPartStoreCacheModes(tableId, partView, cacheModes);
     PageCache.PrepareCollectionModes(*partStore, collectionModes, stickyGroups);
 
-    // B-tree seeds of a group are attached with the page collection of its data pages
-    TVector<TVector<NPageCollection::TBtreeSeed>> slotSeeds(partStore->GetPageCollectionCount());
-    for (size_t groupIndex : xrange(partView->GroupsCount)) {
-        auto& seeds = slotSeeds.at(partStore->DataSlot(NTable::NPage::TGroupId(groupIndex)));
-        for (auto& seed : MakeBtreeSeeds(*partStore, groupIndex, stickyGroups, collectionModes)) {
-            seeds.push_back(std::move(seed));
-        }
-    }
+    auto slotSeeds = MakePartBtreeSeeds(*partStore, stickyGroups, collectionModes);
 
     const auto send = [this](THolder<IEventBase> event) {
         Send(MakeSharedPageCacheId(), std::move(event));
     };
     for (size_t slot = 0; slot < partStore->GetPageCollectionCount(); ++slot) {
         auto seeds = std::move(slotSeeds[slot]);
-        const bool replayStickyWalk = replayStickyWalks && std::any_of(seeds.begin(), seeds.end(), [](const auto& seed) {
-            return seed.Sticky || seed.IndexCollectionSticky;
-        });
+        const auto& collectionId = partStore->GetPageCollection(slot)->Label();
+        const bool replayStickyWalk =
+            replayStickyWalks && std::any_of(seeds.begin(), seeds.end(), [&](const auto& seed) {
+                return seed.DataCollectionId == collectionId
+                    && seed.Version == NPageCollection::TBtreeSeed::EVersion::V2
+                    && (seed.Sticky || seed.IndexCollectionSticky);
+            });
         PageCache.RegisterCollection(*partStore, slot, collectionModes[slot], std::move(seeds), replayStickyWalk, send);
     }
 
@@ -1782,24 +1802,31 @@ void TExecutor::UpdateCacheModesForPartStore(ui32 tableId, const NTable::TPartVi
     const auto stickyGroups = MakeStickyGroups(partView, stickyColumns);
     auto collectionModes = GetPartStoreCacheModes(tableId, partView, cacheModes);
     const auto modeChanged = PageCache.UpdateCollectionModes(*partStore, collectionModes, stickyGroups);
-
-    // A separate descriptor page collection has no data pages to attach B-tree seeds with
-    if (const ui32 slot = partStore->DescriptorSlot(); slot != partStore->DataSlot({ }) && modeChanged[slot]) {
-        const auto& pageCollection = partStore->GetPageCollectionRef(slot);
-        Send(MakeSharedPageCacheId(), protocol.MakeCollectionUpdate(pageCollection, collectionModes[slot]));
+    if (std::find(modeChanged.begin(), modeChanged.end(), true) == modeChanged.end()) {
+        return;
     }
 
     // A group is re-seeded when the mode of the collection with its data or index pages changes.
+    auto updateSlots = modeChanged;
     for (size_t groupIndex : xrange(partView->GroupsCount)) {
         const NTable::NPage::TGroupId groupId(groupIndex);
-        if (!modeChanged[partStore->DataSlot(groupId)] && !modeChanged[partStore->IndexSlot(groupId)]) {
-            continue;
+        const ui32 dataSlot = partStore->DataSlot(groupId);
+        const ui32 indexSlot = partStore->IndexSlot(groupId);
+        if (modeChanged[dataSlot] || modeChanged[indexSlot]) {
+            updateSlots[dataSlot] = true;
+            updateSlots[indexSlot] = true;
         }
+    }
 
-        const ui32 slot = partStore->DataSlot(groupId);
-        const auto& pageCollection = partStore->GetPageCollectionRef(slot);
-        Send(MakeSharedPageCacheId(), protocol.MakeCollectionUpdate(pageCollection, collectionModes[slot],
-                                          MakeBtreeSeeds(*partStore, groupIndex, stickyGroups, collectionModes)));
+    auto slotSeeds = MakePartBtreeSeeds(*partStore, stickyGroups, collectionModes);
+    for (ui32 slot : xrange(partStore->GetPageCollectionCount())) {
+        if (updateSlots[slot]) {
+            Send(
+                MakeSharedPageCacheId(),
+                protocol.MakeCollectionUpdate(
+                    partStore->GetPageCollectionRef(slot), collectionModes[slot],
+                    std::move(slotSeeds[slot])));
+        }
     }
 }
 
@@ -1828,15 +1855,18 @@ void TExecutor::RequestStickyPagesForPartStore(ui32 tableId, NTable::TPartView& 
     PageCache.ReadCollectionModes(*partStore, collectionModes, stickyGroups);
 
     // The V2 trees are not enumerable from the part, so the shared cache walks the sticky groups.
+    auto slotSeeds = MakePartBtreeSeeds(*partStore, stickyGroups, collectionModes);
+    for (ui32 slot : xrange(partStore->GetPageCollectionCount())) {
+        if (slotSeeds[slot]) {
+            Send(MakeSharedPageCacheId(), protocol.MakeCollectionUpdate(
+                partStore->GetPageCollectionRef(slot), collectionModes[slot], std::move(slotSeeds[slot])));
+        }
+    }
+
     for (size_t groupIndex : xrange(partView->GroupsCount)) {
         const NTable::NPage::TGroupId groupId(groupIndex);
         const ui32 slot = partStore->DataSlot(groupId);
         const auto& pageCollection = partStore->GetPageCollectionRef(slot);
-        if (auto seeds = MakeBtreeSeeds(*partStore, groupIndex, stickyGroups, collectionModes); seeds) {
-            Send(MakeSharedPageCacheId(),
-                protocol.MakeCollectionUpdate(pageCollection, collectionModes[slot], std::move(seeds)));
-        }
-
         if (stickyGroups[groupIndex]) {
             Send(MakeSharedPageCacheId(),
                 protocol.MakePageRequest(NBlockIO::EPriority::Bkgr, pageCollection, partStore->GetPages(slot, groupId)),

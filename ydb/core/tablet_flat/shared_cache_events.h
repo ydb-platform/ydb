@@ -71,7 +71,8 @@ namespace NKikimr::NSharedCache {
 
         TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
         ECacheMode CacheMode;
-        // Authoritative for the sender: an empty vector withdraws that owner's walks.
+        // Both endpoints receive the seeds. Only V2 seeds on the data endpoint register walks.
+        // An empty vector withdraws the sender's walks for this collection.
         TVector<TBtreeSeed> BtreeSeeds;
         // Revisit unchanged sticky seeds after the owner's private cache is recreated.
         bool ReplayStickyWalk = false;

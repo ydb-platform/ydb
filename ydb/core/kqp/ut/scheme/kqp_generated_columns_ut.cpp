@@ -1520,7 +1520,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 )).x
             )", "", mode), "no determinism contract for ListUnionAll"},
             {GeneratedColumnDDL("CAST(ListAggregate(AsList(k, k + 1), AggregationFactory('Sum')) AS Int32)", "", mode),
-                "no determinism contract for indirect callable"},
+                "does not support aggregate factories"},
             {GeneratedColumnDDL("CAST(Length(StablePickle(AsTuple(k, s))) AS Int32)", "", mode),
                 "no determinism contract for StablePickle"},
             {GeneratedColumnDDL("CAST(CurrentAuthenticatedUser() AS Int32)", "", mode),
@@ -1821,14 +1821,6 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             {"IF(JSON_QUERY(CAST(s AS Json), '$.a' NULL ON EMPTY NULL ON ERROR) IS NULL, 0, 1)", ""},
             {"IF(a BETWEEN 1 AND 3 AND k != 2 AND k != 4, k, 0)", ""},
             {"COALESCE(Just(k), 0)", ""},
-            {"AsStruct(AsStruct(k AS value, a AS optional_value) AS nested).nested.value", ""},
-            {"AsTuple(a, k).1", ""},
-            {"COALESCE(DictLookup(AsDict(AsTuple(1, k), AsTuple(2, a)), 1), 0)", ""},
-            {"IF(ListHasItems(AsList(k, a)), 1, 0)", ""},
-            {"IF(ListHasItems(EmptyList()), 1, 0)", ""},
-            {"CAST(ListLength(ListMap(AsList(k, k + 1), ($e) -> { RETURN $e * 2 })) AS Int32)", ""},
-            {"COALESCE(ListSum(ListFilter(AsList(k, a), ($x) -> { RETURN $x > 0; })), 0)", ""},
-            {"ListFold(AsList(k, k + 1), 0, ($item, $sum) -> { RETURN $item + $sum; })", ""},
             {"(($x, $offset) -> { RETURN (($x) -> { RETURN $x + $offset; })($x + 1); })(COALESCE(a, 0), k)", ""},
             {"CAST(Length(Substring(s || 'x', 0u, 3u)) AS Int32)", ""},
             {"IF(s = 'IN', 1, 0)", ""},
@@ -1907,21 +1899,24 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         const TString ddl = TStringBuilder() << R"(
             CREATE TABLE TestTable (
                 r Uint64 NOT NULL, embedding String,
+                x Float NOT NULL, y Float NOT NULL,
+                keyword_rank Uint64 NOT NULL, vector_rank Uint64 NOT NULL,
                 vector_head Float GENERATED ALWAYS AS (
-                    ListHead(Knn::FloatFromBinaryString(Knn::ToBinaryStringFloat(AsList(CAST(r AS Float), 0.0f))))
+                    ListHead(Knn::FloatFromBinaryString(Knn::ToBinaryStringFloat(AsList(x, y))))
                 ) )" << mode << R"(,
                 valid_vector Bool GENERATED ALWAYS AS (
                     Knn::VectorFormatError(COALESCE(embedding, ''), 1ut, 2u) IS NULL
                 ) )" << mode << R"(,
                 score Double GENERATED ALWAYS AS (
-                    HybridSearch::RRF(AsList(r, r * 2ul), AsList(1.0, 2.0), 0.0)
+                    HybridSearch::RRF(AsList(keyword_rank, vector_rank), AsList(1.0, 2.0), 0.0)
                 ) )" << mode << R"(,
                 PRIMARY KEY (r)
             );
         )";
         TTestFixture fixture(ddl, R"(
-            INSERT INTO TestTable (r, embedding) VALUES
-                (1ul, Untag(Knn::ToBinaryStringFloat(AsList(1.0f, 0.0f)), 'FloatVector')), (2ul, 'invalid');
+            INSERT INTO TestTable (r, embedding, x, y, keyword_rank, vector_rank) VALUES
+                (1ul, Untag(Knn::ToBinaryStringFloat(AsList(1.0f, 3.0f)), 'FloatVector'), 1.0f, 3.0f, 1ul, 2ul),
+                (2ul, 'invalid', 2.0f, 4.0f, 2ul, 4ul);
         )");
         fixture.Check("SELECT r, CAST(vector_head AS Int32), valid_vector, CAST(score AS Int32) FROM TestTable ORDER BY r;",
             "[[1u;[1];[%true];[2]];[2u;[2];[%false];[1]]]");
@@ -1945,7 +1940,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         {
             const TString expr = TStringBuilder() << "CAST(Knn::" << function << R"((
                 Knn::ToBinaryStringFloat(AsList(CAST(k AS Float), 0.0f)),
-                Knn::ToBinaryStringFloat(ListReplicate(1.0f, 2ul))
+                Knn::ToBinaryStringFloat(AsList(1.0f, 1.0f))
             ) AS Int32))";
             cases.emplace_back(GeneratedColumnDDL(expr, "", mode),
                 TStringBuilder() << "no determinism contract for UDF Knn." << function);
@@ -1984,18 +1979,22 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         const char* mode = Stored ? "STORED" : "VIRTUAL";
         const auto makeTable = [&](TStringBuf name, TStringBuf inPlace) -> TString {
             return TStringBuilder() << "CREATE TABLE " << name << R"((
-                k Uint32 NOT NULL,
+                k Uint32 NOT NULL, left_bitmap String NOT NULL, right_bitmap String NOT NULL,
                 cardinality Uint32 GENERATED ALWAYS AS (
                     Roaring::Cardinality(Roaring::Or(
-                        Roaring::FromUint32List(AsList(k)),
-                        Roaring::FromUint32List(AsList(1u)), )" << inPlace << R"(
+                        Roaring::Deserialize(left_bitmap),
+                        Roaring::Deserialize(right_bitmap), )" << inPlace << R"(
                     ))
                 ) )" << mode << R"(,
                 PRIMARY KEY (k)
             );)";
         };
-        TTestFixture fixture(makeTable("TestTable", "FALSE"), "INSERT INTO TestTable (k) VALUES (1u), (2u);");
-        fixture.Check("SELECT k, cardinality FROM TestTable ORDER BY k;", "[[1u;[1u]];[2u;[2u]]]");
+        TTestFixture fixture(makeTable("TestTable", "FALSE"), R"(
+            $first = Roaring::Serialize(Roaring::FromUint32List(AsList(10u, 20u)));
+            $second = Roaring::Serialize(Roaring::FromUint32List(AsList(20u, 30u)));
+            INSERT INTO TestTable (k, left_bitmap, right_bitmap) VALUES (1u, $first, $first), (2u, $first, $second);
+        )");
+        fixture.Check("SELECT k, cardinality FROM TestTable ORDER BY k;", "[[1u;[2u]];[2u;[3u]]]");
         fixture.Rejects(makeTable("InPlaceBitmap", "TRUE"), "no determinism contract for UDF Roaring.Or");
     }
 
@@ -2017,16 +2016,15 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 type_only Uint64 GENERATED ALWAYS AS (
                     COALESCE(Nothing(OptionalType(TypeOf(RandomNumber(k)))), 42ul)
                 ) )" << mode << R"(,
-                distinct_count Uint64 GENERATED ALWAYS AS (ListLength(ListUniqStable(AsList(k, k, k + 1)))) )" << mode << R"(,
                 PRIMARY KEY (k)
             );
         )";
         TTestFixture fixture(ddl, "", config);
         fixture.Exec("UPSERT INTO TestTable (k, s) VALUES (0, 'axbx'), (1, '');");
         fixture.Check(R"(
-            SELECT k, first_byte, x_position, last_x, has_zone, has_prefix, nonzero, type_only, distinct_count
+            SELECT k, first_byte, x_position, last_x, has_zone, has_prefix, nonzero, type_only
             FROM TestTable ORDER BY k;
-        )", "[[0;[97u];[1u];[3u];[%true];[%true];#;[42u];[2u]];[1;#;#;#;[%true];[%false];[1];[42u];[2u]]]");
+        )", "[[0;[97u];[1u];[3u];[%true];[%true];#;[42u]];[1;#;#;#;[%true];[%false];[1];[42u]]]");
     }
 
     Y_UNIT_TEST_TWIN(StaticUdfsAreRowDeterministic, Stored) {
@@ -2155,21 +2153,6 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             ])");
     }
 
-    Y_UNIT_TEST_TWIN(StructUnionAndListTopSortAreRowDeterministic, Stored) {
-        const char* mode = Stored ? "STORED" : "VIRTUAL";
-        const TString ddl = TStringBuilder() << R"(
-            CREATE TABLE TestTable (
-                k Int32 NOT NULL,
-                s String,
-                merged String GENERATED ALWAYS AS (StructUnion(AsStruct(k AS id), AsStruct(s AS payload)).payload) )" << mode << R"(,
-                top Int32 GENERATED ALWAYS AS (ListHead(ListTopSort(AsList(k + 1, k), 1ul))) )" << mode << R"(,
-                PRIMARY KEY (k)
-            );
-        )";
-        TTestFixture fixture(ddl, "UPSERT INTO TestTable (k, s) VALUES (1, 'x'), (2, NULL);");
-        fixture.Check("SELECT k, merged, top FROM TestTable ORDER BY k;", R"([[1;["x"];[1]];[2;#;[2]]])");
-    }
-
     Y_UNIT_TEST_TWIN(GeneratedDecimalExpressionsUseFixedCommonType, Stored) {
         constexpr TStringBuf legacyMode = R"(
             PRAGMA config.flags("DecimalCommonTypeConversionMode", "without_common_type_fixup");
@@ -2221,35 +2204,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             {GeneratedColumnDDL(R"(
                 ListHead(ListTake(ListSort(AsList(k + 2, k + 4), ($x) -> ($x % 2)), 1ul))
             )", "", mode), "sort with unspecified tie order"},
-            {GeneratedColumnDDL(R"(
-                ListHead(ListTopSort(AsList(k + 2, k + 4), 1ul, ($x) -> ($x % 2)))
-            )", "", mode), "sort with unspecified tie order"},
         });
-    }
-
-    Y_UNIT_TEST_TWIN(GeneratedVariantsAndProjectionsAreRowLocal, Stored) {
-        const char* mode = Stored ? "STORED" : "VIRTUAL";
-        const TString ddl = TStringBuilder() << R"(
-            CREATE TABLE TestTable (
-                k Int32 NOT NULL, a Int32,
-                intersected Int32 GENERATED ALWAYS AS (
-                    StructIntersection(AsStruct(a AS value, k AS id), AsStruct(Just(k) AS value)).value
-                ) )" << mode << R"(,
-                intersected_mixed Int32 GENERATED ALWAYS AS (
-                    IF(a IS NULL, NULL, StructIntersection(AsStruct(a AS value), AsStruct(k AS value)).value)
-                ) )" << mode << R"(,
-                variant_value Int32 GENERATED ALWAYS AS (VariantItem(Variant(k, '0', VariantType(TupleType(Int32, Int32))))) )" << mode << R"(,
-                untagged Int32 GENERATED ALWAYS AS (Untag(AsTagged(k, 'id'), 'id')) )" << mode << R"(,
-                type_name Utf8 GENERATED ALWAYS AS (CAST(FormatType(TypeOf(k)) AS Utf8)) )" << mode << R"(,
-                PRIMARY KEY (k)
-            );
-        )";
-        TTestFixture fixture(ddl, "INSERT INTO TestTable (k, a) VALUES (1, 5), (2, NULL);");
-        fixture.Check(R"(
-            SELECT k, intersected, variant_value, untagged, type_name
-            FROM TestTable ORDER BY k;
-        )", R"([[1;[5];[1];[1];["Int32"]];[2;#;[2];[2];["Int32"]]])");
-        fixture.Check("SELECT intersected_mixed FROM TestTable WHERE k = 1;", "[[[5]]]");
     }
 
     Y_UNIT_TEST_TWIN(GeneratedInstanceOfRequiresTypeOnlyUse, Stored) {
@@ -2322,64 +2277,53 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         fixture.Rejects(makeTable("ImplicitTimestamp", "k"), "Unsafe timestamp cast restricted from SQL v1");
     }
 
-    Y_UNIT_TEST_TWIN(GeneratedStructAndCollectionFunctionsAreRowLocal, Stored) {
+    Y_UNIT_TEST_TWIN(GeneratedCollectionsFromStringColumns, Stored) {
         const char* mode = Stored ? "STORED" : "VIRTUAL";
         const TString ddl = TStringBuilder() << R"(
             CREATE TABLE TestTable (
-                k Int32 NOT NULL, v Int32,
-                first_member String GENERATED ALWAYS AS (
-                    ListHead(StructMembers(Just(AsStruct(k AS id, v AS value))))
+                k Int32 NOT NULL, tags String NOT NULL, query_string String NOT NULL,
+                tag_count Uint64 GENERATED ALWAYS AS (
+                    ListLength(ListUniqStable(String::SplitToList(tags, ',')))
                 ) )" << mode << R"(,
-                difference Int32 GENERATED ALWAYS AS (
-                    StructDifference(AsStruct(k AS id, v AS value), AsStruct(k AS excluded)).id
-                ) )" << mode << R"(,
-                symmetric_difference Int32 GENERATED ALWAYS AS (
-                    StructSymmetricDifference(AsStruct(k AS id, v AS value), AsStruct(k AS id, k+1 AS other)).other
-                ) )" << mode << R"(,
-                optional_value Int32 GENERATED ALWAYS AS (AsOptional(v)) )" << mode << R"(,
-                tag Utf8 GENERATED ALWAYS AS (Way(AsVariant(k, 'entry'))) )" << mode << R"(,
-                item_index Uint64 GENERATED ALWAYS AS (
-                    (($items, $needle) -> {
-                        $matches = ListFilter(ListEnumerate($items), ($item) -> ($item.1 == $needle));
-                        RETURN ListHead(ListMap($matches, ($item) -> ($item.0)));
-                    })(AsList(k, k + 1), v)
-                ) )" << mode << R"(,
-                set_count Uint64 GENERATED ALWAYS AS (DictLength(ToSet(AsList(k,k,k+1)))) )" << mode << R"(,
-                dict_count Uint64 GENERATED ALWAYS AS (
-                    DictLength(ToDict(AsList(AsTuple(k,1),AsTuple(k+1,2))))
+                medium String GENERATED ALWAYS AS (
+                    ListHead(DictLookup(Url::QueryStringToDict(query_string), 'utm_medium'))
                 ) )" << mode << R"(,
                 PRIMARY KEY (k)
             );
         )";
-        TTestFixture fixture(ddl, "INSERT INTO TestTable (k,v) VALUES (1,2),(2,NULL);");
-        fixture.Check(R"(
-            SELECT k, first_member, difference, symmetric_difference, optional_value,
-                tag, item_index, set_count, dict_count FROM TestTable ORDER BY k;
-        )", R"([[1;["id"];[1];[2];[2];["entry"];[1u];[2u];[2u]];
-                 [2;["id"];[2];[3];#;["entry"];#;[2u];[2u]]])");
+        TTestFixture fixture(ddl, R"(
+            INSERT INTO TestTable (k, tags, query_string) VALUES
+                (1, 'blue,green,blue', 'utm_medium=email&campaign=spring'),
+                (2, 'red', 'campaign=summer');
+        )");
+        fixture.Check("SELECT k, tag_count, medium FROM TestTable ORDER BY k;",
+            R"([[1;[2u];["email"]];[2;[1u];#]])");
     }
 
     Y_UNIT_TEST_TWIN(GeneratedListOperationsRequireOrder, Stored) {
         const char* mode = Stored ? "STORED" : "VIRTUAL";
         const TString ddl = TStringBuilder() << R"(
             CREATE TABLE TestTable (
-                k Int32 NOT NULL, v Int32,
-                mapped Int32 GENERATED ALWAYS AS (
-                    ListHead(ListReverse(ListMap(AsList(k, k + 1), ($x) -> ($x + 10))))
+                k Int32 NOT NULL, tags String NOT NULL,
+                normalized_tag String GENERATED ALWAYS AS (
+                    ListLast(ListMap(String::SplitToList(tags, ','), ($tag) -> (String::AsciiToLower($tag))))
                 ) )" << mode << R"(,
-                filtered Int32 GENERATED ALWAYS AS (
-                    ListHead(ListReverse(ListFilter(AsList(k, k + 1, k + 2), ($x) -> ($x != 2))))
+                campaign String GENERATED ALWAYS AS (
+                    ListLast(ListFilter(String::SplitToList(tags, ','), ($tag) -> (StartsWith($tag, 'campaign='))))
                 ) )" << mode << R"(,
-                flattened Int32 GENERATED ALWAYS AS (
-                    ListHead(ListReverse(ListFlatMap(AsList(k, k + 2), ($x) -> (AsList($x, $x + 1)))))
+                last_token String GENERATED ALWAYS AS (
+                    ListLast(ListFlatMap(String::SplitToList(tags, ','), ($tag) -> (String::SplitToList($tag, '='))))
                 ) )" << mode << R"(,
-                optional_map Int32 GENERATED ALWAYS AS (YQL::Map(v, ($x) -> ($x + 10))) )" << mode << R"(,
                 PRIMARY KEY (k)
             );
         )";
-        TTestFixture fixture(ddl, "INSERT INTO TestTable (k,v) VALUES (1,5),(2,NULL);");
-        fixture.Check("SELECT k, mapped, filtered, flattened, optional_map FROM TestTable ORDER BY k;",
-            "[[1;[12];[3];[4];[15]];[2;[13];[4];[5];#]]");
+        TTestFixture fixture(ddl, R"(
+            INSERT INTO TestTable (k, tags) VALUES
+                (1, 'source=Email,campaign=Summer'), (2, 'source=Web,campaign=Winter');
+        )");
+        fixture.Check("SELECT k, normalized_tag, campaign, last_token FROM TestTable ORDER BY k;",
+            R"([[1;["campaign=summer"];["campaign=Summer"];["Summer"]];
+                [2;["campaign=winter"];["campaign=Winter"];["Winter"]]])");
 
         CheckGeneratedColumnsRejected({
             {GeneratedColumnDDL("ListHead(ListReverse(YQL::Map(AsList(k, k + 1), ($x) -> ($x + 10))))", "", mode),
@@ -2393,55 +2337,48 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         });
     }
 
-    Y_UNIT_TEST_TWIN(GeneratedDictLookupRequiresConsistentPayload, Stored) {
+    Y_UNIT_TEST_TWIN(GeneratedCollectionConstructionAndReshapingRejected, Stored) {
         const char* mode = Stored ? "STORED" : "VIRTUAL";
-        CheckGeneratedColumnsAccepted({
-            {"COALESCE(DictLookup(AsDict(AsTuple(1, k), AsTuple(2, a)), 1), 0)", ""},
-            {"COALESCE(DictLookup(ToSortedDict(AsList(AsTuple(a, 10), AsTuple(a, 20))), a), 0)", ""},
-        }, mode);
-
         CheckGeneratedColumnsRejected({
-            {GeneratedColumnDDL("DictLookup(AsDict(AsTuple(k + 1, 10), AsTuple(k, 20)), k)", "", mode),
-                "dictionary literal with potentially duplicate keys"},
-            {GeneratedColumnDDL("DictLookup(YQL::Dict(DictType(Int32, Int32), (k + 1, 10), (k, 20)), k)", "", mode),
-                "dictionary literal with potentially duplicate keys"},
-            {GeneratedColumnDDL("DictLookup(ToDict(AsList(AsTuple(a, 10), AsTuple(a, 20))), a)", "", mode),
-                "hashed dictionary with nullable keys"},
-            {GeneratedColumnDDL("DictLookup(ToHashedDict(AsList(AsTuple(a, 10), AsTuple(a, 20))), a)", "", mode),
-                "hashed dictionary with nullable keys"},
+            {GeneratedColumnDDL("DictLookup(AsDict(AsTuple(1, k)), 1)", "", mode), "no determinism contract for AsDict"},
+            {GeneratedColumnDDL("CAST(DictLength(ToDict(AsList(AsTuple(k, a)))) AS Int32)", "", mode),
+                "no determinism contract for ToDict"},
+            {GeneratedColumnDDL("CAST(DictLength(AsSet(k, a)) AS Int32)", "", mode), "no determinism contract for AsSet"},
+            {GeneratedColumnDDL("CAST(ListLength(DictKeys(Url::QueryStringToDict(s))) AS Int32)", "", mode),
+                "no determinism contract for DictKeys"},
+            {GeneratedColumnDDL("StructUnion(AsStruct(k AS id), AsStruct(a AS value)).id", "", mode),
+                "no determinism contract for StructUnion"},
+            {GeneratedColumnDDL("StructIntersection(AsStruct(k AS id), AsStruct(a AS id)).id", "", mode),
+                "no determinism contract for StructIntersection"},
+            {GeneratedColumnDDL("YQL::CastStruct(AsStruct(k AS id, a AS extra), TypeOf(AsStruct(k AS id))).id", "", mode),
+                "no determinism contract for CastStruct"},
+            {GeneratedColumnDDL("CAST(ListLength(StructMembers(AsStruct(k AS id))) AS Int32)", "", mode),
+                "no determinism contract"},
+            {GeneratedColumnDDL("StaticMap(AsStruct(k AS id), ($value) -> ($value + 1)).id", "", mode),
+                "no determinism contract for StaticMap"},
+            {GeneratedColumnDDL("VariantItem(Variant(k, '0', VariantType(TupleType(Int32, Int32))))", "", mode),
+                "no determinism contract for SqlVariantItem"},
+            {GeneratedColumnDDL("ListHead(ListTopSort(AsList(k + 1, k), 1ul))", "", mode),
+                "no determinism contract for ListTopSort"},
+            {GeneratedColumnDDL("CAST(ListLength(ListReplicate(k, 2ul)) AS Int32)", "", mode),
+                "no determinism contract for Replicate"},
         });
     }
 
-    Y_UNIT_TEST_TWIN(OrderedCollectionsAndLocalAggregatesAreRowDeterministic, Stored) {
+    Y_UNIT_TEST_TWIN(GeneratedListReducersUseMultipleColumns, Stored) {
         const char* mode = Stored ? "STORED" : "VIRTUAL";
         const TString ddl = TStringBuilder() << R"(
             CREATE TABLE TestTable (
-                k Int32 NOT NULL, copies Uint64 NOT NULL,
-                first_sorted Int32 GENERATED ALWAYS AS (
-                    ListHead(DictKeys(ToSortedDict(AsList(AsTuple(k + 1, 0), AsTuple(k, 0)))))
-                ) )" << mode << R"(,
-                hashed_count Uint64 GENERATED ALWAYS AS (
-                    ListLength(DictKeys(ToHashedDict(AsList(AsTuple(k + 1, 0), AsTuple(k, 0)))))
-                ) )" << mode << R"(,
-                repeated_sum Int32 GENERATED ALWAYS AS (CAST(ListSum(ListReplicate(k, copies)) AS Int32)) )" << mode << R"(,
-                local_min Int32 GENERATED ALWAYS AS (ListMin(AsList(k + 1, k))) )" << mode << R"(,
-                local_max Int32 GENERATED ALWAYS AS (ListMax(AsList(k, k + 1))) )" << mode << R"(,
+                k Int32 NOT NULL, online Int32 NOT NULL, retail Int32 NOT NULL,
+                total Int32 GENERATED ALWAYS AS (CAST(ListSum(AsList(online, retail)) AS Int32)) )" << mode << R"(,
+                minimum Int32 GENERATED ALWAYS AS (ListMin(AsList(online, retail))) )" << mode << R"(,
+                maximum Int32 GENERATED ALWAYS AS (ListMax(AsList(online, retail))) )" << mode << R"(,
                 PRIMARY KEY (k)
             );
         )";
-        TTestFixture fixture(ddl, "INSERT INTO TestTable (k, copies) VALUES (1, 3ul), (2, 1ul);");
-        fixture.Check("SELECT k, first_sorted, hashed_count, repeated_sum, local_min, local_max FROM TestTable ORDER BY k;",
-            "[[1;[1];[2u];[3];[1];[2]];[2;[2];[2u];[2];[2];[3]]]");
-
-        fixture.Rejects(TStringBuilder() << R"(
-            CREATE TABLE HashIteration (
-                k Int32 NOT NULL,
-                first_key Int32 GENERATED ALWAYS AS (
-                    ListHead(DictKeys(ToHashedDict(AsList(AsTuple(k + 1, 0), AsTuple(k, 0)))))
-                ) )" << mode << R"(,
-                PRIMARY KEY (k)
-            );
-        )", "DictKeys");
+        TTestFixture fixture(ddl, "INSERT INTO TestTable (k, online, retail) VALUES (1, 8, 3), (2, 0, 4);");
+        fixture.Check("SELECT k, total, minimum, maximum FROM TestTable ORDER BY k;",
+            "[[1;[11];[3];[8]];[2;[4];[0];[4]]]");
     }
 
     Y_UNIT_TEST_TWIN(GeneratedFloatAggregatesWithBackendDependentNaNRejected, Stored) {
@@ -2494,16 +2431,19 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 week Uint8 GENERATED ALWAYS AS (DateTime::GetWeekOfYear(ts)) )" << mode << R"(,
                 list_size Uint64 GENERATED ALWAYS AS (ListLength(Yson::TryAsList(Yson2::ParseJson(doc)))) )" << mode << R"(,
                 dict_size Uint64 GENERATED ALWAYS AS (DictLength(Yson::TryAsDict(Yson2::ParseJson(doc)))) )" << mode << R"(,
+                first_tag String GENERATED ALWAYS AS (
+                    ListHead(ListMap(Yson::TryAsList(Yson2::ParseJson(doc)), ($tag) -> (Yson2::AsString($tag))))
+                ) )" << mode << R"(,
                 PRIMARY KEY (k)
             );
         )";
         TTestFixture fixture(ddl, R"(
             INSERT INTO TestTable (k,ts,doc) VALUES
-                (1,Timestamp('2001-02-03T04:05:06Z'),Json('[1,2]')),
+                (1,Timestamp('2001-02-03T04:05:06Z'),Json('["blue","green"]')),
                 (2,NULL,Json(@@{"a":1}@@)),(3,NULL,Json('42'));
         )");
-        fixture.Check("SELECT k, hour_of_day, weekday, week, list_size, dict_size FROM TestTable ORDER BY k;",
-            "[[1;[4u];[6u];[5u];[2u];#];[2;#;#;#;#;[1u]];[3;#;#;#;#;#]]");
+        fixture.Check("SELECT k, hour_of_day, weekday, week, list_size, dict_size, first_tag FROM TestTable ORDER BY k;",
+            R"([[1;[4u];[6u];[5u];[2u];#;["blue"]];[2;#;#;#;#;[1u];#];[3;#;#;#;#;#;#]])");
     }
 
     Y_UNIT_TEST_TWIN(JsonQueryAcceptsBinaryDocumentInput, Stored) {
@@ -2596,118 +2536,50 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         const char* mode = Stored ? "STORED" : "VIRTUAL";
         const TString ddl = TStringBuilder() << R"(
             CREATE TABLE TestTable (
-                k Int32 NOT NULL,
-                doc Json,
-                raw String,
+                k Int32 NOT NULL, doc Json, raw String,
                 has_document Bool GENERATED ALWAYS AS (Yson2::ParseJson(doc) IS NOT NULL) )" << mode << R"(,
-                has_valid_text Bool GENERATED ALWAYS AS (
-                    Yson2::ParseJson(CAST(raw AS Json)) IS NOT NULL
-                ) )" << mode << R"(,
+                has_valid_text Bool GENERATED ALWAYS AS (Yson2::ParseJson(CAST(raw AS Json)) IS NOT NULL) )" << mode << R"(,
                 has_raw_document Bool GENERATED ALWAYS AS (Yson2::ParseJson(raw) IS NOT NULL) )" << mode << R"(,
-                has_composed_document Bool GENERATED ALWAYS AS (
-                    Yson2::ParseJson(COALESCE(doc, Json('{}'))) IS NOT NULL
-                ) )" << mode << R"(,
-                has_lambda_document Bool GENERATED ALWAYS AS (
-                    (($value) -> { RETURN Yson2::ParseJson(COALESCE($value, Json('{}'))) IS NOT NULL; })(doc)
-                ) )" << mode << R"(,
-                ignores_document Int32 GENERATED ALWAYS AS (
-                    (($value, $unused) -> { RETURN $value; })(k, Yson2::ParseJson(doc))
-                ) )" << mode << R"(,
-                ignores_nested_document Int32 GENERATED ALWAYS AS (
-                    (($key, $doc) -> {
-                        RETURN (($value, $unused) -> { RETURN $value; })($key + 1, Yson2::ParseJson($doc));
-                    })(k, doc)
-                ) )" << mode << R"(,
-                ignores_named_document Int32 GENERATED ALWAYS AS (
-                    YQL::NamedApply(($value, $unused) -> ($value), (k + 2, Yson2::ParseJson(doc)), <||>)
-                ) )" << mode << R"(,
-                maps_empty_list Uint64 GENERATED ALWAYS AS (
-                    ListLength(ListMap(EmptyList(), ($item) -> (Yson2::ParseJson(Json('{}')) IS NOT NULL)))
-                ) )" << mode << R"(,
-                filters_empty_list Uint64 GENERATED ALWAYS AS (
-                    (($doc) -> {
-                        RETURN ListLength(ListFilter(EmptyList(), ($item) -> (
-                            Yson2::ParseJson(COALESCE($doc, Json('{}'))) IS NOT NULL
-                        )));
-                    })(doc)
-                ) )" << mode << R"(,
-                folds_empty_list Bool GENERATED ALWAYS AS (
-                    ListFold(EmptyList(), FALSE, ($item, $state) -> (Yson2::ParseJson(Json('{}')) IS NOT NULL))
-                ) )" << mode << R"(,
-                folds_nonempty_list Bool GENERATED ALWAYS AS (
-                    (($doc) -> {
-                        RETURN ListFold(AsList($doc), FALSE, ($item, $state) -> (
-                            $state OR Yson2::ParseJson($item) IS NOT NULL
-                        ));
-                    })(doc)
-                ) )" << mode << R"(,
                 PRIMARY KEY (k)
             );
         )";
         const TString seed = R"(
-            UPSERT INTO TestTable (k, doc, raw) VALUES
-                (1, Json(@@{"a":1}@@), '{"a":1}'),
-                (2, NULL, NULL);
+            UPSERT INTO TestTable (k, doc, raw) VALUES (1, Json(@@{"a":1}@@), '{"a":1}'), (2, NULL, NULL);
         )";
 
         for (const bool disablePg : {false, true}) {
             auto appConfig = GeneratedColumnsAppConfig();
             appConfig.MutableFeatureFlags()->SetDisablePgCompatibility(disablePg);
             TTestFixture fixture(ddl, seed, appConfig);
-            fixture.Check(R"(
-                SELECT k, has_document, has_valid_text, has_raw_document, has_composed_document, has_lambda_document,
-                    ignores_document, ignores_nested_document, ignores_named_document,
-                    maps_empty_list, filters_empty_list, folds_empty_list, folds_nonempty_list
-                FROM TestTable ORDER BY k;
-            )", R"([[1;[%true];[%true];[%true];[%true];[%true];[1];[2];[3];[0u];[0u];[%false];[%true]];
-                     [2;[%false];[%false];[%false];[%true];[%true];[2];[3];[4];[0u];[0u];[%false];[%false]]])");
+            fixture.Check("SELECT k, has_document, has_valid_text, has_raw_document FROM TestTable ORDER BY k;",
+                "[[1;[%true];[%true];[%true]];[2;[%false];[%false];[%false]]]");
         }
     }
 
-    Y_UNIT_TEST_TWIN(DeferredUdfsInDiscardedLambdasAreRowDeterministic, Stored) {
+    Y_UNIT_TEST_TWIN(GeneratedQueryAndJsonPayloadsUseRowColumns, Stored) {
         const char* mode = Stored ? "STORED" : "VIRTUAL";
         const TString ddl = TStringBuilder() << R"(
             CREATE TABLE TestTable (
-                k Int32 NOT NULL,
-                missing Int32 GENERATED ALWAYS AS (
-                    (($key) -> (YQL::IfPresent(NULL, ($unused) -> (
-                        CAST(Length(Url::BuildQueryString(AsList(AsTuple('id', CAST($key AS String))))) AS Int32)
-                    ), $key)))(k)
+                k Int32 NOT NULL, locale String NOT NULL,
+                query_string String GENERATED ALWAYS AS (
+                    Url::BuildQueryString(AsList(AsTuple('id', CAST(k AS String)), AsTuple('locale', locale)))
                 ) )" << mode << R"(,
-                common_fields Uint64 GENERATED ALWAYS AS (
-                    (($key) -> (ListLength(StructMembers(StructIntersection(
-                        AsStruct($key AS left_only), AsStruct($key AS right_only),
-                        ($name, $left, $right) -> (Url::BuildQueryString(AsList(AsTuple('id', CAST($key AS String)))))
-                    )))))(k)
-                ) )" << mode << R"(,
-                mapped_fields Uint64 GENERATED ALWAYS AS (
-                    (($key) -> (ListLength(StructMembers(StaticMap(AsStruct(), ($item) -> (
-                        Url::BuildQueryString(AsList(AsTuple('id', CAST($key AS String))))
-                    ))))))(k)
-                ) )" << mode << R"(,
-                merged_fields Uint64 GENERATED ALWAYS AS (
-                    (($key) -> (ListLength(StructMembers(StructUnion(AsStruct(), AsStruct(), ($name, $left, $right) -> (
-                        Url::BuildQueryString(AsList(AsTuple('id', CAST($key AS String))))
-                    ))))))(k)
+                payload Json GENERATED ALWAYS AS (
+                    Yson2::SerializeJson(Yson2::From(AsStruct(k AS id, locale AS locale)))
                 ) )" << mode << R"(,
                 PRIMARY KEY (k)
             );
         )";
-        TTestFixture fixture(ddl, "INSERT INTO TestTable (k) VALUES (1), (2);");
-        fixture.Check("SELECT k, missing, common_fields, mapped_fields, merged_fields FROM TestTable ORDER BY k;",
-            "[[1;[1];[0u];[0u];[0u]];[2;[2];[0u];[0u];[0u]]]");
+        TTestFixture fixture(ddl, "INSERT INTO TestTable (k, locale) VALUES (1, 'en'), (2, 'fr');");
+        fixture.Check(R"(
+            SELECT k, query_string, JSON_VALUE(payload, '$.id' RETURNING Int32), JSON_VALUE(payload, '$.locale')
+            FROM TestTable ORDER BY k;
+        )", R"([[1;["id=1&locale=en"];[1];["en"]];[2;["id=2&locale=fr"];[2];["fr"]]])");
 
-        fixture.Rejects(TStringBuilder() << R"(
-            CREATE TABLE DiscardedUrlDictionary (
-                k Int32 NOT NULL,
-                g String GENERATED ALWAYS AS (
-                    (($key) -> (YQL::IfPresent(NULL, ($unused) -> (
-                        Url::BuildQueryString(AsDict(AsTuple('id', CAST($key AS String)), AsTuple('type', 'row')))
-                    ), 'missing')))(k)
-                ) )" << mode << R"(,
-                PRIMARY KEY (k)
-            );
-        )", "determinism contract for UDF Url.BuildQueryString");
+        CheckGeneratedColumnsRejected({
+            {GeneratedColumnDDL("CAST(Length(Url::BuildQueryString(Url::QueryStringToDict(COALESCE(s, '')))) AS Int32)", "", mode),
+                "determinism contract for UDF Url.BuildQueryString"},
+        });
     }
 
     Y_UNIT_TEST_TWIN(JsonValueAcceptsNullAndDefaultHandlers, Stored) {
@@ -2807,13 +2679,12 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             {makeTable("IF(lhs < rhs, k, 0)"), "no determinism contract"},
             {makeTable("IF(lhs IN AsList(rhs), k, 0)"), "no determinism contract"},
             {makeTable("IF(YQL::AggrLess(lhs, rhs), k, 0)"), "PostgreSQL operation"},
-            {makeTable("CAST(DictLength(AsSet(lhs, rhs)) AS Int32)"), "PostgreSQL operation"},
             {makeTable("ListHead(ListSort(AsList(AsTuple(k + 1, lhs), AsTuple(k, rhs)), ($x) -> ($x.1))).0"),
                 "PostgreSQL operation"},
             {makeTable("FromPg(CAST(ToPg(CAST(k AS Double)) AS PgInt4))"), "no determinism contract"},
         }, config);
 
-        TTestFixture fixture(makeTable("IF(k IN AsDict(AsTuple(k, lhs)), k + 1, 0)"),
+        TTestFixture fixture(makeTable("IF(k IN AsList(1, 2), k + 1, 0)"),
             "INSERT INTO TestTable (k, lhs) VALUES (1, 'a'pt);", config);
         fixture.Check("SELECT k, g, FromPg(Pg::abs(ToPg(-k))) FROM TestTable;", "[[1;[2];[1]]]");
     }
@@ -5524,6 +5395,7 @@ CREATE TABLE TestTable (
             CREATE TABLE TestTable (
                 k Int32 NOT NULL,
                 n Int32 NOT NULL,
+                adjustment Int32 NOT NULL,
                 utf8_value Utf8 NOT NULL,
                 g_case Int32 NOT NULL GENERATED ALWAYS AS (
                     CASE WHEN n > 0 THEN n * 10 ELSE -1 END
@@ -5531,7 +5403,7 @@ CREATE TABLE TestTable (
                 g_unicode Utf8 NOT NULL GENERATED ALWAYS AS (Unicode::ToLower(utf8_value)) STORED,
                 g_list Int32 NOT NULL GENERATED ALWAYS AS (
                     COALESCE(
-                        ListSum(ListMap(AsList(n, n + 1), ($item) -> {
+                        ListSum(ListMap(AsList(n, adjustment), ($item) -> {
                             RETURN $item * 2;
                         })),
                         0
@@ -5542,14 +5414,14 @@ CREATE TABLE TestTable (
         )");
 
         fixture.Exec(R"(
-            INSERT INTO TestTable (k, n, utf8_value) VALUES (1, 2, Utf8("MiXeD"));
+            INSERT INTO TestTable (k, n, adjustment, utf8_value) VALUES (1, 2, 3, Utf8("MiXeD"));
         )");
         fixture.Check(R"(
             SELECT n, g_case, g_unicode, g_list FROM TestTable;
         )", R"([[2;20;"mixed";10]])");
 
         fixture.Exec(R"(
-            UPDATE TestTable SET n = -1, utf8_value = Utf8("UPdAtEd") WHERE k = 1;
+            UPDATE TestTable SET n = -1, adjustment = 0, utf8_value = Utf8("UPdAtEd") WHERE k = 1;
         )");
         fixture.Check(R"(
             SELECT n, g_case, g_unicode, g_list FROM TestTable;

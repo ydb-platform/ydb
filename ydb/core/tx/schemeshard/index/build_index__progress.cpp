@@ -944,35 +944,8 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> AlterMainTablePropose(
     auto modifyScheme = AlterMainTableTemplate(ss, buildInfo);
 
     for (const auto& colInfo : buildInfo.BuildColumns) {
-        auto col = modifyScheme.MutableAlterTable()->AddColumns();
-        NScheme::TTypeInfo typeInfo;
-        TString typeMod;
-        Ydb::StatusIds::StatusCode status;
-        TString error;
-        if (!ExtractColumnTypeInfo(typeInfo, typeMod, colInfo.DefaultFromLiteral.type(), status, error)) {
-            // todo gvit fix that
-            Y_ENSURE(false, "failed to extract column type info");
-        }
-
-        col->SetType(NScheme::TypeName(typeInfo, typeMod));
-        col->SetName(colInfo.ColumnName);
-        if (colInfo.IsFromSequence()) {
-            // Store the sequence as a table-local leaf name (not an absolute path), matching
-            // the create-table convention and how the path describer / KQP key local
-            // sequences by leaf.
-            *col->MutableDefaultFromSequence() = colInfo.DefaultFromSequence;
-        } else {
-            col->MutableDefaultFromLiteral()->CopyFrom(colInfo.DefaultFromLiteral);
-        }
-        col->SetIsBuildInProgress(true);
-
-        if (!colInfo.FamilyName.empty()) {
-            col->SetFamilyName(colInfo.FamilyName);
-        }
-
-        if (colInfo.NotNull) {
-            col->SetNotNull(colInfo.NotNull);
-        }
+        Y_ENSURE(colInfo.FillAlterColumnDescription(*modifyScheme.MutableAlterTable()->AddColumns()),
+            "failed to extract column type info");
     }
 
     *propose->Record.AddTransaction() = modifyScheme;
@@ -1353,7 +1326,7 @@ private:
         request.SetTabletId(ui64(shardId));
 
         if constexpr (WithSnapshot) {
-            if (buildInfo.SnapshotTxId) {
+            if (buildInfo.SnapshotTxId && !buildInfo.IsBuildGeneratedColumn()) {
                 Y_ENSURE(buildInfo.SnapshotStep);
                 request.SetSnapshotTxId(ui64(buildInfo.SnapshotTxId));
                 request.SetSnapshotStep(ui64(buildInfo.SnapshotStep));
@@ -1856,7 +1829,9 @@ private:
             };
         }
 
-        ev->Record.SetDatabaseName(CanonizePath(Self->RootPathElements));
+        ev->Record.SetDatabaseName(buildInfo.IsBuildGeneratedColumn()
+            ? TPath::Init(buildInfo.DomainPathId, Self).PathString()
+            : CanonizePath(Self->RootPathElements));
         ev->Record.SetTargetName(buildInfo.TargetName);
 
         auto shardId = FillScanRequestCommon(ev->Record, shardIdx, buildInfo);
@@ -3453,7 +3428,9 @@ private:
     bool FillIndex(TTransactionContext& txc, TIndexBuildInfo& buildInfo) {
         // for now build index impl tables don't need snapshot,
         // because they're used only by build index
-        if (!buildInfo.SnapshotTxId && GetShardsPath(Self, buildInfo)->PathId == buildInfo.TablePathId) {
+        if (!buildInfo.IsBuildGeneratedColumn() && !buildInfo.SnapshotTxId
+            && GetShardsPath(Self, buildInfo)->PathId == buildInfo.TablePathId)
+        {
             Y_ENSURE(Self->HasTableSnapshot(buildInfo.TablePathId, buildInfo.InitiateTxId));
 
             buildInfo.SnapshotTxId = buildInfo.InitiateTxId;
@@ -3534,18 +3511,8 @@ private:
     }
 
     bool CanProgressBuilding(const TIndexBuildInfo& buildInfo) const {
-        if (!buildInfo.IsBuildColumns()) {
-            return true;
-        }
-        if (Self->EnableAddColumsWithDefaults) {
-            return true;
-        }
-        for (const auto& col : buildInfo.BuildColumns) {
-            if (!col.IsFromSequence()) {
-                return false;
-            }
-        }
-        return true;
+        return !buildInfo.IsBuildColumns() || buildInfo.IsBuildGeneratedColumn() || Self->EnableAddColumsWithDefaults
+            || AllOf(buildInfo.BuildColumns, [](const auto& column) { return column.IsFromSequence(); });
     }
 
 public:
@@ -3653,6 +3620,17 @@ public:
             } else if (!buildInfo.AlterMainTableTxDone) {
                 Send(Self->SelfId(), MakeHolder<TEvSchemeShard::TEvNotifyTxCompletion>(ui64(buildInfo.AlterMainTableTxId)));
             } else {
+                if (buildInfo.IsBuildGeneratedColumn()) {
+                    auto& column = buildInfo.BuildColumns.front();
+                    if (!column.ColumnId) {
+                        const auto& table = Self->Tables.at(buildInfo.TablePathId);
+                        column.ColumnId = table->GetColumnIdByNameSlow(column.ColumnName);
+                        Y_ENSURE(column.ColumnId != TTableInfo::InvalidColumnId);
+                        NIceDb::TNiceDb db(txc.DB);
+                        db.Table<Schema::BuildColumnOperationSettings>().Key(buildInfo.Id, 0).Update(
+                            NIceDb::TUpdate<Schema::BuildColumnOperationSettings::BuildColumnId>(column.ColumnId));
+                    }
+                }
                 ChangeState(BuildId, TIndexBuildInfo::EState::Initiating);
                 Progress(BuildId);
             }

@@ -5,6 +5,7 @@
 #include <ydb/core/blobstorage/vdisk/hulldb/base/hullbase_logoblob.h>
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/ymath.h>
 #include <util/stream/null.h>
 
 // change to Cerr if you want logging
@@ -337,14 +338,12 @@ namespace NKikimr {
             const ui64 Elems;
             const ui64 AppendixBatchSize;
             const bool AppendixCompaction;
-            // take snapshot at this element
-            const ui64 SnapshotCutoffLsn;
+            const ui64 SnapshotElementCount;
 
-            static ui64 CalculateSnapshotCutoffLsn(ui64 elems, ui64 appendixBatchSize, ui64 percentValidLsns) {
-                ui64 e = elems * 100 / percentValidLsns;
-                // round it up to appendixBatchSize
-                bool up = !!(e % appendixBatchSize);
-                return (e / appendixBatchSize + ui64(up)) * appendixBatchSize;
+            static ui64 CalculateSnapshotElementCount(ui64 elems, ui64 appendixBatchSize, ui64 percentValidLsns) {
+                const ui64 requested = CeilDiv<ui64>(elems * percentValidLsns, 100);
+                // Both builders take the snapshot at the end of the same (possibly partial) batch.
+                return Min(elems, CeilDiv(requested, appendixBatchSize) * appendixBatchSize);
             }
 
         public:
@@ -359,7 +358,7 @@ namespace NKikimr {
                 : Elems(elems)
                 , AppendixBatchSize(appendixBatchSize)
                 , AppendixCompaction(appendixCompaction)
-                , SnapshotCutoffLsn(CalculateSnapshotCutoffLsn(elems, appendixBatchSize, percentValidLsns))
+                , SnapshotElementCount(CalculateSnapshotElementCount(elems, appendixBatchSize, percentValidLsns))
             {}
 
             TFreshPlusNthSnap BuildFreshFromAppendix() {
@@ -371,7 +370,13 @@ namespace NKikimr {
                 TDataGenerator dataGenerator;
                 ui64 lsn = 1000;
                 ui64 elems = 0;
-                while (elems < Elems) {
+                for (;;) {
+                    if (elems == SnapshotElementCount) {
+                        result.SnapPercent = std::make_unique<TFreshData::TFreshDataSnapshot>(fresh->GetSnapshot());
+                    }
+                    if (elems == Elems) {
+                        break;
+                    }
                     ui64 batch = Min(AppendixBatchSize, Elems - elems);
                     auto a = CreateAppendix(batch, ctx, dataGenerator);
                     fresh->PutAppendix(std::move(a), lsn, lsn + batch - 1);
@@ -385,14 +390,6 @@ namespace NKikimr {
                     }
                     lsn += batch;
                     elems += batch;
-
-                    // take snapshot
-                    if (elems == SnapshotCutoffLsn) {
-                        result.SnapPercent = std::make_unique<TFreshData::TFreshDataSnapshot>(fresh->GetSnapshot());
-                    }
-                }
-                if (!result.SnapPercent) {
-                    result.SnapPercent = std::make_unique<TFreshData::TFreshDataSnapshot>(fresh->GetSnapshot());
                 }
                 TInstant stopTime = TAppData::TimeProvider->Now();
                 STR << "Build Fresh from Appendix(compact="<< AppendixCompaction <<"): "
@@ -409,15 +406,14 @@ namespace NKikimr {
                 TDataGenerator dataGenerator;
 
                 ui64 lsn = 1000;
-                for (ui64 elems = 0; elems < Elems; ++elems) {
-                    fresh->Put(lsn++, TKeyLogoBlob(dataGenerator.Next()), ctx.MemRec);
-                    // take snapshot
-                    if (elems == SnapshotCutoffLsn) {
+                for (ui64 elems = 0;; ++elems) {
+                    if (elems == SnapshotElementCount) {
                         result.SnapPercent = std::make_unique<TFreshData::TFreshDataSnapshot>(fresh->GetSnapshot());
                     }
-                }
-                if (!result.SnapPercent) {
-                    result.SnapPercent = std::make_unique<TFreshData::TFreshDataSnapshot>(fresh->GetSnapshot());
+                    if (elems == Elems) {
+                        break;
+                    }
+                    fresh->Put(lsn++, TKeyLogoBlob(dataGenerator.Next()), ctx.MemRec);
                 }
 
                 TInstant stopTime = TAppData::TimeProvider->Now();
@@ -506,6 +502,29 @@ namespace NKikimr {
             auto backANComp = BackwardIteratorsBenchmark("appFreshNoCompaction", *appFreshNoCompaction.SnapPercent, sampleKeys);
             UNIT_ASSERT(backPure == backAComp && backPure == backANComp);
             STR << "\n";
+        }
+
+        Y_UNIT_TEST(SnapshotAtRequestedPercentage) {
+            auto check = [](ui64 percent, ui64 expected) {
+                TFreshBuilder builder(23, 5, true, percent);
+                auto checkSnapshot = [&](const TFreshBuilder::TFreshPlusNthSnap& result) {
+                    UNIT_ASSERT(result.SnapPercent);
+                    TFreshData::TFreshDataSnapshot::TForwardIterator it(TestCtx.GetHullCtx(), result.SnapPercent.get());
+                    ui64 count = 0;
+                    for (it.Seek(TKeyLogoBlob::First()); it.Valid(); it.Next()) {
+                        ++count;
+                    }
+                    UNIT_ASSERT_VALUES_EQUAL_C(count, expected, "percentage " << percent);
+                };
+                checkSnapshot(builder.BuildFreshFromAppendix());
+                checkSnapshot(builder.BuildFreshFromPuts());
+            };
+            check(10, 5);
+            check(21, 5);
+            check(22, 10);
+            check(99, 23);
+            check(100, 23);
+            check(0, 0);
         }
 
         Y_UNIT_TEST(AppendixPerf) {

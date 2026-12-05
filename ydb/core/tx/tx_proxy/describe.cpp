@@ -312,6 +312,7 @@ void TDescribeReq::Handle(TEvTxProxyReq::TEvNavigateScheme::TPtr &ev, const TAct
             auto options = req->Record.MutableOptions();
             options->CopyFrom(record.GetDescribePath().GetOptions());
         }
+        req->Record.SetUseLiveSequenceState(true);
 
         YDB_LOG_DEBUG_CTX(ctx, "Send TEvDescribeScheme",
             {"selfId", ctx.SelfID},
@@ -422,7 +423,11 @@ void TDescribeReq::Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr &
         new NSchemeShard::TEvSchemeShard::TEvDescribeScheme(describePath));
 
     auto& record = req.Get()->Record;
+    record.SetUseLiveSequenceState(true);
     if (UserToken != nullptr) {
+        const NACLib::TUserToken accessIdentity(
+            UserToken->GetUserSID(), UserToken->GetGroupSIDs());
+        record.SetUserToken(accessIdentity.SerializeAsString());
         auto options = record.MutableOptions();
         if (entry.SecurityObject != nullptr) {
             ui32 access = NACLib::EAccessRights::SelectRow;

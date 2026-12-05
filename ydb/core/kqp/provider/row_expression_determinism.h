@@ -14,6 +14,7 @@ namespace NYql {
 
 struct TTypeAnnotationContext;
 
+// Higher values take precedence. Traversal prunes at ContainsNonRepeatableOperation or above.
 enum class ERowExpressionDeterminism {
     RowDeterministic,
     Unknown,
@@ -38,6 +39,7 @@ public:
 
 private:
     bool IsDeferredCall(const TExprNode& call) const;
+    TExprNode::TListType CollectDeferredLambdaCalls(const TExprNode& node) const;
     TExprNode::TPtr KeepDiscardedLambdaTypeChecks(const TExprNode& node, TExprContext& ctx);
     TRowExpressionFinding CheckCallable(const TExprNode& call);
 
@@ -52,8 +54,8 @@ private:
     std::unordered_set<ui64> GuardedCollections;
 };
 
-// Inspect the original scalar body before annotation or optimization can erase dependencies.
-// When typeChecks is supplied, complete its deferred checks during and after annotation.
+// Inspect the original body before annotation or optimization can erase dependencies.
+// With typeChecks, call Annotate during annotation and CheckComplete afterward.
 TRowExpressionFinding AnalyzeRowExpression(const TExprNode& body, const TExprNode& rowArg,
     const TTypeAnnotationContext* types = nullptr, TRowExpressionTypeChecks* typeChecks = nullptr,
     const NKikimr::NMiniKQL::IFunctionRegistry* registry = nullptr);

@@ -30,9 +30,7 @@ TStringBuf NonRepeatableOperation(const TExprNode& node) {
         return "World";
     }
 
-    if (node.IsCallable("WithSideEffectsMode") && node.ChildrenSize() == 2
-        && node.Tail().IsAtom({"General", "SemilatticeRT"}))
-    {
+    if (node.IsCallable("WithSideEffectsMode") && node.ChildrenSize() == 2 && node.Tail().IsAtom({"General", "SemilatticeRT"})) {
         return "WithSideEffectsMode";
     }
 
@@ -43,13 +41,16 @@ TStringBuf NonRepeatableOperation(const TExprNode& node) {
         return node.Content();
     }
 
-    if (node.IsCallable({"SqlCall", "Udf"}) && node.ChildrenSize()
-        && node.Head().IsAtom() && node.Head().Content() == "Knn.ApplyRemoteEmbedder")
-    {
+    if (node.IsCallable({"SqlCall", "Udf"}) && node.ChildrenSize() && node.Head().IsAtom("Knn.ApplyRemoteEmbedder")) {
         return "Knn.ApplyRemoteEmbedder";
     }
 
     return {};
+}
+
+bool IsRegisteredDataConstructor(const TExprNode& node) {
+    return NNodes::TCoDataCtor::Match(&node) && node.ChildrenSize() == 1 && node.Head().IsAtom()
+        && GetBuiltinFunctions().contains(TString(node.Content()));
 }
 
 bool IsReviewedCallable(const TExprNode& node) {
@@ -115,6 +116,7 @@ bool IsReviewedCallable(const TExprNode& node) {
         "JsonExists", "JsonValue", "JsonQuery", "JsonVariables", "DependsOn", "AssumeStrict", "PositionalArgs",
         "AssumeNonStrict", "WithOptionalArgs", "PersistableRepr", "WithSideEffectsMode",
     };
+
     static const THashSet<TStringBuf> registered = [] {
         THashSet<TStringBuf> result;
         for (const auto& name : GetBuiltinFunctions()) {
@@ -124,13 +126,12 @@ bool IsReviewedCallable(const TExprNode& node) {
         }
         return result;
     }();
+
     static const THashSet<TStringBuf> compilerCallables = {
         "AsTuple", "Decimal", "Equals", "NotEquals", "NthArg", "SqlBetween",
     };
 
-    return registered.contains(node.Content()) || compilerCallables.contains(node.Content())
-        || (NNodes::TCoDataCtor::Match(&node) && node.ChildrenSize() == 1 && node.Head().IsAtom()
-            && GetBuiltinFunctions().contains(TString(node.Content())));
+    return registered.contains(node.Content()) || compilerCallables.contains(node.Content()) || IsRegisteredDataConstructor(node);
 }
 
 TStringBuf GetUdfName(const TExprNode& node) {
@@ -141,11 +142,14 @@ bool IsUdf(const TExprNode& node) {
     return node.IsCallable({"SqlCall", "Udf", "ScriptUdf"});
 }
 
+bool IsCallableWrapper(const TExprNode& node) {
+    return (node.IsCallable({"AssumeStrict", "AssumeNonStrict"}) && node.ChildrenSize() == 1)
+        || (node.IsCallable("WithOptionalArgs") && node.ChildrenSize() == 2);
+}
+
 const TExprNode& UnwrapCallable(const TExprNode& node) {
     const auto* callable = &node;
-    while ((callable->IsCallable({"AssumeStrict", "AssumeNonStrict"}) && callable->ChildrenSize() == 1)
-        || (callable->IsCallable("WithOptionalArgs") && callable->ChildrenSize() == 2))
-    {
+    while (IsCallableWrapper(*callable)) {
         callable = callable->Child(0);
     }
     return *callable;
@@ -172,9 +176,16 @@ bool CheckResolvedUdfApplication(const TExprNode& node, const TTypeAnnotationCon
     if (!callee.IsCallable("Udf") || ClassifyRowUdf(callee, types, registry) != ERowUdfDeterminism::NeedsArguments) {
         return true;
     }
+
     if (node.IsCallable("NamedApply")) {
-        return node.ChildrenSize() == 3 && node.Child(1)->IsList() && node.Child(2)->IsCallable("AsStruct")
-            && !node.Child(2)->ChildrenSize() && CheckRowUdfArguments(GetUdfName(callee), node.Child(1)->Children());
+        const bool hasOnlyPositionalArgs = node.ChildrenSize() == 3 && node.Child(1)->IsList()
+            && node.Child(2)->IsCallable("AsStruct") && !node.Child(2)->ChildrenSize();
+        if (!hasOnlyPositionalArgs) {
+            return false;
+        }
+
+        const auto positionalArgs = node.Child(1)->Children();
+        return CheckRowUdfArguments(GetUdfName(callee), positionalArgs);
     }
 
     return CheckRowUdfArguments(GetUdfName(callee), node.Children().Slice(1));
@@ -210,8 +221,7 @@ bool HasOrderedDictionaryIteration(const TExprNode& node) {
 }
 
 bool MayReorderCollection(const TExprNode& node) {
-    return node.IsCallable({"ListUniq", "Uniq", "Unordered", "Extend", "ListUnionAll", "MultiMap"})
-        || IteratesDictionary(node);
+    return node.IsCallable({"ListUniq", "Uniq", "Unordered", "Extend", "ListUnionAll", "MultiMap"}) || IteratesDictionary(node);
 }
 
 ECollectionObservation ObserveChild(const TExprNode& node, size_t index, ECollectionObservation observation) {
@@ -241,6 +251,17 @@ bool HasPostgreSqlType(const TTypeAnnotationNode* type) {
     return visitor.Found;
 }
 
+bool UsesPostgreSqlComparisonCastOrHash(const TExprNode& node) {
+    return (NNodes::TCoCompare::Match(&node) || node.IsCallable({
+        "FromPg", "Cast", "SafeCast", "StrictCast", "Convert", "SqlIn", "SqlBetween", "UniqStable", "ListUniqStable",
+        "ListHas", "Equal", "NotEqual", "Equals", "NotEquals", "AggrEquals", "AggrNotEquals",
+        "OptAggrEquals", "OptAggrNotEquals", "AggrLess", "AggrLessOrEqual", "AggrGreater", "AggrGreaterOrEqual",
+        "IsDistinctFrom", "IsNotDistinctFrom", "Min", "Max", "AggrMin", "AggrMax",
+    })) && std::any_of(node.Children().begin(), node.Children().end(), [](const auto& child) {
+        return HasPostgreSqlType(child->GetTypeAnn().Get());
+    });
+}
+
 bool UsesPostgreSqlOperation(const TExprNode& node) {
     if (!node.IsCallable()) {
         return false;
@@ -248,6 +269,7 @@ bool UsesPostgreSqlOperation(const TExprNode& node) {
     if (NKikimr::NKqp::IsPgCallable(node.Content()) && !node.IsCallable({"PgType", "FromPg"})) {
         return true;
     }
+
     if (node.IsCallable({"Sort", "Top", "TopSort"})) {
         return HasPostgreSqlType(node.Tail().Tail().GetTypeAnn().Get());
     }
@@ -267,15 +289,7 @@ bool UsesPostgreSqlOperation(const TExprNode& node) {
         }
     }
 
-    // Native callables that can invoke PostgreSQL casts, comparisons or hashing.
-    return (NNodes::TCoCompare::Match(&node) || node.IsCallable({
-        "FromPg", "Cast", "SafeCast", "StrictCast", "Convert", "SqlIn", "SqlBetween", "UniqStable", "ListUniqStable",
-        "ListHas", "Equal", "NotEqual", "Equals", "NotEquals", "AggrEquals", "AggrNotEquals",
-        "OptAggrEquals", "OptAggrNotEquals", "AggrLess", "AggrLessOrEqual", "AggrGreater", "AggrGreaterOrEqual",
-        "IsDistinctFrom", "IsNotDistinctFrom", "Min", "Max", "AggrMin", "AggrMax",
-    })) && std::any_of(node.Children().begin(), node.Children().end(), [](const auto& child) {
-        return HasPostgreSqlType(child->GetTypeAnn().Get());
-    });
+    return UsesPostgreSqlComparisonCastOrHash(node);
 }
 
 TStringBuf UnsupportedResolvedOperation(const TExprNode& node) {
@@ -296,8 +310,30 @@ TStringBuf UnsupportedResolvedOperation(const TExprNode& node) {
 }
 
 bool ReturnsKnownUdfCallable(const TExprNode& node) {
-    return node.IsCallable("SqlCall") && node.ChildrenSize()
-        && node.Head().IsAtom({"DateTime2.Format", "DateTime2.Parse", "DateTime2.Parse64"});
+    return node.IsCallable("SqlCall") && node.ChildrenSize() && node.Head().IsAtom({"DateTime2.Format", "DateTime2.Parse", "DateTime2.Parse64"});
+}
+
+bool MayDiscardLambda(const TExprNode& node) {
+    const auto* type = node.Head().GetTypeAnn().Get();
+    return node.IsCallable({"IfPresent", "StructIntersection"}) || (type && (IsNull(*type) || IsEmptyList(*RemoveOptionalType(type))));
+}
+
+TRowExpressionFinding ClassifyResolvedOperation(const TExprNode& node, const TTypeAnnotationContext* types,
+    const NKikimr::NMiniKQL::IFunctionRegistry* registry)
+{
+    if (const auto operation = UnsupportedResolvedOperation(node); !operation.empty()) {
+        return {EResult::Unknown, &node, TString(operation)};
+    }
+    if (UsesPostgreSqlOperation(node)) {
+        return {EResult::Unknown, &node, TStringBuilder() << "PostgreSQL operation " << node.Content()};
+    }
+    if (IsUdf(node) && ClassifyRowUdf(node, types, registry) == ERowUdfDeterminism::Unknown) {
+        return {EResult::Unknown, &node, TStringBuilder() << "UDF " << GetUdfName(node)};
+    }
+    if (!CheckResolvedUdfApplication(node, types, registry)) {
+        return {EResult::Unknown, &node, TStringBuilder() << "UDF " << GetUdfName(UnwrapCallable(node.Head()))};
+    }
+    return {};
 }
 
 struct TScope {
@@ -360,9 +396,7 @@ private:
 
     const TExprNode& UnwrapCallee(const TExprNode& node) {
         auto* callee = &node;
-        while (((callee->IsCallable({"AssumeStrict", "AssumeNonStrict"}) && callee->ChildrenSize() == 1)
-            || (callee->IsCallable("WithOptionalArgs") && callee->ChildrenSize() == 2)) && TakeStep(*callee))
-        {
+        while (IsCallableWrapper(*callee) && TakeStep(*callee)) {
             callee = callee->Child(0);
         }
         return *callee;
@@ -425,11 +459,35 @@ private:
         }
     }
 
+    void VisitLambda(const TExprNode& node, TScope& scope, const TExprNode* application) {
+        TScope nested{
+            .Parent = &scope,
+            .Arguments = node.Child(0),
+            .Application = application,
+            .VisitedValues = {},
+            .VisitedCardinalities = {},
+        };
+        for (size_t i = 1; i < node.ChildrenSize() && CanContinue(); ++i) {
+            Visit(*node.Child(i), nested);
+        }
+    }
+
+    void VisitChildren(const TExprNode& node, TScope& scope, const TExprNode* applicationForHead, ECollectionObservation observation) {
+        for (size_t i = 0; i < node.ChildrenSize() && CanContinue(); ++i) {
+            const auto& child = *node.Child(i);
+            // Unwrapping a direct application charges the traversal budget.
+            const auto* directApplication = i == 0 && node.IsCallable("Apply") && UnwrapCallee(child).IsLambda() ? &node : nullptr;
+            const auto* childApplication = i == 0 && applicationForHead ? applicationForHead : directApplication;
+            Visit(child, scope, childApplication, ObserveChild(node, i, observation));
+        }
+    }
+
     void Visit(const TExprNode& node, TScope& scope, const TExprNode* application = nullptr,
         ECollectionObservation observation = ECollectionObservation::Values) {
         if (!CanContinue() || !TakeStep(node) || IsColumnReference(node, &RowArg)) {
             return;
         }
+
         auto& visited = observation == ECollectionObservation::Cardinality ? scope.VisitedCardinalities : scope.VisitedValues;
         if ((!application && !visited.insert(&node).second) || node.IsCallable("TypeOf")) {
             return;
@@ -442,24 +500,11 @@ private:
         }
 
         Classify(node, scope);
+
         if (node.IsLambda()) {
-            TScope nested{
-                .Parent = &scope,
-                .Arguments = node.Child(0),
-                .Application = application,
-                .VisitedValues = {},
-                .VisitedCardinalities = {},
-            };
-            for (size_t i = 1; i < node.ChildrenSize() && CanContinue(); ++i) {
-                Visit(*node.Child(i), nested);
-            }
+            VisitLambda(node, scope, application);
         } else {
-            for (size_t i = 0; i < node.ChildrenSize() && CanContinue(); ++i) {
-                const auto& child = *node.Child(i);
-                const auto* directCall = i == 0 && node.IsCallable("Apply") && UnwrapCallee(child).IsLambda() ? &node : nullptr;
-                Visit(child, scope, i == 0 && application ? application : directCall,
-                    ObserveChild(node, i, observation));
-            }
+            VisitChildren(node, scope, application, observation);
         }
 
         if (node.HasSideEffects()) {
@@ -517,21 +562,11 @@ bool TRowExpressionTypeChecks::PrepareForAnnotation(TExprNode::TPtr& root, TExpr
         || RemapExpr(root, root, replacements, ctx, TOptimizeExprSettings(nullptr)) != TStatus::Error;
 }
 
-TExprNode::TPtr TRowExpressionTypeChecks::KeepDiscardedLambdaTypeChecks(const TExprNode& node, TExprContext& ctx) {
-    if (Sites.empty() || !node.ChildrenSize() || GuardedCollections.contains(node.UniqueId())) {
-        return {};
-    }
-
-    const auto* type = node.Head().GetTypeAnn().Get();
-    const bool mayDiscardLambda = node.IsCallable({"IfPresent", "StructIntersection"});
-    if (!mayDiscardLambda && (!type || (!IsNull(*type) && !IsEmptyList(*RemoveOptionalType(type))))) {
-        return {};
-    }
-
+TExprNode::TListType TRowExpressionTypeChecks::CollectDeferredLambdaCalls(const TExprNode& node) const {
     TExprNode::TListType checks;
     TNodeSet visited;
     TNodeSet usesLocalOrUntypedArgument;
-    const auto collect = [&](const TExprNode::TPtr& child) {
+    const auto collectAfterChildren = [&](const TExprNode::TPtr& child) {
         if (child->IsArguments()) {
             for (const auto& arg : child->Children()) {
                 usesLocalOrUntypedArgument.insert(arg.Get());
@@ -553,9 +588,18 @@ TExprNode::TPtr TRowExpressionTypeChecks::KeepDiscardedLambdaTypeChecks(const TE
 
     for (const auto& child : node.Children()) {
         if (child->IsLambda()) {
-            VisitExpr(child, {}, collect, visited);
+            VisitExpr(child, {}, collectAfterChildren, visited);
         }
     }
+    return checks;
+}
+
+TExprNode::TPtr TRowExpressionTypeChecks::KeepDiscardedLambdaTypeChecks(const TExprNode& node, TExprContext& ctx) {
+    if (Sites.empty() || !node.ChildrenSize() || GuardedCollections.contains(node.UniqueId()) || !MayDiscardLambda(node)) {
+        return {};
+    }
+
+    auto checks = CollectDeferredLambdaCalls(node);
     if (checks.empty()) {
         return {};
     }
@@ -637,15 +681,7 @@ TRowExpressionFinding CheckResolvedRowExpression(const TExprNode& body, const TT
         {
             finding = {EResult::ContainsNonRepeatableOperation, &node, "side effects"};
         } else if (!finding.Node) {
-            if (const auto operation = UnsupportedResolvedOperation(node); !operation.empty()) {
-                finding = {EResult::Unknown, &node, TString(operation)};
-            } else if (UsesPostgreSqlOperation(node)) {
-                finding = {EResult::Unknown, &node, TStringBuilder() << "PostgreSQL operation " << node.Content()};
-            } else if (IsUdf(node) && ClassifyRowUdf(node, types, registry) == ERowUdfDeterminism::Unknown) {
-                finding = {EResult::Unknown, &node, TStringBuilder() << "UDF " << GetUdfName(node)};
-            } else if (!CheckResolvedUdfApplication(node, types, registry)) {
-                finding = {EResult::Unknown, &node, TStringBuilder() << "UDF " << GetUdfName(UnwrapCallable(node.Head()))};
-            }
+            finding = ClassifyResolvedOperation(node, types, registry);
         }
         return true;
     });

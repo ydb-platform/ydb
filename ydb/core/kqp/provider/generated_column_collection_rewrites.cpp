@@ -23,8 +23,9 @@ TExprNode::TPtr StabilizeSort(const TExprNode& node, TExprContext& ctx) {
     const auto directionIndex = node.ChildrenSize() - 2;
     const auto direction = node.ChildPtr(directionIndex);
     const auto directionType = direction->GetTypeAnn();
-    auto item = ctx.NewArgument(pos, "item");
-    auto key = ctx.NewCallable(pos, "Apply", {node.TailPtr(), Nth(pos, item, 1, ctx)});
+    auto indexedItem = ctx.NewArgument(pos, "item");
+    auto originalItem = Nth(pos, indexedItem, 1, ctx);
+    auto originalKey = ctx.NewCallable(pos, "Apply", {node.TailPtr(), std::move(originalItem)});
 
     TExprNode::TListType directions;
     TExprNode::TListType keys;
@@ -33,23 +34,25 @@ TExprNode::TPtr StabilizeSort(const TExprNode& node, TExprContext& ctx) {
         for (ui32 i = 0; i < count; ++i) {
             directions.push_back(Nth(pos, direction, i, ctx));
             // YQL normalizes a one-element direction tuple to a scalar direction.
-            keys.push_back(count == 1 ? key : Nth(pos, key, i, ctx));
+            keys.push_back(count == 1 ? originalKey : Nth(pos, originalKey, i, ctx));
         }
     } else {
         directions.push_back(direction);
-        keys.push_back(std::move(key));
+        keys.push_back(std::move(originalKey));
     }
 
     // Keep ties in input order even if the optimizer folds a limit into the sort.
     directions.push_back(ctx.NewCallable(pos, "Bool", {ctx.NewAtom(pos, "true")}));
-    keys.push_back(Nth(pos, item, 0, ctx));
+    auto originalIndex = Nth(pos, indexedItem, 0, ctx);
+    keys.push_back(std::move(originalIndex));
 
     auto children = node.ChildrenList();
     children[0] = ctx.NewCallable(pos, "Enumerate", {node.HeadPtr()});
     children[directionIndex] = ctx.NewList(pos, std::move(directions));
-    children.back() = ctx.NewLambda(pos, ctx.NewArguments(pos, {item}), ctx.NewList(pos, std::move(keys)));
+    children.back() = ctx.NewLambda(pos, ctx.NewArguments(pos, {indexedItem}), ctx.NewList(pos, std::move(keys)));
     auto sorted = ctx.ChangeChildren(node, std::move(children));
-    return ctx.NewCallable(pos, "OrderedMap", {std::move(sorted), SelectTupleItem(pos, 1, ctx)});
+    auto originalItemSelector = SelectTupleItem(pos, 1, ctx);
+    return ctx.NewCallable(pos, "OrderedMap", {std::move(sorted), std::move(originalItemSelector)});
 }
 
 bool HasFixedOptionalDictKey(const TDictExprType& type) {
@@ -82,7 +85,9 @@ TExprNode::TPtr MakeFirstWinsDict(const TExprNode& node, const TDictExprType& ty
     auto list = ctx.NewCallable(pos, "AsList", TExprNode::TListType(pairs.begin(), pairs.end()));
     const auto implementation = HasFixedOptionalDictKey(type) ? "Sorted" : "Auto";
     auto settings = ctx.NewList(pos, {ctx.NewAtom(pos, implementation), ctx.NewAtom(pos, "One")});
-    return ctx.NewCallable(pos, "ToDict", {std::move(list), SelectTupleItem(pos, 0, ctx), SelectTupleItem(pos, 1, ctx), std::move(settings)});
+    auto keySelector = SelectTupleItem(pos, 0, ctx);
+    auto payloadSelector = SelectTupleItem(pos, 1, ctx);
+    return ctx.NewCallable(pos, "ToDict", {std::move(list), std::move(keySelector), std::move(payloadSelector), std::move(settings)});
 }
 
 TExprNode::TPtr StabilizeToDict(const TExprNode& node, const TDictExprType& type, TExprContext& ctx) {
@@ -94,14 +99,15 @@ TExprNode::TPtr StabilizeToDict(const TExprNode& node, const TDictExprType& type
     TMaybe<EDictType> implementation;
     TMaybe<ui64> itemsCount;
     bool isCompact;
-    if (ParseToDictSettings(node, ctx, implementation, isMany, itemsCount, isCompact)
-        || *isMany || SelectDictType(*implementation, type.GetKeyType()) != EDictType::Hashed)
-    {
+    if (ParseToDictSettings(node, ctx, implementation, isMany, itemsCount, isCompact)) {
+        return {};
+    }
+    if (*isMany || SelectDictType(*implementation, type.GetKeyType()) != EDictType::Hashed) {
         return {};
     }
 
-    // The fixed-key hash accumulator replaces a null key's payload on each insertion.
-    // The sorted accumulator retains the first payload. Validation checks iteration order on the original node.
+    // Sorting keeps the first null key's payload. Fixed-key hashing keeps the last.
+    // Validation checks iteration order before this rewrite.
     auto settings = node.Tail().ChildrenList();
     for (auto& setting : settings) {
         if (setting->IsAtom({"Auto", "Hashed"})) {
@@ -136,7 +142,7 @@ TExprNode::TPtr StabilizeFloatAggregate(TPositionHandle pos, bool minimum, const
         return ctx.NewCallable(pos, "OptionalReduce", {left, right, std::move(combine)});
     }
 
-    // Match the interpreter's operand selection. Both NaNs select the left operand, and equal numbers select the right.
+    // The interpreter selects the left operand for two NaNs and the right operand for numeric ties, including signed zeros.
     auto better = ctx.NewCallable(pos, minimum ? "<" : ">", {left, right});
     const auto& value = minimum ? right : left;
     auto isNaN = ctx.NewCallable(pos, "!=", {value, value});

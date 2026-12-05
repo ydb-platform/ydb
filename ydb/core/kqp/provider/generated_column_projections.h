@@ -15,7 +15,6 @@ bool IsGeneratedColumnProjection(const TExprNode& node);
 TAstNode* RewriteGeneratedColumnProjectionBindings(TAstNode& root, TMemoryPool& pool,
     const THashMap<const TAstNode*, bool>& typeOnlyApplications);
 
-std::optional<IGraphTransformer::TStatus> AnnotateGeneratedColumnProjection(
-    TExprNode& node, TExprNode::TPtr& output, TExprContext& ctx);
+std::optional<IGraphTransformer::TStatus> AnnotateGeneratedColumnProjection(TExprNode& node, TExprNode::TPtr& output, TExprContext& ctx);
 
 } // namespace NYql

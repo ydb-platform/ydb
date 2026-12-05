@@ -228,6 +228,11 @@ int TEndpointElectorSafe::GetPessimizationRatio() const {
     return PessimizationRatio_.load();
 }
 
+bool TEndpointElectorSafe::HasPessimizedEndpoints() const {
+    std::shared_lock guard(Mutex_);
+    return !Records_.empty() && Records_.back().Priority == PessimizedPriority;
+}
+
 void TEndpointElectorSafe::SetStatCollector(const NSdkStats::TStatCollector::TEndpointElectorStatCollector& endpointStatCollector) {
     EndpointCountGauge_.Set(endpointStatCollector.EndpointCount);
     PessimizationRatioGauge_.Set(endpointStatCollector.PessimizationRatio);

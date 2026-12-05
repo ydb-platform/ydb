@@ -14,9 +14,13 @@
 
 namespace NYdb::inline Dev {
 
+constexpr int PESSIMIZATION_DISCOVERY_THRESHOLD = 50; // percent of endpoints pessimized by transport error to start recheck
+constexpr TDuration ENDPOINT_UPDATE_PERIOD = TDuration::Minutes(1); // period to perform endpoints update in "normal" case
+
 struct TListEndpointsResult {
     Ydb::Discovery::ListEndpointsResult Result;
     TPlainStatus DiscoveryStatus;
+    bool Unchanged = false;
 };
 
 using TAsyncListEndpointsResult = NThreading::TFuture<TListEndpointsResult>;
@@ -25,13 +29,21 @@ using TListEndpointsResultProvider = std::function<TAsyncListEndpointsResult()>;
 struct TEndpointUpdateResult {
     std::vector<std::string> Removed;
     TPlainStatus DiscoveryStatus;
+    bool Unchanged = false;
 };
 
 class TEndpointPool {
 public:
     TEndpointPool(TListEndpointsResultProvider&& provider, const IInternalClient* client);
     ~TEndpointPool();
-    std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> UpdateAsync();
+    enum class EUpdate { FullRefresh, UserRequest, RenewLongPoll };
+    std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> UpdateAsync(
+        EUpdate reason = EUpdate::FullRefresh, std::function<void(const TEndpointUpdateResult&)> onUpdate = {});
+    std::string GetInFlightSnapshotHash();
+    using TLongPollCallback = std::function<void(TDeadline::TimePoint)>;
+    void SetLongPollCallback(TLongPollCallback callback);
+    void SetLongPollContext(const NYdbGrpc::IQueueClientContextPtr& context);
+    void CancelLongPoll();
     TEndpointRecord GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred = false) const;
     TDuration TimeSinceLastUpdate() const;
     void BanEndpoint(const std::string& endpoint);
@@ -51,10 +63,21 @@ private:
                              const std::string& selfLocation,
                              const std::unordered_map<std::string, Ydb::Bridge::PileState>& pileStates) const;
     EPileState GetPileState(const Ydb::Bridge::PileState::State& state) const;
+    bool NeedsFullRefresh();
+    std::function<void()> PrepareRenewal(TDeadline::TimePoint at);
 
 private:
     TListEndpointsResultProvider Provider_;
     std::mutex Mutex_;
+    std::string SnapshotHash_;
+    TLongPollCallback LongPollCallback_;
+    bool RenewalPending_ = false;
+    TDeadline::TimePoint NextPollAt_ = TDeadline::TimePoint::min();
+    TDeadline::TimePoint NextProbeAt_ = TDeadline::TimePoint::min();
+    bool LongPollFailed_ = false;
+    bool LongPollInFlight_ = false;
+    bool FullRefreshRequested_ = false;
+    std::weak_ptr<NYdbGrpc::IQueueClientContext> LongPollContext_;
     TEndpointElectorSafe Elector_;
     NThreading::TPromise<TEndpointUpdateResult> DiscoveryPromise_;
     std::atomic_uint64_t LastUpdateTime_;

@@ -21,6 +21,7 @@ enum EPageState {
     PageStateRequested,
     PageStateRequestedAsync,
     PageStatePending,
+    PageStatePendingWalk,
     PageStateEvicted,
 };
 
@@ -50,12 +51,17 @@ struct TPage
         , Collection(collection)
     {}
 
+    bool IsPending() const {
+        return State == PageStatePending || State == PageStatePendingWalk;
+    }
+
     bool HasMissingBody() const {
         switch (State) {
             case PageStateNo:
             case PageStateRequested:
             case PageStateRequestedAsync:
             case PageStatePending:
+            case PageStatePendingWalk:
                 return true;
 
             default:

@@ -5,6 +5,7 @@
 #include <ydb/core/tablet_flat/flat_fwd_conf.h>
 #include <ydb/core/tablet_flat/flat_fwd_sieve.h>
 #include <ydb/core/tablet_flat/flat_part_index_iter_iface.h>
+#include <ydb/core/tablet_flat/flat_sausage_record.h>
 #include <ydb/core/tablet_flat/flat_writer_blocks.h>
 #include <ydb/core/tablet_flat/shared_cache_pages.h>
 #include <ydb/core/tablet_flat/test/libs/table/test_writer.h>
@@ -246,7 +247,6 @@ Y_UNIT_TEST_SUITE(TLegacyPageReadEnv) {
     }
 
     Y_UNIT_TEST(LoaderEnvironmentKeepsRestartOwnersAcrossMetadataIO) {
-        TReadFixture f;
         THolder<TPrivatePageCache> cache;
         TPrivatePageCacheBackend backend(cache);
         IExecutorPageCache& pageCache = backend;
@@ -255,29 +255,45 @@ Y_UNIT_TEST_SUITE(TLegacyPageReadEnv) {
         UNIT_ASSERT_VALUES_EQUAL(empty->GetCollectionCount(), 0);
         UNIT_ASSERT(!cache);
 
-        auto regular = f.Load(f.Locations[0]);
-        const ui32 slot = f.Part->DataSlot({});
-        const auto& collection = f.Part->PageCollections[slot];
+        const TStringBuf bytes = "0123456789";
+        auto body = TSharedData::Copy(bytes.data(), bytes.size());
+        NPageCollection::TRecord record(1);
+        record.Push(TLogoBlobID(1, 1, 1, 1, bytes.size(), 0));
+        record.Push(ui32(NTable::NPage::EPage::DataPage), body.Slice());
+        auto raw = record.Finish();
+        const NPageCollection::TLargeGlobId id(
+            1, TLogoBlobID(1, 1, 2, 1, raw.size(), 0), raw.size());
+        auto descriptor = MakeIntrusiveConst<NPageCollection::TPageCollection>(id, std::move(raw));
+        auto collection = MakeIntrusive<TPrivatePageCache::TPageCollection>(descriptor);
+        const auto location = descriptor->GetLocation(0);
+        UNIT_ASSERT(collection->AddPage(
+            location.Offset, location.Size, TSharedPageRef::MakePrivate(std::move(body))));
         cache = MakeHolder<TPrivatePageCache>();
         cache->AddPageCollection(collection);
         pageCache.CaptureForRestart(captured.PageCollections);
-        TVector<NPageCollection::TLargeGlobId> ids(2);
-        ids[0].Lead = collection->Id;
-        ids[1].Lead = TLogoBlobID(collection->Id.TabletID() + 1, 0, 0, 0, 0, 0);
+        const TVector<NPageCollection::TLargeGlobId> ids{
+            id,
+            { id.Group + 1, id.Lead, id.Bytes },
+            { id.Group, id.Lead, id.Bytes + 1 },
+            { id.Group, TLogoBlobID(2, 1, 2, 1, id.Bytes, 0), id.Bytes },
+        };
         auto environment = pageCache.MakeLoaderEnvironment(ids, captured.PageCollections.Get());
-        UNIT_ASSERT_VALUES_EQUAL(environment->GetCollectionCount(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(environment->GetCollectionCount(), ids.size());
         UNIT_ASSERT(environment->HasCollection(0));
         UNIT_ASSERT(!environment->HasCollection(1));
-        UNIT_ASSERT(environment->GetCollection(0).Get() == collection->PageCollection.Get());
+        UNIT_ASSERT(!environment->HasCollection(2));
+        UNIT_ASSERT(!environment->HasCollection(3));
+        UNIT_ASSERT(environment->GetCollection(0).Get() == descriptor.Get());
 
         captured.PageCollections.Reset();
+        cache->DropPageCollection(collection.Get());
         cache.Reset();
-        f.Cache.DropPageCollection(collection.Get());
-        regular.Drop();
+        collection.Reset();
+        descriptor.Reset();
         environment->Initialize(NTable::TPartSlots(1));
-        const auto* page = environment->TryGetSlotPage(0, f.Locations[0]);
+        const auto* page = environment->TryGetSlotPage(0, location);
         UNIT_ASSERT(page);
-        UNIT_ASSERT_VALUES_EQUAL(page->size(), f.Locations[0].Size);
+        UNIT_ASSERT_VALUES_EQUAL(TStringBuf(page->data(), page->size()), bytes);
     }
 
     Y_UNIT_TEST(BackendMergesBootOwnersWithoutConsumingThem) {

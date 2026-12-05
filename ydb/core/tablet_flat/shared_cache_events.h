@@ -71,7 +71,8 @@ namespace NKikimr::NSharedCache {
 
         TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
         ECacheMode CacheMode;
-        // Authoritative for the sender: an empty vector withdraws that owner's walks.
+        // Both endpoints receive the seeds. Only V2 seeds on the data endpoint register walks.
+        // An empty vector withdraws the sender's walks for this collection.
         TVector<TBtreeSeed> BtreeSeeds;
         // Revisit unchanged sticky seeds after the owner's private cache is recreated.
         bool ReplayStickyWalk = false;
@@ -100,11 +101,13 @@ namespace NKikimr::NSharedCache {
     };
 
     struct TEvRequest : public TEventLocal<TEvRequest, EvRequest> {
-        TEvRequest(EPriority priority, TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection, TVector<TPageLocation> pages, ui64 cookie = 0)
+        TEvRequest(EPriority priority, TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection,
+            TVector<TPageLocation> pages, ui64 cookie = 0, bool metaOnly = false)
             : Priority(priority)
             , PageCollection(std::move(pageCollection))
             , Pages(std::move(pages))
             , Cookie(cookie)
+            , MetaOnly(metaOnly)
         { }
 
         const EPriority Priority;
@@ -113,14 +116,21 @@ namespace NKikimr::NSharedCache {
         TIntrusivePtr<NPageCollection::TPagesWaitPad> WaitPad;
         NWilson::TTraceId TraceId;
         const ui64 Cookie;
+        // Find or register matching metadata and retain it until the sender detaches or unregisters
+        const bool MetaOnly;
     };
 
     struct TEvResult : public TEventLocal<TEvResult, EvResult> {
         using EStatus = NKikimrProto::EReplyStatus;
 
-        TEvResult(TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection, EStatus status, ui64 cookie)
+        TEvResult(
+            TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection,
+            EStatus status,
+            ui64 cookie,
+            TIntrusivePtr<NPageCollection::TPagesWaitPad> waitPad = {})
             : Status(status)
             , PageCollection(std::move(pageCollection))
+            , WaitPad(std::move(waitPad))
             , Cookie(cookie)
         { }
 
@@ -156,6 +166,8 @@ namespace NKikimr::NSharedCache {
         const EStatus Status;
         const TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
         TVector<TLoaded> Pages;
+        // Metadata-only replies still echo the request's PageCollection for correlation.
+        TIntrusiveConstPtr<NPageCollection::IPageCollection> SharedCollection;
         TIntrusivePtr<NPageCollection::TPagesWaitPad> WaitPad;
         const ui64 Cookie;
     };

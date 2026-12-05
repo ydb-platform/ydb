@@ -30,12 +30,19 @@ NBoot::TLoadBlobs::TLoadBlobs(IStep *owner, NPageCollection::TLargeGlobId largeG
     Logic->LoadEntry(this);
 }
 
-TExecutorBootLogic::TExecutorBootLogic(IOps *ops, IExecutorPageCache& pageCache, const TActorId &self,
-    ui64 bootAttempt, TTabletStorageInfo *info, ui64 maxBytesInFly)
+TExecutorBootLogic::TExecutorBootLogic(
+    IOps* ops,
+    IExecutorPageCache& pageCache,
+    const TActorId& self,
+    ui64 bootAttempt,
+    ui64& lastPartLoadCookie,
+    TTabletStorageInfo* info,
+    ui64 maxBytesInFly)
     : Ops(ops)
     , PageCache(pageCache)
     , SelfId(self)
     , BootAttempt(bootAttempt)
+    , LastPartLoadCookie(lastPartLoadCookie)
     , Info(info)
     , GroupResolveCachedChannel(Max<ui32>())
     , GroupResolveCachedGeneration(Max<ui32>())
@@ -240,15 +247,17 @@ void TExecutorBootLogic::CancelMetadataLoads() noexcept {
 
 NBoot::TSpawned TExecutorBootLogic::LoadPages(
     NBoot::IStep *step, NTable::TLoader& loader, NTable::TLoader::TFetch&& fetch) {
-    auto success = Loads.insert(std::make_pair(fetch.PageCollection.Get(), step)).second;
-
-    Y_ENSURE(success, "IPageCollection queued twice for loading");
+    const ui64 cookie = ++LastPartLoadCookie;
+    Y_ENSURE(Loads.emplace(cookie, step).second);
 
     SeenBlob(fetch.PageCollection->Label());
 
+    if (fetch.MetaOnly) {
+        PageCache.TrackPendingMetadata(fetch.PageCollection->Label());
+    }
     Ops->Send(
         NSharedCache::MakeSharedPageCacheId(),
-        loader.MakeRequest(NBlockIO::EPriority::Fast, std::move(fetch), BootAttempt).Release(),
+        loader.MakeRequest(NBlockIO::EPriority::Fast, std::move(fetch), cookie).Release(),
         0, (ui64)ERequestTypeCookie::BootLogic);
 
     return NBoot::TSpawned(true);
@@ -375,10 +384,7 @@ TExecutorBootLogic::EOpResult TExecutorBootLogic::Receive(::NActors::IEventHandl
 
         auto& event = *ev.GetBase();
         const auto msg = PageCache.Protocol().ReadResult(event);
-        if (msg.Cookie != BootAttempt)
-            return OpResultUnhandled;
-
-        auto it = Loads.find(msg.PageCollection);
+        auto it = Loads.find(msg.Cookie);
         if (it == Loads.end()) // could receive outdated results
             return OpResultUnhandled;
 

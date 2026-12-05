@@ -8,6 +8,7 @@
 #include <ydb/core/tx/columnshard/hooks/testing/controller.h>
 #include <ydb/core/tx/columnshard/test_helper/columnshard_ut_common.h>
 #include <ydb/core/tx/columnshard/test_helper/shard_reader.h>
+#include <ydb/core/tx/columnshard/transactions/operators/ev_write/sync.h>
 #include <ydb/core/tx/data_events/events.h>
 #include <ydb/core/tx/data_events/payload_helper.h>
 #include <ydb/core/tx/long_tx_service/public/events.h>
@@ -27,11 +28,19 @@ namespace {
 class TDefaultTestsController: public NKikimr::NYDBTest::NColumnShard::TController {
 public:
     std::function<void(const TColumnShard&)> OnTabletInit;
+    ui64 CommitPreparationsFinished = 0;
 
     void DoOnTabletInitCompleted(const TColumnShard& shard) override {
         TController::DoOnTabletInitCompleted(shard);
         if (OnTabletInit) {
             OnTabletInit(shard);
+        }
+    }
+
+    void OnAfterLocalTxCommitted(const NActors::TActorContext& ctx, const TColumnShard& shard, const TString& txInfo) override {
+        TController::OnAfterLocalTxCommitted(ctx, shard, txInfo);
+        if (txInfo == "start_preparation") {
+            ++CommitPreparationsFinished;
         }
     }
 };
@@ -70,6 +79,8 @@ TestTableDescription MakeTable(const TShardOptions& shardOptions) {
 // Every table gets three committed portions, one per write: rows 0..99, 200..299, 400..499; batches of one portion each after a reboot,
 // the newest first: after one batch the keys from 499 are loaded, after two from 299, after three everything
 class TShardWithPortions {
+    static constexpr ui64 PeerTabletId = TTestTxConfig::TxTablet0 + 1;
+
 public:
     NKikimr::NYDBTest::TControllers::TGuard<TDefaultTestsController> Controller =
         NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<TDefaultTestsController>();
@@ -134,6 +145,60 @@ public:
 
     void Reboot() {
         RebootTablet(Runtime, TTestTxConfig::TxTablet0, Sender);
+    }
+
+    // Persist the local commit vote before reboot, but keep the portions uncommitted
+    // until the peer replies. A simple commit would abort on the restored broken lock.
+    TPlanStep StartDistributedCommit(const ui64 txId, const ui64 lockId = 1) {
+        const auto* lock = Controller->GetTheOnlyShard()->GetOperationsManager().GetLockOptional(lockId);
+        UNIT_ASSERT(lock);
+        auto commit = std::make_unique<NEvents::TDataEvents::TEvWrite>(txId, NKikimrDataEvents::TEvWrite::MODE_PREPARE);
+        auto& locks = *commit->Record.MutableLocks();
+        locks.SetOp(NKikimrDataEvents::TKqpLocks::Commit);
+        locks.AddSendingShards(TTestTxConfig::TxTablet0);
+        locks.AddSendingShards(PeerTabletId);
+        locks.AddReceivingShards(TTestTxConfig::TxTablet0);
+        locks.SetArbiterColumnShard(TTestTxConfig::TxTablet0);
+        auto* protoLock = locks.AddLocks();
+        protoLock->SetLockId(lockId);
+        protoLock->SetGeneration(lock->GetGeneration());
+        protoLock->SetCounter(lock->GetInternalGenerationCounter());
+        ForwardToTablet(Runtime, TTestTxConfig::TxTablet0, Sender, commit.release());
+        const auto prepared = Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(Sender);
+        UNIT_ASSERT_VALUES_EQUAL(prepared->Get()->Record.GetTxId(), txId);
+        UNIT_ASSERT_VALUES_EQUAL(prepared->Get()->Record.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED);
+        const TPlanStep planStep{ prepared->Get()->Record.GetMinStep() };
+
+        auto plan = std::make_unique<TEvTxProcessing::TEvPlanStep>(planStep.Val(), 0, TTestTxConfig::TxTablet0);
+        auto* tx = plan->Record.AddTransactions();
+        tx->SetTxId(txId);
+        ActorIdToProto(Sender, tx->MutableAckTo());
+        const auto preparationsBefore = Controller->CommitPreparationsFinished;
+        ForwardToTablet(Runtime, TTestTxConfig::TxTablet0, Sender, plan.release());
+        // The operator changes in Execute; reboot only after Complete confirms that its vote is durable.
+        Runtime.WaitFor("local commit vote saved, waiting for peer", [&] {
+            return Controller->CommitPreparationsFinished > preparationsBefore;
+        });
+        const auto op = Controller->GetTheOnlyShard()->GetProgressTxController().GetTxOperatorAs<TEvWriteCommitSyncTransactionOperator>(
+            txId, ETxOperatorStatus::InProgress);
+        const auto body = op->SerializeToProto();
+        const auto& data = body.GetPrimaryTabletData();
+        UNIT_ASSERT(data.HasTxBroken());
+        UNIT_ASSERT(!data.GetTxBroken());
+        UNIT_ASSERT_VALUES_EQUAL(data.WaitShardsBrokenFlagsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(data.GetWaitShardsBrokenFlags(0), PeerTabletId);
+        return planStep;
+    }
+
+    void FinishDistributedCommit(const ui64 txId, const TPlanStep planStep) {
+        NKikimrTx::TReadSetData readSet;
+        readSet.SetDecision(NKikimrTx::TReadSetData::DECISION_COMMIT);
+        ForwardToTablet(Runtime, TTestTxConfig::TxTablet0, Sender, new TEvTxProcessing::TEvReadSet(planStep.Val(), txId, PeerTabletId,
+                                                                       TTestTxConfig::TxTablet0, PeerTabletId, readSet.SerializeAsString()));
+        const auto result = Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(Sender);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetTxId(), txId);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+        Wakeup(Runtime, Sender, TTestTxConfig::TxTablet0);
     }
 
     // written into the running shard: with a modifier every normalizer runs and fixes the rows before the recount
@@ -352,18 +417,17 @@ Y_UNIT_TEST_SUITE(TColumnShardDeferredPortionLoading) {
     // a prepared transaction's portion is loaded in TTxInit and met again in a batch
     Y_UNIT_TEST(UncommittedPortionLoadedAtStartIsNotLoadedTwice) {
         TShardWithPortions shard;
-        std::vector<ui64> writeIds;
-        UNIT_ASSERT(WriteData(shard.Runtime, shard.Sender, shard.TxId, TableId, MakeTestBlob({ 1000, 1010 }, shard.Table.Schema),
-            shard.Table.Schema, true, &writeIds));
+        UNIT_ASSERT(WriteData(
+            shard.Runtime, shard.Sender, shard.TxId, TableId, MakeTestBlob({ 1000, 1010 }, shard.Table.Schema), shard.Table.Schema, true));
         const ui64 txId = shard.TxId++;
-        const TPlanStep planStep = ProposeCommit(shard.Runtime, shard.Sender, txId, writeIds);
+        const TPlanStep planStep = shard.StartDistributedCommit(txId);
 
         shard.Reboot();
         shard.WaitBatchesLoaded(4);
         UNIT_ASSERT(shard.Engine().AreAllPortionsLoaded(std::nullopt));
         UNIT_ASSERT_VALUES_EQUAL(shard.Engine().GetTables().begin()->second->GetInsertedPortions().size(), 1);
 
-        PlanCommit(shard.Runtime, shard.Sender, planStep, txId);
+        shard.FinishDistributedCommit(txId, planStep);
         shard.Snapshot = NOlap::TSnapshot(planStep, Max<ui64>());
         auto reader = shard.StartScan({ 0, 1010 });
         UNIT_ASSERT(reader->WaitScannerAnswer());
@@ -376,11 +440,10 @@ Y_UNIT_TEST_SUITE(TColumnShardDeferredPortionLoading) {
         const auto stats = [&]() -> const NColumnShard::TDataStatsByStorage& {
             return shard.Engine().GetTables().begin()->second->GetDataStats();
         };
-        std::vector<ui64> writeIds;
-        UNIT_ASSERT(WriteData(shard.Runtime, shard.Sender, shard.TxId, TableId, MakeTestBlob({ 1000, 1010 }, shard.Table.Schema),
-            shard.Table.Schema, true, &writeIds));
+        UNIT_ASSERT(WriteData(
+            shard.Runtime, shard.Sender, shard.TxId, TableId, MakeTestBlob({ 1000, 1010 }, shard.Table.Schema), shard.Table.Schema, true));
         const ui64 txId = shard.TxId++;
-        const TPlanStep planStep = ProposeCommit(shard.Runtime, shard.Sender, txId, writeIds);
+        const TPlanStep planStep = shard.StartDistributedCommit(txId);
         UNIT_ASSERT_VALUES_EQUAL(stats().GetUncommitted().GetCount(), 1);
         UNIT_ASSERT_VALUES_EQUAL(stats().GetSmallBlobs().Count, 4);
 
@@ -390,7 +453,7 @@ Y_UNIT_TEST_SUITE(TColumnShardDeferredPortionLoading) {
         UNIT_ASSERT_VALUES_EQUAL(stats().GetWritten().GetCount(), 3);
         UNIT_ASSERT_VALUES_EQUAL(stats().GetSmallBlobs().Count, 4);
 
-        PlanCommit(shard.Runtime, shard.Sender, planStep, txId);
+        shard.FinishDistributedCommit(txId, planStep);
         UNIT_ASSERT_VALUES_EQUAL(stats().GetUncommitted().GetCount(), 0);
         UNIT_ASSERT_VALUES_EQUAL(stats().GetWritten().GetCount(), 4);
         UNIT_ASSERT_VALUES_EQUAL(stats().GetSmallBlobs().Count, 4);
@@ -716,11 +779,10 @@ Y_UNIT_TEST_SUITE(TColumnShardDeferredPortionLoading) {
         using NOlap::NDataLocks::ELockCategory;
         NOlap::TPortionInfo::TConstPtr deletePortion;
         TShardWithPortions shard;
-        std::vector<ui64> writeIds;
         const ui64 txId = shard.TxId++;
         UNIT_ASSERT(WriteData(shard.Runtime, shard.Sender, txId, TableId, MakeTestBlob({ 400, 401 }, shard.Table.Schema), shard.Table.Schema,
-            true, &writeIds, NEvWrite::EModificationType::Delete));
-        const auto step = ProposeCommit(shard.Runtime, shard.Sender, txId, writeIds);
+            true, nullptr, NEvWrite::EModificationType::Delete));
+        const auto step = shard.StartDistributedCommit(txId);
 
         shard.Controller->OnTabletInit = [&](const TColumnShard& rebootedShard) {
             const auto& inserted = rebootedShard.GetIndexAs<NOlap::TColumnEngineForLogs>().GetTables().begin()->second->GetInsertedPortions();
@@ -733,7 +795,7 @@ Y_UNIT_TEST_SUITE(TColumnShardDeferredPortionLoading) {
         shard.WaitBatchesLoaded(1);
         UNIT_ASSERT_C(deletePortion, "tablet initialization must check the recovered delete");
         const auto granule = shard.Engine().GetTables().begin()->second;
-        PlanCommit(shard.Runtime, shard.Sender, step, txId);
+        shard.FinishDistributedCommit(txId, step);
 
         const auto& locks = shard.Controller->GetTheOnlyShard()->GetDataLocksManager();
         UNIT_ASSERT(locks->IsLocked(*deletePortion, ELockCategory::Compaction));

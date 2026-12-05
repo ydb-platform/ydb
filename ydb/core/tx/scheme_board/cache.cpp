@@ -814,6 +814,7 @@ class TSchemeCache: public TMonitorableActor<TSchemeCache> {
                     const auto& generated = columnDesc.GetDefaultFromExpression();
                     column.DefaultExpression.ConstructInPlace();
                     column.DefaultExpression->ExprText = generated.GetExprText();
+                    column.DefaultExpression->ExprTextVersion = generated.GetExprTextVersion();
                     column.DefaultExpression->Stored = generated.GetStored();
                     column.DefaultExpression->Dependencies.assign(
                         generated.GetDependencyColumnNames().begin(),

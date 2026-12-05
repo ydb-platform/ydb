@@ -90,8 +90,7 @@ ui32 TQuery::ResumeTasks(ui32 count) {
 
     for (auto it = SchedulableTasks.begin(); run < count && it != SchedulableTasks.end();) {
         if (auto task = it->first.lock()) {
-            if (it->second) {
-                task->Resume();
+            if (it->second && task->TryResume()) {
                 ++run;
             }
             ++it;
@@ -223,9 +222,8 @@ TDatabasePtr TRoot::GetDatabase(const TDatabaseId& databaseId) const {
 NSnapshot::TRoot* TRoot::TakeSnapshot() {
     auto* newRoot = new NSnapshot::TRoot();
 
-    Counters.TotalLimit->Set(TotalLimit * 1'000'000);
-
     newRoot->TotalLimit = TotalLimit;
+    Counters.TotalLimit->Set(newRoot->TotalLimit * 1'000'000);
     ForEachChild<TDatabase>([&](TDatabase* database, size_t) {
         newRoot->AddDatabase(NSnapshot::TDatabasePtr(database->TakeSnapshot()));
     });

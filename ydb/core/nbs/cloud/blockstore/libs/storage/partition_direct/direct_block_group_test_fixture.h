@@ -73,6 +73,12 @@ struct TDBGFixture: public NTransport::NTestLib::TStorageTransportTestFixture
         NTransport::THostConnection::EConnectionType connectionType,
         size_t index,
         TDuration waitTimeout);
+    [[nodiscard]] static NThreading::TFuture<NProto::TError> GetConnectFuture(
+        const TExecutorPtr& executor,
+        const std::shared_ptr<TDirectBlockGroup>& dbg,
+        NTransport::THostConnection::EConnectionType connectionType,
+        size_t index,
+        TDuration waitTimeout);
 
     [[nodiscard]] std::shared_ptr<TDirectBlockGroup> MakeDirectBlockGroup(
         const TExecutorPtr& executor,

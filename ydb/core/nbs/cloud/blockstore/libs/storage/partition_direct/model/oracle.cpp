@@ -90,6 +90,9 @@ TOracle::TOracle(
     , HostsReconnectDelays(
           hostHealths.size(),
           TBackoffDelayProvider(MinReconnectDelay, MaxReconnectDelay))
+    , PBuffersReconnectDelays(
+          hostHealths.size(),
+          TBackoffDelayProvider(MinReconnectDelay, MaxReconnectDelay))
     , TimePredictors(
           OperationCount,
           TTimePredictor(
@@ -218,6 +221,16 @@ void TOracle::OnHostRemoved(THostIndex hostIndex)
 TDuration TOracle::GetHostReconnectDelay(THostIndex hostIndex)
 {
     return HostsReconnectDelays[hostIndex].GetDelayAndIncrease();
+}
+
+void TOracle::OnPBufferConnected(THostIndex hostIndex)
+{
+    PBuffersReconnectDelays[hostIndex].Reset();
+}
+
+TDuration TOracle::GetPBufferReconnectDelay(THostIndex hostIndex)
+{
+    return PBuffersReconnectDelays[hostIndex].GetDelayAndIncrease();
 }
 
 void TOracle::OnRequestCancelled(
@@ -391,12 +404,16 @@ void TOracle::AddHostIfNeeded(THostIndex hostIndex)
     Y_ABORT_UNLESS(currentHostCount == HostStates.size());
     Y_ABORT_UNLESS(currentHostCount == HostsHealths.size());
     Y_ABORT_UNLESS(currentHostCount == HostsReconnectDelays.size());
+    Y_ABORT_UNLESS(currentHostCount == PBuffersReconnectDelays.size());
 
     while (currentHostCount < newHostCount) {
         HostStatistics.emplace_back();
         HostStates.emplace_back();
         HostsHealths.push_back(EHostHealth::Online);
         HostsReconnectDelays.emplace_back(MinReconnectDelay, MaxReconnectDelay);
+        PBuffersReconnectDelays.emplace_back(
+            MinReconnectDelay,
+            MaxReconnectDelay);
 
         currentHostCount = HostStatistics.size();
     }

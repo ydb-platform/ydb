@@ -10,7 +10,6 @@ namespace NKikimr::NReplication::NController {
 
 struct TSchemaChangeDstAlterSettings {
     ui64 TxId = 0;
-    bool RequireTargetFlush = false;
     bool GlobalConsistency = false;
     TString IndexName;
     ui64 SnapshotTxId = 0;

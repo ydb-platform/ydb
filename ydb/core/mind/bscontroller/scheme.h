@@ -354,6 +354,8 @@ struct Schema : NIceDb::Schema {
 
         struct PersistentBufferAllocationMode : Column<30, NScheme::NTypeIds::Uint32> { static constexpr Type Default = 0; };
         struct TargetInvariant : Column<31, NScheme::NTypeIds::Uint32> { using Type = NKikimrBlobStorage::TGroupState::ETargetInvariant; };
+        // Canonical TStoragePoolTargetDataCenters. Null permits placement in any datacenter.
+        struct TargetDataCenters : Column<32, NScheme::NTypeIds::String> {};
 
         using TKey = TableKey<BoxId, StoragePoolId>;
 
@@ -362,7 +364,7 @@ struct Schema : NIceDb::Schema {
             VDiskKind, SpaceBytes, WriteIOPS, WriteBytesPerSecond, ReadIOPS, ReadBytesPerSecond, InMemCacheBytes,
             Kind, NumGroups, Generation, EncryptionMode, SchemeshardId, PathItemId, RandomizeGroupMapping,
             DefaultGroupSizeInUnits, BridgeMode, DDisk, VDiskHeapAllocatorNumLeadingDisks, PersistentBufferAllocationMode,
-            TargetInvariant>;
+            TargetInvariant, TargetDataCenters>;
     };
 
     struct BoxStoragePoolUser : Table<121> {

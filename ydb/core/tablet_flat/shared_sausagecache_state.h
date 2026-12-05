@@ -82,6 +82,7 @@ public:
 struct TCollection {
     TLogoBlobID Id;
     TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
+    size_t InFlightFetches = 0;
     TSet<TActorId> InMemoryOwners;
     TSet<TActorId> Owners;
     TPageSet PageSet;

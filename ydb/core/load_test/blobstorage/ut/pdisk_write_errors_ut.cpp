@@ -95,8 +95,14 @@ Y_UNIT_TEST_SUITE(PDiskWriteLoadResult) {
                         UNIT_ASSERT_VALUES_EQUAL(msg->Status, NKikimrProto::OK);
                         confirmedLogs += msg->Results.size();
                     }
-                } else if (type == TEvHarakiriResult::EventType && type == failedEvent) {
-                    inject(event->Get<TEvHarakiriResult>());
+                } else if (type == TEvHarakiriResult::EventType) {
+                    auto* msg = event->Get<TEvHarakiriResult>();
+                    UNIT_ASSERT_VALUES_EQUAL(msg->Status, NKikimrProto::OK);
+                    UNIT_ASSERT(state->GetChunks().empty());
+                    cleanup = true;
+                    if (type == failedEvent) {
+                        inject(msg);
+                    }
                 } else if (type == TEvChunkReserveResult::EventType && type == failedEvent) {
                     inject(event->Get<TEvChunkReserveResult>());
                 }
@@ -109,11 +115,6 @@ Y_UNIT_TEST_SUITE(PDiskWriteLoadResult) {
                 UNIT_ASSERT_VALUES_EQUAL(outstandingLogs, 0);
                 UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(*bytes), confirmedBytes);
                 UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(*logs), confirmedLogs);
-                cleanup = true;
-                // The cleanup reply is controlled separately from data and log writes.
-                runtime.Send(new IEventHandle(load, pdisk,
-                    new TEvHarakiriResult(NKikimrProto::OK, 0, {})), node);
-                return false;
             } else if (event->Recipient == parent && type == TEvLoad::TEvLoadTestFinished::EventType) {
                 const auto* msg = event->Get<TEvLoad::TEvLoadTestFinished>();
                 if (failedEvent) {

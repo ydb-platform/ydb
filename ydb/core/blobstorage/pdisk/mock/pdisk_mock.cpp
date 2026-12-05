@@ -1505,17 +1505,19 @@ public:
         if (it == Impl.Owners.end()) {
             res->Status = NKikimrProto::ALREADY;
             res->ErrorReason = "not found";
+            Send(ev->Sender, res.release());
+            return;
         }
 
-        auto owner = it->second;
+        auto& owner = it->second;
 
         if (owner.Slain) {
             res->Status = NKikimrProto::ALREADY; // already slain or not found
             res->ErrorReason = "already slain or not found";
-        } else if (msg->OwnerRound <= owner.OwnerRound) {
-            res->Status = NKikimrProto::RACE;
+        } else if (msg->OwnerRound != owner.OwnerRound) {
+            res->Status = NKikimrProto::INVALID_ROUND;
             res->ErrorReason = TStringBuilder() << "Message OwnerRound# " << msg->OwnerRound << " actual OwnerRound# "
-                << owner.OwnerRound << " race detected";
+                << owner.OwnerRound;
         } else {
             owner.Slain = true;
             Impl.ReleaseChunks(owner.ReservedChunks);

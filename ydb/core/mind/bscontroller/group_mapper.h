@@ -4,12 +4,15 @@
 #include "types.h"
 
 #include <ydb/core/blobstorage/base/blobstorage_vdiskid.h>
+#include <ydb/core/control/lib/immediate_control_board_wrapper.h>
 
 #include <ydb/library/actors/core/interconnect.h>
 
 #include <variant>
 
 namespace NKikimr {
+    class TControlBoard;
+
     namespace NBsController {
 
         class TGroupGeometryInfo;
@@ -37,6 +40,18 @@ namespace NKikimr {
             bool Accepts(bool layoutCorrect) const {
                 return layoutCorrect || Mode != EMode::RequireCorrect;
             }
+        };
+
+        // Immediate controls of the group mapper. The owner (an actor) keeps an instance, registers it once on its own
+        // thread and passes copies to the mappers it creates; a copy shares the same TControl, so it sees updates.
+        // Without registration the defaults below are used.
+        struct TGroupMapperControls {
+            // Note: absolute scores do not matter, only their relations greater / less.
+            TControlWrapper GroupSizeInUnitsLargerThanPDiskPenalty{10, -1000, 1000};
+            TControlWrapper GroupSizeInUnitsSmallerThanPDiskPenalty{20, -1000, 1000};
+
+            // Must be called by the owner only, never concurrently for the same instance.
+            void Register(TControlBoard& icb);
         };
 
         struct TGroupMapperError {
@@ -129,6 +144,7 @@ namespace NKikimr {
                 bool IsSelfHealReasonDecommit = false;
                 NKikimrBlobStorage::TPDiskSpaceColor::E SpaceColorBorder = NKikimrBlobStorage::TPDiskSpaceColor::GREEN;
                 ui32 SpaceMarginPromille = 0;
+                TGroupMapperControls Controls = {};
             };
 
         private:

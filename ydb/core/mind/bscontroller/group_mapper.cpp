@@ -10,11 +10,14 @@ namespace NKikimr::NBsController {
 
     using namespace NLayoutChecker;
 
-    class TGroupMapper::TImpl : TNonCopyable {
-        // Note: absolute scores do not matter, only their relations greater / less.
-        static inline TControlWrapper GroupSizeInUnitsLargerThanPDiskPenalty{10, -1000, 1000};
-        static inline TControlWrapper GroupSizeInUnitsSmallerThanPDiskPenalty{20, -1000, 1000};
+    void TGroupMapperControls::Register(TControlBoard& icb) {
+        TControlBoard::RegisterSharedControl(GroupSizeInUnitsLargerThanPDiskPenalty,
+            icb.GroupMapperControls.GroupSizeInUnitsLargerThanPDiskPenalty);
+        TControlBoard::RegisterSharedControl(GroupSizeInUnitsSmallerThanPDiskPenalty,
+            icb.GroupMapperControls.GroupSizeInUnitsSmallerThanPDiskPenalty);
+    }
 
+    class TGroupMapper::TImpl : TNonCopyable {
         struct TPDiskInfo : TPDiskRecord {
             TPDiskLayoutPosition Position;
             TBridgePileId BridgePileId;
@@ -53,17 +56,17 @@ namespace NKikimr::NBsController {
             }
 
             // the less the better
-            double GetPickerScore(ui32 groupSizeInUnits) const {
+            double GetPickerScore(ui32 groupSizeInUnits, const TGroupMapperControls& controls) const {
                 double penalty = 0;
                 if (!HasFixedSlotSize()) {
                     ui32 vu = groupSizeInUnits ?: 1;
                     ui32 pu = SlotSizeInUnits ?: 1;
                     if (vu > pu) {
                         // double-unit vdisk occupies two single pdisk slots
-                        penalty += TImpl::GroupSizeInUnitsLargerThanPDiskPenalty;
+                        penalty += controls.GroupSizeInUnitsLargerThanPDiskPenalty;
                     } else if (vu < pu) {
                         // single-unit vdisk occupies double-unit pdisk slot (storage waste)
-                        penalty += TImpl::GroupSizeInUnitsSmallerThanPDiskPenalty;
+                        penalty += controls.GroupSizeInUnitsSmallerThanPDiskPenalty;
                     }
                 }
                 if (!ExpectedSlotCount) {
@@ -267,7 +270,7 @@ namespace NKikimr::NBsController {
                     }
                 };
                 for (const auto& [position, pdisk] : Self.PDiskByPosition) {
-                    if (pdisk->GetPickerScore(GroupSizeInUnits) > maxScore || !DiskIsUsable(*pdisk)) {
+                    if (pdisk->GetPickerScore(GroupSizeInUnits, Self.Controls) > maxScore || !DiskIsUsable(*pdisk)) {
                         continue;
                     }
                     if (position.RealmGroup != prev.RealmGroup) {
@@ -318,7 +321,7 @@ namespace NKikimr::NBsController {
                 std::vector<double> scores;
                 for (const auto& [pdiskId, pdisk] : Self.PDisks) {
                     if (DiskIsUsable(pdisk)) {
-                        scores.push_back(pdisk.GetPickerScore(GroupSizeInUnits));
+                        scores.push_back(pdisk.GetPickerScore(GroupSizeInUnits, Self.Controls));
                     }
                 }
                 std::sort(scores.begin(), scores.end());
@@ -940,6 +943,7 @@ namespace NKikimr::NBsController {
         bool IgnoreVSlotQuotaCheck;
         const NKikimrBlobStorage::TPDiskSpaceColor::E SpaceColorBorder;
         const ui32 SpaceMarginPromille;
+        const TGroupMapperControls Controls;
         std::optional<TPDiskSlotTracker> PDiskSlotTracker;
 
     public:
@@ -951,24 +955,8 @@ namespace NKikimr::NBsController {
             , IgnoreVSlotQuotaCheck(options.IgnoreVSlotQuotaCheck)
             , SpaceColorBorder(options.SpaceColorBorder)
             , SpaceMarginPromille(options.SpaceMarginPromille)
-        {
-            static bool controlsRegistered = false;
-            if (controlsRegistered) {
-                return;
-            }
-
-            TActorSystem *actorSystem = TlsActivationContext ? TActivationContext::ActorSystem() : nullptr;
-            if (actorSystem && actorSystem->AppData<TAppData>() && actorSystem->AppData<TAppData>()->Icb) {
-                const TIntrusivePtr<NKikimr::TControlBoard>& icb = actorSystem->AppData<TAppData>()->Icb;
-
-                TControlBoard::RegisterSharedControl(GroupSizeInUnitsLargerThanPDiskPenalty,
-                    icb->GroupMapperControls.GroupSizeInUnitsLargerThanPDiskPenalty);
-
-                TControlBoard::RegisterSharedControl(GroupSizeInUnitsSmallerThanPDiskPenalty,
-                    icb->GroupMapperControls.GroupSizeInUnitsSmallerThanPDiskPenalty);
-                controlsRegistered = true;
-            }
-        }
+            , Controls(std::move(options.Controls))
+        {}
 
         void SetPDiskSlotTracker(TPDiskSlotTracker&& tracker) {
             PDiskSlotTracker = std::move(tracker);

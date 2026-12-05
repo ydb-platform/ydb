@@ -486,20 +486,12 @@ Y_UNIT_TEST_SUITE(IncorrectQueries) {
     }
 
     Y_UNIT_TEST(EmptyProtoMultiPut) {
-        TEnvironmentSetup env(true, GetErasureTypeByString("none"));
-        TTestInfo test = InitTest(env);
+        TEvBlobStorage::TEvVMultiPut request;
+        UNIT_ASSERT_VALUES_EQUAL(request.Record.ByteSizeLong(), 0);
 
-        constexpr int blobCount = 1;
-        constexpr int blobSize = 10;
-        TString data(blobSize, 'a');
-
-        std::vector<TBlobInfo> blobs(blobCount);
-        for(int i = 0; i < blobCount; ++i) {
-            TLogoBlobID blob(1, 1, i, 0, blobSize, 0, 1);
-            blobs[i] = {blob, data, NKikimrProto::OK};
-        }
-
-        SendMultiPut(env, test, NKikimrProto::OK, blobs);
+        TString errorReason;
+        UNIT_ASSERT(!request.Validate(errorReason));
+        UNIT_ASSERT_STRING_CONTAINS(errorReason, "0 blobs");
     }
 
     Y_UNIT_TEST(ManyQueriesThroughOneBSQueue) {

@@ -2197,17 +2197,11 @@ public:
         bool SkipMissingRows = false;
     };
 
-    class IKqpReturningConsumer {
-    public:
-        virtual ~IKqpReturningConsumer() = default;
-
-        virtual void Consume(IDataBatchPtr data) = 0;
-    };
-
     struct TReturningInfo {
+        TActorId ForwardActorId;
         std::vector<ui32> ColumnsIndexes;
-
-        IKqpReturningConsumer* Consumer = nullptr;
+        // Handed to the forward actor after each Process() that produces rows.
+        std::vector<IDataBatchPtr> Rows;
     };
 
     struct TPathLockInfo {
@@ -2291,7 +2285,7 @@ public:
             PathLockInfo[lock.LockActor->GetTableId().PathId] = lock;
         }
 
-        ReturningInfo = returning;
+        ReturningInfo = std::move(returning);
     }
 
     void Write(IDataBatchPtr data) {
@@ -2327,12 +2321,6 @@ public:
         if (pathId != PathId) {
             YDB_LOG_ENSURE(PendingIndexPaths.erase(pathId) == 1);
         }
-    }
-
-    bool CanAcknowledgeReturning() const {
-        // The producer has one frame in flight. Return credit for buffered input so it
-        // can send Close; any RETURNING rows still pending travel with a later ACK.
-        return IsFinished() || (!Closed && State == EState::BUFFERING);
     }
 
     void Process(bool forceFlush) {
@@ -2389,8 +2377,12 @@ public:
         return State == EState::BUFFERING && !BufferedBatches.empty();
     }
 
-    bool HasReturning() const {
-        return ReturningInfo.has_value();
+    std::optional<TReturningInfo>& GetReturningInfo() {
+        return ReturningInfo;
+    }
+
+    const TPathId& GetPathId() const {
+        return PathId;
     }
 
     bool NeedLock() const {
@@ -3079,18 +3071,18 @@ private:
         if (!ReturningInfo) {
             return;
         }
-        for (auto& write : Writes) {
+        for (const auto& write : Writes) {
             const auto& batch = write.Batch;
-
-            auto projection = CreateDataBatchProjection(
-                ReturningInfo->ColumnsIndexes,
-                Alloc);
+            if (batch->IsEmpty()) {
+                continue; // A lookup can filter out every row in the batch.
+            }
+            // The forward actor accounts for these output rows on receipt. Build the projection
+            // detached so it cannot exhaust the write buffer's allocator while copying the rows.
+            auto projection = CreateDataBatchProjection(ReturningInfo->ColumnsIndexes, /*alloc=*/nullptr);
             for (const auto& row : GetRows(batch)) {
                 projection->AddRow(row);
             }
-            auto returningBatch = projection->Flush();
-
-            ReturningInfo->Consumer->Consume(std::move(returningBatch));
+            ReturningInfo->Rows.push_back(projection->Flush());
         }
     }
 
@@ -3669,6 +3661,12 @@ struct TEvBufferWrite : public TEventLocal<TEvBufferWrite, TKqpEvents::EvBufferW
 
 struct TEvBufferWriteResult : public TEventLocal<TEvBufferWriteResult, TKqpEvents::EvBufferWriteResult> {
     TWriteToken Token;
+    // Acknowledge one input frame and allow the producer to continue writing.
+    bool Ack = false;
+    // With RETURNING, the buffer actor sends IsFinal after all rows and the closing frame's ACK.
+    // The forward actor's local mailbox preserves that order (FIFO). Rows and the ACK may arrive in either order.
+    // Without RETURNING, the closing ACK carries IsFinal itself.
+    bool IsFinal = false;
     std::vector<IDataBatchPtr> Data;
 };
 
@@ -4379,7 +4377,7 @@ public:
     }
 
     bool BuildMainTableWriteTask(const TWriteSettings& settings, const TWriteColumnMapping& columns, const TWriteToken& token,
-            TWriteInfo& writeInfo,
+            TActorId forwardActorId, TWriteInfo& writeInfo,
             std::vector<TKqpWriteTask::TPathWriteInfo>& writes,
             std::vector<TKqpWriteTask::TPathLookupInfo>& lookups,
             std::vector<TKqpWriteTask::TPathLockInfo>& locks) {
@@ -4460,7 +4458,7 @@ public:
         std::optional<TKqpWriteTask::TReturningInfo> returningInfo;
         if (!settings.ReturningColumns.empty()) {
             returningInfo.emplace();
-            returningInfo->Consumer = &ReturningConsumers[token.Cookie];
+            returningInfo->ForwardActorId = forwardActorId;
             returningInfo->ColumnsIndexes = columns.GetIndexes(
                 settings.ReturningColumns,
                 /* preferAdditionalInputColumns */ false);
@@ -4483,7 +4481,7 @@ public:
                 settings.OperationType,
                 std::move(writes),
                 std::move(lookups),
-                returningInfo,
+                std::move(returningInfo),
                 settings.KeyColumns,
                 (settings.LookupColumns.empty() || settings.DefaultColumns.empty())
                     ? std::vector<ui32>{}
@@ -4502,7 +4500,7 @@ public:
         return true;
     }
 
-    std::optional<TWriteToken> InitializeWriteActors(const TWriteSettings& settings) {
+    std::optional<TWriteToken> InitializeWriteActors(const TWriteSettings& settings, TActorId forwardActorId) {
         YDB_LOG_ENSURE(!settings.IsOlap);
         // Can't have CTAS here
         YDB_LOG_ENSURE(settings.OperationType != NKikimrKqp::TKqpTableSinkSettings::MODE_FILL);
@@ -4603,7 +4601,7 @@ public:
             return std::nullopt;
         }
 
-        if (!BuildMainTableWriteTask(settings, columns, token, writeInfo, writes, lookups, locks)) {
+        if (!BuildMainTableWriteTask(settings, columns, token, forwardActorId, writeInfo, writes, lookups, locks)) {
             return std::nullopt;
         }
 
@@ -4633,7 +4631,7 @@ public:
                 InconsistentTx = settings.TransactionSettings.InconsistentTx;
             }
 
-            auto initialized = InitializeWriteActors(settings);
+            auto initialized = InitializeWriteActors(settings, ev->Sender);
             if (!initialized) {
                 return;
             }
@@ -4655,10 +4653,11 @@ public:
             --OpenInputTasks;
             task.Close();
         }
-        TAckMessage ack{.ForwardActorId = ev->Sender, .Token = token, .OutputData = {}};
-        if (task.HasReturning()) {
-            ReturningConsumers.at(token.Cookie).PushDelayedAck(std::move(ack));
-        } else if (task.IsBlocked()) {
+        // A sink without RETURNING can finish as soon as its closing frame is acknowledged.
+        // A transform can still receive rows while the write task is finishing.
+        TQueuedWriteResult ack{.ForwardActorId = ev->Sender, .Token = token, .Ack = true,
+            .IsFinal = ev->Get()->Close && !task.GetReturningInfo()};
+        if (task.IsBlocked()) {
             // Each forward actor can have only one unacknowledged frame.
             YDB_LOG_ENSURE(BlockedAcks.emplace(token.Cookie, std::move(ack)).second);
         } else {
@@ -4760,19 +4759,21 @@ public:
                     return false;
                 }
                 SendGenSequenceRequests(cookie, writeTask);
-                const bool finished = writeTask.IsFinished();
-                if (auto it = ReturningConsumers.find(cookie); it != ReturningConsumers.end()) {
-                    auto& consumer = it->second;
-                    if (!consumer.IsDelayedAcksEmpty() && writeTask.CanAcknowledgeReturning()) {
-                        for (auto& ack : consumer.FlushDelayedAcks()) {
-                            AckQueue.push(std::move(ack));
-                        }
+                if (auto& returning = writeTask.GetReturningInfo()) {
+                    const TWriteToken token{writeTask.GetPathId(), cookie};
+                    if (!returning->Rows.empty()) {
+                        auto result = std::make_unique<TEvBufferWriteResult>();
+                        result->Token = token;
+                        result->Data.swap(returning->Rows);
+                        Send(returning->ForwardActorId, result.release());
                     }
-                    if (finished) {
-                        ReturningConsumers.erase(it);
+                    if (writeTask.IsFinished()) {
+                        // Queue the final marker behind the closing frame's ACK, even under pressure.
+                        AckQueue.push({.ForwardActorId = returning->ForwardActorId, .Token = token,
+                            .Ack = false, .IsFinal = true});
                     }
                 }
-                if (finished) {
+                if (writeTask.IsFinished()) {
                     YDB_LOG_ENSURE(writeTask.GetMemory() == 0);
                     TasksPlanner.ReleaseTask(cookie);
                     WriteTasks.erase(cookie);
@@ -4810,17 +4811,17 @@ public:
                 AckQueue.push(std::move(ack));
             }
         }
-        // Waiting tasks cannot drain until the path owner receives credit and closes.
-        // Keep their bytes in the global pressure check, but let active tasks use
-        // their own allowance. Shard ACKs release that allowance as writes drain.
+        // Waiting tasks can drain only after the path owner closes. Exclude their bytes
+        // from this check so the owner can continue writing and eventually send Close.
         if (freeSpace + BlockedTaskMemory < 0) {
             return;
         }
         while (!AckQueue.empty()) {
-            auto& item = AckQueue.front();
+            const auto& item = AckQueue.front();
             auto result = std::make_unique<TEvBufferWriteResult>();
             result->Token = item.Token;
-            result->Data = std::move(item.OutputData);
+            result->Ack = item.Ack;
+            result->IsFinal = item.IsFinal;
             Send(item.ForwardActorId, result.release());
             AckQueue.pop();
         }
@@ -5056,7 +5057,7 @@ public:
         YDB_LOG_ENSURE(CurrentStateFunc() == &TThis::StateWaitTasks
             || CurrentStateFunc() == &TThis::StateFlush
             || CurrentStateFunc() == &TThis::StateResolveRound);
-        // The executer requests commit after all forward writers receive their final ACK.
+        // The executer requests commit after all forward writers receive their final result.
         YDB_LOG_ENSURE(AckQueue.empty());
         Become(&TThis::StatePrepare);
 
@@ -5409,7 +5410,6 @@ public:
             LookupInfos.clear();
             LockInfos.clear();
             WriteTasks.clear();
-            ReturningConsumers.clear();
             AckQueue = {};
             BlockedAcks.clear();
             OpenInputTasks = 0;
@@ -6814,59 +6814,20 @@ private:
     NKikimr::NMiniKQL::TMemoryUsageHolder MemInfo;
     std::shared_ptr<NMiniKQL::THolderFactory> HolderFactory;
 
-    struct TAckMessage {
+    struct TQueuedWriteResult {
         TActorId ForwardActorId;
         TWriteToken Token;
-        std::vector<IDataBatchPtr> OutputData;
+        bool Ack;
+        bool IsFinal;
     };
 
-    std::queue<TAckMessage> AckQueue;
-    // Hold one ACK per blocked task without RETURNING until it starts or memory is available.
-    THashMap<ui64, TAckMessage> BlockedAcks;
+    // Input ACKs and final markers retain their send order while waiting for memory.
+    std::queue<TQueuedWriteResult> AckQueue;
+    // Hold one ACK per blocked task until it starts or memory is available.
+    THashMap<ui64, TQueuedWriteResult> BlockedAcks;
     // Initialized once the first send pass succeeds. A retry of an interrupted first
     // pass must still visit writers whose messages have never been submitted.
     std::optional<THashSet<const TKqpTableWriteActor*>> PendingFlushWriters;
-
-    class TReturningConsumer : public TKqpWriteTask::IKqpReturningConsumer  {
-    public:
-        void Consume(IDataBatchPtr data) override {
-            Data.emplace_back(std::move(data));
-        }
-
-        void PushDelayedAck(TAckMessage message) {
-            YDB_LOG_ENSURE(Acks.empty()); // At current time fwd<->buffer inflight = 1
-            Acks.push_back(std::move(message));
-        }
-
-        std::vector<TAckMessage> FlushDelayedAcks() {
-            YDB_LOG_ENSURE(!Acks.empty());
-
-            std::swap(Acks.back().OutputData, Data);
-            for (auto& data : Acks.back().OutputData) {
-                if (data) {
-                    data->DetachAlloc();
-                }
-            }
-
-            std::vector<TAckMessage> result;
-            std::swap(result, Acks);
-
-            YDB_LOG_ENSURE(IsEmpty());
-            return result;
-        }
-
-        bool IsEmpty() const {
-            return Data.empty();
-        }
-
-        bool IsDelayedAcksEmpty() const {
-            return Acks.empty();
-        }
-
-    private:
-        std::vector<IDataBatchPtr> Data;
-        std::vector<TAckMessage> Acks;
-    };
 
     // Writers used since the last explicit flush. Drain them and report their stats at the next flush.
     THashSet<TKqpTableWriteActor*> WritersSinceLastFlush;
@@ -6878,14 +6839,13 @@ private:
     THashMap<TPathId, TWriteInfo> WriteInfos;
     THashMap<TPathId, TLookupInfo> LookupInfos;
     THashMap<TPathId, TLockInfo> LockInfos;
-    THashMap<ui64, TReturningConsumer> ReturningConsumers;
     THashMap<ui64, TKqpWriteTask> WriteTasks;
     // Tasks whose producer has yet to close its input. Flush and commit require this to be zero.
     size_t OpenInputTasks = 0;
     // Write() and Process() are the only operations that change a task's accounted memory.
     // Include blocked tasks in pressure checks without visiting them on each input event.
     i64 WriteTaskMemory = 0;
-    // Bytes in WriteTaskMemory held by blocked tasks. Exclude them when granting credit to active producers.
+    // Bytes in WriteTaskMemory held by blocked tasks. Exclude them when deciding whether active producers can continue writing.
     i64 BlockedTaskMemory = 0;
     // Sum of the byte counts reported by table writers, updated by OnWriterChanged().
     i64 WritersMemory = 0;
@@ -7023,25 +6983,37 @@ private:
             {"logPrefix", this->LogPrefix},
             {"bufferActorId", BufferActorId});
 
-        YDB_LOG_ENSURE(!PendingResult);
-        WriteToken = result->Get()->Token;
-
-        if (TransformOutput) {
-            PendingResult.Reset(result->Release().Release());
-            ReturningCursor = {};
-            ConsumePendingReturning();
-        } else {
-            OnFlushed();
+        auto& message = *result->Get();
+        YDB_LOG_ENSURE(!FinalReceived && (message.Ack || message.IsFinal || !message.Data.empty()));
+        if (message.Ack) {
+            YDB_LOG_ENSURE(InFlight);
+            WriteToken = message.Token;
+            InFlight = false;
+            EgressStats.Bytes += DataSize;
+            EgressStats.Chunks++;
+            EgressStats.Splits++;
+            EgressStats.Resume();
+            Counters->ForwardActorWritesSizeHistogram->Collect(DataSize);
+            DataSize = 0;
         }
+        if (message.IsFinal) {
+            YDB_LOG_ENSURE(Closed && !InFlight);
+            FinalReceived = true;
+        }
+        if (!message.Data.empty()) {
+            YDB_LOG_ENSURE(TransformOutput);
+            for (auto& batch : message.Data) {
+                // A slow output consumer can keep these batches in the compute actor across events.
+                batch->AttachAlloc(Alloc);
+                PendingReturning.push(std::move(batch));
+            }
+        }
+        AdvanceOutput();
     }
 
     void ConsumePendingReturning() {
-        YDB_LOG_ENSURE(TransformOutput);
-        YDB_LOG_ENSURE(PendingResult);
-        YDB_LOG_ENSURE(Alloc);
         TGuard<NMiniKQL::TScopedAlloc> allocGuard(*Alloc);
-
-        const bool drained = ReturningCursor.Consume(PendingResult->Data, [&](TConstArrayRef<TCell> row) {
+        auto consumeRow = [&](TConstArrayRef<TCell> row) {
             if (TransformOutput->GetFillLevel() != NYql::NDq::EDqFillLevel::NoLimit) {
                 return false;
             }
@@ -7053,46 +7025,36 @@ private:
             }
             TransformOutput->Consume(std::move(outputRow));
             return true;
-        });
-        if (!drained) {
-            CA_LOG_D("TKqpForwardWriteActor TransformOutput is full, waiting for drain");
-            Callbacks->ResumeExecution();
-            return;
+        };
+        while (!PendingReturning.empty() && ReturningCursor.Consume({&PendingReturning.front(), 1}, consumeRow)) {
+            PendingReturning.pop();
+            ReturningCursor = {};
         }
-        PendingResult.Reset();
-        OnFlushed();
     }
 
     void OnOutputConsumerReady() final {
-        if (!PendingResult) {
-            return;
+        if (!PendingReturning.empty()) {
+            AdvanceOutput();
         }
-        ConsumePendingReturning();
     }
 
-    void OnFlushed() {
-        InFlight = false;
-
-        EgressStats.Bytes += DataSize;
-        EgressStats.Chunks++;
-        EgressStats.Splits++;
-        EgressStats.Resume();
-
-        Counters->ForwardActorWritesSizeHistogram->Collect(DataSize);
-        DataSize = 0;
-
-        if (Closed) {
+    void AdvanceOutput() {
+        const bool hadRows = !PendingReturning.empty();
+        if (hadRows) {
+            ConsumePendingReturning();
+        }
+        // The final marker can arrive while the output consumer is full.
+        if (FinalReceived && PendingReturning.empty()) {
             if (TransformOutput) {
+                TGuard<NMiniKQL::TScopedAlloc> allocGuard(*Alloc);
                 TransformOutput->Finish();
             }
             EndQueryTraceSpan(ForwardWriteActorSpan, Ydb::StatusIds::SUCCESS);
             YDB_LOG_DEBUG("Finished",
                 {"logPrefix", this->LogPrefix});
             Callbacks->OnAsyncOutputFinished(GetOutputIndex());
-        } else {
-            YDB_LOG_DEBUG("Resume with",
-                {"logPrefix", this->LogPrefix},
-                {"freeSpace", GetFreeSpace()});
+        } else if (hadRows || !Closed) {
+            // DQ also needs to drain returned rows while an input frame is awaiting its ACK.
             Callbacks->ResumeExecution();
         }
     }
@@ -7251,7 +7213,8 @@ private:
     }
 
     i64 GetFreeSpace() const final {
-        return InFlight
+        // Stop accepting more input while the output consumer catches up with RETURNING.
+        return InFlight || Closed || !PendingReturning.empty()
             ? std::numeric_limits<i64>::min()
             : MessageSettings.MaxForwardedSize - DataSize;
     }
@@ -7262,8 +7225,8 @@ private:
 
     void SendData(NMiniKQL::TUnboxedValueBatch&& data, i64, const TMaybe<NYql::NDqProto::TCheckpoint>&, bool finished) final {
         YQL_ENSURE(!data.IsWide(), "Wide stream is not supported yet");
-        YDB_LOG_ENSURE(!InFlight);
-        Closed |= finished;
+        YDB_LOG_ENSURE(!InFlight && !Closed);
+        Closed = finished;
         Batcher->AddData(data);
         DataSize = Batcher->GetMemory();
 
@@ -7307,12 +7270,12 @@ private:
     }
 
     void CleanupMiniKQLObjects() {
-        if (!TransformOutput && !PendingResult) {
+        if (!TransformOutput && PendingReturning.empty()) {
             return;
         }
         YDB_LOG_ENSURE(Alloc);
         TGuard<NMiniKQL::TScopedAlloc> allocGuard(*Alloc);
-        PendingResult.Reset();
+        PendingReturning = {};
         TransformOutput.Reset();
     }
 
@@ -7341,7 +7304,9 @@ private:
     NWilson::TSpan ForwardWriteActorSpan;
     NYql::NDq::IDqOutputConsumer::TPtr TransformOutput;
 
-    THolder<TEvBufferWriteResult> PendingResult;
+    // A pressure flush can send more rows while the consumer is draining an earlier result.
+    std::queue<IDataBatchPtr> PendingReturning;
+    bool FinalReceived = false;
     TReturningRowsCursor ReturningCursor;
 
 private:

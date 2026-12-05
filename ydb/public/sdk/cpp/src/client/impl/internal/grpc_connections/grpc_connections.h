@@ -81,7 +81,7 @@ public:
         TDuration timeout,
         std::function<void(bool)> callback,
         IQueueClientContextPtr token = nullptr
-    );
+    ) override;
     // The idea is: sometimes we need to work with multiple databases simultaneously
     // This method returns DbDriverState (or just db state) for given database credentials pair
     // this state is used to keep data related to particular database.
@@ -93,6 +93,7 @@ public:
         const std::optional<std::shared_ptr<ICredentialsProviderFactory>>& credentialsProviderFactory
     );
     IQueueClientContextPtr CreateContext() override;
+    TDuration GetEndpointRemovalGracePeriod() const override { return EndpointRemovalGracePeriod_; }
     TQueueClientCallbackGuardFactory GetCallbackGuardFactory() override;
     bool TryCreateContext(IQueueClientContextPtr& context);
     void Stop(bool wait = false);
@@ -128,10 +129,10 @@ public:
 
     template<typename TService>
     std::pair<std::unique_ptr<TServiceConnection<TService>>, TEndpointKey> GetServiceConnection(
-        TDbDriverStatePtr dbState, const TEndpointKey& preferredEndpoint,
-        TRpcRequestSettings::TEndpointPolicy endpointPolicy)
+        TDbDriverStatePtr dbState, const TRpcRequestSettings& settings)
     {
         auto clientConfig = NYdbGrpc::TGRpcClientConfig(dbState->DiscoveryEndpoint);
+        std::shared_ptr<NYdbGrpc::TEndpointCallGroup> calls;
         const auto& sslCredentials = dbState->SslCredentials;
         clientConfig.SslCredentials = {.pem_root_certs = TStringType{sslCredentials.CaCert}, .pem_private_key = TStringType{sslCredentials.PrivateKey}, .pem_cert_chain = TStringType{sslCredentials.Cert}};
         clientConfig.EnableSsl = sslCredentials.IsEnabled;
@@ -153,15 +154,18 @@ public:
         if (dbState->DiscoveryMode != EDiscoveryMode::Off) {
             if (std::is_same<TService,Ydb::Discovery::V1::DiscoveryService>()
                 || dbState->Database.empty()
-                || endpointPolicy == TRpcRequestSettings::TEndpointPolicy::UseDiscoveryEndpoint)
+                || settings.EndpointPolicy == TRpcRequestSettings::TEndpointPolicy::UseDiscoveryEndpoint)
             {
                 SetGrpcKeepAlive(clientConfig, GRPC_KEEP_ALIVE_TIMEOUT_FOR_DISCOVERY, GRpcKeepAlivePermitWithoutCalls_);
             } else {
-                auto endpoint = dbState->EndpointPool.GetEndpoint(preferredEndpoint, endpointPolicy == TRpcRequestSettings::TEndpointPolicy::UsePreferredEndpointStrictly);
+                auto endpoint = dbState->EndpointPool.GetEndpoint(settings.PreferredEndpoint,
+                    settings.EndpointPolicy == TRpcRequestSettings::TEndpointPolicy::UsePreferredEndpointStrictly,
+                    settings.CreateSessionNodes.get());
                 if (!endpoint) {
                     return {nullptr, TEndpointKey()};
                 }
                 clientConfig.Locator = endpoint.Endpoint;
+                calls = std::move(endpoint.Calls);
                 clientConfig.SslTargetNameOverride = endpoint.SslTargetNameOverride;
                 if (GRpcKeepAliveTimeout_ > TDeadline::Duration::zero()) {
                     SetGrpcKeepAlive(clientConfig, GRpcKeepAliveTimeout_, GRpcKeepAlivePermitWithoutCalls_);
@@ -182,6 +186,7 @@ public:
 #else
         conn = std::move(GRpcClientLow_.CreateGRpcServiceConnection<TService>(clientConfig));
 #endif
+        conn->SetEndpointCalls(std::move(calls));
         return {std::move(conn), TEndpointKey(clientConfig.Locator, 0)};
     }
 
@@ -418,7 +423,7 @@ public:
                         };
 
                     requestWrapper.DoRequest(serviceConnection, std::move(responseCbLow), rpc, meta, context.get());
-            }, dbState, requestSettings.PreferredEndpoint, requestSettings.EndpointPolicy);
+            }, dbState, requestSettings);
     }
 
     template<typename TService, typename TRequest, typename TResponse>
@@ -647,7 +652,7 @@ public:
                     std::move(rpc),
                     std::move(meta),
                     context.get());
-            }, dbState, requestSettings.PreferredEndpoint, requestSettings.EndpointPolicy);
+            }, dbState, requestSettings);
     }
 
     template<class TService, class TRequest, class TResponse, class TCallback>
@@ -755,7 +760,7 @@ public:
                         std::move(rpc),
                         std::move(meta),
                         context.get());
-            }, dbState, requestSettings.PreferredEndpoint, requestSettings.EndpointPolicy);
+            }, dbState, requestSettings);
     }
 
     TAsyncListEndpointsResult GetEndpoints(TDbDriverStatePtr dbState) override;
@@ -799,12 +804,15 @@ private:
     template <typename TService, typename TCallback>
     YDB_ASAN_SIZE_ATTRIBUTES
     void WithServiceConnection(TCallback callback, TDbDriverStatePtr dbState,
-        const TEndpointKey& preferredEndpoint, TRpcRequestSettings::TEndpointPolicy endpointPolicy)
+        const TRpcRequestSettings& settings)
     {
         using TConnection = std::unique_ptr<TServiceConnection<TService>>;
-        TConnection serviceConnection;
-        TEndpointKey endpoint;
-        std::tie(serviceConnection, endpoint) = GetServiceConnection<TService>(dbState, preferredEndpoint, endpointPolicy);
+        auto [serviceConnection, endpoint] = GetServiceConnection<TService>(dbState, settings);
+        if (settings.SessionNode && settings.SessionNode->Removed.load()) {
+            RunServiceConnectionCallback<TService>(callback,
+                TPlainStatus(EStatus::BAD_SESSION, "Session node was removed from discovery"), {}, {}, DriverScope_);
+            return;
+        }
         if (!serviceConnection) {
             if (dbState->DiscoveryMode == EDiscoveryMode::Off) {
                 TStringStream errString;
@@ -872,7 +880,7 @@ private:
                 }
                 const bool needUpdateChannels = asyncResult.second;
                 auto driverScope = DriverScope_;
-                asyncResult.first.Subscribe([this, callback = std::move(callback), needUpdateChannels, dbState, preferredEndpoint, endpointPolicy, driverScope = std::move(driverScope)]
+                asyncResult.first.Subscribe([this, callback = std::move(callback), needUpdateChannels, dbState, settings, driverScope = std::move(driverScope)]
                     (const NThreading::TFuture<TEndpointUpdateResult>& future) mutable {
                     --QueuedRequests_;
                     driverScope->RunGuarded(
@@ -885,7 +893,7 @@ private:
                             }
                             auto discoveryStatus = updateResult.DiscoveryStatus;
                             if (discoveryStatus.Status == EStatus::SUCCESS) {
-                                WithServiceConnection<TService>(std::move(callback), dbState, preferredEndpoint, endpointPolicy);
+                                WithServiceConnection<TService>(std::move(callback), dbState, settings);
                             } else {
                                 callback(
                                     TPlainStatus(discoveryStatus.Status, std::move(discoveryStatus.Issues)),
@@ -926,6 +934,7 @@ private:
     const std::string DefaultDatabase_;
     std::shared_ptr<ICredentialsProviderFactory> DefaultCredentialsProviderFactory_;
     const TDuration DiscoveryLongPollTimeout_;
+    const TDuration EndpointRemovalGracePeriod_;
     TDbDriverStateTracker StateTracker_;
     const EDiscoveryMode DefaultDiscoveryMode_;
     const std::int64_t MaxQueuedRequests_;

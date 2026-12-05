@@ -186,6 +186,7 @@ private:
 
 //! A Query Service session used for interactive transactions and session-bound queries.
 class TSession {
+    friend class TExecQueryInternal;
     friend class TQueryClient;
     friend class TTransaction;
     friend class TExecuteQueryIterator;

@@ -1,14 +1,93 @@
 #define INCLUDE_YDB_INTERNAL_H
 #include "endpoint_pool.h"
 
+#include <unordered_set>
+
 namespace NYdb::inline Dev {
 
 namespace {
 constexpr auto LONG_POLL_MIN_INTERVAL = std::chrono::milliseconds(250);
 }
 
-TEndpointPool::TEndpointPool(TListEndpointsResultProvider&& provider, const IInternalClient* client)
+class TEndpointPool::TRpcContexts : public std::enable_shared_from_this<TRpcContexts> {
+    using TCallGroup = NYdbGrpc::TEndpointCallGroup;
+public:
+    explicit TRpcContexts(IInternalClient& client)
+        : Client_(client)
+    {}
+
+    void Update(std::vector<TEndpointRecord>& records) {
+        std::unordered_set<std::string_view> present;
+        std::vector<std::string> removed;
+        std::vector<std::shared_ptr<TCallGroup>> overdue;
+        const auto now = TDeadline::Now();
+        const auto deadline = now + TDeadline::SafeDurationCast(Client_.GetEndpointRemovalGracePeriod());
+        {
+            std::lock_guard guard(Mutex_);
+            for (auto& record : records) {
+                present.insert(record.Endpoint);
+                auto& entry = Entries_[record.Endpoint];
+                if (entry.RemoveAt && *entry.RemoveAt <= now) {
+                    // The address returned after its deadline, ahead of the timer callback.
+                    overdue.emplace_back(std::exchange(entry.Calls, std::make_shared<TCallGroup>()));
+                }
+                entry.RemoveAt.reset();
+                record.Calls = entry.Calls;
+            }
+            for (auto& [address, entry] : Entries_) {
+                if (!entry.RemoveAt && !present.contains(address)) {
+                    entry.RemoveAt = deadline;
+                    removed.push_back(address);
+                }
+            }
+        }
+        for (const auto& calls : overdue) {
+            calls->Cancel();
+        }
+        if (removed.empty()) {
+            return;
+        }
+        auto expire = [self = shared_from_this(), removed = std::move(removed), deadline](bool ok) {
+            if (!ok) {
+                return;
+            }
+            std::vector<std::shared_ptr<TCallGroup>> expired;
+            {
+                std::lock_guard guard(self->Mutex_);
+                for (const auto& address : removed) {
+                    auto it = self->Entries_.find(address);
+                    // Reappearance disarms this expiry, including across another removal.
+                    if (it != self->Entries_.end() && it->second.RemoveAt == deadline) {
+                        expired.push_back(std::move(it->second.Calls));
+                        self->Entries_.erase(it);
+                    }
+                }
+            }
+            for (const auto& calls : expired) {
+                calls->Cancel();
+            }
+        };
+        const auto delay = std::chrono::ceil<std::chrono::microseconds>(deadline.GetTimePoint() - TDeadline::Clock::now());
+        if (delay <= delay.zero()) {
+            expire(true);
+        } else {
+            Client_.ScheduleCallback(TDuration::MicroSeconds(delay.count()), std::move(expire), nullptr);
+        }
+    }
+
+private:
+    struct TEntry {
+        std::shared_ptr<TCallGroup> Calls = std::make_shared<TCallGroup>();
+        std::optional<TDeadline> RemoveAt;
+    };
+    IInternalClient& Client_;
+    std::mutex Mutex_;
+    std::unordered_map<std::string, TEntry> Entries_;
+};
+
+TEndpointPool::TEndpointPool(TListEndpointsResultProvider&& provider, IInternalClient* client)
     : Provider_(provider)
+    , RpcContexts_(client->GetEndpointRemovalGracePeriod() == TDuration::Max() ? nullptr : std::make_shared<TRpcContexts>(*client))
     , LastUpdateTime_(TInstant::Zero().MicroSeconds())
     , BalancingPolicy_(client->GetBalancingSettings())
 {}
@@ -150,6 +229,9 @@ std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::Updat
                 }
             }
             LastUpdateTime_ = TInstant::Now().MicroSeconds();
+            if (RpcContexts_) {
+                RpcContexts_->Update(records);
+            }
             removed = Elector_.SetNewState(std::move(records));
         }
         TEndpointUpdateResult update{std::move(removed), result.DiscoveryStatus, result.Unchanged};
@@ -254,8 +336,9 @@ void TEndpointPool::CancelLongPoll() {
     }
 }
 
-TEndpointRecord TEndpointPool::GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred) const {
-    return Elector_.GetEndpoint(preferredEndpoint, onlyPreferred);
+TEndpointRecord TEndpointPool::GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred,
+                                          TSessionNodeSnapshot* sessionNodes) const {
+    return Elector_.GetEndpoint(preferredEndpoint, onlyPreferred, sessionNodes);
 }
 
 TDuration TEndpointPool::TimeSinceLastUpdate() const {

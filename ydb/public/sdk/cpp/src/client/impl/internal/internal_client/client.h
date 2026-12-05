@@ -27,8 +27,11 @@ struct TListEndpointsResult;
 
 class IInternalClient {
 public:
+    virtual TDuration GetEndpointRemovalGracePeriod() const = 0;
     virtual NThreading::TFuture<TListEndpointsResult> GetEndpoints(std::shared_ptr<TDbDriverState> dbState) = 0;
     virtual void AddPeriodicTask(TPeriodicCb&& cb, TDeadline::Duration period) = 0;
+    virtual void ScheduleCallback(TDuration timeout, std::function<void(bool)> callback,
+                                  NYdbGrpc::IQueueClientContextPtr context) = 0;
     virtual void PostToResponseQueue(std::function<void()>&& f) = 0;
 #ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
     virtual void DeleteChannels(const std::vector<std::string>& endpoints) = 0;

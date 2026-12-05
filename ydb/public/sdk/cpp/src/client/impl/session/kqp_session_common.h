@@ -27,7 +27,7 @@ public:
 class TKqpSessionCommon : public TEndpointObj {
 public:
     TKqpSessionCommon(const std::string& sessionId, const std::string& endpoint,
-        bool isOwnedBySessionPool);
+        bool isOwnedBySessionPool, std::shared_ptr<const TSessionNode> owner = {});
 
     enum EState {
         S_STANDALONE,
@@ -43,6 +43,9 @@ public:
     const std::string& GetId() const;
     const std::string& GetEndpoint() const;
     const TEndpointKey& GetEndpointKey() const;
+    void SetOwnerNode(std::shared_ptr<const TSessionNode> node) { OwnerNode_ = std::move(node); }
+    const std::shared_ptr<const TSessionNode>& GetOwnerNode() const { return OwnerNode_; }
+    bool IsOwnerRemoved() const { return OwnerNode_ && OwnerNode_->Removed.load(); }
     bool MarkBroken();
     // Returns true for the first close request; idle sessions keep S_IDLE until pool removal.
     bool MarkAsClosing();
@@ -78,6 +81,7 @@ protected:
 private:
     const std::string SessionId_;
     const TEndpointKey EndpointKey_;
+    std::shared_ptr<const TSessionNode> OwnerNode_;
     const bool IsOwnedBySessionPool_;
 
     EState State_;

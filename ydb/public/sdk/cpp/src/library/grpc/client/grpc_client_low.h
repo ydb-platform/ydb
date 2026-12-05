@@ -240,15 +240,29 @@ struct TCallMeta {
     std::variant<std::monostate, NYdb::TDeadline, NYdb::TDeadline::Duration> Timeout; // timeout as duration from now or time point in future
 };
 
+class TGRpcRequestProcessorCommon;
+
+class TEndpointCallGroup {
+public:
+    void Cancel();
+
+private:
+    friend class TGRpcRequestProcessorCommon;
+    void Register(const TGRpcRequestProcessorCommon* call, const IQueueClientContextPtr& context);
+    void Forget(const TGRpcRequestProcessorCommon* call);
+    std::mutex Mutex_;
+    bool Cancelled_ = false;
+    std::unordered_map<const TGRpcRequestProcessorCommon*, std::weak_ptr<IQueueClientContext>> Calls_;
+};
+
 class TGRpcRequestProcessorCommon {
 protected:
-    void ApplyMeta(const TCallMeta& meta);
+    ~TGRpcRequestProcessorCommon();
+    void ApplyMeta(const TCallMeta& meta, const std::shared_ptr<TEndpointCallGroup>& calls);
 
     void GetInitialMetadata(std::unordered_multimap<std::string, std::string>* metadata);
 
-    void InitCallbackGuard(IQueueClientContextProvider* provider) {
-        CallbackGuardFactory_ = provider->GetCallbackGuardFactory();
-    }
+    IQueueClientContextPtr CreateCallContext(IQueueClientContextProvider* provider);
 
     template<class F>
     void RunGuarded(F&& f) {
@@ -258,6 +272,7 @@ protected:
     grpc::Status Status;
     grpc::ClientContext Context;
     std::shared_ptr<IQueueClientContext> LocalContext;
+    std::shared_ptr<TEndpointCallGroup> EndpointCalls_;
     TQueueClientCallbackGuardFactory CallbackGuardFactory_;
 };
 
@@ -315,8 +330,7 @@ private:
     }
 
     void Start(TStub& stub, TAsyncRequest asyncRequest, const TRequest& request, IQueueClientContextProvider* provider) {
-        InitCallbackGuard(provider);
-        auto context = provider->CreateContext();
+        auto context = CreateCallContext(provider);
         if (!context) {
             Replied_ = true;
             RunGuarded([&] {
@@ -402,8 +416,7 @@ private:
     }
 
     void Start(TStub& stub, TAsyncRequest asyncRequest, const TRequest& request, IQueueClientContextProvider* provider) {
-        InitCallbackGuard(provider);
-        auto context = provider->CreateContext();
+        auto context = CreateCallContext(provider);
         if (!context) {
             Replied_ = true;
             RunGuarded([&] {
@@ -751,8 +764,7 @@ public:
 
 private:
     void Start(TStub& stub, const TRequest& request, TAsyncRequest asyncRequest, IQueueClientContextProvider* provider) {
-        InitCallbackGuard(provider);
-        auto context = provider->CreateContext();
+        auto context = CreateCallContext(provider);
         if (!context) {
             auto callback = std::move(Callback);
             TGrpcStatus status(grpc::StatusCode::CANCELLED, "Client is shutting down");
@@ -1158,8 +1170,7 @@ private:
     friend struct TStreamRequestReadWriteProcessorTestAccess;
 
     void Start(TStub& stub, TAsyncRequest asyncRequest, IQueueClientContextProvider* provider) {
-        InitCallbackGuard(provider);
-        auto context = provider->CreateContext();
+        auto context = CreateCallContext(provider);
         if (!context) {
             auto callback = std::move(ConnectedCallback);
             TGrpcStatus status(grpc::StatusCode::CANCELLED, "Client is shutting down");
@@ -1439,6 +1450,10 @@ class TServiceConnection {
     friend class TGRpcClientLow;
 
 public:
+    void SetEndpointCalls(std::shared_ptr<TEndpointCallGroup> calls) {
+        EndpointCalls_ = std::move(calls);
+    }
+
     /*
      * Start simple request
      */
@@ -1450,7 +1465,7 @@ public:
                    IQueueClientContextProvider* provider = nullptr)
     {
         auto processor = MakeIntrusive<TSimpleRequestProcessor<TStub, TRequest, TResponse>>(std::move(callback));
-        processor->ApplyMeta(metas);
+        processor->ApplyMeta(metas, EndpointCalls_);
         processor->Start(*Stub_, asyncRequest, request, provider ? provider : Provider_);
     }
 
@@ -1465,7 +1480,7 @@ public:
                            IQueueClientContextProvider* provider = nullptr)
     {
         auto processor = MakeIntrusive<TAdvancedRequestProcessor<TStub, TRequest, TResponse>>(std::move(callback));
-        processor->ApplyMeta(metas);
+        processor->ApplyMeta(metas, EndpointCalls_);
         processor->Start(*Stub_, asyncRequest, request, provider ? provider : Provider_);
     }
 
@@ -1479,7 +1494,7 @@ public:
                          IQueueClientContextProvider* provider = nullptr)
     {
         auto processor = MakeIntrusive<TStreamRequestReadWriteProcessor<TStub, TRequest, TResponse>>(std::move(callback));
-        processor->ApplyMeta(metas);
+        processor->ApplyMeta(metas, EndpointCalls_);
         processor->Start(*Stub_, std::move(asyncRequest), provider ? provider : Provider_);
     }
 
@@ -1494,7 +1509,7 @@ public:
                          IQueueClientContextProvider* provider = nullptr)
     {
         auto processor = MakeIntrusive<TStreamRequestReadProcessor<TStub, TRequest, TResponse>>(std::move(callback));
-        processor->ApplyMeta(metas);
+        processor->ApplyMeta(metas, EndpointCalls_);
         processor->Start(*Stub_, request, std::move(asyncRequest), provider ? provider : Provider_);
     }
 
@@ -1516,6 +1531,7 @@ private:
     }
 
     std::shared_ptr<TStub> Stub_;
+    std::shared_ptr<TEndpointCallGroup> EndpointCalls_;
     IQueueClientContextProvider* Provider_;
 };
 

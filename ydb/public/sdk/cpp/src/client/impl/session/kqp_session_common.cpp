@@ -27,10 +27,11 @@ std::uint64_t GetNodeIdFromSession(const std::string& sessionId) {
 
 TKqpSessionCommon::TKqpSessionCommon(
     const std::string& sessionId, const std::string& endpoint,
-    bool isOwnedBySessionPool)
+    bool isOwnedBySessionPool, std::shared_ptr<const TSessionNode> owner)
     : Lock_()
     , SessionId_(sessionId)
-    , EndpointKey_(endpoint, GetNodeIdFromSession(sessionId))
+    , EndpointKey_(endpoint, owner && owner->Id ? owner->Id : GetNodeIdFromSession(sessionId))
+    , OwnerNode_(std::move(owner))
     , IsOwnedBySessionPool_(isOwnedBySessionPool)
     , State_(S_STANDALONE)
     , TimeToTouch_(TInstant::Now())
@@ -97,7 +98,7 @@ bool TKqpSessionCommon::MarkActive() {
 
 bool TKqpSessionCommon::MarkIdle() {
     std::lock_guard guard(Lock_);
-    if (CloseRequested_ || State_ == EState::S_BROKEN) {
+    if (CloseRequested_ || State_ == EState::S_BROKEN || IsOwnerRemoved()) {
         return false;
     }
     State_ = EState::S_IDLE;
@@ -107,7 +108,7 @@ bool TKqpSessionCommon::MarkIdle() {
 
 bool TKqpSessionCommon::CanReturnToPool() const {
     std::lock_guard guard(Lock_);
-    return State_ == S_IDLE && !CloseRequested_;
+    return State_ == S_IDLE && !CloseRequested_ && !IsOwnerRemoved();
 }
 
 bool TKqpSessionCommon::IsOwnedBySessionPool() const {

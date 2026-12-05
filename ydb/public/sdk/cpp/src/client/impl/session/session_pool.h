@@ -48,6 +48,7 @@ inline const TSessionCloseCommand ClientCancelled{"client_cancelled", &TKqpSessi
 inline const TSessionCloseCommand AttachClosed{"attach_closed", &TKqpSessionCommon::MarkBroken};
 inline const TSessionCloseCommand TransportError{"transport_error", &TKqpSessionCommon::MarkBroken};
 inline const TSessionCloseCommand NodeShutdown{"node_shutdown", &TKqpSessionCommon::MarkAsClosing};
+inline const TSessionCloseCommand NodeRemoved{"node_removed", &TKqpSessionCommon::MarkBroken};
 inline const TSessionCloseCommand SessionShutdown{"session_shutdown", &TKqpSessionCommon::MarkAsClosing};
 inline const TSessionCloseCommand BadSession{"bad_session", &TKqpSessionCommon::MarkBroken};
 inline const TSessionCloseCommand SessionBusy{"session_busy", &TKqpSessionCommon::MarkBroken};
@@ -136,9 +137,10 @@ public:
 
     // Returns trun if has waiter and scheduled to create new session
     // too feed it
-    bool CheckAndFeedWaiterNewSession(bool active);
+    bool CheckAndFeedWaiterNewSession(const TKqpSessionCommon& session);
 
     void ClearOldWaiters();
+    void RemoveSessionsOnMissingNodes(std::shared_ptr<ISessionClient> client);
 
     TPeriodicCb CreatePeriodicTask(std::weak_ptr<ISessionClient> weakClient, TKeepAliveCmd&& cmd, TDeletePredicate&& predicate);
     std::int64_t GetActiveSessions() const;

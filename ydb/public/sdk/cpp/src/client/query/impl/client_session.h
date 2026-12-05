@@ -28,12 +28,14 @@ public:
         std::string Endpoint;
         std::shared_ptr<TQueryClient::TImpl> Client;
         std::weak_ptr<ISessionClient> SessionClient;
+        std::shared_ptr<const TSessionNode> OwnerNode;
     };
 
     using TResponse = Ydb::Query::SessionState;
     using TStreamProcessorPtr = NYdbGrpc::IStreamRequestReadProcessor<TResponse>::TPtr;
 
-    TImpl(TStreamProcessorPtr ptr, const std::string& id, const std::string& endpoint, std::weak_ptr<ISessionClient> client);
+    TImpl(TStreamProcessorPtr ptr, const std::string& id, const std::string& endpoint,
+          std::weak_ptr<ISessionClient> client, std::shared_ptr<const TSessionNode> owner = {});
     ~TImpl();
 
     static void MakeImplAsync(TStreamProcessorPtr processor, std::shared_ptr<TAttachSessionArgs> args);

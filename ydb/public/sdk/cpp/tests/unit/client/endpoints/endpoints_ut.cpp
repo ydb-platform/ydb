@@ -137,6 +137,34 @@ Y_UNIT_TEST_SUITE(EndpointElector) {
         UNIT_ASSERT_VALUES_EQUAL(removed[0], std::string("Two"));
     }
 
+    Y_UNIT_TEST(SessionOwnerSurvivesAddressChanges) {
+        TEndpointElectorSafe elector;
+        elector.SetNewState({{"first", 0, "", 42}, {"second", 0, "", 42}, {"proxy", 0, "", 7}});
+        TSessionNodeSnapshot before;
+        elector.GetEndpoint({}, false, &before);
+        auto owner = before.Find({"proxy", 42});
+        UNIT_ASSERT(owner);
+        auto unlisted = before.Find({"proxy", 99});
+        UNIT_ASSERT(unlisted);
+        UNIT_ASSERT_VALUES_EQUAL(unlisted->Id, 99);
+        TTestObj linked;
+        UNIT_ASSERT(elector.LinkObjToEndpoint(TEndpointKey(42), &linked, nullptr));
+        elector.SetNewState({{"second", 0, "", 42}, {"proxy", 0, "", 7}});
+        UNIT_ASSERT(!owner->Removed.load());
+        UNIT_ASSERT(!linked.HostRemoved());
+        elector.SetNewState({{"second", 0, "", 8}, {"proxy", 0, "", 7}});
+        UNIT_ASSERT(owner->Removed.load());
+        UNIT_ASSERT(linked.HostRemoved());
+        elector.SetNewState({{"second", 0, "", 42}, {"joined", 0, "", 99}});
+        TSessionNodeSnapshot after;
+        elector.GetEndpoint({}, false, &after);
+        UNIT_ASSERT(after.Find({"second", 42}) != owner);
+        UNIT_ASSERT(!after.Find({"second", 42})->Removed.load());
+        UNIT_ASSERT(after.Find({"joined", 99}) == unlisted);
+        elector.SetNewState({{"second", 0, "", 42}});
+        UNIT_ASSERT(unlisted->Removed.load());
+    }
+
     Y_UNIT_TEST(Pessimization) {
         TEndpointElectorSafe elector;
         ::NMonitoring::TIntGauge count, ratio, active;

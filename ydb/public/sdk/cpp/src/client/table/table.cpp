@@ -2003,7 +2003,7 @@ TFuture<TStatus> TSession::CreateTable(const std::string& path, TTableDescriptio
         const TCreateTableSettings& settings)
 {
     auto rpcSettings = TRpcRequestSettings::Make(settings)
-        .TryUpdateDeadline(GetPropagatedDeadline());
+        .WithSession(*SessionImpl_);
 
     auto request = MakeOperationRequest<Ydb::Table::CreateTableRequest>(settings);
     request.set_session_id(TStringType{SessionImpl_->GetId()});
@@ -2137,7 +2137,7 @@ static Ydb::Table::AlterTableRequest MakeAlterTableProtoRequest(
 
 TAsyncStatus TSession::AlterTable(const std::string& path, const TAlterTableSettings& settings) {
     auto rpcSettings = TRpcRequestSettings::Make(settings)
-        .TryUpdateDeadline(GetPropagatedDeadline());
+        .WithSession(*SessionImpl_);
 
     auto request = MakeAlterTableProtoRequest(path, settings, SessionImpl_->GetId());
 
@@ -2150,7 +2150,7 @@ TAsyncStatus TSession::AlterTable(const std::string& path, const TAlterTableSett
 
 TAsyncOperation TSession::AlterTableLong(const std::string& path, const TAlterTableSettings& settings) {
     auto rpcSettings = TRpcRequestSettings::Make(settings)
-        .TryUpdateDeadline(GetPropagatedDeadline());
+        .WithSession(*SessionImpl_);
 
     auto request = MakeAlterTableProtoRequest(path, settings, SessionImpl_->GetId());
 
@@ -2239,7 +2239,7 @@ TAsyncDataQueryResult TSession::ExecuteDataQuery(const std::string& query, const
 
 TAsyncPrepareQueryResult TSession::PrepareDataQuery(const std::string& query, const TPrepareDataQuerySettings& settings) {
     auto maybeQuery = SessionImpl_->GetQueryFromCache(query, Client_->Settings_.AllowRequestMigration_);
-    if (maybeQuery) {
+    if (maybeQuery && !SessionImpl_->IsOwnerRemoved()) {
         TStatus status(EStatus::SUCCESS, NYdb::NIssue::TIssues());
         TDataQuery dataQuery(*this, query, maybeQuery->QueryId, maybeQuery->ParameterTypes);
         TPrepareQueryResult result(std::move(status), dataQuery, true);

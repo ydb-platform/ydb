@@ -34,7 +34,7 @@ constexpr TDuration DRAIN_TIMEOUT = TDuration::Seconds(30);
 TDuration GetMinTimeToTouch(const TSessionPoolSettings& settings);
 TDuration GetMaxTimeToTouch(const TSessionPoolSettings& settings);
 
-class TTableClient::TImpl: public TClientImplCommon<TTableClient::TImpl>, public ISessionClient {
+class TTableClient::TImpl: public TClientImplCommon<TTableClient::TImpl>, public ISessionClient, public INodeRemovalObserver {
 public:
     using TReadTableStreamProcessorPtr = TTablePartIterator::TReaderImpl::TStreamProcessorPtr;
     using TScanQueryProcessorPtr = TScanQueryPartIterator::TReaderImpl::TStreamProcessorPtr;
@@ -43,6 +43,7 @@ public:
     ~TImpl();
 
     bool LinkObjToEndpoint(const TEndpointKey& endpoint, TEndpointObj* obj, const void* tag);
+    void OnNodesRemoved() override { SessionPool_.RemoveSessionsOnMissingNodes(shared_from_this()); }
     void InitStopper();
     NThreading::TFuture<void> Drain();
     NThreading::TFuture<void> Stop();
@@ -59,7 +60,7 @@ public:
     i64 GetActiveSessionsLimit() const;
     i64 GetCurrentPoolSize() const;
     TAsyncCreateSessionResult CreateSession(const TCreateSessionSettings& settings,
-                                            const TRpcRequestSettings& rpcSettings,
+                                            TRpcRequestSettings rpcSettings,
                                             bool standalone);
     TAsyncKeepAliveResult KeepAlive(const TSession::TImpl* session, const TKeepAliveSettings& settings);
 
@@ -303,13 +304,15 @@ private:
                 promise.SetValue(std::move(dataQueryResult));
             };
 
+        auto rpcSettings = TRpcRequestSettings::Make(settings, session.SessionImpl_->GetEndpointKey());
+        rpcSettings.SessionNode = session.SessionImpl_->GetOwnerNode();
         Connections_->RunDeferred<Ydb::Table::V1::TableService, Ydb::Table::ExecuteDataQueryRequest, Ydb::Table::ExecuteDataQueryResponse>(
             std::move(request),
             extractor,
             &Ydb::Table::V1::TableService::Stub::AsyncExecuteDataQuery,
             DbDriverState_,
             INITIAL_DEFERRED_CALL_DELAY,
-            TRpcRequestSettings::Make(settings, session.SessionImpl_->GetEndpointKey())
+            rpcSettings
             );
 
         return promise.GetFuture();

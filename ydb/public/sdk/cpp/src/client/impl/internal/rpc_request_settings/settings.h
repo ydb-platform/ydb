@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ydb/public/sdk/cpp/src/client/impl/endpoints/endpoints.h>
+#include <ydb/public/sdk/cpp/src/client/impl/session/kqp_session_common.h>
 #include <ydb/public/sdk/cpp/src/client/impl/internal/internal_header.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/library/time/time.h>
@@ -12,6 +13,8 @@ struct TRpcRequestSettings {
     std::string RequestType;
     std::vector<std::pair<std::string, std::string>> Header;
     TEndpointKey PreferredEndpoint = {};
+    std::shared_ptr<const TSessionNode> SessionNode;
+    std::shared_ptr<TSessionNodeSnapshot> CreateSessionNodes;
     enum class TEndpointPolicy {
         UsePreferredEndpointOptionally, // Try to use the preferred endpoint
         UsePreferredEndpointStrictly,   // Use only the preferred endpoint
@@ -44,6 +47,11 @@ struct TRpcRequestSettings {
             Deadline = std::min(Deadline, *deadline);
         }
         return *this;
+    }
+
+    TRpcRequestSettings& WithSession(const TKqpSessionCommon& session) {
+        SessionNode = session.GetOwnerNode();
+        return TryUpdateDeadline(session.PropagatedDeadline_);
     }
 };
 

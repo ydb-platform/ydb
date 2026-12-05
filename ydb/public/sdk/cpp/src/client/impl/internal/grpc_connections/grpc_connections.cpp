@@ -308,6 +308,7 @@ TGRpcConnectionsImpl::TGRpcConnectionsImpl(std::shared_ptr<IConnectionsParams> p
     , DefaultDatabase_(params->GetDatabase())
     , DefaultCredentialsProviderFactory_(params->GetCredentialsProviderFactory())
     , DiscoveryLongPollTimeout_(params->GetDiscoveryLongPollTimeout())
+    , EndpointRemovalGracePeriod_(params->GetEndpointRemovalGracePeriod())
     , StateTracker_(this, DiscoveryLongPollTimeout_ != TDuration::Zero())
     , DefaultDiscoveryMode_(params->GetDiscoveryMode())
     , MaxQueuedRequests_(params->GetMaxQueuedRequests())

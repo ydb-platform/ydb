@@ -192,11 +192,15 @@ void TSessionPool::GetSession(std::unique_ptr<IGetSessionCtx> ctx)
         } else {
             sessionSource = TSessionSource::Error;
         }
-        if (!Sessions_.empty()) {
-            auto it = std::prev(Sessions_.end());
-            it->second->UpdateServerCloseHandler(nullptr);
-            sessionImpl = std::move(it->second);
-            Sessions_.erase(it);
+        if (sessionSource == TSessionSource::Pool) {
+            auto it = std::find_if(Sessions_.rbegin(), Sessions_.rend(), [](const auto& entry) {
+                return !entry.second->IsOwnerRemoved();
+            });
+            if (it != Sessions_.rend()) {
+                it->second->UpdateServerCloseHandler(nullptr);
+                sessionImpl = std::move(it->second);
+                Sessions_.erase(std::prev(it.base()));
+            }
         }
 
         UpdateStats();
@@ -214,7 +218,12 @@ void TSessionPool::GetSession(std::unique_ptr<IGetSessionCtx> ctx)
     }
 }
 
-bool TSessionPool::CheckAndFeedWaiterNewSession(bool active) {
+bool TSessionPool::CheckAndFeedWaiterNewSession(const TKqpSessionCommon& session) {
+    const bool active = session.NeedUpdateActiveCounter();
+    // Evicting a retired idle session does not release an active slot.
+    if (!session.IsOwnedBySessionPool() || (!active && session.IsOwnerRemoved())) {
+        return false;
+    }
     std::unique_ptr<IGetSessionCtx> getSessionCtx;
     {
         std::lock_guard guard(Mtx_);
@@ -245,6 +254,27 @@ bool TSessionPool::CheckAndFeedWaiterNewSession(bool active) {
 
     getSessionCtx->ReplyNewSession();
     return true;
+}
+
+void TSessionPool::RemoveSessionsOnMissingNodes(std::shared_ptr<ISessionClient> client) {
+    std::vector<std::unique_ptr<TKqpSessionCommon>> removed;
+    {
+        std::lock_guard guard(Mtx_);
+        for (auto it = Sessions_.begin(); it != Sessions_.end();) {
+            if (it->second->IsOwnerRemoved()) {
+                it->second->UpdateServerCloseHandler(nullptr);
+                removed.push_back(std::move(it->second));
+                it = Sessions_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        UpdateStats();
+    }
+    for (auto& session : removed) {
+        NSessionCloseCommands::NodeRemoved.Execute(*session, client.get());
+        client->DeleteSession(session.release());
+    }
 }
 
 void TSessionPool::ClearOldWaiters() {

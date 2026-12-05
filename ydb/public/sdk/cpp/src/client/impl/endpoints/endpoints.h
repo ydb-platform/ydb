@@ -1,11 +1,16 @@
 #pragma once
 
 #include <atomic>
+#include <memory>
 #include <shared_mutex>
 #include <unordered_map>
 #include <vector>
 #include <string>
 #include <ydb/public/sdk/cpp/src/client/impl/stats/stats.h>
+
+namespace NYdbGrpc::inline Dev {
+class TEndpointCallGroup;
+}
 
 namespace NYdb::inline Dev {
 
@@ -15,6 +20,7 @@ struct TEndpointRecord {
     std::string SslTargetNameOverride;
     std::uint64_t NodeId = 0;
     std::string Location;
+    std::shared_ptr<NYdbGrpc::TEndpointCallGroup> Calls;
 
     TEndpointRecord()
         : Endpoint()
@@ -77,6 +83,30 @@ struct TEndpointKey {
     }
 };
 
+struct TSessionNode {
+    explicit TSessionNode(uint64_t id) : Id(id) {}
+    const uint64_t Id;
+    std::atomic<bool> Removed = false;
+};
+
+// Captured at endpoint selection so an in-flight CreateSession keeps the original node lifetime.
+class TSessionNodeSnapshot {
+public:
+    std::shared_ptr<const TSessionNode> Find(const TEndpointKey& owner) const;
+
+private:
+    friend class TEndpointElectorSafe;
+    bool Update(const std::vector<TEndpointRecord>& records);
+    struct TNodes;
+    std::shared_ptr<const TNodes> Nodes_;
+};
+
+class INodeRemovalObserver {
+public:
+    virtual ~INodeRemovalObserver() = default;
+    virtual void OnNodesRemoved() = 0;
+};
+
 class IObjRegistryHandle {
 public:
     virtual ~IObjRegistryHandle() = default;
@@ -90,12 +120,14 @@ public:
 
     // Sets new endpoints, returns removed
     std::vector<std::string> SetNewState(std::vector<TEndpointRecord>&& records);
+    void ObserveNodeRemoval(std::weak_ptr<INodeRemovalObserver> observer);
 
     // Allows to get stats
     void SetStatCollector(const NSdkStats::TStatCollector::TEndpointElectorStatCollector& endpointStatCollector);
 
     // Returns preferred (if presents) or best endpoint
-    TEndpointRecord GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred = false) const;
+    TEndpointRecord GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred = false,
+                                TSessionNodeSnapshot* sessionNodes = nullptr) const;
 
     // Move endpoint to the end
     void PessimizeEndpoint(const std::string& endpoint);
@@ -132,6 +164,8 @@ private:
 
 private:
     mutable std::shared_mutex Mutex_;
+    TSessionNodeSnapshot SessionNodes_;
+    std::vector<std::weak_ptr<INodeRemovalObserver>> NodeObservers_;
     std::vector<TEndpointRecord> Records_;
     std::unordered_map<std::string, TEndpointRecord> KnownEndpoints_;
     std::unordered_map<ui64, TKnownEndpoint> KnownEndpointsByNodeId_;

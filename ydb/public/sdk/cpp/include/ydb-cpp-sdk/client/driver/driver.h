@@ -84,6 +84,10 @@ public:
     //! By default, long poll when ListEndpoints returns a snapshot hash, with a one-minute deadline.
     TDriverConfig& SetDiscoveryLongPolling(bool enabled, TDuration timeout = TDuration::Minutes(1));
 
+    //! Cancel outstanding RPCs and streams when their address has been absent from discovery
+    //! for this long. Zero cancels immediately. The default, TDuration::Max(), lets calls finish.
+    TDriverConfig& SetEndpointRemovalGracePeriod(TDuration timeout);
+
     //! Max number of requests in queue waiting for discovery if "Async" mode chosen
     //! default: 100
     TDriverConfig& SetMaxQueuedRequests(size_t sz);

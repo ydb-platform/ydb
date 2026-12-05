@@ -34,7 +34,7 @@ struct TEndpointUpdateResult {
 
 class TEndpointPool {
 public:
-    TEndpointPool(TListEndpointsResultProvider&& provider, const IInternalClient* client);
+    TEndpointPool(TListEndpointsResultProvider&& provider, IInternalClient* client);
     ~TEndpointPool();
     enum class EUpdate { FullRefresh, UserRequest, RenewLongPoll };
     std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> UpdateAsync(
@@ -44,7 +44,9 @@ public:
     void SetLongPollCallback(TLongPollCallback callback);
     void SetLongPollContext(const NYdbGrpc::IQueueClientContextPtr& context);
     void CancelLongPoll();
-    TEndpointRecord GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred = false) const;
+    TEndpointRecord GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred = false,
+                                TSessionNodeSnapshot* sessionNodes = nullptr) const;
+    void ObserveNodeRemoval(std::weak_ptr<INodeRemovalObserver> observer) { Elector_.ObserveNodeRemoval(std::move(observer)); }
     TDuration TimeSinceLastUpdate() const;
     void BanEndpoint(const std::string& endpoint);
     void BanNodeId(std::uint64_t nodeId);
@@ -67,7 +69,9 @@ private:
     std::function<void()> PrepareRenewal(TDeadline::TimePoint at);
 
 private:
+    class TRpcContexts;
     TListEndpointsResultProvider Provider_;
+    std::shared_ptr<TRpcContexts> RpcContexts_;
     std::mutex Mutex_;
     std::string SnapshotHash_;
     TLongPollCallback LongPollCallback_;

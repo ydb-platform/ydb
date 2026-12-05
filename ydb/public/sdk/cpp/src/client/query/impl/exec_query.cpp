@@ -325,8 +325,8 @@ public:
     {
         auto rpcSettings = TRpcRequestSettings::Make(settings);
         if (session.has_value()) {
-            rpcSettings.TryUpdateDeadline(session->GetPropagatedDeadline());
-            rpcSettings.PreferredEndpoint = TEndpointKey(GetNodeIdFromSession(session->GetId()));
+            rpcSettings.WithSession(*session->SessionImpl_);
+            rpcSettings.PreferredEndpoint = TEndpointKey(session->SessionImpl_->GetEndpointKey().NodeId);
         }
 
         auto request = MakeRequest<Ydb::Query::ExecuteQueryRequest>();

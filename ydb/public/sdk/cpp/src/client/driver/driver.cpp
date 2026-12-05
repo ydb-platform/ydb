@@ -41,6 +41,7 @@ public:
     std::shared_ptr<ICredentialsProviderFactory> GetCredentialsProviderFactory() const override { return CredentialsProviderFactory; }
     EDiscoveryMode GetDiscoveryMode() const override { return DiscoveryMode; }
     TDuration GetDiscoveryLongPollTimeout() const override { return DiscoveryLongPollTimeout; }
+    TDuration GetEndpointRemovalGracePeriod() const override { return EndpointRemovalGracePeriod; }
     size_t GetMaxQueuedRequests() const override { return MaxQueuedRequests; }
     TTcpKeepAliveSettings GetTcpKeepAliveSettings() const override { return TcpKeepAliveSettings; }
     bool GetTcpNoDelay() const override { return TcpNoDelay; }
@@ -71,6 +72,7 @@ public:
     std::shared_ptr<ICredentialsProviderFactory> CredentialsProviderFactory = CreateInsecureCredentialsProviderFactory();
     EDiscoveryMode DiscoveryMode = EDiscoveryMode::Sync;
     TDuration DiscoveryLongPollTimeout = ENDPOINT_UPDATE_PERIOD;
+    TDuration EndpointRemovalGracePeriod = TDuration::Max();
     size_t MaxQueuedRequests = 100;
     NYdbGrpc::TTcpKeepAliveSettings TcpKeepAliveSettings =
         {
@@ -175,6 +177,11 @@ TDriverConfig& TDriverConfig::SetDiscoveryMode(EDiscoveryMode discoveryMode) {
 
 TDriverConfig& TDriverConfig::SetDiscoveryLongPolling(bool enabled, TDuration timeout) {
     Impl_->DiscoveryLongPollTimeout = enabled ? timeout : TDuration::Zero();
+    return *this;
+}
+
+TDriverConfig& TDriverConfig::SetEndpointRemovalGracePeriod(TDuration timeout) {
+    Impl_->EndpointRemovalGracePeriod = timeout;
     return *this;
 }
 
@@ -394,6 +401,7 @@ TDriverConfig TDriver::GetConfig() const {
     config.SetDatabase(Impl_->DefaultDatabase_);
     config.SetDiscoveryMode(Impl_->DefaultDiscoveryMode_);
     config.SetDiscoveryLongPolling(Impl_->DiscoveryLongPollTimeout_ != TDuration::Zero(), Impl_->DiscoveryLongPollTimeout_);
+    config.SetEndpointRemovalGracePeriod(Impl_->EndpointRemovalGracePeriod_);
     config.SetMaxQueuedRequests(Impl_->MaxQueuedRequests_);
     config.SetGrpcMemoryQuota(Impl_->MemoryQuota_);
     config.SetTcpKeepAliveSettings(

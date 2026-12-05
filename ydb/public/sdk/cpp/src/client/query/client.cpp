@@ -65,7 +65,7 @@ static void SetTxSettings(const TTxSettings& txSettings, Ydb::Query::Transaction
     }
 }
 
-class TQueryClient::TImpl: public TClientImplCommon<TQueryClient::TImpl>, public ISessionClient {
+class TQueryClient::TImpl: public TClientImplCommon<TQueryClient::TImpl>, public ISessionClient, public INodeRemovalObserver {
     friend class ::NYdb::NQuery::TSession;
 public:
     TImpl(std::shared_ptr<TGRpcConnectionsImpl>&& connections, const TClientSettings& settings)
@@ -193,7 +193,7 @@ public:
                                      const TSession& session)
     {
         auto rpcSettings = TRpcRequestSettings::Make(settings, session.SessionImpl_->GetEndpointKey())
-            .TryUpdateDeadline(session.GetPropagatedDeadline());
+            .WithSession(*session.SessionImpl_);
 
         auto request = MakeRequest<Ydb::Query::RollbackTransactionRequest>();
         request.set_session_id(TStringType{session.GetId()});
@@ -241,7 +241,7 @@ public:
                                                     const TSession& session)
     {
         auto rpcSettings = TRpcRequestSettings::Make(settings, session.SessionImpl_->GetEndpointKey())
-            .TryUpdateDeadline(session.GetPropagatedDeadline());
+            .WithSession(*session.SessionImpl_);
 
         auto request = MakeRequest<Ydb::Query::CommitTransactionRequest>();
         request.set_session_id(TStringType{session.GetId()});
@@ -295,7 +295,7 @@ public:
                                                   const TSession& session)
     {
         auto rpcSettings = TRpcRequestSettings::Make(settings, session.SessionImpl_->GetEndpointKey())
-            .TryUpdateDeadline(session.GetPropagatedDeadline());
+            .WithSession(*session.SessionImpl_);
 
         auto request = MakeRequest<Ydb::Query::BeginTransactionRequest>();
         request.set_session_id(TStringType{session.GetId()});
@@ -429,13 +429,8 @@ public:
     }
 
     void DeleteSession(TKqpSessionCommon* sessionImpl) override {
-        if (sessionImpl->IsOwnedBySessionPool()) {
-            if (SessionPool_.CheckAndFeedWaiterNewSession(sessionImpl->NeedUpdateActiveCounter())) {
-                // We requested new session for waiter which already incremented
-                // active session counter and old session will be deleted
-                // - skip update active counter in this case
-                sessionImpl->SetNeedUpdateActiveCounter(false);
-            }
+        if (SessionPool_.CheckAndFeedWaiterNewSession(*sessionImpl)) {
+            sessionImpl->SetNeedUpdateActiveCounter(false);
         }
 
         if (sessionImpl->NeedUpdateActiveCounter()) {
@@ -477,6 +472,7 @@ public:
         , const std::string& endpoint
         , std::shared_ptr<TQueryClient::TImpl> client
         , std::chrono::steady_clock::time_point createStartTime
+        , const TSessionNodeSnapshot& nodes
     ) {
         Ydb::Query::AttachSessionRequest request;
         const auto sessionId = resp->session_id();
@@ -486,7 +482,9 @@ public:
 
         // Do not pass client timeout here. Session must be alive
         TRpcRequestSettings rpcSettings;
-        rpcSettings.PreferredEndpoint = TEndpointKey(endpoint, GetNodeIdFromSession(sessionId));
+        rpcSettings.PreferredEndpoint = TEndpointKey(endpoint, resp->node_id() ? resp->node_id() : GetNodeIdFromSession(sessionId));
+        args->OwnerNode = nodes.Find(rpcSettings.PreferredEndpoint);
+        rpcSettings.SessionNode = args->OwnerNode;
 
         Connections_->StartReadStream<
             Ydb::Query::V1::QueryService,
@@ -509,7 +507,7 @@ public:
         rpcSettings);
     }
 
-    TAsyncCreateSessionResult CreateAttachedSession(const TRpcRequestSettings& rpcSettings) {
+    TAsyncCreateSessionResult CreateAttachedSession(TRpcRequestSettings rpcSettings) {
         Ydb::Query::CreateSessionRequest request;
 
         auto promise = NThreading::NewPromise<TCreateSessionResult>();
@@ -517,7 +515,9 @@ public:
         auto self = shared_from_this();
         const auto createStartTime = std::chrono::steady_clock::now();
 
-        auto extractor = [promise, self, createStartTime] (Ydb::Query::CreateSessionResponse* resp, TPlainStatus status) mutable {
+        rpcSettings.CreateSessionNodes = std::make_shared<TSessionNodeSnapshot>();
+        auto extractor = [promise, self, createStartTime, nodes = rpcSettings.CreateSessionNodes]
+            (Ydb::Query::CreateSessionResponse* resp, TPlainStatus status) mutable {
             if (resp) {
                 if (resp->status() != Ydb::StatusIds::SUCCESS) {
                     NYdb::NIssue::TIssues opIssues;
@@ -525,7 +525,7 @@ public:
                     TStatus st(static_cast<EStatus>(resp->status()), std::move(opIssues));
                     promise.SetValue(TCreateSessionResult(std::move(st), TSession(self)));
                 } else {
-                    self->DoAttachSession(resp, promise, status.Endpoint, self, createStartTime);
+                    self->DoAttachSession(resp, promise, status.Endpoint, self, createStartTime, *nodes);
                 }
             } else {
                 TStatus st(std::move(status));
@@ -645,7 +645,10 @@ public:
         return SessionPool_.GetCurrentPoolSize();
     }
 
+    void OnNodesRemoved() override { SessionPool_.RemoveSessionsOnMissingNodes(shared_from_this()); }
+
     void StartPeriodicSessionPoolTask() {
+        DbDriverState_->EndpointPool.ObserveNodeRemoval(weak_from_this());
         // Session pool guarantees than client is alive during call callbacks
         auto deletePredicate = [this](TKqpSessionCommon* s, size_t sessionsCount) {
 

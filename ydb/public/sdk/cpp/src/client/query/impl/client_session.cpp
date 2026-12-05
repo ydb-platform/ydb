@@ -103,8 +103,9 @@ void TSession::TImpl::StartAsyncRead(TStreamProcessorPtr ptr, std::weak_ptr<ISes
     });
 }
 
-TSession::TImpl::TImpl(TStreamProcessorPtr ptr, const std::string& sessionId, const std::string& endpoint, std::weak_ptr<ISessionClient> client)
-    : TKqpSessionCommon(sessionId, endpoint, true)
+TSession::TImpl::TImpl(TStreamProcessorPtr ptr, const std::string& sessionId, const std::string& endpoint,
+                      std::weak_ptr<ISessionClient> client, std::shared_ptr<const TSessionNode> owner)
+    : TKqpSessionCommon(sessionId, endpoint, true, std::move(owner))
     , StreamProcessor_(ptr)
     , SessionClient_(client)
     , SessionHolder(std::make_shared<TSafeTSessionImplHolder>(this))
@@ -153,15 +154,12 @@ void TSession::TImpl::MakeImplAsync(TStreamProcessorPtr ptr, std::shared_ptr<TAt
 }
 
 void TSession::TImpl::NewSmartShared(TStreamProcessorPtr ptr, std::shared_ptr<TAttachSessionArgs> args, NYdb::TStatus st) {
-    args->Promise.SetValue(
-        TCreateSessionResult(
-            std::move(st),
-            TSession(
-                args->Client,
-                new TSession::TImpl(ptr, args->SessionId, args->Endpoint, args->SessionClient)
-            )
-        )
-    );
+    auto* impl = new TSession::TImpl(ptr, args->SessionId, args->Endpoint, args->SessionClient, std::move(args->OwnerNode));
+    TSession session(args->Client, impl);
+    if (impl->IsOwnerRemoved()) {
+        st = TStatus(TPlainStatus(EStatus::BAD_SESSION, "Session node was removed from discovery"));
+    }
+    args->Promise.SetValue(TCreateSessionResult(std::move(st), std::move(session)));
 }
 
 }

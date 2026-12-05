@@ -260,6 +260,9 @@ void TestBasicCollectGarbage(TBlobDepotTestEnvironment& tenv, ui64 tabletId, ui3
             false, false,
             blobs, state);
 
+    const auto& channel = state[tabletId].Channels[0];
+    UNIT_ASSERT_VALUES_EQUAL(channel.SoftCollectStep, 2u);
+
     VerifiedGet(*tenv.Env, 1, groupId, blobs[4], false, false, std::nullopt, state);
     VerifiedGet(*tenv.Env, 1, groupId, blobs[5], false, false, std::nullopt, state);
 
@@ -279,6 +282,8 @@ void TestBasicCollectGarbage(TBlobDepotTestEnvironment& tenv, ui64 tabletId, ui3
     gen++;
     perGenCtr = 1;
     VerifiedCollectGarbage(*tenv.Env, 1, groupId, tabletId, gen + 1, perGenCtr++, 0, true, 2, 1, nullptr, nullptr, false, false, blobs, state);
+    UNIT_ASSERT_VALUES_EQUAL(channel.SoftCollectGen, 2u);
+    UNIT_ASSERT_VALUES_EQUAL(channel.SoftCollectStep, 1u);
     VerifiedGet(*tenv.Env, 1, groupId, blobs[18], false, false, std::nullopt, state);
     VerifiedGet(*tenv.Env, 1, groupId, blobs[19], false, false, std::nullopt, state);
     VerifiedGet(*tenv.Env, 1, groupId, blobs[20], false, false, std::nullopt, state);
@@ -293,6 +298,8 @@ void TestBasicCollectGarbage(TBlobDepotTestEnvironment& tenv, ui64 tabletId, ui3
     VerifiedRange(*tenv.Env, 1, groupId, tablet2, blobs[40].Id, blobs[49].Id, false, false, blobs, state);
 
     VerifiedCollectGarbage(*tenv.Env, 1, groupId, tabletId, 7, 2, 0, true, 3, 1, nullptr, nullptr, false, true, blobs, state);
+    UNIT_ASSERT_VALUES_EQUAL(channel.HardCollectGen, 3u);
+    UNIT_ASSERT_VALUES_EQUAL(channel.HardCollectStep, 1u);
 
     VerifiedRange(*tenv.Env, 1, groupId, tabletId, blobs[0].Id, blobs[39].Id, false, false, blobs, state);
 

@@ -1,5 +1,6 @@
 #pragma once
 #include "result.h"
+#include <ydb/core/kqp/common/compile_cache/types.h>
 
 #include <library/cpp/lwtrace/shuttle.h>
 #include <ydb/library/actors/core/event_local.h>
@@ -115,6 +116,7 @@ struct TEvRecompileRequest: public TEventLocal<TEvRecompileRequest, TKqpEvents::
     TString Uid;
     TMaybe<TKqpQueryId> Query;
     bool IsQueryActionPrepare = false;
+    TQueryCacheEntryToken StaleEntry; // Entry rejected by the session's schema check.
 
     TInstant Deadline;
     TKqpDbCountersPtr DbCounters;
@@ -139,11 +141,14 @@ struct TEvRecompileRequest: public TEventLocal<TEvRecompileRequest, TKqpEvents::
 struct TEvCompileResponse: public TEventLocal<TEvCompileResponse, TKqpEvents::EvCompileResponse> {
     TEvCompileResponse(const TKqpCompileResult::TConstPtr& compileResult, NLWTrace::TOrbit orbit = {})
         : CompileResult(compileResult)
+        , PublishedEntry(compileResult)
         , Orbit(std::move(orbit)) {
     }
 
     TKqpCompileResult::TConstPtr CompileResult;
     TKqpStatsCompile Stats;
+    TQueryCacheEntryToken PublishedEntry;
+    TOptimizerCacheOutput CacheOutput; // compile actor to compile service only
     std::optional<TString> ReplayMessage;
 
     NLWTrace::TOrbit Orbit;
@@ -175,12 +180,13 @@ struct TEvSplitResponse: public TEventLocal<TEvSplitResponse, TKqpEvents::EvSpli
 
 struct TEvCompileInvalidateRequest: public TEventLocal<TEvCompileInvalidateRequest,
     TKqpEvents::EvCompileInvalidateRequest> {
-    TEvCompileInvalidateRequest(const TKqpCompileResult::TConstPtr& compileResult, TKqpDbCountersPtr dbCounters)
-        : CompileResult(compileResult)
-        , DbCounters(dbCounters) {
-    }
+    TEvCompileInvalidateRequest(const TString& uid, TQueryCacheEntryToken entry, TKqpDbCountersPtr dbCounters)
+        : Uid(uid)
+        , PublishedEntry(std::move(entry))
+        , DbCounters(dbCounters) {}
 
-    TKqpCompileResult::TConstPtr CompileResult;
+    TString Uid;
+    TQueryCacheEntryToken PublishedEntry;
     TKqpDbCountersPtr DbCounters;
 };
 

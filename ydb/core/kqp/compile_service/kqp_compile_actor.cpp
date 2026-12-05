@@ -92,7 +92,7 @@ public:
         ECompileActorAction compileAction,
         std::shared_ptr<NYql::TExprContext> splitCtx,
         NYql::TExprNode::TPtr splitExpr,
-        bool usePessimisticLocks)
+        bool usePessimisticLocks, TOptimizerInput optimizerInput)
         : Owner(owner)
         , ModuleResolverState(moduleResolverState)
         , Counters(counters)
@@ -125,6 +125,7 @@ public:
             || tableServiceConfig.GetEnableFallbackOnMultipleStatements()
             || tableServiceConfig.GetEnableFallbackOnRowTables())
         , UsePessimisticLocks(usePessimisticLocks)
+        , OptimizerInput(std::move(optimizerInput))
     {
         Config = BuildConfiguration(tableServiceConfig);
         // The compile actor works concurrently with the compile service that started it.
@@ -359,6 +360,10 @@ private:
     void StartCompilationWithSettings(IKqpHost::TPrepareSettings& prepareSettings) {
         NCpuTime::TCpuTimer timer(CompileCpuTime);
 
+        if (EnableNewRBO && OptimizerInput.PreCboGraph) {
+            StartedWithInputGraph = true;
+        }
+
         switch (QueryId.Settings().QueryType) {
             case NKikimrKqp::QUERY_TYPE_SQL_DML:
                 AsyncCompileResult = KqpHost->PrepareDataQuery(QueryRef, prepareSettings);
@@ -436,7 +441,8 @@ private:
         // Retain the session's temporary-table snapshot for compilation retries.
         KqpHost = CreateKqpHost(Gateway, TString(QueryId.Cluster()), TString(QueryId.Database()), Config, ModuleResolverState->ModuleResolver,
             FederatedQuerySetup, UserToken, GUCSettings, QueryServiceConfig, ApplicationName, AppData(ctx)->FunctionRegistry,
-            false, false, TempTablesState, nullptr, SplitCtx.get(), UserRequestContext, UsePessimisticLocks);
+            false, false, TempTablesState, nullptr, SplitCtx.get(), UserRequestContext, UsePessimisticLocks,
+            EnableNewRBO ? OptimizerInput : TOptimizerInput{});
 
         IKqpHost::TPrepareSettings prepareSettings;
         prepareSettings.DocumentApiRestricted = QueryId.Settings().DocumentApiRestricted;
@@ -529,7 +535,7 @@ private:
         ReplayMessage = std::move(message);
     }
 
-    void Reply() {
+    void Reply(TOptimizerCacheOutput cacheOutput = {}) {
         Y_ENSURE(KqpCompileResult);
         YDB_LOG_DEBUG("Send response",
             {"self", SelfId()},
@@ -543,6 +549,13 @@ private:
         }
         auto responseEv = MakeHolder<TEvKqp::TEvCompileResponse>(KqpCompileResult);
 
+        responseEv->CacheOutput = std::move(cacheOutput);
+        const auto status = KqpCompileResult->Status;
+        const bool compileError = status != Ydb::StatusIds::SUCCESS && !IsInterrupted(status);
+        // A legacy retry means the attempt with the graph already failed.
+        if (StartedWithInputGraph && (compileError || FallbackToYqlOptimizerIssue)) {
+            responseEv->CacheOutput.ShouldInvalidateInputGraph = true;
+        }
         responseEv->ReplayMessage = std::move(ReplayMessage);
         ReplayMessage = std::nullopt;
         ReplayMessageUserView = std::nullopt;
@@ -685,7 +698,7 @@ private:
             Counters->ReportCompileError(DbCounters);
         }
 
-        Reply();
+        Reply(status == Ydb::StatusIds::SUCCESS && EnableNewRBO ? KqpHost->TakeOptimizerCacheOutput() : TOptimizerCacheOutput{});
     }
 
     void HandleTimeout() {
@@ -764,8 +777,13 @@ private:
         Continue(ctx);
     }
 
+    static bool IsInterrupted(Ydb::StatusIds::StatusCode status) {
+        return status == Ydb::StatusIds::TIMEOUT || status == Ydb::StatusIds::CANCELLED;
+    }
+
     bool IsSuitableToFallbackToYqlOptimizer(Ydb::StatusIds::StatusCode status) {
-        return EnableNewRBO && EnableFallbackToYqlOptimizer && status != Ydb::StatusIds::SUCCESS;
+        return EnableNewRBO && EnableFallbackToYqlOptimizer && status != Ydb::StatusIds::SUCCESS
+            && !(StartedWithInputGraph && IsInterrupted(status));
     }
 
     bool IsSuitableToReportSuccessOnNewRBO(Ydb::StatusIds::StatusCode status) {
@@ -817,9 +835,11 @@ private:
 
     ECompileActorAction CompileAction;
     bool EnableNewRBO;
+    bool StartedWithInputGraph = false;
     TMaybe<NYql::TIssue> FallbackToYqlOptimizerIssue;
     bool EnableFallbackToYqlOptimizer;
     bool UsePessimisticLocks;
+    TOptimizerInput OptimizerInput;
 };
 
 IActor* CreateKqpCompileActor(const TActorId& owner, const TKqpSettings::TConstPtr& kqpSettings,
@@ -833,7 +853,7 @@ IActor* CreateKqpCompileActor(const TActorId& owner, const TKqpSettings::TConstP
     NWilson::TTraceId traceId, TKqpTempTablesState::TConstPtr tempTablesState,
     ECompileActorAction compileAction, bool collectFullDiagnostics,
     std::shared_ptr<NYql::TExprContext> splitCtx, NYql::TExprNode::TPtr splitExpr,
-    bool usePessimisticLocks)
+    bool usePessimisticLocks, TOptimizerInput optimizerInput)
 {
     return new TKqpCompileActor(owner, kqpSettings, tableServiceConfig, pathNormalizer, queryServiceConfig,
                                 moduleResolverState, counters, gUCSettings, applicationName,
@@ -841,7 +861,7 @@ IActor* CreateKqpCompileActor(const TActorId& owner, const TKqpSettings::TConstP
                                 federatedQuerySetup, userRequestContext,
                                 std::move(traceId), std::move(tempTablesState), collectFullDiagnostics,
                                 compileAction,
-                                std::move(splitCtx), std::move(splitExpr), usePessimisticLocks);
+                                std::move(splitCtx), std::move(splitExpr), usePessimisticLocks, std::move(optimizerInput));
 }
 
 } // namespace NKikimr::NKqp

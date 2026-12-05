@@ -563,7 +563,13 @@ public:
             desc.MutableConfig()->SetInitialScan(AppData()->ReplicationConfig.GetInitialScan());
         }
         if (QualifiesForSchemaSync(desc.GetConfig())) {
-            desc.MutableConfig()->MutableSchemaSync()->SetEnabled(true);
+            auto& schemaSync = *desc.MutableConfig()->MutableSchemaSync();
+            schemaSync.SetEnabled(true);
+            if (AppData()->FeatureFlags.GetEnableTopicReplication()) {
+                schemaSync.SetFollowTopics(true);
+            } else {
+                schemaSync.ClearFollowTopics();
+            }
         } else {
             desc.MutableConfig()->ClearSchemaSync();
         }

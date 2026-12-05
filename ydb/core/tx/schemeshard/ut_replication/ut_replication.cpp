@@ -692,6 +692,12 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
         return config.GetSchemaSync().GetEnabled();
     }
 
+    static bool IsFollowTopicsStored(TTestActorRuntime& runtime, const TString& path) {
+        const auto config = DescribeReplicationConfig(runtime, path);
+        UNIT_ASSERT(!config.GetSchemaSync().GetFollowTopics() || config.GetSchemaSync().GetEnabled());
+        return config.GetSchemaSync().GetFollowTopics();
+    }
+
     Y_UNIT_TEST(SchemaSyncModeAtCreate) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
@@ -748,6 +754,80 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
         RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
         UNIT_ASSERT(IsSchemaSyncStored(runtime, "/MyRoot/Qualified"));
         UNIT_ASSERT(!IsSchemaSyncStored(runtime, "/MyRoot/Global"));
+    }
+
+    Y_UNIT_TEST(SchemaSyncFollowTopicsAtCreate) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        auto& flags = runtime.GetAppData().FeatureFlags;
+        flags.SetEnableAsyncReplicationSchemaSync(true);
+        flags.SetEnableAsyncReplicationSchemaChanges(true);
+        ui64 txId = 100;
+
+        const TString forced = "SchemaSync { Enabled: true FollowTopics: true }";
+        auto create = [&](const TString& scheme) {
+            TestCreateReplication(runtime, ++txId, "/MyRoot", scheme);
+            env.TestWaitNotification(runtime, txId);
+        };
+
+        flags.SetEnableTopicReplication(true);
+        create(SchemaSyncScheme("Topics"));
+        UNIT_ASSERT(IsSchemaSyncStored(runtime, "/MyRoot/Topics"));
+        UNIT_ASSERT(IsFollowTopicsStored(runtime, "/MyRoot/Topics"));
+
+        create(SchemaSyncScheme("Global", "ConsistencySettings { Global {} } " + forced));
+        UNIT_ASSERT(!IsSchemaSyncStored(runtime, "/MyRoot/Global"));
+        UNIT_ASSERT(!IsFollowTopicsStored(runtime, "/MyRoot/Global"));
+
+        flags.SetEnableAsyncReplicationSchemaSync(false);
+        create(SchemaSyncScheme("FlagOff", forced));
+        UNIT_ASSERT(!IsFollowTopicsStored(runtime, "/MyRoot/FlagOff"));
+        flags.SetEnableAsyncReplicationSchemaSync(true);
+
+        flags.SetEnableTopicReplication(false);
+        create(SchemaSyncScheme("TablesOnly", forced));
+        UNIT_ASSERT(IsSchemaSyncStored(runtime, "/MyRoot/TablesOnly"));
+        UNIT_ASSERT(!IsFollowTopicsStored(runtime, "/MyRoot/TablesOnly"));
+
+        // a later flag change does not touch an existing replication
+        UNIT_ASSERT(IsFollowTopicsStored(runtime, "/MyRoot/Topics"));
+        flags.SetEnableTopicReplication(true);
+        UNIT_ASSERT(!IsFollowTopicsStored(runtime, "/MyRoot/TablesOnly"));
+
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        UNIT_ASSERT(IsFollowTopicsStored(runtime, "/MyRoot/Topics"));
+        UNIT_ASSERT(!IsFollowTopicsStored(runtime, "/MyRoot/TablesOnly"));
+    }
+
+    Y_UNIT_TEST(SchemaSyncFallbackClearsFollowTopics) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        auto& flags = runtime.GetAppData().FeatureFlags;
+        flags.SetEnableAsyncReplicationSchemaSync(true);
+        flags.SetEnableAsyncReplicationSchemaChanges(true);
+        flags.SetEnableTopicReplication(true);
+        ui64 txId = 100;
+
+        TestCreateReplication(runtime, ++txId, "/MyRoot", SchemaSyncScheme("Synced"));
+        env.TestWaitNotification(runtime, txId);
+        UNIT_ASSERT(IsFollowTopicsStored(runtime, "/MyRoot/Synced"));
+
+        using namespace NKikimr::NReplication;
+        auto observer = runtime.AddObserver<TEvController::TEvAlterReplicationResult>([](const auto& ev) {
+            ev->Get()->Record.SetSchemaSyncEnabled(false);
+        });
+        TestAlterReplication(runtime, ++txId, "/MyRoot", R"(Name: "Synced" State { Paused {} })");
+        env.TestWaitNotification(runtime, txId);
+        observer.Remove();
+
+        auto check = [&] {
+            const auto config = DescribeReplicationConfig(runtime, "/MyRoot/Synced");
+            UNIT_ASSERT(!config.GetSchemaSync().GetEnabled());
+            UNIT_ASSERT(!config.GetSchemaSync().HasFollowTopics());
+        };
+        check();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        check();
     }
 
     Y_UNIT_TEST(SchemaSyncAlterSource) {
@@ -811,6 +891,7 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
 
         TestCreateReplication(runtime, ++txId, "/MyRoot", SchemaSyncScheme("Synced"));
         env.TestWaitNotification(runtime, txId);
+        UNIT_ASSERT(IsFollowTopicsStored(runtime, "/MyRoot/Synced"));
 
         auto internalAlter = [&](const TString& body, TVector<TExpectedResult> expected) {
             auto* request = AlterReplicationRequest(++txId, "/MyRoot", "Name: \"Synced\" " + body);
@@ -831,6 +912,7 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
         auto check = [&] {
             const auto config = DescribeReplicationConfig(runtime, "/MyRoot/Synced");
             UNIT_ASSERT(!config.GetSchemaSync().GetEnabled());
+            UNIT_ASSERT(!config.GetSchemaSync().HasFollowTopics());
         };
         check();
         RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());

@@ -1698,6 +1698,7 @@ message TBackupTask {
     }
 
     optional TEncryptionSettings EncryptionSettings = 19;
+    optional bool ComputeTableChecksum = 25;
 }
 
 message TRestoreTask {
@@ -1722,6 +1723,7 @@ message TRestoreTask {
     }
 
     optional TEncryptionSettings EncryptionSettings = 8;
+    optional string TableChecksumAlgorithm = 10;
 }
 
 message TPersQueueGroupAllocate {

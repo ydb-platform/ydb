@@ -11,6 +11,7 @@
 #include <ydb/core/protos/console_base.pb.h>
 #include <ydb/core/protos/console_config.pb.h>
 #include <ydb/core/protos/console_tenant.pb.h>
+#include <ydb/core/protos/subdomains.pb.h>
 #include <ydb/public/api/protos/draft/ydb_dynamic_config.pb.h>
 #include <ydb/public/api/protos/ydb_status_codes.pb.h>
 
@@ -106,6 +107,7 @@ namespace TEvConsole {
         EvFetchStartupConfigRequest,
         EvGetConfigurationVersionRequest,
         EvGetNodeConfigurationVersionRequest,
+        EvTriggerRediscovery,
         // responses
         EvCreateTenantResponse = EvCreateTenantRequest + 1024,
         EvAlterTenantResponse,
@@ -154,6 +156,7 @@ namespace TEvConsole {
         EvFetchStartupConfigResponse,
         EvGetConfigurationVersionResponse,
         EvGetNodeConfigurationVersionResponse,
+        EvTriggerRediscoveryResponse,
 
         EvEnd
     };
@@ -164,6 +167,9 @@ namespace TEvConsole {
     //////////////////////////////////////////////////
     // TENANTS MANAGEMENT
     //////////////////////////////////////////////////
+    struct TEvTriggerRediscovery : public TEventShortDebugPB<TEvTriggerRediscovery, NKikimrSubDomains::TDomainKey, EvTriggerRediscovery> {};
+    struct TEvTriggerRediscoveryResponse : public TEventShortDebugPB<TEvTriggerRediscoveryResponse, NKikimrConsole::TStatus, EvTriggerRediscoveryResponse> {};
+
     struct TEvCreateTenantRequest : public TEventShortDebugPB<TEvCreateTenantRequest, NKikimrConsole::TCreateTenantRequest, EvCreateTenantRequest> {};
 
     struct TEvCreateTenantResponse : public TEventShortDebugPB<TEvCreateTenantResponse, NKikimrConsole::TCreateTenantResponse, EvCreateTenantResponse> {};

@@ -1130,10 +1130,13 @@ public:
         auto replication = Self->Find(key.first);
         if (replication && IsSchemaSync(replication->GetConfig())) {
             auto* base = replication->FindTarget(key.second);
-            if (base && base->GetKind() == TReplication::ETargetKind::Table) {
-                // without index metadata the alterer did not look at indexes
-                replication->GetSchemaSync().SetNotReplicatedIndexes(base->GetSrcPath(), it->second.Schema.HasIndexes()
-                    ? std::make_optional(Event->Get()->NotReplicatedIndexes) : std::nullopt);
+            auto* object = base && base->GetKind() == TReplication::ETargetKind::Table
+                ? Self->FindSchemaObject(*replication, *base) : nullptr;
+            // without index metadata the alterer did not look at indexes
+            if (object && SetNotReplicatedIndexes(*object, it->second.Schema.HasIndexes()
+                    ? std::make_optional(Event->Get()->NotReplicatedIndexes) : std::nullopt))
+            {
+                PersistSchemaObject(db, key.first, *object);
             }
         }
 

@@ -391,6 +391,9 @@ message TPQTabletConfig {
 
     optional bool SplitByPartitionKey = 52;
 
+    // Source topic config version successfully applied by replication; excludes split/merge progress.
+    optional uint64 ReplicatedConfigVersion = 53;
+
     optional uint64 CacheSize = 1 [default = 104857600]; //100Mb, per tablet
     optional TPartitionConfig PartitionConfig = 2; //mandatory
     repeated uint32 PartitionIds = 3; //will be filled by schemeshard, don't touch. Deprecated by Partitions (id: 31)

@@ -34,7 +34,7 @@ namespace NKikimr {
         const ui64 DbBirthLsn;
 
         using TSessionKey = std::pair<TVDiskID, TVDiskID>; // { SourceVDisk, TargetVDisk }
-        enum class ESessionState { Offered, Reserving, Scanning, Expired };
+        enum class ESessionState { Offered, Reserving, Scanning, Expired, Tail };
 
         struct TSession {
             TSessionKey Key;
@@ -44,6 +44,8 @@ namespace NKikimr {
             ui64 Cookie;
             ESessionState State;
             TActorId Worker;
+            bool ReadAfter = false;
+            TEvBlobStorage::TEvVSyncFull::TPtr LogWait = {};
             ui64 LastPageCookie = 0;
             TSyncState SyncState = {};
         };
@@ -90,9 +92,13 @@ namespace NKikimr {
         THashMap<ui64, TPendingFullSync> PendingFullSyncs; // keyed by reservation cookie
 
         TEvBlobStorage::TEvVSyncFullResult* MakeResult(const TEventInfo& evInfo, NKikimrProto::EReplyStatus status) {
-            return new TEvBlobStorage::TEvVSyncFullResult(status, SelfVDiskId, evInfo.Record.GetCookie(), evInfo.Now,
+            auto* result = new TEvBlobStorage::TEvVSyncFullResult(status, SelfVDiskId, evInfo.Record.GetCookie(), evInfo.Now,
                     IFaceMonGroup->SyncFullResMsgsPtr(), nullptr, evInfo.Event->GetChannel(),
                     evInfo.Protocol, HullCtx->VCtx->GetOutOfSpaceState().GetLocalStatusFlags());
+            if (evInfo.Record.GetSessionAction() == NKikimrBlobStorage::FullSyncWaitForLog) {
+                result->Record.SetLogChanged(evInfo.Record.GetSessionAttempt());
+            }
+            return result;
         }
 
         void RespondWithErroneousStatus(const TEventInfo& evInfo, TSyncState syncState,
@@ -178,6 +184,7 @@ namespace NKikimr {
             if (session) {
                 // Only UnorderedData offers a session. Accept honors that offer even if the control changed.
                 evInfo.Protocol = NKikimrBlobStorage::UnorderedData;
+                session->ReadAfter &= evInfo.Record.GetSupportsReadAfter();
                 session->State = ESessionState::Reserving;
             } else if (evInfo.Protocol == NKikimrBlobStorage::UnorderedData) {
                 session = &AddSession(evInfo, ESessionState::Reserving);
@@ -224,6 +231,11 @@ namespace NKikimr {
         }
 
         auto DropSession(std::list<TSession>::iterator session) {
+            if (session->LogWait) {
+                TEventInfo wait(std::move(session->LogWait), true);
+                Send(SyncLogActorId, new NSyncLog::TEvSyncLogWatch(wait.ClientSyncState.SyncedLsn, false), 0, session->Cookie);
+                RespondWithErroneousStatus(wait, wait.ClientSyncState, NKikimrProto::ERROR);
+            }
             if (auto pending = PendingFullSyncs.find(session->Cookie); pending != PendingFullSyncs.end()) {
                 RespondWithErroneousStatus(pending->second.EventInfo, {}, NKikimrProto::ERROR);
                 PendingFullSyncs.erase(pending);
@@ -262,17 +274,35 @@ namespace NKikimr {
             return FindIf(Sessions, [&](const TSession& session) { return MatchesRequest(session, evInfo); });
         }
 
-        void OpenSession(const TEventInfo& evInfo) {
-            const auto& session = AddSession(evInfo, ESessionState::Offered);
-            const auto channel = evInfo.Event->GetChannel();
-            auto* offer = MakeResult(evInfo, NKikimrProto::OK);
-            offer->Record.SetSessionOffer(session.Attempt);
-            auto reply = std::make_unique<IEventHandle>(session.Requester, SelfId(), offer,
-                    IEventHandle::MakeFlags(channel, IEventHandle::FlagTrackDelivery), session.Cookie);
+        void SendSessionResult(const TSession& session, ui32 channel, TEvBlobStorage::TEvVSyncFullResult* result,
+                ui32 flags = 0) {
+            auto reply = std::make_unique<IEventHandle>(session.Requester, SelfId(), result,
+                    IEventHandle::MakeFlags(channel, flags), session.Cookie);
             if (session.InterconnectSession) {
                 reply->Rewrite(TEvInterconnect::EvForward, session.InterconnectSession);
             }
-            offer->FinalizeAndSend(TActivationContext::AsActorContext(), std::move(reply));
+            result->FinalizeAndSend(TActivationContext::AsActorContext(), std::move(reply));
+        }
+
+        void OpenSession(const TEventInfo& evInfo) {
+            auto& session = AddSession(evInfo, ESessionState::Offered);
+            session.ReadAfter = evInfo.Record.GetSupportsReadAfter();
+            auto* offer = MakeResult(evInfo, NKikimrProto::OK);
+            offer->Record.SetSessionOffer(session.Attempt);
+            if (session.ReadAfter) {
+                offer->Record.SetSupportsReadAfter(true);
+            }
+            SendSessionResult(session, evInfo.Event->GetChannel(), offer, IEventHandle::FlagTrackDelivery);
+        }
+
+        void Handle(NSyncLog::TEvSyncLogChanged::TPtr& ev) {
+            auto it = FindIf(Sessions, [&](const TSession& s) { return s.Cookie == ev->Cookie; });
+            if (it != Sessions.end() && it->LogWait) {
+                TEventInfo wait(std::move(it->LogWait), true);
+                auto* result = MakeResult(wait, NKikimrProto::OK);
+                *result->Record.MutableSyncState() = wait.Record.GetSyncState();
+                SendSessionResult(*it, wait.Event->GetChannel(), result);
+            }
         }
 
         void HandlePage(TEventInfo& evInfo) {
@@ -305,7 +335,11 @@ namespace NKikimr {
             auto it = FindIf(Sessions, [&](const TSession& session) { return session.Worker == ev->Sender; });
             if (it != Sessions.end()) {
                 it->Worker = {};
-                DropSession(it);
+                if (it->ReadAfter) {
+                    it->State = ESessionState::Tail;
+                } else {
+                    DropSession(it);
+                }
             }
         }
 
@@ -315,9 +349,14 @@ namespace NKikimr {
                 return session.Worker == ev->Sender && session.LastPageCookie == ev->Cookie;
             });
             if (it != Sessions.end()) {
-                Send(it->Worker, new TEvents::TEvPoisonPill);
-                it->Worker = {};
-                it->State = ESessionState::Expired;
+                if (it->Attempt) {
+                    // Negotiated requesters can retry from their durable checkpoint.
+                    DropSession(it);
+                } else {
+                    Send(it->Worker, new TEvents::TEvPoisonPill);
+                    it->Worker = {};
+                    it->State = ESessionState::Expired;
+                }
             }
         }
 
@@ -378,7 +417,7 @@ namespace NKikimr {
                 return;
             }
             const bool initial = evInfo.Event->Get()->IsInitial();
-            if (initial) {
+            if (initial && action != NKikimrBlobStorage::FullSyncWaitForLog) {
                 if (action == NKikimrBlobStorage::FullSyncOpen && evInfo.Protocol == NKikimrBlobStorage::UnorderedData) {
                     return OpenSession(evInfo);
                 }
@@ -402,6 +441,15 @@ namespace NKikimr {
                     break;
                 case NKikimrBlobStorage::FullSyncPage:
                     return HandlePage(evInfo);
+                case NKikimrBlobStorage::FullSyncWaitForLog:
+                    if (auto it = FindSession(evInfo); it != Sessions.end() && it->ReadAfter && !it->LogWait &&
+                            (it->State == ESessionState::Scanning || it->State == ESessionState::Tail) &&
+                            evInfo.ClientSyncState.SyncedLsn >= it->SyncState.SyncedLsn) {
+                        it->LogWait = evInfo.Event;
+                        Send(SyncLogActorId, new NSyncLog::TEvSyncLogWatch(evInfo.ClientSyncState.SyncedLsn, true), 0, it->Cookie);
+                        return;
+                    }
+                    break;
                 default:
                     break;
             }
@@ -431,6 +479,12 @@ namespace NKikimr {
                                 other.State != ESessionState::Offered;
                     });
                     session->SyncState = pending.SyncState;
+                    if (session->ReadAfter) {
+                        auto* ready = MakeResult(evInfo, NKikimrProto::OK);
+                        ready->Record.SetSessionReady(session->Attempt);
+                        SyncStateFromSyncState(session->SyncState, ready->Record.MutableSyncState());
+                        SendSessionResult(*session, evInfo.Event->GetChannel(), ready);
+                    }
                     StartWorker(evInfo, *session, std::move(pending.Snapshot));
                     return;
                 }
@@ -455,6 +509,7 @@ namespace NKikimr {
             hFunc(TEvVGenerationChange, Handle)
             hFunc(TEvBlobStorage::TEvVSyncFull, Handle)
             hFunc(NSyncLog::TEvSyncLogReserveFullSyncResult, Handle)
+            hFunc(NSyncLog::TEvSyncLogChanged, Handle)
         )
 
     public:

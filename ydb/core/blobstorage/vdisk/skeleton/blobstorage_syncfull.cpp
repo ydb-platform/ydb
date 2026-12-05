@@ -439,14 +439,16 @@ namespace NKikimr {
                 // send reply
                 SendVDiskResponse(TActivationContext::AsActorContext(), CurrentEvent->Sender, Result.release(),
                         0, HullCtx->VCtx, {});
-                // Older requesters cannot close the session when only their VDisk stops.
-                if (!finished && !CurrentEvent->Get()->Record.HasSessionAttempt()) {
+                // Older requesters need idle cleanup even after the scan releases its Hull snapshot.
+                if (!finished && (FullSnap || !CurrentEvent->Get()->Record.HasSessionAttempt())) {
                     const auto deadline = TActivationContext::Monotonic() + IdleTimeout;
                     if (!IdleDeadline) {
                         Schedule(deadline, new TEvCheckFullSyncIdle);
                     }
                     IdleDeadline = deadline;
                     LastPageCookie = CurrentEvent->Get()->Record.GetCookie();
+                } else {
+                    IdleDeadline = {};
                 }
                 CurrentEvent.Reset();
                 // notify parent about death
@@ -467,7 +469,7 @@ namespace NKikimr {
         }
 
         void CheckIdle() {
-            if (CurrentEvent) {
+            if (!IdleDeadline || CurrentEvent) {
                 IdleDeadline = {};
             } else if (TActivationContext::Monotonic() < IdleDeadline) {
                 Schedule(IdleDeadline, new TEvCheckFullSyncIdle);

@@ -3,6 +3,7 @@
 #include "node_broker.h"
 #include "slot_indexes_pool.h"
 
+#include <ydb/core/base/bridge.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/base/subdomain.h>
 #include <ydb/core/cms/console/console.h>
@@ -45,7 +46,7 @@ enum class ENodeState : ui8 {
     Removed = 2,
 };
 
-class TNodeBroker : public TActor<TNodeBroker>
+class TNodeBroker : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TNodeBroker>>
                   , public TTabletExecutedFlat {
 public:
     struct TEvPrivate {
@@ -68,27 +69,26 @@ public:
                     NActors::TScopeId scopeId,
                     TSubDomainKey servicedSubDomain,
                     TString error,
-                    std::optional<TString> implicitPileName = std::nullopt)
+                    TBridgeInfo::TPtr bridgeInfo)
                 : Request(request)
                 , ScopeId(scopeId)
                 , ServicedSubDomain(servicedSubDomain)
                 , Error(std::move(error))
-                , ImplicitPileName(std::move(implicitPileName))
+                , BridgeInfo(std::move(bridgeInfo))
             {}
 
             TEvNodeBroker::TEvRegistrationRequest::TPtr Request;
             NActors::TScopeId ScopeId;
             TSubDomainKey ServicedSubDomain;
             TString Error;
-            // name of the pile of nodes without pile name (in bridged cluster converted from non-bridged one), if any
-            std::optional<TString> ImplicitPileName;
+            TBridgeInfo::TPtr BridgeInfo;
         };
 
         struct TEvProcessSubscribersQueue : public TEventLocal<TEvProcessSubscribersQueue, EvProcessSubscribersQueue> {};
     };
 
 private:
-    using TActorBase = TActor<TNodeBroker>;
+    using TActorBase = NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TNodeBroker>>;
 
     static constexpr TDuration MIN_LEASE_DURATION = TDuration::Minutes(5);
 

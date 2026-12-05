@@ -213,6 +213,24 @@ IGraphTransformer::TStatus TKqpRewriteSelectTransformer::DoTransform(TExprNode::
         Y_ENSURE(false, "Forced fallback to legacy optimizer");
     }
 
+    if (KqpCtx.IsDataQuery() && !KqpCtx.Config->GetAllowOlapDataQuery()) {
+        // The legacy data executor rejects column tables in DataQuery unless explicitly enabled.
+        // Check before NewRBO physical planning to return the same PRECONDITION_FAILED
+        // instead of a plan construction error, including for reads inside writes.
+        const auto columnTable = FindNode(input, [this](const TExprNode::TPtr& node) {
+            if (auto table = TMaybeNode<TKqpTable>(node)) {
+                const auto& desc = KqpCtx.Tables->ExistingTable(KqpCtx.Cluster, table.Cast().Path());
+                return desc.Metadata->Kind == EKikimrTableKind::Olap;
+            }
+            return false;
+        });
+        if (columnTable) {
+            ctx.AddError(YqlIssue(ctx.GetPosition(columnTable->Pos()), TIssuesIds::KIKIMR_PRECONDITION_FAILED,
+                "Data manipulation queries with column-oriented tables are supported only by API QueryService."));
+            return TStatus::Error;
+        }
+    }
+
     // RewriteSelect clones lambdas, and each root is later imported by a fresh
     // PlanConverter. Check sharing while original expression identity survives.
     CheckSharedNonRepeatableInputs(input);

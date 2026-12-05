@@ -61,7 +61,7 @@ public:
     TTypeEnvironment Env;
 
 private:
-    TMemoryUsageInfo MemInfo;
+    TMemoryUsageHolder MemInfo;
     THolderFactory HolderFactory;
     TDefaultValueBuilder ValueBuilder;
 };

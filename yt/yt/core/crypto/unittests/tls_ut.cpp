@@ -128,7 +128,7 @@ TEST_F(TTlsTest, SimplePingPong)
 
 TEST_F(TTlsTest, FailedCompressedWriteReleasesConnection)
 {
-    Listener = Context->CreateListener(TNetworkAddress::CreateIPv6Loopback(/*port*/ 0), Poller, Poller);
+    Listener = Context->CreateListener(TNetworkAddress::CreateIPv6Loopback(/*port*/ 0), /*poller*/ Poller, /*acceptor*/ Poller);
     Dialer = CreateDialer(New<TDialerConfig>(), Poller, NetLogger());
     auto client = WaitForFast(Dialer->Dial(Listener->GetAddress()))
         .ValueOrThrow();

@@ -203,11 +203,13 @@ public:
     }
 
     bool LoadMetadata(const TVector<TImport*>& imports,
-                      const TVector<TFunction*>& functions, TExprContext& ctx, NUdf::ELogLevel logLevel, THoldingFileStorage& storage) const final {
+                      const TVector<TFunction*>& functions, TExprContext& ctx, NUdf::ELogLevel logLevel,
+                      THoldingFileStorage& storage, const NUdf::ISecureParamsProvider* secureParamsProvider) const final {
         Y_UNUSED(imports);
         Y_UNUSED(logLevel);
         Y_UNUSED(storage);
         Y_UNUSED(ctx);
+        Y_UNUSED(secureParamsProvider);
         for (auto f : functions) {
             auto lowered = to_lower(f->Name);
             TStringBuf moduleName;

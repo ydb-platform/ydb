@@ -57,19 +57,7 @@ EMetadataLoadResult TLoader::AcceptMetadata(ui32 slot, const NTabletFlatExecutor
 bool TLoader::PrepareMetadataRoot()
 {
     PrepareRoot();
-    ApplyIndexSelection();
     return HasOuterCollection();
-}
-
-void TLoader::ApplyIndexSelection()
-{
-    const auto slots = GetSlots();
-    for (ui32 slot = 0; slot < LoaderEnv->GetCollectionCount() && slot < slots.SlotsCount(); ++slot) {
-        if (!LoaderEnv->HasCollection(slot)) {
-            continue;
-        }
-        LoaderEnv->SetSkipBTreeIndexV1Shadow(slot, StrippedV1ShadowSlots.Get(slot));
-    }
 }
 
 void TLoader::PrepareRoot(bool preferBTreeIndex)
@@ -77,8 +65,6 @@ void TLoader::PrepareRoot(bool preferBTreeIndex)
     if (Stage != EStage::Root) {
         return;
     }
-
-    StrippedV1ShadowSlots.Clear();
 
     if (LoaderEnv->GetCollectionCount() < Components.PageCollectionComponents.size()) {
         LoaderEnv->ResizeCollections(Components.PageCollectionComponents.size());
@@ -189,8 +175,8 @@ void TLoader::PrepareRoot(bool preferBTreeIndex)
         auto forEachIndexMeta = [&](auto&& fn) {
             for (bool historic : {false, true}) {
                 auto& metas = historic ? BTreeHistoricIndexes : BTreeGroupIndexes;
-                for (ui32 groupIndex : xrange(metas.size())) {
-                    fn(metas[groupIndex], NPage::TGroupId(groupIndex, historic));
+                for (auto& meta : metas) {
+                    fn(meta);
                 }
             }
         };
@@ -198,25 +184,20 @@ void TLoader::PrepareRoot(bool preferBTreeIndex)
         if (HasAppData()) {
             if (!AppData()->FeatureFlags.GetEnableLocalDBBtreeIndexV2()) {
                 // V2 read disabled: for dual-root (V2+V1) parts, strip RootV2 to use V1 index
-                forEachIndexMeta([](auto& meta, NPage::TGroupId) {
+                forEachIndexMeta([](auto& meta) {
                     if (meta.HasRootV2() && meta.HasRootV1()) {
+                        meta.HasOtherRootOnDisk = true;
                         meta.RootV2 = NPage::TPageLocation::Max();
                         meta.LevelCountV2 = Max<ui32>();
                     }
                 });
                 // if no RootV1, keep RootV2 even if disable
             } else {
-                // For dual-root (V2+V1) parts, strip V1 tree and mark the index
-                // page collection so the shared cache skips dead V1 BTreeIndex pages.
-                const auto slots = GetSlots();
-                forEachIndexMeta([&](auto& meta, NPage::TGroupId groupId) {
+                forEachIndexMeta([](auto& meta) {
                     if (meta.HasRootV2() && meta.HasRootV1()) {
+                        meta.HasOtherRootOnDisk = true;
                         meta.RootV1 = Max<TPageId>();
                         meta.LevelCountV1 = Max<ui32>();
-                        const ui32 slot = slots.IndexSlot(groupId);
-                        if (slot < slots.SlotsCount()) {
-                            StrippedV1ShadowSlots.Set(slot);
-                        }
                     }
                 });
             }
@@ -290,9 +271,6 @@ void TLoader::StageParseMeta()
             << ", KeyIndexInDescriptor " << PartLayout.KeyIndexInDescriptor
             << ", GroupIndexesInDescriptor " << PartLayout.GroupIndexesInDescriptor);
     }
-
-    // Shared cache skips dead V1 b-tree pages of the page collections with stripped V1 shadows
-    ApplyIndexSelection();
 
     LoaderEnv->Initialize(slots);
 }
@@ -551,13 +529,29 @@ TLoader::TFetch TLoader::StagePreloadData()
     }
 
     // V1 path: all pages of the page collections with data and index pages of the main group
+    const auto& indexes = partStore->IndexPages;
+    const auto hasV1Shadow = [&](const auto& groupIndexes, bool historic, ui32 slot) {
+        for (ui32 groupIndex : xrange(groupIndexes.size())) {
+            const auto& meta = groupIndexes[groupIndex];
+            if (meta.HasRootV2()
+                && !meta.HasRootV1()
+                && meta.HasBothRootsOnDisk()
+                && partStore->IndexSlot(NPage::TGroupId(groupIndex, historic)) == slot) {
+                return true;
+            }
+        }
+        return false;
+    };
     TSet<ui32> slots{ partStore->DataSlot({}), partStore->IndexSlot({}) };
     for (ui32 slot : slots) {
         auto pageCollection = partStore->GetPageCollectionRef(slot);
         auto total = pageCollection->MetaPages();
+        const bool skipV1Shadow = hasV1Shadow(indexes.BTreeGroups, false, slot)
+            || hasV1Shadow(indexes.BTreeHistoric, true, slot);
 
         for (TPageId pageId : xrange(total)) {
-            if (NPageCollection::IsDeadPage(*pageCollection, pageId)) {
+            const auto type = EPage(pageCollection->Page(pageId).Type);
+            if (type == EPage::Skip || (skipV1Shadow && type == EPage::BTreeIndex)) {
                 continue;
             }
             LoaderEnv->TryGetSlotPage(slot, pageCollection->GetLocation(pageId));

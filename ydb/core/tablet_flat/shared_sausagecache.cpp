@@ -19,6 +19,7 @@
 #include <ydb/core/base/blobstorage.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <library/cpp/containers/stack_vector/stack_vec.h>
+#include <util/generic/algorithm.h>
 #include <util/generic/set.h>
 #include <util/generic/scope.h>
 
@@ -581,10 +582,17 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
             TryMoveToRegularCache(collection, ev->Sender);
             break;
         case ECacheMode::TryKeepInMemory:
-            TryMoveToTryKeepInMemoryCache(collection, std::move(msg->PageCollection), ev->Sender);
+            TryMoveToTryKeepInMemoryCache(
+                collection, std::move(msg->PageCollection), ev->Sender, msg->BtreeSeeds);
             break;
         }
-        Walks.UpdateSeeds(collection, ev->Sender, std::move(msg->BtreeSeeds), msg->ReplayStickyWalk);
+        // Both collections receive the seeds, but the data collection owns the V2 walk
+        EraseIf(msg->BtreeSeeds, [&](const auto& seed) {
+            return seed.DataCollectionId != pageCollectionId
+                || seed.Version != NPageCollection::TBtreeSeed::EVersion::V2;
+        });
+        const bool replayStickyWalk = msg->ReplayStickyWalk && !msg->BtreeSeeds.empty();
+        Walks.UpdateSeeds(collection, ev->Sender, std::move(msg->BtreeSeeds), replayStickyWalk);
     }
 
     void Handle(NSharedCache::TEvSaveCompactedPages::TPtr &ev, const TActorContext& ctx) {
@@ -907,8 +915,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
         const EPage type = page->Type;
         if (page->CacheMode == ECacheMode::TryKeepInMemory
             && collection.InMemoryOwners
-            && !NPageCollection::IsDeadPage(
-                type, collection.PageCollection->SkipBTreeIndexV1Shadow()))
+            && collection.CanPreload(type))
         {
             // Preload may have deferred to the ordinary request
             PendingInMemoryPages[collection.Id].emplace(
@@ -1599,7 +1606,12 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
         Walks.DropIndexOnlyWalks(pageCollectionId);
     }
 
-    void TryMoveToTryKeepInMemoryCache(TCollection& collection, TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection, const TActorId& owner) {
+    void TryMoveToTryKeepInMemoryCache(
+        TCollection& collection,
+        TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection,
+        const TActorId& owner,
+        TConstArrayRef<NPageCollection::TBtreeSeed> seeds)
+    {
         if (collection.InMemoryOwners) {
             if (collection.InMemoryOwners.insert(owner).second) {
                 // new owner for already in-memory collection
@@ -1634,21 +1646,27 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
         const bool inserted = collection.InMemoryOwners.insert(owner).second;
         Y_ENSURE(inserted);
 
+        bool hasV1 = false;
+        bool hasV2 = false;
+        for (const auto& seed : seeds) {
+            if (seed.IndexCollectionId == collection.Id) {
+                hasV1 |= seed.Version == NPageCollection::TBtreeSeed::EVersion::V1;
+                hasV2 |= seed.Version == NPageCollection::TBtreeSeed::EVersion::V2;
+            }
+        }
+        collection.SkipV1IndexPreload = hasV2 && !hasV1;
+
         Walks.RestartForIndexCollection(collection.Id);
 
         LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::TABLET_SAUSAGECACHE, "Change mode of page collection " << collection.Id
             << " to " << ECacheMode::TryKeepInMemory);
         TargetInMemoryBytes += collection.TotalSize;
         Counters.TargetInMemoryBytes->Set(TargetInMemoryBytes);
-        auto skipBTreeIndexV1Shadow = pageCollection->SkipBTreeIndexV1Shadow();
-        auto skipPageType = [skipBTreeIndexV1Shadow](NTable::NPage::EPage type) {
-            return NPageCollection::IsDeadPage(type, skipBTreeIndexV1Shadow);
-        };
 
-        // Reserve only the pages that will change tiers; resident V1 shadows remain regular.
+        // Reserve only the pages that will change tiers.
         ui64 regularBytesMovingToInMemory = 0;
         for (const auto& ptr : collection.PageSet) {
-            if (ptr->CacheMode != ECacheMode::TryKeepInMemory && !skipPageType(ptr->Type)) {
+            if (ptr->CacheMode != ECacheMode::TryKeepInMemory && collection.CanPreload(ptr->Type)) {
                 const ui64 pageSize = TPageTraits::GetSize(ptr.Get());
                 AliveInMemoryBytes += pageSize;
                 if (ptr->State == PageStateLoaded) {
@@ -1680,7 +1698,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
         for (const auto& pageId : xrange(pageCollection->MetaPages())) {
             auto type = static_cast<NTable::NPage::EPage>(pageCollection->Page(pageId).Type);
             hasSkippedPages |= type == NTable::NPage::EPage::Skip;
-            if (skipPageType(type)) {
+            if (!collection.CanPreload(type)) {
                 continue;
             }
 
@@ -1697,7 +1715,9 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
             // A Skip entry can hide even one page, when Total() still equals MetaPages().
             for (const auto& ptr : collection.PageSet) {
                 auto* page = ptr.Get();
-                if (page->CacheMode != ECacheMode::TryKeepInMemory && !skipPageType(page->Type)) {
+                if (page->CacheMode != ECacheMode::TryKeepInMemory
+                    && collection.CanPreload(page->Type))
+                {
                     processPage(page);
                 }
             }

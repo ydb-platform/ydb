@@ -118,12 +118,7 @@ struct TPageCollectionMock : public IPageCollection {
         return MetadataBuffer;
     }
 
-    bool SkipBTreeIndexV1Shadow() const noexcept override {
-        return SkipV1Shadow;
-    }
-
     TVector<NTable::NPage::EPage> PageTypes;
-    bool SkipV1Shadow = false;
 
 private:
     TLogoBlobID Id;
@@ -2995,73 +2990,54 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         config.SetMemoryLimit(2 * PAGE_TOTAL_SIZE);
         config.SetInMemoryInFlyLimit(0);
         TSharedPageCacheMock sharedCache(config);
-        auto collection = MakeIntrusive<TPageCollectionMock>(1ul, 1u);
-        collection->PageTypes = { EPage::BTreeIndex };
-        collection->SkipV1Shadow = true;
-        sharedCache.Collection1 = collection;
+        auto collection = MakeIntrusive<TPageCollectionMock>(1ul, 2u);
+        collection->PageTypes = { EPage::BTreeIndex, EPage::Skip };
         const auto shadow = _P(0, EPage::BTreeIndex);
 
         sharedCache.Request(sharedCache.Sender1, collection, { shadow });
-        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection1, { shadow } } });
-        sharedCache.Provide(collection, { shadow });
-        sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection1, { _P(0) } } });
+        sharedCache.CheckFetches({ TFetch{ 10, collection, { shadow } } });
+        sharedCache.Provide(collection, { shadow }, NO_QUEUE_COOKIE);
+        sharedCache.CheckResults({ TFetch{ 1, collection, { _P(0) } } });
 
-        sharedCache.Attach(sharedCache.Sender1, collection, ECacheMode::TryKeepInMemory);
+        const TEvAttach::TBtreeSeed seed{
+            .IndexCollectionId = collection->Label(),
+            .DataCollectionId = sharedCache.Collection2->Label(),
+            .Root = _P(1, EPage::BTreeIndexV2),
+            .LevelCount = 1,
+        };
+        sharedCache.Attach(sharedCache.Sender1, collection, ECacheMode::TryKeepInMemory, { seed });
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->ActiveInMemoryBytes->Val(), 0);
 
-        // Both pages must fit in the regular tier: the shadow contributes no in-memory reservation.
+        // The V1 shadow and the second page both fit in the regular tier
         sharedCache.Request(sharedCache.Sender1, sharedCache.Collection2, { _P(0) });
         sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection2, { _P(0) } } });
-        sharedCache.Provide(sharedCache.Collection2, { _P(0) });
+        sharedCache.Provide(sharedCache.Collection2, { _P(0) }, NO_QUEUE_COOKIE);
         sharedCache.CheckResults({ TFetch{ 2, sharedCache.Collection2, { _P(0) } } });
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->ActivePages->Val(), 2);
 
-        // Leaving the mode while the regular shadow is still alive must not subtract its bytes.
         sharedCache.Attach(sharedCache.Sender1, collection, ECacheMode::Regular);
-        sharedCache.Attach(sharedCache.Sender1, collection, ECacheMode::TryKeepInMemory);
+        sharedCache.Attach(sharedCache.Sender1, collection, ECacheMode::TryKeepInMemory, { seed });
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->ActiveInMemoryBytes->Val(), 0);
         sharedCache.SetLimit(0);
         sharedCache.CheckFetches({});
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->ActivePages->Val(), 0);
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PassivePages->Val(), 0);
         sharedCache.Detach(sharedCache.Sender1, collection);
 
-        // After eviction, no stale reservation may steal capacity from another regular collection.
+        // After eviction, the empty in-memory collection must leave room for a regular page
         sharedCache.SetLimit(PAGE_TOTAL_SIZE);
         auto emptyCollection = MakeIntrusive<TPageCollectionMock>(3ul, 1u);
         emptyCollection->PageTypes = { EPage::Skip };
         sharedCache.Attach(sharedCache.Sender1, emptyCollection, ECacheMode::TryKeepInMemory);
         sharedCache.Request(sharedCache.Sender1, sharedCache.Collection2, { _P(1) });
         sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection2, { _P(1) } } });
-        sharedCache.Provide(sharedCache.Collection2, { _P(1) });
+        sharedCache.Provide(sharedCache.Collection2, { _P(1) }, NO_QUEUE_COOKIE);
         sharedCache.CheckResults({ TFetch{ 3, sharedCache.Collection2, { _P(1) } } });
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->ActivePages->Val(), 1);
     }
 
-    Y_UNIT_TEST(InMemory_SkipV1ShadowPages) {
-        // A dual-root part keeps a V1 shadow the readers do not use; moving the collection in memory must
-        // not spend the in-memory budget on it (nor on the pages the meta marks as excluded).
-        TSharedPageCacheMock sharedCache;
-        auto collection = MakeIntrusive<TPageCollectionMock>(1ul, 4u);
-        collection->PageTypes = {EPage::BTreeIndex, EPage::Skip, EPage::DataPage, EPage::DataPage};
-        collection->SkipV1Shadow = true;
-        sharedCache.Collection1 = collection;
-
-        sharedCache.Attach(sharedCache.Sender1, sharedCache.Collection1, ECacheMode::TryKeepInMemory);
-        sharedCache.CheckFetches({
-            TFetch{20, sharedCache.Collection1, {_P(2), _P(3)}}
-        });
-        sharedCache.Provide(sharedCache.Collection1, {_P(2), _P(3)}, TRY_KEEP_IN_MEMORY_PRELOAD_COOKIE);
-        sharedCache.CheckResults({
-            TFetch{0, sharedCache.Collection1, {_P(2), _P(3)}}
-        });
-        sharedCache.CheckFetches({});
-
-        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->ActivePages->Val(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->ActiveInMemoryBytes->Val(), 2 * PAGE_TOTAL_SIZE);
-    }
-
     Y_UNIT_TEST(InMemory_SkipExcludedPagesOnly) {
-        // Without the V1 shadow flag only the excluded pages are skipped: the V1 index is preloaded.
+        // The V1 index is eligible for preload because its page is not marked as excluded.
         TSharedPageCacheMock sharedCache;
         auto collection = MakeIntrusive<TPageCollectionMock>(1ul, 4u);
         collection->PageTypes = {EPage::BTreeIndex, EPage::Skip, EPage::DataPage, EPage::DataPage};
@@ -3079,6 +3055,131 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
 
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->ActivePages->Val(), 3);
         UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->ActiveInMemoryBytes->Val(), 3 * PAGE_TOTAL_SIZE);
+    }
+
+    Y_UNIT_TEST(InMemory_IndexAttachUsesSelectedTreeVersions) {
+        using EVersion = TEvAttach::TBtreeSeed::EVersion;
+        for (const bool needsV1 : { false, true }) {
+            TSharedPageCacheMock sharedCache;
+            auto index = MakeIntrusive<TPageCollectionMock>(1ul, 3u);
+            index->PageTypes = { EPage::BTreeIndex, EPage::Skip, EPage::DataPage };
+            sharedCache.Collection1 = index;
+
+            TVector<TEvAttach::TBtreeSeed> seeds{ {
+                .IndexCollectionId = index->Label(),
+                .DataCollectionId = sharedCache.Collection2->Label(),
+                .Root = _P(1, EPage::BTreeIndexV2),
+                .LevelCount = 1,
+            } };
+            TVector<TPageLocation> expected{ _P(2) };
+            if (needsV1) {
+                auto v1 = seeds.front();
+                v1.Root = _P(0, EPage::BTreeIndex);
+                v1.Version = EVersion::V1;
+                seeds.push_back(v1);
+                expected.insert(expected.begin(), _P(0));
+            }
+
+            // The data collection has not attached or registered the walk yet.
+            sharedCache.Attach(
+                sharedCache.Sender1, index, ECacheMode::TryKeepInMemory, std::move(seeds));
+            sharedCache.CheckFetches({ TFetch{ expected.size() * 10, index, expected } });
+            sharedCache.Provide(index, expected, TRY_KEEP_IN_MEMORY_PRELOAD_COOKIE);
+            sharedCache.CheckResults({ TFetch{ 0, index, expected } });
+            sharedCache.CheckFetches({});
+            UNIT_ASSERT_VALUES_EQUAL(
+                sharedCache.Counters->ActiveInMemoryBytes->Val(),
+                expected.size() * PAGE_TOTAL_SIZE);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(InMemory_CancelledIndexReadRequeuesOnlySelectedVersion, NeedsV1) {
+        struct TTypedIndexCollection : TPageCollectionMock {
+            using TPageCollectionMock::TPageCollectionMock;
+
+            TPageLocation GetLocation(ui32 pageId) const override {
+                return _P(pageId, static_cast<EPage>(Page(pageId).Type));
+            }
+        };
+
+        auto config = TSharedPageCacheMock::DefaultConfig();
+        config.SetAsyncQueueInFlyLimit(0);
+        config.SetInMemoryInFlyLimit(PAGE_TOTAL_SIZE - 1);
+        TSharedPageCacheMock sharedCache(config);
+        auto index = MakeIntrusive<TTypedIndexCollection>(1ul, 2u);
+        index->PageTypes = { EPage::BTreeIndex, EPage::Skip };
+        const auto location = index->GetLocation(0);
+
+        sharedCache.Request(
+            sharedCache.Sender2, sharedCache.Collection2, { _P(0) }, EPriority::Bkgr);
+        sharedCache.CheckFetches({ TFetch{ 10, sharedCache.Collection2, { _P(0) } } });
+
+        using EVersion = TEvAttach::TBtreeSeed::EVersion;
+        TEvAttach::TBtreeSeed seed{
+            .IndexCollectionId = index->Label(),
+            .DataCollectionId = sharedCache.Collection2->Label(),
+            .Root = NeedsV1 ? location : _P(1, EPage::BTreeIndexV2),
+            .LevelCount = 1,
+            .Version = NeedsV1 ? EVersion::V1 : EVersion::V2,
+        };
+        sharedCache.Attach(sharedCache.Sender1, index, ECacheMode::TryKeepInMemory, { seed });
+        sharedCache.Request(sharedCache.Sender2, index, { location }, EPriority::Bkgr);
+        sharedCache.CheckFetches({});
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PendingRequests->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->LoadInFlyPages->Val(), 1);
+
+        sharedCache.Detach(sharedCache.Sender2, index);
+        sharedCache.CheckResults({ TFetch{ 2, index, {} } }, NKikimrProto::RACE);
+        sharedCache.Provide(sharedCache.Collection2, { _P(0) }, ASYNC_QUEUE_COOKIE);
+        sharedCache.CheckResults({ TFetch{ 1, sharedCache.Collection2, { _P(0) } } });
+        sharedCache.CheckFetches({});
+
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableSharedCacheConfig()->CopyFrom(config);
+        appConfig.MutableSharedCacheConfig()->SetInMemoryInFlyLimit(PAGE_TOTAL_SIZE);
+        sharedCache.UpdateConfig(appConfig);
+        if (NeedsV1) {
+            sharedCache.CheckFetches({ TFetch{ 10, index, { location } } });
+            sharedCache.Provide(index, { location }, TRY_KEEP_IN_MEMORY_PRELOAD_COOKIE);
+            sharedCache.CheckResults({ TFetch{ 0, index, { location } } });
+        }
+        sharedCache.CheckFetches({});
+    }
+
+    Y_UNIT_TEST(InMemory_EvictedV1ReadIsPreloadedForExistingOwners) {
+        TSharedPageCacheMock sharedCache;
+        auto index = MakeIntrusive<TPageCollectionMock>(1ul, 2u);
+        index->PageTypes = { EPage::BTreeIndex, EPage::Skip };
+        const auto v1Root = _P(0, EPage::BTreeIndex);
+
+        const TEvAttach::TBtreeSeed v2{
+            .IndexCollectionId = index->Label(),
+            .DataCollectionId = sharedCache.Collection2->Label(),
+            .Root = _P(1, EPage::BTreeIndexV2),
+            .LevelCount = 1,
+        };
+        auto v1 = v2;
+        v1.Root = v1Root;
+        v1.Version = TEvAttach::TBtreeSeed::EVersion::V1;
+
+        sharedCache.Attach(sharedCache.Sender1, index, ECacheMode::TryKeepInMemory, { v2 });
+        sharedCache.Attach(sharedCache.Sender2, index, ECacheMode::TryKeepInMemory, { v1 });
+        sharedCache.CheckFetches({});
+
+        sharedCache.Request(sharedCache.Sender2, index, { v1Root });
+        sharedCache.CheckFetches({ TFetch{ 10, index, { v1Root } } });
+        sharedCache.Provide(index, { v1Root }, NO_QUEUE_COOKIE);
+        sharedCache.CheckResults({ TFetch{ 1, index, { _P(0) } } });
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->ActiveInMemoryBytes->Val(), PAGE_TOTAL_SIZE);
+
+        sharedCache.SetLimit(0).Wakeup();
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->ActivePages->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->PassivePages->Val(), 0);
+        sharedCache.SetLimit(DefaultMemoryLimit);
+        sharedCache.CheckFetches({ TFetch{ 10, index, { v1Root } } });
+        sharedCache.Provide(index, { v1Root }, TRY_KEEP_IN_MEMORY_PRELOAD_COOKIE);
+        sharedCache.CheckResults({ TFetch{ 0, index, { _P(0) } }, TFetch{ 0, index, { _P(0) } } });
+        UNIT_ASSERT_VALUES_EQUAL(sharedCache.Counters->ActiveInMemoryBytes->Val(), PAGE_TOTAL_SIZE);
     }
 
     Y_UNIT_TEST(ConfigUpdate_PartialBootstrapPreservesBootstrapSharedCacheConfig) {

@@ -454,9 +454,9 @@ namespace {
     struct TLoadStats {
         ui32 Fetches = 0;
         TSet<ui32> FetchedSlots;
+        TSet<EPage> FetchedTypes;
         ui32 CreatedParts = 0;
         ui32 SavedReplies = 0;
-        TMap<ui32, TVector<bool>> IndexSelections;
     };
 
     class TTrackedLoaderEnv : public NTable::TLoader::TLoaderEnv {
@@ -474,11 +474,6 @@ namespace {
         void Save(NActors::IEventBase& event) override {
             ++Stats.SavedReplies;
             TLoaderEnv::Save(event);
-        }
-
-        void SetSkipBTreeIndexV1Shadow(ui32 slot, bool skip) override {
-            Stats.IndexSelections[slot].push_back(skip);
-            TLoaderEnv::SetSkipBTreeIndexV1Shadow(slot, skip);
         }
 
     private:
@@ -537,6 +532,7 @@ namespace {
 
             TVector<NSharedCache::TEvResult::TLoaded> loaded;
             for (const auto& location : fetch.Pages) {
+                stats.FetchedTypes.insert(location.Type);
                 auto* data = pages[slot].FindPtr(location.Offset);
                 UNIT_ASSERT_C(data, "Fetch of an unknown page " << location << " of page collection " << slot);
                 loaded.emplace_back(location.Offset, location.Size, NSharedCache::TSharedPageRef::MakePrivate(*data));
@@ -631,13 +627,11 @@ Y_UNIT_TEST_SUITE(TPartLayoutLoader) {
             raw.push_back(packet.Meta.Raw);
         }
         components.PageCollectionComponents[1].RawMeta = raw[1];
-        written[0].PageCollection->SetSkipBTreeIndexV1Shadow(true);
         auto environment = MakeHolder<NTable::TLoader::TLoaderEnv>(std::move(collections));
         THost host;
         const TMetadataLoadContext context(host, nullptr, {}, 19, NTabletFlatExecutor::NBlockIO::EPriority::Fast);
         NTable::TLoader loader(std::move(environment), std::move(components));
         UNIT_ASSERT(loader.BeginMetadata(context));
-        UNIT_ASSERT(written[0].PageCollection->SkipBTreeIndexV1Shadow());
         const auto requested = host.Slots;
         UNIT_ASSERT_VALUES_EQUAL(requested.size(), written.size() - 2);
         for (ui32 index = 0; index < requested.size(); ++index) {
@@ -661,7 +655,7 @@ Y_UNIT_TEST_SUITE(TPartLayoutLoader) {
         UNIT_ASSERT(loader.SaveMetadata(2, raw[2]) == EMetadataLoadResult::Ignored);
     }
 
-    Y_UNIT_TEST(MetadataRootCallbackAppliesSelectionToLaterSlots) {
+    Y_UNIT_TEST(MetadataRootCallbackPreparesLaterCollections) {
         struct THost {
             void LoadRawMetadata(ui32, const NPageCollection::TLargeGlobId&) {
                 UNIT_FAIL("This metadata policy uses prepared descriptors");
@@ -691,35 +685,25 @@ Y_UNIT_TEST_SUITE(TPartLayoutLoader) {
             EMetadataLoadResult AcceptMetadata(ui32 slot, const NTabletFlatExecutor::TPageCacheMetadataResult&,
                 NActors::IEventBase&, const TMetadataLoadContext&, TFunctionRef<bool()> prepareRoot) override {
                 PrepareCollection(slot, Ready, false);
-                GetCollection(slot)->SetSkipBTreeIndexV1Shadow(true);
                 UNIT_ASSERT(prepareRoot() == Outer);
                 return EMetadataLoadResult::Pending;
             }
 
-            void SetSkipBTreeIndexV1Shadow(ui32 slot, bool skip) override {
-                PreviousSelections.emplace_back(slot, GetCollection(slot)->SkipBTreeIndexV1Shadow());
-                TLoaderEnv::SetSkipBTreeIndexV1Shadow(slot, skip);
-            }
-
             bool Outer = false;
             TPageCollectionComponents Ready;
-            TVector<std::pair<ui32, bool>> PreviousSelections;
         };
 
         const auto bundlePart = WriteBundlePart(SeparateLayouts.front(), EIndex::V2WithV1Shadow);
-        TLoadStats baselineStats;
-        const auto baseline = LoadBundlePart(bundlePart, false, false, baselineStats);
-        UNIT_ASSERT(baseline);
         const auto& written = bundlePart.Result.PageCollections;
         const auto& packet = *CheckedCast<const NPageCollection::TPageCollection*>(written[1].PageCollection.Get());
-        const bool expectedSelection = packet.SkipBTreeIndexV1Shadow();
         TVector<TIntrusivePtr<NTable::TLoader::TPageCollection>> collections(written.size());
         collections[0] = MakeIntrusive<NTable::TLoader::TPageCollection>(written[0].PageCollection);
-        written[0].PageCollection->SetSkipBTreeIndexV1Shadow(true);
-        auto environment = MakeHolder<TMetadataEnv>(std::move(collections), TPageCollectionComponents{
-                                                                                .LargeGlobId = packet.LargeGlobId,
-                                                                                .RawMeta = packet.Meta.Raw,
-                                                                            });
+        auto environment = MakeHolder<TMetadataEnv>(
+            std::move(collections),
+            TPageCollectionComponents{
+                .LargeGlobId = packet.LargeGlobId,
+                .RawMeta = packet.Meta.Raw,
+            });
         auto* metadata = environment.Get();
         TPartComponents components{
             .PageCollectionComponents = TVector<TPageCollectionComponents>(written.size()),
@@ -730,16 +714,11 @@ Y_UNIT_TEST_SUITE(TPartLayoutLoader) {
         NTable::TLoader loader(std::move(environment), std::move(components));
         loader.BeginMetadata(context);
         UNIT_ASSERT(metadata->Outer);
-        UNIT_ASSERT(!metadata->GetCollection(0)->SkipBTreeIndexV1Shadow());
-        UNIT_ASSERT_VALUES_EQUAL(metadata->PreviousSelections.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(metadata->PreviousSelections.front().first, 0);
-        UNIT_ASSERT(metadata->PreviousSelections.front().second);
+        UNIT_ASSERT(metadata->GetCollection(0) == written[0].PageCollection);
         TEvents::TEvWakeup event;
         const NTabletFlatExecutor::TPageCacheMetadataResult result;
         UNIT_ASSERT(loader.AcceptMetadata(1, result, event, context) == EMetadataLoadResult::Pending);
-        UNIT_ASSERT(metadata->GetCollection(1)->SkipBTreeIndexV1Shadow() == expectedSelection);
-        UNIT_ASSERT_VALUES_EQUAL(metadata->PreviousSelections.back().first, 1);
-        UNIT_ASSERT(metadata->PreviousSelections.back().second);
+        UNIT_ASSERT(metadata->GetCollection(1)->Label() == written[1].PageCollection->Label());
     }
 
     Y_UNIT_TEST(PrepareRootBeforeOtherCollectionsArrive) {
@@ -793,21 +772,16 @@ Y_UNIT_TEST_SUITE(TPartLayoutLoader) {
         const auto& layout = SeparateLayouts.front();
         const auto bundlePart = WriteBundlePart(layout, EIndex::V2WithV1Shadow);
         TLoadStats stats;
-        const auto part = LoadBundlePart(bundlePart, true, false, stats, 0, {}, true, true);
+        const auto part = LoadBundlePart(bundlePart, true, true, stats, 0, {}, true, true);
         CheckLoadedPart(bundlePart, part, layout, "injected loader environment");
         UNIT_ASSERT_VALUES_EQUAL(stats.CreatedParts, 1);
         UNIT_ASSERT(stats.Fetches > 0);
         UNIT_ASSERT_VALUES_EQUAL(stats.SavedReplies, stats.Fetches);
-        const auto* store = part.As<NTable::TPartStore>();
-        UNIT_ASSERT_VALUES_EQUAL(stats.IndexSelections.size(), store->Slots.SlotsCount());
-        bool skipped = false;
-        for (ui32 slot : xrange(store->Slots.SlotsCount())) {
-            const auto& selections = stats.IndexSelections.at(slot);
-            UNIT_ASSERT_VALUES_EQUAL(selections.size(), 1);
-            UNIT_ASSERT(selections.front() == store->GetPageCollection(slot)->SkipBTreeIndexV1Shadow());
-            skipped |= selections.front();
-        }
-        UNIT_ASSERT(skipped);
+        UNIT_ASSERT(!stats.FetchedTypes.contains(EPage::BTreeIndex));
+        const auto& meta = part->IndexPages.GetBTree(NPage::TGroupId(0));
+        UNIT_ASSERT(meta.HasBothRootsOnDisk());
+        UNIT_ASSERT(meta.HasRootV2());
+        UNIT_ASSERT(!meta.HasRootV1());
     }
 
     Y_UNIT_TEST(Load) {

@@ -88,6 +88,53 @@ THolder<TActorSystemSetup> GetActorSystemSetup(TBasicExecutorPool* pool)
 
 Y_UNIT_TEST_SUITE(BasicExecutorPool) {
 
+    Y_UNIT_TEST(SleepAndWakeWithDelayedActivationCredit) {
+        class TDelayedCreditPool : public TBasicExecutorPool {
+        public:
+            explicit TDelayedCreditPool(ui32 threads)
+                : TBasicExecutorPool(0, threads, 0)
+            {
+                // ScheduleActivationExRingQueue publishes the item before incrementing
+                // Semaphore. Model a consumed item whose producer has not yet
+                // published that credit, while other producers continue sending.
+                AtomicDecrement(Semaphore);
+            }
+
+            void PublishDelayedCredit() {
+                AtomicIncrement(Semaphore);
+            }
+        };
+
+        for (ui32 threads : {1u, 2u, 3u}) {
+            auto* pool = new TDelayedCreditPool(threads);
+            auto setup = GetActorSystemSetup(pool);
+            TActorSystem actorSystem(setup);
+            actorSystem.Start();
+
+            auto* actor = new TTestSenderActor();
+            auto actorId = actorSystem.Register(actor);
+            for (ui32 iteration = 0; iteration < 3; ++iteration) {
+                auto deadline = TInstant::Now() + TDuration::Seconds(5);
+                while (pool->GetSemaphore().CurrentSleepThreadCount != static_cast<i16>(threads)) {
+                    UNIT_ASSERT_C(TInstant::Now() < deadline,
+                        "Workers do not sleep with a pending activation credit");
+                    Sleep(TDuration::MilliSeconds(1));
+                }
+                UNIT_ASSERT_VALUES_EQUAL(pool->GetSemaphore().OldSemaphore, -1);
+
+                actor->Start(actorId, 1);
+                actorSystem.Send(actorId, new TEvMsg());
+                deadline = TInstant::Now() + TDuration::Seconds(5);
+                while (actor->GetCounter()) {
+                    UNIT_ASSERT_C(TInstant::Now() < deadline,
+                        "A new activation did not wake a worker with a pending credit");
+                    Sleep(TDuration::MilliSeconds(1));
+                }
+            }
+            pool->PublishDelayedCredit();
+        }
+    }
+
     Y_UNIT_TEST(CheckCompleteOne) {
         const size_t size = 4;
         const size_t msgCount = 1e4;

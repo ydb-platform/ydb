@@ -74,7 +74,10 @@ public:
         }
 
         NIceDb::TNiceDb db(txc.DB);
-        if (!Ev->Get()->IsSuccess() && Self->FindSchemaObject(*Replication, *target)) {
+        // A replication DROP removes the target whatever happened to its destination, as without schema sync.
+        if (!Ev->Get()->IsSuccess() && Replication->GetState() != TReplication::EState::Removing
+            && Self->FindSchemaObject(*Replication, *target))
+        {
             // The destination may still be there: keep the target, and with it the path, for a later round to retry.
             target->SetDstState(TReplication::EDstState::Error);
             target->SetIssue(TStringBuilder() << "Drop dst error: "
@@ -82,6 +85,13 @@ public:
             db.Table<Schema::Targets>().Key(rid, tid).Update(
                 NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
                 NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
+            if (Replication->GetDesiredState() == TReplication::EState::Done) {
+                // No round runs under DONE: fail it rather than finish with the destination left; a DONE retry retries.
+                Self->SetReplicationError(*Replication, *target);
+                db.Table<Schema::Replications>().Key(rid).Update(
+                    NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
+                    NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue()));
+            }
             return true;
         }
         if (target->GetKind() == TReplication::ETargetKind::Topic && !Ev->Get()->IsSuccess()) {
@@ -164,11 +174,9 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
             ++it;
         }
     }
-    if (const auto* target = replication.FindTarget(targetId); target->GetKind() == TReplication::ETargetKind::Table) {
-        replication.GetSchemaSync().NotReplicatedIndexes.erase(target->GetSrcPath());
-    }
     if (auto* object = FindSchemaObject(replication, *replication.FindTarget(targetId)); object && object->TargetId == targetId) {
         object->TargetId = 0;
+        object->NotReplicatedIndexes.clear();
         if (object->State == ESchemaObjectState::Dropping) {
             EraseSchemaObject(db, rid, object->Id);
             replication.GetSchemaSync().Objects.erase(object->Id);

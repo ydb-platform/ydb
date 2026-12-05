@@ -85,6 +85,23 @@ ui32 TargetDstState(TSchemaSyncEnv& env, ui64 rid, ui64 tid) {
     return row.GetOptional().GetStruct(0).GetOptional().GetUint32();
 }
 
+// Drops the source table and fails its destination drop until the target is left in Error.
+void FailDstDrop(TSchemaSyncEnv& env, ui64 rid, ui64 tid) {
+    env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
+    const auto deadline = TInstant::Now() + TDuration::Seconds(60);
+    for (ui32 i = 0;; ++i) {
+        ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
+            new TEvPrivate::TEvDropStreamResult(rid, tid, NYdb::TStatus(NYdb::EStatus::SUCCESS, {})));
+        ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
+            new TEvPrivate::TEvDropDstResult(rid, tid, NKikimrScheme::StatusSchemeError, "injected"));
+        if (i % 20 == 0 && TargetDstState(env, rid, tid) == static_cast<ui32>(TReplication::EDstState::Error)) {
+            return;
+        }
+        UNIT_ASSERT_C(TInstant::Now() < deadline, "Timed out waiting for target in error");
+        Sleep(TDuration::MilliSeconds(5));
+    }
+}
+
 bool IsDropping(TSchemaSyncEnv& env) {
     const auto desc = env.Describe();
     for (const auto& object : desc.GetSchemaSync().GetObjects()) {
@@ -300,6 +317,52 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
 
         env.RebootController();
         UNIT_ASSERT_C(env.Describe().GetState().HasPaused(), env.Describe().ShortDebugString());
+    }
+
+    // No round runs under DONE: DONE itself retries the failed destination drop and waits for it.
+    Y_UNIT_TEST(DoneRetriesFailedDstDrop) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT, CreateKeep});
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 2 && DstExists(env, "/Root/dst/t"); }, "targets");
+        const auto rid = env.GetReplicationId();
+        const auto tid = TargetId(env.Describe(), "/Root/dst/t");
+        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(3);
+        // The real drop may still win the race: then the retry finds no path, which is a success too.
+        FailDstDrop(env, rid, tid);
+
+        env.Exec(env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
+            << "` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
+        env.WaitFor([&] { return env.Describe().GetState().HasDone(); }, "done");
+        const auto desc = env.Describe();
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 1, desc.ShortDebugString());
+        UNIT_ASSERT(!DstExists(env, "/Root/dst/t"));
+        UNIT_ASSERT(DstExists(env, "/Root/dst/keep"));
+    }
+
+    // A replication DROP CASCADE does not wait for a round to retry a failed destination drop.
+    Y_UNIT_TEST(DropCascadeAfterFailedDstDrop) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT, CreateKeep});
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 2 && DstExists(env, "/Root/dst/t"); }, "targets");
+        const auto rid = env.GetReplicationId();
+        const auto tid = TargetId(env.Describe(), "/Root/dst/t");
+        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(3);
+        FailDstDrop(env, rid, tid);
+
+        auto& runtime = env.Destination.GetRuntime();
+        const auto edge = runtime.AllocateEdgeActor();
+        auto drop = MakeHolder<TEvController::TEvDropReplication>();
+        env.ReplicationPathId.ToProto(drop->Record.MutablePathId());
+        drop->Record.SetCascade(true);
+        ForwardToTablet(runtime, env.ControllerId, edge, drop.Release());
+        // Fail the drop under DROP too: the target must go anyway.
+        for (ui32 i = 0; i < 100; ++i) {
+            ForwardToTablet(runtime, env.ControllerId, env.Destination.GetSender(),
+                new TEvPrivate::TEvDropDstResult(rid, tid, NKikimrScheme::StatusSchemeError, "injected"));
+            Sleep(TDuration::MilliSeconds(5));
+        }
+        auto result = runtime.GrabEdgeEvent<TEvController::TEvDropReplicationResult>(edge, TDuration::Seconds(60));
+        UNIT_ASSERT_C(result, "Timed out waiting for the replication drop");
+        UNIT_ASSERT_C(result->Get()->Record.GetStatus() == NKikimrReplication::TEvDropReplicationResult::SUCCESS,
+            result->Get()->Record.ShortDebugString());
     }
 
     Y_UNIT_TEST(RemovalErasesBarrierBeforeDstDrop) {

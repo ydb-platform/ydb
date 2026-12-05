@@ -1,6 +1,7 @@
 #include "helpers.h"
 
 #include <util/generic/algorithm.h>
+#include <util/generic/size_literals.h>
 #include <util/string/cast.h>
 
 namespace NReplicationTest::NKeyRange {
@@ -50,6 +51,33 @@ std::optional<TTableSummary> TryReadReplicaSummary(MainTestCase& testCase, size_
         return std::nullopt;
     }
     return ParseSummary(result, testCase.TableName, rowsPerTransaction);
+}
+
+void WaitStreamCreatorTopicSettings(MainTestCase& testCase, const TString& topicPath) {
+    for (size_t attempt = 0; attempt < 60; ++attempt) {
+        auto result = testCase.TopicClient.DescribeTopic(topicPath).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToOneLineString());
+        if (result.GetTopicDescription().GetPartitionWriteSpeedBytesPerSecond() == 10_MB) {
+            return;
+        }
+        Sleep(TDuration::Seconds(1));
+    }
+    UNIT_FAIL("Replication has not configured the changefeed topic");
+}
+
+void AllowSingleTopicSplitUnderLightLoad(MainTestCase& testCase, const TString& topicPath) {
+    WaitStreamCreatorTopicSettings(testCase, topicPath);
+    NYdb::NTopic::TAlterTopicSettings settings;
+    settings
+        .BeginAlterPartitioningSettings()
+            .MaxActivePartitions(2)
+            .BeginAlterAutoPartitioningSettings()
+                .UpUtilizationPercent(1)
+                .StabilizationWindow(TDuration::Seconds(5))
+            .EndAlterAutoPartitioningSettings()
+        .EndAlterTopicPartitioningSettings();
+    const auto result = testCase.TopicClient.AlterTopic(topicPath, settings).ExtractValueSync();
+    UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToOneLineString());
 }
 
 }
@@ -139,6 +167,7 @@ size_t LoadUntilSplits(
     MainTestCase& testCase, const TString& topicPath, size_t rowsPerTransaction, ESourceTable sourceTable)
 {
     constexpr size_t maxTransactions = 600;
+    AllowSingleTopicSplitUnderLightLoad(testCase, topicPath);
     bool tableSplit = sourceTable == ESourceTable::SingleShard;
     for (size_t transactions = 0;; ++transactions) {
         const bool topicSplit = CountActivePartitions(testCase, topicPath) > 1;

@@ -26,6 +26,7 @@
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/hash_set.h>
 #include <util/generic/scope.h>
 #include <util/string/builder.h>
 #include <util/string/join.h>
@@ -1557,16 +1558,17 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
         UNIT_ASSERT_VALUES_EQUAL(description->Get()->Record.TargetsSize(), 2);
         const auto first = description->Get()->Record.GetTargets(0);
         const auto second = description->Get()->Record.GetTargets(1);
-        ui32 requests = 0;
+        UNIT_ASSERT_UNEQUAL(first.GetId(), second.GetId());
+        const THashSet<ui64> expected{first.GetId(), second.GetId()};
+        auto pendingRequests = expected;
         auto observer = runtime.AddObserver<TEvYdbProxy::TEvDescribeTableRequest>(
             [&](TEvYdbProxy::TEvDescribeTableRequest::TPtr& ev) {
                 const auto activity = runtime.FindActor(ev->Sender)->GetActivityType();
                 if (activity != NKikimrServices::TActivity::REPLICATION_CONTROLLER_TARGET_DESCRIBER) {
                     return;
                 }
-                ++requests;
+                UNIT_ASSERT_C(pendingRequests.erase(ev->Cookie), "Unexpected target cookie " << ev->Cookie);
                 const bool isFirst = ev->Cookie == first.GetId();
-                UNIT_ASSERT(isFirst || ev->Cookie == second.GetId());
                 if (isFirst || replyFromBothTables) {
                     Ydb::Table::DescribeTableResult table;
                     auto& stream = *table.add_changefeeds();
@@ -1591,16 +1593,19 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
             env.GetSender(),
             TDuration::Seconds(6));
         UNIT_ASSERT(result);
-        UNIT_ASSERT_VALUES_EQUAL(requests, 2);
+        UNIT_ASSERT(pendingRequests.empty());
         UNIT_ASSERT(result->Get()->Record.GetStatus() == NKikimrReplication::TEvDescribeReplicationResult::SUCCESS);
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.TargetsSize(), 2);
+        auto pendingTargets = expected;
         for (const auto& target : result->Get()->Record.GetTargets()) {
+            UNIT_ASSERT_C(pendingTargets.erase(target.GetId()), "Unexpected target ID " << target.GetId());
             const bool isFirst = target.GetId() == first.GetId();
             UNIT_ASSERT_VALUES_EQUAL(target.HasInitialScanProgress(), isFirst || replyFromBothTables);
             if (target.HasInitialScanProgress()) {
                 UNIT_ASSERT_VALUES_EQUAL(target.GetInitialScanProgress(), isFirst ? 25 : 50);
             }
         }
+        UNIT_ASSERT(pendingTargets.empty());
         const auto& state = result->Get()->Record.GetState();
         UNIT_ASSERT(state.HasStandBy());
         UNIT_ASSERT_VALUES_EQUAL(state.GetStandBy().HasInitialScanProgress(), replyFromBothTables);

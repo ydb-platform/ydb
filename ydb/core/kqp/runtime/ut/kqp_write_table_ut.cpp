@@ -63,7 +63,6 @@ public:
             std::move(keyColumns),
             std::move(inputColumns),
             /* defaultColumnsCount */ 0,
-            /* priority */ 0,
             /* mvccSnapshot */ std::nullopt);
 
         auto batcher = CreateRowsBatcher(/* columnsCount */ 2, Alloc);
@@ -164,7 +163,7 @@ Y_UNIT_TEST_SUITE(KqpWriteTable) {
                 keyColumns.front(), MakeColumn("value", 2, NScheme::NTypeIds::String)};
             Controller->Open(0, TTableId(1, 2),
                 NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT,
-                std::move(keyColumns), std::move(inputColumns), 0, 0, std::nullopt);
+                std::move(keyColumns), std::move(inputColumns), 0, std::nullopt);
 
             auto batcher = CreateRowsBatcher(2, Alloc);
             batcher->AddCell(TCell::Make(ui64(10)));
@@ -317,8 +316,21 @@ Y_UNIT_TEST_SUITE(KqpWriteTable) {
         WriteRound(10, 100, 0, false);
         SetPartitions({{2, 50}, {3, std::nullopt}});
         Reroute();
+
+        // The same open token must route its next row using the new partitioning.
+        auto batcher = CreateRowsBatcher(2, Alloc);
+        batcher->AddCell(TCell::Make(ui64(60)));
+        batcher->AddCell(TCell::Make(ui64(600)));
+        batcher->AddRow();
+        Controller->Write(0, batcher->Flush());
+        Controller->Close(0);
+        Controller->FlushBuffers();
+
         Check(*Capture(2), 0, {1}, 1, {10});
-        Check(*Capture(3), 0, {1}, 1, {});
+        auto shard3 = Capture(3);
+        UNIT_ASSERT_VALUES_EQUAL(shard3->Record.OperationsSize(), 2);
+        Check(*shard3, 0, {1}, 1, {});
+        Check(*shard3, 1, {}, 1, {60});
     }
 
     Y_UNIT_TEST(ReturningResumesOneRowAtATime) {
@@ -359,6 +371,61 @@ Y_UNIT_TEST_SUITE(KqpWriteTable) {
         UNIT_ASSERT(IsSupersededWriteResult(7, std::nullopt));
     }
 
+    Y_UNIT_TEST_F(AccountedMemoryFollowsTokensThroughFlushAndAck, TShardedWriteControllerFixture) {
+        constexpr ui64 count = 128;
+        constexpr i64 rowBytes = 2 * sizeof(TCell); // WriteRound stores two inline Uint64 cells.
+        for (ui64 token = 0; token < count; ++token) {
+            WriteRound(token, token, token, /*flush=*/false);
+            UNIT_ASSERT_VALUES_EQUAL(Controller->GetMemory(), rowBytes * static_cast<i64>(token + 1));
+        }
+        for (ui64 token = 0; token < count; ++token) {
+            Controller->FlushBuffer(token);
+            Controller->Close(token);
+            UNIT_ASSERT_VALUES_EQUAL(Controller->GetMemory(), rowBytes * static_cast<i64>(count));
+        }
+        Controller->PrepareMessageMetadata(TestShardId);
+        const auto cookie = Controller->AllocateMessageCookie(TestShardId);
+        Controller->OnMessageSent(TestShardId, cookie);
+        const auto ack = Controller->OnMessageAcknowledged(TestShardId, cookie);
+        UNIT_ASSERT_VALUES_EQUAL(ack.DataSize, rowBytes * count);
+        UNIT_ASSERT_VALUES_EQUAL(Controller->GetMemory(), 0);
+        Controller->CleanupClosedTokens();
+        UNIT_ASSERT_VALUES_EQUAL(Controller->GetMemory(), 0);
+    }
+
+    Y_UNIT_TEST_F(ResolveDefersOnlyFailedShard, TAncestorsControllerFixture) {
+        SetPartitions({{1, 50}, {2, std::nullopt}});
+        WriteRound(10, 100, 0);
+        Check(*Capture(1), 0, {}, 1, {10});
+        const auto originalCookie = Controller->AllocateMessageCookie(1);
+        Controller->OnMessageSent(1, originalCookie);
+        Controller->DeferRetryUntilResolve(1);
+        Controller->ResetRetries(1, originalCookie);
+        const auto deferred = Controller->PrepareMessageMetadata(1);
+        UNIT_ASSERT(deferred.WaitingForResolve);
+        UNIT_ASSERT_VALUES_EQUAL(deferred.Cookie, originalCookie);
+        UNIT_ASSERT_VALUES_EQUAL(deferred.SendAttempts, 1);
+        UNIT_ASSERT(Controller->GetPendingShardIds().empty());
+
+        WriteRound(20, 200, 1);
+        WriteRound(60, 600, 2);
+        UNIT_ASSERT_VALUES_EQUAL(Controller->GetPendingShardIds(), TVector<ui64>{2});
+        Check(*Capture(2), 0, {}, 1, {60});
+        const auto secondShardCookie = Controller->AllocateMessageCookie(2);
+        Controller->OnMessageSent(2, secondShardCookie);
+        UNIT_ASSERT(Controller->OnMessageAcknowledged(2, secondShardCookie).IsShardEmpty);
+
+        UNIT_ASSERT(!Controller->OnMessageAcknowledged(1, originalCookie).IsShardEmpty);
+        UNIT_ASSERT(Controller->GetPendingShardIds().empty());
+        const auto waiting = Controller->PrepareMessageMetadata(1);
+        UNIT_ASSERT(waiting.WaitingForResolve);
+        UNIT_ASSERT_VALUES_EQUAL(waiting.OperationsCount, 0);
+
+        SetPartitions({{1, 50}, {2, std::nullopt}});
+        UNIT_ASSERT_VALUES_EQUAL(Controller->GetPendingShardIds(), TVector<ui64>{1});
+        Check(*Capture(1), 0, {}, 2, {20});
+    }
+
     Y_UNIT_TEST_F(LastAckAcrossShards, TShardedWriteControllerFixture) {
         auto partitions = MakeSingleShardPartitions();
         partitions.front().Range->EndKeyPrefix = TSerializedCellVec(TVector<TCell>{TCell::Make<ui64>(10)});
@@ -372,13 +439,19 @@ Y_UNIT_TEST_SUITE(KqpWriteTable) {
             Controller->OnMessageSent(id, cookie);
             return cookie;
         };
+        UNIT_ASSERT_VALUES_EQUAL(Controller->GetPendingShardIds().size(), 2);
         const auto first = send(TestShardId);
+        UNIT_ASSERT_VALUES_EQUAL(Controller->GetPendingShardIds(), TVector<ui64>{TestShardId + 1});
         const auto second = send(TestShardId + 1);
+        UNIT_ASSERT(Controller->GetPendingShardIds().empty());
+        const auto beforeAck = Controller->GetMemory();
         auto ack = Controller->OnMessageAcknowledged(TestShardId + 1, second);
         UNIT_ASSERT(ack.IsShardEmpty);
         UNIT_ASSERT(!ack.AllShardQueuesEmpty);
+        UNIT_ASSERT_VALUES_EQUAL(Controller->GetMemory(), beforeAck - static_cast<i64>(ack.DataSize));
         ack = Controller->OnMessageAcknowledged(TestShardId, first);
         UNIT_ASSERT(ack.AllShardQueuesEmpty);
+        UNIT_ASSERT_VALUES_EQUAL(Controller->GetMemory(), 0);
     }
 
     Y_UNIT_TEST_F(FreshCookieForEachMessage, TShardedWriteControllerFixture) {

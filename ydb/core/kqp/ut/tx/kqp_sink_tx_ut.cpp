@@ -34,7 +34,88 @@ using namespace NYdb;
 using namespace NYdb::NQuery;
 
 Y_UNIT_TEST_SUITE(KqpSinkTx) {
-    Y_UNIT_TEST_TWIN(FlushSendsNextWriteToSameShard, NewRbo) {
+    Y_UNIT_TEST(CommitPreservesUpsertOrderAcrossExecutors) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false)
+            .SetEnableForceImmediateEffectsExecution(false);
+        auto* config = settings.AppConfig.MutableTableServiceConfig();
+        config->SetEnableStreamWrite(true);
+        config->SetEnableIndexStreamWrite(true);
+        DisableRowTableDmlFallbacks(*config);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetQueryClient();
+        auto session = kikimr.RunCall([&] { return client.GetSession().GetValueSync().GetSession(); });
+        auto create = kikimr.RunCall([&] {
+            return session.ExecuteQuery("CREATE TABLE Items (Key Uint32 NOT NULL, V Uint32 NOT NULL, PRIMARY KEY (Key))",
+                TTxControl::NoTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+        auto tx = kikimr.RunCall([&] {
+            return session.BeginTransaction(TTxSettings::SerializableRW()).ExtractValueSync().GetTransaction();
+        });
+        size_t flushCount = 0;
+        auto flushObserver = kikimr.GetTestServer().GetRuntime()->AddObserver<TEvKqpBuffer::TEvFlush>(
+            [&](auto&) { ++flushCount; });
+        // Each executor assigns priority zero. The first and middle statements overwrite the same key.
+        for (ui32 i = 0; i < 129; ++i) {
+            auto params = TParamsBuilder().AddParam("$k").Uint32(i == 64 ? 0 : i).Build()
+                .AddParam("$v").Uint32(i).Build().Build();
+            auto write = kikimr.RunCall([&] {
+                return session.ExecuteQuery(R"(
+                    DECLARE $k AS Uint32;
+                    DECLARE $v AS Uint32;
+                    UPSERT INTO Items (Key, V) VALUES ($k, $v) RETURNING Key;
+                )", TTxControl::Tx(tx), params).ExtractValueSync();
+            });
+            UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
+        }
+        UNIT_ASSERT_VALUES_EQUAL(flushCount, 0);
+        auto commit = kikimr.RunCall([&] { return tx.Commit().ExtractValueSync(); });
+        UNIT_ASSERT_C(commit.IsSuccess(), commit.GetIssues().ToString());
+        auto read = kikimr.RunCall([&] {
+            return session.ExecuteQuery("SELECT V FROM Items WHERE Key = 0u", TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());
+        CompareYson("[[64u]]", FormatResultSetYson(read.GetResultSet(0)));
+    }
+
+    Y_UNIT_TEST(ZeroWriteAttemptsFailsDistributedPrepare) {
+        const auto previous = MakeIntrusive<TWriteActorSettings>(GetWriteActorSettings());
+        Y_DEFER { SetWriteActorSettings(previous); };
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false)
+            .SetEnableForceImmediateEffectsExecution(false);
+        auto* config = settings.AppConfig.MutableTableServiceConfig();
+        config->SetEnableStreamWrite(true);
+        config->SetEnableIndexStreamWrite(true);
+        config->MutableWriteActorSettings()->SetMaxWriteAttempts(0);
+        DisableRowTableDmlFallbacks(*config);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetQueryClient();
+        auto session = kikimr.RunCall([&] { return client.GetSession().GetValueSync().GetSession(); });
+        auto create = kikimr.RunCall([&] {
+            return session.ExecuteQuery(R"(
+                CREATE TABLE Items (Key Uint32 NOT NULL, PRIMARY KEY (Key))
+                    WITH (PARTITION_AT_KEYS = (10));
+            )", TTxControl::NoTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+
+        // Both shards have a queued message. Failure on the first send clears the controller.
+        auto write = kikimr.RunCall([&] {
+            return session.ExecuteQuery("UPSERT INTO Items (Key) VALUES (1u), (11u) RETURNING Key",
+                TTxControl::BeginTx(TTxSettings::SerializableRW())).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
+        auto tx = write.GetTransaction();
+        UNIT_ASSERT(tx);
+        auto commit = kikimr.RunCall([&] { return tx->Commit().ExtractValueSync(); });
+        UNIT_ASSERT_VALUES_EQUAL_C(commit.GetStatus(), EStatus::UNAVAILABLE, commit.GetIssues().ToString());
+        UNIT_ASSERT_C(commit.GetIssues().ToString().contains("Can't retry sending data to tablet during commit"),
+            commit.GetIssues().ToString());
+    }
+
+    enum class EAfterPendingWrite { Read, ImmediateCommit, DistributedCommit };
+
+    void CheckPendingShardWrite(bool newRbo, EAfterPendingWrite next) {
         // The runner updates process-wide writer settings. Restore them after its shutdown.
         const auto previousWriteSettings = MakeIntrusive<TWriteActorSettings>(GetWriteActorSettings());
         Y_DEFER {
@@ -46,7 +127,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
         auto* config = settings.AppConfig.MutableTableServiceConfig();
         config->SetEnableStreamWrite(true);
         config->SetEnableIndexStreamWrite(true);
-        config->SetEnableNewRBO(NewRbo);
+        config->SetEnableNewRBO(newRbo);
         DisableRowTableDmlFallbacks(*config);
         config->MutableWriteActorSettings()->SetInFlightMemoryLimitPerActorBytes(2 * sizeof(TCell));
         TKikimrRunner kikimr(settings);
@@ -94,17 +175,64 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
                 && ev->Get()->GetStatus() == NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED;
         });
 
-        // Two inline cells fill the buffer and send writes to both shards. Only the
-        // second shard releases its space, letting one more row queue behind the held ACK.
-        // RETURNING executes the effects without an explicit flush in SerializableRW.
+        // Two inline cells fill the buffer. RETURNING lets the statement finish
+        // in SerializableRW while the first shard's ordinary write ACK is held.
         auto first = kikimr.RunCall([&] {
-            return session.ExecuteQuery("UPSERT INTO Items (Key) VALUES (1u), (11u) RETURNING Key",
+            return session.ExecuteQuery(next == EAfterPendingWrite::ImmediateCommit
+                    ? "UPSERT INTO Items (Key) VALUES (1u), (2u) RETURNING Key"
+                    : "UPSERT INTO Items (Key) VALUES (1u), (11u) RETURNING Key",
                 TTxControl::BeginTx(TTxSettings::SerializableRW())).ExtractValueSync();
         });
         UNIT_ASSERT_C(first.IsSuccess(), first.GetIssues().ToString());
         auto tx = first.GetTransaction();
         UNIT_ASSERT(tx);
         runtime.WaitFor("first shard write acknowledgement", [&] { return acks.size() == 1; }, TDuration::Seconds(30));
+        if (next != EAfterPendingWrite::Read) {
+            const auto& held = acks.front()->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL(held.TxLocksSize(), 1);
+            const auto lockId = held.GetTxLocks(0).GetLockId();
+            size_t commitWrites = 0;
+            auto commitWritesObserver = runtime.AddObserver<TEvPipeCache::TEvForward>([&](auto& ev) {
+                const auto& forward = *ev->Get();
+                if (ev->Sender != writer || forward.Ev->Type() != TWrite::EventType) {
+                    return;
+                }
+                const auto& record = static_cast<const TWrite&>(*forward.Ev).Record;
+                if (record.GetLocks().GetOp() == NKikimrDataEvents::TKqpLocks::Commit) {
+                    ++commitWrites;
+                    if (forward.TabletId == firstShard) {
+                        UNIT_ASSERT_VALUES_EQUAL(record.GetLocks().LocksSize(), 1);
+                        UNIT_ASSERT_VALUES_EQUAL(record.GetLocks().GetLocks(0).GetLockId(), lockId);
+                        UNIT_ASSERT_VALUES_EQUAL(record.GetTxMode() == NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE,
+                            next == EAfterPendingWrite::ImmediateCommit);
+                    }
+                }
+            });
+            size_t commitRequests = 0;
+            auto commits = runtime.AddObserver<TEvKqpBuffer::TEvCommit>([&](auto&) { ++commitRequests; });
+            auto pending = kikimr.RunInThreadPool([&] { return tx->Commit().ExtractValueSync(); });
+            runtime.WaitFor("commit with an outstanding write", [&] { return commitRequests || pending.IsReady(); },
+                TDuration::Seconds(30));
+            UNIT_ASSERT_VALUES_EQUAL(commitRequests, 1);
+            runtime.SimulateSleep(TDuration::MilliSeconds(1));
+            UNIT_ASSERT(!pending.IsReady());
+            UNIT_ASSERT_VALUES_EQUAL(commitWrites, 0);
+            acks.Stop().Unblock();
+            auto result = runtime.WaitFuture(pending);
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(commitWrites, (next == EAfterPendingWrite::ImmediateCommit ? 1u : 2u));
+            auto read = kikimr.RunCall([&] {
+                return session.ExecuteQuery("SELECT Key FROM Items ORDER BY Key",
+                    TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+            });
+            UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());
+            CompareYson(next == EAfterPendingWrite::ImmediateCommit ? "[[1u];[2u]]" : "[[1u];[11u]]",
+                FormatResultSetYson(read.GetResultSet(0)));
+            return;
+        }
+
+        // Only the second shard has released its space, so another row can
+        // queue behind the held ACK before the read requests a flush.
         auto second = kikimr.RunCall([&] {
             return session.ExecuteQuery("UPSERT INTO Items (Key) VALUES (2u) RETURNING Key",
                 TTxControl::Tx(*tx)).ExtractValueSync();
@@ -138,6 +266,14 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
         UNIT_ASSERT_VALUES_EQUAL(reports, 1);
         auto commit = kikimr.RunCall([&] { return tx->Commit().ExtractValueSync(); });
         UNIT_ASSERT_C(commit.IsSuccess(), commit.GetIssues().ToString());
+    }
+
+    Y_UNIT_TEST_TWIN(FlushSendsNextWriteToSameShard, NewRbo) {
+        CheckPendingShardWrite(NewRbo, EAfterPendingWrite::Read);
+    }
+
+    Y_UNIT_TEST_TWIN(CommitWaitsForOutstandingWrite, Distributed) {
+        CheckPendingShardWrite(true, Distributed ? EAfterPendingWrite::DistributedCommit : EAfterPendingWrite::ImmediateCommit);
     }
 
     Y_UNIT_TEST_TWIN(DistributedPrepareRetriesOverloadedShard, NewRbo) {

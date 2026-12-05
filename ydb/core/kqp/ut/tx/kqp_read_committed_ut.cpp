@@ -302,11 +302,18 @@ Y_UNIT_TEST_SUITE(KqpReadCommitted) {
                     INDEX ByValue GLOBAL UNIQUE ON (Value), PRIMARY KEY (Key)))", TTxControl::NoTx());
         execute("CREATE TABLE B (Key Uint32 NOT NULL, PRIMARY KEY (Key))", TTxControl::NoTx());
 
-        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto& server = kikimr.GetTestServer();
+        auto& runtime = *server.GetRuntime();
+        const auto indexShards = GetTableShards(&server, runtime.AllocateEdgeActor(), "/Root/A/ByValue/indexImplTable");
+        UNIT_ASSERT_VALUES_EQUAL(indexShards.size(), 1);
+        size_t indexLockRequests = 0;
         TActorId lockActorA, lookupActorA;
         auto forwards = runtime.AddObserver<TEvPipeCache::TEvForward>([&](auto& ev) {
-            if (!lockActorA && ev->Get()->Ev->Type() == NEvents::TDataEvents::TEvLockRows::EventType) {
-                lockActorA = ev->Sender;
+            if (ev->Get()->Ev->Type() == NEvents::TDataEvents::TEvLockRows::EventType) {
+                indexLockRequests += ev->Get()->TabletId == indexShards.front();
+                if (!lockActorA) {
+                    lockActorA = ev->Sender;
+                }
             } else if (!lookupActorA && ev->Get()->Ev->Type() == TEvDataShard::TEvRead::EventType
                     && runtime.FindActorName(ev->Sender) == "KQP_BUFFER_LOOKUP_ACTOR") {
                 lookupActorA = ev->Sender;
@@ -334,6 +341,20 @@ Y_UNIT_TEST_SUITE(KqpReadCommitted) {
         UNIT_ASSERT_VALUES_EQUAL(lockUnlinks, 1);
         UNIT_ASSERT_VALUES_EQUAL(lookupUnlinks, 1);
         UNIT_ASSERT_VALUES_EQUAL(writes.at("/Root/A"), 1);
+        // The unique-index key is locked and inserted, but the lookup in the empty index reads no rows.
+        UNIT_ASSERT(indexLockRequests > 0);
+        UNIT_ASSERT(first.GetStats());
+        ui64 indexReads = 0, indexWrites = 0;
+        for (const auto& phase : first.GetStats()->GetQueryPhases()) {
+            for (const auto& table : phase.GetTableAccess()) {
+                if (table.GetName() == "/Root/A/ByValue/indexImplTable") {
+                    indexReads += table.GetReads().GetRows();
+                    indexWrites += table.GetUpdates().GetRows();
+                }
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(indexWrites, 1);
+        UNIT_ASSERT_VALUES_EQUAL(indexReads, 0);
         writes.clear();
 
         execute("UPSERT INTO B (Key) VALUES (1u)", TTxControl::Tx(*tx));

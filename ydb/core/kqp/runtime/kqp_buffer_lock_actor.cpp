@@ -1,4 +1,5 @@
 #include "kqp_buffer_lock_actor.h"
+
 #include "kqp_write_stats.h"
 #include <ydb/core/kqp/tracing/kqp_query_rendering.h>
 #include "kqp_buffer_lookup_actor.h"
@@ -13,6 +14,9 @@
 #include <ydb/library/wilson_ids/wilson.h>
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor_log.h>
 #include <yql/essentials/public/issue/yql_issue_message.h>
+
+#include <unordered_set>
+#include <utility>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPUTE
 
@@ -41,10 +45,9 @@ private:
     struct TLockState {
         std::unique_ptr<TKqpStreamLockWorker> Worker;
         ui64 LocksInflight = 0;
-        TVector<NKikimrDataEvents::TLock> CollectedLocks;
+        bool CollectRows = false;
         std::vector<std::pair<TOwnedCellVec, bool>> CollectedRows;
 
-        bool ResolvePending = false;
 
         bool IsAllLocksFinished() const {
             return LocksInflight == 0;
@@ -53,6 +56,7 @@ private:
 
     struct TShardState {
         bool HasPipe = false;
+        std::unordered_set<ui64> PendingRequests;
     };
 
     struct TRequestState {
@@ -126,9 +130,7 @@ public:
         if (!std::exchange(LinkedPipeCache, false)) {
             return;
         }
-        for (auto& [_, state] : ShardToState) {
-            state.HasPipe = false;
-        }
+        ShardToState = {};
         Send(PipeCacheId, new TEvPipeCache::TEvUnlink(0));
     }
 
@@ -205,18 +207,21 @@ public:
             ).second);
     }
 
-    void AddLockTask(ui64 cookie, const std::vector<TConstArrayRef<TCell>>& rows) override {
+    void AddLockTask(ui64 cookie, const std::vector<TConstArrayRef<TCell>>& rows, bool collectRows) override {
         auto& state = CookieToLockState.at(cookie);
         auto& worker = state.Worker;
 
-        YDB_LOG_ENSURE(state.LocksInflight == 0);
+        YDB_LOG_ENSURE(state.LocksInflight == 0 && state.CollectedRows.empty());
+        state.CollectRows = collectRows;
 
         for (const auto& row : rows) {
             worker->AddInputRow(row);
         }
 
         if (!Partitioning) {
-            state.ResolvePending = !worker->AllRowsProcessed();
+            if (!worker->AllRowsProcessed()) {
+                PendingResolves.insert(cookie);
+            }
             return;
         }
 
@@ -237,24 +242,26 @@ public:
         }
     }
 
-    bool HasResult(ui64 cookie) override {
-        const auto& state = CookieToLockState.at(cookie);
-        return !state.ResolvePending && state.LocksInflight == 0 && !state.CollectedLocks.empty();
+    void FinishTask(ui64 cookie) override {
+        YDB_LOG_ENSURE(IsFinished(cookie) && CookieToLockState.at(cookie).CollectedRows.empty());
+        TGuard<NMiniKQL::TScopedAlloc> allocGuard(*Settings.Alloc);
+        YDB_LOG_ENSURE(CookieToLockState.erase(cookie) == 1);
     }
 
-    bool IsEmpty(ui64 cookie) override {
-        const auto& state = CookieToLockState.at(cookie);
-        return !state.ResolvePending && state.LocksInflight == 0 && state.CollectedLocks.empty();
+    bool IsFinished(ui64 cookie) override {
+        return !PendingResolves.contains(cookie) && CookieToLockState.at(cookie).LocksInflight == 0;
     }
 
     void ExtractResult(ui64 cookie, std::function<void(const TOwnedCellVec& row, bool modified)>&& callback) override {
-        YDB_LOG_ENSURE(HasResult(cookie) || IsEmpty(cookie));
+        YDB_LOG_ENSURE(IsFinished(cookie));
         auto& state = CookieToLockState.at(cookie);
 
         for (const auto& [row, modified] : state.CollectedRows) {
             callback(row, modified);
         }
 
+        // A unique-index lock can protect an absent key. Only rows returned to the
+        // write task count as reads; the index lookup accounts for its own rows.
         LockRowsCount += state.CollectedRows.size();
         state.CollectedRows.clear();
     }
@@ -303,6 +310,7 @@ public:
             ShardMetas[shardId] = MakeShardMeta(Settings.TableId.PathId, Partitioning, shardId, KeyColumnTypes.size());
         }
 
+        YDB_LOG_ENSURE(shardState.PendingRequests.insert(requestId).second);
         YDB_LOG_ENSURE(LockIdToState.emplace(
             requestId,
             TRequestState {
@@ -460,7 +468,6 @@ public:
 
         for (const auto& lock : record.GetLocks()) {
             YDB_LOG_ENSURE(Settings.TxManager->AddLock(shardId, lock, Settings.QuerySpanId));
-            lockState.CollectedLocks.push_back(lock);
         }
 
         lockState.Worker->AddLockResult(record.GetRequestId(), ev->Get());
@@ -468,7 +475,9 @@ public:
         lockState.Worker->ProcessRowsByLockResult(record.GetRequestId(),
             [&](const TOwnedCellVec& row, bool locked, bool modified) {
                 if (locked) {
-                    lockState.CollectedRows.emplace_back(row, modified);
+                    if (lockState.CollectRows) {
+                        lockState.CollectedRows.emplace_back(row, modified);
+                    }
                 } else {
                     // skipped absent row
                     YDB_LOG_ENSURE(!modified);
@@ -476,26 +485,28 @@ public:
             });
 
         --lockState.LocksInflight;
+        YDB_LOG_ENSURE(ShardToState.at(shardId).PendingRequests.erase(requestIt->first) == 1);
         LockIdToState.erase(requestIt);
 
-        Settings.Callbacks->OnLookupTaskFinished();
+        if (lockState.LocksInflight == 0 && !PendingResolves.contains(cookie)) {
+            Settings.Callbacks->OnLookupTaskFinished(cookie, Settings.TableId.PathId);
+        }
     }
 
     void Handle(TEvPipeCache::TEvDeliveryProblem::TPtr& ev) {
         YDB_LOG_DEBUG("Received TEvDeliveryProblem from datashard",
             {"logPrefix", this->LogPrefix},
             {"tablet", ev->Get()->TabletId});
-        ShardToState.at(ev->Get()->TabletId).HasPipe = false;
-
-        TVector<ui64> toRetry;
-        for (const auto& [requestId, requestState] : LockIdToState) {
-            if (requestState.ShardId == ev->Get()->TabletId && !requestState.Blocked) {
-                Settings.Counters->IteratorDeliveryProblems->Inc();
-                toRetry.push_back(requestId);
-            }
+        auto* shard = ShardToState.FindPtr(ev->Get()->TabletId);
+        if (!shard) {
+            // A delivery notification can arrive after the statement unlinked this pipe.
+            return;
         }
-
-        for (const auto& requestId : toRetry) {
+        shard->HasPipe = false;
+        // An immediate retry may register a new request on the same pipe.
+        const TVector<ui64> toRetry(shard->PendingRequests.begin(), shard->PendingRequests.end());
+        for (const auto requestId : toRetry) {
+            Settings.Counters->IteratorDeliveryProblems->Inc();
             if (!RetryLockRequest(requestId, true)) {
                 return RuntimeError(
                     NYql::NDqProto::StatusIds::UNAVAILABLE,
@@ -529,6 +540,7 @@ public:
             {"table", Settings.TablePath},
             {"failedRequestId", failedRequestId},
             {"shardId", failedRequest.ShardId});
+        YDB_LOG_ENSURE(ShardToState.at(failedRequest.ShardId).PendingRequests.erase(failedRequestId) == 1);
         failedRequest.Blocked = true;
 
         if (failedRequest.RetryAttempts >= MaxShardRetries()) {
@@ -576,9 +588,9 @@ public:
         --lockState.LocksInflight;
         const auto guard = Settings.TypeEnv.BindAllocator();
         lockState.Worker->ResetLockRowsProcessing(failedRequestId);
+        PendingResolves.insert(LockIdToState.at(failedRequestId).LockCookie);
         LockIdToState.erase(failedRequestId);
         LockSendTime.erase(failedRequestId);
-        lockState.ResolvePending = true;
         return ResolveTableShards();
     }
 
@@ -638,20 +650,18 @@ public:
     }
 
     void ProcessResolveResult() {
-        for (auto& [cookie, state] : CookieToLockState) {
-            if (state.ResolvePending) {
-                state.ResolvePending = false;
-                const auto guard = Settings.TypeEnv.BindAllocator();
-                StartLockTask(cookie, state);
+        for (ui64 cookie : std::exchange(PendingResolves, {})) {
+            auto& state = CookieToLockState.at(cookie);
+            const auto guard = Settings.TypeEnv.BindAllocator();
+            StartLockTask(cookie, state);
 
-                if (state.LocksInflight == 0) {
-                    RuntimeError(
-                        NYql::NDqProto::StatusIds::INTERNAL_ERROR,
-                        NYql::TIssuesIds::KIKIMR_INTERNAL_ERROR,
-                        TStringBuilder() << "Table: `" << Settings.TablePath
-                            << "` re-resolve dispatched no lock requests.");
-                    return;
-                }
+            if (state.LocksInflight == 0) {
+                RuntimeError(
+                    NYql::NDqProto::StatusIds::INTERNAL_ERROR,
+                    NYql::TIssuesIds::KIKIMR_INTERNAL_ERROR,
+                    TStringBuilder() << "Table: `" << Settings.TablePath
+                        << "` re-resolve dispatched no lock requests.");
+                return;
             }
         }
     }
@@ -692,6 +702,7 @@ private:
 
     THashMap<ui64, TLockState> CookieToLockState;
     THashMap<ui64, TShardState> ShardToState;
+    THashSet<ui64> PendingResolves;
     THashMap<ui64, TRequestState> LockIdToState;
 
     ui64 LockRequestId = 0;

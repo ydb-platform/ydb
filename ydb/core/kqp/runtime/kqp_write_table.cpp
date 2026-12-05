@@ -1,5 +1,8 @@
 #include "kqp_write_table.h"
 
+#include <unordered_set>
+#include <utility>
+
 #include <util/generic/size_literals.h>
 #include <util/generic/yexception.h>
 #include <ydb/core/base/fulltext.h>
@@ -287,19 +290,14 @@ public:
 
     virtual void Close() = 0;
 
-    virtual bool IsClosed() = 0;
     virtual bool IsEmpty() = 0;
-    virtual bool IsFinished() = 0;
 
     virtual NKikimrDataEvents::EDataFormat GetDataFormat() = 0;
-    virtual std::vector<ui32> GetWriteColumnIds() = 0;
+    virtual const std::vector<ui32>& GetWriteColumnIds() const = 0;
 
     using TBatches = THashMap<ui64, std::deque<IDataBatchPtr>>;
 
     virtual TBatches FlushBatchesForce() = 0;
-
-    virtual IDataBatchPtr FlushBatch(ui64 shardId) = 0;
-    virtual const THashSet<ui64>& GetShardIds() const = 0;
 
     virtual std::vector<std::pair<ui64, IDataBatchPtr>> SplitBatchByShards(IDataBatchPtr&&) {
         YDB_LOG_ENSURE(false); // not supported for OLAP at current time
@@ -438,6 +436,24 @@ private:
     std::shared_ptr<NKikimr::NMiniKQL::TScopedAlloc> Alloc;
 };
 
+std::shared_ptr<NSharding::IShardingBase> BuildColumnSharding(const NSchemeCache::TSchemeCacheNavigate::TEntry& schemeEntry) {
+    YDB_LOG_ENSURE(schemeEntry.ColumnTableInfo);
+    const auto& description = schemeEntry.ColumnTableInfo->Description;
+    YDB_LOG_ENSURE(description.HasSchema());
+    const auto& scheme = description.GetSchema();
+    YDB_LOG_ENSURE(description.HasSharding());
+    const auto& sharding = description.GetSharding();
+
+    NSchemeShard::TOlapSchema olapSchema;
+    olapSchema.ParseFromLocalDB(scheme);
+    auto shardingConclusion = NSharding::IShardingBase::BuildFromProto(olapSchema, sharding);
+    if (shardingConclusion.IsFail()) {
+        ythrow yexception() << "Ydb::StatusIds::SCHEME_ERROR : " <<  shardingConclusion.GetErrorMessage();
+    }
+    YDB_LOG_ENSURE(shardingConclusion.GetResult() != nullptr);
+    return shardingConclusion.DetachResult();
+}
+
 class TColumnShardPayloadSerializer : public IPayloadSerializer {
     using TRecordBatchPtr = std::shared_ptr<arrow::RecordBatch>;
 
@@ -448,31 +464,17 @@ class TColumnShardPayloadSerializer : public IPayloadSerializer {
 
 public:
     TColumnShardPayloadSerializer(
-        const NSchemeCache::TSchemeCacheNavigate::TEntry& schemeEntry,
+        std::shared_ptr<NSharding::IShardingBase> sharding,
         const TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto> inputColumns,
         const i64 maxOperationBytes,
         std::shared_ptr<NKikimr::NMiniKQL::TScopedAlloc> alloc) // key columns then value columns
-            : Columns(BuildColumns(inputColumns))
+            : Sharding(std::move(sharding))
+            , Columns(BuildColumns(inputColumns))
             , WriteColumnIds(BuildWriteColumnIds(inputColumns))
             , MaxOperationBytes(maxOperationBytes)
             , Alloc(std::move(alloc)) {
         YDB_LOG_ENSURE(MaxOperationBytes > 0);
         YDB_LOG_ENSURE(Alloc);
-        YDB_LOG_ENSURE(schemeEntry.ColumnTableInfo);
-        const auto& description = schemeEntry.ColumnTableInfo->Description;
-        YDB_LOG_ENSURE(description.HasSchema());
-        const auto& scheme = description.GetSchema();
-        YDB_LOG_ENSURE(description.HasSharding());
-        const auto& sharding = description.GetSharding();
-
-        NSchemeShard::TOlapSchema olapSchema;
-        olapSchema.ParseFromLocalDB(scheme);
-        auto shardingConclusion = NSharding::IShardingBase::BuildFromProto(olapSchema, sharding);
-        if (shardingConclusion.IsFail()) {
-            ythrow yexception() << "Ydb::StatusIds::SCHEME_ERROR : " <<  shardingConclusion.GetErrorMessage();
-        }
-        YDB_LOG_ENSURE(shardingConclusion.GetResult() != nullptr);
-        Sharding = shardingConclusion.DetachResult();
     }
 
     ~TColumnShardPayloadSerializer() {
@@ -504,7 +506,6 @@ public:
             const i64 shardBatchMemory = NArrow::GetBatchDataSize(shardBatch);
             YDB_LOG_ENSURE(shardBatchMemory != 0);
 
-            ShardIds.insert(shardId);
             auto& unpreparedBatch = UnpreparedBatches[shardId];
             unpreparedBatch.TotalDataSize += shardBatchMemory;
             Memory += shardBatchMemory;
@@ -574,13 +575,14 @@ public:
         for (auto& [shardId, unpreparedBatch] : UnpreparedBatches) {
             FlushUnpreparedBatch(shardId, unpreparedBatch, true);
         }
+        UnpreparedBatches = {};
     }
 
     NKikimrDataEvents::EDataFormat GetDataFormat() override {
         return NKikimrDataEvents::FORMAT_ARROW;
     }
 
-    virtual std::vector<ui32> GetWriteColumnIds() override {
+    virtual const std::vector<ui32>& GetWriteColumnIds() const override {
         return WriteColumnIds;
     }
 
@@ -595,16 +597,8 @@ public:
         FlushUnpreparedForce();
     }
 
-    bool IsClosed() override {
-        return Closed;
-    }
-
     bool IsEmpty() override {
         return UnpreparedBatchedCount == 0 && Batches.empty();
-    }
-
-    bool IsFinished() override {
-        return IsClosed() && IsEmpty();
     }
 
     TBatches FlushBatchesForce() override {
@@ -621,29 +615,8 @@ public:
         return std::move(newBatches);
     }
 
-    IDataBatchPtr FlushBatch(ui64 shardId) override {
-        TGuard guard(*Alloc);
-        if (!Batches.contains(shardId)) {
-            return {};
-        }
-        auto& batches = Batches.at(shardId);
-        if (batches.empty()) {
-            return {};
-        }
-
-        auto batch = std::move(batches.front());
-        batches.pop_front();
-        Memory -= batch->GetMemory();
-
-        return batch;
-    }
-
-    const THashSet<ui64>& GetShardIds() const override {
-        return ShardIds;
-    }
-
 private:
-    std::shared_ptr<NSharding::IShardingBase> Sharding;
+    const std::shared_ptr<NSharding::IShardingBase> Sharding;
 
     const TVector<TSysTables::TTableColumnInfo> Columns;
     const std::vector<ui32> WriteColumnIds;
@@ -653,7 +626,6 @@ private:
 
     THashMap<ui64, TUnpreparedBatch> UnpreparedBatches;
     TBatches Batches;
-    THashSet<ui64> ShardIds;
 
     i64 Memory = 0;
     ui64 UnpreparedBatchedCount = 0;
@@ -735,7 +707,7 @@ public:
         return MakeIntrusive<TRowBatch>(TOwnedCellVecBatch(poolAlloc->CreateMemoryPool()), poolAlloc);
     }
 
-    void AddRow(TConstArrayRef<TCell> row) {
+    i64 AddRow(TConstArrayRef<TCell> row) {
         const i64 newMemory = EstimateSize(row);
         const i64 newMemorySerialized = newMemory + GetCellHeaderSize() * ColumnCount;
         if (Batches.empty() || (MaxBytesPerBatch && newMemorySerialized + Batches.back()->GetMemorySerialized() > *MaxBytesPerBatch)) {
@@ -744,6 +716,7 @@ public:
 
         YDB_LOG_ENSURE(newMemory == Batches.back()->AddRow(std::move(row)));
         Memory += newMemory;
+        return newMemory;
     }
 
     i64 GetMemory() const {
@@ -902,11 +875,11 @@ private:
 class TDataShardPayloadSerializer : public IPayloadSerializer {
 public:
     TDataShardPayloadSerializer(
-        const TVector<TKeyDesc::TPartitionInfo>& partitioning,
+        TPartitioning::TCPtr partitioning,
         const TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto>& keyColumns,
         const TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto>& inputColumns,
         std::shared_ptr<NKikimr::NMiniKQL::TScopedAlloc> alloc)
-        : Partitioning(partitioning)
+        : Partitioning(std::move(partitioning))
         , Columns(BuildColumns(inputColumns))
         , WriteColumnIds(BuildWriteColumnIds(inputColumns))
         , KeyColumnTypes(BuildKeyColumnTypes(keyColumns))
@@ -932,18 +905,11 @@ public:
     }
 
     void AddRow(TConstArrayRef<TCell> row, const TVector<TKeyDesc::TPartitionInfo>& partitioning) {
-        auto shardIter = FindShard(row, partitioning);
+        const auto& shard = FindShard(row, partitioning);
 
-        auto batcherIter = Batchers.find(shardIter.ShardId);
-        if (batcherIter == std::end(Batchers)) {
-            Batchers.emplace(
-                shardIter.ShardId,
-                TRowsBatcher(Columns.size(), DataShardMaxOperationBytes, Alloc));
-        }
-
+        auto it = Batchers.try_emplace(shard.ShardId, Columns.size(), DataShardMaxOperationBytes, Alloc).first;
         YDB_LOG_ENSURE(row.size() == Columns.size());
-        Batchers.at(shardIter.ShardId).AddRow(row);
-        ShardIds.insert(shardIter.ShardId);
+        Memory += it->second.AddRow(row);
     }
 
     void AddData(IDataBatchPtr&& data) override {
@@ -955,12 +921,10 @@ public:
         auto datashardBatch = dynamic_cast<TRowBatch*>(batch.Get());
         YDB_LOG_ENSURE(datashardBatch);
         auto rows = datashardBatch->Extract();
-
+        const auto& partitions = Partitioning->GetTablePartitioning();
         for (const auto& row : rows) {
             YDB_LOG_ENSURE(row.size() == Columns.size());
-            AddRow(
-                row,
-                Partitioning);
+            AddRow(row, partitions);
         }
     }
 
@@ -970,10 +934,11 @@ public:
         const i64 originalSerializedSize = datashardBatch->GetSerializedMemory();
         auto rows = datashardBatch->Extract();
 
+        const auto& partitions = Partitioning->GetTablePartitioning();
         THashMap<ui64, TRowsBatcher> shardBatchers;
         for (const auto& row : rows) {
             YDB_LOG_ENSURE(row.size() == Columns.size());
-            const auto& partition = FindShard(row, Partitioning);
+            const auto& partition = FindShard(row, partitions);
             auto batcherIter = shardBatchers.find(partition.ShardId);
             if (batcherIter == std::end(shardBatchers)) {
                 batcherIter = shardBatchers.emplace(
@@ -1002,16 +967,12 @@ public:
         return NKikimrDataEvents::FORMAT_CELLVEC;
     }
 
-    virtual std::vector<ui32> GetWriteColumnIds() override {
+    virtual const std::vector<ui32>& GetWriteColumnIds() const override {
         return WriteColumnIds;
     }
 
     i64 GetMemory() override {
-        i64 memory = 0;
-        for (const auto& [_, batcher] : Batchers) {
-            memory += batcher.GetMemory();
-        }
-        return memory;
+        return Memory;
     }
 
     void Close() override {
@@ -1019,20 +980,15 @@ public:
         Closed = true;
     }
 
-    bool IsClosed() override {
-        return Closed;
-    }
-
     bool IsEmpty() override {
         return Batchers.empty();
     }
 
-    bool IsFinished() override {
-        return IsClosed() && IsEmpty();
-    }
-
     IDataBatchPtr ExtractNextBatch(TRowsBatcher& batcher, bool force) {
-        return batcher.Flush(force);
+        const i64 before = batcher.GetMemory();
+        auto batch = batcher.Flush(force);
+        Memory -= before - batcher.GetMemory();
+        return batch;
     }
 
     TBatches FlushBatchesForce() override {
@@ -1047,51 +1003,22 @@ public:
             };
         }
         Batchers.clear();
+        YDB_LOG_ENSURE(Memory == 0);
         return result;
     }
 
-    IDataBatchPtr FlushBatch(ui64 shardId) override {
-        if (!Batchers.contains(shardId)) {
-            return {};
-        }
-        auto& batcher = Batchers.at(shardId);
-        return ExtractNextBatch(batcher, false);
-    }
-
-    const THashSet<ui64>& GetShardIds() const override {
-        return ShardIds;
-    }
-
 private:
-    const TVector<TKeyDesc::TPartitionInfo>& Partitioning;
+    const TPartitioning::TCPtr Partitioning;
     const TVector<TSysTables::TTableColumnInfo> Columns;
     const std::vector<ui32> WriteColumnIds;
     const TVector<NScheme::TTypeInfo> KeyColumnTypes;
     std::shared_ptr<NKikimr::NMiniKQL::TScopedAlloc> Alloc;
 
     THashMap<ui64, TRowsBatcher> Batchers;
-    THashSet<ui64> ShardIds;
+    i64 Memory = 0;
 
     bool Closed = false;
 };
-
-IPayloadSerializerPtr CreateColumnShardPayloadSerializer(
-        const NSchemeCache::TSchemeCacheNavigate::TEntry& schemeEntry,
-        const TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto> inputColumns,
-        const i64 maxOperationBytes,
-        std::shared_ptr<NKikimr::NMiniKQL::TScopedAlloc> alloc) {
-    return MakeIntrusive<TColumnShardPayloadSerializer>(
-        schemeEntry, inputColumns, maxOperationBytes, std::move(alloc));
-}
-
-IPayloadSerializerPtr CreateDataShardPayloadSerializer(
-        const TVector<TKeyDesc::TPartitionInfo>& partitioning,
-        const TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto> keyColumns,
-        const TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto> inputColumns,
-        std::shared_ptr<NKikimr::NMiniKQL::TScopedAlloc> alloc) {
-    return MakeIntrusive<TDataShardPayloadSerializer>(
-        partitioning, keyColumns, inputColumns, std::move(alloc));
-}
 
 class TDataBatchProjection : public IDataBatchProjection {
 public:
@@ -1341,50 +1268,35 @@ IDataBatcherPtr CreateStructOfRowsDataBatcher(
     return IDataBatcherPtr(MakeIntrusive<TStructOfRowsDataBatcher>(columns, lookupColumns, std::move(writeIndex), std::move(alloc)));
 }
 
-std::vector<ui32> CreateMapping(
-        const TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto> inputColumns,
-        const TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto> additionalInputColumns,
-        const TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto> outputColumns,
-        const bool preferAdditionalInputColumns) {
-    // inputColumns + additionalInputColumns -> outputColumns
-    YDB_LOG_ENSURE(outputColumns.size() <= inputColumns.size() + additionalInputColumns.size());
-
-    THashMap<TStringBuf, ui32> inputColumnNameToIndex;
-    auto fillInputColumnNameToIndex = [&](const TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto>& columns, size_t shift) {
-        for (size_t index = 0; index < columns.size(); ++index) {
-            inputColumnNameToIndex[columns[index].GetName()] = shift + index;
-        }
-    };
-
-    if (preferAdditionalInputColumns) {
-        fillInputColumnNameToIndex(inputColumns, 0);
-        fillInputColumnNameToIndex(additionalInputColumns, inputColumns.size());
-    } else {
-        fillInputColumnNameToIndex(additionalInputColumns, inputColumns.size());
-        fillInputColumnNameToIndex(inputColumns, 0);
+TWriteColumnMapping::TWriteColumnMapping(TColumns input, TColumns lookup) {
+    for (size_t i = 0; i < input.size(); ++i) {
+        Input[input[i].GetName()] = i;
     }
-
-    std::vector<ui32> columnsMapping(outputColumns.size());
-    for (size_t outputColumnIndex = 0; outputColumnIndex < outputColumns.size(); ++outputColumnIndex) {
-        const auto& outputColumnName = outputColumns.at(outputColumnIndex).GetName();
-        const auto& inputColumnIndex = inputColumnNameToIndex.at(outputColumnName);
-        columnsMapping[outputColumnIndex] = inputColumnIndex;
+    for (size_t i = 0; i < lookup.size(); ++i) {
+        Lookup[lookup[i].GetName()] = input.size() + i;
     }
-
-    return columnsMapping;
 }
 
-std::vector<ui32> GetIndexes(
-        const TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto> inputColumns,
-        const TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto> additionalInputColumns,
-        const TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto> outputColumns,
-        const bool preferAdditionalInputColumns) {
-    auto columnsMapping = CreateMapping(
-        inputColumns,
-        additionalInputColumns,
-        outputColumns,
-        preferAdditionalInputColumns);
-    return columnsMapping;
+std::vector<ui32> TWriteColumnMapping::GetIndexes(TColumns output, bool preferLookup) const {
+    const auto& preferred = preferLookup ? Lookup : Input;
+    const auto& fallback = preferLookup ? Input : Lookup;
+    std::vector<ui32> indexes;
+    indexes.reserve(output.size());
+    for (const auto& column : output) {
+        const auto* index = preferred.FindPtr(column.GetName());
+        indexes.push_back(index ? *index : fallback.at(column.GetName()));
+    }
+    return indexes;
+}
+
+ui32 TWriteColumnMapping::CountLocalDefaults(const THashSet<TStringBuf>& defaultColumns, TColumns output) const {
+    ui32 count = 0;
+    for (const auto& column : output) {
+        if (defaultColumns.contains(column.GetName()) && !Lookup.contains(column.GetName())) {
+            ++count;
+        }
+    }
+    return count;
 }
 
 bool IsEqual(
@@ -1471,25 +1383,6 @@ std::vector<ui32> BuildDefaultMap(
     }
 
     return result;
-}
-
-ui32 CountLocalDefaults(
-        const THashSet<TStringBuf>& defaultColumns,
-        const TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto> inputColumns,
-        const TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto> lookupColumns) {
-    THashSet<TStringBuf> lookupColumnsSet;
-    for (const auto& column : lookupColumns) {
-        lookupColumnsSet.insert(column.GetName());
-    }
-
-    ui32 count = 0;
-    for (const auto& column : inputColumns) {
-        if (defaultColumns.contains(column.GetName()) && !lookupColumnsSet.contains(column.GetName())) {
-            ++count;
-        }
-    }
-
-    return count;
 }
 
 TUniqueSecondaryKeyCollector::TUniqueSecondaryKeyCollector(
@@ -1627,7 +1520,6 @@ struct TMetadata {
     const TTableId TableId;
     const TVector<NKikimrKqp::TKqpColumnMetadataProto> KeyColumnsMetadata;
     const TVector<NKikimrKqp::TKqpColumnMetadataProto> InputColumnsMetadata;
-    const i64 Priority;
     const ui32 DefaultColumnsCount;
     NKikimrDataEvents::TEvWrite::TOperation::EOperationType OperationType;
 };
@@ -1666,8 +1558,10 @@ class TShardsInfo {
 public:
     class TShardInfo {
         friend class TShardsInfo;
-        TShardInfo(i64& memory, ui64& pendingBatches, ui64& nextCookie, bool& closed)
-            : Memory(memory)
+        TShardInfo(ui64 shardId, std::unordered_set<ui64>& pendingShards, i64& memory, ui64& pendingBatches, ui64& nextCookie, bool& closed)
+            : ShardId(shardId)
+            , PendingShards(pendingShards)
+            , Memory(memory)
             , PendingBatches(pendingBatches)
             , NextCookie(nextCookie)
             , Closed(closed) {
@@ -1685,10 +1579,6 @@ public:
 
         bool IsClosed() const {
             return Closed;
-        }
-
-        bool IsFinished() const {
-            return IsClosed() && IsEmpty();
         }
 
         void MakeNextBatches(std::optional<ui64> maxCount) {
@@ -1731,7 +1621,7 @@ public:
             }
 
             AdvanceCookie();
-            SendAttempts = 0;
+            ResetSendAttempts();
             BatchesInFlight = 0;
 
             return result;
@@ -1739,6 +1629,9 @@ public:
 
         void PushBatch(TBatchWithMetadata&& batch) {
             YDB_LOG_ENSURE(!IsClosed());
+            if (Batches.empty() && !WaitingForResolve) {
+                PendingShards.insert(ShardId);
+            }
             Batches.emplace_back(std::move(batch));
             Memory += Batches.back().GetMemory();
             PendingBatches++;
@@ -1761,7 +1654,7 @@ public:
             // Any prepared message is superseded. The next send must include the
             // complete transferred tail, and old replies must not acknowledge it.
             BatchesInFlight = 0;
-            SendAttempts = 0;
+            ResetSendAttempts();
             AdvanceCookie();
         }
 
@@ -1770,6 +1663,7 @@ public:
         }
 
         ui64 AllocateMessageCookie() {
+            YDB_LOG_ENSURE(!WaitingForResolve);
             AdvanceCookie();
             return Cookie;
         }
@@ -1783,11 +1677,21 @@ public:
         }
 
         void IncSendAttempts() {
+            PendingShards.erase(ShardId);
             ++SendAttempts;
         }
 
         void ResetSendAttempts() {
             SendAttempts = 0;
+            if (!Batches.empty() && !WaitingForResolve) {
+                PendingShards.insert(ShardId);
+            } else {
+                PendingShards.erase(ShardId);
+            }
+        }
+
+        bool IsWaitingForResolve() const {
+            return WaitingForResolve;
         }
 
         ui32 GetOverloadSeqNo() const {
@@ -1814,6 +1718,8 @@ public:
         }
 
         std::deque<TBatchWithMetadata> Batches;
+        const ui64 ShardId;
+        std::unordered_set<ui64>& PendingShards;
         i64& Memory;
         ui64& PendingBatches;
         bool HasReadInBatch = false;
@@ -1826,6 +1732,7 @@ public:
         bool& Closed;
 
         ui32 SendAttempts = 0;
+        bool WaitingForResolve = false;
         ui64 OverloadSeqNo = 1;
         size_t BatchesInFlight = 0;
     };
@@ -1836,7 +1743,7 @@ public:
             return it->second;
         }
 
-        auto [insertIt, _] = ShardsInfo.emplace(shard, TShardInfo(Memory, PendingBatches, NextCookie, Closed));
+        auto [insertIt, _] = ShardsInfo.emplace(shard, TShardInfo(shard, PendingShards, Memory, PendingBatches, NextCookie, Closed));
         return insertIt->second;
     }
 
@@ -1851,15 +1758,29 @@ public:
         return shardInfo->AllocateMessageCookie();
     }
 
-    void ForEachPendingShard(std::function<void(const IShardedWriteController::TPendingShardInfo&)>&& callback) const {
-        for (const auto& [id, shard] : ShardsInfo) {
-            if (!shard.IsEmpty() && shard.GetSendAttempts() == 0) {
-                callback(IShardedWriteController::TPendingShardInfo{
-                    .ShardId = id,
-                    .HasRead = shard.HasRead(),
-                });
-            }
+    TVector<ui64> GetPendingShardIds() const {
+        return {PendingShards.begin(), PendingShards.end()};
+    }
+
+    void DeferRetryUntilResolve(ui64 shardId) {
+        auto& shard = ShardsInfo.at(shardId);
+        YDB_LOG_ENSURE(!shard.IsEmpty());
+        if (!shard.WaitingForResolve) {
+            // Keep the cookie and in-flight batches intact: the original ACK can still arrive.
+            shard.WaitingForResolve = true;
+            ShardsWaitingForResolve.push_back(shardId);
+            PendingShards.erase(shardId);
         }
+    }
+
+    void ResumeDeferredRetries() {
+        for (ui64 shardId : ShardsWaitingForResolve) {
+            auto& shard = ShardsInfo.at(shardId);
+            YDB_LOG_ENSURE(shard.WaitingForResolve);
+            shard.WaitingForResolve = false;
+            shard.ResetSendAttempts();
+        }
+        ShardsWaitingForResolve.clear();
     }
 
     bool Has(ui64 shardId) const {
@@ -1878,6 +1799,7 @@ public:
             --PendingBatches;
             batches.push_back(std::move(batch));
         }
+        PendingShards.erase(shardId);
         ShardsInfo.erase(it);
         return batches;
     }
@@ -1887,12 +1809,7 @@ public:
     }
 
     bool IsFinished() const {
-        for (const auto& [_, shard] : ShardsInfo) {
-            if (!shard.IsFinished()) {
-                return false;
-            }
-        }
-        return true;
+        return (Closed || ShardsInfo.empty()) && IsEmpty();
     }
 
     THashMap<ui64, TShardInfo>& GetShards() {
@@ -1908,6 +1825,8 @@ public:
     }
 
     void Clear() {
+        PendingShards.clear();
+        ShardsWaitingForResolve.clear();
         ShardsInfo = {};
         Memory = 0;
         PendingBatches = 0;
@@ -1925,6 +1844,8 @@ public:
     }
 
 private:
+    std::unordered_set<ui64> PendingShards; // Nonempty queues eligible for their next send.
+    TVector<ui64> ShardsWaitingForResolve;
     THashMap<ui64, TShardInfo> ShardsInfo;
     i64 Memory = 0;
     ui64 NextCookie = 1;
@@ -1935,53 +1856,23 @@ private:
 class TShardedWriteController : public IShardedWriteController {
 public:
     void OnPartitioningChanged(const NSchemeCache::TSchemeCacheNavigate::TEntry& schemeEntry) override {
+        FlushBuffers();
+        YDB_LOG_ENSURE(!IsOlap || *IsOlap);
+        ColumnSharding = BuildColumnSharding(schemeEntry);
         IsOlap = true;
-        SchemeEntry = schemeEntry;
-        BeforePartitioningChanged();
-        for (auto& [_, writeInfo] : WriteInfos) {
-            writeInfo.Serializer = CreateColumnShardPayloadSerializer(
-                *SchemeEntry,
-                writeInfo.Metadata.InputColumnsMetadata,
-                Settings.ColumnShardMaxOperationBytes,
-                Alloc);
-        }
-        AfterPartitioningChanged();
+        RecreateSerializers();
+        ShardsInfo.ResumeDeferredRetries();
     }
 
-    void OnPartitioningChanged(
-        const TPartitioning::TCPtr& partitioning) override {
-        IsOlap = false;
-        BeforePartitioningChanged();
+    void OnPartitioningChanged(const TPartitioning::TCPtr& partitioning) override {
+        // Capture each buffered batch's source shard and range before installing the new routing.
+        FlushBuffers();
+        YDB_LOG_ENSURE(partitioning && (!IsOlap || !*IsOlap));
         Partitioning = TShardPartitionIndex(partitioning);
-        for (auto& [_, writeInfo] : WriteInfos) {
-            writeInfo.Serializer = CreateDataShardPayloadSerializer(
-                Partitioning.GetPartitioning()->GetTablePartitioning(),
-                writeInfo.Metadata.KeyColumnsMetadata,
-                writeInfo.Metadata.InputColumnsMetadata,
-                Alloc);
-        }
-        AfterPartitioningChanged();
-    }
-
-    void BeforePartitioningChanged() {
-        for (auto& [token, writeInfo] : WriteInfos) {
-            if (writeInfo.Serializer) {
-                if (!writeInfo.Closed) {
-                    writeInfo.Serializer->Close();
-                }
-                FlushSerializer(token);
-                writeInfo.Serializer = nullptr;
-            }
-        }
-    }
-
-    void AfterPartitioningChanged() {
-        for (const auto& [token, writeInfo] : WriteInfos) {
-            if (writeInfo.Closed) {
-                // Close recreated serializers. If they must be closed.
-                Close(token);
-            }
-        }
+        IsOlap = false;
+        RecreateSerializers();
+        // Rerouting replaces deleted shards before the writer can flush these queues.
+        ShardsInfo.ResumeDeferredRetries();
     }
 
     TPartitioning::TCPtr GetPartitioning() const override {
@@ -2109,78 +2000,70 @@ public:
         TVector<NKikimrKqp::TKqpColumnMetadataProto>&& keyColumns,
         TVector<NKikimrKqp::TKqpColumnMetadataProto>&& inputColumns,
         const ui32 defaultColumnsCount,
-        const i64 priority,
         const std::optional<NKikimrDataEvents::TMvccSnapshot>& mvccSnapshot) override {
         YDB_LOG_ENSURE(operationType != NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UNSPECIFIED);
         YDB_LOG_ENSURE(defaultColumnsCount == 0 || operationType == NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT);
 
-        auto [iter, inserted] = WriteInfos.emplace(
-            token,
-            TWriteInfo {
-                .Metadata = TMetadata {
-                    .TableId = tableId,
-                    .KeyColumnsMetadata = std::move(keyColumns),
-                    .InputColumnsMetadata = std::move(inputColumns),
-                    .Priority = priority, // TODO: manage priority on WriteTask level.
-                    .DefaultColumnsCount = defaultColumnsCount,
-                    .OperationType = operationType,
-                },
-                .Serializer = nullptr,
-                .Closed = false,
-                .MvccSnapshot = mvccSnapshot,
-            });
-        YQL_ENSURE(inserted);
-
-        if (Partitioning) {
-            iter->second.Serializer = CreateDataShardPayloadSerializer(
-                Partitioning.GetPartitioning()->GetTablePartitioning(),
-                iter->second.Metadata.KeyColumnsMetadata,
-                iter->second.Metadata.InputColumnsMetadata,
-                Alloc);
-        } else if (SchemeEntry) {
-            iter->second.Serializer = CreateColumnShardPayloadSerializer(
-                *SchemeEntry,
-                iter->second.Metadata.InputColumnsMetadata,
-                Settings.ColumnShardMaxOperationBytes,
-                Alloc);
+        TWriteInfo info{
+            .Metadata = TMetadata{
+                .TableId = tableId,
+                .KeyColumnsMetadata = std::move(keyColumns),
+                .InputColumnsMetadata = std::move(inputColumns),
+                .DefaultColumnsCount = defaultColumnsCount,
+                .OperationType = operationType,
+            },
+            .MvccSnapshot = mvccSnapshot,
+        };
+        if (IsOlap.has_value()) {
+            info.Serializer = CreateSerializer(info.Metadata);
         }
+        YQL_ENSURE(WriteInfos.emplace(token, std::move(info)).second);
+        ++OpenTokens;
     }
 
     void Write(
             const TWriteToken token,
             IDataBatchPtr&& data) override {
         auto& info = WriteInfos.at(token);
-        YDB_LOG_ENSURE(!info.Closed);
-        YDB_LOG_ENSURE(info.Serializer);
+        YDB_LOG_ENSURE(!info.Closed && info.Serializer, {"token", token});
         YDB_LOG_ENSURE(info.Metadata.OperationType != NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UNSPECIFIED);
 
         if (!data->AttachedAlloc()) {
             YDB_LOG_ENSURE(!Settings.Inconsistent);
             data->AttachAlloc(Alloc);
         }
+        // The planner serializes writes to a physical path. Preserve that order across
+        // executors, which can reuse priorities and open tokens before their turn.
+        if (BufferedToken != token) {
+            FlushBuffers();
+            BufferedToken = token;
+        }
+        const i64 before = info.Serializer->GetMemory();
         info.Serializer->AddData(std::move(data));
+        SerializerMemory += info.Serializer->GetMemory() - before;
     }
 
     void Close(TWriteToken token) override {
         auto& info = WriteInfos.at(token);
-        YDB_LOG_ENSURE(info.Serializer);
+        YDB_LOG_ENSURE(!info.Closed && OpenTokens > 0);
+        --OpenTokens;
         info.Closed = true;
-        info.Serializer->Close();
-    }
-
-    void CleanupClosedTokens() override {
-        for (auto it = WriteInfos.begin(); it != WriteInfos.end();) {
-            if (it->second.Closed) {
-                YDB_LOG_ENSURE(it->second.Serializer->IsFinished());
-                it = WriteInfos.erase(it);
-            } else {
-                ++it;
-            }
+        if (info.Serializer) {
+            CloseSerializer(*info.Serializer);
         }
     }
 
+    void CleanupClosedTokens() override {
+        // A statement flush completes after every task closed and its shard queues drained.
+        YDB_LOG_ENSURE(IsAllWritesClosed() && IsEmpty());
+        BufferedToken.reset();
+        WriteInfos = {};
+    }
+
     void FlushBuffer(const TWriteToken token) override {
-        FlushSerializer(token);
+        if (BufferedToken == token) {
+            FlushBuffers();
+        }
     }
 
     void SetTokenQuerySpanId(TWriteToken token, ui64 querySpanId) override {
@@ -2220,24 +2103,8 @@ public:
     }
 
     void FlushBuffers() override {
-        TVector<TWriteToken> writeTokensFoFlush;
-        for (const auto& [token, writeInfo] : WriteInfos) {
-             if ((writeInfo.Metadata.Priority == 0 || writeInfo.Closed) && !writeInfo.Serializer->IsFinished()) {
-                writeTokensFoFlush.push_back(token);
-            }
-        }
-
-        std::sort(
-            std::begin(writeTokensFoFlush),
-            std::end(writeTokensFoFlush),
-            [&](const TWriteToken& lhs, const TWriteToken& rhs) {
-                const auto& leftWriteInfo = WriteInfos.at(lhs);
-                const auto& rightWriteInfo = WriteInfos.at(rhs);
-                return leftWriteInfo.Metadata.Priority < rightWriteInfo.Metadata.Priority;
-            });
-
-        for (const TWriteToken token : writeTokensFoFlush) {
-            FlushSerializer(token);
+        if (auto token = std::exchange(BufferedToken, std::nullopt)) {
+            FlushSerializer(*token);
         }
     }
 
@@ -2251,8 +2118,8 @@ public:
         }
     }
 
-    void ForEachPendingShard(std::function<void(const TPendingShardInfo&)>&& callback) const override {
-        ShardsInfo.ForEachPendingShard(std::move(callback));
+    TVector<ui64> GetPendingShardIds() const override {
+        return ShardsInfo.GetPendingShardIds();
     }
 
     std::vector<TPendingShardInfo> ExtractShardUpdates() override {
@@ -2286,7 +2153,9 @@ public:
     TMessageMetadata PrepareMessageMetadata(ui64 shardId) override {
         auto* const shardInfo = ShardsInfo.FindShard(shardId);
         YDB_LOG_ENSURE(shardInfo && !shardInfo->IsEmpty());
-        BuildBatchesForShard(*shardInfo);
+        if (!shardInfo->IsWaitingForResolve()) {
+            BuildBatchesForShard(*shardInfo);
+        }
         return MakeMetadata(*shardInfo);
     }
 
@@ -2367,58 +2236,42 @@ public:
     void ResetRetries(ui64 shardId, ui64 cookie) override {
         auto* const shardInfo = ShardsInfo.FindShard(shardId);
         YDB_LOG_ENSURE(shardInfo);
-        if (shardInfo->IsEmpty() || shardInfo->GetCookie() != cookie) {
+        if (shardInfo->IsEmpty() || shardInfo->GetCookie() != cookie || shardInfo->IsWaitingForResolve()) {
             return;
         }
         shardInfo->ResetSendAttempts();
     }
 
+    void DeferRetryUntilResolve(ui64 shardId) override {
+        ShardsInfo.DeferRetryUntilResolve(shardId);
+    }
+
     i64 GetMemory() const override {
-        i64 total = ShardsInfo.GetMemory();
-        for (const auto& [_, writeInfo] : WriteInfos) {
-            if (writeInfo.Serializer) {
-                total += writeInfo.Serializer->GetMemory();
-            } else {
-                YDB_LOG_ENSURE(writeInfo.Closed);
-            }
-        }
-        return total;
+        return ShardsInfo.GetMemory() + SerializerMemory;
     }
 
     bool IsAllWritesClosed() const override {
-        for (const auto& [_, writeInfo] : WriteInfos) {
-            if (!writeInfo.Closed) {
-                return false;
-            }
-        }
-        return true;
+        return OpenTokens == 0;
     }
 
     bool IsAllWritesFinished() const override {
-        for (const auto& [_, writeInfo] : WriteInfos) {
-            if (!writeInfo.Closed || !writeInfo.Serializer->IsFinished()) {
-                return false;
-            }
-        }
-        return ShardsInfo.IsFinished();
+        return IsAllWritesClosed() && IsEmpty() && ShardsInfo.IsFinished();
+    }
+
+    bool HasInFlightBatches() const override {
+        const auto& shards = ShardsInfo.GetShards();
+        return !ShardsInfo.IsEmpty() && std::any_of(shards.begin(), shards.end(), [](const auto& entry) {
+            return entry.second.GetBatchesInFlight() != 0;
+        });
     }
 
     bool IsReady() const override {
-        for (const auto& [_, writeInfo] : WriteInfos) {
-            if (!writeInfo.Serializer && !writeInfo.Closed) {
-                return false;
-            }
-        }
-        return true;
+        return WriteInfos.empty() || IsOlap.has_value();
     }
 
     bool IsEmpty() const override {
-        for (const auto& [_, writeInfo] : WriteInfos) {
-            if (writeInfo.Serializer && !writeInfo.Serializer->IsEmpty()) {
-                return false;
-            }
-        }
-        return ShardsInfo.IsEmpty();
+        return ShardsInfo.IsEmpty()
+            && (!BufferedToken || WriteInfos.at(*BufferedToken).Serializer->IsEmpty());
     }
 
     ui64 GetShardsCount() const override {
@@ -2440,9 +2293,42 @@ public:
     }
 
 private:
+    IPayloadSerializerPtr CreateSerializer(const TMetadata& metadata) const {
+        YDB_LOG_ENSURE(IsOlap.has_value());
+        if (*IsOlap) {
+            return MakeIntrusive<TColumnShardPayloadSerializer>(ColumnSharding,
+                metadata.InputColumnsMetadata, Settings.ColumnShardMaxOperationBytes, Alloc);
+        }
+        return MakeIntrusive<TDataShardPayloadSerializer>(Partitioning.GetPartitioning(),
+            metadata.KeyColumnsMetadata, metadata.InputColumnsMetadata, Alloc);
+    }
+
+    void RecreateSerializers() {
+        for (auto& [token, info] : WriteInfos) {
+            // Tokens opened before the first resolve get their initial serializer here.
+            YDB_LOG_ENSURE(!info.Serializer || info.Serializer->IsEmpty(), {"token", token});
+            info.Serializer = CreateSerializer(info.Metadata);
+            if (info.Closed) {
+                // Queued batches of a closed token may still need rerouting after a split.
+                CloseSerializer(*info.Serializer);
+            }
+        }
+    }
+
+    void CloseSerializer(IPayloadSerializer& serializer) {
+        // Closing an Arrow serializer can change the size of its buffered batches.
+        const i64 before = serializer.GetMemory();
+        serializer.Close();
+        SerializerMemory += serializer.GetMemory() - before;
+    }
+
     void FlushSerializer(TWriteToken token) {
         const auto& writeInfo = WriteInfos.at(token);
-        for (auto& [shardId, batches] : writeInfo.Serializer->FlushBatchesForce()) {
+        const i64 before = writeInfo.Serializer->GetMemory();
+        auto byShard = writeInfo.Serializer->FlushBatchesForce();
+        YDB_LOG_ENSURE(writeInfo.Serializer->GetMemory() == 0);
+        SerializerMemory -= before;
+        for (auto& [shardId, batches] : byShard) {
             auto& shardInfo = ShardsInfo.GetShard(shardId);
             for (auto& batch : batches) {
                 if (batch && !batch->IsEmpty()) {
@@ -2496,6 +2382,7 @@ private:
         meta.IsFinal = shard.IsClosed() && shard.Size() == shard.GetBatchesInFlight();
         meta.SendAttempts = shard.GetSendAttempts();
         meta.NextOverloadSeqNo = shard.GetOverloadSeqNo();
+        meta.WaitingForResolve = shard.IsWaitingForResolve();
         return meta;
     }
 
@@ -2512,13 +2399,16 @@ private:
         std::optional<NKikimrDataEvents::TMvccSnapshot> MvccSnapshot;
     };
 
-    std::map<TWriteToken, TWriteInfo> WriteInfos;
+    std::shared_ptr<NSharding::IShardingBase> ColumnSharding;
+    TShardPartitionIndex Partitioning;
+    THashMap<TWriteToken, TWriteInfo> WriteInfos;
+    size_t OpenTokens = 0;
+    std::optional<TWriteToken> BufferedToken;
+    i64 SerializerMemory = 0;
 
     TShardsInfo ShardsInfo;
     std::vector<IShardedWriteController::TPendingShardInfo> ShardUpdates;
 
-    std::optional<NSchemeCache::TSchemeCacheNavigate::TEntry> SchemeEntry;
-    TShardPartitionIndex Partitioning;
     std::optional<bool> IsOlap;
 };
 

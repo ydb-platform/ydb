@@ -7,9 +7,17 @@
 
 namespace NKikimr::NKqp {
 
-void TWriteTasksPlanner::AddTask(ui64 cookie, i64 priority, TPaths paths) {
+void TWriteTasksPlanner::AddTask(ui64 cookie, ui64 executionId, i64 localPriority, TPaths paths) {
+    if (ExecutionId != executionId) {
+        // Each executor numbers its sinks from zero. The session starts the next
+        // executor after the previous sinks have sent their final frames, even if
+        // their write tasks still hold paths and are waiting for shard replies.
+        ExecutionId = executionId;
+        ExecutionBase = FirstUnknownPriority;
+    }
+    const i64 priority = ExecutionBase + localPriority;
     YDB_LOG_ENSURE(Blocked.emplace(priority, TTask{cookie, std::move(paths)}).second);
-    // A subsequent executor can reuse priorities without an intervening flush.
+    // Multiple producers can register an already known sink priority.
     if (priority < FirstUnknownPriority) {
         Candidates.emplace(priority, std::nullopt);
     }
@@ -29,11 +37,10 @@ size_t TWriteTasksPlanner::StartUnblockedTasks(TCookies& started) {
         YDB_LOG_ENSURE(it != Blocked.end());
         auto& task = it->second;
 
+        // A blocked task holds no paths. Check the main table first on every wakeup.
         const auto blocker = std::find_if(task.Paths.begin(), task.Paths.end(),
-            [&](const TPathId& path) { return HeldPaths.contains(path); });
+            [this](const TPathId& path) { return HeldPaths.contains(path); });
         if (blocker != task.Paths.end()) {
-            // Waiting on one path is sufficient. In particular, releasing an index
-            // must not wake tasks that still need the same busy main table.
             YDB_LOG_ENSURE(Waiters[*blocker].insert(priority).second);
             if (wakePath && !HeldPaths.contains(*wakePath)) {
                 WakeNext(*wakePath);
@@ -42,7 +49,7 @@ size_t TWriteTasksPlanner::StartUnblockedTasks(TCookies& started) {
         }
 
         for (const auto& path : task.Paths) {
-            YDB_LOG_ENSURE(HeldPaths.insert(path).second);
+            YDB_LOG_ENSURE(HeldPaths.emplace(path, task.Cookie).second);
         }
         started.push_back(task.Cookie);
         YDB_LOG_ENSURE(Active.emplace(task.Cookie, std::move(task.Paths)).second);
@@ -61,16 +68,38 @@ void TWriteTasksPlanner::ReleaseTask(ui64 cookie) {
     Active.erase(it);
 }
 
-void TWriteTasksPlanner::GetActiveCookies(TCookies& cookies) const {
-    cookies.clear();
-    cookies.reserve(Active.size());
-    for (const auto& [cookie, _] : Active) {
-        cookies.push_back(cookie);
+std::optional<ui64> TWriteTasksPlanner::GetPathOwner(const TPathId& path) const {
+    if (const auto* cookie = HeldPaths.FindPtr(path)) {
+        return *cookie;
+    }
+    return std::nullopt;
+}
+
+void TWriteTasksPlanner::MarkTaskBuffered(ui64 cookie) {
+    YDB_LOG_ENSURE(Active.contains(cookie) && BufferedTasks.insert(cookie).second);
+}
+
+void TWriteTasksPlanner::TakeReadyTasks(std::optional<ui64> signalled, bool forceFlush, TCookies& ready) {
+    ready.clear();
+    // Data can arrive while a task is still blocked. StartUnblockedTasks will schedule it.
+    if (signalled && Active.contains(*signalled)) {
+        ready.push_back(*signalled);
+        BufferedTasks.erase(*signalled);
+    }
+    if (forceFlush) {
+        // Drop the bucket array too: subsequent ACKs at the limit often have no tasks to wake.
+        auto buffered = std::exchange(BufferedTasks, {});
+        for (ui64 cookie : buffered) {
+            ready.push_back(cookie);
+        }
     }
 }
 
 void TWriteTasksPlanner::ResetPriorities() {
-    YDB_LOG_ENSURE(Blocked.empty() && Active.empty() && Candidates.empty() && HeldPaths.empty() && Waiters.empty());
+    YDB_LOG_ENSURE(Blocked.empty() && Active.empty() && Candidates.empty() && HeldPaths.empty() && Waiters.empty()
+        && BufferedTasks.empty());
+    ExecutionId.reset();
+    ExecutionBase = 0;
     FirstUnknownPriority = 0;
 }
 

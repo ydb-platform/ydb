@@ -13,7 +13,7 @@ class TWriteStatsAccumulator;
 struct IKqpBufferTableLookupCallbacks {
     virtual ~IKqpBufferTableLookupCallbacks() = default;
 
-    virtual void OnLookupTaskFinished() = 0;
+    virtual void OnLookupTaskFinished(ui64 cookie, const TPathId& pathId) = 0;
     virtual void OnLookupError(
         NYql::NDqProto::StatusIds::StatusCode statusCode,
         NYql::EYqlIssueCode id,
@@ -40,6 +40,7 @@ public:
         ui64 cookie,
         const std::vector<TConstArrayRef<TCell>>& keys,
         bool immediateFail) = 0;
+    virtual void FinishTask(ui64 cookie) = 0;
     virtual bool HasResult(ui64 cookie) = 0;
     virtual bool IsEmpty(ui64 cookie) = 0;
     virtual void ExtractResult(ui64 cookie, std::function<void(TConstArrayRef<TCell>)>&& callback) = 0;

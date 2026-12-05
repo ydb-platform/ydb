@@ -27,10 +27,10 @@ public:
 
     virtual void AddLockTask(
         ui64 cookie,
-        const std::vector<TConstArrayRef<TCell>>& rows) = 0;
+        const std::vector<TConstArrayRef<TCell>>& rows, bool collectRows) = 0;
 
-    virtual bool HasResult(ui64 cookie) = 0;
-    virtual bool IsEmpty(ui64 cookie) = 0;
+    virtual void FinishTask(ui64 cookie) = 0;
+    virtual bool IsFinished(ui64 cookie) = 0;
     virtual void ExtractResult(ui64 cookie, std::function<void(const TOwnedCellVec& row, bool modified)>&& callback) = 0;
 
     virtual TTableId GetTableId() const = 0;

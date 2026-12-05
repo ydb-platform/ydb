@@ -107,11 +107,19 @@ IDataBatchProjectionPtr CreateFulltextTokenizeProjection(
     TConstArrayRef<ui32> indexes,
     std::shared_ptr<NKikimr::NMiniKQL::TScopedAlloc> alloc);
 
-std::vector<ui32> GetIndexes(
-    const TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto> inputColumns,
-    const TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto> additionalInputColumns,
-    const TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto> outputColumns,
-    const bool preferAdditionalInputColumns);
+// Borrows column names from the sink settings for the duration of task construction.
+class TWriteColumnMapping {
+public:
+    using TColumns = TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto>;
+
+    TWriteColumnMapping(TColumns input, TColumns lookup);
+    ui32 CountLocalDefaults(const THashSet<TStringBuf>& defaultColumns, TColumns output) const;
+    std::vector<ui32> GetIndexes(TColumns output, bool preferLookup) const;
+
+private:
+    THashMap<TStringBuf, ui32> Input;
+    THashMap<TStringBuf, ui32> Lookup;
+};
 
 bool IsEqual(
     TConstArrayRef<TCell> cells,
@@ -150,11 +158,6 @@ std::vector<TConstArrayRef<TCell>> CutColumns(
     const std::vector<TConstArrayRef<TCell>>& rows, const ui32 columnsCount);
 
 std::vector<ui32> BuildDefaultMap(
-    const THashSet<TStringBuf>& defaultColumns,
-    const TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto> inputColumns,
-    const TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto> lookupColumns);
-
-ui32 CountLocalDefaults(
     const THashSet<TStringBuf>& defaultColumns,
     const TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto> inputColumns,
     const TConstArrayRef<NKikimrKqp::TKqpColumnMetadataProto> lookupColumns);
@@ -228,10 +231,7 @@ public:
 
     using TWriteToken = ui64;
 
-    // Data ordering invariant:
-    // For two writes A and B:
-    // A happend before B <=> Close(A) happend before Open(B) otherwise Priority(A) < Priority(B).
-
+    // Tokens can open before routing is resolved. The caller schedules Write calls in effect order.
     virtual void Open(
         const TWriteToken token,
         const TTableId TableId,
@@ -239,7 +239,6 @@ public:
         TVector<NKikimrKqp::TKqpColumnMetadataProto>&& keyColumns,
         TVector<NKikimrKqp::TKqpColumnMetadataProto>&& inputColumns,
         const ui32 defaultColumnsCount,
-        const i64 priority,
         // MvccSnapshot of the operation that opened this write token. Each write
         // token belongs to exactly one operation, so the snapshot travels with it.
         const std::optional<NKikimrDataEvents::TMvccSnapshot>& mvccSnapshot) = 0;
@@ -271,7 +270,7 @@ public:
         // QuerySpanId of the batch that triggered this shard update (for TLI attribution).
         ui64 QuerySpanId = 0;
     };
-    virtual void ForEachPendingShard(std::function<void(const TPendingShardInfo&)>&& callback) const = 0;
+    virtual TVector<ui64> GetPendingShardIds() const = 0;
     virtual std::vector<TPendingShardInfo> ExtractShardUpdates() = 0;
 
     virtual ui64 GetShardsCount() const = 0;
@@ -285,6 +284,7 @@ public:
         bool IsFinal = false;
         ui64 SendAttempts = 0;
         ui64 NextOverloadSeqNo = 0;
+        bool WaitingForResolve = false;
     };
     virtual std::optional<TMessageMetadata> GetMessageMetadata(ui64 shardId) = 0;
 
@@ -309,11 +309,13 @@ public:
     virtual void OnMessageSent(ui64 shardId, ui64 cookie) = 0;
 
     virtual void ResetRetries(ui64 shardId, ui64 cookie) = 0;
+    virtual void DeferRetryUntilResolve(ui64 shardId) = 0;
 
     virtual i64 GetMemory() const = 0;
 
     virtual bool IsAllWritesClosed() const = 0;
     virtual bool IsAllWritesFinished() const = 0;
+    virtual bool HasInFlightBatches() const = 0;
 
     virtual bool IsReady() const = 0;
     virtual bool IsEmpty() const = 0;

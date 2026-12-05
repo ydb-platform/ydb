@@ -1,17 +1,24 @@
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
 #include "datashard_ut_common_kqp.h"
 #include "datashard_active_transaction.h"
+#include "datashard_user_table.h"
 
 #include <ydb/core/formats/factory.h>
 #include <ydb/core/tx/long_tx_service/public/lock_handle.h>
+#include <ydb/core/tx/schemeshard/index/build_index.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/tx/tx_proxy/upload_rows.h>
 #include <ydb/core/testlib/actors/block_events.h>
 
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h> // Y_UNIT_TEST_(TWIN|QUAD)
 #include <ydb/core/mind/local.h>
+#include <ydb/library/generated_columns/row_program.h>
 
+#include <yql/essentials/minikql/mkql_alloc.h>
 #include <yql/essentials/minikql/mkql_node_printer.h>
+#include <yql/essentials/minikql/mkql_program_builder.h>
+
+#include <util/generic/algorithm.h>
 
 namespace NKikimr {
 
@@ -158,9 +165,326 @@ namespace {
                 .GetUint64();
     }
 
+    using TSchemeTx = NKikimrTxDataShard::TFlatSchemeTransaction;
+    using TProposeResult = NKikimrTxDataShard::TEvProposeTransactionResult;
+
+    class TGeneratedBuildFinalizationTest {
+    private:
+        static TServer::TPtr MakeServer(TPortManager& ports) {
+            TServerSettings settings(ports.GetPort(2134));
+            settings.SetDomainName("Root").SetUseRealThreads(false);
+            settings.FeatureFlags.SetEnableGeneratedStored(true);
+            settings.FeatureFlags.SetEnableAddColumnGeneratedStored(true);
+            RegisterFormats(settings);
+            return new TServer(settings);
+        }
+
+        TString MakeGeneratedValueProgram() const {
+            NMiniKQL::TScopedAlloc alloc(__LOCATION__);
+            NMiniKQL::TTypeEnvironment env(alloc);
+            NMiniKQL::TProgramBuilder builder(env, *Runtime.GetAppData().FunctionRegistry);
+            auto* valueType = builder.NewOptionalType(builder.NewDataType(NUdf::EDataSlot::Uint32));
+            const auto row = builder.Arg(NMiniKQL::TStructTypeBuilder(env).Add("value", valueType).Build());
+            return NGeneratedColumns::SerializeRowProgram(row, builder.Member(row, "value"), env);
+        }
+
+        TPortManager Ports;
+
+    public:
+        TGeneratedBuildFinalizationTest()
+            : Server(MakeServer(Ports))
+            , Runtime(*Server->GetRuntime())
+            , Sender(Runtime.AllocateEdgeActor())
+        {
+            InitRoot(Server, Sender);
+            const auto [shards, tableId] = CreateShardedTable(Server, Sender, "/Root", "table-1", TShardedTableOptions());
+            UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1u);
+            Shard = shards.front();
+            TableId = tableId;
+            ExecSQL(Server, Sender, "UPSERT INTO `/Root/table-1` (key,value) VALUES (1,10);");
+            Snapshot = CreateVolatileSnapshot(Server, {"/Root/table-1"});
+        }
+
+        auto BlockFinalizationProposals() {
+            return TBlockEvents<TEvDataShard::TEvProposeTransaction>(Runtime, [this](const auto& event) {
+                const auto& record = event->Get()->Record;
+                if (record.GetTxKind() != NKikimrTxDataShard::TX_KIND_SCHEME) {
+                    return false;
+                }
+                TSchemeTx tx;
+                UNIT_ASSERT(tx.ParseFromString(record.GetTxBody()));
+                if (!tx.HasFinalizeBuildIndex()) {
+                    return false;
+                }
+                FinalizeTxId = record.GetTxId();
+                return true;
+            });
+        }
+
+        ui64 StartBuild() {
+            Runtime.Send(new IEventHandle(MakeTxProxyID(), Sender, new TEvTxUserProxy::TEvAllocateTxId()));
+            const auto buildId = Runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvAllocateTxIdResult>(Sender)->Get()->TxId;
+            NKikimrIndexBuilder::TIndexBuildSettings settings;
+            settings.set_source_path("/Root/table-1");
+            auto* column = settings.mutable_column_build_operation()->add_column();
+            column->SetColumnName("g");
+            column->mutable_default_from_literal()->mutable_type()->set_type_id(Ydb::Type::UINT32);
+            auto* expression = column->mutable_default_from_expression();
+            expression->SetExprText("value");
+            expression->SetStored(true);
+            expression->AddDependencyColumnNames("value");
+            column->SetGeneratedProgram(MakeGeneratedValueProgram());
+            Runtime.SendToPipe(TableId.PathId.OwnerId, Sender,
+                new TEvIndexBuilder::TEvCreateRequest(buildId, "/Root", std::move(settings)), 0, GetPipeConfigWithRetries());
+            const auto created = Runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(Sender);
+            UNIT_ASSERT_VALUES_EQUAL_C(created->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS, created->Get()->Record.DebugString());
+            return buildId;
+        }
+
+        NKikimrSchemeOp::TTableDescription ReadShardSchema() {
+            Runtime.SendToPipe(Shard, Sender, new TEvDataShard::TEvGetInfoRequest);
+            const auto result = Runtime.GrabEdgeEventRethrow<TEvDataShard::TEvGetInfoResponse>(Sender);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.UserTablesSize(), 1);
+            return result->Get()->Record.GetUserTables(0).GetDescription();
+        }
+
+        bool IsSchemeColumnBuilding() {
+            const auto table = Navigate(Runtime, Sender, "/Root/table-1", NSchemeCache::TSchemeCacheNavigate::EOp::OpTable);
+            const auto& columns = table->ResultSet.front().Columns;
+            const auto column = FindIf(columns, [](const auto& item) { return item.second.Name == "g"; });
+            UNIT_ASSERT_C(column != columns.end(), "Generated column is missing from SchemeShard metadata");
+            return column->second.IsBuildInProgress;
+        }
+
+        auto FinalizationPlanMatcher() {
+            return [this](const TEvTxProcessing::TEvPlanStep::TPtr& event) {
+                const auto& record = event->Get()->Record;
+                return record.GetTabletID() == Shard
+                    && AnyOf(record.GetTransactions(), [this](const auto& item) { return item.GetTxId() == FinalizeTxId; });
+            };
+        }
+
+        void CheckColumnValue(TStringBuf columnName, const TRowVersion& version, TStringBuf expected) {
+            auto request = MakeHolder<TEvDataShard::TEvReadColumnsRequest>();
+            request->Record.SetTableId(TableId.PathId.LocalPathId);
+            request->Record.SetFromKeyInclusive(true);
+            if (!version.IsMax()) {
+                request->Record.SetSnapshotStep(version.Step);
+                request->Record.SetSnapshotTxId(version.TxId);
+            }
+            request->Record.AddColumns(TString(columnName));
+            request->Record.SetFormat("debug_text");
+            Runtime.SendToPipe(Shard, Sender, request.Release());
+            const auto result = Runtime.GrabEdgeEventRethrow<TEvDataShard::TEvReadColumnsResponse>(Sender);
+            const auto& record = result->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL_C(record.GetStatus(), ui32(NKikimrTxDataShard::TError::OK), record.DebugString());
+            UNIT_ASSERT_STRING_CONTAINS(record.GetBlocks(), expected);
+        }
+
+        void WaitForBuildDone(ui64 buildId) {
+            WaitTxNotification(Server, Sender, buildId);
+            Runtime.SendToPipe(TableId.PathId.OwnerId, Sender,
+                new TEvIndexBuilder::TEvGetRequest("/Root", buildId), 0, GetPipeConfigWithRetries());
+            const auto finished = Runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvGetResponse>(Sender);
+            const auto& build = finished->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL_C(build.GetStatus(), Ydb::StatusIds::SUCCESS, build.DebugString());
+            UNIT_ASSERT_VALUES_EQUAL_C(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE, build.DebugString());
+        }
+
+        void CheckPublishedColumn(const TSchemeTx& tx) {
+            const auto ready = ReadShardSchema();
+            const auto& finalize = tx.GetFinalizeBuildIndex();
+            UNIT_ASSERT_VALUES_EQUAL(ready.GetTableSchemaVersion(), finalize.GetTableSchemaVersion());
+            const auto& column = FindBuildColumn(ready, finalize.GetBuildColumnId());
+            UNIT_ASSERT(!column.GetIsBuildInProgress());
+            UNIT_ASSERT_VALUES_EQUAL(column.GetBuildIndexId(), 0u);
+            CheckColumnValue("g", TRowVersion::Max(), "g = 10");
+            CheckColumnValue("value", Snapshot, "value = 10");
+        }
+
+        static const NKikimrSchemeOp::TColumnDescription& FindBuildColumn(const NKikimrSchemeOp::TTableDescription& schema, ui32 columnId) {
+            const auto& columns = schema.GetColumns();
+            const auto column = FindIf(columns, [columnId](const auto& column) { return column.GetId() == columnId; });
+            UNIT_ASSERT(column != columns.end());
+            return *column;
+        }
+
+        const TServer::TPtr Server;
+        TTestActorRuntime& Runtime;
+        const TActorId Sender;
+        TTableId TableId;
+        ui64 Shard = 0;
+        ui64 FinalizeTxId = 0;
+        TRowVersion Snapshot;
+    };
+
+    TSchemeTx ParseSchemeTx(const NKikimrTxDataShard::TEvProposeTransaction& proposal) {
+        TSchemeTx tx;
+        UNIT_ASSERT(tx.ParseFromString(proposal.GetTxBody()));
+        return tx;
+    }
+
+    TSchemeTx MismatchGeneratedBuildIdentity(TSchemeTx tx, bool mismatchedColumn) {
+        auto& finalize = *tx.MutableFinalizeBuildIndex();
+        if (mismatchedColumn) {
+            finalize.SetBuildColumnId(2); // An ordinary column does not own this build.
+        } else {
+            finalize.SetBuildIndexId(finalize.GetBuildIndexId() + 1);
+        }
+        return tx;
+    }
+
+    void CheckFinalizeSchemeChanged(const TProposeResult& result, TStringBuf reason) {
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), TProposeResult::ERROR, result.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(result.ErrorSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetError(0).GetKind(), NKikimrTxDataShard::TError::SCHEME_CHANGED);
+        UNIT_ASSERT_STRING_CONTAINS(result.GetError(0).GetReason(), reason);
+    }
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(DataShardSnapshots) {
+    Y_UNIT_TEST_TWIN(FinalizeGeneratedBuildRejectsMismatchedIdentity, MismatchedColumn) {
+        TGeneratedBuildFinalizationTest test;
+        auto& runtime = test.Runtime;
+        auto finalization = test.BlockFinalizationProposals();
+        const auto buildId = test.StartBuild();
+        runtime.WaitFor("generated build finalization proposal", [&] { return !finalization.empty(); }, TDuration::Seconds(30));
+
+        const auto before = test.ReadShardSchema();
+        const auto snapshotsBefore = GetSnapshotCount(runtime, test.Shard);
+        const auto schemeBefore = ResolveTableId(test.Server, test.Sender, "/Root/table-1");
+        const auto schemeColumnBuildingBefore = test.IsSchemeColumnBuilding();
+        const auto validProposal = finalization.front()->Get()->Record;
+        const auto proposalSender = finalization.front()->Sender;
+        const auto validTx = ParseSchemeTx(validProposal);
+        const auto& finalize = validTx.GetFinalizeBuildIndex();
+        UNIT_ASSERT(finalize.GetOutcome().HasApplyColumn());
+        UNIT_ASSERT(finalize.GetBuildColumnId());
+        UNIT_ASSERT(finalize.GetBuildIndexId());
+        const auto& column = test.FindBuildColumn(before, finalize.GetBuildColumnId());
+        UNIT_ASSERT(column.GetIsBuildInProgress());
+        UNIT_ASSERT_VALUES_EQUAL(column.GetBuildIndexId(), finalize.GetBuildIndexId());
+
+        const auto wrongIdentity = MismatchGeneratedBuildIdentity(validTx, MismatchedColumn);
+        finalization.front()->Get()->Record.SetTxBody(wrongIdentity.SerializeAsString());
+        TVector<TProposeResult> results;
+        ui32 planned = 0;
+        ui32 notified = 0;
+        const auto matchesFinalizationPlan = test.FinalizationPlanMatcher();
+        auto responses = runtime.AddObserver<TEvDataShard::TEvProposeTransactionResult>([&](const auto& event) {
+            const auto& record = event->Get()->Record;
+            if (record.GetTxId() == test.FinalizeTxId) {
+                results.push_back(record);
+            }
+        });
+        auto plans = runtime.AddObserver<TEvTxProcessing::TEvPlanStep>([&](const auto& event) {
+            if (matchesFinalizationPlan(event)) {
+                ++planned;
+            }
+        });
+        auto notifications = runtime.AddObserver<TEvDataShard::TEvSchemaChanged>([&](const auto& event) {
+            if (event->Get()->Record.GetTxId() == test.FinalizeTxId) {
+                ++notified;
+            }
+        });
+
+        // Release only the malformed proposal. Rejection must precede planning.
+        finalization.Unblock(1);
+        runtime.WaitFor("mismatched generated finalization result", [&] { return !results.empty(); }, TDuration::Seconds(30));
+        CheckFinalizeSchemeChanged(results.front(), "build identity");
+        for (bool reboot : {false, true}) {
+            if (reboot) {
+                RebootTablet(runtime, test.Shard, test.Sender);
+            }
+            const auto after = test.ReadShardSchema();
+            UNIT_ASSERT_VALUES_EQUAL(after.GetTableSchemaVersion(), before.GetTableSchemaVersion());
+            UNIT_ASSERT_VALUES_EQUAL(after.SerializeAsString(), before.SerializeAsString());
+            UNIT_ASSERT_VALUES_EQUAL(GetSnapshotCount(runtime, test.Shard), snapshotsBefore);
+            test.CheckColumnValue("value", test.Snapshot, "value = 10");
+            // Direct reads of hidden generated columns are tracked in https://github.com/ydb-platform/ydb/issues/59560.
+            UNIT_ASSERT_VALUES_EQUAL(ResolveTableId(test.Server, test.Sender, "/Root/table-1").SchemaVersion, schemeBefore.SchemaVersion);
+            UNIT_ASSERT_VALUES_EQUAL(test.IsSchemeColumnBuilding(), schemeColumnBuildingBefore);
+            UNIT_ASSERT_VALUES_EQUAL(planned, 0u);
+            UNIT_ASSERT_VALUES_EQUAL(notified, 0u);
+            for (const auto& response : results) {
+                UNIT_ASSERT_VALUES_EQUAL_C(response.GetStatus(), TProposeResult::ERROR, response.DebugString());
+            }
+        }
+
+        // A valid retry at the same sequence number must still reach planning.
+        TBlockEvents<TEvTxProcessing::TEvPlanStep> completion(runtime, matchesFinalizationPlan);
+        finalization.Stop().Unblock();
+        auto retry = MakeHolder<TEvDataShard::TEvProposeTransaction>();
+        retry->Record = validProposal;
+        runtime.SendToPipe(test.Shard, proposalSender, retry.Release());
+        runtime.WaitFor("valid generated finalization prepared", [&] { return !completion.empty(); }, TDuration::Seconds(30));
+
+        completion.Stop().Unblock();
+        test.WaitForBuildDone(buildId);
+        UNIT_ASSERT_GT(planned, 0u);
+        UNIT_ASSERT_GT(notified, 0u);
+        test.CheckPublishedColumn(validTx);
+    }
+
+    Y_UNIT_TEST_TWIN(FinalizeGeneratedBuildRejectsChangedPreparedRetry, MismatchedColumn) {
+        TGeneratedBuildFinalizationTest test;
+        auto& runtime = test.Runtime;
+        auto finalization = test.BlockFinalizationProposals();
+        const auto buildId = test.StartBuild();
+        runtime.WaitFor("generated build finalization proposal", [&] { return !finalization.empty(); }, TDuration::Seconds(30));
+
+        const auto before = test.ReadShardSchema();
+        const auto validProposal = finalization.front()->Get()->Record;
+        const auto validTx = ParseSchemeTx(validProposal);
+        const auto wrongIdentity = MismatchGeneratedBuildIdentity(validTx, MismatchedColumn);
+        auto changedVersion = validTx;
+        changedVersion.MutableFinalizeBuildIndex()->SetTableSchemaVersion(validTx.GetFinalizeBuildIndex().GetTableSchemaVersion() + 1);
+        auto cleanup = validTx;
+        cleanup.MutableFinalizeBuildIndex()->ClearOutcome();
+        auto cleanupWithoutIdentity = cleanup;
+        cleanupWithoutIdentity.MutableFinalizeBuildIndex()->ClearBuildColumnId();
+        cleanupWithoutIdentity.MutableFinalizeBuildIndex()->ClearBuildIndexId();
+        cleanupWithoutIdentity.MutableSeqNo()->SetRound(validTx.GetSeqNo().GetRound() + 1);
+
+        ui32 notified = 0;
+        auto notifications = runtime.AddObserver<TEvDataShard::TEvSchemaChanged>([&](const auto& event) {
+            if (event->Get()->Record.GetTxId() == test.FinalizeTxId) {
+                ++notified;
+            }
+        });
+        TBlockEvents<TEvTxProcessing::TEvPlanStep> completion(runtime, test.FinalizationPlanMatcher());
+        finalization.Stop().Unblock();
+        runtime.WaitFor("valid generated finalization prepared", [&] { return !completion.empty(); }, TDuration::Seconds(30));
+
+        const auto retryFinalize = [&](const TSchemeTx& body) {
+            auto proposal = MakeHolder<TEvDataShard::TEvProposeTransaction>();
+            proposal->Record = validProposal;
+            proposal->Record.SetTxBody(body.SerializeAsString());
+            runtime.SendToPipe(test.Shard, test.Sender, proposal.Release());
+            return runtime.GrabEdgeEventRethrow<TEvDataShard::TEvProposeTransactionResult>(test.Sender)->Get()->Record;
+        };
+
+        // A prepared finalization remains immutable until its plan arrives.
+        for (bool reboot : {false, true}) {
+            if (reboot) {
+                RebootTablet(runtime, test.Shard, test.Sender);
+            }
+            CheckFinalizeSchemeChanged(retryFinalize(wrongIdentity), "build identity");
+            CheckFinalizeSchemeChanged(retryFinalize(changedVersion), "prepared generated column finalization");
+            CheckFinalizeSchemeChanged(retryFinalize(cleanup), "prepared generated column finalization");
+            CheckFinalizeSchemeChanged(retryFinalize(cleanupWithoutIdentity), "prepared generated column finalization");
+            const auto identical = retryFinalize(validTx);
+            UNIT_ASSERT_VALUES_EQUAL_C(identical.GetStatus(), TProposeResult::PREPARED, identical.DebugString());
+            UNIT_ASSERT_VALUES_EQUAL(test.ReadShardSchema().SerializeAsString(), before.SerializeAsString());
+            UNIT_ASSERT_VALUES_EQUAL(notified, 0u);
+        }
+
+        completion.Stop().Unblock();
+        test.WaitForBuildDone(buildId);
+        UNIT_ASSERT_GT(notified, 0u);
+        test.CheckPublishedColumn(validTx);
+    }
 
     Y_UNIT_TEST(VolatileSnapshotSplit) {
         TPortManager pm;

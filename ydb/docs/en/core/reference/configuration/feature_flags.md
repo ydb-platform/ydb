@@ -29,6 +29,7 @@ Change the `feature_flags` settings only if you are sure of the consequences. In
 | `enable_access_to_index_impl_tables` | Ability to [specify the number of replicas](../../yql/reference/syntax/alter_table/indexes.md) for a secondary index |
 | `enable_backup_service` | [Backup collections](../../concepts/datamodel/backup-collection.md): full and incremental backups for row tables |
 | `enable_changefeeds_export`, `enable_changefeeds_import` | Support for change feeds (changefeed) in backup and restore operations |
+| `enable_background_analyze_change_ratio` | Starting a background `ANALYZE` before the 24-hour interval expires when the [data change threshold](statistics_config.md#background-analyze-change-ratio-threshold-percent) is reached |
 | `enable_column_statistics` | Collecting [column statistics](../../yql/reference/syntax/analyze.md) with `ANALYZE` and using them in the [cost-based optimizer](../../concepts/query_execution/optimizer.md#statistics) to choose query plans |
 | `enable_view_export` | Support for views (`VIEW`) in backup and restore operations |
 | `enable_export_auto_dropping` | Automatic deletion of temporary directories and tables when exporting to S3 |

@@ -4108,15 +4108,20 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
         csController->SetOverridePeriodicWakeupActivationPeriod(TDuration::Seconds(1));
 
         auto helper = TLocalHelper(kikimr);
-        helper.CreateTestOlapTable();
+        helper.CreateTestOlapStandaloneTable();
 
         // A MIN_MAX index gives compacted portions index blobs, so IndexBytes becomes non-zero.
-        ExecQuery(kikimr, false, R"(ALTER OBJECT `/Root/olapStore` (TYPE TABLESTORE) SET (ACTION=UPSERT_INDEX, NAME=index_uid, TYPE=MIN_MAX,
+        ExecQuery(kikimr, false, R"(ALTER OBJECT `/Root/olapTable` (TYPE TABLE) SET (ACTION=UPSERT_INDEX, NAME=index_uid, TYPE=MIN_MAX,
             FEATURES=`{"column_name" : "uid"}`);)");
 
         for (ui32 i = 0; i < 5; ++i) {
-            WriteTestData(kikimr, "/Root/olapStore/olapTable", 1000000 + i * 100000, 300000000 + i * 100000, 10000);
+            WriteTestData(kikimr, "/Root/olapTable", 1000000 + i * 100000, 300000000 + i * 100000, 10000);
         }
+        // The default planner, tiling-s, merges so few portions only on request, and only in a standalone table. The shard
+        // refreshes these counters before it applies a compaction, so the second one shows the result of the first.
+        ExecQuery(kikimr, true, "ALTER TABLE `/Root/olapTable` COMPACT;");
+        WriteTestData(kikimr, "/Root/olapTable", 1000000 + 5 * 100000, 300000000 + 5 * 100000, 10000);
+        ExecQuery(kikimr, true, "ALTER TABLE `/Root/olapTable` COMPACT;");
 
         auto* runtime = kikimr.GetTestServer().GetRuntime();
         auto appCounters = GetServiceCounters(runtime->GetAppData().Counters, "tablets")
@@ -4125,8 +4130,8 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
         auto dataBytes = appCounters->GetCounter("SUM(ColumnShard/DataBytes)", false);
         auto indexBytes = appCounters->GetCounter("SUM(ColumnShard/IndexBytes)", false);
 
-        // Index blobs are produced by async background compaction, and each shard's counters roll up into
-        // the SUM(...) aggregate sensor only periodically, so poll until both surface.
+        // Index blobs are produced by compaction, and each shard's counters roll up into the SUM(...) aggregate
+        // sensor only periodically, so poll until both surface.
         csController->WaitCondition(TDuration::Seconds(30), [&]() { return dataBytes->Val() > 0 && indexBytes->Val() > 0; });
         UNIT_ASSERT_GT(dataBytes->Val(), 0);
         UNIT_ASSERT_GT(indexBytes->Val(), 0);

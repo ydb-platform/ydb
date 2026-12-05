@@ -81,6 +81,14 @@ public:
         return *OptimizerPlanner;
     }
 
+    void StartForcedCompaction(const ui64 operationId, const TSnapshot& requestSnapshot) {
+        OptimizerPlanner->StartForcedCompaction(operationId, requestSnapshot);
+    }
+
+    void FinishForcedCompaction() {
+        OptimizerPlanner->FinishForcedCompaction();
+    }
+
     std::shared_ptr<ITxReader> BuildLoader(const std::shared_ptr<IBlobGroupSelector>& dsGroupSelector, TColumnEngineForLogs& engine);
     bool TestingLoad(IDbWrapper& db, TColumnEngineForLogs& engine);
 

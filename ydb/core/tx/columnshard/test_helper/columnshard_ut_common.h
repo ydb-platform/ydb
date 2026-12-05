@@ -3,6 +3,7 @@
 #include <ydb/core/formats/arrow/arrow_batch_builder.h>
 #include <ydb/core/formats/arrow/rows/view.h>
 #include <ydb/core/protos/tx_columnshard.pb.h>
+#include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/core/scheme/scheme_tabledefs.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
 #include <ydb/core/testlib/tablet_helpers.h>
@@ -138,6 +139,7 @@ struct TTestSchema {
         std::vector<TStorageTier> Tiers;
         bool WaitEmptyAfter = false;
         std::optional<TString> CompactionPlanner;   // the planner class of the table; the node default when not set
+        TString CompactionPlannerFeatures = "{}";   // JSON settings of a tiling-family planner
 
         TTableSpecials() noexcept = default;
 
@@ -168,9 +170,10 @@ struct TTestSchema {
             return WithCompactionPlanner(forced ? std::optional<TString>("tiling++") : std::nullopt);
         }
 
-        TTableSpecials WithCompactionPlanner(const std::optional<TString>& className) const {
+        TTableSpecials WithCompactionPlanner(const std::optional<TString>& className, const TString& features = "{}") const {
             TTableSpecials out = *this;
             out.CompactionPlanner = className;
+            out.CompactionPlannerFeatures = features;
             return out;
         }
 
@@ -514,6 +517,12 @@ inline void PlanCommit(TTestBasicRuntime& runtime, TActorId& sender, const NOlap
 }
 
 void Wakeup(TTestBasicRuntime& runtime, const TActorId& sender, const ui64 shardId);
+
+/// ALTER TABLE ... COMPACT as the schemeshard sends it to a shard of a standalone table: the id names the request, the
+/// same id again is its retry. The default planner, tiling-s, merges a few small portions only on such a request. Wakes
+/// the shard every simulated second until it answers: OK after some work, NOT_NEEDED when there was none.
+NKikimrTxDataShard::TEvCompactTableResult::EStatus CompactTable(TTestBasicRuntime& runtime, const TActorId& sender, const ui64 pathId,
+    const ui64 forcedCompactionTxId, const ui64 shardId = TTestTxConfig::TxTablet0);
 
 ui64 CountLocalDbTableRows(
     TTestBasicRuntime& runtime, ui64 tabletId, const TString& tableName, const TString& rangeSpec, const TString& fieldsSpec);

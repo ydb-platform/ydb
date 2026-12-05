@@ -374,6 +374,9 @@ void StoreStatsSmallBlobsQuotaImpl(bool checkCount) {
     // small steps - instead of merging everything in a single task. That gradual descent, combined with the
     // wide soft..hard band, is what lets usage be observed inside the band on the way down (transition 3).
     appData.ColumnShardConfig.SetCompactionMemoryLimit(1);
+    // The test is built on that planner: the default one, tiling-s, counts this many overlapping portions with compaction
+    // off as an overload and holds the writes.
+    appData.ColumnShardConfig.SetDefaultCompactionPreset("tiling++");
 
     // Use the local scan-snapshot guard (not the registry one) so the cleanup floor is simply
     // GetOutdatedStep() - MaxReadStaleness, i.e. it tracks the plan step directly. The registry guard's

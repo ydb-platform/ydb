@@ -357,6 +357,21 @@ void Wakeup(TTestBasicRuntime& runtime, const TActorId& sender, const ui64 shard
     ForwardToTablet(runtime, shardId, sender, wakeup.release());
 }
 
+NKikimrTxDataShard::TEvCompactTableResult::EStatus CompactTable(
+    TTestBasicRuntime& runtime, const TActorId& sender, const ui64 pathId, const ui64 forcedCompactionTxId, const ui64 shardId) {
+    auto request = std::make_unique<TEvDataShard::TEvCompactTable>(/*ownerId=*/1, pathId);
+    request->Record.SetTxId(forcedCompactionTxId);
+    ForwardToTablet(runtime, shardId, sender, request.release());
+    TEvDataShard::TEvCompactTableResult::TPtr result;
+    for (ui32 i = 0; i < 120 && !result; ++i) {
+        Wakeup(runtime, sender, shardId);
+        runtime.SimulateSleep(TDuration::Seconds(1));
+        result = runtime.GrabEdgeEvent<TEvDataShard::TEvCompactTableResult>(sender, TDuration::MilliSeconds(1));
+    }
+    UNIT_ASSERT_C(result, "the shard has not answered the forced compaction");
+    return result->Get()->Record.GetStatus();
+}
+
 void PlanCommit(TTestBasicRuntime& runtime, TActorId& sender, ui64 shardId, TPlanStep planStep, const TSet<ui64>& txIds) {
     auto plan = std::make_unique<TEvTxProcessing::TEvPlanStep>(planStep.Val(), 0, shardId);
     for (ui64 txId : txIds) {
@@ -553,8 +568,8 @@ void TTestSchema::InitSchema(const std::vector<NArrow::NTest::TTestColumn>& colu
     if (specials.CompactionPlanner) {
         auto* plannerConstructor = schema->MutableOptions()->MutableCompactionPlannerConstructor();
         plannerConstructor->SetClassName(*specials.CompactionPlanner);
-        if (*specials.CompactionPlanner == "tiling++") {
-            plannerConstructor->MutableTiling()->SetJson("{}");
+        if (*specials.CompactionPlanner == "tiling++" || *specials.CompactionPlanner == "tiling-s") {
+            plannerConstructor->MutableTiling()->SetJson(specials.CompactionPlannerFeatures);
         } else if (*specials.CompactionPlanner == "lc-buckets") {
             plannerConstructor->MutableLCBuckets();   // the default levels
         } else {

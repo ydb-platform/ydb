@@ -162,6 +162,15 @@ void TGeneralCompactColumnEngineChanges::DoWriteIndexOnComplete(NColumnShard::TC
             context.FinishedSuccessfully, context.BlobsWritten, context.BytesWritten);
     }
     NChanges::TGeneralCompactionCounters::OnCompactionWriteIndexCompleted(context.BlobsWritten, context.BytesWritten);
+    ui64 rawBytesOut = 0;
+    ui64 rowsOut = 0;
+    for (const auto& portion : AppendedPortions) {
+        const auto& info = portion.GetPortionResult().GetPortionInfo();
+        rawBytesOut += info.GetTotalRawBytes();
+        rowsOut += info.GetRecordsCount();
+    }
+    NChanges::TGeneralCompactionCounters::ForReason(GetTaskReason()).OnWritten(AppendedPortions.size(), context.BytesWritten, rawBytesOut,
+        rowsOut);
 }
 
 void TGeneralCompactColumnEngineChanges::DoStart(NColumnShard::TColumnShard& self) {
@@ -169,6 +178,27 @@ void TGeneralCompactColumnEngineChanges::DoStart(NColumnShard::TColumnShard& sel
     TBase::DoStart(self);
     const TSimplePortionsGroupInfo compacted = GranuleMeta->GetDataStats().GetCompacted();
     self.Counters.GetCSCounters().OnSplitCompactionInfo(compacted.GetBlobBytes(), compacted.GetCount());
+    StartMonotonic = TMonotonic::Now();
+    ui64 bytesIn = 0;
+    ui64 rawBytesIn = 0;
+    ui64 rowsIn = 0;
+    for (const auto& p : SwitchedPortions) {
+        bytesIn += p->GetTotalBlobBytes();
+        rawBytesIn += p->GetTotalRawBytes();
+        rowsIn += p->GetRecordsCount();
+    }
+    // A metadata move reads nothing: its moved portions count as inputs with zero bytes.
+    NChanges::TGeneralCompactionCounters::ForReason(GetTaskReason()).OnStart(SwitchedPortions.size() + GetPortionsToMove().GetSize(), bytesIn,
+        rawBytesIn, rowsIn, *StartMonotonic - CreationMonotonic);
+}
+
+void TGeneralCompactColumnEngineChanges::DoOnFinish(NColumnShard::TColumnShard& self, TChangesFinishContext& context) {
+    TBase::DoOnFinish(self, context);
+    // A change aborted before its start is not a task of the per-reason counters.
+    if (StartMonotonic) {
+        NChanges::TGeneralCompactionCounters::ForReason(GetTaskReason()).OnFinish(context.FinishedSuccessfully,
+            TMonotonic::Now() - *StartMonotonic);
+    }
 }
 
 NColumnShard::ECumulativeCounters TGeneralCompactColumnEngineChanges::GetCounterIndex(const bool isSuccess) const {

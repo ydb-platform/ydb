@@ -82,7 +82,7 @@ ui64 IOptimizerPlanner::GetBadPortionsLimit() const {
 }
 
 std::shared_ptr<IOptimizerPlannerConstructor> IOptimizerPlannerConstructor::BuildDefault() {
-    return BuildDefault(NKikimrConfig::TColumnShardConfig::default_instance().GetDefaultCompactionPreset());
+    return BuildDefault(TString("tiling-s"));
 }
 
 }   // namespace NKikimr::NOlap::NStorageOptimizer

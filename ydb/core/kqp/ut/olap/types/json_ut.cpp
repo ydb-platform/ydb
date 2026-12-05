@@ -203,7 +203,8 @@ Y_UNIT_TEST_SUITE(KqpOlapJson) {
             (1u, JsonDocument(@@{"\u0061":{"b":"merged_nested"},"a.b":"merged_flat","a[0]":{"b":"merged_literal"},"\u0061":[{"b":"merged_array"}],"":{"x":"merged_empty"},
                 "q\"u":{"b":"merged_quote"},"slash\/key":{"b":"merged_slash"},"?":{"x":"merged_question"}}@@));
         ------
-        ONE_COMPACTION
+        ONE_COMPACTION:
+        ALTER TABLE `/Root/ColumnTable` COMPACT
         ------
         READ: SELECT Col1 FROM `/Root/ColumnTable` WHERE JSON_VALUE(Col2, "$.a.b") = "merged_nested";
         EXPECTED: [[1u]]
@@ -1705,7 +1706,8 @@ Y_UNIT_TEST_SUITE(KqpOlapJson) {
         DATA:
         REPLACE INTO `/Root/ColumnTable` (Col1, Col2) VALUES (3u, JsonDocument('{"a":"two"}')), (4u, JsonDocument('{"a":"one"}'))
         ------
-        ONE_COMPACTION
+        ONE_COMPACTION:
+        ALTER TABLE `/Root/ColumnTable` COMPACT
         ------
         READ: SELECT * FROM `/Root/ColumnTable` ORDER BY Col1;
         EXPECTED: [[1u;["{\"a\":\"one\"}"]];[2u;#];[3u;["{\"a\":\"two\"}"]];[4u;["{\"a\":\"one\"}"]]]

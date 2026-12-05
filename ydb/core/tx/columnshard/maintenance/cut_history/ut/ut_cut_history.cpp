@@ -493,9 +493,8 @@ public:
         Schema(true, 1, inheritPortionStorage);
         Write(1, 0, 1000);
         Write(2, 0, 1000);
-        for (ui32 i = 0; i < 60 && !Controller->GetCompactionFinishedCounter().Val(); ++i) {
-            WakeupAndDispatch(1);
-        }
+        UNIT_ASSERT_VALUES_EQUAL(
+            CompactTable(Runtime, Sender, TableId, /*forcedCompactionTxId=*/1, TabletId), NKikimrTxDataShard::TEvCompactTableResult::OK);
         UNIT_ASSERT(Controller->GetCompactionFinishedCounter().Val());
         const auto& index = Controller->GetTheOnlyShard()->GetIndexAs<NOlap::TColumnEngineForLogs>();
         for (const auto& [_, granule] : index.GetTables()) {

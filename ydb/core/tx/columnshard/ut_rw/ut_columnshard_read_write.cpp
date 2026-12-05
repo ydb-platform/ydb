@@ -2291,10 +2291,8 @@ Y_UNIT_TEST_SUITE(TColumnShardInit) {
 
         RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
         csControllerGuard->EnableBackground(NKikimr::NYDBTest::ICSController::EBackground::Compaction);
-        for (ui32 i = 0; i < 60 && !csControllerGuard->GetCompactionFinishedCounter().Val(); ++i) {
-            ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new NColumnShard::TEvPrivate::TEvPeriodicWakeup(true));
-            runtime.SimulateSleep(TDuration::Seconds(1));
-        }
+        UNIT_ASSERT_VALUES_EQUAL(
+            CompactTable(runtime, sender, tableId, /*forcedCompactionTxId=*/1), NKikimrTxDataShard::TEvCompactTableResult::OK);
         UNIT_ASSERT_GT(csControllerGuard->GetCompactionFinishedCounter().Val(), 0);
     }
 
@@ -3148,6 +3146,102 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
         t.SendCompact(3, true);   // a new operation: its threshold is the new current schema
         UNIT_ASSERT_VALUES_EQUAL(t.WaitResult(), TResult::OK);
         t.AssertVersionsOnReply({ 5 });
+    }
+
+    Y_UNIT_TEST(TilingSCompactsMovesAndSurvivesRestart) {
+        // A standalone column table on the tiling-s planner without a delay trigger, so that only a forced
+        // compaction (ALTER TABLE ... COMPACT) takes data to the line: it compacts up to the request and stops there.
+        TTestBasicRuntime runtime;
+        TTester::Setup(runtime);
+        auto csControllerGuard = NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<TDefaultTestsController>();
+        csControllerGuard->SetOverridePeriodicWakeupActivationPeriod(TDuration::Seconds(1));
+        csControllerGuard->DisableBackground(NKikimr::NYDBTest::ICSController::EBackground::Compaction);
+
+        TActorId sender = runtime.AllocateEdgeActor();
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(TTestTxConfig::TxTablet0, TTabletTypes::ColumnShard), &CreateColumnShard);
+        {
+            TDispatchOptions options;
+            options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTablet::EvBoot));
+            runtime.DispatchEvents(options);
+        }
+
+        const ui64 tableId = 1;
+        auto schema = TTestSchema::YdbSchema();
+        auto pk = TTestSchema::YdbPkSchema();
+        // Height 2 triggers a level task, the settle time is one second, and test portions never count as small. The
+        // overload edges stay far away: at an edge the planner reports overload and the shard queues writes until
+        // compaction catches up, which with compaction disabled would stall the writes below.
+        auto specials = TTestSchema::TTableSpecials().WithCompactionPlanner("tiling-s",
+            R"({"trigger_height": 2, "overload_height": 100, "settle_time_seconds": 1, "accumulator_portion_size_limit": 1024,)"
+            R"( "delay_trigger_seconds": null})");
+        TString txBody = TTestSchema::CreateStandaloneTableTxBody(tableId, schema, pk, specials);
+        Y_UNUSED(SetupSchema(runtime, sender, txBody, /*txId=*/10));
+
+        ui64 writeId = 0;
+        ui64 txId = 100;
+        std::optional<NTxUT::TPlanStep> lastPlanStep;
+        const auto writeAndCommit = [&](const TString& data) {
+            std::vector<ui64> writeIds;
+            UNIT_ASSERT(WriteData(runtime, sender, writeId++, tableId, data, schema, true, &writeIds));
+            const auto planStep = ProposeCommit(runtime, sender, txId, writeIds);
+            PlanCommit(runtime, sender, planStep, txId);
+            ++txId;
+            lastPlanStep = planStep;
+        };
+        const auto rows = [&]() {
+            return ReadAllAsBatch(runtime, tableId, NOlap::TSnapshot::MaxForPlanStep(*lastPlanStep), schema)->num_rows();
+        };
+        // Every wakeup lets the shard start compaction tasks.
+        const auto wakeup = [&]() {
+            ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new NColumnShard::TEvPrivate::TEvPeriodicWakeup(true));
+            runtime.SimulateSleep(TDuration::Seconds(1));
+        };
+        const auto tasksStarted = [&]() {
+            return csControllerGuard->GetCompactionStartedCounter().Val();
+        };
+        // The schemeshard's request carries the id of the forced compaction: the same id again is a retry, another one
+        // a new forced compaction. The shard holds the request while there is work for it.
+        const auto compactAndWait = [&](const ui64 forcedCompactionTxId) {
+            return CompactTable(runtime, sender, tableId, forcedCompactionTxId);
+        };
+
+        // Five overlapping writes form a stack on level 2.
+        const TString data = MakeTestBlob({ 0, 75 * 1000 }, schema);
+        for (ui32 i = 0; i < 5; ++i) {
+            writeAndCommit(data);
+        }
+        runtime.SimulateSleep(TDuration::Seconds(3));
+        const auto rowsBefore = rows();
+        UNIT_ASSERT_VALUES_EQUAL(rowsBefore, 75 * 1000);
+
+        // Compaction enabled: the stack is merged and taken to the line, and the request is answered OK once nothing
+        // written before it is left outside the line.
+        csControllerGuard->EnableBackground(NKikimr::NYDBTest::ICSController::EBackground::Compaction);
+        UNIT_ASSERT_VALUES_EQUAL(compactAndWait(1), NKikimrTxDataShard::TEvCompactTableResult::OK);
+        UNIT_ASSERT_GE(tasksStarted(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(rows(), rowsBefore);
+
+        // After a restart the planner is rebuilt from the portions: everything is in the line, a new request has
+        // nothing to wait for and is answered NOT_NEEDED at once, and the data is intact.
+        RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
+        UNIT_ASSERT_VALUES_EQUAL(rows(), rowsBefore);
+        UNIT_ASSERT_VALUES_EQUAL(compactAndWait(2), NKikimrTxDataShard::TEvCompactTableResult::NOT_NEEDED);
+
+        // A fresh portion with a key range of its own waits on level 2: there is no delay trigger, and the request
+        // that was answered does not work for it.
+        writeAndCommit(MakeTestBlob({ 100 * 1000, 110 * 1000 }, schema));
+        const auto startedBeforeMove = tasksStarted();
+        for (ui32 i = 0; i < 5; ++i) {
+            wakeup();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(tasksStarted(), startedBeforeMove);
+        // A new request does: the advance moves the portion into the line by metadata, a task that reads no blobs, and
+        // the request is answered after exactly that one task. Its retry finds nothing to do.
+        UNIT_ASSERT_VALUES_EQUAL(compactAndWait(3), NKikimrTxDataShard::TEvCompactTableResult::OK);
+        UNIT_ASSERT_VALUES_EQUAL(tasksStarted(), startedBeforeMove + 1);
+        UNIT_ASSERT_VALUES_EQUAL(compactAndWait(3), NKikimrTxDataShard::TEvCompactTableResult::NOT_NEEDED);
+        UNIT_ASSERT_VALUES_EQUAL(tasksStarted(), startedBeforeMove + 1);
+        UNIT_ASSERT_VALUES_EQUAL(rows(), rowsBefore + 10 * 1000);
     }
 
     Y_UNIT_TEST(WriteReadDuplicate) {

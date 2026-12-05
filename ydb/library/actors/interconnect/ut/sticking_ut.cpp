@@ -1,6 +1,7 @@
 #include <ydb/library/actors/interconnect/ut/lib/node.h>
 #include <ydb/library/actors/interconnect/ut/lib/ic_test_cluster.h>
 #include <library/cpp/testing/unittest/registar.h>
+#include <ydb/library/actors/core/monotonic.h>
 
 using namespace NActors;
 
@@ -34,16 +35,21 @@ public:
     )
 };
 
+constexpr auto MaxPingDelay = TDuration::MilliSeconds(500);
+
 class TPinger : public TActorBootstrapped<TPinger> {
     ui32 PingInFlight = 0;
     TActorId PongerId;
     TDuration MaxRTT;
     NMonitoring::TDynamicCounters::TCounterPtr CompletedBatches;
+    NMonitoring::TDynamicCounters::TCounterPtr LastBatchUs;
 
 public:
-    TPinger(TActorId pongerId, NMonitoring::TDynamicCounters::TCounterPtr completedBatches)
+    TPinger(TActorId pongerId, NMonitoring::TDynamicCounters::TCounterPtr completedBatches,
+            NMonitoring::TDynamicCounters::TCounterPtr lastBatchUs)
         : PongerId(pongerId)
         , CompletedBatches(std::move(completedBatches))
+        , LastBatchUs(std::move(lastBatchUs))
     {}
 
     void Bootstrap() {
@@ -70,9 +76,10 @@ public:
         if (MaxRTT < rtt) {
             MaxRTT = rtt;
             Cerr << "Updated MaxRTT# " << MaxRTT << Endl;
-            Y_ABORT_UNLESS(MaxRTT <= TDuration::MilliSeconds(500));
+            Y_ABORT_UNLESS(MaxRTT <= MaxPingDelay);
         }
         if (--PingInFlight == 0) {
+            *LastBatchUs = TMonotonic::Now().MicroSeconds();
             CompletedBatches->Inc();
             StartBatch();
         }
@@ -103,10 +110,14 @@ Y_UNIT_TEST_SUITE(Sticking) {
 
         const TActorId ponger = node2.RegisterActor(new TPonger());
         auto completedBatches = counters->GetCounter("CompletedPingBatches", true);
-        node1.RegisterActor(new TPinger(ponger, completedBatches));
+        auto lastBatchUs = counters->GetCounter("LastCompletedPingBatchUs");
+        node1.RegisterActor(new TPinger(ponger, completedBatches, lastBatchUs));
 
         Sleep(TDuration::Seconds(10));
         const auto count = completedBatches->Val();
         UNIT_ASSERT_C(count >= 2, "Completed ping batches: " << count);
+        const auto lastBatch = TMonotonic::MicroSeconds(lastBatchUs->Val());
+        const auto stalledFor = TMonotonic::Now() - lastBatch;
+        UNIT_ASSERT_C(stalledFor <= MaxPingDelay, "No completed ping batch for " << stalledFor);
     }
 }

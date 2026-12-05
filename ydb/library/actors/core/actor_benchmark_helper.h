@@ -179,6 +179,9 @@ struct TActorBenchmark {
                     SpecialSend(ev, ctx, true);
                 }
             }
+            if (IsLeader) {
+                CheckWorkIsDone();
+            }
         }
 
         void SpecialSend(TAutoPtr<IEventHandle> ev, const TActorContext &ctx, bool own) {
@@ -525,6 +528,12 @@ struct TActorBenchmark {
     }
 
     static auto BenchStarContentedThreads(ui32 threads, ui32 actorsPairsCount, EPoolType poolType, ESendingType sendingType, TDuration testDuration = TDuration::Zero(), ui32 starMultiply=10) {
+        UNIT_ASSERT(threads && actorsPairsCount && starMultiply);
+        const ui64 leaderEvents = ui64(TSettings::TotalEventsAmountPerThread) * threads / actorsPairsCount / 2;
+        UNIT_ASSERT(testDuration || leaderEvents);
+        // Each active follower receives one ping at startup.
+        const ui32 activeFollowers = testDuration ? starMultiply : ::Min<ui64>(starMultiply, leaderEvents);
+
         THolder<TActorSystemSetup> setup = InitActorSystemSetup(poolType, 1, threads, true);
         TActorSystem actorSystem(setup);
         actorSystem.Start();
@@ -534,18 +543,15 @@ struct TActorBenchmark {
 
         TEventSharedCounters sharedCounters(actorsPairsCount);
 
-        ui64 totalEvents = TSettings::TotalEventsAmountPerThread * threads;
-        ui64 eventsPerPair = totalEvents / actorsPairsCount;
-
         for (ui32 i = 0; i < actorsPairsCount; ++i) {
             ui32 followerPoolId = 0;
             ui32 leaderPoolId = 0;
             std::vector<TActorId> receivers;
-            for (ui32 idx = 0; idx < starMultiply; ++idx) {
+            for (ui32 idx = 0; idx < activeFollowers; ++idx) {
                 TActorId followerId = actorSystem.Register(
                     new TSendReceiveActor(
                         TSendReceiveActorParams{
-                            .OtherEvents = eventsPerPair / 2 / starMultiply,
+                            .OtherEvents = leaderEvents / activeFollowers + (idx < leaderEvents % activeFollowers),
                             .EndlessSending = bool(testDuration),
                             .Allocation = false,
                             .SharedCounters = &sharedCounters,
@@ -559,7 +565,7 @@ struct TActorBenchmark {
             THolder<IActor> leader{
                 new TTestEndDecorator(
                     THolder(new TSendReceiveActor(TSendReceiveActorParams{
-                        .OwnEvents = eventsPerPair / 2,
+                        .OwnEvents = leaderEvents,
                         .EndlessSending = bool(testDuration),
                         .Receivers=receivers,
                         .Allocation = false,

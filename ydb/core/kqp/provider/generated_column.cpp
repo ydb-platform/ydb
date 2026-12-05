@@ -100,11 +100,13 @@ namespace {
 
 using namespace NNodes;
 
-TExprNode::TPtr CompileText(const TString& sqlText, TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder,
+TExprNode::TPtr CompileText(const TString& sqlText, bool isDefaultExpression, TExprContext& ctx,
+    NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder,
     const IModuleResolver::TPtr& moduleResolver)
 {
     auto translationSettings = settingsBuilder.Build(ctx);
     translationSettings.Mode = NSQLTranslation::ESqlMode::LIMITED_VIEW;
+    translationSettings.IsDefaultExpression = isDefaultExpression;
 
     NSQLTranslation::TTranslators translators(nullptr,
         NKikimr::NKqp::MakeKqpSqlV1Translator(settingsBuilder.GetIsAmbiguityError(), /*enableRemoteEmbedderAlias=*/false),
@@ -404,7 +406,7 @@ TExprNode::TPtr CompileScalarExpr(const TString& sqlText, const TDiagnostics& di
     TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder,
     const IModuleResolver::TPtr& moduleResolver)
 {
-    auto queryGraph = CompileText(sqlText, ctx, settingsBuilder, moduleResolver);
+    auto queryGraph = CompileText(sqlText, kind == EColumnExpressionKind::Default, ctx, settingsBuilder, moduleResolver);
     if (!queryGraph) {
         ctx.AddError(TIssue(diagnostics.CompileFailure));
         return nullptr;

@@ -161,6 +161,8 @@ struct TTranslationSettings {
     bool AllowTablesFunction = false;
 
     bool ValidateViewStatement = true;
+    // Set during DEFAULT expression translation, including recompilation from schema metadata.
+    bool IsDefaultExpression = false;
 
     TVector<TString> ExtraSystemColumnPrefixes;
 

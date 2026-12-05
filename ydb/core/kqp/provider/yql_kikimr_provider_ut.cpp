@@ -1,5 +1,6 @@
 #include "generated_column.h"
 #include "row_expression_determinism.h"
+#include "row_expression_udf_determinism.h"
 #include "yql_kikimr_provider_impl.h"
 #include "yql_kikimr_provider.h"
 #include "yql_kikimr_settings.h"
@@ -207,6 +208,27 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
 
         types.UdfModules.emplace("Json2", TUdfInfo{.FileAlias = "import.so", .Prefix = {}});
         UNIT_ASSERT(AnalyzeRowExpression(*call, *row, &types, nullptr, registry.Get()).Result == Unknown);
+    }
+
+    Y_UNIT_TEST(RowDeterminismRejectsDsvSerialization) {
+        using namespace NKikimr::NMiniKQL;
+        using enum ERowUdfDeterminism;
+
+        auto registry = CreateFunctionRegistry(CreateBuiltinRegistry())->Clone();
+        FillStaticModules(*registry);
+        TTypeAnnotationContext types;
+        types.UdfResolver = NCommon::CreateSimpleUdfResolver(registry.Get());
+        UNIT_ASSERT(registry->GetModuleFunctions("Dsv").contains("Serialize"));
+
+        TExprContext ctx;
+        const auto pos = TPositionHandle();
+        const auto classify = [&](TStringBuf name) {
+            auto udf = ctx.NewCallable(pos, "Udf", {ctx.NewAtom(pos, name), ctx.NewCallable(pos, "Void", {})});
+            return ClassifyRowUdf(*udf, &types, registry.Get());
+        };
+
+        UNIT_ASSERT(classify("Dsv.Parse") == Deterministic);
+        UNIT_ASSERT(classify("Dsv.Serialize") == Unknown);
     }
 
     Y_UNIT_TEST(RowDeterminismRejectsContextAndUnresolvedCallables) {

@@ -113,7 +113,7 @@ EContract FindContract(TStringBuf module, TStringBuf function) {
             "TryAsUint64", "AsDouble", "TryAsDouble", "AsString", "TryAsString", "AsUtf8", "TryAsUtf8", "AsList",
             "TryAsList", "AsDict", "TryAsDict",
         }},
-        {"Dsv", {"Parse", "ReadRecord", "Serialize"}},
+        {"Dsv", {"Parse", "ReadRecord"}},
         {"Compress", {"Gzip", "Zlib", "Brotli", "Lzma", "BZip2", "Snappy", "Zstd"}},
         {"Decompress", {"Gzip", "Zlib", "Brotli", "Lzma", "BZip2", "Snappy", "Zstd", "Xz"}},
         {"TryDecompress", {"Gzip", "Zlib", "Brotli", "Lzma", "BZip2", "Snappy", "Zstd", "Xz"}},

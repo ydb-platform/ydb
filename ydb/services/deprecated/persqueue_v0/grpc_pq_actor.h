@@ -718,6 +718,7 @@ private:
     [[nodiscard]] bool ProcessAnswer(const NActors::TActorContext& ctx, TIntrusivePtr<TFormedReadResponse> formedResponse); // returns false if actor died
 
     void RegisterSessions(const NActors::TActorContext& ctx);
+    void LogSession(const TActorContext& ctx);
     void RegisterSession(const TActorId& pipe, const TString& topic, const TActorContext& ctx);
 
     struct TPartitionActorInfo;
@@ -938,6 +939,7 @@ private:
     NKikimr::NPQ::TMultiCounter SLITotal;
     NKikimr::NPQ::TMultiCounter SLIErrors;
     TInstant StartTime;
+    TInstant LogSessionDeadline = TInstant::Zero();
     NKikimr::NPQ::TPercentileCounter InitLatency;
     NKikimr::NPQ::TPercentileCounter CommitLatency;
     NKikimr::NPQ::TMultiCounter SLIBigLatency;

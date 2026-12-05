@@ -693,18 +693,18 @@ public:
         return Batches.empty();
     }
 
-    IDataBatchPtr Flush(bool force) {
-        if ((!Batches.empty() && force) || Batches.size() > 1) {
-            YDB_LOG_ENSURE(MaxBytesPerBatch || Batches.size() == 1);
-            Memory -= Batches.front()->GetMemory();
-            auto res = Batches.front()->Build();
-            Batches.pop_front();
-
-            return res;
+    IDataBatchPtr Flush() {
+        if (Batches.empty()) {
+            // A lookup or projection can produce a valid batch with zero rows.
+            auto poolAlloc = CreateOffloadedPoolAllocator(Alloc);
+            return MakeIntrusive<TRowBatch>(TOwnedCellVecBatch(poolAlloc->CreateMemoryPool()), poolAlloc);
         }
 
-        auto poolAlloc = CreateOffloadedPoolAllocator(Alloc);
-        return MakeIntrusive<TRowBatch>(TOwnedCellVecBatch(poolAlloc->CreateMemoryPool()), poolAlloc);
+        YDB_LOG_ENSURE(MaxBytesPerBatch || Batches.size() == 1);
+        Memory -= Batches.front()->GetMemory();
+        auto batch = Batches.front()->Build();
+        Batches.pop_front();
+        return batch;
     }
 
     i64 AddRow(TConstArrayRef<TCell> row) {
@@ -760,7 +760,7 @@ public:
     }
 
     IDataBatchPtr Flush() override {
-        return RowBatcher.Flush(true);
+        return RowBatcher.Flush();
     }
 
 private:
@@ -805,7 +805,7 @@ public:
     }
 
     IDataBatchPtr Build() override {
-        return RowBatcher.Flush(true);
+        return RowBatcher.Flush();
     }
 
 private:
@@ -861,7 +861,7 @@ public:
     }
 
     IDataBatchPtr Build() override {
-        return RowBatcher.Flush(true);
+        return RowBatcher.Flush();
     }
 
 private:
@@ -954,7 +954,7 @@ public:
         std::vector<std::pair<ui64, IDataBatchPtr>> result;
         result.reserve(shardBatchers.size());
         for (auto& [shardId, batcher] : shardBatchers) {
-            auto fragment = batcher.Flush(true);
+            auto fragment = batcher.Flush();
             YDB_LOG_ENSURE(!fragment->IsEmpty());
             YDB_LOG_ENSURE(batcher.IsEmpty());
             YDB_LOG_ENSURE(fragment->GetSerializedMemory() <= originalSerializedSize);
@@ -984,23 +984,14 @@ public:
         return Batchers.empty();
     }
 
-    IDataBatchPtr ExtractNextBatch(TRowsBatcher& batcher, bool force) {
-        const i64 before = batcher.GetMemory();
-        auto batch = batcher.Flush(force);
-        Memory -= before - batcher.GetMemory();
-        return batch;
-    }
-
     TBatches FlushBatchesForce() override {
         TBatches result;
         for (auto& [shardId, batcher] : Batchers) {
-            while (true) {
-                auto batch = ExtractNextBatch(batcher, true);
-                if (batch->IsEmpty()) {
-                    break;
-                }
-                result[shardId].emplace_back(batch);
-            };
+            Memory -= batcher.GetMemory();
+            auto& shardBatches = result[shardId];
+            while (!batcher.IsEmpty()) {
+                shardBatches.emplace_back(batcher.Flush());
+            }
         }
         Batchers.clear();
         YDB_LOG_ENSURE(Memory == 0);
@@ -1040,7 +1031,7 @@ public:
     }
 
     IDataBatchPtr Flush() override {
-        auto result = RowBatcher.Flush(true);
+        auto result = RowBatcher.Flush();
         YQL_ENSURE(RowBatcher.IsEmpty());
         return result;
     }
@@ -1143,7 +1134,7 @@ public:
             FlushPrefix(prefix, prefixTokens);
         }
         PrefixBuffers.clear();
-        auto result = RowBatcher.Flush(true);
+        auto result = RowBatcher.Flush();
         YQL_ENSURE(RowBatcher.IsEmpty());
         return result;
     }
@@ -1214,19 +1205,19 @@ public:
     }
 
     IDataBatchPtr FlushDocs() override {
-        auto result = DocsBatcher.Flush(true);
+        auto result = DocsBatcher.Flush();
         YQL_ENSURE(DocsBatcher.IsEmpty());
         return result;
     }
 
     IDataBatchPtr FlushDict() override {
-        auto result = DictBatcher.Flush(true);
+        auto result = DictBatcher.Flush();
         YQL_ENSURE(DictBatcher.IsEmpty());
         return result;
     }
 
     IDataBatchPtr FlushStats() override {
-        auto result = StatsBatcher.Flush(true);
+        auto result = StatsBatcher.Flush();
         YQL_ENSURE(StatsBatcher.IsEmpty());
         return result;
     }
@@ -1635,7 +1626,6 @@ public:
             Batches.emplace_back(std::move(batch));
             Memory += Batches.back().GetMemory();
             PendingBatches++;
-            HasReadInBatch |= Batches.back().HasRead;
         }
 
         void PushReroutedBatches(std::vector<TBatchWithMetadata>&& batches) {
@@ -1647,7 +1637,6 @@ public:
             for (const auto& batch : batches) {
                 Memory += batch.GetMemory();
                 ++PendingBatches;
-                HasReadInBatch |= batch.HasRead;
             }
             // TODO: check if we really need it? Maybe order is already guaranteed?
             Batches.insert(pos, std::make_move_iterator(batches.begin()), std::make_move_iterator(batches.end()));
@@ -1702,10 +1691,6 @@ public:
             ++OverloadSeqNo;
         }
 
-        bool HasRead() const {
-            return HasReadInBatch;
-        }
-
         // Next 1-based uncommitted write seq num in this shard's chain, assigned when
         // batches are formed and carried by the batch itself on resend.
         ui64 AllocateWriteSeqNum() {
@@ -1722,7 +1707,6 @@ public:
         std::unordered_set<ui64>& PendingShards;
         i64& Memory;
         ui64& PendingBatches;
-        bool HasReadInBatch = false;
 
         ui64 WriteSeqNum = 0;
 

@@ -2523,7 +2523,6 @@ private:
         auto filteredBatch = rowsBatcher->Flush();
         ProcessBatches.push_back(std::move(filteredBatch));
         ProcessCells.clear();
-        KeyToIndexes.clear();
 
         if (ProcessBatches.back()->GetRowsCount() == 0) {
             ProcessBatches.clear();
@@ -2540,15 +2539,12 @@ private:
 
     TPrimaryKeysSet PrepareProcessCellsAndKeys() {
         TPrimaryKeysSet primaryKeysSet;
-        size_t index = 0;
         ProcessCells.clear();
-        KeyToIndexes.clear();
         for (const auto& batch : ProcessBatches) {
             for (const auto& row : GetRows(batch)) {
                 const auto& key = row.first(KeyColumnTypes.size());
                 ProcessCells.push_back(row);
                 primaryKeysSet.insert(key);
-                KeyToIndexes[key].push_back(index++);
             }
         }
         return primaryKeysSet;
@@ -2557,7 +2553,6 @@ private:
     bool StartMainTableLock() {
         YDB_LOG_ENSURE(NeedLock());
         YDB_LOG_ENSURE(ProcessCells.empty());
-        YDB_LOG_ENSURE(KeyToIndexes.empty());
         TPrimaryKeysSet primaryKeysSet = PrepareProcessCellsAndKeys();
         YDB_LOG_ENSURE(!ProcessCells.empty());
 
@@ -2573,7 +2568,6 @@ private:
     bool StartMainTableLookup() {
         YDB_LOG_ENSURE(NeedLookup());
         YDB_LOG_ENSURE(ProcessCells.empty());
-        YDB_LOG_ENSURE(KeyToIndexes.empty());
         YDB_LOG_ENSURE(OperationType != NKikimrKqp::TKqpTableSinkSettings::MODE_INSERT);
         YDB_LOG_ENSURE(PathLookupInfo.at(PathId).KeyIndexes.empty());
 
@@ -2620,7 +2614,6 @@ private:
         }
         ProcessBatches.clear();
         ProcessCells.clear();
-        KeyToIndexes.clear();
 
         if (!PathLookupInfo.empty()) {
             // Need to lookup unique indexes.
@@ -2741,7 +2734,6 @@ private:
 
         readCells.clear();
         keyToReadCellsIndex.clear();
-        KeyToIndexes.clear();
         ProcessBatches.clear();
         ProcessCells.clear();
 
@@ -3200,7 +3192,6 @@ private:
     };
     std::vector<TWrite> Writes;
     std::vector<TConstArrayRef<TCell>> ProcessCells;
-    THashMap<TConstArrayRef<TCell>, std::vector<ui32>, NKikimr::TCellVectorsHash, NKikimr::TCellVectorsEquals> KeyToIndexes;
 };
 
 class TKqpDirectWriteActor : public TActorBootstrapped<TKqpDirectWriteActor>, public NYql::NDq::IDqComputeActorAsyncOutput, public IKqpTableWriterCallbacks {

@@ -4,6 +4,7 @@ SIZE(MEDIUM)
 
 SRCS(
     pdisk_log_ut.cpp
+    pdisk_write_ut.cpp
 )
 
 PEERDIR(

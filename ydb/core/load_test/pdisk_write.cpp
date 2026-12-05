@@ -425,9 +425,10 @@ public:
             // like the parallel mode, but log is treated already written
             bool isLogWritten = (LogMode == NKikimr::TEvLoadTestRequest::LOG_NONE);
             ui64 requestIdx = NewTRequestInfo(size, chunkIdx, now, now, false, isLogWritten);
+            const size_t dataOffset = Rng() % (DataBuffer.size() - size + 1);
             SendRequest(ctx, std::make_unique<NPDisk::TEvChunkWrite>(PDiskParams->Owner, PDiskParams->OwnerRound,
                     chunkIdx, offset,
-                    new TParts{DataBuffer.data() + Rng() % (DataBuffer.size() - size), size},
+                    new TParts{DataBuffer.data() + dataOffset, size},
                     reinterpret_cast<void*>(requestIdx), true, NPriWrite::HullHugeAsyncBlob,
                     TWriteSource::GroupWriteLoadActor, Sequential));
             ++ChunkWrite_RequestsSent;

@@ -54,6 +54,7 @@ PEERDIR(
     yql/essentials/sql/pg
     yql/essentials/parser/pg_wrapper
     yql/essentials/public/udf
+    yql/essentials/udfs/common/compress_base
     yql/essentials/udfs/common/set
     yql/essentials/udfs/common/url_base
     yql/essentials/udfs/common/yson2

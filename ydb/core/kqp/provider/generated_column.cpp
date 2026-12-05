@@ -111,10 +111,15 @@ bool IsTypeOnlyCall(TStringBuf name) {
     return AsciiEqualsIgnoreCase(name, "TypeOf");
 }
 
-bool IsEvaluationCall(TStringBuf name) {
-    return AsciiEqualsIgnoreCase(name, "EvaluateAtom") || AsciiEqualsIgnoreCase(name, "EvaluateExpr")
-        || AsciiEqualsIgnoreCase(name, "EvaluateType") || AsciiEqualsIgnoreCase(name, "EvaluateCode")
-        || AsciiEqualsIgnoreCase(name, "EvaluateExprIfPure");
+TStringBuf GetEvaluationCallName(TStringBuf name) {
+    for (const TStringBuf operation : {"EvaluateAtom"_sb, "EvaluateExpr"_sb, "EvaluateType"_sb,
+        "EvaluateCode"_sb, "EvaluateExprIfPure"_sb})
+    {
+        if (AsciiEqualsIgnoreCase(name, operation)) {
+            return operation;
+        }
+    }
+    return {};
 }
 
 bool IsAggregateImplementation(TStringBuf name) {
@@ -137,8 +142,8 @@ bool CheckGeneratedCall(TStringBuf name, TPosition pos, bool qualified, TIssues&
         }
     }
 
-    if (IsEvaluationCall(name)) {
-        return rejectExplicit(name);
+    if (const auto operation = GetEvaluationCallName(name); !operation.empty()) {
+        return rejectExplicit(operation);
     }
 
     if (AsciiEqualsIgnoreCase(name, "JoinTableRow")) {
@@ -397,28 +402,37 @@ bool CheckGeneratedSqlCalls(const TString& sqlText, const NSQLTranslation::TTran
     return true;
 }
 
-TStringBuf GetPostgreSqlFunction(const TAstNode& node) {
-    if (!node.GetChildrenCount() || !node.GetChild(0)->IsAtom()) {
-        return {};
-    }
-
-    const auto callable = node.GetChild(0)->GetContent();
-    TStringBuf name;
+TStringBuf GetQuotedFunctionName(const TAstNode& node) {
     if (node.GetChildrenCount() > 1) {
         const auto& quotedName = *node.GetChild(1);
         if (quotedName.IsListOfSize(2) && IsAtom(*quotedName.GetChild(0), "quote") && quotedName.GetChild(1)->IsAtom()) {
-            name = quotedName.GetChild(1)->GetContent();
+            return quotedName.GetChild(1)->GetContent();
         }
     }
+    return {};
+}
 
-    if (callable == "PgCall" || callable == "PgResolvedCall" || callable == "PgResolvedCallCtx") {
+TStringBuf GetPostgreSqlFunction(TStringBuf callable, TStringBuf name) {
+    static const THashSet<TStringBuf> pgCalls = {
+        "PgCall", "PgResolvedCall", "PgResolvedCallCtx", "BlockPgResolvedCall",
+        "PgAgg", "PgAggWindowCall", "PgWindowCall", "PgAggregationTraits", "PgAggregationTraitsTuple",
+        "PgAggregationTraitsOverState", "PgWindowTraits", "PgWindowTraitsTuple",
+    };
+    if (pgCalls.contains(callable)) {
         return name.empty() ? callable : name;
+    }
+    if ((callable.StartsWith("AggApply") || callable.StartsWith("AggBlockApply")) && name.StartsWith("pg_")) {
+        return name.SubStr(3);
     }
     constexpr TStringBuf simplePgPrefix = "SimplePg.";
     if ((callable == "SqlCall" || callable == "Udf") && name.StartsWith(simplePgPrefix)) {
         return name.SubStr(simplePgPrefix.size());
     }
     return {};
+}
+
+TIssue UnsupportedPostgreSqlFunction(TPosition pos, TStringBuf function) {
+    return TIssue(pos, TStringBuilder() << "Generated column expression does not support PostgreSQL function " << function);
 }
 
 bool CheckTranslatedGeneratedCalls(const TAstNode& root, THashMap<const TAstNode*, bool>& typeOnlyApplications, TIssues& issues) {
@@ -433,18 +447,13 @@ bool CheckTranslatedGeneratedCalls(const TAstNode& root, THashMap<const TAstNode
                 it->second &= typeOnly;
             }
         }
-        if (typeOnly) {
-            return true;
-        }
-
-        if (name == "FailMe" || name == "RaiseError" || name == "Error") {
+        if (!typeOnly && (name == "FailMe" || name == "RaiseError" || name == "Error")) {
             issues.AddIssue(TIssue(node.GetPosition(), TStringBuilder()
                 << "Generated column expression does not support explicit " << name));
             return false;
         }
-        if (const auto function = GetPostgreSqlFunction(node); !function.empty()) {
-            issues.AddIssue(TIssue(node.GetPosition(), TStringBuilder()
-                << "Generated column expression does not support PostgreSQL function " << function));
+        if (const auto function = GetPostgreSqlFunction(name, GetQuotedFunctionName(node)); !function.empty()) {
+            issues.AddIssue(UnsupportedPostgreSqlFunction(node.GetPosition(), function));
             return false;
         }
         return true;
@@ -497,6 +506,21 @@ TExprNode::TPtr CompileText(const TString& sqlText, TExprContext& ctx,
     TExprNode::TPtr queryGraph;
     if (!CompileExpr(*root, queryGraph, ctx, moduleResolver.get(), nullptr)) {
         return nullptr;
+    }
+
+    if (generated) {
+        // Compilation resolves names supplied through let bindings and imported lambdas.
+        TStringBuf function;
+        const auto call = FindNode(queryGraph, [&](const TExprNode::TPtr& node) {
+            if (node->IsCallable() && node->ChildrenSize() && node->Head().IsAtom()) {
+                function = GetPostgreSqlFunction(node->Content(), node->Head().Content());
+            }
+            return !function.empty();
+        });
+        if (call) {
+            ctx.AddError(UnsupportedPostgreSqlFunction(ctx.GetPosition(call->Pos()), function));
+            return nullptr;
+        }
     }
 
     return queryGraph;
@@ -674,7 +698,7 @@ TGeneratedFindings CollectFindings(const TExprNode::TPtr& root, EColumnExpressio
         {
             findings.NonRowNode = node.Get();
             findings.NonRowCallable = "Knn::ApplyRemoteEmbedder";
-        } else if (!findings.NonRowNode && IsNonRowNode(*node) && !(generated && IsEvaluationCall(name))) {
+        } else if (!findings.NonRowNode && IsNonRowNode(*node) && (!generated || GetEvaluationCallName(name).empty())) {
             findings.NonRowNode = node.Get();
             findings.NonRowCallable = name;
         }

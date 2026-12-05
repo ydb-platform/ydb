@@ -36,9 +36,11 @@ void TColumnShard::Handle(TEvMediatorTimecast::TEvSubscribeReadStepResult::TPtr&
 }
 
 void TColumnShard::OnMediatorTimeReady() {
-    RescheduleWaitingReads();
     EnqueueBackgroundActivities();
     BackgroundSessionsManager->Start();
+
+    RescheduleWaitingReads();
+    DrainWriteQueue(ActorContext());
 }
 
 void TColumnShard::WaitPlanStep(ui64 step) {

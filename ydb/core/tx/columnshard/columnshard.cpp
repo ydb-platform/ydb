@@ -79,7 +79,7 @@ void TColumnShard::TrySwitchToWork(const TActorContext& ctx) {
         return;
     }
     YDB_LOG_VERIFY(!WriteGate);
-    WriteGate.emplace(*Executor(), TablesManager, *OperationsManager, *SpaceWatcher, Counters, TabletID());
+    WriteGate.emplace(*Executor(), TablesManager, *OperationsManager, *SpaceWatcher, MediatorTime, Counters, TabletID());
     ProgressTxController->OnTabletInit();
     AbortNotProposedTransactions();
     {

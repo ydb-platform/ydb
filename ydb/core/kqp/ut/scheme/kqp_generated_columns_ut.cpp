@@ -2275,13 +2275,16 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 embedded_type Int32 GENERATED ALWAYS AS (
                     IF(FormatType(YQL::@@(TypeOf (AssumeStrict (Int32 '1)))@@) == 'Int32', k, 0)
                 ) )" << mode << R"(,
+                failme_type Int32 GENERATED ALWAYS AS (
+                    IF(FormatType(YQL::@@(TypeOf (FailMe 'expr))@@) == 'String', k, 0)
+                ) )" << mode << R"(,
                 PRIMARY KEY (k)
             );
         )";
         auto config = GeneratedColumnsPgAppConfig();
         TTestFixture fixture(ddl, "INSERT INTO TestTable (k, a) VALUES (9, NULL);", config);
-        fixture.Check("SELECT random_type, unwrapped_type, pg_type, instance_type, embedded_type FROM TestTable;",
-            "[[[42u];[9];[9];[9];[9]]]");
+        fixture.Check("SELECT random_type, unwrapped_type, pg_type, instance_type, embedded_type, failme_type FROM TestTable;",
+            "[[[42u];[9];[9];[9];[9];[9]]]");
 
         CheckGeneratedColumnsRejected({
             {GeneratedColumnDDL("CAST(RandomNumber(k) AS Int32)", "", mode), "RandomNumber"},
@@ -2297,6 +2300,8 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 "Unknown builtin"},
             {GeneratedColumnDDL("IF(FormatType(TypeOf(Unwrap(a, a))) == 'Int32', k, 0)", "", mode),
                 "String"},
+            {GeneratedColumnDDL("IF(FormatType(YQL::@@(TypeOf (FailMe 'exception))@@) == 'String', k, 0)", "", mode),
+                "cannot be type-checked without executing it"},
         }, config);
     }
 
@@ -2505,6 +2510,10 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 local_sum Int32 GENERATED ALWAYS AS (
                     CAST(ListAggregate(AsList(k, k + 1), AggregationFactory('Sum')) AS Int32)
                 ) )" << mode << R"(,
+                interval_sum Int64 GENERATED ALWAYS AS (
+                    CAST(ListAggregate(AsList(Interval('PT1S'), CAST(CAST(k AS Int64) AS Interval)),
+                        AggregationFactory('Sum')) AS Int64)
+                ) )" << mode << R"(,
                 first_match Uint64 GENERATED ALWAYS AS (ListIndexOf(AsList(k + 1, k, k + 2, k), k)) )" << mode << R"(,
                 no_match Uint64 GENERATED ALWAYS AS (ListIndexOf(AsList(k, k + 1), k + 2)) )" << mode << R"(,
                 set_size Uint64 GENERATED ALWAYS AS (DictLength(ToSet(AsList(k, k, k + 1)))) )" << mode << R"(,
@@ -2518,6 +2527,8 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             SELECT k, first_sorted, hashed_count, repeated_sum, local_sum, first_match, no_match, set_size, literal_set_size,
                 lookup_one FROM TestTable ORDER BY k;
         )", "[[1;[1];[2u];[3];[3];[1u];#;[2u];[2u];[1]];[2;[2];[2u];[2];[5];[1u];#;[2u];[2u];[2]]]");
+
+        fixture.Check("SELECT interval_sum FROM TestTable ORDER BY k;", "[[[1000001]];[[1000002]]]");
 
         fixture.Rejects(TStringBuilder() << R"(
             CREATE TABLE HashIteration (

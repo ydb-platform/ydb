@@ -133,28 +133,45 @@ TExprNode::TPtr BuildListIndexOf(const TExprNode& node, TExprContext& ctx) {
     return Nth(pos, ctx.NewCallable(pos, "ToOptional", {std::move(filtered)}), "0", ctx);
 }
 
+TExprNode::TPtr StrictCast(TExprNode::TPtr input, TExprNode::TListType typeArgs, TExprContext& ctx) {
+    const auto pos = input->Pos();
+    return ctx.NewCallable(pos, "StrictCast", {std::move(input), ctx.NewCallable(pos, "DataType", std::move(typeArgs))});
+}
+
 TExprNode::TPtr BuildListSum(const TExprNode& node, const TTypeAnnotationNode& type, TExprContext& ctx) {
     const auto pos = node.Pos();
     const auto* listType = RemoveOptionalType(&type);
     if (listType->GetKind() == ETypeAnnotationKind::EmptyList || type.GetKind() == ETypeAnnotationKind::Null) {
         return ctx.NewCallable(pos, "Null", {});
     }
-    if (listType->GetKind() == ETypeAnnotationKind::List) {
-        const auto* itemType = RemoveOptionalType(listType->Cast<TListExprType>()->GetItemType());
-        if (itemType->GetKind() == ETypeAnnotationKind::Data) {
-            const auto slot = itemType->Cast<TDataExprType>()->GetSlot();
-            if (IsDataTypeIntegral(slot) || IsDataTypeDecimal(slot)) {
-                auto item = ctx.NewArgument(pos, "item");
-                auto widened = ctx.NewCallable(pos, "WidenIntegral", {item});
-                auto lambda = ctx.NewLambda(pos, ctx.NewArguments(pos, {item}), std::move(widened));
-                auto values = ctx.NewCallable(pos, "ListMap", {node.HeadPtr(), std::move(lambda)});
-                return ctx.NewCallable(pos, "ListSum", {std::move(values)});
-            }
-        }
+
+    const auto* itemType = listType->GetKind() == ETypeAnnotationKind::List
+        ? RemoveOptionalType(listType->Cast<TListExprType>()->GetItemType()) : nullptr;
+    if (!itemType || itemType->GetKind() != ETypeAnnotationKind::Data) {
+        ctx.AddError(TIssue(ctx.GetPosition(pos), "ListAggregate with Sum in a generated column expects numeric or interval items"));
+        return {};
     }
 
-    ctx.AddError(TIssue(ctx.GetPosition(pos), "ListAggregate with Sum in a generated column expects a list of integers or decimals"));
-    return {};
+    const auto slot = itemType->Cast<TDataExprType>()->GetSlot();
+    const bool interval = IsDataTypeInterval(slot);
+    if (!interval && !IsDataTypeIntegral(slot) && !IsDataTypeDecimal(slot)) {
+        ctx.AddError(TIssue(ctx.GetPosition(pos), "ListAggregate with Sum supports integer, decimal, and interval items in a generated column"));
+        return {};
+    }
+
+    auto item = ctx.NewArgument(pos, "item");
+    auto widened = interval
+        ? StrictCast(StrictCast(item, {ctx.NewAtom(pos, "Int64")}, ctx),
+            {ctx.NewAtom(pos, "Decimal"), ctx.NewAtom(pos, "35"), ctx.NewAtom(pos, "0")}, ctx)
+        : ctx.NewCallable(pos, "WidenIntegral", {item});
+    auto lambda = ctx.NewLambda(pos, ctx.NewArguments(pos, {item}), std::move(widened));
+    auto values = ctx.NewCallable(pos, "ListMap", {node.HeadPtr(), std::move(lambda)});
+    auto sum = ctx.NewCallable(pos, "ListSum", {std::move(values)});
+    if (interval) {
+        return StrictCast(StrictCast(std::move(sum), {ctx.NewAtom(pos, "Int64")}, ctx),
+            {ctx.NewAtom(pos, slot == EDataSlot::Interval ? "Interval" : "Interval64")}, ctx);
+    }
+    return sum;
 }
 
 TExprNode::TPtr BuildChosenMembers(const TExprNode::TPtr& value, const TTypeAnnotationNode& type,

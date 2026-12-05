@@ -658,6 +658,20 @@ bool EmitOutOfRowError(const TGeneratedFindings& findings, bool readsDataIsSubqu
     return false;
 }
 
+bool CheckTypeAnnotationEffects(const TExprNode::TPtr& body, TExprContext& ctx) {
+    const auto effect = FindNode(body, [](const TExprNode::TPtr& node) {
+        return node->IsCallable("FailMe") && node->ChildrenSize()
+            && node->Head().IsAtom({"exception", "oom", "crash"});
+    });
+    if (!effect) {
+        return true;
+    }
+
+    ctx.AddError(TIssue(ctx.GetPosition(effect->Pos()), TStringBuilder()
+        << "FailMe(" << effect->Head().Content() << ") cannot be type-checked without executing it"));
+    return false;
+}
+
 bool IsProjectedTableRow(const TExprNode& node, const TExprNode& row) {
     const auto* source = &node;
     if (source->IsCallable("RemovePrefixMembers") && source->ChildrenSize() == 2) {
@@ -720,8 +734,12 @@ TExprNode::TPtr CompileScalarExpr(const TString& sqlText, const TDiagnostics& di
     }
 
     auto& lambda = checks.ProjectionLambda;
-    if (isGenerated && lambda->Head().ChildrenSize() == 1 && !NormalizeTableRowAccess(lambda, ctx)) {
-        return nullptr;
+    if (isGenerated) {
+        if (!CheckTypeAnnotationEffects(lambda->TailPtr(), ctx)
+            || (lambda->Head().ChildrenSize() == 1 && !NormalizeTableRowAccess(lambda, ctx)))
+        {
+            return nullptr;
+        }
     }
 
     const TGeneratedFindings body = CollectFindings(lambda->TailPtr(), true, isGenerated);

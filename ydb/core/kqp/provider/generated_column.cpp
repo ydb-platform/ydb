@@ -15,9 +15,12 @@
 
 #include <google/protobuf/arena.h>
 
+#include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 #include <util/string/ascii.h>
 #include <util/string/builder.h>
+
+#include <algorithm>
 
 namespace NYql {
 
@@ -116,7 +119,7 @@ bool IsEvaluationCall(TStringBuf name) {
 
 bool CheckGeneratedCall(TStringBuf name, TPosition pos, bool qualified, TIssues& issues) {
     for (const TStringBuf operation : {"AssumeStrict"_sb, "AssumeNonStrict"_sb, "WithSideEffectsMode"_sb,
-        "TypeHandle"_sb, "RaiseError"_sb, "FailMe"_sb, "Error"_sb, "RemoveSystemMembers"_sb, "RemovePrefixMembers"_sb})
+        "TypeHandle"_sb, "RemoveSystemMembers"_sb, "RemovePrefixMembers"_sb})
     {
         if (AsciiEqualsIgnoreCase(name, operation)) {
             issues.AddIssue(TIssue(pos, TStringBuilder()
@@ -161,6 +164,133 @@ bool CheckGeneratedCall(TStringBuf name, TPosition pos, bool qualified, TIssues&
     return true;
 }
 
+bool IsAtom(const TAstNode& node, TStringBuf name) {
+    return node.IsAtom() && node.GetContent() == name;
+}
+
+const TAstNode* UnquoteList(const TAstNode& node) {
+    if (node.IsListOfSize(2) && IsAtom(*node.GetChild(0), "quote") && node.GetChild(1)->IsList()) {
+        return node.GetChild(1);
+    }
+    return nullptr;
+}
+
+template <class TCheck>
+class TGeneratedAstVisitor {
+public:
+    explicit TGeneratedAstVisitor(const TCheck& check)
+        : Check(check)
+    {}
+
+    bool VisitRoot(const TAstNode& root, bool block) const {
+        TUses uses;
+        return block ? VisitBlock(root, false, uses) : Visit(root, false, uses);
+    }
+
+private:
+    // A name is type-only if every use in its scope is type-only.
+    using TUses = THashMap<TStringBuf, bool>;
+
+    static void AddUse(TUses& uses, TStringBuf name, bool typeOnly) {
+        const auto [it, inserted] = uses.try_emplace(name, typeOnly);
+        if (!inserted) {
+            it->second &= typeOnly;
+        }
+    }
+
+    static void MergeUses(TUses& parent, const TUses& local) {
+        for (const auto& [name, typeOnly] : local) {
+            AddUse(parent, name, typeOnly);
+        }
+    }
+
+    bool VisitChildren(TArrayRef<TAstNode* const> children, bool typeOnly, TUses& uses) const {
+        for (const auto* child : children) {
+            if (!Visit(*child, typeOnly, uses)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool VisitBlock(const TAstNode& block, bool typeOnly, TUses& parent) const {
+        TUses uses;
+        const auto statements = block.GetChildren();
+        // Going backwards makes the nearest preceding let consume the uses of its name.
+        for (auto it = statements.rbegin(); it != statements.rend(); ++it) {
+            const auto& statement = **it;
+            if (statement.IsList() && statement.GetChildrenCount() >= 3 && IsAtom(*statement.GetChild(0), "let")
+                && statement.GetChild(1)->IsAtom())
+            {
+                const auto use = uses.find(statement.GetChild(1)->GetContent());
+                const bool bindingTypeOnly = typeOnly || (use != uses.end() && use->second);
+                if (use != uses.end()) {
+                    uses.erase(use);
+                }
+                if (!VisitChildren(statement.GetChildren().subspan(2), bindingTypeOnly, uses)) {
+                    return false;
+                }
+            } else if (!Visit(statement, typeOnly, uses)) {
+                return false;
+            }
+        }
+        MergeUses(parent, uses);
+        return true;
+    }
+
+    bool VisitLambda(const TAstNode& node, const TAstNode& parameters, bool typeOnly, TUses& parent) const {
+        TUses uses;
+        if (!VisitChildren(node.GetChildren().subspan(2), typeOnly, uses)) {
+            return false;
+        }
+        for (const auto* parameter : parameters.GetChildren()) {
+            if (parameter->IsAtom()) {
+                uses.erase(parameter->GetContent());
+            }
+        }
+        MergeUses(parent, uses);
+        return true;
+    }
+
+    bool Visit(const TAstNode& node, bool typeOnly, TUses& uses) const {
+        if (node.IsAtom()) {
+            AddUse(uses, node.GetContent(), typeOnly);
+            return true;
+        }
+
+        const auto children = node.GetChildren();
+        if (children.empty() || !children.front()->IsAtom()) {
+            return VisitChildren(children, typeOnly, uses);
+        }
+
+        const auto name = children.front()->GetContent();
+        if (!Check(node, name, typeOnly)) {
+            return false;
+        }
+        if (name == "quote") {
+            const auto* list = UnquoteList(node);
+            return !list || VisitChildren(list->GetChildren(), typeOnly, uses);
+        }
+        if (children.size() > 1) {
+            if (const auto* list = UnquoteList(*children[1])) {
+                if (name == "lambda") {
+                    return VisitLambda(node, *list, typeOnly, uses);
+                }
+                if (name == "block") {
+                    return VisitBlock(*list, typeOnly, uses);
+                }
+            }
+        }
+        if (name == "bind" || name == "import") {
+            return true;
+        }
+
+        return VisitChildren(children.subspan(1), typeOnly || name == "TypeOf", uses);
+    }
+
+    const TCheck& Check;
+};
+
 bool CheckEmbeddedYql(TStringBuf text, TPosition pos, TIssues& issues) {
     const TString source = TStringBuilder() << '(' << text << ')';
     const auto ast = ParseAst(source);
@@ -168,34 +298,10 @@ bool CheckEmbeddedYql(TStringBuf text, TPosition pos, TIssues& issues) {
         return true; // SQL translation reports malformed embedded YQL.
     }
 
-    TVector<const TAstNode*> pending{ast.Root->GetChild(0)};
-    while (!pending.empty()) {
-        const auto& node = *pending.back();
-        pending.pop_back();
-        if (!node.IsList() || !node.GetChildrenCount()) {
-            continue;
-        }
-
-        const auto& head = *node.GetChild(0);
-        if (head.IsAtom() && head.GetContent() == "quote") {
-            if (node.IsListOfSize(2) && node.GetChild(1)->IsList()) {
-                const auto elements = node.GetChild(1)->GetChildren();
-                pending.insert(pending.end(), elements.begin(), elements.end());
-            }
-            continue;
-        }
-        if (head.IsAtom()) {
-            if (IsTypeOnlyCall(head.GetContent())) {
-                continue;
-            }
-            if (!CheckGeneratedCall(head.GetContent(), pos, true, issues)) {
-                return false;
-            }
-        }
-        pending.insert(pending.end(), node.GetChildren().begin(), node.GetChildren().end());
-    }
-
-    return true;
+    const auto check = [&](const TAstNode&, TStringBuf name, bool typeOnly) {
+        return typeOnly || CheckGeneratedCall(name, pos, true, issues);
+    };
+    return TGeneratedAstVisitor(check).VisitRoot(*ast.Root->GetChild(0), false);
 }
 
 bool CheckGeneratedSqlCalls(const TString& sqlText, const NSQLTranslation::TTranslationSettings& settings,
@@ -265,10 +371,6 @@ bool CheckGeneratedSqlCalls(const TString& sqlText, const NSQLTranslation::TTran
     return true;
 }
 
-bool IsAtom(const TAstNode& node, TStringBuf name) {
-    return node.IsAtom() && node.GetContent() == name;
-}
-
 TStringBuf GetPostgreSqlFunction(const TAstNode& node) {
     if (!node.GetChildrenCount() || !node.GetChild(0)->IsAtom()) {
         return {};
@@ -293,42 +395,35 @@ TStringBuf GetPostgreSqlFunction(const TAstNode& node) {
     return {};
 }
 
-bool CheckTranslatedGeneratedCalls(const TAstNode& root, TIssues& issues) {
-    TVector<std::pair<const TAstNode*, bool>> pending{{&root, false}};
-    while (!pending.empty()) {
-        const auto [node, typeOnly] = pending.back();
-        pending.pop_back();
-        if (node->IsAtom() || !node->GetChildrenCount()) {
-            continue;
-        }
-
-        const auto& head = *node->GetChild(0);
-        const bool typeOnlyChildren = typeOnly || IsAtom(head, "TypeOf");
-        if (head.IsAtom() && IsGeneratedColumnProjectionMarker(head.GetContent())) {
-            issues.AddIssue(TIssue(node->GetPosition(), TStringBuilder() << "Unknown callable: " << head.GetContent()));
+bool CheckTranslatedGeneratedCalls(const TAstNode& root, THashMap<const TAstNode*, bool>& typeOnlyApplications, TIssues& issues) {
+    const auto check = [&](const TAstNode& node, TStringBuf name, bool typeOnly) {
+        if (IsGeneratedColumnProjectionMarker(name)) {
+            issues.AddIssue(TIssue(node.GetPosition(), TStringBuilder() << "Unknown callable: " << name));
             return false;
         }
-        if (!typeOnly) {
-            if (const auto name = GetPostgreSqlFunction(*node); !name.empty()) {
-                issues.AddIssue(TIssue(node->GetPosition(), TStringBuilder()
-                    << "Generated column expression does not support PostgreSQL function " << name));
-                return false;
+        if (name == "Apply") {
+            const auto [it, inserted] = typeOnlyApplications.try_emplace(&node, typeOnly);
+            if (!inserted) {
+                it->second &= typeOnly;
             }
+        }
+        if (typeOnly) {
+            return true;
         }
 
-        if (node->IsListOfSize(2) && IsAtom(head, "quote")) {
-            if (node->GetChild(1)->IsList()) {
-                for (const auto* element : node->GetChild(1)->GetChildren()) {
-                    pending.emplace_back(element, typeOnlyChildren);
-                }
-            }
-        } else {
-            for (const auto* child : node->GetChildren()) {
-                pending.emplace_back(child, typeOnlyChildren);
-            }
+        if (name == "FailMe" || name == "RaiseError" || name == "Error") {
+            issues.AddIssue(TIssue(node.GetPosition(), TStringBuilder()
+                << "Generated column expression does not support explicit " << name));
+            return false;
         }
-    }
-    return true;
+        if (const auto function = GetPostgreSqlFunction(node); !function.empty()) {
+            issues.AddIssue(TIssue(node.GetPosition(), TStringBuilder()
+                << "Generated column expression does not support PostgreSQL function " << function));
+            return false;
+        }
+        return true;
+    };
+    return TGeneratedAstVisitor(check).VisitRoot(root, true);
 }
 
 TExprNode::TPtr CompileText(const TString& sqlText, TExprContext& ctx,
@@ -358,17 +453,17 @@ TExprNode::TPtr CompileText(const TString& sqlText, TExprContext& ctx,
     if (!queryAst.IsOk()) {
         return nullptr;
     }
+    auto* root = queryAst.Root;
     if (generated) {
         TIssues issues;
-        if (!CheckTranslatedGeneratedCalls(*queryAst.Root, issues)) {
+        THashMap<const TAstNode*, bool> typeOnlyApplications;
+        if (!CheckTranslatedGeneratedCalls(*root, typeOnlyApplications, issues)) {
             ctx.IssueManager.AddIssues(issues);
             return nullptr;
         }
-    }
-    auto* root = queryAst.Root;
-    if (generated) {
+
         langVer = effectiveSettings.LangVer;
-        root = RewriteGeneratedColumnProjectionBindings(*queryAst.Root, *queryAst.Pool);
+        root = RewriteGeneratedColumnProjectionBindings(*root, *queryAst.Pool, typeOnlyApplications);
     }
 
     TExprNode::TPtr queryGraph;
@@ -672,15 +767,35 @@ bool CheckTypeAnnotationEffects(const TExprNode::TPtr& body, TExprContext& ctx) 
     return false;
 }
 
-bool IsProjectedTableRow(const TExprNode& node, const TExprNode& row) {
+bool IsProjectedTableRow(const TExprNode& node, const TExprNode& row, TStringBuf field) {
     const auto* source = &node;
     if (source->IsCallable("RemovePrefixMembers") && source->ChildrenSize() == 2) {
+        const auto& prefixes = source->Tail();
+        if (!prefixes.IsList() || std::any_of(prefixes.Children().begin(), prefixes.Children().end(), [&](const auto& prefix) {
+                return !prefix->IsAtom() || field.StartsWith(prefix->Content());
+            }))
+        {
+            return false;
+        }
         source = source->Child(0);
     }
     if (source->IsCallable("RemoveSystemMembers") && source->ChildrenSize() == 1) {
+        if (field.StartsWith("_yql_")) {
+            return false;
+        }
         source = source->Child(0);
     }
     return source == &row;
+}
+
+bool HasPlainFieldAccessOptions(const TExprNode& node) {
+    if (node.ChildrenSize() == 3) {
+        return true;
+    }
+    const auto& options = node.Tail();
+    return options.IsList() && std::all_of(options.Children().begin(), options.Children().end(), [](const auto& option) {
+        return option->IsAtom({"yson_auto_convert", "yson_fast", "yson_strict"});
+    });
 }
 
 bool NormalizeTableRowAccess(TExprNode::TPtr& lambda, TExprContext& ctx) {
@@ -689,7 +804,7 @@ bool NormalizeTableRowAccess(TExprNode::TPtr& lambda, TExprContext& ctx) {
     VisitExpr(lambda->Tail(), [&](const TExprNode& node) {
         if (node.IsCallable("SqlAccess") && (node.ChildrenSize() == 3 || node.ChildrenSize() == 4)
             && node.Head().IsAtom("struct") && node.Child(2)->IsAtom()
-            && IsProjectedTableRow(*node.Child(1), row))
+            && HasPlainFieldAccessOptions(node) && IsProjectedTableRow(*node.Child(1), row, node.Child(2)->Content()))
         {
             replacements.emplace(&node, ctx.NewCallable(node.Pos(), "Member", {lambda->Head().HeadPtr(), node.ChildPtr(2)}));
         }

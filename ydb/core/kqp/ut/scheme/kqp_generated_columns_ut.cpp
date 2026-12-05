@@ -1780,6 +1780,20 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         });
     }
 
+    Y_UNIT_TEST_TWIN(EmbeddedFieldAccessKeepsOrdinaryTypeChecks, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        CheckGeneratedColumnsRejected({
+            {GeneratedColumnDDL("YQL::@@(SqlAccess 'struct row 'k '('bad))@@", "", mode), "uses the whole row"},
+            {GeneratedColumnDDL(R"(
+                IF(FormatType(YQL::@@(TypeOf (SqlAccess 'struct row 'k '('bad)))@@) == 'Int32', k, 0)
+            )", "", mode), "Unknown SqlAccess option: bad"},
+            {GeneratedColumnDDL(R"(
+                IF(FormatType(YQL::@@(TypeOf (SqlAccess 'struct (RemovePrefixMembers row '('k)) 'k))@@)
+                    == 'Int32', k, 0)
+            )", "", mode), "Member not found: k"},
+        });
+    }
+
     Y_UNIT_TEST(AggregateFunctionVariantsRejected) {
         CheckGeneratedColumnsRejected({
             {GeneratedColumnDDL("MIN(a)"), "aggregate function"},
@@ -2302,6 +2316,74 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 "String"},
             {GeneratedColumnDDL("IF(FormatType(YQL::@@(TypeOf (FailMe 'exception))@@) == 'String', k, 0)", "", mode),
                 "cannot be type-checked without executing it"},
+        }, config);
+    }
+
+    Y_UNIT_TEST_TWIN(TypeOfPreservesTheLocalAggregateOverload, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        TTestFixture fixture(GeneratedColumnDDL(R"(
+            IF(String::Contains(
+                FormatType(TypeOf(ListAggregate(AsList(CAST(k AS Double)), AggregationFactory('Sum')))), 'Double'), k, 0)
+        )", "", mode), "INSERT INTO TestTable (k) VALUES (9);");
+        fixture.Check("SELECT v FROM TestTable;", "[[[9]]]");
+
+        CheckGeneratedColumnsRejected({
+            {GeneratedColumnDDL(R"(
+                CAST(ListAggregate(AsList(CAST(k AS Double)), AggregationFactory('Sum')) AS Int32)
+            )", "", mode), "ListAggregate with Sum supports integer, decimal, and interval items"},
+            {GeneratedColumnDDL(R"(
+                (($key) -> {
+                    $sum = ListAggregate(AsList(CAST($key AS Double)), AggregationFactory('Sum'));
+                    RETURN IF(String::Contains(FormatType(TypeOf($sum)), 'Double'), CAST($sum AS Int32), 0);
+                })(k)
+            )", "", mode), "ListAggregate with Sum supports integer, decimal, and interval items"},
+        });
+    }
+
+    Y_UNIT_TEST_TWIN(TypeOnlyContextFollowsLetBindings, Stored) {
+        const char* mode = Stored ? "STORED" : "VIRTUAL";
+        const TString ddl = TStringBuilder() << R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL,
+                embedded Int32 GENERATED ALWAYS AS (
+                    IF(FormatType(YQL::@@(block '(
+                        (let original (FailMe 'expr))
+                        (let alias original)
+                        (return (TypeOf alias))
+                    ))@@) == 'String', k, 0)
+                ) )" << mode << R"(,
+                pg_type Int32 GENERATED ALWAYS AS (
+                    (($key) -> {
+                        $number = Pg::abs(ToPg($key));
+                        RETURN IF(FormatType(TypeOf($number)) IS NULL, 0, $key);
+                    })(k)
+                ) )" << mode << R"(,
+                yql_type Int32 GENERATED ALWAYS AS (
+                    (($key) -> {
+                        $value = YQL::FailMe(AsAtom('expr'));
+                        RETURN IF(FormatType(TypeOf($value)) == 'String', $key, 0);
+                    })(k)
+                ) )" << mode << R"(,
+                PRIMARY KEY (k)
+            );
+        )";
+        auto config = GeneratedColumnsPgAppConfig();
+        TTestFixture fixture(ddl, "INSERT INTO TestTable (k) VALUES (9);", config);
+        fixture.Check("SELECT embedded, pg_type, yql_type FROM TestTable;", "[[[9];[9];[9]]]");
+
+        CheckGeneratedColumnsRejected({
+            {GeneratedColumnDDL(R"(
+                CAST(Length(YQL::@@(block '(
+                    (let value (FailMe 'expr))
+                    (return (If (== (FormatType (TypeOf value)) (String 'String)) value (String 'fallback)))
+                ))@@) AS Int32)
+            )", "", mode), "does not support explicit FailMe"},
+            {GeneratedColumnDDL(R"(
+                YQL::@@(block '(
+                    (let value (FailMe 'expr))
+                    (return (Int32 '1))
+                ))@@
+            )", "", mode), "does not support explicit FailMe"},
         }, config);
     }
 

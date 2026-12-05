@@ -9,10 +9,8 @@
 #include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/core/yql_type_annotation.h>
-#include <yql/essentials/public/udf/udf_data_type.h>
 
 #include <util/string/builder.h>
-#include <util/string/cast.h>
 
 #include <algorithm>
 
@@ -81,34 +79,25 @@ bool IsReviewedCallable(const TExprNode& node) {
         "TypeOf", "ListItemType", "DictKeyType", "DictPayloadType", "OptionalItemType", "TupleElementType",
         "StructMemberType", "EnsureType", "EnsureConvertibleTo", "EnsureTupleSize", "FormatType",
         "EnsureTypeKind", "EnsurePersistable", "InstanceOf", "TypeKind", "MatchType", "IfType", "TypeHandle",
-        "ParseType", "FormatTypeDiff", "CastStruct", "CallableArgumentType", "CallableResultType",
+        "ParseType", "FormatTypeDiff", "CallableArgumentType", "CallableResultType",
         "EmptyListType", "EmptyDictType", "AsOptionalType", "DataOrOptionalData", "Data",
-        "StructTypeComponents", "TupleTypeComponents", "DictTypeComponents", "DataTypeComponents",
         "Optional", "OptionalReduce", "HasNull", "Nvl", "Unwrap", "Ensure", "EnsureWarn", "RaiseError", "FailMe", "Error",
-        "OptionalIf", "FlatOptionalIf", "ListIf", "FlatListIf", "StaticMap", "StaticFold", "StaticFold1", "StaticZip",
+        "OptionalIf", "FlatOptionalIf", "ListIf", "FlatListIf",
 
         // Constructors, projections and local collections
         "AsStruct", "AsStructUnordered", "AsList", "AsListMayWarn", "AsListStrict", "List",
-        "AsDict", "AsDictMayWarn",
-        "AsDictStrict", "Dict", "ToDict", "EmptyList", "EmptyDict", "AsSet", "AsSetMayWarn", "AsSetStrict",
-        "Member", "Nth", "SqlAccess",
-        "Variant", "AsVariant", "VariantItem", "SqlVariantItem", "Way", "Guess", "Visit", "AsTagged", "Untag",
-        "AddMember", "ReplaceMember", "RemoveMember", "ForceRemoveMember", "StructUnion",
-        "StructIntersection", "StructDifference", "StructSymmetricDifference", "Length", "HasItems",
-        "Lookup", "Contains", "Extract", "ExtractMembers", "SelectMembers", "SingleMember",
-        "TryMember", "DivePrefixMembers", "FlattenMembers", "FlattenStructs", "RemoveMembers",
-        "ForceRemoveMembers", "RemovePrefixMembers", "AddMemberType", "RemoveMemberType",
-        "FilterMembers", "Struct", "ToIndexDict", "DictFromKeys",
+        "EmptyList", "EmptyDict", "Member", "Nth", "SqlAccess", "AsTagged", "Untag",
+        "Length", "HasItems", "Lookup", "Contains", "Extract", "TryMember", "Struct",
         "SqlIn", "ListMap", "ListFlatMap", "ListFilter", "Map", "FlatMap", "Filter",
         "OrderedMap", "OrderedFlatMap", "OrderedFilter",
         "ListSum", "ListAvg", "ListMin", "ListMax", "ListAny", "ListAll", "ListHas", "ListConcat",
         "ListFold", "ListFold1", "ListFoldMap", "ListFold1Map", "ListHead", "ListLast", "ListReverse",
-        "ListSkip", "ListTake", "ListSort", "ListTopSort", "ListTopSortAsc", "ListTopSortDesc",
+        "ListSkip", "ListTake", "ListSort",
         "ListTakeWhile", "ListSkipWhile", "ListTakeWhileInclusive",
-        "ListSkipWhileInclusive", "ListFromRange", "Replicate", "ReplicateScalar",
+        "ListSkipWhileInclusive", "ListFromRange",
         "Fold", "Fold1", "FoldMap", "Fold1Map", "Chain1Map", "TakeWhile", "SkipWhile",
         "TakeWhileInclusive", "SkipWhileInclusive", "Head", "Last", "Collect",
-        "Zip", "ZipAll", "Reverse", "Sort", "TopSort", "OrderedExtend", "OrderedMultiMap",
+        "Zip", "ZipAll", "Reverse", "Sort", "OrderedExtend", "OrderedMultiMap",
         "OrderedFlatMapWarn", "OrderedExtract", "OrderedLMap", "MapNext", "Take", "Skip", "UniqStable",
         "FilterNullElements", "FilterNullMembers", "SkipNullElements", "SkipNullMembers",
         "ListExtract", "ListZip", "ListZipAll", "ListEnumerate", "Enumerate",
@@ -117,7 +106,7 @@ bool IsReviewedCallable(const TExprNode& node) {
 
         // SQL JSON operations and application metadata
         "JsonExists", "JsonValue", "JsonQuery", "JsonVariables", "DependsOn", "AssumeStrict", "PositionalArgs",
-        "AssumeNonStrict", "WithOptionalArgs", "AggregationTraits", "PersistableRepr", "WithSideEffectsMode",
+        "AssumeNonStrict", "WithOptionalArgs", "PersistableRepr", "WithSideEffectsMode",
     };
     static const THashSet<TStringBuf> registered = [] {
         THashSet<TStringBuf> result;
@@ -129,7 +118,7 @@ bool IsReviewedCallable(const TExprNode& node) {
         return result;
     }();
     static const THashSet<TStringBuf> compilerCallables = {
-        "AsTuple", "Decimal", "Equals", "NotEquals", "NthArg", "StructMembers", "SqlBetween",
+        "AsTuple", "Decimal", "Equals", "NotEquals", "NthArg", "SqlBetween",
     };
 
     return registered.contains(node.Content()) || compilerCallables.contains(node.Content())
@@ -184,37 +173,8 @@ bool CheckResolvedUdfApplication(const TExprNode& node, const TTypeAnnotationCon
     return CheckRowUdfArguments(GetUdfName(callee), node.Children().Slice(1));
 }
 
-bool IsKnownLocalAggregate(const TExprNode& node) {
-    if (node.IsCallable("Aggregate")) {
-        return node.ChildrenSize() == 4 && node.Child(1)->IsList() && !node.Child(1)->ChildrenSize();
-    }
-    return node.IsCallable("AggApply") && node.ChildrenSize() && node.Head().IsAtom({
-        "count", "count_all", "sum", "checked_sum", "min", "max", "avg", "some_bool", "every_bool",
-        "bool_and", "bool_or", "bool_xor", "bit_and", "bit_or", "bit_xor"});
-}
-
 bool IsOrderSensitiveCollection(const TExprNode& node) {
-    return node.IsCallable({"DictItems", "DictKeys", "DictPayloads", "ListUniq", "Uniq", "Unordered", "Extend",
-        "ListUnionAll", "MultiMap"});
-}
-
-bool HasSpecifiedOrder(const TExprNode& node) {
-    if (!node.IsCallable({"DictItems", "DictKeys", "DictPayloads"}) || node.ChildrenSize() != 1) {
-        return false;
-    }
-
-    const auto& dict = node.Head();
-    if (dict.IsCallable("ToDict") && dict.ChildrenSize() == 4 && dict.Tail().IsList()) {
-        const auto settings = dict.Tail().Children();
-        for (auto setting = settings.rbegin(); setting != settings.rend(); ++setting) {
-            if ((*setting)->IsAtom({"Sorted", "Hashed", "Auto"})) {
-                return (*setting)->IsAtom("Sorted");
-            }
-        }
-        return false;
-    }
-    return dict.IsCallable("EmptyDict") || (dict.IsCallable("AsDict") && dict.ChildrenSize() <= 1)
-        || (dict.IsCallable("Dict") && dict.ChildrenSize() <= 2);
+    return node.IsCallable({"ListUniq", "Uniq", "Unordered", "Extend", "ListUnionAll", "MultiMap"});
 }
 
 bool MayHaveObservableSortTies(const TExprNode& node) {
@@ -230,88 +190,6 @@ bool MayHaveObservableSortTies(const TExprNode& node) {
 
     const auto slot = type->Cast<TDataExprType>()->GetSlot();
     return !IsDataTypeIntegral(slot) && slot != EDataSlot::Bool && slot != EDataSlot::String && slot != EDataSlot::Utf8;
-}
-
-std::optional<TString> LiteralDictKey(const TExprNode& node) {
-    const auto& key = node.IsCallable("Just") ? node.Head() : node;
-    if (!NNodes::TCoDataCtor::Match(&key) || key.ChildrenSize() != 1 || !key.Head().IsAtom()) {
-        return std::nullopt;
-    }
-
-    const auto value = key.Head().Content();
-    if (key.IsCallable({"String", "Utf8"})) {
-        return TString(value);
-    }
-
-    const auto* type = key.GetTypeAnn().Get();
-    if (type && type->GetKind() == ETypeAnnotationKind::Data) {
-        const auto slot = type->Cast<TDataExprType>()->GetSlot();
-        i64 signedKey;
-        ui64 unsignedKey;
-        if (IsDataTypeIntegral(slot) && IsDataTypeSigned(slot) && TryFromString(value, signedKey)) {
-            return ToString(signedKey);
-        }
-        if (IsDataTypeIntegral(slot) && IsDataTypeUnsigned(slot) && TryFromString(value, unsignedKey)) {
-            return ToString(unsignedKey);
-        }
-    }
-    return std::nullopt;
-}
-
-bool DictLiteralCanChooseDifferentPayload(TConstArrayRef<TExprNode::TPtr> pairs) {
-    if (pairs.size() < 2) {
-        return false;
-    }
-
-    // Lookup can fold to a later matching key while the runtime retains the first.
-    THashSet<TString> keys;
-    return std::any_of(pairs.begin(), pairs.end(), [&](const auto& pair) {
-        const auto key = LiteralDictKey(pair->Head());
-        return !key || !keys.insert(*key).second;
-    }) && std::any_of(pairs.begin() + 1, pairs.end(), [&](const auto& pair) {
-        return pair->Child(1) != pairs.front()->Child(1);
-    });
-}
-
-bool HasFixedOptionalKey(const TTypeAnnotationNode& type) {
-    if (type.GetKind() != ETypeAnnotationKind::Optional) {
-        return false;
-    }
-    const auto& key = RemoveOptionality(type);
-    if (key.GetKind() != ETypeAnnotationKind::Data) {
-        return false;
-    }
-
-    switch (key.Cast<TDataExprType>()->GetSlot()) {
-#define FIXED_KEY_CASE(type, layout) case NUdf::TDataType<type>::Slot:
-        KNOWN_FIXED_VALUE_TYPES(FIXED_KEY_CASE)
-#undef FIXED_KEY_CASE
-            return true;
-        default:
-            return false;
-    }
-}
-
-bool HashDictCanReplaceNullPayload(const TExprNode& node, const TDictExprType& type) {
-    if (!HasFixedOptionalKey(*type.GetKeyType())) {
-        return false;
-    }
-
-    // Later settings override earlier ones.
-    bool hashed = false;
-    bool single = false;
-    for (const auto& setting : node.Tail().Children()) {
-        if (setting->IsAtom("Sorted")) {
-            hashed = false;
-        } else if (setting->IsAtom("Hashed")) {
-            hashed = true;
-        } else if (setting->IsAtom("Auto")) {
-            hashed = SelectDictType(EDictType::Auto, type.GetKeyType()) == EDictType::Hashed;
-        } else if (setting->IsAtom({"Many", "One"})) {
-            single = setting->IsAtom("One");
-        }
-    }
-    return hashed && single;
 }
 
 bool HasPostgreSqlType(const TTypeAnnotationNode* type) {
@@ -402,20 +280,6 @@ TStringBuf UnsupportedResolvedOperation(const TExprNode& node) {
         }
     }
 
-    if (type->GetKind() == ETypeAnnotationKind::Dict) {
-        const auto& dict = *type->Cast<TDictExprType>();
-        if (dict.GetPayloadType()->GetKind() == ETypeAnnotationKind::Void) {
-            return {};
-        }
-        if ((node.IsCallable("AsDict") && DictLiteralCanChooseDifferentPayload(node.Children()))
-            || (node.IsCallable("Dict") && DictLiteralCanChooseDifferentPayload(node.Children().subspan(1))))
-        {
-            return "dictionary literal with potentially duplicate keys";
-        }
-        if (node.IsCallable("ToDict") && HashDictCanReplaceNullPayload(node, dict)) {
-            return "hashed dictionary with nullable keys and single payloads";
-        }
-    }
     return {};
 }
 
@@ -579,8 +443,7 @@ private:
             if (!node.ChildrenSize() || !HasKnownCallee(node.Head(), scope)) {
                 Record(EResult::Unknown, node, "indirect callable");
             }
-        } else if (node.IsCallable() && !IsReviewedCallable(node) && !IsKnownLocalAggregate(node)
-            && !IsOrderSensitiveCollection(node))
+        } else if (node.IsCallable() && !IsReviewedCallable(node) && !IsOrderSensitiveCollection(node))
         {
             Record(EResult::Unknown, node, TString(node.Content()));
         }
@@ -590,7 +453,7 @@ private:
         if (!CanContinue() || !TakeStep(node) || IsColumnReference(node, &RowArg)) {
             return;
         }
-        if (IsOrderSensitiveCollection(node) && !onlySize && !HasSpecifiedOrder(node)) {
+        if (IsOrderSensitiveCollection(node) && !onlySize) {
             Record(EResult::Unknown, node, TStringBuilder() << node.Content() << " with unspecified order");
         }
         if (!application && !scope.Visited.insert(&node).second) {
@@ -677,8 +540,7 @@ TExprNode::TPtr TRowExpressionTypeChecks::KeepDiscardedLambdaTypeChecks(const TE
     }
 
     const auto* type = node.Head().GetTypeAnn().Get();
-    const bool mayDiscardLambda = node.IsCallable({"IfPresent", "StaticMap", "StaticFold", "StaticFold1",
-        "StructUnion", "StructIntersection", "StructSymmetricDifference"});
+    const bool mayDiscardLambda = node.IsCallable("IfPresent");
     if (!mayDiscardLambda && (!type || (!IsNull(*type) && !IsEmptyList(*RemoveOptionalType(type))))) {
         return {};
     }

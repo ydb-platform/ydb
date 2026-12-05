@@ -129,6 +129,13 @@ bool CheckGeneratedCall(TStringBuf name, TPosition pos, bool qualified, TIssues&
         }
     }
 
+    if (AsciiEqualsIgnoreCase(name, "AggregationFactory") || AsciiEqualsIgnoreCase(name, "ListAggregate")
+        || AsciiEqualsIgnoreCase(name, "DictAggregate"))
+    {
+        issues.AddIssue(TIssue(pos, "Generated column expression does not support aggregate factories"));
+        return false;
+    }
+
     if (qualified) {
         const auto lower = to_lower(TString(name));
         if (lower.StartsWith("aggregate") || lower.StartsWith("aggregation") || lower.StartsWith("aggapply")
@@ -261,14 +268,7 @@ TStringBuf GetPostgreSqlFunction(const TAstNode& node) {
     return {};
 }
 
-bool CheckGeneratedAst(const TAstNode& root, TIssues& issues) {
-    static const THashSet<TStringBuf> reviewed = {
-        "count_traits_factory", "count_if_traits_factory", "sum_traits_factory", "checked_sum_traits_factory",
-        "sum_if_traits_factory", "checked_sum_if_traits_factory", "min_traits_factory", "max_traits_factory",
-        "avg_traits_factory", "avg_if_traits_factory", "and_traits_factory", "or_traits_factory", "xor_traits_factory",
-        "bit_and_traits_factory", "bit_or_traits_factory", "bit_xor_traits_factory",
-    };
-
+bool CheckGeneratedPostgreSqlCalls(const TAstNode& root, TIssues& issues) {
     TVector<const TAstNode*> pending{&root};
     while (!pending.empty()) {
         const auto& node = *pending.back();
@@ -289,47 +289,6 @@ bool CheckGeneratedAst(const TAstNode& root, TIssues& issues) {
             return false;
         }
         pending.insert(pending.end(), node.GetChildren().begin(), node.GetChildren().end());
-
-        // AggregationFactory translates to a closure that applies a traits factory to ListType(type).
-        // Inspect the actual binding so the SQL translator resolves literal aliases and checked variants.
-        if (!node.IsListOfSize(3) || !IsAtom(*node.GetChild(0), "lambda")) {
-            continue;
-        }
-        const auto& quotedArgs = *node.GetChild(1);
-        if (!quotedArgs.IsListOfSize(2) || !IsAtom(*quotedArgs.GetChild(0), "quote")) {
-            continue;
-        }
-        const auto& args = *quotedArgs.GetChild(1);
-        if (!args.IsListOfSize(2) || !IsAtom(*args.GetChild(0), "type") || !IsAtom(*args.GetChild(1), "extractor")) {
-            continue;
-        }
-        const auto& body = *node.GetChild(2);
-        if (!body.IsList() || body.GetChildrenCount() < 3 || !IsAtom(*body.GetChild(0), "Apply")) {
-            continue;
-        }
-        const auto& inputType = *body.GetChild(2);
-        if (!inputType.IsListOfSize(2) || !IsAtom(*inputType.GetChild(0), "ListType") || !IsAtom(*inputType.GetChild(1), "type")) {
-            continue;
-        }
-
-        const auto& factory = *body.GetChild(1);
-        if (factory.IsListOfSize(3) && IsAtom(*factory.GetChild(0), "bind") && IsAtom(*factory.GetChild(1), "aggregate_module")) {
-            const auto& symbol = *factory.GetChild(2);
-            if (symbol.IsListOfSize(2) && IsAtom(*symbol.GetChild(0), "quote") && symbol.GetChild(1)->IsAtom()) {
-                const auto name = symbol.GetChild(1)->GetContent();
-                if (reviewed.contains(name)) {
-                    continue;
-                }
-                constexpr TStringBuf suffix = "_traits_factory";
-                issues.AddIssue(TIssue(node.GetPosition(), TStringBuilder()
-                    << "Generated column expression has no determinism contract for aggregate "
-                    << (name.EndsWith(suffix) ? name.SubStr(0, name.size() - suffix.size()) : name)));
-                return false;
-            }
-        }
-
-        issues.AddIssue(TIssue(node.GetPosition(), "Generated column expression has no determinism contract for this aggregate factory"));
-        return false;
     }
     return true;
 }
@@ -363,7 +322,7 @@ TExprNode::TPtr CompileText(const TString& sqlText, TExprContext& ctx,
     }
     if (generated) {
         TIssues issues;
-        if (!CheckGeneratedAst(*queryAst.Root, issues)) {
+        if (!CheckGeneratedPostgreSqlCalls(*queryAst.Root, issues)) {
             ctx.IssueManager.AddIssues(issues);
             return nullptr;
         }
@@ -491,9 +450,7 @@ struct TGeneratedFindings {
     TExprNode::TPtr ProjectionLambda;
 };
 
-TGeneratedFindings CollectFindings(const TExprNode::TPtr& root, bool allowLocalAggregates = false,
-    bool visitProjection = true)
-{
+TGeneratedFindings CollectFindings(const TExprNode::TPtr& root, bool visitProjection = true) {
     TGeneratedFindings findings;
 
     VisitExpr(root, [&](const TExprNode::TPtr& node) {
@@ -520,7 +477,7 @@ TGeneratedFindings CollectFindings(const TExprNode::TPtr& root, bool allowLocalA
 
         if (IsReadsDataNode(*node)) {
             findings.ReadsData = true;
-        } else if (!allowLocalAggregates && IsAggregationNode(*node)) {
+        } else if (IsAggregationNode(*node)) {
             findings.HasAggregation = true;
         } else if (IsWindowNode(*node)) {
             findings.HasWindow = true;
@@ -668,7 +625,7 @@ TExprNode::TPtr CompileScalarExpr(const TString& sqlText, const TDiagnostics& di
     }
 
     const ui32 expectedReads = isGenerated ? 1 : 0;
-    auto checks = CollectFindings(queryGraph, false, !isGenerated);
+    auto checks = CollectFindings(queryGraph, !isGenerated);
 
     if (checks.HasStar || checks.Reads > expectedReads || checks.ProjectionItems > 1) {
         ctx.AddError(TIssue(ctx.GetPosition(queryGraph->Pos()), TStringBuilder()
@@ -686,7 +643,7 @@ TExprNode::TPtr CompileScalarExpr(const TString& sqlText, const TDiagnostics& di
         return nullptr;
     }
 
-    const TGeneratedFindings body = CollectFindings(checks.ProjectionLambda->TailPtr(), isGenerated);
+    const TGeneratedFindings body = CollectFindings(checks.ProjectionLambda->TailPtr());
     if (EmitOutOfRowError(body, /* readsDataIsSubquery */ true, diagnostics, ctx, checks.ProjectionLambda->Pos())) {
         return nullptr;
     }

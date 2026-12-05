@@ -254,7 +254,7 @@ bool TController::HasPendingAlter(ui64 replicationId) const {
     }
     // DONE stops Progress, so a schema-sync removal must finish first.
     return AnyOf(replication->GetTargets(), [&](const auto* target) {
-        return IsSchemaSyncRemoval(*replication, *target) && target->GetDstState() != TReplication::EDstState::Error;
+        return IsSchemaSyncRemoval(*replication, *target) && !IsFailedSchemaSyncRemoval(*replication, *target);
     });
 }
 

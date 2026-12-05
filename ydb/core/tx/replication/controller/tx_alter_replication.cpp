@@ -361,6 +361,7 @@ public:
                     );
                 }
             }
+            Self->RetryFailedSchemaSyncRemovals(db, *Replication);
         }
 
         db.Table<Schema::Replications>().Key(Replication->GetId()).Update(

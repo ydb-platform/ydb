@@ -37,6 +37,7 @@ struct TSchemaObject {
     ui64 TargetId = 0;
     ui32 MissingCount = 0;
     TString Issue;
+    TVector<TString> NotReplicatedIndexes; // source indexes left out of the destination
     TReplication::ETargetKind Kind = TReplication::ETargetKind::Table;
     ui32 PartitionCount = 0; // topics: the last source partition count acted on
     // Not persisted: a blocked join is retried with a growing delay.
@@ -53,15 +54,14 @@ struct TSchemaSyncState {
     ui64 NextObjectId = 1;
     TMap<ui64, TSchemaObject> Objects;
     TVector<TString> NotReplicated; // last round only, not persisted
-    TMap<TString, TVector<TString>> NotReplicatedIndexes; // source table path -> index names, in memory only
 
     TSchemaObject* FindBySrcPath(const TString& path);
     TSchemaObject* FindByDstPath(const TString& path);
     TSchemaObject* FindByTargetId(ui64 targetId);
-    void SetNotReplicatedIndexes(const TString& table, const std::optional<TVector<TString>>& indexes); // nullopt: unknown, keep
     void Serialize(NKikimrReplication::TSchemaSyncState& out) const; // Enabled not set here
 };
 
+bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<TString>>& indexes); // nullopt: unknown, keep
 void PersistSchemaObject(NIceDb::TNiceDb& db, ui64 rid, const TSchemaObject& object);
 void EraseSchemaObject(NIceDb::TNiceDb& db, ui64 rid, ui64 objectId);
 void PersistSchemaSyncState(NIceDb::TNiceDb& db, ui64 rid, const TSchemaSyncState& state); // the SchemaSync row only

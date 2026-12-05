@@ -177,7 +177,7 @@ public:
     {
         UNIT_ASSERT_STRING_CONTAINS(builtin, "@builtin");
         Init(builtin);
-        Client.ModifyOwner("/", DomainName, builtin);
+        Client.TestModifyOwner("/", DomainName, builtin);
     }
 
     explicit TEnv(const TString& user, const TString& password)
@@ -198,7 +198,7 @@ public:
             auto st = RunCall([&] { return Client.CreateUser(db, user, password); });
             UNIT_ASSERT_VALUES_EQUAL(st, NMsgBusProxy::EResponseStatus::MSTATUS_OK);
 
-            RunCall([&] { return Client.ModifyOwner("/", DomainName, user); });
+            RunCall([&] { Client.TestModifyOwner("/", DomainName, user); });
         }
         // init security state
         {

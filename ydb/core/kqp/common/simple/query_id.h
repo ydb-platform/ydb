@@ -94,6 +94,9 @@ public:
     void SetUserSid(TStringBuf userSid);
     void SetQueryParameterTypes(std::shared_ptr<const TParameterTypes> queryParameterTypes);
 
+    // All cache-key fields except SQL text and the separately stored PG compatibility flag.
+    const TString& CompilationContextKey() const { return Key_; }
+
     bool IsSql() const;
 
     bool operator==(const TKqpQueryId& other) const;

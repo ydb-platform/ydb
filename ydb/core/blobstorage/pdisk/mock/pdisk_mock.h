@@ -46,6 +46,7 @@ namespace NKikimr {
         void SetCorruptedArea(ui32 chunkIdx, ui32 begin, ui32 end, bool enabled);
         bool HasCorruptedArea(ui32 chunkIdx, ui32 begin, ui32 end);
         std::set<ui32> GetChunks();
+        size_t GetNumStoredBlocks() const;
         TMaybe<NPDisk::TOwnerRound> GetOwnerRound(const TVDiskID& vDiskId) const;
         ui32 GetChunkSize() const;
         TIntervalSet<i64> GetWrittenAreas(ui32 chunkIdx) const;

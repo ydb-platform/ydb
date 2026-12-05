@@ -896,7 +896,7 @@ Y_UNIT_TEST_SUITE(KqpBlockHashJoin) {
         }
     }
 
-    Y_UNIT_TEST(UnsupportedTypeFallbackToGraceJoin) {
+    Y_UNIT_TEST(UnsupportedTypeFallbackToScalarHashJoin) {
         TKikimrSettings settings = TKikimrSettings().SetWithSampleTables(false);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableOlapSink(true);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
@@ -961,8 +961,10 @@ Y_UNIT_TEST_SUITE(KqpBlockHashJoin) {
         TString ast = TString(*astOpt);
         Cout << "AST (unsupported List payload): " << ast << Endl;
 
-        UNIT_ASSERT_C(ast.Contains("GraceJoin"),
-            TStringBuilder() << "Unsupported column type should fall back to GraceJoin. Actual AST: " << ast);
+        UNIT_ASSERT_C(ast.Contains("ScalarHashJoin"),
+            TStringBuilder() << "Unsupported column type should fall back to ScalarHashJoin. Actual AST: " << ast);
+        UNIT_ASSERT_C(!ast.Contains("GraceJoin"),
+            TStringBuilder() << "Unsupported column type should NOT fall back to GraceJoin. Actual AST: " << ast);
         UNIT_ASSERT_C(!ast.Contains("BlockHashJoin") && !ast.Contains("DqBlockHashJoin"),
             TStringBuilder() << "Unsupported column type should NOT use BlockHashJoin. Actual AST: " << ast);
     }

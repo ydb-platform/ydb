@@ -19,6 +19,7 @@ std::optional<TExpression> BuildFetchedRowFilter(const TOpRead& read, TOpFilter*
         const auto original = read.OriginalPredicate->SplitConjunct();
         conjuncts.insert(conjuncts.end(), original.begin(), original.end());
     }
+
     if (filter) {
         const auto filters = filter->GetFilterExpression().SplitConjunct();
         conjuncts.insert(conjuncts.end(), filters.begin(), filters.end());
@@ -136,13 +137,14 @@ TIntrusivePtr<IOperator> TRewriteJoinToIndexLookupJoinRule::SimpleMatchAndApply(
     if (!ctx.KqpCtx.Config->GetEnableKqpDataQueryStreamIdxLookupJoin()) {
         return input;
     }
+
     if (!ctx.KqpCtx.IsDataQuery() && !ctx.KqpCtx.IsGenericQuery()) {
         return input;
     }
 
     auto join = CastOperator<TOpJoin>(input);
 
-    if (join->Props.JoinAlgo.has_value() && *join->Props.JoinAlgo != EJoinAlgoType::LookupJoin){
+    if (join->Props.JoinAlgo.has_value() && *join->Props.JoinAlgo != EJoinAlgoType::LookupJoin) {
         return input;
     }
 
@@ -170,6 +172,7 @@ TIntrusivePtr<IOperator> TRewriteJoinToIndexLookupJoinRule::SimpleMatchAndApply(
     if (!rightSide) {
         return input;
     }
+
     auto* read = rightSide->Read.Get();
     auto* rightFilter = rightSide->Filter.Get();
     TIntrusivePtr<TOpRead> rewrittenRead;
@@ -197,10 +200,13 @@ TIntrusivePtr<IOperator> TRewriteJoinToIndexLookupJoinRule::SimpleMatchAndApply(
         readColumns.push_back(props.InfoUnitRegistry.Get(column).GetColumnName());
     }
 
-    const auto target = ChooseLookupJoinTarget(*read, readColumns, *joinKeyColumns, joinKind == "Inner", ctx.KqpCtx);
+    // The same column statistics the CBO costed the targets with, so a cost-based choice gives the target the CBO costed
+    const TLookupPointsContext pointsCtx{ctx.ExprCtx, ctx.TypeCtx};
+    const auto target = ChooseLookupJoinTarget(*read, readColumns, *joinKeyColumns, joinKind == "Inner", ctx.KqpCtx, &ctx.TypeCtx, &pointsCtx);
     if (!target) {
         return input;
     }
+
     const auto& tableMeta = target->Metadata;
     if (TKqpTable(read->GetTable()).Path().Value() != tableMeta->Name) {
         auto rightOriginalType = read->Type;
@@ -212,7 +218,21 @@ TIntrusivePtr<IOperator> TRewriteJoinToIndexLookupJoinRule::SimpleMatchAndApply(
     }
 
     const auto table = TKqpTable(read->GetTable());
-    const TOpRead::TPointPrefix* pointPrefix = target->PointPrefix;
+
+    // The chooser built the points of the chosen prefix and checked them, so this only takes them from the prefix.
+    std::optional<TOpRead::TPointPrefix::TPoints> points;
+    if (const auto* pointPrefix = target->PointPrefix) {
+        points = pointPrefix->GetPoints(ctx.ExprCtx, ctx.TypeCtx);
+        size_t pointsLimit = ctx.KqpCtx.Config->GetIdxLookupJoinPointsLimit();
+        if (joinKind != "Inner") {
+            pointsLimit = std::min<size_t>(pointsLimit, 1);
+        }
+        if (points && (!points->ExpectedMaxPoints || *points->ExpectedMaxPoints > pointsLimit)) {
+            points.reset();
+        }
+    }
+
+    const TOpRead::TPointPrefix* pointPrefix = points ? target->PointPrefix : nullptr;
     size_t pointPrefixLen = pointPrefix ? pointPrefix->Columns.size() : 0;
 
     auto keys = MatchKeyPrefix(*join, *read, tableMeta->KeyColumnNames, pointPrefixLen, props.InfoUnitRegistry);
@@ -240,8 +260,9 @@ TIntrusivePtr<IOperator> TRewriteJoinToIndexLookupJoinRule::SimpleMatchAndApply(
     std::optional<TOpTableLookup::TLookupKeyPrefix> prefix;
     if (pointPrefixLen != 0) {
         TOpTableLookup::TLookupKeyPrefix keyPrefix;
-        keyPrefix.Points = pointPrefix->Points;
-        keyPrefix.PointsItemType = pointPrefix->PointsItemType;
+        keyPrefix.Points = points->List;
+        keyPrefix.PointsItemType = points->ItemType;
+        keyPrefix.ExpectedMaxPoints = points->ExpectedMaxPoints;
         keyPrefix.Columns = pointPrefix->Columns;
         for (const auto& key : keys->PrefixKeys) {
             keyPrefix.Equalities.Append(key.LeftIU, key.Column);

@@ -12,6 +12,7 @@
 
 {% endif %}
 
+<<<<<<< HEAD
     CREATE [TEMP | TEMPORARY] TABLE table_name (
         column1 type1,
 {% if feature_not_null == true %}        column2 type2 NOT NULL,{% else %}        column2 type2,{% endif %}
@@ -37,6 +38,35 @@
 {% if feature_map_tables %}
     WITH ( key = value, ... )
 {% endif %}
+=======
+```yql
+CREATE TABLE [IF NOT EXISTS] <table_name> (
+  [<column_name> <column_data_type>] [FAMILY <family_name>] [NULL | NOT NULL] [DEFAULT <default_value>]
+  [COMPRESSION([algorithm=<algorithm_name>[, level=<value>]])]
+  [ENCODING([OFF|DICT])]
+  [, ...]
+  [, INDEX <index_name>
+      { GLOBAL [SYNC | ASYNC]
+      | GLOBAL UNIQUE [SYNC]
+      | GLOBAL [SYNC] USING <index_type>
+      | LOCAL USING <index_type> }
+      ON ( <index_columns> )
+      [COVER ( <cover_columns> )]
+      [WITH ( <parameter_name> = <parameter_value>[, ...])]
+    [, ...],
+    STATISTICS <statistics_name>
+      ON ( <column_name> [, ...] )
+      [WITH ( <statistics_type> [, ...] )]
+    [, ...],
+  PRIMARY KEY ( <column>[, ...]),
+  [FAMILY <column_family> ( family_options[, ...])]
+)
+[PARTITION BY HASH ( <column>[, ...])]
+[WITH (<setting_name> = <setting_value>[, ...])]
+
+[AS SELECT ...]
+```
+>>>>>>> 897c6ae5901 (docs: adapt shared YQL reference to YDB and remove YT-only guidance (#59993))
 
 {% if oss == true and backend_name == "YDB" %}
 

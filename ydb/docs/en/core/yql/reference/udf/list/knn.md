@@ -108,6 +108,98 @@ The `ToBinaryStringBit` function maps coordinates that are greater than `0` to `
 
 `FloatFromBinaryString` decodes these formats to `List<Float>` containing the quantized coordinates. Serialize query vectors using the same format as the stored vectors.
 
+{% if backend_name == "YDB" %}
+
+### Text embedder {#applyremoteembedder}
+
+`ApplyRemoteEmbedder` calls a remote model from YQL to convert text into numeric vectors for vector search. The function accepts a single string or a batch of rows. It sends rows from the table to the service in batches. The service must support the [OpenAI Embeddings API](https://developers.openai.com/api/reference/resources/embeddings/methods/create). See the [text embedding examples](#applyremoteembedder-examples).
+
+#### Scalar signature {#applyremoteembedder-scalar}
+
+`Text` is the input text as a `String`.
+
+```text
+Knn::ApplyRemoteEmbedder(
+    Text: String, Model: String, BaseUrl: String, AuthSecretName: String,
+    MaxRetries: Uint32?, Timeout: Uint32?
+) -> Struct<Embedding: String, Status: Uint32>
+```
+
+#### Batch signature {#applyremoteembedder-batch}
+
+```text
+Knn::ApplyRemoteEmbedder(
+    InputStream: Stream<Struct<Text: String, PassThrough: T>>,
+    Model: String, BaseUrl: String, AuthSecretName: String,
+    BatchSize: Uint32?, MaxTokensPerSecond: Uint32?, MaxRetries: Uint32?, Timeout: Uint32?
+) -> Stream<Struct<Embedding: String, PassThrough: T, Status: Uint32>>
+```
+
+#### Common parameters {#applyremoteembedder-options}
+
+| Argument | Default | Effect |
+| --- | --- | --- |
+| `Model` | Required | ID of a model supported by the service. |
+| `BaseUrl` | Required | Absolute HTTPS URL reachable from the database nodes. It can include a port and a path prefix. The function rejects URLs with embedded credentials, a query string (including API version parameters), or a fragment. |
+| `AuthSecretName` | Required | Absolute path to the schema secret containing the service's API token, supplied as a `String` literal. {{ ydb-short-name }} adds the `Bearer` prefix when it sends the token. |
+| `MaxRetries` | `5` | Number of additional attempts after a transport error or HTTP `408`, `429`, or `5xx`. Use `0` for one attempt. |
+| `Timeout` | `60` | Timeout in seconds for each HTTP attempt. Must be greater than zero. All attempts and waits for one text or one batch share a limit of `2 × Timeout` seconds. For example, with `Timeout = 30`, one attempt can take up to 30 seconds, and all attempts and waits can take up to 60 seconds in total. |
+
+To store the token, use the [CREATE SECRET](../../syntax/create-secret.md) statement. The user running the query needs the [`SELECT ROW` permission on the secret](../../../../concepts/datamodel/secrets.md#secret_access).
+
+For each omitted optional `Uint32?` argument, the function uses the value in the Default column.
+
+#### Batch parameters
+
+Each row in `InputStream` must contain exactly two fields.
+
+| Field | Type | Effect |
+| --- | --- | --- |
+| `Text` | `String` | Text the function sends to the model. |
+| `PassThrough` | Any type `T` | Document ID or other metadata that stays in {{ ydb-short-name }} and is returned in the result. |
+
+| Argument | Default | Effect |
+| --- | --- | --- |
+| `BatchSize` | `32` | Maximum rows per request. Must be greater than zero. |
+| `MaxTokensPerSecond` | `0` (unlimited) | Target number of input tokens per second. |
+
+#### Implementation details
+
+The function appends `/embeddings` to the base path and sends a JSON `POST` request for `float` coordinates. For example, the base URL `https://api.openai.com/v1` yields the path `/v1/embeddings`.
+
+A batch holds at most 1,024 rows and 1 MiB of estimated input, including row overhead and measurable `PassThrough` data. The function matches each vector to its input row by the `index` in the service response.
+
+If the UDF cannot estimate the size of a `PassThrough` value, as with a dictionary (`Dict`), it sends that row in a batch of its own regardless of `BatchSize`. Pass a small document ID for predictable batching.
+
+When rate limiting is enabled, the function estimates one token per input byte, with a minimum of one per text.
+
+##### Results and errors {#applyremoteembedder-results}
+
+On success, `Status` contains the HTTP `2xx` status and `Embedding` contains a [binary `Float` vector](#functions-convert-format). You can write it directly to a `String` column, pass it to a [distance function](#functions-distance), or inspect its coordinates with `FloatFromBinaryString`.
+
+On a failed request, `Embedding` is an empty string. A failed batch returns one row per input, each with its original `PassThrough` and the same `Status`.
+
+| `Status` | Cause |
+| --- | --- |
+| `0` | The final attempt failed with a transport error, such as a timeout. |
+| HTTP status outside the `2xx` range | The service returned an error. Retries depend on the response status and `MaxRetries`. For example, a `429` response is eligible for retry even if its body exceeds 16 MiB. If it is the final response, the function returns `429`. |
+| `502` | The function received an invalid HTTP response, such as a response with more than 64 KiB of headers or a `2xx` response with a compressed body. |
+| `502` | The HTTP `2xx` response body exceeds 16 MiB. The function stops processing the response immediately. |
+| `502` | The HTTP `2xx` response contains invalid embedding data, for example a row's vector is missing. The function stops processing the response immediately. |
+| `502` | With rate limiting enabled, the count in `usage.prompt_tokens` exceeds the function's estimate by at least `2 × Timeout × MaxTokensPerSecond` tokens. The function discards the entire batch's vectors even after HTTP `200`. To raise this threshold, increase `Timeout` or `MaxTokensPerSecond`. |
+
+The YQL query fails in the following cases.
+
+| Cause | Condition |
+| --- | --- |
+| Invalid arguments | For example, `Timeout` is zero. |
+| Unavailable secret | The function cannot retrieve the secret specified by `AuthSecretName`. |
+| Text size limit | The input text exceeds 1 MiB in a scalar call. |
+| Row size limit | An input row batch exceeds the size limit in bytes. |
+| Time limit | The delay required by the token rate limit reaches or exceeds the time remaining for the batch. |
+
+{% endif %}
+
 ### Distance and similarity functions {#functions-distance}
 
 The distance and similarity functions take two serialized vectors (`String`) as input and return the distance/similarity between them.
@@ -375,6 +467,47 @@ SELECT * FROM AS_TABLE($facts)
 WHERE id IN $Ids
 ORDER BY Knn::CosineDistance(embedding, $TargetEmbeddingFloat)
 LIMIT $K;
+```
+
+{% endif %}
+
+{% if backend_name == "YDB" %}
+
+## Text embedding examples {#applyremoteembedder-examples}
+
+### Compute vector for a search phrase
+
+This query compute vector for a search phrase and sets a 30-second timeout per attempt. The examples use the token stored at `/Root/embedder_token`.
+
+```yql
+SELECT Knn::ApplyRemoteEmbedder(
+    'How do I reset my password?', 'text-embedding-3-small',
+    'https://api.openai.com/v1', '/Root/embedder_token', 30u AS Timeout
+) AS result;
+```
+
+### Compute vectors in batches
+
+The following query reads the `Utf8?` column `fact` from the [`Facts` table](#exact-vector-search-examples-create) and skips rows where `fact` is `NULL`. The cast produces a `String?`, and [`Unwrap`](../../builtins/basic.md#unwrap) extracts the `String` required for `Text`.
+
+`PROCESS ... USING` passes the rows to the function through `TableRows()`. The final `SELECT` returns each successful embedding with its fact ID. Queries can use the short name `ApplyRemoteEmbedder`. In a view definition, qualify the function name with the `Knn` module.
+
+```yql
+$input = SELECT
+    Unwrap(CAST(fact AS String)) AS Text,
+    id AS PassThrough
+FROM Facts
+WHERE fact IS NOT NULL;
+
+$results = PROCESS $input
+    USING ApplyRemoteEmbedder(
+        TableRows(), 'text-embedding-3-small', 'https://api.openai.com/v1',
+        '/Root/embedder_token', 16u
+    );
+
+SELECT PassThrough AS id, Embedding
+FROM $results
+WHERE Status BETWEEN 200u AND 299u;
 ```
 
 {% endif %}

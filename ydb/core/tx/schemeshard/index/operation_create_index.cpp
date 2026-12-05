@@ -117,10 +117,15 @@ public:
             return result;
         }
 
+        NSchemeShard::TPath parentPath = NSchemeShard::TPath::Resolve(parentPathStr, context.SS);
         if (tableIndexCreation.GetType() == NKikimrSchemeOp::EIndexTypeGlobalHnsw && !context.SS->EnableHnswIndex) {
-            result->SetError(NKikimrScheme::StatusPreconditionFailed,
-                "HNSW index support is disabled (EnableHnswIndex)");
-            return result;
+            const bool copyingReadyIndexToBackup = internal && parentPath.IsResolved() && parentPath.IsBackupTable()
+                && tableIndexCreation.GetState() == NKikimrSchemeOp::EIndexStateReady;
+            if (!copyingReadyIndexToBackup) {
+                result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                    "HNSW index support is disabled (EnableHnswIndex)");
+                return result;
+            }
         }
 
         if (!tableIndexCreation.HasName()) {
@@ -128,7 +133,6 @@ public:
             return result;
         }
 
-        NSchemeShard::TPath parentPath = NSchemeShard::TPath::Resolve(parentPathStr, context.SS);
         {
             NSchemeShard::TPath::TChecker checks = parentPath.Check();
             checks

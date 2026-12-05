@@ -10,6 +10,7 @@
 #include <yql/essentials/minikql/runtime_settings/runtime_settings.h>
 
 #include <util/stream/file.h>
+#include <util/string/builder.h>
 #include <util/string/join.h>
 
 namespace NYql {
@@ -66,6 +67,79 @@ bool TTypeAnnotationContext::ValidateProjectSettings(TExprContext& ctx) const {
         }
     }
     return valid;
+}
+
+std::expected<TString, TIssue> TTypeAnnotationContext::ResolveToken(TStringBuf name, const TPosition& position, bool validateOnly) const {
+    const auto separator = name.find(':');
+    if (separator == TStringBuf::npos) {
+        return std::unexpected(TIssue(position, TStringBuilder() << "malformed token name: " << name));
+    }
+
+    const auto prefix = name.substr(0, separator);
+    const auto id = name.substr(separator + 1);
+
+    if (prefix == "api") {
+        if (id != "oauth" && id != "cookie") {
+            return std::unexpected(TIssue(position, TStringBuilder() << "unknown token: " << id << ", prefix: " << prefix));
+        }
+        if (validateOnly) {
+            return TString();
+        }
+        const auto& credentials = Credentials->GetUserCredentials();
+        const auto& token = id == "oauth" ? credentials.OauthToken : credentials.BlackboxSessionIdCookie;
+        if (token.empty()) {
+            return std::unexpected(TIssue(position, id == "oauth" ? "got empty Oauth token string" : "got empty session cookie"));
+        }
+        return token;
+    }
+
+    const auto getCredential = [&](const TCredential& credential) -> std::expected<TString, TIssue> {
+        if (credential.Content.empty()) {
+            return std::unexpected(TIssue(position, TStringBuilder() << "got empty credential content for id: " << id));
+        }
+        return credential.Content;
+    };
+
+    if (prefix == "token") {
+        if (validateOnly) {
+            return TString();
+        }
+        if (const auto* credential = Credentials->FindCredential(id)) {
+            return getCredential(*credential);
+        }
+    } else if (prefix == "cluster") {
+        if (validateOnly) {
+            return TString();
+        }
+        if (const auto* credential = Credentials->FindCredential(id)) {
+            return getCredential(*credential);
+        }
+        auto clusterName = id;
+        if (!clusterName.SkipPrefix("default_")) {
+            return std::unexpected(TIssue(position, TStringBuilder() << "cluster token alias must start with default_: " << id));
+        }
+
+        const TString cluster(clusterName);
+        const auto resolve = [&](const TVector<TIntrusivePtr<IDataProvider>>& providers) -> TMaybe<TString> {
+            for (const auto& provider : providers) {
+                if (auto token = provider->ResolveClusterToken(cluster); token && !token->empty()) {
+                    return token;
+                }
+            }
+            return {};
+        };
+
+        if (auto token = resolve(DataSources)) {
+            return std::move(*token);
+        }
+        if (auto token = resolve(DataSinks)) {
+            return std::move(*token);
+        }
+    } else {
+        return std::unexpected(TIssue(position, TStringBuilder() << "unknown token prefix: " << prefix));
+    }
+
+    return std::unexpected(TIssue(position, TStringBuilder() << "unknown token id: " << id << ", prefix: " << prefix));
 }
 
 bool TTypeAnnotationContext::DoInitialize(TExprContext& ctx) {

@@ -1,84 +1,69 @@
+"""NewRBO→legacy optimizer retry evidence (local + YT) and GUC re-import on retry."""
+
 import json
-import subprocess
-import tempfile
-import unittest
-from pathlib import Path
 
-import yatest.common
+import pytest
+
+from helpers import (
+    DUMP_GUC_ENV,
+    GUC_SETTINGS,
+    KINDS,
+    TABLE_T1,
+    assert_guc_on_retry_dump,
+    assert_no_guc_dump,
+    assert_retry_ok,
+    table_meta,
+)
 
 
-ROW_TABLE_METADATA = {
-    'DoesExist': True,
-    'Cluster': 'local',
-    'Name': '/Root/t1',
-    'PathId': {'OwnerId': 1, 'TableId': 1},
-    'SchemaVersion': 1,
-    'Kind': 1,  # EKikimrTableKind::Datashard
-    'Columns': [
-        {'Name': 'id', 'Id': 1, 'Type': 'Uint64', 'TypeId': 4, 'NotNull': True},
-    ],
-    'KeyColunmNames': ['id'],
-}
+FORCED_FALLBACK = 'Forced fallback to legacy optimizer'
+ROW_TABLE_FALLBACK = 'Fallback due to row table flag'
 
+# One pragma-forced retry + one policy-driven row-table path (not SQL variants of the same).
 REPLAY_CASES = (
     (
-        'Forced fallback to legacy optimizer',
+        FORCED_FALLBACK,
         {
             'query_id': 'force-legacy-fallback',
             'query_text': "PRAGMA ydb.OptFallbackToLegacyOptimizer = 'true'; SELECT 1;",
         },
     ),
     (
-        'Fallback due to row table flag',
+        ROW_TABLE_FALLBACK,
         {
             'query_id': 'row-table-fallback',
             'query_text': 'SELECT id FROM `/Root/t1`;',
             'query_plan': json.dumps({
                 'tables': [{'name': '/Root/t1', 'reads': [{'type': 'FullScan', 'columns': ['id']}]}],
             }),
-            'table_meta_serialization_type': 2,  # EMetaSerializationType::Json
-            'table_metadata': [json.dumps(ROW_TABLE_METADATA)],
+            **table_meta(TABLE_T1),
         },
     ),
 )
 
+GUC_FALLBACK_RETRY = {
+    'query_id': 'guc-with-legacy-fallback',
+    'query_text': "PRAGMA ydb.OptFallbackToLegacyOptimizer = 'true'; SELECT 1;",
+    **GUC_SETTINGS,
+}
 
-class TestQueryReplayFallback(unittest.TestCase):
-    def replay(self, binary, query, *options):
-        replay_details = {
-            'query_type': 'QUERY_TYPE_SQL_DML',
-            'query_cluster': 'local',
-            'query_database': '/Root',
-            'query_plan': json.dumps({'tables': []}),
-            'table_metadata': json.dumps([]),
-            **query,
-        }
-        with tempfile.TemporaryDirectory() as workdir:
-            query_file = Path(workdir) / 'query.json'
-            query_file.write_text(json.dumps(replay_details), encoding='utf-8')
-            result = subprocess.run(
-                [yatest.common.binary_path(binary), '--query', str(query_file), *options],
-                cwd=workdir,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                timeout=30,
-            )
-        self.assertEqual(result.returncode, 0, result.stdout)
-        return result.stdout
 
-    def test_local_replay_retries_with_legacy_optimizer(self):
-        for _, query in REPLAY_CASES:
-            with self.subTest(query_id=query['query_id']):
-                output = self.replay('ydb/tools/query_replay/ydb_query_replay', query)
-                self.assertIn('Successful queries: 1', output.splitlines(), output)
+class TestQueryReplayFallback:
+    @pytest.mark.parametrize('kind', KINDS)
+    @pytest.mark.parametrize(
+        'fallback_marker,query',
+        REPLAY_CASES,
+        ids=[query['query_id'] for _, query in REPLAY_CASES],
+    )
+    def test_replay_retries_with_legacy_optimizer(self, fallback_marker, query, kind):
+        assert_retry_ok(kind, query, fallback_marker)
 
-    def test_yt_replay_retries_with_legacy_optimizer(self):
-        for expected_error, query in REPLAY_CASES:
-            with self.subTest(query_id=query['query_id']):
-                output = self.replay('ydb/tools/query_replay_yt/query_replay_yt', query, '--log-level', 'TRACE')
-                _, compile_error, retry_output = output.partition(expected_error)
-                self.assertTrue(compile_error, output)
-                self.assertIn('YqlTransformer:', retry_output, output)
-                # Successful replay is printed as "unspecified" by the YT CLI.
-                self.assertIn('unspecified', retry_output.splitlines(), output)
+    @pytest.mark.parametrize('kind', KINDS)
+    def test_guc_survives_legacy_fallback_retry(self, kind):
+        env = DUMP_GUC_ENV if kind == 'yt' else None
+        output = assert_retry_ok(kind, GUC_FALLBACK_RETRY, FORCED_FALLBACK, env=env)
+        assert_guc_on_retry_dump(output, GUC_FALLBACK_RETRY)
+
+    @pytest.mark.parametrize('kind', KINDS)
+    def test_guc_dump_off_by_default(self, kind):
+        assert_no_guc_dump(kind, GUC_FALLBACK_RETRY)

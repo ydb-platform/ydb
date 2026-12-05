@@ -6,6 +6,7 @@
 #include "datashard_ut_common_kqp.h"
 
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
+#include <ydb/core/base/fulltext.h>
 #include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/persqueue/public/write_meta/write_meta.h>
@@ -1955,10 +1956,109 @@ tkey = 100, key = 4
             return result;
         };
 
+        TVector<TCell> sampleKey{TCell::Make(1u), TCell::Make(1u), TCell::Make(1u)};
+        const ui32 scanKeyBytes = TSerializedCellVec::Serialize(sampleKey).size();
+
         check("table-1", makeLimits(100, 1, 1), 4); // 3 PARTIAL (1 per key) + 1 final OK when exhausted
-        check("table-2", makeLimits(1, 2, 3), 2); // 1 PARTIAL (first 2 keys) + 1 final OK (last key + exhausted)
-        check("table-3", makeLimits(100, 1, 3), 2); // 1 PARTIAL (for 3 keys) + 1 final OK when exhausted
-        check("table-4", makeLimits(100, 1, 4), 1); // just final OK when exhausted
+        check("table-2", makeLimits(1, 2, 3), 4); // byte limit is strict: 1 key per batch + 1 final OK
+        check("table-3", makeLimits(512 * 1024, 1, 3), 2); // 1 PARTIAL (for 3 keys) + 1 final OK when exhausted
+        check("table-4", makeLimits(512 * 1024, 1, 4), 1); // just final OK when exhausted
+        check("table-5", makeLimits(1, 1000, 50000), 4); // BatchMinKeys must not override BatchMaxBytes
+        // A second key would exceed the byte limit, so each key starts its own
+        // batch: 2 PARTIAL + 1 final OK. The first key is always accepted.
+        check("table-6", makeLimits(scanKeyBytes * 3 / 2, 1, 100), 3);
+    }
+
+    // Only confirmed documents must remain in a compact delta segment; the key
+    // (including max_id) is never changed, so the row stays on the same shard.
+    Y_UNIT_TEST(FilterCompactSegmentDropsUnconfirmedDocs) {
+        auto makeValue = [](std::initializer_list<std::pair<ui64, ui32>> docs, bool withFreq) {
+            NFulltext::TDeltaWriter writer;
+            writer.Reset(withFreq, /*sign=*/false);
+            for (const auto& [docId, freq] : docs) {
+                writer.Add(docId, freq);
+            }
+
+            TVector<TCell> cells;
+            cells.push_back(TCell::Make(false));
+            cells.push_back(TCell(reinterpret_cast<const char*>(writer.GetBuf().data()), writer.GetBuf().size()));
+            return TSerializedCellVec(cells);
+        };
+
+        auto readDocs = [](const TSerializedCellVec& value, bool withFreq) {
+            TVector<std::pair<ui64, ui32>> docs;
+            const TCell& segment = value.GetCells()[1];
+            NFulltext::TDeltaReader reader(
+                TConstArrayRef<ui8>(reinterpret_cast<const ui8*>(segment.Data()), segment.Size()),
+                withFreq, /*sign=*/false);
+
+            ui64 docId = 0;
+            ui32 freq = 0;
+            while (reader.Read(docId, freq)) {
+                docs.emplace_back(docId, freq);
+            }
+            return docs;
+        };
+
+        auto makeRow = [](std::initializer_list<ui32> rowIndexes) {
+            NKikimrTxDataShard::TDistributedWriteRow row;
+            row.SetOperation(NKikimrTxDataShard::TDistributedWriteRow::ROW_OP_UPSERT_SEGMENT);
+            for (const ui32 rowIndex : rowIndexes) {
+                row.AddRowIndexes(rowIndex);
+            }
+            return row;
+        };
+
+        {
+            // Documents 0, 2, 5 with row indexes 10, 11, 12; row 11 is not confirmed.
+            auto row = makeRow({10, 11, 12});
+            auto value = makeValue({{0, 1}, {2, 1}, {5, 1}}, false);
+
+            TDynBitMap confirmed;
+            confirmed.Set(10).Set(12);
+
+            UNIT_ASSERT(NDataShard::FilterCompactSegment(row, confirmed, false, false, value));
+
+            const TVector<std::pair<ui64, ui32>> expected = {{0, 1}, {5, 1}};
+            UNIT_ASSERT(readDocs(value, false) == expected);
+        }
+
+        {
+            // Relevance: frequencies of the remaining documents are preserved.
+            auto row = makeRow({10, 11});
+            auto value = makeValue({{0, 3}, {7, 1}}, true);
+
+            TDynBitMap confirmed;
+            confirmed.Set(11);
+
+            UNIT_ASSERT(NDataShard::FilterCompactSegment(row, confirmed, true, false, value));
+
+            const TVector<std::pair<ui64, ui32>> expected = {{7, 1}};
+            UNIT_ASSERT(readDocs(value, true) == expected);
+        }
+
+        {
+            // Nothing confirmed: the row is skipped altogether.
+            auto row = makeRow({10, 11});
+            auto value = makeValue({{0, 1}, {7, 1}}, false);
+
+            TDynBitMap confirmed;
+            UNIT_ASSERT(!NDataShard::FilterCompactSegment(row, confirmed, false, false, value));
+        }
+
+        {
+            // Everything confirmed: the original value is kept as is.
+            auto row = makeRow({10, 11});
+            auto value = makeValue({{0, 1}, {7, 1}}, false);
+
+            TDynBitMap confirmed;
+            confirmed.Set(10).Set(11);
+
+            UNIT_ASSERT(NDataShard::FilterCompactSegment(row, confirmed, false, false, value));
+
+            const TVector<std::pair<ui64, ui32>> expected = {{0, 1}, {7, 1}};
+            UNIT_ASSERT(readDocs(value, false) == expected);
+        }
     }
 
     Y_UNIT_TEST_TWIN(ConditionalEraseRowsSyncIndexCdc, oldImages) {

@@ -9,6 +9,7 @@
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/cms/console/configs_dispatcher.h>
 #include <ydb/core/persqueue/public/schema/schema.h>
+#include <ydb/core/persqueue/public/utils.h>
 #include <ydb/core/protos/console_config.pb.h>
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/protos/replication.pb.h>
@@ -163,27 +164,17 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
             return Error(NKikimrScheme::StatusSchemeError, "Cannot resolve domain info");
         }
 
-        if (!DomainKey) {
-            if (!entry.DomainInfo) {
-                YDB_LOG_ERROR("Empty domain info",
-                    {"entry", entry});
-                return Error(NKikimrScheme::StatusSchemeError, "Empty domain info");
-            }
-
-            if (entry.SecurityObject) {
-                Owner = entry.SecurityObject->GetOwnerSID();
-            }
-
-            DomainKey = entry.DomainInfo->DomainKey;
-            if (!Database) {
-                Resolve(DomainKey);
-            } else {
-                DescribeSrcPath(true);
-            }
-        } else {
-            Database = CanonizePath(entry.Path);
-            DescribeSrcPath(true);
+        if (!entry.DomainInfo) {
+            YDB_LOG_ERROR("Empty domain info",
+                {"entry", entry});
+            return Error(NKikimrScheme::StatusSchemeError, "Empty domain info");
         }
+
+        if (entry.SecurityObject) {
+            Owner = entry.SecurityObject->GetOwnerSID();
+        }
+
+        DescribeSrcPath(true);
     }
 
     void GetTableProfiles() {
@@ -399,7 +390,13 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
             return Error(NKikimrScheme::StatusInvalidParameter, TopicMirror.Error);
         }
 
-        auto request = BuildTopicMirrorRequest(result.GetTopicDescription(), TopicMirror.Config->GetConsumer());
+        const auto& source = result.GetTopicDescription();
+        if (Switchover) {
+            TopicPartitionCount = source.GetPartitions().size();
+            return AllocateTxId();
+        }
+
+        auto request = BuildTopicMirrorRequest(source, TopicMirror.Config->GetConsumer());
 
         request.set_path(CanonizePath(DstPath));
         TopicPreparer = Register(NPQ::NSchema::CreateCreateTopicActor(SelfId(), {
@@ -483,7 +480,7 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         PipeCache = ev->Get()->Services.LeaderPipeCache;
         if (SwitchoverTx.HasAlterTable()) {
             ExecuteSchemeTx(SwitchoverTx);
-        } else if (InitialScan || CreatePlaceholder || Kind == TReplication::ETargetKind::Topic) {
+        } else if (InitialScan || CreatePlaceholder) {
             CreateDst();
         } else {
             DescribeDstPath();
@@ -647,6 +644,10 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
             }
 
             DstPathId = TPathId(record.GetPathOwnerId(), record.GetPathId());
+            if (Kind == TReplication::ETargetKind::Topic) {
+                return Success();
+            }
+
             if (!IsOwnedByThisReplication(desc.GetTable())) {
                 return Error(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
                     << "`" << DstPath << "` is owned by another replication");
@@ -663,7 +664,7 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
             return Success();
         }
         case NKikimrScheme::StatusPathDoesNotExist:
-            if (!InitialScan && Kind != TReplication::ETargetKind::Topic) {
+            if (!InitialScan) {
                 return Error(record.GetStatus(), TStringBuilder() << "`" << DstPath << "` does not exist");
             }
             return AllocateTxId();
@@ -685,6 +686,9 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         case TReplication::ETargetKind::IndexTable:
             return CheckTableScheme(desc.GetTable(), error);
         case TReplication::ETargetKind::Topic: {
+            if (Switchover) {
+                return CheckSwitchoverTopic(desc, error);
+            }
             const auto& expectedConsumer = TopicMirror.Config->GetConsumer();
             const auto& actualConsumer = desc.GetPersQueueGroup().GetPQTabletConfig().GetReplicationSourceConsumer();
             if (desc.HasPersQueueGroup() && !expectedConsumer.empty() && actualConsumer == expectedConsumer) {
@@ -696,6 +700,34 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         case TReplication::ETargetKind::Transfer:
             Y_ABORT("unreachable");
         }
+    }
+
+    bool CheckSwitchoverTopic(const NKikimrSchemeOp::TPathDescription& desc, TString& error) const {
+        if (!desc.HasPersQueueGroup()) {
+            error = "Switchover destination is not a standalone topic";
+            return false;
+        }
+
+        const auto& topic = desc.GetPersQueueGroup();
+        const auto& config = topic.GetPQTabletConfig();
+        if (TopicPartitionCount == 0 || topic.GetTotalGroupCount() != TopicPartitionCount
+            || NPQ::SplitMergeEnabled(config))
+        {
+            error = "Topic switchover requires matching fixed partitions";
+            return false;
+        }
+
+        for (const auto& partition : topic.GetPartitions()) {
+            if (partition.GetStatus() != NKikimrPQ::ETopicPartitionStatus::Active
+                || partition.GetPartitionId() >= TopicPartitionCount
+                || partition.ParentPartitionIdsSize() || partition.ChildPartitionIdsSize())
+            {
+                error = "Topic switchover requires unsplit contiguous destination partitions";
+                return false;
+            }
+        }
+
+        return true;
     }
 
     bool IsOwnedByThisReplication(const NKikimrSchemeOp::TTableDescription& table) const {
@@ -1205,6 +1237,10 @@ public:
 
     void Bootstrap() {
         YDB_LOG_CREATE_CONTEXT(LogPrefix);
+        if (!Database) {
+            return Error(NKikimrScheme::StatusSchemeError, "Database name must not be empty");
+        }
+
         AssignOwner = AppData()->FeatureFlags.GetEnableAsyncReplicationTableOwnership();
         if (AppData()->FeatureFlags.GetEnableAsyncReplicationSnapshotProvenance()
             && !InitialScan && !Switchover && StreamName && StreamPath
@@ -1300,10 +1336,10 @@ private:
     const bool CreatePlaceholder;
     const TReplication::EState DesiredState;
     const TTopicMirrorSettings TopicMirror;
+    ui32 TopicPartitionCount = 0;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
-    TPathId DomainKey;
-    TString Database;
+    const TString Database;
     TString Owner;
     TTableProfiles TableProfiles;
     ui64 TxId = 0;
@@ -1395,7 +1431,8 @@ IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorC
             target->GetSrcPath(), target->GetStreamConsumerName());
         return CreateDstTopicCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetYdbProxy(),
             replication->GetDatabase(), replication->GetPathId(),
-            replication->GetId(), target->GetId(), target->GetSrcPath(), target->GetDstPath(), std::move(topicMirror));
+            replication->GetId(), target->GetId(), target->GetSrcPath(), target->GetDstPath(),
+            std::move(topicMirror), IsSwitchover(replication->GetConfig()));
     }
 
     return CreateDstCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetYdbProxy(),
@@ -1422,11 +1459,11 @@ IActor* CreateDstCreator(const TActorId& parent, ui64 schemeShardId, const TActo
 IActor* CreateDstTopicCreator(const TActorId& parent, ui64 schemeShardId, const TActorId& proxy,
         const TString& database, const TPathId& pathId,
         ui64 rid, ui64 tid, const TString& srcPath, const TString& dstPath,
-        TTopicMirrorSettings&& topicMirror)
+        TTopicMirrorSettings&& topicMirror, bool switchover)
 {
     return new TDstCreator(parent, schemeShardId, proxy, pathId, rid, tid, TReplication::ETargetKind::Topic,
-        srcPath, dstPath, EReplicationMode::ReadOnly, EConsistencyLevel::Row, database, true,
-        TReplication::EState::Ready, false, std::move(topicMirror), {}, {});
+        srcPath, dstPath, EReplicationMode::ReadOnly, EConsistencyLevel::Row, database, !switchover,
+        TReplication::EState::Ready, switchover, std::move(topicMirror), {}, {});
 }
 
 }

@@ -1437,7 +1437,7 @@ public:
         }
         resolver.AddTable(table);
         TScopedAlloc alloc(__LOCATION__);
-        TTypeEnvironment env(alloc);
+        TTypeEnvironment env(alloc, /*voidWithEffects=*/true);
         alloc.Release();
         Y_DEFER { alloc.Acquire(); };
         TStringBuilder columns;

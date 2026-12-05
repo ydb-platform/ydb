@@ -6,7 +6,7 @@
 namespace NKikimr::NMiniKQL::NMatchRecognize {
 
 Y_UNIT_TEST_SUITE(MatchRecognizeList) {
-TMemoryUsageInfo memUsage("MatchRecognizeListTest");
+TMemoryUsageHolder memUsage("MatchRecognizeListTest");
 Y_UNIT_TEST(SparseListCommon) {
     TScopedAlloc alloc(__LOCATION__);
     THolderFactory holderFactory(alloc.Ref(), memUsage);

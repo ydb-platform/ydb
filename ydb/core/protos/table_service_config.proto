@@ -494,6 +494,8 @@ message TTableServiceConfig {
 
     optional EBackportMode BackportMode = 108 [ default = All, (InvalidateCompileCache) = true];
 
+    // Also enabled implicitly by EnableFallbackOnDML, EnableFallbackOnMultipleStatements,
+    // or EnableFallbackOnRowTables, even when explicitly set to false.
     optional bool EnableFallbackToYqlOptimizer = 109 [default = true, (InvalidateCompileCache) = true];
 
     optional bool EnableWatermarks = 110 [default = true, (InvalidateCompileCache) = true];
@@ -651,8 +653,13 @@ message TTableServiceConfig {
     optional double NewRBORolloutRatio = 156 [default = 1.0, (InvalidateCompileCache) = true];
 
     // Reject row-table reads in the new RBO to trigger fallback to the YQL optimizer.
-    // Requires EnableFallbackToYqlOptimizer; without it these queries fail compilation.
+    // Implicitly enables EnableFallbackToYqlOptimizer.
     optional bool EnableFallbackOnRowTables = 157 [default = true, (InvalidateCompileCache) = true];
 
     optional bool EnableNarrowWindowAggregateInput = 158 [default = false, (InvalidateCompileCache) = true];
+
+    // When true, the new RBO decorrelates IN and correlated EXISTS subqueries with the mark mode of the block
+    // hash join, which returns the three-valued result directly. It needs UseBlockHashJoin. When false, the
+    // result is assembled from left joins and an aggregate, which nodes without the mark join can run.
+    optional bool EnableBlockHashJoinMark = 159 [default = true, (InvalidateCompileCache) = true];
 };

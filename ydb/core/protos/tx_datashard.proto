@@ -734,6 +734,31 @@ message TFlatSchemeTransaction {
     optional bytes InitialHnswCentroid = 27;
 }
 
+message TDistributedWriteRow {
+    enum ERowOp {
+        ROW_OP_UPSERT = 0;
+        ROW_OP_ERASE = 1;
+        ROW_OP_UPSERT_INCREMENT = 2;
+        // A compact fulltext/JSON delta segment: ValueColumns carry
+        // [__ydb_added, __ydb_segment] and RowIndexes has one main table scan
+        // row index per document in the segment, in ascending document id order.
+        ROW_OP_UPSERT_SEGMENT = 3;
+    }
+
+    optional ERowOp Operation = 1 [default = ROW_OP_UPSERT];
+    // Index of the corresponding row in the main table's scan batch
+    // (also the index space of PresentRows/ConfirmedRows). Writes are only
+    // allowed in index table transactions and are applied only when the row is
+    // confirmed by the main table transaction. Not used for
+    // ROW_OP_UPSERT_SEGMENT, where RowIndexes is used instead.
+    optional uint32 RowIndex = 2;
+    optional bytes KeyColumns = 3; // SerializedCellVector
+    optional bytes ValueColumns = 4; // SerializedCellVector
+    // For ROW_OP_UPSERT_SEGMENT only: main table scan row indexes of all
+    // documents stored in the segment, in the same order (ascending doc id).
+    repeated uint32 RowIndexes = 5 [packed = true];
+}
+
 message TDistributedEraseTransaction {
     message TDependent {
         optional uint64 ShardId = 1;
@@ -756,6 +781,10 @@ message TDistributedEraseTransaction {
     // Identifiers (in term of main table) & values of indexed columns
     repeated uint32 IndexColumnIds = 4;
     repeated bytes IndexColumns = 5; // SerilializedCellVector
+
+    // Columns of TDistributedWriteRow::ValueColumns, same order for all rows
+    repeated uint32 WriteColumnIds = 6;
+    repeated TDistributedWriteRow Writes = 7;
 }
 
 message TDistributedEraseRS {
@@ -778,6 +807,8 @@ enum ETransactionKind {
     DEPRECATED_4 = 4; //TX_KIND_SNAPSHOT_POLICY
     TX_KIND_SCAN = 5;
     TX_KIND_SNAPSHOT = 6;
+    // Distributed transaction that erases rows and may also write precomputed
+    // rows into the same table.
     TX_KIND_DISTRIBUTED_ERASE = 7;
     TX_KIND_COMMIT_WRITES = 8;
 
@@ -1735,6 +1766,56 @@ message TEvConditionalEraseRowsRequest {
         optional double OverlapRatio = 13;
     };
 
+    // An additional fulltext index table (docs or stats). Posting rows carry
+    // precomputed deltas, docs rows are erased by document id and stats rows
+    // are incremented per document, so both need their own table layout.
+    message TFulltextAuxTable {
+        optional uint64 OwnerId = 1;
+        optional uint64 PathId = 2;
+        optional uint64 SchemaVersion = 3;
+        repeated uint32 KeyColumnIds = 4;   // table key columns, in key order
+        repeated uint32 ValueColumnIds = 5; // columns for upsert-increment rows
+    };
+
+    // A compact fulltext index. TTL deletes postings by appending a negative
+    // delta segment per expired document instead of erasing index rows by key,
+    // so the distributed erase transaction carries precomputed rows to write
+    // into the posting table.
+    message TFulltextIndexDescription {
+        optional uint64 OwnerId = 1;
+        optional uint64 PathId = 2;        // indexImplTable
+        optional uint64 SchemaVersion = 3;
+
+        // Posting table key columns, in key order:
+        // [prefix..., __ydb_token, __ydb_generation, __ydb_max_id].
+        repeated uint32 KeyColumnIds = 4;
+        optional uint32 AddedColumnId = 5;   // __ydb_added
+        optional uint32 SegmentColumnId = 6; // __ydb_segment
+
+        // Main table columns.
+        optional uint32 TextColumnId = 7;
+        repeated uint32 PrefixColumnIds = 8;
+        // Column that holds the document id: either the single integer primary
+        // key column, or __ydb_row_id when the index is built in row-id mode.
+        // Whether the id is signed is implied by DocIdTypeId.
+        optional uint32 DocIdColumnId = 9;
+        optional uint32 DocIdTypeId = 10; // NScheme::TTypeId
+        // Type of the text column: String/Utf8 are tokenized as fulltext, while
+        // Json/JsonDocument are tokenized as a JSON index.
+        optional uint32 TextTypeId = 11; // NScheme::TTypeId
+
+        optional Ydb.Table.FulltextIndexSettings Settings = 12;
+
+        // Relevance indexes keep token frequencies in segments and also update
+        // the docs and stats tables.
+        optional bool WithFreq = 13;
+        optional TFulltextAuxTable DocsTable = 14;
+        optional TFulltextAuxTable StatsTable = 15;
+
+        // Path of the __ydb_gen_sequence to allocate segment generations from.
+        optional string GenSequencePath = 16;
+    };
+
     message TLimits {
         optional uint32 BatchMaxBytes = 1 [default = 512000];
         optional uint32 BatchMinKeys = 2 [default = 1000];
@@ -1747,6 +1828,7 @@ message TEvConditionalEraseRowsRequest {
     optional TLimits Limits = 5;
     optional string DatabaseName = 6;
     repeated TVectorIndexDescription VectorIndexes = 7;
+    repeated TFulltextIndexDescription FulltextIndexes = 8;
 
     oneof Condition {
         TExpirationCondition Expiration = 2;

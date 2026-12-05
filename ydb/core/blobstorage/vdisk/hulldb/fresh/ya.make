@@ -15,6 +15,7 @@ SRCS(
     fresh_data.h
     fresh_datasnap.cpp
     fresh_datasnap.h
+    fresh_packed_index.h
     fresh_segment.cpp
     fresh_segment.h
     fresh_segment_impl.h

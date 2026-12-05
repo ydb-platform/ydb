@@ -5,6 +5,10 @@ MAVEN_GROUP_ID(com.yandex.ydb)
 
 GRPC()
 
+IF (MODULE_TAG == "PY3_PROTO" AND SANITIZER_TYPE == "thread")
+    SUPPRESSIONS(tsan.supp)
+ENDIF()
+
 SRCS(
     ydb_auth_v1.proto
     ydb_cms_v1.proto

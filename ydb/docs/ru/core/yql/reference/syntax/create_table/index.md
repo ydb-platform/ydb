@@ -24,7 +24,15 @@ CREATE TABLE [IF NOT EXISTS] <table_name> (
       ON ( <index_columns> )
       [COVER ( <cover_columns> )]
       [WITH ( <parameter_name> = <parameter_value>[, ...])]
+<<<<<<< HEAD
     [, ...]
+=======
+    [, ...],
+    STATISTICS <statistics_name>
+      ON ( <column_name> [, ...] )
+      [WITH ( <statistics_type> [, ...] )]
+    [, ...],
+>>>>>>> 897c6ae5901 (docs: adapt shared YQL reference to YDB and remove YT-only guidance (#59993))
   PRIMARY KEY ( <column>[, ...]),
   [FAMILY <column_family> ( family_options[, ...])]
 )

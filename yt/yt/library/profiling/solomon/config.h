@@ -59,11 +59,46 @@ DEFINE_REFCOUNTED_TYPE(TSolomonRegistryDynamicConfig)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TSolomonExporterMetricsAllowDenyRule
+    : public NYTree::TYsonStructLite
+{
+    THashSet<std::string> AllowPrefixes;
+    THashSet<std::string> DenyPrefixes;
+
+    bool Empty() const;
+
+    REGISTER_YSON_STRUCT_LITE(TSolomonExporterMetricsAllowDenyRule);
+
+    static void Register(TRegistrar registrar);
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+struct TSolomonExporterMetricsAllowDenyRules
+    : public NYTree::TYsonStructLite
+{
+    // To filter metrics exported by the "/solomon/shard/<shard>" endpoint.
+    THashMap<std::string, TSolomonExporterMetricsAllowDenyRule> Shards;
+    // Applied to every endpoint, in addition to any shard-specific rule.
+    TSolomonExporterMetricsAllowDenyRule Global;
+
+    bool Empty() const;
+
+    REGISTER_YSON_STRUCT_LITE(TSolomonExporterMetricsAllowDenyRules);
+
+    static void Register(TRegistrar registrar);
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
 struct TSolomonExporterDynamicConfig
     : public NYTree::TYsonStruct
 {
     std::optional<int> ThreadPoolSize;
     std::optional<TDuration> ThreadPoolPollingPeriod;
+    // Used primarily in the case of an emergency to reduce the number of metrics sent to Monium.
+    TSolomonExporterMetricsAllowDenyRules MetricsAllowDenyRules;
+    std::optional<int> WindowSize;
 
     REGISTER_YSON_STRUCT(TSolomonExporterDynamicConfig);
 

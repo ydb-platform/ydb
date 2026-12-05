@@ -7,9 +7,9 @@ import re
 # Explicitly enable local imports
 # Don't forget to add imported scripts to inputs of the calling command!
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
-import build_java_with_error_prone2 as java_error_prone
-import setup_java_tmpdir as java_tmpdir
-import javac_daemon_client as jdc
+import build_java_with_error_prone2 as java_error_prone  # noqa: E402
+import setup_java_tmpdir as java_tmpdir  # noqa: E402
+import javac_daemon_client as jdc  # noqa: E402
 
 
 def parse_args(args=None):

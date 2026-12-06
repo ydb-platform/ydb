@@ -116,6 +116,8 @@ struct TMetricTimeRange {
 TMaybe<TString> ParseSelectorValues(const TString& selectors, TSelectors& result);
 TMaybe<TString> BuildSelectorValues(const NSo::NProto::TDqSolomonSource& source, const TString& selectors, TSelectors& result);
 
+bool IsValidMetricNameLabel(TStringBuf name);
+
 TMaybe<TString> ParseLabelNames(const TString& labelNames, TVector<TString>& names, TVector<TString>& aliases);
 
 NSo::NProto::ESolomonClusterType MapClusterType(TSolomonClusterConfig::ESolomonClusterType clusterType);

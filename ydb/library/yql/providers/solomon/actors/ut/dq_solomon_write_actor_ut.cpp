@@ -137,7 +137,7 @@ struct TBatchingFixture {
     NActors::TTestActorRuntimeBase Runtime;
 
     explicit TBatchingFixture(NSo::NProto::ESolomonClusterType clusterType = NSo::NProto::CT_SOLOMON, ui32 sensors = 1,
-        i64 freeSpace = DqSolomonDefaultFreeSpace, TMaybe<ui64> maxRequestsInflight = Nothing(), TMaybe<ui64> maxPointsPerRequest = Nothing())
+        i64 freeSpace = DqSolomonDefaultFreeSpace, TMaybe<ui64> maxRequestsInflight = Nothing(), TMaybe<ui64> maxPointsPerRequest = Nothing(), TMaybe<TString> metricNameLabel = Nothing())
         : ClusterType(clusterType)
         , Sensors(sensors)
         , MaxRequestsInflight(maxRequestsInflight.GetOrElse(NSo::NConstants::DefaultWriteMaxRequestsInflight))
@@ -161,6 +161,9 @@ struct TBatchingFixture {
             settings.SetCluster("cluster");
             settings.SetService("service");
             settings.SetClusterType(ClusterType);
+            if (metricNameLabel) {
+                settings.SetMetricNameLabel(*metricNameLabel);
+            }
             if (maxRequestsInflight) {
                 settings.SetMaxRequestsInflight(*maxRequestsInflight);
             }
@@ -710,6 +713,23 @@ Y_UNIT_TEST_SUITE(TDqSolomonWriteActorTest) {
             UNIT_ASSERT_VALUES_EQUAL(fixture.Requests.size(), 3);
             UNIT_ASSERT_VALUES_EQUAL(fixture.Callbacks.Finished, 0);
             UNIT_ASSERT_VALUES_EQUAL(fixture.DestroyedRows, 1200);
+        }
+    }
+
+    Y_UNIT_TEST(MoniumMetricNameLabelReachesOutgoingRequest) {
+        for (const TString& key : {TString("name"), TString("sensor"), TString("metric.name")}) {
+            TBatchingFixture fixture(NSo::NProto::CT_MONIUM, 1, DqSolomonDefaultFreeSpace, Nothing(), Nothing(), key);
+            fixture.Write(1, Nothing(), true);
+            NJson::TJsonValue json;
+            UNIT_ASSERT(NJson::ReadJsonTree(TString(fixture.Request(0).Request->Body), &json, true));
+            const auto& labels = json["sensors"][0]["labels"];
+            UNIT_ASSERT_VALUES_EQUAL(labels[key].GetString(), "sensor0");
+            UNIT_ASSERT_VALUES_EQUAL(labels["label"].GetString(), "0");
+            if (key != "name") {
+                UNIT_ASSERT(!labels.Has("name"));
+            }
+            fixture.Ack();
+            UNIT_ASSERT_VALUES_EQUAL(fixture.Callbacks.Finished, 1);
         }
     }
 

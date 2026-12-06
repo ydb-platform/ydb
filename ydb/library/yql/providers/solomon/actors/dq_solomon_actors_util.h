@@ -13,7 +13,7 @@ struct TDqSolomonReadParams {
 
 class TMetricsEncoder {
 public:
-    explicit TMetricsEncoder(const NSo::NProto::TDqSolomonShardScheme& scheme, bool cloudFormat);
+    explicit TMetricsEncoder(const NSo::NProto::TDqSolomonShardScheme& scheme, bool cloudFormat, TString metricNameLabel);
 
     void BeginNew();
     ui64 Append(const NUdf::TUnboxedValue& value);
@@ -26,6 +26,7 @@ private:
     std::optional<TStringOutput> DataOut;
     NMonitoring::IMetricEncoderPtr SolomonEncoder;
     bool UseCloudFormat;
+    const TString MetricNameLabel;
 };
 
 }   // namespace NYql::NDq

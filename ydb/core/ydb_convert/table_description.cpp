@@ -1666,11 +1666,11 @@ template <class TColumnDesc, typename TAlgorithm>
 bool FillColumnCompressionSettings(TColumnDesc* to, bool hasAlgorithm, TAlgorithm algorithm,
     std::optional<i64> level, Ydb::StatusIds::StatusCode& status, TString& error)
 {
+    const auto codec = hasAlgorithm ? GetColumnCompressionCodec(algorithm) : std::nullopt;
     auto* serializer = to->MutableSerializer();
     if (hasAlgorithm) {
         serializer->SetClassName("ARROW_SERIALIZER");
         auto* arrowCompression = serializer->MutableArrowCompression();
-        const auto codec = GetColumnCompressionCodec(algorithm);
         if (!codec) {
             status = Ydb::StatusIds::BAD_REQUEST;
             error = TStringBuilder() << "Unsupported compression algorithm " << algorithm << " in compression settings";
@@ -1684,7 +1684,21 @@ bool FillColumnCompressionSettings(TColumnDesc* to, bool hasAlgorithm, TAlgorith
             error = "Compression level specified without an algorithm";
             return false;
         }
-        serializer->MutableArrowCompression()->SetLevel(*level);
+        if (*codec != NKikimrSchemeOp::ColumnCodecZSTD) {
+            status = Ydb::StatusIds::BAD_REQUEST;
+            error = "Compression level is only supported for zstd";
+            return false;
+        }
+        // Validate the codec range before narrowing the SQL level to the scheme's int32 field.
+        const auto minLevel = ZSTD_minCLevel();
+        const auto maxLevel = ZSTD_maxCLevel();
+        if (*level < minLevel || *level > maxLevel) {
+            status = Ydb::StatusIds::BAD_REQUEST;
+            error = TStringBuilder() << "Compression level " << *level
+                                     << " is out of range [" << minLevel << ", " << maxLevel << "] for zstd";
+            return false;
+        }
+        serializer->MutableArrowCompression()->SetLevel(static_cast<i32>(*level));
     }
     return true;
 }

@@ -10,7 +10,7 @@
 
 namespace NKikimr::NKqp::NScheduler {
 
-TSchedulableRead::TSchedulableRead(const NHdrf::NDynamic::TQueryPtr& query, std::shared_ptr<TQuotaState> quota)
+TSchedulableRead::TSchedulableRead(const NHdrf::NDynamic::TQueryPtr& query, std::shared_ptr<TQuotaState> quota, std::optional<TDuration> readLimit)
     : TSchedulableTask(query)
     , Quota(std::move(quota))
     // TODO: we add demand to virtual query per reading datashard, which is inconvenient.
@@ -20,8 +20,8 @@ TSchedulableRead::TSchedulableRead(const NHdrf::NDynamic::TQueryPtr& query, std:
     Y_ENSURE(Quota);
     // Refill the retained balance at the previous rate before picking up new limits.
     Quota->Refill();
-    if (query->GetParent()->ReadLimit) {
-        Quota->MaxQuotaMs = query->GetParent()->ReadLimit->MilliSeconds();
+    if (readLimit) {
+        Quota->MaxQuotaMs = readLimit->MilliSeconds();
         Quota->QuotaPerSecond = Quota->MaxQuotaMs / 1000.0;
     } else {
         Quota->MaxQuotaMs = 1000;
@@ -153,12 +153,12 @@ TSchedulableReadPtr TSchedulableReadFactory::Get(const NHdrf::TDatabaseId& datab
         }
     }
 
-    if (auto query = Scheduler->GetReadQuery(databaseId, poolId)) {
+    if (auto [query, readLimit] = Scheduler->GetReadQuery(databaseId, poolId); query) {
         auto& cached = ReadsCache[fullPoolId];
         if (!cached.Quota) {
             cached.Quota = std::make_shared<TSchedulableRead::TQuotaState>();
         }
-        auto result = std::make_shared<TSchedulableRead>(query, cached.Quota);
+        auto result = std::make_shared<TSchedulableRead>(query, cached.Quota, readLimit);
         cached.Read = result;
         return result;
     }

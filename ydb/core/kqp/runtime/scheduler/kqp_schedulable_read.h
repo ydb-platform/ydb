@@ -18,7 +18,7 @@ struct TSchedulableRead : TSchedulableTask {
         void Refill();
     };
 
-    TSchedulableRead(const NHdrf::NDynamic::TQueryPtr& query, std::shared_ptr<TQuotaState> quota);
+    TSchedulableRead(const NHdrf::NDynamic::TQueryPtr& query, std::shared_ptr<TQuotaState> quota, std::optional<TDuration> readLimit);
 
     bool TryConsumeQuota(TDuration expectedQuota);
     // An admitted first read must finish without quota waits while it holds

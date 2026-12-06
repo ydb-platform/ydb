@@ -200,13 +200,11 @@ IGfPhGBVwOMnr+uhwtpj4PAOIrlOQD/fBsaRtYuBRdg2
             : ListedNode(listedNode)
         {
             Table.SessionId = "ydb://session/3?node_id=1";
-            Publish.Signal();
             DataServer = StartGrpcServer(TStringBuilder() << "127.0.0.1:" << DataPort, Table, Query);
             for (const auto* database : {"/Root", "/Other"}) {
                 Discovery.MockResults[database];
             }
             Discovery.OnListEndpoints = [this](const auto& request, const auto&) {
-                Publish.WaitI();
                 if (!Available.load()) {
                     return grpc::Status(grpc::StatusCode::UNAVAILABLE, "discovery unavailable");
                 }
@@ -228,16 +226,22 @@ IGfPhGBVwOMnr+uhwtpj4PAOIrlOQD/fBsaRtYuBRdg2
         }
 
         void SetListed(const TDriver& driver, bool listed, bool available = true) {
-            Publish.Reset();
-            Y_DEFER { Publish.Signal(); };
             Listed = listed;
             Available = available;
             auto state = CreateInternalInterface(driver)->GetDriverState({}, {}, {}, {}, {});
-            state->RefreshDiscovery();
-            auto [update, started] = state->EndpointPool.UpdateAsync(TEndpointPool::EUpdate::UserRequest);
-            Publish.Signal();
-            UNIT_ASSERT(!started);
+            auto refresh = [&] { return state->EndpointPool.UpdateAsync(TEndpointPool::EUpdate::FullRefresh); };
+            auto [update, started] = refresh();
+            if (!started) {
+                // This response may already contain the previous topology. Wait for a fresh request.
+                update.GetValue(TDuration::Seconds(10));
+                update = refresh().first;
+            }
             UNIT_ASSERT_VALUES_EQUAL(update.GetValue(TDuration::Seconds(10)).DiscoveryStatus.Ok(), available);
+            if (available) {
+                auto endpoint = state->EndpointPool.GetEndpoint({});
+                UNIT_ASSERT_VALUES_EQUAL(static_cast<bool>(endpoint), listed);
+                UNIT_ASSERT_VALUES_EQUAL(endpoint.NodeId, listed ? ListedNode.load() : 0);
+            }
         }
 
         TEndpointRemovalTableService Table;
@@ -250,7 +254,6 @@ IGfPhGBVwOMnr+uhwtpj4PAOIrlOQD/fBsaRtYuBRdg2
         std::string DiscoveryAddress = TStringBuilder() << "127.0.0.1:" << Ports.GetPort();
         TMockDiscoveryService Discovery;
         std::atomic<bool> Listed = true, Available = true;
-        TManualEvent Publish;
         std::unique_ptr<grpc::Server> DataServer, DiscoveryServer;
     };
 
@@ -750,8 +753,10 @@ Y_UNIT_TEST_SUITE(CppGrpcClientSimpleTest) {
         UNIT_ASSERT_VALUES_EQUAL(query.GetCurrentPoolSize(), 0);
         fixture.ListedNode = 1;
         fixture.SetListed(driver, true);
-        UNIT_ASSERT(table.GetSession().ExtractValueSync().IsSuccess());
-        UNIT_ASSERT(query.GetSession().ExtractValueSync().IsSuccess());
+        auto tableSession = table.GetSession().ExtractValueSync();
+        UNIT_ASSERT_C(tableSession.IsSuccess(), tableSession.GetIssues().ToString());
+        auto querySession = query.GetSession().ExtractValueSync();
+        UNIT_ASSERT_C(querySession.IsSuccess(), querySession.GetIssues().ToString());
     }
 
     Y_UNIT_TEST(OidcTokenIsSentAsBearerTicket) {

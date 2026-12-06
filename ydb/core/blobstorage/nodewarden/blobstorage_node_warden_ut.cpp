@@ -4118,7 +4118,6 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             fixture.Run(parentFirst);
         }
     }
-#endif
 
     // https://github.com/ydb-platform/ydb/issues/60347
     // Zero MaxChunkRestoreInflight never starts a restore read and zero UpdateFreeSpaceInfoMilliseconds
@@ -4144,6 +4143,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         UNIT_ASSERT_VALUES_EQUAL(maxChunkRestoreInflight, defaults.MaxChunkRestoreInflight);
         UNIT_ASSERT_VALUES_EQUAL(updateFreeSpaceInfoMilliseconds, defaults.UpdateFreeSpaceInfoMilliseconds);
     }
+#endif
 
     Y_UNIT_TEST(TestDDiskDeleteStopsRunningActor) {
         TDDiskLifecycleTestSetup setup;

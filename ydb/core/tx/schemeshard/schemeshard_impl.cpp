@@ -14,6 +14,7 @@
 #include "schemeshard_svp_migration.h"
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/logoblob.h>
 #include <ydb/core/base/metadata.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/tx_processing.h>
@@ -99,6 +100,17 @@ struct TDirectoryEntry {
     TString Owner;
     TMaybe<NKikimrSysView::ESysViewType> SysViewType;
 };
+
+void ProjectTierFamilies(NKikimrSchemeOp::TPartitionConfig& config) {
+    for (const auto& tier : config.GetTiers()) {
+        auto* family = config.AddColumnFamilies();
+        family->CopyFrom(tier.GetFamily());
+        // Tier names belong to SchemeShard's tier namespace, not to the
+        // namespace of column families exposed in the DataShard schema.
+        family->ClearName();
+    }
+    config.ClearTiers();
+}
 
 }   // anonymous namespace
 
@@ -1138,18 +1150,11 @@ bool TSchemeShard::GetBindingsRooms(
 
     THashMap<ChannelsKey, ui32, decltype(keyHasher)> roomByChannels;
 
-    for (const auto& family : partitionConfig.GetColumnFamilies()) {
-        if (family.GetId() == 0) {
-            continue; // already handled
-        }
-        if (!family.HasStorageConfig()) {
-            continue; // will use the default room
-        }
-
+    auto bindRoom = [&](ui32 familyId, const NKikimrSchemeOp::TStorageConfig& storage) {
         TStorageRoom newRoom(rooms.size());
         if (!ApplyStorageConfig(
                 storagePools,
-                family.GetStorageConfig(),
+                storage,
                 channelsBinding,
                 reverseBinding,
                 newRoom,
@@ -1161,15 +1166,15 @@ bool TSchemeShard::GetBindingsRooms(
         ui32 dataChannel = newRoom.GetChannel(NKikimrStorageSettings::TChannelPurpose::Data, primaryData);
         TSet<ui32> externalChannels = newRoom.GetExternalChannels(0);
         if (dataChannel == primaryData && externalChannels == primaryExternals) {
-            continue; // will use the default room
+            return true; // will use the default room
         }
 
         ChannelsKey cookie = { externalChannels, dataChannel };
 
         auto it = roomByChannels.find(cookie);
         if (it != roomByChannels.end()) {
-            familyRooms[family.GetId()] = it->second;
-            continue;
+            familyRooms[familyId] = it->second;
+            return true;
         }
 
         auto& room = rooms.emplace_back(rooms.size());
@@ -1182,7 +1187,27 @@ bool TSchemeShard::GetBindingsRooms(
             }
         }
         roomByChannels[cookie] = room.GetId();
-        familyRooms[family.GetId()] = room.GetId();
+        familyRooms[familyId] = room.GetId();
+        return true;
+    };
+
+    for (const auto& family : partitionConfig.GetColumnFamilies()) {
+        if (family.GetId() != 0 && family.HasStorageConfig() &&
+            !bindRoom(family.GetId(), family.GetStorageConfig())) {
+            return false;
+        }
+    }
+    for (const auto& tier : partitionConfig.GetTiers()) {
+        const auto& family = tier.GetFamily();
+        if (family.HasStorageConfig() && !bindRoom(family.GetId(), family.GetStorageConfig())) {
+            return false;
+        }
+    }
+    // Channel 255 is reserved by the local DB cookie allocator.
+    if (channelsBinding.size() > TLogoBlobID::MaxChannel) {
+        errorMsg = TStringBuilder() << "Table storage requires " << channelsBinding.size()
+            << " channels, maximum is " << TLogoBlobID::MaxChannel;
+        return false;
     }
 
     return true;
@@ -2650,7 +2675,8 @@ void PersistSchemeLimitsImpl(NIceDb::TNiceDb& db, const TPathId& pathId, const T
         NIceDb::TUpdate<typename PersistentTable::TableCdcStreamsLimit>(limits.MaxTableCdcStreams),
         NIceDb::TUpdate<typename PersistentTable::ExportsLimit>(limits.MaxExports),
         NIceDb::TUpdate<typename PersistentTable::ImportsLimit>(limits.MaxImports),
-        NIceDb::TUpdate<typename PersistentTable::ColumnTableColumnsLimit>(limits.MaxColumnTableColumns)
+        NIceDb::TUpdate<typename PersistentTable::ColumnTableColumnsLimit>(limits.MaxColumnTableColumns),
+        NIceDb::TUpdate<typename PersistentTable::TiersLimit>(limits.MaxTiers)
     );
 }
 
@@ -8571,6 +8597,7 @@ TString TSchemeShard::FillAlterTableTxBody(TPathId pathId, TShardIdx shardIdx, T
     }
 
     proto->MutablePartitionConfig()->CopyFrom(alterData->PartitionConfigCompatible());
+    ProjectTierFamilies(*proto->MutablePartitionConfig());
 
     if (auto* patch = tableInfo->PerShardPartitionConfig.FindPtr(shardIdx)) {
         ApplyPartitionConfigStoragePatch(
@@ -8697,6 +8724,9 @@ void TSchemeShard::FillTableDescriptionForShardIdx(
         tinfo->TableDescription.SetPath(PathToString(pinfo));
     }
     tableDescr->CopyFrom(tinfo->TableDescription);
+    if (tableDescr->HasPartitionConfig()) {
+        ProjectTierFamilies(*tableDescr->MutablePartitionConfig());
+    }
 
     FillHnswPostingTableDescription(*this, tableId, newTable, tableDescr);
 

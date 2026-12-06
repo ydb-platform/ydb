@@ -274,7 +274,7 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
                     world, ctx.NewCallable(pos, "DataSink", {atom("kikimr"), atom("kikimr")}),
                     atom("/Root/Generated"), columns, list({atom("k")}),
                     list(), list(), list(), list(), list(), list(),
-                    atom("table"), atom("false"), atom("0"), atom("0"), list()});
+                    atom("table"), atom("false"), atom("0"), atom("0"), list(), list()});
 
                 auto transformer = CreateKiSinkTypeAnnotationTransformer(nullptr, session, *types);
                 TExprNode::TPtr output;

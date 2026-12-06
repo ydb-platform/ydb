@@ -166,6 +166,30 @@ enum class ETableSettingsParsingMode {
 
 namespace {
 
+INode::TPtr CreateDataPlacementSettingsDesc(const TDataPlacementSettingsEntry& storage, const INode& node) {
+    auto description = node.Y();
+    description = node.L(description, node.Q(node.Y(node.Q("name"), BuildQuotedAtom(storage.Name.Pos, storage.Name.Name))));
+    if (storage.Data) {
+        description = node.L(description, node.Q(node.Y(node.Q("data"), storage.Data)));
+    }
+    if (storage.Compression) {
+        description = node.L(description, node.Q(node.Y(node.Q("compression"), storage.Compression)));
+    }
+    if (storage.CompressionLevel) {
+        description = node.L(description, node.Q(node.Y(node.Q("compression_level"), storage.CompressionLevel)));
+    }
+    if (storage.CacheMode) {
+        description = node.L(description, node.Q(node.Y(node.Q("cache_mode"), storage.CacheMode)));
+    }
+    if (storage.KeyIndexInDescriptor) {
+        description = node.L(description, node.Q(node.Y(node.Q("key_index_in_descriptor"), storage.KeyIndexInDescriptor)));
+    }
+    if (storage.GroupIndexesInDescriptor) {
+        description = node.L(description, node.Q(node.Y(node.Q("group_indexes_in_descriptor"), storage.GroupIndexesInDescriptor)));
+    }
+    return description;
+}
+
 INode::TPtr CreateTableSettings(const TTableSettings& tableSettings, ETableSettingsParsingMode parsingMode, const INode& node) {
     // short aliases for member function calls
     auto Y = [&node](auto&&... args) { return node.Y(std::forward<decltype(args)>(args)...); };
@@ -1338,23 +1362,23 @@ public:
                     ctx.Error(family.Name.Pos) << "Family " << family.Name.Name << " specified more than once";
                     return false;
                 }
-                auto familyDesc = Y();
-                familyDesc = L(familyDesc, Q(Y(Q("name"), BuildQuotedAtom(family.Name.Pos, family.Name.Name))));
-                if (family.Data) {
-                    familyDesc = L(familyDesc, Q(Y(Q("data"), family.Data)));
-                }
-                if (family.Compression) {
-                    familyDesc = L(familyDesc, Q(Y(Q("compression"), family.Compression)));
-                }
-                if (family.CompressionLevel) {
-                    familyDesc = L(familyDesc, Q(Y(Q("compression_level"), family.CompressionLevel)));
-                }
-                if (family.CacheMode) {
-                    familyDesc = L(familyDesc, Q(Y(Q("cache_mode"), family.CacheMode)));
-                }
-                columnFamilies = L(columnFamilies, Q(familyDesc));
+                columnFamilies = L(columnFamilies, Q(CreateDataPlacementSettingsDesc(family, *this)));
             }
             opts = L(opts, Q(Y(Q("columnFamilies"), Q(columnFamilies))));
+        }
+
+        THashSet<TString> tierNames;
+
+        if (Params_.Tiers) {
+            auto tiers = Y();
+            for (const auto& tier : Params_.Tiers) {
+                if (!tierNames.insert(tier.Name.Name).second) {
+                    ctx.Error(tier.Name.Pos) << "Tier " << tier.Name.Name << " specified more than once";
+                    return false;
+                }
+                tiers = L(tiers, Q(CreateDataPlacementSettingsDesc(tier, *this)));
+            }
+            opts = L(opts, Q(Y(Q("tiers"), Q(tiers))));
         }
 
         auto columns = Y();
@@ -1907,21 +1931,7 @@ public:
         if (Params_.AddColumnFamilies) {
             auto columnFamilies = Y();
             for (const auto& family : Params_.AddColumnFamilies) {
-                auto familyDesc = Y();
-                familyDesc = L(familyDesc, Q(Y(Q("name"), BuildQuotedAtom(family.Name.Pos, family.Name.Name))));
-                if (family.Data) {
-                    familyDesc = L(familyDesc, Q(Y(Q("data"), family.Data)));
-                }
-                if (family.Compression) {
-                    familyDesc = L(familyDesc, Q(Y(Q("compression"), family.Compression)));
-                }
-                if (family.CompressionLevel) {
-                    familyDesc = L(familyDesc, Q(Y(Q("compression_level"), family.CompressionLevel)));
-                }
-                if (family.CacheMode) {
-                    familyDesc = L(familyDesc, Q(Y(Q("cache_mode"), family.CacheMode)));
-                }
-                columnFamilies = L(columnFamilies, Q(familyDesc));
+                columnFamilies = L(columnFamilies, Q(CreateDataPlacementSettingsDesc(family, *this)));
             }
             actions = L(actions, Q(Y(Q("addColumnFamilies"), Q(columnFamilies))));
         }
@@ -1929,23 +1939,25 @@ public:
         if (Params_.AlterColumnFamilies) {
             auto columnFamilies = Y();
             for (const auto& family : Params_.AlterColumnFamilies) {
-                auto familyDesc = Y();
-                familyDesc = L(familyDesc, Q(Y(Q("name"), BuildQuotedAtom(family.Name.Pos, family.Name.Name))));
-                if (family.Data) {
-                    familyDesc = L(familyDesc, Q(Y(Q("data"), family.Data)));
-                }
-                if (family.Compression) {
-                    familyDesc = L(familyDesc, Q(Y(Q("compression"), family.Compression)));
-                }
-                if (family.CompressionLevel) {
-                    familyDesc = L(familyDesc, Q(Y(Q("compression_level"), family.CompressionLevel)));
-                }
-                if (family.CacheMode) {
-                    familyDesc = L(familyDesc, Q(Y(Q("cache_mode"), family.CacheMode)));
-                }
-                columnFamilies = L(columnFamilies, Q(familyDesc));
+                columnFamilies = L(columnFamilies, Q(CreateDataPlacementSettingsDesc(family, *this)));
             }
             actions = L(actions, Q(Y(Q("alterColumnFamilies"), Q(columnFamilies))));
+        }
+
+        if (Params_.AddTiers) {
+            auto tiers = Y();
+            for (const auto& tier : Params_.AddTiers) {
+                tiers = L(tiers, Q(CreateDataPlacementSettingsDesc(tier, *this)));
+            }
+            actions = L(actions, Q(Y(Q("addTiers"), Q(tiers))));
+        }
+
+        if (Params_.AlterTiers) {
+            auto tiers = Y();
+            for (const auto& tier : Params_.AlterTiers) {
+                tiers = L(tiers, Q(CreateDataPlacementSettingsDesc(tier, *this)));
+            }
+            actions = L(actions, Q(Y(Q("alterTiers"), Q(tiers))));
         }
 
         if (Params_.TableSettings.IsSet()) {

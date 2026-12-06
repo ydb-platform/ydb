@@ -65,6 +65,16 @@ void TSqlQuery::AddStatementToBlocks(TVector<TNodePtr>& blocks, TNodePtr node) {
 
 namespace {
 
+template <typename TEntry>
+TDataPlacementSettingsEntry& FindOrAddDataPlacementSettings(TVector<TEntry>& entries, const TIdentifier& name) {
+    for (auto& entry : entries) {
+        if (entry.Name.Name == name.Name) {
+            return entry;
+        }
+    }
+    return entries.emplace_back(name);
+}
+
 const TRule_simple_table_ref* ModifiedTable(const TRule_sql_stmt_core& statement) {
     switch (statement.Alt_case()) {
         case TRule_sql_stmt_core::kAltSqlStmtCore5:
@@ -2154,6 +2164,20 @@ bool TSqlQuery::AlterTableAction(const TRule_alter_table_action& node, TAlterTab
             }
             break;
         }
+        case TRule_alter_table_action::kAltAlterTableAction27: {
+            const auto& tierEntry = node.GetAlt_alter_table_action27().GetRule_alter_table_add_tier1().GetRule_tier_entry2();
+            if (!AlterTableAddTier(tierEntry, params)) {
+                return false;
+            }
+            break;
+        }
+        case TRule_alter_table_action::kAltAlterTableAction28: {
+            const auto& alterRule = node.GetAlt_alter_table_action28().GetRule_alter_table_alter_tier1();
+            if (!AlterTableAlterTier(alterRule, params)) {
+                return false;
+            }
+            break;
+        }
         case TRule_alter_table_action::ALT_NOT_SET:
             YQL_ENSURE(false, "Unreachable");
     }
@@ -2264,7 +2288,7 @@ bool TSqlQuery::AlterTableAlterColumn(const TRule_alter_table_alter_column& node
 
 bool TSqlQuery::AlterTableAddFamily(const TRule_family_entry& node, TAlterTableParameters& params) {
     TFamilyEntry family(IdEx(node.GetRule_an_id2(), *this));
-    if (!FillFamilySettings(node.GetRule_family_settings3(), family)) {
+    if (!FillDataPlacementSettings(node.GetRule_family_settings3(), family)) {
         return false;
     }
     params.AddColumnFamilies.push_back(family);
@@ -2274,60 +2298,63 @@ bool TSqlQuery::AlterTableAddFamily(const TRule_family_entry& node, TAlterTableP
 bool TSqlQuery::AlterTableAlterFamily(const TRule_alter_table_alter_column_family& node,
                                       TAlterTableParameters& params)
 {
-    TFamilyEntry* entry = nullptr;
-    TIdentifier name = IdEx(node.GetRule_an_id3(), *this);
-    for (auto& family : params.AlterColumnFamilies) {
-        if (family.Name.Name == name.Name) {
-            entry = &family;
-            break;
-        }
+    const auto name = IdEx(node.GetRule_an_id3(), *this);
+    auto& entry = FindOrAddDataPlacementSettings(params.AlterColumnFamilies, name);
+    return AlterTableDataPlacementSetting(entry, IdEx(node.GetRule_an_id5(), *this),
+        node.GetRule_family_setting_value6(), "column family");
+}
+
+bool TSqlQuery::AlterTableAddTier(const TRule_tier_entry& node, TAlterTableParameters& params) {
+    TTierEntry tier(IdEx(node.GetRule_an_id2(), *this));
+    if (!FillDataPlacementSettings(node.GetRule_family_settings3(), tier, true)) {
+        return false;
     }
-    if (!entry) {
-        entry = &params.AlterColumnFamilies.emplace_back(name);
-    }
-    TIdentifier settingName = IdEx(node.GetRule_an_id5(), *this);
-    const TRule_family_setting_value& value = node.GetRule_family_setting_value6();
-    if (to_lower(settingName.Name) == "data") {
-        if (entry->Data) {
-            Ctx_.Error() << "Redefinition of " << to_upper(settingName.Name) << " setting for column family '" << name.Name
-                         << "' in one alter";
-            return false;
-        }
-        if (!StoreString(value, entry->Data, Ctx_)) {
-            Ctx_.Error() << to_upper(settingName.Name) << " value should be a string literal";
-            return false;
-        }
-    } else if (to_lower(settingName.Name) == "compression") {
-        if (entry->Compression) {
-            Ctx_.Error() << "Redefinition of " << to_upper(settingName.Name) << " setting for column family '" << name.Name
-                         << "' in one alter";
-            return false;
-        }
-        if (!StoreString(value, entry->Compression, Ctx_)) {
-            Ctx_.Error() << to_upper(settingName.Name) << " value should be a string literal";
-            return false;
-        }
-    } else if (to_lower(settingName.Name) == "compression_level") {
-        if (entry->CompressionLevel) {
-            Ctx_.Error() << "Redefinition of " << to_upper(settingName.Name) << " setting for column family '" << name.Name << "' in one alter";
-            return false;
-        }
-        if (!StoreInt(value, entry->CompressionLevel, Ctx_)) {
-            Ctx_.Error() << to_upper(settingName.Name) << " value should be an integer";
-            return false;
-        }
-    } else if (to_lower(settingName.Name) == "cache_mode") {
-        if (entry->CacheMode) {
-            Ctx_.Error() << "Redefinition of " << to_upper(settingName.Name) << " setting for column family '" << name.Name
-                         << "' in one alter";
-            return false;
-        }
-        if (!StoreString(value, entry->CacheMode, Ctx_)) {
-            Ctx_.Error() << to_upper(settingName.Name) << " value should be a string literal";
-            return false;
-        }
+    params.AddTiers.push_back(tier);
+    return true;
+}
+
+bool TSqlQuery::AlterTableAlterTier(const TRule_alter_table_alter_tier& node,
+                                      TAlterTableParameters& params)
+{
+    const auto name = IdEx(node.GetRule_an_id3(), *this);
+    auto& entry = FindOrAddDataPlacementSettings(params.AlterTiers, name);
+    return AlterTableDataPlacementSetting(entry, IdEx(node.GetRule_an_id5(), *this),
+        node.GetRule_family_setting_value6(), "tier");
+}
+
+bool TSqlQuery::AlterTableDataPlacementSetting(TDataPlacementSettingsEntry& entry, const TIdentifier& settingName,
+        const TRule_family_setting_value& value, TStringBuf entity)
+{
+    const auto name = to_lower(settingName.Name);
+    TNodePtr* target;
+    if (name == "data") {
+        target = &entry.Data;
+    } else if (name == "compression") {
+        target = &entry.Compression;
+    } else if (name == "compression_level") {
+        target = &entry.CompressionLevel;
+    } else if (name == "cache_mode") {
+        target = &entry.CacheMode;
+    } else if (entity == "tier" && name == "key_index_in_descriptor") {
+        target = &entry.KeyIndexInDescriptor;
+    } else if (entity == "tier" && name == "group_indexes_in_descriptor") {
+        target = &entry.GroupIndexesInDescriptor;
     } else {
         Ctx_.Error() << "Unknown table setting: " << settingName.Name;
+        return false;
+    }
+    if (*target) {
+        Ctx_.Error() << "Redefinition of " << to_upper(settingName.Name) << " setting for " << entity
+                     << " '" << entry.Name.Name << "' in one alter";
+        return false;
+    }
+    const bool isInteger = name == "compression_level";
+    const bool isBoolean = name == "key_index_in_descriptor" || name == "group_indexes_in_descriptor";
+    const bool stored = isInteger ? StoreInt(value, *target, Ctx_)
+        : isBoolean ? StoreBool(value, *target, Ctx_) : StoreString(value, *target, Ctx_);
+    if (!stored) {
+        Ctx_.Error() << to_upper(settingName.Name) << " value should be "
+                     << (isInteger ? "an integer" : isBoolean ? "a boolean literal" : "a string literal");
         return false;
     }
     return true;

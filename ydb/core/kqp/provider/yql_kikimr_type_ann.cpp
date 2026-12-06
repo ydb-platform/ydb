@@ -234,15 +234,12 @@ struct TColumnExpressionBatch {
 TColumnExpressionBatch CollectGeneratedExpressions(const TKikimrTableDescription& table) {
     TColumnExpressionBatch batch;
 
-    for (const auto& name : table.Metadata->ColumnOrder) {
-        const auto* column = table.Metadata->Columns.FindPtr(name);
-        YQL_ENSURE(column, "Unknown generated column " << name);
-
-        if (!column->DefaultExpression || !column->DefaultExpression->IsGenerated() || table.DefaultExpressionLambdas.contains(name)) {
+    for (const auto& [name, column] : table.Metadata->Columns) {
+        if (!column.DefaultExpression || !column.DefaultExpression->IsGenerated() || table.DefaultExpressionLambdas.contains(name)) {
             continue;
         }
 
-        batch.Add(name, *column);
+        batch.Add(name, column);
     }
 
     return batch;

@@ -50,6 +50,22 @@
 
 ## Пример конфигурации
 
+{% if feature_flags.enable_background_analyze_change_ratio == false %}
+{% note warning "Экспериментальная функциональность" %}
+
+Флаг [`enable_background_analyze_change_ratio`](feature_flags.md) разрешает досрочный запуск `ANALYZE` при достижении порога изменений. Эта функциональность находится в разработке и по умолчанию выключена. Её поведение может измениться без сохранения обратной совместимости. Не включайте этот флаг в production-кластерах.
+
+Чтобы проверить эту возможность, включите оба флага в конфигурации тестового кластера.
+
+```yaml
+feature_flags:
+  enable_column_statistics: true
+  enable_background_analyze_change_ratio: true
+```
+
+{% endnote %}
+{% endif %}
+
 Включить фоновый сбор статистики с порогом изменений 20%:
 
 ```yaml

@@ -50,6 +50,22 @@ A value of `0` enables scanning by primary-key range. If the key does not allow 
 
 ## Configuration example
 
+{% if feature_flags.enable_background_analyze_change_ratio == false %}
+{% note warning "Experimental feature" %}
+
+The [`enable_background_analyze_change_ratio`](feature_flags.md) flag allows `ANALYZE` to run early when the change threshold is reached. This feature is under development and disabled by default. Its behavior may change without backward compatibility. Do not enable this flag in production clusters.
+
+To try this feature, enable both flags in your test cluster configuration.
+
+```yaml
+feature_flags:
+  enable_column_statistics: true
+  enable_background_analyze_change_ratio: true
+```
+
+{% endnote %}
+{% endif %}
+
 Enable background collection with a data change threshold of 20%:
 
 ```yaml

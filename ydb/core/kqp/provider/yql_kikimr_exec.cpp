@@ -67,6 +67,33 @@ namespace {
         exec.Ptr()->ChildRef(TKiExecDataQuery::idx_Ast) = astNode.Ptr();
     }
 
+    void FillGeneratedColumnBuild(const TCoNameValueTuple& constraint, NKikimrKqp::TKqpColumnMetadataProto& column,
+        NKikimrIndexBuilder::TColumnBuildSetting& build)
+    {
+        const auto& generated = constraint.Value().Cast().Ref();
+        YQL_ENSURE(generated.ChildrenSize() == 4);
+        const TString expressionText(generated.Child(1)->Content());
+        const auto& dependencyNodes = generated.Child(3)->Children();
+
+        build.SetColumnName(column.GetName());
+        const auto typeInfo = NKikimr::NScheme::TypeInfoModFromProtoColumnType(
+            column.GetTypeId(), column.HasTypeInfo() ? &column.GetTypeInfo() : nullptr);
+        NKikimr::NScheme::ProtoFromTypeInfo(typeInfo.TypeInfo, *build.mutable_default_from_literal()->mutable_type());
+
+        auto& expression = *build.mutable_default_from_expression();
+        expression.SetExprText(expressionText);
+        expression.SetStored(true);
+        column.SetDefaultKind(NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_EXPRESSION);
+        auto& metadata = *column.MutableDefaultFromExpression();
+        metadata.SetExprText(expressionText);
+        metadata.SetStored(true);
+        for (const auto& dependencyNode : dependencyNodes) {
+            const TString dependency(dependencyNode->Content());
+            expression.AddDependencyColumnNames(dependency);
+            metadata.AddDependencies(dependency);
+        }
+    }
+
     TModifyPermissionsSettings ParsePermissionsSettings(TKiModifyPermissions modifyPermissions) {
         TModifyPermissionsSettings permissionsSettings;
 
@@ -2109,9 +2136,11 @@ public:
                                         "Column addition with serial data type is unsupported"));
                                     return SyncError();
                                 } else if (constraint.Name().Value() == "generated") {
-                                    ctx.AddError(TIssue(ctx.GetPosition(constraint.Pos()),
-                                        "Column addition with a GENERATED ALWAYS AS expression is not supported"));
-                                    return SyncError();
+                                    if (columnBuild == nullptr) {
+                                        columnBuild = indexBuildSettings.mutable_column_build_operation()->add_column();
+                                    }
+                                    FillGeneratedColumnBuild(constraint, *add_column, *columnBuild);
+                                    hasDefaultValue = true;
                                 } else if (constraint.Name().Value() == "default") {
                                     if (IsYqlNullExprNode(constraint.Value().Cast())) {
                                         continue;

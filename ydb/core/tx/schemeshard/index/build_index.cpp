@@ -214,15 +214,19 @@ void TSchemeShard::PersistCreateBuildIndex(NIceDb::TNiceDb& db, const TIndexBuil
         );
     }
 
-    for(ui32 i = 0; i < info.BuildColumns.size(); i++) {
+    for (ui32 i = 0; i < info.BuildColumns.size(); ++i) {
+        const auto& column = info.BuildColumns[i];
         db.Table<Schema::BuildColumnOperationSettings>().Key(info.Id, i).Update(
-            NIceDb::TUpdate<Schema::BuildColumnOperationSettings::ColumnName>(info.BuildColumns[i].ColumnName),
+            NIceDb::TUpdate<Schema::BuildColumnOperationSettings::ColumnName>(column.ColumnName),
+            NIceDb::TUpdate<Schema::BuildColumnOperationSettings::BuildColumnId>(column.ColumnId),
             NIceDb::TUpdate<Schema::BuildColumnOperationSettings::DefaultFromLiteral>(
-                TString(info.BuildColumns[i].DefaultFromLiteral.SerializeAsString())),
-            NIceDb::TUpdate<Schema::BuildColumnOperationSettings::NotNull>(info.BuildColumns[i].NotNull),
-            NIceDb::TUpdate<Schema::BuildColumnOperationSettings::FamilyName>(info.BuildColumns[i].FamilyName),
-            NIceDb::TUpdate<Schema::BuildColumnOperationSettings::DefaultFromSequence>(info.BuildColumns[i].DefaultFromSequence),
-            NIceDb::TUpdate<Schema::BuildColumnOperationSettings::BitReverseSequenceValue>(info.BuildColumns[i].BitReverseSequenceValue)
+                TString(column.DefaultFromLiteral.SerializeAsString())),
+            NIceDb::TUpdate<Schema::BuildColumnOperationSettings::NotNull>(column.NotNull),
+            NIceDb::TUpdate<Schema::BuildColumnOperationSettings::FamilyName>(column.FamilyName),
+            NIceDb::TUpdate<Schema::BuildColumnOperationSettings::DefaultFromSequence>(column.DefaultFromSequence),
+            NIceDb::TUpdate<Schema::BuildColumnOperationSettings::BitReverseSequenceValue>(column.BitReverseSequenceValue),
+            NIceDb::TUpdate<Schema::BuildColumnOperationSettings::DefaultFromExpression>(
+                column.DefaultFromExpression ? column.DefaultFromExpression->SerializeAsString() : TString{})
         );
     }
 }

@@ -432,7 +432,7 @@ std::optional<TEndpointKey> TWriteSessionImpl::GetPreferredEndpointImpl(ui32 par
     else
     {
         LOG_LAZY(DbDriverState->Log, TLOG_ERR, LogPrefixImpl() << "GetPreferredEndpoint: partitionId " << partitionId << ", nodeId " << partitionNodeId << " does not exist in the endpoint pool.");
-        DbDriverState->EndpointPool.UpdateAsync();
+        DbDriverState->RefreshDiscovery();
         return {};
     }
 }

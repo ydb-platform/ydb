@@ -2,8 +2,6 @@
 
 #include <ydb/core/formats/arrow/accessor/common/const.h>
 #include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
-#include <ydb/core/formats/arrow/serializer/parsing.h>
-#include <ydb/core/formats/arrow/serializer/utils.h>
 #include <ydb/core/grpc_services/table_settings.h>
 #include <ydb/core/kqp/gateway/utils/scheme_helpers.h>
 #include <ydb/core/protos/metrics_config.pb.h>
@@ -454,63 +452,6 @@ bool FillCreateTableDesc(NYql::TKikimrTableMetadataPtr metadata, NKikimrSchemeOp
     return true;
 }
 
-bool FillSerializer(
-    const TMaybe<TColumnCompression>& from, const std::string& name,
-    NKikimrSchemeOp::TOlapColumnDescription& to,
-    TString& error, Ydb::StatusIds::StatusCode& code) {
-
-    if (!from) {
-        return true;
-    }
-
-    TString algoName;
-
-    auto serializer = to.MutableSerializer();
-    if (from->Algorithm) {
-        serializer->SetClassName("ARROW_SERIALIZER");
-        auto arrowCompression = serializer->MutableArrowCompression();
-
-        NKikimrSchemeOp::EColumnCodec codec;
-        algoName = to_lower(from->Algorithm.GetRef());
-        if (algoName == "off") {
-            codec = NKikimrSchemeOp::EColumnCodec::ColumnCodecPlain;
-        } else if (algoName == "zstd") {
-            codec = NKikimrSchemeOp::EColumnCodec::ColumnCodecZSTD;
-        } else if (algoName == "lz4") {
-            codec = NKikimrSchemeOp::EColumnCodec::ColumnCodecLZ4;
-        } else {
-            code = Ydb::StatusIds::BAD_REQUEST;
-            error = TStringBuilder() << "Unknown compression algorithm '" << algoName << "' for a column " << name;
-            return false;
-        }
-        arrowCompression->SetCodec(codec);
-    }
-    if (from->Level) {
-        auto arrowCompression = serializer->MutableArrowCompression();
-
-        const auto level = *from->Level;
-        if (!from->Algorithm) {
-            code = Ydb::StatusIds::BAD_REQUEST;
-            error = TStringBuilder() << "Compression level " << level <<" for a column `" << name << "` specified without an algorithm";
-            return false;
-        }
-
-        const auto codec = NArrow::CompressionFromProto(arrowCompression->GetCodec());
-
-        if (!NArrow::SupportsCompressionLevel(codec.value())) {
-            code = Ydb::StatusIds::BAD_REQUEST;
-            error = TStringBuilder()
-                << "Column `" << name << "`: algorithm `" << algoName
-                << "` does not support compression level";
-            return false;
-        }
-
-        arrowCompression->SetLevel(level);
-    }
-
-    return true;
-}
-
 bool FillAccessor(
     const TMaybe<TColumnEncodingsList>& from, const std::string& name,
     NKikimrSchemeOp::TOlapColumnDescription& to,
@@ -590,8 +531,10 @@ bool FillColumnTableSchema(NKikimrSchemeOp::TColumnTableSchema& schema, const T&
             *columnDesc.MutableTypeInfo() = *columnType.TypeInfo;
         }
 
-        if (!FillSerializer(columnIt->second.Compression, name, columnDesc, error, code)) {
-            return false;
+        if (const auto& compression = columnIt->second.Compression) {
+            if (!FillColumnCompression(*compression, columnDesc, code, error)) {
+                return false;
+            }
         }
 
         if (!FillAccessor(columnIt->second.Encoding, name, columnDesc, error, code)) {

@@ -43,7 +43,10 @@ class TestIncorrectCompression(object):
         ("unknown_algorithm", 'algorithm=rar', "Unknown compression algorithm"),
         ("only_level", 'level=3', "specified without an algorithm"),
         ("negative_level", 'algorithm=zstd, level=-1', "extraneous input"),
-        ("too_big_level", 'algorithm=zstd, level=99', "annot parse serializer"),
+        ("too_big_level", 'algorithm=zstd, level=99', "Compression level 99 is out of range"),
+        ("overflowing_level", 'algorithm=zstd, level=4294967299', "Compression level 4294967299 is out of range"),
+        ("off_with_level", 'algorithm=off, level=0', "Compression level is only supported for zstd"),
+        ("lz4_with_level", 'algorithm=lz4, level=0', "Compression level is only supported for zstd"),
         ("double_algorithm", 'algorithm=lz4,algorithm=zstd', "algorithm\\\' setting can be specified only once"),
         ("double_level", 'algorithm=zstd,level=1,level=9', "level\\\' setting can be specified only once"),
     ]

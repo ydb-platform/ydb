@@ -2,6 +2,8 @@
 #include "http_proxy_sock_impl.h"
 #include "http2.h"
 
+#include <ydb/library/actors/core/scheduler_cookie.h>
+
 #include <type_traits>
 
 #define YDB_LOG_THIS_FILE_COMPONENT HttpLog
@@ -27,6 +29,8 @@ public:
     THttpIncomingResponsePtr Response;
     TInstant LastActivity;
     TDuration ConnectionTimeout = CONNECTION_TIMEOUT;
+    NActors::TSchedulerCookieHolder TimeoutCookie;
+    ui64 TimeoutGeneration = 0;
     bool AllowConnectionReuse = false;
     bool UseHttp2 = false;
     NActors::TPollerToken::TPtr PollerToken;
@@ -77,6 +81,7 @@ public:
 
     void PassAway() override {
         if (IsAlive()) {
+            TimeoutCookie.Detach();
             if (H2) {
                 if (H2->Session && !H2->Error) {
                     H2->Session->SendGoaway();
@@ -228,6 +233,11 @@ protected:
         StreamState = EStreamState::Unknown;
     }
 
+    void ScheduleTimeout(TDuration delay) {
+        TimeoutCookie.Reset(NActors::ISchedulerCookie::Make2Way());
+        Schedule(delay, new NActors::TEvents::TEvWakeup(++TimeoutGeneration), TimeoutCookie.Get());
+    }
+
     void PerformRequest() {
         TSocketImpl::SetHost(TString(Request->Host));
         Request->Timer.Reset();
@@ -235,7 +245,7 @@ protected:
             {"socketName", GetSocketName()},
             {"host", TSocketImpl::Host});
         Send(Owner, new TEvHttpProxy::TEvResolveHostRequest(TSocketImpl::Host));
-        Schedule(ConnectionTimeout, new NActors::TEvents::TEvWakeup());
+        ScheduleTimeout(ConnectionTimeout);
         LastActivity = NActors::TActivationContext::Now();
         TBase::Become(&TOutgoingConnectionActor::StateResolving);
     }
@@ -666,7 +676,7 @@ protected:
 
     void HandleConnected(TEvHttpProxy::TEvHttpOutgoingRequest::TPtr& event) {
         InitiateRequest(event);
-        Schedule(ConnectionTimeout, new NActors::TEvents::TEvWakeup());
+        ScheduleTimeout(ConnectionTimeout);
         LastActivity = NActors::TActivationContext::Now();
         YDB_LOG_DEBUG("<-",
             {"socketName", GetSocketName()},
@@ -699,7 +709,13 @@ protected:
         ReplyErrorAndPassAway("Failed");
     }
 
-    void HandleTimeout() {
+    void HandleTimeout(NActors::TEvents::TEvWakeup::TPtr& event) {
+        // Cancellation cannot retract a wakeup that has already reached the mailbox.
+        if (event->Get()->Tag != TimeoutGeneration || !IsAlive()) {
+            return;
+        }
+        TimeoutCookie.Detach();
+
         TDuration inactivityTime = NActors::TActivationContext::Now() - LastActivity;
         if (inactivityTime >= ConnectionTimeout) {
             if (H2) {
@@ -719,21 +735,21 @@ protected:
                 PassAway();
             }
         } else {
-            Schedule(Min(ConnectionTimeout - inactivityTime, TDuration::MilliSeconds(100)), new NActors::TEvents::TEvWakeup());
+            ScheduleTimeout(Min(ConnectionTimeout - inactivityTime, TDuration::MilliSeconds(100)));
         }
     }
 
     STATEFN(StateResolving) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvHttpProxy::TEvResolveHostResponse, HandleResolving);
-            cFunc(NActors::TEvents::TEvWakeup::EventType, HandleTimeout);
+            hFunc(NActors::TEvents::TEvWakeup, HandleTimeout);
         }
     }
 
     STATEFN(StateConnecting) {
         switch (ev->GetTypeRewrite()) {
             hFunc(NActors::TEvPollerReady, HandleConnecting);
-            cFunc(NActors::TEvents::TEvWakeup::EventType, HandleTimeout);
+            hFunc(NActors::TEvents::TEvWakeup, HandleTimeout);
             hFunc(NActors::TEvPollerRegisterResult, HandleConnecting);
         }
     }
@@ -741,7 +757,7 @@ protected:
     STATEFN(StateConnected) {
         switch (ev->GetTypeRewrite()) {
             hFunc(NActors::TEvPollerReady, HandleConnected);
-            cFunc(NActors::TEvents::TEvWakeup::EventType, HandleTimeout);
+            hFunc(NActors::TEvents::TEvWakeup, HandleTimeout);
             hFunc(TEvHttpProxy::TEvHttpOutgoingRequest, HandleConnected);
             cFunc(NActors::TEvents::TEvPoison::EventType, PassAway);
         }
@@ -777,7 +793,7 @@ protected:
     STATEFN(StateConnectedHttp2) {
         switch (ev->GetTypeRewrite()) {
             hFunc(NActors::TEvPollerReady, HandleConnectedHttp2);
-            cFunc(NActors::TEvents::TEvWakeup::EventType, HandleTimeout);
+            hFunc(NActors::TEvents::TEvWakeup, HandleTimeout);
             hFunc(TEvHttpProxy::TEvHttpOutgoingRequest, HandleConnectedHttp2);
             cFunc(NActors::TEvents::TEvPoison::EventType, PassAway);
         }

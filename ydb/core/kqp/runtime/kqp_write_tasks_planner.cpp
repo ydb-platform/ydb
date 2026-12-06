@@ -95,12 +95,9 @@ void TWriteTasksPlanner::TakeReadyTasks(std::optional<ui64> signalled, bool forc
     }
 }
 
-void TWriteTasksPlanner::ResetPriorities() {
-    YDB_LOG_ENSURE(Blocked.empty() && Active.empty() && Candidates.empty() && HeldPaths.empty() && Waiters.empty()
-        && BufferedTasks.empty());
-    ExecutionId.reset();
-    ExecutionBase = 0;
-    FirstUnknownPriority = 0;
+bool TWriteTasksPlanner::IsEmpty() const {
+    return Blocked.empty() && Active.empty() && Candidates.empty() && HeldPaths.empty() && Waiters.empty()
+        && BufferedTasks.empty();
 }
 
 void TWriteTasksPlanner::WakeNext(const TPathId& path) {

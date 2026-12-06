@@ -27,7 +27,7 @@ public:
     std::optional<ui64> GetPathOwner(const TPathId& path) const;
     void MarkTaskBuffered(ui64 cookie);
     void TakeReadyTasks(std::optional<ui64> signalled, bool forceFlush, TCookies& ready);
-    void ResetPriorities();
+    bool IsEmpty() const;
 
 private:
     struct TTask {

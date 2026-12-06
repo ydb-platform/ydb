@@ -1713,7 +1713,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWrite) {
             UNIT_ASSERT_EQUAL(cookies, (TCookies{i}));
             planner.ReleaseTask(i);
         }
-        planner.ResetPriorities();
+        UNIT_ASSERT(planner.IsEmpty());
     }
 
     Y_UNIT_TEST(MemoryPressureWakesOnlyTasksWithBufferedInput) {
@@ -1760,7 +1760,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWrite) {
             UNIT_ASSERT_EQUAL(cookies, (TCookies{i}));
         }
         planner.ReleaseTask(2 * count - 1);
-        planner.ResetPriorities();
+        UNIT_ASSERT(planner.IsEmpty());
     }
 
     Y_UNIT_TEST(MultiPathWriterWaitsForBothPaths) {
@@ -1837,7 +1837,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWrite) {
         planner.StartUnblockedTasks(cookies);
         UNIT_ASSERT_EQUAL(cookies, (TCookies{count}));
         planner.ReleaseTask(count);
-        planner.ResetPriorities();
+        UNIT_ASSERT(planner.IsEmpty());
     }
 
     Y_UNIT_TEST(NextExecutorCanArriveOutOfOrderBeforePreviousTasksFinish) {
@@ -1862,10 +1862,10 @@ Y_UNIT_TEST_SUITE(KqpBufferWrite) {
             UNIT_ASSERT_EQUAL(cookies, (TCookies{i}));
         }
         planner.ReleaseTask(3);
-        planner.ResetPriorities();
+        UNIT_ASSERT(planner.IsEmpty());
     }
 
-    Y_UNIT_TEST(ResetPrioritiesWaitsForFirstSinkOfNextGraph) {
+    Y_UNIT_TEST(NextExecutorWaitsForFirstSinkAfterPreviousTasksFinish) {
         TWriteTasksPlanner planner;
         TCookies cookies;
         const TPathId a(1, 1);
@@ -1878,16 +1878,19 @@ Y_UNIT_TEST_SUITE(KqpBufferWrite) {
         UNIT_ASSERT_EQUAL(cookies, (TCookies{1}));
         planner.ReleaseTask(1);
 
-        planner.ResetPriorities();
+        UNIT_ASSERT(planner.IsEmpty());
         planner.AddTask(2, 2, 1, {a});
         planner.StartUnblockedTasks(cookies);
         UNIT_ASSERT(cookies.empty());
+        UNIT_ASSERT(!planner.IsEmpty());
         planner.AddTask(3, 2, 0, {a});
         planner.StartUnblockedTasks(cookies);
         UNIT_ASSERT_EQUAL(cookies, (TCookies{3}));
         planner.ReleaseTask(3);
         planner.StartUnblockedTasks(cookies);
         UNIT_ASSERT_EQUAL(cookies, (TCookies{2}));
+        planner.ReleaseTask(2);
+        UNIT_ASSERT(planner.IsEmpty());
     }
 
     Y_UNIT_TEST(MergeExistingWriteStats) {

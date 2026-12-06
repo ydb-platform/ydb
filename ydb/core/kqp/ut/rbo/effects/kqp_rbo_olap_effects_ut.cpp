@@ -30,7 +30,7 @@ Y_UNIT_TEST_SUITE(KqpRboOlapEffects) {
         )", TTxControl::NoTx()).ExtractValueSync();
         UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
 
-        // The first flush resets the next buffered priority to zero.
+        // The next executor numbers its buffered sinks from zero even when the direct OLAP sink comes first.
         auto first = session.ExecuteQuery("UPSERT INTO RowTarget (Key) VALUES (1ul)",
             TTxControl::BeginTx(TTxSettings::SerializableRW())).ExtractValueSync();
         UNIT_ASSERT_C(first.IsSuccess(), first.GetIssues().ToString());

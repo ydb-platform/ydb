@@ -6407,8 +6407,7 @@ public:
             // The final ordinary ACK may have changed the transaction's participants.
             return StartCommit(*TxId, CanCommitImmediately());
         }
-        // The next graph assigns its own priorities starting at zero.
-        TasksPlanner.ResetPriorities();
+        YDB_LOG_ENSURE(TasksPlanner.IsEmpty());
         Become(&TKqpBufferWriteActor::StateWrite);
 
         Send<ESendingType::Tail>(ExecuterActorId, new TEvKqpBuffer::TEvResult{

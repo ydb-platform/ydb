@@ -10,7 +10,7 @@ RUN apt-get update \
 
 COPY ydbd/ /ydbwork/ydbd/
 WORKDIR /ydbwork/ydbd/
-RUN ./ya make --build=minsizerel -T -DFORCE_VCS_INFO_UPDATE \
+RUN ./ya make --build=minsizerel -T -DFORCE_VCS_INFO_UPDATE -DNO_EXPORT_DYNAMIC_SYMBOLS=yes \
       -C ydb/apps/ydbd/ydbd \
       -o /ydbwork/out/ \
     && /ydbwork/out/ydb/apps/ydbd/ydbd -V \
@@ -20,7 +20,7 @@ RUN ./ya make --build=minsizerel -T -DFORCE_VCS_INFO_UPDATE \
 
 COPY cli/ /ydbwork/cli/
 WORKDIR /ydbwork/cli/
-RUN ./ya make --build=minsizerel -T \
+RUN ./ya make --build=minsizerel -T -DNO_EXPORT_DYNAMIC_SYMBOLS=yes \
       -C ydb/apps/ydb/ydb \
       -o /ydbwork/out/ \
     && /ydbwork/out/ydb/apps/ydb/ydb version \
@@ -30,7 +30,7 @@ RUN ./ya make --build=minsizerel -T \
 
 COPY local_ydb/ /ydbwork/local_ydb/
 WORKDIR /ydbwork/local_ydb/
-RUN ./ya make --build=minsizerel -T \
+RUN ./ya make --build=minsizerel -T -DNO_EXPORT_DYNAMIC_SYMBOLS=yes \
       -C ydb/public/tools/local_ydb/local_ydb \
       -o /ydbwork/out/ \
     && tree /ydbwork/out/ \

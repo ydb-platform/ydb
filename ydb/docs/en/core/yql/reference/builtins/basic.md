@@ -123,7 +123,7 @@ Concat((String|Utf8)[?], ...)->(String|Utf8)[?]
 This function is available since version [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.04.md).
 If at least one input string is of type `Optional`, then the result is also of type `Optional`.
 If all input strings are of type `Utf8`, then the result is also of type `Utf8`; otherwise, it is `String`.
-If at least one input string is `NULL`, then the result is also of type `NULL`.
+If at least one input string is `NULL`, then the result is also `NULL`.
 
 ### Examples
 
@@ -362,7 +362,7 @@ You can also specify additional settings as named arguments; their type must be 
 ### Signatures
 
 ```yql
-Udf(Callable[, T1, T2, ..., T_N][, V1 as TypeConfig][,V2 as RunConfig])->Callable
+Udf(Callable[, T1, T2, ..., T_N][, V1 as TypeConfig][,V2 as RunConfig][, D as Depends])->Callable
 ```
 
 Where `T1`, `T2`, etc. are additional (`external`) user types.
@@ -1077,6 +1077,8 @@ A side effect is not:
 * Query execution error.
 
 The optimizer should not remove the evaluation of such an expression, and generally should not change the number of its evaluations, if it depends, for example, on each row of a table.
+
+The `mode` argument must be a string literal or an expression evaluable during query compilation. A non-literal argument is evaluated using `EvaluateAtom`.
 
 Possible values ​​of mode:
 

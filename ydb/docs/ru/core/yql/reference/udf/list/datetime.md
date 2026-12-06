@@ -413,6 +413,8 @@ SELECT
 
 Спецификатор `%z` в `DateTime::Parse` и `DateTime::Parse64` доступен начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#datetime-module).
 
+Спецификаторы `%z` и `%Z` нельзя совмещать в одной строке формата разбора: такое сочетание приводит к ошибке.
+
 Реализованные спецификаторы:
 
 * `%%` - символ %;

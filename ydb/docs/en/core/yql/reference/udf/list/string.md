@@ -149,6 +149,8 @@ Functions for ASCII strings:
 
 * `String::Reverse(String?) -> String?` Removed in the version [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.02.md#string-module). Use [Unicode::Reverse](unicode.md).
 
+`Unicode::Reverse` accepts `Utf8` and returns `Utf8` (with optional propagation). For a `String` or `String?` column `value`, use `CAST(Unicode::Reverse(CAST(value AS Utf8)) AS String)` to retain a `String?` result. An invalid UTF-8 input or `NULL` produces `NULL`.
+
 {% note alert %}
 
 The functions from the String library don't support Cyrillic and can only work with ASCII characters. To work with UTF-8 encoded strings, use functions from [Unicode](unicode.md).

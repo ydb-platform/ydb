@@ -304,6 +304,8 @@ SELECT SetSymmetricDifference(
 
 ## DictInsert {#dictinsert}
 
+The `DictInsert`, `DictUpsert`, `DictUpdate`, and `DictRemove` functions require the server to select YQL language version 2025.04 or later. Check the [server language setting](../types/linear.md) before running the examples.
+
 ### Signature
 
 ```yql

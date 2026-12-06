@@ -25,7 +25,7 @@ Sampling (`ANALYZE SAMPLE` with a rate below `1`) does not change the schedule.
 {% if feature_flags.enable_background_analyze_change_ratio == false %}
 {% note warning "Experimental feature" %}
 
-This feature is under development and is disabled by default by the [`enable_background_analyze_change_ratio`](feature_flags.md) flag. Its behavior may change without backward compatibility, and the feature may never become generally available. Enabling the flag may cause errors, cluster instability, or make it impossible to change the YDB version. Do not enable this flag in production clusters.
+This feature is under development and is disabled by default by the [`enable_background_analyze_change_ratio`](feature_flags.md) flag. Its behavior may change without backward compatibility, and the feature may never become generally available. Enabling the flag may cause errors, cluster instability, or make it impossible to change the YDB version. Do not enable this flag in production clusters. [Learn more](feature_flags.md#experimental).
 
 {% endnote %}
 {% endif %}

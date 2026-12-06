@@ -36,6 +36,12 @@ struct TStatisticsAggregatorTestAccess {
     using TDeadlineTick = TStatisticsAggregator::TEvPrivate::TEvAnalyzeDeadline;
     using TTraversalWakeup = TStatisticsAggregator::TEvPrivate::TEvScheduleForceTraversal;
     using TAnalyzeCountersTick = TStatisticsAggregator::TEvPrivate::TEvReportAnalyzeCounters;
+    using TCleanupTick = TStatisticsAggregator::TEvPrivate::TEvCleanupTick;
+
+    static bool IsCleanupIdle(TTestActorRuntime& runtime, TActorId actorId) {
+        const auto* aggregator = dynamic_cast<const TStatisticsAggregator*>(runtime.FindActor(actorId));
+        return aggregator && aggregator->CleanupTickScheduled && !aggregator->CleanupPass;
+    }
 };
 
 namespace {
@@ -63,6 +69,29 @@ void WaitForAggregatorCommit(TTestActorRuntime& runtime, ui64 tabletId) {
         NKikimrProto::OK, error);
 }
 
+void RunStatisticsCleanupPass(TTestActorRuntime& runtime, ui64 tabletId, TDuration advance = TDuration::Minutes(5)) {
+    const auto actorId = ResolveTablet(runtime, tabletId);
+    auto idle = [&] { return TStatisticsAggregatorTestAccess::IsCleanupIdle(runtime, actorId); };
+    runtime.WaitFor("cleanup timer scheduled", idle);
+    bool tick = false;
+    auto ticks = runtime.AddObserver<TStatisticsAggregatorTestAccess::TCleanupTick>([&](const auto& ev) {
+        tick |= ev->GetRecipientRewrite() == actorId;
+    });
+    runtime.AdvanceCurrentTime(advance + TDuration::Seconds(1));
+    runtime.WaitFor("cleanup pass finished", [&] { return tick && idle(); }, TDuration::Seconds(30));
+}
+
+void InsertOrphanedColumnStatistics(TTestActorRuntime& runtime, TPathId path, ui32 count = 1) {
+    std::vector<TStatisticsItem> rows;
+    for (ui32 i = 0; i < count; ++i) {
+        rows.emplace_back(2 + i, EStatType::SIMPLE_COLUMN, "old");
+    }
+    const auto sender = runtime.AllocateEdgeActor();
+    runtime.Register(CreateSaveStatisticsQuery(sender, "/Root/Database", path, std::move(rows)));
+    const auto reply = runtime.GrabEdgeEventRethrow<TEvStatistics::TEvSaveStatisticsQueryResponse>(sender);
+    UNIT_ASSERT_C(reply->Get()->Success, reply->Get()->Issues.ToString());
+}
+
 void CheckTraversalSchedulerRate(TTestActorRuntime& runtime, ui64 tabletId, bool started = true) {
     const auto aggregator = ResolveTablet(runtime, tabletId);
     size_t ticks = 0;
@@ -84,7 +113,7 @@ void CheckTraversalSchedulerRate(TTestActorRuntime& runtime, ui64 tabletId, bool
 }
 
 void SetAggregatorStatisticsConfig(TTestEnv& env, ui64 tabletId, bool enabled, bool background,
-        std::optional<ui32> tableLimit = {}) {
+        std::optional<ui32> tableLimit = {}, std::optional<bool> collectPrimaryKeyHistogram = {}) {
     auto& runtime = *env.GetServer().GetRuntime();
     const auto& settings = env.GetServer().GetSettings();
     auto request = std::make_unique<NConsole::TEvConsole::TEvConfigNotificationRequest>();
@@ -95,6 +124,9 @@ void SetAggregatorStatisticsConfig(TTestEnv& env, ui64 tabletId, bool enabled, b
     config->MutableStatisticsConfig()->SetEnableBackgroundColumnStatsCollection(background);
     if (tableLimit) {
         config->MutableStatisticsConfig()->SetAnalyzeMaxTablesInFlight(*tableLimit);
+    }
+    if (collectPrimaryKeyHistogram) {
+        config->MutableStatisticsConfig()->SetAnalyzeCollectPrimaryKeyHistogram(*collectPrimaryKeyHistogram);
     }
     const auto sender = runtime.AllocateEdgeActor();
     runtime.SendToPipe(tabletId, sender, request.release());
@@ -1706,7 +1738,7 @@ Y_UNIT_TEST_SUITE(AnalyzeStatistics) {
         ValidateStatistics(runtime, tableInfo.PathId);
     }
 
-    Y_UNIT_TEST(AnalyzeDroppedColumnFencesCancelledSave) {
+    Y_UNIT_TEST_TWIN(AnalyzeDroppedColumnFencesCancelledSave, PeriodicCleanup) {
         TTestEnv env(1, 1, false, [](Tests::TServerSettings& settings) {
             settings.AppConfig->MutableStatisticsConfig()->SetEnableBackgroundColumnStatsCollection(false);
         });
@@ -1715,6 +1747,11 @@ Y_UNIT_TEST_SUITE(AnalyzeStatistics) {
         const auto table = CreateEmptyTable(env, "Database", "Table", /*columnShard=*/false);
         WaitForSchemeShardStatsUpdate(runtime, table.PathId.OwnerId);
         const auto sender = runtime.AllocateEdgeActor();
+        if (PeriodicCleanup) {
+            RunStatisticsCleanupPass(runtime, table.SaTabletId);
+            // Hold the save for less than KQP's transaction idle timeout.
+            runtime.AdvanceCurrentTime(TDuration::Minutes(4));
+        }
 
         // Hold the first save before it can publish the table summary or advance the fence.
         TBlockEvents<NKqp::TEvKqp::TEvQueryRequest> oldWrite(runtime, [](const auto& ev) {
@@ -1726,9 +1763,12 @@ Y_UNIT_TEST_SUITE(AnalyzeStatistics) {
         oldWrite.Stop();
         TestCancelAnalyzeOp(runtime, table.SaTabletId, "/Root/Database", "old", Ydb::StatusIds::SUCCESS);
 
-        // Submit the previously valid tag for Value after dropping that column.
         ExecuteYqlScript(env, "ALTER TABLE `/Root/Database/Table` DROP COLUMN `Value`;");
-        Analyze(runtime, table.SaTabletId, {{table.PathId, {2}}}, "dropped-column", "/Root/Database");
+        if (PeriodicCleanup) {
+            RunStatisticsCleanupPass(runtime, table.SaTabletId, TDuration::Minutes(1));
+        } else {
+            Analyze(runtime, table.SaTabletId, {{table.PathId, {2}}}, "dropped-column", "/Root/Database");
+        }
 
         // The old transaction can abort on the new fence. Wait for the retry actor's final reply.
         const auto aggregator = ResolveTablet(runtime, table.SaTabletId);
@@ -1742,6 +1782,316 @@ Y_UNIT_TEST_SUITE(AnalyzeStatistics) {
         oldWrite.Unblock();
         runtime.WaitFor("cancelled ANALYZE write to finish", [&] { return writeFinished; }, TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_EQUAL(CountStatisticsV2Rows(env, "Database", table.PathId, EStatType::TABLE_SUMMARY, ""), 0);
+    }
+
+    Y_UNIT_TEST_TWIN(CleanupIdleDroppedTableAfterRecreate, ColumnShard) {
+        TTestEnv env(1, 1);
+        auto& runtime = *env.GetServer().GetRuntime();
+        CreateDatabase(env, "Database");
+        const auto old = CreateEmptyTable(env, "Database", "Table", ColumnShard);
+        Analyze(runtime, old.SaTabletId, {old.PathId}, "original-table");
+        RunStatisticsCleanupPass(runtime, old.SaTabletId);
+        UNIT_ASSERT_VALUES_EQUAL(CountStatisticsV2Rows(env, "Database", old.PathId, EStatType::TABLE_SUMMARY, ""), 1);
+
+        DropTable(env, "Database", "Table");
+        const auto replacement = CreateEmptyTable(env, "Database", "Table", ColumnShard);
+        UNIT_ASSERT_UNEQUAL(old.PathId, replacement.PathId);
+        Analyze(runtime, replacement.SaTabletId, {replacement.PathId}, "replacement-table");
+        RunStatisticsCleanupPass(runtime, replacement.SaTabletId);
+
+        UNIT_ASSERT_VALUES_EQUAL(CountStatisticsV2Rows(env, "Database", old.PathId, EStatType::TABLE_SUMMARY, ""), 0);
+        UNIT_ASSERT_VALUES_EQUAL(CountStatisticsV2Rows(env, "Database", replacement.PathId, EStatType::TABLE_SUMMARY, ""), 1);
+    }
+
+    Y_UNIT_TEST(CleanupIsolatesServerlessTablesWithSameLocalPathId) {
+        TTestEnv env(1, 1);
+        auto& runtime = *env.GetServer().GetRuntime();
+        CreateDatabase(env, "Shared", 1, true);
+        CreateServerlessDatabase(env, "Tenant1", "/Root/Shared");
+        CreateServerlessDatabase(env, "Tenant2", "/Root/Shared");
+        const auto first = CreateEmptyTable(env, "Tenant1", "Table", false);
+        const auto second = CreateEmptyTable(env, "Tenant2", "Table", false);
+        UNIT_ASSERT_VALUES_EQUAL(first.SaTabletId, second.SaTabletId);
+        UNIT_ASSERT_VALUES_EQUAL(first.PathId.LocalPathId, second.PathId.LocalPathId);
+        UNIT_ASSERT_UNEQUAL(first.PathId.OwnerId, second.PathId.OwnerId);
+
+        Analyze(runtime, first.SaTabletId, {first.PathId}, "first", "/Root/Tenant1");
+        Analyze(runtime, second.SaTabletId, {second.PathId}, "second", "/Root/Tenant2");
+        RunStatisticsCleanupPass(runtime, first.SaTabletId);
+        auto summaries = [&](TPathId path) {
+            return CountStatisticsV2Rows(env, "Shared", path, EStatType::TABLE_SUMMARY, "");
+        };
+        UNIT_ASSERT_VALUES_EQUAL(summaries(first.PathId), 1);
+        UNIT_ASSERT_VALUES_EQUAL(summaries(second.PathId), 1);
+
+        DropTable(env, "Tenant1", "Table");
+        RunStatisticsCleanupPass(runtime, first.SaTabletId);
+        UNIT_ASSERT_VALUES_EQUAL(summaries(first.PathId), 0);
+        UNIT_ASSERT_VALUES_EQUAL(summaries(second.PathId), 1);
+    }
+
+    Y_UNIT_TEST(CleanupKeepsPrimaryKeyHistogramAfterCollectionDisabled) {
+        TTestEnv env(1, 1);
+        auto& runtime = *env.GetServer().GetRuntime();
+        CreateDatabase(env, "Database");
+        const auto table = PrepareCompositePkTable(env, "Database", "Table", false);
+        SetAggregatorStatisticsConfig(env, table.SaTabletId, true, false, {}, true);
+        Analyze(runtime, table.SaTabletId, {table.PathId});
+        auto histogramCount = [&] {
+            return CountStatisticsV2Rows(env, "Database", table.PathId, EStatType::EQ_HEIGHT_HISTOGRAM, "1,2");
+        };
+        UNIT_ASSERT_VALUES_EQUAL(histogramCount(), 1);
+
+        SetAggregatorStatisticsConfig(env, table.SaTabletId, true, false, {}, false);
+        RebootTablet(runtime, table.SaTabletId, runtime.AllocateEdgeActor());
+        RunStatisticsCleanupPass(runtime, table.SaTabletId);
+        UNIT_ASSERT_VALUES_EQUAL(histogramCount(), 1);
+    }
+
+    Y_UNIT_TEST_TWIN(CleanupDroppedStatisticAndColumn, ColumnShard) {
+        TTestEnv env(1, 1);
+        auto& runtime = *env.GetServer().GetRuntime();
+        CreateDatabase(env, "Database");
+        const auto table = PrepareMultiColumnEqHeightTable(env, "Database", "Table", ColumnShard);
+        auto alter = [&](TStringBuf operation) {
+            ExecuteYqlScript(env, TStringBuilder() << "ALTER TABLE `/Root/Database/Table` " << operation << ";");
+        };
+        alter("ADD STATISTICS reversed ON (Value2, Value1) WITH (COUNT_MIN_SKETCH)");
+        Analyze(runtime, table.SaTabletId, {table.PathId});
+        auto count = [&](EStatType type, TString tags) {
+            return CountStatisticsV2Rows(env, "Database", table.PathId, type, tags);
+        };
+        RunStatisticsCleanupPass(runtime, table.SaTabletId);
+        UNIT_ASSERT_VALUES_EQUAL(count(EStatType::EQ_HEIGHT_HISTOGRAM, "2,3"), 1);
+        UNIT_ASSERT_VALUES_EQUAL(count(EStatType::SIMPLE_COLUMN, "3"), 1);
+
+        // Both definitions own the existing histogram for the same ordered pair of tags.
+        alter("ADD STATISTICS second_histogram ON (Value1, Value2) WITH (EQ_HEIGHT_HISTOGRAM)");
+        alter("DROP STATISTICS multi_stat");
+        RunStatisticsCleanupPass(runtime, table.SaTabletId);
+        UNIT_ASSERT_VALUES_EQUAL(count(EStatType::EQ_HEIGHT_HISTOGRAM, "2,3"), 1);
+
+        alter("DROP STATISTICS second_histogram");
+        RunStatisticsCleanupPass(runtime, table.SaTabletId);
+        UNIT_ASSERT_VALUES_EQUAL(count(EStatType::EQ_HEIGHT_HISTOGRAM, "2,3"), 0);
+        UNIT_ASSERT_VALUES_EQUAL(count(EStatType::SIMPLE_COLUMN, "3"), 1);
+
+        UNIT_ASSERT_VALUES_EQUAL(count(EStatType::COUNT_MIN_SKETCH, "3,2"), 1);
+        alter("DROP COLUMN Value2");
+        RunStatisticsCleanupPass(runtime, table.SaTabletId);
+        UNIT_ASSERT_VALUES_EQUAL(count(EStatType::SIMPLE_COLUMN, "3"), 0);
+        UNIT_ASSERT_VALUES_EQUAL(count(EStatType::COUNT_MIN_SKETCH, "3"), 0);
+        UNIT_ASSERT_VALUES_EQUAL(count(EStatType::COUNT_MIN_SKETCH, "3,2"), 0);
+        UNIT_ASSERT_VALUES_EQUAL(count(EStatType::SIMPLE_COLUMN, "2"), 1);
+        UNIT_ASSERT_VALUES_EQUAL(count(EStatType::TABLE_SUMMARY, ""), 1);
+    }
+
+    Y_UNIT_TEST(CleanupResolvesTablesFromDeletedSchemeShard) {
+        TTestEnv env(1, 1);
+        auto& runtime = *env.GetServer().GetRuntime();
+        CreateDatabase(env, "Database");
+        const auto moved = PrepareTable(env, "Database", "Moved", false);
+        const auto dropped = CreateEmptyTable(env, "Database", "Dropped", false);
+        Analyze(runtime, moved.SaTabletId, {moved.PathId, dropped.PathId});
+        DropTable(env, "Database", "Dropped");
+        ExecuteYqlScript(env, "ALTER TABLE `/Root/Database/Moved` DROP COLUMN Value;");
+        UNIT_ASSERT_VALUES_EQUAL(CountStatisticsV2Rows(env, "Database", moved.PathId, EStatType::SIMPLE_COLUMN, "2"), 1);
+        UNIT_ASSERT_VALUES_EQUAL(CountStatisticsV2Rows(env, "Database", dropped.PathId, EStatType::TABLE_SUMMARY, ""), 1);
+
+        // Both paths were last reported by a SchemeShard that has since been deleted.
+        constexpr ui64 formerManager = 123;
+        TBlockEvents<TEvStatistics::TEvSchemeShardStats> automaticReports(runtime, [](const auto& ev) {
+            return ev->Get()->Record.GetSchemeShardId() != formerManager;
+        });
+        NKikimrStat::TSchemeShardStats stats;
+        for (auto path : {moved.PathId, dropped.PathId}) {
+            path.ToProto(stats.AddEntries()->MutablePathId());
+        }
+        auto report = std::make_unique<TEvStatistics::TEvSchemeShardStats>();
+        report->Record.SetSchemeShardId(formerManager);
+        UNIT_ASSERT(stats.SerializeToString(report->Record.MutableStats()));
+        const auto aggregator = ResolveTablet(runtime, moved.SaTabletId);
+        const auto nodeIndex = aggregator.NodeId() - runtime.GetFirstNodeId();
+        runtime.Send(aggregator, runtime.AllocateEdgeActor(nodeIndex), report.release(), nodeIndex);
+        WaitForAggregatorCommit(runtime, moved.SaTabletId);
+
+        size_t requests = 0;
+        auto deleted = runtime.AddObserver<TEvPipeCache::TEvForward>([&](auto& ev) {
+            if (ev->Get()->TabletId == formerManager) {
+                ++requests;
+                runtime.Send(ev->Sender, ev->GetRecipientRewrite(),
+                    new TEvPipeCache::TEvDeliveryProblem(formerManager, false, true, true),
+                    ev->Sender.NodeId() - runtime.GetFirstNodeId(), true);
+                ev.Reset();
+            }
+        });
+        RunStatisticsCleanupPass(runtime, moved.SaTabletId);
+        UNIT_ASSERT_VALUES_EQUAL(requests, 1);
+        UNIT_ASSERT_VALUES_EQUAL(CountStatisticsV2Rows(env, "Database", dropped.PathId, EStatType::TABLE_SUMMARY, ""), 0);
+        UNIT_ASSERT_VALUES_EQUAL(CountStatisticsV2Rows(env, "Database", moved.PathId, EStatType::SIMPLE_COLUMN, "2"), 0);
+        UNIT_ASSERT_VALUES_EQUAL(CountStatisticsV2Rows(env, "Database", moved.PathId, EStatType::TABLE_SUMMARY, ""), 1);
+    }
+
+    Y_UNIT_TEST(CleanupRunsBetweenQueuedAnalyzes) {
+        TTestEnv env(1, 1);
+        auto& runtime = *env.GetServer().GetRuntime();
+        CreateDatabase(env, "Database");
+        const auto table = PrepareTable(env, "Database", "Table", false);
+        Analyze(runtime, table.SaTabletId, {table.PathId}, "baseline");
+        RunStatisticsCleanupPass(runtime, table.SaTabletId);
+        ExecuteYqlScript(env, "ALTER TABLE `/Root/Database/Table` DROP COLUMN Value;");
+        auto obsoleteRows = [&] {
+            return CountStatisticsV2Rows(env, "Database", table.PathId, EStatType::SIMPLE_COLUMN, "2");
+        };
+        const auto aggregator = ResolveTablet(runtime, table.SaTabletId);
+        const auto sender = runtime.AllocateEdgeActor();
+        TBlockEvents<TEvStatistics::TEvAnalyzeActorResult> results(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == aggregator && ev->Get()->Final;
+        });
+        auto submit = [&](TString id) {
+            runtime.SendToPipe(table.SaTabletId, sender, MakeAnalyzeRequest({table.PathId}, id, "/Root/Database").release());
+        };
+        submit("active");
+        runtime.WaitFor("active ANALYZE at completion", [&] { return !results.empty(); });
+        submit("queued");
+        RunStatisticsCleanupPass(runtime, table.SaTabletId);
+        AnalyzeStatus(runtime, sender, table.SaTabletId, "queued", NKikimrStat::TEvAnalyzeStatusResponse::STATUS_ENQUEUED);
+        UNIT_ASSERT_VALUES_EQUAL(obsoleteRows(), 1);
+
+        results.Unblock(1);
+        runtime.WaitFor("queued ANALYZE at completion", [&] { return !results.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(obsoleteRows(), 0);
+        results.Stop().Unblock();
+        for (const TString id : {"active", "queued"}) {
+            const auto response = runtime.GrabEdgeEventRethrow<TEvStatistics::TEvAnalyzeResponse>(sender, TDuration::Seconds(30));
+            UNIT_ASSERT(response);
+            UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetOperationId(), id);
+            UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), NKikimrStat::TEvAnalyzeResponse::STATUS_SUCCESS);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(CleanupRecoversInterruptedSchemaCheck, Disable) {
+        TTestEnv env(1, 1);
+        auto& runtime = *env.GetServer().GetRuntime();
+        CreateDatabase(env, "Database");
+        const auto table = PrepareTable(env, "Database", "Table", false);
+        Analyze(runtime, table.SaTabletId, {table.PathId});
+        RunStatisticsCleanupPass(runtime, table.SaTabletId);
+        ExecuteYqlScript(env, "ALTER TABLE `/Root/Database/Table` DROP COLUMN Value;");
+
+        const auto previous = ResolveTablet(runtime, table.SaTabletId);
+        TBlockEvents<TEvStatisticsCleanupDescribeResult> pending(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == previous && ev->Get()->PathId == table.PathId;
+        });
+        runtime.AdvanceCurrentTime(TDuration::Minutes(5) + TDuration::Seconds(1));
+        runtime.WaitFor("schema check for changed table", [&] { return !pending.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(CountStatisticsV2Rows(env, "Database", table.PathId, EStatType::SIMPLE_COLUMN, "2"), 1);
+        if (Disable) {
+            SetAggregatorStatisticsConfig(env, table.SaTabletId, false, false);
+            pending.Stop().Unblock();
+            runtime.SimulateSleep(TDuration::Seconds(2));
+            UNIT_ASSERT_VALUES_EQUAL(CountStatisticsV2Rows(env, "Database", table.PathId, EStatType::SIMPLE_COLUMN, "2"), 1);
+            SetAggregatorStatisticsConfig(env, table.SaTabletId, true, false);
+        } else {
+            RebootTablet(runtime, table.SaTabletId, runtime.AllocateEdgeActor());
+            pending.Stop().Unblock();
+        }
+        RunStatisticsCleanupPass(runtime, table.SaTabletId);
+        UNIT_ASSERT_VALUES_EQUAL(CountStatisticsV2Rows(env, "Database", table.PathId, EStatType::SIMPLE_COLUMN, "2"), 0);
+        UNIT_ASSERT_VALUES_EQUAL(CountStatisticsV2Rows(env, "Database", table.PathId, EStatType::SIMPLE_COLUMN, "1"), 1);
+    }
+
+    Y_UNIT_TEST(CleanupDiscoversOrphanedStatisticsAtStartupAndAfterLateWrite) {
+        TTestEnv env(1, 1);
+        auto& runtime = *env.GetServer().GetRuntime();
+        CreateDatabase(env, "Database");
+        const auto dropped = CreateEmptyTable(env, "Database", "Dropped", false);
+        const auto live = CreateEmptyTable(env, "Database", "Live", false);
+        UNIT_ASSERT_VALUES_EQUAL(dropped.PathId.OwnerId, live.PathId.OwnerId);
+        UNIT_ASSERT_LT(dropped.PathId.LocalPathId, live.PathId.LocalPathId);
+        Analyze(runtime, live.SaTabletId, {live.PathId});
+        DropTable(env, "Database", "Dropped");
+        ExecuteYqlScript(env, "ALTER TABLE `/Root/Database/Live` DROP COLUMN Value;");
+        auto orphanCount = [&](TPathId path) {
+            return CountStatisticsV2Rows(env, "Database", path, EStatType::SIMPLE_COLUMN, "2");
+        };
+        InsertOrphanedColumnStatistics(runtime, dropped.PathId);
+        // Fill the highest path's page with obsolete columns. The dropped path is discovered on the next page.
+        InsertOrphanedColumnStatistics(runtime, live.PathId, StatisticsKeysPageSize);
+        UNIT_ASSERT_VALUES_EQUAL(orphanCount(dropped.PathId), 1);
+        UNIT_ASSERT_VALUES_EQUAL(orphanCount(live.PathId), 1);
+        RebootTablet(runtime, live.SaTabletId, runtime.AllocateEdgeActor());
+        const auto aggregator = ResolveTablet(runtime, live.SaTabletId);
+        auto idle = [&] { return TStatisticsAggregatorTestAccess::IsCleanupIdle(runtime, aggregator); };
+        runtime.WaitFor("startup cleanup scheduled", idle);
+        TBlockEvents<TEvReadStatisticsKeysResponse> nextPage(runtime, [&](const auto& ev) {
+            const auto& paths = ev->Get()->Paths;
+            return ev->GetRecipientRewrite() == aggregator && Find(paths, dropped.PathId) != paths.end();
+        });
+        runtime.AdvanceCurrentTime(TDuration::Minutes(5) + TDuration::Seconds(1));
+        runtime.WaitFor("second startup discovery page", [&] { return !nextPage.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(orphanCount(live.PathId), 0);
+        nextPage.Stop().Unblock();
+        runtime.WaitFor("startup cleanup complete", idle, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(orphanCount(dropped.PathId), 0);
+
+        // A pre-fencing writer commits after both paths have been checked.
+        for (const auto path : {dropped.PathId, live.PathId}) {
+            InsertOrphanedColumnStatistics(runtime, path);
+        }
+        RunStatisticsCleanupPass(runtime, live.SaTabletId);
+        UNIT_ASSERT_VALUES_EQUAL(orphanCount(dropped.PathId), 1);
+        UNIT_ASSERT_VALUES_EQUAL(orphanCount(live.PathId), 1);
+
+        RunStatisticsCleanupPass(runtime, live.SaTabletId, TDuration::Hours(1));
+        UNIT_ASSERT_VALUES_EQUAL(orphanCount(dropped.PathId), 0);
+        UNIT_ASSERT_VALUES_EQUAL(orphanCount(live.PathId), 0);
+        UNIT_ASSERT_VALUES_EQUAL(CountStatisticsV2Rows(env, "Database", live.PathId, EStatType::TABLE_SUMMARY, ""), 1);
+    }
+
+    Y_UNIT_TEST(CleanupSkipsUnchangedDatabase) {
+        TTestEnv env(1, 1);
+        auto& runtime = *env.GetServer().GetRuntime();
+        CreateDatabase(env, "Database");
+        const auto table = CreateEmptyTable(env, "Database", "Table", false);
+        Analyze(runtime, table.SaTabletId, {table.PathId});
+        RunStatisticsCleanupPass(runtime, table.SaTabletId);
+
+        const auto aggregator = ResolveTablet(runtime, table.SaTabletId);
+        size_t roots = 0;
+        size_t tables = 0;
+        std::optional<ECleanupDescribeStatus> rootStatus;
+        auto describes = runtime.AddObserver<TEvStatisticsCleanupDescribeResult>([&](const auto& ev) {
+            if (ev->GetRecipientRewrite() != aggregator) {
+                return;
+            }
+            auto& result = *ev->Get();
+            if (result.Status == ECleanupDescribeStatus::Root) {
+                ++roots;
+                if (rootStatus) {
+                    result.Status = *rootStatus;
+                    result.DatabaseSchemaVersion.reset();
+                }
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(result.PathId, table.PathId);
+                ++tables;
+            }
+        });
+        auto reads = runtime.AddObserver<TEvReadStatisticsKeysResponse>([&](const auto& ev) {
+            if (rootStatus != ECleanupDescribeStatus::Root) {
+                UNIT_ASSERT_C(ev->GetRecipientRewrite() != aggregator, "Idle cleanup read statistics keys");
+            }
+        });
+        RunStatisticsCleanupPass(runtime, table.SaTabletId);
+        UNIT_ASSERT_GT(roots, 0);
+        UNIT_ASSERT_VALUES_EQUAL(tables, 0);
+        rootStatus = ECleanupDescribeStatus::Unavailable;
+        RunStatisticsCleanupPass(runtime, table.SaTabletId);
+        UNIT_ASSERT_VALUES_EQUAL(tables, 0);
+        // Older SchemeShards successfully describe their root without a database version.
+        rootStatus = ECleanupDescribeStatus::Root;
+        RunStatisticsCleanupPass(runtime, table.SaTabletId);
+        UNIT_ASSERT_GT(tables, 0);
     }
 
     Y_UNIT_TEST_TWIN(DropTableNavigateError, ColumnShard) {

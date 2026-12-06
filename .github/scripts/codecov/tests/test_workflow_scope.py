@@ -110,6 +110,10 @@ class WorkflowScopeTest(unittest.TestCase):
                 expected_paths = PRODUCT_PATHS if event == "push" else [
                     pattern for pattern in PRODUCT_PATHS if pattern != "!ydb/apps/ydb/experimental/**"
                 ]
+                if event == "push":
+                    expected_paths = expected_paths.copy()
+                    index = expected_paths.index("ydb/library/workload/**") + 1
+                    expected_paths.insert(index, "ydb/ci/build_profiles/build_profiles.py")
                 self.assertEqual(trigger["paths"], expected_paths)
                 self.assertNotIn("paths-ignore", trigger)
                 self.assertNotIn("branches-ignore", trigger)

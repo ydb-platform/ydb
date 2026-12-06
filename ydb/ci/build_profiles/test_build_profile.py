@@ -75,6 +75,14 @@ class BuildProfilesTest(unittest.TestCase):
                     profile + expected,
                 )
 
+    def test_reproduction_overrides_split_profile_definition(self):
+        profile = ['--build=release', '-D', 'DEFAULT_ALLOCATOR=MIM']
+        overrides = ['-DDEFAULT_ALLOCATOR=SYSTEM']
+        self.assertEqual(
+            shlex.split(build_profiles.portable_reproduction_args(overrides, profile)),
+            profile + overrides,
+        )
+
     def test_reproduction_definition_forms_and_order(self):
         args = [
             '-DHARDENING=yes',

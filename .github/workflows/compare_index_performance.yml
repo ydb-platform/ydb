@@ -311,6 +311,7 @@ jobs:
         if: always() && inputs.pull_number != ''
         env:
           PR_NUMBER: ${{ inputs.pull_number }}
+          BUILD_PRESET: ${{ needs.resolve_profile.outputs.github_ci_name }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           pip install PyGithub

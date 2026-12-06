@@ -148,7 +148,16 @@ def portable_reproduction_args(args: Sequence[str], profile_args: Sequence[str] 
     value_options = {"--build", "--sanitize"}
     definitions = {"HARDENING", "CFLAGS", "DEBUGINFO_LINES_ONLY"}
     # Profile definitions are already public; retain their effective overrides too.
-    definitions.update(arg[2:].split("=", 1)[0] for arg in profile_args if arg.startswith("-D"))
+    profile_iter = iter(profile_args)
+    for arg in profile_iter:
+        if arg == "-D":
+            definition = next(profile_iter, "")
+        elif arg.startswith("-D"):
+            definition = arg[2:]
+        else:
+            continue
+        if definition:
+            definitions.add(definition.split("=", 1)[0])
     result = []
     index = 0
     while index < len(args):

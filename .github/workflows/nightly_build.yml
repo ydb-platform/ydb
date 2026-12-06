@@ -39,14 +39,16 @@ jobs:
       matrix:
         build:
           - profile: release
+            github_ci_name: release
             runner: build-preset-release
             destinations: release relwithdebinfo
           - profile: ci-tests-asan
+            github_ci_name: release-asan
             runner: build-preset-release-asan
             destinations: release-asan
         branch: ${{ fromJSON(needs.determine_branches.outputs.branches) }}
     runs-on: [ self-hosted, auto-provisioned, "${{ matrix.build.runner }}" ]
-    name: Build ${{ matrix.build.profile }} on ${{ matrix.branch }}
+    name: Build and test ${{ matrix.build.github_ci_name }} on ${{ matrix.branch }}
     steps:
     - name: Checkout
       uses: actions/checkout@v5

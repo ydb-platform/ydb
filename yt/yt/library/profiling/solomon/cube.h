@@ -119,6 +119,7 @@ public:
     using TProjectionPtr = TIntrusivePtr<TProjection>;
 
     //! Opaque handle returned by #AddAll(), used by #UpdateAll() and consumed by #RemoveAll().
+    //! Can be hot reloaded in-place by #RebindProjectionCookie.
     class TProjectionCookie
         : private TMoveOnly
     {
@@ -181,8 +182,11 @@ public:
     void DumpCube(NProto::TCube* cube, const std::vector<TTagIdList>& extraProjections) const;
     void DumpCube(NProto::TCube* cube, const TTagIdList& extraTagIds = {}) const;
 
+    void ReconfigureWindowSize(int newWindowSize);
+    void RebindProjectionCookie(TProjectionCookie& cookie) const;
+
 private:
-    const int WindowSize_;
+    int WindowSize_;
     const ui64 CubeId_;
 
     i64 NextIteration_;

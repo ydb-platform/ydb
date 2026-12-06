@@ -646,6 +646,7 @@ class TestViewer(object):
                                     'PublicKeys',
                                     'HashesInitParams',
                                     })
+        replace_with_types.update({'DatabaseSchemaVersion'})
 
         # groups
         # Fresh reservations make usage depend on asynchronous writes and compaction, including zero values.

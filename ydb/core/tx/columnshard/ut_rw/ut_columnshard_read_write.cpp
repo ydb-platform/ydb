@@ -6,6 +6,7 @@
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/core/protos/long_tx_service_config.pb.h>
 #include <ydb/core/sys_view/common/registry.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/columnshard/columnshard.h>
 #include <ydb/core/tx/columnshard/columnshard_impl.h>
 #include <ydb/core/tx/columnshard/engines/changes/cleanup_portions.h>
@@ -993,6 +994,7 @@ static NKikimrSSA::TProgram MakeSelect(TAssignment::EFunction compareId = TAssig
 
     std::vector<ui32> columnIds = { 1, 9, 5 };
     ui32 tmpColumnId = 100;
+    const ui32 predicateId = tmpColumnId + 1;
 
     auto* line1 = ssa.AddCommand();
     auto* l1_assign = line1->MutableAssign();
@@ -1002,8 +1004,14 @@ static NKikimrSSA::TProgram MakeSelect(TAssignment::EFunction compareId = TAssig
     l1_func->AddArguments()->SetId(columnIds[0]);
     l1_func->AddArguments()->SetId(columnIds[1]);
 
+    // Match KQP's conversion of Arrow Boolean predicates for SSA logical operations.
+    auto* cast = ssa.AddCommand()->MutableAssign();
+    cast->MutableColumn()->SetId(predicateId);
+    cast->MutableFunction()->SetId(TAssignment::FUNC_CAST_TO_UINT8);
+    cast->MutableFunction()->AddArguments()->SetId(tmpColumnId);
+
     auto* line2 = ssa.AddCommand();
-    line2->MutableFilter()->MutablePredicate()->SetId(tmpColumnId);
+    line2->MutableFilter()->MutablePredicate()->SetId(predicateId);
 
     auto* line3 = ssa.AddCommand();
     line3->MutableProjection()->AddColumns()->SetId(columnIds[2]);
@@ -1030,8 +1038,13 @@ static NKikimrSSA::TProgram MakeSelectLike(TAssignment::EFunction likeId, const 
     l2_func->AddArguments()->SetId(columnIds[0]);
     l2_func->AddArguments()->SetId(100);
 
+    auto* cast = ssa.AddCommand()->MutableAssign();
+    cast->MutableColumn()->SetId(102);
+    cast->MutableFunction()->SetId(TAssignment::FUNC_CAST_TO_UINT8);
+    cast->MutableFunction()->AddArguments()->SetId(101);
+
     auto* line3 = ssa.AddCommand();
-    line3->MutableFilter()->MutablePredicate()->SetId(101);
+    line3->MutableFilter()->MutablePredicate()->SetId(102);
 
     auto* line4 = ssa.AddCommand();
     line4->MutableProjection()->AddColumns()->SetId(columnIds[0]);
@@ -1102,8 +1115,13 @@ NKikimrSSA::TProgram MakeSelectAggregatesWithFilter(
     l2_func->AddArguments()->SetId(filterColumnId);
     l2_func->AddArguments()->SetId(50);
 
+    auto* cast = ssa.AddCommand()->MutableAssign();
+    cast->MutableColumn()->SetId(52);
+    cast->MutableFunction()->SetId(TAssignment::FUNC_CAST_TO_UINT8);
+    cast->MutableFunction()->AddArguments()->SetId(51);
+
     auto* line3 = ssa.AddCommand();
-    line3->MutableFilter()->MutablePredicate()->SetId(51);
+    line3->MutableFilter()->MutablePredicate()->SetId(52);
 
     auto* line4 = ssa.AddCommand();
     auto* groupBy = line4->MutableGroupBy();
@@ -1801,17 +1819,140 @@ NKikimrSSA::TProgram BuildDictionaryDistinctFilterProgram(const TestTableDescrip
     const ui32 messageId = table.GetColumnIds({ "message" }).front();
     const ui32 requestId = table.GetColumnIds({ "request_id" }).front();
     NKikimrSSA::TProgram program;
-    const ui32 predicateId = table.Schema.size() + 1;
+    const ui32 comparisonId = table.Schema.size() + 1;
+    const ui32 predicateId = comparisonId + 1;
     auto* assignment = program.AddCommand()->MutableAssign();
-    assignment->MutableColumn()->SetId(predicateId);
+    assignment->MutableColumn()->SetId(comparisonId);
     auto* function = assignment->MutableFunction();
     function->SetId(NKikimrSSA::TProgram::TAssignment::FUNC_CMP_EQUAL);
     function->AddArguments()->SetId(messageId);
     function->AddArguments()->SetId(requestId);
+    // Match KQP's explicit conversion of Arrow Boolean predicates for SSA logical operations.
+    auto* cast = program.AddCommand()->MutableAssign();
+    cast->MutableColumn()->SetId(predicateId);
+    cast->MutableFunction()->SetId(NKikimrSSA::TProgram::TAssignment::FUNC_CAST_TO_UINT8);
+    cast->MutableFunction()->AddArguments()->SetId(comparisonId);
     program.AddCommand()->MutableFilter()->MutablePredicate()->SetId(predicateId);
     program.AddCommand()->MutableProjection()->AddColumns()->SetId(messageId);
     program.AddCommand()->MutableDistinct()->MutableKeyColumn()->SetId(messageId);
     return program;
+}
+
+// The newer version fails WHERE. Its keys must still suppress the older
+// version, including when SSA skips the newer portion's deduplication request.
+void TestDeduplicationInSSA(const TString& readerClassName) {
+    for (const ui64 updatedRows : { 30u, 60u }) {
+        TTestBlobOptions oldOptions;
+        oldOptions.SameValueColumns = { "message", "request_id" };
+        WithDictionaryDistinctPortion(readerClassName, 60, oldOptions,
+            [&](TTestBasicRuntime& runtime, const TestTableDescription& table, const ui64 tableId, const NOlap::TSnapshot&) {
+                runtime.GetAppData(0).ColumnShardConfig.SetDeduplicationEnabled(true);
+                auto sender = runtime.AllocateEdgeActor();
+                TTestBlobOptions newOptions = oldOptions;
+                newOptions.SameValueColumns.erase("request_id");
+                // request_id follows the key (0..59), so the new version never passes WHERE.
+                newOptions.SameValue = 999;
+                std::vector<ui64> writeIds;
+                UNIT_ASSERT(WriteData(
+                    runtime, sender, 2, tableId, MakeTestBlob({ 0, updatedRows }, table.Schema, newOptions), table.Schema, true, &writeIds));
+                const ui64 txId = 101;
+                const auto planStep = ProposeCommit(runtime, sender, txId, writeIds);
+                PlanCommit(runtime, sender, planStep, txId);
+                const NOlap::TSnapshot snapshot(planStep, Max<ui64>());
+                const ui32 messageId = table.GetColumnIds({ "message" }).front();
+
+                ui32 deduplicationRequests = 0;
+                auto observer = runtime.AddObserver([&](TAutoPtr<IEventHandle>& event) {
+                    if (event->GetTypeRewrite() == NColumnShard::TEvPrivate::EvRequestFilter) {
+                        ++deduplicationRequests;
+                    }
+                });
+                for (const bool enabled : { false, true }) {
+                    runtime.GetAppData(0).FeatureFlags.SetEnableCsDeduplicationInSsa(enabled);
+                    for (const bool where : { false, true }) {
+                        for (const bool distinct : { false, true }) {
+                            for (const ui32 limit : { 0u, 3u }) {
+                                if (limit && !distinct) {
+                                    continue;
+                                }
+                                TShardReader scan(runtime, TTestTxConfig::TxTablet0, tableId, snapshot);
+                                scan.SetReverse(std::nullopt);
+                                scan.SetLimit(limit);
+                                if (where) {
+                                    auto program = BuildDictionaryDistinctFilterProgram(table);
+                                    if (!distinct) {
+                                        program.MutableCommand()->RemoveLast();
+                                    }
+                                    scan.SetProgram(program);
+                                } else if (distinct) {
+                                    NKikimrSSA::TProgram program;
+                                    program.AddCommand()->MutableProjection()->AddColumns()->SetId(messageId);
+                                    program.AddCommand()->MutableDistinct()->MutableKeyColumn()->SetId(messageId);
+                                    scan.SetProgram(program);
+                                } else {
+                                    // A projection-only program has no user filter to attach to.
+                                    scan.SetReplyColumnIds({ messageId });
+                                }
+                                const auto requestsBefore = deduplicationRequests;
+                                scan.ReadAll();
+                                UNIT_ASSERT_C(scan.IsCorrectlyFinished(), readerClassName << ", flag=" << enabled);
+                                const ui64 expectedRows =
+                                    limit ? (where ? (updatedRows < 60 ? 1 : 0) : (updatedRows < 60 ? 2 : 1)) : (where ? 60 - updatedRows : 60);
+                                UNIT_ASSERT_VALUES_EQUAL_C(scan.GetRecordsCount(), expectedRows,
+                                    readerClassName << ", flag=" << enabled << ", where=" << where << ", distinct=" << distinct
+                                                    << ", limit=" << limit);
+                                UNIT_ASSERT_VALUES_EQUAL_C(deduplicationRequests - requestsBefore, enabled && where ? 1 : 2,
+                                    readerClassName << ", flag=" << enabled << ", where=" << where);
+                            }
+                        }
+                    }
+                }
+            });
+    }
+}
+
+void TestDictionaryDistinctWithSSADeduplication(const TString& readerClassName) {
+    TTestBlobOptions options;
+    options.SameValueColumns.emplace("message");
+    WithDictionaryDistinctPortion(readerClassName, 60, options,
+        [&](TTestBasicRuntime& runtime, const TestTableDescription& table, const ui64 tableId, const NOlap::TSnapshot& snapshot) {
+            runtime.GetAppData(0).ColumnShardConfig.SetDeduplicationEnabled(true);
+            runtime.GetAppData(0).FeatureFlags.SetEnableCsDeduplicationInSsa(true);
+            const ui32 messageId = table.GetColumnIds({ "message" }).front();
+            NKikimrSSA::TProgram program;
+            program.AddCommand()->MutableProjection()->AddColumns()->SetId(messageId);
+            program.AddCommand()->MutableDistinct()->MutableKeyColumn()->SetId(messageId);
+            TShardReader scan(runtime, TTestTxConfig::TxTablet0, tableId, snapshot);
+            scan.SetReverse(std::nullopt);
+            scan.SetProgram(program);
+            scan.ReadAll();
+            UNIT_ASSERT(scan.IsCorrectlyFinished());
+            UNIT_ASSERT_VALUES_EQUAL(scan.GetRecordsCount(), 1);
+            UNIT_ASSERT_C(GetDictionaryOnlyOptimizationCount(runtime) > 0, "deduplication disabled dictionary-only DISTINCT");
+
+            TShardReader rangeScan(runtime, TTestTxConfig::TxTablet0, tableId, snapshot);
+            rangeScan.SetReverse(std::nullopt);
+            rangeScan.SetReplyColumnIds(table.GetColumnIds({ "timestamp" }));
+            rangeScan.AddRange(MakeTestRange({ 10, 20 }, true, false, table.Pk));
+            rangeScan.ReadAll();
+            UNIT_ASSERT(rangeScan.IsCorrectlyFinished());
+            UNIT_ASSERT_VALUES_EQUAL(rangeScan.GetRecordsCount(), 10);
+
+            NKikimrSSA::TProgram countProgram;
+            auto* count = countProgram.AddCommand()->MutableGroupBy()->AddAggregates();
+            count->MutableColumn()->SetId(100);
+            count->MutableFunction()->SetId(NKikimrSSA::TProgram::TAggregateAssignment::AGG_COUNT);
+            countProgram.AddCommand()->MutableProjection()->AddColumns()->SetId(100);
+            TShardReader aggregate(runtime, TTestTxConfig::TxTablet0, tableId, snapshot);
+            aggregate.SetReverse(std::nullopt);
+            aggregate.SetProgram(countProgram);
+            aggregate.SetLimit(1);
+            const auto result = aggregate.ReadAll();
+            UNIT_ASSERT(aggregate.IsCorrectlyFinished());
+            UNIT_ASSERT(result);
+            UNIT_ASSERT_VALUES_EQUAL(result->num_rows(), 1);
+            UNIT_ASSERT(CheckIntValues(result->GetColumnByName("100"), { 60 }));
+        });
 }
 
 // One portion contains 60 rows but only one dictionary value.
@@ -2781,6 +2922,49 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
         }
     };
 
+    Y_UNIT_TEST(ForcedCompactionWaitsForMediatorTime) {
+        TForcedCompactionTest t("tiling++");
+        t.DisableBackground(TForcedCompactionTest::EBackground::Compaction);
+        t.WriteOverlappingBatches(2);
+        t.AlterSchema();
+        TBlockEvents<TEvMediatorTimecast::TEvSubscribeReadStepResult> coordinatorReplies(t.Runtime);
+        t.Reboot();
+        t.Runtime.WaitFor("blocked coordinator reply", [&] {
+            return !coordinatorReplies.empty();
+        }, TDuration::Seconds(10));
+
+        t.EnableBackground(TForcedCompactionTest::EBackground::Compaction);
+        t.SendCompact(1, true);
+        t.AssertNoReply("forced compaction waits for mediator time");
+        UNIT_ASSERT_VALUES_EQUAL(t.Controller->GetCompactionStartedCounter().Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(t.Controller->GetTTLStartedCounter().Val(), 0);
+
+        TBlockEvents<NColumnShard::TEvPrivate::TEvPeriodicWakeup> periodicWakeups(t.Runtime);
+        coordinatorReplies.Unblock();
+        t.Runtime.WaitFor("mediator readiness starts maintenance", [&] {
+            return t.Controller->GetCompactionStartedCounter().Val() || t.Controller->GetTTLStartedCounter().Val();
+        }, TDuration::Seconds(10));
+        periodicWakeups.Stop().Unblock();
+        UNIT_ASSERT_VALUES_EQUAL(t.WaitResult(), TForcedCompactionTest::TResult::OK);
+        t.AssertVersionsOnReply({ 2 });
+    }
+
+    Y_UNIT_TEST(ForcedCompactionWaitsForPortionsToLoad) {
+        TForcedCompactionTest t("tiling++");
+        t.DisableBackground(TForcedCompactionTest::EBackground::Compaction);
+        t.WriteOverlappingBatches(2);
+        t.Runtime.GetAppData().ColumnShardConfig.MutableDeferredPortionLoadingSettings()->SetEnabled(true);
+        t.Controller->SetPortionBatchesLimit(0);
+        t.Reboot();
+
+        t.SendCompact(1, false);
+        t.AssertNoReply("unloaded portions can still need compaction");
+
+        t.EnableBackground(TForcedCompactionTest::EBackground::Compaction);
+        t.Controller->SetPortionBatchesLimit(std::nullopt);
+        UNIT_ASSERT_VALUES_EQUAL(t.WaitResult(), TForcedCompactionTest::TResult::OK);
+    }
+
     Y_UNIT_TEST(ForcedCompactionColumnStoreRejected) {
         // Forced compaction (ALTER TABLE ... COMPACT) is not supported for tables that belong to a column
         // store: the shard answers NOT_NEEDED even though the request is well-formed.
@@ -3240,6 +3424,11 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
         for (const TString reader : { "SIMPLE", "TRIVIAL" }) {
             TestSysViewScanResumedByCursorDesc(reader);
         }
+    }
+
+    Y_UNIT_TEST(DeduplicationInSSATrivialReader) {
+        TestDeduplicationInSSA("TRIVIAL");
+        TestDictionaryDistinctWithSSADeduplication("TRIVIAL");
     }
 
     Y_UNIT_TEST(DictionaryDistinctResumedByCursor) {

@@ -271,7 +271,7 @@ namespace NTabletFlatExecutor {
 
                 NTable::TLoader loader(std::move(environment), std::move(parts));
 
-                auto fetch = loader.Run({.PreloadIndex = false, .PreloadData = false});
+                auto fetch = loader.Run({.PreloadIndex = false, .PreloadData = false, .PreferBTreeIndex = true});
                 Y_ENSURE(!fetch, "Just written part needs to load page collection pages");
 
                 result->Parts.push_back(loader.Result());

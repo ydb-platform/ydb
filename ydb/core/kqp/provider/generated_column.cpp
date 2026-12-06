@@ -100,7 +100,7 @@ namespace {
 
 using namespace NNodes;
 
-TExprNode::TPtr CompileText(const TString& sqlText, TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder,
+TExprNode::TPtr CompileTextV1(const TString& sqlText, TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder,
     const IModuleResolver::TPtr& moduleResolver)
 {
     auto translationSettings = settingsBuilder.Build(ctx);
@@ -400,11 +400,20 @@ bool EmitOutOfRowError(const TGeneratedFindings& findings, bool readsDataIsSubqu
 
 // Compiles `SELECT <expr> [FROM <source>];` down to the projection lambda and rejects
 // everything that is not a scalar expression over the row
-TExprNode::TPtr CompileScalarExpr(const TString& sqlText, const TDiagnostics& diagnostics, EColumnExpressionKind kind,
+TExprNode::TPtr CompileScalarExpr(const TString& sqlText, ui32 exprTextVersion, const TDiagnostics& diagnostics, EColumnExpressionKind kind,
     TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder,
     const IModuleResolver::TPtr& moduleResolver)
 {
-    auto queryGraph = CompileText(sqlText, ctx, settingsBuilder, moduleResolver);
+    TExprNode::TPtr queryGraph;
+    switch (exprTextVersion) {
+        case 1:
+            queryGraph = CompileTextV1(sqlText, ctx, settingsBuilder, moduleResolver);
+            break;
+        default:
+            ctx.AddError(TIssue(TStringBuilder() << diagnostics.Subject
+                << " has unsupported expression text version " << exprTextVersion));
+            return nullptr;
+    }
     if (!queryGraph) {
         ctx.AddError(TIssue(diagnostics.CompileFailure));
         return nullptr;
@@ -467,7 +476,7 @@ TMaybe<TVector<TExprNode::TPtr>> SplitBatchProjection(const TExprNode::TPtr& bat
     return lambdas;
 }
 
-TMaybe<TVector<TExprNode::TPtr>> CompileExpressionBatch(const TString& sqlText, TConstArrayRef<TString> columnNames,
+TMaybe<TVector<TExprNode::TPtr>> CompileExpressionBatch(const TString& sqlText, ui32 exprTextVersion, TConstArrayRef<TString> columnNames,
     EColumnExpressionKind kind, TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder,
     const IModuleResolver::TPtr& moduleResolver)
 {
@@ -476,7 +485,8 @@ TMaybe<TVector<TExprNode::TPtr>> CompileExpressionBatch(const TString& sqlText, 
         return Nothing();
     }
 
-    auto batchLambda = CompileScalarExpr(sqlText, CompilationDiagnostics(kind, columnNames), kind, ctx, settingsBuilder, moduleResolver);
+    auto batchLambda = CompileScalarExpr(sqlText, exprTextVersion, CompilationDiagnostics(kind, columnNames), kind,
+        ctx, settingsBuilder, moduleResolver);
     if (!batchLambda) {
         return Nothing();
     }
@@ -520,17 +530,18 @@ bool ValidateDefaultColumnReferences(const TExprNode& lambda, const TString& col
 
 }   // namespace
 
-TExprNode::TPtr CompileGeneratedExpr(const TString& sqlText, const TString& columnName, TExprContext& ctx,
+TExprNode::TPtr CompileGeneratedExpr(const TString& sqlText, ui32 exprTextVersion, const TString& columnName, TExprContext& ctx,
     NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver)
 {
     // The generated envelope reads the table the column belongs to
-    return CompileScalarExpr(sqlText, GeneratedDiagnostics(columnName), EColumnExpressionKind::Generated, ctx, settingsBuilder, moduleResolver);
+    return CompileScalarExpr(sqlText, exprTextVersion, GeneratedDiagnostics(columnName), EColumnExpressionKind::Generated,
+        ctx, settingsBuilder, moduleResolver);
 }
 
-TMaybe<TVector<TExprNode::TPtr>> CompileGeneratedExprs(const TString& sqlText, TConstArrayRef<TString> columnNames,
+TMaybe<TVector<TExprNode::TPtr>> CompileGeneratedExprs(const TString& sqlText, ui32 exprTextVersion, TConstArrayRef<TString> columnNames,
     TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver)
 {
-    return CompileExpressionBatch(sqlText, columnNames, EColumnExpressionKind::Generated, ctx, settingsBuilder, moduleResolver);
+    return CompileExpressionBatch(sqlText, exprTextVersion, columnNames, EColumnExpressionKind::Generated, ctx, settingsBuilder, moduleResolver);
 }
 
 bool CheckDefaultExpressionPragmas(const TStringBuf prefix, const NSQLTranslation::TTranslationSettings& settings,
@@ -600,13 +611,13 @@ bool CheckDefaultExpressionPragmas(const TStringBuf prefix, const NSQLTranslatio
     return false;
 }
 
-TExprNode::TPtr CompileDefaultExpr(const TString& sqlText, const TString& columnName, TExprContext& ctx,
+TExprNode::TPtr CompileDefaultExpr(const TString& sqlText, ui32 exprTextVersion, const TString& columnName, TExprContext& ctx,
     NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver)
 {
     const TDiagnostics diagnostics = DefaultDiagnostics(columnName);
 
     // The DEFAULT envelope has no FROM, so any read at all is a subquery
-    auto lambda = CompileScalarExpr(sqlText, diagnostics, EColumnExpressionKind::Default, ctx, settingsBuilder, moduleResolver);
+    auto lambda = CompileScalarExpr(sqlText, exprTextVersion, diagnostics, EColumnExpressionKind::Default, ctx, settingsBuilder, moduleResolver);
     if (!lambda) {
         return nullptr;
     }
@@ -619,10 +630,10 @@ TExprNode::TPtr CompileDefaultExpr(const TString& sqlText, const TString& column
     return lambda;
 }
 
-TMaybe<TVector<TExprNode::TPtr>> CompileDefaultExprs(const TString& sqlText, TConstArrayRef<TString> columnNames,
+TMaybe<TVector<TExprNode::TPtr>> CompileDefaultExprs(const TString& sqlText, ui32 exprTextVersion, TConstArrayRef<TString> columnNames,
     TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver)
 {
-    auto lambdas = CompileExpressionBatch(sqlText, columnNames, EColumnExpressionKind::Default, ctx, settingsBuilder, moduleResolver);
+    auto lambdas = CompileExpressionBatch(sqlText, exprTextVersion, columnNames, EColumnExpressionKind::Default, ctx, settingsBuilder, moduleResolver);
     if (!lambdas) {
         return Nothing();
     }

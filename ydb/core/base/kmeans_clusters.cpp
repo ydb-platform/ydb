@@ -405,7 +405,7 @@ public:
     }
 
     void FindClusters(const TStringBuf embedding, std::vector<std::pair<ui32, double>>& clusters, size_t n, double skipRatio) override {
-        FindClustersImpl((ui32)Clusters.size(), [&](ui32 n) { return Clusters.at(n); }, embedding, clusters, n, skipRatio);
+        FindClustersImpl((ui32)Clusters.size(), [&](ui32 n) -> TStringBuf { return Clusters.at(n); }, embedding, clusters, n, skipRatio);
     }
 
     void FindClusters(TConstArrayRef<TStringBuf> centroids, const TStringBuf embedding, std::vector<std::pair<ui32, double>>& clusters, size_t n, double skipRatio) override {

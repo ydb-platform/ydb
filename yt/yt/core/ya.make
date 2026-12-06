@@ -153,6 +153,7 @@ SRCS(
     misc/fair_share_hierarchical_queue.cpp
     misc/jitter.cpp
     misc/linear_probe.cpp
+    misc/mex_set.cpp
     misc/relaxed_mpsc_queue.cpp
     misc/parser_helpers.cpp
     misc/pattern_formatter.cpp

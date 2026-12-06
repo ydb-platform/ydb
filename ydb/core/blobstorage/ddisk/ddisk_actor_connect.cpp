@@ -13,11 +13,10 @@ namespace NKikimr::NDDisk {
         return TConnectionToken::Make(
             connectionIndex,
             connection.TokenSequenceNo,
-            static_cast<ui32>(connection.TabletId),
             static_cast<ui16>(BaseInfo.PDiskActorID.NodeId()),
             static_cast<ui16>(BaseInfo.PDiskId),
             static_cast<ui16>(BaseInfo.VDiskSlotId),
-            static_cast<ui8>(RandomNumber<ui32>())
+            RandomNumber<ui64>()
         );
     }
 
@@ -280,7 +279,6 @@ namespace NKikimr::NDDisk {
         reason
             << " claimedConnectionIndex# " << index
             << " claimedSequenceNo# " << static_cast<ui32>(token.GetSequenceNo())
-            << " claimedTabletIdSuffix# " << token.GetTabletIdSuffix()
             << " claimedNodeId# " << token.GetNodeId()
             << " claimedPDiskId# " << token.GetPDiskId()
             << " claimedVSlotId# " << token.GetVSlotId();

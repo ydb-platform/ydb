@@ -1047,6 +1047,249 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
             << " lastPDiskError# " << lastPDiskErrorReason);
     }
 
+    void TestStalePeerSpill(bool failAllocation) {
+        TTestActorRuntime runtime(1, false);
+        TRealPDiskTestConfig config;
+        config.ChunkSize = 256_KB;
+        config.SyncLogMaxMemAmount = 128_KB;
+        config.SyncLogMaxDiskAmount = 2 * config.ChunkSize;
+        config.AdvanceEntryPointTimeout = TDuration::Hours(1);
+        config.RecoveryLogCutterFirstDuration = TDuration::Hours(1);
+        config.RecoveryLogCutterRegularDuration = TDuration::Hours(1);
+        auto storage = SetupRealPDiskAndRealVDisk(runtime, TBlobStorageGroupType::ErasureMirror3of4, config);
+        const auto target = storage.Info->GetVDiskId(0);
+        const auto targetActor = storage.Info->GetActorId(0);
+        const auto edge = storage.Edge;
+        UNIT_ASSERT(WaitVDiskReady(runtime, targetActor, target, edge));
+
+        TActorId syncLog, keeper;
+        NPDisk::TOwner owner = 0;
+        NPDisk::TOwnerRound ownerRound = 0;
+        ui64 chunkWriteBytes = 0;
+        ui64 reportedFirstLsn = 0;
+        auto observeLog = [&](const NPDisk::TEvLog& msg) {
+            if (msg.Signature.GetUnmasked() == TLogSignature::SignatureGC) {
+                owner = msg.Owner;
+                ownerRound = msg.OwnerRound;
+            }
+        };
+        auto observer = runtime.AddObserver([&](IEventHandle::TPtr& ev) {
+            switch (ev->GetTypeRewrite()) {
+                case TEvBlobStorage::EvSyncLogPut:
+                    if (!syncLog) {
+                        syncLog = ev->GetRecipientRewrite();
+                    } else if (!keeper && ev->GetRecipientRewrite() != syncLog) {
+                        keeper = ev->GetRecipientRewrite();
+                    }
+                    break;
+                case TEvBlobStorage::EvLog:
+                    observeLog(*ev->Get<NPDisk::TEvLog>());
+                    break;
+                case TEvBlobStorage::EvMultiLog:
+                    for (const auto& item : ev->Get<NPDisk::TEvMultiLog>()->Logs) {
+                        observeLog(*item.Event);
+                    }
+                    break;
+                case TEvBlobStorage::EvChunkWrite: {
+                    const auto* msg = ev->Get<NPDisk::TEvChunkWrite>();
+                    if (msg->Owner == owner && msg->WriteSource == TWriteSource::SyncLogCommitterWrite) {
+                        chunkWriteBytes += msg->PartsPtr->ByteSize();
+                    }
+                    break;
+                }
+                case TEvBlobStorage::EvVDiskCutLog: {
+                    const auto* msg = ev->Get<TEvVDiskCutLog>();
+                    if (ev->Sender == keeper && msg->Component == TEvVDiskCutLog::SyncLog) {
+                        reportedFirstLsn = msg->LastKeepLsn;
+                    }
+                    break;
+                }
+            }
+        });
+
+        ui32 step = 0, collectCounter = 0;
+        auto collect = [&](ui32 count) {
+            TVector<TLogoBlobID> ids;
+            for (ui32 i = 0; i < count; ++i) {
+                ids.emplace_back(42, 1, ++step, 0, 1, 0);
+            }
+            runtime.Send(new IEventHandle(storage.PutQueue, edge, new TEvBlobStorage::TEvVCollectGarbage(
+                42, 1, ++collectCounter, 0, false, 0, 0, false, &ids, nullptr, target, TInstant::Max())), NodeIndex);
+            auto result = runtime.GrabEdgeEvent<TEvBlobStorage::TEvVCollectGarbageResult>(edge, TDuration::Seconds(120));
+            UNIT_ASSERT(result);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrProto::OK);
+        };
+
+        collect(1);
+        UNIT_ASSERT(PumpUntil(runtime, [&] { return syncLog && keeper; }, 200, TDuration::MilliSeconds(10)));
+        // RunSyncer is disabled so the test can control each neighbor's requests.
+        runtime.Send(new IEventHandle(syncLog, edge, new NSyncLog::TEvSyncLogDbBirthLsn(0)), NodeIndex);
+
+        TVector<TSyncState> peers(storage.Info->GetTotalVDisksNum());
+        auto read = [&](ui32 peer) {
+            runtime.Send(new IEventHandle(targetActor, edge, new TEvBlobStorage::TEvVSync(
+                peers[peer], storage.Info->GetVDiskId(peer), target)), NodeIndex);
+            auto result = runtime.GrabEdgeEvent<TEvBlobStorage::TEvVSyncResult>(edge, TDuration::Seconds(120));
+            UNIT_ASSERT(result);
+            const auto& record = result->Get()->Record;
+            peers[peer] = SyncStateFromSyncState(record.GetNewSyncState());
+            return record.GetStatus();
+        };
+        auto catchUp = [&](ui32 peer) {
+            // The request receiving ALREADY confirms the last successful read to the server.
+            for (ui32 attempt = 0; attempt < 10; ++attempt) {
+                const auto status = read(peer);
+                if (status == NKikimrProto::ALREADY) {
+                    return;
+                }
+                UNIT_ASSERT_C(status == NKikimrProto::RESTART || status == NKikimrProto::OK,
+                    "peer# " << peer << " status# " << NKikimrProto::EReplyStatus_Name(status));
+            }
+            UNIT_FAIL("peer did not catch up# " << peer);
+        };
+        for (ui32 peer = 1; peer < peers.size(); ++peer) {
+            catchUp(peer);
+        }
+
+        const ui64 laggingLsn = peers[1].SyncedLsn;
+        auto acknowledge = [&] {
+            for (ui32 peer = 2; peer < peers.size(); ++peer) {
+                const auto before = peers[peer].SyncedLsn;
+                catchUp(peer);
+                UNIT_ASSERT_GT(peers[peer].SyncedLsn, before);
+            }
+        };
+        auto writeAndAcknowledge = [&] {
+            collect(2048);
+            acknowledge();
+        };
+        auto snapshot = [&] {
+            runtime.Send(new IEventHandle(keeper, edge, new NSyncLog::TEvSyncLogSnapshot()), NodeIndex);
+            auto result = runtime.GrabEdgeEvent<NSyncLog::TEvSyncLogSnapshotResult>(edge, TDuration::Seconds(5));
+            UNIT_ASSERT(result);
+            return result->Get()->SnapshotPtr;
+        };
+        auto cut = [&] {
+            UNIT_ASSERT(owner && ownerRound);
+            const ui64 freeUpTo = peers[2].SyncedLsn + 1;
+            runtime.Send(new IEventHandle(syncLog, edge,
+                new NPDisk::TEvCutLog(owner, ownerRound, freeUpTo, 0, 0, 0, 0)), NodeIndex);
+            UNIT_ASSERT_C(PumpUntil(runtime, [&] { return reportedFirstLsn >= freeUpTo; },
+                1000, TDuration::MilliSeconds(10)), "cut# " << freeUpTo << " reported# " << reportedFirstLsn);
+        };
+        for (ui32 i = 0; i < 96 && snapshot()->LogStartLsn <= laggingLsn + 1; ++i) {
+            writeAndAcknowledge();
+            cut();
+        }
+        {
+            const auto snap = snapshot();
+            UNIT_ASSERT_C(snap->LogStartLsn > laggingLsn + 1, "lagging# " << laggingLsn
+                << " logStart# " << snap->LogStartLsn << " writeBytes# " << chunkWriteBytes
+                << " footprint# " << GetSyncLogFootprint(snap).ToString());
+        }
+        UNIT_ASSERT_GT(chunkWriteBytes, 0u);
+        if (!failAllocation) {
+            const ui64 before = chunkWriteBytes;
+            // Each 2,048-record batch occupies about 80 KiB. Together they exceed the 128 KiB
+            // memory limit, but the live peers acknowledge the first before the second arrives.
+            writeAndAcknowledge();
+            const ui64 firstBatchEnd = peers[2].SyncedLsn;
+            writeAndAcknowledge();
+            UNIT_ASSERT_C(PumpUntil(runtime, [&] { return snapshot()->LogStartLsn > firstBatchEnd; },
+                200, TDuration::MilliSeconds(10)), "memory pressure did not trim through " << firstBatchEnd
+                << " footprint# " << GetSyncLogFootprint(snapshot()).ToString());
+            UNIT_ASSERT_VALUES_EQUAL(chunkWriteBytes, before);
+            cut();
+            UNIT_ASSERT_VALUES_EQUAL(chunkWriteBytes, before);
+            UNIT_ASSERT_VALUES_EQUAL(read(1), NKikimrProto::NODATA);
+            return;
+        }
+
+        // Commit a partial chunk before the healthy peers acknowledge this batch.
+        const ui64 previousAck = peers[2].SyncedLsn;
+        collect(4096);
+        UNIT_ASSERT(PumpUntil(runtime, [&] {
+            const auto snap = snapshot();
+            return !snap->DiskSnapPtr->Empty() && snap->DiskSnapPtr->GetLastLsn() > previousAck;
+        }, 200, TDuration::MilliSeconds(10)));
+        acknowledge();
+        auto beforeTrim = snapshot();
+        UNIT_ASSERT(!beforeTrim->DiskSnapPtr->Empty());
+        UNIT_ASSERT_GT(beforeTrim->DiskSnapPtr->LastChunkFreePagesNum(), 0u);
+        const ui32 oldChunk = beforeTrim->DiskSnapPtr->LastChunkIdx();
+        const ui64 oldLastLsn = beforeTrim->DiskSnapPtr->GetLastLsn();
+        UNIT_ASSERT_LE(oldLastLsn, peers[2].SyncedLsn);
+
+        NPDisk::TEvChunkWrite::TPtr allocation;
+        auto holdWrite = runtime.AddObserver<NPDisk::TEvChunkWrite>([&](NPDisk::TEvChunkWrite::TPtr& ev) {
+            if (ev->Get()->Owner == owner && ev->Get()->WriteSource == TWriteSource::SyncLogCommitterWrite) {
+                UNIT_ASSERT_VALUES_EQUAL(ev->Get()->ChunkIdx, 0u);
+                allocation = ev;
+            }
+        });
+        // The acknowledged disk chunks can be trimmed, but this unacknowledged batch must spill.
+        collect(8192);
+        UNIT_ASSERT(PumpUntil(runtime, [&] { return bool(allocation); }, 200, TDuration::MilliSeconds(10)));
+        holdWrite.Remove();
+        const auto afterTrim = snapshot();
+        UNIT_ASSERT_GT(afterTrim->LogStartLsn, oldLastLsn);
+        UNIT_ASSERT(afterTrim->DiskSnapPtr->Empty());
+
+        bool committed = false;
+        bool deleted = false;
+        auto commit = runtime.AddObserver<NSyncLog::TEvSyncLogCommitDone>([&](NSyncLog::TEvSyncLogCommitDone::TPtr& ev) {
+            if (ev->GetRecipientRewrite() == keeper) {
+                committed = true;
+                deleted |= IsIn(ev->Get()->ChunksDeleted, oldChunk);
+            }
+        });
+        // Fail only the fresh allocation. The disposal commit and owner recovery run against PDisk.
+        runtime.Send(new IEventHandle(allocation->Sender, storage.PDiskServiceId,
+            new NPDisk::TEvChunkWriteResult(NKikimrProto::OUT_OF_SPACE, 0, allocation->Get()->Cookie,
+                0, "test allocation failure")), NodeIndex);
+        UNIT_ASSERT(PumpUntil(runtime, [&] { return committed; }, 200, TDuration::MilliSeconds(10)));
+
+        // Let the last reader release the chunk before reopening the PDisk owner.
+        bool forgotten = false;
+        auto forget = runtime.AddObserver<NPDisk::TEvChunkForgetResult>([&](NPDisk::TEvChunkForgetResult::TPtr& ev) {
+            if (ev->GetRecipientRewrite() == keeper) {
+                UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Status, NKikimrProto::OK);
+                forgotten = true;
+            }
+        });
+        beforeTrim.Reset();
+        if (deleted) {
+            UNIT_ASSERT(PumpUntil(runtime, [&] { return forgotten; }, 200, TDuration::MilliSeconds(10)));
+        }
+        runtime.Send(new IEventHandle(storage.VDiskActors[0], edge, new TEvents::TEvPoisonPill), NodeIndex);
+        UNIT_ASSERT(PumpUntil(runtime, [&] { return !runtime.FindActor(keeper); }, 300, TDuration::MilliSeconds(10)));
+        bool checkedOwner = false;
+        auto init = runtime.AddObserver<NPDisk::TEvYardInitResult>([&](NPDisk::TEvYardInitResult::TPtr& ev) {
+            const auto* msg = ev->Get();
+            if (msg->Status == NKikimrProto::OK && msg->PDiskParams->Owner == owner) {
+                UNIT_ASSERT(!IsIn(msg->OwnedChunks, oldChunk));
+                checkedOwner = true;
+            }
+        });
+        auto vdiskConfig = MakeTestVDiskConfig(storage.AllVDiskKinds, storage.Info, storage.PDiskServiceId,
+            0, ownerRound + 1, config);
+        const TActorId front = runtime.Register(CreateVDisk(vdiskConfig, storage.Info,
+            storage.Counters->GetSubgroup("subsystem", "vdisk")->GetSubgroup("slot", "0")),
+            NodeIndex, 0, TMailboxType::Revolving);
+        runtime.RegisterService(targetActor, front, NodeIndex);
+        UNIT_ASSERT(WaitVDiskReady(runtime, targetActor, target, edge));
+        UNIT_ASSERT(checkedOwner);
+        UNIT_ASSERT(deleted);
+    }
+
+    Y_UNIT_TEST(AlreadyStalePeerDoesNotForceSyncLogChunkWrites) {
+        TestStalePeerSpill(false);
+    }
+
+    Y_UNIT_TEST(PreSpillTrimReclaimsChunksAfterOutOfSpace) {
+        TestStalePeerSpill(true);
+    }
+
     void TestCutLogAppendsDoNotFragmentDiskIndex(ui64 syncLogMaxMemAmount,
             bool requireNoMemoryOverflow, const TString& pdiskPathSuffix) {
         /*

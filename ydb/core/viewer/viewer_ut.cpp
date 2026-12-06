@@ -4709,6 +4709,27 @@ Y_UNIT_TEST_SUITE(Viewer) {
                 ev.Reset();
             }
         });
+        bool pool1Bridged = true;
+        bool reportPoolMode = true;
+        bool inlinePeersRemoved = false;
+        bool proxyPeersRemoved = false;
+        THashSet<ui32> pool2Groups{8};
+        auto isPoolBridged = [&](ui64 poolId) { return poolId == 1 && pool1Bridged; };
+        auto poolsObserver = runtime.AddObserver<NSysView::TEvSysView::TEvGetStoragePoolsResponse>([&](auto& ev) {
+            if (dynamic_cast<TStorageGroups*>(runtime.FindActor(ev->GetRecipientRewrite()))) {
+                auto& record = ev->Get()->Record;
+                record.ClearEntries();
+                for (ui64 poolId : {1, 2}) {
+                    auto* pool = record.AddEntries();
+                    pool->MutableKey()->SetBoxId(1);
+                    pool->MutableKey()->SetStoragePoolId(poolId);
+                    pool->MutableInfo()->SetName(TStringBuilder() << "pool" << poolId);
+                    if (reportPoolMode) {
+                        pool->MutableInfo()->SetBridgeMode(isPoolBridged(poolId));
+                    }
+                }
+            }
+        });
         auto groupsObserver = runtime.AddObserver<NSysView::TEvSysView::TEvGetGroupsResponse>([&](auto& ev) {
             if (!dynamic_cast<TStorageGroups*>(runtime.FindActor(ev->GetRecipientRewrite()))) {
                 return;
@@ -4717,9 +4738,14 @@ Y_UNIT_TEST_SUITE(Viewer) {
             record.ClearEntries();
             // Inline group 1 with parts 2/3; separate proxy 4 with parts 5/6/7; ordinary group 8.
             for (ui32 id = 1; id <= 8; ++id) {
+                if ((inlinePeersRemoved && (id == 2 || id == 3)) || (proxyPeersRemoved && (id == 5 || id == 7))) {
+                    continue;
+                }
                 auto* entry = record.AddEntries();
                 entry->MutableKey()->SetGroupId(id);
                 auto* info = entry->MutableInfo();
+                info->SetBoxId(1);
+                info->SetStoragePoolId(pool2Groups.contains(id) ? 2 : 1);
                 info->SetErasureSpeciesV2("none");
                 if (id <= 3) {
                     info->SetBridgePileId(id);
@@ -4734,6 +4760,9 @@ Y_UNIT_TEST_SUITE(Viewer) {
                 } else if (id >= 5 && id <= 7) {
                     info->SetBridgePileId(id - 4);
                     info->SetProxyGroupId(4);
+                }
+                if (!isPoolBridged(info->GetStoragePoolId())) {
+                    info->SetBridgeSyncStatus(NKikimrBridge::NOT_REQUIRED);
                 }
             }
         });
@@ -4757,20 +4786,23 @@ Y_UNIT_TEST_SUITE(Viewer) {
             UNIT_ASSERT(!row.Has("BridgeMode"));
             UNIT_ASSERT(!row.Has("BridgeGroups"));
         }
-        runtime.GetAppData().BridgeModeEnabled = true;
-        for (bool reverse : {false, true}) {
-            const auto sorted = get(reverse ? "?sort=-BridgeMode" : "?sort=BridgeMode");
-            UNIT_ASSERT(!sorted.Has("NeedSort"));
-            const auto& rows = sorted["StorageGroups"].GetArray();
-            UNIT_ASSERT_VALUES_EQUAL(rows.size(), 8);
-            const size_t ordinaryIndex = reverse ? rows.size() - 1 : 0;
-            for (size_t i = 0; i < rows.size(); ++i) {
-                const bool bridged = i != ordinaryIndex;
-                UNIT_ASSERT(rows[i].Has("BridgeMode"));
-                UNIT_ASSERT_VALUES_EQUAL(rows[i]["BridgeMode"].GetBoolean(), bridged);
-                UNIT_ASSERT_VALUES_EQUAL(rows[i]["GroupId"].GetString() != "8", bridged);
+        auto checkModeOrder = [&](const THashSet<TString>& ordinaryIds, size_t numGroups) {
+            for (bool reverse : {false, true}) {
+                const auto sorted = get(reverse ? "?sort=-BridgeMode" : "?sort=BridgeMode");
+                UNIT_ASSERT(!sorted.Has("NeedSort"));
+                const auto& rows = sorted["StorageGroups"].GetArray();
+                UNIT_ASSERT_VALUES_EQUAL(rows.size(), numGroups);
+                for (size_t i = 0; i < rows.size(); ++i) {
+                    const auto& row = rows[i];
+                    const bool bridged = !ordinaryIds.contains(row["GroupId"].GetString());
+                    UNIT_ASSERT(row.Has("BridgeMode"));
+                    UNIT_ASSERT_VALUES_EQUAL(row["BridgeMode"].GetBoolean(), bridged);
+                    UNIT_ASSERT_VALUES_EQUAL(bridged, reverse ? i < numGroups - ordinaryIds.size() : i >= ordinaryIds.size());
+                }
             }
-        }
+        };
+        runtime.GetAppData().BridgeModeEnabled = true;
+        checkModeOrder({"8"}, 8);
         for (ui32 id = 1; id <= 8; ++id) {
             const auto json = get(TStringBuilder() << "?group_id=" << id << "&fields_required=BridgeMode,BridgeGroups,PileName");
             const auto& rows = json["StorageGroups"].GetArray();
@@ -4796,6 +4828,59 @@ Y_UNIT_TEST_SUITE(Viewer) {
             }
             UNIT_ASSERT(peers == expected);
         }
+
+        const TStringBuf inlineGroup = "?group_id=1&fields_required=BridgeMode,BridgeGroups,PileName,BridgeSyncStatus";
+        pool1Bridged = false;
+        const auto dropping = get(inlineGroup);
+        const auto& inlineRow = dropping["StorageGroups"].GetArray().at(0);
+        UNIT_ASSERT(inlineRow["BridgeMode"].GetBoolean());
+        UNIT_ASSERT_VALUES_EQUAL(inlineRow["BridgeGroups"].GetArray().size(), 2);
+
+        proxyPeersRemoved = true;
+        checkModeOrder({"4", "6", "8"}, 6);
+        const auto proxy = get("?group_id=4&fields_required=BridgeMode,BridgeGroups");
+        const auto& proxyRow = proxy["StorageGroups"].GetArray().at(0);
+        UNIT_ASSERT(proxyRow.Has("BridgeMode"));
+        UNIT_ASSERT(!proxyRow["BridgeMode"].GetBoolean());
+        const auto& links = proxyRow["BridgeGroups"].GetArray();
+        UNIT_ASSERT_VALUES_EQUAL(links.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(links[0]["GroupId"].GetString(), "6");
+        UNIT_ASSERT_VALUES_EQUAL(links[0]["PileName"].GetString(), "pile1");
+
+        inlinePeersRemoved = true;
+        const auto settled = get(inlineGroup);
+        const auto& retained = settled["StorageGroups"].GetArray().at(0);
+        UNIT_ASSERT(retained.Has("BridgeMode"));
+        UNIT_ASSERT(!retained["BridgeMode"].GetBoolean());
+        UNIT_ASSERT(retained["BridgeGroups"].GetArray().empty());
+        UNIT_ASSERT_VALUES_EQUAL(retained["PileName"].GetString(), "pile0");
+        UNIT_ASSERT_VALUES_EQUAL(retained["BridgeSyncStatus"].GetString(), "NOT_REQUIRED");
+        checkModeOrder({"1", "4", "6", "8"}, 4);
+
+        pool1Bridged = true;
+        checkModeOrder({"8"}, 4);
+
+        // A proxy and its retained part can belong to different pools after a group move.
+        pool2Groups.insert(4);
+        for (ui32 id : {4, 6}) {
+            const auto json = get(TStringBuilder() << "?group_id=" << id << "&fields_required=BridgeMode,PoolName");
+            const auto& rows = json["StorageGroups"].GetArray();
+            UNIT_ASSERT_VALUES_EQUAL(rows.size(), 1);
+            const auto& row = rows.front();
+            UNIT_ASSERT_VALUES_EQUAL(row["GroupId"].GetString(), ToString(id));
+            UNIT_ASSERT_VALUES_EQUAL(row["PoolName"].GetString(), id == 4 ? "pool2" : "pool1");
+            UNIT_ASSERT(row.Has("BridgeMode"));
+            UNIT_ASSERT_C(!row["BridgeMode"].GetBoolean(), id);
+        }
+        checkModeOrder({"4", "6", "8"}, 4);
+
+        pool2Groups.erase(4);
+        pool2Groups.insert(6);
+        checkModeOrder({"8"}, 4);
+
+        pool1Bridged = false;
+        reportPoolMode = false;
+        checkModeOrder({"8"}, 4);
     }
 
     Y_UNIT_TEST(StorageGroupsBridgeSyncStatusGrouping) {

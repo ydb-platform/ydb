@@ -271,7 +271,9 @@ bool CheckRowUdfArguments(TStringBuf name, TConstArrayRef<TExprNode::TPtr> args)
         // The dictionary overload emits iteration order into the resulting string.
         const auto* type = args.front()->GetTypeAnn().Get();
         if (!type) {
-            return args.front()->IsCallable({"AsList", "AsListMayWarn", "AsListStrict", "List", "EmptyList"});
+            const auto& input = *args.front();
+            return input.IsCallable({"AsList", "AsListMayWarn", "AsListStrict", "List", "EmptyList"})
+                || (input.IsCallable("SqlCall") && input.ChildrenSize() && input.Head().IsAtom("Url.QueryStringToList"));
         }
         type = RemoveOptionalType(type);
         return type && (type->GetKind() == ETypeAnnotationKind::List || type->GetKind() == ETypeAnnotationKind::EmptyList);

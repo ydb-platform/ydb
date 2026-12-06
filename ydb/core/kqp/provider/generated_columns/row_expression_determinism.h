@@ -29,10 +29,22 @@ struct TRowExpressionFinding {
     TString Reason;
 };
 
+// Overloads whose argument type is unknown until scalar annotation.
+class TRowUdfOverloadChecks {
+public:
+    bool Empty() const { return PendingNames.empty(); }
+    bool Defer(const TExprNode& call);
+    void Observe(const TExprNode& call);
+    TRowExpressionFinding Unchecked() const;
+
+private:
+    TNodeOnNodeOwnedMap PendingNames;
+};
+
 // Inspect the original body before annotation or optimization can erase dependencies.
 TRowExpressionFinding AnalyzeRowExpression(const TExprNode& body, const TExprNode& rowArg,
     const TTypeAnnotationContext* types = nullptr,
-    const NKikimr::NMiniKQL::IFunctionRegistry* registry = nullptr);
+    const NKikimr::NMiniKQL::IFunctionRegistry* registry = nullptr, TRowUdfOverloadChecks* deferred = nullptr);
 
 // Check overloads and effects introduced by annotation after the original body has passed.
 TRowExpressionFinding CheckResolvedRowExpression(const TExprNode& body, const TTypeAnnotationContext* types = nullptr,

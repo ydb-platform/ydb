@@ -2321,6 +2321,8 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         CheckGeneratedExpressionsRejected({
             {"ListHead(ListSort(AsList(k, k + 4), ($x) -> ($x % 2)))", "unspecified tie order"},
             {"ListHead(ListTopSort(AsList(k, k + 4), 1ul, ($x) -> ($x % 2)))", "unspecified tie order"},
+            {"CAST(Length(ListHead(ListSort(String::SplitToList(s, ','), ($x) -> (Length($x))))) AS Int32)", "unspecified tie order"},
+            {"CAST(ListHead(ListSort(AsList(CAST(k AS Float), 0.0f))) AS Int32)", "unspecified tie order"},
         }, Stored);
     }
 
@@ -2531,7 +2533,24 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         TTestFixture fixture(makeTable("TestTable", "CAST(k AS Timestamp)"),
             "INSERT INTO TestTable (k) VALUES (42ul);");
         fixture.Check("SELECT k, CAST(g AS Uint64) FROM TestTable;", "[[42u;[42u]]]");
-        fixture.Rejects(makeTable("ImplicitTimestamp", "k"), "explicit CAST");
+        fixture.Rejects(makeTable("ImplicitTimestamp", "k"), "Unsafe timestamp cast restricted from SQL v1");
+    }
+
+    Y_UNIT_TEST_TWIN(GeneratedImplicitUtf8ToStringSurvivesShowCreate, Stored) {
+        TTestFixture fixture(WithGeneratedColumnMode(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL, s Utf8 NOT NULL, opt Utf8,
+                g String NOT NULL GENERATED ALWAYS AS (s) {mode},
+                g_opt String GENERATED ALWAYS AS (opt) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored));
+        const auto ddl = fixture.ShowCreateTable("/Root/TestTable");
+        UNIT_ASSERT_STRING_CONTAINS(ddl, "GENERATED ALWAYS AS (s)");
+        fixture.Exec("DROP TABLE TestTable;");
+        fixture.Exec(ddl);
+        fixture.Exec("INSERT INTO TestTable (k, s, opt) VALUES (1, 'ёж'u, 'oak'u), (2, 'fir'u, NULL);");
+        fixture.Check("SELECT k, g, g_opt FROM TestTable ORDER BY k;", R"([[1;"ёж";["oak"]];[2;"fir";#]])");
     }
 
     Y_UNIT_TEST_TWIN(GeneratedCollectionsFromStringColumns, Stored) {
@@ -2541,6 +2560,10 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 tag_count Uint64 GENERATED ALWAYS AS (
                     ListLength(ListUniqStable(String::SplitToList(tags, ',')))
                 ) {mode},
+                first_tag String GENERATED ALWAYS AS (ListHead(ListSort(String::SplitToList(tags, ',')))) {mode},
+                rebuilt String GENERATED ALWAYS AS (Url::BuildQueryString(Url::QueryStringToList(query_string))) {mode},
+                selected String GENERATED ALWAYS AS (Url::BuildQueryString(IF(k == 1,
+                    Url::QueryStringToList(query_string), AsList(AsTuple('tag', tags))))) {mode},
                 medium String GENERATED ALWAYS AS (
                     ListHead(DictLookup(Url::QueryStringToDict(query_string), 'utm_medium'))
                 ) {mode},
@@ -2549,11 +2572,14 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         )", Stored);
         TTestFixture fixture(ddl, R"(
             INSERT INTO TestTable (k, tags, query_string) VALUES
-                (1, 'blue,green,blue', 'utm_medium=email&campaign=spring'),
+                (1, 'green,blue,blue', 'utm_medium=email&campaign=spring&utm_medium=print'),
                 (2, 'red', 'campaign=summer');
         )");
         fixture.Check("SELECT k, tag_count, medium FROM TestTable ORDER BY k;",
             R"([[1;[2u];["email"]];[2;[1u];#]])");
+        fixture.Check("SELECT first_tag, rebuilt, selected FROM TestTable ORDER BY k;",
+            R"([[["blue"];["utm_medium=email&campaign=spring&utm_medium=print"];["utm_medium=email&campaign=spring&utm_medium=print"]];
+                [["red"];["campaign=summer"];["tag=red"]]])");
     }
 
     Y_UNIT_TEST_TWIN(GeneratedListOperationsRequireOrder, Stored) {
@@ -2877,6 +2903,19 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                     Url::QueryStringToDict(COALESCE(s, ''))
                 )) AS Int32)
             )", "determinism contract for UDF Url.BuildQueryString"},
+            {R"(
+                (($unused) -> (0))(Url::BuildQueryString(Url::QueryStringToDict(COALESCE(s, ''))))
+            )", "determinism contract for UDF Url.BuildQueryString"},
+            {R"(
+                (($text) -> {
+                    $encode = ($pairs) -> (Url::BuildQueryString($pairs));
+                    RETURN CAST(Length($encode(Url::QueryStringToList($text))) AS Int32)
+                        + (($unused) -> (0))($encode(Url::QueryStringToDict($text)));
+                })(COALESCE(s, ''))
+            )", "determinism contract for UDF Url.BuildQueryString"},
+            {R"(
+                CAST(Length(Url::BuildQueryString(Url::QueryStringToList(CAST(RandomNumber(k) AS String)))) AS Int32)
+            )", "non-repeatable operation: RandomNumber"},
         }, Stored);
     }
 

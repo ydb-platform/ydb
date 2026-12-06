@@ -81,6 +81,17 @@ Y_UNIT_TEST_SUITE(GeneratedColumnCompiler) {
         UNIT_ASSERT_STRING_CONTAINS(issues, "UDF resolver and user data storage");
     }
 
+    Y_UNIT_TEST_F(LambdaExpansionUsesTheColumnTransformBudget, TFixture) {
+        Ctx.RepeatTransformLimit = 1;
+        Ctx.RepeatTransformCounter = 17;
+        UNIT_ASSERT(!ValidateGeneratedColumn({"g", "(($x) -> { RETURN $x; })(lhs)"}, Sql, Validation, Ctx));
+        const auto issues = Ctx.IssueManager.GetIssues().ToString();
+        UNIT_ASSERT_STRING_CONTAINS(issues, "Validating generated column g");
+        UNIT_ASSERT_STRING_CONTAINS(issues, "too much iterations");
+        UNIT_ASSERT_STRING_CONTAINS(issues, "Expanding lambdas in the generated expression");
+        UNIT_ASSERT_VALUES_EQUAL(Ctx.RepeatTransformCounter, 17u);
+    }
+
     Y_UNIT_TEST_F(MissingFileStorageProducesAColumnIssueInsideTypeOf, TFixture) {
         UNIT_ASSERT(!ValidateGeneratedColumn({"g", "FormatType(TypeOf(FileContent('input')))"}, Sql, Validation, Ctx));
         UNIT_ASSERT_STRING_CONTAINS(Ctx.IssueManager.GetIssues().ToString(), "user data storage");
@@ -116,6 +127,21 @@ Y_UNIT_TEST_SUITE(GeneratedColumnCompiler) {
         const auto* stringType = Ctx.MakeType<TDataExprType>(EDataSlot::String);
         UNIT_ASSERT(!ValidateGeneratedColumn({"g", "lhs", stringType}, Sql, Validation, Ctx));
         UNIT_ASSERT_STRING_CONTAINS(Ctx.IssueManager.GetIssues().ToString(), "type mismatch");
+    }
+
+    Y_UNIT_TEST_F(ImplicitWideningPreservesTheOriginalProjection, TFixture) {
+        const auto* longType = Ctx.MakeType<TDataExprType>(EDataSlot::Int64);
+        const auto checked = ValidateGeneratedColumn({"g", "lhs", longType}, Sql, Validation, Ctx);
+        UNIT_ASSERT_C(checked, Ctx.IssueManager.GetIssues().ToString());
+        UNIT_ASSERT(checked->Lambda->Tail().IsCallable("Member"));
+        UNIT_ASSERT(checked->Lambda->GetTypeAnn().Get() == IntType);
+    }
+
+    Y_UNIT_TEST_F(IdentityTopSortAcceptsNullableUtf8Items, TFixture) {
+        const auto checked = ValidateGeneratedColumn({"g", R"(
+            ListTopSort(AsList(Just('a'u), IF(lhs == rhs, Just('b'u), Nothing(OptionalType(Utf8)))), 1ul)
+        )"}, Sql, Validation, Ctx);
+        UNIT_ASSERT_C(checked, Ctx.IssueManager.GetIssues().ToString());
     }
 
     Y_UNIT_TEST_F(StoredExpressionsSkipValidationAndKeepProjectionOrder, TFixture) {

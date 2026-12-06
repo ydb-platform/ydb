@@ -24,10 +24,16 @@ const TTypeAnnotationNode* InternColumnType(const TTypeAnnotationNode& type, TEx
     return NCommon::ParseTypeFromYson(NCommon::TypeToYsonNode(&type), ctx);
 }
 
-TAutoPtr<IGraphTransformer> MakeColumnCallableAnnotator(const TGeneratedColumnValidation& validation) {
+TAutoPtr<IGraphTransformer> MakeColumnCallableAnnotator(const TGeneratedColumnValidation& validation, TRowUdfOverloadChecks* deferred) {
     auto& types = validation.Types;
     auto factory = NKikimr::NKqp::CreateKqpTypeAnnCallableFactory(types, validation.DisablePgCompatibility);
     auto inner = factory ? factory() : CreateExtCallableTypeAnnotationTransformer(types, /*instantOnly=*/true);
+    if (deferred && !deferred->Empty()) {
+        inner = CreateFunctorTransformer([annotator = inner, deferred](const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {
+            deferred->Observe(*input);
+            return annotator->Transform(input, output, ctx);
+        }).Release();
+    }
     if (types.UdfResolver && types.UserDataStorage) {
         return inner;
     }
@@ -46,7 +52,19 @@ TAutoPtr<IGraphTransformer> MakeColumnCallableAnnotator(const TGeneratedColumnVa
     }).Release();
 }
 
-bool AnnotateGeneratedColumn(TExprNode::TPtr& lambda, const TGeneratedColumnValidation& validation, TExprContext& ctx) {
+bool ExpandGeneratedColumnLambdas(TExprNode::TPtr& lambda, TTypeAnnotationContext& types, TExprContext& ctx) {
+    TIssueScopeGuard scope(ctx.IssueManager, [&] {
+        return MakeIntrusive<TIssue>(ctx.GetPosition(lambda->Pos()), "Expanding lambdas in the generated expression");
+    });
+    auto expand = CreateFunctorTransformer([&types](const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {
+        return ExpandApply(input, output, ctx, types);
+    });
+    return InstantTransform(*expand, lambda, ctx) == IGraphTransformer::TStatus::Ok;
+}
+
+bool AnnotateGeneratedColumn(TExprNode::TPtr& lambda, const TGeneratedColumnValidation& validation, TExprContext& ctx,
+    TRowUdfOverloadChecks* deferred = nullptr)
+{
     // A row lambda has no provider I/O or query-level expression evaluation stages.
     // Run lambda expansion and scalar annotation with their own traversal state.
     const auto steps = ctx.Step;
@@ -68,14 +86,14 @@ bool AnnotateGeneratedColumn(TExprNode::TPtr& lambda, const TGeneratedColumnVali
 
     // Expanding a nested lambda can replace the outer row argument.
     // Bind the schema to the expanded lambda before annotating its body.
-    if (ExpandApplyNoRepeat(lambda, lambda, ctx, validation.Types) != IGraphTransformer::TStatus::Ok) {
+    if (!ExpandGeneratedColumnLambdas(lambda, validation.Types, ctx)) {
         return false;
     }
     const auto* row = InternColumnType(validation.RowType, ctx);
     if (!row || !UpdateLambdaAllArgumentsTypes(lambda, {row}, ctx)) {
         return false;
     }
-    auto annotator = CreateTypeAnnotationTransformer(MakeColumnCallableAnnotator(validation), validation.Types);
+    auto annotator = CreateTypeAnnotationTransformer(MakeColumnCallableAnnotator(validation, deferred), validation.Types);
     return InstantTransform(*annotator, lambda, ctx) == IGraphTransformer::TStatus::Ok;
 }
 
@@ -100,7 +118,9 @@ bool CheckGeneratedColumnDependencies(const TString& name, const THashSet<TStrin
     return true;
 }
 
-bool CheckGeneratedColumnType(const TGeneratedColumnDefinition& column, const TExprNode& lambda, TExprContext& ctx) {
+bool CheckGeneratedColumnType(const TGeneratedColumnDefinition& column, const TExprNode& lambda,
+    const TGeneratedColumnValidation& validation, TExprContext& ctx)
+{
     if (!column.DeclaredType) {
         return true;
     }
@@ -109,16 +129,36 @@ bool CheckGeneratedColumnType(const TGeneratedColumnDefinition& column, const TE
         return false;
     }
     const auto& declared = *localType;
-    const auto& inferred = *lambda.GetTypeAnn();
-    if (!IsSameAnnotation(RemoveOptionality(declared), RemoveOptionality(inferred))) {
-        ctx.AddError(TIssue(ctx.GetPosition(lambda.Pos()), TStringBuilder() << "Generated column " << column.Name
-            << " expression type mismatch, expected: " << RemoveOptionality(declared) << ", actual: "
-            << RemoveOptionality(inferred) << ". Use an explicit CAST in the generated expression"));
-        return false;
+    const auto* inferred = lambda.GetTypeAnn().Get();
+    const auto& target = RemoveOptionality(declared);
+    const auto& source = RemoveOptionality(*inferred);
+    if (!IsSameAnnotation(target, source)) {
+        auto body = lambda.TailPtr();
+        if (source.GetKind() != target.GetKind() || TryConvertTo(body, declared, ctx, validation.Types) == IGraphTransformer::TStatus::Error) {
+            ctx.AddError(TIssue(ctx.GetPosition(lambda.Pos()), TStringBuilder() << "Generated column " << column.Name
+                << " expression type mismatch, expected: " << target << ", actual: " << source));
+            return false;
+        }
+
+        // Check the coercion used at write time on a separate lambda. Keep the original projection.
+        auto probe = ctx.DeepCopyLambda(lambda, std::move(body));
+        if (!AnnotateGeneratedColumn(probe, validation, ctx)) {
+            return false;
+        }
+        const auto resolved = CheckResolvedRowExpression(probe->Tail(), &validation.Types, validation.Registry);
+        if (!ReportGeneratedColumnDeterminism(resolved, column.Name, ctx)) {
+            return false;
+        }
+        inferred = probe->GetTypeAnn().Get();
+        if (!inferred || !IsSameAnnotation(RemoveOptionality(*inferred), target)) {
+            ctx.AddError(TIssue(ctx.GetPosition(lambda.Pos()), TStringBuilder() << "Generated column " << column.Name
+                << " expression cannot be implicitly converted to " << declared));
+            return false;
+        }
     }
-    if (declared.GetKind() != ETypeAnnotationKind::Pg && !declared.IsOptionalOrNull() && inferred.IsOptionalOrNull()) {
+    if (declared.GetKind() != ETypeAnnotationKind::Pg && !declared.IsOptionalOrNull() && inferred->IsOptionalOrNull()) {
         ctx.AddError(TIssue(ctx.GetPosition(lambda.Pos()), TStringBuilder() << "Generated column " << column.Name
-            << " is declared NOT NULL, but its expression can evaluate to NULL (type " << inferred
+            << " is declared NOT NULL, but its expression can evaluate to NULL (type " << *inferred
             << "). Make the expression non-nullable, for example with COALESCE, or declare the column nullable"));
         return false;
     }
@@ -140,7 +180,8 @@ TMaybe<TCompiledGeneratedColumn> ValidateGeneratedColumn(const TGeneratedColumnD
 
     // Annotation can erase value expressions (e.g. TypeOf) and their named dependencies.
     const auto& row = lambda->Head().Head();
-    const auto original = AnalyzeRowExpression(lambda->Tail(), row, &validation.Types, validation.Registry);
+    TRowUdfOverloadChecks deferred;
+    const auto original = AnalyzeRowExpression(lambda->Tail(), row, &validation.Types, validation.Registry, &deferred);
     if (!ReportGeneratedColumnDeterminism(original, column.Name, ctx)) {
         return Nothing();
     }
@@ -150,7 +191,8 @@ TMaybe<TCompiledGeneratedColumn> ValidateGeneratedColumn(const TGeneratedColumnD
         return Nothing();
     }
 
-    if (!AnnotateGeneratedColumn(lambda, validation, ctx)) {
+    if (!AnnotateGeneratedColumn(lambda, validation, ctx, &deferred)
+        || !ReportGeneratedColumnDeterminism(deferred.Unchecked(), column.Name, ctx)) {
         return Nothing();
     }
     if (!lambda->GetTypeAnn()) {
@@ -159,7 +201,7 @@ TMaybe<TCompiledGeneratedColumn> ValidateGeneratedColumn(const TGeneratedColumnD
         return Nothing();
     }
     const auto resolved = CheckResolvedRowExpression(lambda->Tail(), &validation.Types, validation.Registry);
-    if (!ReportGeneratedColumnDeterminism(resolved, column.Name, ctx) || !CheckGeneratedColumnType(column, *lambda, ctx)) {
+    if (!ReportGeneratedColumnDeterminism(resolved, column.Name, ctx) || !CheckGeneratedColumnType(column, *lambda, validation, ctx)) {
         return Nothing();
     }
 

@@ -232,13 +232,26 @@ ECollectionObservation ObserveChild(const TExprNode& node, size_t index, ECollec
     return ECollectionObservation::Values;
 }
 
+bool IsIdentityStringSort(const TExprNode& sort) {
+    const auto& key = sort.Tail();
+    if (!IsIdentityLambda(key) || !key.GetTypeAnn()) {
+        return false;
+    }
+    const auto* type = RemoveOptionalType(key.GetTypeAnn().Get());
+    if (type->GetKind() != ETypeAnnotationKind::Data) {
+        return false;
+    }
+    const auto slot = type->Cast<TDataExprType>()->GetSlot();
+    return slot == EDataSlot::String || slot == EDataSlot::Utf8;
+}
+
 TStringBuf UnsupportedResolvedOperation(const TExprNode& node) {
     const auto* type = node.GetTypeAnn().Get();
     if (!type) {
         return {};
     }
 
-    if (node.IsCallable({"Sort", "TopSort"})) {
+    if (node.IsCallable({"Sort", "TopSort"}) && !IsIdentityStringSort(node)) {
         // Equal keys can select different rows when a sort is combined with a limit.
         return "sort with unspecified tie order";
     }
@@ -300,6 +313,8 @@ struct TScope {
     const TScope* Parent = nullptr;
     const TExprNode* Arguments = nullptr;
     const TExprNode* Application = nullptr;
+    // A higher-order lambda can be instantiated with different argument types.
+    bool SingleInstantiation = true;
     TNodeSet VisitedValues;
     TNodeSet VisitedCardinalities;
 };
@@ -307,10 +322,11 @@ struct TScope {
 class TRowExpressionAnalyzer {
 public:
     TRowExpressionAnalyzer(const TExprNode& rowArg, const TTypeAnnotationContext* types,
-        const NKikimr::NMiniKQL::IFunctionRegistry* registry)
+        const NKikimr::NMiniKQL::IFunctionRegistry* registry, TRowUdfOverloadChecks* deferred)
         : RowArg(rowArg)
         , Types(types)
         , Registry(registry)
+        , Deferred(deferred)
     {}
 
     TRowExpressionFinding Analyze(const TExprNode& body) {
@@ -385,12 +401,22 @@ private:
         return false;
     }
 
-    bool IsAcceptedUdf(const TExprNode& node) {
+    bool IsAcceptedUdf(const TExprNode& node, const TScope& scope) {
         switch (ClassifyRowUdf(node, Types, Registry)) {
             case ERowUdfDeterminism::Deterministic:
                 return true;
-            case ERowUdfDeterminism::NeedsArguments:
-                return node.IsCallable("SqlCall") && CheckRowUdfArguments(GetUdfName(node), GetSqlCallArguments(node));
+            case ERowUdfDeterminism::NeedsArguments: {
+                if (!node.IsCallable("SqlCall")) {
+                    return false;
+                }
+                const auto name = GetUdfName(node);
+                const auto args = GetSqlCallArguments(node);
+                if (CheckRowUdfArguments(name, args)) {
+                    return true;
+                }
+                return name == "Url.BuildQueryString" && !args.empty() && !args.front()->GetTypeAnn()
+                    && scope.SingleInstantiation && Deferred && Deferred->Defer(node);
+            }
             case ERowUdfDeterminism::Unknown:
                 return false;
         }
@@ -404,7 +430,7 @@ private:
             Record(EResult::Unknown, node, &node == &RowArg ? "whole-row reference" : "unbound argument");
         } else if (IsUdf(node)) {
             const auto name = GetUdfName(node);
-            if (!IsAcceptedUdf(node)) {
+            if (!IsAcceptedUdf(node, scope)) {
                 Record(EResult::Unknown, node, TStringBuilder() << "UDF " << name);
             }
         } else if (node.IsCallable({"Apply", "NamedApply"})) {
@@ -423,6 +449,7 @@ private:
             .Parent = &scope,
             .Arguments = node.Child(0),
             .Application = application,
+            .SingleInstantiation = scope.SingleInstantiation && application && application->Child(0) == &node && node.Unique(),
             .VisitedValues = {},
             .VisitedCardinalities = {},
         };
@@ -474,17 +501,49 @@ private:
     const TExprNode& RowArg;
     const TTypeAnnotationContext* Types;
     const NKikimr::NMiniKQL::IFunctionRegistry* Registry;
+    TRowUdfOverloadChecks* Deferred;
     size_t RemainingWork = MaxWork;
     TRowExpressionFinding Finding;
 };
 
 } // namespace
 
+bool TRowUdfOverloadChecks::Defer(const TExprNode& call) {
+    if (PendingNames.contains(call.Child(0))) {
+        return true;
+    }
+    // Expansion can copy a call, but preserves its name atom. Only use an atom
+    // owned by a single source call as evidence for that particular overload.
+    if (!call.Head().Unique()) {
+        return false;
+    }
+    PendingNames.emplace(call.Child(0), call.HeadPtr());
+    return true;
+}
+
+void TRowUdfOverloadChecks::Observe(const TExprNode& call) {
+    if (PendingNames.empty() || !call.IsCallable("SqlCall") || !call.ChildrenSize()) {
+        return;
+    }
+    const auto it = PendingNames.find(call.Child(0));
+    if (it != PendingNames.end() && CheckRowUdfArguments(GetUdfName(call), GetSqlCallArguments(call))) {
+        PendingNames.erase(it);
+    }
+}
+
+TRowExpressionFinding TRowUdfOverloadChecks::Unchecked() const {
+    if (PendingNames.empty()) {
+        return {};
+    }
+    const auto* name = PendingNames.begin()->first;
+    return {EResult::Unknown, name, TStringBuilder() << "UDF " << name->Content()};
+}
+
 TRowExpressionFinding AnalyzeRowExpression(const TExprNode& body, const TExprNode& rowArg,
     const TTypeAnnotationContext* types,
-    const NKikimr::NMiniKQL::IFunctionRegistry* registry)
+    const NKikimr::NMiniKQL::IFunctionRegistry* registry, TRowUdfOverloadChecks* deferred)
 {
-    return TRowExpressionAnalyzer(rowArg, types, registry).Analyze(body);
+    return TRowExpressionAnalyzer(rowArg, types, registry, deferred).Analyze(body);
 }
 
 TRowExpressionFinding CheckResolvedRowExpression(const TExprNode& body, const TTypeAnnotationContext* types,

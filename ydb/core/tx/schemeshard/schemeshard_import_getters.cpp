@@ -1157,7 +1157,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
                     IndexImplTablePrefixes.reserve(item.Table->indexes_size());
 
                     for (const auto& index : item.Table->indexes()) {
-                        if (index.has_global_async_index()) {
+                        if (index.has_global_async_index() || index.has_local_bloom_filter_index()) {
                             continue;
                         }
                         const auto indexType = NTableIndex::TryConvertIndexType(index.type_case(), AppData()->FeatureFlags.GetEnableCompactFulltextIndex());

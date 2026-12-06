@@ -270,19 +270,6 @@ Allows you to change the logging level of calculations (for example, for UDFs) d
 
 {% endif %}
 
-### SimplePg
-
-`SimplePg`/`DisableSimplePg`
-
-| Value Type | Default |
-| --- | --- |
-| Flag | false |
-
-When enabled, functions from the [SimplePg](../udf/list/simple_pg.md) module are imported into the global function scope.
-When disabled, the `SimplePg::` prefix is ​​required to call them.
-
-`SimplePg` is a [scoped](#pragmascope) setting.
-
 ### AllowDotInAlias
 
 | Value type | Default |

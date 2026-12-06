@@ -25,7 +25,6 @@ Implementation specifics and functionality of the module:
 
   * `Yson::Parse***`: Getting a resource with a DOM object from serialized data, with all further operations performed on the obtained resource.
   * `Yson::From`: Getting a resource with a DOM object from simple YQL data types or containers (lists or dictionaries).
-  * `Yson::As***`,`Yson::TryAs***`: converting a resource to the required data type;
   * `Yson::ConvertTo***`: Converting a resource to [primitive data types](../../types/primitive.md) or [containers](../../types/containers.md).
   * `Yson::Lookup***`: Getting a single list item or a dictionary with optional conversion to the relevant data type.
   * `Yson::YPath***`: Getting one element from the document tree based on the relative path specified, optionally converting it to the relevant data type.
@@ -141,12 +140,10 @@ Yson::IsInt64(Resource<'Yson2.Node'>{Flags:AutoMap}) -> bool
 Yson::IsBool(Resource<'Yson2.Node'>{Flags:AutoMap}) -> bool
 Yson::IsList(Resource<'Yson2.Node'>{Flags:AutoMap}) -> bool
 Yson::IsDict(Resource<'Yson2.Node'>{Flags:AutoMap}) -> bool
-Yson::IsUtf8(Resource<'Yson2.Node'>{Flags:AutoMap}) -> bool
 ```
 
 Checking that the current node has the appropriate type. The Entity is `#`.
 
-The `Yson::IsUtf8` function is available starting with version [YQL 2026.01](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2026.01.md#yson-module). It returns true for string nodes marked as Utf8, for example those obtained after `Yson::ParseJson`/`Yson::ParseJsonDecodeUtf8` or if the string node was constructed using `Yson::From` from the `Utf8` type.
 
 ## Yson::GetLength
 
@@ -183,7 +180,6 @@ Yson::ConvertToStringDict(Resource<'Yson2.Node'>{Flags:AutoMap}) -> Dict<String,
 
 These functions do not do implicit type casting by default, that is, the value in the argument must exactly match the function called.
 
-Since version 2025.05, it is recommended to use the [As*/TryAs*](#ysonas) functions to cast a Yson node to a specific primitive type, list or dictionary, and `Yson::ConvertTo` in other cases.
 
 {% endnote %}
 
@@ -237,7 +233,6 @@ The above functions are short notations for a typical use case: `Yson::YPath`: g
 
 {% note warning %}
 
-Since version 2025.05, it is recommended to use `Yson::Lookup` to retrieve a node by key and the [As*/TryAs*](#ysonas) function when further type refinement is needed.
 
 In most cases, instead of multiple `Yson::Lookup` functions, consider converting data using the `Yson::ConvertTo` function to a set of dictionaries, lists, and primitive types.
 
@@ -260,7 +255,6 @@ Lets you get a part of the resource based on the source resource and the part's 
 
 {% note warning %}
 
-Since version 2025.05, it is recommended to use `Yson::YPath` to retrieve a node by key and the [As*/TryAs*](#ysonas) function when further type refinement is required.
 
 In most cases, instead of multiple `Yson::YPath` functions, consider converting data using the `Yson::ConvertTo` function to a set of dictionaries, lists, and primitive types.
 

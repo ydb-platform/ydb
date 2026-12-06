@@ -81,10 +81,6 @@ Replace `<column_option>` with one of the options described below. Their order i
 
 {% include [column_option_list.md](../_includes/column_option_list.md) %}
 
-### Generated column expression {#generated-column-expression}
-
-When generated columns are enabled on the cluster, the `--!ansi_lexer` directive applies to the initial parse of the `CREATE TABLE` statement. {{ ydb-short-name }} then validates the text inside `GENERATED ALWAYS AS (...)` separately using the default YQL lexer. The same default lexer applies when the column is computed. For example, `AS ("a")` yields a one-character string, while `AS (a)` reads the value of column `a`. Use backticks for identifiers that need quoting.
-
 ### INDEX
 
 Index definition on the table. Supported:

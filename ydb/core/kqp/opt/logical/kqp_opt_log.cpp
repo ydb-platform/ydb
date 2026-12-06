@@ -44,7 +44,7 @@ public:
         , Config(config)
     {
 #define HNDL(name) "KqpLogical-"#name, Hndl(&TKqpLogicalOptTransformer::name)
-        AddHandler(0, &TCoTopBase::Match, HNDL(RewriteHybridRankTopSort));
+        AddHandler(0, Or({&TCoTopBase::Match, &TCoTake::Match}), HNDL(RewriteHybridRankTopSort));
         AddHandler(0, &TCoTop::Match, HNDL(TopSortSelectIndex));
         AddHandler(0, &TCoTopSort::Match, HNDL(TopSortSelectIndex));
         AddHandler(0, &TCoFlatMapBase::Match, HNDL(PushExtractedPredicateToReadTable));
@@ -85,7 +85,7 @@ public:
         AddHandler(0, &TCoMatchRecognize::Match, HNDL(MatchRecognize));
 
         AddHandler(1, &TCoFlatMapBase::Match, HNDL(SelectJsonIndex));
-        AddHandler(1, &TCoFlatMapBase::Match, HNDL(RewriteFlatMapOverFullTextMatch));
+        AddHandler(1, &KqpMatchFulltextReadRewrite, HNDL(RewriteFlatMapOverFullTextMatch));
         AddHandler(1, &TCoFlatMapBase::Match, HNDL(RewriteFlatMapOverJsonRead));
         AddHandler(1, &TCoTop::Match, HNDL(RewriteTopSortOverIndexRead));
         AddHandler(1, &TCoTopSort::Match, HNDL(RewriteTopSortOverIndexRead));
@@ -433,8 +433,8 @@ protected:
         return output;
     }
 
-    TMaybeNode<TExprBase> RewriteFlatMapOverFullTextMatch(TExprBase node, TExprContext& ctx) {
-        auto output = KqpRewriteFlatMapOverFullTextMatch(node, ctx, KqpCtx, TypesCtx);
+    TMaybeNode<TExprBase> RewriteFlatMapOverFullTextMatch(TExprBase node, TExprContext& ctx, const TGetParents& getParents) {
+        auto output = KqpRewriteFlatMapOverFullTextMatch(node, ctx, KqpCtx, TypesCtx, getParents);
         if (!output.IsValid()) {
             return {};
         }
@@ -471,8 +471,8 @@ protected:
         return output;
     }
 
-    TMaybeNode<TExprBase> RewriteHybridRankTopSort(TExprBase node, TExprContext& ctx) {
-        auto output = KqpRewriteHybridRankTopSort(node, ctx, KqpCtx);
+    TMaybeNode<TExprBase> RewriteHybridRankTopSort(TExprBase node, TExprContext& ctx, const TGetParents& getParents) {
+        auto output = KqpRewriteHybridRankTopSort(node, ctx, KqpCtx, *getParents());
         if (!output.IsValid()) {
             return {};
         }

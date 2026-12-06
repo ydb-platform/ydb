@@ -84,7 +84,7 @@ Yson::ParseJson(String{Flags:AutoMap}) -> Resource<'Yson2.Node'>?
 Yson::ParseJsonDecodeUtf8(String{Flags:AutoMap}) -> Resource<'Yson2.Node'>?
 ```
 
-The result of all three functions is non-serializable: it can only be passed as the input to other function from the Yson library. However, you can't save it to a table or return to the client as a result of the operation: such an attempt results in a typing error. You also can't return it outside [subqueries](../../syntax/select/index.md): if you need to do this, call [Yson::Serialize](#ysonserialize), and the optimizer will remove unnecessary serialization and deserialization if materialization isn't needed in the end.
+The result of all three functions is a DOM resource. Functions from the Yson library can process this resource directly. When a `SELECT` result contains this resource, YQL implicitly serializes it to `Yson`, including resources nested in containers. Use [Yson::Serialize](#ysonserialize) to request serialization explicitly.
 
 {% note info %}
 
@@ -164,22 +164,22 @@ Yson::ConvertToUint64(Resource<'Yson2.Node'>{Flags:AutoMap}) -> Uint64?
 Yson::ConvertToDouble(Resource<'Yson2.Node'>{Flags:AutoMap}) -> Double?
 Yson::ConvertToString(Resource<'Yson2.Node'>{Flags:AutoMap}) -> String?
 Yson::ConvertToList(Resource<'Yson2.Node'>?) -> List<Resource<'Yson2.Node'>>
-Yson::ConvertToBoolList(Resource<'Yson2.Node'>{Flags:AutoMap}) -> List<Bool>
-Yson::ConvertToInt64List(Resource<'Yson2.Node'>{Flags:AutoMap}) -> List<Int64>
-Yson::ConvertToUint64List(Resource<'Yson2.Node'>{Flags:AutoMap}) -> List<Uint64>
-Yson::ConvertToDoubleList(Resource<'Yson2.Node'>{Flags:AutoMap}) -> List<Double>
-Yson::ConvertToStringList(Resource<'Yson2.Node'>{Flags:AutoMap}) -> List<String>
+Yson::ConvertToBoolList(Resource<'Yson2.Node'>?) -> List<Bool>
+Yson::ConvertToInt64List(Resource<'Yson2.Node'>?) -> List<Int64>
+Yson::ConvertToUint64List(Resource<'Yson2.Node'>?) -> List<Uint64>
+Yson::ConvertToDoubleList(Resource<'Yson2.Node'>?) -> List<Double>
+Yson::ConvertToStringList(Resource<'Yson2.Node'>?) -> List<String>
 Yson::ConvertToDict(Resource<'Yson2.Node'>?) -> Dict<String,Resource<'Yson2.Node'>>
-Yson::ConvertToBoolDict(Resource<'Yson2.Node'>{Flags:AutoMap}) -> Dict<String,Bool>
-Yson::ConvertToInt64Dict(Resource<'Yson2.Node'>{Flags:AutoMap}) -> Dict<String,Int64>
-Yson::ConvertToUint64Dict(Resource<'Yson2.Node'>{Flags:AutoMap}) -> Dict<String,Uint64>
-Yson::ConvertToDoubleDict(Resource<'Yson2.Node'>{Flags:AutoMap}) -> Dict<String,Double>
-Yson::ConvertToStringDict(Resource<'Yson2.Node'>{Flags:AutoMap}) -> Dict<String,String>
+Yson::ConvertToBoolDict(Resource<'Yson2.Node'>?) -> Dict<String,Bool>
+Yson::ConvertToInt64Dict(Resource<'Yson2.Node'>?) -> Dict<String,Int64>
+Yson::ConvertToUint64Dict(Resource<'Yson2.Node'>?) -> Dict<String,Uint64>
+Yson::ConvertToDoubleDict(Resource<'Yson2.Node'>?) -> Dict<String,Double>
+Yson::ConvertToStringDict(Resource<'Yson2.Node'>?) -> Dict<String,String>
 ```
 
 {% note warning %}
 
-These functions do not do implicit type casting by default, that is, the value in the argument must exactly match the function called.
+With `AutoConvert` disabled, conversions generally require a matching node type. Exceptions include integer nodes converted to `Double` and the strings `"true"` and `"false"` converted to `Bool`.
 
 Since version 2025.05, it is recommended to use the [As*/TryAs*](#ysonas) functions to cast a Yson node to a specific primitive type, list or dictionary, and `Yson::ConvertTo` in other cases.
 
@@ -301,7 +301,7 @@ Yson::Options([AutoConvert:Bool?, Strict:Bool?]) -> Resource<'Yson2.Options'>
 It's passed in the last optional argument (omitted for brevity) to the methods `Parse...`, `ConvertTo...`, `Contains`, `Lookup...`, and `YPath...` that accept the result of the `Yson::Options` call. By default, all the `Yson::Options` fields are false and when enabled (true), they modify the behavior as follows:
 
 * **AutoConvert**: If the value passed to Yson doesn't match the result data type exactly, the value is converted where possible. For example, `Yson::ConvertToInt64` in this mode will convert even Double numbers to Int64.
-* **Strict**: By default, all functions from the Yson library return an error in case of issues during query execution (for example, an attempt to parse a string that is not Yson/Json, or an attempt to search by a key in a scalar type, or when a conversion to an incompatible data type has been requested, and so on). If you disable the strict mode, `NULL` is returned instead of an error in most cases. When converting to a dictionary or list (`ConvertTo<Type>Dict` or `ConvertTo<Type>List`), improper items are excluded from the resulting collection.
+* **Strict**: By default, all functions from the Yson library return an error in case of issues during query execution (for example, an attempt to parse a string that is not Yson/Json, or an attempt to search by a key in a scalar type, or when a conversion to an incompatible data type has been requested, and so on). If you disable the strict mode, `NULL` is returned instead of an error in most cases. When converting to a dictionary or list (`ConvertTo<Type>Dict` or `ConvertTo<Type>List`), items that cannot be converted are excluded only when both `Strict` and `AutoConvert` are disabled. An absent optional node produces an empty collection.
 
 Please note: if you explicitly pass the `Yson::Options` object, the default values of its fields may differ from the settings used when no options are provided at all. For example, the `Yson::Parse` method operates in strict mode by default, but if you create and pass an options object without specifying the value of the `Strict` field, it will be set to `false` and the method will work in non-strict mode.
 
@@ -437,11 +437,11 @@ SELECT ListHasItems(ListFilter(Yson::Iterate($yson), ($x)->($x.Key == 'b'))); --
 ```yql
 -- Search for a string in values ​​at any level
 $yson = '{a={b={c="x"}};e={f="y"}}'y;
-SELECT ListHasItems(ListFilter(Yson::Iterate($yson), ($x)->(Yson::ConvertToString($x.Value) == 'y'))); -- true
+SELECT ListHasItems(ListFilter(Yson::Iterate($yson), ($x)->(Yson::ConvertToString($x.Value, Yson::Options(false AS Strict)) == 'y'))); -- true
 ```
 
 ```yql
--- Get name attributes for all Map nodes without the children attribute
+-- Get name values for all Map nodes without the children key
 $yson = @@{
     name=foo;
     children=[
@@ -483,9 +483,11 @@ To process a node with the `Entity` ('#') type, use the [`IsEntity`](#ysonis) fu
 
 ## In-place modifications to Yson nodes {#yson-modify}
 
-Starting since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#yson-module), it is now possible to work with a mutable Yson tree based on [linear](../../types/linear.md) types. To create a new tree, use the [`MutCreate`](#mutcreate) function, and to import an existing immutable tree into a mutable form, use the [`Mutate`](#mutate) function.
+Starting since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#yson-module), it is now possible to work with a mutable Yson tree based on [linear](../../types/linear.md) types. To create a new tree, use the [`MutCreate`](#mutcreate) function, and to import an existing immutable tree, use [`MutCreate` with `MutUpsert`](#mutate).
 The actual tree construction or transformation should be performed within the [`Block`](../../builtins/basic.md#block) function, and the mutable Yson tree should ultimately be converted to an immutable one using the [`MutFreeze`](#mutfreeze) function.
 Each instance of a mutable Yson tree has a single current node, which can be moved, creating new nodes as needed.
+
+With the default server backport policy, mutable Yson values require a selected language version of at least 2025.04. Examples using `LinearDestroy` require at least 2025.05. If compatible function backports are disabled, use at least 2025.05 for these Yson functions.
 
 ## Yson::MutCreate {#mutcreate}
 
@@ -515,24 +517,18 @@ SELECT Block(($arg)->{
 });
 ```
 
-## Yson::Mutate {#mutate}
+## Importing an immutable tree {#mutate}
 
-To use linear values, check the [language version selected by the server](../../types/linear.md). Use at least the version required by the function you call.
+`Yson::Mutate` is not available in this release. To initialize a mutable tree from an immutable one, create it with [`MutCreate`](#mutcreate) and replace the root with [`MutUpsert`](#mutupsert). Pass the dependent node to `MutCreate` using [`Udf`](../../builtins/basic.md#udf).
 
-```yql
-Yson::Mutate(Resource<Yson2.Node>) -> Linear<Resource<Yson2.MutNode>>
-```
-
-Available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#yson-module).
-Creates a mutable Yson tree from an immutable one. This sets the current node to the root of the tree.
-
-Because this function creates an instance of a linear type, it must be used with dependent nodes specified using the [`Udf`](../../builtins/basic.md#udf) function.
+With the default server backport policy, this recipe requires the [selected language version](../../types/linear.md) to be 2025.04 or later. If compatible function backports are disabled, use 2025.05 or later.
 
 ### Examples
 
 ```yql
 SELECT Block(($arg)->{
-$m = Udf(Yson::Mutate, $arg as Depends)('1'y);
+$m = Udf(Yson::MutCreate, $arg as Depends)();
+$m = Yson::MutUpsert($m, '1'y);
 return Yson::MutFreeze($m); -- 1
 });
 ```
@@ -550,7 +546,8 @@ Converts a mutable Yson tree to an immutable one, removing all nodes from dictio
 
 ```yql
 SELECT Block(($arg)->{
-    $m = Udf(Yson::Mutate, $arg as Depends)('1'y);
+    $m = Udf(Yson::MutCreate, $arg as Depends)();
+    $m = Yson::MutUpsert($m, '1'y);
     return Yson::MutFreeze($m); -- 1
 });
 ```
@@ -564,7 +561,8 @@ SELECT Block(($arg)->{
 
 ```yql
 SELECT Block(($arg)->{
-    $m = Udf(Yson::Mutate, $arg as Depends)('1'y);
+    $m = Udf(Yson::MutCreate, $arg as Depends)();
+    $m = Yson::MutUpsert($m, '1'y);
     $m = Yson::MutRemove($m); -- Set the node to the Deleted state
     return Yson::MutFreeze($m); -- Error: Invalid or deleted node is not allowed
 })
@@ -583,7 +581,8 @@ Replaces the current node in the Yson tree being modified with the specified Yso
 
 ```yql
 SELECT Block(($arg)->{
-    $m = Udf(Yson::Mutate, $arg as Depends)('1'y);
+    $m = Udf(Yson::MutCreate, $arg as Depends)();
+    $m = Yson::MutUpsert($m, '1'y);
     $m = Yson::MutUpsert($m, '2'y);
     return Yson::MutFreeze($m); -- 2
 });
@@ -643,7 +642,8 @@ Sets the current node to the `Deleted` state.
 
 ```yql
 SELECT Block(($arg)->{
-    $m = Udf(Yson::Mutate, $arg as Depends)('1'y);
+    $m = Udf(Yson::MutCreate, $arg as Depends)();
+    $m = Yson::MutUpsert($m, '1'y);
     $m = Yson::MutRemove($m);
     $m = Yson::MutInsert($m, '2'y);
     return Yson::MutFreeze($m); -- 2
@@ -663,7 +663,8 @@ Moves the current node to the root of the tree.
 
 ```yql
 SELECT Block(($arg)->{
-    $m = Udf(Yson::Mutate, $arg as Depends)('{a=1;b=2}'y);
+    $m = Udf(Yson::MutCreate, $arg as Depends)();
+    $m = Yson::MutUpsert($m, '{a=1;b=2}'y);
     $m = Yson::MutDown($m, 'a'); -- moved to the key 'a' in the dictionary
     $m = Yson::MutRewind($m); -- moved to the root
     $m = Yson::MutUpsert($m, '1'y); -- replaced the tree at the root
@@ -684,7 +685,8 @@ Moves the current node one level closer to the root of the tree. If the current 
 
 ```yql
 SELECT Block(($arg)->{
-    $m = Udf(Yson::Mutate, $arg as Depends)('{a=1;b=2}'y);
+    $m = Udf(Yson::MutCreate, $arg as Depends)();
+    $m = Yson::MutUpsert($m, '{a=1;b=2}'y);
     $m = Yson::MutDown($m, 'a'); -- moved to the 'a' key in the dictionary
     $m = Yson::MutUp($m); -- moved to the root
     $m = Yson::MutUpsert($m, '1'y); -- replaced the tree at the root
@@ -715,7 +717,8 @@ For `MutDownOrCreate`, use a location that matches the current node type: a key 
 
 ```yql
 SELECT Block(($arg)->{
-    $m = Udf(Yson::Mutate, $arg as Depends)('{a=1;b=2}'y);
+    $m = Udf(Yson::MutCreate, $arg as Depends)();
+    $m = Yson::MutUpsert($m, '{a=1;b=2}'y);
     $m = Yson::MutDown($m, 'a'); -- moved to key 'a' in the dictionary
     $m = Yson::MutUpsert($m, '3'y); -- replaced the current node
     return Yson::MutFreeze($m); -- {a=3;b=2}
@@ -724,7 +727,8 @@ SELECT Block(($arg)->{
 
 ```yql
 SELECT Block(($arg)->{
-    $m = Udf(Yson::Mutate, $arg as Depends)('{a=1;b=2}'y);
+    $m = Udf(Yson::MutCreate, $arg as Depends)();
+    $m = Yson::MutUpsert($m, '{a=1;b=2}'y);
     $m = Yson::MutDownOrCreate($m, 'c'); -- navigated to key 'c' in the dictionary - it was created in the Invalid state
     $m = Yson::MutUpsert($m, '3'y); -- replaced the current node
     return Yson::MutFreeze($m); -- {a=1;b=2;c=3}
@@ -733,7 +737,8 @@ SELECT Block(($arg)->{
 
 ```yql
 SELECT Block(($arg)->{
-    $m = Udf(Yson::Mutate, $arg as Depends)('{a=1;b=2}'y);
+    $m = Udf(Yson::MutCreate, $arg as Depends)();
+    $m = Yson::MutUpsert($m, '{a=1;b=2}'y);
     $m = Yson::MutDown($m, 'c'); -- moved to key 'c' in the dictionary, error, because it doesn't exist
     return Yson::MutFreeze($m);
 });
@@ -741,7 +746,8 @@ SELECT Block(($arg)->{
 
 ```yql
 SELECT Block(($arg)->{
-    $m = Udf(Yson::Mutate, $arg as Depends)('{a=1;b=2}'y);
+    $m = Udf(Yson::MutCreate, $arg as Depends)();
+    $m = Yson::MutUpsert($m, '{a=1;b=2}'y);
     $m, $ok = Yson::MutTryDown($m, 'c'); -- attempted to move to the key 'c' in the dictionary, returned false
     return (Yson::MutFreeze($m), $ok); -- ({a=1;b=2}, false)
 });
@@ -749,7 +755,8 @@ SELECT Block(($arg)->{
 
 ```yql
 SELECT Block(($arg)->{
-    $m = Udf(Yson::Mutate, $arg as Depends)('[1;2]'y);
+    $m = Udf(Yson::MutCreate, $arg as Depends)();
+    $m = Yson::MutUpsert($m, '[1;2]'y);
     $m = Yson::MutDownOrCreate($m, '>last'); -- added a node to the end of the list in the Invalid state
     $m = Yson::MutUpsert($m, '3'y); -- replaced the current node
     return Yson::MutFreeze($m); -- [1;2;3]
@@ -758,7 +765,8 @@ SELECT Block(($arg)->{
 
 ```yql
 SELECT Block(($arg)->{
-    $m = Udf(Yson::Mutate, $arg as Depends)('[1;2]'y);
+    $m = Udf(Yson::MutCreate, $arg as Depends)();
+    $m = Yson::MutUpsert($m, '[1;2]'y);
     $m = Yson::MutDownOrCreate($m, '<1'); -- added a node before the node with index 1 (value '2')
     $m = Yson::MutUpsert($m, '3'y); -- replaced the current node
     return Yson::MutFreeze($m); -- [1;3;2]
@@ -767,7 +775,8 @@ SELECT Block(($arg)->{
 
 ```yql
 SELECT Block(($arg)->{
-    $m = Udf(Yson::Mutate, $arg as Depends)('[1;2]'y);
+    $m = Udf(Yson::MutCreate, $arg as Depends)();
+    $m = Yson::MutUpsert($m, '[1;2]'y);
     $m = Yson::MutDownOrCreate($m, '<first'); -- added a node to the beginning of the list
     $m = Yson::MutUpsert($m, '3'y); -- replaced the current node
     return Yson::MutFreeze($m); -- [3;1;2]
@@ -776,7 +785,8 @@ SELECT Block(($arg)->{
 
 ```yql
 SELECT Block(($arg)->{
-    $m = Udf(Yson::Mutate, $arg as Depends)('[1;2]'y);
+    $m = Udf(Yson::MutCreate, $arg as Depends)();
+    $m = Yson::MutUpsert($m, '[1;2]'y);
     $m = Yson::MutDown($m, '=last'); -- moved to the last node in the list
     $m = Yson::MutUpsert($m, '3'y); -- replaced the current node
     return Yson::MutFreeze($m); -- [1;3]
@@ -785,7 +795,8 @@ SELECT Block(($arg)->{
 
 ```yql
 SELECT Block(($arg)->{
-    $m = Udf(Yson::Mutate, $arg as Depends)('[1;2]'y);
+    $m = Udf(Yson::MutCreate, $arg as Depends)();
+    $m = Yson::MutUpsert($m, '[1;2]'y);
     $m = Yson::MutDownOrCreate($m, 'a'); -- error, current node is not a dictionary
     return Yson::MutFreeze($m);
 });
@@ -793,7 +804,8 @@ SELECT Block(($arg)->{
 
 ```yql
 SELECT Block(($arg)->{
-    $m = Udf(Yson::Mutate, $arg as Depends)('{a=1;b=2}'y);
+    $m = Udf(Yson::MutCreate, $arg as Depends)();
+    $m = Yson::MutUpsert($m, '{a=1;b=2}'y);
     $m = Yson::MutDownOrCreate($m, '=0'); -- error, current node is not a list
     return Yson::MutFreeze($m);
 });
@@ -821,7 +833,8 @@ SELECT Block(($arg)->{
 
 ```yql
 SELECT Block(($arg)->{
-    $m = Udf(Yson::Mutate, $arg as Depends)('1'y);
+    $m = Udf(Yson::MutCreate, $arg as Depends)();
+    $m = Yson::MutUpsert($m, '1'y);
     $m, $exists = Yson::MutExists($m); -- the current node is not Invalid
     return LinearDestroy($exists, $m); -- return $exists=true, consuming the linear type of $m
 });
@@ -849,7 +862,8 @@ SELECT Block(($arg)->{
 
 ```yql
 SELECT Block(($arg)->{
-    $m = Udf(Yson::Mutate, $arg as Depends)('1'y);
+    $m = Udf(Yson::MutCreate, $arg as Depends)();
+    $m = Yson::MutUpsert($m, '1'y);
     $m, $view = Yson::MutView($m); -- the current node is not Invalid
     return LinearDestroy($view, $m); -- return the value $view='1'y, consuming the linear type of $m
 });

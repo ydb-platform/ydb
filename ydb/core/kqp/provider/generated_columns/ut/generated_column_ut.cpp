@@ -112,9 +112,13 @@ Y_UNIT_TEST_SUITE(GeneratedColumnCompiler) {
         UNIT_ASSERT_STRING_CONTAINS(issues, "RandomNumber");
     }
 
-    Y_UNIT_TEST_F(ChecksResolvedOverloadWithoutKqpSession, TFixture) {
-        UNIT_ASSERT(!ValidateGeneratedColumn({"g", "YQL::Min(CAST(lhs AS Float), CAST(rhs AS Float))"}, Sql, Validation, Ctx));
-        UNIT_ASSERT_STRING_CONTAINS(Ctx.IssueManager.GetIssues().ToString(), "floating-point min/max");
+    Y_UNIT_TEST_F(SharedSortChecksBothCardinalityAndElementUses, TFixture) {
+        const auto result = ValidateGeneratedColumn({"g", R"(
+            (($sorted) -> (AsTuple(ListLength($sorted), ListHead($sorted))))(
+                ListSort(AsList(lhs, rhs), ($x) -> ($x % 2)))
+        )"}, Sql, Validation, Ctx);
+        UNIT_ASSERT(!result);
+        UNIT_ASSERT_STRING_CONTAINS(Ctx.IssueManager.GetIssues().ToString(), "unspecified tie order");
     }
 
     Y_UNIT_TEST_F(StandaloneInputMustBeOneExpression, TFixture) {

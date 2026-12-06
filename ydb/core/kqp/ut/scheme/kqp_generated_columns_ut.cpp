@@ -2332,8 +2332,24 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             "[[-2;[-2];[1u]];[0;[0];[1u]];[4;[0];[9u]]]");
     }
 
+    Y_UNIT_TEST_TWIN(GeneratedSortCardinalityIgnoresTies, Stored) {
+        TTestFixture fixture(WithGeneratedColumnMode(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL, n Uint64 NOT NULL,
+                size Uint64 GENERATED ALWAYS AS (ListLength(ListSort(AsList(k, k + 4), ($x) -> ($x % 2)))) {mode},
+                nonempty Bool GENERATED ALWAYS AS (ListHasItems(ListTopSort(AsList(k, k + 4), n, ($x) -> ($x % 2)))) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored), "INSERT INTO TestTable (k, n) VALUES (1, 1ul), (2, 0ul);");
+        fixture.Check("SELECT k, size, nonempty FROM TestTable ORDER BY k;",
+            "[[1;[2u];[%true]];[2;[2u];[%false]]]");
+    }
+
     Y_UNIT_TEST_TWIN(GeneratedSortWithUnspecifiedTieOrderRejected, Stored) {
         CheckGeneratedExpressionsRejected({
+            {"ListLength(ListSort(AsList(k, CAST(RandomNumber(k) AS Int32)), ($x) -> ($x % 2)))", "RandomNumber"},
+            {"ListLength(ListSort(AsList(k, k + 4), ($x) -> (RandomNumber($x))))", "RandomNumber"},
+            {"ListHasItems(ListTopSort(AsList(k, k + 4), RandomNumber(k), ($x) -> ($x % 2)))", "RandomNumber"},
             {"ListHead(ListSort(AsList(k, k + 4), ($x) -> ($x % 2)))", "unspecified tie order"},
             {"ListHead(ListTopSort(AsList(k, k + 4), 1ul, ($x) -> ($x % 2)))", "unspecified tie order"},
             {"CAST(Length(ListHead(ListSort(String::SplitToList(s, ','), ($x) -> (Length($x))))) AS Int32)", "unspecified tie order"},
@@ -2709,15 +2725,21 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             "[[1;[11];[3];[8]];[2;[4];[0];[4]]]");
     }
 
-    Y_UNIT_TEST_TWIN(FloatingPointMinMaxRejected, Stored) {
-        CheckGeneratedExpressionsRejected({
-            {"CAST(YQL::Min(CAST(k AS Float), CAST(COALESCE(a, 0) AS Float)) AS Int32)", "floating-point min/max"},
-            {"CAST(YQL::Max(CAST(k AS Double), CAST(COALESCE(a, 0) AS Double)) AS Int32)", "floating-point min/max"},
-            {"CAST(YQL::AggrMin(CAST(k AS Float), CAST(COALESCE(a, 0) AS Float)) AS Int32)", "floating-point min/max"},
-            {"CAST(YQL::AggrMax(CAST(k AS Double), CAST(COALESCE(a, 0) AS Double)) AS Int32)", "floating-point min/max"},
-            {"CAST(ListMin(AsList(CAST(k AS Double), CAST(COALESCE(a, 0) AS Double))) AS Int32)", "floating-point min/max"},
-            {"CAST(ListMax(AsList(CAST(k AS Float), CAST(COALESCE(a, 0) AS Float))) AS Int32)", "floating-point min/max"},
-        }, Stored);
+    Y_UNIT_TEST_TWIN(FloatingPointMinMax, Stored) {
+        TTestFixture fixture(WithGeneratedColumnMode(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL, f Float NOT NULL, d Double NOT NULL,
+                scalar_min Float GENERATED ALWAYS AS (YQL::Min(f, 1.5f)) {mode},
+                scalar_max Double GENERATED ALWAYS AS (YQL::Max(d, 1.5)) {mode},
+                aggr_min Float GENERATED ALWAYS AS (YQL::AggrMin(f, 1.5f)) {mode},
+                aggr_max Double GENERATED ALWAYS AS (YQL::AggrMax(d, 1.5)) {mode},
+                list_min Double GENERATED ALWAYS AS (ListMin(AsList(d, 1.5))) {mode},
+                list_max Float GENERATED ALWAYS AS (ListMax(AsList(f, 1.5f))) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored), "INSERT INTO TestTable (k, f, d) VALUES (1, -2.5f, 4.5), (2, 4.5f, -2.5);");
+        fixture.Check("SELECT scalar_min, scalar_max, aggr_min, aggr_max, list_min, list_max FROM TestTable ORDER BY k;",
+            "[[[-2.5];[4.5];[-2.5];[4.5];[1.5];[1.5]];[[1.5];[1.5];[1.5];[1.5];[-2.5];[4.5]]]");
     }
 
     Y_UNIT_TEST_TWIN(GeneratedStringAndDigestFunctionsAreRowLocal, Stored) {

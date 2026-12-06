@@ -226,7 +226,8 @@ ECollectionObservation ObserveChild(const TExprNode& node, size_t index, ECollec
     if (index == 0 && node.IsCallable({"Length", "HasItems"})) {
         return ECollectionObservation::Cardinality;
     }
-    if (index == 0 && node.IsCallable({"Reverse", "Take", "Skip", "Enumerate", "Collect"})) {
+    if (index == 0 && node.IsCallable({"Reverse", "Take", "Skip", "Enumerate", "Collect", "Sort", "TopSort",
+            "ListSort", "ListTopSort", "ListTopSortAsc", "ListTopSortDesc"})) {
         return observation;
     }
     return ECollectionObservation::Values;
@@ -245,13 +246,13 @@ bool IsSortByExactValue(const TExprNode& sort) {
     return IsDataTypeIntegral(slot) || slot == EDataSlot::String || slot == EDataSlot::Utf8;
 }
 
-TStringBuf UnsupportedResolvedOperation(const TExprNode& node) {
+TStringBuf UnsupportedResolvedOperation(const TExprNode& node, ECollectionObservation observation) {
     const auto* type = node.GetTypeAnn().Get();
     if (!type) {
         return {};
     }
 
-    if (node.IsCallable({"Sort", "TopSort"}) && !IsSortByExactValue(node)) {
+    if (observation == ECollectionObservation::Values && node.IsCallable({"Sort", "TopSort"}) && !IsSortByExactValue(node)) {
         // Equal keys can select different rows when a sort is combined with a limit.
         return "sort with unspecified tie order";
     }
@@ -265,15 +266,6 @@ TStringBuf UnsupportedResolvedOperation(const TExprNode& node) {
             && !HasDictOption(node, {"One", "Many"}, "Many")
             && !HasDictOption(node, {"Sorted", "Hashed", "Auto"}, "Sorted")) {
             return "hashed dictionary with potentially duplicate null keys";
-        }
-    }
-    if (node.IsCallable({"Min", "Max", "AggrMin", "AggrMax"})) {
-        const auto* item = RemoveAllOptionals(type);
-        if (item->GetKind() == ETypeAnnotationKind::Data) {
-            const auto slot = item->Cast<TDataExprType>()->GetSlot();
-            if (slot == EDataSlot::Double || slot == EDataSlot::Float) {
-                return "floating-point min/max with unspecified NaN and signed-zero behavior";
-            }
         }
     }
     if (node.IsCallable("InstanceOf")) {
@@ -291,10 +283,10 @@ bool ReturnsKnownUdfCallable(const TExprNode& node) {
     return node.IsCallable("SqlCall") && node.ChildrenSize() && node.Head().IsAtom({"DateTime2.Format", "DateTime2.Parse", "DateTime2.Parse64"});
 }
 
-TRowExpressionFinding ClassifyResolvedOperation(const TExprNode& node, const TTypeAnnotationContext* types,
-    const NKikimr::NMiniKQL::IFunctionRegistry* registry)
+TRowExpressionFinding ClassifyResolvedOperation(const TExprNode& node, ECollectionObservation observation,
+    const TTypeAnnotationContext* types, const NKikimr::NMiniKQL::IFunctionRegistry* registry)
 {
-    if (const auto operation = UnsupportedResolvedOperation(node); !operation.empty()) {
+    if (const auto operation = UnsupportedResolvedOperation(node, observation); !operation.empty()) {
         return {EResult::Unknown, &node, TString(operation)};
     }
     if (node.IsCallable() && NKikimr::NKqp::IsPgCallable(node.Content()) && !node.IsCallable({"PgType", "FromPg"})) {
@@ -550,9 +542,12 @@ TRowExpressionFinding CheckResolvedRowExpression(const TExprNode& body, const TT
     const NKikimr::NMiniKQL::IFunctionRegistry* registry)
 {
     TRowExpressionFinding finding;
-    VisitExpr(body, [&](const TExprNode& node) {
-        if (finding.Result >= EResult::ContainsNonRepeatableOperation || node.IsCallable("TypeOf")) {
-            return false;
+    TNodeSet visitedValues;
+    TNodeSet visitedCardinalities;
+    const auto visit = [&](auto&& self, const TExprNode& node, ECollectionObservation observation) -> void {
+        auto& visited = observation == ECollectionObservation::Values ? visitedValues : visitedCardinalities;
+        if (finding.Result >= EResult::ContainsNonRepeatableOperation || node.IsCallable("TypeOf") || !visited.insert(&node).second) {
+            return;
         }
 
         if (const auto operation = NonRepeatableOperation(node); !operation.empty()) {
@@ -562,11 +557,13 @@ TRowExpressionFinding CheckResolvedRowExpression(const TExprNode& body, const TT
         {
             finding = {EResult::ContainsNonRepeatableOperation, &node, "side effects"};
         } else if (!finding.Node) {
-            finding = ClassifyResolvedOperation(node, types, registry);
+            finding = ClassifyResolvedOperation(node, observation, types, registry);
         }
-        return true;
-    });
-
+        for (size_t i = 0; i < node.ChildrenSize(); ++i) {
+            self(self, *node.Child(i), ObserveChild(node, i, observation));
+        }
+    };
+    visit(visit, body, ECollectionObservation::Values);
     return finding;
 }
 

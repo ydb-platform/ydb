@@ -61,6 +61,8 @@ SELECT String::Strip("YQL ");       -- "YQL"
 * `String::EndsWith(string:String?, suffix:String) -> Bool` - Устаревшая: используйте встроенную функцию [EndsWith](../../builtins/basic.md#starts_ends_with)
 * `String::Reverse(string:String?) -> String?` - удалена в версии [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.02.md#string-module). Используйте [Unicode::Reverse](unicode.md).
 
+`Unicode::Reverse` принимает `Utf8` и возвращает `Utf8`, сохраняя optional-обёртку аргумента. Для колонки `value` типа `String` или `String?` используйте `CAST(Unicode::Reverse(CAST(value AS Utf8)) AS String)`, чтобы получить результат типа `String?`. Невалидный UTF-8 и `NULL` дают `NULL`.
+
   Устаревшие функции, к использованию не рекомендуются.
 
 * `String::AsciiStartsWithIgnoreCase(string:String?, prefix:String) -> Bool`

@@ -169,6 +169,8 @@ namespace NTabletFlatExecutor {
         TVector<ui32> FtKeyColPos;      // keyOrder -> Cols position
         TRowVersion FtMinRowVersion;
         bool FtMergerStarted = false;
+        bool AbortMerge = false;
+        bool GuardMerge = false;
         ui64 AddedGen = 0;
         size_t AddedDeltas = 0;
         NFulltext::TMultiDeltaReader FtMerger;
@@ -397,6 +399,8 @@ namespace NTabletFlatExecutor {
         void StartFulltextMerge() {
             if (!FtMergerStarted) {
                 FtMergerStarted = true;
+                AbortMerge = false;
+                GuardMerge = false;
                 FtMerger.Reset(Conf->FulltextWithRelevance, Conf->FulltextKeySigned);
                 AddedDeltas = 0;
                 RemovedDeltas = 0;
@@ -445,45 +449,60 @@ namespace NTabletFlatExecutor {
                 return;
             }
 
-            // Flush remaining delta-lists
+            // Flush remaining lists. Set GuardMerge when AbortMerge is possible
             StartFulltextMerge();
-            for (const auto& key: FtTokenBuf) {
-                if (!key.IsMergeable(FtMinRowVersion) && key.Gen < RemovedGen && key.Gen < AddedGen) {
-                    ReplayKey(key);
-                }
-            }
-            if (RemovedDeltas > 0) {
-                // Flush and accumulate in RemovedSegments/AddedSegments
-                FlushSegments();
-                for (auto& seg: RemovedSegments) {
-                    WriteFulltextSegment(seg.MaxId, seg.Buf, false, RemovedGen);
-                }
-                if (RemovedWriter.GetCount() > 0) {
-                    WriteFulltextSegment(RemovedWriter.GetMaxId(), RemovedWriter.GetBuf(), false, RemovedGen);
-                }
-            }
-            for (const auto& key: FtTokenBuf) {
-                if (!key.IsMergeable(FtMinRowVersion) && key.Gen > RemovedGen && key.Gen < AddedGen) {
-                    ReplayKey(key);
-                }
-            }
-            if (RemovedDeltas == 0) {
-                // Otherwise, flush only added segments with instant streaming
+            GuardMerge = !Conf->Params->IsFinal && !Conf->FulltextWithRelevance
+                && (AddedDeltas >= 2 || RemovedDeltas >= 2);
+            if (GuardMerge) {
                 FlushSegments();
             }
-            for (auto& seg: AddedSegments) {
-                WriteFulltextSegment(seg.MaxId, seg.Buf, true, AddedGen);
-            }
-            if (FtWriter.GetCount() > 0) {
-                WriteFulltextSegment(FtWriter.GetMaxId(), FtWriter.GetBuf(), true, AddedGen);
-            }
-            for (const auto& key: FtTokenBuf) {
-                if (!key.IsMergeable(FtMinRowVersion) && key.Gen > AddedGen) {
+            if (GuardMerge && AbortMerge) {
+                for (const auto& key: FtTokenBuf) {
                     ReplayKey(key);
+                }
+            } else {
+                for (const auto& key: FtTokenBuf) {
+                    if (!key.IsMergeable(FtMinRowVersion) && key.Gen < RemovedGen && key.Gen < AddedGen) {
+                        ReplayKey(key);
+                    }
+                }
+                if (RemovedDeltas > 0) {
+                    if (!GuardMerge) {
+                        // Merge now so that removed segments are written before added
+                        FlushSegments();
+                    }
+                    for (auto& seg: RemovedSegments) {
+                        WriteFulltextSegment(seg.MaxId, seg.Buf, false, RemovedGen);
+                    }
+                    if (RemovedWriter.GetCount() > 0) {
+                        WriteFulltextSegment(RemovedWriter.GetMaxId(), RemovedWriter.GetBuf(), false, RemovedGen);
+                    }
+                }
+                for (const auto& key: FtTokenBuf) {
+                    if (!key.IsMergeable(FtMinRowVersion) && key.Gen > RemovedGen && key.Gen < AddedGen) {
+                        ReplayKey(key);
+                    }
+                }
+                if (RemovedDeltas == 0 && !GuardMerge) {
+                    // No removed segments: stream merged additions without buffering
+                    FlushSegments();
+                }
+                for (auto& seg: AddedSegments) {
+                    WriteFulltextSegment(seg.MaxId, seg.Buf, true, AddedGen);
+                }
+                if (FtWriter.GetCount() > 0) {
+                    WriteFulltextSegment(FtWriter.GetMaxId(), FtWriter.GetBuf(), true, AddedGen);
+                }
+                for (const auto& key: FtTokenBuf) {
+                    if (!key.IsMergeable(FtMinRowVersion) && key.Gen > AddedGen) {
+                        ReplayKey(key);
+                    }
                 }
             }
 
             FtMergerStarted = false;
+            AbortMerge = false;
+            GuardMerge = false;
             RemovedSegments.clear();
             AddedSegments.clear();
             FtMerger.Reset(Conf->FulltextWithRelevance, Conf->FulltextKeySigned);
@@ -497,11 +516,19 @@ namespace NTabletFlatExecutor {
             i64 freq = 0;
             FtMerger.Start();
             while (FtMerger.Read(docId, freq)) {
+                if (!Conf->Params->IsFinal && !Conf->FulltextWithRelevance && (freq >= 2 || freq <= -2)) {
+                    // Multiple additions of the same document can't be represented in a segment
+                    // without frequency, so replay keys instead of merging them
+                    // Compaction may hit it in edge cases when the addition and the deletion
+                    // land in different SSTs
+                    AbortMerge = true;
+                    return;
+                }
                 if (freq > 0) {
                     Y_ENSURE(freq <= Max<ui32>(), "Merged fulltext frequency exceeds ui32");
                     FtWriter.Add(docId, (ui32)freq);
                     if (FtWriter.GetCount() >= Conf->FulltextMaxSegment) {
-                        if (RemovedDeltas > 0) {
+                        if (GuardMerge || RemovedDeltas > 0) {
                             AddedSegments.emplace_back(FtWriter);
                         } else {
                             WriteFulltextSegment(FtWriter.GetMaxId(), FtWriter.GetBuf(), true, AddedGen);

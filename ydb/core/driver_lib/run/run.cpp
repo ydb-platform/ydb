@@ -1588,7 +1588,7 @@ void TKikimrRunner::InitializeAllocator(const TKikimrRunConfig& runConfig) {
         NMalloc::MallocInfo().SetParam(a.first.c_str(), a.second.c_str());
     }
 
-    const bool useQuotedArrowPool = !allocConfig.HasEnableArrowQuotedAllocator() || allocConfig.GetEnableArrowQuotedAllocator();
+    const bool useQuotedArrowPool = allocConfig.GetEnableArrowQuotedAllocator();
     if (useQuotedArrowPool) {
         NKikimr::SetArrowAllocator(NMiniKQL::GetQuotedArrowMemoryPool());
     }

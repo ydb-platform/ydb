@@ -37,7 +37,7 @@ TTableClient::TImpl::TImpl(std::shared_ptr<TGRpcConnectionsImpl>&& connections, 
     )
 {
     if (DbDriverState_->DiscoveryMode != EDiscoveryMode::Off) {
-        SessionPool_.BindSessionOwners(DbDriverState_->EndpointPool.GetSessionEndpoints());
+        SessionPool_.BindSessionOwners(DbDriverState_->EndpointPool.GetElector());
     }
     auto clientCollector = DbDriverState_->StatCollector.GetClientStatCollector("Table");
     OperationStatCollector_ = clientCollector.OperationStatCollector;

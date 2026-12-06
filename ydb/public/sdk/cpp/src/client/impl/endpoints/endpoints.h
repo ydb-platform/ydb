@@ -107,6 +107,7 @@ public:
 
     // Returns preferred (if presents) or best endpoint
     TEndpointRecord GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred = false) const;
+    TEndpointChannels GetChannels() const;
 
     // Move endpoint to the end
     void PessimizeEndpoint(const std::string& endpoint, const NYdbGrpc::TChannelLifetime* channel = nullptr);

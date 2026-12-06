@@ -77,7 +77,7 @@ public:
         )
     {
         if (DbDriverState_->DiscoveryMode != EDiscoveryMode::Off) {
-            SessionPool_.BindSessionOwners(DbDriverState_->EndpointPool.GetSessionEndpoints());
+            SessionPool_.BindSessionOwners(DbDriverState_->EndpointPool.GetElector());
         }
         SetStatCollector(DbDriverState_->StatCollector.GetClientStatCollector("Query"));
         SessionPool_.SetStatCollector(

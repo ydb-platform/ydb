@@ -217,10 +217,14 @@ TDbDriverStatePtr TDbDriverStateTracker::GetDriverState(
             return strongState;
         }
         {
-            auto forget = [this, key] {
-                std::unique_lock lock(Lock_);
-                States_.erase(key);
-                Notify_.notify_all();
+            auto forget = [this, key](TDbDriverState* state) {
+                {
+                    std::unique_lock lock(Lock_);
+                    States_.erase(key);
+                    Notify_.notify_all();
+                }
+                // A new state uses different cache keys. Existing calls can still finish.
+                DiscoveryClient_->RetireChannels(state->EndpointPool.GetElector().GetChannels(), TDuration::Max());
             };
 
             auto [it, inserted] = States_.try_emplace(key); // creates empty weak_ptr
@@ -233,13 +237,13 @@ TDbDriverStatePtr TDbDriverStateTracker::GetDriverState(
                 if (DiscoveryLongPolling_ && discoveryMode != EDiscoveryMode::Off) {
                     // Poll RPCs use shared_from_this(). Only client handles keep the periodic task alive.
                     auto rpc = TDbDriverStatePtr(std::move(state));
-                    strongState = TDbDriverStatePtr(rpc.get(), [rpc, forget](TDbDriverState*) mutable {
-                        forget();
+                    strongState = TDbDriverStatePtr(rpc.get(), [rpc, forget](TDbDriverState* p) mutable {
+                        forget(p);
                         rpc->EndpointPool.CancelLongPoll();
                         rpc.reset();
                     });
                 } else {
-                    strongState = TDbDriverStatePtr(state.release(), [forget](TDbDriverState* p) { forget(); delete p; });
+                    strongState = TDbDriverStatePtr(state.release(), [forget](TDbDriverState* p) { forget(p); delete p; });
                 }
 
                 strongState->InitCredentials(

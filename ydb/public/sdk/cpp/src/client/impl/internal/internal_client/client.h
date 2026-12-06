@@ -32,7 +32,7 @@ public:
     virtual NThreading::TFuture<TListEndpointsResult> GetEndpoints(std::shared_ptr<TDbDriverState> dbState) = 0;
     virtual void AddPeriodicTask(TPeriodicCb&& cb, TDeadline::Duration period) = 0;
     virtual void PostToResponseQueue(std::function<void()>&& f) = 0;
-    virtual void RetireChannels(TEndpointChannels channels) = 0;
+    virtual void RetireChannels(TEndpointChannels channels, TDuration timeout) = 0;
     virtual TDuration GetGrpcChannelCloseTimeout() const = 0;
     virtual TBalancingPolicy::TImpl GetBalancingSettings() const = 0;
     virtual bool StartStatCollecting(::NMonitoring::IMetricRegistry* sensorsRegistry) = 0;

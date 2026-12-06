@@ -45,7 +45,7 @@ public:
     void CancelLongPoll();
     TEndpointRecord GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred = false) const;
     TDuration TimeSinceLastUpdate() const;
-    TEndpointElectorSafe& GetSessionEndpoints() { return Elector_; }
+    const TEndpointElectorSafe& GetElector() const { return Elector_; }
     void BanEndpoint(const TEndpointKey& endpoint);
     void BanNodeId(std::uint64_t nodeId);
     int GetPessimizationRatio();

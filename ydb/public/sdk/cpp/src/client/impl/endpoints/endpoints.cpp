@@ -144,6 +144,16 @@ void TEndpointElectorSafe::SetNewState(std::vector<TEndpointRecord>&& records, b
     }
 }
 
+TEndpointChannels TEndpointElectorSafe::GetChannels() const {
+    std::shared_lock guard(Mutex_);
+    TEndpointChannels channels;
+    channels.reserve(Records_.size());
+    for (const auto& record : Records_) {
+        channels.push_back(record.Channel);
+    }
+    return channels;
+}
+
 bool TEndpointElectorSafe::IsSessionOwnerPresent(const TEndpointKey& owner, std::uint64_t reportedNodeId) const {
     std::shared_lock guard(Mutex_);
     const auto nodeId = reportedNodeId ? reportedNodeId : owner.NodeId;

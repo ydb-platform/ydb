@@ -396,13 +396,13 @@ void TGRpcConnectionsDeleter::operator()(TGRpcConnectionsImpl* connections) cons
     });
 }
 
-void TGRpcConnectionsImpl::RetireChannels(TEndpointChannels channels) {
+void TGRpcConnectionsImpl::RetireChannels(TEndpointChannels channels, TDuration timeout) {
 #ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
     for (const auto& channel : channels) {
         ChannelPool_.DeleteChannel(channel->CacheKey);
     }
 #endif
-    if (GrpcChannelCloseTimeout_ == TDuration::Max()) {
+    if (timeout == TDuration::Max()) {
         return;
     }
     auto close = [channels = std::move(channels)](bool) {
@@ -410,8 +410,8 @@ void TGRpcConnectionsImpl::RetireChannels(TEndpointChannels channels) {
             channel->Calls.request_stop();
         }
     };
-    if (GrpcChannelCloseTimeout_) {
-        ScheduleCallback(GrpcChannelCloseTimeout_, std::move(close));
+    if (timeout) {
+        ScheduleCallback(timeout, std::move(close));
     } else {
         close(true);
     }

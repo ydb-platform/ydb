@@ -181,6 +181,19 @@ IGfPhGBVwOMnr+uhwtpj4PAOIrlOQD/fBsaRtYuBRdg2
         }
     };
 
+    struct TCacheProbeService {
+        inline static TManualEvent Released;
+
+        struct Stub {
+            explicit Stub(std::shared_ptr<grpc::ChannelInterface>) {}
+            ~Stub() { Released.Signal(); }
+        };
+
+        static std::unique_ptr<Stub> NewStub(std::shared_ptr<grpc::ChannelInterface> channel) {
+            return std::make_unique<Stub>(std::move(channel));
+        }
+    };
+
     class TEndpointRemovalFixture {
     public:
         explicit TEndpointRemovalFixture(uint32_t listedNode = 1)
@@ -533,6 +546,26 @@ Y_UNIT_TEST_SUITE(CppGrpcClientSimpleTest) {
         UNIT_ASSERT(TDeadline::Clock::now() - start >= TDeadline::SafeDurationCast(grace));
         fixture.Table.Release.Signal();
         UNIT_ASSERT(unaffected.GetValue(TDuration::Seconds(10)).IsSuccess());
+    }
+
+    Y_UNIT_TEST(DroppingDatabaseStateReleasesItsCachedChannel) {
+        TEndpointRemovalFixture fixture;
+        TDriver driver(fixture.Config().SetSocketIdleTimeout(TDuration::Max()).SetGrpcChannelCloseTimeout(TDuration::Zero()));
+        auto connections = CreateInternalInterface(driver);
+        TCacheProbeService::Released.Reset();
+        std::stop_token calls;
+        {
+            auto state = connections->GetDriverState(std::string("/Other"), {}, {}, {}, {});
+            state->DiscoveryCompleted().GetValue(TDuration::Seconds(10));
+            auto endpoint = state->EndpointPool.GetEndpoint({});
+            UNIT_ASSERT(endpoint.Channel);
+            calls = endpoint.Channel->Calls.get_token();
+            auto [service, key] = connections->GetServiceConnection<TCacheProbeService>(
+                state, {endpoint.Endpoint, endpoint.NodeId}, TRpcRequestSettings::TEndpointPolicy::UsePreferredEndpointStrictly);
+            UNIT_ASSERT(service);
+        }
+        UNIT_ASSERT(TCacheProbeService::Released.WaitT(TDuration::Seconds(10)));
+        UNIT_ASSERT(!calls.stop_requested());
     }
 
     Y_UNIT_TEST(ZeroTimeoutStopsTheChannelAfterPublishingDiscovery) {

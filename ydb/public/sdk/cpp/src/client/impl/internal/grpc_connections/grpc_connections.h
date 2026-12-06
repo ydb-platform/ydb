@@ -762,7 +762,7 @@ public:
     TAsyncListEndpointsResult GetEndpoints(TDbDriverStatePtr dbState) override;
     TListEndpointsResult MutateDiscovery(TListEndpointsResult result, const TDbDriverState* dbDriverState);
 
-    void RetireChannels(TEndpointChannels channels) override;
+    void RetireChannels(TEndpointChannels channels, TDuration timeout) override;
     TDuration GetGrpcChannelCloseTimeout() const override { return GrpcChannelCloseTimeout_; }
 
     bool GetDrainOnDtors() const;

@@ -150,8 +150,9 @@ std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::Updat
                 }
             }
             LastUpdateTime_ = TInstant::Now().MicroSeconds();
-            Elector_.SetNewState(std::move(records), Client_->GetGrpcChannelCloseTimeout() != TDuration::Max(),
-                [this](TEndpointChannels channels) { Client_->RetireChannels(std::move(channels)); });
+            const auto timeout = Client_->GetGrpcChannelCloseTimeout();
+            Elector_.SetNewState(std::move(records), timeout != TDuration::Max(),
+                [this, timeout](TEndpointChannels channels) { Client_->RetireChannels(std::move(channels), timeout); });
         }
         TEndpointUpdateResult update{result.DiscoveryStatus, result.Unchanged};
         if (onUpdate) {

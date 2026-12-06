@@ -1105,6 +1105,14 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         UNIT_ASSERT_VALUES_EQUAL(mgr.PersistentBufferBarriers.size(), 0);
     }
 
+    // Restore accepts an unchecked barrier header only when its RecordIdx is below the limit, so a
+    // registration must not create header 0 when the limit is zero.
+    Y_UNIT_TEST(CanMoveBarrierRespectsZeroLimitOnEmptyTable) {
+        auto mgr = MakeManager();
+        UNIT_ASSERT(!mgr.CanMoveBarrier(100, /*barriersLimit=*/0));
+        UNIT_ASSERT(mgr.CanMoveBarrier(100, /*barriersLimit=*/1));
+    }
+
     Y_UNIT_TEST(AddBarrierAcceptsLastRecordIdxInsideLimit) {
         auto mgr = MakeManager();
         TPersistentBufferBarriers header{};

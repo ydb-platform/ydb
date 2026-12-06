@@ -12472,6 +12472,20 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             /*checksumsDisabled=*/false, /*restartBarriersLimit=*/0);
     }
 
+    // Restore accepts an unchecked barrier header only below MaxBarriersLimit, so registration must not
+    // write a header that the same buffer would drop on restart: with a zero limit it is refused.
+    Y_UNIT_TEST(PersistentBufferRegistrationRefusedWithZeroBarriersLimit) {
+        TTestContext ctx;
+        NDDisk::TPersistentBufferFormat format;
+        format.EnableChecksums = false;
+        format.MaxBarriersLimit = 0;
+        const auto disk = ctx.CreateDDisk(123, 1, format);
+        const auto creds = Connect(ctx, disk.PBServiceId, 100, 1, 0, false);
+        AssertStatus(SendToDDiskAndWait<NDDisk::TEvRegisterPersistentBufferResult>(ctx, disk.PBServiceId,
+            new NDDisk::TEvRegisterPersistentBuffer(creds, GetRegistrationToken(ctx, disk.PBServiceId, creds))),
+            TReplyStatus::OVERFILL);
+    }
+
     // BatchSize is read from disk: a value whose record headers do not fit in the header sector
     // must make restore skip the header instead of reading past the sector buffer. The rest of the
     // sector is filled with copies of the valid record (the last one truncated at the sector end), so

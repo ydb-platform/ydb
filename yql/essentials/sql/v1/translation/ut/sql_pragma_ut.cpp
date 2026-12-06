@@ -5,6 +5,49 @@
 
 using namespace NSQLTranslationV1;
 
+Y_UNIT_TEST_SUITE(TestBitStringSemanticsPragma) {
+
+Y_UNIT_TEST(LowersCallsInBothLanguageVersions) {
+    const std::pair<NYql::TLangVersion, TStringBuf> defaults[] = {
+        {NYql::MakeLangVersion(2026, 2), "TestBitLegacy"},
+        {NYql::MakeLangVersion(2026, 3), "TestBitNew"},
+    };
+    for (const auto& [version, defaultImplementation] : defaults) {
+        NSQLTranslation::TTranslationSettings settings;
+        settings.LangVer = version;
+        const std::pair<TStringBuf, TStringBuf> cases[] = {
+            {"", defaultImplementation},
+            {"legacy", "TestBitLegacy"},
+            {"new", "TestBitNew"},
+            {"fail", "TestBitFailOnString"},
+        };
+        for (const auto& [mode, binding] : cases) {
+            TStringBuilder query;
+            if (mode) {
+                query << "PRAGMA TestBitStringSemantics = '" << mode << "'; ";
+            }
+            query << "SELECT TestBit('a', 0);";
+            const auto result = SqlToYqlWithSettings(query, settings);
+            UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
+            UNIT_ASSERT_STRING_CONTAINS(GetPrettyPrint(result), TStringBuilder() << "(bind core_module '\"" << binding << "\")");
+        }
+    }
+}
+
+Y_UNIT_TEST(RejectsInvalidModes) {
+    for (const TString& query : {
+             "PRAGMA TestBitStringSemantics; SELECT 1;",
+             "PRAGMA TestBitStringSemantics = 'other'; SELECT 1;",
+             "PRAGMA TestBitStringSemantics('legacy', 'new'); SELECT 1;",
+         }) {
+        const auto result = SqlToYql(query);
+        UNIT_ASSERT(!result.IsOk());
+        UNIT_ASSERT_STRING_CONTAINS(Err2Str(result), "Expected `legacy|new|fail' argument for: TestBitStringSemantics");
+    }
+}
+
+} // Y_UNIT_TEST_SUITE(TestBitStringSemanticsPragma)
+
 Y_UNIT_TEST_SUITE(SqlProjectSettings) {
 Y_UNIT_TEST(LibrarySubsetRetainsScopedPragmas) {
     NYql::TProjectSettings settings;

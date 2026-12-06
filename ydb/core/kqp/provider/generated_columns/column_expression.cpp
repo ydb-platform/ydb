@@ -382,13 +382,26 @@ bool CheckTypeAnnotationEffects(const TExprNode::TPtr& body, TExprContext& ctx) 
     return false;
 }
 
+TExprNode::TPtr CompileVersionedSql(const TString& sqlText, ui32 exprTextVersion, const TDiagnostics& diagnostics,
+    TExprContext& ctx, const TColumnExpressionSql& sql, const TString* generatedBody)
+{
+    switch (exprTextVersion) {
+        case 1:
+            return NColumnExpression::CompileSqlV1(sqlText, ctx, sql, generatedBody);
+        default:
+            ctx.AddError(TIssue(TStringBuilder() << diagnostics.Subject
+                << " has unsupported expression text version " << exprTextVersion));
+            return nullptr;
+    }
+}
+
 // Compiles `SELECT <expr> [FROM <source>];` down to the projection lambda and rejects
 // everything that is not a scalar expression over the row
-TExprNode::TPtr CompileScalarExpr(const TString& sqlText, const TDiagnostics& diagnostics, const TString* generatedBody,
+TExprNode::TPtr CompileScalarExpr(const TString& sqlText, ui32 exprTextVersion, const TDiagnostics& diagnostics, const TString* generatedBody,
     TExprContext& ctx, const TColumnExpressionSql& sql)
 {
     const bool generated = generatedBody != nullptr;
-    auto queryGraph = NColumnExpression::CompileSql(sqlText, ctx, sql, generatedBody);
+    auto queryGraph = CompileVersionedSql(sqlText, exprTextVersion, diagnostics, ctx, sql, generatedBody);
     if (!queryGraph) {
         ctx.AddError(TIssue(diagnostics.CompileFailure));
         return nullptr;
@@ -453,10 +466,10 @@ TMaybe<TVector<TExprNode::TPtr>> SplitBatchProjection(const TExprNode::TPtr& bat
     return lambdas;
 }
 
-TExprNode::TPtr CompileStoredProjection(const TString& sqlText, const TDiagnostics& diagnostics,
+TExprNode::TPtr CompileStoredProjection(const TString& sqlText, ui32 exprTextVersion, const TDiagnostics& diagnostics,
     TExprContext& ctx, const TColumnExpressionSql& sql)
 {
-    auto graph = NColumnExpression::CompileSql(sqlText, ctx, sql, nullptr);
+    auto graph = CompileVersionedSql(sqlText, exprTextVersion, diagnostics, ctx, sql, nullptr);
     if (!graph) {
         ctx.AddError(TIssue(diagnostics.CompileFailure));
         return nullptr;
@@ -479,10 +492,10 @@ TExprNode::TPtr CompileStoredProjection(const TString& sqlText, const TDiagnosti
     return nullptr;
 }
 
-TMaybe<TVector<TExprNode::TPtr>> CompileStoredProjectionBatch(const TString& sqlText, size_t count,
+TMaybe<TVector<TExprNode::TPtr>> CompileStoredProjectionBatch(const TString& sqlText, ui32 exprTextVersion, size_t count,
     const TDiagnostics& diagnostics, TExprContext& ctx, const TColumnExpressionSql& sql)
 {
-    auto projection = CompileStoredProjection(sqlText, diagnostics, ctx, sql);
+    auto projection = CompileStoredProjection(sqlText, exprTextVersion, diagnostics, ctx, sql);
     if (!projection) {
         return Nothing();
     }
@@ -534,7 +547,7 @@ TExprNode::TPtr CompileGeneratedProjection(const TGeneratedColumnDefinition& col
     const TColumnExpressionSql& sql, TExprContext& ctx)
 {
     const TString query = AssembleGeneratedQuery(column.Expression);
-    return CompileScalarExpr(query, GeneratedDiagnostics(column.Name), &column.Expression, ctx, sql);
+    return CompileScalarExpr(query, column.ExprTextVersion, GeneratedDiagnostics(column.Name), &column.Expression, ctx, sql);
 }
 
 TMaybe<TVector<TExprNode::TPtr>> CompileStoredProjections(TConstArrayRef<TGeneratedColumnDefinition> columns,
@@ -542,15 +555,21 @@ TMaybe<TVector<TExprNode::TPtr>> CompileStoredProjections(TConstArrayRef<TGenera
 {
     if (columns.size() == 1) {
         const auto& column = columns.front();
-        return CompileStoredProjectionBatch(AssembleGeneratedQuery(column.Expression), 1, GeneratedDiagnostics(column.Name), ctx, sql);
+        return CompileStoredProjectionBatch(AssembleGeneratedQuery(column.Expression), column.ExprTextVersion, 1, GeneratedDiagnostics(column.Name), ctx, sql);
     }
 
     TVector<TString> bodies;
     bodies.reserve(columns.size());
+    const auto version = columns.front().ExprTextVersion;
     for (const auto& column : columns) {
+        if (column.ExprTextVersion != version) {
+            ctx.AddError(TIssue(TStringBuilder() << GeneratedDiagnostics(column.Name).Subject << " has expression text version "
+                << column.ExprTextVersion << ", but the batch uses version " << version));
+            return Nothing();
+        }
         bodies.push_back(column.Expression);
     }
-    return CompileStoredProjectionBatch(AssembleBatchQuery(bodies, GeneratedSourceClause), columns.size(),
+    return CompileStoredProjectionBatch(AssembleBatchQuery(bodies, GeneratedSourceClause), version, columns.size(),
         BatchDiagnostics(/*generated=*/true), ctx, sql);
 }
 
@@ -623,13 +642,13 @@ bool CheckDefaultExpressionPragmas(const TStringBuf prefix, const NSQLTranslatio
     return false;
 }
 
-TExprNode::TPtr CompileDefaultExpr(const TString& sqlText, const TString& columnName, TExprContext& ctx,
+TExprNode::TPtr CompileDefaultExpr(const TString& sqlText, ui32 exprTextVersion, const TString& columnName, TExprContext& ctx,
     const TColumnExpressionSql& sql)
 {
     const TDiagnostics diagnostics = DefaultDiagnostics(columnName);
 
     // The DEFAULT envelope has no FROM, so any read at all is a subquery
-    auto lambda = CompileScalarExpr(sqlText, diagnostics, nullptr, ctx, sql);
+    auto lambda = CompileScalarExpr(sqlText, exprTextVersion, diagnostics, nullptr, ctx, sql);
     if (!lambda) {
         return nullptr;
     }
@@ -642,7 +661,7 @@ TExprNode::TPtr CompileDefaultExpr(const TString& sqlText, const TString& column
     return lambda;
 }
 
-TMaybe<TVector<TExprNode::TPtr>> CompileStoredDefaultExprs(TConstArrayRef<TString> expressions, TConstArrayRef<TString> columnNames,
+TMaybe<TVector<TExprNode::TPtr>> CompileStoredDefaultExprs(TConstArrayRef<TString> expressions, ui32 exprTextVersion, TConstArrayRef<TString> columnNames,
     TExprContext& ctx, const TColumnExpressionSql& sql)
 {
     if (columnNames.empty()) {
@@ -655,7 +674,7 @@ TMaybe<TVector<TExprNode::TPtr>> CompileStoredDefaultExprs(TConstArrayRef<TStrin
         return Nothing();
     }
     const auto diagnostics = columnNames.size() == 1 ? DefaultDiagnostics(columnNames.front()) : BatchDiagnostics(/*generated=*/false);
-    return CompileStoredProjectionBatch(AssembleDefaultQuery(expressions), columnNames.size(), diagnostics, ctx, sql);
+    return CompileStoredProjectionBatch(AssembleDefaultQuery(expressions), exprTextVersion, columnNames.size(), diagnostics, ctx, sql);
 }
 
 }   // namespace NYql

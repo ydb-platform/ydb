@@ -74,7 +74,7 @@ SELECT FormatCode(ListCode(
     AtomCode("bar")));
 -- (
 -- (return '('"foo" '"bar"))
--- );
+-- )
 
 SELECT FormatCode(ListCode(AsList(
     AtomCode("foo"),

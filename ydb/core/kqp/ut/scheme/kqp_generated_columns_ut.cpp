@@ -281,6 +281,8 @@ void CheckGeneratedColumnPersisted(const std::string& createTable, bool expectSt
         UNIT_ASSERT_VALUES_EQUAL(generated.GetStored(), expectStored);
 
         UNIT_ASSERT_VALUES_EQUAL(generated.GetExprText(), expectedExpr);
+        UNIT_ASSERT(generated.HasExprTextVersion());
+        UNIT_ASSERT_VALUES_EQUAL(generated.GetExprTextVersion(), 1u);
         UNIT_ASSERT_VALUES_EQUAL(generated.DependencyColumnNamesSize(), dependencies.size());
         size_t index = 0;
         for (const auto dependency : dependencies) {

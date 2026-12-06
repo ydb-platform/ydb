@@ -233,6 +233,19 @@ struct TColumnExpressionBatch {
     size_t Size() const {
         return Columns.size();
     }
+
+    TMaybe<ui32> GetExprTextVersion(TExprContext& ctx) const {
+        const ui32 version = Columns.front()->DefaultExpression->ExprTextVersion;
+        for (const auto* column : Columns) {
+            const ui32 columnVersion = column->DefaultExpression->ExprTextVersion;
+            if (columnVersion != version) {
+                ctx.AddError(TIssue(TStringBuilder() << ColumnExpressionSubject(*column) << " has expression text version "
+                    << columnVersion << ", but the batch uses version " << version));
+                return Nothing();
+            }
+        }
+        return version;
+    }
 };
 
 TVector<TGeneratedColumnDefinition> CollectGeneratedExpressions(const TKikimrTableDescription& table) {
@@ -246,7 +259,7 @@ TVector<TGeneratedColumnDefinition> CollectGeneratedExpressions(const TKikimrTab
             continue;
         }
 
-        batch.push_back({name, column->DefaultExpression->ExprText});
+        batch.push_back({name, column->DefaultExpression->ExprText, nullptr, column->DefaultExpression->ExprTextVersion});
     }
 
     return batch;
@@ -336,7 +349,6 @@ IGraphTransformer::TStatus CompileGeneratedLambdas(TKikimrTableDescription& tabl
     if (columns.empty()) {
         return IGraphTransformer::TStatus::Ok;
     }
-
     const auto sql = MakeColumnExpressionSql(sessionCtx.Query().Type, cluster, sessionCtx.Config(), ctx, typeCtx.Modules);
     auto compiled = CompileGeneratedColumns(columns, sql, ctx, /*validate=*/false);
     if (!compiled) {
@@ -449,7 +461,7 @@ IGraphTransformer::TStatus CompileDefaultColumnLambda(const TKikimrColumnMetadat
 {
     const TString query = AssembleDefaultQuery(column.DefaultExpression->ExprText);
     const auto sql = MakeColumnExpressionSql(EKikimrQueryType::Query, cluster, sessionCtx.Config(), ctx, typeCtx.Modules);
-    lambda = CompileDefaultExpr(query, column.Name, ctx, sql);
+    lambda = CompileDefaultExpr(query, column.DefaultExpression->ExprTextVersion, column.Name, ctx, sql);
     return PrepareDefaultColumnLambda(column, columnType, sessionCtx, typeCtx, ctx, lambda);
 }
 
@@ -462,7 +474,7 @@ IGraphTransformer::TStatus ValidateColumnExpression(TKikimrColumnMetadata& colum
     if (expression.IsGenerated()) {
         YQL_ENSURE(generatedSchema);
         const auto sql = MakeColumnExpressionSql(sessionCtx.Query().Type, cluster, sessionCtx.Config(), ctx, types.Modules);
-        auto compiled = ValidateGeneratedColumn({column.Name, expression.ExprText, &columnType}, sql, *generatedSchema, ctx);
+        auto compiled = ValidateGeneratedColumn({column.Name, expression.ExprText, &columnType, expression.ExprTextVersion}, sql, *generatedSchema, ctx);
         if (!compiled) {
             return IGraphTransformer::TStatus::Error;
         }
@@ -487,9 +499,13 @@ IGraphTransformer::TStatus CompileDefaultExpressionLambdas(TKikimrTableDescripti
     if (batch.Empty()) {
         return IGraphTransformer::TStatus::Ok;
     }
+    const auto exprTextVersion = batch.GetExprTextVersion(ctx);
+    if (!exprTextVersion) {
+        return IGraphTransformer::TStatus::Error;
+    }
 
     const auto sql = MakeColumnExpressionSql(EKikimrQueryType::Query, cluster, sessionCtx.Config(), ctx, typeCtx.Modules);
-    auto lambdas = CompileStoredDefaultExprs(batch.Expressions, batch.ColumnNames, ctx, sql);
+    auto lambdas = CompileStoredDefaultExprs(batch.Expressions, *exprTextVersion, batch.ColumnNames, ctx, sql);
     if (!lambdas) {
         return IGraphTransformer::TStatus::Error;
     }

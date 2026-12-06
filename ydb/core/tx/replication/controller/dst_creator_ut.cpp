@@ -459,6 +459,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         });
         auto* expression = source->MutableColumns(1)->MutableDefaultFromExpression();
         expression->SetExprText("RandomNumber(1)");
+        expression->SetExprTextVersion(1);
         expression->SetStored(true);
         expression->SetWritable(true);
         env.CreateTable("/Root", *source);

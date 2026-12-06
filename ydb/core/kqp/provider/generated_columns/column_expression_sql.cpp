@@ -403,7 +403,7 @@ bool CheckCompiledPgCalls(const TExprNode::TPtr& graph, TExprContext& ctx) {
 
 } // namespace
 
-TExprNode::TPtr CompileSql(const TString& sqlText, TExprContext& ctx,
+TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx,
     const TColumnExpressionSql& sql,
     const TString* generatedBody)
 {

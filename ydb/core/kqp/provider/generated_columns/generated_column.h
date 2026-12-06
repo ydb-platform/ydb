@@ -18,6 +18,7 @@ struct TGeneratedColumnDefinition {
     TString Expression; // Raw SQL between GENERATED ALWAYS AS (...).
     // If supplied, also check whether the expression can initialize this column.
     const TTypeAnnotationNode* DeclaredType = nullptr;
+    ui32 ExprTextVersion = 1;
 };
 
 // Borrowed for the duration of validation. RowType describes all available inputs,

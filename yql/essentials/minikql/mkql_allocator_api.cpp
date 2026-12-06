@@ -46,7 +46,7 @@ void InitializeAllocatorApi(const TAllocatorApiV1& allocatorApi) {
     MKQL_ENSURE(!ExternalAllocatorFunctions.Allocate ||
                     (ExternalAllocatorFunctions.Allocate == allocatorApi.Allocate && ExternalAllocatorFunctions.Free == allocatorApi.Free),
                 "Cannot mix allocator service providers in one module");
-    ExternalAllocatorFunctions = {allocatorApi.Allocate, allocatorApi.Free};
+    ExternalAllocatorFunctions = {.Allocate = allocatorApi.Allocate, .Free = allocatorApi.Free};
 }
 
 void ValidateAllocatorService(const TAllocatorApiV1& allocatorApi) {

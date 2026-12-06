@@ -5,7 +5,7 @@
 namespace NYql::NColumnExpression {
 
 TStringBuf GetEvaluationCallName(TStringBuf name);
-TExprNode::TPtr CompileSql(const TString& sqlText, TExprContext& ctx, const TColumnExpressionSql& sql,
+TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx, const TColumnExpressionSql& sql,
     const TString* generatedBody);
 
 // These helpers only translate and extract projections. ValidateGeneratedColumn

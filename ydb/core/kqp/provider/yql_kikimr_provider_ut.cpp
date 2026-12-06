@@ -290,6 +290,18 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
         }
     }
 
+    Y_UNIT_TEST(ColumnExpressionRejectsUnsupportedTextVersion) {
+        auto config = MakeIntrusive<TKikimrConfiguration>();
+        const TString query = AssembleDefaultQuery(TString("42"));
+        TExprContext ctx;
+        NKikimr::NKqp::TKqpTranslationSettingsBuilder settings(
+            EKikimrQueryType::Query, "/Root", query, config->GetYqlBindingsMode(), nullptr);
+        settings.SetFromConfig(*config);
+
+        UNIT_ASSERT(!CompileDefaultExpr(query, 2, "value", ctx, {settings.Build(ctx), settings.GetIsAmbiguityError(), {}}));
+        UNIT_ASSERT_STRING_CONTAINS(ctx.IssueManager.GetIssues().ToString(), "unsupported expression text version 2");
+    }
+
     Y_UNIT_TEST(DefaultExpressionBatchCompilesInProjectionOrder) {
         auto config = MakeIntrusive<TKikimrConfiguration>();
         IModuleResolver::TPtr modules;
@@ -311,7 +323,7 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
             EKikimrQueryType::Ddl, "/Root", query, config->GetYqlBindingsMode(), nullptr);
         settings.SetFromConfig(*config);
 
-        auto lambdas = CompileStoredDefaultExprs(expressions, columnNames, ctx, {settings.Build(ctx), settings.GetIsAmbiguityError(), modules});
+        auto lambdas = CompileStoredDefaultExprs(expressions, 1, columnNames, ctx, {settings.Build(ctx), settings.GetIsAmbiguityError(), modules});
         UNIT_ASSERT_C(lambdas, ctx.IssueManager.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(lambdas->size(), expressions.size());
 
@@ -334,7 +346,7 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
             EKikimrQueryType::Ddl, "/Root", query, config->GetYqlBindingsMode(), nullptr);
         settings.SetFromConfig(*config);
 
-        const auto lambda = CompileDefaultExpr(query, "v", ctx, {settings.Build(ctx), settings.GetIsAmbiguityError(), {}});
+        const auto lambda = CompileDefaultExpr(query, 1, "v", ctx, {settings.Build(ctx), settings.GetIsAmbiguityError(), {}});
         UNIT_ASSERT_C(lambda, ctx.IssueManager.GetIssues().ToString());
         const auto& negate = lambda->Tail();
         UNIT_ASSERT(negate.IsCallable("Not"));
@@ -357,7 +369,7 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
             EKikimrQueryType::Query, "/Root", query, config->GetYqlBindingsMode(), nullptr);
         settings.SetFromConfig(*config);
 
-        auto lambdas = CompileStoredDefaultExprs(expressions, columnNames, ctx, {settings.Build(ctx), settings.GetIsAmbiguityError(), modules});
+        auto lambdas = CompileStoredDefaultExprs(expressions, 1, columnNames, ctx, {settings.Build(ctx), settings.GetIsAmbiguityError(), modules});
         UNIT_ASSERT_C(lambdas, ctx.IssueManager.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(lambdas->size(), 1);
         UNIT_ASSERT(!lambdas->front()->Tail().IsList());
@@ -376,7 +388,7 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
         settings.SetFromConfig(*config);
 
         const TVector<TString> columnNames = {"only_one"};
-        UNIT_ASSERT(!CompileStoredDefaultExprs(expressions, columnNames, ctx, {settings.Build(ctx), settings.GetIsAmbiguityError(), modules}));
+        UNIT_ASSERT(!CompileStoredDefaultExprs(expressions, 1, columnNames, ctx, {settings.Build(ctx), settings.GetIsAmbiguityError(), modules}));
         UNIT_ASSERT_STRING_CONTAINS(
             ctx.IssueManager.GetIssues().ToString(),
             "Column expression batch expected 1 projection, but got 2");

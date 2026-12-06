@@ -1,9 +1,11 @@
+#include <ydb/core/base/counters.h>
 #include <ydb/core/protos/table_stats.pb.h>
 #include <ydb/core/sys_view/common/registry.h>
 #include <ydb/core/tablet/tablet_metrics.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/columnshard/columnshard_impl.h>
 #include <ydb/core/tx/columnshard/engines/column_engine_logs.h>
+#include <ydb/core/tx/columnshard/engines/predicate/filter.h>
 #include <ydb/core/tx/columnshard/engines/protos/essential_stats.pb.h>
 #include <ydb/core/tx/columnshard/hooks/testing/controller.h>
 #include <ydb/core/tx/columnshard/test_helper/columnshard_ut_common.h>
@@ -152,6 +154,13 @@ public:
             "'('('PathId (Uint64 '%" PRIu64 ")) '('StorageId (String '%s)))", pathId.GetRawValue(), EscapeMiniKQLString(storageId).c_str());
     }
 
+    void RebootWithBlockedCoordinator(TBlockEvents<TEvMediatorTimecast::TEvSubscribeReadStepResult>& replies) {
+        Reboot();
+        Runtime.WaitFor("blocked coordinator reply", [&] {
+            return !replies.empty();
+        }, TDuration::Seconds(10));
+    }
+
     void AllowBatches(const std::optional<ui32> limit) {
         Controller->SetPortionBatchesLimit(limit);
         ForwardToTablet(Runtime, TTestTxConfig::TxTablet0, Sender, new TEvPrivate::TEvPeriodicWakeup(true));
@@ -245,7 +254,8 @@ public:
 
     ui64 GetSimpleCounter(const TString& name) {
         ForwardToTablet(Runtime, TTestTxConfig::TxTablet0, Sender, new TEvTablet::TEvGetCounters());
-        const auto ev = Runtime.GrabEdgeEventRethrow<TEvTablet::TEvGetCountersResponse>(Sender);
+        const auto ev = Runtime.GrabEdgeEventRethrow<TEvTablet::TEvGetCountersResponse>(Sender, TDuration::Seconds(10));
+        UNIT_ASSERT_C(ev, "no counter response for " << name);
         for (const auto& counter : ev->Get()->Record.GetTabletCounters().GetAppCounters().GetSimpleCounters()) {
             if (counter.GetName() == name) {
                 return counter.GetValue();
@@ -280,16 +290,13 @@ public:
 }   // namespace
 
 Y_UNIT_TEST_SUITE(TColumnShardDeferredPortionLoading) {
-    Y_UNIT_TEST(LoadsEveryPortionInBatches) {
+    Y_UNIT_TEST(LoadsEveryPortionWhileMediatorTimeIsUnavailable) {
         TShardWithPortions shard;
-        shard.Reboot();
+        TBlockEvents<TEvMediatorTimecast::TEvSubscribeReadStepResult> coordinatorReplies(shard.Runtime);
+        shard.RebootWithBlockedCoordinator(coordinatorReplies);
         shard.WaitBatchesLoaded(3);
         UNIT_ASSERT(shard.Engine().AreAllPortionsLoaded(std::nullopt));
         UNIT_ASSERT_VALUES_EQUAL(shard.Engine().GetTables().begin()->second->GetPortions().size(), 3);
-
-        auto reader = shard.StartScan({ 0, 499 });
-        UNIT_ASSERT(reader->WaitScannerAnswer());
-        UNIT_ASSERT_VALUES_EQUAL(shard.ReadRows(*reader), 300);
     }
 
     // the newest portion comes first, so a scan of recent keys does not wait for the rest
@@ -576,15 +583,94 @@ Y_UNIT_TEST_SUITE(TColumnShardDeferredPortionLoading) {
         UNIT_ASSERT_VALUES_EQUAL(shard.GetSimpleCounter("ColumnShard/ScansWaitingLoadedPortions"), 0);
     }
 
-    Y_UNIT_TEST(ScanWaitingForSnapshotIsCounted) {
-        TShardWithPortions shard;
-        TShardReader reader(
-            shard.Runtime, TTestTxConfig::TxTablet0, TableId, NOlap::TSnapshot(shard.Snapshot.GetPlanStep() + 1000000, Max<ui64>()));
+    Y_UNIT_TEST(ScanAtLastPlannedStepRunsDuringCatchUp) {
+        TShardWithPortions shard({ .DeferredLoading = false });
+        TBlockEvents<TEvMediatorTimecast::TEvSubscribeReadStepResult> coordinatorReplies(shard.Runtime);
+        shard.RebootWithBlockedCoordinator(coordinatorReplies);
+
+        auto reader = shard.StartScan({ 0, 99 });
+        UNIT_ASSERT(reader->WaitScannerAnswer(TDuration::Seconds(10)));
+        UNIT_ASSERT_VALUES_EQUAL(shard.ReadRows(*reader), 100);
+    }
+
+    Y_UNIT_TEST(FutureScanRequestsPlanStepAfterCatchUp) {
+        TShardWithPortions shard({ .DeferredLoading = false });
+        TBlockEvents<TEvMediatorTimecast::TEvSubscribeReadStepResult> coordinatorReplies(shard.Runtime);
+        shard.RebootWithBlockedCoordinator(coordinatorReplies);
+        const ui64 step = shard.Snapshot.GetPlanStep() + 1000000;
+        TBlockEvents<TEvMediatorTimecast::TEvWaitPlanStep> waits(shard.Runtime);
+        TShardReader reader(shard.Runtime, TTestTxConfig::TxTablet0, TableId, NOlap::TSnapshot::MaxForPlanStep(step));
         reader.SetReplyColumnIds(shard.Table.GetColumnIds({ "timestamp" }));
         reader.AddRange(MakeTestRange({ 100, 200 }, true, true, shard.Table.Pk));
         reader.StartScanner();
         UNIT_ASSERT(!reader.WaitScannerAnswer(NoAnswerWait));
         UNIT_ASSERT_VALUES_EQUAL(shard.GetSimpleCounter("ColumnShard/ScansWaitingSnapshot"), 1);
+        UNIT_ASSERT(waits.empty());
+        coordinatorReplies.Unblock();
+        shard.Runtime.WaitFor("scan plan step request", [&] {
+            return !waits.empty();
+        }, TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(waits.front()->Get()->PlanStep, step);
+    }
+
+    Y_UNIT_TEST(WriteWaitsForMediatorTime) {
+        TShardWithPortions shard({ .DeferredLoading = false });
+        TBlockEvents<TEvMediatorTimecast::TEvSubscribeReadStepResult> coordinatorReplies(shard.Runtime);
+        shard.RebootWithBlockedCoordinator(coordinatorReplies);
+
+        shard.StartWrite({ 600, 610 }, NEvWrite::EModificationType::Upsert, /*lockId=*/0);
+        const auto queuedWrites = GetServiceCounters(shard.Runtime.GetAppData().Counters, "tablets")
+                                      ->GetSubgroup("subsystem", "columnshard")
+                                      ->GetSubgroup("module_id", "CS")
+                                      ->GetSubgroup("activity", "writing")
+                                      ->FindCounter("Value/Write/Queue/Size");
+        UNIT_ASSERT(queuedWrites);
+        shard.Runtime.WaitFor("write queued during catch-up", [&] {
+            return queuedWrites->Val() == 1;
+        }, TDuration::Seconds(10));
+
+        coordinatorReplies.Unblock();
+        const auto result = shard.Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(shard.Sender, TDuration::Seconds(10));
+        UNIT_ASSERT(result);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+    }
+
+    Y_UNIT_TEST(WriteTimesOutDuringMediatorCatchUp) {
+        TShardWithPortions shard({ .DeferredLoading = false });
+        TBlockEvents<TEvMediatorTimecast::TEvSubscribeReadStepResult> coordinatorReplies(shard.Runtime);
+        shard.RebootWithBlockedCoordinator(coordinatorReplies);
+        shard.Runtime.EnableScheduleForActor(coordinatorReplies.front()->GetRecipientRewrite());
+
+        const auto sentAt = shard.Runtime.GetCurrentTime();
+        shard.StartWriteWithTimeout({ 600, 610 }, 0);
+        const auto result = shard.Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(shard.Sender, TDuration::Seconds(10));
+        UNIT_ASSERT(result);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED);
+        UNIT_ASSERT_GE(shard.Runtime.GetCurrentTime() - sentAt, TDuration::Seconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(shard.GetSimpleCounter("ColumnShard/WritesInFly"), 0);
+    }
+
+    Y_UNIT_TEST(LockRangeMemoryLimitAbortsQueuedWriteOnAnotherTable) {
+        TShardWithPortions shard({ .TableCount = 2, .DeferredLoading = false });
+        TBlockEvents<TEvMediatorTimecast::TEvSubscribeReadStepResult> coordinatorReplies(shard.Runtime);
+        shard.RebootWithBlockedCoordinator(coordinatorReplies);
+
+        shard.StartWrite({ 600, 610 }, NEvWrite::EModificationType::Upsert, LockId);
+        UNIT_ASSERT_VALUES_EQUAL(shard.GetSimpleCounter("ColumnShard/WritesInFly"), 1);
+        UNIT_ASSERT(!shard.Operations().GetLockOptional(LockId));
+
+        const auto ranges =
+            NOlap::TPKRangesFilter::BuildFromRecordBatchLines(MakeTestBatch<arrow::UInt64Type>({ "key" }, std::vector<ui64>{ 1 }));
+        shard.Runtime.GetAppData().ColumnShardConfig.SetInFlightLocksRangesBytesLimit(ranges->GetMemorySize() - 1);
+        auto secondWriter = shard.Runtime.AllocateEdgeActor();
+        UNIT_ASSERT(WriteData(shard.Runtime, secondWriter, 3, TableId + 1, MakeTestBlob({ 600, 610 }, shard.Table.Schema), shard.Table.Schema,
+            false, nullptr, NEvWrite::EModificationType::Upsert, LockId));
+
+        for (const auto& writer : { secondWriter, shard.Sender }) {
+            const auto result = shard.Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(writer, TDuration::Seconds(10));
+            UNIT_ASSERT(result);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN);
+        }
     }
 
     // an insert reads the rows it writes through an internal scan
@@ -657,6 +743,7 @@ Y_UNIT_TEST_SUITE(TColumnShardDeferredPortionLoading) {
             shard.WriteAndCommit(TableId, { 600, 610 });
         }
         shard.Runtime.GetAppData().FeatureFlags.SetEnableCompactionOverloadDetection(true);
+        shard.Runtime.EnableScheduleForActor(shard.Controller->GetTheOnlyShard()->SelfId());
         shard.StartWrite({ 700, 710 });
         UNIT_ASSERT(!shard.IsWriteAnswered());
 
@@ -665,9 +752,9 @@ Y_UNIT_TEST_SUITE(TColumnShardDeferredPortionLoading) {
         shard.Runtime.WaitFor("compaction overload cleared", [&] {
             return !shard.Engine().GetTables().begin()->second->GetOptimizerPlanner().GetUsefulMetric().IsCritical();
         }, TDuration::Seconds(60));
-        // the gate's own retry is a scheduled wakeup, which the test runtime drops
-        ForwardToTablet(shard.Runtime, TTestTxConfig::TxTablet0, shard.Sender, new TEvents::TEvWakeup(1));
-        UNIT_ASSERT_VALUES_EQUAL(shard.WaitWriteStatus(), (ui32)NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+        const auto result = shard.Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(shard.Sender, TDuration::Seconds(10));
+        UNIT_ASSERT(result);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
         UNIT_ASSERT_VALUES_EQUAL(shard.Controller->GetPortionBatchesLoaded(), 1);
     }
 

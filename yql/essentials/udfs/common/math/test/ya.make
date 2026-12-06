@@ -8,4 +8,8 @@ TIMEOUT(300)
 
 SIZE(MEDIUM)
 
+DATA(
+    arcadia/yql/essentials/data/language/langver.json
+)
+
 END()

@@ -1,6 +1,7 @@
 #include "distconf_invoke.h"
 #include "distconf_selfheal.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/base/statestorage.h>
 #include <ydb/core/base/nodestate.h>
 #include <ydb/core/config/validation/validators.h>
@@ -13,18 +14,36 @@ namespace NKikimr::NStorage {
 
     bool TInvokeRequestHandlerActor::GetRecommendedStateStorageConfig(NKikimrBlobStorage::TStateStorageConfig* currentConfig, bool pileupReplicas, ui32 overrideReplicasInRingCount, ui32 overrideRingsCount, ui32 replicasSpecificVolume) {
         const NKikimrBlobStorage::TStorageConfig& config = *Self->StorageConfig;
+        const auto& selfManagement = config.GetSelfManagementConfig();
         bool result = true;
         std::unordered_set<ui32> usedNodes;
 
+        const bool enableRingIndexSelection = AppData()->FeatureFlags.GetEnableStateStorageSelfHealRingIndexSelection();
+        const auto setSelectionPolicy = [&](const auto& current, auto& recommended) {
+            // Disabling automatic adoption must preserve the policy of already migrated piles.
+            std::unordered_set<ui32> migratedPiles;
+            for (const auto& group : current.GetRingGroups()) {
+                if (group.GetUseRingIndexForNodeSelection()) {
+                    migratedPiles.insert(group.GetBridgePileId());
+                }
+            }
+            for (auto& group : *recommended.MutableRingGroups()) {
+                if (enableRingIndexSelection || current.GetRing().GetUseRingIndexForNodeSelection()
+                        || migratedPiles.contains(group.GetBridgePileId())) {
+                    group.SetUseRingIndexForNodeSelection(true);
+                }
+            }
+        };
+
 #define GENERATE_CONFIG(NAME) \
     { \
-        std::unordered_set<ui32> nodesToUse; \
-        if (Self->Cfg->SelfManagementConfig && Self->Cfg->SelfManagementConfig->NAME##SelfHealAllowedNodesSize()) { \
-            const auto& allowedNodes = Self->Cfg->SelfManagementConfig->Get##NAME##SelfHealAllowedNodes(); \
-            nodesToUse.insert(allowedNodes.begin(), allowedNodes.end()); \
-        } \
-        const bool automaticManagement = !Self->Cfg->SelfManagementConfig || Self->Cfg->SelfManagementConfig->GetAutomatic##NAME##Management(); \
+        const auto& allowedNodes = selfManagement.Get##NAME##SelfHealAllowedNodes(); \
+        const std::unordered_set<ui32> nodesToUse(allowedNodes.begin(), allowedNodes.end()); \
+        const bool automaticManagement = selfManagement.GetAutomatic##NAME##Management(); \
         result &= Self->GenerateStateStorageConfig(currentConfig->Mutable##NAME##Config(), config, usedNodes, nodesToUse, &config.Get##NAME##Config(), automaticManagement, overrideReplicasInRingCount, overrideRingsCount, replicasSpecificVolume); \
+        if (automaticManagement) { \
+            setSelectionPolicy(config.Get##NAME##Config(), *currentConfig->Mutable##NAME##Config()); \
+        } \
         if (pileupReplicas) { \
             usedNodes.clear(); \
         } \
@@ -77,8 +96,10 @@ namespace NKikimr::NStorage {
             }
         };
         #define F(NAME) \
-            process(#NAME, &NKikimrBlobStorage::TStorageConfig::Get##NAME##Config, \
-                &NKikimrBlobStorage::TStateStorageConfig::Mutable##NAME##Config, &NKikimr::Build##NAME##Info);
+            if (config.GetSelfManagementConfig().GetAutomatic##NAME##Management()) { \
+                process(#NAME, &NKikimrBlobStorage::TStorageConfig::Get##NAME##Config, \
+                    &NKikimrBlobStorage::TStateStorageConfig::Mutable##NAME##Config, &NKikimr::Build##NAME##Info); \
+            }
         F(StateStorage)
         F(StateStorageBoard)
         F(SchemeBoard)
@@ -160,12 +181,12 @@ namespace NKikimr::NStorage {
                 throw TExError() << "Failed to generate a nonempty " << name << " configuration";
             }
         };
-        const auto *selfManagement = Self->Cfg->SelfManagementConfig.get();
-        ensureGenerated(!selfManagement || selfManagement->GetAutomaticStateStorageManagement(),
+        const auto& selfManagement = Self->StorageConfig->GetSelfManagementConfig();
+        ensureGenerated(selfManagement.GetAutomaticStateStorageManagement(),
             targetConfig.GetStateStorageConfig(), "StateStorage");
-        ensureGenerated(!selfManagement || selfManagement->GetAutomaticStateStorageBoardManagement(),
+        ensureGenerated(selfManagement.GetAutomaticStateStorageBoardManagement(),
             targetConfig.GetStateStorageBoardConfig(), "StateStorageBoard");
-        ensureGenerated(!selfManagement || selfManagement->GetAutomaticSchemeBoardManagement(),
+        ensureGenerated(selfManagement.GetAutomaticSchemeBoardManagement(),
             targetConfig.GetSchemeBoardConfig(), "SchemeBoard");
         if (!goodConfig && !forceHeal) {
             throw TExError() << "Recommended configuration has faulty nodes and can not be applyed";
@@ -228,7 +249,7 @@ namespace NKikimr::NStorage {
             for (ui32 ringGroupIdx : xrange(oldSSInfo->RingGroups.size())) {
                 auto& oldRg = oldSSInfo->RingGroups[ringGroupIdx];
                 auto& newRg = newSSInfo->RingGroups[ringGroupIdx];
-                if (oldRg.NToSelect != newRg.NToSelect || oldRg.Rings.size() != newRg.Rings.size()) {
+                if (!oldRg.SameSelectionParameters(newRg)) {
                     return ReconfigType::FULL;
                 }
                 for (ui32 j : xrange(oldRg.Rings.size())) {
@@ -341,7 +362,7 @@ namespace NKikimr::NStorage {
             return ReconfigType::FULL;
         };
         #define NEED_RECONFIG(NAME) needReconfig( \
-            !Self->Cfg->SelfManagementConfig || Self->Cfg->SelfManagementConfig->GetAutomatic##NAME##Management(), \
+            selfManagement.GetAutomatic##NAME##Management(), \
             &NKikimrBlobStorage::TStateStorageConfig::Clear##NAME##Config, \
             &NKikimrBlobStorage::TStateStorageConfig::Mutable##NAME##Config, &NKikimr::Build##NAME##Info)
         auto needReconfigSS = NEED_RECONFIG(StateStorage);

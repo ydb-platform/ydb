@@ -324,10 +324,15 @@ struct TUserTable : public TThrRefBase {
         bool NotNull = false;
         bool SetNotNullInProgress = false;
         bool IsBuildInProgress = false;
+        ui64 BuildIndexId = 0;
         // Set when the column default is a sequence: the path as written in the DDL
         // (possibly relative to the table). The data shard resolves it against its own
         // table path when it needs to address the sequence.
         TString DefaultFromSequence;
+
+        bool MatchesActiveBuild(ui64 buildIndexId) const {
+            return buildIndexId && IsBuildInProgress && BuildIndexId == buildIndexId;
+        }
 
         TUserColumn(NScheme::TTypeInfo type, TString typeMod, TString name, bool isKey = false)
             : Type(type)
@@ -627,7 +632,15 @@ struct TUserTable : public TThrRefBase {
     ui64 GetTableSchemaVersion() const { return TableSchemaVersion; }
     void SetTableSchemaVersion(ui64 schemaVersion);
     bool ResetTableSchemaVersion();
+    void InitiateGeneratedColumnBuild(ui32 columnId, ui64 buildIndexId);
+
+    enum class EColumnBuildOutcome {
+        Apply,
+        Cancel,
+    };
+
     bool FinishColumnBuilding();
+    bool FinishColumnBuilding(ui32 columnId, ui64 buildIndexId, EColumnBuildOutcome outcome);
 
     NKikimrSchemeOp::TTableDetailedMetricsSettings::EMetricsLevel GetDetailedMetricsLevel() const {
         return DetailedMetricsLevel;

@@ -1,5 +1,17 @@
 # WITH
 
+{% if backend_name == "YDB" %}
+
+В {{ backend_name }} набор параметров `WITH` зависит от типа источника данных. Параметры формата и схемы используются при чтении внешних файлов и сообщений топика. Они не изменяют схему строковой или колоночной таблицы: для этого используется [ALTER TABLE](../alter_table/index.md).
+
+{% if feature_federated_queries %}
+
+* `SCHEMA` type — указание на то, что следует использовать указанную схему таблицы целиком, игнорируя схему в метаданных.
+
+{% endif %}
+
+{% else %}
+
 Задается после источника данных во `FROM` и используется для указания дополнительных подсказок использования таблиц. Подсказки нельзя задать для подзапросов и [именованных выражений](../expressions.md#named-nodes).
 
 Поддерживаются следующие значения:
@@ -60,3 +72,18 @@ SELECT key, value FROM my_table WITH COLUMNS Struct<value:Int32?>;
 ```yql
 SELECT key, value FROM EACH($my_tables) WITH SCHEMA Struct<key:String, value:List<Int32>>;
 ```
+
+{% endif %}
+
+{% if backend_name == "YDB" and feature_federated_queries %}
+
+```yql
+SELECT key, value
+FROM my_source.`path/to/data/`
+WITH (
+    FORMAT = json_each_row,
+    SCHEMA = (key String, value Int32)
+);
+```
+
+{% endif %}

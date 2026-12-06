@@ -1,4 +1,5 @@
 
+
 # Basic built-in functions
 
 Below are the general-purpose functions. For specialized functions, there are separate articles: [aggregate functions](aggregation.md){% if feature_window_functions %}, [window functions](window.md){% endif %}, and functions for [lists](list.md), [dictionaries](dict.md), [structures](struct.md), [data types](types.md){% if feature_codegen %}, and [code generation](codegen.md){% endif %}.
@@ -36,8 +37,6 @@ SELECT NVL(
 ```
 
 All three examples above are equivalent.
-
-
 
 ## LENGTH {#length}
 
@@ -89,8 +88,6 @@ SELECT SUBSTRING("abcdefg", 3); -- defg
 ```yql
 SELECT SUBSTRING("abcdefg", NULL, 3); -- abc
 ```
-
-
 
 ## FIND {#find}
 
@@ -297,6 +294,62 @@ SELECT
 FROM my_table;
 ```
 
+## Udf {#udf}
+
+Builds a `Callable` given a function name and optional `external user types`, `RunConfig` and `TypeConfig`.
+
+* `Udf(Foo::Bar)` — Function `Foo::Bar` without additional parameters.
+* `Udf(Foo::Bar)(1, 2, 'abc')` — Call udf `Foo::Bar`.
+* `Udf(Foo::Bar, Int32, @@{"device":"AHCI"}@@ as TypeConfig)(1, 2, 'abc')` — Call udf `Foo::Bar` with additional type `Int32` and specified `TypeConfig`.
+* `Udf(Foo::Bar, "1e9+7" as RunConfig)(1, 'extended' As Precision)` — Call udf `Foo::Bar` with specified `RunConfig` and named parameters.
+
+{% if feature_mapreduce %}
+
+You can also specify additional settings as named arguments; their values must be `String` expressions evaluable during query compilation:
+
+* Cpu - a factor describing how much CPU the udf consumes. Must be a positive number. The default value is "1". The higher this value, the more parallelism is required to call such a udf. Example: "4.5".
+* ExtraMem - the additional memory required by the udf in bytes. The default value is "0".
+  Supported formats:
+  1. Value in bytes (non-negative integer)
+  2. String representations with suffixes: "K", "M", "G" (for example, "2048M", "1G", "512K")
+
+{% endif %}
+
+### Signatures
+
+```yql
+Udf(Callable[, T1, T2, ..., T_N][, V1 as TypeConfig][,V2 as RunConfig])->Callable
+```
+
+Where `T1`, `T2`, etc. are additional (`external`) user types.
+
+### Examples
+
+```yql
+$IsoParser = Udf(DateTime2::ParseIso8601);
+SELECT $IsoParser("2022-01-01");
+```
+
+```yql
+SELECT Udf(Unicode::IsUtf)("2022-01-01")
+```
+
+```yql
+$match = Udf(Re2::Match, AsTuple("a+", NULL) AS RunConfig);
+SELECT $match("aaa"); -- true
+```
+
+{% if feature_mapreduce %}
+
+```yql
+SELECT Udf(Foo::Bar, "4.5" as Cpu, "100000000" as ExtraMem)(1);
+```
+
+```yql
+SELECT Udf(Foo::Bar, "4.5" as Cpu, "100M" as ExtraMem)(1);
+```
+
+{% endif %}
 
 ## CurrentUtc... {#current-utc}
 
@@ -376,8 +429,6 @@ SELECT RemoveTimezone(TzDatetime("2018-02-01T12:00:00,Europe/Moscow"));
 ```yql
 SELECT Version();
 ```
-
-
 
 ## MAX_OF, MIN_OF, GREATEST, and LEAST {#max-min}
 
@@ -664,7 +715,9 @@ Returns a copy of the value from the first argument with the specified tag in th
 Examples of use cases:
 
 * Returns to the client's web interface the media files from BASE64-encoded strings{% if feature_webui %}. Tag support in the YQL Web UI [is described here](../interfaces/web_tagged.md){% endif %}.
+
 {% if feature_mapreduce %}* Prevent passing of invalid values at the boundaries of UDF calls.{% endif %}
+
 * Additional refinements at the level of returned columns types.
 
 
@@ -853,6 +906,8 @@ To check the conditions based on the final calculation result, it's convenient t
 
 {% endif %}
 
+Ensure is not guaranteed to evaluate, if the program's result does not depend on its return value. In particular, you should not use singular types as the first argument to Ensure such as `Null`,`Void`,`EmptyList`,`EmptyDict` or empty `Struct`/`Tuple`.
+
 ### Examples
 
 ```yql
@@ -879,11 +934,25 @@ SELECT EnsureConvertibleTo(
 ) AS value FROM my_table;
 ```
 
-
-
 {% if feature_codegen %}
 
 ## EvaluateExpr, EvaluateAtom {#evaluate_expr_atom}
+
+{% if backend_name == "YDB" %}
+
+`EvaluateExpr` evaluates an expression during query compilation and substitutes the result as a literal. Constant expressions are supported in both Query Service and Table Service. For example, you can precompute a value for a filter or a row limit.
+
+The only argument must be evaluable during compilation: it cannot depend on column values of the current row or parameters declared with `DECLARE`. Supplying the parameter at execution time does not make its value available during compilation. This restriction applies to both APIs.
+
+`EvaluateAtom` evaluates names, such as a table name in a [named expression](../syntax/expressions.md#named-nodes). Dynamic name support depends on the API: use Query Service; Table Service does not support `EvaluateAtom`.
+
+### Examples
+
+```yql
+SELECT EvaluateExpr(2 + 2) AS value; -- 4
+```
+
+{% else %}
 
 Evaluate an expression before the start of the main calculation and input its result to the query as a literal (constant). In many contexts, where only a constant would be expected in standard SQL (for example, in table names, in the number of rows in [LIMIT](../syntax/select/limit_offset.md), and so on), this functionality is implicitly enabled automatically.
 
@@ -903,7 +972,6 @@ The only argument for both functions is the expression for calculation and subst
 Restrictions:
 
 * The expression must not trigger MapReduce operations.
-* This functionality is fully locked in YQL over YDB.
 
 ### Examples
 
@@ -916,6 +984,8 @@ SELECT EvaluateExpr(
 ```
 
 
+
+{% endif %}
 
 {% endif %}
 
@@ -1018,10 +1088,10 @@ SELECT
 
 Arguments:
 
-1. An unsigned number that's subject to the operation. TestBit is also implemented for strings.
+1. An unsigned number that's subject to the operation. `TestBit` is also implemented for strings.
 2. Number of the bit.
 
-TestBit returns `true/false`. The other functions return a copy of their first argument with the corresponding conversion.
+`TestBit` returns `true/false`. The other functions return a copy of their first argument with the corresponding conversion.
 
 ### Examples
 

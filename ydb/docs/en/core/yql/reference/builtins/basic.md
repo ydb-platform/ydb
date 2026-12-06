@@ -306,7 +306,7 @@ Builds a `Callable` given a function name and optional `external user types`, `R
 
 {% if feature_mapreduce %}
 
-You can also specify additional settings as named arguments; their type must be `String` or numeric literal:
+You can also specify additional settings as named arguments; their type must be `String`:
 
 * Cpu - a factor describing how much CPU the udf consumes. Must be a positive number. The default value is "1". The higher this value, the more parallelism is required to call such a udf. Example: "4.5".
 * ExtraMem - the additional memory required by the udf in bytes. The default value is "0".
@@ -319,7 +319,7 @@ You can also specify additional settings as named arguments; their type must be 
 ### Signatures
 
 ```yql
-Udf(Callable[, T1, T2, ..., T_N][, V1 as TypeConfig][,V2 as RunConfig])->Callable
+Udf(Callable[, T1, T2, ..., T_N][, V1 as TypeConfig][,V2 as RunConfig][, dependency as Depends])->Callable
 ```
 
 Where `T1`, `T2`, etc. are additional (`external`) user types.
@@ -343,7 +343,7 @@ SELECT $match("aaa"); -- true
 {% if feature_mapreduce %}
 
 ```yql
-SELECT Udf(Foo::Bar, 4.5 as Cpu, 100000000 as ExtraMem)(1);
+SELECT Udf(Foo::Bar, "4.5" as Cpu, "100000000" as ExtraMem)(1);
 ```
 
 ```yql
@@ -423,7 +423,7 @@ SELECT RemoveTimezone(TzDatetime("2018-02-01T12:00:00,Europe/Moscow"));
 
 ## Version {#version}
 
-`Version()` returns a string describing the current version of the node processing the request. In some cases, such as during rolling upgrades, it might return different strings depending on which node processes the request. It does not accept any arguments.
+`Version()` returns the query compiler build branch as a string: the final component after `/`. If that component is absent or empty, it returns `"unknown"`. The value is determined during query compilation. The function takes no arguments.
 
 ### Examples
 
@@ -1023,6 +1023,12 @@ WithSideEffectsMode(T, mode:string)->T
 The functions are available since version [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.04.md).
 The `WithSideEffects` or `WithSideEffectsMode` function returns its first argument. The function is a requirement for the optimizer and marks the inner expression (usually a UDF call) as containing side effects.
 
+{% if backend_name == "YDB" %}
+
+The standard {{ backend_name }} configuration in this branch uses the `Released` policy, with a maximum released language version of `2025.03`. Side-effect functions requiring `2025.04` are therefore unavailable. Changing `TableServiceConfig.DefaultLangVer` alone does not enable these functions.
+
+{% endif %}
+
 A side effect is:
 
 * An effect of one function call on another other than through passing data in arguments – for example, through some global state;
@@ -1034,6 +1040,8 @@ A side effect is not:
 * Query execution error.
 
 The optimizer should not remove the evaluation of such an expression, and generally should not change the number of its evaluations, if it depends, for example, on each row of a table.
+
+The `mode` argument must be a string literal or an expression evaluable during query compilation.
 
 Possible values ​​of mode:
 

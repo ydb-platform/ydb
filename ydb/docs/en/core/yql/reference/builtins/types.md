@@ -172,9 +172,16 @@ SELECT FormatType(VoidType()); -- Void
 
 ```yql
 LinearType(Type) -> linear type parameterized by the given type
+DynamicLinearType(Type) -> dynamic linear type parameterized by the given type
 ```
 
 Functions available since version [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.04.md).
+
+{% if backend_name == "YDB" %}
+
+These functions require a selected language version of `2025.04` or later. The server setting `TableServiceConfig.DefaultLangVer` defaults to `202501`, which does not meet this requirement. To run these examples, an administrator must configure the server to use language version `2025.04` or later.
+
+{% endif %}
 
 ### Examples
 
@@ -221,6 +228,12 @@ LinearItemType(DynamicLinearType)->linear type parameter
 ```
 
 These functions are available starting with version [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.04.md).
+
+{% if backend_name == "YDB" %}
+
+These functions require a selected language version of `2025.04` or later. The server setting `TableServiceConfig.DefaultLangVer` defaults to `202501`, which does not meet this requirement. To run these examples, an administrator must configure the server to use language version `2025.04` or later.
+
+{% endif %}
 If these functions are passed a type, they perform the inverse of [LinearType](#lineartype) or [DynamicLinearType](#lineartype) — they return the type of the linear type parameter.
 
 {% if feature_codegen %}
@@ -722,6 +735,12 @@ DynamicLinearTypeHandle(TypeHandle)->handle of a dynamic linear type
 ```
 
 Functions available starting with version [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.04.md).
+
+{% if backend_name == "YDB" %}
+
+These functions require a selected language version of `2025.04` or later. The server setting `TableServiceConfig.DefaultLangVer` defaults to `202501`, which does not meet this requirement. To run these examples, an administrator must configure the server to use language version `2025.04` or later.
+
+{% endif %}
 These functions construct a handle of a static or dynamic linear type based on the passed handle of the parameter type.
 
 #### Examples

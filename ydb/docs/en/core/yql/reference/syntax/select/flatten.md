@@ -137,6 +137,7 @@ SELECT * FROM (
 Transforms each column of type `Struct` or `Optional<Struct>` into individual columns, one for each field within the struct. The names of the new columns are the names of the fields from the original struct columns. Other columns remain unchanged.
 
 - Only one level of the struct is flattened.
+- Fields of `Optional<Struct>` become optional unless they already allow `NULL`. If the struct is absent, its fields contain `NULL`.
 - The original struct columns are not included in the result; their names are not used anywhere.
 - All column names in the resulting table (including names from struct fields in the original columns and names of non-struct columns) must be unique; name conflicts result in an error.
 

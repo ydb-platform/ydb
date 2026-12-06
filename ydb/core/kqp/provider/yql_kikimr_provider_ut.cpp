@@ -311,7 +311,7 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
             EKikimrQueryType::Ddl, "/Root", query, config->GetYqlBindingsMode(), nullptr);
         settings.SetFromConfig(*config);
 
-        auto lambdas = CompileDefaultExprs(query, columnNames, ctx, {settings.Build(ctx), settings.GetIsAmbiguityError(), modules});
+        auto lambdas = CompileStoredDefaultExprs(expressions, columnNames, ctx, {settings.Build(ctx), settings.GetIsAmbiguityError(), modules});
         UNIT_ASSERT_C(lambdas, ctx.IssueManager.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(lambdas->size(), expressions.size());
 
@@ -357,7 +357,7 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
             EKikimrQueryType::Query, "/Root", query, config->GetYqlBindingsMode(), nullptr);
         settings.SetFromConfig(*config);
 
-        auto lambdas = CompileDefaultExprs(query, columnNames, ctx, {settings.Build(ctx), settings.GetIsAmbiguityError(), modules});
+        auto lambdas = CompileStoredDefaultExprs(expressions, columnNames, ctx, {settings.Build(ctx), settings.GetIsAmbiguityError(), modules});
         UNIT_ASSERT_C(lambdas, ctx.IssueManager.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(lambdas->size(), 1);
         UNIT_ASSERT(!lambdas->front()->Tail().IsList());
@@ -376,7 +376,7 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
         settings.SetFromConfig(*config);
 
         const TVector<TString> columnNames = {"only_one"};
-        UNIT_ASSERT(!CompileDefaultExprs(query, columnNames, ctx, {settings.Build(ctx), settings.GetIsAmbiguityError(), modules}));
+        UNIT_ASSERT(!CompileStoredDefaultExprs(expressions, columnNames, ctx, {settings.Build(ctx), settings.GetIsAmbiguityError(), modules}));
         UNIT_ASSERT_STRING_CONTAINS(
             ctx.IssueManager.GetIssues().ToString(),
             "Column expression batch expected 1 projection, but got 2");

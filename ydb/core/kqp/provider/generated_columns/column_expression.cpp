@@ -333,14 +333,6 @@ TDiagnostics BatchDiagnostics(bool generated) {
     };
 }
 
-TDiagnostics CompilationDiagnostics(bool generated, TConstArrayRef<TString> columnNames) {
-    if (columnNames.size() != 1) {
-        return BatchDiagnostics(generated);
-    }
-
-    return generated ? GeneratedDiagnostics(columnNames.front()) : DefaultDiagnostics(columnNames.front());
-}
-
 bool EmitOutOfRowError(const TGeneratedFindings& findings, bool readsDataIsSubquery,
     const TDiagnostics& diagnostics, TExprContext& ctx, TPositionHandle pos)
 {
@@ -461,7 +453,7 @@ TMaybe<TVector<TExprNode::TPtr>> SplitBatchProjection(const TExprNode::TPtr& bat
     return lambdas;
 }
 
-TExprNode::TPtr CompileStoredGeneratedProjection(const TString& sqlText, const TDiagnostics& diagnostics,
+TExprNode::TPtr CompileStoredProjection(const TString& sqlText, const TDiagnostics& diagnostics,
     TExprContext& ctx, const TColumnExpressionSql& sql)
 {
     auto graph = NColumnExpression::CompileSql(sqlText, ctx, sql, nullptr);
@@ -478,25 +470,18 @@ TExprNode::TPtr CompileStoredGeneratedProjection(const TString& sqlText, const T
     return nullptr;
 }
 
-TMaybe<TVector<TExprNode::TPtr>> CompileDefaultBatch(const TString& sqlText, TConstArrayRef<TString> columnNames,
-    TExprContext& ctx, const TColumnExpressionSql& sql)
+TMaybe<TVector<TExprNode::TPtr>> CompileStoredProjectionBatch(const TString& sqlText, size_t count,
+    const TDiagnostics& diagnostics, TExprContext& ctx, const TColumnExpressionSql& sql)
 {
-    if (columnNames.empty()) {
-        ctx.AddError(TIssue("Column expression batch must not be empty"));
+    auto projection = CompileStoredProjection(sqlText, diagnostics, ctx, sql);
+    if (!projection) {
         return Nothing();
     }
-
-    const auto diagnostics = CompilationDiagnostics(/*generated=*/false, columnNames);
-    auto batchLambda = CompileScalarExpr(sqlText, diagnostics, nullptr, ctx, sql);
-    if (!batchLambda) {
-        return Nothing();
+    // A single expression can itself return a tuple. Split only tuples introduced by the batch envelope.
+    if (count == 1) {
+        return TVector<TExprNode::TPtr>{std::move(projection)};
     }
-
-    if (columnNames.size() == 1 && !batchLambda->Tail().IsList()) {
-        return TVector<TExprNode::TPtr>{std::move(batchLambda)};
-    }
-
-    return SplitBatchProjection(batchLambda, columnNames.size(), ctx);
+    return SplitBatchProjection(projection, count, ctx);
 }
 
 }   // namespace
@@ -546,15 +531,9 @@ TExprNode::TPtr CompileGeneratedProjection(const TGeneratedColumnDefinition& col
 TMaybe<TVector<TExprNode::TPtr>> CompileStoredProjections(TConstArrayRef<TGeneratedColumnDefinition> columns,
     const TColumnExpressionSql& sql, TExprContext& ctx)
 {
-    // One expression may itself be a tuple. Only split a tuple introduced by our envelope.
     if (columns.size() == 1) {
         const auto& column = columns.front();
-        const TString query = AssembleGeneratedQuery(column.Expression);
-        auto lambda = CompileStoredGeneratedProjection(query, GeneratedDiagnostics(column.Name), ctx, sql);
-        if (!lambda) {
-            return Nothing();
-        }
-        return TVector<TExprNode::TPtr>{std::move(lambda)};
+        return CompileStoredProjectionBatch(AssembleGeneratedQuery(column.Expression), 1, GeneratedDiagnostics(column.Name), ctx, sql);
     }
 
     TVector<TString> bodies;
@@ -562,9 +541,8 @@ TMaybe<TVector<TExprNode::TPtr>> CompileStoredProjections(TConstArrayRef<TGenera
     for (const auto& column : columns) {
         bodies.push_back(column.Expression);
     }
-    auto tuple = CompileStoredGeneratedProjection(AssembleBatchQuery(bodies, GeneratedSourceClause),
+    return CompileStoredProjectionBatch(AssembleBatchQuery(bodies, GeneratedSourceClause), columns.size(),
         BatchDiagnostics(/*generated=*/true), ctx, sql);
-    return tuple ? SplitBatchProjection(tuple, columns.size(), ctx) : Nothing();
 }
 
 } // namespace NColumnExpression
@@ -655,21 +633,20 @@ TExprNode::TPtr CompileDefaultExpr(const TString& sqlText, const TString& column
     return lambda;
 }
 
-TMaybe<TVector<TExprNode::TPtr>> CompileDefaultExprs(const TString& sqlText, TConstArrayRef<TString> columnNames,
+TMaybe<TVector<TExprNode::TPtr>> CompileStoredDefaultExprs(TConstArrayRef<TString> expressions, TConstArrayRef<TString> columnNames,
     TExprContext& ctx, const TColumnExpressionSql& sql)
 {
-    auto lambdas = CompileDefaultBatch(sqlText, columnNames, ctx, sql);
-    if (!lambdas) {
+    if (columnNames.empty()) {
+        ctx.AddError(TIssue("Column expression batch must not be empty"));
         return Nothing();
     }
-
-    for (size_t i = 0; i < lambdas->size(); ++i) {
-        if (!ValidateDefaultColumnReferences(*lambdas->at(i), columnNames[i], ctx)) {
-            return Nothing();
-        }
+    if (expressions.size() != columnNames.size()) {
+        ctx.AddError(TIssue(TStringBuilder() << "Column expression batch expected " << columnNames.size()
+            << " projection, but got " << expressions.size()));
+        return Nothing();
     }
-
-    return lambdas;
+    const auto diagnostics = columnNames.size() == 1 ? DefaultDiagnostics(columnNames.front()) : BatchDiagnostics(/*generated=*/false);
+    return CompileStoredProjectionBatch(AssembleDefaultQuery(expressions), columnNames.size(), diagnostics, ctx, sql);
 }
 
 }   // namespace NYql

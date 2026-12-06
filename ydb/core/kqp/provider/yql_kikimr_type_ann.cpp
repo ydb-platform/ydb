@@ -424,13 +424,15 @@ IGraphTransformer::TStatus PrepareAndStoreDefaultLambdas(TKikimrTableDescription
     TVector<TExprNode::TPtr>& lambdas, TKikimrSessionContext& sessionCtx, TTypeAnnotationContext& typeCtx, TExprContext& ctx)
 {
     YQL_ENSURE(lambdas.size() == batch.Size());
+    const auto* emptyRow = ctx.MakeType<TStructExprType>(TVector<const TItemExprType*>{});
+    const bool disablePg = sessionCtx.Config().FeatureFlags.GetDisablePgCompatibility();
 
     for (size_t i = 0; i < batch.Size(); ++i) {
         const auto* columnType = table.GetColumnType(batch.ColumnNames[i]);
         YQL_ENSURE(columnType, "Unknown DEFAULT expression column " << batch.ColumnNames[i]);
 
         auto lambda = std::move(lambdas[i]);
-        auto status = PrepareDefaultColumnLambda(*batch.Columns[i], *columnType, sessionCtx, typeCtx, ctx, lambda);
+        auto status = CoerceColumnLambdaToColumnType(lambda, emptyRow, *columnType, *batch.Columns[i], ctx, typeCtx, disablePg);
         if (status != IGraphTransformer::TStatus::Ok) {
             return status;
         }
@@ -451,6 +453,31 @@ IGraphTransformer::TStatus CompileDefaultColumnLambda(const TKikimrColumnMetadat
     return PrepareDefaultColumnLambda(column, columnType, sessionCtx, typeCtx, ctx, lambda);
 }
 
+// Validate a new expression definition. Dispatch on the column metadata used by both DDL paths.
+IGraphTransformer::TStatus ValidateColumnExpression(TKikimrColumnMetadata& column, const TTypeAnnotationNode& columnType,
+    TPositionHandle pos, const TString& cluster, TKikimrSessionContext& sessionCtx, TTypeAnnotationContext& types,
+    TExprContext& ctx, const TGeneratedColumnValidation* generatedSchema = nullptr)
+{
+    const auto& expression = *column.DefaultExpression;
+    if (expression.IsGenerated()) {
+        YQL_ENSURE(generatedSchema);
+        const auto sql = MakeColumnExpressionSql(sessionCtx.Query().Type, cluster, sessionCtx.Config(), ctx, types.Modules);
+        auto compiled = ValidateGeneratedColumn({column.Name, expression.ExprText, &columnType}, sql, *generatedSchema, ctx);
+        if (!compiled) {
+            return IGraphTransformer::TStatus::Error;
+        }
+        // The metadata can outlive ctx; keep only dependency names from the compiled expression.
+        column.DefaultExpression->Dependencies = std::move(compiled->Dependencies);
+        return IGraphTransformer::TStatus::Ok;
+    }
+
+    TIssueScopeGuard scope(ctx.IssueManager, [&] {
+        return MakeIntrusive<TIssue>(ctx.GetPosition(pos), TStringBuilder() << "Compiling DEFAULT expression of column " << column.Name);
+    });
+    TExprNode::TPtr lambda;
+    return CompileDefaultColumnLambda(column, columnType, cluster, sessionCtx, types, ctx, lambda);
+}
+
 // Compile only DEFAULT expressions that an insert-like write omitted from its input
 IGraphTransformer::TStatus CompileDefaultExpressionLambdas(TKikimrTableDescription& table,
     const THashSet<TString>& columnsToCompile, const TString& cluster, TKikimrSessionContext& sessionCtx,
@@ -461,9 +488,8 @@ IGraphTransformer::TStatus CompileDefaultExpressionLambdas(TKikimrTableDescripti
         return IGraphTransformer::TStatus::Ok;
     }
 
-    const TString query = AssembleDefaultQuery(batch.Expressions);
     const auto sql = MakeColumnExpressionSql(EKikimrQueryType::Query, cluster, sessionCtx.Config(), ctx, typeCtx.Modules);
-    auto lambdas = CompileDefaultExprs(query, batch.ColumnNames, ctx, sql);
+    auto lambdas = CompileStoredDefaultExprs(batch.Expressions, batch.ColumnNames, ctx, sql);
     if (!lambdas) {
         return IGraphTransformer::TStatus::Error;
     }
@@ -901,7 +927,6 @@ namespace {
     {
         THashSet<TString> generatedColumns;
         THashSet<TString> expressionColumns;
-        TVector<TGeneratedColumnDefinition> definitions;
 
         for (const auto& [name, col] : meta.Columns) {
             if (!col.IsDefaultFromExpression()) {
@@ -944,6 +969,9 @@ namespace {
 
         const auto* rowType = ctx.MakeType<TStructExprType>(rowTypeItems);
 
+        const TGeneratedColumnValidation schema{*rowType, generatedColumns, typeCtx,
+            generatedColumns.empty() ? nullptr : sessionCtx.Query().QueryData->HolderFactory().GetFunctionRegistry(),
+            sessionCtx.Config().FeatureFlags.GetDisablePgCompatibility()};
         TStringBuf checkedDefaultPrefix;
         for (auto item : create.Columns()) {
             auto columnTuple = item.Cast<TExprList>();
@@ -972,60 +1000,34 @@ namespace {
                         "DEFAULT expressions are not supported in external tables"));
                     return IGraphTransformer::TStatus::Error;
                 }
-
-                const auto* columnAnnType = columnTuple.Item(1).Ref().GetTypeAnn()->Cast<TTypeExprType>()->GetType();
-                const auto& columnType = columnMeta.NotNull ? RemoveOptionality(*columnAnnType) : *columnAnnType;
-                TExprNode::TPtr lambda;
-                TIssueScopeGuard scope(ctx.IssueManager, [&] {
-                    return MakeIntrusive<TIssue>(ctx.GetPosition(columnTuple.Pos()),
-                        TStringBuilder() << "Compiling DEFAULT expression of column " << columnName);
-                });
-                if (auto status = CompileDefaultColumnLambda(columnMeta, columnType, cluster, sessionCtx, typeCtx, ctx, lambda);
-                    status != IGraphTransformer::TStatus::Ok)
-                {
-                    return status;
+            } else {
+                const bool stored = columnMeta.DefaultExpression->Stored;
+                if (stored && !sessionCtx.Config().FeatureFlags.GetEnableGeneratedStored()) {
+                    ctx.AddError(TIssue(ctx.GetPosition(create.Pos()), TStringBuilder()
+                        << "STORED GENERATED columns are disabled. Column: " << columnName));
+                    return IGraphTransformer::TStatus::Error;
                 }
-                continue;
+
+                if (!stored && !sessionCtx.Config().FeatureFlags.GetEnableGeneratedVirtual()) {
+                    ctx.AddError(TIssue(ctx.GetPosition(create.Pos()), TStringBuilder()
+                        << "VIRTUAL GENERATED columns are disabled. Column: " << columnName));
+                    return IGraphTransformer::TStatus::Error;
+                }
+
+                if (keyColumns.contains(columnName)) {
+                    ctx.AddError(TIssue(ctx.GetPosition(create.Pos()), TStringBuilder()
+                        << "Generated columns cannot be part of the primary key"));
+                    return IGraphTransformer::TStatus::Error;
+                }
             }
 
-            const bool stored = columnMeta.DefaultExpression->Stored;
-            if (stored && !sessionCtx.Config().FeatureFlags.GetEnableGeneratedStored()) {
-                ctx.AddError(TIssue(ctx.GetPosition(create.Pos()), TStringBuilder()
-                    << "STORED GENERATED columns are disabled. Column: " << columnName));
-                return IGraphTransformer::TStatus::Error;
+            const auto* declaredType = columnTuple.Item(1).Ref().GetTypeAnn()->Cast<TTypeExprType>()->GetType();
+            const auto& columnType = columnMeta.NotNull ? RemoveOptionality(*declaredType) : *declaredType;
+            if (auto status = ValidateColumnExpression(columnMeta, columnType, columnTuple.Pos(), cluster, sessionCtx, typeCtx, ctx, &schema);
+                status != IGraphTransformer::TStatus::Ok)
+            {
+                return status;
             }
-
-            if (!stored && !sessionCtx.Config().FeatureFlags.GetEnableGeneratedVirtual()) {
-                ctx.AddError(TIssue(ctx.GetPosition(create.Pos()), TStringBuilder()
-                    << "VIRTUAL GENERATED columns are disabled. Column: " << columnName));
-                return IGraphTransformer::TStatus::Error;
-            }
-
-            if (keyColumns.contains(columnName)) {
-                ctx.AddError(TIssue(ctx.GetPosition(create.Pos()), TStringBuilder()
-                    << "Generated columns cannot be part of the primary key"));
-                return IGraphTransformer::TStatus::Error;
-            }
-
-            definitions.push_back({columnName, columnMeta.DefaultExpression->ExprText,
-                columnTuple.Item(1).Ref().GetTypeAnn()->Cast<TTypeExprType>()->GetType()});
-        }
-
-        if (definitions.empty()) {
-            return IGraphTransformer::TStatus::Ok;
-        }
-        const TGeneratedColumnValidation validation{*rowType, generatedColumns, typeCtx,
-            sessionCtx.Query().QueryData->HolderFactory().GetFunctionRegistry(),
-            sessionCtx.Config().FeatureFlags.GetDisablePgCompatibility()};
-        const auto sql = MakeColumnExpressionSql(sessionCtx.Query().Type, cluster, sessionCtx.Config(), ctx, typeCtx.Modules);
-        auto compiled = CompileGeneratedColumns(definitions, sql, ctx, /*validate=*/true, &validation);
-        if (!compiled) {
-            return IGraphTransformer::TStatus::Error;
-        }
-        for (size_t i = 0; i < definitions.size(); ++i) {
-            auto& column = meta.Columns[definitions[i].Name];
-            // Gateway callbacks can outlive ctx. Persist only the text and dependency names.
-            column.DefaultExpression->Dependencies = std::move(compiled->at(i).Dependencies);
         }
         return IGraphTransformer::TStatus::Ok;
     }
@@ -2798,9 +2800,8 @@ private:
                             expressionColumn.DefaultExpression->Writable = true;
                             expressionColumn.SetDefaultFromExpression();
                             const auto& targetType = columnNotNull ? RemoveOptionality(*columnType) : *columnType;
-                            TExprNode::TPtr lambda;
-                            if (auto status = CompileDefaultColumnLambda(expressionColumn, targetType,
-                                    TString(node.DataSink().Cluster()), *SessionCtx, Types, ctx, lambda);
+                            if (auto status = ValidateColumnExpression(expressionColumn, targetType, nameNode.Pos(),
+                                    TString(node.DataSink().Cluster()), *SessionCtx, Types, ctx);
                                 status != TStatus::Ok)
                             {
                                 return status;

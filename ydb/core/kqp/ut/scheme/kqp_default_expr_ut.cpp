@@ -787,6 +787,28 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             "FROM TestTable;", "[[%true;%true;[11u]]]");
     }
 
+    Y_UNIT_TEST(StoredDefaultIsNotRevalidatedOnWrite) {
+        TTestFixture fixture;
+        // Install an expression accepted by the compiler but disallowed in new SQL definitions.
+        const TString expression = "CurrentLanguageVersion() || CAST(RandomNumber(1) * 0ul AS String)";
+        fixture.Rejects(DefaultExprDDL(TStringBuilder() << "v String DEFAULT " << expression), "uses CurrentLanguageVersion");
+        const auto created = fixture.Runner().GetTestClient().CreateTable("/Root", TStringBuilder() << R"pb(
+            Name: "TestTable"
+            Columns { Name: "k" Type: "Int32" NotNull: true }
+            Columns { Name: "v" Type: "String" DefaultFromExpression {
+                Writable: true Stored: true ExprText: ")pb" << expression << R"pb("
+            } }
+            KeyColumnNames: "k"
+        )pb");
+        UNIT_ASSERT_VALUES_EQUAL(created, NMsgBusProxy::MSTATUS_OK);
+        fixture.Exec("INSERT INTO TestTable (k) VALUES (1);");
+        fixture.Exec("UPSERT INTO TestTable (k) VALUES (2);");
+        fixture.Check("SELECT k, COALESCE(v, 'missing') = (CurrentLanguageVersion() || '0') FROM TestTable ORDER BY k;",
+            "[[1;%true];[2;%true]]");
+        fixture.Rejects(TStringBuilder() << "ALTER TABLE TestTable ALTER COLUMN v SET DEFAULT " << expression,
+            "uses CurrentLanguageVersion");
+    }
+
     Y_UNIT_TEST(PreparedWritesUseExecutionTimeDefaults) {
         TTestFixture fixture;
         fixture.Exec(R"(

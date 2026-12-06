@@ -1595,6 +1595,8 @@ NDDisk::TQueryCredentials ConnectTo(TTestContext& ctx, ui32 diskIdx, ui64 tablet
     auto freeResult = ctx.SendToAndGrab<NDDisk::TEvDeleteTabletChunksResult>(diskIdx,
         new NDDisk::TEvDeleteTabletChunks(creds2));
     AssertStatus<NDDisk::TEvDeleteTabletChunksResult>(freeResult, TReplyStatus::OK);
+    // The successful deletion dropped tablet2's connection, so reconnect it.
+    creds2 = ConnectTo(ctx, diskIdx, tablet2Id, 1);
 
     auto verifyAfterFree = [&](NDDisk::TQueryCredentials& c1, NDDisk::TQueryCredentials& c2) {
         // Tablet1 should still read its original data from both VChunks

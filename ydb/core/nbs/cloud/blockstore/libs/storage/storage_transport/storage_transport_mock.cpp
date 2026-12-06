@@ -89,9 +89,11 @@ void TStorageTransportMock::FireDisconnect(
     if (auto it = StoredDisconnectFutures.find(key);
         it != StoredDisconnectFutures.end())
     {
-        auto disconnectPromise = std::move(it->second);
+        auto disconnectPromises = std::move(it->second);
         StoredDisconnectFutures.erase(it);
-        disconnectPromise.SetValue(nodeId);
+        for (auto& disconnectPromise: disconnectPromises) {
+            disconnectPromise.SetValue(nodeId);
+        }
     }
 
     if (auto it = PendingReadsFromDDisk.find(key);
@@ -143,18 +145,19 @@ IStorageTransport::TConnectResultFutures TStorageTransportMock::Connect(
     const auto key = MakeKey(connection);
     ConnectCredentials[key].push_back(connection.Credentials);
 
-    StoredDisconnectFutures[key] = NThreading::NewPromise<ui32>();
+    auto disconnectPromise = NThreading::NewPromise<ui32>();
+    StoredDisconnectFutures[key].push_back(disconnectPromise);
 
     if (auto it = PendingConnects.find(key); it != PendingConnects.end()) {
         return IStorageTransport::TConnectResultFutures{
             .ConnectFuture = it->second.GetFuture(),
-            .DisconnectFuture = StoredDisconnectFutures[key]};
+            .DisconnectFuture = disconnectPromise.GetFuture()};
     }
 
     return IStorageTransport::TConnectResultFutures{
         .ConnectFuture = NThreading::MakeFuture(
             MakeConnectResult(DefaultDDiskInstanceGuid, DefaultConnectStatus)),
-        .DisconnectFuture = StoredDisconnectFutures[key]};
+        .DisconnectFuture = disconnectPromise.GetFuture()};
 }
 
 NThreading::TFuture<TEvReadPersistentBufferResult>
@@ -332,6 +335,8 @@ NThreading::TFuture<TEvListPersistentBufferResult>
 TStorageTransportMock::ListPBufferEntries(const THostConnection& connection)
 {
     RequestedPBufferIds.push_back(connection.DDiskId);
+    LastListRequestTokens[connection.DDiskId] =
+        connection.Credentials.ConnectionToken;
 
     if (const auto it = ListResponsesByPBufferId.find(connection.DDiskId);
         it != ListResponsesByPBufferId.end())

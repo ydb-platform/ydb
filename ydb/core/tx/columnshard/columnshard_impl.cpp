@@ -94,6 +94,11 @@ TColumnShard::TColumnShard(TTabletStorageInfo* info, const TActorId& tablet)
     , ProgressTxController(std::make_unique<TTxController>(*this))
     , StoragesManager(std::make_shared<NOlap::TStoragesManager>(*this))
     , DataLocksManager(std::make_shared<NOlap::NDataLocks::TManager>())
+<<<<<<< HEAD
+=======
+    , DataStats(std::make_shared<TShardDataStats>(StoragesManager, info->TabletID))
+    , MediatorTime(info->TabletID)
+>>>>>>> ea0b19ff42a (CS: initialize mediator time properly (#61110))
     , PeriodicWakeupActivationPeriod(NYDBTest::TControllers::GetColumnShardController()->GetPeriodicWakeupActivationPeriod())
     , StatsReportInterval(NYDBTest::TControllers::GetColumnShardController()->GetStatsReportInterval())
     , InFlightReadsTracker(StoragesManager, Counters.GetRequestsTracingCounters())
@@ -120,55 +125,6 @@ void TColumnShard::OnDetach(const TActorContext& ctx) {
 void TColumnShard::OnTabletDead(TEvTablet::TEvTabletDead::TPtr& ev, const TActorContext& ctx) {
     Y_UNUSED(ev);
     Die(ctx);
-}
-
-void TColumnShard::TryRegisterMediatorTimeCast() {
-    if (MediatorTimeCastRegistered) {
-        return;   // already registered
-    }
-
-    if (!ProcessingParams) {
-        return;   // cannot register without processing params
-    }
-
-    Send(MakeMediatorTimecastProxyID(), new TEvMediatorTimecast::TEvRegisterTablet(TabletID(), *ProcessingParams));
-    MediatorTimeCastRegistered = true;
-}
-
-void TColumnShard::UnregisterMediatorTimeCast() {
-    if (MediatorTimeCastRegistered) {
-        Send(MakeMediatorTimecastProxyID(), new TEvMediatorTimecast::TEvUnregisterTablet(TabletID()));
-        MediatorTimeCastRegistered = false;
-        MediatorTimeCastEntry = nullptr;
-    }
-}
-
-bool TColumnShard::WaitPlanStep(ui64 step) {
-    if (step <= LastPlannedStep) {
-        return false;
-    }
-    if (MediatorTimeCastEntry) {
-        ui64 mediatorStep = MediatorTimeCastEntry->Get(TabletID());
-        if (step <= mediatorStep) {
-            return false;
-        }
-    }
-    if (MediatorTimeCastRegistered) {
-        if (MediatorTimeCastWaitingSteps.empty() || step < *MediatorTimeCastWaitingSteps.begin()) {
-            MediatorTimeCastWaitingSteps.insert(step);
-            SendWaitPlanStep(step);
-            YDB_LOG_DEBUG("Waiting for plan step from mediator time cast",
-                {"planStep", step});
-            return true;
-        }
-    }
-    return false;
-}
-
-void TColumnShard::SendWaitPlanStep(ui64 step) {
-    if (MediatorTimeCastRegistered) {
-        Send(MakeMediatorTimecastProxyID(), new TEvMediatorTimecast::TEvWaitPlanStep(TabletID(), step));
-    }
 }
 
 void TColumnShard::RescheduleWaitingReads() {
@@ -215,14 +171,6 @@ NOlap::TSnapshot TColumnShard::GetMaxReadVersionForSchema(const ui64 schemaVersi
     // A newer schema already exists. The scan must resolve exactly the schema the
     // write was built against, so pin the read to the last snapshot where that schema is still active.
     return std::min(maxReadVersion, nextSchemaChange->GetPreviousSnapshot());
-}
-
-ui64 TColumnShard::GetOutdatedStep() const {
-    ui64 step = LastPlannedStep;
-    if (MediatorTimeCastEntry) {
-        step = Max(step, MediatorTimeCastEntry->Get(TabletID()));
-    }
-    return step;
 }
 
 void TColumnShard::PublishMinSnapshotForNewScans(const IScanSnapshotGuard& guard) const {
@@ -515,12 +463,11 @@ void TColumnShard::RunAlterStore(
     ApplyColumnShardConfig();
 }
 
-void TColumnShard::EnqueueBackgroundActivities(const bool periodic) {
+void TColumnShard::EnqueueBackgroundActivities() {
     YDB_LOG_CREATE_CONTEXT_COMP(NKikimrServices::TX_COLUMNSHARD,
         {"tabletId", TabletID()});
-    YDB_LOG_DEBUG_COMP(NActors::NStructuredLog::TLogStack::GetComponent(), "Dump event, periodic",
-        {"event", "EnqueueBackgroundActivities"},
-        {"periodic", periodic});
+    YDB_LOG_DEBUG_COMP(NActors::NStructuredLog::TLogStack::GetComponent(), "",
+        {"event", "EnqueueBackgroundActivities"});
     StoragesManager->GetOperatorVerified(NOlap::IStoragesManager::DefaultStorageId);
     StoragesManager->GetSharedBlobsManager()->GetStorageManagerVerified(NOlap::IStoragesManager::DefaultStorageId);
     Counters.GetCSCounters().OnStartBackground();
@@ -533,6 +480,14 @@ void TColumnShard::EnqueueBackgroundActivities(const bool periodic) {
     //  !!!!!! MUST BE FIRST THROUGH DATA HAVE TO BE SAME IN SESSIONS AFTER TABLET RESTART
     SharingSessionsManager->Start(*this);
 
+<<<<<<< HEAD
+=======
+    // only for tests: the loading chains batch after batch by itself, this resumes it after the test brake
+    ContinueDeferredPortionLoading(ActorContext());
+    if (!MediatorTime.Ready()) {
+        return;
+    }
+>>>>>>> ea0b19ff42a (CS: initialize mediator time properly (#61110))
     SetupCompaction({});
     SetupCleanupSchemas();
     auto snapshotHolders = GetSnapshotHolders();
@@ -568,6 +523,9 @@ void TColumnShard::SetupCompaction(const std::set<TInternalPathId>& pathIds) {
 }
 
 void TColumnShard::TryScheduleCompaction(const std::set<TInternalPathId>& pathIds) {
+    if (!MediatorTime.Ready()) {
+        return;
+    }
     if (!AppDataVerified().ColumnShardConfig.GetCompactionEnabled() ||
         !NYDBTest::TControllers::GetColumnShardController()->IsBackgroundEnabled(NYDBTest::ICSController::EBackground::Compaction)) {
         YDB_LOG_WARN_COMP(NKikimrServices::TX_COLUMNSHARD, "",
@@ -1187,6 +1145,11 @@ void TColumnShard::Handle(TEvPrivate::TEvStartCompaction::TPtr& ev, const TActor
     StartCompaction(ev->Get()->GetGuard());
 }
 
+static bool CanReportForcedCompactionComplete(const NOlap::TGranuleMeta& granule, const bool actualizeSchema) {
+    return granule.GetLoadedKeyRanges().CoversAll() && !granule.GetOptimizerPlanner().NeedCompaction() &&
+           (!actualizeSchema || granule.IsSchemeActualizationFinished());
+}
+
 void TColumnShard::Handle(TEvDataShard::TEvCompactTable::TPtr& ev, const TActorContext& ctx) {
     const auto& record = ev->Get()->Record;
     const auto pathId = TPathId::FromProto(record.GetPathId());
@@ -1227,10 +1190,36 @@ void TColumnShard::Handle(TEvDataShard::TEvCompactTable::TPtr& ev, const TActorC
         return;
     }
 
+<<<<<<< HEAD
     const auto noIntersections = granule->GetOptimizerPlanner().CheckNoIntersections();
     if (noIntersections.IsFail()) {
         // The optimizer does not support forced compaction (i.e. it is not tiling++).
         YDB_LOG_WARN("Forced compaction is not supported",
+=======
+    // no id (a pre-upgrade schemeshard): a plain compaction, a retry of the operation being served if there is one, a
+    // new operation otherwise; an id on top of it is a new operation
+    const std::optional<ui64> txId = record.HasTxId() ? std::optional<ui64>(record.GetTxId()) : std::nullopt;
+    const bool cascade = txId && record.GetCascade();
+    const bool isRetry = txId ? ForcedCompactionTxId == txId : ForcedCompactionWaiter.has_value();
+    if (!isRetry) {
+        // a new operation, not a retry (the schemeshard repeats the request until answered; a retry must not touch the
+        // rewrite): CASCADE targets the current schema, a plain operation turns off the rewrite of a cancelled CASCADE
+        ForcedCompactionTxId = txId;
+        if (cascade) {
+            engine.SetSchemeNeedActualization(true);
+        } else if (ForcedCompactionActualizeSchema) {
+            engine.SetSchemeNeedActualization(false);
+        }
+        ForcedCompactionActualizeSchema = cascade;
+    }
+
+    // the latest request supersedes the held one: a cancelled operation's waiter must not answer for the next
+    ForcedCompactionWaiter.reset();
+
+    if (CanReportForcedCompactionComplete(*granule, ForcedCompactionActualizeSchema)) {
+        // nothing to do: NOT_NEEDED at once; OK is for a request that waited for some work
+        YDB_LOG_DEBUG("Forced compaction not needed",
+>>>>>>> ea0b19ff42a (CS: initialize mediator time properly (#61110))
             {"tablet", TabletID()},
             {"pathId", pathId},
             {"reason", noIntersections.GetErrorMessage()},
@@ -1266,6 +1255,7 @@ void TColumnShard::RecheckForcedCompactions(const TActorContext& ctx) {
         return;
     }
     auto& engine = TablesManager.GetPrimaryIndexAsVerified<NOlap::TColumnEngineForLogs>();
+<<<<<<< HEAD
     std::vector<TInternalPathId> finished;
     for (const auto& [internalPathId, waiters] : ForcedCompactionWaiters) {
         auto granule = engine.GetGranuleOptional(internalPathId);
@@ -1294,6 +1284,15 @@ void TColumnShard::RecheckForcedCompactions(const TActorContext& ctx) {
             ctx.Send(waiter.Sender, response.Release(), 0, waiter.Cookie);
         }
         finished.push_back(internalPathId);
+=======
+    auto granule = engine.GetGranuleOptional(waiter.InternalPathId);
+    std::optional<NKikimrTxDataShard::TEvCompactTableResult::EStatus> status;
+    if (!granule) {
+        // The table has gone away (e.g. dropped): fail the pending request.
+        status = NKikimrTxDataShard::TEvCompactTableResult::FAILED;
+    } else if (CanReportForcedCompactionComplete(*granule, ForcedCompactionActualizeSchema)) {
+        status = NKikimrTxDataShard::TEvCompactTableResult::OK;
+>>>>>>> ea0b19ff42a (CS: initialize mediator time properly (#61110))
     }
     for (const auto& internalPathId : finished) {
         ForcedCompactionWaiters.erase(internalPathId);
@@ -1317,7 +1316,7 @@ void TColumnShard::Die(const TActorContext& ctx) {
     AFL_VERIFY(TabletActivityImpl->Dec() == 0);
     CleanupActors(ctx);
     NTabletPipe::CloseAndForgetClient(SelfId(), StatsReportPipe);
-    UnregisterMediatorTimeCast();
+    MediatorTime.Unregister(ctx);
     NYDBTest::TControllers::GetColumnShardController()->OnTabletStopped(*this);
     Send(SpaceWatcherId, new NActors::TEvents::TEvPoison);
     Send(NOverload::TOverloadManagerServiceOperator::MakeServiceId(),
@@ -1969,6 +1968,7 @@ STFUNC(TColumnShard::StateWork) {
         {"selfId", SelfId()},
         {"ev", ev->GetTypeName()});
     TRACE_EVENT(NKikimrServices::TX_COLUMNSHARD);
+
     switch (ev->GetTypeRewrite()) {
         HFunc(TEvTxProcessing::TEvReadSet, Handle);
         HFunc(TEvTxProcessing::TEvReadSetAck, Handle);
@@ -1993,6 +1993,7 @@ STFUNC(TColumnShard::StateWork) {
 
         HFunc(TEvMediatorTimecast::TEvRegisterTabletResult, Handle);
         HFunc(TEvMediatorTimecast::TEvNotifyPlanStep, Handle);
+        HFunc(TEvMediatorTimecast::TEvSubscribeReadStepResult, Handle);
         HFunc(TEvPrivate::TEvWriteIndex, Handle);
         HFunc(TEvPrivate::TEvScanStats, Handle);
         HFunc(TEvPrivate::TEvReadFinished, Handle);

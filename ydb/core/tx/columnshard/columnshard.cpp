@@ -84,6 +84,11 @@ void TColumnShard::TrySwitchToWork(const TActorContext& ctx) {
             {"reason", "db_reading_not_finished"});
         return;
     }
+<<<<<<< HEAD
+=======
+    YDB_LOG_VERIFY(!WriteGate);
+    WriteGate.emplace(*Executor(), TablesManager, *OperationsManager, *SpaceWatcher, MediatorTime, Counters, TabletID());
+>>>>>>> ea0b19ff42a (CS: initialize mediator time properly (#61110))
     ProgressTxController->OnTabletInit();
     AbortNotProposedTransactions();
     {
@@ -99,13 +104,15 @@ void TColumnShard::TrySwitchToWork(const TActorContext& ctx) {
         YDB_LOG_INFO("",
             {"event", "initialize_shard"},
             {"step", "SignalTabletActive"});
-        TryRegisterMediatorTimeCast();
         EnqueueProgressTx(ctx);
         OnTieringModified();
     }
     Counters.GetCSCounters().OnIndexMetadataLimit(NOlap::IColumnEngine::GetMetadataLimit());
-    EnqueueBackgroundActivities();
-    BackgroundSessionsManager->Start();
+    if (MediatorTime.Ready()) {
+        OnMediatorTimeReady();
+    } else {
+        TryMakeMediatorTimeReady(ctx);
+    }
     ctx.Send(SelfId(), new NActors::TEvents::TEvWakeup());
     ctx.Send(SelfId(), new TEvPrivate::TEvPeriodicWakeup());
     ctx.Send(SelfId(), new TEvPrivate::TEvPingSnapshotsUsage());
@@ -113,6 +120,7 @@ void TColumnShard::TrySwitchToWork(const TActorContext& ctx) {
     ctx.Send(SelfId(), new TEvPrivate::TEvReportExecutorStatistics);
     ScheduleBaseStatistics();
 
+    BackgroundSessionsManager->Start();
     NYDBTest::TControllers::GetColumnShardController()->OnSwitchToWork(TabletID());
     AFL_VERIFY(!!StartInstant);
     Counters.GetCSCounters().Initialization.OnSwitchToWork(TMonotonic::Now() - *StartInstant, TMonotonic::Now() - CreateInstant);
@@ -350,7 +358,6 @@ void TColumnShard::Handle(TEvPrivate::TEvPeriodicWakeup::TPtr& ev, const TActorC
         YDB_LOG_DEBUG("",
             {"event", "TEvPrivate::TEvPeriodicWakeup"},
             {"tabletId", TabletID()});
-        SendWaitPlanStep(GetOutdatedStep());
         EnqueueBackgroundActivities();
         ctx.Schedule(PeriodicWakeupActivationPeriod, new TEvPrivate::TEvPeriodicWakeup());
     }
@@ -369,6 +376,7 @@ void TColumnShard::Handle(NActors::TEvents::TEvWakeup::TPtr& ev, const TActorCon
     }
 }
 
+<<<<<<< HEAD
 void TColumnShard::Handle(TEvMediatorTimecast::TEvRegisterTabletResult::TPtr& ev, const TActorContext&) {
     const auto* msg = ev->Get();
     Y_ABORT_UNLESS(msg->TabletId == TabletID());
@@ -403,6 +411,10 @@ void TColumnShard::Handle(TEvMediatorTimecast::TEvNotifyPlanStep::TPtr& ev, cons
 
 void TColumnShard::UpdateIndexCounters() {
     if (!TablesManager.HasPrimaryIndex()) {
+=======
+void TColumnShard::PublishShardCounters() {
+    if (!TablesManager.HasPrimaryIndex() || !TablesManager.GetPrimaryIndexSafe().AreAllPortionsLoaded(std::nullopt)) {
+>>>>>>> ea0b19ff42a (CS: initialize mediator time properly (#61110))
         return;
     }
 

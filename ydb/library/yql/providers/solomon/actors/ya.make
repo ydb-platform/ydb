@@ -8,6 +8,7 @@ SRCS(
 )
 
 PEERDIR(
+    library/cpp/json
     library/cpp/json/easy_parse
     library/cpp/monlib/encode/json
     library/cpp/protobuf/util

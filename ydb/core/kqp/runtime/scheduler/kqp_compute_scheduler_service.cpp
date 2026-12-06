@@ -20,6 +20,7 @@
 #include <ydb/library/actors/core/subsystems/stats.h>
 
 #include <algorithm>
+#include <cmath>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPUTE_SCHEDULER
 
@@ -94,7 +95,7 @@ public:
             YDB_LOG_INFO("Disabled on start");
         }
 
-        Scheduler->SetTotalCpuLimit(CalculateTotalCpuLimit()); // TODO: take total cpu limit from outside
+        Scheduler->SetTotalCpuLimit(ReadUserPoolCpuLimit());
 
         // The node's own database is known before the scheduler may be used by anyone - the state is
         // not entered yet, so no event can be handled before it is registered. The other databases
@@ -185,18 +186,18 @@ public:
 
         Y_ASSERT(!poolId.empty());
 
-        SetCpuAttributes(ev->Get()->Params, attrs);
-        SetMemoryAttributes({databaseId, poolId}, ev->Get()->Params, attrs);
-
+        const auto [it, inserted] = PoolSubscribtions.try_emplace(NHdrf::TFullPoolId{databaseId, poolId});
+        if (!inserted) {
+            return;
+        }
+        SetMemoryAttributes(it->first, ev->Get()->Params, attrs);
+        ApplyPoolConfig(it->first, it->second, ev->Get()->Params, attrs);
         YDB_LOG_DEBUG("Add",
             {"pool", databaseId},
             {"poolId", poolId},
             {"attrs", attrs});
 
-        if (PoolSubscribtions.emplace(NHdrf::TFullPoolId{.DatabaseId=databaseId, .PoolId=poolId}, false).second) {
-            ApplyPoolConfig(databaseId, poolId, attrs);
-            Send(NWorkloadManager::MakeServiceId(SelfId().NodeId()), new NWorkloadManager::TEvSubscribeOnPoolChanges(databaseId, poolId));
-        }
+        Send(NWorkloadManager::MakeServiceId(SelfId().NodeId()), new NWorkloadManager::TEvSubscribeOnPoolChanges(databaseId, poolId));
     }
 
     void Handle(TEvRemovePool::TPtr&) {
@@ -210,7 +211,7 @@ public:
 
         if (ev->Get()->Config) {
             Y_ENSURE(poolIt != PoolSubscribtions.end());
-            poolIt->second = false;
+            poolIt->second.IsFirstRemoval = false;
 
             // The full config of the pool: the limits not configured in it (e.g. reset) are removed.
             // The attributes are merged, so the defaults are set explicitly
@@ -220,18 +221,17 @@ public:
                 .ReadLimit = TDuration::Seconds(1), // see TSchedulableRead
             };
             PoolMemoryLimitPercents.erase(poolIt->first);
-            SetCpuAttributes(*ev->Get()->Config, attrs);
             SetMemoryAttributes(poolIt->first, *ev->Get()->Config, attrs);
-            ApplyPoolConfig(databaseId, poolId, attrs);
+            ApplyPoolConfig(poolIt->first, poolIt->second, *ev->Get()->Config, attrs);
 
             YDB_LOG_DEBUG("Update",
                 {"pool", databaseId},
                 {"poolId", poolId},
                 {"attrs", attrs});
         } else if (poolIt != PoolSubscribtions.end()) {
-            if (!poolIt->second) {
+            if (!poolIt->second.IsFirstRemoval) {
                 // The first removal - try to re-subscribe in case it's just the pool removal from cache.
-                poolIt->second = true;
+                poolIt->second.IsFirstRemoval = true;
                 Send(NWorkloadManager::MakeServiceId(SelfId().NodeId()), new NWorkloadManager::TEvSubscribeOnPoolChanges(databaseId, poolId));
             } else {
                 // The second removal - the pool was really removed.
@@ -282,6 +282,18 @@ public:
     }
 
     void Handle(NActors::TEvents::TEvWakeup::TPtr&) {
+        const auto cpu = ReadUserPoolCpuLimit();
+        if (cpu != Scheduler->GetTotalCpuLimit()) {
+            THashMap<NHdrf::TFullPoolId, NHdrf::TStaticAttributes> updates;
+            for (const auto& [id, subscription] : PoolSubscribtions) {
+                subscription.SetCpuAttributes(cpu, updates[id]);
+            }
+            try {
+                Scheduler->SetTotalCpuLimit(cpu, updates);
+            } catch (const TCpuGuaranteeError& e) {
+                YDB_LOG_WARN("Cannot resize CPU with current reservations", {"cpu", cpu}, {"error", TString(e.what())});
+            }
+        }
         Scheduler->UpdateFairShare();
         if (Scheduler->IsMemoryEnabled()) {
             ReportMemoryConsumption();
@@ -325,33 +337,26 @@ public:
     }
 
 private:
-    ui64 CalculateTotalCpuLimit() {
-        auto poolId = SelfId().PoolID();
-        NActors::TExecutorPoolStats poolStats;
-        TVector<NActors::TExecutorThreadStats> threadsStats;
-        NActors::GetActorSystemStats().GetPoolStats(poolId, poolStats, threadsStats);
-        return Max<ui64>(poolStats.MaxThreadCount, 1);
+    ui64 ReadUserPoolCpuLimit() const {
+        NActors::TExecutorPoolState state;
+        NActors::GetActorSystemStats().GetExecutorPoolState(AppData()->UserPoolId, state);
+        return static_cast<ui64>(std::max(1.f, std::ceil(state.PossibleMaxLimit)));
     }
 
-    // The limit and the guarantee are set together, since a lower limit has to lower the guarantee as well.
-    // A limit of -1 is not set (TEvUpdatePoolInfo removes it beforehand), a guarantee of -1 releases the reservation.
-    void SetCpuAttributes(const NResourcePool::TPoolSettings& config, NHdrf::TStaticAttributes& attrs) const {
-        const auto totalCpuLimit = Scheduler->GetTotalCpuLimit();
+    struct TPoolSubscription {
+        bool IsFirstRemoval = false;
+        double LimitPercent = -1;
+        double GuaranteePercent = 0;
 
-        if (const auto& cpuLimitPercent = config.TotalCpuLimitPercentPerNode; cpuLimitPercent >= 0) {
-            if (cpuLimitPercent == 0) {
-                attrs.CpuLimit = 0;
-                attrs.ReadLimit = TDuration::Zero();
-            } else {
-                attrs.CpuLimit = std::max<ui64>(1, cpuLimitPercent * totalCpuLimit / 100);
-                attrs.ReadLimit = TDuration::MilliSeconds(cpuLimitPercent * 10);
+        void SetCpuAttributes(ui64 cpu, NHdrf::TStaticAttributes& attrs) const {
+            if (LimitPercent >= 0) {
+                attrs.CpuLimit = LimitPercent == 0 ? 0 : std::max<ui64>(1, LimitPercent * cpu / 100);
             }
+            attrs.CpuGuarantee = static_cast<ui64>(GuaranteePercent * cpu / 100);
         }
+    };
 
-        attrs.CpuGuarantee = static_cast<ui64>(std::max(config.TotalCpuGuaranteePercentPerNode, 0.0) * totalCpuLimit / 100);
-    }
-
-    // As SetCpuAttributes. The percent is remembered, since the limit follows the total memory limit.
+    // The percent is remembered, since the limit follows the total memory limit.
     void SetMemoryAttributes(const NHdrf::TFullPoolId& fullPoolId, const NResourcePool::TPoolSettings& config,  NHdrf::TStaticAttributes& attrs) {
         if (!Scheduler->IsMemoryEnabled()) {
             return;
@@ -398,27 +403,35 @@ private:
     //       valid DDL queries may be delivered here in the reverse order. The pool that arrives
     //       first is then rejected against the stale guarantee of its sibling and stays without
     //       any guarantee until its own configuration changes again.
-    void ApplyPoolConfig(const TString& databaseId, const TString& poolId, NHdrf::TStaticAttributes attrs) {
+    void ApplyPoolConfig(const NHdrf::TFullPoolId& id, TPoolSubscription& subscription,
+                         const NResourcePool::TPoolSettings& config, NHdrf::TStaticAttributes& attrs) {
+        subscription.LimitPercent = config.TotalCpuLimitPercentPerNode;
+        subscription.GuaranteePercent = std::max(config.TotalCpuGuaranteePercentPerNode, 0.0);
+        subscription.SetCpuAttributes(Scheduler->GetTotalCpuLimit(), attrs);
+        if (subscription.LimitPercent >= 0) {
+            attrs.ReadLimit = TDuration::MilliSeconds(subscription.LimitPercent * 10);
+        }
         try {
-            Scheduler->AddOrUpdatePool(databaseId, poolId, attrs);
+            Scheduler->AddOrUpdatePool(id.DatabaseId, id.PoolId, attrs);
             return;
         } catch (const TCpuGuaranteeError& e) {
             YDB_LOG_ERROR("Rejected guarantee",
-                {"pool", databaseId},
-                {"poolId", poolId},
+                {"pool", id.DatabaseId},
+                {"poolId", id.PoolId},
                 {"attrs", attrs},
                 {"error", TString(e.what())});
         }
 
         attrs.CpuGuarantee = 0;
-        Scheduler->AddOrUpdatePool(databaseId, poolId, attrs);
+        Scheduler->AddOrUpdatePool(id.DatabaseId, id.PoolId, attrs);
+        subscription.GuaranteePercent = 0;
     }
 
 private:
     TComputeSchedulerPtr Scheduler;
     TIntrusivePtr<NKikimr::NMemory::IMemoryConsumer> MemoryConsumer;
     const TDuration UpdateFairSharePeriod;
-    THashMap<NHdrf::TFullPoolId, bool /* IsFirstRemoval */> PoolSubscribtions;
+    THashMap<NHdrf::TFullPoolId, TPoolSubscription> PoolSubscribtions;
     THashMap<NHdrf::TFullPoolId, double> PoolMemoryLimitPercents;
     ui64 PublishedMemoryLimit = 0;
     ui64 PublishedMemoryUsage = 0;
@@ -441,12 +454,41 @@ TComputeScheduler::TComputeScheduler(const TIntrusivePtr<TKqpCounters>& counters
     Counters.UpdateFairShare = group->GetCounter("scheduler/UpdateFairShare", true);
 }
 
-// TODO: recalculate the guarantees of the whole tree here once the total limit becomes changeable.
-//       A guarantee is converted from percents to cores when the configuration arrives and is kept
-//       as an absolute value afterwards, so a changed total limit makes every one of them stale.
 void TComputeScheduler::SetTotalCpuLimit(ui64 cpu) {
-    Root->TotalCpuLimit = cpu;
+    SetTotalCpuLimit(cpu, {});
+}
+
+void TComputeScheduler::SetTotalCpuLimit(ui64 cpu, const THashMap<NHdrf::TFullPoolId, NHdrf::TStaticAttributes>& poolCpuUpdates) {
+    TWriteGuard lock(Mutex);
+    // Validate against the final sibling reservations, not partially resized ancestors.
+    std::vector<std::pair<TDynamicElement*, NHdrf::TStaticAttributes>> changes;
+    Root->ForEachChild<TDatabase>([&](TDatabase* db, size_t) {
+        ui64 available = db->GetCpuGuarantee();
+        if (!db->HasExplicitCpuGuarantee) {
+            available = Min(cpu, db->GetCpuLimit());
+            changes.emplace_back(db, NHdrf::TStaticAttributes{.CpuGuarantee = available});
+        }
+        db->ForEachChild<TPool>([&](TPool* pool, size_t) {
+            const NHdrf::TFullPoolId id{std::get<TString>(db->GetId()), std::get<TString>(pool->GetId())};
+            auto guarantee = pool->GetCpuGuarantee();
+            if (const auto it = poolCpuUpdates.find(id); it != poolCpuUpdates.end()) {
+                const NHdrf::TStaticAttributes attrs{.CpuLimit = it->second.CpuLimit, .CpuGuarantee = it->second.CpuGuarantee};
+                const auto merged = pool->MergedWith(attrs);
+                ValidateAttributes(merged, pool, nullptr);
+                guarantee = merged.GetCpuGuarantee();
+                changes.emplace_back(pool, attrs);
+            }
+            Y_ENSURE_EX(guarantee <= available, TCpuGuaranteeError()
+                << "Resized guarantees exceed the database reservation in " << id.DatabaseId << " at pool " << id.PoolId);
+            available -= guarantee;
+        });
+    });
+
+    for (const auto& [element, attrs] : changes) {
+        element->Update(attrs);
+    }
     Root->CpuGuarantee = cpu;
+    Root->TotalCpuLimit = cpu;
 }
 
 ui64 TComputeScheduler::GetTotalCpuLimit() const {
@@ -534,7 +576,11 @@ void TComputeScheduler::AddOrUpdateDatabase(const TString& databaseId, const NHd
     if (database) {
         database->Update(merged);
     } else {
-        Root->AddDatabase(std::make_shared<TDatabase>(databaseId, merged));
+        database = std::make_shared<TDatabase>(databaseId, merged);
+        Root->AddDatabase(database);
+    }
+    if (attrs.CpuGuarantee) {
+        database->HasExplicitCpuGuarantee = true;
     }
 }
 
@@ -637,12 +683,8 @@ bool TComputeScheduler::RemoveQuery(const NHdrf::TQueryId& queryId, const bool i
 
 THashMap<NHdrf::TFullPoolId, double> TComputeScheduler::GetLeafPoolFairShares() const {
     THashMap<NHdrf::TFullPoolId, double> result;
-    const auto totalCpu = GetTotalCpuLimit();
-    if (!totalCpu) {
-        return result;
-    }
     auto snapshot = Root->GetSnapshot();
-    if (!snapshot) {
+    if (!snapshot || !snapshot->TotalCpuLimit) {
         return result;
     }
 
@@ -655,7 +697,7 @@ THashMap<NHdrf::TFullPoolId, double> TComputeScheduler::GetLeafPoolFairShares() 
             if (!ReadQueries.contains(fullPoolId)) {
                 return;
             }
-            result[fullPoolId] = double(pool->CpuFairShare) / totalCpu;
+            result[fullPoolId] = double(pool->CpuFairShare) / snapshot->TotalCpuLimit;
         } else {
             pool->template ForEachChild<NHdrf::NSnapshot::TPool>([&](auto* child, size_t) {
                 self(self, databaseId, child);

@@ -188,6 +188,15 @@ bool TRestoreTransactionOperator::DoIsAsync() const {
     return true;
 }
 
+bool TRestoreTransactionOperator::DoIsProposeFinishPendingOnTabletInit(TColumnShard& owner) const {
+    if (AlreadyCompleted || !ImportTask) {
+        return false;
+    }
+    // The started import actor finishes the propose when the session is finished or aborted.
+    return owner.GetBackgroundSessionsManager()->IsSessionReadyForStart(
+        ImportTask->GetClassName(), ::ToString(ImportTask->GetSchemeShardLocalPathId().GetRawValue()));
+}
+
 TString TRestoreTransactionOperator::DoGetOpType() const {
     return "Restore";
 }

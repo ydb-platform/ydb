@@ -93,9 +93,12 @@ namespace NKikimr::NDDisk {
 
     bool TPersistentBufferBarriersManager::CanMoveBarrier(ui64 tabletId, ui32 barriersLimit, ui8 directBlockGroupIndex) {
         const TTabletKey key{tabletId, directBlockGroupIndex};
+        // Mirrors MoveBarrier: FreeBarrierPosition only refers to a slot of an existing last header; an
+        // empty table needs a new header, which must stay below barriersLimit like every header restore
+        // accepts without a checksum.
         return !PersistentBufferBarrierHoles.empty()
             || PersistentBufferBarriersLocation.find(key) != PersistentBufferBarriersLocation.end()
-            || FreeBarrierPosition < TPersistentBufferBarriers::MaxBarriersPerHeader
+            || (!PersistentBufferBarriers.empty() && FreeBarrierPosition < TPersistentBufferBarriers::MaxBarriersPerHeader)
             || PersistentBufferBarriers.size() < barriersLimit;
     }
 

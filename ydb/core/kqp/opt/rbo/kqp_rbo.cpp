@@ -276,10 +276,12 @@ TExprNode::TPtr TRuleBasedOptimizer::Optimize(const TVector<TIntrusivePtr<TOpRoo
             | ERuleProperties::RequireLiveness | ERuleProperties::RequireTypes;
         ComputeRequiredProps(root, convertProps, rboCtx, "Physical plan generaion");
         TUnorderedIUs live;
+        TUnorderedIUs visible;
         for (const auto& item : root) {
             live.UnionWith(GetLiveOut(item.Current));
+            visible.UnionWith(item.Current->GetOutputIUs());
         }
-        root.PlanProps.InfoUnitRegistry.FinalizeDisplayNames(live);
+        root.PlanProps.InfoUnitRegistry.FinalizeDisplayNames(live, visible);
         if (needToLog) {
             YQL_CLOG(TRACE, CoreDq) << "Final plan before generation:\n" << root.PlanToString(ctx, EPrintPlanOptions::PrintFullMetadata | EPrintPlanOptions::PrintBasicStatistics);
         }

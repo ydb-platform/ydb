@@ -105,7 +105,9 @@ class TExpression {
     TString ToString() const;
 
     // Produce a compact string suitable for explain output. Complex expressions are summarized by dependencies.
-    TString ToExplainString(const TInfoUnitRegistry& registry) const;
+    // predicate: the expression is a filter condition (a row is kept only on TRUE), which allows printing
+    // Coalesce(p, false) as p; leave it false for values such as projections.
+    TString ToExplainString(const TInfoUnitRegistry& registry, bool predicate = false) const;
 
     TExprNode::TPtr Node;
     TExprContext* Ctx = nullptr;

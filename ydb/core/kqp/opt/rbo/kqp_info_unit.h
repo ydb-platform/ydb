@@ -126,7 +126,9 @@ public:
 
     // Freeze the shared explain/lowering spelling after logical optimization.
     // Dead definitions must not force live columns to acquire suffixes.
-    void FinalizeDisplayNames(const TUnorderedIUs& live) {
+    // visible: further IUs the plan shows (operator outputs that no consumer reads, e.g. scan columns
+    // used only by the pushed program). They keep the plain name when no live IU takes it.
+    void FinalizeDisplayNames(const TUnorderedIUs& live, const TUnorderedIUs& visible = {}) {
         Y_ENSURE(!DisplayNames_, "Information-unit display names are already finalized");
         absl::flat_hash_map<TString, size_t> counts;
         THashSet<TString> used;
@@ -149,10 +151,27 @@ public:
             auto name = Get(id).GetFullName();
             names[id] = counts.at(name) == 1 ? std::move(name) : disambiguate(id);
         }
+        absl::flat_hash_map<TString, size_t> visibleCounts;
+        for (const auto id : visible) {
+            if (!live.Contains(id)) {
+                ++visibleCounts[Get(id).GetFullName()];
+            }
+        }
+        TUnorderedIUs named = live;
+        for (const auto id : visible) {
+            if (live.Contains(id)) {
+                continue;
+            }
+            auto name = Get(id).GetFullName();
+            if (visibleCounts.at(name) == 1 && used.insert(name).second) {
+                names[id] = std::move(name);
+                named.Add(id);
+            }
+        }
         // Some builders also describe unused fields. Keep their spellings safe
         // without letting them influence the names of the live plan.
         for (TInfoUnitId id = 0; id < Size(); ++id) {
-            if (!live.Contains(id)) {
+            if (!named.Contains(id)) {
                 names[id] = disambiguate(id);
             }
         }

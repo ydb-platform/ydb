@@ -271,7 +271,7 @@ Get a string representation of a time using an arbitrary formatting string.
 
 ### List of functions
 
-* `DateTime::Format(String, alwaysWriteFractionalSeconds:Bool?) -> (Resource<TM>{Flags:AutoMap}) -> String`
+* `DateTime::Format(String, [AlwaysWriteFractionalSeconds:Bool?]) -> (Resource<TM64>{Flags:AutoMap}) -> String`
 
 
 A set of specifiers is implemented for the formatting string:
@@ -282,7 +282,7 @@ A set of specifiers is implemented for the formatting string:
 * `%d`: 2-digit day.
 * `%H`: 2-digit hour.
 * `%M`: 2-digit minutes.
-* `%S`: 2-digit seconds  -- or xx.xxxxxx  in the case of non-empty microseconds (only if `alwaysWriteFractionalSeconds` is not set to `True`).
+* `%S`: 2-digit seconds, followed by up to 6 fractional digits when microseconds are nonzero. If `AlwaysWriteFractionalSeconds` is `True`, the fraction always has exactly 6 digits, including `.000000` for whole seconds.
 * `%z`: +hhmm or -hhmm.
 * `%Z`: IANA name of the timezone.
 * `%b`: A short three-letter English name of the month (Jan).

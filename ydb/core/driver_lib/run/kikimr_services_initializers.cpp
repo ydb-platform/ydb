@@ -2244,7 +2244,8 @@ void TStatsCollectorInitializer::InitializeServices(
         IActor* statsCollector = CreateStatsCollector(
                 1, // seconds
                 *setup,
-                appData->Counters);
+                appData->Counters,
+                Config.GetActorSystemConfig().GetExcludeSpinFromPoolUsage());
         setup->LocalServices.emplace_back(
             TActorId(),
             TActorSetupCmd(

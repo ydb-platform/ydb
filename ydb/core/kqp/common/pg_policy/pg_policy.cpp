@@ -162,13 +162,7 @@ bool InstantAnnotateKqpTypes(NYql::TExprNode::TPtr& root, NYql::TExprContext& ct
     if (!disablePgCompatibility) {
         return NYql::InstantAnnotateTypes(root, ctx, false, types);
     }
-    return InstantAnnotateKqpTypes(root, ctx, types, CreateKqpTypeAnnCallableFactory(types, disablePgCompatibility));
-}
-
-bool InstantAnnotateKqpTypes(NYql::TExprNode::TPtr& root, NYql::TExprContext& ctx, NYql::TTypeAnnotationContext& types,
-    NYql::TTypeAnnCallableFactory callableFactory)
-{
-    auto transformer = NYql::TTransformationPipeline(&types, std::move(callableFactory))
+    auto transformer = NYql::TTransformationPipeline(&types, CreateKqpTypeAnnCallableFactory(types, disablePgCompatibility))
         .AddPreTypeAnnotation()
         .Add(NYql::CreateFunctorTransformer([](const NYql::TExprNode::TPtr& input, NYql::TExprNode::TPtr& output, NYql::TExprContext& ctx) {
             output = input;

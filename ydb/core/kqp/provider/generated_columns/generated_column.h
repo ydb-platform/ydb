@@ -34,12 +34,11 @@ bool IsColumnReference(const TExprNode& node, const TExprNode* rowArg);
 // Collects named reads from a scalar column expression's row argument.
 void CollectColumnRefs(const TExprNode& body, const TExprNode* rowArg, THashSet<TString>& refs);
 
-// Compiles the stored SQL text of a GENERATED column into a normalized
-// `(lambda '(row) <expr>)` whose single argument is the table row.
-TExprNode::TPtr CompileGeneratedExpr(const TString& sqlText, const TString& columnName, TExprContext& ctx,
+// Compiles and checks a single GENERATED definition for CREATE TABLE.
+TExprNode::TPtr CompileGeneratedExprForValidation(const TString& sqlText, const TString& columnName, TExprContext& ctx,
     NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver);
 
-// Compiles an assembled GENERATED query into one row lambda per column, in columnNames order.
+// Compiles definitions already accepted by CREATE TABLE for reads and writes.
 TMaybe<TVector<TExprNode::TPtr>> CompileGeneratedExprs(const TString& sqlText, TConstArrayRef<TString> columnNames, TExprContext& ctx,
     NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver);
 

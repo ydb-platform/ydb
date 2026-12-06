@@ -1,6 +1,6 @@
-#include "generated_column.h"
-#include "row_expression_determinism.h"
-#include "row_expression_udf_determinism.h"
+#include "generated_columns/generated_column.h"
+#include "generated_columns/row_expression_determinism.h"
+#include "generated_columns/row_expression_udf_determinism.h"
 #include "yql_kikimr_provider_impl.h"
 #include "yql_kikimr_provider.h"
 #include "yql_kikimr_settings.h"
@@ -189,7 +189,7 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
         TTypeAnnotationContext types;
         auto registry = CreateStaticUdfRegistry(types);
         types.UserDataStorage = MakeIntrusive<TUserDataStorage>(nullptr, TUserDataTable(), nullptr, nullptr);
-        UNIT_ASSERT(AnalyzeRowExpression(*call, *Row, &types, nullptr, registry.Get()).Result == RowDeterministic);
+        UNIT_ASSERT(AnalyzeRowExpression(*call, *Row, &types, registry.Get()).Result == RowDeterministic);
 
         auto typed = Ctx.NewLambda(Pos, Ctx.NewArguments(Pos, {Row}), TExprNode::TPtr(call));
         const auto* jsonType = Ctx.MakeType<TDataExprType>(EDataSlot::Json);
@@ -202,13 +202,13 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
 
         const auto random = Ctx.NewCallable(Pos, "Random", {});
         const auto withRandom = Ctx.NewCallable(Pos, "Apply", {udf, random});
-        UNIT_ASSERT_VALUES_EQUAL(AnalyzeRowExpression(*withRandom, *Row, &types, nullptr, registry.Get()).Node, random.Get());
+        UNIT_ASSERT_VALUES_EQUAL(AnalyzeRowExpression(*withRandom, *Row, &types, registry.Get()).Node, random.Get());
 
         const auto configured = Ctx.NewCallable(Pos, "Udf", {udf->HeadPtr(), json});
-        UNIT_ASSERT(AnalyzeRowExpression(*configured, *Row, &types, nullptr, registry.Get()).Result == Unknown);
+        UNIT_ASSERT(AnalyzeRowExpression(*configured, *Row, &types, registry.Get()).Result == Unknown);
 
         types.UdfModules.emplace("Json2", TUdfInfo{.FileAlias = "import.so", .Prefix = {}});
-        UNIT_ASSERT(AnalyzeRowExpression(*call, *Row, &types, nullptr, registry.Get()).Result == Unknown);
+        UNIT_ASSERT(AnalyzeRowExpression(*call, *Row, &types, registry.Get()).Result == Unknown);
     }
 
     Y_UNIT_TEST(RowDeterminismRejectsDsvSerialization) {
@@ -394,6 +394,25 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
             UNIT_ASSERT_VALUES_EQUAL(refs.size(), 1);
             UNIT_ASSERT(refs.contains(i == 0 ? "left_value" : "right_value"));
         }
+    }
+
+    Y_UNIT_TEST(StoredGeneratedExpressionIsNotRevalidated) {
+        auto config = MakeIntrusive<TKikimrConfiguration>();
+        IModuleResolver::TPtr modules;
+        const TVector<TString> names = {"generated_value"};
+        const TString sql = AssembleGeneratedQuery(TString("YQL::AssumeStrict(k)"));
+        NKikimr::NKqp::TKqpTranslationSettingsBuilder settings(
+            EKikimrQueryType::Query, "/Root", sql, config->GetYqlBindingsMode(), nullptr);
+        settings.SetFromConfig(*config);
+
+        TExprContext ddl;
+        UNIT_ASSERT(!CompileGeneratedExprForValidation(sql, names.front(), ddl, settings, modules));
+        UNIT_ASSERT_STRING_CONTAINS(ddl.IssueManager.GetIssues().ToString(), "does not support explicit AssumeStrict");
+
+        TExprContext dml;
+        auto lambdas = CompileGeneratedExprs(sql, names, dml, settings, modules);
+        UNIT_ASSERT_C(lambdas, dml.IssueManager.GetIssues().ToString());
+        UNIT_ASSERT(lambdas->front()->Tail().IsCallable("AssumeStrict"));
     }
 
     Y_UNIT_TEST(SingleGeneratedExpressionUsesScalarCompilation) {

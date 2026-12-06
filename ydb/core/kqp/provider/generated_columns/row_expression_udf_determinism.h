@@ -19,9 +19,6 @@ enum class ERowUdfDeterminism {
     NeedsArguments,
 };
 
-// Preserve the legacy default result for LIKE without consulting the process environment.
-TExprNode::TPtr PrepareGeneratedColumnLike(const TExprNode::TPtr& lambda, TLangVersion langVer, TExprContext& ctx);
-
 ERowUdfDeterminism ClassifyRowUdf(const TExprNode& node, const TTypeAnnotationContext* types, const NKikimr::NMiniKQL::IFunctionRegistry* registry);
 
 bool CheckRowUdfArguments(TStringBuf name, TConstArrayRef<TExprNode::TPtr> args);

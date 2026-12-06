@@ -1,6 +1,5 @@
 #include "row_expression_determinism.h"
 #include "generated_column.h"
-#include "generated_column_projections.h"
 #include "row_expression_udf_determinism.h"
 
 #include <ydb/core/kqp/common/pg_policy/pg_policy.h>
@@ -19,11 +18,6 @@ namespace NYql {
 namespace {
 
 using EResult = ERowExpressionDeterminism;
-using TStatus = IGraphTransformer::TStatus;
-
-constexpr TStringBuf CheckedApply = "KqpGeneratedCheckedApply";
-constexpr TStringBuf CheckedNamedApply = "KqpGeneratedCheckedNamedApply";
-constexpr TStringBuf CheckedCollection = "KqpGeneratedCheckedCollection";
 
 TStringBuf NonRepeatableOperation(const TExprNode& node) {
     if (node.IsWorld()) {
@@ -200,6 +194,15 @@ bool IteratesDictionary(const TExprNode& node) {
     return node.IsCallable({"DictKeys", "DictItems", "DictPayloads"});
 }
 
+// ParseToDictSettings honors the last implementation and multiplicity options.
+bool HasDictOption(const TExprNode& dict, std::initializer_list<TStringBuf> options, TStringBuf expected) {
+    const auto settings = dict.Tail().Children();
+    const auto last = std::find_if(settings.rbegin(), settings.rend(), [&](const auto& option) {
+        return option->IsAtom() && std::find(options.begin(), options.end(), option->Content()) != options.end();
+    });
+    return last != settings.rend() && (*last)->IsAtom(expected);
+}
+
 bool HasOrderedDictionaryIteration(const TExprNode& node) {
     if (!IteratesDictionary(node) || node.ChildrenSize() != 1) {
         return false;
@@ -207,11 +210,7 @@ bool HasOrderedDictionaryIteration(const TExprNode& node) {
 
     const auto& dict = node.Head();
     if (dict.IsCallable("ToDict") && dict.ChildrenSize() == 4 && dict.Tail().IsList()) {
-        const auto settings = dict.Tail().Children();
-        const auto implementation = std::find_if(settings.rbegin(), settings.rend(), [](const auto& option) {
-            return option->IsAtom({"Sorted", "Hashed", "Auto"});
-        });
-        return implementation != settings.rend() && (*implementation)->IsAtom("Sorted");
+        return HasDictOption(dict, {"Sorted", "Hashed", "Auto"}, "Sorted");
     }
 
     return dict.IsCallable("EmptyDict")
@@ -240,6 +239,31 @@ TStringBuf UnsupportedResolvedOperation(const TExprNode& node) {
         return {};
     }
 
+    if (node.IsCallable({"Sort", "TopSort"})) {
+        // Equal keys can select different rows when a sort is combined with a limit.
+        return "sort with unspecified tie order";
+    }
+    if ((node.IsCallable({"AsDict", "AsDictMayWarn", "AsDictStrict"}) && node.ChildrenSize() > 1)
+        || (node.IsCallable("Dict") && node.ChildrenSize() > 2)) {
+        return "dictionary literal with potentially duplicate keys";
+    }
+    if (node.IsCallable("ToDict") && type->GetKind() == ETypeAnnotationKind::Dict) {
+        const auto& dict = *type->Cast<TDictExprType>();
+        if (dict.GetKeyType()->IsOptionalOrNull() && dict.GetPayloadType()->GetKind() != ETypeAnnotationKind::Void
+            && !HasDictOption(node, {"One", "Many"}, "Many")
+            && !HasDictOption(node, {"Sorted", "Hashed", "Auto"}, "Sorted")) {
+            return "hashed dictionary with potentially duplicate null keys";
+        }
+    }
+    if (node.IsCallable({"Min", "Max", "AggrMin", "AggrMax"})) {
+        const auto* item = RemoveAllOptionals(type);
+        if (item->GetKind() == ETypeAnnotationKind::Data) {
+            const auto slot = item->Cast<TDataExprType>()->GetSlot();
+            if (slot == EDataSlot::Double || slot == EDataSlot::Float) {
+                return "floating-point min/max with unspecified NaN and signed-zero behavior";
+            }
+        }
+    }
     if (node.IsCallable("InstanceOf")) {
         return "InstanceOf used as a value";
     }
@@ -253,11 +277,6 @@ TStringBuf UnsupportedResolvedOperation(const TExprNode& node) {
 
 bool ReturnsKnownUdfCallable(const TExprNode& node) {
     return node.IsCallable("SqlCall") && node.ChildrenSize() && node.Head().IsAtom({"DateTime2.Format", "DateTime2.Parse", "DateTime2.Parse64"});
-}
-
-bool MayDiscardLambda(const TExprNode& node) {
-    const auto* type = node.Head().GetTypeAnn().Get();
-    return node.IsCallable({"IfPresent", "StructIntersection"}) || (type && (IsNull(*type) || IsEmptyList(*RemoveOptionalType(type))));
 }
 
 TRowExpressionFinding ClassifyResolvedOperation(const TExprNode& node, const TTypeAnnotationContext* types,
@@ -288,11 +307,10 @@ struct TScope {
 
 class TRowExpressionAnalyzer {
 public:
-    TRowExpressionAnalyzer(const TExprNode& rowArg, const TTypeAnnotationContext* types, TRowExpressionTypeChecks* typeChecks,
+    TRowExpressionAnalyzer(const TExprNode& rowArg, const TTypeAnnotationContext* types,
         const NKikimr::NMiniKQL::IFunctionRegistry* registry)
         : RowArg(rowArg)
         , Types(types)
-        , TypeChecks(typeChecks)
         , Registry(registry)
     {}
 
@@ -373,7 +391,7 @@ private:
             case ERowUdfDeterminism::Deterministic:
                 return true;
             case ERowUdfDeterminism::NeedsArguments:
-                return node.IsCallable("SqlCall") && TypeChecks && TypeChecks->Defer(node);
+                return node.IsCallable("SqlCall") && CheckRowUdfArguments(GetUdfName(node), GetSqlCallArguments(node));
             case ERowUdfDeterminism::Unknown:
                 return false;
         }
@@ -395,7 +413,7 @@ private:
                 Record(EResult::Unknown, node, "indirect callable");
             }
         } else if (node.IsCallable() && !IsReviewedCallable(node)
-            && !MayReorderCollection(node) && !IsGeneratedColumnProjection(node))
+            && !MayReorderCollection(node))
         {
             Record(EResult::Unknown, node, TString(node.Content()));
         }
@@ -456,7 +474,6 @@ private:
 
     const TExprNode& RowArg;
     const TTypeAnnotationContext* Types;
-    TRowExpressionTypeChecks* TypeChecks;
     const NKikimr::NMiniKQL::IFunctionRegistry* Registry;
     size_t RemainingWork = MaxWork;
     TRowExpressionFinding Finding;
@@ -464,147 +481,11 @@ private:
 
 } // namespace
 
-bool TRowExpressionTypeChecks::Defer(const TExprNode& call) {
-    const auto [it, inserted] = Sites.try_emplace(call.Child(0), TSite{call.HeadPtr(), call.UniqueId()});
-    return inserted || it->second.CallId == call.UniqueId();
-}
-
-bool TRowExpressionTypeChecks::NeedsAnnotation() const {
-    return !Sites.empty();
-}
-
-bool TRowExpressionTypeChecks::IsDeferredCall(const TExprNode& call) const {
-    return call.IsCallable("SqlCall") && call.ChildrenSize() && Sites.contains(call.Child(0));
-}
-
-bool TRowExpressionTypeChecks::PrepareForAnnotation(TExprNode::TPtr& root, TExprContext& ctx) const {
-    if (Sites.empty()) {
-        return true;
-    }
-
-    TNodeSet containsDeferredCall;
-    TNodeOnNodeOwnedMap replacements;
-    VisitExpr(*root, {}, [&](const TExprNode& node) {
-        const auto contains = [&](const TExprNode::TPtr& child) { return containsDeferredCall.contains(child.Get()); };
-        if (IsDeferredCall(node) || std::any_of(node.Children().begin(), node.Children().end(), contains)) {
-            containsDeferredCall.insert(&node);
-        }
-
-        if (node.IsCallable({"Apply", "NamedApply"}) && node.ChildrenSize() > 1
-            && std::any_of(node.Children().begin() + 1, node.Children().end(), contains))
-        {
-            // ExpandApply can discard unused arguments before their types are known.
-            const auto checked = node.IsCallable("Apply") ? CheckedApply : CheckedNamedApply;
-            replacements.emplace(&node, ctx.RenameNode(node, checked));
-        }
-        return true;
-    });
-
-    return replacements.empty()
-        || RemapExpr(root, root, replacements, ctx, TOptimizeExprSettings(nullptr)) != TStatus::Error;
-}
-
-TExprNode::TListType TRowExpressionTypeChecks::CollectDeferredLambdaCalls(const TExprNode& node) const {
-    TExprNode::TListType checks;
-    TNodeSet visited;
-    TNodeSet usesLocalOrUntypedArgument;
-    const auto collectAfterChildren = [&](const TExprNode::TPtr& child) {
-        if (child->IsArguments()) {
-            for (const auto& arg : child->Children()) {
-                usesLocalOrUntypedArgument.insert(arg.Get());
-            }
-        }
-
-        const auto unavailable = [&](const TExprNode::TPtr& input) {
-            return usesLocalOrUntypedArgument.contains(input.Get());
-        };
-        if ((child->IsArgument() && !child->GetTypeAnn())
-            || std::any_of(child->Children().begin(), child->Children().end(), unavailable))
-        {
-            usesLocalOrUntypedArgument.insert(child.Get());
-        } else if (IsDeferredCall(*child)) {
-            checks.push_back(child);
-        }
-        return true;
-    };
-
-    for (const auto& child : node.Children()) {
-        if (child->IsLambda()) {
-            VisitExpr(child, {}, collectAfterChildren, visited);
-        }
-    }
-    return checks;
-}
-
-TExprNode::TPtr TRowExpressionTypeChecks::KeepDiscardedLambdaTypeChecks(const TExprNode& node, TExprContext& ctx) {
-    if (Sites.empty() || !node.ChildrenSize() || GuardedCollections.contains(node.UniqueId()) || !MayDiscardLambda(node)) {
-        return {};
-    }
-
-    auto checks = CollectDeferredLambdaCalls(node);
-    if (checks.empty()) {
-        return {};
-    }
-
-    // Let normal annotation choose the collection result while retaining these calls.
-    auto collection = ctx.ShallowCopy(node);
-    GuardedCollections.insert(collection->UniqueId());
-    checks.push_back(std::move(collection));
-    return ctx.NewCallable(node.Pos(), CheckedCollection, std::move(checks));
-}
-
-std::optional<TStatus> TRowExpressionTypeChecks::Annotate(const TExprNode& node, TExprNode::TPtr& output,
-    TExprContext& ctx, TTypeAnnotationContext& types, TStringBuf columnName)
-{
-    if (!ReportGeneratedColumnDeterminism(CheckCallable(node), columnName, ctx)) {
-        return TStatus::Error;
-    }
-    if (node.IsCallable(CheckedCollection)) {
-        output = node.TailPtr();
-        return TStatus::Repeat;
-    }
-    if (auto checked = KeepDiscardedLambdaTypeChecks(node, ctx)) {
-        output = std::move(checked);
-        return TStatus::Repeat;
-    }
-    if (!node.IsCallable({CheckedApply, CheckedNamedApply})) {
-        return std::nullopt;
-    }
-
-    auto apply = ctx.RenameNode(node, node.IsCallable(CheckedApply) ? "Apply" : "NamedApply");
-    ctx.Step.Repeat(TExprStep::ExpandApplyForLambdas);
-    return ExpandApplyNoRepeat(apply, output, ctx, types) == TStatus::Error ? TStatus::Error : TStatus::Repeat;
-}
-
-TRowExpressionFinding TRowExpressionTypeChecks::CheckCallable(const TExprNode& call) {
-    if (!IsDeferredCall(call)) {
-        return {};
-    }
-
-    const auto it = Sites.find(call.Child(0));
-    const auto name = call.Head().Content();
-    if (!CheckRowUdfArguments(name, GetSqlCallArguments(call))) {
-        return {EResult::Unknown, &call, TStringBuilder() << "UDF " << name};
-    }
-
-    it->second.Checked = true;
-    return {};
-}
-
-TRowExpressionFinding TRowExpressionTypeChecks::CheckComplete() const {
-    for (const auto& [name, site] : Sites) {
-        if (!site.Checked) {
-            return {EResult::Unknown, site.Name.Get(), TStringBuilder() << "UDF " << site.Name->Content()};
-        }
-    }
-    return {};
-}
-
 TRowExpressionFinding AnalyzeRowExpression(const TExprNode& body, const TExprNode& rowArg,
-    const TTypeAnnotationContext* types, TRowExpressionTypeChecks* typeChecks,
+    const TTypeAnnotationContext* types,
     const NKikimr::NMiniKQL::IFunctionRegistry* registry)
 {
-    return TRowExpressionAnalyzer(rowArg, types, typeChecks, registry).Analyze(body);
+    return TRowExpressionAnalyzer(rowArg, types, registry).Analyze(body);
 }
 
 TRowExpressionFinding CheckResolvedRowExpression(const TExprNode& body, const TTypeAnnotationContext* types,

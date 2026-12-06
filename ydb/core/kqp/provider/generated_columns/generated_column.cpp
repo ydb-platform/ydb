@@ -1,6 +1,4 @@
 #include "generated_column.h"
-#include "generated_column_projections.h"
-#include "row_expression_udf_determinism.h"
 
 #include <ydb/core/kqp/sql/translator.h>
 
@@ -435,18 +433,8 @@ TIssue UnsupportedPostgreSqlFunction(TPosition pos, TStringBuf function) {
     return TIssue(pos, TStringBuilder() << "Generated column expression does not support PostgreSQL function " << function);
 }
 
-bool CheckTranslatedGeneratedCalls(const TAstNode& root, THashMap<const TAstNode*, bool>& typeOnlyApplications, TIssues& issues) {
+bool CheckTranslatedGeneratedCalls(const TAstNode& root, TIssues& issues) {
     const auto check = [&](const TAstNode& node, TStringBuf name, bool typeOnly) {
-        if (IsGeneratedColumnProjectionMarker(name)) {
-            issues.AddIssue(TIssue(node.GetPosition(), TStringBuilder() << "Unknown callable: " << name));
-            return false;
-        }
-        if (name == "Apply") {
-            const auto [it, inserted] = typeOnlyApplications.try_emplace(&node, typeOnly);
-            if (!inserted) {
-                it->second &= typeOnly;
-            }
-        }
         if (!typeOnly && (name == "FailMe" || name == "RaiseError" || name == "Error")) {
             issues.AddIssue(TIssue(node.GetPosition(), TStringBuilder()
                 << "Generated column expression does not support explicit " << name));
@@ -463,10 +451,11 @@ bool CheckTranslatedGeneratedCalls(const TAstNode& root, THashMap<const TAstNode
 
 TExprNode::TPtr CompileText(const TString& sqlText, TExprContext& ctx,
     NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver,
-    bool generated, TLangVersion& langVer)
+    bool validateGenerated)
 {
     auto translationSettings = settingsBuilder.Build(ctx);
     translationSettings.Mode = NSQLTranslation::ESqlMode::LIMITED_VIEW;
+    // Stored expressions use the same IN semantics across DDL, reads and writes.
     translationSettings.Flags.insert("AnsiInForEmptyOrNullableItemsCollections");
 
     NSQLTranslation::TTranslators translators(nullptr,
@@ -475,8 +464,8 @@ TExprNode::TPtr CompileText(const TString& sqlText, TExprContext& ctx,
 
     NSQLTranslation::TTranslationSettings effectiveSettings;
     auto queryAst = NSQLTranslation::SqlToYql(translators, sqlText, translationSettings, nullptr, nullptr,
-        generated ? &effectiveSettings : nullptr);
-    if (generated) {
+        validateGenerated ? &effectiveSettings : nullptr);
+    if (validateGenerated) {
         TIssues issues;
         const bool valid = CheckGeneratedSqlCalls(sqlText, effectiveSettings, *translators.V1, issues);
         ctx.IssueManager.AddIssues(issues);
@@ -491,16 +480,12 @@ TExprNode::TPtr CompileText(const TString& sqlText, TExprContext& ctx,
     }
 
     auto* root = queryAst.Root;
-    if (generated) {
+    if (validateGenerated) {
         TIssues issues;
-        THashMap<const TAstNode*, bool> typeOnlyApplications;
-        if (!CheckTranslatedGeneratedCalls(*root, typeOnlyApplications, issues)) {
+        if (!CheckTranslatedGeneratedCalls(*root, issues)) {
             ctx.IssueManager.AddIssues(issues);
             return nullptr;
         }
-
-        langVer = effectiveSettings.LangVer;
-        root = RewriteGeneratedColumnProjectionBindings(*root, *queryAst.Pool, typeOnlyApplications);
     }
 
     TExprNode::TPtr queryGraph;
@@ -508,7 +493,7 @@ TExprNode::TPtr CompileText(const TString& sqlText, TExprContext& ctx,
         return nullptr;
     }
 
-    if (generated) {
+    if (validateGenerated) {
         // Compilation resolves names supplied through let bindings and imported lambdas.
         TStringBuf function;
         const auto call = FindNode(queryGraph, [&](const TExprNode::TPtr& node) {
@@ -669,7 +654,7 @@ TGeneratedFindings CollectFindings(const TExprNode::TPtr& root, EColumnExpressio
             return false;
         }
 
-        findings.HasSqlProjection |= node->IsCallable({"SqlProject", "OrderedSqlProject"});
+        findings.HasSqlProjection |= generated && node->IsCallable({"SqlProject", "OrderedSqlProject"});
         if (name == "SqlProjectStarItem") {
             findings.HasStar = true;
             return true;
@@ -826,69 +811,6 @@ bool CheckTypeAnnotationEffects(const TExprNode::TPtr& body, TExprContext& ctx) 
     return false;
 }
 
-bool PrefixesKeepField(const TExprNode& prefixes, TStringBuf field) {
-    return prefixes.IsList() && std::none_of(prefixes.Children().begin(), prefixes.Children().end(), [&](const auto& prefix) {
-        return !prefix->IsAtom() || field.StartsWith(prefix->Content());
-    });
-}
-
-bool IsProjectedTableRow(const TExprNode& node, const TExprNode& row, TStringBuf field) {
-    const auto* source = &node;
-    if (source->IsCallable("RemovePrefixMembers") && source->ChildrenSize() == 2) {
-        if (!PrefixesKeepField(source->Tail(), field)) {
-            return false;
-        }
-        source = source->Child(0);
-    }
-
-    if (source->IsCallable("RemoveSystemMembers") && source->ChildrenSize() == 1) {
-        if (field.StartsWith("_yql_")) {
-            return false;
-        }
-        source = source->Child(0);
-    }
-    return source == &row;
-}
-
-bool HasPlainFieldAccessOptions(const TExprNode& node) {
-    if (node.ChildrenSize() == 3) {
-        return true;
-    }
-    const auto& options = node.Tail();
-    return options.IsList() && std::all_of(options.Children().begin(), options.Children().end(), [](const auto& option) {
-        return option->IsAtom({"yson_auto_convert", "yson_fast", "yson_strict"});
-    });
-}
-
-TExprNode::TPtr GetProjectedTableRowField(const TExprNode& access, const TExprNode& row) {
-    if (!access.IsCallable("SqlAccess") || (access.ChildrenSize() != 3 && access.ChildrenSize() != 4)
-        || !access.Head().IsAtom("struct"))
-    {
-        return {};
-    }
-
-    const auto& field = access.ChildPtr(2);
-    if (!field->IsAtom() || !HasPlainFieldAccessOptions(access) || !IsProjectedTableRow(*access.Child(1), row, field->Content())) {
-        return {};
-    }
-    return field;
-}
-
-bool NormalizeTableRowAccess(TExprNode::TPtr& lambda, TExprContext& ctx) {
-    const auto row = lambda->Head().HeadPtr();
-    TNodeOnNodeOwnedMap replacements;
-
-    VisitExpr(lambda->Tail(), [&](const TExprNode& node) {
-        if (auto field = GetProjectedTableRowField(node, *row)) {
-            replacements.emplace(&node, ctx.NewCallable(node.Pos(), "Member", {row, std::move(field)}));
-        }
-        return true;
-    });
-
-    return replacements.empty()
-        || RemapExpr(lambda, lambda, replacements, ctx, TOptimizeExprSettings(nullptr)) != IGraphTransformer::TStatus::Error;
-}
-
 // Compiles `SELECT <expr> [FROM <source>];` down to the projection lambda and rejects
 // everything that is not a scalar expression over the row
 TExprNode::TPtr CompileScalarExpr(const TString& sqlText, const TDiagnostics& diagnostics, EColumnExpressionKind kind,
@@ -896,8 +818,7 @@ TExprNode::TPtr CompileScalarExpr(const TString& sqlText, const TDiagnostics& di
     const IModuleResolver::TPtr& moduleResolver)
 {
     const bool isGenerated = IsGenerated(kind);
-    TLangVersion langVer = UnknownLangVersion;
-    auto queryGraph = CompileText(sqlText, ctx, settingsBuilder, moduleResolver, isGenerated, langVer);
+    auto queryGraph = CompileText(sqlText, ctx, settingsBuilder, moduleResolver, isGenerated);
     if (!queryGraph) {
         ctx.AddError(TIssue(diagnostics.CompileFailure));
         return nullptr;
@@ -923,12 +844,8 @@ TExprNode::TPtr CompileScalarExpr(const TString& sqlText, const TDiagnostics& di
     }
 
     auto& lambda = checks.ProjectionLambda;
-    if (isGenerated) {
-        if (!CheckTypeAnnotationEffects(lambda->TailPtr(), ctx)
-            || (lambda->Head().ChildrenSize() == 1 && !NormalizeTableRowAccess(lambda, ctx)))
-        {
-            return nullptr;
-        }
+    if (isGenerated && !CheckTypeAnnotationEffects(lambda->TailPtr(), ctx)) {
+        return nullptr;
     }
 
     const auto body = CollectFindings(lambda->TailPtr(), kind, EFindingsScope::Expression);
@@ -945,7 +862,7 @@ TExprNode::TPtr CompileScalarExpr(const TString& sqlText, const TDiagnostics& di
         return nullptr;
     }
 
-    return isGenerated ? PrepareGeneratedColumnLike(lambda, langVer, ctx) : lambda;
+    return lambda;
 }
 
 TMaybe<TVector<TExprNode::TPtr>> SplitBatchProjection(const TExprNode::TPtr& batchLambda, size_t columnCount, TExprContext& ctx) {
@@ -966,6 +883,24 @@ TMaybe<TVector<TExprNode::TPtr>> SplitBatchProjection(const TExprNode::TPtr& bat
     return lambdas;
 }
 
+TExprNode::TPtr CompileStoredGeneratedProjection(const TString& sqlText, const TDiagnostics& diagnostics,
+    TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder,
+    const IModuleResolver::TPtr& moduleResolver)
+{
+    auto graph = CompileText(sqlText, ctx, settingsBuilder, moduleResolver, /*validateGenerated=*/false);
+    if (graph) {
+        const auto projection = FindNode(graph, [](const TExprNode::TPtr& node) {
+            return node->IsCallable("SqlProjectItem");
+        });
+        if (projection && projection->ChildrenSize() >= 3 && projection->Child(2)->IsLambda()
+            && projection->Child(2)->Head().ChildrenSize() == 1) {
+            return projection->ChildPtr(2);
+        }
+    }
+    ctx.AddError(TIssue(diagnostics.CompileFailure));
+    return nullptr;
+}
+
 TMaybe<TVector<TExprNode::TPtr>> CompileExpressionBatch(const TString& sqlText, TConstArrayRef<TString> columnNames,
     EColumnExpressionKind kind, TExprContext& ctx, NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder,
     const IModuleResolver::TPtr& moduleResolver)
@@ -975,7 +910,10 @@ TMaybe<TVector<TExprNode::TPtr>> CompileExpressionBatch(const TString& sqlText, 
         return Nothing();
     }
 
-    auto batchLambda = CompileScalarExpr(sqlText, CompilationDiagnostics(kind, columnNames), kind, ctx, settingsBuilder, moduleResolver);
+    const auto diagnostics = CompilationDiagnostics(kind, columnNames);
+    auto batchLambda = IsGenerated(kind)
+        ? CompileStoredGeneratedProjection(sqlText, diagnostics, ctx, settingsBuilder, moduleResolver)
+        : CompileScalarExpr(sqlText, diagnostics, kind, ctx, settingsBuilder, moduleResolver);
     if (!batchLambda) {
         return Nothing();
     }
@@ -1022,7 +960,7 @@ bool ValidateDefaultColumnReferences(const TExprNode& lambda, const TString& col
 
 }   // namespace
 
-TExprNode::TPtr CompileGeneratedExpr(const TString& sqlText, const TString& columnName, TExprContext& ctx,
+TExprNode::TPtr CompileGeneratedExprForValidation(const TString& sqlText, const TString& columnName, TExprContext& ctx,
     NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver)
 {
     return CompileScalarExpr(sqlText, GeneratedDiagnostics(columnName), EColumnExpressionKind::Generated, ctx, settingsBuilder, moduleResolver);

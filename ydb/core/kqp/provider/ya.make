@@ -1,13 +1,11 @@
 YQL_LIBRARY()
 
 SRCS(
-    generated_column.cpp
-    generated_column_collection_rewrites.cpp
-    generated_column_projections.cpp
+    generated_columns/generated_column.cpp
+    generated_columns/row_expression_determinism.cpp
+    generated_columns/row_expression_udf_determinism.cpp
     read_attributes_utils.cpp
     rewrite_io_utils.cpp
-    row_expression_determinism.cpp
-    row_expression_udf_determinism.cpp
     sql_path_aliases.cpp
     yql_kikimr_constraints.cpp
     yql_kikimr_datasink.cpp

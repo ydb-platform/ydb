@@ -328,7 +328,7 @@ TGRpcConnectionsImpl::TGRpcConnectionsImpl(std::shared_ptr<IConnectionsParams> p
     , TcpNoDelay_(params->GetTcpNoDelay())
     , SocketIdleTimeout_(TDeadline::SafeDurationCast(params->GetSocketIdleTimeout()))
 #ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
-    , ChannelPool_(std::make_shared<NYdbGrpc::TChannelPool>(TcpKeepAliveSettings_, params->GetSocketIdleTimeout(), TcpNoDelay_))
+    , ChannelPool_(TcpKeepAliveSettings_, params->GetSocketIdleTimeout(), TcpNoDelay_)
 #endif
     , MetricRegistry_(params->GetExternalMetricRegistry())
     , TraceProvider_(params->GetTraceProvider())
@@ -349,7 +349,7 @@ TGRpcConnectionsImpl::TGRpcConnectionsImpl(std::shared_ptr<IConnectionsParams> p
                 return false;
             }
 
-            ChannelPool_->DeleteExpiredStubsHolders();
+            ChannelPool_.DeleteExpiredStubsHolders();
             return true;
         };
         AddPeriodicTask(channelPoolUpdateWrapper, SocketIdleTimeout_ / 10);
@@ -391,6 +391,27 @@ void TGRpcConnectionsDeleter::operator()(TGRpcConnectionsImpl* connections) cons
     connections->DriverScope_->DeferOrRun([connections] {
         delete connections;
     });
+}
+
+void TGRpcConnectionsImpl::RetireChannels(TEndpointChannels channels) {
+#ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
+    for (const auto& channel : channels) {
+        ChannelPool_.DeleteChannel(channel->CacheKey);
+    }
+#endif
+    if (GrpcChannelCloseTimeout_ == TDuration::Max()) {
+        return;
+    }
+    auto close = [channels = std::move(channels)](bool) {
+        for (const auto& channel : channels) {
+            channel->Calls.request_stop();
+        }
+    };
+    if (GrpcChannelCloseTimeout_) {
+        ScheduleCallback(GrpcChannelCloseTimeout_, std::move(close));
+    } else {
+        close(true);
+    }
 }
 
 void TGRpcConnectionsImpl::AddPeriodicTask(TPeriodicCb&& cb, TDeadline::Duration period) {

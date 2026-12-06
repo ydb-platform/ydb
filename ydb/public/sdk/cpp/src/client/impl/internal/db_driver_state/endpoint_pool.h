@@ -46,7 +46,7 @@ public:
     TEndpointRecord GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred = false) const;
     TDuration TimeSinceLastUpdate() const;
     TEndpointElectorSafe& GetSessionEndpoints() { return Elector_; }
-    void BanEndpoint(const std::string& endpoint, const std::stop_token& calls = {});
+    void BanEndpoint(const TEndpointKey& endpoint);
     void BanNodeId(std::uint64_t nodeId);
     int GetPessimizationRatio();
     bool LinkObjToEndpoint(const TEndpointKey& endpoint, TEndpointObj* obj, const void* tag);
@@ -67,10 +67,8 @@ private:
     std::function<void()> PrepareRenewal(TDeadline::TimePoint at);
 
 private:
-    class TClosingChannels;
     TListEndpointsResultProvider Provider_;
-    const std::shared_ptr<NYdbGrpc::TChannelPool> ChannelPool_;
-    const std::shared_ptr<TClosingChannels> ClosingChannels_;
+    IInternalClient* const Client_;
     std::mutex Mutex_;
     std::string SnapshotHash_;
     TLongPollCallback LongPollCallback_;

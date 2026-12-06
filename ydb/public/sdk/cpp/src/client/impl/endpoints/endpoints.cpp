@@ -7,7 +7,6 @@
 
 #include <set>
 #include <unordered_set>
-#include <utility>
 
 namespace NYdb::inline Dev {
 
@@ -73,12 +72,15 @@ static std::int32_t GetBestK(const std::vector<TEndpointRecord>& records) {
     return pos - 1;
 }
 
-std::vector<std::string> TEndpointElectorSafe::SetNewState(std::vector<TEndpointRecord>&& records, const TRemovedCallback& onRemoved) {
+void TEndpointElectorSafe::SetNewState(std::vector<TEndpointRecord>&& records, bool trackCalls,
+    const std::function<void(TEndpointChannels)>& onRemoved) {
     std::unordered_set<std::string> index;
+    std::unordered_set<std::uint64_t> nodes;
     std::vector<TEndpointRecord> uniqRec;
 
     for (auto&& record : records) {
         if (index.insert(record.Endpoint).second) {
+            nodes.insert(record.NodeId);
             uniqRec.emplace_back(std::move(record));
         }
     }
@@ -87,48 +89,43 @@ std::vector<std::string> TEndpointElectorSafe::SetNewState(std::vector<TEndpoint
 
     auto bestK = GetBestK(uniqRec);
 
-    std::vector<std::string> removed;
+    TEndpointChannels removed;
     std::vector<std::shared_ptr<TObjRegistry>> notifyRemoved;
-    std::vector<std::weak_ptr<INodeRemovalObserver>> observers;
 
     {
         std::unique_lock guard(Mutex_);
-        // Find endpoins which were removed
+        bool changed = !MembershipRevision_.load() || index.size() != Records_.size() || nodes.size() != KnownEndpointsByNodeId_.size();
         for (const auto& record : Records_) {
             if (index.find(record.Endpoint) == index.end()) {
-                removed.emplace_back(record.Endpoint);
+                record.Channel->Retired = true;
+                removed.emplace_back(record.Channel);
 
                 auto it = KnownEndpoints_.find(record.Endpoint);
                 Y_ABORT_UNLESS(it != KnownEndpoints_.end());
                 KnownEndpoints_.erase(it);
             }
+            if (!nodes.contains(record.NodeId)) {
+                changed = true;
+                auto nodeIdIt = KnownEndpointsByNodeId_.find(record.NodeId);
+                if (nodeIdIt != KnownEndpointsByNodeId_.end()) {
+                    for (const auto& registry : nodeIdIt->second.TaggedObjs) {
+                        notifyRemoved.emplace_back(registry.second);
+                    }
+                    KnownEndpointsByNodeId_.erase(nodeIdIt);
+                }
+            }
         }
-        // A live node's representative is one of its current addresses, even if an alias disappeared.
-        bool checkNodeIds = !removed.empty();
+        // Find endpoints which were added
         Records_ = std::move(uniqRec);
-        for (const auto& record : Records_) {
+        for (auto& record : Records_) {
             auto& previous = KnownEndpoints_[record.Endpoint];
-            checkNodeIds |= previous.NodeId != record.NodeId;
+            record.Channel = previous.Channel ? previous.Channel : std::make_shared<NYdbGrpc::TChannelLifetime>(trackCalls);
             previous = record;
             KnownEndpointsByNodeId_[record.NodeId].Record = record;
         }
-        size_t removedNodes = 0;
-        if (checkNodeIds) {
-            removedNodes = std::erase_if(KnownEndpointsByNodeId_, [&](const auto& node) {
-                const auto address = KnownEndpoints_.find(node.second.Record.Endpoint);
-                if (address != KnownEndpoints_.end() && address->second.NodeId == node.first) {
-                    return false;
-                }
-                for (const auto& registry : node.second.TaggedObjs) {
-                    notifyRemoved.emplace_back(registry.second);
-                }
-                return true;
-            });
-        }
-        const bool hasNodeIds = KnownEndpointsByNodeId_.size() > KnownEndpointsByNodeId_.count(0);
-        const bool hadNodeIds = std::exchange(HasNodeIds_, hasNodeIds);
-        if (hadNodeIds != hasNodeIds || removedNodes || !removed.empty()) {
-            observers = NodeObservers_;
+        HasNodeIds_ = nodes.size() > nodes.count(0);
+        if (changed || !removed.empty()) {
+            ++MembershipRevision_;
         }
         Y_ABORT_UNLESS(Records_.size() == KnownEndpoints_.size());
         EndpointCountGauge_.SetValue(Records_.size());
@@ -140,32 +137,17 @@ std::vector<std::string> TEndpointElectorSafe::SetNewState(std::vector<TEndpoint
     }
 
     if (!removed.empty() && onRemoved) {
-        onRemoved(removed);
+        onRemoved(std::move(removed));
     }
     for (auto& obj : notifyRemoved) {
         obj->NotifyEndpointRemoved();
     }
-
-    for (const auto& weak : observers) {
-        if (auto observer = weak.lock()) {
-            observer->OnNodesRemoved();
-        }
-    }
-    return removed;
 }
 
 bool TEndpointElectorSafe::IsSessionOwnerPresent(const TEndpointKey& owner, std::uint64_t reportedNodeId) const {
     std::shared_lock guard(Mutex_);
     const auto nodeId = reportedNodeId ? reportedNodeId : owner.NodeId;
-    return nodeId && HasNodeIds_
-        ? KnownEndpointsByNodeId_.contains(nodeId)
-        : KnownEndpoints_.contains(owner.Endpoint);
-}
-
-void TEndpointElectorSafe::ObserveNodeRemoval(std::weak_ptr<INodeRemovalObserver> observer) {
-    std::unique_lock guard(Mutex_);
-    std::erase_if(NodeObservers_, [](const auto& weak) { return weak.expired(); });
-    NodeObservers_.push_back(std::move(observer));
+    return nodeId && HasNodeIds_ ? KnownEndpointsByNodeId_.contains(nodeId) : KnownEndpoints_.contains(owner.Endpoint);
 }
 
 TEndpointRecord TEndpointElectorSafe::GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred) const {
@@ -227,15 +209,9 @@ bool TEndpointElectorSafe::PessimizeEndpointUnlocked(const std::string& endpoint
     return true;
 }
 
-void TEndpointElectorSafe::PessimizeEndpoint(const std::string& endpoint, const std::stop_token& calls) {
+void TEndpointElectorSafe::PessimizeEndpoint(const std::string& endpoint, const NYdbGrpc::TChannelLifetime* channel) {
     std::unique_lock guard(Mutex_);
-    if (calls.stop_possible()) {
-        auto it = KnownEndpoints_.find(endpoint);
-        if (it == KnownEndpoints_.end() || !it->second.Channel || it->second.Channel->Calls.get_token() != calls) {
-            return;
-        }
-    }
-    if (PessimizeEndpointUnlocked(endpoint)) {
+    if ((!channel || !channel->Retired.load()) && PessimizeEndpointUnlocked(endpoint)) {
         Sort(Records_.begin(), Records_.end());
         BestK_ = GetBestK(Records_);
     }

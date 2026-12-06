@@ -27,7 +27,7 @@ public:
 class TKqpSessionCommon : public TEndpointObj {
 public:
     TKqpSessionCommon(const std::string& sessionId, const std::string& endpoint,
-        bool isOwnedBySessionPool, std::uint64_t poolOwnerNodeId = 0);
+        bool isOwnedBySessionPool);
 
     enum EState {
         S_STANDALONE,
@@ -43,14 +43,14 @@ public:
     const std::string& GetId() const;
     const std::string& GetEndpoint() const;
     const TEndpointKey& GetEndpointKey() const;
-    std::uint64_t GetPoolOwnerNodeId() const { return PoolOwnerNodeId_; }
     bool MarkBroken();
     // Returns true for the first close request; idle sessions keep S_IDLE until pool removal.
     bool MarkAsClosing();
     bool MarkActive();
-    // Atomically transfers the outstanding active slot to the pool on success.
-    bool TryReturnToPool(bool& active);
+    bool MarkIdle();
+    bool CanReturnToPool() const;
     bool IsOwnedBySessionPool() const;
+    bool DropIfOwnerMissing(const TEndpointElectorSafe* endpoints);
     EState GetState() const;
     void SetNeedUpdateActiveCounter(bool flag);
     bool NeedUpdateActiveCounter() const;
@@ -75,13 +75,12 @@ public:
 
 protected:
     mutable TAdaptiveLock Lock_;
+    std::uint64_t PoolOwnerNodeId_ = 0; // Set before the session is handed to the pool.
 
 private:
     const std::string SessionId_;
     const TEndpointKey EndpointKey_;
-    // Query can report an owner independently of its opaque session ID.
-    const std::uint64_t PoolOwnerNodeId_;
-    const bool IsOwnedBySessionPool_;
+    std::atomic<bool> IsOwnedBySessionPool_;
 
     EState State_;
     bool CloseRequested_ = false;

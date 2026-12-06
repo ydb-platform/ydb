@@ -1,125 +1,15 @@
 #define INCLUDE_YDB_INTERNAL_H
 #include "endpoint_pool.h"
 
-#include <list>
-
 namespace NYdb::inline Dev {
 
 namespace {
 constexpr auto LONG_POLL_MIN_INTERVAL = std::chrono::milliseconds(250);
 }
 
-class TEndpointPool::TClosingChannels : public std::enable_shared_from_this<TClosingChannels> {
-    using TChannel = std::shared_ptr<TEndpointChannel>;
-    using TDeadlines = std::list<std::pair<TDeadline, std::string>>;
-    struct TEntry {
-        TChannel Channel;
-        std::optional<TDeadlines::iterator> Closing;
-    };
-
-public:
-    TClosingChannels(IInternalClient& client, std::shared_ptr<NYdbGrpc::TChannelPool> pool)
-        : Client_(client), Pool_(std::move(pool)), Timeout_(TDeadline::SafeDurationCast(client.GetGrpcChannelCloseTimeout())) {}
-
-    ~TClosingChannels() {
-        if (auto alarm = Alarm_.lock()) {
-            alarm->Cancel();
-        }
-        for (const auto& [_, entry] : Channels_) {
-            Close(entry.Channel);
-        }
-    }
-
-    void Attach(std::vector<TEndpointRecord>& records) {
-        std::vector<TChannel> expired;
-        {
-            std::lock_guard guard(Mutex_);
-            const auto now = TDeadline::Now();
-            for (auto& record : records) {
-                auto& entry = Channels_[record.Endpoint];
-                if (entry.Closing) {
-                    const auto it = *entry.Closing;
-                    if (it->first <= now) {
-                        expired.push_back(std::move(entry.Channel));
-                    }
-                    Deadlines_.erase(it);
-                    entry.Closing.reset();
-                }
-                if (!entry.Channel) {
-                    static std::atomic_uint64_t nextId{0};
-                    entry.Channel = std::make_shared<TEndpointChannel>(nextId.fetch_add(1, std::memory_order_relaxed));
-                }
-                record.Channel = entry.Channel;
-            }
-        }
-        for (const auto& channel : expired) {
-            Close(channel);
-        }
-    }
-
-    void Retire(const std::vector<std::string>& removed = {}) {
-        std::vector<TChannel> expired;
-        std::optional<TDeadline> next;
-        {
-            std::lock_guard guard(Mutex_);
-            const auto now = TDeadline::Now();
-            for (const auto& address : removed) {
-                Channels_.at(address).Closing = Deadlines_.emplace(Deadlines_.end(), now + Timeout_, address);
-            }
-            if (!removed.empty() && AlarmPending_) {
-                return;
-            }
-            while (!Deadlines_.empty()) {
-                const auto& [deadline, address] = Deadlines_.front();
-                if (now < deadline) {
-                    next = deadline;
-                    break;
-                }
-                expired.push_back(std::move(Channels_.extract(address).mapped().Channel));
-                Deadlines_.pop_front();
-            }
-            AlarmPending_ = next.has_value();
-        }
-        for (const auto& channel : expired) {
-            Close(channel);
-        }
-        if (next) {
-            if (auto context = Client_.CreateContext()) {
-                Alarm_ = context;
-                auto delay = std::chrono::ceil<std::chrono::microseconds>(next->GetTimePoint() - TDeadline::Clock::now());
-                Client_.ScheduleCallback(TDuration::MicroSeconds(std::max(delay, delay.zero()).count()),
-                    [weak = weak_from_this(), context](bool ok) {
-                        if (auto self = weak.lock(); ok && self) {
-                            self->Retire();
-                        }
-                    }, context);
-            }
-        }
-    }
-
-private:
-    void Close(const TChannel& channel) const {
-        channel->Calls.request_stop();
-        if (Pool_) {
-            Pool_->DeleteChannel(channel->CacheKey);
-        }
-    }
-
-    IInternalClient& Client_;
-    const std::shared_ptr<NYdbGrpc::TChannelPool> Pool_;
-    const TDeadline::Duration Timeout_;
-    std::mutex Mutex_;
-    std::unordered_map<std::string, TEntry> Channels_;
-    TDeadlines Deadlines_;
-    bool AlarmPending_ = false;
-    std::weak_ptr<NYdbGrpc::IQueueClientContext> Alarm_;
-};
-
 TEndpointPool::TEndpointPool(TListEndpointsResultProvider&& provider, IInternalClient* client)
     : Provider_(std::move(provider))
-    , ChannelPool_(client->GetChannelPool())
-    , ClosingChannels_(client->GetGrpcChannelCloseTimeout() == TDuration::Max()
-        ? nullptr : std::make_shared<TClosingChannels>(*client, ChannelPool_))
+    , Client_(client)
     , LastUpdateTime_(TInstant::Zero().MicroSeconds())
     , BalancingPolicy_(client->GetBalancingSettings())
 {}
@@ -260,18 +150,8 @@ std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::Updat
                 }
             }
             LastUpdateTime_ = TInstant::Now().MicroSeconds();
-            if (ClosingChannels_) {
-                ClosingChannels_->Attach(records);
-            }
-            Elector_.SetNewState(std::move(records), [this](const auto& removed) {
-                if (ClosingChannels_) {
-                    ClosingChannels_->Retire(removed);
-                } else if (ChannelPool_) {
-                    for (const auto& address : removed) {
-                        ChannelPool_->DeleteChannel(address);
-                    }
-                }
-            });
+            Elector_.SetNewState(std::move(records), Client_->GetGrpcChannelCloseTimeout() != TDuration::Max(),
+                [this](TEndpointChannels channels) { Client_->RetireChannels(std::move(channels)); });
         }
         TEndpointUpdateResult update{result.DiscoveryStatus, result.Unchanged};
         if (onUpdate) {
@@ -384,8 +264,8 @@ TDuration TEndpointPool::TimeSinceLastUpdate() const {
     return TDuration::MicroSeconds(now - LastUpdateTime_.load());
 }
 
-void TEndpointPool::BanEndpoint(const std::string& endpoint, const std::stop_token& calls) {
-    Elector_.PessimizeEndpoint(endpoint, calls);
+void TEndpointPool::BanEndpoint(const TEndpointKey& endpoint) {
+    Elector_.PessimizeEndpoint(endpoint.Endpoint, endpoint.Channel.get());
 }
 
 void TEndpointPool::BanNodeId(std::uint64_t nodeId) {

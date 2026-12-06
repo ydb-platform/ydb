@@ -168,11 +168,14 @@ Y_UNIT_TEST_SUITE(EndpointElector) {
 
     Y_UNIT_TEST(DiffOnRemove) {
         TEndpointElectorSafe elector;
-        auto removed = elector.SetNewState(std::vector<TEndpointRecord>{{"Two", 2}, {"One", 1}});
-        UNIT_ASSERT_VALUES_EQUAL(removed.size(), 0);
-        removed = elector.SetNewState(std::vector<TEndpointRecord>{{"One", 1}});
+        TEndpointChannels removed;
+        auto retire = [&](TEndpointChannels channels) { removed = std::move(channels); };
+        elector.SetNewState({{"Two", 2}, {"One", 1}}, false, retire);
+        UNIT_ASSERT(removed.empty());
+        auto two = elector.GetEndpoint({"Two", 0}).Channel;
+        elector.SetNewState({{"One", 1}}, false, retire);
         UNIT_ASSERT_VALUES_EQUAL(removed.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(removed[0], std::string("Two"));
+        UNIT_ASSERT(removed.front() == two && two->Retired.load());
     }
 
     Y_UNIT_TEST(Pessimization) {

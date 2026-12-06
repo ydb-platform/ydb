@@ -36,6 +36,9 @@ TTableClient::TImpl::TImpl(std::shared_ptr<TGRpcConnectionsImpl>&& connections, 
         Settings_.SessionPoolSettings_.MinPoolSize_
     )
 {
+    if (DbDriverState_->DiscoveryMode != EDiscoveryMode::Off) {
+        SessionPool_.BindSessionOwners(DbDriverState_->EndpointPool.GetSessionEndpoints());
+    }
     auto clientCollector = DbDriverState_->StatCollector.GetClientStatCollector("Table");
     OperationStatCollector_ = clientCollector.OperationStatCollector;
 
@@ -138,10 +141,6 @@ void TTableClient::TImpl::ScheduleTaskUnsafe(std::function<void()>&& fn, TDeadli
 }
 
 void TTableClient::TImpl::StartPeriodicSessionPoolTask() {
-    if (DbDriverState_->DiscoveryMode != EDiscoveryMode::Off) {
-        SessionPool_.ObserveSessionOwners(DbDriverState_->EndpointPool.GetSessionEndpoints(), shared_from_this(),
-            [this](TKqpSessionCommon* session) { DisposeSession(session); });
-    }
     // Session pool guarantees than client is alive during call callbacks
     auto deletePredicate = [this](TKqpSessionCommon* s, size_t sessionsCount) {
         const auto& sessionPoolSettings = Settings_.SessionPoolSettings_;
@@ -343,30 +342,44 @@ void TTableClient::TImpl::StartPeriodicHostScanTask() {
 }
 
 void TTableClient::TImpl::ValidateSession(TCreateSessionResult& result) {
-    SessionPool_.ValidateForCheckout<TSession::TImpl>(result, [this] { return TSession(shared_from_this(), "", "", false); });
+    SessionPool_.ValidateCheckout<TSession::TImpl>(result);
 }
 
 TAsyncCreateSessionResult TTableClient::TImpl::GetSession(const TCreateSessionSettings& settings) {
-    class TTableClientGetSessionCtx : public NSessionPool::TGetSessionCtx<TImpl, TCreateSessionResult, TRpcRequestSettings> {
+    class TTableClientGetSessionCtx : public NSessionPool::IGetSessionCtx {
     public:
-        TTableClientGetSessionCtx(std::shared_ptr<TImpl> client, const TCreateSessionSettings& settings)
-            : TGetSessionCtx(std::move(client), settings)
-            , CreateSessionSettings(settings)
+        TTableClientGetSessionCtx(std::shared_ptr<TTableClient::TImpl> client,
+                                  const TCreateSessionSettings& createSessionSettings)
+            : Promise(NewPromise<TCreateSessionResult>())
+            , Client(client)
+            , CreateSessionSettings(createSessionSettings)
+            , RpcSettings(TRpcRequestSettings::Make(createSessionSettings))
         {
             RpcSettings.Header.push_back({NYdb::YDB_CLIENT_CAPABILITIES, NYdb::YDB_CLIENT_CAPABILITY_SESSION_BALANCER});
         }
 
-        void Reply(TStatus status, TKqpSessionCommon* impl) override {
-            auto session = impl
-                ? TSession(Client, std::shared_ptr<TSession::TImpl>(
-                    static_cast<TSession::TImpl*>(impl), TSession::TImpl::GetSmartDeleter(Client)))
-                : TSession(Client, "", "", false);
-            auto result = TCreateSessionResult(std::move(status), std::move(session));
-            //TODO: Do we realy need it?
-            Client->ScheduleTaskUnsafe([promise = std::move(Promise), result = std::move(result), client = Client]() mutable {
-                client->ValidateSession(result);
-                promise.SetValue(std::move(result));
-            }, TDeadline::Duration::zero());
+        TAsyncCreateSessionResult GetFuture() {
+            return Promise.GetFuture();
+        }
+
+        void ReplyError(TStatus status) override {
+            TSession session(Client, "", "", false);
+            ScheduleReply(TCreateSessionResult(std::move(status), std::move(session)));
+        }
+
+        void ReplySessionToUser(TKqpSessionCommon* session) override {
+            TCreateSessionResult val(
+                TStatus(TPlainStatus()),
+                TSession(
+                    Client,
+                    std::shared_ptr<TSession::TImpl>(
+                        static_cast<TSession::TImpl*>(session),
+                        TSession::TImpl::GetSmartDeleter(Client)
+                    )
+                )
+            );
+
+            ScheduleReply(std::move(val));
         }
 
         void ReplyNewSession() override {
@@ -374,11 +387,38 @@ TAsyncCreateSessionResult TTableClient::TImpl::GetSession(const TCreateSessionSe
             sessionResult.Subscribe(TSession::TImpl::GetSessionInspector(Promise, Client, CreateSessionSettings, RpcSettings, 0, true));
         }
 
+        void ScheduleOnDeadlineWaiterCleanup() override {
+            Client->Connections_->ScheduleDelayedTask(
+                [client = Client]() {
+                    client->SessionPool_.ClearOldWaiters();
+                },
+                GetDeadline()
+            );
+        }
+
+        TDeadline GetDeadline() const override {
+            return std::min(RpcSettings.Deadline, TDeadline::AfterDuration(NSessionPool::MAX_WAIT_SESSION_TIMEOUT));
+        }
+
     private:
+        void ScheduleReply(TCreateSessionResult val) {
+            //TODO: Do we realy need it?
+            Client->ScheduleTaskUnsafe([promise{std::move(Promise)}, val{std::move(val)}, client = Client]() mutable {
+                client->ValidateSession(val);
+                promise.SetValue(std::move(val));
+            }, TDeadline::Duration::zero());
+        }
+
+        NThreading::TPromise<TCreateSessionResult> Promise;
+        std::shared_ptr<TTableClient::TImpl> Client;
         const TCreateSessionSettings CreateSessionSettings;
+        TRpcRequestSettings RpcSettings;
     };
 
-    return SessionPool_.GetSession<TTableClientGetSessionCtx>(shared_from_this(), settings, *Connections_);
+    auto ctx = std::make_unique<TTableClientGetSessionCtx>(shared_from_this(), settings);
+    auto future = ctx->GetFuture();
+    SessionPool_.GetSession(std::move(ctx));
+    return future;
 }
 
 i64 TTableClient::TImpl::GetActiveSessionCount() const {
@@ -1100,20 +1140,39 @@ TAsyncStatus TTableClient::TImpl::CloseInternal(const TKqpSessionCommon* session
 }
 
 bool TTableClient::TImpl::ReturnSession(TKqpSessionCommon* sessionImpl) {
+    Y_ABORT_UNLESS(sessionImpl->GetState() == TSession::TImpl::S_ACTIVE ||
+            sessionImpl->GetState() == TSession::TImpl::S_IDLE);
+
     if (RequestMigrator_.DoCheckAndMigrate(sessionImpl)) {
         SessionRemovedDueBalancing.Inc();
         return false;
     }
 
-    return SessionPool_.ReturnSession(sessionImpl);
+    bool needUpdateCounter = sessionImpl->NeedUpdateActiveCounter();
+    // Also removes NeedUpdateActiveCounter flag
+    sessionImpl->MarkIdle();
+    if (!SessionPool_.ReturnSession(sessionImpl, needUpdateCounter)) {
+        sessionImpl->SetNeedUpdateActiveCounter(needUpdateCounter);
+        return false;
+    }
+    return true;
 }
 
 void TTableClient::TImpl::DeleteSession(TKqpSessionCommon* sessionImpl) {
-    SessionPool_.OnSessionDeleted(*sessionImpl);
-    DisposeSession(sessionImpl);
-}
+    // Closing not owned by session pool session should not fire getting new session
+    if (sessionImpl->IsOwnedBySessionPool()) {
+        if (SessionPool_.CheckAndFeedWaiterNewSession(sessionImpl->NeedUpdateActiveCounter())) {
+            // We requested new session for waiter which already incremented
+            // active session counter and old session will be deleted
+            // - skip update active counter in this case
+            sessionImpl->SetNeedUpdateActiveCounter(false);
+        }
+    }
 
-void TTableClient::TImpl::DisposeSession(TKqpSessionCommon* sessionImpl) {
+    if (sessionImpl->NeedUpdateActiveCounter()) {
+        SessionPool_.DecrementActiveCounter();
+    }
+
     if (!sessionImpl->GetId().empty()) {
         CloseInternal(sessionImpl);
         DbDriverState_->StatCollector.DecSessionsOnHost(sessionImpl->GetEndpoint());

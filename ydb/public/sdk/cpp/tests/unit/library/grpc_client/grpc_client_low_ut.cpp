@@ -216,25 +216,72 @@ Y_UNIT_TEST_SUITE(ChannelPoolTests) {
 Y_UNIT_TEST_SUITE(ChannelRetirementTests) {
     struct TService {
         using Stub = TTestStub;
+
+        static std::unique_ptr<Stub> NewStub(std::shared_ptr<grpc::ChannelInterface> channel) {
+            return std::make_unique<Stub>(std::move(channel));
+        }
     };
 
     Y_UNIT_TEST(RetainedServiceRejectsNewCallAfterChannelClose) {
         TGRpcClientLow client(1);
-        std::stop_source lifetime;
+        auto lifetime = std::make_shared<TChannelLifetime>(false);
         auto connection = [&] {
-            TStubsHolder holder(nullptr, lifetime.get_token());
-            return client.CreateGRpcServiceConnection<TService>(holder);
+            TStubsHolder holder(nullptr);
+            return client.CreateEndpointServiceConnection<TService>(holder, lifetime);
         }();
 
-        UNIT_ASSERT(connection->GetStopToken() == lifetime.get_token());
-        lifetime.request_stop();
+        UNIT_ASSERT(!lifetime->Calls.stop_possible());
+        lifetime->Retired = true;
+        UNIT_ASSERT(!client.CreateEndpointServiceConnection<TService>(TGRpcClientConfig("localhost:0"), lifetime));
         TGrpcStatus result;
         connection->DoStreamRequest<grpc::ByteBuffer, grpc::ByteBuffer>([&](TGrpcStatus&& status, auto stream) {
             result = std::move(status);
             UNIT_ASSERT(!stream);
         }, &TTestStub::Open);
         UNIT_ASSERT_VALUES_EQUAL(result.GRpcStatusCode, static_cast<int>(grpc::StatusCode::CANCELLED));
-        UNIT_ASSERT_VALUES_EQUAL(result.Msg, "Channel is closed");
+        UNIT_ASSERT_STRING_CONTAINS(result.Msg, "closed");
+    }
+
+    Y_UNIT_TEST(RetirementDuringContextCreationRejectsTheCall) {
+        struct TRetiringProvider : IQueueClientContextProvider {
+            TGRpcClientLow Client{1};
+            std::shared_ptr<TChannelLifetime> Lifetime = std::make_shared<TChannelLifetime>(false);
+
+            IQueueClientContextPtr CreateContext() override {
+                auto context = Client.CreateContext();
+                Lifetime->Retired = true;
+                return context;
+            }
+        } provider;
+        TStubsHolder holder(nullptr);
+        auto connection = provider.Client.CreateEndpointServiceConnection<TService>(holder, provider.Lifetime);
+        TGrpcStatus result;
+        connection->DoStreamRequest<grpc::ByteBuffer, grpc::ByteBuffer>([&](TGrpcStatus&& status, auto stream) {
+            result = std::move(status);
+            UNIT_ASSERT(!stream);
+        }, &TTestStub::Open, {}, &provider);
+        UNIT_ASSERT(provider.Lifetime->Retired.load());
+        UNIT_ASSERT_VALUES_EQUAL(result.GRpcStatusCode, static_cast<int>(grpc::StatusCode::CANCELLED));
+    }
+
+    Y_UNIT_TEST(RetiredCacheEntryCannotBeReacquired) {
+        const TGRpcClientConfig config("localhost:0");
+        TChannelPool pool(TTcpKeepAliveSettings{});
+        TChannelLifetime removed(false), other(false);
+        std::weak_ptr<grpc::ChannelInterface> oldChannel, otherChannel;
+        pool.GetStubsHolderLocked(removed.CacheKey, config, [&](TStubsHolder& holder) {
+            oldChannel = holder.GetOrCreateStub<TTestStub>()->ChannelInterface;
+        }, &removed);
+        pool.GetStubsHolderLocked(other.CacheKey, config, [&](TStubsHolder& holder) {
+            otherChannel = holder.GetOrCreateStub<TTestStub>()->ChannelInterface;
+        }, &other);
+        removed.Retired = true;
+        auto unexpected = [](TStubsHolder&) { UNIT_FAIL("Retired cache entry acquired"); };
+        pool.GetStubsHolderLocked(removed.CacheKey, config, unexpected, &removed);
+        pool.DeleteChannel(removed.CacheKey);
+        pool.GetStubsHolderLocked(removed.CacheKey, config, unexpected, &removed);
+        UNIT_ASSERT(oldChannel.expired());
+        UNIT_ASSERT(!otherChannel.expired());
     }
 
     Y_UNIT_TEST(ClosingChannelFinishesAnIdleStream) {
@@ -254,9 +301,9 @@ Y_UNIT_TEST_SUITE(ChannelRetirementTests) {
         TGrpcStatus result;
         TGRpcClientLow client(1);
         Y_DEFER { client.Stop(true); };
-        std::stop_source lifetime;
-        TStubsHolder holder(server->InProcessChannel({}), lifetime.get_token());
-        auto connection = client.CreateGRpcServiceConnection<TService>(holder);
+        auto lifetime = std::make_shared<TChannelLifetime>(true);
+        TStubsHolder holder(server->InProcessChannel({}));
+        auto connection = client.CreateEndpointServiceConnection<TService>(holder, lifetime);
         connection->DoStreamRequest<grpc::ByteBuffer, grpc::ByteBuffer>([&](TGrpcStatus&&, auto value) {
             stream = std::move(value);
             opened.Signal();
@@ -267,7 +314,9 @@ Y_UNIT_TEST_SUITE(ChannelRetirementTests) {
             result = std::move(status);
             finished.Signal();
         });
-        lifetime.request_stop();
+        lifetime->Retired = true;
+        UNIT_ASSERT(!finished.WaitT(TDuration::Zero()));
+        lifetime->Calls.request_stop();
         UNIT_ASSERT(finished.WaitT(TDuration::Seconds(10)));
         UNIT_ASSERT_VALUES_EQUAL(result.GRpcStatusCode, static_cast<int>(grpc::StatusCode::CANCELLED));
     }

@@ -1,4 +1,4 @@
-* `TDriverConfig::SetGrpcChannelCloseTimeout()` closes a discovered endpoint's SDK channel and cancels its RPCs and streams after the address has been absent for the configured duration. Table and Query session pools reject sessions from unlisted owners.
+* `TDriverConfig::SetGrpcChannelCloseTimeout()` sets how long RPCs and streams can finish after discovery removes their channel. Table and Query session pools reject sessions from unlisted owners.
 
 * Added `TSchemeEntry::Version`, the database schema version, set only for a database.
 

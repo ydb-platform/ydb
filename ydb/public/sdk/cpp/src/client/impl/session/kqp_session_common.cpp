@@ -27,11 +27,10 @@ std::uint64_t GetNodeIdFromSession(const std::string& sessionId) {
 
 TKqpSessionCommon::TKqpSessionCommon(
     const std::string& sessionId, const std::string& endpoint,
-    bool isOwnedBySessionPool, std::uint64_t poolOwnerNodeId)
+    bool isOwnedBySessionPool)
     : Lock_()
     , SessionId_(sessionId)
     , EndpointKey_(endpoint, GetNodeIdFromSession(sessionId))
-    , PoolOwnerNodeId_(poolOwnerNodeId)
     , IsOwnedBySessionPool_(isOwnedBySessionPool)
     , State_(S_STANDALONE)
     , TimeToTouch_(TInstant::Now())
@@ -96,18 +95,32 @@ bool TKqpSessionCommon::MarkActive() {
     return true;
 }
 
-bool TKqpSessionCommon::TryReturnToPool(bool& active) {
+bool TKqpSessionCommon::MarkIdle() {
     std::lock_guard guard(Lock_);
-    if (CloseRequested_ || (State_ != S_IDLE && State_ != S_ACTIVE)) {
+    if (CloseRequested_ || State_ == EState::S_BROKEN) {
         return false;
     }
-    State_ = S_IDLE;
-    active = NeedUpdateActiveCounter_.exchange(false, std::memory_order_relaxed);
+    State_ = EState::S_IDLE;
+    SetNeedUpdateActiveCounter(false);
     return true;
 }
 
+bool TKqpSessionCommon::CanReturnToPool() const {
+    std::lock_guard guard(Lock_);
+    return State_ == S_IDLE && !CloseRequested_;
+}
+
 bool TKqpSessionCommon::IsOwnedBySessionPool() const {
-    return IsOwnedBySessionPool_;
+    return IsOwnedBySessionPool_.load(std::memory_order_relaxed);
+}
+
+bool TKqpSessionCommon::DropIfOwnerMissing(const TEndpointElectorSafe* endpoints) {
+    if (!endpoints || endpoints->IsSessionOwnerPresent(EndpointKey_, PoolOwnerNodeId_)) {
+        return false;
+    }
+    MarkBroken();
+    IsOwnedBySessionPool_.store(false, std::memory_order_relaxed);
+    return true;
 }
 
 TKqpSessionCommon::EState TKqpSessionCommon::GetState() const {

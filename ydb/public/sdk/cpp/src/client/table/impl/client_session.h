@@ -34,7 +34,7 @@ public:
 #endif
     TImpl(const std::string& sessionId, const std::string& endpoint, bool useQueryCache, ui32 queryCacheSize, bool isOwnedBySessionPool);
 public:
-    static TImpl& Get(TCreateSessionResult& result) { return *result.Session_.SessionImpl_; }
+    static auto& Get(TCreateSessionResult& result) { return result.Session_.SessionImpl_; }
 
     struct TDataQueryInfo {
         std::string QueryId;

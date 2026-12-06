@@ -86,8 +86,8 @@ public:
     //! By default, long poll when ListEndpoints returns a snapshot hash, with a one-minute deadline.
     TDriverConfig& SetDiscoveryLongPolling(bool enabled, TDuration timeout = TDuration::Minutes(1));
 
-    //! Close a discovered endpoint's channel and cancel its calls after the address has been
-    //! absent for this long. Zero closes immediately. The default is TDuration::Max().
+    //! Grace period for calls on a channel removed by discovery. Zero cancels immediately.
+    //! TDuration::Max() (the default) lets calls finish. A returning address gets a fresh channel.
     TDriverConfig& SetGrpcChannelCloseTimeout(TGrpcChannelCloseTimeout timeout);
 
     //! Max number of requests in queue waiting for discovery if "Async" mode chosen

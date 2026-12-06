@@ -2,6 +2,8 @@
 
 #include <ydb/public/sdk/cpp/src/client/impl/internal/internal_header.h>
 
+#include <ydb/public/sdk/cpp/src/client/impl/endpoints/endpoints.h>
+
 #include <ydb/public/sdk/cpp/src/client/impl/internal/common/types.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/ydb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/core_facility/core_facility.h>
@@ -30,11 +32,8 @@ public:
     virtual NThreading::TFuture<TListEndpointsResult> GetEndpoints(std::shared_ptr<TDbDriverState> dbState) = 0;
     virtual void AddPeriodicTask(TPeriodicCb&& cb, TDeadline::Duration period) = 0;
     virtual void PostToResponseQueue(std::function<void()>&& f) = 0;
+    virtual void RetireChannels(TEndpointChannels channels) = 0;
     virtual TDuration GetGrpcChannelCloseTimeout() const = 0;
-    virtual std::shared_ptr<NYdbGrpc::TChannelPool> GetChannelPool() const = 0;
-    virtual NYdbGrpc::IQueueClientContextPtr CreateContext() = 0;
-    virtual void ScheduleCallback(TDuration timeout, std::function<void(bool)> callback,
-                                  NYdbGrpc::IQueueClientContextPtr context) = 0;
     virtual TBalancingPolicy::TImpl GetBalancingSettings() const = 0;
     virtual bool StartStatCollecting(::NMonitoring::IMetricRegistry* sensorsRegistry) = 0;
     virtual ::NMonitoring::TMetricRegistry* GetMetricRegistry() = 0;

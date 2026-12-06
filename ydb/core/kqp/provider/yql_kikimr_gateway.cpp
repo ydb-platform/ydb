@@ -480,6 +480,77 @@ TFuture<IKikimrGateway::TGenericResult> IKikimrGateway::CreatePath(const TString
 }
 
 
+namespace {
+
+bool ParseTtlTier(const NNodes::TCoNameValueTupleList& node, TTtlSettings::TTier& tier, TString& error) {
+    using namespace NNodes;
+
+    std::optional<i64> fromMicros;
+    std::optional<i64> toMicros;
+    bool hasDelay = false;
+    for (const auto& field : node) {
+        const auto name = field.Name().Value();
+        std::optional<TString>* target = nullptr;
+        if (name == "storageName") {
+            target = &tier.StorageName;
+        } else if (name == "objectKeyPrefix") {
+            target = &tier.ObjectKeyPrefix;
+        } else if (name == "tierName") {
+            target = &tier.TierName;
+        } else if (name == "fromMicros" || name == "toMicros") {
+            YQL_ENSURE(field.Value().Maybe<TCoInt64>());
+            auto& bound = name == "fromMicros" ? fromMicros : toMicros;
+            bound = FromString<i64>(field.Value().Cast<TCoInt64>().Literal().Value());
+            continue;
+        } else if (name == "evictionDelay") {
+            YQL_ENSURE(field.Value().Maybe<TCoInterval>());
+            const auto value = FromString<i64>(field.Value().Cast<TCoInterval>().Literal().Value());
+            if (value < 0) {
+                error = "Interval value cannot be negative";
+                return false;
+            }
+            tier.ApplyAfter = TDuration::FromValue(value);
+            hasDelay = true;
+            continue;
+        } else {
+            error = TStringBuilder() << "Unknown field: " << name;
+            return false;
+        }
+        YQL_ENSURE(field.Value().Maybe<TCoAtom>());
+        *target = field.Value().Cast<TCoAtom>().StringValue();
+    }
+
+    if (fromMicros || toMicros) {
+        if (!fromMicros || !toMicros || *fromMicros >= *toMicros) {
+            error = "RANGE requires both bounds and its lower bound must be less than its upper bound";
+            return false;
+        }
+        if (hasDelay || !tier.TierName) {
+            error = "RANGE is supported only for a named tier and cannot be combined with an Interval";
+            return false;
+        }
+        tier.AbsoluteRange = std::make_pair(*fromMicros, *toMicros);
+    } else if (!hasDelay) {
+        error = "Missing TTL interval or RANGE";
+        return false;
+    }
+    if (tier.TierName && tier.TierName->empty()) {
+        error = "Missing tier name";
+        return false;
+    }
+    if (tier.TierName && (tier.StorageName || tier.ObjectKeyPrefix)) {
+        error = "A TTL action cannot target both a named tier and an external data source";
+        return false;
+    }
+    if (tier.ObjectKeyPrefix && !tier.StorageName) {
+        error = "An object key prefix requires an external data source";
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
 bool TTtlSettings::TryParse(const NNodes::TCoNameValueTupleList& node, TTtlSettings& settings, TString& error) {
     using namespace NNodes;
 
@@ -494,34 +565,12 @@ bool TTtlSettings::TryParse(const NNodes::TCoNameValueTupleList& node, TTtlSetti
 
             for (size_t i = 0; i < listNode.Size(); ++i) {
                 auto tierNode = listNode.Item(i);
-
-                std::optional<TString> storageName;
-                std::optional<TString> objectKeyPrefix;
-                TDuration evictionDelay;
                 YQL_ENSURE(tierNode.Maybe<TCoNameValueTupleList>());
-                for (const auto& tierField : tierNode.Cast<TCoNameValueTupleList>()) {
-                    auto tierFieldName = tierField.Name().Value();
-                    if (tierFieldName == "storageName") {
-                        YQL_ENSURE(tierField.Value().Maybe<TCoAtom>());
-                        storageName = tierField.Value().Cast<TCoAtom>().StringValue();
-                    } else if (tierFieldName == "objectKeyPrefix") {
-                        YQL_ENSURE(tierField.Value().Maybe<TCoAtom>());
-                        objectKeyPrefix = tierField.Value().Cast<TCoAtom>().StringValue();
-                    } else if (tierFieldName == "evictionDelay") {
-                        YQL_ENSURE(tierField.Value().Maybe<TCoInterval>());
-                        auto value = FromString<i64>(tierField.Value().Cast<TCoInterval>().Literal().Value());
-                        if (value < 0) {
-                            error = "Interval value cannot be negative";
-                            return false;
-                        }
-                        evictionDelay = TDuration::FromValue(value);
-                    } else {
-                        error = TStringBuilder() << "Unknown field: " << tierFieldName;
-                        return false;
-                    }
+                TTier tier;
+                if (!ParseTtlTier(tierNode.Cast<TCoNameValueTupleList>(), tier, error)) {
+                    return false;
                 }
-
-                settings.Tiers.emplace_back(evictionDelay, storageName, objectKeyPrefix);
+                settings.Tiers.push_back(std::move(tier));
             }
         } else if (name == "columnUnit") {
             YQL_ENSURE(field.Value().Maybe<TCoAtom>());
@@ -544,6 +593,17 @@ bool TTtlSettings::TryParse(const NNodes::TCoNameValueTupleList& node, TTtlSetti
         }
     }
 
+    std::optional<bool> absolute;
+    for (const auto& tier : settings.Tiers) {
+        if (tier.TierName) {
+            const bool isAbsolute = tier.AbsoluteRange.has_value();
+            if (absolute && *absolute != isAbsolute) {
+                error = "Relative and absolute tiering bounds cannot be mixed in one policy";
+                return false;
+            }
+            absolute = isAbsolute;
+        }
+    }
     return true;
 }
 
@@ -719,7 +779,16 @@ bool ConvertReadReplicasSettingsToProto(const TString settings, Ydb::Table::Read
 void ConvertTtlSettingsToProto(const NYql::TTtlSettings& settings, Ydb::Table::TtlSettings& proto) {
     for (const auto& tier : settings.Tiers) {
         auto* outTier = proto.mutable_tiered_ttl()->add_tiers();
-        if (!settings.ColumnUnit) {
+        if (tier.AbsoluteRange) {
+            auto* expression = outTier->mutable_absolute_time_ranges();
+            expression->set_column_name(settings.ColumnName);
+            if (settings.ColumnUnit) {
+                expression->set_column_unit(static_cast<Ydb::Table::ValueSinceUnixEpochModeSettings::Unit>(*settings.ColumnUnit));
+            }
+            auto* range = expression->add_ranges();
+            range->set_from_micros(tier.AbsoluteRange->first);
+            range->set_to_micros(tier.AbsoluteRange->second);
+        } else if (!settings.ColumnUnit) {
             auto& expr = *outTier->mutable_date_type_column();
             expr.set_column_name(settings.ColumnName);
             expr.set_expire_after_seconds(tier.ApplyAfter.Seconds());
@@ -729,7 +798,9 @@ void ConvertTtlSettingsToProto(const NYql::TTtlSettings& settings, Ydb::Table::T
             expr.set_column_unit(static_cast<Ydb::Table::ValueSinceUnixEpochModeSettings::Unit>(*settings.ColumnUnit));
             expr.set_expire_after_seconds(tier.ApplyAfter.Seconds());
         }
-        if (tier.StorageName) {
+        if (tier.TierName) {
+            outTier->mutable_move_to_tier()->set_tier_name(*tier.TierName);
+        } else if (tier.StorageName) {
             outTier->mutable_evict_to_external_storage()->set_storage(*tier.StorageName);
             if (tier.ObjectKeyPrefix) {
                 outTier->mutable_evict_to_external_storage()->set_object_key_prefix(*tier.ObjectKeyPrefix);

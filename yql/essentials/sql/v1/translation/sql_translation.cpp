@@ -15,6 +15,7 @@
 
 #include <yql/essentials/sql/settings/partitioning.h>
 #include <yql/essentials/core/langver/feature.gen.h>
+#include <yql/essentials/minikql/mkql_type_ops.h>
 #include <yql/essentials/utils/yql_paths.h>
 
 #include <util/generic/scope.h>
@@ -2050,27 +2051,48 @@ bool StoreInt(const TRule_family_setting_value& from, TNodePtr& to, TContext& ct
     return true;
 }
 
-bool TSqlTranslation::FillFamilySettingsEntry(const TRule_family_settings_entry& settingNode, TFamilyEntry& family) {
+bool StoreBool(const TRule_family_setting_value& from, TNodePtr& to, TContext& ctx) {
+    if (from.Alt_case() != TRule_family_setting_value::kAltFamilySettingValue3) {
+        return false;
+    }
+    const auto& node = from.GetAlt_family_setting_value3().GetRule_bool_value1();
+    const auto value = ParseBool(ctx, node);
+    if (!value) {
+        return false;
+    }
+    to = BuildLiteralBool(ctx.Position(node), *value);
+    return true;
+}
+
+bool TSqlTranslation::FillDataPlacementSettingsEntry(const TRule_family_settings_entry& settingNode,
+        TDataPlacementSettingsEntry& storage, bool isTier) {
     TIdentifier id = IdEx(settingNode.GetRule_an_id1(), *this);
     const TRule_family_setting_value& value = settingNode.GetRule_family_setting_value3();
-    if (to_lower(id.Name) == "data") {
-        if (!StoreString(value, family.Data, Ctx_)) {
+    const auto name = to_lower(id.Name);
+    if (name == "data") {
+        if (!StoreString(value, storage.Data, Ctx_)) {
             Ctx_.Error(value) << to_upper(id.Name) << " value should be a string literal";
             return false;
         }
-    } else if (to_lower(id.Name) == "compression") {
-        if (!StoreString(value, family.Compression, Ctx_)) {
+    } else if (name == "compression") {
+        if (!StoreString(value, storage.Compression, Ctx_)) {
             Ctx_.Error(value) << to_upper(id.Name) << " value should be a string literal";
             return false;
         }
-    } else if (to_lower(id.Name) == "compression_level") {
-        if (!StoreInt(value, family.CompressionLevel, Ctx_)) {
+    } else if (name == "compression_level") {
+        if (!StoreInt(value, storage.CompressionLevel, Ctx_)) {
             Ctx_.Error(value) << to_upper(id.Name) << " value should be an integer";
             return false;
         }
-    } else if (to_lower(id.Name) == "cache_mode") {
-        if (!StoreString(value, family.CacheMode, Ctx_)) {
+    } else if (name == "cache_mode") {
+        if (!StoreString(value, storage.CacheMode, Ctx_)) {
             Ctx_.Error(value) << to_upper(id.Name) << " value should be a string literal";
+            return false;
+        }
+    } else if (isTier && (name == "key_index_in_descriptor" || name == "group_indexes_in_descriptor")) {
+        auto& target = name == "key_index_in_descriptor" ? storage.KeyIndexInDescriptor : storage.GroupIndexesInDescriptor;
+        if (!StoreBool(value, target, Ctx_)) {
+            Ctx_.Error(value) << to_upper(id.Name) << " value should be a boolean literal";
             return false;
         }
     } else {
@@ -2080,15 +2102,16 @@ bool TSqlTranslation::FillFamilySettingsEntry(const TRule_family_settings_entry&
     return true;
 }
 
-bool TSqlTranslation::FillFamilySettings(const TRule_family_settings& settingsNode, TFamilyEntry& family) {
+bool TSqlTranslation::FillDataPlacementSettings(const TRule_family_settings& settingsNode,
+        TDataPlacementSettingsEntry& storage, bool isTier) {
     // family_settings: LPAREN (family_settings_entry (COMMA family_settings_entry)*)? RPAREN;
     if (settingsNode.HasBlock2()) {
         auto& settings = settingsNode.GetBlock2();
-        if (!FillFamilySettingsEntry(settings.GetRule_family_settings_entry1(), family)) {
+        if (!FillDataPlacementSettingsEntry(settings.GetRule_family_settings_entry1(), storage, isTier)) {
             return false;
         }
         for (auto& block : settings.GetBlock2()) {
-            if (!FillFamilySettingsEntry(block.GetRule_family_settings_entry2(), family)) {
+            if (!FillDataPlacementSettingsEntry(block.GetRule_family_settings_entry2(), storage, isTier)) {
                 return false;
             }
         }
@@ -2217,7 +2240,7 @@ bool TSqlTranslation::CreateTableEntry(const TRule_create_table_entry& node, TCr
             // family_entry
             auto& family_entry = node.GetAlt_create_table_entry4().GetRule_family_entry1();
             TFamilyEntry family(IdEx(family_entry.GetRule_an_id2(), *this));
-            if (!FillFamilySettings(family_entry.GetRule_family_settings3(), family)) {
+            if (!FillDataPlacementSettings(family_entry.GetRule_family_settings3(), family)) {
                 return false;
             }
             params.ColumnFamilies.push_back(family);
@@ -2250,6 +2273,19 @@ bool TSqlTranslation::CreateTableEntry(const TRule_create_table_entry& node, TCr
             if (!CreateTableStatistics(table_statistics, params.Statistics)) {
                 return false;
             }
+            break;
+        }
+        case TRule_create_table_entry::kAltCreateTableEntry8: {
+            if (isCreateTableAs) {
+                Ctx_.Error(node.GetAlt_create_table_entry8().GetRule_tier_entry1()) << "Tiers are not supported for CREATE TABLE AS";
+                return false;
+            }
+            const auto& tierEntry = node.GetAlt_create_table_entry8().GetRule_tier_entry1();
+            TTierEntry tier(IdEx(tierEntry.GetRule_an_id2(), *this));
+            if (!FillDataPlacementSettings(tierEntry.GetRule_family_settings3(), tier, true)) {
+                return false;
+            }
+            params.Tiers.push_back(tier);
             break;
         }
         case NSQLv1Generated::TRule_create_table_entry::ALT_NOT_SET:
@@ -2437,34 +2473,116 @@ bool StoreSplitBoundaries(const TRule_table_setting_value& from, TVector<TVector
     return true;
 }
 
-bool FillTieringInterval(const TRule_expr& from, TNodePtr& tieringInterval, TSqlExpression& expr, TContext& ctx) {
-    auto exprNode = Unwrap(expr.Build(from));
-    if (!exprNode) {
-        return false;
+std::optional<i64> ParseTtlRangeBound(const TNodePtr& node, TContext& ctx) {
+    const auto* call = node->GetCallNode();
+    const auto slot = NKikimr::NUdf::FindDataSlot(node->GetOpName());
+    using EDataSlot = NKikimr::NUdf::EDataSlot;
+    if (!call || call->GetArgs().size() != 1 || !slot
+            || !EqualToOneOf(*slot, EDataSlot::Date, EDataSlot::Datetime, EDataSlot::Timestamp,
+                EDataSlot::Date32, EDataSlot::Datetime64, EDataSlot::Timestamp64)) {
+        ctx.Error(node->GetPos()) << "RANGE bounds must be Date, Datetime, Timestamp, Date32, Datetime64 or Timestamp64 literals";
+        return std::nullopt;
     }
-
-    if (exprNode->GetOpName() != "Interval") {
-        ctx.Error(from) << "Literal of Interval type is expected for TTL";
-        return false;
+    const auto* literal = call->GetArgs().front()->GetLiteral("String");
+    if (!literal) {
+        ctx.Error(node->GetPos()) << "RANGE bounds require a literal string argument";
+        return std::nullopt;
     }
-
-    tieringInterval = exprNode;
-    return true;
+    const auto value = NKikimr::NMiniKQL::ValueFromString(*slot, *literal);
+    if (!value) {
+        ctx.Error(node->GetPos()) << "Invalid RANGE bound " << literal->Quote() << " for type " << node->GetOpName();
+        return std::nullopt;
+    }
+    constexpr i64 microsPerSecond = 1000000;
+    constexpr i64 microsPerDay = 86400 * microsPerSecond;
+    switch (*slot) {
+        case EDataSlot::Date:
+            return i64(value.Get<ui16>()) * microsPerDay;
+        case EDataSlot::Datetime:
+            return i64(value.Get<ui32>()) * microsPerSecond;
+        case EDataSlot::Timestamp:
+            return i64(value.Get<ui64>());
+        case EDataSlot::Date32:
+            return i64(value.Get<i32>()) * microsPerDay;
+        case EDataSlot::Datetime64:
+            return value.Get<i64>() * microsPerSecond;
+        case EDataSlot::Timestamp64:
+            return value.Get<i64>();
+        default:
+            YQL_ENSURE(false, "Unexpected RANGE bound type");
+    }
 }
 
-bool FillTierAction(const TRule_ttl_tier_action& from, std::optional<TIdentifier>& storageName, std::optional<TIdentifier>& objectKeyPrefix, TTranslation& txc) {
+bool FillTierAction(const TRule_ttl_tier_action& from, TTtlSettings::TTierSettings& tier, TTranslation& txc) {
     switch (from.GetAltCase()) {
         case TRule_ttl_tier_action::kAltTtlTierAction1:
-            storageName = IdEx(from.GetAlt_ttl_tier_action1().GetRule_an_id5(), txc);
+            tier.StorageName = IdEx(from.GetAlt_ttl_tier_action1().GetRule_an_id5(), txc);
             if (from.GetAlt_ttl_tier_action1().HasBlock6()) {
-                objectKeyPrefix = IdEx(from.GetAlt_ttl_tier_action1().GetBlock6().GetRule_an_id2(), txc);
+                tier.ObjectKeyPrefix = IdEx(from.GetAlt_ttl_tier_action1().GetBlock6().GetRule_an_id2(), txc);
             }
             break;
         case TRule_ttl_tier_action::kAltTtlTierAction2:
-            storageName.reset();
+            break;
+        case TRule_ttl_tier_action::kAltTtlTierAction3:
+            tier.TierName = IdEx(from.GetAlt_ttl_tier_action3().GetRule_an_id2(), txc);
             break;
         case TRule_ttl_tier_action::ALT_NOT_SET:
             YQL_ENSURE(false, "Unreachable");
+    }
+    return true;
+}
+
+bool FillTtlTier(const TRule_expr& expression, const TRule_ttl_tier_action* action,
+        std::vector<TTtlSettings::TTierSettings>& tiers, TSqlExpression& expr, TContext& ctx, TTranslation& txc) {
+    TTtlSettings::TTierSettings tier(nullptr);
+    if (action && !FillTierAction(*action, tier, txc)) {
+        return false;
+    }
+    TSqlExpression ttlExpression(expr);
+    ttlExpression.SetTtlExpressionMode();
+    auto node = Unwrap(ttlExpression.Build(expression));
+    if (!node) {
+        return false;
+    }
+    if (node->GetOpName() == "TtlRange") {
+        if (!tier.TierName) {
+            ctx.Error(expression) << "RANGE is supported only for movement to a named tier";
+            return false;
+        }
+        const auto& args = node->GetCallNode()->GetArgs();
+        if (args.size() != 2) {
+            ctx.Error(expression) << "RANGE requires exactly two boundaries";
+            return false;
+        }
+        const auto from = ParseTtlRangeBound(args[0], ctx);
+        const auto to = ParseTtlRangeBound(args[1], ctx);
+        if (!from || !to) {
+            return false;
+        }
+        if (*from >= *to) {
+            ctx.Error(expression) << "RANGE lower bound must be less than its upper bound";
+            return false;
+        }
+        tier.AbsoluteRange = std::make_pair(
+            TNodePtr(new TLiteralNode(args[0]->GetPos(), "Int64", ToString(*from))),
+            TNodePtr(new TLiteralNode(args[1]->GetPos(), "Int64", ToString(*to))));
+    } else {
+        if (node->GetOpName() != "Interval") {
+            ctx.Error(expression) << "Literal of Interval type is expected for TTL";
+            return false;
+        }
+        tier.EvictionDelay = std::move(node);
+    }
+    tiers.push_back(std::move(tier));
+    return true;
+}
+
+bool FillTtlColumnUnit(const TToken& token, TMaybe<TTtlSettings::EUnit>& columnUnit, TContext& ctx) {
+    const TString unit = to_lower(ctx.Token(token));
+    columnUnit.ConstructInPlace();
+    if (!TryFromString<TTtlSettings::EUnit>(unit, *columnUnit)) {
+        ctx.Error(ctx.TokenPosition(token)) << "Invalid unit: " << unit;
+        return false;
     }
     return true;
 }
@@ -2476,47 +2594,70 @@ bool StoreTtlSettings(const TRule_table_setting_value& from, TResetableSetting<T
             auto columnName = IdEx(from.GetAlt_table_setting_value5().GetRule_an_id3(), txc);
             auto tiersLiteral = from.GetAlt_table_setting_value5().GetRule_ttl_tier_list1();
 
-            TNodePtr firstInterval;
-            if (!FillTieringInterval(tiersLiteral.GetRule_expr1(), firstInterval, expr, ctx)) {
+            std::vector<TTtlSettings::TTierSettings> tiers;
+            const auto* firstAction = tiersLiteral.HasBlock2()
+                ? &tiersLiteral.GetBlock2().GetRule_ttl_tier_action1() : nullptr;
+            if (!FillTtlTier(tiersLiteral.GetRule_expr1(), firstAction, tiers, expr, ctx, txc)) {
                 return false;
             }
-
-            std::vector<TTtlSettings::TTierSettings> tiers;
-            if (!tiersLiteral.HasBlock2()) {
-                tiers.emplace_back(firstInterval);
-            } else {
-                std::optional<TIdentifier> firstStorageName;
-                std::optional<TIdentifier> firstObjectKeyPrefix;
-                if (!FillTierAction(tiersLiteral.GetBlock2().GetRule_ttl_tier_action1(), firstStorageName, firstObjectKeyPrefix, txc)) {
-                    return false;
-                }
-                tiers.emplace_back(firstInterval, firstStorageName, firstObjectKeyPrefix);
-
+            if (tiersLiteral.HasBlock2()) {
                 for (const auto& tierLiteral : tiersLiteral.GetBlock2().GetBlock2()) {
-                    TNodePtr intervalExpr;
-                    if (!FillTieringInterval(tierLiteral.GetRule_expr2(), intervalExpr, expr, ctx)) {
+                    if (!FillTtlTier(tierLiteral.GetRule_expr2(), &tierLiteral.GetRule_ttl_tier_action3(), tiers, expr, ctx, txc)) {
                         return false;
                     }
-                    std::optional<TIdentifier> storageName;
-                    std::optional<TIdentifier> objectKeyPrefix;
-                    if (!FillTierAction(tierLiteral.GetRule_ttl_tier_action3(), storageName, objectKeyPrefix, txc)) {
-                        return false;
-                    }
-                    tiers.emplace_back(intervalExpr, storageName, objectKeyPrefix);
                 }
             }
 
             TMaybe<TTtlSettings::EUnit> columnUnit;
-            if (from.GetAlt_table_setting_value5().HasBlock4()) {
-                const TString unit = to_lower(ctx.Token(from.GetAlt_table_setting_value5().GetBlock4().GetToken2()));
-                columnUnit.ConstructInPlace();
-                if (!TryFromString<TTtlSettings::EUnit>(unit, *columnUnit)) {
-                    ctx.Error(ctx.TokenPosition(from.GetAlt_table_setting_value5().GetBlock4().GetToken2())) << "Invalid unit: " << unit;
+            if (from.GetAlt_table_setting_value5().HasBlock4()
+                    && !FillTtlColumnUnit(from.GetAlt_table_setting_value5().GetBlock4().GetToken2(), columnUnit, ctx)) {
+                return false;
+            }
+
+            to.Set(TTtlSettings(columnName, tiers, columnUnit));
+            break;
+        }
+        case TRule_table_setting_value::kAltTableSettingValue8: {
+            const auto& list = from.GetAlt_table_setting_value8().GetRule_ttl_tier_settings_list1();
+            std::optional<TIdentifier> columnName;
+            TMaybe<TTtlSettings::EUnit> columnUnit;
+            std::vector<TTtlSettings::TTierSettings> tiers;
+
+            const auto appendTier = [&](const TRule_ttl_tier_settings& settings) {
+                const auto tierColumn = IdEx(settings.GetRule_an_id4(), txc);
+                TMaybe<TTtlSettings::EUnit> tierUnit;
+                if (settings.HasBlock5() && !FillTtlColumnUnit(settings.GetBlock5().GetToken2(), tierUnit, ctx)) {
+                    return false;
+                }
+                if (!columnName) {
+                    columnName = tierColumn;
+                    columnUnit = tierUnit;
+                } else {
+                    if (columnName->Name != tierColumn.Name) {
+                        ctx.Error(tierColumn.Pos) << "TTL columns must be the same for all tiers: "
+                            << columnName->Name << " != " << tierColumn.Name;
+                        return false;
+                    }
+                    if (columnUnit.Defined() != tierUnit.Defined()
+                            || (columnUnit && *columnUnit != *tierUnit)) {
+                        ctx.Error(tierColumn.Pos) << "TTL column units must be the same for all tiers";
+                        return false;
+                    }
+                }
+                const auto* action = settings.HasBlock2() ? &settings.GetBlock2().GetRule_ttl_tier_action1() : nullptr;
+                return FillTtlTier(settings.GetRule_expr1(), action, tiers, expr, ctx, txc);
+            };
+
+            if (!appendTier(list.GetRule_ttl_tier_settings1())) {
+                return false;
+            }
+            for (const auto& entry : list.GetBlock2()) {
+                if (!appendTier(entry.GetRule_ttl_tier_settings2())) {
                     return false;
                 }
             }
 
-            to.Set(TTtlSettings(columnName, tiers, columnUnit));
+            to.Set(TTtlSettings(*columnName, tiers, columnUnit));
             break;
         }
         default:

@@ -2087,10 +2087,12 @@ TMaybe<TStringContent> StringContentOrIdContent(TContext& ctx, TPosition pos, co
 }
 
 TTtlSettings::TTierSettings::TTierSettings(TNodePtr evictionDelay, const std::optional<TIdentifier>& storageName,
-                                           const std::optional<TIdentifier>& objectKeyPrefix)
+                                           const std::optional<TIdentifier>& objectKeyPrefix,
+                                           const std::optional<TIdentifier>& tierName)
     : EvictionDelay(std::move(evictionDelay))
     , StorageName(storageName)
     , ObjectKeyPrefix(objectKeyPrefix)
+    , TierName(tierName)
 {
 }
 

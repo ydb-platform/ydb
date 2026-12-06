@@ -92,6 +92,11 @@ on:
           - ci-tests-msan
           - ci-tests-tsan
         default: ci-tests
+      build_preset:
+        description: 'Legacy build preset for previously generated Run Extra Tests links'
+        required: false
+        type: string
+        default: ''
       collect_coredumps:
         type: boolean
         default: true
@@ -106,6 +111,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       branch_array: ${{ steps.set-branches.outputs.branch_array }}
+      build_profile: ${{ steps.profile.outputs.build_profile }}
       github_ci_name: ${{ steps.profile.outputs.github_ci_name }}
       branch_name_map: ${{ steps.set-branches.outputs.branch_name_map }}
       pr_number_map: ${{ steps.set-branches.outputs.pr_number_map }}
@@ -123,7 +129,8 @@ jobs:
         id: profile
         uses: ./.github/actions/resolve_build_profile
         with:
-          build_profile: ${{ inputs.build_profile }}
+          build_profile: ${{ !inputs.build_preset && inputs.build_profile || '' }}
+          legacy_preset: ${{ inputs.build_preset || '' }}
 
       - name: Set branches
         id: set-branches
@@ -248,7 +255,8 @@ jobs:
         if: always()
         shell: bash
         env:
-          BUILD_PROFILE: ${{ inputs.build_profile }}
+          BUILD_PROFILE: ${{ steps.profile.outputs.build_profile }}
+          GITHUB_CI_NAME: ${{ steps.profile.outputs.github_ci_name }}
           GITHUB_TOKEN: ${{ github.token }}
           TEST_SIZE: ${{ inputs.test_size }}
           BUILD_TARGET: ${{ inputs.test_targets }}
@@ -294,16 +302,16 @@ jobs:
       - name: Set test threads and timeout
         run: |
           TEST_THREADS="${{ inputs.test_threads }}"
-          if [[ "${{ inputs.build_profile }}" == "ci-tests" ]]; then
+          if [[ "${{ needs.prepare.outputs.build_profile }}" == "ci-tests" ]]; then
             echo "threads_count=$TEST_THREADS" >> $GITHUB_ENV
             echo "timeout=1200" >> $GITHUB_ENV
-          elif [[ "${{ inputs.build_profile }}" == "ci-tests-asan" ]]; then
+          elif [[ "${{ needs.prepare.outputs.build_profile }}" == "ci-tests-asan" ]]; then
             echo "threads_count=$(awk "BEGIN {x=$TEST_THREADS * 0.38; printf \"%.0f\", (x < 1 ? 1 : x)}")" >> $GITHUB_ENV
             echo "timeout=1200" >> $GITHUB_ENV
-          elif [[ "${{ inputs.build_profile }}" == "ci-tests-msan" ]]; then
+          elif [[ "${{ needs.prepare.outputs.build_profile }}" == "ci-tests-msan" ]]; then
             echo "threads_count=$(awk "BEGIN {x=$TEST_THREADS * 0.35; printf \"%.0f\", (x < 1 ? 1 : x)}")" >> $GITHUB_ENV
             echo "timeout=1200" >> $GITHUB_ENV
-          elif [[ "${{ inputs.build_profile }}" == "ci-tests-tsan" ]]; then
+          elif [[ "${{ needs.prepare.outputs.build_profile }}" == "ci-tests-tsan" ]]; then
             echo "threads_count=$(awk "BEGIN {x=$TEST_THREADS * 0.35; printf \"%.0f\", (x < 1 ? 1 : x)}")" >> $GITHUB_ENV
             echo "timeout=1200" >> $GITHUB_ENV
           else
@@ -511,7 +519,7 @@ jobs:
         timeout-minutes: ${{ fromJson(env.timeout) }}
         uses: ./.github/actions/build_and_test_ya
         with:
-          build_profile: ${{ inputs.build_profile }}
+          build_profile: ${{ needs.prepare.outputs.build_profile }}
           increment: false
           build_target: ${{ inputs.test_targets }}
           run_tests: true

@@ -21,7 +21,7 @@ def normalize_app_domain(app_domain: str) -> str:
 
 
 def generate_run_tests_table(pr_number: int, app_domain: str) -> str:
-    """Generate run tests button with default parameters (relwithdebinfo, small and medium test sizes)."""
+    """Generate run tests button with default parameters (ci-tests, small and medium test sizes)."""
     domain = normalize_app_domain(app_domain)
     base_url = f"https://{domain}/workflow/trigger"
     repo_env = os.environ.get("GITHUB_REPOSITORY")
@@ -31,7 +31,6 @@ def generate_run_tests_table(pr_number: int, app_domain: str) -> str:
     workflow_id = "run_tests.yml"
     return_url = f"https://github.com/{owner}/{repo}/pull/{pr_number}"
     
-    # Default parameters: relwithdebinfo preset, small and medium test sizes
     params = {
         "owner": owner,
         "repo": repo,
@@ -41,7 +40,7 @@ def generate_run_tests_table(pr_number: int, app_domain: str) -> str:
         "test_targets": "ydb/",
         "test_size": "small,medium",
         "additional_ya_make_args": "",
-        "build_preset": "relwithdebinfo",  # Default preset
+        "build_profile": "ci-tests",
         "collect_coredumps": "true",
         "return_url": return_url
     }

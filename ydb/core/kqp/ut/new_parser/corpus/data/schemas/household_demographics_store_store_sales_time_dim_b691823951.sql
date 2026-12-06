@@ -1,0 +1,82 @@
+CREATE TABLE `/Root/test/ds/household_demographics` (
+    `hd_demo_sk` Int64 NOT NULL,
+    `hd_income_band_sk` Int64,
+    `hd_buy_potential` Utf8,
+    `hd_dep_count` Int64,
+    `hd_vehicle_count` Int64,
+    PRIMARY KEY (`hd_demo_sk`)
+) WITH (STORE = COLUMN);
+
+CREATE TABLE `/Root/test/ds/store` (
+    `s_store_sk` Int64 NOT NULL,
+    `s_store_id` Utf8 NOT NULL,
+    `s_rec_start_date` Date,
+    `s_rec_end_date` Date,
+    `s_closed_date_sk` Int64,
+    `s_store_name` Utf8,
+    `s_number_employees` Int64,
+    `s_floor_space` Int64,
+    `s_hours` Utf8,
+    `s_manager` Utf8,
+    `s_market_id` Int64,
+    `s_geography_class` Utf8,
+    `s_market_desc` Utf8,
+    `s_market_manager` Utf8,
+    `s_division_id` Int64,
+    `s_division_name` Utf8,
+    `s_company_id` Int64,
+    `s_company_name` Utf8,
+    `s_street_number` Utf8,
+    `s_street_name` Utf8,
+    `s_street_type` Utf8,
+    `s_suite_number` Utf8,
+    `s_city` Utf8,
+    `s_county` Utf8,
+    `s_state` Utf8,
+    `s_zip` Utf8,
+    `s_country` Utf8,
+    `s_gmt_offset` Decimal(5,2),
+    `s_tax_precentage` Decimal(5,2),
+    PRIMARY KEY (`s_store_sk`)
+) WITH (STORE = COLUMN);
+
+CREATE TABLE `/Root/test/ds/store_sales` (
+    `ss_sold_date_sk` Int64,
+    `ss_sold_time_sk` Int64,
+    `ss_item_sk` Int64 NOT NULL,
+    `ss_customer_sk` Int64,
+    `ss_cdemo_sk` Int64,
+    `ss_hdemo_sk` Int64,
+    `ss_addr_sk` Int64,
+    `ss_store_sk` Int64,
+    `ss_promo_sk` Int64,
+    `ss_ticket_number` Int64 NOT NULL,
+    `ss_quantity` Int64,
+    `ss_wholesale_cost` Decimal(7,2),
+    `ss_list_price` Decimal(7,2),
+    `ss_sales_price` Decimal(7,2),
+    `ss_ext_discount_amt` Decimal(7,2),
+    `ss_ext_sales_price` Decimal(7,2),
+    `ss_ext_wholesale_cost` Decimal(7,2),
+    `ss_ext_list_price` Decimal(7,2),
+    `ss_ext_tax` Decimal(7,2),
+    `ss_coupon_amt` Decimal(7,2),
+    `ss_net_paid` Decimal(7,2),
+    `ss_net_paid_inc_tax` Decimal(7,2),
+    `ss_net_profit` Decimal(7,2),
+    PRIMARY KEY (`ss_item_sk`, `ss_ticket_number`)
+) WITH (STORE = COLUMN);
+
+CREATE TABLE `/Root/test/ds/time_dim` (
+    `t_time_sk` Int64 NOT NULL,
+    `t_time_id` Utf8 NOT NULL,
+    `t_time` Int64,
+    `t_hour` Int64,
+    `t_minute` Int64,
+    `t_second` Int64,
+    `t_am_pm` Utf8,
+    `t_shift` Utf8,
+    `t_sub_shift` Utf8,
+    `t_meal_time` Utf8,
+    PRIMARY KEY (`t_time_sk`)
+) WITH (STORE = COLUMN);

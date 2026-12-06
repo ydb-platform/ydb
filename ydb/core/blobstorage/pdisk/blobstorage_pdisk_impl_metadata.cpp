@@ -560,12 +560,13 @@ namespace NKikimr::NPDisk {
             {"guid", guid},
             {"sender", front->Sender},
             {"storedMetadata", NMeta::ToString(&Meta.StoredMetadata)});
-        auto *response = std::visit<IEventBase*>(TOverloaded{
+        auto *response = std::visit<TEvReadMetadataResult*>(TOverloaded{
             [](NMeta::TScanInProgress) -> std::nullptr_t { Y_ABORT("incorrect case"); },
             [&](NMeta::TNoMetadata&) { return new TEvReadMetadataResult(EPDiskMetadataOutcome::NO_METADATA, guid); },
             [&](NMeta::TError&) { return new TEvReadMetadataResult(EPDiskMetadataOutcome::ERROR, guid); },
             [&](TRcBuf& buffer) { return new TEvReadMetadataResult(TRcBuf(buffer), guid); },
         }, Meta.StoredMetadata);
+        response->Uncertain = Meta.IsUncertain();
         PCtx->ActorSystem->Send(front->Sender, response);
         Meta.Requests.pop_front();
     }
@@ -596,7 +597,7 @@ namespace NKikimr::NPDisk {
 
         if (write.ExpectedMetadata) {
             const auto *actual = std::get_if<TRcBuf>(&Meta.StoredMetadata);
-            const bool known = !Meta.ScanHasUnknownSequence && !Meta.UnconfirmedSequence &&
+            const bool known = !Meta.IsUncertain() &&
                 (actual || std::holds_alternative<NMeta::TNoMetadata>(Meta.StoredMetadata));
             if (!known || !MetadataMatches(*write.ExpectedMetadata, actual)) {
                 const auto guid = std::holds_alternative<NMeta::TFormatted>(Meta.State)

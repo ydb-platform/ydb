@@ -1,0 +1,297 @@
+#include "event_bundle.h"
+#include "scheduler_queue.h"
+
+#include <library/cpp/testing/unittest/registar.h>
+#include <util/system/event.h>
+
+#include <array>
+#include <thread>
+
+#if defined(_unix_) && !defined(NDEBUG)
+#include <cerrno>
+#include <csignal>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+using namespace NActors;
+
+namespace {
+    struct alignas(64) TEvTracked : TEventLocal<TEvTracked, 1> {
+        std::atomic<unsigned>& Destroyed;
+
+        explicit TEvTracked(std::atomic<unsigned>& destroyed)
+            : Destroyed(destroyed)
+        {}
+
+        ~TEvTracked() override {
+            ++Destroyed;
+        }
+    };
+
+    struct TEvThrowing : TEventLocal<TEvThrowing, 2> {
+        unsigned& Destroyed;
+
+        TEvThrowing(unsigned& destroyed, bool throwOnConstruction)
+            : Destroyed(destroyed)
+        {
+            if (throwOnConstruction) {
+                ythrow yexception() << "payload construction failed";
+            }
+        }
+
+        ~TEvThrowing() override {
+            ++Destroyed;
+        }
+
+        ui32 Type() const override {
+            ythrow yexception() << "handle construction failed";
+        }
+    };
+}
+
+Y_UNIT_TEST_SUITE(EventBundle) {
+    Y_UNIT_TEST(AlignmentAndTypedHandleOwnership) {
+        std::atomic<unsigned> destroyed = 0;
+        auto event = MakeBundled<TEvTracked>({.Recipient = {}}, destroyed);
+        auto typed = IEventHandle::Downcast<TEvTracked>(TAutoPtr<IEventHandle>(event.release()));
+        UNIT_ASSERT_VALUES_EQUAL(reinterpret_cast<uintptr_t>(typed->Get()) % alignof(TEvTracked), 0);
+        typed.Reset();
+        UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 1);
+
+        THolder<IEventBase> standalone(new TEvTracked(destroyed));
+        standalone.Reset();
+        UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 2);
+    }
+
+    Y_UNIT_TEST(EnvelopePreservesExternalPayloadOwnership) {
+        struct TEvSerializable : TEvTracked {
+            using TEvTracked::TEvTracked;
+            bool IsSerializable() const override { return true; }
+        };
+        std::atomic<unsigned> destroyed = 0;
+        for (bool serializable : {false, true}) {
+            TEvTracked* original = serializable
+                ? new TEvSerializable(destroyed)
+                : new TEvTracked(destroyed);
+            std::unique_ptr<IEventHandle> handle(NEventBundle::CreateEnvelope({}, {}, original, 0, 37));
+            UNIT_ASSERT_VALUES_EQUAL(handle->Cookie, 37);
+            auto payload = handle->ReleaseBase();
+            UNIT_ASSERT_VALUES_EQUAL(payload.Get(), static_cast<IEventBase*>(original));
+            handle.reset();
+            payload.Reset();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 2);
+        unsigned failed = 0;
+        UNIT_ASSERT_EXCEPTION(NEventBundle::CreateEnvelope({}, {}, new TEvThrowing(failed, false)), yexception);
+        UNIT_ASSERT_VALUES_EQUAL(failed, 1);
+    }
+
+    Y_UNIT_TEST(OrdinaryLocalEventSupportsStructuredBinding) {
+        struct TEvPair final : TEventLocal<TEvPair, 3> {
+            int First = 1;
+            int Second = 2;
+        };
+        auto handle = MakeBundled<TEvPair>({.Recipient = {}});
+        const auto& [first, second] = *handle->Get<TEvPair>();
+        UNIT_ASSERT_VALUES_EQUAL(first, 1);
+        UNIT_ASSERT_VALUES_EQUAL(second, 2);
+    }
+
+    Y_UNIT_TEST(DerivedOveralignedPayloadKeepsItsDynamicType) {
+        struct TOtherBase {
+            virtual ~TOtherBase() = default;
+            ui64 Padding = 0;
+        };
+        struct alignas(128) TDerived final : TOtherBase, TEvTracked {
+            using TEvTracked::TEvTracked;
+            ~TDerived() override { ++Destroyed; }
+        };
+        std::atomic<unsigned> destroyed = 0;
+        {
+            THolder<IEventBase> standalone(new TDerived(destroyed));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 2);
+        auto handle = MakeBundled<TDerived>({.Recipient = {}}, destroyed);
+        auto payload = handle->ReleaseBase();
+        handle.reset();
+        auto* derived = dynamic_cast<TDerived*>(payload.Get());
+        UNIT_ASSERT(derived);
+        UNIT_ASSERT_VALUES_EQUAL(reinterpret_cast<uintptr_t>(derived) % alignof(TDerived), 0);
+        payload.Reset();
+        UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 4);
+    }
+
+    Y_UNIT_TEST(ReleasedPayloadOutlivesHandleOrDiesFirst) {
+        std::atomic<unsigned> destroyed = 0;
+        auto event = MakeBundled<TEvTracked>({.Recipient = {}}, destroyed);
+        auto* payload = event->Get<TEvTracked>();
+        auto released = event->Release<TEvTracked>();
+        UNIT_ASSERT_VALUES_EQUAL(released.Get(), payload);
+        event.reset();
+        UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 0);
+        released.Reset();
+
+        event = MakeBundled<TEvTracked>({.Recipient = {}}, destroyed);
+        auto base = event->ReleaseBase();
+        base.Reset();
+        UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 2);
+        event.reset();
+        UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 2);
+    }
+
+    Y_UNIT_TEST(PayloadsAndHandlesOutliveTheProducerThread) {
+        struct TEvSmall : TEventLocal<TEvSmall, 5> {
+            unsigned& Destroyed;
+            explicit TEvSmall(unsigned& destroyed) : Destroyed(destroyed) {}
+            ~TEvSmall() override { ++Destroyed; }
+        };
+        unsigned destroyed = 0;
+        std::array<std::unique_ptr<IEventHandle>, 128> handles;
+        std::array<THolder<IEventBase>, 128> payloads;
+        std::thread producer([&] {
+            for (size_t i = 0; i < handles.size(); ++i) {
+                handles[i] = MakeBundled<TEvSmall>({.Recipient = {}}, destroyed);
+                if (i % 2) {
+                    payloads[i].Reset(handles[i]->ReleaseBase().Release());
+                }
+            }
+        });
+        producer.join();
+        UNIT_ASSERT_VALUES_EQUAL(destroyed, 0);
+        for (auto& handle : handles) {
+            handle.reset();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(destroyed, handles.size() / 2);
+        for (auto& payload : payloads) {
+            payload.Reset();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(destroyed, handles.size());
+    }
+
+    Y_UNIT_TEST(ForwardMovesPayloadAndCopiesEnvelope) {
+        std::atomic<unsigned> destroyed = 0;
+        const TActorId original(1, "original");
+        const TActorId recipient(1, "recipient");
+        const TActorId sender(1, "sender");
+        auto event = MakeBundled<TEvTracked>({
+            .Recipient = original,
+            .Sender = sender,
+            .Flags = IEventHandle::FlagTrackDelivery,
+            .Cookie = 17,
+        }, destroyed);
+        auto* payload = event->Get<TEvTracked>();
+        auto forwarded = event->Forward(recipient);
+        UNIT_ASSERT_VALUES_EQUAL(forwarded->Recipient, recipient);
+        UNIT_ASSERT_VALUES_EQUAL(forwarded->Sender, sender);
+        UNIT_ASSERT_VALUES_EQUAL(forwarded->Flags & ~IEventHandle::FlagDebugTrackReceive,
+            static_cast<IEventHandle::TEventFlags>(IEventHandle::FlagTrackDelivery));
+        UNIT_ASSERT_VALUES_EQUAL(forwarded->Cookie, 17);
+        UNIT_ASSERT_VALUES_EQUAL(forwarded->Get<TEvTracked>(), payload);
+        event.reset();
+        UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 0);
+        forwarded.Reset();
+        UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 1);
+    }
+
+    Y_UNIT_TEST(ConstructionFailures) {
+        unsigned destroyed = 0;
+        UNIT_ASSERT_EXCEPTION(MakeBundled<TEvThrowing>({.Recipient = {}}, destroyed, true), yexception);
+        UNIT_ASSERT_VALUES_EQUAL(destroyed, 0);
+        UNIT_ASSERT_EXCEPTION(MakeBundledWithCookie<TEvThrowing>({.Recipient = {}}, destroyed, false), yexception);
+        UNIT_ASSERT_VALUES_EQUAL(destroyed, 1);
+        UNIT_ASSERT_EXCEPTION(THolder<IEventBase>(new TEvThrowing(destroyed, true)), yexception);
+        UNIT_ASSERT_VALUES_EQUAL(destroyed, 1);
+    }
+
+    Y_UNIT_TEST(SchedulerDeliversArmedCookie) {
+        std::atomic<unsigned> destroyed = 0;
+        auto event = MakeBundledWithCookie<TEvTracked>({.Recipient = {}}, destroyed);
+        NSchedulerQueue::TQueueType queue;
+        queue.Writer.Push(1, event.Event.release(), event.SchedulerCookie.Release());
+        auto* entry = queue.Reader.Pop();
+        UNIT_ASSERT(entry);
+        UNIT_ASSERT(entry->Cookie->Detach());
+        std::unique_ptr<IEventHandle> delivered(entry->Ev);
+        UNIT_ASSERT(!event.OwnerCookie.Detach());
+        delivered.reset();
+        UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 1);
+    }
+
+    Y_UNIT_TEST(CancellationAndSchedulerDrain) {
+        for (bool cancel : {false, true}) {
+            std::atomic<unsigned> destroyed = 0;
+            auto event = MakeBundledWithCookie<TEvTracked>({.Recipient = {}}, destroyed);
+            {
+                NSchedulerQueue::TQueueType queue;
+                queue.Writer.Push(1, event.Event.release(), event.SchedulerCookie.Release());
+                UNIT_ASSERT(event.OwnerCookie.Get()->IsArmed());
+                if (cancel) {
+                    UNIT_ASSERT(event.OwnerCookie.Detach());
+                    auto* entry = queue.Reader.Pop();
+                    UNIT_ASSERT(entry);
+                    UNIT_ASSERT(!entry->Cookie->Detach());
+                    delete entry->Ev;
+                }
+            }
+            UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 1);
+            if (!cancel) {
+                UNIT_ASSERT(!event.OwnerCookie.Get()->IsArmed());
+                UNIT_ASSERT(!event.OwnerCookie.Detach());
+            }
+        }
+    }
+
+    Y_UNIT_TEST(IndependentSlotsCanBeDestroyedConcurrently) {
+        for (unsigned i = 0; i < 40; ++i) {
+            std::atomic<unsigned> destroyed = 0;
+            auto event = MakeBundledWithCookie<TEvTracked>({.Recipient = {}}, destroyed);
+            auto payload = event.Event->Release<TEvTracked>();
+            TManualEvent start;
+            bool ownerWon = false;
+            bool schedulerWon = false;
+            std::thread owner([&] {
+                start.WaitI();
+                ownerWon = event.OwnerCookie.Detach();
+            });
+            std::thread scheduler([&] {
+                start.WaitI();
+                schedulerWon = event.SchedulerCookie.Detach();
+                event.Event.reset();
+            });
+            start.Signal();
+            payload.Reset();
+            owner.join();
+            scheduler.join();
+            UNIT_ASSERT(ownerWon != schedulerWon);
+            UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 1);
+        }
+    }
+
+#if defined(_unix_) && !defined(NDEBUG)
+    Y_UNIT_TEST(RejectsRepeatReleaseOfEverySlot) {
+        using TAllocation = NEventBundle::TAllocation;
+        for (auto slot : {TAllocation::Handle, TAllocation::Event, TAllocation::Cookie}) {
+            const pid_t child = fork();
+            UNIT_ASSERT(child >= 0);
+            if (child == 0) {
+                auto* allocation = TAllocation::Allocate(sizeof(TAllocation), alignof(TAllocation));
+                allocation->AddBeforePublish(TAllocation::Event);
+                allocation->AddBeforePublish(TAllocation::Cookie);
+                allocation->Release(slot);
+                allocation->Release(slot);
+                _exit(0);
+            }
+
+            int status = 0;
+            pid_t waited;
+            do {
+                waited = waitpid(child, &status, 0);
+            } while (waited < 0 && errno == EINTR);
+            UNIT_ASSERT_VALUES_EQUAL(waited, child);
+            UNIT_ASSERT(WIFSIGNALED(status));
+            UNIT_ASSERT_VALUES_EQUAL(WTERMSIG(status), SIGABRT);
+        }
+    }
+#endif
+}

@@ -1,5 +1,6 @@
 #include "dsproxy_impl.h"
 #include "dsproxy_monactor.h"
+#include <ydb/library/actors/core/event_bundle.h>
 #include <ydb/core/base/feature_flags.h>
 
 namespace NKikimr {
@@ -260,7 +261,8 @@ namespace NKikimr {
         }
         BatchedPutRequestCount++;
 
-        Send(MonActor, new TEvThroughputAddRequest(ev->Get()->HandleClass, bytes));
+        TActivationContext::Send(MakeBundled<TEvThroughputAddRequest>({.Recipient = MonActor, .Sender = SelfId()},
+            ev->Get()->HandleClass, bytes));
         EnableWilsonTracing(ev, Mon->PutSamplePPM);
 
         Y_DEBUG_ABORT_UNLESS(MinHugeBlobInBytes);

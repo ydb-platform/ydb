@@ -3,6 +3,9 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer.h>
+#include <ydb/core/kqp/node_service/kqp_node_service.h>
+#include <ydb/core/protos/kqp.pb.h>
+#include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/core/sys_view/common/events.h>
 #include <ydb/core/sys_view/service/sysview_service.h>
 #include <ydb/library/testlib/common/test_utils.h>
@@ -460,6 +463,88 @@ Y_UNIT_TEST_SUITE(SystemView) {
 
             NKqp::CompareYson(expected, NKqp::StreamResultToYson(it));
         }
+    }
+
+    Y_UNIT_TEST_TWIN(EmptyScanRanges, UseSource) {
+        NKqp::TKikimrSettings settings = NKqp::TKikimrSettings().SetUseRealThreads(false).SetWithSampleTables(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableKqpSysViewSourceRead(UseSource);
+        NKqp::TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetTableClient();
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto& adminSids = runtime.GetAppData().AdministrationAllowedSIDs;
+        adminSids.clear();
+        runtime.GetAppData().FeatureFlags.SetEnableDatabaseAdmin(false);
+
+        kikimr.RunCall([&] {
+            auto& testClient = kikimr.GetTestClient();
+            testClient.TestCreateUser("/Root", "member", "password");
+            testClient.TestCreateGroup("/Root", "group1");
+            testClient.TestAddGroupMembership("/Root", "group1", "member");
+            return true;
+        });
+
+        TStringBuf scanPath;
+        bool clearedRanges = false;
+        const auto observer = runtime.AddObserver<NKqp::TEvKqpNode::TEvStartKqpTasksRequest>([&](auto& ev) {
+            // The node service forwards this request to the query manager.
+            if (clearedRanges) {
+                return;
+            }
+
+            for (auto& task : *ev->Get()->Record.MutableTasks()) {
+                if constexpr (UseSource) {
+                    for (auto& input : *task.MutableInputs()) {
+                        NKikimrKqp::TKqpSysViewSourceSettings source;
+                        if (input.HasSource() && input.GetSource().GetSettings().UnpackTo(&source)
+                            && source.GetTablePath() == scanPath) {
+                            UNIT_ASSERT_GT(source.KeyRangesSize(), 0);
+                            source.ClearKeyRanges();
+                            input.MutableSource()->MutableSettings()->PackFrom(source);
+                            clearedRanges = true;
+                            return;
+                        }
+                    }
+                } else {
+                    NKikimrTxDataShard::TKqpTransaction::TScanTaskMeta scan;
+                    if (task.GetMeta().UnpackTo(&scan) && scan.GetTable().GetTablePath() == scanPath) {
+                        UNIT_ASSERT_VALUES_EQUAL(scan.ReadsSize(), 1);
+                        UNIT_ASSERT_GT(scan.GetReads(0).KeyRangesSize(), 0);
+                        scan.MutableReads(0)->ClearKeyRanges();
+                        task.MutableMeta()->PackFrom(scan);
+                        clearedRanges = true;
+                        return;
+                    }
+                }
+            }
+        });
+
+        auto checkEmptyScan = [&](TStringBuf table, EStatus expectedStatus) {
+            scanPath = table;
+            clearedRanges = false;
+            kikimr.RunCall([&] {
+                auto it = client.StreamExecuteScanQuery(TStringBuilder() << "SELECT * FROM `" << table << '`').GetValueSync();
+                if (expectedStatus == EStatus::UNAUTHORIZED) {
+                    NKqp::StreamResultToYson(it, false, expectedStatus, "Administrator access is required");
+                } else {
+                    NKqp::CompareYson("[]", NKqp::StreamResultToYson(it));
+                }
+                return true;
+            });
+            UNIT_ASSERT_C(clearedRanges, table);
+        };
+
+        constexpr auto nodes = "/Root/.sys/nodes";
+        constexpr auto authGroups = "/Root/.sys/auth_groups";
+        constexpr auto authGroupMembers = "/Root/.sys/auth_group_members";
+        for (auto table : {nodes, authGroups, authGroupMembers}) {
+            const auto rowCount = kikimr.RunCall([&] { return GetRowCount(client, table); });
+            UNIT_ASSERT_C(rowCount > 0, table);
+            checkEmptyScan(table, EStatus::SUCCESS);
+        }
+
+        adminSids.emplace_back("root@builtin");
+        checkEmptyScan(authGroups, EStatus::UNAUTHORIZED);
+        checkEmptyScan(authGroupMembers, EStatus::UNAUTHORIZED);
     }
 
     Y_UNIT_TEST(QueryStats) {

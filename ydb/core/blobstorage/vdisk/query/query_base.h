@@ -18,7 +18,8 @@ namespace NKikimr {
         std::shared_ptr<TQueryCtx> QueryCtx;
         const TActorId ParentId;
         TLogoBlobsSnapshot LogoBlobsSnapshot;
-        TBarriersSnapshot BarriersSnapshot;
+        NBarriers::TMemViewSnap BarriersMemViewSnap;
+        TIntrusivePtr<NGcOpt::TBarriersEssence> BarriersEssence;
         TReadBatcherCtxPtr BatcherCtx;
         const NKikimrBlobStorage::TEvVGet &Record;
         const bool ShowInternals;
@@ -31,16 +32,15 @@ namespace NKikimr {
         TLevelIndexQueryBase(
                 std::shared_ptr<TQueryCtx> &queryCtx,
                 const TActorId &parentId,
-                TLogoBlobsSnapshot &&logoBlobsSnapshot,
-                TBarriersSnapshot &&barrierSnapshot,
+                THullQuerySnap &&querySnap,
                 TEvBlobStorage::TEvVGet::TPtr &ev,
                 std::unique_ptr<TEvBlobStorage::TEvVGetResult> result,
                 TActorId replSchedulerId,
                 const char* name)
             : QueryCtx(queryCtx)
             , ParentId(parentId)
-            , LogoBlobsSnapshot(std::move(logoBlobsSnapshot))
-            , BarriersSnapshot(std::move(barrierSnapshot))
+            , LogoBlobsSnapshot(std::move(querySnap.LogoBlobsSnap))
+            , BarriersMemViewSnap(std::move(querySnap.BarriersMemViewSnap))
             , BatcherCtx(new TReadBatcherCtx(QueryCtx->HullCtx->VCtx, QueryCtx->PDiskCtx, ev, QueryCtx->ReplMonGroup))
             , Record(BatcherCtx->OrigEv->Get()->Record)
             , ShowInternals(Record.GetShowInternals())
@@ -52,6 +52,10 @@ namespace NKikimr {
                 wilsonSpan->Attribute("event", TEvBlobStorage::TEvVGet::ToString(BatcherCtx->OrigEv->Get()->Record));
             }
             Y_VERIFY_DEBUG_S(Result, QueryCtx->HullCtx->VCtx->VDiskLogPrefix);
+        }
+
+        void PrepareBarriers() {
+            BarriersEssence = NGcOpt::TBarriersEssence::Create(QueryCtx->HullCtx, std::move(BarriersMemViewSnap));
         }
 
         ui8 PDiskPriority() const {

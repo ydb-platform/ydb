@@ -118,7 +118,7 @@ namespace NKikimr {
         TCompactionJob ApplyAppendixCompactionResult(TCompactionJob &&job);
 
         // you can't read from TFreshData directly, take a snapshot instead
-        TFreshDataSnapshot GetSnapshot();
+        TFreshDataSnapshot GetSnapshot(EFreshSnapshot mode = EFreshSnapshot::Data);
         template <class TCallback>
         void ForEachHugeBlob(TCallback&& callback) const {
             if (Old)
@@ -359,11 +359,11 @@ namespace NKikimr {
     }
 
     template <class TKey, class TMemRec>
-    TFreshDataSnapshot<TKey, TMemRec> TFreshData<TKey, TMemRec>::GetSnapshot() {
+    TFreshDataSnapshot<TKey, TMemRec> TFreshData<TKey, TMemRec>::GetSnapshot(EFreshSnapshot mode) {
         return TFreshDataSnapshot(
-                (Old ? TFreshSegmentSnapshot(Old->GetSnapshot()) : TFreshSegmentSnapshot()),
-                (Dreg ? TFreshSegmentSnapshot(Dreg->GetSnapshot()) : TFreshSegmentSnapshot()),
-                (Cur ? TFreshSegmentSnapshot(Cur->GetSnapshot()) : TFreshSegmentSnapshot()));
+                (Old ? TFreshSegmentSnapshot(Old->GetSnapshot(mode)) : TFreshSegmentSnapshot()),
+                (Dreg ? TFreshSegmentSnapshot(Dreg->GetSnapshot(mode)) : TFreshSegmentSnapshot()),
+                (Cur ? TFreshSegmentSnapshot(Cur->GetSnapshot(mode)) : TFreshSegmentSnapshot()));
     }
 
     template <class TKey, class TMemRec>

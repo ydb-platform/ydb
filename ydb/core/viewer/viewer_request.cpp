@@ -83,6 +83,8 @@ public:
 
     void ReplyAndPassAway() override {
         auto response = MakeHolder<TEvViewer::TEvViewerResponse>();
+        // a reply with no payload still has to tell which request it answers
+        response->Record.SetAnsweredRequest(static_cast<ui32>(Event->Get()->Record.GetRequestCase()));
         auto& locationResponded = (*response->Record.MutableLocationResponded());
 
         for (auto& [nodeId, nodeResponse] : TBase::NodeResponses) {
@@ -91,6 +93,8 @@ public:
                 if (!TBase::RequestSettings.MergeFields) {
                     Merge(response->Record, nodeId, nodeResponse.Get()->Record);
                 }
+            } else if (!nodeResponse.IsDone()) {
+                response->Record.MutableLocationTimedOut()->AddNodeId(nodeId);
             }
         }
         if (TBase::RequestSettings.MergeFields) {

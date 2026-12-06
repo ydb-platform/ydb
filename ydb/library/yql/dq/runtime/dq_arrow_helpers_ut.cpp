@@ -121,7 +121,7 @@ struct TBlockValue {
 struct TTestContext {
     TScopedAlloc Alloc;
     TTypeEnvironment TypeEnv;
-    TMemoryUsageInfo MemInfo;
+    TMemoryUsageHolder MemInfo;
     THolderFactory HolderFactory;
     TDefaultValueBuilder Vb;
     ui16 VariantSize = 0;

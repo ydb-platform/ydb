@@ -46,8 +46,9 @@ Returns NULL if both arguments are equal; otherwise, returns the first argument.
 
 ```yql
 NullIf(T, U)->T?
-NullIf(T?, U)->T?
 ```
+
+In this version, the arguments must be non-optional values whose comparison returns `Bool`. Arguments of optional types or `NULL` are not supported.
 
 This function is available since version [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.04.md).
 

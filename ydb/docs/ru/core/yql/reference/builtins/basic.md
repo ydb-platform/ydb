@@ -50,8 +50,9 @@ SELECT NVL(
 
 ```yql
 NullIf(T, U)->T?
-NullIf(T?, U)->T?
 ```
+
+В этой версии аргументы должны быть неопциональными значениями, сравнение которых возвращает `Bool`. Аргументы опциональных типов и `NULL` не поддерживаются.
 
 Функция доступна начиная с версии [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.04.md).
 

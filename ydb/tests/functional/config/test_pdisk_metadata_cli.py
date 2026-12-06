@@ -2,6 +2,7 @@
 import os
 import hashlib
 import json
+import pytest
 import requests
 import subprocess
 import tempfile
@@ -10,7 +11,7 @@ import yaml
 from hamcrest import assert_that
 import logging
 
-from google.protobuf import text_format
+from google.protobuf import json_format, text_format
 from ydb.core.protos.blobstorage_distributed_config_pb2 import TPDiskMetadataRecord
 from ydb.tests.library.common.types import Erasure
 from ydb.tests.library.clients.kikimr_http_client import SwaggerClient
@@ -32,7 +33,8 @@ def run_cli(args, input_data=None, allow_nonzero=False):
     return res
 
 
-def test_config_modifiers_reject_accepted_ballot(tmp_path):
+@pytest.mark.parametrize("accepted", [False, True], ids=["promise", "accept"])
+def test_ballot_metadata_round_trip(tmp_path, accepted):
     disk = tmp_path / "pdisk"
     with disk.open("wb") as f:
         f.truncate(64 << 20)
@@ -40,30 +42,48 @@ def test_config_modifiers_reject_accepted_ballot(tmp_path):
     base = record.CommittedStorageConfig
     base.Generation = 41
     base.Fingerprint = hashlib.sha1(base.SerializeToString()).digest()
-    proposed = record.ProposedStorageConfig
-    proposed.Generation = 42
-    proposed.PrevConfig.CopyFrom(base)
-    proposed.Fingerprint = hashlib.sha1(proposed.SerializeToString()).digest()
-    record.AcceptedBallot.Round = 7
-    record.AcceptedBallot.RootId = b"A"
-    record.PromisedBallot.CopyFrom(record.AcceptedBallot)
+    record.PromisedBallot.Round = 7
+    record.PromisedBallot.RootId = b"A"
+    if accepted:
+        proposed = record.ProposedStorageConfig
+        proposed.Generation = 42
+        proposed.PrevConfig.CopyFrom(base)
+        proposed.Fingerprint = hashlib.sha1(proposed.SerializeToString()).digest()
+        record.AcceptedBallot.CopyFrom(record.PromisedBallot)
 
     src = tmp_path / "metadata.pb.txt"
-    src.write_text(text_format.MessageToString(record))
     metadata = ["admin", "blobstorage", "disk", "metadata"]
     write = [*metadata, "write", str(disk), "--from-proto", str(src), "--validate-config"]
-    run_cli(write)
     read = [*metadata, "read", str(disk), "--json"]
-    before = json.loads(run_cli(read).stdout)
-    run_cli(write)
-    assert json.loads(run_cli(read).stdout) == before
+
+    def read_record():
+        return json_format.Parse(run_cli(read).stdout, TPDiskMetadataRecord())
+
+    src.write_text(text_format.MessageToString(record))
+    for _ in range(2):
+        run_cli(write)
+        assert read_record() == record
+
     config = tmp_path / "replacement.yaml"
     config.write_text(yaml.safe_dump({"metadata": {"kind": "MainConfig", "version": 1, "cluster": ""}, "config": {}}))
+    if not accepted:
+        base.Generation += 1
+        src.write_text(text_format.MessageToString(record))
+        run_cli([*write, "--committed-yaml", str(config)])
+        edited = read_record()
+        assert edited.PromisedBallot == record.PromisedBallot
+        updated = edited.CommittedStorageConfig
+        assert updated.Generation == base.Generation and updated.PrevConfig.Fingerprint == base.Fingerprint
+        assert updated.ConfigComposite
+        fingerprint = updated.Fingerprint
+        updated.ClearField("Fingerprint")
+        assert fingerprint == hashlib.sha1(updated.SerializeToString()).digest()
+        return
     for modifier in (["--clear-proposed"], ["--proposed-yaml", str(config)], ["--committed-yaml", str(config)]):
         result = run_cli([*write, *modifier], allow_nonzero=True)
         assert result.returncode != 0, modifier
         assert "with an accepted ballot" in result.stderr, result.stderr
-        assert json.loads(run_cli(read).stdout) == before, modifier
+        assert read_record() == record, modifier
 
 
 class TestPDiskMetadata(object):

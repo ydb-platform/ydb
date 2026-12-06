@@ -1774,6 +1774,12 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             if (restarted) {
                 receive(send(new TWrite(path, oldRoot, std::nullopt)), true);
                 checkNewRoot();
+                auto competingRoot = newRoot;
+                competingRoot.SetRootId("C");
+                receive(send(new TWrite(path, competingRoot, std::nullopt)));
+                receive(send(new TWrite(path, newRoot, std::nullopt)), true);
+                receive(send(new TWrite(path, newRoot, x)), true);
+                receive(send(new TWrite(path, competingRoot, x)));
                 break;
             }
             auto pending = initial;

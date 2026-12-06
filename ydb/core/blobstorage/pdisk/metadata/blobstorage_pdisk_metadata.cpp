@@ -149,22 +149,26 @@ std::optional<NKikimrBlobStorage::TPDiskMetadataRecord> ReadPDiskMetadata(
     Y_UNREACHABLE();
 }
 
-void WritePDiskMetadata(const TString& path, const NKikimrBlobStorage::TPDiskMetadataRecord& record, const NPDisk::TMainKey& mainKey) {
+void WritePDiskMetadata(const TString& path, const NKikimrBlobStorage::TPDiskMetadataRecord& record, const NPDisk::TMainKey& mainKey,
+        bool committedConfigModified) {
     NKikimrBlobStorage::TPDiskMetadataRecord adjustedRecord(record);
 
     const NPDisk::TMainKey effectiveMainKey = GetEffectiveMainKey(mainKey);
 
-    std::optional<NKikimrBlobStorage::TPDiskMetadataRecord> previous;
-    try {
-        previous = ReadPDiskMetadata(path, effectiveMainKey);
-    } catch (...) {
-        previous.reset();
-    }
-
-    if (adjustedRecord.HasCommittedStorageConfig() && !adjustedRecord.HasAcceptedBallot()) {
+    if (adjustedRecord.HasCommittedStorageConfig() && (committedConfigModified || !NStorage::HasConfigBallot(adjustedRecord))) {
         auto* cfg = adjustedRecord.MutableCommittedStorageConfig();
-        if (!cfg->HasPrevConfig() && previous && previous->HasCommittedStorageConfig()) {
-            NStorage::SetStorageConfigParent(*cfg, previous->GetCommittedStorageConfig());
+        if (cfg->HasPrevConfig()) {
+            cfg->MutablePrevConfig()->ClearPrevConfig();
+        } else {
+            std::optional<NKikimrBlobStorage::TPDiskMetadataRecord> previous;
+            try {
+                previous = ReadPDiskMetadata(path, effectiveMainKey);
+            } catch (...) {
+                previous.reset();
+            }
+            if (previous && previous->HasCommittedStorageConfig()) {
+                NStorage::SetStorageConfigParent(*cfg, previous->GetCommittedStorageConfig());
+            }
         }
         NStorage::TDistributedConfigKeeper::UpdateFingerprint(cfg);
     }

@@ -402,7 +402,7 @@ SELECT
   -> (Resource<TM64>{Flags:AutoMap}) -> String
   ```
 
-Параметр `WriteOffsetWithColon` доступен начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#datetime-module).
+Параметр `WriteOffsetWithColon` доступен в YDB 26.4 начиная с версии YQL 2025.01 при настройках сервера по умолчанию.
 
 Поддерживается множество спецификаторов для строки форматирования:
 

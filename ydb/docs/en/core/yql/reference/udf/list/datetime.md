@@ -400,7 +400,7 @@ Get a string representation of a time using an arbitrary formatting string.
   -> (Resource<TM64>{Flags:AutoMap}) -> String
   ```
 
-The `WriteOffsetWithColon` parameter is available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#datetime-module).
+The `WriteOffsetWithColon` parameter is available in YDB 26.4 with YQL 2025.01 or later when using the default server settings.
 
 A set of specifiers is implemented for the formatting string:
 

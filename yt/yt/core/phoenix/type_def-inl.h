@@ -288,45 +288,61 @@ constexpr TVersion GetPreviousVersion(TVersion version)
 
 #define PHOENIX_REGISTRAR_NODISCARD [[nodiscard("Did you forget to call operator()?")]]
 
-class PHOENIX_REGISTRAR_NODISCARD TDummyFieldRegistrar
+template <class TDerived>
+class TFieldRegistrarBase
 {
 public:
     auto SinceVersion(auto /*version*/) &&
     {
-        return std::move(*this);
+        return this->MoveThis();
     }
 
     auto BeforeVersion(auto /*version*/) &&
     {
-        return std::move(*this);
+        return this->MoveThis();
     }
 
     auto InVersions(auto /*filter*/) &&
     {
-        return std::move(*this);
+        return this->MoveThis();
     }
 
     auto WhenMissing(auto&& /*handler*/) &&
     {
-        return std::move(*this);
+        return this->MoveThis();
     }
 
     //! Keeps the current value (e.g. its in-class default) of a field skipped on load,
     //! instead of resetting it to |{}|.
     auto KeepWhenMissing() &&
     {
-        return std::move(*this).WhenMissing(nullptr);
+        return this->MoveThis().WhenMissing(nullptr);
     }
 
     template <class TSerializer>
     auto Serializer() &&
     {
-        return std::move(*this);
+        return this->MoveThis();
+    }
+
+    auto YsonDumper(auto&& /*handler*/) &&
+    {
+        return this->MoveThis();
     }
 
     void operator()() &&
     { }
+
+protected:
+    TDerived&& MoveThis()
+    {
+        return std::move(static_cast<TDerived&>(*this));
+    }
 };
+
+class PHOENIX_REGISTRAR_NODISCARD TDummyFieldRegistrar
+    : public TFieldRegistrarBase<TDummyFieldRegistrar>
+{ };
 
 class TTypeRegistrarBase
 {
@@ -519,6 +535,7 @@ private:
 
 template <auto Member, class TThis, class TContext, class TFieldSerializer>
 class PHOENIX_REGISTRAR_NODISCARD TFieldSaveRegistrar
+    : public TFieldRegistrarBase<TFieldSaveRegistrar<Member, TThis, TContext, TFieldSerializer>>
 {
 public:
     using TVersion = typename TTraits<TThis>::TVersion;
@@ -536,37 +553,22 @@ public:
         , MaxVersion_(other.MaxVersion_)
     { }
 
-    auto SinceVersion(auto /*version*/) &&
-    {
-        return TFieldSaveRegistrar(std::move(*this));
-    }
-
     auto BeforeVersion(TVersion version) &&
     {
         MaxVersion_ = GetPreviousVersion(version);
-        return TFieldSaveRegistrar(std::move(*this));
+        return this->MoveThis();
     }
 
     auto InVersions(TVersionFilter<TThis> filter) &&
     {
         VersionFilter_ = filter;
-        return TFieldSaveRegistrar(std::move(*this));
-    }
-
-    auto WhenMissing(auto&& /*handler*/) &&
-    {
-        return TFieldSaveRegistrar(std::move(*this));
-    }
-
-    auto KeepWhenMissing() &&
-    {
-        return std::move(*this).WhenMissing(nullptr);
+        return this->MoveThis();
     }
 
     template <class TFieldSerializer_>
     auto Serializer() &&
     {
-        return TFieldSaveRegistrar<Member, TThis, TContext, TFieldSerializer_>(std::move(*this));
+        return TFieldSaveRegistrar<Member, TThis, TContext, TFieldSerializer_>(this->MoveThis());
     }
 
     void operator()() &&
@@ -590,6 +592,7 @@ private:
 
 template <class TThis, class TContext, class THandler>
 class PHOENIX_REGISTRAR_NODISCARD TVirtualFieldSaveRegistrar
+    : public TFieldRegistrarBase<TVirtualFieldSaveRegistrar<TThis, TContext, THandler>>
 {
 public:
     using TVersion = typename TTraits<TThis>::TVersion;
@@ -611,31 +614,16 @@ public:
         , MaxVersion_(other.MaxVersion_)
     { }
 
-    auto SinceVersion(auto /*version*/) &&
-    {
-        return TVirtualFieldSaveRegistrar(std::move(*this));
-    }
-
     auto BeforeVersion(TVersion version) &&
     {
         MaxVersion_ = GetPreviousVersion(version);
-        return TVirtualFieldSaveRegistrar(std::move(*this));
+        return this->MoveThis();
     }
 
     auto InVersions(TVersionFilter<TThis> filter) &&
     {
         VersionFilter_ = filter;
-        return TVirtualFieldSaveRegistrar(std::move(*this));
-    }
-
-    auto WhenMissing(auto&& /*handler*/) &&
-    {
-        return TVirtualFieldSaveRegistrar(std::move(*this));
-    }
-
-    auto KeepWhenMissing() &&
-    {
-        return std::move(*this).WhenMissing(nullptr);
+        return this->MoveThis();
     }
 
     void operator()() &&
@@ -767,6 +755,7 @@ private:
 
 template <auto Member, class TThis, class TContext, class TFieldSerializer>
 class PHOENIX_REGISTRAR_NODISCARD TFieldLoadRegistrar
+    : public TFieldRegistrarBase<TFieldLoadRegistrar<Member, TThis, TContext, TFieldSerializer>>
 {
 public:
     TFieldLoadRegistrar(
@@ -794,36 +783,36 @@ public:
     auto SinceVersion(TVersion version) &&
     {
         MinVersion_ = version;
-        return TFieldLoadRegistrar(std::move(*this));
+        return this->MoveThis();
     }
 
     auto BeforeVersion(TVersion version) &&
     {
         MaxVersion_ = GetPreviousVersion(version);
-        return TFieldLoadRegistrar(std::move(*this));
+        return this->MoveThis();
     }
 
     auto WhenMissing(TFieldMissingHandler<TThis, TContext> handler) &&
     {
         MissingHandler_ = handler;
-        return TFieldLoadRegistrar(std::move(*this));
+        return this->MoveThis();
     }
 
     auto KeepWhenMissing() &&
     {
-        return std::move(*this).WhenMissing([] (TThis* /*this_*/, TContext& /*context*/) { });
+        return this->MoveThis().WhenMissing([] (TThis* /*this_*/, TContext& /*context*/) { });
     }
 
     auto InVersions(TVersionFilter<TThis> filter) &&
     {
         VersionFilter_ = filter;
-        return TFieldLoadRegistrar(std::move(*this));
+        return this->MoveThis();
     }
 
     template <class TFieldSerializer_>
     auto Serializer() &&
     {
-        return TFieldLoadRegistrar<Member, TThis, TContext, TFieldSerializer_>(std::move(*this));
+        return TFieldLoadRegistrar<Member, TThis, TContext, TFieldSerializer_>(this->MoveThis());
     }
 
     void operator()() &&
@@ -855,6 +844,7 @@ private:
 
 template <class TThis, class TContext, class THandler>
 class PHOENIX_REGISTRAR_NODISCARD TVirtualFieldLoadRegistrar
+    : public TFieldRegistrarBase<TVirtualFieldLoadRegistrar<TThis, TContext, THandler>>
 {
 public:
     TVirtualFieldLoadRegistrar(
@@ -884,24 +874,24 @@ public:
     auto SinceVersion(TVersion version) &&
     {
         MinVersion_ = version;
-        return TVirtualFieldLoadRegistrar(std::move(*this));
+        return this->MoveThis();
     }
 
     auto BeforeVersion(TVersion version) &&
     {
         MaxVersion_ = GetPreviousVersion(version);
-        return TVirtualFieldLoadRegistrar(std::move(*this));
+        return this->MoveThis();
     }
 
     auto WhenMissing(TFieldMissingHandler<TThis, TContext> handler) &&
     {
         MissingHandler_ = handler;
-        return TVirtualFieldLoadRegistrar(std::move(*this));
+        return this->MoveThis();
     }
 
     auto KeepWhenMissing() &&
     {
-        return std::move(*this).WhenMissing([] (TThis* /*this_*/, TContext& /*context*/) { });
+        return this->MoveThis().WhenMissing([] (TThis* /*this_*/, TContext& /*context*/) { });
     }
 
     using TVersionFilter = bool (*)(TVersion version);
@@ -909,7 +899,7 @@ public:
     auto InVersions(TVersionFilter filter) &&
     {
         VersionFilter_ = filter;
-        return TVirtualFieldLoadRegistrar(std::move(*this));
+        return this->MoveThis();
     }
 
     void operator()() &&
@@ -1050,6 +1040,7 @@ struct TRuntimeFieldDescriptor
 
 template <auto Member, class TThis, class TContext, class TFieldSerializer>
 class PHOENIX_REGISTRAR_NODISCARD TRuntimeFieldDescriptorBuilderRegistrar
+    : public TFieldRegistrarBase<TRuntimeFieldDescriptorBuilderRegistrar<Member, TThis, TContext, TFieldSerializer>>
 {
 public:
     using TRuntimeFieldDescriptor = NPhoenix::NDetail::TRuntimeFieldDescriptor<TThis, TContext>;
@@ -1063,36 +1054,21 @@ public:
         : Descriptor_(other.Descriptor_)
     { }
 
-    auto SinceVersion(auto /*version*/) &&
-    {
-        return std::move(*this);
-    }
-
-    auto BeforeVersion(auto /*version*/) &&
-    {
-        return std::move(*this);
-    }
-
-    auto InVersions(auto /*filter*/) &&
-    {
-        return std::move(*this);
-    }
-
     auto WhenMissing(TFieldMissingHandler<TThis, TContext> handler) &&
     {
         Descriptor_->MissingHandler = handler;
-        return std::move(*this);
+        return this->MoveThis();
     }
 
     auto KeepWhenMissing() &&
     {
-        return std::move(*this).WhenMissing([] (TThis* /*this_*/, TContext& /*context*/) { });
+        return this->MoveThis().WhenMissing([] (TThis* /*this_*/, TContext& /*context*/) { });
     }
 
     template <class TFieldSerializer_>
     auto Serializer() &&
     {
-        return TRuntimeFieldDescriptorBuilderRegistrar<Member, TThis, TContext, TFieldSerializer_>(std::move(*this));
+        return TRuntimeFieldDescriptorBuilderRegistrar<Member, TThis, TContext, TFieldSerializer_>(this->MoveThis());
     }
 
     void operator()() &&
@@ -1111,6 +1087,7 @@ private:
 
 template <class TThis, class TContext>
 class TRuntimeVirtualFieldDescriptorBuilderRegistrar
+    : public TFieldRegistrarBase<TRuntimeVirtualFieldDescriptorBuilderRegistrar<TThis, TContext>>
 {
 public:
     using TRuntimeFieldDescriptor = NPhoenix::NDetail::TRuntimeFieldDescriptor<TThis, TContext>;
@@ -1124,36 +1101,30 @@ public:
     auto SinceVersion(TVersion version) &&
     {
         MinVersion_ = version;
-        return *this;
+        return this->MoveThis();
     }
 
     auto BeforeVersion(TVersion version) &&
     {
         BeforeVersion_ = version;
-        return *this;
+        return this->MoveThis();
     }
 
     auto InVersions(TVersionFilter<TThis> filter) &&
     {
         VersionFilter_ = filter;
-        return *this;
+        return this->MoveThis();
     }
 
     auto WhenMissing(TFieldMissingHandler<TThis, TContext> handler) &&
     {
         Descriptor_->MissingHandler = handler;
-        return std::move(*this);
+        return this->MoveThis();
     }
 
     auto KeepWhenMissing() &&
     {
-        return std::move(*this).WhenMissing([] (TThis* /*this_*/, TContext& /*context*/) { });
-    }
-
-    template <class TFieldSerializer_>
-    auto Serializer() &&
-    {
-        return std::move(*this);
+        return this->MoveThis().WhenMissing([] (TThis* /*this_*/, TContext& /*context*/) { });
     }
 
     void operator()() &&

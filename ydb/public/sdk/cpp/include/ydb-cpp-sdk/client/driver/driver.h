@@ -20,6 +20,8 @@ namespace NYdb::inline Dev {
 
 class TGRpcConnectionsImpl;
 
+using TGrpcChannelCloseTimeout = TDuration;
+
 //! Represents configuration of YDB driver
 class TDriverConfig {
     friend class TDriver;
@@ -84,9 +86,9 @@ public:
     //! By default, long poll when ListEndpoints returns a snapshot hash, with a one-minute deadline.
     TDriverConfig& SetDiscoveryLongPolling(bool enabled, TDuration timeout = TDuration::Minutes(1));
 
-    //! Cancel outstanding RPCs and streams when their address has been absent from discovery
-    //! for this long. Zero cancels immediately. The default, TDuration::Max(), lets calls finish.
-    TDriverConfig& SetEndpointRemovalGracePeriod(TDuration timeout);
+    //! Close a discovered endpoint's channel and cancel its calls after the address has been
+    //! absent for this long. Zero closes immediately. The default is TDuration::Max().
+    TDriverConfig& SetGrpcChannelCloseTimeout(TGrpcChannelCloseTimeout timeout);
 
     //! Max number of requests in queue waiting for discovery if "Async" mode chosen
     //! default: 100

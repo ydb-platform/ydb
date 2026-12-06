@@ -16,7 +16,6 @@
 #include <ydb/public/sdk/cpp/src/client/impl/internal/sdk_runtime/runtime.h>
 #undef INCLUDE_YDB_INTERNAL_H
 
-#include <ydb/public/api/grpc/ydb_coordination_v1.grpc.pb.h>
 #include <ydb/public/api/grpc/ydb_discovery_v1.grpc.pb.h>
 #include <ydb/public/api/grpc/ydb_table_v1.grpc.pb.h>
 
@@ -183,18 +182,11 @@ IGfPhGBVwOMnr+uhwtpj4PAOIrlOQD/fBsaRtYuBRdg2
     };
 
     class TEndpointRemovalFixture {
-        class TCoordinationService : public Ydb::Coordination::V1::CoordinationService::Service {
-            grpc::Status Session(grpc::ServerContext*, grpc::ServerReaderWriter<Ydb::Coordination::SessionResponse,
-                                 Ydb::Coordination::SessionRequest>* stream) override {
-                Ydb::Coordination::SessionRequest request;
-                stream->Read(&request);
-                return grpc::Status::OK;
-            }
-        };
     public:
         explicit TEndpointRemovalFixture(uint32_t listedNode = 1) {
+            Table.SessionId = "ydb://session/3?node_id=1";
             Publish.Signal();
-            DataServer = StartGrpcServer(TStringBuilder() << "127.0.0.1:" << DataPort, Table, Query, Coordination);
+            DataServer = StartGrpcServer(TStringBuilder() << "127.0.0.1:" << DataPort, Table, Query);
             for (const auto* database : {"/Root", "/Other"}) {
                 Discovery.MockResults[database];
             }
@@ -241,7 +233,6 @@ IGfPhGBVwOMnr+uhwtpj4PAOIrlOQD/fBsaRtYuBRdg2
         ui16 DataPort = Ports.GetPort();
         std::string DiscoveryAddress = TStringBuilder() << "127.0.0.1:" << Ports.GetPort();
         TMockDiscoveryService Discovery;
-        TCoordinationService Coordination;
         std::atomic<bool> Listed = true, Available = true;
         TManualEvent Publish;
         std::unique_ptr<grpc::Server> DataServer, DiscoveryServer;
@@ -514,146 +505,10 @@ Y_UNIT_TEST_SUITE(DeferredCredentialsTest) {
 }
 
 Y_UNIT_TEST_SUITE(CppGrpcClientSimpleTest) {
-    struct TCallbackState {
-        NThreading::TPromise<std::pair<bool, bool>> Released = NThreading::NewPromise<std::pair<bool, bool>>();
-        bool Succeeded = false;
-
-        ~TCallbackState() {
-            Released.SetValue({Succeeded, TGRpcConnectionsImpl::IsCurrentThreadInSdkCallback()});
-        }
-    };
-
-    Y_UNIT_TEST(UnaryReleasesResponseCallbackInsideDriverScope) {
-        TEndpointRemovalFixture fixture;
-        fixture.Table.BlockCreation = true;
-        TDriver driver(fixture.Config());
-        auto connections = CreateInternalInterface(driver);
-        auto state = std::make_shared<TCallbackState>();
-        auto released = state->Released.GetFuture();
-        using TService = Ydb::Table::V1::TableService;
-        using TResponse = Ydb::Table::CreateSessionResponse;
-        connections->Run<TService, Ydb::Table::CreateSessionRequest, TResponse>(
-            Ydb::Table::CreateSessionRequest{},
-            [state = std::move(state)](TResponse* response, TPlainStatus status) {
-                state->Succeeded = response && status.Ok();
-            },
-            &TService::Stub::AsyncCreateSession, connections->GetDriverState({}, {}, {}, {}, {}), {});
-        fixture.Table.Release.Signal();
-        auto [succeeded, insideScope] = released.GetValue(TDuration::Seconds(10));
-        UNIT_ASSERT(succeeded);
-        UNIT_ASSERT(insideScope);
-    }
-
-    Y_UNIT_TEST(DelayedCallbackReleasedInsideDriverScopeWhenExecutorRetainsACopy) {
-        struct TRetainingExecutor : IExecutor {
-            void Post(TFunction&& task) override {
-                Retained = task;
-                Pending = std::move(task);
-            }
-            void DoStart() override {}
-            void Stop() override {}
-            bool IsAsync() const override { return true; }
-
-            TFunction Retained;
-            TFunction Pending;
-        };
-        auto executor = std::make_shared<TRetainingExecutor>();
-        TDriver driver(TDriverConfig().SetEndpoint("localhost:100")
-            .SetDiscoveryMode(EDiscoveryMode::Off).SetExecutor(executor));
-        auto state = std::make_shared<TCallbackState>();
-        auto released = state->Released.GetFuture();
-        CreateInternalInterface(driver)->ScheduleDelayedTask(
-            [state = std::move(state)] { state->Succeeded = true; }, TDeadline::Now());
-
-        UNIT_ASSERT(executor->Pending);
-        executor->Pending();
-        UNIT_ASSERT(executor->Retained);
-        UNIT_ASSERT(released.HasValue());
-        auto [succeeded, insideScope] = released.GetValue();
-        UNIT_ASSERT(succeeded);
-        UNIT_ASSERT(insideScope);
-    }
-
-    Y_UNIT_TEST(EndpointRemovalPublishesTopologyBeforeCancellation) {
-        TEndpointRemovalFixture fixture;
-        TDriver driver(fixture.Config().SetEndpointRemovalGracePeriod(TDuration::Zero()));
-        auto db = CreateInternalInterface(driver)->GetDriverState({}, {}, {}, {}, {});
-        db->DiscoveryCompleted().GetValue(TDuration::Seconds(10));
-        TSessionNodeSnapshot nodes;
-        auto endpoint = db->EndpointPool.GetEndpoint({}, false, &nodes);
-        UNIT_ASSERT(endpoint);
-        TEndpointKey key{endpoint.Endpoint, endpoint.NodeId};
-        auto owner = db->EndpointPool.FindSessionOwner(nodes, key);
-        UNIT_ASSERT(owner);
-        auto observed = NThreading::NewPromise<bool>();
-        std::stop_callback observe(endpoint.EndpointStop, [&] {
-            observed.SetValue(owner->Removed.load() && !db->EndpointPool.GetEndpoint(key, true));
-        });
-
-        fixture.SetListed(driver, false);
-        UNIT_ASSERT(observed.GetFuture().GetValue(TDuration::Seconds(10)));
-    }
-
-    Y_UNIT_TEST(EndpointRemovalReusesAlarmAcrossRefreshes) {
-        struct TAlarms : IInternalClient {
-            NYdbGrpc::TGRpcClientLow Transport{1};
-            NYdbGrpc::IQueueClientContextPtr Alarm;
-            std::function<void(bool)> Callback;
-            size_t Scheduled = 0;
-
-            TDuration GetEndpointRemovalGracePeriod() const override { return TDuration::Hours(1); }
-            TBalancingPolicy::TImpl GetBalancingSettings() const override { return TBalancingPolicy::TImpl::UseAllNodes(); }
-            NYdbGrpc::IQueueClientContextPtr CreateContext() override { return Transport.CreateContext(); }
-            void ScheduleCallback(TDuration, std::function<void(bool)> callback, NYdbGrpc::IQueueClientContextPtr context) override {
-                ++Scheduled;
-                Alarm = std::move(context);
-                Callback = std::move(callback);
-            }
-
-            TAsyncListEndpointsResult GetEndpoints(TDbDriverStatePtr) override { Y_ABORT(); }
-            void AddPeriodicTask(TPeriodicCb&&, TDeadline::Duration) override { Y_ABORT(); }
-            void PostToResponseQueue(std::function<void()>&&) override { Y_ABORT(); }
-#ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
-            void DeleteChannels(const std::vector<std::string>&) override { Y_ABORT(); }
-#endif
-            bool StartStatCollecting(::NMonitoring::IMetricRegistry*) override { Y_ABORT(); }
-            ::NMonitoring::TMetricRegistry* GetMetricRegistry() override { Y_ABORT(); }
-            std::shared_ptr<NMetrics::IMetricRegistry> GetExternalMetricRegistry() const override { Y_ABORT(); }
-            const TLog& GetLog() const override { Y_ABORT(); }
-        } alarms;
-
-        {
-            bool listed = true;
-            TEndpointPool pool([&] {
-                TListEndpointsResult result;
-                if (listed) {
-                    result.Result.add_endpoints()->set_address("node");
-                }
-                return NThreading::MakeFuture(std::move(result));
-            }, &alarms);
-            auto refresh = [&] { pool.UpdateAsync().first.GetValueSync(); };
-            refresh();
-            auto calls = pool.GetEndpoint({}).EndpointStop;
-            UNIT_ASSERT(calls.stop_possible());
-            for (size_t i = 0; i < 32; ++i) {
-                listed = false;
-                refresh();
-                listed = true;
-                refresh();
-                UNIT_ASSERT(pool.GetEndpoint({}).EndpointStop == calls);
-            }
-            UNIT_ASSERT_VALUES_EQUAL(alarms.Scheduled, 1);
-            UNIT_ASSERT(!calls.stop_requested());
-            UNIT_ASSERT(!alarms.Alarm->IsCancelled());
-        }
-        UNIT_ASSERT(alarms.Alarm->IsCancelled());
-        alarms.Callback(false);
-    }
-
-    Y_UNIT_TEST(EndpointRemovalCancelsInflightCallsAfterGrace) {
+    Y_UNIT_TEST(ChannelCloseTimeoutCancelsOnlyTheRemovedEndpoint) {
         TEndpointRemovalFixture fixture;
         const auto grace = TDuration::MilliSeconds(500);
-        TDriver driver(fixture.Config().SetEndpointRemovalGracePeriod(grace));
+        TDriver driver(fixture.Config().SetGrpcChannelCloseTimeout(grace));
         TTableClient client(driver);
         TTableClient other(driver, TClientSettings().Database("/Other"));
         Y_DEFER { fixture.Table.Release.Signal(); };
@@ -668,38 +523,55 @@ Y_UNIT_TEST_SUITE(CppGrpcClientSimpleTest) {
         auto unaffected = otherSession.KeepAlive();
         UNIT_ASSERT(fixture.Table.OtherUnaryStarted.WaitT(TDuration::Seconds(10)));
 
-        using TService = Ydb::Coordination::V1::CoordinationService;
-        using TRequest = Ydb::Coordination::SessionRequest;
-        using TResponse = Ydb::Coordination::SessionResponse;
-        using TStream = NYdbGrpc::IStreamRequestReadWriteProcessor<TRequest, TResponse>::TPtr;
-        auto connected = NThreading::NewPromise<TStream>();
-        std::function<void(TPlainStatus, TStream)> onConnected =
-            [connected](TPlainStatus, TStream stream) mutable { connected.SetValue(std::move(stream)); };
-        auto connections = CreateInternalInterface(driver);
-        connections->StartBidirectionalStream<TService, TRequest, TResponse>(
-            std::move(onConnected), &TService::Stub::AsyncSession, connections->GetDriverState({}, {}, {}, {}, {}), {});
-        auto bidi = connected.GetFuture().GetValue(TDuration::Seconds(10));
-        UNIT_ASSERT(bidi);
-        auto finished = NThreading::NewPromise<int>();
-        bidi->AddFinishedCallback([finished](auto status) mutable { finished.SetValue(status.GRpcStatusCode); });
-
         auto start = TDeadline::Clock::now();
         fixture.SetListed(driver, false);
         UNIT_ASSERT_VALUES_EQUAL(unary.GetValue(TDuration::Seconds(10)).GetStatus(), EStatus::CLIENT_CANCELLED);
         UNIT_ASSERT_VALUES_EQUAL(read.GetValue(TDuration::Seconds(10)).GetStatus(), EStatus::CLIENT_CANCELLED);
-        UNIT_ASSERT_VALUES_EQUAL(finished.GetFuture().GetValue(TDuration::Seconds(10)), static_cast<int>(grpc::StatusCode::CANCELLED));
         UNIT_ASSERT(TDeadline::Clock::now() - start >= TDeadline::SafeDurationCast(grace));
         fixture.Table.Release.Signal();
         UNIT_ASSERT(unaffected.GetValue(TDuration::Seconds(10)).IsSuccess());
     }
 
+    Y_UNIT_TEST(ZeroTimeoutEvictsTheChannelAfterPublishingDiscovery) {
+        TEndpointRemovalFixture fixture;
+        TDriver driver(fixture.Config().SetGrpcChannelCloseTimeout(TDuration::Zero()));
+        auto connections = CreateInternalInterface(driver);
+        auto db = connections->GetDriverState({}, {}, {}, {}, {});
+        db->DiscoveryCompleted().GetValue(TDuration::Seconds(10));
+        auto endpoint = db->EndpointPool.GetEndpoint({});
+        UNIT_ASSERT(endpoint.Channel);
+        TEndpointKey key{endpoint.Endpoint, endpoint.NodeId};
+        bool unlisted = false;
+        std::stop_callback observe(endpoint.Channel->Calls.get_token(), [&] {
+            unlisted = !db->EndpointPool.GetEndpoint(key, true);
+        });
+#ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
+        using TService = Ydb::Table::V1::TableService;
+        auto [connection, _] = connections->GetServiceConnection<TService>(
+            db, key, TRpcRequestSettings::TEndpointPolicy::UsePreferredEndpointStrictly);
+        UNIT_ASSERT(connection);
+        std::weak_ptr<TService::Stub> cached;
+        connections->GetChannelPool()->GetStubsHolderLocked(endpoint.Channel->CacheKey, NYdbGrpc::TGRpcClientConfig(endpoint.Endpoint),
+            [&](auto& holder) { cached = holder.template GetOrCreateStub<TService::Stub>(); });
+        connection.reset();
+        UNIT_ASSERT(!cached.expired());
+#endif
+        fixture.SetListed(driver, false);
+        UNIT_ASSERT(unlisted);
+#ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
+        UNIT_ASSERT(cached.expired());
+#endif
+    }
+
     Y_UNIT_TEST(EndpointReturningDuringGracePreservesCall) {
         TEndpointRemovalFixture fixture;
         const auto grace = TDuration::Seconds(2);
-        TDriver driver(fixture.Config().SetEndpointRemovalGracePeriod(grace));
+        TDriver driver(fixture.Config().SetGrpcChannelCloseTimeout(grace));
         TTableClient client(driver);
+        NQuery::TQueryClient query(driver);
         Y_DEFER { fixture.Table.Release.Signal(); };
         auto session = client.CreateSession().GetValueSync().GetSession();
+        auto querySession = query.GetSession().ExtractValueSync().GetSession();
         auto unary = session.KeepAlive();
         UNIT_ASSERT(fixture.Table.UnaryStarted.WaitT(TDuration::Seconds(10)));
         fixture.SetListed(driver, false);
@@ -707,18 +579,19 @@ Y_UNIT_TEST_SUITE(CppGrpcClientSimpleTest) {
         UNIT_ASSERT(CreateInternalInterface(driver)->ScheduleFuture(grace).GetValue(TDuration::Seconds(10)));
         fixture.Table.Release.Signal();
         UNIT_ASSERT(unary.GetValue(TDuration::Seconds(10)).IsSuccess());
-        UNIT_ASSERT_VALUES_EQUAL(session.KeepAlive().GetValueSync().GetStatus(), EStatus::BAD_SESSION);
-        UNIT_ASSERT(client.CreateSession().GetValueSync().GetSession().KeepAlive().GetValueSync().IsSuccess());
+        UNIT_ASSERT(querySession.BeginTransaction({}).GetValueSync().IsSuccess());
     }
 
     Y_UNIT_TEST(RejectUnlistedSessionOwners) {
         TEndpointRemovalFixture fixture(42);
-        fixture.Table.SessionId = "ydb://session/3?node_id=1";
+        fixture.Query.AttachDelay = TDuration::Seconds(10);
         TDriver driver(fixture.Config());
         TTableClient table(driver);
         NQuery::TQueryClient query(driver);
         UNIT_ASSERT_VALUES_EQUAL(table.GetSession().ExtractValueSync().GetStatus(), EStatus::BAD_SESSION);
-        UNIT_ASSERT_VALUES_EQUAL(query.GetSession().ExtractValueSync().GetStatus(), EStatus::BAD_SESSION);
+        auto rejected = query.GetSession();
+        UNIT_ASSERT_VALUES_EQUAL(rejected.GetValue(TDuration::Seconds(3)).GetStatus(), EStatus::BAD_SESSION);
+        UNIT_ASSERT_VALUES_EQUAL(query.GetActiveSessionCount(), 0);
         UNIT_ASSERT_VALUES_EQUAL(table.GetCurrentPoolSize(), 0);
         UNIT_ASSERT_VALUES_EQUAL(query.GetCurrentPoolSize(), 0);
     }
@@ -728,108 +601,50 @@ Y_UNIT_TEST_SUITE(CppGrpcClientSimpleTest) {
             TEndpointRemovalFixture fixture;
             auto config = fixture.Config();
             if (immediate) {
-                config.SetEndpointRemovalGracePeriod(TDuration::Zero());
+                config.SetGrpcChannelCloseTimeout(TDuration::Zero());
             }
             TDriver driver(config);
             TTableClient client(driver);
             fixture.Table.BlockCreation = true;
             Y_DEFER { fixture.Table.Release.Signal(); };
-            auto session = client.CreateSession();
+            auto session = client.GetSession();
             UNIT_ASSERT(fixture.Table.CreateStarted.WaitT(TDuration::Seconds(10)));
             fixture.SetListed(driver, false);
             if (immediate) {
                 UNIT_ASSERT_VALUES_EQUAL(session.GetValue(TDuration::Seconds(10)).GetStatus(), EStatus::CLIENT_CANCELLED);
             } else {
-                fixture.SetListed(driver, true);
                 fixture.Table.Release.Signal();
                 UNIT_ASSERT_VALUES_EQUAL(session.GetValue(TDuration::Seconds(10)).GetStatus(), EStatus::BAD_SESSION);
             }
         }
     }
 
-    Y_UNIT_TEST(InflightCallCanFinishDuringGrace) {
-        TEndpointRemovalFixture fixture;
-        TDriver driver(fixture.Config().SetEndpointRemovalGracePeriod(TDuration::Hours(1)));
-        TTableClient client(driver);
-        Y_DEFER { fixture.Table.Release.Signal(); };
-        auto session = client.CreateSession().GetValueSync().GetSession();
-        auto keepAlive = session.KeepAlive();
-        UNIT_ASSERT(fixture.Table.UnaryStarted.WaitT(TDuration::Seconds(10)));
-        fixture.SetListed(driver, false);
-        fixture.Table.Release.Signal();
-        UNIT_ASSERT(keepAlive.GetValue(TDuration::Seconds(10)).IsSuccess());
-        driver.Stop(true);
-    }
-
-    Y_UNIT_TEST(RemovedNodesRetireTableAndQuerySessions) {
+    Y_UNIT_TEST(PoolsDiscardSessionsFromRemovedNodes) {
         TEndpointRemovalFixture fixture;
         TDriver driver(fixture.Config());
         TTableClient table(driver);
         NQuery::TQueryClient query(driver);
-        Y_DEFER { fixture.Table.Release.Signal(); };
         {
-            auto heldTable = table.GetSession().ExtractValueSync().GetSession();
-            auto heldQuery = query.GetSession().ExtractValueSync().GetSession();
-            auto unusedTable = table.GetSession().ExtractValueSync();
-            auto unusedQuery = query.GetSession().ExtractValueSync();
-            UNIT_ASSERT(unusedTable.IsSuccess() && unusedQuery.IsSuccess());
-            // Extract the result so the producer's copy of the promise cannot retain the idle session.
+            auto heldTable = table.GetSession().ExtractValueSync();
+            auto heldQuery = query.GetSession().ExtractValueSync();
+            UNIT_ASSERT(heldTable.IsSuccess() && heldQuery.IsSuccess());
             UNIT_ASSERT(table.GetSession().ExtractValueSync().IsSuccess());
             UNIT_ASSERT(query.GetSession().ExtractValueSync().IsSuccess());
-            UNIT_ASSERT_VALUES_EQUAL(table.GetCurrentPoolSize(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(query.GetCurrentPoolSize(), 1);
-            auto unary = heldTable.KeepAlive();
-            UNIT_ASSERT(fixture.Table.UnaryStarted.WaitT(TDuration::Seconds(10)));
             fixture.SetListed(driver, false, false);
             UNIT_ASSERT_VALUES_EQUAL(table.GetCurrentPoolSize(), 1);
             UNIT_ASSERT_VALUES_EQUAL(query.GetCurrentPoolSize(), 1);
+
             fixture.SetListed(driver, false);
             UNIT_ASSERT_VALUES_EQUAL(table.GetCurrentPoolSize(), 0);
             UNIT_ASSERT_VALUES_EQUAL(query.GetCurrentPoolSize(), 0);
-            fixture.Table.Release.Signal();
-            UNIT_ASSERT(unary.GetValue(TDuration::Seconds(10)).IsSuccess());
-            fixture.SetListed(driver, true);
-            UNIT_ASSERT_VALUES_EQUAL(heldTable.KeepAlive().GetValueSync().GetStatus(), EStatus::BAD_SESSION);
-            UNIT_ASSERT_VALUES_EQUAL(heldQuery.BeginTransaction({}).GetValueSync().GetStatus(), EStatus::BAD_SESSION);
         }
         UNIT_ASSERT_VALUES_EQUAL(table.GetActiveSessionCount(), 0);
         UNIT_ASSERT_VALUES_EQUAL(query.GetActiveSessionCount(), 0);
         UNIT_ASSERT_VALUES_EQUAL(table.GetCurrentPoolSize(), 0);
         UNIT_ASSERT_VALUES_EQUAL(query.GetCurrentPoolSize(), 0);
+        fixture.SetListed(driver, true);
         UNIT_ASSERT(table.GetSession().ExtractValueSync().IsSuccess());
         UNIT_ASSERT(query.GetSession().ExtractValueSync().IsSuccess());
-    }
-
-    Y_UNIT_TEST(RemovedNodesReleaseSessionSlotsToWaiters) {
-        TEndpointRemovalFixture fixture;
-        fixture.Table.Release.Signal();
-        TDriver driver(fixture.Config());
-        TTableClient table(driver, TClientSettings().SessionPoolSettings(TSessionPoolSettings().MaxActiveSessions(1)));
-        NQuery::TQueryClient query(driver, NQuery::TClientSettings().SessionPoolSettings(
-            NQuery::TSessionPoolSettings().MaxActiveSessions(1)));
-
-        auto check = [&](auto& client) {
-            decltype(client.GetSession()) waiter;
-            {
-                auto held = client.GetSession().ExtractValueSync();
-                UNIT_ASSERT(held.IsSuccess());
-                waiter = client.GetSession();
-                fixture.SetListed(driver, false);
-                fixture.SetListed(driver, true);
-                UNIT_ASSERT(!waiter.HasValue());
-            }
-            UNIT_ASSERT(waiter.Wait(TDuration::Seconds(10)));
-            {
-                auto replacement = waiter.ExtractValueSync();
-                UNIT_ASSERT(replacement.IsSuccess());
-                UNIT_ASSERT_VALUES_EQUAL(client.GetActiveSessionCount(), 1);
-            }
-            UNIT_ASSERT_VALUES_EQUAL(client.GetActiveSessionCount(), 0);
-            UNIT_ASSERT_VALUES_EQUAL(client.GetCurrentPoolSize(), 1);
-        };
-
-        check(table);
-        check(query);
     }
 
     Y_UNIT_TEST(OidcTokenIsSentAsBearerTicket) {

@@ -5,29 +5,18 @@
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/library/time/time.h>
 
-#include <utility>
-
 namespace NYdb::inline Dev {
 
-struct TRpcEndpointSettings {
+struct TRpcRequestSettings {
+    std::string TraceId;
+    std::string RequestType;
+    std::vector<std::pair<std::string, std::string>> Header;
     TEndpointKey PreferredEndpoint = {};
-    std::shared_ptr<const TSessionNode> SessionNode;
-    std::shared_ptr<TSessionNodeSnapshot> CreateSessionNodes;
     enum class TEndpointPolicy {
         UsePreferredEndpointOptionally, // Try to use the preferred endpoint
         UsePreferredEndpointStrictly,   // Use only the preferred endpoint
         UseDiscoveryEndpoint            // Use single discovery endpoint
     } EndpointPolicy = TEndpointPolicy::UsePreferredEndpointOptionally;
-
-    const char* GetSessionError() const {
-        return SessionNode && SessionNode->Removed.load() ? "Session owner is absent from discovery" : nullptr;
-    }
-};
-
-struct TRpcRequestSettings : TRpcEndpointSettings {
-    std::string TraceId;
-    std::string RequestType;
-    std::vector<std::pair<std::string, std::string>> Header;
     bool UseAuth = true;
     bool IncludeObservabilityInBuildInfo = false;
     bool DiscoveryLongPoll = false;
@@ -55,19 +44,6 @@ struct TRpcRequestSettings : TRpcEndpointSettings {
             Deadline = std::min(Deadline, *deadline);
         }
         return *this;
-    }
-
-    template <class TSettings, class TSession>
-    static TRpcRequestSettings ForSession(const TSettings& settings, const TSession& session, const TEndpointKey& endpoint) {
-        auto rpc = Make(settings, endpoint);
-        rpc.SessionNode = session.GetOwnerNode();
-        rpc.TryUpdateDeadline(session.PropagatedDeadline_);
-        return rpc;
-    }
-
-    template <class TSettings, class TSession>
-    static TRpcRequestSettings ForSession(const TSettings& settings, const TSession& session) {
-        return ForSession(settings, session, session.GetEndpointKey());
     }
 };
 

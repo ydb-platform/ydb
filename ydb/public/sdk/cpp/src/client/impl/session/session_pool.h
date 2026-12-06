@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <exception>
-#include <mutex>
 #include <optional>
 
 namespace NYdb::inline Dev {
@@ -17,9 +16,8 @@ namespace NSessionPool {
 class IGetSessionCtx : private TNonCopyable {
 public:
     virtual ~IGetSessionCtx() = default;
-    // Transfer ownership to ctx
-    virtual void ReplySessionToUser(TKqpSessionCommon* session) = 0;
-    virtual void ReplyError(TStatus status) = 0;
+    // Takes ownership of the session on successful checkout.
+    virtual void Reply(TStatus status, TKqpSessionCommon* session = nullptr) = 0;
     virtual void ReplyNewSession() = 0;
     virtual TDeadline GetDeadline() const = 0;
 };
@@ -64,6 +62,7 @@ struct TSessionCloseCommand {
 };
 
 namespace NSessionCloseCommands {
+inline const TSessionCloseCommand NodeRemoved{"node_removed", &TKqpSessionCommon::MarkBroken};
 inline const TSessionCloseCommand PoolIdleTimeout{"pool_idle_timeout", &TKqpSessionCommon::MarkBroken};
 inline const TSessionCloseCommand PoolGracefulShutdown{"pool_graceful_shutdown", &TKqpSessionCommon::MarkBroken};
 inline const TSessionCloseCommand ClientTimeout{"client_timeout", &TKqpSessionCommon::MarkBroken};
@@ -71,7 +70,6 @@ inline const TSessionCloseCommand ClientCancelled{"client_cancelled", &TKqpSessi
 inline const TSessionCloseCommand AttachClosed{"attach_closed", &TKqpSessionCommon::MarkBroken};
 inline const TSessionCloseCommand TransportError{"transport_error", &TKqpSessionCommon::MarkBroken};
 inline const TSessionCloseCommand NodeShutdown{"node_shutdown", &TKqpSessionCommon::MarkAsClosing};
-inline const TSessionCloseCommand NodeRemoved{"node_removed", &TKqpSessionCommon::MarkBroken};
 inline const TSessionCloseCommand SessionShutdown{"session_shutdown", &TKqpSessionCommon::MarkAsClosing};
 inline const TSessionCloseCommand BadSession{"bad_session", &TKqpSessionCommon::MarkBroken};
 inline const TSessionCloseCommand SessionBusy{"session_busy", &TKqpSessionCommon::MarkBroken};
@@ -130,27 +128,14 @@ NThreading::TFuture<TResponse> InjectSessionStatusInterception(
     return promise.GetFuture();
 }
 
-class TSessionPool : public IServerCloseHandler {
-private:
-    class TWaitersQueue {
-    public:
-        TWaitersQueue(std::uint32_t maxQueueSize);
-
-        std::optional<TDeadline> TryPush(std::unique_ptr<IGetSessionCtx>& ctx);
-        std::unique_ptr<IGetSessionCtx> TryGet();
-        void GetOld(TDeadline deadline, std::vector<std::unique_ptr<IGetSessionCtx>>& oldWaiters);
-        std::uint32_t Size() const;
-
-    private:
-        const std::uint32_t MaxQueueSize_;
-        std::multimap<TDeadline, std::unique_ptr<IGetSessionCtx>> Waiters_;
-    };
+class TSessionPool : public IServerCloseHandler, private INodeRemovalObserver {
 public:
     using TKeepAliveCmd = std::function<void(TKqpSessionCommon* s)>;
+    using TDeletePredicate = std::function<bool(TKqpSessionCommon* s, size_t sessionsCount)>;
     TSessionPool(std::uint32_t maxActiveSessions, std::uint32_t minPoolSize = 0);
 
-    // A queued request returns the deadline at which the caller should clear expired waiters.
-    [[nodiscard]] std::optional<TDeadline> GetSession(std::unique_ptr<IGetSessionCtx> ctx);
+    // A queued request returns the deadline for clearing expired waiters.
+    std::optional<TDeadline> GetSession(std::unique_ptr<IGetSessionCtx> ctx);
 
     template <typename TContext, typename TClient, typename TSettings, typename TConnections>
     auto GetSession(std::shared_ptr<TClient> client, const TSettings& settings, TConnections& connections) {
@@ -163,40 +148,60 @@ public:
         return future;
     }
 
+    // Returns true if session returned to pool successfully
     bool ReturnSession(TKqpSessionCommon* impl);
+
     void OnSessionDeleted(TKqpSessionCommon& session);
+    void OnSessionCreationFailed() { ReleaseSessionSlot(true, true); }
+    std::optional<TStatus> CheckSessionOwner(const TEndpointKey& owner, std::uint64_t reportedNodeId) const;
+    using TDisposeIdleSession = std::function<void(TKqpSessionCommon*)>;
+    void ObserveSessionOwners(TEndpointElectorSafe& endpoints, std::shared_ptr<ISessionClient> client,
+        TDisposeIdleSession dispose = std::default_delete<TKqpSessionCommon>());
+    template <typename TSessionImpl, typename TResult, typename TMakeEmpty>
+    void ValidateForCheckout(TResult& result, TMakeEmpty makeEmpty) {
+        if (Endpoints_ && result.IsSuccess()) {
+            auto& session = TSessionImpl::Get(result);
+            if (auto failure = CheckSessionOwner(session.GetEndpointKey(), session.GetPoolOwnerNodeId())) {
+                NSessionCloseCommands::NodeRemoved.Execute(session, Client_);
+                result = TResult(std::move(*failure), makeEmpty());
+            }
+        }
+    }
 
     void ClearOldWaiters();
-    void RemoveSessionsOnMissingNodes(std::shared_ptr<ISessionClient> client);
 
-    TPeriodicCb CreatePeriodicTask(std::weak_ptr<ISessionClient> weakClient, TKeepAliveCmd&& cmd, TDuration closeIdleThreshold);
+    TPeriodicCb CreatePeriodicTask(std::weak_ptr<ISessionClient> weakClient, TKeepAliveCmd&& cmd, TDeletePredicate&& predicate);
     std::int64_t GetActiveSessions() const;
     std::int64_t GetActiveSessionsLimit() const;
     std::int64_t GetCurrentPoolSize() const;
 
-    using TIdleSessions = std::multimap<TInstant, std::unique_ptr<TKqpSessionCommon>>;
-    TIdleSessions Drain(bool close = true);
+    void Drain(std::function<bool(std::unique_ptr<TKqpSessionCommon>&&)> cb, bool close);
     void SetStatCollector(NSdkStats::TStatCollector::TSessionPoolStatCollector collector);
 
     void RecordConnectionCreateTime(double seconds);
     void RecordSessionClosed(std::string_view reason);
 
-    std::unique_ptr<TKqpSessionCommon> TakeClosedSession(const TKqpSessionCommon*) override;
+    void OnCloseSession(const TKqpSessionCommon*, std::shared_ptr<ISessionClient>,
+        std::string_view) override;
 
 private:
-    std::optional<TDeadline> GetSession(std::unique_ptr<IGetSessionCtx> ctx, std::unique_lock<std::mutex> guard, bool slotReserved);
-    void DecrementActiveCounterUnsafe();
-    void IncrementActiveCounterUnsafe();
-    void UpdateStats(std::unique_lock<std::mutex> guard, bool changed = true);
+    bool IsOwnerPresent(const TKqpSessionCommon& session) const;
+    void OnNodesRemoved() override;
+    void ReleaseSessionSlot(bool active, bool owned);
+    std::unique_ptr<TKqpSessionCommon> TakeIdleSession();
+    std::unique_ptr<IGetSessionCtx> TakeWaiter();
+    void TakeExpiredWaiters(TDeadline deadline, std::vector<std::unique_ptr<IGetSessionCtx>>& expired);
+    void UpdateStats();
+    static void ReplySessionToUser(TKqpSessionCommon* session, std::unique_ptr<IGetSessionCtx> ctx);
 
     mutable std::mutex Mtx_;
     bool Closed_;
-    bool CollectPoolSizes_ = false;
-    bool PublishingStats_ = false;
-    bool UnpublishedIdleRemoval_ = false;
+    TEndpointElectorSafe* Endpoints_ = nullptr;
+    ISessionClient* Client_ = nullptr;
+    TDisposeIdleSession DisposeIdleSession_;
 
-    TIdleSessions Sessions_;
-    TWaitersQueue WaitersQueue_;
+    std::multimap<TInstant, std::unique_ptr<TKqpSessionCommon>> Sessions_;
+    std::multimap<TDeadline, std::unique_ptr<IGetSessionCtx>> Waiters_;
 
     std::int64_t ActiveSessions_;
     const std::uint32_t MaxActiveSessions_;

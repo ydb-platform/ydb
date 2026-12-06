@@ -7,7 +7,6 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/resources/ydb_resources.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/operation/operation.h>
 
-#include <util/generic/scope.h>
 #include <util/random/random.h>
 
 #include <algorithm>
@@ -105,117 +104,110 @@ const TSessionCloseCommand* FromStatus(const TStatus& status) {
 
 } // namespace NSessionCloseCommands
 
-TSessionPool::TWaitersQueue::TWaitersQueue(std::uint32_t maxQueueSize)
-    : MaxQueueSize_(maxQueueSize)
-{
+std::unique_ptr<IGetSessionCtx> TSessionPool::TakeWaiter() {
+    return Waiters_.empty() ? nullptr : std::move(Waiters_.extract(Waiters_.begin()).mapped());
 }
 
-std::optional<TDeadline> TSessionPool::TWaitersQueue::TryPush(std::unique_ptr<IGetSessionCtx>& p) {
-    if (Waiters_.size() < MaxQueueSize_) {
-        auto it = Waiters_.insert(std::make_pair(p->GetDeadline(), std::move(p)));
-        return it->first;
-    }
-    return {};
-}
-
-std::unique_ptr<IGetSessionCtx> TSessionPool::TWaitersQueue::TryGet() {
-    if (Waiters_.empty()) {
-        return {};
-    }
-    auto it = Waiters_.begin();
-    auto result = std::move(it->second);
-    Waiters_.erase(it);
-    return result;
-}
-
-void TSessionPool::TWaitersQueue::GetOld(TDeadline deadline, std::vector<std::unique_ptr<IGetSessionCtx>>& oldWaiters) {
-    auto it = Waiters_.begin();
-    while (it != Waiters_.end()) {
-        if (deadline < it->first) {
-            break;
-        }
-
-        oldWaiters.emplace_back(std::move(it->second));
-
-        Waiters_.erase(it++);
+void TSessionPool::TakeExpiredWaiters(TDeadline deadline, std::vector<std::unique_ptr<IGetSessionCtx>>& expired) {
+    while (!Waiters_.empty() && Waiters_.begin()->first <= deadline) {
+        expired.push_back(TakeWaiter());
     }
 }
-
-std::uint32_t TSessionPool::TWaitersQueue::Size() const {
-    return Waiters_.size(); 
-}
-
 
 TSessionPool::TSessionPool(std::uint32_t maxActiveSessions, std::uint32_t minPoolSize)
     : Closed_(false)
-    , WaitersQueue_(maxActiveSessions * 10)
     , ActiveSessions_(0)
     , MaxActiveSessions_(maxActiveSessions)
     , MinPoolSize_(minPoolSize)
 {}
 
-std::optional<TDeadline> TSessionPool::GetSession(std::unique_ptr<IGetSessionCtx> ctx) {
-    return GetSession(std::move(ctx), std::unique_lock(Mtx_), /*slotReserved=*/false);
+static void CloseAndDeleteSession(std::unique_ptr<TKqpSessionCommon>&& impl,
+                                  std::shared_ptr<ISessionClient> client) {
+    auto deleter = TKqpSessionCommon::GetSmartDeleter(client);
+    TKqpSessionCommon* p = impl.release();
+    p->MarkBroken();
+    deleter(p);
 }
 
-std::optional<TDeadline> TSessionPool::GetSession(std::unique_ptr<IGetSessionCtx> ctx, std::unique_lock<std::mutex> guard, bool slotReserved)
+void TSessionPool::ReplySessionToUser(
+    TKqpSessionCommon* session,
+    std::unique_ptr<IGetSessionCtx> ctx)
 {
-    if (!slotReserved) {
-        if (MaxActiveSessions_ && ActiveSessions_ >= MaxActiveSessions_) {
-            auto deadline = WaitersQueue_.TryPush(ctx);
-            UpdateStats(std::move(guard), deadline.has_value());
-            if (deadline) {
-                ExternalStatCollector_.IncPendingRequests();
-            } else {
-                FakeSessionsCounter_.Inc();
-                ctx->ReplyError(CLIENT_RESOURCE_EXHAUSTED_ACTIVE_SESSION_LIMIT);
-            }
-            return deadline;
+    if (!session) {
+        ctx->ReplyNewSession();
+        return;
+    }
+    Y_ABORT_UNLESS(session->GetState() == TKqpSessionCommon::S_IDLE);
+    Y_ABORT_UNLESS(session->MarkActive());
+    session->SetNeedUpdateActiveCounter(true);
+    ctx->Reply(TStatus(TPlainStatus()), session);
+}
+
+std::unique_ptr<TKqpSessionCommon> TSessionPool::TakeIdleSession() {
+    if (Sessions_.empty()) {
+        return {};
+    }
+    auto session = std::move(Sessions_.extract(std::prev(Sessions_.end())).mapped());
+    session->UpdateServerCloseHandler(nullptr);
+    return session;
+}
+
+std::optional<TDeadline> TSessionPool::GetSession(std::unique_ptr<IGetSessionCtx> ctx) {
+    std::unique_lock guard(Mtx_);
+    if (MaxActiveSessions_ && ActiveSessions_ >= MaxActiveSessions_) {
+        if (Waiters_.size() >= size_t{MaxActiveSessions_} * 10) {
+            guard.unlock();
+            FakeSessionsCounter_.Inc();
+            ctx->Reply(CLIENT_RESOURCE_EXHAUSTED_ACTIVE_SESSION_LIMIT);
+            return {};
         }
-        IncrementActiveCounterUnsafe();
+        const auto deadline = ctx->GetDeadline();
+        Waiters_.emplace(deadline, std::move(ctx));
+        UpdateStats();
+        guard.unlock();
+        ExternalStatCollector_.IncPendingRequests();
+        return deadline;
     }
 
-    auto eligible = Sessions_.rbegin();
-    while (eligible != Sessions_.rend() && !eligible->second->TrySetPoolState(TKqpSessionCommon::S_ACTIVE)) {
-        ++eligible;
-    }
-    std::unique_ptr<TKqpSessionCommon> session;
-    if (eligible != Sessions_.rend()) {
-        session = std::move(Sessions_.extract(std::prev(eligible.base())).mapped());
-        session->UpdateServerCloseHandler(nullptr);
-    }
-    UpdateStats(std::move(guard));
-    if (session) {
-        ctx->ReplySessionToUser(session.release());
-    } else {
-        ctx->ReplyNewSession();
-    }
+    ++ActiveSessions_;
+    auto session = TakeIdleSession();
+    UpdateStats();
+    guard.unlock();
+    ReplySessionToUser(session.release(), std::move(ctx));
     return {};
 }
 
 void TSessionPool::OnSessionDeleted(TKqpSessionCommon& session) {
     const bool active = session.NeedUpdateActiveCounter();
-    if (!active && (!session.IsOwnedBySessionPool() || session.IsOwnerRemoved())) {
-        return;
+    const bool owned = session.IsOwnedBySessionPool();
+    if (active || (owned && IsOwnerPresent(session))) {
+        ReleaseSessionSlot(active, owned);
     }
+}
+
+void TSessionPool::ReleaseSessionSlot(bool active, bool owned) {
+    std::unique_ptr<TKqpSessionCommon> replacement;
     std::unique_ptr<IGetSessionCtx> getSessionCtx;
     {
-        std::unique_lock guard(Mtx_);
-        if (!Closed_ && session.IsOwnedBySessionPool()) {
-            getSessionCtx = WaitersQueue_.TryGet();
+        std::lock_guard guard(Mtx_);
+        if (!Closed_ && owned) {
+            getSessionCtx = TakeWaiter();
         }
-        if (active && getSessionCtx) {
-            session.SetNeedUpdateActiveCounter(false);
-            GetSession(std::move(getSessionCtx), std::move(guard), /*slotReserved=*/true);
+        if (!getSessionCtx) {
+            if (active) {
+                Y_ABORT_UNLESS(ActiveSessions_);
+                --ActiveSessions_;
+                UpdateStats();
+            }
             return;
         }
         if (active) {
-            DecrementActiveCounterUnsafe();
+            replacement = TakeIdleSession();
         }
-        UpdateStats(std::move(guard));
+        UpdateStats();
     }
 
-    if (getSessionCtx) {
+    if (!active) {
         // Session was IDLE. It means session has been closed during
         // keep-alive activity inside session pool. In this case
         // we must not touch ActiveSession counter.
@@ -226,21 +218,83 @@ void TSessionPool::OnSessionDeleted(TKqpSessionCommon& session) {
         // The above mentioned conditions is quite rare so
         // we can just return an error. In this case uplevel code should
         // start retry.
-        getSessionCtx->ReplyError(CLIENT_RESOURCE_EXHAUSTED_ACTIVE_SESSION_LIMIT);
+        getSessionCtx->Reply(CLIENT_RESOURCE_EXHAUSTED_ACTIVE_SESSION_LIMIT);
+        return;
     }
+
+    ReplySessionToUser(replacement.release(), std::move(getSessionCtx));
 }
 
 void TSessionPool::ClearOldWaiters() {
-    std::unique_lock guard(Mtx_);
-
     std::vector<std::unique_ptr<IGetSessionCtx>> oldWaiters;
-    WaitersQueue_.GetOld(TDeadline::Now(), oldWaiters);
-    UpdateStats(std::move(guard), !oldWaiters.empty());
+    {
+        std::lock_guard guard(Mtx_);
+        TakeExpiredWaiters(TDeadline::Now(), oldWaiters);
+        if (!oldWaiters.empty()) {
+            UpdateStats();
+        }
+    }
 
     for (auto& waiter : oldWaiters) {
         FakeSessionsCounter_.Inc();
         ExternalStatCollector_.IncConnectionTimeouts();
-        waiter->ReplyError(CLIENT_RESOURCE_EXHAUSTED_ACTIVE_SESSION_LIMIT);
+        waiter->Reply(CLIENT_RESOURCE_EXHAUSTED_ACTIVE_SESSION_LIMIT);
+    }
+}
+
+void TSessionPool::ObserveSessionOwners(TEndpointElectorSafe& endpoints, std::shared_ptr<ISessionClient> client,
+    TDisposeIdleSession dispose) {
+    DisposeIdleSession_ = std::move(dispose);
+    Endpoints_ = &endpoints;
+    Client_ = client.get();
+    // Discovery holds the owning client alive while calling its pool.
+    endpoints.ObserveNodeRemoval(std::shared_ptr<INodeRemovalObserver>(std::move(client), this));
+}
+
+bool TSessionPool::IsOwnerPresent(const TKqpSessionCommon& session) const {
+    return !Endpoints_ || Endpoints_->IsSessionOwnerPresent(session.GetEndpointKey(), session.GetPoolOwnerNodeId());
+}
+
+std::optional<TStatus> TSessionPool::CheckSessionOwner(const TEndpointKey& owner, std::uint64_t reportedNodeId) const {
+    if (!Endpoints_ || Endpoints_->IsSessionOwnerPresent(owner, reportedNodeId)) {
+        return {};
+    }
+    return TStatus(TPlainStatus(EStatus::BAD_SESSION, "Session owner is absent from discovery"));
+}
+
+void TSessionPool::OnNodesRemoved() {
+    decltype(Sessions_) removed;
+    {
+        std::unique_lock guard(Mtx_);
+        for (auto it = Sessions_.begin(); it != Sessions_.end();) {
+            if (IsOwnerPresent(*it->second)) {
+                ++it;
+            } else {
+                it->second->UpdateServerCloseHandler(nullptr);
+                removed.insert(removed.end(), Sessions_.extract(it++));
+            }
+        }
+        if (removed.empty()) {
+            return;
+        }
+        InPoolSessionsCounter_.Apply(Sessions_.size());
+        if (ExternalStatCollector_.HasExternalRegistry()) {
+            // A metric callback may reenter the pool and change its counts.
+            for (int pass = 0; pass < 2; ++pass) {
+                const auto idle = Sessions_.size();
+                const auto active = ActiveSessions_;
+                guard.unlock();
+                ExternalStatCollector_.UpdateConnectionCount(idle, active);
+                guard.lock();
+                if (idle == Sessions_.size() && active == ActiveSessions_) {
+                    break;
+                }
+            }
+        }
+    }
+    for (auto& [_, session] : removed) {
+        NSessionCloseCommands::NodeRemoved.Execute(*session, Client_);
+        DisposeIdleSession_(session.release());
     }
 }
 
@@ -254,94 +308,74 @@ bool TSessionPool::ReturnSession(TKqpSessionCommon* impl) {
 
         // Register before checking eligibility so shutdown cannot miss the pool.
         impl->UpdateServerCloseHandler(this);
-        const bool active = impl->NeedUpdateActiveCounter();
-        const bool handoff = WaitersQueue_.Size() && (active || ActiveSessions_ < MaxActiveSessions_);
-        if (!impl->TrySetPoolState(handoff ? TKqpSessionCommon::S_ACTIVE : TKqpSessionCommon::S_IDLE)) {
+        const bool present = IsOwnerPresent(*impl);
+        bool active;
+        if (!present || !impl->TryReturnToPool(active)) {
             impl->UpdateServerCloseHandler(nullptr);
+            guard.unlock();
+            if (!present) {
+                NSessionCloseCommands::NodeRemoved.Execute(*impl, Client_);
+            }
             return false;
         }
 
-        if (handoff) {
+        if (auto maybeCtx = (active || ActiveSessions_ < MaxActiveSessions_) ? TakeWaiter() : nullptr) {
             impl->UpdateServerCloseHandler(nullptr);
-            getSessionCtx = WaitersQueue_.TryGet();
+            getSessionCtx = std::move(maybeCtx);
             if (!active)
-                IncrementActiveCounterUnsafe();
+                ++ActiveSessions_;
         } else {
             Sessions_.emplace(std::make_pair(
                 impl->GetTimeToTouchFast(),
                 impl));
 
             if (active) {
-                DecrementActiveCounterUnsafe();
+                Y_ABORT_UNLESS(ActiveSessions_);
+                --ActiveSessions_;
             }
         }
-        UpdateStats(std::move(guard));
+        UpdateStats();
     }
 
     if (getSessionCtx) {
-        getSessionCtx->ReplySessionToUser(impl);
+        ReplySessionToUser(impl, std::move(getSessionCtx));
     }
 
     return true;
 }
 
-void TSessionPool::DecrementActiveCounterUnsafe() {
-    Y_ABORT_UNLESS(ActiveSessions_);
-    ActiveSessions_--;
-}
-
-void TSessionPool::IncrementActiveCounterUnsafe() {
-    ActiveSessions_++;
-}
-
-void TSessionPool::RemoveSessionsOnMissingNodes(std::shared_ptr<ISessionClient> client) {
-    for (auto& [_, session] : Drain(false)) {
-        NSessionCloseCommands::NodeRemoved.Execute(*session, client.get());
-        client->DeleteSession(session.release());
-    }
-}
-
-TSessionPool::TIdleSessions TSessionPool::Drain(bool close) {
-    TIdleSessions sessions;
+void TSessionPool::Drain(std::function<bool(std::unique_ptr<TKqpSessionCommon>&&)> cb, bool close) {
     std::vector<std::unique_ptr<IGetSessionCtx>> waitersToReplyError;
     {
-        std::unique_lock guard(Mtx_);
-        if (close) {
-            Closed_ = true;
-            sessions.swap(Sessions_);
-        } else {
-            for (auto it = Sessions_.begin(); it != Sessions_.end();) {
-                if (it->second->IsOwnerRemoved()) {
-                    sessions.insert(sessions.end(), Sessions_.extract(it++));
-                } else {
-                    ++it;
-                }
-            }
-        }
-        for (auto& entry : sessions) {
-            entry.second->UpdateServerCloseHandler(nullptr);
+        std::lock_guard guard(Mtx_);
+        Closed_ = close;
+        for (auto it = Sessions_.begin(); it != Sessions_.end();) {
+            it->second->UpdateServerCloseHandler(nullptr);
+            const bool cont = cb(std::move(it->second));
+            it = Sessions_.erase(it);
+            if (!cont)
+                break;
         }
         if (close) {
             // Collect all pending waiters to reply with error outside the lock.
             // When the pool is permanently closed, all pending session requests
             // must be rejected to avoid them waiting indefinitely.
-            while (auto waiter = WaitersQueue_.TryGet()) {
+            while (auto waiter = TakeWaiter()) {
                 waitersToReplyError.push_back(std::move(waiter));
             }
         }
-        UpdateStats(std::move(guard), close || !sessions.empty() || UnpublishedIdleRemoval_);
+        UpdateStats();
     }
     for (auto& waiter : waitersToReplyError) {
         FakeSessionsCounter_.Inc();
-        waiter->ReplyError(CLIENT_RESOURCE_EXHAUSTED_ACTIVE_SESSION_LIMIT);
+        waiter->Reply(CLIENT_RESOURCE_EXHAUSTED_ACTIVE_SESSION_LIMIT);
     }
-    return sessions;
 }
 
 TPeriodicCb TSessionPool::CreatePeriodicTask(std::weak_ptr<ISessionClient> weakClient,
-    TKeepAliveCmd&& cmd, TDuration closeIdleThreshold)
+    TKeepAliveCmd&& cmd, TDeletePredicate&& deletePredicate)
 {
-    auto periodicCb = [this, weakClient, cmd=std::move(cmd), closeIdleThreshold](NYdb::NIssue::TIssues&&, EStatus status) {
+    auto periodicCb = [this, weakClient, cmd=std::move(cmd), deletePredicate=std::move(deletePredicate)](NYdb::NIssue::TIssues&&, EStatus status) {
         if (status != EStatus::SUCCESS) {
             return false;
         }
@@ -362,7 +396,7 @@ TPeriodicCb TSessionPool::CreatePeriodicTask(std::weak_ptr<ISessionClient> weakC
             const auto now = TDeadline::Now();
             const auto nowUtil = TInstant::Now();
             {
-                std::unique_lock guard(Mtx_);
+                std::lock_guard guard(Mtx_);
                 {
                     auto& sessions = Sessions_;
 
@@ -372,8 +406,7 @@ TPeriodicCb TSessionPool::CreatePeriodicTask(std::weak_ptr<ISessionClient> weakC
                             break;
                         }
 
-                        const auto idleTime = it->second->GetTimeToTouchFast() - it->second->GetTimeInPastFast();
-                        if (idleTime >= closeIdleThreshold && sessions.size() > MinPoolSize_) {
+                        if (deletePredicate(it->second.get(), sessions.size())) {
                             it->second->UpdateServerCloseHandler(nullptr);
                             sessionsToDelete.emplace_back(std::move(it->second));
                             sessions.erase(it++);
@@ -387,26 +420,30 @@ TPeriodicCb TSessionPool::CreatePeriodicTask(std::weak_ptr<ISessionClient> weakC
                     }
                 }
 
-                WaitersQueue_.GetOld(now, waitersToReplyError);
+                TakeExpiredWaiters(now, waitersToReplyError);
 
-                UpdateStats(std::move(guard));
+                UpdateStats();
             }
 
-            for (auto& session : sessionsToTouch) {
-                Y_ABORT_UNLESS(session->GetState() == TKqpSessionCommon::S_IDLE);
-                cmd(session.release());
+            for (auto& sessionImpl : sessionsToTouch) {
+                if (sessionImpl) {
+                    Y_ABORT_UNLESS(sessionImpl->GetState() == TKqpSessionCommon::S_IDLE);
+                    cmd(sessionImpl.release());
+                }
             }
 
-            for (auto& session : sessionsToDelete) {
-                Y_ABORT_UNLESS(session->GetState() == TKqpSessionCommon::S_IDLE);
-                NSessionCloseCommands::PoolIdleTimeout.Execute(*session, strongClient.get());
-                strongClient->DeleteSession(session.release());
+            for (auto& sessionImpl : sessionsToDelete) {
+                if (sessionImpl) {
+                    Y_ABORT_UNLESS(sessionImpl->GetState() == TKqpSessionCommon::S_IDLE);
+                    NSessionCloseCommands::PoolIdleTimeout.Execute(*sessionImpl, strongClient.get());
+                    CloseAndDeleteSession(std::move(sessionImpl), strongClient);
+                }
             }
 
             for (auto& waiter : waitersToReplyError) {
                 FakeSessionsCounter_.Inc();
                 ExternalStatCollector_.IncConnectionTimeouts();
-                waiter->ReplyError(CLIENT_RESOURCE_EXHAUSTED_ACTIVE_SESSION_LIMIT);
+                waiter->Reply(CLIENT_RESOURCE_EXHAUSTED_ACTIVE_SESSION_LIMIT);
             }
         }
 
@@ -429,43 +466,53 @@ std::int64_t TSessionPool::GetCurrentPoolSize() const {
     return Sessions_.size();
 }
 
-std::unique_ptr<TKqpSessionCommon> TSessionPool::TakeClosedSession(const TKqpSessionCommon* s) {
+void TSessionPool::OnCloseSession(const TKqpSessionCommon* s, std::shared_ptr<ISessionClient> client,
+    std::string_view reason) {
     std::unique_ptr<TKqpSessionCommon> session;
     {
         std::lock_guard guard(Mtx_);
         const auto timeToTouch = s->GetTimeToTouchFast();
-        auto it = Sessions_.lower_bound(timeToTouch);
+        const auto id = s->GetId();
+        auto it = Sessions_.find(timeToTouch);
         // Sessions_ is multimap of sessions sorted by scheduled time to run periodic task
         // Scan sessions with same scheduled time to find needed one. In most cases only one session here
         while (it != Sessions_.end() && it->first == timeToTouch) {
-            if (s != it->second.get()) {
+            if (id != it->second->GetId()) {
                 it++;
                 continue;
             }
             session = std::move(it->second);
             Sessions_.erase(it);
-            UnpublishedIdleRemoval_ = CollectPoolSizes_;
             break;
         }
     }
 
-    return session;
+    if (session) {
+        // Shutdown records CloseRequested_ without changing the pooled IDLE state.
+        Y_ABORT_UNLESS(session->GetState() == TKqpSessionCommon::S_IDLE);
+        if (session->MarkBroken()) {
+            RecordSessionClosed(reason);
+        }
+        CloseAndDeleteSession(std::move(session), client);
+    }
 }
 
 void TSessionPool::SetStatCollector(NSdkStats::TStatCollector::TSessionPoolStatCollector statCollector) {
     NSdkStats::TStatCollector::TSessionPoolStatCollector snapshot;
+    std::int64_t idleCount = 0;
+    std::int64_t usedCount = 0;
     {
-        std::unique_lock guard(Mtx_);
+        std::lock_guard guard(Mtx_);
         ActiveSessionsCounter_.Set(statCollector.ActiveSessions);
         InPoolSessionsCounter_.Set(statCollector.InPoolSessions);
         FakeSessionsCounter_.Set(statCollector.FakeSessions);
         SessionWaiterCounter_.Set(statCollector.Waiters);
-        CollectPoolSizes_ = statCollector.ActiveSessions || statCollector.InPoolSessions ||
-            statCollector.Waiters || statCollector.HasExternalRegistry();
         ExternalStatCollector_ = std::move(statCollector);
         snapshot = ExternalStatCollector_;
-        UpdateStats(std::move(guard));
+        idleCount = static_cast<std::int64_t>(Sessions_.size());
+        usedCount = ActiveSessions_;
     }
+    snapshot.UpdateConnectionCount(idleCount, usedCount);
     snapshot.RecordPoolLimits(
         /*minPoolSize=*/static_cast<std::int64_t>(MinPoolSize_),
         /*maxPoolSize=*/static_cast<std::int64_t>(MaxActiveSessions_)
@@ -480,31 +527,14 @@ void TSessionPool::RecordSessionClosed(std::string_view reason) {
     ExternalStatCollector_.IncSessionClosed(reason);
 }
 
-void TSessionPool::UpdateStats(std::unique_lock<std::mutex> guard, bool changed) {
-    if (!CollectPoolSizes_ || !changed) {
-        return;
-    }
-    UnpublishedIdleRemoval_ = false;
+void TSessionPool::UpdateStats() {
     ActiveSessionsCounter_.Apply(ActiveSessions_);
     InPoolSessionsCounter_.Apply(Sessions_.size());
-    SessionWaiterCounter_.Apply(WaitersQueue_.Size());
-    if (!ExternalStatCollector_.HasExternalRegistry() || PublishingStats_) {
-        return;
-    }
-    PublishingStats_ = true;
-    Y_DEFER { PublishingStats_ = false; };
-    auto publish = [&](size_t idle, std::int64_t active) {
-        guard.unlock();
-        Y_DEFER { guard.lock(); };
-        ExternalStatCollector_.UpdateConnectionCount(idle, active);
-    };
-    const auto idle = Sessions_.size();
-    const auto active = ActiveSessions_;
-    publish(idle, active);
-    // A reentrant sink can change the counts on every publication.
-    if (idle != Sessions_.size() || active != ActiveSessions_) {
-        publish(Sessions_.size(), ActiveSessions_);
-    }
+    SessionWaiterCounter_.Apply(Waiters_.size());
+    ExternalStatCollector_.UpdateConnectionCount(
+        /*idle=*/static_cast<std::int64_t>(Sessions_.size()),
+        /*used=*/ActiveSessions_
+    );
 }
 
 }

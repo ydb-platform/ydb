@@ -122,9 +122,6 @@ static void UpdateDiscovery(TDbDriverState& state, TEndpointPool::EUpdate reason
         if (result.Unchanged) {
             return;
         }
-#ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
-        state->Client->DeleteChannels(result.Removed);
-#endif
         if (state->DiscoveryMode == EDiscoveryMode::Sync) {
             std::unique_lock guard(state->LastDiscoveryStatusRWLock);
             state->LastDiscoveryStatus = result.DiscoveryStatus;

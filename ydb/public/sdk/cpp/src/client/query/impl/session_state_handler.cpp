@@ -2,41 +2,29 @@
 
 #include <ydb/public/sdk/cpp/src/client/impl/session/session_pool.h>
 
-#include <grpcpp/support/status.h>
-
 namespace NYdb::inline Dev::NQuery {
 
 EAttachStreamReadAction HandleAttachSessionState(
     const Ydb::Query::SessionState& state,
-    TSafeTSessionImplHolder& holder,
-    const std::shared_ptr<ISessionClient>& client,
-    int grpcStatus)
+    TKqpSessionCommon* session,
+    const std::shared_ptr<ISessionClient>& client)
 {
-    using namespace NSessionPool::NSessionCloseCommands;
-    std::unique_lock guard(holder.Mutex);
-    auto* session = holder.Session;
-    if (!session) {
-        return EAttachStreamReadAction::Stop;
-    }
-    const bool terminal = grpcStatus != grpc::StatusCode::OK;
-    if (terminal || state.has_session_shutdown() || state.has_node_shutdown()) {
-        const auto& shutdown = state.has_node_shutdown() ? NodeShutdown : SessionShutdown;
-        const auto& closeCommand = !terminal ? shutdown
-            : grpcStatus == grpc::StatusCode::OUT_OF_RANGE ? AttachClosed : TransportError;
-        const auto nodeId = &closeCommand == &NodeShutdown ? session->GetEndpointKey().GetNodeId() : 0;
-        bool recordClose = !terminal && session->MarkAsClosing() && session->IsOwnedBySessionPool();
-        auto idle = client ? session->TakeFromPoolOnClose() : nullptr;
-        guard.unlock();
-
-        if (nodeId != 0 && client) {
-            client->PessimizeNode(nodeId);
+    if (state.has_session_shutdown() || state.has_node_shutdown()) {
+        if (!session) {
+            return EAttachStreamReadAction::Stop;
         }
-        if (idle) {
-            recordClose |= terminal && idle->MarkBroken();
-            client->DeleteSession(idle.release());
+        const auto& closeCommand = state.has_node_shutdown()
+            ? NSessionPool::NSessionCloseCommands::NodeShutdown
+            : NSessionPool::NSessionCloseCommands::SessionShutdown;
+        if (state.has_node_shutdown()) {
+            const auto nodeId = session->GetEndpointKey().GetNodeId();
+            if (nodeId != 0 && client) {
+                client->PessimizeNode(nodeId);
+            }
         }
-        if (recordClose && client) {
-            client->RecordSessionClosed(closeCommand.Reason);
+        closeCommand.Execute(*session, client.get());
+        if (client) {
+            session->CloseFromServer(client, closeCommand.Reason);
         }
         return EAttachStreamReadAction::Stop;
     }

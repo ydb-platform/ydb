@@ -1,9 +1,7 @@
 #define INCLUDE_YDB_INTERNAL_H
 #include "endpoint_pool.h"
 
-#include <algorithm>
 #include <list>
-#include <utility>
 
 namespace NYdb::inline Dev {
 
@@ -11,109 +9,117 @@ namespace {
 constexpr auto LONG_POLL_MIN_INTERVAL = std::chrono::milliseconds(250);
 }
 
-class TEndpointPool::TEndpointCalls : public std::enable_shared_from_this<TEndpointCalls> {
-    using TRetirements = std::list<std::pair<TDeadline, std::string>>;
+class TEndpointPool::TClosingChannels : public std::enable_shared_from_this<TClosingChannels> {
+    using TChannel = std::shared_ptr<TEndpointChannel>;
+    using TDeadlines = std::list<std::pair<TDeadline, std::string>>;
     struct TEntry {
-        std::stop_source Calls;
-        std::optional<TRetirements::iterator> Retirement;
+        TChannel Channel;
+        std::optional<TDeadlines::iterator> Closing;
     };
 
 public:
-    explicit TEndpointCalls(IInternalClient& client)
-        : Client_(client)
-        , Grace_(TDeadline::SafeDurationCast(client.GetEndpointRemovalGracePeriod()))
-    {}
+    TClosingChannels(IInternalClient& client, std::shared_ptr<NYdbGrpc::TChannelPool> pool)
+        : Client_(client), Pool_(std::move(pool)), Timeout_(TDeadline::SafeDurationCast(client.GetGrpcChannelCloseTimeout())) {}
 
-    ~TEndpointCalls() {
-        if (auto alarm = AlarmContext_.lock()) {
+    ~TClosingChannels() {
+        if (auto alarm = Alarm_.lock()) {
             alarm->Cancel();
         }
+        for (const auto& [_, entry] : Channels_) {
+            Close(entry.Channel);
+        }
     }
 
-    void AssignTokens(std::vector<TEndpointRecord>& records) {
-        std::vector<std::stop_source> overdue;
+    void Attach(std::vector<TEndpointRecord>& records) {
+        std::vector<TChannel> expired;
         {
             std::lock_guard guard(Mutex_);
+            const auto now = TDeadline::Now();
             for (auto& record : records) {
-                auto& entry = Entries_[record.Endpoint];
-                if (entry.Retirement) {
-                    auto pending = *entry.Retirement;
-                    if (pending->first <= TDeadline::Now()) {
-                        overdue.emplace_back(std::exchange(entry.Calls, std::stop_source{}));
+                auto& entry = Channels_[record.Endpoint];
+                if (entry.Closing) {
+                    const auto it = *entry.Closing;
+                    if (it->first <= now) {
+                        expired.push_back(std::move(entry.Channel));
                     }
-                    Retirements_.erase(pending);
-                    entry.Retirement.reset();
+                    Deadlines_.erase(it);
+                    entry.Closing.reset();
                 }
-                record.EndpointStop = entry.Calls.get_token();
+                if (!entry.Channel) {
+                    static std::atomic_uint64_t nextId{0};
+                    entry.Channel = std::make_shared<TEndpointChannel>(nextId.fetch_add(1, std::memory_order_relaxed));
+                }
+                record.Channel = entry.Channel;
             }
         }
-        for (auto& calls : overdue) {
-            calls.request_stop();
+        for (const auto& channel : expired) {
+            Close(channel);
         }
     }
 
-    void ProcessRetirements(const std::vector<std::string>& removed = {}) {
-        std::vector<std::stop_source> expired;
+    void Retire(const std::vector<std::string>& removed = {}) {
+        std::vector<TChannel> expired;
         std::optional<TDeadline> next;
         {
             std::lock_guard guard(Mutex_);
             const auto now = TDeadline::Now();
-            if (!removed.empty()) {
-                // Discovery is serialized and every removal gets the same grace period.
-                for (const auto& address : removed) {
-                    Entries_.at(address).Retirement = Retirements_.emplace(Retirements_.end(), now + Grace_, address);
-                }
-                if (AlarmPending_) {
-                    return;
-                }
+            for (const auto& address : removed) {
+                Channels_.at(address).Closing = Deadlines_.emplace(Deadlines_.end(), now + Timeout_, address);
             }
-            while (!Retirements_.empty()) {
-                const auto& [deadline, address] = Retirements_.front();
+            if (!removed.empty() && AlarmPending_) {
+                return;
+            }
+            while (!Deadlines_.empty()) {
+                const auto& [deadline, address] = Deadlines_.front();
                 if (now < deadline) {
                     next = deadline;
                     break;
                 }
-                auto entry = Entries_.extract(address);
-                expired.emplace_back(std::move(entry.mapped().Calls));
-                Retirements_.pop_front();
+                expired.push_back(std::move(Channels_.extract(address).mapped().Channel));
+                Deadlines_.pop_front();
             }
             AlarmPending_ = next.has_value();
         }
-        for (auto& calls : expired) {
-            calls.request_stop();
+        for (const auto& channel : expired) {
+            Close(channel);
         }
         if (next) {
-            auto context = Client_.CreateContext();
-            if (!context) {
-                return; // The driver is stopping.
+            if (auto context = Client_.CreateContext()) {
+                Alarm_ = context;
+                auto delay = std::chrono::ceil<std::chrono::microseconds>(next->GetTimePoint() - TDeadline::Clock::now());
+                Client_.ScheduleCallback(TDuration::MicroSeconds(std::max(delay, delay.zero()).count()),
+                    [weak = weak_from_this(), context](bool ok) {
+                        if (auto self = weak.lock(); ok && self) {
+                            self->Retire();
+                        }
+                    }, context);
             }
-            AlarmContext_ = context;
-            auto onAlarm = [weak = weak_from_this(), context](bool ok) mutable {
-                // Keep the handle cancellable until this alarm is delivered.
-                context.reset();
-                if (auto self = weak.lock(); ok && self) {
-                    self->ProcessRetirements();
-                }
-            };
-            const auto delay = std::chrono::ceil<std::chrono::microseconds>(next->GetTimePoint() - TDeadline::Clock::now());
-            Client_.ScheduleCallback(TDuration::MicroSeconds(std::max(delay, delay.zero()).count()),
-                                     std::move(onAlarm), std::move(context));
         }
     }
 
 private:
+    void Close(const TChannel& channel) const {
+        channel->Calls.request_stop();
+        if (Pool_) {
+            Pool_->DeleteChannel(channel->CacheKey);
+        }
+    }
+
     IInternalClient& Client_;
-    const TDeadline::Duration Grace_;
+    const std::shared_ptr<NYdbGrpc::TChannelPool> Pool_;
+    const TDeadline::Duration Timeout_;
     std::mutex Mutex_;
-    std::unordered_map<std::string, TEntry> Entries_;
-    TRetirements Retirements_;
+    std::unordered_map<std::string, TEntry> Channels_;
+    TDeadlines Deadlines_;
     bool AlarmPending_ = false;
-    std::weak_ptr<NYdbGrpc::IQueueClientContext> AlarmContext_;
+    std::weak_ptr<NYdbGrpc::IQueueClientContext> Alarm_;
 };
 
 TEndpointPool::TEndpointPool(TListEndpointsResultProvider&& provider, IInternalClient* client)
-    : Provider_(provider)
-    , EndpointCalls_(client->GetEndpointRemovalGracePeriod() == TDuration::Max() ? nullptr : std::make_shared<TEndpointCalls>(*client))
+    : Provider_(std::move(provider))
+    , ChannelPool_(client->GetChannelPool())
+    , ClosingChannels_(client->GetGrpcChannelCloseTimeout() == TDuration::Max()
+        ? nullptr : std::make_shared<TClosingChannels>(*client, ChannelPool_))
     , LastUpdateTime_(TInstant::Zero().MicroSeconds())
     , BalancingPolicy_(client->GetBalancingSettings())
 {}
@@ -181,7 +187,6 @@ std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::Updat
     }
     auto handler = [this, onUpdate = std::move(onUpdate)](const TAsyncListEndpointsResult& future) {
         TListEndpointsResult result = future.GetValue();
-        std::vector<std::string> removed;
         if (result.DiscoveryStatus.Ok() && !result.Unchanged) {
             std::vector<TEndpointRecord> records;
             // Is used to convert float to integer load factor
@@ -255,16 +260,20 @@ std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::Updat
                 }
             }
             LastUpdateTime_ = TInstant::Now().MicroSeconds();
-            if (EndpointCalls_) {
-                EndpointCalls_->AssignTokens(records);
-                removed = Elector_.SetNewState(std::move(records), [this](const auto& addresses) {
-                    EndpointCalls_->ProcessRetirements(addresses);
-                });
-            } else {
-                removed = Elector_.SetNewState(std::move(records));
+            if (ClosingChannels_) {
+                ClosingChannels_->Attach(records);
             }
+            Elector_.SetNewState(std::move(records), [this](const auto& removed) {
+                if (ClosingChannels_) {
+                    ClosingChannels_->Retire(removed);
+                } else if (ChannelPool_) {
+                    for (const auto& address : removed) {
+                        ChannelPool_->DeleteChannel(address);
+                    }
+                }
+            });
         }
-        TEndpointUpdateResult update{std::move(removed), result.DiscoveryStatus, result.Unchanged};
+        TEndpointUpdateResult update{result.DiscoveryStatus, result.Unchanged};
         if (onUpdate) {
             onUpdate(update);
         }
@@ -366,9 +375,8 @@ void TEndpointPool::CancelLongPoll() {
     }
 }
 
-TEndpointRecord TEndpointPool::GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred,
-                                          TSessionNodeSnapshot* sessionNodes) const {
-    return Elector_.GetEndpoint(preferredEndpoint, onlyPreferred, sessionNodes);
+TEndpointRecord TEndpointPool::GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred) const {
+    return Elector_.GetEndpoint(preferredEndpoint, onlyPreferred);
 }
 
 TDuration TEndpointPool::TimeSinceLastUpdate() const {

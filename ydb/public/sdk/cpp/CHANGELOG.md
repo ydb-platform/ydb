@@ -1,4 +1,4 @@
-* Discovery retires Table and Query sessions when their owner node disappears and rejects new sessions from unlisted owners. Use `TDriverConfig::SetEndpointRemovalGracePeriod()` to cancel outstanding RPCs and streams after their address has been absent for the configured duration.
+* `TDriverConfig::SetGrpcChannelCloseTimeout()` closes a discovered endpoint's SDK channel and cancels its RPCs and streams after the address has been absent for the configured duration. Table and Query session pools reject sessions from unlisted owners.
 
 * Added `TSchemeEntry::Version`, the database schema version, set only for a database.
 

@@ -27,7 +27,6 @@ using TAsyncListEndpointsResult = NThreading::TFuture<TListEndpointsResult>;
 using TListEndpointsResultProvider = std::function<TAsyncListEndpointsResult()>;
 
 struct TEndpointUpdateResult {
-    std::vector<std::string> Removed;
     TPlainStatus DiscoveryStatus;
     bool Unchanged = false;
 };
@@ -44,18 +43,9 @@ public:
     void SetLongPollCallback(TLongPollCallback callback);
     void SetLongPollContext(const NYdbGrpc::IQueueClientContextPtr& context);
     void CancelLongPoll();
-    TEndpointRecord GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred = false,
-                                TSessionNodeSnapshot* sessionNodes = nullptr) const;
-    std::shared_ptr<const TSessionNode> FindSessionOwner(const TSessionNodeSnapshot& snapshot, const TEndpointKey& owner) const {
-        auto node = Elector_.FindSessionOwner(snapshot, owner);
-        if (node || !snapshot) {
-            return node;
-        }
-        static const auto missing = std::make_shared<const TSessionNode>(0, true);
-        return missing;
-    }
-    void ObserveNodeRemoval(std::weak_ptr<INodeRemovalObserver> observer) { Elector_.ObserveNodeRemoval(std::move(observer)); }
+    TEndpointRecord GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred = false) const;
     TDuration TimeSinceLastUpdate() const;
+    TEndpointElectorSafe& GetSessionEndpoints() { return Elector_; }
     void BanEndpoint(const std::string& endpoint, const std::stop_token& calls = {});
     void BanNodeId(std::uint64_t nodeId);
     int GetPessimizationRatio();
@@ -77,9 +67,10 @@ private:
     std::function<void()> PrepareRenewal(TDeadline::TimePoint at);
 
 private:
-    class TEndpointCalls;
+    class TClosingChannels;
     TListEndpointsResultProvider Provider_;
-    std::shared_ptr<TEndpointCalls> EndpointCalls_;
+    const std::shared_ptr<NYdbGrpc::TChannelPool> ChannelPool_;
+    const std::shared_ptr<TClosingChannels> ClosingChannels_;
     std::mutex Mutex_;
     std::string SnapshotHash_;
     TLongPollCallback LongPollCallback_;

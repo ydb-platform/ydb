@@ -13,7 +13,6 @@
 #include <optional>
 #include <thread>
 
-#include <ydb/public/sdk/cpp/src/client/query/impl/client_session.h>
 #include <ydb/public/sdk/cpp/src/client/query/impl/session_state_handler.h>
 
 #define INCLUDE_YDB_INTERNAL_H
@@ -37,8 +36,7 @@ namespace {
 
 class TMockSessionClient : public ISessionClient {
 public:
-    void DeleteSession(TKqpSessionCommon* session) override {
-        delete session;
+    void DeleteSession(TKqpSessionCommon*) override {
     }
 
     void PessimizeNode(std::uint64_t nodeId) override {
@@ -53,21 +51,20 @@ public:
     void RecordSessionClosed(std::string_view reason) override {
         LastReason = std::string(reason);
         ++CloseMetrics;
-        if (OnClose) OnClose();
     }
 
     std::uint64_t PessimizedNodeId = 0;
     int PessimizeCalls = 0;
     std::string LastReason;
     int CloseMetrics = 0;
-    std::function<void()> OnClose;
 };
 
 class TMockServerCloseHandler : public IServerCloseHandler {
 public:
-    std::unique_ptr<TKqpSessionCommon> TakeClosedSession(const TKqpSessionCommon*) override {
+    void OnCloseSession(const TKqpSessionCommon*, std::shared_ptr<ISessionClient>,
+        std::string_view) override
+    {
         ++CloseCalls;
-        return {};
     }
 
     int CloseCalls = 0;
@@ -97,47 +94,27 @@ public:
 
 class TPoolRequest : public NSessionPool::IGetSessionCtx {
 public:
-    explicit TPoolRequest(TDeadline deadline = TDeadline::Max())
-        : Deadline(deadline)
+    explicit TPoolRequest(TDeadline deadline = TDeadline::Max(), std::unique_ptr<TKqpSessionCommon>* cached = nullptr)
+        : Deadline_(deadline)
+        , Cached_(cached)
     {}
 
-    TDeadline GetDeadline() const override { return Deadline; }
+    TDeadline GetDeadline() const override { return Deadline_; }
     void ReplyNewSession() override { Promise.SetValue(EStatus::SUCCESS); }
-    void ReplyError(TStatus status) override { Promise.SetValue(status.GetStatus()); }
-    void ReplySessionToUser(TKqpSessionCommon* session) override {
-        std::unique_ptr<TKqpSessionCommon> owned(session);
-        Promise.SetValue(EStatus::SUCCESS);
+    void Reply(TStatus status, TKqpSessionCommon* session) override {
+        if (session) {
+            UNIT_ASSERT(Cached_);
+            Cached_->reset(session);
+        }
+        Promise.SetValue(status.GetStatus());
     }
 
-    TDeadline Deadline;
     NThreading::TPromise<EStatus> Promise = NThreading::NewPromise<EStatus>();
+
+private:
+    TDeadline Deadline_;
+    std::unique_ptr<TKqpSessionCommon>* Cached_;
 };
-
-class TTestAttachStream : public NYdbGrpc::IStreamRequestReadProcessor<Ydb::Query::SessionState> {
-public:
-    void Read(Ydb::Query::SessionState* state, TReadCallback callback) override { OnRead(state, std::move(callback)); }
-    void ReadInitialMetadata(std::unordered_multimap<std::string, std::string>*, TReadCallback) override {}
-    void Finish(TReadCallback) override {}
-    void AddFinishedCallback(TReadCallback) override {}
-    void Cancel() override {}
-
-    std::function<void(Ydb::Query::SessionState*, TReadCallback)> OnRead;
-};
-
-class TInlineExecutor : public IExecutor {
-public:
-    void Post(TFunction&& f) override { f(); }
-    void Stop() override {}
-    bool IsAsync() const override { return false; }
-    void DoStart() override {}
-};
-
-EAttachStreamReadAction HandleAttachSessionState(const Ydb::Query::SessionState& state, TKqpSessionCommon* session,
-    const std::shared_ptr<ISessionClient>& client)
-{
-    TSafeTSessionImplHolder holder(session);
-    return NQuery::HandleAttachSessionState(state, holder, client, grpc::StatusCode::OK);
-}
 
 Ydb::Query::SessionState MakeSessionShutdownState() {
     Ydb::Query::SessionState state;
@@ -235,32 +212,6 @@ void TestSessionShutdown(EShutdownOrder order, bool closeStream = false) {
 
 Y_UNIT_TEST_SUITE(QueryAttachSessionState) {
 
-Y_UNIT_TEST(ShutdownCallbackCanReleaseSessionOnAnotherThread) {
-    auto stream = MakeIntrusive<TTestAttachStream>();
-    TTestAttachStream::TReadCallback read;
-    stream->OnRead = [&](auto* state, auto callback) {
-        state->mutable_node_shutdown();
-        read = std::move(callback);
-    };
-    auto client = std::make_shared<TMockSessionClient>();
-    auto session = std::make_unique<TSession::TImpl>(stream, MakeSessionIdWithNodeId(42), "host:2136", client);
-    client->OnClose = [&] { std::thread([&] { session.reset(); }).join(); };
-    std::exchange(read, nullptr)({});
-    UNIT_ASSERT(!session);
-    UNIT_ASSERT_VALUES_EQUAL(client->PessimizedNodeId, 42);
-}
-
-Y_UNIT_TEST(AttachClosurePreservesCheckedOutSession) {
-    auto client = std::make_shared<TMockSessionClient>();
-    for (auto status : {grpc::StatusCode::OUT_OF_RANGE, grpc::StatusCode::UNAVAILABLE}) {
-        TTestKqpSession session(MakeSessionIdWithNodeId(42), "host:2136");
-        TSafeTSessionImplHolder holder(&session);
-        UNIT_ASSERT(NQuery::HandleAttachSessionState({}, holder, client, status) == EAttachStreamReadAction::Stop);
-        UNIT_ASSERT(session.TrySetPoolState(TKqpSessionCommon::S_IDLE));
-    }
-    UNIT_ASSERT_VALUES_EQUAL(client->CloseMetrics, 0);
-}
-
 Y_UNIT_TEST(SessionShutdownActiveSessionMarksClosing) {
     TTestKqpSession session(MakeSessionIdWithNodeId(42), "host:2136");
     auto client = std::make_shared<TMockSessionClient>();
@@ -275,7 +226,8 @@ Y_UNIT_TEST(SessionShutdownIdleInPoolDelegatesToCloseHandler) {
     TTestKqpSession session(MakeSessionIdWithNodeId(42), "host:2136");
     auto client = std::make_shared<TMockSessionClient>();
     TMockServerCloseHandler closeHandler;
-    UNIT_ASSERT(session.TrySetPoolState(TKqpSessionCommon::S_IDLE));
+    bool active;
+    UNIT_ASSERT(session.TryReturnToPool(active));
     session.UpdateServerCloseHandler(&closeHandler);
 
     UNIT_ASSERT(HandleAttachSessionState(MakeSessionShutdownState(), &session, client)
@@ -326,37 +278,42 @@ Y_UNIT_TEST(SessionShutdownNullSessionStopsReading) {
 }
 
 Y_UNIT_TEST(ShutdownPreservesStateAndRejectsPoolReturn) {
-    using enum TKqpSessionCommon::EState;
-    for (const auto initial : {S_STANDALONE, S_ACTIVE, S_IDLE, S_BROKEN, S_CLOSING}) {
+    using TPrepare = std::function<bool(TKqpSessionCommon&)>;
+    const TPrepare makeIdle = [](TKqpSessionCommon& session) {
+        bool active;
+        return session.MarkActive() && session.TryReturnToPool(active);
+    };
+    const TPrepare makeBroken = [](TKqpSessionCommon& session) { return session.MarkActive() && session.MarkBroken(); };
+    for (const auto& prepare : std::initializer_list<TPrepare>{{}, &TKqpSessionCommon::MarkActive, makeIdle,
+                                                               makeBroken, &TKqpSessionCommon::MarkAsClosing}) {
         for (const auto& shutdown : {MakeSessionShutdownState(), MakeNodeShutdownState()}) {
             for (bool withClient : {false, true}) {
                 for (bool closedPool : {false, true}) {
                     auto session = std::make_unique<TKqpSessionCommon>(MakeSessionIdWithNodeId(42), "host:2136", true);
-                    if (initial == S_ACTIVE || initial == S_IDLE || initial == S_BROKEN) UNIT_ASSERT(session->MarkActive());
-                    if (initial == S_IDLE) UNIT_ASSERT(session->TrySetPoolState(S_IDLE));
-                    if (initial == S_BROKEN) UNIT_ASSERT(session->MarkBroken());
-                    if (initial == S_CLOSING) UNIT_ASSERT(session->MarkAsClosing());
-                    UNIT_ASSERT(session->GetState() == initial);
+                    if (prepare) UNIT_ASSERT(prepare(*session));
+                    const auto initial = session->GetState();
                     auto client = withClient ? std::make_shared<TMockSessionClient>() : nullptr;
                     NSessionPool::TSessionPool pool(1);
-                    if (closedPool) pool.Drain();
+                    if (closedPool) pool.Drain([](auto&&) { return true; }, true);
                     auto expectRejected = [&] {
                         const bool returned = pool.ReturnSession(session.get());
                         if (returned) session.release();
                         UNIT_ASSERT(!returned);
                     };
-                    if (closedPool || (initial != S_IDLE && initial != S_ACTIVE)) expectRejected();
-                    UNIT_ASSERT(HandleAttachSessionState(shutdown, session.get(), client) != EAttachStreamReadAction::Continue);
+                    if (closedPool || (initial != TKqpSessionCommon::S_IDLE && initial != TKqpSessionCommon::S_ACTIVE)) expectRejected();
+                    UNIT_ASSERT(HandleAttachSessionState(shutdown, session.get(), client) == EAttachStreamReadAction::Stop);
                     const auto expected = initial == TKqpSessionCommon::S_IDLE || initial == TKqpSessionCommon::S_BROKEN
                         ? initial : TKqpSessionCommon::S_CLOSING;
                     UNIT_ASSERT(session->GetState() == expected);
                     UNIT_ASSERT_VALUES_EQUAL(session->NeedUpdateActiveCounter(),
                         initial == TKqpSessionCommon::S_ACTIVE || initial == TKqpSessionCommon::S_BROKEN);
-                    UNIT_ASSERT(!session->TrySetPoolState(S_IDLE));
+                    bool active;
+                    UNIT_ASSERT(!session->TryReturnToPool(active));
                     expectRejected();
-                    UNIT_ASSERT(!session->TrySetPoolState(S_ACTIVE));
+                    // A checkout selected before shutdown may finish, but cannot return to the pool.
+                    UNIT_ASSERT_VALUES_EQUAL(session->MarkActive(), initial == TKqpSessionCommon::S_IDLE);
                     HandleAttachSessionState(shutdown, session.get(), client);
-                    UNIT_ASSERT(!session->TrySetPoolState(S_IDLE));
+                    UNIT_ASSERT(!session->TryReturnToPool(active));
                     if (client) UNIT_ASSERT_VALUES_EQUAL(client->CloseMetrics,
                         initial == TKqpSessionCommon::S_BROKEN || initial == TKqpSessionCommon::S_CLOSING ? 0 : 1);
                     UNIT_ASSERT_VALUES_EQUAL(pool.GetCurrentPoolSize(), 0);
@@ -376,7 +333,6 @@ Y_UNIT_TEST(CloseReasonCommandsAreCompleteAndDeduplicated) {
         {&NSessionPool::NSessionCloseCommands::AttachClosed, "attach_closed"},
         {&NSessionPool::NSessionCloseCommands::TransportError, "transport_error"},
         {&NSessionPool::NSessionCloseCommands::NodeShutdown, "node_shutdown"},
-        {&NSessionPool::NSessionCloseCommands::NodeRemoved, "node_removed"},
         {&NSessionPool::NSessionCloseCommands::SessionShutdown, "session_shutdown"},
         {&NSessionPool::NSessionCloseCommands::BadSession, "bad_session"},
         {&NSessionPool::NSessionCloseCommands::SessionBusy, "session_busy"},
@@ -391,11 +347,11 @@ Y_UNIT_TEST(CloseReasonCommandsAreCompleteAndDeduplicated) {
         command->Execute(session, client.get());
         UNIT_ASSERT(session.GetState() == TKqpSessionCommon::S_BROKEN);
     }
-    UNIT_ASSERT_VALUES_EQUAL(client->CloseMetrics, 11);
+    UNIT_ASSERT_VALUES_EQUAL(client->CloseMetrics, 10);
 
     TKqpSessionCommon standalone("", "", false);
     NSessionPool::NSessionCloseCommands::BadSession.Execute(standalone, client.get());
-    UNIT_ASSERT_VALUES_EQUAL(client->CloseMetrics, 11);
+    UNIT_ASSERT_VALUES_EQUAL(client->CloseMetrics, 10);
     UNIT_ASSERT(!NSessionPool::NSessionCloseCommands::FromStatus(TStatus(EStatus::SESSION_EXPIRED, {})));
 }
 
@@ -429,131 +385,86 @@ Y_UNIT_TEST_SUITE(QuerySessionStatusInterception) {
 
 } // Y_UNIT_TEST_SUITE(QuerySessionStatusInterception)
 
-Y_UNIT_TEST_SUITE(SessionPoolWaiters) {
+Y_UNIT_TEST_SUITE(SessionPoolMembership) {
 
-Y_UNIT_TEST(ExpiredRequestCanReenterPool) {
+Y_UNIT_TEST(ExpiredWaiterCanReenterThePool) {
     NSessionPool::TSessionPool pool(1);
     UNIT_ASSERT(!pool.GetSession(std::make_unique<TPoolRequest>()));
-    auto ctx = std::make_unique<TPoolRequest>(TDeadline::Now());
-    auto future = ctx->Promise.GetFuture();
-    auto result = future.Apply([&](auto reply) {
+    auto request = std::make_unique<TPoolRequest>(TDeadline::Now());
+    auto result = request->Promise.GetFuture().Apply([&](auto reply) {
         UNIT_ASSERT(reply.GetValue() == EStatus::CLIENT_RESOURCE_EXHAUSTED);
         return pool.GetActiveSessions();
     });
-    UNIT_ASSERT(pool.GetSession(std::move(ctx)));
+    UNIT_ASSERT(pool.GetSession(std::move(request)));
     pool.ClearOldWaiters();
     UNIT_ASSERT_VALUES_EQUAL(result.GetValueSync(), 1);
 }
 
-Y_UNIT_TEST(DiscoveryEvictionPublishesLatestCountsAfterReentry) {
-    class TRegistry : public NTests::TFakeMetricRegistry {
+Y_UNIT_TEST(RemovalDoesNotConsumeAWaiterWhenTheNodeReturns) {
+    class TClient : public TMockSessionClient {
     public:
-        std::shared_ptr<NMetrics::IGauge> Gauge(const std::string& name, const NMetrics::TLabels& labels,
-            const std::string& description, const std::string& unit) override
-        {
-            if (auto callback = std::exchange(OnGauge, nullptr)) callback();
-            return TFakeMetricRegistry::Gauge(name, labels, description, unit);
+        void RecordSessionClosed(std::string_view reason) override {
+            TMockSessionClient::RecordSessionClosed(reason);
+            OnClosed();
         }
-        std::function<void()> OnGauge;
+        NSessionPool::TSessionPool Pool{1};
+        std::function<void()> OnClosed;
+        size_t Deleted = 0;
     };
-    NSessionPool::TSessionPool pool(0);
-    auto registry = std::make_shared<TRegistry>();
-    pool.SetStatCollector({nullptr, nullptr, nullptr, nullptr, registry, "Query", "reentrant"});
-    auto owner = std::make_shared<TSessionNode>(42);
-    auto session = std::make_unique<TKqpSessionCommon>("", "host:2136", true, owner);
-    session->MarkActive();
-    UNIT_ASSERT(pool.ReturnSession(session.get()));
-    session.release();
-    owner->Removed = true;
-    registry->OnGauge = [&] {
-        UNIT_ASSERT_VALUES_EQUAL(pool.GetCurrentPoolSize(), 0);
-        UNIT_ASSERT(!pool.GetSession(std::make_unique<TPoolRequest>()));
-    };
-    pool.RemoveSessionsOnMissingNodes(std::make_shared<TMockSessionClient>());
-    const NMetrics::TLabels labels = {{"ydb.query.session.pool.name", "reentrant"}, {"ydb.query.session.state", "used"}};
-    const auto used = registry->GetGauge("ydb.query.session.count", labels);
-    UNIT_ASSERT(used);
-    UNIT_ASSERT_VALUES_EQUAL(used->Get(), 1);
-    UNIT_ASSERT_VALUES_EQUAL(pool.GetActiveSessions(), 1);
 
-    size_t callbacks = 0;
-    std::function<void()> mutate;
-    mutate = [&] {
-        if (++callbacks < 10) {
-            registry->OnGauge = mutate;
-        }
-        UNIT_ASSERT(!pool.GetSession(std::make_unique<TPoolRequest>()));
-    };
-    registry->OnGauge = mutate;
+    TEndpointElectorSafe endpoints;
+    auto client = std::make_shared<TClient>();
+    auto& pool = client->Pool;
+    pool.ObserveSessionOwners(endpoints, client, [&](TKqpSessionCommon* impl) {
+        delete impl;
+        ++client->Deleted;
+    });
+    endpoints.SetNewState({{"a", 0, "", 17}, {"b", 0, "", 42}});
     UNIT_ASSERT(!pool.GetSession(std::make_unique<TPoolRequest>()));
-    UNIT_ASSERT_C(callbacks < 10, "A metric sink kept the caller publishing after each reentrant change");
-    registry->OnGauge = {};
-    UNIT_ASSERT(!pool.GetSession(std::make_unique<TPoolRequest>()));
-    UNIT_ASSERT_VALUES_EQUAL(used->Get(), pool.GetActiveSessions());
-}
-
-Y_UNIT_TEST(DiscoveryPublishesIdleSessionDetachedByAttachClosure) {
-    NSessionPool::TSessionPool pool(1);
-    auto registry = std::make_shared<NTests::TFakeMetricRegistry>();
-    pool.SetStatCollector({nullptr, nullptr, nullptr, nullptr, registry, "Query", "attach"});
-    auto owner = std::make_shared<TSessionNode>(42);
-    auto session = std::make_unique<TKqpSessionCommon>("", "host:2136", true, owner);
-    session->MarkActive();
-    UNIT_ASSERT(pool.ReturnSession(session.get()));
-    auto* idle = session.release();
-    owner->Removed = true;
-    auto detached = idle->TakeFromPoolOnClose();
-    UNIT_ASSERT(detached);
-    pool.OnSessionDeleted(*detached);
-    pool.RemoveSessionsOnMissingNodes(std::make_shared<TMockSessionClient>());
-
-    const NMetrics::TLabels labels = {{"ydb.query.session.pool.name", "attach"}, {"ydb.query.session.state", "idle"}};
-    const auto gauge = registry->GetGauge("ydb.query.session.count", labels);
-    UNIT_ASSERT(gauge);
-    UNIT_ASSERT_VALUES_EQUAL(gauge->Get(), 0);
-}
-
-Y_UNIT_TEST(CheckoutSkipsRemovedOwnerWhileEvictionIsPending) {
-    NSessionPool::TSessionPool pool(1);
-    auto owner = std::make_shared<TSessionNode>(42);
-    auto session = std::make_unique<TKqpSessionCommon>("", "host:2136", true, owner);
-    session->MarkActive();
-    UNIT_ASSERT(pool.ReturnSession(session.get()));
-    auto* idle = session.release();
-    owner->Removed.store(true);
-
-    UNIT_ASSERT(!pool.GetSession(std::make_unique<TPoolRequest>()));
-    UNIT_ASSERT_VALUES_EQUAL(pool.GetCurrentPoolSize(), 1);
-    UNIT_ASSERT_VALUES_EQUAL(pool.GetActiveSessions(), 1);
-    auto removed = idle->TakeFromPoolOnClose();
-    UNIT_ASSERT(removed.get() == idle);
-}
-
-Y_UNIT_TEST(IdleMaintenanceReturnRespectsActiveLimit) {
-    NSessionPool::TSessionPool pool(1);
-    UNIT_ASSERT(!pool.GetSession(std::make_unique<TPoolRequest>()));
-    auto waiter = std::make_unique<TPoolRequest>();
+    std::unique_ptr<TKqpSessionCommon> cached;
+    auto waiter = std::make_unique<TPoolRequest>(TDeadline::Max(), &cached);
     auto pending = waiter->Promise.GetFuture();
     UNIT_ASSERT(pool.GetSession(std::move(waiter)));
-
-    auto idle = std::make_unique<TTestKqpSession>("", "host:2136");
-    UNIT_ASSERT(idle->TrySetPoolState(TKqpSessionCommon::S_IDLE));
-    UNIT_ASSERT(!idle->NeedUpdateActiveCounter());
-    UNIT_ASSERT(pool.ReturnSession(idle.get()));
-    idle.release();
+    auto putIdle = [&](const char* address, ui64 node) {
+        auto session = std::make_unique<TTestKqpSession>(MakeSessionIdWithNodeId(node), address);
+        UNIT_ASSERT(pool.ReturnSession(session.get()));
+        session.release();
+    };
+    putIdle("b", 42);
     UNIT_ASSERT(!pending.HasValue());
-    UNIT_ASSERT_VALUES_EQUAL(pool.GetCurrentPoolSize(), 1);
-    UNIT_ASSERT_VALUES_EQUAL(pool.GetActiveSessions(), 1);
+    client->OnClosed = [&] {
+        UNIT_ASSERT_VALUES_EQUAL(pool.GetCurrentPoolSize(), 0);
+        endpoints.SetNewState({{"a", 0, "", 17}, {"b", 0, "", 42}});
+    };
+    endpoints.SetNewState({{"a", 0, "", 17}});
+    UNIT_ASSERT_VALUES_EQUAL(client->Deleted, 1);
+    UNIT_ASSERT_VALUES_EQUAL(client->LastReason, "node_removed");
+    UNIT_ASSERT(!pending.HasValue());
 
-    TTestKqpSession held("", "host:2136");
-    held.SetNeedUpdateActiveCounter(true);
-    pool.OnSessionDeleted(held);
+    putIdle("b", 42);
+    TTestKqpSession active(MakeSessionIdWithNodeId(17), "a");
+    active.SetNeedUpdateActiveCounter(true);
+    pool.OnSessionDeleted(active);
     UNIT_ASSERT(pending.GetValueSync() == EStatus::SUCCESS);
-    UNIT_ASSERT_VALUES_EQUAL(pool.GetCurrentPoolSize(), 0);
+    UNIT_ASSERT(cached);
+    UNIT_ASSERT_VALUES_EQUAL(cached->GetEndpointKey().NodeId, 42);
     UNIT_ASSERT_VALUES_EQUAL(pool.GetActiveSessions(), 1);
+    pool.OnSessionDeleted(*cached);
+    UNIT_ASSERT_VALUES_EQUAL(pool.GetActiveSessions(), 0);
+    std::weak_ptr<TClient> weak = client;
+    client.reset();
+    UNIT_ASSERT(weak.expired());
+    endpoints.SetNewState({});
 }
 
 Y_UNIT_TEST(ExpiredDeadlineWithInlineExecutor) {
+    class TInlineExecutor : public IExecutor {
+    public:
+        void Post(TFunction&& f) override { f(); }
+        void Stop() override {}
+        bool IsAsync() const override { return false; }
+        void DoStart() override {}
+    };
     NTesting::InitPortManagerFromEnv();
     const auto endpoint = TStringBuilder() << "127.0.0.1:" << NTesting::GetFreePort();
     TMockQueryService service;

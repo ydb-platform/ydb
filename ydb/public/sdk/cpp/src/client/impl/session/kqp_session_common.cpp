@@ -27,11 +27,11 @@ std::uint64_t GetNodeIdFromSession(const std::string& sessionId) {
 
 TKqpSessionCommon::TKqpSessionCommon(
     const std::string& sessionId, const std::string& endpoint,
-    bool isOwnedBySessionPool, std::shared_ptr<const TSessionNode> owner)
+    bool isOwnedBySessionPool, std::uint64_t poolOwnerNodeId)
     : Lock_()
     , SessionId_(sessionId)
-    , EndpointKey_(endpoint, owner && owner->Id ? owner->Id : GetNodeIdFromSession(sessionId))
-    , OwnerNode_(std::move(owner))
+    , EndpointKey_(endpoint, GetNodeIdFromSession(sessionId))
+    , PoolOwnerNodeId_(poolOwnerNodeId)
     , IsOwnedBySessionPool_(isOwnedBySessionPool)
     , State_(S_STANDALONE)
     , TimeToTouch_(TInstant::Now())
@@ -61,7 +61,7 @@ bool TKqpSessionCommon::MarkBroken() {
     std::lock_guard guard(Lock_);
     const bool firstTerminal = !CloseRequested_ && State_ != EState::S_BROKEN;
     if (State_ == EState::S_ACTIVE) {
-        NeedUpdateActiveCounter_ = true;
+        SetNeedUpdateActiveCounter(true);
     }
     State_ = EState::S_BROKEN;
     return firstTerminal;
@@ -79,7 +79,7 @@ bool TKqpSessionCommon::MarkAsClosing() {
         return true;
     }
     if (State_ == EState::S_ACTIVE) {
-        NeedUpdateActiveCounter_ = true;
+        SetNeedUpdateActiveCounter(true);
     }
 
     State_ = EState::S_CLOSING;
@@ -96,15 +96,13 @@ bool TKqpSessionCommon::MarkActive() {
     return true;
 }
 
-bool TKqpSessionCommon::TrySetPoolState(EState state) {
-    Y_ASSERT(state == S_IDLE || state == S_ACTIVE);
+bool TKqpSessionCommon::TryReturnToPool(bool& active) {
     std::lock_guard guard(Lock_);
-    if ((State_ != S_ACTIVE && State_ != S_IDLE) || IsOwnerRemoved()
-        || CloseRequested_) {
+    if (CloseRequested_ || (State_ != S_IDLE && State_ != S_ACTIVE)) {
         return false;
     }
-    State_ = state;
-    SetNeedUpdateActiveCounter(state == S_ACTIVE);
+    State_ = S_IDLE;
+    active = NeedUpdateActiveCounter_.exchange(false, std::memory_order_relaxed);
     return true;
 }
 
@@ -160,12 +158,21 @@ TInstant TKqpSessionCommon::GetTimeInPastFast() const {
 }
 
 void TKqpSessionCommon::UpdateServerCloseHandler(IServerCloseHandler* handler) {
-    CloseHandler_.store(handler, std::memory_order_release);
+    CloseHandler_.store(handler);
 }
 
-std::unique_ptr<TKqpSessionCommon> TKqpSessionCommon::TakeFromPoolOnClose() {
-    auto* handler = CloseHandler_.load(std::memory_order_acquire);
-    return handler ? handler->TakeClosedSession(this) : nullptr;
+void TKqpSessionCommon::CloseFromServer(std::weak_ptr<ISessionClient> client, std::string_view reason) noexcept {
+    auto strong = client.lock();
+    if (!strong) {
+        // Session closed on the server after stopping client - do nothing
+        // moreover pool maybe destoyed now
+        return;
+    }
+
+    IServerCloseHandler* h = CloseHandler_.load();
+    if (h) {
+        h->OnCloseSession(this, strong, reason);
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////

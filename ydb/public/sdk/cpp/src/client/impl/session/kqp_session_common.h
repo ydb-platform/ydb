@@ -20,13 +20,14 @@ class IServerCloseHandler {
 public:
     virtual ~IServerCloseHandler() = default;
     // called when session should be closed by server signal
-    virtual std::unique_ptr<TKqpSessionCommon> TakeClosedSession(const TKqpSessionCommon*) = 0;
+    virtual void OnCloseSession(const TKqpSessionCommon*, std::shared_ptr<ISessionClient>,
+        std::string_view) = 0;
 };
 
 class TKqpSessionCommon : public TEndpointObj {
 public:
     TKqpSessionCommon(const std::string& sessionId, const std::string& endpoint,
-        bool isOwnedBySessionPool, std::shared_ptr<const TSessionNode> owner = {});
+        bool isOwnedBySessionPool, std::uint64_t poolOwnerNodeId = 0);
 
     enum EState {
         S_STANDALONE,
@@ -42,14 +43,13 @@ public:
     const std::string& GetId() const;
     const std::string& GetEndpoint() const;
     const TEndpointKey& GetEndpointKey() const;
-    void SetOwnerNode(std::shared_ptr<const TSessionNode> node) { OwnerNode_ = std::move(node); }
-    const std::shared_ptr<const TSessionNode>& GetOwnerNode() const { return OwnerNode_; }
-    bool IsOwnerRemoved() const { return OwnerNode_ && OwnerNode_->Removed.load(); }
+    std::uint64_t GetPoolOwnerNodeId() const { return PoolOwnerNodeId_; }
     bool MarkBroken();
     // Returns true for the first close request; idle sessions keep S_IDLE until pool removal.
     bool MarkAsClosing();
     bool MarkActive();
-    bool TrySetPoolState(EState state);
+    // Atomically transfers the outstanding active slot to the pool on success.
+    bool TryReturnToPool(bool& active);
     bool IsOwnedBySessionPool() const;
     EState GetState() const;
     void SetNeedUpdateActiveCounter(bool flag);
@@ -67,7 +67,8 @@ public:
     // Shoult be called under session pool lock
     void UpdateServerCloseHandler(IServerCloseHandler*);
 
-    std::unique_ptr<TKqpSessionCommon> TakeFromPoolOnClose();
+    // Called asynchronously from grpc thread.
+    void CloseFromServer(std::weak_ptr<ISessionClient> client, std::string_view reason) noexcept;
 
 public:
     std::optional<TDeadline> PropagatedDeadline_;
@@ -78,7 +79,8 @@ protected:
 private:
     const std::string SessionId_;
     const TEndpointKey EndpointKey_;
-    std::shared_ptr<const TSessionNode> OwnerNode_;
+    // Query can report an owner independently of its opaque session ID.
+    const std::uint64_t PoolOwnerNodeId_;
     const bool IsOwnedBySessionPool_;
 
     EState State_;
@@ -89,7 +91,10 @@ private:
     TInstant TimeInPast_;
 
     std::atomic<IServerCloseHandler*> CloseHandler_;
-    // Whether deletion releases an active slot. The pool and session locks synchronize handoffs.
+    // Indicate session was in active state, but state was changed
+    // (need to decrement active session counter)
+    // TODO: suboptimal because need lock for atomic change from interceptor
+    // Rewrite with bit field
     std::atomic<bool> NeedUpdateActiveCounter_;
 };
 

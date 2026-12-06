@@ -3,9 +3,8 @@
 #include <atomic>
 #include <functional>
 #include <memory>
-#include <mutex>
-#include <stop_token>
 #include <shared_mutex>
+#include <stop_token>
 #include <unordered_map>
 #include <vector>
 #include <string>
@@ -13,13 +12,20 @@
 
 namespace NYdb::inline Dev {
 
+struct TEndpointChannel {
+    explicit TEndpointChannel(uint64_t id) : CacheKey('\0' + std::to_string(id)) {}
+    // gRPC targets are C strings. A leading NUL reserves a key for this channel in the SDK cache.
+    const std::string CacheKey;
+    std::stop_source Calls;
+};
+
 struct TEndpointRecord {
     std::string Endpoint;
     std::int32_t Priority;
     std::string SslTargetNameOverride;
     std::uint64_t NodeId = 0;
     std::string Location;
-    std::stop_token EndpointStop;
+    std::shared_ptr<const TEndpointChannel> Channel;
 
     TEndpointRecord()
         : Endpoint()
@@ -82,17 +88,10 @@ struct TEndpointKey {
     }
 };
 
-struct TSessionNode {
-    explicit TSessionNode(uint64_t id, bool removed = false) : Id(id), Removed(removed) {}
-    const uint64_t Id;
-    std::atomic<bool> Removed;
-};
-
-class TEndpointElectorSafe;
-struct TSessionNodeSnapshot {
-    const TEndpointElectorSafe* Elector = nullptr;
-    uint64_t Generation = 0;
-    explicit operator bool() const { return Elector != nullptr; }
+class IObjRegistryHandle {
+public:
+    virtual ~IObjRegistryHandle() = default;
+    virtual size_t Size() const = 0;
 };
 
 class INodeRemovalObserver {
@@ -101,29 +100,23 @@ public:
     virtual void OnNodesRemoved() = 0;
 };
 
-class IObjRegistryHandle {
-public:
-    virtual ~IObjRegistryHandle() = default;
-    virtual size_t Size() const = 0;
-};
-
 class TEndpointObj;
 class TEndpointElectorSafe {
 public:
     TEndpointElectorSafe() = default;
 
     // Sets new endpoints, returns removed
-    std::vector<std::string> SetNewState(std::vector<TEndpointRecord> records,
-        std::function<void(const std::vector<std::string>&)> onRemoved = {});
+    using TRemovedCallback = std::function<void(const std::vector<std::string>&)>;
+    std::vector<std::string> SetNewState(std::vector<TEndpointRecord>&& records, const TRemovedCallback& onRemoved = {});
+
+    bool IsSessionOwnerPresent(const TEndpointKey& owner, std::uint64_t reportedNodeId = 0) const;
     void ObserveNodeRemoval(std::weak_ptr<INodeRemovalObserver> observer);
 
     // Allows to get stats
     void SetStatCollector(const NSdkStats::TStatCollector::TEndpointElectorStatCollector& endpointStatCollector);
 
     // Returns preferred (if presents) or best endpoint
-    TEndpointRecord GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred = false,
-                                TSessionNodeSnapshot* sessionNodes = nullptr) const;
-    std::shared_ptr<const TSessionNode> FindSessionOwner(const TSessionNodeSnapshot& snapshot, const TEndpointKey& owner) const;
+    TEndpointRecord GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred = false) const;
 
     // Move endpoint to the end
     void PessimizeEndpoint(const std::string& endpoint, const std::stop_token& calls = {});
@@ -153,31 +146,18 @@ private:
 
     using TTaggedObjRegistry = std::unordered_map<const void*, std::shared_ptr<TObjRegistry>>;
 
-    struct TEndpointBinding {
-        explicit TEndpointBinding(uint64_t bornAt) : BornAt(bornAt) {}
-        std::shared_ptr<const TSessionNode> Get(uint64_t id, uint64_t generation) const;
-        const uint64_t BornAt;
-        mutable std::once_flag FirstSession;
-        mutable std::shared_ptr<TSessionNode> Owner;
+    struct TKnownEndpoint {
         TEndpointRecord Record;
-    };
-    struct TKnownAddress : TEndpointBinding {
-        using TEndpointBinding::TEndpointBinding;
-        uint64_t LastSeen = 0;
-    };
-    struct TKnownEndpoint : TEndpointBinding {
-        using TEndpointBinding::TEndpointBinding;
         TTaggedObjRegistry TaggedObjs;
     };
 
 private:
     mutable std::shared_mutex Mutex_;
-    uint64_t Generation_ = 0;
-    uint64_t LastNumericRemoval_ = 0;
-    std::vector<std::weak_ptr<INodeRemovalObserver>> NodeObservers_;
     std::vector<TEndpointRecord> Records_;
-    std::unordered_map<std::string, TKnownAddress> KnownEndpoints_;
+    std::unordered_map<std::string, TEndpointRecord> KnownEndpoints_;
     std::unordered_map<ui64, TKnownEndpoint> KnownEndpointsByNodeId_;
+    std::vector<std::weak_ptr<INodeRemovalObserver>> NodeObservers_;
+    bool HasNodeIds_ = false;
     std::int32_t BestK_ = -1;
     size_t PessimizedEndpointCount_ = 0;
     std::atomic_int PessimizationRatio_ = 0;

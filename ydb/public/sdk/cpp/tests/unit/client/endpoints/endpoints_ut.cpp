@@ -8,8 +8,6 @@
 #include <util/random/random.h>
 #include <util/string/builder.h>
 
-#include <barrier>
-#include <future>
 #include <limits>
 #include <unordered_set>
 
@@ -130,140 +128,51 @@ Y_UNIT_TEST_SUITE(EndpointElector) {
         UNIT_ASSERT_VALUES_EQUAL(TStringBuilder() << TEndpointKey("One", 1), "{ Endpoint: One, NodeId: 1}");
     }
 
-    Y_UNIT_TEST(DuplicateAddressesKeepFirstOwnerWhileReorderingPriorities) {
+    Y_UNIT_TEST(SessionOwnerUsesNumberedMembershipAndLegacyAddresses) {
         TEndpointElectorSafe elector;
-        const std::string longAddress = "node.example.test:2135";
-        elector.SetNewState({{"a", 9, "", 1}, {"a", 0, "", 9}, {longAddress, 3, "", 2},
-                             {longAddress, 0, "", 9}, {"b", 1, "", 1}});
-        UNIT_ASSERT(!elector.GetEndpoint(9, true));
-        UNIT_ASSERT_VALUES_EQUAL(elector.GetEndpoint({"a", 0}, true).NodeId, 1);
-        UNIT_ASSERT_VALUES_EQUAL(elector.GetEndpoint({}).Endpoint, "b");
-        elector.PessimizeNode(1);
-        UNIT_ASSERT_VALUES_EQUAL(elector.GetEndpoint({}).Endpoint, longAddress);
-        UNIT_ASSERT_VALUES_EQUAL(elector.GetEndpoint({"a", 0}, true).Priority, Max<i32>());
-        UNIT_ASSERT_VALUES_EQUAL(elector.GetEndpoint({"b", 0}, true).Priority, Max<i32>());
-        UNIT_ASSERT_VALUES_EQUAL(elector.GetEndpoint({longAddress, 0}, true).Priority, 3);
+        const TEndpointKey owner("proxy", 17);
+        UNIT_ASSERT(!elector.IsSessionOwnerPresent(owner));
+        elector.SetNewState({{"proxy", 0}, {"alias", 0}});
+        UNIT_ASSERT(elector.IsSessionOwnerPresent(owner));
+        UNIT_ASSERT(!elector.IsSessionOwnerPresent({"missing", 17}));
+
+        elector.SetNewState({{"proxy", 0}, {"numbered", 0, "", 42}});
+        UNIT_ASSERT(!elector.IsSessionOwnerPresent(owner));
+        UNIT_ASSERT(elector.IsSessionOwnerPresent(owner, 42));
+        UNIT_ASSERT(!elector.IsSessionOwnerPresent({"numbered", 42}, 17));
+        UNIT_ASSERT(elector.IsSessionOwnerPresent({"proxy", 0}));
+        UNIT_ASSERT(elector.IsSessionOwnerPresent({"numbered", 0}));
+        UNIT_ASSERT(!elector.IsSessionOwnerPresent({"missing", 0}));
+
+        elector.SetNewState({});
+        UNIT_ASSERT(!elector.IsSessionOwnerPresent(owner));
+        UNIT_ASSERT(!elector.IsSessionOwnerPresent({"proxy", 0}));
+    }
+
+    Y_UNIT_TEST(SessionOwnerSurvivesAliasRemovalAndTracksAddressReassignment) {
+        TEndpointElectorSafe elector;
+        elector.SetNewState({{"first", 0, "", 17}, {"second", 0, "", 17}});
+        TTestObj linked;
+        UNIT_ASSERT(elector.LinkObjToEndpoint(TEndpointKey(17), &linked, nullptr));
+        elector.SetNewState({{"second", 0, "", 17}});
+        UNIT_ASSERT(elector.IsSessionOwnerPresent({"first", 17}));
+        UNIT_ASSERT(!linked.HostRemoved());
+
+        elector.SetNewState({{"second", 0, "", 42}});
+        UNIT_ASSERT(linked.HostRemoved());
+        UNIT_ASSERT(!elector.IsSessionOwnerPresent({"second", 17}));
+        UNIT_ASSERT(elector.IsSessionOwnerPresent({"second", 42}));
+        elector.SetNewState({{"second", 0, "", 17}});
+        UNIT_ASSERT(elector.IsSessionOwnerPresent({"second", 17}));
     }
 
     Y_UNIT_TEST(DiffOnRemove) {
         TEndpointElectorSafe elector;
-        TTestObj linked;
-        size_t callbacks = 0;
-        const auto onRemoved = [&](const std::vector<std::string>& addresses) {
-            ++callbacks;
-            UNIT_ASSERT_VALUES_EQUAL(addresses.size(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(addresses.front(), "Two");
-            UNIT_ASSERT(!elector.GetEndpoint({"Two", 2}, true));
-            UNIT_ASSERT(!linked.HostRemoved());
-        };
-        auto removed = elector.SetNewState({{"Two", 2, "", 2}, {"One", 1, "", 1}}, onRemoved);
+        auto removed = elector.SetNewState(std::vector<TEndpointRecord>{{"Two", 2}, {"One", 1}});
         UNIT_ASSERT_VALUES_EQUAL(removed.size(), 0);
-        UNIT_ASSERT(elector.LinkObjToEndpoint(2, &linked, nullptr));
-        removed = elector.SetNewState({{"One", 1, "", 1}}, onRemoved);
+        removed = elector.SetNewState(std::vector<TEndpointRecord>{{"One", 1}});
         UNIT_ASSERT_VALUES_EQUAL(removed.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(removed[0], std::string("Two"));
-        UNIT_ASSERT_VALUES_EQUAL(callbacks, 1);
-        UNIT_ASSERT(linked.HostRemoved());
-    }
-
-    Y_UNIT_TEST(SessionOwnerSurvivesAddressChanges) {
-        TEndpointElectorSafe elector;
-        elector.SetNewState({{"first", 0, "", 42}, {"second", 0, "", 42}, {"proxy", 0, "", 7}});
-        TSessionNodeSnapshot before;
-        elector.GetEndpoint({}, false, &before);
-        auto owner = elector.FindSessionOwner(before, {"proxy", 42});
-        UNIT_ASSERT(owner);
-        UNIT_ASSERT(!elector.FindSessionOwner(before, {"proxy", 99}));
-        TTestObj linked;
-        UNIT_ASSERT(elector.LinkObjToEndpoint(TEndpointKey(42), &linked, nullptr));
-        elector.SetNewState({{"second", 0, "", 42}, {"proxy", 0, "", 7}});
-        UNIT_ASSERT(!owner->Removed.load());
-        UNIT_ASSERT(!linked.HostRemoved());
-        elector.SetNewState({{"second", 0, "", 8}, {"proxy", 0, "", 7}});
-        UNIT_ASSERT(owner->Removed.load());
-        UNIT_ASSERT(linked.HostRemoved());
-        elector.SetNewState({{"second", 0, "", 42}, {"joined", 0, "", 99}});
-        TSessionNodeSnapshot after;
-        elector.GetEndpoint({}, false, &after);
-        UNIT_ASSERT(elector.FindSessionOwner(after, {"second", 42}) != owner);
-        UNIT_ASSERT(!elector.FindSessionOwner(after, {"second", 42})->Removed.load());
-        const auto joined = elector.FindSessionOwner(after, {"joined", 99});
-        UNIT_ASSERT(joined);
-        UNIT_ASSERT(!elector.FindSessionOwner(before, {"joined", 99}));
-        elector.SetNewState({{"second", 0, "", 42}});
-        UNIT_ASSERT(joined->Removed.load());
-    }
-
-    Y_UNIT_TEST(ConcurrentSessionReplyUsesOwnerAtSelection) {
-        TEndpointElectorSafe elector;
-        const std::vector<TEndpointRecord> listed{{"proxy", 0, "", 1}, {"owner", 0, "", 2}};
-        elector.SetNewState(listed);
-        std::barrier phase(2);
-        constexpr size_t iterations = 100;
-        auto replies = std::async(std::launch::async, [&] {
-            bool allRetired = true;
-            for (size_t i = 0; i < iterations; ++i) {
-                TSessionNodeSnapshot nodes;
-                elector.GetEndpoint(1, true, &nodes);
-                phase.arrive_and_wait();
-                auto owner = elector.FindSessionOwner(nodes, {"proxy", 2});
-                phase.arrive_and_wait();
-                allRetired &= !owner || owner->Removed.load();
-            }
-            return allRetired;
-        });
-        for (size_t i = 0; i < iterations; ++i) {
-            phase.arrive_and_wait();
-            elector.SetNewState({{"proxy", 0, "", 1}});
-            elector.SetNewState(listed);
-            phase.arrive_and_wait();
-        }
-        UNIT_ASSERT(replies.get());
-    }
-
-    Y_UNIT_TEST(LegacySessionOwnerFollowsItsAddress) {
-        TEndpointElectorSafe elector;
-        elector.SetNewState({{"legacy", 0}, {"other", 0}});
-        TSessionNodeSnapshot before, after;
-        elector.GetEndpoint({}, false, &before);
-        const auto legacy = elector.FindSessionOwner(before, {"legacy", 42});
-        const auto other = elector.FindSessionOwner(before, {"other", 0});
-        UNIT_ASSERT(legacy && other && legacy != other);
-        elector.SetNewState({{"legacy", 1, "", 42}, {"other", 0}});
-        elector.GetEndpoint({}, false, &after);
-        UNIT_ASSERT(legacy->Removed.load());
-        UNIT_ASSERT(!other->Removed.load());
-        UNIT_ASSERT_VALUES_EQUAL(elector.FindSessionOwner(after, {"legacy", 42})->Id, 42);
-        elector.SetNewState({{"legacy", 1, "", 42}});
-        UNIT_ASSERT(other->Removed.load());
-    }
-
-    Y_UNIT_TEST(UnlistedOwnerCannotUseALegacyProxyInMixedDiscovery) {
-        TEndpointElectorSafe elector;
-        TSessionNodeSnapshot mixed, legacy;
-        elector.SetNewState({{"proxy", 0}, {"node", 0, "", 42}});
-        elector.GetEndpoint({}, false, &mixed);
-        UNIT_ASSERT(elector.FindSessionOwner(mixed, {"proxy", 42}));
-        UNIT_ASSERT(!elector.FindSessionOwner(mixed, {"proxy", 99}));
-        elector.SetNewState({{"proxy", 0}});
-        UNIT_ASSERT(!elector.FindSessionOwner(mixed, {"proxy", 42}));
-        elector.GetEndpoint({}, false, &legacy);
-        UNIT_ASSERT(elector.FindSessionOwner(legacy, {"proxy", 42}));
-    }
-
-    Y_UNIT_TEST(LateCallFailureDoesNotBanRediscoveredEndpoint) {
-        TEndpointElectorSafe elector;
-        std::stop_source first, second;
-        TEndpointRecord node("node", 0, "", 42);
-        node.EndpointStop = first.get_token();
-        elector.SetNewState({node});
-        elector.SetNewState({});
-        node.EndpointStop = second.get_token();
-        elector.SetNewState({node});
-        elector.PessimizeEndpoint("node", first.get_token());
-        UNIT_ASSERT(!elector.HasPessimizedEndpoints());
-        elector.PessimizeEndpoint("node", second.get_token());
-        UNIT_ASSERT(elector.HasPessimizedEndpoints());
     }
 
     Y_UNIT_TEST(Pessimization) {

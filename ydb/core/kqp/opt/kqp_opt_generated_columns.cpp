@@ -5,6 +5,7 @@
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider_impl.h>
 
+#include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/providers/common/provider/yql_provider.h>
 
@@ -372,6 +373,31 @@ bool WriteSkipsRowsAbsentFromTable(TYdbOperation op) {
     return op == TYdbOperation::UpdateOn;
 }
 
+TExprNode::TPtr AddDefaultRowDependency(const TExprNode& node, const TCoArgument& rowArg, TExprContext& ctx) {
+    // Type annotation requires the dependency tail to use a single form.
+    const auto dependency = node.ChildrenSize() && TCoInnerDependsOn::Match(&node.Tail())
+        ? "InnerDependsOn" : "DependsOn";
+    auto children = node.ChildrenList();
+    children.emplace_back(ctx.NewCallable(node.Pos(), dependency, {rowArg.Ptr()}));
+    return ctx.ChangeChildren(node, std::move(children));
+}
+
+TCoLambda RewriteDefaultExpressionForRowScope(const TExprNode& lambda, const TCoArgument& rowArg,
+    bool (*isRowVolatile)(const TExprNode*), TExprContext& ctx)
+{
+    TNodeOnNodeOwnedMap clones;
+    auto copy = ctx.DeepCopy(lambda, ctx, clones, /*internStrings=*/false, /*copyTypes=*/false);
+
+    TOptimizeExprSettings settings(nullptr);
+    settings.VisitChanges = true;
+    TExprNode::TPtr rewritten;
+    const auto status = OptimizeExpr(copy, rewritten, [&](const TExprNode::TPtr& node, TExprContext& ctx) {
+        return isRowVolatile(node.Get()) ? AddDefaultRowDependency(*node, rowArg, ctx) : node;
+    }, ctx, settings);
+    YQL_ENSURE(status == IGraphTransformer::TStatus::Ok);
+    return TCoLambda(rewritten);
+}
+
 }   // namespace
 
 TVector<const TKikimrColumnMetadata*> CollectStoredGeneratedColumns(const TKikimrTableDescription& table) {
@@ -637,7 +663,7 @@ TBuildWriteInputResult ExtendInputRowsWithStoredGeneratedColumns(const TKiWriteT
 }
 
 TVector<TExprBase> BuildDefaultExpressionMembers(const TCoAtomList& defaultExprColumns,
-    const TKikimrTableDescription& table, TPositionHandle pos, TExprContext& ctx)
+    const TKikimrTableDescription& table, const TCoArgument& rowArg, TPositionHandle pos, TExprContext& ctx)
 {
     TVector<TExprBase> members;
     auto emptyRow = Build<TCoAsStruct>(ctx, pos).Done();
@@ -646,11 +672,12 @@ TVector<TExprBase> BuildDefaultExpressionMembers(const TCoAtomList& defaultExprC
         YQL_ENSURE(colMeta && colMeta->IsDefaultFromExpression(), "Column " << col.Value() << " has no DEFAULT expression");
         const auto* lambda = table.DefaultExpressionLambdas.FindPtr(col.Value());
         YQL_ENSURE(lambda, "DEFAULT expression of column " << col.Value() << " is not compiled");
+        auto rowScopedLambda = RewriteDefaultExpressionForRowScope(**lambda, rowArg, &TCoRandomBase::Match, ctx);
         members.push_back(
             Build<TCoNameValueTuple>(ctx, pos)
                 .Name(col)
                 .Value<TExprApplier>()
-                    .Apply(TCoLambda(*lambda))
+                    .Apply(rowScopedLambda)
                     .With(0, emptyRow)
                     .Build()
                 .Done());

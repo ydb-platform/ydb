@@ -32,6 +32,8 @@
 #include <util/string/ascii.h>
 #include <util/string/join.h>
 
+#include <utility>
+
 #ifdef GetMessage
     #undef GetMessage
 #endif
@@ -2695,6 +2697,8 @@ bool TSqlQuery::AlterTableAlterColumnSetDefault(const TRule_alter_table_alter_co
     TPosition pos(Context().Pos());
 
     const auto& defaultValueRule = node.GetRule_default_value5();
+    const bool wasDefaultExpression = std::exchange(Ctx_.Settings.IsDefaultExpression, true);
+    Y_DEFER { Ctx_.Settings.IsDefaultExpression = wasDefaultExpression; };
     TSqlExpression expr(*this);
     auto defaultExpr = Unwrap(expr.Build(defaultValueRule.GetRule_expr2()));
     if (!defaultExpr) {

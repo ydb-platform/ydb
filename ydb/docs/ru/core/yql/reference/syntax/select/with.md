@@ -1,12 +1,18 @@
 # WITH
 
-Задается после источника данных во `FROM` и используется для указания дополнительных подсказок использования таблиц. Подсказки нельзя задать для подзапросов и [именованных выражений](../expressions.md#named-nodes).
-
 {% if backend_name == "YDB" %}
 
 В {{ backend_name }} набор параметров `WITH` зависит от типа источника данных. Параметры формата и схемы используются при чтении внешних файлов и сообщений топика. Они не изменяют схему строковой или колоночной таблицы: для этого используется [ALTER TABLE](../alter_table/index.md).
 
+{% if feature_federated_queries %}
+
+* `SCHEMA` type — указание на то, что следует использовать указанную схему таблицы целиком, игнорируя схему в метаданных.
+
+{% endif %}
+
 {% else %}
+
+Задается после источника данных во `FROM` и используется для указания дополнительных подсказок использования таблиц. Подсказки нельзя задать для подзапросов и [именованных выражений](../expressions.md#named-nodes).
 
 Поддерживаются следующие значения:
 
@@ -20,15 +26,12 @@
 * `COLUMNS` type — указание на то, что следует использовать указанные типы для колонок, чьи имена совпадают с именами колонок таблицы в метаданных, а также какие колонки дополнительно присутствуют в таблице.
 * `IGNORETYPEV3`, `IGNORE_TYPE_V3` — задает флаг игнорирования type_v3 типов в таблице. Поведение аналогично заданию [прагмы yt.IgnoreTypeV3](../pragma.md), только для конкретного источника данных.
 
-{% endif %}
-
 {% if feature_federated_queries %}
 
 При работе с [внешними файловыми источниками данных](../../../../concepts/datamodel/external_data_source.md) можно дополнительно указывать ряд параметров:
 
-* `SCHEMA` — схема читаемых данных в виде [структуры](../../types/containers.md). Можно указать тип `Struct<...>` или список колонок, например `SCHEMA = (key String, value Int32)`.
 * `FORMAT` - формат хранимых данных в файловых хранилищах в [федеративных запросах](../../../../concepts/query_execution/federated_query/s3/formats.md). Допустимые значения: `csv_with_names`, `tsv_with_names`, `json_list`, `json_each_row`, `json_as_string`, `parquet`, `raw`.
-* `COMPRESSION` - формат сжатия файлов в файловых хранилищах в [федеративных запросах](../../../../concepts/query_execution/federated_query/s3/partition_projection.md). Допустимые значения: [gzip](https://ru.wikipedia.org/wiki/Gzip), [zstd](https://ru.wikipedia.org/wiki/Zstandard), [lz4](https://ru.wikipedia.org/wiki/LZ4), [brotli](https://ru.wikipedia.org/wiki/Brotli), [bzip2](https://ru.wikipedia.org/wiki/Bzip2), [xz](https://ru.wikipedia.org/wiki/XZ).
+* `COMPRESSION` - формат сжатия файлов в файловых хранилищах в [федеративных запросах](../../../../concepts/query_execution/federated_query/s3/partition_projection). Допустимые значения: [gzip](https://ru.wikipedia.org/wiki/Gzip), [zstd](https://ru.wikipedia.org/wiki/Zstandard), [lz4](https://ru.wikipedia.org/wiki/LZ4), [brotli](https://ru.wikipedia.org/wiki/Brotli), [bzip2](https://ru.wikipedia.org/wiki/Bzip2), [xz](https://ru.wikipedia.org/wiki/XZ).
 * `PARTITIONED_BY` - список [колонок партиционирования](../../../../concepts/query_execution/federated_query/s3/partitioning.md) данных в файловых хранилищах в федеративных запросах. Содержит список колонок в порядке их размещения в файловом хранилище.
 * `projection.enabled` - флаг включения [расширенного партиционирования данных](../../../../concepts/query_execution/federated_query/s3/partition_projection.md). Допустимые значения: `true`, `false`.
 * `projection.<field_name>.type` - тип поля [расширенного партиционирования данных](../../../../concepts/query_execution/federated_query/s3/partition_projection.md). Допустимые значения: `integer`, `enum`, `date`.
@@ -36,15 +39,6 @@
 
 {% endif %}
 
-<<<<<<< HEAD
-=======
-При чтении из [топика](../../../../concepts/datamodel/topic.md) в [потоковых запросах](../../../../dev/streaming-query/index.md) можно указывать параметры watermarks:
-
-{% include notitle [x](../../../../_includes/watermark_parameters.md) %}
-
-{% if backend_name != "YDB" %}
-
->>>>>>> 897c6ae5901 (docs: adapt shared YQL reference to YDB and remove YT-only guidance (#59993))
 При задании подсказок `SCHEMA` и `COLUMNS` в качестве значения типа type должен быть задан тип [структуры](../../types/containers.md).
 
 {% if feature_bulk_tables %}
@@ -53,11 +47,7 @@
 
 {% endif %}
 
-{% endif %}
-
 ## Примеры
-
-{% if backend_name != "YDB" %}
 
 ```yql
 SELECT key FROM my_table WITH INFER_SCHEMA;
@@ -82,8 +72,6 @@ SELECT key, value FROM my_table WITH COLUMNS Struct<value:Int32?>;
 ```yql
 SELECT key, value FROM EACH($my_tables) WITH SCHEMA Struct<key:String, value:List<Int32>>;
 ```
-<<<<<<< HEAD
-=======
 
 {% endif %}
 
@@ -99,20 +87,3 @@ WITH (
 ```
 
 {% endif %}
-
-```yql
-SELECT
-    *
-FROM
-    my_topic
-WITH (
-    FORMAT = json_each_row,
-    SCHEMA = (
-        ts String
-    ),
-    WATERMARK = __ydb_write_time - Interval("PT5S"),
-    WATERMARK_GRANULARITY = "PT1S",
-    WATERMARK_IDLE_TIMEOUT = "PT5S"
-);
-```
->>>>>>> 897c6ae5901 (docs: adapt shared YQL reference to YDB and remove YT-only guidance (#59993))

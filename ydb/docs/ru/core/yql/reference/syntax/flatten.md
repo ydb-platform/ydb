@@ -41,12 +41,8 @@ SELECT value, id FROM as_table($sample) FLATTEN BY (value);
 
 Такое преобразование может быть удобным в следующих случаях:
 
-<<<<<<< HEAD:ydb/docs/ru/core/yql/reference/syntax/flatten.md
 * Когда по ячейкам из столбца-контейнера необходимо вывести статистику (например, через [`GROUP BY`](group_by.md)).
-=======
-* Когда по ячейкам из столбца-контейнера необходимо вывести статистику (например, через [`GROUP BY`](group-by.md)).
 
->>>>>>> 897c6ae5901 (docs: adapt shared YQL reference to YDB and remove YT-only guidance (#59993)):ydb/docs/ru/core/yql/reference/syntax/select/flatten.md
 {% if feature_join %}
 
 * Когда в ячейках столбца-контейнера хранятся идентификаторы из другой таблицы, которую нужно присоединить с помощью [`JOIN`](join.md).
@@ -92,7 +88,6 @@ SELECT value, id FROM as_table($sample) FLATTEN BY (value);
 
    Чтобы фильтровать `NULL`-значения без размножения, необходимо уточнить операцию до `FLATTEN OPTIONAL BY`.
 
-   Начиная с YQL [YQL 2025.03](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.03.md), данное выражение также принимает любой не-Optional тип (в частности, применение на типе `NullType` вернёт `EmptyList`, Postgres-типы будут отфильтрованы по не-`NULL`, а другие типы данных будут отображены как есть).
 
 #### Примеры
 

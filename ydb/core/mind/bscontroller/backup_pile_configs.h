@@ -1,0 +1,56 @@
+#pragma once
+
+#include <ydb/core/base/blobstorage_common.h>
+#include <util/generic/maybe.h>
+
+#include <algorithm>
+#include <set>
+#include <vector>
+
+namespace NKikimr::NBsController {
+
+    class TBackupPileConfigs {
+        static constexpr size_t MaxInflight = 8;
+        using TMembers = std::set<std::pair<ui64, TGroupId>>;
+
+        TMembers Applied;
+        TMembers Unapplied;
+        size_t Reconfiguring = 0; // excludes initial provisioning
+
+    public:
+        void Add(TGroupId id, ui64 desired, TMaybe<ui64> applied) {
+            (applied == desired ? Applied : Unapplied).emplace(desired, id);
+            Reconfiguring += applied && *applied != desired;
+        }
+
+        void Remove(TGroupId id, ui64 desired, TMaybe<ui64> applied) {
+            (applied == desired ? Applied : Unapplied).erase({desired, id});
+            Reconfiguring -= applied && *applied != desired;
+        }
+
+        bool Empty() const {
+            return Applied.empty() && Unapplied.empty();
+        }
+
+        bool HasUpdates(ui64 revision) const {
+            return (!Unapplied.empty() && Unapplied.begin()->first < revision) ||
+                (Reconfiguring < MaxInflight && !Applied.empty() && Applied.begin()->first < revision);
+        }
+
+        std::vector<TGroupId> Next(ui64 revision) const {
+            std::vector<TGroupId> result;
+            auto append = [&](const TMembers& members, size_t limit) {
+                for (auto it = members.begin(); limit && it != members.end() && it->first < revision; ++it, --limit) {
+                    result.push_back(it->second);
+                }
+            };
+            // A new revision can repair existing attempts even when all rollout slots are occupied.
+            append(Unapplied, MaxInflight);
+            if (Reconfiguring < MaxInflight) {
+                append(Applied, std::min(MaxInflight - result.size(), MaxInflight - Reconfiguring));
+            }
+            return result;
+        }
+    };
+
+} // namespace NKikimr::NBsController

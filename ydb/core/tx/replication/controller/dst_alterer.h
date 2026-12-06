@@ -12,6 +12,7 @@ IActor* CreateDstAlterer(const TActorId& parent, ui64 schemeShardId,
     const TPathId& replicationPathId = {});
 IActor* CreateDstTopicAlterer(const TActorId& parent, ui64 schemeShardId,
     ui64 rid, ui64 tid, const TPathId& dstPathId, TReplication::EState desiredState,
-    TTopicMirrorSettings&& topicMirror, bool switchover = false, const TPathId& replicationPathId = {});
+    TTopicMirrorSettings&& topicMirror, bool switchover = false, const TPathId& replicationPathId = {},
+    ui32 partitionCount = 0);
 
 }

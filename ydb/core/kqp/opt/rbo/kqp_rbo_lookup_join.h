@@ -23,6 +23,12 @@ double EstimateRowsPerKeyPrefix(const NYql::TKikimrTableMetadata& meta, size_t p
 double EstimateLookupCostPerLeftRow(const NYql::TKikimrTableMetadata& target, const NYql::TKikimrTableMetadata& mainTableMeta,
                                     bool covering, size_t lookupPrefixLen, double points, const NYql::TTypeAnnotationContext* typeCtx);
 
+// A lookup key goes to storage as a value of its key column, so a join key of another type is cast to the column type.
+// Only casts which keep equality are allowed: an integer to another integer and Utf8 to String. A value out of the range
+// of the column casts to null, which equals no key. A fractional number would be rounded and find a key it does not
+// equal. Both types are without Optional.
+bool IsLookupKeyTypeCastable(const NYql::TTypeAnnotationNode* keyType, const NYql::TTypeAnnotationNode* columnType);
+
 // The right side of a lookup join: a read and an optional filter above it.
 struct TLookupJoinRightSide {
     TIntrusivePtr<TOpRead> Read;

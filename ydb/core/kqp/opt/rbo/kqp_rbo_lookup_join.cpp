@@ -1,6 +1,8 @@
 #include "kqp_rbo_lookup_join.h"
 #include "kqp_rbo_utils.h"
 
+#include <yql/essentials/core/yql_expr_type_annotation.h>
+
 namespace NKikimr::NKqp {
 
 using namespace NYql;
@@ -195,6 +197,23 @@ double EstimateLookupJoinCost(const NOpt::TKqpProviderContext& joinCostModel, co
     // The right side is probed, not read: its cost is replaced by the lookups of every left row
     return joinCostModel.ComputeJoinCost(leftStats, rightStats, outputRows, outputByteSize, EJoinAlgoType::LookupJoin) + leftStats.Cost
         + leftStats.Nrows * costPerLeftRow;
+}
+
+bool IsLookupKeyTypeCastable(const TTypeAnnotationNode* keyType, const TTypeAnnotationNode* columnType) {
+    if (!keyType || !columnType) {
+        return false;
+    }
+    // Types are interned in the expression context, so equal types are one node
+    if (keyType == columnType) {
+        return true;
+    }
+    if (keyType->GetKind() != ETypeAnnotationKind::Data || columnType->GetKind() != ETypeAnnotationKind::Data) {
+        return false;
+    }
+    const auto keySlot = keyType->Cast<TDataExprType>()->GetSlot();
+    const auto columnSlot = columnType->Cast<TDataExprType>()->GetSlot();
+    return (IsDataTypeIntegral(keySlot) && IsDataTypeIntegral(columnSlot))
+        || (keySlot == EDataSlot::Utf8 && columnSlot == EDataSlot::String);
 }
 
 std::optional<TLookupJoinRightSide> MatchLookupJoinRightSide(const TIntrusivePtr<IOperator>& input) {

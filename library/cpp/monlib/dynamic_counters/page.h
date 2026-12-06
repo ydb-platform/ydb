@@ -52,6 +52,12 @@ namespace NMonitoring {
         /// If set to Ignore, responds with 204 if the requested subgroup is not found
         void SetUnknownGroupPolicy(EUnknownGroupPolicy value);
 
+        // Optional exporter for a public request selecting this exact first-level subgroup.
+        struct {
+            TString Name, Value;
+            std::function<void(TDynamicCounters&, ICountableConsumer&)> Write;
+        } PublicExport;
+
     protected:
         virtual THolder<ICountableConsumer> CreateEncoder(IOutputStream* out, EFormat format, TStringBuf nameLabel, TCountableBase::EVisibility visibility) const;
     };

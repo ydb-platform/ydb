@@ -128,6 +128,7 @@ void TDynamicCountersPage::Output(NMonitoring::IMonHttpRequest& request) {
     }
 
     auto counters = Counters;
+    bool exportSubgroup = false;
 
     for (const auto& escaped : pathParts.empty() ? queryLabels : pathParts) {
         const auto part = CGIUnescapeRet(escaped);
@@ -143,6 +144,7 @@ void TDynamicCountersPage::Output(NMonitoring::IMonHttpRequest& request) {
                 labels.back())) {
 
             counters = child;
+            exportSubgroup = parts.size() == 1 && PublicExport.Write && labels.front() == PublicExport.Name && labels.back() == PublicExport.Value;
         } else {
             return HandleAbsentSubgroup(request);
         }
@@ -189,7 +191,11 @@ void TDynamicCountersPage::Output(NMonitoring::IMonHttpRequest& request) {
         encoder = FilterCallback(set, std::move(encoder));
     }
 
-    counters->Accept(TString(), TString(), *encoder);
+    if (exportSubgroup && encoder->Visibility() == TCountableBase::EVisibility::Public && IsVisible(counters->Visibility(), encoder->Visibility())) {
+        PublicExport.Write(*counters, *encoder);
+    } else {
+        counters->Accept({}, {}, *encoder);
+    }
     out.Flush();
 }
 

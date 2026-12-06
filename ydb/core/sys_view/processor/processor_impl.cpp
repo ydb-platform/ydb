@@ -15,11 +15,11 @@ namespace NSysView {
 
 namespace {
 
-NMonitoring::TDynamicCounterPtr CreateDetailedCounterGroup(
+TIntrusivePtr<NDetailedMetrics::TDatabaseCounters> CreateDetailedCounterGroup(
     NMonitoring::TCountableBase::EVisibility visibility = NMonitoring::TCountableBase::EVisibility::Public)
 {
     NProfiling::TMemoryTagScope memoryScope(NDetailedMetrics::ProcessorMemoryTag());
-    return MakeIntrusive<NMonitoring::TDynamicCounters>(visibility);
+    return MakeIntrusive<NDetailedMetrics::TDatabaseCounters>(visibility);
 }
 
 } // namespace

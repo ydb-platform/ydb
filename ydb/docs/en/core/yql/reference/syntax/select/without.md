@@ -1,12 +1,11 @@
 # WITHOUT
 
-Excluding columns from the result of `SELECT *`. The `IF EXISTS` modifier does not throw an error for missing columns.
+Excluding columns from the result of `SELECT *`.
 
 ## Examples
 
 ```yql
 SELECT * WITHOUT foo, bar FROM my_table;
-SELECT * WITHOUT IF EXISTS foo, bar FROM my_table;
 ```
 
 ```yql

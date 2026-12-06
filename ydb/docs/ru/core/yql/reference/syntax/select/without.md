@@ -1,12 +1,11 @@
 # WITHOUT
 
-Исключение столбцов из результата запроса `SELECT *`. С модификатором `IF EXISTS` не выдается ошибки для отсутствующих столбцов.
+Исключение столбцов из результата запроса `SELECT *`.
 
 ## Примеры
 
 ```yql
 SELECT * WITHOUT foo, bar FROM my_table;
-SELECT * WITHOUT IF EXISTS foo, bar FROM my_table;
 ```
 
 ```yql

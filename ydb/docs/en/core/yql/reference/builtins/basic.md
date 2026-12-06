@@ -1,8 +1,5 @@
-<<<<<<< HEAD
-=======
 <!-- markdownlint-disable MD022 MD031 -->
 
->>>>>>> 897c6ae5901 (docs: adapt shared YQL reference to YDB and remove YT-only guidance (#59993))
 # Basic built-in functions
 
 Below are the general-purpose functions. For specialized functions, there are separate articles: [aggregate functions](aggregation.md){% if feature_window_functions %}, [window functions](window.md){% endif %}, and functions for [lists](list.md), [dictionaries](dict.md), [structures](struct.md), [data types](types.md){% if feature_codegen %}, and [code generation](codegen.md){% endif %}.
@@ -1130,45 +1127,6 @@ LinearDestroy(T, [Linear<U1>...])->T
 This function is available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md).
 The function returns its first argument, consuming zero or more values ​​of the [linear](../types/linear.md) types listed after the first argument.
 
-## AsErased, PeekErased {#type_erasure}
-
-### Signature
-
-```yql
-AsErased(T)->Resource<_Erased>
-PeekErased(Resource<_Erased>, type U)->Optional<U>
-```
-
-Functions are available since version [YQL 2026.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2026.02.md).
-
-The `AsErased` function erases the value type, converting any input type to a fixed type. Passing a [Linear](../types/linear.md) type to `AsErased` is prohibited (but `DynamicLinear` type can be used).
-The `PeekErased` function checks whether the original type strictly matches the specified one. If the types do not match, an empty `Optional` is returned; otherwise, the filled-in value of the original type is returned.
-
-A typical use for these functions is to construct recursive functions and/or data. For example, a tree node type and its creation function might look like this:
-
-```yql
-$erased = TypeOf(AsErased(NULL));
-$nodeType = Struct<value: String, left: Optional<$erased>, right: Optional<$erased>>;
-
-$makeNode = ($value, $left, $right) -> {
-    RETURN CAST(
-        <|
-            value: $value,
-            left: if($left IS NOT NULL, AsErased($left)),
-            right: if($right IS NOT NULL, AsErased($right))
-        |> AS $nodeType
-    );
-};
-```
-
-### Example
-
-```yql
-$e = AsErased(1);
-SELECT PeekErased($e, Int32), -- 1
-       PeekErased($e, String) -- NULL
-```
-
 ## Block
 
 To use linear values, check the [language version selected by the server](../types/linear.md). Use at least the version required by the function you call.
@@ -1393,20 +1351,6 @@ The reverse operation is [Unwrap](#optional-ops).
 ```yql
 SELECT
   Just("my_string"); --  String?
-```
-
-## AsOptional {#asoptional}
-
-Available since version [YQL 2026.01](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2026.01.md). Adds the ability to contain `NULL` to the passed value. If the value's type is already optional, PostgreSQL type or `NULL`, it returns the value unchanged. Otherwise, it wraps the value in [Just](#optional-ops). Unlike [Just](#optional-ops), it does not add an additional level of nesting for already optional values.
-
-### Examples
-
-```yql
-SELECT
-  AsOptional(42), -- Just(42)
-  AsOptional(NULL), -- NULL
-  AsOptional(Just(42)), -- Just(42)
-  AsOptional(1p); -- 1p
 ```
 
 ## Unwrap {#unwrap}

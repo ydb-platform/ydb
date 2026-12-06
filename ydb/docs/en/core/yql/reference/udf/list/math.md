@@ -50,7 +50,6 @@ SELECT Math::IsFinite(1.0/0.0); -- false
 * `Math::ErfInv(Double{Flags:AutoMap}) -> Double`
 * `Math::ErfcInv(Double{Flags:AutoMap}) -> Double`
 * `Math::Exp(Double{Flags:AutoMap}) -> Double`
-* `Math::Expm1(Double{Flags:AutoMap}) -> Double`
 * `Math::Exp2(Double{Flags:AutoMap}) -> Double`
 * `Math::Fabs(Double{Flags:AutoMap}) -> Double`
 * `Math::Floor(Double{Flags:AutoMap}) -> Double`
@@ -65,11 +64,9 @@ SELECT Math::IsFinite(1.0/0.0); -- false
 * `Math::Tgamma(Double{Flags:AutoMap}) -> Double`
 * `Math::Trunc(Double{Flags:AutoMap}) -> Double`
 * `Math::Log(Double{Flags:AutoMap}) -> Double`
-* `Math::Log1p(Double{Flags:AutoMap}) -> Double`
 * `Math::Log2(Double{Flags:AutoMap}) -> Double`
 * `Math::Log10(Double{Flags:AutoMap}) -> Double`
 
-`Math::Expm1` and `Math::Log1p` are available since version [YQL 2026.03](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2026.03.md#math-module).
 
 ### Examples
 

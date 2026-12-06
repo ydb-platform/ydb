@@ -12473,11 +12473,27 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
     }
 
     // BatchSize is read from disk: a value whose record headers do not fit in the header sector
-    // must make restore skip the header instead of reading past the sector buffer.
+    // must make restore skip the header instead of reading past the sector buffer. The rest of the
+    // sector is filled with copies of the valid record (the last one truncated at the sector end), so
+    // every record that starts in the sector is well formed and only the sector bound rejects the header.
     Y_UNIT_TEST(PersistentBufferRestoreSkipsHeaderWithBatchSizeBeyondSector) {
         for (const ui32 batchSize : {100u, 1000u}) {
             CheckCorruptedHeaderIsSkippedOnRestore(96 + batchSize % 7,
-                [&](NDDisk::TPersistentBufferHeader& header, NDDisk::TPersistentBufferLsnRecordHeader&) {
+                [&](NDDisk::TPersistentBufferHeader& header, NDDisk::TPersistentBufferLsnRecordHeader& record) {
+                    const ui32 recordSize = record.Size;
+                    const ui32 recordFlags = record.Flags;
+                    UNIT_ASSERT_VALUES_EQUAL(recordSize, BlockSize);
+                    const size_t stride = sizeof(NDDisk::TPersistentBufferLsnRecordHeader)
+                        + sizeof(NDDisk::TPersistentBufferSectorInfo)
+                        + (recordFlags & NDDisk::TPersistentBufferLsnRecordHeader::HAS_PAYLOAD_CHECKSUMS ? sizeof(ui64) : 0);
+                    char* sector = reinterpret_cast<char*>(&header);
+                    const char* first = reinterpret_cast<const char*>(&record);
+                    const size_t firstOffset = sizeof(NDDisk::TPersistentBufferHeader);
+                    UNIT_ASSERT_EQUAL(first, sector + firstOffset);
+                    for (size_t pos = firstOffset + stride; pos < BlockSize; pos += stride) {
+                        memcpy(sector + pos, first, Min<size_t>(stride, BlockSize - pos));
+                    }
+                    UNIT_ASSERT_GT(size_t(batchSize), (BlockSize - firstOffset) / stride);
                     header.BatchSize = batchSize;
                 });
         }

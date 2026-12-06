@@ -214,9 +214,12 @@ protected:
             return;
         }
 
-        auto deadline = gpr_time_add(
-            gpr_now(GPR_CLOCK_MONOTONIC),
-            gpr_time_from_micros(timeout.MicroSeconds(), GPR_TIMESPAN));
+        const gpr_timespec span{
+            .tv_sec = static_cast<int64_t>(timeout.Seconds()),
+            .tv_nsec = static_cast<int32_t>(timeout.NanoSecondsOfSecond()),
+            .clock_type = GPR_TIMESPAN,
+        };
+        const auto deadline = gpr_time_add(gpr_now(GPR_CLOCK_MONOTONIC), span);
 
         {
             std::lock_guard guard(Mutex);

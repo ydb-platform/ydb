@@ -172,6 +172,16 @@ void TSessionPool::ReplySessionToUser(
     ctx->ReplySessionToUser(session);
 }
 
+std::unique_ptr<TKqpSessionCommon> TSessionPool::TakeSession(TSessions::iterator it) {
+    if (it == NextToSweep_) {
+        ++NextToSweep_;
+    }
+    auto session = std::move(it->second);
+    session->UpdateServerCloseHandler(nullptr);
+    Sessions_.erase(it);
+    return session;
+}
+
 void TSessionPool::GetSession(std::unique_ptr<IGetSessionCtx> ctx)
 {
     std::unique_ptr<TKqpSessionCommon> sessionImpl;
@@ -194,10 +204,7 @@ void TSessionPool::GetSession(std::unique_ptr<IGetSessionCtx> ctx)
             sessionSource = TSessionSource::Error;
         }
         if (sessionSource == TSessionSource::Pool && !Sessions_.empty()) {
-            auto it = std::prev(Sessions_.end());
-            it->second->UpdateServerCloseHandler(nullptr);
-            sessionImpl = std::move(it->second);
-            Sessions_.erase(it);
+            sessionImpl = TakeSession(std::prev(Sessions_.end()));
         }
 
         UpdateStats();
@@ -333,10 +340,7 @@ void TSessionPool::Drain(std::function<bool(std::unique_ptr<TKqpSessionCommon>&&
         std::lock_guard guard(Mtx_);
         Closed_ = close;
         for (auto it = Sessions_.begin(); it != Sessions_.end();) {
-            it->second->UpdateServerCloseHandler(nullptr);
-            const bool cont = cb(std::move(it->second));
-            it = Sessions_.erase(it);
-            if (!cont)
+            if (!cb(TakeSession(it++)))
                 break;
         }
         if (close) {
@@ -383,20 +387,16 @@ TPeriodicCb TSessionPool::CreatePeriodicTask(std::weak_ptr<ISessionClient> weakC
                 {
                     auto& sessions = Sessions_;
                     const auto revision = Endpoints_ ? Endpoints_->GetMembershipRevision() : 0;
-                    if (LastSweptRevision_ != revision) {
-                        auto it = sessions.begin();
-                        while (it != sessions.end() && sessionCountToProcess) {
-                            if (!it->second->DropIfOwnerMissing(Endpoints_)) {
-                                ++it;
-                            } else {
-                                it->second->UpdateServerCloseHandler(nullptr);
-                                sessionsToDelete.push_back(std::move(it->second));
-                                it = sessions.erase(it);
-                                --sessionCountToProcess;
-                            }
-                        }
-                        if (it == sessions.end()) {
-                            LastSweptRevision_ = revision;
+                    if (SweepRevision_ != revision) {
+                        SweepRevision_ = revision;
+                        NextToSweep_ = sessions.begin();
+                    }
+                    while (NextToSweep_ != sessions.end() && sessionCountToProcess) {
+                        if (NextToSweep_->second->DropIfOwnerMissing(Endpoints_)) {
+                            sessionsToDelete.push_back(TakeSession(NextToSweep_));
+                            --sessionCountToProcess;
+                        } else {
+                            ++NextToSweep_;
                         }
                     }
 
@@ -407,13 +407,9 @@ TPeriodicCb TSessionPool::CreatePeriodicTask(std::weak_ptr<ISessionClient> weakC
                         }
 
                         if (deletePredicate(it->second.get(), sessions.size())) {
-                            it->second->UpdateServerCloseHandler(nullptr);
-                            sessionsToDelete.emplace_back(std::move(it->second));
-                            sessions.erase(it++);
+                            sessionsToDelete.push_back(TakeSession(it++));
                         } else if (cmd) {
-                            it->second->UpdateServerCloseHandler(nullptr);
-                            sessionsToTouch.emplace_back(std::move(it->second));
-                            sessions.erase(it++);
+                            sessionsToTouch.push_back(TakeSession(it++));
                         } else {
                             it++;
                         }
@@ -481,8 +477,7 @@ void TSessionPool::OnCloseSession(const TKqpSessionCommon* s, std::shared_ptr<IS
                 it++;
                 continue;
             }
-            session = std::move(it->second);
-            Sessions_.erase(it);
+            session = TakeSession(it);
             break;
         }
     }

@@ -171,15 +171,18 @@ public:
         std::string_view) override;
 
 private:
+    using TSessions = std::multimap<TInstant, std::unique_ptr<TKqpSessionCommon>>;
+    std::unique_ptr<TKqpSessionCommon> TakeSession(TSessions::iterator it);
     void UpdateStats();
     static void ReplySessionToUser(TKqpSessionCommon* session, std::unique_ptr<IGetSessionCtx> ctx);
 
     mutable std::mutex Mtx_;
     bool Closed_;
     const TEndpointElectorSafe* Endpoints_ = nullptr;
-    std::uint64_t LastSweptRevision_ = 0;
+    std::uint64_t SweepRevision_ = 0;
 
-    std::multimap<TInstant, std::unique_ptr<TKqpSessionCommon>> Sessions_;
+    TSessions Sessions_;
+    TSessions::iterator NextToSweep_ = Sessions_.end();
     TWaitersQueue WaitersQueue_;
 
     std::int64_t ActiveSessions_;

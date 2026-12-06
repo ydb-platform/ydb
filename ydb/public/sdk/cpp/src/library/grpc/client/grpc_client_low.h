@@ -718,8 +718,8 @@ public:
                 FinishCallback = std::move(callback);
                 if (!ReadFinished) {
                     ReadFinished = true;
+                    Stream->Finish(&Status, OnFinishedTag.Prepare());
                 }
-                Stream->Finish(&Status, OnFinishedTag.Prepare());
                 return;
             }
             if (FinishedOk) {

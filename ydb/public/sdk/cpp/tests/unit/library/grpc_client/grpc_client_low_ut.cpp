@@ -21,6 +21,13 @@ public:
         stream->StartCall(tag);
         return stream;
     }
+
+    std::unique_ptr<grpc::ClientAsyncReader<grpc::ByteBuffer>> OpenRead(grpc::ClientContext* context,
+        const grpc::ByteBuffer& request, grpc::CompletionQueue* queue, void* tag) {
+        const grpc::internal::RpcMethod method("/test.Stream/Idle", grpc::internal::RpcMethod::SERVER_STREAMING);
+        return std::unique_ptr<grpc::ClientAsyncReader<grpc::ByteBuffer>>(
+            grpc::internal::ClientAsyncReaderFactory<grpc::ByteBuffer>::Create(ChannelInterface.get(), queue, method, context, request, true, tag));
+    }
 };
 
 namespace NYdbGrpc::inline Dev {
@@ -284,16 +291,24 @@ Y_UNIT_TEST_SUITE(ChannelRetirementTests) {
         UNIT_ASSERT(!otherChannel.expired());
     }
 
+    class TIdleService final : public grpc::CallbackGenericService {
+        grpc::ServerGenericBidiReactor* CreateReactor(grpc::GenericCallbackServerContext*) override {
+            class TIdleStream final : public grpc::ServerGenericBidiReactor {
+            public:
+                TIdleStream() { StartRead(&Request_); }
+
+            private:
+                void OnCancel() override { Finish(grpc::Status::CANCELLED); }
+                void OnDone() override { delete this; }
+
+                grpc::ByteBuffer Request_;
+            };
+            return new TIdleStream;
+        }
+    };
+
     Y_UNIT_TEST(ClosingChannelFinishesAnIdleStream) {
-        class TIdleService final : public grpc::CallbackGenericService {
-            grpc::ServerGenericBidiReactor* CreateReactor(grpc::GenericCallbackServerContext*) override {
-                class TIdleStream final : public grpc::ServerGenericBidiReactor {
-                    void OnCancel() override { Finish(grpc::Status::CANCELLED); }
-                    void OnDone() override { delete this; }
-                };
-                return new TIdleStream;
-            }
-        } idleService;
+        TIdleService idleService;
         auto server = grpc::ServerBuilder().RegisterCallbackGenericService(&idleService).BuildAndStart();
         UNIT_ASSERT(server);
         TManualEvent opened, finished;
@@ -318,6 +333,40 @@ Y_UNIT_TEST_SUITE(ChannelRetirementTests) {
         UNIT_ASSERT(!finished.WaitT(TDuration::Zero()));
         lifetime->Calls.request_stop();
         UNIT_ASSERT(finished.WaitT(TDuration::Seconds(10)));
+        UNIT_ASSERT_VALUES_EQUAL(result.GRpcStatusCode, static_cast<int>(grpc::StatusCode::CANCELLED));
+    }
+
+    Y_UNIT_TEST(FinishWhileChannelCloseIsFinishingAnIdleReader) {
+        TIdleService idleService;
+        auto server = grpc::ServerBuilder().RegisterCallbackGenericService(&idleService).BuildAndStart();
+        UNIT_ASSERT(server);
+        auto lifetime = std::make_shared<TChannelLifetime>(true);
+        TManualEvent finished;
+        TGrpcStatus result;
+        bool connected = false;
+        TGRpcClientLow client(1);
+        Y_DEFER { client.Stop(true); };
+        TStubsHolder holder(server->InProcessChannel({}));
+        auto connection = client.CreateEndpointServiceConnection<TService>(holder, lifetime);
+        grpc::Slice slice("open", 4);
+        grpc::ByteBuffer request(&slice, 1);
+        connection->DoStreamRequest<grpc::ByteBuffer, grpc::ByteBuffer>(request, [&](TGrpcStatus&& status, auto stream) {
+            if (!stream) {
+                result = std::move(status);
+                finished.Signal();
+                return;
+            }
+            connected = true;
+            lifetime->Retired = true;
+            lifetime->Calls.request_stop();
+            // The sole completion worker cannot deliver cancellation's Finish until this callback returns.
+            stream->Finish([&](TGrpcStatus&& status) {
+                result = std::move(status);
+                finished.Signal();
+            });
+        }, &TTestStub::OpenRead);
+        UNIT_ASSERT(finished.WaitT(TDuration::Seconds(10)));
+        UNIT_ASSERT_C(connected, result.Msg);
         UNIT_ASSERT_VALUES_EQUAL(result.GRpcStatusCode, static_cast<int>(grpc::StatusCode::CANCELLED));
     }
 }

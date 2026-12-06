@@ -364,7 +364,7 @@ Y_UNIT_TEST(SweepFindsFutureDatedOwnersBeyondTheMaintenanceBatch) {
         }
     };
     constexpr size_t batch = NSessionPool::PERIODIC_ACTION_BATCH_SIZE;
-    constexpr size_t healthy = batch + 1;
+    constexpr size_t healthy = batch + 2;
     constexpr size_t retired = batch + 2;
     TEndpointElectorSafe endpoints;
     auto client = std::make_shared<TClient>();
@@ -389,6 +389,14 @@ Y_UNIT_TEST(SweepFindsFutureDatedOwnersBeyondTheMaintenanceBatch) {
     UNIT_ASSERT(tick({}, EStatus::SUCCESS));
     UNIT_ASSERT_VALUES_EQUAL(pool.GetCurrentPoolSize(), healthy);
     UNIT_ASSERT_VALUES_EQUAL(pool.GetActiveSessions(), 0);
+
+    endpoints.SetNewState({});
+    UNIT_ASSERT(tick({}, EStatus::SUCCESS));
+    UNIT_ASSERT_VALUES_EQUAL(pool.GetCurrentPoolSize(), 2);
+    // A partial drain takes the next session the membership sweep would visit.
+    pool.Drain([](auto&&) { return false; }, false);
+    UNIT_ASSERT(tick({}, EStatus::SUCCESS));
+    UNIT_ASSERT_VALUES_EQUAL(pool.GetCurrentPoolSize(), 0);
 }
 
 Y_UNIT_TEST(RejectedOwnerTransfersTheLastSlotToALateWaiter) {

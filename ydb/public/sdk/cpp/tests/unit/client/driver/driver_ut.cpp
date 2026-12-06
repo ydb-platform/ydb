@@ -591,17 +591,20 @@ Y_UNIT_TEST_SUITE(CppGrpcClientSimpleTest) {
         UNIT_ASSERT(freshCall.GetValue(TDuration::Seconds(10)).IsSuccess());
     }
 
-    Y_UNIT_TEST(UnlimitedChannelCloseLetsAnInFlightCallFinish) {
-        TEndpointRemovalFixture fixture;
-        TDriver driver(fixture.Config().SetGrpcChannelCloseTimeout(TDuration::Max()));
-        TTableClient client(driver);
-        Y_DEFER { fixture.Table.Release.Signal(); };
-        auto session = client.CreateSession().GetValueSync().GetSession();
-        auto call = session.KeepAlive();
-        UNIT_ASSERT(fixture.Table.UnaryStarted.WaitT(TDuration::Seconds(10)));
-        fixture.SetListed(driver, false);
-        fixture.Table.Release.Signal();
-        UNIT_ASSERT(call.GetValue(TDuration::Seconds(10)).IsSuccess());
+    Y_UNIT_TEST(LargeAndUnlimitedChannelCloseLetAnInFlightCallFinish) {
+        for (auto timeout : {TDuration::Max(), TDuration::Max() - TDuration::MicroSeconds(1)}) {
+            TEndpointRemovalFixture fixture;
+            TDriver driver(fixture.Config().SetGrpcChannelCloseTimeout(timeout));
+            TTableClient client(driver);
+            Y_DEFER { fixture.Table.Release.Signal(); };
+            auto session = client.CreateSession().GetValueSync().GetSession();
+            auto call = session.KeepAlive();
+            UNIT_ASSERT(fixture.Table.UnaryStarted.WaitT(TDuration::Seconds(10)));
+            fixture.SetListed(driver, false);
+            UNIT_ASSERT(!call.Wait(TDuration::MilliSeconds(100)));
+            fixture.Table.Release.Signal();
+            UNIT_ASSERT(call.GetValue(TDuration::Seconds(10)).IsSuccess());
+        }
     }
 
     Y_UNIT_TEST(RejectUnlistedSessionOwners) {

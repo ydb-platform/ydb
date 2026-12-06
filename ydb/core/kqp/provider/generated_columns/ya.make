@@ -18,6 +18,7 @@ PEERDIR(
     yql/essentials/core/sql_types
     yql/essentials/core/type_ann
     yql/essentials/minikql
+    yql/essentials/providers/common/schema/expr
     yql/essentials/sql
     yql/essentials/sql/settings
     yql/essentials/sql/v1/proto_parser

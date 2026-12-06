@@ -462,7 +462,7 @@ IGraphTransformer::TStatus CompileDefaultExpressionLambdas(TKikimrTableDescripti
     }
 
     const TString query = AssembleDefaultQuery(batch.Expressions);
-    const auto sql = MakeColumnExpressionSql(sessionCtx.Query().Type, cluster, sessionCtx.Config(), ctx, typeCtx.Modules);
+    const auto sql = MakeColumnExpressionSql(EKikimrQueryType::Query, cluster, sessionCtx.Config(), ctx, typeCtx.Modules);
     auto lambdas = CompileDefaultExprs(query, batch.ColumnNames, ctx, sql);
     if (!lambdas) {
         return IGraphTransformer::TStatus::Error;

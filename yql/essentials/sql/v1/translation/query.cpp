@@ -10,6 +10,7 @@
 #include <library/cpp/charset/ci_string.h>
 
 #include <util/digest/fnv.h>
+#include <util/generic/scope.h>
 #include <util/generic/string.h>
 #include <yql/essentials/public/issue/yql_issue.h>
 
@@ -1385,6 +1386,13 @@ public:
 
                 if (col.Default && col.Default->Expr) {
                     const auto& defaultExpr = *col.Default;
+                    const auto previousColumn = ctx.DefaultExpressionColumn;
+                    Y_DEFER {
+                        ctx.DefaultExpressionColumn = previousColumn;
+                    };
+                    if (Table_.Service == KikimrProviderName || Table_.Service == YdbProviderName) {
+                        ctx.DefaultExpressionColumn = col.Name;
+                    }
                     if (!defaultExpr.Expr->Init(ctx, src)) {
                         ctx.Error(col.Pos) << "Failed to translate DEFAULT expression of column " << col.Name;
                         return false;

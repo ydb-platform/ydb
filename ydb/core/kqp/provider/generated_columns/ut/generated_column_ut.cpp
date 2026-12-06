@@ -35,6 +35,57 @@ Y_UNIT_TEST_SUITE(GeneratedColumnCompiler) {
         UNIT_ASSERT(IsSameAnnotation(*result->at(0).Lambda->GetTypeAnn(), *IntType));
     }
 
+    Y_UNIT_TEST_F(OwnsTypesImportedFromAnIndependentSchema, TFixture) {
+        TMaybe<TCompiledGeneratedColumn> checked;
+        {
+            TExprContext schema;
+            const auto* field = schema.MakeType<TOptionalExprType>(schema.MakeType<TDataExprType>(EDataSlot::Int32));
+            const auto* row = schema.MakeType<TStructExprType>(TVector<const TItemExprType*>{schema.MakeType<TItemExprType>("lhs", field)});
+            TGeneratedColumnValidation validation{*row, Generated, Types, nullptr, false};
+            checked = ValidateGeneratedColumn({"g", "lhs", field}, Sql, validation, Ctx);
+            UNIT_ASSERT_C(checked, Ctx.IssueManager.GetIssues().ToString());
+        }
+        const auto* field = Ctx.MakeType<TOptionalExprType>(IntType);
+        const auto* row = Ctx.MakeType<TStructExprType>(TVector<const TItemExprType*>{Ctx.MakeType<TItemExprType>("lhs", field)});
+        UNIT_ASSERT(checked->Lambda->Head().Head().GetTypeAnn().Get() == row);
+        UNIT_ASSERT(checked->Lambda->GetTypeAnn().Get() == field);
+        UNIT_ASSERT(ValidateGeneratedColumn({"g", "1", IntType}, Sql, Validation, Ctx));
+    }
+
+    Y_UNIT_TEST_F(PreservesOuterCompilationStateOnSuccessAndError, TFixture) {
+        Ctx.Step.Done(TExprStep::ExpandApplyForLambdas);
+        Ctx.RepeatTransformCounter = 17;
+        Types.ExpectedTypes[10000] = IntType;
+        Types.ExpectedColumnOrders[10000];
+        const auto checkState = [&] {
+            UNIT_ASSERT(Types.ExpectedTypes.at(10000) == IntType);
+            UNIT_ASSERT(Types.ExpectedColumnOrders.contains(10000));
+            for (int i = 0; i < TExprStep::LastLevel; ++i) {
+                UNIT_ASSERT_VALUES_EQUAL(Ctx.Step.IsDone(static_cast<TExprStep::ELevel>(i)), i == TExprStep::ExpandApplyForLambdas);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(Ctx.RepeatTransformCounter, 17u);
+        };
+        UNIT_ASSERT_C(ValidateGeneratedColumn({"g", "(($x) -> { RETURN $x + 1; })(lhs)"}, Sql, Validation, Ctx),
+            Ctx.IssueManager.GetIssues().ToString());
+        checkState();
+        UNIT_ASSERT(!ValidateGeneratedColumn({"g", "ListLength(lhs)"}, Sql, Validation, Ctx));
+        checkState();
+    }
+
+    Y_UNIT_TEST_F(MissingUdfServicesProduceAColumnIssueEvenInsideTypeOf, TFixture) {
+        Validation.DisablePgCompatibility = true;
+        UNIT_ASSERT(!ValidateGeneratedColumn({"g", "FormatType(TypeOf(String::AsciiToUpper(CAST(lhs AS String))))"},
+            Sql, Validation, Ctx));
+        const auto issues = Ctx.IssueManager.GetIssues().ToString();
+        UNIT_ASSERT_STRING_CONTAINS(issues, "Validating generated column g");
+        UNIT_ASSERT_STRING_CONTAINS(issues, "UDF resolver and user data storage");
+    }
+
+    Y_UNIT_TEST_F(MissingFileStorageProducesAColumnIssueInsideTypeOf, TFixture) {
+        UNIT_ASSERT(!ValidateGeneratedColumn({"g", "FormatType(TypeOf(FileContent('input')))"}, Sql, Validation, Ctx));
+        UNIT_ASSERT_STRING_CONTAINS(Ctx.IssueManager.GetIssues().ToString(), "user data storage");
+    }
+
     Y_UNIT_TEST_F(ValidationRequiresRowSchema, TFixture) {
         const TVector<TGeneratedColumnDefinition> columns = {{"g", "lhs + 1"}};
         UNIT_ASSERT(!CompileGeneratedColumns(columns, Sql, Ctx, /*validate=*/true));

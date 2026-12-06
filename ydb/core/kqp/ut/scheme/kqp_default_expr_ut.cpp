@@ -775,6 +775,10 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             "Expected (optional) list or dict type, but got: Uint64");
         UNIT_ASSERT_STRING_CONTAINS(badType, "DEFAULT expression of column second_default");
 
+        const auto earlyError = fixture.Rejects(ddl("1ul + EvaluateExpr(ListLength(1))"),
+            "Expected (optional) list or dict type, but got: Int32");
+        UNIT_ASSERT_STRING_CONTAINS(earlyError, "DEFAULT expression of column second_default");
+
         const auto unbound = fixture.Rejects(TStringBuilder() << "$factor = 0ul;\n"
             << ddl("RandomNumber(2) * $factor"), "Unknown name: $factor");
         UNIT_ASSERT_STRING_CONTAINS(unbound, "Compiling DEFAULT expression of column second_default");
@@ -1315,6 +1319,18 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "v"), expression);
         fixture.Exec("INSERT INTO TestTable (k) VALUES (2);");
         fixture.Check("SELECT k, FromPg(v) FROM TestTable ORDER BY k;", "[[1;[42]];[2;[42]]]");
+    }
+
+    Y_UNIT_TEST(TableApiRecompilesDefaultWithTheCreationDialect) {
+        auto appConfig = DefaultExprAppConfig();
+        appConfig.MutableFeatureFlags()->SetDisablePgCompatibility(false);
+        TTestFixture fixture(TKikimrSettings(appConfig).SetWithSampleTables(false));
+        fixture.Exec(DefaultExprDDL("v Bool DEFAULT (ToPg(CAST(RandomNumber(1) AS String)) LIKE '1%')"));
+        auto session = fixture.Runner().GetTableClient().CreateSession().ExtractValueSync().GetSession();
+        const auto result = session.ExecuteDataQuery("INSERT INTO `/Root/TestTable` (k) VALUES (1);",
+            NYdb::NTable::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        fixture.Check("SELECT v IS NOT NULL FROM TestTable;", "[[%true]]");
     }
 
     Y_UNIT_TEST(PersistedPgDefaultUsesCurrentCompatibilityPolicy) {

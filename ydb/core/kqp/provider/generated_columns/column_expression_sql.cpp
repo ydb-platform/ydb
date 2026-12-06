@@ -410,6 +410,7 @@ TExprNode::TPtr CompileSql(const TString& sqlText, TExprContext& ctx,
     auto translationSettings = sql.Settings;
     translationSettings.Mode = NSQLTranslation::ESqlMode::LIMITED_VIEW;
     // Stored expressions use the same IN semantics across DDL, reads and writes.
+    translationSettings.Flags.erase("DisableAnsiInForEmptyOrNullableItemsCollections");
     translationSettings.Flags.insert("AnsiInForEmptyOrNullableItemsCollections");
 
     NSQLTranslation::TTranslators translators(nullptr,

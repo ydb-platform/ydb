@@ -3,13 +3,81 @@
 #include "row_expression_determinism.h"
 
 #include <ydb/core/kqp/common/pg_policy/pg_policy.h>
+#include <yql/essentials/core/type_ann/type_ann_expr.h>
 #include <yql/essentials/core/yql_expr_type_annotation.h>
+#include <yql/essentials/providers/common/schema/expr/yql_expr_schema.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/scope.h>
 #include <util/string/builder.h>
 
 namespace NYql {
 namespace {
+
+// Type annotations are interned per TExprContext. A schema supplied by a separate
+// caller must not leave pointers to its arena in the compiled expression.
+const TTypeAnnotationNode* InternColumnType(const TTypeAnnotationNode& type, TExprContext& ctx) {
+    const auto local = ctx.TypeSet.find(&type);
+    if (local != ctx.TypeSet.end()) {
+        return *local;
+    }
+    return NCommon::ParseTypeFromYson(NCommon::TypeToYsonNode(&type), ctx);
+}
+
+TAutoPtr<IGraphTransformer> MakeColumnCallableAnnotator(const TGeneratedColumnValidation& validation) {
+    auto& types = validation.Types;
+    auto factory = NKikimr::NKqp::CreateKqpTypeAnnCallableFactory(types, validation.DisablePgCompatibility);
+    auto inner = factory ? factory() : CreateExtCallableTypeAnnotationTransformer(types, /*instantOnly=*/true);
+    if (types.UdfResolver && types.UserDataStorage) {
+        return inner;
+    }
+
+    // Check at dispatch time: annotation can introduce a Udf, even while inferring TypeOf.
+    return CreateFunctorTransformer([inner, hasStorage = bool(types.UserDataStorage)](const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {
+        if (input->IsCallable({"SqlCall", "Udf", "ScriptUdf"})) {
+            ctx.AddError(TIssue(ctx.GetPosition(input->Pos()), "UDF type annotation requires a UDF resolver and user data storage"));
+            return IGraphTransformer::TStatus(IGraphTransformer::TStatus::Error);
+        }
+        if (!hasStorage && input->IsCallable({"FileContent", "FilePath", "FolderPath"})) {
+            ctx.AddError(TIssue(ctx.GetPosition(input->Pos()), "File type annotation requires user data storage"));
+            return IGraphTransformer::TStatus(IGraphTransformer::TStatus::Error);
+        }
+        return inner->Transform(input, output, ctx);
+    }).Release();
+}
+
+bool AnnotateGeneratedColumn(TExprNode::TPtr& lambda, const TGeneratedColumnValidation& validation, TExprContext& ctx) {
+    // A row lambda has no provider I/O or query-level expression evaluation stages.
+    // Run lambda expansion and scalar annotation with their own traversal state.
+    const auto steps = ctx.Step;
+    const auto repeats = ctx.RepeatTransformCounter;
+    auto cycleDetector = ctx.CycleDetector;
+    auto expectedTypes = std::exchange(validation.Types.ExpectedTypes, {});
+    auto expectedOrders = std::exchange(validation.Types.ExpectedColumnOrders, {});
+    Y_DEFER {
+        validation.Types.ExpectedTypes = std::move(expectedTypes);
+        validation.Types.ExpectedColumnOrders = std::move(expectedOrders);
+        ctx.Step = steps;
+        ctx.RepeatTransformCounter = repeats;
+        if (cycleDetector) {
+            ctx.CycleDetector.ConstructInPlace(std::move(*cycleDetector));
+        }
+    };
+    ctx.Step.Reset();
+    ctx.RepeatTransformCounter = 0;
+
+    // Expanding a nested lambda can replace the outer row argument.
+    // Bind the schema to the expanded lambda before annotating its body.
+    if (ExpandApplyNoRepeat(lambda, lambda, ctx, validation.Types) != IGraphTransformer::TStatus::Ok) {
+        return false;
+    }
+    const auto* row = InternColumnType(validation.RowType, ctx);
+    if (!row || !UpdateLambdaAllArgumentsTypes(lambda, {row}, ctx)) {
+        return false;
+    }
+    auto annotator = CreateTypeAnnotationTransformer(MakeColumnCallableAnnotator(validation), validation.Types);
+    return InstantTransform(*annotator, lambda, ctx) == IGraphTransformer::TStatus::Ok;
+}
 
 bool CheckGeneratedColumnDependencies(const TString& name, const THashSet<TString>& refs,
     const TGeneratedColumnValidation& validation, TPosition pos, TExprContext& ctx)
@@ -36,7 +104,11 @@ bool CheckGeneratedColumnType(const TGeneratedColumnDefinition& column, const TE
     if (!column.DeclaredType) {
         return true;
     }
-    const auto& declared = *column.DeclaredType;
+    const auto* localType = InternColumnType(*column.DeclaredType, ctx);
+    if (!localType) {
+        return false;
+    }
+    const auto& declared = *localType;
     const auto& inferred = *lambda.GetTypeAnn();
     if (!IsSameAnnotation(RemoveOptionality(declared), RemoveOptionality(inferred))) {
         ctx.AddError(TIssue(ctx.GetPosition(lambda.Pos()), TStringBuilder() << "Generated column " << column.Name
@@ -78,8 +150,7 @@ TMaybe<TCompiledGeneratedColumn> ValidateGeneratedColumn(const TGeneratedColumnD
         return Nothing();
     }
 
-    if (!UpdateLambdaAllArgumentsTypes(lambda, {&validation.RowType}, ctx)
-        || !NKikimr::NKqp::InstantAnnotateKqpTypes(lambda, ctx, validation.Types, validation.DisablePgCompatibility)) {
+    if (!AnnotateGeneratedColumn(lambda, validation, ctx)) {
         return Nothing();
     }
     if (!lambda->GetTypeAnn()) {

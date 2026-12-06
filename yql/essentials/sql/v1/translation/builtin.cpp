@@ -702,6 +702,31 @@ public:
     }
 };
 
+class TEvaluateExpr final: public TCallNode {
+public:
+    TEvaluateExpr(TPosition pos, const TVector<TNodePtr>& args)
+        : TCallNode(pos, "EvaluateExpr", 1, 1, args)
+    {
+    }
+
+    bool DoInit(TContext& ctx, ISource* src) override {
+        if (!TCallNode::DoInit(ctx, src)) {
+            return false;
+        }
+        if (ctx.DefaultExpressionColumn) {
+            // Evaluation detaches its argument from the DDL before type annotation.
+            const TString message = TStringBuilder() << "DEFAULT expression of column " << ctx.DefaultExpressionColumn;
+            Nodes_[1] = Y("WithIssue", Args_[0], Q(TString(Pos_.File.data(), Pos_.File.size())),
+                          Q(ToString(Pos_.Row)), Q(ToString(Pos_.Column)), Q(message));
+        }
+        return true;
+    }
+
+    TPtr DoClone() const override {
+        return new TEvaluateExpr(Pos_, CloneContainer(Args_));
+    }
+};
+
 class TYqlWithIssue final: public TCallNode {
 public:
     TYqlWithIssue(TPosition pos, const TVector<TNodePtr>& args)
@@ -3354,7 +3379,7 @@ struct TBuiltinFuncData {
             {"ensure", {"Ensure", "Normal", BuildNamedArgcBuiltinFactoryCallback<TCallNodeImpl>("EnsureWarn", 2, 3)}},
             {"withsideeffects", {"WithSideEffects", "Normal", BuildSimpleBuiltinFactoryCallback<TSideEffects<false>>(), NYql::NFeature::SideEffects.MinLangVer}},
             {"withsideeffectsmode", {"WithSideEffectsMode", "Normal", BuildSimpleBuiltinFactoryCallback<TSideEffects<true>>(), NYql::NFeature::SideEffects.MinLangVer}},
-            {"evaluateexpr", {"EvaluateExpr", "Normal", BuildNamedArgcBuiltinFactoryCallback<TCallNodeImpl>("EvaluateExpr", 1, 1)}},
+            {"evaluateexpr", {"EvaluateExpr", "Normal", BuildSimpleBuiltinFactoryCallback<TEvaluateExpr>()}},
             {"evaluateatom", {"EvaluateAtom", "Normal", BuildNamedArgcBuiltinFactoryCallback<TCallNodeImpl>("EvaluateAtom", 1, 1)}},
             {"evaluatetype", {"EvaluateType", "Normal", BuildNamedArgcBuiltinFactoryCallback<TCallNodeImpl>("EvaluateType", 1, 1)}},
             {"block", {"Block", "Normal", BuildNamedArgcBuiltinFactoryCallback<TCallNodeImpl>("Block", 1, 1)}},

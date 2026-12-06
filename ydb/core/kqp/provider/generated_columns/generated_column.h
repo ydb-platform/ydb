@@ -21,10 +21,13 @@ struct TGeneratedColumnDefinition {
 };
 
 // Borrowed for the duration of validation. RowType describes all available inputs,
-// including their nullability. GeneratedColumns also includes forward declarations.
+// including their nullability. RowType and DeclaredType may come from another expression
+// context. GeneratedColumns also includes forward declarations.
 struct TGeneratedColumnValidation {
     const TStructExprType& RowType;
     const THashSet<TString>& GeneratedColumns;
+    // The YQL environment used with the destination TExprContext. UDF annotation
+    // additionally requires Types.UdfResolver and Types.UserDataStorage.
     TTypeAnnotationContext& Types;
     // Without a registry, expressions invoking UDFs cannot establish a trusted binding.
     const NKikimr::NMiniKQL::IFunctionRegistry* Registry;

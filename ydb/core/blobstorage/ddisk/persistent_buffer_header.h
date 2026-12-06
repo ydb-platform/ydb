@@ -118,6 +118,21 @@ namespace NKikimr::NDDisk {
     );
 #pragma pack(pop)
 
+    // Size, in bytes, of one LSN record's metadata block within the shared 4 KiB batch header sector:
+    // TPersistentBufferLsnRecordHeader + its TPersistentBufferSectorInfo[] location array, plus an
+    // optional trailing ui64 PayloadChecksums[] (one entry per data sector) when the record carries
+    // sender-supplied checksums. Used to lay out the header sector (SlicePersistentBuffer /
+    // ProcessPersistentBufferBatchWrite), to decide whether one more record still fits in an
+    // already-open batch (ProcessPersistentBufferBatchWriteData) and to validate a header sector on
+    // restore (IsPersistentBufferBatchLayoutValid) - MaxLsnsPerPack only bounds the pre-allocated
+    // data-sector budget and is deliberately not tightened for checksums, since checksums add
+    // header-sector bytes, not data sectors.
+    inline ui32 LsnRecordMetadataSize(ui32 dataSectorsCnt, bool hasPayloadChecksums) {
+        return sizeof(TPersistentBufferLsnRecordHeader)
+            + dataSectorsCnt * sizeof(TPersistentBufferSectorInfo)
+            + (hasPayloadChecksums ? dataSectorsCnt * sizeof(ui64) : 0);
+    }
+
     // Checks that the record headers, sector location arrays and optional payload checksums that a
     // batch header sector claims (BatchSize records) lie inside the sector and that every record
     // spans a whole number of sectors, between 1 and MaxSectorsPerBufferRecord. The sector content is read from disk and,
@@ -142,13 +157,12 @@ namespace NKikimr::NDDisk {
                     || sectorsCnt > TPersistentBufferLsnRecordHeader::MaxSectorsPerBufferRecord) {
                 return false;
             }
-            const size_t perSectorBytes = sizeof(TPersistentBufferSectorInfo)
-                + (record->Flags & TPersistentBufferLsnRecordHeader::HAS_PAYLOAD_CHECKSUMS ? sizeof(ui64) : 0);
-            pos += sizeof(TPersistentBufferLsnRecordHeader);
-            if (sectorsCnt * perSectorBytes > sectorSize - pos) {
+            const size_t recordBytes = LsnRecordMetadataSize(sectorsCnt,
+                (record->Flags & TPersistentBufferLsnRecordHeader::HAS_PAYLOAD_CHECKSUMS) != 0);
+            if (recordBytes > sectorSize - pos) {
                 return false;
             }
-            pos += sectorsCnt * perSectorBytes;
+            pos += recordBytes;
         }
         return true;
     }

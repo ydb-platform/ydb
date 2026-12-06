@@ -15,20 +15,6 @@ namespace NKikimr::NDDisk {
     static constexpr ui32 MaxLsnsPerPack = (DataAlignment - sizeof(TPersistentBufferHeader))
         / (sizeof(TPersistentBufferLsnRecordHeader) + TPersistentBufferLsnRecordHeader::MaxSectorsPerPackBufferRecord * sizeof(TPersistentBufferSectorInfo));
 
-    // Size, in bytes, of one LSN record's metadata block within the shared 4 KiB batch header sector:
-    // TPersistentBufferLsnRecordHeader + its TPersistentBufferSectorInfo[] location array, plus an
-    // optional trailing ui64 PayloadChecksums[] (one entry per data sector) when the record carries
-    // sender-supplied checksums. Used both to lay out the header sector (SlicePersistentBuffer /
-    // ProcessPersistentBufferBatchWrite) and to decide whether one more record still fits in an
-    // already-open batch (ProcessPersistentBufferBatchWriteData) - MaxLsnsPerPack above only bounds
-    // the pre-allocated data-sector budget and is deliberately not tightened for checksums, since
-    // checksums add header-sector bytes, not data sectors.
-    static ui32 LsnRecordMetadataSize(ui32 dataSectorsCnt, bool hasPayloadChecksums) {
-        return sizeof(TPersistentBufferLsnRecordHeader)
-            + dataSectorsCnt * sizeof(TPersistentBufferSectorInfo)
-            + (hasPayloadChecksums ? dataSectorsCnt * sizeof(ui64) : 0);
-    }
-
     ui64 TDDiskActor::TPersistentBufferRegistrationToken::Generate(TMonotonic now) {
         // Shared across PB incarnations in this process. A process restart invalidates
         // the connection credentials required to obtain and use registration tokens.

@@ -2,9 +2,13 @@
 
 #include "read_balancer.h"
 
+#include <library/cpp/containers/absl/btree_map.h>
 #include <library/cpp/containers/absl/btree_set.h>
 #include <library/cpp/containers/absl/flat_hash_map.h>
 #include <library/cpp/containers/absl/flat_hash_set.h>
+
+#include <deque>
+#include <variant>
 
 namespace NKikimr::NPQ::NApp {
 struct TNavigationBar;
@@ -18,6 +22,7 @@ using TPartitionInfo = TPersQueueReadBalancer::TPartitionInfo;
 struct TSession;
 struct TConsumer;
 class TBalancer;
+class TSessionCleanup;
 
 struct TPartition {
     // Client had commited read offset equals EndOffset of the partition
@@ -62,6 +67,7 @@ struct TPartition {
 // Multiple partitions balancing together always in one reading session
 struct TPartitionFamily : TLogPrefix {
     friend struct TConsumer;
+    friend class TSessionCleanup;
 
     enum class EStatus {
         Active,    // The family are reading
@@ -99,6 +105,8 @@ struct TPartitionFamily : TLogPrefix {
 
     // Reading sessions that have a list of partitions to read and these sessions can read this family
     absl::flat_hash_map<TActorId, TSession*, THash<TActorId>> SpecialSessions;
+    // Includes mappings for roots/wanted partitions while a family is releasing.
+    absl::flat_hash_set<ui32> MappedPartitions;
 
     TActorId LastPipe;
     size_t MergeTo = 0;
@@ -160,6 +168,9 @@ private:
     std::pair<size_t, size_t> ClassifyPartitions(const TPartitions& partitions);
     void UpdatePartitionMapping(const std::vector<ui32>& partitions);
     void UpdateSpecialSessions();
+    bool AddSpecialSession(TSession& session);
+    bool RemoveSpecialSession(TSession& session);
+    void ClearSpecialSessions();
     void ChangePartitionCounters(ssize_t activeDiff, ssize_t inactiveDiff);
     void LockPartition(ui32 partitionId, const TActorContext& ctx);
     std::unique_ptr<TEvPersQueue::TEvReleasePartition> MakeEvReleasePartition(ui32 partitionId) const;
@@ -196,6 +207,9 @@ struct TConsumer : TLogPrefix {
     absl::flat_hash_map<TActorId, TSession*, THash<TActorId>> Sessions;
     std::optional<TOrderedSessions> OrderedSessions;
     bool WithCommonSessions;
+    size_t CommonSessionCount = 0;
+    // Explicit subscriptions, indexed independently of current family ownership.
+    absl::flat_hash_map<ui32, absl::flat_hash_map<TActorId, TSession*, THash<TActorId>>> SessionsByPartition;
 
     // Families is not reading now.
     absl::flat_hash_map<size_t, TPartitionFamily*> UnreadableFamilies;
@@ -231,7 +245,8 @@ struct TConsumer : TLogPrefix {
     TPartitionFamily* FindFamily(ui32 partitionId);
 
     void RegisterReadingSession(TSession* session, const TActorContext& ctx);
-    void UnregisterReadingSession(TSession* session, const TActorContext& ctx);
+    void BeginUnregisterReadingSession(TSession& session);
+    void UncountCommonSession(TSession& session);
 
     bool Unlock(const TActorId& sender, ui32 partitionId, const TActorContext& ctx);
 
@@ -284,8 +299,14 @@ struct TSession {
     // The number of releasing families (the status equal Releasing)
     size_t ReleasingFamilyCount = 0;
 
-    // The partition families that are being read by this session.
-    absl::flat_hash_map<size_t, TPartitionFamily*> Families;
+    // Ordered ids allow cleanup to drain ownership without repeatedly scanning
+    // the empty buckets left by erasures in a large flat hash table.
+    absl::btree_map<size_t, TPartitionFamily*> Families;
+    // Reverse index of TPartitionFamily::SpecialSessions.
+    absl::btree_map<size_t, TPartitionFamily*> SpecialFamilies;
+    bool Disconnecting = false;
+    // Counted in TConsumer::CommonSessionCount; WithGroups() may change on re-register.
+    bool CountedAsCommon = false;
 
     size_t Order = 0;
 
@@ -303,6 +324,12 @@ class TBalancer : public TLogPrefix {
     friend struct TConsumer;
 public:
     TBalancer(TPersQueueReadBalancer& topicActor);
+    ~TBalancer();
+
+    // Serialize balancing mutations across cleanup batches, while the tablet keeps
+    // serving locations, session descriptions and statistics.
+    bool DeferEvent(TAutoPtr<IEventHandle>& ev, const TActorContext& ctx);
+    void ContinueSessionCleanup(const TActorContext& ctx);
 
     const TString& Topic() const;
     const TString& TopicPath() const;
@@ -352,6 +379,7 @@ public:
 private:
     TStructuredMessage LogPrefix() const override;
     ui32 NextStep();
+    void ScheduleContinuation(const TActorContext& ctx);
 
 private:
     TPersQueueReadBalancer& TopicActor;
@@ -367,7 +395,16 @@ private:
         const TString Consumer;
         bool Commited;
     };
-    absl::flat_hash_map<ui32, std::vector<TData>> PendingUpdates;
+    using TPendingUpdates = absl::flat_hash_map<ui32, std::vector<TData>>;
+    TPendingUpdates PendingUpdates;
+
+    std::unique_ptr<TSessionCleanup> SessionCleanup;
+    // A stats marker owns its updates, preserving ordering with queued mutations.
+    using TDeferredAction = std::variant<TAutoPtr<IEventHandle>, TPendingUpdates>;
+    std::deque<TDeferredAction> DeferredActions;
+    bool ContinuationScheduled = false;
+
+    void ApplyPendingStats(TPendingUpdates& updates, const TActorContext& ctx);
 
     struct TSubscription {
         TActorId Sender;

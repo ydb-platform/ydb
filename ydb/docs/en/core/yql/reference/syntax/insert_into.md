@@ -6,6 +6,8 @@
 
 {% if feature_mapreduce %}The table is searched by name in the database specified by the [USE](use.md) operator.{% endif %}
 
+The examples below are independent. Each assumes existing tables whose column names and types match that example.
+
 `INSERT INTO` lets you perform the following operations:
 
 * Adding constant values using [`VALUES`](values.md).

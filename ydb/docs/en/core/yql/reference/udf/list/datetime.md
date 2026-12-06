@@ -333,7 +333,13 @@ Get a string representation of a time using an arbitrary formatting string.
 
 ### List of functions
 
+The signature depends on the MiniKQL runtime version selected at build time. For `MKQL_RUNTIME_VERSION >= 51`, the optional `AlwaysWriteFractionalSeconds` argument is available:
+
 * `DateTime::Format(String, [AlwaysWriteFractionalSeconds:Bool?]) -> (Resource<TM64>{Flags:AutoMap}) -> String`
+
+For `MKQL_RUNTIME_VERSION < 51`, the signature does not include that argument:
+
+* `DateTime::Format(String) -> (Resource<TM>{Flags:AutoMap}) -> String`
 
 
 A set of specifiers is implemented for the formatting string:

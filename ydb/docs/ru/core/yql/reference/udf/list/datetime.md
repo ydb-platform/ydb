@@ -339,7 +339,13 @@ SELECT
 
 ### Список функций
 
+Сигнатура зависит от версии MiniKQL, выбранной при сборке. При `MKQL_RUNTIME_VERSION >= 51` доступен необязательный аргумент `AlwaysWriteFractionalSeconds`:
+
 * `DateTime::Format(String, [AlwaysWriteFractionalSeconds:Bool?]) -> (Resource<TM64>{Flags:AutoMap}) -> String`
+
+При `MKQL_RUNTIME_VERSION < 51` используется сигнатура без этого аргумента:
+
+* `DateTime::Format(String) -> (Resource<TM>{Flags:AutoMap}) -> String`
 
 
 Поддерживается множество спецификаторов для строки форматирования:

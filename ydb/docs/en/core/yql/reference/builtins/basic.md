@@ -305,7 +305,7 @@ Builds a `Callable` given a function name and optional `external user types`, `R
 
 {% if feature_mapreduce %}
 
-You can also specify additional settings as named arguments; their type must be `String` or numeric literal:
+You can also specify additional settings as named arguments; their values must be `String` expressions evaluable during query compilation:
 
 * Cpu - a factor describing how much CPU the udf consumes. Must be a positive number. The default value is "1". The higher this value, the more parallelism is required to call such a udf. Example: "4.5".
 * ExtraMem - the additional memory required by the udf in bytes. The default value is "0".
@@ -342,7 +342,7 @@ SELECT $match("aaa"); -- true
 {% if feature_mapreduce %}
 
 ```yql
-SELECT Udf(Foo::Bar, 4.5 as Cpu, 100000000 as ExtraMem)(1);
+SELECT Udf(Foo::Bar, "4.5" as Cpu, "100000000" as ExtraMem)(1);
 ```
 
 ```yql

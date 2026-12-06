@@ -12,7 +12,7 @@ import setup_java_tmpdir as java_tmpdir
 import javac_daemon_client as jdc
 
 
-def parse_args():
+def parse_args(args=None):
     parser = optparse.OptionParser()
     parser.disable_interspersed_args()
     parser.add_option('--sources-list')
@@ -22,7 +22,11 @@ def parse_args():
     parser.add_option('--ignore-errors', default=False, action='store_true')
     parser.add_option('--kotlin', default=False, action='store_true')
     parser.add_option('--with-setup-java-tmpdir', default=False, action='store_true')
-    return parser.parse_args()
+    parser.add_option('--subprocess-jvm-opt', action='append', dest='subprocess_jvm_opts', default=[])
+    opts, cmd = parser.parse_args(args)
+    if opts.subprocess_jvm_opts and not opts.kotlin:
+        parser.error('--subprocess-jvm-opt is only supported with --kotlin')
+    return opts, cmd
 
 
 COLORING = {
@@ -50,6 +54,15 @@ def colorize(err):
 
 def remove_notes(err):
     return '\n'.join([line for line in err.split('\n') if not line.startswith('Note:')])
+
+
+def _insert_kotlin_subprocess_jvm_opts(cmd, subprocess_jvm_opts):
+    if not subprocess_jvm_opts:
+        return cmd
+    # Place cold-subprocess defaults before existing pre-'-jar' launcher flags
+    # so explicit module flags (e.g. -Xss128m, -Xmx...) stay later and win.
+    jar_idx = cmd.index('-jar')
+    return [cmd[0]] + list(subprocess_jvm_opts) + cmd[1:jar_idx] + cmd[jar_idx:]
 
 
 def main():
@@ -113,7 +126,11 @@ def main():
                 jvm_launcher_flags = cmd[1:jar_idx]
                 kotlinc_args = cmd[jar_idx + 2 :]
                 rc, err_bytes = jdc.compile_kotlin(
-                    javac_bin, kotlin_compiler, kotlinc_args, jvm_launcher_flags=jvm_launcher_flags
+                    javac_bin,
+                    kotlin_compiler,
+                    kotlinc_args,
+                    jvm_launcher_flags=jvm_launcher_flags,
+                    subprocess_jvm_flags=opts.subprocess_jvm_opts,
                 )
             else:
                 # Pass "-J..." launcher flags through to the daemon client.
@@ -126,7 +143,8 @@ def main():
                 rc, err_bytes = jdc.compile_raw(cmd[0], cmd[1:])
             err = err_bytes.decode('utf-8', errors='replace')
         else:
-            p = subprocess.Popen(cmd, stderr=subprocess.PIPE)
+            subprocess_cmd = _insert_kotlin_subprocess_jvm_opts(cmd, opts.subprocess_jvm_opts) if opts.kotlin else cmd
+            p = subprocess.Popen(subprocess_cmd, stderr=subprocess.PIPE)
             _, err_bytes = p.communicate()
             rc = p.wait()
             err = err_bytes.decode()

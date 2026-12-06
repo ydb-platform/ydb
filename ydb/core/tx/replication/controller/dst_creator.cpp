@@ -11,6 +11,7 @@
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/cms/console/configs_dispatcher.h>
 #include <ydb/core/persqueue/public/schema/schema.h>
+#include <ydb/core/persqueue/public/utils.h>
 #include <ydb/core/protos/console_config.pb.h>
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/protos/replication.pb.h>
@@ -282,27 +283,17 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
             return Error(NKikimrScheme::StatusSchemeError, "Cannot resolve domain info");
         }
 
-        if (!DomainKey) {
-            if (!entry.DomainInfo) {
-                YDB_LOG_ERROR("Empty domain info",
-                    {"entry", entry});
-                return Error(NKikimrScheme::StatusSchemeError, "Empty domain info");
-            }
-
-            if (entry.SecurityObject) {
-                Owner = entry.SecurityObject->GetOwnerSID();
-            }
-
-            DomainKey = entry.DomainInfo->DomainKey;
-            if (!Database) {
-                Resolve(DomainKey);
-            } else {
-                DescribeSrcPath(true);
-            }
-        } else {
-            Database = CanonizePath(entry.Path);
-            DescribeSrcPath(true);
+        if (!entry.DomainInfo) {
+            YDB_LOG_ERROR("Empty domain info",
+                {"entry", entry});
+            return Error(NKikimrScheme::StatusSchemeError, "Empty domain info");
         }
+
+        if (entry.SecurityObject) {
+            Owner = entry.SecurityObject->GetOwnerSID();
+        }
+
+        DescribeSrcPath(true);
     }
 
     void GetTableProfiles() {
@@ -506,41 +497,95 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         AllocateTxId();
     }
 
-    void Handle(TEvYdbProxy::TEvDescribeTopicResponse::TPtr& ev) {
-        if (ev->Cookie != RetryGeneration) {
+    void DescribeCdcSource() {
+        Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(TString(ExtractParent(SrcPath)), {}), 0, ++RetryGeneration);
+        Become(&TThis::StateDescribeCdcSource);
+    }
+
+    STATEFN(StateDescribeCdcSource) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvYdbProxy::TEvDescribeTableResponse, HandleCdcSourceTable);
+            hFunc(TEvYdbProxy::TEvDescribeTopicResponse, HandleCdcSourceTopic);
+            hFunc(TEvents::TEvWakeup, Handle);
+        default:
+            return StateBase(ev);
+        }
+    }
+
+    bool CheckSourceResponse(ui64 cookie, const NYdb::TStatus& result) {
+        if (cookie != RetryGeneration) {
+            return false;
+        }
+        if (result.IsSuccess()) {
+            return true;
+        }
+        if (IsRetryableError(result)) {
+            Retry();
+        } else {
+            Error(ConvertStatus(result.GetStatus()), result.GetIssues().ToOneLineString());
+        }
+        return false;
+    }
+
+    void HandleCdcSourceTable(TEvYdbProxy::TEvDescribeTableResponse::TPtr& ev) {
+        const auto& result = ev->Get()->Result;
+        if (!CheckSourceResponse(ev->Cookie, result)) {
             return;
         }
 
+        if (!Cdc->MatchesSource(result.GetTableDescription())) {
+            return Error(NKikimrScheme::StatusPreconditionFailed, "Source CDC definition changed after discovery");
+        }
+        Send(YdbProxy, new TEvYdbProxy::TEvDescribeTopicRequest(SrcPath, {}), 0, ++RetryGeneration);
+    }
+
+    void HandleCdcSourceTopic(TEvYdbProxy::TEvDescribeTopicResponse::TPtr& ev) {
         const auto& result = ev->Get()->Result;
-        if (!result.IsSuccess()) {
-            if (IsRetryableError(result)) {
-                return Retry();
-            }
-
-            return Error(ConvertStatus(result.GetStatus()), result.GetIssues().ToOneLineString());
+        if (!CheckSourceResponse(ev->Cookie, result)) {
+            return;
         }
 
-        if (Cdc) {
-            TString error;
-            if (!Cdc->Prepare(result.GetTopicDescription(), Database, error)) {
-                return Error(NKikimrScheme::StatusInvalidParameter, error);
-            }
-            return AllocateTxId();
+        const auto& topic = result.GetTopicDescription();
+        TString error;
+        if (!Cdc->Prepare(topic, error)) {
+            return Error(NKikimrScheme::StatusInvalidParameter, error);
         }
 
+        auto request = BuildTopicMirrorRequest(topic, Cdc->Settings.Consumer);
+        request.mutable_partitioning_settings()->set_min_active_partitions(Cdc->Definition.GetTopicPartitions());
+        request.set_path(CanonizePath(Database + "/" + Cdc->Settings.SourceStream.name()));
+        PrepareTopic(std::move(request));
+        Become(&TThis::StatePrepareCdcTopic);
+    }
+
+    void Handle(TEvYdbProxy::TEvDescribeTopicResponse::TPtr& ev) {
+        const auto& result = ev->Get()->Result;
+        if (!CheckSourceResponse(ev->Cookie, result)) {
+            return;
+        }
         if (TopicMirror.Error) {
             return Error(NKikimrScheme::StatusInvalidParameter, TopicMirror.Error);
         }
 
-        auto request = BuildTopicMirrorRequest(result.GetTopicDescription(), TopicMirror.Config->GetConsumer());
+        const auto& source = result.GetTopicDescription();
+        if (Switchover) {
+            TopicPartitionCount = source.GetPartitions().size();
+            return AllocateTxId();
+        }
+
+        auto request = BuildTopicMirrorRequest(source, TopicMirror.Config->GetConsumer());
 
         request.set_path(CanonizePath(DstPath));
+        PrepareTopic(std::move(request));
+        Become(&TThis::StatePrepareTopic);
+    }
+
+    void PrepareTopic(Ydb::Topic::CreateTopicRequest&& request) {
         TopicPreparer = Register(NPQ::NSchema::CreateCreateTopicActor(SelfId(), {
             .Database = Database,
             .Request = std::move(request),
             .PrepareOnly = true,
         }));
-        Become(&TThis::StatePrepareTopic);
     }
 
     STATEFN(StatePrepareTopic) {
@@ -553,18 +598,44 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         }
     }
 
-    void Handle(NPQ::NSchema::TEvSchemaResponse::TPtr& ev) {
+    STATEFN(StatePrepareCdcTopic) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(NPQ::NSchema::TEvSchemaResponse, HandlePreparedCdcTopic);
+        default:
+            return StateBase(ev);
+        }
+    }
+
+    bool AcceptPreparedTopic(const NPQ::NSchema::TEvSchemaResponse::TPtr& ev) {
         if (ev->Sender != TopicPreparer) {
-            return;
+            return false;
         }
         TopicPreparer = {};
 
-        auto& response = *ev->Get();
+        const auto& response = *ev->Get();
         if (response.Status != Ydb::StatusIds::SUCCESS) {
-            return Error(ConvertStatus(static_cast<NYdb::EStatus>(response.Status)), response.ErrorMessage);
+            Error(ConvertStatus(static_cast<NYdb::EStatus>(response.Status)), response.ErrorMessage);
+            return false;
         }
+        return true;
+    }
 
-        TxBody = std::move(response.ModifyScheme);
+    void HandlePreparedCdcTopic(NPQ::NSchema::TEvSchemaResponse::TPtr& ev) {
+        if (!AcceptPreparedTopic(ev)) {
+            return;
+        }
+        TString error;
+        if (!Cdc->SetTopicSetup(ev->Get()->ModifyScheme.GetCreatePersQueueGroup().GetPQTabletConfig(), error)) {
+            return Error(NKikimrScheme::StatusInvalidParameter, error);
+        }
+        AllocateTxId();
+    }
+
+    void Handle(NPQ::NSchema::TEvSchemaResponse::TPtr& ev) {
+        if (!AcceptPreparedTopic(ev)) {
+            return;
+        }
+        TxBody = std::move(ev->Get()->ModifyScheme);
 
         std::pair<TString, TString> path;
         TString error;
@@ -624,7 +695,7 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
             DescribeCdc(ECdcPath::Table);
         } else if (SwitchoverTx.HasAlterTable()) {
             ExecuteSchemeTx(SwitchoverTx);
-        } else if (InitialScan || CreatePlaceholder || Kind == TReplication::ETargetKind::Topic) {
+        } else if (InitialScan || CreatePlaceholder) {
             CreateDst();
         } else {
             DescribeDstPath();
@@ -815,6 +886,10 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
             }
 
             DstPathId = TPathId(record.GetPathOwnerId(), record.GetPathId());
+            if (Kind == TReplication::ETargetKind::Topic) {
+                return Success();
+            }
+
             if (!IsOwnedByThisReplication(desc.GetTable())) {
                 return Error(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
                     << "`" << DstPath << "` is owned by another replication");
@@ -831,7 +906,7 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
             return Success();
         }
         case NKikimrScheme::StatusPathDoesNotExist:
-            if (!InitialScan && Kind != TReplication::ETargetKind::Topic) {
+            if (!InitialScan) {
                 return Error(record.GetStatus(), TStringBuilder() << "`" << DstPath << "` does not exist");
             }
             return AllocateTxId();
@@ -854,6 +929,9 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
             return CheckTableScheme(desc.GetTable(), error);
         case TReplication::ETargetKind::CdcTopic:
         case TReplication::ETargetKind::Topic: {
+            if (Switchover) {
+                return CheckSwitchoverTopic(desc, error);
+            }
             const auto& expectedConsumer = TopicMirror.Config->GetConsumer();
             const auto& actualConsumer = desc.GetPersQueueGroup().GetPQTabletConfig().GetReplicationSourceConsumer();
             if (desc.HasPersQueueGroup() && !expectedConsumer.empty() && actualConsumer == expectedConsumer) {
@@ -865,6 +943,34 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         case TReplication::ETargetKind::Transfer:
             Y_ABORT("unreachable");
         }
+    }
+
+    bool CheckSwitchoverTopic(const NKikimrSchemeOp::TPathDescription& desc, TString& error) const {
+        if (!desc.HasPersQueueGroup()) {
+            error = "Switchover destination is not a standalone topic";
+            return false;
+        }
+
+        const auto& topic = desc.GetPersQueueGroup();
+        const auto& config = topic.GetPQTabletConfig();
+        if (TopicPartitionCount == 0 || topic.GetTotalGroupCount() != TopicPartitionCount
+            || NPQ::SplitMergeEnabled(config))
+        {
+            error = "Topic switchover requires matching fixed partitions";
+            return false;
+        }
+
+        for (const auto& partition : topic.GetPartitions()) {
+            if (partition.GetStatus() != NKikimrPQ::ETopicPartitionStatus::Active
+                || partition.GetPartitionId() >= TopicPartitionCount
+                || partition.ParentPartitionIdsSize() || partition.ChildPartitionIdsSize())
+            {
+                error = "Topic switchover requires unsplit contiguous destination partitions";
+                return false;
+            }
+        }
+
+        return true;
     }
 
     bool IsOwnedByThisReplication(const NKikimrSchemeOp::TTableDescription& table) const {
@@ -1291,7 +1397,10 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         }
 
         const auto state = CurrentStateFunc();
-        if (Cdc && state != &TThis::StateDescribeSrcPath) {
+        if (state == &TThis::StateDescribeCdcSource) {
+            return DescribeCdcSource();
+        }
+        if (Cdc) {
             return AllocateTxId();
         }
         if (state == &TThis::StateDescribeSrcPath) {
@@ -1322,7 +1431,9 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         YdbProxy = ev->Get()->YdbProxy;
         // The old proxy discards its outstanding requests on shutdown.
         // Ignore late replies/retries and validate using the new credentials.
-        if (CurrentStateFunc() == &TThis::StateDescribeSrcPath) {
+        if (CurrentStateFunc() == &TThis::StateDescribeCdcSource) {
+            DescribeCdcSource();
+        } else if (CurrentStateFunc() == &TThis::StateDescribeSrcPath) {
             ++RetryGeneration;
             DescribeSrcPath();
         } else if (CurrentStateFunc() == &TThis::StateDescribeStream) {
@@ -1409,10 +1520,10 @@ public:
 
     TDstCreator(const TActorId& parent, ui64 schemeShardId, const TString& database,
             const TPathId& replicationPathId, ui64 rid, ui64 tid,
-            EConsistencyLevel consistency, const NKikimrReplicationController::TCdcTarget& birth)
+            EConsistencyLevel consistency, const NKikimrReplicationController::TCdcTarget& birth, const TString& consumer)
         : TDstCreator(parent, schemeShardId, {}, database, replicationPathId, rid, tid, {}, consistency, TDstCdcSettings{
             .TablePathId = TPathId::FromProto(birth.GetTablePathId()),
-            .Consumer = birth.GetTopicSetup().GetReplicationSourceConsumer(),
+            .Consumer = consumer,
         })
     {
         Cdc->InitialCreateTxId = birth.GetInitialCreateTxId();
@@ -1426,12 +1537,17 @@ public:
 
     void Bootstrap() {
         YDB_LOG_CREATE_CONTEXT(LogPrefix);
+        if (!Database) {
+            return Error(NKikimrScheme::StatusSchemeError, "Database name must not be empty");
+        }
+
         AssignOwner = AppData()->FeatureFlags.GetEnableAsyncReplicationTableOwnership();
         if (Cdc) {
             if (SrcPath) {
-                return DescribeSrcPath();
+                return DescribeCdcSource();
             }
             if (!Cdc->InitialCreateTxId || Cdc->Settings.Consumer.empty()
+                || Cdc->Settings.Consumer != Cdc->Topic.GetReplicationSourceConsumer()
                 || !Cdc->Definition.GetTopicPartitions() || Cdc->Definition.GetStreamDescription().GetState()
                     != NKikimrSchemeOp::ECdcStreamStateDisabled)
             {
@@ -1536,11 +1652,11 @@ private:
     bool PrepareCdcTable = false;
     const TReplication::EState DesiredState;
     const TTopicMirrorSettings TopicMirror;
+    ui32 TopicPartitionCount = 0;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
     std::unique_ptr<TCdcCreation> Cdc;
-    TPathId DomainKey;
-    TString Database;
+    const TString Database;
     TString Owner;
     TTableProfiles TableProfiles;
     ui64 TxId = 0;
@@ -1623,6 +1739,12 @@ static EConsistencyLevel ConvertConsistencyLevel(const NKikimrReplication::TCons
     }
 }
 
+IActor* CreateDstCdcCreator(const TActorId& parent, ui64 schemeShardId, const TActorId& proxy, const TString& database,
+        const TPathId& replicationPathId, ui64 rid, ui64 tid, const TString& srcPath, EConsistencyLevel consistency, TDstCdcSettings&& settings)
+{
+    return new TDstCreator(parent, schemeShardId, proxy, database, replicationPathId, rid, tid, srcPath, consistency, std::move(settings));
+}
+
 IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorContext& ctx) {
     const auto* target = replication->FindTarget(targetId);
     Y_ABORT_UNLESS(target);
@@ -1631,7 +1753,7 @@ IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorC
         const auto consistency = ConvertConsistencyLevel(replication->GetConfig().GetConsistencySettings());
         if (cdc->GetCdc().HasInitialCreateTxId()) {
             return new TDstCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetDatabase(),
-                replication->GetPathId(), replication->GetId(), targetId, consistency, cdc->GetCdc());
+                replication->GetPathId(), replication->GetId(), targetId, consistency, cdc->GetCdc(), target->GetStreamConsumerName());
         }
         const auto* table = replication->FindTarget(cdc->GetCdc().GetParentTargetId());
         Y_ABORT_UNLESS(table && table->GetDstPathId());
@@ -1640,7 +1762,7 @@ IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorC
             .SourceStream = cdc->GetCdc().GetSourceStream(),
             .Consumer = target->GetStreamConsumerName(),
         };
-        return new TDstCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetYdbProxy(),
+        return CreateDstCdcCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetYdbProxy(),
             replication->GetDatabase(), replication->GetPathId(), replication->GetId(), targetId,
             target->GetSrcPath(), consistency, std::move(settings));
     }
@@ -1650,7 +1772,8 @@ IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorC
             target->GetSrcPath(), target->GetStreamConsumerName());
         return CreateDstTopicCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetYdbProxy(),
             replication->GetDatabase(), replication->GetPathId(),
-            replication->GetId(), target->GetId(), target->GetSrcPath(), target->GetDstPath(), std::move(topicMirror));
+            replication->GetId(), target->GetId(), target->GetSrcPath(), target->GetDstPath(),
+            std::move(topicMirror), IsSwitchover(replication->GetConfig()));
     }
 
     auto* creator = new TDstCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetYdbProxy(),
@@ -1681,11 +1804,11 @@ IActor* CreateDstCreator(const TActorId& parent, ui64 schemeShardId, const TActo
 IActor* CreateDstTopicCreator(const TActorId& parent, ui64 schemeShardId, const TActorId& proxy,
         const TString& database, const TPathId& pathId,
         ui64 rid, ui64 tid, const TString& srcPath, const TString& dstPath,
-        TTopicMirrorSettings&& topicMirror)
+        TTopicMirrorSettings&& topicMirror, bool switchover)
 {
     return new TDstCreator(parent, schemeShardId, proxy, pathId, rid, tid, TReplication::ETargetKind::Topic,
-        srcPath, dstPath, EReplicationMode::ReadOnly, EConsistencyLevel::Row, database, true,
-        TReplication::EState::Ready, false, std::move(topicMirror), {}, {});
+        srcPath, dstPath, EReplicationMode::ReadOnly, EConsistencyLevel::Row, database, !switchover,
+        TReplication::EState::Ready, switchover, std::move(topicMirror), {}, {});
 }
 
 }

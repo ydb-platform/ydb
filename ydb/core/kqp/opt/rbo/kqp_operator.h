@@ -500,6 +500,7 @@ private:
     friend class TOpReplicate;
     friend class TOpRoot;
     friend class TLogicalCopyContext;
+    friend class TPlanSnapshotAccess;
 
     TReplicate(TIntrusivePtr<IOperator> input, TPositionHandle pos, TInfoUnitRegistry& registry);
     TIntrusivePtr<IOperator> Input_;
@@ -556,6 +557,7 @@ public:
 private:
     friend class TReplicate;
     friend class TLogicalCopyContext;
+    friend class TPlanSnapshotAccess;
 
     TOpReplicate(TIntrusivePtr<TReplicate> input, ui32 index);
     void RefreshBindings();
@@ -1093,6 +1095,21 @@ public:
     TOpJoin(TIntrusivePtr<IOperator> leftArg, TIntrusivePtr<IOperator> rightArg, TPositionHandle pos, TString joinKind,
             TJoinIUs joinKeys, const TVector<TExpression>& joinFilters);
 
+    // A LeftMark join keeps every left row and adds markOutput, the three-valued result of IN as an Optional<Bool>:
+    // true when a right row of the group matches on the mark keys, null when none matches but a null in a mark
+    // key leaves a match unknown, false otherwise. The join keys only group the rows. They alone shuffle the
+    // inputs, since the mark of a row depends on every right row of its group.
+    TOpJoin(TIntrusivePtr<IOperator> leftArg, TIntrusivePtr<IOperator> rightArg, TPositionHandle pos, TJoinIUs joinKeys,
+            TJoinIUs markKeys, TInfoUnitId markOutput);
+
+    // This join over other inputs and keys, with the same kind, filters and mark, to replace it in the plan.
+    TIntrusivePtr<TOpJoin> WithInputs(TIntrusivePtr<IOperator> leftArg, TIntrusivePtr<IOperator> rightArg, TJoinIUs joinKeys) const;
+
+    bool IsMarkJoin() const { return MarkOutput.has_value(); }
+
+    // The join keys, then the mark keys: the key order of the physical join.
+    TJoinIUs::TPairs GetAllKeys() const;
+
     const TUnorderedIUs& GetUniqueRawInputIUs() const override;
     virtual TUnorderedIUs GetUsedIUs(TPlanProps& props) override;
     virtual TVector<std::reference_wrapper<const TExpression>> GetExpressions() const override;
@@ -1112,6 +1129,9 @@ public:
     TString JoinKind;
     TJoinIUs JoinKeys;
     TVector<TExpression> JoinFilters;
+    // Set only for a LeftMark join.
+    TJoinIUs MarkKeys;
+    std::optional<TInfoUnitId> MarkOutput;
 
 protected:
     TIntrusivePtr<IOperator> CopyImpl(TInfoUnitRegistry& registry, TSubstitutions& renames) const override;
@@ -1560,8 +1580,8 @@ private:
         bool Emitted = false;
     };
 
-    // Only the range factories construct iterators
     friend class TOpRange;
+    friend class TOpRoot;
 
     TOpIterator(IOperator* op, TPlanProps* props, bool followSubplans, ETraversalOrder order);
 
@@ -1763,6 +1783,25 @@ public:
     // Lazy traversal of the whole plan, following subplan references
     TOpRange Iterate(ETraversalOrder order) {
         return TOpRange(GetInput().Get(), &PlanProps, true, order);
+    }
+
+    // Visit inputs and referenced subplans before their consumers, including detached registry entries.
+    template <typename TVisitor>
+    void VisitAllOperators(TVisitor&& visit) {
+        auto it = Iterate(ETraversalOrder::PostOrder).begin();
+        const auto visitRemaining = [&] {
+            for (; it != TOpEnd{}; ++it) {
+                visit(*it->Current);
+            }
+        };
+        visitRemaining();
+        for (const auto& [binding, entry] : PlanProps.Subplans) {
+            // Keep the visited set when continuing from a detached subplan that shares inputs.
+            if (it.PushFrame(entry.Plan.Get(), nullptr, 0, binding)) {
+                it.Advance();
+                visitRemaining();
+            }
+        }
     }
 
     // Default root traversal preserves the historical dependency-first order.

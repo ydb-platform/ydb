@@ -212,9 +212,7 @@ public:
     void UpdateResourceId(const TString& value);
     bool IsExpectedResourceIdResolver(const TActorId& actorId) const;
 
-    void SetDatabase(const TString& value);
     const TString& GetDatabase() const;
-    void ResolveDatabase(const TActorContext& ctx);
 
     bool CheckAlterDone() const;
 

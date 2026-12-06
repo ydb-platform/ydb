@@ -8,6 +8,7 @@
 #include <ydb/library/kll_median/dynamic_sketch.h>
 
 #include <deque>
+#include <optional>
 #include <random>
 
 namespace NKikimr::NPQ {
@@ -21,6 +22,7 @@ struct TBasicPartitioningKeysManager {
     void Add(TKey key, ui64 weight, TInstant now);
     TKey GetMedianKey();
     TKey GetMedianKey(TInstant now);
+    std::optional<TKey> FindBalancedSplitKey(TInstant now);
     bool MoreThanOneKey(TInstant since);
     void Merge(const TBasicPartitioningKeysManager& other);
     void CleanUp(TInstant now);
@@ -31,6 +33,7 @@ private:
 
     static constexpr auto DEFAULT_SKETCH_LEVEL_SIZE = 100;
     static constexpr auto DEFAULT_MIN_WEIGHT = 16; // 16 bytes
+    static constexpr ui64 MIN_SPLIT_SIDE_WEIGHT_PERCENT = 10;
 
     struct KllSketchWrapper {
         NKll::TDynamicKllSketch<TKey> Sketch;

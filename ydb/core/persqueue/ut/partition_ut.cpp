@@ -4187,6 +4187,55 @@ Y_UNIT_TEST_F(ReplicationDataRestoresReadSessionActorOnHasData, TPartitionFixtur
     TestRestoreReadSessionActor(true);
 }
 
+Y_UNIT_TEST_F(ReplicationSchemaWithoutOffsetsDoesNotPersist, TPartitionFixture)
+{
+    const TConfigParams initialConfig{.Version = 1, .Consumers = {{.Consumer = "reader"}}};
+    auto* partition = CreatePartition({.Partition = TPartitionId{0}, .Begin = 0, .End = 10,
+        .Config = initialConfig, .FillHead = true}, initialConfig);
+    const auto mirrorer = StartMirrorer();
+
+    size_t schemaRequests = 0;
+    bool expectNoWrites = true;
+    Ctx->Runtime->SetObserverFunc([&](TAutoPtr<IEventHandle>& event) {
+        if (event->GetTypeRewrite() == TEvPQ::TEvApplyReplicationConfig::EventType) {
+            ++schemaRequests;
+            UNIT_ASSERT_VALUES_EQUAL(event->Get<TEvPQ::TEvApplyReplicationConfig>()
+                ->Record.GetTabletConfig().GetVersion(), 2);
+            return TTestActorRuntimeBase::EEventAction::DROP;
+        }
+        if (event->GetTypeRewrite() == TEvKeyValue::TEvRequest::EventType
+            && event->Get<TEvKeyValue::TEvRequest>()->Record.CmdWriteSize()) {
+            UNIT_ASSERT_C(!expectNoWrites, "Schema-only replication must not issue KV writes");
+        }
+        return TTestActorRuntimeBase::EEventAction::PROCESS;
+    });
+
+    for (size_t i = 0; i < 2; ++i) {
+        auto event = MakeHolder<TEvPQ::TEvReplicationData>();
+        event->TabletConfig = Config;
+        event->TabletConfig->SetVersion(2);
+        SendEvent(event.Release(), mirrorer, ActorId);
+        Ctx->Runtime->SimulateSleep(TDuration::MilliSeconds(100));
+        UNIT_ASSERT_VALUES_EQUAL(schemaRequests, i + 1);
+        UNIT_ASSERT(!TPartitionTestWrapper::HasPendingReplicationData(*partition));
+    }
+
+    // Schema forwarding must not bypass persistence when consumer offsets are present.
+    // Edge events may be observed more than once; verify the write through WaitCmdWrite.
+    expectNoWrites = false;
+    auto event = MakeHolder<TEvPQ::TEvReplicationData>();
+    event->TabletConfig = Config;
+    event->TabletConfig->SetVersion(2);
+    event->OffsetsByConsumers = {{"reader", 4}};
+    SendEvent(event.Release(), mirrorer, ActorId);
+    WaitCmdWrite({.UserInfos = {{0, {.Consumer = "reader", .Offset = 4}}}});
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitForReplicationDataPersisted(*partition);
+    UNIT_ASSERT_VALUES_EQUAL(schemaRequests, 3);
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetUserInfo(*partition, "reader")->Offset, 4);
+    Ctx->Runtime->SetObserverFunc(TTestActorRuntimeBase::DefaultObserverFunc);
+}
+
 Y_UNIT_TEST_F(ReplicationDataAckAfterPersist, TPartitionFixture)
 {
     // Exercise deferred write completion instead of depending on the runtime's clock resolution.

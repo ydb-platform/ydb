@@ -31,6 +31,7 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <functional>
 #include <memory>
 
 using namespace NKikimr;
@@ -44,6 +45,8 @@ constexpr ui32 BloomIndexId = 1002;
 constexpr ui32 UnrelatedIndexId = 1003;
 constexpr ui64 BloomPayloadBytes = 4096;
 constexpr ui64 UnrelatedPayloadBytes = 128;
+constexpr ui64 ColumnBlobBytes = 8;
+constexpr ui64 ColumnRawBytes = 80;
 
 class TMockDataAccessorsManager: public NDataAccessorControl::IDataAccessorsManager {
 private:
@@ -122,24 +125,18 @@ private:
     std::shared_ptr<TPortionInfo> Portion;
     std::shared_ptr<TPortionDataAccessor> Accessor;
     ISnapshotSchema::TPtr Schema;
-    ui64* EqualsMemory = nullptr;
-    ui64* GreaterMemory = nullptr;
-    ui64* EmptyMemory = nullptr;
-    ui64* TwoPathsMemory = nullptr;
+    std::function<void(NTrivial::TPortionDataSource&)> Check;
     bool* Finished = nullptr;
 
 public:
     TReserveProbe(std::shared_ptr<TReadContext> readContext, std::shared_ptr<TPortionInfo> portion,
-        std::shared_ptr<TPortionDataAccessor> accessor, ISnapshotSchema::TPtr schema, ui64* equalsMemory, ui64* greaterMemory, ui64* emptyMemory,
-        ui64* twoPathsMemory, bool* finished)
+        std::shared_ptr<TPortionDataAccessor> accessor, ISnapshotSchema::TPtr schema, std::function<void(NTrivial::TPortionDataSource&)> check,
+        bool* finished)
         : ReadContext(std::move(readContext))
         , Portion(std::move(portion))
         , Accessor(std::move(accessor))
         , Schema(std::move(schema))
-        , EqualsMemory(equalsMemory)
-        , GreaterMemory(greaterMemory)
-        , EmptyMemory(emptyMemory)
-        , TwoPathsMemory(twoPathsMemory)
+        , Check(std::move(check))
         , Finished(finished)
     {
     }
@@ -154,70 +151,96 @@ public:
         builder.AddStep(std::make_shared<NCommon::TBuildStageResultStep>());
         source->MutableExecutionContext().SetCursorStep(NCommon::TFetchingScriptCursor(std::move(builder).Build(), 0));
 
-        *EqualsMemory = ReservedMemory(*source, { { PkColumnId, IndexFetch(NArrow::NSSA::TIndexCheckOperation::EOperation::Equals) } });
-        *GreaterMemory = ReservedMemory(*source, { { PkColumnId, IndexFetch(NArrow::NSSA::TIndexCheckOperation::EOperation::Greater) } });
-        *EmptyMemory = ReservedMemory(*source, {});
-        *TwoPathsMemory = ReservedMemory(*source, { { PkColumnId, IndexFetchPaths({ "a", "b" }) } });
+        Check(*source);
         *Finished = true;
         PassAway();
     }
 };
 
+void RunReserveProbe(const std::function<void(NTrivial::TPortionDataSource&)>& check) {
+    const auto bundle = MakeSchemaWithBloom();
+    const auto& schema = bundle.Schema;
+    const auto& versionedIndex = bundle.VersionedIndex;
+
+    TReadDescription readDesc(0, TSnapshot(1, 1), ERequestSorting::NONE, false, EReaderClass::Trivial,
+        std::make_shared<TUserTableAccessor>("test", NColumnShard::TUnifiedPathId::BuildValid(TInternalPathId::FromRawValue(1),
+                                                         NColumnShard::TSchemeShardLocalPathId::FromRawValue(1))), std::nullopt);
+    readDesc.SetScanCursor(nullptr);
+    auto readMetadata = std::make_shared<NTrivial::TReadMetadata>(versionedIndex, readDesc);
+    readMetadata->SetPKRangesFilter(readDesc.PKRangesFilter);
+    readMetadata->SetRequestedLimit(1);
+
+    NActors::TTestActorRuntimeBase runtime(1, false);
+    runtime.Initialize();
+    // relwithdebinfo aborts when a log check touches a component outside the registered mask.
+    // IDataSource logs COLUMNSHARD_SCAN_EVLOG, which is not covered by TX_COLUMNSHARD_SCAN alone.
+    runtime.GetLogSettings(0)->Append(
+        NKikimrServices::EServiceKikimr_MIN, NKikimrServices::EServiceKikimr_MAX, [](NActors::NLog::EComponent component) -> const TString& {
+            return NKikimrServices::EServiceKikimr_Name(component);
+        });
+    const auto edge = runtime.AllocateEdgeActor();
+    auto readContext = std::make_shared<TReadContext>(TTestStoragesManager::GetInstance(), std::make_shared<TMockDataAccessorsManager>(edge),
+        std::make_shared<NColumnFetching::TColumnDataManager>(edge), NColumnShard::TConcreteScanCounters(NColumnShard::TScanCounters(), nullptr),
+        readMetadata, edge, edge, TComputeShardingPolicy(), 0, NConveyorComposite::TCPULimitsConfig(), nullptr);
+
+    auto portion = NTest::MakeTestCompactedPortion(TInternalPathId::FromRawValue(1), 1, 1, 2, 10, TSnapshot(1, 1), std::nullopt);
+    const TString bloomPayload(BloomPayloadBytes, 'b');
+    const TString unrelatedPayload(UnrelatedPayloadBytes, 'u');
+    std::vector<TIndexChunk> indexChunks;
+    indexChunks.emplace_back(BloomIndexId, 0, 10, bloomPayload.size(), bloomPayload);
+    indexChunks.emplace_back(UnrelatedIndexId, 0, 10, unrelatedPayload.size(), unrelatedPayload);
+    std::vector<TColumnRecord> columns;
+    columns.emplace_back(TColumnRecord::TTestInstanceBuilder::Build(PkColumnId, 0, 0, ColumnBlobBytes, 10, ColumnRawBytes));
+    auto accessor = std::make_shared<TPortionDataAccessor>(portion, std::vector<TUnifiedBlobId>{}, columns, indexChunks, false);
+
+    bool finished = false;
+    runtime.Register(new TReserveProbe(readContext, portion, accessor, schema, check, &finished));
+    NActors::TDispatchOptions options;
+    options.CustomFinalCondition = [&finished]() {
+        return finished;
+    };
+    runtime.DispatchEvents(options, TDuration::Seconds(5));
+
+    UNIT_ASSERT(finished);
+}
+
 }   // namespace
 
 Y_UNIT_TEST_SUITE(TIndexReadMemoryTracking) {
     Y_UNIT_TEST(ReserveMemoryAddsStoredIndexChunk) {
-        const auto bundle = MakeSchemaWithBloom();
-        const auto& schema = bundle.Schema;
-        const auto& versionedIndex = bundle.VersionedIndex;
+        RunReserveProbe([](NTrivial::TPortionDataSource& source) {
+            UNIT_ASSERT_VALUES_EQUAL(
+                ReservedMemory(source, { { PkColumnId, IndexFetch(NArrow::NSSA::TIndexCheckOperation::EOperation::Equals) } }),
+                BloomPayloadBytes);
+            UNIT_ASSERT_VALUES_EQUAL(
+                ReservedMemory(source, { { PkColumnId, IndexFetch(NArrow::NSSA::TIndexCheckOperation::EOperation::Greater) } }), 0);
+            UNIT_ASSERT_VALUES_EQUAL(ReservedMemory(source, {}), 0);
+            UNIT_ASSERT_VALUES_EQUAL(ReservedMemory(source, { { PkColumnId, IndexFetchPaths({ "a", "b" }) } }), BloomPayloadBytes * 2);
+        });
+    }
 
-        TReadDescription readDesc(0, TSnapshot(1, 1), ERequestSorting::NONE, false, EReaderClass::Trivial,
-            std::make_shared<TUserTableAccessor>("test", NColumnShard::TUnifiedPathId::BuildValid(TInternalPathId::FromRawValue(1),
-                                                             NColumnShard::TSchemeShardLocalPathId::FromRawValue(1))), std::nullopt);
-        readDesc.SetScanCursor(nullptr);
-        auto readMetadata = std::make_shared<NTrivial::TReadMetadata>(versionedIndex, readDesc);
-        readMetadata->SetPKRangesFilter(readDesc.PKRangesFilter);
+    Y_UNIT_TEST(ReserveMemoryUsesProgramInputLimit) {
+        RunReserveProbe([](NTrivial::TPortionDataSource& source) {
+            UNIT_ASSERT_VALUES_EQUAL(source.GetContext()->GetReadMetadata()->GetLimitRobust(), 1);
+            const auto reserve = [&](const std::optional<ui32> inputLimit) {
+                NArrow::NSSA::TProcessorContext context(source, std::make_unique<NArrow::NAccessor::TAccessorsCollection>(), inputLimit, false);
+                THashMap<ui32, NArrow::NSSA::IDataSource::TDataAddress> columns;
+                columns.emplace(PkColumnId, NArrow::NSSA::IDataSource::TDataAddress(PkColumnId, "pk", std::nullopt));
+                auto conclusion =
+                    source.StartReserveMemory(context, columns, {}, {}, std::make_shared<NArrow::NSSA::TFetchingCalculationPolicy>());
+                UNIT_ASSERT(conclusion.IsSuccess());
+                auto execution = conclusion.DetachResult();
+                UNIT_ASSERT(execution.IsPending());
+                auto job =
+                    std::dynamic_pointer_cast<NCommon::TAllocateMemoryStep::TFetchingStepAllocation::TStartJob>(execution.ExtractPendingJob());
+                UNIT_ASSERT(job);
+                return job->GetMemory();
+            };
 
-        NActors::TTestActorRuntimeBase runtime(1, false);
-        runtime.Initialize();
-        // relwithdebinfo aborts when a log check touches a component outside the registered mask.
-        // IDataSource logs COLUMNSHARD_SCAN_EVLOG, which is not covered by TX_COLUMNSHARD_SCAN alone.
-        runtime.GetLogSettings(0)->Append(
-            NKikimrServices::EServiceKikimr_MIN, NKikimrServices::EServiceKikimr_MAX, [](NActors::NLog::EComponent component) -> const TString& {
-                return NKikimrServices::EServiceKikimr_Name(component);
-            });
-        const auto edge = runtime.AllocateEdgeActor();
-        auto readContext = std::make_shared<TReadContext>(TTestStoragesManager::GetInstance(), std::make_shared<TMockDataAccessorsManager>(edge),
-            std::make_shared<NColumnFetching::TColumnDataManager>(edge),
-            NColumnShard::TConcreteScanCounters(NColumnShard::TScanCounters(), nullptr), readMetadata, edge, edge, TComputeShardingPolicy(), 0,
-            NConveyorComposite::TCPULimitsConfig(), nullptr);
-
-        auto portion = NTest::MakeTestCompactedPortion(TInternalPathId::FromRawValue(1), 1, 1, 2, 10, TSnapshot(1, 1), std::nullopt);
-        const TString bloomPayload(BloomPayloadBytes, 'b');
-        const TString unrelatedPayload(UnrelatedPayloadBytes, 'u');
-        std::vector<TIndexChunk> indexChunks;
-        indexChunks.emplace_back(BloomIndexId, 0, 10, bloomPayload.size(), bloomPayload);
-        indexChunks.emplace_back(UnrelatedIndexId, 0, 10, unrelatedPayload.size(), unrelatedPayload);
-        auto accessor =
-            std::make_shared<TPortionDataAccessor>(portion, std::vector<TUnifiedBlobId>{}, std::vector<TColumnRecord>{}, indexChunks, false);
-
-        ui64 equalsMemory = 0;
-        ui64 greaterMemory = 0;
-        ui64 emptyMemory = 0;
-        ui64 twoPathsMemory = 0;
-        bool finished = false;
-        runtime.Register(
-            new TReserveProbe(readContext, portion, accessor, schema, &equalsMemory, &greaterMemory, &emptyMemory, &twoPathsMemory, &finished));
-        NActors::TDispatchOptions options;
-        options.CustomFinalCondition = [&finished]() {
-            return finished;
-        };
-        runtime.DispatchEvents(options, TDuration::Seconds(5));
-
-        UNIT_ASSERT(finished);
-        UNIT_ASSERT_VALUES_EQUAL(equalsMemory, BloomPayloadBytes);
-        UNIT_ASSERT_VALUES_EQUAL(greaterMemory, 0);
-        UNIT_ASSERT_VALUES_EQUAL(emptyMemory, 0);
-        UNIT_ASSERT_VALUES_EQUAL(twoPathsMemory, BloomPayloadBytes * 2);
+            // An aggregation still needs the whole input despite LIMIT 1 on its result.
+            UNIT_ASSERT_VALUES_EQUAL(reserve(std::nullopt), ColumnRawBytes);
+            // A regular scan may keep the input limit and reserve only the required slice.
+            UNIT_ASSERT_VALUES_EQUAL(reserve(1), ColumnBlobBytes);
+        });
     }
 }

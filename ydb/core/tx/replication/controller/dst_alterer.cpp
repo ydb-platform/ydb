@@ -64,6 +64,9 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
 
     void DescribeDst(const TPathId& pathId) {
         auto request = MakeHolder<TEvSchemeShard::TEvDescribeScheme>(pathId);
+        if (Kind == TReplication::ETargetKind::Topic && Switchover && DesiredState == TReplication::EState::Ready) {
+            request->Record.MutableOptions()->SetReturnSoleTopicReplication(true);
+        }
         request->Record.MutableOptions()->SetShowPrivateTable(Kind == TReplication::ETargetKind::CdcTopic);
         Send(PipeCache, new TEvPipeCache::TEvForward(request.Release(), SchemeShardId));
     }
@@ -178,6 +181,31 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
             }
         }
 
+        const auto& config = desc.GetPersQueueGroup().GetPQTabletConfig();
+        const auto& owner = config.GetReplicationSourceConsumer();
+        const auto& consumer = TopicMirror.Config->GetConsumer();
+        const bool owned = !consumer.empty() && owner == consumer;
+        const bool detached = Switchover && !config.GetPartitionConfig().HasMirrorFrom();
+        const bool startMirror = DesiredState == TReplication::EState::Ready;
+        if (startMirror && TopicMirror.Error) {
+            return Error(NKikimrScheme::StatusInvalidParameter, TopicMirror.Error);
+        }
+
+        if (Kind == TReplication::ETargetKind::Topic && !owned) {
+            if (startMirror) {
+                // Older non-cascade drops left a consumer behind. A paused owner has the
+                // same config, but still has its own destination mapping in SchemeShard.
+                const bool soleTarget = desc.HasSoleTopicReplication()
+                    && TPathId::FromProto(desc.GetSoleTopicReplication()) == ReplicationPathId;
+                if (!detached || (!owner.empty() && !soleTarget)) {
+                    return Error(NKikimrScheme::StatusPreconditionFailed,
+                        "Destination topic is owned by another mirror");
+                }
+            } else if (!detached) {
+                return Success();
+            }
+        }
+
         TopicTx.Clear();
         TopicTx.SetWorkingDir(TString(ExtractParent(record.GetPath())));
         TopicTx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterPersQueueGroup);
@@ -185,27 +213,30 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
         auto& alter = *TopicTx.MutableAlterPersQueueGroup();
         alter.SetName(desc.GetSelf().GetName());
         alter.SetPathId(DstPathId.LocalPathId);
-        auto& config = *alter.MutablePQTabletConfig();
-        config = desc.GetPersQueueGroup().GetPQTabletConfig();
+        auto& updated = *alter.MutablePQTabletConfig();
+        updated.CopyFrom(config);
         if (Kind == TReplication::ETargetKind::CdcTopic) {
-            config.ClearPartitionKeySchema();
+            updated.ClearPartitionKeySchema();
         }
 
-        auto& partition = *config.MutablePartitionConfig();
-        if (DesiredState == TReplication::EState::Ready) {
-            if (TopicMirror.Error) {
-                return Error(NKikimrScheme::StatusInvalidParameter, TopicMirror.Error);
+        auto& partition = *updated.MutablePartitionConfig();
+        if (startMirror) {
+            if (Kind == TReplication::ETargetKind::Topic) {
+                updated.SetReplicationSourceConsumer(consumer);
             }
-
             auto& mirror = *partition.MutableMirrorFrom();
             mirror.CopyFrom(*TopicMirror.Config);
             if (Kind == TReplication::ETargetKind::CdcTopic) {
                 mirror.SetMirrorProducerId(false);
             }
-        } else {
+        } else if (owned || Kind == TReplication::ETargetKind::CdcTopic) {
             partition.ClearMirrorFrom();
+            if (DesiredState == TReplication::EState::Removing) {
+                updated.ClearReplicationSourceConsumer();
+            }
         }
 
+        // A stop also fences an in-flight claim of a detached topic while preserving any foreign marker.
         auto& condition = *TopicTx.AddApplyIf();
         condition.SetPathId(DstPathId.LocalPathId);
         condition.SetPathVersion(desc.GetSelf().GetPathVersion());
@@ -437,7 +468,7 @@ public:
             const TPathId& dstPathId,
             const TReplication::EState desiredState,
             const TPathId& replicationPathId,
-            TTopicMirrorSettings&& topicMirror)
+            TTopicMirrorSettings&& topicMirror, bool switchover = false)
         : Parent(parent)
         , SchemeShardId(schemeShardId)
         , ReplicationId(rid)
@@ -447,6 +478,7 @@ public:
         , ReplicationPathId(replicationPathId)
         , DesiredState(desiredState)
         , TopicMirror(std::move(topicMirror))
+        , Switchover(switchover)
         , LogPrefix(CreateActorLogPrefix("DstAlterer", ReplicationId, TargetId))
     {
     }
@@ -510,6 +542,7 @@ private:
     const TReplication::EState DesiredState;
     const TTopicMirrorSettings TopicMirror;
     TVector<TCdcDetachStream> CdcStreams;
+    const bool Switchover;
     NKikimrSchemeOp::TModifyScheme TopicTx;
     NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
@@ -539,7 +572,9 @@ IActor* CreateDstAlterer(TReplication* replication, ui64 targetId, const TActorC
                 target->GetKind(), target->GetDstPathId(), desiredState, replication->GetPathId(), std::move(topicMirror));
         }
         return CreateDstTopicAlterer(ctx.SelfID, replication->GetSchemeShardId(), replication->GetId(), targetId,
-            target->GetDstPathId(), desiredState, std::move(topicMirror));
+            target->GetDstPathId(), replication->GetState() == TReplication::EState::Removing
+                ? TReplication::EState::Removing : desiredState, std::move(topicMirror),
+            IsSwitchover(replication->GetConfig()), replication->GetPathId());
     }
 
     TVector<TCdcDetachStream> streams;
@@ -574,10 +609,10 @@ IActor* CreateDstAlterer(const TActorId& parent, ui64 schemeShardId,
 
 IActor* CreateDstTopicAlterer(const TActorId& parent, ui64 schemeShardId,
         ui64 rid, ui64 tid, const TPathId& dstPathId, TReplication::EState desiredState,
-        TTopicMirrorSettings&& topicMirror)
+        TTopicMirrorSettings&& topicMirror, bool switchover, const TPathId& replicationPathId)
 {
     return new TDstAlterer(parent, schemeShardId, rid, tid, TReplication::ETargetKind::Topic,
-        dstPathId, desiredState, {}, std::move(topicMirror));
+        dstPathId, desiredState, replicationPathId, std::move(topicMirror), switchover);
 }
 
 }

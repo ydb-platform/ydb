@@ -399,9 +399,12 @@ NActors::IActor* CreateAccessServiceActor() {
     asSettings.GrpcKeepAliveTimeMs = authConfig.GetAccessServiceGrpcKeepAliveTimeMs();
     asSettings.GrpcKeepAliveTimeoutMs = authConfig.GetAccessServiceGrpcKeepAliveTimeoutMs();
 
-    if (asSettings.EnableSsl && authConfig.GetPathToRootCA()) {
-        TString certificate = TFileInput(authConfig.GetPathToRootCA()).ReadAll();
-        asSettings.CertificateRootCA = certificate;
+    if (asSettings.EnableSsl) {
+        if (authConfig.GetPathToRootCA()) {
+            TString certificate = TFileInput(authConfig.GetPathToRootCA()).ReadAll();
+            asSettings.CertificateRootCA = certificate;
+        }
+        asSettings.SslTargetNameOverride = authConfig.GetAccessServiceSslTargetNameOverride();
     }
     return NCloud::CreateAccessServiceWithCache(asSettings);
 }

@@ -174,10 +174,11 @@ public:
             } else if (cdcParents.contains(tid) || (record.GetCascade() && child)) {
                 // Direct DROP keeps the parent read-only. CASCADE drops its CDC children with the parent.
                 target->SetDstState(TReplication::EDstState::Done);
+            } else if (target->GetKind() == TReplication::ETargetKind::Topic
+                    && (!record.GetCascade() || IsSwitchover(Replication->GetConfig()))) {
+                target->SetDstState(TReplication::EDstState::Alter);
             } else if (record.GetCascade()) {
                 target->SetDstState(TReplication::EDstState::Removing);
-            } else if (target->GetKind() == TReplication::ETargetKind::Topic) {
-                target->SetDstState(TReplication::EDstState::Alter);
             } else {
                 continue;
             }

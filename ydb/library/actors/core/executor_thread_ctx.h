@@ -75,7 +75,7 @@ namespace NActors {
         }
 
         template <typename TDerived, typename TWaitState>
-        void Spin(ui64 spinThresholdCycles, std::atomic<bool> *stopFlag);
+        void Spin(ui64 spinThresholdCycles, std::atomic<bool> *stopFlag, std::atomic<ui64> *spinningTimeTs);
 
         template <typename TDerived, typename TWaitState>
         bool Sleep(std::atomic<bool> *stopFlag);
@@ -138,15 +138,15 @@ namespace NActors {
             ExchangeState(EThreadState::None);
         }
 
-        void Spin(ui64 spinThresholdCycles, std::atomic<bool> *stopFlag) {
-            this->TBase::Spin<TExecutorThreadCtx, EThreadState>(spinThresholdCycles, stopFlag);
+        void Spin(ui64 spinThresholdCycles, std::atomic<bool> *stopFlag, std::atomic<ui64> *spinningTimeTs) {
+            this->TBase::Spin<TExecutorThreadCtx, EThreadState>(spinThresholdCycles, stopFlag, spinningTimeTs);
         }
 
         bool Sleep(std::atomic<bool> *stopFlag) {
             return this->TBase::Sleep<TExecutorThreadCtx, EThreadState>(stopFlag);
         }
 
-        bool Wait(ui64 spinThresholdCycles, std::atomic<bool> *stopFlag); // in executor_pool_basic.cpp
+        bool Wait(ui64 spinThresholdCycles, std::atomic<bool> *stopFlag, std::atomic<ui64> *spinningTimeTs); // in executor_pool_basic.cpp
 
         bool WakeUp();
 
@@ -207,7 +207,8 @@ namespace NActors {
             const std::atomic<bool>& stopFlag,
             const std::atomic<i64>& activationCredits,
             const std::atomic<ui64>& reductions,
-            ui64 wakerRequestBit);
+            ui64 wakerRequestBit,
+            std::atomic<ui64>& spinningTimeTs);
 
         bool ParkForWaker(const std::atomic<bool>& stopFlag);
 
@@ -248,9 +249,9 @@ namespace NActors {
             ReplaceState(state, EThreadState::None);
         }
 
-        bool Spin(ui64 spinThresholdCycles, std::atomic<bool> *stopFlag, std::atomic<ui64> *localNotifications, std::atomic<ui64> *threadsState); // in executor_pool_united.cpp
+        bool Spin(ui64 spinThresholdCycles, std::atomic<bool> *stopFlag, std::atomic<ui64> *localNotifications, std::atomic<ui64> *threadsState, std::atomic<ui64> *spinningTimeTs); // in executor_pool_united.cpp
 
-        bool Wait(ui64 spinThresholdCycles, std::atomic<bool> *stopFlag, std::atomic<ui64> *localNotifications, std::atomic<ui64> *threadsState); // in executor_pool_united.cpp
+        bool Wait(ui64 spinThresholdCycles, std::atomic<bool> *stopFlag, std::atomic<ui64> *localNotifications, std::atomic<ui64> *threadsState, std::atomic<ui64> *spinningTimeTs); // in executor_pool_united.cpp
     };
 
 }

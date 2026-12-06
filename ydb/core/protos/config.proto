@@ -150,6 +150,11 @@ message TActorSystemConfig {
     // Maximum idle coroutine allocation bytes per actor-system worker. Zero disables caching.
     optional uint64 AsyncFrameCacheSizeBytes = 26 [default = 4194304];
 
+    // Do not count the time threads spend spinning in active wait for events (see SpinThreshold) as pool usage.
+    // Affects the usage published to whiteboard and everything derived from it: metrics reported to Hive,
+    // health check, viewer, .sys/nodes, KQP resource manager.
+    optional bool ExcludeSpinFromPoolUsage = 27 [default = true];
+
     optional bool MonitorStuckActors = 15;
     optional EActorSystemProfile ActorSystemProfile = 16;
 

@@ -5080,6 +5080,29 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
             Name: "StatsTable"
             DropMultiColumnStatistics: "nope"
         )", {NKikimrScheme::StatusInvalidParameter});
+
+        // A newly declared statistic must resolve against the resulting columns.
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "StatsTable"
+            DropColumns { Name: "a" }
+            MultiColumnStatistics { Name: "orphan" ColumnNames: "a" }
+        )", {{NKikimrScheme::StatusInvalidParameter, "Undefined column: a"}});
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/StatsTable"),
+            {NLs::CheckColumns("StatsTable", {"key", "a", "b"}, {}, {"key"}, true), checkMultiColumnStatistics({"s1"})});
+
+        // The old definition of s1 disappears with a. Its name is free for a new definition.
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "StatsTable"
+            DropColumns { Name: "a" }
+            MultiColumnStatistics { Name: "s1" ColumnNames: "b" Types: COUNT_MIN_SKETCH }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/StatsTable"), {
+            NLs::CheckColumns("StatsTable", {"key", "a", "b"}, {"a"}, {"key"}, true),
+            checkMultiColumnStatistics({"s1"}),
+            NLs::CheckMultiColumnStatistics("s1", {"b"}, {NKikimrSchemeOp::COUNT_MIN_SKETCH}),
+        });
     }
 
     Y_UNIT_TEST(MultiColumnStatisticsWithoutTypesMeansAllTypes) {

@@ -4,6 +4,14 @@
 #include <ydb/core/scheme/protos/type_info.pb.h>
 #include <ydb/core/tx/schemeshard/olap/common/common.h>
 
+#include <google/protobuf/descriptor.h>
+#include <google/protobuf/unknown_field_set.h>
+
+#include <util/generic/is_in.h>
+#include <util/string/builder.h>
+
+#include <vector>
+
 namespace NKikimr::NSchemeShard::NOlap::NAlter {
 
 class TConverterModifyToAlter {
@@ -63,6 +71,37 @@ private:
         for (auto&& family : dsDescription.GetPartitionConfig().GetColumnFamilies()) {
             NKikimrSchemeOp::TAlterColumnTableSchema* alterSchema = olapDescription.MutableAlterSchema();
             alterSchema->AddAddColumnFamily()->CopyFrom(family);
+        }
+
+        if (dsDescription.MultiColumnStatisticsSize() || dsDescription.DropMultiColumnStatisticsSize()) {
+            if (dsDescription.HasDetailedMetricsSettings()) {
+                return TConclusionStatus::Fail("Metrics settings are not supported for column tables");
+            }
+            if (dsDescription.HasPartitionConfig()) {
+                auto partitionSettings = dsDescription.GetPartitionConfig();
+                partitionSettings.ClearColumnFamilies(); // Already converted above.
+                if (partitionSettings.ByteSizeLong() != 0) {
+                    return TConclusionStatus::Fail("Row-table partition settings are not supported for column tables");
+                }
+            }
+            static constexpr TStringBuf supportedFields[] = {
+                "Name", "Path", "TableSchemaVersion",
+                "Columns", "DropColumns", "PartitionConfig", "TTLSettings", "MultiColumnStatistics", "DropMultiColumnStatistics",
+            };
+            const auto* reflection = dsDescription.GetReflection();
+            std::vector<const google::protobuf::FieldDescriptor*> fields;
+            reflection->ListFields(dsDescription, &fields);
+            for (const auto* field : fields) {
+                if (!IsIn(supportedFields, TStringBuf(field->name()))) {
+                    return TConclusionStatus::Fail(TStringBuilder() << "Field " << field->name()
+                        << " is not supported alongside statistics on column tables");
+                }
+            }
+            if (!reflection->GetUnknownFields(dsDescription).empty()) {
+                return TConclusionStatus::Fail("Unknown fields are not supported alongside statistics on column tables");
+            }
+            olapDescription.MutableUpsertMultiColumnStatistics()->CopyFrom(dsDescription.GetMultiColumnStatistics());
+            olapDescription.MutableDropMultiColumnStatistics()->CopyFrom(dsDescription.GetDropMultiColumnStatistics());
         }
 
         return TConclusionStatus::Success();

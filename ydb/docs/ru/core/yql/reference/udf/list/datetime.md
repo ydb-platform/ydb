@@ -119,6 +119,8 @@ SELECT
 
 Обновление одной или нескольких компонент во [внутреннем представлении](#resource). Возвращает либо обновлённую копию, либо `NULL`, если после обновления получается некорректная дата или возникают другие противоречия.
 
+`Timezone` можно передать только как именованный аргумент.
+
 ### Список функций
 
 ```yql
@@ -162,11 +164,44 @@ SELECT
 ### Список функций
 
 * `DateTime::ToSeconds(Date/Datetime/Timestamp/TzDate/TzDatetime/TzTimestamp{Flags:AutoMap}) -> Uint32`;
-* `DateTime::ToSeconds(Date32/Datetime64/Timestamp64/TzDate32/TzDatetime64/TzTimestamp64{Flags:AutoMap}) -> Int64`;
-* `DateTime::ToMilliseconds(Date/Datetime/Timestamp/TzDate/TzDatetime/TzTimestamp{Flags:AutoMap}) -> Uint64`;
-* `DateTime::ToMilliseconds(Date32/Datetime64/Timestamp64/TzDate32/TzDatetime64/TzTimestamp64{Flags:AutoMap}) -> Int64`;
-* `DateTime::ToMicroseconds(Date/Datetime/Timestamp/TzDate/TzDatetime/TzTimestamp{Flags:AutoMap}) -> Uint64`;
-* `DateTime::ToMicroseconds(Date32/Datetime64/Timestamp64/TzDate32/TzDatetime64/TzTimestamp64{Flags:AutoMap}) -> Int64`.
+
+*
+
+  ```text
+  DateTime::ToSeconds(
+  Date32/Datetime64/Timestamp64/TzDate32/TzDatetime64/TzTimestamp64{Flags:AutoMap})
+  -> Int64;
+  ```
+
+*
+
+  ```text
+  DateTime::ToMilliseconds(Date/Datetime/Timestamp/TzDate/TzDatetime/TzTimestamp{Flags:AutoMap})
+  -> Uint64;
+  ```
+
+*
+
+  ```text
+  DateTime::ToMilliseconds(
+  Date32/Datetime64/Timestamp64/TzDate32/TzDatetime64/TzTimestamp64{Flags:AutoMap})
+  -> Int64;
+  ```
+
+*
+
+  ```text
+  DateTime::ToMicroseconds(Date/Datetime/Timestamp/TzDate/TzDatetime/TzTimestamp{Flags:AutoMap})
+  -> Uint64;
+  ```
+
+*
+
+  ```text
+  DateTime::ToMicroseconds(
+  Date32/Datetime64/Timestamp64/TzDate32/TzDatetime64/TzTimestamp64{Flags:AutoMap})
+  -> Int64.
+  ```
 
 ### Примеры
 
@@ -332,7 +367,14 @@ SELECT
 
 ### Список функций
 
-* `DateTime::Format(String, alwaysWriteFractionalSeconds:Bool?) -> (Resource<TM64>{Flags:AutoMap}) -> String`
+*
+
+  ```text
+  DateTime::Format(String, [AlwaysWriteFractionalSeconds:Bool?, WriteOffsetWithColon:Bool?])
+  -> (Resource<TM64>{Flags:AutoMap}) -> String
+  ```
+
+Параметр `WriteOffsetWithColon` доступен в YDB 26.2 начиная с версии YQL 2025.01 при настройках сервера по умолчанию.
 
 Поддерживается множество спецификаторов для строки форматирования:
 
@@ -342,8 +384,8 @@ SELECT
 * `%d` — день, 2 цифры;
 * `%H` - час 2 цифры;
 * `%M` - минуты 2 цифры;
-* `%S` — секунды, 2 цифры или `XX.XXXXXX`, если есть микросекунды (и только если флаг `alwaysWriteFractionalSeconds` не установлен в `True`);
-* `%z` — `+hhmm` или `-hhmm`;
+* `%S`: секунды, 2 цифры. При ненулевых микросекундах добавляется дробная часть до 6 цифр. Если `AlwaysWriteFractionalSeconds` равен `True`, дробная часть всегда содержит ровно 6 цифр, включая `.000000` для целых секунд;
+* `%z`: `+hhmm` или `-hhmm` по умолчанию; `+hh:mm` или `-hh:mm`, если `WriteOffsetWithColon` равен `True`.
 * `%Z` - IANA имя таймзоны;
 * `%b` - короткое трехбуквенное английское название месяца (Jan);
 * `%B` - полное английское название месяца (January).
@@ -369,6 +411,10 @@ SELECT
 * `DateTime::Parse(String) -> (String{Flags:AutoMap}) -> Resource<TM>?`;
 * `DateTime::Parse64(String) -> (String{Flags:AutoMap}) -> Resource<TM64>?`.
 
+Спецификатор `%z` в `DateTime::Parse` и `DateTime::Parse64` доступен начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#datetime-module).
+
+Спецификаторы `%z` и `%Z` нельзя совмещать в одной строке формата разбора: такое сочетание приводит к ошибке.
+
 Реализованные спецификаторы:
 
 * `%%` - символ %;
@@ -378,6 +424,7 @@ SELECT
 * `%H` — час, 2 цифры;
 * `%M` — минуты, 2 цифры;
 * `%S` — секунды, могут включать микросекунды в форматах от `XX` до `XX.XXXXXX`;
+* `%z`: смещение часового пояса в формате `±hh:mm`, `±hhmm` или `±hh`.
 * `%Z` — имя таймзоны в формате IANA (например, GMT);
 * `%b` — короткое трёхбуквенное регистронезависимое английское название месяца (например, Jan).
 * `%B` - полное регистронезависимое английское название месяца (January).

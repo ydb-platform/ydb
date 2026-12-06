@@ -18,13 +18,13 @@ CREATE TABLE [IF NOT EXISTS] <table_name> (
   [COMPRESSION([algorithm=<algorithm_name>[, level=<value>]])]
   [, ...],
     INDEX <index_name>
-      [GLOBAL]
+      GLOBAL
       [SYNC|ASYNC]
       [USING <index_type>]
       ON ( <index_columns> )
       [COVER ( <cover_columns> )]
       [WITH ( <parameter_name> = <parameter_value>[, ...])]
-    [, ...]
+    [, ...],
   PRIMARY KEY ( <column>[, ...]),
   [FAMILY <column_family> ( family_options[, ...])]
 )

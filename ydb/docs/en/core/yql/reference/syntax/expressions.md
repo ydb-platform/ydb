@@ -10,6 +10,8 @@ As with other binary operators, if the data on either side is `NULL`, the result
 
 Don't confuse this operator with a logical "or": in SQL, it's denoted by the `OR` keyword. It's also not worth doing concatenation using `+`.
 
+There is a similar function for this operator [Concat](../builtins/basic.md#concat), which supports an arbitrary number of arguments.
+
 ### Examples
 
 ```yql
@@ -87,7 +89,8 @@ The operators `+`, `-`, `*`, `/`, `%` are defined for [primitive data types](../
 
 For the Decimal data type, bankers rounding is used (to the nearest even integer).
 
-#### Examples
+
+### Examples
 
 ```yql
 SELECT 2 + 2;
@@ -469,8 +472,11 @@ A table expression is an expression that returns a table. Table expressions in Y
 
 * Subqueries: `(SELECT key, subkey FROM T)`
 * [Named subqueries](#named-nodes): `$foo = SELECT * FROM T;` (in this case, `$foo` is also a table expression)
+
 {% if feature_subquery %}
+
 * [Subquery templates](subquery.md#define-subquery): `DEFINE SUBQUERY $foo($name) AS ... END DEFINE;` (`$foo("InputTable")` is a table expression).
+
 {% endif %}
 
 Semantics of a table expression depends on the context where it is used. In YQL, table expressions can be used in the following contexts:
@@ -595,6 +601,3 @@ FROM my_table AS t;
 SELECT
   Sample::ReturnsStruct().member;
 ```
-
-
-

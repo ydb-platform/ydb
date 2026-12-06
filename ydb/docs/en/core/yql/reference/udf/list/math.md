@@ -67,6 +67,7 @@ SELECT Math::IsFinite(1.0/0.0); -- false
 * `Math::Log2(Double{Flags:AutoMap}) -> Double`
 * `Math::Log10(Double{Flags:AutoMap}) -> Double`
 
+
 ### Examples
 
 ```yql
@@ -138,3 +139,19 @@ SELECT Math::Mod(-1, 7);        -- 6
 SELECT Math::Rem(-1, 7);        -- -1
 ```
 
+## SwapBytes {#swap-bytes}
+
+Available since version [YQL 2025.03](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.03.md#math-module).
+
+### Signature
+
+* `Math::SwapBytes(T{Flags:AutoMap}) -> T`
+
+Reverses the bytes in the given integer value. Supported types: Uint8, Uint16, Uint32, Uint64.
+
+### Examples
+
+```yql
+-- 0x0001 -> 0x0100
+SELECT Math::SwapBytes(Uint16("1")); -- 256
+```

@@ -64,6 +64,8 @@ SELECT * FROM test;`
 
 The prefix is not added if the table name is an absolute path (starts with /).
 
+{% if feature_bulk_tables and backend_name != "YDB" %}
+
 ### UseTablePrefixForEach {#use-table-prefix-for-each}
 
 | Value type | Default |
@@ -71,6 +73,12 @@ The prefix is not added if the table name is an absolute path (starts with /).
 | Flag | false |
 
 EACH uses [TablePathPrefix](#table-path-prefix) for each list item.
+
+{% else %}
+
+<a id="use-table-prefix-for-each"></a>
+
+{% endif %}
 
 ### Warning {#warning}
 
@@ -249,6 +257,18 @@ UnicodeLiterals is a [scoped](pragma.md#pragmascope) setting.
 
 When this mode is enabled, a warning will be generated for string literals without suffixes like "foo"/'bar'/@@multiline@@. It can be suppressed by explicitly choosing the suffix `s` for the `String` type, or `u` for the `Utf8` type.
 WarnUntypedStringLiterals is a [scoped](pragma.md#pragmascope) setting.
+
+{% if backend_name != "YDB" %}
+
+### RuntimeLogLevel {#runtime-log-level}
+
+| Value type | Default |
+| --- | --- |
+| String, one of `Trace`, `Debug`, `Info`, `Notice`, `Warn`, `Error`, `Fatal` | `Info` |
+
+Allows you to change the logging level of calculations (for example, for UDFs) during query execution or at the stage of declaring the UDF signature.
+
+{% endif %}
 
 ### AllowDotInAlias
 
@@ -493,6 +513,15 @@ Selecting a cluster for calculations that don't access tables.
 | Flag | false |
 
 Getting diagnostic information from YQL as an additional result of a query.
+
+{% if backend_name != "YDB" %}
+
+### `DebugPositions`
+
+Disable deduplication of expression evaluation that may lead to errors (`Ensure`/`Unwrap` or UDF call).
+This may result in slower query at the cost of increasing the precision of the position that will be tied to a runtime error.
+
+{% endif %}
 
 {% endif %}
 

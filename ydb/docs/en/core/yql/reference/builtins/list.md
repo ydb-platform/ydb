@@ -384,7 +384,12 @@ Returns `true` for a list of Boolean values, if:
 * `ListAny`: At least one element is `true`.
 * `ListAll`: All elements are `true`.
 
-Otherwise, it returns false.
+Otherwise, it returns `false`.
+
+Results on an empty list:
+
+* `ListAny` returns `false`;
+* `ListAll` returns `true`.
 
 {% if feature_column_container_type %}
 
@@ -476,6 +481,7 @@ SELECT
     ListFold1([], $z, $y) AS fold1_empty;              -- Null
 ```
 
+
 ## ListFoldMap, ListFold1Map {#listfoldmap}
 
 Converts each list item i by calling the handler(i, state).
@@ -504,7 +510,7 @@ SELECT
 
 ## ListFromRange {#listfromrange}
 
-Generate a sequence of numbers with the specified step. It's similar to `xrange` in Python 2, but additionally supports floats.
+Generate a sequence of numbers or dates with the specified step. It's similar to `xrange` in Python 2, but additionally supports floating-point numbers and dates.
 
 Arguments:
 

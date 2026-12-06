@@ -5,9 +5,12 @@
 #include <ydb/public/sdk/cpp/src/client/impl/endpoints/endpoints.h>
 
 #include <util/datetime/base.h>
+#include <util/generic/intrlist.h>
 #include <util/system/spinlock.h>
 
 #include <functional>
+#include <map>
+#include <memory>
 
 namespace NYdb::inline Dev {
 
@@ -15,6 +18,9 @@ namespace NYdb::inline Dev {
 std::uint64_t GetNodeIdFromSession(const std::string& sessionId);
 
 class TKqpSessionCommon;
+namespace NSessionPool {
+class TSessionPool;
+}
 
 class IServerCloseHandler {
 public:
@@ -78,14 +84,20 @@ protected:
     std::uint64_t PoolOwnerNodeId_ = 0; // Set before the session is handed to the pool.
 
 private:
+    friend class NSessionPool::TSessionPool;
+    using TIdleSessions = std::multimap<TInstant, std::unique_ptr<TKqpSessionCommon>>;
+    // Both the position and the list link are protected by the owning session pool's mutex.
+    struct TIdleEntry : TIntrusiveListItem<TIdleEntry> {
+        TIdleSessions::iterator Position;
+    } IdleEntry_;
+
     const std::string SessionId_;
     const TEndpointKey EndpointKey_;
     std::atomic<bool> IsOwnedBySessionPool_;
 
     EState State_;
     bool CloseRequested_ = false;
-    // This time is used during async close session handling which does not lock the session
-    // so we need to be able to read this value atomicaly
+    // The pool reads the scheduled touch time without taking the session lock.
     std::atomic<TInstant> TimeToTouch_;
     TInstant TimeInPast_;
 

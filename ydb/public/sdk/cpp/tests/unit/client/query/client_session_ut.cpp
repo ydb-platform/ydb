@@ -356,30 +356,36 @@ Y_UNIT_TEST_SUITE(QuerySessionStatusInterception) {
 
 Y_UNIT_TEST_SUITE(SessionPoolMembership) {
 
+class TRemovedSessionClient : public TMockSessionClient {
+    void DeleteSession(TKqpSessionCommon* impl) override {
+        std::unique_ptr<TKqpSessionCommon> session(impl);
+        UNIT_ASSERT(!session->IsOwnedBySessionPool());
+    }
+};
+
+void CacheIdleSession(NSessionPool::TSessionPool& pool, const char* endpoint, ui64 node, TDuration touch) {
+    auto session = std::make_unique<TTestKqpSession>(MakeSessionIdWithNodeId(node), endpoint);
+    UNIT_ASSERT(session->MarkIdle());
+    session->ScheduleTimeToTouchFast(touch, false);
+    UNIT_ASSERT(pool.ReturnSession(session.get(), false));
+    session.release();
+}
+
 Y_UNIT_TEST(SweepFindsFutureDatedOwnersBeyondTheMaintenanceBatch) {
-    class TClient : public TMockSessionClient {
-        void DeleteSession(TKqpSessionCommon* impl) override {
-            std::unique_ptr<TKqpSessionCommon> session(impl);
-            UNIT_ASSERT(!session->IsOwnedBySessionPool());
-        }
-    };
     constexpr size_t batch = NSessionPool::PERIODIC_ACTION_BATCH_SIZE;
     constexpr size_t healthy = batch + 2;
     constexpr size_t retired = batch + 2;
     TEndpointElectorSafe endpoints;
-    auto client = std::make_shared<TClient>();
+    auto client = std::make_shared<TRemovedSessionClient>();
     NSessionPool::TSessionPool pool(0, healthy + retired);
     pool.BindSessionOwners(endpoints);
     endpoints.SetNewState({{"live", 0, "", 17}, {"retired", 0, "", 42}});
-    auto put = [&](const char* endpoint, ui64 node, TDuration touch) {
-        auto session = std::make_unique<TTestKqpSession>(MakeSessionIdWithNodeId(node), endpoint);
-        UNIT_ASSERT(session->MarkIdle());
-        session->ScheduleTimeToTouchFast(touch, false);
-        UNIT_ASSERT(pool.ReturnSession(session.get(), false));
-        session.release();
-    };
-    for (size_t i = 0; i < healthy; ++i) put("live", 17, TDuration::Zero());
-    for (size_t i = 0; i < retired; ++i) put("retired", 42, TDuration::Hours(1));
+    for (size_t i = 0; i < healthy; ++i) {
+        CacheIdleSession(pool, "live", 17, TDuration::Zero());
+    }
+    for (size_t i = 0; i < retired; ++i) {
+        CacheIdleSession(pool, "retired", 42, TDuration::Hours(1));
+    }
     auto tick = pool.CreatePeriodicTask(client, {}, [](TKqpSessionCommon*, size_t) { return false; });
     UNIT_ASSERT(tick({}, EStatus::SUCCESS));
     endpoints.SetNewState({{"live", 0, "", 17}});
@@ -397,6 +403,42 @@ Y_UNIT_TEST(SweepFindsFutureDatedOwnersBeyondTheMaintenanceBatch) {
     pool.Drain([](auto&&) { return false; }, false);
     UNIT_ASSERT(tick({}, EStatus::SUCCESS));
     UNIT_ASSERT_VALUES_EQUAL(pool.GetCurrentPoolSize(), 0);
+}
+
+Y_UNIT_TEST(SweepLimitsOwnerChecksAndFinishesAPassWhenDiscoveryChanges) {
+    TEndpointElectorSafe endpoints;
+    auto client = std::make_shared<TRemovedSessionClient>();
+    NSessionPool::TSessionPool pool(0);
+    pool.BindSessionOwners(endpoints);
+    endpoints.SetNewState({{"first", 0, "", 1}, {"middle", 0, "", 2}, {"last", 0, "", 3}});
+    CacheIdleSession(pool, "first", 1, TDuration::Hours(1));
+    for (int i = 0; i < 38; ++i) {
+        CacheIdleSession(pool, "middle", 2, TDuration::Hours(2));
+    }
+    for (int i = 0; i < 4; ++i) {
+        CacheIdleSession(pool, "last", 3, TDuration::Hours(3));
+    }
+    auto tick = pool.CreatePeriodicTask(client, {}, [](TKqpSessionCommon*, size_t) { return false; });
+    UNIT_ASSERT(tick({}, EStatus::SUCCESS));
+    UNIT_ASSERT(tick({}, EStatus::SUCCESS));
+
+    endpoints.SetNewState({{"first", 0, "", 1}, {"middle", 0, "", 2}});
+    UNIT_ASSERT(tick({}, EStatus::SUCCESS));
+    UNIT_ASSERT_VALUES_EQUAL(pool.GetCurrentPoolSize(), 42); // The first 40 checks reached one missing owner.
+
+    auto returnHealthySessions = [&] {
+        CacheIdleSession(pool, "middle", 2, TDuration::Zero());
+        for (int i = 0; i < 40; ++i) {
+            CacheIdleSession(pool, "middle", 2, TDuration::Hours(4));
+        }
+    };
+    endpoints.SetNewState({{"middle", 0, "", 2}});
+    returnHealthySessions();
+    UNIT_ASSERT(tick({}, EStatus::SUCCESS));
+    UNIT_ASSERT_VALUES_EQUAL(pool.GetCurrentPoolSize(), 79); // Finish outstanding checks, then revisit the first owner.
+    returnHealthySessions();
+    UNIT_ASSERT(tick({}, EStatus::SUCCESS));
+    UNIT_ASSERT_VALUES_EQUAL(pool.GetCurrentPoolSize(), 120);
 }
 
 Y_UNIT_TEST(RejectedOwnerTransfersTheLastSlotToALateWaiter) {

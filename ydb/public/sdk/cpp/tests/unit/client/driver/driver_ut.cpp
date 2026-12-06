@@ -482,6 +482,31 @@ Y_UNIT_TEST_SUITE(SdkRuntimeTest) {
 }
 
 Y_UNIT_TEST_SUITE(DeferredCredentialsTest) {
+    Y_UNIT_TEST(StreamOwnsItsRequestWhileWaitingForCredentials) {
+        class TScanService : public Ydb::Table::V1::TableService::Service {
+        public:
+            grpc::Status StreamExecuteScanQuery(grpc::ServerContext*, const Ydb::Table::ExecuteScanQueryRequest* request,
+                grpc::ServerWriter<Ydb::Table::ExecuteScanQueryPartialResponse>*) override {
+                Query.SetValue(std::string(request->query().yql_text()));
+                return grpc::Status::OK;
+            }
+
+            NThreading::TPromise<std::string> Query = NThreading::NewPromise<std::string>();
+        } service;
+        TPortManager ports;
+        std::string address = TStringBuilder() << "127.0.0.1:" << ports.GetPort();
+        auto server = StartGrpcServer(address, service);
+        auto factory = std::make_shared<TDeferredCredentialsFactory>();
+        TDriver driver(TDriverConfig().SetEndpoint(address).SetDiscoveryMode(EDiscoveryMode::Off)
+            .SetCredentialsProviderFactory(factory));
+        TTableClient client(driver);
+        auto stream = client.StreamExecuteScanQuery("SELECT 'deferred request'");
+        UNIT_ASSERT(!stream.HasValue());
+        factory->SetReady();
+        UNIT_ASSERT_VALUES_EQUAL(service.Query.GetFuture().GetValue(TDuration::Seconds(10)), "SELECT 'deferred request'");
+        UNIT_ASSERT(stream.GetValue(TDuration::Seconds(10)).IsSuccess());
+    }
+
     Y_UNIT_TEST(RequestWaitsForAuthInfo) {
         auto factory = std::make_shared<TDeferredCredentialsFactory>();
         auto driver = TDriver(TDriverConfig()
@@ -602,6 +627,14 @@ Y_UNIT_TEST_SUITE(CppGrpcClientSimpleTest) {
         auto [retained, _] = connections->GetServiceConnection<TService>(
             db, TEndpointKey(old.Endpoint, old.NodeId), TRpcRequestSettings::TEndpointPolicy::UsePreferredEndpointStrictly);
         UNIT_ASSERT(retained);
+        auto describe = [&] {
+            auto reply = NThreading::NewPromise<int>();
+            retained->DoRequest<Ydb::Table::DescribeTableRequest, Ydb::Table::DescribeTableResponse>({},
+                [reply](NYdbGrpc::TGrpcStatus&& status, auto&&) mutable { reply.SetValue(status.GRpcStatusCode); },
+                &TService::Stub::AsyncDescribeTable);
+            return reply.GetFuture().GetValue(TDuration::Seconds(10));
+        };
+        UNIT_ASSERT_VALUES_EQUAL(describe(), static_cast<int>(grpc::StatusCode::UNIMPLEMENTED));
 
         fixture.SetListed(driver, false);
         fixture.SetListed(driver, true);
@@ -609,11 +642,7 @@ Y_UNIT_TEST_SUITE(CppGrpcClientSimpleTest) {
         UNIT_ASSERT(fresh.Channel && fresh.Channel != old.Channel);
         UNIT_ASSERT(old.Channel->Retired.load());
         UNIT_ASSERT(!old.Channel->Calls.stop_requested());
-        auto stale = NThreading::NewPromise<int>();
-        retained->DoRequest<Ydb::Table::DescribeTableRequest, Ydb::Table::DescribeTableResponse>({},
-            [stale](NYdbGrpc::TGrpcStatus&& status, auto&&) mutable { stale.SetValue(status.GRpcStatusCode); },
-            &TService::Stub::AsyncDescribeTable);
-        UNIT_ASSERT_VALUES_EQUAL(stale.GetFuture().GetValue(TDuration::Seconds(10)), static_cast<int>(grpc::StatusCode::CANCELLED));
+        UNIT_ASSERT_VALUES_EQUAL(describe(), static_cast<int>(grpc::StatusCode::CANCELLED));
 
         fixture.Table.UnaryStarted.Reset();
         auto freshSession = client.CreateSession().GetValueSync().GetSession();

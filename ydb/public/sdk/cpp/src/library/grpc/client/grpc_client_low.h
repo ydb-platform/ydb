@@ -17,7 +17,9 @@
 #include <condition_variable>
 #include <functional>
 #include <memory>
+#include <type_traits>
 #include <typeinfo>
+#include <utility>
 #include <variant>
 #include <vector>
 #include <unordered_map>
@@ -273,33 +275,69 @@ protected:
         RunQueueClientCallback(CallbackGuardFactory_, std::forward<F>(f));
     }
 
+    void SetCompletionStatus(TGrpcStatus& status, bool ok, bool cancelled = false) const {
+        if (ok) {
+            status = Status;
+        } else if (cancelled) {
+            status = TGrpcStatus(grpc::StatusCode::CANCELLED, "Stream cancelled");
+        } else {
+            status = TGrpcStatus::Internal("Unexpected error");
+        }
+    }
+
+    using TStreamCallback = std::function<void(TGrpcStatus&&)>;
+
+    template<class TConnected>
+    void NotifyStreamFinished(TGrpcStatus& status, const std::vector<TStreamCallback>& observers,
+                              TConnected& connected, TStreamCallback& read, TStreamCallback& finish) {
+        for (const auto& observer : observers) {
+            TGrpcStatus statusCopy = status;
+            RunGuarded([&] { observer(std::move(statusCopy)); });
+        }
+        if (connected) {
+            if (status.Ok()) {
+                status = TGrpcStatus(grpc::StatusCode::UNKNOWN, "Unknown stream failure");
+            }
+            RunGuarded([&] { connected(std::move(status), nullptr); });
+        } else if (read) {
+            if (status.Ok()) {
+                status = TGrpcStatus(grpc::StatusCode::OUT_OF_RANGE, "Read EOF");
+                for (const auto& [name, value] : Context.GetServerTrailingMetadata()) {
+                    status.ServerTrailingMetadata.emplace(
+                        std::string(name.begin(), name.end()),
+                        std::string(value.begin(), value.end()));
+                }
+            }
+            RunGuarded([&] { read(std::move(status)); });
+        } else if (finish) {
+            RunGuarded([&] { finish(std::move(status)); });
+        }
+    }
+
     grpc::Status Status;
     grpc::ClientContext Context;
     std::shared_ptr<IQueueClientContext> LocalContext;
     TQueueClientCallbackGuardFactory CallbackGuardFactory_;
 };
 
-template<typename TStub, typename TRequest, typename TResponse>
-class TSimpleRequestProcessor
+template<typename TStub, typename TRequest, typename TResponse, typename TCallback>
+class TUnaryRequestProcessor
     : public TThrRefBase
     , public IQueueClientEvent
     , public TGRpcRequestProcessorCommon {
     using TAsyncReaderPtr = std::unique_ptr<grpc::ClientAsyncResponseReader<TResponse>>;
     template<typename> friend class TServiceConnection;
 public:
-    using TPtr = TIntrusivePtr<TSimpleRequestProcessor>;
+    using TPtr = TIntrusivePtr<TUnaryRequestProcessor>;
     using TAsyncRequest = TAsyncReaderPtr (TStub::*)(grpc::ClientContext*, const TRequest&, grpc::CompletionQueue*);
 
-    explicit TSimpleRequestProcessor(TResponseCallback<TResponse>&& callback)
+    explicit TUnaryRequestProcessor(TCallback&& callback)
         : Callback_(std::move(callback))
     { }
 
-    ~TSimpleRequestProcessor() {
-        if (!Replied_ && Callback_) {
-            RunGuarded([&] {
-                Callback_(TGrpcStatus::Internal("request left unhandled"), std::move(Reply_));
-            });
-            Callback_ = nullptr; // free resources as early as possible
+    ~TUnaryRequestProcessor() {
+        if (Callback_) {
+            Reply(TGrpcStatus::Internal("request left unhandled"));
         }
     }
 
@@ -309,16 +347,8 @@ public:
             LocalContext.reset();
         }
         TGrpcStatus status;
-        if (ok) {
-            status = Status;
-        } else {
-            status = TGrpcStatus::Internal("Unexpected error");
-        }
-        Replied_ = true;
-        RunGuarded([&] {
-            Callback_(std::move(status), std::move(Reply_));
-        });
-        Callback_ = nullptr; // free resources as early as possible
+        SetCompletionStatus(status, ok);
+        Reply(std::move(status));
         return false;
     }
 
@@ -333,13 +363,9 @@ private:
     }
 
     void Start(TStub& stub, TAsyncRequest asyncRequest, const TRequest& request, IQueueClientContextProvider* provider, const TChannelLifetime* lifetime) {
-        auto context = BeginCall(provider, lifetime, [self = TPtr(this)] { self->Stop(); });
+        auto context = BeginCall(provider, lifetime, [self = TPtr(this)] { self->Context.TryCancel(); });
         if (!context) {
-            Replied_ = true;
-            RunGuarded([&] {
-                Callback_(TGrpcStatus(grpc::StatusCode::CANCELLED, "Client or endpoint is closed"), std::move(Reply_));
-            });
-            Callback_ = nullptr;
+            Reply(TGrpcStatus(grpc::StatusCode::CANCELLED, "Client or endpoint is closed"));
             return;
         }
         {
@@ -350,100 +376,28 @@ private:
         }
     }
 
-    void Stop() {
-        Context.TryCancel();
+    void Reply(TGrpcStatus&& status) {
+        auto callback = std::exchange(Callback_, nullptr);
+        RunGuarded([&] {
+            if constexpr (std::is_same_v<TCallback, TResponseCallback<TResponse>>) {
+                callback(std::move(status), std::move(Reply_));
+            } else {
+                callback(Context, std::move(status), std::move(Reply_));
+            }
+        });
     }
 
-    TResponseCallback<TResponse> Callback_;
+    TCallback Callback_;
     TResponse Reply_;
     std::mutex Mutex_;
     TAsyncReaderPtr Reader_;
-
-    bool Replied_ = false;
 };
 
 template<typename TStub, typename TRequest, typename TResponse>
-class TAdvancedRequestProcessor
-    : public TThrRefBase
-    , public IQueueClientEvent
-    , public TGRpcRequestProcessorCommon {
-    using TAsyncReaderPtr = std::unique_ptr<grpc::ClientAsyncResponseReader<TResponse>>;
-    template<typename> friend class TServiceConnection;
-public:
-    using TPtr = TIntrusivePtr<TAdvancedRequestProcessor>;
-    using TAsyncRequest = TAsyncReaderPtr (TStub::*)(grpc::ClientContext*, const TRequest&, grpc::CompletionQueue*);
+using TSimpleRequestProcessor = TUnaryRequestProcessor<TStub, TRequest, TResponse, TResponseCallback<TResponse>>;
 
-    explicit TAdvancedRequestProcessor(TAdvancedResponseCallback<TResponse>&& callback)
-        : Callback_(std::move(callback))
-    { }
-
-    ~TAdvancedRequestProcessor() {
-        if (!Replied_ && Callback_) {
-            RunGuarded([&] {
-                Callback_(Context, TGrpcStatus::Internal("request left unhandled"), std::move(Reply_));
-            });
-            Callback_ = nullptr; // free resources as early as possible
-        }
-    }
-
-    bool Execute(bool ok) override {
-        {
-            std::unique_lock<std::mutex> guard(Mutex_);
-            LocalContext.reset();
-        }
-        TGrpcStatus status;
-        if (ok) {
-            status = Status;
-        } else {
-            status = TGrpcStatus::Internal("Unexpected error");
-        }
-        Replied_ = true;
-        RunGuarded([&] {
-            Callback_(Context, std::move(status), std::move(Reply_));
-        });
-        Callback_ = nullptr; // free resources as early as possible
-        return false;
-    }
-
-    void Destroy() override {
-        UnRef();
-    }
-
-private:
-    IQueueClientEvent* FinishedEvent() {
-        Ref();
-        return this;
-    }
-
-    void Start(TStub& stub, TAsyncRequest asyncRequest, const TRequest& request, IQueueClientContextProvider* provider, const TChannelLifetime* lifetime) {
-        auto context = BeginCall(provider, lifetime, [self = TPtr(this)] { self->Stop(); });
-        if (!context) {
-            Replied_ = true;
-            RunGuarded([&] {
-                Callback_(Context, TGrpcStatus(grpc::StatusCode::CANCELLED, "Client or endpoint is closed"), std::move(Reply_));
-            });
-            Callback_ = nullptr;
-            return;
-        }
-        {
-            std::unique_lock<std::mutex> guard(Mutex_);
-            LocalContext = context;
-            Reader_ = (stub.*asyncRequest)(&Context, request, context->CompletionQueue());
-            Reader_->Finish(&Reply_, &Status, FinishedEvent());
-        }
-    }
-
-    void Stop() {
-        Context.TryCancel();
-    }
-
-    TAdvancedResponseCallback<TResponse> Callback_;
-    TResponse Reply_;
-    std::mutex Mutex_;
-    TAsyncReaderPtr Reader_;
-
-    bool Replied_ = false;
-};
+template<typename TStub, typename TRequest, typename TResponse>
+using TAdvancedRequestProcessor = TUnaryRequestProcessor<TStub, TRequest, TResponse, TAdvancedResponseCallback<TResponse>>;
 
 class IStreamRequestCtrl : public TThrRefBase {
 public:
@@ -662,11 +616,7 @@ public:
                 return;
             }
             if (!HasInitialMetadata) {
-                if (FinishedOk) {
-                    status = Status;
-                } else {
-                    status = TGrpcStatus::Internal("Unexpected error");
-                }
+                SetCompletionStatus(status, FinishedOk);
             } else {
                 GetInitialMetadata(metadata);
             }
@@ -691,11 +641,7 @@ public:
                 }
                 return;
             }
-            if (FinishedOk) {
-                status = Status;
-            } else {
-                status = TGrpcStatus::Internal("Unexpected error");
-            }
+            SetCompletionStatus(status, FinishedOk);
         }
 
         if (status.Ok()) {
@@ -722,11 +668,7 @@ public:
                 }
                 return;
             }
-            if (FinishedOk) {
-                status = Status;
-            } else {
-                status = TGrpcStatus::Internal("Unexpected error");
-            }
+            SetCompletionStatus(status, FinishedOk);
         }
 
         RunGuarded([&] {
@@ -746,13 +688,7 @@ public:
                 return;
             }
 
-            if (FinishedOk) {
-                status = Status;
-            } else if (Cancelled) {
-                status = TGrpcStatus(grpc::StatusCode::CANCELLED, "Stream cancelled");
-            } else {
-                status = TGrpcStatus::Internal("Unexpected error");
-            }
+            SetCompletionStatus(status, FinishedOk, Cancelled);
         }
 
         RunGuarded([&] {
@@ -851,63 +787,21 @@ private:
             FinishedOk = ok;
             LocalContext.reset();
 
-            if (ok) {
-                status = Status;
-            } else if (Cancelled) {
-                status = TGrpcStatus(grpc::StatusCode::CANCELLED, "Stream cancelled");
-            } else {
-                status = TGrpcStatus::Internal("Unexpected error");
-            }
+            SetCompletionStatus(status, ok, Cancelled);
 
             finishedCallbacks.swap(FinishedCallbacks);
 
             if (Callback) {
                 Y_ABORT_UNLESS(!ReadActive);
-                startCallback = std::move(Callback);
-                Callback = nullptr;
+                startCallback.swap(Callback);
             } else if (ReadActive) {
-                if (ReadCallback) {
-                    readCallback = std::move(ReadCallback);
-                    ReadCallback = nullptr;
-                } else {
-                    finishCallback = std::move(FinishCallback);
-                    FinishCallback = nullptr;
-                }
+                readCallback.swap(ReadCallback);
+                finishCallback.swap(FinishCallback);
                 ReadActive = false;
             }
         }
 
-        for (auto& finishedCallback : finishedCallbacks) {
-            auto statusCopy = status;
-            RunGuarded([&] {
-                finishedCallback(std::move(statusCopy));
-            });
-        }
-
-        if (startCallback) {
-            if (status.Ok()) {
-                status = TGrpcStatus(grpc::StatusCode::UNKNOWN, "Unknown stream failure");
-            }
-            RunGuarded([&] {
-                startCallback(std::move(status), nullptr);
-            });
-        } else if (readCallback) {
-            if (status.Ok()) {
-                status = TGrpcStatus(grpc::StatusCode::OUT_OF_RANGE, "Read EOF");
-                for (const auto& [name, value] : Context.GetServerTrailingMetadata()) {
-                    status.ServerTrailingMetadata.emplace(
-                        std::string(name.begin(), name.end()),
-                        std::string(value.begin(), value.end()));
-                }
-            }
-            RunGuarded([&] {
-                readCallback(std::move(status));
-            });
-        } else if (finishCallback) {
-            RunGuarded([&] {
-                finishCallback(std::move(status));
-            });
-        }
+        NotifyStreamFinished(status, finishedCallbacks, startCallback, readCallback, finishCallback);
     }
 
     TReaderCallback Callback;
@@ -1056,11 +950,7 @@ public:
                 return;
             }
             if (!HasInitialMetadata) {
-                if (FinishedOk) {
-                    status = Status;
-                } else {
-                    status = TGrpcStatus::Internal("Unexpected error");
-                }
+                SetCompletionStatus(status, FinishedOk);
             } else {
                 GetInitialMetadata(metadata);
             }
@@ -1085,11 +975,7 @@ public:
                 }
                 return;
             }
-            if (FinishedOk) {
-                status = Status;
-            } else {
-                status = TGrpcStatus::Internal("Unexpected error");
-            }
+            SetCompletionStatus(status, FinishedOk);
         }
 
         if (status.Ok()) {
@@ -1121,11 +1007,7 @@ public:
                 }
                 return;
             }
-            if (FinishedOk) {
-                status = Status;
-            } else {
-                status = TGrpcStatus::Internal("Unexpected error");
-            }
+            SetCompletionStatus(status, FinishedOk);
         }
 
         RunGuarded([&] {
@@ -1145,13 +1027,7 @@ public:
                 return;
             }
 
-            if (FinishedOk) {
-                status = Status;
-            } else if (Cancelled) {
-                status = TGrpcStatus(grpc::StatusCode::CANCELLED, "Stream cancelled");
-            } else {
-                status = TGrpcStatus::Internal("Unexpected error");
-            }
+            SetCompletionStatus(status, FinishedOk, Cancelled);
         }
 
         RunGuarded([&] {
@@ -1319,29 +1195,17 @@ private:
             FinishedOk = ok;
             LocalContext.reset();
 
-            if (ok) {
-                status = Status;
-            } else if (Cancelled) {
-                status = TGrpcStatus(grpc::StatusCode::CANCELLED, "Stream cancelled");
-            } else {
-                status = TGrpcStatus::Internal("Unexpected error");
-            }
+            SetCompletionStatus(status, ok, Cancelled);
 
             writesDropped.swap(WriteQueue);
             finishedCallbacks.swap(FinishedCallbacks);
 
             if (ConnectedCallback) {
                 Y_ABORT_UNLESS(!ReadActive);
-                connectedCallback = std::move(ConnectedCallback);
-                ConnectedCallback = nullptr;
+                connectedCallback.swap(ConnectedCallback);
             } else if (ReadActive) {
-                if (ReadCallback) {
-                    readCallback = std::move(ReadCallback);
-                    ReadCallback = nullptr;
-                } else {
-                    finishCallback = std::move(FinishCallback);
-                    FinishCallback = nullptr;
-                }
+                readCallback.swap(ReadCallback);
+                finishCallback.swap(FinishCallback);
                 ReadActive = false;
             }
         }
@@ -1361,37 +1225,7 @@ private:
             }
         }
 
-        for (auto& finishedCallback : finishedCallbacks) {
-            TGrpcStatus statusCopy = status;
-            RunGuarded([&] {
-                finishedCallback(std::move(statusCopy));
-            });
-        }
-
-        if (connectedCallback) {
-            if (status.Ok()) {
-                status = TGrpcStatus(grpc::StatusCode::UNKNOWN, "Unknown stream failure");
-            }
-            RunGuarded([&] {
-                connectedCallback(std::move(status), nullptr);
-            });
-        } else if (readCallback) {
-            if (status.Ok()) {
-                status = TGrpcStatus(grpc::StatusCode::OUT_OF_RANGE, "Read EOF");
-                for (const auto& [name, value] : Context.GetServerTrailingMetadata()) {
-                    status.ServerTrailingMetadata.emplace(
-                        std::string(name.begin(), name.end()),
-                        std::string(value.begin(), value.end()));
-                }
-            }
-            RunGuarded([&] {
-                readCallback(std::move(status));
-            });
-        } else if (finishCallback) {
-            RunGuarded([&] {
-                finishCallback(std::move(status));
-            });
-        }
+        NotifyStreamFinished(status, finishedCallbacks, connectedCallback, readCallback, finishCallback);
     }
 
 private:

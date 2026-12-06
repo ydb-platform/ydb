@@ -171,7 +171,7 @@ public:
         std::string_view) override;
 
 private:
-    using TSessions = std::multimap<TInstant, std::unique_ptr<TKqpSessionCommon>>;
+    using TSessions = TKqpSessionCommon::TIdleSessions;
     std::unique_ptr<TKqpSessionCommon> TakeSession(TSessions::iterator it);
     void UpdateStats();
     static void ReplySessionToUser(TKqpSessionCommon* session, std::unique_ptr<IGetSessionCtx> ctx);
@@ -181,8 +181,9 @@ private:
     const TEndpointElectorSafe* Endpoints_ = nullptr;
     std::uint64_t SweepRevision_ = 0;
 
+    TIntrusiveList<TKqpSessionCommon::TIdleEntry> CheckedOwners_;
+    TIntrusiveList<TKqpSessionCommon::TIdleEntry> PendingOwnerChecks_;
     TSessions Sessions_;
-    TSessions::iterator NextToSweep_ = Sessions_.end();
     TWaitersQueue WaitersQueue_;
 
     std::int64_t ActiveSessions_;

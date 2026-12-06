@@ -173,10 +173,8 @@ void TSessionPool::ReplySessionToUser(
 }
 
 std::unique_ptr<TKqpSessionCommon> TSessionPool::TakeSession(TSessions::iterator it) {
-    if (it == NextToSweep_) {
-        ++NextToSweep_;
-    }
     auto session = std::move(it->second);
+    session->IdleEntry_.Unlink();
     session->UpdateServerCloseHandler(nullptr);
     Sessions_.erase(it);
     return session;
@@ -295,9 +293,10 @@ bool TSessionPool::ReturnSession(TKqpSessionCommon* impl, bool active) {
             if (!active)
                 IncrementActiveCounterUnsafe();
         } else {
-            Sessions_.emplace(std::make_pair(
-                impl->GetTimeToTouchFast(),
-                impl));
+            impl->IdleEntry_.Position = Sessions_.emplace(impl->GetTimeToTouchFast(), impl);
+            if (Endpoints_) {
+                CheckedOwners_.PushBack(&impl->IdleEntry_);
+            }
 
             if (active) {
                 Y_ABORT_UNLESS(ActiveSessions_);
@@ -389,14 +388,19 @@ TPeriodicCb TSessionPool::CreatePeriodicTask(std::weak_ptr<ISessionClient> weakC
                     const auto revision = Endpoints_ ? Endpoints_->GetMembershipRevision() : 0;
                     if (SweepRevision_ != revision) {
                         SweepRevision_ = revision;
-                        NextToSweep_ = sessions.begin();
+                        // Keep unfinished checks ahead of sessions that need checking again.
+                        PendingOwnerChecks_.Append(CheckedOwners_);
                     }
-                    while (NextToSweep_ != sessions.end() && sessionCountToProcess) {
-                        if (NextToSweep_->second->DropIfOwnerMissing(Endpoints_)) {
-                            sessionsToDelete.push_back(TakeSession(NextToSweep_));
+                    // Bound membership lookups under the pool lock even when every owner is healthy.
+                    auto checksLeft = 4 * PERIODIC_ACTION_BATCH_SIZE;
+                    while (!PendingOwnerChecks_.Empty() && sessionCountToProcess && checksLeft) {
+                        --checksLeft;
+                        auto* entry = PendingOwnerChecks_.Front();
+                        if (entry->Position->second->DropIfOwnerMissing(Endpoints_)) {
+                            sessionsToDelete.push_back(TakeSession(entry->Position));
                             --sessionCountToProcess;
                         } else {
-                            ++NextToSweep_;
+                            CheckedOwners_.PushBack(entry);
                         }
                     }
 
@@ -467,18 +471,8 @@ void TSessionPool::OnCloseSession(const TKqpSessionCommon* s, std::shared_ptr<IS
     std::unique_ptr<TKqpSessionCommon> session;
     {
         std::lock_guard guard(Mtx_);
-        const auto timeToTouch = s->GetTimeToTouchFast();
-        const auto id = s->GetId();
-        auto it = Sessions_.find(timeToTouch);
-        // Sessions_ is multimap of sessions sorted by scheduled time to run periodic task
-        // Scan sessions with same scheduled time to find needed one. In most cases only one session here
-        while (it != Sessions_.end() && it->first == timeToTouch) {
-            if (id != it->second->GetId()) {
-                it++;
-                continue;
-            }
-            session = TakeSession(it);
-            break;
+        if (s->CloseHandler_.load() == this) {
+            session = TakeSession(s->IdleEntry_.Position);
         }
     }
 

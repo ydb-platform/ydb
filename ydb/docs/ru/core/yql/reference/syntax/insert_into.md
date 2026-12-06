@@ -7,6 +7,8 @@
 
 {% if feature_mapreduce %}Таблица по имени ищется в базе данных, заданной оператором [USE](use.md).{% endif %}
 
+В примерах ниже предполагается, что таблица `my_table` содержит столбцы `Column1: Int32`, `Column2: String`, `Column3: String?` и `Column4: Int32?`. Таблица `source_table` в примере с `SELECT` содержит столбцы `SourceTableColumn1: Int32` и `SourceTableColumn2: String`.
+
 `INSERT INTO` позволяет выполнять следующие операции:
 
 * Добавлять константные значения с помощью [`VALUES`](values.md).
@@ -19,14 +21,14 @@
 
   ```yql
   INSERT INTO my_table (Column1, Column2)
-  VALUES ("foo", 1), ("bar", 2);
+  VALUES (345988, "foo"), (345989, "bar");
   ```
 
 * Сохранять результаты выборки `SELECT`.
 
   ```yql
   INSERT INTO my_table
-  SELECT SourceTableColumn1 AS MyTableColumn1, "Empty" AS MyTableColumn2, SourceTableColumn2 AS MyTableColumn3
+  SELECT SourceTableColumn1 AS Column1, "Empty" AS Column2, SourceTableColumn2 AS Column3
   FROM source_table;
   ```
 

@@ -140,7 +140,7 @@ Concat((String|Utf8)[?], ...)->(String|Utf8)[?]
 Функция доступна начиная с версии [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.04.md).
 Если хотя бы у одной входной строки тип `Optional`, то таким же является и результат.
 Если все входные строки имеют тип `Utf8`, то таким же является и результат, в противном случае - `String`.
-Если хотя бы одна входная строка является `NULL`, то таким же является и результат.
+Если хотя бы одна входная строка имеет значение `NULL`, результат также имеет значение `NULL`.
 
 ### Примеры
 
@@ -420,7 +420,7 @@ FROM my_table;
 ### Сигнатуры
 
 ```yql
-Udf(Callable[, T1, T2, ..., T_N][, V1 as TypeConfig][,V2 as RunConfig])->Callable
+Udf(Callable[, T1, T2, ..., T_N][, V1 as TypeConfig][, V2 as RunConfig][, D as Depends])->Callable
 ```
 
 Где `T1`, `T2`, и т. д. -- дополнительные (`external`) пользовательские типы.

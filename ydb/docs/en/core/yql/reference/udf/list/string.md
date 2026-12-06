@@ -159,7 +159,7 @@ Functions for ASCII strings:
 
 * `String::Prec(Double{Flags:AutoMap}, Uint64) -> String`
 
-* `String::Reverse(String?) -> String?` Removed in the version [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.02.md#string-module). Use [Unicode::Reverse](unicode.md).
+* `String::Reverse(String?) -> String?` Removed in the version [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.02.md#string-module). Use [Unicode::Reverse](unicode.md). For a `String` column, explicitly cast the input to `Utf8`: `Unicode::Reverse(CAST(name AS Utf8))`. To convert the result back to a byte string, use: `CAST(Unicode::Reverse(CAST(name AS Utf8)) AS String)`.
 
 {% note alert %}
 

@@ -813,8 +813,13 @@ ListFold1Map(List<T>?, (T)->Tuple<U,S>, (T, S)->Tuple<U,S>)->List<U>?
 ```yql
 SELECT
     ListFromRange(-2, 2), -- [-2, -1, 0, 1]
-    ListFromRange(2, 1, -0.5), -- [2.0, 1.5]
-    ListFromRange(Decimal("1.00", 5, 2), Decimal("2.00", 5, 2), Decimal("0.25", 5, 2)); -- [1.00, 1.25, 1.50, 1.75]
+    ListFromRange(2, 1, -0.5); -- [2.0, 1.5]
+```
+
+Следующий пример требует, чтобы сервер использовал версию языка YQL 2026.02 или новее. Версия YQL 2025.01, используемая по умолчанию, не поддерживает диапазоны Decimal.
+
+```yql
+SELECT ListFromRange(Decimal("1.00", 5, 2), Decimal("2.00", 5, 2), Decimal("0.25", 5, 2)); -- [1.00, 1.25, 1.50, 1.75]
 ```
 
 ```yql

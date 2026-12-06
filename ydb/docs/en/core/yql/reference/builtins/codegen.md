@@ -208,6 +208,8 @@ This function is available since version [YQL 2026.01](https://github.com/ydb-pl
 Adds a custom frame with the specified position and message to the validation stack. Has no effect if the request is validated successfully.
 Typical use is to bind to a file with a DSL.
 
+The `File`, `Row`, `Column`, and `Message` arguments must be known during query compilation. They cannot depend on runtime query parameters or table columns. Use literals for these arguments, as in the example below, with both Query Service and Table Service.
+
 #### Example
 
 ```yql

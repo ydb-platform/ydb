@@ -59,7 +59,7 @@ SELECT String::Strip("YQL ");       -- "YQL"
 * `String::StartsWith(string:String?, prefix:String) -> Bool` - Устаревшая: используйте встроенную функцию [StartsWith](../../builtins/basic.md#starts_ends_with)
 * `String::HasSuffix(string:String?, suffix:String) -> Bool` - Устаревшая: используйте встроенную функцию [EndsWith](../../builtins/basic.md#starts_ends_with)
 * `String::EndsWith(string:String?, suffix:String) -> Bool` - Устаревшая: используйте встроенную функцию [EndsWith](../../builtins/basic.md#starts_ends_with)
-* `String::Reverse(string:String?) -> String?` - удалена в версии [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.02.md#string-module). Используйте [Unicode::Reverse](unicode.md).
+* `String::Reverse(string:String?) -> String?` - удалена в версии [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.02.md#string-module). Используйте [Unicode::Reverse](unicode.md). Для столбца типа `String` явно преобразуйте аргумент в `Utf8`: `Unicode::Reverse(CAST(name AS Utf8))`. Для преобразования результата обратно в байтовую строку используйте: `CAST(Unicode::Reverse(CAST(name AS Utf8)) AS String)`.
 
   Устаревшие функции, к использованию не рекомендуются.
 

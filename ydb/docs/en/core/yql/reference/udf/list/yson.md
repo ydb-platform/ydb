@@ -31,7 +31,7 @@ Implementation specifics and functionality of the module:
   * `Yson::YPath***`: Getting one element from the document tree based on the relative path specified, optionally converting it to the relevant data type.
   * `Yson::Serialize***`: Getting a copy of data from the resource and serializing the data in one of the formats.
 
-* For convenience, when serialized Yson and Json are passed to functions expecting a resource with a DOM object, implicit conversion using `Yson::Parse` or `Yson::ParseJson` is done automatically. In SQL syntax, the dot or square brackets operator automatically adds a `Yson::Lookup` call. To serialize a resource, you still need to call `Yson::ConvertTo***` or `Yson::Serialize***`. It means that, for example, to get the "foo" element as a string from the Yson column named mycolumn and serialized as a dictionary, you can write: `SELECT Yson::ConvertToString(mycolumn["foo"]) FROM mytable;` or `SELECT Yson::ConvertToString(mycolumn.foo) FROM mytable;`. In the variant with a dot, special characters can be escaped by [general rules for IDs](../../syntax/lexer.md#keywords-and-ids).
+* For convenience, when serialized Yson and Json are passed to functions expecting a resource with a DOM object, implicit conversion using `Yson::Parse` or `Yson::ParseJson` is done automatically. In SQL syntax, the dot or square brackets operator automatically adds a `Yson::Lookup` call. Use `Yson::ConvertTo***` to obtain a typed value, or `Yson::Serialize***` to explicitly serialize a resource. DOM resources in `SELECT` results are also serialized implicitly to `Yson`. It means that, for example, to get the "foo" element as a string from the Yson column named mycolumn and serialized as a dictionary, you can write: `SELECT Yson::ConvertToString(mycolumn["foo"]) FROM mytable;` or `SELECT Yson::ConvertToString(mycolumn.foo) FROM mytable;`. In the variant with a dot, special characters can be escaped by [general rules for IDs](../../syntax/lexer.md#keywords-and-ids).
 
 The module's functions must be considered as "building blocks" from which you can assemble different structures, for example:
 
@@ -84,7 +84,7 @@ Yson::ParseJson(String{Flags:AutoMap}) -> Resource<'Yson2.Node'>?
 Yson::ParseJsonDecodeUtf8(String{Flags:AutoMap}) -> Resource<'Yson2.Node'>?
 ```
 
-The result of all three functions is non-serializable: it can only be passed as the input to other function from the Yson library. However, you can't save it to a table or return to the client as a result of the operation: such an attempt results in a typing error. You also can't return it outside [subqueries](../../syntax/select/index.md): if you need to do this, call [Yson::Serialize](#ysonserialize), and the optimizer will remove unnecessary serialization and deserialization if materialization isn't needed in the end.
+The result of these functions is a DOM resource of type `Resource<'Yson2.Node'>`, which is not a persistable data type. When forming a `SELECT` result, YQL implicitly serializes such resources to `Yson`, including resources inside containers. The client therefore receives Yson values rather than DOM resources. To explicitly select a serialization format, call [Yson::Serialize](#ysonserialize) or one of its variants.
 
 {% note info %}
 
@@ -438,12 +438,12 @@ SELECT ListHasItems(ListFilter(Yson::Iterate($yson), ($x)->($x.Key == 'b'))); --
 
 ```yql
 -- Search for a string in values ​​at any level
-$yson = '{a={b={c="x"}};e={f="y"}}'y;
-SELECT ListHasItems(ListFilter(Yson::Iterate($yson), ($x)->(Yson::ConvertToString($x.Value) == 'y'))); -- true
+$yson = '{a=1;b={c="x"};e={f="y"}}'y;
+SELECT ListHasItems(ListFilter(Yson::Iterate($yson), ($x)->(Yson::TryAsString($x.Value) == 'y'))); -- true
 ```
 
 ```yql
--- Get name attributes for all Map nodes without the children attribute
+-- Get values of the name key from all Map nodes without the children key
 $yson = @@{
     name=foo;
     children=[

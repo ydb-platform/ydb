@@ -453,6 +453,8 @@ Implemented specifiers:
 * `%b`: A short three-letter case-insensitive English name of the month (e.g., Jan)
 * `%B`: A full case-insensitive English name of the month (January)
 
+The `%z` and `%Z` specifiers are mutually exclusive in a `DateTime::Parse` or `DateTime::Parse64` format string: the parser accepts either a numeric offset or an IANA time zone name.
+
 ### Examples
 
 ```yql

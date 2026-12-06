@@ -553,8 +553,13 @@ Specifics:
 ```yql
 SELECT
     ListFromRange(-2, 2), -- [-2, -1, 0, 1]
-    ListFromRange(2, 1, -0.5), -- [2.0, 1.5]
-    ListFromRange(Decimal("1.00", 5, 2), Decimal("2.00", 5, 2), Decimal("0.25", 5, 2)); -- [1.00, 1.25, 1.50, 1.75]
+    ListFromRange(2, 1, -0.5); -- [2.0, 1.5]
+```
+
+The following example requires the server to use language version YQL 2026.02 or later; the default YQL 2025.01 does not support Decimal ranges.
+
+```yql
+SELECT ListFromRange(Decimal("1.00", 5, 2), Decimal("2.00", 5, 2), Decimal("0.25", 5, 2)); -- [1.00, 1.25, 1.50, 1.75]
 ```
 
 ### Signature

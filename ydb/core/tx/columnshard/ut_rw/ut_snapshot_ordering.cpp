@@ -113,6 +113,22 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         UNIT_ASSERT_VALUES_EQUAL(timestamps->Value(0), 0);
     }
 
+    Y_UNIT_TEST(CopyScanAtDropStepWaitsForDrop) {
+        TTestShard shard;
+        constexpr ui64 copyPathId = 2;
+        Y_UNUSED(SetupSchema(shard.Runtime, shard.Sender, TTestSchema::CopyTableTxBody(TableId, copyPathId, 1), TxId));
+        const auto dropStep = ProposeSchemaTx(shard.Runtime, shard.Sender, TTestSchema::DropTableTxBody(copyPathId, 2), SecondTxId);
+
+        TShardReader reader(shard.Runtime, TTestTxConfig::TxTablet0, copyPathId, NOlap::TSnapshot::MaxForPlanStep(dropStep.Val()));
+        reader.SetReplyColumnIds(shard.Table.GetColumnIds({ "timestamp" }));
+        reader.StartScanner();
+        shard.WaitForScanQueuedBySnapshot();
+
+        PlanSchemaTx(shard.Runtime, shard.Sender, { dropStep, SecondTxId });
+        UNIT_ASSERT(reader.WaitScannerAnswer(Timeout));
+        UNIT_ASSERT(reader.IsError());
+    }
+
     Y_UNIT_TEST(WriteReadUsesLastCompletedTxAtPendingStep) {
         TTestShard shard;
         const auto& tablet = shard.Tablet();

@@ -12,6 +12,8 @@
 
 #include <ydb/library/actors/core/log.h>
 
+#include <algorithm>
+
 #define YDB_LOG_THIS_FILE_COMPONENT TX_COLUMNSHARD
 
 namespace NKikimr::NColumnShard {
@@ -22,7 +24,8 @@ void TColumnShard::Handle(TEvDataShard::TEvKqpScan::TPtr& ev, const TActorContex
     const auto& scanId = record.GetScanId();
     const auto pathId = TSchemeShardLocalPathId::FromProto(record);
     const auto& kqpSnapshot = record.GetSnapshot();
-    NOlap::TSnapshot readVersion(kqpSnapshot.GetStep(), kqpSnapshot.GetTxId());
+    const NOlap::TSnapshot requestedSnapshot(kqpSnapshot.GetStep(), kqpSnapshot.GetTxId());
+    auto readVersion = requestedSnapshot;
     if (const auto readOnlyCopySnapshot = TablesManager.GetCopyVersionOptional(pathId)) {
         // Every backup scan of the copy must see the snapshot at which it was created.
         readVersion = *readOnlyCopySnapshot;
@@ -38,12 +41,15 @@ void TColumnShard::Handle(TEvDataShard::TEvKqpScan::TPtr& ev, const TActorContex
     YDB_LOG_DEBUG("EvScan at tablet",
         {"txId", txId},
         {"scanId", scanId},
+        {"requested", requestedSnapshot},
         {"version", readVersion},
         {"readable", maxReadVersion},
         {"tabletID", TabletID()});
 
-    if (!ScanGate.PassReadableSnapshot(ev, readVersion, maxReadVersion)) {
-        WaitPlanStep(readVersion.GetPlanStep());
+    // A copy has frozen data, but its path may be dropped by the requested snapshot.
+    const auto& requiredSnapshot = std::max(requestedSnapshot, readVersion);
+    if (!ScanGate.PassReadableSnapshot(ev, requiredSnapshot, maxReadVersion)) {
+        WaitPlanStep(requiredSnapshot.GetPlanStep());
         return;
     }
 

@@ -531,4 +531,6 @@ message TFeatureFlags {
     // Enables TTL for compact fulltext and JSON indexes (postings are deleted
     // with negative delta segments written by the distributed erase transaction).
     optional bool EnableFulltextIndexTtl = 418 [default = true];
+    // Enable only after the destination meets the EnableCdcHandoff rollout requirements.
+    optional bool EnableCdcReplication = 419 [default = false];
 }

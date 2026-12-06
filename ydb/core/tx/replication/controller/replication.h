@@ -201,6 +201,7 @@ public:
     void SetLagChangedCallback(std::function<void()> callback);
     const NKikimrReplication::TReplicationLocationConfig& GetLocation() const;
 
+    void InitDiscoveryRevision(ui32 controllerGeneration);
     void SetNextTargetId(ui64 value);
     ui64 GetNextTargetId() const;
 

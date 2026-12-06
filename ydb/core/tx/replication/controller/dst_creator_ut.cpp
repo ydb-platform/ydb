@@ -1983,7 +1983,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         stream.set_format(Ydb::Table::ChangefeedFormat::FORMAT_JSON);
         stream.set_mode(Ydb::Table::ChangefeedMode::MODE_UPDATES);
         const auto creator = runtime.Register(CreateDstCdcCreator(parent, domain.OwnerId, proxy, "/Root/dst",
-            domain, 1, 1, "/Root/src/table/feed", {.TablePathId = domain, .SourceStream = stream, .Consumer = "mirror-consumer"}));
+            domain, 1, 1, "/Root/src/table/feed", EConsistencyLevel::Row, {.TablePathId = domain, .SourceStream = stream, .Consumer = "mirror-consumer"}));
         if (feed == ECdcFeed::Changed) {
             stream.set_state(Ydb::Table::ChangefeedDescription::STATE_DISABLED);
         }

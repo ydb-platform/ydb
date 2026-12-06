@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ydb/core/protos/flat_scheme_op.pb.h>
+#include <ydb/core/protos/flat_tx_scheme.pb.h>
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/library/actors/core/actorsystem_fwd.h>
@@ -10,11 +11,9 @@
 
 #include <optional>
 
-namespace NKikimrScheme {
-class TEvDescribeSchemeResult;
-}
-
 namespace NKikimr::NReplication::NController {
+
+enum class EConsistencyLevel;
 
 struct TDstCdcSettings {
     TPathId TablePathId;
@@ -25,7 +24,7 @@ struct TDstCdcSettings {
 };
 
 NActors::IActor* CreateDstCdcCreator(const NActors::TActorId& parent, ui64 schemeShardId, const NActors::TActorId& proxy, const TString& database,
-    const TPathId& replicationPathId, ui64 rid, ui64 tid, const TString& srcPath, TDstCdcSettings&& settings);
+    const TPathId& replicationPathId, ui64 rid, ui64 tid, const TString& srcPath, EConsistencyLevel consistency, TDstCdcSettings&& settings);
 
 struct TCdcCreation {
     enum class EPath { Table, Stream, Topic };
@@ -42,6 +41,7 @@ struct TCdcCreation {
     EPath Describe = EPath::Table;
     struct TRefusal {
         NKikimrSchemeOp::TModifyScheme Proposal;
+        NKikimrScheme::EStatus Status;
         TString Reason;
     };
     std::optional<TRefusal> Refusal;
@@ -50,7 +50,7 @@ struct TCdcCreation {
     bool Prepare(const NYdb::NTopic::TTopicDescription& topic, TString& error);
     bool SetTopicSetup(const NKikimrPQ::TPQTabletConfig& config, TString& error);
     bool CheckTable(const NKikimrScheme::TEvDescribeSchemeResult& record,
-        const TPathId& replicationPathId, ui64 schemeShardId, TString& owner, TString& error);
+        const TPathId& replicationPathId, ui64 schemeShardId, EConsistencyLevel consistency, TString& owner, TString& error);
     bool CheckStream(const NKikimrScheme::TEvDescribeSchemeResult& record, ui64 schemeShardId,
         const TString& owner, TString& error);
     bool CheckTopic(const NKikimrScheme::TEvDescribeSchemeResult& record, ui64 schemeShardId,

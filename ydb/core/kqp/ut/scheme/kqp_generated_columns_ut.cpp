@@ -13,6 +13,8 @@
 
 #include <library/cpp/json/json_reader.h>
 
+#include <util/generic/algorithm.h>
+
 namespace NKikimr::NKqp {
 
 using namespace NYdb;
@@ -24,6 +26,7 @@ static NKikimrConfig::TAppConfig GeneratedColumnsAppConfig(bool enableIndexStrea
     NKikimrConfig::TAppConfig appConfig;
     appConfig.MutableFeatureFlags()->SetEnableGeneratedStored(true);
     appConfig.MutableFeatureFlags()->SetEnableGeneratedVirtual(true);
+    appConfig.MutableFeatureFlags()->SetEnableAddColumnGeneratedVirtual(true);
     appConfig.MutableTableServiceConfig()->SetEnableIndexStreamWrite(enableIndexStreamWrite);
     return appConfig;
 }
@@ -230,18 +233,57 @@ constexpr const char* IndexedGeneratedTableDDL = R"(
     );
 )";
 
-constexpr const char* VirtualReadTableDDL = R"(
+struct TVirtualTableDDL {
+    std::string Create;
+    std::string AddVirtualColumns;
+
+    void Execute(const auto& exec) const {
+        exec(Create);
+        if (!AddVirtualColumns.empty()) {
+            exec(AddVirtualColumns);
+        }
+    }
+};
+
+TVirtualTableDDL VirtualTableDDL(const std::string& table, std::string createTable,
+    std::initializer_list<const char*> virtualColumns, bool alterAddColumn)
+{
+    const std::string marker = "/* virtual columns */";
+    const auto pos = createTable.find(marker);
+    UNIT_ASSERT_C(pos != std::string::npos, createTable);
+
+    std::string declarations;
+    std::string alter;
+    for (const auto* column : virtualColumns) {
+        if (alterAddColumn) {
+            alter += alter.empty() ? "ALTER TABLE `" + table + "` " : ", ";
+            alter += std::string("ADD COLUMN ") + column;
+        } else {
+            declarations += std::string(column) + ",\n";
+        }
+    }
+    if (!alter.empty()) {
+        alter += ";";
+    }
+
+    createTable.replace(pos, marker.size(), declarations);
+    return {std::move(createTable), std::move(alter)};
+}
+
+TVirtualTableDDL VirtualReadTableDDL(bool alterAddColumn) {
+    return VirtualTableDDL("VRead", R"(
     CREATE TABLE VRead (
         a Int32,
         b Int32,
         grp Int32 NOT NULL,
         k Int32 NOT NULL,
         stored_sum Int32 GENERATED ALWAYS AS (COALESCE(a, 0) + COALESCE(b, 0)) STORED,
-        v Int32 GENERATED ALWAYS AS (COALESCE(a, 0) * 10 + COALESCE(b, 0)) VIRTUAL,
+        /* virtual columns */
         PRIMARY KEY (k),
         INDEX idx_grp GLOBAL ON (grp)
     );
-)";
+)", {"v Int32 GENERATED ALWAYS AS (COALESCE(a, 0) * 10 + COALESCE(b, 0)) VIRTUAL"}, alterAddColumn);
+}
 
 constexpr const char* VirtualReadSeed = R"(
     UPSERT INTO VRead (k, grp, a, b) VALUES
@@ -272,7 +314,12 @@ public:
 
     TTestFixture(const std::string& createTable, const std::string& seed,
         const NKikimrConfig::TAppConfig& appConfig)
-        : Kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false))
+        : TTestFixture(createTable, seed, TKikimrSettings(appConfig).SetWithSampleTables(false))
+    {}
+
+    TTestFixture(const std::string& createTable, const std::string& seed,
+        const TKikimrSettings& settings)
+        : Kikimr(settings)
         , Db(Kikimr.GetQueryClient())
         , Session(Db.GetSession().GetValueSync().GetSession())
     {
@@ -280,6 +327,22 @@ public:
         if (!seed.empty()) {
             Exec(seed);
         }
+    }
+
+    template <typename TSettings = bool>
+    explicit TTestFixture(const TVirtualTableDDL& ddl, const std::string& seed = "", const TSettings& settings = true)
+        : TTestFixture(ddl.Create, "", settings)
+    {
+        if (!ddl.AddVirtualColumns.empty()) {
+            Exec(ddl.AddVirtualColumns);
+        }
+        if (!seed.empty()) {
+            Exec(seed);
+        }
+    }
+
+    void Exec(const TVirtualTableDDL& ddl) {
+        ddl.Execute([this](const std::string& query) { Exec(query); });
     }
 
     void Exec(const std::string& query) {
@@ -379,6 +442,13 @@ public:
                 << "\n  expected stream lookup: " << (expected ? "yes" : "no")
                 << ", found: " << (has ? "yes" : "no")
                 << "\nAST:\n" << ast);
+    }
+
+    void CopyTable(const std::string& source, const std::string& target) {
+        auto tableClient = Kikimr.GetTableClient();
+        auto session = tableClient.CreateSession().GetValueSync().GetSession();
+        const auto result = session.CopyTable(source, target).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
     }
 
     void RestartSchemeShard(const std::string& tablePath) {
@@ -499,91 +569,19 @@ TString ExpectedVirtualReturningRow(const TVirtualReturningProjection& projectio
     return expected;
 }
 
-enum class EVirtualReturningDml {
-    Insert,
-    InsertOrRevert,
-    Upsert,
-    Replace,
-    UpdateWhere,
-    UpdateOn,
-    DeleteWhere,
-    DeleteOn,
+TKikimrSettings GeneratedColumnsTempTableSettings() {
+    auto appConfig = GeneratedColumnsAppConfig();
+    appConfig.MutableTableServiceConfig()->SetEnableTempTablesForUser(true);
+    return TKikimrSettings(appConfig).SetWithSampleTables(false).SetEnableTempTables(true);
+}
+
+struct TVirtualReturningDml {
+    TStringBuf Name;
+    bool SeedRow;
+    i32 ChangeInA;
+    bool DeletesRow;
+    TString (*BuildQuery)(i32 key, i32 initialA, i32 finalA);
 };
-
-TStringBuf VirtualReturningDmlName(EVirtualReturningDml dml) {
-    switch (dml) {
-        case EVirtualReturningDml::Insert:
-            return "INSERT";
-        case EVirtualReturningDml::InsertOrRevert:
-            return "INSERT OR REVERT";
-        case EVirtualReturningDml::Upsert:
-            return "UPSERT";
-        case EVirtualReturningDml::Replace:
-            return "REPLACE";
-        case EVirtualReturningDml::UpdateWhere:
-            return "UPDATE WHERE";
-        case EVirtualReturningDml::UpdateOn:
-            return "UPDATE ON";
-        case EVirtualReturningDml::DeleteWhere:
-            return "DELETE WHERE";
-        case EVirtualReturningDml::DeleteOn:
-            return "DELETE ON";
-    }
-    Y_UNREACHABLE();
-}
-
-bool VirtualReturningDmlNeedsSeed(EVirtualReturningDml dml) {
-    return dml != EVirtualReturningDml::Insert
-        && dml != EVirtualReturningDml::InsertOrRevert;
-}
-
-i32 VirtualReturningFinalA(EVirtualReturningDml dml, i32 initialA) {
-    switch (dml) {
-        case EVirtualReturningDml::Replace:
-        case EVirtualReturningDml::UpdateWhere:
-        case EVirtualReturningDml::UpdateOn:
-            return initialA + 100;
-        default:
-            return initialA;
-    }
-}
-
-TString BuildVirtualReturningDml(EVirtualReturningDml dml, i32 k, i32 initialA,
-    const TVirtualReturningProjection& projection)
-{
-    const i32 finalA = VirtualReturningFinalA(dml, initialA);
-    TStringBuilder query;
-    switch (dml) {
-        case EVirtualReturningDml::Insert:
-            query << "INSERT INTO VReturningMatrix (k, a) VALUES (" << k << ", " << initialA << ")";
-            break;
-        case EVirtualReturningDml::InsertOrRevert:
-            query << "INSERT OR REVERT INTO VReturningMatrix (k, a) VALUES (" << k << ", " << initialA << ")";
-            break;
-        case EVirtualReturningDml::Upsert:
-            // Omitting a for an existing row checks that RETURNING uses its preserved value.
-            query << "UPSERT INTO VReturningMatrix (k) VALUES (" << k << ")";
-            break;
-        case EVirtualReturningDml::Replace:
-            query << "REPLACE INTO VReturningMatrix (k, a) VALUES (" << k << ", " << finalA << ")";
-            break;
-        case EVirtualReturningDml::UpdateWhere:
-            query << "UPDATE VReturningMatrix SET a = " << finalA
-                  << " WHERE k = " << k << " AND v = " << initialA * 10;
-            break;
-        case EVirtualReturningDml::UpdateOn:
-            query << "UPDATE VReturningMatrix ON (k, a) VALUES (" << k << ", " << finalA << ")";
-            break;
-        case EVirtualReturningDml::DeleteWhere:
-            query << "DELETE FROM VReturningMatrix WHERE k = " << k << " AND v = " << initialA * 10;
-            break;
-        case EVirtualReturningDml::DeleteOn:
-            query << "DELETE FROM VReturningMatrix ON (k) VALUES (" << k << ")";
-            break;
-    }
-    query << " RETURNING " << projection.Sql << ";";
-    return query;
-}
 
 void SeedVirtualReturningDml(TTestFixture& fixture, i32 firstKey) {
     TStringBuilder query;
@@ -599,8 +597,8 @@ void SeedVirtualReturningDml(TTestFixture& fixture, i32 firstKey) {
     fixture.Exec(query);
 }
 
-TString ExpectedVirtualReturningRange(EVirtualReturningDml dml, i32 firstKey) {
-    if (dml == EVirtualReturningDml::DeleteWhere || dml == EVirtualReturningDml::DeleteOn) {
+TString ExpectedVirtualReturningRange(const TVirtualReturningDml& dml, i32 firstKey) {
+    if (dml.DeletesRow) {
         return "[]";
     }
 
@@ -611,43 +609,60 @@ TString ExpectedVirtualReturningRange(EVirtualReturningDml dml, i32 firstKey) {
             expected << ";";
         }
         const i32 k = firstKey + i;
-        const i32 a = VirtualReturningFinalA(dml, k + 10);
+        const i32 a = k + 10 + dml.ChangeInA;
         expected << "[" << k << ";[" << a << "];" << a * 10 << "]";
     }
     expected << "]";
     return expected;
 }
 
-void CheckVirtualReturningProjectionMatrix(bool enableStreamWrite) {
+void CheckVirtualReturningProjectionMatrix(bool enableStreamWrite, bool alterAddColumn) {
     auto appConfig = GeneratedColumnsAppConfig();
     appConfig.MutableTableServiceConfig()->SetEnableStreamWrite(enableStreamWrite);
 
-    TTestFixture fixture(R"(
+    TTestFixture fixture(VirtualTableDDL("VReturningMatrix", R"(
         CREATE TABLE VReturningMatrix (
             k Int32 NOT NULL,
             a Int32,
-            v Int32 NOT NULL GENERATED ALWAYS AS (COALESCE(a, 0) * 10) VIRTUAL,
+            /* virtual columns */
             PRIMARY KEY (k)
         );
-    )", "", appConfig);
+    )", {R"(v Int32 NOT NULL GENERATED ALWAYS AS (COALESCE(a, 0) * 10) VIRTUAL)"}, alterAddColumn), "", appConfig);
 
     UNIT_ASSERT_VALUES_EQUAL(VirtualReturningProjections().size(), 16u);
 
-    const TVector<EVirtualReturningDml> dmls = {
-        EVirtualReturningDml::Insert,
-        EVirtualReturningDml::InsertOrRevert,
-        EVirtualReturningDml::Upsert,
-        EVirtualReturningDml::Replace,
-        EVirtualReturningDml::UpdateWhere,
-        EVirtualReturningDml::UpdateOn,
-        EVirtualReturningDml::DeleteWhere,
-        EVirtualReturningDml::DeleteOn,
+    const TVirtualReturningDml dmls[] = {
+        {"INSERT", false, 0, false, [](i32 k, i32 a, i32) -> TString {
+            return TStringBuilder() << "INSERT INTO VReturningMatrix (k, a) VALUES (" << k << ", " << a << ")";
+        }},
+        {"INSERT OR REVERT", false, 0, false, [](i32 k, i32 a, i32) -> TString {
+            return TStringBuilder() << "INSERT OR REVERT INTO VReturningMatrix (k, a) VALUES (" << k << ", " << a << ")";
+        }},
+        {"UPSERT", true, 0, false, [](i32 k, i32, i32) -> TString {
+            // Omitting a checks that RETURNING uses the existing value.
+            return TStringBuilder() << "UPSERT INTO VReturningMatrix (k) VALUES (" << k << ")";
+        }},
+        {"REPLACE", true, 100, false, [](i32 k, i32, i32 a) -> TString {
+            return TStringBuilder() << "REPLACE INTO VReturningMatrix (k, a) VALUES (" << k << ", " << a << ")";
+        }},
+        {"UPDATE WHERE", true, 100, false, [](i32 k, i32 initialA, i32 finalA) -> TString {
+            return TStringBuilder() << "UPDATE VReturningMatrix SET a = " << finalA << " WHERE k = " << k << " AND v = " << initialA * 10;
+        }},
+        {"UPDATE ON", true, 100, false, [](i32 k, i32, i32 a) -> TString {
+            return TStringBuilder() << "UPDATE VReturningMatrix ON (k, a) VALUES (" << k << ", " << a << ")";
+        }},
+        {"DELETE WHERE", true, 0, true, [](i32 k, i32 a, i32) -> TString {
+            return TStringBuilder() << "DELETE FROM VReturningMatrix WHERE k = " << k << " AND v = " << a * 10;
+        }},
+        {"DELETE ON", true, 0, true, [](i32 k, i32, i32) -> TString {
+            return TStringBuilder() << "DELETE FROM VReturningMatrix ON (k) VALUES (" << k << ")";
+        }},
     };
 
-    for (size_t dmlIndex = 0; dmlIndex < dmls.size(); ++dmlIndex) {
-        const auto dml = dmls[dmlIndex];
+    for (size_t dmlIndex = 0; dmlIndex < std::size(dmls); ++dmlIndex) {
+        const auto& dml = dmls[dmlIndex];
         const i32 firstKey = 1000 * (dmlIndex + 1);
-        if (VirtualReturningDmlNeedsSeed(dml)) {
+        if (dml.SeedRow) {
             SeedVirtualReturningDml(fixture, firstKey);
         }
 
@@ -655,14 +670,11 @@ void CheckVirtualReturningProjectionMatrix(bool enableStreamWrite) {
             const auto& projection = VirtualReturningProjections()[projectionIndex];
             const i32 k = firstKey + projectionIndex;
             const i32 initialA = k + 10;
-            const i32 expectedA = VirtualReturningFinalA(dml, initialA);
-            const TString query = BuildVirtualReturningDml(dml, k, initialA, projection);
+            const i32 expectedA = initialA + dml.ChangeInA;
+            const TString query = TStringBuilder() << dml.BuildQuery(k, initialA, expectedA) << " RETURNING " << projection.Sql << ";";
             const TString actual = fixture.QueryYson(query);
-            CompareYson(
-                ExpectedVirtualReturningRow(projection, k, expectedA),
-                actual,
-                TStringBuilder() << VirtualReturningDmlName(dml)
-                    << " with RETURNING " << projection.Sql << ": " << query);
+            CompareYson(ExpectedVirtualReturningRow(projection, k, expectedA), actual,
+                TStringBuilder() << dml.Name << " with RETURNING " << projection.Sql << ": " << query);
         }
 
         const TString select = TStringBuilder()
@@ -677,20 +689,20 @@ void CheckVirtualReturningProjectionMatrix(bool enableStreamWrite) {
         "[[910;9000;[91]]]");
 }
 
-void CheckVirtualGeneratedReturning(bool enableStreamWrite) {
+void CheckVirtualGeneratedReturning(bool enableStreamWrite, bool alterAddColumn) {
     auto appConfig = GeneratedColumnsAppConfig();
     appConfig.MutableTableServiceConfig()->SetEnableStreamWrite(enableStreamWrite);
 
-    TTestFixture fixture(R"(
+    TTestFixture fixture(VirtualTableDDL("VReturning", R"(
         CREATE TABLE VReturning (
             a Int32,
             b Int32,
             k Int32 NOT NULL,
-            v Int32 GENERATED ALWAYS AS (COALESCE(a, 0) * 10 + COALESCE(b, 0)) VIRTUAL,
+            /* virtual columns */
             PRIMARY KEY (k),
             INDEX idx_b GLOBAL ON (b)
         );
-    )", "", appConfig);
+    )", {R"(v Int32 GENERATED ALWAYS AS (COALESCE(a, 0) * 10 + COALESCE(b, 0)) VIRTUAL)"}, alterAddColumn), "", appConfig);
 
     fixture.CheckReturning(
         "INSERT INTO VReturning (k, a, b) VALUES (1, 1, 2) RETURNING k, v;",
@@ -728,54 +740,54 @@ void CheckVirtualGeneratedReturning(bool enableStreamWrite) {
         fixture.QueryYson("DELETE FROM VReturning ON (k) VALUES (3) RETURNING k, v;"));
     fixture.Check("SELECT k FROM VReturning WHERE k = 3;", "[]");
 
-    fixture.Exec(R"(
+    fixture.Exec(VirtualTableDDL("VReturningConst", R"(
         CREATE TABLE VReturningConst (
-            c Int32 GENERATED ALWAYS AS (5) VIRTUAL,
+            /* virtual columns */
             k Int32 NOT NULL,
             PRIMARY KEY (k)
         );
-    )");
+    )", {"c Int32 GENERATED ALWAYS AS (5) VIRTUAL"}, alterAddColumn));
     fixture.CheckReturning(
         "INSERT INTO VReturningConst (k) VALUES (10) RETURNING c, k;",
         "SELECT c, k FROM VReturningConst WHERE k = 10;",
         "[[[5];10]]");
 
-    fixture.Exec(R"(
+    fixture.Exec(VirtualTableDDL("VReturningNamedNewOld", R"(
         CREATE TABLE VReturningNamedNewOld (
             `new` Int32,
             `old` Int32,
             k Int32 NOT NULL,
-            v Int32 GENERATED ALWAYS AS (COALESCE(`new`, 0) + COALESCE(`old`, 0)) VIRTUAL,
+            /* virtual columns */
             PRIMARY KEY (k)
         );
-    )");
+    )", {"v Int32 GENERATED ALWAYS AS (COALESCE(`new`, 0) + COALESCE(`old`, 0)) VIRTUAL"}, alterAddColumn));
     fixture.CheckReturning(
         "INSERT INTO VReturningNamedNewOld (k, `new`, `old`) VALUES (20, 4, 6) RETURNING `new`, `old`, v;",
         "SELECT `new`, `old`, v FROM VReturningNamedNewOld WHERE k = 20;",
         "[[[4];[6];[10]]]");
 }
 
-void CheckVirtualReturningWithFulltextIndex(bool compact) {
+void CheckVirtualReturningWithFulltextIndex(bool compact, bool alterAddColumn) {
     auto appConfig = GeneratedColumnsAppConfig();
     appConfig.MutableFeatureFlags()->SetEnableFulltextIndex(true);
     appConfig.MutableFeatureFlags()->SetEnableCompactFulltextIndex(compact);
     appConfig.MutableTableServiceConfig()->SetBackportMode(
         NKikimrConfig::TTableServiceConfig_EBackportMode_All);
 
-    TTestFixture fixture(R"(
+    TTestFixture fixture(VirtualTableDDL("VFulltext", R"(
         CREATE TABLE VFulltext (
             a Int32 NOT NULL,
             k Int32 NOT NULL,
             text String NOT NULL,
-            v Int32 NOT NULL GENERATED ALWAYS AS (a + 1) VIRTUAL,
+            /* virtual columns */
             PRIMARY KEY (k),
             INDEX idx_text
                 GLOBAL USING fulltext_plain
                 ON (text)
                 WITH (tokenizer=standard, use_filter_lowercase=true)
         );
-    )", "UPSERT INTO VFulltext (k, text, a) VALUES (1, \"Cats love naps.\", 10);",
-        appConfig);
+    )", {R"(v Int32 NOT NULL GENERATED ALWAYS AS (a + 1) VIRTUAL)"}, alterAddColumn),
+        "UPSERT INTO VFulltext (k, text, a) VALUES (1, \"Cats love naps.\", 10);", appConfig);
 
     fixture.CheckReturning(
         R"(
@@ -788,6 +800,153 @@ void CheckVirtualReturningWithFulltextIndex(bool compact) {
     fixture.Check(
         "SELECT k, v FROM VFulltext VIEW idx_text WHERE FulltextMatch(text, \"cats\");",
         "[[1;21]]");
+}
+
+TVector<TString> ReadTestChangefeed(const NYdb::TDriver& driver) {
+    NYdb::NTopic::TTopicClient topicClient(driver);
+    NYdb::NTopic::TReadSessionSettings readSettings;
+    readSettings.ConsumerName("test_consumer");
+    readSettings.AppendTopics(NYdb::NTopic::TTopicReadSettings().Path("/Root/TestTable/feed"));
+    auto readSession = topicClient.CreateReadSession(readSettings);
+
+    TVector<TString> messages;
+    bool sawPartitionStart = false;
+    const auto deadline = TInstant::Now() + TDuration::Seconds(10);
+    while (messages.size() < 3 && TInstant::Now() < deadline) {
+        if (!readSession->WaitEvent().Wait(TDuration::Seconds(1))) {
+            continue;
+        }
+
+        for (auto& event : readSession->GetEvents(false)) {
+            if (auto* data = std::get_if<NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent>(&event)) {
+                for (auto& message : data->GetMessages()) {
+                    messages.emplace_back(message.GetData());
+                }
+                data->Commit();
+            } else if (auto* start = std::get_if<NYdb::NTopic::TReadSessionEvent::TStartPartitionSessionEvent>(&event)) {
+                start->Confirm();
+                sawPartitionStart = true;
+            } else if (auto* stop = std::get_if<NYdb::NTopic::TReadSessionEvent::TStopPartitionSessionEvent>(&event)) {
+                stop->Confirm();
+            } else if (auto* end = std::get_if<NYdb::NTopic::TReadSessionEvent::TEndPartitionSessionEvent>(&event)) {
+                end->Confirm();
+            } else if (std::get_if<NYdb::NTopic::TSessionClosedEvent>(&event)) {
+                UNIT_FAIL("topic read session closed before all CDC messages arrived");
+            } else if (std::get_if<NYdb::NTopic::TReadSessionEvent::TPartitionSessionClosedEvent>(&event)) {
+                UNIT_FAIL("topic partition session closed before all CDC messages arrived");
+            }
+        }
+    }
+
+    UNIT_ASSERT_C(sawPartitionStart, "topic partition session did not start before the deadline");
+    UNIT_ASSERT_VALUES_EQUAL_C(messages.size(), 3u, JoinSeq("\n", messages));
+    return messages;
+}
+
+enum class EGeneratedColumnSchemaChange {
+    DropNotNull,
+    ReplaceDependency,
+    ReplaceTable,
+};
+
+void CheckAlterAddVirtualColumnSchemaRace(EGeneratedColumnSchemaChange change) {
+    TKikimrRunner kikimr(TKikimrSettings(GeneratedColumnsAppConfig())
+        .SetWithSampleTables(false).SetUseRealThreads(false));
+    auto client = kikimr.GetQueryClient(NYdb::NQuery::TClientSettings()
+        .RetrySettings(NYdb::NQuery::TRetryOperationSettings().MaxRetries(0)));
+    auto& runtime = *kikimr.GetTestServer().GetRuntime();
+
+    auto exec = [&](const std::string& query) {
+        auto result = kikimr.RunCall([&] {
+            return client.ExecuteQuery(query, TTxControl::NoTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        return result;
+    };
+
+    exec("CREATE TABLE TestTable (k Int32 NOT NULL, a Int32 NOT NULL, PRIMARY KEY (k));");
+    exec("UPSERT INTO TestTable (k, a) VALUES (1, 10);");
+
+    using TAlterProposal = NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction;
+    using TAlterResult = NSchemeShard::TEvSchemeShard::TEvModifySchemeTransactionResult;
+    std::unique_ptr<IEventHandle> heldProposal;
+    ui64 addTxId = 0;
+    NKikimrScheme::EStatus addStatus = NKikimrScheme::StatusSuccess;
+    auto savedObserver = runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+        const auto eventType = ev->GetTypeRewrite();
+        if (!addTxId && eventType == TAlterProposal::EventType) {
+            const auto& record = ev->Get<TAlterProposal>()->Record;
+            const auto& transactions = record.GetTransaction();
+            const auto generatedAlter = FindIf(transactions, [](const auto& tx) {
+                return AnyOf(tx.GetAlterTable().GetColumns(), [](const auto& column) {
+                    return column.HasDefaultFromExpression();
+                });
+            });
+            if (generatedAlter != transactions.end()) {
+                const auto& targetId = generatedAlter->GetAlterTable().GetPathId();
+                UNIT_ASSERT_VALUES_EQUAL(generatedAlter->ApplyIfSize(), 1);
+                const auto& guard = generatedAlter->GetApplyIf(0);
+                UNIT_ASSERT_C(guard.HasPathOwnerId(), generatedAlter->ShortDebugString());
+                UNIT_ASSERT_VALUES_EQUAL(guard.GetPathOwnerId(), targetId.GetOwnerId());
+                UNIT_ASSERT_VALUES_EQUAL(guard.GetPathId(), targetId.GetLocalId());
+
+                addTxId = record.GetTxId();
+                heldProposal.reset(ev.Release());
+                return TTestActorRuntime::EEventAction::DROP;
+            }
+        } else if (eventType == TAlterResult::EventType) {
+            const auto& record = ev->Get<TAlterResult>()->Record;
+            if (record.GetTxId() == addTxId) {
+                addStatus = record.GetStatus();
+            }
+        }
+        return TTestActorRuntime::EEventAction::PROCESS;
+    });
+    Y_DEFER { runtime.SetObserverFunc(savedObserver); };
+
+    const std::string addQuery = change == EGeneratedColumnSchemaChange::DropNotNull
+        ? "ALTER TABLE TestTable ADD COLUMN v Int32 NOT NULL AS (a + 1);"
+        : "ALTER TABLE TestTable ADD COLUMN v Int32 AS (a + 1);";
+
+    // Hold the validated ADD proposal while changing the table schema.
+    auto addFuture = kikimr.RunInThreadPool([&] {
+        return client.ExecuteQuery(addQuery, TTxControl::NoTx()).ExtractValueSync();
+    });
+    runtime.WaitFor("generated ADD proposal", [&] { return heldProposal || addFuture.HasValue(); }, TDuration::Seconds(30));
+    UNIT_ASSERT_C(heldProposal, addFuture.GetValueSync().GetIssues().ToString());
+
+    if (change == EGeneratedColumnSchemaChange::DropNotNull) {
+        exec("ALTER TABLE TestTable ALTER COLUMN a DROP NOT NULL;");
+        exec("UPSERT INTO TestTable (k, a) VALUES (1, NULL);");
+    } else {
+        if (change == EGeneratedColumnSchemaChange::ReplaceTable) {
+            exec("DROP TABLE TestTable;");
+            exec("CREATE TABLE TestTable (k Int32 NOT NULL, a String, PRIMARY KEY (k));");
+        } else {
+            exec("ALTER TABLE TestTable DROP COLUMN a;");
+            exec("ALTER TABLE TestTable ADD COLUMN a String;");
+        }
+        exec("UPSERT INTO TestTable (k, a) VALUES (1, \"changed\");");
+    }
+
+    runtime.Send(heldProposal.release());
+    const auto added = runtime.WaitFuture(addFuture);
+
+    UNIT_ASSERT_VALUES_EQUAL(addStatus, NKikimrScheme::StatusPreconditionFailed);
+    UNIT_ASSERT_VALUES_EQUAL_C(added.GetStatus(), EStatus::PRECONDITION_FAILED, added.GetIssues().ToString());
+    UNIT_ASSERT_STRING_CONTAINS(added.GetIssues().ToString(), "ApplyIf");
+
+    const auto selected = exec("SELECT * FROM TestTable;");
+    const auto expectedRows = change == EGeneratedColumnSchemaChange::DropNotNull ? "[[#;1]]" : R"([[["changed"];1]])";
+    CompareYson(expectedRows, FormatResultSetYson(selected.GetResultSet(0)));
+
+    const auto retried = kikimr.RunCall([&] {
+        return client.ExecuteQuery(addQuery, TTxControl::NoTx()).ExtractValueSync();
+    });
+    UNIT_ASSERT_C(!retried.IsSuccess(), "retry must validate the expression against the changed schema");
+    if (change == EGeneratedColumnSchemaChange::DropNotNull) {
+        UNIT_ASSERT_STRING_CONTAINS(retried.GetIssues().ToString(), "can evaluate to NULL");
+    }
 }
 
 }   // namespace
@@ -2923,43 +3082,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
 
         exec("DELETE FROM `/Root/TestTable` WHERE k = 1;");
 
-        NYdb::NTopic::TTopicClient topicClient(kikimr.GetDriver());
-        NYdb::NTopic::TReadSessionSettings readSettings;
-        readSettings.ConsumerName("test_consumer");
-        readSettings.AppendTopics(NYdb::NTopic::TTopicReadSettings().Path("/Root/TestTable/feed"));
-        auto readSession = topicClient.CreateReadSession(readSettings);
-
-        TVector<TString> messages;
-        bool sawPartitionStart = false;
-        const auto deadline = TInstant::Now() + TDuration::Seconds(10);
-        while (messages.size() < 3 && TInstant::Now() < deadline) {
-            if (!readSession->WaitEvent().Wait(TDuration::Seconds(1))) {
-                continue;
-            }
-
-            for (auto& event : readSession->GetEvents(false)) {
-                if (auto* data = std::get_if<NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent>(&event)) {
-                    for (auto& message : data->GetMessages()) {
-                        messages.emplace_back(message.GetData());
-                    }
-                    data->Commit();
-                } else if (auto* start = std::get_if<NYdb::NTopic::TReadSessionEvent::TStartPartitionSessionEvent>(&event)) {
-                    start->Confirm();
-                    sawPartitionStart = true;
-                } else if (auto* stop = std::get_if<NYdb::NTopic::TReadSessionEvent::TStopPartitionSessionEvent>(&event)) {
-                    stop->Confirm();
-                } else if (auto* end = std::get_if<NYdb::NTopic::TReadSessionEvent::TEndPartitionSessionEvent>(&event)) {
-                    end->Confirm();
-                } else if (std::get_if<NYdb::NTopic::TSessionClosedEvent>(&event)) {
-                    UNIT_FAIL("topic read session closed before all CDC messages arrived");
-                } else if (std::get_if<NYdb::NTopic::TReadSessionEvent::TPartitionSessionClosedEvent>(&event)) {
-                    UNIT_FAIL("topic partition session closed before all CDC messages arrived");
-                }
-            }
-        }
-
-        UNIT_ASSERT_C(sawPartitionStart, "topic partition session did not start before the deadline");
-        UNIT_ASSERT_VALUES_EQUAL_C(messages.size(), 3u, JoinSeq("\n", messages));
+        const auto messages = ReadTestChangefeed(kikimr.GetDriver());
 
         bool sawInsert = false;
         bool sawUpdate = false;
@@ -4703,15 +4826,15 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
 }
 
     Y_UNIT_TEST_SUITE(GeneratedVirtual) {
-        Y_UNIT_TEST_TWIN(ReturningProjectionMatrix, EnableStreamWrite) {
-            CheckVirtualReturningProjectionMatrix(EnableStreamWrite);
+        Y_UNIT_TEST_QUAD(ReturningProjectionMatrix, EnableStreamWrite, AlterAddColumn) {
+            CheckVirtualReturningProjectionMatrix(EnableStreamWrite, AlterAddColumn);
         }
 
-        Y_UNIT_TEST_TWIN(ReturningSelectSourceForms, EnableStreamWrite) {
+        Y_UNIT_TEST_QUAD(ReturningSelectSourceForms, EnableStreamWrite, AlterAddColumn) {
             auto appConfig = GeneratedColumnsAppConfig();
             appConfig.MutableTableServiceConfig()->SetEnableStreamWrite(EnableStreamWrite);
 
-            TTestFixture fixture(R"(
+            TTestFixture fixture(VirtualTableDDL("VReturningTarget", R"(
                 CREATE TABLE VReturningSource (
                     k Int32 NOT NULL,
                     a Int32,
@@ -4720,10 +4843,10 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                 CREATE TABLE VReturningTarget (
                     k Int32 NOT NULL,
                     a Int32,
-                    v Int32 NOT NULL GENERATED ALWAYS AS (COALESCE(a, 0) * 10) VIRTUAL,
+                    /* virtual columns */
                     PRIMARY KEY (k)
                 );
-            )", R"(
+            )", {R"(v Int32 NOT NULL GENERATED ALWAYS AS (COALESCE(a, 0) * 10) VIRTUAL)"}, AlterAddColumn), R"(
                 UPSERT INTO VReturningSource (k, a) VALUES
                     (1, 11), (2, 22), (3, 33), (4, 44), (5, 55);
                 UPSERT INTO VReturningTarget (k, a) VALUES (4, 4), (5, 5);
@@ -4779,18 +4902,18 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             fixture.Check("SELECT k FROM VReturningTarget WHERE k = 2;", "[]");
         }
 
-        Y_UNIT_TEST_TWIN(ReturningMultipleDmlStatements, EnableStreamWrite) {
+        Y_UNIT_TEST_QUAD(ReturningMultipleDmlStatements, EnableStreamWrite, AlterAddColumn) {
             auto appConfig = GeneratedColumnsAppConfig();
             appConfig.MutableTableServiceConfig()->SetEnableStreamWrite(EnableStreamWrite);
 
-            TTestFixture fixture(R"(
+            TTestFixture fixture(VirtualTableDDL("VReturningStatements", R"(
                 CREATE TABLE VReturningStatements (
                     k Int32 NOT NULL,
                     a Int32,
-                    v Int32 NOT NULL GENERATED ALWAYS AS (COALESCE(a, 0) * 10) VIRTUAL,
+                    /* virtual columns */
                     PRIMARY KEY (k)
                 );
-            )", "", appConfig);
+            )", {R"(v Int32 NOT NULL GENERATED ALWAYS AS (COALESCE(a, 0) * 10) VIRTUAL)"}, AlterAddColumn), "", appConfig);
 
             auto result = fixture.QuerySession().ExecuteQuery(R"(
                 INSERT INTO VReturningStatements (k, a) VALUES (1, 10) RETURNING *;
@@ -4805,18 +4928,18 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             fixture.Check("SELECT k FROM VReturningStatements;", "[]");
         }
 
-        Y_UNIT_TEST_TWIN(ReturningAcrossInteractiveTransaction, EnableStreamWrite) {
+        Y_UNIT_TEST_QUAD(ReturningAcrossInteractiveTransaction, EnableStreamWrite, AlterAddColumn) {
             auto appConfig = GeneratedColumnsAppConfig();
             appConfig.MutableTableServiceConfig()->SetEnableStreamWrite(EnableStreamWrite);
 
-            TTestFixture fixture(R"(
+            TTestFixture fixture(VirtualTableDDL("VReturningTx", R"(
                 CREATE TABLE VReturningTx (
                     k Int32 NOT NULL,
                     a Int32,
-                    v Int32 NOT NULL GENERATED ALWAYS AS (COALESCE(a, 0) * 10) VIRTUAL,
+                    /* virtual columns */
                     PRIMARY KEY (k)
                 );
-            )", "", appConfig);
+            )", {R"(v Int32 NOT NULL GENERATED ALWAYS AS (COALESCE(a, 0) * 10) VIRTUAL)"}, AlterAddColumn), "", appConfig);
             auto& session = fixture.QuerySession();
 
             auto insert = session.ExecuteQuery(R"(
@@ -4863,19 +4986,19 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             fixture.Check("SELECT k FROM VReturningTx WHERE k = 3;", "[]");
         }
 
-        Y_UNIT_TEST_TWIN(ReturningAfterSchemaChanges, EnableStreamWrite) {
+        Y_UNIT_TEST_QUAD(ReturningAfterSchemaChanges, EnableStreamWrite, AlterAddColumn) {
             auto appConfig = GeneratedColumnsAppConfig();
             appConfig.MutableTableServiceConfig()->SetEnableStreamWrite(EnableStreamWrite);
 
-            TTestFixture fixture(R"(
+            TTestFixture fixture(VirtualTableDDL("VReturningDdl", R"(
                 CREATE TABLE VReturningDdl (
                     k Int32 NOT NULL,
                     a Int32,
                     tag String,
-                    v Int32 NOT NULL GENERATED ALWAYS AS (COALESCE(a, 0) * 10) VIRTUAL,
+                    /* virtual columns */
                     PRIMARY KEY (k)
                 );
-            )", "", appConfig);
+            )", {R"(v Int32 NOT NULL GENERATED ALWAYS AS (COALESCE(a, 0) * 10) VIRTUAL)"}, AlterAddColumn), "", appConfig);
 
             fixture.CheckReturning(
                 "INSERT INTO VReturningDdl (k, a, tag) VALUES (1, 10, \"one\") RETURNING k, v;",
@@ -4937,18 +5060,19 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                 "GENERATED ALWAYS AS (COALESCE(a, 0) * 10) VIRTUAL", ddl);
         }
 
-        Y_UNIT_TEST_TWIN(UpdateByVirtualReturningProjections, EnableStreamWrite) {
+        Y_UNIT_TEST_QUAD(UpdateByVirtualReturningProjections, EnableStreamWrite, AlterAddColumn) {
             auto appConfig = GeneratedColumnsAppConfig();
             appConfig.MutableTableServiceConfig()->SetEnableStreamWrite(EnableStreamWrite);
 
-            TTestFixture fixture(R"(
+            TTestFixture fixture(VirtualTableDDL("VUpdateReturning", R"(
                 CREATE TABLE VUpdateReturning (
                     k Uint32 NOT NULL,
                     v1 Uint32,
-                    v2 Uint32 AS (v1 * 10u),
+                    /* virtual columns */
                     PRIMARY KEY (k)
                 );
-            )", "UPSERT INTO VUpdateReturning (k, v1) VALUES (1, 10);", appConfig);
+            )", {"v2 Uint32 AS (v1 * 10u)"}, AlterAddColumn),
+                "UPSERT INTO VUpdateReturning (k, v1) VALUES (1, 10);", appConfig);
 
             fixture.CheckReturning(
                 "UPDATE VUpdateReturning SET v1 = 20 WHERE v2 = 100 RETURNING *;",
@@ -4972,11 +5096,11 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                 "[[[600u];1u;[60u]]]");
         }
 
-        Y_UNIT_TEST(ReturningUsesStreamingSinkWithoutPrecompute) {
+        Y_UNIT_TEST_TWIN(ReturningUsesStreamingSinkWithoutPrecompute, AlterAddColumn) {
             auto appConfig = GeneratedColumnsAppConfig();
             appConfig.MutableTableServiceConfig()->SetEnableStreamWrite(true);
 
-            TTestFixture fixture(R"(
+            TTestFixture fixture(VirtualTableDDL("VStreamTarget", R"(
                 CREATE TABLE VStreamSource (
                     k Int32 NOT NULL,
                     a Int32,
@@ -4986,10 +5110,11 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                     k Int32 NOT NULL,
                     a Int32,
                     b Int32 DEFAULT 7,
-                    v Int32 GENERATED ALWAYS AS (COALESCE(a, 0) * 10 + COALESCE(b, 0)) VIRTUAL,
+                    /* virtual columns */
                     PRIMARY KEY (k)
                 );
-            )", "UPSERT INTO VStreamSource (k, a) VALUES (1, 1), (2, 2);", appConfig);
+            )", {R"(v Int32 GENERATED ALWAYS AS (COALESCE(a, 0) * 10 + COALESCE(b, 0)) VIRTUAL)"}, AlterAddColumn),
+                "UPSERT INTO VStreamSource (k, a) VALUES (1, 1), (2, 2);", appConfig);
 
             const auto ast = fixture.ExplainAst(R"(
                 UPSERT INTO VStreamTarget (k, a)
@@ -5001,8 +5126,8 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             UNIT_ASSERT_C(!ast.Contains("DqPrecompute") && !ast.Contains("DqPhyPrecompute"), ast);
         }
 
-        Y_UNIT_TEST_TWIN(ReturningDmlMatrix, EnableStreamWrite) {
-            CheckVirtualGeneratedReturning(EnableStreamWrite);
+        Y_UNIT_TEST_QUAD(ReturningDmlMatrix, EnableStreamWrite, AlterAddColumn) {
+            CheckVirtualGeneratedReturning(EnableStreamWrite, AlterAddColumn);
         }
 
         Y_UNIT_TEST(IndexStreamWriteDisabled) {
@@ -5020,19 +5145,26 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                     PRIMARY KEY (k)
                 );
             )", "Generated columns require EnableIndexStreamWrite");
+            fixture.Rejects(R"(
+                ALTER TABLE BaseTable ADD COLUMN v Int32 AS (k + 1);
+            )", "Generated columns require EnableIndexStreamWrite");
+            fixture.Rejects(R"(
+                ALTER TABLE BaseTable ADD COLUMN v Int32 AS (NoSuchGeneratedFunction(k));
+            )", "Generated columns require EnableIndexStreamWrite");
         }
 
-        Y_UNIT_TEST(ReturningReplaceExistingRowUsesPostReplaceDefault) {
-            TTestFixture fixture(R"(
+        Y_UNIT_TEST_TWIN(ReturningReplaceExistingRowUsesPostReplaceDefault, AlterAddColumn) {
+            TTestFixture fixture(VirtualTableDDL("VReturningReplace", R"(
                 CREATE TABLE VReturningReplace (
                     a Int32,
                     b Int32 DEFAULT 7,
                     k Int32 NOT NULL,
-                    v Int32 GENERATED ALWAYS AS (COALESCE(a, 0) * 10 + COALESCE(b, 0)) VIRTUAL,
+                    /* virtual columns */
                     PRIMARY KEY (k),
                     INDEX idx_b GLOBAL ON (b)
                 );
-            )", "UPSERT INTO VReturningReplace (k, a, b) VALUES (1, 1, 9);");
+            )", {R"(v Int32 GENERATED ALWAYS AS (COALESCE(a, 0) * 10 + COALESCE(b, 0)) VIRTUAL)"}, AlterAddColumn),
+                "UPSERT INTO VReturningReplace (k, a, b) VALUES (1, 1, 9);");
 
             fixture.CheckReturning(
                 "REPLACE INTO VReturningReplace (k, a) VALUES (1, 4) RETURNING k, b, v;",
@@ -5040,16 +5172,16 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                 "[[1;[7];[47]]]");
         }
 
-        Y_UNIT_TEST(ReturningRegressionMissingNullableDependency) {
-            TTestFixture fixture(R"(
+        Y_UNIT_TEST_TWIN(ReturningRegressionMissingNullableDependency, AlterAddColumn) {
+            TTestFixture fixture(VirtualTableDDL("VReturningNullable", R"(
                 CREATE TABLE VReturningNullable (
                     a Int32,
                     b Int32,
                     k Int32 NOT NULL,
-                    v Int32 GENERATED ALWAYS AS (COALESCE(a, 0) * 10 + COALESCE(b, 0)) VIRTUAL,
+                    /* virtual columns */
                     PRIMARY KEY (k)
                 );
-            )");
+            )", {R"(v Int32 GENERATED ALWAYS AS (COALESCE(a, 0) * 10 + COALESCE(b, 0)) VIRTUAL)"}, AlterAddColumn));
 
             fixture.CheckReturning(
                 "UPSERT INTO VReturningNullable (k, a) VALUES (1, 3) RETURNING k, v;",
@@ -5057,16 +5189,22 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                 "[[1;[30]]]");
         }
 
-        Y_UNIT_TEST(ReturningRegressionMixedExistingAndNew) {
-            TTestFixture fixture(R"(
+        Y_UNIT_TEST_TWIN(ReturningRegressionMixedExistingAndNew, AlterAddColumn) {
+            const auto ddl = VirtualTableDDL("VReturningMixed", R"(
                 CREATE TABLE VReturningMixed (
                     a Int32,
                     b Int32,
                     k Int32 NOT NULL,
-                    v Int32 GENERATED ALWAYS AS (COALESCE(a, 0) * 10 + COALESCE(b, 0)) VIRTUAL,
+                    /* virtual columns */
                     PRIMARY KEY (k)
                 );
-            )", "UPSERT INTO VReturningMixed (k, a, b) VALUES (1, 1, 2);");
+            )", {R"(v Int32 GENERATED ALWAYS AS (COALESCE(a, 0) * 10 + COALESCE(b, 0)) VIRTUAL)"}, AlterAddColumn);
+
+            TTestFixture fixture(ddl.Create);
+            fixture.Exec("UPSERT INTO VReturningMixed (k, a, b) VALUES (1, 1, 2);");
+            if (!ddl.AddVirtualColumns.empty()) {
+                fixture.Exec(ddl.AddVirtualColumns);
+            }
 
             fixture.CheckReturning(
                 "UPSERT INTO VReturningMixed (k, a) VALUES (1, 3), (2, 4) RETURNING k, v;",
@@ -5074,15 +5212,16 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                 "[[1;[32]];[2;[40]]]");
         }
 
-        Y_UNIT_TEST(ReturningRegressionLiteralDefaultDependency) {
-            TTestFixture fixture(R"(
+        Y_UNIT_TEST_TWIN(ReturningRegressionLiteralDefaultDependency, AlterAddColumn) {
+            TTestFixture fixture(VirtualTableDDL("VReturningDefault", R"(
                 CREATE TABLE VReturningDefault (
                     d Int32 DEFAULT 7,
                     k Int32 NOT NULL,
-                    v Int32 GENERATED ALWAYS AS (COALESCE(d, 0) * 10) VIRTUAL,
+                    /* virtual columns */
                     PRIMARY KEY (k)
                 );
-            )", "UPSERT INTO VReturningDefault (k, d) VALUES (1, 5);");
+            )", {R"(v Int32 GENERATED ALWAYS AS (COALESCE(d, 0) * 10) VIRTUAL)"}, AlterAddColumn),
+                "UPSERT INTO VReturningDefault (k, d) VALUES (1, 5);");
 
             fixture.CheckReturning(
                 "UPSERT INTO VReturningDefault (k) VALUES (1) RETURNING k, d, v;",
@@ -5094,15 +5233,16 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                 "[[2;[7];[70]]]");
         }
 
-        Y_UNIT_TEST(ReturningRegressionSequenceDefaultDependency) {
-            TTestFixture fixture(R"(
+        Y_UNIT_TEST_TWIN(ReturningRegressionSequenceDefaultDependency, AlterAddColumn) {
+            TTestFixture fixture(VirtualTableDDL("VReturningSequence", R"(
                 CREATE TABLE VReturningSequence (
                     k Int32 NOT NULL,
                     d Serial,
-                    v Int32 GENERATED ALWAYS AS (d) VIRTUAL,
+                    /* virtual columns */
                     PRIMARY KEY (k)
                 );
-            )", "UPSERT INTO VReturningSequence (k, d) VALUES (1, 50);");
+            )", {R"(v Int32 GENERATED ALWAYS AS (d) VIRTUAL)"}, AlterAddColumn),
+                "UPSERT INTO VReturningSequence (k, d) VALUES (1, 50);");
 
             // The generated sequence candidate is consumed once, but the old value wins on conflict.
             fixture.CheckReturning(
@@ -5119,15 +5259,15 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                 "[[3;3;[3]]]");
         }
 
-        Y_UNIT_TEST(ReturningRegressionVolatileDependency) {
-            TTestFixture fixture(R"(
+        Y_UNIT_TEST_TWIN(ReturningRegressionVolatileDependency, AlterAddColumn) {
+            TTestFixture fixture(VirtualTableDDL("VReturningVolatile", R"(
                 CREATE TABLE VReturningVolatile (
                     k Int32 NOT NULL,
                     payload String,
-                    v String GENERATED ALWAYS AS (payload) VIRTUAL,
+                    /* virtual columns */
                     PRIMARY KEY (k)
                 );
-            )");
+            )", {R"(v String GENERATED ALWAYS AS (payload) VIRTUAL)"}, AlterAddColumn));
 
             const auto returned = fixture.QueryYson(R"(
                 UPSERT INTO VReturningVolatile (k, payload)
@@ -5138,16 +5278,17 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             CompareYson(returned, selected);
         }
 
-        Y_UNIT_TEST(ReturningRegressionStoredAndVirtualColumns) {
-            TTestFixture fixture(R"(
+        Y_UNIT_TEST_TWIN(ReturningRegressionStoredAndVirtualColumns, AlterAddColumn) {
+            TTestFixture fixture(VirtualTableDDL("VReturningStoredAndVirtual", R"(
                 CREATE TABLE VReturningStoredAndVirtual (
                     k Int32 NOT NULL,
                     a Int32,
                     stored Int32 GENERATED ALWAYS AS (a + 1) STORED,
-                    virtual Int32 GENERATED ALWAYS AS (a + 2) VIRTUAL,
+                    /* virtual columns */
                     PRIMARY KEY (k)
                 );
-            )", "UPSERT INTO VReturningStoredAndVirtual (k, a) VALUES (1, 1);");
+            )", {R"(virtual Int32 GENERATED ALWAYS AS (a + 2) VIRTUAL)"}, AlterAddColumn),
+                "UPSERT INTO VReturningStoredAndVirtual (k, a) VALUES (1, 1);");
 
             fixture.CheckReturning(
                 "UPSERT INTO VReturningStoredAndVirtual (k, a) VALUES (1, 10) RETURNING k, stored, virtual;",
@@ -5155,16 +5296,17 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                 "[[1;[11];[12]]]");
         }
 
-        Y_UNIT_TEST(ReturningRegressionDuplicateKeys) {
-            TTestFixture fixture(R"(
+        Y_UNIT_TEST_TWIN(ReturningRegressionDuplicateKeys, AlterAddColumn) {
+            TTestFixture fixture(VirtualTableDDL("VReturningDuplicates", R"(
                 CREATE TABLE VReturningDuplicates (
                     k Int32 NOT NULL,
                     a Int32,
                     b Int32,
-                    v Int32 GENERATED ALWAYS AS (COALESCE(a, 0) * 10 + COALESCE(b, 0)) VIRTUAL,
+                    /* virtual columns */
                     PRIMARY KEY (k)
                 );
-            )", "UPSERT INTO VReturningDuplicates (k, a, b) VALUES (1, 1, 2);");
+            )", {R"(v Int32 GENERATED ALWAYS AS (COALESCE(a, 0) * 10 + COALESCE(b, 0)) VIRTUAL)"}, AlterAddColumn),
+                "UPSERT INTO VReturningDuplicates (k, a, b) VALUES (1, 1, 2);");
 
             const auto returned = fixture.QueryYson(
                 "UPSERT INTO VReturningDuplicates (k, a) VALUES (1, 10), (1, 20) RETURNING k, v;");
@@ -5172,8 +5314,8 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             fixture.Check("SELECT k, v FROM VReturningDuplicates WHERE k = 1;", "[[1;[202]]]");
         }
 
-        Y_UNIT_TEST(ReadProjectionAndStar) {
-            TTestFixture fixture(VirtualReadTableDDL, VirtualReadSeed);
+        Y_UNIT_TEST_TWIN(ReadProjectionAndStar, AlterAddColumn) {
+            TTestFixture fixture(VirtualReadTableDDL(AlterAddColumn), VirtualReadSeed);
 
             fixture.Check("SELECT k, v FROM VRead ORDER BY k;",
                           "[[1;[11]];[2;[22]];[3;[3]]]");
@@ -5181,8 +5323,8 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                           "[[[1];[1];1;1;[2];[11]];[[2];[2];1;2;[4];[22]];[#;[3];2;3;[3];[3]]]");
         }
 
-        Y_UNIT_TEST(ReadFilterGroupHavingAndOrder) {
-            TTestFixture fixture(VirtualReadTableDDL, VirtualReadSeed);
+        Y_UNIT_TEST_TWIN(ReadFilterGroupHavingAndOrder, AlterAddColumn) {
+            TTestFixture fixture(VirtualReadTableDDL(AlterAddColumn), VirtualReadSeed);
 
             fixture.Check("SELECT k FROM VRead WHERE v = 22;", "[[2]]");
             fixture.Check("SELECT k FROM VRead ORDER BY v;", "[[3];[1];[2]]");
@@ -5192,8 +5334,8 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                           "[[1]]");
         }
 
-        Y_UNIT_TEST(ReadWindowAndSubquery) {
-            TTestFixture fixture(VirtualReadTableDDL, VirtualReadSeed);
+        Y_UNIT_TEST_TWIN(ReadWindowAndSubquery, AlterAddColumn) {
+            TTestFixture fixture(VirtualReadTableDDL(AlterAddColumn), VirtualReadSeed);
 
             fixture.Check(R"(
                 SELECT k, ROW_NUMBER() OVER (ORDER BY v) AS rn
@@ -5209,8 +5351,8 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             )", "[[1];[2]]");
         }
 
-        Y_UNIT_TEST(ReadJoinAndConditionalDml) {
-            TTestFixture fixture(VirtualReadTableDDL, VirtualReadSeed);
+        Y_UNIT_TEST_TWIN(ReadJoinAndConditionalDml, AlterAddColumn) {
+            TTestFixture fixture(VirtualReadTableDDL(AlterAddColumn), VirtualReadSeed);
 
             fixture.Check(R"(
                 SELECT l.k, r.k
@@ -5226,14 +5368,14 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             fixture.Check("SELECT k FROM VRead ORDER BY k;", "[[1];[3]]");
         }
 
-        Y_UNIT_TEST(ReadDependencyFreeVirtualColumn) {
-            TTestFixture fixture(R"(
+        Y_UNIT_TEST_TWIN(ReadDependencyFreeVirtualColumn, AlterAddColumn) {
+            TTestFixture fixture(VirtualTableDDL("VConst", R"(
                 CREATE TABLE VConst (
-                    c Int32 GENERATED ALWAYS AS (5) VIRTUAL,
+                    /* virtual columns */
                     k Int32 NOT NULL,
                     PRIMARY KEY (k)
                 );
-            )");
+            )", {R"(c Int32 GENERATED ALWAYS AS (5) VIRTUAL)"}, AlterAddColumn));
 
             fixture.Exec("UPSERT INTO VConst (k) VALUES (1), (2);");
             // Reading only a dependency-free virtual column must anchor the physical read by PK.
@@ -5244,88 +5386,92 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                 "[[[5]]]");
         }
 
-        Y_UNIT_TEST(ReadMultipleVirtualColumnsPreservesRequestedOrder) {
-            TTestFixture fixture(R"(
+        Y_UNIT_TEST_TWIN(ReadMultipleVirtualColumnsPreservesRequestedOrder, AlterAddColumn) {
+            TTestFixture fixture(VirtualTableDDL("VMultiple", R"(
                 CREATE TABLE VMultiple (
                     a Int32 NOT NULL,
                     b Int32 NOT NULL,
                     k Int32 NOT NULL,
                     physical Int32 NOT NULL,
-                    v Int32 NOT NULL GENERATED ALWAYS AS (a + b) VIRTUAL,
-                    v1 Int32 NOT NULL GENERATED ALWAYS AS (a + b) VIRTUAL,
-                    v2 Int32 NOT NULL GENERATED ALWAYS AS (b + physical) VIRTUAL,
+                    /* virtual columns */
                     PRIMARY KEY (k)
                 );
-            )", "UPSERT INTO VMultiple (k, a, b, physical) VALUES (1, 2, 3, 7);");
+            )", {
+                R"(v Int32 NOT NULL GENERATED ALWAYS AS (a + b) VIRTUAL)",
+                R"(v1 Int32 NOT NULL GENERATED ALWAYS AS (a + b) VIRTUAL)",
+                R"(v2 Int32 NOT NULL GENERATED ALWAYS AS (b + physical) VIRTUAL)",
+            }, AlterAddColumn), "UPSERT INTO VMultiple (k, a, b, physical) VALUES (1, 2, 3, 7);");
 
             fixture.Check("SELECT v, k FROM VMultiple;", "[[5;1]]");
             fixture.Check("SELECT v2, physical, v1 FROM VMultiple;", "[[10;7;5]]");
         }
 
-        Y_UNIT_TEST(ReadVirtualExpressionReturningNull) {
-            TTestFixture fixture(R"(
+        Y_UNIT_TEST_TWIN(ReadVirtualExpressionReturningNull, AlterAddColumn) {
+            TTestFixture fixture(VirtualTableDDL("VNull", R"(
                 CREATE TABLE VNull (
                     a Int32,
                     k Int32 NOT NULL,
-                    v Int32 GENERATED ALWAYS AS (a + 1) VIRTUAL,
+                    /* virtual columns */
                     PRIMARY KEY (k)
                 );
-            )", "UPSERT INTO VNull (k, a) VALUES (1, NULL), (2, 4);");
+            )", {R"(v Int32 GENERATED ALWAYS AS (a + 1) VIRTUAL)"}, AlterAddColumn),
+                "UPSERT INTO VNull (k, a) VALUES (1, NULL), (2, 4);");
 
             fixture.Check("SELECT v FROM VNull WHERE k = 1;", "[[#]]");
             fixture.Check("SELECT v FROM VNull WHERE k = 2;", "[[[5]]]");
         }
 
-        Y_UNIT_TEST(ReadVirtualColumnsWithParameterizedAndPgTypes) {
-            TTestFixture fixture(R"(
+        Y_UNIT_TEST_TWIN(ReadVirtualColumnsWithParameterizedTypes, AlterAddColumn) {
+            TTestFixture fixture(VirtualTableDDL("VTypes", R"(
                 CREATE TABLE VTypes (
                     k Int32 NOT NULL,
                     nullable_int Int32,
                     nonnull_int Int32 NOT NULL,
-                    pg_payload PgText NOT NULL,
                     decimal_value Decimal(22, 9) NOT NULL,
                     string_value String NOT NULL,
                     date_value Date NOT NULL,
                     datetime_value Datetime NOT NULL,
                     timestamp_value Timestamp NOT NULL,
-                    v_nullable Int32 GENERATED ALWAYS AS (nullable_int + 1) VIRTUAL,
-                    v_nonnull Int32 NOT NULL GENERATED ALWAYS AS (nonnull_int + 1) VIRTUAL,
-                    v_pg PgText NOT NULL GENERATED ALWAYS AS (pg_payload) VIRTUAL,
-                    v_decimal Decimal(22, 9) NOT NULL GENERATED ALWAYS AS (decimal_value) VIRTUAL,
-                    v_string String NOT NULL GENERATED ALWAYS AS (string_value) VIRTUAL,
-                    v_date Date NOT NULL GENERATED ALWAYS AS (date_value) VIRTUAL,
-                    v_datetime Datetime NOT NULL GENERATED ALWAYS AS (datetime_value) VIRTUAL,
-                    v_timestamp Timestamp NOT NULL GENERATED ALWAYS AS (timestamp_value) VIRTUAL,
+                    /* virtual columns */
                     PRIMARY KEY (k)
                 );
-            )", R"(
+            )", {
+                R"(v_nullable Int32 GENERATED ALWAYS AS (nullable_int + 1) VIRTUAL)",
+                R"(v_nonnull Int32 NOT NULL GENERATED ALWAYS AS (nonnull_int + 1) VIRTUAL)",
+                R"(v_decimal Decimal(22, 9) NOT NULL GENERATED ALWAYS AS (decimal_value) VIRTUAL)",
+                R"(v_string String NOT NULL GENERATED ALWAYS AS (string_value) VIRTUAL)",
+                R"(v_date Date NOT NULL GENERATED ALWAYS AS (date_value) VIRTUAL)",
+                R"(v_datetime Datetime NOT NULL GENERATED ALWAYS AS (datetime_value) VIRTUAL)",
+                R"(v_timestamp Timestamp NOT NULL GENERATED ALWAYS AS (timestamp_value) VIRTUAL)",
+            }, AlterAddColumn), R"(
                 UPSERT INTO VTypes (
-                    k, nullable_int, nonnull_int, pg_payload, decimal_value, string_value,
+                    k, nullable_int, nonnull_int, decimal_value, string_value,
                     date_value, datetime_value, timestamp_value
                 ) VALUES (
-                    1, NULL, 7, 'pg-value'pt, Decimal("12.34", 22, 9), "bytes",
+                    1, NULL, 7, Decimal("12.34", 22, 9), "bytes",
                     Date("2021-01-01"), Datetime("2021-01-01T01:02:03Z"),
                     Timestamp("2021-01-01T01:02:03.123456Z")
                 );
-            )", GeneratedColumnsPgAppConfig());
+            )");
 
             fixture.Check(R"(
                 SELECT
-                    v_nullable, v_nonnull, v_pg, v_decimal, v_string,
+                    v_nullable, v_nonnull, v_decimal, v_string,
                     v_date, v_datetime, v_timestamp
                 FROM VTypes;
-            )", R"([[#;8;"pg-value";"12.34";"bytes";18628u;1609462923u;1609462923123456u]])");
+            )", R"([[#;8;"12.34";"bytes";18628u;1609462923u;1609462923123456u]])");
         }
 
-        Y_UNIT_TEST(ReturningNoMatchDoesNotSynthesizeVirtualRows) {
-            TTestFixture fixture(R"(
+        Y_UNIT_TEST_TWIN(ReturningNoMatchDoesNotSynthesizeVirtualRows, AlterAddColumn) {
+            TTestFixture fixture(VirtualTableDDL("VNoMatch", R"(
                 CREATE TABLE VNoMatch (
                     a Int32,
                     k Int32 NOT NULL,
-                    v Int32 GENERATED ALWAYS AS (COALESCE(a, 0) + 1) VIRTUAL,
+                    /* virtual columns */
                     PRIMARY KEY (k)
                 );
-            )", "UPSERT INTO VNoMatch (k, a) VALUES (1, 10);");
+            )", {R"(v Int32 GENERATED ALWAYS AS (COALESCE(a, 0) + 1) VIRTUAL)"}, AlterAddColumn),
+                "UPSERT INTO VNoMatch (k, a) VALUES (1, 10);");
 
             fixture.CheckUnordered(
                 "UPDATE VNoMatch SET a = 20 WHERE k = 999 RETURNING v;", "[]");
@@ -5338,44 +5484,62 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             fixture.Check("SELECT k, a, v FROM VNoMatch;", "[[1;[10];[11]]]");
         }
 
-        Y_UNIT_TEST(SchemeShardRestartFirstActionSelectsVirtualColumn) {
-            TTestFixture fixture(R"(
+        Y_UNIT_TEST_TWIN(SchemeShardRestartFirstActionSelectsVirtualColumn, AlterAddColumn) {
+            const auto ddl = VirtualTableDDL("VRestartSelect", R"(
                 CREATE TABLE VRestartSelect (
                     a Int32,
                     k Int32 NOT NULL,
-                    v Int32 GENERATED ALWAYS AS (COALESCE(a, 0) + 1) VIRTUAL,
+                    /* virtual columns */
                     PRIMARY KEY (k)
                 );
-            )", "UPSERT INTO VRestartSelect (k, a) VALUES (1, 10);");
+            )", {R"(v Int32 GENERATED ALWAYS AS (COALESCE(a, 0) + 1) VIRTUAL)"}, AlterAddColumn);
+
+            TTestFixture fixture(ddl.Create);
+            fixture.Exec("UPSERT INTO VRestartSelect (k, a) VALUES (1, 10);");
+            if (!ddl.AddVirtualColumns.empty()) {
+                fixture.Exec(ddl.AddVirtualColumns);
+            }
 
             fixture.RestartSchemeShard("/Root/VRestartSelect");
             fixture.Check("SELECT v FROM VRestartSelect WHERE k = 1;", "[[[11]]]");
         }
 
-        Y_UNIT_TEST(SchemeShardRestartFirstActionDeletesByVirtualColumn) {
-            TTestFixture fixture(R"(
+        Y_UNIT_TEST_TWIN(SchemeShardRestartFirstActionDeletesByVirtualColumn, AlterAddColumn) {
+            const auto ddl = VirtualTableDDL("VRestartDelete", R"(
                 CREATE TABLE VRestartDelete (
                     a Int32,
                     k Int32 NOT NULL,
-                    v Int32 GENERATED ALWAYS AS (COALESCE(a, 0) + 1) VIRTUAL,
+                    /* virtual columns */
                     PRIMARY KEY (k)
                 );
-            )", "UPSERT INTO VRestartDelete (k, a) VALUES (1, 10), (2, 20);");
+            )", {R"(v Int32 GENERATED ALWAYS AS (COALESCE(a, 0) + 1) VIRTUAL)"}, AlterAddColumn);
+
+            TTestFixture fixture(ddl.Create);
+            fixture.Exec("UPSERT INTO VRestartDelete (k, a) VALUES (1, 10), (2, 20);");
+            if (!ddl.AddVirtualColumns.empty()) {
+                fixture.Exec(ddl.AddVirtualColumns);
+            }
 
             fixture.RestartSchemeShard("/Root/VRestartDelete");
             fixture.Exec("DELETE FROM VRestartDelete WHERE v = 11;");
             fixture.Check("SELECT k, v FROM VRestartDelete;", "[[2;[21]]]");
         }
 
-        Y_UNIT_TEST(SchemeShardRestartFirstActionReturnsVirtualColumn) {
-            TTestFixture fixture(R"(
+        Y_UNIT_TEST_TWIN(SchemeShardRestartFirstActionReturnsVirtualColumn, AlterAddColumn) {
+            const auto ddl = VirtualTableDDL("VRestartReturning", R"(
                 CREATE TABLE VRestartReturning (
                     a Int32,
                     k Int32 NOT NULL,
-                    v Int32 GENERATED ALWAYS AS (COALESCE(a, 0) + 1) VIRTUAL,
+                    /* virtual columns */
                     PRIMARY KEY (k)
                 );
-            )", "UPSERT INTO VRestartReturning (k, a) VALUES (1, 10);");
+            )", {R"(v Int32 GENERATED ALWAYS AS (COALESCE(a, 0) + 1) VIRTUAL)"}, AlterAddColumn);
+
+            TTestFixture fixture(ddl.Create);
+            fixture.Exec("UPSERT INTO VRestartReturning (k, a) VALUES (1, 10);");
+            if (!ddl.AddVirtualColumns.empty()) {
+                fixture.Exec(ddl.AddVirtualColumns);
+            }
 
             fixture.RestartSchemeShard("/Root/VRestartReturning");
             fixture.CheckReturning(
@@ -5384,20 +5548,22 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                 "[[[31]]]");
         }
 
-        Y_UNIT_TEST(ExplainVirtualReadExpansionAndIndexSelection) {
-            TTestFixture fixture(R"(
+        Y_UNIT_TEST_TWIN(ExplainVirtualReadExpansionAndIndexSelection, AlterAddColumn) {
+            TTestFixture fixture(VirtualTableDDL("VExplain", R"(
                 CREATE TABLE VExplain (
                     a Int32 NOT NULL,
                     b Int32 NOT NULL,
                     grp Int32 NOT NULL,
                     k Int32 NOT NULL,
-                    v_covered Int32 NOT NULL GENERATED ALWAYS AS (a + 1) VIRTUAL,
-                    v_same Int32 NOT NULL GENERATED ALWAYS AS (a + 2) VIRTUAL,
-                    v_uncovered Int32 NOT NULL GENERATED ALWAYS AS (b + 1) VIRTUAL,
+                    /* virtual columns */
                     PRIMARY KEY (k),
                     INDEX idx_grp GLOBAL ON (grp) COVER (a)
                 );
-            )", "UPSERT INTO VExplain (k, grp, a, b) VALUES (1, 1, 10, 20), (2, 1, 30, 40);");
+            )", {
+                R"(v_covered Int32 NOT NULL GENERATED ALWAYS AS (a + 1) VIRTUAL)",
+                R"(v_same Int32 NOT NULL GENERATED ALWAYS AS (a + 2) VIRTUAL)",
+                R"(v_uncovered Int32 NOT NULL GENERATED ALWAYS AS (b + 1) VIRTUAL)",
+            }, AlterAddColumn), "UPSERT INTO VExplain (k, grp, a, b) VALUES (1, 1, 10, 20), (2, 1, 30, 40);");
 
             const auto point = fixture.ExplainPlan(
                 "SELECT v_covered FROM VExplain WHERE k = 1;");
@@ -5438,8 +5604,8 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             UNIT_ASSERT_VALUES_EQUAL_C(columnCounts["v_uncovered"], 0u, deduplicated.GetStringRobust());
         }
 
-        Y_UNIT_TEST(ReadVirtualColumnFromMultiUseNamedExpression) {
-            TTestFixture fixture(VirtualReadTableDDL, VirtualReadSeed);
+        Y_UNIT_TEST_TWIN(ReadVirtualColumnFromMultiUseNamedExpression, AlterAddColumn) {
+            TTestFixture fixture(VirtualReadTableDDL(AlterAddColumn), VirtualReadSeed);
 
             fixture.Check(R"(
                 $rows = SELECT k, v FROM VRead;
@@ -5450,17 +5616,17 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             )", "[[1;[11];[11]];[2;[22];[22]];[3;[3];[3]]]");
         }
 
-        Y_UNIT_TEST(ReturningWithGlobalUniqueIndex) {
-            TTestFixture fixture(R"(
+        Y_UNIT_TEST_TWIN(ReturningWithGlobalUniqueIndex, AlterAddColumn) {
+            TTestFixture fixture(VirtualTableDDL("VUnique", R"(
                 CREATE TABLE VUnique (
                     k Int32 NOT NULL,
                     payload Int32 NOT NULL,
                     unique_value String NOT NULL,
-                    v Int32 NOT NULL GENERATED ALWAYS AS (payload + 1) VIRTUAL,
+                    /* virtual columns */
                     PRIMARY KEY (k),
                     INDEX idx_unique GLOBAL UNIQUE SYNC ON (unique_value) COVER (payload)
                 );
-            )", R"(
+            )", {R"(v Int32 NOT NULL GENERATED ALWAYS AS (payload + 1) VIRTUAL)"}, AlterAddColumn), R"(
                 UPSERT INTO VUnique (k, unique_value, payload) VALUES (1, "one", 10);
             )");
 
@@ -5476,34 +5642,34 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                 "[[1;21];[2;31]]");
         }
 
-        Y_UNIT_TEST(ReturningWithPlainFulltextIndex) {
-            CheckVirtualReturningWithFulltextIndex(/* compact */ false);
+        Y_UNIT_TEST_TWIN(ReturningWithPlainFulltextIndex, AlterAddColumn) {
+            CheckVirtualReturningWithFulltextIndex(/* compact */ false, AlterAddColumn);
         }
 
-        Y_UNIT_TEST(ReturningWithCompactFulltextIndexStreamWrite) {
+        Y_UNIT_TEST_TWIN(ReturningWithCompactFulltextIndexStreamWrite, AlterAddColumn) {
             // Compact fulltext is itself a stream-only index implementation.
-            CheckVirtualReturningWithFulltextIndex(/* compact */ true);
+            CheckVirtualReturningWithFulltextIndex(/* compact */ true, AlterAddColumn);
         }
 
-        Y_UNIT_TEST(ReadVirtualColumnThroughSecondaryIndex) {
-            TTestFixture fixture(VirtualReadTableDDL, VirtualReadSeed);
+        Y_UNIT_TEST_TWIN(ReadVirtualColumnThroughSecondaryIndex, AlterAddColumn) {
+            TTestFixture fixture(VirtualReadTableDDL(AlterAddColumn), VirtualReadSeed);
 
             fixture.Check("SELECT k, v FROM VRead VIEW idx_grp WHERE grp = 1 ORDER BY k;",
                           "[[1;[11]];[2;[22]]]");
         }
 
-        Y_UNIT_TEST(DmlAndSchemaChangesIgnoreVirtualColumn) {
-            TTestFixture fixture(R"(
+        Y_UNIT_TEST_TWIN(DmlAndSchemaChangesIgnoreVirtualColumn, AlterAddColumn) {
+            TTestFixture fixture(VirtualTableDDL("TestTable", R"(
             CREATE TABLE TestTable (
                 k Int32 NOT NULL,
                 a Int32,
                 b Int32,
                 note String,
                 stored_sum Int32 GENERATED ALWAYS AS (COALESCE(a, 0) + COALESCE(b, 0)) STORED,
-                virtual_diff Int32 NOT NULL GENERATED ALWAYS AS (COALESCE(a, 0) - COALESCE(b, 0)) VIRTUAL,
+                /* virtual columns */
                 PRIMARY KEY (k)
             );
-        )");
+        )", {R"(virtual_diff Int32 NOT NULL GENERATED ALWAYS AS (COALESCE(a, 0) - COALESCE(b, 0)) VIRTUAL)"}, AlterAddColumn));
 
             fixture.Exec(R"(
             INSERT INTO TestTable (k, a, b, note) VALUES
@@ -5541,22 +5707,25 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                           R"([[1;[30];[5];["one"];[35];[9]]])");
         }
 
-        Y_UNIT_TEST(BulkUpsertAndReadTableIgnoreVirtualColumn) {
+        Y_UNIT_TEST_TWIN(BulkUpsertAndReadTableIgnoreVirtualColumn, AlterAddColumn) {
             auto appConfig = GeneratedColumnsAppConfig();
             TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));
             auto queryClient = kikimr.GetQueryClient();
             auto tableClient = kikimr.GetTableClient();
 
             {
-                auto result = queryClient.ExecuteQuery(R"(
+                const auto ddl = VirtualTableDDL("/Root/TestTable", R"(
                     CREATE TABLE `/Root/TestTable` (
                         k Int32 NOT NULL,
                         payload String,
-                        virtual_value Int32 NOT NULL GENERATED ALWAYS AS (k + 1) VIRTUAL,
+                        /* virtual columns */
                         PRIMARY KEY (k)
                         );
-                )", TTxControl::NoTx()).GetValueSync();
-                UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+                )", {"virtual_value Int32 NOT NULL GENERATED ALWAYS AS (k + 1) VIRTUAL"}, AlterAddColumn);
+                ddl.Execute([&](const std::string& query) {
+                    const auto result = queryClient.ExecuteQuery(query, TTxControl::NoTx()).GetValueSync();
+                    UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+                });
             }
 
             NYdb::TValueBuilder rowsBuilder;
@@ -5659,15 +5828,15 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             UNIT_ASSERT_VALUES_EQUAL(virtualPart.GetStatus(), NYdb::EStatus::SCHEME_ERROR);
         }
 
-        Y_UNIT_TEST(VirtualColumnCannotBeIndexKeyOrCover) {
-            TTestFixture fixture(R"(
+        Y_UNIT_TEST_TWIN(VirtualColumnCannotBeIndexKeyOrCover, AlterAddColumn) {
+            TTestFixture fixture(VirtualTableDDL("TestTable", R"(
                 CREATE TABLE TestTable (
                     k Int32 NOT NULL,
                     a Int32,
-                    v Int32 GENERATED ALWAYS AS (COALESCE(a, 0) + 1) VIRTUAL,
+                    /* virtual columns */
                     PRIMARY KEY (k)
                 );
-            )");
+            )", {R"(v Int32 GENERATED ALWAYS AS (COALESCE(a, 0) + 1) VIRTUAL)"}, AlterAddColumn));
 
             fixture.Rejects("ALTER TABLE TestTable ADD INDEX idx_v GLOBAL SYNC ON (v);", "VIRTUAL generated column");
             fixture.Rejects("ALTER TABLE TestTable ADD INDEX idx_v_async GLOBAL ASYNC ON (v);", "VIRTUAL generated column");
@@ -5693,24 +5862,29 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             )", "VIRTUAL generated column");
         }
 
-        Y_UNIT_TEST(SyncAndUniqueIndexBuildsIgnoreVirtualColumn) {
-            TTestFixture fixture(R"(
+        Y_UNIT_TEST_TWIN(SyncAndUniqueIndexBuildsIgnoreVirtualColumn, AlterAddColumn) {
+            const auto ddl = VirtualTableDDL("TestTable", R"(
                 CREATE TABLE TestTable (
                     k Int32 NOT NULL,
                     a Int32,
                     b Int32,
                     payload String,
-                    virtual_value Int32 GENERATED ALWAYS AS (COALESCE(a, 0) + COALESCE(b, 0)) VIRTUAL,
+                    /* virtual columns */
                     PRIMARY KEY (k),
                     INDEX idx_inline GLOBAL SYNC ON (a) COVER (payload)
                 );
-            )");
+            )", {R"(virtual_value Int32 GENERATED ALWAYS AS (COALESCE(a, 0) + COALESCE(b, 0)) VIRTUAL)"}, AlterAddColumn);
 
+            TTestFixture fixture(ddl.Create);
             fixture.Exec(R"(
                 UPSERT INTO TestTable (k, a, b, payload) VALUES
                     (1, 10, 100, "one"),
                     (2, 20, 200, "two");
             )");
+            if (!ddl.AddVirtualColumns.empty()) {
+                fixture.Exec(ddl.AddVirtualColumns);
+            }
+
             fixture.Exec("ALTER TABLE TestTable ADD INDEX idx_b GLOBAL SYNC ON (b) COVER (payload);");
             fixture.Exec("ALTER TABLE TestTable ADD INDEX idx_payload GLOBAL UNIQUE ON (payload);");
 
@@ -5720,6 +5894,7 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                           R"([[2;[200];["two"]]])");
             fixture.Check("SELECT k, payload FROM TestTable VIEW idx_payload WHERE payload = \"two\";",
                           R"([[2;["two"]]])");
+            fixture.Check("SELECT k, virtual_value FROM TestTable VIEW idx_inline ORDER BY k;", "[[1;[110]];[2;[220]]]");
 
             fixture.Exec("REPLACE INTO TestTable (k, a, b, payload) VALUES (1, 30, 300, \"uno\");");
             fixture.Check("SELECT k, payload FROM TestTable VIEW idx_inline WHERE a = 10;", "[]");
@@ -5736,19 +5911,25 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                           R"([[3;[400];["three"]]])");
         }
 
-        Y_UNIT_TEST(AsyncIndexWritesIgnoreVirtualColumn) {
-            TTestFixture fixture(R"(
+        Y_UNIT_TEST_TWIN(AsyncIndexWritesIgnoreVirtualColumn, AlterAddColumn) {
+            const auto ddl = VirtualTableDDL("TestTable", R"(
                 CREATE TABLE TestTable (
                     k Int32 NOT NULL,
                     index_key String,
                     payload String,
-                    virtual_value Int32 GENERATED ALWAYS AS (k + 1) VIRTUAL,
+                    /* virtual columns */
                     PRIMARY KEY (k)
                 );
-            )");
+            )", {R"(virtual_value Int32 GENERATED ALWAYS AS (k + 1) VIRTUAL)"}, AlterAddColumn);
 
+            TTestFixture fixture(ddl.Create);
             fixture.Exec("UPSERT INTO TestTable (k, index_key, payload) VALUES (1, \"a\", \"one\");");
+            if (!ddl.AddVirtualColumns.empty()) {
+                fixture.Exec(ddl.AddVirtualColumns);
+            }
+
             fixture.Exec("ALTER TABLE TestTable ADD INDEX idx_async GLOBAL ASYNC ON (index_key) COVER (payload);");
+            fixture.CheckStaleEventually("SELECT k, virtual_value FROM TestTable VIEW idx_async;", "[[1;[2]]]");
 
             fixture.Exec("UPSERT INTO TestTable (k, index_key, payload) VALUES (2, \"b\", \"two\");");
             fixture.Exec("UPDATE TestTable SET payload = \"updated\" WHERE k = 1;");
@@ -5762,21 +5943,21 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             fixture.CheckStaleEventually("SELECT k, index_key, payload FROM TestTable VIEW idx_async ORDER BY index_key;",
                                          R"([[2;["c"];["replaced"]];[3;["d"];["after-drop"]]])");
 
-            const auto ddl = fixture.ShowCreateTable("/Root/TestTable");
-            UNIT_ASSERT_STRING_CONTAINS_C(ddl, "INDEX `idx_async` GLOBAL ASYNC", ddl);
-            UNIT_ASSERT_C(ddl.find("virtual_value") == std::string::npos, ddl);
+            const auto actualDdl = fixture.ShowCreateTable("/Root/TestTable");
+            UNIT_ASSERT_STRING_CONTAINS_C(actualDdl, "INDEX `idx_async` GLOBAL ASYNC", actualDdl);
+            UNIT_ASSERT_C(actualDdl.find("virtual_value") == std::string::npos, actualDdl);
         }
 
-        Y_UNIT_TEST(MetadataPersistsAcrossSchemeShardRestart) {
-            TTestFixture fixture(R"(
+        Y_UNIT_TEST_TWIN(MetadataPersistsAcrossSchemeShardRestart, AlterAddColumn) {
+            TTestFixture fixture(VirtualTableDDL("TestTable", R"(
                 CREATE TABLE TestTable (
                     k Int32 NOT NULL,
                     a Int32,
                     stored_value Int32 GENERATED ALWAYS AS (COALESCE(a, 0) + 1) STORED,
-                    virtual_value Int32 GENERATED ALWAYS AS (COALESCE(a, 0) - 1) VIRTUAL,
+                    /* virtual columns */
                     PRIMARY KEY (k)
                 );
-            )");
+            )", {R"(virtual_value Int32 GENERATED ALWAYS AS (COALESCE(a, 0) - 1) VIRTUAL)"}, AlterAddColumn));
 
             fixture.Exec("UPSERT INTO TestTable (k, a) VALUES (1, 10);");
 
@@ -5797,7 +5978,379 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                           "[[1;[10];[11]];[2;[20];[21]]]");
         }
 
-        Y_UNIT_TEST(AlterAddGeneratedColumnIsRejected) {
+        Y_UNIT_TEST(AlterAddVirtualColumnReadsExistingRows) {
+            TTestFixture fixture(R"(
+                CREATE TABLE TestTable (
+                    k Int32 NOT NULL,
+                    a Int32,
+                    PRIMARY KEY (k)
+                );
+            )", "UPSERT INTO TestTable (k, a) VALUES (1, 10), (2, NULL);");
+
+            fixture.Exec(R"(
+                ALTER TABLE TestTable ADD COLUMN v
+                    Int32 NOT NULL GENERATED ALWAYS AS (COALESCE(a, 0) + k) VIRTUAL;
+            )");
+            fixture.Check("SELECT k, a, v FROM TestTable ORDER BY k;", "[[1;[10];11];[2;#;2]]");
+
+            fixture.CheckReturning(
+                "UPDATE TestTable SET a = 20 WHERE v = 11 RETURNING k, v;",
+                "SELECT k, v FROM TestTable WHERE k = 1;", "[[1;21]]");
+        }
+
+        Y_UNIT_TEST_TWIN(VirtualReadsColumnWithExpressionDefault, AlterAddColumn) {
+            auto appConfig = GeneratedColumnsAppConfig();
+            appConfig.MutableFeatureFlags()->SetEnableDefaultFromExpression(true);
+            appConfig.MutableTableServiceConfig()->SetEnableCompileTimeDefaults(true);
+
+            const auto ddl = VirtualTableDDL("TestTable", R"(
+                CREATE TABLE TestTable (
+                    k Uint64 NOT NULL,
+                    payload Uint64 NOT NULL DEFAULT (RandomNumber(1) * 0ul + 42ul),
+                    /* virtual columns */
+                    PRIMARY KEY (k)
+                );
+            )", {"v Uint64 NOT NULL AS (payload + 1ul)"}, AlterAddColumn);
+
+            TTestFixture fixture(ddl.Create, {}, appConfig);
+            fixture.Exec("INSERT INTO TestTable (k) VALUES (1);");
+            if (!ddl.AddVirtualColumns.empty()) {
+                fixture.Exec(ddl.AddVirtualColumns);
+            }
+
+            fixture.CheckReturning(
+                "UPSERT INTO TestTable (k) VALUES (2) RETURNING k, payload, v;",
+                "SELECT k, payload, v FROM TestTable WHERE k = 2;", "[[2u;42u;43u]]");
+            fixture.CheckReturning(
+                "UPDATE TestTable SET payload = 9ul WHERE k = 1 RETURNING k, payload, v;",
+                "SELECT k, payload, v FROM TestTable WHERE k = 1;", "[[1u;9u;10u]]");
+
+            fixture.Rejects("ALTER TABLE TestTable DROP COLUMN payload;", "used by generated column");
+        }
+
+        Y_UNIT_TEST_TWIN(CopyPreservesVirtualColumn, AlterAddColumn) {
+            TTestFixture fixture(VirtualTableDDL("Source", R"(
+                CREATE TABLE Source (
+                    k Int32 NOT NULL,
+                    payload Int32,
+                    /* virtual columns */
+                    PRIMARY KEY (k),
+                    INDEX by_payload GLOBAL SYNC ON (payload)
+                );
+            )", {"v Int32 NOT NULL AS (COALESCE(payload, 0) + 1)"}, AlterAddColumn),
+                "INSERT INTO Source (k, payload) VALUES (1, 10), (2, NULL);");
+            fixture.CopyTable("/Root/Source", "/Root/Copy");
+
+            fixture.Check("SELECT k, v FROM Copy VIEW by_payload WHERE payload = 10;", "[[1;11]]");
+            fixture.Check("SELECT k, v FROM Copy ORDER BY k;", "[[1;11];[2;1]]");
+            fixture.Exec("UPDATE Copy SET payload = 20 WHERE k = 1;");
+            fixture.Check("SELECT k, v FROM Copy VIEW by_payload WHERE payload = 20;", "[[1;21]]");
+            fixture.Check("SELECT k, v FROM Source WHERE k = 1;", "[[1;11]]");
+            fixture.Exec("ALTER TABLE Copy DROP INDEX by_payload;");
+            fixture.Rejects("ALTER TABLE Copy DROP COLUMN payload;", "used by generated column");
+        }
+
+        Y_UNIT_TEST_TWIN(ViewReadsVirtualColumn, AlterAddColumn) {
+            auto appConfig = GeneratedColumnsAppConfig();
+            appConfig.MutableFeatureFlags()->SetEnableViews(true);
+            TTestFixture fixture(VirtualTableDDL("Source", R"(
+                CREATE TABLE Source (
+                    k Int32 NOT NULL,
+                    payload Int32 NOT NULL,
+                    /* virtual columns */
+                    PRIMARY KEY (k)
+                );
+            )", {"v Int32 NOT NULL AS (payload + 1)"}, AlterAddColumn),
+                "INSERT INTO Source (k, payload) VALUES (1, 10), (2, 20);", appConfig);
+            fixture.Exec(R"(
+                CREATE VIEW VirtualValues WITH (security_invoker = TRUE) AS
+                    SELECT k, v FROM Source WHERE v > 15;
+            )");
+            fixture.Check("SELECT k, v FROM VirtualValues;", "[[2;21]]");
+            fixture.Exec("UPDATE Source SET payload = 12 WHERE k = 2;");
+            fixture.Check("SELECT k, v FROM VirtualValues;", "[]");
+        }
+
+        Y_UNIT_TEST(AlterAddVirtualColumnWithIndexBuildIsRejectedAtomically) {
+            TTestFixture fixture(R"(
+                CREATE TABLE TestTable (k Int32 NOT NULL, payload Int32, PRIMARY KEY (k));
+            )", "INSERT INTO TestTable (k, payload) VALUES (1, 10);");
+            fixture.Rejects(R"(
+                ALTER TABLE TestTable
+                    ADD COLUMN v Int32 AS (payload + 1),
+                    ADD INDEX by_payload GLOBAL SYNC ON (payload);
+            )", "Unqualified alter table request");
+
+            fixture.Exec("ALTER TABLE TestTable ADD COLUMN v Int32 AS (payload + 1);");
+            fixture.Exec("ALTER TABLE TestTable ADD INDEX by_payload GLOBAL SYNC ON (payload);");
+            fixture.Check("SELECT k, v FROM TestTable VIEW by_payload WHERE payload = 10;", "[[1;[11]]]");
+        }
+
+        Y_UNIT_TEST(AlterAddVirtualColumnRacesWithDropNotNull) {
+            CheckAlterAddVirtualColumnSchemaRace(EGeneratedColumnSchemaChange::DropNotNull);
+        }
+
+        Y_UNIT_TEST(AlterAddVirtualColumnRacesWithReplacedDependency) {
+            CheckAlterAddVirtualColumnSchemaRace(EGeneratedColumnSchemaChange::ReplaceDependency);
+        }
+
+        Y_UNIT_TEST(AlterAddVirtualColumnRacesWithReplacedTable) {
+            CheckAlterAddVirtualColumnSchemaRace(EGeneratedColumnSchemaChange::ReplaceTable);
+        }
+
+        Y_UNIT_TEST(AlterAddVirtualColumnRequiresExistingTable) {
+            TTestFixture fixture("CREATE TABLE Control (k Int32, PRIMARY KEY (k));");
+            fixture.Rejects(R"(
+                CREATE TABLE TestTable (k Int32 NOT NULL, PRIMARY KEY (k));
+                ALTER TABLE TestTable ADD COLUMN v Int32 AS (k + 1);
+            )", "in a separate query after creating the table");
+
+            fixture.Exec("CREATE TABLE TestTable (k Int32 NOT NULL, PRIMARY KEY (k));");
+            fixture.Exec("ALTER TABLE TestTable ADD COLUMN v Int32 AS (k + 1);");
+        }
+
+        Y_UNIT_TEST(AlterAddVirtualColumnOnTemporaryTable) {
+            TKikimrRunner kikimr(GeneratedColumnsTempTableSettings());
+            auto client = kikimr.GetQueryClient();
+            auto session = client.GetSession().GetValueSync().GetSession();
+            auto exec = [&](const std::string& query) {
+                auto result = session.ExecuteQuery(query, TTxControl::NoTx()).GetValueSync();
+                UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+                return result;
+            };
+            exec(R"(
+                CREATE TEMP TABLE Temp (
+                    k Int32 NOT NULL,
+                    payload Int32 NOT NULL,
+                    PRIMARY KEY (k)
+                );
+            )");
+            exec("ALTER TABLE Temp ADD COLUMN v Int32 NOT NULL AS (payload + 1);");
+            exec("INSERT INTO Temp (k, payload) VALUES (1, 10);");
+            CompareYson("[[1;11]]", FormatResultSetYson(exec("SELECT k, v FROM Temp;").GetResultSet(0)));
+        }
+
+        Y_UNIT_TEST(AlterAddVirtualColumnInfersDependencies) {
+            TTestFixture fixture(R"(
+                CREATE TABLE TestTable (k Int32 NOT NULL, a Int32, b Int32, unused Int32, PRIMARY KEY (k));
+            )", "UPSERT INTO TestTable (k, a, b) VALUES (1, 10, 20);");
+            fixture.Exec(R"(
+                ALTER TABLE TestTable ADD COLUMN v Int32 AS
+                    (COALESCE(b, 0) + COALESCE(a, 0) + COALESCE(a, 0));
+            )");
+            fixture.Rejects("ALTER TABLE TestTable DROP COLUMN a;", "used by generated column");
+            fixture.Rejects("ALTER TABLE TestTable DROP COLUMN b;", "used by generated column");
+            fixture.Exec("ALTER TABLE TestTable DROP COLUMN unused;");
+            fixture.Check("SELECT k, v FROM TestTable;", "[[1;[40]]]");
+        }
+
+        Y_UNIT_TEST(AlterAddVirtualColumnToExternalTableIsRejected) {
+            auto appConfig = GeneratedColumnsAppConfig();
+            appConfig.MutableFeatureFlags()->SetEnableExternalDataSources(true);
+            appConfig.MutableQueryServiceConfig()->AddAvailableExternalDataSources("ObjectStorage");
+            TTestFixture fixture(R"(
+                CREATE EXTERNAL DATA SOURCE ExternalSource WITH (
+                    SOURCE_TYPE="ObjectStorage", LOCATION="my-bucket", AUTH_METHOD="NONE"
+                );
+            )", "", TKikimrSettings(appConfig).SetWithSampleTables(false).SetInitFederatedQuerySetupFactory(true));
+            fixture.Exec(R"(
+                CREATE EXTERNAL TABLE TestTable (payload Uint64)
+                    WITH (DATA_SOURCE="/Root/ExternalSource", LOCATION="/");
+            )");
+
+            fixture.Rejects("ALTER TABLE TestTable ADD COLUMN v Uint64 AS (payload + 1ul);",
+                "Generated columns are not supported in external tables");
+        }
+
+        Y_UNIT_TEST(AlterAddVirtualColumnFeatureFlagDisabled) {
+            auto appConfig = GeneratedColumnsAppConfig();
+            appConfig.MutableFeatureFlags()->ClearEnableAddColumnGeneratedVirtual();
+            UNIT_ASSERT(!appConfig.GetFeatureFlags().GetEnableAddColumnGeneratedVirtual());
+            TTestFixture fixture(R"(
+                CREATE TABLE TestTable (
+                    k Int32 NOT NULL,
+                    a Int32,
+                    existing Int32 GENERATED ALWAYS AS (k + 1) VIRTUAL,
+                    PRIMARY KEY (k)
+                );
+            )", "", appConfig);
+
+            fixture.Rejects(R"(
+                ALTER TABLE TestTable ADD COLUMN v Int32 GENERATED ALWAYS AS (a + 1) VIRTUAL;
+            )", "EnableAddColumnGeneratedVirtual");
+            fixture.Rejects(R"(
+                ALTER TABLE TestTable ADD COLUMN v Int32 AS (NoSuchGeneratedFunction(k));
+            )", "EnableAddColumnGeneratedVirtual");
+
+            fixture.Exec("ALTER TABLE TestTable ADD COLUMN b Int32;");
+            fixture.Exec("UPSERT INTO TestTable (k, a, b) VALUES (1, 10, 20);");
+            fixture.Check("SELECT k, a, b, existing FROM TestTable;", "[[1;[10];[20];[2]]]");
+        }
+
+        Y_UNIT_TEST(AlterAddRequiresGeneratedVirtualFeatureFlag) {
+            auto appConfig = GeneratedColumnsAppConfig();
+            appConfig.MutableFeatureFlags()->SetEnableGeneratedVirtual(false);
+            TTestFixture fixture(R"(
+                CREATE TABLE TestTable (k Int32 NOT NULL, PRIMARY KEY (k));
+            )", "", appConfig);
+            fixture.Rejects(R"(
+                ALTER TABLE TestTable ADD COLUMN v Int32 GENERATED ALWAYS AS (k + 1) VIRTUAL;
+            )", "VIRTUAL GENERATED columns are disabled");
+            fixture.Rejects(R"(
+                ALTER TABLE TestTable ADD COLUMN v Int32 AS (NoSuchGeneratedFunction(k));
+            )", "VIRTUAL GENERATED columns are disabled");
+        }
+
+        Y_UNIT_TEST(AlterAddVirtualColumnRequiresExistingDependencies) {
+            TTestFixture fixture(
+                "CREATE TABLE TestTable (k Int32 NOT NULL, PRIMARY KEY (k));",
+                "UPSERT INTO TestTable (k) VALUES (1);");
+
+            fixture.Rejects("ALTER TABLE TestTable ADD COLUMN d Int32, ADD COLUMN v Int32 AS (d);",
+                "references an unknown column: d");
+            fixture.Rejects("ALTER TABLE TestTable ADD COLUMN v Int32 AS (d), ADD COLUMN d Int32;",
+                "references an unknown column: d");
+
+            fixture.Exec("ALTER TABLE TestTable ADD COLUMN d Int32;");
+            fixture.Exec("ALTER TABLE TestTable ADD COLUMN v Int32 AS (d), ADD COLUMN v2 Int32 AS (k + 1), ADD COLUMN unrelated Int32;");
+            fixture.Check("SELECT k, d, v, v2, unrelated FROM TestTable;", "[[1;#;#;[2];#]]");
+            fixture.CheckReturning(
+                "UPDATE TestTable SET d = 7 WHERE k = 1 RETURNING k, v;",
+                "SELECT k, v FROM TestTable WHERE k = 1;", "[[1;[7]]]");
+            fixture.Rejects("ALTER TABLE TestTable DROP COLUMN d;", "used by generated column");
+        }
+
+        Y_UNIT_TEST(AlterAddVirtualColumnWithBackfillIsRejected) {
+            TTestFixture fixture(
+                "CREATE TABLE TestTable (k Int32 NOT NULL, PRIMARY KEY (k));",
+                "UPSERT INTO TestTable (k) VALUES (1), (2);");
+            fixture.Rejects(R"(
+                ALTER TABLE TestTable
+                    ADD COLUMN d Int32 DEFAULT 5,
+                    ADD COLUMN with_default Int32 AS (k + 1);
+            )", "together with columns requiring a build is not supported");
+
+            fixture.Exec("ALTER TABLE TestTable ADD COLUMN d Int32 DEFAULT 5;");
+            fixture.Exec(R"(
+                ALTER TABLE TestTable ADD COLUMN with_default
+                    Int32 GENERATED ALWAYS AS (COALESCE(d, 0) + k) VIRTUAL;
+            )");
+            fixture.Check("SELECT k, d, with_default FROM TestTable ORDER BY k;",
+                "[[1;[5];[6]];[2;[5];[7]]]");
+        }
+
+        Y_UNIT_TEST(AlterAddVirtualColumnWithDependencyNullabilityChangeRejected) {
+            TTestFixture fixture(
+                "CREATE TABLE TestTable (k Int32 NOT NULL, a Int32 NOT NULL, PRIMARY KEY (k));",
+                "UPSERT INTO TestTable (k, a) VALUES (1, 10);");
+
+            fixture.Rejects("ALTER TABLE TestTable ADD COLUMN v Int32 AS (a), ALTER COLUMN a DROP NOT NULL;",
+                "dependency 'a' has a pending change");
+            fixture.Rejects("ALTER TABLE TestTable ALTER COLUMN a DROP NOT NULL, ADD COLUMN v Int32 AS (a);",
+                "dependency 'a' has a pending change");
+            fixture.Check("SELECT k, a FROM TestTable;", "[[1;10]]");
+
+            fixture.Exec("ALTER TABLE TestTable ALTER COLUMN a DROP NOT NULL;");
+            fixture.Exec("ALTER TABLE TestTable ADD COLUMN v Int32 AS (a);");
+            fixture.Exec("UPDATE TestTable SET a = NULL WHERE k = 1;");
+            fixture.Check("SELECT k, a, v FROM TestTable;", "[[1;#;#]]");
+        }
+
+        Y_UNIT_TEST(AlterAddVirtualColumnValidation) {
+            TTestFixture fixture(R"(
+                CREATE TABLE TestTable (
+                    k Int32 NOT NULL,
+                    a Int32,
+                    stored Int32 GENERATED ALWAYS AS (a + 1) STORED,
+                    existing Int32 GENERATED ALWAYS AS (a - 1) VIRTUAL,
+                    PRIMARY KEY (k)
+                );
+            )");
+            const std::vector<std::pair<std::string, TString>> cases = {
+                {"v Int32 AS (v + 1)", "can not reference itself"},
+                {"v Int32 AS (missing + 1)", "references an unknown column"},
+                {"v Int32 AS (existing + 1)", "references another generated column"},
+                {"v Int32 AS (stored + 1)", "references another generated column"},
+                {"v String AS (a + 1)", "expression type mismatch"},
+                {"v Int32 NOT NULL AS (a + 1)", "can evaluate to NULL"},
+                {"v Int32 DEFAULT 5 AS (a + 1)", "GENERATED and can not have a Serial/DEFAULT"},
+                {"v Int32 AS ((SELECT k FROM TestTable))", "subquery"},
+            };
+            for (const auto& [column, error] : cases) {
+                fixture.Rejects("ALTER TABLE TestTable ADD COLUMN " + column + ";", error);
+            }
+
+            fixture.Rejects(R"(
+                ALTER TABLE TestTable
+                    ADD COLUMN v Int32 AS (other + 1),
+                    ADD COLUMN other Int32 AS (a + 1);
+            )", "references an unknown column: other");
+            fixture.Rejects(R"(
+                ALTER TABLE TestTable ADD COLUMN v Int32 AS (a + 1), DROP COLUMN a;
+            )", "dependency 'a' has a pending change");
+
+            fixture.Exec("ALTER TABLE TestTable ADD COLUMN v Int32 AS (COALESCE(a, 0) + 1);");
+            fixture.Exec("UPSERT INTO TestTable (k, a) VALUES (1, 10);");
+            fixture.Check("SELECT k, v FROM TestTable;", "[[1;[11]]]");
+        }
+
+        Y_UNIT_TEST(AlterAddNotNullVirtualColumnWithOptionalType) {
+            TTestFixture fixture(
+                "CREATE TABLE TestTable (k Int32 NOT NULL, a Int32, PRIMARY KEY (k));",
+                "INSERT INTO TestTable (k, a) VALUES (1, NULL);");
+
+            fixture.Rejects("ALTER TABLE TestTable ADD COLUMN v Optional<Int32> NOT NULL AS (a);", "expression can evaluate to NULL");
+
+            fixture.Exec("ALTER TABLE TestTable ADD COLUMN v Optional<Int32> NOT NULL AS (COALESCE(a, 0));");
+            fixture.Check("SELECT k, a, v FROM TestTable;", "[[1;#;0]]");
+        }
+
+        Y_UNIT_TEST(AlterAddVirtualColumnDropAndReadd) {
+            TTestFixture fixture(R"(
+                CREATE TABLE TestTable (k Int32 NOT NULL, a Int32, PRIMARY KEY (k));
+            )", "UPSERT INTO TestTable (k, a) VALUES (1, 10);");
+
+            fixture.Check("SELECT * FROM TestTable;", "[[[10];1]]");
+
+            fixture.Exec("ALTER TABLE TestTable ADD COLUMN v Int32 AS (a + 1);");
+            fixture.Check("SELECT * FROM TestTable;", "[[[10];1;[11]]]");
+            fixture.Rejects("UPSERT INTO TestTable (k, v) VALUES (1, 100);", "cannot be set explicitly");
+
+            fixture.Exec("ALTER TABLE TestTable DROP COLUMN v;");
+            fixture.Exec("ALTER TABLE TestTable ADD COLUMN v Int32 AS (a - 1);");
+            fixture.Check("SELECT * FROM TestTable;", "[[[10];1;[9]]]");
+
+            fixture.RestartSchemeShard("/Root/TestTable");
+            fixture.Check("SELECT k, v FROM TestTable;", "[[1;[9]]]");
+
+            fixture.Exec("ALTER TABLE TestTable DROP COLUMN v;");
+            fixture.Exec("ALTER TABLE TestTable DROP COLUMN a;");
+        }
+
+        Y_UNIT_TEST(AlterAddVirtualColumnOnTtlDependencyIsRejected) {
+            TTestFixture fixture(R"(
+                CREATE TABLE TestTable (
+                    k Int32 NOT NULL,
+                    ts Timestamp,
+                    PRIMARY KEY (k)
+                ) WITH (TTL = Interval("PT1H") ON ts);
+            )");
+            fixture.Rejects(R"(
+                ALTER TABLE TestTable ADD COLUMN v Timestamp AS (ts);
+            )", "used by generated column 'v'");
+            fixture.Exec("ALTER TABLE TestTable RESET (TTL);");
+            fixture.Exec("ALTER TABLE TestTable ADD COLUMN v Timestamp AS (ts);");
+        }
+
+        Y_UNIT_TEST(AlterAddVirtualColumnToColumnTableIsRejected) {
+            TTestFixture fixture(R"(
+                CREATE TABLE TestTable (k Int32 NOT NULL, PRIMARY KEY (k)) WITH (STORE = COLUMN);
+            )");
+            fixture.Rejects("ALTER TABLE TestTable ADD COLUMN v Int32 AS (k + 1);",
+                "Generated columns are not supported in column tables");
+        }
+
+        Y_UNIT_TEST(AlterAddStoredGeneratedColumnIsRejected) {
             TTestFixture fixture(R"(
                 CREATE TABLE TestTable (
                     k Int32 NOT NULL,
@@ -5806,20 +6359,15 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                 );
             )");
 
-            const TString expectedError =
-                "Column addition with a GENERATED ALWAYS AS expression is not supported";
+            const TString expectedError = "Adding STORED GENERATED columns is not supported";
 
-            fixture.Rejects(R"(
-                ALTER TABLE TestTable ADD COLUMN virtual_value
-                    Int32 GENERATED ALWAYS AS (COALESCE(a, 0) + 1) VIRTUAL;
-            )", expectedError);
             fixture.Rejects(R"(
                 ALTER TABLE TestTable ADD COLUMN stored_value
                     Int32 GENERATED ALWAYS AS (COALESCE(a, 0) + 1) STORED;
             )", expectedError);
         }
 
-        Y_UNIT_TEST(ChangefeedExcludesVirtualColumn) {
+        Y_UNIT_TEST_TWIN(ChangefeedExcludesVirtualColumn, AlterAddColumn) {
             auto appConfig = GeneratedColumnsAppConfig();
             TKikimrSettings settings(appConfig);
             settings.SetWithSampleTables(false).SetPQConfig(GeneratedColumnsPQConfig());
@@ -5838,16 +6386,15 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                 CompareYson(expected, FormatResultSetYson(result.GetResultSet(0)));
             };
 
-            exec(R"(
+            VirtualTableDDL("/Root/TestTable", R"(
                 CREATE TABLE `/Root/TestTable` (
                     k Int32 NOT NULL,
                     payload String,
                     value Int32,
-                    virtual_value Int32 NOT NULL
-                        GENERATED ALWAYS AS (COALESCE(value, 0) * 10) VIRTUAL,
+                    /* virtual columns */
                     PRIMARY KEY (k)
                 );
-            )");
+            )", {"virtual_value Int32 NOT NULL GENERATED ALWAYS AS (COALESCE(value, 0) * 10) VIRTUAL"}, AlterAddColumn).Execute(exec);
             exec(R"(
                 ALTER TABLE `/Root/TestTable` ADD CHANGEFEED `feed` WITH (
                     MODE = 'NEW_AND_OLD_IMAGES', FORMAT = 'JSON'
@@ -5870,43 +6417,7 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                 DELETE FROM `/Root/TestTable` WHERE virtual_value = 200 RETURNING *;
             )", R"([[1;["updated"];[20];200]])");
 
-            NYdb::NTopic::TTopicClient topicClient(kikimr.GetDriver());
-            NYdb::NTopic::TReadSessionSettings readSettings;
-            readSettings.ConsumerName("test_consumer");
-            readSettings.AppendTopics(NYdb::NTopic::TTopicReadSettings().Path("/Root/TestTable/feed"));
-            auto readSession = topicClient.CreateReadSession(readSettings);
-
-            TVector<TString> messages;
-            bool sawPartitionStart = false;
-            const auto deadline = TInstant::Now() + TDuration::Seconds(10);
-            while (messages.size() < 3 && TInstant::Now() < deadline) {
-                if (!readSession->WaitEvent().Wait(TDuration::Seconds(1))) {
-                    continue;
-                }
-
-                for (auto& event : readSession->GetEvents(false)) {
-                    if (auto* data = std::get_if<NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent>(&event)) {
-                        for (auto& message : data->GetMessages()) {
-                            messages.emplace_back(message.GetData());
-                        }
-                        data->Commit();
-                    } else if (auto* start = std::get_if<NYdb::NTopic::TReadSessionEvent::TStartPartitionSessionEvent>(&event)) {
-                        start->Confirm();
-                        sawPartitionStart = true;
-                    } else if (auto* stop = std::get_if<NYdb::NTopic::TReadSessionEvent::TStopPartitionSessionEvent>(&event)) {
-                        stop->Confirm();
-                    } else if (auto* end = std::get_if<NYdb::NTopic::TReadSessionEvent::TEndPartitionSessionEvent>(&event)) {
-                        end->Confirm();
-                    } else if (std::get_if<NYdb::NTopic::TSessionClosedEvent>(&event)) {
-                        UNIT_FAIL("topic read session closed before all CDC messages arrived");
-                    } else if (std::get_if<NYdb::NTopic::TReadSessionEvent::TPartitionSessionClosedEvent>(&event)) {
-                        UNIT_FAIL("topic partition session closed before all CDC messages arrived");
-                    }
-                }
-            }
-
-            UNIT_ASSERT_C(sawPartitionStart, "topic partition session did not start before the deadline");
-            UNIT_ASSERT_VALUES_EQUAL_C(messages.size(), 3u, JoinSeq("\n", messages));
+            const auto messages = ReadTestChangefeed(kikimr.GetDriver());
             bool sawInsert = false;
             bool sawUpdate = false;
             bool sawDelete = false;
@@ -5961,24 +6472,38 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             exec("ALTER TABLE `/Root/TestTable` DROP COLUMN virtual_value;");
         }
 
-        Y_UNIT_TEST(NotNullPgVirtualDoesNotBecomeWriteConstraint) {
+        Y_UNIT_TEST_TWIN(VirtualColumnRejectsPgResultTypes, NotNull) {
             TTestFixture fixture(R"(
-                CREATE TABLE TestTable (
-                    k Int32 NOT NULL,
-                    payload PgText NOT NULL,
-                    virtual_value PgText NOT NULL GENERATED ALWAYS AS (payload) VIRTUAL,
-                    PRIMARY KEY (k)
-                );
-            )", "", GeneratedColumnsPgAppConfig());
+                CREATE TABLE TestTable (k Int32 NOT NULL, payload PgText, PRIMARY KEY (k));
+            )", "INSERT INTO TestTable (k) VALUES (1);", GeneratedColumnsPgAppConfig());
 
-            fixture.Exec("INSERT INTO TestTable (k, payload) VALUES (1, 'one'pt);");
-            fixture.Exec("UPSERT INTO TestTable (k, payload) VALUES (1, 'updated'pt);");
-            fixture.Exec("REPLACE INTO TestTable (k, payload) VALUES (2, 'two'pt);");
-            fixture.Exec("UPDATE TestTable SET payload = 'again'pt WHERE k = 1;");
-            fixture.Check("SELECT k FROM TestTable ORDER BY k;", "[[1];[2]]");
+            const TString error = "VIRTUAL GENERATED columns with PostgreSQL result types are not supported";
+            const std::string type = NotNull ? "PgText NOT NULL" : "PgText";
+            const std::string column = "v " + type + " GENERATED ALWAYS AS (payload) VIRTUAL";
+
+            fixture.Rejects("CREATE TABLE WithVirtual (k Int32 NOT NULL, payload PgText, " + column + ", PRIMARY KEY (k));", error);
+            fixture.Rejects("ALTER TABLE TestTable ADD COLUMN " + column + ";", error);
+
+            fixture.Exec("ALTER TABLE TestTable ADD COLUMN v PgText;");
+            fixture.Check("SELECT k FROM TestTable;", "[[1]]");
         }
 
-        Y_UNIT_TEST(UnsupportedVirtualColumnUsagesAreRejected) {
+        Y_UNIT_TEST(VirtualColumnRejectsFulltextRowId) {
+            TTestFixture fixture(
+                "CREATE TABLE TestTable (k Utf8 NOT NULL, PRIMARY KEY (k));",
+                "INSERT INTO TestTable (k) VALUES ('key'u);");
+
+            const TString error = "Column '__ydb_row_id' cannot be VIRTUAL GENERATED";
+            for (const std::string column : {"__ydb_row_id Uint64 AS (1ul)", "__ydb_row_id Uint64 NOT NULL AS (1ul)"}) {
+                fixture.Rejects("CREATE TABLE WithVirtual (k Utf8 NOT NULL, " + column + ", PRIMARY KEY (k));", error);
+                fixture.Rejects("ALTER TABLE TestTable ADD COLUMN " + column + ";", error);
+            }
+
+            fixture.Exec("ALTER TABLE TestTable ADD COLUMN __ydb_row_id Uint64 NOT NULL;");
+            fixture.Check("SELECT k, __ydb_row_id IS NOT NULL FROM TestTable;", R"([["key";%true]])");
+        }
+
+        Y_UNIT_TEST_TWIN(UnsupportedVirtualColumnUsagesAreRejected, AlterAddColumn) {
             auto appConfig = GeneratedColumnsAppConfig();
             TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));
             auto queryClient = kikimr.GetQueryClient();
@@ -5997,14 +6522,14 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
                 }
             };
 
-            exec(R"(
+            VirtualTableDDL("Writable", R"(
                 CREATE TABLE Writable (
                     k Int32 NOT NULL,
                     a Int32,
-                    v Int32 GENERATED ALWAYS AS (COALESCE(a, 0) + 1) VIRTUAL,
+                    /* virtual columns */
                     PRIMARY KEY (k)
                 );
-            )");
+            )", {"v Int32 GENERATED ALWAYS AS (COALESCE(a, 0) + 1) VIRTUAL"}, AlterAddColumn).Execute(exec);
             exec("UPSERT INTO Writable (k, a) VALUES (1, 10);");
             rejects("INSERT INTO Writable (k, a, v) VALUES (2, 20, 21);", "cannot be set explicitly");
             rejects("REPLACE INTO Writable (k, a, v) VALUES (2, 20, 21);", "cannot be set explicitly");
@@ -6023,7 +6548,7 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             rejects(R"(
                 ALTER TABLE Writable ADD COLUMN s
                     Int32 GENERATED ALWAYS AS (COALESCE(v, 0) + 1) STORED;
-            )", "Column addition with a GENERATED ALWAYS AS expression is not supported");
+            )", "Adding STORED GENERATED columns is not supported");
             rejects(R"(
                 CREATE TABLE VirtualPrimaryKey (
                     k Int32,

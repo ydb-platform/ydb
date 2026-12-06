@@ -185,6 +185,8 @@ public:
     {}
 
     bool PrepareRegistration() override;
+    void TrackPendingMetadata(const TLogoBlobID& id) override;
+    void ReleasePendingMetadata(const IPageCacheRestartState* restartState, TPageCacheEventSender send) override;
     void CaptureForRestart(THolder<IPageCacheRestartState>& restartState) const override;
     void CaptureForRestart(
         const NTable::TPartStore& partStore, THolder<IPageCacheLoadedCollections>& loaded) const override;
@@ -226,5 +228,6 @@ private:
         TPageCacheEventSender send);
 
     THolder<TPrivatePageCache>& Cache_;
+    THashSet<TLogoBlobID> PendingMetadataCollections;
 };
 }}

@@ -257,8 +257,9 @@ namespace NOps {
 
                 if (!ReadsLeft) {
                     TPartView partView = Loader->Result();
+                    Loader.reset();
                     Send(Owner, new TEvPrivate::TEvPartLoaded(std::move(partView)));
-                    return PassAway();
+                    // The parent releases this loader after acquiring its own collection ownership
                 }
             }
 
@@ -273,7 +274,11 @@ namespace NOps {
 
             void HandlePageCacheResult(TAutoPtr<NActors::IEventHandle>& ev) {
                 const ui32 etype = ev->GetTypeRewrite();
-                if (PageCacheProtocol.EventKind(etype) != EPageCacheEvent::Result) {
+                const auto kind = PageCacheProtocol.EventKind(etype);
+                if (kind == EPageCacheEvent::Updated) {
+                    return;
+                }
+                if (kind != EPageCacheEvent::Result) {
                     STFUNC_STRICT_UNHANDLED_MSG_HANDLER;
                     return;
                 }
@@ -664,7 +669,6 @@ namespace NOps {
             auto* msg = ev->Get();
 
             const auto label = msg->Part->Label;
-            ColdPartLoaders.erase(label);
 
             auto& partView = ColdPartLoaded[label];
             partView = std::move(msg->Part);
@@ -673,6 +677,22 @@ namespace NOps {
             Y_ENSURE(partStore);
 
             Cache->AddCold(partView);
+
+            const auto retainMetadata = [&](const auto& collection) {
+                if (auto request =
+                        Cache->Protocol().MakeSharedMetadataRequest(Args.ReadPrio, collection)) {
+                    Send(MakeSharedPageCacheId(), std::move(request));
+                }
+            };
+            for (ui32 slot : xrange(partStore->GetPageCollectionCount())) {
+                retainMetadata(partStore->GetPageCollectionRef(slot));
+            }
+            if (const auto& pseudo = partStore->GetPseudoPageCollectionRef()) {
+                retainMetadata(pseudo);
+            }
+            // Enqueue our ownership requests before the loader unregisters from the same local cache
+            Send(ev->Sender, new TEvents::TEvPoison());
+            ColdPartLoaders.erase(label);
 
             if (MayProgress()) {
                 Spent->Alter(true /* resource available again */);
@@ -703,6 +723,10 @@ namespace NOps {
             }
             auto& event = *ev->GetBase();
             const auto msg = Cache->Protocol().ReadResult(event);
+            if (msg.Kind == EPageCacheResultKind::SharedMetadata) {
+                Y_ENSURE(!msg.PageCount);
+                return;
+            }
 
             auto lvl = msg.Status ? ELnLev::Error : ELnLev::Debug;
 

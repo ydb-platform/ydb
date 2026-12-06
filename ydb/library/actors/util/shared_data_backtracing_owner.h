@@ -83,10 +83,6 @@ public:
         delete this;
     }
 
-    IOwner* GetRealOwner() const {
-        return RealOwner;
-    }
-
     void PrintBackTrace() {
         Cerr << "Deallocate TSharedData with info# " << Info << Endl;
         BackTrace.PrintTo(Cerr);

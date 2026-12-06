@@ -9,19 +9,28 @@ namespace NTable {
 
     struct TPageCollectionComponents {
         TIntrusiveConstPtr<NPageCollection::IPageCollection> MakePageCollection(bool outer) const {
-            if (outer) {
-                return MakeIntrusiveConst<NPageCollection::TOuterPageCollection>(LargeGlobId, TSharedData(RawMeta));
+            if (SharedCollection) {
+                return SharedCollection;
             }
-            return MakeIntrusiveConst<NPageCollection::TPageCollection>(LargeGlobId, TSharedData(RawMeta));
+            if (outer) {
+                return MakeIntrusiveConst<NPageCollection::TOuterPageCollection>(
+                    LargeGlobId, TSharedData(RawMeta));
+            }
+            return MakeIntrusiveConst<NPageCollection::TPageCollection>(
+                LargeGlobId, TSharedData(RawMeta));
+        }
+
+        const TSharedData& GetRawMeta() const noexcept {
+            return SharedCollection ? SharedCollection->GetMetadataBuffer() : RawMeta;
         }
 
         // fully identified by this LargeGlobId
         NPageCollection::TLargeGlobId LargeGlobId;
-        // raw serialized meta blob (parsed by StageParseMeta)
         TSharedData RawMeta;
         // Optional pre-populated pages (compaction path only)
         TVector<NPageCollection::TLoadedPage> RegularPages;
         TVector<NPageCollection::TLoadedPage> StickyPages;
+        TIntrusiveConstPtr<NPageCollection::IPageCollection> SharedCollection;
     };
 
     struct TPartComponents {

@@ -2317,6 +2317,19 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         fixture.Rejects(pragma + "SELECT a + b FROM TestTable;", "Integral type implicit bitcast");
     }
 
+    Y_UNIT_TEST_TWIN(GeneratedIdentitySortAcceptsIntegralItems, Stored) {
+        TTestFixture fixture(WithGeneratedColumnMode(R"(
+            CREATE TABLE TestTable (
+                k Int32 NOT NULL, u Uint64 NOT NULL,
+                smallest Int32 GENERATED ALWAYS AS (ListHead(ListSort(AsList(k, 0)))) {mode},
+                largest Uint64 GENERATED ALWAYS AS (ListHead(ListTopSortDesc(AsList(u, 1ul), 1ul))) {mode},
+                PRIMARY KEY (k)
+            );
+        )", Stored), "INSERT INTO TestTable (k, u) VALUES (-2, 0ul), (0, 1ul), (4, 9ul);");
+        fixture.Check("SELECT k, smallest, largest FROM TestTable ORDER BY k;",
+            "[[-2;[-2];[1u]];[0;[0];[1u]];[4;[0];[9u]]]");
+    }
+
     Y_UNIT_TEST_TWIN(GeneratedSortWithUnspecifiedTieOrderRejected, Stored) {
         CheckGeneratedExpressionsRejected({
             {"ListHead(ListSort(AsList(k, k + 4), ($x) -> ($x % 2)))", "unspecified tie order"},

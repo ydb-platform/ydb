@@ -1,3 +1,4 @@
+#include <ydb/core/kqp/provider/generated_columns/default_column.h>
 #include <ydb/core/kqp/provider/generated_columns/generated_column.h>
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -168,6 +169,24 @@ Y_UNIT_TEST_SUITE(GeneratedColumnCompiler) {
         UNIT_ASSERT_VALUES_EQUAL(stored->size(), 1);
         UNIT_ASSERT(stored->front().Lambda->Tail().IsList());
         UNIT_ASSERT_VALUES_EQUAL(stored->front().Lambda->Tail().ChildrenSize(), 2);
+    }
+
+    Y_UNIT_TEST_F(StoredDefaultRequiresOneOuterProjection, TFixture) {
+        const TVector<TString> names = {"score"};
+        const TVector<TString> tuple = {"AsTuple(1, 2)"};
+        const auto stored = CompileStoredDefaultExprs(tuple, names, Ctx, Sql);
+        UNIT_ASSERT_C(stored, Ctx.IssueManager.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(stored->size(), 1);
+        UNIT_ASSERT(stored->front()->Tail().IsList());
+        UNIT_ASSERT_VALUES_EQUAL(stored->front()->Tail().ChildrenSize(), 2);
+
+        for (const TString& body : {TString("1, 2"), TString("* FROM (SELECT 1 AS n) AS nested")}) {
+            TExprContext ctx;
+            const TVector<TString> expressions = {body};
+            UNIT_ASSERT_C(!CompileStoredDefaultExprs(expressions, names, ctx, Sql), body);
+            UNIT_ASSERT_STRING_CONTAINS_C(ctx.IssueManager.GetIssues().ToString(),
+                "DEFAULT expression of column score must have exactly one scalar projection", body);
+        }
     }
 }
 

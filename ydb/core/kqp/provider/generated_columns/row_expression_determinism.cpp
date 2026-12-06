@@ -232,7 +232,7 @@ ECollectionObservation ObserveChild(const TExprNode& node, size_t index, ECollec
     return ECollectionObservation::Values;
 }
 
-bool IsIdentityStringSort(const TExprNode& sort) {
+bool IsSortByExactValue(const TExprNode& sort) {
     const auto& key = sort.Tail();
     if (!IsIdentityLambda(key) || !key.GetTypeAnn()) {
         return false;
@@ -242,7 +242,7 @@ bool IsIdentityStringSort(const TExprNode& sort) {
         return false;
     }
     const auto slot = type->Cast<TDataExprType>()->GetSlot();
-    return slot == EDataSlot::String || slot == EDataSlot::Utf8;
+    return IsDataTypeIntegral(slot) || slot == EDataSlot::String || slot == EDataSlot::Utf8;
 }
 
 TStringBuf UnsupportedResolvedOperation(const TExprNode& node) {
@@ -251,7 +251,7 @@ TStringBuf UnsupportedResolvedOperation(const TExprNode& node) {
         return {};
     }
 
-    if (node.IsCallable({"Sort", "TopSort"}) && !IsIdentityStringSort(node)) {
+    if (node.IsCallable({"Sort", "TopSort"}) && !IsSortByExactValue(node)) {
         // Equal keys can select different rows when a sort is combined with a limit.
         return "sort with unspecified tie order";
     }

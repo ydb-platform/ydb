@@ -457,16 +457,25 @@ TExprNode::TPtr CompileStoredProjection(const TString& sqlText, const TDiagnosti
     TExprContext& ctx, const TColumnExpressionSql& sql)
 {
     auto graph = NColumnExpression::CompileSql(sqlText, ctx, sql, nullptr);
-    if (graph) {
-        const auto projection = FindNode(graph, [](const TExprNode::TPtr& node) {
-            return node->IsCallable("SqlProjectItem");
-        });
-        if (projection && projection->ChildrenSize() >= 3 && projection->Child(2)->IsLambda()
-            && projection->Child(2)->Head().ChildrenSize() == 1) {
-            return projection->ChildPtr(2);
+    if (!graph) {
+        ctx.AddError(TIssue(diagnostics.CompileFailure));
+        return nullptr;
+    }
+
+    // The SELECT envelope translates to PersistableRepr(SqlProject(input, items)).
+    // Only its direct items define the output columns; a single item may itself return a tuple.
+    if (graph->IsCallable("PersistableRepr") && graph->ChildrenSize() == 1) {
+        const auto& project = graph->Head();
+        if (project.IsCallable({"SqlProject", "OrderedSqlProject"}) && project.ChildrenSize() == 2
+            && project.Tail().IsList() && project.Tail().ChildrenSize() == 1) {
+            const auto& item = project.Tail().Head();
+            if (item.IsCallable("SqlProjectItem") && item.ChildrenSize() >= 3
+                && item.Child(2)->IsLambda() && item.Child(2)->Head().ChildrenSize() == 1) {
+                return item.ChildPtr(2);
+            }
         }
     }
-    ctx.AddError(TIssue(diagnostics.CompileFailure));
+    ctx.AddError(TIssue(ctx.GetPosition(graph->Pos()), TStringBuilder() << diagnostics.Subject << " must have exactly one scalar projection"));
     return nullptr;
 }
 

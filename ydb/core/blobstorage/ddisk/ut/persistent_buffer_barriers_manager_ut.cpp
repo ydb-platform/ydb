@@ -1170,13 +1170,23 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
     Y_UNIT_TEST(UncompactAcceptsMaxLengthLeb128Delta) {
         auto mgr = MakeManager();
         auto header = MakeCompactEraseHeader(1);
-        // delta = 2^63 - 1 is the largest delta that fits: nine bytes, the last one without continuation bit.
+        // delta = 2^63 - 1 is the largest nine-byte delta, the last byte without continuation bit.
         ui8* p = header.CompactLsns + sizeof(ui64);
         memset(p, 0xFF, 8);
         p[8] = 0x7F;
-        const auto lsns = mgr.Uncompact(header.CompactLsns, true);
+        auto lsns = mgr.Uncompact(header.CompactLsns, true);
         UNIT_ASSERT(lsns.has_value());
-        const std::vector<ui64> expected = {1, 1 + (Max<ui64>() >> 1)};
+        std::vector<ui64> expected = {1, 1 + (Max<ui64>() >> 1)};
+        UNIT_ASSERT_VALUES_EQUAL(*lsns, expected);
+
+        // delta = 2^63 takes ten bytes: the tenth byte, at shift 63, may carry payload 1.
+        header = MakeCompactEraseHeader(1);
+        p = header.CompactLsns + sizeof(ui64);
+        memset(p, 0x80, 9);
+        p[9] = 0x01;
+        lsns = mgr.Uncompact(header.CompactLsns, true);
+        UNIT_ASSERT(lsns.has_value());
+        expected = {1, 1 + (ui64(1) << 63)};
         UNIT_ASSERT_VALUES_EQUAL(*lsns, expected);
     }
 

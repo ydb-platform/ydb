@@ -60,46 +60,91 @@ class BuildProfilesTest(unittest.TestCase):
             (['-DDEFAULT_ALLOCATOR=SYSTEM'], ['-DDEFAULT_ALLOCATOR=SYSTEM']),
             (['-D', 'DEFAULT_ALLOCATOR=SYSTEM'], ['-DDEFAULT_ALLOCATOR=SYSTEM']),
             (['-D', 'DEFAULT_ALLOCATOR'], ['-DDEFAULT_ALLOCATOR']),
-            (['-DDEFAULT_ALLOCATOR=SYSTEM', '-DDEFAULT_ALLOCATOR=MIM'],
-             ['-DDEFAULT_ALLOCATOR=SYSTEM', '-DDEFAULT_ALLOCATOR=MIM']),
+            (
+                ['-DDEFAULT_ALLOCATOR=SYSTEM', '-DDEFAULT_ALLOCATOR=MIM'],
+                ['-DDEFAULT_ALLOCATOR=SYSTEM', '-DDEFAULT_ALLOCATOR=MIM'],
+            ),
         ]:
             with self.subTest(overrides=overrides):
                 self.assertEqual(
-                    shlex.split(build_profiles.portable_reproduction_args(
-                        overrides + ['-DOTHER_TOKEN=secret', '--test-env=TOKEN=secret'], profile)),
+                    shlex.split(
+                        build_profiles.portable_reproduction_args(
+                            overrides + ['-DOTHER_TOKEN=secret', '--test-env=TOKEN=secret'], profile
+                        )
+                    ),
                     profile + expected,
                 )
 
     def test_reproduction_definition_forms_and_order(self):
-        args = ['-DHARDENING=yes', '-D', 'HARDENING=no',
-                '-D', 'CFLAGS=-one -two', '-DCFLAGS=-three',
-                '-D', 'DEBUGINFO_LINES_ONLY', '-D', 'SECRET=hidden']
-        self.assertEqual(shlex.split(build_profiles.portable_reproduction_args(args)),
-                         ['-DHARDENING=yes', '-DHARDENING=no', '-DCFLAGS=-one -two',
-                          '-DCFLAGS=-three', '-DDEBUGINFO_LINES_ONLY'])
+        args = [
+            '-DHARDENING=yes',
+            '-D',
+            'HARDENING=no',
+            '-D',
+            'CFLAGS=-one -two',
+            '-DCFLAGS=-three',
+            '-D',
+            'DEBUGINFO_LINES_ONLY',
+            '-D',
+            'SECRET=hidden',
+        ]
+        self.assertEqual(
+            shlex.split(build_profiles.portable_reproduction_args(args)),
+            ['-DHARDENING=yes', '-DHARDENING=no', '-DCFLAGS=-one -two', '-DCFLAGS=-three', '-DDEBUGINFO_LINES_ONLY'],
+        )
         self.assertEqual(build_profiles.portable_reproduction_args(['-D']), '')
 
     def test_reproduction_value_option_forms(self):
-        args = ['--build=release', '--build', 'debug', '--sanitize=address',
-                '--sanitize', 'thread', '--thinlto', '--no-thinlto']
+        args = [
+            '--build=release',
+            '--build',
+            'debug',
+            '--sanitize=address',
+            '--sanitize',
+            'thread',
+            '--thinlto',
+            '--no-thinlto',
+        ]
         self.assertEqual(shlex.split(build_profiles.portable_reproduction_args(args)), args)
 
     def test_public_reproduction_excludes_environment_and_filters(self):
-        args = ['--test-env', 'TOKEN=secret', '--test-env=OTHER=secret',
-                '--test-filter', 'Suite::*', '-FCase::*', '--test-filter=Other::*',
-                '-DSECRET=secret', '--build', 'release', '--sanitize=address', '-DHARDENING=no']
-        self.assertEqual(shlex.split(build_profiles.portable_reproduction_args(args)),
-                         ['--build', 'release', '--sanitize=address', '-DHARDENING=no'])
+        args = [
+            '--test-env',
+            'TOKEN=secret',
+            '--test-env=OTHER=secret',
+            '--test-filter',
+            'Suite::*',
+            '-FCase::*',
+            '--test-filter=Other::*',
+            '-DSECRET=secret',
+            '--build',
+            'release',
+            '--sanitize=address',
+            '-DHARDENING=no',
+        ]
+        self.assertEqual(
+            shlex.split(build_profiles.portable_reproduction_args(args)),
+            ['--build', 'release', '--sanitize=address', '-DHARDENING=no'],
+        )
 
     def test_workflow_profiles_resolve_through_cli(self):
-        names = ('release', 'ci-tests', 'ci-tests-asan', 'ci-tests-tsan', 'ci-tests-msan',
-                 'dev-cache-warm-debug', 'dev-cache-warm-relwithdebinfo')
+        names = (
+            'release',
+            'ci-tests',
+            'ci-tests-asan',
+            'ci-tests-tsan',
+            'ci-tests-msan',
+            'dev-cache-warm-debug',
+            'dev-cache-warm-relwithdebinfo',
+        )
         for name in names:
             with self.subTest(name=name):
                 output = Path(self.tmp.name) / name
                 build_profiles.main([name, "--ci-only", "--output-dir", str(output), "--", "-DCFLAGS=-a -b"])
-                self.assertEqual((output / 'args').read_text().splitlines(),
-                                 list(build_profiles.get_profile(name)['args']) + ['-DCFLAGS=-a -b'])
+                self.assertEqual(
+                    (output / 'args').read_text().splitlines(),
+                    list(build_profiles.get_profile(name)['args']) + ['-DCFLAGS=-a -b'],
+                )
 
 
 if __name__ == '__main__':

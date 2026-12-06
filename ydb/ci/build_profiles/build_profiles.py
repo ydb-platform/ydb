@@ -12,6 +12,7 @@ from typing import Sequence, TypedDict
 
 PROFILE_PATH = Path("ydb/ci/build_profiles/build_profiles.py")
 
+
 class BuildProfile(TypedDict):
     args: tuple[str, ...]
     github_ci_name: str
@@ -110,8 +111,10 @@ def resolve_build(
         raise ValueError(f"Unknown build profile: {name}")
     # Older revisions return the argument tuple directly.
     profile_args = profile["args"] if isinstance(profile, dict) else profile
-    if not isinstance(profile_args, (tuple, list)) or not profile_args or any(
-        not isinstance(arg, str) or not arg or any(c in arg for c in "\n\r\0") for arg in profile_args
+    if (
+        not isinstance(profile_args, (tuple, list))
+        or not profile_args
+        or any(not isinstance(arg, str) or not arg or any(c in arg for c in "\n\r\0") for arg in profile_args)
     ):
         raise ValueError(f"Invalid argument list for profile {name!r}")
     args = [*profile_args, *extra_args]
@@ -159,7 +162,7 @@ def portable_reproduction_args(args: Sequence[str], profile_args: Sequence[str] 
             continue
         if arg in value_options:
             if index + 1 < len(args):
-                result.extend(args[index:index + 2])
+                result.extend(args[index : index + 2])
             index += 2
             continue
         if arg in {"--thinlto", "--no-thinlto"} or any(arg.startswith(opt + "=") for opt in value_options):
@@ -190,7 +193,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     extra_args: list[str] = []
     if "--" in argv:
         separator = argv.index("--")
-        argv, extra_args = argv[:separator], argv[separator + 1:]
+        argv, extra_args = argv[:separator], argv[separator + 1 :]
     options = parser.parse_args(argv)
     try:
         profile = resolve_build(

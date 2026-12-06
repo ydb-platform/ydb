@@ -19,7 +19,7 @@
 namespace NKikimr::NColumnShard {
 
 void TColumnShard::Handle(TEvDataShard::TEvKqpScan::TPtr& ev, const TActorContext& ctx) {
-    auto& record = ev->Get()->Record;
+    const auto& record = ev->Get()->Record;
     ui64 txId = record.GetTxId();
     const auto& scanId = record.GetScanId();
     const auto pathId = TSchemeShardLocalPathId::FromProto(record);
@@ -31,10 +31,6 @@ void TColumnShard::Handle(TEvDataShard::TEvKqpScan::TPtr& ev, const TActorContex
         readVersion = *readOnlyCopySnapshot;
     } else if (readVersion.IsZero()) {
         readVersion = SnapshotOrdering.GetDefaultReadSnapshot(*ProgressTxController);
-        // Keep the chosen snapshot on the request so a scan released by the gate cannot pick a newer one.
-        auto* snapshot = record.MutableSnapshot();
-        snapshot->SetStep(readVersion.GetPlanStep());
-        snapshot->SetTxId(readVersion.GetTxId());
     }
     const auto maxReadVersion = SnapshotOrdering.GetMaxAllowedScanSnapshot(*ProgressTxController);
 

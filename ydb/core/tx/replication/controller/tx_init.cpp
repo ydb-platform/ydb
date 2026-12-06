@@ -5,6 +5,8 @@
 
 #include <ydb/core/tx/replication/controller/protos/schema_barrier.pb.h>
 
+#include <util/string/split.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
@@ -95,6 +97,67 @@ class TController::TTxInit: public TTxBase {
         return true;
     }
 
+    bool LoadSchemaSync(NIceDb::TNiceDb& db) {
+        auto rowset = db.Table<Schema::SchemaSync>().Select();
+        if (!rowset.IsReady()) {
+            return false;
+        }
+
+        while (!rowset.EndOfSet()) {
+            const auto rid = rowset.GetValue<Schema::SchemaSync::ReplicationId>();
+            auto replication = Self->Find(rid);
+            Y_VERIFY_S(replication, "Unknown replication: " << rid);
+
+            auto& state = replication->GetSchemaSync();
+            if (rowset.HaveValue<Schema::SchemaSync::Version>()) {
+                state.Version = rowset.GetValue<Schema::SchemaSync::Version>();
+            }
+            state.LastRoundTime = TInstant::MicroSeconds(rowset.GetValueOrDefault<Schema::SchemaSync::LastRoundTime>(0));
+            state.LastWalkTime = TInstant::MicroSeconds(rowset.GetValueOrDefault<Schema::SchemaSync::LastWalkTime>(0));
+            state.InitialRoundDone = rowset.GetValueOrDefault<Schema::SchemaSync::InitialRoundDone>(false);
+            state.RoundIssue = rowset.GetValue<Schema::SchemaSync::RoundIssue>();
+            state.NextObjectId = rowset.GetValueOrDefault<Schema::SchemaSync::NextObjectId>(1);
+
+            if (!rowset.Next()) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    bool LoadSchemaObjects(NIceDb::TNiceDb& db) {
+        auto rowset = db.Table<Schema::SchemaObjects>().Select();
+        if (!rowset.IsReady()) {
+            return false;
+        }
+
+        while (!rowset.EndOfSet()) {
+            const auto rid = rowset.GetValue<Schema::SchemaObjects::ReplicationId>();
+            auto replication = Self->Find(rid);
+            Y_VERIFY_S(replication, "Unknown replication: " << rid);
+
+            TSchemaObject object;
+            object.Id = rowset.GetValue<Schema::SchemaObjects::Id>();
+            object.SrcPath = rowset.GetValue<Schema::SchemaObjects::SrcPath>();
+            object.DstPath = rowset.GetValue<Schema::SchemaObjects::DstPath>();
+            object.SrcIdentity = rowset.GetValue<Schema::SchemaObjects::SrcIdentity>();
+            object.State = rowset.GetValue<Schema::SchemaObjects::State>();
+            object.TargetId = rowset.GetValueOrDefault<Schema::SchemaObjects::TargetId>(0);
+            object.MissingCount = rowset.GetValueOrDefault<Schema::SchemaObjects::MissingCount>(0);
+            object.Issue = rowset.GetValue<Schema::SchemaObjects::Issue>();
+            StringSplitter(rowset.GetValueOrDefault<Schema::SchemaObjects::NotReplicatedIndexes>(TString()))
+                .Split('/').SkipEmpty().Collect(&object.NotReplicatedIndexes);
+            replication->GetSchemaSync().Objects[object.Id] = std::move(object);
+
+            if (!rowset.Next()) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     bool LoadTargets(NIceDb::TNiceDb& db) {
         auto rowset = db.Table<Schema::Targets>().Select();
         if (!rowset.IsReady()) {
@@ -153,6 +216,9 @@ class TController::TTxInit: public TTxBase {
 
             if (workerSetComplete) {
                 Self->CompleteWorkerSets.insert({rid, tid});
+            }
+            if (rowset.HaveValue<Schema::Targets::HeldError>()) {
+                replication->HoldTarget(tid, rowset.GetValue<Schema::Targets::HeldError>());
             }
             const auto barrierPhase = rowset.GetValueOrDefault<Schema::Targets::SchemaBarrierPhase>(0);
             if (barrierPhase) {
@@ -385,6 +451,8 @@ class TController::TTxInit: public TTxBase {
         Self->Reset();
         return LoadSysParams(db)
             && LoadReplications(db)
+            && LoadSchemaSync(db)
+            && LoadSchemaObjects(db)
             && LoadTargets(db)
             && LoadSrcStreams(db)
             && LoadTxIds(db)
@@ -393,7 +461,23 @@ class TController::TTxInit: public TTxBase {
             && LoadSchemaBarrierWorkers(db)
             && LoadIndexBuildWorkers(db)
             && LoadProcessedSourceOffsets(db)
-            && ForgetTransitionsOfLoadedWorkers(db);
+            && ForgetTransitionsOfLoadedWorkers(db)
+            && MarkCatalogTargetsLate();
+    }
+
+    // Whether a catalog target joined late is not persisted: after a restart none of them hides the lag until it reports.
+    bool MarkCatalogTargetsLate() {
+        for (const auto& [_, replication] : Self->Replications) {
+            if (!IsSchemaSync(replication->GetConfig())) {
+                continue;
+            }
+            for (const auto& [_, object] : replication->GetSchemaSync().Objects) {
+                for (const auto tid : Self->CollectSchemaObjectTargets(*replication, object)) {
+                    replication->MarkLateTarget(tid);
+                }
+            }
+        }
+        return true;
     }
 
     inline bool Load(NTable::TDatabase& toughDb) {

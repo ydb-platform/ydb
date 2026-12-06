@@ -196,7 +196,7 @@ public:
 
         Self->AdvanceVerifyingSchemaBarriers(db);
 
-        if (AnyOf(Self->SchemaBarriers, [this](const auto& item) {
+        if (!Self->AbandonedSchemaTargetFlushes.empty() || AnyOf(Self->SchemaBarriers, [this](const auto& item) {
             return Self->BlocksGlobalCommit(item.second);
         })) {
             return true; // global consistency is temporarily degraded
@@ -353,7 +353,7 @@ public:
             return true;
         }
 
-        if (AnyOf(Self->SchemaBarriers, [this](const auto& item) {
+        if (!Self->AbandonedSchemaTargetFlushes.empty() || AnyOf(Self->SchemaBarriers, [this](const auto& item) {
             return Self->BlocksGlobalCommit(item.second);
         })) {
             return true;
@@ -431,6 +431,19 @@ void TController::Handle(TEvTxUserProxy::TEvProposeTransactionStatus::TPtr& ev, 
         return;
     }
 
+    if (AbandonedSchemaTargetFlushes.erase(ev->Cookie)) {
+        // Its barrier is gone: the queued flushes and the global commit wait for this result only.
+        if (!CommittingTxId) {
+            for (const auto& [key, barrier] : SchemaBarriers) {
+                if (barrier.Phase == ESchemaBarrierPhase::FlushingTarget) {
+                    StartSchemaChangeTargetFlush(key, ctx);
+                }
+            }
+        }
+        RunTxHeartbeat(ctx);
+        return;
+    }
+
     if (auto flush = SchemaTargetFlushes.find(ev->Cookie); flush != SchemaTargetFlushes.end()) {
         const auto key = flush->second;
         const auto status = static_cast<TEvTxUserProxy::TEvProposeTransactionStatus::EStatus>(
@@ -454,6 +467,8 @@ void TController::Handle(TEvTxUserProxy::TEvProposeTransactionStatus::TPtr& ev, 
             {
                 ctx.Send(MakeTxProxyID(),
                     MakeCommitProposal(ev->Cookie, {target->GetDstPath()}).Release(), 0, ev->Cookie);
+            } else {
+                SchemaTargetFlushes.erase(flush);
             }
         }
         return;

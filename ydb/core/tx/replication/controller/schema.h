@@ -1,6 +1,7 @@
 #pragma once
 
 #include "replication.h"
+#include "schema_sync.h"
 
 #include <ydb/core/tablet_flat/flat_cxx_database.h>
 
@@ -101,6 +102,8 @@ struct TControllerSchema: NIceDb::Schema {
         };
         struct IndexBuild: Column<20, NScheme::NTypeIds::String> {};
         struct SrcIsImpl: Column<21, NScheme::NTypeIds::Bool> {};
+        // Set while a schema-sync round has to decide on this worker error.
+        struct HeldError: Column<22, NScheme::NTypeIds::Utf8> {};
 
         using TKey = TableKey<ReplicationId, Id>;
         using TColumns = TableColumns<
@@ -124,7 +127,8 @@ struct TControllerSchema: NIceDb::Schema {
             PendingDstPathOwnerId,
             PendingDstPathLocalId,
             IndexBuild,
-            SrcIsImpl
+            SrcIsImpl,
+            HeldError
         >;
     };
 
@@ -209,6 +213,36 @@ struct TControllerSchema: NIceDb::Schema {
         using TColumns = TableColumns<ReplicationId, TargetId, WorkerId>;
     };
 
+    struct SchemaObjects: Table<12> {
+        struct ReplicationId: Column<1, NScheme::NTypeIds::Uint64> {};
+        struct Id: Column<2, NScheme::NTypeIds::Uint64> {};
+        struct SrcPath: Column<3, NScheme::NTypeIds::Utf8> {};
+        struct DstPath: Column<4, NScheme::NTypeIds::Utf8> {};
+        struct SrcIdentity: Column<5, NScheme::NTypeIds::String> {};
+        struct State: Column<6, NScheme::NTypeIds::Uint8> { using Type = ESchemaObjectState; };
+        struct TargetId: Column<7, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; };
+        struct MissingCount: Column<8, NScheme::NTypeIds::Uint32> { static constexpr ui32 Default = 0; };
+        struct Issue: Column<9, NScheme::NTypeIds::Utf8> {};
+        struct NotReplicatedIndexes: Column<10, NScheme::NTypeIds::Utf8> {}; // index names joined by '/'
+
+        using TKey = TableKey<ReplicationId, Id>;
+        using TColumns = TableColumns<ReplicationId, Id, SrcPath, DstPath, SrcIdentity, State, TargetId, MissingCount, Issue,
+            NotReplicatedIndexes>;
+    };
+
+    struct SchemaSync: Table<13> {
+        struct ReplicationId: Column<1, NScheme::NTypeIds::Uint64> {};
+        struct Version: Column<2, NScheme::NTypeIds::Uint64> {}; // absent = unknown
+        struct LastRoundTime: Column<3, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; };
+        struct LastWalkTime: Column<4, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; };
+        struct InitialRoundDone: Column<5, NScheme::NTypeIds::Bool> { static constexpr bool Default = false; };
+        struct RoundIssue: Column<6, NScheme::NTypeIds::Utf8> {};
+        struct NextObjectId: Column<7, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 1; };
+
+        using TKey = TableKey<ReplicationId>;
+        using TColumns = TableColumns<ReplicationId, Version, LastRoundTime, LastWalkTime, InitialRoundDone, RoundIssue, NextObjectId>;
+    };
+
     using TTables = SchemaTables<
         SysParams,
         Replications,
@@ -219,7 +253,9 @@ struct TControllerSchema: NIceDb::Schema {
         SchemaBarrierWorkers,
         IndexBuildWorkers,
         ProcessedSourceOffsets,
-        CompletedSplitMergeWorkers
+        CompletedSplitMergeWorkers,
+        SchemaObjects,
+        SchemaSync
     >;
 
 }; // TControllerSchema

@@ -35,6 +35,55 @@ def test_invalid_static_node_pile_at_startup(tmp_path, pile_name, error):
     assert "hosts[].location.bridge_pile_name" in result.stderr
 
 
+@pytest.fixture
+def startup_bridge_failover(tmp_path):
+    # Omit the static node's pile so MainRun fails before distconf starts.
+    config = KikimrConfigGenerator(nodes=1, bridge_config={"piles": [{"name": "a"}, {"name": "b"}]})
+    config.write_proto_configs(tmp_path)
+    attempt_file = tmp_path / "failover-attempt"
+
+    def run(overrides=None):
+        options = {
+            "bridge-failover-pile": "a",
+            "bridge-failover-new-primary": "b",
+            "bridge-failover-expected-generation": "42",
+            "bridge-failover-attempt-file": str(attempt_file),
+        }
+        options.update(overrides or {})
+        return subprocess.run(
+            [config.get_binary_path(0), "server", "--node=1", "--yaml-config", str(tmp_path / "config.yaml")]
+            + [f"--{name}={value}" for name, value in options.items() if value is not None],
+            capture_output=True, text=True, timeout=60, cwd=tmp_path,
+        )
+
+    return run, attempt_file
+
+
+@pytest.mark.parametrize("overrides, error", [
+    ({"bridge-failover-attempt-file": None}, "Specify --bridge-failover-pile"),
+    ({"bridge-failover-new-primary": "a"}, "The failed pile and the new primary must differ"),
+    ({"node-broker-port": "1234"}, "Startup bridge failover requires a static storage node"),
+    ({"bridge-failover-expected-generation": "-1"}, "Invalid --bridge-failover-expected-generation"),
+    ({"bridge-failover-attempt-file": "relative"}, "--bridge-failover-attempt-file requires an absolute path"),
+])
+def test_invalid_startup_bridge_failover_options(startup_bridge_failover, overrides, error):
+    run, attempt_file = startup_bridge_failover
+    result = run(overrides)
+    assert result.returncode == 1, result.stderr
+    assert error in result.stderr
+    assert not attempt_file.exists()
+
+
+def test_startup_bridge_failover_attempt_file_prevents_replay(startup_bridge_failover):
+    run, attempt_file = startup_bridge_failover
+    for restarting in (False, True):
+        result = run()
+        assert result.returncode == 1, result.stderr
+        assert "Bridge pile is missing for node 1" in result.stderr
+        assert attempt_file.is_file()
+        assert ("Startup bridge failover skipped. Attempt file already exists" in result.stderr) == restarting
+
+
 @pytest.mark.parametrize("first_status", [None, StatusIds.UNAVAILABLE, StatusIds.INTERNAL_ERROR])
 def test_failover_aborted_requires_ambiguous_write(first_status):
     client, survivor = Mock(), Mock()

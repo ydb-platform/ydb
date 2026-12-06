@@ -51,6 +51,7 @@
 #include <util/system/sanitizers.h>
 
 #include <fmt/format.h>
+#include <google/protobuf/text_format.h>
 
 namespace NKikimr {
 namespace NKqp {
@@ -297,6 +298,91 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         }
     }
 
+    Y_UNIT_TEST_TWIN(AlterMultiColumnStatisticsColumnDependencies, ColumnTable) {
+        NKikimrConfig::TFeatureFlags featureFlags;
+        featureFlags.SetEnableColumnStatistics(true);
+        TKikimrRunner kikimr(featureFlags);
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+
+        const auto execute = [&](const TString& query, TStringBuf expectedIssue = {}) {
+            const auto result = session.ExecuteSchemeQuery(query).ExtractValueSync();
+            const TString issues = result.GetIssues().ToString();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.IsSuccess(), expectedIssue.empty(), query << ": " << issues);
+            if (!expectedIssue.empty()) {
+                UNIT_ASSERT_STRING_CONTAINS(issues, expectedIssue);
+            }
+            return result.GetStatus();
+        };
+        const auto checkSchema = [&](const TSet<std::string>& expectedColumns,
+                                     const TMap<std::string, std::vector<std::string>>& expectedStatistics) {
+            const auto result = session.DescribeTable("/Root/Orders").ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            const auto& table = result.GetTableDescription();
+            TSet<std::string> columns;
+            for (const auto& column : table.GetTableColumns()) {
+                UNIT_ASSERT_C(columns.insert(column.Name).second, column.Name);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(columns, expectedColumns);
+            TMap<std::string, std::vector<std::string>> statistics;
+            for (const auto& stat : table.GetMultiColumnStatisticsDescriptions()) {
+                UNIT_ASSERT_C(statistics.emplace(stat.GetName(), stat.GetColumns()).second, stat.GetName());
+            }
+            UNIT_ASSERT_VALUES_EQUAL(statistics, expectedStatistics);
+        };
+
+        execute(TStringBuilder() << R"(
+            CREATE TABLE `/Root/Orders` (
+                id Uint64 NOT NULL, a Int32, b Int32, PRIMARY KEY (id),
+                STATISTICS ba ON (b, a),
+                STATISTICS keep_b ON (b) WITH (EQ_HEIGHT_HISTOGRAM)
+            )
+        )" << (ColumnTable ? "WITH (STORE = COLUMN)" : ""));
+        execute("ALTER TABLE `/Root/Orders` ADD STATISTICS ab ON (a, b) WITH (COUNT_MIN_SKETCH)");
+
+        auto queryClient = kikimr.GetQueryClient();
+        const auto explain = [&](const char* actions) {
+            return queryClient.ExecuteQuery(TStringBuilder() << "ALTER TABLE `/Root/Orders` " << actions,
+                NQuery::TTxControl::NoTx(), NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).ExtractValueSync();
+        };
+        for (const auto* actions : {"ADD COLUMN payload Json, ADD STATISTICS hist ON (payload) WITH (EQ_HEIGHT_HISTOGRAM)",
+                                    "ADD STATISTICS hist ON (payload) WITH (EQ_HEIGHT_HISTOGRAM), ADD COLUMN payload Json"}) {
+            const auto result = explain(actions);
+            UNIT_ASSERT_C(!result.IsSuccess(), actions);
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(),
+                "EQ_HEIGHT_HISTOGRAM is not supported for column 'payload' of type Json");
+        }
+        const auto valid = explain("ADD STATISTICS hist ON (payload) WITH (EQ_HEIGHT_HISTOGRAM), ADD COLUMN payload Int32");
+        UNIT_ASSERT_C(valid.IsSuccess(), valid.GetIssues().ToString());
+        checkSchema({"id", "a", "b"}, {{"ab", {"a", "b"}}, {"ba", {"b", "a"}}, {"keep_b", {"b"}}});
+
+        execute("ALTER TABLE `/Root/Orders` DROP COLUMN a");
+        checkSchema({"id", "b"}, {{"keep_b", {"b"}}});
+
+        const auto droppedColumnStatus = ColumnTable ? EStatus::SCHEME_ERROR : EStatus::BAD_REQUEST;
+        for (const auto* actions : {"ADD STATISTICS invalid ON (b) WITH (COUNT_MIN_SKETCH), DROP COLUMN b",
+                                    "DROP COLUMN b, ADD STATISTICS invalid ON (b) WITH (COUNT_MIN_SKETCH)",
+                                    "ADD COLUMN fresh Int32, DROP COLUMN b, ADD STATISTICS s ON (fresh, b)",
+                                    "ADD STATISTICS s ON (fresh, b), DROP COLUMN b, ADD COLUMN fresh Int32"}) {
+            const auto result = explain(actions);
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), droppedColumnStatus, actions << ": " << result.GetIssues().ToString());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Undefined column: b");
+            const auto status = execute(TStringBuilder() << "ALTER TABLE `/Root/Orders` " << actions, "Undefined column: b");
+            UNIT_ASSERT_VALUES_EQUAL_C(status, droppedColumnStatus, actions);
+        }
+        execute("ALTER TABLE `/Root/Orders` ADD COLUMN payload Int32, ADD STATISTICS bad_name ON (payload, missing)",
+            "Statistics column: missing was not found in the table");
+        checkSchema({"id", "b"}, {{"keep_b", {"b"}}});
+
+        execute("ALTER TABLE `/Root/Orders` ADD COLUMN a Int32, ADD STATISTICS fresh ON (a, b) WITH (EQ_HEIGHT_HISTOGRAM)");
+        checkSchema({"id", "a", "b"}, {{"keep_b", {"b"}}, {"fresh", {"a", "b"}}});
+        execute("ALTER TABLE `/Root/Orders` ADD STATISTICS ac ON (a, c) WITH (COUNT_MIN_SKETCH), "
+            "ADD COLUMN c Int32, DROP STATISTICS keep_b, DROP COLUMN b");
+        checkSchema({"id", "a", "c"}, {{"ac", {"a", "c"}}});
+        execute("ALTER TABLE `/Root/Orders` DROP COLUMN c, DROP STATISTICS ac");
+        checkSchema({"id", "a"}, {});
+    }
+
     Y_UNIT_TEST(MultiColumnStatisticsWithoutWithMeansAllTypes) {
         NKikimrConfig::TFeatureFlags featureFlags;
         featureFlags.SetEnableColumnStatistics(true);
@@ -368,6 +454,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
     Y_UNIT_TEST(CreateColumnTableWithMultiColumnStatistics) {
         NKikimrConfig::TFeatureFlags featureFlags;
         featureFlags.SetEnableColumnStatistics(true);
+        featureFlags.SetEnableDataShardDetailedMetrics(true);
         TKikimrRunner kikimr(featureFlags);
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
@@ -386,11 +473,14 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
         }
 
-        // DescribeTable round-trip for a column table.
-        {
+        const auto describeStatistics = [&] {
             auto describe = session.DescribeTable("/Root/ColumnOrders").ExtractValueSync();
             UNIT_ASSERT_VALUES_EQUAL_C(describe.GetStatus(), EStatus::SUCCESS, describe.GetIssues().ToString());
-            const auto statistics = describe.GetTableDescription().GetMultiColumnStatisticsDescriptions();
+            return describe.GetTableDescription().GetMultiColumnStatisticsDescriptions();
+        };
+        // DescribeTable round-trip for a column table.
+        {
+            const auto statistics = describeStatistics();
             UNIT_ASSERT_VALUES_EQUAL(statistics.size(), 1);
             UNIT_ASSERT_VALUES_EQUAL(statistics[0].GetName(), "orders_stats");
             UNIT_ASSERT_VALUES_EQUAL(statistics[0].GetColumns().size(), 2);
@@ -406,11 +496,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
         }
 
-        {
-            auto describe = session.DescribeTable("/Root/ColumnOrders").ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(describe.GetStatus(), EStatus::SUCCESS, describe.GetIssues().ToString());
-            UNIT_ASSERT_VALUES_EQUAL(describe.GetTableDescription().GetMultiColumnStatisticsDescriptions().size(), 2);
-        }
+        UNIT_ASSERT_VALUES_EQUAL(describeStatistics().size(), 2);
 
         {
             auto result = session.ExecuteSchemeQuery(R"(
@@ -419,13 +505,40 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
         }
 
-        {
-            auto describe = session.DescribeTable("/Root/ColumnOrders").ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(describe.GetStatus(), EStatus::SUCCESS, describe.GetIssues().ToString());
-            const auto statistics = describe.GetTableDescription().GetMultiColumnStatisticsDescriptions();
-            UNIT_ASSERT_VALUES_EQUAL(statistics.size(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(statistics[0].GetName(), "orders_stats");
-        }
+        const auto before = describeStatistics();
+        UNIT_ASSERT_VALUES_EQUAL(before.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(before[0].GetName(), "orders_stats");
+
+        const auto alter = [&](const TString& body, TStringBuf expectedIssue = {}) {
+            using TEvRequest = NGRpcService::TGrpcRequestOperationCall<Ydb::Table::AlterTableRequest, Ydb::Table::AlterTableResponse>;
+            Ydb::Table::AlterTableRequest request;
+            UNIT_ASSERT_C(google::protobuf::TextFormat::ParseFromString(body, &request), body);
+            request.set_path("/Root/ColumnOrders");
+            const auto response = NRpcService::DoLocalRpc<TEvRequest>(std::move(request), "/Root", Nothing(),
+                kikimr.GetTestServer().GetRuntime()->GetActorSystem(0)).GetValueSync();
+            const auto expected = expectedIssue.empty() ? Ydb::StatusIds::SUCCESS : Ydb::StatusIds::SCHEME_ERROR;
+            UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), expected, response.DebugString());
+            if (!expectedIssue.empty()) {
+                UNIT_ASSERT_STRING_CONTAINS(response.DebugString(), expectedIssue);
+            }
+        };
+        const TString drop = R"(drop_statistics: "orders_stats")";
+        alter(drop + " set_metrics_settings { metrics_level: METRICS_LEVEL_TABLE }",
+            "Metrics settings are not supported for column tables");
+        alter(drop + " set_key_bloom_filter: ENABLED", "Row-table partition settings are not supported for column tables");
+        UNIT_ASSERT(describeStatistics() == before);
+
+        alter(drop + R"(
+            add_columns { name: "value" type { optional_type { item { type_id: UINT64 } } } }
+            add_statistics { name: "by_value" columns: "value" types: EQ_HEIGHT_HISTOGRAM }
+        )");
+        const auto after = describeStatistics();
+        UNIT_ASSERT_VALUES_EQUAL(after.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(after[0].GetName(), "by_value");
+        UNIT_ASSERT_VALUES_EQUAL(after[0].GetColumns(), std::vector<std::string>{"value"});
+
+        alter(R"(drop_statistics: "by_value")");
+        UNIT_ASSERT(describeStatistics().empty());
     }
 
     Y_UNIT_TEST(CreateTableWithEqHeightHistogram) {

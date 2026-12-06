@@ -51,15 +51,6 @@ namespace NKikimr::NDDisk {
     struct TPersistentBufferBarriersManager {
         using TTabletKey = TPersistentBufferTabletKey;
 
-        // Barrier headers read from disk without a checksum are bounded by the configured MaxBarriersLimit,
-        // but never by less than this floor, so lowering the limit between restarts cannot discard
-        // barriers written under a higher one while a damaged RecordIdx still costs a bounded table.
-        static constexpr ui32 MinRecoveryBarriersLimit = 4096;
-
-        static constexpr ui32 RecoveryBarriersLimit(ui32 configuredLimit) {
-            return configuredLimit < MinRecoveryBarriersLimit ? MinRecoveryBarriersLimit : configuredLimit;
-        }
-
         static constexpr ui64 MaxRegistrations(ui32 barriersLimit) {
             return ui64(barriersLimit) * TPersistentBufferBarriers::MaxBarriersPerHeader;
         }

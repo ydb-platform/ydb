@@ -12408,6 +12408,19 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         const TDiskHandle disk2 = CreateDDiskWithRestoredChunkData(ctx, pdiskId, SlotId,
             persistentBufferChunks, persistentBufferUniqueId, chunkData, format);
         if (corruptBarrier) {
+            // TEvGetPersistentBufferInfo is answered at once, even while restore is still in progress, so
+            // wait for the restored buffer to become ready before checking what restore kept.
+            const TActorId restoredPersistentBufferActorId =
+                ctx.Runtime.GetNode(NodeId)->ActorSystem->LookupLocalService(disk2.PBServiceId);
+            bool ready = false;
+            ui32 steps = 0;
+            ctx.Runtime.Sim([&] {
+                UNIT_ASSERT(ctx.Runtime.WrapInActorContext(restoredPersistentBufferActorId, [&](IActor* actor) {
+                    ready = static_cast<NDDisk::TDDiskActor*>(actor)->PersistentBufferReady;
+                }));
+                return !ready && ++steps <= 1000;
+            });
+            UNIT_ASSERT(ready);
             auto info = SendToDDiskAndWait<NDDisk::TEvPersistentBufferInfo>(
                 ctx, disk2.PBServiceId, new NDDisk::TEvGetPersistentBufferInfo(false, true));
             UNIT_ASSERT_VALUES_EQUAL(info->Get()->EraseBarriers.size(), 0);
@@ -12441,9 +12454,12 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         CheckCorruptedHeaderIsSkippedOnRestore(120, {});
     }
 
-    // Barriers written without checksums survive a MaxBarriersLimit lowered across a restart.
-    Y_UNIT_TEST(PersistentBufferRestoreKeepsBarrierWithoutChecksumsUnderLowerLimit) {
-        CheckCorruptedHeaderIsSkippedOnRestore(122, {}, {}, /*checksumsDisabled=*/true, /*restartBarriersLimit=*/0);
+    // Without checksums nothing distinguishes a damaged RecordIdx from one written under a higher
+    // MaxBarriersLimit, so a barrier header at or above the limit of the restarted buffer is skipped
+    // together with the registrations it carries.
+    Y_UNIT_TEST(PersistentBufferRestoreSkipsBarrierWithoutChecksumsBeyondLowerLimit) {
+        CheckCorruptedHeaderIsSkippedOnRestore(122, {}, [](NDDisk::TPersistentBufferHeader&) {},
+            /*checksumsDisabled=*/true, /*restartBarriersLimit=*/0);
     }
 
     // A header protected by a checksum is trusted: a MaxBarriersLimit lowered below its RecordIdx
@@ -12467,7 +12483,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
     // make restore skip the header instead of resizing the table or indexing out of bounds.
     Y_UNIT_TEST(PersistentBufferRestoreSkipsBarrierHeaderWithRecordIdxBeyondLimit) {
         ui32 pdiskId = 130;
-        for (const ui32 recordIdx : {NDDisk::TPersistentBufferBarriersManager::MinRecoveryBarriersLimit, Max<ui32>()}) {
+        for (const ui32 recordIdx : {NDDisk::TPersistentBufferFormat{}.MaxBarriersLimit, Max<ui32>()}) {
             CheckCorruptedHeaderIsSkippedOnRestore(pdiskId++, {},
                 [&](NDDisk::TPersistentBufferHeader& header) {
                     header.RecordIdx = recordIdx;

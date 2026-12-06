@@ -293,9 +293,6 @@ namespace NKikimr::NDDisk {
         }
         TPersistentBufferBarriers* barriersHeader = (TPersistentBufferBarriers*)header;
         auto idx = header->RecordIdx;
-        if (idx >= PersistentBufferBarriers.size()) {
-            PersistentBufferBarriers.reserve(idx + 1);
-        }
         // Slots below idx that have no header on disk yet stay empty entries without a sector, so
         // they are neither marked occupied nor written with a bogus header later.
         while (PersistentBufferBarriers.size() <= idx) {
@@ -471,6 +468,16 @@ namespace NKikimr::NDDisk {
         TPersistentBufferFastErases* erasesHeader = (TPersistentBufferFastErases*)header;
         auto tabletId = erasesHeader->TabletId;
         const TTabletKey key{tabletId, erasesHeader->DirectBlockGroupIndex};
+        // A record older than the one already restored is dropped before its LSN list is decoded.
+        if (const auto it = Erases.find(key); it != Erases.end() && it->second.HeaderLsn > header->RecordLsn) {
+            YDB_LOG_DEBUG("TPersistentBufferBarriersManager::AddErase deprecated HeaderLsn found",
+                {"marker", "BSDD30"},
+                {"tabletId", tabletId},
+                {"directBlockGroupIndex", erasesHeader->DirectBlockGroupIndex},
+                {"headerLsn", it->second.HeaderLsn},
+                {"recordLsn", header->RecordLsn});
+            return false;
+        }
         auto lsns = TryUncompact(erasesHeader->CompactLsns, header->Flags & TPersistentBufferHeader::IS_ERASE_COMPACT);
         if (!lsns) {
             YDB_LOG_ERROR("TPersistentBufferBarriersManager::AddErase malformed erase record is skipped",
@@ -482,15 +489,6 @@ namespace NKikimr::NDDisk {
             return false;
         }
         auto& erase = Erases[key];
-        if (erase.HeaderLsn > header->RecordLsn) {
-            YDB_LOG_DEBUG("TPersistentBufferBarriersManager::AddErase deprecated HeaderLsn found",
-                {"marker", "BSDD30"},
-                {"tabletId", tabletId},
-                {"directBlockGroupIndex", erasesHeader->DirectBlockGroupIndex},
-                {"headerLsn", erase.HeaderLsn},
-                {"recordLsn", header->RecordLsn});
-            return false;
-        }
         erase.ChunkIdx = chunkIdx;
         erase.SectorIdx = sectorIdx;
         erase.HeaderLsn = header->RecordLsn;

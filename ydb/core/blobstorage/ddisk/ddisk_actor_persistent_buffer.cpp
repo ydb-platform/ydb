@@ -711,11 +711,9 @@ namespace NKikimr::NDDisk {
                     continue;
                 }
                 // Only an unchecked header can carry a damaged RecordIdx; a header whose checksum matched is
-                // trusted. The bound for unchecked ones does not fall below a fixed floor, so a MaxBarriersLimit
-                // lowered across a restart does not drop barriers written under a higher one.
-                const ui32 barriersLimit = checksumsDisabled
-                    ? TPersistentBufferBarriersManager::RecoveryBarriersLimit(PersistentBufferFormat.MaxBarriersLimit)
-                    : Max<ui32>();
+                // trusted. An unchecked one must be below the configured MaxBarriersLimit, so lowering the
+                // limit while checksums are disabled drops barrier headers written above the new limit.
+                const ui32 barriersLimit = checksumsDisabled ? PersistentBufferFormat.MaxBarriersLimit : Max<ui32>();
                 if (PersistentBufferBarriersManager.AddBarrier(header, chunkIdx, sectorIdx, barriersLimit)) {
                     continue;
                 }

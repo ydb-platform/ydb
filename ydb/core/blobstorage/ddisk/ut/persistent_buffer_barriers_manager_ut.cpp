@@ -1105,14 +1105,6 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         UNIT_ASSERT_VALUES_EQUAL(mgr.PersistentBufferBarriers.size(), 0);
     }
 
-    Y_UNIT_TEST(RecoveryBarriersLimitNeverFallsBelowFloor) {
-        UNIT_ASSERT_VALUES_EQUAL(TPersistentBufferBarriersManager::RecoveryBarriersLimit(0),
-            TPersistentBufferBarriersManager::MinRecoveryBarriersLimit);
-        UNIT_ASSERT_VALUES_EQUAL(TPersistentBufferBarriersManager::RecoveryBarriersLimit(128),
-            TPersistentBufferBarriersManager::MinRecoveryBarriersLimit);
-        UNIT_ASSERT_VALUES_EQUAL(TPersistentBufferBarriersManager::RecoveryBarriersLimit(100000), 100000);
-    }
-
     Y_UNIT_TEST(AddBarrierAcceptsLastRecordIdxInsideLimit) {
         auto mgr = MakeManager();
         TPersistentBufferBarriers header{};

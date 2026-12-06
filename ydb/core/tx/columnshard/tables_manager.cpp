@@ -121,14 +121,6 @@ std::vector<NOlap::TSnapshot> TTablesManager::GetReadOnlyTablesSnapshots() const
     return std::vector<NOlap::TSnapshot>(ReadOnlyTablesSnapshots.begin(), ReadOnlyTablesSnapshots.end());
 }
 
-NOlap::TSnapshot TTablesManager::ResolveReadSnapshot(
-    const TSchemeShardLocalPathId schemeShardLocalPathId, const NOlap::TSnapshot& requestSnapshot) const {
-    if (const auto copyVersion = GetCopyVersionOptional(schemeShardLocalPathId)) {
-        return *copyVersion;
-    }
-    return requestSnapshot;
-}
-
 void TTablesManager::RegisterReadOnlyTableSnapshot(const NOlap::TSnapshot& version) {
     ReadOnlyTablesSnapshots.insert(version);
 }

@@ -33,6 +33,19 @@ void CheckBinaryArrayDataSize() {
 } // namespace
 
 Y_UNIT_TEST_SUITE(CliArrowHelpers) {
+    Y_UNIT_TEST(NullArrayDataSize) {
+        const auto array = std::make_shared<arrow::NullArray>(9);
+        // NullType uses an estimate of eight bytes per value and has no bitmap.
+        UNIT_ASSERT_VALUES_EQUAL(GetArrayDataSize(array), 72);
+        UNIT_ASSERT_VALUES_EQUAL(GetArrayDataSize(array->Slice(2, 3)), 24);
+        UNIT_ASSERT_VALUES_EQUAL(GetArrayDataSize(array->Slice(9, 0)), 0);
+
+        const auto batch = arrow::RecordBatch::Make(
+            arrow::schema({arrow::field("value", arrow::null())}), array->length(), {array});
+        UNIT_ASSERT_VALUES_EQUAL(GetBatchDataSize(batch), 72);
+        UNIT_ASSERT_VALUES_EQUAL(GetBatchDataSize(batch->Slice(9, 0)), 0);
+    }
+
     Y_UNIT_TEST(StringArrayDataSize) {
         CheckBinaryArrayDataSize<arrow::StringType>();
     }

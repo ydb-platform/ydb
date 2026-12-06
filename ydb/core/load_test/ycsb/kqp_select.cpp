@@ -20,6 +20,8 @@
 
 #include <random>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::DS_LOAD_TEST
+
 // * Scheme is hardcoded and it is like default YCSB setup:
 // 1 Text "id" column, 10 Bytes "field0" - "field9" columns
 // * row is ~ 1 KB, keys are like user1000385178204227360
@@ -127,8 +129,8 @@ public:
     }
 
     void Bootstrap(const TActorContext& ctx) {
-        LOG_INFO_S(ctx, NKikimrServices::DS_LOAD_TEST, "TKqpSelectActor# " << Id
-            << " Bootstrap called");
+        YDB_LOG_INFO_CTX(ctx, "Bootstrap called",
+            {"actorId", Id});
 
         Rng.seed(SelfId().Hash());
         KqpProxyId = NKqp::MakeKqpProxyID(ctx.SelfID.NodeId());
@@ -139,8 +141,9 @@ public:
 
 private:
     void CreateSession(const TActorContext& ctx) {
-        LOG_DEBUG_S(ctx, NKikimrServices::DS_LOAD_TEST, "TKqpSelectActor# " << Id
-            << " sends event for session creation to proxy: " << KqpProxyId.ToString());
+        YDB_LOG_DEBUG_CTX(ctx, "Sends event for session creation",
+            {"actorId", Id},
+            {"proxy", KqpProxyId});
 
         auto ev = MakeHolder<NKqp::TEvKqp::TEvCreateSessionRequest>();
         ev->Record.MutableRequest()->SetDatabase(Database);
@@ -151,8 +154,9 @@ private:
         if (!Session)
             return;
 
-        LOG_DEBUG_S(ctx, NKikimrServices::DS_LOAD_TEST, "TKqpSelectActor# " << Id
-            << " sends session close query to proxy: " << KqpProxyId);
+        YDB_LOG_DEBUG_CTX(ctx, "Sends session close query",
+            {"actorId", Id},
+            {"proxy", KqpProxyId});
 
         auto ev = MakeHolder<NKqp::TEvKqp::TEvCloseSessionRequest>();
         ev->Record.MutableRequest()->SetSessionId(Session);
@@ -166,9 +170,11 @@ private:
         auto request = GenerateSelectRequest(Database, TableName, key);
         request->Record.MutableRequest()->SetSessionId(Session);
 
-        LOG_TRACE_S(ctx, NKikimrServices::DS_LOAD_TEST, "TKqpSelectActor# " << Id
-            << " send request# " << KeysRead
-            << " to proxy# " << KqpProxyId << ": " << request->ToString());
+        YDB_LOG_TRACE_CTX(ctx, "Send",
+            {"actorId", Id},
+            {"keysRead", KeysRead},
+            {"proxy", KqpProxyId},
+            {"request", request->ToString()});
 
         ctx.Send(KqpProxyId, request.release());
         ++KeysRead;
@@ -194,15 +200,17 @@ private:
 
             ctx.Send(Parent, response.release());
 
-            LOG_NOTICE_S(ctx, NKikimrServices::DS_LOAD_TEST, "TKqpSelectActor# " << Id
-                << " finished in " << delta << ", errors=" << Errors);
+            YDB_LOG_NOTICE_CTX(ctx, "Finished",
+                {"actorId", Id},
+                {"delta", delta},
+                {"errors", Errors});
             Die(ctx);
         }
     }
 
     void HandlePoison(const TActorContext& ctx) {
-        LOG_DEBUG_S(ctx, NKikimrServices::DS_LOAD_TEST, "TKqpSelectActor# " << Id
-            << " tablet received PoisonPill, going to die");
+        YDB_LOG_DEBUG_CTX(ctx, "Tablet received PoisonPill, going to die",
+            {"actorId", Id});
         CloseSession(ctx);
         Die(ctx);
     }
@@ -212,7 +220,9 @@ private:
 
         if (response.GetYdbStatus() == Ydb::StatusIds_StatusCode_SUCCESS) {
             Session = response.GetResponse().GetSessionId();
-            LOG_DEBUG_S(ctx, NKikimrServices::DS_LOAD_TEST, "TKqpSelectActor# " << Id << " session: " << Session);
+            YDB_LOG_DEBUG_CTX(ctx, "",
+                {"actorId", Id},
+                {"session", Session});
             StartTs = TInstant::Now();
             ReadRow(ctx);
         } else {
@@ -221,8 +231,10 @@ private:
     }
 
     void Handle(NKqp::TEvKqp::TEvQueryResponse::TPtr& ev, const TActorContext& ctx) {
-        LOG_TRACE_S(ctx, NKikimrServices::DS_LOAD_TEST, "TKqpSelectActor# " << Id
-            << " received from " << ev->Sender << ": " << ev->Get()->Record.DebugString());
+        YDB_LOG_TRACE_CTX(ctx, "Received",
+            {"actorId", Id},
+            {"sender", ev->Sender},
+            {"ev", ev->Get()->Record.DebugString()});
 
         auto& response = ev->Get()->Record;
         if (response.GetYdbStatus() != Ydb::StatusIds_StatusCode_SUCCESS) {
@@ -233,7 +245,8 @@ private:
     }
 
     void StopWithError(const TActorContext& ctx, const TString& reason) {
-        LOG_WARN_S(ctx, NKikimrServices::DS_LOAD_TEST, "Load tablet stopped with error: " << reason);
+        YDB_LOG_WARN_CTX(ctx, "Load tablet stopped with",
+            {"error", reason});
         ctx.Send(Parent, new TEvDataShardLoad::TEvTestLoadFinished(Id.SubTag, reason));
         Die(ctx);
     }
@@ -319,8 +332,9 @@ public:
     }
 
     void Bootstrap(const TActorContext& ctx) {
-        LOG_NOTICE_S(ctx, NKikimrServices::DS_LOAD_TEST, "TKqpSelectActorMultiSession# " << Id
-            << " Bootstrap called: " << ConfingString);
+        YDB_LOG_NOTICE_CTX(ctx, "Bootstrap",
+            {"actorId", Id},
+            {"called", ConfingString});
 
         Become(&TKqpSelectActorMultiSession::StateFunc);
         DescribePath(ctx);
@@ -361,11 +375,15 @@ private:
             AllColumnIds.push_back(column.GetId());
         }
 
-        LOG_INFO_S(ctx, NKikimrServices::DS_LOAD_TEST, "TKqpSelectActorMultiSession# " << Id
-            << " will work with tablet# " << TabletId << " with ownerId# " << OwnerId
-            << " with tableId# " << TableId << " resolved for path# "
-            << Target.GetWorkingDir() << "/" << Target.GetTableName()
-            << " with columnsCount# " << AllColumnIds.size() << ", keyColumnCount# " << KeyColumnIds.size());
+        YDB_LOG_INFO_CTX(ctx, "Will work with with with resolved for / with",
+            {"actorId", Id},
+            {"tabletId", TabletId},
+            {"ownerId", OwnerId},
+            {"tableId", TableId},
+            {"path", Target.GetWorkingDir()},
+            {"targetTableName", Target.GetTableName()},
+            {"columnsCount", AllColumnIds.size()},
+            {"keyColumnCount", KeyColumnIds.size()});
 
         RunFullScan(ctx, Config.GetRowCount());
     }
@@ -398,8 +416,9 @@ private:
         auto* actor = CreateReadIteratorScan(request.release(), TabletId, SelfId(), subId, sampleKeys);
         Actors.emplace_back(ctx.Register(actor));
 
-        LOG_DEBUG_S(ctx, NKikimrServices::DS_LOAD_TEST, "TKqpSelectActorMultiSession# " << Id
-            << " started fullscan actor# " << Actors.back());
+        YDB_LOG_DEBUG_CTX(ctx, "Started fullscan",
+            {"actorId", Id},
+            {"actor", Actors.back()});
     }
 
     void Handle(TEvPrivate::TEvKeys::TPtr& ev, const TActorContext& ctx) {
@@ -414,8 +433,9 @@ private:
             Keys.emplace_back(keyBuf.data(), keyBuf.size());
         }
 
-        LOG_INFO_S(ctx, NKikimrServices::DS_LOAD_TEST, "TKqpSelectActorMultiSession# " << Id
-            << " received keyCount# " << Keys.size());
+        YDB_LOG_INFO_CTX(ctx, "Received",
+            {"actorId", Id},
+            {"keyCount", Keys.size()});
 
         StartActors(ctx);
     }
@@ -443,8 +463,10 @@ private:
             Actors.emplace_back(ctx.Register(kqpActor));
         }
 
-        LOG_NOTICE_S(ctx, NKikimrServices::DS_LOAD_TEST, "TKqpSelectActorMultiSession# " << Id
-            << " started# " << Inflight << " actors each with inflight# 1");
+        YDB_LOG_NOTICE_CTX(ctx, "Actors each with",
+            {"actorId", Id},
+            {"started", Inflight},
+            {"inflight", "1"});
     }
 
     void Handle(const TEvDataShardLoad::TEvTestLoadFinished::TPtr& ev, const TActorContext& ctx) {
@@ -459,8 +481,9 @@ private:
             return;
         }
 
-        LOG_DEBUG_S(ctx, NKikimrServices::DS_LOAD_TEST, "TKqpSelectActorMultiSession# " << Id
-            << " finished: " << ev->Get()->ToString());
+        YDB_LOG_DEBUG_CTX(ctx, "",
+            {"actorId", Id},
+            {"finished", ev->Get()->ToString()});
 
         Errors += record.GetReport().GetOperationsError();
         Oks += record.GetReport().GetOperationsOK();
@@ -478,8 +501,11 @@ private:
             report.SetOperationsError(Errors);
             ctx.Send(Parent, response.release());
 
-            LOG_NOTICE_S(ctx, NKikimrServices::DS_LOAD_TEST, "TKqpSelectActorMultiSession# " << Id
-                << " finished in " << delta << ", oks# " << Oks << ", errors# " << Errors);
+            YDB_LOG_NOTICE_CTX(ctx, "Finished",
+                {"actorId", Id},
+                {"delta", delta},
+                {"oks", Oks},
+                {"errors", Errors});
 
             Stop(ctx);
         }
@@ -494,14 +520,15 @@ private:
     }
 
     void HandlePoison(const TActorContext& ctx) {
-        LOG_DEBUG_S(ctx, NKikimrServices::DS_LOAD_TEST, "TKqpSelectActorMultiSession# " << Id
-            << " tablet received PoisonPill, going to die");
+        YDB_LOG_DEBUG_CTX(ctx, "Tablet received PoisonPill, going to die",
+            {"actorId", Id});
         Stop(ctx);
     }
 
     void StopWithError(const TActorContext& ctx, const TString& reason) {
-        LOG_WARN_S(ctx, NKikimrServices::DS_LOAD_TEST, "TKqpSelectActorMultiSession# " << Id
-            << " stopped with error: " << reason);
+        YDB_LOG_WARN_CTX(ctx, "Stopped with",
+            {"actorId", Id},
+            {"error", reason});
 
         ctx.Send(Parent, new TEvDataShardLoad::TEvTestLoadFinished(Id.SubTag, reason));
         Stop(ctx);

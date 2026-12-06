@@ -68,10 +68,12 @@ namespace NKikimr::NDDisk {
             ui32 Position;
         };
 
-        ui64 PersistentBufferUniqueId;
-        ui32 NodeId;
-        ui32 PDiskId;
-        ui32 SlotId;
+        // Copied into every empty table entry (MakeEmptyBarrierEntry), also by AddBarrier during restore,
+        // so they must be defined even for a manager that was never initialized.
+        ui64 PersistentBufferUniqueId = 0;
+        ui32 NodeId = 0;
+        ui32 PDiskId = 0;
+        ui32 SlotId = 0;
 
         std::unordered_map<TTabletKey, TErase> Erases;
 

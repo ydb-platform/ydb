@@ -3,8 +3,13 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer.h>
+#include <ydb/core/kqp/node_service/kqp_node_service.h>
+#include <ydb/core/protos/kqp.pb.h>
+#include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/core/sys_view/common/events.h>
 #include <ydb/core/sys_view/service/sysview_service.h>
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
+#include <ydb/library/actors/core/interconnect.h>
 #include <ydb/library/testlib/common/test_utils.h>
 #include <ydb/public/lib/ydb_cli/dump/util/view_utils.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_scripting.h>
@@ -460,6 +465,143 @@ Y_UNIT_TEST_SUITE(SystemView) {
 
             NKqp::CompareYson(expected, NKqp::StreamResultToYson(it));
         }
+    }
+
+    Y_UNIT_TEST_TWIN(EmptyScanRanges, UseSource) {
+        using TNavigate = NSchemeCache::TSchemeCacheNavigate;
+        constexpr auto nodes = "/Root/.sys/nodes";
+        constexpr auto authGroups = "/Root/.sys/auth_groups";
+        constexpr auto authGroupMembers = "/Root/.sys/auth_group_members";
+        constexpr auto compileCache = "/Root/.sys/compile_cache_queries";
+        constexpr auto resourcePools = "/Root/.sys/resource_pools";
+        constexpr auto resourcePoolCatalog = "/Root/.metadata/workload_manager/pools";
+
+        NKqp::TKikimrSettings settings;
+        settings.SetUseRealThreads(false).SetWithSampleTables(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableKqpSysViewSourceRead(UseSource);
+        NKqp::TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetTableClient();
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        runtime.GetAppData().FeatureFlags.SetEnableCompileCacheView(true);
+        auto& adminSids = runtime.GetAppData().AdministrationAllowedSIDs;
+        adminSids.clear();
+        runtime.GetAppData().FeatureFlags.SetEnableDatabaseAdmin(false);
+        UNIT_ASSERT_GT(kikimr.RunCall([&] { return GetRowCount(client, nodes); }), 0);
+
+        TStringBuf scanPath;
+        bool clearedRanges = false;
+        bool catalogChecked = false;
+        bool cacheChecked = false;
+        TActorId scanner;
+        EStatus expectedStatus = EStatus::SUCCESS;
+        const auto tasks = runtime.AddObserver<NKqp::TEvKqpNode::TEvStartKqpTasksRequest>([&](auto& ev) {
+            // This request can be observed again when the node service forwards it.
+            if (clearedRanges) {
+                return;
+            }
+            for (auto& task : *ev->Get()->Record.MutableTasks()) {
+                if constexpr (UseSource) {
+                    for (auto& input : *task.MutableInputs()) {
+                        NKikimrKqp::TKqpSysViewSourceSettings source;
+                        if (input.HasSource() && input.GetSource().GetSettings().UnpackTo(&source)
+                            && source.GetTablePath() == scanPath) {
+                            UNIT_ASSERT_GT(source.KeyRangesSize(), 0);
+                            source.ClearKeyRanges();
+                            input.MutableSource()->MutableSettings()->PackFrom(source);
+                            clearedRanges = true;
+                            return;
+                        }
+                    }
+                } else {
+                    NKikimrTxDataShard::TKqpTransaction::TScanTaskMeta scan;
+                    if (task.GetMeta().UnpackTo(&scan) && scan.GetTable().GetTablePath() == scanPath) {
+                        UNIT_ASSERT_VALUES_EQUAL(scan.ReadsSize(), 1);
+                        UNIT_ASSERT_GT(scan.GetReads(0).KeyRangesSize(), 0);
+                        scan.MutableReads(0)->ClearKeyRanges();
+                        task.MutableMeta()->PackFrom(scan);
+                        clearedRanges = true;
+                        return;
+                    }
+                }
+            }
+        });
+        const auto scanStart = runtime.AddObserver<TEvSysView::TEvGetScanLimiter>([&](auto& ev) {
+            scanner = ev->Sender;
+        });
+        const auto reads = runtime.AddObserver<IEventHandle>([&](auto& ev) {
+            if (!scanner || ev->Sender != scanner) {
+                return;
+            }
+            const ui32 type = ev->GetTypeRewrite();
+            UNIT_ASSERT_UNEQUAL(type, TEvInterconnect::TEvListNodes::EventType);
+            UNIT_ASSERT_UNEQUAL(type, NKqp::TEvKqp::TEvListProxyNodesRequest::EventType);
+            if (type == NKqp::TEvKqp::TEvListQueryCacheQueriesRequest::EventType) {
+                const auto& request = ev->template Get<NKqp::TEvKqp::TEvListQueryCacheQueriesRequest>()->Record;
+                cacheChecked = true;
+                UNIT_ASSERT(request.HasLimit());
+                UNIT_ASSERT_VALUES_EQUAL(request.GetLimit(), 0);
+                UNIT_ASSERT_VALUES_EQUAL(ev->Recipient.NodeId(), scanner.NodeId());
+            }
+            if (type == TEvTxProxySchemeCache::TEvNavigateKeySet::EventType) {
+                for (const auto& entry : ev->template Get<TEvTxProxySchemeCache::TEvNavigateKeySet>()->Request->ResultSet) {
+                    UNIT_ASSERT_EQUAL(entry.Operation, TNavigate::OpPath);
+                    if (scanPath == resourcePools && CanonizePath(entry.Path) == resourcePoolCatalog) {
+                        UNIT_ASSERT(entry.Access & NACLib::SelectRow);
+                        catalogChecked = true;
+                    } else {
+                        UNIT_ASSERT_EQUAL(entry.RequestType, TNavigate::TEntry::ERequestType::ByTableId);
+                    }
+                }
+            }
+        });
+        const auto validation = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySetResult>([&](auto& ev) {
+            if (!scanner || ev->Recipient != scanner) {
+                return;
+            }
+            for (auto& entry : ev->Get()->Request->ResultSet) {
+                if (scanPath == compileCache && expectedStatus == EStatus::UNSUPPORTED
+                    && entry.RequestType == TNavigate::TEntry::ERequestType::ByTableId
+                    && entry.Status == TNavigate::EStatus::Ok) {
+                    auto domain = MakeIntrusive<NSchemeCache::TDomainInfo>(entry.DomainInfo->DomainKey, TPathId{});
+                    domain->Params = entry.DomainInfo->Params;
+                    entry.DomainInfo = std::move(domain);
+                } else if (scanPath == resourcePools && expectedStatus == EStatus::UNAUTHORIZED
+                    && CanonizePath(entry.Path) == resourcePoolCatalog) {
+                    entry.Status = TNavigate::EStatus::AccessDenied;
+                }
+            }
+        });
+
+        auto check = [&](TStringBuf table, EStatus status, const TString& issue = {}) {
+            scanPath = table;
+            expectedStatus = status;
+            clearedRanges = false;
+            catalogChecked = false;
+            cacheChecked = false;
+            scanner = {};
+            kikimr.RunCall([&] {
+                auto result = client.StreamExecuteScanQuery(TStringBuilder() << "SELECT * FROM `" << table << '`').GetValueSync();
+                const auto rows = NKqp::StreamResultToYson(result, false, status, issue);
+                if (status == EStatus::SUCCESS) {
+                    NKqp::CompareYson("[]", rows);
+                }
+                return true;
+            });
+            UNIT_ASSERT_C(clearedRanges && scanner, table);
+            UNIT_ASSERT_VALUES_EQUAL(cacheChecked, table == compileCache && status == EStatus::SUCCESS);
+            if (table == resourcePools) {
+                UNIT_ASSERT(catalogChecked);
+            }
+        };
+
+        for (auto table : {nodes, authGroups, authGroupMembers, compileCache, resourcePools}) {
+            check(table, EStatus::SUCCESS);
+        }
+        adminSids.emplace_back("root@builtin");
+        check(authGroups, EStatus::UNAUTHORIZED, "Administrator access is required");
+        check(authGroupMembers, EStatus::UNAUTHORIZED, "Administrator access is required");
+        check(compileCache, EStatus::UNSUPPORTED, "serverless databases");
+        check(resourcePools, EStatus::UNAUTHORIZED, "access permissions for listings resource pools");
     }
 
     Y_UNIT_TEST(QueryStats) {

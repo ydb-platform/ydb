@@ -59,8 +59,14 @@ public:
     }
 
 private:
+    void OnEmptyScan() override {
+        ProceedToScan();
+    }
+
     void StartScan() final {
-        SendRequestToSchemeCache({ { ".metadata/workload_manager", "pools" } }, NSchemeCache::TSchemeCacheNavigate::OpList);
+        using TNavigate = NSchemeCache::TSchemeCacheNavigate;
+        const auto operation = IsEmptyScan() ? TNavigate::OpPath : TNavigate::OpList;
+        SendRequestToSchemeCache({ { ".metadata/workload_manager", "pools" } }, operation);
     }
 
     void SendRequestToSchemeCache(const TVector<TVector<TString>>& pathsComponents, NSchemeCache::TSchemeCacheNavigate::EOp operation) {
@@ -111,6 +117,9 @@ private:
                 ReplyErrorAndDie(Ydb::StatusIds::UNAVAILABLE, TStringBuilder() << "Retry limit exceeded on scheme error: " << result.Status);
                 return;
             case NSchemeCache::TSchemeCacheNavigate::EStatus::Ok:
+                if (FinishIfEmpty()) {
+                    return;
+                }
                 State = EState::DESCRIBE_RESOURCE_POOLS;
                 TVector<TVector<TString>> pathsComponents;
                 for (const auto& child : result.ListNodeEntry->Children) {

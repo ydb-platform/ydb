@@ -1,5 +1,6 @@
 #include "columnshard_impl.h"
 #include "columnshard_view.h"
+#include "portion_dump_http.h"
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/auth.h>
@@ -1387,6 +1388,36 @@ TString TTxMonitoring::RenderPortionsPage() {
         })();
         </script>)";
 
+    html << R"(
+        <h3>Download Portions</h3>
+        <p>Downloads the raw blob-storage bytes of the selected portions and the schema of each portion into one file.
+        Leave Portion id end empty to download only Portion id start. At most 256 portions and 1 GiB of blob bytes.</p>
+        <form class="portions-form" method="get" action="app">
+            <input type="hidden" name="page" value="portions" />
+            <input type="hidden" name="action" value="download" />
+            <input type="hidden" name="TabletID" value=")"
+         << TEscapeHtml(tabletId) << R"(" />
+            <div class="portions-form-row">
+                <label>Table pathId:</label>
+                <select name="pathId">)";
+    for (const auto& [pathId, _] : tables) {
+        html << "<option value=\"" << pathId.GetRawValue() << "\"";
+        if (pathId == selectedPathId) {
+            html << " selected";
+        }
+        html << ">" << pathId.GetRawValue() << "</option>";
+    }
+    html << R"(</select>
+            </div>
+            <div class="portions-form-row">
+                <label>Portion id start</label>
+                <input type="number" name="portionIdStart" min="0" required="required" />
+                <label>Portion id end</label>
+                <input type="number" name="portionIdEnd" min="0" />
+                <button type="submit">Download</button>
+            </div>
+        </form>)";
+
     return html.Str();
 }
 
@@ -1417,6 +1448,15 @@ bool TColumnShard::OnRenderAppHtmlPage(NMon::TEvRemoteHttpInfo::TPtr ev, const T
     }
 
     auto cgi = ev->Get()->Cgi();
+    if (cgi.Has("page") && cgi.Get("page") == "portions" && cgi.Get("action") == "download") {
+        const auto* appData = AppData(ctx);
+        if (appData->FeatureFlags.GetEnableTabletDevUiSecurePath() && !IsAdministrator(appData, ev->Get()->GetUserToken())) {
+            ctx.Send(ev->Sender, new NMon::TEvRemoteBinaryInfoRes(NMonitoring::HTTPFORBIDDEN));
+            return true;
+        }
+        return TryHandlePortionDownload(*this, ev, ctx);
+    }
+
     if (cgi.Has("page") && cgi.Get("page") == "scan") {
         Send(ev->Forward(ScanDiagnosticsActorId));
         return true;

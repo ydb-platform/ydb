@@ -43,6 +43,8 @@ public:
     [[nodiscard]] std::unique_ptr<NTabletFlatExecutor::ITransaction> TxApplyControl(const TSessionControlContainer& control);
     [[nodiscard]] ISessionLogic::TStatus GetStatus(const TString& className, const TString& identifier) const;
     [[nodiscard]] bool IsSessionComplete(const TString& className, const TString& identifier) const;
+    // Whether Start() runs an actor for the session.
+    [[nodiscard]] bool IsSessionReadyForStart(const TString& className, const TString& identifier) const;
 
     bool HasTask(const TTask& task) const;
 

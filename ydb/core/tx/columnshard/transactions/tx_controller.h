@@ -230,8 +230,10 @@ public:
         virtual void DoSendReply(TColumnShard& owner, const TActorContext& ctx) = 0;
         virtual bool DoCheckAllowUpdate(const TFullTxInfo& currentTxInfo) const = 0;
 
-        virtual bool DoCheckTxInfoForReply(const TFullTxInfo& /*originalTxInfo*/) const {
-            return true;
+        // After a tablet restart: whether something is going to finish the propose of this tx and send the reply.
+        // Otherwise the reply could have been sent before the restart and is sent again on a repeated propose.
+        virtual bool DoIsProposeFinishPendingOnTabletInit(TColumnShard& /*owner*/) const {
+            return DoIsAsync();
         }
 
         virtual bool DoPingTimeout(TColumnShard& /*owner*/, const TMonotonic /*now*/) {
@@ -255,10 +257,6 @@ public:
         virtual void DoOnTabletInit(TColumnShard& /*owner*/) {
         }
 
-        void ResetStatusOnUpdate() {
-            Status = {};
-        }
-
         virtual TString DoDebugString() const = 0;
 
     public:
@@ -274,8 +272,8 @@ public:
             return DoPingTimeout(owner, now);
         }
 
-        bool CheckTxInfoForReply(const TFullTxInfo& originalTxInfo) const {
-            return DoCheckTxInfoForReply(originalTxInfo);
+        bool IsReplySent() const {
+            return Status == EStatus::ReplySent;
         }
 
         TString DebugString() const {
@@ -451,6 +449,8 @@ public:
             YDB_LOG_VERIFY(!StartedAsync);
             StartedAsync = true;
             DoOnTabletInit(owner);
+            YDB_LOG_VERIFY(!Status);
+            Status = DoIsProposeFinishPendingOnTabletInit(owner) ? EStatus::ProposeStartedOnExecute : EStatus::ReplySent;
         }
     };
 

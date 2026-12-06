@@ -16958,6 +16958,8 @@ TSyncFunctionsMap::TSyncFunctionsMap() {
     Functions["YqlSubLink"] = &SqlSubLinkWrapper;
     Functions["YqlSelf"] = &SqlSelfWrapper;
     Functions["YqlStar"] = &SqlStarWrapper;
+    Functions["YqlRegexStar"] = &SqlRegexStarWrapper;
+    Functions["YqlIRegexStar"] = &SqlRegexStarWrapper;
     Functions["YqlQualifiedStar"] = &SqlQualifiedStarWrapper;
     Functions["YqlWhere"] = &SqlWhereWrapper;
     Functions["YqlSort"] = &SqlSortWrapper;

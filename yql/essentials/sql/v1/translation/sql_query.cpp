@@ -2807,6 +2807,7 @@ const THashSet<TStringBuf> LexicalScopePragmas = {
     "strictjoinkeytypes",
     "disablestrictjoinkeytypes",
     "checkedops",
+    "testbitstringsemantics",
     "unicodeliterals",
     "disableunicodeliterals",
     "warnuntypedstringliterals",
@@ -3383,6 +3384,29 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
                 return {};
             }
             return TNodePtr{};
+        },
+    }),
+    TableElemExt({
+        .CanonicalName = "TestBitStringSemantics",
+        .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = false,
+        .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
+            static const THashMap<TStringBuf, TStringBuf> bindings = {
+                {"legacy", "TestBitLegacy"},
+                {"new", "TestBitNew"},
+                {"fail", "TestBitFailOnString"},
+            };
+            auto& ctx = query.Context();
+            TString mode;
+            if (values.size() == 1 && values[0].GetLiteral(mode, ctx)) {
+                if (const auto* binding = bindings.FindPtr(mode)) {
+                    ctx.Scoped->TestBitImplementation = *binding;
+                    return TNodePtr{};
+                }
+            }
+
+            query.Error() << "Expected `legacy|new|fail' argument for: " << pragma;
+            return {};
         },
     }),
     TableElemExt({

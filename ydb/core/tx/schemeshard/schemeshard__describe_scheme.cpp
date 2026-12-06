@@ -2,8 +2,10 @@
 #include "schemeshard_path_describer.h"
 
 #include <ydb/library/actors/core/log.h>
+#include <ydb/library/protobuf_printer/security_printer.h>
 
 #include <util/stream/format.h>
+#include <util/stream/str.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
@@ -11,6 +13,32 @@ namespace NKikimr {
 namespace NSchemeShard {
 
 using namespace NTabletFlatExecutor;
+
+namespace {
+
+TString FormatDescribeResult(const NKikimrScheme::TEvDescribeSchemeResult& record) {
+    class TSingleLinePrinter : public TSecurityTextFormatPrinter<NKikimrScheme::TEvDescribeSchemeResult> {
+    public:
+        TSingleLinePrinter() {
+            SetSingleLineMode(true);
+        }
+    };
+
+    static const TSingleLinePrinter printer;
+    TString result;
+    printer.PrintToString(record, &result);
+    return result;
+}
+
+} // namespace
+
+TString TEvSchemeShard::TEvDescribeSchemeResult::ToString() const {
+    TStringStream str;
+    str << ToStringHeader()
+        << " PreSerializedData size# " << PreSerializedData.size()
+        << " Record# " << FormatDescribeResult(Record);
+    return str.Str();
+}
 
 struct TSchemeShard::TTxDescribeScheme : public TSchemeShard::TRwTxBase {
     const TActorId Sender;
@@ -57,7 +85,7 @@ struct TSchemeShard::TTxDescribeScheme : public TSchemeShard::TRwTxBase {
         }
 
         YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::SCHEMESHARD_DESCRIBE, "TTxDescribeScheme DoComplete",
-            {"result", Result->GetRecord().ShortDebugString()},
+            {"result", FormatDescribeResult(Result->GetRecord())},
             {"schemeshard", Self->TabletID()},
         );
 

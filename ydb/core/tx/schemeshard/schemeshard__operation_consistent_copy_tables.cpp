@@ -27,6 +27,7 @@ static NKikimrSchemeOp::TModifyScheme CopyAnyTableTask(NKikimr::NSchemeShard::TP
 
     auto scheme = TransactionTemplate(dst.Parent().PathString(), src->IsTable() ? NKikimrSchemeOp::EOperationType::ESchemeOpCreateTable : NKikimrSchemeOp::EOperationType::ESchemeOpCreateColumnTable);
     scheme.SetFailOnExist(true);
+    scheme.SetCaptureTableSchemeSnapshot(descr.GetCaptureTableSchemeSnapshot());
 
     if (src->IsTable()) {
         auto operation = scheme.MutableCreateTable();
@@ -198,6 +199,15 @@ bool CreateConsistentCopyTables(
         const auto& dstStr = descr.GetDstPath();
 
         TPath srcPath = TPath::Resolve(srcStr, context.SS);
+        if (descr.HasExpectedSourcePathId() && srcPath.IsResolved()) {
+            const auto expectedPathId = TPathId::FromProto(descr.GetExpectedSourcePathId());
+            if (srcPath.Base()->PathId != expectedPathId) {
+                result = {CreateReject(nextId, NKikimrScheme::EStatus::StatusPreconditionFailed, TStringBuilder()
+                    << "Cannot copy " << srcStr << ": source table path changed from "
+                    << expectedPathId << " to " << srcPath.Base()->PathId)};
+                return false;
+            }
+        }
 
         {
             TPath::TChecker checks = srcPath.Check();
@@ -388,6 +398,7 @@ bool CreateConsistentCopyTables(
 
                 indexDescr.SetOmitFollowers(descr.GetOmitFollowers());
                 indexDescr.SetIsBackup(descr.GetIsBackup());
+                indexDescr.SetCaptureTableSchemeSnapshot(descr.GetCaptureTableSchemeSnapshot());
                 indexDescr.SetAllowUnderSameOperation(descr.GetAllowUnderSameOperation());
 
                 if (descr.HasTargetPathTargetState()) {

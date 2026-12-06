@@ -54,6 +54,8 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
         UNIT_ASSERT_VALUES_EQUAL(scheme.GetDependencyColumnNames(0), "a");
         UNIT_ASSERT(scheme.GetStored());
         UNIT_ASSERT(!scheme.GetWritable());
+        UNIT_ASSERT(!scheme.HasExprTextVersion());
+        UNIT_ASSERT_VALUES_EQUAL(scheme.GetExprTextVersion(), 1u);
 
         NKikimrKqp::TDefaultExpression metadata;
         UNIT_ASSERT(metadata.ParseFromString(wire));
@@ -62,6 +64,8 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
         UNIT_ASSERT_VALUES_EQUAL(metadata.GetDependencies(0), "a");
         UNIT_ASSERT(metadata.GetStored());
         UNIT_ASSERT(!metadata.GetWritable());
+        UNIT_ASSERT(!metadata.HasExprTextVersion());
+        UNIT_ASSERT_VALUES_EQUAL(metadata.GetExprTextVersion(), 1u);
     }
 
     Y_UNIT_TEST_TWIN(DescribeTableBuildingColumns, Finalized) {
@@ -251,6 +255,7 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
             column.SetDefaultKind(NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_EXPRESSION);
             auto& expression = *column.MutableDefaultFromExpression();
             expression.SetExprText("a + 1");
+            expression.SetExprTextVersion(2);
             expression.AddDependencies("a");
             expression.SetStored(stored);
 
@@ -261,6 +266,8 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
             UNIT_ASSERT_C(result.HasDefaultFromExpression(), result.DebugString());
             const auto& generated = result.GetDefaultFromExpression();
             UNIT_ASSERT_VALUES_EQUAL(generated.GetExprText(), "a + 1");
+            UNIT_ASSERT(generated.HasExprTextVersion());
+            UNIT_ASSERT_VALUES_EQUAL(generated.GetExprTextVersion(), 2u);
             UNIT_ASSERT_VALUES_EQUAL(generated.DependencyColumnNamesSize(), 1);
             UNIT_ASSERT_VALUES_EQUAL(generated.GetDependencyColumnNames(0), "a");
             UNIT_ASSERT_VALUES_EQUAL(generated.GetStored(), stored);
@@ -712,17 +719,22 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
         }
     }
 
-    Y_UNIT_TEST(ExpressionMetadataKeepsExistingWireEncoding) {
+    Y_UNIT_TEST_TWIN(ExpressionMetadataKeepsExistingWireEncoding, ExplicitVersion) {
         // DefaultKind=EXPRESSION and the original field 17 expression payload.
         const TString legacy = "\x48\x04\x8a\x01\x0c\x0a\x05" "a + 1" "\x12\x01" "a" "\x18\x01";
         NKikimrKqp::TKqpColumnMetadataProto message;
         UNIT_ASSERT(message.ParseFromString(legacy));
+        if (ExplicitVersion) {
+            message.MutableDefaultFromExpression()->SetExprTextVersion(2);
+        }
         const NYql::TKikimrColumnMetadata metadata(&message);
         UNIT_ASSERT(metadata.IsDefaultFromExpression());
         NKikimrKqp::TKqpColumnMetadataProto restored;
         metadata.ToMessage(&restored);
         const auto& expression = restored.GetDefaultFromExpression();
         UNIT_ASSERT_VALUES_EQUAL(expression.GetExprText(), "a + 1");
+        UNIT_ASSERT(expression.HasExprTextVersion());
+        UNIT_ASSERT_VALUES_EQUAL(expression.GetExprTextVersion(), ExplicitVersion ? 2u : 1u);
         UNIT_ASSERT_VALUES_EQUAL(expression.GetDependencies(0), "a");
         UNIT_ASSERT(expression.GetStored());
     }

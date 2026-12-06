@@ -10,6 +10,7 @@ ENV(YDB_TEST_PATH="ydb/tests/stress/streaming/streaming")
 
 TEST_SRCS(
     test_workload.py
+    test_streamlookup.py
 )
 
 REQUIREMENTS(ram:32 cpu:4)

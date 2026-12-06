@@ -865,6 +865,7 @@ void THive::BuildCurrentConfig() {
     const bool previousLockedTabletsSendMetrics = CurrentConfig.GetLockedTabletsSendMetrics();
     const auto previousCountersExportMode = CurrentConfig.GetCountersExportMode();
     const bool previousTrackResourceBrokerUsage = CurrentConfig.GetTrackResourceBrokerUsage();
+    const bool previousExcludeSharedCache = CurrentConfig.GetExcludeSharedCacheFromNodeMemoryUsage();
     CurrentConfig = ClusterConfig;
     CurrentConfig.MergeFrom(DatabaseConfig);
     CurrentConfig.SetTabletEventHistorySize(std::min(CurrentConfig.GetTabletEventHistorySize(), MAX_EVENT_HISTORY_SIZE));
@@ -875,6 +876,9 @@ void THive::BuildCurrentConfig() {
         broadcastLocalSettings = true;
     }
     if (CurrentConfig.GetTrackResourceBrokerUsage() != previousTrackResourceBrokerUsage) {
+        broadcastLocalSettings = true;
+    }
+    if (CurrentConfig.GetExcludeSharedCacheFromNodeMemoryUsage() != previousExcludeSharedCache) {
         broadcastLocalSettings = true;
     }
     TabletLimit.clear();
@@ -3994,6 +3998,7 @@ void THive::RemoveFromPingInProgress(TNodeId node) {
 void THive::FillLocalSettings(NKikimrLocal::THiveSettings* settings) const {
     settings->SetCountersExportMode(CurrentConfig.GetCountersExportMode());
     settings->SetTrackResourceBrokerUsage(CurrentConfig.GetTrackResourceBrokerUsage());
+    settings->SetExcludeSharedCacheFromNodeMemoryUsage(CurrentConfig.GetExcludeSharedCacheFromNodeMemoryUsage());
 }
 
 void THive::SendPing(const TNodePing& nodePing) {

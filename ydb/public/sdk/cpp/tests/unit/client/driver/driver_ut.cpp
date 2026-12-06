@@ -201,7 +201,7 @@ IGfPhGBVwOMnr+uhwtpj4PAOIrlOQD/fBsaRtYuBRdg2
         {
             Table.SessionId = "ydb://session/3?node_id=1";
             DataServer = StartGrpcServer(TStringBuilder() << "127.0.0.1:" << DataPort, Table, Query);
-            for (const auto* database : {"/Root", "/Other"}) {
+            for (const auto* database : {"", "/Root", "/Other"}) {
                 Discovery.MockResults[database];
             }
             Discovery.OnListEndpoints = [this](const auto& request, const auto&) {
@@ -595,6 +595,53 @@ Y_UNIT_TEST_SUITE(CppGrpcClientSimpleTest) {
         UNIT_ASSERT(TCacheProbeService::Released.WaitT(TDuration::Seconds(10)));
         UNIT_ASSERT(!calls.stop_requested());
     }
+
+#ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
+    Y_UNIT_TEST(RebalanceEvictsOnlyTheSelectedCachedChannel) {
+        TEndpointRemovalFixture fixture;
+        TDriver driver(fixture.Config().SetSocketIdleTimeout(TDuration::Max()).SetGrpcChannelCloseTimeout(TDuration::Zero()));
+        auto connections = CreateInternalInterface(driver);
+        auto root = connections->GetDriverState({}, {}, {}, {}, {});
+        auto other = connections->GetDriverState(std::string("/Other"), {}, {}, {}, {});
+        root->DiscoveryCompleted().GetValue(TDuration::Seconds(10));
+        other->DiscoveryCompleted().GetValue(TDuration::Seconds(10));
+        auto probe = [&](const TDbDriverStatePtr& db) {
+            return connections->GetServiceConnection<TCacheProbeService>(
+                db, {}, TRpcRequestSettings::TEndpointPolicy::UsePreferredEndpointOptionally);
+        };
+        auto [first, endpoint] = probe(root);
+        auto [second, otherEndpoint] = probe(other);
+        auto direct = connections->GetDriverState({}, endpoint.Endpoint, EDiscoveryMode::Off, {}, {});
+        auto [third, directEndpoint] = probe(direct);
+        UNIT_ASSERT(first && second && third);
+        UNIT_ASSERT_VALUES_EQUAL(endpoint.Endpoint, otherEndpoint.Endpoint);
+        UNIT_ASSERT_VALUES_EQUAL(endpoint.Endpoint, directEndpoint.Endpoint);
+        UNIT_ASSERT(endpoint.Channel && otherEndpoint.Channel && !directEndpoint.Channel);
+
+        TCacheProbeService::Released.Reset();
+        first.reset();
+        UNIT_ASSERT(!TCacheProbeService::Released.WaitT(TDuration::Zero()));
+        connections->EvictChannel(*root, endpoint.Endpoint);
+        UNIT_ASSERT(TCacheProbeService::Released.WaitT(TDuration::Zero()));
+        UNIT_ASSERT(!endpoint.Channel->Retired.load() && !endpoint.Channel->Calls.stop_requested());
+
+        TCacheProbeService::Released.Reset();
+        second.reset();
+        third.reset();
+        UNIT_ASSERT(!TCacheProbeService::Released.WaitT(TDuration::Zero()));
+        connections->EvictChannel(*direct, endpoint.Endpoint);
+        UNIT_ASSERT(TCacheProbeService::Released.WaitT(TDuration::Zero()));
+
+        auto bootstrap = connections->GetDriverState(std::string{}, {}, EDiscoveryMode::Sync, {}, {});
+        auto [bootstrapProbe, bootstrapEndpoint] = probe(bootstrap);
+        UNIT_ASSERT(bootstrapProbe && !bootstrapEndpoint.Channel);
+        TCacheProbeService::Released.Reset();
+        bootstrapProbe.reset();
+        UNIT_ASSERT(!TCacheProbeService::Released.WaitT(TDuration::Zero()));
+        connections->EvictChannel(*bootstrap, bootstrapEndpoint.Endpoint);
+        UNIT_ASSERT(TCacheProbeService::Released.WaitT(TDuration::Zero()));
+    }
+#endif
 
     Y_UNIT_TEST(ZeroTimeoutStopsTheChannelAfterPublishingDiscovery) {
         TEndpointRemovalFixture fixture;

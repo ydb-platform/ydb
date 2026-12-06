@@ -396,6 +396,16 @@ void TGRpcConnectionsDeleter::operator()(TGRpcConnectionsImpl* connections) cons
     });
 }
 
+#ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
+void TGRpcConnectionsImpl::EvictChannel(const TDbDriverState& dbState, const std::string& address) {
+    if (dbState.DiscoveryMode == EDiscoveryMode::Off || dbState.Database.empty()) {
+        ChannelPool_.DeleteChannel(address);
+    } else if (auto endpoint = dbState.EndpointPool.GetEndpoint({address, 0}, true)) {
+        ChannelPool_.DeleteChannel(endpoint.Channel->CacheKey);
+    }
+}
+#endif
+
 void TGRpcConnectionsImpl::RetireChannels(TEndpointChannels channels, TDuration timeout) {
 #ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
     for (const auto& channel : channels) {

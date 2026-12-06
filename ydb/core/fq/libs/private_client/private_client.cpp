@@ -27,22 +27,21 @@ public:
         , DeleteRateLimiterResourceTime(Counters->GetHistogram("DeleteRateLimiterResourceMs", NMonitoring::ExponentialHistogram(10, 2, 50)))
     {
 #ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
-        auto weakConnections = std::weak_ptr<TGRpcConnectionsImpl>(Connections_);
-        auto channelPoolUpdateWrapper = [weakConnections, knownEndpoints = KnownEndpoints](NYdb::NIssue::TIssues&&, EStatus status) mutable {
-            if (status != EStatus::SUCCESS) {
-                return false;
-            }
+        auto channelPoolUpdateWrapper = [weakConnections = std::weak_ptr(Connections_), weakState = std::weak_ptr(DbDriverState_),
+                                            knownEndpoints = KnownEndpoints](NYdb::NIssue::TIssues&&, EStatus status) {
             auto connections = weakConnections.lock();
-            if (!connections) {
+            auto state = weakState.lock();
+            if (status != EStatus::SUCCESS || !connections || !state) {
                 return false;
             }
-            std::vector<std::string> endpoints;
+            std::unordered_set<std::string> endpoints;
             {
                 std::lock_guard lock(knownEndpoints->Lock);
-                endpoints.assign(knownEndpoints->Endpoints.begin(), knownEndpoints->Endpoints.end());
-                knownEndpoints->Endpoints.clear();
+                endpoints.swap(knownEndpoints->Endpoints);
             }
-            connections->DeleteChannels(endpoints);
+            for (const auto& address : endpoints) {
+                connections->EvictChannel(*state, address);
+            }
             return true;
         };
         Connections_->AddPeriodicTask(channelPoolUpdateWrapper, PERIODIC_REBALANCE_INTERVAL);

@@ -677,6 +677,9 @@ public:
     TListEndpointsResult MutateDiscovery(TListEndpointsResult result, const TDbDriverState* dbDriverState);
 
     void RetireChannels(TEndpointChannels channels, TDuration timeout) override;
+#ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
+    void EvictChannel(const TDbDriverState& dbState, const std::string& address);
+#endif
     TDuration GetGrpcChannelCloseTimeout() const override { return GrpcChannelCloseTimeout_; }
 
     bool GetDrainOnDtors() const;

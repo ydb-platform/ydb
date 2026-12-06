@@ -1,4 +1,4 @@
-#include "generated_columns/generated_column.h"
+#include "generated_columns/default_column.h"
 #include "generated_columns/row_expression_determinism.h"
 #include "generated_columns/row_expression_udf_determinism.h"
 #include "yql_kikimr_provider_impl.h"
@@ -6,6 +6,7 @@
 #include "yql_kikimr_settings.h"
 
 #include <library/cpp/testing/unittest/registar.h>
+#include <ydb/core/kqp/host/kqp_translate.h>
 #include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/core/kqp/expr_nodes/kqp_expr_nodes.h>
 #include <ydb/core/scheme/scheme_tabledefs.h>
@@ -310,7 +311,7 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
             EKikimrQueryType::Ddl, "/Root", query, config->GetYqlBindingsMode(), nullptr);
         settings.SetFromConfig(*config);
 
-        auto lambdas = CompileDefaultExprs(query, columnNames, ctx, settings, modules);
+        auto lambdas = CompileDefaultExprs(query, columnNames, ctx, {settings.Build(ctx), settings.GetIsAmbiguityError(), modules});
         UNIT_ASSERT_C(lambdas, ctx.IssueManager.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(lambdas->size(), expressions.size());
 
@@ -333,7 +334,7 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
             EKikimrQueryType::Ddl, "/Root", query, config->GetYqlBindingsMode(), nullptr);
         settings.SetFromConfig(*config);
 
-        const auto lambda = CompileDefaultExpr(query, "v", ctx, settings, {});
+        const auto lambda = CompileDefaultExpr(query, "v", ctx, {settings.Build(ctx), settings.GetIsAmbiguityError(), {}});
         UNIT_ASSERT_C(lambda, ctx.IssueManager.GetIssues().ToString());
         const auto& negate = lambda->Tail();
         UNIT_ASSERT(negate.IsCallable("Not"));
@@ -356,88 +357,10 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
             EKikimrQueryType::Query, "/Root", query, config->GetYqlBindingsMode(), nullptr);
         settings.SetFromConfig(*config);
 
-        auto lambdas = CompileDefaultExprs(query, columnNames, ctx, settings, modules);
+        auto lambdas = CompileDefaultExprs(query, columnNames, ctx, {settings.Build(ctx), settings.GetIsAmbiguityError(), modules});
         UNIT_ASSERT_C(lambdas, ctx.IssueManager.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(lambdas->size(), 1);
         UNIT_ASSERT(!lambdas->front()->Tail().IsList());
-    }
-
-    Y_UNIT_TEST(GeneratedExpressionBatchCompilesInProjectionOrder) {
-        auto config = MakeIntrusive<TKikimrConfiguration>();
-        IModuleResolver::TPtr modules;
-
-        const TVector<TString> expressions = {
-            "left_value + 1",
-            "right_value + 2 -- trailing comment",
-        };
-        const TVector<TString> columnNames = {"generated_left", "generated_right"};
-        const TString query = AssembleGeneratedQuery(expressions);
-
-        UNIT_ASSERT_VALUES_EQUAL(CountOccurrences(query, "SELECT"), 1);
-        UNIT_ASSERT_VALUES_EQUAL(CountOccurrences(query, "AsTuple"), 1);
-        UNIT_ASSERT_VALUES_EQUAL(CountOccurrences(query, "__yql_generated_column_source"), 1);
-        UNIT_ASSERT_C(query.find("left_value") < query.find("right_value"), query);
-
-        TExprContext ctx;
-        NKikimr::NKqp::TKqpTranslationSettingsBuilder settings(
-            EKikimrQueryType::Query, "/Root", query, config->GetYqlBindingsMode(), nullptr);
-        settings.SetFromConfig(*config);
-
-        auto lambdas = CompileGeneratedExprs(query, columnNames, ctx, settings, modules);
-        UNIT_ASSERT_C(lambdas, ctx.IssueManager.GetIssues().ToString());
-        UNIT_ASSERT_VALUES_EQUAL(lambdas->size(), expressions.size());
-
-        for (size_t i = 0; i < lambdas->size(); ++i) {
-            THashSet<TString> refs;
-            const auto& lambda = lambdas->at(i);
-            CollectColumnRefs(lambda->Tail(), &lambda->Head().Head(), refs);
-            UNIT_ASSERT_VALUES_EQUAL(refs.size(), 1);
-            UNIT_ASSERT(refs.contains(i == 0 ? "left_value" : "right_value"));
-        }
-    }
-
-    Y_UNIT_TEST(StoredGeneratedExpressionIsNotRevalidated) {
-        auto config = MakeIntrusive<TKikimrConfiguration>();
-        IModuleResolver::TPtr modules;
-        const TVector<TString> names = {"generated_value"};
-        const TString sql = AssembleGeneratedQuery(TString("YQL::AssumeStrict(k)"));
-        NKikimr::NKqp::TKqpTranslationSettingsBuilder settings(
-            EKikimrQueryType::Query, "/Root", sql, config->GetYqlBindingsMode(), nullptr);
-        settings.SetFromConfig(*config);
-
-        TExprContext ddl;
-        UNIT_ASSERT(!CompileGeneratedExprForValidation(sql, names.front(), ddl, settings, modules));
-        UNIT_ASSERT_STRING_CONTAINS(ddl.IssueManager.GetIssues().ToString(), "does not support explicit AssumeStrict");
-
-        TExprContext dml;
-        auto lambdas = CompileGeneratedExprs(sql, names, dml, settings, modules);
-        UNIT_ASSERT_C(lambdas, dml.IssueManager.GetIssues().ToString());
-        UNIT_ASSERT(lambdas->front()->Tail().IsCallable("AssumeStrict"));
-    }
-
-    Y_UNIT_TEST(SingleGeneratedExpressionUsesScalarCompilation) {
-        auto config = MakeIntrusive<TKikimrConfiguration>();
-        IModuleResolver::TPtr modules;
-
-        const TVector<TString> expressions = {"left_value + 1"};
-        const TVector<TString> columnNames = {"generated_value"};
-        const TString query = AssembleGeneratedQuery(expressions);
-        UNIT_ASSERT_VALUES_EQUAL(query, "SELECT left_value + 1 FROM `__yql_generated_column_source`;");
-
-        TExprContext ctx;
-        NKikimr::NKqp::TKqpTranslationSettingsBuilder settings(
-            EKikimrQueryType::Query, "/Root", query, config->GetYqlBindingsMode(), nullptr);
-        settings.SetFromConfig(*config);
-
-        auto lambdas = CompileGeneratedExprs(query, columnNames, ctx, settings, modules);
-        UNIT_ASSERT_C(lambdas, ctx.IssueManager.GetIssues().ToString());
-        UNIT_ASSERT_VALUES_EQUAL(lambdas->size(), 1);
-        UNIT_ASSERT(!lambdas->front()->Tail().IsList());
-
-        THashSet<TString> refs;
-        CollectColumnRefs(lambdas->front()->Tail(), &lambdas->front()->Head().Head(), refs);
-        UNIT_ASSERT_VALUES_EQUAL(refs.size(), 1);
-        UNIT_ASSERT(refs.contains("left_value"));
     }
 
     Y_UNIT_TEST(ColumnExpressionBatchRejectsProjectionCountMismatch) {
@@ -453,7 +376,7 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
         settings.SetFromConfig(*config);
 
         const TVector<TString> columnNames = {"only_one"};
-        UNIT_ASSERT(!CompileDefaultExprs(query, columnNames, ctx, settings, modules));
+        UNIT_ASSERT(!CompileDefaultExprs(query, columnNames, ctx, {settings.Build(ctx), settings.GetIsAmbiguityError(), modules}));
         UNIT_ASSERT_STRING_CONTAINS(
             ctx.IssueManager.GetIssues().ToString(),
             "Column expression batch expected 1 projection, but got 2");

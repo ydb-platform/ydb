@@ -1,5 +1,4 @@
 #include "row_expression_determinism.h"
-#include "generated_column.h"
 #include "row_expression_udf_determinism.h"
 
 #include <ydb/core/kqp/common/pg_policy/pg_policy.h>

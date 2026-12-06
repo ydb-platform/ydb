@@ -1,0 +1,95 @@
+#include <ydb/core/kqp/provider/generated_columns/generated_column.h>
+
+#include <library/cpp/testing/unittest/registar.h>
+#include <yql/essentials/core/yql_type_annotation.h>
+
+namespace NYql {
+namespace {
+
+struct TFixture : NUnitTest::TBaseFixture {
+    TExprContext Ctx;
+    TTypeAnnotationContext Types;
+    TColumnExpressionSql Sql;
+    const TDataExprType* IntType = Ctx.MakeType<TDataExprType>(EDataSlot::Int32);
+    const TStructExprType* Row = Ctx.MakeType<TStructExprType>(TVector<const TItemExprType*>{
+        Ctx.MakeType<TItemExprType>("lhs", IntType), Ctx.MakeType<TItemExprType>("rhs", IntType)});
+    const THashSet<TString> Generated = {"first", "second"};
+    TGeneratedColumnValidation Validation{*Row, Generated, Types, nullptr, false};
+
+    TFixture() {
+        Sql.Settings.DefaultCluster = "/Root";
+        Sql.Settings.ClusterMapping["/Root"] = "kikimr";
+    }
+};
+
+} // namespace
+
+Y_UNIT_TEST_SUITE(GeneratedColumnCompiler) {
+    Y_UNIT_TEST_F(ValidatesDefinitionsIndependentlyAndReturnsDependenciesInColumnOrder, TFixture) {
+        const TVector<TGeneratedColumnDefinition> columns = {{"first", "lhs + 1", IntType}, {"second", "rhs + 2 -- comment", IntType}};
+        const auto result = CompileGeneratedColumns(columns, Sql, Ctx, /*validate=*/true, &Validation);
+        UNIT_ASSERT_C(result, Ctx.IssueManager.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(result->size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(result->at(0).Dependencies, TVector<TString>{"lhs"});
+        UNIT_ASSERT_VALUES_EQUAL(result->at(1).Dependencies, TVector<TString>{"rhs"});
+        UNIT_ASSERT(IsSameAnnotation(*result->at(0).Lambda->GetTypeAnn(), *IntType));
+    }
+
+    Y_UNIT_TEST_F(ValidationRequiresRowSchema, TFixture) {
+        const TVector<TGeneratedColumnDefinition> columns = {{"g", "lhs + 1"}};
+        UNIT_ASSERT(!CompileGeneratedColumns(columns, Sql, Ctx, /*validate=*/true));
+        UNIT_ASSERT_STRING_CONTAINS(Ctx.IssueManager.GetIssues().ToString(), "row schema is required");
+    }
+
+    Y_UNIT_TEST_F(ValidatesEachExpressionBeforeReturningResults, TFixture) {
+        const TVector<TGeneratedColumnDefinition> columns = {{"first", "lhs + 1"}, {"second", "RandomNumber(rhs)"}};
+        UNIT_ASSERT(!CompileGeneratedColumns(columns, Sql, Ctx, /*validate=*/true, &Validation));
+        const auto issues = Ctx.IssueManager.GetIssues().ToString();
+        UNIT_ASSERT_STRING_CONTAINS(issues, "Generated column second");
+        UNIT_ASSERT_STRING_CONTAINS(issues, "RandomNumber");
+    }
+
+    Y_UNIT_TEST_F(ChecksResolvedOverloadWithoutKqpSession, TFixture) {
+        UNIT_ASSERT(!ValidateGeneratedColumn({"g", "YQL::Min(CAST(lhs AS Float), CAST(rhs AS Float))"}, Sql, Validation, Ctx));
+        UNIT_ASSERT_STRING_CONTAINS(Ctx.IssueManager.GetIssues().ToString(), "floating-point min/max");
+    }
+
+    Y_UNIT_TEST_F(StandaloneInputMustBeOneExpression, TFixture) {
+        UNIT_ASSERT(!ValidateGeneratedColumn({"g", "lhs)"}, Sql, Validation, Ctx));
+        UNIT_ASSERT_STRING_CONTAINS(Ctx.IssueManager.GetIssues().ToString(), "Unexpected closing parenthesis");
+    }
+
+    Y_UNIT_TEST_F(ChecksDeclaredColumnTypeWhenProvided, TFixture) {
+        const auto* stringType = Ctx.MakeType<TDataExprType>(EDataSlot::String);
+        UNIT_ASSERT(!ValidateGeneratedColumn({"g", "lhs", stringType}, Sql, Validation, Ctx));
+        UNIT_ASSERT_STRING_CONTAINS(Ctx.IssueManager.GetIssues().ToString(), "type mismatch");
+    }
+
+    Y_UNIT_TEST_F(StoredExpressionsSkipValidationAndKeepProjectionOrder, TFixture) {
+        const TVector<TGeneratedColumnDefinition> columns = {{"first", "YQL::AssumeStrict(lhs)"}, {"second", "rhs -- comment"}};
+        UNIT_ASSERT(!CompileGeneratedColumns(columns, Sql, Ctx, /*validate=*/true, &Validation));
+        UNIT_ASSERT_STRING_CONTAINS(Ctx.IssueManager.GetIssues().ToString(), "does not support explicit AssumeStrict");
+
+        TExprContext runtime;
+        const auto stored = CompileGeneratedColumns(columns, Sql, runtime, /*validate=*/false);
+        UNIT_ASSERT_C(stored, runtime.IssueManager.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(stored->size(), 2);
+        UNIT_ASSERT(stored->at(0).Lambda->Tail().IsCallable("AssumeStrict"));
+        UNIT_ASSERT(stored->at(1).Lambda->Tail().IsCallable("Member"));
+        UNIT_ASSERT_VALUES_EQUAL(stored->at(1).Lambda->Tail().Tail().Content(), "rhs");
+    }
+
+    Y_UNIT_TEST_F(SingleTupleExpressionRemainsOneProjection, TFixture) {
+        const TVector<TGeneratedColumnDefinition> columns = {{"g", "AsTuple(lhs, rhs) -- comment"}};
+        const auto checked = CompileGeneratedColumns(columns, Sql, Ctx, /*validate=*/true, &Validation);
+        UNIT_ASSERT_C(checked, Ctx.IssueManager.GetIssues().ToString());
+        UNIT_ASSERT(checked->front().Lambda->GetTypeAnn()->GetKind() == ETypeAnnotationKind::Tuple);
+        const auto stored = CompileGeneratedColumns(columns, Sql, Ctx, /*validate=*/false);
+        UNIT_ASSERT_C(stored, Ctx.IssueManager.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(stored->size(), 1);
+        UNIT_ASSERT(stored->front().Lambda->Tail().IsList());
+        UNIT_ASSERT_VALUES_EQUAL(stored->front().Lambda->Tail().ChildrenSize(), 2);
+    }
+}
+
+} // namespace NYql

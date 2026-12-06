@@ -11,6 +11,10 @@ namespace NYql {
 
 struct TTypeAnnotationContext;
 
+bool IsNonRowColumnNode(const TExprNode& node);
+bool IsColumnReference(const TExprNode& node, const TExprNode* rowArg);
+void CollectColumnRefs(const TExprNode& body, const TExprNode* rowArg, THashSet<TString>& refs);
+
 // Higher values take precedence. Traversal prunes at ContainsNonRepeatableOperation or above.
 enum class ERowExpressionDeterminism {
     RowDeterministic,

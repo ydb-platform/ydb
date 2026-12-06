@@ -1,9 +1,6 @@
 YQL_LIBRARY()
 
 SRCS(
-    generated_columns/generated_column.cpp
-    generated_columns/row_expression_determinism.cpp
-    generated_columns/row_expression_udf_determinism.cpp
     read_attributes_utils.cpp
     rewrite_io_utils.cpp
     sql_path_aliases.cpp
@@ -38,6 +35,7 @@ PEERDIR(
     ydb/core/kqp/common/simple
     ydb/core/kqp/expr_nodes
     ydb/core/kqp/opt/cbo
+    ydb/core/kqp/provider/generated_columns
     ydb/core/kqp/query_data
     ydb/core/kqp/sql
     ydb/core/kqp/tracing
@@ -138,6 +136,10 @@ RESOURCE(
 )
 
 END()
+
+RECURSE(
+    generated_columns
+)
 
 RECURSE_FOR_TESTS(
     ut

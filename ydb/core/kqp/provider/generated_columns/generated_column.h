@@ -1,57 +1,51 @@
 #pragma once
 
-#include <ydb/core/kqp/host/kqp_translate.h>
-
-#include <yql/essentials/ast/yql_expr.h>
+#include "column_expression_sql.h"
 
 #include <util/generic/array_ref.h>
 #include <util/generic/hash_set.h>
-#include <util/generic/maybe.h>
-#include <util/generic/vector.h>
+
+namespace NKikimr::NMiniKQL {
+class IFunctionRegistry;
+}
 
 namespace NYql {
 
-// Wraps a raw GENERATED expression body in the SELECT envelope.
-TString AssembleGeneratedQuery(const TString& exprBody);
+struct TTypeAnnotationContext;
 
-// Wraps raw GENERATED expression bodies in one SELECT, using a tuple for batches.
-TString AssembleGeneratedQuery(TConstArrayRef<TString> exprBodies);
+struct TGeneratedColumnDefinition {
+    TString Name;
+    TString Expression; // Raw SQL between GENERATED ALWAYS AS (...).
+    // If supplied, also check whether the expression can initialize this column.
+    const TTypeAnnotationNode* DeclaredType = nullptr;
+};
 
-// Wraps a raw DEFAULT expression body in a FROM-less SELECT envelope.
-TString AssembleDefaultQuery(const TString& exprBody);
+// Borrowed for the duration of validation. RowType describes all available inputs,
+// including their nullability. GeneratedColumns also includes forward declarations.
+struct TGeneratedColumnValidation {
+    const TStructExprType& RowType;
+    const THashSet<TString>& GeneratedColumns;
+    TTypeAnnotationContext& Types;
+    // Without a registry, expressions invoking UDFs cannot establish a trusted binding.
+    const NKikimr::NMiniKQL::IFunctionRegistry* Registry;
+    bool DisablePgCompatibility;
+};
 
-// Wraps raw DEFAULT expression bodies in one FROM-less SELECT, using a tuple for batches.
-TString AssembleDefaultQuery(TConstArrayRef<TString> exprBodies);
+struct TCompiledGeneratedColumn {
+    TExprNode::TPtr Lambda; // Valid for the lifetime of the caller's TExprContext.
+    TVector<TString> Dependencies; // Sorted before returning a validated expression.
+};
 
-// Checks whether a closed DEFAULT expression can be evaluated as a schema literal.
-bool CanEvaluateDefaultAtCompileTime(const TExprNode& expression);
+// Validate one raw expression against a row schema, including the resolved overloads.
+// Supply DeclaredType when validating a column definition, or omit it to infer the result type.
+TMaybe<TCompiledGeneratedColumn> ValidateGeneratedColumn(const TGeneratedColumnDefinition& column,
+    const TColumnExpressionSql& sql, const TGeneratedColumnValidation& validation, TExprContext& ctx);
 
-// Identifies callables that require table, file or session context.
-bool IsNonRowColumnNode(const TExprNode& node);
+// validate=true requires a schema and validates each definition independently.
+// validate=false compiles one SELECT for the batch and returns unannotated row
+// lambdas in input order. Both modes report diagnostics through ctx.
+TMaybe<TVector<TCompiledGeneratedColumn>> CompileGeneratedColumns(TConstArrayRef<TGeneratedColumnDefinition> columns,
+    const TColumnExpressionSql& sql, TExprContext& ctx, bool validate,
+    const TGeneratedColumnValidation* schema = nullptr);
 
-bool IsColumnReference(const TExprNode& node, const TExprNode* rowArg);
-
-// Collects named reads from a scalar column expression's row argument.
-void CollectColumnRefs(const TExprNode& body, const TExprNode* rowArg, THashSet<TString>& refs);
-
-// Compiles and checks a single GENERATED definition for CREATE TABLE.
-TExprNode::TPtr CompileGeneratedExprForValidation(const TString& sqlText, const TString& columnName, TExprContext& ctx,
-    NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver);
-
-// Compiles definitions already accepted by CREATE TABLE for reads and writes.
-TMaybe<TVector<TExprNode::TPtr>> CompileGeneratedExprs(const TString& sqlText, TConstArrayRef<TString> columnNames, TExprContext& ctx,
-    NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver);
-
-bool CheckDefaultExpressionPragmas(TStringBuf prefix, const NSQLTranslation::TTranslationSettings& settings,
-    TPositionHandle pos, TExprContext& ctx);
-
-// Compiles the stored SQL text of a DEFAULT column into `(lambda '(row) <expr>)`.
-// The lambda argument is an unused empty struct: a DEFAULT expression cannot reference columns.
-TExprNode::TPtr CompileDefaultExpr(const TString& sqlText, const TString& columnName, TExprContext& ctx,
-    NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver);
-
-// Compiles an assembled DEFAULT query into one empty-row lambda per column, in columnNames order.
-TMaybe<TVector<TExprNode::TPtr>> CompileDefaultExprs(const TString& sqlText, TConstArrayRef<TString> columnNames, TExprContext& ctx,
-    NKikimr::NKqp::TKqpTranslationSettingsBuilder& settingsBuilder, const IModuleResolver::TPtr& moduleResolver);
-
-}   // namespace NYql
+} // namespace NYql

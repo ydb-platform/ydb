@@ -96,7 +96,8 @@ namespace {
         for (const auto& table : ret.Entries) {
             TStringBuilder dstPathBuilder;
             if (dstPath) { // It is not recommended to use this path for encrypted exports, because it shows real database structure in S3
-                dstPathBuilder << dstPath << TStringBuf(table.Name).RNextTok(srcPath);
+                Y_ENSURE(TStringBuf(table.Name).StartsWith(srcPath));
+                dstPathBuilder << dstPath << TStringBuf(table.Name).SubStr(srcPath.size());
             }
             result.emplace_back(table.Name, dstPathBuilder);
         }
@@ -361,7 +362,9 @@ void TCommandExportBase::ExtractParams(TConfig& config) {
     TClientCommand::ExtractParams(config);
 
     for (auto& item : Items) {
-        if (CommonSourcePath && item.Source && item.Source[0] != '/') {
+        if (CommonSourcePath && item.Source && item.Source[0] != '/'
+            && (config.Database.empty() || config.Database.StartsWith('/')
+                || !CommonDestinationPrefix || !ExclusionPatterns.empty())) {
             item.Source = CommonSourcePath + "/" + item.Source;
         }
         NConsoleClient::AdjustPath(item.Source, config);
@@ -428,10 +431,6 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
         settings.Compression(Compression);
     }
 
-    if (CommonSourcePath) {
-        settings.SourcePath(CommonSourcePath);
-    }
-
     const bool encryption = EncryptionAlgorithm && EncryptionKey;
     if (encryption) {
         settings.SymmetricEncryption(EncryptionAlgorithm, EncryptionKey);
@@ -442,9 +441,20 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
     // YDB supported recursive directories handling along with --destination-prefix option.
     // So if we use it, then we can suppose that YDB already supports expanding of items.
     const bool expandItems = (!CommonDestinationPrefix || !ExclusionPatterns.empty());
+    const bool relativeDatabase = !config.Database.empty() && !config.Database.StartsWith('/');
+    TString sourcePath = CommonSourcePath;
     if (expandItems && settings.Item_.empty()) {
+        // Use the same absolute root for listing and for the export request when the database is absolute.
+        if (sourcePath && !sourcePath.StartsWith('/') && config.Database.StartsWith('/')) {
+            NConsoleClient::AdjustPath(sourcePath, config);
+        }
         constexpr bool isFs = std::is_same_v<TSettings, NExport::TExportToFsSettings>;
-        settings.AppendItem(typename TSettings::TItem{.Src = CommonSourcePath ? CommonSourcePath : config.Database, .Dst = !encryption && !isFs ? CommonDestinationPrefix : TString{}});
+        const TString rootPath = relativeDatabase ? TString(".") : config.Database;
+        settings.AppendItem(typename TSettings::TItem{.Src = sourcePath ? sourcePath : rootPath, .Dst = !encryption && !isFs ? CommonDestinationPrefix : TString{}});
+    }
+
+    if (sourcePath) {
+        settings.SourcePath(sourcePath);
     }
 
     const auto driver = CreateDriver(config);
@@ -458,7 +468,32 @@ int TCommandExportBase::Run(TConfig& config, TSettings& settings) {
     TTableClient tableClient(driver);
 
     if (expandItems) {
-        ExpandItems(schemeClient, tableClient, settings, ExclusionPatterns, FilterAllSupportedSchemeObjects);
+        ExpandItems(schemeClient, tableClient, settings, relativeDatabase ? TVector<TRegExMatch>{} : ExclusionPatterns, FilterAllSupportedSchemeObjects);
+        if (relativeDatabase) {
+            TStringBuf sourceRoot = sourcePath ? TStringBuf(sourcePath) : TStringBuf(".");
+            while (sourceRoot.ChopSuffix("/")) {
+            }
+            for (auto& item : settings.Item_) {
+                TStringBuf source(item.Src);
+                if (source.SkipPrefix(sourceRoot) && (source.empty() || source.StartsWith('/'))) {
+                    while (source.SkipPrefix("/")) {
+                    }
+                    item.Src = source.empty() ? TString(".") : TString(source);
+                }
+                if (!TStringBuf(item.Src).StartsWith('/')) {
+                    const TString normalizedSource = NormalizePath("/" + TString(item.Src));
+                    item.Src = normalizedSource.empty() ? TString(".") : normalizedSource.substr(1);
+                }
+            }
+            // Let the server resolve absolute paths that could not be made root-relative.
+            std::erase_if(settings.Item_, [&](const auto& item) {
+                return !TStringBuf(item.Src).StartsWith('/')
+                    && IsItemExcluded(item, ExclusionPatterns);
+            });
+            for (const auto& pattern : ExclusionPatterns) {
+                settings.AppendExcludeRegexp(pattern.GetRegExpr().c_str());
+            }
+        }
         if (settings.Item_.empty()) {
             if (!ExclusionPatterns.empty()) {
                 Cerr << "No items to export after applying exclude filters" << Endl;

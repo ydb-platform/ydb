@@ -282,7 +282,9 @@ namespace NKikimr::NDDisk {
             return true;
         }
         // Every barrier header that was written has a nonzero RecordLsn (it is incremented before the
-        // write); a zero one cannot replace anything and must not grow the table.
+        // write); a zero one cannot replace anything and must not grow the table. Otherwise the table
+        // could end in an empty entry, whose positions RestoreBarriers lists as holes while
+        // FreeBarrierPosition (0 for an empty entry) also points into it, so a slot would be handed out twice.
         if (header->RecordLsn == 0) {
             YDB_LOG_ERROR("TPersistentBufferBarriersManager::AddBarrier barrier header with zero RecordLsn is skipped",
                 {"marker", "BSDD48"},
@@ -355,11 +357,7 @@ namespace NKikimr::NDDisk {
         return true;
     }
 
-    std::vector<ui64> TPersistentBufferBarriersManager::Uncompact(const ui8* data, bool isCompact) {
-        return TryUncompact(data, isCompact).value_or(std::vector<ui64>());
-    }
-
-    std::optional<std::vector<ui64>> TPersistentBufferBarriersManager::TryUncompact(const ui8* data, bool isCompact) {
+    std::optional<std::vector<ui64>> TPersistentBufferBarriersManager::Uncompact(const ui8* data, bool isCompact) {
         std::vector<ui64> res;
         constexpr size_t lsnSize = sizeof(ui64);
         ui64 first = 0;
@@ -478,7 +476,7 @@ namespace NKikimr::NDDisk {
                 {"recordLsn", header->RecordLsn});
             return false;
         }
-        auto lsns = TryUncompact(erasesHeader->CompactLsns, header->Flags & TPersistentBufferHeader::IS_ERASE_COMPACT);
+        auto lsns = Uncompact(erasesHeader->CompactLsns, header->Flags & TPersistentBufferHeader::IS_ERASE_COMPACT);
         if (!lsns) {
             YDB_LOG_ERROR("TPersistentBufferBarriersManager::AddErase malformed erase record is skipped",
                 {"marker", "BSDD47"},

@@ -12321,12 +12321,14 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
     // record 2 (after its identity fields, which still match), restarts the buffer and verifies that
     // the damaged header is skipped while record 1 is restored. With neither callback both records
     // are expected to be restored (control case). When `corruptBarrier` is set it is applied to every
-    // barrier (registration) header sector instead, and restore must then drop all registrations.
+    // barrier (registration) header sector. With `expectBarriersDropped` restore must drop all
+    // registrations (and with them the records) instead of keeping the records.
     // `restartBarriersLimit` overrides MaxBarriersLimit of the restarted buffer.
     void CheckCorruptedHeaderIsSkippedOnRestore(ui32 pdiskId,
             const std::function<void(NDDisk::TPersistentBufferHeader&, NDDisk::TPersistentBufferLsnRecordHeader&)>& corrupt,
             const std::function<void(NDDisk::TPersistentBufferHeader&)>& corruptBarrier = {},
-            bool checksumsDisabled = true, std::optional<ui32> restartBarriersLimit = std::nullopt) {
+            bool expectBarriersDropped = false, bool checksumsDisabled = true,
+            std::optional<ui32> restartBarriersLimit = std::nullopt) {
         TTestContext ctx;
         ctx.Runtime.RegisterService(MakeBlobStorageNodeWardenID(NodeId), ctx.Edge);
         constexpr ui32 SlotId = 1;
@@ -12370,20 +12372,21 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                     sector + sizeof(NDDisk::TPersistentBufferHeader)));
         }
 
-        if (corruptBarrier) {
-            ui32 barrierSectors = 0;
-            for (auto& [_, chunk] : chunkData) {
-                for (ui32 offset = 0; offset + BlockSize <= chunk.size(); offset += BlockSize) {
-                    auto* header = reinterpret_cast<NDDisk::TPersistentBufferHeader*>(chunk.Detach() + offset);
-                    if (memcmp(header->Signature, NDDisk::TPersistentBufferHeader::PersistentBufferHeaderSignature, 16) == 0
-                            && (header->Flags & NDDisk::TPersistentBufferHeader::IS_BARRIER)) {
+        ui32 barrierSectors = 0;
+        for (auto& [_, chunk] : chunkData) {
+            for (ui32 offset = 0; offset + BlockSize <= chunk.size(); offset += BlockSize) {
+                auto* header = reinterpret_cast<NDDisk::TPersistentBufferHeader*>(chunk.Detach() + offset);
+                if (memcmp(header->Signature, NDDisk::TPersistentBufferHeader::PersistentBufferHeaderSignature, 16) == 0
+                        && (header->Flags & NDDisk::TPersistentBufferHeader::IS_BARRIER)) {
+                    if (corruptBarrier) {
                         corruptBarrier(*header);
-                        ++barrierSectors;
                     }
+                    ++barrierSectors;
                 }
             }
-            UNIT_ASSERT_VALUES_EQUAL(barrierSectors, 1u);
         }
+        // The registration's barrier header must be on disk, otherwise the barrier checks below are vacuous.
+        UNIT_ASSERT_VALUES_EQUAL(barrierSectors, 1u);
 
         std::vector<ui32> persistentBufferChunks;
         for (ui32 i = 0; i < PersistentBufferInitChunks; ++i) {
@@ -12407,7 +12410,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         }
         const TDiskHandle disk2 = CreateDDiskWithRestoredChunkData(ctx, pdiskId, SlotId,
             persistentBufferChunks, persistentBufferUniqueId, chunkData, format);
-        if (corruptBarrier) {
+        if (expectBarriersDropped) {
             // TEvGetPersistentBufferInfo is answered at once, even while restore is still in progress, so
             // wait for the restored buffer to become ready before checking what restore kept.
             const TActorId restoredPersistentBufferActorId =
@@ -12458,14 +12461,15 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
     // MaxBarriersLimit, so a barrier header at or above the limit of the restarted buffer is skipped
     // together with the registrations it carries.
     Y_UNIT_TEST(PersistentBufferRestoreSkipsBarrierWithoutChecksumsBeyondLowerLimit) {
-        CheckCorruptedHeaderIsSkippedOnRestore(122, {}, [](NDDisk::TPersistentBufferHeader&) {},
+        CheckCorruptedHeaderIsSkippedOnRestore(122, {}, {}, /*expectBarriersDropped=*/true,
             /*checksumsDisabled=*/true, /*restartBarriersLimit=*/0);
     }
 
     // A header protected by a checksum is trusted: a MaxBarriersLimit lowered below its RecordIdx
     // across a restart must not drop the registration or the records of that tablet.
     Y_UNIT_TEST(PersistentBufferRestoreKeepsChecksumProtectedBarrierBeyondLowerLimit) {
-        CheckCorruptedHeaderIsSkippedOnRestore(121, {}, {}, /*checksumsDisabled=*/false, /*restartBarriersLimit=*/0);
+        CheckCorruptedHeaderIsSkippedOnRestore(121, {}, {}, /*expectBarriersDropped=*/false,
+            /*checksumsDisabled=*/false, /*restartBarriersLimit=*/0);
     }
 
     // BatchSize is read from disk: a value whose record headers do not fit in the header sector
@@ -12487,7 +12491,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             CheckCorruptedHeaderIsSkippedOnRestore(pdiskId++, {},
                 [&](NDDisk::TPersistentBufferHeader& header) {
                     header.RecordIdx = recordIdx;
-                });
+                }, /*expectBarriersDropped=*/true);
         }
     }
 

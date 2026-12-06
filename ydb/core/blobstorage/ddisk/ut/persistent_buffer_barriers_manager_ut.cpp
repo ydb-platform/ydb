@@ -207,7 +207,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
             !(header.Header.Flags & TPersistentBufferHeader::IS_ERASE_COMPACT),
             "IS_ERASE_COMPACT must not be set when data fits in raw storage");
 
-        auto recovered = mgr.Uncompact(header.CompactLsns, false);
+        auto recovered = mgr.Uncompact(header.CompactLsns, false).value();
         UNIT_ASSERT_VALUES_EQUAL(recovered.size(), MaxRawLsns);
         for (ui64 i = 1; i <= MaxRawLsns; i++) {
             UNIT_ASSERT_VALUES_EQUAL(recovered[i - 1], i * 10);
@@ -228,7 +228,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         UNIT_ASSERT(mgr.Compact(oldLsns, newLsns, header));
         UNIT_ASSERT(!(header.Header.Flags & TPersistentBufferHeader::IS_ERASE_COMPACT));
 
-        auto recovered = mgr.Uncompact(header.CompactLsns, false);
+        auto recovered = mgr.Uncompact(header.CompactLsns, false).value();
         std::vector<ui64> expected = {10ULL, 20ULL, 30ULL};
         UNIT_ASSERT_VALUES_EQUAL(recovered, expected);
     }
@@ -248,7 +248,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         UNIT_ASSERT(mgr.Compact(oldLsns, newLsns, header));
         UNIT_ASSERT(header.Header.Flags & TPersistentBufferHeader::IS_ERASE_COMPACT);
 
-        auto recovered = mgr.Uncompact(header.CompactLsns, true);
+        auto recovered = mgr.Uncompact(header.CompactLsns, true).value();
         UNIT_ASSERT_VALUES_EQUAL(recovered.size(), MaxRawLsns + 1);
         for (ui64 i = 1; i <= MaxRawLsns + 1; i++) {
             UNIT_ASSERT_VALUES_EQUAL(recovered[i - 1], i);
@@ -289,7 +289,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         UNIT_ASSERT(header.Header.Flags & TPersistentBufferHeader::IS_ERASE_COMPACT);
 
         bool isCompact = (header.Header.Flags & TPersistentBufferHeader::IS_ERASE_COMPACT) != 0;
-        auto recovered = mgr.Uncompact(header.CompactLsns, isCompact);
+        auto recovered = mgr.Uncompact(header.CompactLsns, isCompact).value();
 
         const ui64 expectedCount = MaxRawLsns + 1;
         UNIT_ASSERT_VALUES_EQUAL(recovered.size(), expectedCount);
@@ -311,7 +311,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         UNIT_ASSERT(!(header.Header.Flags & TPersistentBufferHeader::IS_ERASE_COMPACT));
 
         bool isCompact = (header.Header.Flags & TPersistentBufferHeader::IS_ERASE_COMPACT) != 0;
-        auto recovered = mgr.Uncompact(header.CompactLsns, isCompact);
+        auto recovered = mgr.Uncompact(header.CompactLsns, isCompact).value();
         std::vector<ui64> expected = {5ULL, 15ULL, 25ULL, 35ULL};
         UNIT_ASSERT_VALUES_EQUAL(recovered, expected);
 
@@ -724,7 +724,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
             "IS_ERASE_COMPACT must not be set for 4 unique LSNs");
 
         bool isCompact = (header.Header.Flags & TPersistentBufferHeader::IS_ERASE_COMPACT) != 0;
-        auto recovered = mgr.Uncompact(header.CompactLsns, isCompact);
+        auto recovered = mgr.Uncompact(header.CompactLsns, isCompact).value();
         std::vector<ui64> expected = {10ULL, 20ULL, 30ULL, 40ULL};
         UNIT_ASSERT_VALUES_EQUAL(recovered, expected);
     }
@@ -745,7 +745,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
             "IS_ERASE_COMPACT must not be set for 4 unique LSNs");
 
         bool isCompact = (header.Header.Flags & TPersistentBufferHeader::IS_ERASE_COMPACT) != 0;
-        auto recovered = mgr.Uncompact(header.CompactLsns, isCompact);
+        auto recovered = mgr.Uncompact(header.CompactLsns, isCompact).value();
         UNIT_ASSERT_VALUES_EQUAL(recovered, newLsns);
     }
 
@@ -768,7 +768,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
             "IS_ERASE_COMPACT must be set for 550 unique LSNs");
 
         bool isCompact = (header.Header.Flags & TPersistentBufferHeader::IS_ERASE_COMPACT) != 0;
-        auto recovered = mgr.Uncompact(header.CompactLsns, isCompact);
+        auto recovered = mgr.Uncompact(header.CompactLsns, isCompact).value();
 
         // Must recover exactly 550 unique LSNs (1..550).
         UNIT_ASSERT_VALUES_EQUAL_C(recovered.size(), 550u,
@@ -1119,25 +1119,24 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
 
     // LEB128 deltas of a compact erase record come from disk: a run of continuation bytes longer
     // than a ui64 can hold must be reported as malformed instead of shifting by >= 64 bits.
-    Y_UNIT_TEST(TryUncompactRejectsOverlongLeb128Delta) {
+    Y_UNIT_TEST(UncompactRejectsOverlongLeb128Delta) {
         auto mgr = MakeManager();
         auto header = MakeCompactEraseHeader(100);
         // Eleven 0xFF bytes: rejected by the top-bits check of the tenth byte (shift 63).
         memset(header.CompactLsns + sizeof(ui64), 0xFF, 11);
         header.CompactLsns[sizeof(ui64) + 11] = 0x01;
-        UNIT_ASSERT(!mgr.TryUncompact(header.CompactLsns, true).has_value());
-        UNIT_ASSERT(mgr.Uncompact(header.CompactLsns, true).empty());
+        UNIT_ASSERT(!mgr.Uncompact(header.CompactLsns, true).has_value());
 
         // 0x80 bytes keep the continuation bit without setting payload bits, so the 10th byte passes the
         // top-bits check and only the shift >= 64 guard rejects the 11th.
         header = MakeCompactEraseHeader(100);
         memset(header.CompactLsns + sizeof(ui64), 0x80, 12);
         header.CompactLsns[sizeof(ui64) + 12] = 0x01;
-        UNIT_ASSERT(!mgr.TryUncompact(header.CompactLsns, true).has_value());
+        UNIT_ASSERT(!mgr.Uncompact(header.CompactLsns, true).has_value());
     }
 
     // A delta whose continuation byte is the last byte of the buffer is unterminated.
-    Y_UNIT_TEST(TryUncompactRejectsUnterminatedDeltaAtBufferEnd) {
+    Y_UNIT_TEST(UncompactRejectsUnterminatedDeltaAtBufferEnd) {
         auto mgr = MakeManager();
         auto header = MakeCompactEraseHeader(100);
         // Terminated two-byte deltas (129) up to the end of the buffer, then one continuation byte.
@@ -1145,37 +1144,37 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         for (size_t pos = sizeof(ui64); pos < TPersistentBufferFastErases::ErasesBufferSize; ++pos) {
             header.CompactLsns[pos] = (pos - sizeof(ui64)) % 2 == 0 ? 0x81 : 0x01;
         }
-        UNIT_ASSERT(!mgr.TryUncompact(header.CompactLsns, true).has_value());
+        UNIT_ASSERT(!mgr.Uncompact(header.CompactLsns, true).has_value());
         // Without the trailing continuation byte the same buffer is a valid list of deltas.
         header.CompactLsns[TPersistentBufferFastErases::ErasesBufferSize - 1] = 0x00;
-        const auto lsns = mgr.TryUncompact(header.CompactLsns, true);
+        const auto lsns = mgr.Uncompact(header.CompactLsns, true);
         UNIT_ASSERT(lsns.has_value());
         UNIT_ASSERT_VALUES_EQUAL(lsns->size(), 1 + (TPersistentBufferFastErases::ErasesBufferSize - sizeof(ui64)) / 2);
     }
 
-    Y_UNIT_TEST(TryUncompactRejectsDeltaOverflowingUi64) {
+    Y_UNIT_TEST(UncompactRejectsDeltaOverflowingUi64) {
         auto mgr = MakeManager();
         auto header = MakeCompactEraseHeader(100);
         // Ten bytes encode a delta >= 2^63; 0x7F in the last byte sets bits above bit 63.
         ui8* p = header.CompactLsns + sizeof(ui64);
         memset(p, 0xFF, 9);
         p[9] = 0x7F;
-        UNIT_ASSERT(!mgr.TryUncompact(header.CompactLsns, true).has_value());
+        UNIT_ASSERT(!mgr.Uncompact(header.CompactLsns, true).has_value());
 
         // prev + delta wrapping around ui64 is malformed too.
         header = MakeCompactEraseHeader(Max<ui64>() - 1);
         header.CompactLsns[sizeof(ui64)] = 0x05;
-        UNIT_ASSERT(!mgr.TryUncompact(header.CompactLsns, true).has_value());
+        UNIT_ASSERT(!mgr.Uncompact(header.CompactLsns, true).has_value());
     }
 
-    Y_UNIT_TEST(TryUncompactAcceptsMaxLengthLeb128Delta) {
+    Y_UNIT_TEST(UncompactAcceptsMaxLengthLeb128Delta) {
         auto mgr = MakeManager();
         auto header = MakeCompactEraseHeader(1);
         // delta = 2^63 - 1 is the largest delta that fits: nine bytes, the last one without continuation bit.
         ui8* p = header.CompactLsns + sizeof(ui64);
         memset(p, 0xFF, 8);
         p[8] = 0x7F;
-        const auto lsns = mgr.TryUncompact(header.CompactLsns, true);
+        const auto lsns = mgr.Uncompact(header.CompactLsns, true);
         UNIT_ASSERT(lsns.has_value());
         const std::vector<ui64> expected = {1, 1 + (Max<ui64>() >> 1)};
         UNIT_ASSERT_VALUES_EQUAL(*lsns, expected);

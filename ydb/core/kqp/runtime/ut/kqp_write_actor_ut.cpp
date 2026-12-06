@@ -18,6 +18,7 @@
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/tx_proxy/mon.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
+#include <ydb/library/testlib/helpers.h>
 
 #include <yql/essentials/minikql/mkql_string_util.h>
 
@@ -130,9 +131,13 @@ public:
         : TSinkOwner(callbacks, MakeSettings(kind))
     {}
 
-    TSinkOwner(TCallbacks& callbacks, NKikimrKqp::TKqpTableSinkSettings settings)
+    TSinkOwner(TCallbacks& callbacks, NKikimrKqp::TKqpTableSinkSettings settings,
+            TIntrusivePtr<TKqpCounters> counters = MakeIntrusive<TKqpCounters>(MakeIntrusive<NMonitoring::TDynamicCounters>()),
+            THashMap<TString, TString> taskParams = {})
         : Callbacks(callbacks)
         , Settings(std::move(settings))
+        , Counters(std::move(counters))
+        , TaskParams(std::move(taskParams))
         , Alloc(std::make_shared<TScopedAlloc>(__LOCATION__))
         , MemoryInfo("KqpDirectWriteActorTest")
         , HolderFactory(Alloc->Ref(), MemoryInfo)
@@ -148,7 +153,7 @@ public:
     void Bootstrap() {
         TGuard guard(*Alloc);
         auto factory = MakeIntrusive<TDqAsyncIoFactory>();
-        RegisterKqpWriteActor(*factory, MakeIntrusive<TKqpCounters>(MakeIntrusive<NMonitoring::TDynamicCounters>()));
+        RegisterKqpWriteActor(*factory, Counters);
         NYql::NDqProto::TTaskOutput output;
         output.MutableSink()->SetType(TString(NYql::KqpTableSinkName));
         output.MutableSink()->MutableSettings()->PackFrom(Settings);
@@ -161,7 +166,7 @@ public:
             .TaskId = 1,
             .Callback = &Callbacks,
             .SecureParams = params,
-            .TaskParams = params,
+            .TaskParams = TaskParams,
             .TypeEnv = TypeEnv,
             .HolderFactory = HolderFactory,
             .Alloc = Alloc,
@@ -198,6 +203,8 @@ private:
 
     TCallbacks& Callbacks;
     const NKikimrKqp::TKqpTableSinkSettings Settings;
+    TIntrusivePtr<TKqpCounters> Counters;
+    const THashMap<TString, TString> TaskParams;
     std::shared_ptr<TScopedAlloc> Alloc;
     TMemoryUsageHolder MemoryInfo;
     THolderFactory HolderFactory;
@@ -210,7 +217,8 @@ public:
     using TWrite = TEvPipeCache::TEvForward::TPtr;
 
     explicit TSinkFixture(ETableKind kind = ETableKind::Column, i64 memoryLimit = 64_MB,
-            TPartitions partitions = {{ShardId, Nothing()}}, ui64 maxRetryResolvesPerShard = 5)
+            TPartitions partitions = {{ShardId, Nothing()}}, ui64 maxRetryResolvesPerShard = 5,
+            bool enableStreamingQueriesCounters = false, THashMap<TString, TString> taskParams = {})
         : PreviousSettings(GetWriteActorSettings())
         , Kind(kind)
         , RowPartitions(std::move(partitions))
@@ -221,14 +229,16 @@ public:
         settings->MaxRetryResolvesPerShard = maxRetryResolvesPerShard;
         SetWriteActorSettings(settings);
 
-        Runtime.Initialize(TAppPrepare().Unwrap());
+        auto app = TAppPrepare();
+        app.FeatureFlags.SetEnableStreamingQueriesCounters(enableStreamingQueriesCounters);
+        Runtime.Initialize(app.Unwrap());
         Runtime.SetDispatchTimeout(TDuration::Seconds(5));
         Edge = Runtime.AllocateEdgeActor();
         SchemeCache = Runtime.AllocateEdgeActor();
         PipeCache = Runtime.AllocateEdgeActor();
         Runtime.RegisterService(MakeSchemeCacheID(), SchemeCache);
         Runtime.RegisterService(MakePipePerNodeCacheID(false), PipeCache);
-        Owner = Runtime.Register(new TSinkOwner(Callbacks, Kind));
+        Owner = Runtime.Register(new TSinkOwner(Callbacks, MakeSettings(Kind), Counters, std::move(taskParams)));
         Resolve();
         UNIT_ASSERT_VALUES_EQUAL(Callbacks.Resumes, 1);
     }
@@ -278,6 +288,10 @@ public:
             UNIT_ASSERT(result.emplace(shardId, std::move(event)).second);
         }
         return result;
+    }
+
+    NMonitoring::TDynamicCounterPtr GetSinkCounters() const {
+        return Counters->GetKqpCounters()->FindSubgroup("subsystem", "DqSinkTracker");
     }
 
     void AssertNoWrites() {
@@ -443,6 +457,7 @@ private:
         Runtime.Send(event->Sender, SchemeCache, new TEvTxProxySchemeCache::TEvResolveKeySetResult(request));
     }
 
+    TIntrusivePtr<TKqpCounters> Counters = MakeIntrusive<TKqpCounters>(MakeIntrusive<NMonitoring::TDynamicCounters>());
     const TWriteActorSettings PreviousSettings;
     const ETableKind Kind;
     TPartitions RowPartitions;
@@ -1302,6 +1317,56 @@ Y_UNIT_TEST_SUITE(KqpDirectWriteActor) {
         UNIT_ASSERT_VALUES_EQUAL(fixture.Callbacks.SavedCheckpoints, TVector<ui64>{1});
     }
 
+    Y_UNIT_TEST_TWIN(StreamingQuerySinkCounters, EnableCounters) {
+        const TString queryPath = "/Root/streaming_query";
+        TSinkFixture fixture(ETableKind::Row, 64_MB, {{ShardId, Nothing()}}, 5, EnableCounters, {{"query_path", queryPath}});
+        const auto tracker = fixture.GetSinkCounters();
+        if (!EnableCounters) {
+            UNIT_ASSERT(!tracker);
+            return;
+        }
+        UNIT_ASSERT(tracker);
+        const auto sink = tracker->FindSubgroup("sink", "TableSink");
+        UNIT_ASSERT(sink);
+        const auto query = sink->FindSubgroup("path", queryPath);
+        UNIT_ASSERT(query);
+        const auto counter = query->FindCounter("InFlyCheckpoints");
+        UNIT_ASSERT(counter);
+        UNIT_ASSERT_VALUES_EQUAL(counter->Val(), 0);
+        const auto egressDataRate = query->FindCounter("EgressDataRate");
+        UNIT_ASSERT(egressDataRate);
+        UNIT_ASSERT_VALUES_EQUAL(egressDataRate->Val(), 0);
+
+        fixture.Write(1, MakeCheckpoint(1));
+        const auto write = fixture.GrabWrite();
+        UNIT_ASSERT_VALUES_EQUAL(counter->Val(), 1);
+
+        // A checkpoint queued behind the active one must not increase the gauge.
+        fixture.Write(2, MakeCheckpoint(2));
+        UNIT_ASSERT_VALUES_EQUAL(counter->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(egressDataRate->Val(), 0);
+        fixture.Acknowledge(write);
+        const auto firstWriteBytes = egressDataRate->Val();
+        UNIT_ASSERT(firstWriteBytes > 0);
+        fixture.Execute([&](auto& sink, auto&) {
+            UNIT_ASSERT_VALUES_EQUAL(firstWriteBytes, sink.GetEgressStats().Bytes);
+        });
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Callbacks.SavedCheckpoints, TVector<ui64>{1});
+        const auto secondWrite = fixture.GrabWrite(2);
+        UNIT_ASSERT_VALUES_EQUAL(counter->Val(), 1);
+        fixture.Acknowledge(secondWrite);
+        UNIT_ASSERT(egressDataRate->Val() > firstWriteBytes);
+        fixture.Execute([&](auto& sink, auto&) {
+            UNIT_ASSERT_VALUES_EQUAL(egressDataRate->Val(), sink.GetEgressStats().Bytes);
+        });
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Callbacks.SavedCheckpoints, (TVector<ui64>{1, 2}));
+        UNIT_ASSERT_VALUES_EQUAL(counter->Val(), 0);
+    }
+
+    Y_UNIT_TEST(NoSinkCountersForRegularQuery) {
+        TSinkFixture fixture(ETableKind::Row, 64_MB, {{ShardId, Nothing()}}, 5, true);
+        UNIT_ASSERT(!fixture.GetSinkCounters());
+    }
 }
 
 } // namespace NKikimr::NKqp

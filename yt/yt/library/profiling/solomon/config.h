@@ -77,9 +77,9 @@ struct TSolomonExporterMetricsAllowDenyRule
 struct TSolomonExporterMetricsAllowDenyRules
     : public NYTree::TYsonStructLite
 {
-    // To filter metrics exported by the "/solomon/shard/<shard>" endpoint.
+    // These rules apply only to the corresponding shard endpoint, i.e. "/solomon/shard/<shard>".
     THashMap<std::string, TSolomonExporterMetricsAllowDenyRule> Shards;
-    // Applied to every endpoint, in addition to any shard-specific rule.
+    // These rules apply to every endpoint, in addition to any shard-specific rule.
     TSolomonExporterMetricsAllowDenyRule Global;
 
     bool Empty() const;

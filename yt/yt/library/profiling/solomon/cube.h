@@ -183,7 +183,7 @@ public:
     void DumpCube(NProto::TCube* cube, const TTagIdList& extraTagIds = {}) const;
 
     void ReconfigureWindowSize(int newWindowSize);
-    void RebindProjectionCookie(TProjectionCookie& cookie) const;
+    void RebindProjectionCookie(TProjectionCookie* cookie) const;
 
 private:
     int WindowSize_;

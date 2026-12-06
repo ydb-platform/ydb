@@ -4,6 +4,7 @@
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/schemeshard/index/index_utils.h>
 #include <ydb/core/tx/schemeshard/index/common.h>
+#include <ydb/core/tx/schemeshard/schemeshard_cdc_stream_common.h>
 #include <ydb/core/statistics/events.h>
 #include <ydb/core/statistics/service_id.h>
 
@@ -1038,6 +1039,11 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> PrepareVectorIndexPropose(
     );
 
     return propose;
+}
+
+static bool RebuiltIndexHasCdcStream(TSchemeShard* ss, const TIndexBuildInfo& buildInfo) {
+    const auto indexPath = TPath::Init(buildInfo.TablePathId, ss).Dive(buildInfo.IndexName);
+    return indexPath.IsResolved() && !indexPath.IsDeleted() && NCdcStreamAtTable::HasCdcStreamOnImplTables(indexPath);
 }
 
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> ApplyPropose(
@@ -3587,6 +3593,14 @@ public:
             } else if (!buildInfo.LockTxDone) {
                 Send(Self->SelfId(), MakeHolder<TEvSchemeShard::TEvNotifyTxCompletion>(ui64(buildInfo.LockTxId)));
             } else {
+                if (buildInfo.IsRebuild && RebuiltIndexHasCdcStream(Self, buildInfo)) {
+                    // A stream created before the lock would be dropped by the replacing move.
+                    NIceDb::TNiceDb db(txc.DB);
+                    Self->PersistBuildIndexAddIssue(db, buildInfo, "Cannot rebuild index with cdc streams");
+                    ChangeState(BuildId, TIndexBuildInfo::EState::Rejection_Unlocking);
+                    Progress(BuildId);
+                    break;
+                }
                 if (buildInfo.IsBuildColumns()) {
                     if (buildInfo.HasFromSequenceBuildColumn()) {
                         ChangeState(BuildId, TIndexBuildInfo::EState::CreateBuildSequence);

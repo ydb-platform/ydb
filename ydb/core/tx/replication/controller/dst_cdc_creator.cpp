@@ -1,13 +1,13 @@
 #include "dst_cdc_creator.h"
 #include "dst_creator.h"
-#include "topic_mirror.h"
 #include "target_cdc.h"
 
 #include <ydb/core/base/path.h>
-#include <ydb/core/persqueue/public/schema/schema_propose.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/ydb_convert/table_description.h>
+
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 
 #include <google/protobuf/util/message_differencer.h>
 #include <util/generic/algorithm.h>
@@ -34,7 +34,20 @@ void CopyTopicSetup(const NKikimrPQ::TPQTabletConfig& source, NKikimrPQ::TPQTabl
 
 } // anonymous namespace
 
-bool TCdcCreation::Prepare(const NYdb::NTopic::TTopicDescription& topic, const TString& database, TString& error) {
+bool TCdcCreation::MatchesSource(const NYdb::NTable::TTableDescription& table) const {
+    const auto& expected = Settings.SourceStream;
+    const auto& feeds = table.GetChangefeedDescriptions();
+    const auto feed = FindIf(feeds, [&](const auto& item) { return item.GetName() == expected.name(); });
+    if (feed == feeds.end()) {
+        return false;
+    }
+
+    Ydb::Table::ChangefeedDescription actual;
+    feed->SerializeTo(actual);
+    return google::protobuf::util::MessageDifferencer::Equivalent(expected, actual);
+}
+
+bool TCdcCreation::Prepare(const NYdb::NTopic::TTopicDescription& topic, TString& error) {
     const auto& source = Settings.SourceStream;
     if (!EqualToOneOf(source.state(), Ydb::Table::ChangefeedDescription::STATE_ENABLED,
             Ydb::Table::ChangefeedDescription::STATE_DISABLED)
@@ -54,11 +67,12 @@ bool TCdcCreation::Prepare(const NYdb::NTopic::TTopicDescription& topic, const T
     Definition.MutableStreamDescription()->SetState(NKikimrSchemeOp::ECdcStreamStateDisabled);
 
     const auto marker = topic.GetAttributes().find("_ydb_replication_consumer");
-    const auto consumer = FindIf(topic.GetConsumers(), [&](const auto& value) {
-        return value.GetConsumerName() == Settings.Consumer;
-    });
-    if (Settings.Consumer.empty() || marker == topic.GetAttributes().end() || marker->second != Settings.Consumer
-        || consumer == topic.GetConsumers().end() || !consumer->GetImportant())
+    const bool registered = !Settings.Consumer.empty() && marker != topic.GetAttributes().end()
+        && (marker->second == Settings.Consumer || marker->second == "shared/" + Settings.Consumer)
+        && AnyOf(topic.GetConsumers(), [&](const auto& value) {
+            return value.GetConsumerName() == marker->second && value.GetImportant();
+        });
+    if (!registered)
     {
         error = "CDC source consumer must be registered before destination creation";
         return false;
@@ -85,18 +99,10 @@ bool TCdcCreation::Prepare(const NYdb::NTopic::TTopicDescription& topic, const T
 
     Definition.SetTopicPartitions(partitions.size());
     ActivateOnDetach = source.state() == Ydb::Table::ChangefeedDescription::STATE_ENABLED;
-    auto request = BuildTopicMirrorRequest(topic, Settings.Consumer);
-    request.mutable_partitioning_settings()->set_min_active_partitions(Definition.GetTopicPartitions());
+    return true;
+}
 
-    NKikimrSchemeOp::TModifyScheme proposal;
-    auto result = NPQ::NSchema::ProposeCreateTopic(proposal, std::move(request),
-        database, database, Definition.GetStreamDescription().GetName());
-    if (!result) {
-        error = result.GetErrorMessage();
-        return false;
-    }
-
-    const auto& config = proposal.GetCreatePersQueueGroup().GetPQTabletConfig();
+bool TCdcCreation::SetTopicSetup(const NKikimrPQ::TPQTabletConfig& config, TString& error) {
     Definition.SetRetentionPeriodSeconds(config.GetPartitionConfig().GetLifetimeSeconds());
     Topic.SetReplicationSourceConsumer(Settings.Consumer);
     CopyTopicSetup(config, Topic);

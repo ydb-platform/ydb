@@ -464,6 +464,9 @@ public:
         YQL_ENSURE(prepareResult.PreparingQuery->GetVersion() == NKikimrKqp::TPreparedQuery::VERSION_PHYSICAL_V1);
         prepareResult.QueryPlan = prepareResult.PreparingQuery->GetPhysicalQuery().GetQueryPlan();
         prepareResult.QueryAst = prepareResult.PreparingQuery->GetPhysicalQuery().GetQueryAst();
+        if (TransformCtx) {
+            prepareResult.PreCboSnapshot = std::exchange(TransformCtx->PreCboSnapshot, std::nullopt);
+        }
 
         prepareResult.NeedToSplit = false;
         prepareResult.AllowCache = KeepInCache;

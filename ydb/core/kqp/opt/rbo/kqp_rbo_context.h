@@ -7,6 +7,7 @@
 
 #include <library/cpp/json/writer/json_value.h>
 
+#include <functional>
 #include <optional>
 #include <utility>
 #include <util/generic/hash.h>
@@ -33,7 +34,7 @@ class TCompileTrace;
 class TRBOContext {
 public:
     TRBOContext(NOpt::TKqpOptimizeContext& kqpCtx, NYql::TExprContext& ctx, NYql::TTypeAnnotationContext& typeCtx,
-        NYql::IGraphTransformer& typeAnnTransformer, const NMiniKQL::IFunctionRegistry& funcRegistry);
+        NYql::IGraphTransformer& typeAnnTransformer, const NMiniKQL::IFunctionRegistry& funcRegistry, TOptimizerCacheOutput& cacheOutput);
 
     bool NeedToLog() const {
         return TraceLog.NeedToLog();
@@ -60,6 +61,7 @@ public:
     NYql::TTypeAnnotationContext& TypeCtx;
     NYql::IGraphTransformer& TypeAnnTransformer;
     const NMiniKQL::IFunctionRegistry& FuncRegistry;
+    TOptimizerCacheOutput& CacheOutput;
     NOpt::TKqpProviderContext CBOCtx;
     std::optional<NJson::TJsonValue> ExecutionJson;
     std::optional<NJson::TJsonValue> ExplainJson;
@@ -67,4 +69,11 @@ public:
     TRBOTraceLog TraceLog;
 };
 
+namespace NTesting {
+
+// Single-threaded runtime tests supply the optimizer side of the pre-CBO graph contract.
+using TRboCacheHook = std::function<void(TRBOContext&)>;
+inline thread_local const TRboCacheHook* RboCacheHook = nullptr;
+
+} // namespace NTesting
 } // namespace NKikimr::NKqp

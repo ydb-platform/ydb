@@ -418,11 +418,6 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
         }
 
         if (added) {
-            if (!GlobalConsistency) {
-                error = "ADD SYNC INDEX replication requires global consistency";
-                return false;
-            }
-
             Alter.Clear();
             Alter.SetOperationType(NKikimrSchemeOp::ESchemeOpCreateIndexBuild);
             Alter.SetInternal(true);
@@ -721,7 +716,6 @@ public:
         , LogPrefix(CreateActorLogPrefix("SchemaChangeDstAlterer", ReplicationId, TargetId))
         , TxId(settings.TxId)
         , RequireTargetFlush(settings.RequireTargetFlush)
-        , GlobalConsistency(settings.GlobalConsistency)
         , ReadyIndex(settings.IndexName)
         , SnapshotTxId(settings.SnapshotTxId)
         , CancelIndex(settings.CancelIndex)
@@ -757,7 +751,6 @@ private:
     ui64 TxId = 0;
     ui64 AllocatedTxId = 0;
     const bool RequireTargetFlush;
-    const bool GlobalConsistency;
     const TString ReadyIndex;
     const ui64 SnapshotTxId;
     const bool CancelIndex;

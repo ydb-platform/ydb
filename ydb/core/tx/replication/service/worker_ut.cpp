@@ -928,8 +928,9 @@ Y_UNIT_TEST_SUITE(Worker) {
 
         class TWriter final : public TActor<TWriter> {
         public:
-            TWriter(const NKikimrReplication::TSchemaChange& schema, ui32 generation)
+            TWriter(const TActorId& edge, const NKikimrReplication::TSchemaChange& schema, ui32 generation)
                 : TActor(&TThis::StateWork)
+                , Edge(edge)
                 , Schema(schema)
                 , Generation(generation)
             {}
@@ -948,6 +949,9 @@ Y_UNIT_TEST_SUITE(Worker) {
                 Send(Worker, new TEvWorker::TEvSchemaChangeApplied(Schema));
                 if (Generation == 1) {
                     Send(Worker, new TEvWorker::TEvGone(TEvWorker::TEvGone::UNAVAILABLE));
+                } else if (!ReplayReported) {
+                    ReplayReported = true;
+                    Send(Edge, new TEvents::TEvWakeup()); // the release was replayed to the replacement
                 }
             }
 
@@ -959,9 +963,11 @@ Y_UNIT_TEST_SUITE(Worker) {
                 }
             }
 
+            const TActorId Edge;
             const NKikimrReplication::TSchemaChange Schema;
             const ui32 Generation;
             TActorId Worker;
+            bool ReplayReported = false;
         };
 
         TEnv env;
@@ -980,7 +986,7 @@ Y_UNIT_TEST_SUITE(Worker) {
         ui32 writerGeneration = 0;
         auto worker = runtime.Register(CreateWorker(edge,
             [edge, &readerGeneration] { return new TReader(edge, readerGeneration++ ? 43 : 0); },
-            [schema, &writerGeneration] { return new TWriter(schema, ++writerGeneration); }));
+            [edge, schema, &writerGeneration] { return new TWriter(edge, schema, ++writerGeneration); }));
 
         auto ready = runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(edge);
         const auto reader = ready->Sender;
@@ -1003,6 +1009,8 @@ Y_UNIT_TEST_SUITE(Worker) {
 
         report = runtime.GrabEdgeEventRethrow<TEvService::TEvSchemaChangeReport>(edge);
         UNIT_ASSERT(report->Get()->Record.GetApplied());
+        auto replayed = runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(edge);
+        UNIT_ASSERT_VALUES_UNEQUAL(replayed->Sender, reader);
         UNIT_ASSERT_VALUES_EQUAL(writerGeneration, 2);
 
         auto applied = MakeHolder<TEvService::TEvSchemaChangeResult>();

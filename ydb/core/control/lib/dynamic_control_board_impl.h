@@ -14,6 +14,7 @@ private:
 public:
     bool RegisterLocalControl(TControlWrapper control, TString name);
 
+    // Rewrites control, which must not be registered or read concurrently from other threads (see TControlWrapper).
     bool RegisterSharedControl(TControlWrapper& control, TString name);
 
     void RestoreDefaults();

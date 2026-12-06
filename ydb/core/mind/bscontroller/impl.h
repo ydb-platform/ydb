@@ -1792,6 +1792,8 @@ private:
     std::vector<TVSlotId> StaleVSlotKeys;
 
     std::shared_ptr<TControlWrapper> EnableSelfHealWithDegraded;
+    // Registered once in OnActivateExecutor; group mappers and the storage stats calculator get copies.
+    TGroupMapperControls GroupMapperControls;
     TMonotonic LoadedAt;
 
     struct TLifetimeToken {};

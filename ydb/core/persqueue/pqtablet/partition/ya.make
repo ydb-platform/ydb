@@ -4,6 +4,8 @@ SRCS(
     autopartitioning_manager.cpp
     consumer_offset_tracker.cpp
     deduplication_write_queue.cpp
+    key_range_autopartitioning_manager.cpp
+    key_range_partition_key.cpp
     message_id_deduplicator.cpp
     offload_actor.cpp
     ownerinfo.cpp
@@ -22,6 +24,7 @@ SRCS(
     sourceid.cpp
     subscriber.cpp
     user_info.cpp
+    working_time_counter.cpp
 )
 
 

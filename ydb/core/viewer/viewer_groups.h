@@ -4,6 +4,7 @@
 #include "viewer_helper.h"
 #include <ydb/core/blobstorage/vdisk/common/vdisk_outofspace.h>
 #include <ydb/library/actors/interconnect/interconnect.h>
+#include <algorithm>
 
 namespace NKikimr::NViewer {
 
@@ -124,6 +125,7 @@ enum class EGroupFields : ui8 {
     BridgeSyncErrorCount,
     BridgeMode,
     BridgeGroups,
+    BridgeSyncSecondsLeft,
     COUNT
 };
 
@@ -183,6 +185,7 @@ public:
     TString Filter;
     std::unordered_set<TString> DatabaseStoragePools; // storage pools of the requested database
     bool DatabaseStoragePoolsApplied = false; // the pre-filter by DatabaseStoragePools is already applied
+    bool DatabaseDescriptionReceived = false; // the description of the requested database (with its storage pools) was received
     std::unordered_set<TString> FilterStoragePools;
     TIdsFilter<TGroupId> FilterGroupIds;
     TIdsFilter<TNodeId> FilterNodeIds;
@@ -346,6 +349,10 @@ public:
 
         TGroupId GetBridgeGroupId() const {
             return BscInfo && BscInfo->HasProxyGroupId() ? BscInfo->GetProxyGroupId() : GroupId;
+        }
+
+        bool IsBridgeGroup(bool hasPeers) const {
+            return BscInfo && (BscInfo->HasBridgePileId() || BscInfo->HasProxyGroupId() || hasPeers);
         }
 
         static TString PrintDomains(const std::vector<ui8>& failedDomains) {
@@ -757,7 +764,8 @@ public:
                                                      .set(+EGroupFields::BridgeSyncLastErrorTimestamp)
                                                      .set(+EGroupFields::BridgeSyncErrorCount)
                                                      .set(+EGroupFields::BridgeMode)
-                                                     .set(+EGroupFields::BridgeGroups);
+                                                     .set(+EGroupFields::BridgeGroups)
+                                                     .set(+EGroupFields::BridgeSyncSecondsLeft);
     const TFieldsType FieldsBsGroups = TFieldsType().set(+EGroupFields::GroupId)
                                                     .set(+EGroupFields::Erasure)
                                                     .set(+EGroupFields::Latency)
@@ -916,6 +924,8 @@ public:
             result = EGroupFields::BridgeSyncRemainingBytes;
         } else if (field == "BridgeSyncRemainingBytesComplete") {
             result = EGroupFields::BridgeSyncRemainingBytesComplete;
+        } else if (field == "BridgeSyncSecondsLeft") {
+            result = EGroupFields::BridgeSyncSecondsLeft;
         } else if (field == "BridgeSyncRunning") {
             result = EGroupFields::BridgeSyncRunning;
         } else if (field == "BridgeSyncLastErrorTimestamp") {
@@ -1447,6 +1457,7 @@ public:
                 case EGroupFields::BridgeSyncCopyBytesPerSecond:
                 case EGroupFields::BridgeSyncRemainingBytes:
                 case EGroupFields::BridgeSyncRemainingBytesComplete:
+                case EGroupFields::BridgeSyncSecondsLeft:
                 case EGroupFields::BridgeSyncRunning:
                 case EGroupFields::BridgeSyncLastErrorTimestamp:
                 case EGroupFields::BridgeSyncErrorCount:
@@ -1458,7 +1469,7 @@ public:
     }
 
     void ApplySort() {
-        if (SortBy == EGroupFields::BridgeSyncStatus && !CanShowBridgeSync()) {
+        if ((SortBy == EGroupFields::BridgeSyncStatus || SortBy == EGroupFields::BridgeMode) && !CanShowBridgeSync()) {
             return;
         }
         if (NeedSort && FieldsAvailable.test(+SortBy)) {
@@ -1514,6 +1525,11 @@ public:
                 case EGroupFields::BridgeSyncStatus:
                     SortCollection(GroupView, [](const TGroup* group) { return group->GetBridgeSyncStatus(); }, ReverseSort);
                     break;
+                case EGroupFields::BridgeMode:
+                    std::stable_partition(GroupView.begin(), GroupView.end(), [this](const TGroup* group) {
+                        return group->IsBridgeGroup(BridgeGroups.contains(group->GetBridgeGroupId())) == ReverseSort;
+                    });
+                    break;
                 case EGroupFields::Latency:
                     SortCollection(GroupView, [](const TGroup* group) { return group->GetLatencyForSort(); }, ReverseSort);
                     break;
@@ -1546,10 +1562,10 @@ public:
                 case EGroupFields::BridgeSyncCopyBytesPerSecond:
                 case EGroupFields::BridgeSyncRemainingBytes:
                 case EGroupFields::BridgeSyncRemainingBytesComplete:
+                case EGroupFields::BridgeSyncSecondsLeft:
                 case EGroupFields::BridgeSyncRunning:
                 case EGroupFields::BridgeSyncLastErrorTimestamp:
                 case EGroupFields::BridgeSyncErrorCount:
-                case EGroupFields::BridgeMode:
                 case EGroupFields::BridgeGroups:
                 case EGroupFields::COUNT:
                     break;
@@ -1958,6 +1974,7 @@ public:
                     }
                 }
                 if (Database && firstNavigate) { // filter by database
+                    DatabaseDescriptionReceived = true;
                     for (const auto& storagePool : domainDescription->Description.GetStoragePools()) {
                         TString storagePoolName = storagePool.GetName();
                         DatabaseStoragePools.emplace(storagePoolName);
@@ -2385,6 +2402,9 @@ public:
             auto itVDiskStateResponse = VDiskStateResponse.find(nodeId);
             if (itVDiskStateResponse != VDiskStateResponse.end()) {
                 if (itVDiskStateResponse->second.Error("NodeDisconnected")) {
+                    if (FallbackToWhiteboard) {
+                        AddProblem("wb-incomplete-disks");
+                    }
                     VDiskRequestDone();
                 }
             }
@@ -2393,6 +2413,9 @@ public:
             auto itPDiskStateResponse = PDiskStateResponse.find(nodeId);
             if (itPDiskStateResponse != PDiskStateResponse.end()) {
                 if (itPDiskStateResponse->second.Error("NodeDisconnected")) {
+                    if (FallbackToWhiteboard) {
+                        AddProblem("wb-incomplete-disks");
+                    }
                     PDiskRequestDone();
                 }
             }
@@ -2401,6 +2424,9 @@ public:
             auto itBSGroupStateResponse = BSGroupStateResponse.find(nodeId);
             if (itBSGroupStateResponse != BSGroupStateResponse.end()) {
                 if (itBSGroupStateResponse->second.Error("NodeDisconnected")) {
+                    if (FallbackToWhiteboard) {
+                        AddProblem("wb-incomplete-groups");
+                    }
                     BSGroupRequestDone();
                 }
             }
@@ -2591,6 +2617,21 @@ public:
             return;
         }
         ApplyEverything();
+        const bool databaseUnknown = Database && !DatabaseDescriptionReceived;
+        if (databaseUnknown) {
+            AddProblem("no-database-info");
+        }
+        if (FoundGroups != 0) {
+            if (NeedFilter || databaseUnknown) {
+                AddProblem("filter-not-applied");
+            }
+            if (NeedGroup) {
+                AddProblem("group-not-applied");
+            }
+            if (NeedSort) {
+                AddProblem("sort-not-applied");
+            }
+        }
         ApplyLimitForced(); // in case we had a problem and don't want to return too much data
         NKikimrViewer::TStorageGroupsInfo json;
         json.SetVersion(Viewer->GetCapabilityVersion("/storage/groups"));
@@ -2705,7 +2746,7 @@ public:
                     const auto& info = *group->BscInfo;
                     const auto peers = BridgeGroups.find(group->GetBridgeGroupId());
                     if (FieldsRequested.test(+EGroupFields::BridgeMode)) {
-                        jsonGroup.SetBridgeMode(info.HasBridgePileId() || info.HasProxyGroupId() || peers != BridgeGroups.end());
+                        jsonGroup.SetBridgeMode(group->IsBridgeGroup(peers != BridgeGroups.end()));
                     }
                     if (FieldsRequested.test(+EGroupFields::BridgeGroups) && peers != BridgeGroups.end()) {
                         for (const TGroup* peer : peers->second) {
@@ -2713,6 +2754,9 @@ public:
                                 auto& link = *jsonGroup.AddBridgeGroups();
                                 link.SetGroupId(::ToString(peer->GroupId));
                                 link.SetPileName(peer->PileName);
+                                if (peer->BscInfo->HasBridgeSyncStatus()) {
+                                    link.SetBridgeSyncStatus(peer->BscInfo->GetBridgeSyncStatus());
+                                }
                             }
                         }
                     }
@@ -2743,6 +2787,12 @@ public:
                     if (FieldsAvailable.test(+EGroupFields::BridgeSyncRemainingBytesComplete) && FieldsRequested.test(+EGroupFields::BridgeSyncRemainingBytesComplete) &&
                             info.HasBridgeSyncRemainingBytesComplete()) {
                         jsonGroup.SetBridgeSyncRemainingBytesComplete(info.GetBridgeSyncRemainingBytesComplete());
+                    }
+                    if (FieldsRequested.test(+EGroupFields::BridgeSyncSecondsLeft) &&
+                            (info.GetBridgeSyncStatus() == NKikimrBridge::SYNCING || info.GetBridgeSyncStatus() == NKikimrBridge::PENDING) &&
+                            info.HasBridgeSyncRemainingBytes() &&
+                            info.GetBridgeSyncRemainingBytesComplete() && info.GetBridgeSyncCopyBytesPerSecond()) {
+                        jsonGroup.SetBridgeSyncSecondsLeft(info.GetBridgeSyncRemainingBytes() / info.GetBridgeSyncCopyBytesPerSecond());
                     }
                     if (FieldsAvailable.test(+EGroupFields::BridgeSyncRunning) && FieldsRequested.test(+EGroupFields::BridgeSyncRunning) &&
                             info.HasBridgeSyncRunning()) {
@@ -2868,6 +2918,7 @@ public:
                           * `MissingDisks`
                           * `State`
                           * `StateInfo` (alias for `State`)
+                          * `BridgeMode` (ordinary groups first, or bridge groups first with `-BridgeMode`)
                           * `BridgeSyncStatus`
                           * `Usage`
                           * `GroupId`
@@ -2959,6 +3010,7 @@ public:
                           * `BridgeSyncCopyBytesPerSecond`
                           * `BridgeSyncRemainingBytes`
                           * `BridgeSyncRemainingBytesComplete`
+                          * `BridgeSyncSecondsLeft`
                           * `BridgeSyncRunning`
                           * `BridgeSyncLastErrorTimestamp`
                           * `BridgeSyncErrorCount`
@@ -3079,7 +3131,7 @@ public:
         storageGroupProperties["BridgeMode"]["description"] =
             "Whether the group belongs to a bridge group, including inline and proxy groups. Omitted without BSC data.";
         storageGroupProperties["BridgeGroups"]["description"] =
-            "Other physical parts of the same bridge group, with GroupId and PileName for navigation. "
+            "Other physical parts of the same bridge group, with GroupId, PileName and the observed BridgeSyncStatus when available. "
             "Excludes this group; includes peers outside the current filter or page. Omitted when empty or unavailable.";
         storageGroupProperties["BridgeSyncStage"]["description"] =
             "Bridge synchronization stage as reported by the storage controller. Omitted when unavailable.";
@@ -3094,6 +3146,8 @@ public:
             "Blob bytes left to copy. A lower bound while BridgeSyncRemainingBytesComplete is false. Omitted when unavailable.";
         storageGroupProperties["BridgeSyncRemainingBytesComplete"]["description"] =
             "The remaining-byte estimate is based on a full scan of the current or preceding stage.";
+        storageGroupProperties["BridgeSyncSecondsLeft"]["description"] =
+            "Estimated seconds left at the current copy rate. Requires a complete remaining-byte estimate and a positive rate.";
         storageGroupProperties["BridgeSyncRunning"]["description"] =
             "BSC currently has an assigned syncer for this physical group. Omitted when unavailable.";
         storageGroupProperties["BridgeSyncLastErrorTimestamp"]["description"] =

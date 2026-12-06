@@ -274,6 +274,7 @@ message TMirrorPartitionConfig {
     optional bool UseSecureConnection = 9 [default = false];
     reserved 10; // was SyncWriteTime; mirrored topics always sync source write time (PQv1 API)
     optional bool MirrorConsumerOffsets = 11 [default = false];
+    optional bool MirrorProducerId = 12 [default = true];
 }
 
 message TPartitionConfig {
@@ -387,6 +388,11 @@ message TPQTabletConfig {
 
     // Source service-consumer id identifying the replication that created this topic.
     optional string ReplicationSourceConsumer = 50;
+
+    optional bool SplitByPartitionKey = 52;
+
+    // Source topic config version successfully applied by replication; excludes split/merge progress.
+    optional uint64 ReplicatedConfigVersion = 53;
 
     optional uint64 CacheSize = 1 [default = 104857600]; //100Mb, per tablet
     optional TPartitionConfig PartitionConfig = 2; //mandatory

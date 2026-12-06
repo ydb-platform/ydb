@@ -130,6 +130,12 @@ namespace NYql::NDq {
             return DoRequestExtraMemory(bytes, isOptional);
         }
 
+        void UpdateMemInfo(void* op, ui64 extraMemory, ui32 efficiency) override {
+            if (IsBoundAllocator()) {
+                MemoryLimits.MemoryQuotaManager->UpdateMemInfo(op, extraMemory, efficiency);
+            }
+        }
+
         i64 GetMemoryAvailability() const override {
             return MemoryLimits.MemoryQuotaManager->GetMemoryAvailability();
         }

@@ -40,23 +40,22 @@ void TStorageGroupInfo::UpdateStorageGroup(const TGroupMetrics::TGroupParameters
     GroupParameters.CopyFrom(groupParameters);
 }
 
-bool TStorageGroupInfo::IsMatchesParameters(const TGroupFilter& filter) const {
-    if (!IsActive()) {
-        return false;
-    }
+bool TStorageGroupInfo::MatchesPlacement(const TGroupMetrics::TGroupParameters& group, const TGroupFilter& filter) {
     const auto& groupParameters = filter.GroupParameters;
-    if (groupParameters.GetStoragePoolSpecifier().GetName() != GroupParameters.GetStoragePoolName()) {
-        return false;
-    }
-    if (filter.PhysicalGroupsOnly && GroupParameters.HasPhysicalGroup() && !GroupParameters.GetPhysicalGroup()) {
-        return false;
-    }
-    if (GroupParameters.GetDecommitted()) {
+    return group.HasGroupID() && groupParameters.GetStoragePoolSpecifier().GetName() == group.GetStoragePoolName()
+        && filter.BackupPileId == TBridgePileId::FromProto(&group, &TGroupMetrics::TGroupParameters::GetBackupPileId)
+        && (!filter.PhysicalGroupsOnly || !group.HasPhysicalGroup() || group.GetPhysicalGroup())
+        && !group.GetDecommitted();
+}
+
+bool TStorageGroupInfo::IsMatchesParameters(const TGroupFilter& filter) const {
+    if (!IsActive() || !MatchesPlacement(GroupParameters, filter)) {
         return false;
     }
     if (StoragePool.GetSafeMode()) {
         return true;
     }
+    const auto& groupParameters = filter.GroupParameters;
     if (IsBalanceByIOPS() && groupParameters.HasRequiredIOPS() && groupParameters.GetRequiredIOPS() + AcquiredResources.IOPS > GetMaximumIOPS()) {
         return false;
     }
@@ -128,7 +127,7 @@ bool TStorageGroupInfo::IsBalanceBySize() const {
 }
 
 bool TStorageGroupInfo::IsActive() const {
-    return Status == EGroupState::Active;
+    return !StoragePool.InactiveGroups.contains(Id);
 }
 
 }

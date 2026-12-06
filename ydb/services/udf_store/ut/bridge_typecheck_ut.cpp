@@ -286,7 +286,7 @@ TNamedModuleBytecode MakeNamedLibrary(TStringBuf name, TStringBuf wast) {
 struct TMiniKqlEnv {
     TScopedAlloc Alloc;
     TTypeEnvironment Env;
-    TMemoryUsageInfo MemInfo;
+    TMemoryUsageHolder MemInfo;
     THolderFactory HolderFactory;
     TDefaultValueBuilder ValueBuilder;
 

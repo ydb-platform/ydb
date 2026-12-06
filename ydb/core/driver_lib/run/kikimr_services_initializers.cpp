@@ -17,6 +17,7 @@
 #include <ydb/core/audit/heartbeat_actor/heartbeat_actor.h>
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/tx/datashard/hnsw/cache/cache.h>
 #include <ydb/core/base/bridge.h>
 #include <ydb/core/base/config_units.h>
 #include <ydb/core/base/counters.h>
@@ -40,6 +41,7 @@
 #include <ydb/core/blobstorage/vdisk/common/blobstorage_event_filter.h>
 
 #include <ydb/core/client/minikql_compile/mkql_compile_service.h>
+#include <ydb/core/client/scheme_cache_lib/mkql_compile_service.h>
 #include <ydb/core/client/server/grpc_proxy_status.h>
 #include <ydb/core/client/server/msgbus_server.h>
 #include <ydb/core/client/server/msgbus_server_pq_metacache.h>
@@ -108,8 +110,8 @@
 #include <ydb/core/metering/metering.h>
 
 #include <ydb/core/mind/address_classification/net_classifier.h>
+#include <ydb/core/mind/bootstrapper/configured_tablet_bootstrapper.h>
 #include <ydb/core/mind/bscontroller/bsc.h>
-#include <ydb/core/mind/configured_tablet_bootstrapper.h>
 #include <ydb/core/mind/dynamic_nameserver.h>
 #include <ydb/core/mind/labels_maintainer.h>
 #include <ydb/core/mind/lease_holder.h>
@@ -207,6 +209,7 @@
 #include <ydb/library/aws_init/aws.h>
 
 #include <ydb/public/lib/deprecated/client/msgbus_client.h>
+#include <ydb/public/lib/ydb_cli/common/common.h>
 
 #include <ydb/core/ymq/actor/serviceid.h>
 
@@ -999,7 +1002,8 @@ void TBasicServicesInitializer::InitializeServices(NActors::TActorSystemSetup* s
                 const auto& bridge = Config.GetBridgeConfig();
                 std::optional<TString> bridgePileName;
 
-                if (Config.GetDynamicNodeConfig().HasNodeInfo()) {
+                const bool isDynamicNode = Config.GetDynamicNodeConfig().HasNodeInfo();
+                if (isDynamicNode) {
                     const auto& nodeInfo = Config.GetDynamicNodeConfig().GetNodeInfo();
                     Y_ABORT_UNLESS(nodeInfo.HasLocation());
                     bridgePileName = TNodeLocation(nodeInfo.GetLocation()).GetBridgePileName();
@@ -1009,12 +1013,19 @@ void TBasicServicesInitializer::InitializeServices(NActors::TActorSystemSetup* s
                     bridgePileName = it->second.Location.GetBridgePileName();
                 }
 
-                // pile name may be omitted for the implicit pile (the only one of the cluster converted from
-                // non-bridged one); pile id is resolved against local config here as there is no storage config yet,
-                // the actor will correct it when it gets one
+                // Resolve against local config until the connection checker receives the storage config.
                 const auto index = NBridge::ResolvePileIndex(bridge, bridgePileName);
-                Y_VERIFY_S(index, "can't resolve bridge pile for this node BridgePileName# "
-                    << bridgePileName.value_or("<none>"));
+                if (!index) {
+                    const char *setting = isDynamicNode ? "--bridge-pile-name" : "hosts[].location.bridge_pile_name";
+                    if (bridgePileName) {
+                        throw NYdb::NConsoleClient::TInitializationException()
+                            << "Bridge pile '" << *bridgePileName << "' for node " << NodeId
+                            << " is missing from bridge_config.piles. Check " << setting << " and the local bridge_config.";
+                    }
+                    throw NYdb::NConsoleClient::TInitializationException()
+                        << "Bridge pile is missing for node " << NodeId << ". Set " << setting
+                        << " to this node's pile name from bridge_config.piles.";
+                }
                 const auto selfBridgePileId = TBridgePileId::FromPileIndex(*index);
 
                 const TActorId actorId = MakeDistconfBridgeConnectionCheckerActorId();
@@ -1514,14 +1525,10 @@ TSharedCacheInitializer::TSharedCacheInitializer(const TKikimrRunConfig& runConf
 void TSharedCacheInitializer::InitializeServices(
         NActors::TActorSystemSetup* setup,
         const NKikimr::TAppData* appData) {
-    NKikimrSharedCache::TSharedCacheConfig config;
-    if (Config.HasBootstrapConfig() && Config.GetBootstrapConfig().HasSharedCacheConfig()) {
-        config.MergeFrom(Config.GetBootstrapConfig().GetSharedCacheConfig());
-    }
-    if (Config.HasSharedCacheConfig()) {
-        config.MergeFrom(Config.GetSharedCacheConfig());
-    }
+    const auto config = NSharedCache::ResolveSharedCacheConfig(Config);
 
+    setup->LocalServices.emplace_back(NDataShard::MakeHnswCacheId(),
+        TActorSetupCmd(NDataShard::CreateHnswCache(), TMailboxType::ReadAsFilled, appData->IOPoolId));
     auto* actor = NSharedCache::CreateSharedPageCache(config, appData->Counters);
     setup->LocalServices.emplace_back(NSharedCache::MakeSharedPageCacheId(0),
         TActorSetupCmd(actor, TMailboxType::ReadAsFilled, appData->UserPoolId));
@@ -2961,11 +2968,11 @@ void TCompositeConveyorInitializer::InitializeServices(NActors::TActorSystemSetu
         YDB_LOG_ERROR("",
             {"error", "cannot parse composite conveyor config"},
             {"action", "default_usage"},
-            {"#_dup_error", serviceConfig.GetErrorMessage()},
+            {"serviceConfigError", serviceConfig.GetErrorMessage()},
             {"default", NConveyorComposite::NConfig::TConfig::BuildDefault().DebugString()});
         serviceConfig = NConveyorComposite::NConfig::TConfig::BuildDefault();
     }
-    AFL_VERIFY(!serviceConfig.IsFail());
+    YDB_LOG_VERIFY(!serviceConfig.IsFail());
 
     if (serviceConfig->IsEnabled()) {
         TIntrusivePtr<::NMonitoring::TDynamicCounters> tabletGroup = GetServiceCounters(appData->Counters, "tablets");

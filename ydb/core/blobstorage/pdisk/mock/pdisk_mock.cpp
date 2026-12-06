@@ -1,7 +1,6 @@
 #include "pdisk_mock.h"
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
-#include <ydb/core/util/stlog.h>
 #include <ydb/core/util/interval_set.h>
 
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_compaction_arbiter.h>
@@ -1911,7 +1910,17 @@ public:
     }
 
     void Handle(NPDisk::TEvWriteMetadata::TPtr& ev) {
-        Impl.Metadata->emplace(std::move(ev->Get()->Metadata));
+        if (Impl.IsDiskReadOnly) {
+            return ErrorHandle(ev);
+        }
+        auto* msg = ev->Get();
+        auto& current = *Impl.Metadata;
+        if (msg->ExpectedMetadata && !NPDisk::MetadataMatches(*msg->ExpectedMetadata, current ? &*current : nullptr)) {
+            Send(ev->Sender, new NPDisk::TEvWriteMetadataResult(NPDisk::EPDiskMetadataOutcome::ERROR,
+                GetPDiskGuid(), true), 0, ev->Cookie);
+            return;
+        }
+        current.emplace(std::move(msg->Metadata));
         Send(ev->Sender, new NPDisk::TEvWriteMetadataResult(NPDisk::EPDiskMetadataOutcome::OK, GetPDiskGuid()), 0, ev->Cookie);
     }
 

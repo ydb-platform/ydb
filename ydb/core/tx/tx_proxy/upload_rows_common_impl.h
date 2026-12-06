@@ -19,6 +19,7 @@
 #include <ydb/core/tx/tx_proxy/upload_rows_counters.h>
 #include <ydb/core/util/backoff.h>
 #include <ydb/core/formats/arrow/accessor/abstract/constructor.h>
+#include <ydb/core/tx/columnshard/engines/scheme/defaults/protos/data.pb.h>
 #include <ydb/core/formats/arrow/size_calcer.h>
 
 #include <library/cpp/monlib/dynamic_counters/counters.h>
@@ -388,7 +389,7 @@ private:
 
     [[nodiscard]] TConclusionStatus BuildSchema(const NActors::TActorContext& ctx, bool makeYqbSchema, bool isColumnTable, Ydb::StatusIds::StatusCode& errorStatus) {
         Y_ABORT_UNLESS(ResolveNamesResult);
-        AFL_VERIFY(ResolveNamesResult->ResultSet.size() == 1);
+        YDB_LOG_VERIFY(ResolveNamesResult->ResultSet.size() == 1);
 
         auto& entry = ResolveNamesResult->ResultSet.front();
 
@@ -436,10 +437,14 @@ private:
                 defaultColumnsLeft.insert(name);
             }
 
-            if (colInfo.IsDefaultFromExpression() && colInfo.DefaultExpression->Stored && isPublicBulkUpsert) {
-                return TConclusionStatus::Fail(TStringBuilder()
-                    << "Bulk upsert is not supported for tables with STORED generated columns: column "
-                    << name);
+            if (colInfo.IsDefaultFromExpression()) {
+                if (isPublicBulkUpsert && colInfo.DefaultExpression->IsGenerated() && colInfo.DefaultExpression->Stored) {
+                    return TConclusionStatus::Fail(TStringBuilder()
+                        << "Bulk upsert is not supported for tables with STORED generated columns: column "
+                        << name);
+                } else if (colInfo.DefaultExpression->Writable) {
+                    defaultColumnsLeft.insert(name);
+                }
             }
         }
 
@@ -454,6 +459,9 @@ private:
                     if (accessor->HasInternalConversion()) {
                         HasInternalConversion.emplace(name);
                     }
+                }
+                if (colInfo.HasDefaultValue() && colInfo.GetDefaultValue().HasScalar()) {
+                    defaultColumnsLeft.insert(name);
                 }
             }
         }
@@ -1508,7 +1516,7 @@ private:
     }
 
     void ReplyWithError(const TUploadStatus& status, const TActorContext& ctx) {
-        AFL_VERIFY(status.GetCode() != Ydb::StatusIds::SUCCESS);
+        YDB_LOG_VERIFY(status.GetCode() != Ydb::StatusIds::SUCCESS);
         YDB_LOG_NOTICE_CTX_COMP(ctx, NKikimrServices::RPC_REQUEST, "Error",
             {"logPrefix", LogPrefix()},
             {"error", status.GetErrorMessage()});

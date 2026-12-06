@@ -324,8 +324,9 @@ void WriteYson(
     NYson::EYsonFormat format,
     int indent)
 {
-    NYson::TYsonWriter writer(output, format, type, /*enableRaw*/ false, indent);
+    NYson::TBufferedYsonWriter writer(output, format, type, /*enableRaw*/ false, indent);
     Serialize(value, &writer);
+    writer.Flush();
 }
 
 template <class T>

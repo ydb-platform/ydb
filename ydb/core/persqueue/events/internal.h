@@ -255,6 +255,8 @@ struct TEvPQ {
         EvReplicationDataAck,
         EvPersistDone,
         EvEmitHeartbeat,
+        EvApplyReplicationConfig,
+        EvReadBalancerChanged,
         EvEnd,
     };
 
@@ -352,7 +354,7 @@ struct TEvPQ {
         bool IsDirectWrite;
         std::optional<ui64> InitialSeqNo;
         EWriteExternalDeduplicationStatus ExternalDeduplicationStatus;
-        bool FromMirrorer = false;
+        TActorId MirrorerActor;
     };
 
     struct TEvReadTimeout : public TEventLocal<TEvReadTimeout, EvReadTimeout> {
@@ -611,17 +613,19 @@ struct TEvPQ {
     };
 
     struct TEvError : public TEventLocal<TEvError, EvError> {
-        TEvError(const NPersQueue::NErrorCode::EErrorCode errorCode, const TString& error, ui64 cookie, bool internal = false)
+        TEvError(const NPersQueue::NErrorCode::EErrorCode errorCode, const TString& error, ui64 cookie, bool internal = false, bool closeSession = false)
         : ErrorCode(errorCode)
         , Error(error)
         , Cookie(cookie)
         , IsInternal(internal)
+        , CloseSession(closeSession)
         {}
 
         NPersQueue::NErrorCode::EErrorCode ErrorCode;
         TString Error;
         ui64 Cookie;
         bool IsInternal = false;
+        bool CloseSession = false;
     };
 
     struct TEvBlobRequest : public TEventLocal<TEvBlobRequest, EvBlobRequest> {
@@ -723,7 +727,6 @@ struct TEvPQ {
 
         NPersQueue::TTopicConverterPtr TopicConverter;
         NKikimrPQ::TPQTabletConfig Config;
-        TVector<TString> ConsumersToResendOffsets;
     };
 
     struct TEvPartitionConfigChanged : public TEventLocal<TEvPartitionConfigChanged, EvPartitionConfigChanged> {
@@ -1393,6 +1396,13 @@ struct TEvPQ {
     struct TEvReplicationData : public TEventLocal<TEvReplicationData, EvReplicationData> {
         THashMap<TString, ui64> OffsetsByConsumers;
         TMaybe<ui64> MirroredOffset;
+        TMaybe<NKikimrPQ::TPQTabletConfig> TabletConfig;
+    };
+
+    struct TEvApplyReplicationConfig : public TEventPB<TEvApplyReplicationConfig, NKikimrPQ::TEvApplyReplicationConfig, EvApplyReplicationConfig> {
+    };
+
+    struct TEvReadBalancerChanged : public TEventLocal<TEvReadBalancerChanged, EvReadBalancerChanged> {
     };
 
     struct TEvPersistDone : public TEventLocal<TEvPersistDone, EvPersistDone> {
@@ -2044,6 +2054,7 @@ struct TEvWriteSessionsQuoter {
         EvQuotaAcquired,
         EvRemove,
         EvQuotaDeclined,
+        EvCancel,
         EvEnd,
     };
 
@@ -2090,6 +2101,10 @@ struct TEvWriteSessionsQuoter {
 
     struct TEvQuotaDeclined : TEventLocal<TEvQuotaDeclined, EvQuotaDeclined> {
         TEvQuotaDeclined() = default;
+    };
+
+    struct TEvCancel : TEventLocal<TEvCancel, EvCancel> {
+        TEvCancel() = default;
     };
 
     struct TEvRemove : TEventLocal<TEvRemove, EvRemove> {

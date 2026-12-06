@@ -15,6 +15,12 @@ IF (BUILD_TYPE == "DEBUG" OR BUILD_TYPE == "PROFILE")
     SRCS(
         backtrace_ut.cpp
     )
+
+    IF (ARCH_AARCH64 AND OS_LINUX)
+        SRCS(
+            backtrace_aarch64_ut.cpp
+        )
+    ENDIF()
 ENDIF()
 
 END()

@@ -1,11 +1,14 @@
 #include "private_events.h"
+#include "public_events.h"
 #include "dst_alterer.h"
 #include "dst_remover.h"
 #include "stream_remover.h"
 #include "topic_mirror.h"
 
 #include <ydb/core/persqueue/common/proxy/actor_persqueue_client_iface.h>
+#include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
 #include <ydb/core/tx/replication/ut_helpers/test_topic.h>
@@ -18,6 +21,7 @@
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/datetime/base.h>
+#include <util/generic/algorithm.h>
 #include <util/generic/scope.h>
 #include <util/generic/vector.h>
 #include <util/string/builder.h>
@@ -36,14 +40,15 @@ class TMirrorReaderFactory : public NPQ::TPersQueueMirrorReaderFactory {
         using TSettings = NYdb::NTopic::TReadSessionGetEventSettings;
 
     public:
-        TReadSession(const TMirrorReaderFactory& factory, std::shared_ptr<NYdb::NTopic::IReadSession> session)
+        TReadSession(const TMirrorReaderFactory& factory, ui32 partition, std::shared_ptr<NYdb::NTopic::IReadSession> session)
             : Factory(factory)
+            , Partition(partition)
             , Session(std::move(session))
         {}
 
         NThreading::TFuture<void> WaitEvent() override {
             TGuard<TMutex> guard(Factory.Mutex);
-            if (Factory.Resumed.Initialized()) {
+            if (Factory.IsPaused(Partition)) {
                 return Factory.Resumed.GetFuture();
             }
             return Session->WaitEvent();
@@ -51,7 +56,7 @@ class TMirrorReaderFactory : public NPQ::TPersQueueMirrorReaderFactory {
 
         std::optional<TEvent> GetEvent(bool block, size_t maxByteSize) override {
             TGuard<TMutex> guard(Factory.Mutex);
-            if (Factory.Resumed.Initialized()) {
+            if (Factory.IsPaused(Partition)) {
                 return std::nullopt;
             }
             return Session->GetEvent(block, maxByteSize);
@@ -83,6 +88,7 @@ class TMirrorReaderFactory : public NPQ::TPersQueueMirrorReaderFactory {
 
     private:
         const TMirrorReaderFactory& Factory;
+        const ui32 Partition;
         std::shared_ptr<NYdb::NTopic::IReadSession> Session;
     };
 
@@ -92,13 +98,14 @@ public:
             std::shared_ptr<NYdb::ICredentialsProviderFactory> credentials,
             ui64 maxMemoryUsageBytes, TMaybe<TLog> logger = Nothing()) const override
     {
-        return std::make_shared<TReadSession>(*this, TPersQueueMirrorReaderFactory::GetReadSession(
+        return std::make_shared<TReadSession>(*this, partition, TPersQueueMirrorReaderFactory::GetReadSession(
             config, partition, std::move(credentials), maxMemoryUsageBytes, std::move(logger)));
     }
 
-    void Pause() {
+    void Pause(std::optional<ui32> partition = std::nullopt) {
         TGuard<TMutex> guard(Mutex);
         UNIT_ASSERT(!Resumed.Initialized());
+        PausedPartition = partition;
         Resumed = NThreading::NewPromise<void>();
     }
 
@@ -114,7 +121,12 @@ public:
     }
 
 private:
+    bool IsPaused(ui32 partition) const {
+        return Resumed.Initialized() && (!PausedPartition || *PausedPartition == partition);
+    }
+
     mutable TMutex Mutex;
+    std::optional<ui32> PausedPartition;
     NThreading::TPromise<void> Resumed;
 };
 
@@ -137,7 +149,7 @@ class TTopicMirroringFixture {
         ui64 Committed;
     };
 
-    static TOffsets GetOffsets(TEnv<>& env, const TString& topic, const TString& consumer) {
+    static TOffsets GetOffsets(TEnv<>& env, const TString& topic, const TString& consumer, ui32 partitionId = 0) {
         NYdb::NTopic::TTopicClient client(env.GetDriver());
         const auto result = env.RunCall([&] {
             return client.DescribeConsumer(topic, consumer, NYdb::NTopic::TDescribeConsumerSettings()
@@ -145,9 +157,11 @@ class TTopicMirroringFixture {
         });
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         const auto& partitions = result.GetConsumerDescription().GetPartitions();
-        UNIT_ASSERT_VALUES_EQUAL(partitions.size(), 1);
-        const auto& partition = partitions.front();
-        UNIT_ASSERT_VALUES_EQUAL(partition.GetPartitionId(), 0);
+        const auto selected = FindIf(partitions, [partitionId](const auto& partition) {
+            return partition.GetPartitionId() == partitionId;
+        });
+        UNIT_ASSERT_C(selected != partitions.end(), "Missing partition " << partitionId << " on " << topic);
+        const auto& partition = *selected;
         UNIT_ASSERT(partition.GetPartitionStats());
         UNIT_ASSERT(partition.GetPartitionConsumerStats());
         return {partition.GetPartitionStats()->GetEndOffset(), partition.GetPartitionConsumerStats()->GetCommittedOffset()};
@@ -168,7 +182,7 @@ public:
     // The simulated runtime installs a process-wide clock, so the DONE test uses one cluster.
     explicit TTopicMirroringFixture(const TString& sourceHost = "localhost", bool stopBeforeCreateResult = false,
             TMirrorReaderFactory* mirrorReaderFactory = nullptr, const TString& sourceWriteMode = {},
-            EStart start = EStart::Immediate)
+            EStart start = EStart::Immediate, ui32 partitionCount = 1)
         : RemoteSource(stopBeforeCreateResult ? std::nullopt : std::optional<TEnv<>>(std::in_place, Flags()))
         , Destination(Flags(), true, stopBeforeCreateResult ? ERuntimeMode::Simulated : ERuntimeMode::RealThreads)
         , Source(RemoteSource ? *RemoteSource : Destination)
@@ -176,6 +190,7 @@ public:
         Source.RunCall([&] {
             UNIT_ASSERT_VALUES_EQUAL(Source.MkDir("/Root", "src"), NMsgBusProxy::MSTATUS_OK);
             auto topic = MakeTopicDescription({.Name = "topic"});
+            topic->SetTotalGroupCount(partitionCount);
             topic->MutablePQTabletConfig()->AddConsumers()->SetName(Consumer);
             UNIT_ASSERT_VALUES_EQUAL(Source.CreateTopic("/Root/src", *topic), NMsgBusProxy::MSTATUS_OK);
         });
@@ -232,9 +247,9 @@ public:
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
     }
 
-    NKikimrPQ::TPQTabletConfig Config() {
+    NKikimrPQ::TPQTabletConfig Config(const TString& path = DestinationTopic) {
         const auto result = Destination.Send<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>(SchemeShard,
-            new NSchemeShard::TEvSchemeShard::TEvDescribeScheme("/Root/topic"));
+            new NSchemeShard::TEvSchemeShard::TEvDescribeScheme(path));
         return result->Get()->GetRecord().GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
     }
 
@@ -257,6 +272,10 @@ public:
 
     void Done() {
         Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
+        WaitForDone();
+    }
+
+    void WaitForDone() {
         Wait([&] { return Destination.GetDescription("/Root/replication")
             .GetPathDescription().GetReplicationDescription().GetState().HasDone(); });
     }
@@ -319,12 +338,12 @@ public:
         UNIT_ASSERT(!Config().GetPartitionConfig().HasMirrorFrom());
     }
 
-    NYdb::TStatus CommitSourceConsumerOffset(ui64 offset) {
-        return CommitConsumerOffset(Source, SourceTopic, offset);
+    NYdb::TStatus CommitSourceConsumerOffset(ui64 offset, ui32 partitionId = 0) {
+        return CommitConsumerOffset(Source, SourceTopic, offset, partitionId);
     }
 
-    NYdb::TStatus CommitDestinationConsumerOffset(ui64 offset) {
-        return CommitConsumerOffset(Destination, DestinationTopic, offset);
+    NYdb::TStatus CommitDestinationConsumerOffset(ui64 offset, ui32 partitionId = 0) {
+        return CommitConsumerOffset(Destination, DestinationTopic, offset, partitionId);
     }
 
     void CheckClientModificationsBlocked(ui64 offset) {
@@ -371,38 +390,38 @@ public:
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
     }
 
-    void CheckBacklog(ui64 before, ui64 end) {
-        const auto source = GetOffsets(Source, SourceTopic, MirrorConsumer);
+    void CheckBacklog(ui64 before, ui64 end, ui32 partitionId = 0) {
+        const auto source = GetOffsets(Source, SourceTopic, MirrorConsumer, partitionId);
         UNIT_ASSERT_VALUES_EQUAL(source.End, end);
         UNIT_ASSERT_VALUES_EQUAL(source.Committed, before);
-        UNIT_ASSERT_VALUES_EQUAL(GetOffsets(Destination, DestinationTopic, Consumer).End, before);
-        UNIT_ASSERT_C(before < end, "Expected a backlog on partition 0");
+        UNIT_ASSERT_VALUES_EQUAL(GetOffsets(Destination, DestinationTopic, Consumer, partitionId).End, before);
+        UNIT_ASSERT_C(before < end, "Expected a backlog on partition " << partitionId);
     }
 
-    void WaitForOffsets(ui64 end, ui64 appOffset) {
+    void WaitForOffsets(ui64 end, ui64 appOffset, ui32 partitionId = 0) {
         TString description;
         Wait([&] {
-            const auto destination = GetOffsets(Destination, DestinationTopic, Consumer);
-            description = TStringBuilder() << "destination partition 0 to reach end offset " << end
+            const auto destination = GetOffsets(Destination, DestinationTopic, Consumer, partitionId);
+            description = TStringBuilder() << "destination partition " << partitionId << " to reach end offset " << end
                 << " and application offset " << appOffset << " (observed " << destination.End
                 << " and " << destination.Committed << ')';
             return destination.End == end && destination.Committed == appOffset;
         }, description);
 
         Wait([&] {
-            const auto source = GetOffsets(Source, SourceTopic, MirrorConsumer);
+            const auto source = GetOffsets(Source, SourceTopic, MirrorConsumer, partitionId);
             description = TStringBuilder() << "source mirror consumer " << MirrorConsumer
-                << " to commit partition 0 through offset " << end << " (observed " << source.Committed << ')';
+                << " to commit partition " << partitionId << " through offset " << end << " (observed " << source.Committed << ')';
             return source.End == end && source.Committed == end;
         }, description);
     }
 
-    void Write(const TVector<TString>& payloads) {
-        Write(Source, SourceTopic, "producer", payloads);
+    void Write(const TVector<TString>& payloads, ui32 partitionId = 0) {
+        Write(Source, SourceTopic, "producer", payloads, partitionId);
     }
 
-    void WriteDestination(const TVector<TString>& payloads) {
-        Write(Destination, DestinationTopic, "destination-producer", payloads);
+    void WriteDestination(const TVector<TString>& payloads, ui32 partitionId = 0) {
+        Write(Destination, DestinationTopic, "destination-producer", payloads, partitionId);
     }
 
     void ReadBack(const TVector<TString>& payloads, ui64 firstOffset) {
@@ -413,8 +432,90 @@ public:
         ReadBack(Source, SourceTopic, payloads, 0, Consumer);
     }
 
-    void ReadDestinationAsConsumer(const TVector<TString>& payloads, ui64 firstOffset) {
-        ReadBack(Destination, DestinationTopic, payloads, firstOffset, Consumer);
+    void ReadDestinationAsConsumer(const TVector<TString>& payloads, ui64 firstOffset, ui32 partitionId = 0) {
+        ReadBack(Destination, DestinationTopic, payloads, firstOffset, Consumer, partitionId);
+    }
+
+    void CheckSwitchoverClaim(bool pausedOwner) {
+        UNIT_ASSERT_VALUES_EQUAL(Source.CreateTopic("/Root/src", *MakeTopicDescription({.Name = "candidate"})),
+            NMsgBusProxy::MSTATUS_OK);
+
+        const TString path = pausedOwner ? DestinationTopic : "/Root/legacy";
+        if (pausedOwner) {
+            Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'PAUSED');");
+            WaitMirror(false);
+        } else {
+            // Persist the topic config left by a non-cascade DROP before ownership cleanup.
+            auto topic = MakeTopicDescription({.Name = "legacy"});
+            topic->MutablePQTabletConfig()->SetReplicationSourceConsumer("old-consumer");
+            UNIT_ASSERT_VALUES_EQUAL(Destination.CreateTopic("/Root", *topic), NMsgBusProxy::MSTATUS_OK);
+        }
+        const auto pathId = Destination.GetPathId(path);
+        const auto oldConsumer = Config(path).GetReplicationSourceConsumer();
+        UNIT_ASSERT(!oldConsumer.empty());
+
+        const auto endpoint = "[::1]" + Source.GetEndpoint().substr(Source.GetEndpoint().rfind(':'));
+        AdminExec(Destination, Sprintf(R"(CREATE ASYNC REPLICATION `/Root/switchover` FOR `/Root/src/candidate` AS `%s`
+            WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
+                CONSISTENCY_LEVEL = "ROW", BOOTSTRAP = "SWITCHOVER");)", path.c_str(), endpoint.c_str()));
+
+        if (pausedOwner) {
+            const auto id = Destination.GetPathId("/Root/switchover");
+            const auto controller = Destination.GetDescription("/Root/switchover")
+                .GetPathDescription().GetReplicationDescription().GetControllerId();
+            Wait([&] {
+                auto request = MakeHolder<TEvController::TEvDescribeReplication>();
+                id.ToProto(request->Record.MutablePathId());
+                const auto result = Destination.Send<TEvController::TEvDescribeReplicationResult>(controller, std::move(request));
+                const auto& state = result->Get()->Record.GetState();
+                if (!state.HasError()) {
+                    return false;
+                }
+                UNIT_ASSERT_STRING_CONTAINS(state.GetError().ShortDebugString(), "owned by another mirror");
+                return true;
+            });
+        } else {
+            Wait([&] { return Config(path).GetPartitionConfig().HasMirrorFrom(); });
+            const auto config = Config(path);
+            UNIT_ASSERT_UNEQUAL(config.GetReplicationSourceConsumer(), oldConsumer);
+            UNIT_ASSERT_VALUES_EQUAL(config.GetReplicationSourceConsumer(), config.GetPartitionConfig().GetMirrorFrom().GetConsumer());
+        }
+
+        AdminExec(Destination, "DROP ASYNC REPLICATION `/Root/switchover` CASCADE;");
+        UNIT_ASSERT_VALUES_EQUAL(Destination.GetPathId(path), pathId);
+        const auto config = Config(path);
+        UNIT_ASSERT(!config.GetPartitionConfig().HasMirrorFrom());
+        UNIT_ASSERT_VALUES_EQUAL(config.GetReplicationSourceConsumer(), pausedOwner ? oldConsumer : TString());
+    }
+
+    void CheckReverseSwitchover() {
+        const auto pathId = Source.GetPathId(SourceTopic);
+        Source.GetRuntime().GetAppData().FeatureFlags.SetEnableClientModifications(false);
+        Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE');");
+        WaitForDone();
+        Exec("DROP ASYNC REPLICATION `/Root/replication`;");
+        UNIT_ASSERT(Config().GetReplicationSourceConsumer().empty());
+
+        WriteDestination({"after-switchover"});
+        const auto commit = CommitDestinationConsumerOffset(1);
+        UNIT_ASSERT_C(commit.IsSuccess(), commit.GetIssues().ToString());
+
+        const auto endpoint = "[::1]" + Destination.GetEndpoint().substr(Destination.GetEndpoint().rfind(':'));
+        AdminExec(Source, Sprintf(R"(CREATE ASYNC REPLICATION `/Root/reverse` FOR `/Root/topic` AS `/Root/src/topic`
+            WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
+                CONSISTENCY_LEVEL = "ROW", BOOTSTRAP = "SWITCHOVER");)", endpoint.c_str()));
+        Wait([&] {
+            const auto offsets = GetOffsets(Source, SourceTopic, Consumer);
+            return offsets.End == 2 && offsets.Committed == 1;
+        }, "reverse topic replication and consumer offset");
+
+        AdminExec(Source, "DROP ASYNC REPLICATION `/Root/reverse` CASCADE;");
+        UNIT_ASSERT_VALUES_EQUAL(Source.GetPathId(SourceTopic), pathId);
+        auto desc = Source.GetDescription(SourceTopic);
+        const auto& config = desc.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
+        UNIT_ASSERT(!config.GetPartitionConfig().HasMirrorFrom());
+        UNIT_ASSERT(config.GetReplicationSourceConsumer().empty());
+        ReadBack(Source, SourceTopic, {"first", "after-switchover"}, 0, nullptr);
     }
 
     void WriteAndReadBack(const TString& payload, ui64 offset) {
@@ -423,9 +524,21 @@ public:
     }
 
 private:
-    static NYdb::TStatus CommitConsumerOffset(TEnv<>& env, const TString& topic, ui64 offset) {
+    static void AdminExec(TEnv<>& env, const TString& query) {
+        env.GetRuntime().GetAppData().AdministrationAllowedSIDs = {"root@builtin"};
+        NYdb::TDriver driver(NYdb::TDriverConfig()
+            .SetEndpoint(env.GetEndpoint())
+            .SetDatabase("/Root")
+            .SetAuthToken("root@builtin"));
+        NYdb::NTable::TTableClient client(driver);
+        auto session = client.CreateSession().GetValueSync().GetSession();
+        const auto result = session.ExecuteSchemeQuery(query).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    }
+
+    static NYdb::TStatus CommitConsumerOffset(TEnv<>& env, const TString& topic, ui64 offset, ui32 partitionId) {
         NYdb::NTopic::TTopicClient client(env.GetDriver());
-        return client.CommitOffset(topic, 0, Consumer, offset).GetValueSync();
+        return client.CommitOffset(topic, partitionId, Consumer, offset).GetValueSync();
     }
 
     void CheckWriteBlocked(TEnv<>& env, const TString& topic) {
@@ -456,19 +569,22 @@ private:
         }, TStringBuilder() << "client write rejection on " << topic);
     }
 
-    static void Write(TEnv<>& env, const TString& topic, const TString& producer, const TVector<TString>& payloads) {
+    static void Write(TEnv<>& env, const TString& topic, const TString& producer,
+            const TVector<TString>& payloads, ui32 partitionId)
+    {
         using namespace NYdb::NTopic;
         TTopicClient client(env.GetDriver());
+        const TString partitionProducer = TStringBuilder() << producer << "-" << partitionId;
         auto writer = client.CreateSimpleBlockingWriteSession(TWriteSessionSettings()
-            .Path(topic).ProducerId(producer).MessageGroupId(producer).Codec(ECodec::RAW));
+            .Path(topic).ProducerId(partitionProducer).MessageGroupId(partitionProducer).PartitionId(partitionId).Codec(ECodec::RAW));
         for (const auto& payload : payloads) {
-            UNIT_ASSERT(writer->Write(payload));
+            UNIT_ASSERT_C(writer->Write(payload), "Write failed on " << topic << " partition " << partitionId);
         }
-        UNIT_ASSERT(writer->Close(TDuration::Seconds(30)));
+        UNIT_ASSERT_C(writer->Close(TDuration::Seconds(30)), "Writer close failed on " << topic << " partition " << partitionId);
     }
 
     void ReadBack(TEnv<>& env, const TString& topic, const TVector<TString>& payloads, ui64 firstOffset,
-            const char* consumer)
+            const char* consumer, ui32 partitionId = 0)
     {
         using namespace NYdb::NTopic;
         TTopicClient client(env.GetDriver());
@@ -478,7 +594,7 @@ private:
         } else {
             settings.WithoutConsumer();
         }
-        auto reader = client.CreateReadSession(settings.AppendTopics(TTopicReadSettings(topic).AppendPartitionIds(0)));
+        auto reader = client.CreateReadSession(settings.AppendTopics(TTopicReadSettings(topic).AppendPartitionIds(partitionId)));
         size_t index = 0;
         Wait([&] {
             auto event = reader->GetEvent();
@@ -573,6 +689,26 @@ private:
 };
 
 Y_UNIT_TEST_SUITE(TopicMirroring) {
+    Y_UNIT_TEST(CreatesMissingDestinationParent) {
+        TTopicMirroringFixture test("localhost", false, nullptr, {}, TTopicMirroringFixture::EStart::Deferred);
+        const auto parent = test.Destination.Send<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>(test.SchemeShard,
+            new NSchemeShard::TEvSchemeShard::TEvDescribeScheme("/Root/nested"));
+        UNIT_ASSERT_VALUES_EQUAL(parent->Get()->GetRecord().GetStatus(), NKikimrScheme::StatusPathDoesNotExist);
+
+        test.Exec(Sprintf(R"(CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/src/topic` AS `/Root/nested/topic`
+            WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
+                CONSISTENCY_LEVEL = "ROW", INITIAL_SCAN = TRUE);)", test.Source.GetEndpoint().c_str()));
+
+        test.Wait([&] {
+            const auto result = test.Destination.Send<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>(test.SchemeShard,
+                new NSchemeShard::TEvSchemeShard::TEvDescribeScheme("/Root/nested/topic"));
+            const auto& record = result->Get()->GetRecord();
+            return record.GetStatus() == NKikimrScheme::StatusSuccess
+                && record.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig()
+                    .GetPartitionConfig().HasMirrorFrom();
+        }, "nested destination topic creation and mirroring setup");
+    }
+
     Y_UNIT_TEST(DoesNotInheritSourceWriteMode) {
         for (const auto* mode : {"unavailable", "prohibited"}) {
             TTopicMirroringFixture test("localhost", false, nullptr, mode);
@@ -643,6 +779,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         test.CommitAndWaitForConsumerOffset(1);
         test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'PAUSED');");
         test.WaitMirror(false);
+        UNIT_ASSERT(!DescribeTopicLag(test.Destination, "/Root/replication", "/Root/topic"));
         test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'STANDBY');");
         test.WaitMirror(true);
         test.WriteAndReadBack("third", 2);
@@ -651,6 +788,57 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
         test.WaitMirror(false);
         test.Exec("DROP ASYNC REPLICATION `/Root/replication`;");
+    }
+
+    Y_UNIT_TEST(MissingPartitionConsumerStats) {
+        TTopicMirroringFixture test("localhost", true, nullptr, {}, TTopicMirroringFixture::EStart::Deferred, 2);
+        test.Start("localhost");
+        auto& env = test.Destination;
+        test.Wait([&] { return DescribeTopicLag(env, "/Root/replication", "/Root/topic").has_value(); },
+            "first consumer lag measurement");
+
+        auto& runtime = env.GetRuntime();
+        bool removed = false;
+        auto observer = runtime.AddObserver<TEvPersQueue::TEvStatusResponse>([&](auto& ev) {
+            for (auto& part : *ev->Get()->Record.MutablePartResult()) {
+                if (part.GetPartition() == 0 && part.HasLagsInfo()) {
+                    removed = true;
+                    part.ClearLagsInfo();
+                }
+            }
+        });
+        UNIT_ASSERT(!DescribeTopicLag(env, "/Root/replication", "/Root/topic"));
+        UNIT_ASSERT(removed);
+    }
+
+    Y_UNIT_TEST(PauseWhileConsumerLagIsPending) {
+        TTopicMirroringFixture test("localhost", true, nullptr, {}, TTopicMirroringFixture::EStart::Deferred);
+        test.Start("localhost");
+        auto& env = test.Destination;
+        auto& runtime = env.GetRuntime();
+        test.Wait([&] { return DescribeTopicLag(env, "/Root/replication", "/Root/topic").has_value(); },
+            "first consumer lag measurement");
+        const auto controller = env.GetDescription("/Root/replication").GetPathDescription().GetReplicationDescription().GetControllerId();
+        auto request = MakeHolder<TEvController::TEvDescribeReplication>();
+        env.GetPathId("/Root/replication").ToProto(request->Record.MutablePathId());
+        request->Record.SetIncludeStats(true);
+
+        NActors::TBlockEvents<TEvPrivate::TEvDescribeTargetsResult> pending(runtime, [](const auto& ev) {
+            return ev->HasEvent() && dynamic_cast<TEvPrivate::TEvDescribeTargetsResult*>(ev->GetBase());
+        });
+        env.SendAsync(controller, std::move(request));
+        runtime.WaitFor("consumer lag result", [&] { return !pending.empty(); });
+        const auto& stats = pending.front()->Get()->Result;
+        UNIT_ASSERT_VALUES_EQUAL(stats.size(), 1);
+        UNIT_ASSERT(std::get<TEvPrivate::TEvDescribeTargetsResult::TTopicLagMs>(stats.begin()->second).has_value());
+
+        test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'PAUSED');");
+        test.WaitMirror(false);
+        pending.Stop().Unblock();
+
+        auto reply = runtime.GrabEdgeEvent<TEvController::TEvDescribeReplicationResult>(env.GetSender());
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.TargetsSize(), 1);
+        UNIT_ASSERT(!reply->Get()->Record.GetTargets(0).HasLagMilliSeconds());
     }
 
     Y_UNIT_TEST(DrainsBacklogWhenSourceClientModificationsAreDisabled) {
@@ -675,9 +863,17 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         UNIT_ASSERT_VALUES_EQUAL(test.GetSourceConsumerOffset(), appOffset);
 
         test.CheckBacklog(1, end);
+        UNIT_ASSERT(!DescribeTopicLag(test.Destination, "/Root/replication", "/Root/topic", false));
+        test.Wait([&] {
+            const auto lag = DescribeTopicLag(test.Destination, "/Root/replication", "/Root/topic");
+            return lag && *lag > TDuration::Zero();
+        }, "mirroring consumer has committed time lag");
         mirrorReader.Resume();
         test.ReadBack(backlog, 1);
         test.WaitForOffsets(end, appOffset);
+        test.Wait([&] {
+            return DescribeTopicLag(test.Destination, "/Root/replication", "/Root/topic") == TDuration::Zero();
+        }, "mirroring consumer has committed the backlog");
         UNIT_ASSERT_VALUES_EQUAL(test.GetSourceConsumerOffset(), appOffset);
     }
 
@@ -722,6 +918,63 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         UNIT_ASSERT_C(destinationCommit.IsSuccess(), destinationCommit.GetIssues().ToString());
         test.WriteDestination({"after-failover"});
         test.ReadDestinationAsConsumer({"after-failover"}, end);
+    }
+
+    Y_UNIT_TEST_TWIN(SwitchoverClaimsLegacyDetachedTopic, PausedOwner) {
+        TTopicMirroringFixture test("[::1]");
+        test.CheckSwitchoverClaim(PausedOwner);
+    }
+
+    Y_UNIT_TEST(ReverseSwitchoverPreservesTopicAndOffsets) {
+        TTopicMirroringFixture test("[::1]");
+        test.ReplicateFirstMessage();
+        test.CheckReverseSwitchover();
+    }
+
+    Y_UNIT_TEST(TopicFailoverAcrossPartitions) {
+        constexpr ui32 partitionCount = 3;
+        constexpr ui32 laggingPartition = partitionCount - 1;
+        TMirrorReaderFactory mirrorReader;
+        TTopicMirroringFixture test("[::1]", false, &mirrorReader, {},
+            TTopicMirroringFixture::EStart::Deferred, partitionCount);
+
+        TVector<TVector<TString>> unread(partitionCount);
+        TVector<ui64> ends(partitionCount);
+        for (ui32 partition = 0; partition < partitionCount; ++partition) {
+            TVector<TString> consumed(partition + 1, TStringBuilder() << "consumed-" << partition);
+            for (ui32 index = 0; index < (partition + 1) * 32; ++index) {
+                unread[partition].push_back(TStringBuilder() << "unread-" << partition << "-" << index);
+            }
+            test.Write(consumed, partition);
+            const auto commit = test.CommitSourceConsumerOffset(consumed.size(), partition);
+            UNIT_ASSERT_C(commit.IsSuccess(), commit.GetIssues().ToString());
+            test.Write(unread[partition], partition);
+            ends[partition] = consumed.size() + unread[partition].size();
+        }
+
+        mirrorReader.Pause(laggingPartition);
+        Y_DEFER { mirrorReader.Resume(); };
+        test.Start("[::1]");
+        test.Source.GetRuntime().GetAppData().FeatureFlags.SetEnableClientModifications(false);
+
+        for (ui32 partition = 0; partition < laggingPartition; ++partition) {
+            test.WaitForOffsets(ends[partition], partition + 1, partition);
+        }
+        test.CheckBacklog(0, ends[laggingPartition], laggingPartition);
+        mirrorReader.Resume();
+        test.WaitForOffsets(ends[laggingPartition], laggingPartition + 1, laggingPartition);
+
+        test.Done();
+        test.WaitMirror(false);
+        for (ui32 partition = 0; partition < partitionCount; ++partition) {
+            test.ReadDestinationAsConsumer(unread[partition], partition + 1, partition);
+            const auto commit = test.CommitDestinationConsumerOffset(ends[partition], partition);
+            UNIT_ASSERT_C(commit.IsSuccess(), commit.GetIssues().ToString());
+
+            const TVector<TString> local = {TStringBuilder() << "local-" << partition};
+            test.WriteDestination(local, partition);
+            test.ReadDestinationAsConsumer(local, ends[partition], partition);
+        }
     }
 
     Y_UNIT_TEST(DrainsBurstBacklog) {

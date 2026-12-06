@@ -1380,6 +1380,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
 
         RETURN_IF_NO_PRECHARGED(Self->ReadSysValue(db, Schema::SysParam_NextPathId, Self->NextLocalPathId));
         RETURN_IF_NO_PRECHARGED(Self->ReadSysValue(db, Schema::SysParam_NextShardIdx, Self->NextLocalShardIdx));
+        RETURN_IF_NO_PRECHARGED(Self->ReadSysValue(db, Schema::SysParam_DatabaseSchemaVersion, Self->DatabaseSchemaVersion));
 
         {
             ui64 isReadOnlyModeVal = 0;
@@ -3525,7 +3526,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     .WithTraceIds(rowset.GetValueOrDefault<Schema::CdcStream::TraceIds>(false))
                     .WithCompression(rowset.GetValueOrDefault<Schema::CdcStream::Compression>(NKikimrSchemeOp::ECdcStreamCompressionNone))
                     .WithCompressionLevel(rowset.GetValueOrDefault<Schema::CdcStream::CompressionLevel>(0))
-                    .WithHeartbeatMode(rowset.GetValueOrDefault<Schema::CdcStream::HeartbeatMode>(NKikimrSchemeOp::ECdcStreamHeartbeatModeDirect));
+                    .WithPartitioningMode(rowset.GetValueOrDefault<Schema::CdcStream::PartitioningMode>(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect));
 
                 Y_VERIFY_S(Self->PathsById.contains(pathId), "Path doesn't exist, pathId: " << pathId);
                 auto path = Self->PathsById.at(pathId);
@@ -3579,7 +3580,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     .WithTraceIds(rowset.GetValueOrDefault<Schema::CdcStreamAlterData::TraceIds>(false))
                     .WithCompression(rowset.GetValueOrDefault<Schema::CdcStreamAlterData::Compression>(NKikimrSchemeOp::ECdcStreamCompressionNone))
                     .WithCompressionLevel(rowset.GetValueOrDefault<Schema::CdcStreamAlterData::CompressionLevel>(0))
-                    .WithHeartbeatMode(rowset.GetValueOrDefault<Schema::CdcStreamAlterData::HeartbeatMode>(NKikimrSchemeOp::ECdcStreamHeartbeatModeDirect));
+                    .WithPartitioningMode(rowset.GetValueOrDefault<Schema::CdcStreamAlterData::PartitioningMode>(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect));
 
                 Y_VERIFY_S(Self->PathsById.contains(pathId), "Path doesn't exist, pathId: " << pathId);
                 auto path = Self->PathsById.at(pathId);

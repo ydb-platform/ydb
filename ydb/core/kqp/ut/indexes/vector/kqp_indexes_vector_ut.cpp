@@ -1,5 +1,4 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
-#include <ydb/core/kqp/ut/indexes/common/kqp_indexes_ttl_ut_common.h>
 
 #include <ydb/core/client/minikql_compile/mkql_compile_service.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
@@ -25,7 +24,9 @@
 
 #include <util/string/printf.h>
 
+#include <algorithm>
 #include <format>
+#include <unordered_set>
 
 namespace NKikimr {
 namespace NKqp {
@@ -2363,6 +2364,118 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
         }
     }
 
+    Y_UNIT_TEST(VectorIndexLevelTableCacheAllPages) {
+        // The data shard may split a single level table read into several pages.
+        // The stream lookup worker must put rows from every page into the level cache,
+        // otherwise a cache hit returns only a part of the level table and the KMeans
+        // search silently probes fewer clusters than it should.
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->MutableResourceManager()->SetKqpLevelCacheMaxSizeBytes(300_MB);
+        // Force the KMeans tree lookups to be executed by stream lookup workers,
+        // which are the ones filling the level table cache.
+        appConfig.MutableTableServiceConfig()->SetEnableVectorSearchActor(false);
+
+        auto setting = NKikimrKqp::TKqpSetting();
+        auto serverSettings = TKikimrSettings(appConfig)
+            // SetUseRealThreads(false) is required to capture events
+            .SetUseRealThreads(false)
+            .SetKqpSettings({setting});
+
+        TKikimrRunner kikimr(serverSettings);
+        auto runtime = kikimr.GetTestServer().GetRuntime();
+
+        const int flags = F_NULLABLE;
+        auto db = kikimr.RunCall([&] { return kikimr.GetTableClient(); });
+        auto session = kikimr.RunCall([&] { return DoCreateTableAndVectorIndex(db, flags); });
+
+        const TString levelTablePath = "/Root/TestTable/index1/indexImplLevelTable";
+        THashMap<TActorId, bool> levelShards;
+        for (auto shardId : GetTableShards(&kikimr.GetTestServer(), runtime->AllocateEdgeActor(), levelTablePath)) {
+            levelShards[ResolveTablet(*runtime, shardId)] = true;
+        }
+        UNIT_ASSERT(!levelShards.empty());
+
+        int levelTableReadCount = 0;
+        int levelTablePartialResults = 0;
+        // Read ids are only unique per lookup actor, so they are keyed by the shard actor.
+        THashMap<TActorId, std::unordered_set<ui64>> levelReadIds;
+
+        auto readObserver = runtime->AddObserver<TEvDataShard::TEvRead>(
+            [&](TEvDataShard::TEvRead::TPtr& ev) {
+                if (!levelShards[ev->GetRecipientRewrite()]) {
+                    return;
+                }
+                levelTableReadCount++;
+                levelReadIds[ev->GetRecipientRewrite()].insert(ev->Get()->Record.GetReadId());
+                // Force the data shard to send level table rows page by page
+                ev->Get()->Record.SetMaxRowsInResult(1);
+            });
+
+        auto resultObserver = runtime->AddObserver<TEvDataShard::TEvReadResult>(
+            [&](TEvDataShard::TEvReadResult::TPtr& ev) {
+                auto it = levelReadIds.find(ev->Sender);
+                if (it == levelReadIds.end() || !it->second.contains(ev->Get()->Record.GetReadId())) {
+                    return;
+                }
+                if (!ev->Get()->Record.GetFinished() &&
+                    ev->Get()->Record.GetRowCount() > 0) {
+                    levelTablePartialResults++;
+                }
+            });
+
+        // All rows of the table are requested, so an incomplete cached level table
+        // makes the search probe fewer clusters and return fewer (or other) rows.
+        const TString query(Q_(R"(
+            pragma ydb.KMeansTreeSearchTopSize = "10";
+            $TargetEmbedding = String::HexDecode("677102");
+            SELECT * FROM `/Root/TestTable`
+            VIEW index1 ORDER BY Knn::CosineDistance(emb, $TargetEmbedding)
+            LIMIT 10
+        )"));
+
+        auto runQuery = [&]() {
+            levelTableReadCount = 0;
+            levelTablePartialResults = 0;
+            auto result = kikimr.RunCall([&] {
+                return session.ExecuteDataQuery(query, TTxControl::BeginTx(TTxSettings::SerializableRW()).CommitTx())
+                    .ExtractValueSync();
+            });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+
+            std::vector<i64> pks;
+            TResultSetParser parser{result.GetResultSet(0)};
+            while (parser.TryNextRow()) {
+                pks.push_back(parser.GetValue("pk").GetProto().int64_value());
+            }
+            std::sort(pks.begin(), pks.end());
+            Cerr << "level table reads: " << levelTableReadCount
+                 << ", partial results: " << levelTablePartialResults
+                 << ", rows: " << pks.size() << Endl;
+            return pks;
+        };
+
+        std::vector<i64> firstPks;
+        {
+            firstPks = runQuery();
+            UNIT_ASSERT_C(levelTableReadCount > 0,
+                "First query should read from level table, but read count is " << levelTableReadCount);
+            UNIT_ASSERT_C(levelTablePartialResults > 0,
+                "The test did not manage to split level table reads into several pages");
+            UNIT_ASSERT_VALUES_EQUAL_C(firstPks.size(), 10u,
+                "First query should return all rows of the table");
+        }
+
+        {
+            auto secondPks = runQuery();
+            UNIT_ASSERT_C(levelTableReadCount == 0,
+                "Second query should use cached level table data, but level table read count is "
+                << levelTableReadCount);
+            UNIT_ASSERT_C(secondPks == firstPks,
+                "Cache hit should return the same rows as the cache miss: got "
+                << secondPks.size() << " rows, expected " << firstPks.size());
+        }
+    }
+
     Y_UNIT_TEST(VectorIndexLevelTableCacheAcrossSnapshots) {
         // Test that level table cache works across different snapshots
         // Level tables are immutable after index creation, so cache should hit
@@ -2686,40 +2799,37 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
         }
     }
 
-    const TTtlNotAllowedIndexTestConfig VectorTtlNotAllowedConfig{
-        .IndexInCreateTable = R"(INDEX vector_idx GLOBAL USING vector_kmeans_tree ON (Text)
-            WITH (similarity=cosine, vector_type="uint8", vector_dimension=2, levels=2, clusters=2),)",
-        .AlterAddIndex = R"(
-            ALTER TABLE TestTable ADD INDEX vector_idx
+    Y_UNIT_TEST(TtlWithVectorIndex) {
+        auto kikimr = TKikimrRunner{TKikimrSettings{}.SetWithSampleTables(false)};
+        auto db = kikimr.GetQueryClient();
+
+        auto expectSuccess = [&](const std::string& query) {
+            auto result = db.ExecuteQuery(query, NQuery::TTxControl::NoTx()).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+
+        expectSuccess(R"(
+            CREATE TABLE TestTable (
+                Key Uint64,
+                Text String,
+                Stamp Timestamp,
+                INDEX vector_idx GLOBAL USING vector_kmeans_tree ON (Text)
+                    WITH (similarity=cosine, vector_type="uint8", vector_dimension=2, levels=2, clusters=2),
+                PRIMARY KEY (Key)
+            ) WITH (TTL = Interval("PT1H") ON Stamp);
+        )");
+
+        expectSuccess(R"(ALTER TABLE TestTable SET (TTL = Interval("PT2H") ON Stamp);)");
+
+        expectSuccess(R"(ALTER TABLE TestTable DROP INDEX vector_idx;)");
+
+        expectSuccess(R"(
+            ALTER TABLE TestTable ADD INDEX vector_idx2
                 GLOBAL USING vector_kmeans_tree ON (Text)
                     WITH (similarity=cosine, vector_type="uint8", vector_dimension=2, levels=2, clusters=2);
-        )",
-        .ExpectedError = "Table with EIndexTypeGlobalVectorKmeansTree index doesn't support TTL",
-    };
+        )");
 
-    Y_UNIT_TEST(TtlNotAllowed_Both) {
-        auto kikimr = TKikimrRunner{TKikimrSettings{}.SetWithSampleTables(false)};
-        TestTtlNotAllowedBoth(kikimr.GetQueryClient(), VectorTtlNotAllowedConfig);
-    }
-
-    Y_UNIT_TEST(TtlNotAllowed_AlterTtl) {
-        auto kikimr = TKikimrRunner{TKikimrSettings{}.SetWithSampleTables(false)};
-        TestTtlNotAllowedAlterTtl(kikimr.GetQueryClient(), VectorTtlNotAllowedConfig);
-    }
-
-    Y_UNIT_TEST(TtlNotAllowed_AlterIndex) {
-        auto kikimr = TKikimrRunner{TKikimrSettings{}.SetWithSampleTables(false)};
-        TestTtlNotAllowedAlterIndex(kikimr.GetQueryClient(), VectorTtlNotAllowedConfig);
-    }
-
-    Y_UNIT_TEST(TtlNotAllowed_AlterTtlIndex) {
-        auto kikimr = TKikimrRunner{TKikimrSettings{}.SetWithSampleTables(false)};
-        TestTtlNotAllowedAlterTtlIndex(kikimr.GetQueryClient(), VectorTtlNotAllowedConfig);
-    }
-
-    Y_UNIT_TEST(TtlNotAllowed_AlterIndexTtl) {
-        auto kikimr = TKikimrRunner{TKikimrSettings{}.SetWithSampleTables(false)};
-        TestTtlNotAllowedAlterIndexTtl(kikimr.GetQueryClient(), VectorTtlNotAllowedConfig);
+        expectSuccess(R"(ALTER TABLE TestTable DROP INDEX vector_idx2;)");
     }
 
     Y_UNIT_TEST_TWIN(RoundingNoEmptyClusters, Partitioned) {

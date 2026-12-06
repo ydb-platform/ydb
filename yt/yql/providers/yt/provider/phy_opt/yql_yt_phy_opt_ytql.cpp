@@ -45,6 +45,10 @@ TMaybeNode<TExprBase> TYtPhysicalOptProposalTransformer::ExtractQLFilters(TExprB
         if (NYql::HasAnySetting(tableInfo->Settings.Ref(), EYtSettingType::UserSchema | EYtSettingType::UserColumns)) {
             return node;
         }
+        // Chunk pruning precedes QB2 preprocessing and default substitution.
+        if (NYql::HasSetting(tableInfo->Settings.Ref(), EYtSettingType::WithQB) || !tableInfo->RowSpec->DefaultValues.empty()) {
+            return node;
+        }
     }
 
     const auto flatMap =  GetFlatMapOverInputStream(opMap.Mapper());

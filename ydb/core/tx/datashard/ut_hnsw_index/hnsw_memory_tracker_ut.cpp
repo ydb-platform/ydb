@@ -150,7 +150,14 @@ namespace NKikimr::NDataShard {
             UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Demand, 0u);
             UNIT_ASSERT(!tracker.TryAcquire(Max<ui64>(), 1));
             UNIT_ASSERT(!tracker.TryAcquire(Max<ui64>(), 2));
+            tracker.Request(1, 3);
             UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Demand, Max<ui64>());
+            tracker.ResetDemand(1);
+            UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Demand, Max<ui64>());
+            tracker.ResetDemand(2);
+            UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Demand, 1u);
+            UNIT_ASSERT(!tracker.TryAcquire(Max<ui64>(), 4, /* requestOnFailure */ false));
+            UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Demand, 1u);
         }
 
         Y_UNIT_TEST(IdleDemandIsZeroAndAbandonedRequestsReleaseTheirShare) {
@@ -168,6 +175,24 @@ namespace NKikimr::NDataShard {
             tracker.Release(1_MB, 1);
             UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Used, 0);
             UNIT_ASSERT_VALUES_EQUAL(consumer->Report.Demand, 0);
+        }
+
+        Y_UNIT_TEST(AdmissionRetirementKeepsReservationsCharged) {
+            THnswCacheMemoryTracker tracker;
+            tracker.SetLimit(100);
+            UNIT_ASSERT(tracker.TryAcquire(50, 1));
+            UNIT_ASSERT(tracker.TryAcquire(30, 2));
+            UNIT_ASSERT(!tracker.TryAcquire(60, 3));
+            UNIT_ASSERT_VALUES_EQUAL(tracker.GetAdmissionDeficit(), 40u);
+            UNIT_ASSERT_VALUES_EQUAL(tracker.RetireForAdmission(1), 50u);
+            UNIT_ASSERT_VALUES_EQUAL(tracker.RetireForAdmission(2), 0u);
+            UNIT_ASSERT_VALUES_EQUAL(tracker.GetUsed(), 80u);
+            tracker.Release(50, 1);
+            UNIT_ASSERT(!tracker.CanRebuildEvicted(50));
+            UNIT_ASSERT(tracker.TryAcquire(60, 3));
+            tracker.ResetDemand(3);
+            tracker.Release(60, 3);
+            UNIT_ASSERT(tracker.CanRebuildEvicted(50));
         }
 
         Y_UNIT_TEST(CacheMemoryTrackersHaveIndependentLimits) {

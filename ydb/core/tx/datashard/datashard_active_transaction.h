@@ -267,10 +267,15 @@ public:
     bool HasDependencies() const { return Body.DependenciesSize(); }
     const auto& GetDependencies() const { return Body.GetDependencies(); }
 
+    bool HasEraseRequest() const { return Body.HasEraseRowsRequest(); }
     const auto& GetRequest() const { return Body.GetEraseRowsRequest(); }
 
     const auto& GetIndexColumnIds() const { return Body.GetIndexColumnIds(); }
     const auto& GetIndexColumns() const { return Body.GetIndexColumns(); }
+
+    bool HasWrites() const { return Body.WritesSize(); }
+    const auto& GetWrites() const { return Body.GetWrites(); }
+    const auto& GetWriteColumnIds() const { return Body.GetWriteColumnIds(); }
 
     void SetConfirmedRows(TDynBitMap&& confirmedRows) { ConfirmedRows = std::move(confirmedRows); }
     const TDynBitMap& GetConfirmedRows() const { return ConfirmedRows; }
@@ -307,7 +312,7 @@ public:
     using TPtr = TIntrusivePtr<TActiveTransaction>;
 
     explicit TActiveTransaction(const TBasicOpInfo &op)
-        : TOperation(op)
+        : TOperation(op, !op.IsSchemeTx() && !op.IsSnapshotTx())
         , ArtifactFlags(0)
         , TxCacheUsage(0)
         , ReleasedTxDataSize(0)
@@ -373,7 +378,10 @@ public:
     TValidatedDataTx::TPtr BuildDataTx(TDataShard *self,
                                        TTransactionContext &txc,
                                        const TActorContext &ctx, TIntrusivePtr<NACLib::TUserContext> userCtx, bool isPropose = false);
-    void ClearDataTx() { DataTx = nullptr; }
+    void ClearDataTx() {
+        KeyedWithoutValidation = HasUserTableKeys();
+        DataTx = nullptr;
+    }
 
     const NKikimrTxDataShard::TFlatSchemeTransaction &GetSchemeTx() const
     {

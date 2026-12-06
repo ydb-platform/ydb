@@ -26,6 +26,10 @@
         "description": "CREATE/DROP SYMLINK",
         "min_langver": "2026.03"
     },
+    "TestBit": {
+        "description": "Correct TestBit result types and NULL handling for strings",
+        "min_langver": "2026.03"
+    },
     "IfWithoutEvaluate": {
         "description": "IF without EVALUATE",
         "min_langver": "max",

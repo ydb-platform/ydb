@@ -3672,7 +3672,7 @@ private:
     {
         TScopedAlloc alloc(__LOCATION__);
         alloc.SetLimit(execCtx->Options_.Config()->DefaultCalcMemoryLimit.Get().GetOrElse(0));
-        TMemoryUsageInfo memInfo("Pull");
+        TMemoryUsageHolder memInfo("Pull");
         TTypeEnvironment env(alloc);
         THolderFactory holderFactory(alloc.Ref(), memInfo, execCtx->FunctionRegistry_);
         NCommon::TCodecContext codecCtx(env, *execCtx->FunctionRegistry_, &holderFactory);
@@ -5992,7 +5992,7 @@ private:
 
                 switch (format) {
                     case IDataProvider::EResultFormat::Skiff: {
-                        TMemoryUsageInfo memInfo("Calc");
+                        TMemoryUsageHolder memInfo("Calc");
                         THolderFactory holderFactory(alloc.Ref(), memInfo, execCtx->FunctionRegistry_);
                         TCodecContext codecCtx(builder.GetTypeEnvironment(), *execCtx->FunctionRegistry_, &holderFactory);
 
@@ -6093,7 +6093,7 @@ private:
 
                 TScopedAlloc alloc(__LOCATION__);
                 alloc.SetLimit(execCtx->Options_.Config()->DefaultCalcMemoryLimit.Get().GetOrElse(0));
-                TMemoryUsageInfo memInfo("Calc");
+                TMemoryUsageHolder memInfo("Calc");
                 TTypeEnvironment env(alloc);
                 THolderFactory holderFactory(alloc.Ref(), memInfo, execCtx->FunctionRegistry_);
 

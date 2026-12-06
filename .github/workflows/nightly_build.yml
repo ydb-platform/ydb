@@ -37,9 +37,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        build:
+          - profile: release
+            runner: build-preset-release
+            destinations: release relwithdebinfo
+          - profile: ci-tests-asan
+            runner: build-preset-release-asan
+            destinations: release-asan
         branch: ${{ fromJSON(needs.determine_branches.outputs.branches) }}
-    runs-on: [ self-hosted, auto-provisioned, build-preset-release ]
-    name: Build release on ${{ matrix.branch }}
+    runs-on: [ self-hosted, auto-provisioned, "${{ matrix.build.runner }}" ]
+    name: Build ${{ matrix.build.profile }} on ${{ matrix.branch }}
     steps:
     - name: Checkout
       uses: actions/checkout@v5
@@ -62,7 +69,7 @@ jobs:
     - name: Build and test
       uses: ./.github/actions/build_and_test_ya
       with:
-        build_profile: release
+        build_profile: ${{ matrix.build.profile }}
         build_target: "ydb/apps/ydbd ydb/tests/library/compatibility/configs/dump"
         increment: false
         run_tests: false
@@ -85,9 +92,11 @@ jobs:
       shell: bash
       env:
         NIGHTLY_BRANCH: ${{ matrix.branch }}
+        NIGHTLY_DESTINATIONS: ${{ matrix.build.destinations }}
       run: |
         set -ex
-        for destination in release relwithdebinfo; do
+        read -r -a destinations <<< "$NIGHTLY_DESTINATIONS"
+        for destination in "${destinations[@]}"; do
           prefix="ydb-builds/$NIGHTLY_BRANCH/$destination"
           s3cmd sync --follow-symlinks --acl-public --no-progress --stats --no-check-md5 --force \
             ydb/apps/ydbd/ydbd "s3://$prefix/ydbd" -d

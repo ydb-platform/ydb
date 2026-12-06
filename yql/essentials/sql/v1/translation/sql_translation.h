@@ -4,7 +4,7 @@
 #include "namespace.h"
 #include "select_yql.h"
 
-#include <yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4/SQLv1Antlr4Parser.pb.main.h>
+#include <yql/essentials/parser/proto_ast/gen/v1_proto_fwd_antlr4/SQLv1Antlr4Parser.pb.fwd.h>
 
 #include <library/cpp/charset/ci_string.h>
 
@@ -26,9 +26,7 @@ struct TReadyCTE {
 
 // Do not use it to get a position for a SQL hint.
 // Use TContext::TokenPosition instead.
-inline TPosition GetPos(const TToken& token) {
-    return TPosition(token.GetColumn(), token.GetLine());
-}
+TPosition GetPos(const TToken& token);
 
 template <typename TToken>
 TIdentifier GetIdentifier(TTranslation& ctx, const TToken& node) {
@@ -47,10 +45,7 @@ inline TString GetKeyword(TTranslation& ctx, const TRule& node) {
     return GetIdentifier(ctx, node).Name;
 }
 
-inline TString Id(const TRule_identifier& node, TTranslation& ctx) {
-    // identifier: ID_PLAIN | ID_QUOTED;
-    return ctx.Identifier(node.GetToken1());
-}
+TString Id(const TRule_identifier& node, TTranslation& ctx);
 
 TString Id(const TRule_id& node, TTranslation& ctx);
 

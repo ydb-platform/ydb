@@ -13,12 +13,15 @@
 #include <contrib/libs/tcmalloc/tcmalloc/malloc_extension.h>
 
 #include <util/generic/bitops.h>
+#include <util/generic/hash.h>
 #include <util/stream/format.h>
 #include <util/system/backtrace.h>
 
+#include <algorithm>
 #include <atomic>
 #include <limits>
 #include <mutex>
+#include <utility>
 
 namespace NKikimr::NKqp {
 
@@ -427,12 +430,51 @@ struct TMemoryQuotaManager : public NYql::NDq::TGuaranteeQuotaManager {
         }
     }
 
+    bool AllocateQuota(ui64 memorySize, bool isOptional) override {
+        const bool granted = TGuaranteeQuotaManager::AllocateQuota(memorySize, isOptional);
+        if (granted && isOptional) {
+            TotalExtraMemory += memorySize;
+        }
+        return granted;
+    }
+
+    void FreeQuota(ui64 memorySize) override {
+        TGuaranteeQuotaManager::FreeQuota(memorySize);
+        TotalExtraMemory -= std::min(TotalExtraMemory, memorySize);
+    }
+
     bool AllocateExtraQuota(ui64 extraSize, bool isOptional) override {
         return Query->AllocateQuota(extraSize, isOptional);
     }
 
     void FreeExtraQuota(ui64 extraSize) override {
         Query->FreeQuota(extraSize);
+    }
+
+    void UpdateMemInfo(void* op, ui64 extraMemory, ui32 /* efficiency */) override {
+        ui64 previous = 0;
+        if (extraMemory) {
+            previous = std::exchange(ExtraMemoryByOperator[op], extraMemory);
+        } else if (auto it = ExtraMemoryByOperator.find(op); it != ExtraMemoryByOperator.end()) {
+            previous = it->second;
+            ExtraMemoryByOperator.erase(it);
+        }
+
+        constexpr ui64 max = std::numeric_limits<ui64>::max();
+        if (OperatorsExtraMemory < max) {
+            OperatorsExtraMemory -= previous;
+            OperatorsExtraMemory += std::min(extraMemory, max - OperatorsExtraMemory);
+        } else if (extraMemory < previous) {
+            // A saturated sum may still exceed max after the decrease. Recompute it from the reports.
+            OperatorsExtraMemory = 0;
+            for (const auto& entry : ExtraMemoryByOperator) {
+                OperatorsExtraMemory += std::min(entry.second, max - OperatorsExtraMemory);
+                if (OperatorsExtraMemory == max) {
+                    break;
+                }
+            }
+        }
+        TotalExtraMemory = std::min(OperatorsExtraMemory, GetCurrentQuota());
     }
 
     i64 GetExtraMemoryAvailability() const override {
@@ -444,6 +486,11 @@ struct TMemoryQuotaManager : public NYql::NDq::TGuaranteeQuotaManager {
     }
 
     const NYql::NDq::IMemoryQuotaManager::TPtr Query;
+
+private:
+    THashMap<void*, ui64> ExtraMemoryByOperator;
+    ui64 OperatorsExtraMemory = 0;
+    ui64 TotalExtraMemory = 0;
 };
 
 NYql::NDq::IMemoryQuotaManager::TPtr CreateTaskQuotaManager(NYql::NDq::IMemoryQuotaManager::TPtr queryQuotaManager,
@@ -836,7 +883,12 @@ public:
                     {"txId", txId},
                     {"taskId", taskId},
                     {"message", message});
-                ReplyError(msg, NKikimrKqp::TEvStartKqpTasksResponse::INTERNAL_ERROR, ev->Cookie, message);
+                const size_t startedTasks = reply->Record.StartedTasksSize();
+                for (size_t i = startedTasks; i < tasks.size(); ++i) {
+                    AddNotStartedTask(reply->Record, tasks[i],
+                        NKikimrKqp::TEvStartKqpTasksResponse::INTERNAL_ERROR, ev->Cookie, message);
+                }
+                Send(executerId, reply.Release());
                 State_->MarkRequestAsCancelled(executerId);
                 for (const auto& [startedTaskId, computeActorId] : State_->GetTasksByExecuterId(executerId)) {
                     Send(computeActorId, new TEvKqp::TEvAbortExecution(NYql::NDqProto::StatusIds::INTERNAL_ERROR, message));
@@ -844,7 +896,7 @@ public:
 
                 // Started actors finish their own tasks. Drop this and the remaining tasks so the query manager
                 // can terminate and return their reserved resources when the last started actor finishes.
-                for (size_t i = reply->Record.StartedTasksSize(); i < tasks.size(); ++i) {
+                for (size_t i = startedTasks; i < tasks.size(); ++i) {
                     State_->OnTaskFinished(txId, executerId, tasks[i], /* success */ false);
                 }
                 co_return;
@@ -944,17 +996,23 @@ public:
         Send(ExecuterId, ev.Release());
     }
 
+    static void AddNotStartedTask(NKikimrKqp::TEvStartKqpTasksResponse& reply, ui64 taskId,
+        NKikimrKqp::TEvStartKqpTasksResponse::ENotStartedTaskReason reason, ui64 requestId, const TString& message)
+    {
+        auto* task = reply.AddNotStartedTasks();
+        task->SetTaskId(taskId);
+        task->SetReason(reason);
+        task->SetMessage(message);
+        task->SetRequestId(requestId);
+    }
+
     void ReplyError(const NKikimrKqp::TEvStartKqpTasksRequest& request,
         NKikimrKqp::TEvStartKqpTasksResponse::ENotStartedTaskReason reason, ui64 requestId, const TString& message = "")
     {
         auto ev = MakeHolder<TEvKqpNode::TEvStartKqpTasksResponse>();
         ev->Record.SetTxId(request.GetTxId());
-        for (auto& task : request.GetTasks()) {
-            auto* resp = ev->Record.AddNotStartedTasks();
-            resp->SetTaskId(task.GetId());
-            resp->SetReason(reason);
-            resp->SetMessage(message);
-            resp->SetRequestId(requestId);
+        for (const auto& task : request.GetTasks()) {
+            AddNotStartedTask(ev->Record, task.GetId(), reason, requestId, message);
         }
         Send(ExecuterId, ev.Release());
     }

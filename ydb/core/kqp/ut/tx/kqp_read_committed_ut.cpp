@@ -2,9 +2,13 @@
 
 #include <deque>
 
+#include <ydb/core/kqp/common/buffer/events.h>
+#include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
+#include <ydb/core/kqp/executer_actor/kqp_executer.h>
 #include <ydb/core/kqp/rm_service/kqp_snapshot_manager.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/common_helper.h>
 #include <ydb/core/tx/columnshard/hooks/abstract/abstract.h>
 #include <ydb/core/tx/columnshard/hooks/testing/controller.h>
@@ -241,6 +245,82 @@ Y_UNIT_TEST_SUITE(KqpReadCommitted) {
         TReadSeesOwnChanges tester;
         tester.SetIsOlap(false);
         tester.Execute();
+    }
+
+    Y_UNIT_TEST(ReadAfterWriteDoesNotFlush) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableReadCommittedIsolation(true);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetQueryClient();
+        auto session = kikimr.RunCall([&] { return client.GetSession().GetValueSync().GetSession(); });
+        auto execute = [&](const TString& query, TTxControl txControl) {
+            auto result = kikimr.RunCall([&] { return session.ExecuteQuery(query, txControl).ExtractValueSync(); });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            return result;
+        };
+        execute("CREATE TABLE Items (Key Uint32 NOT NULL, Value Uint32 NOT NULL, PRIMARY KEY (Key))", TTxControl::NoTx());
+
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        size_t flushCount = 0;
+        auto observer = runtime.AddObserver<TEvKqpBuffer::TEvFlush>([&](auto&) { ++flushCount; });
+
+        auto write = execute("UPSERT INTO Items (Key, Value) VALUES (1u, 42u)",
+            TTxControl::BeginTx(TTxSettings::ReadCommittedRW()));
+        auto tx = write.GetTransaction();
+        UNIT_ASSERT(tx);
+        UNIT_ASSERT(flushCount > 0);
+        const auto flushesAfterWrite = flushCount;
+
+        const TString select = "SELECT Value FROM Items WHERE Key = 1u";
+        for (size_t i = 0; i < 2; ++i) {
+            auto read = execute(select, TTxControl::Tx(*tx));
+            CompareYson("[[42u]]", FormatResultSetYson(read.GetResultSet(0)));
+            UNIT_ASSERT_VALUES_EQUAL(flushCount, flushesAfterWrite);
+        }
+
+        auto rollback = kikimr.RunCall([&] { return tx->Rollback().ExtractValueSync(); });
+        UNIT_ASSERT_C(rollback.IsSuccess(), rollback.GetIssues().ToString());
+        auto read = execute(select, TTxControl::BeginTx(TTxSettings::ReadCommittedRW()).CommitTx());
+        UNIT_ASSERT_VALUES_EQUAL(read.GetResultSet(0).RowsCount(), 0u);
+    }
+
+    Y_UNIT_TEST(CancelReadAfterWrite) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableReadCommittedIsolation(true);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetQueryClient();
+        auto session = kikimr.RunCall([&] { return client.GetSession().GetValueSync().GetSession(); });
+        auto create = kikimr.RunCall([&] {
+            return session.ExecuteQuery("CREATE TABLE Items (Key Uint32 NOT NULL, PRIMARY KEY (Key))",
+                TTxControl::NoTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+        auto write = kikimr.RunCall([&] {
+            return session.ExecuteQuery("UPSERT INTO Items (Key) VALUES (1u)",
+                TTxControl::BeginTx(TTxSettings::ReadCommittedRW())).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
+        auto tx = write.GetTransaction();
+        UNIT_ASSERT(tx);
+
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        TActorId executer;
+        auto observer = runtime.AddObserver<TEvKqpExecuter::TEvTxRequest>([&](auto& ev) {
+            executer = ev->GetRecipientRewrite();
+        });
+        // Hold the shard reply so cancellation reaches the executer while the read is in flight.
+        TBlockEvents<TEvDataShard::TEvReadResult> replies(runtime);
+        auto read = kikimr.RunInThreadPool([&] {
+            return session.ExecuteQuery("SELECT Key FROM Items WHERE Key = 1u",
+                TTxControl::Tx(*tx)).ExtractValueSync();
+        });
+        runtime.WaitFor("shard read reply", [&] { return !replies.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT(executer);
+        runtime.Send(new IEventHandle(executer, runtime.AllocateEdgeActor(),
+            new TEvKqp::TEvAbortExecution(NYql::NDqProto::StatusIds::CANCELLED, "Cancel read")));
+        replies.Stop().Unblock();
+        auto result = runtime.WaitFuture(read);
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::CANCELLED, result.GetIssues().ToString());
     }
 
     class TReadDoesNotSeeUncommitted : public TTableDataModificationTester {

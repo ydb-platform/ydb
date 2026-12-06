@@ -14,6 +14,7 @@ namespace {
 
 constexpr ui64 TableId = 1;
 constexpr ui64 TxId = 100;
+constexpr ui64 SecondTxId = TxId + 1;
 constexpr auto Timeout = TDuration::Seconds(10);
 
 class TTestShard {
@@ -45,10 +46,30 @@ public:
         });
     }
 
-    void PlanAndWaitForBlockedCommit(TPlanStep step, const TBlockEvents<TEvTablet::TEvCommitResult>& commits) {
+    TPlanStep PrepareTwoWrites() {
+        const auto& schema = Table.Schema;
+        UNIT_ASSERT(WriteData(Runtime, Sender, SecondTxId, TableId, MakeTestBlob({ 1, 2 }, schema), schema, false, nullptr,
+            NEvWrite::EModificationType::Replace, SecondTxId));
+        auto write = Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(Sender);
+        UNIT_ASSERT_VALUES_EQUAL(write->Get()->Record.TxLocksSize(), 1);
+        TShardWriter writer(Runtime, TTestTxConfig::TxTablet0, TableId, SecondTxId);
+        UNIT_ASSERT_VALUES_EQUAL(
+            writer.StartCommitWithLock(SecondTxId, write->Get()->Record.GetTxLocks(0)), NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED);
+
+        std::vector<ui64> writeIds;
+        UNIT_ASSERT(WriteData(Runtime, Sender, TxId, TableId, MakeTestBlob({ 0, 1 }, schema), schema, true, &writeIds));
+        return ProposeCommit(Runtime, Sender, TxId, writeIds);
+    }
+
+    void Plan(TPlanStep step, std::initializer_list<ui64> txIds) {
         auto plan = MakeHolder<TEvTxProcessing::TEvPlanStep>(step.Val(), 0, TTestTxConfig::TxTablet0);
-        plan->Record.AddTransactions()->SetTxId(TxId);
+        for (ui64 txId : txIds) {
+            plan->Record.AddTransactions()->SetTxId(txId);
+        }
         ForwardToTablet(Runtime, TTestTxConfig::TxTablet0, Sender, plan.Release());
+    }
+
+    void WaitForBlockedCommit(const TBlockEvents<TEvTablet::TEvCommitResult>& commits) {
         Runtime.WaitFor("planned transaction executing", [&] {
             return !commits.empty();
         }, Timeout);
@@ -64,51 +85,39 @@ public:
 }   // namespace
 
 Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
-    Y_UNIT_TEST(ScanWithEarlierTxIdWaitsForStepToFinish) {
+    Y_UNIT_TEST(ScanWaitsForLastTxAtStep) {
         TTestShard shard;
-        std::vector<ui64> writeIds;
-        UNIT_ASSERT(WriteData(
-            shard.Runtime, shard.Sender, TxId, TableId, MakeTestBlob({ 0, 1 }, shard.Table.Schema), shard.Table.Schema, true, &writeIds));
-        const auto step = ProposeCommit(shard.Runtime, shard.Sender, TxId, writeIds);
-        auto commits = shard.BlockCommitCompletion();
-        shard.PlanAndWaitForBlockedCommit(step, commits);
-
-        TShardReader reader(shard.Runtime, TTestTxConfig::TxTablet0, TableId, { step.Val(), TxId - 1 });
+        const auto step = shard.PrepareTwoWrites();
+        const NOlap::TSnapshot firstCommit(step.Val(), TxId);
+        TShardReader reader(shard.Runtime, TTestTxConfig::TxTablet0, TableId, firstCommit);
         reader.SetReplyColumnIds(shard.Table.GetColumnIds({ "timestamp" }));
         reader.StartScanner();
         shard.WaitForScanQueuedBySnapshot();
+
+        auto commits = shard.BlockCommitCompletion();
+        shard.Plan(step, { TxId, SecondTxId });
+        shard.WaitForBlockedCommit(commits);
+        UNIT_ASSERT_VALUES_EQUAL(shard.Tablet().GetSnapshotOrdering().GetLastCompletedTx(), firstCommit);
+        UNIT_ASSERT_VALUES_EQUAL(shard.Tablet().GetTabletCounters().GetValue(COUNTER_SCANS_WAITING_SNAPSHOT), 1);
 
         commits.Stop().Unblock();
         UNIT_ASSERT(reader.WaitScannerAnswer(Timeout));
         UNIT_ASSERT(!reader.IsError());
         reader.Ack();
-        reader.ContinueReadAll();
+        const auto rows = reader.ContinueReadAll();
         UNIT_ASSERT(reader.IsCorrectlyFinished());
-        UNIT_ASSERT_VALUES_EQUAL(reader.GetRecordsCount(), 0);
+        UNIT_ASSERT(rows);
+        UNIT_ASSERT_VALUES_EQUAL(rows->num_rows(), 1);
+        const auto timestamps = std::dynamic_pointer_cast<arrow::TimestampArray>(rows->column(0));
+        UNIT_ASSERT(timestamps);
+        UNIT_ASSERT_VALUES_EQUAL(timestamps->Value(0), 0);
     }
 
     Y_UNIT_TEST(WriteReadUsesLastCompletedTxAtPendingStep) {
         TTestShard shard;
         const auto& tablet = shard.Tablet();
-        const ui64 tabletId = tablet.TabletID();
-        constexpr ui64 secondTxId = TxId + 1;
-        const auto& schema = shard.Table.Schema;
-        UNIT_ASSERT(WriteData(shard.Runtime, shard.Sender, secondTxId, TableId, MakeTestBlob({ 1, 2 }, schema), schema, false, nullptr,
-            NEvWrite::EModificationType::Replace, secondTxId));
-        auto write = shard.Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(shard.Sender);
-        UNIT_ASSERT_VALUES_EQUAL(write->Get()->Record.TxLocksSize(), 1);
-        TShardWriter writer(shard.Runtime, tabletId, TableId, secondTxId);
-        UNIT_ASSERT_VALUES_EQUAL(
-            writer.StartCommitWithLock(secondTxId, write->Get()->Record.GetTxLocks(0)), NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED);
-
-        std::vector<ui64> writeIds;
-        UNIT_ASSERT(WriteData(shard.Runtime, shard.Sender, TxId, TableId, MakeTestBlob({ 0, 1 }, schema), schema, true, &writeIds));
-        const auto step = ProposeCommit(shard.Runtime, shard.Sender, TxId, writeIds);
-        auto plan = MakeHolder<TEvTxProcessing::TEvPlanStep>(step.Val(), 0, tabletId);
-        plan->Record.AddTransactions()->SetTxId(TxId);
-        plan->Record.AddTransactions()->SetTxId(secondTxId);
-        ForwardToTablet(shard.Runtime, tabletId, shard.Sender, plan.Release());
-
+        const auto step = shard.PrepareTwoWrites();
+        shard.Plan(step, { TxId, SecondTxId });
         const NOlap::TSnapshot firstCommit(step.Val(), TxId);
         const auto& ordering = tablet.GetSnapshotOrdering();
         shard.Runtime.WaitFor("first transaction completed", [&] {
@@ -126,7 +135,8 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         tx.MutableAlterTable()->MutableSchema()->SetVersion(2);
         const auto step = ProposeSchemaTx(shard.Runtime, shard.Sender, tx.SerializeAsString(), TxId);
         auto commits = shard.BlockCommitCompletion();
-        shard.PlanAndWaitForBlockedCommit(step, commits);
+        shard.Plan(step, { TxId });
+        shard.WaitForBlockedCommit(commits);
 
         const auto checkSnapshot = shard.Runtime.AddObserver<TEvColumnShard::TEvInternalScan>([&](const auto& scan) {
             UNIT_ASSERT_VALUES_EQUAL(scan->Get()->GetSnapshot(), NOlap::TSnapshot(step.Val(), TxId));

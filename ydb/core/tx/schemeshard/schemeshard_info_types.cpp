@@ -2380,13 +2380,10 @@ void TTableInfo::SetPartitioning(TVector<TTableShardInfo>&& newPartitioning) {
     }
     newPartitioning.clear();
 
-    PreserializedTablePartitionsElems.clear();
-    PreserializedTablePartitionsNoKeysElems.clear();
-    PreserializedTableSplitBoundariesElems.clear();
+    PreserializedTablePartitionsChunks.clear();
+    PreserializedTablePartitionsNoKeysChunks.clear();
+    PreserializedTableSplitBoundariesChunks.clear();
     PreserializedTablePartitionStatsElems.clear();
-    PreserializedTablePartitionsCompact.clear();
-    PreserializedTablePartitionsNoKeysCompact.clear();
-    PreserializedTableSplitBoundariesCompact.clear();
 
     // Only schedule TTL sweeps when TTL is actually enabled — non-TTL tables
     // don't need entries in CondEraseSchedule at all.
@@ -2431,12 +2428,9 @@ void TTableInfo::MovePartitioning(TVector<TTableShardInfo>&& newPartitioning) {
         Partitions[i]->Position = i;
     }
 
-    PreserializedTablePartitionsElems.clear();
-    PreserializedTablePartitionsNoKeysElems.clear();
-    PreserializedTableSplitBoundariesElems.clear();
-    PreserializedTablePartitionsCompact.clear();
-    PreserializedTablePartitionsNoKeysCompact.clear();
-    PreserializedTableSplitBoundariesCompact.clear();
+    PreserializedTablePartitionsChunks.clear();
+    PreserializedTablePartitionsNoKeysChunks.clear();
+    PreserializedTableSplitBoundariesChunks.clear();
     // positions may reshuffle at an unchanged count — the size token would not catch it
     PreserializedTablePartitionStatsElems.clear();
 
@@ -2485,16 +2479,83 @@ void TTableInfo::CopyPartitioning(TVector<TTableShardInfo>&& newPartitioning) {
         Partitions[i]->Position = i;
     }
 
-    PreserializedTablePartitionsElems.clear();
-    PreserializedTablePartitionsNoKeysElems.clear();
-    PreserializedTableSplitBoundariesElems.clear();
-    PreserializedTablePartitionsCompact.clear();
-    PreserializedTablePartitionsNoKeysCompact.clear();
-    PreserializedTableSplitBoundariesCompact.clear();
+    PreserializedTablePartitionsChunks.clear();
+    PreserializedTablePartitionsNoKeysChunks.clear();
+    PreserializedTableSplitBoundariesChunks.clear();
     // PartitionStats were re-keyed above; entries are stale even at an unchanged count
     PreserializedTablePartitionStatsElems.clear();
 
     VerifyConsistency();
+}
+
+
+void SpliceChunks(
+    TVector<TDescribeChunk>& chunks,
+    ui64 sectionEntryCount,
+    ui64 splitFirstIdx,
+    ui64 kRemoved,
+    ui64 kAdded
+) {
+    // Stale shape: the entry counts no longer tile the section - drop
+    // everything and let the next describe rebuild from scratch
+    ui64 total = 0;
+    for (const auto& chunk : chunks) {
+        total += chunk.Count;
+    }
+    if (total != sectionEntryCount) {
+        chunks.clear();
+        return;
+    }
+    const ui64 windowBegin = splitFirstIdx;
+    const ui64 windowEnd = splitFirstIdx + kRemoved;
+    TVector<size_t> dirty;
+    ui64 pos = 0;
+    for (size_t c = 0; c < chunks.size(); ++c) {
+        const ui64 start = pos;
+        pos += chunks[c].Count;
+        // Overlap with the removed window; one position to the right is
+        // marked conservatively: required for boundaries, whose last window
+        // entry can survive at the position the mutation shifts it into,
+        // harmless for partitions (one extra rebuilt chunk)
+        if (start < windowEnd + 1 && pos > windowBegin) {
+            chunks[c].Bytes.clear();
+            dirty.push_back(c);
+        }
+    }
+    i64 delta = i64(kAdded) - i64(kRemoved);
+    for (size_t j = dirty.size(); j-- > 0 && delta != 0;) {
+        TDescribeChunk& chunk = chunks[dirty[j]];
+        const i64 count = i64(chunk.Count);
+        const i64 take = (delta >= 0) ? delta : Max<i64>(delta, -count);
+        chunk.Count = ui32(count + take);
+        delta -= take;
+    }
+    // delta > 0 after the loop means the window overlapped no chunk (dirty
+    // empty - the last-partition boundaries split): a new dirty chunk holds
+    // the added entries
+    if (delta > 0) {
+        TDescribeChunk extra;
+        extra.Count = ui32(delta);
+        chunks.insert(chunks.begin() + (dirty.empty() ? chunks.size() : dirty.back() + 1), extra);
+    }
+    // A leftover negative delta means an infeasible shape (unreachable: the
+    // dirty chunks tile the removed window, so their total count is at least
+    // kRemoved) - drop the section and let the next describe rebuild from
+    // scratch
+    if (delta < 0) {
+        chunks.clear();
+        return;
+    }
+    // Drop zero-count chunks left by the clamp: they tile nothing, and
+    // keeping them would leak one vector element plus a no-op rebuild per
+    // merge
+    for (auto it = chunks.begin(); it != chunks.end();) {
+        if (it->Count == 0) {
+            it = chunks.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 void TTableInfo::ApplySplitMerge(
@@ -2636,14 +2697,22 @@ void TTableInfo::ApplySplitMerge(
         elems.erase(elems.begin() + splitFirstIdx, elems.begin() + splitFirstIdx + kRemoved);
         elems.insert(elems.begin() + splitFirstIdx, kAdded, TElem{});
     };
-    spliceElems(PreserializedTablePartitionsElems);
-    spliceElems(PreserializedTablePartitionsNoKeysElems);
-    spliceElems(PreserializedTableSplitBoundariesElems);
     spliceElems(PreserializedTablePartitionStatsElems);
-    // the spliced sections must re-compact before the next warm describe
-    PreserializedTablePartitionsCompact.clear();
-    PreserializedTablePartitionsNoKeysCompact.clear();
-    PreserializedTableSplitBoundariesCompact.clear();
+
+    // The chunked sections: survivor bytes are immutable wire entries, so
+    // chunks entirely after the mutation window keep their bytes (their
+    // positional range drifts by kAdded - kRemoved, which the prefix sums of
+    // Counts absorb). Only chunks overlapping the removed window are marked
+    // dirty (Bytes cleared) and re-serialize from the current partitioning on
+    // the next describe; the entry-count delta is absorbed into the last
+    // dirty chunk of each section.
+    SpliceChunks(PreserializedTablePartitionsChunks, oldPartitionCount, splitFirstIdx, kRemoved, kAdded);
+    SpliceChunks(PreserializedTablePartitionsNoKeysChunks, oldPartitionCount, splitFirstIdx, kRemoved, kAdded);
+    SpliceChunks(
+        PreserializedTableSplitBoundariesChunks,
+        oldPartitionCount - Min<ui64>(oldPartitionCount, 1),
+        splitFirstIdx, kRemoved, kAdded
+    );
 
 
     VerifyConsistency();
@@ -2778,18 +2847,26 @@ void TTableInfo::RecomputeOldestPendingCandidateAt() {
 }
 
 void TTableInfo::VerifyConsistency() const {
-    // Describe caches are either empty or exactly partition-sized (the size
-    // is the validity token of the lazy build). Always enforced - O(1),
-    // unlike the checks below, and the describe correctness depends on it.
+    // Describe caches are either empty or tile the partitioning exactly (the
+    // chunk entry counts are the validity token of the lazy build). Always
+    // enforced - O(chunks) with ~1000 entries per chunk, unlike the checks
+    // below, and the describe correctness depends on it.
+    auto tiledCount = [](const TVector<TDescribeChunk>& chunks) {
+        ui64 total = 0;
+        for (const auto& chunk : chunks) {
+            total += chunk.Count;
+        }
+        return total;
+    };
     Y_ABORT_UNLESS(
-        PreserializedTablePartitionsElems.empty()
-        || PreserializedTablePartitionsElems.size() == Partitions.size());
+        PreserializedTablePartitionsChunks.empty()
+        || tiledCount(PreserializedTablePartitionsChunks) == Partitions.size());
     Y_ABORT_UNLESS(
-        PreserializedTablePartitionsNoKeysElems.empty()
-        || PreserializedTablePartitionsNoKeysElems.size() == Partitions.size());
+        PreserializedTablePartitionsNoKeysChunks.empty()
+        || tiledCount(PreserializedTablePartitionsNoKeysChunks) == Partitions.size());
     Y_ABORT_UNLESS(
-        PreserializedTableSplitBoundariesElems.empty()
-        || PreserializedTableSplitBoundariesElems.size() == Partitions.size());
+        PreserializedTableSplitBoundariesChunks.empty()
+        || tiledCount(PreserializedTableSplitBoundariesChunks) + 1 == Partitions.size());
     Y_ABORT_UNLESS(
         PreserializedTablePartitionStatsElems.empty()
         || PreserializedTablePartitionStatsElems.size() == Partitions.size());

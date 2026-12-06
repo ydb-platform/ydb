@@ -1761,6 +1761,42 @@ Y_UNIT_TEST_SUITE(KqpStreamIndexes) {
         }
     }
 
+    Y_UNIT_TEST_QUAD(PartialUpsertWithDefaultInIndexCover, StreamIndex, StreamWrite) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false);
+        auto& tableService = *settings.AppConfig.MutableTableServiceConfig();
+        tableService.SetEnableIndexStreamWrite(StreamIndex);
+        tableService.SetEnableStreamWrite(StreamWrite);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetQueryClient();
+
+        // The index key is a prefix of the primary key, so the stream write can skip the lookup.
+        AssertSuccessResult(client.ExecuteQuery(R"(
+            CREATE TABLE T (
+                k1 Int64,
+                k2 Int64,
+                d Int64 DEFAULT 42,
+                p Int64,
+                PRIMARY KEY (k1, k2),
+                INDEX ix GLOBAL SYNC ON (k1) COVER (d, p)
+            );
+        )", TTxControl::NoTx()).ExtractValueSync());
+        AssertSuccessResult(client.ExecuteQuery(
+            "INSERT INTO T (k1, k2, d, p) VALUES (1, 1, 7, 10);",
+            TTxControl::BeginTx().CommitTx()).ExtractValueSync());
+        AssertSuccessResult(client.ExecuteQuery(
+            "UPSERT INTO T (k1, k2, p) VALUES (1, 1, 20), (1, 2, 30);",
+            TTxControl::BeginTx().CommitTx()).ExtractValueSync());
+
+        auto result = client.ExecuteQuery(R"(
+            SELECT k1, k2, d, p FROM T ORDER BY k1, k2;
+            SELECT k1, k2, d, p FROM `/Root/T/ix/indexImplTable` ORDER BY k1, k2;
+        )", TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        AssertSuccessResult(result);
+        const TString expected = R"([[[1];[1];[7];[20]];[[1];[2];[42];[30]]])";
+        CompareYson(expected, FormatResultSetYson(result.GetResultSet(0)), "main table");
+        CompareYson(expected, FormatResultSetYson(result.GetResultSet(1)), "index implementation table");
+    }
+
     Y_UNIT_TEST_TWIN(ConditionalUpdateIndexKeyChangeAndNoChange, StreamIndex) {
         auto settings = TKikimrSettings().SetWithSampleTables(false);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableIndexStreamWrite(StreamIndex);

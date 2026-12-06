@@ -1879,7 +1879,7 @@ private:
     THashMap<TStringBuf, ui32> CreateColumnToOrder(
             const TVector<TStringBuf>& columns,
             const TKikimrTableMetadataPtr& tableMeta,
-            const THashSet<TStringBuf>& localDefaultColumnsIds,
+            const THashSet<TStringBuf>& localDefaultColumns,
             bool keysFirst) {
         THashSet<TStringBuf> usedColumns;
         for (const auto& columnName : columns) {
@@ -1899,10 +1899,12 @@ private:
             return IsInsertOnlyDefaultColumn(tableMeta->Columns.at(columnName));
         };
 
-        // Not DEFAULT columns
+        // Index impl tables have no DEFAULT definitions. The plan still marks the
+        // omitted columns that DataShard must receive at the end of the write.
         for (const auto& columnName : tableMeta->ColumnOrder) {
             if (usedColumns.contains(columnName)
                     && !columnToOrder.contains(columnName)
+                    && !localDefaultColumns.contains(columnName)
                     && !isDefaultColumn(columnName)) {
                 columnToOrder[columnName] = number++;
             }
@@ -1912,7 +1914,7 @@ private:
         for (const auto& columnName : tableMeta->ColumnOrder) {
             if (usedColumns.contains(columnName)
                     && !columnToOrder.contains(columnName)
-                    && !localDefaultColumnsIds.contains(columnName)) {
+                    && !localDefaultColumns.contains(columnName)) {
                 YDB_LOG_ENSURE(isDefaultColumn(columnName));
                 columnToOrder[columnName] = number++;
             }
@@ -1921,8 +1923,7 @@ private:
         // Default columns with local processing
         for (const auto& columnName : tableMeta->ColumnOrder) {
             if (usedColumns.contains(columnName) && !columnToOrder.contains(columnName)) {
-                YDB_LOG_ENSURE(isDefaultColumn(columnName));
-                YDB_LOG_ENSURE(localDefaultColumnsIds.contains(columnName));
+                YDB_LOG_ENSURE(localDefaultColumns.contains(columnName));
                 columnToOrder[columnName] = number++;
             }
         }

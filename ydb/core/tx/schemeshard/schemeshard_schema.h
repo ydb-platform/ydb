@@ -1293,6 +1293,7 @@ struct Schema : NIceDb::Schema {
         struct State : Column<7, NScheme::NTypeIds::Byte> {};
         struct WaitTxId : Column<8, NScheme::NTypeIds::Uint64> { using Type = TTxId; };
         struct Issue : Column<9, NScheme::NTypeIds::Utf8> {};
+        struct StateBeforeForget : Column<24, NScheme::NTypeIds::Byte> {};
         struct ExportOwnerPathId : Column<10, NScheme::NTypeIds::Uint64> { using Type = TOwnerId; };
         struct DomainPathOwnerId : Column<11, NScheme::NTypeIds::Uint64> { using Type = TOwnerId; };
 
@@ -1317,6 +1318,7 @@ struct Schema : NIceDb::Schema {
             Items,
             ExportPathId,
             State,
+            StateBeforeForget,
             WaitTxId,
             Issue,
             ExportOwnerPathId,

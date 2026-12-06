@@ -276,6 +276,9 @@ public:
         NKikimrSchemeOp::TSecretDescription secretDescription;
         secretDescription.SetName(createSecretProto.GetName());
         secretDescription.SetValue(createSecretProto.GetValue());
+        secretDescription.SetMode(
+            createSecretProto.HasMode() ? createSecretProto.GetMode() : NKikimrSchemeOp::TSecretDescription::NONE
+        );
 
         const auto secretInfo = TSecretInfo::Create(std::move(secretDescription));
         context.SS->Secrets.Set(secretPathId, secretInfo);
@@ -362,14 +365,7 @@ ISubOperation::TPtr CreateNewSecret(TOperationId id, const TTxTransaction& tx, T
             // Convert to alter: build an alter transaction from the create transaction
             TTxTransaction alterTx = tx;
             alterTx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterSecret);
-            auto* alterSecret = alterTx.MutableAlterSecret();
-            alterSecret->SetName(createSecretProto.GetName());
-            if (createSecretProto.HasValue()) {
-                alterSecret->SetValue(createSecretProto.GetValue());
-            }
-            if (createSecretProto.HasInheritPermissions()) {
-                alterSecret->SetInheritPermissions(createSecretProto.GetInheritPermissions());
-            }
+            alterTx.MutableAlterSecret()->CopyFrom(createSecretProto);
             return CreateAlterSecret(id, alterTx);
         }
     }

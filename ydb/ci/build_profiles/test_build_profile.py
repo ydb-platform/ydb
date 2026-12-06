@@ -2,41 +2,37 @@ from pathlib import Path
 import shlex
 import tempfile
 import unittest
-from unittest.mock import patch
-
-import yaml
-
-import yatest.common
-
-from ydb.ci.build_profiles import build_profile
-
-PROFILES = Path(yatest.common.source_path('ydb/ci/build_profiles/profiles.yaml'))
+from ydb.ci.build_profiles import build_profiles
 
 
 class BuildProfilesTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.path = Path(self.tmp.name) / 'profiles.yaml'
-        self.patch = patch.object(build_profile, 'PROFILE_PATH', self.path)
-        self.patch.start()
-        self.addCleanup(self.patch.stop)
+        self.path = Path(self.tmp.name) / 'build_profiles.py'
 
     def test_fallback_for_missing_file_or_name(self):
-        fallback = {'ci-tests': ['--build=relwithdebinfo', '-DCFLAGS=-one -two']}
-        with patch.object(build_profile, 'load_ci_profiles', return_value=fallback):
-            for contents in (None, 'other: [--build=debug]'):
-                if contents is not None:
-                    self.path.write_text(contents)
-                self.assertEqual(build_profile.resolve_profile('ci-tests')['args'], fallback['ci-tests'])
+        expected = list(build_profiles.get_profile('ci-tests'))
+        self.assertEqual(build_profiles.resolve_build('ci-tests', source_path=self.path)['args'], expected)
+        self.path.write_text('def get_profile(name): return None')
+        self.assertEqual(build_profiles.resolve_build('ci-tests', source_path=self.path)['args'], expected)
 
     def test_invalid_profiles_do_not_use_fallback(self):
-        with patch.object(build_profile, 'load_ci_profiles') as fallback:
-            for contents in ('ci-tests: [', 'ci-tests: [false]', 'ci-tests: {build_type: debug}'):
-                self.path.write_text(contents)
-                with self.assertRaises((ValueError, yaml.YAMLError)):
-                    build_profile.resolve_profile('ci-tests')
-            fallback.assert_not_called()
+        for contents, error in (
+            ('def get_profile(', SyntaxError),
+            ('PROFILES = {}', KeyError),
+            ('def get_profile(name): return [False]', ValueError),
+        ):
+            self.path.write_text(contents)
+            with self.assertRaises(error):
+                build_profiles.resolve_build('ci-tests', source_path=self.path)
+
+    def test_source_profile_and_extra_args(self):
+        self.path.write_text('def get_profile(name): return ("--sanitize=thread", "-DCFLAGS=-foo -bar")')
+        extra_args = ["--sanitize", "address", "-DCFLAGS=-baz -qux"]
+        resolved = build_profiles.resolve_build("ci-tests", source_path=self.path, extra_args=extra_args)
+        self.assertEqual(resolved["args"], ["--sanitize=thread", "-DCFLAGS=-foo -bar", *extra_args])
+        self.assertEqual(resolved["sanitize"], "address")
 
     def test_reproduction_omits_runner_blacklist(self):
         flags = ['--build=release', '-DHARDENING=yes', '-DHARDENING=no', '-DCFLAGS=one two']
@@ -46,7 +42,7 @@ class BuildProfilesTest(unittest.TestCase):
         ]:
             with self.subTest(blacklist=blacklist):
                 self.assertEqual(
-                    shlex.split(build_profile.portable_reproduction_args(flags + blacklist + ['--thinlto'])),
+                    shlex.split(build_profiles.portable_reproduction_args(flags + blacklist + ['--thinlto'])),
                     flags + ['--thinlto'],
                 )
 
@@ -54,7 +50,7 @@ class BuildProfilesTest(unittest.TestCase):
         profile = ['--build=release', '-DALLOCATOR=MIM', '-DHARDENING=yes', '-DCFLAGS=-one -two']
         overrides = ['-D', 'HARDENING=no', '--test-env', 'TOKEN=secret', '-DSECRET=hidden']
         self.assertEqual(
-            shlex.split(build_profile.portable_reproduction_args(overrides, profile)),
+            shlex.split(build_profiles.portable_reproduction_args(overrides, profile)),
             profile + ['-DHARDENING=no'],
         )
 
@@ -69,7 +65,7 @@ class BuildProfilesTest(unittest.TestCase):
         ]:
             with self.subTest(overrides=overrides):
                 self.assertEqual(
-                    shlex.split(build_profile.portable_reproduction_args(
+                    shlex.split(build_profiles.portable_reproduction_args(
                         overrides + ['-DOTHER_TOKEN=secret', '--test-env=TOKEN=secret'], profile)),
                     profile + expected,
                 )
@@ -78,21 +74,21 @@ class BuildProfilesTest(unittest.TestCase):
         args = ['-DHARDENING=yes', '-D', 'HARDENING=no',
                 '-D', 'CFLAGS=-one -two', '-DCFLAGS=-three',
                 '-D', 'DEBUGINFO_LINES_ONLY', '-D', 'SECRET=hidden']
-        self.assertEqual(shlex.split(build_profile.portable_reproduction_args(args)),
+        self.assertEqual(shlex.split(build_profiles.portable_reproduction_args(args)),
                          ['-DHARDENING=yes', '-DHARDENING=no', '-DCFLAGS=-one -two',
                           '-DCFLAGS=-three', '-DDEBUGINFO_LINES_ONLY'])
-        self.assertEqual(build_profile.portable_reproduction_args(['-D']), '')
+        self.assertEqual(build_profiles.portable_reproduction_args(['-D']), '')
 
     def test_reproduction_value_option_forms(self):
         args = ['--build=release', '--build', 'debug', '--sanitize=address',
                 '--sanitize', 'thread', '--thinlto', '--no-thinlto']
-        self.assertEqual(shlex.split(build_profile.portable_reproduction_args(args)), args)
+        self.assertEqual(shlex.split(build_profiles.portable_reproduction_args(args)), args)
 
     def test_public_reproduction_excludes_environment_and_filters(self):
         args = ['--test-env', 'TOKEN=secret', '--test-env=OTHER=secret',
                 '--test-filter', 'Suite::*', '-FCase::*', '--test-filter=Other::*',
                 '-DSECRET=secret', '--build', 'release', '--sanitize=address', '-DHARDENING=no']
-        self.assertEqual(shlex.split(build_profile.portable_reproduction_args(args)),
+        self.assertEqual(shlex.split(build_profiles.portable_reproduction_args(args)),
                          ['--build', 'release', '--sanitize=address', '-DHARDENING=no'])
 
     def test_workflow_profiles_resolve_through_cli(self):
@@ -101,10 +97,9 @@ class BuildProfilesTest(unittest.TestCase):
         for name in names:
             with self.subTest(name=name):
                 output = Path(self.tmp.name) / name
-                with patch.object(build_profile, 'PROFILE_PATH', PROFILES):
-                    build_profile.main([name, '--output-dir', str(output)])
+                build_profiles.main([name, "--ci-only", "--output-dir", str(output), "--", "-DCFLAGS=-a -b"])
                 self.assertEqual((output / 'args').read_text().splitlines(),
-                                 yaml.safe_load(PROFILES.read_text())[name])
+                                 list(build_profiles.get_profile(name)) + ['-DCFLAGS=-a -b'])
 
 
 if __name__ == '__main__':

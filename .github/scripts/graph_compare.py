@@ -13,8 +13,11 @@ import sys
 from pathlib import Path
 from typing import List
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ydb/ci/build_profiles"))
-from build_profile import PROFILE_PATH, load_ci_profiles, load_profiles, profile_for_preset, resolve_profile
+profile_dir = Path(__file__).resolve().parents[2] / "ydb/ci/build_profiles"
+if snapshot := os.environ.get("YDB_BUILD_PROFILE_SNAPSHOT"):
+    profile_dir = Path(snapshot).parent
+sys.path.insert(0, str(profile_dir))
+from build_profiles import PROFILE_PATH, profile_for_preset, resolve_build
 
 
 def exec(command: List[str]):
@@ -37,12 +40,12 @@ def main(
 ) -> None:
     command = shlex.split(ya_make_command)
     ya = command[0]
-    # Snapshot CI profiles before checkout: old revisions may not contain the file.
     build_profile = profile_for_preset(build_profile) if build_profile else None
-    fallback = (load_profiles() if PROFILE_PATH.is_file() else load_ci_profiles()) if build_profile else None
 
     def graph_command():
-        return command[:2] + (resolve_profile(build_profile, fallback)["args"] if build_profile else []) + command[2:]
+        if not build_profile:
+            return command
+        return command[:2] + resolve_build(build_profile, source_path=PROFILE_PATH, extra_args=command[2:])["args"]
 
     workdir = os.getenv('workdir')
     if not workdir:
@@ -131,7 +134,7 @@ if __name__ == '__main__':
     parser.add_argument(
         '--ya-make-command', '-y', type=str, dest='ya_make_command', required=True, help='Ya make command'
     )
-    parser.add_argument('--build-profile', help='Named profile from ydb/ci/build_profiles/profiles.yaml')
+    parser.add_argument('--build-profile', help='Named profile from ydb/ci/build_profiles/build_profiles.py')
     parser.add_argument(dest='base_commit', help='Base commit')
     parser.add_argument(dest='head_commit', help='Head commit')
     opts = parser.parse_args()

@@ -297,16 +297,11 @@ runs:
 
         TEST_RETRY_COUNT=${{ inputs.test_retry_count }}
         IS_TEST_RESULT_IGNORED=0
-        DASHBOARD_SANITIZER=""
 
         profile_args=(--preset "$BUILD_PRESET")
         if [[ -n "$BUILD_PROFILE" ]]; then
           profile_args=("$BUILD_PROFILE")
         fi
-        python3 ydb/ci/build_profiles/build_profile.py "${profile_args[@]}" --output-dir "$TMP_DIR/build-profile"
-        mapfile -t profile_params < "$TMP_DIR/build-profile/args"
-        DASHBOARD_SANITIZER=$(cat "$TMP_DIR/build-profile/sanitize")
-        reproduction_params=()
         if [[ "$BUILD_PRESET" == release-tsan || "$BUILD_PRESET" == release-msan ]]; then
           if [ -z "$TEST_RETRY_COUNT" ]; then
             TEST_RETRY_COUNT=1
@@ -323,7 +318,6 @@ runs:
 
         if [ ! -z "${{ inputs.additional_ya_make_args }}" ]; then
           params+=(${{ inputs.additional_ya_make_args }})
-          reproduction_params+=(${{ inputs.additional_ya_make_args }})
         fi
 
         params+=(
@@ -366,9 +360,13 @@ runs:
         if [ true = ${{ inputs.run_tests }} ]; then
             params+=(-A)
         fi
-        python3 -c 'import sys; sys.path.insert(0, "ydb/ci/build_profiles"); from pathlib import Path; from build_profile import portable_reproduction_args; print(portable_reproduction_args(sys.argv[2:], Path(sys.argv[1]).read_text().splitlines()))' "$TMP_DIR/build-profile/args" "${reproduction_params[@]}" > "$TMP_DIR/build-profile/reproduction-args"
+        mkdir -p "$TMP_DIR/build-profile"
+        export YDB_BUILD_PROFILE_SNAPSHOT="$TMP_DIR/build-profile/build_profiles.py"
+        bash .github/scripts/snapshot_build_profiles.sh "$YDB_BUILD_PROFILE_SNAPSHOT"
+        python3 "$YDB_BUILD_PROFILE_SNAPSHOT" "${profile_args[@]}" --output-dir "$TMP_DIR/build-profile" -- "${params[@]}"
+        DASHBOARD_SANITIZER=$(cat "$TMP_DIR/build-profile/sanitize")
         YA_MAKE_COMMAND=$(python3 -c 'import shlex, sys; print(shlex.join(sys.argv[1:]))' ./ya make "${params[@]}")
-        params=("${profile_params[@]}" "${params[@]}")
+        mapfile -t params < "$TMP_DIR/build-profile/args"
         GRAPH_PATH=$(realpath graph.json)
         CONTEXT_PATH=$(realpath context.json)
         if [ "${{ inputs.increment }}" = "true" ]; then

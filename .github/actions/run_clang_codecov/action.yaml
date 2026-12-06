@@ -106,10 +106,13 @@ runs:
         fi
 
         profile_dir=$(mktemp -d)
-        python3 -m pip install PyYAML
-        python3 ydb/ci/build_profiles/build_profile.py ci-tests --output-dir "$profile_dir"
+        profile_helper=ydb/ci/build_profiles/build_profiles.py
+        if [[ "$GITHUB_EVENT_NAME" == pull_request_target ]]; then
+          profile_helper="_trusted_coverage_ci/$profile_helper"
+        fi
+        python3 -I "$profile_helper" ci-tests --ci-only --output-dir "$profile_dir"
         mapfile -t coverage_profile < "$profile_dir/args"
-        rm -f "$profile_dir/args" "$profile_dir/sanitize"
+        rm -f "$profile_dir"/{args,sanitize,reproduction-args}
         rmdir "$profile_dir"
         params=(
           -tA "${coverage_profile[@]}"

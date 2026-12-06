@@ -339,6 +339,7 @@ jobs:
             .github/actions/setup_ci_ydb_service_account_key_file_credentials
             .github/config
             .github/scripts/codecov
+            ydb/ci/build_profiles
           path: _trusted_coverage_ci
           persist-credentials: false
 

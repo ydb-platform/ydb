@@ -119,6 +119,8 @@ SELECT
 
 Updating one or more components in the [internal representation](#resource). Returns either an updated copy or `NULL`, if an update produces an invalid date or other inconsistencies.
 
+`Timezone` can only be passed as a named argument.
+
 ### List of functions
 
 ```yql
@@ -331,7 +333,14 @@ Get a string representation of a time using an arbitrary formatting string.
 
 ### List of functions
 
-* `DateTime::Format(String, alwaysWriteFractionalSeconds:Bool?) -> (Resource<TM64>{Flags:AutoMap}) -> String`
+* Signature:
+
+  ```text
+  DateTime::Format(String, [AlwaysWriteFractionalSeconds:Bool?, WriteOffsetWithColon:Bool?])
+  -> (Resource<TM64>{Flags:AutoMap}) -> String
+  ```
+
+The `WriteOffsetWithColon` parameter is available in YDB 26.1 with YQL 2025.01 or later when using the default server settings.
 
 A set of specifiers is implemented for the formatting string:
 
@@ -341,8 +350,8 @@ A set of specifiers is implemented for the formatting string:
 * `%d`: 2-digit day
 * `%H`: 2-digit hour
 * `%M`: 2-digit minutes
-* `%S`: 2-digit seconds or `XX.XXXXXX` in the case of non-empty microseconds (only if `alwaysWriteFractionalSeconds` is not set to `True`)
-* `%z`: `+hhmm` or `-hhmm`
+* `%S`: 2-digit seconds. Non-zero microseconds add a fractional part of up to 6 digits. When `AlwaysWriteFractionalSeconds` is `True`, the fractional part always contains exactly 6 digits, including `.000000` for whole seconds.
+* `%z`: `+hhmm` or `-hhmm` by default; `+hh:mm` or `-hh:mm` when `WriteOffsetWithColon` is `True`.
 * `%Z`: IANA name of the timezone
 * `%b`: A short three-letter English name of the month (Jan)
 * `%B`: A full English name of the month (January)
@@ -368,6 +377,10 @@ Parse a string into an internal representation using an arbitrary formatting str
 * `DateTime::Parse(String) -> (String{Flags:AutoMap}) -> Resource<TM>?`
 * `DateTime::Parse64(String) -> (String{Flags:AutoMap}) -> Resource<TM64>?`
 
+The `%z` specifier in `DateTime::Parse` and `DateTime::Parse64` is available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#datetime-module).
+
+The `%z` and `%Z` specifiers cannot be combined in one parsing format string. Combining them causes an error.
+
 Implemented specifiers:
 
 * `%%`: the % character
@@ -377,6 +390,7 @@ Implemented specifiers:
 * `%H`: 2-digit hour
 * `%M`: 2-digit minutes
 * `%S`: Seconds, can also accept microseconds in the formats from `XX` up to `XX.XXXXXX`
+* `%z`: time zone offset in the format `±hh:mm`, `±hhmm`, or `±hh`.
 * `%Z`: The IANA name of the timezone (e.g., GMT)
 * `%b`: A short three-letter case-insensitive English name of the month (e.g., Jan)
 * `%B`: A full case-insensitive English name of the month (January)

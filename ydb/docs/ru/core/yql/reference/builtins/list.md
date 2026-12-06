@@ -585,7 +585,12 @@ ListUniqStable(List<T>?)->List<T>?
 * `ListAny` — хотя бы один элемент равен `true`;
 * `ListAll` — все элементы равны `true`.
 
-В противном случае возвращает false.
+В противном случае возвращает `false`.
+
+Поведение на пустом списке:
+
+* `ListAny` возвращает `false`;
+* `ListAll` возвращает `true`.
 
 {% if feature_column_container_type %}
 
@@ -1074,4 +1079,3 @@ ListTop(List<T>{Flags:AutoMap}, N, (T)->U)->List<T>
 ```
 
 Сигнатуры остальных функций совпадают с `ListTop`.
-

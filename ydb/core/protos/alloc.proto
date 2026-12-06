@@ -5,4 +5,6 @@ option java_package = "ru.yandex.kikimr.proto";
 message TAllocatorConfig {
     map<string, string> Param = 1;
     bool EnableDefaultAllocator = 2;
+    // Enabled when omitted. Takes precedence over EnableDefaultAllocator for Arrow allocations.
+    optional bool EnableArrowQuotedAllocator = 3;
 };

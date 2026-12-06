@@ -20,7 +20,7 @@ YSON is a JSON-like data format developed at Yandex.
 Implementation specifics and functionality of the module:
 
 * Along with YSON, this module also supports standard JSON to expand the application scope in a way.
-* It works with a DOM representation of YSON in memory that in YQL terms is passed between functions as a "resource" (see the [description of special data types](../../types/special.md)). Most of the module's functions have the semantics of a query to perform a specified operation with a resource and return an empty [optional](../../types/optional.md) type if the operation failed because the actual data type mismatched the expected one.
+* It works with a DOM representation of YSON in memory that in YQL terms is passed between functions as a "resource" (see the [description of special data types](../../types/special.md)). For incompatible data types, behavior depends on the [options](#ysonoptions): strict mode can fail the query, while non-strict mode can return an empty [optional](../../types/optional.md).
 * Provides several main classes of functions (find below a complete list and detailed description of functions):
 
   * `Yson::Parse***`: Getting a resource with a DOM object from serialized data, with all further operations performed on the obtained resource.
@@ -30,7 +30,7 @@ Implementation specifics and functionality of the module:
   * `Yson::YPath***`: Getting one element from the document tree based on the relative path specified, optionally converting it to the relevant data type.
   * `Yson::Serialize***`: Getting a copy of data from the resource and serializing the data in one of the formats.
 
-* For convenience, when serialized Yson and Json are passed to functions expecting a resource with a DOM object, implicit conversion using `Yson::Parse` or `Yson::ParseJson` is done automatically. In SQL syntax, the dot or square brackets operator automatically adds a `Yson::Lookup` call. To serialize a resource, you still need to call `Yson::ConvertTo***` or `Yson::Serialize***`. It means that, for example, to get the "foo" element as a string from the Yson column named mycolumn and serialized as a dictionary, you can write: `SELECT Yson::ConvertToString(mycolumn["foo"]) FROM mytable;` or `SELECT Yson::ConvertToString(mycolumn.foo) FROM mytable;`. In the variant with a dot, special characters can be escaped by [general rules for IDs](../../syntax/lexer.md#keywords-and-ids).
+* For convenience, when serialized Yson and Json are passed to functions expecting a resource with a DOM object, implicit conversion using `Yson::Parse` or `Yson::ParseJson` is done automatically. In SQL syntax, the dot or square brackets operator automatically adds a `Yson::Lookup` call. To convert a resource explicitly, call `Yson::ConvertTo***` or `Yson::Serialize***`; when returned from `SELECT`, a `Yson2.Node` resource is implicitly serialized to `Yson`. It means that, for example, to get the "foo" element as a string from the Yson column named mycolumn and serialized as a dictionary, you can write: `SELECT Yson::ConvertToString(mycolumn["foo"]) FROM mytable;` or `SELECT Yson::ConvertToString(mycolumn.foo) FROM mytable;`. In the variant with a dot, special characters can be escaped by [general rules for IDs](../../syntax/lexer.md#keywords-and-ids).
 
 The module's functions must be considered as "building blocks" from which you can assemble different structures, for example:
 
@@ -83,7 +83,7 @@ Yson::ParseJson(String{Flags:AutoMap}) -> Resource<'Yson2.Node'>?
 Yson::ParseJsonDecodeUtf8(String{Flags:AutoMap}) -> Resource<'Yson2.Node'>?
 ```
 
-The result of all three functions is non-serializable: it can only be passed as the input to other function from the Yson library. However, you can't save it to a table or return to the client as a result of the operation: such an attempt results in a typing error. You also can't return it outside [subqueries](../../syntax/select/index.md): if you need to do this, call [Yson::Serialize](#ysonserialize), and the optimizer will remove unnecessary serialization and deserialization if materialization isn't needed in the end.
+These functions return a DOM resource. When returned from `SELECT`, a `Yson2.Node` resource is implicitly serialized to a value of type `Yson`. To choose the result representation explicitly, use [Yson::Serialize](#ysonserialize) or another serialization function.
 
 {% note info %}
 
@@ -144,6 +144,7 @@ Yson::IsDict(Resource<'Yson2.Node'>{Flags:AutoMap}) -> bool
 
 Checking that the current node has the appropriate type. The Entity is `#`.
 
+
 ## Yson::GetLength
 
 ```yql
@@ -161,27 +162,28 @@ Yson::ConvertToInt64(Resource<'Yson2.Node'>{Flags:AutoMap}) -> Int64?
 Yson::ConvertToUint64(Resource<'Yson2.Node'>{Flags:AutoMap}) -> Uint64?
 Yson::ConvertToDouble(Resource<'Yson2.Node'>{Flags:AutoMap}) -> Double?
 Yson::ConvertToString(Resource<'Yson2.Node'>{Flags:AutoMap}) -> String?
-Yson::ConvertToList(Resource<'Yson2.Node'>{Flags:AutoMap}) -> List<Resource<'Yson2.Node'>>
-Yson::ConvertToBoolList(Resource<'Yson2.Node'>{Flags:AutoMap}) -> List<Bool>
-Yson::ConvertToInt64List(Resource<'Yson2.Node'>{Flags:AutoMap}) -> List<Int64>
-Yson::ConvertToUint64List(Resource<'Yson2.Node'>{Flags:AutoMap}) -> List<Uint64>
-Yson::ConvertToDoubleList(Resource<'Yson2.Node'>{Flags:AutoMap}) -> List<Double>
-Yson::ConvertToStringList(Resource<'Yson2.Node'>{Flags:AutoMap}) -> List<String>
-Yson::ConvertToDict(Resource<'Yson2.Node'>{Flags:AutoMap}) -> Dict<String,Resource<'Yson2.Node'>>
-Yson::ConvertToBoolDict(Resource<'Yson2.Node'>{Flags:AutoMap}) -> Dict<String,Bool>
-Yson::ConvertToInt64Dict(Resource<'Yson2.Node'>{Flags:AutoMap}) -> Dict<String,Int64>
-Yson::ConvertToUint64Dict(Resource<'Yson2.Node'>{Flags:AutoMap}) -> Dict<String,Uint64>
-Yson::ConvertToDoubleDict(Resource<'Yson2.Node'>{Flags:AutoMap}) -> Dict<String,Double>
-Yson::ConvertToStringDict(Resource<'Yson2.Node'>{Flags:AutoMap}) -> Dict<String,String>
+Yson::ConvertToList(Resource<'Yson2.Node'>?) -> List<Resource<'Yson2.Node'>>
+Yson::ConvertToBoolList(Resource<'Yson2.Node'>?) -> List<Bool>
+Yson::ConvertToInt64List(Resource<'Yson2.Node'>?) -> List<Int64>
+Yson::ConvertToUint64List(Resource<'Yson2.Node'>?) -> List<Uint64>
+Yson::ConvertToDoubleList(Resource<'Yson2.Node'>?) -> List<Double>
+Yson::ConvertToStringList(Resource<'Yson2.Node'>?) -> List<String>
+Yson::ConvertToDict(Resource<'Yson2.Node'>?) -> Dict<String,Resource<'Yson2.Node'>>
+Yson::ConvertToBoolDict(Resource<'Yson2.Node'>?) -> Dict<String,Bool>
+Yson::ConvertToInt64Dict(Resource<'Yson2.Node'>?) -> Dict<String,Int64>
+Yson::ConvertToUint64Dict(Resource<'Yson2.Node'>?) -> Dict<String,Uint64>
+Yson::ConvertToDoubleDict(Resource<'Yson2.Node'>?) -> Dict<String,Double>
+Yson::ConvertToStringDict(Resource<'Yson2.Node'>?) -> Dict<String,String>
 ```
 
 {% note warning %}
 
-These functions do not do implicit type casting by default, that is, the value in the argument must exactly match the function called.
+`AutoConvert` is disabled by default, which limits type conversions. Some conversions are still supported: for example, integers can be converted to `Double`, and the strings `"true"` and `"false"` to `Bool`. For other incompatible values, behavior depends on the `Strict` option.
+
 
 {% endnote %}
 
-`Yson::ConvertTo` is a polymorphic function that converts the data type that is specified in the second argument and supports containers (lists, dictionaries, tuples, structures, and so on) into a Yson resource.
+`Yson::ConvertTo` is a polymorphic function that converts a Yson node to the data type specified in the second argument, with support for nested containers (lists, dictionaries, tuples, structures, and so on).
 
 ### Example
 
@@ -227,7 +229,14 @@ Yson::LookupDict(Resource<'Yson2.Node'>{Flags:AutoMap}, String) -> Dict<String,R
 Yson::LookupList(Resource<'Yson2.Node'>{Flags:AutoMap}, String) -> List<Resource<'Yson2.Node'>>?
 ```
 
-The above functions are short notations for a typical use case: `Yson::YPath`: go to a level in the dictionary and then extract the value — `Yson::ConvertTo***`. For all the listed functions, the second argument is a key name from the dictionary (unlike YPath, it has no `/`prefix) or an index from the list (for example, `7`). They simplify the query and produce a small gain in speed.
+The above functions are short notations for a typical use case: `Yson::YPath`: go to a level in the dictionary and then extract the value — `Yson::ConvertTo***`. For all the listed functions, the second argument is a key name from the dictionary (unlike YPath, it has no `/`prefix) or an index from the list (for example, `7`).
+
+{% note warning %}
+
+
+In most cases, instead of multiple `Yson::Lookup` functions, consider converting data using the `Yson::ConvertTo` function to a set of dictionaries, lists, and primitive types.
+
+{% endnote %}
 
 ## Yson::YPath {#ysonypath}
 
@@ -244,7 +253,12 @@ Yson::YPathList(Resource<'Yson2.Node'>{Flags:AutoMap}, String) -> List<Resource<
 
 Lets you get a part of the resource based on the source resource and the part's path in YPath format.
 
+{% note warning %}
 
+
+In most cases, instead of multiple `Yson::YPath` functions, consider converting data using the `Yson::ConvertTo` function to a set of dictionaries, lists, and primitive types.
+
+{% endnote %}
 
 ## Yson::Attributes {#ysonattributes}
 
@@ -283,7 +297,9 @@ Yson::Options([AutoConvert:Bool?, Strict:Bool?]) -> Resource<'Yson2.Options'>
 It's passed in the last optional argument (omitted for brevity) to the methods `Parse...`, `ConvertTo...`, `Contains`, `Lookup...`, and `YPath...` that accept the result of the `Yson::Options` call. By default, all the `Yson::Options` fields are false and when enabled (true), they modify the behavior as follows:
 
 * **AutoConvert**: If the value passed to Yson doesn't match the result data type exactly, the value is converted where possible. For example, `Yson::ConvertToInt64` in this mode will convert even Double numbers to Int64.
-* **Strict**: By default, all functions from the Yson library return an error in case of issues during query execution (for example, an attempt to parse a string that is not Yson/Json, or an attempt to search by a key in a scalar type, or when a conversion to an incompatible data type has been requested, and so on). If you disable the strict mode, `NULL` is returned instead of an error in most cases. When converting to a dictionary or list (`ConvertTo<Type>Dict` or `ConvertTo<Type>List`), improper items are excluded from the resulting collection.
+* **Strict**: By default, all functions from the Yson library return an error in case of issues during query execution (for example, an attempt to parse a string that is not Yson/Json, or an attempt to search by a key in a scalar type, or when a conversion to an incompatible data type has been requested, and so on). If you disable the strict mode, `NULL` is returned instead of an error in most cases. When converting to a dictionary or list (`ConvertTo<Type>Dict` or `ConvertTo<Type>List`) with both `Strict` and `AutoConvert` disabled, incompatible items are excluded from the resulting collection.
+
+Please note: if you explicitly pass the `Yson::Options` object, the default values of its fields may differ from the settings used when no options are provided at all. For example, the `Yson::Parse` method for a `String` input operates in strict mode by default, but if you create and pass an options object without specifying the value of the `Strict` field, it will be set to `false` and the method will work in non-strict mode.
 
 ### Example
 
@@ -292,11 +308,11 @@ $yson = @@{y = true; x = 5.5}@@y;
 SELECT Yson::LookupBool($yson, "z"); --- null
 SELECT Yson::LookupBool($yson, "y"); --- true
 
-SELECT Yson::LookupInt64($yson, "x"); --- Error
+-- SELECT Yson::LookupInt64($yson, "x"); --- Error
 SELECT Yson::LookupInt64($yson, "x", Yson::Options(false as Strict)); --- null
 SELECT Yson::LookupInt64($yson, "x", Yson::Options(true as AutoConvert)); --- 5
 
-SELECT Yson::ConvertToBoolDict($yson); --- Error
+-- SELECT Yson::ConvertToBoolDict($yson); --- Error
 SELECT Yson::ConvertToBoolDict($yson, Yson::Options(false as Strict)); --- { "y": true }
 SELECT Yson::ConvertToDoubleDict($yson, Yson::Options(false as Strict)); --- { "x": 5.5 }
 ```

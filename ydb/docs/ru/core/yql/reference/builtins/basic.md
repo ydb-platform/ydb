@@ -1364,45 +1364,6 @@ LinearDestroy(T, [Linear<U1>...])->T
 Функция доступна начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md).
 Функция возвращает свой первый аргумент, при этом поглощая 0 или более значений [линейных](../types/linear.md) типов, перечисленных после первого аргумента.
 
-## AsErased, PeekErased {#type_erasure}
-
-### Сигнатура
-
-```yql
-AsErased(T)->Resource<_Erased>
-PeekErased(Resource<_Erased>, type U)->Optional<U>
-```
-
-Функции доступны начиная с версии [YQL 2026.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2026.02.md).
-
-Функция `AsErased` стирает тип значения, приводя любой входной тип в фиксированный. При этом запрещено передавать в `AsErased` [Linear](../types/linear.md) тип (но можно использовать тип `DynamicLinear`).
-Функция `PeekErased` проверяет строгое совпадение оригинального типа с заданным. Если типы не совпадают, возвращается пустой `Optional`, иначе - заполненное значение исходного типа.
-
-Типичное применение этих функций - построение рекурсивных функций и/или данных. Например, тип узла дерева и функция для его создания может выглядеть следующим образом:
-
-```yql
-$erased = TypeOf(AsErased(NULL));
-$nodeType = Struct<value: String, left: Optional<$erased>, right: Optional<$erased>>;
-
-$makeNode = ($value, $left, $right) -> {
-    RETURN CAST(
-        <|
-            value: $value,
-            left: if($left IS NOT NULL, AsErased($left)),
-            right: if($right IS NOT NULL, AsErased($right))
-        |> AS $nodeType
-    );
-};
-```
-
-### Пример
-
-```yql
-$e = AsErased(1);
-SELECT PeekErased($e, Int32), -- 1
-       PeekErased($e, String) -- NULL
-```
-
 ## Block
 
 Для работы с линейными значениями проверьте [версию языка, выбранную сервером](../types/linear.md). Используйте версию не ниже указанной для вызываемой функции.
@@ -1689,7 +1650,7 @@ SELECT
 
 ## AsOptional {#asoptional}
 
-Доступна начиная с версии [YQL 2026.01](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2026.01.md). Добавляет в переданное значение возможность содержать `NULL`. Если тип значения уже является опциональным, PostgreSQL типом или `NULL`, возвращает его без изменений. В противном случае — оборачивает значение в [Just](#optional-ops). В отличие от [Just](#optional-ops), не добавляет дополнительный уровень вложенности для уже опциональных значений.
+Доступна начиная с версии [YQL 2026.01](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2026.01.md). Добавляет в переданное значение возможность содержать `NULL`. Если тип значения уже является опциональным или `NULL`, возвращает его без изменений. В противном случае — оборачивает значение в [Just](#optional-ops). В отличие от [Just](#optional-ops), не добавляет дополнительный уровень вложенности для уже опциональных значений.
 
 ### Примеры
 
@@ -1697,8 +1658,7 @@ SELECT
 SELECT
   AsOptional(42), -- Just(42)
   AsOptional(NULL), -- NULL
-  AsOptional(Just(42)), -- Just(42)
-  AsOptional(1p); -- 1p
+  AsOptional(Just(42)); -- Just(42)
 ```
 
 ## Unwrap {#unwrap}

@@ -36,8 +36,8 @@ struct TSourceIdInfo {
 
     TSourceIdInfo Updated(ui64 seqNo, ui64 offset, TInstant writeTs, TMaybe<i16> producerEpoch = Nothing()) const;
     TSourceIdInfo Updated(ui64 seqNo, ui64 offset, TInstant writeTs, THeartbeat&& heartbeat, TMaybe<i16> producerEpoch = Nothing()) const;
-    TSourceIdInfo Updated(ui64 seqNo, ui64 offset, TInstant writeTs, TSchemaChangeInfo&& schemaChange, TMaybe<i16> producerEpoch = Nothing()) const;
-    TSourceIdInfo Updated(TSchemaChangeInfo&& schemaChange) const;
+    ui64 GetCommittedSeqNo(const TRowVersion& lastEmitted) const;
+    TSourceIdInfo Updated(TSchemaChangeInfo&& schemaChange, const TRowVersion& lastEmitted) const;
 
     static EState ConvertState(NKikimrPQ::TMessageGroupInfo::EState value);
     static NKikimrPQ::TMessageGroupInfo::EState ConvertState(EState value);

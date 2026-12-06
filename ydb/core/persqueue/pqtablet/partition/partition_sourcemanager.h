@@ -23,6 +23,7 @@ public:
 
     struct TSourceInfo {
         TSourceInfo(TSourceIdInfo::EState state = TSourceIdInfo::EState::Unknown);
+        TSourceInfo(const TSourceIdInfo& source, const TRowVersion& lastEmitted);
 
         TSourceIdInfo::EState State;
         ui64 SeqNo = 0;
@@ -54,6 +55,7 @@ public:
         void Update(TSchemaChangeInfo&& schemaChange);
 
     private:
+        const TSourceIdInfo* CurrentSource() const;
         const TSourceIdMap& MemoryStorage() const;
         const TSourceIdMap& WriteStorage() const;
 
@@ -86,6 +88,7 @@ public:
 
         template <typename... Args>
         void RegisterSourceId(const TString& sourceId, Args&&... args) {
+            SchemaChangeQuorumChanged = true;
             SourceIdWriter.RegisterSourceId(sourceId, std::forward<Args>(args)...);
         }
         void DeregisterSourceId(const TString& sourceId);
@@ -99,7 +102,7 @@ public:
         const TPartitionNode* Node;
         TSourceIdWriter SourceIdWriter;
         THeartbeatEmitter HeartbeatEmitter;
-        TSchemaChangeEmitter SchemaChangeEmitter;
+        bool SchemaChangeQuorumChanged = false;
     };
 
     explicit TPartitionSourceManager(TPartition& partition);

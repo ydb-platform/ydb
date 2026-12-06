@@ -5,11 +5,13 @@
 #include <ydb/core/persqueue/pqtablet/quota/read_quoter.h>
 #include <ydb/core/persqueue/pqtablet/fix_transaction_states.h>
 #include <memory>
+#include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/persqueue/ut/common/pq_ut_common.h>
 #include <ydb/core/persqueue/writer/writer.h>
 #include <ydb/core/protos/counters_keyvalue.pb.h>
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/tablet/tablet_counters_protobuf.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/tx_processing.h>
 #include <ydb/library/persqueue/topic_parser/topic_parser.h>
 #include <ydb/public/api/protos/draft/persqueue_error_codes.pb.h>
@@ -2824,6 +2826,212 @@ Y_UNIT_TEST_F(Config_TEvTxCommit_After_Restart, TPQTabletFixture)
 
     tablet->SendReadSetAck(*Ctx->Runtime, {.Step=100, .TxId=txId, .Source=Ctx->TabletId});
     WaitReadSetAck(*tablet, {.Step=100, .TxId=txId, .Source=mockTabletId, .Target=Ctx->TabletId, .Consumer=Ctx->TabletId});
+}
+
+class TSchemaChangeFixture: public TPQTabletFixture {
+protected:
+    NKikimrClient::TPersQueuePartitionResponse WaitResponse(const TActorId& receiver) {
+        auto ev = Ctx->Runtime->GrabEdgeEvent<TEvPersQueue::TEvResponse>(receiver, TDuration::Seconds(5));
+        UNIT_ASSERT(ev);
+        const auto& record = ev->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL_C(record.GetStatus(), NMsgBusProxy::MSTATUS_OK, record.ShortDebugString());
+        return record.GetPartitionResponse();
+    }
+
+    void RegisterProducer(const TString& id, i64 seqNo) {
+        auto ev = MakeHolder<TEvPersQueue::TEvRequest>();
+        auto* part = ev->Record.MutablePartitionRequest();
+        part->SetPartition(0);
+        auto* cmd = part->MutableCmdRegisterMessageGroup();
+        cmd->SetId(id);
+        cmd->SetStartingSeqNo(seqNo);
+        SendToPipe(Ctx->Edge, ev.Release());
+        WaitResponse(Ctx->Edge);
+    }
+
+    i64 GetMaxSeqNo(const TString& id) {
+        auto ev = MakeHolder<TEvPersQueue::TEvRequest>();
+        auto* part = ev->Record.MutablePartitionRequest();
+        part->SetPartition(0);
+        part->MutableCmdGetMaxSeqNo()->AddSourceId(id);
+        SendToPipe(Ctx->Edge, ev.Release());
+        const auto result = WaitResponse(Ctx->Edge).GetCmdGetMaxSeqNoResult();
+        UNIT_ASSERT_VALUES_EQUAL(result.SourceIdInfoSize(), 1);
+        return result.GetSourceIdInfo(0).GetSeqNo();
+    }
+
+    void Write(const TActorId& sender, const TString& id, i64 seqNo, std::optional<ui64> step = std::nullopt) {
+        auto ev = MakeHolder<TEvPersQueue::TEvRequest>();
+        auto* part = ev->Record.MutablePartitionRequest();
+        part->SetPartition(0);
+        part->SetIsDirectWrite(true);
+        auto* cmd = part->AddCmdWrite();
+        cmd->SetSourceId(id);
+        cmd->SetSeqNo(seqNo);
+        if (step) {
+            cmd->MutableSchemaChange()->SetStep(*step);
+            cmd->MutableSchemaChange()->SetTxId(1);
+            cmd->MutableSchemaChange()->SetData("schema change");
+        } else {
+            cmd->SetData("row");
+        }
+        SendToPipe(sender, ev.Release());
+    }
+
+    void CheckSchemaChangeProducerPosition(bool rebootBeforeQuorum);
+    void CheckSchemaChangeAfterProducerRemoval(bool multipart);
+};
+
+void TSchemaChangeFixture::CheckSchemaChangeProducerPosition(bool rebootBeforeQuorum) {
+    PQTabletPrepare({ .partitions = 1 }, {}, *Ctx);
+    const auto producerA = Ctx->Runtime->AllocateEdgeActor();
+    auto reboot = [&] {
+        PQTabletRestart(*Ctx);
+        ResetPipe();
+    };
+
+    RegisterProducer("A", 41);
+    RegisterProducer("B", 0);
+    // Leave A's reply at a separate edge actor so A never acknowledges or retries its vote.
+    Write(producerA, "A", 42, 100);
+    Write(Ctx->Edge, "B", 1);
+    UNIT_ASSERT_VALUES_EQUAL(WaitResponse(Ctx->Edge).GetCmdWriteResult(0).GetOffset(), 0);
+    UNIT_ASSERT_VALUES_EQUAL(GetMaxSeqNo("A"), 41);
+    if (rebootBeforeQuorum) {
+        reboot();
+        UNIT_ASSERT_VALUES_EQUAL(GetMaxSeqNo("A"), 41);
+    }
+
+    // Hold the KV write containing the marker. Readers still see 41 until that write commits.
+    NActors::TBlockEvents<TEvKeyValue::TEvRequest> emission(*Ctx->Runtime, [](const auto& ev) {
+        for (const auto& cmd : ev->Get()->Record.GetCmdWrite()) {
+            if (!cmd.GetKey().empty() && cmd.GetKey()[0] == TKeyPrefix::TypeMeta) {
+                NKikimrPQ::TPartitionMeta meta;
+                UNIT_ASSERT(meta.ParseFromString(cmd.GetValue()));
+                if (meta.GetLastEmittedSchemaChange().GetStep() == 100) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    });
+    Write(Ctx->Edge, "B", 2, 100);
+    Ctx->Runtime->WaitFor("schema change marker KV write", [&] {
+        return !emission.empty();
+    }, TDuration::Seconds(5));
+    UNIT_ASSERT_VALUES_EQUAL(GetMaxSeqNo("A"), 41);
+    emission.Stop().Unblock();
+    UNIT_ASSERT_VALUES_EQUAL(WaitResponse(Ctx->Edge).GetCmdWriteResult(0).GetSeqNo(), 2);
+    UNIT_ASSERT_VALUES_EQUAL(GetMaxSeqNo("A"), 42);
+    RegisterProducer("C", 0);
+    reboot();
+    UNIT_ASSERT_VALUES_EQUAL(GetMaxSeqNo("A"), 42);
+
+    auto checkDuplicate = [&] {
+        Write(Ctx->Edge, "A", 42);
+        const auto replay = WaitResponse(Ctx->Edge).GetCmdWriteResult(0);
+        UNIT_ASSERT(replay.GetAlreadyWritten());
+        UNIT_ASSERT_VALUES_EQUAL(replay.GetMaxSeqNo(), 42);
+    };
+    checkDuplicate();   // The stored ordinary sequence is still 41.
+
+    Write(producerA, "A", 43, 101);
+    Write(Ctx->Edge, "C", 1);
+    UNIT_ASSERT_VALUES_EQUAL(WaitResponse(Ctx->Edge).GetCmdWriteResult(0).GetOffset(), 2);
+    UNIT_ASSERT_VALUES_EQUAL(GetMaxSeqNo("A"), 42);
+    reboot();
+    UNIT_ASSERT_VALUES_EQUAL(GetMaxSeqNo("A"), 42);
+
+    checkDuplicate();   // The pending vote now carries 42 in the ordinary sequence.
+    Write(Ctx->Edge, "C", 2);
+    UNIT_ASSERT_VALUES_EQUAL(WaitResponse(Ctx->Edge).GetCmdWriteResult(0).GetOffset(), 3);
+}
+
+Y_UNIT_TEST_F(SchemaChangeProducerPositionAfterLostAck, TSchemaChangeFixture) {
+    CheckSchemaChangeProducerPosition(false);
+}
+
+Y_UNIT_TEST_F(SchemaChangeProducerPositionWhenQuorumCompletesAfterReboot, TSchemaChangeFixture) {
+    CheckSchemaChangeProducerPosition(true);
+}
+
+void TSchemaChangeFixture::CheckSchemaChangeAfterProducerRemoval(bool multipart) {
+    PQTabletPrepare({ .partitions = 1 }, {}, *Ctx);
+    RegisterProducer("A", 41);
+    RegisterProducer("B", 0);
+    const auto producerA = Ctx->Runtime->AllocateEdgeActor();
+    Write(producerA, "A", 42, 100);
+    Write(Ctx->Edge, "B", 1);
+    UNIT_ASSERT_VALUES_EQUAL(WaitResponse(Ctx->Edge).GetCmdWriteResult(0).GetOffset(), 0);
+    UNIT_ASSERT_VALUES_EQUAL(GetMaxSeqNo("A"), 41);
+
+    constexpr ui32 partSize = 256 * 1024;
+    auto writePart = [&](ui32 partNo) {
+        auto ev = MakeHolder<TEvPersQueue::TEvRequest>();
+        auto* part = ev->Record.MutablePartitionRequest();
+        part->SetPartition(0);
+        part->SetIsDirectWrite(true);
+        auto* cmd = part->AddCmdWrite();
+        cmd->SetSourceId("multipart");
+        cmd->SetSeqNo(1);
+        cmd->SetPartNo(partNo);
+        cmd->SetTotalParts(3);
+        if (partNo == 0) {
+            cmd->SetTotalSize(3 * partSize);
+        }
+        cmd->SetData(TString(partSize, 'a' + partNo));
+        SendToPipe(Ctx->Edge, ev.Release());
+        UNIT_ASSERT_VALUES_EQUAL(WaitResponse(Ctx->Edge).GetCmdWriteResult(0).GetOffset(), 1);
+    };
+    if (multipart) {
+        writePart(0);
+    }
+
+    auto remove = MakeHolder<TEvPersQueue::TEvRequest>();
+    auto* part = remove->Record.MutablePartitionRequest();
+    part->SetPartition(0);
+    part->MutableCmdDeregisterMessageGroup()->SetId("B");
+    SendToPipe(Ctx->Edge, remove.Release());
+    WaitResponse(Ctx->Edge);
+
+    if (multipart) {
+        UNIT_ASSERT_VALUES_EQUAL(GetMaxSeqNo("A"), 41);
+        writePart(1);
+        UNIT_ASSERT_VALUES_EQUAL(GetMaxSeqNo("A"), 41);
+        writePart(2);
+    }
+    // A receives its original reply without a retry or a subsequent write.
+    UNIT_ASSERT_VALUES_EQUAL(WaitResponse(producerA).GetCmdWriteResult(0).GetSeqNo(), 42);
+    UNIT_ASSERT_VALUES_EQUAL(GetMaxSeqNo("A"), 42);
+
+    auto read = MakeHolder<TEvPersQueue::TEvRequest>();
+    auto* partition = read->Record.MutablePartitionRequest();
+    partition->SetPartition(0);
+    auto* cmd = partition->MutableCmdRead();
+    cmd->SetClientId(CLIENTID_WITHOUT_CONSUMER);
+    cmd->SetOffset(1);
+    cmd->SetCount(10);
+    cmd->SetBytes(2 * 1024 * 1024);
+    SendToPipe(Ctx->Edge, read.Release());
+    const auto records = WaitResponse(Ctx->Edge).GetCmdReadResult();
+    const ui64 markerOffset = multipart ? 2 : 1;
+    UNIT_ASSERT_VALUES_EQUAL(records.GetEndOffset(), markerOffset + 1);
+    UNIT_ASSERT_VALUES_EQUAL(records.ResultSize(), multipart ? 2 : 1);
+    if (multipart) {
+        UNIT_ASSERT_VALUES_EQUAL(records.GetResult(0).GetOffset(), 1);
+        UNIT_ASSERT(records.GetResult(0).GetData() == TString(partSize, 'a') + TString(partSize, 'b') + TString(partSize, 'c'));
+    }
+    const auto& marker = records.GetResult(records.ResultSize() - 1);
+    UNIT_ASSERT_VALUES_EQUAL(marker.GetOffset(), markerOffset);
+    UNIT_ASSERT_VALUES_EQUAL(marker.GetData(), "schema change");
+}
+
+Y_UNIT_TEST_F(SchemaChangeEmitsWhenLastLaggingProducerLeaves, TSchemaChangeFixture) {
+    CheckSchemaChangeAfterProducerRemoval(false);
+}
+
+Y_UNIT_TEST_F(SchemaChangeWaitsForFinalMultipartFragment, TSchemaChangeFixture) {
+    CheckSchemaChangeAfterProducerRemoval(true);
 }
 
 Y_UNIT_TEST_F(One_Tablet_For_All_Partitions, TPQTabletFixture)

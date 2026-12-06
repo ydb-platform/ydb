@@ -797,6 +797,9 @@ private:
                     } else if (compileRequest.RevalidatePgCompatibility) {
                         canJoinPrepare = QueryCache->Replace(compileResult);
                     } else {
+                        if (keepInCache && ev->Get()->CapturedGenericPlan && QueryCache->Insert(ev->Get()->CapturedGenericPlan)) {
+                            Counters->CompileQueryCacheEvicted->Inc();
+                        }
                         UpdateQueryCache(ctx, compileResult, keepInCache, compileRequest.CompileSettings.IsQueryActionPrepare, compileRequest.CompileSettings.IsWarmupCompilation);
                     }
                 }
@@ -996,10 +999,26 @@ private:
 
     void StartCompilation(TKqpCompileRequest&& request, const TActorContext& ctx) {
         request.WaitSpan.EndOk();
+        std::shared_ptr<TFdwPlanRequest> fdwPlan;
+        // FDW emits literal pool paths in its SQL. Skip FDW plan setup for ordinary queries.
+        // The YQL provider checks the resolved table paths before assigning slots.
+        if (request.CompileSettings.KeepInCache && !request.CompileSettings.IsQueryActionPrepare
+            && !request.RecompileByUid && !request.CollectDiagnostics && request.Query.Text().Contains("_pool_")) {
+            fdwPlan = std::make_shared<TFdwPlanRequest>();
+            fdwPlan->QueryContext = request.Query.CompilationContextKey();
+            fdwPlan->DisablePgCompatibility = request.Query.DisablePgCompatibility();
+            fdwPlan->ConfigGeneration = ConfigGeneration;
+            fdwPlan->Lookup = [cache = QueryCache](const TFdwGenericPlanKey& key, const TVector<TFdwTableSize>& sizes) {
+                return cache->Find(key, sizes);
+            };
+            fdwPlan->Reject = [cache = QueryCache](const TFdwGenericPlan& candidate) {
+                cache->EraseIfCurrent(candidate);
+            };
+        }
         auto compileActor = CreateKqpCompileActor(ctx.SelfID, KqpSettings, TableServiceConfig, PathNormalizer, QueryServiceConfig, ModuleResolverState, Counters,
             request.Uid, request.Query, request.UserToken, request.ClientAddress, FederatedQuerySetup, request.DbCounters, request.GUCSettings, request.ApplicationName, request.UserRequestContext,
             request.CompileServiceSpan.GetTraceId(), request.TempTablesState, request.CompileSettings.Action, request.CollectDiagnostics,
-            request.SplitCtx, std::move(request.SplitExpr), request.UsePessimisticLocks);
+            request.SplitCtx, std::move(request.SplitExpr), request.UsePessimisticLocks, std::move(fdwPlan));
         auto compileActorId = ctx.Register(compileActor, TMailboxType::HTSwap,
             AppData(ctx)->UserPoolId);
         request.WaitSpan = request.CompileServiceSpan.CreateChild(
@@ -1172,25 +1191,30 @@ bool TKqpQueryCache::Insert(const TKqpCompileResult::TConstPtr& compileResult) {
     Y_ABORT_UNLESS(it.second);
 
     TItem* item = &const_cast<TItem&>(*it.first);
-    auto removedItem = List.Insert(item);
+    Snapshot.Insert(compileResult->Uid, compileResult, ts);
+    IncBytes(compileResult->PreparedQuery->ByteSize());
+    return AddToLru(*item);
+}
 
-    Snapshot.Insert(compileResult->Uid, item->Value.CompileResult, ts);
-    IncBytes(item->Value.CompileResult->PreparedQuery->ByteSize());
-
-    if (removedItem) {
-        DecBytes(removedItem->Value.CompileResult->PreparedQuery->ByteSize());
-
-        Snapshot.Erase(removedItem->Value.CompileResult->Uid);
-        EraseQueryIndex(*removedItem->Value.CompileResult);
-        auto indexIt = Index.find(*removedItem);
-        if (indexIt != Index.end()) {
-            Index.erase(indexIt);
-        }
+bool TKqpQueryCache::AddToLru(TItem& item) {
+    auto* victim = List.Insert(&item);
+    if (victim) {
+        Forget(*victim);
     }
-
     Y_ABORT_UNLESS(List.GetSize() == Index.size());
+    return victim != nullptr;
+}
 
-    return removedItem != nullptr;
+void TKqpQueryCache::Forget(const TItem& unlinked) {
+    if (const auto& plan = unlinked.Value.GenericPlan) {
+        DecBytes(plan->ByteSize());
+    } else {
+        const auto& result = *unlinked.Value.CompileResult;
+        DecBytes(result.PreparedQuery->ByteSize() + unlinked.Value.ReplayMessage.size());
+        Snapshot.Erase(result.Uid);
+        EraseQueryIndex(result);
+    }
+    Index.erase(unlinked);
 }
 
 void TKqpQueryCache::AttachReplayMessage(const TString uid, TString replayMessage) {
@@ -1263,15 +1287,7 @@ bool TKqpQueryCache::EraseByUidImpl(const TString& uid) {
     TItem* item = &const_cast<TItem&>(*it);
     List.Erase(item);
 
-    DecBytes(item->Value.CompileResult->PreparedQuery->ByteSize());
-    DecBytes(item->Value.ReplayMessage.size());
-
-    Y_ABORT_UNLESS(item->Value.CompileResult);
-    Snapshot.Erase(uid);
-    Y_ABORT_UNLESS(item->Value.CompileResult->Query);
-    EraseQueryIndex(*item->Value.CompileResult);
-
-    Index.erase(it);
+    Forget(*item);
 
     Y_ABORT_UNLESS(List.GetSize() == Index.size());
     return true;
@@ -1463,7 +1479,9 @@ size_t TKqpQueryCache::EraseExpiredQueries() {
 
     auto now = TAppData::TimeProvider->Now();
     while (List.GetSize() && List.GetOldest()->Value.ExpiredAt <= now) {
-        EraseByUidImpl(List.GetOldest()->Key);
+        auto* oldest = List.GetOldest();
+        List.Erase(oldest);
+        Forget(*oldest);
     }
 
     Y_ABORT_UNLESS(List.GetSize() == Index.size());
@@ -1516,6 +1534,57 @@ bool TKqpQueryCache::RefreshWarmupWindowStateImpl() {
         return false;
     }
     return true;
+}
+
+bool TKqpQueryCache::Insert(const std::shared_ptr<const TFdwGenericPlan>& plan) {
+    TItem item(plan->Key, TCacheEntry{});
+    item.Value.GenericPlan = plan;
+    TGuard<TAdaptiveLock> guard(Lock);
+    item.Value.ExpiredAt = TAppData::TimeProvider->Now() + Ttl;
+    if (auto old = Index.find(item); old != Index.end()) {
+        auto& current = const_cast<TItem&>(*old);
+        List.Erase(&current);
+        Forget(current);
+    }
+    auto [it, inserted] = Index.emplace(std::move(item));
+    Y_ABORT_UNLESS(inserted);
+    IncBytes(plan->ByteSize());
+    return AddToLru(const_cast<TItem&>(*it));
+}
+
+std::shared_ptr<const TFdwGenericPlan> TKqpQueryCache::Find(const TFdwGenericPlanKey& key, const TVector<TFdwTableSize>& sizes) {
+    const TItem lookup(key);
+    TGuard<TAdaptiveLock> guard(Lock);
+    const auto it = Index.find(lookup);
+    if (it == Index.end()) {
+        return {};
+    }
+    auto& item = const_cast<TItem&>(*it);
+    const auto& plan = item.Value.GenericPlan;
+    if (plan->Sizes.size() != sizes.size()) {
+        return {};
+    }
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        if (!sizes[i].Fits(plan->Sizes[i])) {
+            guard.Release();
+            YDB_LOG_DEBUG("FDW generic plan miss: table statistics changed", {"tableIndex", i});
+            return {};
+        }
+    }
+    item.Value.ExpiredAt = TAppData::TimeProvider->Now() + Ttl;
+    List.Promote(&item);
+    return plan;
+}
+
+void TKqpQueryCache::EraseIfCurrent(const TFdwGenericPlan& candidate) {
+    const TItem lookup(candidate.Key);
+    TGuard<TAdaptiveLock> guard(Lock);
+    const auto it = Index.find(lookup);
+    if (it != Index.end() && it->Value.GenericPlan.get() == &candidate) {
+        auto& item = const_cast<TItem&>(*it);
+        List.Erase(&item);
+        Forget(item);
+    }
 }
 
 void TKqpQueryCache::EraseQueryIndex(const TKqpCompileResult& compileResult) {

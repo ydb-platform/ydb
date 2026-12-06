@@ -1,4 +1,5 @@
 #include "yql_expr.h"
+#include <yql/essentials/ast/serialize/yql_expr_serialize.h>
 #include <yql/essentials/parser/pg_catalog/catalog.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <yql/essentials/utils/limiting_allocator.h>
@@ -71,6 +72,22 @@ Y_UNIT_TEST(PgTypes) {
 } // Y_UNIT_TEST_SUITE(TTypeNanFlags)
 
 Y_UNIT_TEST_SUITE(TCompileYqlExpr) {
+
+Y_UNIT_TEST(DeserializeWithCurrentPositions) {
+    TExprContext ctx;
+    auto leaf = ctx.NewAtom(TPositionHandle{}, "shared");
+    auto root = ctx.NewList(TPositionHandle{}, {leaf, leaf});
+    auto data = SerializeGraph(*root, ctx);
+    TVector<TPositionHandle> positions{ctx.AppendPosition(TPosition(3, 5)), ctx.AppendPosition(TPosition(14, 8))};
+    const auto restored = DeserializeGraph(TPositionHandle{}, data, ctx, positions);
+    UNIT_ASSERT(restored);
+    UNIT_ASSERT(restored->Pos() == positions[0]);
+    UNIT_ASSERT(restored->Head().Pos() == positions[1]);
+    UNIT_ASSERT(restored->HeadPtr() == restored->TailPtr());
+    positions.pop_back();
+    UNIT_ASSERT(!DeserializeGraph(TPositionHandle{}, data, ctx, positions));
+}
+
 
 Y_UNIT_TEST(TestNoReturn1) {
     auto s = "(\n"

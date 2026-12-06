@@ -230,11 +230,12 @@ private:
 
 class TReader {
 public:
-    TReader(TPosition pos, TStringBuf buffer, TExprContext& ctx)
+    TReader(TPosition pos, TStringBuf buffer, TExprContext& ctx, TArrayRef<const TPositionHandle> positions = {})
         : Pos_(pos)
         , Current_(buffer.data())
         , End_(buffer.data() + buffer.size())
         , Ctx_(ctx)
+        , NodePositions_(positions)
         , Components_(0)
     {
     }
@@ -274,7 +275,7 @@ public:
             }
 
             TExprNode::TPtr result = Fetch();
-            if (Current_ != End_) {
+            if (Current_ != End_ || PositionIndex_ != NodePositions_.size()) {
                 ThrowCorrupted();
             }
 
@@ -324,6 +325,13 @@ private:
 
                 LastPosition_ = pos;
             }
+        }
+
+        if (!NodePositions_.empty()) {
+            if (PositionIndex_ == NodePositions_.size()) {
+                ThrowCorrupted();
+            }
+            pos = Ctx_.GetPosition(NodePositions_[PositionIndex_++]);
         }
 
         ui32 atomFlags = 0;
@@ -468,6 +476,8 @@ private:
     const char* Current_;
     const char* const End_;
     TExprContext& Ctx_;
+    TArrayRef<const TPositionHandle> NodePositions_;
+    size_t PositionIndex_ = 0;
     ui16 Components_;
 
     TVector<TStringBuf> Strings_;
@@ -490,6 +500,10 @@ TString SerializeGraph(const TExprNode& node, TExprContext& ctx, ui16 components
 
 TExprNode::TPtr DeserializeGraph(TPositionHandle pos, TStringBuf buffer, TExprContext& ctx) {
     return DeserializeGraph(ctx.GetPosition(pos), buffer, ctx);
+}
+
+TExprNode::TPtr DeserializeGraph(TPositionHandle pos, TStringBuf buffer, TExprContext& ctx, TArrayRef<const TPositionHandle> positions) {
+    return TReader(ctx.GetPosition(pos), buffer, ctx, positions).Load();
 }
 
 TExprNode::TPtr DeserializeGraph(TPosition pos, TStringBuf buffer, TExprContext& ctx) {

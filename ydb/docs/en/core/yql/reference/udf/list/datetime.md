@@ -308,7 +308,6 @@ Parse a string into an internal representation using an arbitrary formatting str
 
 * `DateTime::Parse(String) -> (String{Flags:AutoMap}) -> Resource<TM>?`
 
-The `%z` specifier in `DateTime::Parse` and `DateTime::Parse64` is available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#datetime-module).
 
 Implemented specifiers:
 

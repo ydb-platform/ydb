@@ -1,5 +1,6 @@
 #include "manager.h"
 
+#include <ydb/core/tx/columnshard/columnshard_impl.h>
 #include <ydb/core/tx/columnshard/columnshard_schema.h>
 
 #include <ydb/library/actors/struct_log/log_stack.h>
@@ -154,6 +155,44 @@ void TOperationsManager::BreakConflictingTxs(const TLockFeatures& lock) {
 void TOperationsManager::BreakConflictingTxs(const ui64 lockId) {
     auto& lock = GetLockVerified(lockId);
     BreakConflictingTxs(lock);
+}
+
+void TOperationsManager::BreakUnplannedLocksForTable(TColumnShard& owner, const TUnifiedPathId& pathId) {
+    std::vector<ui64> locksToAbort;
+    for (auto& [lockId, lock] : LockFeatures) {
+        // An abort is already cleaning up this lock.
+        if (lock.IsAborting()) {
+            continue;
+        }
+        const auto matchesPath = [&](const TUnifiedPathId& operationPathId) {
+            return operationPathId.SchemeShardLocalPathId == pathId.SchemeShardLocalPathId;
+        };
+        bool matches = false;
+        for (const auto& operation : lock.GetWriteOperations()) {
+            matches |= matchesPath(operation->GetPathId());
+        }
+        for (const auto& event : lock.GetEvents()) {
+            matches |= matchesPath(event.GetObjectVerified().GetPathId());
+        }
+        if (!matches) {
+            continue;
+        }
+
+        if (lock.IsTxIdAssigned()) {
+            auto op = owner.GetProgressTxController().GetTxOperator(lock.GetTxId(), ETxOperatorStatus::Any, /*optional=*/true);
+            if (op && op->IsPlanned()) {
+                continue;
+            }
+            // Keep prepared participants: a plan may still arrive, and distributed commit
+            // must propagate the broken lock to the other participants.
+        } else {
+            locksToAbort.push_back(lockId);
+        }
+        lock.SetBroken();
+    }
+    for (const ui64 lockId : locksToAbort) {
+        owner.TransactionToAbort(lockId);
+    }
 }
 
 void TOperationsManager::CommitTransactionOnExecute(

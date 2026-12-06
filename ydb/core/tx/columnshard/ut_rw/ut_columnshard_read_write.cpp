@@ -576,17 +576,10 @@ void TestWriteRead(bool reboots, const TestTableDescription& table = {}, TString
     options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTablet::EvBoot));
     runtime.DispatchEvents(options);
 
-    auto proposeCommit = [&](TTestBasicRuntime& runtime, TActorId& sender, ui64 txId, const std::vector<ui64>& writeIds) {
-        const auto result = ProposeCommit(runtime, sender, txId, writeIds);
-        if (reboots) {
-            RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
-        }
-        return result;
-    };
-
     auto planCommit = [&](TTestBasicRuntime& runtime, TActorId& sender, TPlanStep planStep, ui64 txId) {
         PlanCommit(runtime, sender, planStep, txId);
         if (reboots) {
+            // Pending locks break on restart; these read/compaction checks need committed data.
             RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
         }
     };
@@ -629,7 +622,7 @@ void TestWriteRead(bool reboots, const TestTableDescription& table = {}, TString
     // commit 1: ins:0, cmt:1, idx:0
 
     ui64 txId = 100;
-    planStep = proposeCommit(runtime, sender, txId, intWriteIds);
+    planStep = ProposeCommit(runtime, sender, txId, intWriteIds);
     planCommit(runtime, sender, planStep, txId);
     const auto firstWritePlanStep = planStep;
 
@@ -706,7 +699,7 @@ void TestWriteRead(bool reboots, const TestTableDescription& table = {}, TString
     // commit 2 (init indexation): ins:0, cmt:0, idx:1
 
     ++txId;
-    planStep = proposeCommit(runtime, sender, txId, intWriteIds);
+    planStep = ProposeCommit(runtime, sender, txId, intWriteIds);
     planCommit(runtime, sender, planStep, txId);
 
     // write 3: ins:1, cmt:0, idx:1
@@ -765,7 +758,7 @@ void TestWriteRead(bool reboots, const TestTableDescription& table = {}, TString
     // commit 3: ins:0, cmt:1, idx:1
 
     ++txId;
-    planStep = proposeCommit(runtime, sender, txId, intWriteIds);
+    planStep = ProposeCommit(runtime, sender, txId, intWriteIds);
     planCommit(runtime, sender, planStep, txId);
 
     // write 4: ins:1, cmt:1, idx:1
@@ -796,7 +789,7 @@ void TestWriteRead(bool reboots, const TestTableDescription& table = {}, TString
     // commit 4: ins:0, cmt:2, idx:1 (with duplicates in PK)
 
     ++txId;
-    planStep = proposeCommit(runtime, sender, txId, intWriteIds);
+    planStep = ProposeCommit(runtime, sender, txId, intWriteIds);
     planCommit(runtime, sender, planStep, txId);
 
     // read 10
@@ -896,17 +889,10 @@ void TestCompactionInGranuleImpl(bool reboots, const TestTableDescription& table
     options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTablet::EvBoot));
     runtime.DispatchEvents(options);
 
-    auto proposeCommit = [&](TTestBasicRuntime& runtime, TActorId& sender, ui64 txId, const std::vector<ui64>& writeIds) {
-        auto result = ProposeCommit(runtime, sender, txId, writeIds);
-        if (reboots) {
-            RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
-        }
-        return result;
-    };
-
     auto planCommit = [&](TTestBasicRuntime& runtime, TActorId& sender, TPlanStep planStep, ui64 txId) {
         PlanCommit(runtime, sender, planStep, txId);
         if (reboots) {
+            // Pending locks break on restart; these read/compaction checks need committed data.
             RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
         }
     };
@@ -946,7 +932,7 @@ void TestCompactionInGranuleImpl(bool reboots, const TestTableDescription& table
             UNIT_ASSERT(WriteData(runtime, sender, writeId, tableId, data, ydbSchema, true, &ids));
         }
 
-        planStep = proposeCommit(runtime, sender, txId, ids);
+        planStep = ProposeCommit(runtime, sender, txId, ids);
         planCommit(runtime, sender, planStep, txId);
     }
     std::pair<ui64, ui64> smallWrites = { triggerPortionSize, pos };
@@ -959,7 +945,7 @@ void TestCompactionInGranuleImpl(bool reboots, const TestTableDescription& table
         std::vector<ui64> writeIds;
         UNIT_ASSERT(WriteData(runtime, sender, writeId, tableId, triggerData, ydbSchema, true, &writeIds));
 
-        planStep = proposeCommit(runtime, sender, txId, writeIds);
+        planStep = ProposeCommit(runtime, sender, txId, writeIds);
         planCommit(runtime, sender, planStep, txId);
     }
 

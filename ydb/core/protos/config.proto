@@ -3090,7 +3090,7 @@ message TColumnShardConfig {
     optional bool DeduplicationEnabled = 46 [default = true];
     optional bool BulkUpsertRequireAllColumns = 47 [default = true];
     optional uint64 ProxyMemoryInFlightLimit = 48;
-    optional uint64 WritingBufferVolumeBytes = 49 [default = 524288];
+    optional uint64 WritingBufferVolumeBytes = 49 [default = 4194304];  // 4 MiB
     optional bool OnlyBulkUpsertWritingBuffer = 50 [default = true];
     optional uint64 BadPortionSizeLimit = 51 [default = 524288];
     optional uint64 BadPortionsLimit = 52;

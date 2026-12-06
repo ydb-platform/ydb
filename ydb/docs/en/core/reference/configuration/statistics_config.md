@@ -53,7 +53,7 @@ A value of `0` enables scanning by primary-key range. If the key does not allow 
 {% if feature_flags.enable_background_analyze_change_ratio == false %}
 {% note warning "Experimental feature" %}
 
-The [`enable_background_analyze_change_ratio`](feature_flags.md) flag allows `ANALYZE` to run early when the change threshold is reached. This feature is under development and disabled by default. Its behavior may change without backward compatibility. Do not enable this flag in production clusters.
+This feature is under development and is disabled by default by the [`enable_background_analyze_change_ratio`](feature_flags.md) flag. Its behavior may change without backward compatibility, and the feature may never become generally available. Enabling the flag may cause errors, cluster instability, or make it impossible to change the YDB version. Do not enable this flag in production clusters. [Learn more](feature_flags.md#experimental).
 
 To try this feature, enable both flags in your test cluster configuration.
 

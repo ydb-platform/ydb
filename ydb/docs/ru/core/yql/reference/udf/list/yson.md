@@ -140,12 +140,10 @@ Yson::IsInt64(Resource<'Yson2.Node'>{Flags:AutoMap}) -> bool
 Yson::IsBool(Resource<'Yson2.Node'>{Flags:AutoMap}) -> bool
 Yson::IsList(Resource<'Yson2.Node'>{Flags:AutoMap}) -> bool
 Yson::IsDict(Resource<'Yson2.Node'>{Flags:AutoMap}) -> bool
-Yson::IsUtf8(Resource<'Yson2.Node'>{Flags:AutoMap}) -> bool
 ```
 
 Проверка, что текущий узел имеет соответствующий тип. Entity это `#`.
 
-Функция `Yson::IsUtf8` доступна начиная с версии [YQL 2026.01](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2026.01.md#yson-module). Она возвращает true для строковых узлов с меткой Utf8, например полученных после функции `Yson::ParseJson`/`Yson::ParseJsonDecodeUtf8` или если строковой узел был построен через `Yson::From` из типа `Utf8`.
 
 ## Yson::GetLength
 
@@ -470,7 +468,6 @@ Yson::AsInt64(Resource<'Yson2.Node'>{Flags:AutoMap}) -> Int64
 Yson::AsBool(Resource<'Yson2.Node'>{Flags:AutoMap}) -> Bool
 Yson::AsList(Resource<'Yson2.Node'>{Flags:AutoMap}) -> List<Resource<'Yson2.Node'>>
 Yson::AsDict(Resource<'Yson2.Node'>{Flags:AutoMap}) -> Dict<String, Resource<'Yson2.Node'>>
-Yson::AsUtf8(Resource<'Yson2.Node'>{Flags:AutoMap}) -> Utf8
 
 Yson::TryAsString(Resource<'Yson2.Node'>{Flags:AutoMap}) -> String?
 Yson::TryAsDouble(Resource<'Yson2.Node'>{Flags:AutoMap}) -> Double?
@@ -479,7 +476,6 @@ Yson::TryAsInt64(Resource<'Yson2.Node'>{Flags:AutoMap}) -> Int64?
 Yson::TryAsBool(Resource<'Yson2.Node'>{Flags:AutoMap}) -> Bool?
 Yson::TryAsList(Resource<'Yson2.Node'>{Flags:AutoMap}) -> List<Resource<'Yson2.Node'>>?
 Yson::TryAsDict(Resource<'Yson2.Node'>{Flags:AutoMap}) -> Dict<String, Resource<'Yson2.Node'>>?
-Yson::TryAsUtf8(Resource<'Yson2.Node'>{Flags:AutoMap}) -> Utf8?
 ```
 
 Доступны начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#yson-module).
@@ -487,8 +483,6 @@ Yson::TryAsUtf8(Resource<'Yson2.Node'>{Flags:AutoMap}) -> Utf8?
 `TryAs*` функции при неверном типе Yson узла возвращают `NULL`, а `As*` функции в этом случае приведут к ошибке запроса.
 Для обработки узла с типом `Entity` ('#') следует использовать функцию [`IsEntity`](#ysonis).
 
-Функции `Yson::AsUtf8` и `Yson::TryAsUtf8` доступны начиная с версии [YQL 2026.01](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2026.01.md#yson-module).
-См. описание функции [`Yson::IsUtf8`](#ysonis) для информации о том, когда можно привести узел к этому типу.
 
 ## In-place изменения Yson узлов {#yson-modify}
 

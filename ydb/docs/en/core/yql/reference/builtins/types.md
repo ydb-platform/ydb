@@ -64,17 +64,6 @@ Adds the option to assign `NULL` to the passed type.
 SELECT FormatType(OptionalType(DataType("Bool"))); -- Bool?
 ```
 
-## AsOptionalType {#asoptionaltype}
-
-Available since version [YQL 2026.01](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2026.01.md). Idempotently adds the ability to contain `NULL` to the passed type. If the type is already optional, PostgreSQL type or `NULL`, it returns the type unchanged. Unlike [OptionalType](#optionaltype), it does not add an additional level of nesting for already optional types.
-
-### Examples
-
-```yql
-SELECT FormatType(AsOptionalType(DataType("Bool"))); -- Bool?
-SELECT FormatType(AsOptionalType(ParseType("Bool?"))); -- Bool?
-```
-
 ## ListType and StreamType {#listtype}
 
 Builds a list type or stream type based on the passed element type.

@@ -115,23 +115,6 @@ SELECT
     DateTime::GetDayOfWeekName($tm) as WeekDay; -- "Wednesday"
 ```
 
-## Init/Init64 {#init}
-
-Available since version [YQL 2026.03](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2026.03.md#datetime-module).
-
-Creates an internal date-time representation. Unspecified or NULL components default to year 1970, month 1, day 1, and zero for all remaining components. An unspecified or unknown time zone uses GMT. `Timezone` is accepted only as a named argument. Returns NULL for invalid numeric components or invalid dates.
-
-### List of functions
-
-```yql
-DateTime::Init([ Year:Uint16?, Month:Uint8?, Day:Uint8?, Hour:Uint8?, Minute:Uint8?, Second:Uint8?, Microsecond:Uint32?, Timezone:String? ]) -> Resource<TM>?
-DateTime::Init64([ Year:Int32?, Month:Uint8?, Day:Uint8?, Hour:Uint8?, Minute:Uint8?, Second:Uint8?, Microsecond:Uint32?, Timezone:String? ]) -> Resource<TM64>?
-```
-
-```yql
-SELECT DateTime::MakeTimestamp(DateTime::Init(2024 as Year, 2 as Month, 29 as Day)); -- 2024-02-29T00:00:00Z
-```
-
 ## Update {#update}
 
 Updating one or more components in the [internal representation](#resource). Returns either an updated copy or `NULL`, if an update produces an invalid date or other inconsistencies.
@@ -350,18 +333,14 @@ Get a string representation of a time using an arbitrary formatting string.
 
 ### List of functions
 
-<<<<<<< HEAD
-* `DateTime::Format(String, alwaysWriteFractionalSeconds:Bool?) -> (Resource<TM64>{Flags:AutoMap}) -> String`
-=======
 * Signature:
 
   ```text
   DateTime::Format(String, [AlwaysWriteFractionalSeconds:Bool?, WriteOffsetWithColon:Bool?])
   -> (Resource<TM64>{Flags:AutoMap}) -> String
   ```
->>>>>>> 897c6ae5901 (docs: adapt shared YQL reference to YDB and remove YT-only guidance (#59993))
 
-The `WriteOffsetWithColon` parameter is available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#datetime-module).
+The `WriteOffsetWithColon` parameter is available in YDB 26.2 with YQL 2025.01 or later when using the default server settings.
 
 A set of specifiers is implemented for the formatting string:
 

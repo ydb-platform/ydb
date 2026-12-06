@@ -14,6 +14,10 @@ on:
         description: 'Git ref to checkout'
         type: string
         required: true
+      linux-build-type:
+        description: 'Build preset for Linux binaries'
+        type: string
+        default: 'release'
       build-linux-amd:
         type: boolean
         default: true
@@ -143,7 +147,9 @@ jobs:
 
     - name: Build unix binary with ya make
       if: ${{ matrix.os != 'windows-amd' }}
-      run: ./ya make ${{ inputs.build-target }} -r ${{ inputs.additional-ya-make-args }} --target-platform ${{ matrix.platform }}
+      env:
+        YA_UNIX_BUILD_TYPE: ${{ startsWith(matrix.os, 'linux-') && inputs.linux-build-type || 'release' }}
+      run: ./ya make ${{ inputs.build-target }} --build "$YA_UNIX_BUILD_TYPE" ${{ inputs.additional-ya-make-args }} --target-platform ${{ matrix.platform }}
     - name: Check built binary version command
       run: |
         BINARY_PATH="${{ inputs.build-target }}/${{ matrix.binary }}"

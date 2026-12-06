@@ -79,6 +79,7 @@ jobs:
     uses: ./.github/workflows/build_binaries.yml
     with:
       build-target: ydb/apps/ydb
+      linux-build-type: minsizerel
       binary-name: ydb
       additional-ya-make-args: "-DUSE_SSE4=no -DYDB_CLI_AI_INCLUDE_DOCS=yes"
       ref: ${{ needs.prepare-release.outputs.release-commit-sha }}

@@ -26,6 +26,16 @@ TPersistentBufferSectorInfo MakeSector(ui32 chunkIdx, ui32 sectorIdx) {
     return s;
 }
 
+static constexpr ui32 TestBarriersLimit = 128;
+
+// A zeroed erase header whose first (raw) LSN is `first`; compact deltas are written after it.
+TPersistentBufferFastErases MakeCompactEraseHeader(ui64 first) {
+    TPersistentBufferFastErases header;
+    memset(&header, 0, sizeof(header));
+    memcpy(header.CompactLsns, &first, sizeof(first));
+    return header;
+}
+
 static constexpr ui32 MaxRawLsns = TPersistentBufferFastErases::ErasesBufferSize / sizeof(ui64);
 
 } // namespace
@@ -75,7 +85,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         header.Barriers[0] = {100, 0, 0, 1};
         header.Barriers[1] = {100, 3, 42, 2};
         header.Barriers[2] = {100, Max<ui32>(), Max<ui64>(), 3};
-        UNIT_ASSERT(mgr.AddBarrier(&header.Header, 0, 1));
+        UNIT_ASSERT(mgr.AddBarrier(&header.Header, 0, 1, TestBarriersLimit));
         std::map<TPersistentBufferId, TPersistentBuffer> buffers;
         mgr.RestoreBarriers(buffers, alloc);
 
@@ -105,7 +115,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         for (ui32 restart = 0; restart != 2; ++restart) {
             auto mgr = MakeManager();
             auto alloc = MakeAllocator();
-            UNIT_ASSERT(mgr.AddBarrier(&header.Header, 0, 1));
+            UNIT_ASSERT(mgr.AddBarrier(&header.Header, 0, 1, TestBarriersLimit));
             mgr.RestoreBarriers(buffers, alloc);
             UNIT_ASSERT(buffers.empty());
             UNIT_ASSERT_VALUES_EQUAL(mgr.GetBarrier(100).Generation, 2);
@@ -123,7 +133,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         header.Barriers[0] = {100, 0, 0, 1};
         // A deleted slot must not hide subsequent ownership markers.
         header.Barriers[2] = {100, Max<ui32>(), Max<ui64>(), 2};
-        UNIT_ASSERT(mgr.AddBarrier(&header.Header, 0, 1));
+        UNIT_ASSERT(mgr.AddBarrier(&header.Header, 0, 1, TestBarriersLimit));
         std::map<TPersistentBufferId, TPersistentBuffer> buffers;
         mgr.RestoreBarriers(buffers, alloc);
         UNIT_ASSERT(mgr.PersistentBufferBarriersLocation.contains({100, 1}));
@@ -142,7 +152,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         header.Header.Flags = TPersistentBufferHeader::IS_BARRIER;
         header.Header.RecordLsn = 1;
         header.Barriers[0] = {100, 1, 100, 0};
-        UNIT_ASSERT(mgr.AddBarrier(&header.Header, 0, 1));
+        UNIT_ASSERT(mgr.AddBarrier(&header.Header, 0, 1, TestBarriersLimit));
         std::map<TPersistentBufferId, TPersistentBuffer> buffers;
         buffers[{100, 2}].Records[1] = {};
         mgr.RestoreBarriers(buffers, alloc);
@@ -166,11 +176,11 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
             auto alloc = MakeAllocator();
             // Recovery can discover both physical copies in either order.
             if (reverse) {
-                restored.AddBarrier(&after.Header.Header, 0, 3);
-                restored.AddBarrier(&oldHeader.Header, 0, 2);
+                restored.AddBarrier(&after.Header.Header, 0, 3, TestBarriersLimit);
+                restored.AddBarrier(&oldHeader.Header, 0, 2, TestBarriersLimit);
             } else {
-                restored.AddBarrier(&oldHeader.Header, 0, 2);
-                restored.AddBarrier(&after.Header.Header, 0, 3);
+                restored.AddBarrier(&oldHeader.Header, 0, 2, TestBarriersLimit);
+                restored.AddBarrier(&after.Header.Header, 0, 3, TestBarriersLimit);
             }
             std::map<TPersistentBufferId, TPersistentBuffer> buffers;
             restored.RestoreBarriers(buffers, alloc);
@@ -197,7 +207,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
             !(header.Header.Flags & TPersistentBufferHeader::IS_ERASE_COMPACT),
             "IS_ERASE_COMPACT must not be set when data fits in raw storage");
 
-        auto recovered = mgr.Uncompact(header.CompactLsns, false);
+        auto recovered = mgr.Uncompact(header.CompactLsns, false).value();
         UNIT_ASSERT_VALUES_EQUAL(recovered.size(), MaxRawLsns);
         for (ui64 i = 1; i <= MaxRawLsns; i++) {
             UNIT_ASSERT_VALUES_EQUAL(recovered[i - 1], i * 10);
@@ -218,7 +228,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         UNIT_ASSERT(mgr.Compact(oldLsns, newLsns, header));
         UNIT_ASSERT(!(header.Header.Flags & TPersistentBufferHeader::IS_ERASE_COMPACT));
 
-        auto recovered = mgr.Uncompact(header.CompactLsns, false);
+        auto recovered = mgr.Uncompact(header.CompactLsns, false).value();
         std::vector<ui64> expected = {10ULL, 20ULL, 30ULL};
         UNIT_ASSERT_VALUES_EQUAL(recovered, expected);
     }
@@ -238,7 +248,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         UNIT_ASSERT(mgr.Compact(oldLsns, newLsns, header));
         UNIT_ASSERT(header.Header.Flags & TPersistentBufferHeader::IS_ERASE_COMPACT);
 
-        auto recovered = mgr.Uncompact(header.CompactLsns, true);
+        auto recovered = mgr.Uncompact(header.CompactLsns, true).value();
         UNIT_ASSERT_VALUES_EQUAL(recovered.size(), MaxRawLsns + 1);
         for (ui64 i = 1; i <= MaxRawLsns + 1; i++) {
             UNIT_ASSERT_VALUES_EQUAL(recovered[i - 1], i);
@@ -279,7 +289,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         UNIT_ASSERT(header.Header.Flags & TPersistentBufferHeader::IS_ERASE_COMPACT);
 
         bool isCompact = (header.Header.Flags & TPersistentBufferHeader::IS_ERASE_COMPACT) != 0;
-        auto recovered = mgr.Uncompact(header.CompactLsns, isCompact);
+        auto recovered = mgr.Uncompact(header.CompactLsns, isCompact).value();
 
         const ui64 expectedCount = MaxRawLsns + 1;
         UNIT_ASSERT_VALUES_EQUAL(recovered.size(), expectedCount);
@@ -301,7 +311,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         UNIT_ASSERT(!(header.Header.Flags & TPersistentBufferHeader::IS_ERASE_COMPACT));
 
         bool isCompact = (header.Header.Flags & TPersistentBufferHeader::IS_ERASE_COMPACT) != 0;
-        auto recovered = mgr.Uncompact(header.CompactLsns, isCompact);
+        auto recovered = mgr.Uncompact(header.CompactLsns, isCompact).value();
         std::vector<ui64> expected = {5ULL, 15ULL, 25ULL, 35ULL};
         UNIT_ASSERT_VALUES_EQUAL(recovered, expected);
 
@@ -545,7 +555,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
             bh.Header.NodeId = 1; bh.Header.PDiskId = 1; bh.Header.SlotId = 1;
             bh.Header.RecordIdx = 0;
             bh.Barriers[0] = {tabletId, /*Generation=*/1, /*Lsn=*/30};
-            mgr.AddBarrier((TPersistentBufferHeader*)&bh, /*chunkIdx=*/0, /*sectorIdx=*/1);
+            mgr.AddBarrier((TPersistentBufferHeader*)&bh, /*chunkIdx=*/0, /*sectorIdx=*/1, TestBarriersLimit);
 
             // RestoreBarriers needs records > barrier to keep the tablet alive.
             std::map<TPersistentBufferId, TPersistentBuffer> pbsForBarrier;
@@ -610,7 +620,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
             bh.Header.NodeId = 1; bh.Header.PDiskId = 1; bh.Header.SlotId = 1;
             bh.Header.RecordIdx = 0;
             bh.Barriers[0] = {tabletId, /*Generation=*/1, /*Lsn=*/100};
-            mgr.AddBarrier((TPersistentBufferHeader*)&bh, /*chunkIdx=*/0, /*sectorIdx=*/1);
+            mgr.AddBarrier((TPersistentBufferHeader*)&bh, /*chunkIdx=*/0, /*sectorIdx=*/1, TestBarriersLimit);
 
             std::map<TPersistentBufferId, TPersistentBuffer> pbsForBarrier;
             TPersistentBuffer buf;
@@ -714,7 +724,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
             "IS_ERASE_COMPACT must not be set for 4 unique LSNs");
 
         bool isCompact = (header.Header.Flags & TPersistentBufferHeader::IS_ERASE_COMPACT) != 0;
-        auto recovered = mgr.Uncompact(header.CompactLsns, isCompact);
+        auto recovered = mgr.Uncompact(header.CompactLsns, isCompact).value();
         std::vector<ui64> expected = {10ULL, 20ULL, 30ULL, 40ULL};
         UNIT_ASSERT_VALUES_EQUAL(recovered, expected);
     }
@@ -735,7 +745,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
             "IS_ERASE_COMPACT must not be set for 4 unique LSNs");
 
         bool isCompact = (header.Header.Flags & TPersistentBufferHeader::IS_ERASE_COMPACT) != 0;
-        auto recovered = mgr.Uncompact(header.CompactLsns, isCompact);
+        auto recovered = mgr.Uncompact(header.CompactLsns, isCompact).value();
         UNIT_ASSERT_VALUES_EQUAL(recovered, newLsns);
     }
 
@@ -758,7 +768,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
             "IS_ERASE_COMPACT must be set for 550 unique LSNs");
 
         bool isCompact = (header.Header.Flags & TPersistentBufferHeader::IS_ERASE_COMPACT) != 0;
-        auto recovered = mgr.Uncompact(header.CompactLsns, isCompact);
+        auto recovered = mgr.Uncompact(header.CompactLsns, isCompact).value();
 
         // Must recover exactly 550 unique LSNs (1..550).
         UNIT_ASSERT_VALUES_EQUAL_C(recovered.size(), 550u,
@@ -935,7 +945,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
             bh.Header.NodeId = 1; bh.Header.PDiskId = 1; bh.Header.SlotId = 1;
             bh.Header.RecordIdx = 0;
             bh.Barriers[0] = {tabletId, /*Generation=*/2, /*Lsn=*/5};
-            mgr.AddBarrier((TPersistentBufferHeader*)&bh, /*chunkIdx=*/0, /*sectorIdx=*/1);
+            mgr.AddBarrier((TPersistentBufferHeader*)&bh, /*chunkIdx=*/0, /*sectorIdx=*/1, TestBarriersLimit);
         }
 
         // persistentBuffers has records from generation 1 (old) and generation 2 (current).
@@ -1028,7 +1038,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
             bh.Header.NodeId = 1; bh.Header.PDiskId = 1; bh.Header.SlotId = 1;
             bh.Header.RecordIdx = 0;
             bh.Barriers[0] = {tabletId, /*Generation=*/1, /*Lsn=*/50};
-            mgr.AddBarrier((TPersistentBufferHeader*)&bh, /*chunkIdx=*/0, /*sectorIdx=*/1);
+            mgr.AddBarrier((TPersistentBufferHeader*)&bh, /*chunkIdx=*/0, /*sectorIdx=*/1, TestBarriersLimit);
         }
 
         // Second barrier record (different sector): generation 2, LSN 5.
@@ -1043,7 +1053,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
             bh.Header.NodeId = 1; bh.Header.PDiskId = 1; bh.Header.SlotId = 1;
             bh.Header.RecordIdx = 0;
             bh.Barriers[0] = {tabletId, /*Generation=*/2, /*Lsn=*/5};
-            mgr.AddBarrier((TPersistentBufferHeader*)&bh, /*chunkIdx=*/0, /*sectorIdx=*/2);
+            mgr.AddBarrier((TPersistentBufferHeader*)&bh, /*chunkIdx=*/0, /*sectorIdx=*/2, TestBarriersLimit);
         }
 
         // persistentBuffers: only generation-2 records survive (gen-1 was cleaned up).
@@ -1061,6 +1071,268 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
             "Higher-generation barrier must win during restore");
         UNIT_ASSERT_VALUES_EQUAL_C(mgr.GetBarrier(tabletId).Lsn, 5u,
             "Barrier LSN must match the winning (higher-generation) record");
+    }
+
+    // A barrier header read from disk (checksums disabled) must not be able to grow the barrier
+    // table past the format's limit: RecordIdx is used as a vector index.
+    Y_UNIT_TEST(AddBarrierRejectsRecordIdxOutsideLimit) {
+        for (const ui32 recordIdx : {TestBarriersLimit, TestBarriersLimit + 1000, Max<ui32>() - 1, Max<ui32>()}) {
+            auto mgr = MakeManager();
+            TPersistentBufferBarriers header{};
+            header.Header.Flags = TPersistentBufferHeader::IS_BARRIER | TPersistentBufferHeader::CHECKSUMS_DISABLED;
+            header.Header.RecordLsn = 1;
+            header.Header.RecordIdx = recordIdx;
+            header.Barriers[0] = {100, 1, 5, 0};
+            // The header is still recognised as a barrier header, but it is not registered.
+            UNIT_ASSERT_C(mgr.AddBarrier(&header.Header, 0, 1, TestBarriersLimit), recordIdx);
+            UNIT_ASSERT_VALUES_EQUAL_C(mgr.PersistentBufferBarriers.size(), 0, recordIdx);
+            std::map<TPersistentBufferId, TPersistentBuffer> buffers;
+            auto alloc = MakeAllocator();
+            mgr.RestoreBarriers(buffers, alloc);
+            UNIT_ASSERT_C(!mgr.HasBarrier(100), recordIdx);
+        }
+    }
+
+    // A written barrier header always has a nonzero RecordLsn; a zero one must not grow the table.
+    Y_UNIT_TEST(AddBarrierRejectsZeroRecordLsn) {
+        auto mgr = MakeManager();
+        TPersistentBufferBarriers header{};
+        header.Header.Flags = TPersistentBufferHeader::IS_BARRIER | TPersistentBufferHeader::CHECKSUMS_DISABLED;
+        header.Header.RecordLsn = 0;
+        header.Header.RecordIdx = 7;
+        header.Barriers[0] = {100, 1, 5, 0};
+        UNIT_ASSERT(mgr.AddBarrier(&header.Header, 0, 1, TestBarriersLimit));
+        UNIT_ASSERT_VALUES_EQUAL(mgr.PersistentBufferBarriers.size(), 0);
+    }
+
+    // Restore accepts an unchecked barrier header only when its RecordIdx is below the limit, so a
+    // registration must not create header 0 when the limit is zero.
+    Y_UNIT_TEST(CanMoveBarrierRespectsZeroLimitOnEmptyTable) {
+        auto mgr = MakeManager();
+        UNIT_ASSERT(!mgr.CanMoveBarrier(100, /*barriersLimit=*/0));
+        UNIT_ASSERT(mgr.CanMoveBarrier(100, /*barriersLimit=*/1));
+    }
+
+    Y_UNIT_TEST(AddBarrierAcceptsLastRecordIdxInsideLimit) {
+        auto mgr = MakeManager();
+        TPersistentBufferBarriers header{};
+        header.Header.Flags = TPersistentBufferHeader::IS_BARRIER | TPersistentBufferHeader::CHECKSUMS_DISABLED;
+        header.Header.RecordLsn = 1;
+        header.Header.RecordIdx = TestBarriersLimit - 1;
+        header.Barriers[0] = {100, 1, 5, 0};
+        UNIT_ASSERT(mgr.AddBarrier(&header.Header, 0, 1, TestBarriersLimit));
+        UNIT_ASSERT_VALUES_EQUAL(mgr.PersistentBufferBarriers.size(), TestBarriersLimit);
+        UNIT_ASSERT_VALUES_EQUAL(mgr.PersistentBufferBarriers[TestBarriersLimit - 1].Header.Barriers[0].Lsn, 5);
+    }
+
+    // LEB128 deltas of a compact erase record come from disk: a run of continuation bytes longer
+    // than a ui64 can hold must be reported as malformed instead of shifting by >= 64 bits.
+    Y_UNIT_TEST(UncompactRejectsOverlongLeb128Delta) {
+        auto mgr = MakeManager();
+        auto header = MakeCompactEraseHeader(100);
+        // Eleven 0xFF bytes: rejected by the top-bits check of the tenth byte (shift 63).
+        memset(header.CompactLsns + sizeof(ui64), 0xFF, 11);
+        header.CompactLsns[sizeof(ui64) + 11] = 0x01;
+        UNIT_ASSERT(!mgr.Uncompact(header.CompactLsns, true).has_value());
+
+        // 0x80 bytes keep the continuation bit without setting payload bits, so the 10th byte passes the
+        // top-bits check and only the shift >= 64 guard rejects the 11th.
+        header = MakeCompactEraseHeader(100);
+        memset(header.CompactLsns + sizeof(ui64), 0x80, 12);
+        header.CompactLsns[sizeof(ui64) + 12] = 0x01;
+        UNIT_ASSERT(!mgr.Uncompact(header.CompactLsns, true).has_value());
+    }
+
+    // A delta whose continuation byte is the last byte of the buffer is unterminated.
+    Y_UNIT_TEST(UncompactRejectsUnterminatedDeltaAtBufferEnd) {
+        auto mgr = MakeManager();
+        auto header = MakeCompactEraseHeader(100);
+        // Terminated two-byte deltas (129) up to the end of the buffer, then one continuation byte.
+        static_assert((TPersistentBufferFastErases::ErasesBufferSize - sizeof(ui64)) % 2 == 1);
+        for (size_t pos = sizeof(ui64); pos < TPersistentBufferFastErases::ErasesBufferSize; ++pos) {
+            header.CompactLsns[pos] = (pos - sizeof(ui64)) % 2 == 0 ? 0x81 : 0x01;
+        }
+        UNIT_ASSERT(!mgr.Uncompact(header.CompactLsns, true).has_value());
+        // Without the trailing continuation byte the same buffer is a valid list of deltas.
+        header.CompactLsns[TPersistentBufferFastErases::ErasesBufferSize - 1] = 0x00;
+        const auto lsns = mgr.Uncompact(header.CompactLsns, true);
+        UNIT_ASSERT(lsns.has_value());
+        UNIT_ASSERT_VALUES_EQUAL(lsns->size(), 1 + (TPersistentBufferFastErases::ErasesBufferSize - sizeof(ui64)) / 2);
+    }
+
+    Y_UNIT_TEST(UncompactRejectsDeltaOverflowingUi64) {
+        auto mgr = MakeManager();
+        auto header = MakeCompactEraseHeader(100);
+        // Ten bytes encode a delta >= 2^63; 0x7F in the last byte sets bits above bit 63.
+        ui8* p = header.CompactLsns + sizeof(ui64);
+        memset(p, 0xFF, 9);
+        p[9] = 0x7F;
+        UNIT_ASSERT(!mgr.Uncompact(header.CompactLsns, true).has_value());
+
+        // prev + delta wrapping around ui64 is malformed too.
+        header = MakeCompactEraseHeader(Max<ui64>() - 1);
+        header.CompactLsns[sizeof(ui64)] = 0x05;
+        UNIT_ASSERT(!mgr.Uncompact(header.CompactLsns, true).has_value());
+    }
+
+    Y_UNIT_TEST(UncompactAcceptsMaxLengthLeb128Delta) {
+        auto mgr = MakeManager();
+        auto header = MakeCompactEraseHeader(1);
+        // delta = 2^63 - 1 is the largest nine-byte delta, the last byte without continuation bit.
+        ui8* p = header.CompactLsns + sizeof(ui64);
+        memset(p, 0xFF, 8);
+        p[8] = 0x7F;
+        auto lsns = mgr.Uncompact(header.CompactLsns, true);
+        UNIT_ASSERT(lsns.has_value());
+        std::vector<ui64> expected = {1, 1 + (Max<ui64>() >> 1)};
+        UNIT_ASSERT_VALUES_EQUAL(*lsns, expected);
+
+        // delta = 2^63 takes ten bytes: the tenth byte, at shift 63, may carry payload 1.
+        header = MakeCompactEraseHeader(1);
+        p = header.CompactLsns + sizeof(ui64);
+        memset(p, 0x80, 9);
+        p[9] = 0x01;
+        lsns = mgr.Uncompact(header.CompactLsns, true);
+        UNIT_ASSERT(lsns.has_value());
+        expected = {1, 1 + (ui64(1) << 63)};
+        UNIT_ASSERT_VALUES_EQUAL(*lsns, expected);
+    }
+
+    Y_UNIT_TEST(AddEraseIgnoresMalformedCompactRecord) {
+        auto mgr = MakeManager();
+        auto header = MakeCompactEraseHeader(100);
+        header.Header.Flags = TPersistentBufferHeader::IS_ERASE | TPersistentBufferHeader::IS_ERASE_COMPACT
+            | TPersistentBufferHeader::CHECKSUMS_DISABLED;
+        header.Header.RecordLsn = 1;
+        header.TabletId = 100;
+        header.Generation = 1;
+        memset(header.CompactLsns + sizeof(ui64), 0xFF, 12);
+        UNIT_ASSERT(!mgr.AddErase(&header.Header, 0, 1));
+        UNIT_ASSERT_VALUES_EQUAL(mgr.GetErasesCount(100), 0);
+        UNIT_ASSERT(mgr.Erases.empty());
+    }
+
+    // A damaged RecordIdx below the limit leaves empty slots below it. They have no sector on disk,
+    // so restore must neither mark them occupied nor leave them as headers that cannot be written.
+    Y_UNIT_TEST(RestoreBarriersToleratesEmptySlotsBelowRecordIdx) {
+        auto mgr = MakeManager();
+        TPersistentBufferBarriers header{};
+        header.Header.Flags = TPersistentBufferHeader::IS_BARRIER | TPersistentBufferHeader::CHECKSUMS_DISABLED;
+        header.Header.RecordLsn = 1;
+        header.Header.RecordIdx = 5;
+        header.Barriers[0] = {100, 1, 5, 0};
+        UNIT_ASSERT(mgr.AddBarrier(&header.Header, 0, 1, TestBarriersLimit));
+        UNIT_ASSERT_VALUES_EQUAL(mgr.PersistentBufferBarriers.size(), 6);
+
+        // Chunk 0 has two owned, free sectors and sector 1 is the real barrier sector. Marking a
+        // sector occupied for the empty entries would abort: the old resize() left them at chunk 0
+        // sector 0, which would be marked occupied once per entry.
+        TPersistentBufferSpaceAllocator alloc(/*sectorsInChunk=*/2);
+        alloc.AddNewChunk(0);
+        std::map<TPersistentBufferId, TPersistentBuffer> buffers;
+        mgr.RestoreBarriers(buffers, alloc);
+        UNIT_ASSERT(mgr.HasBarrier(100));
+        UNIT_ASSERT_VALUES_EQUAL(mgr.GetBarrier(100).Lsn, 5);
+        for (ui32 i = 0; i < 5; ++i) {
+            const auto& placeholder = mgr.PersistentBufferBarriers[i];
+            UNIT_ASSERT_VALUES_EQUAL(placeholder.ChunkIdx, Max<ui32>());
+            UNIT_ASSERT_VALUES_EQUAL(placeholder.Header.Header.RecordIdx, i);
+            UNIT_ASSERT(placeholder.Header.Header.Flags & TPersistentBufferHeader::IS_BARRIER);
+            UNIT_ASSERT(memcmp(placeholder.Header.Header.Signature, TPersistentBufferHeader::PersistentBufferHeaderSignature, 16) == 0);
+        }
+
+        // The slots of the empty entries are reusable, so registrations are not starved by them even
+        // when the table is at its limit and the last header is full.
+        UNIT_ASSERT_VALUES_EQUAL(mgr.PersistentBufferBarrierHoles.size(), 5 * TPersistentBufferBarriers::MaxBarriersPerHeader);
+        UNIT_ASSERT(mgr.CanMoveBarrier(200, /*barriersLimit=*/6));
+        auto [oldChunkIdx, oldSectorIdx, moved] = mgr.MoveBarrier(200, 1, 1, MakeSector(0, 1));
+        Y_UNUSED(oldSectorIdx);
+        UNIT_ASSERT_VALUES_EQUAL(oldChunkIdx, Max<ui32>());
+        const auto location = mgr.PersistentBufferBarriersLocation.at({200, 0});
+        UNIT_ASSERT_LT(location.BarrierIdx, 5u);
+        UNIT_ASSERT_VALUES_EQUAL(moved.Header.Header.RecordIdx, location.BarrierIdx);
+        UNIT_ASSERT_VALUES_EQUAL(moved.Header.Header.RecordLsn, 1);
+        UNIT_ASSERT_VALUES_EQUAL(mgr.GetBarrier(200).Lsn, 1);
+    }
+
+    Y_UNIT_TEST(BatchLayoutValidation) {
+        constexpr ui32 sectorSize = 4096;
+        constexpr ui32 first = sizeof(TPersistentBufferHeader);
+        constexpr ui32 recHdr = sizeof(TPersistentBufferLsnRecordHeader);
+        constexpr ui32 loc = sizeof(TPersistentBufferSectorInfo);
+        std::vector<ui8> sector(sectorSize, 0);
+        auto* header = reinterpret_cast<TPersistentBufferHeader*>(sector.data());
+        auto record = [&](size_t offset) {
+            return reinterpret_cast<TPersistentBufferLsnRecordHeader*>(sector.data() + offset);
+        };
+
+        header->BatchSize = 0;
+        UNIT_ASSERT(IsPersistentBufferBatchLayoutValid(*header, sectorSize));
+
+        // A record always spans a whole, nonzero number of sectors.
+        header->BatchSize = 1;
+        UNIT_ASSERT(!IsPersistentBufferBatchLayoutValid(*header, sectorSize));
+        record(first)->Size = sectorSize - 1;
+        UNIT_ASSERT(!IsPersistentBufferBatchLayoutValid(*header, sectorSize));
+        record(first)->Size = sectorSize + 5;
+        UNIT_ASSERT(!IsPersistentBufferBatchLayoutValid(*header, sectorSize));
+        record(first)->Size = sectorSize;
+        UNIT_ASSERT(IsPersistentBufferBatchLayoutValid(*header, sectorSize));
+
+        // A single record of the maximum size (with payload checksums) fits; one more sector does not.
+        record(first)->Size = 128 * sectorSize;
+        record(first)->Flags = TPersistentBufferLsnRecordHeader::HAS_PAYLOAD_CHECKSUMS;
+        UNIT_ASSERT(IsPersistentBufferBatchLayoutValid(*header, sectorSize));
+        record(first)->Size = 129 * sectorSize;
+        UNIT_ASSERT(!IsPersistentBufferBatchLayoutValid(*header, sectorSize));
+
+        // Two records of 100 sectors: the location arrays fit, the payload checksum arrays do not.
+        memset(sector.data(), 0, sector.size());
+        header->BatchSize = 2;
+        const ui32 second = first + recHdr + 100 * loc;
+        record(first)->Size = 100 * sectorSize;
+        record(second)->Size = 100 * sectorSize;
+        UNIT_ASSERT(IsPersistentBufferBatchLayoutValid(*header, sectorSize));
+        memset(sector.data() + second, 0, recHdr);
+        const ui32 secondWithChecksums = first + recHdr + 100 * (loc + sizeof(ui64));
+        record(first)->Flags = TPersistentBufferLsnRecordHeader::HAS_PAYLOAD_CHECKSUMS;
+        record(secondWithChecksums)->Size = 100 * sectorSize;
+        record(secondWithChecksums)->Flags = TPersistentBufferLsnRecordHeader::HAS_PAYLOAD_CHECKSUMS;
+        UNIT_ASSERT(!IsPersistentBufferBatchLayoutValid(*header, sectorSize));
+
+        // A later bad record invalidates the whole header.
+        memset(sector.data(), 0, sector.size());
+        header->BatchSize = 2;
+        record(first)->Size = 100 * sectorSize;
+        record(second)->Size = 129 * sectorSize;
+        UNIT_ASSERT(!IsPersistentBufferBatchLayoutValid(*header, sectorSize));
+
+        // BatchSize larger than the sector can hold: every record is valid but they run out of space.
+        memset(sector.data(), 0, sector.size());
+        constexpr ui32 oneSectorRecordSize = recHdr + loc;
+        constexpr ui32 fitting = (sectorSize - first) / oneSectorRecordSize;
+        for (ui32 i = 0; i < fitting; ++i) {
+            record(first + i * oneSectorRecordSize)->Size = sectorSize;
+        }
+        header->BatchSize = fitting;
+        UNIT_ASSERT(IsPersistentBufferBatchLayoutValid(*header, sectorSize));
+        header->BatchSize = fitting + 1;
+        UNIT_ASSERT(!IsPersistentBufferBatchLayoutValid(*header, sectorSize));
+        header->BatchSize = Max<ui32>();
+        UNIT_ASSERT(!IsPersistentBufferBatchLayoutValid(*header, sectorSize));
+    }
+
+    // The batch ends exactly at the end of the sector: valid; a sector one byte smaller: invalid.
+    Y_UNIT_TEST(BatchLayoutValidationExactFit) {
+        constexpr ui32 exactSize = sizeof(TPersistentBufferHeader) + sizeof(TPersistentBufferLsnRecordHeader)
+            + 2 * sizeof(TPersistentBufferSectorInfo);
+        std::vector<ui8> sector(2 * exactSize, 0);
+        auto* header = reinterpret_cast<TPersistentBufferHeader*>(sector.data());
+        header->BatchSize = 1;
+        reinterpret_cast<TPersistentBufferLsnRecordHeader*>(sector.data() + sizeof(TPersistentBufferHeader))->Size = 2 * exactSize;
+        UNIT_ASSERT(IsPersistentBufferBatchLayoutValid(*header, exactSize));
+        reinterpret_cast<TPersistentBufferLsnRecordHeader*>(sector.data() + sizeof(TPersistentBufferHeader))->Size = 2 * (exactSize - 1);
+        UNIT_ASSERT(!IsPersistentBufferBatchLayoutValid(*header, exactSize - 1));
     }
 
 } // Y_UNIT_TEST_SUITE

@@ -15,20 +15,6 @@ namespace NKikimr::NDDisk {
     static constexpr ui32 MaxLsnsPerPack = (DataAlignment - sizeof(TPersistentBufferHeader))
         / (sizeof(TPersistentBufferLsnRecordHeader) + TPersistentBufferLsnRecordHeader::MaxSectorsPerPackBufferRecord * sizeof(TPersistentBufferSectorInfo));
 
-    // Size, in bytes, of one LSN record's metadata block within the shared 4 KiB batch header sector:
-    // TPersistentBufferLsnRecordHeader + its TPersistentBufferSectorInfo[] location array, plus an
-    // optional trailing ui64 PayloadChecksums[] (one entry per data sector) when the record carries
-    // sender-supplied checksums. Used both to lay out the header sector (SlicePersistentBuffer /
-    // ProcessPersistentBufferBatchWrite) and to decide whether one more record still fits in an
-    // already-open batch (ProcessPersistentBufferBatchWriteData) - MaxLsnsPerPack above only bounds
-    // the pre-allocated data-sector budget and is deliberately not tightened for checksums, since
-    // checksums add header-sector bytes, not data sectors.
-    static ui32 LsnRecordMetadataSize(ui32 dataSectorsCnt, bool hasPayloadChecksums) {
-        return sizeof(TPersistentBufferLsnRecordHeader)
-            + dataSectorsCnt * sizeof(TPersistentBufferSectorInfo)
-            + (hasPayloadChecksums ? dataSectorsCnt * sizeof(ui64) : 0);
-    }
-
     ui64 TDDiskActor::TPersistentBufferRegistrationToken::Generate(TMonotonic now) {
         // Shared across PB incarnations in this process. A process restart invalidates
         // the connection credentials required to obtain and use registration tokens.
@@ -692,10 +678,29 @@ namespace NKikimr::NDDisk {
                         {"VDiskSlotId", BaseInfo.VDiskSlotId});
                     continue;
                 }
+                // Data sectors of a header that is skipped below keep its unique id stamp and become free, so
+                // the id must still be consumed, otherwise a later write could reuse it.
                 if (checksumsDisabled) {
                     NextPersistentBufferHeaderUniqueId = Max(NextPersistentBufferHeaderUniqueId, header->HeaderUniqueId + 1);
                 }
-                if (PersistentBufferBarriersManager.AddBarrier(header, chunkIdx, sectorIdx)) {
+                // Batch layout fields are read from disk and are not covered by anything when checksums
+                // are disabled: do not trust them before they are known to fit the sector.
+                if (!(header->Flags & (TPersistentBufferHeader::IS_BARRIER | TPersistentBufferHeader::IS_ERASE))
+                        && !IsPersistentBufferBatchLayoutValid(*header, SectorSize)) {
+                    YDB_LOG_ERROR_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::StartRestorePersistentBuffer header with invalid batch layout is skipped",
+                        {"marker", "BSPB"},
+                        {"PBufferId", SelfId()},
+                        {"chunkIdx", chunkIdx},
+                        {"sectorIdx", sectorIdx},
+                        {"batchSize", header->BatchSize},
+                        {"checksumsDisabled", checksumsDisabled});
+                    continue;
+                }
+                // Only an unchecked header can carry a damaged RecordIdx; a header whose checksum matched is
+                // trusted. An unchecked one must be below the configured MaxBarriersLimit, so lowering the
+                // limit while checksums are disabled drops barrier headers written above the new limit.
+                const ui32 barriersLimit = checksumsDisabled ? PersistentBufferFormat.MaxBarriersLimit : Max<ui32>();
+                if (PersistentBufferBarriersManager.AddBarrier(header, chunkIdx, sectorIdx, barriersLimit)) {
                     continue;
                 }
                 if (header->Flags & TPersistentBufferHeader::IS_ERASE) {

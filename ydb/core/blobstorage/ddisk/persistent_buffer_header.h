@@ -117,4 +117,53 @@ namespace NKikimr::NDDisk {
         + TPersistentBufferLsnRecordHeader::MaxSectorsPerBufferRecord * (sizeof(TPersistentBufferSectorInfo) + sizeof(ui64))
     );
 #pragma pack(pop)
+
+    // Size, in bytes, of one LSN record's metadata block within the shared 4 KiB batch header sector:
+    // TPersistentBufferLsnRecordHeader + its TPersistentBufferSectorInfo[] location array, plus an
+    // optional trailing ui64 PayloadChecksums[] (one entry per data sector) when the record carries
+    // sender-supplied checksums. Used to lay out the header sector (SlicePersistentBuffer /
+    // ProcessPersistentBufferBatchWrite), to decide whether one more record still fits in an
+    // already-open batch (ProcessPersistentBufferBatchWriteData) and to validate a header sector on
+    // restore (IsPersistentBufferBatchLayoutValid) - MaxLsnsPerPack only bounds the pre-allocated
+    // data-sector budget and is deliberately not tightened for checksums, since checksums add
+    // header-sector bytes, not data sectors.
+    inline ui32 LsnRecordMetadataSize(ui32 dataSectorsCnt, bool hasPayloadChecksums) {
+        return sizeof(TPersistentBufferLsnRecordHeader)
+            + dataSectorsCnt * sizeof(TPersistentBufferSectorInfo)
+            + (hasPayloadChecksums ? dataSectorsCnt * sizeof(ui64) : 0);
+    }
+
+    // Checks that the record headers, sector location arrays and optional payload checksums that a
+    // batch header sector claims (BatchSize records) lie inside the sector and that every record
+    // spans a whole number of sectors, between 1 and MaxSectorsPerBufferRecord. The sector content is read from disk and,
+    // when checksums are disabled, nothing else protects it, so restore must call this before
+    // walking the records.
+    inline bool IsPersistentBufferBatchLayoutValid(const TPersistentBufferHeader& header, ui32 sectorSize) {
+        // Keeps `sectorSize - pos` below from underflowing; a real sector is always larger than the header.
+        if (sectorSize < sizeof(TPersistentBufferHeader)) {
+            return false;
+        }
+        const ui8* sector = reinterpret_cast<const ui8*>(&header);
+        size_t pos = sizeof(TPersistentBufferHeader);
+        for (ui32 batchIdx = 0; batchIdx < header.BatchSize; ++batchIdx) {
+            if (sizeof(TPersistentBufferLsnRecordHeader) > sectorSize - pos) {
+                return false;
+            }
+            const auto* record = reinterpret_cast<const TPersistentBufferLsnRecordHeader*>(sector + pos);
+            const ui32 sectorsCnt = record->Size / sectorSize;
+            // A written record is a whole, nonzero number of data sectors (the write handler rejects
+            // other selectors), and a read reassembles exactly Size bytes from them.
+            if (sectorsCnt == 0 || record->Size % sectorSize != 0
+                    || sectorsCnt > TPersistentBufferLsnRecordHeader::MaxSectorsPerBufferRecord) {
+                return false;
+            }
+            const size_t recordBytes = LsnRecordMetadataSize(sectorsCnt,
+                (record->Flags & TPersistentBufferLsnRecordHeader::HAS_PAYLOAD_CHECKSUMS) != 0);
+            if (recordBytes > sectorSize - pos) {
+                return false;
+            }
+            pos += recordBytes;
+        }
+        return true;
+    }
 }

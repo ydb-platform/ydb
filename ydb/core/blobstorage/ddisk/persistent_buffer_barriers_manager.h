@@ -68,10 +68,12 @@ namespace NKikimr::NDDisk {
             ui32 Position;
         };
 
-        ui64 PersistentBufferUniqueId;
-        ui32 NodeId;
-        ui32 PDiskId;
-        ui32 SlotId;
+        // Copied into every empty table entry (MakeEmptyBarrierEntry), also by AddBarrier during restore,
+        // so they must be defined even for a manager that was never initialized.
+        ui64 PersistentBufferUniqueId = 0;
+        ui32 NodeId = 0;
+        ui32 PDiskId = 0;
+        ui32 SlotId = 0;
 
         std::unordered_map<TTabletKey, TErase> Erases;
 
@@ -82,6 +84,8 @@ namespace NKikimr::NDDisk {
         ui32 FreeBarrierPosition = 0;
 
         void Initialize(ui64 uniqueId, ui32 nodeId, ui32 pdiskId, ui32 slotId);
+        // An empty barrier table entry that has no sector on disk yet (ChunkIdx/SectorIdx are Max<ui32>()).
+        TEraseBarrier MakeEmptyBarrierEntry(ui32 barrierIdx) const;
         bool CanMoveBarrier(ui64 tabletId, ui32 barriersLimit, ui8 directBlockGroupIndex = 0);
         bool HasBarrier(ui64 tabletId, ui8 directBlockGroupIndex = 0) const;
         TPersistentBufferBarrierRecord GetBarrier(ui64 tabletId, ui8 directBlockGroupIndex = 0) const;
@@ -93,10 +97,14 @@ namespace NKikimr::NDDisk {
         // releasing the old sector. Keep the header (even if empty) to supersede older copies.
         std::tuple<ui32, ui32, TEraseBarrier&> RemoveBarrier(ui64 tabletId, const TPersistentBufferSectorInfo& newSector, ui8 directBlockGroupIndex = 0);
         void RestoreBarriers(std::map<TPersistentBufferId, TPersistentBuffer> &persistentBuffers, TPersistentBufferSpaceAllocator& allocator);
-        bool AddBarrier(const TPersistentBufferHeader* header, ui32 chunkIdx, ui32 sectorIdx);
+        // Returns true when the header is a barrier header (it was either registered or, if its RecordIdx
+        // is not below barriersLimit or its RecordLsn is zero, rejected as corrupted); false when it is
+        // not a barrier header.
+        bool AddBarrier(const TPersistentBufferHeader* header, ui32 chunkIdx, ui32 sectorIdx, ui32 barriersLimit);
 
         bool Compact(std::vector<ui64>& oldLsns, std::vector<ui64>& newLsns, TPersistentBufferFastErases& header);
-        std::vector<ui64> Uncompact(const ui8* data, bool isCompact);
+        // Returns nullopt when the encoding read from disk is malformed.
+        std::optional<std::vector<ui64>> Uncompact(const ui8* data, bool isCompact);
         bool CanFastErase(ui64 tabletId, ui32 generation, ui8 directBlockGroupIndex = 0);
         ui32 GetErasesCount(ui64 tabletId, ui8 directBlockGroupIndex = 0);
         std::optional<TFastErase> Erase(ui64 tabletId, ui32 generation, std::vector<ui64>& lsns, TPersistentBufferSpaceAllocator& allocator, ui8 directBlockGroupIndex = 0);

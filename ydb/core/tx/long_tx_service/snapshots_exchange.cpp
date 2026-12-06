@@ -110,6 +110,13 @@ namespace {
             for (const auto& [childActorId, subtree] : ChildToSubtree) {
                 SendChildEvent(childActorId, subtree);
             }
+            // A missing child response must not leave this tree and the leader's
+            // UpdateInflight pending forever. Bound the round and mark it incomplete
+            // so propagation keeps the previous cleanup floor and border while later
+            // rounds retry the missing nodes.
+            TBase::Schedule(
+                TDuration::Seconds(AppData()->LongTxServiceConfig.GetSnapshotsExchangeTimeoutSeconds()),
+                new TEvents::TEvWakeup());
             TBase::Become(&TThis::StateWork);
         }
 
@@ -122,7 +129,16 @@ namespace {
                 hFunc(TParentEvent, Handle);
                 hFunc(TEvInterconnect::TEvNodeDisconnected, Handle);
                 hFunc(TEvents::TEvUndelivered, Handle);
+                hFunc(TEvents::TEvWakeup, Handle);
             }
+        }
+
+        void Handle(TEvents::TEvWakeup::TPtr&) {
+            YDB_LOG_WARN("Tree exchange round timed out",
+                {"logPrefix", LogPrefix},
+                {"pendingChildren", ChildToSubtree.size()});
+            RoundComplete = false;
+            PassAway();
         }
 
         void Handle(TParentEvent::TPtr& ev) {
@@ -157,6 +173,7 @@ namespace {
             }
 
             if (!RetrySubtree(failedActorId)) {
+                RoundComplete = false;
                 if (ChildToSubtree.empty()) {
                     PassAway();
                 }
@@ -173,8 +190,11 @@ namespace {
                 return;
             }
 
-            if (!RetrySubtree(failedActorId) && ChildToSubtree.empty()) {
-                PassAway();
+            if (!RetrySubtree(failedActorId)) {
+                RoundComplete = false;
+                if (ChildToSubtree.empty()) {
+                    PassAway();
+                }
             }
         }
 
@@ -236,6 +256,7 @@ namespace {
 
     protected:
         TString LogPrefix;
+        bool RoundComplete = true;
 
     protected:
         virtual std::unique_ptr<TChildEvent> GetChildEvent() = 0;
@@ -245,9 +266,11 @@ namespace {
 
     class TSnapshotCollectorActor : public TTreeNodeActor<TEvLongTxService::TEvCollectSnapshots, TEvLongTxService::TEvCollectSnapshotsResult> {
     public:
-        TSnapshotCollectorActor(const TLocalSnapshotsStorage::TView& localSnapshotsView, TInstant now, TActorId parentActorId, TEvLongTxService::TEvCollectSnapshots* event, const TSubtreeSplitter& subtreeSplitter)
+        TSnapshotCollectorActor(const TLocalSnapshotsStorage::TView& localSnapshotsView, TInstant now, ui64 knownGeneration,
+                TActorId parentActorId, TEvLongTxService::TEvCollectSnapshots* event, const TSubtreeSplitter& subtreeSplitter)
             : TTreeNodeActor(parentActorId, event, subtreeSplitter)
-            , LocalCollectionTime(now) {
+            , LocalCollectionTime(now)
+            , KnownGeneration(knownGeneration) {
             for (const auto& localSnapshot : localSnapshotsView) {
                 TRemoteSnapshotInfo remoteSnapshot(
                     localSnapshot.Snapshot,
@@ -275,6 +298,8 @@ namespace {
             auto event = std::make_unique<TEvLongTxService::TEvCollectSnapshotsResult>();
             event->Record.MutableSnapshots()->SetBorderStep(SnapshotBorder.Step);
             event->Record.MutableSnapshots()->SetBorderTxId(SnapshotBorder.TxId);
+            event->Record.MutableSnapshots()->SetComplete(RoundComplete);
+            event->Record.MutableSnapshots()->SetGeneration(KnownGeneration);
 
             for (const auto& snapshot : CollectedSnapshots) {
                 auto* snapshotProto = event->Record.MutableSnapshots()->AddSnapshots();
@@ -304,6 +329,9 @@ namespace {
         }
 
         void ReceiveFromChild(TEvLongTxService::TEvCollectSnapshotsResult* ev) override {
+            RoundComplete = RoundComplete && ev->Record.GetSnapshots().GetComplete();
+            KnownGeneration = std::max(KnownGeneration, ev->Record.GetSnapshots().GetGeneration());
+
             TRowVersion recvBorder(ev->Record.GetSnapshots().GetBorderStep(), ev->Record.GetSnapshots().GetBorderTxId());
             SnapshotBorder = std::min(SnapshotBorder, recvBorder);
             for (const auto& snapshot : ev->Record.GetSnapshots().GetSnapshots()) {
@@ -355,6 +383,7 @@ namespace {
         };
         TVector<TNodeWithCollectionTime> NodesWithCollectionTimes;
         TInstant LocalCollectionTime;
+        ui64 KnownGeneration;
         TSet<TRemoteSnapshotInfo, TReverseComparatorBySnapshotAndSessionId> CollectedSnapshots;
         TRowVersion SnapshotBorder = TRowVersion::Max();
     };
@@ -392,10 +421,11 @@ namespace {
 IActor* CreateSnapshotCollectorActor(
         const TLocalSnapshotsStorage::TView& localSnapshotsView,
         TInstant now,
+        ui64 knownGeneration,
         TActorId parentActorId,
         TEvLongTxService::TEvCollectSnapshots* event,
         const TSubtreeSplitter& subtreeSplitter) {
-    return new TSnapshotCollectorActor(localSnapshotsView, now, parentActorId, event, subtreeSplitter);
+    return new TSnapshotCollectorActor(localSnapshotsView, now, knownGeneration, parentActorId, event, subtreeSplitter);
 }
 
 IActor* CreateSnapshotPropagatorActor(
@@ -628,6 +658,8 @@ private:
         }
 
         SubscriberRetryDelay = TDuration::Zero();
+        PublisherIdToExchangeActorId.clear();
+        ExchangeActorIdToDataCenterId.clear();
         UpdateNodes(ev->Get()->InfoEntries);
 
         if (CurrentStateFunc() == &TThis::StatePrepare) {
@@ -692,6 +724,7 @@ private:
         auto* collectorActor = CreateSnapshotCollectorActor(
             LocalSnapshotsStorage->View(now),
             now,
+            RemoteSnapshotsStorage->GetGeneration(),
             ev->Sender,
             ev->Get(),
             TSubtreeSplitter(
@@ -715,11 +748,18 @@ private:
             auto propagateEvent = std::make_unique<TEvLongTxService::TEvPropagateSnapshots>();
             FillTreeExchangeActors(propagateEvent->Record.MutableTree());
 
-            *propagateEvent->Record.MutableSnapshots() = std::move(*ev->Get()->Record.MutableSnapshots());
-
-            Send(SelfId(), propagateEvent.release());
+            auto* snapshots = propagateEvent->Record.MutableSnapshots();
+            *snapshots = std::move(*ev->Get()->Record.MutableSnapshots());
 
             const auto now = AppData()->TimeProvider->Now();
+            const auto generation = std::max({
+                snapshots->GetGeneration(),
+                RemoteSnapshotsStorage->GetGeneration(),
+                now.MicroSeconds(),
+            }) + 1;
+            snapshots->SetGeneration(generation);
+            Send(SelfId(), propagateEvent.release());
+
             if (Counters.SnapshotsCollectionTimeMs) {
                 Counters.SnapshotsCollectionTimeMs->Set((now - CollectionPropagationStarted).MilliSeconds());
             }
@@ -761,21 +801,26 @@ private:
                 }
             }
 
-            TRowVersion border(ev->Get()->Record.GetSnapshots().GetBorderStep(), ev->Get()->Record.GetSnapshots().GetBorderTxId());
-            YDB_LOG_DEBUG("Updating remote snapshots storage with snapshots from nodes. Update border",
+            const auto& snapshots = ev->Get()->Record.GetSnapshots();
+            TRowVersion border(snapshots.GetBorderStep(), snapshots.GetBorderTxId());
+            std::sort(std::begin(remoteSnapshots), std::end(remoteSnapshots),
+                TRemoteSnapshotInfo::TComparatorBySnapshotAndSessionId{});
+            const bool updated = RemoteSnapshotsStorage->UpdateAndCleanExpired(
+                remoteSnapshots, nodeIdToCollectionTime, snapshots.GetComplete(), border, snapshots.GetGeneration());
+            YDB_LOG_DEBUG("Applying remote snapshot bundle",
                 {"logPrefix", LogPrefix},
                 {"remoteSnapshotsSize", remoteSnapshots.size()},
                 {"nodeIdToCollectionTimeSize", nodeIdToCollectionTime.size()},
                 {"borderStep", border.Step},
-                {"borderTxId", border.TxId});
-            RemoteSnapshotsStorage->UpdateBorder(border);
-            std::sort(std::begin(remoteSnapshots), std::end(remoteSnapshots),
-                TRemoteSnapshotInfo::TComparatorBySnapshotAndSessionId{});
-            RemoteSnapshotsStorage->UpdateAndCleanExpired(remoteSnapshots, nodeIdToCollectionTime);
+                {"borderTxId", border.TxId},
+                {"generation", snapshots.GetGeneration()},
+                {"updated", updated});
 
-            LastRemoteSnapshotsUpdate = AppData()->TimeProvider->Now();
-            if (Counters.TimeSinceLastRemoteSnapshotsUpdateMs) {
-                Counters.TimeSinceLastRemoteSnapshotsUpdateMs->Set(0);
+            if (updated) {
+                LastRemoteSnapshotsUpdate = AppData()->TimeProvider->Now();
+                if (Counters.TimeSinceLastRemoteSnapshotsUpdateMs) {
+                    Counters.TimeSinceLastRemoteSnapshotsUpdateMs->Set(0);
+                }
             }
         } else {
             YDB_LOG_DEBUG("Snapshots locking is disabled, skipping remote snapshots update",
@@ -852,6 +897,8 @@ private:
 
         resultEvent->Record.MutableSnapshots()->SetBorderStep(snapshotBorder.Step);
         resultEvent->Record.MutableSnapshots()->SetBorderTxId(snapshotBorder.TxId);
+        resultEvent->Record.MutableSnapshots()->SetComplete(RemoteSnapshotsStorage->IsComplete());
+        resultEvent->Record.MutableSnapshots()->SetGeneration(RemoteSnapshotsStorage->GetGeneration());
 
         // Convey per-node collection times so the receiver's registry freshness (OldestCollectionTime)
         // is meaningful right after prefill, instead of treating all prefilled nodes as unknown (Zero).
@@ -973,10 +1020,9 @@ private:
             {"borderStep", border.Step},
             {"borderTxId", border.TxId});
 
-        RemoteSnapshotsStorage->UpdateBorder(border);
         std::sort(std::begin(remoteSnapshots), std::end(remoteSnapshots),
             TRemoteSnapshotInfo::TComparatorBySnapshotAndSessionId{});
-        RemoteSnapshotsStorage->Init(remoteSnapshots, nodeIdToCollectionTime);
+        RemoteSnapshotsStorage->Init(remoteSnapshots, nodeIdToCollectionTime, snapshots.GetComplete(), border, snapshots.GetGeneration());
         LastRemoteSnapshotsUpdate = AppData()->TimeProvider->Now();
 
         ProceedToPublish();

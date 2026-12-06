@@ -121,7 +121,8 @@ TLocalSnapshotsStorage::TView TLocalSnapshotsStorage::ViewPromotedUpToStep(ui64 
         maxSnapshotStep};
 }
 
-void TRemoteSnapshotsStorage::Init(const TVector<TRemoteSnapshotInfo>& snapshots, const THashMap<ui32, TInstant>& nodeIdToCollectionTime) {
+void TRemoteSnapshotsStorage::Init(const TVector<TRemoteSnapshotInfo>& snapshots, const THashMap<ui32, TInstant>& nodeIdToCollectionTime,
+        bool complete, const TRowVersion& border, ui64 generation) {
     YDB_LOG_ENSURE(NodeIdToState.empty());
     // Seed collection times from the peer first, so freshness (GetOldestCollectionTime) is meaningful
     // right after prefill instead of collapsing to Zero (which disables age-based cleanup).
@@ -132,20 +133,35 @@ void TRemoteSnapshotsStorage::Init(const TVector<TRemoteSnapshotInfo>& snapshots
         const auto nodeId = snapshot.SessionActorId.NodeId();
         NodeIdToState[nodeId].RemoteSnapshots.push_back(snapshot);
     }
+    SnapshotBorder = border;
+    SnapshotGeneration = generation;
+    IncompleteCleanupFloor = TInstant::Zero();
+    CollectionComplete = complete;
     Ready = true;
 }
 
 
-void TRemoteSnapshotsStorage::UpdateAndCleanExpired(const TVector<TRemoteSnapshotInfo>& snapshots, const THashMap<ui32, TInstant>& updatedNodeIdToCollectionTime) {
+bool TRemoteSnapshotsStorage::UpdateAndCleanExpired(const TVector<TRemoteSnapshotInfo>& snapshots, const THashMap<ui32, TInstant>& updatedNodeIdToCollectionTime,
+        bool complete, const TRowVersion& border, ui64 generation) {
+    // Generation zero is accepted for compatibility until the first fenced update.
+    if (SnapshotGeneration && generation <= SnapshotGeneration) {
+        return false;
+    }
+
     const auto now = AppData()->TimeProvider->Now();
+    if (!complete && Ready && CollectionComplete) {
+        IncompleteCleanupFloor = GetOldestCollectionTime(now);
+    }
 
     THashSet<ui32> nodeIdsToUpdateSnapshots;
     THashSet<ui32> nodeIdsToDeleteSnapshots;
 
-    for (const auto& [nodeId, state] : NodeIdToState) {
-        if (!updatedNodeIdToCollectionTime.contains(nodeId)
-                && state.CollectionTime + TDuration::Seconds(AppData()->LongTxServiceConfig.GetUnavailableNodeSnapshotsExpirationTimeSeconds()) < now) {
-            nodeIdsToDeleteSnapshots.insert(nodeId);
+    if (complete) {
+        for (const auto& [nodeId, state] : NodeIdToState) {
+            if (!updatedNodeIdToCollectionTime.contains(nodeId)
+                    && state.CollectionTime + TDuration::Seconds(AppData()->LongTxServiceConfig.GetUnavailableNodeSnapshotsExpirationTimeSeconds()) < now) {
+                nodeIdsToDeleteSnapshots.insert(nodeId);
+            }
         }
     }
 
@@ -171,7 +187,13 @@ void TRemoteSnapshotsStorage::UpdateAndCleanExpired(const TVector<TRemoteSnapsho
         }
     }
 
+    if (complete) {
+        SnapshotBorder = border;
+    }
+    SnapshotGeneration = generation;
+    CollectionComplete = complete;
     Ready = true;
+    return true;
 }
 
 TRemoteSnapshotsStorage::TView::TView(
@@ -208,13 +230,12 @@ TRemoteSnapshotsStorage::TView TRemoteSnapshotsStorage::View() const {
     return TRemoteSnapshotsStorage::TView{NodeIdToState.begin(), NodeIdToState.end()};
 }
 
-void TRemoteSnapshotsStorage::UpdateBorder(const TRowVersion& border) {
-    SnapshotBorder = border;
-}
-
 void TRemoteSnapshotsStorage::Clear() {
     NodeIdToState.clear();
     SnapshotBorder = TRowVersion::Max();
+    SnapshotGeneration = 0;
+    IncompleteCleanupFloor = TInstant::Zero();
+    CollectionComplete = true;
     Ready = false;
 }
 
@@ -222,11 +243,23 @@ TRowVersion TRemoteSnapshotsStorage::GetBorder() const {
     return SnapshotBorder;
 }
 
+ui64 TRemoteSnapshotsStorage::GetGeneration() const {
+    return SnapshotGeneration;
+}
+
+bool TRemoteSnapshotsStorage::IsComplete() const {
+    return CollectionComplete;
+}
+
 TInstant TRemoteSnapshotsStorage::GetOldestCollectionTime() const {
     return GetOldestCollectionTime(AppData()->TimeProvider->Now());
 }
 
 TInstant TRemoteSnapshotsStorage::GetOldestCollectionTime(TInstant now) const {
+    if (!CollectionComplete) {
+        return IncompleteCleanupFloor;
+    }
+
     TInstant oldest = now;
     for (const auto& [nodeId, state] : NodeIdToState) {
         oldest = std::min(oldest, state.CollectionTime);

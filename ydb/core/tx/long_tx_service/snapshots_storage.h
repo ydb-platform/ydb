@@ -108,9 +108,10 @@ class TRemoteSnapshotsStorage : public TThrRefBase {
     };
 
 public:
-    void Init(const TVector<TRemoteSnapshotInfo>& snapshots, const THashMap<ui32, TInstant>& nodeIdToCollectionTime);
-    void UpdateAndCleanExpired(const TVector<TRemoteSnapshotInfo>& snapshots, const THashMap<ui32, TInstant>& updatedNodeIdToCollectionTime);
-    void UpdateBorder(const TRowVersion& border);
+    void Init(const TVector<TRemoteSnapshotInfo>& snapshots, const THashMap<ui32, TInstant>& nodeIdToCollectionTime,
+        bool complete, const TRowVersion& border, ui64 generation);
+    bool UpdateAndCleanExpired(const TVector<TRemoteSnapshotInfo>& snapshots, const THashMap<ui32, TInstant>& updatedNodeIdToCollectionTime,
+        bool complete, const TRowVersion& border, ui64 generation);
     void Clear();
 
     class TView : public TInputRangeAdaptor<TView> {
@@ -134,6 +135,8 @@ public:
 
     TView View() const;
     TRowVersion GetBorder() const;
+    ui64 GetGeneration() const;
+    bool IsComplete() const;
 
     // Oldest collection time across all contributing nodes, including the local node (counted
     // as now since its snapshots are collected right now). With no remote nodes this is now.
@@ -148,6 +151,10 @@ public:
 private:
     THashMap<ui32, TNodeSnapshotsState> NodeIdToState;
     TRowVersion SnapshotBorder = TRowVersion::Max();
+    ui64 SnapshotGeneration = 0;
+    // Zero keeps cleanup disabled for a cold start with only partial data.
+    TInstant IncompleteCleanupFloor;
+    bool CollectionComplete = true;
     bool Ready = false;
 };
 using TRemoteSnapshotsStoragePtr = TIntrusivePtr<TRemoteSnapshotsStorage>;

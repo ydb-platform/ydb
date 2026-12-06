@@ -19,4 +19,8 @@ message TLongTxServiceConfig {
     optional uint64 PrefillTimeoutSeconds = 9 [default = 5];
     // Wall-clock skew margin subtracted from OldestCollectionTime when used as a cleanup floor.
     optional uint64 MaxClockSkewMs = 10 [default = 5000];
+    // Liveness bound for one collect/propagate tree round. On timeout the round is marked
+    // incomplete and the next exchange tick retries it. Incomplete propagation preserves
+    // the previous cleanup floor and border.
+    optional uint64 SnapshotsExchangeTimeoutSeconds = 11 [default = 30];
 }

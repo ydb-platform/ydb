@@ -3,6 +3,9 @@
 
 #include <ydb/library/actors/core/subsystems/async_frame_cache.h>
 #include <ydb/library/actors/core/harmonizer/harmonizer_stats.h>
+#include <ydb/library/actors/core/mon_stats.h>
+#include <ydb/library/actors/actor_type/common.h>
+#include <ydb/library/actors/actor_type/index_constructor.h>
 #include <library/cpp/testing/unittest/registar.h>
 
 namespace NActors {
@@ -75,6 +78,46 @@ Y_UNIT_TEST_SUITE(TExecutorPoolCountersTest) {
             UNIT_ASSERT_C(!pool->FindSubgroup("sensor", name), name);
             UNIT_ASSERT_C(pool->FindHistogram(name + "Us"), name);
         }
+    }
+
+    Y_UNIT_TEST(ExcludeSpinFromUsage) {
+        const NHPTimer::STime second = NHPTimer::GetCyclesPerSecond();
+
+        TExecutorPoolStats poolStats;
+        poolStats.CurrentThreadCount = 1;
+        poolStats.PotentialMaxThreadCount = 1;
+
+        auto root = MakeIntrusive<NMonitoring::TDynamicCounters>();
+        TExecutorPoolCounters withSpin;
+        withSpin.Init(root->GetSubgroup("mode", "withSpin").Get(), "User", 1, false);
+        TExecutorPoolCounters withoutSpin;
+        withoutSpin.Init(root->GetSubgroup("mode", "withoutSpin").Get(), "User", 1, true);
+
+        // Usage depends on the wall time between collections, so it is compared with a tolerance
+        // while only the pool spinning all the time gives an exact value
+        auto set = [&](const TExecutorThreadStats& stats) {
+            withSpin.UsageTimer.Reset();
+            withoutSpin.UsageTimer.Reset();
+            Sleep(TDuration::MilliSeconds(100));
+            withSpin.Set(poolStats, stats);
+            withoutSpin.Set(poolStats, stats);
+        };
+
+        const ui32 spinActivity = TEnumProcessKey<TActorActivityTag, EInternalActorSystemActivity>::GetIndex(
+            EInternalActorSystemActivity::ACTOR_SYSTEM_SPIN);
+        TExecutorThreadStats stats;
+        stats.ElapsedTicks = 4 * second;
+        stats.ElapsedTicksByActivity[spinActivity] = 3 * second;
+        set(stats);
+        UNIT_ASSERT_GT(withSpin.Usage, 0);
+        UNIT_ASSERT_DOUBLES_EQUAL(withoutSpin.Usage / withSpin.Usage, 0.25, 0.1);
+
+        stats.ElapsedTicks += second;
+        stats.ElapsedTicksByActivity[spinActivity] += second;
+        const double prevUsage = withoutSpin.Usage;
+        set(stats);
+        UNIT_ASSERT_GT(withSpin.Usage, 0);
+        UNIT_ASSERT_DOUBLES_EQUAL(withoutSpin.Usage, prevUsage / 2, 1e-9);
     }
 }
 

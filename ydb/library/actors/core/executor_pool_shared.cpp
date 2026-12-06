@@ -8,6 +8,7 @@
 #include "mailbox.h"
 #include "debug.h"
 #include "thread_context.h"
+#include <util/generic/scope.h>
 #include <atomic>
 #include <memory>
 #include <ydb/library/actors/util/affinity.h>
@@ -347,8 +348,32 @@ namespace NActors {
         ui32 searchIterations = 0;
         bool announcedSpin = false;
 
+        static ui32 spinActivity = TEnumProcessKey<TActorActivityTag, EInternalActorSystemActivity>::GetIndex(
+            EInternalActorSystemActivity::ACTOR_SYSTEM_SPIN);
+        bool spinning = false;
+        ui32 activityBeforeSpin = 0;
+        const auto startSpin = [&] {
+            if (!spinning) {
+                spinning = true;
+                ChangeActivity(GetCycleCountFast(), activityBeforeSpin, spinActivity);
+            }
+        };
+        const auto finishSpin = [&] {
+            if (spinning) {
+                spinning = false;
+                ui32 prevActivity = 0;
+                ChangeActivity(GetCycleCountFast(), prevActivity, activityBeforeSpin);
+            }
+        };
+        Y_DEFER { finishSpin(); };
+
         while (!StopFlag.load(std::memory_order_acquire)) {
             EThreadState state = thread.GetState<EThreadState>();
+            if (state == EThreadState::Spin) {
+                startSpin();
+            } else {
+                finishSpin();
+            }
             if (IsNeedToBeWaker(state)) {
                 RunWaker(workerId);
                 continue;
@@ -394,7 +419,14 @@ namespace NActors {
                         }
                     }
                     TlsThreadContext->ProcessedActivationsByCurrentPool = 0;
-                    SwitchToPool(poolId, GetCycleCountFast());
+                    const NHPTimer::STime switchTs = GetCycleCountFast();
+                    if (spinning) {
+                        // Elapsed time goes to the stats of the current pool, so the wait is flushed
+                        // to the pool it was spent in before the stats are switched
+                        ui32 prevActivity = 0;
+                        ChangeActivity(switchTs, prevActivity, spinActivity);
+                    }
+                    SwitchToPool(poolId, switchTs);
                 }
                 if (thread.SoftDeadlineForPool == Max<NHPTimer::STime>()) {
                     thread.SoftDeadlineForPool = GetCycleCountFast() + thread.SoftProcessingDurationTs;
@@ -429,6 +461,7 @@ namespace NActors {
                 state = EThreadState::None;
                 if (thread.ReplaceState(state, EThreadState::Spin)) {
                     announcedSpin = true;
+                    startSpin();
                     RequestWaker(workerId);
                 }
             }
@@ -446,7 +479,6 @@ namespace NActors {
         poolStats.CurrentThreadCount = GetThreadCount();
         poolStats.DefaultThreadCount = GetDefaultThreadCount();
         poolStats.MaxThreadCount = GetMaxThreadCount();
-        poolStats.SpinningTimeUs = Ts2Us(SpinningTimeUs);
         poolStats.SpinThresholdUs = Ts2Us(SpinThresholdCycles);
         statsCopy.resize(PoolThreads + 1);
         // Save counters from the pool object

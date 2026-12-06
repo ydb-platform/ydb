@@ -1,5 +1,8 @@
 #include "mon_stats.h"
 
+#include <ydb/library/actors/actor_type/common.h>
+#include <ydb/library/actors/actor_type/index_constructor.h>
+
 
 namespace NActors {
 
@@ -107,6 +110,12 @@ namespace NActors {
 
     size_t TExecutorThreadStats::MaxActivityType() const {
         return ActorsAliveByActivity.size();
+    }
+
+    NHPTimer::STime TExecutorThreadStats::SpinningTicks() const {
+        static const ui32 spinActivity = TEnumProcessKey<TActorActivityTag, EInternalActorSystemActivity>::GetIndex(
+            EInternalActorSystemActivity::ACTOR_SYSTEM_SPIN);
+        return spinActivity < ElapsedTicksByActivity.size() ? RelaxedLoad(&ElapsedTicksByActivity[spinActivity]) : 0;
     }
 
 }

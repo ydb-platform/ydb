@@ -632,8 +632,17 @@ public:
         const bool isServerless = context.SS->IsServerlessDomain(TPath::Init(context.SS->RootPathId(), context.SS));
 
         std::optional<TString> defaultPoolKind = InferDefaultPoolKind(domainInfo->EffectiveStoragePools(), schema.GetPartitionConfig());
+        auto initialConfig = TPartitionConfigMerger::DefaultConfig(AppData(), defaultPoolKind);
+        const auto& config = schema.GetPartitionConfig();
+        const bool isRestore = Transaction.GetInternal() && schema.GetIsRestore();
+        const bool fullKeyFilterDisabled = config.HasEnableFilterByKey() && !config.GetEnableFilterByKey();
+        if (isRestore && fullKeyFilterDisabled && config.ByKeyFilterPrefixesSize()) {
+            // Apply the prefixes on top of the saved full-key filter setting.
+            initialConfig.SetEnableFilterByKey(false);
+            schema.MutablePartitionConfig()->ClearEnableFilterByKey();
+        }
         NKikimrSchemeOp::TPartitionConfig compilationPartitionConfig;
-        if (!TPartitionConfigMerger::ApplyChanges(compilationPartitionConfig, TPartitionConfigMerger::DefaultConfig(AppData(), defaultPoolKind),
+        if (!TPartitionConfigMerger::ApplyChanges(compilationPartitionConfig, initialConfig,
                 schema.GetPartitionConfig(), schema.GetColumns(), AppData(), isServerless, errStr)
             || !TPartitionConfigMerger::VerifyCreateParams(compilationPartitionConfig, AppData(), IsShadowDataAllowed(), errStr)) {
             result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);

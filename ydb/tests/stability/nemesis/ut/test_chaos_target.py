@@ -43,10 +43,37 @@ def _hosts(spec: list[tuple[str, str, str | None]]) -> list[dict]:
     return out
 
 
+def _disk_topology(hosts: list[dict], erasure: str = "block-4-2", drives: int = 6):
+    for host in hosts:
+        host["host_config_id"] = 1
+    doc = {
+        "config": {
+            "erasure": erasure,
+            "fail_domain_type": "disk",
+            "host_configs": [
+                {
+                    "host_config_id": 1,
+                    "drive": [{"path": f"/dev/disk{i}", "type": "SSD"} for i in range(drives)],
+                }
+            ],
+            "hosts": hosts,
+        }
+    }
+    fd, path = tempfile.mkstemp(suffix=".yaml")
+    os.close(fd)
+    Path(path).write_text(yaml.safe_dump(doc), encoding="utf-8")
+    return ClusterTopologyModel(path)
+
+
 @pytest.fixture
 def block42_topology():
     hosts = _hosts([(f"h{i}", f"r{i}", "dc1") for i in (1, 2, 3, 4)])
     return ClusterTopologyModel(_topology_yaml(hosts, "block-4-2"))
+
+
+@pytest.fixture
+def block42_disk_topology():
+    return _disk_topology(_hosts([(f"h{i}", f"r{i}", "zone-a") for i in (1, 2, 3, 4)]))
 
 
 @pytest.fixture
@@ -164,6 +191,54 @@ class TestFailDomainKeying:
         }
         assert keys["ghost-a"] != keys["ghost-b"], keys
         assert all(k.startswith("__host__:") for k in keys.values()), keys
+
+
+class TestDiskFailureDomains:
+    def test_host_consumes_one_domain_per_configured_drive(self, block42_disk_topology):
+        guard = FailureModelGuard(block42_disk_topology)
+        target = ChaosTarget.for_node("h1", node_id=1)
+        footprint = guard.footprint_for(target, ImpactScope.NODE)
+
+        assert len(footprint.racks) == 6
+        assert guard.reserve(footprint) is None
+        assert guard.filter_safe([target], ImpactScope.NODE) == []
+
+    def test_individual_disk_faults_stop_at_the_budget(self, block42_disk_topology):
+        guard = FailureModelGuard(block42_disk_topology)
+        targets = [ChaosTarget.for_disk(f"h{i}", node_id=i, disk_path=f"/dev/disk{i}") for i in (1, 2, 3)]
+        footprints = [guard.footprint_for(target, ImpactScope.DISK) for target in targets]
+
+        assert all(len(footprint.racks) == 1 for footprint in footprints)
+        assert guard.reserve(footprints[0], identity_key=targets[0].identity_key())
+        assert guard.reserve(footprints[1], identity_key=targets[1].identity_key())
+        assert guard.reserve(footprints[2], identity_key=targets[2].identity_key()) is None
+
+    def test_datacenter_consumes_all_its_disk_domains(self, block42_disk_topology):
+        guard = FailureModelGuard(block42_disk_topology)
+        target = ChaosTarget.for_datacenter("h1", "zone-a")
+
+        footprint = guard.footprint_for(target, ImpactScope.DATACENTER)
+
+        assert len(footprint.racks) == 24
+        assert guard.reserve(footprint) is None
+
+    def test_disk_mode_requires_drive_inventory(self, tmp_path):
+        path = tmp_path / "cluster.yaml"
+        path.write_text(
+            yaml.safe_dump(
+                {
+                    "config": {
+                        "erasure": "block-4-2",
+                        "fail_domain_type": "disk",
+                        "hosts": _hosts([("h1", "r1", "zone-a")]),
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        with pytest.raises(FailureModelConfigError, match="no configured drives"):
+            ClusterTopologyModel(str(path))
 
 
 class TestFilterSafeAndRecording:

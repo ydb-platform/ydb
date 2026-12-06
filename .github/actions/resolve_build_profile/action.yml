@@ -1,0 +1,73 @@
+name: Resolve build profile
+description: Snapshot the profile module from the workflow revision and read its GitHub CI name
+inputs:
+  build_profile:
+    description: Named build profile
+    required: false
+  legacy_preset:
+    description: Compatibility input for older workflows
+    required: false
+outputs:
+  build_profile:
+    description: Resolved build profile name
+    value: ${{ steps.resolve.outputs.build_profile }}
+  github_ci_name:
+    description: Stable GitHub CI name
+    value: ${{ steps.resolve.outputs.github_ci_name }}
+  snapshot:
+    description: Path to the profile module in runner temp
+    value: ${{ steps.resolve.outputs.snapshot }}
+runs:
+  using: composite
+  steps:
+    - name: Snapshot and read build profile
+      id: resolve
+      shell: python3 -I {0}
+      env:
+        BUILD_PROFILE: ${{ inputs.build_profile }}
+        LEGACY_PRESET: ${{ inputs.legacy_preset }}
+      run: |
+        import os
+        import runpy
+        import shutil
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        name = os.environ["BUILD_PROFILE"]
+        legacy_preset = os.environ.get("LEGACY_PRESET", "")
+        if not name and not legacy_preset:
+            raise SystemExit("build_profile is required")
+
+        profile_path = Path("ydb/ci/build_profiles/build_profiles.py")
+        workflow_sha = os.environ.get("GITHUB_WORKFLOW_SHA")
+        profile_content = None
+        if workflow_sha:
+            revision = f"{workflow_sha}^{{commit}}"
+            if subprocess.run(["git", "cat-file", "-e", revision], stderr=subprocess.DEVNULL).returncode:
+                subprocess.run(["git", "fetch", "--no-tags", "--depth=1", "origin", workflow_sha], check=True)
+
+            source = f"{workflow_sha}:{profile_path.as_posix()}"
+            if not subprocess.run(["git", "cat-file", "-e", source], stderr=subprocess.DEVNULL).returncode:
+                profile_content = subprocess.check_output(["git", "show", source])
+
+        # A workflow from before the rollout can use its admitted checkout.
+        if profile_content is None:
+            profile_content = profile_path.read_bytes()
+
+        profile_dir = Path(tempfile.mkdtemp(prefix="ydb-build-profile.", dir=os.environ["RUNNER_TEMP"]))
+        snapshot = profile_dir / "build_profiles.py"
+        try:
+            snapshot.write_bytes(profile_content)
+            profiles = runpy.run_path(str(snapshot))
+            if not name:
+                name = profiles["profile_for_preset"](legacy_preset)
+            profile = profiles["get_profile"](name)
+            if profile is None:
+                raise ValueError(f"Unknown build profile: {name}")
+            github_ci_name = profile["github_ci_name"]
+            with open(os.environ["GITHUB_OUTPUT"], "a") as output_file:
+                output_file.write(f"snapshot={snapshot}\nbuild_profile={name}\ngithub_ci_name={github_ci_name}\n")
+        except BaseException:
+            shutil.rmtree(profile_dir)
+            raise

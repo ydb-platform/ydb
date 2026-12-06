@@ -16,9 +16,9 @@ inputs:
   folder_prefix:
     required: false
     description: "folder prefix"
-  build_preset:
+  github_ci_name:
     required: false
-    description: "build preset like relwithdebinfo"
+    description: "Stable GitHub CI name, for example relwithdebinfo"
 runs:
   using: "composite"
   steps:
@@ -48,23 +48,23 @@ runs:
 
     - name: export s3 path variables
       shell: bash
-      if: inputs.build_preset
+      if: inputs.github_ci_name
+      env:
+        GITHUB_CI_NAME: ${{ inputs.github_ci_name }}
       run: |
         folder="${{ runner.arch == 'X64' && 'x86-64' || runner.arch == 'ARM64' && 'arm64' || 'unknown' }}"
         
-        BUILD_PRESET="${{ inputs.build_preset }}"
-        
-        case "$BUILD_PRESET" in
+        case "$GITHUB_CI_NAME" in
           relwithdebinfo)
             ;;
           debug)
             folder+="-debug"
             ;;
           release*)
-            folder+="-${BUILD_PRESET/release-/}"
+            folder+="-${GITHUB_CI_NAME/release-/}"
             ;;
           *)
-            echo "Invalid preset: ${{ inputs.build_preset }}"
+            echo "Invalid GitHub CI name: $GITHUB_CI_NAME"
             exit 1
             ;;
         esac

@@ -82,7 +82,6 @@ runs:
       id: ya
       shell: bash
       env:
-        BUILD_PRESET: profile
         SUITE: ${{ inputs.suite }}
         REGEXP: ${{ steps.suite.outputs.regexp }}
         EXCL: ${{ steps.suite.outputs.exclude_regexp }}

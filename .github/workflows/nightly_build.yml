@@ -37,17 +37,23 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Temporary: relw + release.
-        build_preset: ["release", "relwithdebinfo"]
         branch: ${{ fromJSON(needs.determine_branches.outputs.branches) }}
-    runs-on: [ self-hosted, auto-provisioned, "${{ format('build-preset-{0}', matrix.build_preset) }}" ]
-    name: Build and test ${{ matrix.build_preset }} on ${{ matrix.branch }}
+    runs-on: [ self-hosted, auto-provisioned, build-preset-release ]
+    name: Build release on ${{ matrix.branch }}
     steps:
     - name: Checkout
       uses: actions/checkout@v5
       with:
         ref: ${{ matrix.branch }}
         fetch-depth: 2
+    - name: Load build CI from the workflow revision
+      shell: bash
+      run: |
+        if ! git cat-file -e "$GITHUB_WORKFLOW_SHA^{commit}" 2>/dev/null; then
+          git fetch --no-tags --depth=1 origin "$GITHUB_WORKFLOW_SHA"
+        fi
+        git restore --source="$GITHUB_WORKFLOW_SHA" --worktree -- .github/actions .github/scripts
+
     - name: Setup ydb access
       uses: ./.github/actions/setup_ci_ydb_service_account_key_file_credentials
       with:
@@ -56,7 +62,6 @@ jobs:
     - name: Build and test
       uses: ./.github/actions/build_and_test_ya
       with:
-        build_preset: ${{ matrix.build_preset }}
         build_profile: release
         build_target: "ydb/apps/ydbd ydb/tests/library/compatibility/configs/dump"
         increment: false
@@ -78,10 +83,18 @@ jobs:
     
     - name: sync results to s3 and publish links
       shell: bash
+      env:
+        NIGHTLY_BRANCH: ${{ matrix.branch }}
       run: |
-        set -x
-        s3cmd sync --follow-symlinks --acl-public --no-progress --stats --no-check-md5 --force "ydb/apps/ydbd/ydbd" "s3://ydb-builds/${{ matrix.branch }}/${{ matrix.build_preset }}/ydbd" -d
-        if [ -e ydb/tests/library/compatibility/configs/dump/config-meta.json ]; then
-          s3cmd sync --follow-symlinks --acl-public --no-progress --stats --check-md5 "ydb/tests/library/compatibility/configs/dump/config-meta.json" "s3://ydb-builds/${{ matrix.branch }}/${{ matrix.build_preset }}/config-meta.json" -d
-          echo 'Config dump uploaded to [storage](${{ vars.AWS_ENDPOINT }}/ydb-builds/${{ matrix.branch }}/${{ matrix.build_preset }}/config-meta.json).' >> $GITHUB_STEP_SUMMARY
-        fi
+        set -ex
+        for destination in release relwithdebinfo; do
+          prefix="ydb-builds/$NIGHTLY_BRANCH/$destination"
+          s3cmd sync --follow-symlinks --acl-public --no-progress --stats --no-check-md5 --force \
+            ydb/apps/ydbd/ydbd "s3://$prefix/ydbd" -d
+          config_dump=ydb/tests/library/compatibility/configs/dump/config-meta.json
+          if [[ -e "$config_dump" ]]; then
+            s3cmd sync --follow-symlinks --acl-public --no-progress --stats --check-md5 \
+              "$config_dump" "s3://$prefix/config-meta.json" -d
+            echo "Config dump uploaded to [storage](${{ vars.AWS_ENDPOINT }}/$prefix/config-meta.json)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+        done

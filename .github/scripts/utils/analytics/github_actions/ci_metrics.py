@@ -145,7 +145,7 @@ def github_env_defaults() -> Dict[str, Any]:
             or os.environ.get("GITHUB_REF_NAME")
             or None
         ),
-        "build_preset": os.environ.get("BUILD_PRESET") or None,
+        "build_preset": os.environ.get("GITHUB_CI_NAME") or os.environ.get("BUILD_PRESET") or None,
         "pr_number": _as_uint(os.environ.get("PR_NUMBER")) or _event_pr_number(event),
         "commit": (
             os.environ.get("ORIGINAL_HEAD")

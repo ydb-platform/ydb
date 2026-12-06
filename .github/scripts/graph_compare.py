@@ -17,7 +17,7 @@ profile_dir = Path(__file__).resolve().parents[2] / "ydb/ci/build_profiles"
 if snapshot := os.environ.get("YDB_BUILD_PROFILE_SNAPSHOT"):
     profile_dir = Path(snapshot).parent
 sys.path.insert(0, str(profile_dir))
-from build_profiles import PROFILE_PATH, profile_for_preset, resolve_build
+from build_profiles import PROFILE_PATH, resolve_build
 
 
 def exec(command: List[str]):
@@ -40,8 +40,6 @@ def main(
 ) -> None:
     command = shlex.split(ya_make_command)
     ya = command[0]
-    build_profile = profile_for_preset(build_profile) if build_profile else None
-
     def graph_command():
         if not build_profile:
             return command

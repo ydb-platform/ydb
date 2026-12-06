@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import runpy
 import sys
 import traceback
 from enum import Enum
@@ -18,10 +19,6 @@ from error_type_utils import (
     is_xfailed_issue,
     source_has_tag,
 )
-
-_PROFILE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../../ydb/ci/build_profiles'))
-sys.path.insert(0, _PROFILE_DIR)
-from build_profiles import reproduction_args  # noqa: E402
 
 _ANALYTICS_DIR = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'analytics'))
 if _ANALYTICS_DIR not in sys.path:
@@ -436,7 +433,10 @@ def render_testlist_html(rows, fn, build_preset, branch, pr_number=None, workflo
         with open(effective_args_file) as stream:
             build_preset_params = stream.read().rstrip("\n")
     else:
-        build_preset_params = reproduction_args(build_preset)
+        profile_module = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../../ydb/ci/build_profiles/build_profiles.py'))
+        build_preset_params = ""
+        if os.path.isfile(profile_module):
+            build_preset_params = runpy.run_path(profile_module)["reproduction_args"](build_preset)
 
     # Get GitHub server URL and repository from environment
     github_server_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com")

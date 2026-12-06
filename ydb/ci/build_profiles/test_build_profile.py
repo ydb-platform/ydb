@@ -12,7 +12,7 @@ class BuildProfilesTest(unittest.TestCase):
         self.path = Path(self.tmp.name) / 'build_profiles.py'
 
     def test_fallback_for_missing_file_or_name(self):
-        expected = list(build_profiles.get_profile('ci-tests'))
+        expected = list(build_profiles.get_profile('ci-tests')['args'])
         self.assertEqual(build_profiles.resolve_build('ci-tests', source_path=self.path)['args'], expected)
         self.path.write_text('def get_profile(name): return None')
         self.assertEqual(build_profiles.resolve_build('ci-tests', source_path=self.path)['args'], expected)
@@ -99,7 +99,7 @@ class BuildProfilesTest(unittest.TestCase):
                 output = Path(self.tmp.name) / name
                 build_profiles.main([name, "--ci-only", "--output-dir", str(output), "--", "-DCFLAGS=-a -b"])
                 self.assertEqual((output / 'args').read_text().splitlines(),
-                                 list(build_profiles.get_profile(name)) + ['-DCFLAGS=-a -b'])
+                                 list(build_profiles.get_profile(name)['args']) + ['-DCFLAGS=-a -b'])
 
 
 if __name__ == '__main__':

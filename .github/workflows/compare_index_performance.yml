@@ -15,13 +15,13 @@ on:
         description: 'Number of iterations per workload (median reported)'
         required: false
         default: '10'
-      build_preset:
-        description: 'Build preset (must match S3 prebuilt binary)'
+      build_profile:
+        description: 'Build profile for the comparison'
         required: false
         type: choice
         options:
           - release
-          - relwithdebinfo
+          - ci-tests
         default: release
       ref:
         description: 'S3 ref to compare against (e.g. main, stable-26-1-1)'
@@ -110,9 +110,29 @@ on:
         default: ''
 
 jobs:
+  resolve_profile:
+    name: Resolve comparison runner
+    runs-on: ubuntu-latest
+    outputs:
+      github_ci_name: ${{ steps.profile.outputs.github_ci_name }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.workflow_sha }}
+          sparse-checkout: |
+            .github/actions/resolve_build_profile
+            ydb/ci/build_profiles
+          persist-credentials: false
+      - name: Read profile metadata
+        id: profile
+        uses: ./.github/actions/resolve_build_profile
+        with:
+          build_profile: ${{ inputs.build_profile || 'release' }}
+
   compare:
+    needs: resolve_profile
     name: Compare performance (${{ inputs.ref || 'main' }} vs ${{ inputs.pull_number && format('PR {0}', inputs.pull_number) || 'current' }})
-    runs-on: [ self-hosted, auto-provisioned, "build-preset-${{ inputs.build_preset || 'release' }}" ]
+    runs-on: [ self-hosted, auto-provisioned, "build-preset-${{ needs.resolve_profile.outputs.github_ci_name }}" ]
     timeout-minutes: 1200
     steps:
       - name: Resolve checkout ref
@@ -154,16 +174,18 @@ jobs:
 
       - name: Resolve shared comparison profile
         env:
-          INPUT_BUILD_PRESET: ${{ inputs.build_preset || 'release' }}
+          INPUT_BUILD_PROFILE: ${{ inputs.build_profile || 'release' }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           PROFILE_DIR=$(mktemp -d "$RUNNER_TEMP/comparison-profile.XXXXXX")
           PROFILE_HELPER="$PROFILE_DIR/build_profiles.py"
-          PROFILE_PATH=ydb/ci/build_profiles/build_profiles.py
-          if ! git cat-file -e "$GITHUB_WORKFLOW_SHA^{commit}" 2>/dev/null; then
-            git fetch --no-tags --depth=1 origin "$GITHUB_WORKFLOW_SHA"
-          fi
-          git show "$GITHUB_WORKFLOW_SHA:$PROFILE_PATH" > "$PROFILE_HELPER"
-          python3 "$PROFILE_HELPER" --preset "$INPUT_BUILD_PRESET" --output-dir "$PROFILE_DIR"
+          # Read the fallback module from CI even when the measured checkout predates it.
+          curl --retry 5 --retry-all-errors --fail --silent --show-error \
+            -H "Authorization: Bearer $GITHUB_TOKEN" \
+            -H "Accept: application/vnd.github.raw+json" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/ydb/ci/build_profiles/build_profiles.py?ref=$GITHUB_WORKFLOW_SHA" \
+            --output "$PROFILE_HELPER"
+          python3 "$PROFILE_HELPER" "$INPUT_BUILD_PROFILE" --output-dir "$PROFILE_DIR"
           echo "COMPARISON_PROFILE_DIR=$PROFILE_DIR" >> "$GITHUB_ENV"
 
       - name: Build baseline ydbd
@@ -171,7 +193,6 @@ jobs:
         if: ${{ inputs.build_baseline != 'false' }}
         env:
           BASELINE_SHA: ${{ steps.resolve-ref.outputs.baseline_sha }}
-          INPUT_BUILD_PRESET: ${{ inputs.build_preset || 'release' }}
         run: |
           # Self-hosted runners reuse the workspace, so a ../baseline worktree
           # (and its .git/worktrees admin entry) may linger from a prior run and
@@ -192,7 +213,7 @@ jobs:
       - name: Run performance comparison
         env:
           INPUT_DURATION: ${{ inputs.duration || '100' }}
-          INPUT_BUILD_PRESET: ${{ inputs.build_preset || 'release' }}
+          GITHUB_CI_NAME: ${{ needs.resolve_profile.outputs.github_ci_name }}
           INPUT_REF: ${{ inputs.ref || 'main' }}
           INPUT_WORKLOAD: ${{ inputs.workload || 'all' }}
           INPUT_INDEX_TYPE: ${{ inputs.index_type || '' }}
@@ -246,7 +267,7 @@ jobs:
           ./ya make "${PROFILE_ARGS[@]}" -tA --test-disable-timeout \
             ydb/tests/stress/compare_index_performance/tests \
             --test-param compare_duration="$INPUT_DURATION" \
-            --test-param compare_build_preset="$INPUT_BUILD_PRESET" \
+            --test-param compare_build_preset="$GITHUB_CI_NAME" \
             --test-param compare_ref="$INPUT_REF" \
             --test-param compare_targets="$INPUT_TARGETS" \
             --test-param compare_workload="$INPUT_WORKLOAD" \
@@ -290,7 +311,6 @@ jobs:
         if: always() && inputs.pull_number != ''
         env:
           PR_NUMBER: ${{ inputs.pull_number }}
-          BUILD_PRESET: ${{ inputs.build_preset || 'release' }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           pip install PyGithub

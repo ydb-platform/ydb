@@ -22,11 +22,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix: 
-        build_preset: ["relwithdebinfo", "release-asan", "release-tsan", "release-msan"]
+        build_profile: ["ci-tests", "ci-tests-asan", "ci-tests-tsan", "ci-tests-msan"]
     with:
       test_targets: ydb/tests/stress/
       branches: ${{ inputs.pull_request_input && format('pull/{0}', inputs.pull_request_input) || (startsWith(inputs.use_default_branches, 'false') && github.ref_name || '') }}
       branches_config_path: '.github/config/stable_tests_branches.json'
-      build_preset: ${{ matrix.build_preset }}
+      build_profile: ${{ matrix.build_profile }}
       additional_ya_make_args: '--test-param stress_default_duration=180 --test-param stress_default_erasure=MIRROR_3_DC'
       test_threads: '10'

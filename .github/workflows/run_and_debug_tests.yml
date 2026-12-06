@@ -8,11 +8,11 @@ on:
         required: false
         type: string
         default: 'ydb/tests/olap/'
-      build_preset:
-        description: 'Build preset types (comma-separated: "relwithdebinfo, release-asan" or single: "relwithdebinfo")'
+      build_profile:
+        description: 'Build profiles (comma-separated: "ci-tests, ci-tests-asan" or single: "ci-tests")'
         required: false
         type: string
-        default: 'relwithdebinfo, release-asan'
+        default: 'ci-tests, ci-tests-asan'
       branches:
         description: 'Branches to test (comma-separated: "main, stable-25-3" or JSON array: ["main", "stable-25-3"], empty = use branches_config_path)'
         required: false
@@ -29,7 +29,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       branches_json: ${{ steps.format-branches.outputs.branches_json }}
-      build_preset_array: ${{ steps.format-build-preset.outputs.build_preset_array }}
+      build_profile_array: ${{ steps.format-build-profile.outputs.build_profile_array }}
     steps:
       - name: Format branches
         id: format-branches
@@ -61,36 +61,36 @@ jobs:
             echo "Converted '${{ inputs.branches }}' to $JSON_BRANCHES"
           fi
 
-      - name: Format build presets
-        id: format-build-preset
+      - name: Format build profiles
+        id: format-build-profile
         run: |
-          BUILD_PRESET_INPUT="${{ inputs.build_preset }}"
-          if [ -z "$BUILD_PRESET_INPUT" ]; then
-            BUILD_PRESET_INPUT="relwithdebinfo"
+          BUILD_PROFILE_INPUT="${{ inputs.build_profile }}"
+          if [ -z "$BUILD_PROFILE_INPUT" ]; then
+            BUILD_PROFILE_INPUT="ci-tests"
           fi
           
           # Check if already JSON array
-          if [[ "$BUILD_PRESET_INPUT" == \[* ]]; then
-            echo "build_preset_array=$BUILD_PRESET_INPUT" >> $GITHUB_OUTPUT
+          if [[ "$BUILD_PROFILE_INPUT" == \[* ]]; then
+            echo "build_profile_array=$BUILD_PROFILE_INPUT" >> $GITHUB_OUTPUT
           else
-            # Comma-separated format: "relwithdebinfo, release-asan" -> ["relwithdebinfo", "release-asan"]
-            IFS=',' read -ra PRESETS <<< "$BUILD_PRESET_INPUT"
-            JSON_PRESETS="["
+            # Comma-separated format: "ci-tests, ci-tests-asan" -> ["ci-tests", "ci-tests-asan"]
+            IFS=',' read -ra PROFILES <<< "$BUILD_PROFILE_INPUT"
+            JSON_PROFILES="["
             FIRST=true
-            for preset in "${PRESETS[@]}"; do
-              preset=$(echo "$preset" | xargs)  # trim whitespace
-              if [ -n "$preset" ]; then
+            for profile in "${PROFILES[@]}"; do
+              profile=$(echo "$profile" | xargs)  # trim whitespace
+              if [ -n "$profile" ]; then
                 if [ "$FIRST" = true ]; then
                   FIRST=false
                 else
-                  JSON_PRESETS+=", "
+                  JSON_PROFILES+=", "
                 fi
-                JSON_PRESETS+="\"$preset\""
+                JSON_PROFILES+="\"$profile\""
               fi
             done
-            JSON_PRESETS+="]"
-            echo "build_preset_array=$JSON_PRESETS" >> $GITHUB_OUTPUT
-            echo "Converted '$BUILD_PRESET_INPUT' to $JSON_PRESETS"
+            JSON_PROFILES+="]"
+            echo "build_profile_array=$JSON_PROFILES" >> $GITHUB_OUTPUT
+            echo "Converted '$BUILD_PROFILE_INPUT' to $JSON_PROFILES"
           fi
 
   main:
@@ -101,11 +101,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        build_preset: ${{ fromJson(needs.prepare.outputs.build_preset_array) }}
+        build_profile: ${{ fromJson(needs.prepare.outputs.build_profile_array) }}
     with:
       test_targets: ${{ inputs.test_targets }}
       test_size: small,medium
-      build_preset: ${{ matrix.build_preset }}
+      build_profile: ${{ matrix.build_profile }}
       branches: ${{ needs.prepare.outputs.branches_json || '' }}
       branches_config_path: ${{ inputs.use_branches_config && '.github/config/stable_tests_branches.json' || '' }}
 

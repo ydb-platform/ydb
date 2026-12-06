@@ -1,73 +1,115 @@
 """Translate a named build profile to an argument vector for ya make."""
 
+from __future__ import annotations
+
 import argparse
 import logging
 import runpy
 import shlex
 import sys
 from pathlib import Path
+from typing import Sequence, TypedDict
 
 PROFILE_PATH = Path("ydb/ci/build_profiles/build_profiles.py")
 
-# Each tuple item is one argument to ya make.
-_PROFILES = {
-    'release': (
-        '--build=release',
-        '--thinlto',
-        '-DDEBUGINFO_LINES_ONLY=yes',
-        '-DHARDENING=yes',
-        '-DCFLAGS=-fno-omit-frame-pointer -fdebug-info-for-profiling -Wno-unknown-argument',
-    ),
-    'ci-tests': (
-        '--build=relwithdebinfo',
-        '-DDEBUGINFO_LINES_ONLY=yes',
-        '-DHARDENING=yes',
-        '-DCFLAGS=-fno-omit-frame-pointer -fdebug-info-for-profiling -Wno-unknown-argument',
-    ),
-    'ci-tests-asan': (
-        '--build=release',
-        '--sanitize=address',
-        '-DDEBUGINFO_LINES_ONLY=yes',
-        '-DHARDENING=yes',
-        '-DCFLAGS=-fno-omit-frame-pointer -fdebug-info-for-profiling -Wno-unknown-argument',
-    ),
-    'ci-tests-tsan': (
-        '--build=release',
-        '--sanitize=thread',
-        '-DDEBUGINFO_LINES_ONLY=yes',
-        '-DHARDENING=yes',
-        '-DCFLAGS=-fno-omit-frame-pointer -fdebug-info-for-profiling -Wno-unknown-argument',
-    ),
-    'ci-tests-msan': (
-        '--build=release',
-        '--sanitize=memory',
-        '-DDEBUGINFO_LINES_ONLY=yes',
-        '-DHARDENING=yes',
-        '-DCFLAGS=-fno-omit-frame-pointer -fdebug-info-for-profiling -Wno-unknown-argument',
-    ),
-    'dev-cache-warm-relwithdebinfo': ('--build=relwithdebinfo',),
-    'dev-cache-warm-debug': ('--build=debug',),
+class BuildProfile(TypedDict):
+    args: tuple[str, ...]
+    github_ci_name: str
+
+
+# Keep these as literals so Arcadia can read profiles from PRs without importing them.
+_PROFILES: dict[str, BuildProfile] = {
+    'release': {
+        "github_ci_name": 'release',
+        "args": (
+            '--build=release',
+            '--thinlto',
+            '-DDEBUGINFO_LINES_ONLY=yes',
+            '-DHARDENING=yes',
+            '-DCFLAGS=-fno-omit-frame-pointer -fdebug-info-for-profiling -Wno-unknown-argument',
+        ),
+    },
+    'ci-tests': {
+        "github_ci_name": 'relwithdebinfo',
+        "args": (
+            '--build=relwithdebinfo',
+            '-DDEBUGINFO_LINES_ONLY=yes',
+            '-DHARDENING=yes',
+            '-DCFLAGS=-fno-omit-frame-pointer -fdebug-info-for-profiling -Wno-unknown-argument',
+        ),
+    },
+    'ci-tests-asan': {
+        "github_ci_name": 'release-asan',
+        "args": (
+            '--build=release',
+            '--sanitize=address',
+            '-DDEBUGINFO_LINES_ONLY=yes',
+            '-DHARDENING=yes',
+            '-DCFLAGS=-fno-omit-frame-pointer -fdebug-info-for-profiling -Wno-unknown-argument',
+        ),
+    },
+    'ci-tests-tsan': {
+        "github_ci_name": 'release-tsan',
+        "args": (
+            '--build=release',
+            '--sanitize=thread',
+            '-DDEBUGINFO_LINES_ONLY=yes',
+            '-DHARDENING=yes',
+            '-DCFLAGS=-fno-omit-frame-pointer -fdebug-info-for-profiling -Wno-unknown-argument',
+        ),
+    },
+    'ci-tests-msan': {
+        "github_ci_name": 'release-msan',
+        "args": (
+            '--build=release',
+            '--sanitize=memory',
+            '-DDEBUGINFO_LINES_ONLY=yes',
+            '-DHARDENING=yes',
+            '-DCFLAGS=-fno-omit-frame-pointer -fdebug-info-for-profiling -Wno-unknown-argument',
+        ),
+    },
+    'dev-cache-warm-relwithdebinfo': {
+        "github_ci_name": 'relwithdebinfo',
+        "args": ('--build=relwithdebinfo',),
+    },
+    'dev-cache-warm-debug': {
+        "github_ci_name": 'debug',
+        "args": ('--build=debug',),
+    },
 }
 
 
-def list_profiles():
+def list_profiles() -> tuple[str, ...]:
     return tuple(_PROFILES)
 
 
-def get_profile(name):
-    """Return profile arguments, or None if this revision has no such profile."""
+def get_profile(name: str) -> BuildProfile | None:
+    """Return the complete profile, or None if this revision has no such profile."""
     return _PROFILES.get(name)
 
 
-def resolve_build(name, *, source_path=None, extra_args=()):
-    profile_args = None
+class ResolvedBuild(TypedDict):
+    args: list[str]
+    sanitize: str
+    reproduction_args: str
+
+
+def resolve_build(
+    name: str,
+    *,
+    source_path: str | Path | None = None,
+    extra_args: Sequence[str] = (),
+) -> ResolvedBuild:
+    profile: BuildProfile | Sequence[str] | None = None
     if source_path is not None and Path(source_path).is_file():
         source = runpy.run_path(str(source_path))
-        profile_args = source["get_profile"](name)
-    if profile_args is None:
-        profile_args = get_profile(name)
-    if profile_args is None:
+        profile = source["get_profile"](name)
+    if profile is None:
+        profile = get_profile(name)
+    if profile is None:
         raise ValueError(f"Unknown build profile: {name}")
+    # Older revisions return the argument tuple directly.
+    profile_args = profile["args"] if isinstance(profile, dict) else profile
     if not isinstance(profile_args, (tuple, list)) or not profile_args or any(
         not isinstance(arg, str) or not arg or any(c in arg for c in "\n\r\0") for arg in profile_args
     ):
@@ -86,7 +128,7 @@ def resolve_build(name, *, source_path=None, extra_args=()):
     }
 
 
-def profile_for_preset(preset):
+def profile_for_preset(preset: str) -> str:
     return {
         "relwithdebinfo": "ci-tests",
         "release-asan": "ci-tests-asan",
@@ -97,7 +139,7 @@ def profile_for_preset(preset):
     }.get(preset, preset)
 
 
-def portable_reproduction_args(args, profile_args=()):
+def portable_reproduction_args(args: Sequence[str], profile_args: Sequence[str] = ()) -> str:
     # Reports are public: never copy arbitrary test environments or credentials.
     # Preserve only compiler options understood by the shared profiles.
     value_options = {"--build", "--sanitize"}
@@ -128,7 +170,7 @@ def portable_reproduction_args(args, profile_args=()):
     return shlex.join([*profile_args, *result])
 
 
-def reproduction_args(name):
+def reproduction_args(name: str) -> str:
     # A missing/invalid profile must not hide the test results themselves.
     try:
         return resolve_build(profile_for_preset(name), source_path=PROFILE_PATH)["reproduction_args"]
@@ -137,23 +179,23 @@ def reproduction_args(name):
         return ""
 
 
-def main(argv=None):
+def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("profile")
     parser.add_argument("--output-dir", required=True)
-    parser.add_argument("--preset", action="store_true", help="Resolve a CI preset name")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--source", type=Path, default=PROFILE_PATH)
     source.add_argument("--ci-only", action="store_true")
     argv = list(sys.argv[1:] if argv is None else argv)
-    extra_args = []
+    extra_args: list[str] = []
     if "--" in argv:
         separator = argv.index("--")
         argv, extra_args = argv[:separator], argv[separator + 1:]
     options = parser.parse_args(argv)
     try:
-        name = profile_for_preset(options.profile) if options.preset else options.profile
-        profile = resolve_build(name, source_path=None if options.ci_only else options.source, extra_args=extra_args)
+        profile = resolve_build(
+            options.profile, source_path=None if options.ci_only else options.source, extra_args=extra_args
+        )
         if any(any(c in arg for c in "\n\r\0") for arg in profile["args"]):
             raise ValueError("Build arguments must fit on one line each")
     except (ValueError, OSError, SyntaxError, KeyError, TypeError) as error:

@@ -8,16 +8,23 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        build_preset: ["debug", "relwithdebinfo"]
-        branch: ["main"]
+        build_profile: [dev-cache-warm-debug, dev-cache-warm-relwithdebinfo]
     runs-on: [ self-hosted, auto-provisioned, build-preset-relwithdebinfo ]
-    name: Build and test ${{ matrix.build_preset }} on ${{ matrix.branch }}
+    name: Warm cache with ${{ matrix.build_profile }} on main
     steps:
     - name: Checkout
       uses: actions/checkout@v5
       with:
-        ref: ${{ matrix.branch }}
+        ref: main
         fetch-depth: 2
+    - name: Load build CI from the workflow revision
+      shell: bash
+      run: |
+        if ! git cat-file -e "$GITHUB_WORKFLOW_SHA^{commit}" 2>/dev/null; then
+          git fetch --no-tags --depth=1 origin "$GITHUB_WORKFLOW_SHA"
+        fi
+        git restore --source="$GITHUB_WORKFLOW_SHA" --worktree -- .github/actions .github/scripts
+
     - name: Setup ydb access
       uses: ./.github/actions/setup_ci_ydb_service_account_key_file_credentials
       with:
@@ -26,8 +33,7 @@ jobs:
     - name: Build and test
       uses: ./.github/actions/build_and_test_ya
       with:
-        build_preset: ${{ matrix.build_preset }}
-        build_profile: dev-cache-warm-${{ matrix.build_preset }}
+        build_profile: ${{ matrix.build_profile }}
         build_target: "ydb/"
         increment: false
         run_tests: false

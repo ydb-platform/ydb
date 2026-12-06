@@ -59,40 +59,27 @@ const TEndpointKey& TKqpSessionCommon::GetEndpointKey() const {
 // Can be called from interceptor, need lock
 bool TKqpSessionCommon::MarkBroken() {
     std::lock_guard guard(Lock_);
-    const bool firstTerminal = CloseRequest_.load(std::memory_order_relaxed) == ECloseRequest::None && State_ != S_BROKEN;
+    const bool firstTerminal = !CloseRequested_ && State_ != EState::S_BROKEN;
     if (State_ == EState::S_ACTIVE) {
-        SetNeedUpdateActiveCounter(true);
+        NeedUpdateActiveCounter_ = true;
     }
     State_ = EState::S_BROKEN;
     return firstTerminal;
 }
 
 bool TKqpSessionCommon::MarkAsClosing() {
-    return RequestClose(false);
-}
-
-bool TKqpSessionCommon::IsAttachClosed() const {
-    return CloseRequest_.load(std::memory_order_relaxed) == ECloseRequest::AttachClosed;
-}
-
-bool TKqpSessionCommon::RequestClose(bool attachClosed) {
     std::lock_guard guard(Lock_);
-    const auto previous = CloseRequest_.load(std::memory_order_relaxed);
-    if (attachClosed) {
-        CloseRequest_.store(ECloseRequest::AttachClosed, std::memory_order_relaxed);
-    }
-    if (previous != ECloseRequest::None || State_ == S_BROKEN) {
+    if (CloseRequested_ || State_ == S_BROKEN) {
         return false;
     }
-    if (!attachClosed) {
-        CloseRequest_.store(ECloseRequest::Graceful, std::memory_order_relaxed);
-    }
-    // The pool owns idle sessions until it unlinks them.
+    CloseRequested_ = true;
+    // Idle sessions may already be selected for checkout. Leave their state
+    // intact, but remember shutdown even before the pool installs its handler.
     if (State_ == S_IDLE) {
         return true;
     }
     if (State_ == EState::S_ACTIVE) {
-        SetNeedUpdateActiveCounter(true);
+        NeedUpdateActiveCounter_ = true;
     }
 
     State_ = EState::S_CLOSING;
@@ -113,7 +100,7 @@ bool TKqpSessionCommon::TrySetPoolState(EState state) {
     Y_ASSERT(state == S_IDLE || state == S_ACTIVE);
     std::lock_guard guard(Lock_);
     if ((State_ != S_ACTIVE && State_ != S_IDLE) || IsOwnerRemoved()
-        || CloseRequest_.load(std::memory_order_relaxed) != ECloseRequest::None) {
+        || CloseRequested_) {
         return false;
     }
     State_ = state;

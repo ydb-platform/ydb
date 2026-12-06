@@ -9,10 +9,7 @@
 
 namespace NYdb::inline Dev {
 
-struct TRpcRequestSettings {
-    std::string TraceId;
-    std::string RequestType;
-    std::vector<std::pair<std::string, std::string>> Header;
+struct TRpcEndpointSettings {
     TEndpointKey PreferredEndpoint = {};
     std::shared_ptr<const TSessionNode> SessionNode;
     std::shared_ptr<TSessionNodeSnapshot> CreateSessionNodes;
@@ -21,7 +18,16 @@ struct TRpcRequestSettings {
         UsePreferredEndpointStrictly,   // Use only the preferred endpoint
         UseDiscoveryEndpoint            // Use single discovery endpoint
     } EndpointPolicy = TEndpointPolicy::UsePreferredEndpointOptionally;
-    bool SessionAttachClosed = false;
+
+    const char* GetSessionError() const {
+        return SessionNode && SessionNode->Removed.load() ? "Session owner is absent from discovery" : nullptr;
+    }
+};
+
+struct TRpcRequestSettings : TRpcEndpointSettings {
+    std::string TraceId;
+    std::string RequestType;
+    std::vector<std::pair<std::string, std::string>> Header;
     bool UseAuth = true;
     bool IncludeObservabilityInBuildInfo = false;
     bool DiscoveryLongPoll = false;
@@ -51,19 +57,17 @@ struct TRpcRequestSettings {
         return *this;
     }
 
-    const char* GetSessionError() const {
-        if (SessionAttachClosed) {
-            return "Session attach stream is closed";
-        }
-        return SessionNode && SessionNode->Removed.load() ? "Session node was removed from discovery" : nullptr;
+    template <class TSettings, class TSession>
+    static TRpcRequestSettings ForSession(const TSettings& settings, const TSession& session, const TEndpointKey& endpoint) {
+        auto rpc = Make(settings, endpoint);
+        rpc.SessionNode = session.GetOwnerNode();
+        rpc.TryUpdateDeadline(session.PropagatedDeadline_);
+        return rpc;
     }
 
-    template <class TSession>
-    TRpcRequestSettings WithSession(const TSession& session) && {
-        SessionAttachClosed = session.IsAttachClosed();
-        SessionNode = session.GetOwnerNode();
-        TryUpdateDeadline(session.PropagatedDeadline_);
-        return std::move(*this);
+    template <class TSettings, class TSession>
+    static TRpcRequestSettings ForSession(const TSettings& settings, const TSession& session) {
+        return ForSession(settings, session, session.GetEndpointKey());
     }
 };
 

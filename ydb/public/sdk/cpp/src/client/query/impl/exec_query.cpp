@@ -325,7 +325,7 @@ public:
     {
         const auto* impl = session ? &TSession::TImpl::Get(*session) : nullptr;
         auto rpcSettings = impl
-            ? TRpcRequestSettings::Make(settings, TEndpointKey(impl->GetEndpointKey().NodeId)).WithSession(*impl)
+            ? TRpcRequestSettings::ForSession(settings, *impl, TEndpointKey(impl->GetEndpointKey().NodeId))
             : TRpcRequestSettings::Make(settings);
 
         auto request = MakeRequest<Ydb::Query::ExecuteQueryRequest>();

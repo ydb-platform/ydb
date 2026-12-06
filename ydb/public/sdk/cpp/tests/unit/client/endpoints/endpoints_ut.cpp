@@ -173,9 +173,7 @@ Y_UNIT_TEST_SUITE(EndpointElector) {
         elector.GetEndpoint({}, false, &before);
         auto owner = elector.FindSessionOwner(before, {"proxy", 42});
         UNIT_ASSERT(owner);
-        auto unlisted = elector.FindSessionOwner(before, {"proxy", 99});
-        UNIT_ASSERT(unlisted);
-        UNIT_ASSERT_VALUES_EQUAL(unlisted->Id, 99);
+        UNIT_ASSERT(!elector.FindSessionOwner(before, {"proxy", 99}));
         TTestObj linked;
         UNIT_ASSERT(elector.LinkObjToEndpoint(TEndpointKey(42), &linked, nullptr));
         elector.SetNewState({{"second", 0, "", 42}, {"proxy", 0, "", 7}});
@@ -189,28 +187,11 @@ Y_UNIT_TEST_SUITE(EndpointElector) {
         elector.GetEndpoint({}, false, &after);
         UNIT_ASSERT(elector.FindSessionOwner(after, {"second", 42}) != owner);
         UNIT_ASSERT(!elector.FindSessionOwner(after, {"second", 42})->Removed.load());
-        UNIT_ASSERT(elector.FindSessionOwner(after, {"joined", 99}) == unlisted);
+        const auto joined = elector.FindSessionOwner(after, {"joined", 99});
+        UNIT_ASSERT(joined);
+        UNIT_ASSERT(!elector.FindSessionOwner(before, {"joined", 99}));
         elector.SetNewState({{"second", 0, "", 42}});
-        UNIT_ASSERT(unlisted->Removed.load());
-    }
-
-    Y_UNIT_TEST(ProxyReplyAfterUnlistedOwnerWasRemoved) {
-        TEndpointElectorSafe elector;
-        elector.SetNewState({{"proxy", 0, "", 7}});
-        TSessionNodeSnapshot before, after;
-        elector.GetEndpoint({}, false, &before);
-        elector.SetNewState({{"proxy", 0, "", 7}, {"node", 0, "", 99}});
-        elector.SetNewState({{"proxy", 0, "", 7}});
-        elector.GetEndpoint({}, false, &after);
-        UNIT_ASSERT(elector.FindSessionOwner(before, {"proxy", 99})->Removed.load());
-        const auto owner = elector.FindSessionOwner(after, {"proxy", 99});
-        UNIT_ASSERT(!owner->Removed.load());
-        elector.SetNewState({{"proxy", 0, "", 7}, {"node", 0, "", 99}});
-        elector.SetNewState({{"node", 0, "", 99}, {"proxy", 9, "", 7}});
-        UNIT_ASSERT(elector.FindSessionOwner(before, {"proxy", 99})->Removed.load());
-        UNIT_ASSERT(elector.FindSessionOwner(after, {"proxy", 99}) == owner);
-        elector.SetNewState({{"node", 0, "", 101}, {"proxy", 9, "", 7}});
-        UNIT_ASSERT(owner->Removed.load());
+        UNIT_ASSERT(joined->Removed.load());
     }
 
     Y_UNIT_TEST(ConcurrentSessionReplyUsesOwnerAtSelection) {
@@ -227,7 +208,7 @@ Y_UNIT_TEST_SUITE(EndpointElector) {
                 phase.arrive_and_wait();
                 auto owner = elector.FindSessionOwner(nodes, {"proxy", 2});
                 phase.arrive_and_wait();
-                allRetired &= owner && owner->Removed.load();
+                allRetired &= !owner || owner->Removed.load();
             }
             return allRetired;
         });
@@ -257,37 +238,32 @@ Y_UNIT_TEST_SUITE(EndpointElector) {
         UNIT_ASSERT(other->Removed.load());
     }
 
-    Y_UNIT_TEST(OverlappingCreatesResolveTheirOriginalOwners) {
+    Y_UNIT_TEST(UnlistedOwnerCannotUseALegacyProxyInMixedDiscovery) {
         TEndpointElectorSafe elector;
-        const auto capture = [&] {
-            TSessionNodeSnapshot snapshot;
-            elector.GetEndpoint({"proxy", 7}, true, &snapshot);
-            return snapshot;
-        };
-        std::weak_ptr<const TSessionNode> firstOwner;
-        {
-            elector.SetNewState({{"proxy", 0, "", 7}, {"legacy", 0}});
-            const auto before = capture();
-            elector.SetNewState({{"proxy", 0, "", 7}, {"legacy", 0}, {"node", 0, "", 99}});
-            const auto listed = capture();
-            const auto first = elector.FindSessionOwner(listed, {"proxy", 99});
-            UNIT_ASSERT(first);
-            firstOwner = first;
-            elector.SetNewState({{"proxy", 0, "", 7}, {"legacy", 0, "", 42}, {"node", 0, "", 100}});
-            const auto absent = capture();
-            elector.SetNewState({{"proxy", 0, "", 7}, {"legacy", 0, "", 7}, {"node", 0, "", 99}});
-            const auto current = capture();
-            UNIT_ASSERT(first->Removed.load());
-            UNIT_ASSERT(elector.FindSessionOwner(before, {"proxy", 99}) == first);
-            UNIT_ASSERT_VALUES_EQUAL(elector.FindSessionOwner(before, {"legacy", 99})->Id, 0);
-            UNIT_ASSERT(elector.FindSessionOwner(listed, {"legacy", 99}) == first);
-            UNIT_ASSERT(elector.FindSessionOwner(absent, {"legacy", 99}) == elector.FindSessionOwner(current, {"node", 99}));
-            UNIT_ASSERT(elector.FindSessionOwner(absent, {"legacy", 99}) != first);
-            UNIT_ASSERT_VALUES_EQUAL(elector.FindSessionOwner(absent, {"legacy", 0})->Id, 42);
-            UNIT_ASSERT(elector.FindSessionOwner(listed, {"proxy", 100})->Removed.load());
-        }
-        elector.SetNewState({{"proxy", 0, "", 7}, {"legacy", 0, "", 7}, {"node", 0, "", 99}});
-        UNIT_ASSERT(firstOwner.expired());
+        TSessionNodeSnapshot mixed, legacy;
+        elector.SetNewState({{"proxy", 0}, {"node", 0, "", 42}});
+        elector.GetEndpoint({}, false, &mixed);
+        UNIT_ASSERT(elector.FindSessionOwner(mixed, {"proxy", 42}));
+        UNIT_ASSERT(!elector.FindSessionOwner(mixed, {"proxy", 99}));
+        elector.SetNewState({{"proxy", 0}});
+        UNIT_ASSERT(!elector.FindSessionOwner(mixed, {"proxy", 42}));
+        elector.GetEndpoint({}, false, &legacy);
+        UNIT_ASSERT(elector.FindSessionOwner(legacy, {"proxy", 42}));
+    }
+
+    Y_UNIT_TEST(LateCallFailureDoesNotBanRediscoveredEndpoint) {
+        TEndpointElectorSafe elector;
+        std::stop_source first, second;
+        TEndpointRecord node("node", 0, "", 42);
+        node.EndpointStop = first.get_token();
+        elector.SetNewState({node});
+        elector.SetNewState({});
+        node.EndpointStop = second.get_token();
+        elector.SetNewState({node});
+        elector.PessimizeEndpoint("node", first.get_token());
+        UNIT_ASSERT(!elector.HasPessimizedEndpoints());
+        elector.PessimizeEndpoint("node", second.get_token());
+        UNIT_ASSERT(elector.HasPessimizedEndpoints());
     }
 
     Y_UNIT_TEST(Pessimization) {

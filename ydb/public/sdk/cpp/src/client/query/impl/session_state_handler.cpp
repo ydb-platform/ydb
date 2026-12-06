@@ -8,40 +8,40 @@ namespace NYdb::inline Dev::NQuery {
 
 EAttachStreamReadAction HandleAttachSessionState(
     const Ydb::Query::SessionState& state,
-    TKqpSessionCommon* session,
+    TSafeTSessionImplHolder& holder,
     const std::shared_ptr<ISessionClient>& client,
-    int grpcStatus, std::unique_lock<std::mutex> sessionGuard)
+    int grpcStatus)
 {
     using namespace NSessionPool::NSessionCloseCommands;
-    const bool attachClosed = grpcStatus != grpc::StatusCode::OK;
-    const auto* closeCommand = &SessionShutdown;
-    if (attachClosed) {
-        closeCommand = grpcStatus == grpc::StatusCode::OUT_OF_RANGE ? &AttachClosed : &TransportError;
-    } else if (state.has_node_shutdown()) {
-        closeCommand = &NodeShutdown;
-    } else if (!state.has_session_shutdown()) {
-        return EAttachStreamReadAction::Continue;
-    }
+    std::unique_lock guard(holder.Mutex);
+    auto* session = holder.Session;
     if (!session) {
         return EAttachStreamReadAction::Stop;
     }
+    const bool terminal = grpcStatus != grpc::StatusCode::OK;
+    if (terminal || state.has_session_shutdown() || state.has_node_shutdown()) {
+        const auto& shutdown = state.has_node_shutdown() ? NodeShutdown : SessionShutdown;
+        const auto& closeCommand = !terminal ? shutdown
+            : grpcStatus == grpc::StatusCode::OUT_OF_RANGE ? AttachClosed : TransportError;
+        const auto nodeId = &closeCommand == &NodeShutdown ? session->GetEndpointKey().GetNodeId() : 0;
+        bool recordClose = !terminal && session->MarkAsClosing() && session->IsOwnedBySessionPool();
+        auto idle = client ? session->TakeFromPoolOnClose() : nullptr;
+        guard.unlock();
 
-    const auto nodeId = closeCommand == &NodeShutdown ? session->GetEndpointKey().GetNodeId() : 0;
-    const bool recordClose = session->RequestClose(attachClosed) && session->IsOwnedBySessionPool();
-    auto idle = client ? session->TakeFromPoolOnClose() : nullptr;
-    sessionGuard.unlock();
+        if (nodeId != 0 && client) {
+            client->PessimizeNode(nodeId);
+        }
+        if (idle) {
+            recordClose |= terminal && idle->MarkBroken();
+            client->DeleteSession(idle.release());
+        }
+        if (recordClose && client) {
+            client->RecordSessionClosed(closeCommand.Reason);
+        }
+        return EAttachStreamReadAction::Stop;
+    }
 
-    const bool awaitClose = !attachClosed && !idle;
-    if (nodeId && client) {
-        client->PessimizeNode(nodeId);
-    }
-    if (idle) {
-        client->DeleteSession(idle.release());
-    }
-    if (recordClose && client) {
-        client->RecordSessionClosed(closeCommand->Reason);
-    }
-    return awaitClose ? EAttachStreamReadAction::AwaitClose : EAttachStreamReadAction::Stop;
+    return EAttachStreamReadAction::Continue;
 }
 
 }

@@ -133,19 +133,6 @@ void TTableClient::TImpl::ScheduleTaskUnsafe(std::function<void()>&& fn, TDeadli
 void TTableClient::TImpl::StartPeriodicSessionPoolTask() {
     DbDriverState_->EndpointPool.ObserveNodeRemoval(weak_from_this());
     // Session pool guarantees than client is alive during call callbacks
-    auto deletePredicate = [this](TKqpSessionCommon* s, size_t sessionsCount) {
-        const auto& sessionPoolSettings = Settings_.SessionPoolSettings_;
-        const auto spentTime = s->GetTimeToTouchFast() - s->GetTimeInPastFast();
-
-        if (spentTime >= sessionPoolSettings.CloseIdleThreshold_) {
-            if (sessionsCount > sessionPoolSettings.MinPoolSize_) {
-                return true;
-            }
-        }
-
-        return false;
-    };
-
     auto keepAliveCmd = [this](TKqpSessionCommon* s) {
         auto strongClient = shared_from_this();
         TSession session(
@@ -201,7 +188,7 @@ void TTableClient::TImpl::StartPeriodicSessionPoolTask() {
         SessionPool_.CreatePeriodicTask(
             weak,
             std::move(keepAliveCmd),
-            std::move(deletePredicate)
+            Settings_.SessionPoolSettings_.CloseIdleThreshold_
         ), NSessionPool::PERIODIC_ACTION_INTERVAL);
 }
 
@@ -333,49 +320,28 @@ void TTableClient::TImpl::StartPeriodicHostScanTask() {
 }
 
 TAsyncCreateSessionResult TTableClient::TImpl::GetSession(const TCreateSessionSettings& settings) {
-    class TTableClientGetSessionCtx : public NSessionPool::IGetSessionCtx {
+    class TTableClientGetSessionCtx : public NSessionPool::TGetSessionCtx<TImpl, TCreateSessionResult, TRpcRequestSettings> {
     public:
-        TTableClientGetSessionCtx(std::shared_ptr<TTableClient::TImpl> client,
-                                  const TCreateSessionSettings& createSessionSettings)
-            : Promise(NewPromise<TCreateSessionResult>())
-            , Client(std::move(client))
-            , CreateSessionSettings(createSessionSettings)
-            , RpcSettings(TRpcRequestSettings::Make(createSessionSettings))
+        TTableClientGetSessionCtx(std::shared_ptr<TImpl> client, const TCreateSessionSettings& settings)
+            : TGetSessionCtx(std::move(client), settings)
+            , CreateSessionSettings(settings)
         {
             RpcSettings.Header.push_back({NYdb::YDB_CLIENT_CAPABILITIES, NYdb::YDB_CLIENT_CAPABILITY_SESSION_BALANCER});
         }
 
-        TAsyncCreateSessionResult GetFuture() {
-            return Promise.GetFuture();
-        }
-
         void ReplyError(TStatus status) override {
-            TSession session(Client, "", "", false);
-            ScheduleReply(TCreateSessionResult(std::move(status), std::move(session)));
+            ScheduleReply(TCreateSessionResult(std::move(status), TSession(Client, "", "", false)));
         }
 
-        void ReplySessionToUser(TKqpSessionCommon* session) override {
-            TCreateSessionResult val(
-                TStatus(TPlainStatus()),
-                TSession(
-                    Client,
-                    std::shared_ptr<TSession::TImpl>(
-                        static_cast<TSession::TImpl*>(session),
-                        TSession::TImpl::GetSmartDeleter(Client)
-                    )
-                )
-            );
-
-            ScheduleReply(std::move(val));
+        void ReplySessionToUser(TKqpSessionCommon* impl) override {
+            auto session = TSession(Client, std::shared_ptr<TSession::TImpl>(
+                static_cast<TSession::TImpl*>(impl), TSession::TImpl::GetSmartDeleter(Client)));
+            ScheduleReply(TCreateSessionResult(TStatus(TPlainStatus()), std::move(session)));
         }
 
         void ReplyNewSession() override {
             const auto& sessionResult = Client->CreateSession(CreateSessionSettings, RpcSettings, false);
             sessionResult.Subscribe(TSession::TImpl::GetSessionInspector(Promise, Client, CreateSessionSettings, RpcSettings, 0, true));
-        }
-
-        TDeadline GetDeadline() const override {
-            return std::min(RpcSettings.Deadline, TDeadline::AfterDuration(NSessionPool::MAX_WAIT_SESSION_TIMEOUT));
         }
 
     private:
@@ -386,21 +352,10 @@ TAsyncCreateSessionResult TTableClient::TImpl::GetSession(const TCreateSessionSe
             }, TDeadline::Duration::zero());
         }
 
-        NThreading::TPromise<TCreateSessionResult> Promise;
-        std::shared_ptr<TTableClient::TImpl> Client;
         const TCreateSessionSettings CreateSessionSettings;
-        TRpcRequestSettings RpcSettings;
     };
 
-    auto self = shared_from_this();
-    auto ctx = std::make_unique<TTableClientGetSessionCtx>(self, settings);
-    auto future = ctx->GetFuture();
-    if (auto deadline = SessionPool_.GetSession(std::move(ctx))) {
-        Connections_->ScheduleDelayedTask([client = std::move(self)] {
-            client->SessionPool_.ClearOldWaiters();
-        }, *deadline);
-    }
-    return future;
+    return SessionPool_.GetSession<TTableClientGetSessionCtx>(shared_from_this(), settings, *Connections_);
 }
 
 i64 TTableClient::TImpl::GetActiveSessionCount() const {
@@ -445,7 +400,7 @@ TAsyncCreateSessionResult TTableClient::TImpl::CreateSession(const TCreateSessio
                 self->SessionPool_.RecordConnectionCreateTime(elapsedSec);
                 if (session.SessionImpl_->IsOwnerRemoved()) {
                     status.Status = EStatus::BAD_SESSION;
-                    status.Issues.AddIssue(NIssue::TIssue("Session node was removed from discovery"));
+                    status.Issues.AddIssue(NIssue::TIssue("Session owner is absent from discovery"));
                 }
             } else {
                 // We do not use SessionStatusInterception for CreateSession request
@@ -468,8 +423,7 @@ TAsyncCreateSessionResult TTableClient::TImpl::CreateSession(const TCreateSessio
 }
 
 TAsyncKeepAliveResult TTableClient::TImpl::KeepAlive(const TSession::TImpl* session, const TKeepAliveSettings& settings) {
-    auto rpcSettings = TRpcRequestSettings::Make(settings, session->GetEndpointKey())
-        .WithSession(*session);
+    auto rpcSettings = TRpcRequestSettings::ForSession(settings, *session);
 
     auto request = MakeOperationRequest<Ydb::Table::KeepAliveRequest>(settings);
     request.set_session_id(TStringType{session->GetId()});
@@ -540,8 +494,7 @@ TAsyncOperation TTableClient::TImpl::AlterTableLong(Ydb::Table::AlterTableReques
 
 TFuture<TStatus> TTableClient::TImpl::CopyTable(const TSession& session, const std::string& src, const std::string& dst, const TCopyTableSettings& settings)
 {
-    auto rpcSettings = TRpcRequestSettings::Make(settings)
-        .WithSession(*session.SessionImpl_);
+    auto rpcSettings = TRpcRequestSettings::ForSession(settings, *session.SessionImpl_, {});
 
     auto request = MakeOperationRequest<Ydb::Table::CopyTableRequest>(settings);
     request.set_session_id(TStringType{session.GetId()});
@@ -556,8 +509,7 @@ TFuture<TStatus> TTableClient::TImpl::CopyTable(const TSession& session, const s
 
 TFuture<TStatus> TTableClient::TImpl::CopyTables(const TSession& session, const std::vector<TCopyItem>& copyItems, const TCopyTablesSettings& settings)
 {
-    auto rpcSettings = TRpcRequestSettings::Make(settings)
-        .WithSession(*session.SessionImpl_);
+    auto rpcSettings = TRpcRequestSettings::ForSession(settings, *session.SessionImpl_, {});
 
     auto request = MakeOperationRequest<Ydb::Table::CopyTablesRequest>(settings);
     request.set_session_id(TStringType{session.GetId()});
@@ -577,8 +529,7 @@ TFuture<TStatus> TTableClient::TImpl::CopyTables(const TSession& session, const 
 
 TFuture<TStatus> TTableClient::TImpl::RenameTables(const TSession& session, const std::vector<TRenameItem>& renameItems, const TRenameTablesSettings& settings)
 {
-    auto rpcSettings = TRpcRequestSettings::Make(settings)
-        .WithSession(*session.SessionImpl_);
+    auto rpcSettings = TRpcRequestSettings::ForSession(settings, *session.SessionImpl_, {});
 
     auto request = MakeOperationRequest<Ydb::Table::RenameTablesRequest>(settings);
     request.set_session_id(TStringType{session.GetId()});
@@ -597,8 +548,7 @@ TFuture<TStatus> TTableClient::TImpl::RenameTables(const TSession& session, cons
 }
 
 TFuture<TStatus> TTableClient::TImpl::DropTable(const TSession& session, const std::string& path, const TDropTableSettings& settings) {
-    auto rpcSettings = TRpcRequestSettings::Make(settings)
-        .WithSession(*session.SessionImpl_);
+    auto rpcSettings = TRpcRequestSettings::ForSession(settings, *session.SessionImpl_, {});
 
     auto request = MakeOperationRequest<Ydb::Table::DropTableRequest>(settings);
     request.set_session_id(TStringType{session.GetId()});
@@ -611,8 +561,7 @@ TFuture<TStatus> TTableClient::TImpl::DropTable(const TSession& session, const s
 }
 
 TAsyncDescribeTableResult TTableClient::TImpl::DescribeTable(const TSession& session, const std::string& path, const TDescribeTableSettings& settings) {
-    auto rpcSettings = TRpcRequestSettings::Make(settings)
-        .WithSession(*session.SessionImpl_);
+    auto rpcSettings = TRpcRequestSettings::ForSession(settings, *session.SessionImpl_, {});
 
     auto request = MakeOperationRequest<Ydb::Table::DescribeTableRequest>(settings);
     request.set_session_id(TStringType{session.GetId()});
@@ -664,8 +613,7 @@ TAsyncDescribeTableResult TTableClient::TImpl::DescribeTable(const TSession& ses
 TAsyncDescribeExternalDataSourceResult TTableClient::TImpl::DescribeExternalDataSource(const TSession& session,
     const std::string& path, const TDescribeExternalDataSourceSettings& settings)
 {
-    auto rpcSettings = TRpcRequestSettings::Make(settings)
-        .WithSession(*session.SessionImpl_);
+    auto rpcSettings = TRpcRequestSettings::ForSession(settings, *session.SessionImpl_, {});
 
     auto request = MakeOperationRequest<Ydb::Table::DescribeExternalDataSourceRequest>(settings);
     request.set_path(path);
@@ -697,8 +645,7 @@ TAsyncDescribeExternalDataSourceResult TTableClient::TImpl::DescribeExternalData
 TAsyncDescribeExternalTableResult TTableClient::TImpl::DescribeExternalTable(const TSession& session,
     const std::string& path, const TDescribeExternalTableSettings& settings)
 {
-    auto rpcSettings = TRpcRequestSettings::Make(settings)
-        .WithSession(*session.SessionImpl_);
+    auto rpcSettings = TRpcRequestSettings::ForSession(settings, *session.SessionImpl_, {});
 
     auto request = MakeOperationRequest<Ydb::Table::DescribeExternalTableRequest>(settings);
     request.set_path(path);
@@ -728,8 +675,7 @@ TAsyncDescribeExternalTableResult TTableClient::TImpl::DescribeExternalTable(con
 }
 
 TAsyncDescribeSystemViewResult TTableClient::TImpl::DescribeSystemView(const TSession& session, const std::string& path, const TDescribeSystemViewSettings& settings) {
-    auto rpcSettings = TRpcRequestSettings::Make(settings)
-        .WithSession(*session.SessionImpl_);
+    auto rpcSettings = TRpcRequestSettings::ForSession(settings, *session.SessionImpl_, {});
 
     auto request = MakeOperationRequest<Ydb::Table::DescribeSystemViewRequest>(settings);
     request.set_path(path);
@@ -761,8 +707,7 @@ TAsyncDescribeSystemViewResult TTableClient::TImpl::DescribeSystemView(const TSe
 TAsyncPrepareQueryResult TTableClient::TImpl::PrepareDataQuery(const TSession& session, const std::string& query,
     const TPrepareDataQuerySettings& settings)
 {
-    auto rpcSettings = TRpcRequestSettings::Make(settings, session.SessionImpl_->GetEndpointKey())
-        .WithSession(*session.SessionImpl_);
+    auto rpcSettings = TRpcRequestSettings::ForSession(settings, *session.SessionImpl_);
 
     auto request = MakeOperationRequest<Ydb::Table::PrepareDataQueryRequest>(settings);
     request.set_session_id(TStringType{session.GetId()});
@@ -809,8 +754,7 @@ TAsyncPrepareQueryResult TTableClient::TImpl::PrepareDataQuery(const TSession& s
 TAsyncStatus TTableClient::TImpl::ExecuteSchemeQuery(const TSession& session, const std::string& query,
     const TExecSchemeQuerySettings& settings)
 {
-    auto rpcSettings = TRpcRequestSettings::Make(settings, session.SessionImpl_->GetEndpointKey())
-        .WithSession(*session.SessionImpl_);
+    auto rpcSettings = TRpcRequestSettings::ForSession(settings, *session.SessionImpl_);
 
     auto request = MakeOperationRequest<Ydb::Table::ExecuteSchemeQueryRequest>(settings);
     request.set_session_id(TStringType{session.GetId()});
@@ -834,8 +778,7 @@ TAsyncStatus TTableClient::TImpl::ExecuteSchemeQuery(const TSession& session, co
 TAsyncBeginTransactionResult TTableClient::TImpl::BeginTransaction(const TSession& session, const TTxSettings& txSettings,
     const TBeginTxSettings& settings)
 {
-    auto rpcSettings = TRpcRequestSettings::Make(settings, session.SessionImpl_->GetEndpointKey())
-        .WithSession(*session.SessionImpl_);
+    auto rpcSettings = TRpcRequestSettings::ForSession(settings, *session.SessionImpl_);
 
     auto request = MakeOperationRequest<Ydb::Table::BeginTransactionRequest>(settings);
     request.set_session_id(TStringType{session.GetId()});
@@ -875,8 +818,7 @@ TAsyncBeginTransactionResult TTableClient::TImpl::BeginTransaction(const TSessio
 TAsyncCommitTransactionResult TTableClient::TImpl::CommitTransaction(const TSession& session, const std::string& txId,
     const TCommitTxSettings& settings)
 {
-    auto rpcSettings = TRpcRequestSettings::Make(settings, session.SessionImpl_->GetEndpointKey())
-        .WithSession(*session.SessionImpl_);
+    auto rpcSettings = TRpcRequestSettings::ForSession(settings, *session.SessionImpl_);
 
     auto request = MakeOperationRequest<Ydb::Table::CommitTransactionRequest>(settings);
     request.set_session_id(TStringType{session.GetId()});
@@ -920,8 +862,7 @@ TAsyncCommitTransactionResult TTableClient::TImpl::CommitTransaction(const TSess
 TAsyncStatus TTableClient::TImpl::RollbackTransaction(const TSession& session, const std::string& txId,
     const TRollbackTxSettings& settings)
 {
-    auto rpcSettings = TRpcRequestSettings::Make(settings, session.SessionImpl_->GetEndpointKey())
-        .WithSession(*session.SessionImpl_);
+    auto rpcSettings = TRpcRequestSettings::ForSession(settings, *session.SessionImpl_);
 
     auto request = MakeOperationRequest<Ydb::Table::RollbackTransactionRequest>(settings);
     request.set_session_id(TStringType{session.GetId()});
@@ -946,8 +887,7 @@ TAsyncStatus TTableClient::TImpl::RollbackTransaction(const TSession& session, c
 TAsyncExplainDataQueryResult TTableClient::TImpl::ExplainDataQuery(const TSession& session, const std::string& query,
     const TExplainDataQuerySettings& settings)
 {
-    auto rpcSettings = TRpcRequestSettings::Make(settings, session.SessionImpl_->GetEndpointKey())
-        .WithSession(*session.SessionImpl_);
+    auto rpcSettings = TRpcRequestSettings::ForSession(settings, *session.SessionImpl_);
 
     auto request = MakeOperationRequest<Ydb::Table::ExplainDataQueryRequest>(settings);
     request.set_session_id(TStringType{session.GetId()});
@@ -995,8 +935,7 @@ NThreading::TFuture<std::pair<TPlainStatus, TTableClient::TImpl::TReadTableStrea
     const std::string& path,
     const TReadTableSettings& settings)
 {
-    auto rpcSettings = TRpcRequestSettings::Make(settings, session.SessionImpl_->GetEndpointKey())
-        .WithSession(*session.SessionImpl_);
+    auto rpcSettings = TRpcRequestSettings::ForSession(settings, *session.SessionImpl_);
 
     auto request = MakeRequest<Ydb::Table::ReadTableRequest>();
     request.set_session_id(TStringType{session.GetId()});
@@ -1104,8 +1043,7 @@ TAsyncReadRowsResult TTableClient::TImpl::ReadRows(const std::string& path, TVal
 
 TAsyncStatus TTableClient::TImpl::Close(const TKqpSessionCommon* sessionImpl, const TCloseSessionSettings& settings)
 {
-    auto rpcSettings = TRpcRequestSettings::Make(settings, sessionImpl->GetEndpointKey())
-        .WithSession(*sessionImpl);
+    auto rpcSettings = TRpcRequestSettings::ForSession(settings, *sessionImpl);
 
     auto request = MakeOperationRequest<Ydb::Table::DeleteSessionRequest>(settings);
     request.set_session_id(TStringType{sessionImpl->GetId()});

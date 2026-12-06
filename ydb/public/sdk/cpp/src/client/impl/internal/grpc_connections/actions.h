@@ -10,13 +10,11 @@
 
 #include <ydb/public/sdk/cpp/src/library/grpc/client/grpc_client_low.h>
 
-#include <util/generic/scope.h>
+#include <util/thread/pool.h>
 
 #include <grpcpp/alarm.h>
 
 #include <memory>
-#include <optional>
-#include <utility>
 
 namespace NYdb::inline Dev {
 
@@ -36,10 +34,9 @@ inline TPlainStatus MakeClientStoppedStatus() {
     return TPlainStatus(EStatus::CLIENT_CANCELLED, "Client is stopped");
 }
 
-class TQueueResponse : public TThrRefBase {
+class TQueueResponse : public IObjectInQueue {
 public:
-    // Release the callback and its payload during delivery, even if the executor retains this action.
-    virtual void Complete(bool deliver) = 0;
+    virtual void Cancel() = 0;
 };
 
 template<typename TCb>
@@ -47,12 +44,15 @@ class TGenericCbHolder {
 protected:
     TGenericCbHolder(
             TCb&& userCb,
+            TGRpcConnectionsImpl* connections,
             std::shared_ptr<IQueueClientContext> context)
-        : UserResponseCb_(std::exchange(userCb, nullptr))
+        : UserResponseCb_(std::move(userCb))
+        , Connection_(connections)
         , Context_(std::move(context))
     {}
 
     TCb UserResponseCb_;
+    TGRpcConnectionsImpl* Connection_;
     std::shared_ptr<IQueueClientContext> Context_;
 };
 
@@ -64,10 +64,7 @@ class TAlarmActionBase
 {
 public:
     using TPtr = TIntrusivePtr<TAlarmActionBase<TCb>>;
-    TAlarmActionBase(TCb&& callback, TGRpcConnectionsImpl* connections, std::shared_ptr<IQueueClientContext> context)
-        : TGenericCbHolder<TCb>(std::move(callback), std::move(context))
-        , Connection_(connections)
-    {}
+    using TGenericCbHolder<TCb>::TGenericCbHolder;
 
     virtual void OnAlarm() = 0;
     virtual void OnError() = 0;
@@ -120,7 +117,6 @@ private:
     }
 
 protected:
-    TGRpcConnectionsImpl* Connection_;
     TDeadline Deadline_;
 
 private:
@@ -138,32 +134,36 @@ public:
     TGRpcErrorResponse(
             NYdbGrpc::TGrpcStatus&& status,
             TResponseCb<TResponse>&& userCb,
+            TGRpcConnectionsImpl* connections,
             std::shared_ptr<IQueueClientContext> context,
-            std::string endpoint)
-        : TGenericCbHolder<TResponseCb<TResponse>>(std::move(userCb), std::move(context))
+            const std::string& endpoint)
+        : TGenericCbHolder<TResponseCb<TResponse>>(std::move(userCb), connections, std::move(context))
         , GRpcStatus_(std::move(status))
-        , Endpoint_(std::move(endpoint))
+        , Endpoint_(endpoint)
     { }
 
-    void Complete(bool deliver) override {
-        if (auto callback = std::exchange(this->UserResponseCb_, nullptr); callback && GRpcStatus_) {
-            auto endpoint = std::move(Endpoint_);
-            this->Context_.reset();
-            Y_DEFER { GRpcStatus_.reset(); };
-            if (deliver) {
-                TPlainStatus status(*GRpcStatus_, endpoint);
-                if (!endpoint.empty()) {
-                    status.Issues.AddIssue(NYdb::NIssue::TIssue("Grpc error response on endpoint " + endpoint));
-                }
-                callback(nullptr, std::move(status));
-            } else {
-                callback(nullptr, MakeClientStoppedStatus());
-            }
+    void Process(void*) override {
+        TPlainStatus status(GRpcStatus_, Endpoint_, {});
+
+        if (!Endpoint_.empty()) {
+            std::string msg = "Grpc error response on endpoint ";
+            msg += Endpoint_;
+            status.Issues.AddIssue(NYdb::NIssue::TIssue(msg));
         }
+
+        this->Context_.reset();
+        this->UserResponseCb_(nullptr, status);
+        delete this;
+    }
+
+    void Cancel() override {
+        this->Context_.reset();
+        this->UserResponseCb_(nullptr, MakeClientStoppedStatus());
+        delete this;
     }
 
 private:
-    std::optional<NYdbGrpc::TGrpcStatus> GRpcStatus_;
+    NYdbGrpc::TGrpcStatus GRpcStatus_;
     std::string Endpoint_;
 };
 
@@ -177,41 +177,40 @@ public:
             TResponse&& response,
             NYdbGrpc::TGrpcStatus&& status,
             TResponseCb<TResponse>&& userCb,
+            TGRpcConnectionsImpl* connections,
             std::shared_ptr<IQueueClientContext> context,
-            std::string endpoint,
+            const std::string& endpoint,
             std::multimap<std::string, std::string>&& metadata)
-        : TGenericCbHolder<TResponseCb<TResponse>>(std::move(userCb), std::move(context))
+        : TGenericCbHolder<TResponseCb<TResponse>>(std::move(userCb), connections, std::move(context))
         , Response_(std::move(response))
-        , Endpoint_(std::move(endpoint))
-        , Metadata_(std::move(metadata)) {
-        Metadata_.merge(status.ServerTrailingMetadata);
+        , GRpcStatus_(std::move(status))
+        , Endpoint_(endpoint)
+        , Metadata_(std::move(metadata)) {}
+
+    void Process(void*) override {
+        this->Context_.reset();
+        this->UserResponseCb_(&Response_, TPlainStatus{GRpcStatus_, Endpoint_, std::move(Metadata_)});
+        delete this;
     }
 
-    void Complete(bool deliver) override {
-        if (auto callback = std::exchange(this->UserResponseCb_, nullptr); callback && Response_) {
-            auto endpoint = std::move(Endpoint_);
-            auto metadata = std::move(Metadata_);
-            this->Context_.reset();
-            Y_DEFER { Response_.reset(); };
-            if (deliver) {
-                callback(&*Response_, TPlainStatus(EStatus::SUCCESS, {}, endpoint, std::move(metadata)));
-            } else {
-                callback(nullptr, MakeClientStoppedStatus());
-            }
-        }
+    void Cancel() override {
+        this->Context_.reset();
+        this->UserResponseCb_(nullptr, MakeClientStoppedStatus());
+        delete this;
     }
 
 private:
-    std::optional<TResponse> Response_;
-    std::string Endpoint_;
+    TResponse Response_;
+    NYdbGrpc::TGrpcStatus GRpcStatus_;
+    const std::string Endpoint_;
     std::multimap<std::string, std::string> Metadata_;
 };
 
-class TSimpleCbResult : public TQueueResponse
+class TSimpleCbResult : public IObjectInQueue
 {
 public:
     TSimpleCbResult(TSimpleCb&& cb);
-    void Complete(bool deliver) override;
+    void Process(void*) override;
 
 private:
     TSimpleCb UserResponseCb_;

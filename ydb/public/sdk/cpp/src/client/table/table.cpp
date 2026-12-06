@@ -2002,8 +2002,7 @@ TSession::TSession(std::shared_ptr<TTableClient::TImpl> client, std::shared_ptr<
 TFuture<TStatus> TSession::CreateTable(const std::string& path, TTableDescription&& tableDesc,
         const TCreateTableSettings& settings)
 {
-    auto rpcSettings = TRpcRequestSettings::Make(settings)
-        .WithSession(*SessionImpl_);
+    auto rpcSettings = TRpcRequestSettings::ForSession(settings, *SessionImpl_, {});
 
     auto request = MakeOperationRequest<Ydb::Table::CreateTableRequest>(settings);
     request.set_session_id(TStringType{SessionImpl_->GetId()});
@@ -2136,8 +2135,7 @@ static Ydb::Table::AlterTableRequest MakeAlterTableProtoRequest(
 }
 
 TAsyncStatus TSession::AlterTable(const std::string& path, const TAlterTableSettings& settings) {
-    auto rpcSettings = TRpcRequestSettings::Make(settings)
-        .WithSession(*SessionImpl_);
+    auto rpcSettings = TRpcRequestSettings::ForSession(settings, *SessionImpl_, {});
 
     auto request = MakeAlterTableProtoRequest(path, settings, SessionImpl_->GetId());
 
@@ -2149,8 +2147,7 @@ TAsyncStatus TSession::AlterTable(const std::string& path, const TAlterTableSett
 }
 
 TAsyncOperation TSession::AlterTableLong(const std::string& path, const TAlterTableSettings& settings) {
-    auto rpcSettings = TRpcRequestSettings::Make(settings)
-        .WithSession(*SessionImpl_);
+    auto rpcSettings = TRpcRequestSettings::ForSession(settings, *SessionImpl_, {});
 
     auto request = MakeAlterTableProtoRequest(path, settings, SessionImpl_->GetId());
 

@@ -4,9 +4,8 @@
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <shared_mutex>
 #include <stop_token>
-#include <string_view>
+#include <shared_mutex>
 #include <unordered_map>
 #include <vector>
 #include <string>
@@ -84,17 +83,17 @@ struct TEndpointKey {
 };
 
 struct TSessionNode {
-    explicit TSessionNode(uint64_t id) : Id(id) {}
+    explicit TSessionNode(uint64_t id, bool removed = false) : Id(id), Removed(removed) {}
     const uint64_t Id;
-    std::atomic<bool> Removed = false;
+    std::atomic<bool> Removed;
 };
 
 class TEndpointElectorSafe;
-struct TSessionNodeGeneration {
-    const TEndpointElectorSafe* Elector;
-    uint64_t FirstChange;
+struct TSessionNodeSnapshot {
+    const TEndpointElectorSafe* Elector = nullptr;
+    uint64_t Generation = 0;
+    explicit operator bool() const { return Elector != nullptr; }
 };
-using TSessionNodeSnapshot = std::shared_ptr<const TSessionNodeGeneration>;
 
 class INodeRemovalObserver {
 public:
@@ -111,8 +110,7 @@ public:
 class TEndpointObj;
 class TEndpointElectorSafe {
 public:
-    TEndpointElectorSafe();
-    ~TEndpointElectorSafe();
+    TEndpointElectorSafe() = default;
 
     // Sets new endpoints, returns removed
     std::vector<std::string> SetNewState(std::vector<TEndpointRecord> records,
@@ -128,7 +126,7 @@ public:
     std::shared_ptr<const TSessionNode> FindSessionOwner(const TSessionNodeSnapshot& snapshot, const TEndpointKey& owner) const;
 
     // Move endpoint to the end
-    void PessimizeEndpoint(const std::string& endpoint);
+    void PessimizeEndpoint(const std::string& endpoint, const std::stop_token& calls = {});
 
     // Move all endpoints of a certain node to the end
     void PessimizeNode(const std::uint64_t nodeId);
@@ -151,33 +149,36 @@ public:
     class TObjRegistry;
 private:
     // Move endpoint to the end
-    bool PessimizeEndpointUnlocked(TEndpointRecord& record);
-    std::shared_ptr<TSessionNode> OwnerForAddress(const TEndpointRecord& record) const;
+    bool PessimizeEndpointUnlocked(const std::string& endpoint);
 
     using TTaggedObjRegistry = std::unordered_map<const void*, std::shared_ptr<TObjRegistry>>;
 
-    struct TNodeLifetime {
-        std::shared_ptr<TSessionNode> Owner;
-        uint64_t ListedAt = 0;
+    struct TEndpointBinding {
+        explicit TEndpointBinding(uint64_t bornAt) : BornAt(bornAt) {}
+        std::shared_ptr<const TSessionNode> Get(uint64_t id, uint64_t generation) const;
+        const uint64_t BornAt;
+        mutable std::once_flag FirstSession;
+        mutable std::shared_ptr<TSessionNode> Owner;
+        TEndpointRecord Record;
     };
-    struct TKnownEndpoint {
-        TEndpointRecord* Record = nullptr;
+    struct TKnownAddress : TEndpointBinding {
+        using TEndpointBinding::TEndpointBinding;
+        uint64_t LastSeen = 0;
+    };
+    struct TKnownEndpoint : TEndpointBinding {
+        using TEndpointBinding::TEndpointBinding;
         TTaggedObjRegistry TaggedObjs;
-        mutable TNodeLifetime Lifetime;
     };
 
 private:
     mutable std::shared_mutex Mutex_;
-    mutable std::once_flag InitSessionNodes_;
-    struct TSessionOwners;
-    mutable std::unique_ptr<TSessionOwners> SessionOwners_;
+    uint64_t Generation_ = 0;
+    uint64_t LastNumericRemoval_ = 0;
     std::vector<std::weak_ptr<INodeRemovalObserver>> NodeObservers_;
-    // Own the strings and records referenced by both indexes and the priority order.
     std::vector<TEndpointRecord> Records_;
-    std::unordered_map<std::string_view, TEndpointRecord*> KnownEndpoints_;
-    std::vector<TEndpointRecord*> PriorityOrder_;
+    std::unordered_map<std::string, TKnownAddress> KnownEndpoints_;
     std::unordered_map<ui64, TKnownEndpoint> KnownEndpointsByNodeId_;
-    size_t BestCount_ = 0;
+    std::int32_t BestK_ = -1;
     size_t PessimizedEndpointCount_ = 0;
     std::atomic_int PessimizationRatio_ = 0;
     NSdkStats::TAtomicCounter<::NMonitoring::TIntGauge> EndpointCountGauge_;

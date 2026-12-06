@@ -11,14 +11,12 @@ namespace NYdb::inline Dev {
 constexpr TDeadline::Duration MAX_DEFERRED_CALL_DELAY = 10s; // The max delay between GetOperation calls for one operation
 
 TSimpleCbResult::TSimpleCbResult(TSimpleCb&& cb)
-    : UserResponseCb_(std::exchange(cb, nullptr))
+    : UserResponseCb_(std::move(cb))
 { }
 
-void TSimpleCbResult::Complete(bool deliver) {
-    auto callback = std::exchange(UserResponseCb_, nullptr);
-    if (deliver && callback) {
-        callback();
-    }
+void TSimpleCbResult::Process(void*) {
+    UserResponseCb_();
+    delete this;
 }
 
 TDeferredAction::TDeferredAction(const std::string& operationId,
@@ -65,12 +63,13 @@ void TDeferredAction::OnError() {
     NYdbGrpc::TGrpcStatus status = {"Deferred timer interrupted", -1, true};
     DbDriverState_->StatCollector.IncDiscoveryFailDueTransportError();
 
-    auto resp = MakeIntrusive<TGRpcErrorResponse<Ydb::Operations::Operation>>(
+    auto resp = new TGRpcErrorResponse<Ydb::Operations::Operation>(
         std::move(status),
         std::move(UserResponseCb_),
+        Connection_,
         std::move(Context_),
         Endpoint_);
-    Connection_->EnqueueResponse(std::move(resp));
+    Connection_->EnqueueResponse(resp);
 }
 
 TPeriodicAction::TPeriodicAction(

@@ -1,4 +1,4 @@
-* Discovery retires Table and Query sessions when their owner node disappears. Use `TDriverConfig::SetEndpointRemovalGracePeriod()` to cancel outstanding RPCs and streams after their address has been absent for the configured duration.
+* Discovery retires Table and Query sessions when their owner node disappears and rejects new sessions from unlisted owners. Use `TDriverConfig::SetEndpointRemovalGracePeriod()` to cancel outstanding RPCs and streams after their address has been absent for the configured duration.
 
 * Added `TSchemeEntry::Version`, the database schema version, set only for a database.
 

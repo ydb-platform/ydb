@@ -48,8 +48,6 @@ public:
     bool MarkBroken();
     // Returns true for the first close request; idle sessions keep S_IDLE until pool removal.
     bool MarkAsClosing();
-    bool RequestClose(bool attachClosed);
-    bool IsAttachClosed() const;
     bool MarkActive();
     bool TrySetPoolState(EState state);
     bool IsOwnedBySessionPool() const;
@@ -84,8 +82,7 @@ private:
     const bool IsOwnedBySessionPool_;
 
     EState State_;
-    enum class ECloseRequest : std::uint8_t { None, Graceful, AttachClosed };
-    std::atomic<ECloseRequest> CloseRequest_ = ECloseRequest::None;
+    bool CloseRequested_ = false;
     // This time is used during async close session handling which does not lock the session
     // so we need to be able to read this value atomicaly
     std::atomic<TInstant> TimeToTouch_;

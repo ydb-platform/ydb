@@ -52,29 +52,21 @@ public:
         }
     }
 
-    void Retire(const std::vector<std::string>& removed) {
-        const auto deadline = TDeadline::Now() + Grace_;
-        {
-            std::lock_guard guard(Mutex_);
-            // Discovery publishes one update at a time and the grace period is fixed.
-            for (const auto& address : removed) {
-                Entries_.at(address).Retirement = Retirements_.emplace(Retirements_.end(), deadline, address);
-            }
-            if (AlarmPending_) {
-                return;
-            }
-            AlarmPending_ = true;
-        }
-        Expire();
-    }
-
-private:
-    void Expire() {
+    void ProcessRetirements(const std::vector<std::string>& removed = {}) {
         std::vector<std::stop_source> expired;
         std::optional<TDeadline> next;
         {
             std::lock_guard guard(Mutex_);
             const auto now = TDeadline::Now();
+            if (!removed.empty()) {
+                // Discovery is serialized and every removal gets the same grace period.
+                for (const auto& address : removed) {
+                    Entries_.at(address).Retirement = Retirements_.emplace(Retirements_.end(), now + Grace_, address);
+                }
+                if (AlarmPending_) {
+                    return;
+                }
+            }
             while (!Retirements_.empty()) {
                 const auto& [deadline, address] = Retirements_.front();
                 if (now < deadline) {
@@ -100,7 +92,7 @@ private:
                 // Keep the handle cancellable until this alarm is delivered.
                 context.reset();
                 if (auto self = weak.lock(); ok && self) {
-                    self->Expire();
+                    self->ProcessRetirements();
                 }
             };
             const auto delay = std::chrono::ceil<std::chrono::microseconds>(next->GetTimePoint() - TDeadline::Clock::now());
@@ -109,6 +101,7 @@ private:
         }
     }
 
+private:
     IInternalClient& Client_;
     const TDeadline::Duration Grace_;
     std::mutex Mutex_;
@@ -265,7 +258,7 @@ std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::Updat
             if (EndpointCalls_) {
                 EndpointCalls_->AssignTokens(records);
                 removed = Elector_.SetNewState(std::move(records), [this](const auto& addresses) {
-                    EndpointCalls_->Retire(addresses);
+                    EndpointCalls_->ProcessRetirements(addresses);
                 });
             } else {
                 removed = Elector_.SetNewState(std::move(records));
@@ -383,8 +376,8 @@ TDuration TEndpointPool::TimeSinceLastUpdate() const {
     return TDuration::MicroSeconds(now - LastUpdateTime_.load());
 }
 
-void TEndpointPool::BanEndpoint(const std::string& endpoint) {
-    Elector_.PessimizeEndpoint(endpoint);
+void TEndpointPool::BanEndpoint(const std::string& endpoint, const std::stop_token& calls) {
+    Elector_.PessimizeEndpoint(endpoint, calls);
 }
 
 void TEndpointPool::BanNodeId(std::uint64_t nodeId) {

@@ -47,11 +47,16 @@ public:
     TEndpointRecord GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred = false,
                                 TSessionNodeSnapshot* sessionNodes = nullptr) const;
     std::shared_ptr<const TSessionNode> FindSessionOwner(const TSessionNodeSnapshot& snapshot, const TEndpointKey& owner) const {
-        return Elector_.FindSessionOwner(snapshot, owner);
+        auto node = Elector_.FindSessionOwner(snapshot, owner);
+        if (node || !snapshot) {
+            return node;
+        }
+        static const auto missing = std::make_shared<const TSessionNode>(0, true);
+        return missing;
     }
     void ObserveNodeRemoval(std::weak_ptr<INodeRemovalObserver> observer) { Elector_.ObserveNodeRemoval(std::move(observer)); }
     TDuration TimeSinceLastUpdate() const;
-    void BanEndpoint(const std::string& endpoint);
+    void BanEndpoint(const std::string& endpoint, const std::stop_token& calls = {});
     void BanNodeId(std::uint64_t nodeId);
     int GetPessimizationRatio();
     bool LinkObjToEndpoint(const TEndpointKey& endpoint, TEndpointObj* obj, const void* tag);

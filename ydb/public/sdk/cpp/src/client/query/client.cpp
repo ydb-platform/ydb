@@ -192,8 +192,7 @@ public:
                                      const NYdb::NQuery::TRollbackTxSettings& settings,
                                      const TSession& session)
     {
-        auto rpcSettings = TRpcRequestSettings::Make(settings, session.SessionImpl_->GetEndpointKey())
-            .WithSession(*session.SessionImpl_);
+        auto rpcSettings = TRpcRequestSettings::ForSession(settings, *session.SessionImpl_);
 
         auto request = MakeRequest<Ydb::Query::RollbackTransactionRequest>();
         request.set_session_id(TStringType{session.GetId()});
@@ -240,8 +239,7 @@ public:
                                                     const NYdb::NQuery::TCommitTxSettings& settings,
                                                     const TSession& session)
     {
-        auto rpcSettings = TRpcRequestSettings::Make(settings, session.SessionImpl_->GetEndpointKey())
-            .WithSession(*session.SessionImpl_);
+        auto rpcSettings = TRpcRequestSettings::ForSession(settings, *session.SessionImpl_);
 
         auto request = MakeRequest<Ydb::Query::CommitTransactionRequest>();
         request.set_session_id(TStringType{session.GetId()});
@@ -294,8 +292,7 @@ public:
                                                   const TBeginTxSettings& settings,
                                                   const TSession& session)
     {
-        auto rpcSettings = TRpcRequestSettings::Make(settings, session.SessionImpl_->GetEndpointKey())
-            .WithSession(*session.SessionImpl_);
+        auto rpcSettings = TRpcRequestSettings::ForSession(settings, *session.SessionImpl_);
 
         auto request = MakeRequest<Ydb::Query::BeginTransactionRequest>();
         request.set_session_id(TStringType{session.GetId()});
@@ -522,33 +519,17 @@ public:
     }
 
     TAsyncCreateSessionResult GetSession(const TCreateSessionSettings& settings) {
-        class TQueryClientGetSessionCtx : public NSessionPool::IGetSessionCtx {
+        class TQueryClientGetSessionCtx : public NSessionPool::TGetSessionCtx<TImpl, TCreateSessionResult, TRpcRequestSettings> {
         public:
-            TQueryClientGetSessionCtx(std::shared_ptr<TQueryClient::TImpl> client, const TCreateSessionSettings& settings)
-                : Promise(NThreading::NewPromise<TCreateSessionResult>())
-                , Client(std::move(client))
-                , RpcSettings(TRpcRequestSettings::Make(settings))
-            {}
-
-            TAsyncCreateSessionResult GetFuture() {
-                return Promise.GetFuture();
-            }
+            using TGetSessionCtx::TGetSessionCtx;
 
             void ReplyError(TStatus status) override {
-                TSession session;
-                ScheduleReply(TCreateSessionResult(std::move(status), std::move(session)));
+                Promise.SetValue(TCreateSessionResult(std::move(status), TSession{}));
             }
 
             void ReplySessionToUser(TKqpSessionCommon* session) override {
-                TCreateSessionResult val(
-                    TStatus(TPlainStatus()),
-                    TSession(
-                        Client,
-                        static_cast<TSession::TImpl*>(session)
-                    )
-                );
-
-                ScheduleReply(std::move(val));
+                Promise.SetValue(TCreateSessionResult(
+                    TStatus(TPlainStatus()), TSession(Client, static_cast<TSession::TImpl*>(session))));
             }
 
             void ReplyNewSession() override {
@@ -580,31 +561,9 @@ public:
                     );
                 }
             }
-
-            TDeadline GetDeadline() const override {
-                return std::min(RpcSettings.Deadline, TDeadline::AfterDuration(NSessionPool::MAX_WAIT_SESSION_TIMEOUT));
-            }
-
-        private:
-            void ScheduleReply(TCreateSessionResult val) {
-                Promise.SetValue(std::move(val));
-            }
-
-            NThreading::TPromise<TCreateSessionResult> Promise;
-            std::shared_ptr<TQueryClient::TImpl> Client;
-            const TRpcRequestSettings RpcSettings;
         };
 
-        auto self = shared_from_this();
-        auto ctx = std::make_unique<TQueryClientGetSessionCtx>(self, settings);
-        auto future = ctx->GetFuture();
-        if (auto deadline = SessionPool_.GetSession(std::move(ctx))) {
-            Connections_->ScheduleDelayedTask([client = std::move(self)] {
-                client->SessionPool_.ClearOldWaiters();
-            }, *deadline);
-        }
-
-        return future;
+        return SessionPool_.GetSession<TQueryClientGetSessionCtx>(shared_from_this(), settings, *Connections_);
     }
 
     int64_t GetActiveSessionCount() const {
@@ -624,26 +583,12 @@ public:
     void StartPeriodicSessionPoolTask() {
         DbDriverState_->EndpointPool.ObserveNodeRemoval(weak_from_this());
         // Session pool guarantees than client is alive during call callbacks
-        auto deletePredicate = [this](TKqpSessionCommon* s, size_t sessionsCount) {
-
-            const auto& sessionPoolSettings = Settings_.SessionPoolSettings_;
-            const auto spentTime = s->GetTimeToTouchFast() - s->GetTimeInPastFast();
-
-            if (spentTime >= sessionPoolSettings.CloseIdleThreshold_) {
-                if (sessionsCount > sessionPoolSettings.MinPoolSize_) {
-                    return true;
-                }
-            }
-
-            return false;
-        };
-
         std::weak_ptr<TQueryClient::TImpl> weak = shared_from_this();
         Connections_->AddPeriodicTask(
             SessionPool_.CreatePeriodicTask(
                 weak,
                 NSessionPool::TSessionPool::TKeepAliveCmd(), // no keep-alive cmd for query service
-                std::move(deletePredicate)
+                Settings_.SessionPoolSettings_.CloseIdleThreshold_
             ), NSessionPool::PERIODIC_ACTION_INTERVAL);
     }
 

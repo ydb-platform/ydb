@@ -118,7 +118,7 @@ IGfPhGBVwOMnr+uhwtpj4PAOIrlOQD/fBsaRtYuBRdg2
             std::cerr << "CreateSession: " << request->ShortDebugString() << std::endl;
 
             Ydb::Table::CreateSessionResult result;
-            result.set_session_id("my-session-id");
+            result.set_session_id(SessionId);
 
             auto* op = response->mutable_operation();
             op->set_ready(true);
@@ -128,6 +128,7 @@ IGfPhGBVwOMnr+uhwtpj4PAOIrlOQD/fBsaRtYuBRdg2
         }
 
         std::string BuildInfo;
+        std::string SessionId = "my-session-id";
     };
 
     template<class... TService>
@@ -191,13 +192,13 @@ IGfPhGBVwOMnr+uhwtpj4PAOIrlOQD/fBsaRtYuBRdg2
             }
         };
     public:
-        TEndpointRemovalFixture() {
+        explicit TEndpointRemovalFixture(uint32_t listedNode = 1) {
             Publish.Signal();
             DataServer = StartGrpcServer(TStringBuilder() << "127.0.0.1:" << DataPort, Table, Query, Coordination);
             for (const auto* database : {"/Root", "/Other"}) {
                 Discovery.MockResults[database];
             }
-            Discovery.OnListEndpoints = [this](const auto& request, const auto&) {
+            Discovery.OnListEndpoints = [this, listedNode](const auto& request, const auto&) {
                 Publish.WaitI();
                 if (!Available.load()) {
                     return grpc::Status(grpc::StatusCode::UNAVAILABLE, "discovery unavailable");
@@ -208,7 +209,7 @@ IGfPhGBVwOMnr+uhwtpj4PAOIrlOQD/fBsaRtYuBRdg2
                     auto* endpoint = snapshot.add_endpoints();
                     endpoint->set_address("127.0.0.1");
                     endpoint->set_port(DataPort);
-                    endpoint->set_node_id(1);
+                    endpoint->set_node_id(listedNode);
                 }
                 return grpc::Status::OK;
             };
@@ -708,6 +709,18 @@ Y_UNIT_TEST_SUITE(CppGrpcClientSimpleTest) {
         UNIT_ASSERT(unary.GetValue(TDuration::Seconds(10)).IsSuccess());
         UNIT_ASSERT_VALUES_EQUAL(session.KeepAlive().GetValueSync().GetStatus(), EStatus::BAD_SESSION);
         UNIT_ASSERT(client.CreateSession().GetValueSync().GetSession().KeepAlive().GetValueSync().IsSuccess());
+    }
+
+    Y_UNIT_TEST(RejectUnlistedSessionOwners) {
+        TEndpointRemovalFixture fixture(42);
+        fixture.Table.SessionId = "ydb://session/3?node_id=1";
+        TDriver driver(fixture.Config());
+        TTableClient table(driver);
+        NQuery::TQueryClient query(driver);
+        UNIT_ASSERT_VALUES_EQUAL(table.GetSession().ExtractValueSync().GetStatus(), EStatus::BAD_SESSION);
+        UNIT_ASSERT_VALUES_EQUAL(query.GetSession().ExtractValueSync().GetStatus(), EStatus::BAD_SESSION);
+        UNIT_ASSERT_VALUES_EQUAL(table.GetCurrentPoolSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(query.GetCurrentPoolSize(), 0);
     }
 
     Y_UNIT_TEST(EndpointRemovedDuringSessionCreation) {

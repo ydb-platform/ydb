@@ -6,40 +6,17 @@
 #undef INCLUDE_YDB_INTERNAL_H
 
 #include <ydb/public/sdk/cpp/src/library/issue/yql_issue_message.h>
-#include <mutex>
 
 namespace NYdb::inline Dev::NQuery {
 
-// A read callback can outlive the session. Client callbacks and session destruction run after this lock is released.
-class TSafeTSessionImplHolder {
-public:
-    explicit TSafeTSessionImplHolder(TSession::TImpl* session)
-        : Session(session)
-    {}
-
-    std::mutex Mutex;
-    TSession::TImpl* Session;
-};
-
 void TSession::TImpl::StartAsyncRead(TStreamProcessorPtr ptr, std::weak_ptr<ISessionClient> client,
-    std::shared_ptr<TSafeTSessionImplHolder> holder, bool shutdownReceived)
+    std::shared_ptr<TSafeTSessionImplHolder> holder)
 {
     auto resp = std::make_shared<Ydb::Query::SessionState>();
-    ptr->Read(resp.get(), [resp, ptr, client, holder, shutdownReceived](NYdbGrpc::TGrpcStatus grpcStatus) {
-        auto strongClient = client.lock();
-        auto action = EAttachStreamReadAction::Continue;
-        {
-            std::unique_lock guard(holder->Mutex);
-            if (!holder->Session) {
-                return;
-            }
-            if (!shutdownReceived || grpcStatus.GRpcStatusCode != grpc::StatusCode::OK) {
-                action = HandleAttachSessionState(*resp, holder->Session, strongClient,
-                    grpcStatus.GRpcStatusCode, std::move(guard));
-            }
-        }
-        if (action != EAttachStreamReadAction::Stop) {
-            StartAsyncRead(ptr, client, holder, shutdownReceived || action == EAttachStreamReadAction::AwaitClose);
+    ptr->Read(resp.get(), [resp, ptr, client, holder](NYdbGrpc::TGrpcStatus grpcStatus) {
+        auto action = HandleAttachSessionState(*resp, *holder, client.lock(), grpcStatus.GRpcStatusCode);
+        if (action == EAttachStreamReadAction::Continue) {
+            StartAsyncRead(ptr, client, holder);
         }
     });
 }
@@ -66,10 +43,7 @@ std::shared_ptr<ISessionClient> TSession::TImpl::GetSessionClient() const {
 }
 
 TSession::TImpl::~TImpl() {
-    {
-        std::lock_guard guard(SessionHolder->Mutex);
-        SessionHolder->Session = nullptr;
-    }
+    SessionHolder->Detach();
     if (StreamProcessor_) {
         StreamProcessor_->Cancel();
     }
@@ -100,10 +74,8 @@ void TSession::TImpl::MakeImplAsync(TStreamProcessorPtr ptr, std::shared_ptr<TAt
 void TSession::TImpl::NewSmartShared(TStreamProcessorPtr ptr, std::shared_ptr<TAttachSessionArgs> args, NYdb::TStatus st) {
     auto* impl = new TSession::TImpl(ptr, args->SessionId, args->Endpoint, args->SessionClient, std::move(args->OwnerNode));
     TSession session(args->Client, impl);
-    if (impl->IsAttachClosed()) {
-        st = TStatus(TPlainStatus(EStatus::BAD_SESSION, "Session attach stream is closed"));
-    } else if (impl->IsOwnerRemoved()) {
-        st = TStatus(TPlainStatus(EStatus::BAD_SESSION, "Session node was removed from discovery"));
+    if (impl->IsOwnerRemoved()) {
+        st = TStatus(TPlainStatus(EStatus::BAD_SESSION, "Session owner is absent from discovery"));
     }
     args->Promise.SetValue(TCreateSessionResult(std::move(st), std::move(session)));
 }

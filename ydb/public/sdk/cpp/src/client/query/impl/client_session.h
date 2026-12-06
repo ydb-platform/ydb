@@ -46,8 +46,7 @@ public:
 private:
     static void NewSmartShared(TStreamProcessorPtr ptr, std::shared_ptr<TAttachSessionArgs> args, NYdb::TStatus status);
 
-    static void StartAsyncRead(TStreamProcessorPtr ptr, std::weak_ptr<ISessionClient> client,
-        std::shared_ptr<TSafeTSessionImplHolder> holder, bool shutdownReceived = false);
+    static void StartAsyncRead(TStreamProcessorPtr ptr, std::weak_ptr<ISessionClient> client, std::shared_ptr<TSafeTSessionImplHolder> holder);
 
 private:
     TStreamProcessorPtr StreamProcessor_;

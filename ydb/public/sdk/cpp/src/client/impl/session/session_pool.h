@@ -4,6 +4,7 @@
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/core_facility/core_facility.h>
 
+#include <algorithm>
 #include <exception>
 #include <mutex>
 #include <optional>
@@ -27,6 +28,27 @@ public:
 constexpr TDeadline::Duration PERIODIC_ACTION_INTERVAL = std::chrono::seconds(5);
 constexpr TDeadline::Duration MAX_WAIT_SESSION_TIMEOUT = std::chrono::seconds(5); // Max time to wait session
 constexpr std::uint64_t PERIODIC_ACTION_BATCH_SIZE = 10; // Max number of tasks to perform during one interval
+
+template <typename TClient, typename TResult, typename TRpcSettings>
+class TGetSessionCtx : public IGetSessionCtx {
+public:
+    template <typename TSettings>
+    TGetSessionCtx(std::shared_ptr<TClient> client, const TSettings& settings)
+        : Client(std::move(client))
+        , RpcSettings(TRpcSettings::Make(settings))
+    {}
+
+    auto GetFuture() const { return Promise.GetFuture(); }
+
+    TDeadline GetDeadline() const override {
+        return std::min(RpcSettings.Deadline, TDeadline::AfterDuration(MAX_WAIT_SESSION_TIMEOUT));
+    }
+
+protected:
+    NThreading::TPromise<TResult> Promise = NThreading::NewPromise<TResult>();
+    std::shared_ptr<TClient> Client;
+    TRpcSettings RpcSettings;
+};
 
 TStatus GetStatus(const TOperation& operation);
 TStatus GetStatus(const TStatus& status);
@@ -125,11 +147,21 @@ private:
     };
 public:
     using TKeepAliveCmd = std::function<void(TKqpSessionCommon* s)>;
-    using TDeletePredicate = std::function<bool(TKqpSessionCommon* s, size_t sessionsCount)>;
     TSessionPool(std::uint32_t maxActiveSessions, std::uint32_t minPoolSize = 0);
 
     // A queued request returns the deadline at which the caller should clear expired waiters.
     [[nodiscard]] std::optional<TDeadline> GetSession(std::unique_ptr<IGetSessionCtx> ctx);
+
+    template <typename TContext, typename TClient, typename TSettings, typename TConnections>
+    auto GetSession(std::shared_ptr<TClient> client, const TSettings& settings, TConnections& connections) {
+        auto ctx = std::make_unique<TContext>(client, settings);
+        auto future = ctx->GetFuture();
+        if (auto deadline = GetSession(std::move(ctx))) {
+            auto pool = std::shared_ptr<TSessionPool>(std::move(client), this);
+            connections.ScheduleDelayedTask([pool = std::move(pool)] { pool->ClearOldWaiters(); }, *deadline);
+        }
+        return future;
+    }
 
     bool ReturnSession(TKqpSessionCommon* impl);
     void OnSessionDeleted(TKqpSessionCommon& session);
@@ -137,13 +169,13 @@ public:
     void ClearOldWaiters();
     void RemoveSessionsOnMissingNodes(std::shared_ptr<ISessionClient> client);
 
-    TPeriodicCb CreatePeriodicTask(std::weak_ptr<ISessionClient> weakClient, TKeepAliveCmd&& cmd, TDeletePredicate&& predicate);
+    TPeriodicCb CreatePeriodicTask(std::weak_ptr<ISessionClient> weakClient, TKeepAliveCmd&& cmd, TDuration closeIdleThreshold);
     std::int64_t GetActiveSessions() const;
     std::int64_t GetActiveSessionsLimit() const;
     std::int64_t GetCurrentPoolSize() const;
 
     using TIdleSessions = std::multimap<TInstant, std::unique_ptr<TKqpSessionCommon>>;
-    TIdleSessions Drain();
+    TIdleSessions Drain(bool close = true);
     void SetStatCollector(NSdkStats::TStatCollector::TSessionPoolStatCollector collector);
 
     void RecordConnectionCreateTime(double seconds);
@@ -152,9 +184,10 @@ public:
     std::unique_ptr<TKqpSessionCommon> TakeClosedSession(const TKqpSessionCommon*) override;
 
 private:
-    std::unique_ptr<TKqpSessionCommon> TakeIdleSession();
-    void UpdateStats(std::unique_lock<std::mutex> guard);
-    static void ReplySessionToUser(TKqpSessionCommon* session, std::unique_ptr<IGetSessionCtx> ctx);
+    std::optional<TDeadline> GetSession(std::unique_ptr<IGetSessionCtx> ctx, std::unique_lock<std::mutex> guard, bool slotReserved);
+    void DecrementActiveCounterUnsafe();
+    void IncrementActiveCounterUnsafe();
+    void UpdateStats(std::unique_lock<std::mutex> guard, bool changed = true);
 
     mutable std::mutex Mtx_;
     bool Closed_;

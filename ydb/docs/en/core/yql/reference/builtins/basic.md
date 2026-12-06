@@ -1,7 +1,4 @@
-<<<<<<< HEAD
-=======
 <!-- markdownlint-disable MD022 MD031 -->
->>>>>>> 897c6ae5901 (docs: adapt shared YQL reference to YDB and remove YT-only guidance (#59993))
 
 # Basic built-in functions
 
@@ -40,26 +37,6 @@ SELECT NVL(
 ```
 
 All three examples above are equivalent.
-
-## NullIf {#nullif}
-
-Returns NULL if both arguments are equal; otherwise, returns the first argument.
-
-### Signature
-
-```yql
-NullIf(T, U)->T?
-NullIf(T?, U)->T?
-```
-
-This function is available since version [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.04.md).
-
-### Examples
-
-```yql
-SELECT NullIf(1,2); -- 1
-SELECT NullIf(1,1); -- NULL
-```
 
 ## LENGTH {#length}
 
@@ -111,28 +88,6 @@ SELECT SUBSTRING("abcdefg", 3); -- defg
 ```yql
 SELECT SUBSTRING("abcdefg", NULL, 3); -- abc
 ```
-
-## Concat {#concat}
-
-Concatenate one or more strings.
-
-### Signature
-
-```yql
-Concat((String|Utf8)[?], ...)->(String|Utf8)[?]
-```
-
-This function is available since version [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.04.md).
-If at least one input string is of type `Optional`, then the result is also of type `Optional`.
-If all input strings are of type `Utf8`, then the result is also of type `Utf8`; otherwise, it is `String`.
-If at least one input string is `NULL`, then the result is also of type `NULL`.
-
-### Examples
-
-```yql
-SELECT Concat("abc", "de", "f"); -- "abcdef"
-```
-
 
 ## FIND {#find}
 
@@ -1097,81 +1052,8 @@ A typical example of a `SemilatticeRT` side effect is to perform an `UPSERT` to 
 SELECT WithSideEffects(MyModule::Func(...)) FROM table
 ```
 
-## ToDynamicLinear
-
-### Signature
-
-```yql
-ToDynamicLinear(Linear<T>)->DynamicLinear<T>
-```
-
-This function is available since version [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.04.md).
-The `ToDynamicLinear` function converts a value from a static [linear](../types/linear.md) type to a dynamic type.
-
-## FromDynamicLinear
-
-### Signature
-
-```yql
-FromDynamicLinear(DynamicLinear<T>)->Linear<T>
-```
-
-This function is available since version [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.04.md).
-The `FromDynamicLinear` function converts a value from a dynamic [linear](../types/linear.md) type to a static type.
-
-## LinearDestroy
-
-### Signature
-
-```yql
-LinearDestroy(T, [Linear<U1>...])->T
-```
-
-This function is available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md).
-The function returns its first argument, consuming zero or more values ​​of the [linear](../types/linear.md) types listed after the first argument.
-
-## AsErased, PeekErased {#type_erasure}
-
-### Signature
-
-```yql
-AsErased(T)->Resource<_Erased>
-PeekErased(Resource<_Erased>, type U)->Optional<U>
-```
-
-Functions are available since version [YQL 2026.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2026.02.md).
-
-The `AsErased` function erases the value type, converting any input type to a fixed type. Passing a [Linear](../types/linear.md) type to `AsErased` is prohibited (but `DynamicLinear` type can be used).
-The `PeekErased` function checks whether the original type strictly matches the specified one. If the types do not match, an empty `Optional` is returned; otherwise, the filled-in value of the original type is returned.
-
-A typical use for these functions is to construct recursive functions and/or data. For example, a tree node type and its creation function might look like this:
-
-```yql
-$erased = TypeOf(AsErased(NULL));
-$nodeType = Struct<value: String, left: Optional<$erased>, right: Optional<$erased>>;
-
-$makeNode = ($value, $left, $right) -> {
-    RETURN CAST(
-        <|
-            value: $value,
-            left: if($left IS NOT NULL, AsErased($left)),
-            right: if($right IS NOT NULL, AsErased($right))
-        |> AS $nodeType
-    );
-};
-```
-
-### Example
-
-```yql
-$e = AsErased(1);
-SELECT PeekErased($e, Int32), -- 1
-       PeekErased($e, String) -- NULL
-```
-
 ## Block
 
-To use linear values, check the [language version selected by the server](../types/linear.md). Use at least the version required by the function you call.
 
 ### Signature
 
@@ -1181,16 +1063,12 @@ Block(lambda((dependsOnArgument)->T))->T
 
 This function is available since version [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.04.md).
 The `Block` function evaluates a lambda with one argument (whose type is unspecified, as it should only be used as a dependent node) and returns its output value.
-Dependent nodes are those used to control the evaluation of nondeterministic functions such as [Random](#random) or functions that produce values ​​of [linear](../types/linear.md) types.
+Dependent nodes are those used to control the evaluation of nondeterministic functions such as [Random](#random) or functions that produce values ​​of linear types.
 
 ### Example
 
 ```yql
-SELECT Block(($arg)->{
-    $dict = ToMutDict({'key1':123}, $arg); -- use a dependent node when creating a linear value
-    $dict = MutDictInsert($dict, 'key2', 456);
-    return FromMutDict($dict);
-}); -- {'key1':123, 'key2': 456}
+SELECT Block(($arg) -> { RETURN Random($arg); });
 ```
 
 
@@ -1393,20 +1271,6 @@ The reverse operation is [Unwrap](#optional-ops).
 ```yql
 SELECT
   Just("my_string"); --  String?
-```
-
-## AsOptional {#asoptional}
-
-Available since version [YQL 2026.01](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2026.01.md). Adds the ability to contain `NULL` to the passed value. If the value's type is already optional, PostgreSQL type or `NULL`, it returns the value unchanged. Otherwise, it wraps the value in [Just](#optional-ops). Unlike [Just](#optional-ops), it does not add an additional level of nesting for already optional values.
-
-### Examples
-
-```yql
-SELECT
-  AsOptional(42), -- Just(42)
-  AsOptional(NULL), -- NULL
-  AsOptional(Just(42)), -- Just(42)
-  AsOptional(1p); -- 1p
 ```
 
 ## Unwrap {#unwrap}

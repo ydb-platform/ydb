@@ -26,7 +26,7 @@ The following values are supported:
 
 When working with [external file data sources](../../../../concepts/datamodel/external_data_source.md), you can specify additional parameters:
 
-<<<<<<< HEAD
+* `SCHEMA`: schema of the data being read, specified as a [structure](../../types/containers.md). You can use a `Struct<...>` type or a column list, for example, `SCHEMA = (key String, value Int32)`.
 * `FORMAT` — stored data format in file storage for [federated queries](../../../../concepts/query_execution/federated_query/s3/formats.md). Allowed values: `csv_with_names`, `tsv_with_names`, `json_list`, `json_each_row`, `json_as_string`, `parquet`, `raw`.
 * `COMPRESSION` — file compression in file storage for [federated queries](../../../../concepts/query_execution/federated_query/s3/formats.md#compression). Allowed values: [gzip](https://en.wikipedia.org/wiki/Gzip), [zstd](https://en.wikipedia.org/wiki/Zstd), [lz4](https://en.wikipedia.org/wiki/LZ4), [brotli](https://en.wikipedia.org/wiki/Brotli), [bzip2](https://en.wikipedia.org/wiki/Bzip2), [xz](https://en.wikipedia.org/wiki/XZ_(compression_algorithm)).
 * `PARTITIONED_BY` — list of [partition columns](../../../../concepts/query_execution/federated_query/s3/partitioning.md) for data in file storage in federated queries. Lists columns in the order they appear in the file layout.
@@ -37,25 +37,6 @@ When working with [external file data sources](../../../../concepts/datamodel/ex
 {% endif %}
 
 When setting the `SCHEMA` and `COLUMNS` hints, the type must be a [structure](../../types/containers.md).
-=======
-* `SCHEMA`: schema of the data being read, specified as a [structure](../../types/containers.md). You can use a `Struct<...>` type or a column list, for example, `SCHEMA = (key String, value Int32)`.
-* `FORMAT`: data storage format in file storages in [federated queries](../../../../concepts/query_execution/federated_query/s3/formats.md). Allowed values: `csv_with_names`, `tsv_with_names`, `json_list`, `json_each_row`, `json_as_string`, `parquet`, `raw`.
-* `COMPRESSION`: file compression format in file storages in [federated queries](../../../../concepts/query_execution/federated_query/s3/partition_projection.md). Valid values: [gzip](https://en.wikipedia.org/wiki/Gzip), [zstd](https://en.wikipedia.org/wiki/Zstd), [lz4](https://en.wikipedia.org/wiki/LZ4_(compression_algorithm)), [brotli](https://en.wikipedia.org/wiki/Brotli), [bzip2](https://en.wikipedia.org/wiki/Bzip2), [xz](https://en.wikipedia.org/wiki/XZ_Utils).
-* `PARTITIONED_BY` - a list of [partitioning columns](../../../../concepts/query_execution/federated_query/s3/partitioning.md) of data in file storages in federated queries. Contains a list of columns in the order they are placed in the file storage.
-* `projection.enabled` - a flag for enabling [extended data partitioning](../../../../concepts/query_execution/federated_query/s3/partition_projection.md). Valid values: `true`, `false`.
-* `projection.<field_name>.type` - field type of [extended data partitioning](../../../../concepts/query_execution/federated_query/s3/partition_projection.md). Valid values: `integer`, `enum`, `date`.
-* `projection.<field_name>.<options>` - extended properties of the field of [extended data partitioning](../../../../concepts/query_execution/federated_query/s3/partition_projection.md).
-
-{% endif %}
-
-When reading from a [topic](../../../../concepts/datamodel/topic.md) in [streaming queries](../../../../dev/streaming-query/index.md), you can specify watermarks parameters:
-
-{% include notitle [x](../../../../_includes/watermark_parameters.md) %}
-
-{% if backend_name != "YDB" %}
-
-When specifying hints `SCHEMA` and `COLUMNS`, the type value must be a [structure](../../types/containers.md) type.
->>>>>>> 897c6ae5901 (docs: adapt shared YQL reference to YDB and remove YT-only guidance (#59993))
 
 {% if feature_bulk_tables %}
 
@@ -63,16 +44,12 @@ If you use the `SCHEMA` hint, then with the table functions [EACH](concat.md#eac
 
 {% endif %}
 
-{% endif %}
 
 ## Examples
 
-<<<<<<< HEAD
-=======
 
 {% if backend_name != "YDB" %}
 
->>>>>>> 897c6ae5901 (docs: adapt shared YQL reference to YDB and remove YT-only guidance (#59993))
 ```yql
 SELECT key FROM my_table WITH INFER_SCHEMA;
 SELECT key FROM my_table WITH FORCE_INFER_SCHEMA="42";
@@ -96,8 +73,6 @@ SELECT key, value FROM my_table WITH COLUMNS Struct<value:Int32?>;
 ```yql
 SELECT key, value FROM EACH($my_tables) WITH SCHEMA Struct<key:String, value:List<Int32>>;
 ```
-<<<<<<< HEAD
-=======
 
 
 {% endif %}
@@ -115,19 +90,3 @@ WITH (
 
 {% endif %}
 
-```yql
-SELECT
-    *
-FROM
-    my_topic
-WITH (
-    FORMAT = json_each_row,
-    SCHEMA = (
-        ts String
-    ),
-    WATERMARK = __ydb_write_time - Interval("PT5S"),
-    WATERMARK_GRANULARITY = "PT1S",
-    WATERMARK_IDLE_TIMEOUT = "PT5S"
-);
-```
->>>>>>> 897c6ae5901 (docs: adapt shared YQL reference to YDB and remove YT-only guidance (#59993))

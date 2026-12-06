@@ -65,24 +65,8 @@ SELECT * FROM test;
 
 Префикс не добавляется, если имя таблицы указано как абсолютный путь (начинается с /).
 
-<<<<<<< HEAD
-=======
-### RelativePathPrefix {#relative-path-prefix}
-
-| Тип значения | По умолчанию |
-| --- | --- |
-| Строка | — |
-
-Задаёт префикс путей схемных объектов относительно корня базы данных. Значение `RelativePathPrefix` должно быть строковым литералом и не должно начинаться с `/`. Прагму можно указать только один раз, только на верхнем уровне и только до SQL-операторов. Её нельзя использовать вместе с `TablePathPrefix`. Прагма применяется только к относительным путям схемных объектов в SQL-запросе; абсолютные пути не изменяются.
-
-```yql
-PRAGMA RelativePathPrefix = "folder";
-SELECT * FROM test;
-```
-
 {% if feature_bulk_tables and backend_name != "YDB" %}
 
->>>>>>> 897c6ae5901 (docs: adapt shared YQL reference to YDB and remove YT-only guidance (#59993))
 ### UseTablePrefixForEach {#use-table-prefix-for-each}
 
 | Тип значения | По умолчанию |

@@ -36,15 +36,8 @@
 
 {% endif %}
 
-<<<<<<< HEAD
-=======
-При чтении из [топика](../../../../concepts/datamodel/topic.md) в [потоковых запросах](../../../../dev/streaming-query/index.md) можно указывать параметры watermarks:
-
-{% include notitle [x](../../../../_includes/watermark_parameters.md) %}
-
 {% if backend_name != "YDB" %}
 
->>>>>>> 897c6ae5901 (docs: adapt shared YQL reference to YDB and remove YT-only guidance (#59993))
 При задании подсказок `SCHEMA` и `COLUMNS` в качестве значения типа type должен быть задан тип [структуры](../../types/containers.md).
 
 {% if feature_bulk_tables %}
@@ -82,8 +75,6 @@ SELECT key, value FROM my_table WITH COLUMNS Struct<value:Int32?>;
 ```yql
 SELECT key, value FROM EACH($my_tables) WITH SCHEMA Struct<key:String, value:List<Int32>>;
 ```
-<<<<<<< HEAD
-=======
 
 {% endif %}
 
@@ -100,19 +91,3 @@ WITH (
 
 {% endif %}
 
-```yql
-SELECT
-    *
-FROM
-    my_topic
-WITH (
-    FORMAT = json_each_row,
-    SCHEMA = (
-        ts String
-    ),
-    WATERMARK = __ydb_write_time - Interval("PT5S"),
-    WATERMARK_GRANULARITY = "PT1S",
-    WATERMARK_IDLE_TIMEOUT = "PT5S"
-);
-```
->>>>>>> 897c6ae5901 (docs: adapt shared YQL reference to YDB and remove YT-only guidance (#59993))

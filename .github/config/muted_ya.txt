@@ -40,6 +40,7 @@ ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesDdl.StreamingQuer
 ydb/core/kqp/ut/federated_query/scheme KqpSchemeExternalTable.ExternalTableDataSourceUsesLogicalDatabase-enableRelativePaths
 ydb/core/kqp/ut/olap KqpOlapColumnDefaults.CompactionAndActualizationKeepFill
 ydb/core/kqp/ut/olap KqpOlapColumnDefaults.SparsedDefaultChangeViaPlainKeepsValues
+ydb/core/kqp/ut/olap KqpOlapScanCleanup.ColumnDataRequestAfterCleanupDoesNotCrash
 ydb/core/kqp/ut/olap/storage KqpOlapDictionary.DictCompactionAndActualization
 ydb/core/kqp/ut/query KqpAnalyze.AnalyzeTable+ColumnStore
 ydb/core/kqp/ut/query KqpAnalyze.AnalyzeTable-ColumnStore

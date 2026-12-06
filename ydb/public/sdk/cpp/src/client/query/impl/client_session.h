@@ -11,29 +11,22 @@ class TSafeTSessionImplHolder;
 
 class TSession::TImpl : public TKqpSessionCommon {
 public:
+    static TImpl& Get(TCreateSessionResult& result) { return *result.Session_.SessionImpl_; }
+
     struct TAttachSessionArgs {
-        TAttachSessionArgs(NThreading::TPromise<TCreateSessionResult> promise,
-            std::string sessionId,
-            std::string endpoint,
-            std::shared_ptr<TQueryClient::TImpl> client,
-            std::weak_ptr<ISessionClient> sessionClient)
-            : Promise(promise)
-            , SessionId(std::move(sessionId))
-            , Endpoint(std::move(endpoint))
-            , Client(client)
-            , SessionClient(sessionClient)
-        { }
         NThreading::TPromise<TCreateSessionResult> Promise;
         std::string SessionId;
         std::string Endpoint;
         std::shared_ptr<TQueryClient::TImpl> Client;
         std::weak_ptr<ISessionClient> SessionClient;
+        std::uint64_t OwnerNodeId;
     };
 
     using TResponse = Ydb::Query::SessionState;
     using TStreamProcessorPtr = NYdbGrpc::IStreamRequestReadProcessor<TResponse>::TPtr;
 
-    TImpl(TStreamProcessorPtr ptr, const std::string& id, const std::string& endpoint, std::weak_ptr<ISessionClient> client);
+    TImpl(TStreamProcessorPtr ptr, const std::string& id, const std::string& endpoint, std::weak_ptr<ISessionClient> client,
+          std::uint64_t ownerNodeId = 0);
     ~TImpl();
 
     static void MakeImplAsync(TStreamProcessorPtr processor, std::shared_ptr<TAttachSessionArgs> args);

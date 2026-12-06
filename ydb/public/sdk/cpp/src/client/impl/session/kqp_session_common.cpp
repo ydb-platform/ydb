@@ -27,10 +27,11 @@ std::uint64_t GetNodeIdFromSession(const std::string& sessionId) {
 
 TKqpSessionCommon::TKqpSessionCommon(
     const std::string& sessionId, const std::string& endpoint,
-    bool isOwnedBySessionPool)
+    bool isOwnedBySessionPool, std::uint64_t poolOwnerNodeId)
     : Lock_()
     , SessionId_(sessionId)
     , EndpointKey_(endpoint, GetNodeIdFromSession(sessionId))
+    , PoolOwnerNodeId_(poolOwnerNodeId)
     , IsOwnedBySessionPool_(isOwnedBySessionPool)
     , State_(S_STANDALONE)
     , TimeToTouch_(TInstant::Now())
@@ -60,7 +61,7 @@ bool TKqpSessionCommon::MarkBroken() {
     std::lock_guard guard(Lock_);
     const bool firstTerminal = !CloseRequested_ && State_ != EState::S_BROKEN;
     if (State_ == EState::S_ACTIVE) {
-        NeedUpdateActiveCounter_ = true;
+        SetNeedUpdateActiveCounter(true);
     }
     State_ = EState::S_BROKEN;
     return firstTerminal;
@@ -78,7 +79,7 @@ bool TKqpSessionCommon::MarkAsClosing() {
         return true;
     }
     if (State_ == EState::S_ACTIVE) {
-        NeedUpdateActiveCounter_ = true;
+        SetNeedUpdateActiveCounter(true);
     }
 
     State_ = EState::S_CLOSING;
@@ -91,23 +92,18 @@ bool TKqpSessionCommon::MarkActive() {
         return false;
     }
     State_ = EState::S_ACTIVE;
-    NeedUpdateActiveCounter_ = false;
+    SetNeedUpdateActiveCounter(false);
     return true;
 }
 
-bool TKqpSessionCommon::MarkIdle() {
+bool TKqpSessionCommon::TryReturnToPool(bool& active) {
     std::lock_guard guard(Lock_);
-    if (CloseRequested_ || State_ == EState::S_BROKEN) {
+    if (CloseRequested_ || (State_ != S_IDLE && State_ != S_ACTIVE)) {
         return false;
     }
-    State_ = EState::S_IDLE;
-    NeedUpdateActiveCounter_ = false;
+    State_ = S_IDLE;
+    active = NeedUpdateActiveCounter_.exchange(false, std::memory_order_relaxed);
     return true;
-}
-
-bool TKqpSessionCommon::CanReturnToPool() const {
-    std::lock_guard guard(Lock_);
-    return State_ == S_IDLE && !CloseRequested_;
 }
 
 bool TKqpSessionCommon::IsOwnedBySessionPool() const {
@@ -121,11 +117,11 @@ TKqpSessionCommon::EState TKqpSessionCommon::GetState() const {
 }
 
 void TKqpSessionCommon::SetNeedUpdateActiveCounter(bool flag) {
-    NeedUpdateActiveCounter_ = flag;
+    NeedUpdateActiveCounter_.store(flag, std::memory_order_relaxed);
 }
 
 bool TKqpSessionCommon::NeedUpdateActiveCounter() const {
-    return NeedUpdateActiveCounter_;
+    return NeedUpdateActiveCounter_.load(std::memory_order_relaxed);
 }
 
 // We need lock here because this method can be called from different thread

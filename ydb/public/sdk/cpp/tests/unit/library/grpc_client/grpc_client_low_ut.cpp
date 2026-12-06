@@ -1,6 +1,10 @@
 #include <ydb/public/sdk/cpp/src/library/grpc/client/grpc_client_low.h>
 
+#include <grpcpp/generic/async_generic_service.h>
+#include <grpcpp/generic/generic_stub.h>
 #include <library/cpp/testing/unittest/registar.h>
+#include <util/generic/scope.h>
+#include <util/system/event.h>
 
 using namespace NYdbGrpc;
 
@@ -10,6 +14,13 @@ public:
     TTestStub(std::shared_ptr<grpc::ChannelInterface> channelInterface)
         : ChannelInterface(channelInterface)
     {}
+
+    std::unique_ptr<grpc::GenericClientAsyncReaderWriter> Open(grpc::ClientContext* context, grpc::CompletionQueue* queue, void* tag) {
+        UNIT_ASSERT_C(ChannelInterface, "A closed channel submitted an RPC");
+        auto stream = grpc::GenericStub(ChannelInterface).PrepareCall(context, "/test.Stream/Idle", queue);
+        stream->StartCall(tag);
+        return stream;
+    }
 };
 
 namespace NYdbGrpc::inline Dev {
@@ -201,6 +212,66 @@ Y_UNIT_TEST_SUITE(ChannelPoolTests) {
 
     }
 } // ChannelPoolTests ut suite
+
+Y_UNIT_TEST_SUITE(ChannelRetirementTests) {
+    struct TService {
+        using Stub = TTestStub;
+    };
+
+    Y_UNIT_TEST(RetainedServiceRejectsNewCallAfterChannelClose) {
+        TGRpcClientLow client(1);
+        std::stop_source lifetime;
+        auto connection = [&] {
+            TStubsHolder holder(nullptr, lifetime.get_token());
+            return client.CreateGRpcServiceConnection<TService>(holder);
+        }();
+
+        UNIT_ASSERT(connection->GetStopToken() == lifetime.get_token());
+        lifetime.request_stop();
+        TGrpcStatus result;
+        connection->DoStreamRequest<grpc::ByteBuffer, grpc::ByteBuffer>([&](TGrpcStatus&& status, auto stream) {
+            result = std::move(status);
+            UNIT_ASSERT(!stream);
+        }, &TTestStub::Open);
+        UNIT_ASSERT_VALUES_EQUAL(result.GRpcStatusCode, static_cast<int>(grpc::StatusCode::CANCELLED));
+        UNIT_ASSERT_VALUES_EQUAL(result.Msg, "Channel is closed");
+    }
+
+    Y_UNIT_TEST(ClosingChannelFinishesAnIdleStream) {
+        class TIdleService final : public grpc::CallbackGenericService {
+            grpc::ServerGenericBidiReactor* CreateReactor(grpc::GenericCallbackServerContext*) override {
+                class TIdleStream final : public grpc::ServerGenericBidiReactor {
+                    void OnCancel() override { Finish(grpc::Status::CANCELLED); }
+                    void OnDone() override { delete this; }
+                };
+                return new TIdleStream;
+            }
+        } idleService;
+        auto server = grpc::ServerBuilder().RegisterCallbackGenericService(&idleService).BuildAndStart();
+        UNIT_ASSERT(server);
+        TManualEvent opened, finished;
+        IStreamRequestReadWriteProcessor<grpc::ByteBuffer, grpc::ByteBuffer>::TPtr stream;
+        TGrpcStatus result;
+        TGRpcClientLow client(1);
+        Y_DEFER { client.Stop(true); };
+        std::stop_source lifetime;
+        TStubsHolder holder(server->InProcessChannel({}), lifetime.get_token());
+        auto connection = client.CreateGRpcServiceConnection<TService>(holder);
+        connection->DoStreamRequest<grpc::ByteBuffer, grpc::ByteBuffer>([&](TGrpcStatus&&, auto value) {
+            stream = std::move(value);
+            opened.Signal();
+        }, &TTestStub::Open);
+        UNIT_ASSERT(opened.WaitT(TDuration::Seconds(10)));
+        UNIT_ASSERT(stream);
+        stream->AddFinishedCallback([&](TGrpcStatus&& status) {
+            result = std::move(status);
+            finished.Signal();
+        });
+        lifetime.request_stop();
+        UNIT_ASSERT(finished.WaitT(TDuration::Seconds(10)));
+        UNIT_ASSERT_VALUES_EQUAL(result.GRpcStatusCode, static_cast<int>(grpc::StatusCode::CANCELLED));
+    }
+}
 
 Y_UNIT_TEST_SUITE(StreamRequestReadWriteProcessorTests) {
     Y_UNIT_TEST(RejectsOperationsQueuedAfterWritesDone) {

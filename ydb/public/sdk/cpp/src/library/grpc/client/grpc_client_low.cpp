@@ -155,10 +155,14 @@ TChannelPool::TChannelPool(const TTcpKeepAliveSettings& tcpKeepAliveSettings, co
 void TChannelPool::GetStubsHolderLocked(
     const std::string& channelId,
     const TGRpcClientConfig& config,
-    std::function<void(TStubsHolder&)> cb)
+    std::function<void(TStubsHolder&)> cb,
+    const std::stop_token& channelStop)
 {
     {
         std::shared_lock readGuard(RWMutex_);
+        if (channelStop.stop_requested()) {
+            return;
+        }
         const auto it = Pool_.find(channelId);
         if (it != Pool_.end()) {
             if (!it->second.IsChannelBroken() && !(Now() > it->second.GetLastUseTime() + UpdateReUseTime_)) {
@@ -168,13 +172,16 @@ void TChannelPool::GetStubsHolderLocked(
     }
     {
         std::unique_lock writeGuard(RWMutex_);
+        if (channelStop.stop_requested()) {
+            return;
+        }
         {
             auto it = Pool_.find(channelId);
             if (it != Pool_.end()) {
                 if (!it->second.IsChannelBroken()) {
-                    EraseFromQueueByTime(it->second.GetLastUseTime(), channelId);
                     auto now = Now();
                     LastUsedQueue_.emplace(now, channelId);
+                    EraseFromQueueByTime(it->second.GetLastUseTime(), channelId);
                     it->second.SetLastUseTime(now);
                     return cb(it->second);
                 } else {
@@ -185,9 +192,14 @@ void TChannelPool::GetStubsHolderLocked(
             }
         }
         auto mutator = NImpl::CreateGRpcSocketMutator(TcpKeepAliveSettings_, TcpNoDelay_);
-        // will be destroyed inside grpc
-        cb(Pool_.emplace(channelId, CreateChannelInterface(config, mutator)).first->second);
-        LastUsedQueue_.emplace(Pool_.at(channelId).GetLastUseTime(), channelId);
+        auto it = Pool_.try_emplace(channelId, CreateChannelInterface(config, mutator), channelStop).first;
+        try {
+            LastUsedQueue_.emplace(it->second.GetLastUseTime(), channelId);
+        } catch (...) {
+            Pool_.erase(it);
+            throw;
+        }
+        cb(it->second);
     }
 }
 
@@ -211,8 +223,8 @@ void TChannelPool::DeleteExpiredStubsHolders() {
 
 void TChannelPool::EraseFromQueueByTime(const TInstant& lastUseTime, const std::string& channelId) {
     auto [begin, end] = LastUsedQueue_.equal_range(lastUseTime);
-    auto pos = std::find_if(begin, end, [&](auto a){return a.second == channelId;});
-    Y_ABORT_UNLESS(pos != LastUsedQueue_.end(), "data corruption at TChannelPool");
+    auto pos = std::find_if(begin, end, [&](const auto& entry){ return entry.second == channelId; });
+    Y_ABORT_UNLESS(pos != end, "data corruption at TChannelPool");
     LastUsedQueue_.erase(pos);
 }
 

@@ -308,6 +308,7 @@ TGRpcConnectionsImpl::TGRpcConnectionsImpl(std::shared_ptr<IConnectionsParams> p
     , DefaultDatabase_(params->GetDatabase())
     , DefaultCredentialsProviderFactory_(params->GetCredentialsProviderFactory())
     , DiscoveryLongPollTimeout_(params->GetDiscoveryLongPollTimeout())
+    , GrpcChannelCloseTimeout_(params->GetGrpcChannelCloseTimeout())
     , StateTracker_(this, DiscoveryLongPollTimeout_ != TDuration::Zero())
     , DefaultDiscoveryMode_(params->GetDiscoveryMode())
     , MaxQueuedRequests_(params->GetMaxQueuedRequests())
@@ -327,7 +328,7 @@ TGRpcConnectionsImpl::TGRpcConnectionsImpl(std::shared_ptr<IConnectionsParams> p
     , TcpNoDelay_(params->GetTcpNoDelay())
     , SocketIdleTimeout_(TDeadline::SafeDurationCast(params->GetSocketIdleTimeout()))
 #ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
-    , ChannelPool_(TcpKeepAliveSettings_, params->GetSocketIdleTimeout(), TcpNoDelay_)
+    , ChannelPool_(std::make_shared<NYdbGrpc::TChannelPool>(TcpKeepAliveSettings_, params->GetSocketIdleTimeout(), TcpNoDelay_))
 #endif
     , MetricRegistry_(params->GetExternalMetricRegistry())
     , TraceProvider_(params->GetTraceProvider())
@@ -348,7 +349,7 @@ TGRpcConnectionsImpl::TGRpcConnectionsImpl(std::shared_ptr<IConnectionsParams> p
                 return false;
             }
 
-            ChannelPool_.DeleteExpiredStubsHolders();
+            ChannelPool_->DeleteExpiredStubsHolders();
             return true;
         };
         AddPeriodicTask(channelPoolUpdateWrapper, SocketIdleTimeout_ / 10);

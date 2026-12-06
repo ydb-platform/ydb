@@ -1705,6 +1705,7 @@ TSessionInspectorFn TSession::TImpl::GetSessionInspector(
                 );
         } else {
             session.Session_.SessionImpl_->SetNeedUpdateActiveCounter(needUpdateActiveSessionCounter);
+            client->ValidateSession(session);
             promise.SetValue(std::move(session));
         }
     };

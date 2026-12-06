@@ -55,6 +55,7 @@ public:
     void StartPeriodicHostScanTask();
 
     TAsyncCreateSessionResult GetSession(const TCreateSessionSettings& settings);
+    void ValidateSession(TCreateSessionResult& result);
     i64 GetActiveSessionCount() const;
     i64 GetActiveSessionsLimit() const;
     i64 GetCurrentPoolSize() const;
@@ -139,6 +140,7 @@ public:
 
     bool ReturnSession(TKqpSessionCommon* sessionImpl) override;
     void DeleteSession(TKqpSessionCommon* sessionImpl) override;
+    void DisposeSession(TKqpSessionCommon* sessionImpl);
     void PessimizeNode(std::uint64_t nodeId) override;
     ui32 GetSessionRetryLimit() const;
 

@@ -103,8 +103,9 @@ void TSession::TImpl::StartAsyncRead(TStreamProcessorPtr ptr, std::weak_ptr<ISes
     });
 }
 
-TSession::TImpl::TImpl(TStreamProcessorPtr ptr, const std::string& sessionId, const std::string& endpoint, std::weak_ptr<ISessionClient> client)
-    : TKqpSessionCommon(sessionId, endpoint, true)
+TSession::TImpl::TImpl(TStreamProcessorPtr ptr, const std::string& sessionId, const std::string& endpoint,
+                       std::weak_ptr<ISessionClient> client, std::uint64_t ownerNodeId)
+    : TKqpSessionCommon(sessionId, endpoint, true, ownerNodeId)
     , StreamProcessor_(ptr)
     , SessionClient_(client)
     , SessionHolder(std::make_shared<TSafeTSessionImplHolder>(this))
@@ -158,7 +159,7 @@ void TSession::TImpl::NewSmartShared(TStreamProcessorPtr ptr, std::shared_ptr<TA
             std::move(st),
             TSession(
                 args->Client,
-                new TSession::TImpl(ptr, args->SessionId, args->Endpoint, args->SessionClient)
+                new TSession::TImpl(ptr, args->SessionId, args->Endpoint, args->SessionClient, args->OwnerNodeId)
             )
         )
     );

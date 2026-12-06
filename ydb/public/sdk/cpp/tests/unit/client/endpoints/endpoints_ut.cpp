@@ -128,6 +128,44 @@ Y_UNIT_TEST_SUITE(EndpointElector) {
         UNIT_ASSERT_VALUES_EQUAL(TStringBuilder() << TEndpointKey("One", 1), "{ Endpoint: One, NodeId: 1}");
     }
 
+    Y_UNIT_TEST(SessionOwnerUsesNumberedMembershipAndLegacyAddresses) {
+        TEndpointElectorSafe elector;
+        const TEndpointKey owner("proxy", 17);
+        UNIT_ASSERT(!elector.IsSessionOwnerPresent(owner));
+        elector.SetNewState({{"proxy", 0}, {"alias", 0}});
+        UNIT_ASSERT(elector.IsSessionOwnerPresent(owner));
+        UNIT_ASSERT(!elector.IsSessionOwnerPresent({"missing", 17}));
+
+        elector.SetNewState({{"proxy", 0}, {"numbered", 0, "", 42}});
+        UNIT_ASSERT(!elector.IsSessionOwnerPresent(owner));
+        UNIT_ASSERT(elector.IsSessionOwnerPresent(owner, 42));
+        UNIT_ASSERT(!elector.IsSessionOwnerPresent({"numbered", 42}, 17));
+        UNIT_ASSERT(elector.IsSessionOwnerPresent({"proxy", 0}));
+        UNIT_ASSERT(elector.IsSessionOwnerPresent({"numbered", 0}));
+        UNIT_ASSERT(!elector.IsSessionOwnerPresent({"missing", 0}));
+
+        elector.SetNewState({});
+        UNIT_ASSERT(!elector.IsSessionOwnerPresent(owner));
+        UNIT_ASSERT(!elector.IsSessionOwnerPresent({"proxy", 0}));
+    }
+
+    Y_UNIT_TEST(SessionOwnerSurvivesAliasRemovalAndTracksAddressReassignment) {
+        TEndpointElectorSafe elector;
+        elector.SetNewState({{"first", 0, "", 17}, {"second", 0, "", 17}});
+        TTestObj linked;
+        UNIT_ASSERT(elector.LinkObjToEndpoint(TEndpointKey(17), &linked, nullptr));
+        elector.SetNewState({{"second", 0, "", 17}});
+        UNIT_ASSERT(elector.IsSessionOwnerPresent({"first", 17}));
+        UNIT_ASSERT(!linked.HostRemoved());
+
+        elector.SetNewState({{"second", 0, "", 42}});
+        UNIT_ASSERT(linked.HostRemoved());
+        UNIT_ASSERT(!elector.IsSessionOwnerPresent({"second", 17}));
+        UNIT_ASSERT(elector.IsSessionOwnerPresent({"second", 42}));
+        elector.SetNewState({{"second", 0, "", 17}});
+        UNIT_ASSERT(elector.IsSessionOwnerPresent({"second", 17}));
+    }
+
     Y_UNIT_TEST(DiffOnRemove) {
         TEndpointElectorSafe elector;
         auto removed = elector.SetNewState(std::vector<TEndpointRecord>{{"Two", 2}, {"One", 1}});

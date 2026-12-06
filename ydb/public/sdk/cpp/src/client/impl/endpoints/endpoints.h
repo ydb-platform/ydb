@@ -1,7 +1,10 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
+#include <memory>
 #include <shared_mutex>
+#include <stop_token>
 #include <unordered_map>
 #include <vector>
 #include <string>
@@ -9,12 +12,20 @@
 
 namespace NYdb::inline Dev {
 
+struct TEndpointChannel {
+    explicit TEndpointChannel(uint64_t id) : CacheKey('\0' + std::to_string(id)) {}
+    // gRPC targets are C strings. A leading NUL reserves a key for this channel in the SDK cache.
+    const std::string CacheKey;
+    std::stop_source Calls;
+};
+
 struct TEndpointRecord {
     std::string Endpoint;
     std::int32_t Priority;
     std::string SslTargetNameOverride;
     std::uint64_t NodeId = 0;
     std::string Location;
+    std::shared_ptr<const TEndpointChannel> Channel;
 
     TEndpointRecord()
         : Endpoint()
@@ -83,13 +94,23 @@ public:
     virtual size_t Size() const = 0;
 };
 
+class INodeRemovalObserver {
+public:
+    virtual ~INodeRemovalObserver() = default;
+    virtual void OnNodesRemoved() = 0;
+};
+
 class TEndpointObj;
 class TEndpointElectorSafe {
 public:
     TEndpointElectorSafe() = default;
 
     // Sets new endpoints, returns removed
-    std::vector<std::string> SetNewState(std::vector<TEndpointRecord>&& records);
+    using TRemovedCallback = std::function<void(const std::vector<std::string>&)>;
+    std::vector<std::string> SetNewState(std::vector<TEndpointRecord>&& records, const TRemovedCallback& onRemoved = {});
+
+    bool IsSessionOwnerPresent(const TEndpointKey& owner, std::uint64_t reportedNodeId = 0) const;
+    void ObserveNodeRemoval(std::weak_ptr<INodeRemovalObserver> observer);
 
     // Allows to get stats
     void SetStatCollector(const NSdkStats::TStatCollector::TEndpointElectorStatCollector& endpointStatCollector);
@@ -98,7 +119,7 @@ public:
     TEndpointRecord GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred = false) const;
 
     // Move endpoint to the end
-    void PessimizeEndpoint(const std::string& endpoint);
+    void PessimizeEndpoint(const std::string& endpoint, const std::stop_token& calls = {});
 
     // Move all endpoints of a certain node to the end
     void PessimizeNode(const std::uint64_t nodeId);
@@ -135,6 +156,8 @@ private:
     std::vector<TEndpointRecord> Records_;
     std::unordered_map<std::string, TEndpointRecord> KnownEndpoints_;
     std::unordered_map<ui64, TKnownEndpoint> KnownEndpointsByNodeId_;
+    std::vector<std::weak_ptr<INodeRemovalObserver>> NodeObservers_;
+    bool HasNodeIds_ = false;
     std::int32_t BestK_ = -1;
     size_t PessimizedEndpointCount_ = 0;
     std::atomic_int PessimizationRatio_ = 0;

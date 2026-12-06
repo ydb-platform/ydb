@@ -1,3 +1,5 @@
+* `TDriverConfig::SetGrpcChannelCloseTimeout()` closes a discovered endpoint's SDK channel and cancels its RPCs and streams after the address has been absent for the configured duration. Table and Query session pools reject sessions from unlisted owners.
+
 * Added `TSchemeEntry::Version`, the database schema version, set only for a database.
 
 * Fixed the C++ SDK dropping literal defaults when copying table schemas.

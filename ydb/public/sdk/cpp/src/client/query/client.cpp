@@ -429,39 +429,12 @@ public:
     }
 
     void DeleteSession(TKqpSessionCommon* sessionImpl) override {
-        if (sessionImpl->IsOwnedBySessionPool()) {
-            if (SessionPool_.CheckAndFeedWaiterNewSession(sessionImpl->NeedUpdateActiveCounter())) {
-                // We requested new session for waiter which already incremented
-                // active session counter and old session will be deleted
-                // - skip update active counter in this case
-                sessionImpl->SetNeedUpdateActiveCounter(false);
-            }
-        }
-
-        if (sessionImpl->NeedUpdateActiveCounter()) {
-            SessionPool_.DecrementActiveCounter();
-        }
-
+        SessionPool_.OnSessionDeleted(*sessionImpl);
         delete sessionImpl;
     }
 
     bool ReturnSession(TKqpSessionCommon* sessionImpl) override {
-        const auto state = sessionImpl->GetState();
-        if (state != TSession::TImpl::S_ACTIVE && state != TSession::TImpl::S_IDLE) {
-            return false;
-        }
-
-        //TODO: Remove this copy-paste from table client
-        bool needUpdateCounter = sessionImpl->NeedUpdateActiveCounter();
-        // Also removes NeedUpdateActiveCounter flag
-        if (!sessionImpl->MarkIdle()) {
-            return false;
-        }
-        if (!SessionPool_.ReturnSession(sessionImpl, needUpdateCounter)) {
-            sessionImpl->SetNeedUpdateActiveCounter(needUpdateCounter);
-            return false;
-        }
-        return true;
+        return SessionPool_.ReturnSession(sessionImpl);
     }
 
     void PessimizeNode(std::uint64_t nodeId) override {
@@ -482,11 +455,15 @@ public:
         const auto sessionId = resp->session_id();
         request.set_session_id(sessionId);
 
-        auto args = std::make_shared<TSession::TImpl::TAttachSessionArgs>(promise, sessionId, endpoint, client, client);
-
-        // Do not pass client timeout here. Session must be alive
+        // The attach stream has the lifetime of the session.
         TRpcRequestSettings rpcSettings;
         rpcSettings.PreferredEndpoint = TEndpointKey(endpoint, GetNodeIdFromSession(sessionId));
+        if (auto failure = SessionPool_.CheckSessionOwner(rpcSettings.PreferredEndpoint, resp->node_id())) {
+            SessionPool_.OnSessionCreationFailed();
+            promise.SetValue(TCreateSessionResult(std::move(*failure), TSession{}));
+            return;
+        }
+        auto args = std::make_shared<TSession::TImpl::TAttachSessionArgs>(promise, sessionId, endpoint, client, client, resp->node_id());
 
         Connections_->StartReadStream<
             Ydb::Query::V1::QueryService,
@@ -543,34 +520,20 @@ public:
         return promise.GetFuture();
     }
 
+    void ValidateSession(TCreateSessionResult& result) {
+        SessionPool_.ValidateForCheckout<TSession::TImpl>(result, [] { return TSession{}; });
+    }
+
     TAsyncCreateSessionResult GetSession(const TCreateSessionSettings& settings) {
-        class TQueryClientGetSessionCtx : public NSessionPool::IGetSessionCtx {
+        class TQueryClientGetSessionCtx : public NSessionPool::TGetSessionCtx<TImpl, TCreateSessionResult, TRpcRequestSettings> {
         public:
-            TQueryClientGetSessionCtx(std::shared_ptr<TQueryClient::TImpl> client, const TCreateSessionSettings& settings)
-                : Promise(NThreading::NewPromise<TCreateSessionResult>())
-                , Client(client)
-                , RpcSettings(TRpcRequestSettings::Make(settings))
-            {}
+            using TGetSessionCtx::TGetSessionCtx;
 
-            TAsyncCreateSessionResult GetFuture() {
-                return Promise.GetFuture();
-            }
-
-            void ReplyError(TStatus status) override {
-                TSession session;
-                ScheduleReply(TCreateSessionResult(std::move(status), std::move(session)));
-            }
-
-            void ReplySessionToUser(TKqpSessionCommon* session) override {
-                TCreateSessionResult val(
-                    TStatus(TPlainStatus()),
-                    TSession(
-                        Client,
-                        static_cast<TSession::TImpl*>(session)
-                    )
-                );
-
-                ScheduleReply(std::move(val));
+            void Reply(TStatus status, TKqpSessionCommon* impl) override {
+                auto session = impl ? TSession(Client, static_cast<TSession::TImpl*>(impl)) : TSession{};
+                auto result = TCreateSessionResult(std::move(status), std::move(session));
+                Client->ValidateSession(result);
+                Promise.SetValue(std::move(result));
             }
 
             void ReplyNewSession() override {
@@ -581,9 +544,10 @@ public:
                     this->Client->Settings_.SessionPoolSettings_.UseDeferredSessionCreation_ ? 
                     deferredRpcSettings :
                     RpcSettings).Subscribe(
-                    [promise = Promise, obs](TAsyncCreateSessionResult future) mutable
+                    [promise = Promise, obs, client = Client](TAsyncCreateSessionResult future) mutable
                 {
                     auto val = future.ExtractValue();
+                    client->ValidateSession(val);
                     if (obs) {
                         obs->End(val.GetStatus(), val.GetEndpoint());
                     }
@@ -602,35 +566,9 @@ public:
                     );
                 }
             }
-
-            void ScheduleOnDeadlineWaiterCleanup() override {
-                Client->Connections_->ScheduleDelayedTask(
-                    [client = Client]() {
-                        client->SessionPool_.ClearOldWaiters();
-                    },
-                    GetDeadline()
-                );
-            }
-
-            TDeadline GetDeadline() const override {
-                return std::min(RpcSettings.Deadline, TDeadline::AfterDuration(NSessionPool::MAX_WAIT_SESSION_TIMEOUT));
-            }
-
-        private:
-            void ScheduleReply(TCreateSessionResult val) {
-                Promise.SetValue(std::move(val));
-            }
-
-            NThreading::TPromise<TCreateSessionResult> Promise;
-            std::shared_ptr<TQueryClient::TImpl> Client;
-            const TRpcRequestSettings RpcSettings;
         };
 
-        auto ctx = std::make_unique<TQueryClientGetSessionCtx>(shared_from_this(), settings);
-        auto future = ctx->GetFuture();
-        SessionPool_.GetSession(std::move(ctx));
-
-        return future;
+        return SessionPool_.GetSession<TQueryClientGetSessionCtx>(shared_from_this(), settings, *Connections_);
     }
 
     int64_t GetActiveSessionCount() const {
@@ -646,6 +584,9 @@ public:
     }
 
     void StartPeriodicSessionPoolTask() {
+        if (DbDriverState_->DiscoveryMode != EDiscoveryMode::Off) {
+            SessionPool_.ObserveSessionOwners(DbDriverState_->EndpointPool.GetSessionEndpoints(), shared_from_this());
+        }
         // Session pool guarantees than client is alive during call callbacks
         auto deletePredicate = [this](TKqpSessionCommon* s, size_t sessionsCount) {
 

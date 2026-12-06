@@ -30,9 +30,11 @@ public:
     virtual NThreading::TFuture<TListEndpointsResult> GetEndpoints(std::shared_ptr<TDbDriverState> dbState) = 0;
     virtual void AddPeriodicTask(TPeriodicCb&& cb, TDeadline::Duration period) = 0;
     virtual void PostToResponseQueue(std::function<void()>&& f) = 0;
-#ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
-    virtual void DeleteChannels(const std::vector<std::string>& endpoints) = 0;
-#endif
+    virtual TDuration GetGrpcChannelCloseTimeout() const = 0;
+    virtual std::shared_ptr<NYdbGrpc::TChannelPool> GetChannelPool() const = 0;
+    virtual NYdbGrpc::IQueueClientContextPtr CreateContext() = 0;
+    virtual void ScheduleCallback(TDuration timeout, std::function<void(bool)> callback,
+                                  NYdbGrpc::IQueueClientContextPtr context) = 0;
     virtual TBalancingPolicy::TImpl GetBalancingSettings() const = 0;
     virtual bool StartStatCollecting(::NMonitoring::IMetricRegistry* sensorsRegistry) = 0;
     virtual ::NMonitoring::TMetricRegistry* GetMetricRegistry() = 0;

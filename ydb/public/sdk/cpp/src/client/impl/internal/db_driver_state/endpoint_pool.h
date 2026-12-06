@@ -27,14 +27,13 @@ using TAsyncListEndpointsResult = NThreading::TFuture<TListEndpointsResult>;
 using TListEndpointsResultProvider = std::function<TAsyncListEndpointsResult()>;
 
 struct TEndpointUpdateResult {
-    std::vector<std::string> Removed;
     TPlainStatus DiscoveryStatus;
     bool Unchanged = false;
 };
 
 class TEndpointPool {
 public:
-    TEndpointPool(TListEndpointsResultProvider&& provider, const IInternalClient* client);
+    TEndpointPool(TListEndpointsResultProvider&& provider, IInternalClient* client);
     ~TEndpointPool();
     enum class EUpdate { FullRefresh, UserRequest, RenewLongPoll };
     std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> UpdateAsync(
@@ -46,7 +45,8 @@ public:
     void CancelLongPoll();
     TEndpointRecord GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred = false) const;
     TDuration TimeSinceLastUpdate() const;
-    void BanEndpoint(const std::string& endpoint);
+    TEndpointElectorSafe& GetSessionEndpoints() { return Elector_; }
+    void BanEndpoint(const std::string& endpoint, const std::stop_token& calls = {});
     void BanNodeId(std::uint64_t nodeId);
     int GetPessimizationRatio();
     bool LinkObjToEndpoint(const TEndpointKey& endpoint, TEndpointObj* obj, const void* tag);
@@ -67,7 +67,10 @@ private:
     std::function<void()> PrepareRenewal(TDeadline::TimePoint at);
 
 private:
+    class TClosingChannels;
     TListEndpointsResultProvider Provider_;
+    const std::shared_ptr<NYdbGrpc::TChannelPool> ChannelPool_;
+    const std::shared_ptr<TClosingChannels> ClosingChannels_;
     std::mutex Mutex_;
     std::string SnapshotHash_;
     TLongPollCallback LongPollCallback_;

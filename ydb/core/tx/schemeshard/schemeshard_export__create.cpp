@@ -1868,6 +1868,12 @@ private:
         case EState::AutoDropping:
         case EState::Dropping:
             if (itemIdx < exportInfo->Items.size()) {
+                const auto& item = exportInfo->Items.at(itemIdx);
+                // Cancellation and Forget may have started a new cleanup while an
+                // earlier table drop was still waiting for completion notification.
+                if (item.State != EState::Dropping || item.WaitTxId != txId) {
+                    return;
+                }
                 FinishDropTable(exportInfo, itemIdx, true, db);
             } else {
                 SendNotificationsIfFinished(exportInfo, true); // for tests

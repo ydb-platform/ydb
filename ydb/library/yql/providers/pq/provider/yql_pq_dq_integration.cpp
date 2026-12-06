@@ -671,10 +671,14 @@ public:
                     if (filterPredicateSql.size() > 4000) {
                         filterPredicateSql = filterPredicateSql.substr(0, 4000) + "...";
                     }
-                    ctx.AddWarning(TIssue(ctx.GetPosition(node.Pos()), "Row dispatcher will use the predicate: " + filterPredicateSql));
+                    TIssue predicateWarning(ctx.GetPosition(node.Pos()), "Row dispatcher will use the predicate: " + filterPredicateSql);
+                    predicateWarning.Severity = TSeverityIds::S_WARNING;
+                    ctx.AddWarning(predicateWarning);
                 }
                 if (sharedReading && !watermarkExprSql.empty()) {
-                    ctx.AddWarning(TIssue(ctx.GetPosition(node.Pos()), "Row dispatcher will use watermark expr: " + watermarkExprSql));
+                    TIssue watermarkWarning(ctx.GetPosition(node.Pos()), "Row dispatcher will use watermark expr: " + watermarkExprSql);
+                    watermarkWarning.Severity = TSeverityIds::S_WARNING;
+                    ctx.AddWarning(watermarkWarning);
                 }
                 sourceType = PqSource;
             }

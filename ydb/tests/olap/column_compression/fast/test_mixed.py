@@ -1,5 +1,6 @@
 import logging
 import os
+import pytest
 import yatest.common
 from datetime import datetime, timedelta
 import ydb
@@ -36,6 +37,43 @@ class TestMixedCompression(object):
     def teardown_class(cls):
         cls.ydb_client.stop()
         cls.cluster.stop()
+
+    @pytest.mark.parametrize("suffix, compression_settings", [
+        ("reset", ""),
+        ("off", "algorithm=off"),
+        ("lz4", "algorithm=lz4"),
+        ("zstd", "algorithm=zstd"),
+        ("zstd_zero", "algorithm=zstd, level=0"),
+        ("zstd_max", "algorithm=zstd, level=22"),
+        ("upper_off", "algorithm=OFF"),
+        ("mixed_lz4", "algorithm=Lz4"),
+        ("upper_zstd", "algorithm=ZSTD, level=3"),
+    ])
+    def test_create_and_alter_with_same_compression(self, suffix, compression_settings):
+        table_path = f"{self.test_dir}/same_compression_{suffix}"
+        self.ydb_client.query(
+            f"""
+                CREATE TABLE `{table_path}` (
+                    key Uint64 NOT NULL,
+                    created Utf8 COMPRESSION({compression_settings}),
+                    altered Utf8,
+                    PRIMARY KEY(key)
+                )
+                WITH (STORE = COLUMN)
+            """
+        )
+        self.ydb_client.query(
+            f"""
+                ALTER TABLE `{table_path}`
+                    ADD COLUMN added Utf8 COMPRESSION({compression_settings});
+            """
+        )
+        self.ydb_client.query(
+            f"""
+                ALTER TABLE `{table_path}`
+                    ALTER COLUMN altered SET COMPRESSION({compression_settings});
+            """
+        )
 
     def test_create_with_mixed_value_compression(self):
         table_path = f"{self.test_dir}/create_mixed_value_table"

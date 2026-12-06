@@ -1790,13 +1790,7 @@ bool ParseCompressionSettings(
         const auto key = sKV.Item(0).Cast<TCoAtom>().Value();
         const auto& settingVal = sKV.Item(1).Ref();
         if (key == "algorithm" && settingVal.IsCallable("String")) {
-            const auto algoVal = settingVal.Child(0)->Content();
-            if (algoVal != "lz4" && algoVal != "zstd" && algoVal != "off") {
-                ctx.AddError(TIssue(ctx.GetPosition(settingVal.Pos()), TStringBuilder()
-                    << "Unknown compression algorithm: " << algoVal));
-                return false;
-            }
-            compression->SetAlgorithm(TString(algoVal));
+            compression->SetAlgorithm(TString(settingVal.Child(0)->Content()));
         } else if (key == "level" && (settingVal.IsCallable("Uint64") || settingVal.IsCallable("Int64"))) {
             compression->SetLevel(FromString<i64>(settingVal.Child(0)->Content()));
         } else {
@@ -1806,12 +1800,6 @@ bool ParseCompressionSettings(
                 << "\". Only algorithm and level settings supported for column COMPRESSION"));
             return false;
         }
-    }
-
-    if (compression->HasLevel() && !compression->HasAlgorithm()) {
-        ctx.AddError(TIssue(ctx.GetPosition(settings.Pos()), TStringBuilder()
-            << "compression level specified without an algorithm"));
-        return false;
     }
 
     return true;

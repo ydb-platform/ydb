@@ -175,7 +175,94 @@ Y_UNIT_TEST_SUITE(ColumnCompressionConversion) {
         UNIT_ASSERT(!serializer.HasArrowCompression());
     }
 
-    Y_UNIT_TEST_TWIN(PublicRequestValidatesCompressionLevel, AddColumn) {
+    Y_UNIT_TEST_TWIN(SqlCreateAndAlterUseSameCompressionRules, AddColumn) {
+        struct TAlgorithmCase {
+            const char* Name;
+            std::optional<NKikimrSchemeOp::EColumnCodec> Codec;
+        };
+        const TAlgorithmCase algorithms[] = {
+            {nullptr, std::nullopt},
+            {"off", NKikimrSchemeOp::ColumnCodecPlain},
+            {"OFF", NKikimrSchemeOp::ColumnCodecPlain},
+            {"lz4", NKikimrSchemeOp::ColumnCodecLZ4},
+            {"Lz4", NKikimrSchemeOp::ColumnCodecLZ4},
+            {"zstd", NKikimrSchemeOp::ColumnCodecZSTD},
+            {"ZSTD", NKikimrSchemeOp::ColumnCodecZSTD},
+            {"rar", std::nullopt},
+            {"", std::nullopt},
+        };
+        const std::optional<i64> levels[] = {
+            std::nullopt,
+            static_cast<i64>(ZSTD_minCLevel()) - 1,
+            ZSTD_minCLevel(),
+            -1, 0, 3,
+            ZSTD_maxCLevel(),
+            static_cast<i64>(ZSTD_maxCLevel()) + 1,
+            4294967299LL,
+            Min<i64>(), Max<i64>(),
+        };
+        for (const auto& algorithm : algorithms) {
+            for (const auto level : levels) {
+                TString expectedError;
+                if (algorithm.Name && !algorithm.Codec) {
+                    expectedError = "Unknown compression algorithm";
+                } else if (level && !algorithm.Name) {
+                    expectedError = "Compression level specified without an algorithm";
+                } else if (level && algorithm.Codec != NKikimrSchemeOp::ColumnCodecZSTD) {
+                    expectedError = "Compression level is only supported for zstd";
+                } else if (level && (*level < ZSTD_minCLevel() || *level > ZSTD_maxCLevel())) {
+                    expectedError = "out of range";
+                }
+
+                NYql::TColumnCompression createCompression;
+                if (algorithm.Name) {
+                    createCompression.Algorithm = TString(algorithm.Name);
+                }
+                if (level) {
+                    createCompression.Level = *level;
+                }
+                NKikimrSchemeOp::TOlapColumnDescription createColumn;
+                auto createStatus = Ydb::StatusIds::SUCCESS;
+                TString createError;
+                // This is the same entry point as SQL CREATE TABLE in the KQP gateway.
+                const bool valid = FillColumnCompression(createCompression, createColumn, createStatus, createError);
+                const auto& createSerializer = createColumn.GetSerializer();
+                UNIT_ASSERT_VALUES_EQUAL_C(valid, expectedError.empty(), createError);
+                UNIT_ASSERT_VALUES_EQUAL(createStatus, valid ? Ydb::StatusIds::SUCCESS : Ydb::StatusIds::BAD_REQUEST);
+                if (!valid) {
+                    UNIT_ASSERT_STRING_CONTAINS(createError, expectedError);
+                } else if (algorithm.Codec) {
+                    UNIT_ASSERT_VALUES_EQUAL(createSerializer.GetClassName(), "ARROW_SERIALIZER");
+                    const auto& compression = createSerializer.GetArrowCompression();
+                    UNIT_ASSERT(compression.GetCodec() == *algorithm.Codec);
+                    UNIT_ASSERT_VALUES_EQUAL(compression.HasLevel(), level.has_value());
+                    if (level) {
+                        UNIT_ASSERT_VALUES_EQUAL(compression.GetLevel(), *level);
+                    }
+                } else {
+                    UNIT_ASSERT(!createSerializer.HasClassName());
+                    UNIT_ASSERT(!createSerializer.HasArrowCompression());
+                }
+
+                auto request = MakeRequest(AddColumn, level, algorithm.Name ? algorithm.Name : "");
+                if (!algorithm.Name) {
+                    auto* column = AddColumn ? request.mutable_add_columns(0) : request.mutable_alter_columns(0);
+                    column->MutableCompression()->ClearAlgorithm();
+                }
+                NKikimrSchemeOp::TModifyScheme result;
+                auto status = Ydb::StatusIds::SUCCESS;
+                TString error;
+                UNIT_ASSERT_VALUES_EQUAL_C(BuildAlterColumnTableModifyScheme(&request, &result, {}, status, error), valid, error);
+                UNIT_ASSERT_VALUES_EQUAL(status, createStatus);
+                UNIT_ASSERT_VALUES_EQUAL(error, createError);
+                if (valid) {
+                    UNIT_ASSERT_VALUES_EQUAL(GetSerializer(result, AddColumn).SerializeAsString(), createSerializer.SerializeAsString());
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(PublicCreateAndAlterValidateCompressionLevel, AddColumn) {
         using TCompression = Ydb::Table::ColumnCompression;
         auto check = [&](TCompression::Algorithm algorithm, std::optional<i32> level, bool valid) {
             Ydb::Table::AlterTableRequest request;
@@ -189,12 +276,25 @@ Y_UNIT_TEST_SUITE(ColumnCompressionConversion) {
             if (level) {
                 column->mutable_compression()->set_compression_level(*level);
             }
+            Ydb::Table::CreateTableRequest createRequest;
+            auto* createColumn = createRequest.add_columns();
+            *createColumn = *column;
+            createColumn->mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::UTF8);
+            NKikimrSchemeOp::TColumnTableDescription createResult;
+            auto createStatus = Ydb::StatusIds::SUCCESS;
+            TString createError;
+            UNIT_ASSERT_VALUES_EQUAL_C(FillColumnDescription(createResult, createRequest.columns(), createStatus, createError), valid, createError);
+
             NKikimrSchemeOp::TModifyScheme result;
             auto status = Ydb::StatusIds::SUCCESS;
             TString error;
             UNIT_ASSERT_VALUES_EQUAL_C(BuildAlterColumnTableModifyScheme(&request, &result, {}, status, error), valid, error);
             UNIT_ASSERT_VALUES_EQUAL(status, valid ? Ydb::StatusIds::SUCCESS : Ydb::StatusIds::BAD_REQUEST);
+            UNIT_ASSERT_VALUES_EQUAL(status, createStatus);
+            UNIT_ASSERT_VALUES_EQUAL(error, createError);
             if (valid) {
+                UNIT_ASSERT_VALUES_EQUAL(GetSerializer(result, AddColumn).SerializeAsString(),
+                    createResult.GetSchema().GetColumns(0).GetSerializer().SerializeAsString());
                 const auto& compression = GetSerializer(result, AddColumn).GetArrowCompression();
                 UNIT_ASSERT_VALUES_EQUAL(compression.HasLevel(), level.has_value());
                 if (level) {

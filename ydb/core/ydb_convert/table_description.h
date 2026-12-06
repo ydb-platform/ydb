@@ -23,12 +23,14 @@ namespace NKikimrSchemeOp {
     class TIndexedTableCreationConfig;
     class TModifyScheme;
     class TMultiColumnStatisticsDescription;
+    class TOlapColumnDescription;
     class TPathDescription;
     class TSequenceDescription;
     class TTableDescription;
 }
 
 namespace NYql{
+    struct TColumnCompression;
     struct TKikimrTableMetadata;
 }
 
@@ -136,6 +138,8 @@ void FillColumnDescription(Ydb::Table::DescribeTableResult& out, const NKikimrSc
 void FillColumnDescription(Ydb::Table::CreateTableRequest& out, const NKikimrSchemeOp::TColumnTableDescription& in);
 void FillColumnTableIndexDescription(Ydb::Table::CreateTableRequest& out, const NKikimrSchemeOp::TColumnTableDescription& in);
 // in
+bool FillColumnCompression(const NYql::TColumnCompression& from, NKikimrSchemeOp::TOlapColumnDescription& out,
+    Ydb::StatusIds::StatusCode& status, TString& error);
 bool FillColumnDescription(NKikimrSchemeOp::TTableDescription& out,
     const google::protobuf::RepeatedPtrField<NKikimrKqp::TKqpColumnMetadataProto>& in,
     Ydb::StatusIds::StatusCode& status, TString& error);

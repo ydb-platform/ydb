@@ -39,6 +39,7 @@
 
 #include <util/generic/hash_set.h>
 #include <util/generic/hash.h>
+#include <util/string/ascii.h>
 
 #include <optional>
 
@@ -1643,7 +1644,7 @@ struct TColumnCompressionAlgorithm {
     }
 
     bool Matches(TStringBuf algorithm) const {
-        return InternalAlgorithm == algorithm;
+        return AsciiEqualsIgnoreCase(InternalAlgorithm, algorithm);
     }
 };
 
@@ -1662,18 +1663,17 @@ std::optional<NKikimrSchemeOp::EColumnCodec> GetColumnCompressionCodec(TAlgorith
     return std::nullopt;
 }
 
-template <class TColumnDesc, typename TAlgorithm>
-bool FillColumnCompressionSettings(TColumnDesc* to, bool hasAlgorithm, TAlgorithm algorithm,
+template <typename TAlgorithm>
+bool FillColumnCompressionSettings(NKikimrSchemeOp::TOlapColumn::TSerializer* serializer, bool hasAlgorithm, TAlgorithm algorithm,
     std::optional<i64> level, Ydb::StatusIds::StatusCode& status, TString& error)
 {
     const auto codec = hasAlgorithm ? GetColumnCompressionCodec(algorithm) : std::nullopt;
-    auto* serializer = to->MutableSerializer();
     if (hasAlgorithm) {
         serializer->SetClassName("ARROW_SERIALIZER");
         auto* arrowCompression = serializer->MutableArrowCompression();
         if (!codec) {
             status = Ydb::StatusIds::BAD_REQUEST;
-            error = TStringBuilder() << "Unsupported compression algorithm " << algorithm << " in compression settings";
+            error = TStringBuilder() << "Unknown compression algorithm " << algorithm << " in compression settings";
             return false;
         }
         arrowCompression->SetCodec(*codec);
@@ -1705,6 +1705,14 @@ bool FillColumnCompressionSettings(TColumnDesc* to, bool hasAlgorithm, TAlgorith
 
 } // anonymous namespace
 
+bool FillColumnCompression(const NYql::TColumnCompression& from, NKikimrSchemeOp::TOlapColumnDescription& out,
+    Ydb::StatusIds::StatusCode& status, TString& error)
+{
+    return FillColumnCompressionSettings(out.MutableSerializer(), from.Algorithm.Defined(),
+        from.Algorithm ? TStringBuf(*from.Algorithm) : TStringBuf{},
+        from.Level ? std::optional<i64>(*from.Level) : std::nullopt, status, error);
+}
+
 template <class TColumnDesc>
 bool FillColumnCompression(
     const Ydb::Table::ColumnMeta& from, TColumnDesc* to, Ydb::StatusIds::StatusCode& status, TString& error) {
@@ -1713,7 +1721,7 @@ bool FillColumnCompression(
         return true;
     }
     const auto& compression = from.compression();
-    return FillColumnCompressionSettings(to, compression.has_algorithm(), ui32(compression.algorithm()),
+    return FillColumnCompressionSettings(to->MutableSerializer(), compression.has_algorithm(), ui32(compression.algorithm()),
         compression.has_compression_level() ? std::optional<i64>(compression.compression_level()) : std::nullopt,
         status, error);
 }
@@ -1948,7 +1956,7 @@ static bool FillAlterColumnDescription(const NKikimrKqp::TKqpColumnMetadataProto
     }
     if (column.HasCompression()) {
         const auto& compression = column.GetCompression();
-        if (!FillColumnCompressionSettings(description, compression.HasAlgorithm(), TStringBuf(compression.GetAlgorithm()),
+        if (!FillColumnCompressionSettings(description->MutableSerializer(), compression.HasAlgorithm(), TStringBuf(compression.GetAlgorithm()),
             compression.HasLevel() ? std::optional<i64>(compression.GetLevel()) : std::nullopt, status, error))
         {
             return false;

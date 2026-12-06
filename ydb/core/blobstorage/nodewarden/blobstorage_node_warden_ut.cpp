@@ -11,7 +11,9 @@
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
 #include <ydb/core/control/immediate_control_board_impl.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk.h>
+#include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_impl.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_tools.h>
+#include <ydb/core/blobstorage/pdisk/metadata/blobstorage_pdisk_metadata.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_data.h>
 #include <ydb/core/blobstorage/crypto/default.h>
 #include <ydb/library/pdisk_io/aio.h>
@@ -1820,6 +1822,75 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             delayed.Unblock();
             receive(stale, true);
         }
+    }
+
+    Y_UNIT_TEST(OfflineMetadataReadRejectsUncertainRecord) {
+        TTempDir dir;
+        const TString path = dir() + "/pdisk";
+        FormatPDiskRandomKeys(path, 1_GB, NPDisk::SmallDiskMaximumChunkSize, 12345, true, nullptr, true);
+        NKikimrBlobStorage::TPDiskMetadataRecord record;
+        auto* base = record.MutableCommittedStorageConfig();
+        base->SetGeneration(41);
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(base);
+        record.MutablePromisedBallot()->SetRound(8);
+        record.MutablePromisedBallot()->SetRootId("B");
+        ui64 offset;
+        {
+            TTestBasicRuntime runtime(1, false);
+            Setup(runtime, path, nullptr, [](TAppPrepare& app) {
+                app.FeatureFlags.SetForceDistconfDisable(true);
+            }, {}, /*setupController=*/false, /*strandPDisk=*/true);
+            const auto edge = runtime.AllocateEdgeActor();
+            const auto warden = MakeBlobStorageNodeWardenID(runtime.GetNodeId(0));
+            TActorId disk;
+            auto observer = runtime.AddObserver<NPDisk::TEvWriteMetadata>([&](const auto& ev) {
+                if (TStringBuf(ev->Get()->Metadata) == record.SerializeAsString()) {
+                    disk = ev->GetRecipientRewrite();
+                }
+            });
+            const auto write = [&] {
+                runtime.Send(new IEventHandle(warden, edge, new NStorage::TEvNodeWardenWriteMetadata(path, record)));
+                const auto reply = runtime.GrabEdgeEventRethrow<NStorage::TEvNodeWardenWriteMetadataResult>(edge, TDuration::Seconds(30));
+                UNIT_ASSERT(reply && reply->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::OK);
+            };
+            write();
+            auto* proposal = record.MutableProposedStorageConfig();
+            proposal->SetGeneration(42);
+            NStorage::SetStorageConfigParent(*proposal, *base);
+            NStorage::TDistributedConfigKeeper::UpdateFingerprint(proposal);
+            record.MutableAcceptedBallot()->CopyFrom(record.GetPromisedBallot());
+            write();
+            UNIT_ASSERT(disk);
+            runtime.Send(new IEventHandle(disk, edge, new NPDisk::TEvYardControl(NPDisk::TEvYardControl::GetPDiskPointer, nullptr)));
+            auto pointer = runtime.GrabEdgeEventRethrow<NPDisk::TEvYardControlResult>(edge, TDuration::Seconds(30));
+            UNIT_ASSERT(pointer && pointer->Get()->Status == NKikimrProto::OK);
+            auto* pdisk = reinterpret_cast<NPDisk::TPDisk*>(pointer->Get()->Cookie);
+            TGuard<TMutex> guard(pdisk->StateMutex);
+            const auto& slots = pdisk->GetFormattedMeta().Slots;
+            const auto slot = std::ranges::find_if(slots, [](const auto& item) { return item.second == NPDisk::NMeta::ESlotState::OCCUPIED; });
+            UNIT_ASSERT(slot != slots.end());
+            offset = pdisk->Format.Offset(slot->first.ChunkIdx, slot->first.OffsetInSectors) + sizeof(NPDisk::TMetadataHeader);
+        }
+
+        const auto read = [&] { return NPDisk::ReadPDiskMetadata(path, {}); };
+        const auto checkAccepted = [&] {
+            const auto accepted = read();
+            UNIT_ASSERT(accepted);
+            UNIT_ASSERT_VALUES_EQUAL(accepted->SerializeAsString(), record.SerializeAsString());
+        };
+        const auto flipByte = [&] {
+            TFile device(path, OpenExisting | RdWr);
+            ui8 byte;
+            UNIT_ASSERT_VALUES_EQUAL(device.Pread(&byte, sizeof(byte), offset), sizeof(byte));
+            byte ^= 1;
+            device.Pwrite(&byte, sizeof(byte), offset);
+            device.Flush();
+        };
+        checkAccepted();
+        flipByte();
+        UNIT_ASSERT_EXCEPTION_CONTAINS(read(), yexception, "cannot verify the latest metadata");
+        flipByte();
+        checkAccepted();
     }
 
     void WaitForPDiskInitialization(TTestBasicRuntime& runtime, ui32 pdiskId) {

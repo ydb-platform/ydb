@@ -67,6 +67,11 @@ def test_ballot_metadata_round_trip(tmp_path, accepted):
     config = tmp_path / "replacement.yaml"
     config.write_text(yaml.safe_dump({"metadata": {"kind": "MainConfig", "version": 1, "cluster": ""}, "config": {}}))
     if not accepted:
+        result = run_cli([*write, "--proposed-yaml", str(config)], allow_nonzero=True)
+        assert result.returncode != 0
+        assert "Cannot use --proposed-yaml with a promised ballot" in result.stderr, result.stderr
+        assert read_record() == record
+
         base.Generation += 1
         src.write_text(text_format.MessageToString(record))
         run_cli([*write, "--committed-yaml", str(config)])

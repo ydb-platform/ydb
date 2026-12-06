@@ -514,6 +514,10 @@ public:
             Cerr << "Cannot use --clear-proposed, --proposed-yaml or --committed-yaml with an accepted ballot" << Endl;
             return EXIT_FAILURE;
         }
+        if (rec.HasPromisedBallot() && !ProposedYamlPath.empty()) {
+            Cerr << "Cannot use --proposed-yaml with a promised ballot" << Endl;
+            return EXIT_FAILURE;
+        }
 
         auto applyYaml = [&](const TString& path, const char* label, auto* cfg) -> bool {
             if (path.empty()) {

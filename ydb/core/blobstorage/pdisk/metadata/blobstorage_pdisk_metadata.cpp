@@ -95,8 +95,8 @@ std::optional<NKikimrBlobStorage::TPDiskMetadataRecord> ReadPDiskMetadata(
 
         void Handle(NPDisk::TEvReadMetadataResult::TPtr ev) {
             auto* msg = ev->Get();
-            auto outcome = msg->Outcome;
-            switch (msg->Outcome) {
+            auto outcome = msg->Uncertain ? NPDisk::EPDiskMetadataOutcome::ERROR : msg->Outcome;
+            switch (outcome) {
                 case NPDisk::EPDiskMetadataOutcome::OK: {
                     TRope rope(std::move(msg->Metadata));
                     TRopeStream stream(rope.begin(), rope.size());
@@ -109,7 +109,7 @@ std::optional<NKikimrBlobStorage::TPDiskMetadataRecord> ReadPDiskMetadata(
                 case NPDisk::EPDiskMetadataOutcome::NO_METADATA:
                     break;
                 case NPDisk::EPDiskMetadataOutcome::ERROR:
-                    Result.Error = "ERROR";
+                    Result.Error = msg->Uncertain ? "cannot verify the latest metadata" : "ERROR";
                     break;
             }
             Result.Outcome = outcome;

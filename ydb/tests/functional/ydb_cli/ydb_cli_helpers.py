@@ -83,7 +83,11 @@ class BaseCliTestWithDatabase:
         exit_code: int = 0
 
     @classmethod
-    def execute_ydb_cli_command(cls, args, database: Optional[str] = None, endpoint: Optional[str] = None, stdin=None, stdout=None, env=None, check_exit_code: bool = True, timeout: Optional[float] = None) -> ExecutionResult:
+    def execute_ydb_cli_command(
+        cls, args, database: Optional[str] = None, endpoint: Optional[str] = None,
+        stdin=None, stdout=None, env=None, check_exit_code: bool = True,
+        timeout: Optional[float] = None,
+    ) -> ExecutionResult:
         if database is None:
             database = cls.root_dir
         if endpoint is None:

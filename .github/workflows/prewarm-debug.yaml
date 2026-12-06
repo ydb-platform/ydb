@@ -8,9 +8,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        build_preset: ["release", "relwithdebinfo"]
+        build_preset: ["debug", "relwithdebinfo"]
         branch: ["main"]
-    runs-on: [ self-hosted, auto-provisioned, "${{ format('build-preset-{0}', matrix.build_preset) }}" ]
+    runs-on: [ self-hosted, auto-provisioned, build-preset-relwithdebinfo ]
     name: Build and test ${{ matrix.build_preset }} on ${{ matrix.branch }}
     steps:
     - name: Checkout
@@ -27,6 +27,7 @@ jobs:
       uses: ./.github/actions/build_and_test_ya
       with:
         build_preset: ${{ matrix.build_preset }}
+        build_profile: dev-cache-warm-${{ matrix.build_preset }}
         build_target: "ydb/"
         increment: false
         run_tests: false

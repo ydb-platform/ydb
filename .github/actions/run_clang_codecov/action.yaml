@@ -105,10 +105,18 @@ runs:
           exit 1
         fi
 
+        profile_dir=$(mktemp -d)
+        profile_helper=ydb/ci/build_profiles/build_profiles.py
+        if [[ "$GITHUB_EVENT_NAME" == pull_request_target ]]; then
+          profile_helper="_trusted_coverage_ci/$profile_helper"
+        fi
+        python3 -I "$profile_helper" ci-tests --ci-only --output-dir "$profile_dir"
+        mapfile -t coverage_profile < "$profile_dir/args"
+        rm -f "$profile_dir"/{args,sanitize,reproduction-args}
+        rmdir "$profile_dir"
         params=(
-          -tA --build profile
+          -tA "${coverage_profile[@]}"
           --clang-coverage --coverage-report --keep-temps
-          -DDEBUGINFO_LINES_ONLY # Match PR-check and avoid DWARF32 overflows in large test binaries.
           "-DCOVERAGE_TARGET_REGEXP=${REGEXP}"
           "--coverage-exclude-regexp=${EXCL}"
           --test-threads "${TEST_THREADS}"

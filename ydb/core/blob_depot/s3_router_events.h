@@ -64,11 +64,14 @@ namespace NKikimr::NStorage {
         ui64 TabletId;
         ui32 Generation;
         NKikimrBlobDepot::TS3BackendSettings Settings;
+        ui32 GroupId;
 
-        TEvNodeWardenAcquireBlobDepotS3Router(ui64 tabletId, ui32 generation, NKikimrBlobDepot::TS3BackendSettings settings)
+        TEvNodeWardenAcquireBlobDepotS3Router(ui64 tabletId, ui32 generation, NKikimrBlobDepot::TS3BackendSettings settings,
+                ui32 groupId = 0)
             : TabletId(tabletId)
             , Generation(generation)
             , Settings(std::move(settings))
+            , GroupId(groupId)
         {}
     };
 
@@ -83,6 +86,20 @@ namespace NKikimr::NStorage {
             : TabletId(tabletId)
             , Generation(generation)
             , Router(router)
+        {}
+    };
+
+    struct TEvNodeWardenBlobDepotS3Credentials
+        : TEventLocal<TEvNodeWardenBlobDepotS3Credentials, TEvBlobStorage::EvNodeWardenBlobDepotS3Credentials>
+    {
+        const ui64 Revision;
+        TString AccessKey;
+        TString SecretKey;
+
+        TEvNodeWardenBlobDepotS3Credentials(ui64 revision, TString accessKey, TString secretKey)
+            : Revision(revision)
+            , AccessKey(std::move(accessKey))
+            , SecretKey(std::move(secretKey))
         {}
     };
 

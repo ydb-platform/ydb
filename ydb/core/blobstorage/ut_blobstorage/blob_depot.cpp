@@ -1593,6 +1593,22 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         UNIT_ASSERT(requestedCredit);
     }
 
+    Y_UNIT_TEST(StandaloneGroupsRejectBackupCredentialReferences) {
+        TEnvironmentSetup env(MakeCoolingTestSettings());
+        auto backend = MakeS3Settings("standalone-credentials");
+        CreateS3VirtualGroup(env, backend);
+        backend.SetCredentialRef("backup-pile");
+        const auto update = TryReconfigureS3Group(env, backend);
+        UNIT_ASSERT(!update.GetSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(update.GetErrorDescription(), "managed backup pile");
+
+        NKikimrBlobStorage::TConfigRequest request;
+        AddS3VirtualGroup(env, request, backend, "second-depot");
+        const auto allocate = env.Invoke(request);
+        UNIT_ASSERT(!allocate.GetSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(allocate.GetErrorDescription(), "managed backup pile");
+    }
+
     Y_UNIT_TEST(AsyncS3ConfirmedRouteChangePreservesPublishedData) {
         TEnvironmentSetup env(MakeCoolingTestSettings());
         const TString bucket = "confirmed-s3-route";

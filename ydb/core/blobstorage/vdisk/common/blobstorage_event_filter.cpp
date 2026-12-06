@@ -23,6 +23,7 @@ namespace NKikimr {
             TEvBlobStorage::EvControllerProposeGroupKey,
             TEvBlobStorage::EvControllerRegisterNode,
             TEvBlobStorage::EvControllerGetGroup,
+            TEvBlobStorage::EvControllerGetBackupCredentials,
         };
 
         static const ui32 eventsFromSystemToPeer[] = {
@@ -37,6 +38,9 @@ namespace NKikimr {
             TEvBlobStorage::EvVCheckReadinessResult,
             TEvBlobStorage::EvVCompactResult,
             TEvBlobStorage::EvControllerNodeServiceSetUpdate,
+            TEvBlobStorage::EvControllerBackupCredentials,
+            TEvBlobStorage::EvControllerBackupCredentialsChanged,
+            TEvBlobStorage::EvControllerSetBackupCredentialsResult,
         };
 
         static const ui32 eventsIntraSystem[] = {

@@ -91,6 +91,7 @@ public:
     std::atomic<size_t> ModeCalls{0};
     std::atomic<size_t> JoinCalls{0};
     std::atomic<size_t> ProvisionCalls{0};
+    std::atomic<size_t> BackupCredentialsCalls{0};
     std::atomic<size_t> DestroyCalls{0};
     std::atomic<size_t> RollbackCalls{0};
     std::atomic<bool> SkipBscValidation{false};
@@ -150,6 +151,15 @@ public:
                   request->updates(0).pile_name() == "secondary" &&
                   request->updates(0).state() == Ydb::Bridge::PileState::NOT_SYNCHRONIZED,
                   "Joining must mark the requested pile as not synchronized");
+        return ReplySuccess(context, response);
+    }
+
+    grpc::Status SetBackupCredentials(grpc::ServerContext* context, const Ydb::Bridge::SetBackupCredentialsRequest* request,
+            Ydb::Bridge::SetBackupCredentialsResponse* response) override {
+        ++BackupCredentialsCalls;
+        CHECK_EXP(request->pile_name() == "archive", "Backup credentials must target the named pile");
+        CHECK_EXP(request->access_key() == "test-access" && request->secret_key() == "test-secret",
+            "The credential pair must reach the service");
         return ReplySuccess(context, response);
     }
 
@@ -335,6 +345,43 @@ Y_UNIT_TEST_SUITE(BridgeCli) {
         UNIT_ASSERT_VALUES_EQUAL(operation["kind"].GetString(), "ROLLBACK");
         UNIT_ASSERT_VALUES_EQUAL(operation["error_reason"].GetString(), "storage controller unavailable");
         UNIT_ASSERT_VALUES_EQUAL(service.ClusterCalls.load(), 2);
+    }
+
+    Y_UNIT_TEST_F(BackupPileAndVirtualMemberDiagnostics, TBridgeCliFixture) {
+        auto& service = Service<TBridgeService>();
+        service.ClusterResult.mutable_pile_states(1)->set_type(Ydb::Bridge::PileState::BACKUP);
+        auto* pile = PrepareSummary().add_piles();
+        pile->set_pile_name("secondary");
+        pile->set_pending_backup_configs(1);
+
+        NJson::TJsonValue json;
+        UNIT_ASSERT(NJson::ReadJsonTree(RunList({"--detailed", "--format", "json"}), &json));
+        UNIT_ASSERT_VALUES_EQUAL(json["piles"][1]["type"].GetString(), "BACKUP");
+        UNIT_ASSERT_VALUES_EQUAL(json["synchronization_summary"]["piles"][0]["pending_backup_configs"].GetUInteger(), 1);
+
+        auto* group = PrepareGroups().add_groups();
+        group->set_group_id(100);
+        group->set_pile_name("secondary");
+        group->set_virtual_group_id(200);
+        group->set_blob_depot_id(300);
+        group->set_virtual_group_state("WORKING");
+        group->set_desired_config_revision(4);
+        group->set_applied_config_revision(3);
+        group->set_provisioning_error("configuration pending");
+        UNIT_ASSERT(NJson::ReadJsonTree(RunList({"groups", "--database-path", "/Root/app", "--format", "json"}), &json));
+        const auto& row = json["groups"][0];
+        UNIT_ASSERT_VALUES_EQUAL(row["virtual_group_id"].GetUInteger(), 200);
+        UNIT_ASSERT_VALUES_EQUAL(row["blob_depot_id"].GetUInteger(), 300);
+        UNIT_ASSERT_VALUES_EQUAL(row["desired_config_revision"].GetUInteger(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(row["applied_config_revision"].GetUInteger(), 3);
+        UNIT_ASSERT(!row.Has("physical_group_id"));
+        UNIT_ASSERT_VALUES_EQUAL(row["virtual_group_state"].GetString(), "WORKING");
+        UNIT_ASSERT_VALUES_EQUAL(row["provisioning_error"].GetString(), "configuration pending");
+        const auto pretty = RunList({"groups", "--database-path", "/Root/app", "--detailed"});
+        UNIT_ASSERT_STRING_CONTAINS(pretty, "BlobDepot tablet");
+        UNIT_ASSERT_STRING_CONTAINS(pretty, "configuration pending");
+        const auto csv = RunList({"groups", "--database-path", "/Root/app", "--detailed", "--format", "csv"});
+        UNIT_ASSERT(!csv.Contains("virtual_group_id") && !csv.Contains("configuration pending"));
     }
 
     Y_UNIT_TEST_F(ListHelpShowsViewsAndOptions, TBridgeCliFixture) {
@@ -980,4 +1027,18 @@ Y_UNIT_TEST_SUITE(BridgeCli) {
         UNIT_ASSERT_VALUES_EQUAL(service.ClusterCalls.load(), 3);
         UNIT_ASSERT_VALUES_EQUAL(service.LegacyRollbackStatus.Calls.load(), 3);
     }
+    Y_UNIT_TEST_F(BackupCredentialsAreReadFromStdin, TBridgeCliFixture) {
+        const TList<TString> args{"-e", GetEndpoint(), "-d", GetDatabase(), "-y", "admin", "cluster", "bridge",
+            "set-backup-credentials", "archive", "--from-stdin"};
+        const THashMap<TString, TString> env{{"YDB_TOKEN", "bridge-admin-token"}};
+        const auto output = RunCliWithInput(args, R"({"access_key":"test-access","secret_key":"test-secret"})", env);
+        UNIT_ASSERT_VALUES_EQUAL(output, "Backup pile credentials updated.\n");
+        for (const char* invalid : {"test-secret", R"({"access_key":"test-access"})",
+                R"({"access_key":"test-access","secret_key":""})"}) {
+            ExpectFail();
+            UNIT_ASSERT(RunCliWithInput(args, invalid, env).empty());
+        }
+        UNIT_ASSERT_VALUES_EQUAL(Service<TBridgeService>().BackupCredentialsCalls.load(), 1);
+    }
+
 }

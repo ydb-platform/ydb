@@ -26,7 +26,7 @@ namespace NKikimr::NBlobDepot {
         if (settings) {
             RouterGeneration = Self->Executor()->Generation();
             Self->Send(MakeBlobStorageNodeWardenID(Self->SelfId().NodeId()),
-                new NStorage::TEvNodeWardenAcquireBlobDepotS3Router(Self->TabletID(), RouterGeneration, *settings));
+                new NStorage::TEvNodeWardenAcquireBlobDepotS3Router(Self->TabletID(), RouterGeneration, *settings, Self->Config.GetVirtualGroupId()));
             BasePath = MakeS3BasePath(settings->GetSettings(), Self->Config.GetName());
             DeleteRoute = std::make_shared<const TString>(TS3DeleteContext::MakeRouteKey(*settings));
             Bucket = settings->GetSettings().GetBucket();

@@ -104,8 +104,6 @@ Functions for ASCII strings:
 * `String::ReverseBits(String{Flags:AutoMap}) -> String` - Added in the version [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.02.md#string-module)
   Reverses a string, treating it as a bit sequence.
 
-* `String::Soundex(String{Flags:AutoMap}) -> String` - Added in the version [YQL 2026.03](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2026.03.md#string-module)
-  Returns the four-character Soundex code for English-language names.
 
 * `String::IsAscii(String{Flags:AutoMap}) -> Bool`
 

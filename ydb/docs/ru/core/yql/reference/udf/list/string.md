@@ -123,8 +123,6 @@ SELECT String::SplitToList("1,2,3,4,5,6,7", ",", 3 as Limit); -- ["1", "2", "3",
 * `String::ReverseBits(input:String{Flags:AutoMap}) -> String` - добавлена в версии [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.02.md#string-module)
   Разворачивает строку, рассматривая ее как битовую последовательность.
 
-* `String::Soundex(input:String{Flags:AutoMap}) -> String` - добавлена в версии [YQL 2026.03](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2026.03.md#string-module)
-  Возвращает четырёхсимвольный код Soundex для английских имён.
 
 * `String::IsAscii(string:String{Flags:AutoMap}) -> Bool`
 

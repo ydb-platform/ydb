@@ -129,23 +129,6 @@ SELECT FormatType(OptionalType(DataType("Bool"))); -- Bool?
 SELECT FormatType(OptionalType(ParseType("List<String?>"))); -- List<String?>?
 ```
 
-## AsOptionalType {#asoptionaltype}
-
-### Сигнатура
-
-```yql
-AsOptionalType(Type)->опциональный Type
-```
-
-Доступна начиная с версии [YQL 2026.01](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2026.01.md). Идемпотентно добавляет в переданный тип возможность содержать `NULL`. Если тип уже является опциональным, PostgreSQL типом или `NULL`, возвращает его без изменений. В отличие от [OptionalType](#optionaltype), не добавляет дополнительный уровень вложенности для уже опциональных типов.
-
-### Примеры
-
-```yql
-SELECT FormatType(AsOptionalType(DataType("Bool"))); -- Bool?
-SELECT FormatType(AsOptionalType(ParseType("Bool?"))); -- Bool?
-```
-
 ## ListType и StreamType {#listtype}
 
 ### Сигнатура
@@ -281,7 +264,7 @@ SELECT FormatType(CallableType(
 )); -- Callable<(String,[Int64?])->Double>
 ```
 
-## GenericType, UnitType, VoidType, NullType, EmptyListType, EmptyDictType {#generictype}
+## GenericType, UnitType и VoidType {#generictype}
 
 ### Сигнатура
 
@@ -304,7 +287,6 @@ SELECT FormatType(VoidType()); -- Void
 
 ## LinearType, DynamicLinearType {#lineartype}
 
-Для работы с линейными значениями проверьте [версию языка, выбранную сервером](../types/linear.md). Используйте версию не ниже указанной для вызываемой функции.
 
 ### Сигнатура
 
@@ -313,7 +295,6 @@ LinearType(Type)->линейный тип, параметризуемый зад
 ```
 
 Функции доступны начиная с версии [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.04.md).
-Возвращает [линейный](../types/linear.md) тип.
 
 ### Примеры
 

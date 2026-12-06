@@ -50,11 +50,8 @@ As an argument, you may use an arbitrary computable expression with a numeric re
 
 Integers are automatically expanded to 64 bits to reduce the risk of overflow.
 
-<<<<<<< HEAD
-=======
 ### Examples
 
->>>>>>> 897c6ae5901 (docs: adapt shared YQL reference to YDB and remove YT-only guidance (#59993))
 ```yql
 SELECT SUM(value) FROM my_table;
 ```
@@ -402,11 +399,8 @@ Calculating percentiles using the amortized version of the [TDigest](https://git
 
 The first argument (N) must be a table column name. If you need to bypass this restriction, use a subquery. The restriction is introduced to simplify calculations, since the implementation merges the calls with the same first argument (N) into a single pass.
 
-<<<<<<< HEAD
 {% endnote %}
 
-=======
->>>>>>> 897c6ae5901 (docs: adapt shared YQL reference to YDB and remove YT-only guidance (#59993))
 ```yql
 SELECT
     MEDIAN(numeric_column),
@@ -649,8 +643,6 @@ FROM my_table;
 ```
 
 
-<<<<<<< HEAD
-=======
 
 {% if backend_name != "YDB" %}
 
@@ -697,4 +689,3 @@ Choose a reasonable `limit` value, as the aggregation function keeps `limit` ele
 {% endnote %}
 
 {% endif %}
->>>>>>> 897c6ae5901 (docs: adapt shared YQL reference to YDB and remove YT-only guidance (#59993))

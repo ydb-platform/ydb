@@ -42,26 +42,6 @@ SELECT NVL(
 
 Все три примера выше эквивалентны.
 
-## NullIf {#nullif}
-
-Возвращает `NULL`, если оба аргумента равны, иначе возвращает первый аргумент.
-
-### Сигнатура
-
-```yql
-NullIf(T, U)->T?
-NullIf(T?, U)->T?
-```
-
-Функция доступна начиная с версии [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.04.md).
-
-### Примеры
-
-```yql
-SELECT NullIf(1,2); -- 1
-SELECT NullIf(1,1); -- NULL
-```
-
 ## LENGTH {#length}
 
 Возвращает длину строки в байтах. Также эта функция доступна под именем `LEN`.
@@ -125,27 +105,6 @@ SELECT SUBSTRING("abcdefg", 3); -- defg
 
 ```yql
 SELECT SUBSTRING("abcdefg", NULL, 3); -- abc
-```
-
-## Concat {#concat}
-
-Конкатенация одной и более строк.
-
-### Сигнатура
-
-```yql
-Concat((String|Utf8)[?], ...)->(String|Utf8)[?]
-```
-
-Функция доступна начиная с версии [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.04.md).
-Если хотя бы у одной входной строки тип `Optional`, то таким же является и результат.
-Если все входные строки имеют тип `Utf8`, то таким же является и результат, в противном случае - `String`.
-Если хотя бы одна входная строка является `NULL`, то таким же является и результат.
-
-### Примеры
-
-```yql
-SELECT Concat("abc", "de", "f"); -- "abcdef"
 ```
 
 ## FIND {#find}
@@ -1331,81 +1290,8 @@ WithSideEffectsMode(T, mode:string)->T
 SELECT WithSideEffects(MyModule::Func(...)) FROM table
 ```
 
-## ToDynamicLinear
-
-### Сигнатура
-
-```yql
-ToDynamicLinear(Linear<T>)->DynamicLinear<T>
-```
-
-Функция доступна начиная с версии [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.04.md).
-Функция `ToDynamicLinear` преобразует значение из статического [линейного](../types/linear.md) типа в динамический.
-
-## FromDynamicLinear
-
-### Сигнатура
-
-```yql
-FromDynamicLinear(DynamicLinear<T>)->Linear<T>
-```
-
-Функция доступна начиная с версии [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.04.md).
-Функция `FromDynamicLinear` преобразует значение из динамического [линейного](../types/linear.md) типа в статический.
-
-## LinearDestroy
-
-### Сигнатура
-
-```yql
-LinearDestroy(T, [Linear<U1>...])->T
-```
-
-Функция доступна начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md).
-Функция возвращает свой первый аргумент, при этом поглощая 0 или более значений [линейных](../types/linear.md) типов, перечисленных после первого аргумента.
-
-## AsErased, PeekErased {#type_erasure}
-
-### Сигнатура
-
-```yql
-AsErased(T)->Resource<_Erased>
-PeekErased(Resource<_Erased>, type U)->Optional<U>
-```
-
-Функции доступны начиная с версии [YQL 2026.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2026.02.md).
-
-Функция `AsErased` стирает тип значения, приводя любой входной тип в фиксированный. При этом запрещено передавать в `AsErased` [Linear](../types/linear.md) тип (но можно использовать тип `DynamicLinear`).
-Функция `PeekErased` проверяет строгое совпадение оригинального типа с заданным. Если типы не совпадают, возвращается пустой `Optional`, иначе - заполненное значение исходного типа.
-
-Типичное применение этих функций - построение рекурсивных функций и/или данных. Например, тип узла дерева и функция для его создания может выглядеть следующим образом:
-
-```yql
-$erased = TypeOf(AsErased(NULL));
-$nodeType = Struct<value: String, left: Optional<$erased>, right: Optional<$erased>>;
-
-$makeNode = ($value, $left, $right) -> {
-    RETURN CAST(
-        <|
-            value: $value,
-            left: if($left IS NOT NULL, AsErased($left)),
-            right: if($right IS NOT NULL, AsErased($right))
-        |> AS $nodeType
-    );
-};
-```
-
-### Пример
-
-```yql
-$e = AsErased(1);
-SELECT PeekErased($e, Int32), -- 1
-       PeekErased($e, String) -- NULL
-```
-
 ## Block
 
-Для работы с линейными значениями проверьте [версию языка, выбранную сервером](../types/linear.md). Используйте версию не ниже указанной для вызываемой функции.
 
 ### Сигнатура
 
@@ -1415,16 +1301,12 @@ Block(lambda((dependsOnArgument)->T))->T
 
 Функция доступна начиная с версии [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.04.md).
 Функция `Block` выполняет лямбду с одним аргументом (тип которого не определен, так как должен использоваться только как зависимый узел) и возвращает ее выходное значение.
-Зависимые узлы это те, которые используются для управления вычислением недетерминированных функций таких как [Random](#random) или функций, создающих значения [линейных](../types/linear.md) типов.
+Зависимые узлы это те, которые используются для управления вычислением недетерминированных функций таких как [Random](#random) или функций, создающих значения линейных типов.
 
 ### Пример
 
 ```yql
-SELECT Block(($arg)->{
-    $dict = ToMutDict({'key1':123}, $arg); -- используем зависимый узел при создании значения линейного типа
-    $dict = MutDictInsert($dict, 'key2', 456);
-    return FromMutDict($dict);
-}); -- {'key1':123, 'key2': 456}
+SELECT Block(($arg) -> { RETURN Random($arg); });
 ```
 
 
@@ -1676,20 +1558,6 @@ Just(T)->T?
 ```yql
 SELECT
   Just("my_string"); --  String?
-```
-
-## AsOptional {#asoptional}
-
-Доступна начиная с версии [YQL 2026.01](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2026.01.md). Добавляет в переданное значение возможность содержать `NULL`. Если тип значения уже является опциональным, PostgreSQL типом или `NULL`, возвращает его без изменений. В противном случае — оборачивает значение в [Just](#optional-ops). В отличие от [Just](#optional-ops), не добавляет дополнительный уровень вложенности для уже опциональных значений.
-
-### Примеры
-
-```yql
-SELECT
-  AsOptional(42), -- Just(42)
-  AsOptional(NULL), -- NULL
-  AsOptional(Just(42)), -- Just(42)
-  AsOptional(1p); -- 1p
 ```
 
 ## Unwrap {#unwrap}

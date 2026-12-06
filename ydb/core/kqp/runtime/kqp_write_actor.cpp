@@ -3079,6 +3079,8 @@ private:
                 Cookie,
                 std::move(batch));
         }
+        // Preserve task order in the shard queues across executors that reuse sink priorities.
+        PathWriteInfo.at(PathId).WriteActor->FlushBuffer(Cookie);
     }
 
     void FlushWritesToActors() {
@@ -3145,9 +3147,16 @@ private:
 
 class TWriteTasksPlanner {
 public:
-    void AddTask(TKqpWriteTask& task) {
+    void AddTask(TKqpWriteTask& task, ui64 executionId) {
         AFL_ENSURE(!task.IsFinished());
-        AFL_ENSURE(PriorityToBlockedTask.emplace(task.GetPriority(), task).second);
+        if (ExecutionId != executionId) {
+            // Each executor numbers its sinks from zero. Tasks from the previous
+            // executor may still hold paths or wait for them after its sinks close.
+            ExecutionId = executionId;
+            ExecutionBase = FirstUnknownPriority;
+        }
+        const i64 priority = ExecutionBase + task.GetPriority();
+        AFL_ENSURE(PriorityToBlockedTask.emplace(priority, task).second);
         while (PriorityToBlockedTask.contains(FirstUnknownPriority)) {
             ++FirstUnknownPriority;
         }
@@ -3261,6 +3270,8 @@ private:
 
     THashMap<TPathId, TTableLock> TableLocks;
     TMap<i64, std::reference_wrapper<TKqpWriteTask>> PriorityToBlockedTask;
+    std::optional<ui64> ExecutionId;
+    i64 ExecutionBase = 0;
     i64 FirstUnknownPriority = 0;
 };
 
@@ -4580,7 +4591,7 @@ public:
                 settings.Database
             });
 
-        TasksPlanner.AddTask(taskIter->second);
+        TasksPlanner.AddTask(taskIter->second, settings.TransactionSettings.TxId);
         return true;
     }
 

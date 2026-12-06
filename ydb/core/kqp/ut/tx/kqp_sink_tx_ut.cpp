@@ -1,6 +1,7 @@
 #include "kqp_sink_common.h"
 
 #include <ydb/core/base/tablet_pipecache.h>
+#include <ydb/core/kqp/common/buffer/events.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/kqp_user_request_context.h>
@@ -24,6 +25,52 @@ using namespace NYdb;
 using namespace NYdb::NQuery;
 
 Y_UNIT_TEST_SUITE(KqpSinkTx) {
+    Y_UNIT_TEST(CommitPreservesUpsertOrderAcrossExecutors) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false)
+            .SetEnableForceImmediateEffectsExecution(false);
+        auto* config = settings.AppConfig.MutableTableServiceConfig();
+        config->SetEnableStreamWrite(true);
+        config->SetEnableIndexStreamWrite(true);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        config->SetEnableFallbackOnDML(false);
+        config->SetEnableFallbackOnRowTables(false);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetQueryClient();
+        auto session = kikimr.RunCall([&] { return client.GetSession().GetValueSync().GetSession(); });
+        auto create = kikimr.RunCall([&] {
+            return session.ExecuteQuery("CREATE TABLE Items (Key Uint32 NOT NULL, V Uint32 NOT NULL, PRIMARY KEY (Key))",
+                TTxControl::NoTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+        auto tx = kikimr.RunCall([&] {
+            return session.BeginTransaction(TTxSettings::SerializableRW()).ExtractValueSync().GetTransaction();
+        });
+        size_t flushCount = 0;
+        auto flushObserver = kikimr.GetTestServer().GetRuntime()->AddObserver<TEvKqpBuffer::TEvFlush>(
+            [&](auto&) { ++flushCount; });
+        // Each executor assigns priority zero. The first and middle statements overwrite the same key.
+        for (ui32 i = 0; i < 129; ++i) {
+            auto params = TParamsBuilder().AddParam("$k").Uint32(i == 64 ? 0 : i).Build()
+                .AddParam("$v").Uint32(i).Build().Build();
+            auto write = kikimr.RunCall([&] {
+                return session.ExecuteQuery(R"(
+                    DECLARE $k AS Uint32;
+                    DECLARE $v AS Uint32;
+                    UPSERT INTO Items (Key, V) VALUES ($k, $v) RETURNING Key;
+                )", TTxControl::Tx(tx), params).ExtractValueSync();
+            });
+            UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
+        }
+        UNIT_ASSERT_VALUES_EQUAL(flushCount, 0);
+        auto commit = kikimr.RunCall([&] { return tx.Commit().ExtractValueSync(); });
+        UNIT_ASSERT_C(commit.IsSuccess(), commit.GetIssues().ToString());
+        auto read = kikimr.RunCall([&] {
+            return session.ExecuteQuery("SELECT V FROM Items WHERE Key = 0u", TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());
+        CompareYson("[[64u]]", FormatResultSetYson(read.GetResultSet(0)));
+    }
+
     class TDeferredEffects : public TTableDataModificationTester {
     protected:
         void DoExecute() override {

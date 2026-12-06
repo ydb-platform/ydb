@@ -254,7 +254,6 @@ void TWriteSessionActor::Handle(TEvPQProxy::TEvWriteInit::TPtr& ev, const TActor
         {"database", Database},
         {"peerName", PeerName});
     UserAgent = init.GetVersion();
-    LogSession(ctx);
 
     auto* request = new TEvDescribeTopicsRequest({DiscoveryConverter});
     //TODO: GetNode for /Root/PQ then describe from balancer
@@ -621,11 +620,7 @@ void TWriteSessionActor::Handle(NPQ::TEvPartitionWriter::TEvInitResult::TPtr& ev
     Y_ABORT_UNLESS(FullConverter);
     init->SetTopic(FullConverter->GetClientsideName());
 
-    YDB_LOG_INFO_CTX(ctx, "Session inited",
-        {"cookie", Cookie},
-        {"partition", Partition},
-        {"maxSeqNo", maxSeqNo},
-        {"sessionId", OwnerCookie});
+    LogSession(ctx);
 
     Handler->Reply(std::move(response));
 
@@ -929,8 +924,13 @@ void TWriteSessionActor::LogSession(const TActorContext& ctx) {
         {"proto", "v0"},
         {"sessionId", OwnerCookie},
         {"userAgent", UserAgent},
-        {"ip", PeerName},
+        {"ipaddress", PeerName},
         {"topic", DiscoveryConverter->GetPrintableString()},
+        {"accountName", FullConverter->GetAccount()},
+        {"database", Database},
+        {"topicPath", FullConverter->GetPrimaryPath()},
+        {"nodeId", ctx.SelfID.NodeId()},
+        {"partition", Partition},
         {"durationSec", (ctx.Now() - StartTime).Seconds()});
 
     LogSessionDeadline = ctx.Now() + TDuration::Hours(1) + TDuration::Seconds(rand() % 60);

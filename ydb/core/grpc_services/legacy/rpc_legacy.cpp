@@ -186,8 +186,9 @@ TCreateActorCallback DoSchemeDescribe(const NActors::TActorId& msgBusProxy, NAct
 }
 
 void DoChooseProxy(std::unique_ptr<IRequestNoOpCtx> p, const IFacilityProvider& f) {
+    TString authority = p->GetAuthority();
     NKikimr::NMsgBusProxy::TBusMessageContext ctx(std::move(p), NMsgBusProxy::MTYPE_CLIENT_CHOOSE_PROXY);
-    f.RegisterActor(CreateMessageBusChooseProxy(ctx));
+    f.RegisterActor(CreateMessageBusChooseProxy(ctx, std::move(authority)));
 }
 
 static void DoPersQueueRequest(const NActors::TActorId& msgBusProxy, NActors::TActorSystem* actorSystem, std::unique_ptr<IRequestNoOpCtx> p) {

@@ -12,7 +12,6 @@ PEERDIR(
     ydb/public/sdk/cpp/src/client/impl/internal/logger
     ydb/public/sdk/cpp/src/client/impl/internal/plain_status
     ydb/public/sdk/cpp/src/client/types/credentials
-    ydb/public/sdk/cpp/src/library/grpc/client
 )
 
 END()

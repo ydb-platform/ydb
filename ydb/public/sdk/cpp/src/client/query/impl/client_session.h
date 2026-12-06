@@ -7,6 +7,8 @@
 
 namespace NYdb::inline Dev::NQuery {
 
+class TSafeTSessionImplHolder;
+
 class TSession::TImpl : public TKqpSessionCommon {
 public:
     struct TAttachSessionArgs {
@@ -39,19 +41,18 @@ public:
     static void MakeImplAsync(TStreamProcessorPtr processor, std::shared_ptr<TAttachSessionArgs> args);
 
     std::shared_ptr<ISessionClient> GetSessionClient() const override;
+    static const TImpl& Get(const TSession& session) { return *session.SessionImpl_; }
 
 private:
-    struct TAttachReader;
-
     static void NewSmartShared(TStreamProcessorPtr ptr, std::shared_ptr<TAttachSessionArgs> args, NYdb::TStatus status);
 
     static void StartAsyncRead(TStreamProcessorPtr ptr, std::weak_ptr<ISessionClient> client,
-        std::shared_ptr<TAttachReader> reader, bool shutdownReceived = false);
+        std::shared_ptr<TSafeTSessionImplHolder> holder, bool shutdownReceived = false);
 
 private:
     TStreamProcessorPtr StreamProcessor_;
     std::weak_ptr<ISessionClient> SessionClient_;
-    std::shared_ptr<TAttachReader> AttachReader_;
+    std::shared_ptr<TSafeTSessionImplHolder> SessionHolder;
 };
 
 }

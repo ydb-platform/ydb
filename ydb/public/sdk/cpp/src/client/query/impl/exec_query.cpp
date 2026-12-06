@@ -323,11 +323,10 @@ public:
         const std::string& query, const TTxControl& txControl, const ::google::protobuf::Map<TStringType, Ydb::TypedValue>* params,
         const TExecuteQuerySettings& settings, const std::optional<TSession>& session)
     {
-        auto rpcSettings = TRpcRequestSettings::Make(settings);
-        if (session.has_value()) {
-            rpcSettings.WithSession(*session->SessionImpl_);
-            rpcSettings.PreferredEndpoint = TEndpointKey(session->SessionImpl_->GetEndpointKey().NodeId);
-        }
+        const auto* impl = session ? &TSession::TImpl::Get(*session) : nullptr;
+        auto rpcSettings = impl
+            ? TRpcRequestSettings::Make(settings, TEndpointKey(impl->GetEndpointKey().NodeId)).WithSession(*impl)
+            : TRpcRequestSettings::Make(settings);
 
         auto request = MakeRequest<Ydb::Query::ExecuteQueryRequest>();
         request.set_exec_mode(::Ydb::Query::ExecMode(settings.ExecMode_));

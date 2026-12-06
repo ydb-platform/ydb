@@ -461,7 +461,7 @@ public:
         // Do not pass client timeout here. Session must be alive
         TRpcRequestSettings rpcSettings;
         rpcSettings.PreferredEndpoint = TEndpointKey(endpoint, resp->node_id() ? resp->node_id() : GetNodeIdFromSession(sessionId));
-        args->OwnerNode = nodes.Find(rpcSettings.PreferredEndpoint);
+        args->OwnerNode = DbDriverState_->EndpointPool.FindSessionOwner(nodes, rpcSettings.PreferredEndpoint);
         rpcSettings.SessionNode = args->OwnerNode;
 
         Connections_->StartReadStream<

@@ -436,7 +436,7 @@ TAsyncCreateSessionResult TTableClient::TImpl::CreateSession(const TCreateSessio
             auto session = TSession(self, result.session_id(), status.Endpoint, !standalone);
             if (status.Ok()) {
                 const auto& key = session.SessionImpl_->GetEndpointKey();
-                session.SessionImpl_->SetOwnerNode(nodes->Find(key));
+                session.SessionImpl_->SetOwnerNode(self->DbDriverState_->EndpointPool.FindSessionOwner(*nodes, key));
                 if (!standalone) {
                     session.SessionImpl_->MarkActive();
                 }

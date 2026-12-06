@@ -171,9 +171,9 @@ Y_UNIT_TEST_SUITE(EndpointElector) {
         elector.SetNewState({{"first", 0, "", 42}, {"second", 0, "", 42}, {"proxy", 0, "", 7}});
         TSessionNodeSnapshot before;
         elector.GetEndpoint({}, false, &before);
-        auto owner = before.Find({"proxy", 42});
+        auto owner = elector.FindSessionOwner(before, {"proxy", 42});
         UNIT_ASSERT(owner);
-        auto unlisted = before.Find({"proxy", 99});
+        auto unlisted = elector.FindSessionOwner(before, {"proxy", 99});
         UNIT_ASSERT(unlisted);
         UNIT_ASSERT_VALUES_EQUAL(unlisted->Id, 99);
         TTestObj linked;
@@ -187,9 +187,9 @@ Y_UNIT_TEST_SUITE(EndpointElector) {
         elector.SetNewState({{"second", 0, "", 42}, {"joined", 0, "", 99}});
         TSessionNodeSnapshot after;
         elector.GetEndpoint({}, false, &after);
-        UNIT_ASSERT(after.Find({"second", 42}) != owner);
-        UNIT_ASSERT(!after.Find({"second", 42})->Removed.load());
-        UNIT_ASSERT(after.Find({"joined", 99}) == unlisted);
+        UNIT_ASSERT(elector.FindSessionOwner(after, {"second", 42}) != owner);
+        UNIT_ASSERT(!elector.FindSessionOwner(after, {"second", 42})->Removed.load());
+        UNIT_ASSERT(elector.FindSessionOwner(after, {"joined", 99}) == unlisted);
         elector.SetNewState({{"second", 0, "", 42}});
         UNIT_ASSERT(unlisted->Removed.load());
     }
@@ -202,13 +202,13 @@ Y_UNIT_TEST_SUITE(EndpointElector) {
         elector.SetNewState({{"proxy", 0, "", 7}, {"node", 0, "", 99}});
         elector.SetNewState({{"proxy", 0, "", 7}});
         elector.GetEndpoint({}, false, &after);
-        UNIT_ASSERT(before.Find({"proxy", 99})->Removed.load());
-        const auto owner = after.Find({"proxy", 99});
+        UNIT_ASSERT(elector.FindSessionOwner(before, {"proxy", 99})->Removed.load());
+        const auto owner = elector.FindSessionOwner(after, {"proxy", 99});
         UNIT_ASSERT(!owner->Removed.load());
         elector.SetNewState({{"proxy", 0, "", 7}, {"node", 0, "", 99}});
         elector.SetNewState({{"node", 0, "", 99}, {"proxy", 9, "", 7}});
-        UNIT_ASSERT(before.Find({"proxy", 99})->Removed.load());
-        UNIT_ASSERT(after.Find({"proxy", 99}) == owner);
+        UNIT_ASSERT(elector.FindSessionOwner(before, {"proxy", 99})->Removed.load());
+        UNIT_ASSERT(elector.FindSessionOwner(after, {"proxy", 99}) == owner);
         elector.SetNewState({{"node", 0, "", 101}, {"proxy", 9, "", 7}});
         UNIT_ASSERT(owner->Removed.load());
     }
@@ -225,7 +225,7 @@ Y_UNIT_TEST_SUITE(EndpointElector) {
                 TSessionNodeSnapshot nodes;
                 elector.GetEndpoint(1, true, &nodes);
                 phase.arrive_and_wait();
-                auto owner = nodes.Find({"proxy", 2});
+                auto owner = elector.FindSessionOwner(nodes, {"proxy", 2});
                 phase.arrive_and_wait();
                 allRetired &= owner && owner->Removed.load();
             }
@@ -245,14 +245,14 @@ Y_UNIT_TEST_SUITE(EndpointElector) {
         elector.SetNewState({{"legacy", 0}, {"other", 0}});
         TSessionNodeSnapshot before, after;
         elector.GetEndpoint({}, false, &before);
-        const auto legacy = before.Find({"legacy", 42});
-        const auto other = before.Find({"other", 0});
+        const auto legacy = elector.FindSessionOwner(before, {"legacy", 42});
+        const auto other = elector.FindSessionOwner(before, {"other", 0});
         UNIT_ASSERT(legacy && other && legacy != other);
         elector.SetNewState({{"legacy", 1, "", 42}, {"other", 0}});
         elector.GetEndpoint({}, false, &after);
         UNIT_ASSERT(legacy->Removed.load());
         UNIT_ASSERT(!other->Removed.load());
-        UNIT_ASSERT_VALUES_EQUAL(after.Find({"legacy", 42})->Id, 42);
+        UNIT_ASSERT_VALUES_EQUAL(elector.FindSessionOwner(after, {"legacy", 42})->Id, 42);
         elector.SetNewState({{"legacy", 1, "", 42}});
         UNIT_ASSERT(other->Removed.load());
     }
@@ -270,7 +270,7 @@ Y_UNIT_TEST_SUITE(EndpointElector) {
             const auto before = capture();
             elector.SetNewState({{"proxy", 0, "", 7}, {"legacy", 0}, {"node", 0, "", 99}});
             const auto listed = capture();
-            const auto first = listed.Find({"proxy", 99});
+            const auto first = elector.FindSessionOwner(listed, {"proxy", 99});
             UNIT_ASSERT(first);
             firstOwner = first;
             elector.SetNewState({{"proxy", 0, "", 7}, {"legacy", 0, "", 42}, {"node", 0, "", 100}});
@@ -278,13 +278,13 @@ Y_UNIT_TEST_SUITE(EndpointElector) {
             elector.SetNewState({{"proxy", 0, "", 7}, {"legacy", 0, "", 7}, {"node", 0, "", 99}});
             const auto current = capture();
             UNIT_ASSERT(first->Removed.load());
-            UNIT_ASSERT(before.Find({"proxy", 99}) == first);
-            UNIT_ASSERT_VALUES_EQUAL(before.Find({"legacy", 99})->Id, 0);
-            UNIT_ASSERT(listed.Find({"legacy", 99}) == first);
-            UNIT_ASSERT(absent.Find({"legacy", 99}) == current.Find({"node", 99}));
-            UNIT_ASSERT(absent.Find({"legacy", 99}) != first);
-            UNIT_ASSERT_VALUES_EQUAL(absent.Find({"legacy", 0})->Id, 42);
-            UNIT_ASSERT(listed.Find({"proxy", 100})->Removed.load());
+            UNIT_ASSERT(elector.FindSessionOwner(before, {"proxy", 99}) == first);
+            UNIT_ASSERT_VALUES_EQUAL(elector.FindSessionOwner(before, {"legacy", 99})->Id, 0);
+            UNIT_ASSERT(elector.FindSessionOwner(listed, {"legacy", 99}) == first);
+            UNIT_ASSERT(elector.FindSessionOwner(absent, {"legacy", 99}) == elector.FindSessionOwner(current, {"node", 99}));
+            UNIT_ASSERT(elector.FindSessionOwner(absent, {"legacy", 99}) != first);
+            UNIT_ASSERT_VALUES_EQUAL(elector.FindSessionOwner(absent, {"legacy", 0})->Id, 42);
+            UNIT_ASSERT(elector.FindSessionOwner(listed, {"proxy", 100})->Removed.load());
         }
         elector.SetNewState({{"proxy", 0, "", 7}, {"legacy", 0, "", 7}, {"node", 0, "", 99}});
         UNIT_ASSERT(firstOwner.expired());

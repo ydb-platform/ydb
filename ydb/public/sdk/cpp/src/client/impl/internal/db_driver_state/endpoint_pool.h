@@ -46,6 +46,9 @@ public:
     void CancelLongPoll();
     TEndpointRecord GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred = false,
                                 TSessionNodeSnapshot* sessionNodes = nullptr) const;
+    std::shared_ptr<const TSessionNode> FindSessionOwner(const TSessionNodeSnapshot& snapshot, const TEndpointKey& owner) const {
+        return Elector_.FindSessionOwner(snapshot, owner);
+    }
     void ObserveNodeRemoval(std::weak_ptr<INodeRemovalObserver> observer) { Elector_.ObserveNodeRemoval(std::move(observer)); }
     TDuration TimeSinceLastUpdate() const;
     void BanEndpoint(const std::string& endpoint);

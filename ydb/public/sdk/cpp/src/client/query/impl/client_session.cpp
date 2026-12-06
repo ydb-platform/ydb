@@ -10,39 +10,36 @@
 
 namespace NYdb::inline Dev::NQuery {
 
-// A read callback can outlive the session. Pool eviction and callbacks run after this lock is released.
-struct TSession::TImpl::TAttachReader {
-    explicit TAttachReader(TImpl* session)
+// A read callback can outlive the session. Client callbacks and session destruction run after this lock is released.
+class TSafeTSessionImplHolder {
+public:
+    explicit TSafeTSessionImplHolder(TSession::TImpl* session)
         : Session(session)
     {}
 
     std::mutex Mutex;
-    TImpl* Session;
+    TSession::TImpl* Session;
 };
 
 void TSession::TImpl::StartAsyncRead(TStreamProcessorPtr ptr, std::weak_ptr<ISessionClient> client,
-    std::shared_ptr<TAttachReader> reader, bool shutdownReceived)
+    std::shared_ptr<TSafeTSessionImplHolder> holder, bool shutdownReceived)
 {
     auto resp = std::make_shared<Ydb::Query::SessionState>();
-    ptr->Read(resp.get(), [resp, ptr, client, reader, shutdownReceived](NYdbGrpc::TGrpcStatus grpcStatus) {
-        const bool reading = grpcStatus.GRpcStatusCode == grpc::StatusCode::OK;
+    ptr->Read(resp.get(), [resp, ptr, client, holder, shutdownReceived](NYdbGrpc::TGrpcStatus grpcStatus) {
         auto strongClient = client.lock();
-        std::optional<TAttachSessionClose> close;
+        auto action = EAttachStreamReadAction::Continue;
         {
-            std::lock_guard guard(reader->Mutex);
-            if (!reader->Session) {
+            std::unique_lock guard(holder->Mutex);
+            if (!holder->Session) {
                 return;
             }
-            if (!shutdownReceived || !reading) {
-                close = PrepareAttachSessionClose(*resp, grpcStatus.GRpcStatusCode, reader->Session, strongClient.get());
+            if (!shutdownReceived || grpcStatus.GRpcStatusCode != grpc::StatusCode::OK) {
+                action = HandleAttachSessionState(*resp, holder->Session, strongClient,
+                    grpcStatus.GRpcStatusCode, std::move(guard));
             }
         }
-        const bool keepReading = reading && !(close && close->IdleSession);
-        if (close) {
-            close->Complete(strongClient.get());
-        }
-        if (keepReading) {
-            StartAsyncRead(ptr, client, reader, shutdownReceived || close.has_value());
+        if (action != EAttachStreamReadAction::Stop) {
+            StartAsyncRead(ptr, client, holder, shutdownReceived || action == EAttachStreamReadAction::AwaitClose);
         }
     });
 }
@@ -52,12 +49,12 @@ TSession::TImpl::TImpl(TStreamProcessorPtr ptr, const std::string& sessionId, co
     : TKqpSessionCommon(sessionId, endpoint, true, std::move(owner))
     , StreamProcessor_(ptr)
     , SessionClient_(client)
-    , AttachReader_(std::make_shared<TAttachReader>(this))
+    , SessionHolder(std::make_shared<TSafeTSessionImplHolder>(this))
 {
     if (ptr) {
         MarkActive();
         SetNeedUpdateActiveCounter(true);
-        StartAsyncRead(StreamProcessor_, SessionClient_, AttachReader_);
+        StartAsyncRead(StreamProcessor_, SessionClient_, SessionHolder);
     } else {
         MarkBroken();
         SetNeedUpdateActiveCounter(true);
@@ -70,8 +67,8 @@ std::shared_ptr<ISessionClient> TSession::TImpl::GetSessionClient() const {
 
 TSession::TImpl::~TImpl() {
     {
-        std::lock_guard guard(AttachReader_->Mutex);
-        AttachReader_->Session = nullptr;
+        std::lock_guard guard(SessionHolder->Mutex);
+        SessionHolder->Session = nullptr;
     }
     if (StreamProcessor_) {
         StreamProcessor_->Cancel();

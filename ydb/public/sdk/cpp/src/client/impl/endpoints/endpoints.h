@@ -89,18 +89,12 @@ struct TSessionNode {
     std::atomic<bool> Removed = false;
 };
 
-// Captured at endpoint selection so an in-flight CreateSession keeps the original node lifetime.
-class TSessionNodeSnapshot {
-public:
-    std::shared_ptr<const TSessionNode> Find(const TEndpointKey& owner) const;
-
-private:
-    friend class TEndpointElectorSafe;
-    bool Update(const std::vector<TEndpointRecord*>& records, bool topologyChanged = true,
-                const std::vector<std::string>& removed = {});
-    struct TNodes;
-    std::shared_ptr<const TNodes> Nodes_;
+class TEndpointElectorSafe;
+struct TSessionNodeGeneration {
+    const TEndpointElectorSafe* Elector;
+    uint64_t FirstChange;
 };
+using TSessionNodeSnapshot = std::shared_ptr<const TSessionNodeGeneration>;
 
 class INodeRemovalObserver {
 public:
@@ -117,7 +111,8 @@ public:
 class TEndpointObj;
 class TEndpointElectorSafe {
 public:
-    TEndpointElectorSafe() = default;
+    TEndpointElectorSafe();
+    ~TEndpointElectorSafe();
 
     // Sets new endpoints, returns removed
     std::vector<std::string> SetNewState(std::vector<TEndpointRecord> records,
@@ -130,6 +125,7 @@ public:
     // Returns preferred (if presents) or best endpoint
     TEndpointRecord GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred = false,
                                 TSessionNodeSnapshot* sessionNodes = nullptr) const;
+    std::shared_ptr<const TSessionNode> FindSessionOwner(const TSessionNodeSnapshot& snapshot, const TEndpointKey& owner) const;
 
     // Move endpoint to the end
     void PessimizeEndpoint(const std::string& endpoint);
@@ -156,18 +152,25 @@ public:
 private:
     // Move endpoint to the end
     bool PessimizeEndpointUnlocked(TEndpointRecord& record);
+    std::shared_ptr<TSessionNode> OwnerForAddress(const TEndpointRecord& record) const;
 
     using TTaggedObjRegistry = std::unordered_map<const void*, std::shared_ptr<TObjRegistry>>;
 
+    struct TNodeLifetime {
+        std::shared_ptr<TSessionNode> Owner;
+        uint64_t ListedAt = 0;
+    };
     struct TKnownEndpoint {
         TEndpointRecord* Record = nullptr;
         TTaggedObjRegistry TaggedObjs;
+        mutable TNodeLifetime Lifetime;
     };
 
 private:
     mutable std::shared_mutex Mutex_;
     mutable std::once_flag InitSessionNodes_;
-    mutable TSessionNodeSnapshot SessionNodes_;
+    struct TSessionOwners;
+    mutable std::unique_ptr<TSessionOwners> SessionOwners_;
     std::vector<std::weak_ptr<INodeRemovalObserver>> NodeObservers_;
     // Own the strings and records referenced by both indexes and the priority order.
     std::vector<TEndpointRecord> Records_;

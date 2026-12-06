@@ -274,7 +274,7 @@ public:
 
     explicit TUnaryRequestProcessor(TCallback&& callback)
         : Callback_(std::move(callback))
-    {}
+    { }
 
     ~TUnaryRequestProcessor() {
         if (Callback_) {
@@ -284,10 +284,16 @@ public:
 
     bool Execute(bool ok) override {
         {
-            std::lock_guard guard(Mutex_);
+            std::unique_lock<std::mutex> guard(Mutex_);
             LocalContext.reset();
         }
-        Reply(ok ? TGrpcStatus(Status) : TGrpcStatus::Internal("Unexpected error"));
+        TGrpcStatus status;
+        if (ok) {
+            status = Status;
+        } else {
+            status = TGrpcStatus::Internal("Unexpected error");
+        }
+        Reply(std::move(status));
         return false;
     }
 
@@ -296,6 +302,31 @@ public:
     }
 
 private:
+    IQueueClientEvent* FinishedEvent() {
+        Ref();
+        return this;
+    }
+
+    void Start(TStub& stub, TAsyncRequest asyncRequest, const TRequest& request, const IQueueClientContextPtr& context) {
+        if (!context) {
+            Reply(TGrpcStatus(grpc::StatusCode::CANCELLED, "Client is shutting down"));
+            return;
+        }
+        {
+            std::unique_lock<std::mutex> guard(Mutex_);
+            LocalContext = context;
+            Reader_ = (stub.*asyncRequest)(&Context, request, context->CompletionQueue());
+            Reader_->Finish(&Reply_, &Status, FinishedEvent());
+        }
+        context->SubscribeStop([self = TPtr(this)] {
+            self->Stop();
+        });
+    }
+
+    void Stop() {
+        Context.TryCancel();
+    }
+
     void Reply(TGrpcStatus status) {
         if (!Callback_) {
             return;
@@ -309,21 +340,6 @@ private:
             }
         });
         Callback_ = nullptr; // The guard may have rejected the callback.
-    }
-
-    void Start(TStub& stub, TAsyncRequest rpc, const TRequest& request, const IQueueClientContextPtr& context) {
-        if (!context) {
-            Reply(TGrpcStatus(grpc::StatusCode::CANCELLED, "Client is shutting down"));
-            return;
-        }
-        {
-            std::lock_guard guard(Mutex_);
-            LocalContext = context;
-            Reader_ = (stub.*rpc)(&Context, request, context->CompletionQueue());
-            Ref(); // The completion queue releases this reference in Destroy().
-            Reader_->Finish(&Reply_, &Status, this);
-        }
-        context->SubscribeStop([self = TPtr(this)] { self->Context.TryCancel(); });
     }
 
     TCallback Callback_;
@@ -526,9 +542,13 @@ public:
         {
             std::unique_lock<std::mutex> guard(Mutex);
             Cancelled = true;
-            if (Started && !ReadFinished && !ReadActive) {
-                ReadFinished = true;
-                Stream->Finish(&Status, OnFinishedTag.Prepare());
+            if (Started && !ReadFinished) {
+                if (!ReadActive) {
+                    ReadFinished = true;
+                }
+                if (ReadFinished) {
+                    Stream->Finish(&Status, OnFinishedTag.Prepare());
+                }
             }
         }
     }

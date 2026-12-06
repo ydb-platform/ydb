@@ -132,14 +132,11 @@ public:
     void DoStart() override {}
 };
 
-bool ApplyAttachState(const Ydb::Query::SessionState& state, TKqpSessionCommon* session,
+EAttachStreamReadAction HandleAttachSessionState(const Ydb::Query::SessionState& state, TKqpSessionCommon* session,
     const std::shared_ptr<ISessionClient>& client)
 {
-    auto close = PrepareAttachSessionClose(state, grpc::StatusCode::OK, session, client.get());
-    if (close) {
-        close->Complete(client.get());
-    }
-    return close.has_value();
+    std::mutex mutex;
+    return NQuery::HandleAttachSessionState(state, session, client, grpc::StatusCode::OK, std::unique_lock(mutex));
 }
 
 Ydb::Query::SessionState MakeSessionShutdownState() {
@@ -295,7 +292,8 @@ Y_UNIT_TEST(SessionShutdownActiveSessionMarksClosing) {
     TTestKqpSession session(MakeSessionIdWithNodeId(42), "host:2136");
     auto client = std::make_shared<TMockSessionClient>();
 
-    UNIT_ASSERT(ApplyAttachState(MakeSessionShutdownState(), &session, client));
+    UNIT_ASSERT(HandleAttachSessionState(MakeSessionShutdownState(), &session, client)
+        == EAttachStreamReadAction::AwaitClose);
     UNIT_ASSERT(session.GetState() == TKqpSessionCommon::S_CLOSING);
     UNIT_ASSERT_VALUES_EQUAL(client->PessimizeCalls, 0);
 }
@@ -307,7 +305,8 @@ Y_UNIT_TEST(SessionShutdownIdleInPoolDelegatesToCloseHandler) {
     UNIT_ASSERT(session.TrySetPoolState(TKqpSessionCommon::S_IDLE));
     session.UpdateServerCloseHandler(&closeHandler);
 
-    UNIT_ASSERT(ApplyAttachState(MakeSessionShutdownState(), &session, client));
+    UNIT_ASSERT(HandleAttachSessionState(MakeSessionShutdownState(), &session, client)
+        == EAttachStreamReadAction::AwaitClose);
     UNIT_ASSERT_VALUES_EQUAL(closeHandler.CloseCalls, 1);
     UNIT_ASSERT_VALUES_EQUAL(client->PessimizeCalls, 0);
 }
@@ -316,7 +315,8 @@ Y_UNIT_TEST(NodeShutdownActiveSessionMarksClosingAndPessimizesNode) {
     TTestKqpSession session(MakeSessionIdWithNodeId(42), "host:2136");
     auto client = std::make_shared<TMockSessionClient>();
 
-    UNIT_ASSERT(ApplyAttachState(MakeNodeShutdownState(), &session, client));
+    UNIT_ASSERT(HandleAttachSessionState(MakeNodeShutdownState(), &session, client)
+        == EAttachStreamReadAction::AwaitClose);
     UNIT_ASSERT(session.GetState() == TKqpSessionCommon::S_CLOSING);
     UNIT_ASSERT_VALUES_EQUAL(client->PessimizeCalls, 1);
     UNIT_ASSERT_VALUES_EQUAL(client->PessimizedNodeId, 42U);
@@ -327,7 +327,8 @@ Y_UNIT_TEST(NodeShutdownWithZeroNodeIdSkipsPessimization) {
     auto client = std::make_shared<TMockSessionClient>();
 
     UNIT_ASSERT(session.GetEndpointKey().GetNodeId() == 0U);
-    UNIT_ASSERT(ApplyAttachState(MakeNodeShutdownState(), &session, client));
+    UNIT_ASSERT(HandleAttachSessionState(MakeNodeShutdownState(), &session, client)
+        == EAttachStreamReadAction::AwaitClose);
     UNIT_ASSERT(session.GetState() == TKqpSessionCommon::S_CLOSING);
     UNIT_ASSERT_VALUES_EQUAL(client->PessimizeCalls, 0);
 }
@@ -337,7 +338,8 @@ Y_UNIT_TEST(EmptySessionStateContinuesReading) {
     auto client = std::make_shared<TMockSessionClient>();
     Ydb::Query::SessionState state;
 
-    UNIT_ASSERT(!ApplyAttachState(state, &session, client));
+    UNIT_ASSERT(HandleAttachSessionState(state, &session, client)
+        == EAttachStreamReadAction::Continue);
     UNIT_ASSERT(session.GetState() == TKqpSessionCommon::S_ACTIVE);
     UNIT_ASSERT_VALUES_EQUAL(client->PessimizeCalls, 0);
 }
@@ -345,7 +347,8 @@ Y_UNIT_TEST(EmptySessionStateContinuesReading) {
 Y_UNIT_TEST(SessionShutdownNullSessionStopsReading) {
     auto client = std::make_shared<TMockSessionClient>();
 
-    UNIT_ASSERT(ApplyAttachState(MakeSessionShutdownState(), nullptr, client));
+    UNIT_ASSERT(HandleAttachSessionState(MakeSessionShutdownState(), nullptr, client)
+        == EAttachStreamReadAction::Stop);
     UNIT_ASSERT_VALUES_EQUAL(client->PessimizeCalls, 0);
 }
 
@@ -370,7 +373,7 @@ Y_UNIT_TEST(ShutdownPreservesStateAndRejectsPoolReturn) {
                         UNIT_ASSERT(!returned);
                     };
                     if (closedPool || (initial != S_IDLE && initial != S_ACTIVE)) expectRejected();
-                    UNIT_ASSERT(ApplyAttachState(shutdown, session.get(), client));
+                    UNIT_ASSERT(HandleAttachSessionState(shutdown, session.get(), client) != EAttachStreamReadAction::Continue);
                     const auto expected = initial == TKqpSessionCommon::S_IDLE || initial == TKqpSessionCommon::S_BROKEN
                         ? initial : TKqpSessionCommon::S_CLOSING;
                     UNIT_ASSERT(session->GetState() == expected);
@@ -379,7 +382,7 @@ Y_UNIT_TEST(ShutdownPreservesStateAndRejectsPoolReturn) {
                     UNIT_ASSERT(!session->TrySetPoolState(S_IDLE));
                     expectRejected();
                     UNIT_ASSERT(!session->TrySetPoolState(S_ACTIVE));
-                    ApplyAttachState(shutdown, session.get(), client);
+                    HandleAttachSessionState(shutdown, session.get(), client);
                     UNIT_ASSERT(!session->TrySetPoolState(S_IDLE));
                     if (client) UNIT_ASSERT_VALUES_EQUAL(client->CloseMetrics,
                         initial == TKqpSessionCommon::S_BROKEN || initial == TKqpSessionCommon::S_CLOSING ? 0 : 1);

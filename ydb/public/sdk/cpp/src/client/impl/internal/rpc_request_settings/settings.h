@@ -1,10 +1,11 @@
 #pragma once
 
 #include <ydb/public/sdk/cpp/src/client/impl/endpoints/endpoints.h>
-#include <ydb/public/sdk/cpp/src/client/impl/session/kqp_session_common.h>
 #include <ydb/public/sdk/cpp/src/client/impl/internal/internal_header.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/library/time/time.h>
+
+#include <utility>
 
 namespace NYdb::inline Dev {
 
@@ -57,10 +58,12 @@ struct TRpcRequestSettings {
         return SessionNode && SessionNode->Removed.load() ? "Session node was removed from discovery" : nullptr;
     }
 
-    TRpcRequestSettings& WithSession(const TKqpSessionCommon& session) {
+    template <class TSession>
+    TRpcRequestSettings WithSession(const TSession& session) && {
         SessionAttachClosed = session.IsAttachClosed();
         SessionNode = session.GetOwnerNode();
-        return TryUpdateDeadline(session.PropagatedDeadline_);
+        TryUpdateDeadline(session.PropagatedDeadline_);
+        return std::move(*this);
     }
 };
 

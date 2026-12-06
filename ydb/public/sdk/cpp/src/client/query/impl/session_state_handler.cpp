@@ -6,43 +6,42 @@
 
 namespace NYdb::inline Dev::NQuery {
 
-std::optional<TAttachSessionClose> PrepareAttachSessionClose(const Ydb::Query::SessionState& state,
-    int grpcStatus, TKqpSessionCommon* session, ISessionClient* client)
+EAttachStreamReadAction HandleAttachSessionState(
+    const Ydb::Query::SessionState& state,
+    TKqpSessionCommon* session,
+    const std::shared_ptr<ISessionClient>& client,
+    int grpcStatus, std::unique_lock<std::mutex> sessionGuard)
 {
     using namespace NSessionPool::NSessionCloseCommands;
     const bool attachClosed = grpcStatus != grpc::StatusCode::OK;
-    TAttachSessionClose close;
+    const auto* closeCommand = &SessionShutdown;
     if (attachClosed) {
-        close.Reason = grpcStatus == grpc::StatusCode::OUT_OF_RANGE ? AttachClosed.Reason : TransportError.Reason;
+        closeCommand = grpcStatus == grpc::StatusCode::OUT_OF_RANGE ? &AttachClosed : &TransportError;
     } else if (state.has_node_shutdown()) {
-        close.Reason = NodeShutdown.Reason;
-        close.NodeToPessimize = session ? session->GetEndpointKey().GetNodeId() : 0;
-    } else if (state.has_session_shutdown()) {
-        close.Reason = SessionShutdown.Reason;
-    } else {
-        return {};
+        closeCommand = &NodeShutdown;
+    } else if (!state.has_session_shutdown()) {
+        return EAttachStreamReadAction::Continue;
     }
-    if (session) {
-        close.RecordClose = session->RequestClose(attachClosed) && session->IsOwnedBySessionPool();
-        if (client) {
-            close.IdleSession = session->TakeFromPoolOnClose();
-        }
+    if (!session) {
+        return EAttachStreamReadAction::Stop;
     }
-    return close;
-}
 
-void TAttachSessionClose::Complete(ISessionClient* client) {
-    if (client) {
-        if (NodeToPessimize) {
-            client->PessimizeNode(NodeToPessimize);
-        }
-        if (IdleSession) {
-            client->DeleteSession(IdleSession.release());
-        }
-        if (RecordClose) {
-            client->RecordSessionClosed(Reason);
-        }
+    const auto nodeId = closeCommand == &NodeShutdown ? session->GetEndpointKey().GetNodeId() : 0;
+    const bool recordClose = session->RequestClose(attachClosed) && session->IsOwnedBySessionPool();
+    auto idle = client ? session->TakeFromPoolOnClose() : nullptr;
+    sessionGuard.unlock();
+
+    const bool awaitClose = !attachClosed && !idle;
+    if (nodeId && client) {
+        client->PessimizeNode(nodeId);
     }
+    if (idle) {
+        client->DeleteSession(idle.release());
+    }
+    if (recordClose && client) {
+        client->RecordSessionClosed(closeCommand->Reason);
+    }
+    return awaitClose ? EAttachStreamReadAction::AwaitClose : EAttachStreamReadAction::Stop;
 }
 
 }

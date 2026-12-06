@@ -582,7 +582,7 @@ Y_UNIT_TEST_SUITE(CppGrpcClientSimpleTest) {
         auto endpoint = db->EndpointPool.GetEndpoint({}, false, &nodes);
         UNIT_ASSERT(endpoint);
         TEndpointKey key{endpoint.Endpoint, endpoint.NodeId};
-        auto owner = nodes.Find(key);
+        auto owner = db->EndpointPool.FindSessionOwner(nodes, key);
         UNIT_ASSERT(owner);
         auto observed = NThreading::NewPromise<bool>();
         std::stop_callback observe(endpoint.EndpointStop, [&] {

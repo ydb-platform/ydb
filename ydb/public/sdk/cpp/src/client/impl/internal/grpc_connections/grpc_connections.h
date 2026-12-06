@@ -288,64 +288,6 @@ private:
             }, dbState, settings, std::move(authInfo));
     }
 
-    template<class TResponse>
-    void EnqueueResponse(
-        TResponseCb<TResponse>&& callback,
-        IQueueClientContextPtr context,
-        NYdbGrpc::TGrpcStatus status,
-        std::string address,
-        TResponse* response = nullptr,
-        std::multimap<std::string, std::string> metadata = {})
-    {
-        struct TSuccess {
-            TResponse Response;
-            std::multimap<std::string, std::string> Metadata;
-        };
-        auto post = [&]<class TPayload>(std::in_place_type_t<TPayload>, auto&&... args) {
-            struct TWork : TAtomicRefCount<TWork> {
-                std::optional<TPayload> Payload;
-                TResponseCb<TResponse> Callback;
-                IQueueClientContextPtr Context;
-                std::string Address;
-            };
-            // Executors may copy or retain a posted function. Share the work and release it after delivery.
-            auto work = MakeIntrusive<TWork>();
-            work->Payload.emplace(std::forward<decltype(args)>(args)...);
-            work->Callback.swap(callback);
-            work->Context = std::move(context);
-            work->Address = std::move(address);
-            ResponseQueue_->Post([work = std::move(work), scope = DriverScope_] {
-                auto address = std::move(work->Address);
-                auto finish = [&](TResponse* response, TPlainStatus result) {
-                    // The callback can own the last driver reference. Release it inside the guard.
-                    auto callback = std::exchange(work->Callback, nullptr);
-                    work->Context.reset();
-                    callback(response, std::move(result));
-                };
-                scope->RunGuarded([&] {
-                    auto& payload = *work->Payload;
-                    if constexpr (std::is_same_v<TPayload, TSuccess>) {
-                        finish(&payload.Response, TPlainStatus(EStatus::SUCCESS, {}, address, std::move(payload.Metadata)));
-                    } else {
-                        TPlainStatus result(payload, address);
-                        if (!address.empty()) {
-                            result.Issues.AddIssue(NIssue::TIssue("Grpc error response on endpoint " + address));
-                        }
-                        finish(nullptr, std::move(result));
-                    }
-                }, [&] { finish(nullptr, MakeClientStoppedStatus()); });
-                work->Payload.reset();
-            });
-        };
-        if (status.Ok()) {
-            Y_ABORT_UNLESS(response);
-            metadata.merge(status.ServerTrailingMetadata);
-            post(std::in_place_type<TSuccess>, std::move(*response), std::move(metadata));
-        } else {
-            post(std::in_place_type<NYdbGrpc::TGrpcStatus>, std::move(status));
-        }
-    }
-
 public:
     template<typename TService, typename TRequest, typename TResponse>
     YDB_ASAN_SIZE_ATTRIBUTES
@@ -385,14 +327,22 @@ public:
                     (const grpc::ClientContext& ctx, NYdbGrpc::TGrpcStatus&& status, TResponse&& response) mutable {
                         dbState->StatCollector.DecGRpcInFlight();
                         dbState->StatCollector.DecGRpcInFlightByHost(address);
-                        std::multimap<std::string, std::string> metadata;
                         if (status.Ok()) {
+                            std::multimap<std::string, std::string> metadata;
                             for (const auto* headers : {&ctx.GetServerInitialMetadata(), &ctx.GetServerTrailingMetadata()}) {
                                 for (const auto& [name, value] : *headers) {
                                     metadata.emplace(std::string(name.begin(), name.end()),
                                                      std::string(value.begin(), value.end()));
                                 }
                             }
+                            auto resp = MakeIntrusive<TResult<TResponse>>(
+                                std::move(response),
+                                std::move(status),
+                                std::move(cb),
+                                std::move(context),
+                                std::move(address),
+                                std::move(metadata));
+                            EnqueueResponse(std::move(resp));
                         } else {
                             const bool pollEnded = longPoll && !status.InternalError &&
                                 (status.GRpcStatusCode == grpc::StatusCode::DEADLINE_EXCEEDED ||
@@ -404,9 +354,13 @@ public:
                                 dbState->StatCollector.IncTransportErrorsByHost(address);
                                 dbState->EndpointPool.BanEndpoint(address);
                             }
+                            auto resp = MakeIntrusive<TGRpcErrorResponse<TResponse>>(
+                                std::move(status),
+                                std::move(cb),
+                                std::move(context),
+                                std::move(address));
+                            EnqueueResponse(std::move(resp));
                         }
-                        EnqueueResponse(std::move(cb), std::move(context), std::move(status),
-                                        std::move(address), &response, std::move(metadata));
                     };
                 call.Connection->template DoAdvancedRequest<TRequest, TResponse>(
                     request.Get(), std::move(onResponse), rpc, call.Meta, call.Context.get());
@@ -763,6 +717,7 @@ private:
         }, [&] { callback(MakeClientStoppedStatus()); });
     }
 
+    void EnqueueResponse(TIntrusivePtr<TQueueResponse> action);
     void StopResponseQueue();
 
 private:

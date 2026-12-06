@@ -411,17 +411,7 @@ void TGRpcConnectionsImpl::AddPeriodicTask(TPeriodicCb&& cb, TDeadline::Duration
 }
 
 void TGRpcConnectionsImpl::PostToResponseQueue(std::function<void()>&& f) {
-    struct TWork : TAtomicRefCount<TWork> {
-        std::function<void()> Callback;
-    };
-    auto work = MakeIntrusive<TWork>();
-    work->Callback.swap(f);
-    ResponseQueue_->Post([work = std::move(work), scope = DriverScope_] {
-        scope->RunGuarded([&] {
-            auto callback = std::exchange(work->Callback, nullptr);
-            callback();
-        }, [&] { work->Callback = nullptr; });
-    });
+    EnqueueResponse(MakeIntrusive<TSimpleCbResult>(std::move(f)));
 }
 
 void TGRpcConnectionsImpl::ScheduleDelayedTask(TSimpleCb&& fn, TDeadline deadline) {
@@ -698,6 +688,12 @@ void TGRpcConnectionsImpl::SetDiscoveryMutator(IDiscoveryMutatorApi::TMutatorCb&
 
 const TLog& TGRpcConnectionsImpl::GetLog() const {
     return Log;
+}
+
+void TGRpcConnectionsImpl::EnqueueResponse(TIntrusivePtr<TQueueResponse> action) {
+    ResponseQueue_->Post([action = std::move(action), scope = DriverScope_] {
+        scope->RunGuarded([&] { action->Complete(true); }, [&] { action->Complete(false); });
+    });
 }
 
 void TGRpcConnectionsImpl::StopResponseQueue() {

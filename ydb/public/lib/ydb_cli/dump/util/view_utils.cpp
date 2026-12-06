@@ -1,6 +1,8 @@
 #include "query_utils.h"
 #include "view_utils.h"
 
+#include <ydb/library/backup/restore_path/restore_path.h>
+
 #include <yql/essentials/parser/proto_ast/gen/v1_antlr4/SQLv1Antlr4Lexer.h>
 #include <yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4/SQLv1Antlr4Parser.pb.main.h>
 #include <yql/essentials/public/issue/yql_issue.h>
@@ -83,7 +85,7 @@ bool RewriteTablePathPrefix(
         return true;
     }
 
-    restorePathPrefix = RewriteAbsolutePath(backupPathPrefix, backupRoot, restoreRoot);
+    restorePathPrefix = NBackup::RewritePathForRestore(backupPathPrefix, backupRoot, restoreRoot);
     if (backupRoot == restoreRoot) {
         return true;
     }

@@ -422,13 +422,13 @@ TExprNode::TPtr CompileSql(const TString& sqlText, TExprContext& ctx,
     if (generatedBody) {
         TIssues issues;
         const bool valid = CheckGeneratedSqlCalls(*generatedBody, effectiveSettings, *translators.V1, issues);
-        ctx.IssueManager.AddIssues(issues);
+        ctx.IssueManager.RaiseIssues(issues);
         if (!valid) {
             return nullptr;
         }
     }
 
-    ctx.IssueManager.AddIssues(queryAst.Issues);
+    ctx.IssueManager.RaiseIssues(queryAst.Issues);
     if (!queryAst.IsOk()) {
         return nullptr;
     }
@@ -437,7 +437,7 @@ TExprNode::TPtr CompileSql(const TString& sqlText, TExprContext& ctx,
     if (generatedBody) {
         TIssues issues;
         if (!CheckTranslatedGeneratedCalls(*root, issues)) {
-            ctx.IssueManager.AddIssues(issues);
+            ctx.IssueManager.RaiseIssues(issues);
             return nullptr;
         }
     }

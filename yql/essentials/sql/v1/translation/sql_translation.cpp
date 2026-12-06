@@ -1858,6 +1858,8 @@ TMaybe<TColumnOptions> ColumnOptions(const TRule_column_schema& node, TSqlTransl
                     }
 
                     if (!defaultValue.Expr) {
+                        ctx.Context().Error(ctx.Context().TokenPosition(opt.GetToken1()))
+                            << "Failed to translate DEFAULT expression of column " << Id(node.GetRule_an_id_schema1(), ctx);
                         return {};
                     }
 
@@ -1906,6 +1908,8 @@ TMaybe<TColumnOptions> ColumnOptions(const TRule_column_schema& node, TSqlTransl
                         TColumnRefScope scope(ctx.Context(), EColumnRefState::Allow);
                         TSqlExpression expr(ctx);
                         if (!Unwrap(expr.Build(opt.GetRule_expr4()))) {
+                            ctx.Context().Error(ctx.Context().TokenPosition(opt.GetToken2()))
+                                << "Failed to translate expression of generated column " << Id(node.GetRule_an_id_schema1(), ctx);
                             return {};
                         }
                     }

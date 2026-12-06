@@ -976,6 +976,10 @@ namespace {
                 const auto* columnAnnType = columnTuple.Item(1).Ref().GetTypeAnn()->Cast<TTypeExprType>()->GetType();
                 const auto& columnType = columnMeta.NotNull ? RemoveOptionality(*columnAnnType) : *columnAnnType;
                 TExprNode::TPtr lambda;
+                TIssueScopeGuard scope(ctx.IssueManager, [&] {
+                    return MakeIntrusive<TIssue>(ctx.GetPosition(columnTuple.Pos()),
+                        TStringBuilder() << "Compiling DEFAULT expression of column " << columnName);
+                });
                 if (auto status = CompileDefaultColumnLambda(columnMeta, columnType, cluster, sessionCtx, typeCtx, ctx, lambda);
                     status != IGraphTransformer::TStatus::Ok)
                 {

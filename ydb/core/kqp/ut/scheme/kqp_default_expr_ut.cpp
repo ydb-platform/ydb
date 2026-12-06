@@ -759,6 +759,32 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         fixture.Check("SELECT k, r IS NOT NULL FROM TestTable;", "[[1;%true]]");
     }
 
+    Y_UNIT_TEST(CreateValidatesEachDefaultExpression) {
+        TTestFixture fixture(TFixtureOptions{.GeneratedStored = true});
+        const auto ddl = [](TStringBuf secondDefault) {
+            return TStringBuilder() << "CREATE TABLE TestTable ("
+                << "k Uint64 NOT NULL, first_default Uint64 DEFAULT RandomNumber(1), "
+                << "derived Uint64 AS (k + 1ul) STORED, "
+                << "second_default Uint64 DEFAULT " << secondDefault << ", PRIMARY KEY (k));";
+        };
+
+        const auto unknown = fixture.Rejects(ddl("NoSuchDefaultFunction()"), "Unknown builtin");
+        UNIT_ASSERT_STRING_CONTAINS(unknown, "DEFAULT expression of column second_default");
+
+        const auto badType = fixture.Rejects(ddl("ListLength(RandomNumber(2))"),
+            "Expected (optional) list or dict type, but got: Uint64");
+        UNIT_ASSERT_STRING_CONTAINS(badType, "DEFAULT expression of column second_default");
+
+        const auto unbound = fixture.Rejects(TStringBuilder() << "$factor = 0ul;\n"
+            << ddl("RandomNumber(2) * $factor"), "Unknown name: $factor");
+        UNIT_ASSERT_STRING_CONTAINS(unbound, "Compiling DEFAULT expression of column second_default");
+
+        fixture.Exec(ddl("RandomNumber(2)"));
+        fixture.Exec("INSERT INTO TestTable (k) VALUES (10ul);");
+        fixture.Check("SELECT first_default IS NOT NULL, second_default IS NOT NULL, derived "
+            "FROM TestTable;", "[[%true;%true;[11u]]]");
+    }
+
     Y_UNIT_TEST(PreparedWritesUseExecutionTimeDefaults) {
         TTestFixture fixture;
         fixture.Exec(R"(

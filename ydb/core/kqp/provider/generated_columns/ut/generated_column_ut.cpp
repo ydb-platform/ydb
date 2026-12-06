@@ -56,7 +56,9 @@ Y_UNIT_TEST_SUITE(GeneratedColumnCompiler) {
 
     Y_UNIT_TEST_F(StandaloneInputMustBeOneExpression, TFixture) {
         UNIT_ASSERT(!ValidateGeneratedColumn({"g", "lhs)"}, Sql, Validation, Ctx));
-        UNIT_ASSERT_STRING_CONTAINS(Ctx.IssueManager.GetIssues().ToString(), "Unexpected closing parenthesis");
+        const auto issues = Ctx.IssueManager.GetIssues().ToString();
+        UNIT_ASSERT_STRING_CONTAINS(issues, "Validating generated column g");
+        UNIT_ASSERT_STRING_CONTAINS(issues, "Unexpected closing parenthesis");
     }
 
     Y_UNIT_TEST_F(ChecksDeclaredColumnTypeWhenProvided, TFixture) {

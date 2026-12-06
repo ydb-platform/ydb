@@ -1386,6 +1386,7 @@ public:
                 if (col.Default && col.Default->Expr) {
                     const auto& defaultExpr = *col.Default;
                     if (!defaultExpr.Expr->Init(ctx, src)) {
+                        ctx.Error(col.Pos) << "Failed to translate DEFAULT expression of column " << col.Name;
                         return false;
                     }
 

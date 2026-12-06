@@ -58,6 +58,9 @@ bool CheckGeneratedColumnType(const TGeneratedColumnDefinition& column, const TE
 TMaybe<TCompiledGeneratedColumn> ValidateGeneratedColumn(const TGeneratedColumnDefinition& column,
     const TColumnExpressionSql& sql, const TGeneratedColumnValidation& validation, TExprContext& ctx)
 {
+    TIssueScopeGuard scope(ctx.IssueManager, [&] {
+        return MakeIntrusive<TIssue>(TStringBuilder() << "Validating generated column " << column.Name);
+    });
     auto lambda = NColumnExpression::CompileGeneratedProjection(column, sql, ctx);
     if (!lambda) {
         return Nothing();

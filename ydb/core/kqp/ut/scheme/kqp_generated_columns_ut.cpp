@@ -386,10 +386,12 @@ public:
         UNIT_ASSERT_C(result.IsSuccess(), "query failed: " << query << "\n" << result.GetIssues().ToString());
     }
 
-    void Rejects(const std::string& query, const TString& expectedError) {
+    TString Rejects(const std::string& query, const TString& expectedError) {
         auto result = Session.ExecuteQuery(query, TTxControl::NoTx()).GetValueSync();
         UNIT_ASSERT_C(!result.IsSuccess(), "expected the query to be rejected: " << query);
-        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), expectedError);
+        const TString issues = result.GetIssues().ToString();
+        UNIT_ASSERT_STRING_CONTAINS(issues, expectedError);
+        return issues;
     }
 
     void Check(const std::string& query, const TString& expected) {
@@ -2991,6 +2993,25 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 PRIMARY KEY (k)
             );
         )", Stored), "random", config);
+    }
+
+    Y_UNIT_TEST_TWIN(CreateValidatesEachGeneratedExpression, Stored) {
+        TTestFixture fixture("CREATE TABLE Seed (k Uint64, PRIMARY KEY (k));");
+        const auto ddl = [&](TStringBuf secondExpression) {
+            return WithGeneratedColumnMode(TStringBuilder() << "CREATE TABLE TestTable (k Uint64 NOT NULL, "
+                << "first_generated Uint64 AS (k + 1ul) {mode}, second_generated Uint64 AS ("
+                << secondExpression << ") {mode}, PRIMARY KEY (k));", Stored);
+        };
+
+        const auto unknown = fixture.Rejects(ddl("NoSuchGeneratedFunction(k)"), "Unknown builtin");
+        UNIT_ASSERT_STRING_CONTAINS(unknown, "generated column second_generated");
+
+        const auto badType = fixture.Rejects(ddl("ListLength(k)"), "Expected (optional) list or dict type, but got: Uint64");
+        UNIT_ASSERT_STRING_CONTAINS(badType, "generated column second_generated");
+
+        fixture.Rejects(ddl("RandomNumber(k)"), "Generated column second_generated expression must be deterministic, "
+            "but it contains a non-repeatable operation: RandomNumber");
+        fixture.Exec(ddl("k + 2ul"));
     }
 
     Y_UNIT_TEST(DeterminismErrorNamesColumnAndFunction) {

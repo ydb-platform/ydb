@@ -5,6 +5,7 @@
 #include <ydb/core/blobstorage/base/data_center_states.h>
 #include <ydb/core/blobstorage/base/storage_pool_pile_override.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_state.h>
+#include <ydb/core/protos/blob_depot_config.pb.h>
 
 #include <array>
 #include <algorithm>
@@ -210,9 +211,11 @@ namespace NKikimr::NBsController {
         if (backupPileName && !storagePool.GetBackupPile(BridgeInfo.get())) {
             throw TExError() << "unknown backup pile " << *backupPileName;
         }
-        for (const auto& [otherId, other] : StoragePools.Get()) {
-            if (id != otherId && other.Name == storagePool.Name && (backupPileName || other.BackupPileName)) {
-                throw TExError() << "a backup infrastructure pool requires a unique storage pool name";
+        if (!existing || current->second.Name != storagePool.Name) {
+            for (const auto& [otherId, other] : StoragePools.Get()) {
+                if (other.Name == storagePool.Name && (backupPileName || other.BackupPileName)) {
+                    throw TExError() << "a backup infrastructure pool requires a unique storage pool name";
+                }
             }
         }
 
@@ -367,9 +370,6 @@ namespace NKikimr::NBsController {
         const auto it = storagePools.find(id);
         if (it == storagePools.end()) {
             throw TExError() << "StoragePoolId# " << id << " not found";
-        } else if (const auto* pile = it->second.GetBackupPile(BridgeInfo.get());
-                pile && pile->State != NKikimrBridge::TClusterState::INACTIVE) {
-            throw TExError() << "backup infrastructure pool is still in use by pile " << pile->Name;
         } else if (it->second.DDisk) {
             throw TExError() << "can't invoke DeleteStoragePool against DDisk pool";
         }
@@ -380,6 +380,16 @@ namespace NKikimr::NBsController {
         for (auto it = storagePoolGroups.lower_bound({id, Min<TGroupId>()});
                 it != storagePoolGroups.end() && it->first == id; ++it) {
             groups.push_back(it->second);
+        }
+
+        if (const auto* pile = it->second.GetBackupPile(BridgeInfo.get());
+                pile && pile->State != NKikimrBridge::TClusterState::INACTIVE) {
+            const auto& profiles = pile->Backup.GetChannelProfiles();
+            if (!groups.empty() || std::ranges::any_of(profiles, [&](const auto& profile) {
+                    return profile.GetStoragePoolName() == it->second.Name;
+                })) {
+                throw TExError() << "backup infrastructure pool is still in use by pile " << pile->Name;
+            }
         }
 
         // parts of bridged groups go along with their bridge proxy groups
@@ -643,7 +653,8 @@ namespace NKikimr::NBsController {
                     (pileId != authorityPileId && pile->State != NKikimrBridge::TClusterState::SYNCHRONIZED) ||
                     !NBridge::PileStateTraits(pile->State).RequiresDataQuorum) {
                 throw TExError() << "GroupId# " << group.ID << " part in pile " << pile->Name << " is not synchronized";
-            } else if (const auto* member = Groups.Find(TGroupId::FromValue(part->GetGroupId()));
+            } else if (const auto* member = pile->Type == NKikimrBridge::BACKUP
+                    ? Groups.Find(TGroupId::FromValue(part->GetGroupId())) : nullptr;
                     member && member->IsBackupPileMember() && !member->IsBackupPileMemberReady()) {
                 throw TExError() << "GroupId# " << group.ID << " backup member in " << pile->Name
                     << " is waiting for BlobDepot configuration";

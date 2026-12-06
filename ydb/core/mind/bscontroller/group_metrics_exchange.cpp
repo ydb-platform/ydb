@@ -33,9 +33,14 @@ namespace NKikimr::NBsController {
                 TDatabaseSpaceTracker::TBatch batch(Self->DatabaseSpace);
                 for (NKikimrBlobStorage::TGroupMetrics& item : *record.MutableGroupMetrics()) {
                     if (TGroupInfo *group = Self->FindGroup(TGroupId::FromProto(&item, &NKikimrBlobStorage::TGroupMetrics::GetGroupId))) {
+                        const auto& prev = group->GroupMetrics ? group->GroupMetrics->GetGroupParameters()
+                            : NKikimrBlobStorage::TGroupMetrics::TGroupParameters::default_instance();
+                        const auto& next = item.GetGroupParameters();
+                        const bool updateDatabaseSpace = group->IsBackupPileMember() &&
+                            (prev.HasSpaceColor() != next.HasSpaceColor() || prev.GetSpaceColor() != next.GetSpaceColor());
                         group->GroupMetrics = std::move(item);
                         groupsToCheck.insert(group->ID);
-                        if (group->IsBackupPileMember()) {
+                        if (updateDatabaseSpace) {
                             Self->UpdateDatabaseSpaceGroup(*group);
                         }
 

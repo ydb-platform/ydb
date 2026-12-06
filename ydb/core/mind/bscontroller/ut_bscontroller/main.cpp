@@ -12,6 +12,7 @@
 #include <ydb/core/mind/bscontroller/storage_stats_calculator.h>
 #include <ydb/core/mind/bscontroller/types.h>
 #include <ydb/core/mind/bscontroller/ut_helpers.h>
+#include <ydb/core/protos/blob_depot_config.pb.h>
 #include <ydb/core/protos/blobstorage_config.pb.h>
 #include <ydb/core/protos/blobstorage_distributed_config.pb.h>
 #include <ydb/core/sys_view/common/events.h>
@@ -3368,6 +3369,150 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
         env.Runtime->SendToPipe(env.TabletId, edge, request.Release(), env.NodeId, GetPipeConfigWithRetries());
         auto response = env.Runtime->GrabEdgeEventRethrow<TEvSysView::TEvGetGroupsResponse>(edge);
         UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.EntriesSize(), 0);
+    }
+
+    Y_UNIT_TEST(BackupPoolCommandsRespectPileLifecycle) {
+        TEnvironmentSetup env(2, 1);
+        TFinalizer finalizer(env);
+        env.SetupRuntime(env.NodeCount, env.DataCenterCount);
+        env.SetupStorage();
+
+        auto config = std::make_shared<NKikimrBlobStorage::TStorageConfig>();
+        auto bridge = std::make_shared<TBridgeInfo>();
+        const auto nodes = env.GetNodes();
+        bridge->Piles.resize(2);
+        for (size_t i = 0; i < bridge->Piles.size(); ++i) {
+            auto& pile = bridge->Piles[i];
+            pile.BridgePileId = TBridgePileId::FromPileIndex(i);
+            pile.Name = i ? "backup" : "regular";
+            pile.State = NKikimrBridge::TClusterState::SYNCHRONIZED;
+            config->MutableClusterState()->AddPerPileState(pile.State);
+            const auto& [host, port, nodeId] = nodes.at(i);
+            auto* node = config->AddAllNodes();
+            node->SetHost(host);
+            node->SetPort(port);
+            node->SetNodeId(nodeId);
+            node->MutableLocation()->SetRack(host);
+            node->MutableLocation()->SetBridgePileName(pile.Name);
+            pile.StaticNodeIds.push_back(nodeId);
+            bridge->StaticNodeIdToPile.emplace(nodeId, &pile);
+        }
+        bridge->PrimaryPile = bridge->SelfNodePile = &bridge->Piles[0];
+        bridge->Piles[1].Type = NKikimrBridge::BACKUP;
+        bridge->Piles[1].Backup.AddChannelProfiles()->SetStoragePoolName("channels");
+
+        TTestActorRuntimeBase::TEventFilter previous;
+        previous = env.Runtime->SetEventFilter([&](TTestActorRuntimeBase& runtime, TAutoPtr<IEventHandle>& event) {
+            if (event->GetTypeRewrite() == TEvNodeWardenStorageConfig::EventType) {
+                auto* update = event->Get<TEvNodeWardenStorageConfig>();
+                update->Config = config;
+                update->BridgeInfo = bridge;
+                update->SelfManagementEnabled = true;
+            }
+            return previous(runtime, event);
+        });
+        env.SetupTablet();
+
+        NKikimrBlobStorage::TConfigRequest request;
+        request.SetIgnoreGroupReserve(true);
+        env.DefineBox(1, "box", {{"/dev/disk", NKikimrBlobStorage::ROT, false, false, 0}}, nodes, request);
+        auto defineBackupPool = [&](ui64 id, const TString& name, ui32 groups) {
+            env.DefineStoragePool(1, id, name, groups, NKikimrBlobStorage::ROT, {}, request, "none");
+            request.MutableCommand()->rbegin()->MutableDefineStoragePool()->SetBackupPileName("backup");
+        };
+        defineBackupPool(1, "channels", 1);
+        defineBackupPool(2, "unused", 0);
+        auto response = env.Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
+        env.Runtime->SetEventFilter(previous);
+
+        request.Clear();
+        auto* remove = request.AddCommand()->MutableDeleteStoragePool();
+        remove->SetBoxId(1);
+        remove->SetStoragePoolId(1);
+        remove->SetItemConfigGeneration(1);
+        response = env.Invoke(request);
+        UNIT_ASSERT(!response.GetSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(response.GetErrorDescription(), "still in use");
+        remove->SetStoragePoolId(2);
+        response = env.Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
+
+        const auto before = FetchBaseConfig(&env);
+        UNIT_ASSERT_VALUES_EQUAL(before.GroupSize(), 1);
+        request.Clear();
+        request.SetRollback(true);
+        auto proposed = *config;
+        proposed.MutableClusterState()->SetPerPileState(1, NKikimrBridge::TClusterState::INACTIVE);
+        request.MutableStorageConfig()->PackFrom(proposed);
+        auto* resize = request.AddCommand()->MutableChangeGroupSizeInUnits();
+        resize->SetBoxId(1);
+        resize->SetStoragePoolId(1);
+        resize->SetItemConfigGeneration(1);
+        resize->AddGroupId(before.GetGroup(0).GetGroupId());
+        resize->SetSizeInUnits(2);
+        response = env.Invoke(request);
+        UNIT_ASSERT(!response.GetRollbackSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(response.GetErrorDescription(), "cannot fit individual groups");
+
+        request.Clear();
+        env.DefineStoragePool(1, 2, "unused", 0, NKikimrBlobStorage::ROT, {}, request, "none");
+        response = env.Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(FetchBaseConfig(&env).GetGroup(0).GetGroupSizeInUnits(), before.GetGroup(0).GetGroupSizeInUnits());
+
+        request.Clear();
+        request.SetIgnoreGroupReserve(true);
+        defineBackupPool(3, "unreferenced", 1);
+        response = env.Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
+        request.Clear();
+        remove = request.AddCommand()->MutableDeleteStoragePool();
+        remove->SetBoxId(1);
+        remove->SetStoragePoolId(3);
+        remove->SetItemConfigGeneration(1);
+        response = env.Invoke(request);
+        UNIT_ASSERT(!response.GetSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(response.GetErrorDescription(), "still in use");
+    }
+
+    Y_UNIT_TEST(BackupMemberReportsSizeInUnitsWithoutAConnectedPhysicalMember) {
+        const auto id = TGroupId::FromValue(TGroupID(EGroupConfigurationType::Virtual, 1, 1).GetRaw());
+        TBlobStorageController::TGroupInfo member(id, 1, 0, TBlobStorageGroupType::ErasureNone,
+            0, NKikimrBlobStorage::TVDiskKind::Default, 0, 0, TString(), TString(), 0, 0, false, false,
+            2, TBridgePileId::FromPileIndex(1), TBoxStoragePoolId(1, 1), 0, 0, 0, false);
+        member.BridgeProxyGroupId = TGroupId::FromValue(0x8200000f);
+        member.VirtualGroupState = NKikimrBlobStorage::EVirtualGroupState::WORKING;
+
+        NKikimrBlobStorage::TGroupMetrics::TGroupParameters params;
+        UNIT_ASSERT(!member.FillInGroupParameters(&params, nullptr));
+        UNIT_ASSERT_VALUES_EQUAL(params.GetGroupSizeInUnits(), 2);
+
+        auto* depot = member.GroupMetrics.emplace().MutableGroupParameters();
+        depot->SetSpaceColor(NKikimrBlobStorage::TPDiskSpaceColor::GREEN);
+        depot->SetAvailableSize(0);
+        depot->SetAllocatedSize(12);
+        depot->MutableAssuredResources()->SetSpace(100);
+        params.Clear();
+        UNIT_ASSERT(member.FillInGroupParameters(&params, nullptr));
+        UNIT_ASSERT_VALUES_EQUAL(params.GetGroupSizeInUnits(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(params.GetAllocatedSize(), 12);
+        UNIT_ASSERT_VALUES_EQUAL(params.GetAssuredResources().GetSpace(), 100);
+
+        // A connected physical member already contributed these values.
+        params.SetGroupSizeInUnits(3);
+        params.SetSpaceColor(NKikimrBlobStorage::TPDiskSpaceColor::YELLOW);
+        params.SetAvailableSize(50);
+        params.SetAllocatedSize(30);
+        params.MutableAssuredResources()->SetSpace(80);
+        params.MutableCurrentResources()->SetIOPS(2);
+        UNIT_ASSERT(member.FillInGroupParameters(&params, nullptr));
+        UNIT_ASSERT_VALUES_EQUAL(params.GetGroupSizeInUnits(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(params.GetSpaceColor(), NKikimrBlobStorage::TPDiskSpaceColor::YELLOW);
+        UNIT_ASSERT_VALUES_EQUAL(params.GetAvailableSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(params.GetAllocatedSize(), 30);
+        UNIT_ASSERT_VALUES_EQUAL(params.GetAssuredResources().GetSpace(), 80);
+        UNIT_ASSERT_VALUES_EQUAL(params.GetCurrentResources().GetIOPS(), 2);
     }
 
     Y_UNIT_TEST(EmptyPhysicalGroupIsNotListableAndDoesNotCrashResourceCalculation) {

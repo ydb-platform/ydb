@@ -200,6 +200,9 @@ static void MergeBackupGroupResources(NKikimrBlobStorage::TGroupMetrics::TGroupP
 bool TBlobStorageController::TGroupInfo::FillInGroupParameters(NKikimrBlobStorage::TGroupMetrics::TGroupParameters *params,
         TBlobStorageController *self) const {
     if (IsBackupPileMember()) {
+        if (!params->HasGroupSizeInUnits()) {
+            params->SetGroupSizeInUnits(GroupSizeInUnits);
+        }
         if (!GroupMetrics) {
             return false;
         }
@@ -511,12 +514,8 @@ void TBlobStorageController::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
             for (const auto& [groupId, group] : GroupMap) {
                 SysViewChangedGroups.insert(groupId);
                 if (Loaded && group->IsBackupPileMember() && group->NeedAlter.GetOrElse(false) &&
-                        !group->VirtualGroupSetupMachineId) {
-                    const auto* pile = BridgeInfo->FindPile(group->BridgePileId);
-                    if (pile && NBridge::PileStateTraits(pile->State).AllowsConnection &&
-                            pile->State != NKikimrBridge::TClusterState::SUSPENDED) {
-                        StartVirtualGroupSetupMachine(group.Get());
-                    }
+                        !group->VirtualGroupSetupMachineId && CanRunBackupPileSetup(group->BridgePileId)) {
+                    StartVirtualGroupSetupMachine(group.Get());
                 }
             }
             for (const auto& [groupId, iter] : GroupToWaitingSelectGroupsItem) {

@@ -17,6 +17,10 @@
 namespace NKikimr::NBsController {
 
     namespace {
+        TString MakeBackupDepotName(ui32 proxyGroupId, TBridgePileId pileId, const TGUID& incarnation) {
+            return TStringBuilder() << "bridge/" << proxyGroupId << '/' << pileId.GetPileIndex() << '/' << incarnation.AsGuidString();
+        }
+
         void SetS3BackendSettings(NKikimrBlobDepot::TBlobDepotConfig& config, const NKikimrBlobDepot::TS3BackendSettings& next) {
             const auto& previous = config.GetS3BackendSettings();
             // Credential rotation must remain possible for depots with legacy cooling settings.
@@ -58,7 +62,7 @@ namespace NKikimr::NBsController {
 
         // determine storage pool that will contain newly created virtual group
         TBoxStoragePoolId storagePoolId;
-        auto& pools = StoragePools.Unshare();
+        const auto& pools = StoragePools.Get();
         switch (cmd.GetStoragePoolCase()) {
             case NKikimrBlobStorage::TAllocateVirtualGroup::kStoragePoolName: {
                 ui32 found = 0;
@@ -101,8 +105,8 @@ namespace NKikimr::NBsController {
             throw TExError() << "backup pile with asynchronous S3 export requires EnableBlobDepotDataCooling";
         }
         // Validate even an empty cluster against the longest depot name this pile can allocate.
-        const TString largestName = TStringBuilder() << "bridge/" << Max<ui32>() << '/' << pile.BridgePileId.GetPileIndex()
-            << '/' << TGUID{{Max<ui32>(), Max<ui32>(), Max<ui32>(), Max<ui32>()}}.AsGuidString();
+        const TString largestName = MakeBackupDepotName(Max<ui32>(), pile.BridgePileId,
+            TGUID{{Max<ui32>(), Max<ui32>(), Max<ui32>(), Max<ui32>()}});
         const NBlobDepot::TS3Locator largestLocator{.Generation = Max<ui32>(), .KeyId = Max<ui64>()};
         const TString prefix = NBlobDepot::MakeS3BasePath(pile.Backup.GetS3().GetSettings(), largestName);
         if (largestLocator.MakeObjectName(prefix).size() > 1024) {
@@ -132,7 +136,7 @@ namespace NKikimr::NBsController {
         TGroupID groupId(EGroupConfigurationType::Virtual, 1, nextGroupId.GetRawId());
         ++nextGroupId;
 
-        auto& pool = StoragePools.Unshare().at(storagePoolId);
+        const auto& pool = StoragePools.Get().at(storagePoolId);
         if (pool.DDisk) {
             throw TExError() << "can't invoke AllocateVirtualGroup against DDisk pool";
         } else if (pool.BackupPileName) {
@@ -151,7 +155,7 @@ namespace NKikimr::NBsController {
             group->BridgeProxyGroupId = bridgeProxyId;
         } else {
             group->VirtualGroupName = cmd.GetName();
-            ++pool.NumGroups;
+            ++StoragePools.Unshare().at(storagePoolId).NumGroups;
         }
         StoragePoolGroups.Unshare().emplace(storagePoolId, group->ID);
 
@@ -180,7 +184,7 @@ namespace NKikimr::NBsController {
             group->BackupDesiredRevision = BridgeInfo->GetPile(pileId)->BackupConfigRevision;
             config.SetBackupConfigRevision(*group->BackupDesiredRevision);
             // Reprovisioning the same bridge member must start with a fresh S3 prefix.
-            config.SetName(TStringBuilder() << cmd.GetName() << '/' << CreateGuidAsString());
+            config.SetName(MakeBackupDepotName(bridgeProxyId->GetRawId(), pileId, TGUID::Create()));
         } else {
             config.SetName(cmd.GetName());
         }
@@ -586,12 +590,8 @@ namespace NKikimr::NBsController {
             if (!group->VirtualGroupState) { // group was deleted or reset to non-decommitting during the last transaction
                 return PassAway();
             }
-            if (group->IsBackupPileMember()) {
-                const auto* pile = Self->BridgeInfo ? Self->BridgeInfo->FindPile(group->BridgePileId) : nullptr;
-                if (!pile || !NBridge::PileStateTraits(pile->State).AllowsConnection ||
-                        pile->State == NKikimrBridge::TClusterState::SUSPENDED) {
-                    return PassAway(); // BSC restarts setup when the pile can connect again
-                }
+            if (group->IsBackupPileMember() && !Self->CanRunBackupPileSetup(group->BridgePileId)) {
+                return PassAway(); // BSC restarts setup when the pile can connect again
             }
 
             YDB_LOG_DEBUG("Bootstrap",
@@ -1288,6 +1288,12 @@ namespace NKikimr::NBsController {
                 }
             }
         }
+    }
+
+    bool TBlobStorageController::CanRunBackupPileSetup(TBridgePileId pileId) const {
+        const auto* pile = BridgeInfo ? BridgeInfo->FindPile(pileId) : nullptr;
+        return pile && NBridge::PileStateTraits(pile->State).AllowsConnection &&
+            pile->State != NKikimrBridge::TClusterState::SUSPENDED;
     }
 
     void TBlobStorageController::StartVirtualGroupSetupMachine(TGroupInfo *group) {

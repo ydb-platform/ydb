@@ -1454,14 +1454,8 @@ public:
         TMaybe<TString> BackupPileName;
 
         const TBridgeInfo::TPile* GetBackupPile(const TBridgeInfo *bridge) const {
-            if (BackupPileName && bridge) {
-                for (const auto& pile : bridge->Piles) {
-                    if (!pile.IsFreeSlot && pile.Type == NKikimrBridge::BACKUP && pile.Name == *BackupPileName) {
-                        return &pile;
-                    }
-                }
-            }
-            return nullptr;
+            const auto* pile = BackupPileName && bridge ? bridge->ResolvePile(*BackupPileName) : nullptr;
+            return pile && pile->Type == NKikimrBridge::BACKUP ? pile : nullptr;
         }
 
         Table::DDisk::Type DDisk = false;
@@ -2040,6 +2034,12 @@ private:
         return Nodes.emplace(id, info).second;
     }
 
+    void SubscribeNodeToGroup(TNodeId nodeId, TNodeInfo& node, TGroupId groupId) {
+        if (node.GroupsRequested.insert(groupId).second) {
+            GroupToNode.emplace(groupId, nodeId);
+        }
+    }
+
     TPDiskInfo* FindPDisk(TPDiskId id) {
         auto it = PDisks.find(id);
         return it != PDisks.end() ? it->second.Get() : nullptr;
@@ -2541,7 +2541,7 @@ private:
     // create the parts of bridged groups, throws TExError when some can't be placed; added gets (bridge proxy group,
     // new part) pairs
     void AddBridgeGroupParts(TConfigState& state, const std::vector<TBridgeGroupPart>& parts,
-        std::vector<std::tuple<TGroupId, TGroupId>> *added);
+        std::vector<std::tuple<TGroupId, TGroupId>> *added, std::set<TBridgePileId> validatedBackupPiles = {});
 
     // delete the part in the pile of every bridged group (inline pile keeps serving as bridge proxy group only); every
     // group having VDisks in the pile has to be such part, as its data is lost otherwise; returns the number of bridged
@@ -3032,6 +3032,7 @@ public:
 
     void CommitVirtualGroupUpdates(TConfigState& state);
 
+    bool CanRunBackupPileSetup(TBridgePileId pileId) const;
     void StartVirtualGroupSetupMachine(TGroupInfo *group);
     void StartVirtualGroupDeleteMachine(TGroupId groupId, TBlobDepotDeleteQueueInfo& info);
 

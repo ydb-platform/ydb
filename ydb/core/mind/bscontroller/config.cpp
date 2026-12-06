@@ -861,8 +861,8 @@ namespace NKikimr::NBsController {
                     if (NKikimr::IsDynamicGroup(groupId)) {
                         const TNodeId nodeId = overlay->second->VSlotId.NodeId;
                         auto& node = GetNode(nodeId);
-                        if (node.ConnectedServerId && node.GroupsRequested.insert(groupId).second) {
-                            GroupToNode.emplace(groupId, nodeId);
+                        if (node.ConnectedServerId) {
+                            SubscribeNodeToGroup(nodeId, node, groupId);
                         }
                     }
                 }

@@ -337,8 +337,7 @@ public:
         db.Table<Schema::Node>().Key(nodeId).Update<Schema::Node::LastConnectTimestamp>(node.LastConnectTimestamp);
 
         for (const TGroupId groupId : groupsToSubscribe) {
-            node.GroupsRequested.insert(groupId);
-            Self->GroupToNode.emplace(groupId, nodeId);
+            Self->SubscribeNodeToGroup(nodeId, node, groupId);
         }
 
         for (const auto& status : record.GetShredStatus()) {
@@ -463,20 +462,15 @@ void TBlobStorageController::ReadGroups(TSet<TGroupId>& groupIDsToRead, bool dis
                 // A syncer assignment supplies the child and its parent without a GetGroup request.
                 // The warden can keep using both proxies after the assignment finishes.
                 if (auto* node = FindNode(nodeId); node && node->ConnectedServerId) {
-                    auto subscribe = [&](TGroupId id) {
-                        if (node->GroupsRequested.insert(id).second) {
-                            GroupToNode.emplace(id, nodeId);
-                        }
-                    };
-                    subscribe(groupId);
+                    SubscribeNodeToGroup(nodeId, *node, groupId);
                     if (group->BridgeProxyGroupId) {
-                        subscribe(*group->BridgeProxyGroupId);
+                        SubscribeNodeToGroup(nodeId, *node, *group->BridgeProxyGroupId);
                     }
                 }
             }
             NKikimrBlobStorage::TNodeWardenServiceSet *serviceSetProto = result->Record.MutableServiceSet();
-            NKikimrBlobStorage::TGroupInfo *groupProto = serviceSetProto->AddGroups();
             if (!group) {
+                auto *groupProto = serviceSetProto->AddGroups();
                 groupProto->SetGroupID(groupId.GetRawId());
                 groupProto->SetEntityStatus(NKikimrBlobStorage::DESTROY);
             } else if (group->Listable()) {
@@ -489,14 +483,11 @@ void TBlobStorageController::ReadGroups(TSet<TGroupId>& groupIDsToRead, bool dis
                     Y_ABORT_UNLESS(!info.SchemeshardId && !info.PathItemId);
                 }
 
-                SerializeGroupInfo(groupProto, *group, info, scopeId);
-            } else {
-                serviceSetProto->MutableGroups()->RemoveLast();
-                if (nodeId) {
-                    // The group is published when its BlobDepot becomes ready.
-                    group->WaitingNodes.insert(nodeId);
-                    GetNode(nodeId).WaitingForGroups.insert(group->ID);
-                }
+                SerializeGroupInfo(serviceSetProto->AddGroups(), *group, info, scopeId);
+            } else if (nodeId) {
+                // The group is published when its BlobDepot becomes ready.
+                group->WaitingNodes.insert(nodeId);
+                GetNode(nodeId).WaitingForGroups.insert(group->ID);
             }
 
             // this group is processed, remove it from the set

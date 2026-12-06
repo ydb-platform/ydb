@@ -208,7 +208,9 @@ Y_UNIT_TEST_SUITE(BridgeStorageState) {
         members.Add(next.front(), 2, 1);
         members.Remove(first.back(), 2, 1);
         members.Add(first.back(), 2, 2);
-        UNIT_ASSERT_VALUES_EQUAL(members.Next(2).front().GetRawId(), 10);
+        const auto last = members.Next(2);
+        UNIT_ASSERT_VALUES_EQUAL(last.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(last.front().GetRawId(), 10);
     }
 
     Y_UNIT_TEST(BackupConfigRolloutSupersedesAttemptsLoadedAfterRestart) {

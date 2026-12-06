@@ -564,17 +564,6 @@ public:
 
 private:
     size_t DoStep(TConfigState& state) override {
-        if (const auto* pile = state.BridgeInfo->GetPile(PileId); pile->Type == NKikimrBridge::BACKUP) {
-            state.ValidateBackupPileInfrastructure(*pile);
-            for (const auto& [id, pool] : state.StoragePools.Get()) {
-                if (pool.BackupPileName && *pool.BackupPileName == pile->Name) {
-                    state.Fit.PoolsAndGroups.emplace(id, std::nullopt);
-                }
-            }
-            NKikimrBlobStorage::TConfigResponse::TStatus status;
-            const ui32 domain = AppData()->DomainsInfo->GetDomain()->DomainUid;
-            Self->FitGroupsForUserConfig(state, domain, {}, {}, status, true);
-        }
         Self->AddBridgePileGroups(state, PileId, BecameUnsyncedGeneration, &Added);
         return Added.size();
     }
@@ -780,9 +769,11 @@ size_t TBlobStorageController::RemoveBridgePileGroups(TConfigState& state, TBrid
     // Removing exclusively owned infrastructure detaches its VSlots durably. The operator's desired capacity
     // stays in the now dormant pool so provision-pile can fit it again in a new incarnation.
     std::vector<TBoxStoragePoolId> backingPools;
-    for (const auto& [id, pool] : state.StoragePools.Get()) {
-        if (pool.GetBackupPile(bridgeInfo.get()) == bridgeInfo->GetPile(pileId)) {
-            backingPools.push_back(id);
+    if (const auto* pile = bridgeInfo->FindPile(pileId); pile && !pile->IsFreeSlot && pile->Type == NKikimrBridge::BACKUP) {
+        for (const auto& [id, pool] : state.StoragePools.Get()) {
+            if (pool.BackupPileName == pile->Name) {
+                backingPools.push_back(id);
+            }
         }
     }
     for (const auto& id : backingPools) {

@@ -226,9 +226,9 @@ namespace NKikimr::NBsController {
         auto copy = NBridgeStorage::ObserveCopy(context);
         if (copy.Part && copy.CurrentGeneration && copy.State != NKikimrBridge::NOT_REQUIRED) {
             const auto partId = TGroupId::FromProto(copy.Part, &NKikimrBridge::TGroupState::TPile::GetGroupId);
-            if (copy.State == NKikimrBridge::SYNCED) {
-                const auto member = GroupMap.find(partId);
-                if (member != GroupMap.end() && member->second->IsBackupPileMember() && !member->second->IsBackupPileMemberReady()) {
+            if (copy.State == NKikimrBridge::SYNCED && TGroupID(partId).ConfigurationType() == EGroupConfigurationType::Virtual) {
+                const auto member = GroupLookup.find(partId);
+                if (member != GroupLookup.end() && member->second->IsBackupPileMember() && !member->second->IsBackupPileMemberReady()) {
                     copy.State = NKikimrBridge::PENDING;
                 }
             }
@@ -612,8 +612,8 @@ namespace NKikimr::NBsController {
                             copy.Part ? std::optional<ui32>(copy.Part->GetGroupId()) : std::nullopt;
                         NBridgeStorage::TGroupRow row{group->ID.GetRawId(), memberId, &reportedPool,
                             pile ? std::optional<TStringBuf>(pile->Name) : std::nullopt, copy};
-                        if (const auto* member = memberId ? FindGroup(TGroupId::FromValue(*memberId)) : nullptr;
-                                member && member->IsBackupPileMember()) {
+                        if (const auto* member = memberId && TGroupID(*memberId).ConfigurationType() == EGroupConfigurationType::Virtual
+                                ? FindGroup(TGroupId::FromValue(*memberId)) : nullptr; member && member->IsBackupPileMember()) {
                             row.BackupMember = NBridgeStorage::TBackupMember{*member->VirtualGroupState, member->BlobDepotId,
                                 pile ? MakeMaybe(pile->BackupConfigRevision) : Nothing(), member->BackupAppliedRevision,
                                 member->ErrorReason.Get()};

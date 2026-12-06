@@ -768,16 +768,14 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
                 << "second_default Uint64 DEFAULT " << secondDefault << ", PRIMARY KEY (k));";
         };
 
-        const auto unknown = fixture.Rejects(ddl("NoSuchDefaultFunction()"), "Unknown builtin");
-        UNIT_ASSERT_STRING_CONTAINS(unknown, "DEFAULT expression of column second_default");
+        fixture.Rejects(ddl("NoSuchDefaultFunction()"), "Unknown builtin: NoSuchDefaultFunction");
 
         const auto badType = fixture.Rejects(ddl("ListLength(RandomNumber(2))"),
             "Expected (optional) list or dict type, but got: Uint64");
         UNIT_ASSERT_STRING_CONTAINS(badType, "DEFAULT expression of column second_default");
 
-        const auto earlyError = fixture.Rejects(ddl("1ul + EvaluateExpr(ListLength(1))"),
+        fixture.Rejects(ddl("1ul + EvaluateExpr(ListLength(1))"),
             "Expected (optional) list or dict type, but got: Int32");
-        UNIT_ASSERT_STRING_CONTAINS(earlyError, "DEFAULT expression of column second_default");
 
         const auto unbound = fixture.Rejects(TStringBuilder() << "$factor = 0ul;\n"
             << ddl("RandomNumber(2) * $factor"), "Unknown name: $factor");

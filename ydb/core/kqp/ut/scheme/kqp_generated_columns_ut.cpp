@@ -3003,7 +3003,7 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
                 << secondExpression << ") {mode}, PRIMARY KEY (k));", Stored);
         };
 
-        const auto unknown = fixture.Rejects(ddl("NoSuchGeneratedFunction(k)"), "Unknown builtin");
+        const auto unknown = fixture.Rejects(ddl("NoSuchGeneratedFunction(k)"), "Unknown builtin: NoSuchGeneratedFunction");
         UNIT_ASSERT_STRING_CONTAINS(unknown, "generated column second_generated");
 
         const auto badType = fixture.Rejects(ddl("ListLength(k)"), "Expected (optional) list or dict type, but got: Uint64");

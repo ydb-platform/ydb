@@ -369,7 +369,6 @@ public:
     TScopedStatePtr Scoped;
     int ScopeLevel = 0;
     size_t AnonymousNameIndex = 0;
-    TStringBuf DefaultExpressionColumn; // Set while initializing a YDB CREATE TABLE default.
     TDeque<TScopedStatePtr> AllScopes;
     bool HasPendingErrors;
     THashMap<TString, ui32> GenIndexes;

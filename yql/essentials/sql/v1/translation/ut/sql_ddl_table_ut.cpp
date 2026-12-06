@@ -1422,9 +1422,7 @@ CREATE TABLE tbl (value Int64 DEFAULT {
 )sql");
 
     UNIT_ASSERT(!res.IsOk());
-    UNIT_ASSERT_NO_DIFF(Err2Str(res),
-                        "<main>:4:5: Error: Expected keys/values pair or keys, but got mix of them\n"
-                        "<main>:2:31: Error: Failed to translate DEFAULT expression of column value\n");
+    UNIT_ASSERT_NO_DIFF(Err2Str(res), "<main>:4:5: Error: Expected keys/values pair or keys, but got mix of them\n");
 }
 
 } // Y_UNIT_TEST_SUITE(ExplicitTablePositions)

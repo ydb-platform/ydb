@@ -4200,9 +4200,7 @@ Y_UNIT_TEST(DefaultValueColumn3) {
             );
         )");
 
-    UNIT_ASSERT_VALUES_EQUAL(Err2Str(res),
-                             "<main>:6:40: Error: Column reference \"database_id\" is not allowed in current scope\n"
-                             "<main>:6:32: Error: Failed to translate DEFAULT expression of column global_id\n");
+    UNIT_ASSERT_VALUES_EQUAL(Err2Str(res), "<main>:6:40: Error: Column reference \"database_id\" is not allowed in current scope\n");
     UNIT_ASSERT(!res.IsOk());
 }
 

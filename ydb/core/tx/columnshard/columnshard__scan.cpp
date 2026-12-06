@@ -20,10 +20,20 @@ void TColumnShard::Handle(TEvDataShard::TEvKqpScan::TPtr& ev, const TActorContex
     auto& record = ev->Get()->Record;
     ui64 txId = record.GetTxId();
     const auto& scanId = record.GetScanId();
-    const auto& snapshot = record.GetSnapshot();
-
-    NOlap::TSnapshot readVersion(snapshot.GetStep(), snapshot.GetTxId());
-    NOlap::TSnapshot maxReadVersion = GetMaxReadVersion();
+    const auto pathId = TSchemeShardLocalPathId::FromProto(record);
+    const auto& kqpSnapshot = record.GetSnapshot();
+    NOlap::TSnapshot readVersion(kqpSnapshot.GetStep(), kqpSnapshot.GetTxId());
+    if (const auto readOnlyCopySnapshot = TablesManager.GetCopyVersionOptional(pathId)) {
+        // Every backup scan of the copy must see the snapshot at which it was created.
+        readVersion = *readOnlyCopySnapshot;
+    } else if (readVersion.IsZero()) {
+        readVersion = SnapshotOrdering.GetDefaultReadSnapshot(*ProgressTxController);
+        // Keep the chosen snapshot on the request so a scan released by the gate cannot pick a newer one.
+        auto* snapshot = record.MutableSnapshot();
+        snapshot->SetStep(readVersion.GetPlanStep());
+        snapshot->SetTxId(readVersion.GetTxId());
+    }
+    const auto maxReadVersion = SnapshotOrdering.GetMaxAllowedScanSnapshot(*ProgressTxController);
 
     YDB_LOG_DEBUG("EvScan at tablet",
         {"txId", txId},
@@ -37,7 +47,7 @@ void TColumnShard::Handle(TEvDataShard::TEvKqpScan::TPtr& ev, const TActorContex
         return;
     }
 
-    auto targetConclusion = NOlap::NReader::BuildScanTarget(*this, record);
+    auto targetConclusion = NOlap::NReader::BuildScanTarget(*this, record, readVersion);
     if (targetConclusion.IsFail()) {
         NOlap::NReader::SendScanError(TabletID(), ev->Sender, record.GetGeneration(), record.GetTablePath(), "cannot build scan target",
             targetConclusion.GetErrorMessage(), ctx);
@@ -48,6 +58,7 @@ void TColumnShard::Handle(TEvDataShard::TEvKqpScan::TPtr& ev, const TActorContex
         return;
     }
 
+    SnapshotOrdering.OnScanAdmitted(readVersion);
     ScanTxInFlight.insert({ txId, TAppData::TimeProvider->Now() });
     Counters.GetTabletCounters()->SetCounter(COUNTER_SCAN_IN_FLY, ScanTxInFlight.size());
     Execute(new NOlap::NReader::TTxScan(this, ev, std::move(target)), ctx);
@@ -55,8 +66,11 @@ void TColumnShard::Handle(TEvDataShard::TEvKqpScan::TPtr& ev, const TActorContex
 
 void TColumnShard::Handle(TEvColumnShard::TEvInternalScan::TPtr& ev, const TActorContext& ctx) {
     const auto& request = *ev->Get();
-    const NOlap::TSnapshot readSnapshot =
-        TablesManager.ResolveReadSnapshot(request.GetPathId().GetSchemeShardLocalPathId(), request.GetSnapshot());
+    const auto& readSnapshot = request.GetSnapshot();
+    if (!ScanGate.PassReadableSnapshot(ev, readSnapshot, SnapshotOrdering.GetMaxAllowedScanSnapshot(*ProgressTxController))) {
+        WaitPlanStep(readSnapshot.GetPlanStep());
+        return;
+    }
     NOlap::NReader::TScanTarget target{ readSnapshot,
         TablesManager.BuildTableMetadataAccessor(
             "internal_request", request.GetPathId().GetInternalPathId(), request.GetPathId().GetSchemeShardLocalPathId(), readSnapshot),
@@ -64,6 +78,7 @@ void TColumnShard::Handle(TEvColumnShard::TEvInternalScan::TPtr& ev, const TActo
     if (!ScanGate.PassLoadedPortions(ev, target)) {
         return;
     }
+    SnapshotOrdering.OnScanAdmitted(readSnapshot);
     Execute(new NOlap::NReader::TTxInternalScan(this, ev, std::move(target)), ctx);
 }
 

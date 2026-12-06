@@ -1,4 +1,5 @@
 #include <ydb/core/base/counters.h>
+#include <ydb/core/base/tablet.h>
 #include <ydb/core/protos/table_stats.pb.h>
 #include <ydb/core/sys_view/common/registry.h>
 #include <ydb/core/tablet/tablet_metrics.h>

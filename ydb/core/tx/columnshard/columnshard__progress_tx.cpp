@@ -36,8 +36,15 @@ public:
             {"tabletId", Self->TabletID()},
             {"txState", "TTxProgressTx::Execute"},
             {"txCurrent", Self->InProgressTxId});
+<<<<<<< HEAD
         AFL_VERIFY(Self->ProgressTxScheduled);
         Self->Counters.GetTabletCounters()->SetCounter(COUNTER_TX_COMPLETE_LAG, Self->GetTxCompleteLag().MilliSeconds());
+=======
+        YDB_LOG_VERIFY(Self->ProgressTxScheduled);
+        if (Self->MediatorTime.Ready()) {
+            Self->Counters.GetTabletCounters()->SetCounter(COUNTER_TX_COMPLETE_LAG, Self->GetTxCompleteLag().MilliSeconds());
+        }
+>>>>>>> ea0b19ff42a (CS: initialize mediator time properly (#61110))
 
         const size_t removedCount = Self->ProgressTxController->CleanExpiredTxs();
         if (removedCount > 0) {

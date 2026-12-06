@@ -9,6 +9,7 @@ SRCS(
     columnshard__init.cpp
     columnshard__load_portions.cpp
     columnshard__locks.cpp
+    columnshard__mediator_time.cpp
     columnshard__notify_tx_completion.cpp
     columnshard__overload.cpp
     columnshard__plan_step.cpp
@@ -64,6 +65,7 @@ PEERDIR(
     ydb/core/tx/columnshard/export
     ydb/core/tx/columnshard/loading
     ydb/core/tx/columnshard/maintenance/cut_history
+    ydb/core/tx/columnshard/mediator_time
     ydb/core/tx/columnshard/normalizer
     ydb/core/tx/columnshard/operations
     ydb/core/tx/columnshard/overload_manager
@@ -112,6 +114,11 @@ RECURSE(
 RECURSE_FOR_TESTS(
     hooks/abstract
     maintenance/cut_history
+<<<<<<< HEAD
+=======
+    mediator_time
+    ut_local_db_backup
+>>>>>>> ea0b19ff42a (CS: initialize mediator time properly (#61110))
     ut_rw
     ut_schema
     backup

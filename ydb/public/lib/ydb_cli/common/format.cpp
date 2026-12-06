@@ -573,7 +573,7 @@ void TQueryPlanPrinter::PrintSimplifyJson(const NJson::TJsonValue& plan) {
 
 void TQueryPlanPrinter::PrintPrettyTable(const NJson::TJsonValue& plan) {
     static const TVector<TString> explainColumnNames = {"E-Cost", "E-Rows", "E-Size", "Operation"};
-    static const TVector<TString> explainAnalyzeColumnNames = {"A-Cpu", "A-Rows", "E-Cost", "E-Rows", "E-Size", "Operation"};
+    static const TVector<TString> explainAnalyzeColumnNames = {"A-Cpu", "A-SelfCpu", "A-Rows", "A-Size", "E-Cost", "E-Rows", "E-Size", "Operation"};
 
     if (plan.GetMapSafe().contains("SimplifiedPlan")) {
         auto queryPlan = plan.GetMapSafe().at("SimplifiedPlan");
@@ -631,6 +631,23 @@ TString FormatPrettyTableDouble(TString stringValue) {
     return ToString(stream.str());
 }
 
+// Self CPU is in milliseconds and often below 1: keep up to 3 decimals instead of rounding to an integer.
+TString FormatPrettyTableMilliseconds(double value) {
+    if (value == 0 || value >= 1e8) {
+        return FormatPrettyTableDouble(std::to_string(value));
+    }
+    std::stringstream stream;
+    stream << std::fixed << std::setprecision(3) << value;
+    TString text = stream.str();
+    while (text.EndsWith('0')) {
+        text.pop_back();
+    }
+    if (text.EndsWith('.')) {
+        text.pop_back();
+    }
+    return text;
+}
+
 void TQueryPlanPrinter::PrintPrettyTableImpl(const NJson::TJsonValue& plan, TString& offset, TPrettyTable& table, bool isLast, TVector<bool> hasMore) {
     const auto& node = plan.GetMapSafe();
 
@@ -671,7 +688,9 @@ void TQueryPlanPrinter::PrintPrettyTableImpl(const NJson::TJsonValue& plan, TStr
         for (const auto& op : node.at("Operators").GetArraySafe()) {
             TVector<TString> info;
             TString aCpu;
+            TString aSelfCpu;
             TString aRows;
+            TString aSize;
             TString eCost;
             TString eRows;
             TString eSize;
@@ -679,8 +698,12 @@ void TQueryPlanPrinter::PrintPrettyTableImpl(const NJson::TJsonValue& plan, TStr
             for (const auto& [key, value] : op.GetMapSafe()) {
                 if (key == "A-Cpu") {
                     aCpu = FormatPrettyTableDouble(std::to_string(value.GetDouble()));
+                } else if (key == "A-SelfCpu") {
+                    aSelfCpu = FormatPrettyTableMilliseconds(value.GetDoubleRobust());
                 } else if (key == "A-Rows") {
                     aRows = FormatPrettyTableDouble(std::to_string(value.GetDouble()));
+                } else if (key == "A-Size") {
+                    aSize = FormatPrettyTableDouble(std::to_string(value.GetDoubleRobust()));
                 } else if (key == "E-Cost") {
                     eCost = FormatPrettyTableDouble(value.GetStringRobust());
                 } else if (key == "E-Rows") {
@@ -714,10 +737,12 @@ void TQueryPlanPrinter::PrintPrettyTableImpl(const NJson::TJsonValue& plan, TStr
 
             if (AnalyzeMode) {
                 newRow.Column(0, std::move(aCpu));
-                newRow.Column(1, std::move(aRows));
-                newRow.Column(2, std::move(eCost));
-                newRow.Column(3, std::move(eRows));
-                newRow.Column(4, std::move(eSize));
+                newRow.Column(1, std::move(aSelfCpu));
+                newRow.Column(2, std::move(aRows));
+                newRow.Column(3, std::move(aSize));
+                newRow.Column(4, std::move(eCost));
+                newRow.Column(5, std::move(eRows));
+                newRow.Column(6, std::move(eSize));
             }
             else {
                 newRow.Column(0, std::move(eCost));

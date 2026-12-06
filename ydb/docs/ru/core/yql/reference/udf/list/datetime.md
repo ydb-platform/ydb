@@ -344,6 +344,7 @@ SELECT
 * `%H` - час 2 цифры;
 * `%M` - минуты 2 цифры;
 * `%S`: секунды, 2 цифры. При ненулевых микросекундах добавляется дробная часть до 6 цифр. Если `AlwaysWriteFractionalSeconds` равен `True`, дробная часть всегда содержит ровно 6 цифр, включая `.000000` для целых секунд;
+* `%z` — `+hhmm` или `-hhmm`;
 * `%Z` - IANA имя таймзоны;
 * `%b` - короткое трехбуквенное английское название месяца (Jan);
 * `%B` - полное английское название месяца (January).
@@ -369,7 +370,6 @@ SELECT
 * `DateTime::Parse(String) -> (String{Flags:AutoMap}) -> Resource<TM>?`;
 * `DateTime::Parse64(String) -> (String{Flags:AutoMap}) -> Resource<TM64>?`.
 
-Спецификатор `%z` в `DateTime::Parse` и `DateTime::Parse64` доступен начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#datetime-module).
 
 Реализованные спецификаторы:
 

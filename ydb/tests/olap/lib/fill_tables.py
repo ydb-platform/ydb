@@ -270,6 +270,34 @@ class TableFiller:
         except (OSError, subprocess.TimeoutExpired):
             LOGGER.warning('Failed to remove %s on %s', directory, host or 'localhost', exc_info=True)
 
+    @staticmethod
+    def _execute_local_cli(command, *, stage, path, **kwargs):
+        try:
+            return execute_command('localhost', command, **kwargs)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            reason = (
+                f'timed out after {error.timeout} seconds'
+                if isinstance(error, subprocess.TimeoutExpired)
+                else f'exit code {error.returncode}'
+            )
+            LOGGER.error('%s failed for %s: %s', stage, path, reason)
+            for name in ('stdout', 'stderr'):
+                output = getattr(error, name, None)
+                if isinstance(output, bytes):
+                    output = output.decode(errors='replace')
+                if output:
+                    LOGGER.error('CLI %s:\n%s', name, output)
+            raise
+
+    def _read_cli_json(self, command, *, stage, path, timeout):
+        result = self._execute_local_cli(command, stage=stage, path=path, timeout=timeout)
+        try:
+            return json.loads(result.stdout)
+        except json.JSONDecodeError:
+            LOGGER.error('%s returned invalid JSON for %s\nCLI stdout:\n%s\nCLI stderr:\n%s',
+                         stage, path, result.stdout, result.stderr)
+            raise
+
     def init(self, dataset: Dataset):
         self._validate_dataset(dataset, initialize=True)
         if not dataset.store:
@@ -290,7 +318,7 @@ class TableFiller:
                     command += ['--float-mode', dataset.float_mode]
         if dataset.clear:
             command.append('--clear')
-        execute_command('localhost', command)
+        self._execute_local_cli(command, stage='Initialize dataset', path=dataset.path)
 
     @staticmethod
     def _stage_query_suite(suite_path, data_path, directory, host, remote):
@@ -433,12 +461,17 @@ class TableFiller:
                     with LongRemoteExecution(host, *command, env=token_env or None) as execution:
                         return_code = execution.wait()
                         if return_code != 0:
-                            LOGGER.warning('Import command failed on %s (exit %s): %s', host, return_code, execution.stderr)
+                            LOGGER.warning('Import of %s part %s failed on %s (exit %s)\nCLI stdout:\n%s\nCLI stderr:\n%s',
+                                           dataset.path, part, host, return_code, execution.stdout, execution.stderr)
                 except RemoteProcessStatusError:
                     self._workers_with_unknown_import_status.add(worker.directory)
                     raise
             else:
-                return_code = execute_command('localhost', command, raise_on_error=False).exit_code
+                result = execute_command('localhost', command, raise_on_error=False)
+                return_code = result.exit_code
+                if return_code != 0:
+                    LOGGER.warning('Import of %s part %s failed on %s (exit %s)\nCLI stdout:\n%s\nCLI stderr:\n%s',
+                                   dataset.path, part, host, return_code, result.stdout, result.stderr)
             if return_code == 0:
                 if resource:
                     self._cleanup(host, directory)
@@ -485,10 +518,10 @@ class TableFiller:
         deadline = monotonic() + timeout
         cli = [self.cli, '-e', YdbCluster.ydb_endpoint, '-d', self.database, *self.auth]
         path = str(self._dataset_path(dataset.path))
-        entries = json.loads(execute_command(
-            'localhost', cli + ['scheme', 'ls', '--format', 'json', '-l', '-R', path],
-            timeout=min(60, compaction_time_left(deadline)),
-        ).stdout)
+        entries = self._read_cli_json(
+            cli + ['scheme', 'ls', '--format', 'json', '-l', '-R', path],
+            stage='List tables for compaction', path=path, timeout=min(60, compaction_time_left(deadline)),
+        )
         selected = dataset.selected_tables or imported_tables or BENCHMARK_TABLES.get(dataset.workload)
         if isinstance(entries, dict):
             tables = [(path, entries['type'])] if not selected or PurePosixPath(path).name in selected else []
@@ -524,11 +557,10 @@ class TableFiller:
             return
 
         def execute_query(query, remaining):
-            result = execute_command(
-                'localhost', cli + ['sql', '--format', 'json-unicode-array', '-s', query],
-                timeout=min(60, remaining),
+            return self._read_cli_json(
+                cli + ['sql', '--format', 'json-unicode-array', '-s', query],
+                stage='Read compaction statistics', path=path, timeout=min(60, remaining),
             )
-            return json.loads(result.stdout)
 
         LOGGER.info('Waiting for compaction of %s (%d column tables)', path, len(column_tables))
         wait_column_compaction(column_tables, execute_query, timeout=compaction_time_left(deadline), interval=5)

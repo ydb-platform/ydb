@@ -3,6 +3,10 @@
 
 #include <ydb/public/sdk/cpp/src/client/topic/impl/reader_metrics.h>
 
+#include <opentelemetry/metrics/async_instruments.h>
+#include <opentelemetry/metrics/meter.h>
+#include <opentelemetry/metrics/meter_provider.h>
+#include <opentelemetry/metrics/sync_instruments.h>
 #include <opentelemetry/sdk/metrics/data/metric_data.h>
 #include <opentelemetry/sdk/metrics/data/point_data.h>
 #include <opentelemetry/sdk/metrics/export/metric_producer.h>
@@ -15,6 +19,7 @@
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <chrono>
+#include <cstdint>
 #include <map>
 #include <optional>
 #include <stdexcept>
@@ -47,6 +52,153 @@ private:
     bool OnShutDown(std::chrono::microseconds /*timeout*/) noexcept override { return true; }
 
     const sdkmetrics::AggregationTemporality Temporality;
+};
+
+// Forwards every call to the SDK meter and counts the observable gauge instruments created through it.
+class TCountingMeter final : public otmetrics::Meter {
+public:
+    TCountingMeter(nostd::shared_ptr<otmetrics::Meter> meter, int& observableGaugeCreations)
+        : Meter_(std::move(meter))
+        , ObservableGaugeCreations_(observableGaugeCreations)
+    {}
+
+    nostd::unique_ptr<otmetrics::Counter<std::uint64_t>> CreateUInt64Counter(
+        nostd::string_view name, nostd::string_view description, nostd::string_view unit) noexcept override
+    {
+        return Meter_->CreateUInt64Counter(name, description, unit);
+    }
+
+    nostd::unique_ptr<otmetrics::Counter<double>> CreateDoubleCounter(
+        nostd::string_view name, nostd::string_view description, nostd::string_view unit) noexcept override
+    {
+        return Meter_->CreateDoubleCounter(name, description, unit);
+    }
+
+    nostd::shared_ptr<otmetrics::ObservableInstrument> CreateInt64ObservableCounter(
+        nostd::string_view name, nostd::string_view description, nostd::string_view unit) noexcept override
+    {
+        return Meter_->CreateInt64ObservableCounter(name, description, unit);
+    }
+
+    nostd::shared_ptr<otmetrics::ObservableInstrument> CreateDoubleObservableCounter(
+        nostd::string_view name, nostd::string_view description, nostd::string_view unit) noexcept override
+    {
+        return Meter_->CreateDoubleObservableCounter(name, description, unit);
+    }
+
+    nostd::unique_ptr<otmetrics::Histogram<std::uint64_t>> CreateUInt64Histogram(
+        nostd::string_view name, nostd::string_view description, nostd::string_view unit) noexcept override
+    {
+        return Meter_->CreateUInt64Histogram(name, description, unit);
+    }
+
+    nostd::unique_ptr<otmetrics::Histogram<double>> CreateDoubleHistogram(
+        nostd::string_view name, nostd::string_view description, nostd::string_view unit) noexcept override
+    {
+        return Meter_->CreateDoubleHistogram(name, description, unit);
+    }
+
+#if OPENTELEMETRY_ABI_VERSION_NO >= 2
+    nostd::unique_ptr<otmetrics::Gauge<std::int64_t>> CreateInt64Gauge(
+        nostd::string_view name, nostd::string_view description, nostd::string_view unit) noexcept override
+    {
+        return Meter_->CreateInt64Gauge(name, description, unit);
+    }
+
+    nostd::unique_ptr<otmetrics::Gauge<double>> CreateDoubleGauge(
+        nostd::string_view name, nostd::string_view description, nostd::string_view unit) noexcept override
+    {
+        return Meter_->CreateDoubleGauge(name, description, unit);
+    }
+#endif
+
+    nostd::shared_ptr<otmetrics::ObservableInstrument> CreateInt64ObservableGauge(
+        nostd::string_view name, nostd::string_view description, nostd::string_view unit) noexcept override
+    {
+        return Meter_->CreateInt64ObservableGauge(name, description, unit);
+    }
+
+    nostd::shared_ptr<otmetrics::ObservableInstrument> CreateDoubleObservableGauge(
+        nostd::string_view name, nostd::string_view description, nostd::string_view unit) noexcept override
+    {
+        ++ObservableGaugeCreations_;
+        return Meter_->CreateDoubleObservableGauge(name, description, unit);
+    }
+
+    nostd::unique_ptr<otmetrics::UpDownCounter<std::int64_t>> CreateInt64UpDownCounter(
+        nostd::string_view name, nostd::string_view description, nostd::string_view unit) noexcept override
+    {
+        return Meter_->CreateInt64UpDownCounter(name, description, unit);
+    }
+
+    nostd::unique_ptr<otmetrics::UpDownCounter<double>> CreateDoubleUpDownCounter(
+        nostd::string_view name, nostd::string_view description, nostd::string_view unit) noexcept override
+    {
+        return Meter_->CreateDoubleUpDownCounter(name, description, unit);
+    }
+
+    nostd::shared_ptr<otmetrics::ObservableInstrument> CreateInt64ObservableUpDownCounter(
+        nostd::string_view name, nostd::string_view description, nostd::string_view unit) noexcept override
+    {
+        return Meter_->CreateInt64ObservableUpDownCounter(name, description, unit);
+    }
+
+    nostd::shared_ptr<otmetrics::ObservableInstrument> CreateDoubleObservableUpDownCounter(
+        nostd::string_view name, nostd::string_view description, nostd::string_view unit) noexcept override
+    {
+        return Meter_->CreateDoubleObservableUpDownCounter(name, description, unit);
+    }
+
+#if OPENTELEMETRY_ABI_VERSION_NO >= 2
+    std::uintptr_t RegisterCallback(otmetrics::MultiObservableCallbackPtr callback, void* state,
+        nostd::span<otmetrics::ObservableInstrument*> instruments) noexcept override
+    {
+        return Meter_->RegisterCallback(callback, state, instruments);
+    }
+
+    void DeregisterCallback(std::uintptr_t callbackId) noexcept override {
+        Meter_->DeregisterCallback(callbackId);
+    }
+#endif
+
+private:
+    const nostd::shared_ptr<otmetrics::Meter> Meter_;
+    int& ObservableGaugeCreations_;
+};
+
+class TCountingMeterProvider final : public otmetrics::MeterProvider {
+public:
+    TCountingMeterProvider(std::shared_ptr<otmetrics::MeterProvider> provider, int& observableGaugeCreations)
+        : Provider_(std::move(provider))
+        , ObservableGaugeCreations_(observableGaugeCreations)
+    {}
+
+#if OPENTELEMETRY_ABI_VERSION_NO >= 2
+    nostd::shared_ptr<otmetrics::Meter> GetMeter(nostd::string_view name, nostd::string_view version,
+        nostd::string_view schemaUrl, const opentelemetry::common::KeyValueIterable* attributes) noexcept override
+    {
+        return Wrap(Provider_->GetMeter(name, version, schemaUrl, attributes));
+    }
+
+    void RemoveMeter(nostd::string_view name, nostd::string_view version, nostd::string_view schemaUrl) noexcept override {
+        Provider_->RemoveMeter(name, version, schemaUrl);
+    }
+#else
+    nostd::shared_ptr<otmetrics::Meter> GetMeter(nostd::string_view name, nostd::string_view version,
+        nostd::string_view schemaUrl) noexcept override
+    {
+        return Wrap(Provider_->GetMeter(name, version, schemaUrl));
+    }
+#endif
+
+private:
+    nostd::shared_ptr<otmetrics::Meter> Wrap(nostd::shared_ptr<otmetrics::Meter> meter) const {
+        return nostd::shared_ptr<otmetrics::Meter>(std::shared_ptr<otmetrics::Meter>(
+            std::make_shared<TCountingMeter>(std::move(meter), ObservableGaugeCreations_)));
+    }
+
+    const std::shared_ptr<otmetrics::MeterProvider> Provider_;
+    int& ObservableGaugeCreations_;
 };
 
 struct TFixture {
@@ -460,6 +612,34 @@ Y_UNIT_TEST_SUITE(OtelObservableGauge) {
 
     Y_UNIT_TEST(OmittingReplacementReportsPendingZeroDelta) {
         ReplacementReportsPendingZero(sdkmetrics::AggregationTemporality::kDelta, false);
+    }
+
+    Y_UNIT_TEST(OneInstrumentPerGaugeDescriptor) {
+        auto f = MakeFixture();
+        int observableGaugeCreations = 0;
+        const auto registry = CreateOtelMetricRegistry(nostd::shared_ptr<otmetrics::MeterProvider>(
+            std::shared_ptr<otmetrics::MeterProvider>(
+                std::make_shared<TCountingMeterProvider>(f.RawProvider, observableGaugeCreations))));
+        auto* gauges = dynamic_cast<IObservableGaugeRegistry*>(registry.get());
+        UNIT_ASSERT(gauges);
+        std::vector<std::shared_ptr<IObservableGauge>> handles;
+        for (const char* readerName : {"first", "second", "third"}) {
+            for (const char* topic : {"orders", "returns"}) {
+                handles.push_back(gauges->ObservableGauge(PartitionSessionCountName, [] { return 1.0; },
+                    {{"reader.name", readerName}, {"topic", topic}}));
+                UNIT_ASSERT(handles.back());
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(observableGaugeCreations, 1);
+
+        handles.push_back(gauges->ObservableGauge(CommitOffsetLagMaxName, [] { return 2.0; },
+            {{"reader.name", "first"}, {"topic", "orders"}}));
+        UNIT_ASSERT(handles.back());
+        UNIT_ASSERT_VALUES_EQUAL(observableGaugeCreations, 2);
+        ExpectAssignmentGauges(f,
+            {{"first/orders", 1}, {"first/returns", 1}, {"second/orders", 1}, {"second/returns", 1},
+             {"third/orders", 1}, {"third/returns", 1}},
+            {{"first/orders", 2}}, false, true);
     }
 
     Y_UNIT_TEST(SupersededCallbackReleasesTheGaugeItOwns) {

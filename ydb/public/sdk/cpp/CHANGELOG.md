@@ -1,10 +1,16 @@
+* Added Topic reader counters `ydb.topic.reader.received.bytes` and `ydb.topic.reader.session.errors` for named readers.
+
 * Added Topic reader metrics `ydb.topic.reader.received.messages`, `ydb.topic.reader.delivered.messages`, `ydb.topic.reader.commit.queued` and `ydb.topic.reader.commit.acknowledged`, published when `TReadSessionSettings::ReaderName` is set and the driver has a metric registry. Non-empty reader names must be unique per metric registry until the owning read session is destroyed; a duplicate closes the new session with `BAD_REQUEST`.
 
-* Added Topic reader counters `ydb.topic.reader.received.bytes` and `ydb.topic.reader.session.errors` for named readers.
+* Added `TSchemeEntry::Version`, the database schema version, set only for a database.
+
+* Fixed the C++ SDK dropping literal defaults when copying table schemas.
 
 * Added `TOperationRequestSettings::Labels`/`AddLabel()`, sent as `operation_params.labels`; the server treats the `uid` label as an idempotency key for long-running operations.
 
-* Added opt-in long polling for endpoint discovery via `SetDiscoveryLongPolling(true)`.
+* Endpoint discovery automatically long polls when the server returns a snapshot hash. The default deadline is one minute. After repeated poll failures, the SDK falls back to periodic refreshes and backs off before probing again. Use `SetDiscoveryLongPolling(false)` to disable it.
+
+* Fixed a Topic producer teardown deadlock after a terminal `DescribePartition` error.
 
 ## v3.28.0
 

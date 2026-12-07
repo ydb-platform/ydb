@@ -306,6 +306,10 @@ void TWriteSessionActor<Protocol>::Die(const TActorContext& ctx) {
 
     ctx.Send(GetPQWriteServiceActorID(), new TEvPQProxy::TEvSessionDead(Cookie));
 
+    if (State == ES_WAIT_WRITE_SESSION_QUOTA) {
+        ctx.Send(NPQ::MakeWriteSessionsQuoterId(), new TEvWriteSessionsQuoter::TEvCancel());
+    }
+
     DestroyPartitionWriterCache(ctx);
     if (PartitionChooser) {
         ctx.Send(PartitionChooser,  new TEvents::TEvPoison());

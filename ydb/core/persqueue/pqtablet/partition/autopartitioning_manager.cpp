@@ -576,6 +576,9 @@ IAutopartitioningManager* CreateAutopartitioningManager(const NKikimrPQ::TPQTabl
     }
 
     if (partitionId.IsSupportivePartition()) {
+        if (config.GetSplitByPartitionKey()) {
+            return new TNoneAutopartitioningManager(config);
+        }
         return new TSupportiveAutopartitioningManager(config, partitionId.OriginalPartitionId);
     }
 

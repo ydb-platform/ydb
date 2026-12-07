@@ -82,18 +82,21 @@ public:
         return result;
     }
 
-    void Close(const TSessionClosedEvent& event) {
-        TWaiter waiter;
-        {
-            std::lock_guard guard(Mutex);
-            CloseEvent = event;
-            Closed = true;
-            waiter = TWaiter(Waiter.ExtractPromise(), this);
-        }
+    TWaiter PrepareClose(const TSessionClosedEvent& event) {
+        std::lock_guard guard(Mutex);
+        CloseEvent = event;
+        Closed = true;
+        return TWaiter(Waiter.ExtractPromise(), this);
+    }
 
+    void NotifyClosed(const TSessionClosedEvent& event) {
         TEventInfo info(event);
         ApplyHandler(info);
+    }
 
+    void Close(const TSessionClosedEvent& event) {
+        auto waiter = PrepareClose(event);
+        NotifyClosed(event);
         waiter.Signal();
     }
 
@@ -352,7 +355,6 @@ private:
 
     struct TTransactionInfo {
         TSpinLock Lock;
-        bool IsActive = false;
         bool Subscribed = false;
         NThreading::TPromise<TStatus> AllAcksReceived;
         bool CommitCalled = false;
@@ -370,7 +372,10 @@ private:
         ui64 UnackedCount = 0;
     };
 
-    THandleResult OnErrorImpl(NYdb::TPlainStatus&& status); // true - should Start(), false - should Close(), empty - no action
+    struct TPendingWrites;
+    struct TCloseNotification;
+
+    THandleResult OnErrorImpl(NYdb::TPlainStatus&& status);
 
 public:
     TWriteSessionImpl(const TWriteSessionSettings& settings,
@@ -462,7 +467,6 @@ private:
     //std::string GetDebugIdentity() const;
     TClientMessage GetInitClientMessage();
     bool CleanupOnAcknowledgedImpl(uint64_t id);
-    void AbortFlushPromisesImpl();
     bool IsReadyToSendNextImpl() const;
     uint64_t GetNextIdImpl(const std::optional<uint64_t>& seqNo);
     uint64_t GetSeqNoImpl(uint64_t id);
@@ -472,7 +476,7 @@ private:
     void SendImpl();
     void SendBatchBlock(const TBlock& block, Ydb::Topic::StreamWriteMessage_WriteRequest* writeRequest);
     void SendStandardBlock(const TBlock& block, Ydb::Topic::StreamWriteMessage_WriteRequest* writeRequest);
-    void AbortImpl();
+    [[nodiscard]] TPendingWrites AbortImpl();
     void CloseImpl(EStatus statusCode, NYdb::NIssue::TIssues&& issues);
     void CloseImpl(EStatus statusCode, const std::string& message);
     void CloseImpl(TPlainStatus&& status);
@@ -487,7 +491,9 @@ private:
     void UpdateTimedCountersImpl();
 
     void ConnectToPreferredPartitionLocation(const TDuration& delay);
-    void OnDescribePartition(const TStatus& status, const Ydb::Topic::DescribePartitionResult& proto, const NYdbGrpc::IQueueClientContextPtr& describePartitionContext);
+    std::optional<TCloseNotification> OnDescribePartition(
+        const TStatus& status, const Ydb::Topic::DescribePartitionResult& proto,
+        const NYdbGrpc::IQueueClientContextPtr& describePartitionContext);
 
     std::optional<TEndpointKey> GetPreferredEndpointImpl(ui32 partitionId, uint64_t partitionNodeId);
 
@@ -495,9 +501,6 @@ private:
     bool DeferredPublishIsChanged(const Ydb::Topic::StreamWriteMessage_WriteRequest& writeRequest) const;
 
     void TrySubscribeOnTransactionCommit(TTransactionBase* tx);
-    void CancelPendingWriteAcks();
-    void CancelTransactions();
-    void CancelDeferredPublications();
     TTransactionInfoPtr GetOrCreateTxInfo(const TTransactionId& txId);
     void TrySignalAllAcksReceived(ui64 seqNo);
     void DeleteTx(const TTransactionId& txId);

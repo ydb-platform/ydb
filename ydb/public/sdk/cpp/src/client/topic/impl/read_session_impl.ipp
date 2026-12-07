@@ -56,11 +56,12 @@ size_t GetReadMessageCount(const Ydb::Topic::StreamReadMessage_ReadResponse_Mess
 
 } // namespace
 
-inline TReaderMetrics::TTopic* CountDeliveredMessages(const TReadSessionEvent::TDataReceivedEvent& event) {
+inline void CountDeliveredMessages(const TReadSessionEvent::TDataReceivedEvent& event) {
     const auto& partitionStream = static_cast<const TPartitionStreamImpl<false>&>(*event.GetPartitionSession());
     const auto& metricsTopic = partitionStream.GetMetricsTopic();
-    if (!metricsTopic) {
-        return nullptr;
+    // A handler can receive an event whose data decompressed to nothing; its accessors abort.
+    if (!metricsTopic || !event.GetMessagesCount()) {
+        return;
     }
 
     ui64 count = 0;
@@ -74,7 +75,6 @@ inline TReaderMetrics::TTopic* CountDeliveredMessages(const TReadSessionEvent::T
         }
     }
     metricsTopic->DeliveredMessages.Add(count);
-    return metricsTopic.get();
 }
 
 static const bool RangesMode = !std::string{std::getenv("PQ_OFFSET_RANGES_MODE") ? std::getenv("PQ_OFFSET_RANGES_MODE") : ""}.empty();
@@ -124,9 +124,6 @@ void TPartitionStreamImpl<UseMigrationProtocol>::Commit(uint64_t startOffset, ui
         for (auto range: toCommit) {
             sessionShared->Commit(this, range.first, Min(range.second, static_cast<ui64>(endOffset)));
         }
-    }
-    if (MetricsTopic) {
-        MetricsTopic->Flush();
     }
 }
 
@@ -1052,13 +1049,9 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::ReadFromProcessorImpl(
                          connectionGeneration = ConnectionGeneration,
                          // Capture message & processor not to read in freed memory.
                          serverMessage = ServerMessage,
-                         processor = Processor,
-                         readerMetrics = ReaderMetrics](NYdbGrpc::TGrpcStatus&& grpcStatus) {
+                         processor = Processor](NYdbGrpc::TGrpcStatus&& grpcStatus) {
             if (auto borrowedSelf = cbContext->LockShared()) {
                 borrowedSelf->OnReadDone(std::move(grpcStatus), connectionGeneration);
-            }
-            if (readerMetrics) {
-                readerMetrics->Flush();
             }
         };
 
@@ -3076,9 +3069,7 @@ void TReadSessionEventsQueue<UseMigrationProtocol>::ApplyCallbackToEventImpl(TAD
                        data = std::move(data),
                        eventsInfo = std::move(eventsInfo)]() mutable {
             if constexpr (!UseMigrationProtocol) {
-                if (auto* metricsTopic = CountDeliveredMessages(data)) {
-                    metricsTopic->Flush();
-                }
+                CountDeliveredMessages(data);
             }
             func(data);
             eventsInfo.OnUserRetrievedEvent();
@@ -3090,9 +3081,7 @@ void TReadSessionEventsQueue<UseMigrationProtocol>::ApplyCallbackToEventImpl(TAD
                        data = std::move(data),
                        eventsInfo = std::move(eventsInfo)]() mutable {
             if constexpr (!UseMigrationProtocol) {
-                if (auto* metricsTopic = CountDeliveredMessages(data)) {
-                    metricsTopic->Flush();
-                }
+                CountDeliveredMessages(data);
             }
             typename TParent::TEvent event(std::move(data));
 

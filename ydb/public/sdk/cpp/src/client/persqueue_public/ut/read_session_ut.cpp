@@ -1099,6 +1099,7 @@ public:
                 setup.Control->Respond(std::move(response));
             }
         }
+        setup.Metrics->Export();
         auto counter = setup.Registry->GetCounter("ydb.topic.reader.received.bytes", setup.Labels);
         UNIT_ASSERT(counter);
         UNIT_ASSERT_VALUES_EQUAL(counter->Get(), 200);
@@ -1240,8 +1241,6 @@ public:
             transport ? "TRANSPORT_UNAVAILABLE" : unknown ? "unknown" : "UNAVAILABLE",
             transport ? "transport_error" : "ydb_error");
         const auto retryLabels = setup.ErrorLabels("retry", "TRANSPORT_UNAVAILABLE", "transport_error");
-        UNIT_ASSERT(!setup.Registry->GetCounter(metric, stopLabels));
-        UNIT_ASSERT(!setup.Registry->GetCounter(metric, retryLabels));
 
         callbacks->OnDirectReadDone(responses);
         UNIT_ASSERT_VALUES_EQUAL(stream->GetNextDirectReadId(), 2);
@@ -1249,6 +1248,9 @@ public:
         UNIT_ASSERT(event);
         UNIT_ASSERT_VALUES_EQUAL(std::get<TSessionClosedEvent>(*event).GetStatus(),
             transport ? EStatus::TRANSPORT_UNAVAILABLE : unknown ? static_cast<EStatus>(UnknownStatus) : EStatus::UNAVAILABLE);
+        if (enabled) {
+            setup.Metrics->Export();
+        }
         const auto stop = setup.Registry->GetCounter(metric, stopLabels);
         const auto retry = setup.Registry->GetCounter(metric, retryLabels);
         UNIT_ASSERT_VALUES_EQUAL(stop ? stop->Get() : 0, enabled ? 1 : 0);
@@ -1258,6 +1260,7 @@ public:
     static void CheckControlReadFailure() {
         TDirectReadSessionImplTestSetup setup(false);
         setup.Control->Respond({}, NYdbGrpc::TGrpcStatus(grpc::StatusCode::UNAVAILABLE, "Read failed"));
+        setup.Metrics->Export();
 
         auto stop = setup.Registry->GetCounter("ydb.topic.reader.session.errors",
             setup.ErrorLabels("stop", "TRANSPORT_UNAVAILABLE", "transport_error"));

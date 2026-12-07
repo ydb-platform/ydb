@@ -9,10 +9,6 @@ ELSE()
     ENDIF()
 ENDIF()
 
-IF (OS_LINUX)
-    LINKER_SCRIPT(strip_debug.ld)
-ENDIF()
-
 SRCS(
     kqprun.cpp
 )

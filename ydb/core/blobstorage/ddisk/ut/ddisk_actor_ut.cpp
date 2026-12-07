@@ -4520,38 +4520,42 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         // 1. Pack distinct values into every field.
         // 2. Check the resulting Low and High words.
         // 3. Decode every field and compare it with the original value.
+        // 4. Check that only the low 40 bits of the random value are used,
+        //    so that a wider value cannot spill into the other fields.
+        const ui64 random = 0xfedc'ba66'7788'9912;
         NDDisk::TConnectionToken token = NDDisk::TConnectionToken::Make(
             0x1122'3344,
             0x55,
-            0x6677'8899,
             0xaabb,
             0xccdd,
             0xeeff,
-            0x12
+            random
         );
 
         UNIT_ASSERT_VALUES_EQUAL(0x6677'8899'1122'3344, token.Low);
         UNIT_ASSERT_VALUES_EQUAL(0xeeff'ccdd'aabb'1255, token.High);
         UNIT_ASSERT_VALUES_EQUAL(0x1122'3344, token.GetConnectionIndex());
         UNIT_ASSERT_VALUES_EQUAL(0x55, token.GetSequenceNo());
-        UNIT_ASSERT_VALUES_EQUAL(0x6677'8899, token.GetTabletIdSuffix());
         UNIT_ASSERT_VALUES_EQUAL(0xaabb, token.GetNodeId());
         UNIT_ASSERT_VALUES_EQUAL(0xccdd, token.GetPDiskId());
         UNIT_ASSERT_VALUES_EQUAL(0xeeff, token.GetVSlotId());
-        UNIT_ASSERT_VALUES_EQUAL(0x12, token.GetRandom());
+        UNIT_ASSERT_VALUES_EQUAL(0x66'7788'9912ull, token.GetRandom());
     }
 
     Y_UNIT_TEST(ConnectionTokenValidation) {
         // Verify token validation and bounded stale-token history:
         // 1. Connect and check the issued token's slot and identity fields.
-        // 2. Corrupt the token and reject it as invalid.
-        // 3. Repeat the same connect idempotently, then reconnect in the same
+        // 2. Connect to the persistent buffer of the same VSlot and check that
+        //    its token differs from the DDisk token only in the random part and
+        //    is rejected by the DDisk.
+        // 3. Corrupt the token and reject it as invalid.
+        // 4. Repeat the same connect idempotently, then reconnect in the same
         //    slot with a larger session sequence and rotate the token.
-        // 4. Rotate twice more and check that the two recent tokens are stale
+        // 5. Rotate twice more and check that the two recent tokens are stale
         //    while the oldest token has fallen out of bounded history.
-        // 5. Use the current token successfully and verify the external request
+        // 6. Use the current token successfully and verify the external request
         //    contains no server-side context.
-        // 6. Disconnect, reuse the freed slot, and keep the disconnected token
+        // 7. Disconnect, reuse the freed slot, and keep the disconnected token
         //    classified as stale.
         TTestContext ctx;
         const TDiskHandle disk = ctx.CreateDDisk(2, 4);
@@ -4563,10 +4567,32 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         const NDDisk::TConnectionToken firstToken = *creds.ConnectionToken;
         UNIT_ASSERT_VALUES_EQUAL(0, firstToken.GetConnectionIndex());
         UNIT_ASSERT_VALUES_EQUAL(1, firstToken.GetSequenceNo());
-        UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(TabletId), firstToken.GetTabletIdSuffix());
         UNIT_ASSERT_VALUES_EQUAL(NodeId, firstToken.GetNodeId());
         UNIT_ASSERT_VALUES_EQUAL(disk.PDiskId, firstToken.GetPDiskId());
         UNIT_ASSERT_VALUES_EQUAL(disk.SlotId, firstToken.GetVSlotId());
+
+        // The persistent buffer of the same VSlot issues a token with the same slot, sequence number and
+        // location. Only the random part tells it apart from the token of the DDisk (they are equal with a
+        // probability of 2^-40), and the DDisk does not accept it.
+        NDDisk::TQueryCredentials pbCreds = Connect(ctx, disk.PBServiceId, TabletId, 1, 0, false);
+        UNIT_ASSERT(pbCreds.ConnectionToken);
+        const NDDisk::TConnectionToken pbToken = *pbCreds.ConnectionToken;
+        UNIT_ASSERT_VALUES_EQUAL(firstToken.GetConnectionIndex(), pbToken.GetConnectionIndex());
+        UNIT_ASSERT_VALUES_EQUAL(firstToken.GetSequenceNo(), pbToken.GetSequenceNo());
+        UNIT_ASSERT_VALUES_EQUAL(firstToken.GetNodeId(), pbToken.GetNodeId());
+        UNIT_ASSERT_VALUES_EQUAL(firstToken.GetPDiskId(), pbToken.GetPDiskId());
+        UNIT_ASSERT_VALUES_EQUAL(firstToken.GetVSlotId(), pbToken.GetVSlotId());
+        UNIT_ASSERT(firstToken != pbToken);
+
+        NDDisk::TQueryCredentials pbTokenToDDisk = creds;
+        pbTokenToDDisk.ConnectionToken = pbToken;
+        auto pbTokenRead = SendToDDiskAndWait<NDDisk::TEvReadResult>(
+            ctx,
+            disk.ServiceId,
+            new NDDisk::TEvRead(pbTokenToDDisk, {0, 0, BlockSize}, {true})
+        );
+        AssertStatus(pbTokenRead, TReplyStatus::SESSION_MISMATCH);
+        UNIT_ASSERT_VALUES_EQUAL("invalid connection token", pbTokenRead->Get()->Record.GetErrorReason());
 
         NDDisk::TQueryCredentials corrupted = creds;
         corrupted.ConnectionToken->High ^= 1ull << 32;
@@ -4709,11 +4735,20 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         //    is issued for the same vector index.
         // 4. Use the new token successfully and reject the preceding token as
         //    stale.
+        // 5. Check that the token issued 255 tokens ago, which has the same
+        //    slot and sequence number as the current one, is a different
+        //    token and is rejected (issue 60318). It has fallen out of the
+        //    bounded history, so only the random part tells the two apart.
+        // 6. Check that every one of the 40 random bits varies over the issued
+        //    tokens, so a narrower random source is detected.
         TTestContext ctx;
         TDiskHandle disk = ctx.CreateDDisk(2, 6);
 
         NDDisk::TQueryCredentials creds = Connect(ctx, disk.ServiceId, 0x1234'5678'9abc'def0, 1);
         ui32 connectionIndex = creds.ConnectionToken->GetConnectionIndex();
+        const NDDisk::TConnectionToken firstToken = *creds.ConnectionToken;
+        UNIT_ASSERT_VALUES_EQUAL(1, firstToken.GetSequenceNo());
+        ui64 randomBitsVaried = 0;
         std::optional<NDDisk::TConnectionToken> tokenBeforeWrap;
 
         for (ui32 i = 0; i < 255; ++i) {
@@ -4734,10 +4769,31 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             UNIT_ASSERT_VALUES_EQUAL(connectionIndex, nextToken.GetConnectionIndex());
             UNIT_ASSERT(*creds.ConnectionToken != nextToken);
             creds.ConnectionToken = nextToken;
+            randomBitsVaried |= nextToken.GetRandom() ^ firstToken.GetRandom();
         }
 
         UNIT_ASSERT(tokenBeforeWrap);
         UNIT_ASSERT_VALUES_EQUAL(1, creds.ConnectionToken->GetSequenceNo());
+
+        // 256 tokens were issued: a bit of a uniformly random 40-bit part that does not differ from the first
+        // token in any of them has a probability of 2^-255.
+        UNIT_ASSERT_VALUES_EQUAL((ui64(1) << 40) - 1, randomBitsVaried);
+
+        // Same slot and sequence number as the current token, but not the same token.
+        UNIT_ASSERT(firstToken != *creds.ConnectionToken);
+
+        NDDisk::TQueryCredentials wrappedCreds = creds;
+        wrappedCreds.ConnectionToken = firstToken;
+        auto wrappedTokenRead = SendToDDiskAndWait<NDDisk::TEvReadResult>(
+            ctx,
+            disk.ServiceId,
+            new NDDisk::TEvRead(wrappedCreds, {0, 0, BlockSize}, {true})
+        );
+        AssertStatus(wrappedTokenRead, TReplyStatus::SESSION_MISMATCH);
+        UNIT_ASSERT_VALUES_EQUAL(
+            "invalid connection token",
+            wrappedTokenRead->Get()->Record.GetErrorReason()
+        );
 
         auto currentTokenRead = SendToDDiskAndWait<NDDisk::TEvReadResult>(
             ctx,

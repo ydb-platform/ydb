@@ -15,6 +15,7 @@ PEERDIR(
 YQL_LAST_ABI_VERSION()
 
 SRCS(
+    board_reset_ut.cpp
     board_subscriber_ut.cpp
 )
 

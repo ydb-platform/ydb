@@ -37,8 +37,10 @@ std::optional<ui64> GetStepRows(const IDataSource& source) {
 }   // namespace
 
 void TFetchingScriptCursor::RecordReadBytes(const IDataSource& source, const NBlobOperations::NRead::TCompositeReadBlobs& blobs) const {
-    if (const auto& step = Script->GetStep(CurrentStepIdx)->GetStepStatsHandle()) {
-        source.GetContext()->GetCommonContext()->GetCounters().AddStepReadBytes(*step, blobs.GetTotalBlobsSize());
+    const auto& context = *source.GetContext();
+    const auto& step = Script->GetStep(CurrentStepIdx);
+    if (context.ShouldCollectCsScanStatistics(step->GetMetastepKind())) {
+        context.GetCommonContext()->GetCounters().AddStepReadBytes(step->GetMetastepKind(), step->GetName(), blobs.GetTotalBlobsSize());
     }
 }
 
@@ -65,7 +67,8 @@ TConclusion<TExecutionResult> TFetchingScriptCursor::Execute(IDataSource& source
                 {"scanStepIdx", CurrentStepIdx});
             break;
         }
-        const NColumnShard::TConcreteScanCounters& counters = source.GetContext()->GetCommonContext()->GetCounters();
+        const auto& context = *source.GetContext();
+        const auto& counters = context.GetCommonContext()->GetCounters();
         if (StepEndIfStepIsAsync.has_value()) {
             // previous step was asynchronous; measure how long we waited since it finished
             auto waitDuration = TMonotonic::Now() - *StepEndIfStepIsAsync;
@@ -74,8 +77,8 @@ TConclusion<TExecutionResult> TFetchingScriptCursor::Execute(IDataSource& source
             }
             const auto& previousStep = Script->GetStep(CurrentStepIdx - 1);
             counters.CountersForStep(previousStep->GetName()).WaitDurationMicroSeconds->Add(waitDuration.MicroSeconds());
-            if (const auto& stepStatsHandle = previousStep->GetStepStatsHandle()) {
-                counters.AddStepWait(*stepStatsHandle, waitDuration);
+            if (context.ShouldCollectCsScanStatistics(previousStep->GetMetastepKind())) {
+                counters.AddStepWait(previousStep->GetMetastepKind(), previousStep->GetName(), waitDuration);
             }
         }
         auto step = Script->GetStep(CurrentStepIdx);
@@ -87,20 +90,24 @@ TConclusion<TExecutionResult> TFetchingScriptCursor::Execute(IDataSource& source
             {"scanStep", step->DebugString()},
             {"scanStepIdx", CurrentStepIdx});
 
-        const auto& stepStatsHandle = step->GetStepStatsHandle();
-        const auto inputRows = stepStatsHandle ? GetStepRows(source) : std::nullopt;
+        const auto kind = step->GetMetastepKind();
+        const bool collectStats = context.ShouldCollectCsScanStatistics(kind);
+        const auto inputRows = collectStats ? GetStepRows(source) : std::nullopt;
         const TMonotonic startInstant = TMonotonic::Now();
         auto resultStep = step->ExecuteInplace(source, *this);
         const auto executionTime = TMonotonic::Now() - startInstant;
 
         counters.CountersForStep(step->GetName()).ExecutionDurationMicroSeconds->Add(executionTime.MicroSeconds());
         counters.AddExecutionDuration(executionTime);
-        if (stepStatsHandle) {
+        Script->AddStepDuration(CurrentStepIdx, executionTime, TMonotonic::Now() - StepStartInstant);
+        if (collectStats) {
             const auto outputRows = resultStep.IsSuccess() && !resultStep->IsPending() ? GetStepRows(source) : std::nullopt;
-            counters.RecordStepExecution(*stepStatsHandle, executionTime, inputRows, outputRows);
+            NColumnShard::TStep description;
+            description.SetName(step->GetName());
+            step->BuildStatisticsDetails(description, &context);
+            counters.AddStepExecution(kind, description, executionTime, inputRows, outputRows);
         }
 
-        Script->AddStepDuration(CurrentStepIdx, executionTime, TMonotonic::Now() - StepStartInstant);
         if (resultStep.IsFail()) {
             YDB_LOG_DEBUG("",
                 {"scanStep", step->DebugString()},

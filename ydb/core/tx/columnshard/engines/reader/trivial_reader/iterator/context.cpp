@@ -59,48 +59,50 @@ std::shared_ptr<TFetchingScript> TSpecialReadContext::DoGetColumnsFetchingPlan(
 std::shared_ptr<TFetchingScript> TSpecialReadContext::BuildColumnsFetchingPlan(const bool needConflictDetector,
     const bool partialUsageByPredicateExt, const bool /*useIndexes*/, const bool needFilterSharding, const bool needFilterDeletion,
     const bool preventDuplicates, const bool isFinalSyncPoint) const {
+    using EStage = NArrow::NSSA::IMemoryCalculationPolicy::EStage;
+
     const bool partialUsageByPredicate = partialUsageByPredicateExt && GetPredicateColumns()->GetColumnsCount();
     // conflicting portions produce no rows, so no aggregation for them
     const bool aggregateSources = !needConflictDetector && !!GetSourcesAggregationScript();
 
     NCommon::TFetchingScriptBuilder acc(*this);
-    acc.AddStep(std::make_shared<TInitializeSourceStep>());
-    acc.AddStep(std::make_shared<TDetectInMemFlag>(*GetFFColumns()));
+    acc.AddStep(std::make_shared<TInitializeSourceStep>(NColumnShard::PREPARE_SOURCE));
+    acc.AddStep(std::make_shared<TDetectInMemFlag>(*GetFFColumns(), NColumnShard::PREPARE_SOURCE));
     if (needFilterSharding && !GetShardingColumns()->IsEmpty()) {
         const TColumnsSetIds columnsFetch = *GetShardingColumns();
-        acc.AddFetchingStep(columnsFetch, NArrow::NSSA::IMemoryCalculationPolicy::EStage::Filter);
-        acc.AddAssembleStep(columnsFetch, "SPEC_SHARDING", NArrow::NSSA::IMemoryCalculationPolicy::EStage::Filter, false);
-        acc.AddStep(std::make_shared<TShardingFilter>());
+        acc.AddFetchingStep(columnsFetch, EStage::Filter, NColumnShard::SHARDING_FILTER);
+        acc.AddAssembleStep(columnsFetch, "SPEC_SHARDING", EStage::Filter, false, NColumnShard::SHARDING_FILTER);
+        acc.AddStep(std::make_shared<TShardingFilter>(NColumnShard::SHARDING_FILTER));
     }
     {
         acc.SetBranchName("exclusive");
         if (needFilterDeletion) {
-            acc.AddFetchingStep(*GetDeletionColumns(), NArrow::NSSA::IMemoryCalculationPolicy::EStage::Filter);
+            acc.AddFetchingStep(*GetDeletionColumns(), EStage::Filter, NColumnShard::FETCH_FILTER_INPUTS);
         }
         if (partialUsageByPredicate) {
-            acc.AddFetchingStep(*GetPredicateColumns(), NArrow::NSSA::IMemoryCalculationPolicy::EStage::Filter);
+            acc.AddFetchingStep(*GetPredicateColumns(), EStage::Filter, NColumnShard::FETCH_FILTER_INPUTS);
         }
         if (needFilterDeletion) {
-            acc.AddAssembleStep(*GetDeletionColumns(), "SPEC_DELETION", NArrow::NSSA::IMemoryCalculationPolicy::EStage::Filter, false);
-            acc.AddStep(std::make_shared<TDeletionFilter>());
+            acc.AddAssembleStep(*GetDeletionColumns(), "SPEC_DELETION", EStage::Filter, false, NColumnShard::DELETION_FILTER);
+            acc.AddStep(std::make_shared<TDeletionFilter>(NColumnShard::DELETION_FILTER));
         }
         if (partialUsageByPredicate) {
-            acc.AddAssembleStep(*GetPredicateColumns(), "PREDICATE", NArrow::NSSA::IMemoryCalculationPolicy::EStage::Filter, false);
-            acc.AddStep(std::make_shared<TPredicateFilter>());
+            acc.AddAssembleStep(*GetPredicateColumns(), "PREDICATE", EStage::Filter, false, NColumnShard::PK_FILTER);
+            acc.AddStep(std::make_shared<TPredicateFilter>(NColumnShard::PK_FILTER));
         }
         if (needConflictDetector) {
             // A conflicting portion is invisible at the request snapshot: registering the conflict is the only
             // product of scanning it. So no need to do anything after TConflictDetector.
-            acc.AddStep(std::make_shared<TConflictDetector>());
+            acc.AddStep(std::make_shared<TConflictDetector>(NColumnShard::CONFLICT_CHECK));
         } else {
             if (preventDuplicates && !GetReadMetadata()->GetProgram().HasDeduplication()) {
-                acc.AddStep(std::make_shared<TDuplicateFilter>());
+                acc.AddStep(std::make_shared<TDuplicateFilter>(NColumnShard::DUPLICATE_FILTER));
             }
             if (const auto& chainProgram = GetReadMetadata()->GetProgram().GetGraphOptional()) {
-                acc.AddStep(std::make_shared<NCommon::TProgramStep>(chainProgram));
+                acc.AddStep(std::make_shared<NCommon::TProgramStep>(chainProgram, NColumnShard::PROGRAM));
             } else {
-                acc.AddFetchingStep(*GetFFColumns(), NArrow::NSSA::IMemoryCalculationPolicy::EStage::Fetching);
-                acc.AddAssembleStep(*GetFFColumns(), "LAST", NArrow::NSSA::IMemoryCalculationPolicy::EStage::Fetching, false);
+                acc.AddFetchingStep(*GetFFColumns(), EStage::Fetching, NColumnShard::FETCH_COLUMNS);
+                acc.AddAssembleStep(*GetFFColumns(), "LAST", EStage::Fetching, false, NColumnShard::FETCH_COLUMNS);
                 if (const auto& resultColumns = GetReadMetadata()->GetProgram().GetOverrideProcessingColumnsVector()) {
                     acc.AddStep(std::make_shared<TProjectionStep>(*resultColumns));
                 }
@@ -110,8 +112,8 @@ std::shared_ptr<TFetchingScript> TSpecialReadContext::BuildColumnsFetchingPlan(c
     if (aggregateSources) {
         acc.AddStep(std::make_shared<TUpdateAggregatedMemoryStep>());
     } else {
-        acc.AddStep(std::make_shared<NCommon::TBuildStageResultStep>());
-        acc.AddStep(std::make_shared<TPrepareResultStep>(isFinalSyncPoint));
+        acc.AddStep(std::make_shared<NCommon::TBuildStageResultStep>(NColumnShard::BUILD_RESULT));
+        acc.AddStep(std::make_shared<TPrepareResultStep>(isFinalSyncPoint, NColumnShard::BUILD_RESULT));
     }
     return std::move(acc).Build();
 }

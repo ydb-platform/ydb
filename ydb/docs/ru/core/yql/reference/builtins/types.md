@@ -142,8 +142,8 @@ AsOptionalType(Type)->Type
 ### Примеры
 
 ```yql
-SELECT FormatType(AsOptionalType(DataType("Bool"))); -- Bool?
-SELECT FormatType(AsOptionalType(ParseType("Bool?"))); -- Bool?
+SELECT FormatType(AsOptionalType(DataType("Bool"))); -- Optional<Bool>
+SELECT FormatType(AsOptionalType(ParseType("Bool?"))); -- Optional<Bool>
 ```
 
 ## ListType и StreamType {#listtype}

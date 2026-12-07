@@ -71,8 +71,8 @@ Available since version [YQL 2026.01](https://github.com/ydb-platform/ydb/blob/7
 ### Examples
 
 ```yql
-SELECT FormatType(AsOptionalType(DataType("Bool"))); -- Bool?
-SELECT FormatType(AsOptionalType(ParseType("Bool?"))); -- Bool?
+SELECT FormatType(AsOptionalType(DataType("Bool"))); -- Optional<Bool>
+SELECT FormatType(AsOptionalType(ParseType("Bool?"))); -- Optional<Bool>
 ```
 
 ## ListType and StreamType {#listtype}

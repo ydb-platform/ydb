@@ -128,7 +128,7 @@ SELECT
 
 ## Init/Init64 {#init}
 
-Доступна начиная с версии [YQL 2026.03](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2026.03.md#datetime-module).
+Доступна начиная с версии [YQL 2026.03](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2026.03.md#модуль-datetime-datetime-module).
 
 Создаёт внутреннее представление даты и времени. Неуказанные или NULL-компоненты получают значения по умолчанию: год 1970, месяц 1, день 1, а для остальных компонентов — 0. Для незаданного или неизвестного часового пояса используется GMT. `Timezone` допустим только как именованный аргумент. Возвращает NULL для некорректных числовых компонентов или даты.
 
@@ -439,7 +439,7 @@ SELECT
 * `DateTime::Parse(String) -> (String{Flags:AutoMap}) -> Resource<TM>?`;
 * `DateTime::Parse64(String) -> (String{Flags:AutoMap}) -> Resource<TM64>?`.
 
-Спецификатор `%z` в `DateTime::Parse` и `DateTime::Parse64` доступен начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#datetime-module).
+Спецификатор `%z` в `DateTime::Parse` и `DateTime::Parse64` доступен начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#изменения-в-модуле-datetime-datetime-module).
 
 Реализованные спецификаторы:
 
@@ -450,12 +450,12 @@ SELECT
 * `%H` — час, 2 цифры;
 * `%M` — минуты, 2 цифры;
 * `%S` — секунды, могут включать микросекунды в форматах от `XX` до `XX.XXXXXX`;
-* `%z`: смещение часового пояса в формате `±hh:mm`, `±hhmm` или `±hh`.
+* `%z`: смещение часового пояса в формате `±hh:mm`, `±hhmm` или `±hh`. Также принимается `Z`.
 * `%Z` — имя таймзоны в формате IANA (например, GMT);
 * `%b` — короткое трёхбуквенное регистронезависимое английское название месяца (например, Jan).
 * `%B` - полное регистронезависимое английское название месяца (January).
 
-Спецификаторы `%z` и `%Z` нельзя использовать вместе в строке формата `DateTime::Parse` или `DateTime::Parse64`: парсер принимает либо числовое смещение, либо имя часового пояса IANA.
+Спецификаторы `%z` и `%Z` нельзя совмещать в одной строке формата разбора: такое сочетание приводит к ошибке при построении парсера, а не к результату `NULL` при разборе входной строки.
 
 ### Примеры
 

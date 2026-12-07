@@ -69,7 +69,7 @@ SELECT Math::IsFinite(1.0/0.0); -- false
 * `Math::Log2(Double{Flags:AutoMap}) -> Double`
 * `Math::Log10(Double{Flags:AutoMap}) -> Double`
 
-`Math::Expm1` и `Math::Log1p` доступны начиная с версии [YQL 2026.03](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2026.03.md#math-module).
+`Math::Expm1` и `Math::Log1p` доступны начиная с версии [YQL 2026.03](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2026.03.md#модуль-math-math-module).
 
 ### Примеры
 
@@ -150,7 +150,7 @@ SELECT Math::Rem(-1, 7);        -- -1
 
 ## SwapBytes {#swap-bytes}
 
-Доступна начиная с версии [YQL 2025.03](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.03.md#math-module).
+Доступна начиная с версии [YQL 2025.03](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.03.md#изменения-в-модуле-math-math-module).
 
 ### Сигнатура
 

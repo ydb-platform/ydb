@@ -32,11 +32,11 @@ Functions for ASCII strings:
 
 * `String::CollapseText(String{Flags:AutoMap}, Uint64) -> String`
 
-* `String::AsciiEqualsIgnoreCase(String?, String) -> Bool` Added in the version [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.02.md#string-module)
+* `String::AsciiEqualsIgnoreCase(String?, String) -> Bool` Added in the version [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.02.md#changes-in-the-string-module-string-module)
 
 * `String::Contains(String?, String) -> Bool`
 
-* `String::AsciiContainsIgnoreCase(String?, String) -> Bool` Added in the version [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.02.md#string-module)
+* `String::AsciiContainsIgnoreCase(String?, String) -> Bool` Added in the version [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.02.md#changes-in-the-string-module-string-module)
 
 * `String::Find(String{Flags:AutoMap}, String, [Uint64?]) -> Int64`: Returns the first position found or -1. The optional argument is the offset from the beginning of the string.
 
@@ -46,21 +46,21 @@ Functions for ASCII strings:
 
 * `String::HasPrefix(String?, String) -> Bool`
 
-* `String::HasPrefixIgnoreCase(String?, String) -> Bool` Removed in the version [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.02.md#string-module)
+* `String::HasPrefixIgnoreCase(String?, String) -> Bool` Removed in the version [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.02.md#changes-in-the-string-module-string-module)
 
 * `String::StartsWith(String?, String) -> Bool`
 
-* `String::StartsWithIgnoreCase(String?, String) -> Bool` Removed in the version [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.02.md#string-module)
+* `String::StartsWithIgnoreCase(String?, String) -> Bool` Removed in the version [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.02.md#changes-in-the-string-module-string-module)
 
 * `String::AsciiEndsWithIgnoreCase(String?, String) -> Bool`
 
 * `String::HasSuffix(String?, String) -> Bool`
 
-* `String::HasSuffixIgnoreCase(String?, String) -> Bool` Removed in the version [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.02.md#string-module)
+* `String::HasSuffixIgnoreCase(String?, String) -> Bool` Removed in the version [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.02.md#changes-in-the-string-module-string-module)
 
 * `String::EndsWith(String?, String) -> Bool`
 
-* `String::EndsWithIgnoreCase(String?, String) -> Bool` Removed in the version [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.02.md#string-module)
+* `String::EndsWithIgnoreCase(String?, String) -> Bool` Removed in the version [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.02.md#changes-in-the-string-module-string-module)
 
 * `String::Substring(String{Flags:AutoMap}, [Uint64?, Uint64?]) -> String`
 
@@ -103,14 +103,14 @@ Functions for ASCII strings:
 
 * `String::RemoveLast(String{Flags:AutoMap}, String) -> String`: An unordered set of characters in the second argument, only the last encountered character from the set is deleted
 
-* `String::ReverseBytes(String{Flags:AutoMap}) -> String` - Added in the version [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.02.md#string-module)
+* `String::ReverseBytes(String{Flags:AutoMap}) -> String` - Added in the version [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.02.md#changes-in-the-string-module-string-module)
   Reverses a string, treating it as a byte sequence.
 
-* `String::ReverseBits(String{Flags:AutoMap}) -> String` - Added in the version [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.02.md#string-module)
+* `String::ReverseBits(String{Flags:AutoMap}) -> String` - Added in the version [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.02.md#changes-in-the-string-module-string-module)
   Reverses a string, treating it as a bit sequence.
 
-* `String::Soundex(String{Flags:AutoMap}) -> String` - Added in the version [YQL 2026.03](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2026.03.md#string-module)
-  Returns the four-character Soundex code for English-language names.
+* `String::Soundex(String{Flags:AutoMap}) -> String` - Added in the version [YQL 2026.03](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2026.03.md#string-module-string-module)
+  Returns the four-character Soundex code for English-language names. Characters other than ASCII letters are skipped. Returns an empty string if the input contains no ASCII letters.
 
 * `String::IsAscii(String{Flags:AutoMap}) -> Bool`
 
@@ -159,7 +159,7 @@ Functions for ASCII strings:
 
 * `String::Prec(Double{Flags:AutoMap}, Uint64) -> String`
 
-* `String::Reverse(String?) -> String?` Removed in the version [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.02.md#string-module). Use [Unicode::Reverse](unicode.md). For a `String` column, explicitly cast the input to `Utf8`: `Unicode::Reverse(CAST(name AS Utf8))`. To convert the result back to a byte string, use: `CAST(Unicode::Reverse(CAST(name AS Utf8)) AS String)`. For a `String` column, this expression returns `String?` because the conversion to `Utf8` may fail.
+* `String::Reverse(String?) -> String?` Removed in the version [YQL 2025.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.02.md#changes-in-the-string-module-string-module). Use [Unicode::Reverse](unicode.md). For a `String` column, explicitly cast the input to `Utf8`: `Unicode::Reverse(CAST(name AS Utf8))`. To convert the result back to a byte string, use: `CAST(Unicode::Reverse(CAST(name AS Utf8)) AS String)`. For a `String` column, this expression returns `String?` because the conversion to `Utf8` may fail.
 
 {% note alert %}
 

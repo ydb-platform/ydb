@@ -3,7 +3,7 @@
 Модуль SimplePg предоставляет доступ к некоторым функциям из кодовой базы PostgreSQL, при этом входные и выходные аргументы адаптированны к [примитивным типам](../../types/primitive.md).
 По умолчанию, для вызова этих функций понадобится указание имени модуля в виде `SimplePg::foo`, но если добавить [PRAGMA `SimplePg`](../../syntax/pragma.md#simplepg), то их можно будет использовать в глобальной области видимости как `foo` (при этом гарантируется, что они перекроют встроенную функцию YQL, если таковая есть). При включённой прагме поддерживаемые имена разрешаются в `SimplePg` даже при явно указанном пространстве имён, например `Math::Round` вызывает `SimplePg::round`.
 
-Для многих функций из этого модуля есть аналог среди других функций YQL с лучшей производительностью.
+Для многих функций из этого модуля есть аналог среди других функций YQL.
 
 ## now
 
@@ -13,11 +13,11 @@
 SimplePg::now() -> Timestamp?
 ```
 
-Доступна начиная с версии [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.04.md#simple-pg-module).
+Доступна начиная с версии [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.04.md#добавлен-модуль-simplepg-simple-pg-module).
 Аргументов нет.
 Возвращает текущее время.
 Оригинальная [документация](https://www.postgresql.org/docs/16/functions-datetime.html).
-Аналог - [CurrentUtcTimestamp](../../builtins/basic.md#current-utc).
+См. также [CurrentUtcTimestamp](../../builtins/basic.md#current-utc), которая возвращает неопциональный `Timestamp`; `SimplePg::now` возвращает `Timestamp?`. Кроме типов различается источник времени: `SimplePg::now` использует время создания контекста исполнения PostgreSQL, а `CurrentUtcTimestamp()` без аргументов использует кешированное время YQL.
 
 ### Примеры
 
@@ -34,7 +34,7 @@ SELECT now();
 SimplePg::to_date(Utf8?,Utf8?) -> Date32?
 ```
 
-Доступна начиная с версии [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.04.md#simple-pg-module).
+Доступна начиная с версии [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.04.md#добавлен-модуль-simplepg-simple-pg-module).
 
 Аргументы:
 
@@ -62,7 +62,7 @@ SimplePg::to_char(T?,Utf8?) -> Utf8?
 
 `T`: тип значения, для которого PostgreSQL может выбрать перегрузку `to_char` с допустимыми неявными преобразованиями. Например, `Bool` не поддерживается.
 
-Доступна начиная с версии [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.04.md#simple-pg-module).
+Доступна начиная с версии [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.04.md#добавлен-модуль-simplepg-simple-pg-module).
 
 Аргументы:
 
@@ -90,7 +90,7 @@ SimplePg::date_part(Utf8?,Timestamp64?) -> Double?
 SimplePg::date_part(Utf8?,Interval64?) -> Double?
 ```
 
-Доступна начиная с версии [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.04.md#simple-pg-module).
+Доступна начиная с версии [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.04.md#добавлен-модуль-simplepg-simple-pg-module).
 
 Аргументы:
 
@@ -117,7 +117,7 @@ SELECT date_part('minute', Interval('PT01H02M03S')); -- 2
 SimplePg::date_trunc(Utf8?,Timestamp64?) -> Timestamp64?
 ```
 
-Доступна начиная с версии [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.04.md#simple-pg-module).
+Доступна начиная с версии [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.04.md#добавлен-модуль-simplepg-simple-pg-module).
 
 Аргументы:
 
@@ -144,7 +144,7 @@ SELECT date_trunc('year', Timestamp('2001-02-16T20:38:40Z')); -- 2001-01-01 00:0
 SimplePg::floor(Double?) -> Double?
 ```
 
-Доступна начиная с версии [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.04.md#simple-pg-module).
+Доступна начиная с версии [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.04.md#добавлен-модуль-simplepg-simple-pg-module).
 
 Аргументы:
 
@@ -170,7 +170,7 @@ SELECT floor(-42.8); -- -43
 SimplePg::ceil(Double?) -> Double?
 ```
 
-Доступна начиная с версии [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.04.md#simple-pg-module).
+Доступна начиная с версии [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.04.md#добавлен-модуль-simplepg-simple-pg-module).
 
 Аргументы:
 
@@ -193,19 +193,19 @@ SELECT ceil(-42.8); -- -42
 ### Сигнатура
 
 ```yql
-SimplePg::round(Double?,[Int32?]) -> Double?
+SimplePg::round(Double?,Int32?) -> Double?
 ```
 
-Доступна начиная с версии [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.04.md#simple-pg-module).
+Доступна начиная с версии [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.04.md#добавлен-модуль-simplepg-simple-pg-module).
 
 Аргументы:
 
 * Значение с плавающей точкой;
-* Опциональное число знаков после запятой (по умолчанию - 0).
+* Число знаков после запятой. Для округления до целого передайте `0`. В этой версии аргумент нужно указывать явно: вызов с одним аргументом выбирает перегрузку PostgreSQL на языке SQL, реализация которой недоступна в YDB.
 
 Округляет значение до заданного количества десятичных знаков. При равном расстоянии до двух ближайших значений выбирается значение дальше от нуля.
 Оригинальная [документация](https://www.postgresql.org/docs/16/functions-math.html).
-См. также [Math::Round](math.md), у которой другие правила округления: при выключенной прагме `SimplePg` вызов `SimplePg::round(-2.5)` возвращает `-3`, а `Math::Round(-2.5)` возвращает `-2`. При включённой прагме оба вызова разрешаются в `SimplePg::round` и возвращают `-3`.
+См. также [Math::Round](math.md), у которой другие правила округления: при выключенной прагме `SimplePg` вызов `SimplePg::round(-2.5, 0)` возвращает `-3`, а `Math::Round(-2.5)` возвращает `-2`. При включённой прагме `Math::Round(-2.5)` выбирает недоступную перегрузку с одним аргументом и завершается ошибкой; `Math::Round(-2.5, 0)` вызывает `SimplePg::round` и возвращает `-3`.
 
 ### Примеры
 
@@ -219,5 +219,5 @@ SELECT round(1234.56, -1); -- 1230
 
 ```yql
 PRAGMA DisableSimplePg;
-SELECT SimplePg::round(-2.5) AS pg_round, Math::Round(-2.5) AS math_round; -- -3, -2
+SELECT SimplePg::round(-2.5, 0) AS pg_round, Math::Round(-2.5) AS math_round; -- -3, -2
 ```

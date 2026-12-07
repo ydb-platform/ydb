@@ -49,6 +49,8 @@ NullIf(T, U)->T?
 NullIf(T?, U)->T?
 ```
 
+Here, `T` and `U` denote comparable native scalar types; the optional-result signatures above do not describe PostgreSQL types or the untyped `NULL` type.
+
 This function is available since version [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.04.md).
 
 ### Examples
@@ -56,6 +58,13 @@ This function is available since version [YQL 2025.04](https://github.com/ydb-pl
 ```yql
 SELECT NullIf(1,2); -- 1
 SELECT NullIf(1,1); -- NULL
+```
+
+PostgreSQL types already represent null values, so the result keeps the first argument's PostgreSQL type. An untyped `NULL` first argument produces the `Null` type.
+
+```yql
+SELECT FormatType(TypeOf(NullIf(1p, 1p))); -- pgint4
+SELECT FormatType(TypeOf(NullIf(NULL, 1))); -- Null
 ```
 
 ## LENGTH {#length}
@@ -1374,14 +1383,14 @@ Arguments:
 `TestBit` works the following way for the string argument:
 
 1. For the second argument (the number of the bit) the corresponding byte **from the beginning of the string** is chosen.
-2. Next, for the given byte the corresponding LSB is chosen.
+2. Next, the bit within that byte is selected. Bytes and bits are numbered from 0; bits are counted from the least significant bit.
 
 ### Examples
 
 ```yql
 SELECT
     TestBit(1u, 0), -- true
-    TestBit('ax', 12), -- true (second byte, fourth bit)
+    TestBit('a\x10', 12), -- true (second byte, bit index 4, counting from 0)
     SetBit(8u, 0); -- 9
 ```
 

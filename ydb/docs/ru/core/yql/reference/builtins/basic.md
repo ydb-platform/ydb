@@ -53,6 +53,8 @@ NullIf(T, U)->T?
 NullIf(T?, U)->T?
 ```
 
+Здесь `T` и `U` обозначают сравнимые собственные скалярные типы YQL. Приведённые выше сигнатуры с опциональным результатом не описывают типы PostgreSQL и нетипизированный `NULL`.
+
 Функция доступна начиная с версии [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.04.md).
 
 ### Примеры
@@ -60,6 +62,13 @@ NullIf(T?, U)->T?
 ```yql
 SELECT NullIf(1,2); -- 1
 SELECT NullIf(1,1); -- NULL
+```
+
+Типы PostgreSQL уже допускают null-значения, поэтому результат сохраняет тип PostgreSQL первого аргумента. Если первый аргумент является нетипизированным `NULL`, результат имеет тип `Null`.
+
+```yql
+SELECT FormatType(TypeOf(NullIf(1p, 1p))); -- pgint4
+SELECT FormatType(TypeOf(NullIf(NULL, 1))); -- Null
 ```
 
 ## LENGTH {#length}
@@ -1628,8 +1637,8 @@ SELECT
 ```yql
 TestBit(T, Uint8)->Bool
 TestBit(T?, Uint8)->Bool?
-TestBit(String, Uint8)->Bool?
-TestBit(String?, Uint8)->Bool?
+TestBit(String, Uint64)->Bool?
+TestBit(String?, Uint64)->Bool?
 
 ClearBit(T, Uint8)->T
 ClearBit(T?, Uint8)->T?
@@ -1651,14 +1660,14 @@ FlipBit(T?, Uint8)->T?
 `TestBit` для строковых аргументов работает следующим образом:
 
 1. По второму аргументу (номеру бита) выбирается соответствующий байт *с начала строки*.
-2. Затем в выбранном байте выбирается соответствующий младший бит.
+2. Затем выбирается бит в этом байте. Байты и биты нумеруются с 0; биты отсчитываются от младшего бита.
 
 ### Примеры
 
 ```yql
 SELECT
     TestBit(1u, 0), -- true
-    TestBit('ax', 12), -- true (второй байт, четвертый бит)
+    TestBit('a\x10', 12), -- true (второй байт, бит с индексом 4 при отсчёте с 0)
     SetBit(8u, 0); -- 9
 ```
 

@@ -128,7 +128,7 @@ SELECT
 
 ## Init/Init64 {#init}
 
-Available since version [YQL 2026.03](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2026.03.md#datetime-module).
+Available since version [YQL 2026.03](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2026.03.md#datetime-module-datetime-module).
 
 Creates an internal date-time representation. Unspecified or NULL components default to year 1970, month 1, day 1, and zero for all remaining components. An unspecified or unknown time zone uses GMT. `Timezone` is accepted only as a named argument. Returns NULL for invalid numeric components or invalid dates.
 
@@ -437,7 +437,7 @@ Parse a string into an internal representation using an arbitrary formatting str
 * `DateTime::Parse(String) -> (String{Flags:AutoMap}) -> Resource<TM>?`
 * `DateTime::Parse64(String) -> (String{Flags:AutoMap}) -> Resource<TM64>?`
 
-The `%z` specifier in `DateTime::Parse` and `DateTime::Parse64` is available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#datetime-module).
+The `%z` specifier in `DateTime::Parse` and `DateTime::Parse64` is available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#changes-in-datetime-module-datetime-module).
 
 Implemented specifiers:
 
@@ -448,12 +448,12 @@ Implemented specifiers:
 * `%H`: 2-digit hour
 * `%M`: 2-digit minutes
 * `%S`: Seconds, can also accept microseconds in the formats from `XX` up to `XX.XXXXXX`
-* `%z`: time zone offset in the format `±hh:mm`, `±hhmm`, or `±hh`.
+* `%z`: time zone offset in the format `±hh:mm`, `±hhmm`, or `±hh`. `Z` is also accepted.
 * `%Z`: The IANA name of the timezone (e.g., GMT)
 * `%b`: A short three-letter case-insensitive English name of the month (e.g., Jan)
 * `%B`: A full case-insensitive English name of the month (January)
 
-The `%z` and `%Z` specifiers are mutually exclusive in a `DateTime::Parse` or `DateTime::Parse64` format string: the parser accepts either a numeric offset or an IANA time zone name.
+The `%z` and `%Z` specifiers cannot be combined in one parsing format string. Combining them causes an error when the parser is constructed, rather than a `NULL` result when parsing input.
 
 ### Examples
 

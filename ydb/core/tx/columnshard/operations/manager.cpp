@@ -157,15 +157,14 @@ void TOperationsManager::BreakConflictingTxs(const ui64 lockId) {
     BreakConflictingTxs(lock);
 }
 
-void TOperationsManager::BreakUnplannedLocksForTable(TColumnShard& owner, const TUnifiedPathId& pathId) {
-    std::vector<ui64> locksToAbort;
+void TOperationsManager::BreakUnplannedLocksForTable(TColumnShard& owner, const TSchemeShardLocalPathId pathId) {
     for (auto& [lockId, lock] : LockFeatures) {
         // An abort is already cleaning up this lock.
         if (lock.IsAborting()) {
             continue;
         }
         const auto matchesPath = [&](const TUnifiedPathId& operationPathId) {
-            return operationPathId.SchemeShardLocalPathId == pathId.SchemeShardLocalPathId;
+            return operationPathId.SchemeShardLocalPathId == pathId;
         };
         bool matches = false;
         for (const auto& operation : lock.GetWriteOperations()) {
@@ -185,13 +184,10 @@ void TOperationsManager::BreakUnplannedLocksForTable(TColumnShard& owner, const 
             }
             // Keep prepared participants: a plan may still arrive, and distributed commit
             // must propagate the broken lock to the other participants.
-        } else {
-            locksToAbort.push_back(lockId);
         }
+        // Do not abort the lock: erasing it would let a later write with the same lock id
+        // create a fresh unbroken lock and commit without the writes made before the move.
         lock.SetBroken();
-    }
-    for (const ui64 lockId : locksToAbort) {
-        owner.TransactionToAbort(lockId);
     }
 }
 

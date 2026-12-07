@@ -153,9 +153,7 @@ Y_UNIT_TEST_SUITE(MoveTable) {
         UNIT_ASSERT_EQUAL(prepared->Get()->Record.GetStatus(), NKikimrTxColumnShard::PREPARED);
         UNIT_ASSERT(controller->GetTheOnlyShard()->GetOperationsManager().GetLockOptional(lockId)->IsBroken());
         UNIT_ASSERT(!controller->GetTheOnlyShard()->GetOperationsManager().GetLockOptional(otherLockId)->IsBroken());
-        runtime.WaitFor("unproposed source lock aborted", [&] {
-            return !controller->GetTheOnlyShard()->GetOperationsManager().GetLockOptional(notProposedLockId);
-        });
+        UNIT_ASSERT(controller->GetTheOnlyShard()->GetOperationsManager().GetLockOptional(notProposedLockId)->IsBroken());
         planStep = TPlanStep{ prepared->Get()->Record.GetMinStep() };
         if constexpr (Reboot) {
             RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
@@ -200,6 +198,45 @@ Y_UNIT_TEST_SUITE(MoveTable) {
             const auto batch = reader.ReadAll();
             UNIT_ASSERT_VALUES_EQUAL(batch ? batch->num_rows() : 0, expectedRows);
         }
+    }
+
+    Y_UNIT_TEST(WriteToOtherTableAfterMoveKeepsLockBroken) {
+        TTestBasicRuntime runtime;
+        TTester::Setup(runtime);
+        auto controller = NYDBTest::TControllers::RegisterCSControllerGuard<TDefaultTestsController>();
+        TActorId sender = runtime.AllocateEdgeActor();
+
+        const ui64 srcPathId = 1;
+        const ui64 dstPathId = 2;
+        const ui64 otherPathId = 3;
+        TestTableDescription testTable{};
+        auto planStep = PrepareTablet(runtime, srcPathId, testTable.Schema);
+        NKikimrTxColumnShard::TSchemaTxBody createOther;
+        UNIT_ASSERT(
+            createOther.ParseFromString(TTestSchema::CreateTableTxBody(otherPathId, testTable.Standalone, testTable.Schema, testTable.Pk)));
+        createOther.MutableSeqNo()->SetRound(2);
+        planStep = ProposeSchemaTx(runtime, sender, createOther.SerializeAsString(), 10);
+        PlanSchemaTx(runtime, sender, { planStep, 10 });
+
+        const ui64 lockId = 1;
+        std::vector<ui64> writeIds;
+        UNIT_ASSERT(WriteData(runtime, sender, 10, srcPathId, MakeTestBlob({ 0, 100 }, testTable.Schema), testTable.Schema, true, &writeIds,
+            NEvWrite::EModificationType::Upsert, lockId));
+
+        const ui64 moveTxId = 11;
+        planStep = ProposeSchemaTx(runtime, sender, TTestSchema::MoveTableTxBody(srcPathId, dstPathId, 1), moveTxId);
+        PlanSchemaTx(runtime, sender, { planStep, moveTxId });
+        const auto* lock = controller->GetTheOnlyShard()->GetOperationsManager().GetLockOptional(lockId);
+        UNIT_ASSERT(lock);
+        UNIT_ASSERT(lock->IsBroken());
+
+        // The same transaction keeps writing to a table that was not moved.
+        Y_UNUSED(WriteData(runtime, sender, 11, otherPathId, MakeTestBlob({ 100, 200 }, testTable.Schema), testTable.Schema, true, &writeIds,
+            NEvWrite::EModificationType::Upsert, lockId));
+        UNIT_ASSERT(controller->GetTheOnlyShard()->GetOperationsManager().GetLockOptional(lockId)->IsBroken());
+
+        // The commit must not succeed with only the writes made after the move.
+        ProposeCommitFail(runtime, sender, TTestTxConfig::TxTablet0, 12, writeIds, lockId);
     }
 
     Y_UNIT_TEST_COMBINATOR_2(WithReadLock, Reboot, Planned) {

@@ -284,7 +284,7 @@ public:
     void BreakConflictingTxs(const TLockFeatures& lock);
     void BreakConflictingTxs(const ui64 lockId);
 
-    void BreakUnplannedLocksForTable(TColumnShard& owner, const TUnifiedPathId& pathId);
+    void BreakUnplannedLocksForTable(TColumnShard& owner, const TSchemeShardLocalPathId pathId);
 
     std::optional<ui64> GetLockForTx(const ui64 txId) const;
 

@@ -166,8 +166,7 @@ TTxController::TProposeResult TSchemaTransactionOperator::DoStartProposeOnExecut
                     return TProposeResult(NKikimrTxColumnShard::EResultStatus::SCHEMA_ERROR, "Cannot move a table that has tiering configured");
                 }
             }
-            owner.GetOperationsManager().BreakUnplannedLocksForTable(
-                owner, TUnifiedPathId::BuildValid(*srcInternalPathId, srcSchemeShardLocalPathId));
+            owner.GetOperationsManager().BreakUnplannedLocksForTable(owner, srcSchemeShardLocalPathId);
             owner.TablesManager.MoveTablePropose(srcSchemeShardLocalPathId);
             break;
         }

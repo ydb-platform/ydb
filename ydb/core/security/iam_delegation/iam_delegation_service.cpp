@@ -167,12 +167,9 @@ private:
         request->RequestId = CreateGuidAsString();
         const auto responseDeadline = Min(admission.GetDeadline(), Now() + Settings.RequestTimeout + TDuration::Seconds(1));
         auto response = co_await WithDeadline(responseDeadline, [&]() -> async<IEventHandle::TPtr> {
-            // gRPC measures its deadline on the process clock. Sampling it first keeps the
-            // transport within the remaining actor budget even if this task is preempted.
+            const auto actorBefore = Now();
             const auto grpcNow = TMonotonic::Now();
-            const auto actorNow = Now();
-            CheckIamCallDeadline(actorNow, responseDeadline, stage);
-            request->Deadline = grpcNow + (responseDeadline - actorNow);
+            request->Deadline = GetIamGrpcDeadline(responseDeadline, actorBefore, grpcNow, Now());
             const auto cookie = AllocateWaitCookie();
             Send(client, request.Release(), IEventHandle::FlagTrackDelivery, cookie);
             stage = operationId.empty() ? EIamCallStage::MutationDispatched : EIamCallStage::Polling;

@@ -1,5 +1,7 @@
 #include "iam_actor_base.h"
 
+#include <algorithm>
+
 namespace NKikimr::NIamDelegation {
 
 namespace {
@@ -24,6 +26,14 @@ void CheckIamCallDeadline(TMonotonic now, TMonotonic deadline, EIamCallStage sta
         case EIamCallStage::Polling:
             throw TIamCallError(Ydb::StatusIds::TIMEOUT) << "IAM operation polling deadline exceeded";
     }
+}
+
+TMonotonic GetIamGrpcDeadline(TMonotonic deadline, TMonotonic actorBefore, TMonotonic grpcNow, TMonotonic actorAfter) {
+    CheckIamCallDeadline(actorAfter, deadline, EIamCallStage::BeforeDispatch);
+    // On the real clock grpcNow is between the actor samples, preserving the absolute deadline.
+    // In a virtual runtime the actor samples are equal during dispatch, preserving the remaining budget.
+    const auto actorAtGrpcSample = std::clamp(grpcNow, actorBefore, actorAfter);
+    return grpcNow + (deadline - actorAtGrpcSample);
 }
 
 NActors::async<TString> GetIamCallToken(TIamCallCredentials& credentials, IMonotonicTimeProvider& clock, TMonotonic deadline) {

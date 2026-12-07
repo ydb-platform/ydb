@@ -868,7 +868,7 @@ void ApplyMainYamlConfig(
         if (reflection->HasField(parsedConfig, fieldDescriptor)) {
             reflection->SwapFields(&appConfig, &parsedConfig, {fieldDescriptor});
 
-            configUpdateTracer.AddUpdate(fieldIdx, TConfigItemInfo::EUpdateKind::ReplaceConfigWithConsoleProto, location);
+            configUpdateTracer.AddUpdate(fieldDescriptor->number(), TConfigItemInfo::EUpdateKind::ReplaceConfigWithConsoleProto, location);
         }
     }
 }

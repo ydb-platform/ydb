@@ -299,7 +299,8 @@ config:
             UNIT_ASSERT(!config.GetIamConfig().HasEnableSsl());
             UNIT_ASSERT(dispatcher.DebugInfo);
             const auto* info = dispatcher.DebugInfo->InitInfo.FindPtr(NKikimrConfig::TAppConfig::kIamConfigFieldNumber);
-            const bool inherited = info && AnyOf(info->Updates, [](const auto& update) {
+            UNIT_ASSERT_C(info && !info->Updates.empty(), "Startup YAML must record the IAM protobuf field number");
+            const bool inherited = AnyOf(info->Updates, [](const auto& update) {
                 return update.Kind == TConfigItemInfo::EUpdateKind::MutableConfigPartFromBaseConfig;
             });
             UNIT_ASSERT_VALUES_EQUAL(inherited, !yamlProvidesServiceId);

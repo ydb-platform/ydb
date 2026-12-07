@@ -1,5 +1,6 @@
 #include <ydb/core/base/iam_delegation.h>
 #include <ydb/core/protos/replication.pb.h>
+#include <ydb/core/security/iam_delegation/iam_actor_base.h>
 #include <ydb/core/security/iam_delegation/iam_delegation_service.h>
 #include <ydb/core/security/token_manager/token_manager.h>
 #include <ydb/library/actors/testlib/test_runtime.h>
@@ -260,6 +261,20 @@ struct TFixture {
 } // namespace
 
 Y_UNIT_TEST_SUITE(IamDelegationActor) {
+    Y_UNIT_TEST(PreemptionDoesNotShortenGrpcDeadlineOnTheProcessClock) {
+        const auto deadline = TMonotonic::Seconds(111);
+        // The actor and gRPC use the same clock, with a pause on either side of the gRPC read.
+        for (const auto processNow : {TMonotonic::Seconds(100), TMonotonic::Seconds(106)}) {
+            UNIT_ASSERT_VALUES_EQUAL(GetIamGrpcDeadline(deadline, TMonotonic::Seconds(100),
+                processNow, TMonotonic::Seconds(106)), deadline);
+        }
+        // Virtual actor time stands still while the process clock is sampled.
+        const auto actorNow = TMonotonic::Seconds(106);
+        const auto processNow = TMonotonic::Seconds(1);
+        UNIT_ASSERT_VALUES_EQUAL(GetIamGrpcDeadline(deadline, actorNow, processNow, actorNow),
+            processNow + TDuration::Seconds(5));
+    }
+
     Y_UNIT_TEST(SubscribesOnceAndUsesConfiguredSystemIdentity) {
         TFixture f;
         // The real gRPC adapter uses process time even in a virtual-time actor test.

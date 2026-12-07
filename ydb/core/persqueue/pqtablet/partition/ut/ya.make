@@ -12,8 +12,6 @@ PEERDIR(
     ydb/core/persqueue/pqtablet/partition
     ydb/core/persqueue/common
     ydb/core/protos
-    yql/essentials/minikql/comp_nodes/llvm16
-    yql/essentials/parser/pg_wrapper
     yql/essentials/public/udf/service/exception_policy
     yql/essentials/sql/pg
 )

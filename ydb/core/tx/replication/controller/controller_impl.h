@@ -236,7 +236,7 @@ private:
     TVector<ui64> CollectSchemaObjectTargets(TReplication& replication, const TSchemaObject& object) const;
     bool IsSchemaSyncRemoval(TReplication& replication, const TReplication::ITarget& target) const;
     bool IsFailedSchemaSyncRemoval(TReplication& replication, const TReplication::ITarget& target) const;
-    void RetryFailedSchemaSyncRemovals(NIceDb::TNiceDb& db, TReplication& replication); // under DONE no round retries them
+    bool RetryFailedSchemaSyncRemovals(NIceDb::TNiceDb& db, TReplication& replication); // under DONE no round retries them; true if any
     static bool HasIndexTargets(const TReplication& replication, const TReplication::ITarget& table);
     static bool IsParkedTable(const TReplication::ITarget& target);
     static void EraseSchemaSyncOnDone(NIceDb::TNiceDb& db, TReplication& replication);

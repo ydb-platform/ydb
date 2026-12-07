@@ -112,6 +112,7 @@ private:
     bool IndexBuild = false;
 
     TActorId DstCreator;
+    TActorId DstCreateCanceller; // DONE without a source connection
     TActorId DstAlterer;
     TActorId DstRemover;
     TActorId WorkerRegistar;

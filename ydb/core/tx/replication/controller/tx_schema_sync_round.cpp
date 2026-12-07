@@ -524,16 +524,23 @@ bool TController::IsSchemaSyncRemoval(TReplication& replication, const TReplicat
     return object && (object->State == ESchemaObjectState::Dropping || object->State == ESchemaObjectState::Blocked);
 }
 
+// A failed drop of our destination, with no stream work left; a failed join still cleaning up its stream is not.
 bool TController::IsFailedSchemaSyncRemoval(TReplication& replication, const TReplication::ITarget& target) const {
-    return target.GetDstState() == TReplication::EDstState::Error && IsSchemaSyncRemoval(replication, target);
+    const auto stream = target.GetStreamState();
+    return target.GetDstState() == TReplication::EDstState::Error && target.GetDstPathId()
+        && stream != TReplication::EStreamState::Creating && stream != TReplication::EStreamState::Removing
+        && IsSchemaSyncRemoval(replication, target);
 }
 
-void TController::RetryFailedSchemaSyncRemovals(NIceDb::TNiceDb& db, TReplication& replication) {
+bool TController::RetryFailedSchemaSyncRemovals(NIceDb::TNiceDb& db, TReplication& replication) {
+    bool retried = false;
     for (auto* target : replication.GetTargets()) {
         if (IsFailedSchemaSyncRemoval(replication, *target)) {
             ResumeSchemaObjectRemoval(db, replication, *target);
+            retried = true;
         }
     }
+    return retried;
 }
 
 void TController::EraseSchemaSyncOnDone(NIceDb::TNiceDb& db, TReplication& replication) {

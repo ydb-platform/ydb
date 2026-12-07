@@ -378,6 +378,77 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         UNIT_ASSERT_VALUES_EQUAL(SrcStreams(env, "/Root/src/late/by_value/indexImplTable"), 0);
     }
 
+    // DONE persisted as deferred, as a restart would find it.
+    void SetDeferredDone(TSchemaSyncEnv& env) {
+        env.LocalQuery(Sprintf(R"((
+            (let key '('('Id (Uint64 '%lu))))
+            (return (AsList (UpdateRow 'Replications key '(
+                '('DesiredState (Uint8 '%u))
+                '('DeferredAlter (Bool 'true))))))
+        ))", env.GetReplicationId(), ui32(TReplication::EState::Done)));
+    }
+
+    // A restart under DONE finds the join's destination create unfinished and its source stream ready.
+    void DoneAfterRebootFinishesDstCreate(bool noConnection) {
+        TSchemaSyncEnv env;
+        BlockJoin(env, false);
+        InjectTargets(env, {
+            {TReplication::ETargetKind::Table, "/Root/src/late", "/Root/dst/late",
+                TReplication::EDstState::Creating, TReplication::EStreamState::Ready},
+        });
+        SetDeferredDone(env);
+        if (noConnection) {
+            SetSourceTokenSecretName(env, "missing-secret");
+        }
+        env.RebootController();
+
+        NKikimrReplication::TEvDescribeReplicationResult desc;
+        env.WaitFor([&] {
+            desc = env.Describe();
+            return desc.GetState().HasDone();
+        }, "done");
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(desc.GetSchemaSync().GetObjectCount(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/late"), "[]");
+    }
+
+    Y_UNIT_TEST(DoneAfterRebootFinishesDstCreate) {
+        DoneAfterRebootFinishesDstCreate(false);
+    }
+
+    Y_UNIT_TEST(DoneAfterRebootWithoutSourceConnectionCancelsDstCreate) {
+        DoneAfterRebootFinishesDstCreate(true);
+    }
+
+    // A failed join still removing its source stream is not a failed removal: DONE waits for it.
+    Y_UNIT_TEST(DoneWaitsForStreamCleanupOfBlockedJoin) {
+        TSchemaSyncEnv env;
+        BlockJoin(env, false);
+        InjectTargets(env, {
+            {TReplication::ETargetKind::Table, "/Root/src/late", "/Root/dst/late",
+                TReplication::EDstState::Error, TReplication::EStreamState::Removing},
+        });
+        env.SetDropStreamLimit(0);
+        env.RebootController();
+        env.WaitRound();
+
+        env.Exec(env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
+            << "` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
+        Sleep(TDuration::Seconds(3));
+        auto desc = env.Describe();
+        UNIT_ASSERT_C(!desc.GetState().HasDone(), desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 1, desc.ShortDebugString());
+
+        env.SetDropStreamLimit(1);
+        env.PokeDropStreamQueue();
+        env.WaitFor([&] {
+            desc = env.Describe();
+            return desc.GetState().HasDone();
+        }, "done");
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(desc.GetSchemaSync().GetObjectCount(), 0);
+    }
+
     Y_UNIT_TEST(ForeignTableAtDestinationBlocksJoin) {
         TSchemaSyncEnv env;
         env.Exec(env.Destination, "CREATE TABLE `/Root/dst/late` (key Uint32, value Utf8, PRIMARY KEY (key));");

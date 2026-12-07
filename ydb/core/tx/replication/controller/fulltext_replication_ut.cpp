@@ -723,7 +723,8 @@ Y_UNIT_TEST_SUITE(FulltextReplication) {
     Y_UNIT_TEST(ReplicaLocalRelevanceRow) {
         NTestHelpers::TFeatureFlags flags;
         flags.FeatureFlags.SetEnableCompactFulltextIndex(true);
-        flags.FeatureFlags.SetEnableReplicaLocalFulltextReplication(true);
+        flags.FeatureFlags.SetEnableChangeFeedDrivenIndexBuilds(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
         NTestHelpers::TEnv env(flags, true, NTestHelpers::ERuntimeMode::RealThreads);
         auto& runtime = env.GetRuntime();
         runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)),

@@ -563,8 +563,6 @@ message TFeatureFlags {
     optional bool EnableKqpPeepholeCache = 433 [default = false];
     // Replicate ADD SYNC INDEX under ROW consistency; enable once every controller supports it.
     optional bool EnableAsyncReplicationRowSyncIndex = 434 [default = false];
-    // Enables backing-table replication for fulltext and JSON indexes.
+    // Enables changefeed-driven fulltext and JSON index builds, and replica-local fulltext indexing for eligible ROW targets.
     optional bool EnableChangeFeedDrivenIndexBuilds = 435 [default = false];
-    // Choose replica-local indexed SQL replay during discovery of eligible new ROW targets.
-    optional bool EnableReplicaLocalFulltextReplication = 436 [default = false];
 }

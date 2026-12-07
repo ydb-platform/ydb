@@ -212,19 +212,25 @@ The `File`, `Row`, `Column`, and `Message` arguments must be known during query 
 
 #### Example
 
+The following queries are independent examples. Run each separately. Each intentionally fails validation. The error stack must contain the frame `At function: WithIssue, my_message` at file `my_file`, row `100`, column `200`.
+
 ```yql
 -- decorating the expression
 SELECT WithIssue(
-    1 + "foo", -- to get an error
+    1 || 2, -- to get an error
     "my_file",
     100,
     200,
     "my_message"
 );
+```
 
+The second query decorates the subquery call:
+
+```yql
 -- decorating a subquery
 DEFINE SUBQUERY $sub() AS
-    SELECT 1 + "foo"; -- to get an error
+    SELECT 1 || 2; -- to get an error
 END DEFINE;
 
 $sub = ($world)->{

@@ -411,7 +411,7 @@ SELECT
 * `DateTime::Parse(String) -> (String{Flags:AutoMap}) -> Resource<TM>?`;
 * `DateTime::Parse64(String) -> (String{Flags:AutoMap}) -> Resource<TM64>?`.
 
-Спецификатор `%z` в `DateTime::Parse` и `DateTime::Parse64` доступен начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#datetime-module).
+Спецификатор `%z` в `DateTime::Parse` и `DateTime::Parse64` доступен начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#изменения-в-модуле-datetime-datetime-module).
 
 Спецификаторы `%z` и `%Z` нельзя совмещать в одной строке формата разбора: такое сочетание приводит к ошибке при построении парсера, а не к результату `NULL` при разборе входной строки.
 
@@ -424,7 +424,7 @@ SELECT
 * `%H` — час, 2 цифры;
 * `%M` — минуты, 2 цифры;
 * `%S` — секунды, могут включать микросекунды в форматах от `XX` до `XX.XXXXXX`;
-* `%z`: смещение часового пояса в формате `±hh:mm`, `±hhmm` или `±hh`; `Z` обозначает UTC.
+* `%z`: смещение часового пояса в формате `±hh:mm`, `±hhmm` или `±hh`; также принимается `Z`.
 * `%Z` — имя таймзоны в формате IANA (например, GMT);
 * `%b` — короткое трёхбуквенное регистронезависимое английское название месяца (например, Jan).
 * `%B` - полное регистронезависимое английское название месяца (January).

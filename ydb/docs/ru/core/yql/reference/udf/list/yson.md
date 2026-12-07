@@ -145,7 +145,7 @@ Yson::IsUtf8(Resource<'Yson2.Node'>{Flags:AutoMap}) -> bool
 
 Проверка, что текущий узел имеет соответствующий тип. Entity это `#`.
 
-Функция `Yson::IsUtf8` доступна начиная с версии [YQL 2026.01](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2026.01.md#yson-module). Она возвращает true для строковых узлов с меткой Utf8, например полученных после функции `Yson::ParseJson`/`Yson::ParseJsonDecodeUtf8` или если строковой узел был построен через `Yson::From` из типа `Utf8`.
+Функция `Yson::IsUtf8` доступна начиная с версии [YQL 2026.01](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2026.01.md#изменения-в-модуле-yson-yson-module). Она возвращает true для строковых узлов с меткой Utf8, например полученных после функции `Yson::ParseJson`/`Yson::ParseJsonDecodeUtf8` или если строковой узел был построен через `Yson::From` из типа `Utf8`.
 
 ## Yson::GetLength
 
@@ -345,7 +345,7 @@ Yson::Iterate(Resource<'Yson2.Node'>{Flags:AutoMap}) -> List<Variant<
     'Value':Resource<'Yson2.Node'>>>
 ```
 
-Доступна начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#yson-module).
+Доступна начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#изменения-в-модуле-yson-yson-module).
 Получение списка всех событий при обходе Yson-дерева.
 Листовые узлы (`Entity`, `Bool`, `Int64`, `Uint64`, `Double`, `String`) передаются в виде события `Value`.
 
@@ -483,17 +483,17 @@ Yson::TryAsDict(Resource<'Yson2.Node'>{Flags:AutoMap}) -> Dict<String, Resource<
 Yson::TryAsUtf8(Resource<'Yson2.Node'>{Flags:AutoMap}) -> Utf8?
 ```
 
-Доступны начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#yson-module).
-Приводят Yson узел к заданному типу.
+Доступны начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#изменения-в-модуле-yson-yson-module).
+Извлекают значение узла указанного типа. `AsString` и `TryAsString` принимают в том числе строковые узлы с меткой `Utf8` и возвращают `String`. `AsUtf8` и `TryAsUtf8` требуют эту метку: корректной последовательности UTF-8 в обычном строковом узле недостаточно.
 `TryAs*` функции при неверном типе Yson узла возвращают `NULL`, а `As*` функции в этом случае приведут к ошибке запроса.
 Для обработки узла с типом `Entity` ('#') следует использовать функцию [`IsEntity`](#ysonis).
 
-Функции `Yson::AsUtf8` и `Yson::TryAsUtf8` доступны начиная с версии [YQL 2026.01](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2026.01.md#yson-module).
+Функции `Yson::AsUtf8` и `Yson::TryAsUtf8` доступны начиная с версии [YQL 2026.01](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2026.01.md#изменения-в-модуле-yson-yson-module).
 См. описание функции [`Yson::IsUtf8`](#ysonis) для информации о том, когда можно привести узел к этому типу.
 
 ## In-place изменения Yson узлов {#yson-modify}
 
-Начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#yson-module) появилась возможность работать с изменяемым Yson деревом на базе [linear](../../types/linear.md) типов. Для создания нового дерева используется функция [`MutCreate`](#mutcreate), а для импорта существующего неизменяемого дерева в изменяемую форму - [`Mutate`](#mutate).
+Начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#изменения-в-модуле-yson-yson-module) появилась возможность работать с изменяемым Yson деревом на базе [linear](../../types/linear.md) типов. Для создания нового дерева используется функция [`MutCreate`](#mutcreate), а для импорта существующего неизменяемого дерева в изменяемую форму - [`Mutate`](#mutate).
 Само построение или трансформацию дерева следует выполнять внутри функции [`Block`](../../builtins/basic.md#block), при этом изменяемое Yson дерево в конечном счете должно быть преобразовано в неизменяемое с помощью функции [`MutFreeze`](#mutfreeze).
 В каждом экземпляре изменяемого Yson дерева есть единственный текущий узел, который можно перемещать, попутно создавая новые узлы при необходимости.
 
@@ -505,7 +505,7 @@ Yson::TryAsUtf8(Resource<'Yson2.Node'>{Flags:AutoMap}) -> Utf8?
 Yson::MutCreate() -> Linear<Resource<Yson2.MutNode>>
 ```
 
-Доступна начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#yson-module).
+Доступна начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#изменения-в-модуле-yson-yson-module).
 Создает новое пустое дерево с единственным узлом в `Invalid` состоянии - с неопределенным типом (значение этого узла можно поменять, например, через функцию [`MutUpsert`](#mutupsert)). При этом текущий узел выставляется на корень дерева.
 
 Чтобы связать создание изменяемого дерева с конкретным вычислением, укажите зависимый узел через [`Udf`](../../builtins/basic.md#udf), например `$arg AS Depends` внутри `Block`. Это особенно важно при повторных вычислениях, которым нужны независимые экземпляры дерева.
@@ -535,7 +535,7 @@ SELECT Block(($arg)->{
 Yson::Mutate(Resource<Yson2.Node>) -> Linear<Resource<Yson2.MutNode>>
 ```
 
-Доступна начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#yson-module).
+Доступна начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#изменения-в-модуле-yson-yson-module).
 Создает изменяемое Yson дерево из неизменяемого. При этом текущий узел выставляется на корень дерева.
 
 Чтобы связать создание изменяемого дерева с конкретным вычислением, укажите зависимый узел через [`Udf`](../../builtins/basic.md#udf), например `$arg AS Depends` внутри `Block`. Это особенно важно при повторных вычислениях, которым нужны независимые экземпляры дерева.
@@ -555,7 +555,7 @@ SELECT Block(($arg)->{
 Yson::MutFreeze(Linear<Resource<Yson2.MutNode>>) -> Resource<Yson2.Node>
 ```
 
-Доступна начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#yson-module).
+Доступна начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#изменения-в-модуле-yson-yson-module).
 Преобразует изменяемое Yson дерево в неизменяемое, при этом удаляются все узлы из словарей и списков в состоянии `Deleted`.
 Корневой узел в изменяемом дереве не должен быть в состоянии `Invalid` или `Deleted`, а дочерние узлы не должны быть в состоянии `Invalid`, иначе преобразование завершится ошибкой.
 
@@ -589,7 +589,7 @@ SELECT Block(($arg)->{
 Yson::MutUpsert(Linear<Resource<Yson2.MutNode>>, Resource<Yson2.Node>) -> Linear<Resource<Yson2.MutNode>>
 ```
 
-Доступна начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#yson-module).
+Доступна начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#изменения-в-модуле-yson-yson-module).
 Заменяет текущий узел в изменяемом Yson дереве на заданное Yson поддерево.
 
 В этой версии атрибуты контейнера, сохранённые при попытке перехода, которая переводит контейнер в изменяемую форму, остаются после замены значения. Например, переход к `b` в `<a=1>{b=2}`, возврат к корню и замена на `3` дают `<a=1>3`. Если заменить корень до обхода дочерних узлов, результатом будет `3`. Это поведение относится также к замене значения функциями [`MutInsert`](#mutinsert) и [`MutUpdate`](#mutupdate). Не используйте эти функции для гарантированного удаления атрибутов. Это возможно и после `false` от `MutTryDown`: поиск отсутствующего ключа в `<a=1>{b=2}` оставляет курсор на корне, но последующая замена на `3` сохраняет атрибут и даёт `<a=1>3`.
@@ -610,7 +610,7 @@ SELECT Block(($arg)->{
 Yson::MutInsert(Linear<Resource<Yson2.MutNode>>, Resource<Yson2.Node>) -> Linear<Resource<Yson2.MutNode>>
 ```
 
-Доступна начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#yson-module).
+Доступна начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#изменения-в-модуле-yson-yson-module).
 Заменяет текущий узел в изменяемом Yson дереве на заданное Yson поддерево если текущий узел находится в `Invalid` или `Deleted` состоянии.
 
 Атрибуты могут сохраняться после замены значения, как описано для [`MutUpsert`](#mutupsert).
@@ -632,7 +632,7 @@ SELECT Block(($arg)->{
 Yson::MutUpdate(Linear<Resource<Yson2.MutNode>>, Resource<Yson2.Node>) -> Linear<Resource<Yson2.MutNode>>
 ```
 
-Доступна начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#yson-module).
+Доступна начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#изменения-в-модуле-yson-yson-module).
 Заменяет текущий узел в изменяемом Yson дереве на заданное Yson поддерево если текущий узел не находится в `Invalid` или `Deleted` состоянии.
 
 Атрибуты могут сохраняться после замены значения, как описано для [`MutUpsert`](#mutupsert).
@@ -655,7 +655,7 @@ SELECT Block(($arg)->{
 Yson::MutRemove(Linear<Resource<Yson2.MutNode>>) -> Linear<Resource<Yson2.MutNode>>
 ```
 
-Доступна начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#yson-module).
+Доступна начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#изменения-в-модуле-yson-yson-module).
 Переводит текущий узел в `Deleted` состояние.
 
 ### Примеры
@@ -675,7 +675,7 @@ SELECT Block(($arg)->{
 Yson::MutRewind(Linear<Resource<Yson2.MutNode>>) -> Linear<Resource<Yson2.MutNode>>
 ```
 
-Доступна начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#yson-module).
+Доступна начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#изменения-в-модуле-yson-yson-module).
 Передвигает текущий узел в корень дерева.
 
 ### Примеры
@@ -696,7 +696,7 @@ SELECT Block(($arg)->{
 Yson::MutUp(Linear<Resource<Yson2.MutNode>>) -> Linear<Resource<Yson2.MutNode>>
 ```
 
-Доступна начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#yson-module).
+Доступна начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#изменения-в-модуле-yson-yson-module).
 Передвигает текущий узел на уровень ближе к корню дерева. Если текущий узел уже находится в корне дерева, то генерируется ошибка.
 
 ### Примеры
@@ -719,7 +719,7 @@ Yson::MutDownOrCreate(Linear<Resource<Yson2.MutNode>>,location:String) -> Linear
 Yson::MutTryDown(Linear<Resource<Yson2.MutNode>>,location:String) -> Tuple<Linear<Resource<Yson2.MutNode>>, Bool>
 ```
 
-Доступна начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#yson-module).
+Доступна начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#изменения-в-модуле-yson-yson-module).
 Передвигает текущий узел к элементу словаря или списка, при этом может быть создан новый узел в состоянии `Invalid`.
 
 Текущая реализация использует исходную строку location при поиске ключа словаря. Не полагайтесь на декодирование escape-последовательностей.
@@ -727,7 +727,7 @@ Yson::MutTryDown(Linear<Resource<Yson2.MutNode>>,location:String) -> Tuple<Linea
 Для пустого списка `first` и `last` описывают положение за концом списка.
 
 Для функции `MutDown` запрещается создавать новые ключи в словарях, в ней можно использовать только модификатор `=` для списков и она генерирует ошибку если перемещение текущего узла невозможно.
-Функция `MutTryDown` возвращает `false` во втором элементе кортежа, например, если ключ или индекс отсутствует либо текущий узел находится в состоянии `Invalid` или `Deleted`. Она не подавляет все ошибки: пустой location, некорректный индекс списка или несовпадение типа исходного узла и вида location могут завершить запрос ошибкой.
+Функция `MutTryDown` возвращает `false` во втором элементе кортежа, например, если ключ или индекс отсутствует либо текущий узел находится в состоянии `Invalid` или `Deleted`. Она не подавляет все ошибки: пустой location, некорректный индекс списка или несовпадение типа исходного узла и вида location могут завершить запрос ошибкой. Результат `true` означает успешное перемещение, а не наличие значения: после удаления дочернего узла, возврата к родителю и `MutTryDown` по тому же ключу или индексу можно получить `true`, хотя `MutExists` возвращает `false`. Для проверки состояния выбранного узла используйте `MutExists`.
 Если текущий узел имеет состояние `Invalid` или `Deleted`, то функция `MutDownOrCreate` сначала создает его в виде пустого списка или словаря, в зависимости от вида location.
 Для `MutDownOrCreate` используйте location, соответствующий типу текущего узла: ключ для словаря, индекс с модификатором для списка. `MutDown` выдаёт ошибку при несовпадении типа узла и вида location.
 
@@ -831,7 +831,7 @@ SELECT Block(($arg)->{
 Yson::MutExists(Linear<Resource<Yson2.MutNode>>) -> Tuple<Linear<Resource<Yson2.MutNode>>,Bool>
 ```
 
-Доступна начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#yson-module).
+Доступна начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#изменения-в-модуле-yson-yson-module).
 Проверяет, что текущий узел не находится в состоянии `Invalid` или `Deleted`.
 Само изменяемое дерево при этом не меняется, как и положение текущего узла в нем.
 
@@ -859,7 +859,7 @@ SELECT Block(($arg)->{
 Yson::MutView(Linear<Resource<Yson2.MutNode>>) -> Tuple<Linear<Resource<Yson2.MutNode>>, Optional<Resource<Yson2.Node>>>
 ```
 
-Доступна начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#yson-module).
+Доступна начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#изменения-в-модуле-yson-yson-module).
 Возвращает неизменяемое Yson дерево начиная с текущего узла, если он не находится в состоянии `Invalid` или `Deleted`, в противном случае возвращает `NULL`.
 Как и в функции `MutFreeze` среди дочерних узлов по отношению к текущему не должно быть узлов в состоянии `Invalid`, а `Deleted` узлы будут пропущены при построении результирующего Yson дерева.
 Само изменяемое дерево при этом не меняется, как и положение текущего узла в нем.

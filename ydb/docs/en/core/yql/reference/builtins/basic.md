@@ -49,6 +49,8 @@ NullIf(T, U)->T?
 NullIf(T?, U)->T?
 ```
 
+Here, `T` and `U` denote comparable native scalar types; the optional-result signatures above do not describe PostgreSQL types or the untyped `NULL` type.
+
 This function is available since version [YQL 2025.04](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.04.md).
 
 ### Examples
@@ -56,6 +58,13 @@ This function is available since version [YQL 2025.04](https://github.com/ydb-pl
 ```yql
 SELECT NullIf(1,2); -- 1
 SELECT NullIf(1,1); -- NULL
+```
+
+PostgreSQL types already represent null values, so the result keeps the first argument's PostgreSQL type. An untyped `NULL` first argument produces the `Null` type.
+
+```yql
+SELECT FormatType(TypeOf(NullIf(1p, 1p))); -- pgint4
+SELECT FormatType(TypeOf(NullIf(NULL, 1))); -- Null
 ```
 
 ## LENGTH {#length}
@@ -1075,7 +1084,7 @@ A side effect is not:
 * UDF counters and logs exposed by the ABI. In other words, optimizations are allowed that will change the values ​​of these counters or log entries at the expense of a different number of UDF calls;
 * Query execution error.
 
-The optimizer should not remove the evaluation of such an expression, and generally should not change the number of its evaluations, if it depends, for example, on each row of a table.
+For evaluations reached during query execution, the optimizer should not remove the evaluation of such an expression, and generally should not change the number of its evaluations, if it depends, for example, on each row of a table.
 
 This annotation does not force an unused named expression to be evaluated: SQL translation may discard it. If the call must run, consume its result in an evaluated part of the query, for example with `SELECT WithSideEffects($write())`, where `$write` is your function with a side effect.
 

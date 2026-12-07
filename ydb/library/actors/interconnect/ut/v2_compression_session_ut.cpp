@@ -76,12 +76,16 @@ namespace {
                 p[i] = line[i % line.size()];
             }
         } else {
-            ui64 state = seed * 0x9E3779B97F4A7C15ull + 0x632BE59BD9B4E019ull;
-            for (size_t i = 0; i < size; i += sizeof(ui64)) {
-                ui64 z = (state += 0x9E3779B97F4A7C15ull);
+            auto mix = [](ui64 z) {
                 z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
                 z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-                z ^= z >> 31;
+                return z ^ (z >> 31);
+            };
+            // The start state is scrambled: with a linear one, the stream of seed s shifted by one word would
+            // be the stream of seed s + 1, and neighbouring payloads would compress against each other.
+            ui64 state = mix(seed + 0x632BE59BD9B4E019ull);
+            for (size_t i = 0; i < size; i += sizeof(ui64)) {
+                const ui64 z = mix(state += 0x9E3779B97F4A7C15ull);
                 memcpy(p + i, &z, Min(sizeof(z), size - i));
             }
         }

@@ -161,6 +161,9 @@ THashMap<TString, NKikimr::NPQ::TOwnerInfo>::iterator TPartition::DropOwner(THas
 void TPartition::Handle(TEvPQ::TEvChangeOwner::TPtr& ev, const TActorContext& ctx) {
     LOG_T("TPartition::HandleOnWrite TEvChangeOwner");
 
+    WriteInitThrottledMs.Update(ev->Get()->WriteSessionQuotaWaitTime.MilliSeconds(), ctx.Now());
+    WriteInitSessions.Update(1, ctx.Now());
+
     bool res = OwnerPipes.insert(ev->Get()->PipeClient).second;
     PQ_ENSURE(res);
     WaitToChangeOwner.push_back(ev->Release());
@@ -579,7 +582,9 @@ void TPartition::OnHandleWriteResponse(const TActorContext& ctx)
     CurrentPersistRequestSpan.End();
     CurrentPersistRequestSpan = NWilson::TSpan();
     OnProcessTxsAndUserActsWriteComplete(ctx);
+    CompleteReplicationDataWrite(ctx);
     HandleWriteResponse(ctx);
+    NotifyMirrorerPersistDone();
     ProcessTxsAndUserActs(ctx);
     TryRunCompaction();
 
@@ -692,6 +697,12 @@ void TPartition::HandleWriteResponse(const TActorContext& ctx) {
     WriteNewSizeUncompressedFull = 0;
     WriteNewMessages = 0;
     WriteNewMessagesInternal = 0;
+    if (!AppData(ctx)->FeatureFlags.GetEnablePQWriteQuotaAccountingFix()) {
+        // Legacy behavior (pre-LOGBROKER-10680): zero the consumed sizes of the in-flight
+        // quota request, undercounting the consumed write quota in kesus.
+        BlobQuotaSize = 0;
+        MessagesQuotaSize = 0;
+    }
     WriteNewSizeFromSupportivePartitions = 0;
     WriteNewMessagesFromSupportivePartitions = 0;
     UpdateWriteBufferIsFullState(now);
@@ -1338,10 +1349,11 @@ bool TPartition::ExecRequest(TWriteMsg& p, ProcessParameters& parameters, TEvKey
     TabletCounters.Percentile()[COUNTER_LATENCY_PQ_RECEIVE_QUEUE].IncrementFor(ctx.Now().MilliSeconds() - p.Msg.ReceiveTimestamp);
     //check already written
 
-    ui64 poffset = p.Offset.GetOrElse(curOffset);
+    ui64 defaultOffset = Max(curOffset, BlobEncoder.MirroredOffset);
     if (AppData(ctx)->PQConfig.HasMinOffset()) {
-        poffset = p.Offset.GetOrElse(std::max(curOffset, AppData(ctx)->PQConfig.GetMinOffset()));
+        defaultOffset = Max(defaultOffset, AppData(ctx)->PQConfig.GetMinOffset());
     }
+    const ui64 poffset = p.Offset.GetOrElse(defaultOffset);
 
     LOG_T(
         "Topic partition process write",
@@ -1520,6 +1532,7 @@ bool TPartition::ExecRequest(TWriteMsg& p, ProcessParameters& parameters, TEvKey
             return false;
         }
         curOffset = poffset;
+        p.Offset = poffset;
     }
 
     std::optional<ui64> deduplicationResult;

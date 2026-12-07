@@ -31,8 +31,7 @@ public:
 };
 
 struct TSolomonConfiguration
-    : public TSolomonSettings
-    , public NCommon::TSettingDispatcher
+    : public NCommon::TDispatcherAndSettings<TSolomonSettings>
 {
     using TPtr = TIntrusivePtr<TSolomonConfiguration>;
 

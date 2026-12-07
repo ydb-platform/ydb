@@ -137,8 +137,7 @@ message TFeatureFlags {
     reserved 111; // UseVDisksBalancing
     optional bool EnableViews = 112 [default = true];
     optional bool EnableServerlessExclusiveDynamicNodes = 113 [default = false];
-    reserved 114; // EnableAccessServiceBulkAuthorization
-    reserved "EnableAccessServiceBulkAuthorization";
+    optional bool EnableAccessServiceBulkAuthorization = 114 [default = true]; // deprecated: always true
     optional bool EnableAddColumsWithDefaults = 115 [default = true];
     optional bool EnableReplaceIfExistsForExternalEntities = 116 [ default = false];
     optional bool EnableCMSRequestPriorities = 117 [default = true];
@@ -411,11 +410,9 @@ message TFeatureFlags {
     optional bool EnableAsyncReplicationSchemaChanges = 338 [default = false];
     optional bool EnableColumnshardMoveData = 339 [default = false];
     optional bool EnableColumnshardCutHistory = 340 [default = false];
-    // Treats a block with generation Max<ui32>() (the complete tablet deletion tombstone written by
-    // Hive) as enough to drop all the tablet's data and barrier records in VDisk and BlobDepot,
-    // without waiting for the hard barrier that follows it. Turning it off after it has been on is
-    // safe, but may leave some garbage of already deleted tablets until it is turned on again.
-    optional bool EnableCollectByCompleteDeletionBlock = 341 [default = true, (RequireRestart) = true];
+    // Allows VDisk and BlobDepot to discard barrier records for tablets with a Max<ui32>() generation
+    // block. The block always marks the tablet's blobs as deleted, including after a restart.
+    optional bool EnableCollectByCompleteDeletionBlock = 341 [default = false, (RequireRestart) = true];
     optional bool EnableKqpRuntimeStats = 342 [default = false];
     // Under space pressure, lets PDisk choose which level compaction runs on the disk: one at a time, the one
     // that frees the most chunks, which then reserves exactly the chunks it will write before writing any.
@@ -456,6 +453,17 @@ message TFeatureFlags {
     // Show REPLICATING VDisks with only phantom-like blobs remaining as READY ones in node whiteboard and system views
     // (and thus in health check, viewer and CMS); BS_CONTROLLER logic still treats them as replicating ones
     optional bool ReportPhantomsOnlyVDisksAsReady = 380 [default = false];
+    optional bool EnableSourceTopicMutateRestricted = 376 [default = false];
+    optional bool EnableDstTopicReplicationDisabled = 377 [default = false];
     optional bool EnableAsyncReplicationTableOwnership = 389 [default = false, (RequireRestart) = true];
+    optional bool EnableCsDefaultValues = 390 [default = false];
+    optional bool EnableTopicWriteSessionsInitQuoting = 391 [default = false];
     optional bool EnableIndexShadowDataRepair = 393 [default = false];
+    // (LOGBROKER-10680). Default false is
+    // the legacy zeroing behaviour that undercounted the consumed
+    // write quota.
+    optional bool EnablePQWriteQuotaAccountingFix = 394 [default = false];
+    optional bool EnableTopicReplication = 396 [default = false];
+    optional bool ShareShardedMkqlProgram = 399 [default = false];
+    optional bool EnableChecksumTable = 402 [default = false];
 }

@@ -45,7 +45,7 @@ namespace NKikimr::NBsController {
                 Adopted = true;
 
                 for (auto& [groupId, group] : Self->GroupMap) {
-                    group->CalculateLayoutStatus(Self, group->Topology.get(), [&] {
+                    group->CalculateLayoutStatus(Self, [&] {
                         return TGroupGeometryInfo::FromStoragePool(group->Topology->GType,
                             Self->GetStoragePoolForPile(group->StoragePoolId, group->BridgePileId));
                     });

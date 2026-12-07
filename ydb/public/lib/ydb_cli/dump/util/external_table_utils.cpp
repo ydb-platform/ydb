@@ -4,10 +4,11 @@
 #include <ydb/public/api/protos/ydb_table.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/value/value.h>
 
+#include <yql/essentials/public/issue/yql_issue.h>
+
 #include <library/cpp/json/json_reader.h>
 
 #include <util/string/join.h>
-#include <util/string/strip.h>
 
 #include <format>
 #include <ranges>
@@ -70,37 +71,22 @@ TString BuildCreateExternalTableQuery(
 
 namespace {
 
-TString GetDataSourcePath(TStringInput query) {
-    TString line;
-    TString pattern = R"(DATA_SOURCE = ')";
-    while (query.ReadLine(line)) {
-        StripInPlace(line);
-        if (line.StartsWith(pattern)) {
-            TStringBuf result = TStringBuf(line).Skip(pattern.size());
-            if (result.EndsWith(',')) {
-                result.Chop(2); // Last "',"
-            } else {
-                result.Chop(1); // Last "'"
-            }
-            return TString(result);
-        }
-    }
-
-    return "";
-}
-
 bool RewriteDataSourcePath(
     TString& query,
     const TString& dbRestoreRoot,
     NYql::TIssues& issues)
 {
-    TString dataSourcePath = GetDataSourcePath(query);
+    TString dataSourcePath;
+    if (!GetQueryStringValue(query, "DATA_SOURCE", dataSourcePath, issues)) {
+        return false;
+    }
     if (dataSourcePath.empty()) {
+        issues.AddIssue("DATA_SOURCE setting is missing or empty");
         return false;
     }
 
     dataSourcePath = RewriteAbsolutePath(dataSourcePath, GetDatabase(query), dbRestoreRoot);
-    return RewriteCreateQuery(query, "DATA_SOURCE = '{}'", dataSourcePath, issues);
+    return RewriteCreateQuery(query, "DATA_SOURCE = '{}'", EscapeSqlString(dataSourcePath), issues);
 }
 
 }

@@ -1,5 +1,6 @@
 * `ydb scheme describe` shows the schema sync section of an asynchronous replication: last round, object count, objects that are not active with their kind (table or topic) and paths that are not replicated.
 * Include external data sources when expanding objects for `export s3`, `export nfs`, and `import s3`.
+* Fixed escaping of external data source and external table property values in SQL dumps.
 
 ## 2.36.0 ##
 

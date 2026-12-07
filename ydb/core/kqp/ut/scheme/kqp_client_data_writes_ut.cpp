@@ -567,6 +567,89 @@ Y_UNIT_TEST_SUITE(ClientDataWrites) {
         UNIT_ASSERT_VALUES_EQUAL(changefeeds.front().GetState(), NYdb::NTable::EChangefeedState::Enabled);
     }
 
+    Y_UNIT_TEST_QUAD(SchemaRestrictionsDropReplicationChangefeed, generic, enableClientModifications) {
+        auto settings = Settings(true);
+        settings.SetAuthToken("root@builtin");
+        settings.FeatureFlags.SetEnableClientSchemaRestrictions(true);
+        TKikimrRunner kikimr(settings);
+        auto& appData = kikimr.GetTestServer().GetRuntime()->GetAppData();
+        appData.AdministrationAllowedSIDs = {"root@builtin"};
+        auto rootSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        auto& client = kikimr.GetTestClient();
+        client.SetSecurityToken("root@builtin");
+        client.TestGrantConnect("user@builtin");
+
+        struct TCase {
+            TString Name;
+            bool ReplicationFeed;
+            bool AlterSchema;
+            NYdb::EStatus Expected;
+        };
+        const TVector<TCase> cases = {
+            {"DropMarkedCdc", true, true, NYdb::EStatus::SUCCESS},
+            {"DropOrdinaryCdc", false, true, NYdb::EStatus::PRECONDITION_FAILED},
+            {"DropCdcWithoutAlterSchema", true, false, NYdb::EStatus::UNAUTHORIZED},
+        };
+        for (const auto& test : cases) {
+            const TString path = "/Root/" + test.Name;
+            auto result = rootSession.ExecuteSchemeQuery(TStringBuilder()
+                << "CREATE TABLE `" << path << "` (Key Uint64, PRIMARY KEY(Key))").GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            auto changefeed = NYdb::NTable::TChangefeedDescription("feed",
+                NYdb::NTable::EChangefeedMode::Updates, NYdb::NTable::EChangefeedFormat::Json);
+            if (test.ReplicationFeed) {
+                changefeed.AddAttribute("__async_replication", R"({"id":"1","path":"/Root/replica"})");
+            }
+            result = rootSession.AlterTable(path, NYdb::NTable::TAlterTableSettings()
+                .AppendAddChangefeeds(changefeed)).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            client.TestGrant("/Root", test.Name, "user@builtin", NACLib::EAccessRights::DescribeSchema);
+            if (test.AlterSchema) {
+                client.TestGrant("/Root", test.Name, "user@builtin", NACLib::EAccessRights::AlterSchema);
+            }
+        }
+        appData.FeatureFlags.SetEnableClientModifications(enableClientModifications);
+        WaitForProxy(kikimr, "user@builtin");
+
+        NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint(kikimr.GetEndpoint())
+            .SetDatabase("/Root").SetAuthToken("user@builtin"));
+        NYdb::NTable::TTableClient tables(driver);
+        NYdb::NQuery::TQueryClient queries(driver);
+        auto session = tables.CreateSession().GetValueSync().GetSession();
+        const auto execute = [&](const TString& query) -> NYdb::TStatus {
+            if (generic) {
+                return queries.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+            }
+            return session.ExecuteSchemeQuery(query).GetValueSync();
+        };
+        for (const auto& test : cases) {
+            const TString path = "/Root/" + test.Name;
+            const auto result = execute(TStringBuilder() << "ALTER TABLE `" << path << "` DROP CHANGEFEED feed;");
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), test.Expected, result.GetIssues().ToString());
+            if (test.Expected == NYdb::EStatus::PRECONDITION_FAILED) {
+                UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(),
+                    "Client schema modifications are disabled for non-administrators");
+            }
+            const auto description = rootSession.DescribeTable(path).GetValueSync();
+            UNIT_ASSERT_C(description.IsSuccess(), description.GetIssues().ToString());
+            const auto& changefeeds = description.GetTableDescription().GetChangefeedDescriptions();
+            UNIT_ASSERT_VALUES_EQUAL(changefeeds.size(), test.Expected == NYdb::EStatus::SUCCESS ? 0u : 1u);
+            if (!changefeeds.empty()) {
+                UNIT_ASSERT_VALUES_EQUAL(changefeeds.front().GetName(), "feed");
+            }
+        }
+
+        // The exception must not admit other ALTER TABLE operations.
+        const auto unrelated = execute("ALTER TABLE `/Root/DropMarkedCdc` ADD COLUMN Value String;");
+        UNIT_ASSERT_VALUES_EQUAL_C(unrelated.GetStatus(), NYdb::EStatus::PRECONDITION_FAILED,
+            unrelated.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(unrelated.GetIssues().ToString(),
+            "Client schema modifications are disabled for non-administrators");
+        const auto description = rootSession.DescribeTable("/Root/DropMarkedCdc").GetValueSync();
+        UNIT_ASSERT_C(description.IsSuccess(), description.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(description.GetTableDescription().GetColumns().size(), 1);
+    }
+
 }
 
 namespace {

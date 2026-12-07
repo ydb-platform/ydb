@@ -9,6 +9,8 @@
 #include <ydb/services/workload_manager/common/helpers.h>
 #include <ydb/services/workload_manager/common/service_id.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_WORKLOAD_SERVICE
+
 namespace NKikimr::NWorkloadManager {
 
 namespace {

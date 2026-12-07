@@ -1421,6 +1421,7 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
     Ydb::Topic::StreamReadMessage::ReadResponse&& msg,
     TDeferredActions<false>& deferred
 ) {
+    const auto receivedAt = ReaderMetrics && Settings.Decompress_ ? std::optional(std::chrono::steady_clock::now()) : std::nullopt;
     Y_ABORT_UNLESS(Lock.IsLocked());
 
     if (Closing || Aborting) {
@@ -1504,12 +1505,8 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
             return;
         }
         partitionStream->SetFirstNotReadOffset(desiredOffset);
-        std::optional<std::chrono::steady_clock::time_point> receivedAt;
         if (const auto& metricsTopic = partitionStream->GetMetricsTopic()) {
             metricsTopic->ReceivedMessages.Add(receivedMessages);
-            if (Settings.Decompress_) {
-                receivedAt = std::chrono::steady_clock::now();
-            }
         }
 
         const ui64 committedOffset = partitionStream->GetMaxCommittedOffset();

@@ -48,6 +48,7 @@ enum class EFindingsScope {
     Expression,
 };
 
+// Column-specific wording for errors from the shared SQL compiler.
 struct TDiagnostics {
     TString Subject;
     TString CompileFailure;

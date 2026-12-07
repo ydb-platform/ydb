@@ -15,30 +15,19 @@ enum class ERowExpressionDeterminism {
     TooComplex,
 };
 
+// The highest-priority finding and its source node, used to explain a rejection.
 struct TRowExpressionFinding {
     ERowExpressionDeterminism Result = ERowExpressionDeterminism::RowDeterministic;
     const TExprNode* Node = nullptr;
     TString Reason;
 };
 
-// Overloads whose argument type is unknown until scalar annotation.
-class TRowUdfOverloadChecks {
-public:
-    bool Empty() const { return PendingNames.empty(); }
-    bool Defer(const TExprNode& call);
-    void Observe(const TExprNode& call);
-    TRowExpressionFinding Unchecked() const;
-
-private:
-    TNodeOnNodeOwnedMap PendingNames;
-};
-
 // Inspect the original body before annotation or optimization can erase dependencies.
 TRowExpressionFinding AnalyzeRowExpression(const TExprNode& body, const TExprNode& rowArg,
-    const TRowUdfResolver& udfs = {}, TRowUdfOverloadChecks* deferred = nullptr);
+    TRowUdfChecks& udfs, bool allowDeferred = false);
 
 // Check overloads and effects introduced by annotation after the original body has passed.
-TRowExpressionFinding CheckResolvedRowExpression(const TExprNode& body, const TRowUdfResolver& udfs = {});
+TRowExpressionFinding CheckResolvedRowExpression(const TExprNode& body, TRowUdfChecks& udfs);
 
 bool ReportGeneratedColumnDeterminism(const TRowExpressionFinding& finding, TStringBuf columnName, TExprContext& ctx);
 

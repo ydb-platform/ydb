@@ -127,10 +127,6 @@ bool IsReviewedCallable(const TExprNode& node) {
     return registered.contains(node.Content()) || compilerCallables.contains(node.Content()) || IsRegisteredDataConstructor(node);
 }
 
-TStringBuf GetUdfName(const TExprNode& node) {
-    return node.ChildrenSize() && node.Head().IsAtom() ? node.Head().Content() : TStringBuf("<unknown>");
-}
-
 bool IsUdf(const TExprNode& node) {
     return node.IsCallable({"SqlCall", "Udf", "ScriptUdf"});
 }
@@ -148,41 +144,7 @@ const TExprNode& UnwrapCallable(const TExprNode& node) {
     return *callable;
 }
 
-TConstArrayRef<TExprNode::TPtr> GetSqlCallArguments(const TExprNode& node) {
-    if (node.ChildrenSize() >= 2 && node.Child(1)->IsList() && node.Child(1)->ChildrenSize() == 1) {
-        const auto& args = node.Child(1)->Head();
-        if (args.IsCallable("PositionalArgs")) {
-            return args.Children();
-        }
-    }
-    return {};
-}
-
-bool CheckResolvedUdfApplication(const TExprNode& node, const TRowUdfResolver& udfs)
-{
-    if (!node.IsCallable({"Apply", "NamedApply"}) || !node.ChildrenSize()) {
-        return true;
-    }
-
-    const auto& callee = UnwrapCallable(node.Head());
-    if (!callee.IsCallable("Udf") || udfs.Classify(callee) != ERowUdfDeterminism::NeedsArguments) {
-        return true;
-    }
-
-    if (node.IsCallable("NamedApply")) {
-        const bool hasOnlyPositionalArgs = node.ChildrenSize() == 3 && node.Child(1)->IsList()
-            && node.Child(2)->IsCallable("AsStruct") && !node.Child(2)->ChildrenSize();
-        if (!hasOnlyPositionalArgs) {
-            return false;
-        }
-
-        const auto positionalArgs = node.Child(1)->Children();
-        return CheckRowUdfArguments(GetUdfName(callee), positionalArgs);
-    }
-
-    return CheckRowUdfArguments(GetUdfName(callee), node.Children().Slice(1));
-}
-
+// Length and emptiness are independent of the order of tied elements.
 enum class ECollectionObservation {
     Values,
     Cardinality,
@@ -300,7 +262,7 @@ bool ReturnsKnownUdfCallable(const TExprNode& node) {
 }
 
 TRowExpressionFinding ClassifyResolvedOperation(const TExprNode& node, ECollectionObservation observation,
-    const TRowUdfResolver& udfs)
+    TRowUdfChecks& udfs)
 {
     if (const auto operation = UnsupportedResolvedOperation(node, observation); !operation.empty()) {
         return {EResult::Unknown, &node, TString(operation)};
@@ -311,12 +273,16 @@ TRowExpressionFinding ClassifyResolvedOperation(const TExprNode& node, ECollecti
     if (IsUdf(node) && udfs.Classify(node) == ERowUdfDeterminism::Unknown) {
         return {EResult::Unknown, &node, TStringBuilder() << "UDF " << GetUdfName(node)};
     }
-    if (!CheckResolvedUdfApplication(node, udfs)) {
-        return {EResult::Unknown, &node, TStringBuilder() << "UDF " << GetUdfName(UnwrapCallable(node.Head()))};
+    if (node.IsCallable({"Apply", "NamedApply"}) && node.ChildrenSize()) {
+        const auto& callee = UnwrapCallable(node.Head());
+        if (callee.IsCallable("Udf") && !udfs.AcceptsApplication(callee, node)) {
+            return {EResult::Unknown, &node, TStringBuilder() << "UDF " << GetUdfName(callee)};
+        }
     }
     return {};
 }
 
+// Lambda bindings and visited nodes for one application of a lambda.
 struct TScope {
     const TScope* Parent = nullptr;
     const TExprNode* Arguments = nullptr;
@@ -327,12 +293,13 @@ struct TScope {
     TNodeSet VisitedCardinalities;
 };
 
+// Checks the source graph while callable arguments are still tied to their lambda bindings.
 class TRowExpressionAnalyzer {
 public:
-    TRowExpressionAnalyzer(const TExprNode& rowArg, const TRowUdfResolver& udfs, TRowUdfOverloadChecks* deferred)
+    TRowExpressionAnalyzer(const TExprNode& rowArg, TRowUdfChecks& udfs, bool allowDeferred)
         : RowArg(rowArg)
         , Udfs(udfs)
-        , Deferred(deferred)
+        , AllowDeferred(allowDeferred)
     {}
 
     TRowExpressionFinding Analyze(const TExprNode& body) {
@@ -407,28 +374,6 @@ private:
         return false;
     }
 
-    bool IsAcceptedUdf(const TExprNode& node, const TScope& scope) {
-        switch (Udfs.Classify(node)) {
-            case ERowUdfDeterminism::Deterministic:
-                return true;
-            case ERowUdfDeterminism::NeedsArguments: {
-                if (!node.IsCallable("SqlCall")) {
-                    return false;
-                }
-                const auto name = GetUdfName(node);
-                const auto args = GetSqlCallArguments(node);
-                if (CheckRowUdfArguments(name, args)) {
-                    return true;
-                }
-                return name == "Url.BuildQueryString" && !args.empty() && !args.front()->GetTypeAnn()
-                    && scope.SingleInstantiation && Deferred && Deferred->Defer(node);
-            }
-            case ERowUdfDeterminism::Unknown:
-                return false;
-        }
-        return false;
-    }
-
     void Classify(const TExprNode& node, const TScope& scope) {
         if (const auto operation = NonRepeatableOperation(node); !operation.empty()) {
             Record(EResult::ContainsNonRepeatableOperation, node, TString(operation));
@@ -436,7 +381,7 @@ private:
             Record(EResult::Unknown, node, &node == &RowArg ? "whole-row reference" : "unbound argument");
         } else if (IsUdf(node)) {
             const auto name = GetUdfName(node);
-            if (!IsAcceptedUdf(node, scope)) {
+            if (!Udfs.AcceptsSourceCall(node, AllowDeferred && scope.SingleInstantiation)) {
                 Record(EResult::Unknown, node, TStringBuilder() << "UDF " << name);
             }
         } else if (node.IsCallable({"Apply", "NamedApply"})) {
@@ -505,52 +450,21 @@ private:
     }
 
     const TExprNode& RowArg;
-    const TRowUdfResolver& Udfs;
-    TRowUdfOverloadChecks* Deferred;
+    TRowUdfChecks& Udfs;
+    const bool AllowDeferred;
     size_t RemainingWork = MaxWork;
     TRowExpressionFinding Finding;
 };
 
 } // namespace
 
-bool TRowUdfOverloadChecks::Defer(const TExprNode& call) {
-    if (PendingNames.contains(call.Child(0))) {
-        return true;
-    }
-    // Expansion can copy a call, but preserves its name atom. Only use an atom
-    // owned by a single source call as evidence for that particular overload.
-    if (!call.Head().Unique()) {
-        return false;
-    }
-    PendingNames.emplace(call.Child(0), call.HeadPtr());
-    return true;
-}
-
-void TRowUdfOverloadChecks::Observe(const TExprNode& call) {
-    if (PendingNames.empty() || !call.IsCallable("SqlCall") || !call.ChildrenSize()) {
-        return;
-    }
-    const auto it = PendingNames.find(call.Child(0));
-    if (it != PendingNames.end() && CheckRowUdfArguments(GetUdfName(call), GetSqlCallArguments(call))) {
-        PendingNames.erase(it);
-    }
-}
-
-TRowExpressionFinding TRowUdfOverloadChecks::Unchecked() const {
-    if (PendingNames.empty()) {
-        return {};
-    }
-    const auto* name = PendingNames.begin()->first;
-    return {EResult::Unknown, name, TStringBuilder() << "UDF " << name->Content()};
-}
-
 TRowExpressionFinding AnalyzeRowExpression(const TExprNode& body, const TExprNode& rowArg,
-    const TRowUdfResolver& udfs, TRowUdfOverloadChecks* deferred)
+    TRowUdfChecks& udfs, bool allowDeferred)
 {
-    return TRowExpressionAnalyzer(rowArg, udfs, deferred).Analyze(body);
+    return TRowExpressionAnalyzer(rowArg, udfs, allowDeferred).Analyze(body);
 }
 
-TRowExpressionFinding CheckResolvedRowExpression(const TExprNode& body, const TRowUdfResolver& udfs)
+TRowExpressionFinding CheckResolvedRowExpression(const TExprNode& body, TRowUdfChecks& udfs)
 {
     TRowExpressionFinding finding;
     TNodeSet visitedValues;

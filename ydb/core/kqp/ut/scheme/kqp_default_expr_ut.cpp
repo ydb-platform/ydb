@@ -316,6 +316,7 @@ private:
     NYdb::NQuery::TSession Session;
 };
 
+// Controls whether the test DDL declares the column referenced by a DEFAULT.
 enum class EOtherColumn {
     Include,
     Omit,

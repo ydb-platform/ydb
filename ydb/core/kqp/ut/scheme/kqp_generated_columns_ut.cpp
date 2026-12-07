@@ -135,6 +135,7 @@ std::string GeneratedColumnDDL(const std::string& expression, bool stored = true
     )";
 }
 
+// Selects the API used to submit the same test DDL.
 enum class EDdlApi {
     Query,
     Table,
@@ -216,6 +217,7 @@ void CheckGeneratedColumnsRejected(const std::vector<std::pair<std::string, TStr
     }
 }
 
+// Pairs a rejected expression with its expected diagnostic.
 struct TGeneratedExpressionError {
     std::string Expression;
     TString Error;
@@ -232,6 +234,7 @@ void CheckGeneratedExpressionsRejected(const std::vector<TGeneratedExpressionErr
     CheckGeneratedColumnsRejected(ddlCases, appConfig);
 }
 
+// A valid expression and any SQL declarations needed to compile it.
 struct TAcceptedGeneratedExpression {
     std::string Expression;
     std::string Prefix = {};

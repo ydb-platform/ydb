@@ -7,6 +7,7 @@
 namespace NYql {
 namespace {
 
+// Validates expressions against a two-column schema without starting KQP.
 struct TFixture : NUnitTest::TBaseFixture {
     TExprContext Ctx;
     TTypeAnnotationContext Types;

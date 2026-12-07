@@ -25,23 +25,20 @@ const TTypeAnnotationNode* InternColumnType(const TTypeAnnotationNode& type, TEx
     return NCommon::ParseTypeFromYson(NCommon::TypeToYsonNode(&type), ctx);
 }
 
-TAutoPtr<IGraphTransformer> MakeColumnCallableAnnotator(const TGeneratedColumnValidation& validation, TRowUdfOverloadChecks* deferred) {
+TAutoPtr<IGraphTransformer> MakeColumnCallableAnnotator(const TGeneratedColumnValidation& validation, TRowUdfChecks& udfs) {
     auto& types = validation.Types;
     auto factory = NKikimr::NKqp::CreateKqpTypeAnnCallableFactory(types, validation.DisablePgCompatibility);
     auto inner = factory ? factory() : CreateExtCallableTypeAnnotationTransformer(types, /*instantOnly=*/true);
-    if (deferred && !deferred->Empty()) {
-        inner = CreateFunctorTransformer([annotator = inner, deferred](const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {
-            deferred->Observe(*input);
-            return annotator->Transform(input, output, ctx);
-        }).Release();
-    }
-    if (types.UdfResolver && types.UserDataStorage) {
+    const bool hasStorage = bool(types.UserDataStorage);
+    const bool canAnnotateUdfs = types.UdfResolver && hasStorage;
+    if (canAnnotateUdfs && !udfs.FirstUncheckedName()) {
         return inner;
     }
 
-    // Check at dispatch time: annotation can introduce a Udf, even while inferring TypeOf.
-    return CreateFunctorTransformer([inner, hasStorage = bool(types.UserDataStorage)](const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {
-        if (input->IsCallable({"SqlCall", "Udf", "ScriptUdf"})) {
+    // Annotation may introduce a Udf, including while inferring the operand of TypeOf.
+    return CreateFunctorTransformer([inner, &udfs, canAnnotateUdfs, hasStorage](
+        const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {
+        if (!canAnnotateUdfs && input->IsCallable({"SqlCall", "Udf", "ScriptUdf"})) {
             ctx.AddError(TIssue(ctx.GetPosition(input->Pos()), "UDF type annotation requires a UDF resolver and user data storage"));
             return IGraphTransformer::TStatus(IGraphTransformer::TStatus::Error);
         }
@@ -49,6 +46,7 @@ TAutoPtr<IGraphTransformer> MakeColumnCallableAnnotator(const TGeneratedColumnVa
             ctx.AddError(TIssue(ctx.GetPosition(input->Pos()), "File type annotation requires user data storage"));
             return IGraphTransformer::TStatus(IGraphTransformer::TStatus::Error);
         }
+        udfs.CheckDeferredArguments(*input);
         return inner->Transform(input, output, ctx);
     }).Release();
 }
@@ -63,8 +61,7 @@ bool ExpandGeneratedColumnLambdas(TExprNode::TPtr& lambda, TTypeAnnotationContex
     return InstantTransform(*expand, lambda, ctx) == IGraphTransformer::TStatus::Ok;
 }
 
-bool AnnotateGeneratedColumn(TExprNode::TPtr& lambda, const TGeneratedColumnValidation& validation, TExprContext& ctx,
-    TRowUdfOverloadChecks* deferred = nullptr)
+bool AnnotateGeneratedColumn(TExprNode::TPtr& lambda, const TGeneratedColumnValidation& validation, TRowUdfChecks& udfs, TExprContext& ctx)
 {
     // A row lambda has no provider I/O or query-level expression evaluation stages.
     // Run lambda expansion and scalar annotation with their own traversal state.
@@ -94,7 +91,7 @@ bool AnnotateGeneratedColumn(TExprNode::TPtr& lambda, const TGeneratedColumnVali
     if (!row || !UpdateLambdaAllArgumentsTypes(lambda, {row}, ctx)) {
         return false;
     }
-    auto annotator = CreateTypeAnnotationTransformer(MakeColumnCallableAnnotator(validation, deferred), validation.Types);
+    auto annotator = CreateTypeAnnotationTransformer(MakeColumnCallableAnnotator(validation, udfs), validation.Types);
     return InstantTransform(*annotator, lambda, ctx) == IGraphTransformer::TStatus::Ok;
 }
 
@@ -120,7 +117,7 @@ bool CheckGeneratedColumnDependencies(const TString& name, const THashSet<TStrin
 }
 
 bool CheckGeneratedColumnType(const TGeneratedColumnDefinition& column, const TExprNode& lambda,
-    const TGeneratedColumnValidation& validation, const TRowUdfResolver& udfs, TExprContext& ctx)
+    const TGeneratedColumnValidation& validation, TRowUdfChecks& udfs, TExprContext& ctx)
 {
     if (!column.DeclaredType) {
         return true;
@@ -143,7 +140,7 @@ bool CheckGeneratedColumnType(const TGeneratedColumnDefinition& column, const TE
 
         // Check the coercion used at write time on a separate lambda. Keep the original projection.
         auto probe = ctx.DeepCopyLambda(lambda, std::move(body));
-        if (!AnnotateGeneratedColumn(probe, validation, ctx)) {
+        if (!AnnotateGeneratedColumn(probe, validation, udfs, ctx)) {
             return false;
         }
         const auto resolved = CheckResolvedRowExpression(probe->Tail(), udfs);
@@ -181,9 +178,8 @@ TMaybe<TCompiledGeneratedColumn> ValidateGeneratedColumn(const TGeneratedColumnD
 
     // Annotation can erase value expressions (e.g. TypeOf) and their named dependencies.
     const auto& row = lambda->Head().Head();
-    const TRowUdfResolver udfs(&validation.Types, validation.Registry);
-    TRowUdfOverloadChecks deferred;
-    const auto original = AnalyzeRowExpression(lambda->Tail(), row, udfs, &deferred);
+    TRowUdfChecks udfs(&validation.Types, validation.Registry);
+    const auto original = AnalyzeRowExpression(lambda->Tail(), row, udfs, /*allowDeferred=*/true);
     if (!ReportGeneratedColumnDeterminism(original, column.Name, ctx)) {
         return Nothing();
     }
@@ -193,8 +189,12 @@ TMaybe<TCompiledGeneratedColumn> ValidateGeneratedColumn(const TGeneratedColumnD
         return Nothing();
     }
 
-    if (!AnnotateGeneratedColumn(lambda, validation, ctx, &deferred)
-        || !ReportGeneratedColumnDeterminism(deferred.Unchecked(), column.Name, ctx)) {
+    if (!AnnotateGeneratedColumn(lambda, validation, udfs, ctx)) {
+        return Nothing();
+    }
+    if (const auto* name = udfs.FirstUncheckedName()) {
+        const TRowExpressionFinding finding{ERowExpressionDeterminism::Unknown, name, TStringBuilder() << "UDF " << name->Content()};
+        ReportGeneratedColumnDeterminism(finding, column.Name, ctx);
         return Nothing();
     }
     if (!lambda->GetTypeAnn()) {

@@ -13,6 +13,7 @@ namespace NYql {
 
 struct TTypeAnnotationContext;
 
+// One SQL definition to compile or validate against its declared column type.
 struct TGeneratedColumnDefinition {
     TString Name;
     TString Expression; // Raw SQL between GENERATED ALWAYS AS (...).
@@ -35,6 +36,7 @@ struct TGeneratedColumnValidation {
     bool DisablePgCompatibility;
 };
 
+// The row lambda and the source columns needed to evaluate it.
 struct TCompiledGeneratedColumn {
     TExprNode::TPtr Lambda; // Valid for the lifetime of the caller's TExprContext.
     TVector<TString> Dependencies; // Sorted before returning a validated expression.

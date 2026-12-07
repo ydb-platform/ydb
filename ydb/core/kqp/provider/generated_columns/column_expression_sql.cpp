@@ -90,6 +90,7 @@ const TAstNode* UnquoteList(const TAstNode& node) {
     return nullptr;
 }
 
+// Follows SQL bindings to distinguish value uses from uses that only supply a type.
 template <class TCheck>
 class TGeneratedAstVisitor {
 public:

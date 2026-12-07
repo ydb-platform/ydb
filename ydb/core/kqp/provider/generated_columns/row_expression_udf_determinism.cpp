@@ -215,9 +215,45 @@ bool HasStatelessDateTimeFormat(const TExprNode& node) {
     return true;
 }
 
+TConstArrayRef<TExprNode::TPtr> GetSqlCallArguments(const TExprNode& node) {
+    if (node.ChildrenSize() >= 2 && node.Child(1)->IsList() && node.Child(1)->ChildrenSize() == 1) {
+        const auto& args = node.Child(1)->Head();
+        if (args.IsCallable("PositionalArgs")) {
+            return args.Children();
+        }
+    }
+    return {};
+}
+
+bool CheckRowUdfArguments(TStringBuf name, TConstArrayRef<TExprNode::TPtr> args) {
+    if (name == "DateTime2.Parse" || name == "DateTime2.Parse64") {
+        return args.size() == 1 && HasStatelessDateTimeFormat(*args.front());
+    }
+    if (name.StartsWith("Roaring.")) {
+        // The optional third parameter mutates the left bitmap when true.
+        return args.size() == 2 || (args.size() == 3 && IsFalseOrNull(*args[2]));
+    }
+    if (name == "Url.BuildQueryString" && !args.empty()) {
+        // The dictionary overload emits iteration order into the resulting string.
+        const auto* type = args.front()->GetTypeAnn().Get();
+        if (!type) {
+            const auto& input = *args.front();
+            return input.IsCallable({"AsList", "AsListMayWarn", "AsListStrict", "List", "EmptyList"})
+                || (input.IsCallable("SqlCall") && input.ChildrenSize() && input.Head().IsAtom("Url.QueryStringToList"));
+        }
+        type = RemoveOptionalType(type);
+        return type && (type->GetKind() == ETypeAnnotationKind::List || type->GetKind() == ETypeAnnotationKind::EmptyList);
+    }
+    return false;
+}
+
 } // namespace
 
-bool TRowUdfResolver::HasTrustedBinding(TStringBuf name, TStringBuf module, TStringBuf function) const {
+TStringBuf GetUdfName(const TExprNode& node) {
+    return node.ChildrenSize() && node.Head().IsAtom() ? node.Head().Content() : TStringBuf("<unknown>");
+}
+
+bool TRowUdfChecks::HasTrustedBinding(TStringBuf name, TStringBuf module, TStringBuf function) {
     if (!Types->UdfResolver || Types->UdfModules.contains(module)) {
         return false;
     }
@@ -232,7 +268,7 @@ bool TRowUdfResolver::HasTrustedBinding(TStringBuf name, TStringBuf module, TStr
     return it->second;
 }
 
-ERowUdfDeterminism TRowUdfResolver::Classify(const TExprNode& node) const {
+ERowUdfDeterminism TRowUdfChecks::Classify(const TExprNode& node) {
     if (!Types || !Registry || !node.IsCallable({"SqlCall", "Udf"}) || !node.ChildrenSize() || !node.Head().IsAtom()) {
         return EContract::Unknown;
     }
@@ -260,26 +296,70 @@ ERowUdfDeterminism TRowUdfResolver::Classify(const TExprNode& node) const {
     return contract;
 }
 
-bool CheckRowUdfArguments(TStringBuf name, TConstArrayRef<TExprNode::TPtr> args) {
-    if (name == "DateTime2.Parse" || name == "DateTime2.Parse64") {
-        return args.size() == 1 && HasStatelessDateTimeFormat(*args.front());
+bool TRowUdfChecks::AcceptsSourceCall(const TExprNode& call, bool canDefer) {
+    switch (Classify(call)) {
+        case EContract::Unknown:
+            return false;
+        case EContract::Deterministic:
+            return true;
+        case EContract::NeedsArguments:
+            break;
     }
-    if (name.StartsWith("Roaring.")) {
-        // The optional third parameter mutates the left bitmap when true.
-        return args.size() == 2 || (args.size() == 3 && IsFalseOrNull(*args[2]));
+    if (!call.IsCallable("SqlCall")) {
+        return false;
     }
-    if (name == "Url.BuildQueryString" && !args.empty()) {
-        // The dictionary overload emits iteration order into the resulting string.
-        const auto* type = args.front()->GetTypeAnn().Get();
-        if (!type) {
-            const auto& input = *args.front();
-            return input.IsCallable({"AsList", "AsListMayWarn", "AsListStrict", "List", "EmptyList"})
-                || (input.IsCallable("SqlCall") && input.ChildrenSize() && input.Head().IsAtom("Url.QueryStringToList"));
+    const auto name = GetUdfName(call);
+    const auto args = GetSqlCallArguments(call);
+    if (CheckRowUdfArguments(name, args)) {
+        return true;
+    }
+    return canDefer && name == "Url.BuildQueryString" && !args.empty() && !args.front()->GetTypeAnn() && Defer(call);
+}
+
+bool TRowUdfChecks::AcceptsApplication(const TExprNode& callee, const TExprNode& application) {
+    if (Classify(callee) != EContract::NeedsArguments) {
+        // The resolved traversal checks the Udf node itself for an unknown contract.
+        return true;
+    }
+    if (application.IsCallable("NamedApply")) {
+        const bool hasOnlyPositionalArgs = application.ChildrenSize() == 3 && application.Child(1)->IsList()
+            && application.Child(2)->IsCallable("AsStruct") && !application.Child(2)->ChildrenSize();
+        if (!hasOnlyPositionalArgs) {
+            return false;
         }
-        type = RemoveOptionalType(type);
-        return type && (type->GetKind() == ETypeAnnotationKind::List || type->GetKind() == ETypeAnnotationKind::EmptyList);
+
+        const auto positionalArgs = application.Child(1)->Children();
+        return CheckRowUdfArguments(GetUdfName(callee), positionalArgs);
     }
-    return false;
+
+    return CheckRowUdfArguments(GetUdfName(callee), application.Children().Slice(1));
+}
+
+bool TRowUdfChecks::Defer(const TExprNode& call) {
+    if (PendingNames.contains(call.Child(0))) {
+        return true;
+    }
+    // Expansion can copy a call, but preserves its name atom. Only use an atom
+    // owned by a single source call as evidence for that particular overload.
+    if (!call.Head().Unique()) {
+        return false;
+    }
+    PendingNames.emplace(call.Child(0), call.HeadPtr());
+    return true;
+}
+
+void TRowUdfChecks::CheckDeferredArguments(const TExprNode& call) {
+    if (PendingNames.empty() || !call.IsCallable("SqlCall") || !call.ChildrenSize()) {
+        return;
+    }
+    const auto it = PendingNames.find(call.Child(0));
+    if (it != PendingNames.end() && CheckRowUdfArguments(GetUdfName(call), GetSqlCallArguments(call))) {
+        PendingNames.erase(it);
+    }
+}
+
+const TExprNode* TRowUdfChecks::FirstUncheckedName() const {
+    return PendingNames.empty() ? nullptr : PendingNames.begin()->first;
 }
 
 } // namespace NYql

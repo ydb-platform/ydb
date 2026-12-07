@@ -14,31 +14,39 @@ namespace NYql {
 
 struct TTypeAnnotationContext;
 
+// Some static UDFs are repeatable only for particular arguments or overloads.
 enum class ERowUdfDeterminism {
     Unknown,
     Deterministic,
     NeedsArguments,
 };
 
-// Keep binding checks for one validation only. Configuration and argument checks remain per call.
-class TRowUdfResolver {
+// Per-column UDF checks share verified bindings and track overloads until argument types are known.
+class TRowUdfChecks {
 public:
-    TRowUdfResolver(const TTypeAnnotationContext* types = nullptr,
+    TRowUdfChecks(const TTypeAnnotationContext* types = nullptr,
         const NKikimr::NMiniKQL::IFunctionRegistry* registry = nullptr)
         : Types(types)
         , Registry(registry)
     {}
 
-    ERowUdfDeterminism Classify(const TExprNode& node) const;
+    ERowUdfDeterminism Classify(const TExprNode& node);
+    bool AcceptsSourceCall(const TExprNode& call, bool canDefer);
+    bool AcceptsApplication(const TExprNode& callee, const TExprNode& application);
+
+    const TExprNode* FirstUncheckedName() const;
+    void CheckDeferredArguments(const TExprNode& call);
 
 private:
-    bool HasTrustedBinding(TStringBuf name, TStringBuf module, TStringBuf function) const;
+    bool HasTrustedBinding(TStringBuf name, TStringBuf module, TStringBuf function);
+    bool Defer(const TExprNode& call);
 
     const TTypeAnnotationContext* Types;
     const NKikimr::NMiniKQL::IFunctionRegistry* Registry;
-    mutable THashMap<TString, bool> TrustedBindings;
+    THashMap<TString, bool> TrustedBindings;
+    TNodeOnNodeOwnedMap PendingNames;
 };
 
-bool CheckRowUdfArguments(TStringBuf name, TConstArrayRef<TExprNode::TPtr> args);
+TStringBuf GetUdfName(const TExprNode& node);
 
 } // namespace NYql

@@ -469,6 +469,19 @@ Y_UNIT_TEST_SUITE(ExportTest) {
         }
     }
 
+    Y_UNIT_TEST_F(RejectEmptyExcludePattern, TExportFixture) {
+        const TList<TString> cases[] = {{"--exclude", ""}, {"--exclude="}};
+        for (bool nfs : {false, true}) {
+            for (const auto& options : cases) {
+                Service<TExportImpl>().ExpectNoExportCall();
+                ExpectFail();
+                TString error;
+                RunCli(ExportArgs(options, "tenant", nfs), {}, {}, &error);
+                UNIT_ASSERT_STRING_CONTAINS(error, "--exclude requires a non-empty pattern");
+            }
+        }
+    }
+
     Y_UNIT_TEST_F(ExcludedNfsItemsDoNotStartExport, TExportFixture) {
         Service<TSchemeImpl>().ExpectListDirectory(GetDatabase())
             .ExpectChild(GetDatabase(), "skip", Ydb::Scheme::Entry::TABLE);

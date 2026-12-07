@@ -283,6 +283,9 @@ void TCommandExportBase::Config(TConfig& config) {
 
     config.Opts->AddLongOption("exclude", "Pattern (PCRE) for paths excluded from export operation")
         .RequiredArgument("STRING").Handler([this](const TString& arg) {
+            if (arg.empty()) {
+                throw TMisuseException() << "--exclude requires a non-empty pattern";
+            }
             ExclusionPatterns.emplace_back(TRegExMatch(arg));
         });
 

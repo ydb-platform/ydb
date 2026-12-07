@@ -6,7 +6,8 @@ option java_package = "com.yandex.ydb.database_management.v1";
 import "ydb/public/api/protos/draft/ydb_database_management.proto";
 
 service DatabaseManagementService {
-    // Enable database_management on each target gRPC listener and call it directly with x-ydb-database.
+    // Add database_management to services_enabled on each target gRPC listener.
+    // Call each listener directly with x-ydb-database. A nonzero cancel_after returns UNSUPPORTED.
     // ListEndpoints can wait on a matching hash when enable_discovery_long_polling and
     // enable_subscriptions_in_discovery are enabled. This call releases those polls on the receiving node.
     // SUCCESS acknowledges the local reset, including when there are no pending polls.

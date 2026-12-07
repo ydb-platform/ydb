@@ -27,6 +27,7 @@ public:
     using TBase::TBase;
 
     void Bootstrap(const TActorContext& ctx) {
+        StartedAt = ctx.Monotonic();
         TBase::Bootstrap(ctx);
         const auto& token = Request_->GetInternalToken();
         // DefaultUserSIDs may have supplied a token for an anonymous request.
@@ -39,6 +40,11 @@ public:
             return Reply(StatusIds::BAD_REQUEST);
         }
         Request_->AddAuditLogPart("target_database", database);
+        const auto& cancelAfter = GetProtoRequest()->operation_params().cancel_after();
+        if (cancelAfter.seconds() || cancelAfter.nanos()) {
+            return Reply(StatusIds::UNSUPPORTED, "TriggerRediscovery does not support cancel_after",
+                NKikimrIssues::TIssuesIds::DEFAULT_ERROR, ctx);
+        }
         auto describe = MakeHolder<TEvTxUserProxy::TEvNavigate>();
         describe->Record.SetDatabaseName(database);
         describe->Record.MutableDescribePath()->SetPath(database);
@@ -82,7 +88,9 @@ private:
         if (!clusterAdmin && !IsDatabaseAdministrator(token, desc.GetSelf().GetOwner())) {
             return Reply(StatusIds::UNAUTHORIZED);
         }
-        if (Request_->IsClientLost() || Request_->GetDeadline() <= TActivationContext::Now()) {
+        const auto elapsed = TActivationContext::Monotonic() - StartedAt;
+        if (Request_->IsClientLost() || Request_->GetDeadline() <= TActivationContext::Now()
+                || (GetOperationTimeout() && elapsed >= GetOperationTimeout())) {
             return Reply(StatusIds::TIMEOUT);
         }
 
@@ -106,6 +114,7 @@ private:
         Reply(TriggerSent ? StatusIds::UNDETERMINED : StatusIds::UNAVAILABLE);
     }
 
+    TMonotonic StartedAt;
     bool TriggerSent = false;
 };
 

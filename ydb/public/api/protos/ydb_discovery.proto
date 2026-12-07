@@ -15,7 +15,8 @@ message ListEndpointsRequest {
     // A server supporting long polling may wait on a matching hash until the gRPC deadline.
     // An empty or stale hash requests the current snapshot immediately.
     // Before the first endpoint is published, retry an initial UNAVAILABLE without a hash.
-    // After ABORTED, send the next request to the configured discovery address with snapshot_hash unset.
+    // When ListEndpointsResponse.operation.status is Ydb.StatusIds.ABORTED, retry at the configured
+    // discovery address with snapshot_hash unset.
     // Clients choose when to retry. After repeated aborts the C++ SDK may wait for its periodic refresh
     // (about one minute by default).
     bytes snapshot_hash = 3;

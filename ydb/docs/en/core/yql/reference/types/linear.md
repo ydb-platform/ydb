@@ -23,7 +23,7 @@ Functions that accept or return linear types are divided into three classes:
 * If the linear type is contained in both the arguments and the result, it is a transforming function;
 * If a linear type is contained in the arguments but not in the result, it is an consuming function.
 
-A generating function must accept a dependent expression in at least one argument, since multiple independent values ​​of linear types can be constructed from the input arguments.
+A dependency argument of a generating function ties creation of the linear value to a particular evaluation, allowing repeated evaluations to create independent values.
 It is recommended to create and consume linear types within the [`Block`](../builtins/basic.md#block) function, which allows an anonymous dependent expression to be passed as a `lambda` argument.
 
 ## Rules for checking static linear types `Linear<T>`

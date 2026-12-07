@@ -1,7 +1,7 @@
 # SimplePg
 
 The SimplePg module provides access to some functions from the PostgreSQL codebase, with input and output arguments adapted to [primitive types](../../types/primitive.md).
-By default, these functions require the module name to be specified as `SimplePg::foo`, but by adding [PRAGMA `SimplePg`](../../syntax/pragma.md#simplepg), they can be used in the global scope as `foo` (which guarantees that they will override the built-in YQL function, if any).
+By default, these functions require the module name to be specified as `SimplePg::foo`, but by adding [PRAGMA `SimplePg`](../../syntax/pragma.md#simplepg), they can be used in the global scope as `foo` (which guarantees that they will override the built-in YQL function, if any). With this pragma enabled, supported function names resolve to `SimplePg` even with an explicit namespace; for example, `Math::Round` calls `SimplePg::round`.
 
 Many of the functions in this module have equivalents among other YQL functions with better performance.
 
@@ -97,7 +97,7 @@ Arguments:
 * Component, possible [values](https://www.postgresql.org/docs/16/functions-datetime.html#FUNCTIONS-DATETIME-EXTRACT);
 * Timestamp or interval.
 
-Extracts the specified component from a timestamp or interval.
+Extracts the specified component from a timestamp or interval. Permitted components depend on the second argument type. Timestamps are converted to PostgreSQL `timestamp without time zone`, so `timezone`, `timezone_hour`, and `timezone_minute` are not supported for them.
 Original [documentation](https://www.postgresql.org/docs/16/functions-datetime.html).
 See also [DateTime::Get...](datetime.md#get).
 

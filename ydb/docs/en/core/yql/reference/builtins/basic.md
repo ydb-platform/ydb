@@ -1077,6 +1077,8 @@ A side effect is not:
 
 The optimizer should not remove the evaluation of such an expression, and generally should not change the number of its evaluations, if it depends, for example, on each row of a table.
 
+In Table Service, the `mode` argument must be a string literal. Query Service also accepts an expression evaluable during query compilation. A non-literal argument uses `EvaluateAtom`, which Table Service does not support even when the expression is constant.
+
 Possible values ​​of mode:
 
 * `General` - all kinds of side effects are allowed, common subexpression removal is not possible;

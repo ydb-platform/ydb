@@ -454,7 +454,8 @@ $yson = @@{
 }@@y;
 
 SELECT ListFlatMap(Yson::Iterate($yson), ($x)->(
-IF(Yson::IsDict($x.PreValue) and not Yson::Contains($x.PreValue,'children'), Yson::LookupString($x.PreValue, 'name')))); -- [bar]
+-- In this example, name values must be strings.
+IF(Yson::IsDict($x.PreValue) and not DictHasItems(Yson::Attributes($x.PreValue)) and not Yson::Contains($x.PreValue,'children'), Yson::LookupString($x.PreValue, 'name')))); -- [bar]
 ```
 
 ## Yson::As... and Yson::TryAs... {#ysonas}
@@ -502,7 +503,7 @@ Yson::MutCreate() -> Linear<Resource<Yson2.MutNode>>
 Available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#yson-module).
 Creates a new empty tree with a single node in the `Invalid` state - with an undefined type (the value of this node can be changed, for example, using the [`MutUpsert`](#mutupsert) function). This sets the current node to the root of the tree.
 
-Because this function creates an instance of a linear type, it must be used with dependent nodes specified using the [`Udf`](../../builtins/basic.md#udf) function.
+To tie creation of the mutable tree to a particular evaluation, specify a dependency through [`Udf`](../../builtins/basic.md#udf), for example `$arg AS Depends` inside `Block`. This is especially important when repeated evaluations need independent tree instances.
 
 ### Examples
 
@@ -532,7 +533,7 @@ Yson::Mutate(Resource<Yson2.Node>) -> Linear<Resource<Yson2.MutNode>>
 Available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#yson-module).
 Creates a mutable Yson tree from an immutable one. This sets the current node to the root of the tree.
 
-Because this function creates an instance of a linear type, it must be used with dependent nodes specified using the [`Udf`](../../builtins/basic.md#udf) function.
+To tie creation of the mutable tree to a particular evaluation, specify a dependency through [`Udf`](../../builtins/basic.md#udf), for example `$arg AS Depends` inside `Block`. This is especially important when repeated evaluations need independent tree instances.
 
 ### Examples
 
@@ -584,6 +585,8 @@ Yson::MutUpsert(Linear<Resource<Yson2.MutNode>>, Resource<Yson2.Node>) -> Linear
 
 Available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#yson-module).
 Replaces the current node in the Yson tree being modified with the specified Yson subtree.
+
+In this version, container attributes saved when descending to a child remain after value replacement. For example, descending to `b` in `<a=1>{b=2}`, rewinding, and replacing the root with `3` produces `<a=1>3`. Replacing the root before descending produces `3`. This also applies to value replacement by [`MutInsert`](#mutinsert) and [`MutUpdate`](#mutupdate). Do not rely on these functions to remove attributes.
 
 ### Examples
 
@@ -716,6 +719,8 @@ For an empty list, `first` and `last` describe the position beyond the end of th
 The `MutDown` function is not allowed to create new keys in dictionaries. It can only use the `=` modifier for lists. It generates an error if moving the current node is not possible. The `MutTryDown` function returns `false` in the second element of the tuple, for example, if the key or index is missing or the current node is in the `Invalid` or `Deleted` state. It does not suppress all errors: an empty location, an invalid list index, or a mismatch between the original node type and the location type may cause the query to fail.
 If the current node has the `Invalid` or `Deleted` state, the `MutDownOrCreate` function first creates it as an empty list or dictionary, depending on the location type.
 For `MutDownOrCreate`, use a location that matches the current node type: a key for a dictionary, or an index with a modifier for a list. `MutDown` raises an error when the node type does not match the location type.
+
+In this version, `MutDownOrCreate` does not report a list index outside the allowed range and does not move the current position. If the current node was `Invalid` or `Deleted`, it may still be initialized as an empty list. The `=` modifier selects existing elements only: `=2` in `[1;2]` does not move the position, so a subsequent `MutUpsert` replaces the whole current list. Use `>last` to append an element.
 
 ### Examples
 

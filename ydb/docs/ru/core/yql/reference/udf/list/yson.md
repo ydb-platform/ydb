@@ -457,7 +457,8 @@ $yson = @@{
 }@@y;
 
 SELECT ListFlatMap(Yson::Iterate($yson), ($x)->(
-    IF(Yson::IsDict($x.PreValue) and not Yson::Contains($x.PreValue,'children'), Yson::LookupString($x.PreValue, 'name')))); -- [bar]
+    -- В примере значения name должны иметь строковый тип.
+    IF(Yson::IsDict($x.PreValue) and not DictHasItems(Yson::Attributes($x.PreValue)) and not Yson::Contains($x.PreValue,'children'), Yson::LookupString($x.PreValue, 'name')))); -- [bar]
 ```
 
 ## Yson::As... и Yson::TryAs... {#ysonas}
@@ -505,7 +506,7 @@ Yson::MutCreate() -> Linear<Resource<Yson2.MutNode>>
 Доступна начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#yson-module).
 Создает новое пустое дерево с единственным узлом в `Invalid` состоянии - с неопределенным типом (значение этого узла можно поменять, например, через функцию [`MutUpsert`](#mutupsert)). При этом текущий узел выставляется на корень дерева.
 
-Т.к. эта функция создает экземпляр linear типа, то она должна использоваться с указанием зависимых узлов через функцию [`Udf`](../../builtins/basic.md#udf).
+Чтобы связать создание изменяемого дерева с конкретным вычислением, задайте зависимость через [`Udf`](../../builtins/basic.md#udf), например `$arg AS Depends` внутри `Block`. Это особенно важно, когда повторным вычислениям нужны независимые экземпляры дерева.
 
 ### Примеры
 
@@ -535,7 +536,7 @@ Yson::Mutate(Resource<Yson2.Node>) -> Linear<Resource<Yson2.MutNode>>
 Доступна начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#yson-module).
 Создает изменяемое Yson дерево из неизменяемого. При этом текущий узел выставляется на корень дерева.
 
-Т.к. эта функция создает экземпляр linear типа, то она должна использоваться с указанием зависимых узлов через функцию [`Udf`](../../builtins/basic.md#udf).
+Чтобы связать создание изменяемого дерева с конкретным вычислением, задайте зависимость через [`Udf`](../../builtins/basic.md#udf), например `$arg AS Depends` внутри `Block`. Это особенно важно, когда повторным вычислениям нужны независимые экземпляры дерева.
 
 ### Примеры
 
@@ -588,6 +589,8 @@ Yson::MutUpsert(Linear<Resource<Yson2.MutNode>>, Resource<Yson2.Node>) -> Linear
 
 Доступна начиная с версии [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/ru/changelog/2025.05.md#yson-module).
 Заменяет текущий узел в изменяемом Yson дереве на заданное Yson поддерево.
+
+В этой версии атрибуты контейнера, сохранённые при спуске к дочернему узлу, остаются после замены значения. Например, спуск к `b` в `<a=1>{b=2}`, возврат к корню и замена корня на `3` дают `<a=1>3`. Замена корня до спуска даёт `3`. Это также относится к замене значения через [`MutInsert`](#mutinsert) и [`MutUpdate`](#mutupdate). Не рассчитывайте на удаление атрибутов этими функциями.
 
 ### Примеры
 
@@ -721,6 +724,8 @@ Yson::MutTryDown(Linear<Resource<Yson2.MutNode>>,location:String) -> Tuple<Linea
 Функция `MutTryDown` возвращает `false` во втором элементе кортежа, например, если ключ или индекс отсутствует либо текущий узел находится в состоянии `Invalid` или `Deleted`. Она не подавляет все ошибки: пустой location, некорректный индекс списка или несовпадение типа исходного узла и вида location могут завершить запрос ошибкой.
 Если текущий узел имеет состояние `Invalid` или `Deleted`, то функция `MutDownOrCreate` сначала создает его в виде пустого списка или словаря, в зависимости от вида location.
 Для `MutDownOrCreate` используйте location, соответствующий типу текущего узла: ключ для словаря, индекс с модификатором для списка. `MutDown` выдаёт ошибку при несовпадении типа узла и вида location.
+
+В этой версии `MutDownOrCreate` не сообщает об индексе списка за допустимыми границами и не перемещает текущую позицию. Если текущий узел был `Invalid` или `Deleted`, он при этом может быть инициализирован пустым списком. Модификатор `=` выбирает только существующий элемент: `=2` в `[1;2]` не перемещает позицию, поэтому следующий `MutUpsert` заменяет весь текущий список. Для добавления элемента используйте `>last`.
 
 ### Примеры
 

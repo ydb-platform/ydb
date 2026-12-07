@@ -539,6 +539,7 @@ Specifics:
 * The end is not included, i.e. `ListFromRange(1,3) == AsList(1,2)`.
 * The type for the resulting elements is selected as the broadest from the argument types. For example, `ListFromRange(1, 2, 0.5)` results in a `Double` list.
 * `Decimal` ranges are supported starting from language version [YQL 2026.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2026.02.md).
+* For `Decimal(p,p)`, provide the step explicitly: the default value `1` cannot be represented by this type, and omitting the step causes a compilation error.
 * If the start and the end is one of the date representing type, the step has to be `Interval`.
 * The list is "lazy", but if it's used incorrectly, it can still consume a lot of RAM.
 * If the step is positive and the end is less than or equal to the start, the result list is empty.

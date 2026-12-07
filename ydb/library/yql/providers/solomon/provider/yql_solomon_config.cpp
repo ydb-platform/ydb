@@ -1,6 +1,7 @@
 #include "yql_solomon_config.h"
 
 #include <ydb/library/yql/providers/solomon/common/constants.h>
+#include <ydb/library/yql/providers/solomon/common/util.h>
 
 #include <yql/essentials/providers/common/provider/yql_provider_names.h>
 
@@ -31,6 +32,10 @@ TSolomonConfiguration::TSolomonConfiguration(bool strictConfigValidation)
     REGISTER_SETTING(*this, PoisonTimeoutSec);
     REGISTER_SETTING(*this, RoundRobinStageTimeoutMs);
     REGISTER_SETTING(*this, LabelsListingLimit);
+    REGISTER_SETTING(*this, WriteMetricNameLabel).Validator([](const TSolomonSettings&, const TString&, const TString& value) {
+        Y_ENSURE(NSo::IsValidMetricNameLabel(value),
+            "solomon.WriteMetricNameLabel must contain 1 to 50 ASCII letters, digits or -_./ and must not be project, cluster or service");
+    });
     REGISTER_SETTING(*this, WriteMaxRequestsInflight).Lower(1);
     REGISTER_SETTING(*this, WriteMaxPointsPerRequest).Lower(1).Upper(NSo::NConstants::MaxWritePointsPerRequest);
 }

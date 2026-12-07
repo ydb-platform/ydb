@@ -1095,6 +1095,7 @@ void CheckConfirmPublishesRequestedCommitOffsetLag() {
     settings
         .ConsumerName("TestConsumer")
         .AppendTopics(TTopicReadSettings("TestTopic"))
+        .RetryPolicy(IRetryPolicy::GetNoRetryPolicy())
         .DecompressionExecutor(CreateSyncExecutor())
         .Counters(MakeIntrusive<TReaderCounters>(MakeIntrusive<::NMonitoring::TDynamicCounters>()));
     settings.EventHandlers_.HandlersExecutor(CreateSyncExecutor());

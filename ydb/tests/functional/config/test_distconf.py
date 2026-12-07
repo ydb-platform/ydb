@@ -310,6 +310,12 @@ class TestKiKiMRDistConfBasic(DistConfKiKiMRTest):
         assert_that(replace_config_response.operation.status == StatusIds.INTERNAL_ERROR)
 
 
+class TestKiKiMRDistConfBlock82(DistConfKiKiMRTest):
+    erasure = Erasure.BLOCK_8_2
+    nodes_count = 12
+    test_cluster_is_operational_with_distconf = TestKiKiMRDistConfBasic.test_cluster_is_operational_with_distconf
+
+
 class TestDistConfBootstrapValidation:
 
     def test_bootstrap_selector_validation(self):

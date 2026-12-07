@@ -32,13 +32,17 @@ using namespace NNodeWhiteboard;
 #endif
 
 Y_UNIT_TEST_SUITE(THealthCheckTest) {
-    Ydb::Monitoring::SelfCheckResult BasicTest(IEventBase* ev) {
+    Ydb::Monitoring::SelfCheckResult BasicTest(IEventBase* ev,
+            std::optional<TSchemeCacheNavigate::EStatus> navigateError = std::nullopt) {
         TPortManager tp;
         ui16 port = tp.GetPort(2134);
         ui16 grpcPort = tp.GetPort(2135);
 
         auto settings = TServerSettings(port);
         settings.SetDomainName("Root");
+        if (navigateError) {
+            settings.SetUseRealThreads(false);
+        }
         TServer server(settings);
         server.EnableGRpc(grpcPort);
 
@@ -50,6 +54,15 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         TActorId sender = runtime->AllocateEdgeActor();
         TAutoPtr<IEventHandle> handle;
 
+        auto observer = runtime->AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySetResult>([navigateError](auto&& response) {
+            if (navigateError) {
+                for (auto& entry : response->Get()->Request->ResultSet) {
+                    if (CanonizePath(entry.Path) == "/Root/this/db/does/not/exist") {
+                        entry.Status = *navigateError;
+                    }
+                }
+            }
+        });
         runtime->Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, ev, 0));
         NHealthCheck::TEvSelfCheckResult* result = runtime->GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle);
 
@@ -71,7 +84,25 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         ev->Database = "/Root/this/db/does/not/exist";
         auto result = BasicTest(ev.release());
         Cerr << result.ShortDebugString() << Endl;
-        UNIT_ASSERT_VALUES_EQUAL(result.issue_log().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result.issue_log_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result.self_check_result(), Ydb::Monitoring::SelfCheck_Result::SelfCheck_Result_UNSPECIFIED);
+        UNIT_ASSERT_VALUES_EQUAL(result.issue_log(0).status(), Ydb::Monitoring::StatusFlag::GREY);
+        UNIT_ASSERT_VALUES_EQUAL(result.issue_log(0).message(), "Database does not exist");
+    }
+
+    Y_UNIT_TEST(DatabaseSchemeCacheNavigateFails) {
+        auto ev = std::make_unique<NHealthCheck::TEvSelfCheckRequest>();
+        ev->Database = "/Root/this/db/does/not/exist";
+        ev->Request.set_return_verbose_status(true);
+        const auto result = BasicTest(ev.release(), TSchemeCacheNavigate::EStatus::LookupError);
+        UNIT_ASSERT_VALUES_EQUAL(result.self_check_result(), Ydb::Monitoring::SelfCheck::EMERGENCY);
+        UNIT_ASSERT_VALUES_EQUAL(result.database_status_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result.database_status(0).overall(), Ydb::Monitoring::StatusFlag::RED);
+        const auto issue = std::find_if(result.issue_log().begin(), result.issue_log().end(), [](const auto& issue) {
+            return issue.message() == "SchemeCache could not navigate the requested database: LookupError";
+        });
+        UNIT_ASSERT(issue != result.issue_log().end());
+        UNIT_ASSERT_VALUES_EQUAL(issue->status(), Ydb::Monitoring::StatusFlag::RED);
     }
 
     const int GROUP_START_ID = 0x80000000;

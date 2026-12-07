@@ -212,9 +212,10 @@ void ExpectDuplicateName(IReadSession& reader) {
 }
 
 std::string ReadAndCommit(IReadSession& reader, std::uint64_t messageCount) {
+    const TInstant deadline = TDuration::Seconds(60).ToDeadLine();
     std::string topicPath;
     for (;;) {
-        reader.WaitEvent().Wait();
+        UNIT_ASSERT_C(reader.WaitEvent().Wait(deadline), "Timed out reading and committing messages");
         auto event = reader.GetEvent(false);
         if (!event) {
             continue;
@@ -844,6 +845,7 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         auto transaction = beginResult.GetTransaction();
         TTransactionBase& tx = transaction;
 
+        UNIT_ASSERT_C(reader->WaitEvent().Wait(TDuration::Seconds(60)), "Timed out waiting for data");
         const auto events = reader->GetEvents(TReadSessionGetEventSettings().Block(true).Tx(tx));
         UNIT_ASSERT(!events.empty());
         for (const auto& event : events) {

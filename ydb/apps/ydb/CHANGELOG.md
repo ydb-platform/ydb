@@ -1,6 +1,8 @@
 
 * Added `ydb admin database data-read-only` and `ydb admin database data-read-write` commands to enable data-read-only mode, wait for outstanding updates and CDC delivery to topics, and resume database modifications. Both commands wait for completion and support a client `--timeout`.
 
+* `ydb scheme describe` shows the schema sync section of an asynchronous replication: last round, object count, objects that are not active with their kind (table or topic) and paths that are not replicated.
+
 * Include external data sources when expanding objects for `export s3`, `export nfs`, and `import s3`.
 
 ## 2.36.0 ##

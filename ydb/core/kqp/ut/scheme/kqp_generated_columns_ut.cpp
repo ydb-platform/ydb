@@ -182,6 +182,8 @@ void CheckGeneratedColumnPersisted(const std::string& createTable, bool expectSt
         UNIT_ASSERT_VALUES_EQUAL(generated.GetStored(), expectStored);
 
         UNIT_ASSERT_VALUES_EQUAL(generated.GetExprText(), "k + 1");
+        UNIT_ASSERT(generated.HasExprTextVersion());
+        UNIT_ASSERT_VALUES_EQUAL(generated.GetExprTextVersion(), 1u);
 
         Cout << "EXPR:" << Endl << generated.GetExprText() << Endl;
 

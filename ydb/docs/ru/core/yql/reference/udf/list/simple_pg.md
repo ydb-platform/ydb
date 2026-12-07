@@ -218,6 +218,6 @@ SELECT round(1234.56, -1); -- 1230
 Сравнение с `Math::Round` при выключенной прагме:
 
 ```yql
-PRAGMA SimplePg = "false";
+PRAGMA DisableSimplePg;
 SELECT SimplePg::round(-2.5) AS pg_round, Math::Round(-2.5) AS math_round; -- -3, -2
 ```

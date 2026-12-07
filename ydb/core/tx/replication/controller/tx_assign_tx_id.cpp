@@ -80,7 +80,8 @@ public:
         }
 
         NIceDb::TNiceDb db(txc.DB);
-        const auto assignment = Self->GlobalWriteTxs.AssignTableWriteTxs(Self->PendingTxId, Self->IndexBuilds);
+        const auto assignment = Self->GlobalWriteTxs.AssignTableWriteTxs(
+            Self->PendingTxId, Self->IndexBuilds, Self->CommittingTxId);
         Self->SaveGlobalWriteTxs(db);
         Reply(assignment.PendingWriteTxIds);
 

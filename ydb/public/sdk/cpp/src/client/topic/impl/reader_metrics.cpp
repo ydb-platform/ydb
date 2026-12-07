@@ -133,7 +133,7 @@ void TReaderMetrics::Export() {
     }
     ExportCounter(ReceivedBytes, Labels, NObs::MetricName::kTopicReaderReceivedBytes,
         NObs::MetricDescription::kTopicReaderReceivedBytes, NObs::MetricUnit::kBytes);
-    for (auto* error : CopySessionErrors()) {
+    for (auto* error : CopySessionErrors(/* pendingOnly */ true)) {
         const auto& [decision, status] = error->first;
         ExportCounter(error->second, SessionErrorLabels(decision, status), NObs::MetricName::kTopicReaderSessionErrors,
             NObs::MetricDescription::kTopicReaderSessionErrors, NObs::MetricUnit::kError);
@@ -173,7 +173,7 @@ void TReaderMetrics::Release() {
         }
     }
     ReceivedBytes.Instrument.reset();
-    for (auto* error : CopySessionErrors()) {
+    for (auto* error : CopySessionErrors(/* pendingOnly */ false)) {
         error->second.Instrument.reset();
     }
 }
@@ -188,12 +188,13 @@ std::vector<std::shared_ptr<TReaderMetrics::TTopic>> TReaderMetrics::CopyTopics(
     return topics;
 }
 
-std::vector<TReaderMetrics::TSessionErrors::value_type*> TReaderMetrics::CopySessionErrors() {
+std::vector<TReaderMetrics::TSessionErrors::value_type*> TReaderMetrics::CopySessionErrors(bool pendingOnly) {
     std::vector<TSessionErrors::value_type*> errors;
     std::lock_guard guard(SessionErrorsLock);
-    errors.reserve(SessionErrors.size());
     for (auto& error : SessionErrors) {
-        errors.push_back(&error);
+        if (!pendingOnly || error.second.Pending.load(std::memory_order_relaxed)) {
+            errors.push_back(&error);
+        }
     }
     return errors;
 }

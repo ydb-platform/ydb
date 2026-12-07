@@ -303,6 +303,32 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         UNIT_ASSERT_VALUES_EQUAL(stop->Get(), 1);
     }
 
+    Y_UNIT_TEST(ExportPassVisitsOnlySessionErrorsWithNewValues) {
+        auto registry = std::make_shared<TFakeMetricRegistry>();
+        const NMetrics::TLabels labels{{"reader.name", "reader"}};
+        TReaderMetrics metrics(registry, labels);
+        auto transportLabels = labels;
+        transportLabels.insert({{"retry_decision", "retry"}, {"status_code", "TRANSPORT_UNAVAILABLE"},
+            {"error.type", "transport_error"}});
+        auto overloadedLabels = labels;
+        overloadedLabels.insert({{"retry_decision", "retry"}, {"status_code", "OVERLOADED"}, {"error.type", "ydb_error"}});
+
+        metrics.RecordSessionError(ESessionErrorRetryDecision::Retry, EStatus::TRANSPORT_UNAVAILABLE);
+        metrics.RecordSessionError(ESessionErrorRetryDecision::Retry, EStatus::OVERLOADED);
+        metrics.Export();
+        metrics.RecordSessionError(ESessionErrorRetryDecision::Retry, EStatus::TRANSPORT_UNAVAILABLE);
+        metrics.Export();
+
+        const auto transport = registry->GetCounter(SessionErrorsMetric, transportLabels);
+        const auto overloaded = registry->GetCounter(SessionErrorsMetric, overloadedLabels);
+        UNIT_ASSERT(transport);
+        UNIT_ASSERT(overloaded);
+        UNIT_ASSERT_VALUES_EQUAL(transport->Get(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(transport->AddCalls(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(overloaded->Get(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(overloaded->AddCalls(), 1u);
+    }
+
     Y_UNIT_TEST(UndefinedAndUnrecognizedStatusesShareTheUnknownSeries) {
         auto registry = std::make_shared<TFakeMetricRegistry>();
         TReaderMetrics metrics(registry, {{"reader.name", "reader"}});

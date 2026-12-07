@@ -94,7 +94,7 @@ private:
     void Tick();
     void Release();
     std::vector<std::shared_ptr<TTopic>> CopyTopics();
-    std::vector<TSessionErrors::value_type*> CopySessionErrors();
+    std::vector<TSessionErrors::value_type*> CopySessionErrors(bool pendingOnly);
     NMetrics::TLabels SessionErrorLabels(ESessionErrorRetryDecision decision, EStatus status) const;
     void ExportCounter(TCounter& counter, const NMetrics::TLabels& labels,
         std::string_view name, std::string_view description, std::string_view unit);

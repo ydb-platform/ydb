@@ -1158,8 +1158,8 @@ namespace NKikimr::NBsController {
             }
             if (!group.BridgePileId || !group.BridgeProxyGroupId) {
                 const auto& pool = StoragePools.Get().at(group.StoragePoolId);
+                // A surviving BlobDepot mapping cannot restore a payload lost from its physical channel group.
                 if (const auto* pile = pool.GetBackupPile(BridgeInfo.get()); pile && pool.ProvidesBackupChannels(*pile) &&
-                        NBridge::PileStateTraits(pile->State).RequiresDataQuorum &&
                         !group.Topology->QuorumChecker->CheckFailModelForGroup(dataless)) {
                     throw TExError() << "GroupId# " << group.ID << " backs BlobDepot channels in backup pile '" << pile->Name
                         << "', the change would leave it unable to restore its data from its pile";

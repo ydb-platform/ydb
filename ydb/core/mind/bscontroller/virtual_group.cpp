@@ -1228,20 +1228,17 @@ namespace NKikimr::NBsController {
             const auto* prev = base && base->second->IsBackupPileMember() ? base->second.Get() : nullptr;
             const auto* cur = overlay->second && overlay->second->IsBackupPileMember() ? overlay->second.Get() : nullptr;
             if ((prev || cur) && (!prev || !cur || prev->BridgePileId != cur->BridgePileId ||
-                    prev->BackupDesiredRevision != cur->BackupDesiredRevision || prev->BackupAppliedRevision != cur->BackupAppliedRevision ||
-                    prev->IsBackupPileMemberAwaitingConfig() != cur->IsBackupPileMemberAwaitingConfig())) {
+                    prev->GetBackupPileConfigState() != cur->GetBackupPileConfigState())) {
                 if (prev) {
                     auto it = BackupPileConfigs.find(prev->BridgePileId);
                     Y_ABORT_UNLESS(it != BackupPileConfigs.end());
-                    it->second.Remove(prev->ID, prev->BackupDesiredRevision.GetOrElse(0),
-                        prev->BackupAppliedRevision, prev->IsBackupPileMemberAwaitingConfig());
+                    it->second.Remove(prev->ID, prev->GetBackupPileConfigState());
                     if (it->second.Empty()) {
                         BackupPileConfigs.erase(it);
                     }
                 }
                 if (cur) {
-                    BackupPileConfigs[cur->BridgePileId].Add(cur->ID, cur->BackupDesiredRevision.GetOrElse(0),
-                        cur->BackupAppliedRevision, cur->IsBackupPileMemberAwaitingConfig());
+                    BackupPileConfigs[cur->BridgePileId].Add(cur->ID, cur->GetBackupPileConfigState());
                 }
                 rolloutChanged = true;
             }

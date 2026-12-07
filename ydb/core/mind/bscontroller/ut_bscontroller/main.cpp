@@ -3423,10 +3423,22 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
             request.MutableCommand()->rbegin()->MutableDefineStoragePool()->SetBackupPileName("backup");
         };
         defineBackupPool(1, "channels", 1);
+        request.MutableCommand()->rbegin()->MutableDefineStoragePool()->MutablePDiskFilter(0)
+            ->AddProperty()->MutableLocation()->SetBridgePileName("backup");
         defineBackupPool(2, "unused", 0);
         auto response = env.Invoke(request);
         UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
         env.Runtime->SetEventFilter(previous);
+
+        for (const char* pileName : {"regular", ""}) {
+            request.Clear();
+            defineBackupPool(3, "misplaced", 0);
+            request.MutableCommand()->rbegin()->MutableDefineStoragePool()->MutablePDiskFilter(0)
+                ->AddProperty()->MutableLocation()->SetBridgePileName(pileName);
+            const auto result = env.Invoke(request);
+            UNIT_ASSERT_C(!result.GetSuccess(), result.DebugString());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetErrorDescription(), "PDisk location selects a different pile");
+        }
 
         request.Clear();
         auto* remove = request.AddCommand()->MutableDeleteStoragePool();

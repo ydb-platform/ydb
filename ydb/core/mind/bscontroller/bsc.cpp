@@ -220,8 +220,11 @@ bool TBlobStorageController::TGroupInfo::FillInGroupParameters(NKikimrBlobStorag
             const auto groupId = TGroupId::FromProto(&pile, &NKikimrBridge::TGroupState::TPile::GetGroupId);
             if (TGroupInfo *groupInfo = self->FindGroup(groupId)) {
                 Y_ABORT_UNLESS(groupInfo->BridgePileId);
-                if (!NBridge::PileStateTraits(self->BridgeInfo->GetPile(groupInfo->BridgePileId)->State).AllowsConnection) {
-                    return; // ignore groups from disconnected piles
+                const bool available = groupInfo->IsBackupPileMember()
+                    ? self->CanRunBackupPileSetup(groupInfo->BridgePileId)
+                    : NBridge::PileStateTraits(self->BridgeInfo->GetPile(groupInfo->BridgePileId)->State).AllowsConnection;
+                if (!available) {
+                    return; // a suspended backup cannot provision new members or report their resources
                 }
                 res &= groupId == ID
                     ? FillInOwnGroupParameters(params) // inline pile

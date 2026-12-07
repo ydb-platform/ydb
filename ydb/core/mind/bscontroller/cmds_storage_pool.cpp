@@ -265,15 +265,13 @@ namespace NKikimr::NBsController {
         }
 
         for (const auto &item : cmd.GetPDiskFilter()) {
-            if (backupPileName) {
-                for (const auto& property : item.GetProperty()) {
-                    const auto& location = property.GetLocation();
-                    if (location.HasBridgePileName() && location.GetBridgePileName() != *backupPileName) {
-                        throw TExError() << "PDisk location selects a different pile than BackupPileName";
-                    }
+            auto filter = TStoragePoolInfo::TPDiskFilter::Parse(boxId, storagePoolId, item);
+            if (backupPileName && filter.RequiredLocation) {
+                if (const auto pile = filter.RequiredLocation->GetBridgePileName(); pile && *pile != *backupPileName) {
+                    throw TExError() << "PDisk location selects a different pile than BackupPileName";
                 }
             }
-            storagePool.PDiskFilters.insert(TStoragePoolInfo::TPDiskFilter::Parse(boxId, storagePoolId, item));
+            storagePool.PDiskFilters.insert(std::move(filter));
         }
 
         if (cmd.HasExistingGroups()) {

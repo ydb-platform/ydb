@@ -19,16 +19,24 @@ namespace NKikimr::NBsController {
         size_t AwaitingConfig = 0; // includes group generation changes at the same revision
 
     public:
-        void Add(TGroupId id, ui64 desired, TMaybe<ui64> applied, bool awaitingConfig) {
-            (applied == desired ? Applied : Unapplied).emplace(desired, id);
-            Reconfiguring += applied && *applied != desired;
-            AwaitingConfig += awaitingConfig;
+        struct TMemberState {
+            ui64 Desired;
+            TMaybe<ui64> Applied;
+            bool AwaitingConfig;
+
+            bool operator==(const TMemberState&) const = default;
+        };
+
+        void Add(TGroupId id, const TMemberState& state) {
+            (state.Applied == state.Desired ? Applied : Unapplied).emplace(state.Desired, id);
+            Reconfiguring += state.Applied && *state.Applied != state.Desired;
+            AwaitingConfig += state.AwaitingConfig;
         }
 
-        void Remove(TGroupId id, ui64 desired, TMaybe<ui64> applied, bool awaitingConfig) {
-            (applied == desired ? Applied : Unapplied).erase({desired, id});
-            Reconfiguring -= applied && *applied != desired;
-            AwaitingConfig -= awaitingConfig;
+        void Remove(TGroupId id, const TMemberState& state) {
+            (state.Applied == state.Desired ? Applied : Unapplied).erase({state.Desired, id});
+            Reconfiguring -= state.Applied && *state.Applied != state.Desired;
+            AwaitingConfig -= state.AwaitingConfig;
         }
 
         bool Empty() const {

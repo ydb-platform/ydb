@@ -316,7 +316,7 @@ namespace NKikimr {
 
             void CheckStoragePoolName(const TString& name, bool forBackupPile) const;
 
-            // Protect bridged parts and backup channel groups while their pile participates in data quorum.
+            // Protect bridged parts in data quorum and the physical groups backing BlobDepot channels in any pile state.
             // Dataless includes every VDisk that may lack data after the change.
             void CheckBridgedPartDataRestorable(const TGroupInfo& group,
                 const TBlobStorageGroupInfo::TGroupVDisks& dataless) const;

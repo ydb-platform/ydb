@@ -1028,6 +1028,10 @@ public:
                 NeedAlter.GetOrElse(false));
         }
 
+        TBackupPileConfigs::TMemberState GetBackupPileConfigState() const {
+            return {BackupDesiredRevision.GetOrElse(0), BackupAppliedRevision, IsBackupPileMemberAwaitingConfig()};
+        }
+
         bool IsDecommitted() const {
             return DecommitStatus != NKikimrBlobStorage::TGroupDecommitStatus::NONE;
         }
@@ -2910,8 +2914,7 @@ public:
         for (const auto& [groupId, group] : GroupMap) {
             UpdateGroupStateActor(groupId);
             if (group->IsBackupPileMember()) {
-                BackupPileConfigs[group->BridgePileId].Add(groupId, group->BackupDesiredRevision.GetOrElse(0),
-                    group->BackupAppliedRevision, group->IsBackupPileMemberAwaitingConfig());
+                BackupPileConfigs[group->BridgePileId].Add(groupId, group->GetBackupPileConfigState());
             }
         }
         Loaded = true;

@@ -84,10 +84,15 @@ namespace NKikimr {
                 }
             }
 
+            bool CanAllocatePart(const TBridgeInfo::TPile& pile) const {
+                // Add-pile allocates missing parts itself using the resources checked by its dry run.
+                return pile.State != NKikimrBridge::TClusterState::INACTIVE &&
+                    !State.Self.IsBridgePileBeingRemoved(pile.BridgePileId) && !State.Self.IsBridgePileAwaitingParts(pile.BridgePileId);
+            }
+
             bool CanAllocatePhysicalPart(TBridgePileId pileId) const {
-                const auto* pile = State.BridgeInfo->GetPile(pileId);
-                return pile->Type != NKikimrBridge::BACKUP && pile->State != NKikimrBridge::TClusterState::INACTIVE &&
-                    !State.Self.IsBridgePileBeingRemoved(pileId) && !State.Self.IsBridgePileAwaitingParts(pileId);
+                const auto& pile = *State.BridgeInfo->GetPile(pileId);
+                return pile.Type != NKikimrBridge::BACKUP && CanAllocatePart(pile);
             }
 
             void CheckReserve(ui32 total, ui32 min, ui32 part) {
@@ -220,15 +225,7 @@ namespace NKikimr {
                 }
                 bridgeInfo->ForEachPile([&](TBridgePileId bridgePileId) {
                     NKikimrBridge::TGroupState::TPile *pile = mainGroupState->AddPile();
-                    if (bridgePileId == inlinePileId) {
-                        // the pile has resources for the group, as GetInlinePileIdForNewGroup has checked
-                    } else if (bridgeInfo->GetPile(bridgePileId)->State == NKikimrBridge::TClusterState::INACTIVE ||
-                            State.Self.IsBridgePileBeingRemoved(bridgePileId)) {
-                        pile->SetAbsent(true); // there are no resources in this pile (or they are going away)
-                        return;
-                    } else if (State.Self.IsBridgePileAwaitingParts(bridgePileId)) {
-                        // the addition of the pile places parts of every group lacking them, so this group doesn't
-                        // take the resources the dry run of the addition has counted on
+                    if (bridgePileId != inlinePileId && !CanAllocatePart(*bridgeInfo->GetPile(bridgePileId))) {
                         pile->SetAbsent(true);
                         return;
                     }

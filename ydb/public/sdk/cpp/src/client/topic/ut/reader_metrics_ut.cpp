@@ -25,6 +25,7 @@ namespace NYdb::inline Dev::NTopic::NTests {
 namespace {
 
 using NYdb::NTests::TFakeMetricRegistry;
+using NYdb::NTests::TFakeObservableGaugeRegistry;
 
 constexpr std::string_view ReaderName = "test-reader";
 
@@ -45,35 +46,7 @@ const NMetrics::TLabels UnitTopicLabels{{"topic", UnitTopic}};
 constexpr auto PartitionSessionCountName = "ydb.topic.reader.partition_session.count";
 constexpr auto CommitOffsetLagMaxName = "ydb.topic.reader.commit_offset.lag.max";
 
-class TRecordingMetricRegistry : public TFakeMetricRegistry, public NMetrics::IObservableGaugeRegistry {
-    using TKey = std::pair<std::string, NMetrics::TLabels>;
-    using TGauges = std::multimap<TKey, TObservableGaugeCallback>;
-
-    struct TState {
-        std::mutex Lock;
-        TGauges Gauges;
-        std::function<void()> OnRemoved;
-    };
-
-    struct TRegistration : NMetrics::IObservableGauge {
-        explicit TRegistration(std::shared_ptr<TState> state)
-            : State(std::move(state))
-        {}
-
-        ~TRegistration() override {
-            if (Entry) {
-                std::lock_guard guard(State->Lock);
-                State->Gauges.erase(*Entry);
-            }
-            if (State->OnRemoved) {
-                State->OnRemoved();
-            }
-        }
-
-        std::shared_ptr<TState> State;
-        std::optional<TGauges::iterator> Entry;
-    };
-
+class TRecordingMetricRegistry : public TFakeObservableGaugeRegistry {
 public:
     std::shared_ptr<NMetrics::ICounter> Counter(const std::string& name, const NMetrics::TLabels& labels,
         const std::string& description, const std::string& unit) override
@@ -85,47 +58,7 @@ public:
         return counter;
     }
 
-    std::shared_ptr<NMetrics::IObservableGauge> ObservableGauge(
-        const std::string& name, TObservableGaugeCallback callback, const NMetrics::TLabels& labels,
-        const std::string&, const std::string&) override
-    {
-        auto registration = std::make_shared<TRegistration>(State);
-        {
-            std::lock_guard guard(State->Lock);
-            registration->Entry = State->Gauges.emplace(TKey{name, labels}, std::move(callback));
-        }
-        if (OnGauge) {
-            OnGauge(name);
-        }
-        return registration;
-    }
-
-    bool HasGauge(const std::string& name, const NMetrics::TLabels& labels) {
-        std::lock_guard guard(State->Lock);
-        return State->Gauges.contains(TKey{name, labels});
-    }
-
-    std::optional<double> Observe(const std::string& name, const NMetrics::TLabels& labels) {
-        std::lock_guard guard(State->Lock);
-        auto [begin, end] = State->Gauges.equal_range(TKey{name, labels});
-        for (; begin != end; ++begin) {
-            if (auto value = begin->second()) {
-                return value;
-            }
-        }
-        return std::nullopt;
-    }
-
-    // Set before the registry is shared with a driver.
-    void OnGaugeRemoved(std::function<void()> callback) {
-        State->OnRemoved = std::move(callback);
-    }
-
     std::function<std::shared_ptr<NMetrics::ICounter>(const std::string&, std::shared_ptr<NMetrics::ICounter>)> OnCounter;
-    std::function<void(const std::string&)> OnGauge;
-
-private:
-    const std::shared_ptr<TState> State = std::make_shared<TState>();
 };
 
 // Runs a test action on every Add, then forwards the delta to the registry's counter.

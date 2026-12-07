@@ -5,9 +5,13 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace NYdb::NTests {
@@ -217,6 +221,78 @@ private:
     std::map<TMetricKey, std::shared_ptr<TFakeCounter>> Counters_;
     std::map<TMetricKey, std::shared_ptr<TFakeGauge>> Gauges_;
     std::map<TMetricKey, std::shared_ptr<TFakeHistogram>> Histograms_;
+};
+
+class TFakeObservableGaugeRegistry : public TFakeMetricRegistry, public NMetrics::IObservableGaugeRegistry {
+    using TKey = std::pair<std::string, NMetrics::TLabels>;
+    using TGauges = std::multimap<TKey, TObservableGaugeCallback>;
+
+    struct TState {
+        std::mutex Lock;
+        TGauges Gauges;
+        std::function<void()> OnRemoved;
+    };
+
+    struct TRegistration : NMetrics::IObservableGauge {
+        explicit TRegistration(std::shared_ptr<TState> state)
+            : State(std::move(state))
+        {}
+
+        ~TRegistration() override {
+            if (Entry) {
+                std::lock_guard guard(State->Lock);
+                State->Gauges.erase(*Entry);
+            }
+            if (State->OnRemoved) {
+                State->OnRemoved();
+            }
+        }
+
+        std::shared_ptr<TState> State;
+        std::optional<TGauges::iterator> Entry;
+    };
+
+public:
+    std::shared_ptr<NMetrics::IObservableGauge> ObservableGauge(
+        const std::string& name, TObservableGaugeCallback callback, const NMetrics::TLabels& labels,
+        const std::string&, const std::string&) override
+    {
+        auto registration = std::make_shared<TRegistration>(State);
+        {
+            std::lock_guard guard(State->Lock);
+            registration->Entry = State->Gauges.emplace(TKey{name, labels}, std::move(callback));
+        }
+        if (OnGauge) {
+            OnGauge(name);
+        }
+        return registration;
+    }
+
+    bool HasGauge(const std::string& name, const NMetrics::TLabels& labels) {
+        std::lock_guard guard(State->Lock);
+        return State->Gauges.contains(TKey{name, labels});
+    }
+
+    std::optional<double> Observe(const std::string& name, const NMetrics::TLabels& labels) {
+        std::lock_guard guard(State->Lock);
+        auto [begin, end] = State->Gauges.equal_range(TKey{name, labels});
+        for (; begin != end; ++begin) {
+            if (auto value = begin->second()) {
+                return value;
+            }
+        }
+        return std::nullopt;
+    }
+
+    // Set before the registry is shared with a driver.
+    void OnGaugeRemoved(std::function<void()> callback) {
+        State->OnRemoved = std::move(callback);
+    }
+
+    std::function<void(const std::string&)> OnGauge;
+
+private:
+    const std::shared_ptr<TState> State = std::make_shared<TState>();
 };
 
 } // namespace NYdb::NTests

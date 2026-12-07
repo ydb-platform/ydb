@@ -8,6 +8,10 @@
 #include <ydb/public/sdk/cpp/src/client/persqueue_public/persqueue.h>
 #include <ydb/public/sdk/cpp/src/client/persqueue_public/impl/read_session.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/executor.h>
+#include <ydb/public/sdk/cpp/src/client/topic/impl/reader_metrics.h>
+
+#include <ydb/public/sdk/cpp/tests/common/fake_metric_registry.h>
 
 #include <library/cpp/streams/zstd/zstd.h>
 #include <library/cpp/testing/gmock_in_unittest/gmock.h>
@@ -17,6 +21,7 @@
 #include <util/generic/scope.h>
 #include <util/stream/zlib.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <future>
@@ -1029,6 +1034,118 @@ public:
         UNIT_ASSERT_VALUES_EQUAL(std::get<TSessionClosedEvent>(*event).GetStatus(), failure == EFailure::Read ? EStatus::TRANSPORT_UNAVAILABLE : EStatus::UNAVAILABLE);
     }
 };
+
+// Topic protocol stream: hands each server message to the pending read on the caller's thread
+// and records the client messages.
+class TMockTopicReadProcessor : public ::TMockProcessorFactory<
+    Ydb::Topic::StreamReadMessage::FromClient, Ydb::Topic::StreamReadMessage::FromServer>::IProcessor
+{
+public:
+    void Cancel() override {
+    }
+
+    void ReadInitialMetadata(std::unordered_multimap<std::string, std::string>*, TReadCallback) override {
+        UNIT_FAIL("This method is not expected to be called");
+    }
+
+    void Finish(TReadCallback) override {
+        UNIT_FAIL("This method is not expected to be called");
+    }
+
+    void AddFinishedCallback(TReadCallback) override {
+        UNIT_FAIL("This method is not expected to be called");
+    }
+
+    void Read(Ydb::Topic::StreamReadMessage::FromServer* response, TReadCallback callback) override {
+        UNIT_ASSERT(!PendingRead);
+        PendingRead = response;
+        ReadCallback = std::move(callback);
+    }
+
+    void Write(Ydb::Topic::StreamReadMessage::FromClient&& request, TWriteCallback callback) override {
+        UNIT_ASSERT(!callback);
+        Requests.push_back(std::move(request));
+    }
+
+    void Respond(Ydb::Topic::StreamReadMessage::FromServer response) {
+        UNIT_ASSERT(PendingRead);
+        response.set_status(Ydb::StatusIds::SUCCESS);
+        *std::exchange(PendingRead, nullptr) = std::move(response);
+        auto callback = std::move(ReadCallback);
+        ReadCallback = nullptr;
+        callback(NYdbGrpc::TGrpcStatus());
+    }
+
+    std::vector<Ydb::Topic::StreamReadMessage::FromClient> Requests;
+
+private:
+    Ydb::Topic::StreamReadMessage::FromServer* PendingRead = nullptr;
+    TReadCallback ReadCallback;
+};
+
+// Confirm(readOffset, commitOffset) on a real start event publishes the requested commit offset
+// before the server acknowledges it.
+void CheckConfirmPublishesRequestedCommitOffsetLag() {
+    const std::string lagName = "ydb.topic.reader.commit_offset.lag.max";
+    const NMetrics::TLabels labels{{"topic", "TestTopic"}};
+    auto registry = std::make_shared<NYdb::NTests::TFakeObservableGaugeRegistry>();
+    auto metrics = std::make_shared<TReaderMetrics>(registry, NMetrics::TLabels{});
+
+    TReadSessionSettings settings;
+    settings
+        .ConsumerName("TestConsumer")
+        .AppendTopics(TTopicReadSettings("TestTopic"))
+        .DecompressionExecutor(CreateSyncExecutor())
+        .Counters(MakeIntrusive<TReaderCounters>(MakeIntrusive<::NMonitoring::TDynamicCounters>()));
+    settings.EventHandlers_.HandlersExecutor(CreateSyncExecutor());
+    auto events = std::make_shared<TReadSessionEventsQueue<false>>(settings);
+    auto factory = std::make_shared<::TMockProcessorFactory<
+        Ydb::Topic::StreamReadMessage::FromClient, Ydb::Topic::StreamReadMessage::FromServer>>();
+    auto processor = MakeIntrusive<TMockTopicReadProcessor>();
+    auto context = MakeWithCallbackContext<TSingleClusterReadSessionImpl<false>>(
+        settings, "db", "sessionid", "", TLog{}, factory, events,
+        std::make_shared<::TReadSessionImplTestSetup::TFakeContext>(), 1, 1,
+        TSingleClusterReadSessionImpl<false>::TScheduleCallbackFunc{}, nullptr, metrics);
+    Y_DEFER { context->Cancel(); };
+
+    EXPECT_CALL(*factory, OnCreateProcessor(1)).WillOnce([&] { factory->CreateProcessor(processor); });
+    context->TryGet()->Start();
+    factory->Wait();
+    factory->Validate();
+
+    Ydb::Topic::StreamReadMessage::FromServer response;
+    response.mutable_init_response()->set_session_id("sessionid");
+    processor->Respond(response);
+
+    response.Clear();
+    auto* start = response.mutable_start_partition_session_request();
+    start->mutable_partition_session()->set_partition_session_id(1);
+    start->mutable_partition_session()->set_path("TestTopic");
+    start->set_committed_offset(10);
+    start->mutable_partition_offsets()->set_end(20);
+    processor->Respond(response);
+    metrics->Export();
+    UNIT_ASSERT(registry->Observe(lagName, labels) == 0.0);
+
+    auto event = events->GetEvent(false);
+    UNIT_ASSERT(event);
+    auto* startEvent = std::get_if<TReadSessionEvent::TStartPartitionSessionEvent>(&*event);
+    UNIT_ASSERT_C(startEvent, DebugString(*event));
+    startEvent->Confirm(15, 15);
+
+    const auto confirmed = std::find_if(processor->Requests.begin(), processor->Requests.end(),
+        [](const auto& request) { return request.has_start_partition_session_response(); });
+    UNIT_ASSERT(confirmed != processor->Requests.end());
+    UNIT_ASSERT_VALUES_EQUAL(confirmed->start_partition_session_response().commit_offset(), 15);
+    UNIT_ASSERT(registry->Observe(lagName, labels) == 5.0);
+
+    response.Clear();
+    auto* committed = response.mutable_commit_offset_response()->add_partitions_committed_offsets();
+    committed->set_partition_session_id(1);
+    committed->set_committed_offset(15);
+    processor->Respond(response);
+    UNIT_ASSERT(registry->Observe(lagName, labels) == 0.0);
+}
 } // namespace NYdb::NTopic::NTests
 
 Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
@@ -1049,6 +1166,10 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
         pq.Abort();
         UNIT_ASSERT(!topic.Reconnect(TPlainStatus{}));
         UNIT_ASSERT(!pq.Reconnect(TPlainStatus{}));
+    }
+
+    Y_UNIT_TEST(ConfirmPublishesRequestedCommitOffsetLag) {
+        NTopic::NTests::CheckConfirmPublishesRequestedCommitOffsetLag();
     }
 
     Y_UNIT_TEST(AbortSessionReleasesContexts) {

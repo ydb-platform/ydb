@@ -1882,7 +1882,9 @@ tkey = 100, key = 4
             TProto::TEvProposeTxResult::BAD_REQUEST, "Cell count doesn't match row scheme");
 
         *tx.MutableEraseRowsRequest() = MakeEraseRowsRequest(tableId, {1}, SerializeKeys({1, 2}));
-        // underlying request is valid now
+        DistributedEraseTx(server, sender, "/Root/table-1", txId++, tx,
+            TProto::TEvProposeTxResult::BAD_REQUEST, "Unsupported condition");
+        tx.MutableEraseRowsRequest()->MutableExpiration()->SetColumnId(1);
 
         tx.MutableDependents()->Add();
         auto& dependency = *tx.MutableDependencies()->Add();

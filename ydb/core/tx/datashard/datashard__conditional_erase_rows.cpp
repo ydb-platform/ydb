@@ -411,20 +411,23 @@ protected:
             keys.insert(key.Tag);
         }
 
+        auto addColumn = [&](ui32 mainColumnId) {
+            if (keys.contains(mainColumnId)) {
+                return;
+            }
+
+            const TColInfo* col = scheme->ColInfo(mainColumnId);
+            Y_ENSURE(col);
+            Y_ENSURE(col->Tag == mainColumnId);
+
+            keyOrder.emplace_back().Tag = col->Tag;
+            keys.insert(col->Tag);
+        };
+
         for (const auto& [_, keyMap] : Indexes) {
             for (const auto& [indexColumnId, mainColumnId] : keyMap) {
                 Y_UNUSED(indexColumnId);
-
-                if (keys.contains(mainColumnId)) {
-                    continue;
-                }
-
-                const TColInfo* col = scheme->ColInfo(mainColumnId);
-                Y_ENSURE(col);
-                Y_ENSURE(col->Tag == mainColumnId);
-
-                keyOrder.emplace_back().Tag = col->Tag;
-                keys.insert(col->Tag);
+                addColumn(mainColumnId);
             }
         }
 

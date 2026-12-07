@@ -52,14 +52,15 @@ public:
         TDataShardChangeGroupProvider groupProvider(DataShard, txc.DB, /* distributed tx group */ 0);
         THolder<IDataShardChangeCollector> changeCollector{CreateChangeCollector(DataShard, userDb, groupProvider, txc.DB, request.GetTableId())};
 
-        if (eraseTx->HasDependents()) {
+        if (!eraseTx->HasDependencies()) {
+            // The main table still erases confirmed rows when no index keys are produced.
             auto presentRows = TDynBitMap().Set(0, request.KeyColumnsSize());
             if (!Execute(txc, request, presentRows, eraseTx->GetConfirmedRows(), mvccVersion, op->GetGlobalTxId(),
                     &userDb, &groupProvider, changeCollector.Get()))
             {
                 return EExecutionStatus::Restart;
             }
-        } else if (eraseTx->HasDependencies()) {
+        } else {
             THashMap<ui64, TDynBitMap> presentRows;
             for (const auto& dependency : eraseTx->GetDependencies()) {
                 Y_ENSURE(!presentRows.contains(dependency.GetShardId()));
@@ -80,8 +81,6 @@ public:
                     }
                 }
             }
-        } else {
-            Y_ENSURE(false, "Invalid distributed erase tx: " << eraseTx->GetBody().ShortDebugString());
         }
 
         if (!userDb.GetVolatileReadDependencies().empty()) {

@@ -34,8 +34,9 @@ constexpr TTopicCounter TopicCounters[] = {
 
 } // namespace
 
-TReaderMetrics::TTopic::TTopic(NMetrics::TLabels labels)
+TReaderMetrics::TTopic::TTopic(NMetrics::TLabels labels, bool trackAssignments)
     : Labels(std::move(labels))
+    , TrackAssignments(trackAssignments)
 {
 }
 
@@ -46,6 +47,9 @@ std::uint64_t TReaderMetrics::TTopic::TPartitionOffsets::Lag() const noexcept {
 void TReaderMetrics::TTopic::StartPartitionAssignment(
     std::uint64_t incarnationId, std::int64_t committedOffset, std::optional<std::uint64_t> replaced) noexcept
 {
+    if (!TrackAssignments) {
+        return;
+    }
     std::lock_guard guard(AssignmentLock);
     if (replaced) {
         RemovePartitionAssignmentLocked(*replaced);
@@ -71,6 +75,9 @@ void TReaderMetrics::TTopic::StartPartitionAssignment(
 }
 
 void TReaderMetrics::TTopic::ClearPartitionAssignments() noexcept {
+    if (!TrackAssignments) {
+        return;
+    }
     std::lock_guard guard(AssignmentLock);
     PartitionOffsets.clear();
     PartitionLags.clear();
@@ -99,6 +106,9 @@ void TReaderMetrics::TTopic::UpdateCommitOffsetLagMaxAcknowledged(
 void TReaderMetrics::TTopic::UpdatePartitionOffsets(std::uint64_t incarnationId,
     std::optional<std::uint64_t> requested, std::optional<std::uint64_t> acknowledged) noexcept
 {
+    if (!TrackAssignments) {
+        return;
+    }
     std::lock_guard guard(AssignmentLock);
     if (auto it = PartitionOffsets.find(incarnationId); it != PartitionOffsets.end()) {
         auto& offsets = it->second;
@@ -119,6 +129,9 @@ void TReaderMetrics::TTopic::UpdatePartitionOffsets(std::uint64_t incarnationId,
 }
 
 void TReaderMetrics::TTopic::RemovePartitionAssignment(std::uint64_t incarnationId) noexcept {
+    if (!TrackAssignments) {
+        return;
+    }
     std::lock_guard guard(AssignmentLock);
     RemovePartitionAssignmentLocked(incarnationId);
     PublishLocked();
@@ -158,6 +171,7 @@ std::shared_ptr<TReaderMetrics> TReaderMetrics::Create(
 
 TReaderMetrics::TReaderMetrics(std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels)
     : Registry(std::move(registry))
+    , GaugeRegistry(dynamic_cast<NMetrics::IObservableGaugeRegistry*>(Registry.get()))
     , Labels(std::move(labels))
 {
 }
@@ -168,12 +182,15 @@ std::shared_ptr<TReaderMetrics::TTopic> TReaderMetrics::GetTopic(const std::stri
     if (!topic) {
         auto labels = Labels;
         labels.emplace(std::string(NObs::MetricLabel::kTopic), path);
-        topic.reset(new TTopic(std::move(labels)));
+        topic.reset(new TTopic(std::move(labels), GaugeRegistry != nullptr));
     }
     return topic;
 }
 
 void TReaderMetrics::ResetPartitionAssignments() noexcept {
+    if (!GaugeRegistry) {
+        return;
+    }
     std::lock_guard guard(Lock);
     for (const auto& [_, topic] : Topics) {
         topic->ClearPartitionAssignments();
@@ -198,7 +215,9 @@ void TReaderMetrics::Export() {
             ExportCounter(topic.get()->*counter.Counter, topic->Labels,
                 counter.Name, counter.Description, NObs::MetricUnit::kMessage);
         }
-        ExportGauges(*topic);
+        if (GaugeRegistry) {
+            ExportGauges(*topic);
+        }
     }
 }
 
@@ -279,25 +298,20 @@ void TReaderMetrics::ExportGauges(TTopic& topic) {
         topic.LagGauge.reset();
         return;
     }
-    auto* registry = dynamic_cast<NMetrics::IObservableGaugeRegistry*>(Registry.get());
-    if (!registry) {
-        return;
-    }
-    RegisterGauge(*registry, topic, topic.CountGauge, false, NObs::MetricName::kTopicReaderPartitionSessionCount,
+    RegisterGauge(topic, topic.CountGauge, false, NObs::MetricName::kTopicReaderPartitionSessionCount,
         NObs::MetricDescription::kTopicReaderPartitionSessionCount, NObs::MetricUnit::kSession);
-    RegisterGauge(*registry, topic, topic.LagGauge, true, NObs::MetricName::kTopicReaderCommitOffsetLagMax,
+    RegisterGauge(topic, topic.LagGauge, true, NObs::MetricName::kTopicReaderCommitOffsetLagMax,
         NObs::MetricDescription::kTopicReaderCommitOffsetLagMax, NObs::MetricUnit::kOffset);
 }
 
-void TReaderMetrics::RegisterGauge(NMetrics::IObservableGaugeRegistry& registry, const TTopic& topic,
-    std::shared_ptr<NMetrics::IObservableGauge>& gauge, bool lag,
+void TReaderMetrics::RegisterGauge(const TTopic& topic, std::shared_ptr<NMetrics::IObservableGauge>& gauge, bool lag,
     std::string_view name, std::string_view description, std::string_view unit)
 {
     if (gauge) {
         return;
     }
     try {
-        gauge = registry.ObservableGauge(std::string(name),
+        gauge = GaugeRegistry->ObservableGauge(std::string(name),
             [snapshot = topic.Snapshot, lag]() -> std::optional<double> {
                 const auto count = snapshot->Count.load(std::memory_order_acquire);
                 if (!count) {

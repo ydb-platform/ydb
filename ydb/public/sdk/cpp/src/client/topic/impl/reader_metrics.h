@@ -53,6 +53,7 @@ public:
         TCounter CommitQueued;
         TCounter CommitAcknowledged;
 
+        // Reader threads, under the session lock. No-ops when the registry has no observable gauges.
         void StartPartitionAssignment(std::uint64_t incarnationId, std::int64_t committedOffset,
             std::optional<std::uint64_t> replaced = std::nullopt) noexcept;
         void RemovePartitionAssignment(std::uint64_t incarnationId) noexcept;
@@ -75,7 +76,7 @@ public:
             std::atomic<std::uint64_t> Lag = 0;
         };
 
-        explicit TTopic(NMetrics::TLabels labels);
+        TTopic(NMetrics::TLabels labels, bool trackAssignments);
         void ClearPartitionAssignments() noexcept;
         void PublishLocked() noexcept;
         void RemovePartitionAssignmentLocked(std::uint64_t incarnationId) noexcept;
@@ -83,6 +84,7 @@ public:
             std::optional<std::uint64_t> acknowledged) noexcept;
 
         const NMetrics::TLabels Labels;
+        const bool TrackAssignments;
 
         std::mutex AssignmentLock; // never held across a registry call
         std::unordered_map<std::uint64_t, TPartitionOffsets> PartitionOffsets;
@@ -122,11 +124,11 @@ private:
     void ExportCounter(TCounter& counter, const NMetrics::TLabels& labels,
         std::string_view name, std::string_view description, std::string_view unit);
     void ExportGauges(TTopic& topic);
-    void RegisterGauge(NMetrics::IObservableGaugeRegistry& registry, const TTopic& topic,
-        std::shared_ptr<NMetrics::IObservableGauge>& gauge, bool lag,
+    void RegisterGauge(const TTopic& topic, std::shared_ptr<NMetrics::IObservableGauge>& gauge, bool lag,
         std::string_view name, std::string_view description, std::string_view unit);
 
     const std::shared_ptr<NMetrics::IMetricRegistry> Registry;
+    NMetrics::IObservableGaugeRegistry* const GaugeRegistry; // owned by Registry; null without observable gauges
     const NMetrics::TLabels Labels;
     std::shared_ptr<TGRpcConnectionsImpl> Connections; // empty when constructed without Create()
 

@@ -9,7 +9,10 @@ import pytest
 from hamcrest import assert_that, is_, not_
 
 from ydb.public.api.grpc.ydb_discovery_v1_pb2_grpc import DiscoveryServiceStub
+from ydb.public.api.grpc.draft.ydb_database_management_v1_pb2_grpc import DatabaseManagementServiceStub
 from ydb.public.api.protos import ydb_discovery_pb2 as discovery
+from ydb.public.api.protos.draft.ydb_database_management_pb2 import TriggerRediscoveryRequest
+from ydb.public.api.protos.ydb_status_codes_pb2 import StatusIds
 from ydb.tests.library.harness.kikimr_runner import KiKiMR
 from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
 from ydb.tests.library.common import types
@@ -308,6 +311,7 @@ class TestMirror3DCDiscovery(object):
         cls.cluster = KiKiMR(KikimrConfigGenerator(
             erasure=types.Erasure.MIRROR_3_DC, use_in_memory_pdisks=False,
             extra_feature_flags=["enable_discovery_long_polling"],
+            extra_grpc_services=["database_management"], default_clusteradmin="root@builtin",
         ))
         cls.cluster.start()
 
@@ -402,6 +406,23 @@ class TestMirror3DCDiscovery(object):
             with pytest.raises(grpc.RpcError) as expired:
                 discover(query, timeout=1)
             assert expired.value.code() == grpc.StatusCode.DEADLINE_EXCEEDED
+
+            reset = DatabaseManagementServiceStub(local).TriggerRediscovery
+
+            def trigger(user):
+                metadata = (("x-ydb-database", query.database), ("x-ydb-auth-ticket", user))
+                return reset(TriggerRediscoveryRequest(), metadata=metadata, timeout=10).operation.status
+
+            polls = [rpc.future(query, timeout=30) for rpc in (first_rpc, discover)]
+            assert trigger("reader@builtin") == StatusIds.UNAUTHORIZED
+            for poll in polls:
+                with pytest.raises(grpc.FutureTimeoutError):
+                    poll.result(timeout=0.25)
+            assert trigger("root@builtin") == StatusIds.SUCCESS
+            for poll in polls:
+                assert poll.result(timeout=10).operation.status == StatusIds.ABORTED
+            fresh = snapshot(discover(discovery.ListEndpointsRequest(database=query.database), timeout=5), ports)
+            assert fresh.snapshot_hash == query.snapshot_hash
 
             pending = discover.future(query, timeout=30)
             with pytest.raises(grpc.FutureTimeoutError):

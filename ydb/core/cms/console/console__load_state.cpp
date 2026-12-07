@@ -54,6 +54,17 @@ public:
             Self->LoadConfigFromProto(NKikimrConsole::TConfig());
         }
 
+        using TMarkers = Schema::RediscoveryMarkers;
+        auto markers = db.Table<TMarkers>().Range().Select();
+        if (!markers.IsReady())
+            return false;
+        while (markers.IsValid()) {
+            TPathId id(markers.GetValue<TMarkers::OwnerId>(), markers.GetValue<TMarkers::LocalPathId>());
+            Self->RediscoveryMarkers[id].Generation = markers.GetValue<TMarkers::Generation>();
+            if (!markers.Next())
+                return false;
+        }
+
         if (!Self->TenantsManager->DbLoadState(txc, ctx))
             return false;
 
@@ -66,6 +77,10 @@ public:
     void Complete(const TActorContext &ctx) override
     {
         YDB_LOG_DEBUG_CTX(ctx, "TConsole::TTxLoadState Complete");
+
+        for (auto& [database, marker] : Self->RediscoveryMarkers) {
+            Self->PublishRediscovery(database, marker, ctx);
+        }
 
         Self->Become(&TConsole::StateWork);
         Self->SignalTabletActive(ctx);

@@ -1,5 +1,6 @@
 #include "statestorage_impl.h"
 #include "tabletid.h"
+#include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/core/base/appdata.h>
 #include <ydb/library/services/services.pb.h>
 #include <ydb/library/actors/core/interconnect.h>
@@ -9,6 +10,7 @@
 #include <ydb/library/actors/core/hfunc.h>
 
 #include <util/generic/map.h>
+#include <util/string/builder.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BOARD_PUBLISH
 
@@ -298,6 +300,10 @@ IActor* CreateBoardPublishActor(
         const TString &path, const TString &payload, const TActorId &owner, ui32 ttlMs, bool reg,
         TBoardRetrySettings boardRetrySettings) {
     return new TBoardPublishActor(path, payload, owner, ttlMs, reg, std::move(boardRetrySettings));
+}
+
+TString MakeRediscoveryBoardPath(const TPathId& database) {
+    return TStringBuilder() << "rediscovery+" << database.OwnerId << "/" << database.LocalPathId;
 }
 
 TString MakeEndpointsBoardPath(const TString &database) {

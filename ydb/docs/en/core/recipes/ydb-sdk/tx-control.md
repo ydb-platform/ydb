@@ -730,6 +730,85 @@ Below are code examples that use the built‑in {{ ydb-short-name }} SDK facilit
 
 {% endlist %}
 
+## Strict Serializable Read-Write {#strict-serializable-read-write}
+
+Use [Strict Serializable Read-Write](../../concepts/transactions.md#strict-serializable-read-write) to preserve the order of non-overlapping transactions, including writes to different keys. The Query API exposes a commit timestamp only after a successful transaction with write effects in this mode. If a query commits the transaction, consume its result stream through the final response before reading the timestamp.
+
+[Enable strict serializable isolation on the server](../../reference/configuration/table_service_config.md#enable-strict-serializable-isolation) and create the table used in the examples:
+
+```yql
+CREATE TABLE commit_order (id Int64 NOT NULL, value Int64, PRIMARY KEY (id));
+```
+
+{% list tabs group=lang %}
+
+- Go
+
+  Pass the `query.Client` returned by `db.Query()` to the function. `query.CommitTx()` commits in the same request. `query.WithCommitTimestamp` calls the callback after `Exec` successfully consumes a response stream containing a commit timestamp. If the timestamp is absent, `writeWithTimestamp` returns `nil` for it.
+
+  ```go
+  import (
+      "context"
+
+      "github.com/ydb-platform/ydb-go-sdk/v3/query"
+  )
+
+  func writeWithTimestamp(ctx context.Context, client query.Client) (*query.VirtualTimestamp, error) {
+      var timestamp *query.VirtualTimestamp
+      err := client.Exec(ctx, "UPSERT INTO commit_order (id, value) VALUES (1, 42)",
+          query.WithTxControl(query.StrictSerializableReadWriteTxControl(query.CommitTx())),
+          query.WithCommitTimestamp(func(value *query.VirtualTimestamp) {
+              timestamp = value
+          }),
+      )
+      return timestamp, err
+  }
+  ```
+
+  To commit explicitly, begin the transaction with `session.Begin(ctx, query.TxSettings(query.WithStrictSerializableReadWrite()))`. After `tx.CommitTx(ctx)` succeeds, use `tx.(query.CommitTimestampProvider).CommitTimestamp()`. Use `Compare` for timestamps obtained through the same Query client. It returns an error for timestamps from different clients.
+
+- Python
+
+  Pass a connected Query session pool. Select `ydb.QueryStrictSerializableReadWrite()` and read `tx.commit_timestamp` after `commit()` or after a query with `commit_tx=True` has finished returning results. The property is `None` when the server provided no timestamp. Use comparison operators on timestamps from connections configured with the same endpoint and database path.
+
+  {% list tabs %}
+
+  - Native SDK
+
+    ```python
+    import ydb
+
+    def write_with_timestamp(pool: ydb.QuerySessionPool):
+        with pool.checkout() as session:
+            with session.transaction(ydb.QueryStrictSerializableReadWrite()) as tx:
+                with tx.execute("UPSERT INTO commit_order (id, value) VALUES (1, 42)") as results:
+                    for _ in results:
+                        pass
+                tx.commit()
+                return tx.commit_timestamp
+    ```
+
+  - Native SDK (Asyncio)
+
+    ```python
+    import ydb
+
+    async def write_with_timestamp(pool: ydb.aio.QuerySessionPool):
+        async with pool.checkout() as session:
+            async with session.transaction(ydb.QueryStrictSerializableReadWrite()) as tx:
+                async with await tx.execute(
+                    "UPSERT INTO commit_order (id, value) VALUES (1, 42)",
+                    commit_tx=True,
+                ) as results:
+                    async for _ in results:
+                        pass
+                return tx.commit_timestamp
+    ```
+
+  {% endlist %}
+
+{% endlist %}
+
 ## Online Read-Only {#online-read-only}
 
 {% list tabs group=lang %}

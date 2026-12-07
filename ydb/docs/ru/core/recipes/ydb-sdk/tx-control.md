@@ -731,6 +731,85 @@
 
 {% endlist %}
 
+## Strict Serializable Read-Write {#strict-serializable-read-write}
+
+[Strict Serializable Read-Write](../../concepts/transactions.md#strict-serializable-read-write) сохраняет порядок транзакций, которые не пересекаются по времени, в том числе при записи разных ключей. Query API возвращает метку коммита только для успешно завершённой транзакции с эффектами записи в этом режиме. Если транзакция фиксируется в запросе, прочитайте поток результатов до конца, прежде чем получать метку.
+
+[Включите строгую сериализуемость на сервере](../../reference/configuration/table_service_config.md#enable-strict-serializable-isolation) и создайте таблицу для примеров:
+
+```yql
+CREATE TABLE commit_order (id Int64 NOT NULL, value Int64, PRIMARY KEY (id));
+```
+
+{% list tabs group=lang %}
+
+- Go
+
+  Передайте в функцию `query.Client`, который возвращает `db.Query()`. Опция `query.CommitTx()` фиксирует транзакцию в том же запросе. `query.WithCommitTimestamp` передаёт метку в функцию обратного вызова после того, как `Exec` успешно дочитает поток ответов с меткой коммита. Если метки нет, `writeWithTimestamp` возвращает `nil` вместо неё.
+
+  ```go
+  import (
+      "context"
+
+      "github.com/ydb-platform/ydb-go-sdk/v3/query"
+  )
+
+  func writeWithTimestamp(ctx context.Context, client query.Client) (*query.VirtualTimestamp, error) {
+      var timestamp *query.VirtualTimestamp
+      err := client.Exec(ctx, "UPSERT INTO commit_order (id, value) VALUES (1, 42)",
+          query.WithTxControl(query.StrictSerializableReadWriteTxControl(query.CommitTx())),
+          query.WithCommitTimestamp(func(value *query.VirtualTimestamp) {
+              timestamp = value
+          }),
+      )
+      return timestamp, err
+  }
+  ```
+
+  Для явной фиксации начните транзакцию вызовом `session.Begin(ctx, query.TxSettings(query.WithStrictSerializableReadWrite()))`. После успешного `tx.CommitTx(ctx)` получите метку вызовом `tx.(query.CommitTimestampProvider).CommitTimestamp()`. Метод `Compare` сравнивает метки, полученные через один Query-клиент. Для меток от разных клиентов он возвращает ошибку.
+
+- Python
+
+  Передайте пул Query-сессий, подключённый к базе. Выберите `ydb.QueryStrictSerializableReadWrite()` и прочитайте свойство `tx.commit_timestamp` после `commit()` или после полного чтения результатов запроса с `commit_tx=True`. Если сервер не передал метку, свойство равно `None`. Сравнивайте метки операторами сравнения, когда в настройках подключений совпадают endpoint и путь к базе.
+
+  {% list tabs %}
+
+  - Native SDK
+
+    ```python
+    import ydb
+
+    def write_with_timestamp(pool: ydb.QuerySessionPool):
+        with pool.checkout() as session:
+            with session.transaction(ydb.QueryStrictSerializableReadWrite()) as tx:
+                with tx.execute("UPSERT INTO commit_order (id, value) VALUES (1, 42)") as results:
+                    for _ in results:
+                        pass
+                tx.commit()
+                return tx.commit_timestamp
+    ```
+
+  - Native SDK (Asyncio)
+
+    ```python
+    import ydb
+
+    async def write_with_timestamp(pool: ydb.aio.QuerySessionPool):
+        async with pool.checkout() as session:
+            async with session.transaction(ydb.QueryStrictSerializableReadWrite()) as tx:
+                async with await tx.execute(
+                    "UPSERT INTO commit_order (id, value) VALUES (1, 42)",
+                    commit_tx=True,
+                ) as results:
+                    async for _ in results:
+                        pass
+                return tx.commit_timestamp
+    ```
+
+  {% endlist %}
+
+{% endlist %}
+
 ## Online Read-Only {#online-read-only}
 
 {% list tabs group=lang %}

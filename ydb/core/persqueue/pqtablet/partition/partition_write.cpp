@@ -313,10 +313,7 @@ void TPartition::AnswerCurrentWrites(const TActorContext& ctx) {
         }
         const auto& writeResponse = pending.GetWrite();
         const auto& scVersion = writeResponse.Msg.SchemaChangeVersion;
-        // Recompute each iteration / after RegisterSourceId: committed may advance mid-scan.
-        if (!scVersion || !IsSchemaChangeVersionReleased(
-                *scVersion, LastEmittedSchemaChange, SourceIdStorage.GetCommittedSchemaChangeVersion()))
-        {
+        if (!scVersion || *scVersion > LastEmittedSchemaChange) {
             ++it;
             continue;
         }
@@ -327,24 +324,9 @@ void TPartition::AnswerCurrentWrites(const TActorContext& ctx) {
         const ui64 seqNo = writeResponse.Msg.SeqNo;
         const ui16 partNo = writeResponse.Msg.PartNo;
         const ui16 totalParts = writeResponse.Msg.TotalParts;
-        const TMaybe<i16>& producerEpoch = writeResponse.Msg.ProducerEpoch;
-
-        auto sit = SourceIdStorage.GetInMemorySourceIds().find(s);
-        ui64 maxSeqNo = sit != SourceIdStorage.GetInMemorySourceIds().end() ? sit->second.SeqNo : 0;
-        ui64 maxOffset = sit != SourceIdStorage.GetInMemorySourceIds().end() ? sit->second.Offset : 0;
-
-        if (sit != SourceIdStorage.GetInMemorySourceIds().end() && partNo + 1 == totalParts) {
-            // Change-sender stalls until ReplyWrite, so SeqNo/version should not advance while deferred.
-            // Still take Max / keep newer LastSchemaChange if that invariant ever breaks.
-            const ui64 registerSeqNo = Max(seqNo, sit->second.SeqNo);
-            auto scInfo = SelectSchemaChangeForAck(
-                TSchemaChangeInfo{*scVersion, writeResponse.Msg.Data},
-                sit->second.LastSchemaChange);
-            // Keep the source's last data offset: schema changes do not advance the log.
-            SourceIdStorage.RegisterSourceId(s, sit->second.Updated(
-                registerSeqNo, maxOffset, CurrentTimestamp,
-                std::move(scInfo), producerEpoch));
-        }
+        const auto sit = SourceIdStorage.GetInMemorySourceIds().find(s);
+        const auto maxSeqNo = sit != SourceIdStorage.GetInMemorySourceIds().end() ? sit->second.GetCommittedSeqNo(LastEmittedSchemaChange) : 0;
+        const auto maxOffset = sit != SourceIdStorage.GetInMemorySourceIds().end() ? sit->second.Offset : 0;
 
         ui64 replyOffset = CalculateReplyOffset(false, writeResponse.Msg.EnableKafkaDeduplication, maxOffset, maxOffset, maxSeqNo, seqNo);
         ReplyWrite(
@@ -353,8 +335,6 @@ void TPartition::AnswerCurrentWrites(const TActorContext& ctx) {
             TDuration::Zero(), TDuration::Zero(), queueTime, writeTime, pending.Span
         ); // quota tracking is not meaningful for deferred replies
         it = PendingSchemaChangeResponses.erase(it);
-        // RegisterSourceId may advance committed; re-scan so earlier skipped items can release.
-        it = PendingSchemaChangeResponses.begin();
     }
 
     ui64 offset = BlobEncoder.EndOffset;
@@ -381,7 +361,7 @@ void TPartition::AnswerCurrentWrites(const TActorContext& ctx) {
             ui64 maxOffset = 0;
 
             if (it != SourceIdStorage.GetInMemorySourceIds().end()) {
-                maxSeqNo = std::max(it->second.SeqNo, writeResponse.InitialSeqNo.value_or(0));
+                maxSeqNo = std::max(it->second.GetCommittedSeqNo(LastEmittedSchemaChange), writeResponse.InitialSeqNo.value_or(0));
                 maxOffset = it->second.Offset;
                 already = maxSeqNo >= seqNo && !writeResponse.Msg.DisableDeduplication ||
                     (
@@ -406,8 +386,6 @@ void TPartition::AnswerCurrentWrites(const TActorContext& ctx) {
                 }
             }
 
-            TMaybe<TRowVersion> scCommittedForDecision;
-
             if (!already && partNo + 1 == totalParts) {
                 if (it == SourceIdStorage.GetInMemorySourceIds().end()) {
                     PQ_ENSURE(!writeResponse.Msg.HeartbeatVersion);
@@ -418,19 +396,8 @@ void TPartition::AnswerCurrentWrites(const TActorContext& ctx) {
                     SourceIdStorage.RegisterSourceId(s, it->second.Updated(
                         seqNo, offset, CurrentTimestamp, THeartbeat{*hbVersion, writeResponse.Msg.Data}, producerEpoch));
                 } else if (const auto& scVersion = writeResponse.Msg.SchemaChangeVersion) {
-                    // Snapshot committed before RegisterSourceId: that call can advance
-                    // GetCommittedSchemaChangeVersion() (e.g. last source to reach quorum),
-                    // which must not flip the SeqNo-bump vs defer decision mid-way.
-                    scCommittedForDecision = Max(LastEmittedSchemaChange, SourceIdStorage.GetCommittedSchemaChangeVersion());
-                    if (*scVersion > *scCommittedForDecision) {
-                        // Persist LastSchemaChange without bumping SeqNo until the write is actually ACKed.
-                        SourceIdStorage.RegisterSourceId(s, it->second.Updated(
-                            TSchemaChangeInfo{*scVersion, writeResponse.Msg.Data}));
-                    } else {
-                        SourceIdStorage.RegisterSourceId(s, it->second.Updated(
-                            seqNo, offset, CurrentTimestamp,
-                            TSchemaChangeInfo{*scVersion, writeResponse.Msg.Data}, producerEpoch));
-                    }
+                    SourceIdStorage.RegisterSourceId(s, it->second.Updated(
+                        TSchemaChangeInfo{*scVersion, writeResponse.Msg.Data, seqNo}, LastEmittedSchemaChange));
                 } else {
                     SourceIdStorage.RegisterSourceId(s, it->second.Updated(
                         seqNo, offset, CurrentTimestamp, producerEpoch));
@@ -441,15 +408,10 @@ void TPartition::AnswerCurrentWrites(const TActorContext& ctx) {
 
             const auto& scVersion = writeResponse.Msg.SchemaChangeVersion;
             // Duplicates do not need quorum gating; the original write already registered.
-            if (scVersion && !already) {
-                const auto committed = scCommittedForDecision
-                    ? *scCommittedForDecision
-                    : Max(LastEmittedSchemaChange, SourceIdStorage.GetCommittedSchemaChangeVersion());
-                if (*scVersion > committed) {
-                    PendingSchemaChangeResponses.emplace_back(std::move(response));
-                    Responses.pop_front();
-                    continue;
-                }
+            if (scVersion && !already && *scVersion > LastEmittedSchemaChange) {
+                PendingSchemaChangeResponses.emplace_back(std::move(response));
+                Responses.pop_front();
+                continue;
             }
 
             ui64 replyOffset = CalculateReplyOffset(already, writeResponse.Msg.EnableKafkaDeduplication, maxOffset, offset, maxSeqNo, seqNo);
@@ -482,7 +444,7 @@ void TPartition::AnswerCurrentWrites(const TActorContext& ctx) {
             auto it = Owners.find(TOwnerInfo::GetOwnerFromOwnerCookie(ownerCookie));
             if (it != Owners.end() && it->second.OwnerCookie == ownerCookie) {
                 auto sit = SourceIdStorage.GetInMemorySourceIds().find(NSourceIdEncoding::EncodeSimple(it->first));
-                auto seqNo = sit == SourceIdStorage.GetInMemorySourceIds().end() ? 0 : sit->second.SeqNo;
+                auto seqNo = sit == SourceIdStorage.GetInMemorySourceIds().end() ? 0 : sit->second.GetCommittedSeqNo(LastEmittedSchemaChange);
                 ReplyOwnerOk(ctx, response.GetCookie(), ownerCookie, seqNo, response.Span);
             } else {
                 ReplyError(ctx, response.GetCookie(), NPersQueue::NErrorCode::WRONG_COOKIE, "new GetOwnership request is dropped already", response.Span);
@@ -582,6 +544,7 @@ void TPartition::SyncMemoryStateWithKVState(const TActorContext& ctx) {
 void TPartition::OnHandleWriteResponse(const TActorContext& ctx)
 {
     KVWriteInProgress = false;
+    LastEmittedSchemaChange = PendingEmittedSchemaChange;
 
     FlushStaleTxMetaDone(ctx);
 
@@ -654,7 +617,7 @@ void TPartition::HandleWriteResponse(const TActorContext& ctx) {
         if (it.IsEnd()) {
             SourceIdStorage.RegisterSourceId(sourceId, info.SeqNo, info.Offset, now, info.KafkaProducerEpoch);
         } else {
-            ui64 seqNo = std::max(info.SeqNo, it->second.SeqNo);
+            ui64 seqNo = std::max(info.SeqNo, it->second.GetCommittedSeqNo(LastEmittedSchemaChange));
             SourceIdStorage.RegisterSourceId(sourceId, it->second.Updated(seqNo, info.Offset, now, info.KafkaProducerEpoch));
         }
     }
@@ -1213,10 +1176,12 @@ TPartition::EProcessResult TPartition::PreProcessRequest(TEmitHeartbeatMsg& msg,
     return EProcessResult::Continue;
 }
 
+static bool MultipartWriteInProgress(const TPartitionedBlob& blob) {
+    return blob.IsInited() && !blob.IsComplete();
+}
+
 void TPartition::ExecRequest(TEmitHeartbeatMsg& msg, ProcessParameters& parameters, TEvKeyValue::TEvRequest* request) {
-    const auto& partitionedBlob = BlobEncoder.PartitionedBlob;
-    const bool partitionedBlobInProgress = partitionedBlob.IsInited() && !partitionedBlob.IsComplete();
-    if (msg.Heartbeat.Version > LastEmittedHeartbeat && !partitionedBlobInProgress) {
+    if (msg.Heartbeat.Version > LastEmittedHeartbeat && !MultipartWriteInProgress(BlobEncoder.PartitionedBlob)) {
         EmitHeartbeat(msg.Heartbeat, parameters, request);
     }
     msg.EmittedVersion = LastEmittedHeartbeat;
@@ -1590,7 +1555,7 @@ bool TPartition::ExecRequest(TWriteMsg& p, ProcessParameters& parameters, TEvKey
             {"scVersion", *scVersion}
         );
 
-        sourceId.Update(TSchemaChangeInfo{*scVersion, p.Msg.Data});
+        sourceId.Update(TSchemaChangeInfo{*scVersion, p.Msg.Data, p.Msg.SeqNo});
 
         return true;
     }
@@ -2171,39 +2136,38 @@ void TPartition::EndAppendHeadWithNewWrites(const TActorContext& ctx)
         }
     }
 
-    if (const auto schemaChange = SourceIdBatch->CanEmitSchemaChange()) {
-        const auto committed = Max(LastEmittedSchemaChange, SourceIdStorage.GetCommittedSchemaChangeVersion());
-        if (schemaChange->Version > committed) {
-            LOG_I(
-                "Topic partition emit schema change",
-                {"topicName", TopicName()},
-                {"version", schemaChange->Version}
-            );
+    // A marker starts at part zero. Finish the current message before appending it.
+    const auto schemaChange = MultipartWriteInProgress(BlobEncoder.PartitionedBlob) ? Nothing() : SourceIdBatch->CanEmitSchemaChange();
+    if (schemaChange) {
+        LOG_I(
+            "Topic partition emit schema change",
+            {"topicName", TopicName()},
+            {"version", schemaChange->Version}
+        );
 
-            auto scMsg = TWriteMsg{Max<ui64>() /* cookie */, Nothing(), TEvPQ::TEvWrite::TMsg{
-                .SourceId = NSourceIdEncoding::EncodeSimple(ToString(TabletId)),
-                .SeqNo = 0, // we don't use SeqNo because we disable deduplication
-                .PartNo = 0,
-                .TotalParts = 1,
-                .TotalSize = static_cast<ui32>(schemaChange->Data.size()),
-                .CreateTimestamp = CurrentTimestamp.MilliSeconds(),
-                .ReceiveTimestamp = CurrentTimestamp.MilliSeconds(),
-                .DisableDeduplication = true,
-                .WriteTimestamp = CurrentTimestamp.MilliSeconds(),
-                .Data = schemaChange->Data,
-                .UncompressedSize = 0,
-                .PartitionKey = {},
-                .ExplicitHashKey = {},
-                .External = false,
-                .IgnoreQuotaDeadline = true,
-                .HeartbeatVersion = std::nullopt,
-                .SchemaChangeVersion = std::nullopt, // must be nullopt to avoid re-deferral in AnswerCurrentWrites
-            }, std::nullopt};
+        auto scMsg = TWriteMsg{Max<ui64>() /* cookie */, Nothing(), TEvPQ::TEvWrite::TMsg{
+            .SourceId = NSourceIdEncoding::EncodeSimple(ToString(TabletId)),
+            .SeqNo = 0, // we don't use SeqNo because we disable deduplication
+            .PartNo = 0,
+            .TotalParts = 1,
+            .TotalSize = static_cast<ui32>(schemaChange->Data.size()),
+            .CreateTimestamp = CurrentTimestamp.MilliSeconds(),
+            .ReceiveTimestamp = CurrentTimestamp.MilliSeconds(),
+            .DisableDeduplication = true,
+            .WriteTimestamp = CurrentTimestamp.MilliSeconds(),
+            .Data = schemaChange->Data,
+            .UncompressedSize = 0,
+            .PartitionKey = {},
+            .ExplicitHashKey = {},
+            .External = false,
+            .IgnoreQuotaDeadline = true,
+            .HeartbeatVersion = std::nullopt,
+            .SchemaChangeVersion = std::nullopt, // must be nullopt to avoid re-deferral in AnswerCurrentWrites
+        }, std::nullopt};
 
-            WriteInflightSize += schemaChange->Data.size();
-            ExecRequest(scMsg, *Parameters, PersistRequest.Get());
-
-            LastEmittedSchemaChange = schemaChange->Version;
+        WriteInflightSize += schemaChange->Data.size();
+        if (ExecRequest(scMsg, *Parameters, PersistRequest.Get())) {
+            PendingEmittedSchemaChange = schemaChange->Version;
         }
     }
 

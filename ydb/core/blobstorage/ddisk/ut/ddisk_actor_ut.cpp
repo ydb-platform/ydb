@@ -3588,51 +3588,19 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         }
     }
 
-    Y_UNIT_TEST(StoppingPersistentBufferCoordinatorDoesNotRepeatReportedResults) {
-        TTestContext ctx;
-        const auto coordinator = ctx.Runtime.Register(
-            new NDDisk::TWritePersistentBuffersRequestActor(ctx.Edge), NodeId);
-        const auto destination = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
-        const auto otherDestination = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
-        ctx.Runtime.RegisterService(MakeBlobStoragePersistentBufferId(NodeId, 6, 1), destination);
-        ctx.Runtime.RegisterService(MakeBlobStoragePersistentBufferId(NodeId, 7, 1), otherDestination);
-        const auto creds = NDDisk::TQueryCredentials::ForInternal(100, 1, std::nullopt, 0);
-        const std::vector<std::tuple<ui32, ui32, ui32>> destinations{{NodeId, 6, 1}, {NodeId, 7, 1}};
-        auto write = std::make_unique<NDDisk::TEvWritePersistentBuffers>(creds,
-            NDDisk::TBlockSelector(0, 0, BlockSize), 10, NDDisk::TWriteInstruction(0), destinations, 1000);
-        write->AddPayloadThenChecksum(MakeAlignedRope(MakeData('P', BlockSize)));
-        SendToDDisk(ctx, coordinator, write.release(), 123);
-        const auto first = ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffer>(destination, false);
-        ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffer>(otherDestination, false);
-        ctx.Runtime.Send(new IEventHandle(coordinator, destination,
-            new NDDisk::TEvWritePersistentBufferResult(TReplyStatus::OK), 0, first->Cookie), NodeId);
-        // The normal reply timeout reports just the completed destination.
-        const auto partial = WaitFromDDisk<NDDisk::TEvWritePersistentBuffersResult>(ctx);
-        UNIT_ASSERT_VALUES_EQUAL(partial->Get()->Record.ResultSize(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(partial->Get()->Record.GetResult(0).GetPersistentBufferId().GetPDiskId(), 6);
-        UNIT_ASSERT(partial->Get()->Record.GetResult(0).GetResult().GetStatus() == TReplyStatus::OK);
-        SendToDDisk(ctx, coordinator, new TEvents::TEvPoison());
-        const auto result = WaitFromDDisk<NDDisk::TEvWritePersistentBuffersResult>(ctx);
-        UNIT_ASSERT_VALUES_EQUAL(result->Cookie, 123);
-        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.ResultSize(), 1);
-        const auto& part = result->Get()->Record.GetResult(0);
-        UNIT_ASSERT_VALUES_EQUAL(part.GetPersistentBufferId().GetPDiskId(), 7);
-        UNIT_ASSERT(part.GetResult().GetStatus() == TReplyStatus::SESSION_MISMATCH);
-    }
-
     struct TPersistentBufferFanOut {
         TActorId Coordinator;
         TInstant ReplyDeadline;
     };
 
-    // Sends a write with a 1 s reply timeout and request cookie 123 to PBs {firstNodeId, 6, 1} and
+    // Sends a write with request cookie 123 to PBs {firstNodeId, 6, 1} and
     // {secondNodeId, 7, 1} through a new coordinator on NodeId.
     TPersistentBufferFanOut StartPersistentBufferFanOut(
         TTestContext& ctx,
-        ui32 firstNodeId = NodeId,
-        ui32 secondNodeId = NodeId)
+        ui32 firstNodeId,
+        ui32 secondNodeId,
+        TDuration replyTimeout = TDuration::Seconds(1))
     {
-        constexpr TDuration replyTimeout = TDuration::Seconds(1);
         const TPersistentBufferFanOut fanOut{
             .Coordinator = ctx.Runtime.Register(new NDDisk::TWritePersistentBuffersRequestActor(ctx.Edge), NodeId),
             .ReplyDeadline = ctx.Runtime.GetClock() + replyTimeout,
@@ -3748,15 +3716,36 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         ui64 OtherPartCookie;
     };
 
-    TLocalPersistentBufferFanOut StartLocalPersistentBufferFanOut(TTestContext& ctx) {
+    TLocalPersistentBufferFanOut StartLocalPersistentBufferFanOut(
+        TTestContext& ctx,
+        TDuration replyTimeout = TDuration::Seconds(1))
+    {
         const auto destination = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
         const auto otherDestination = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
         ctx.Runtime.RegisterService(MakeBlobStoragePersistentBufferId(NodeId, 6, 1), destination);
         ctx.Runtime.RegisterService(MakeBlobStoragePersistentBufferId(NodeId, 7, 1), otherDestination);
-        const auto fanOut = StartPersistentBufferFanOut(ctx);
+        const auto fanOut = StartPersistentBufferFanOut(ctx, NodeId, NodeId, replyTimeout);
         const auto part = ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffer>(destination, false);
         const auto otherPart = ctx.Runtime.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBuffer>(otherDestination, false);
         return {fanOut, destination, otherDestination, part->Cookie, otherPart->Cookie};
+    }
+
+    Y_UNIT_TEST(StoppingPersistentBufferCoordinatorDoesNotRepeatReportedResults) {
+        TTestContext ctx;
+        const auto f = StartLocalPersistentBufferFanOut(ctx, TDuration::MilliSeconds(1));
+        ReplyToPersistentBufferFanOutPart(ctx, f.FanOut, f.Destination, f.PartCookie);
+        // The normal reply timeout reports just the completed destination.
+        const auto partial = WaitFromDDisk<NDDisk::TEvWritePersistentBuffersResult>(ctx);
+        UNIT_ASSERT_VALUES_EQUAL(partial->Get()->Record.ResultSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(partial->Get()->Record.GetResult(0).GetPersistentBufferId().GetPDiskId(), 6);
+        UNIT_ASSERT(partial->Get()->Record.GetResult(0).GetResult().GetStatus() == TReplyStatus::OK);
+        SendToDDisk(ctx, f.FanOut.Coordinator, new TEvents::TEvPoison());
+        const auto result = WaitFromDDisk<NDDisk::TEvWritePersistentBuffersResult>(ctx);
+        UNIT_ASSERT_VALUES_EQUAL(result->Cookie, 123);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.ResultSize(), 1);
+        const auto& part = result->Get()->Record.GetResult(0);
+        UNIT_ASSERT_VALUES_EQUAL(part.GetPersistentBufferId().GetPDiskId(), 7);
+        UNIT_ASSERT(part.GetResult().GetStatus() == TReplyStatus::SESSION_MISMATCH);
     }
 
     Y_UNIT_TEST(PersistentBufferFanOutIgnoresLateResultAfterNodeDisconnected) {

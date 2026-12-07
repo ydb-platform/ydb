@@ -45,6 +45,7 @@ namespace NKikimr::NDDisk {
         std::unordered_map<ui64, ui64> InflightParts;
         std::unordered_map<ui64, TInflight> Inflights;
         std::unordered_map<ui64, TReadInflight> ReadInflights;
+        std::unordered_map<ui32, ui64> SubscriptionCookieByNode;
         ui64 NextCookie = 0;
         TActorId ParentId;
 

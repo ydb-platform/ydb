@@ -58,6 +58,11 @@ namespace NKikimr::NDDisk {
 
     void TWritePersistentBuffersRequestActor::Handle(TEvInterconnect::TEvNodeDisconnected::TPtr ev) {
         const ui32 node = ev->Get()->NodeId;
+        // A previous session can disconnect after we have sent another write to this node.
+        auto subscription = SubscriptionCookieByNode.find(node);
+        if (subscription != SubscriptionCookieByNode.end() && subscription->second == ev->Cookie) {
+            SubscriptionCookieByNode.erase(subscription);
+        }
         for (auto it = Inflights.begin(); it != Inflights.end(); ) {
             auto current = it++;
             for (auto& [partCookie, inflight] : current->second.Inflights) {
@@ -270,7 +275,11 @@ namespace NKikimr::NDDisk {
             // unset: TEvUndelivered then always means that the destination didn't get the write.
             auto h = std::make_unique<IEventHandle>(pbServiceId, SelfId(), msg.release(),
                 IEventHandle::FlagSubscribeOnSession | IEventHandle::FlagTrackDelivery, partCookie);
-            TActivationContext::Send(h.release());
+            const bool sent = TActivationContext::Send(std::move(h));
+            const ui32 node = pbServiceId.NodeId();
+            if (sent && node && node != SelfId().NodeId()) {
+                SubscriptionCookieByNode[node] = partCookie;
+            }
             auto [_, inserted2] = InflightParts.try_emplace(partCookie, cookie);
             Y_ABORT_UNLESS(inserted2);
 
@@ -313,9 +322,6 @@ namespace NKikimr::NDDisk {
         while (!Inflights.empty()) {
             auto& [cookie, i] = *Inflights.begin();
             for (auto& [partCookie, inflight] : i.Inflights) {
-                if (inflight.NodeId != SelfId().NodeId()) {
-                    Send(TActivationContext::InterconnectProxy(inflight.NodeId), new TEvents::TEvUnsubscribe());
-                }
                 if (!inflight.Received) {
                     inflight.Status = NKikimrBlobStorage::NDDisk::TReplyStatus::SESSION_MISMATCH;
                     inflight.ErrorReason = StoppingReason;
@@ -325,6 +331,9 @@ namespace NKikimr::NDDisk {
                 }
             }
             ReplyAndFinish(cookie);
+        }
+        for (const auto& [node, _] : SubscriptionCookieByNode) {
+            Send(TActivationContext::InterconnectProxy(node), new TEvents::TEvUnsubscribe());
         }
         TActor::PassAway();
     }

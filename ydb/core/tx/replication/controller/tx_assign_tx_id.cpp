@@ -27,6 +27,7 @@ void PersistAssignedTxIds(NIceDb::TNiceDb& db, const TGlobalWriteTxsDiff& change
 class TController::TTxAssignTxId: public TTxBase {
     THashMap<ui32, THolder<TEvService::TEvTxIdResult>> Result;
     bool TxIdsExhausted = false;
+    size_t AllocatedTxIdsAfterExecute = 0;
     ui64 CommitIntervalMs = 0;
 
     void Reply(const TVector<ui64>& pendingWriteTxIds) {
@@ -52,6 +53,16 @@ class TController::TTxAssignTxId: public TTxBase {
         }
     }
 
+    bool ShouldAssignAgain() const {
+        if (!Self->PendingTxId) {
+            return false;
+        }
+        if (!TxIdsExhausted) {
+            return true;
+        }
+        return Self->AllocatedTxIds->Count() > AllocatedTxIdsAfterExecute;
+    }
+
 public:
     explicit TTxAssignTxId(TController* self)
         : TTxBase("TxAssignTxId", self)
@@ -74,7 +85,7 @@ public:
             Self->PendingTxId.clear();
             return true;
         }
-        if (replication && AppData()->FeatureFlags.GetEnableCdcKeyRangeHeartbeats()) {
+        if (replication && AppData()->FeatureFlags.GetEnableCdcKeyRangePartitioning()) {
             CommitIntervalMs = replication->GetConfig().GetConsistencySettings()
                 .GetGlobal().GetCommitIntervalMilliSeconds();
         }
@@ -95,6 +106,7 @@ public:
             break;
         }
         TxIdsExhausted = !Self->PendingTxId.empty();
+        AllocatedTxIdsAfterExecute = Self->AllocatedTxIds->Count();
         return true;
     }
 
@@ -118,7 +130,7 @@ public:
 
         Self->AllocateTxIds(ctx);
 
-        if (!TxIdsExhausted && Self->PendingTxId) {
+        if (ShouldAssignAgain()) {
             Self->Execute(new TTxAssignTxId(Self), ctx);
         } else {
             Self->AssignTxIdInFlight = false;

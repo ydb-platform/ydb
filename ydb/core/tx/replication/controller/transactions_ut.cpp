@@ -1,14 +1,17 @@
 #include "controller_impl.h"
 
 #include <ydb/core/base/hive.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/replication/ut_helpers/mock_service.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
 #include <ydb/core/tx/replication/ut_helpers/test_table.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
+#include <ydb/library/testlib/helpers.h>
 #include <ydb/public/api/protos/draft/ydb_replication.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_replication.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+#include <util/generic/algorithm.h>
 #include <util/string/printf.h>
 
 namespace NKikimr::NReplication::NController {
@@ -250,6 +253,49 @@ Y_UNIT_TEST_SUITE(ReplicationTransactions) {
         Check(env, expected);
     }
 
+    Y_UNIT_TEST_TWIN(ShouldAssignPendingVersionWhenAllocationRacesDeferredAssignment, AllocationFirst) {
+        // given
+        TTransactionsEnv env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        NActors::TBlockEvents<TEvTxAllocatorClient::TEvAllocateResult> allocations(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == env.Controller;
+        });
+        env.SendAsync(env.TabletId, new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(1, 0)}));
+        runtime.WaitFor("allocation held", [&] { return allocations.size() == 1; });
+        const auto allocatedTxIds = allocations.front()->Get()->TxIds;
+
+        NActors::TBlockEvents<TEvTablet::TEvCommitResult> commits(runtime, [&](const auto& ev) {
+            return ev->Get()->TabletID == env.TabletId;
+        });
+        auto* heartbeat = new TEvService::TEvHeartbeat(TRowVersion(1, 0));
+        heartbeat->Record.MutableWorker()->CopyFrom(env.Worker);
+        env.SendAsync(env.Controller, heartbeat);
+        runtime.WaitFor("heartbeat commit held", [&] { return !commits.empty(); });
+        env.SendAsync(env.TabletId, new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(1, 0)}));
+        runtime.SimulateSleep(TDuration::MilliSeconds(10));
+        if (AllocationFirst) {
+            allocations.Stop().Unblock();
+        } else {
+            commits.Stop().Unblock();
+        }
+        runtime.SimulateSleep(TDuration::MilliSeconds(10));
+
+        // when
+        if (AllocationFirst) {
+            commits.Stop().Unblock();
+        } else {
+            allocations.Stop().Unblock();
+        }
+
+        // then
+        const auto result = runtime.GrabEdgeEvent<TEvService::TEvTxIdResult>(env.GetSender(), TDuration::Seconds(10));
+        UNIT_ASSERT_C(result, "pending version is not assigned");
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.VersionTxIdsSize(), 1);
+        const auto writeTxId = result->Get()->Record.GetVersionTxIds(0).GetTxId();
+        UNIT_ASSERT(IsIn(allocatedTxIds, writeTxId));
+        Check(env, {{10000, writeTxId}});
+    }
+
     Y_UNIT_TEST(RowConsistencyDoesNotReportGlobalTransactions) {
         TTransactionsEnv env(false);
         auto response = env.Send<TEvController::TEvDescribeReplicationResult>(env.TabletId, env.Request());
@@ -276,7 +322,7 @@ Y_UNIT_TEST_SUITE(ReplicationTransactions) {
     Y_UNIT_TEST(ShouldReplyIntervalBeginWhenKeyRangeHeartbeatsAreEnabled) {
         // given
         TTransactionsEnv env;
-        env.GetRuntime().GetAppData().FeatureFlags.SetEnableCdcKeyRangeHeartbeats(true);
+        env.GetRuntime().GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(true);
 
         // when
         const auto result = env.Send<TEvService::TEvTxIdResult>(env.TabletId,

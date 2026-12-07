@@ -8,10 +8,12 @@ PEERDIR(
     library/cpp/getopt
     library/cpp/svnversion
     library/cpp/threading/future
+    ydb/library/actors/testlib
 )
 
 SRCS(
     address_classifier_ut.cpp
+    async_backoff_ut.cpp
     bits_ut.cpp
     btree_cow_ut.cpp
     btree_ut.cpp
@@ -40,6 +42,7 @@ SRCS(
     page_map_ut.cpp
     queue_inplace_ut.cpp
     queue_oneone_inplace_ut.cpp
+    shared_backoff_ut.cpp
     simple_cache_ut.cpp
     spsc_circular_queue_ut.cpp
     token_bucket_ut.cpp

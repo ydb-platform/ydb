@@ -97,8 +97,9 @@ enum class EBalancerType {
     SpreadNeighbours,
     Storage,
     ScatterNamed, // balancing of a named resource, see TBalancerSettings::NamedResource
+    ScatterDataCenter, // balancing of tablet counts between data centers, see THive::CheckDataCenterBalance
 
-    Last = ScatterNamed,
+    Last = ScatterDataCenter,
 };
 
 constexpr std::size_t EBalancerTypeSize = static_cast<std::size_t>(EBalancerType::Last) + 1;
@@ -378,11 +379,38 @@ struct THiveSharedSettings {
 
 using TDrainTarget = std::variant<TNodeId, TBridgePileId>;
 
+enum class ENodeOverloadPolicy {
+    RespectMoveThreshold,
+    AllowAsFallback,
+};
+
 struct TDrainSettings {
     bool Persist = true;
     NKikimrHive::EDrainDownPolicy DownPolicy = NKikimrHive::EDrainDownPolicy::DRAIN_POLICY_KEEP_DOWN_UNTIL_RESTART;
     ui32 DrainInFlight = 0;
     bool Forward = true;
+    ENodeOverloadPolicy OverloadPolicy = ENodeOverloadPolicy::RespectMoveThreshold;
+};
+
+struct TNodeFilter {
+    TVector<TSubDomainKey> AllowedDomains;
+    TVector<TNodeId> AllowedNodes;
+    NKikimrHive::TDataCentersGroup AllowedDataCenters;
+    TSubDomainKey ObjectDomain;
+    TTabletTypes::EType TabletType = TTabletTypes::TypeInvalid;
+    bool MustBePrimaryPile = true;
+    TBridgePileId BackupPileId;
+    ui64 BackupPileAddedGeneration = 0;
+
+    const THive* Hive;
+
+    explicit TNodeFilter(const THive& hive);
+
+    TArrayRef<const TSubDomainKey> GetEffectiveAllowedDomains() const;
+
+    bool IsAllowedDataCenter(TDataCenterId dc) const;
+
+    bool IsAllowedPile(TBridgePileId pile) const;
 };
 
 struct TBalancerSettings {
@@ -396,6 +424,8 @@ struct TBalancerSettings {
     // When set, the balancer moves tablets to even out usage of this named resource
     // (FilterNodeIds are the source nodes), ResourceToBalance is ignored
     TString NamedResource;
+    // When set, tablets are moved only to the nodes matching it, in addition to their own filters
+    std::optional<TNodeFilter> TargetNodeFilter;
     // why this balancer was started, for the log: a short constant kind and the numbers behind the decision
     TString Trigger = "manual";
     TString TriggerDetails;
@@ -419,6 +449,7 @@ struct TBalancerRunStats {
         ui64 TabletsOnNodes = 0;        // running tablets on the considered nodes
         ui64 TabletsEligible = 0;       // of them, candidates for a move
         ui64 SkippedPolicy = 0;         // balancer policy forbids or the tablet type is in the ignore list
+        ui64 SkippedDataCenterBalance = 0; // tablet is excluded from data center balancing
         ui64 SkippedCooldown = 0;       // moved by the balancer recently
         ui64 SkippedNoMetric = 0;       // no metric of the balanced resource
         ui64 SkippedPinned = 0;         // the tablet is the reason of its node's load
@@ -436,6 +467,7 @@ struct TBalancerRunStats {
         TabletsOnNodes,
         TabletsEligible,
         SkippedPolicy,
+        SkippedDataCenterBalance,
         SkippedCooldown,
         SkippedNoMetric,
         SkippedPinned,
@@ -473,27 +505,6 @@ struct TBalancerStats {
     TInstant LastRunTimestamp;
     ui64 LastRunMovements = 0;
     TBalancerRunStats LastRun;
-};
-
-struct TNodeFilter {
-    TVector<TSubDomainKey> AllowedDomains;
-    TVector<TNodeId> AllowedNodes;
-    NKikimrHive::TDataCentersGroup AllowedDataCenters;
-    TSubDomainKey ObjectDomain;
-    TTabletTypes::EType TabletType = TTabletTypes::TypeInvalid;
-    bool MustBePrimaryPile = true;
-    TBridgePileId BackupPileId;
-    ui64 BackupPileAddedGeneration = 0;
-
-    const THive* Hive;
-
-    explicit TNodeFilter(const THive& hive);
-
-    TArrayRef<const TSubDomainKey> GetEffectiveAllowedDomains() const;
-
-    bool IsAllowedDataCenter(TDataCenterId dc) const;
-
-    bool IsAllowedPile(TBridgePileId pile) const;
 };
 
 struct TFollowerUpdates {

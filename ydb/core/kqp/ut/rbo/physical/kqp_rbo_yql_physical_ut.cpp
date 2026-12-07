@@ -20,6 +20,7 @@
 #include <ydb/core/kqp/query_data/kqp_prepared_query.h>
 #include <ydb/core/statistics/ut_common/ut_common.h>
 #include <ydb/core/tx/columnshard/engines/scheme/objects_cache.h>
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/library/actors/testlib/test_runtime.h>
@@ -687,6 +688,41 @@ using namespace NYdb::NTable;
 using namespace NYqlTests;
 
 Y_UNIT_TEST_SUITE(KqpRboYql) {
+
+    Y_UNIT_TEST_TWIN(StreamWriteForPredicateDml, Enabled) {
+        NKikimrConfig::TAppConfig config;
+        auto& tableService = *config.MutableTableServiceConfig();
+        tableService.SetEnableNewRBO(true);
+        DisableRowTableDmlFallbacks(tableService);
+        tableService.SetEnableStreamWrite(Enabled);
+        TKikimrRunner kikimr(TKikimrSettings(config).SetWithSampleTables(false));
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        const auto schema = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE A (k Uint64 NOT NULL, v Uint64, PRIMARY KEY (k));
+        )").GetValueSync();
+        UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
+
+        auto checkStreamWrite = [&](const TString& query, bool expected) {
+            const auto prepared = CompilePreparedQuery(kikimr, query);
+            size_t sinkCount = 0;
+            for (const auto& tx : prepared->GetPhysicalQuery().GetTransactions()) {
+                for (const auto& stage : tx.GetStages()) {
+                    for (const auto& sink : stage.GetSinks()) {
+                        const auto& internalSink = sink.GetInternalSink();
+                        UNIT_ASSERT_C(internalSink.HasTableSinkSettings(), query);
+                        UNIT_ASSERT_VALUES_EQUAL_C(internalSink.GetTableSinkSettings().GetEnableStreamWrite(), expected, query);
+                        ++sinkCount;
+                    }
+                }
+            }
+            UNIT_ASSERT_VALUES_EQUAL_C(sinkCount, 1, query);
+        };
+
+        checkStreamWrite("UPDATE A SET v = 8ul WHERE v = 7ul;", Enabled);
+        checkStreamWrite("DELETE FROM A WHERE v = 7ul;", Enabled);
+        checkStreamWrite("UPSERT INTO A SELECT k, v + 1ul AS v FROM A WHERE v = 7ul;", false);
+        checkStreamWrite("DELETE FROM A ON SELECT k FROM A WHERE v = 7ul;", false);
+    }
 
     Y_UNIT_TEST_TWIN(MultiConsumer, ColumnStore) {
         TestMultiConsumer(ColumnStore);

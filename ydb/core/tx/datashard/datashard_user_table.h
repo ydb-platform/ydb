@@ -387,7 +387,7 @@ struct TUserTable : public TThrRefBase {
         using EMode = NKikimrSchemeOp::ECdcStreamMode;
         using EFormat = NKikimrSchemeOp::ECdcStreamFormat;
         using EState = NKikimrSchemeOp::ECdcStreamState;
-        using EHeartbeatMode = NKikimrSchemeOp::ECdcStreamHeartbeatMode;
+        using EPartitioningMode = NKikimrSchemeOp::ECdcStreamPartitioningMode;
         using ECompression = NKikimrSchemeOp::ECdcStreamCompression;
 
         TString Name;
@@ -400,7 +400,7 @@ struct TUserTable : public TThrRefBase {
         TMaybe<TString> AwsRegion;
         bool UserSIDs = false;
         bool TraceIds = false;
-        EHeartbeatMode HeartbeatMode = NKikimrSchemeOp::ECdcStreamHeartbeatModeDirect;
+        EPartitioningMode PartitioningMode = NKikimrSchemeOp::ECdcStreamPartitioningModeDirect;
         ui64 AggregatorTabletId = 0;
         ECompression Compression = NKikimrSchemeOp::ECdcStreamCompressionNone;
         i32 CompressionLevel = 0;
@@ -417,7 +417,7 @@ struct TUserTable : public TThrRefBase {
             , SchemaChanges(streamDesc.GetSchemaChanges())
             , UserSIDs(streamDesc.GetUserSIDs())
             , TraceIds(streamDesc.GetTraceIds())
-            , HeartbeatMode(streamDesc.GetHeartbeatMode())
+            , PartitioningMode(streamDesc.GetPartitioningMode())
             , AggregatorTabletId(streamDesc.GetAggregatorTabletId())
             , Compression(streamDesc.GetCompression())
             , CompressionLevel(streamDesc.HasCompressionLevel() ? streamDesc.GetCompressionLevel() : 0)

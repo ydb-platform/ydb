@@ -740,7 +740,24 @@ bool TCms::CheckEvictVDisks(const TAction &action, TErrorInfo &error) const {
     }
 
     for (const auto node : ClusterInfo->HostNodes(action.GetHost())) {
-        if (!node->VDisks.empty()) {
+        if (!node->HasCompleteVDiskState()) {
+            error.Code = TStatus::DISALLOW_TEMP;
+            error.Reason = TStringBuilder() << "Waiting for VDisk status from host " << action.GetHost() << " to confirm donor release";
+            return false;
+        }
+        if (!node->DonorVDisks.empty()) {
+            error.Code = TStatus::DISALLOW_TEMP;
+            error.Reason = TStringBuilder() << "Donor VDisks release from host " << action.GetHost() << " has not yet been completed";
+            return false;
+        }
+        for (const auto &vdiskId : node->VDisks) {
+            if (State->Config.HostDrainAllowStaticToRemain
+                    && ClusterInfo->GetSupportsStaticGroupDonorReporting()
+                    && TClusterInfo::IsStaticGroupVDisk(vdiskId))
+            {
+                continue;
+            }
+
             error.Code = TStatus::DISALLOW_TEMP;
             error.Reason = TStringBuilder() << "VDisks eviction from host " << action.GetHost() << " has not yet been completed";
             return false;
@@ -3108,6 +3125,11 @@ void TCms::Handle(TEvCms::TEvPermissionRequest::TPtr &ev,
     } else {
         State->NextRequestId++;
         resp->Record.SetRequestId(reqId);
+
+        // Only pending actions or a granted permission need the eviction marker.
+        if (!scheduled.Request.ActionsSize() && !resp->Record.PermissionsSize()) {
+            scheduled.Request.ClearEvictVDisks();
+        }
 
         TAutoPtr<TRequestInfo> copy;
         if (scheduled.Request.ActionsSize() || scheduled.Request.GetEvictVDisks()) {

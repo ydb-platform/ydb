@@ -29,10 +29,28 @@ void PrepareScheme(NKikimrSchemeOp::TTableDescription& schema) {
     schema.ClearKeyColumnIds();
 }
 
-bool CheckColumnTypesConstraints(NKikimrSchemeOp::TTableDescription& desc, TString& errMsg) {
+bool CheckColumnConstraints(const NKikimrSchemeOp::TTableDescription& desc, TString& errMsg) {
     THashSet<TString> keyColumns(desc.GetKeyColumnNames().begin(), desc.GetKeyColumnNames().end());
+    THashSet<TString> sequenceColumns;
+    for (const auto& column : desc.GetColumns()) {
+        if (column.HasDefaultFromSequence()) {
+            sequenceColumns.insert(column.GetName());
+        }
+    }
 
     for (const auto& column : desc.GetColumns()) {
+        if (const auto& expression = column.GetDefaultFromExpression();
+            column.HasDefaultFromExpression() && expression.GetStored() && !expression.GetWritable())
+        {
+            for (const auto& dependency : expression.GetDependencyColumnNames()) {
+                if (sequenceColumns.contains(dependency)) {
+                    errMsg = TStringBuilder() << "STORED generated column '" << column.GetName()
+                        << "' cannot depend on Serial column '" << dependency << "'";
+                    return false;
+                }
+            }
+        }
+
         const auto& type = column.GetType();
         if (type == "Uuid") {
             if (!AppData()->FeatureFlags.GetEnableUuidAsPrimaryKey() && keyColumns.contains(column.GetName())) {
@@ -624,7 +642,7 @@ public:
 
         TString errStr;
 
-        if (!CheckColumnTypesConstraints(schema, errStr)) {
+        if (!CheckColumnConstraints(schema, errStr)) {
             result->SetError(NKikimrScheme::StatusPreconditionFailed, errStr);
             return result;
         }

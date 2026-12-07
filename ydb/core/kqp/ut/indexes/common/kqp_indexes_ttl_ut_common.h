@@ -11,6 +11,9 @@ struct TTtlNotAllowedIndexTestConfig {
     std::string IndexInCreateTable;
     std::string AlterAddIndex;
     std::string ExpectedError;
+    // Some compact index types support TTL behind a feature flag. When the flag
+    // is enabled the same scenarios must succeed instead of returning an error.
+    bool TtlAllowed = false;
 };
 
 void TestTtlNotAllowedBoth(NYdb::NQuery::TQueryClient db, const TTtlNotAllowedIndexTestConfig& config);

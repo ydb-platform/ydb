@@ -48,8 +48,8 @@ void TDeferredAction::OnAlarm() {
     TRpcRequestSettings settings;
     settings.PreferredEndpoint = TEndpointKey(Endpoint_, 0);
     settings.Deadline = GlobalDeadline_;
-    if (DispatchDiscoveryResponse_) {
-        settings.DispatchDiscoveryResponse = true;
+    settings.DispatchDiscoveryResponse = DispatchDiscoveryResponse_;
+    if (DispatchDiscoveryResponse_ && !DbDriverState_->EndpointPool.GetEndpoint(settings.PreferredEndpoint)) {
         settings.EndpointPolicy = TRpcRequestSettings::TEndpointPolicy::UseDiscoveryEndpoint;
     }
 

@@ -555,7 +555,8 @@ void TGRpcConnectionsImpl::SetGrpcCompressionAlgorithm(NYdbGrpc::TGRpcClientConf
 TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr dbState) {
     Ydb::Discovery::ListEndpointsRequest request;
     request.set_database(TStringType{dbState->Database});
-    const auto [hash, dispatch] = dbState->EndpointPool.GetInFlightDiscovery();
+    auto discovery = dbState->EndpointPool.GetInFlightDiscovery();
+    const auto& hash = discovery.first;
     request.set_snapshot_hash(hash.data(), hash.size());
     IQueueClientContextPtr poll;
     if (!hash.empty()) {
@@ -577,7 +578,7 @@ TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr d
 
     TRpcRequestSettings rpcSettings;
     rpcSettings.DiscoveryLongPoll = !hash.empty();
-    rpcSettings.DispatchDiscoveryResponse = dispatch;
+    rpcSettings.DispatchDiscoveryResponse = discovery.second;
     rpcSettings.Deadline = TDeadline::AfterDuration(hash.empty() ? GET_ENDPOINTS_TIMEOUT : TDeadline::SafeDurationCast(DiscoveryLongPollTimeout_));
     rpcSettings.IncludeObservabilityInBuildInfo = true;
 
@@ -592,7 +593,7 @@ TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr d
     std::weak_ptr<TDbDriverState> weakState = dbState;
 
     auto driverScope = DriverScope_;
-    return promise.GetFuture().Apply([this, weakState, driverScope = std::move(driverScope), hash, poll = std::move(poll)](NThreading::TFuture<TListEndpointsResult> future) mutable {
+    return promise.GetFuture().Apply([this, weakState, driverScope = std::move(driverScope), hash = std::move(discovery.first), poll = std::move(poll)](NThreading::TFuture<TListEndpointsResult> future) mutable {
         const bool cancelled = poll && poll->IsCancelled();
         poll.reset();
         auto strong = weakState.lock();

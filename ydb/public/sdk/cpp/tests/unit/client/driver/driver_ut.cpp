@@ -885,8 +885,9 @@ not-base64
             reply("", EStatus::ABORTED);
 
             const auto backoffEnd = now + TDeadline::SafeDurationCast(ENDPOINT_UPDATE_PERIOD);
+            now = backoffEnd - 3 * DISCOVERY_RECHECK_PERIOD;
             UNIT_ASSERT(pool.UpdateAsync(EUpdate::UserRequest).Started);
-            now = backoffEnd - 2 * DISCOVERY_RECHECK_PERIOD;
+            now += DISCOVERY_RECHECK_PERIOD;
             reply("a");
             now += DISCOVERY_RECHECK_PERIOD - TDeadline::Duration(1);
             UNIT_ASSERT(!pool.UpdateAsync(EUpdate::UserRequest).Started);

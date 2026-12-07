@@ -203,6 +203,15 @@ bool TBackupTransactionOperator::DoIsAsync() const {
     return true;
 }
 
+bool TBackupTransactionOperator::DoIsProposeFinishPendingOnTabletInit(TColumnShard& owner) const {
+    if (AlreadyCompleted || !ExportTask) {
+        return false;
+    }
+    // The started export actor finishes the propose when the session is finished or aborted.
+    return owner.GetBackgroundSessionsManager()->IsSessionReadyForStart(
+        ExportTask->GetClassName(), ::ToString(ExportTask->GetIdentifier().GetSchemeShardLocalPathId().GetRawValue()));
+}
+
 TString TBackupTransactionOperator::DoGetOpType() const {
     return "Backup";
 }

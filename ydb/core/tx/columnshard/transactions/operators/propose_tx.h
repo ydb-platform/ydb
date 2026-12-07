@@ -10,10 +10,6 @@ private:
     using TBase = TTxController::ITransactionOperator;
 
 protected:
-    virtual bool DoCheckTxInfoForReply(const TFullTxInfo& originalTxInfo) const override {
-        return GetTxInfo() == originalTxInfo;
-    }
-
     std::unique_ptr<TEvColumnShard::TEvProposeTransactionResult> BuildProposeResultEvent(const TColumnShard& owner) const;
     virtual void DoSendReply(TColumnShard& owner, const TActorContext& ctx) override;
 

@@ -223,18 +223,10 @@ bool TController::AdvanceCollectingSchemaBarrier(
         {"replicationId", key.first},
         {"targetId", key.second},
         {"workers", barrier.ExpectedWorkers.size()});
-    auto replication = Find(key.first);
-    NKikimrReplicationController::TSchemaBarrierFlushTxIds capturedTxIds;
-    if (replication && IsGlobalConsistency(*replication)) {
-        for (const auto& [_, writeTxId] : GlobalWriteTxs.GetAssignedTxIds()) {
-            barrier.CapturedTxIds.push_back(writeTxId);
-            capturedTxIds.AddWriteTxIds(writeTxId);
-        }
-    }
     barrier.Phase = ESchemaBarrierPhase::Altering;
     db.Table<Schema::Targets>().Key(key.first, key.second).Update(
         NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(static_cast<ui8>(barrier.Phase)),
-        NIceDb::TUpdate<Schema::Targets::SchemaBarrierFlushTxIds>(capturedTxIds.SerializeAsString()));
+        NIceDb::TUpdate<Schema::Targets::SchemaBarrierFlushTxIds>(TString()));
     return true;
 }
 
@@ -878,9 +870,13 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
         return;
     }
 
+    const bool global = IsGlobalConsistency(*replication);
     const TSchemaChangeDstAlterSettings settings{
         .TxId = it->second.DstAlterTxId,
-        .GlobalConsistency = IsGlobalConsistency(*replication),
+        .RequireTxIdCapture = global
+            && !GlobalWriteTxs.GetAssignedTxIds().empty()
+            && it->second.CapturedTxIds.empty(),
+        .GlobalConsistency = global,
     };
     const auto actorId = ctx.Register(CreateSchemaChangeDstAlterer(ctx.SelfID, replication->GetSchemeShardId(),
         key.first, key.second, target->GetKind(), target->GetDstPathId(), it->second.Schema, settings));
@@ -1010,6 +1006,7 @@ class TController::TTxSchemaChangeDstAlterResult : public TTxBase {
     THashMap<TWorkerId, ui64> ReleaseOffsets;
     NKikimrReplication::TSchemaChange Schema;
     bool AwaitPostSchemaHeartbeats = false;
+    bool RestartAlter = false;
     bool Failed = false;
 
     bool ResetsHeartbeats() const {
@@ -1080,6 +1077,19 @@ public:
                     NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
                     NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
             }
+            return true;
+        }
+
+        if (Event->Get()->RequiresTxIdCapture) {
+            auto& barrier = it->second;
+            NKikimrReplicationController::TSchemaBarrierFlushTxIds capturedTxIds;
+            for (const auto& [_, writeTxId] : Self->GlobalWriteTxs.GetAssignedTxIds()) {
+                barrier.CapturedTxIds.push_back(writeTxId);
+                capturedTxIds.AddWriteTxIds(writeTxId);
+            }
+            db.Table<Schema::Targets>().Key(key.first, key.second).Update(
+                NIceDb::TUpdate<Schema::Targets::SchemaBarrierFlushTxIds>(capturedTxIds.SerializeAsString()));
+            RestartAlter = true;
             return true;
         }
 
@@ -1160,6 +1170,11 @@ public:
         const auto alterer = Self->SchemaChangeDstAlterers.find(key);
         if (alterer != Self->SchemaChangeDstAlterers.end() && alterer->second == Event->Sender) {
             Self->SchemaChangeDstAlterers.erase(alterer);
+        }
+
+        if (RestartAlter) {
+            Self->StartSchemaChangeDstAlter(key, ctx);
+            return;
         }
 
         if (Failed) {

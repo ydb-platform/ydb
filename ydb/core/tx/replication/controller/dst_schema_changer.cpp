@@ -566,6 +566,13 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
                 TStringBuilder() << "destination schema differs after the DDL transaction completed: " << error);
         }
 
+        if (RequireTxIdCapture && HasTableChanges()) {
+            auto result = MakeHolder<TEvPrivate::TEvSchemaChangeDstAlterResult>(ReplicationId, TargetId, TxId);
+            result->RequiresTxIdCapture = true;
+            Send(Parent, result.Release());
+            return PassAway();
+        }
+
         if (!TxId) {
             // A no-op description must not leave an unproposed transaction id
             // in durable barrier state: recovery would wait for it forever.
@@ -713,6 +720,7 @@ public:
         , DesiredSchema(desiredSchema)
         , LogPrefix(CreateActorLogPrefix("SchemaChangeDstAlterer", ReplicationId, TargetId))
         , TxId(settings.TxId)
+        , RequireTxIdCapture(settings.RequireTxIdCapture)
         , GlobalConsistency(settings.GlobalConsistency)
         , ReadyIndex(settings.IndexName)
         , SnapshotTxId(settings.SnapshotTxId)
@@ -748,6 +756,7 @@ private:
 
     ui64 TxId = 0;
     ui64 AllocatedTxId = 0;
+    const bool RequireTxIdCapture;
     const bool GlobalConsistency;
     const TString ReadyIndex;
     const ui64 SnapshotTxId;

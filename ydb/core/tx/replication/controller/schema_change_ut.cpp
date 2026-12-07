@@ -6507,6 +6507,69 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         CheckDoneWithCreatingIndexStream(true);
     }
 
+    Y_UNIT_TEST(ShouldApplyIndexOnlyBarrierWhenUnrelatedIndexJoinStalls) {
+        // given
+        TEnv env(MakeIndexReplicationFlags());
+        const auto info = StartReplication(env, 2, "root@builtin", true);
+        const auto controllerId = info.ControllerId;
+        auto& runtime = env.GetRuntime();
+        const auto firstRun = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto secondRun = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const bool firstWritesReplica1 = TPathId::FromProto(firstRun->Get()->Record
+            .GetCommand().GetLocalTableWriter().GetPathId()) == env.GetPathId("/Root/replica1");
+        const auto altered = TWorkerId::Parse((firstWritesReplica1 ? firstRun : secondRun)->Get()->Record.GetWorker());
+        const auto building = TWorkerId::Parse((firstWritesReplica1 ? secondRun : firstRun)->Get()->Record.GetWorker());
+        AttachWorkers(env, controllerId, {altered, building});
+
+        NYdb::NTable::TTableClient client(env.GetDriver(), NYdb::NTable::TClientSettings()
+            .DiscoveryEndpoint(env.GetEndpoint())
+            .Database(env.GetDatabase()));
+        auto session = client.CreateSession().GetValueSync().GetSession();
+        const auto schema = MakeSyncIndexSchemaChange();
+
+        AddSyncIndex(session, "/Root/table2", "by_value");
+        env.SendAsync(controllerId, MakeSchemaChangeReport(building, schema));
+        runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
+        const auto stalled = TWorkerId::Parse(runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender())
+            ->Get()->Record.GetWorker());
+        AttachWorkers(env, controllerId, {altered, building, stalled});
+
+        auto progress = MakeHolder<TEvService::TEvIndexBuildProgress>();
+        stalled.Serialize(*progress->Record.MutableWorker());
+        progress->Record.MutableProgress()->SetOffset(1);
+        progress->Record.MutableProgress()->SetSwitchOffset(1);
+        TRowVersion(200, 9).ToProto(progress->Record.MutableProgress()->MutableMaxVersion());
+        TRowVersion(200, 10).ToProto(progress->Record.MutableProgress()->MutableHeartbeat());
+        env.Send<TEvService::TEvIndexBuildProgressResult>(controllerId, std::move(progress));
+        const auto joining = ReadIndexBuild(env, controllerId, stalled);
+        UNIT_ASSERT(joining.GetPhase() == NKikimrReplication::TIndexBuildState::JOINING);
+        const auto join = TRowVersion::FromProto(joining.GetJoinVersion());
+
+        CompleteSchemaChange(env, controllerId, building, schema);
+        SendHeartbeat(env, controllerId, altered, TRowVersion(300, 0));
+        SendHeartbeat(env, controllerId, building, TRowVersion(300, 0));
+        WaitForAppliedSchemaBarrier(env, controllerId, building);
+
+        AddSyncIndex(session, "/Root/table1", "by_value");
+        env.SendAsync(controllerId, MakeSchemaChangeReport(altered, schema));
+        runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
+        const auto added = TWorkerId::Parse(runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender())
+            ->Get()->Record.GetWorker());
+        AttachWorkers(env, controllerId, {altered, building, stalled, added});
+        CompleteSchemaChange(env, controllerId, altered, schema);
+        const auto afterJoin = TRowVersion(join.Step + 10000, 0);
+
+        // when
+        for (const auto& worker : {altered, building}) {
+            SendHeartbeat(env, controllerId, worker, afterJoin);
+        }
+
+        // then
+        WaitForAppliedSchemaBarrier(env, controllerId, altered);
+        UNIT_ASSERT(ReadIndexBuild(env, controllerId, stalled).GetPhase()
+            == NKikimrReplication::TIndexBuildState::JOINING);
+    }
+
     Y_UNIT_TEST(SourceAddSyncIndexWithGlobalConsistency) {
         TEnv env(MakeIndexReplicationFlags());
         const auto info = StartReplication(env, 1, "root@builtin", true, false,

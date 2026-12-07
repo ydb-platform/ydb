@@ -2673,7 +2673,11 @@ private:
                             "Column FAMILY is not supported for column tables"));
                         return TStatus::Error;
                     }
-                    addedColumns.emplace(name, std::move(columnMeta));
+                    if (!addedColumns.emplace(name, std::move(columnMeta)).second) {
+                        ctx.AddError(TIssue(ctx.GetPosition(nameNode.Pos()), TStringBuilder()
+                            << "Duplicate column: " << name << "."));
+                        return TStatus::Error;
+                    }
                 }
             } else if (name == "dropColumns") {
                 auto listNode = action.Value().Cast<TCoAtomList>();

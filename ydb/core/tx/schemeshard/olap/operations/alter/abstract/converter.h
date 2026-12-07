@@ -7,6 +7,7 @@
 #include <google/protobuf/descriptor.h>
 #include <google/protobuf/unknown_field_set.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/is_in.h>
 #include <util/string/builder.h>
 
@@ -77,12 +78,11 @@ private:
             if (dsDescription.HasDetailedMetricsSettings()) {
                 return TConclusionStatus::Fail("Metrics settings are not supported for column tables");
             }
-            if (dsDescription.HasPartitionConfig()) {
-                auto partitionSettings = dsDescription.GetPartitionConfig();
-                partitionSettings.ClearColumnFamilies(); // Already converted above.
-                if (partitionSettings.ByteSizeLong() != 0) {
-                    return TConclusionStatus::Fail("Row-table partition settings are not supported for column tables");
-                }
+            if (dsDescription.GetPartitionConfig().ByteSizeLong() != 0) {
+                return TConclusionStatus::Fail("Row-table partition settings are not supported for column tables");
+            }
+            if (AnyOf(dsDescription.GetColumns(), [](const auto& column) { return column.HasDefaultFromLiteral(); })) {
+                return TConclusionStatus::Fail("Literal column defaults are not supported alongside statistics on column tables");
             }
             static constexpr TStringBuf supportedFields[] = {
                 "Name", "Path", "TableSchemaVersion",

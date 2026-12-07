@@ -352,6 +352,10 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
             UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(),
                 "EQ_HEIGHT_HISTOGRAM is not supported for column 'payload' of type Json");
         }
+        const auto duplicate = explain("ADD COLUMN payload Int32, ADD COLUMN payload Json, "
+            "ADD STATISTICS hist ON (payload) WITH (EQ_HEIGHT_HISTOGRAM)");
+        UNIT_ASSERT(!duplicate.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(duplicate.GetIssues().ToString(), "Duplicate column: payload.");
         const auto valid = explain("ADD STATISTICS hist ON (payload) WITH (EQ_HEIGHT_HISTOGRAM), ADD COLUMN payload Int32");
         UNIT_ASSERT_C(valid.IsSuccess(), valid.GetIssues().ToString());
         checkSchema({"id", "a", "b"}, {{"ab", {"a", "b"}}, {"ba", {"b", "a"}}, {"keep_b", {"b"}}});
@@ -455,6 +459,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         NKikimrConfig::TFeatureFlags featureFlags;
         featureFlags.SetEnableColumnStatistics(true);
         featureFlags.SetEnableDataShardDetailedMetrics(true);
+        featureFlags.SetEnableCsDefaultValues(true);
         TKikimrRunner kikimr(featureFlags);
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
@@ -526,6 +531,13 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         alter(drop + " set_metrics_settings { metrics_level: METRICS_LEVEL_TABLE }",
             "Metrics settings are not supported for column tables");
         alter(drop + " set_key_bloom_filter: ENABLED", "Row-table partition settings are not supported for column tables");
+        alter(drop + R"( alter_storage_settings { tablet_commit_log0 { media: "ssd" } })",
+            "Row-table partition settings are not supported for column tables");
+        alter(drop + R"(
+            add_columns { name: "value" type { optional_type { item { type_id: UINT64 } } }
+                from_literal { type { type_id: UINT64 } value { uint64_value: 7 } } }
+            add_statistics { name: "by_value" columns: "value" types: EQ_HEIGHT_HISTOGRAM }
+        )", "Literal column defaults are not supported alongside statistics");
         UNIT_ASSERT(describeStatistics() == before);
 
         alter(drop + R"(

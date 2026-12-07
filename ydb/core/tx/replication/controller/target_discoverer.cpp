@@ -28,16 +28,20 @@
 namespace NKikimr::NReplication::NController {
 
 TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry> ExpandTableTargets(const TString& srcPath,
-    const TString& dstPath, const NYdb::NTable::TTableDescription& desc)
+    const TString& dstPath, const NYdb::NTable::TTableDescription& desc, bool replicaLocalFulltext)
 {
     TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry> result;
 
     const auto& target = result.emplace_back(TReplication::ETargetKind::Table,
-        std::make_shared<TTargetTable::TTableConfig>(srcPath, dstPath));
+        std::make_shared<TTargetTable::TTableConfig>(srcPath, dstPath, replicaLocalFulltext));
     YDB_LOG_INFO("Add target",
         {"srcPath", target.Config->GetSrcPath()},
         {"dstPath", target.Config->GetDstPath()},
         {"kind", target.Kind});
+
+    if (replicaLocalFulltext) {
+        return result;
+    }
 
     const bool compactFulltext = AppData()->FeatureFlags.GetEnableCompactFulltextIndex();
     for (const auto& index : desc.GetIndexDescriptions()) {
@@ -207,7 +211,13 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
             }
             ReportStatus(*it, {});
 
-            auto targets = ExpandTableTargets(path.first, path.second, description);
+            const auto& flags = AppData()->FeatureFlags;
+            const bool replicaLocalFulltext = flags.GetEnableReplicaLocalFulltextReplication()
+                && flags.GetEnableCompactFulltextIndex()
+                && Config.GetInitialScan()
+                && Config.GetConsistencySettings().HasRow()
+                && IsReplicaLocalFulltextSource(sourceTable);
+            auto targets = ExpandTableTargets(path.first, path.second, description, replicaLocalFulltext);
             std::move(targets.begin(), targets.end(), std::back_inserter(ToAdd));
         } else {
             YDB_LOG_ERROR("Describe table failed",

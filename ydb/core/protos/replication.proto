@@ -461,6 +461,7 @@ message TLocalTableWriterSettings {
     optional NKikimrProto.TPathID PathId = 1;
     optional bool IndexBuild = 2 [default = false];
     optional TIndexBuildProgress IndexBuildProgress = 3;
+    optional string ReplicaLocalFulltextPath = 4;
 }
 
 message TTransferWriterSettings {

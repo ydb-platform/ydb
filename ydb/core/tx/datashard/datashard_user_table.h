@@ -443,6 +443,7 @@ struct TUserTable : public TThrRefBase {
         NKikimrSchemeOp::TTableReplicationConfig::EReplicationMode Mode;
         NKikimrSchemeOp::TTableReplicationConfig::EConsistencyLevel ConsistencyLevel;
         NKikimrSchemeOp::TTableReplicationConfig::EImportState ImportState;
+        bool ReplicaLocalFulltext = false;
 
         TReplicationConfig()
             : Mode(NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE)
@@ -455,6 +456,7 @@ struct TUserTable : public TThrRefBase {
             : Mode(config.GetMode())
             , ConsistencyLevel(config.GetConsistencyLevel())
             , ImportState(config.GetImportState())
+            , ReplicaLocalFulltext(config.GetReplicaLocalFulltext())
         {
         }
 
@@ -470,6 +472,7 @@ struct TUserTable : public TThrRefBase {
             proto.SetMode(Mode);
             proto.SetConsistencyLevel(ConsistencyLevel);
             proto.SetImportState(ImportState);
+            proto.SetReplicaLocalFulltext(ReplicaLocalFulltext);
         }
     };
 

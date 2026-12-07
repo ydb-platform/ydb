@@ -2,6 +2,8 @@
 
 #include "datashard_write_operation.h"
 #include "datashard_kqp.h"
+#include <ydb/core/tx/replication/common/replica_local.h>
+
 #include <ydb/core/tx/locks/locks.h>
 #include "datashard_impl.h"
 #include "datashard_failpoints.h"
@@ -27,6 +29,9 @@ TValidatedWriteTx::TValidatedWriteTx(TDataShard* self, ui64 globalTxId, TInstant
     : KeyValidator(*self)
     , TabletId(self->TabletID())
     , IsImmediate(ev.Record.GetTxMode() == NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE)
+    , ReplicaLocalIndexWrite(TStringBuf(ev.Record.GetUserSID()).StartsWith(NReplication::ReplicaLocalWriterSidPrefix)
+        && TStringBuf(ev.Record.GetUserSID()).EndsWith(NReplication::ReplicaLocalWriterSidSuffix))
+    , ReplicaLocalIndexTarget(ReplicaLocalIndexWrite ? NReplication::ParseReplicaLocalWriterSid(ev.Record.GetUserSID()) : TPathId{})
     , GlobalTxId(globalTxId)
     , ReceivedAt(receivedAt)
     , MvccSnapshotRead(mvccSnapshotRead)

@@ -15,6 +15,6 @@ IActor* CreateTargetDiscoverer(const TActorId& parent, ui64 rid, const TActorId&
 
 // The table target and its index targets, as discovery adds them.
 TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry> ExpandTableTargets(const TString& srcPath,
-    const TString& dstPath, const NYdb::NTable::TTableDescription& desc);
+    const TString& dstPath, const NYdb::NTable::TTableDescription& desc, bool replicaLocalFulltext = false);
 
 }

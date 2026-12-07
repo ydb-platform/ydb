@@ -187,7 +187,8 @@ class TController::TTxInit: public TTxBase {
             TReplication::ITarget::IConfig::TPtr config;
             switch (kind) {
             case TReplication::ETargetKind::Table:
-                config = std::make_shared<TTargetTable::TTableConfig>(srcPath, dstPath);
+                config = std::make_shared<TTargetTable::TTableConfig>(srcPath, dstPath,
+                    rowset.GetValueOrDefault<Schema::Targets::ReplicaLocalFulltext>(false));
                 break;
             case TReplication::ETargetKind::IndexTable:
                 config = std::make_shared<TTargetIndexTable::TIndexTableConfig>(srcPath, dstPath, srcIsImpl,

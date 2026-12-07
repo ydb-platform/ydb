@@ -309,6 +309,10 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
             }
         }
         ReportStatus({});
+        if (ReplicaLocalFulltext && !IsReplicaLocalFulltextSource(sourceTable)) {
+            return Error(NKikimrScheme::StatusPreconditionFailed,
+                "Source schema changed before replica-local full-text bootstrap");
+        }
 
         BootstrapIndexTargets.clear();
         DeferredIndexes.clear();
@@ -511,7 +515,7 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         }
 
         FillReplicationConfig(*desc->MutableReplicationConfig());
-        if (scheme.indexes_size()) {
+        if (scheme.indexes_size() && !ReplicaLocalFulltext) {
             for (auto& index : *TxBody.MutableCreateIndexedTable()->MutableIndexDescription()) {
                 // Local indexes live inside the table and have no impl tables to replicate.
                 // Async indexes are maintained by the destination's own change exchange.
@@ -616,6 +620,9 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
 
     void FillReplicationConfig(NKikimrSchemeOp::TTableReplicationConfig& replicationConfig) const {
         NController::FillReplicationConfig(replicationConfig, Mode, Consistency);
+        if (ReplicaLocalFulltext) {
+            replicationConfig.SetReplicaLocalFulltext(true);
+        }
         if (CreatePlaceholder) {
             replicationConfig.SetImportState(NKikimrSchemeOp::TTableReplicationConfig::WAITING_IMPORT);
         }
@@ -1016,6 +1023,10 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
             }
 
             if (!CheckReplicationConfig(got.GetReplicationConfig(), Mode, Consistency, error)) {
+                return false;
+            }
+            if (got.GetReplicationConfig().GetReplicaLocalFulltext() != ReplicaLocalFulltext) {
+                error = "Replica-local index maintenance mode mismatch";
                 return false;
             }
 
@@ -1549,7 +1560,8 @@ public:
             bool strictOwnership = false,
             bool probeOnly = false,
             std::optional<THashSet<TString>> discoveredIndexes = {},
-            bool canDeferIndexCreation = false)
+            bool canDeferIndexCreation = false,
+            bool replicaLocalFulltext = false)
         : Parent(parent)
         , SchemeShardId(schemeShardId)
         , YdbProxy(proxy)
@@ -1566,6 +1578,7 @@ public:
         , InitialScan(initialScan)
         , DiscoveredIndexes(std::move(discoveredIndexes))
         , CanDeferIndexCreation(canDeferIndexCreation)
+        , ReplicaLocalFulltext(replicaLocalFulltext)
         , Switchover(switchover)
         // A switchover destination already exists and holds its data: there is no placeholder to
         // create for it, paused or not.
@@ -1690,6 +1703,7 @@ private:
     const bool InitialScan;
     const std::optional<THashSet<TString>> DiscoveredIndexes;
     const bool CanDeferIndexCreation;
+    const bool ReplicaLocalFulltext;
     std::optional<NYdb::NTable::TTableDescription> SourceTableForReconciliation;
     TVector<TUndiscoveredIndex> UndiscoveredIndexes;
     TVector<TReplication::ITarget::IConfig::TPtr> BootstrapIndexTargets;
@@ -1808,7 +1822,8 @@ IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorC
     const bool scanSpecializedIndex = target->IsIndexBuild()
         && (target->GetConfig()->IsFulltextOrJsonIndex() || target->GetConfig()->IsRowIdIndex());
     std::optional<THashSet<TString>> discoveredIndexes;
-    if (target->GetKind() == TReplication::ETargetKind::Table && replication->GetConfig().GetInitialScan()) {
+    if (target->GetKind() == TReplication::ETargetKind::Table && replication->GetConfig().GetInitialScan()
+            && !target->GetConfig()->IsReplicaLocalFulltext()) {
         discoveredIndexes.emplace();
         for (const auto* peer : replication->GetTargets()) {
             if (peer->GetKind() == TReplication::ETargetKind::IndexTable
@@ -1828,7 +1843,7 @@ IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorC
         target->GetStreamName(), target->GetStreamName() ? target->GetStreamPath() : TString(),
         IsSchemaSync(replication->GetConfig()), probeOnly,
         std::move(discoveredIndexes),
-        target->GetStreamSchemaChanges().value_or(false));
+        target->GetStreamSchemaChanges().value_or(false), target->GetConfig()->IsReplicaLocalFulltext());
 }
 
 IActor* CreateDstCreator(const TActorId& parent, ui64 schemeShardId, const TActorId& proxy,
@@ -1837,12 +1852,12 @@ IActor* CreateDstCreator(const TActorId& parent, ui64 schemeShardId, const TActo
         EReplicationMode mode, EConsistencyLevel consistency, bool initialScan,
         TReplication::EState desiredState, bool switchover,
         const TString& streamName, const TString& streamPath, bool strictOwnership, bool probeOnly,
-        std::optional<THashSet<TString>> discoveredIndexes, bool canDeferIndexCreation)
+        std::optional<THashSet<TString>> discoveredIndexes, bool canDeferIndexCreation, bool replicaLocalFulltext)
 {
     return new TDstCreator(parent, schemeShardId, proxy, pathId, rid, tid, kind, srcPath, dstPath,
         mode, consistency, database, initialScan, desiredState, switchover, {},
         streamName, streamPath, strictOwnership, probeOnly,
-        std::move(discoveredIndexes), canDeferIndexCreation);
+        std::move(discoveredIndexes), canDeferIndexCreation, replicaLocalFulltext);
 }
 
 IActor* CreateDstTopicCreator(const TActorId& parent, ui64 schemeShardId, const TActorId& proxy,

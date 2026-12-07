@@ -385,6 +385,7 @@ message TTableReplicationConfig {
     // Empty is a mismatch; SnapshotFeedsKnown tells that apart from never enumerated.
     repeated TAsyncReplicationFeed SnapshotReplicationFeeds = 6;
     optional bool SnapshotFeedsKnown = 7 [default = false];
+    optional bool ReplicaLocalFulltext = 8 [default = false];
 }
 
 message TTableIncrementalBackupConfig {

@@ -996,6 +996,8 @@ Y_UNIT_TEST_SUITE(Worker) {
 
         auto report = runtime.GrabEdgeEventRethrow<TEvService::TEvSchemaChangeReport>(edge);
         UNIT_ASSERT(!report->Get()->Record.GetApplied());
+        NActors::TBlockEvents<TEvWorker::TEvSchemaChangeApplied> replacementApplied(runtime,
+            [&](const auto&) { return writerGeneration == 2; });
         auto release = MakeHolder<TEvService::TEvSchemaChangeResult>();
         release->Record.MutableSchema()->CopyFrom(schema);
         release->Record.SetOffset(42);
@@ -1003,10 +1005,8 @@ Y_UNIT_TEST_SUITE(Worker) {
 
         report = runtime.GrabEdgeEventRethrow<TEvService::TEvSchemaChangeReport>(edge);
         UNIT_ASSERT(report->Get()->Record.GetApplied());
-        // Wait for the replacement writer to apply the replayed release before acknowledging it.
-        report = runtime.GrabEdgeEventRethrow<TEvService::TEvSchemaChangeReport>(edge, TDuration::Seconds(30));
-        UNIT_ASSERT(report);
-        UNIT_ASSERT(report->Get()->Record.GetApplied());
+        runtime.WaitFor("replacement writer to apply the replayed release",
+            [&] { return !replacementApplied.empty(); }, TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_EQUAL(writerGeneration, 2);
 
         auto applied = MakeHolder<TEvService::TEvSchemaChangeResult>();
@@ -1015,15 +1015,14 @@ Y_UNIT_TEST_SUITE(Worker) {
         applied->Record.SetApplied(true);
         runtime.Send(new IEventHandle(worker, edge, applied.Release()));
 
-        checkpoint = runtime.GrabEdgeEventRethrow<TEvWorker::TEvCommit>(edge);
+        UNIT_ASSERT(!runtime.GrabEdgeEvent<TEvWorker::TEvCommit>(edge, TDuration::Seconds(1)));
+        replacementApplied.Stop().Unblock();
+        checkpoint = runtime.GrabEdgeEventRethrow<TEvWorker::TEvCommit>(edge, TDuration::Seconds(30));
+        UNIT_ASSERT(checkpoint);
         UNIT_ASSERT_VALUES_EQUAL(checkpoint->Get()->Offset, 43);
         runtime.Send(new IEventHandle(worker, reader, new TEvWorker::TEvCommitResult(43)));
 
         report = runtime.GrabEdgeEventRethrow<TEvService::TEvSchemaChangeReport>(edge);
-        if (!report->Get()->Record.GetCompleted()) {
-            UNIT_ASSERT(report->Get()->Record.GetApplied());
-            report = runtime.GrabEdgeEventRethrow<TEvService::TEvSchemaChangeReport>(edge);
-        }
         UNIT_ASSERT(report->Get()->Record.GetCompleted());
 
         // Recreate only the reader after the post-schema checkpoint is

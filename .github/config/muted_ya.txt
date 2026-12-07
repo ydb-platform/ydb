@@ -1,5 +1,4 @@
 ydb/core/blob_depot/ut BlobDepotAgentDisconnect.DisconnectOfUncreditedWaiterUnblocksNextWrite
-ydb/core/blobstorage/ddisk/ut_large TPersistentBufferBenchmark.Zero4KiBFill32GiBAndRestartSectorMap
 ydb/core/blobstorage/ddisk/ut_large unittest.[*/*] chunk
 ydb/core/blobstorage/ut_blobstorage GroupAllocation.DiskScopeUniformDistribution
 ydb/core/blobstorage/ut_blobstorage GroupAllocation.PartialDiskScopeMarkdown

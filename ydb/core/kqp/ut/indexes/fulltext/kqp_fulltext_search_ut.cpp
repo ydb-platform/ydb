@@ -3448,6 +3448,15 @@ Y_UNIT_TEST(RegexNgramSearch) {
     UNIT_ASSERT_C(prefixed.IsSuccess(), prefixed.GetIssues().ToString());
     CompareYson("[[[2u]];[[4u]]]", FormatResultSetYson(prefixed.GetResultSet(0)));
     AssertTableStats(prefixed, "/Root/Texts", {.ExpectedReads = 2});
+
+    auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+    const auto explain = session.ExplainDataQuery(
+        "SELECT Key FROM Texts VIEW by_data WHERE Data = 'b' AND Text REGEXP 'timeout|refused'").ExtractValueSync();
+    UNIT_ASSERT_C(explain.IsSuccess(), explain.GetIssues().ToString());
+    NJson::TJsonValue plan;
+    NJson::ReadJsonTree(explain.GetPlan(), &plan, true);
+    const auto read = FindPlanNodeByKv(plan, "Name", "ReadFullTextIndex");
+    UNIT_ASSERT_VALUES_EQUAL(read["RegexPostingFilters"].GetArraySafe().size(), 1);
 }
 
 Y_UNIT_TEST(CompactExactRegexPosting) {
@@ -3480,6 +3489,17 @@ Y_UNIT_TEST(CompactExactRegexPosting) {
     check("FulltextMatch(Text, 'foo', 'Regex' AS Mode)", "[[5u]]", 0);
     check("Text REGEXP 'foo' AND Data = 'yes'", "[[2u]]", 5);
 
+    const auto rowPattern = execute("SELECT Key FROM Texts VIEW fulltext_idx "
+        "WHERE FulltextMatch(Text, COALESCE(Text, ''u), 'Regex' AS Mode)");
+    UNIT_ASSERT_VALUES_EQUAL_C(rowPattern.GetStatus(), EStatus::BAD_REQUEST, rowPattern.GetIssues().ToString());
+    UNIT_ASSERT_STRING_CONTAINS(rowPattern.GetIssues().ToString(), "Unsupported index access");
+
+    const auto structPattern = db.ExecuteQuery("DECLARE $s AS Struct<p: Utf8>; SELECT COUNT(*) FROM Texts VIEW fulltext_idx "
+        "WHERE FulltextMatch(Text, $s.p, 'Regex' AS Mode)", NQuery::TTxControl::NoTx(),
+        TParamsBuilder().AddParam("$s").BeginStruct().AddMember("p").Utf8("foo").EndStruct().Build().Build()).ExtractValueSync();
+    UNIT_ASSERT_C(structPattern.IsSuccess(), structPattern.GetIssues().ToString());
+    CompareYson("[[5u]]", FormatResultSetYson(structPattern.GetResultSet(0)));
+
     for (const auto* where : {"", " WHERE Text REGEXP 'oob'"}) {
         const auto project = [&](TStringBuf view, TStringBuf expr) {
             return execute(TStringBuilder() << "SELECT Key, " << expr << " AS hit FROM Texts VIEW "
@@ -3502,7 +3522,7 @@ Y_UNIT_TEST(CompactExactRegexPosting) {
                 const auto params = TParamsBuilder().AddParam("$op").String("invalid").Build().AddParam("$p").Utf8(pattern).Build().Build();
                 const auto invalid = db.ExecuteQuery(sql, NQuery::TTxControl::NoTx(), params).ExtractValueSync();
                 UNIT_ASSERT_VALUES_EQUAL_C(invalid.GetStatus(), EStatus::BAD_REQUEST, invalid.GetIssues().ToString());
-                UNIT_ASSERT_STRING_CONTAINS(invalid.GetIssues().ToString(), "Unsupported default operator");
+                UNIT_ASSERT_STRING_CONTAINS(invalid.GetIssues().ToString(), "Unsupported default operator: `invalid`. Should be `and` or `or`");
             }
         }
     }
@@ -3511,11 +3531,15 @@ Y_UNIT_TEST(CompactExactRegexPosting) {
     const auto point = db.ExecuteQuery("DECLARE $op AS String; SELECT Key FROM Texts VIEW fulltext_idx WHERE Key = 1 "
         "AND Text REGEXP 'foo' AND FulltextMatch(Text, '%foo%', 'Wildcard' AS Mode, $op AS DefaultOperator)",
         NQuery::TTxControl::NoTx(), TParamsBuilder().AddParam("$op").String("AND").Build().Build(),
-        NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic)).ExtractValueSync();
+        NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Full)).ExtractValueSync();
     UNIT_ASSERT_C(point.IsSuccess(), point.GetIssues().ToString());
     CompareYson("[[[1u]]]", FormatResultSetYson(point.GetResultSet(0)));
     AssertTableStats(point, "/Root/Texts", {.ExpectedReads = 1});
     AssertTableStats(point, "/Root/Texts/fulltext_idx/indexImplTable", {.ExpectedReads = 0});
+    UNIT_ASSERT(point.GetStats() && point.GetStats()->GetPlan());
+    NJson::TJsonValue pointPlan;
+    NJson::ReadJsonTree(*point.GetStats()->GetPlan(), &pointPlan, true);
+    UNIT_ASSERT(!FindPlanNodeByKv(pointPlan, "Name", "ReadFullTextIndex").IsDefined());
 
     auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
     for (const auto* predicate : {"Text REGEXP 'foo'", "FulltextMatch(Text, '+foo')"}) {

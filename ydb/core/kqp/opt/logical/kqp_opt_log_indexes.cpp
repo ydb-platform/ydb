@@ -3223,17 +3223,14 @@ TMaybeNode<TExprBase> KqpRewriteFlatMapOverFullTextMatch(const NYql::NNodes::TEx
             }
         }
     }
-    auto patternQuery = [&](TExprBase pattern, TStringBuf mode, std::optional<char> escape = {}) {
-        return Build<TExprList>(ctx, node.Pos())
-            .Add(pattern)
-            .Add(Build<TCoString>(ctx, node.Pos()).Literal().Build(escape ? TString(1, *escape) : TString()).Done())
-            .Add(Build<TCoAtom>(ctx, node.Pos()).Value(mode).Done())
-            .Done();
-    };
     TVector<TExprBase> queryData;
     for(const auto& query : result.Queries) {
         if (!query.PatternMode.empty()) {
-            queryData.push_back(patternQuery(TExprBase(query.Query), query.PatternMode, query.Escape));
+            queryData.push_back(Build<TExprList>(ctx, node.Pos())
+                .Add(TExprBase(query.Query))
+                .Add(Build<TCoString>(ctx, node.Pos()).Literal().Build(query.Escape ? TString(1, *query.Escape) : TString()).Done())
+                .Add(Build<TCoAtom>(ctx, node.Pos()).Value(query.PatternMode).Done())
+                .Done());
             continue;
         }
 
@@ -3291,14 +3288,18 @@ TMaybeNode<TExprBase> KqpRewriteFlatMapOverFullTextMatch(const NYql::NNodes::TEx
     const auto defaultOperator = options ? GetSetting(*options, TKqpReadTableFullTextIndexSettings::DefaultOperatorSettingName) : nullptr;
     auto primaryCondition = MakeBool<true>(node.Pos(), ctx);
     if (compactRegex && defaultOperator) {
+        auto op = defaultOperator->TailPtr();
+        if (op->IsCallable("Just")) {
+            op = op->HeadPtr();
+        }
+        if (op->IsAtom()) {
+            op = ctx.NewCallable(op->Pos(), "String", {op});
+        }
         TString value, error;
-        if (!ExtractLiteral(defaultOperator->TailPtr(), value) ||
+        if (!ExtractLiteral(op, value) ||
             NTableIndex::NFulltext::DefaultOperatorFromString(value, error) == NTableIndex::NFulltext::EDefaultOperator::Invalid) {
-            // Validate before opening the primary range, even if it is empty. An empty regex reads no postings.
-            const auto emptyRegex = patternQuery(Build<TCoString>(ctx, node.Pos()).Literal().Build("").Done(), "REGEX");
-            const auto validation = ctx.ChangeChild(indexRead.Ref(), TKqlReadTableFullTextIndex::idx_Query,
-                ctx.NewList(node.Pos(), {emptyRegex.Ptr()}));
-            primaryCondition = ctx.NewCallable(node.Pos(), "Not", {ctx.NewCallable(node.Pos(), "HasItems", {validation})});
+            // Validate even when the primary-key range contains no rows.
+            primaryCondition = ctx.NewCallable(node.Pos(), "KqpValidateFulltextDefaultOperator", {op});
         }
     }
     for (const auto& query : result.Queries) {

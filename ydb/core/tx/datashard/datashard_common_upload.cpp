@@ -154,7 +154,8 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
 
     bool pageFault = false;
     bool commitAdded = false;
-    NTable::TRowState rowState;
+    using EBlobPayloads = NTable::TRowState::EBlobPayloads;
+    NTable::TRowState rowState(tagsForSelect.size(), fillIfUnset ? EBlobPayloads::Skip : EBlobPayloads::Load);
 
     absl::flat_hash_set<ui64> volatileDependencies;
 
@@ -189,7 +190,6 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
         }
 
         if (upsertIfExists) {
-            rowState.Init(tagsForSelect.size());
             auto ready = userDb.SelectRow(fullTableId, key, tagsForSelect, rowState);
             if (ready == NTable::EReady::Page) {
                 pageFault = true;

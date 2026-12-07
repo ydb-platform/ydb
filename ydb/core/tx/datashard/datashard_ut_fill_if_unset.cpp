@@ -1,5 +1,6 @@
 #include "datashard_ut_common_kqp.h"
 
+#include <ydb/core/base/blobstorage.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
@@ -29,6 +30,10 @@ public:
     using TRows = TMap<ui32, std::optional<ui32>>;
 
     explicit TFillIfUnsetTest(ui32 shardCount = 1)
+        : TFillIfUnsetTest(TShardedTableOptions().Shards(shardCount))
+    {}
+
+    explicit TFillIfUnsetTest(const TShardedTableOptions& options)
         : Server(new TServer(TServerSettings(Ports.GetPort(2134))
             .SetDomainName("Root").SetUseRealThreads(false).SetEnableDataShardVolatileTransactions(true)))
         , Runtime(*Server->GetRuntime())
@@ -57,7 +62,7 @@ public:
             }
             record.SetTxBody(tx.SerializeAsString());
         });
-        std::tie(Shards, TableId) = CreateShardedTable(Server, Writer, "/Root", "Table", TShardedTableOptions().Shards(shardCount));
+        std::tie(Shards, TableId) = CreateShardedTable(Server, Writer, "/Root", "Table", options);
     }
 
     void InsertKeys(std::initializer_list<ui32> keys) {
@@ -70,6 +75,10 @@ public:
 
     void UpsertRows(const TRows& rows) {
         Write(TWrite::TOperation::OPERATION_UPSERT, {KeyColumn, ValueColumn}, EncodeRows(rows));
+    }
+
+    void UpsertRow(ui32 key, const TCell& value) {
+        Write(TWrite::TOperation::OPERATION_UPSERT, {KeyColumn, ValueColumn}, {TCell::Make(key), value});
     }
 
     void BulkUpsert(const TRows& values) {
@@ -157,6 +166,10 @@ public:
     }
 
     THolder<TUpload> MakeFillRequest(std::initializer_list<ui32> keys, ui32 value) const {
+        return MakeFillRequest(keys, TCell::Make(value));
+    }
+
+    THolder<TUpload> MakeFillRequest(std::initializer_list<ui32> keys, const TCell& value) const {
         auto request = MakeHolder<TUpload>();
         auto& record = request->Record;
         record.SetTableId(TableId.PathId.LocalPathId);
@@ -169,7 +182,7 @@ public:
         record.MutableRowScheme()->AddKeyColumnIds(KeyColumn);
         record.MutableRowScheme()->AddValueColumnIds(ValueColumn);
 
-        const auto cells = TSerializedCellVec::Serialize({TCell::Make(value)});
+        const auto cells = TSerializedCellVec::Serialize({value});
         for (ui32 key : keys) {
             auto* row = record.AddRows();
             row->SetKeyColumns(TSerializedCellVec::Serialize({TCell::Make(key)}));
@@ -214,6 +227,14 @@ public:
         RebootTablet(Runtime, Shards.front(), Writer);
     }
 
+    void CompactShard() {
+        CompactTable(Runtime, Shards.front(), TableId);
+    }
+
+    ui64 GetShardId() const {
+        return Shards.front();
+    }
+
     TRowVersion TakeSnapshot() {
         return CreateVolatileSnapshot(Server, {"/Root/Table"});
     }
@@ -234,16 +255,20 @@ public:
         shard->SetUserTable(TableId.PathId, MakeIntrusive<NDataShard::TUserTable>(table, schema));
     }
 
-    void ExpectSnapshotRows(const TRowVersion& snapshot, const TRows& expected) {
+    std::unique_ptr<TEvDataShard::TEvReadResult> ReadRows(const TRowVersion& snapshot = {}) {
         const auto tables = GetTables(Server, Shards.front()).first;
         const auto& description = tables.at("Table").GetDescription();
         auto request = GetBaseReadRequest(TableId, description, ++ReadId, NKikimrDataEvents::FORMAT_CELLVEC, snapshot);
         AddFullRangeQuery(*request);
-        const auto response = SendRead(Server, Shards.front(), request.release(), Writer);
+        auto response = SendRead(Server, Shards.front(), request.release(), Writer);
         UNIT_ASSERT(response);
         UNIT_ASSERT_VALUES_EQUAL_C(response->Record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS, response->Record.DebugString());
         UNIT_ASSERT(response->Record.GetFinished());
+        return response;
+    }
 
+    void ExpectSnapshotRows(const TRowVersion& snapshot, const TRows& expected) {
+        const auto response = ReadRows(snapshot);
         TRows actual;
         for (size_t i = 0; i < response->GetRowsCount(); ++i) {
             const auto cells = response->GetCells(i);
@@ -434,6 +459,45 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
 
         test.Fill({1, 2, 3, 4}, 200);
         test.ExpectRows({{1, 11}, {2, std::nullopt}, {3, 100}, {4, 200}});
+    }
+
+    Y_UNIT_TEST(SkipsReadingExternalValueDuringFill) {
+        TFillIfUnsetTest test(TShardedTableOptions().ExternalStorage(true).Columns({
+            {"key", "Uint32", true, false},
+            {"value", "String", false, false},
+        }));
+        const TString payload(16 * 1024, 'v');
+        test.UpsertRow(1, TCell(payload.data(), payload.size()));
+        test.UpsertRow(2, TCell());
+        test.InsertKeys({3});
+        test.CompactShard();
+        test.RestartShard();
+
+        bool requestedPayload = false;
+        auto observeReads = test.Runtime.AddObserver<TEvBlobStorage::TEvGet>([&](const auto& event) {
+            const auto* get = event->Get();
+            for (ui32 i = 0; i < get->QuerySize; ++i) {
+                const auto& id = get->Queries[i].Id;
+                if (!get->IsIndexOnly && id.TabletID() == test.GetShardId() && id.BlobSize() >= payload.size()) {
+                    requestedPayload = true;
+                }
+            }
+        });
+
+        test.SendFill(test.MakeFillRequest({1, 2, 3}, TCell("fill", 4)));
+        test.WaitFill();
+        UNIT_ASSERT_C(!requestedPayload, "FillIfUnset fetched the stored blob");
+
+        test.PublishColumnForReads();
+        const auto result = test.ReadRows();
+        UNIT_ASSERT_VALUES_EQUAL(result->GetRowsCount(), 3u);
+        UNIT_ASSERT_VALUES_EQUAL(result->GetCells(0)[0].AsValue<ui32>(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(result->GetCells(0)[1].AsBuf(), payload);
+        UNIT_ASSERT_VALUES_EQUAL(result->GetCells(1)[0].AsValue<ui32>(), 2u);
+        UNIT_ASSERT(result->GetCells(1)[1].IsNull());
+        UNIT_ASSERT_VALUES_EQUAL(result->GetCells(2)[0].AsValue<ui32>(), 3u);
+        UNIT_ASSERT_VALUES_EQUAL(result->GetCells(2)[1].AsBuf(), "fill");
+        UNIT_ASSERT_C(requestedPayload, "A regular read must fetch the cold blob");
     }
 
     Y_UNIT_TEST(RejectsStaleBuild) {

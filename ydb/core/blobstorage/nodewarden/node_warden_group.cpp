@@ -2,6 +2,7 @@
 #include "node_warden_impl.h"
 #include "node_warden_events.h"
 
+#include <ydb/core/blobstorage/bridge/proxy/bridge_proxy.h>
 #include <ydb/core/blobstorage/bridge/syncer/syncer.h>
 
 #include <ydb/core/blob_depot/agent/agent.h>
@@ -11,6 +12,59 @@
 #define YDB_LOG_THIS_FILE_COMPONENT BS_NODE
 
 namespace NKikimr::NStorage {
+
+    void TNodeWarden::Handle(TAutoPtr<TEventHandle<TEvNodeWardenRegisterBridgeProxy>> ev) {
+        const auto& msg = *ev->Get();
+        if (msg.Registered) {
+            if (BridgeReadLayoutSubscribers[msg.GroupId].insert(ev->Sender).second) {
+                SendBridgeReadLayouts(msg.GroupId, true);
+            }
+        } else if (const auto it = BridgeReadLayoutSubscribers.find(msg.GroupId); it != BridgeReadLayoutSubscribers.end()) {
+            it->second.erase(ev->Sender);
+            if (it->second.empty()) {
+                BridgeReadLayoutSubscribers.erase(it);
+            }
+        }
+    }
+
+    void TNodeWarden::SendBridgeReadLayouts(TGroupId groupId, bool resolveMissing) {
+        const auto proxies = BridgeReadLayoutSubscribers.find(groupId);
+        if (proxies == BridgeReadLayoutSubscribers.end()) {
+            return;
+        }
+
+        std::vector<TBridgePileReadLayout> layouts;
+        const auto parent = Groups.find(groupId.GetRawId());
+        if (parent != Groups.end() && parent->second.Info && parent->second.Info->IsBridged()) {
+            const auto& state = parent->second.Info->Group->GetBridgeGroupState();
+            layouts.resize(state.PileSize());
+            NBridge::ForEachGroupPile(state, [&](TBridgePileId pileId, const auto& part) {
+                const ui32 id = part.GetGroupId();
+                if (EjectedGroups.contains(id)) {
+                    return;
+                }
+                const auto it = Groups.find(id);
+                if (it == Groups.end() || !it->second.Info || it->second.Info->GroupGeneration < part.GetGroupGeneration()) {
+                    if (resolveMissing && (it == Groups.end() || !it->second.GroupResolver)) {
+                        RequestGroupConfig(id, Groups[id]);
+                    }
+                    return;
+                }
+                auto& child = it->second;
+                if (child.Info->GroupGeneration == part.GetGroupGeneration() &&
+                        child.Info->GetBridgeProxyGroupId() == groupId) {
+                    if (!child.NodeLayoutInfo) {
+                        child.NodeLayoutInfo = MakeIntrusive<TNodeLayoutInfo>(NodeLocationMap[LocalNodeId],
+                            child.Info, NodeLocationMap);
+                    }
+                    layouts[pileId.GetPileIndex()] = {child.Info, child.NodeLayoutInfo};
+                }
+            });
+        }
+        for (const auto& actor : proxies->second) {
+            Send(actor, new TEvBridgeProxyReadLayouts(layouts));
+        }
+    }
 
     TIntrusivePtr<TBlobStorageGroupInfo> TNodeWarden::NeedGroupInfo(ui32 groupId) {
         if (EjectedGroups.count(groupId)) {
@@ -121,18 +175,8 @@ namespace NKikimr::NStorage {
         // obtain group record
         const auto [it, _] = Groups.try_emplace(groupId);
         TGroupRecord& group = it->second;
+        const auto previousInfo = group.Info;
         group.MaxKnownGeneration = Max(group.MaxKnownGeneration, generation);
-        if (newGroup) {
-            if (newGroup->HasErasureSpecies()) {
-                const auto erasure = static_cast<TBlobStorageGroupType::EErasureSpecies>(newGroup->GetErasureSpecies());
-                Y_DEBUG_ABORT_UNLESS(!group.GType || group.GType->GetErasure() == erasure);
-                group.GType.emplace(erasure);
-            } else {
-                Y_ABORT_UNLESS(newGroup->RingsSize() == 0); // ensure no VDisks in group
-                group.GType.emplace(TBlobStorageGroupType::ErasureNone);
-            }
-        }
-
         // forget pending queries
         if (fromController) {
             group.ProposeRequestPending = false;
@@ -260,6 +304,8 @@ namespace NKikimr::NStorage {
             group.Info = TBlobStorageGroupInfo::Parse(*currentGroup, &mainKey, &err);
             if (group.Info->Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc) {
                 group.NodeLayoutInfo = MakeIntrusive<TNodeLayoutInfo>(NodeLocationMap[LocalNodeId], group.Info, NodeLocationMap);
+            } else {
+                group.NodeLayoutInfo.Reset();
             }
             Y_ABORT_UNLESS(group.EncryptionParams.HasEncryptionMode());
             if (const TString& s = err.Str()) {
@@ -275,8 +321,23 @@ namespace NKikimr::NStorage {
                     ? DsProxyPerPoolCounters->GetPoolCounters(info->GetStoragePoolName(), info->GetDeviceType())
                     : nullptr;
 
-                if (info && info->BlobDepotId && !group.AgentProxy) {
-                    // re-register proxy as an agent
+                if (info && !info->IsInlinePile() && info->IsBridged()) {
+                    // the group has lost its inline pile, the bridge proxy stops the DS proxy of that pile itself
+                    group.InlinePileProxy = false;
+                }
+                if (info && info->IsInlinePile() && !group.InlinePileProxy) {
+                    // the group has just been converted into the bridged one, it becomes an inline pile; put bridge
+                    // proxy in front of the running DS proxy, the latter will serve the inline pile; this also happens
+                    // when the proxy was started before the group info arrived
+                    Y_ABORT_UNLESS(!group.AgentProxy);
+                    group.InlinePileProxy = true;
+                    TActorSystem *as = TActivationContext::ActorSystem();
+                    group.ProxyId = Register(CreateInlinePileBridgeProxyActor(info, group.ProxyId), TMailboxType::ReadAsFilled,
+                        AppData()->SystemPoolId);
+                    as->RegisterLocalService(MakeBlobStorageProxyID(groupId), group.ProxyId);
+                }
+                if (info && info->BlobDepotId.value_or(0) && !group.AgentProxy) {
+                    // re-register proxy as an agent; for inline pile, the agent is put in front of the bridge proxy
                     group.AgentProxy = true;
                     TActorSystem *as = TActivationContext::ActorSystem();
                     group.ProxyId = Register(NBlobDepot::CreateBlobDepotAgent(groupId, info, group.ProxyId),
@@ -323,6 +384,19 @@ namespace NKikimr::NStorage {
             group.GroupResolver = {};
         }
 
+        if (previousInfo != group.Info) {
+            const auto id = TGroupId::FromValue(groupId);
+            SendBridgeReadLayouts(id, true);
+            const auto parent = group.Info ? group.Info->GetBridgeProxyGroupId() : std::nullopt;
+            const auto previousParent = previousInfo ? previousInfo->GetBridgeProxyGroupId() : std::nullopt;
+            if (parent && *parent != id) {
+                SendBridgeReadLayouts(*parent);
+            }
+            if (previousParent && previousParent != parent && *previousParent != id) {
+                SendBridgeReadLayouts(*previousParent);
+            }
+        }
+
         for (auto it = WorkingSyncers.lower_bound(TWorkingSyncer{.BridgeProxyGroupId = TGroupId::FromValue(groupId)});
                 it != WorkingSyncers.end() && it->BridgeProxyGroupId.GetRawId() == groupId; ++it) {
             StartSyncerIfNeeded(const_cast<TWorkingSyncer&>(*it));
@@ -346,31 +420,62 @@ namespace NKikimr::NStorage {
         }
     }
 
-    void TNodeWarden::ApplyGroupInfoFromServiceSet(const NKikimrBlobStorage::TNodeWardenServiceSet& serviceSet) {
+    void TNodeWarden::ApplyGroupInfoFromServiceSet(const NKikimrBlobStorage::TNodeWardenServiceSet& serviceSet,
+            bool isStatic, bool comprehensive) {
+        std::unordered_set<ui32> seenGroupIds;
         for (const auto& group : serviceSet.GetGroups()) {
             const ui32 groupId = group.GetGroupID();
             if (group.GetEntityStatus() == NKikimrBlobStorage::DESTROY) {
-                if (EjectedGroups.insert(groupId).second) {
-                    TGroupRecord& group = Groups[groupId];
-                    YDB_LOG_DEBUG("Destroying group",
-                        {"marker", "NW99"},
-                        {"groupId", groupId},
-                        {"proxyId", group.ProxyId});
-                    if (group.ProxyId) {
-                        TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, group.ProxyId, {}, nullptr, 0));
-                    }
-                    if (group.GroupResolver) {
-                        TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, group.GroupResolver, {}, nullptr, 0));
-                    }
-                    Groups.erase(groupId);
-                    Send(SelfId(), new TEvNodeWardenUnsubscribeFromCache(Sprintf("G%08" PRIx32, groupId)));
-
-                    // report group deletion to whiteboard
-                    Send(WhiteboardId, new NNodeWhiteboard::TEvWhiteboard::TEvBSGroupStateDelete(groupId));
-                }
+                EjectGroup(groupId);
             } else {
+                if (isStatic) {
+                    seenGroupIds.insert(groupId);
+                }
                 ApplyGroupInfo(groupId, group.GetGroupGeneration(), &group, true, false);
             }
+        }
+        if (isStatic && comprehensive) {
+            for (const ui32 groupId : StaticGroupIds) {
+                if (!seenGroupIds.contains(groupId)) {
+                    EjectGroup(groupId);
+                }
+            }
+            StaticGroupIds = std::move(seenGroupIds);
+        } else if (isStatic) {
+            StaticGroupIds.insert(seenGroupIds.begin(), seenGroupIds.end());
+        }
+    }
+
+    void TNodeWarden::EjectGroup(ui32 groupId) {
+        if (EjectedGroups.insert(groupId).second) {
+            TGroupRecord& group = Groups[groupId];
+            YDB_LOG_DEBUG("Destroying group",
+                {"marker", "NW99"},
+                {"groupId", groupId},
+                {"proxyId", group.ProxyId});
+            if (group.ProxyId) {
+                TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, group.ProxyId, {}, nullptr, 0));
+            }
+            if (group.GroupResolver) {
+                TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, group.GroupResolver, {}, nullptr, 0));
+            }
+            TVector<TVDiskRecord*> disks;
+            for (auto& vdisk : group.VDisksOfGroup) {
+                disks.push_back(&vdisk);
+            }
+            for (auto* vdisk : disks) {
+                PoisonLocalVDisk(*vdisk);
+            }
+            group.VDisksOfGroup.Clear();
+            const auto parent = group.Info ? group.Info->GetBridgeProxyGroupId() : std::nullopt;
+            Groups.erase(groupId);
+            if (parent) {
+                SendBridgeReadLayouts(*parent);
+            }
+            Send(SelfId(), new TEvNodeWardenUnsubscribeFromCache(Sprintf("G%08" PRIx32, groupId)));
+
+            // report group deletion to whiteboard
+            Send(WhiteboardId, new NNodeWhiteboard::TEvWhiteboard::TEvBSGroupStateDelete(groupId));
         }
     }
 
@@ -394,6 +499,13 @@ namespace NKikimr::NStorage {
                 it->second.EncryptionParams.GetLifeCyclePhase() == TBlobStorageGroupInfo::ELCP_IN_TRANSITION) {
             RequestGroupConfig(it->first, it->second);
         }
+    }
+
+    void TNodeWarden::UpdateSyncRateQuoter() {
+        const ui64 rate = !SyncRateConfigLimit ? SyncRateControllerLimit
+            : !SyncRateControllerLimit ? SyncRateConfigLimit
+            : Min(SyncRateConfigLimit, SyncRateControllerLimit);
+        SyncRateQuoter->UpdateBytesPerSecond(rate);
     }
 
     void TNodeWarden::ApplyWorkingSyncers(const NKikimrBlobStorage::TEvControllerNodeServiceSetUpdate& update) {
@@ -449,16 +561,9 @@ namespace NKikimr::NStorage {
         if (startNew) {
             syncer.BridgeProxyGroupGeneration = syncer.PendingBridgeProxyGroupGeneration;
             syncer.SyncerDataStats = std::make_unique<NBridge::TSyncerDataStats>();
-
-            TBlobStorageGroupType sourceGroupType(TBlobStorageGroupType::ErasureNone);
-            if (const auto it = Groups.find(syncer.SourceGroupId.GetRawId()); it != Groups.end() && it->second.GType) {
-                sourceGroupType = *it->second.GType;
-            } else {
-                Y_DEBUG_ABORT("can't obtain source group type");
-            }
-
+            syncer.ForceProgressReport = true;
             syncer.ActorId = Register(NBridge::CreateSyncerActor(group.Info, syncer.SourceGroupId, syncer.TargetGroupId,
-                syncer.SyncerDataStats, SyncRateQuoter, sourceGroupType));
+                syncer.SyncerDataStats, SyncRateQuoter));
             syncer.Finished = false;
             syncer.ErrorReason.reset();
             ++syncer.NumStart;
@@ -492,8 +597,8 @@ namespace NKikimr::NStorage {
             return;
         }
         auto& syncer = const_cast<TWorkingSyncer&>(*it);
-        if (msg.BridgeProxyGroupGeneration != syncer.BridgeProxyGroupGeneration) {
-            return; // generation mismatch
+        if (msg.BridgeProxyGroupGeneration != syncer.BridgeProxyGroupGeneration || ev->Sender != syncer.ActorId) {
+            return; // completion from a stopped or replaced syncer
         }
 
         syncer.Finished = true;
@@ -511,7 +616,11 @@ namespace NKikimr::NStorage {
             TWorkingSyncer& syncer, bool forceProgress) {
         auto *item = update->AddSyncers();
         syncer.BridgeProxyGroupId.CopyToProto(item, &std::decay_t<decltype(*item)>::SetBridgeProxyGroupId);
-        item->SetBridgeProxyGroupGeneration(syncer.PendingBridgeProxyGroupGeneration);
+        // Completion and progress belong to the generation actually processed by the actor.
+        // A newer assignment can arrive before its group configuration, including across reconnects.
+        item->SetBridgeProxyGroupGeneration(syncer.SyncerDataStats
+            ? syncer.BridgeProxyGroupGeneration
+            : syncer.PendingBridgeProxyGroupGeneration);
         syncer.SourceGroupId.CopyToProto(item, &std::decay_t<decltype(*item)>::SetSourceGroupId);
         syncer.TargetGroupId.CopyToProto(item, &std::decay_t<decltype(*item)>::SetTargetGroupId);
         if (syncer.Finished) {
@@ -527,7 +636,9 @@ namespace NKikimr::NStorage {
 
         // report syncer progress
         auto& stats = *syncer.SyncerDataStats;
+        const bool scanFinished = stats.ScanFinished;
         auto res = false;
+        forceProgress |= std::exchange(syncer.ForceProgressReport, false);
 
 #define ISSUE_METRIC(NAME) \
         const ui64 current##NAME = stats.NAME; \
@@ -543,8 +654,17 @@ namespace NKikimr::NStorage {
         ISSUE_METRIC(BlobsDone)
         ISSUE_METRIC(BlobsTotal)
         ISSUE_METRIC(BlobsError)
+        ISSUE_METRIC(ScannedItems)
+        ISSUE_METRIC(BytesToCopy)
+        ISSUE_METRIC(BytesCopied)
 
 #undef ISSUE_METRIC
+
+        if (forceProgress || syncer.ReportedScanFinished != scanFinished) {
+            item->SetScanFinished(scanFinished);
+            syncer.ReportedScanFinished = scanFinished;
+            res = true;
+        }
 
         return res;
     }

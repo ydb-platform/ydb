@@ -5,9 +5,11 @@ at commit `0ae528d9b7f8fc9c60fffd9aecc109a671b42f76`.
 
 This is the input corpus for the production parser work. It currently uses the
 legacy frontend with New RBO enabled and optimizer fallback allowed, as required
-by the prototype's fallback cases. It checks successful EXPLAIN and the presence
-of a plan. It does not execute query data effects, compare result sets, canonize
-physical plans, or yet compare semantic RBO snapshots between frontends.
+by the prototype's fallback cases. Each query is explained twice through independent compilations of the current
+pipeline; the second run mocks the future new frontend. The harness compares
+semantic RBO snapshots captured immediately after `PlanConverter`. It also checks
+successful EXPLAIN and the presence of a physical plan. It does not execute query
+data effects, compare result sets, or canonize physical plans.
 
 ## Files and execution
 
@@ -27,7 +29,13 @@ physical plans, or yet compare semantic RBO snapshots between frontends.
 
 The harness registers one test per manifest entry, creates an isolated in-process
 YDB database, loads its schema, then submits each query using query-service
-`EExecMode::Explain`. Entries contain at most 32 queries sharing a schema to
+`EExecMode::Explain`. The compilation cache is disabled, and each run must produce
+a compile request. A request-local observer captures all converted roots before
+statistics or optimization, including result indices and effect ordering. The
+test runtime dispatches events explicitly so capture injection is scoped to the
+runner and request, without a process-global compiler hook.
+
+Entries contain at most 32 queries sharing a schema to
 amortize database setup. All query failures in an entry are reported with their
 SQL paths. A failed schema setup fails the entry immediately. Tests do not depend
 on data or on execution of earlier queries.
@@ -42,6 +50,35 @@ To add a case, add a query file and associate it with the appropriate schema in
 `manifest.json`. Create a new entry/schema when necessary. The harness discovers
 entries from the manifest, so adding a case requires no C++ registration changes.
 Keep the source test reference on imported cases.
+
+## Semantic plan comparison and coverage
+
+The test-only `opt/rbo/verification` library ports the initial-boundary subset of
+semantic snapshot v1 from `upstream/smt-verification-main`, commit
+`a89dcda11aacd6d74f89379627102b30f1a97cc0`. Physical-stage export and transformation
+verification are excluded. The initial capture materializes derived type
+annotations needed by the exporter; it applies no optimizer rules. Unsupported
+operators, scalar operations and types retain the exporter's explicit rejection.
+
+Comparison uses full-precision, key-sorted serialization of parsed snapshots.
+It normalizes unordered catalog entries, graph-node/subplan collections, scan
+mappings, join-key pairs and aggregate mappings. It preserves result-column
+order, sort-key order, scalar argument order, UNION correspondences, root/result
+identity, and IU/node IDs. This is structural comparison, not a proof of semantic
+equivalence or comparison modulo ID renaming. New frontend integration may need
+an explicit correspondence for independently allocated IDs.
+
+Each fixture writes `<fixture>.rbo-coverage.json` under its test output directory
+and logs a summary. Each query reports compilation counts, compared-root count,
+source tests, and one of `matched`, `partial`, `gap`, `mismatch`, or
+`explain_failed`. Missing conversion captures and unsupported snapshots are
+coverage gaps, never matches. Supported roots are still compared in partially
+supported bundles. Root/bundle cardinality, result-slot, and supported snapshot
+mismatches fail the test and retain both complete captures in the report. EXPLAIN
+failures also fail the test. The nine prototype-only cases remain deferred.
+
+Focused regression checks are registered under `KqpTranslatedPlanComparison` and
+`KqpTranslatedPlanIntegration`.
 
 ## Import scope
 

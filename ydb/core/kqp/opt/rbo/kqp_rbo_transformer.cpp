@@ -1,4 +1,5 @@
 #include "kqp_rbo_transformer.h"
+#include "kqp_plan_observer.h"
 #include "kqp_operator.h"
 #include "kqp_plan_conversion_utils.h"
 #include "kqp_rbo_rules.h"
@@ -381,6 +382,11 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::DoTransform(TExprNode::TPtr in
     if (Roots.size() > 1) {
         Y_ENSURE(!KqpCtx.Config->GetEnableFallbackOnMultipleStatements(),
             "Fallback due to multiple statements flag");
+    }
+
+    if (TransformCtx->RBOPlanObserver) {
+        TRBOContext rboCtx(KqpCtx, ctx, TypeCtx, *RBOTypeAnnTransformer.Get(), FuncRegistry);
+        TransformCtx->RBOPlanObserver->OnPlanConverted(Roots, rboCtx);
     }
 
     traceScope->SetSuccess(true);

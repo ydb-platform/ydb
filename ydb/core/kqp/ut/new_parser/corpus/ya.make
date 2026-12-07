@@ -7,10 +7,13 @@ REQUIREMENTS(cpu:2)
 
 SRCS(
     kqp_parser_corpus_ut.cpp
+    rbo_plan_comparison.cpp
+    rbo_plan_comparison_ut.cpp
 )
 
 PEERDIR(
     ydb/core/kqp/ut/common
+    ydb/core/kqp/opt/rbo/verification
     yql/essentials/parser/pg_wrapper
     yql/essentials/sql/pg
     yql/essentials/udfs/common/digest

@@ -912,6 +912,59 @@ Y_UNIT_TEST_SUITE(TSchemeShardInfoTypesTest) {
         UNIT_ASSERT(!deletionOnly->PartitionConfigFull().HasTieringPolicy());
     }
 
+    Y_UNIT_TEST(AbsoluteTtlRuleLimitIncludesDeleteOnCreateAndAlter) {
+        TTieringPolicyTestEnv env;
+        env.Limits.MaxTiers = 2;
+        auto table = MakeTieringPolicyTable();
+        auto* policy = table.MutablePartitionConfig()->MutableTieringPolicy();
+        policy->SetFromTTL(true);
+        policy->ClearRules();
+        const auto addMove = [&] {
+            const auto start = 2 * policy->RulesSize();
+            auto* rule = policy->AddRules();
+            rule->SetTierName("warm");
+            auto* range = rule->AddRanges();
+            range->MutableFrom()->SetAbsoluteMicros(start);
+            range->MutableTo()->SetAbsoluteMicros(start + 1);
+        };
+        auto* ttl = table.MutableTTLSettings()->MutableEnabled();
+        ttl->SetColumnName("created");
+        auto* deletion = ttl->AddTiers();
+        deletion->SetApplyAfterSeconds(3600);
+        deletion->MutableDelete();
+        addMove();
+        addMove();
+        auto prepared = env.Prepare(table);
+        UNIT_ASSERT_C(prepared, env.Error);
+        TTableInfo::TPtr source(new TTableInfo(std::move(*prepared)));
+
+        addMove();
+        UNIT_ASSERT(!env.Prepare(table));
+        UNIT_ASSERT_VALUES_EQUAL(env.Error, "Too many TTL rules: requested: 4. Limit: 3");
+        NKikimrSchemeOp::TTableDescription alter;
+        alter.SetName("Table");
+        alter.MutableTTLSettings()->CopyFrom(table.GetTTLSettings());
+        alter.MutablePartitionConfig()->MutableTieringPolicy()->CopyFrom(*policy);
+        UNIT_ASSERT(!env.Prepare(alter, source));
+        UNIT_ASSERT_VALUES_EQUAL(env.Error, "Too many TTL rules: requested: 4. Limit: 3");
+        alter.MutableTTLSettings()->MutableDisabled();
+        UNIT_ASSERT_C(env.Prepare(alter, source), env.Error);
+
+        // A directly configured cooling policy has its own rule limit.
+        policy->ClearFromTTL();
+        UNIT_ASSERT_C(env.Prepare(table), env.Error);
+
+        // Replacing an absolute policy with relative actions only counts the new actions.
+        alter.ClearPartitionConfig();
+        auto* relative = alter.MutableTTLSettings()->MutableEnabled();
+        relative->SetColumnName("created");
+        auto* move = relative->AddTiers();
+        move->SetApplyAfterSeconds(600);
+        move->MutableMoveToTier()->SetTierName("warm");
+        relative->AddTiers()->CopyFrom(*deletion);
+        UNIT_ASSERT_C(env.Prepare(alter, source), env.Error);
+    }
+
     Y_UNIT_TEST(TieringPolicyResolvesRelativeNames) {
         TTieringPolicyTestEnv env;
         const auto prepared = env.Prepare(MakeTieringPolicyTable());

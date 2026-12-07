@@ -9,7 +9,8 @@ namespace NKikimr::NSchemeShard::NOlap::NAlter {
 class TConverterModifyToAlter {
 private:
     TConclusionStatus ParseFromDSRequest(const NKikimrSchemeOp::TTableDescription& dsDescription, NKikimrSchemeOp::TAlterColumnTable& olapDescription) const {
-        if (dsDescription.GetPartitionConfig().TiersSize()) {
+        const auto& partitionConfig = dsDescription.GetPartitionConfig();
+        if (partitionConfig.TiersSize() || partitionConfig.HasTieringPolicy()) {
             return TConclusionStatus::Fail("TIER is not supported for column tables");
         }
 
@@ -64,7 +65,7 @@ private:
             }
         }
 
-        for (auto&& family : dsDescription.GetPartitionConfig().GetColumnFamilies()) {
+        for (auto&& family : partitionConfig.GetColumnFamilies()) {
             NKikimrSchemeOp::TAlterColumnTableSchema* alterSchema = olapDescription.MutableAlterSchema();
             alterSchema->AddAddColumnFamily()->CopyFrom(family);
         }

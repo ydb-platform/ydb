@@ -231,6 +231,53 @@ Y_UNIT_TEST_SUITE(KqpSchemeTiers) {
         UNIT_ASSERT_VALUES_EQUAL(schema.GetColumns(0).GetName(), "Key");
     }
 
+    Y_UNIT_TEST(PublicAlterColumnTableRejectsAbsoluteCoolingAndPreservesTtl) {
+        TKikimrRunner kikimr(TierTestSettings());
+        EnableTiers(kikimr);
+        const TString path = "/Root/ColumnTable";
+        constexpr auto unit = Ydb::Table::ValueSinceUnixEpochModeSettings::UNIT_SECONDS;
+        auto create = PublicCreateRequest(path);
+        create.set_store_type(Ydb::Table::STORE_TYPE_COLUMN);
+        create.mutable_partitioning_settings()->add_partition_by("Key");
+        auto* ttl = create.mutable_ttl_settings()->mutable_value_since_unix_epoch();
+        ttl->set_column_name("Key");
+        ttl->set_column_unit(unit);
+        ttl->set_expire_after_seconds(TDuration::Days(1).Seconds());
+        const auto created = TableRpc<Ydb::Table::CreateTableResponse>(kikimr, std::move(create));
+        UNIT_ASSERT_VALUES_EQUAL_C(created.operation().status(), Ydb::StatusIds::SUCCESS, created.DebugString());
+
+        const auto before = kikimr.GetTestClient().Ls(path);
+        const auto& originalTtl = before->Record.GetPathDescription().GetColumnTableDescription().GetTtlSettings();
+        UNIT_ASSERT_C(originalTtl.HasEnabled(), before->Record.DebugString());
+
+        for (bool withDelete : {false, true}) {
+            Ydb::Table::AlterTableRequest alter;
+            alter.set_path(path);
+            auto* policy = alter.mutable_set_ttl_settings()->mutable_tiered_ttl();
+            auto* move = policy->add_tiers();
+            move->mutable_move_to_tier()->set_tier_name("cold");
+            auto* ranges = move->mutable_absolute_time_ranges();
+            ranges->set_column_name("Key");
+            ranges->set_column_unit(unit);
+            ranges->add_ranges()->set_from_micros(1'000'000);
+            if (withDelete) {
+                auto* rule = policy->add_tiers();
+                rule->mutable_delete_();
+                auto* expiry = rule->mutable_value_since_unix_epoch();
+                expiry->set_column_name("Key");
+                expiry->set_column_unit(unit);
+                expiry->set_expire_after_seconds(TDuration::Days(2).Seconds());
+            }
+
+            const auto rejected = TableRpc<Ydb::Table::AlterTableResponse>(kikimr, std::move(alter));
+            UNIT_ASSERT_VALUES_EQUAL_C(rejected.operation().status(), Ydb::StatusIds::SCHEME_ERROR, rejected.DebugString());
+            UNIT_ASSERT_STRING_CONTAINS(rejected.DebugString(), "TIER is not supported for column tables");
+            const auto after = kikimr.GetTestClient().Ls(path);
+            const auto& storedTtl = after->Record.GetPathDescription().GetColumnTableDescription().GetTtlSettings();
+            UNIT_ASSERT_VALUES_EQUAL(storedTtl.DebugString(), originalTtl.DebugString());
+        }
+    }
+
     Y_UNIT_TEST_TWIN(CreateAddAndAlterPreserveSettings, UseQueryService) {
         TKikimrRunner kikimr(TierTestSettings());
         EnableTiers(kikimr);

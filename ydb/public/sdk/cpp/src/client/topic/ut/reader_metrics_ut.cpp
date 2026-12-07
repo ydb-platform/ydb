@@ -543,6 +543,27 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         UNIT_ASSERT_VALUES_EQUAL(log.GetCompletionThreadCalls(), 0u);
     }
 
+    Y_UNIT_TEST(GaugeRegistrationIsRetriedPerGauge) {
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        std::map<std::string, int> registrations;
+        registry->OnGauge = [&registrations](const std::string& name) {
+            if (++registrations[name] == 1 && name == CommitOffsetLagMaxName) {
+                throw std::runtime_error("registration failed");
+            }
+        };
+        TReaderMetrics metrics(registry, {});
+        metrics.GetTopic(UnitTopic)->StartPartitionAssignment(1, 10);
+
+        metrics.Export();
+        UNIT_ASSERT(registry->HasGauge(PartitionSessionCountName, UnitTopicLabels));
+        UNIT_ASSERT(!registry->HasGauge(CommitOffsetLagMaxName, UnitTopicLabels));
+
+        metrics.Export();
+        UNIT_ASSERT(registry->Observe(CommitOffsetLagMaxName, UnitTopicLabels) == 0.0);
+        UNIT_ASSERT_VALUES_EQUAL(registrations.at(PartitionSessionCountName), 1);
+        UNIT_ASSERT_VALUES_EQUAL(registrations.at(CommitOffsetLagMaxName), 2);
+    }
+
     Y_UNIT_TEST(PartitionGaugesRetireAndReappear) {
         auto registry = std::make_shared<TRecordingMetricRegistry>();
         TReaderMetrics reader(registry, {{"reader.name", "reader"}});

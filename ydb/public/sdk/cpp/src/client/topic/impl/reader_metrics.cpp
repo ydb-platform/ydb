@@ -254,8 +254,8 @@ void TReaderMetrics::Release() {
         for (const auto& counter : TopicCounters) {
             (topic.get()->*counter.Counter).Instrument.reset();
         }
-        topic->CountRegistration.reset();
-        topic->LagRegistration.reset();
+        topic->CountGauge.reset();
+        topic->LagGauge.reset();
     }
 }
 
@@ -296,47 +296,47 @@ void TReaderMetrics::ExportCounter(TCounter& counter, const NMetrics::TLabels& l
 
 void TReaderMetrics::ExportGauges(TTopic& topic) {
     if (!topic.PublishPartitionAssignments()) {
-        topic.CountRegistration.reset();
-        topic.LagRegistration.reset();
-        topic.GaugeRegistrationAttempted = false;
+        topic.CountGauge.reset();
+        topic.LagGauge.reset();
         return;
     }
-    if (topic.GaugeRegistrationAttempted) {
-        return;
-    }
-    topic.GaugeRegistrationAttempted = true;
     auto* registry = dynamic_cast<NMetrics::IObservableGaugeRegistry*>(Registry.get());
     if (!registry) {
         return;
     }
-
-    const auto registerGauge = [&](bool lag, std::string_view name, std::string_view description,
-                                   std::string_view unit) -> std::shared_ptr<NMetrics::IObservableGauge> {
-        try {
-            return registry->ObservableGauge(std::string(name),
-                [snapshot = std::weak_ptr(topic.AssignmentSnapshot), epoch = AssignmentsEpoch, lag]() -> std::optional<double> {
-                    const auto published = snapshot.lock();
-                    if (!published) {
-                        return std::nullopt;
-                    }
-                    const auto generation = published->Epoch.load(std::memory_order_acquire);
-                    const auto count = published->Count.load(std::memory_order_acquire);
-                    const auto value = lag ? published->Lag.load(std::memory_order_relaxed) : count;
-                    if (!count || generation != published->Epoch.load(std::memory_order_acquire) ||
-                        generation != epoch->load(std::memory_order_acquire))
-                    {
-                        return std::nullopt;
-                    }
-                    return static_cast<double>(value);
-                }, topic.Labels, std::string(description), std::string(unit));
-        } catch (...) {
-            return {};
-        }
-    };
-    topic.CountRegistration = registerGauge(false, NObs::MetricName::kTopicReaderPartitionSessionCount,
+    RegisterGauge(*registry, topic, topic.CountGauge, false, NObs::MetricName::kTopicReaderPartitionSessionCount,
         NObs::MetricDescription::kTopicReaderPartitionSessionCount, NObs::MetricUnit::kSession);
-    topic.LagRegistration = registerGauge(true, NObs::MetricName::kTopicReaderCommitOffsetLagMax,
+    RegisterGauge(*registry, topic, topic.LagGauge, true, NObs::MetricName::kTopicReaderCommitOffsetLagMax,
         NObs::MetricDescription::kTopicReaderCommitOffsetLagMax, NObs::MetricUnit::kOffset);
+}
+
+void TReaderMetrics::RegisterGauge(NMetrics::IObservableGaugeRegistry& registry, const TTopic& topic,
+    std::shared_ptr<NMetrics::IObservableGauge>& gauge, bool lag,
+    std::string_view name, std::string_view description, std::string_view unit)
+{
+    if (gauge) {
+        return;
+    }
+    try {
+        gauge = registry.ObservableGauge(std::string(name),
+            [snapshot = std::weak_ptr(topic.AssignmentSnapshot), epoch = AssignmentsEpoch, lag]() -> std::optional<double> {
+                const auto published = snapshot.lock();
+                if (!published) {
+                    return std::nullopt;
+                }
+                const auto generation = published->Epoch.load(std::memory_order_acquire);
+                const auto count = published->Count.load(std::memory_order_acquire);
+                const auto value = lag ? published->Lag.load(std::memory_order_relaxed) : count;
+                if (!count || generation != published->Epoch.load(std::memory_order_acquire) ||
+                    generation != epoch->load(std::memory_order_acquire))
+                {
+                    return std::nullopt;
+                }
+                return static_cast<double>(value);
+            }, topic.Labels, std::string(description), std::string(unit));
+    } catch (...) {
+        // The next pass retries this gauge.
+    }
 }
 
 } // namespace NYdb::NTopic

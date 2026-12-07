@@ -90,10 +90,8 @@ public:
         std::unordered_map<std::uint64_t, TPartitionOffsets> PartitionOffsets;
         std::multiset<std::uint64_t> PartitionLags;
 
-        // Export pass only.
-        bool GaugeRegistrationAttempted = false;
-        std::shared_ptr<NMetrics::IObservableGauge> CountRegistration;
-        std::shared_ptr<NMetrics::IObservableGauge> LagRegistration;
+        std::shared_ptr<NMetrics::IObservableGauge> CountGauge; // export pass only
+        std::shared_ptr<NMetrics::IObservableGauge> LagGauge; // export pass only
     };
 
     // Returns nullptr unless the driver has a metric registry and the reader has a name.
@@ -126,6 +124,9 @@ private:
     void ExportCounter(TCounter& counter, const NMetrics::TLabels& labels,
         std::string_view name, std::string_view description, std::string_view unit);
     void ExportGauges(TTopic& topic);
+    void RegisterGauge(NMetrics::IObservableGaugeRegistry& registry, const TTopic& topic,
+        std::shared_ptr<NMetrics::IObservableGauge>& gauge, bool lag,
+        std::string_view name, std::string_view description, std::string_view unit);
 
     const std::shared_ptr<NMetrics::IMetricRegistry> Registry;
     const NMetrics::TLabels Labels;

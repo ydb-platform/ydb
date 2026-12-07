@@ -1022,7 +1022,7 @@ class TDirectReadSessionImplTestSetup {
     using TDirectProcessor = TManualReadProcessor<TDirectReadClientMessage, TDirectReadServerMessage>;
     using TDirectFactory = ::TMockProcessorFactory<TDirectReadClientMessage, TDirectReadServerMessage>;
 
-    explicit TDirectReadSessionImplTestSetup(bool direct, bool enabled = true)
+    explicit TDirectReadSessionImplTestSetup(bool direct, bool enabled = true, bool connect = true)
         : Metrics(enabled ? std::make_shared<TReaderMetrics>(Registry, Labels) : nullptr)
     {
         Settings.DirectRead(direct)
@@ -1035,6 +1035,10 @@ class TDirectReadSessionImplTestSetup {
             std::make_shared<TContext>(), 1, 1, nullptr, DirectFactory, Metrics);
         EXPECT_CALL(*ControlFactory, OnCreateProcessor(1));
         ParentContext->TryGet()->Start();
+        if (!connect) {
+            ControlFactory->FailCreation(EStatus::UNAVAILABLE, {}, true);
+            return;
+        }
         ControlFactory->CreateProcessor(Control, true);
         TServerMessage<false> response;
         response.mutable_init_response()->set_session_id("session");
@@ -1257,6 +1261,16 @@ public:
         UNIT_ASSERT_VALUES_EQUAL(retry ? retry->Get() : 0, enabled && failure == EFailure::Reconnect ? 1 : 0);
     }
 
+    static void CheckFailedFirstConnect() {
+        TDirectReadSessionImplTestSetup setup(false, true, false);
+        setup.Metrics->Export();
+
+        auto stop = setup.Registry->GetCounter("ydb.topic.reader.session.errors",
+            setup.ErrorLabels("stop", "UNAVAILABLE", "ydb_error"));
+        UNIT_ASSERT(stop);
+        UNIT_ASSERT_VALUES_EQUAL(stop->Get(), 1);
+    }
+
     static void CheckControlReadFailure() {
         TDirectReadSessionImplTestSetup setup(false);
         setup.Control->Respond({}, NYdbGrpc::TGrpcStatus(grpc::StatusCode::UNAVAILABLE, "Read failed"));
@@ -1327,6 +1341,10 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
     Y_UNIT_TEST(DirectTerminalCallbackWithoutMetricsStillClosesReader) {
         using TSetup = NTopic::NTests::TDirectReadSessionImplTestSetup;
         TSetup::CheckTerminalCallbackErrors(TSetup::EFailure::Read, false);
+    }
+
+    Y_UNIT_TEST(FailedFirstConnectRecordsStopError) {
+        NTopic::NTests::TDirectReadSessionImplTestSetup::CheckFailedFirstConnect();
     }
 
     Y_UNIT_TEST(ControlReadCallbackPublishesTerminalError) {

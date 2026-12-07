@@ -2,13 +2,17 @@
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/executor.h>
+#include <ydb/public/sdk/cpp/src/client/impl/observability/error_category/error_category.h>
 #include <ydb/public/sdk/cpp/src/client/topic/impl/read_session_impl.ipp>
 #include <ydb/public/sdk/cpp/src/client/topic/impl/reader_metrics.h>
 #include <ydb/public/sdk/cpp/src/library/grpc/client/grpc_client_low.h>
 
 #include <ydb/public/sdk/cpp/tests/common/fake_metric_registry.h>
 
+#include <library/cpp/testing/common/network.h>
 #include <library/cpp/testing/unittest/registar.h>
+
+#include <util/generic/serialized_enum.h>
 
 #include <atomic>
 #include <functional>
@@ -402,6 +406,41 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         reader.reset();
         driver.Stop(true);
         UNIT_ASSERT(!observedError);
+    }
+
+    Y_UNIT_TEST(SessionErrorIsExportedWithoutPolling) {
+        const auto port = NTesting::GetFreePort();
+        const std::string endpoint = "localhost:" + std::to_string(static_cast<ui16>(port));
+        auto registry = std::make_shared<TFakeMetricRegistry>();
+        TDriver driver(TDriverConfig().SetEndpoint(endpoint).SetDatabase("/Root")
+            .SetDiscoveryMode(EDiscoveryMode::Off).SetMetricRegistry(registry));
+
+        auto closed = NThreading::NewPromise<EStatus>();
+        TReadSessionSettings::TEventHandlers handlers;
+        handlers.SessionClosedHandler([closed](const TSessionClosedEvent& event) mutable {
+            closed.TrySetValue(event.GetStatus());
+        });
+        auto settings = TReadSessionSettings()
+            .ConsumerName("consumer")
+            .AppendTopics(TTopicReadSettings("topic"))
+            .ReaderName(std::string(ReaderName))
+            .RetryPolicy(IRetryPolicy::GetNoRetryPolicy());
+        settings.EventHandlers(handlers);
+        auto reader = TTopicClient(driver).CreateReadSession(settings);
+
+        UNIT_ASSERT(closed.GetFuture().Wait(TDuration::Seconds(30)));
+        const auto status = closed.GetFuture().GetValue();
+        const NMetrics::TLabels labels{
+            {"endpoint", endpoint},
+            {"database", "/Root"},
+            {"consumer", "consumer"},
+            {"reader.name", std::string(ReaderName)},
+            {"retry_decision", "stop"},
+            {"status_code", std::string(GetEnumNames<EStatus>().at(status))},
+            {"error.type", std::string(NObservability::CategorizeErrorType(status))},
+        };
+        UNIT_ASSERT(registry->WaitCounter(SessionErrorsMetric, labels, 1));
+        UNIT_ASSERT_VALUES_EQUAL(registry->GetCounter(SessionErrorsMetric, labels)->Get(), 1);
     }
 
     Y_UNIT_TEST(ExportDrainsAccumulatedDeltasInOneAdd) {

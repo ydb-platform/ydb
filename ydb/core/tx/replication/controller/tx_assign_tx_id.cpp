@@ -53,6 +53,16 @@ class TController::TTxAssignTxId: public TTxBase {
         }
     }
 
+    bool ShouldAssignAgain() const {
+        if (!Self->PendingTxId) {
+            return false;
+        }
+        if (!TxIdsExhausted) {
+            return true;
+        }
+        return Self->AllocatedTxIds->Count() > AllocatedTxIdsAfterExecute;
+    }
+
 public:
     explicit TTxAssignTxId(TController* self)
         : TTxBase("TxAssignTxId", self)
@@ -120,8 +130,7 @@ public:
 
         Self->AllocateTxIds(ctx);
 
-        const bool txIdsRefilled = Self->AllocatedTxIds->Count() > AllocatedTxIdsAfterExecute;
-        if ((!TxIdsExhausted || txIdsRefilled) && Self->PendingTxId) {
+        if (ShouldAssignAgain()) {
             Self->Execute(new TTxAssignTxId(Self), ctx);
         } else {
             Self->AssignTxIdInFlight = false;

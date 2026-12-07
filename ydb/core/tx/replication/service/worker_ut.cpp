@@ -964,7 +964,7 @@ Y_UNIT_TEST_SUITE(Worker) {
             TActorId Worker;
         };
 
-        TEnv env;
+        TEnv env(true, ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
         const auto edge = env.GetSender();
 
@@ -1002,6 +1002,10 @@ Y_UNIT_TEST_SUITE(Worker) {
         runtime.Send(new IEventHandle(worker, edge, release.Release()));
 
         report = runtime.GrabEdgeEventRethrow<TEvService::TEvSchemaChangeReport>(edge);
+        UNIT_ASSERT(report->Get()->Record.GetApplied());
+        // Wait for the replacement writer to apply the replayed release before acknowledging it.
+        report = runtime.GrabEdgeEventRethrow<TEvService::TEvSchemaChangeReport>(edge, TDuration::Seconds(30));
+        UNIT_ASSERT(report);
         UNIT_ASSERT(report->Get()->Record.GetApplied());
         UNIT_ASSERT_VALUES_EQUAL(writerGeneration, 2);
 

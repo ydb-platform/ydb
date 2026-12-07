@@ -164,6 +164,48 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         return sessionId;
     }
 
+    Y_UNIT_TEST(CancellationCorrelationIsAbsentWithoutDetailedTracing) {
+        auto [runtime, server, sender] = CreateServer(2);
+        auto* uploader = RegisterUploader(runtime);
+        Y_UNUSED(uploader);
+        const auto cancellationActor = runtime.AllocateEdgeActor(0);
+        const auto session = CreateSession(runtime, sender, NKikimrKqp::QUERY_TYPE_SQL_DML);
+        for (const ui32 requestNode : {0u, 1u}) {
+            for (const ui8 level : {0, 9, 10, 15}) {
+                ui32 subscriptions = 0;
+                const auto observer = runtime.AddObserver<NGRpcService::TEvSubscribeGrpcCancel>(
+                    [&](NGRpcService::TEvSubscribeGrpcCancel::TPtr& ev) {
+                        ++subscriptions;
+                        const auto& record = ev->Get()->Record;
+                        UNIT_ASSERT_VALUES_EQUAL(record.HasRequestId(), level >= 10);
+                        UNIT_ASSERT_VALUES_EQUAL(ev->Cookie, record.GetRequestId());
+                        const auto subscriber = ActorIdFromProto(record.GetSubscriber());
+                        NGRpcService::TEvSubscribeGrpcCancel legacy(subscriber);
+                        if (level < 10) {
+                            UNIT_ASSERT_VALUES_EQUAL(record.ByteSizeLong(), legacy.Record.ByteSizeLong());
+                            NGRpcService::TEvClientLost finish(0);
+                            UNIT_ASSERT(!finish.Record.HasRequestId());
+                            UNIT_ASSERT_VALUES_EQUAL(finish.Record.ByteSizeLong(), 0u);
+                        } else {
+                            UNIT_ASSERT(record.GetRequestId());
+                            UNIT_ASSERT(record.ByteSizeLong() > legacy.Record.ByteSizeLong());
+                            NGRpcService::TEvClientLost finish(record.GetRequestId());
+                            UNIT_ASSERT_VALUES_EQUAL(finish.Record.GetRequestId(), record.GetRequestId());
+                        }
+                        // This edge actor models the RPC subscription endpoint.
+                        ev.Reset();
+                    });
+                auto request = MakeSQLRequest("SELECT 1;", true);
+                request->Record.MutableRequest()->SetSessionId(session);
+                request->Record.MutableRequest()->SetKeepSession(true);
+                ActorIdToProto(cancellationActor, request->Record.MutableCancelationActor());
+                ExecRequest(runtime, sender, std::move(request), level,
+                    Ydb::StatusIds::SUCCESS, requestNode);
+                UNIT_ASSERT_VALUES_EQUAL(subscriptions, 1u);
+            }
+        }
+    }
+
     Y_UNIT_TEST(CommonTreeIncludesKqpAndDatashard) {
         auto [runtime, server, sender] = CreateServer();
         CreateShardedTable(server, sender, "/Root", "table-1", 1, false);
@@ -2211,7 +2253,7 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         runtime.SetEventFilter(std::move(previousFilter));
 
         runtime.Send(new IEventHandle(sessionActor, sender,
-            new NGRpcService::TEvClientLost()));
+            new NGRpcService::TEvClientLost(tracing ? 42 : 0)));
         runtime.SimulateSleep(TDuration::Seconds(1));
 
         const auto cancelled = runtime.GrabEdgeEventRethrow<NKqp::TEvKqp::TEvQueryResponse>(sender);
@@ -2220,6 +2262,26 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
             UNIT_ASSERT(uploader->BuildTraceTrees());
             UNIT_ASSERT_VALUES_EQUAL(uploader->Traces.size(), 1u);
             AssertStatus(*uploader, "Query session", NTraceProto::Status::STATUS_CODE_ERROR);
+            const auto* cancellation = FindSpan(*uploader, "Query cancellation handling");
+            UNIT_ASSERT(cancellation);
+            UNIT_ASSERT_VALUES_EQUAL(FindAttribute(*cancellation, "ydb.cancel.origin")->value().string_value(), "unknown");
+            UNIT_ASSERT_VALUES_EQUAL(cancellation->events(0).name(), "cancellation handled");
+            bool sourceSeen = false;
+            bool mismatchSeen = false;
+            for (const auto& attribute : cancellation->events(0).attributes()) {
+                if (attribute.key() == "source_query_id") {
+                    UNIT_ASSERT_VALUES_EQUAL(attribute.value().int_value(), 42);
+                    sourceSeen = true;
+                } else if (attribute.key() == "source_matches_current_query") {
+                    UNIT_ASSERT(!attribute.value().bool_value());
+                    mismatchSeen = true;
+                }
+            }
+            UNIT_ASSERT(sourceSeen && mismatchSeen);
+            const auto* cleanup = FindSpan(*uploader, "Session query cleanup");
+            UNIT_ASSERT(cleanup);
+            UNIT_ASSERT(FindAttribute(*cleanup, "ydb.cleanup.resources_finished")->value().bool_value());
+            UNIT_ASSERT_VALUES_EQUAL(cleanup->events(cleanup->events_size() - 1).name(), "cleanup boundary reached");
         } else {
             UNIT_ASSERT(uploader->Spans.empty());
         }

@@ -573,7 +573,9 @@ class TDistEraser: public TActorBootstrapped<TDistEraser> {
         YDB_LOG_DEBUG("[DistEraser] Handle TEvDataShard::TEvEraseRowsRequest",
             {"selfId", SelfId()});
 
-        const auto& record = ev->Get()->Record;
+        Request = ev;
+
+        const auto& record = Request->Get()->Record;
 
         switch (record.GetConditionCase()) {
         case NKikimrTxDataShard::TEvEraseRowsRequest::kExpiration:
@@ -581,6 +583,10 @@ class TDistEraser: public TActorBootstrapped<TDistEraser> {
         default:
             return BadRequest(TStringBuilder() << "Unknown condition"
                 << ": condition# " << static_cast<ui32>(record.GetConditionCase()));
+        }
+
+        if (!record.KeyColumnsSize()) {
+            return Reply(TEvResponse::OK);
         }
 
         THashMap<ui32, ui32> keyColumnIdToIdx;
@@ -609,7 +615,7 @@ class TDistEraser: public TActorBootstrapped<TDistEraser> {
             }
         }
 
-        THashMap<TTableId, THashMap<ui64, TShardKeys>> keys; // table to shard to keys
+        Keys.clear();
         TVector<TString> indexColumnValues(Reserve(record.KeyColumnsSize()));
         for (ui32 i = 0; i < record.KeyColumnsSize(); ++i) {
             const auto& serializedKey = record.GetKeyColumns(i);
@@ -634,40 +640,43 @@ class TDistEraser: public TActorBootstrapped<TDistEraser> {
 
                 const ui64 shardId = GetShardId(TTableRange(cells), info.GetKeyDesc());
 
-                auto it = keys[tableId].find(shardId);
-                if (it == keys[tableId].end()) {
-                    it = keys[tableId].emplace(shardId, TShardKeys()).first;
+                auto it = Keys[tableId].find(shardId);
+                if (it == Keys[tableId].end()) {
+                    it = Keys[tableId].emplace(shardId, TShardKeys()).first;
                 }
 
                 it->second.Add(TSerializedCellVec::Serialize(cells), i);
-
-                if (tableId != MainTableId) {
-                    continue;
-                }
-
-                TVector<TCell> indexCells(Reserve(indexColumnIds.size()));
-                for (const auto& id : indexColumnIds) {
-                    Y_ENSURE(keyColumnIdToIdx.contains(id));
-                    indexCells.push_back(keyCells.GetCells()[keyColumnIdToIdx.at(id)]);
-                }
-
-                indexColumnValues.push_back(TSerializedCellVec::Serialize(indexCells));
             }
+
+            TVector<TCell> indexCells(Reserve(indexColumnIds.size()));
+            for (const ui32 id : indexColumnIds) {
+                indexCells.push_back(keyCells.GetCells()[keyColumnIdToIdx.at(id)]);
+            }
+            indexColumnValues.push_back(TSerializedCellVec::Serialize(indexCells));
         }
 
-        Y_ENSURE(keys.contains(MainTableId));
-        if (keys.at(MainTableId).size() > 1) {
+        Y_ENSURE(Keys.contains(MainTableId));
+        if (Keys.at(MainTableId).size() > 1) {
             return ExecError(TStringBuilder() << "Too many main table's shards"
                 << ": tableId# " << MainTableId
                 << ", expected# " << 1
-                << ", actual# " << keys.at(MainTableId).size());
+                << ", actual# " << Keys.at(MainTableId).size());
         }
 
-        auto getDependents = [&keys](const TTableId& mainTableId) {
+        IndexColumnIds = std::move(indexColumnIds);
+        IndexColumnValues = std::move(indexColumnValues);
+
+        ProposeKeys();
+    }
+
+    void ProposeKeys() {
+        const auto& record = Request->Get()->Record;
+
+        auto getDependents = [this]() {
             THashSet<ui64> dependents;
 
-            for (const auto& [tableId, shards] : keys) {
-                if (tableId != mainTableId) {
+            for (const auto& [tableId, shards] : Keys) {
+                if (tableId != MainTableId) {
                     for (const auto& [shardId, _] : shards) {
                         Y_DEBUG_ABORT_UNLESS(!dependents.contains(shardId));
                         dependents.insert(shardId);
@@ -678,7 +687,7 @@ class TDistEraser: public TActorBootstrapped<TDistEraser> {
             return dependents;
         };
 
-        for (auto& [tableId, data] : keys) {
+        for (auto& [tableId, data] : Keys) {
             Y_ENSURE(TableInfos.contains(tableId));
             const auto& keyMap = TableInfos.at(tableId).GetKeyMap();
 
@@ -713,23 +722,23 @@ class TDistEraser: public TActorBootstrapped<TDistEraser> {
                 }
 
                 if (tableId == MainTableId) {
-                    for (const ui64 shardId : getDependents(MainTableId)) {
+                    for (const ui64 shardId : getDependents()) {
                         auto& dependents = *tx.AddDependents();
                         dependents.SetShardId(shardId);
                     }
 
-                    for (const auto& id : indexColumnIds) {
+                    for (const auto& id : IndexColumnIds) {
                         tx.AddIndexColumnIds(id);
                     }
 
-                    for (auto& value : indexColumnValues) {
+                    for (auto& value : IndexColumnValues) {
                         tx.AddIndexColumns(std::move(value));
                     }
                 } else {
-                    Y_ENSURE(keys.contains(MainTableId));
+                    Y_ENSURE(Keys.contains(MainTableId));
 
                     auto& dependency = *tx.AddDependencies();
-                    dependency.SetShardId(keys.at(MainTableId).begin()->first);
+                    dependency.SetShardId(Keys.at(MainTableId).begin()->first);
                     dependency.SetPresentRows(SerializeBitMap(shardKeys.GetPresentRows()));
                 }
 
@@ -1104,6 +1113,10 @@ private:
 
     THashMap<TTableId, TTableInfo> TableInfos;
     TEvDataShard::TEvEraseRowsRequest::TPtr Request;
+
+    THashMap<TTableId, THashMap<ui64, TShardKeys>> Keys;
+    TVector<ui32> IndexColumnIds;
+    TVector<TString> IndexColumnValues;
 
     THashSet<ui64> Shards;
     THashSet<ui64> PendingPrepare;

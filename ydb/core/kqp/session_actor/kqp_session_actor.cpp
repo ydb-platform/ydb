@@ -1275,7 +1275,7 @@ public:
                 co_return;
             }
             const auto& deadlines = QueryState->QueryDeadlines;
-            ExecuterId = RegisterWithSameMailbox(CreateKqpChecksumExecuter(tx, SelfId(), Settings.Database, QueryState->UserToken,
+            ExecuterId = RegisterWithSameMailbox(CreateKqpPublishChecksumExecuter(tx, SelfId(), Settings.Database, QueryState->UserToken,
                 deadlines.CancelAt ? Min(deadlines.TimeoutAt, deadlines.CancelAt) : deadlines.TimeoutAt, QueryState->QueryData->GetAllocState(),
                 QueryState->IsStreamResult(), QueryState->GetFormatsSettings()));
             ++QueryState->CurrentTx;

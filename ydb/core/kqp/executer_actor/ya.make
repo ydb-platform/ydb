@@ -1,7 +1,6 @@
 LIBRARY()
 
 SRCS(
-    kqp_checksum_executer.cpp
     kqp_data_executer.cpp
     kqp_executer_impl.cpp
     kqp_executer_stats.cpp
@@ -11,6 +10,7 @@ SRCS(
     kqp_partitioned_executer.cpp
     kqp_planner.cpp
     kqp_planner_strategy.cpp
+    kqp_publish_checksum_executer.cpp
     kqp_scan_executer.cpp
     kqp_scheme_executer.cpp
     kqp_streaming_helper.cpp

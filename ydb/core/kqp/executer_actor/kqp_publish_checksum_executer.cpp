@@ -13,11 +13,11 @@
 namespace NKikimr::NKqp {
 namespace {
 
-class TKqpChecksumExecuter: public TActorBootstrapped<TKqpChecksumExecuter> {
+class TKqpPublishChecksumExecuter: public TActorBootstrapped<TKqpPublishChecksumExecuter> {
     using TResponse = TEvKqpExecuter::TEvTxResponse;
 
 public:
-    TKqpChecksumExecuter(TKqpPhyTxHolder::TConstPtr tx, TActorId target, const TString& database,
+    TKqpPublishChecksumExecuter(TKqpPhyTxHolder::TConstPtr tx, TActorId target, const TString& database,
         TIntrusiveConstPtr<NACLib::TUserToken> userToken, TInstant deadline, TTxAllocatorState::TPtr alloc, bool streamResult,
         NFormats::TFormatsSettings formats)
         : Tx(std::move(tx))
@@ -159,10 +159,10 @@ private:
 
 }   // namespace
 
-IActor* CreateKqpChecksumExecuter(TKqpPhyTxHolder::TConstPtr tx, const TActorId& target, const TString& database,
+IActor* CreateKqpPublishChecksumExecuter(TKqpPhyTxHolder::TConstPtr tx, const TActorId& target, const TString& database,
     TIntrusiveConstPtr<NACLib::TUserToken> userToken, TInstant deadline, TTxAllocatorState::TPtr alloc, bool streamResult,
     NFormats::TFormatsSettings formats) {
-    return new TKqpChecksumExecuter(
+    return new TKqpPublishChecksumExecuter(
         std::move(tx), target, database, std::move(userToken), deadline, std::move(alloc), streamResult, std::move(formats));
 }
 

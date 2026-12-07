@@ -14,4 +14,10 @@ items:
     - name: Перегруженный шард
       href: examples/schemas/overloaded-shard-simple-case.md
 - name: Расхождение времени между клиентскими хостами и кластером
+<<<<<<< HEAD
   href: client-clock-skew.md
+=======
+  href: client-clock-skew.md
+- name: Диагностика клиентов топиков по метрикам SDK
+  href: topic-sdk-metrics.md
+>>>>>>> 8a6e315cc7e (docs: document SDK topic reader and writer metrics (#61166))

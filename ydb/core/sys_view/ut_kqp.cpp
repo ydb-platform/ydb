@@ -489,38 +489,29 @@ Y_UNIT_TEST_SUITE(SystemView) {
         UNIT_ASSERT_GT(kikimr.RunCall([&] { return GetRowCount(client, nodes); }), 0);
 
         TStringBuf scanPath;
-        bool clearedRanges = false;
+        TStringBuf deniedPath;
+        bool sawEmptyRanges = false;
         bool catalogChecked = false;
         bool cacheChecked = false;
         TActorId scanner;
         EStatus expectedStatus = EStatus::SUCCESS;
         const auto tasks = runtime.AddObserver<NKqp::TEvKqpNode::TEvStartKqpTasksRequest>([&](auto& ev) {
-            // This request can be observed again when the node service forwards it.
-            if (clearedRanges) {
-                return;
-            }
-            for (auto& task : *ev->Get()->Record.MutableTasks()) {
+            for (const auto& task : ev->Get()->Record.GetTasks()) {
                 if constexpr (UseSource) {
-                    for (auto& input : *task.MutableInputs()) {
+                    for (const auto& input : task.GetInputs()) {
                         NKikimrKqp::TKqpSysViewSourceSettings source;
                         if (input.HasSource() && input.GetSource().GetSettings().UnpackTo(&source)
                             && source.GetTablePath() == scanPath) {
-                            UNIT_ASSERT_GT(source.KeyRangesSize(), 0);
-                            source.ClearKeyRanges();
-                            input.MutableSource()->MutableSettings()->PackFrom(source);
-                            clearedRanges = true;
-                            return;
+                            UNIT_ASSERT_VALUES_EQUAL_C(source.KeyRangesSize(), 0, scanPath);
+                            sawEmptyRanges = true;
                         }
                     }
                 } else {
                     NKikimrTxDataShard::TKqpTransaction::TScanTaskMeta scan;
                     if (task.GetMeta().UnpackTo(&scan) && scan.GetTable().GetTablePath() == scanPath) {
                         UNIT_ASSERT_VALUES_EQUAL(scan.ReadsSize(), 1);
-                        UNIT_ASSERT_GT(scan.GetReads(0).KeyRangesSize(), 0);
-                        scan.MutableReads(0)->ClearKeyRanges();
-                        task.MutableMeta()->PackFrom(scan);
-                        clearedRanges = true;
-                        return;
+                        UNIT_ASSERT_VALUES_EQUAL_C(scan.GetReads(0).KeyRangesSize(), 0, scanPath);
+                        sawEmptyRanges = true;
                     }
                 }
             }
@@ -544,12 +535,19 @@ Y_UNIT_TEST_SUITE(SystemView) {
             }
             if (type == TEvTxProxySchemeCache::TEvNavigateKeySet::EventType) {
                 for (const auto& entry : ev->template Get<TEvTxProxySchemeCache::TEvNavigateKeySet>()->Request->ResultSet) {
-                    UNIT_ASSERT_EQUAL(entry.Operation, TNavigate::OpPath);
-                    if (scanPath == resourcePools && CanonizePath(entry.Path) == resourcePoolCatalog) {
+                    if (scanPath == resourcePools && entry.RequestType == TNavigate::TEntry::ERequestType::ByPath) {
+                        const auto path = CanonizePath(entry.Path);
                         UNIT_ASSERT(entry.Access & NACLib::SelectRow);
-                        catalogChecked = true;
+                        if (path == resourcePoolCatalog) {
+                            UNIT_ASSERT_EQUAL(entry.Operation, TNavigate::OpList);
+                            catalogChecked = true;
+                        } else {
+                            UNIT_ASSERT_VALUES_EQUAL(TStringBuf(path).RBefore('/'), resourcePoolCatalog);
+                            UNIT_ASSERT_EQUAL(entry.Operation, TNavigate::OpPath);
+                        }
                     } else {
                         UNIT_ASSERT_EQUAL(entry.RequestType, TNavigate::TEntry::ERequestType::ByTableId);
+                        UNIT_ASSERT_EQUAL(entry.Operation, TNavigate::OpPath);
                     }
                 }
             }
@@ -566,42 +564,53 @@ Y_UNIT_TEST_SUITE(SystemView) {
                     domain->Params = entry.DomainInfo->Params;
                     entry.DomainInfo = std::move(domain);
                 } else if (scanPath == resourcePools && expectedStatus == EStatus::UNAUTHORIZED
-                    && CanonizePath(entry.Path) == resourcePoolCatalog) {
+                    && entry.RequestType == TNavigate::TEntry::ERequestType::ByPath && CanonizePath(entry.Path) == deniedPath) {
                     entry.Status = TNavigate::EStatus::AccessDenied;
                 }
             }
         });
 
-        auto check = [&](TStringBuf table, EStatus status, const TString& issue = {}) {
+        auto check = [&](TStringBuf table, TStringBuf key, EStatus status, const TString& issue = {}, TStringBuf deny = {}) {
+            deniedPath = deny;
             scanPath = table;
             expectedStatus = status;
-            clearedRanges = false;
+            sawEmptyRanges = false;
             catalogChecked = false;
             cacheChecked = false;
             scanner = {};
             kikimr.RunCall([&] {
-                auto result = client.StreamExecuteScanQuery(TStringBuilder() << "SELECT * FROM `" << table << '`').GetValueSync();
+                const bool numeric = key == "NodeId";
+                const auto query = TStringBuilder() << "DECLARE $keys AS List<" << (numeric ? "Uint32" : "Utf8")
+                    << ">; SELECT * FROM `" << table << "` WHERE " << key << " IN $keys";
+                auto params = client.GetParamsBuilder().AddParam("$keys")
+                    .EmptyList(TTypeBuilder().Primitive(numeric ? EPrimitiveType::Uint32 : EPrimitiveType::Utf8).Build())
+                    .Build().Build();
+                auto result = client.StreamExecuteScanQuery(query, params).GetValueSync();
                 const auto rows = NKqp::StreamResultToYson(result, false, status, issue);
                 if (status == EStatus::SUCCESS) {
                     NKqp::CompareYson("[]", rows);
                 }
                 return true;
             });
-            UNIT_ASSERT_C(clearedRanges && scanner, table);
+            UNIT_ASSERT_C(sawEmptyRanges && scanner, table);
             UNIT_ASSERT_VALUES_EQUAL(cacheChecked, table == compileCache && status == EStatus::SUCCESS);
             if (table == resourcePools) {
                 UNIT_ASSERT(catalogChecked);
             }
         };
 
-        for (auto table : {nodes, authGroups, authGroupMembers, compileCache, resourcePools}) {
-            check(table, EStatus::SUCCESS);
-        }
+        check(nodes, "NodeId", EStatus::SUCCESS);
+        check(authGroups, "Sid", EStatus::SUCCESS);
+        check(authGroupMembers, "GroupSid", EStatus::SUCCESS);
+        check(compileCache, "NodeId", EStatus::SUCCESS);
+        check(resourcePools, "Name", EStatus::SUCCESS);
         adminSids.emplace_back("root@builtin");
-        check(authGroups, EStatus::UNAUTHORIZED, "Administrator access is required");
-        check(authGroupMembers, EStatus::UNAUTHORIZED, "Administrator access is required");
-        check(compileCache, EStatus::UNSUPPORTED, "serverless databases");
-        check(resourcePools, EStatus::UNAUTHORIZED, "access permissions for listings resource pools");
+        check(authGroups, "Sid", EStatus::UNAUTHORIZED, "Administrator access is required");
+        check(authGroupMembers, "GroupSid", EStatus::UNAUTHORIZED, "Administrator access is required");
+        check(compileCache, "NodeId", EStatus::UNSUPPORTED, "serverless databases");
+        check(resourcePools, "Name", EStatus::UNAUTHORIZED, "access permissions for listings resource pools", resourcePoolCatalog);
+        check(resourcePools, "Name", EStatus::UNAUTHORIZED, "access permissions for describe resource pools",
+            "/Root/.metadata/workload_manager/pools/default");
     }
 
     Y_UNIT_TEST(QueryStats) {

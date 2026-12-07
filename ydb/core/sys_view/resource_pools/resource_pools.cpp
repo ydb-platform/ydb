@@ -65,8 +65,7 @@ private:
 
     void StartScan() final {
         using TNavigate = NSchemeCache::TSchemeCacheNavigate;
-        const auto operation = IsEmptyScan() ? TNavigate::OpPath : TNavigate::OpList;
-        SendRequestToSchemeCache({ { ".metadata/workload_manager", "pools" } }, operation);
+        SendRequestToSchemeCache({ { ".metadata/workload_manager", "pools" } }, TNavigate::OpList);
     }
 
     void SendRequestToSchemeCache(const TVector<TVector<TString>>& pathsComponents, NSchemeCache::TSchemeCacheNavigate::EOp operation) {
@@ -117,9 +116,6 @@ private:
                 ReplyErrorAndDie(Ydb::StatusIds::UNAVAILABLE, TStringBuilder() << "Retry limit exceeded on scheme error: " << result.Status);
                 return;
             case NSchemeCache::TSchemeCacheNavigate::EStatus::Ok:
-                if (FinishIfEmpty()) {
-                    return;
-                }
                 State = EState::DESCRIBE_RESOURCE_POOLS;
                 TVector<TVector<TString>> pathsComponents;
                 for (const auto& child : result.ListNodeEntry->Children) {
@@ -155,12 +151,16 @@ private:
                     ReplyErrorAndDie(Ydb::StatusIds::UNAVAILABLE, TStringBuilder() << "Retry limit exceeded on scheme error: " << result.Status);
                     return;
                 case NSchemeCache::TSchemeCacheNavigate::EStatus::Ok:
-                    const auto& name = result.ResourcePoolInfo->Description.GetName();
-                    resourcePools[name] = result.ResourcePoolInfo;
+                    if (!IsEmptyScan()) {
+                        const auto& name = result.ResourcePoolInfo->Description.GetName();
+                        resourcePools[name] = result.ResourcePoolInfo;
+                    }
             }
         }
 
-        SendResponse(resourcePools);
+        if (!FinishIfEmpty()) {
+            SendResponse(resourcePools);
+        }
     }
 
     void SendResponse(const TMap<TString, TIntrusiveConstPtr<NSchemeCache::TSchemeCacheNavigate::TResourcePoolInfo>>& resourcePools) {

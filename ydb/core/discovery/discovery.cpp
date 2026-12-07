@@ -408,6 +408,30 @@ namespace NDiscoveryPrivate {
             }
         }
 
+        void Handle(TEvDiscovery::TEvTriggerRediscovery::TPtr& ev) {
+            const auto abortPoll = [&](const TWaiter& waiter) {
+                if (!waiter.ReturnSerializedMessage || !waiter.Poll) {
+                    return false;
+                }
+                const auto poll = waiter.Poll->lock();
+                if (!poll) {
+                    return true;
+                }
+                if (poll->DatabaseId != ev->Get()->DatabaseId) {
+                    return false;
+                }
+                Send(waiter.ActorId, new TEvDiscovery::TEvError(TEvDiscovery::TEvError::REDISCOVERY_REQUESTED,
+                    "Repeat ListEndpoints at the configured discovery address without a snapshot hash."), 0, waiter.Cookie);
+                return true;
+            };
+            EraseIf(AwaitingRequests, [&](const TAwaitingRequest& request) { return abortPoll(request.Waiter); });
+            for (auto& [path, waiters] : Requested) {
+                // A cold path can still have a board lookup in flight even when the queue becomes empty.
+                EraseIf(waiters, abortPoll);
+            }
+            Send(ev->Sender, new TEvDiscovery::TEvRediscoveryComplete(), 0, ev->Cookie);
+        }
+
         void Handle(TEvInterconnect::TEvNodeInfo::TPtr &ev) {
             NameserviceResponse.Reset(ev->Release().Release());
             TryFinishInitialization();
@@ -632,6 +656,7 @@ namespace NDiscoveryPrivate {
             switch (ev->GetTypeRewrite()) {
                 sFunc(TEvents::TEvWakeup, WakeupOnInitialization);
                 hFunc(TEvPrivate::TEvRequest, HandleOnInitialization);
+                hFunc(TEvDiscovery::TEvTriggerRediscovery, Handle);
                 hFunc(TEvInterconnect::TEvNodeInfo, Handle);
                 hFunc(TEvNodeWardenStorageConfig, HandleOnInitialization);
                 sFunc(TEvents::TEvPoison, PassAway);
@@ -641,6 +666,7 @@ namespace NDiscoveryPrivate {
         STATEFN(StateWork) {
             switch (ev->GetTypeRewrite()) {
                 hFunc(TEvPrivate::TEvRequest, HandleOnWork);
+                hFunc(TEvDiscovery::TEvTriggerRediscovery, Handle);
                 hFunc(TEvStateStorage::TEvBoardInfo, Handle);
                 hFunc(TEvStateStorage::TEvBoardInfoUpdate, Handle);
                 hFunc(TEvNodeWardenStorageConfig, HandleOnWork);
@@ -657,7 +683,7 @@ class TDiscoverer: public TActorBootstrapped<TDiscoverer> {
     const bool ReturnSerializedMessage;
     const TActorId ReplyTo;
     const TActorId CacheId;
-    const NDiscovery::TDiscoveryPoll Poll;
+    NDiscovery::TDiscoveryPoll Poll;
     std::shared_ptr<const NDiscovery::TDiscoveryPoll> ActivePoll;
 
     THolder<TEvDiscovery::TEvDiscoveryData> LookupResponse;
@@ -665,6 +691,10 @@ class TDiscoverer: public TActorBootstrapped<TDiscoverer> {
 
     bool ResolveResources = false;
     ui64 LookupCookie = 0;
+
+    bool IsLongPoll() const {
+        return ReturnSerializedMessage && !Poll.SnapshotHash.empty();
+    }
 
     void Reply(IEventBase* ev) {
         Send(ReplyTo, ev);
@@ -699,8 +729,15 @@ public:
     STATEFN(StateWork) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvDiscovery::TEvDiscoveryData, Handle);
+            hFunc(TEvDiscovery::TEvError, Handle);
             hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
             sFunc(TEvents::TEvPoison, PassAway);
+        }
+    }
+
+    void Handle(TEvDiscovery::TEvError::TPtr& ev) {
+        if (ev->Cookie == LookupCookie) {
+            Reply(ev->Release().Release());
         }
     }
 
@@ -767,6 +804,9 @@ public:
         }
 
         auto info = entry.DomainInfo;
+        if (IsLongPoll() && !ResolveResources) {
+            Poll.DatabaseId = info->DomainKey;
+        }
         if (NeedResolveResources(info)) {
             YDB_LOG_DEBUG_COMP(NKikimrServices::DISCOVERY, "Resolve resources domain",
                 {"domainKey", info->DomainKey},
@@ -774,7 +814,7 @@ public:
 
             Navigate(info->ResourcesDomainKey);
             ResolveResources = true;
-        } else if (ResolveResources) {
+        } else if (ResolveResources || IsLongPoll()) {
             Lookup(CanonizePath(entry.Path));
         }
 
@@ -837,6 +877,10 @@ public:
             database.append("/").append(token);
         }
 
+        // A shared endpoint board can host polls for several logical databases.
+        if (IsLongPoll() && !Poll.DatabaseId) {
+            return;
+        }
         const auto reqPath = MakeLookupPath(database);
 
         NDiscoveryPrivate::TPendingPoll pending;

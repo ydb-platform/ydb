@@ -5,6 +5,8 @@
 #include <ydb/core/grpc_services/base/base.h>
 #include <ydb/library/grpc/server/grpc_method_setup.h>
 
+#include <functional>
+
 namespace NKikimr {
 namespace NGRpcService {
 
@@ -42,6 +44,13 @@ void TGRpcCmsService::SetupIncomingRequests(NYdbGrpc::TLoggerPtr logger) {
     SETUP_CMS_METHOD(GetScaleRecommendation, DoGetScaleRecommendationRequest, RLSWITCH(Rps), UNSPECIFIED, TAuditMode::NonModifying(), TGrpcRequestNoOperationCall);
 
 #undef SETUP_CMS_METHOD
+}
+
+void TGRpcDatabaseManagementService::SetupIncomingRequests(NYdbGrpc::TLoggerPtr logger) {
+    using namespace Ydb::DatabaseManagement;
+    auto getCounterBlock = CreateCounterCb(Counters_, ActorSystem_);
+    SETUP_METHOD(TriggerRediscovery, std::bind_front(DoTriggerRediscovery, GRpcProxies_), RLSWITCH(Rps), UNSPECIFIED, database_management,
+        TAuditMode::Modifying(TAuditMode::TLogClassConfig::DatabaseAdmin), EEmptyDatabaseMode::EmptyDatabaseForbidden);
 }
 
 } // namespace NGRpcService

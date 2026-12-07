@@ -9,6 +9,7 @@
 #include <ydb/core/base/wilson_tracing_control.h>
 #include <ydb/core/cms/console/configs_dispatcher.h>
 #include <ydb/core/cms/console/console.h>
+#include <ydb/core/discovery/discovery.h>
 #include <ydb/core/grpc_services/counters/proxy_counters.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/tx/scheme_board/scheme_board.h>
@@ -74,6 +75,13 @@ private:
     void HandleConfig(NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse::TPtr& ev);
     void HandleConfig(NConsole::TEvConsole::TEvConfigNotificationRequest::TPtr& ev);
     void HandleProxyService(TEvTxUserProxy::TEvGetProxyServicesResponse::TPtr& ev);
+    void HandleRediscovery(TEvDiscovery::TEvTriggerRediscovery::TPtr& ev) {
+        if (DiscoveryCacheActorID) {
+            TActivationContext::Send(ev->Forward(DiscoveryCacheActorID));
+        } else {
+            Send(ev->Sender, new TEvDiscovery::TEvRediscoveryComplete(), 0, ev->Cookie);
+        }
+    }
     void HandleUndelivery(TEvents::TEvUndelivered::TPtr& ev);
     void HandleSchemeBoard(TSchemeBoardEvents::TEvNotifyUpdate::TPtr& ev, const TActorContext& ctx);
     void HandleSchemeBoard(TSchemeBoardEvents::TEvNotifyDelete::TPtr& ev);
@@ -658,6 +666,7 @@ void TGRpcRequestProxyImpl::StateFunc(TAutoPtr<IEventHandle>& ev) {
     // handle internal events
     switch (ev->GetTypeRewrite()) {
         hFunc(TEvTxUserProxy::TEvGetProxyServicesResponse, HandleProxyService);
+        hFunc(TEvDiscovery::TEvTriggerRediscovery, HandleRediscovery);
         hFunc(NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse, HandleConfig);
         hFunc(NConsole::TEvConsole::TEvConfigNotificationRequest, HandleConfig);
         hFunc(TEvents::TEvUndelivered, HandleUndelivery);

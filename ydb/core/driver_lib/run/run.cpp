@@ -899,6 +899,17 @@ TGRpcServers TKikimrRunner::CreateGRpcServers(const TKikimrRunConfig& runConfig)
 
     TGRpcServers grpcServers;
 
+    const auto makeProxyIds = [](const NKikimrConfig::TGRpcConfig& config) {
+        TVector<TActorId> proxies;
+        const auto count = Max(ui32{1}, config.GetGRpcProxyCount());
+        proxies.reserve(count);
+        for (ui32 i = 0; i < count; ++i) {
+            proxies.push_back(NGRpcService::CreateGRpcRequestProxyId(i));
+        }
+        return proxies;
+    };
+    const auto nodeProxies = makeProxyIds(appConfig.GetGRpcConfig());
+
     auto fillFn = [&](const NKikimrConfig::TGRpcConfig& grpcConfig, NYdbGrpc::TGRpcServer& server, NYdbGrpc::TServerOptions& opts) {
         const auto& services = grpcConfig.GetServices();
         const auto& rlServicesEnabled = grpcConfig.GetRatelimiterServicesEnabled();
@@ -933,6 +944,8 @@ TGRpcServers TKikimrRunner::CreateGRpcServers(const TKikimrRunConfig& runConfig)
         names["cms"] = &hasCms;
         TServiceCfg hasMaintenance = services.empty();
         names["maintenance"] = &hasMaintenance;
+        TServiceCfg hasDatabaseManagement = false;
+        names["database_management"] = &hasDatabaseManagement;
         TServiceCfg hasKesus = services.empty();
         names["locking"] = names["kesus"] = &hasKesus;
         TServiceCfg hasMonitoring = services.empty();
@@ -1106,12 +1119,7 @@ TGRpcServers TKikimrRunner::CreateGRpcServers(const TKikimrRunConfig& runConfig)
 
 
         // TODO: for now we pass multiple proxies only to the table service
-        const size_t proxyCount = Max(ui32{1}, grpcConfig.GetGRpcProxyCount());
-        TVector<TActorId> grpcRequestProxies;
-        grpcRequestProxies.reserve(proxyCount);
-        for (size_t i = 0; i < proxyCount; ++i) {
-            grpcRequestProxies.push_back(NGRpcService::CreateGRpcRequestProxyId(i));
-        }
+        const auto grpcRequestProxies = makeProxyIds(grpcConfig);
 
         if (hasLegacy) {
             // start legacy service
@@ -1239,6 +1247,11 @@ TGRpcServers TKikimrRunner::CreateGRpcServers(const TKikimrRunConfig& runConfig)
         if (hasMaintenance) {
             server.AddService(new NGRpcService::TGRpcMaintenanceService(ActorSystem.Get(), Counters,
                 grpcRequestProxies[0], hasMaintenance.IsRlAllowed()));
+        }
+
+        if (hasDatabaseManagement) {
+            server.AddService(new NGRpcService::TGRpcDatabaseManagementService(ActorSystem.Get(), Counters,
+                nodeProxies, hasDatabaseManagement.IsRlAllowed()));
         }
 
         if (hasDiscovery) {

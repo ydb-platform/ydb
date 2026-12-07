@@ -8,8 +8,11 @@ import grpc
 import pytest
 from hamcrest import assert_that, is_, not_
 
+from ydb.public.api.grpc.draft.ydb_database_management_v1_pb2_grpc import DatabaseManagementServiceStub
 from ydb.public.api.grpc.ydb_discovery_v1_pb2_grpc import DiscoveryServiceStub
 from ydb.public.api.protos import ydb_discovery_pb2 as discovery
+from ydb.public.api.protos.draft.ydb_database_management_pb2 import TriggerRediscoveryRequest, TriggerRediscoveryResult
+from ydb.public.api.protos.ydb_status_codes_pb2 import StatusIds
 from ydb.tests.library.harness.kikimr_runner import KiKiMR
 from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
 from ydb.tests.library.common import types
@@ -410,3 +413,67 @@ class TestMirror3DCDiscovery(object):
             nodes[3].stop()
             changed = snapshot(pending.result(), ports - {nodes[3].grpc_port})
             assert changed.snapshot_hash != first.snapshot_hash
+
+
+def test_trigger_rediscovery_is_local_to_node_and_database(request):
+    cluster = KiKiMR(KikimrConfigGenerator(
+        nodes=1, erasure=types.Erasure.NONE,
+        extra_feature_flags=["enable_discovery_long_polling"],
+        extra_grpc_services=["database_management"], default_clusteradmin="root@builtin",
+    ))
+    request.addfinalizer(cluster.stop)
+    cluster.start()
+    shared = "/Root/shared"
+    cluster.create_hostel_database(shared, {"hdd": 1})
+    slot, = cluster.register_and_start_slots(shared, count=1)
+    cluster.wait_tenant_up(shared)
+    target = cluster.create_serverless_database("/Root/first", shared)
+    other = cluster.create_serverless_database("/Root/second", shared)
+
+    def snapshot(stub, database):
+        result = discovery.ListEndpointsResult()
+        reply = stub.ListEndpoints(discovery.ListEndpointsRequest(database=database), timeout=5)
+        assert reply.operation.result.Unpack(result), reply.operation
+        assert {ep.port for ep in result.endpoints} == {slot.grpc_port}
+        assert result.snapshot_hash
+        return result
+
+    def poll(stub, database):
+        current = retry_assertions(lambda: snapshot(stub, database))
+        query = discovery.ListEndpointsRequest(database=database, snapshot_hash=current.snapshot_hash)
+        return stub.ListEndpoints.future(query, timeout=30)
+
+    def trigger(channel, database, user="root@builtin"):
+        return DatabaseManagementServiceStub(channel).TriggerRediscovery(
+            TriggerRediscoveryRequest(), timeout=10,
+            metadata=(("x-ydb-database", database), ("x-ydb-auth-ticket", user)),
+        ).operation
+
+    with grpc.insecure_channel(cluster.nodes[1].endpoint) as static, grpc.insecure_channel(slot.endpoint) as dynamic:
+        local = DiscoveryServiceStub(static)
+        remote = DiscoveryServiceStub(dynamic)
+        local_polls = [poll(local, target) for _ in range(2)]
+        other_db = poll(local, other)
+        other_node = poll(remote, target)
+        assert trigger(static, target, "reader@builtin").status == StatusIds.UNAUTHORIZED
+        for pending in [*local_polls, other_db, other_node]:
+            with pytest.raises(grpc.FutureTimeoutError):
+                pending.result(timeout=0.25)
+
+        completed = trigger(static, target)
+        assert completed.status == StatusIds.SUCCESS, completed
+        result = TriggerRediscoveryResult()
+        assert completed.result.Unpack(result)
+        assert result.node_id == 1
+        for pending in local_polls:
+            assert pending.result(timeout=5).operation.status == StatusIds.ABORTED
+        assert trigger(static, target).status == StatusIds.SUCCESS
+        snapshot(local, target)
+        for pending in [other_db, other_node]:
+            with pytest.raises(grpc.FutureTimeoutError):
+                pending.result(timeout=0.25)
+
+        assert trigger(dynamic, target).status == StatusIds.SUCCESS
+        assert other_node.result(timeout=5).operation.status == StatusIds.ABORTED
+        assert trigger(static, other).status == StatusIds.SUCCESS
+        assert other_db.result(timeout=5).operation.status == StatusIds.ABORTED

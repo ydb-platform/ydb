@@ -355,6 +355,7 @@ void TUserTable::ParseProto(const NKikimrSchemeOp::TTableDescription& descr)
         if (col.HasIsBuildInProgress()) {
             column.IsBuildInProgress = col.GetIsBuildInProgress();
         }
+        column.BuildIndexId = col.GetBuildIndexId();
         switch (col.GetDefaultValueCase()) {
             case NKikimrSchemeOp::TColumnDescription::kDefaultFromSequence:
                 column.DefaultFromSequence = col.GetDefaultFromSequence();
@@ -518,6 +519,9 @@ void TUserTable::AlterSchema() {
         descr->SetFamily(column.Family);
         descr->SetNotNull(column.NotNull);
         descr->SetIsBuildInProgress(column.IsBuildInProgress);
+        if (column.BuildIndexId) {
+            descr->SetBuildIndexId(column.BuildIndexId);
+        }
         if (column.DefaultFromSequence) {
             descr->SetDefaultFromSequence(column.DefaultFromSequence);
         }

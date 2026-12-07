@@ -13,7 +13,7 @@ SRCS(
 
 PEERDIR(
     ydb/core/kqp/ut/common
-    ydb/core/kqp/opt/rbo/verification
+    ydb/core/kqp/opt/rbo/protos
     yql/essentials/parser/pg_wrapper
     yql/essentials/sql/pg
     yql/essentials/udfs/common/digest

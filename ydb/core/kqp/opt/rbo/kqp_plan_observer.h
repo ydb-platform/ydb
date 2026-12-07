@@ -1,22 +1,22 @@
 #pragma once
 
-#include <util/generic/ptr.h>
-#include <util/generic/vector.h>
+#include <util/generic/strbuf.h>
+
+namespace NKikimrKqpRbo {
+class TPlanRoot;
+}
 
 namespace NKikimr::NKqp {
 
-class TOpRoot;
-class TRBOContext;
-
-// Optional, query-local instrumentation. Called synchronously after every root
-// has passed PlanConverter, before statistics or optimization. Implementations
-// must not retain operators/context or rewrite the plan. Materializing derived
-// type annotations for a snapshot is allowed. No callback on a cache hit or
-// fallback before conversion; consumers must account for missing captures.
+// Optional, query-local instrumentation of SerializePlanRoot at the cache
+// checkpoint. Callbacks are synchronous; implementations must copy the proto
+// rather than retain its address. No callback on a cache hit or fallback before
+// the checkpoint; consumers must account for missing captures.
 class IRBOPlanObserver {
 public:
     virtual ~IRBOPlanObserver() = default;
-    virtual void OnPlanConverted(const TVector<TIntrusivePtr<TOpRoot>>& roots, TRBOContext& ctx) noexcept = 0;
+    virtual void OnPlanSerialized(const NKikimrKqpRbo::TPlanRoot& plan) noexcept = 0;
+    virtual void OnPlanSerializationFailed(TStringBuf error) noexcept = 0;
 };
 
 } // namespace NKikimr::NKqp

@@ -7,7 +7,8 @@ This is the input corpus for the production parser work. It currently uses the
 legacy frontend with New RBO enabled and optimizer fallback allowed, as required
 by the prototype's fallback cases. Each query is explained twice through independent compilations of the current
 pipeline; the second run mocks the future new frontend. The harness compares
-semantic RBO snapshots captured immediately after `PlanConverter`. It also checks
+protobuf RBO plans produced by `SerializePlanRoot` at the production cache
+checkpoint, after early logical rewrites and before range and index selection. It also checks
 successful EXPLAIN and the presence of a physical plan. It does not execute query
 data effects, compare result sets, or canonize physical plans.
 
@@ -30,10 +31,13 @@ data effects, compare result sets, or canonize physical plans.
 The harness registers one test per manifest entry, creates an isolated in-process
 YDB database, loads its schema, then submits each query using query-service
 `EExecMode::Explain`. The compilation cache is disabled, and each run must produce
-a compile request. A request-local observer captures all converted roots before
-statistics or optimization, including result indices and effect ordering. The
-test runtime dispatches events explicitly so capture injection is scoped to the
-runner and request, without a process-global compiler hook.
+a compile request. Pre-CBO snapshot generation is enabled. A request-local observer
+copies each `TPlanRoot` produced by `SerializePlanRoot` at the cache checkpoint,
+including result indices, effect ordering, and block-engine mode. It records
+serialization exceptions as explicit gaps and continues capturing later roots even
+if the cache snapshot has been abandoned. The observer never annotates or rewrites
+the plan. The test runtime dispatches events explicitly so capture injection is
+scoped to the runner and request, without a process-global compiler hook.
 
 Entries contain at most 32 queries sharing a schema to
 amortize database setup. All query failures in an entry are reported with their
@@ -51,34 +55,42 @@ To add a case, add a query file and associate it with the appropriate schema in
 entries from the manifest, so adding a case requires no C++ registration changes.
 Keep the source test reference on imported cases.
 
-## Semantic plan comparison and coverage
+Two Serial/generated-column fixtures follow the upstream correction in
+[PR #62097](https://github.com/ydb-platform/ydb/pull/62097): `PreparedRows` generates
+its stored value from the payload default, and `TestTable_961b4d6054` uses a VIRTUAL
+column for its Serial-dependent expression. Their original query paths and source
+references are retained. The runner enables both stored and virtual generated
+columns so these cases remain executable under current schema validation.
 
-The test-only `opt/rbo/verification` library ports the initial-boundary subset of
-semantic snapshot v1 from `upstream/smt-verification-main`, commit
-`a89dcda11aacd6d74f89379627102b30f1a97cc0`. Physical-stage export and transformation
-verification are excluded. The initial capture materializes derived type
-annotations needed by the exporter; it applies no optimizer rules. Unsupported
-operators, scalar operations and types retain the exporter's explicit rejection.
 
-Comparison uses full-precision, key-sorted serialization of parsed snapshots.
-It normalizes unordered catalog entries, graph-node/subplan collections, scan
-mappings, join-key pairs and aggregate mappings. It preserves result-column
-order, sort-key order, scalar argument order, UNION correspondences, root/result
-identity, and IU/node IDs. This is structural comparison, not a proof of semantic
-equivalence or comparison modulo ID renaming. New frontend integration may need
-an explicit correspondence for independently allocated IDs.
+## Protobuf plan comparison and coverage
+
+Captures store `NKikimrKqpRbo::TPlanRoot` messages directly. The comparison checks
+`SerializeAsString()` byte-for-byte, using the same serialization contract as the
+cache snapshot round-trip tests. There is no JSON plan conversion or normalization
+in the comparison path. The serializer determines the representation of unordered
+collections. All serialized fields are preserved, including expression-graph bytes,
+IU IDs, source positions, root/result identity, column order, literals and parameters.
+This is structural equality, not semantic equivalence or comparison modulo ID
+renaming. New frontend integration may need an explicit correspondence for IDs and
+source positions.
 
 Each fixture writes `<fixture>.rbo-coverage.json` under its test output directory
-and logs a summary. Each query reports compilation counts, compared-root count,
-source tests, and one of `matched`, `partial`, `gap`, `mismatch`, or
-`explain_failed`. Missing conversion captures and unsupported snapshots are
-coverage gaps, never matches. Supported roots are still compared in partially
-supported bundles. Root/bundle cardinality, result-slot, and supported snapshot
-mismatches fail the test and retain both complete captures in the report. EXPLAIN
-failures also fail the test. The nine prototype-only cases remain deferred.
+and logs a summary. JSON is only the coverage-report format. Each query reports
+compilation counts, compared-root count, source tests, and one of `matched`,
+`partial`, `gap`, `mismatch`, or `explain_failed`. Missing or failed serialization
+captures are gaps, never matches. Supported roots are still compared when other
+roots cannot be serialized. Root-count and protobuf mismatches fail the test and
+include protobuf field differences and both complete protobuf text dumps in the
+report. EXPLAIN failures also fail the test. The nine prototype-only cases remain
+deferred.
 
-Focused regression checks are registered under `KqpTranslatedPlanComparison` and
-`KqpTranslatedPlanIntegration`.
+Focused regression checks are registered under `KqpPreCboPlanComparison` and
+`KqpPreCboPlanIntegration`. They cover exact expression bytes, ordering, root
+identity, missing captures, serialization failures, and independent compilations
+of reads, writes, windows and parameter sources. The integration test also checks
+that a redundant nested sort is removed before capture while a top-level sort is
+preserved.
 
 ## Import scope
 

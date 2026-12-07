@@ -23,6 +23,7 @@ TKikimrSettings CorpusSettings() {
     NKikimrConfig::TAppConfig config;
     auto* tableService = config.MutableTableServiceConfig();
     tableService->SetEnableNewRBO(true);
+    tableService->SetEnableNewRboPreCboSnapshot(true);
     tableService->SetCompileQueryCacheSize(0);
     tableService->SetEnableFallbackOnRowTables(false);
     tableService->SetEnableFallbackOnDML(false);
@@ -37,13 +38,14 @@ TKikimrSettings CorpusSettings() {
     settings.FeatureFlags.SetEnableTablePgTypes(true);
     settings.FeatureFlags.SetDisablePgCompatibility(false);
     settings.FeatureFlags.SetEnableGeneratedStored(true);
+    settings.FeatureFlags.SetEnableGeneratedVirtual(true);
     settings.FeatureFlags.SetEnableDefaultFromExpression(true);
     return settings;
 }
 
 class TExplainCaptureRunner {
     struct TRequest {
-        std::shared_ptr<TTranslatedPlanCapture> Capture = std::make_shared<TTranslatedPlanCapture>();
+        std::shared_ptr<TPreCboPlanCapture> Capture = std::make_shared<TPreCboPlanCapture>();
         ui32 CompileRequests = 0;
     };
     struct TRouter {
@@ -74,7 +76,7 @@ public:
     {}
 
     struct TRun {
-        NJson::TJsonValue Bundles;
+        TVector<TCapturedPlan> Plans;
         TString Error;
         ui32 CompileRequests = 0;
     };
@@ -104,7 +106,7 @@ public:
         if (!run.CompileRequests) {
             run.Error += " No independent compilation observed";
         }
-        run.Bundles = request.Capture->GetBundles();
+        run.Plans = request.Capture->GetPlans();
         return run;
     }
 };
@@ -130,7 +132,7 @@ void ExplainQueries(const TString& name, const NJson::TJsonValue& fixture) {
     ui32 comparedRoots = 0;
     for (const auto& entry : fixture["queries"].GetArraySafe()) {
         const TString path = entry["query"].GetStringSafe();
-        Cerr << "Comparing translated RBO plans for " << path << Endl;
+        Cerr << "Comparing pre-CBO RBO plans for " << path << Endl;
         const TString query = ReadData(path);
         TExplainCaptureRunner::TRun runs[2];
         bool succeeded = true;
@@ -143,7 +145,7 @@ void ExplainQueries(const TString& name, const NJson::TJsonValue& fixture) {
                 succeeded = false;
             }
         }
-        auto comparison = CompareTranslatedPlans(runs[0].Bundles, runs[1].Bundles);
+        auto comparison = ComparePreCboPlans(runs[0].Plans, runs[1].Plans);
         NJson::TJsonValue report(NJson::JSON_MAP);
         report["query"] = path;
         report["legacy_compilations"] = runs[0].CompileRequests;
@@ -160,8 +162,8 @@ void ExplainQueries(const TString& name, const NJson::TJsonValue& fixture) {
             errors += path + ": " + comparison.Mismatch + "\n";
             report["mismatch"] = comparison.Mismatch;
             // Preserve both complete captures to diagnose the exact difference.
-            report["legacy"] = runs[0].Bundles;
-            report["candidate"] = runs[1].Bundles;
+            report["legacy"] = DescribePreCboPlans(runs[0].Plans);
+            report["candidate"] = DescribePreCboPlans(runs[1].Plans);
         }
         Cerr << path << ": " << report["status"].GetStringSafe()
              << ", compared roots=" << comparison.ComparedRoots
@@ -178,7 +180,7 @@ void ExplainQueries(const TString& name, const NJson::TJsonValue& fixture) {
 
 } // namespace
 
-Y_UNIT_TEST_SUITE(KqpTranslatedPlanIntegration) {
+Y_UNIT_TEST_SUITE(KqpPreCboPlanIntegration) {
     Y_UNIT_TEST(IndependentCompilationsAndChangedPlans) {
         TKikimrRunner kikimr(CorpusSettings());
         auto sessionResult = kikimr.RunCall([&] { return kikimr.GetQueryClient().GetSession().GetValueSync(); });
@@ -193,13 +195,13 @@ Y_UNIT_TEST_SUITE(KqpTranslatedPlanIntegration) {
             auto run = runner.Explain(session, query);
             UNIT_ASSERT_C(run.Error.empty(), run.Error);
             UNIT_ASSERT(run.CompileRequests > 0);
-            UNIT_ASSERT(!run.Bundles.GetArraySafe().empty());
-            return run.Bundles;
+            UNIT_ASSERT(!run.Plans.empty());
+            return run.Plans;
         };
         const TString query = "SELECT k, v FROM `/Root/t` WHERE k = 1;";
         const auto first = explain(query);
         const auto again = explain(query);
-        auto equal = CompareTranslatedPlans(first, again);
+        auto equal = ComparePreCboPlans(first, again);
         UNIT_ASSERT_C(equal.Mismatch.empty(), equal.Mismatch);
         UNIT_ASSERT_C(equal.Gaps.GetArraySafe().empty(), WriteJson(equal.Gaps));
         UNIT_ASSERT_VALUES_EQUAL(equal.ComparedRoots, 1);
@@ -207,22 +209,50 @@ Y_UNIT_TEST_SUITE(KqpTranslatedPlanIntegration) {
                 "SELECT k, v FROM `/Root/t` WHERE k = 2;",
                 "SELECT v, k FROM `/Root/t` WHERE k = 1;",
                 "SELECT k AS renamed, v FROM `/Root/t` WHERE k = 1;"}) {
-            const auto different = CompareTranslatedPlans(first, explain(changed));
+            const auto different = ComparePreCboPlans(first, explain(changed));
             UNIT_ASSERT_C(different.Gaps.GetArraySafe().empty(), WriteJson(different.Gaps));
             UNIT_ASSERT_C(!different.Mismatch.empty(), changed);
         }
         const auto multi = explain(query + " SELECT v FROM `/Root/t`;");
         const auto multiAgain = explain(query + " SELECT v FROM `/Root/t`;");
-        auto multiple = CompareTranslatedPlans(multi, multiAgain);
+        auto multiple = ComparePreCboPlans(multi, multiAgain);
         UNIT_ASSERT_C(multiple.Mismatch.empty(), multiple.Mismatch);
         UNIT_ASSERT_C(multiple.Gaps.GetArraySafe().empty(), WriteJson(multiple.Gaps));
         UNIT_ASSERT_VALUES_EQUAL(multiple.ComparedRoots, 2);
-        UNIT_ASSERT(!CompareTranslatedPlans(multi, explain(query + " SELECT k FROM `/Root/t`;")).Mismatch.empty());
+        UNIT_ASSERT(!ComparePreCboPlans(multi, explain(query + " SELECT k FROM `/Root/t`;")).Mismatch.empty());
 
-        const auto write = explain("UPSERT INTO `/Root/t` (k, v) VALUES (1, 2);");
-        auto unsupported = CompareTranslatedPlans(write, write);
-        UNIT_ASSERT_VALUES_EQUAL(unsupported.ComparedRoots, 0);
-        UNIT_ASSERT(!unsupported.Gaps.GetArraySafe().empty());
+        // A nested sort without a limit is removed by RBO before the cache
+        // boundary. A top-level ORDER BY must survive at the same boundary.
+        const auto countSorts = [&](const TString& sql) {
+            const auto plans = explain(sql);
+            const auto comparison = ComparePreCboPlans(plans, plans);
+            UNIT_ASSERT_C(comparison.Gaps.GetArraySafe().empty(), WriteJson(comparison.Gaps));
+            UNIT_ASSERT_VALUES_EQUAL(comparison.ComparedRoots, 1);
+            ui32 sorts = 0;
+            for (const auto& plan : plans) {
+                for (const auto& op : plan.Snapshot->GetOperators()) {
+                    sorts += op.HasSort();
+                }
+            }
+            return sorts;
+        };
+        UNIT_ASSERT_VALUES_EQUAL(countSorts("SELECT k, v FROM `/Root/t` ORDER BY v;"), 1);
+        UNIT_ASSERT_VALUES_EQUAL(countSorts(
+            "SELECT COUNT(*) AS n FROM (SELECT k, v FROM `/Root/t` ORDER BY v) AS s;"), 0);
+
+        // Effects, windows and parameter sources were gaps in the semantic
+        // exporter. They must be compared using the complete protobuf plans.
+        for (const TString sql : {
+                "UPSERT INTO `/Root/t` (k, v) VALUES (1, 2);",
+                "SELECT k, SUM(v) OVER (ORDER BY k ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s FROM `/Root/t`;",
+                "DECLARE $rows AS List<Struct<k:Int64,v:Int64>>; SELECT k, v FROM AS_TABLE($rows);"}) {
+            const auto plan = explain(sql);
+            const auto repeated = ComparePreCboPlans(plan, explain(sql));
+            UNIT_ASSERT_C(repeated.Mismatch.empty(), sql << ": " << repeated.Mismatch);
+            UNIT_ASSERT_C(repeated.Gaps.GetArraySafe().empty(), sql << ": " << WriteJson(repeated.Gaps));
+            UNIT_ASSERT_VALUES_EQUAL(repeated.ComparedRoots, 1);
+        }
+
     }
 }
 

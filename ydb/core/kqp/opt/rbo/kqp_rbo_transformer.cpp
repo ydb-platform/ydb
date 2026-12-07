@@ -384,11 +384,6 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::DoTransform(TExprNode::TPtr in
             "Fallback due to multiple statements flag");
     }
 
-    if (TransformCtx->RBOPlanObserver) {
-        TRBOContext rboCtx(KqpCtx, ctx, TypeCtx, *RBOTypeAnnTransformer.Get(), FuncRegistry);
-        TransformCtx->RBOPlanObserver->OnPlanConverted(Roots, rboCtx);
-    }
-
     traceScope->SetSuccess(true);
     traceScope.reset();
 
@@ -838,22 +833,33 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::ContinueOptimizations(TExprNod
             TypeCtx.BlockEngineMode = RestoredBlockEngineModes.at(rootIndex);
             return nullptr;
         }
-        if (!snapshot) {
+        // The observer also records later roots if caching was abandoned after
+        // an earlier serialization failure. It uses the same serializer here.
+        if (!snapshot && !TransformCtx->RBOPlanObserver) {
             return nullptr;
         }
         try {
-            auto& proto = *snapshot->AddRoots();
-            proto = SerializePlanRoot(root, ctx);
+            auto proto = SerializePlanRoot(root, ctx);
             proto.SetBlockEngineMode(static_cast<ui32>(TypeCtx.BlockEngineMode));
+            TIntrusivePtr<TOpRoot> restored;
             if (roundTrip) {
-                auto restored = DeserializePlanRoot(proto, rboCtx);
+                restored = DeserializePlanRoot(proto, rboCtx);
                 auto again = SerializePlanRoot(*restored, ctx);
                 again.SetBlockEngineMode(proto.GetBlockEngineMode());
                 Y_ENSURE(again.SerializeAsString() == proto.SerializeAsString(),
                     "Pre-CBO snapshot does not round-trip:\n" << DescribePlanRootDifference(proto, again, ctx));
-                return restored;
             }
+            if (TransformCtx->RBOPlanObserver) {
+                TransformCtx->RBOPlanObserver->OnPlanSerialized(proto);
+            }
+            if (snapshot) {
+                *snapshot->AddRoots() = std::move(proto);
+            }
+            return restored;
         } catch (const std::exception& e) {
+            if (TransformCtx->RBOPlanObserver) {
+                TransformCtx->RBOPlanObserver->OnPlanSerializationFailed(e.what());
+            }
             if (roundTrip) {
                 throw;
             }

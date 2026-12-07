@@ -12,7 +12,7 @@
 
 namespace NYdb::NTests {
 
-struct TFakeCounterUpdates {
+struct TFakeMetricUpdates {
     std::mutex Mutex;
     std::condition_variable Changed;
 };
@@ -21,7 +21,7 @@ class TFakeCounter : public NMetrics::ICounter {
 public:
     TFakeCounter() = default;
 
-    explicit TFakeCounter(std::shared_ptr<TFakeCounterUpdates> updates)
+    explicit TFakeCounter(std::shared_ptr<TFakeMetricUpdates> updates)
         : Updates_(std::move(updates))
     {}
 
@@ -60,7 +60,7 @@ private:
         }
     }
 
-    const std::shared_ptr<TFakeCounterUpdates> Updates_;
+    const std::shared_ptr<TFakeMetricUpdates> Updates_;
     std::atomic<int64_t> Count_{0};
     std::atomic<std::uint64_t> IncCalls_{0};
     std::atomic<std::uint64_t> AddCalls_{0};
@@ -112,11 +112,43 @@ private:
 
 class TFakeGauge : public NMetrics::IGauge {
 public:
-    void Add(double delta) override { Value_ += delta; }
-    void Set(double value) override { Value_ = value; }
-    double Get() const { return Value_; }
+    TFakeGauge() = default;
+
+    explicit TFakeGauge(std::shared_ptr<TFakeMetricUpdates> updates)
+        : Updates_(std::move(updates))
+    {}
+
+    void Add(double delta) override {
+        {
+            std::lock_guard lock(Mutex_);
+            Value_ += delta;
+        }
+        NotifyChanged();
+    }
+
+    void Set(double value) override {
+        {
+            std::lock_guard lock(Mutex_);
+            Value_ = value;
+        }
+        NotifyChanged();
+    }
+
+    double Get() const {
+        std::lock_guard lock(Mutex_);
+        return Value_;
+    }
 
 private:
+    void NotifyChanged() {
+        if (Updates_) {
+            std::lock_guard lock(Updates_->Mutex);
+            Updates_->Changed.notify_all();
+        }
+    }
+
+    const std::shared_ptr<TFakeMetricUpdates> Updates_;
+    mutable std::mutex Mutex_;
     double Value_ = 0.0;
 };
 
@@ -144,7 +176,7 @@ public:
         if (it != Counters_.end()) {
             return it->second;
         }
-        auto counter = std::make_shared<TFakeCounter>(CounterUpdates_);
+        auto counter = std::make_shared<TFakeCounter>(Updates_);
         Counters_[key] = counter;
         return counter;
     }
@@ -160,7 +192,7 @@ public:
         if (it != Gauges_.end()) {
             return it->second;
         }
-        auto gauge = std::make_shared<TFakeGauge>();
+        auto gauge = std::make_shared<TFakeGauge>(Updates_);
         Gauges_[key] = gauge;
         return gauge;
     }
@@ -192,8 +224,8 @@ public:
     bool WaitCounter(const std::string& name, const NMetrics::TLabels& labels, int64_t value,
         std::chrono::seconds timeout = std::chrono::seconds(30)) const
     {
-        std::unique_lock lock(CounterUpdates_->Mutex);
-        return CounterUpdates_->Changed.wait_for(lock, timeout, [&] {
+        std::unique_lock lock(Updates_->Mutex);
+        return Updates_->Changed.wait_for(lock, timeout, [&] {
             const auto counter = GetCounter(name, labels);
             return counter && counter->Get() >= value;
         });
@@ -211,9 +243,20 @@ public:
         return it != Gauges_.end() ? it->second : nullptr;
     }
 
+    // Waits until the gauge is registered and holds `value`; false on timeout.
+    bool WaitGauge(const std::string& name, const NMetrics::TLabels& labels, double value,
+        std::chrono::seconds timeout = std::chrono::seconds(30)) const
+    {
+        std::unique_lock lock(Updates_->Mutex);
+        return Updates_->Changed.wait_for(lock, timeout, [&] {
+            const auto gauge = GetGauge(name, labels);
+            return gauge && gauge->Get() == value;
+        });
+    }
+
 private:
     mutable std::mutex Mutex_;
-    const std::shared_ptr<TFakeCounterUpdates> CounterUpdates_ = std::make_shared<TFakeCounterUpdates>();
+    const std::shared_ptr<TFakeMetricUpdates> Updates_ = std::make_shared<TFakeMetricUpdates>();
     std::map<TMetricKey, std::shared_ptr<TFakeCounter>> Counters_;
     std::map<TMetricKey, std::shared_ptr<TFakeGauge>> Gauges_;
     std::map<TMetricKey, std::shared_ptr<TFakeHistogram>> Histograms_;

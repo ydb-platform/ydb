@@ -1,13 +1,16 @@
 #include "ut_utils/topic_sdk_test_setup.h"
 
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/executor.h>
 #include <ydb/public/sdk/cpp/src/client/topic/impl/reader_metrics.h>
 #include <ydb/public/sdk/cpp/tests/common/fake_metric_registry.h>
+#include <ydb/public/sdk/cpp/tests/integration/topic/utils/managed_executor.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <functional>
 #include <map>
 #include <mutex>
 
@@ -43,28 +46,41 @@ class TBufferGaugeRegistry final : public NYdb::NTests::TFakeMetricRegistry,
         TMetricKey Key;
     };
 
-    struct TGauge : NMetrics::IGauge {
-        void Set(double) override { UNIT_FAIL("Expected a signed Add"); }
-        void Add(double delta) override {
-            const auto value = Value.fetch_add(delta) + delta;
-            if (value > 0) {
-                Positive.TrySetValue(value);
-            } else if (value == 0) {
-                Empty.TrySetValue();
-            }
+    // The SDK publishes up-down counters by Add only; the test hook runs before the fake gauge changes.
+    class TUpDownCounter : public NMetrics::IGauge {
+    public:
+        TUpDownCounter(std::shared_ptr<NMetrics::IGauge> target, std::function<void(double)> onAdd)
+            : Target(std::move(target))
+            , OnAdd(std::move(onAdd))
+        {}
+
+        void Set(double) override {
+            UNIT_FAIL("Expected a signed Add");
         }
 
-        std::atomic<double> Value{0};
-        NThreading::TPromise<void> Empty = NThreading::NewPromise<void>();
-        NThreading::TPromise<double> Positive = NThreading::NewPromise<double>();
+        void Add(double delta) override {
+            if (OnAdd) {
+                OnAdd(delta);
+            }
+            Target->Add(delta);
+        }
+
+    private:
+        std::shared_ptr<NMetrics::IGauge> Target;
+        std::function<void(double)> OnAdd;
     };
 
 public:
     std::shared_ptr<NMetrics::IGauge> Gauge(
         const std::string& name, const NMetrics::TLabels& labels,
-        const std::string&, const std::string&) override
+        const std::string& description, const std::string& unit) override
     {
-        return FindGauge({name, labels});
+        std::function<void(double)> onAdd;
+        if (OnAdd) {
+            onAdd = [onAddByName = OnAdd, name](double delta) { onAddByName(name, delta); };
+        }
+        return std::make_shared<TUpDownCounter>(
+            TFakeMetricRegistry::Gauge(name, labels, description, unit), std::move(onAdd));
     }
 
     std::shared_ptr<NMetrics::IObservableGauge> ObservableGauge(
@@ -94,21 +110,33 @@ public:
         return callback();
     }
 
-    std::shared_ptr<TGauge> FindGauge(const TMetricKey& key) {
-        std::lock_guard guard(State->Lock);
-        auto& gauge = Gauges[key];
-        if (!gauge) {
-            gauge = std::make_shared<TGauge>();
-        }
-        return gauge;
-    }
-
+    // Set before the registry is shared with a driver.
+    std::function<void(const std::string&, double)> OnAdd;
     std::atomic<unsigned> DuplicateRegistrations{0};
 
 private:
-    std::shared_ptr<TState> State = std::make_shared<TState>();
-    std::map<TMetricKey, std::shared_ptr<TGauge>> Gauges;
+    const std::shared_ptr<TState> State = std::make_shared<TState>();
 };
+
+// Holds decompression tasks until the test runs them and signals the first one.
+class TGatedExecutor : public TManagedExecutor {
+public:
+    TGatedExecutor()
+        : TManagedExecutor(CreateSyncExecutor())
+    {}
+
+    void Post(TFunction&& f) override {
+        TManagedExecutor::Post(std::move(f));
+        Posted.TrySetValue();
+    }
+
+    NThreading::TPromise<void> Posted = NThreading::NewPromise<void>();
+};
+
+double GaugeValue(const TBufferGaugeRegistry& registry, const std::string& name, const NMetrics::TLabels& labels) {
+    const auto gauge = registry.GetGauge(name, labels);
+    return gauge ? gauge->Get() : 0;
+}
 
 void CheckAge(const std::shared_ptr<TBufferGaugeRegistry>& registry, const NMetrics::TLabels& labels,
     TClock::time_point earliest, TClock::time_point latest)
@@ -129,41 +157,39 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         const NMetrics::TLabels labels{{"reader.name", "reader"}};
         TReaderMetrics metrics(registry, labels);
         auto& buffer = metrics.GetBufferMetrics();
-        const auto count = registry->FindGauge({CountName, labels});
-        const auto credit = registry->FindGauge({CreditName, labels});
         const auto now = TClock::now();
         const auto oldestAt = now - std::chrono::seconds(10);
         buffer.Receive(1, 10, 14, 4, oldestAt);
         buffer.StartCreditStream(1);
         buffer.AdjustCredit(1, 120);
         UNIT_ASSERT(!registry->Observe(AgeName, labels));
-        UNIT_ASSERT_VALUES_EQUAL(count->Value.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 0);
         metrics.Export();
-        UNIT_ASSERT_VALUES_EQUAL(count->Value.load(), 4);
-        UNIT_ASSERT_VALUES_EQUAL(credit->Value.load(), 120);
+        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 4);
+        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CreditName, labels), 120);
 
         buffer.StartCreditStream(2);
         buffer.Receive(1, 30, 32, 2, now);
         buffer.AdjustCredit(1, -100);
         buffer.AdjustCredit(2, -30);
         metrics.Export();
-        UNIT_ASSERT_VALUES_EQUAL(count->Value.load(), 6);
-        UNIT_ASSERT_VALUES_EQUAL(credit->Value.load(), -30);
+        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 6);
+        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CreditName, labels), -30);
         CheckAge(registry, labels, oldestAt, oldestAt);
 
         buffer.Deliver(1, 10, 3);
         metrics.Export();
-        UNIT_ASSERT_VALUES_EQUAL(count->Value.load(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 3);
         CheckAge(registry, labels, oldestAt, oldestAt);
         buffer.Deliver(1, 13, 1);
         metrics.Export();
-        UNIT_ASSERT_VALUES_EQUAL(count->Value.load(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 2);
         CheckAge(registry, labels, now, now);
         buffer.Deliver(1, 30, 2);
         buffer.FinishCreditStream(2);
         metrics.Export();
-        UNIT_ASSERT_VALUES_EQUAL(count->Value.load(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(credit->Value.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 0);
+        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CreditName, labels), 0);
         UNIT_ASSERT(registry->Observe(AgeName, labels) == 0.0);
     }
 
@@ -183,13 +209,13 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
             first.Export();
             CheckAge(registry, a, oldest, oldest);
             CheckAge(registry, b, now, now);
-            UNIT_ASSERT_VALUES_EQUAL(registry->FindGauge({CountName, a})->Value.load(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, a), 2);
             first.GetBufferMetrics().Unregister(); // the final export pass of a released reader
         }
         UNIT_ASSERT(!registry->Observe(AgeName, a));
-        UNIT_ASSERT_VALUES_EQUAL(registry->FindGauge({CountName, a})->Value.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, a), 0);
         CheckAge(registry, b, now, now);
-        UNIT_ASSERT_VALUES_EQUAL(registry->FindGauge({CountName, b})->Value.load(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, b), 4);
         TReaderMetrics reopened(registry, a);
         reopened.Export();
         UNIT_ASSERT(registry->Observe(AgeName, a) == 0.0);
@@ -204,14 +230,13 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         auto& buffer = metrics.GetBufferMetrics();
         const auto now = TClock::now();
         const auto oldest = now - std::chrono::seconds(20);
-        const auto count = registry->FindGauge({CountName, labels});
         topic->StartPartitionAssignment(1, 0);
         buffer.Receive(1, 0, 5, 2, oldest);
         buffer.Receive(1, 10, 12, 2, now);
         buffer.Deliver(1, 10, 2); // a later handler ran first
         metrics.Export();
         CheckAge(registry, labels, oldest, oldest);
-        UNIT_ASSERT_VALUES_EQUAL(count->Value.load(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 2);
 
         topic->RemovePartitionAssignment(1);
         topic->StartPartitionAssignment(2, 0);
@@ -219,10 +244,10 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         buffer.Deliver(1, 4, 1);
         metrics.Export();
         CheckAge(registry, labels, now, now);
-        UNIT_ASSERT_VALUES_EQUAL(count->Value.load(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 1);
         topic->RemovePartitionAssignment(2);
         metrics.Export();
-        UNIT_ASSERT_VALUES_EQUAL(count->Value.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 0);
         UNIT_ASSERT(registry->Observe(AgeName, labels) == 0.0);
     }
 
@@ -231,16 +256,15 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         const NMetrics::TLabels labels{{"reader.name", "reader"}};
         TReaderMetrics metrics(registry, labels);
         const auto topic = metrics.GetTopic("orders");
-        const auto count = registry->FindGauge({CountName, labels});
         topic->OnMessagesReceived(1, 10, 15, 5, 2);
         metrics.Export();
-        UNIT_ASSERT_VALUES_EQUAL(count->Value.load(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 3);
         metrics.GetBufferMetrics().Deliver(1, 14, 1);
         metrics.Export();
-        UNIT_ASSERT_VALUES_EQUAL(count->Value.load(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 2);
         metrics.GetBufferMetrics().Deliver(1, 12, 2);
         metrics.Export();
-        UNIT_ASSERT_VALUES_EQUAL(count->Value.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 0);
         UNIT_ASSERT(registry->Observe(AgeName, labels) == 0.0);
     }
 
@@ -254,8 +278,6 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
             {"consumer", setup.GetConsumerName()},
             {"reader.name", "wire-reader"},
         };
-        const auto count = registry->FindGauge({CountName, labels});
-        const auto credit = registry->FindGauge({CreditName, labels});
         TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
         const auto reader = TTopicClient(driver).CreateReadSession(TReadSessionSettings()
             .ConsumerName(setup.GetConsumerName())
@@ -269,22 +291,76 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         UNIT_ASSERT(start);
         start->Confirm();
 
-        const auto grant = credit->Positive.GetFuture();
-        UNIT_ASSERT(grant.Wait(Wait));
         const auto beforeWrite = TClock::now();
         setup.Write("message");
-        UNIT_ASSERT(count->Positive.GetFuture().Wait(Wait));
-        UNIT_ASSERT(reader->WaitEvent().Wait(Wait));
-        UNIT_ASSERT_VALUES_EQUAL(count->Value.load(), 1);
-        UNIT_ASSERT(credit->Value.load() <= grant.GetValueSync());
+        // Nothing takes the data before GetEvent, so the export pass sees it in the buffer.
+        UNIT_ASSERT(registry->WaitGauge(CountName, labels, 1));
+        // The read request granted credit before the data arrived; one message cannot use all of it.
+        UNIT_ASSERT(GaugeValue(*registry, CreditName, labels) > 0);
         CheckAge(registry, labels, beforeWrite, TClock::now());
 
+        UNIT_ASSERT(reader->WaitEvent().Wait(Wait));
         const auto data = reader->GetEvent(false);
         UNIT_ASSERT(data);
         UNIT_ASSERT(std::holds_alternative<TReadSessionEvent::TDataReceivedEvent>(*data));
-        UNIT_ASSERT(count->Empty.GetFuture().Wait(Wait));
+        UNIT_ASSERT(registry->WaitGauge(CountName, labels, 0));
         UNIT_ASSERT(registry->Observe(AgeName, labels) == 0.0);
         reader->Close(TDuration::Zero());
+    }
+
+    Y_UNIT_TEST(BufferGaugeAddCanCloseReaderWithInlineHandlers) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME);
+        setup.Write("message");
+
+        auto session = NThreading::NewPromise<std::weak_ptr<IReadSession>>();
+        auto buffered = NThreading::NewPromise();
+        auto closed = NThreading::NewPromise();
+        const auto registry = std::make_shared<TBufferGaugeRegistry>();
+        registry->OnAdd = [readerFuture = session.GetFuture(), buffered, closed](const std::string& name, double delta) mutable {
+            if (name != CountName) {
+                return;
+            }
+            if (delta > 0) {
+                buffered.TrySetValue();
+                return;
+            }
+            // Before the export pass, this Add ran inside the inline handler action, under the partition lock
+            // that Close needs.
+            if (const auto reader = readerFuture.GetValueSync().lock()) {
+                reader->Close(TDuration::Zero());
+            }
+            closed.TrySetValue();
+        };
+
+        const auto decompression = std::make_shared<TGatedExecutor>();
+        auto handled = NThreading::NewPromise<ui64>();
+        TReadSessionSettings::TEventHandlers handlers;
+        handlers.HandlersExecutor(CreateSyncExecutor()).DataReceivedHandler(
+            [handled](TReadSessionEvent::TDataReceivedEvent& data) mutable {
+                handled.TrySetValue(data.GetMessages().size());
+            });
+        TDriver driver(setup.MakeDriverConfig().SetMetricRegistry(registry));
+        const auto reader = TTopicClient(driver).CreateReadSession(TReadSessionSettings()
+            .ConsumerName(setup.GetConsumerName())
+            .ReaderName("inline-reader")
+            .AppendTopics(setup.GetTopicPath())
+            .DecompressionExecutor(decompression)
+            .EventHandlers(handlers));
+        session.SetValue(std::weak_ptr<IReadSession>(reader));
+        UNIT_ASSERT(reader->WaitEvent().Wait(Wait));
+        auto assignment = reader->GetEvent(false);
+        UNIT_ASSERT(assignment);
+        auto* start = std::get_if<TReadSessionEvent::TStartPartitionSessionEvent>(&*assignment);
+        UNIT_ASSERT(start);
+        start->Confirm();
+
+        // The received message waits for decompression until the export pass has published it.
+        UNIT_ASSERT(decompression->Posted.GetFuture().Wait(Wait));
+        UNIT_ASSERT(buffered.GetFuture().Wait(Wait));
+        decompression->RunAllTasks();
+        UNIT_ASSERT(handled.GetFuture().Wait(Wait));
+        UNIT_ASSERT_VALUES_EQUAL(handled.GetFuture().GetValue(), 1u);
+        UNIT_ASSERT(closed.GetFuture().Wait(Wait));
     }
 }
 

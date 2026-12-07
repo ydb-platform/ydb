@@ -1,6 +1,6 @@
 UNITTEST_FOR(ydb/library/generated_columns)
 
-SRCS(sql_program_ut.cpp)
+SRCS(row_program_ut.cpp)
 
 PEERDIR(
     yt/yql/providers/yt/codec/codegen/no_llvm

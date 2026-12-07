@@ -6,7 +6,7 @@ In {{ backend_name }}, the available `WITH` parameters depend on the data source
 
 {% if feature_federated_queries %}
 
-* `SCHEMA` type — indicates that the specified table schema should be used entirely, ignoring the schema in the metadata.
+* `SCHEMA` type: the data schema when reading directly from an external data source. Reading an external table uses its schema stored in metadata.
 
 {% endif %}
 

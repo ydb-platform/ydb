@@ -1352,8 +1352,8 @@ SELECT
 ```yql
 TestBit(T, Uint8)->Bool
 TestBit(T?, Uint8)->Bool?
-TestBit(String, Uint8)->Bool?
-TestBit(String?, Uint8)->Bool?
+TestBit(String, Uint64)->Bool?
+TestBit(String?, Uint64)->Bool?
 
 ClearBit(T, Uint8)->T
 ClearBit(T?, Uint8)->T?

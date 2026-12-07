@@ -1003,7 +1003,7 @@ private:
         // FDW emits literal pool paths in its SQL. Skip FDW plan setup for ordinary queries.
         // The YQL provider checks the resolved table paths before assigning slots.
         if (request.CompileSettings.KeepInCache && !request.CompileSettings.IsQueryActionPrepare
-            && !request.RecompileByUid && !request.CollectDiagnostics && request.Query.Text().Contains("_pool_")) {
+            && !request.RecompileByUid && !request.CollectDiagnostics && request.Query.Text().Contains("_temp/_pool_")) {
             fdwPlan = std::make_shared<TFdwPlanRequest>();
             fdwPlan->QueryContext = request.Query.CompilationContextKey();
             fdwPlan->DisablePgCompatibility = request.Query.DisablePgCompatibility();

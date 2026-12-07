@@ -14,26 +14,27 @@ namespace NKikimr::NKqp {
 namespace {
 
 // Only backtick-quoted identifiers are renamed, and both lexers tokenize them the same way,
-// so the default lexer serves ANSI texts as well.
-NSQLTranslation::ILexer::TPtr MakeDefaultLexer() {
-    static const NSQLTranslationV1::TLexers lexers = [] {
+// so the default lexer serves ANSI texts as well. Tokenize keeps no state in the lexer object,
+// so one instance serves all compile actors.
+NSQLTranslation::ILexer& DefaultLexer() {
+    static const NSQLTranslation::ILexer::TPtr lexer = [] {
         NSQLTranslationV1::TLexers lexers;
         lexers.Antlr4 = NSQLTranslationV1::MakeAntlr4LexerFactory();
-        return lexers;
+        return NSQLTranslationV1::MakeLexer(lexers, /*ansi=*/false);
     }();
-    return NSQLTranslationV1::MakeLexer(lexers, /*ansi=*/false);
+    return *lexer;
 }
 
 } // namespace
 
 TMaybe<TFdwQueryTemplate> MakeFdwQueryTemplate(const TString& text) {
     // Every pool path contains this substring. Ordinary queries stop here.
-    if (!text.Contains("_pool_")) {
+    if (!text.Contains("_temp/_pool_")) {
         return Nothing();
     }
     NSQLTranslation::TParsedTokenList tokens;
     NYql::TIssues issues;
-    if (!NSQLTranslation::Tokenize(*MakeDefaultLexer(), text, "", tokens, issues, /*maxErrors=*/1)) {
+    if (!NSQLTranslation::Tokenize(DefaultLexer(), text, "", tokens, issues, /*maxErrors=*/1)) {
         return Nothing();
     }
 

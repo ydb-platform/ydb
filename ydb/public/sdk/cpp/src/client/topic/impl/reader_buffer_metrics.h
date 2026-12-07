@@ -5,7 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <deque>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -20,11 +20,12 @@ public:
 
     TReaderBufferMetrics(std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels);
 
-    void Receive(std::uint64_t partition, std::uint64_t firstOffset, std::uint64_t endOffset, std::uint64_t count,
-        TClock::time_point receivedAt = TClock::now()) noexcept;
-    void Deliver(std::uint64_t partition, std::uint64_t offset, std::uint64_t count) noexcept;
-    void RemovePartition(std::uint64_t partition) noexcept;
-    void ClearPartitions() noexcept;
+    // Reader threads. A response is the object that owns one partition's data of a read response;
+    // its address is only an identity.
+    void Receive(const void* response, std::uint64_t count, TClock::time_point receivedAt = TClock::now()) noexcept;
+    void Take(const void* response, std::uint64_t count) noexcept;
+    void Release(const void* response) noexcept;
+    void Clear() noexcept;
     void StartCreditStream(size_t generation) noexcept;
     void FinishCreditStream(size_t generation) noexcept;
     void AdjustCredit(size_t generation, std::int64_t delta) noexcept;
@@ -35,22 +36,26 @@ public:
 
 private:
     struct TReceipt {
-        std::uint64_t FirstOffset;
-        std::uint64_t EndOffset; // exclusive
         std::uint64_t Remaining;
         TClock::time_point ReceivedAt;
     };
+    using TReceipts = std::list<TReceipt>;
+    using TReceiptsByResponse = std::unordered_map<const void*, TReceipts::iterator>;
 
+    void Erase(TReceiptsByResponse::iterator receipt) noexcept;
     void ExportCount(std::int64_t value) noexcept;
     void ExportCredit(std::int64_t value) noexcept;
     void ExportUpDownCounter(std::shared_ptr<NMetrics::IGauge>& gauge, std::int64_t value, std::int64_t& published,
         std::string_view name, std::string_view description, std::string_view unit) noexcept;
 
     const std::shared_ptr<NMetrics::IMetricRegistry> Registry_;
+    NMetrics::IObservableGaugeRegistry* const GaugeRegistry_; // owned by Registry_; null without observable gauges
     const NMetrics::TLabels Labels_;
-    std::mutex Lock_;
-    std::unordered_map<std::uint64_t, std::deque<TReceipt>> Pending_;
-    std::int64_t Count_ = 0;
+
+    std::mutex Lock_; // never held across a registry call
+    TReceipts Receipts_; // arrival order: Receive runs under the session lock, so the front is the oldest
+    TReceiptsByResponse ByResponse_;
+    std::uint64_t Count_ = 0;
     std::optional<size_t> Generation_;
     std::int64_t Credit_ = 0;
 

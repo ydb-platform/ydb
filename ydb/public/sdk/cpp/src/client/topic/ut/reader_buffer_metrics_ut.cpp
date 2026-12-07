@@ -157,9 +157,11 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         const NMetrics::TLabels labels{{"reader.name", "reader"}};
         TReaderMetrics metrics(registry, labels);
         auto& buffer = metrics.GetBufferMetrics();
+        const int first = 0;
+        const int second = 0;
         const auto now = TClock::now();
         const auto oldestAt = now - std::chrono::seconds(10);
-        buffer.Receive(1, 10, 14, 4, oldestAt);
+        buffer.Receive(&first, 4, oldestAt);
         buffer.StartCreditStream(1);
         buffer.AdjustCredit(1, 120);
         UNIT_ASSERT(!registry->Observe(AgeName, labels));
@@ -169,7 +171,7 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CreditName, labels), 120);
 
         buffer.StartCreditStream(2);
-        buffer.Receive(1, 30, 32, 2, now);
+        buffer.Receive(&second, 2, now);
         buffer.AdjustCredit(1, -100);
         buffer.AdjustCredit(2, -30);
         metrics.Export();
@@ -177,15 +179,15 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CreditName, labels), -30);
         CheckAge(registry, labels, oldestAt, oldestAt);
 
-        buffer.Deliver(1, 10, 3);
+        buffer.Take(&first, 3);
         metrics.Export();
         UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 3);
         CheckAge(registry, labels, oldestAt, oldestAt);
-        buffer.Deliver(1, 13, 1);
+        buffer.Take(&first, 1);
         metrics.Export();
         UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 2);
         CheckAge(registry, labels, now, now);
-        buffer.Deliver(1, 30, 2);
+        buffer.Take(&second, 2);
         buffer.FinishCreditStream(2);
         metrics.Export();
         UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 0);
@@ -197,14 +199,16 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         const auto registry = std::make_shared<TBufferGaugeRegistry>();
         const NMetrics::TLabels a{{"endpoint", "endpoint"}, {"reader.name", "first"}};
         const NMetrics::TLabels b{{"endpoint", "endpoint"}, {"reader.name", "second"}};
+        const int firstResponse = 0;
+        const int secondResponse = 0;
         const auto now = TClock::now();
         const auto oldest = now - std::chrono::seconds(10);
         TReaderMetrics second(registry, b);
-        second.GetBufferMetrics().Receive(1, 0, 4, 4, now);
+        second.GetBufferMetrics().Receive(&secondResponse, 4, now);
         second.Export();
         {
             TReaderMetrics first(registry, a);
-            first.GetBufferMetrics().Receive(1, 0, 2, 2, oldest);
+            first.GetBufferMetrics().Receive(&firstResponse, 2, oldest);
             UNIT_ASSERT(!registry->Observe(AgeName, a));
             first.Export();
             CheckAge(registry, a, oldest, oldest);
@@ -222,49 +226,108 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         UNIT_ASSERT_VALUES_EQUAL(registry->DuplicateRegistrations.load(), 0);
     }
 
-    Y_UNIT_TEST(LateDeliveriesDoNotConsumeAnotherIncarnationsReceipts) {
+    Y_UNIT_TEST(TakeReleasesResponseInOneCall) {
         const auto registry = std::make_shared<TBufferGaugeRegistry>();
         const NMetrics::TLabels labels{{"reader.name", "reader"}};
         TReaderMetrics metrics(registry, labels);
-        const auto topic = metrics.GetTopic("orders");
         auto& buffer = metrics.GetBufferMetrics();
-        const auto now = TClock::now();
-        const auto oldest = now - std::chrono::seconds(20);
-        topic->StartPartitionAssignment(1, 0);
-        buffer.Receive(1, 0, 5, 2, oldest);
-        buffer.Receive(1, 10, 12, 2, now);
-        buffer.Deliver(1, 10, 2); // a later handler ran first
+        const int response = 0;
+        buffer.Receive(&response, 1000);
         metrics.Export();
-        CheckAge(registry, labels, oldest, oldest);
-        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 2);
-
-        topic->RemovePartitionAssignment(1);
-        topic->StartPartitionAssignment(2, 0);
-        buffer.Receive(2, 4, 5, 1, now);
-        buffer.Deliver(1, 4, 1);
-        metrics.Export();
-        CheckAge(registry, labels, now, now);
-        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 1);
-        topic->RemovePartitionAssignment(2);
+        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 1000);
+        buffer.Take(&response, 1000);
         metrics.Export();
         UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 0);
         UNIT_ASSERT(registry->Observe(AgeName, labels) == 0.0);
     }
 
-    Y_UNIT_TEST(FilteredPrefixAndOutOfOrderDeliveryWithinOneResponse) {
+    Y_UNIT_TEST(FullyTakenResponsesAreReleasedOutOfOrder) {
+        const auto registry = std::make_shared<TBufferGaugeRegistry>();
+        const NMetrics::TLabels labels{{"reader.name", "reader"}};
+        TReaderMetrics metrics(registry, labels);
+        auto& buffer = metrics.GetBufferMetrics();
+        const int a = 0;
+        const int b = 0;
+        const int c = 0;
+        const auto t2 = TClock::now();
+        const auto t1 = t2 - std::chrono::seconds(10);
+        const auto t0 = t2 - std::chrono::seconds(20);
+        buffer.Receive(&a, 1, t0);
+        buffer.Receive(&b, 1, t1);
+        buffer.Receive(&c, 1, t2);
+        buffer.Take(&c, 1);
+        buffer.Take(&b, 1);
+        metrics.Export();
+        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 1);
+        CheckAge(registry, labels, t0, t0);
+        buffer.Take(&a, 1);
+        metrics.Export();
+        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 0);
+        UNIT_ASSERT(registry->Observe(AgeName, labels) == 0.0);
+    }
+
+    Y_UNIT_TEST(TakeConsumesOnlyItsOwnResponse) {
+        const auto registry = std::make_shared<TBufferGaugeRegistry>();
+        const NMetrics::TLabels labels{{"reader.name", "reader"}};
+        TReaderMetrics metrics(registry, labels);
+        auto& buffer = metrics.GetBufferMetrics();
+        const int old = 0;
+        const int service = 0;
+        const auto t1 = TClock::now();
+        const auto t0 = t1 - std::chrono::seconds(10);
+        buffer.Receive(&old, 2, t0);
+        buffer.Receive(&service, 1, t1);
+        buffer.Take(&service, 1); // a service message with offset 0, taken before older data
+        metrics.Export();
+        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 2);
+        CheckAge(registry, labels, t0, t0);
+        buffer.Take(&old, 2);
+        metrics.Export();
+        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 0);
+        UNIT_ASSERT(registry->Observe(AgeName, labels) == 0.0);
+    }
+
+    Y_UNIT_TEST(BufferReleasesUndecodedAndSkippedKafkaRecords) {
         const auto registry = std::make_shared<TBufferGaugeRegistry>();
         const NMetrics::TLabels labels{{"reader.name", "reader"}};
         TReaderMetrics metrics(registry, labels);
         const auto topic = metrics.GetTopic("orders");
-        topic->OnMessagesReceived(1, 10, 15, 5, 2);
+        auto& buffer = metrics.GetBufferMetrics();
+        const int corrupt = 0;
+        const int replayed = 0;
+        buffer.Receive(&corrupt, 10); // Kafka header record counts
+        buffer.Receive(&replayed, 10);
+        topic->OnMessagesTaken(&corrupt, {}, 1); // one message carries the decompression error
+        topic->OnMessagesTaken(&replayed, {}, 10); // 5 delivered and 5 skipped as already committed
         metrics.Export();
-        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 3);
-        metrics.GetBufferMetrics().Deliver(1, 14, 1);
-        metrics.Export();
-        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 2);
-        metrics.GetBufferMetrics().Deliver(1, 12, 2);
+        UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 9);
+        buffer.Release(&corrupt); // its last event was taken, so the response object is destroyed
         metrics.Export();
         UNIT_ASSERT_VALUES_EQUAL(GaugeValue(*registry, CountName, labels), 0);
+        UNIT_ASSERT(registry->Observe(AgeName, labels) == 0.0);
+    }
+
+    Y_UNIT_TEST(AgeFollowsOldestResponseWithoutExport) {
+        const auto registry = std::make_shared<TBufferGaugeRegistry>();
+        const NMetrics::TLabels labels{{"reader.name", "reader"}};
+        TReaderMetrics metrics(registry, labels);
+        auto& buffer = metrics.GetBufferMetrics();
+        metrics.Export();
+        const int a = 0;
+        const int b = 0;
+        const int c = 0;
+        const auto t2 = TClock::now();
+        const auto t1 = t2 - std::chrono::seconds(10);
+        const auto t0 = t2 - std::chrono::seconds(20);
+        buffer.Receive(&a, 1, t0);
+        buffer.Receive(&b, 1, t1);
+        buffer.Receive(&c, 1, t2);
+        CheckAge(registry, labels, t0, t0);
+        buffer.Take(&a, 1);
+        CheckAge(registry, labels, t1, t1);
+        buffer.Release(&b);
+        CheckAge(registry, labels, t2, t2);
+        buffer.Clear();
         UNIT_ASSERT(registry->Observe(AgeName, labels) == 0.0);
     }
 

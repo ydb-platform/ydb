@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <string>
-#include <string_view>
 #include <utility>
 
 namespace NYdb::inline Dev::NTopic {
@@ -13,62 +12,72 @@ namespace NObs = NObservability;
 
 TReaderBufferMetrics::TReaderBufferMetrics(std::shared_ptr<NMetrics::IMetricRegistry> registry, NMetrics::TLabels labels)
     : Registry_(std::move(registry))
+    , GaugeRegistry_(dynamic_cast<NMetrics::IObservableGaugeRegistry*>(Registry_.get()))
     , Labels_(std::move(labels))
 {
 }
 
-void TReaderBufferMetrics::Receive(std::uint64_t partition, std::uint64_t firstOffset, std::uint64_t endOffset,
-    std::uint64_t count, TClock::time_point receivedAt) noexcept
-{
-    if (count) {
+void TReaderBufferMetrics::Receive(const void* response, std::uint64_t count, TClock::time_point receivedAt) noexcept {
+    if (!count) {
+        return;
+    }
+    std::lock_guard guard(Lock_);
+    try {
+        const auto [receipt, inserted] = ByResponse_.try_emplace(response, Receipts_.end());
+        if (!inserted) {
+            return;
+        }
         try {
-            std::lock_guard guard(Lock_);
-            Pending_[partition].push_back({firstOffset, endOffset, count, receivedAt});
-            Count_ += count;
+            receipt->second = Receipts_.insert(Receipts_.end(), TReceipt{count, receivedAt});
         } catch (...) {
+            ByResponse_.erase(receipt);
+            throw;
         }
+    } catch (...) {
+        return; // out of memory: the response stays out of the metric
+    }
+    Count_ += count;
+    if (Receipts_.size() == 1) {
+        Oldest_->store(receivedAt);
     }
 }
 
-void TReaderBufferMetrics::Deliver(std::uint64_t partition, std::uint64_t offset, std::uint64_t count) noexcept {
+void TReaderBufferMetrics::Take(const void* response, std::uint64_t count) noexcept {
     std::lock_guard guard(Lock_);
-    const auto it = Pending_.find(partition);
-    if (it == Pending_.end()) {
+    const auto receipt = ByResponse_.find(response);
+    if (receipt == ByResponse_.end()) {
         return;
     }
-    auto& receipts = it->second;
-    // Concurrent handlers may report a later event first. Only consume from the
-    // response that contains this message, never from an older undelivered one.
-    // Replication service messages have a dummy zero offset and do not advance
-    // the read position. Consume those (and ordinary offset zero) in FIFO order.
-    auto receipt = offset == 0 ? receipts.begin() : std::upper_bound(receipts.begin(), receipts.end(), offset,
-        [](std::uint64_t start, const TReceipt& entry) { return start < entry.EndOffset; });
-    if (receipt == receipts.end() || (offset && offset < receipt->FirstOffset)) {
-        return;
-    }
-    const auto delivered = std::min(count, receipt->Remaining);
-    Count_ -= delivered;
-    receipt->Remaining -= delivered;
-    while (!receipts.empty() && !receipts.front().Remaining) {
-        receipts.pop_front();
-    }
-    if (receipts.empty()) {
-        Pending_.erase(it);
+    auto& remaining = receipt->second->Remaining;
+    const auto taken = std::min(count, remaining);
+    remaining -= taken;
+    Count_ -= taken;
+    if (!remaining) {
+        Erase(receipt);
     }
 }
 
-void TReaderBufferMetrics::RemovePartition(std::uint64_t partition) noexcept {
+void TReaderBufferMetrics::Release(const void* response) noexcept {
     std::lock_guard guard(Lock_);
-    if (auto node = Pending_.extract(partition)) {
-        for (const auto& receipt : node.mapped()) {
-            Count_ -= receipt.Remaining;
-        }
+    if (const auto receipt = ByResponse_.find(response); receipt != ByResponse_.end()) {
+        Count_ -= receipt->second->Remaining;
+        Erase(receipt);
     }
 }
 
-void TReaderBufferMetrics::ClearPartitions() noexcept {
+void TReaderBufferMetrics::Erase(TReceiptsByResponse::iterator receipt) noexcept {
+    const bool oldest = receipt->second == Receipts_.begin();
+    Receipts_.erase(receipt->second);
+    ByResponse_.erase(receipt);
+    if (oldest) {
+        Oldest_->store(Receipts_.empty() ? TClock::time_point::max() : Receipts_.front().ReceivedAt);
+    }
+}
+
+void TReaderBufferMetrics::Clear() noexcept {
     std::lock_guard guard(Lock_);
-    Pending_.clear();
+    ByResponse_.clear();
+    Receipts_.clear();
     Count_ = 0;
     Oldest_->store(TClock::time_point::max());
 }
@@ -95,38 +104,32 @@ void TReaderBufferMetrics::AdjustCredit(size_t generation, std::int64_t delta) n
 }
 
 void TReaderBufferMetrics::Export() noexcept {
-    std::int64_t count, credit;
+    std::int64_t count = 0;
+    std::int64_t credit = 0;
     {
         std::lock_guard guard(Lock_);
-        count = Count_;
+        count = static_cast<std::int64_t>(Count_);
         credit = Credit_;
-        auto oldest = TClock::time_point::max();
-        for (const auto& [_, receipts] : Pending_) {
-            if (!receipts.empty()) {
-                oldest = std::min(oldest, receipts.front().ReceivedAt);
-            }
-        }
-        Oldest_->store(oldest);
     }
     ExportCount(count);
     ExportCredit(credit);
-    auto* registry = dynamic_cast<NMetrics::IObservableGaugeRegistry*>(Registry_.get());
-    if (!AgeGauge_ && registry) {
-        try {
-            AgeGauge_ = registry->ObservableGauge(std::string(NObs::MetricName::kTopicReaderLocalBufferMessageAgeMax),
-                [weak = std::weak_ptr(Oldest_)]() -> std::optional<double> {
-                    const auto oldest = weak.lock();
-                    if (!oldest) {
-                        return std::nullopt;
-                    }
-                    const auto receivedAt = oldest->load();
-                    return receivedAt == TClock::time_point::max() ? 0.0
-                        : std::chrono::duration<double>(TClock::now() - receivedAt).count();
-                }, Labels_, std::string(NObs::MetricDescription::kTopicReaderLocalBufferMessageAgeMax),
-                std::string(NObs::MetricUnit::kSeconds));
-        } catch (...) {
-            // The next pass retries this gauge.
-        }
+    if (AgeGauge_ || !GaugeRegistry_) {
+        return;
+    }
+    try {
+        AgeGauge_ = GaugeRegistry_->ObservableGauge(std::string(NObs::MetricName::kTopicReaderLocalBufferMessageAgeMax),
+            [weak = std::weak_ptr(Oldest_)]() -> std::optional<double> {
+                const auto oldest = weak.lock();
+                if (!oldest) {
+                    return std::nullopt;
+                }
+                const auto receivedAt = oldest->load();
+                return receivedAt == TClock::time_point::max() ? 0.0
+                    : std::chrono::duration<double>(TClock::now() - receivedAt).count();
+            }, Labels_, std::string(NObs::MetricDescription::kTopicReaderLocalBufferMessageAgeMax),
+            std::string(NObs::MetricUnit::kSeconds));
+    } catch (...) {
+        // The next pass retries this gauge.
     }
 }
 

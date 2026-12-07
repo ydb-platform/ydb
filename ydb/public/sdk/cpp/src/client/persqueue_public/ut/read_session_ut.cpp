@@ -1005,6 +1005,72 @@ public:
         UNIT_ASSERT_VALUES_EQUAL(credit->Get(), 70);
     }
 
+    static void CheckBufferAcrossGracefulStopAndReconnect() {
+        const auto registry = std::make_shared<NYdb::NTests::TFakeMetricRegistry>();
+        const NMetrics::TLabels labels{{"reader.name", "buffer-reader"}};
+        const auto metrics = std::make_shared<TReaderMetrics>(registry, labels);
+        const auto buffered = [&] {
+            metrics->Export();
+            const auto gauge = registry->GetGauge("ydb.topic.reader.local_buffer.messages", labels);
+            return gauge ? gauge->Get() : 0.0;
+        };
+
+        TReadSessionSettings settings;
+        settings.DecompressionExecutor(CreateSyncExecutor())
+            .Counters(MakeIntrusive<TReaderCounters>(MakeIntrusive<::NMonitoring::TDynamicCounters>()));
+        auto parentContext = MakeWithCallbackContext<TSingleClusterReadSessionImpl<false>>(
+            settings, "", "", "", TLog{}, nullptr, std::make_shared<TReadSessionEventsQueue<false>>(settings),
+            std::make_shared<::TReadSessionImplTestSetup::TFakeContext>(), 1, 1);
+        Y_DEFER { parentContext->Cancel(); };
+        const auto parent = parentContext->TryGet();
+        parent->ReaderMetrics = metrics;
+        const auto stream = MakeIntrusive<TPartitionStreamImpl<false>>(
+            ui64{1}, "topic", "", 0, 1, 0, std::nullopt, parentContext);
+        stream->SetMetricsTopic(metrics->GetTopic("topic"));
+        parent->PartitionStreams[1] = stream;
+
+        Ydb::Topic::StreamReadMessage::ReadResponse response;
+        auto* partitionData = response.add_partition_data();
+        partitionData->set_partition_session_id(1);
+        auto* batch = partitionData->add_batches();
+        batch->set_codec(Ydb::Topic::CODEC_RAW);
+        for (i64 offset = 0; offset < 3; ++offset) {
+            auto* message = batch->add_message_data();
+            message->set_offset(offset);
+            message->set_seq_no(offset + 1);
+            message->set_data("message");
+        }
+        {
+            // Decompression runs inline when the deferred actions run, after the session lock is released.
+            TDeferredActions<false> deferred;
+            with_lock (parent->Lock) {
+                parent->OnReadDoneImpl(std::move(response), deferred);
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(buffered(), 3);
+
+        {
+            TDeferredActions<false> deferred;
+            with_lock (parent->Lock) {
+                parent->StopPartitionSessionImpl(stream, true, deferred);
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(buffered(), 3);
+
+        {
+            TDeferredActions<false> deferred;
+            with_lock (parent->Lock) {
+                parent->DestroyAllPartitionStreamsImpl(deferred);
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(buffered(), 3);
+
+        const auto event = parent->GetEventsQueue()->GetEvent(false);
+        UNIT_ASSERT(event);
+        UNIT_ASSERT_EVENT_TYPE(*event, TReadSessionEvent::TDataReceivedEvent);
+        UNIT_ASSERT_VALUES_EQUAL(buffered(), 0);
+    }
+
     static void CheckTerminalCallback(EFailure failure) {
         struct TImmediateRetry : IRetryPolicy::IRetryState {
             TMaybe<TDuration> GetNextRetryDelay(EStatus status) override {
@@ -1084,6 +1150,10 @@ public:
 Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
     Y_UNIT_TEST(DirectReadCreditDebitsAcceptedEmptyResponsesButNotReplay) {
         NTopic::NTests::TDirectReadSessionImplTestSetup::CheckDirectReadCredit();
+    }
+
+    Y_UNIT_TEST(BufferKeepsQueuedDataAcrossGracefulStopAndReconnect) {
+        NTopic::NTests::TDirectReadSessionImplTestSetup::CheckBufferAcrossGracefulStopAndReconnect();
     }
 
     Y_UNIT_TEST(TopicClosedReadSessionDoesNotBlockDriverStop) {

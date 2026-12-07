@@ -34,41 +34,26 @@ constexpr TTopicCounter TopicCounters[] = {
 
 } // namespace
 
-TReaderMetrics::TTopic::TTopic(NMetrics::TLabels labels, bool trackAssignments, std::weak_ptr<TReaderBufferMetrics> buffer)
+TReaderMetrics::TTopic::TTopic(NMetrics::TLabels labels, bool trackAssignments, std::shared_ptr<TReaderBufferMetrics> buffer)
     : Labels(std::move(labels))
     , TrackAssignments(trackAssignments)
     , Buffer(std::move(buffer))
 {
 }
 
-void TReaderMetrics::TTopic::OnMessagesReceived(std::uint64_t incarnationId, std::uint64_t firstOffset,
-    std::uint64_t endOffset, std::uint64_t count, std::uint64_t skipped) noexcept
+void TReaderMetrics::TTopic::OnMessagesTaken(const void* response,
+    const std::vector<TReadSessionEvent::TDataReceivedEvent::TCompressedMessage>& compressedMessages,
+    std::uint64_t messagesTaken) noexcept
 {
-    ReceivedMessages.Add(count);
-    if (auto buffer = Buffer.lock()) {
-        buffer->Receive(incarnationId, firstOffset, endOffset, count - skipped);
-    }
-}
-
-void TReaderMetrics::TTopic::OnMessagesDelivered(const TReadSessionEvent::TDataReceivedEvent& event) {
-    const auto buffer = Buffer.lock();
-    const auto partition = event.GetPartitionSession()->GetPartitionSessionId();
-    const auto deliver = [&](const auto& messages) {
-        std::uint64_t count = 0;
-        for (const auto& message : messages) {
-            const auto logicalCount = message.GetLogicalMessageCount();
-            count += logicalCount;
-            if (buffer) {
-                buffer->Deliver(partition, message.GetOffset(), logicalCount);
-            }
+    // A compressed message carries its logical count. In decompress mode MessagesTaken also counts
+    // the replayed Kafka records skipped as already committed.
+    if (!compressedMessages.empty()) {
+        messagesTaken = 0;
+        for (const auto& message : compressedMessages) {
+            messagesTaken += message.GetLogicalMessageCount();
         }
-        DeliveredMessages.Add(count);
-    };
-    if (event.HasCompressedMessages()) {
-        deliver(event.GetCompressedMessages());
-    } else {
-        deliver(event.GetMessages());
     }
+    Buffer->Take(response, messagesTaken);
 }
 
 std::uint64_t TReaderMetrics::TTopic::TPartitionOffsets::Lag() const noexcept {
@@ -172,9 +157,6 @@ void TReaderMetrics::TTopic::RemovePartitionAssignment(std::uint64_t incarnation
 }
 
 void TReaderMetrics::TTopic::RemovePartitionAssignmentLocked(std::uint64_t incarnationId) noexcept {
-    if (auto buffer = Buffer.lock()) {
-        buffer->RemovePartition(incarnationId);
-    }
     if (auto it = PartitionOffsets.find(incarnationId); it != PartitionOffsets.end()) {
         PartitionLags.erase(PartitionLags.find(it->second.Lag()));
         PartitionOffsets.erase(it);
@@ -226,7 +208,6 @@ std::shared_ptr<TReaderMetrics::TTopic> TReaderMetrics::GetTopic(const std::stri
 }
 
 void TReaderMetrics::ResetPartitionAssignments() noexcept {
-    Buffer->ClearPartitions();
     if (!GaugeRegistry) {
         return;
     }

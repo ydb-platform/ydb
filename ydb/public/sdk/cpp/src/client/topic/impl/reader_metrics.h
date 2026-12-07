@@ -55,9 +55,10 @@ public:
         TCounter CommitQueued;
         TCounter CommitAcknowledged;
 
-        void OnMessagesReceived(std::uint64_t incarnationId, std::uint64_t firstOffset, std::uint64_t endOffset,
-            std::uint64_t count, std::uint64_t skipped) noexcept;
-        void OnMessagesDelivered(const TReadSessionEvent::TDataReceivedEvent& event);
+        // Reader threads, when data leaves a partition queue. `response` is the data's TDataDecompressionInfo.
+        void OnMessagesTaken(const void* response,
+            const std::vector<TReadSessionEvent::TDataReceivedEvent::TCompressedMessage>& compressedMessages,
+            std::uint64_t messagesTaken) noexcept;
 
         // Reader threads, under the session lock. No-ops when the registry has no observable gauges.
         // A partition session renewed by the server keeps its id; `renewed` is the topic of the session it replaces.
@@ -83,7 +84,7 @@ public:
             std::atomic<std::uint64_t> Lag = 0;
         };
 
-        TTopic(NMetrics::TLabels labels, bool trackAssignments, std::weak_ptr<TReaderBufferMetrics> buffer);
+        TTopic(NMetrics::TLabels labels, bool trackAssignments, std::shared_ptr<TReaderBufferMetrics> buffer);
         void ClearPartitionAssignments() noexcept;
         void PublishLocked() noexcept;
         void RemovePartitionAssignmentLocked(std::uint64_t incarnationId) noexcept;
@@ -92,7 +93,7 @@ public:
 
         const NMetrics::TLabels Labels;
         const bool TrackAssignments;
-        const std::weak_ptr<TReaderBufferMetrics> Buffer;
+        const std::shared_ptr<TReaderBufferMetrics> Buffer;
 
         std::mutex AssignmentLock; // never held across a registry call
         std::unordered_map<std::uint64_t, TPartitionOffsets> PartitionOffsets;

@@ -56,27 +56,6 @@ size_t GetReadMessageCount(const Ydb::Topic::StreamReadMessage_ReadResponse_Mess
 
 } // namespace
 
-// A Kafka blob can be replayed across the committed offset. Its already
-// committed prefix is received on the wire, but will not produce an event.
-inline ui64 CountSkippedKafkaPrefix(const TPartitionData<false>& data, ui64 committedOffset) noexcept {
-    ui64 skipped = 0;
-    try {
-        for (const auto& batch : data.batches()) {
-            if (batch.codec() == Ydb::Topic::CODEC_KAFKA_BATCH) {
-                for (const auto& message : batch.message_data()) {
-                    const ui64 offset = message.offset();
-                    if (offset < committedOffset) {
-                        skipped += Min<ui64>(GetReadMessageCount(message, batch.codec()), committedOffset - offset);
-                    }
-                }
-            }
-        }
-    } catch (...) {
-        // Header inspection for a metric cannot interrupt the read.
-    }
-    return skipped;
-}
-
 inline void CountDeliveredMessages(const TReadSessionEvent::TDataReceivedEvent& event) {
     const auto& partitionStream = static_cast<const TPartitionStreamImpl<false>&>(*event.GetPartitionSession());
     const auto& metricsTopic = partitionStream.GetMetricsTopic();
@@ -85,7 +64,17 @@ inline void CountDeliveredMessages(const TReadSessionEvent::TDataReceivedEvent& 
         return;
     }
 
-    metricsTopic->OnMessagesDelivered(event);
+    ui64 count = 0;
+    if (event.HasCompressedMessages()) {
+        for (const auto& message : event.GetCompressedMessages()) {
+            count += message.GetLogicalMessageCount();
+        }
+    } else {
+        for (const auto& message : event.GetMessages()) {
+            count += message.GetLogicalMessageCount();
+        }
+    }
+    metricsTopic->DeliveredMessages.Add(count);
 }
 
 static const bool RangesMode = !std::string{std::getenv("PQ_OFFSET_RANGES_MODE") ? std::getenv("PQ_OFFSET_RANGES_MODE") : ""}.empty();
@@ -1547,13 +1536,11 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
             return;
         }
         partitionStream->SetFirstNotReadOffset(desiredOffset);
-        const ui64 committedOffset = partitionStream->GetMaxCommittedOffset();
         if (const auto& metricsTopic = partitionStream->GetMetricsTopic()) {
-            metricsTopic->OnMessagesReceived(partitionStream->GetPartitionSessionId(), firstOffset, desiredOffset,
-                receivedMessages, Settings.Decompress_ && static_cast<ui64>(firstOffset) < committedOffset
-                    ? CountSkippedKafkaPrefix(partitionData, committedOffset) : 0);
+            metricsTopic->ReceivedMessages.Add(receivedMessages);
         }
 
+        const ui64 committedOffset = partitionStream->GetMaxCommittedOffset();
         auto decompressionInfo = std::make_shared<TDataDecompressionInfo<false>>(std::move(partitionData),
                                                                                  SelfContext,
                                                                                  Settings.Decompress_,
@@ -1563,6 +1550,9 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
         //                       for now whole serverBytesSize goes with first (and only) partition data.
         serverBytesSize = 0;
         Y_ABORT_UNLESS(decompressionInfo);
+        if (ReaderMetrics) {
+            ReaderMetrics->GetBufferMetrics().Receive(decompressionInfo.get(), receivedMessages);
+        }
 
         if (!decompressionInfo->PlanDecompressionTasks(AverageCompressionRatio,
                                                        partitionStream,
@@ -1592,9 +1582,6 @@ inline void TSingleClusterReadSessionImpl<false>::StopPartitionSessionImpl(
     bool pushRes = true;
 
     if (graceful) {
-        if (ReaderMetrics) {
-            ReaderMetrics->GetBufferMetrics().RemovePartition(partitionStream->GetPartitionSessionId());
-        }
         auto committedOffset = partitionStream->GetMaxCommittedOffset();
         pushRes = EventsQueue->PushEvent(
             partitionStream,
@@ -2227,6 +2214,7 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::AbortImpl(TDeferredAct
         Aborting = true;
         if (ReaderMetrics) {
             ReaderMetrics->ResetPartitionAssignments();
+            ReaderMetrics->GetBufferMetrics().Clear();
         }
         CallCloseCallbackImpl(deferred);
 
@@ -2891,6 +2879,11 @@ void TRawPartitionStreamEventQueue<UseMigrationProtocol>::GetDataEventImpl(TIntr
         TDataDecompressionInfoPtr<UseMigrationProtocol> parent = event.GetParent();
 
         auto decompressedData = event.TakeData(partitionStream, maxByteSize);
+        if constexpr (!UseMigrationProtocol) {
+            if (const auto& metricsTopic = partitionStream->GetMetricsTopic()) {
+                metricsTopic->OnMessagesTaken(parent.get(), decompressedData.CompressedMessages, decompressedData.MessagesTaken);
+            }
+        }
         messages.insert(messages.end(),
                         std::make_move_iterator(decompressedData.Messages.begin()),
                         std::make_move_iterator(decompressedData.Messages.end()));
@@ -3225,6 +3218,9 @@ TDataDecompressionInfo<UseMigrationProtocol>::~TDataDecompressionInfo()
 {
     if (auto session = CbContext->LockShared()) {
         session->OnDecompressionInfoDestroy(CompressedDataSize, DecompressedDataSize, MessagesInflight, ServerBytesSize);
+        if (session->ReaderMetrics) {
+            session->ReaderMetrics->GetBufferMetrics().Release(this);
+        }
     }
 }
 

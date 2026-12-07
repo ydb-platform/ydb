@@ -15,3 +15,5 @@ items:
       href: examples/schemas/overloaded-shard-simple-case.md
 - name: Расхождение времени между клиентскими хостами и кластером
   href: client-clock-skew.md
+- name: Диагностика клиентов топиков по метрикам SDK
+  href: topic-sdk-metrics.md

@@ -12,6 +12,7 @@
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/services/scheme_secret/service.h>
 #include <ydb/library/actors/core/events.h>
+#include <ydb/library/testlib/helpers.h>
 #include <util/generic/yexception.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/credentials/credentials.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/control_plane.h>

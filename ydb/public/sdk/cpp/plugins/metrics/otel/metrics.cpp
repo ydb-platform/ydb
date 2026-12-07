@@ -238,6 +238,7 @@ private:
 
     const nostd::shared_ptr<metrics::Meter> Meter_;
     std::mutex Lock_;
+    // One instrument per descriptor: series differ only by the labels each callback observes.
     std::unordered_map<std::string, nostd::shared_ptr<metrics::ObservableInstrument>> Instruments_;
     std::vector<std::shared_ptr<TObservableGaugeState>> Retiring_;
 };
@@ -263,9 +264,8 @@ std::shared_ptr<IObservableGauge> TOtelObservableGauges::Register(const std::str
     const std::string& description, const std::string& unit)
 {
     Sweep();
-    auto key = MakeKey(name, labels);
     std::lock_guard lock(Lock_);
-    auto& instrument = Instruments_[key];
+    auto& instrument = Instruments_[name + '\x1f' + description + '\x1f' + unit];
     if (!instrument) {
         instrument = Meter_->CreateDoubleObservableGauge(name, description, unit);
     }
@@ -273,7 +273,7 @@ std::shared_ptr<IObservableGauge> TOtelObservableGauges::Register(const std::str
     if (!dynamic_cast<sdk::metrics::ObservableInstrument*>(instrument.get())) {
         return {};
     }
-    auto state = std::make_shared<TObservableGaugeState>(instrument, std::move(key), std::move(callback), labels);
+    auto state = std::make_shared<TObservableGaugeState>(instrument, MakeKey(name, labels), std::move(callback), labels);
     auto gauge = std::make_shared<TOtelObservableGauge>(shared_from_this(), state);
     // The new callback supersedes a retiring series with the same name and labels.
     const auto superseded = std::find_if(Retiring_.begin(), Retiring_.end(),

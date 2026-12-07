@@ -4,9 +4,12 @@
 #include <ydb/public/sdk/cpp/src/client/topic/impl/producer.h>
 #include <ydb/public/sdk/cpp/src/client/topic/ut/ut_utils/topic_sdk_test_setup.h>
 
+#include <library/cpp/logger/log.h>
 #include <library/cpp/testing/common/network.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/generic/scope.h>
+#include <util/stream/file.h>
+#include <util/system/tempfile.h>
 
 #include <grpcpp/server.h>
 #include <grpcpp/server_builder.h>
@@ -150,7 +153,11 @@ Y_UNIT_TEST_SUITE(ProducerRetryPolicy) {
             server->Wait();
         };
 
-        TDriver driver(TDriverConfig().SetEndpoint(endpoint).SetDatabase("/Root").SetDiscoveryMode(EDiscoveryMode::Off));
+        TTempFileHandle log;
+        TDriverConfig config;
+        config.SetEndpoint(endpoint).SetDatabase("/Root").SetDiscoveryMode(EDiscoveryMode::Off);
+        config.SetLog(std::unique_ptr<TLogBackend>(CreateLogBackend(log.Name(), TLOG_ERR).Release()));
+        TDriver driver(config);
         TTopicClient client(driver);
         auto owner = std::make_shared<std::shared_ptr<IProducer>>();
         auto closed = NThreading::NewPromise<TSessionClosedEvent>();
@@ -187,6 +194,9 @@ Y_UNIT_TEST_SUITE(ProducerRetryPolicy) {
                 failure == ETeardownFailure::StreamFinish ? "stream finished after write" : "missing stream payload");
         }
         UNIT_ASSERT_C(destroyed.GetFuture().Wait(Timeout), "Producer did not release its handlers");
+        if (failure == ETeardownFailure::StreamFinish) {
+            UNIT_ASSERT_STRING_CONTAINS(TFileInput(log.Name()).ReadAll(), "stream finished after write");
+        }
     }
 
     Y_UNIT_TEST(ReleasesLastProducerOwnerOnDescribePartitionError) {

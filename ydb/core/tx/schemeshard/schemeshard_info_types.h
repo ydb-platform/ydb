@@ -2313,7 +2313,7 @@ struct TSubDomainInfo: TSimpleRefCount<TSubDomainInfo> {
         TDiskSpaceQuotas::TQuotasPair OverallQuotas{.HardQuota = 0, .SoftQuota = 0};
         ui64 OverallUsage = 0;
         THashMap<TString, TDiskSpaceQuotas::TQuotasPair> StoragePoolsQuotas; // by pool kind
-        THashMap<TString, ui64> StoragePoolsUsage; // by pool kind
+        THashMap<TString, ui64> StoragePoolsUsage; // by pool kind, only in the StoragePoolKinds mode
 
         explicit operator bool() const {
             return OverallQuotas.HardQuota || OverallQuotas.SoftQuota || AnyOf(StoragePoolsQuotas, [](const auto& storagePoolQuota) {

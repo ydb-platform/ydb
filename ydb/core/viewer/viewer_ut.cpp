@@ -3238,6 +3238,73 @@ Y_UNIT_TEST_SUITE(Viewer) {
         CheckTablesStorage(tenant, "SSD", 100, 800, 1000);
     }
 
+    Y_UNIT_TEST(TenantInfoDiskSpaceQuotaUsageOfRootHostedSubDomain)
+    {
+        // a subdomain without its own schemeshard: its quotas are enforced and described by the root schemeshard
+        TPortManager tp;
+        ui16 port = tp.GetPort(2134);
+        ui16 grpcPort = tp.GetPort(2135);
+        ui16 monPort = tp.GetPort(8765);
+        auto settings = TServerSettings(port);
+        settings.InitKikimrRunConfig()
+                .SetNodeCount(1)
+                .SetUseRealThreads(true)
+                .SetDomainName("Root")
+                .SetUseSectorMap(true)
+                .SetMonitoringPortOffset(monPort, true);
+        TServer server(settings);
+        server.EnableGRpc(grpcPort);
+        TClient client(settings);
+        client.InitRootScheme();
+
+        NKikimrSubDomains::TSubDomainSettings subdomain;
+        subdomain.SetName("sub");
+        subdomain.SetPlanResolution(50);
+        subdomain.SetCoordinators(1);
+        subdomain.SetMediators(1);
+        subdomain.SetTimeCastBucketsPerMediator(2);
+        for (const auto& [kind, pool] : settings.StoragePoolTypes) {
+            auto* storagePool = subdomain.AddStoragePools();
+            storagePool->SetKind(kind);
+            storagePool->SetName(pool.GetName());
+        }
+        subdomain.MutableDatabaseQuotas()->set_data_size_hard_quota(1000);
+        UNIT_ASSERT_VALUES_EQUAL(client.CreateSubdomain("/Root", subdomain), NMsgBusProxy::MSTATUS_OK);
+
+        TKeepAliveHttpClient httpClient("localhost", monPort);
+        WaitForHttpReady(httpClient);
+        TKeepAliveHttpClient::THeaders headers;
+        headers["Accept"] = "application/json";
+        NJson::TJsonValue tenant;
+        for (int attempt = 0; attempt < 10; ++attempt) {
+            TStringStream responseStream;
+            const auto statusCode = httpClient.DoGet("/viewer/tenantinfo?database=/Root/sub&storage=true&direct=true",
+                &responseStream, headers);
+            const TString response = responseStream.ReadAll();
+            UNIT_ASSERT_VALUES_EQUAL_C(statusCode, HTTP_OK, response);
+            NJson::TJsonValue json;
+            NJson::ReadJsonTree(response, &json, true);
+            for (const auto& item : json["TenantInfo"].GetArray()) {
+                if (item["Name"].GetString() == "/Root/sub") {
+                    tenant = item;
+                }
+            }
+            if (tenant.Has("DiskSpaceQuotaUsage")) {
+                break;
+            }
+            Sleep(TDuration::Seconds(1));
+        }
+
+        const auto& quotaUsage = tenant["DiskSpaceQuotaUsage"];
+        UNIT_ASSERT_C(quotaUsage.IsMap(), tenant.GetStringRobust());
+        UNIT_ASSERT_VALUES_EQUAL(quotaUsage["Mode"].GetString(), "MODE_OVERALL");
+        UNIT_ASSERT_VALUES_EQUAL_C(quotaUsage["Entries"].GetArray().size(), 1, quotaUsage.GetStringRobust());
+        const auto& entry = quotaUsage["Entries"][0];
+        // only the hard quota is configured, the effective soft quota is equal to it
+        UNIT_ASSERT_VALUES_EQUAL(entry["SoftQuota"].GetString(), "1000");
+        UNIT_ASSERT_VALUES_EQUAL(entry["HardQuota"].GetString(), "1000");
+    }
+
     Y_UNIT_TEST(StorageLimitsCappedByUserChunkPool) {
         for (bool cluster : {false, true}) {
             for (ui64 poolSize : {0, 600}) {

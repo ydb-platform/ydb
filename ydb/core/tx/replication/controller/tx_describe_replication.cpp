@@ -375,7 +375,7 @@ public:
                 *status.mutable_issues() = latest.GetIssues();
                 const auto& results = it->second.Results;
                 for (auto result = results.rbegin(); result != results.rend(); ++result) {
-                    *status.add_last_results() = result->second;
+                    *status.add_last_results() = *result->second;
                 }
             }
 

@@ -90,6 +90,7 @@ TMaybe<NYql::NDigest::EAlgorithm> ParseChecksumMetadata(const NJson::TJsonValue&
         !timestamp[0].IsUInteger() || !timestamp[1].IsUInteger() || !timestamp[0].GetUInteger() || !timestamp[1].GetUInteger()) {
         return Nothing();
     }
+
     const auto& name = value["algorithm"].GetString();
     const auto algorithm = NYql::NDigest::TryParseAlgorithm(name);
     if (algorithm) {
@@ -98,6 +99,7 @@ TMaybe<NYql::NDigest::EAlgorithm> ParseChecksumMetadata(const NJson::TJsonValue&
         metadata.SetAlgorithm(name);
         metadata.SetAlgorithmVersion(1);
     }
+
     return algorithm;
 }
 
@@ -109,15 +111,21 @@ bool ParseChecksumResult(const NJson::TJsonValue& json, NKikimrChangeExchange::T
     const auto& value = json["checksum_result"];
     const auto algorithm = ParseChecksumMetadata(value, *result.MutableMeta());
     Ydb::StatusIds::StatusCode status;
-    if (json.Has("checksum_checkpoint") || !algorithm || !value["status"].IsString() ||
-        !Ydb::StatusIds::StatusCode_Parse(value["status"].GetString(), &status) || status == Ydb::StatusIds::STATUS_CODE_UNSPECIFIED) {
+    if (json.Has("checksum_checkpoint")
+        || !algorithm
+        || !value["status"].IsString()
+        || !Ydb::StatusIds::StatusCode_Parse(value["status"].GetString(), &status)
+        || status == Ydb::StatusIds::STATUS_CODE_UNSPECIFIED)
+    {
         return false;
     }
+
     result.SetStatus(status);
     if (value.Has("issues")) {
         if (!value["issues"].IsArray()) {
             return false;
         }
+
         for (const auto& issue : value["issues"].GetArray()) {
             if (!issue.IsString()) {
                 return false;
@@ -125,6 +133,7 @@ bool ParseChecksumResult(const NJson::TJsonValue& json, NKikimrChangeExchange::T
             result.AddIssues()->set_message(issue.GetString());
         }
     }
+
     if (status == Ydb::StatusIds::SUCCESS) {
         if (!value["row_count"].IsUInteger() || !value["hash"].IsString() ||
             !NYql::NDigest::IsValidHexDigest(*algorithm, value["hash"].GetString())) {
@@ -133,6 +142,7 @@ bool ParseChecksumResult(const NJson::TJsonValue& json, NKikimrChangeExchange::T
         result.MutableChecksum()->SetRowCount(value["row_count"].GetUInteger());
         result.MutableChecksum()->SetHash(value["hash"].GetString());
     }
+
     return true;
 }
 
@@ -427,6 +437,7 @@ bool TChangeRecord::TryGetSchemaChange(NKikimrReplication::TSchemaChange& schema
         schema.SetSourceSchemaVersion(1);
         return true;
     }
+
     if (kind != EKind::CdcSchemaChange) {
         error = "record is not a schema change";
         return false;

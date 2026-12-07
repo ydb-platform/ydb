@@ -6,6 +6,7 @@
 #include <ydb/core/protos/tx_proxy.pb.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
+#include <ydb/public/api/protos/ydb_issue_message.pb.h>
 
 #include <util/generic/algorithm.h>
 #include <yql/essentials/public/issue/yql_issue_message.h>
@@ -15,6 +16,7 @@ namespace {
 
 class TPublication: public TActorBootstrapped<TPublication> {
     using TNavigate = NSchemeCache::TSchemeCacheNavigate;
+
     enum class EPhase {
         Table,
         Checkpoint,
@@ -28,9 +30,10 @@ class TPublication: public TActorBootstrapped<TPublication> {
     const TInstant ResultDeadline;
     THashSet<TString> RequestedFeeds;
     NKikimrChangeExchange::TCdcChecksumResult Result;
-    Ydb::Replication::TableChecksum ScanChecksum;
+    TTableChecksum ScanChecksum;
     EPhase Phase = EPhase::Table;
     TActorId Child;
+
     NMonitoring::TDynamicCounters::TCounterPtr ActivePublications;
     NMonitoring::TDynamicCounters::TCounterPtr Failures;
 
@@ -40,11 +43,13 @@ class TPublication: public TActorBootstrapped<TPublication> {
         if (Settings.UserToken) {
             request->UserToken = MakeIntrusive<NACLib::TUserToken>(*Settings.UserToken);
         }
+
         auto& entry = request->ResultSet.emplace_back();
         entry.Path = SplitPath(Settings.Path);
         entry.Operation = TNavigate::OpTable;
         entry.Access = NACLib::SelectRow | NACLib::AlterSchema | NACLib::DescribeSchema;
         entry.SyncVersion = true;
+
         Phase = EPhase::Table;
         Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
     }
@@ -53,10 +58,12 @@ class TPublication: public TActorBootstrapped<TPublication> {
         NKikimrTxUserProxy::TTransaction proposal;
         auto* snapshot = proposal.MutableCreateVolatileSnapshot();
         snapshot->AddTables()->SetTablePath(Settings.Path);
+
         auto* checkpoint = snapshot->MutableChecksumCheckpoint();
         checkpoint->SetDeadlineUs(ResultDeadline.MicroSeconds());
         *checkpoint->MutableMeta() = Result.GetMeta();
         checkpoint->MutableMeta()->SetTableSchemaVersion(Settings.TableId.SchemaVersion);
+
         Phase = EPhase::Checkpoint;
         Child = Register(ProposeChecksum(SelfId(), Settings, Settings.Deadline, std::move(proposal)));
     }
@@ -65,13 +72,15 @@ class TPublication: public TActorBootstrapped<TPublication> {
         NKikimrTxUserProxy::TTransaction proposal;
         auto* publish = proposal.MutablePublishChecksumResult();
         publish->SetTablePath(Settings.Path);
+
         auto& record = *publish->MutableResult();
         record = Result;
         if (record.GetStatus() == Ydb::StatusIds::SUCCESS) {
             auto& checksum = *record.MutableChecksum();
-            checksum.SetRowCount(ScanChecksum.row_count());
-            checksum.SetHash(ScanChecksum.hash());
+            checksum.SetRowCount(ScanChecksum.RowCount);
+            checksum.SetHash(ScanChecksum.Hash);
         }
+
         Phase = EPhase::Result;
         Child = Register(ProposeChecksum(SelfId(), Settings, ResultDeadline, std::move(proposal)));
     }
@@ -79,6 +88,7 @@ class TPublication: public TActorBootstrapped<TPublication> {
     void Fail(Ydb::StatusIds::StatusCode status, const TString& reason) {
         Result.SetStatus(status);
         Result.AddIssues()->set_message(reason);
+
         if (Phase == EPhase::Checkpoint && Child) {
             // The proposal can already have committed. Wait for its snapshot version.
             return;
@@ -93,12 +103,14 @@ class TPublication: public TActorBootstrapped<TPublication> {
         if (!Parent) {
             return;
         }
+
         auto result = MakeHolder<TEvResult>();
         result->Status = status;
         result->Issues = std::move(issues);
         if (status == Ydb::StatusIds::SUCCESS) {
             result->Checksum = std::move(ScanChecksum);
         }
+
         Send(std::exchange(Parent, {}), result.Release());
     }
 
@@ -114,6 +126,7 @@ class TPublication: public TActorBootstrapped<TPublication> {
         if (Phase != EPhase::Table) {
             return;
         }
+
         if (entries.size() != 1 || entries.front().Status != TNavigate::EStatus::Ok) {
             return Fail(
                 entries.size() == 1 && entries.front().Status == TNavigate::EStatus::AccessDenied
@@ -121,6 +134,7 @@ class TPublication: public TActorBootstrapped<TPublication> {
                     : Ydb::StatusIds::SCHEME_ERROR,
                 "Cannot resolve checksum table");
         }
+
         const auto& table = entries.front();
         if (table.Kind != TNavigate::KindTable) {
             return Fail(Ydb::StatusIds::PRECONDITION_FAILED, "Checksum publication requires a user row table");
@@ -129,10 +143,12 @@ class TPublication: public TActorBootstrapped<TPublication> {
         if (!schema) {
             return Fail(Ydb::StatusIds::PRECONDITION_FAILED, "Table schema is changing");
         }
+
         if (Settings.Snapshot) {
             if (!Settings.TableId.HasSamePath(table.TableId) || Settings.Schema != schema) {
                 return Fail(Ydb::StatusIds::PRECONDITION_FAILED, "Checksum table changed");
             }
+
             for (const auto& selected : Result.GetMeta().GetStreamPathIds()) {
                 if (!AnyOf(table.CdcStreams, [&](const auto& stream) {
                         return TPathId::FromProto(stream.GetPathId()) == TPathId::FromProto(selected) &&
@@ -145,6 +161,7 @@ class TPublication: public TActorBootstrapped<TPublication> {
             Settings.Schema = std::move(schema);
             Settings.TableId = table.TableId;
             table.TableId.PathId.ToProto(Result.MutableMeta()->MutableTableId());
+
             for (const auto& stream : table.CdcStreams) {
                 if (!RequestedFeeds.erase(stream.GetName())) {
                     continue;
@@ -155,11 +172,13 @@ class TPublication: public TActorBootstrapped<TPublication> {
                 }
                 *Result.MutableMeta()->AddStreamPathIds() = stream.GetPathId();
             }
+
             if (!RequestedFeeds.empty()) {
                 return Fail(
                     Ydb::StatusIds::SCHEME_ERROR, TStringBuilder() << "Unknown changefeed on checksum table: " << *RequestedFeeds.begin());
             }
         }
+
         if (Settings.Snapshot) {
             ProposeResult();
         } else {
@@ -172,6 +191,7 @@ class TPublication: public TActorBootstrapped<TPublication> {
             return;
         }
         Child = {};
+
         if (ev->Get()->Status != Ydb::StatusIds::SUCCESS) {
             if (Phase == EPhase::Result && Result.GetStatus() == Ydb::StatusIds::SUCCESS &&
                 (ev->Get()->Status == Ydb::StatusIds::PRECONDITION_FAILED || ev->Get()->Status == Ydb::StatusIds::ABORTED)) {
@@ -181,15 +201,18 @@ class TPublication: public TActorBootstrapped<TPublication> {
             }
             return Fail(ev->Get()->Status, "Cannot enqueue checksum control record");
         }
+
         if (Phase == EPhase::Result) {
             return Finish();
         }
+
         Settings.Snapshot = ev->Get()->Snapshot;
         Result.MutableMeta()->SetSnapshotStep(Settings.Snapshot.Step);
         Result.MutableMeta()->SetSnapshotTxId(Settings.Snapshot.TxId);
         if (Result.HasStatus()) {
             return ProposeResult();
         }
+
         Phase = EPhase::Scan;
         Child = Register(CreateChecksum(SelfId(), Settings));
     }
@@ -199,11 +222,13 @@ class TPublication: public TActorBootstrapped<TPublication> {
             return;
         }
         Child = {};
+
         Result.SetStatus(ev->Get()->Status);
         NYql::IssuesToMessage(ev->Get()->Issues, Result.MutableIssues());
         if (ev->Get()->Status != Ydb::StatusIds::SUCCESS) {
             return ProposeResult();
         }
+
         ScanChecksum = std::move(ev->Get()->Checksum);
         NavigateTable();
     }
@@ -213,6 +238,7 @@ class TPublication: public TActorBootstrapped<TPublication> {
         if (Result.GetStatus() != Ydb::StatusIds::SUCCESS) {
             Failures->Inc();
         }
+
         if (Settings.Snapshot) {
             DiscardSnapshot(TActivationContext::AsActorContext(), Settings.Database, Settings.Path, Settings.Snapshot);
         }
@@ -224,6 +250,7 @@ class TPublication: public TActorBootstrapped<TPublication> {
             return;
         }
         Reply(status, { NYql::TIssue(reason) });
+
         if (Phase == EPhase::Result) {
             // An enqueue in flight may have committed. Keep its payload and wait for the acknowledgement.
             return;
@@ -248,6 +275,7 @@ public:
         ActivePublications = counters->GetCounter("ChecksumPublicationActive", false);
         Failures = counters->GetCounter("ChecksumPublicationFailures", true);
         ActivePublications->Inc();
+
         Become(&TThis::StateWork);
         if (RequestedFeeds.empty()) {
             return Fail(Ydb::StatusIds::BAD_REQUEST, "Checksum publication requires at least one named changefeed");
@@ -256,6 +284,7 @@ public:
         if (Settings.Deadline <= now) {
             return Fail(Ydb::StatusIds::TIMEOUT, "Checksum deadline expired");
         }
+
         Result.MutableMeta()->SetAlgorithm(Settings.Algorithm);
         Schedule(Settings.Deadline - now, new TEvents::TEvWakeup());
         NavigateTable();
@@ -276,9 +305,11 @@ public:
         }
     }
 };
+
 }   // namespace
 
 IActor* PublishChecksum(const TActorId& parent, TSettings settings, THashSet<TString> changefeeds) {
     return new TPublication(parent, std::move(settings), std::move(changefeeds));
 }
+
 }   // namespace NKikimr::NReplication::NChecksum

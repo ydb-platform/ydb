@@ -112,6 +112,7 @@ message DescribeReplicationResult {
                 // CityHash64, CityHash128, or Sha256.
                 optional string algorithm = 7;
             }
+
             // Latest attempt; unspecified status until complete. A mismatch is SUCCESS with matches=false.
             Ydb.StatusIds.StatusCode status = 1;
             repeated Ydb.Issue.IssueMessage issues = 2;
@@ -119,6 +120,7 @@ message DescribeReplicationResult {
             // Completed comparisons, newest source snapshot first. Preserved when a later attempt fails.
             repeated Result last_results = 4;
         }
+
         ChecksumStatus checksum_status = 7;
     }
 

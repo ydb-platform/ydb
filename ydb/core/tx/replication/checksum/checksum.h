@@ -5,22 +5,30 @@
 #include <ydb/core/scheme/scheme_tabledefs.h>
 
 #include <ydb/library/actors/core/actor.h>
-#include <ydb/public/api/protos/draft/ydb_replication.pb.h>
 
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 #include <yql/essentials/public/issue/yql_issue.h>
 
+namespace Ydb {
+    enum StatusIds_StatusCode : int;
+}
+
 namespace NKikimr::NReplication::NChecksum {
 
+struct TTableChecksum {
+    ui64 RowCount = 0;
+    TString Hash;
+};
+
 struct TEvResult: TEventLocal<TEvResult, EventSpaceBegin(TKikimrEvents::ES_REPLICATION_CONTROLLER) + 100> {
-    Ydb::StatusIds::StatusCode Status = Ydb::StatusIds::STATUS_CODE_UNSPECIFIED;
+    Ydb::StatusIds_StatusCode Status{};
     NYql::TIssues Issues;
-    Ydb::Replication::TableChecksum Checksum;
+    TTableChecksum Checksum;
 };
 
 struct TEvSnapshot: TEventLocal<TEvSnapshot, EventSpaceBegin(TKikimrEvents::ES_REPLICATION_CONTROLLER) + 101> {
-    Ydb::StatusIds::StatusCode Status = Ydb::StatusIds::STATUS_CODE_UNSPECIFIED;
+    Ydb::StatusIds_StatusCode Status{};
     TRowVersion Snapshot = TRowVersion::Min();
 };
 

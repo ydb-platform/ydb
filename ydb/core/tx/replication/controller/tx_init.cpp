@@ -5,6 +5,7 @@
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/tx/replication/controller/protos/schema_barrier.pb.h>
+#include <ydb/public/api/protos/draft/ydb_replication.pb.h>
 
 #include <util/string/split.h>
 
@@ -455,6 +456,7 @@ class TController::TTxInit: public TTxBase {
         if (!rows.IsReady()) {
             return false;
         }
+
         while (!rows.EndOfSet()) {
             const auto key = std::make_pair(rows.GetValue<T::ReplicationId>(), rows.GetValue<T::TargetId>());
             const TRowVersion version(rows.GetValue<T::SourceStep>(), rows.GetValue<T::SourceTxId>());
@@ -463,7 +465,7 @@ class TController::TTxInit: public TTxBase {
                 Y_ENSURE(checksums.Attempts[version].ParseFromString(rows.GetValue<T::Attempt>()));
             }
             if (rows.HaveValue<T::Result>()) {
-                Y_ENSURE(checksums.Results[version].ParseFromString(rows.GetValue<T::Result>()));
+                Y_ENSURE(checksums.MutableResult(version).ParseFromString(rows.GetValue<T::Result>()));
             }
             if (!rows.Next()) {
                 return false;
@@ -473,6 +475,7 @@ class TController::TTxInit: public TTxBase {
         for (auto& [key, checksums] : Self->ChecksumStates) {
             checksums.PruneResults(key, db);
         }
+
         return true;
     }
 
@@ -535,6 +538,7 @@ public:
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
         YDB_LOG_DEBUG_CTX(ctx, "Execute");
+
         NIceDb::TNiceDb db(txc.DB);
         return Load(db);
     }

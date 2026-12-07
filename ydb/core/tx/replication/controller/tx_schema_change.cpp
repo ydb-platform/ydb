@@ -21,9 +21,12 @@ using TFamily = NKikimrReplication::TSchemaChange::TFamily;
 bool IsValidSchemaChange(const NKikimrReplication::TSchemaChange& schema) {
     if (schema.HasChecksumResult() || schema.HasChecksumCheckpoint()) {
         const auto& metadata = schema.HasChecksumResult() ? schema.GetChecksumResult().GetMeta() : schema.GetChecksumCheckpoint().GetMeta();
-        return schema.HasVersion() && metadata.GetSnapshotStep() && metadata.GetSnapshotTxId() &&
-               TRowVersion::FromProto(schema.GetVersion()) == TRowVersion(metadata.GetSnapshotStep(), metadata.GetSnapshotTxId()) &&
-               (!schema.HasChecksumResult() || schema.GetChecksumResult().GetStatus() != Ydb::StatusIds::STATUS_CODE_UNSPECIFIED);
+        return schema.HasVersion()
+            && metadata.GetSnapshotStep()
+            && metadata.GetSnapshotTxId()
+            && TRowVersion::FromProto(schema.GetVersion()) == TRowVersion(metadata.GetSnapshotStep(), metadata.GetSnapshotTxId())
+            && (!schema.HasChecksumResult()
+                || schema.GetChecksumResult().GetStatus() != Ydb::StatusIds::STATUS_CODE_UNSPECIFIED);
     }
     if (!schema.HasVersion() || !schema.GetSourceSchemaVersion()) {
         return false;
@@ -892,6 +895,7 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
         }
         return;
     }
+
     if (HasChecksumReads(key)) {
         return;
     }
@@ -913,6 +917,7 @@ void TController::StopSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, con
     if (auto* barrier = SchemaBarriers.FindPtr(key)) {
         barrier->ChecksumReplayPending = false;
     }
+
     const auto it = SchemaChangeDstAlterers.find(key);
     if (it == SchemaChangeDstAlterers.end()) {
         return;
@@ -1083,6 +1088,7 @@ public:
         if (it == Self->SchemaBarriers.end()) {
             return true;
         }
+
         const bool replay = Event->Sender == Self->SelfId();
         if (replay) {
             if (!it->second.ChecksumReplayPending) {
@@ -1121,6 +1127,7 @@ public:
             Self->SaveChecksumSnapshot(key, Event->Get()->ChecksumSnapshot,
                 Event->Get()->ChecksumSnapshotStatus, db, ctx.Now());
         }
+
         if (!Event->Get()->IsSuccess()) {
             auto replication = Self->Find(key.first);
             auto* target = replication ? replication->FindTarget(key.second) : nullptr;

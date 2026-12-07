@@ -128,10 +128,12 @@ void TController::Cleanup(const TActorContext& ctx) {
         Send(actorId, new TEvents::TEvPoison());
     }
     SchemaChangeDstAlterers.clear();
+
     for (const auto& [actor, _] : ChecksumQueries) {
         Send(actor, new TEvents::TEvPoison());
     }
     ChecksumQueries.clear();
+
     for (const auto& [_, actorId] : IndexReadyActors) {
         Send(actorId, new TEvents::TEvPoison());
     }

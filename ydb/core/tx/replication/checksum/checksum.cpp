@@ -41,6 +41,7 @@ private:
         if (!Algorithm) {
             return Finish(Ydb::StatusIds::UNSUPPORTED, "Unsupported checksum algorithm");
         }
+
         auto path = EscapeC(Path);
         SubstGlobal(path, "`", "\\`");
         const auto name = NYql::NDigest::GetAlgorithmName(*Algorithm);
@@ -52,9 +53,11 @@ private:
         if (Finished) {
             return;
         }
+
         if (ResultSets.size() != 1 || ResultSets[0].RowsCount() != 1 || ResultSets[0].ColumnsCount() != 4) {
             return Finish(Ydb::StatusIds::INTERNAL_ERROR, "Unexpected checksum result shape");
         }
+
         NYdb::TResultSetParser parser(ResultSets[0]);
         parser.TryNextRow();
         if (parser.ColumnParser("version").GetUint32() != 1
@@ -62,13 +65,15 @@ private:
         {
             return Finish(Ydb::StatusIds::INTERNAL_ERROR, "Unsupported checksum result format");
         }
+
         const auto count = parser.ColumnParser("count").GetUint64();
-        const auto hash = parser.ColumnParser("hash").GetString();
+        const auto& hash = parser.ColumnParser("hash").GetString();
         if (!NYql::NDigest::IsValidHexDigest(*Algorithm, hash)) {
             return Finish(Ydb::StatusIds::INTERNAL_ERROR, "Unexpected checksum hash format");
         }
-        Checksum.set_row_count(count);
-        Checksum.set_hash(hash);
+
+        Checksum.RowCount = count;
+        Checksum.Hash = hash;
         Finish();
     }
 
@@ -77,6 +82,7 @@ private:
             return;
         }
         Reported = true;
+
         auto result = MakeHolder<TEvResult>();
         result->Status = status;
         result->Issues = std::move(issues);
@@ -101,16 +107,16 @@ private:
     const TString Path;
     const TMaybe<NYql::NDigest::EAlgorithm> Algorithm;
     const TInstant Deadline;
-    Ydb::Replication::TableChecksum Checksum;
+    TTableChecksum Checksum;
     bool Cancelled = false;
     bool Reported = false;
 };
-
 
 // Verify identity and schema before and after the read. Snapshots retain data,
 // not a promise that a path still denotes the same table or column layout.
 class TVerifiedChecksum: public TActorBootstrapped<TVerifiedChecksum> {
     using TNavigate = NSchemeCache::TSchemeCacheNavigate;
+
     const TActorId Parent;
     TSettings Settings;
     TActorId Query;
@@ -122,12 +128,14 @@ class TVerifiedChecksum: public TActorBootstrapped<TVerifiedChecksum> {
         if (Settings.UserToken) {
             request->UserToken = MakeIntrusive<NACLib::TUserToken>(*Settings.UserToken);
         }
+
         auto& entry = request->ResultSet.emplace_back();
         entry.Path = SplitPath(Settings.Path);
         entry.Operation = TNavigate::OpTable;
         entry.Access = NACLib::DescribeSchema | NACLib::SelectRow;
         entry.SyncVersion = true;
         entry.ShowPrivatePath = Settings.ShowPrivatePath;
+
         Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
     }
 
@@ -143,6 +151,7 @@ class TVerifiedChecksum: public TActorBootstrapped<TVerifiedChecksum> {
         if (ev->Get()->Request->ResultSet.size() != 1) {
             return Fail(Ydb::StatusIds::INTERNAL_ERROR, "Invalid checksum schema response");
         }
+
         const auto& entry = ev->Get()->Request->ResultSet.front();
         if (entry.Status != TNavigate::EStatus::Ok) {
             return Fail(
@@ -151,6 +160,7 @@ class TVerifiedChecksum: public TActorBootstrapped<TVerifiedChecksum> {
                     : Ydb::StatusIds::SCHEME_ERROR,
                 "Cannot resolve checksum table");
         }
+
         if (entry.Kind != TNavigate::KindTable || !Settings.TableId.HasSamePath(entry.TableId)) {
             return Fail(Ydb::StatusIds::PRECONDITION_FAILED, "Checksum table was replaced");
         }
@@ -158,10 +168,12 @@ class TVerifiedChecksum: public TActorBootstrapped<TVerifiedChecksum> {
         if (!schema || (Settings.Schema && *Settings.Schema != *schema)) {
             return Fail(Ydb::StatusIds::PRECONDITION_FAILED, "Checksum table schema changed");
         }
+
         if (Result) {
             Send(Parent, Result.Release());
             return PassAway();
         }
+
         Settings.Schema = std::move(schema);
         Query = Register(new TChecksumQueryActor(SelfId(), Settings));
     }
@@ -173,6 +185,7 @@ class TVerifiedChecksum: public TActorBootstrapped<TVerifiedChecksum> {
             Send(Parent, Result.Release());
             return PassAway();
         }
+
         Navigate();
     }
 
@@ -185,7 +198,8 @@ class TVerifiedChecksum: public TActorBootstrapped<TVerifiedChecksum> {
 
 public:
     TVerifiedChecksum(const TActorId& parent, TSettings settings)
-        : Parent(parent), Settings(std::move(settings)) {}
+        : Parent(parent), Settings(std::move(settings))
+    {}
 
     void Bootstrap() {
         Become(&TThis::StateWork);
@@ -193,6 +207,7 @@ public:
         if (now >= Settings.Deadline) {
             return Fail(Ydb::StatusIds::TIMEOUT, "Checksum deadline expired");
         }
+
         Schedule(Settings.Deadline - now, new TEvents::TEvWakeup());
         Navigate();
     }
@@ -222,12 +237,14 @@ class TProposalActor: public TActorBootstrapped<TProposalActor> {
         using EStatus = TEvTxUserProxy::TEvProposeTransactionStatus::EStatus;
         const auto& record = ev->Get()->Record;
         const auto status = static_cast<EStatus>(record.GetStatus());
+
         if (status == EStatus::ExecComplete) {
             auto result = MakeHolder<TEvSnapshot>();
             result->Status = record.GetStatusCode() == NKikimrIssues::TStatusIds::SUCCESS
                 ? Ydb::StatusIds::SUCCESS
                 : Ydb::StatusIds::PRECONDITION_FAILED;
             result->Snapshot = TRowVersion(record.GetStep(), record.GetTxId());
+
             Send(Parent, result.Release());
             PassAway();
         } else if (status != EStatus::ExecInProgress && status != EStatus::ProxyAccepted &&
@@ -266,6 +283,7 @@ class TProposalActor: public TActorBootstrapped<TProposalActor> {
                         break;
                 }
             }
+
             Send(Parent, result.Release());
             PassAway();
         }
@@ -293,9 +311,11 @@ public:
         if (now >= Deadline) {
             return Timeout();
         }
+
         auto timeout = Deadline - now;
         auto request = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
         request->Record.SetDatabaseName(Database);
+
         if (Proposal.HasCreateVolatileSnapshot()) {
             auto* snapshot = Proposal.MutableCreateVolatileSnapshot();
             if (snapshot->HasChecksumCheckpoint()) {
@@ -305,11 +325,13 @@ public:
             }
             snapshot->SetTimeoutMs(timeout.MilliSeconds());
         }
+
         request->Record.SetExecTimeoutPeriod(timeout.MilliSeconds());
         *request->Record.MutableTransaction() = std::move(Proposal);
         if (UserToken) {
             request->Record.SetUserToken(*UserToken);
         }
+
         Send(MakeTxProxyID(), request.Release());
         Schedule(timeout, new TEvents::TEvWakeup());
         Become(&TThis::StateWork);
@@ -354,10 +376,12 @@ IActor* CreateSnapshot(const TActorId& parent, TString database, TString path, T
 void DiscardSnapshot(const TActorContext& ctx, const TString& database, const TString& path, TRowVersion version) {
     auto request = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
     request->Record.SetDatabaseName(database);
+
     auto* snapshot = request->Record.MutableTransaction()->MutableDiscardVolatileSnapshot();
     snapshot->AddTables()->SetTablePath(path);
     snapshot->SetSnapshotStep(version.Step);
     snapshot->SetSnapshotTxId(version.TxId);
+
     // Acknowledgment is unnecessary: the snapshot also has a bounded lifetime.
     ctx.Send(new IEventHandle(MakeTxProxyID(), TActorId(), request.Release()));
 }

@@ -74,9 +74,9 @@ private:
             NUdf::TUnboxedValue* items = nullptr;
             auto row = Response->AllocState->HolderFactory.CreateDirectArrayHolder(type->GetMembersCount(), items);
             const auto& algorithm = Tx->GetSchemeOperation().GetPublishChecksum().GetAlgorithm();
-            const auto& hash = result.Checksum.hash();
+            const auto& hash = result.Checksum.Hash;
             items[type->GetMemberIndex("algorithm")] = NMiniKQL::MakeString(NUdf::TStringRef(algorithm.data(), algorithm.size()));
-            items[type->GetMemberIndex("count")] = NUdf::TUnboxedValuePod(result.Checksum.row_count());
+            items[type->GetMemberIndex("count")] = NUdf::TUnboxedValuePod(result.Checksum.RowCount);
             items[type->GetMemberIndex("hash")] = NMiniKQL::MakeString(NUdf::TStringRef(hash.data(), hash.size()));
             items[type->GetMemberIndex("version")] = NUdf::TUnboxedValuePod(ui32(1));
             output.Rows.emplace_back(std::move(row));

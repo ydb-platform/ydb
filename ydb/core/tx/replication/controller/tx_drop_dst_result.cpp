@@ -165,6 +165,7 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
     for (const auto wid : replication.FindTarget(targetId)->GetWorkers()) {
         db.Table<Schema::Workers>().Key(rid, targetId, wid).Delete();
     }
+
     const auto key = std::make_pair(rid, targetId);
     if (auto it = SchemaBarriers.find(key); it != SchemaBarriers.end()) {
         for (const auto& worker : it->second.ExpectedWorkers) {
@@ -172,6 +173,7 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
         }
         SchemaBarriers.erase(it);
     }
+
     CompleteWorkerSets.erase(key);
     if (auto it = ChecksumStates.find(key); it != ChecksumStates.end()) {
         const auto& checksums = it->second;
@@ -185,6 +187,7 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
         }
         ChecksumStates.erase(it);
     }
+
     if (const auto build = IndexBuilds.find({rid, targetId}); build != IndexBuilds.end()) {
         for (const auto& assigned : build->second.GetAssignments()) {
             WriteTxIdToCommitBackoff.erase(assigned.GetWriteTxId());

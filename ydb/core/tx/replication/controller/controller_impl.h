@@ -34,7 +34,12 @@
 #include <util/generic/map.h>
 #include <util/stream/fwd.h>
 
+#include <memory>
 #include <optional>
+
+namespace Ydb::Replication {
+    class DescribeReplicationResult_Item_ChecksumStatus_Result;
+}
 
 namespace NKikimr::NReplication::NController {
 
@@ -321,7 +326,7 @@ private:
     void Handle(TEvents::TEvWakeup::TPtr& ev, const TActorContext& ctx);
     bool ObserveChecksum(const std::pair<ui64, ui64>& key, const NKikimrReplication::TSchemaChange& schema, NIceDb::TNiceDb& db, TInstant now);
     void SaveChecksumSnapshot(const std::pair<ui64, ui64>& key, TRowVersion snapshot,
-        Ydb::StatusIds::StatusCode status, NIceDb::TNiceDb& db, TInstant now);
+        Ydb::StatusIds_StatusCode status, NIceDb::TNiceDb& db, TInstant now);
     void UpdateChecksumAttempt(const std::pair<ui64, ui64>& key, TRowVersion version, NKikimrReplication::TCdcChecksumAttempt& attempt,
         NIceDb::TNiceDb& db, TInstant now);
     bool HasChecksumReads(const std::pair<ui64, ui64>& key) const;
@@ -400,11 +405,13 @@ private:
     THashMap<std::pair<ui64, ui64>, TActorId> SchemaChangeDstAlterers;
 
     struct TTargetChecksums {
-        using TResult = Ydb::Replication::DescribeReplicationResult::Item::ChecksumStatus::Result;
+        using TResult = Ydb::Replication::DescribeReplicationResult_Item_ChecksumStatus_Result;
         // Keep the newest attempt for replay detection and DescribeReplication.
         TMap<TRowVersion, NKikimrReplication::TCdcChecksumAttempt> Attempts;
-        TMap<TRowVersion, TResult> Results;
+        TMap<TRowVersion, std::unique_ptr<TResult>> Results;
 
+        ~TTargetChecksums();
+        TResult& MutableResult(TRowVersion version);
         void PruneResults(const std::pair<ui64, ui64>& key, NIceDb::TNiceDb& db);
         bool ShouldReleaseBarrier(const TSchemaBarrier& barrier) const;
     };
@@ -416,6 +423,7 @@ private:
     };
     THashMap<TActorId, TChecksumQuery> ChecksumQueries;
     bool ChecksumTimerScheduled = false;
+
     THashSet<ui64> DeferredAlters;
     THashSet<TWorkerId> BootQueue;
     THashSet<std::pair<TWorkerId, ui32>> StopQueue;

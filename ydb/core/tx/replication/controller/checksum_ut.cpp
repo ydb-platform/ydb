@@ -21,6 +21,8 @@
 #include <ydb/core/tx/tx_proxy/proxy.h>
 
 #include <ydb/library/testlib/helpers.h>
+#include <ydb/public/api/protos/draft/ydb_replication.pb.h>
+#include <ydb/public/api/protos/ydb_issue_message.pb.h>
 
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/testing/unittest/registar.h>
@@ -34,6 +36,30 @@ namespace NKikimr::NReplication::NController {
 
 Y_UNIT_TEST_SUITE(ChecksumBarrier) {
     using namespace NTestHelpers;
+
+    TFeatureFlags ChecksumFlags() {
+        TFeatureFlags flags;
+        flags.FeatureFlags.SetEnableChecksumTable(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationChecksumCheck(true);
+        return flags;
+    }
+
+    auto CreateChecksumSource(TTestEnv & env, TMaybe<ui32> partitions = Nothing()) {
+        CreateSourceTable(env, "source", partitions);
+        auto client = CreateTableClient(env);
+        auto session = CreateTableSession(env, client);
+        return std::pair(std::move(client), std::move(session));
+    }
+
+    void CreateSourceFeed(TTestEnv & env, NYdb::NTable::TSession & session, const TString& name = "feed",
+        NYdb::NTable::EChangefeedMode mode = NYdb::NTable::EChangefeedMode::Updates,
+        NYdb::NTable::EChangefeedFormat format = NYdb::NTable::EChangefeedFormat::Json) {
+        const auto settings = NYdb::NTable::TAlterTableSettings().AppendAddChangefeeds(NYdb::NTable::TChangefeedDescription(name, mode, format));
+        const auto result = env.RunCall([&] {
+            return session.AlterTable("/Root/source", settings).GetValueSync();
+        });
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    }
 
     bool ParseChecksumControl(const TString& body, NKikimrReplication::TSchemaChange& control) {
         const auto record = NService::TChangeRecordBuilder().WithBody(body).Build();
@@ -85,18 +111,10 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
     }
 
     Y_UNIT_TEST(PublishOnAnOrdinaryJsonFeed) {
-        TFeatureFlags flags;
-        flags.FeatureFlags.SetEnableChecksumTable(true);
-        flags.FeatureFlags.SetEnableAsyncReplicationChecksumCheck(true);
-        TEnv env(flags);
-        CreateSourceTable(env, "source");
-        auto client = CreateTableClient(env);
-        auto session = CreateTableSession(env, client);
+        TEnv env{ ChecksumFlags() };
+        auto [client, session] = CreateChecksumSource(env);
 
-        const auto altered = session.AlterTable("/Root/source", NYdb::NTable::TAlterTableSettings()
-            .AppendAddChangefeeds(NYdb::NTable::TChangefeedDescription("feed",
-                NYdb::NTable::EChangefeedMode::Updates, NYdb::NTable::EChangefeedFormat::Json))).GetValueSync();
-        UNIT_ASSERT_C(altered.IsSuccess(), altered.GetIssues().ToString());
+        CreateSourceFeed(env, session);
         const TString sql = "CHECKSUM TABLE source WITH (PUBLISH_TO_CHANGEFEEDS = ('feed'))";
         const auto denied = session.ExecuteDataQuery(sql, NYdb::NTable::TTxControl::BeginTx()).GetValueSync();
         UNIT_ASSERT_VALUES_EQUAL_C(denied.GetStatus(), NYdb::EStatus::BAD_REQUEST, denied.GetIssues().ToString());
@@ -112,27 +130,14 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
     }
 
     Y_UNIT_TEST(SelectsOnlyNamedChangefeeds) {
-        TEnv env(true, ERuntimeMode::Simulated);
+        TEnv env(ChecksumFlags(), true, ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
-        runtime.GetAppData().FeatureFlags.SetEnableChecksumTable(true);
-        runtime.GetAppData().FeatureFlags.SetEnableAsyncReplicationChecksumCheck(true);
         runtime.GetAppData().FeatureFlags.SetEnableChangefeedDebeziumJsonFormat(true);
-        CreateSourceTable(env, "source");
-        auto client = CreateTableClient(env);
-        auto session = CreateTableSession(env, client);
-        auto addFeed = [&](const TString& name, NYdb::NTable::EChangefeedFormat format) {
-            const auto created = env.RunCall([&] {
-                return session
-                    .AlterTable("/Root/source", NYdb::NTable::TAlterTableSettings().AppendAddChangefeeds(
-                                                    NYdb::NTable::TChangefeedDescription(name, NYdb::NTable::EChangefeedMode::NewImage, format)))
-                    .GetValueSync();
-            });
-            UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
-        };
+        auto [client, session] = CreateChecksumSource(env);
         for (const TString name : { "audit,EU", "orders", "untouched" }) {
-            addFeed(name, NYdb::NTable::EChangefeedFormat::Json);
+            CreateSourceFeed(env, session, name, NYdb::NTable::EChangefeedMode::NewImage);
         }
-        addFeed("debezium", NYdb::NTable::EChangefeedFormat::DebeziumJson);
+        CreateSourceFeed(env, session, "debezium", NYdb::NTable::EChangefeedMode::NewImage, NYdb::NTable::EChangefeedFormat::DebeziumJson);
 
         TVector<NKikimrTxUserProxy::TTransaction> proposals;
         auto observed = runtime.AddObserver<TEvTxUserProxy::TEvProposeTransaction>([&](TEvTxUserProxy::TEvProposeTransaction::TPtr& ev) {
@@ -244,20 +249,10 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
     }
 
     Y_UNIT_TEST(ResultIsDeliveredToEveryPartition) {
-        TEnv env(true, ERuntimeMode::Simulated);
+        TEnv env(ChecksumFlags(), true, ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
-        runtime.GetAppData().FeatureFlags.SetEnableChecksumTable(true);
-        runtime.GetAppData().FeatureFlags.SetEnableAsyncReplicationChecksumCheck(true);
-        CreateSourceTable(env, "source", 2);
-        auto client = CreateTableClient(env);
-        auto session = CreateTableSession(env, client);
-        const auto altered = env.RunCall([&] {
-            return session
-                .AlterTable("/Root/source", NYdb::NTable::TAlterTableSettings().AppendAddChangefeeds(NYdb::NTable::TChangefeedDescription(
-                                                "feed", NYdb::NTable::EChangefeedMode::Updates, NYdb::NTable::EChangefeedFormat::Json)))
-                .GetValueSync();
-        });
-        UNIT_ASSERT_C(altered.IsSuccess(), altered.GetIssues().ToString());
+        auto [client, session] = CreateChecksumSource(env, 2);
+        CreateSourceFeed(env, session);
 
         THashSet<TActorId> checkpointPartitions;
         THashSet<TActorId> resultPartitions;
@@ -363,19 +358,12 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
     }
 
     Y_UNIT_TEST(PublishToHashAndKeyRangeFeedsTogether) {
-        TEnv env(true, ERuntimeMode::Simulated);
+        TEnv env(ChecksumFlags(), true, ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
-        runtime.GetAppData().FeatureFlags.SetEnableChecksumTable(true);
-        runtime.GetAppData().FeatureFlags.SetEnableAsyncReplicationChecksumCheck(true);
         runtime.GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(true);
-        CreateSourceTable(env, "source", 2);
-        auto client = CreateTableClient(env);
-        auto session = CreateTableSession(env, client);
+        auto [client, session] = CreateChecksumSource(env, 2);
         CreateKeyRangeChecksumFeed(env, session);
-        const auto created = runtime.WaitFuture(
-            session.AlterTable("/Root/source", NYdb::NTable::TAlterTableSettings().AppendAddChangefeeds(NYdb::NTable::TChangefeedDescription(
-                                                   "audit", NYdb::NTable::EChangefeedMode::Updates, NYdb::NTable::EChangefeedFormat::Json))));
-        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+        CreateSourceFeed(env, session, "audit");
 
         TVector<NKikimrTxDataShard::TEvPublishChecksumResult> requests;
         auto sends = runtime.AddObserver<TEvPipeCache::TEvForward>([&](auto& ev) {
@@ -477,22 +465,12 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
     }
 
     void CheckResultRetryAfterLostReply(bool merge) {
-        TEnv env(true, ERuntimeMode::Simulated);
+        TEnv env(ChecksumFlags(), true, ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
         // Allow the explicit split before the first periodic shard stats report.
         SetSplitMergePartCountLimit(&runtime, -1);
-        runtime.GetAppData().FeatureFlags.SetEnableChecksumTable(true);
-        runtime.GetAppData().FeatureFlags.SetEnableAsyncReplicationChecksumCheck(true);
-        CreateSourceTable(env, "source");
-        auto client = CreateTableClient(env);
-        auto session = CreateTableSession(env, client);
-        const auto created = env.RunCall([&] {
-            return session
-                .AlterTable("/Root/source", NYdb::NTable::TAlterTableSettings().AppendAddChangefeeds(NYdb::NTable::TChangefeedDescription(
-                                                "feed", NYdb::NTable::EChangefeedMode::Updates, NYdb::NTable::EChangefeedFormat::Json)))
-                .GetValueSync();
-        });
-        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+        auto [client, session] = CreateChecksumSource(env);
+        CreateSourceFeed(env, session);
 
         THashSet<std::pair<TString, ui64>> terminalWrites;
         bool rowDelivered = false;
@@ -613,20 +591,10 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
     }
 
     Y_UNIT_TEST(FailureAfterCheckpointPublishesTerminalStatus) {
-        TEnv env(true, ERuntimeMode::Simulated);
+        TEnv env(ChecksumFlags(), true, ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
-        runtime.GetAppData().FeatureFlags.SetEnableChecksumTable(true);
-        runtime.GetAppData().FeatureFlags.SetEnableAsyncReplicationChecksumCheck(true);
-        CreateSourceTable(env, "source");
-        auto client = CreateTableClient(env);
-        auto session = CreateTableSession(env, client);
-        const auto altered = env.RunCall([&] {
-            return session
-                .AlterTable("/Root/source", NYdb::NTable::TAlterTableSettings().AppendAddChangefeeds(NYdb::NTable::TChangefeedDescription(
-                                                "feed", NYdb::NTable::EChangefeedMode::Updates, NYdb::NTable::EChangefeedFormat::Json)))
-                .GetValueSync();
-        });
-        UNIT_ASSERT_C(altered.IsSuccess(), altered.GetIssues().ToString());
+        auto [client, session] = CreateChecksumSource(env);
+        CreateSourceFeed(env, session);
 
         for (const bool cancel : { true, false }) {
             auto publishingSession = CreateTableSession(env, client);
@@ -688,21 +656,13 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
     }
 
     Y_UNIT_TEST(SchemaChangeAfterVerifiedScanPublishesOriginalResult) {
-        TEnv env(true, ERuntimeMode::Simulated);
+        TEnv env(ChecksumFlags(), true, ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
-        runtime.GetAppData().FeatureFlags.SetEnableChecksumTable(true);
-        runtime.GetAppData().FeatureFlags.SetEnableAsyncReplicationChecksumCheck(true);
-        CreateSourceTable(env, "source");
-        auto client = CreateTableClient(env);
-        auto session = CreateTableSession(env, client);
+        auto [client, session] = CreateChecksumSource(env);
         const auto write = runtime.WaitFuture(
             session.ExecuteDataQuery("UPSERT INTO source (key, value) VALUES (1u, 'before'u)", NYdb::NTable::TTxControl::BeginTx().CommitTx()));
         UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
-        const auto feed =
-            NYdb::NTable::TChangefeedDescription("feed", NYdb::NTable::EChangefeedMode::Updates, NYdb::NTable::EChangefeedFormat::Json);
-        const auto created =
-            runtime.WaitFuture(session.AlterTable("/Root/source", NYdb::NTable::TAlterTableSettings().AppendAddChangefeeds(feed)));
-        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+        CreateSourceFeed(env, session);
 
         auto ddlSession = CreateTableSession(env, client);
         TBlockEvents<TEvDataShard::TEvPublishChecksumResult> enqueue(runtime);
@@ -728,18 +688,10 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
     }
 
     Y_UNIT_TEST(CheckpointAcknowledgedAfterDeadlinePublishesTerminalTimeout) {
-        TEnv env(true, ERuntimeMode::Simulated);
+        TEnv env(ChecksumFlags(), true, ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
-        runtime.GetAppData().FeatureFlags.SetEnableChecksumTable(true);
-        runtime.GetAppData().FeatureFlags.SetEnableAsyncReplicationChecksumCheck(true);
-        CreateSourceTable(env, "source");
-        auto client = CreateTableClient(env);
-        auto session = CreateTableSession(env, client);
-        const auto feed =
-            NYdb::NTable::TChangefeedDescription("feed", NYdb::NTable::EChangefeedMode::Updates, NYdb::NTable::EChangefeedFormat::Json);
-        const auto created =
-            runtime.WaitFuture(session.AlterTable("/Root/source", NYdb::NTable::TAlterTableSettings().AppendAddChangefeeds(feed)));
-        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+        auto [client, session] = CreateChecksumSource(env);
+        CreateSourceFeed(env, session);
 
         TBlockEvents<TEvDataShard::TEvProposeTransactionResult> committed(runtime, [](const auto& ev) {
             return ev->Get()->GetTxKind() == NKikimrTxDataShard::TX_KIND_SNAPSHOT && ev->Get()->IsComplete();
@@ -785,20 +737,10 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
     }
 
     Y_UNIT_TEST(ScanTimeoutPublishesTerminalRecord) {
-        TEnv env(true, ERuntimeMode::Simulated);
+        TEnv env(ChecksumFlags(), true, ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
-        runtime.GetAppData().FeatureFlags.SetEnableChecksumTable(true);
-        runtime.GetAppData().FeatureFlags.SetEnableAsyncReplicationChecksumCheck(true);
-        CreateSourceTable(env, "source");
-        auto client = CreateTableClient(env);
-        auto session = CreateTableSession(env, client);
-        const auto created = env.RunCall([&] {
-            return session
-                .AlterTable("/Root/source", NYdb::NTable::TAlterTableSettings().AppendAddChangefeeds(NYdb::NTable::TChangefeedDescription(
-                                                "feed", NYdb::NTable::EChangefeedMode::Updates, NYdb::NTable::EChangefeedFormat::Json)))
-                .GetValueSync();
-        });
-        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+        auto [client, session] = CreateChecksumSource(env);
+        CreateSourceFeed(env, session);
 
         for (const bool scanTimesOutFirst : { true, false }) {
             const auto deadline = runtime.GetCurrentTime() + TDuration::Seconds(10);
@@ -893,15 +835,11 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
     }
 
     Y_UNIT_TEST_TWIN(KeyRangeResultDeliveryAcrossTopicSplit, ParentCommitted) {
-        TEnv env(true, ERuntimeMode::Simulated);
+        TEnv env(ChecksumFlags(), true, ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
         SetSplitMergePartCountLimit(&runtime, -1);
-        runtime.GetAppData().FeatureFlags.SetEnableChecksumTable(true);
-        runtime.GetAppData().FeatureFlags.SetEnableAsyncReplicationChecksumCheck(true);
         runtime.GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(true);
-        CreateSourceTable(env, "source");
-        auto client = CreateTableClient(env);
-        auto session = CreateTableSession(env, client);
+        auto [client, session] = CreateChecksumSource(env);
         CreateKeyRangeChecksumFeed(env, session);
         const TString path = "/Root/source/feed";
         const auto initialTopic = env.GetDescription(path + "/streamImpl").GetPathDescription().GetPersQueueGroup();
@@ -1018,9 +956,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
     }
 
     Y_UNIT_TEST(CheckpointAcrossTopicSplit) {
-        TFeatureFlags flags;
-        flags.FeatureFlags.SetEnableChecksumTable(true);
-        flags.FeatureFlags.SetEnableAsyncReplicationChecksumCheck(true);
+        auto flags = ChecksumFlags();
         flags.FeatureFlags.SetEnableTopicAutopartitioningForReplication(true);
         flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(false);
         TEnv env(flags, true, ERuntimeMode::Simulated);
@@ -1119,11 +1055,15 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         waitForMatch(after, 4);
     }
 
+    void ReportAndCompleteChecksum(
+        TTestEnv & env, ui64 controllerId, const TWorkerId& worker, const NKikimrReplication::TSchemaChange& control) {
+        env.SendAsync(controllerId, MakeSchemaChangeReport(worker, control));
+        env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
+        CompleteSchemaChange(env, controllerId, worker, control);
+    }
+
     Y_UNIT_TEST(SourceFailureReleasesCollectingCheckpoint) {
-        TFeatureFlags flags;
-        flags.FeatureFlags.SetEnableChecksumTable(true);
-        flags.FeatureFlags.SetEnableAsyncReplicationChecksumCheck(true);
-        TEnv env(flags);
+        TEnv env{ ChecksumFlags() };
         const auto info = StartReplication(env);
         const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
         const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
@@ -1150,10 +1090,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
     }
 
     Y_UNIT_TEST(RecoverPartiallyCollectedCheckpoint) {
-        TFeatureFlags flags;
-        flags.FeatureFlags.SetEnableChecksumTable(true);
-        flags.FeatureFlags.SetEnableAsyncReplicationChecksumCheck(true);
-        TEnv env(flags);
+        TEnv env{ ChecksumFlags() };
         const auto info = StartReplication(env);
         const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
         const auto first = TWorkerId::Parse(run->Get()->Record.GetWorker());
@@ -1176,9 +1113,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
             CompleteSchemaChange(env, info.ControllerId, worker, checkpoint);
         }
         for (const auto& worker : { first, second }) {
-            env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, result));
-            env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
-            CompleteSchemaChange(env, info.ControllerId, worker, result);
+            ReportAndCompleteChecksum(env, info.ControllerId, worker, result);
         }
         UNIT_ASSERT(WaitFor([&] {
             const auto description = DescribeReplication(env, info);
@@ -1213,13 +1148,9 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
         AttachWorkers(env, info.ControllerId, {worker});
         auto control = Checkpoint();
-        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, control));
-        env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
-        CompleteSchemaChange(env, info.ControllerId, worker, control);
+        ReportAndCompleteChecksum(env, info.ControllerId, worker, control);
         SetResult(control, Ydb::StatusIds::CANCELLED);
-        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, control));
-        env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
-        CompleteSchemaChange(env, info.ControllerId, worker, control);
+        ReportAndCompleteChecksum(env, info.ControllerId, worker, control);
         UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/replica1").GetPathDescription().GetTable().ColumnsSize(), 2);
         const auto described = DescribeReplication(env, info);
         UNIT_ASSERT(!described->Get()->Record.GetState().HasError());
@@ -1227,10 +1158,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
     }
 
     Y_UNIT_TEST_TWIN(RowEmptyComparison, matches) {
-        TFeatureFlags flags;
-        flags.FeatureFlags.SetEnableChecksumTable(true);
-        flags.FeatureFlags.SetEnableAsyncReplicationChecksumCheck(true);
-        TEnv env(flags, true, ERuntimeMode::Simulated);
+        TEnv env(ChecksumFlags(), true, ERuntimeMode::Simulated);
         const auto info = StartReplication(env);
         const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
         const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
@@ -1254,16 +1182,12 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         };
         expectCounters(0, 0, 0, 0);
         auto control = Checkpoint();
-        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, control));
-        env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
-        CompleteSchemaChange(env, info.ControllerId, worker, control);
+        ReportAndCompleteChecksum(env, info.ControllerId, worker, control);
         // A new attempt may reach the destination before an earlier result.
         // It owns the latest status, but must not hide a completed comparison.
         // Distinct checkpoints can share a plan step; the transaction ID is part of the identity.
         auto next = Checkpoint(100, 20);
-        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, next));
-        env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
-        CompleteSchemaChange(env, info.ControllerId, worker, next);
+        ReportAndCompleteChecksum(env, info.ControllerId, worker, next);
         expectCounters(2, 0, 0, 0);
         // Deliver the source result after workers are released. The local read
         // is free to finish on either side of this arrival.
@@ -1271,9 +1195,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         auto* digest = SetResult(result, Ydb::StatusIds::SUCCESS).MutableChecksum();
         digest->SetRowCount(matches ? 0 : 1);
         digest->SetHash("0000000000000000");
-        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, result));
-        env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
-        CompleteSchemaChange(env, info.ControllerId, worker, result);
+        ReportAndCompleteChecksum(env, info.ControllerId, worker, result);
         UNIT_ASSERT(WaitFor([&] {
             const auto description = DescribeReplication(env, info);
             const auto& status = description->Get()->Record.GetTargets(0).GetChecksumStatus();
@@ -1290,14 +1212,10 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         expectCounters(1, matches, !matches, 0);
         auto failure = next;
         SetResult(failure, Ydb::StatusIds::ABORTED);
-        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, failure));
-        env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
-        CompleteSchemaChange(env, info.ControllerId, worker, failure);
+        ReportAndCompleteChecksum(env, info.ControllerId, worker, failure);
         // Offset replay of the old result cannot replace a newer failure or
         // erase the last completed comparison.
-        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, result));
-        env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
-        CompleteSchemaChange(env, info.ControllerId, worker, result);
+        ReportAndCompleteChecksum(env, info.ControllerId, worker, result);
         const auto description = DescribeReplication(env, info);
         const auto& status = description->Get()->Record.GetTargets(0).GetChecksumStatus();
         UNIT_ASSERT_VALUES_EQUAL(status.status(), Ydb::StatusIds::ABORTED);
@@ -1320,10 +1238,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
     }
 
     void CheckHistoryRetention(TMaybe<ui32> configuredLimit) {
-        TFeatureFlags flags;
-        flags.FeatureFlags.SetEnableChecksumTable(true);
-        flags.FeatureFlags.SetEnableAsyncReplicationChecksumCheck(true);
-        TEnv env(flags, true, ERuntimeMode::Simulated);
+        TEnv env(ChecksumFlags(), true, ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
         auto& config = runtime.GetAppData().ReplicationConfig;
         UNIT_ASSERT_VALUES_EQUAL(config.GetChecksumHistoryLimit(), 10);
@@ -1363,9 +1278,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
             return checkpoints;
         };
         auto report = [&](const NKikimrReplication::TSchemaChange& control) {
-            env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, control));
-            runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
-            CompleteSchemaChange(env, info.ControllerId, worker, control);
+            ReportAndCompleteChecksum(env, info.ControllerId, worker, control);
         };
         const TVector<std::pair<TString, ui32>> algorithms = {
             {"CityHash64", 16}, {"CityHash128", 32}, {"Sha256", 64},
@@ -1493,9 +1406,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
     }
 
     void CheckCdcPublicationWithData(bool global, bool autoPartition = false) {
-        TFeatureFlags flags;
-        flags.FeatureFlags.SetEnableChecksumTable(true);
-        flags.FeatureFlags.SetEnableAsyncReplicationChecksumCheck(true);
+        auto flags = ChecksumFlags();
         flags.FeatureFlags.SetEnableTopicAutopartitioningForReplication(autoPartition);
         flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(false);
         TEnv env(flags);
@@ -1619,9 +1530,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
     }
 
     Y_UNIT_TEST(RowSyncIndexChecksums) {
-        TFeatureFlags flags;
-        flags.FeatureFlags.SetEnableChecksumTable(true);
-        flags.FeatureFlags.SetEnableAsyncReplicationChecksumCheck(true);
+        auto flags = ChecksumFlags();
         flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
         flags.FeatureFlags.SetEnableAccessToIndexImplTables(true);
         TEnv source(flags);

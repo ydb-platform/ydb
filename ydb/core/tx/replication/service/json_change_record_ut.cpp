@@ -12,6 +12,8 @@
 #include <ydb/core/tx/datashard/change_record_cdc_serializer.h>
 #include <ydb/library/aclib/user_context.h>
 #include <ydb/library/testlib/helpers.h>
+#include <ydb/public/api/protos/ydb_issue_message.pb.h>
+#include <ydb/public/api/protos/ydb_status_codes.pb.h>
 
 #include <contrib/libs/zstd/include/zstd.h>
 
@@ -34,16 +36,19 @@ using TFamily = NKikimrReplication::TSchemaChange::TFamily;
 namespace {
 
 NJson::TJsonValue SerializeChecksumRecord(TChangeRecord::EKind kind, const google::protobuf::Message& body) {
+    auto record = NDataShard::TChangeRecordBuilder(kind).WithOrder(1).WithBody(body.SerializeAsString()).Build();
     THolder<NDataShard::IChangeRecordSerializer> serializer(NDataShard::CreateChangeRecordSerializer({
         .StreamFormat = NKikimrSchemeOp::ECdcStreamFormatJson,
         .StreamMode = NKikimrSchemeOp::ECdcStreamModeUpdate,
     }));
-    auto record = NDataShard::TChangeRecordBuilder(kind).WithOrder(1).WithBody(body.SerializeAsString()).Build();
+
     NKikimrClient::TPersQueuePartitionRequest::TCmdWrite command;
     serializer->Serialize(command, *record);
     UNIT_ASSERT_VALUES_EQUAL(command.HasSchemaChange(), kind == TChangeRecord::EKind::CdcChecksumCheckpoint);
+
     NKikimrPQClient::TDataChunk chunk;
     UNIT_ASSERT(chunk.ParseFromString(command.HasSchemaChange() ? command.GetSchemaChange().GetData() : command.GetData()));
+
     NJson::TJsonValue json;
     UNIT_ASSERT(NJson::ReadJsonTree(chunk.GetData(), &json));
     return json;
@@ -680,8 +685,13 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
     }
 
     Y_UNIT_TEST(ChecksumFailureStatuses) {
-        for (const auto status : { Ydb::StatusIds::ABORTED, Ydb::StatusIds::CANCELLED, Ydb::StatusIds::TIMEOUT, Ydb::StatusIds::UNAVAILABLE,
-                 Ydb::StatusIds::PRECONDITION_FAILED }) {
+        for (const auto status : {
+            Ydb::StatusIds::ABORTED,
+            Ydb::StatusIds::CANCELLED,
+            Ydb::StatusIds::TIMEOUT,
+            Ydb::StatusIds::UNAVAILABLE,
+            Ydb::StatusIds::PRECONDITION_FAILED,
+        }) {
             NKikimrChangeExchange::TCdcChecksumResult control;
             control.MutableMeta()->SetSnapshotStep(Max<ui64>());
             control.MutableMeta()->SetSnapshotTxId(Max<ui64>());

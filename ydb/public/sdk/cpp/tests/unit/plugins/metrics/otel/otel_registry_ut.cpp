@@ -241,6 +241,27 @@ void ReregisteredSeriesSupersedesRetiringOne(sdkmetrics::AggregationTemporality 
     ExpectAssignmentGauges(f, {{"orders", 7}}, {}, false);
 }
 
+// The replacement of a retiring series is released, or omits, before any collection has observed the old series' 0.
+void ReplacementReportsPendingZero(sdkmetrics::AggregationTemporality temporality, bool releaseReplacement) {
+    auto f = MakeFixture(temporality);
+    const bool cumulative = temporality == sdkmetrics::AggregationTemporality::kCumulative;
+    auto* registry = dynamic_cast<IObservableGaugeRegistry*>(f.Registry.get());
+    UNIT_ASSERT(registry);
+    auto first = registry->ObservableGauge(PartitionSessionCountName, [] { return 5.0; }, {{"topic", "orders"}});
+    UNIT_ASSERT(first);
+    ExpectAssignmentGauges(f, {{"orders", 5}}, {}, false);
+
+    first.reset();
+    auto replacement = registry->ObservableGauge(PartitionSessionCountName,
+        []() -> std::optional<double> { return std::nullopt; }, {{"topic", "orders"}});
+    UNIT_ASSERT(replacement);
+    if (releaseReplacement) {
+        replacement.reset();
+    }
+    ExpectAssignmentGauges(f, {{"orders", 0}}, {}, false);
+    ExpectAssignmentGauges(f, cumulative ? TPoints{{"orders", 0}} : TPoints{}, {}, false);
+}
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(OtelRegistryCaching) {
@@ -423,6 +444,22 @@ Y_UNIT_TEST_SUITE(OtelObservableGauge) {
 
     Y_UNIT_TEST(ReregisteredSeriesSupersedesRetiringOneDelta) {
         ReregisteredSeriesSupersedesRetiringOne(sdkmetrics::AggregationTemporality::kDelta);
+    }
+
+    Y_UNIT_TEST(ReleasedReplacementReportsPendingZeroCumulative) {
+        ReplacementReportsPendingZero(sdkmetrics::AggregationTemporality::kCumulative, true);
+    }
+
+    Y_UNIT_TEST(ReleasedReplacementReportsPendingZeroDelta) {
+        ReplacementReportsPendingZero(sdkmetrics::AggregationTemporality::kDelta, true);
+    }
+
+    Y_UNIT_TEST(OmittingReplacementReportsPendingZeroCumulative) {
+        ReplacementReportsPendingZero(sdkmetrics::AggregationTemporality::kCumulative, false);
+    }
+
+    Y_UNIT_TEST(OmittingReplacementReportsPendingZeroDelta) {
+        ReplacementReportsPendingZero(sdkmetrics::AggregationTemporality::kDelta, false);
     }
 }
 

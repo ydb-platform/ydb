@@ -170,7 +170,7 @@ void ObserveGauge(metrics::ObserverResult result, void* opaque) noexcept {
 }
 
 // Observable gauge bookkeeping, shared by the registry and its handles so that a handle may outlive the registry.
-// Lock order: Lock_, then OTel; a state's Mutex is taken alone.
+// Lock order: Lock_, then OTel, then a state's Mutex.
 class TOtelObservableGauges : public std::enable_shared_from_this<TOtelObservableGauges> {
 public:
     explicit TOtelObservableGauges(nostd::shared_ptr<metrics::Meter> meter)
@@ -280,6 +280,11 @@ std::shared_ptr<IObservableGauge> TOtelObservableGauges::Register(const std::str
         [&](const auto& retiring) { return retiring->Key == state->Key; });
     if (superseded != Retiring_.end()) {
         (*superseded)->Instrument->RemoveCallback(&ObserveGauge, superseded->get());
+        {
+            // The replacement owes the 0 that the superseded series has not reported yet.
+            std::lock_guard supersededLock((*superseded)->Mutex);
+            state->LastObserved = (*superseded)->LastObserved;
+        }
         Retiring_.erase(superseded);
     }
     instrument->AddCallback(&ObserveGauge, state.get());

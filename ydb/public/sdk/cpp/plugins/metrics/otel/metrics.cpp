@@ -228,6 +228,7 @@ private:
             std::lock_guard lock(state->Mutex);
             return state->LastObserved != 0.0;
         });
+        // `observed` outlives the lock, so no state (and no user callback) is destroyed under it.
         std::lock_guard lock(Lock_);
         for (const auto& state : observed) {
             if (std::erase(Retiring_, state)) {
@@ -264,30 +265,39 @@ std::shared_ptr<IObservableGauge> TOtelObservableGauges::Register(const std::str
     const std::string& description, const std::string& unit)
 {
     Sweep();
-    std::lock_guard lock(Lock_);
-    auto& instrument = Instruments_[name + '\x1f' + description + '\x1f' + unit];
-    if (!instrument) {
-        instrument = Meter_->CreateDoubleObservableGauge(name, description, unit);
+    nostd::shared_ptr<metrics::ObservableInstrument> instrument;
+    {
+        std::lock_guard lock(Lock_);
+        auto& cached = Instruments_[name + '\x1f' + description + '\x1f' + unit];
+        if (!cached) {
+            cached = Meter_->CreateDoubleObservableGauge(name, description, unit);
+        }
+        instrument = cached;
     }
     // Only the SDK instrument guarantees that RemoveCallback waits for collection.
     if (!dynamic_cast<sdk::metrics::ObservableInstrument*>(instrument.get())) {
         return {};
     }
+    // A user callback may own the last handle of another gauge, whose release takes Lock_,
+    // so gauge states are created and destroyed outside it.
     auto state = std::make_shared<TObservableGaugeState>(instrument, MakeKey(name, labels), std::move(callback), labels);
     auto gauge = std::make_shared<TOtelObservableGauge>(shared_from_this(), state);
-    // The new callback supersedes a retiring series with the same name and labels.
-    const auto superseded = std::find_if(Retiring_.begin(), Retiring_.end(),
-        [&](const auto& retiring) { return retiring->Key == state->Key; });
-    if (superseded != Retiring_.end()) {
-        (*superseded)->Instrument->RemoveCallback(&ObserveGauge, superseded->get());
-        {
+    std::shared_ptr<TObservableGaugeState> superseded;
+    {
+        std::lock_guard lock(Lock_);
+        // The new callback supersedes a retiring series with the same name and labels.
+        const auto retiring = std::find_if(Retiring_.begin(), Retiring_.end(),
+            [&](const auto& candidate) { return candidate->Key == state->Key; });
+        if (retiring != Retiring_.end()) {
+            superseded = std::move(*retiring);
+            Retiring_.erase(retiring);
+            superseded->Instrument->RemoveCallback(&ObserveGauge, superseded.get());
             // The replacement owes the 0 that the superseded series has not reported yet.
-            std::lock_guard supersededLock((*superseded)->Mutex);
-            state->LastObserved = (*superseded)->LastObserved;
+            std::lock_guard supersededLock(superseded->Mutex);
+            state->LastObserved = superseded->LastObserved;
         }
-        Retiring_.erase(superseded);
+        instrument->AddCallback(&ObserveGauge, state.get());
     }
-    instrument->AddCallback(&ObserveGauge, state.get());
     return gauge;
 }
 

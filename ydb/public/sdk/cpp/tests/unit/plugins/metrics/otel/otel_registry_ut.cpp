@@ -461,6 +461,25 @@ Y_UNIT_TEST_SUITE(OtelObservableGauge) {
     Y_UNIT_TEST(OmittingReplacementReportsPendingZeroDelta) {
         ReplacementReportsPendingZero(sdkmetrics::AggregationTemporality::kDelta, false);
     }
+
+    Y_UNIT_TEST(SupersededCallbackReleasesTheGaugeItOwns) {
+        auto f = MakeFixture(sdkmetrics::AggregationTemporality::kDelta);
+        auto* registry = dynamic_cast<IObservableGaugeRegistry*>(f.Registry.get());
+        UNIT_ASSERT(registry);
+        auto owned = registry->ObservableGauge(PartitionSessionCountName, [] { return 1.0; }, {{"topic", "owned"}});
+        UNIT_ASSERT(owned);
+        auto owner = registry->ObservableGauge(PartitionSessionCountName,
+            [handle = std::move(owned)] { return handle ? 2.0 : 0.0; }, {{"topic", "owner"}});
+        UNIT_ASSERT(owner);
+        ExpectAssignmentGauges(f, {{"owned", 1}, {"owner", 2}}, {}, false);
+
+        // Superseding the retiring owner destroys its callback, which releases the owned gauge.
+        owner.reset();
+        auto replacement = registry->ObservableGauge(PartitionSessionCountName, [] { return 3.0; }, {{"topic", "owner"}});
+        UNIT_ASSERT(replacement);
+        ExpectAssignmentGauges(f, {{"owned", 0}, {"owner", 3}}, {}, false);
+        ExpectAssignmentGauges(f, {{"owner", 3}}, {}, false);
+    }
 }
 
 Y_UNIT_TEST_SUITE(OtelTopicReaderMetricsIntegration) {

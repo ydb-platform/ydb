@@ -116,8 +116,8 @@ struct TKqpCompileRequest {
         std::optional<TPreCboCacheEntry> SourceEntry;
         ui64 SourceConfigGeneration = 0;
         TQueryCacheEntryToken StaleEntry;
-        bool IsRecompile = false;
-        bool RecompileByUid = false;
+        bool IsRecompile = false;    // Internal recompiles do not count as client cache accesses.
+        bool RecompileByUid = false; // PG revalidation on a client compile request also requires the original UID.
         bool RevalidatePgCompatibility = false;
         bool HasExecutionSettingsOverride = false;
         bool EnablePreCboCache = false;

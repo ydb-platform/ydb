@@ -60,17 +60,16 @@ public:
         std::tie(Shards, TableId) = CreateShardedTable(Server, Writer, "/Root", "Table", TShardedTableOptions().Shards(shardCount));
     }
 
-    void WriteKeys(std::initializer_list<ui32> keys, bool erase = false) {
-        std::vector<TCell> cells;
-        for (ui32 key : keys) {
-            cells.push_back(TCell::Make(key));
-        }
-        Write(erase ? TWrite::TOperation::OPERATION_DELETE : TWrite::TOperation::OPERATION_UPSERT, {KeyColumn}, cells);
+    void InsertKeys(std::initializer_list<ui32> keys) {
+        WriteKeys(TWrite::TOperation::OPERATION_UPSERT, keys);
     }
 
-    void WriteValue(ui32 key, std::optional<ui32> value) {
-        Write(TWrite::TOperation::OPERATION_UPSERT, {KeyColumn, ValueColumn},
-            {TCell::Make(key), value ? TCell::Make(*value) : TCell()});
+    void DeleteKeys(std::initializer_list<ui32> keys) {
+        WriteKeys(TWrite::TOperation::OPERATION_DELETE, keys);
+    }
+
+    void UpsertRows(const TRows& rows) {
+        Write(TWrite::TOperation::OPERATION_UPSERT, {KeyColumn, ValueColumn}, EncodeRows(rows));
     }
 
     void BulkUpsert(const TRows& values) {
@@ -124,13 +123,8 @@ public:
     void StartVolatileWrite(ui64 txId, const TRows& values) {
         UNIT_ASSERT_VALUES_EQUAL(Shards.size(), 2u);
         auto prepare = [&](size_t partition, const TRows& rows) {
-            std::vector<TCell> cells;
-            for (const auto& [key, value] : rows) {
-                cells.push_back(TCell::Make(key));
-                cells.push_back(value ? TCell::Make(*value) : TCell());
-            }
             auto request = MakeWriteRequest(txId, TWrite::MODE_VOLATILE_PREPARE, TWrite::TOperation::OPERATION_UPSERT, TableId,
-                std::vector<ui32>{KeyColumn, ValueColumn}, cells);
+                std::vector<ui32>{KeyColumn, ValueColumn}, EncodeRows(rows));
             auto& locks = *request->Record.MutableLocks();
             locks.SetOp(NKikimrDataEvents::TKqpLocks::Commit);
             for (ui64 shard : Shards) {
@@ -197,7 +191,71 @@ public:
         UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), ui32(expected), result->Get()->Record.DebugString());
     }
 
-    void CheckRows(const TRows& expected) {
+    void Fill(std::initializer_list<ui32> keys, ui32 value) {
+        SendFill(keys, value);
+        WaitFill();
+    }
+
+    THolder<TBlockEvents<TUpload>> QueueFill(std::initializer_list<ui32> keys, ui32 value) {
+        auto queued = MakeHolder<TBlockEvents<TUpload>>(Runtime, [](const auto& event) {
+            return event->Get()->Record.HasFillIfUnset();
+        });
+        SendFill(keys, value);
+        Runtime.WaitFor("queued conditional upload", [&] { return !queued->empty(); }, TDuration::Seconds(10));
+        return queued;
+    }
+
+    void DeliverFill(TBlockEvents<TUpload>& queued) {
+        queued.Stop().Unblock();
+        WaitFill();
+    }
+
+    void RestartShard() {
+        RebootTablet(Runtime, Shards.front(), Writer);
+    }
+
+    TRowVersion TakeSnapshot() {
+        return CreateVolatileSnapshot(Server, {"/Root/Table"});
+    }
+
+    void PublishColumnForReads() {
+        // Model publication after all fills have finished so ordinary snapshot reads can see the column.
+        auto* shard = dynamic_cast<NDataShard::TDataShard*>(Runtime.FindActor(ResolveFirstShard()));
+        UNIT_ASSERT(shard);
+        const auto& table = *shard->GetUserTables().at(TableId.PathId.LocalPathId);
+        NKikimrSchemeOp::TTableDescription schema;
+        table.GetSchema(schema);
+        for (auto& column : *schema.MutableColumns()) {
+            if (column.GetId() == ValueColumn) {
+                column.SetIsBuildInProgress(false);
+                column.ClearBuildIndexId();
+            }
+        }
+        shard->SetUserTable(TableId.PathId, MakeIntrusive<NDataShard::TUserTable>(table, schema));
+    }
+
+    void ExpectSnapshotRows(const TRowVersion& snapshot, const TRows& expected) {
+        const auto tables = GetTables(Server, Shards.front()).first;
+        const auto& description = tables.at("Table").GetDescription();
+        auto request = GetBaseReadRequest(TableId, description, ++ReadId, NKikimrDataEvents::FORMAT_CELLVEC, snapshot);
+        AddFullRangeQuery(*request);
+        const auto response = SendRead(Server, Shards.front(), request.release(), Writer);
+        UNIT_ASSERT(response);
+        UNIT_ASSERT_VALUES_EQUAL_C(response->Record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS, response->Record.DebugString());
+        UNIT_ASSERT(response->Record.GetFinished());
+
+        TRows actual;
+        for (size_t i = 0; i < response->GetRowsCount(); ++i) {
+            const auto cells = response->GetCells(i);
+            UNIT_ASSERT_VALUES_EQUAL(cells.size(), 2u);
+            const auto key = cells[0].AsValue<ui32>();
+            const auto& value = cells[1];
+            actual[key] = value.IsNull() ? std::nullopt : std::optional(value.AsValue<ui32>());
+        }
+        UNIT_ASSERT_C(actual == expected, response->Record.DebugString());
+    }
+
+    void ExpectRows(const TRows& expected) {
         // Inspect the building column through the tablet's local MiniKQL test interface.
         auto request = MakeHolder<TEvTablet::TEvLocalMKQL>();
         request->Record.MutableProgram()->MutableProgram()->SetText(R"((
@@ -223,6 +281,25 @@ public:
     }
 
 private:
+    static std::vector<TCell> EncodeRows(const TRows& rows) {
+        std::vector<TCell> cells;
+        cells.reserve(rows.size() * 2);
+        for (const auto& [key, value] : rows) {
+            cells.push_back(TCell::Make(key));
+            cells.push_back(value ? TCell::Make(*value) : TCell());
+        }
+        return cells;
+    }
+
+    void WriteKeys(TWrite::TOperation::EOperationType op, std::initializer_list<ui32> keys) {
+        std::vector<TCell> cells;
+        cells.reserve(keys.size());
+        for (ui32 key : keys) {
+            cells.push_back(TCell::Make(key));
+        }
+        Write(op, {KeyColumn}, cells);
+    }
+
     void Write(TWrite::TOperation::EOperationType op, const std::vector<ui32>& columns, const std::vector<TCell>& cells) {
         auto request = MakeWriteRequest(std::nullopt, TWrite::MODE_IMMEDIATE, op, TableId, columns, cells);
         Runtime.SendToPipe(Shards.front(), Writer, request.release(), 0, GetPipeConfigWithRetries());
@@ -240,59 +317,71 @@ private:
     const TActorId Uploader;
     TTableId TableId;
     TVector<ui64> Shards;
+    ui64 ReadId = 0;
 };
 
 } // namespace
 
 Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
-    Y_UNIT_TEST(PreservesWritesAndDeletedRows) {
+    Y_UNIT_TEST(FillsUnsetCellsOfExistingRows) {
         TFillIfUnsetTest test;
-        test.WriteKeys({1, 2, 3, 4});
+        test.UpsertRows({{1, 11}, {2, std::nullopt}});
+        test.InsertKeys({3});
 
-        TBlockEvents<TUpload> fills(test.Runtime);
-        test.SendFill({1, 2, 3, 4, 5}, 100);
-        test.Runtime.WaitFor("queued conditional upload", [&] { return !fills.empty(); }, TDuration::Seconds(10));
-
-        test.WriteValue(1, 11);
-        test.WriteValue(2, std::nullopt);
-        test.WriteKeys({4}, true);
-        fills.Stop().Unblock();
-        test.WaitFill();
-
-        const TFillIfUnsetTest::TRows expected{{1, 11}, {2, std::nullopt}, {3, 100}};
-        test.CheckRows(expected);
-        test.SendFill({1, 2, 3, 4, 5}, 200);
-        test.WaitFill();
-        test.CheckRows(expected);
+        test.Fill({1, 2, 3, 4}, 100);
+        test.ExpectRows({{1, 11}, {2, std::nullopt}, {3, 100}});
     }
 
-    Y_UNIT_TEST_TWIN(PreservesBulkUpsertValues, UpsertIfExists) {
+    Y_UNIT_TEST(ReplayPreservesLaterWrites) {
         TFillIfUnsetTest test;
-        test.WriteKeys({1, 2, 3});
+        test.InsertKeys({1, 2, 3});
+        test.Fill({1, 2, 3}, 100);
+        test.ExpectRows({{1, 100}, {2, 100}, {3, 100}});
 
-        TBlockEvents<TUpload> fills(test.Runtime, [](const auto& event) {
-            return event->Get()->Record.HasFillIfUnset();
-        });
-        test.SendFill({1, 2, 3, 4}, 100);
-        test.Runtime.WaitFor("queued conditional upload", [&] { return !fills.empty(); }, TDuration::Seconds(10));
+        test.UpsertRows({{1, 11}, {2, std::nullopt}});
+        test.DeleteKeys({3});
 
-        const TFillIfUnsetTest::TRows values{{1, 11}, {2, std::nullopt}, {4, 44}};
-        TFillIfUnsetTest::TRows expected{{1, 11}, {2, std::nullopt}, {3, 100}};
-        if (UpsertIfExists) {
-            test.BulkUpsertIfExists(values);
-        } else {
-            test.BulkUpsert(values);
-            expected.emplace(4, 44);
-        }
-
-        fills.Stop().Unblock();
-        test.WaitFill();
-        test.CheckRows(expected);
+        test.Fill({1, 2, 3}, 200);
+        test.ExpectRows({{1, 11}, {2, std::nullopt}});
     }
 
-    Y_UNIT_TEST(PreservesPendingVolatileWrite) {
+    Y_UNIT_TEST(PreservesWritesWhileFillIsQueued) {
+        TFillIfUnsetTest test;
+        test.InsertKeys({1, 2, 3, 4});
+        auto queuedFill = test.QueueFill({1, 2, 3, 4}, 100);
+
+        test.UpsertRows({{1, 11}, {2, std::nullopt}});
+        test.DeleteKeys({4});
+
+        test.DeliverFill(*queuedFill);
+        test.ExpectRows({{1, 11}, {2, std::nullopt}, {3, 100}});
+    }
+
+    Y_UNIT_TEST(PreservesPublicBulkUpsertWhileFillIsQueued) {
+        TFillIfUnsetTest test;
+        test.InsertKeys({1, 2, 3});
+        auto queuedFill = test.QueueFill({1, 2, 3, 4}, 100);
+
+        test.BulkUpsert({{1, 11}, {2, std::nullopt}, {4, 44}});
+
+        test.DeliverFill(*queuedFill);
+        test.ExpectRows({{1, 11}, {2, std::nullopt}, {3, 100}, {4, 44}});
+    }
+
+    Y_UNIT_TEST(PreservesBulkUpsertIfExistsWhileFillIsQueued) {
+        TFillIfUnsetTest test;
+        test.InsertKeys({1, 2, 3});
+        auto queuedFill = test.QueueFill({1, 2, 3, 4}, 100);
+
+        test.BulkUpsertIfExists({{1, 11}, {2, std::nullopt}, {4, 44}});
+
+        test.DeliverFill(*queuedFill);
+        test.ExpectRows({{1, 11}, {2, std::nullopt}, {3, 100}});
+    }
+
+    Y_UNIT_TEST(PreservesWritesAfterVolatileCommit) {
         TFillIfUnsetTest test(2);
-        test.WriteKeys({1, 2, 3});
+        test.InsertKeys({1, 2, 3});
         const auto shardActor = test.ResolveFirstShard();
 
         constexpr ui64 txId = 1001;
@@ -313,28 +402,59 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
         readSets.Stop().Unblock();
         test.WaitVolatileWrite();
         test.WaitFill();
-        test.CheckRows({{1, 11}, {2, std::nullopt}, {3, 100}});
+        test.ExpectRows({{1, 11}, {2, std::nullopt}, {3, 100}});
+    }
+
+    Y_UNIT_TEST(PreservesSnapshotsBeforeAndAfterFill) {
+        TFillIfUnsetTest test;
+        test.UpsertRows({{1, 11}, {2, std::nullopt}});
+        test.InsertKeys({3});
+        const auto beforeFill = test.TakeSnapshot();
+
+        test.Fill({1, 2, 3}, 100);
+        const auto afterFill = test.TakeSnapshot();
+
+        test.UpsertRows({{3, std::nullopt}});
+        test.Fill({1, 2, 3}, 200);
+        test.ExpectRows({{1, 11}, {2, std::nullopt}, {3, std::nullopt}});
+
+        test.PublishColumnForReads();
+        test.ExpectSnapshotRows(beforeFill, {{1, 11}, {2, std::nullopt}, {3, std::nullopt}});
+        test.ExpectSnapshotRows(afterFill, {{1, 11}, {2, std::nullopt}, {3, 100}});
+    }
+
+    Y_UNIT_TEST(ReplayAfterShardRestartPreservesStoredValues) {
+        TFillIfUnsetTest test;
+        test.UpsertRows({{1, 11}, {2, std::nullopt}});
+        test.InsertKeys({3, 4});
+        test.Fill({1, 2, 3}, 100);
+
+        test.RestartShard();
+        test.ExpectRows({{1, 11}, {2, std::nullopt}, {3, 100}, {4, std::nullopt}});
+
+        test.Fill({1, 2, 3, 4}, 200);
+        test.ExpectRows({{1, 11}, {2, std::nullopt}, {3, 100}, {4, 200}});
     }
 
     Y_UNIT_TEST(RejectsStaleBuild) {
         TFillIfUnsetTest test;
-        test.WriteKeys({1});
+        test.InsertKeys({1});
         auto request = test.MakeFillRequest({1}, 100);
         auto& target = *request->Record.MutableFillIfUnset();
         target.SetBuildIndexId(target.GetBuildIndexId() + 1);
         test.SendFill(std::move(request));
         test.WaitFill(NKikimrTxDataShard::TError::SCHEME_CHANGED);
-        test.CheckRows({{1, std::nullopt}});
+        test.ExpectRows({{1, std::nullopt}});
     }
 
     Y_UNIT_TEST(RejectsEmptyFillIfUnset) {
         TFillIfUnsetTest test;
-        test.WriteValue(1, 11);
+        test.UpsertRows({{1, 11}});
         auto request = test.MakeFillRequest({1}, 100);
         request->Record.MutableFillIfUnset()->Clear();
         test.SendFill(std::move(request));
         test.WaitFill(NKikimrTxDataShard::TError::SCHEME_CHANGED);
-        test.CheckRows({{1, 11}});
+        test.ExpectRows({{1, 11}});
     }
 }
 

@@ -288,7 +288,7 @@ Y_UNIT_TEST_SUITE(ReplicationTransactions) {
         UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(assigned.GetBegin()), TRowVersion(10000, 0));
     }
 
-    Y_UNIT_TEST(ShouldNotReplyIntervalBeginWhenKeyRangeHeartbeatsAreDisabled) {
+    Y_UNIT_TEST(ShouldReplyIntervalBeginWhenKeyRangePartitioningIsDisabled) {
         // given
         TTransactionsEnv env;
 
@@ -299,7 +299,7 @@ Y_UNIT_TEST_SUITE(ReplicationTransactions) {
         // then
         const auto& assigned = result->Get()->Record.GetVersionTxIds(0);
         UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(assigned.GetVersion()), TRowVersion(20000, 0));
-        UNIT_ASSERT(!assigned.HasBegin());
+        UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(assigned.GetBegin()), TRowVersion(10000, 0));
     }
 
     Y_UNIT_TEST(ShouldReuseExtendedTxIdForItsFirstIntervalWhenEarlierTxIdIsCommitted) {

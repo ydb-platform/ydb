@@ -76,8 +76,15 @@ void AllowSingleTopicSplitUnderLightLoad(MainTestCase& testCase, const TString& 
                 .StabilizationWindow(TDuration::Seconds(5))
             .EndAlterAutoPartitioningSettings()
         .EndAlterTopicPartitioningSettings();
-    const auto result = testCase.TopicClient.AlterTopic(topicPath, settings).ExtractValueSync();
-    UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToOneLineString());
+    for (size_t attempt = 0; attempt < 60; ++attempt) {
+        const auto result = testCase.TopicClient.AlterTopic(topicPath, settings).ExtractValueSync();
+        if (result.GetStatus() != NYdb::EStatus::OVERLOADED) {
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToOneLineString());
+            return;
+        }
+        Sleep(TDuration::Seconds(1));
+    }
+    UNIT_FAIL("The changefeed topic stayed under operation");
 }
 
 }

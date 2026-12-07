@@ -35,23 +35,25 @@
 
 ### Метрики Reader {#topic-reader-metrics}
 
-Метрики с атрибутом `topic` публикуются отдельно для каждого читаемого топика. Остальные метрики описывают Reader целиком и публикуются без атрибута `topic`.
+Метрики с атрибутом `topic` публикуются отдельно для каждого читаемого топика. Остальные метрики описывают Reader целиком и публикуются без атрибута `topic`. В C# SDK метрики `commit_offset.lag.max` и `partition_session.count` описывают Reader целиком и публикуются без атрибута `topic`.
 
 | Имя | Тип | Единица | `topic` | Описание |
 |-----|-----|---------|---------|----------|
-| `ydb.topic.reader.received.messages` | Counter | `{message}` | Да | Количество сообщений, полученных SDK от сервера. |
+| `ydb.topic.reader.received.messages` | Counter | `{message}` | Да | Количество сообщений, принятых SDK для активных сессий партиций. |
 | `ydb.topic.reader.received.bytes` | Counter | `By` | Нет | Объём полученных ответов `ReadResponse` в байтах. |
 | `ydb.topic.reader.delivered.messages` | Counter | `{message}` | Да | Количество сообщений, отданных SDK коду приложения. |
 | `ydb.topic.reader.local_buffer.messages` | Gauge | `{message}` | Нет | Количество сообщений в буфере SDK, ещё не отданных приложению. |
-| `ydb.topic.reader.local_buffer.message_age.max` | Gauge | `s` | Нет | Возраст самого старого сообщения в буфере SDK, ещё не отданного приложению. Отсчитывается от момента получения сообщения, до декомпрессии. При пустом буфере равен `0`. |
+| `ydb.topic.reader.local_buffer.message_age.max` | Gauge | `s` | Нет | Возраст самых старых данных, удерживаемых в буфере SDK. Отсчитывается от момента получения данных, до декомпрессии. Особенности C# SDK описаны ниже. |
 | `ydb.topic.reader.message.processing.duration` | Histogram | `s` | Да | Время подготовки сообщения от получения SDK до готовности к выдаче приложению, включая очереди и декомпрессию. |
 | `ydb.topic.reader.compression.duration` | Histogram | `s` | Да | Длительность декомпрессии без ожидания в очереди. |
 | `ydb.topic.reader.credit_balance_bytes` | Gauge | `By` | Нет | Остаток объёма данных, который сервер может передать Reader без нового запроса от SDK. |
 | `ydb.topic.reader.session.errors` | Counter | `{error}` | Нет | Количество ошибок потоковой сессии чтения — с последующим переподключением или с окончательной остановкой Reader. |
 | `ydb.topic.reader.commit.queued` | Counter | `{message}` | Да | Количество сообщений в запросах commit, принятых SDK. |
 | `ydb.topic.reader.commit.acknowledged` | Counter | `{message}` | Да | Количество сообщений, commit которых подтвердил сервер. |
-| `ydb.topic.reader.commit_offset.lag.max` | Gauge | `{message}` | Да | Максимальный по партициям разрыв между запрошенным и подтверждённым сервером offset commit. |
-| `ydb.topic.reader.partition_session.count` | Gauge | `{session}` | Да | Текущее количество сессий партиций, открытых у Reader. |
+| `ydb.topic.reader.commit_offset.lag.max` | Gauge | `{message}` | Да в Java SDK; нет в C# SDK | Максимальный по партициям разрыв между запрошенным и подтверждённым сервером offset commit. |
+| `ydb.topic.reader.partition_session.count` | Gauge | `{session}` | Да в Java SDK; нет в C# SDK | Текущее количество сессий партиций, открытых у Reader. |
+
+В C# SDK `local_buffer.message_age.max` показывает возраст удерживаемого пакета сообщений. Значение может расти после выдачи последнего сообщения пакета, пока следующий вызов чтения не удалит пакет из внутреннего буфера. Оценивайте эту метрику вместе с `local_buffer.messages`.
 
 Метрики `message.processing.duration` и `compression.duration` публикуются только для сообщений, сжатых кодеком (`codec` не равен `RAW`). C# SDK эти метрики не публикует.
 
@@ -71,9 +73,9 @@ Writer пишет в один топик, поэтому все его метр�
 | `ydb.topic.writer.message.processing.duration` | Histogram | `s` | Время подготовки сообщения от приёма до готовности к отправке, включая очереди и сжатие. |
 | `ydb.topic.writer.compression.duration` | Histogram | `s` | Длительность сжатия без ожидания в очереди. |
 | `ydb.topic.writer.message.ack.duration` | Histogram | `s` | Время от первой отправки сообщения до подтверждения сервером. Повторные попытки и переподключения отсчёт не сбрасывают. |
-| `ydb.topic.writer.sending.oldest_age` | Gauge | `s` | Возраст самого старого принятого, но ещё не подтверждённого сервером сообщения. Если таких сообщений нет, равен `0`. |
+| `ydb.topic.writer.sending.oldest_age` | Gauge | `s` | Возраст самого старого сообщения в буфере ожидания подтверждений, отсчитываемый от приёма сообщения SDK. Сообщения, ожидающие подготовки или первой передачи в сессию записи, в эту метрику не входят. При пустом буфере ожидания подтверждений значение равно `0`. |
 
-Метрики `message.processing.duration` и `compression.duration` публикуются только при включённом сжатии (`codec` не равен `RAW`). C# SDK поддерживает запись только без сжатия и эти метрики не публикует. В C# SDK отсчёт `message.ack.duration` начинается с момента приёма сообщения в буфер отправки.
+В Java SDK метрика `compression.duration` публикуется только при включённом сжатии (`codec` не равен `RAW`), а `message.processing.duration` публикуется и для `RAW`. C# SDK поддерживает запись только без сжатия и эти метрики не публикует. В C# SDK отсчёт `message.ack.duration` начинается с момента приёма сообщения в буфер отправки.
 
 ## Атрибуты таблиц {#attributes}
 
@@ -384,6 +386,8 @@ Writer пишет в один топик, поэтому все его метр�
   Метрики топиков доступны начиная с версии 2.5.0 и включаются отдельно для каждого Reader и Writer: передайте `Meter` и имя в метод `withMeter(meter, name)` билдера `ReaderSettings` или `WriterSettings`. Имя обязательно, оно публикуется в атрибутах `reader.name` и `writer.name`. Следующий пример является фрагментом: добавьте импорты в начало исходного файла, а создание `Meter` и блок `try (TopicClient ...)` поместите внутрь блока `try` примера Java из раздела [Метрики таблиц](#integration-tables), где доступен `transport`. Вызов `meterProvider.close()` должен оставаться после работы со всеми клиентами.
 
   ```java
+  import java.util.concurrent.TimeUnit;
+
   import tech.ydb.core.metrics.Meter;
   import tech.ydb.core.metrics.OpenTelemetryMeter;
   import tech.ydb.topic.TopicClient;
@@ -408,9 +412,21 @@ Writer пишет в один топик, поэтому все его метр�
           .withMeter(meter, "orders-reader")
           .build());
 
-      // Используйте writer и reader
+      try {
+          writer.initAndWait();
+          reader.initAndWait();
+          // Используйте writer и reader
+      } finally {
+          try {
+              reader.shutdown();
+          } finally {
+              writer.shutdown(30, TimeUnit.SECONDS);
+          }
+      }
   }
   ```
+
+  Метод, в который помещён пример, должен обрабатывать исключения или содержать `throws Exception`.
 
   Reader и Writer без `withMeter(...)` метрики не публикуют. Метод `withMeter(...)` есть и у билдеров асинхронных клиентов: настройки передаются в `createAsyncReader` и `createAsyncWriter` так же.
 
@@ -480,6 +496,6 @@ Writer пишет в один топик, поэтому все его метр�
 | `buffer.used.bytes`, `buffer.limit.bytes` | Текущее значение | Заполненность проверяйте по отдельным Writer |
 | Гистограммы длительностей | Квантили и число измерений за интервал | Объединяйте бакеты; не усредняйте готовые перцентили |
 
-Гистограммы содержат только завершённые измерения: для зависших сообщений смотрите возраст (`local_buffer.message_age.max`, `sending.oldest_age`). Не вычитайте перцентили разных гистограмм друг из друга.
+Гистограммы содержат только завершённые измерения: для зависших сообщений смотрите возраст (`local_buffer.message_age.max`, `sending.oldest_age`). Нулевое значение `sending.oldest_age` не исключает задержку до первой отправки: дополнительно проверьте `buffer.used.bytes` и `session.errors`. Не вычитайте перцентили разных гистограмм друг из друга.
 
 Метрика `received.messages` публикуется по топикам, а `received.bytes` — для Reader целиком. Чтобы сравнить их, сначала просуммируйте `received.messages` по всем топикам одного Reader с одинаковыми `reader.name` и `consumer`.

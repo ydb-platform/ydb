@@ -106,6 +106,18 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
         }
     }
 
+    Y_UNIT_TEST(ColumnExpressionRejectsUnsupportedTextVersion) {
+        auto config = MakeIntrusive<TKikimrConfiguration>();
+        const TString query = AssembleDefaultQuery(TString("42"));
+        TExprContext ctx;
+        NKikimr::NKqp::TKqpTranslationSettingsBuilder settings(
+            EKikimrQueryType::Query, "/Root", query, config->GetYqlBindingsMode(), nullptr);
+        settings.SetFromConfig(*config);
+
+        UNIT_ASSERT(!CompileDefaultExpr(query, 2, "value", ctx, settings, {}));
+        UNIT_ASSERT_STRING_CONTAINS(ctx.IssueManager.GetIssues().ToString(), "unsupported expression text version 2");
+    }
+
     Y_UNIT_TEST(DefaultExpressionBatchCompilesInProjectionOrder) {
         auto config = MakeIntrusive<TKikimrConfiguration>();
         IModuleResolver::TPtr modules;
@@ -127,7 +139,7 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
             EKikimrQueryType::Query, "/Root", query, config->GetYqlBindingsMode(), nullptr);
         settings.SetFromConfig(*config);
 
-        auto lambdas = CompileDefaultExprs(query, columnNames, ctx, settings, modules);
+        auto lambdas = CompileDefaultExprs(query, 1, columnNames, ctx, settings, modules);
         UNIT_ASSERT_C(lambdas, ctx.IssueManager.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(lambdas->size(), expressions.size());
 
@@ -152,7 +164,7 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
             EKikimrQueryType::Query, "/Root", query, config->GetYqlBindingsMode(), nullptr);
         settings.SetFromConfig(*config);
 
-        auto lambdas = CompileDefaultExprs(query, columnNames, ctx, settings, modules);
+        auto lambdas = CompileDefaultExprs(query, 1, columnNames, ctx, settings, modules);
         UNIT_ASSERT_C(lambdas, ctx.IssueManager.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(lambdas->size(), 1);
         UNIT_ASSERT(!lambdas->front()->Tail().IsList());
@@ -179,7 +191,7 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
             EKikimrQueryType::Query, "/Root", query, config->GetYqlBindingsMode(), nullptr);
         settings.SetFromConfig(*config);
 
-        auto lambdas = CompileGeneratedExprs(query, columnNames, ctx, settings, modules);
+        auto lambdas = CompileGeneratedExprs(query, 1, columnNames, ctx, settings, modules);
         UNIT_ASSERT_C(lambdas, ctx.IssueManager.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(lambdas->size(), expressions.size());
 
@@ -206,7 +218,7 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
             EKikimrQueryType::Query, "/Root", query, config->GetYqlBindingsMode(), nullptr);
         settings.SetFromConfig(*config);
 
-        auto lambdas = CompileGeneratedExprs(query, columnNames, ctx, settings, modules);
+        auto lambdas = CompileGeneratedExprs(query, 1, columnNames, ctx, settings, modules);
         UNIT_ASSERT_C(lambdas, ctx.IssueManager.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(lambdas->size(), 1);
         UNIT_ASSERT(!lambdas->front()->Tail().IsList());
@@ -230,7 +242,7 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
         settings.SetFromConfig(*config);
 
         const TVector<TString> columnNames = {"only_one"};
-        UNIT_ASSERT(!CompileDefaultExprs(query, columnNames, ctx, settings, modules));
+        UNIT_ASSERT(!CompileDefaultExprs(query, 1, columnNames, ctx, settings, modules));
         UNIT_ASSERT_STRING_CONTAINS(
             ctx.IssueManager.GetIssues().ToString(),
             "Column expression batch expected 1 projection, but got 2");

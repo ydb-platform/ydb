@@ -58,6 +58,8 @@ void CheckDefaultExpression(const NKikimrScheme::TEvDescribeSchemeResult& descri
     UNIT_ASSERT(defaultExpression.GetStored());
     UNIT_ASSERT(defaultExpression.GetWritable());
     UNIT_ASSERT_VALUES_EQUAL(defaultExpression.GetExprText(), expectedExprText);
+    UNIT_ASSERT(defaultExpression.HasExprTextVersion());
+    UNIT_ASSERT_VALUES_EQUAL(defaultExpression.GetExprTextVersion(), 1u);
     UNIT_ASSERT_VALUES_EQUAL_C(defaultExpression.DependencyColumnNamesSize(), 0u,
         "a DEFAULT expression must not have dependencies: " << defaultExpression.ShortDebugString());
 }
@@ -173,6 +175,45 @@ Y_UNIT_TEST_SUITE(TSchemeShardDefaultExprTest) {
     Y_UNIT_TEST(AlterAddRejectsDefaultExpressionDependencies) {
         CheckMalformedDefaultExpression(ESchemaOperation::AddColumn, true, true,
             "DEFAULT expression column 'value' cannot have dependencies");
+    }
+
+    Y_UNIT_TEST(RejectsUnsupportedExpressionTextVersion) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        EnableDefaultFromExpression(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableGeneratedStored(true);
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"pb(
+            Name: "Invalid"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns {
+                Name: "value" Type: "Uint32"
+                DefaultFromExpression {
+                    ExprText: "key + 1u"
+                    ExprTextVersion: 2
+                    DependencyColumnNames: ["key"]
+                    Stored: true
+                }
+            }
+            KeyColumnNames: ["key"]
+        )pb", {{NKikimrScheme::StatusSchemeError, "Unsupported expression text version 2 for column 'value'"}});
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Invalid"), {NLs::PathNotExist});
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", TableWithDefaultExpr);
+        env.TestWaitNotification(runtime, txId);
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"pb(
+            Name: "Table"
+            Columns {
+                Name: "ts"
+                DefaultFromExpression {
+                    ExprText: "CurrentUtcTimestamp()"
+                    ExprTextVersion: 2
+                    Stored: true Writable: true
+                }
+            }
+        )pb", {{NKikimrScheme::StatusInvalidParameter, "Unsupported expression text version 2 for column 'ts'"}});
+        CheckDefaultExpression(DescribePath(runtime, "/MyRoot/Table"), "ts", "CurrentUtcTimestamp()");
     }
 
     Y_UNIT_TEST(CreateTableWithDefaultExpression) {
@@ -685,7 +726,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardDefaultExprTest) {
         }
     }
 
-    Y_UNIT_TEST(AlterExpressionDefaultPreservesSerialSequence) {
+    Y_UNIT_TEST(RejectedAlterPreservesSerialColumn) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         EnableDefaultFromExpression(runtime);
@@ -693,7 +734,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardDefaultExprTest) {
         TestCreateIndexedTable(runtime, ++txId, "/MyRoot", R"pb(
             TableDescription {
                 Name: "Table"
-                Columns { Name: "id" Type: "Uint64" DefaultFromSequence: "_serial_column_id" }
+                Columns { Name: "id" Type: "Uint64" NotNull: true DefaultFromSequence: "_serial_column_id" }
                 KeyColumnNames: ["id"]
             }
             SequenceDescription { Name: "_serial_column_id" MinValue: 1 }
@@ -706,10 +747,17 @@ Y_UNIT_TEST_SUITE(TSchemeShardDefaultExprTest) {
                 DefaultFromExpression { ExprText: "RandomNumber(1)" Stored: true Writable: true }
             }
         )pb", {{NKikimrScheme::StatusInvalidParameter, "Cannot alter serial column 'id'"}});
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"pb(
+            Name: "Table"
+            Columns { Name: "id" EmptyDefault: NULL_VALUE }
+            Columns { Name: "id" NotNull: false }
+            Columns { Name: "id" DefaultFromSequence: "_serial_column_id" }
+        )pb", {{NKikimrScheme::StatusInvalidParameter, "Cannot alter serial column 'id'"}});
 
         const auto describe = DescribePath(runtime, "/MyRoot/Table");
         const auto* column = FindColumn(describe, "id");
         UNIT_ASSERT(column && column->HasDefaultFromSequence());
+        UNIT_ASSERT(column->GetNotNull());
         UNIT_ASSERT_VALUES_EQUAL(column->GetDefaultFromSequence(), "_serial_column_id");
         TestLs(runtime, "/MyRoot/Table/_serial_column_id",
             TDescribeOptionsBuilder().SetShowPrivateTable(true), NLs::PathExist);

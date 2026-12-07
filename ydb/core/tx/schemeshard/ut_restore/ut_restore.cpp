@@ -1,3 +1,4 @@
+#include "index_backup_storage.h"
 #include "ut_helpers/ut_backup_restore_common.h"
 
 #include <ydb/public/api/protos/ydb_coordination.pb.h>
@@ -22,8 +23,10 @@
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/actors/wait_events.h>
 #include <ydb/core/testlib/audit_helpers/audit_helper.h>
+#include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/schemeshard/schemeshard_billing_helpers.h>
+#include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/schemeshard/schemeshard_private.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/test_with_reboots.h>
@@ -34,6 +37,7 @@
 #include <ydb/core/ydb_convert/topic_description.h>
 #include <ydb/library/aws_init/aws.h>
 #include <ydb/library/testlib/backup_test_enums/backup_test_enums.h>
+#include <ydb/library/testlib/helpers.h>
 #include <ydb/library/testlib/parquet_helpers/parquet_helpers.h>
 
 #include <parquet/file_reader.h>
@@ -44,6 +48,8 @@
 #include <yql/essentials/types/dynumber/dynumber.h>
 #include <yql/essentials/types/uuid/uuid.h>
 
+#include <library/cpp/json/json_reader.h>
+#include <library/cpp/json/json_writer.h>
 #include <library/cpp/streams/zstd/zstd.h>
 #include <library/cpp/string_utils/quote/quote.h>
 #include <library/cpp/testing/hook/hook.h>
@@ -575,6 +581,25 @@ namespace {
 
         runtime.SetObserverFunc(prevObserver);
     }
+
+void ConfigureIndexBackup(TTestActorRuntime& runtime, bool isFs, bool enableEncryptedExport = true) {
+    auto& flags = runtime.GetAppData().FeatureFlags;
+    flags.SetEnableFsBackups(isFs);
+    flags.SetEnableEncryptedExport(enableEncryptedExport);
+    flags.SetEnableExportFiltering(true);
+}
+
+auto ObserveIndexBuilds(TTestActorRuntime& runtime, TVector<TString>& builds) {
+    return runtime.AddObserver<TEvIndexBuilder::TEvCreateRequest>([&builds](const auto& ev) {
+        builds.push_back(ev->Get()->Record.GetSettings().index().name());
+    });
+}
+
+void CheckRestoredRows(TTestActorRuntime& runtime, const TString& restoredPath, const TString& suffix, ui32 rows) {
+    UNIT_ASSERT_VALUES_EQUAL_C(CountRows(runtime, restoredPath + suffix), rows, restoredPath + suffix);
+    UNIT_ASSERT_VALUES_EQUAL_C(ReadShards(runtime, TTestTxConfig::SchemeShard, "/MyRoot/Table" + suffix),
+        ReadShards(runtime, TTestTxConfig::SchemeShard, restoredPath + suffix), restoredPath + suffix);
+}
 
 } // anonymous
 
@@ -12406,6 +12431,424 @@ Y_UNIT_TEST_SUITE(TKesusImportTests) {
         })));
         t.AssertContents(MakeContents());
         TestDescribeResult(DescribePath(t.Runtime, "/MyRoot/RestoredTable"), {NLs::PathExist, NLs::IsTable});
+    }
+}
+
+namespace {
+
+struct TComplexIndexBackupOptions {
+    bool Prefixed = false;
+    bool ToggleCompactForExport = false;
+    bool LegacyWithoutIndexList = false;
+    bool ChangeLayoutBeforeCreate = false;
+};
+
+void ExportImportComplexIndex(bool isFs, NKikimrSchemeOp::EIndexType type, const TComplexIndexBackupOptions& options = {}) {
+    TBackupStorage storage(isFs, "");
+    TTestBasicRuntime runtime;
+    const bool isVector = type == NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree;
+    const bool compact = type == NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact
+        || type == NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance;
+    TTestEnv env(runtime, TTestEnvOptions().EnableIndexMaterialization(true).EnableCompactFulltextIndex(compact));
+    ConfigureIndexBackup(runtime, isFs);
+    ui64 txId = 100;
+
+    TestCreateTable(runtime, ++txId, "/MyRoot", Sprintf(R"(
+        Name: "Table"
+        Columns { Name: "key" Type: "%s" }
+        Columns { Name: "embedding" Type: "String" }
+        Columns { Name: "prefix" Type: "Uint32" }
+        Columns { Name: "value" Type: "String" }
+        KeyColumnNames: ["key"]
+    )", isVector ? "Uint32" : "Uint64"));
+    env.TestWaitNotification(runtime, txId);
+    TVector<TString> indexColumns;
+    const ui32 rowCount = isVector ? 200 : 4;
+    if (isVector) {
+        WriteVectorTableRows(runtime, TTestTxConfig::SchemeShard, ++txId, "/MyRoot/Table", 0, 0, rowCount);
+        indexColumns = options.Prefixed ? TVector<TString>{"prefix", "embedding"} : TVector<TString>{"embedding"};
+        TestBuildVectorIndex(runtime, ++txId, TTestTxConfig::SchemeShard,
+            "/MyRoot", "/MyRoot/Table", "index1", indexColumns);
+    } else {
+        for (ui64 row = 0; row < rowCount; ++row) {
+            const TString text = row % 2 ? "green apple" : "red apple and red car";
+            UploadRow(runtime, "/MyRoot/Table", 0, {1}, {4}, {TCell::Make(row)}, {TCell(text.data(), text.size())});
+        }
+        indexColumns = {"value"};
+        Ydb::Table::TableIndex index;
+        index.set_name("index1");
+        index.add_index_columns("value");
+        const bool relevance = type == NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance
+            || type == NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance;
+        auto* settings = relevance
+            ? index.mutable_global_fulltext_relevance_index()->mutable_fulltext_settings()
+            : index.mutable_global_fulltext_plain_index()->mutable_fulltext_settings();
+        auto* column = settings->add_columns();
+        column->set_column("value");
+        column->mutable_analyzers()->set_tokenizer(Ydb::Table::FulltextIndexSettings::WHITESPACE);
+        TestBuildIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", "/MyRoot/Table", index);
+    }
+    env.TestWaitNotification(runtime, txId);
+    const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", txId);
+    UNIT_ASSERT_VALUES_EQUAL(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE);
+
+    if (options.ToggleCompactForExport || options.ChangeLayoutBeforeCreate) {
+        for (const char* name : {"z_global", "zz_global"}) {
+            Ydb::Table::TableIndex global;
+            global.set_name(name);
+            global.add_index_columns("value");
+            global.mutable_global_index();
+            TestBuildIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", "/MyRoot/Table", global);
+            env.TestWaitNotification(runtime, txId);
+        }
+    }
+    if (options.ToggleCompactForExport) {
+        runtime.GetAppData().FeatureFlags.SetEnableCompactFulltextIndex(!compact);
+    }
+    TString sequenceSuffix;
+    if (compact) {
+        sequenceSuffix = TStringBuilder() << "/index1/" << NTableIndex::ImplTable << "/" << NTableIndex::NFulltext::GenSequence;
+    } else if (options.Prefixed) {
+        sequenceSuffix = TStringBuilder() << "/index1/" << NTableIndex::NKMeans::PrefixTable << "/" << NTableIndex::NKMeans::IdColumnSequence;
+    }
+    i64 lastAllocated = 0;
+    if (sequenceSuffix) {
+        const TString path = "/MyRoot/Table" + sequenceSuffix;
+        DoNextVal(runtime, path);
+        lastAllocated = DoNextVal(runtime, path);
+    }
+    TestExport(runtime, ++txId, "/MyRoot", storage.ExportRequest({{"/MyRoot/Table", "backup"}}, true, "zstd"));
+    env.TestWaitNotification(runtime, txId);
+    TestGetExport(runtime, txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+
+    if (options.ToggleCompactForExport) {
+        runtime.GetAppData().FeatureFlags.SetEnableCompactFulltextIndex(compact);
+    }
+    using TSettings = Ydb::Import::ImportFromS3Settings;
+    if (options.ChangeLayoutBeforeCreate) {
+        const TString dst = "/MyRoot/Restored";
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> create(runtime, [&](const auto& ev) {
+            const auto& rec = ev->Get()->Record;
+            return rec.TransactionSize() && rec.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateIndexedTable;
+        });
+        TVector<TString> rebuilt;
+        auto observer = ObserveIndexBuilds(runtime, rebuilt);
+        TestImport(runtime, ++txId, "/MyRoot", storage.ImportRequest(TSettings::INDEX_POPULATION_MODE_AUTO, {dst}));
+        runtime.WaitFor("validated index layout, before table creation", [&] { return !create.empty(); });
+        create.Stop().clear();
+        runtime.GetAppData().FeatureFlags.SetEnableCompactFulltextIndex(!compact);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        env.TestWaitNotification(runtime, txId);
+        const auto result = TestGetImport(runtime, txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_C(result.GetResponse().GetEntry().GetIssues().empty(), result.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(rebuilt, TVector<TString>{"index1"});
+        TestDescribeResult(DescribePrivatePath(runtime, dst + "/index1"), {
+            NLs::IndexState(NKikimrSchemeOp::EIndexStateReady),
+            NLs::IndexType(compact ? NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance
+                : NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance),
+        });
+        CheckRestoredRows(runtime, dst, "", rowCount);
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, dst + "/index1/indexImplDocsTable"), rowCount);
+        CheckRestoredRows(runtime, dst, "/z_global/indexImplTable", rowCount);
+        return;
+    }
+    const auto restore = [&](const TString& restoredPath, TSettings::IndexPopulationMode mode) {
+        TestImport(runtime, ++txId, "/MyRoot", storage.ImportRequest(mode, {restoredPath}));
+        env.TestWaitNotification(runtime, txId);
+    };
+    if (options.LegacyWithoutIndexList) {
+        storage.RemoveIndexListFromPlaintextMetadata();
+        // The running SchemeShard still creates compact indexes. The getter must use the source
+        // layout even when the runtime flag has changed since the SchemeShard started.
+        runtime.GetAppData().FeatureFlags.SetEnableCompactFulltextIndex(false);
+    }
+    const auto implTables = NTableIndex::GetImplTables(type, indexColumns);
+    for (const bool directImport : {false, true}) {
+        runtime.GetAppData().FeatureFlags.SetEnableDataShardDirectPartImport(directImport);
+        const TString restoredPath = directImport ? "/MyRoot/RestoredDirect" : "/MyRoot/Restored";
+        ui32 indexBuilds = 0;
+        auto observer = runtime.AddObserver<TEvIndexBuilder::TEvCreateRequest>(
+            [&](auto&) { ++indexBuilds; });
+        restore(restoredPath, TSettings::INDEX_POPULATION_MODE_IMPORT);
+        TestGetImport(runtime, txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(indexBuilds, 0);
+        CheckRestoredRows(runtime, restoredPath, "", rowCount);
+        TestDescribeResult(DescribePrivatePath(runtime, restoredPath + "/index1"), {
+            NLs::PathExist,
+            NLs::IndexType(type),
+            NLs::IndexState(NKikimrSchemeOp::EIndexStateReady),
+        });
+        for (const auto& implTable : implTables) {
+            const TString suffix = TStringBuilder() << "/index1/" << implTable;
+            // Compare the actual non-empty implementation tables:
+            // a rebuilt or silently skipped index must not pass as restored.
+            UNIT_ASSERT_C(CountRows(runtime, "/MyRoot/Table" + suffix) > 0, suffix);
+            UNIT_ASSERT_VALUES_EQUAL(ReadShards(runtime, TTestTxConfig::SchemeShard, "/MyRoot/Table" + suffix),
+                ReadShards(runtime, TTestTxConfig::SchemeShard, restoredPath + suffix));
+        }
+        if (sequenceSuffix) {
+            const i64 next = DoNextVal(runtime, restoredPath + sequenceSuffix);
+            UNIT_ASSERT_C(compact ? next < lastAllocated : next > lastAllocated,
+                sequenceSuffix << " reused a value after restore: last=" << lastAllocated << " next=" << next);
+        }
+    }
+
+    if (options.LegacyWithoutIndexList) {
+        const TString path = "backup/index1/indexImplTable/scheme.pb";
+        Ydb::Table::CreateTableRequest scheme;
+        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(storage.Read(path), &scheme));
+        for (auto& column : *scheme.mutable_columns()) {
+            if (column.has_from_sequence()) {
+                UNIT_ASSERT(column.from_sequence().has_set_val());
+                column.mutable_from_sequence()->clear_set_val();
+            }
+        }
+        TString contents;
+        UNIT_ASSERT(google::protobuf::TextFormat::PrintToString(scheme, &contents));
+        storage.Write(path, contents);
+        storage.Write(NBackup::ChecksumKey(path), NBackup::ComputeChecksum(contents));
+
+        TVector<TString> builds;
+        auto observer = ObserveIndexBuilds(runtime, builds);
+        restore("/MyRoot/WithoutSequencePosition", TSettings::INDEX_POPULATION_MODE_AUTO);
+        TestGetImport(runtime, txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(builds, TVector<TString>{"index1"});
+    }
+
+    if (options.ToggleCompactForExport) {
+        runtime.GetAppData().FeatureFlags.SetEnableCompactFulltextIndex(!compact);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        TVector<TString> builds;
+        auto observer = ObserveIndexBuilds(runtime, builds);
+        restore("/MyRoot/OtherLayout", TSettings::INDEX_POPULATION_MODE_AUTO);
+        TestGetImport(runtime, txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(builds, TVector<TString>{"index1"});
+        UNIT_ASSERT_VALUES_EQUAL(ReadShards(runtime, TTestTxConfig::SchemeShard, "/MyRoot/Table"),
+            ReadShards(runtime, TTestTxConfig::SchemeShard, "/MyRoot/OtherLayout"));
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/OtherLayout/index1"), {
+            NLs::IndexType(compact ? NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance
+                : NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance),
+            NLs::IndexState(NKikimrSchemeOp::EIndexStateReady),
+        });
+        runtime.GetAppData().FeatureFlags.SetEnableCompactFulltextIndex(compact);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+    }
+
+    if (options.ToggleCompactForExport) {
+        // A legacy DataShard uses the runtime flag to list either one extra table or one too few.
+        storage.EditTableMetadata([&](NJson::TJsonValue& metadata) {
+            auto& indexes = metadata["indexes"].GetArraySafe();
+            const TString dictPrefix = "index1/indexImplDictTable";
+            if (compact) {
+                NJson::TJsonValue dict;
+                dict["impl_table_prefix"] = dictPrefix;
+                dict["export_prefix"] = dictPrefix;
+                indexes.insert(indexes.begin(), std::move(dict));
+            } else {
+                const auto dict = FindIf(indexes, [&](const auto& entry) { return entry["impl_table_prefix"].GetString() == dictPrefix; });
+                UNIT_ASSERT(dict != indexes.end());
+                indexes.erase(dict);
+            }
+        });
+
+        const auto checkRejected = [&](const TString& dst, const TString& issue) {
+            restore(dst, TSettings::INDEX_POPULATION_MODE_IMPORT);
+            const auto result = TestGetImport(runtime, txId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+            UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(result.GetResponse().GetEntry().GetIssues()), issue);
+        };
+        const auto checkRestored = [&](const TString& dst, TSettings::IndexPopulationMode mode, const TVector<TString>& expectedBuilds) {
+            TVector<TString> builds;
+            auto observer = ObserveIndexBuilds(runtime, builds);
+            restore(dst, mode);
+            TestGetImport(runtime, txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+            Sort(builds);
+            UNIT_ASSERT_VALUES_EQUAL(builds, expectedBuilds);
+            CheckRestoredRows(runtime, dst, "/z_global/indexImplTable", rowCount);
+            CheckRestoredRows(runtime, dst, "/zz_global/indexImplTable", rowCount);
+            for (const auto& impl : implTables) {
+                const TString suffix = TStringBuilder() << "/index1/" << impl;
+                UNIT_ASSERT_VALUES_EQUAL(ReadShards(runtime, TTestTxConfig::SchemeShard, "/MyRoot/Table" + suffix),
+                    ReadShards(runtime, TTestTxConfig::SchemeShard, dst + suffix));
+            }
+        };
+
+        checkRejected("/MyRoot/Incomplete", "index1/indexImplDictTable");
+        checkRestored("/MyRoot/Rebuilt", TSettings::INDEX_POPULATION_MODE_AUTO, {"index1"});
+    }
+}
+
+} // namespace
+
+Y_UNIT_TEST_SUITE(TMaterializedIndexLayoutTests) {
+    Y_UNIT_TEST_FLAG(ImportWithoutIndexData, IsFs) {
+        TBackupStorage storage(IsFs, "");
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableIndexMaterialization(true));
+        ConfigureIndexBackup(runtime, IsFs);
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "value" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+        for (ui32 row = 1; row <= 3; ++row) {
+            const TString value = Sprintf("value%u", row);
+            UploadRow(runtime, "/MyRoot/Table", 0, {1}, {2}, {TCell::Make(row)}, {TCell(value.data(), value.size())});
+        }
+        Ydb::Table::TableIndex index;
+        index.set_name("by_value");
+        index.add_index_columns("value");
+        index.mutable_global_index();
+        TestBuildIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", "/MyRoot/Table", index);
+        env.TestWaitNotification(runtime, txId);
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, "/MyRoot/Table/by_value/indexImplTable"), 3);
+
+        TestExport(runtime, ++txId, "/MyRoot", storage.ExportRequest({{"/MyRoot/Table", "backup"}}, false));
+        env.TestWaitNotification(runtime, txId);
+        TestGetExport(runtime, txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+
+        using TSettings = Ydb::Import::ImportFromS3Settings;
+        for (const auto mode : {TSettings::INDEX_POPULATION_MODE_IMPORT,
+                TSettings::INDEX_POPULATION_MODE_AUTO, TSettings::INDEX_POPULATION_MODE_BUILD}) {
+            const TString restoredPath = TStringBuilder() << "/MyRoot/Restored" << static_cast<int>(mode);
+            ui32 indexBuilds = 0;
+            auto observer = runtime.AddObserver<TEvIndexBuilder::TEvCreateRequest>([&](auto&) { ++indexBuilds; });
+            TestImport(runtime, ++txId, "/MyRoot", storage.ImportRequest(mode, {restoredPath}));
+            env.TestWaitNotification(runtime, txId);
+            if (mode == TSettings::INDEX_POPULATION_MODE_IMPORT) {
+                const auto result = TestGetImport(runtime, txId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+                const TString issues = NYql::IssuesFromMessageAsString(result.GetResponse().GetEntry().GetIssues());
+                UNIT_ASSERT_STRING_CONTAINS(issues, "materialized index data is missing from the backup");
+                UNIT_ASSERT_STRING_CONTAINS(issues, "IMPORT mode requires exported index data");
+                UNIT_ASSERT_STRING_CONTAINS(issues, "BUILD or AUTO");
+                UNIT_ASSERT_STRING_CONTAINS(issues, "include_index_data=true");
+                UNIT_ASSERT_STRING_CONTAINS(issues, "scheme.pb");
+                UNIT_ASSERT_VALUES_EQUAL(indexBuilds, 0);
+                continue;
+            }
+            TestGetImport(runtime, txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(indexBuilds, 1);
+            for (const TString suffix : {"", "/by_value/indexImplTable"}) {
+                CheckRestoredRows(runtime, restoredPath, suffix, 3);
+            }
+        }
+    }
+
+    Y_UNIT_TEST_FLAG(ExportHnswDefinitionAndGlobalIndexData, IsFs) {
+        TBackupStorage storage(IsFs, "");
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableIndexMaterialization(true));
+        ConfigureIndexBackup(runtime, IsFs);
+        auto& flags = runtime.GetAppData().FeatureFlags;
+        flags.SetEnableHnswIndex(true);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        ui64 txId = 100;
+        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", R"(
+            TableDescription {
+                Name: "Table"
+                Columns { Name: "key" Type: "Uint64" }
+                Columns { Name: "embedding" Type: "String" }
+                KeyColumnNames: ["key"]
+            }
+            IndexDescription {
+                Name: "hnsw_idx" Type: EIndexTypeGlobalHnsw KeyColumnNames: ["key", "embedding"]
+                HnswIndexDescription { Settings {
+                    settings { metric: DISTANCE_COSINE vector_type: VECTOR_TYPE_UINT8 vector_dimension: 2 m: 24 }
+                    clusters: 1 levels: 1
+                } }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const ui64 key = 42;
+        const char embedding[] = {1, 2, Ydb::Table::VectorIndexSettings::VECTOR_TYPE_UINT8};
+        UploadRow(runtime, "/MyRoot/Table", 0, {1}, {2}, {TCell::Make(key)}, {TCell(embedding, sizeof(embedding))});
+        Ydb::Table::TableIndex global;
+        global.set_name("z_global");
+        global.add_index_columns("embedding");
+        global.mutable_global_index();
+        TestBuildIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", "/MyRoot/Table", global);
+        env.TestWaitNotification(runtime, txId);
+
+        // An existing ready index can still be copied after HNSW creation is disabled.
+        flags.SetEnableHnswIndex(false);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+
+        TVector<TString> backedUpTables;
+        auto observer = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](const auto& ev) {
+            for (const auto& tx : ev->Get()->Record.GetTransaction()) {
+                if (tx.HasBackup()) {
+                    backedUpTables.push_back(tx.GetBackup().GetTableName());
+                }
+            }
+        });
+        TestExport(runtime, ++txId, "/MyRoot", storage.ExportRequest({{"/MyRoot/Table", "backup"}}));
+        env.TestWaitNotification(runtime, txId);
+        TestGetExport(runtime, txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        Sort(backedUpTables);
+        UNIT_ASSERT_VALUES_EQUAL(backedUpTables, (TVector<TString>{"0", "indexImplTable"}));
+
+        Ydb::Table::CreateTableRequest scheme;
+        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(storage.ReadBackupFile("backup/scheme.pb"), &scheme));
+        UNIT_ASSERT_VALUES_EQUAL(scheme.indexes_size(), 2);
+        const auto hnsw = FindIf(scheme.indexes(), [](const auto& index) { return index.has_global_hnsw_index(); });
+        UNIT_ASSERT(hnsw != scheme.indexes().end());
+        UNIT_ASSERT_VALUES_EQUAL(hnsw->name(), "hnsw_idx");
+        UNIT_ASSERT_VALUES_EQUAL(hnsw->index_columns_size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(hnsw->global_hnsw_index().vector_settings().settings().vector_dimension(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(hnsw->global_hnsw_index().vector_settings().settings().m(), 24);
+        UNIT_ASSERT(hnsw->global_hnsw_index().has_prefix_table_settings());
+
+        const auto metadata = NBackup::TMetadata::Deserialize(storage.ReadBackupFile("backup/metadata.json"));
+        UNIT_ASSERT(metadata.GetIndexes());
+        UNIT_ASSERT_VALUES_EQUAL(metadata.GetIndexes()->size(), 1);
+        const auto& index = metadata.GetIndexes()->front();
+        UNIT_ASSERT_VALUES_EQUAL(index.ImplTablePrefix, "z_global/indexImplTable");
+        UNIT_ASSERT_VALUES_EQUAL(index.ExportPrefix, "z_global/indexImplTable");
+        UNIT_ASSERT_STRING_CONTAINS(storage.ReadBackupFile("backup/" + index.ExportPrefix + "/data_00.csv"), "42");
+
+        if (IsFs) {
+            // Older plaintext backups have no list of impl tables.
+            storage.RemoveIndexListFromPlaintextMetadata();
+        }
+        TVector<TString> builds;
+        auto buildObserver = ObserveIndexBuilds(runtime, builds);
+        TestImport(runtime, ++txId, "/MyRoot", storage.ImportRequest(
+            Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_AUTO, {"/MyRoot/Restored"}));
+        env.TestWaitNotification(runtime, txId);
+        const auto result = TestGetImport(runtime, txId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(result.GetResponse().GetEntry().GetIssues()),
+            "HNSW index support is disabled (EnableHnswIndex)");
+        UNIT_ASSERT_VALUES_EQUAL(builds, (TVector<TString>{"hnsw_idx"}));
+    }
+
+    Y_UNIT_TEST_QUAD(VectorIndex, IsFs, Prefixed) {
+        ExportImportComplexIndex(IsFs, NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree, {.Prefixed = Prefixed});
+    }
+
+    Y_UNIT_TEST_FLAG(FulltextLayoutChangedBeforeImportCreate, Compact) {
+        ExportImportComplexIndex(true, Compact ? NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance
+            : NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance, {.ChangeLayoutBeforeCreate = true});
+    }
+
+    Y_UNIT_TEST(LegacyPlaintextCompactRelevanceUsesSourceLayout) {
+        ExportImportComplexIndex(true, NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance,
+            {.LegacyWithoutIndexList = true});
+    }
+
+    Y_UNIT_TEST(PlaintextMissingFulltextDictionaryPreservesOtherIndex) {
+        ExportImportComplexIndex(true, NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance,
+            {.ToggleCompactForExport = true});
+    }
+
+    Y_UNIT_TEST_QUAD(FulltextIndex, Compact, Relevance) {
+        const auto type = Compact
+            ? (Relevance ? NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance : NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact)
+            : (Relevance ? NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance : NKikimrSchemeOp::EIndexTypeGlobalFulltextPlain);
+        ExportImportComplexIndex(false, type);
     }
 }
 

@@ -7,6 +7,7 @@
 #include <ydb/core/backup/common/checksum.h>
 #include <ydb/core/backup/common/encryption.h>
 #include <ydb/core/backup/common/fields_wrappers.h>
+#include <ydb/core/backup/common/index_metadata_scheme.h>
 #include <ydb/core/backup/common/metadata.h>
 #include <ydb/core/backup/common/omit_backup.h>
 #include <ydb/core/backup/regexp/regexp.h>
@@ -544,11 +545,25 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         );
 
         const bool canSkip = IndexPopulationMode != Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_IMPORT;
-        if (canSkip && NoObjectFound(result.GetError().GetErrorType())) {
+        auto skipIndex = [&]() {
             Y_ABORT_UNLESS(ItemIdx < ImportInfo->Items.size());
             auto& item = ImportInfo->Items.at(ItemIdx);
-            item.MaterializedIndexes.clear();
-            return StartDownloadingChangefeeds();
+            const TString name(TStringBuf(IndexImplTablePrefixes.at(IndexCheckedMaterializedIndexImplTable).ImplTablePrefix).Before('/'));
+            IndexesToRebuild.insert(name);
+            EraseIf(item.MaterializedIndexes, [&](const auto& entry) {
+                return TStringBuf(entry.first.ImplTablePrefix).Before('/') == name;
+            });
+            DownloadMaterializedIndexes();
+        };
+
+        if (NoObjectFound(result.GetError().GetErrorType())) {
+            if (canSkip) {
+                return skipIndex();
+            }
+            return Reply(Ydb::StatusIds::BAD_REQUEST,
+                TStringBuilder() << CurrentMaterializedIndexSchemeKey()
+                    << ": materialized index data is missing from the backup. IMPORT mode requires exported index data. "
+                    << "Use BUILD or AUTO to rebuild indexes from table data, or export with include_index_data=true");
         } else if (!CheckResult(result, "HeadObject")) {
             return;
         }
@@ -1133,65 +1148,40 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         IndexCheckedMaterializedIndexImplTable = 0;
         item.MaterializedIndexes.clear();
 
-        // Older backups may contain async index data inconsistent with the base table.
-        // Leave these indexes out of the materialized items so import builds them instead.
-        AsyncIndexes.clear();
-        if (item.Table) {
-            for (const auto& index : item.Table->indexes()) {
-                if (index.has_global_async_index()) {
-                    AsyncIndexes.insert(index.name());
-                }
+        const auto backupIndexes = item.Table ? NBackup::GetBackupIndexes(*item.Table) : TVector<NBackup::TBackupIndex>{};
+        IndexesToRebuild.clear();
+        for (const auto& index : backupIndexes) {
+            if (index.ImplTables.empty()) {
+                IndexesToRebuild.insert(index.Name);
             }
         }
 
+        const bool strict = IndexPopulationMode == Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_IMPORT;
         if (const auto& indexes = item.Metadata.GetIndexes()) {
-            IndexImplTablePrefixes.reserve(indexes->size());
-            for (const auto& index : *indexes) {
-                IndexImplTablePrefixes.push_back(index);
-            }
-
-            DownloadMaterializedIndexes();
-        } else {
-            if (!Key) { // not encrypted
-                if (item.Table) {
-                    IndexImplTablePrefixes.reserve(item.Table->indexes_size());
-
-                    for (const auto& index : item.Table->indexes()) {
-                        if (index.has_global_async_index()) {
-                            continue;
-                        }
-                        const auto indexType = NTableIndex::TryConvertIndexType(index.type_case(), AppData()->FeatureFlags.GetEnableCompactFulltextIndex());
-                        if (!indexType) {
-                            return Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << MetadataKey << ": unsupported index"
-                                << ": name# " << index.name()
-                                << ": type# " << static_cast<int>(index.type_case()));
-                        }
-
-                        const TVector<TString> indexColumns(index.index_columns().begin(), index.index_columns().end());
-
-                        for (const auto& implTable : NTableIndex::GetImplTables(*indexType, indexColumns)) {
-                            const TString implTablePrefix = TStringBuilder() << index.name() << "/" << implTable;
-                            IndexImplTablePrefixes.push_back({
-                                .ExportPrefix = implTablePrefix,
-                                .ImplTablePrefix = implTablePrefix,
-                                .AsyncReplicationFeeds = {},
-                            });
-                        }
+            // Without a directory mapping, a layout mismatch can shift all encrypted prefixes.
+            if (item.Table && (Key || strict)) {
+                if (const auto issue = NBackup::GetIndexMetadataIssue(backupIndexes, *indexes)) {
+                    if (strict) {
+                        return Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << MetadataKey << ": " << issue);
                     }
+                    return StartDownloadingChangefeeds();
                 }
-
-                DownloadMaterializedIndexes();
-            } else {
-                Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << MetadataKey << ": no indexes described in table metadata");
             }
+            IndexImplTablePrefixes.assign(indexes->begin(), indexes->end());
+        } else if (!Key) {
+            IndexImplTablePrefixes = NBackup::MakeIndexesMetadata(backupIndexes, 0, false);
+        } else {
+            return Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << MetadataKey << ": no indexes described in table metadata");
         }
+
+        DownloadMaterializedIndexes();
     }
 
     void DownloadMaterializedIndexes() {
         // Preserve metadata positions: encrypted index schemes use them to derive their IVs.
         while (IndexCheckedMaterializedIndexImplTable < IndexImplTablePrefixes.size()) {
             const auto& prefix = IndexImplTablePrefixes[IndexCheckedMaterializedIndexImplTable].ImplTablePrefix;
-            if (!AsyncIndexes.contains(prefix.substr(0, prefix.find('/')))) {
+            if (!IndexesToRebuild.contains(prefix.substr(0, prefix.find('/')))) {
                 break;
             }
             ++IndexCheckedMaterializedIndexImplTable;
@@ -1380,7 +1370,7 @@ private:
     ui64 IndexDownloadedChangefeed = 0;
 
     TVector<NBackup::TIndexMetadata> IndexImplTablePrefixes;
-    THashSet<TString> AsyncIndexes;
+    THashSet<TString> IndexesToRebuild;
     ui64 IndexCheckedMaterializedIndexImplTable = 0;
     Ydb::Import::ImportFromS3Settings::IndexPopulationMode IndexPopulationMode;
 

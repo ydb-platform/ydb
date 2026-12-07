@@ -67,12 +67,7 @@ private:
     }
 
     void StartScan() final {
-<<<<<<< HEAD
         SendRequestToSchemeCache({{".metadata/workload_manager", "pools"}},  NSchemeCache::TSchemeCacheNavigate::OpList);
-=======
-        using TNavigate = NSchemeCache::TSchemeCacheNavigate;
-        SendRequestToSchemeCache({ { ".metadata/workload_manager", "pools" } }, TNavigate::OpList);
->>>>>>> 63febda7c1f (Fix exception on empty system-view scans and preserve access checks. (#62060))
     }
 
     void SendRequestToSchemeCache(const TVector<TVector<TString>>& pathsComponents, NSchemeCache::TSchemeCacheNavigate::EOp operation) {

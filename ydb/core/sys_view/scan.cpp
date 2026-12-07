@@ -190,7 +190,7 @@ THolder<NActors::IActor> CreateSystemViewScan(
     bool reverse
 ) {
     if (ranges.empty()) {
-        auto scan = CreateSystemViewScanImpl(ownerId, scanId, database, sysViewInfo, tableId, tablePath,
+        auto scan = CreateSystemViewScan(ownerId, scanId, database, sysViewInfo, tableId, tablePath,
             TTableRange({}, false, {}, false), columns, std::move(userToken), reverse);
         if (auto* mode = dynamic_cast<TSystemViewScanMode*>(scan.Get())) {
             mode->SetEmptyScan();

@@ -9,7 +9,7 @@
 #include <unordered_set>
 #include <util/system/getpid.h>
 #include <ydb/core/sys_view/service/query_history.h>
-#include <ydb/core/sys_view/scan_factory/scan_factory.h>
+#include <ydb/core/sys_view/scan.h>
 #include <ydb/public/sdk/cpp/src/client/impl/internal/grpc_connections/grpc_connections.h>
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/simple/services.h>
@@ -1918,7 +1918,6 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
         {
             const auto tenant = ydb->GetSharedTenantInfo();
             const auto& database = ydb->GetSettings().GetSharedTenantName();
-            auto& appData = runtime.GetAppData(tenant.NodeIdx);
             auto owner = runtime.AllocateEdgeActor(tenant.NodeIdx);
             const TString path = database + "/.sys/compile_cache_queries";
             using TNavigate = NSchemeCache::TSchemeCacheNavigate;
@@ -1939,7 +1938,7 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
                 description.SetType(entry.SysViewInfo->Description.GetType());
                 *description.MutableSourceObject() = entry.SysViewInfo->Description.GetSourceObject();
             }
-            auto scan = appData.SystemViewScanFactory->Create(owner, 0, database, view, entry.TableId,
+            auto scan = NSysView::CreateSystemViewScan(owner, 0, database, view, entry.TableId,
                 path, TVector<TSerializedTableRange>{}, {}, nullptr, false);
             UNIT_ASSERT(scan);
             auto scanner = runtime.Register(scan.Release(), tenant.NodeIdx);

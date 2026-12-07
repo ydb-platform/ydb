@@ -11,10 +11,10 @@
 
 namespace NYql {
 
-TDataProviderInitializer GetPqDataProviderInitializer(IPqGateway::TPtr gateway,
-    std::shared_ptr<NYql::IDatabaseAsyncResolver> dbResolver, const NPq::NProto::StreamingDisposition& disposition,
-    const std::vector<std::pair<TString, TString>>& taskSensorLabels, const std::vector<ui64>& nodeIds, bool useActorSystemThreadsInTopicClient,
-    bool allowYtflowEngine, bool addTransparentPrefixToTransparentSystemColumns, const THashSet<TString>& databasePathsToAdjust) {
+TDataProviderInitializer GetPqDataProviderInitializer(IPqGateway::TPtr gateway, std::shared_ptr<NYql::IDatabaseAsyncResolver> dbResolver,
+    const NPq::NProto::StreamingDisposition& disposition, const std::vector<std::pair<TString, TString>>& taskSensorLabels,
+    const std::vector<ui64>& nodeIds, bool useActorSystemThreadsInTopicClient, bool allowYtflowEngine,
+    bool addTransparentPrefixToTransparentSystemColumns, const THashSet<TString>& databasePathsToAdjust) {
     return [=](const TString& userName, const TString& sessionId, const TGatewaysConfig* gatewaysConfig,
                const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry, TIntrusivePtr<IRandomProvider> randomProvider,
                TIntrusivePtr<TTypeAnnotationContext> typeCtx, const TOperationProgressWriter& progressWriter,

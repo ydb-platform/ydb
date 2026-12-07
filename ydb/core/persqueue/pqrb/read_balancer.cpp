@@ -1315,6 +1315,12 @@ void TPersQueueReadBalancer::ApplyReplicationConfig(NKikimrPQ::TPQTabletConfig c
     config.ClearAllPartitions();
     // SchemeShard rejects an explicit key schema in an alter and retains the current one itself.
     config.ClearPartitionKeySchema();
+
+    if (config.GetPartitionStrategy().GetMaxPartitionCount() < TabletConfig.GetPartitionStrategy().GetMaxPartitionCount()) {
+        config.MutablePartitionStrategy()->SetMaxPartitionCount(TabletConfig.GetPartitionStrategy().GetMaxPartitionCount());
+    }
+    // it's OK. Preserve the destination minimum to avoid triggering local splits.
+    config.MutablePartitionStrategy()->SetMinPartitionCount(TabletConfig.GetPartitionStrategy().GetMinPartitionCount());
     if (!PartitionsScaleManager) {
         PartitionsScaleManager = std::make_unique<TPartitionScaleManager>(Topic, Path, DatabaseInfo.DatabasePath, PathId, Version, TabletConfig, PartitionGraph);
     }

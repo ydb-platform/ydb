@@ -764,7 +764,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
             return destinationClient.DescribeTopic("/Root/topic").GetValueSync();
         });
         UNIT_ASSERT_C(destination.IsSuccess(), destination.GetIssues().ToString());
-        checkRoots(destination.GetTopicDescription(), 3, 3);
+        checkRoots(destination.GetTopicDescription(), 3, 8);
     }
 
     Y_UNIT_TEST(CreatesMissingDestinationParent) {

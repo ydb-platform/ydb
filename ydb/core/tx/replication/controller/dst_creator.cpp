@@ -424,7 +424,7 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         auto request = BuildTopicMirrorRequest(source, TopicMirror.Config->GetConsumer());
         // Create the source roots without triggering local splits when mirroring is activated.
         request.mutable_partitioning_settings()->set_min_active_partitions(rootPartitions);
-        request.mutable_partitioning_settings()->set_max_active_partitions(rootPartitions);
+        request.mutable_partitioning_settings()->set_max_active_partitions(Max<ui64>(source.GetPartitions().size(), source.GetPartitioningSettings().GetMaxActivePartitions()));
 
         request.set_path(CanonizePath(DstPath));
         TopicPreparer = Register(NPQ::NSchema::CreateCreateTopicActor(SelfId(), {

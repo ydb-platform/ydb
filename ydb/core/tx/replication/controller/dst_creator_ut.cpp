@@ -103,7 +103,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         UNIT_ASSERT(ids.contains(1));
         const auto& strategy = topic.GetPQTabletConfig().GetPartitionStrategy();
         UNIT_ASSERT_VALUES_EQUAL(strategy.GetMinPartitionCount(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(strategy.GetMaxPartitionCount(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(strategy.GetMaxPartitionCount(), 8);
 
         NKikimrReplication::TConnectionParams connection;
         connection.SetEndpoint(env.GetEndpoint());
@@ -126,7 +126,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         const auto& activatedConfig = activatedTopic.GetPQTabletConfig();
         UNIT_ASSERT(activatedConfig.GetPartitionConfig().HasMirrorFrom());
         UNIT_ASSERT_VALUES_EQUAL(activatedConfig.GetPartitionStrategy().GetMinPartitionCount(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(activatedConfig.GetPartitionStrategy().GetMaxPartitionCount(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(activatedConfig.GetPartitionStrategy().GetMaxPartitionCount(), 8);
     }
 
     Y_UNIT_TEST(TopicSwitchoverChecksStrategyAndGraph) {

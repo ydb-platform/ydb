@@ -48,14 +48,14 @@ struct TPreCboCacheEntryInfo {
 
 struct TPreCboCacheEntry {
     std::shared_ptr<const TPreCboCacheEntryInfo> Info;
-    TPreCboSnapshotPtr Snapshot;
+    TPreCboGraphPtr PreCboGraph;
 };
 
 class TQueryCacheRecord {
 public:
     TQueryCacheRecord() = default;
     TQueryCacheRecord(TKqpCompileResult::TConstPtr plan) : Body(std::move(plan)) {}
-    TQueryCacheRecord(TPreCboCacheEntry snapshot) : Body(std::move(snapshot)) {}
+    TQueryCacheRecord(TPreCboCacheEntry source) : Body(std::move(source)) {}
 
     TKqpCompileResult::TConstPtr GetPlan() const {
         auto* plan = std::get_if<TKqpCompileResult::TConstPtr>(&Body);
@@ -66,17 +66,17 @@ public:
         return std::get_if<TPreCboCacheEntry>(&Body);
     }
 
-    bool MatchesSnapshot(const TQueryCacheEntryToken& token) const {
-        const auto* snapshot = GetPreCboEntry();
-        return snapshot && snapshot->Info == token.lock();
+    bool MatchesSource(const TQueryCacheEntryToken& token) const {
+        const auto* source = GetPreCboEntry();
+        return source && source->Info == token.lock();
     }
 
     bool HasTempTablesNameClashes(const TKqpTempTablesState::TConstPtr& tables) const;
 
     explicit operator bool() const { return GetPreCboEntry() || GetPlan(); }
     const TKqpQueryId& GetQuery() const {
-        if (auto* snapshot = GetPreCboEntry()) {
-            return snapshot->Info->Query;
+        if (auto* source = GetPreCboEntry()) {
+            return source->Info->Query;
         }
         return *std::get<TKqpCompileResult::TConstPtr>(Body)->Query;
     }
@@ -130,11 +130,11 @@ struct TPlanDeliveries {
 };
 
 struct TQueryCacheWrite {
-    TPreCboSnapshotPtr Snapshot = {};
+    TPreCboGraphPtr PreCboGraph = {};
     ui64 ClientDeliveries = 0;
     ECacheMissPolicy OnMiss = ECacheMissPolicy::Skip;
     // An expired expected token also rejects publication.
-    std::optional<TQueryCacheEntryToken> ExpectedSnapshot = {};
+    std::optional<TQueryCacheEntryToken> ExpectedSource = {};
 };
 
 struct TQueryCachePublication {
@@ -200,14 +200,14 @@ public:
     // closes once after the duration (no timer, checked on access).
     static constexpr TDuration WarmupObservationWindow = TDuration::Minutes(5);
 
-    virtual bool SupportsSnapshots() const { return false; }
+    virtual bool SupportsPreCboCache() const { return false; }
 
     // V2 counts AccessCount itself; for V1 the session counts, as before.
     virtual bool CountsAccesses() const { return false; }
 
     virtual TQueryCachePublication Publish(const TKqpCompileResult::TConstPtr& result, const TQueryCacheWrite& write = {}) = 0;
 
-    virtual void CountSnapshotAccesses(const TString&, const TQueryCacheEntryToken&, TPlanDeliveries) {}
+    virtual void CountSourceAccesses(const TString&, const TQueryCacheEntryToken&, TPlanDeliveries) {}
 
     // Idempotent; no-op once the window is closed.
     virtual void MarkWarmupInsert(const TString& uid) = 0;

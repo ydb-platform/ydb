@@ -127,16 +127,24 @@ Y_UNIT_TEST_SUITE(KqpQueryId) {
     }
 
     Y_UNIT_TEST(ExecutionSettingsPreservePreparedKey) {
-        TGUCSettings guc;
-        guc.Set("search_path", "other");
         const auto prepared = MakeId("SELECT 1", nullptr);
-        auto settings = DefaultSettings;
-        settings.UsePessimisticLocks = true;
-        const auto changed = prepared.WithChangedExecutionSettings(true, TKqpEncodedGUC::Encode(guc));
-        UNIT_ASSERT(changed);
-        CheckEqual(*changed, MakeId("SELECT 1", nullptr, "user", guc, settings));
+        const auto checkChanged = [&](bool locks, const TGUCSettings& guc) {
+            const auto encoded = TKqpEncodedGUC::Encode(guc);
+            const auto changed = prepared.WithChangedExecutionSettings(locks, encoded);
+            UNIT_ASSERT(changed);
+            auto settings = DefaultSettings;
+            settings.UsePessimisticLocks = locks;
+            CheckEqual(*changed, MakeId("SELECT 1", nullptr, "user", guc, settings));
+            UNIT_ASSERT(!changed->WithChangedExecutionSettings(locks, encoded));
+        };
+        const TGUCSettings defaults;
+        TGUCSettings customPath;
+        customPath.Set("search_path", "other");
+        UNIT_ASSERT(!prepared.WithChangedExecutionSettings(false, TKqpEncodedGUC::Encode(defaults)));
+        checkChanged(true, defaults);
+        checkChanged(false, customPath);
+        checkChanged(true, customPath);
         CheckEqual(prepared, MakeId("SELECT 1", nullptr));
-        UNIT_ASSERT(!changed->WithChangedExecutionSettings(true, TKqpEncodedGUC::Encode(guc)));
     }
 
     // Comparing serialized types must agree with comparing the messages.

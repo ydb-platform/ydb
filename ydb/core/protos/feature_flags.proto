@@ -453,7 +453,7 @@ message TFeatureFlags {
     optional bool EnableColumnShardSetNotNull = 367 [default = false];
     // Allows client data writes and schema modifications.
     optional bool EnableClientModifications = 368 [default = true];
-    // Invalidates cache and enables preCbo snapshots
+    // Selects the KQP query cache that can store pre-CBO graphs.
     optional bool EnableCompileCacheV2 = 369 [default = false, (RequireRestart) = true];
     optional bool EnableComputeSchedulerMemory = 370 [default = true, (RequireRestart) = true];
     optional bool EnableAddColumnGeneratedVirtual = 371 [default = false];

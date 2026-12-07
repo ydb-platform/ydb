@@ -9,10 +9,10 @@ namespace NKikimr::NKqp {
 
 // OnDropped and OnCleared run under Lock. Declare TDropped before the guard so
 // destruction of evicted query plans or peephole fragments happens after unlocking.
-template <typename TDerived, typename TKey, typename TValue, typename TWeight = TUniformSizeProvider<TValue>>
+template <typename TDerived, typename TKey, typename TValue, typename TSizeProvider = TUniformSizeProvider<TValue>>
 class TKqpCache {
 public:
-    using TStorage = TCacheStorage<TKey, TValue, TWeight>;
+    using TStorage = TCacheStorage<TKey, TValue, TSizeProvider>;
     using TEvicted = typename TStorage::TEvicted;
     using TDropped = typename TStorage::TDropped;
 

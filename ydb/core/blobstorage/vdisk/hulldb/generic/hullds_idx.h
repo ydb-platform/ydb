@@ -203,13 +203,11 @@ namespace NKikimr {
         TCompactedLsn CompactedLsn;
         // DataInplaced aggregated from all levels
         ui64 AllLevelsDataInplaced = 0;
-        // Takes snapshot of the database, actorSystem must be provided, if actorSystem is null,
-        // optimization applies;
-        // This function is private and must not be called directly
-        TLevelIndexSnapshot PrivateGetSnapshot(TActorSystem *actorSystemToNotifyLevelIndex) {
+        TLevelIndexSnapshot PrivateGetSnapshot(TActorSystem *actorSystemToNotifyLevelIndex,
+                std::optional<EFreshSnapshot> mode) {
             Y_DEBUG_ABORT_UNLESS(Loaded);
-            return TLevelIndexSnapshot(CurSlice, Fresh.GetSnapshot(), CurSlice->Level0CurSstsNum(),
-                    AllLevelsDataInplaced, actorSystemToNotifyLevelIndex, DelayedCompactionDeleterInfo);
+            return TLevelIndexSnapshot(CurSlice, mode ? Fresh.GetSnapshot(*mode) : TFreshDataSnapshot(),
+                    CurSlice->Level0CurSstsNum(), actorSystemToNotifyLevelIndex, DelayedCompactionDeleterInfo);
         }
 
     public:
@@ -264,7 +262,20 @@ namespace NKikimr {
         TLevelIndexSnapshot GetSnapshot(TActorSystem *as);
 
         TLevelIndexSnapshot GetIndexSnapshot() {
-            return PrivateGetSnapshot(nullptr);
+            return PrivateGetSnapshot(nullptr, EFreshSnapshot::Index);
+        }
+
+        // A synchronous read on the writer mailbox can hold Fresh directly until it returns.
+        TLevelIndexSnapshot GetSnapshotForLocalRead() {
+            return PrivateGetSnapshot(nullptr, EFreshSnapshot::Data);
+        }
+
+        TLevelIndexSnapshot GetSliceSnapshot() {
+            return PrivateGetSnapshot(nullptr, std::nullopt);
+        }
+
+        ui64 GetAllLevelsDataInplaced() const {
+            return AllLevelsDataInplaced;
         }
 
         //////////////////////////////////////////////////////////////////////////////////////
@@ -488,19 +499,17 @@ namespace NKikimr {
     ///////////////////////////////////////////////////////////////////////////////////////////
     template <>
     inline TLevelIndexSnapshot<TKeyLogoBlob, TMemRecLogoBlob> TLevelIndex<TKeyLogoBlob, TMemRecLogoBlob>::GetSnapshot(TActorSystem *as) {
-        return PrivateGetSnapshot(as);
+        return PrivateGetSnapshot(as, EFreshSnapshot::Data);
     }
 
     template <>
     inline TLevelIndexSnapshot<TKeyBlock, TMemRecBlock> TLevelIndex<TKeyBlock, TMemRecBlock>::GetSnapshot(TActorSystem *) {
-        // we never want to take data snapshots for Blocks Database
-        return PrivateGetSnapshot(nullptr);
+        return GetIndexSnapshot();
     }
 
     template <>
     inline TLevelIndexSnapshot<TKeyBarrier, TMemRecBarrier> TLevelIndex<TKeyBarrier, TMemRecBarrier>::GetSnapshot(TActorSystem *) {
-        // we never want to take data snapshots for Barriers Database
-        return PrivateGetSnapshot(nullptr);
+        return GetIndexSnapshot();
     }
 
     ///////////////////////////////////////////////////////////////////////////////////////////

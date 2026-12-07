@@ -7,10 +7,12 @@
 #include "hulldb_compstrat_yield.h"
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/actor_coroutine.h>
-#include <ydb/core/blobstorage/vdisk/hulldb/hull_ds_all_snap.h>
+#include <ydb/core/blobstorage/vdisk/hulldb/hull_ds_all.h>
 
 #include <util/datetime/cputimer.h>
 #include <util/stream/file.h>
+
+#include <optional>
 
 namespace NKikimr {
     namespace NHullComp {
@@ -37,13 +39,13 @@ namespace NKikimr {
                     TIntrusivePtr<THullCtx> hullCtx,
                     const TSelectorParams &params,
                     TLevelIndexSnapshot &&levelSnap,
-                    TBarriersSnapshot &&barriersSnap,
+                    std::optional<NBarriers::TMemViewSnap>&& barriersMemViewSnap,
                     TTask *task,
                     bool allowGarbageCollection,
                     TCompactionYield* yield = nullptr)
                 : HullCtx(hullCtx)
                 , LevelSnap(std::move(levelSnap))
-                , BarriersSnap(std::move(barriersSnap))
+                , BarriersMemViewSnap(std::move(barriersMemViewSnap))
                 , Task(task)
                 , Params(params)
                 , AllowGarbageCollection(allowGarbageCollection)
@@ -86,7 +88,7 @@ namespace NKikimr {
 
             TIntrusivePtr<THullCtx> HullCtx;
             TLevelIndexSnapshot LevelSnap;
-            TBarriersSnapshot BarriersSnap;
+            std::optional<NBarriers::TMemViewSnap> BarriersMemViewSnap;
             TTask *Task;
             TSelectorParams Params;
             const bool AllowGarbageCollection;
@@ -137,14 +139,14 @@ namespace NKikimr {
             TIntrusivePtr<THullCtx> HullCtx;
             TSelectorParams Params;
             TLevelIndexSnapshot LevelSnap;
-            TBarriersSnapshot BarriersSnap;
+            std::optional<NBarriers::TMemViewSnap> BarriersMemViewSnap;
             const TActorId RecipientID;
             std::unique_ptr<TCompactionTask> CompactionTask;
             const bool AllowGarbageCollection;
 
             void Bootstrap(const TActorContext &ctx) {
                 TInstant startTime(TAppData::TimeProvider->Now());
-                TStrategy strategy(HullCtx, Params, std::move(LevelSnap), std::move(BarriersSnap),
+                TStrategy strategy(HullCtx, Params, std::move(LevelSnap), std::move(BarriersMemViewSnap),
                         CompactionTask.get(), AllowGarbageCollection);
 
                 NHullComp::EAction action = strategy.Select();
@@ -164,7 +166,7 @@ namespace NKikimr {
                     TIntrusivePtr<THullCtx> hullCtx,
                     const TSelectorParams &params,
                     TLevelIndexSnapshot &&levelSnap,
-                    TBarriersSnapshot &&barriersSnap,
+                    std::optional<NBarriers::TMemViewSnap>&& barriersMemViewSnap,
                     const TActorId &recipientID,
                     std::unique_ptr<TCompactionTask> compactionTask,
                     bool allowGarbageCollection)
@@ -172,7 +174,7 @@ namespace NKikimr {
                 , HullCtx(hullCtx)
                 , Params(params)
                 , LevelSnap(std::move(levelSnap))
-                , BarriersSnap(std::move(barriersSnap))
+                , BarriersMemViewSnap(std::move(barriersMemViewSnap))
                 , RecipientID(recipientID)
                 , CompactionTask(std::move(compactionTask))
                 , AllowGarbageCollection(allowGarbageCollection)
@@ -193,7 +195,7 @@ namespace NKikimr {
                 TIntrusivePtr<THullCtx> HullCtx;
                 TSelectorParams Params;
                 TLevelIndexSnapshot LevelSnap;
-                TBarriersSnapshot BarriersSnap;
+                std::optional<NBarriers::TMemViewSnap> BarriersMemViewSnap;
                 const TActorId RecipientID;
                 std::unique_ptr<TCompactionTask> CompactionTask;
                 const bool AllowGarbageCollection;
@@ -214,7 +216,7 @@ namespace NKikimr {
                         const TInstant startTime = TAppData::TimeProvider->Now();
                         TCompactionYield yield(CyclesToDuration(TActivationContext::GetOverwrittenTimePerMailboxTs()),
                             [this] { Yield(); });
-                        TStrategy strategy(HullCtx, Params, std::move(LevelSnap), std::move(BarriersSnap),
+                        TStrategy strategy(HullCtx, Params, std::move(LevelSnap), std::move(BarriersMemViewSnap),
                             CompactionTask.get(), AllowGarbageCollection, &yield);
                         const EAction action = strategy.Select();
                         Send(RecipientID, new TSelected(action, std::move(CompactionTask)));
@@ -230,14 +232,14 @@ namespace NKikimr {
 
             public:
                 TImpl(TIntrusivePtr<THullCtx> hullCtx, const TSelectorParams& params,
-                        TLevelIndexSnapshot&& levelSnap, TBarriersSnapshot&& barriersSnap,
+                        TLevelIndexSnapshot&& levelSnap, std::optional<NBarriers::TMemViewSnap>&& barriersMemViewSnap,
                         const TActorId& recipientID, std::unique_ptr<TCompactionTask> compactionTask,
                         bool allowGarbageCollection)
                     : TActorCoroImpl(TUsePooledStack{64_KB}, true)
                     , HullCtx(std::move(hullCtx))
                     , Params(params)
                     , LevelSnap(std::move(levelSnap))
-                    , BarriersSnap(std::move(barriersSnap))
+                    , BarriersMemViewSnap(std::move(barriersMemViewSnap))
                     , RecipientID(recipientID)
                     , CompactionTask(std::move(compactionTask))
                     , AllowGarbageCollection(allowGarbageCollection)
@@ -250,14 +252,32 @@ namespace NKikimr {
             }
 
             TSelectorActorCoro(TIntrusivePtr<THullCtx> hullCtx, const TSelectorParams& params,
-                    TLevelIndexSnapshot&& levelSnap, TBarriersSnapshot&& barriersSnap,
+                    TLevelIndexSnapshot&& levelSnap, std::optional<NBarriers::TMemViewSnap>&& barriersMemViewSnap,
                     const TActorId& recipientID, std::unique_ptr<TCompactionTask> compactionTask,
                     bool allowGarbageCollection)
                 : TActorCoro(MakeHolder<TImpl>(std::move(hullCtx), params, std::move(levelSnap),
-                    std::move(barriersSnap), recipientID, std::move(compactionTask), allowGarbageCollection),
+                    std::move(barriersMemViewSnap), recipientID, std::move(compactionTask), allowGarbageCollection),
                     ActorActivityType())
             {}
         };
+
+        template <class TKey, class TMemRec>
+        IActor* CreateSelectorActor(bool useCoroutine, const THullDs& hullDs, TLevelIndex<TKey, TMemRec>& index,
+                const TSelectorParams& params, const TActorId& recipient, std::unique_ptr<TTask<TKey, TMemRec>> task,
+                bool allowGarbageCollection) {
+            // Only LogoBlob storage ratios merge SSTs with Fresh and consult barriers.
+            std::optional<NBarriers::TMemViewSnap> barriers;
+            if constexpr (std::is_same_v<TKey, TKeyLogoBlob>) {
+                barriers.emplace(hullDs.Barriers->GetMemViewSnapshot());
+            }
+            auto levelSnap = std::is_same_v<TKey, TKeyLogoBlob> ? index.GetIndexSnapshot() : index.GetSliceSnapshot();
+            if (useCoroutine) {
+                return new TSelectorActorCoro<TKey, TMemRec>(hullDs.HullCtx, params, std::move(levelSnap),
+                    std::move(barriers), recipient, std::move(task), allowGarbageCollection);
+            }
+            return new TSelectorActor<TKey, TMemRec>(hullDs.HullCtx, params, std::move(levelSnap),
+                std::move(barriers), recipient, std::move(task), allowGarbageCollection);
+        }
 
     } // NHullComp
 

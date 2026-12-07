@@ -126,6 +126,13 @@ void MergeTierFamilySettings(const TFamilyDescription& settings, TFamilyDescript
     family.MergeFrom(settings);
 }
 
+void ClearUnusedCodecLevel(TFamilyDescription& settings) {
+    // Without an explicit codec, the level may apply to an inherited ZSTD codec.
+    if (settings.HasColumnCodec() && settings.GetColumnCodec() != ColumnCodecZSTD) {
+        settings.ClearColumnCodecLevel();
+    }
+}
+
 bool ApplyDefaultTier(TPartitionConfig& result, const TPartitionConfig& changes,
         const TFamilyDescription& tierFamily, TString& errDescr) {
     if (tierFamily.HasId() && tierFamily.GetId() != 0) {
@@ -139,6 +146,7 @@ bool ApplyDefaultTier(TPartitionConfig& result, const TPartitionConfig& changes,
     settings.ClearId();
     settings.ClearName();
     settings.ClearIsNamedTier();
+    bool clearCodecLevel = settings.HasColumnCodec() && settings.GetColumnCodec() != ColumnCodecZSTD;
     for (const auto& family : changes.GetColumnFamilies()) {
         const bool isDefault = family.HasId() ? family.GetId() == 0
             : family.GetName().empty() || family.GetName() == "default";
@@ -148,13 +156,16 @@ bool ApplyDefaultTier(TPartitionConfig& result, const TPartitionConfig& changes,
         // Both spellings address family 0. Applying their explicit settings in
         // either order must give the same result.
         auto combined = family;
-        MergeTierFamilySettings(settings, combined);
+        combined.MergeFrom(settings);
+        ClearUnusedCodecLevel(combined);
         auto reversed = settings;
         reversed.MergeFrom(family);
+        ClearUnusedCodecLevel(reversed);
         if (!google::protobuf::util::MessageDifferencer::Equals(combined, reversed)) {
             errDescr = "Conflicting settings for the default tier and the default column family";
             return false;
         }
+        clearCodecLevel |= combined.HasColumnCodec() && combined.GetColumnCodec() != ColumnCodecZSTD;
     }
     TColumnFamiliesMerger families(result);
     auto* family = families.AddOrGet(0, errDescr);
@@ -162,6 +173,10 @@ bool ApplyDefaultTier(TPartitionConfig& result, const TPartitionConfig& changes,
         return false;
     }
     MergeTierFamilySettings(settings, *family);
+    // An explicit non-ZSTD codec in either spelling discards levels from both.
+    if (clearCodecLevel) {
+        family->ClearColumnCodecLevel();
+    }
     return !family->HasColumnCodecLevel()
         || ValidateColumnCodecLevel(family->GetColumnCodec(), family->GetColumnCodecLevel(), errDescr);
 }

@@ -21,6 +21,7 @@
 #include <util/generic/algorithm.h>
 #include <util/generic/yexception.h>
 #include <util/string/builder.h>
+#include <util/thread/pool.h>
 
 #include <cmath>
 #include <tuple>
@@ -330,8 +331,48 @@ namespace NKikimr::NDataShard {
                              2 * sizeof(TVersion) + 128);
     }
 
+    namespace {
+        TThreadPool& HnswDeletePool() {
+            static TThreadPool pool(TThreadPoolParams().SetThreadName("HnswDelete"));
+            static const bool started = [&] { pool.Start(1); return true; }();
+            Y_UNUSED(started);
+            return pool;
+        }
+
+        template <class T>
+        void DeleteHnswObject(T* object) noexcept {
+            try {
+                if (HnswDeletePool().AddFunc([object] { delete object; })) {
+                    return;
+                }
+            } catch (...) {
+                // Allocation failure must still release the object and its reservations.
+            }
+            delete object;
+        }
+    }
+
+    void InitializeHnswDeletePool() {
+        HnswDeletePool();
+    }
+
+    std::shared_ptr<THnswIndexChanges> CreateTabletHnswChanges() {
+        InitializeHnswDeletePool();
+        return std::shared_ptr<THnswIndexChanges>(new THnswIndexChanges, DeleteHnswObject<THnswIndexChanges>);
+    }
+
     class THnswIndex::TGraph {
     public:
+        static std::shared_ptr<TGraph> Create(std::unique_ptr<similarity::Space<float>> space, size_t dimension) {
+            return std::shared_ptr<TGraph>(new TGraph(std::move(space), dimension), [](TGraph* graph) noexcept {
+                if (graph->DeferDeletion) {
+                    DeleteHnswObject(graph);
+                } else {
+                    delete graph;
+                }
+            });
+        }
+
         TGraph(std::unique_ptr<similarity::Space<float>> space, size_t dimension)
             : Space(std::move(space))
             , Dimension(dimension)
@@ -393,6 +434,8 @@ namespace NKikimr::NDataShard {
             return true;
         }
 
+        std::shared_ptr<void> Reservation;
+        bool DeferDeletion = false;
         VectorIndexSettings Settings;
         std::unique_ptr<similarity::Space<float>> Space;
         size_t Dimension = 0;
@@ -580,6 +623,32 @@ namespace NKikimr::NDataShard {
 
     THnswIndex::~THnswIndex() = default;
 
+    std::unique_ptr<THnswIndex> THnswIndex::CreateView(TRowVersion base,
+            std::shared_ptr<THnswIndexChanges> changes, TRowVersion upper) const {
+        auto view = std::unique_ptr<THnswIndex>(new THnswIndex(std::make_unique<TImpl>(Impl->Graph)));
+        view->SetSnapshot(base, std::move(changes), upper);
+        return view;
+    }
+
+    bool THnswIndex::SharesGraphWith(const THnswIndex& other) const {
+        return Impl->Graph == other.Impl->Graph;
+    }
+
+    bool THnswIndex::HasGraphReservation() const {
+        return bool(Impl->Graph->Reservation);
+    }
+
+    size_t THnswIndex::GraphUseCount() const {
+        return Impl->Graph.use_count();
+    }
+
+    void THnswIndex::SetGraphReservation(std::shared_ptr<void> reservation, bool deferDeletion) {
+        Y_ENSURE(reservation && !Impl->Graph->Reservation && Impl->Graph.use_count() == 1,
+            "Install the graph reservation before sharing storage");
+        Impl->Graph->DeferDeletion = deferDeletion;
+        Impl->Graph->Reservation = std::move(reservation);
+    }
+
     void THnswIndex::SaveGraph(std::ostream& output) const {
         TSnapshotStreamBuf buffer(output.rdbuf());
         std::ostream out(&buffer);
@@ -649,7 +718,7 @@ namespace NKikimr::NDataShard {
             auto space = CreateSpace(settings.metric(), error);
             if (!space)
                 return nullptr;
-            auto graph = std::make_shared<TGraph>(std::move(space), dimension);
+            auto graph = TGraph::Create(std::move(space), dimension);
             graph->SetSettings(settings);
             for (ui64 i = 0; i < rows; ++i) {
                 const auto keyBytes = ReadWord<ui32>(in);
@@ -778,7 +847,7 @@ namespace NKikimr::NDataShard {
             return nullptr;
         }
 
-        auto graph = std::make_shared<TGraph>(std::move(space), dimension);
+        auto graph = TGraph::Create(std::move(space), dimension);
 
         for (const auto& [key, vec] : keysAndVectors) {
             if (cancelled && cancelled->load(std::memory_order_relaxed)) { error = "HNSW build cancelled"; return nullptr; }

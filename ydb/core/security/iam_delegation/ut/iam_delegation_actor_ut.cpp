@@ -383,6 +383,8 @@ Y_UNIT_TEST_SUITE(IamDelegationActor) {
         f.Setup();
         const auto result = f.Result(Ydb::StatusIds::UNAVAILABLE);
         UNIT_ASSERT_STRING_CONTAINS(result.Result.Issues.ToOneLineString(), "timeout while obtaining");
+        UNIT_ASSERT(result.Result.Outcome == EDelegationOperationOutcome::Failed);
+        UNIT_ASSERT(result.Result.OperationId.empty());
         UNIT_ASSERT(result.Time >= start + TIamDelegationSettings::RequestTimeout);
         UNIT_ASSERT(result.Time < start + TDuration::Seconds(60));
         UNIT_ASSERT(f.Setups.empty());
@@ -449,6 +451,7 @@ Y_UNIT_TEST_SUITE(IamDelegationActor) {
             new TEvents::TEvUndelivered(last->GetTypeRewrite(), TEvents::TEvUndelivered::ReasonActorUnknown), 0, last->Cookie));
         const auto result = f.Result(Ydb::StatusIds::UNAVAILABLE);
         UNIT_ASSERT_STRING_CONTAINS(result.Result.Issues.ToOneLineString(), "IAM client is unavailable");
+        UNIT_ASSERT(result.Result.Outcome == EDelegationOperationOutcome::Failed);
         f.Reply<TControl::TEvSetupDelegationResponse>(*last);
         f.Runtime.SimulateSleep(TDuration::Seconds(1));
         UNIT_ASSERT(f.Results.empty());
@@ -751,6 +754,8 @@ Y_UNIT_TEST_SUITE(IamSharedRetries) {
         f.Runtime.Send(new IEventHandle(request->Sender, request->Recipient, response.Release(), 0, request->Cookie));
         const auto result = f.Result(Ydb::StatusIds::INTERNAL_ERROR);
         UNIT_ASSERT_STRING_CONTAINS(result.Result.Issues.ToOneLineString(), "operation ID");
+        UNIT_ASSERT(result.Result.Outcome == EDelegationOperationOutcome::Accepted);
+        UNIT_ASSERT_VALUES_EQUAL(result.Result.OperationId, "operation");
         UNIT_ASSERT_VALUES_EQUAL(f.PollTimes.size(), 1u);
     }
 
@@ -786,6 +791,8 @@ Y_UNIT_TEST_SUITE(IamSharedRetries) {
             const auto result = f.Result(Ydb::StatusIds::UNAVAILABLE);
             const auto issue = result.Result.Issues.ToOneLineString();
             UNIT_ASSERT(!issue.Contains("credential-sentinel"));
+            UNIT_ASSERT(result.Result.Outcome == EDelegationOperationOutcome::Unknown);
+            UNIT_ASSERT(result.Result.OperationId.empty());
             UNIT_ASSERT(!issue.Contains("authentication failed"));
             UNIT_ASSERT(!issue.Contains("permission denied"));
         }
@@ -805,11 +812,33 @@ Y_UNIT_TEST_SUITE(IamSharedRetries) {
         const auto& next = *retry->Get<TOperation::TEvGetOperationRequest>();
         UNIT_ASSERT_VALUES_EQUAL(next.Token, "rotated-token");
         UNIT_ASSERT_VALUES_EQUAL(next.Request.operation_id(), original.Request.operation_id());
-        UNIT_ASSERT(next.Deadline <= deadline);
+        f.AssertTransportBudget(next.Deadline, Min(deadline - f.Now(),
+            TIamDelegationSettings::RequestTimeout + TDuration::Seconds(1)));
         f.Reply<TOperation::TEvGetOperationResponse>(*retry);
         f.Result();
         UNIT_ASSERT_VALUES_EQUAL(f.PollTimes.size(), 2u);
         UNIT_ASSERT(f.Setups.empty());
+    }
+
+    Y_UNIT_TEST(PollRefusalRetainsTheAcceptedMutation) {
+        {
+            TFixture direct;
+            direct.Update();
+            direct.Setup();
+            auto setup = direct.Take(direct.Setups);
+            direct.Reply<TControl::TEvSetupDelegationResponse>(*setup, false, grpc::StatusCode::UNAUTHENTICATED);
+            const auto refused = direct.Result(Ydb::StatusIds::UNAUTHORIZED);
+            UNIT_ASSERT(refused.Result.Outcome == EDelegationOperationOutcome::Failed);
+            UNIT_ASSERT(refused.Result.OperationId.empty());
+        }
+
+        TFixture accepted;
+        accepted.BeginPolling();
+        auto get = accepted.Take(accepted.Polls);
+        accepted.Reply<TOperation::TEvGetOperationResponse>(*get, false, grpc::StatusCode::UNAUTHENTICATED);
+        const auto interrupted = accepted.Result(Ydb::StatusIds::UNAUTHORIZED);
+        UNIT_ASSERT(interrupted.Result.Outcome == EDelegationOperationOutcome::Accepted);
+        UNIT_ASSERT_VALUES_EQUAL(interrupted.Result.OperationId, "operation");
     }
 
     Y_UNIT_TEST(PollRefusalsRequireAUsableReplacementAndAnAuthenticationFailure) {
@@ -914,12 +943,16 @@ Y_UNIT_TEST_SUITE(IamSharedRetries) {
         f.BeginPolling(TFixture::ECall::Revoke);
         auto poll = f.Take(f.Polls);
         f.ReplyWithOperationError<TOperation::TEvGetOperationResponse>(*poll, absent);
-        f.Result(Ydb::StatusIds::SUCCESS, 43);
+        const auto completed = f.Result(Ydb::StatusIds::SUCCESS, 43);
+        UNIT_ASSERT(completed.Result.Outcome == EDelegationOperationOutcome::Succeeded);
+        UNIT_ASSERT_VALUES_EQUAL(completed.Result.OperationId, "operation");
 
         f.Setup();
         auto setup = f.Take(f.Setups);
         f.ReplyWithOperationError<TControl::TEvSetupDelegationResponse>(*setup, absent);
-        f.Result(Ydb::StatusIds::NOT_FOUND);
+        const auto terminalError = f.Result(Ydb::StatusIds::NOT_FOUND);
+        UNIT_ASSERT(terminalError.Result.Outcome == EDelegationOperationOutcome::Failed);
+        UNIT_ASSERT_VALUES_EQUAL(terminalError.Result.OperationId, "operation");
 
         // A failed Get identifies the operation record, not the delegation reference.
         f.BeginPolling(TFixture::ECall::Revoke);

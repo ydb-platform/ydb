@@ -24,22 +24,33 @@ struct TDelegationSpec {
     }
 };
 
+// Accepted means IAM returned an operation ID and its final outcome could
+// not be observed. Unknown means the mutation may have reached IAM.
+enum class EDelegationOperationOutcome { Unknown, Accepted, Succeeded, Failed };
+
 struct TDelegationResult {
     Ydb::StatusIds::StatusCode Status = Ydb::StatusIds::SUCCESS;
     NYql::TIssues Issues;
+    EDelegationOperationOutcome Outcome = EDelegationOperationOutcome::Succeeded;
+    TString OperationId;
 
     bool IsSuccess() const {
         return Status == Ydb::StatusIds::SUCCESS;
     }
 
-    static TDelegationResult Success() {
-        return {};
+    static TDelegationResult Success(TString operationId = {}) {
+        TDelegationResult result;
+        result.OperationId = std::move(operationId);
+        return result;
     }
 
-    static TDelegationResult Error(Ydb::StatusIds::StatusCode status, const TString& message) {
+    static TDelegationResult Error(Ydb::StatusIds::StatusCode status, const TString& message,
+            EDelegationOperationOutcome outcome, TString operationId = {}) {
         TDelegationResult result;
         result.Status = status;
         result.Issues.AddIssue(message);
+        result.Outcome = outcome;
+        result.OperationId = std::move(operationId);
         return result;
     }
 };

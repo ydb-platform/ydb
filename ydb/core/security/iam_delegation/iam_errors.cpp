@@ -208,6 +208,20 @@ EIamServiceHealth IamServiceHealth(const NYdbGrpc::TGrpcStatus& status) {
     return EIamServiceHealth::Healthy;
 }
 
+bool IsDefiniteMutationRefusal(int code) {
+    switch (static_cast<grpc::StatusCode>(code)) {
+        case grpc::StatusCode::UNAUTHENTICATED:
+        case grpc::StatusCode::PERMISSION_DENIED:
+        case grpc::StatusCode::INVALID_ARGUMENT:
+        case grpc::StatusCode::OUT_OF_RANGE:
+        case grpc::StatusCode::NOT_FOUND:
+        case grpc::StatusCode::UNIMPLEMENTED:
+            return true;
+        default:
+            return false;
+    }
+}
+
 Ydb::StatusIds::StatusCode MapGrpcStatus(int code) {
     switch (static_cast<grpc::StatusCode>(code)) {
         case grpc::StatusCode::OK:

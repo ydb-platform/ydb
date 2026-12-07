@@ -371,7 +371,9 @@ bool FillCreateTableColumnDesc(NKikimrSchemeOp::TTableDescription& tableDesc, co
         if (cMeta.IsDefaultFromExpression()) {
             auto& generated = *columnDesc.MutableDefaultFromExpression();
             generated.SetExprText(cMeta.DefaultExpression->ExprText);
+            generated.SetExprTextVersion(cMeta.DefaultExpression->ExprTextVersion);
             generated.SetStored(cMeta.DefaultExpression->Stored);
+            generated.SetWritable(cMeta.DefaultExpression->Writable);
             for (const auto& dependency : cMeta.DefaultExpression->Dependencies) {
                 generated.AddDependencyColumnNames(dependency);
             }
@@ -572,7 +574,9 @@ bool FillColumnTableSchema(NKikimrSchemeOp::TColumnTableSchema& schema, const T&
 
         if (columnIt->second.IsDefaultFromExpression()) {
             code = Ydb::StatusIds::BAD_REQUEST;
-            error = TStringBuilder() << "Generated columns are not supported in column tables";
+            error = columnIt->second.DefaultExpression->IsGenerated()
+                ? "Generated columns are not supported in column tables"
+                : "DEFAULT expressions are not supported in column tables";
             return false;
         }
 

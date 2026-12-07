@@ -458,7 +458,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             case NKikimrSchemeOp::EPathTypeExternalTable:
                 return AppData()->Icb->BackupControls.S3Controls.EnableExternalTableImport.AtomicLoad()->Get();
             case NKikimrSchemeOp::EPathTypeSysView:
-                return AppData()->FeatureFlags.GetEnableSysViewPermissionsExport();
+                return AppData()->Icb->BackupControls.S3Controls.EnableSysViewPermissionsImport.AtomicLoad()->Get();
             case NKikimrSchemeOp::EPathTypeKesus:
                 return AppData()->Icb->BackupControls.S3Controls.EnableKesusImport.AtomicLoad()->Get();
             case NKikimrSchemeOp::EPathTypePersQueueGroup:

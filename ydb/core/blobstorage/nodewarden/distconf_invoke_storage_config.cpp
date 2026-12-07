@@ -678,9 +678,11 @@ namespace NKikimr::NStorage {
             return Finish(TResult::OK, std::nullopt);
         }
 
-        for (const auto& actorId : Self->DetachedQueries) {
-            Send(actorId, new TEvNodeWardenStorageConfig(std::make_shared<const NKikimrBlobStorage::TStorageConfig>(
-                ProposedStorageConfig), false, nullptr, nullptr), 0, 1);
+        if (!Self->StorageConfig->GetSelfManagementConfig().GetEnableDistconfCommitBarrier()) {
+            for (const auto& actorId : Self->DetachedQueries) {
+                Send(actorId, new TEvNodeWardenStorageConfig(std::make_shared<const NKikimrBlobStorage::TStorageConfig>(
+                    ProposedStorageConfig), false, nullptr, nullptr), 0, 1);
+            }
         }
 
         return StartProposition(&ProposedStorageConfig, /*mindPrev=*/ true, /*propositionBase=*/ nullptr,
@@ -884,8 +886,15 @@ namespace NKikimr::NStorage {
         NTabletPipe::SendData(SelfId(), ControllerPipeId, request.release());
     }
 
+    void TInvokeRequestHandlerActor::YieldIfValidatingReplace() const {
+        if (WaitingForConfigValidation && ControllerOp == EControllerOp::OTHER && Self->ShouldYieldToFailover(SelfId())) {
+            throw TExRace() << "Config validation interrupted by bridge failover";
+        }
+    }
+
     void TInvokeRequestHandlerActor::ConnectToController() {
         WaitingForConfigValidation = true;
+        YieldIfValidatingReplace();
         TActivationContext::Schedule(TDuration::Minutes(10), new IEventHandle(TEvents::TSystem::Wakeup, 0,
             SelfId(), {}, nullptr, ConfigValidationTimeoutCookie));
         ControllerPipeId = Register(NTabletPipe::CreateClient(SelfId(), MakeBSControllerID(),

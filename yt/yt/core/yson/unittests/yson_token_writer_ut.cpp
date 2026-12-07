@@ -46,7 +46,7 @@ void IntListTest(EYsonFormat format, size_t stringBufferSize)
 
     {
         TStdStringOutput outStream(out2);
-        TYsonWriter writer(&outStream, format);
+        TBufferedYsonWriter writer(&outStream, format);
 
         writer.OnBeginList();
         for (i64 val : ints) {

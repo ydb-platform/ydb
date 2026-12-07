@@ -1,5 +1,7 @@
 #include "controller_impl.h"
 
+#include <ydb/core/base/appdata.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
@@ -11,9 +13,11 @@ void PersistAssignedTxIds(NIceDb::TNiceDb& db, const TGlobalWriteTxsDiff& change
     for (const auto& version : changes.Deleted) {
         db.Table<Schema::TxIds>().Key(version.Step, version.TxId).Delete();
     }
-    for (const auto& [version, writeTxId] : changes.Inserted) {
-        db.Table<Schema::TxIds>().Key(version.Step, version.TxId).Update(
-            NIceDb::TUpdate<Schema::TxIds::WriteTxId>(writeTxId)
+    for (const auto& [range, writeTxId] : changes.Inserted) {
+        db.Table<Schema::TxIds>().Key(range.To.Step, range.To.TxId).Update(
+            NIceDb::TUpdate<Schema::TxIds::WriteTxId>(writeTxId),
+            NIceDb::TUpdate<Schema::TxIds::FromVersionStep>(range.From.Step),
+            NIceDb::TUpdate<Schema::TxIds::FromVersionTxId>(range.From.TxId)
         );
     }
 }
@@ -23,6 +27,7 @@ void PersistAssignedTxIds(NIceDb::TNiceDb& db, const TGlobalWriteTxsDiff& change
 class TController::TTxAssignTxId: public TTxBase {
     THashMap<ui32, THolder<TEvService::TEvTxIdResult>> Result;
     bool TxIdsExhausted = false;
+    ui64 CommitIntervalMs = 0;
 
     void Reply(const TVector<ui64>& pendingWriteTxIds) {
         auto it = Self->PendingTxId.begin();
@@ -37,6 +42,9 @@ class TController::TTxAssignTxId: public TTxBase {
 
                 auto& item = *ev->Record.AddVersionTxIds();
                 it->first.ToProto(item.MutableVersion());
+                if (CommitIntervalMs) {
+                    TRowVersion(it->first.Step - CommitIntervalMs, 0).ToProto(item.MutableBegin());
+                }
                 item.SetTxId(writeTxId);
             }
 
@@ -65,6 +73,10 @@ public:
         if (replication && Self->ReplicationsWithSourceOffsetMismatch.contains(replication->GetId())) {
             Self->PendingTxId.clear();
             return true;
+        }
+        if (replication && AppData()->FeatureFlags.GetEnableCdcKeyRangePartitioning()) {
+            CommitIntervalMs = replication->GetConfig().GetConsistencySettings()
+                .GetGlobal().GetCommitIntervalMilliSeconds();
         }
 
         NIceDb::TNiceDb db(txc.DB);

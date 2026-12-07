@@ -64,6 +64,10 @@ namespace NKikimr::NStorage {
 
     using TStorageConfigPtr = std::shared_ptr<const NKikimrBlobStorage::TStorageConfig>;
 
+    inline bool RequiresCommitBarrier(const NKikimrBlobStorage::TStorageConfig& config) {
+        return config.GetPrevConfig().GetSelfManagementConfig().GetEnableDistconfCommitBarrier();
+    }
+
     void SetStorageConfigParent(NKikimrBlobStorage::TStorageConfig& config, const NKikimrBlobStorage::TStorageConfig& parent);
 
 } // NKikimr::NStorage
@@ -110,6 +114,7 @@ namespace NKikimr::NStorage {
                EvScatterTaskTimeout,
                EvUpdateBridgeFeatureRequirement,
                EvHalt,
+               EvFailoverQueued,
             };
 
             struct TEvUpdateBridgeFeatureRequirement
@@ -435,8 +440,11 @@ namespace NKikimr::NStorage {
             TActorId ActorId; // actor id waiting for this operation to complete
             bool MindPrev; // mind previous configuration quorum
             ui64 ConfigRecoveryGeneration;
+            ui64 ScatterCookie = 0;
             bool AdvancesConflictingGeneration = false;
             bool RecoveryProposition = false;
+            bool Committing = false;
+            std::vector<TNodeIdentifier> AddedNodes;
             std::vector<TNodeIdentifier> AddedOrChangedNodeIdentifiers; // identifiers of added nodes or changed endpoints
         };
         std::optional<TProposition> CurrentProposition;
@@ -624,7 +632,7 @@ namespace NKikimr::NStorage {
         };
         TProcessCollectConfigsResult ProcessCollectConfigs(TEvGather::TCollectConfigs *res,
             std::optional<TString> selfAssemblyUUID, bool dryRun = false, bool allowConflictingGenerationAdvance = false,
-            const NKikimrBlobStorage::TStorageConfig *collectionQuorumConfig = nullptr);
+            const NKikimrBlobStorage::TStorageConfig *collectionQuorumConfig = nullptr, bool bridgeFailover = false);
 
         void ProcessProposeStorageConfig(TEvGather::TProposeStorageConfig *res);
         bool IsBelowKnownAppliedConfig(const NKikimrBlobStorage::TStorageConfig& config) const;
@@ -759,6 +767,7 @@ namespace NKikimr::NStorage {
         void CheckCompleteScatterTask(TScatterTasks::iterator it);
         void FinishAsyncOperation(ui64 cookie);
         void ExpireScatterTaskLocalContribution(TScatterTask& task);
+        void ExpireScatterTask(ui64 cookie, bool localOnly, const NKikimrBridge::TClusterState* failover = nullptr);
         void Handle(TEvPrivate::TEvScatterTaskTimeout::TPtr ev);
         void IssueScatterTaskForNode(ui32 nodeId, TBoundNode& info, ui64 cookie, TScatterTask& task);
         void CompleteScatterTask(TScatterTask& task);
@@ -812,12 +821,19 @@ namespace NKikimr::NStorage {
         >;
 
         struct TInvokeOperation {
+            enum class EKind { Regular, ConfigUpdate, Failover };
             TActorId ActorId; // originating actor id or empty if this was triggered by system
+            EKind Kind = EKind::Regular;
         };
         std::deque<TInvokeOperation> InvokeQ; // operations queue; first is always the being executed one
         std::deque<TInvokeOperation> InvokePending; // collected while in ERROR_TIMEOUT state
         std::deque<TEvNodeConfigInvokeOnRoot::TPtr> InvokeOnRootPending;
         bool DeadActorWaitingForProposition = false;
+
+        bool ShouldYieldToFailover(TActorId actor) const {
+            return InvokeQ.size() > 1 && InvokeQ.front().ActorId == actor &&
+                InvokeQ.front().Kind == TInvokeOperation::EKind::ConfigUpdate && InvokeQ[1].Kind == TInvokeOperation::EKind::Failover;
+        }
 
         class TInvokeRequestHandlerActor;
         struct TLifetimeToken {};

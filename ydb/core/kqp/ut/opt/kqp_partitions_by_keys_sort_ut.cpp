@@ -178,6 +178,35 @@ void CheckNarrowWindowAggregateResults(const TString& query,
     }
 }
 
+void CheckNarrowWindowAggregateServiceConfig(TMaybe<bool> enableNarrow, bool expectNarrow) {
+    NKikimrConfig::TAppConfig appConfig;
+    appConfig.MutableTableServiceConfig()->SetEnableWindowFunctionsV2(true);
+    if (enableNarrow) {
+        appConfig.MutableTableServiceConfig()->SetEnableNarrowWindowAggregateInput(*enableNarrow);
+    }
+    TKikimrRunner kikimr(appConfig);
+    auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+    // No PRAGMA: the value comes from the table service config.
+    const TString query = R"(--!syntax_v1
+        $input = SELECT Key, Text, Data,
+            Unwrap(CAST(Key AS String) || Text || CAST(Data AS String)) AS unused_fat_col
+        FROM `/Root/EightShard`;
+        SELECT Key, Text, Data, unused_fat_col, SUM(Data) OVER (PARTITION BY Text) AS total
+        FROM $input;
+    )";
+    auto explain = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(),
+        NYdb::NQuery::TExecuteQuerySettings().ExecMode(NYdb::NQuery::EExecMode::Explain)).GetValueSync();
+    UNIT_ASSERT_VALUES_EQUAL_C(explain.GetStatus(), EStatus::SUCCESS, explain.GetIssues().ToString());
+    const TString ast = *explain.GetStats()->GetAst();
+    NYql::TExprContext ctx;
+    const auto aggregate = FindStageProgram(ast, ctx, "AggrAdd");
+    UNIT_ASSERT_C(HasMember(aggregate, "Data"), ast);
+    UNIT_ASSERT_VALUES_EQUAL_C(HasMember(aggregate, "unused_fat_col"), !expectNarrow, ast);
+
+    auto result = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+    UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+}
+
 void CheckStandardWindowFunctionAst(const TString& projection, bool useSortForPartitionsByKeys) {
     CheckWindowFunctionAst(
         TStringBuilder()
@@ -355,6 +384,26 @@ Y_UNIT_TEST_SUITE(KqpPartitionsByKeysSort) {
             FROM `/Root/EightShard`;
             SELECT Key, Text, Data, total, SUM(total) OVER (PARTITION BY Text) AS second_total
             FROM $first;
+        )");
+    }
+
+    Y_UNIT_TEST(NarrowWindowAggregateInputDisabledByDefault) {
+        CheckNarrowWindowAggregateServiceConfig(Nothing(), false);
+    }
+
+    Y_UNIT_TEST(NarrowWindowAggregateInputEnabledByServiceConfig) {
+        CheckNarrowWindowAggregateServiceConfig(true, true);
+    }
+
+    // Random(TableRow()) adds DependsOn(row) to the window aggregate lambdas; narrowing must keep the query valid.
+    Y_UNIT_TEST(NarrowWindowAggregateInputKeepsRowDependency) {
+        CheckNarrowWindowAggregateResults(R"(
+            $input = SELECT Key, Text, Data,
+                Unwrap(CAST(Key AS String) || Text || CAST(Data AS String)) AS unused_fat_col
+            FROM `/Root/EightShard`;
+            SELECT Key, Text, Data, unused_fat_col,
+                SUM(Data + CAST(Random(TableRow()) * 0.0 AS Int32)) OVER (PARTITION BY Text) AS total
+            FROM $input;
         )");
     }
 

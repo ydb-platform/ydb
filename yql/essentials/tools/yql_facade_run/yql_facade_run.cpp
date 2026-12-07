@@ -20,7 +20,7 @@
 #include <yql/essentials/core/pg_ext/yql_pg_ext.h>
 #include <yql/essentials/core/services/mounts/yql_mounts.h>
 #include <yql/essentials/core/services/yql_out_transformers.h>
-#include <yql/essentials/core/file_storage/file_storage.h>
+#include <yql/essentials/core/file_storage/impl/file_storage.h>
 #include <yql/essentials/core/file_storage/proto/file_storage.pb.h>
 #include <yql/essentials/core/peephole_opt/yql_opt_peephole_physical.h>
 #include <yql/essentials/core/facade/yql_facade.h>
@@ -380,6 +380,9 @@ void TFacadeRunOptions::Parse(int argc, const char** argv) {
         }
     });
     opts.AddLongOption("full-stat", "Output full execution statistics").Optional().NoArgument().SetFlag(&FullStatistics);
+    opts.AddLongOption("flexible-stats-file", "Write flexible statistics as YSON")
+        .RequiredArgument("FILE")
+        .StoreResult(&FlexibleStatsFile);
     opts.AddLongOption("diagnostics", "Output diagnostics").Optional().NoArgument().SetFlag(&PrintDiagnostics);
 
     opts.AddLongOption("sql-flags", "SQL translator pragma flags").SplitHandler(&sqlFlags, ',');
@@ -864,7 +867,23 @@ int TFacadeRunner::DoMain(int argc, const char** argv) {
 }
 
 int TFacadeRunner::DoRun(TProgramFactory& factory) {
-    TProgramPtr program = factory.Create(RunOptions_.ProgramFile, RunOptions_.ProgramText, RunOptions_.OperationId, EHiddenMode::Disable, RunOptions_.QPlayerContext);
+    TMaybe<TFileOutput> statsFile;
+    const auto program = factory.Create(RunOptions_.ProgramFile, RunOptions_.ProgramText, RunOptions_.OperationId, EHiddenMode::Disable, RunOptions_.QPlayerContext);
+    const int result = ExecuteProgram(program);
+    if (result != 0) {
+        return result;
+    }
+    if (!RunOptions_.FlexibleStatsFile.empty()) {
+        program->SetFlexibleStatsOutput(&statsFile.ConstructInPlace(RunOptions_.FlexibleStatsFile), NYson::EYsonFormat::Pretty);
+    }
+    program->SaveFlexibleStats();
+    if (statsFile) {
+        statsFile->Finish();
+    }
+    return 0;
+}
+
+int TFacadeRunner::ExecuteProgram(const TProgramPtr& program) {
     program->SetLanguageVersion(RunOptions_.LangVer);
     program->SetMaxLanguageVersion(RunOptions_.MaxLangVer);
     if (RunOptions_.Params) {

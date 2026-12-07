@@ -2256,7 +2256,7 @@ public:
                     THashSet<TString> generatedDependencyColumns;
 
                     for (const auto& [genName, genMeta] : table.Metadata->Columns) {
-                        if (!genMeta.IsDefaultFromExpression()) {
+                        if (!genMeta.IsDefaultFromExpression() || !genMeta.DefaultExpression->IsGenerated()) {
                             continue;
                         }
 
@@ -2400,7 +2400,8 @@ public:
                                 }
                             }
 
-                            auto defaultExpr = TExprBase(alterColumnList.Item(1));
+                            const auto setDefault = alterColumnList.Cast<TKiSetDefaultValue>();
+                            auto defaultExpr = setDefault.Expression();
 
                             if (IsYqlNullExprNode(defaultExpr)) {
                                 alter_columns->SetDefaultKind(NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_NULL);
@@ -2410,11 +2411,23 @@ public:
                                     defaultExpr = maybeJust.Cast().Input();
                                 }
 
-                                alter_columns->SetDefaultKind(NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_LITERAL);
-                                auto err = FillLiteralProto(defaultExpr, &RemoveOptionality(*defaultExpr.Ref().GetTypeAnn()), *alter_columns->MutableDefaultFromLiteral());
-                                if (err) {
-                                    ctx.AddError(TIssue(ctx.GetPosition(defaultExpr.Pos()), *err));
-                                    return SyncError();
+                                if (!IsLiteralDefaultValue(defaultExpr)) {
+                                    YQL_ENSURE(setDefault.SqlText());
+
+                                    alter_columns->SetDefaultKind(NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_EXPRESSION);
+                                    auto* expression = alter_columns->MutableDefaultFromExpression();
+                                    expression->SetExprText(TString(setDefault.SqlText().Cast().Value()));
+                                    expression->SetExprTextVersion(TDefaultExpressionColumnInfo::CurrentExprTextVersion);
+                                    expression->SetStored(true);
+                                    expression->SetWritable(true);
+                                } else {
+                                    alter_columns->SetDefaultKind(NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_LITERAL);
+                                    const auto& literalType = RemoveOptionality(*defaultExpr.Ref().GetTypeAnn());
+                                    auto err = FillLiteralProto(defaultExpr, &literalType, *alter_columns->MutableDefaultFromLiteral());
+                                    if (err) {
+                                        ctx.AddError(TIssue(ctx.GetPosition(defaultExpr.Pos()), *err));
+                                        return SyncError();
+                                    }
                                 }
                             }
                         } else if (alterColumnAction == "dropDefault") {
@@ -3215,6 +3228,38 @@ public:
                                             TStringBuilder() << "Unknown changefeed format: " << format));
                                         return SyncError();
                                     }
+                                } else if (name == "compression") {
+                                    auto compression = to_lower(TString(
+                                        setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value()
+                                    ));
+
+                                    if (compression == "none") {
+                                        add_changefeed->mutable_compression()->mutable_none();
+                                    } else if (compression == "zstd") {
+                                        add_changefeed->mutable_compression()->mutable_zstd();
+                                    } else {
+                                        ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
+                                            TStringBuilder() << "Unknown changefeed compression codec: " << compression));
+                                        return SyncError();
+                                    }
+                                } else if (name == "compression_level") {
+                                    if (!add_changefeed->has_compression()
+                                            || !add_changefeed->compression().has_zstd()) {
+                                        ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
+                                            "Changefeed compression level requires ZSTD compression"));
+                                        return SyncError();
+                                    }
+
+                                    auto value = TString(
+                                        setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value()
+                                    );
+                                    i32 level;
+                                    if (!TryFromString(value, level)) {
+                                        ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
+                                            "Changefeed compression level must be a 32-bit integer"));
+                                        return SyncError();
+                                    }
+                                    add_changefeed->mutable_compression()->mutable_zstd()->set_level(level);
                                 } else if (name == "initial_scan") {
                                     auto value = TString(
                                         setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value()

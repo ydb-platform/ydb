@@ -113,7 +113,11 @@ public:
     };
 
     grpc::Status ListDirectory(grpc::ServerContext* context, const Ydb::Scheme::ListDirectoryRequest* request, Ydb::Scheme::ListDirectoryResponse* response) {
-        CheckClientMetadata(context, "x-ydb-database", ExpectedDatabase);
+        if (ExpectedDatabase) {
+            CheckClientMetadata(context, "x-ydb-database", ExpectedDatabase);
+        } else {
+            CheckNoClientMetadata(context, "x-ydb-database");
+        }
         if (Token) {
             CheckClientMetadata(context, "x-ydb-auth-ticket", Token);
         } else {

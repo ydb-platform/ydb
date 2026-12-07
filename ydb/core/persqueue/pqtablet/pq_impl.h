@@ -172,7 +172,7 @@ class TPersQueue : public NKeyValue::TKeyValueFlat, public TLogPrefix {
 
     void HandleWriteRequest(const ui64 responseCookie, NWilson::TTraceId traceId, const TActorId& partActor,
                             const NKikimrClient::TPersQueuePartitionRequest& req, const TActorContext& ctx,
-                            bool fromMirrorer = false);
+                            const TActorId& mirrorer = {});
 
 #define DESCRIBE_HANDLE_WITH_SENDER(A) void A(const ui64 responseCookie, NWilson::TTraceId traceId, const TActorId& partActor, \
                                   const NKikimrClient::TPersQueuePartitionRequest& req, const TActorContext& ctx,\
@@ -207,6 +207,7 @@ class TPersQueue : public NKeyValue::TKeyValueFlat, public TLogPrefix {
     void ProcessCheckMessageDeduplicationRequests(const TPartitionId& partitionId);
 
     void Handle(TEvPQ::TEvPartitionScaleStatusChanged::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPQ::TEvApplyReplicationConfig::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPQ::TBroadcastPartitionError::TPtr& ev, const TActorContext& ctx);
 
     TStructuredMessage LogPrefix() const override;

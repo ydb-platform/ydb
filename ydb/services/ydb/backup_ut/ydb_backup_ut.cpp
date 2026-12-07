@@ -4751,7 +4751,6 @@ Y_UNIT_TEST_SUITE(BackupRestoreS3) {
             }
             runtime.GetAppData().DataShardExportFactory = &DataShardExportFactory;
             runtime.GetAppData().FeatureFlags.SetEnableViewExport(true);
-            runtime.GetAppData().FeatureFlags.SetEnableSysViewPermissionsExport(true);
         }
 
         TKikimrWithGrpcAndRootSchema& GetServer() {

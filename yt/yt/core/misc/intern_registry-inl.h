@@ -4,9 +4,9 @@
 #include "intern_registry.h"
 #endif
 
-#include <util/system/yield.h>
-
 #include "serialize.h"
+
+#include <util/system/yield.h>
 
 namespace NYT {
 

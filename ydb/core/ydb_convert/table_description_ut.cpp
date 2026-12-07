@@ -44,6 +44,30 @@ Ydb::Table::ColumnMeta NullDefaultColumn(const TString& typeText, bool notNull, 
 }
 
 Y_UNIT_TEST_SUITE(ConvertTableDescription) {
+    Y_UNIT_TEST(GeneratedExpressionWireCompatibility) {
+        // Serialized by the old schema: ExprText=1, dependencies=2, Stored=3.
+        const TString wire("\x0a\x05" "a + 1" "\x12\x01" "a" "\x18\x01", 12);
+        NKikimrSchemeOp::TDefaultExpressionColumnDescription scheme;
+        UNIT_ASSERT(scheme.ParseFromString(wire));
+        UNIT_ASSERT_VALUES_EQUAL(scheme.GetExprText(), "a + 1");
+        UNIT_ASSERT_VALUES_EQUAL(scheme.DependencyColumnNamesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(scheme.GetDependencyColumnNames(0), "a");
+        UNIT_ASSERT(scheme.GetStored());
+        UNIT_ASSERT(!scheme.GetWritable());
+        UNIT_ASSERT(!scheme.HasExprTextVersion());
+        UNIT_ASSERT_VALUES_EQUAL(scheme.GetExprTextVersion(), 1u);
+
+        NKikimrKqp::TDefaultExpression metadata;
+        UNIT_ASSERT(metadata.ParseFromString(wire));
+        UNIT_ASSERT_VALUES_EQUAL(metadata.GetExprText(), "a + 1");
+        UNIT_ASSERT_VALUES_EQUAL(metadata.DependenciesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(metadata.GetDependencies(0), "a");
+        UNIT_ASSERT(metadata.GetStored());
+        UNIT_ASSERT(!metadata.GetWritable());
+        UNIT_ASSERT(!metadata.HasExprTextVersion());
+        UNIT_ASSERT_VALUES_EQUAL(metadata.GetExprTextVersion(), 1u);
+    }
+
     Y_UNIT_TEST_TWIN(DescribeTableBuildingColumns, Finalized) {
         NKikimrSchemeOp::TTableDescription schema;
         const auto addColumn = [&](ui32 id, const TString& name, bool building) {
@@ -92,6 +116,32 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
         TString error;
         UNIT_ASSERT_C(BuildAlterTableModifyScheme(&request, &result, TTableProfiles{}, TPathId{}, status, error), error);
         return result;
+    }
+
+    Y_UNIT_TEST(InternalDefaultExpressionPreservesMetadata) {
+        TActorSystemStub actorSystem;
+        NKikimrKqp::TKqpAlterTableRequest request;
+        request.set_path("/Root/Table");
+        auto& column = *request.add_alter_columns();
+        column.SetName("value");
+        column.SetDefaultKind(NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_EXPRESSION);
+        auto& expression = *column.MutableDefaultFromExpression();
+        expression.SetExprText("RandomNumber(1)");
+        expression.SetStored(true);
+        expression.SetWritable(true);
+
+        const auto scheme = BuildInternalAlter(request);
+        const auto& columns = scheme.GetAlterTable().GetColumns();
+        UNIT_ASSERT_VALUES_EQUAL(columns.size(), 1);
+        const auto& altered = columns[0];
+        UNIT_ASSERT_VALUES_EQUAL(altered.GetName(), "value");
+        UNIT_ASSERT_C(!altered.HasType() && !altered.HasNotNull(), altered.DebugString());
+        UNIT_ASSERT(altered.HasDefaultFromExpression());
+        const auto& result = altered.GetDefaultFromExpression();
+        UNIT_ASSERT_VALUES_EQUAL(result.GetExprText(), "RandomNumber(1)");
+        UNIT_ASSERT(result.GetStored());
+        UNIT_ASSERT(result.GetWritable());
+        UNIT_ASSERT_VALUES_EQUAL(result.DependencyColumnNamesSize(), 0);
     }
 
     NKikimrSchemeOp::TModifyScheme BuildPublicAlterWithChangefeed(Ydb::Table::Changefeed changefeed) {
@@ -205,6 +255,7 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
             column.SetDefaultKind(NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_EXPRESSION);
             auto& expression = *column.MutableDefaultFromExpression();
             expression.SetExprText("a + 1");
+            expression.SetExprTextVersion(2);
             expression.AddDependencies("a");
             expression.SetStored(stored);
 
@@ -215,6 +266,8 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
             UNIT_ASSERT_C(result.HasDefaultFromExpression(), result.DebugString());
             const auto& generated = result.GetDefaultFromExpression();
             UNIT_ASSERT_VALUES_EQUAL(generated.GetExprText(), "a + 1");
+            UNIT_ASSERT(generated.HasExprTextVersion());
+            UNIT_ASSERT_VALUES_EQUAL(generated.GetExprTextVersion(), 2u);
             UNIT_ASSERT_VALUES_EQUAL(generated.DependencyColumnNamesSize(), 1);
             UNIT_ASSERT_VALUES_EQUAL(generated.GetDependencyColumnNames(0), "a");
             UNIT_ASSERT_VALUES_EQUAL(generated.GetStored(), stored);
@@ -666,17 +719,22 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
         }
     }
 
-    Y_UNIT_TEST(ExpressionMetadataKeepsExistingWireEncoding) {
+    Y_UNIT_TEST_TWIN(ExpressionMetadataKeepsExistingWireEncoding, ExplicitVersion) {
         // DefaultKind=EXPRESSION and the original field 17 expression payload.
         const TString legacy = "\x48\x04\x8a\x01\x0c\x0a\x05" "a + 1" "\x12\x01" "a" "\x18\x01";
         NKikimrKqp::TKqpColumnMetadataProto message;
         UNIT_ASSERT(message.ParseFromString(legacy));
+        if (ExplicitVersion) {
+            message.MutableDefaultFromExpression()->SetExprTextVersion(2);
+        }
         const NYql::TKikimrColumnMetadata metadata(&message);
         UNIT_ASSERT(metadata.IsDefaultFromExpression());
         NKikimrKqp::TKqpColumnMetadataProto restored;
         metadata.ToMessage(&restored);
         const auto& expression = restored.GetDefaultFromExpression();
         UNIT_ASSERT_VALUES_EQUAL(expression.GetExprText(), "a + 1");
+        UNIT_ASSERT(expression.HasExprTextVersion());
+        UNIT_ASSERT_VALUES_EQUAL(expression.GetExprTextVersion(), ExplicitVersion ? 2u : 1u);
         UNIT_ASSERT_VALUES_EQUAL(expression.GetDependencies(0), "a");
         UNIT_ASSERT(expression.GetStored());
     }

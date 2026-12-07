@@ -435,6 +435,8 @@ namespace NKikimr::NDDisk {
         bool Broken = false;
         TString BrokenReason;
         TString HealthStoppingReason;
+        // An invalid PDisk owner session uses the stop path and reports Broken health.
+        bool PDiskOwnerLost = false;
 
         void PublishHealth();
         void PublishHealthAndSchedule();
@@ -450,7 +452,10 @@ namespace NKikimr::NDDisk {
         bool PersistentBufferGone = true;
         TActorId ParentDDiskId;
         static constexpr ui64 PBShutdownCookie = Max<ui64>();
-        void BeginStopping(TString reason);
+        static bool IsPDiskOwnerError(NKikimrProto::EReplyStatus status) {
+            return status == NKikimrProto::INVALID_OWNER || status == NKikimrProto::INVALID_ROUND;
+        }
+        void BeginStopping(TString reason, bool pdiskOwnerLost = false);
         void HandleBeginStopping();
         void TryCompleteStop();
         void HandleGone(TEvents::TEvGone::TPtr ev);

@@ -47,6 +47,8 @@ namespace NKikimr {
 namespace {
 
 constexpr i32 MinZstdCompressionLevel = 1;
+// Fast CDC default. 0 stays rejected: it means the level was not set.
+constexpr i32 FastCdcZstdCompressionLevel = -1;
 
 } // anonymous namespace
 
@@ -3035,14 +3037,17 @@ bool FillChangefeedDescriptionCommon(NKikimrSchemeOp::TCdcStreamDescription& out
             out.SetCompression(NKikimrSchemeOp::ECdcStreamCompressionZstd);
             const auto& zstd = compression.zstd();
             if (zstd.has_level()) {
-                if (zstd.level() < MinZstdCompressionLevel || zstd.level() > ZSTD_maxCLevel()) {
+                const i32 level = zstd.level();
+                if (level != FastCdcZstdCompressionLevel
+                        && (level < MinZstdCompressionLevel || level > ZSTD_maxCLevel())) {
                     status = Ydb::StatusIds::BAD_REQUEST;
                     error = TStringBuilder()
-                        << "Changefeed ZSTD compression level must be in range ["
+                        << "Changefeed ZSTD compression level must be " << FastCdcZstdCompressionLevel
+                        << " or in range ["
                         << MinZstdCompressionLevel << ", " << ZSTD_maxCLevel() << "]";
                     return false;
                 }
-                out.SetCompressionLevel(zstd.level());
+                out.SetCompressionLevel(level);
             }
             break;
         }

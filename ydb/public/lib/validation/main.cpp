@@ -116,7 +116,17 @@ class TFieldGenerator: public TThrRefBase {
         printer->Print(vars, "}\n");
     }
 
-    static TString BuildValueChecker(const TString& getter, TStringBuf annValue) {
+    static TStringBuf Trim(TStringBuf value) {
+        while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
+            value.Skip(1);
+        }
+        while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) {
+            value.Chop(1);
+        }
+        return value;
+    }
+
+    static TString BuildValueCheckerAtom(const TString& getter, TStringBuf annValue) {
         if (annValue.Contains('<') || annValue.Contains('>') || annValue.Contains('=')) {
             return TStringBuilder() << getter << " " << annValue;
         }
@@ -140,6 +150,27 @@ class TFieldGenerator: public TThrRefBase {
         }
 
         Y_FAIL_S("Invalid value: " << annValue);
+    }
+
+    // "a || b" accepts a value that matches either constraint. The annotation
+    // text stays in the error, so each alternative can be a comparison or a range.
+    static TString BuildValueChecker(const TString& getter, TStringBuf annValue) {
+        TStringBuilder result;
+        bool first = true;
+        while (!annValue.empty()) {
+            const size_t pos = annValue.find("||");
+            const TStringBuf part = Trim(pos == TStringBuf::npos ? annValue : annValue.SubStr(0, pos));
+            if (!first) {
+                result << " || ";
+            }
+            first = false;
+            result << "(" << BuildValueCheckerAtom(getter, part) << ")";
+            if (pos == TStringBuf::npos) {
+                break;
+            }
+            annValue.Skip(pos + 2);
+        }
+        return result;
     }
 
     void CheckValue(TPrinter& printer, const FieldDescriptor* field, TVariables vars) const {

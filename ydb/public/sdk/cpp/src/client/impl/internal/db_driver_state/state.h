@@ -39,8 +39,7 @@ public:
     );
 
     NThreading::TFuture<void> DiscoveryCompleted() const;
-    TEndpointPool::TUpdate RefreshDiscovery(TEndpointPool::EUpdate reason = TEndpointPool::EUpdate::FullRefresh,
-        TDeadline::TimePoint scheduledAt = TDeadline::TimePoint::max());
+    void RefreshDiscovery();
 
     void SignalDiscoveryCompleted();
     void InitCredentials(std::shared_ptr<ICredentialsProviderFactory> credentialsProviderFactory);
@@ -84,6 +83,8 @@ private:
     mutable bool ClientTlsCredentialsValid_ = true;
     mutable std::string ClientTlsValidationDetail_;
 };
+
+TEndpointPool::TUpdate UpdateDiscovery(TDbDriverState& state, TEndpointPool::EUpdate reason);
 
 // Tracker allows to get driver state by database and credentials
 class TDbDriverStateTracker {

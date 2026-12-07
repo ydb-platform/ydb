@@ -7,6 +7,11 @@
 
 namespace NYdb::inline Dev {
 
+struct TDiscoveryRequest {
+    const std::string Hash;
+    bool EndedLocally = false;
+};
+
 struct TRpcRequestSettings {
     std::string TraceId;
     std::string RequestType;
@@ -15,12 +20,12 @@ struct TRpcRequestSettings {
     enum class TEndpointPolicy {
         UsePreferredEndpointOptionally, // Try to use the preferred endpoint
         UsePreferredEndpointStrictly,   // Use only the preferred endpoint
+        UsePreferredEndpointOrDiscovery, // Fall back to the discovery endpoint when the pool is empty
         UseDiscoveryEndpoint            // Use single discovery endpoint
     } EndpointPolicy = TEndpointPolicy::UsePreferredEndpointOptionally;
     bool UseAuth = true;
     bool IncludeObservabilityInBuildInfo = false;
-    bool DiscoveryLongPoll = false;
-    bool DispatchDiscoveryResponse = false;
+    std::shared_ptr<TDiscoveryRequest> Discovery;
     NYdb::TDeadline Deadline = NYdb::TDeadline::Max();
     std::string TraceParent;
 

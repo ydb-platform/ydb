@@ -362,6 +362,7 @@ TGRpcConnectionsImpl::TGRpcConnectionsImpl(std::shared_ptr<IConnectionsParams> p
     }
 
     ResponseQueue_->Start();
+    InlineResponseExecutor_ = !ResponseQueue_->IsAsync();
     if (!DefaultDatabase_.empty()) {
         DefaultState_ = StateTracker_.GetDriverState(
             DefaultDatabase_,
@@ -555,8 +556,7 @@ void TGRpcConnectionsImpl::SetGrpcCompressionAlgorithm(NYdbGrpc::TGRpcClientConf
 TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr dbState) {
     Ydb::Discovery::ListEndpointsRequest request;
     request.set_database(TStringType{dbState->Database});
-    auto discovery = dbState->EndpointPool.GetInFlightDiscovery();
-    const auto& hash = discovery.first;
+    const auto hash = dbState->EndpointPool.GetInFlightSnapshotHash();
     request.set_snapshot_hash(hash.data(), hash.size());
     IQueueClientContextPtr poll;
     if (!hash.empty()) {
@@ -577,8 +577,9 @@ TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr d
         };
 
     TRpcRequestSettings rpcSettings;
-    rpcSettings.DiscoveryLongPoll = !hash.empty();
-    rpcSettings.DispatchDiscoveryResponse = discovery.second;
+    if (DiscoveryLongPollTimeout_ != TDuration::Zero()) {
+        rpcSettings.Discovery = std::make_shared<TDiscoveryRequest>(hash);
+    }
     rpcSettings.Deadline = TDeadline::AfterDuration(hash.empty() ? GET_ENDPOINTS_TIMEOUT : TDeadline::SafeDurationCast(DiscoveryLongPollTimeout_));
     rpcSettings.IncludeObservabilityInBuildInfo = true;
 
@@ -593,16 +594,16 @@ TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr d
     std::weak_ptr<TDbDriverState> weakState = dbState;
 
     auto driverScope = DriverScope_;
-    return promise.GetFuture().Apply([this, weakState, driverScope = std::move(driverScope), hash = std::move(discovery.first), poll = std::move(poll)](NThreading::TFuture<TListEndpointsResult> future) mutable {
+    return promise.GetFuture().Apply([this, weakState, driverScope = std::move(driverScope), discovery = rpcSettings.Discovery, poll = std::move(poll)](NThreading::TFuture<TListEndpointsResult> future) mutable {
         const bool cancelled = poll && poll->IsCancelled();
         poll.reset();
         auto strong = weakState.lock();
         auto result = future.ExtractValue();
         return driverScope->RunGuarded(
             [&] {
-                if (!hash.empty() && (result.DiscoveryStatus.DiscoveryPollExpired
-                    || (cancelled && result.DiscoveryStatus.Status == EStatus::CLIENT_CANCELLED)
-                    || (result.DiscoveryStatus.Ok() && result.Result.snapshot_hash() == hash))) {
+                if (discovery && !discovery->Hash.empty() && (discovery->EndedLocally
+                    || (cancelled && result.DiscoveryStatus.Endpoint.empty() && result.DiscoveryStatus.Status == EStatus::CLIENT_CANCELLED)
+                    || (result.DiscoveryStatus.Ok() && result.Result.snapshot_hash() == discovery->Hash))) {
                     result.Unchanged = true;
                     return NThreading::MakeFuture<TListEndpointsResult>(std::move(result));
                 }
@@ -701,14 +702,14 @@ const TLog& TGRpcConnectionsImpl::GetLog() const {
 void TGRpcConnectionsImpl::WaitForDiscovery(const TEndpointPool::TUpdate& update, TDeadline deadline,
     const IQueueClientContextPtr& context, std::function<void(const TEndpointUpdateResult&)> callback)
 {
-    if (update.Future.Initialized() && !update.WatchRequestContext) {
-        update.Future.Subscribe([callback = std::move(callback)](const auto& future) { callback(future.GetValue()); });
-        return;
-    }
-
-    DiscoveryDispatcher_->Start();
-    auto deliver = [this, context = context, callback = std::move(callback), future = update.Future, deadline](bool expired) mutable {
-        PostDiscoveryResponse([context = std::move(context), callback = std::move(callback), future = std::move(future), deadline, expired]() mutable {
+    auto deliver = [this, context = context, callback = std::move(callback), future = update.Future, deadline,
+                    watch = update.WatchRequestContext](bool expired) mutable {
+        if (!watch && future.Initialized() && (future.GetValue().RetryOnEmpty || !future.GetValue().DiscoveryStatus.Ok())) {
+            callback(future.GetValue());
+            return;
+        }
+        const bool immediate = !future.Initialized();
+        EnqueueResponse(new TSimpleCbResult([context = std::move(context), callback = std::move(callback), future = std::move(future), deadline, expired]() mutable {
             const bool ready = future.HasValue();
             const bool cancelled = context->IsCancelled() || (future.Initialized() && !expired && !ready);
             context.reset();
@@ -721,13 +722,17 @@ void TGRpcConnectionsImpl::WaitForDiscovery(const TEndpointPool::TUpdate& update
             } else {
                 callback({{}, TPlainStatus(EStatus::UNAVAILABLE, "Endpoint list is empty")});
             }
-        });
+        }), true, immediate);
     };
     if (!update.Future.Initialized()) {
         deliver(false);
         return;
     }
 
+    if (!update.WatchRequestContext) {
+        update.Future.Subscribe([deliver = std::move(deliver)](const auto&) mutable { deliver(false); });
+        return;
+    }
     auto alarmContext = context->CreateContext();
     auto subscription = DiscoverySubscriptions_->Subscribe(update.Future, [alarmContext](const auto&) { alarmContext->Cancel(); });
     auto onAlarm = [subscriptions = DiscoverySubscriptions_, subscription, deliver = std::move(deliver)](bool expired) mutable {
@@ -739,43 +744,37 @@ void TGRpcConnectionsImpl::WaitForDiscovery(const TEndpointPool::TUpdate& update
     MakeIntrusive<TDelayedAction>(std::move(onAlarm), this, std::move(alarmContext), deadline)->Start();
 }
 
-void TGRpcConnectionsImpl::PostDiscoveryResponse(std::function<void()> response) {
-    // Posting to the configured executor can block. Each task holds a QueuedRequests_ slot until delivery starts.
-    DiscoveryDispatcher_->Post([this, scope = DriverScope_, response = std::move(response)]() mutable {
-        scope->RunGuarded([&] { PostToResponseQueue(std::move(response)); }, [&] { response(); });
-    });
-}
-
-void TGRpcConnectionsImpl::EnqueueResponse(TQueueResponse* action, bool dispatch) {
-    if (!dispatch) {
-        EnqueueResponse(action);
-        return;
-    }
-    // At most one internal discovery RPC per endpoint pool can await delivery.
-    DiscoveryDispatcher_->Start();
-    DiscoveryDispatcher_->Post([this, scope = DriverScope_, action] {
-        scope->RunGuarded([&] { EnqueueResponse(action); }, [&] { action->Cancel(); });
-    });
-}
-
-void TGRpcConnectionsImpl::EnqueueResponse(IObjectInQueue* action) {
-    auto driverScope = DriverScope_;
-    ResponseQueue_->Post([action, driverScope = std::move(driverScope)]() {
-        driverScope->RunGuarded(
+void TGRpcConnectionsImpl::EnqueueResponse(IObjectInQueue* action, bool discovery, bool immediate) {
+    auto deliver = [action, scope = DriverScope_, discovery] {
+        scope->RunGuarded(
             [&] { action->Process(nullptr); },
             [&] {
                 if (auto* response = dynamic_cast<TQueueResponse*>(action)) {
                     response->Cancel();
+                } else if (discovery) {
+                    // A queued discovery waiter reports cancellation through its own callback guard.
+                    action->Process(nullptr);
                 } else {
                     delete action;
                 }
             });
+    };
+    if (!discovery || (immediate && InlineResponseExecutor_ && !NYdbGrpc::IsGRpcCompletionThread())) {
+        ResponseQueue_->Post(std::move(deliver));
+        return;
+    }
+    std::call_once(DiscoveryDispatcherStartOnce_, [this] {
+        // An inline callback can wait for another discovery completion.
+        DiscoveryDispatcher_.Start(InlineResponseExecutor_ ? 0 : 1);
+    });
+    DiscoveryDispatcher_.SafeAddFunc([queue = ResponseQueue_, scope = DriverScope_, deliver = std::move(deliver)]() mutable {
+        scope->RunGuarded([&] { queue->Post(std::move(deliver)); }, deliver);
     });
 }
 
 void TGRpcConnectionsImpl::StopResponseQueue() {
     std::call_once(ResponseQueueStopOnce_, [this] {
-        DiscoveryDispatcher_->Stop();
+        DiscoveryDispatcher_.Stop();
         ResponseQueue_->Stop();
     });
 }

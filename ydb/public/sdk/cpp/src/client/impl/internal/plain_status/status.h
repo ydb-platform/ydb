@@ -19,7 +19,6 @@ struct TPlainStatus {
     std::string Endpoint;
     std::multimap<std::string, std::string> Metadata;
     Ydb::CostInfo CostInfo;
-    bool DiscoveryPollExpired = false;
 
     TPlainStatus()
         : Status(EStatus::SUCCESS)

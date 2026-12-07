@@ -27,14 +27,14 @@ TDeferredAction::TDeferredAction(const std::string& operationId,
         TDeadline globalDeadline,
         TDbDriverStatePtr dbState,
         const std::string& endpoint,
-        bool dispatchDiscoveryResponse)
+        std::shared_ptr<TDiscoveryRequest> discovery)
     : TAlarmActionBase(std::move(userCb), connection, std::move(context))
     , NextDelay_(std::min(delay * 2, MAX_DEFERRED_CALL_DELAY))
     , GlobalDeadline_(globalDeadline)
     , DbDriverState_(dbState)
     , OperationId_(operationId)
     , Endpoint_(endpoint)
-    , DispatchDiscoveryResponse_(dispatchDiscoveryResponse)
+    , Discovery_(std::move(discovery))
 {
     Deadline_ = std::min(GlobalDeadline_, TDeadline::AfterDuration(delay));
 }
@@ -48,9 +48,9 @@ void TDeferredAction::OnAlarm() {
     TRpcRequestSettings settings;
     settings.PreferredEndpoint = TEndpointKey(Endpoint_, 0);
     settings.Deadline = GlobalDeadline_;
-    settings.DispatchDiscoveryResponse = DispatchDiscoveryResponse_;
-    if (DispatchDiscoveryResponse_ && !DbDriverState_->EndpointPool.GetEndpoint(settings.PreferredEndpoint)) {
-        settings.EndpointPolicy = TRpcRequestSettings::TEndpointPolicy::UseDiscoveryEndpoint;
+    settings.Discovery = Discovery_;
+    if (Discovery_) {
+        settings.EndpointPolicy = TRpcRequestSettings::TEndpointPolicy::UsePreferredEndpointOrDiscovery;
     }
 
     Connection_->RunDeferred<Ydb::Operation::V1::OperationService, Ydb::Operations::GetOperationRequest, Ydb::Operations::GetOperationResponse>(
@@ -66,8 +66,13 @@ void TDeferredAction::OnAlarm() {
 
 void TDeferredAction::OnError() {
     Y_ABORT_UNLESS(Connection_);
-    NYdbGrpc::TGrpcStatus status = {"Deferred timer interrupted", -1, true};
-    DbDriverState_->StatCollector.IncDiscoveryFailDueTransportError();
+    const bool pollCancelled = Discovery_ && !Discovery_->Hash.empty() && Context_->IsCancelled();
+    NYdbGrpc::TGrpcStatus status = {"Deferred timer interrupted", pollCancelled ? grpc::StatusCode::CANCELLED : -1, !pollCancelled};
+    if (pollCancelled) {
+        Discovery_->EndedLocally = true;
+    } else {
+        DbDriverState_->StatCollector.IncDiscoveryFailDueTransportError();
+    }
 
     auto resp = new TGRpcErrorResponse<Ydb::Operations::Operation>(
         std::move(status),
@@ -75,7 +80,7 @@ void TDeferredAction::OnError() {
         Connection_,
         std::move(Context_),
         Endpoint_);
-    Connection_->EnqueueResponse(resp, DispatchDiscoveryResponse_);
+    Connection_->EnqueueResponse(resp, bool(Discovery_));
 }
 
 TPeriodicAction::TPeriodicAction(

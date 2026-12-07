@@ -23,6 +23,7 @@ using NYdbGrpc::IQueueClientEvent;
 
 class TGRpcConnectionsImpl;
 struct TPlainStatus;
+struct TDiscoveryRequest;
 
 
 template<typename TResponse>
@@ -136,17 +137,14 @@ public:
             TResponseCb<TResponse>&& userCb,
             TGRpcConnectionsImpl* connections,
             std::shared_ptr<IQueueClientContext> context,
-            const std::string& endpoint,
-            bool discoveryPollExpired = false)
+            const std::string& endpoint)
         : TGenericCbHolder<TResponseCb<TResponse>>(std::move(userCb), connections, std::move(context))
         , GRpcStatus_(std::move(status))
         , Endpoint_(endpoint)
-        , DiscoveryPollExpired_(discoveryPollExpired)
     { }
 
     void Process(void*) override {
         TPlainStatus status(GRpcStatus_, Endpoint_, {});
-        status.DiscoveryPollExpired = DiscoveryPollExpired_;
 
         if (!Endpoint_.empty()) {
             std::string msg = "Grpc error response on endpoint ";
@@ -168,7 +166,6 @@ public:
 private:
     NYdbGrpc::TGrpcStatus GRpcStatus_;
     std::string Endpoint_;
-    bool DiscoveryPollExpired_;
 };
 
 template<typename TResponse>
@@ -237,7 +234,7 @@ public:
         TDeadline globalDeadline,
         TDbDriverStatePtr dbState,
         const std::string& endpoint,
-        bool dispatchDiscoveryResponse);
+        std::shared_ptr<TDiscoveryRequest> discovery);
 
     void OnAlarm() override;
     void OnError() override;
@@ -249,7 +246,7 @@ private:
     TDbDriverStatePtr DbDriverState_;
     const std::string OperationId_;
     const std::string Endpoint_;
-    const bool DispatchDiscoveryResponse_;
+    const std::shared_ptr<TDiscoveryRequest> Discovery_;
 };
 
 class TPeriodicAction

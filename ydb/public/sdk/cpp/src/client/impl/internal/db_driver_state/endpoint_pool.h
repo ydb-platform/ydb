@@ -37,21 +37,18 @@ struct TEndpointUpdateResult {
 
 class TEndpointPool {
 public:
-    TEndpointPool(TListEndpointsResultProvider&& provider, const IInternalClient* client,
-        std::function<TDeadline::TimePoint()> now = TDeadline::Clock::now);
+    TEndpointPool(TListEndpointsResultProvider&& provider, const IInternalClient* client);
     ~TEndpointPool();
     enum class EUpdate { FullRefresh, UserRequest, RenewLongPoll, RecoveryRequest };
     struct TUpdate {
         NThreading::TFuture<TEndpointUpdateResult> Future;
-        bool Started = false;
         bool WatchRequestContext = false;
     };
     TUpdate UpdateAsync(
-        EUpdate reason = EUpdate::FullRefresh, std::function<void(const TEndpointUpdateResult&)> onUpdate = {},
-        TDeadline::TimePoint scheduledAt = TDeadline::TimePoint::max());
-    std::pair<std::string, bool> GetInFlightDiscovery();
+        EUpdate reason = EUpdate::FullRefresh, std::function<void(const TEndpointUpdateResult&)> onUpdate = {});
+    std::string GetInFlightSnapshotHash();
     using TLongPollCallback = std::function<void(TDeadline::TimePoint)>;
-    void SetLongPollCallback(TLongPollCallback callback);
+    void SetLongPollCallback(TLongPollCallback callback, std::function<TDeadline::TimePoint()> now = TDeadline::Clock::now);
     void SetLongPollContext(const NYdbGrpc::IQueueClientContextPtr& context);
     void CancelLongPoll();
     TEndpointRecord GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred = false) const;
@@ -78,18 +75,17 @@ private:
 
 private:
     TListEndpointsResultProvider Provider_;
-    const std::function<TDeadline::TimePoint()> Now_;
     std::mutex Mutex_;
     std::string SnapshotHash_;
     TLongPollCallback LongPollCallback_;
+    std::function<TDeadline::TimePoint()> Now_ = TDeadline::Clock::now;
     std::optional<TDeadline::TimePoint> RenewalAt_;
     TDeadline::TimePoint NextPollAt_ = TDeadline::TimePoint::min();
     TDeadline::TimePoint NextProbeAt_ = TDeadline::TimePoint::min();
     TDeadline::TimePoint NextDemandRefreshAt_ = TDeadline::TimePoint::min();
     bool LongPollFailed_ = false;
     bool LongPollInFlight_ = false;
-    bool WatchRequestContext_ = false;
-    bool DispatchDiscoveryResponses_ = false;
+    bool WatchRequestContext_ = false; // Late joiners inherit the in-flight refresh policy.
     bool FullRefreshRequested_ = false;
     std::weak_ptr<NYdbGrpc::IQueueClientContext> LongPollContext_;
     TEndpointElectorSafe Elector_;

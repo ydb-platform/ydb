@@ -86,14 +86,14 @@ IGfPhGBVwOMnr+uhwtpj4PAOIrlOQD/fBsaRtYuBRdg2
             auto* op = response->mutable_operation();
             op->set_ready(true);
             op->set_status(Ydb::StatusIds::SUCCESS);
-            auto status = OnListEndpoints ? OnListEndpoints(*request, *context) : grpc::Status::OK;
-            if (status.ok()) {
+            auto status = OnListEndpoints ? OnListEndpoints(*request, *context, *op) : grpc::Status::OK;
+            if (status.ok() && op->status() == Ydb::StatusIds::SUCCESS) {
                 op->mutable_result()->PackFrom(*result);
             }
             return status;
         }
 
-        std::function<grpc::Status(const Ydb::Discovery::ListEndpointsRequest&, const grpc::ServerContext&)> OnListEndpoints;
+        std::function<grpc::Status(const Ydb::Discovery::ListEndpointsRequest&, const grpc::ServerContext&, Ydb::Operations::Operation&)> OnListEndpoints;
         // From database name to result
         std::unordered_map<std::string, Ydb::Discovery::ListEndpointsResult> MockResults;
         std::string BuildInfo;
@@ -599,7 +599,7 @@ not-base64
             std::atomic<TClock::time_point> firstPoll;
             std::atomic<TClock::duration> pollSpan;
             TManualEvent renewed, afterWithdrawal;
-            service.OnListEndpoints = [&](const auto& request, const auto& context) {
+            service.OnListEndpoints = [&](const auto& request, const auto& context, auto& operation) {
                 if (renewed.WaitT(TDuration::Zero())) {
                     afterWithdrawal.Signal();
                 }
@@ -614,6 +614,10 @@ not-base64
                     if (poll == 1) {
                         pollTimeoutSeconds = std::chrono::duration<double>(context.deadline() - std::chrono::system_clock::now()).count();
                         firstPoll = now;
+                    }
+                    if (poll <= 2) {
+                        operation.set_status(Ydb::StatusIds::ABORTED);
+                        return grpc::Status::OK;
                     }
                     if (poll % 2 == 1) {
                         return grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED, "unchanged");
@@ -638,7 +642,7 @@ not-base64
                 UNIT_ASSERT_GE(std::chrono::duration_cast<std::chrono::milliseconds>(pollSpan.load()).count(), 1100);
                 UNIT_ASSERT(!afterWithdrawal.WaitT(TDuration::Seconds(1)));
             }
-            UNIT_ASSERT_VALUES_EQUAL(initial.load(), 1u);
+            UNIT_ASSERT_VALUES_EQUAL(initial.load(), expectPoll ? 3u : 1u);
             UNIT_ASSERT_VALUES_EQUAL(polls.load(), expectPoll ? expectedPolls : 0u);
         };
         check({}, true, TDuration::Minutes(1));
@@ -658,7 +662,7 @@ not-base64
         TMockDiscoveryService discovery;
         auto& snapshot = discovery.MockResults["/Root"];
         snapshot.set_snapshot_hash("empty");
-        discovery.OnListEndpoints = [&](const auto& request, const auto&) {
+        discovery.OnListEndpoints = [&](const auto& request, const auto&, auto&) {
             if (!request.snapshot_hash().empty()) {
                 switch (++polls) {
                     case 1:

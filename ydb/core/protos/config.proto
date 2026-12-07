@@ -2279,6 +2279,7 @@ message THiveConfig {
     optional uint64 TabletEventHistorySize = 95 [default = 20, (ParamDescription) = "Number of recent events kept in memory per tablet for debugging, shown on the tablet page in Hive UI. 0 disables per-tablet history, values above 5000 are capped."];
     optional uint64 NodeEventHistorySize = 96 [default = 50, (ParamDescription) = "Number of recent events kept in memory per node for debugging, shown on the node page in Hive UI. 0 disables per-node history, values above 5000 are capped."];
     optional ECountersExportMode CountersExportMode = 98 [default = COUNTERS_EXPORT_MODE_BASIC, (ParamDescription) = "Which balancing counters Hive and Locals of its nodes export. Each mode includes the previous ones. Per-node counters produce one counter group per node."];
+    optional bool ExcludeSharedCacheFromNodeMemoryUsage = 103 [default = false, (ParamDescription) = "Whether Locals subtract the shared cache consumption from the node memory usage they report. The shared cache is not attributed to tablets and shrinks under memory pressure."];
 }
 
 message THealthCheckConfig {

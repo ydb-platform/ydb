@@ -740,6 +740,25 @@ Y_UNIT_TEST_SUITE(CppGrpcClientSimpleTest) {
         UNIT_ASSERT(query.GetSession().GetValue(TDuration::Seconds(10)).IsSuccess());
     }
 
+    Y_UNIT_TEST(DirectSessionsCanStartBeforeFirstSuccessfulDiscovery) {
+        TPortManager ports;
+        const std::string address = TStringBuilder() << "127.0.0.1:" << ports.GetPort();
+        TMockDiscoveryService discovery;
+        discovery.MockResults[""] = {};
+        discovery.OnListEndpoints = [](const auto&, const auto&) {
+            return grpc::Status(grpc::StatusCode::NOT_FOUND, "unknown database");
+        };
+        TMockTableService tableService;
+        tableService.SessionId = "ydb://session/3?node_id=1";
+        NTests::TMockQueryService queryService;
+        auto server = StartGrpcServer(address, discovery, tableService, queryService);
+        TDriver driver(TDriverConfig().SetEndpoint(address).SetDiscoveryMode(EDiscoveryMode::Sync));
+        TTableClient table(driver);
+        NQuery::TQueryClient query(driver);
+        UNIT_ASSERT(table.GetSession().GetValue(TDuration::Seconds(10)).IsSuccess());
+        UNIT_ASSERT(query.GetSession().GetValue(TDuration::Seconds(10)).IsSuccess());
+    }
+
     Y_UNIT_TEST(EndpointRemovedDuringSessionCreation) {
         for (const bool immediate : {false, true}) {
             TEndpointRemovalFixture fixture;

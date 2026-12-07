@@ -131,6 +131,8 @@ Y_UNIT_TEST_SUITE(EndpointElector) {
     Y_UNIT_TEST(SessionOwnerUsesNumberedMembershipAndLegacyAddresses) {
         TEndpointElectorSafe elector;
         const TEndpointKey owner("proxy", 17);
+        UNIT_ASSERT(elector.IsSessionOwnerPresent(owner));
+        elector.SetNewState({});
         UNIT_ASSERT(!elector.IsSessionOwnerPresent(owner));
         elector.SetNewState({{"proxy", 0}, {"alias", 0}});
         UNIT_ASSERT(elector.IsSessionOwnerPresent(owner));

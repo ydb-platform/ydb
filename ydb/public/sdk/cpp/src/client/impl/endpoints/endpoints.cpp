@@ -157,7 +157,11 @@ TEndpointChannels TEndpointElectorSafe::GetChannels() const {
 bool TEndpointElectorSafe::IsSessionOwnerPresent(const TEndpointKey& owner, std::uint64_t reportedNodeId) const {
     std::shared_lock guard(Mutex_);
     const auto nodeId = reportedNodeId ? reportedNodeId : owner.NodeId;
-    return nodeId && HasNodeIds_ ? KnownEndpointsByNodeId_.contains(nodeId) : KnownEndpoints_.contains(owner.Endpoint);
+    if (nodeId && HasNodeIds_) {
+        return KnownEndpointsByNodeId_.contains(nodeId);
+    }
+    // A direct connection can create a session before discovery publishes its first snapshot.
+    return KnownEndpoints_.contains(owner.Endpoint) || !MembershipRevision_.load(std::memory_order_relaxed);
 }
 
 TEndpointRecord TEndpointElectorSafe::GetEndpoint(const TEndpointKey& preferredEndpoint, bool onlyPreferred) const {

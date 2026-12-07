@@ -136,14 +136,17 @@ public:
             TResponseCb<TResponse>&& userCb,
             TGRpcConnectionsImpl* connections,
             std::shared_ptr<IQueueClientContext> context,
-            const std::string& endpoint)
+            const std::string& endpoint,
+            bool discoveryPollExpired = false)
         : TGenericCbHolder<TResponseCb<TResponse>>(std::move(userCb), connections, std::move(context))
         , GRpcStatus_(std::move(status))
         , Endpoint_(endpoint)
+        , DiscoveryPollExpired_(discoveryPollExpired)
     { }
 
     void Process(void*) override {
         TPlainStatus status(GRpcStatus_, Endpoint_, {});
+        status.DiscoveryPollExpired = DiscoveryPollExpired_;
 
         if (!Endpoint_.empty()) {
             std::string msg = "Grpc error response on endpoint ";
@@ -165,6 +168,7 @@ public:
 private:
     NYdbGrpc::TGrpcStatus GRpcStatus_;
     std::string Endpoint_;
+    bool DiscoveryPollExpired_;
 };
 
 template<typename TResponse>

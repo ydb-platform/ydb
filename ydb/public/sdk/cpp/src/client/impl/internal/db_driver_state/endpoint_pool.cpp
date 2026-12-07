@@ -33,6 +33,7 @@ TEndpointPool::~TEndpointPool() {
 std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::UpdateAsync(
     EUpdate reason, std::function<void(const TEndpointUpdateResult&)> onUpdate) {
     NThreading::TFuture<TEndpointUpdateResult> future;
+    bool hadSnapshotHash;
     {
         std::unique_lock guard(Mutex_);
         const bool renewal = reason == EUpdate::RenewLongPoll;
@@ -63,7 +64,7 @@ std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::Updat
             return {};
         }
         if ((renewal && !longPoll && !needsFullRefresh) ||
-            (reason == EUpdate::UserRequest && !SnapshotHash_.empty() && !needsFullRefresh)) {
+            (reason == EUpdate::UserRequest && RenewalPending_ && !SnapshotHash_.empty() && !needsFullRefresh)) {
             return {};
         }
         FullRefreshRequested_ = false;
@@ -73,8 +74,9 @@ std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::Updat
         }
         DiscoveryPromise_ = NThreading::NewPromise<TEndpointUpdateResult>();
         future = DiscoveryPromise_.GetFuture();
+        hadSnapshotHash = !SnapshotHash_.empty();
     }
-    auto handler = [this, onUpdate = std::move(onUpdate)](const TAsyncListEndpointsResult& future) {
+    auto handler = [this, hadSnapshotHash, onUpdate = std::move(onUpdate)](const TAsyncListEndpointsResult& future) {
         TListEndpointsResult result = future.GetValue();
         std::vector<std::string> removed;
         if (result.DiscoveryStatus.Ok() && !result.Unchanged) {
@@ -152,7 +154,9 @@ std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::Updat
             LastUpdateTime_ = TInstant::Now().MicroSeconds();
             removed = Elector_.SetNewState(std::move(records));
         }
-        TEndpointUpdateResult update{std::move(removed), result.DiscoveryStatus, result.Unchanged};
+        // Only legacy discovery retries the same request after an empty full snapshot.
+        const bool retryOnEmpty = !hadSnapshotHash && result.Result.snapshot_hash().empty();
+        TEndpointUpdateResult update{std::move(removed), result.DiscoveryStatus, result.Unchanged, retryOnEmpty};
         if (onUpdate) {
             onUpdate(update);
         }

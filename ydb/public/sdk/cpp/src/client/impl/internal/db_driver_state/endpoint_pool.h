@@ -30,6 +30,7 @@ struct TEndpointUpdateResult {
     std::vector<std::string> Removed;
     TPlainStatus DiscoveryStatus;
     bool Unchanged = false;
+    bool RetryOnEmpty = false;
 };
 
 class TEndpointPool {

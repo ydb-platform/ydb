@@ -598,7 +598,7 @@ TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr d
         auto result = future.ExtractValue();
         return driverScope->RunGuarded(
             [&] {
-                if (!hash.empty() && ((!result.DiscoveryStatus.Endpoint.empty() && result.DiscoveryStatus.Status == EStatus::CLIENT_DEADLINE_EXCEEDED)
+                if (!hash.empty() && (result.DiscoveryStatus.DiscoveryPollExpired
                     || (cancelled && result.DiscoveryStatus.Status == EStatus::CLIENT_CANCELLED)
                     || (result.DiscoveryStatus.Ok() && result.Result.snapshot_hash() == hash))) {
                     result.Unchanged = true;
@@ -694,6 +694,19 @@ void TGRpcConnectionsImpl::SetDiscoveryMutator(IDiscoveryMutatorApi::TMutatorCb&
 
 const TLog& TGRpcConnectionsImpl::GetLog() const {
     return Log;
+}
+
+void TGRpcConnectionsImpl::CompleteEmptyPoolRequest(const IQueueClientContextPtr& context, std::function<void(TPlainStatus)> callback) {
+    // The caller may be the only worker that can drain the bounded response queue.
+    ScheduleCallback(TDuration::Zero(), [queue = ResponseQueue_, requestContext = context, callback = std::move(callback)](bool ok) mutable {
+        queue->Post([ok, context = std::move(requestContext), callback = std::move(callback)]() mutable {
+            const bool cancelled = !ok || context->IsCancelled();
+            context.reset();
+            callback(cancelled
+                ? TPlainStatus(EStatus::CLIENT_CANCELLED, "Request was cancelled")
+                : TPlainStatus(EStatus::UNAVAILABLE, "Endpoint list is empty"));
+        });
+    }, context);
 }
 
 void TGRpcConnectionsImpl::EnqueueResponse(IObjectInQueue* action) {

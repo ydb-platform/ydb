@@ -1,3 +1,4 @@
+#include <ydb/library/testlib/helpers.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <ydb/core/util/actorsys_test/testactorsys.h>
 #include <ydb/core/mind/bscontroller/self_heal.h>
@@ -47,38 +48,42 @@ void RegisterDiskResponders(TTestActorSystem& runtime, const TIntrusivePtr<TBlob
     }
 }
 
-TIntrusivePtr<TBlobStorageGroupInfo> CreateGroup() {
+TIntrusivePtr<TBlobStorageGroupInfo> CreateGroup(TBlobStorageGroupType groupType = TBlobStorageGroupType::Erasure4Plus2Block) {
     TVector<TActorId> actorIds;
-    for (ui32 i = 0; i < 8; ++i) {
+    for (ui32 i = 0; i < groupType.BlobSubgroupSize(); ++i) {
         actorIds.push_back(MakeBlobStorageVDiskID(1, 1000 + i, 1000));
     }
-    return MakeIntrusive<TBlobStorageGroupInfo>(TBlobStorageGroupType::Erasure4Plus2Block, 1u, 0u, 1u, &actorIds,
+    return MakeIntrusive<TBlobStorageGroupInfo>(groupType, 1u, 0u, 1u, &actorIds,
         TBlobStorageGroupInfo::EEM_NONE, TBlobStorageGroupInfo::ELCP_INITIAL, TCypherKey(), TGroupId::FromValue(0x82000000));
 }
 
 TEvControllerUpdateSelfHealInfo::TGroupContent Convert(const TIntrusivePtr<TBlobStorageGroupInfo>& info,
-        std::set<ui32> faultyIndexes, std::vector<E> status) {
+        std::set<ui32> faultyIndexes, std::vector<E> status, std::set<ui32> phantomsOnlyIndexes = {}) {
     TEvControllerUpdateSelfHealInfo::TGroupContent res;
     res.Generation = info->GroupGeneration;
     res.Type = info->Type;
-    res.Geometry = std::make_shared<TGroupGeometryInfo>(CreateGroupGeometry(TBlobStorageGroupType::Erasure4Plus2Block));
+    res.Geometry = std::make_shared<TGroupGeometryInfo>(CreateGroupGeometry(info->Type));
     for (ui32 i = 0; i < info->GetTotalVDisksNum(); ++i) {
         auto& x = res.VDisks[info->GetVDiskId(i)];
         x.Location = {1, 1000 + i, 1000};
         x.RequiresReassignment = x.UnavailabilityRisk = faultyIndexes.count(i);
         x.Decommitted = false;
         x.IsSelfHealReasonDecommit = false;
-        x.OnlyPhantomsRemain = false;
-        x.IsReady = !x.UnavailabilityRisk;
         x.ReadySince = TMonotonic::Zero();
         x.VDiskStatus = i < status.size() ? status[i] : E::READY;
+        x.IsReady = x.VDiskStatus == E::READY;
+        x.OnlyPhantomsRemain = x.VDiskStatus == E::REPLICATING && phantomsOnlyIndexes.count(i);
     }
     return res;
 }
 
 void ValidateCmd(const TActorId& parentId, TTestActorSystem& runtime, ui32 groupId, ui32 groupGeneration,
         ui32 failRealmIdx, ui32 failDomainIdx, ui32 vdiskIdx) {
-    auto res = runtime.WaitForEdgeActorEvent({parentId});
+    const auto timeoutId = runtime.AllocateEdgeActor(1);
+    runtime.Schedule(TDuration::Minutes(1), new IEventHandle(timeoutId, {}, new TEvents::TEvWakeup), nullptr, 1);
+    auto res = runtime.WaitForEdgeActorEvent({parentId, timeoutId});
+    runtime.DestroyActor(timeoutId);
+    UNIT_ASSERT_EQUAL(res->GetTypeRewrite(), TEvBlobStorage::TEvControllerConfigRequest::EventType);
     auto *m = res->Get<TEvBlobStorage::TEvControllerConfigRequest>();
     UNIT_ASSERT(m->SelfHeal);
     auto& record = m->Record;
@@ -94,7 +99,38 @@ void ValidateCmd(const TActorId& parentId, TTestActorSystem& runtime, ui32 group
     UNIT_ASSERT_VALUES_EQUAL(reassign.GetVDiskIdx(), vdiskIdx);
 }
 
+void ValidateNoCmd(const TActorId& parentId, TTestActorSystem& runtime) {
+    runtime.Schedule(TDuration::Minutes(30),
+        new IEventHandle(TEvents::TSystem::Wakeup, 0, parentId, {}, nullptr, 0), nullptr, 1);
+    auto res = runtime.WaitForEdgeActorEvent({parentId});
+    UNIT_ASSERT_EQUAL(res->GetTypeRewrite(), TEvents::TSystem::Wakeup);
+}
+
 Y_UNIT_TEST_SUITE(SelfHealActorTest) {
+
+    Y_UNIT_TEST_TWIN(BlockParityFailureModel, block82) {
+        for (ui32 failures = 1; failures <= 3; ++failures) {
+            RunTestCase([&](const TActorId& selfHealId, const TActorId& parentId, TTestActorSystem& runtime) {
+                auto info = CreateGroup(block82 ? TBlobStorageGroupType::Erasure8Plus2Block : TBlobStorageGroupType::Erasure4Plus2Block);
+                RegisterDiskResponders(runtime, info);
+                const ui32 index = info->GetTotalVDisksNum() - 1;
+                auto content = Convert(info, {index}, {});
+                for (ui32 i = 1; i < failures; ++i) {
+                    content.VDisks.at(info->GetVDiskId(index - i)).UnavailabilityRisk = true;
+                }
+                auto ev = std::make_unique<TEvControllerUpdateSelfHealInfo>();
+                ev->GroupsToUpdate[info->GroupID] = std::move(content);
+                runtime.Send(new IEventHandle(selfHealId, parentId, ev.release()), 1);
+                if (failures <= 2) {
+                    const auto id = info->GetVDiskId(index);
+                    ValidateCmd(parentId, runtime, id.GroupID.GetRawId(), id.GroupGeneration,
+                        id.FailRealm, id.FailDomain, id.VDisk);
+                } else {
+                    ValidateNoCmd(parentId, runtime);
+                }
+            });
+        }
+    }
 
     Y_UNIT_TEST(SingleErrorDisk) {
         RunTestCase([&](const TActorId& selfHealId, const TActorId& parentId, TTestActorSystem& runtime) {
@@ -107,16 +143,25 @@ Y_UNIT_TEST_SUITE(SelfHealActorTest) {
         });
     }
 
-    Y_UNIT_TEST(NoMoreThanOneReplicating) {
+    Y_UNIT_TEST_TWIN(UnavailableFaultyDiskWithPhantomsOnlyIsReassigned, block82) {
         RunTestCase([&](const TActorId& selfHealId, const TActorId& parentId, TTestActorSystem& runtime) {
-            auto info = CreateGroup();
+            auto info = CreateGroup(block82 ? TBlobStorageGroupType::Erasure8Plus2Block : TBlobStorageGroupType::Erasure4Plus2Block);
+            RegisterDiskResponders(runtime, info);
+            auto ev = std::make_unique<TEvControllerUpdateSelfHealInfo>();
+            ev->GroupsToUpdate[info->GroupID] = Convert(info, {0}, {E::ERROR, E::REPLICATING}, {1});
+            runtime.Send(new IEventHandle(selfHealId, parentId, ev.release()), 1);
+            ValidateCmd(parentId, runtime, 0x82000000, 1, 0, 0, 0);
+        });
+    }
+
+    Y_UNIT_TEST_TWIN(NoMoreThanOneReplicating, block82) {
+        RunTestCase([&](const TActorId& selfHealId, const TActorId& parentId, TTestActorSystem& runtime) {
+            auto info = CreateGroup(block82 ? TBlobStorageGroupType::Erasure8Plus2Block : TBlobStorageGroupType::Erasure4Plus2Block);
             RegisterDiskResponders(runtime, info);
             auto ev = std::make_unique<TEvControllerUpdateSelfHealInfo>();
             ev->GroupsToUpdate[info->GroupID] = Convert(info, {0}, {E::ERROR, E::REPLICATING});
             runtime.Send(new IEventHandle(selfHealId, parentId, ev.release()), 1);
-            runtime.Schedule(TDuration::Minutes(30), new IEventHandle(TEvents::TSystem::Wakeup, 0, parentId, {}, nullptr, 0), nullptr, 1);
-            auto res = runtime.WaitForEdgeActorEvent({parentId});
-            UNIT_ASSERT_EQUAL(res->GetTypeRewrite(), TEvents::TSystem::Wakeup);
+            ValidateNoCmd(parentId, runtime);
         });
     }
 

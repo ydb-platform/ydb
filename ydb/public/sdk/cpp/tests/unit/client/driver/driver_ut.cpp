@@ -657,11 +657,27 @@ not-base64
 
     Y_UNIT_TEST(LongPollRecoveryWithEmptyPool) {
         TPortManager ports;
-        TMockTableService table;
+        class TStreamingTableService : public TMockTableService {
+        public:
+            TManualEvent SendPart;
+
+            grpc::Status StreamExecuteScanQuery(grpc::ServerContext*, const Ydb::Table::ExecuteScanQueryRequest*,
+                grpc::ServerWriter<Ydb::Table::ExecuteScanQueryPartialResponse>* writer) override {
+                writer->SendInitialMetadata();
+                SendPart.WaitI();
+                Ydb::Table::ExecuteScanQueryPartialResponse part;
+                part.set_status(Ydb::StatusIds::SUCCESS);
+                writer->Write(part);
+                return grpc::Status::OK;
+            }
+        } table;
         const auto tablePort = ports.GetPort();
-        auto tableServer = StartGrpcServer(TStringBuilder() << "127.0.0.1:" << tablePort, table);
+        const std::string tableAddress = TStringBuilder() << "127.0.0.1:" << tablePort;
+        auto tableServer = StartGrpcServer(tableAddress, table);
         TManualEvent pollStarted, releasePoll, refreshStarted, releaseRefresh, backoffStarted, unexpectedRequest;
-        TManualEvent networkBlocked, releaseNetwork, recoveryStarted, releaseRecovery, refreshedAfterReadvertisement;
+        TManualEvent networkBlocked, releaseNetwork, recoveryStarted, releaseRecovery, refreshedAfterReadvertisement, reading;
+        TManualEvent hashlessRetryStarted, releaseHashlessRetry;
+        std::atomic<TDeadline::TimePoint> emptyReplyAt;
         std::atomic_uint fullRequests = 0, polls = 0;
         TMockDiscoveryService discovery;
         auto& snapshot = discovery.MockResults["/Root"];
@@ -694,6 +710,10 @@ not-base64
             } else if (fullRequest == 4) {
                 recoveryStarted.Signal();
                 releaseRecovery.WaitI();
+                emptyReplyAt = TDeadline::Clock::now();
+            } else if (fullRequest == 7) {
+                hashlessRetryStarted.Signal();
+                releaseHashlessRetry.WaitI();
             }
             if (fullRequest == 2 || fullRequest == 7) {
                 snapshot.set_snapshot_hash(fullRequest == 2 ? "restored" : "reoffered");
@@ -704,6 +724,9 @@ not-base64
                 snapshot.clear_endpoints();
                 snapshot.set_snapshot_hash("empty");
             } else if (fullRequest == 5) {
+                if (TDeadline::Clock::now() < emptyReplyAt.load() + DISCOVERY_RECHECK_PERIOD) {
+                    unexpectedRequest.Signal();
+                }
                 snapshot.clear_snapshot_hash();
             } else if (fullRequest == 8) {
                 snapshot.clear_snapshot_hash();
@@ -715,9 +738,26 @@ not-base64
         };
         const std::string address = TStringBuilder() << "127.0.0.1:" << ports.GetPort();
         auto server = StartGrpcServer(address, discovery);
+        class TObservedExecutor : public IExecutor {
+        public:
+            std::atomic<bool> WatchNextPost = false;
+            TManualEvent Posting;
+            void DoStart() override { Pool_->Start(); }
+            void Stop() override { Pool_->Stop(); }
+            bool IsAsync() const override { return true; }
+            void Post(TFunction&& task) override {
+                if (WatchNextPost.exchange(false)) {
+                    Posting.Signal();
+                }
+                Pool_->Post(std::move(task));
+            }
+        private:
+            IExecutor::TPtr Pool_ = CreateThreadPoolExecutor(1, 3);
+        };
+        auto executor = std::make_shared<TObservedExecutor>();
         TDriver driver(TDriverConfig().SetEndpoint(address).SetDatabase("/Root")
             .SetDiscoveryMode(EDiscoveryMode::Async).SetMaxQueuedRequests(3)
-            .SetNetworkThreadsNum(1).SetExecutor(CreateThreadPoolExecutor(1, 3))
+            .SetNetworkThreadsNum(1).SetExecutor(executor)
             .SetDiscoveryLongPolling(true, TDuration::Minutes(5)));
         TTableClient client(driver);
         const auto connections = CreateInternalInterface(driver);
@@ -728,10 +768,12 @@ not-base64
             done.GetFuture().GetValue(TDuration::Seconds(3));
         };
         Y_DEFER {
+            table.SendPart.Signal();
             releaseNetwork.Signal();
             releasePoll.Signal();
             releaseRefresh.Signal();
             releaseRecovery.Signal();
+            releaseHashlessRetry.Signal();
         };
         UNIT_ASSERT(pollStarted.WaitT(TDuration::Seconds(10)));
         connections->ScheduleCallback(TDuration::Zero(), [&](bool) {
@@ -739,11 +781,11 @@ not-base64
             releaseNetwork.WaitI();
         });
         UNIT_ASSERT(networkBlocked.WaitT(TDuration::Seconds(3)));
-        auto cancelRequest = [&] {
+        auto cancelRequest = [&](std::shared_ptr<void> owner = {}) {
             auto context = connections->CreateContext();
             auto result = NThreading::NewPromise<std::pair<EStatus, std::thread::id>>();
             connections->Run<Ydb::Table::V1::TableService, Ydb::Table::CreateSessionRequest, Ydb::Table::CreateSessionResponse>(
-                Ydb::Table::CreateSessionRequest{}, [result](auto*, TPlainStatus status) mutable {
+                Ydb::Table::CreateSessionRequest{}, [result, owner = std::move(owner)](auto*, TPlainStatus status) mutable {
                     result.SetValue(std::pair{status.Status, std::this_thread::get_id()});
                 }, &Ydb::Table::V1::TableService::Stub::AsyncCreateSession, state, {}, context);
             context->Cancel();
@@ -769,6 +811,26 @@ not-base64
         const auto [status, thread] = cancelled.GetValue(TDuration::Seconds(3));
         UNIT_ASSERT_VALUES_EQUAL(status, EStatus::CLIENT_CANCELLED);
         UNIT_ASSERT(thread == responseThread);
+
+        TTableClient direct(driver, TClientSettings().DiscoveryEndpoint(tableAddress).DiscoveryMode(EDiscoveryMode::Off));
+        auto stream = direct.StreamExecuteScanQuery("SELECT 1").GetValue(TDuration::Seconds(3));
+        UNIT_ASSERT(stream.IsSuccess());
+        auto read = NThreading::NewPromise<bool>();
+        connections->PostToResponseQueue([stream, read, &reading]() mutable {
+            auto part = stream.ReadNext();
+            reading.Signal();
+            read.SetValue(part.Wait(TDuration::Seconds(5)) && part.GetValue().IsSuccess());
+        });
+        UNIT_ASSERT(reading.WaitT(TDuration::Seconds(3)));
+        for (int i = 0; i < 3; ++i) {
+            executor->Post([] {});
+        }
+        executor->WatchNextPost = true;
+        auto rejected = client.CreateSession();
+        UNIT_ASSERT(executor->Posting.WaitT(TDuration::Seconds(3)));
+        table.SendPart.Signal();
+        UNIT_ASSERT_C(read.GetFuture().GetValue(TDuration::Seconds(6)), "A full response queue blocked the gRPC stream read");
+        UNIT_ASSERT_VALUES_EQUAL(rejected.GetValue(TDuration::Seconds(3)).GetStatus(), EStatus::UNAVAILABLE);
 
         connections->SetDiscoveryMutator([&](auto*, TStatus status, const auto&) {
             if (status.GetStatus() == EStatus::TRANSPORT_UNAVAILABLE && polls.load() == 3) {
@@ -797,9 +859,24 @@ not-base64
         UNIT_ASSERT_VALUES_EQUAL(waiting.GetValue(TDuration::Seconds(3)).GetStatus(), EStatus::UNAVAILABLE);
         UNIT_ASSERT_VALUES_EQUAL(fullRequests.load(), 4u);
         UNIT_ASSERT_VALUES_EQUAL(client.CreateSession().GetValue(TDuration::Seconds(3)).GetStatus(), EStatus::UNAVAILABLE);
+        if (fullRequests.load() == 4) {
+            UNIT_ASSERT(connections->ScheduleFuture(DISCOVERY_RECHECK_PERIOD).GetValue(TDuration::Seconds(10)));
+            UNIT_ASSERT_VALUES_EQUAL(client.CreateSession().GetValue(TDuration::Seconds(3)).GetStatus(), EStatus::UNAVAILABLE);
+        }
         UNIT_ASSERT_VALUES_EQUAL(fullRequests.load(), 5u);
-        // After withdrawal, the same request waits across an empty hashless snapshot.
-        UNIT_ASSERT(client.CreateSession().GetValue(TDuration::Seconds(3)).IsSuccess());
+        auto shortAfterWithdrawal = client.CreateSession(TCreateSessionSettings().ClientTimeout(TDuration::Seconds(1)));
+        UNIT_ASSERT(hashlessRetryStarted.WaitT(TDuration::Seconds(3)));
+        auto waitingAfterWithdrawal = client.CreateSession();
+        auto released = NThreading::NewPromise<bool>();
+        auto owner = std::shared_ptr<void>(nullptr, [released](void*) mutable {
+            released.SetValue(TGRpcConnectionsImpl::IsCurrentThreadInSdkCallback());
+        });
+        UNIT_ASSERT(cancelRequest(std::move(owner)).GetValue(TDuration::Seconds(3)) == std::make_pair(EStatus::CLIENT_CANCELLED, responseThread));
+        UNIT_ASSERT(released.GetFuture().GetValue(TDuration::Seconds(3)));
+        UNIT_ASSERT_VALUES_EQUAL(shortAfterWithdrawal.GetValue(TDuration::Seconds(3)).GetStatus(), EStatus::CLIENT_DEADLINE_EXCEEDED);
+        UNIT_ASSERT(!waitingAfterWithdrawal.IsReady());
+        releaseHashlessRetry.Signal();
+        UNIT_ASSERT(waitingAfterWithdrawal.GetValue(TDuration::Seconds(3)).IsSuccess());
         // The new offer resumes polling and its first failure triggers a full refresh.
         UNIT_ASSERT(refreshedAfterReadvertisement.WaitT(TDuration::Seconds(3)));
         UNIT_ASSERT_VALUES_EQUAL(fullRequests.load(), 8u);

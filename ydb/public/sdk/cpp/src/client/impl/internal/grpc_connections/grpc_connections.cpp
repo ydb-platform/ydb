@@ -4,8 +4,6 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/exceptions/exceptions.h>
 #include <ydb/public/sdk/cpp/src/client/impl/observability/constants.h>
 
-#include <library/cpp/threading/future/subscription/subscription.h>
-
 #include <string>
 #include <utility>
 
@@ -700,25 +698,26 @@ const TLog& TGRpcConnectionsImpl::GetLog() const {
 void TGRpcConnectionsImpl::WaitForDiscovery(const TEndpointPool::TUpdate& update, TDeadline deadline,
     const IQueueClientContextPtr& context, std::function<void(const TEndpointUpdateResult&)> callback)
 {
-    if (update.Future.Initialized() && !update.HadSnapshotHash) {
+    if (update.Future.Initialized() && !update.WatchRequestContext) {
         update.Future.Subscribe([callback = std::move(callback)](const auto& future) { callback(future.GetValue()); });
         return;
     }
 
+    DiscoveryDispatcher_->Start();
     auto alarmContext = context;
     std::optional<NThreading::TSubscriptionId> subscription;
     if (update.Future.Initialized()) {
         // Wake only this request's alarm when the shared refresh completes.
         alarmContext = context->CreateContext();
-        subscription = NThreading::TSubscriptionManager::Default()->Subscribe(update.Future,
+        subscription = DiscoverySubscriptions_->Subscribe(update.Future,
             [alarmContext](const auto&) { alarmContext->Cancel(); });
     }
-    auto deliver = [queue = ResponseQueue_, context = context, callback = std::move(callback), future = update.Future, deadline, subscription](bool ok) mutable {
+    auto deliver = [this, subscriptions = DiscoverySubscriptions_, context = context, callback = std::move(callback),
+                    future = update.Future, deadline, subscription](bool ok) mutable {
         if (subscription) {
-            NThreading::TSubscriptionManager::Default()->Unsubscribe(*subscription);
+            subscriptions->Unsubscribe(*subscription);
         }
-        // The submitting thread may be the only worker that can drain the response queue.
-        queue->Post([context = std::move(context), callback = std::move(callback), future = std::move(future), deadline, ok]() mutable {
+        PostDiscoveryResponse([context = std::move(context), callback = std::move(callback), future = std::move(future), deadline, ok]() mutable {
             const bool ready = future.Initialized() && future.HasValue();
             const bool cancelled = context->IsCancelled() || (!ok && !ready);
             context.reset();
@@ -735,6 +734,13 @@ void TGRpcConnectionsImpl::WaitForDiscovery(const TEndpointPool::TUpdate& update
     };
     const auto at = update.Future.Initialized() ? deadline : TDeadline::Now();
     MakeIntrusive<TScheduledCallback>(std::move(deliver))->StartAt(grpc::TimePoint<TDeadline>(at).raw_time(), alarmContext.get());
+}
+
+void TGRpcConnectionsImpl::PostDiscoveryResponse(std::function<void()> response) {
+    // Posting to the configured executor can block. Each task holds a QueuedRequests_ slot until delivery starts.
+    DiscoveryDispatcher_->Post([this, scope = DriverScope_, response = std::move(response)]() mutable {
+        scope->RunGuarded([&] { PostToResponseQueue(std::move(response)); }, [&] { response(); });
+    });
 }
 
 void TGRpcConnectionsImpl::EnqueueResponse(IObjectInQueue* action) {
@@ -754,6 +760,7 @@ void TGRpcConnectionsImpl::EnqueueResponse(IObjectInQueue* action) {
 
 void TGRpcConnectionsImpl::StopResponseQueue() {
     std::call_once(ResponseQueueStopOnce_, [this] {
+        DiscoveryDispatcher_->Stop();
         ResponseQueue_->Stop();
     });
 }

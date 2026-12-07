@@ -16,6 +16,8 @@
 
 #include <ydb/public/sdk/cpp/src/library/issue/yql_issue_message.h>
 
+#include <library/cpp/threading/future/subscription/subscription.h>
+
 #include <atomic>
 #include <mutex>
 #include <optional>
@@ -804,7 +806,7 @@ private:
     YDB_ASAN_SIZE_ATTRIBUTES
     void WithServiceConnection(TCallback callback, TDbDriverStatePtr dbState,
         const TEndpointKey& preferredEndpoint, TRpcRequestSettings::TEndpointPolicy endpointPolicy,
-        const IQueueClientContextPtr& context, TDeadline deadline, bool allowDiscovery = true)
+        const IQueueClientContextPtr& context, TDeadline deadline, bool allowDiscovery = true, bool watchRequestContext = false)
     {
         using TConnection = std::unique_ptr<TServiceConnection<TService>>;
         TConnection serviceConnection;
@@ -869,15 +871,17 @@ private:
                 if (!update.Future.Initialized()) {
                     dbState->StatCollector.IncReqFailNoEndpoint();
                 }
+                update.WatchRequestContext |= watchRequestContext;
                 WaitForDiscovery(update, deadline, context, [this, callback = std::move(callback), dbState, preferredEndpoint,
-                    endpointPolicy, context = context, deadline, driverScope = DriverScope_](const TEndpointUpdateResult& updateResult) mutable {
+                    endpointPolicy, context = context, deadline, watchRequestContext = update.WatchRequestContext,
+                    driverScope = DriverScope_](const TEndpointUpdateResult& updateResult) mutable {
                     --QueuedRequests_;
                     driverScope->RunGuarded(
                         [&] {
                             auto discoveryStatus = updateResult.DiscoveryStatus;
                             if (discoveryStatus.Status == EStatus::SUCCESS) {
                                 WithServiceConnection<TService>(std::move(callback), dbState, preferredEndpoint, endpointPolicy,
-                                    context, deadline, updateResult.RetryOnEmpty);
+                                    context, deadline, updateResult.RetryOnEmpty, watchRequestContext);
                             } else {
                                 context.reset();
                                 callback(
@@ -902,6 +906,7 @@ private:
 
     void WaitForDiscovery(const TEndpointPool::TUpdate& update, TDeadline deadline, const IQueueClientContextPtr& context,
         std::function<void(const TEndpointUpdateResult&)> callback);
+    void PostDiscoveryResponse(std::function<void()> response);
     void EnqueueResponse(IObjectInQueue* action);
     void StopResponseQueue();
 
@@ -914,6 +919,8 @@ private:
 
     const std::size_t ClientThreadsNum_;
     std::shared_ptr<IExecutor> ResponseQueue_;
+    const IExecutor::TPtr DiscoveryDispatcher_ = CreateThreadPoolExecutor(1);
+    const NThreading::TSubscriptionManagerPtr DiscoverySubscriptions_ = NThreading::TSubscriptionManager::NewInstance();
     std::once_flag ResponseQueueStopOnce_;
 
     const std::string DefaultDiscoveryEndpoint_;

@@ -23,10 +23,6 @@ namespace {
 
 namespace NYdb::inline Dev {
 
-using namespace std::chrono_literals;
-
-constexpr TDeadline::Duration DISCOVERY_RECHECK_PERIOD = 5s; // period to run periodic discovery task
-
 TDbDriverState::TDbDriverState(
     const std::string& database,
     const std::string& discoveryEndpoint,

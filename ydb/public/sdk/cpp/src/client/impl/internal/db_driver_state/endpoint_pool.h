@@ -16,6 +16,7 @@ namespace NYdb::inline Dev {
 
 constexpr int PESSIMIZATION_DISCOVERY_THRESHOLD = 50; // percent of endpoints pessimized by transport error to start recheck
 constexpr TDuration ENDPOINT_UPDATE_PERIOD = TDuration::Minutes(1); // period to perform endpoints update in "normal" case
+constexpr auto DISCOVERY_RECHECK_PERIOD = std::chrono::seconds(5);
 
 struct TListEndpointsResult {
     Ydb::Discovery::ListEndpointsResult Result;
@@ -41,7 +42,7 @@ public:
     struct TUpdate {
         NThreading::TFuture<TEndpointUpdateResult> Future;
         bool Started = false;
-        bool HadSnapshotHash = false;
+        bool WatchRequestContext = false;
     };
     TUpdate UpdateAsync(
         EUpdate reason = EUpdate::FullRefresh, std::function<void(const TEndpointUpdateResult&)> onUpdate = {});
@@ -80,6 +81,7 @@ private:
     bool RenewalPending_ = false;
     TDeadline::TimePoint NextPollAt_ = TDeadline::TimePoint::min();
     TDeadline::TimePoint NextProbeAt_ = TDeadline::TimePoint::min();
+    TDeadline::TimePoint NextDemandRefreshAt_ = TDeadline::TimePoint::min();
     bool LongPollFailed_ = false;
     bool LongPollInFlight_ = false;
     bool FullRefreshRequested_ = false;

@@ -34,8 +34,11 @@ TEndpointPool::TUpdate TEndpointPool::UpdateAsync(
     EUpdate reason, std::function<void(const TEndpointUpdateResult&)> onUpdate) {
     NThreading::TFuture<TEndpointUpdateResult> future;
     bool hadSnapshotHash;
+    bool inPollBackoff;
     {
         std::unique_lock guard(Mutex_);
+        const auto now = TDeadline::Clock::now();
+        inPollBackoff = now < NextProbeAt_;
         const bool renewal = reason == EUpdate::RenewLongPoll;
         if (renewal) {
             RenewalPending_ = false;
@@ -52,11 +55,10 @@ TEndpointPool::TUpdate TEndpointPool::UpdateAsync(
                 }
                 return {}; // Requests only wait for a bounded, hashless refresh.
             }
-            return {DiscoveryPromise_.GetFuture(), false, !SnapshotHash_.empty()};
+            return {DiscoveryPromise_.GetFuture(), false, !SnapshotHash_.empty() || inPollBackoff};
         }
-        const auto now = TDeadline::Clock::now();
         const bool needsFullRefresh = FullRefreshRequested_ || NeedsFullRefresh();
-        const bool longPoll = renewal && !needsFullRefresh && !SnapshotHash_.empty() && now >= NextProbeAt_;
+        const bool longPoll = renewal && !needsFullRefresh && !SnapshotHash_.empty() && !inPollBackoff;
         if (longPoll && now < NextPollAt_) {
             auto reschedule = PrepareRenewal(NextPollAt_);
             guard.unlock();
@@ -64,7 +66,8 @@ TEndpointPool::TUpdate TEndpointPool::UpdateAsync(
             return {};
         }
         if ((renewal && !longPoll && !needsFullRefresh) ||
-            (reason == EUpdate::UserRequest && RenewalPending_ && !SnapshotHash_.empty() && !needsFullRefresh)) {
+            (reason == EUpdate::UserRequest && !SnapshotHash_.empty() &&
+                ((RenewalPending_ && !needsFullRefresh) || (inPollBackoff && now < NextDemandRefreshAt_)))) {
             return {};
         }
         FullRefreshRequested_ = false;
@@ -76,7 +79,8 @@ TEndpointPool::TUpdate TEndpointPool::UpdateAsync(
         future = DiscoveryPromise_.GetFuture();
         hadSnapshotHash = !SnapshotHash_.empty();
     }
-    auto handler = [this, hadSnapshotHash, onUpdate = std::move(onUpdate)](const TAsyncListEndpointsResult& future) {
+    const bool demandProbe = reason == EUpdate::UserRequest && hadSnapshotHash && inPollBackoff;
+    auto handler = [this, hadSnapshotHash, demandProbe, onUpdate = std::move(onUpdate)](const TAsyncListEndpointsResult& future) {
         TListEndpointsResult result = future.GetValue();
         std::vector<std::string> removed;
         if (result.DiscoveryStatus.Ok() && !result.Unchanged) {
@@ -172,6 +176,9 @@ TEndpointPool::TUpdate TEndpointPool::UpdateAsync(
                 }
             }
             const auto now = TDeadline::Clock::now();
+            if (demandProbe) {
+                NextDemandRefreshAt_ = now + DISCOVERY_RECHECK_PERIOD;
+            }
             if (LongPollInFlight_) {
                 if (result.Unchanged || result.DiscoveryStatus.Ok()) {
                     if (result.DiscoveryStatus.Status != EStatus::CLIENT_CANCELLED) {
@@ -179,6 +186,7 @@ TEndpointPool::TUpdate TEndpointPool::UpdateAsync(
                     }
                 } else if (LongPollFailed_) {
                     NextProbeAt_ = now + TDeadline::SafeDurationCast(ENDPOINT_UPDATE_PERIOD);
+                    NextDemandRefreshAt_ = now;
                 } else {
                     LongPollFailed_ = true;
                     FullRefreshRequested_ = true;
@@ -202,7 +210,7 @@ TEndpointPool::TUpdate TEndpointPool::UpdateAsync(
     };
 
     Provider_().Subscribe(handler);
-    return {future, true, hadSnapshotHash};
+    return {future, true, hadSnapshotHash || inPollBackoff};
 }
 
 std::string TEndpointPool::GetInFlightSnapshotHash() {

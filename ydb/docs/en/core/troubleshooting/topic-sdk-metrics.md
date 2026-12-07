@@ -1,4 +1,4 @@
-# Diagnosing topic clients using SDK metrics
+# Diagnosing Topic Clients Using SDK Metrics
 
 This article describes typical scenarios for finding the causes of delays in reading, writing, and acknowledging messages using the [topic metrics](../reference/ydb-sdk/observability/metrics/opentelemetry.md#topic-metrics) of the {{ ydb-short-name }} SDK. Metric names in the scenarios are given without the `ydb.topic.reader.` and `ydb.topic.writer.` prefixes. How to aggregate metrics over time and across application instances is described in the section [{#T}](../reference/ydb-sdk/observability/metrics/opentelemetry.md#topic-aggregation).
 
@@ -8,7 +8,7 @@ The `message.processing.duration` and `compression.duration` histograms are publ
 
 {% endnote %}
 
-## Reader is reading slowly {#reader-slow}
+## Reader Is Reading Slowly {#reader-slow}
 
 1. Check the server-side lag using the [`topic.partition.lag_messages_max`](../reference/observability/metrics/index.md#topics_partitions) metric. If the value is `0`, there are no unread messages on the server. If it is growing, the Reader is lagging behind — proceed to the SDK metrics.
 1. Check `rate(delivered.messages)` — the rate at which the SDK delivers messages to the application.
@@ -23,7 +23,7 @@ The `message.processing.duration` and `compression.duration` histograms are publ
 
 The SDK does not measure the time it takes to process a message in the application code: it starts after the message is delivered and is not included in `message.processing.duration`.
 
-## Messages stopped arriving at the application {#reader-stopped}
+## Messages Stopped Arriving at the Application {#reader-stopped}
 
 1. `rate(delivered.messages)` is `0` — the SDK is not delivering messages to the application.
 1. Check `partition_session.count`: does the application instance have open partition sessions.
@@ -31,7 +31,7 @@ The SDK does not measure the time it takes to process a message in the applicati
 1. Check `session.errors`. Errors with `retry_decision="stop"` mean that the Reader has been finally stopped. Constantly recurring errors with `retry_decision="retry"` indicate a reconnection loop.
 1. Check `credit_balance_bytes`. If it is greater than zero, but `rate(received.messages)` and `rate(received.bytes)` are `0`, the SDK is ready to receive data, but the server is not transmitting it — check the server and the network. If it is near zero with an empty buffer, the SDK has not requested new data.
 
-## Commit is not advancing {#reader-commit}
+## Commit Is Not Advancing {#reader-commit}
 
 Compare the growth rate of the counters in the chain `delivered.messages` → `commit.queued` → `commit.acknowledged`:
 
@@ -41,30 +41,30 @@ Compare the growth rate of the counters in the chain `delivered.messages` → `c
 
 On the server side, the number of uncommitted messages is shown by the [`topic.partition.committed_lag_messages_max`](../reference/observability/metrics/index.md#topics_partitions) metric.
 
-## Partitions are distributed unevenly {#reader-partitions}
+## Partitions Are Distributed Unevenly {#reader-partitions}
 
 Compare `partition_session.count` for the same `topic` across application instances: this shows which instances are reading many partitions and which are idle.
 
-## Writing has stopped {#writer-stopped}
+## Writing Has Stopped {#writer-stopped}
 
 1. The application is writing, but `rate(written.messages)` is `0` — acknowledgments from the server are not arriving.
 1. Check `session.errors`: `retry_decision="stop"` means the Writer has stopped, recurring errors with `retry_decision="retry"` indicate attempts to restore the session.
 1. Compare `rate(sending.messages)` and `sending.oldest_age`. If there is an incoming stream and the age is growing, the SDK is accepting messages, but the oldest one has not been acknowledged. If there is no incoming stream, check the write calls and [buffer filling](#writer-buffer).
 
-## Messages take a long time to prepare or wait for acknowledgment {#writer-slow}
+## Messages Take a Long Time to Prepare or Wait for Acknowledgment {#writer-slow}
 
 1. Compare `message.processing.duration` and `compression.duration`. If both are growing, check the message size and the compression operation. If only the processing time is growing, check the SDK queues.
 1. If preparation is fast, but `sending.oldest_age` is growing, the message is waiting for the write stream to become ready or for the server to acknowledge it.
 1. If `message.ack.duration` is growing, check `session.errors`, the network, and the [server-side topic metrics](../reference/observability/metrics/index.md#topics).
 
-## One Writer is stuck, the others are writing {#writer-stuck}
+## One Writer Is Stuck, the Others Are Writing {#writer-stuck}
 
 1. Find the application instance and `writer.name` with the maximum `sending.oldest_age`.
 1. For it, compare `rate(sending.messages)` and `rate(written.messages)` over the same interval and check `session.errors`.
 
 The overall stream can hide the stoppage of a single Writer, so for diagnostics do not aggregate metrics by `writer.name`.
 
-## Writer buffer is filling up {#writer-buffer}
+## Writer Buffer Is Filling Up {#writer-buffer}
 
 1. Compare `buffer.used.bytes` with `buffer.limit.bytes`. If there is not enough space for the next message, the write waits for the buffer to be freed or fails — depending on the SDK and the write method.
 1. Check `buffer.wait.duration` — the time spent waiting for space in the buffer. A short overflow between metric collections is visible here, not in `buffer.used.bytes`.

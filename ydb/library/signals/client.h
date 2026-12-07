@@ -13,11 +13,21 @@ class TValueAggregationAgent;
 
 class TValueAggregationClient: TNonCopyable {
 private:
-    std::atomic<i64> Value;
+    std::atomic<i64> Value{0};
+    const std::shared_ptr<std::atomic<bool>> Written;
     std::optional<TInstant> DeadlineActuality;
+
+    void MarkWritten() {
+        if (Written && !Written->load(std::memory_order_relaxed)) {
+            Written->store(true, std::memory_order_release);
+        }
+    }
+
 public:
-    TValueAggregationClient() {
-        Value = 0;
+    TValueAggregationClient() = default;
+
+    explicit TValueAggregationClient(std::shared_ptr<std::atomic<bool>> written)
+        : Written(std::move(written)) {
     }
 
     std::optional<i64> GetValue(const TInstant reqInstant) const {
@@ -37,13 +47,16 @@ public:
         if (d) {
             DeadlineActuality = d;
         }
+        MarkWritten();
     }
 
     void Add(const i64 v) {
         Value += v;
+        MarkWritten();
     }
     void Remove(const i64 v) {
         Value -= v;
+        MarkWritten();
     }
 };
 

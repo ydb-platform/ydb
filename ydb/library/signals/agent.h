@@ -6,6 +6,7 @@
 
 namespace NKikimr::NColumnShard {
 class TCommonCountersOwner;
+class TLazyValue;
 
 class TSignalAggregations {
 public:
@@ -20,11 +21,14 @@ public:
     }
 };
 
+// The SUM/MIN/MAX signals are registered on the first status after a client was written,
+// so an aggregation nobody writes is not exported.
 class TValueAggregationAgent: TNonCopyable {
 private:
-    ::NMonitoring::TDynamicCounters::TCounterPtr ValueSignalSum;
-    ::NMonitoring::TDynamicCounters::TCounterPtr ValueSignalMin;
-    ::NMonitoring::TDynamicCounters::TCounterPtr ValueSignalMax;
+    const std::shared_ptr<TLazyValue> ValueSignalSum;
+    const std::shared_ptr<TLazyValue> ValueSignalMin;
+    const std::shared_ptr<TLazyValue> ValueSignalMax;
+    const std::shared_ptr<std::atomic<bool>> Written = std::make_shared<std::atomic<bool>>(false);
     mutable std::list<std::shared_ptr<TValueAggregationClient>> Values;
     TMutex Mutex;
 
@@ -34,7 +38,6 @@ private:
 public:
     TValueAggregationAgent(const TString& signalName, const TCommonCountersOwner& signalsOwner);
     void ResendStatus() const;
-    void UnregisterClient(std::list<TValueAggregationClient*>::iterator it);
 
     std::shared_ptr<TValueAggregationClient> GetClient();
 };

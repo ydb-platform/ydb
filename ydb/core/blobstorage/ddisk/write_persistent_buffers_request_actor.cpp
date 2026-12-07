@@ -75,33 +75,20 @@ namespace NKikimr::NDDisk {
     }
 
     void TWritePersistentBuffersRequestActor::Handle(TEvents::TEvUndelivered::TPtr ev) {
-        if (ev->Get()->SourceType != TEvWritePersistentBuffer::EventType) {
-            return;
+        // Only parts are sent with delivery tracking, so the cookie identifies the part. Events aren't
+        // filtered by source type: when the actor system has no Interconnect proxy for the destination
+        // node, it reports the session subscription wrapper instead of TEvWritePersistentBuffer.
+        const auto* msg = ev->Get();
+        TStringBuf reason;
+        if (msg->Reason == TEvents::TEvUndelivered::Disconnected) {
+            reason = "node disconnected";
+        } else if (msg->SourceType == TEvWritePersistentBuffer::EventType) {
+            reason = "no such PersistentBuffer";
+        } else {
+            reason = "no route to the node";
         }
-        const ui64 partCookie = ev->Cookie;
-        auto itCookie = InflightParts.find(partCookie);
-        if (itCookie == InflightParts.end()) {
-            // A lost session reports the same part through TEvNodeDisconnected too.
-            return;
-        }
-        const ui64 cookie = itCookie->second;
-        InflightParts.erase(itCookie);
-        auto itInflight = Inflights.find(cookie);
-        Y_ABORT_UNLESS(itInflight != Inflights.end());
-        auto& i = itInflight->second;
-
-        auto itInflight2 = i.Inflights.find(partCookie);
-        Y_ABORT_UNLESS(itInflight2 != i.Inflights.end());
-        auto& inflight = itInflight2->second;
-        Y_ABORT_UNLESS(!inflight.Received);
-        inflight.Status = NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR;
-        inflight.ErrorReason = TStringBuilder() << "PersistentBuffer write was not delivered: "
-            << (ev->Get()->Reason == TEvents::TEvUndelivered::ReasonActorUnknown
-                ? "no such PersistentBuffer"
-                : "node disconnected");
-        inflight.Received = true;
-        i.Received++;
-        CheckReply(cookie);
+        CompletePart(ev->Cookie, NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR,
+            TStringBuilder() << "PersistentBuffer write was not delivered: " << reason, -1, -1);
     }
 
     void TWritePersistentBuffersRequestActor::CheckReply(ui64 cookie) {
@@ -113,16 +100,22 @@ namespace NKikimr::NDDisk {
         }
     }
 
-    void TWritePersistentBuffersRequestActor::Handle(TEvWritePersistentBufferResult::TPtr ev) {
-        auto partCookie = ev->Cookie;
+    void TWritePersistentBuffersRequestActor::CompletePart(
+        ui64 partCookie,
+        NKikimrBlobStorage::NDDisk::TReplyStatus::E status,
+        TString errorReason,
+        double freeSpace,
+        double pdiskNormalizedOccupancy)
+    {
         auto itCookie = InflightParts.find(partCookie);
         if (itCookie == InflightParts.end()) {
-            // The part was already failed by TEvNodeDisconnected. That event reports the end of
-            // one session, while this result may have come through a newer one.
+            // The part was already completed. A lost session reports a part through both
+            // TEvUndelivered and TEvNodeDisconnected. TEvNodeDisconnected reports the end of one
+            // session, while a result may come through a newer one.
             return;
         }
         auto cookie = itCookie->second;
-        InflightParts.erase(partCookie);
+        InflightParts.erase(itCookie);
         auto itInflight = Inflights.find(cookie);
         Y_ABORT_UNLESS(itInflight != Inflights.end());
         auto& i = itInflight->second;
@@ -130,15 +123,21 @@ namespace NKikimr::NDDisk {
         auto itInflight2 = i.Inflights.find(partCookie);
         Y_ABORT_UNLESS(itInflight2 != i.Inflights.end());
         auto& inflight = itInflight2->second;
-        inflight.Status = ev->Get()->Record.GetStatus();
-        inflight.ErrorReason = ev->Get()->Record.GetErrorReason();
-        inflight.FreeSpace = ev->Get()->Record.GetFreeSpace();
-        inflight.PDiskNormalizedOccupancy = ev->Get()->Record.GetPDiskNormalizedOccupancy();
-        if (!inflight.Received) {
-            inflight.Received = true;
-            i.Received++;
-        }
+        inflight.Status = status;
+        inflight.ErrorReason = std::move(errorReason);
+        inflight.FreeSpace = freeSpace;
+        inflight.PDiskNormalizedOccupancy = pdiskNormalizedOccupancy;
+        // A part leaves InflightParts when it's received.
+        Y_ABORT_UNLESS(!inflight.Received);
+        inflight.Received = true;
+        i.Received++;
         CheckReply(cookie);
+    }
+
+    void TWritePersistentBuffersRequestActor::Handle(TEvWritePersistentBufferResult::TPtr ev) {
+        const auto& record = ev->Get()->Record;
+        CompletePart(ev->Cookie, record.GetStatus(), record.GetErrorReason(), record.GetFreeSpace(),
+            record.GetPDiskNormalizedOccupancy());
     }
 
     void TWritePersistentBuffersRequestActor::Handle(TEvReadPersistentBufferResult::TPtr ev) {

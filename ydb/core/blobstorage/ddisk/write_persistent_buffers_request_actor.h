@@ -53,6 +53,12 @@ namespace NKikimr::NDDisk {
         void CheckReply(ui64 cookie);
         void Reply(ui64 cookie);
         void ReplyAndFinish(ui64 cookie);
+        void CompletePart(
+            ui64 partCookie,
+            NKikimrBlobStorage::NDDisk::TReplyStatus::E status,
+            TString errorReason,
+            double freeSpace,
+            double pdiskNormalizedOccupancy);
         void Handle(TEvReadPersistentBufferResult::TPtr ev);
         void Handle(TEvWritePersistentBufferResult::TPtr ev);
         void Handle(TEvWritePersistentBuffers::TPtr ev);

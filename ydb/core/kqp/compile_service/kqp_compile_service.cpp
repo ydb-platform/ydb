@@ -112,7 +112,7 @@ struct TKqpCompileRequest {
     bool UsePessimisticLocks;
     bool CollectDiagnostics = false;
     // Per-attempt cache state. A PREPARE restarted from text keeps its client context and deadline.
-    struct TCacheAttempt {
+    struct TCompileAttempt {
         std::optional<TPreCboCacheEntry> SourceEntry;
         ui64 SourceConfigGeneration = 0;
         TQueryCacheEntryToken StaleEntry;
@@ -122,7 +122,7 @@ struct TKqpCompileRequest {
         bool HasExecutionSettingsOverride = false;
         bool EnablePreCboCache = false;
     };
-    TCacheAttempt Attempt;
+    TCompileAttempt Attempt;
     ui64 ConfigGeneration = 0;
 
     bool IsClientPrepare() const {
@@ -131,11 +131,12 @@ struct TKqpCompileRequest {
 
     bool HasTempTables() const { return TempTablesState && !TempTablesState->TempTables.empty(); }
 
-    void SetCompilationSource(const TQueryCacheRecord& record, ui64 generation) {
-        if (const auto* source = record.GetPreCboEntry()) {
-            Attempt.SourceEntry = *source;
-            Attempt.SourceConfigGeneration = generation;
-        }
+    void SetSourceGraph(const TPreCboCacheEntry& source, ui64 generation) {
+        Attempt.SourceEntry = source;
+        Attempt.SourceConfigGeneration = generation;
+    }
+
+    void ApplyExecutionSettings() {
         if (!GUCSettings) {
             GUCSettings = std::make_shared<TGUCSettings>();
         }
@@ -307,21 +308,11 @@ private:
     THashMap<TKqpQueryId, TKqpCompileRequest> ActiveRequests;
 };
 
-// Temporary rollout policy. Once V1 is removed, the service can use the V2 rules directly.
-class TCompileCachePolicy {
-public:
-    explicit TCompileCachePolicy(bool useV2) : UseV2(useV2) {}
-
-    TKqpRequestsQueue::TJoinable GetJoinable(const TKqpRequestsQueue& queue, const TKqpCompileRequest& active) const {
-        return queue.GetJoinable(active, /*isolateContexts=*/UseV2);
-    }
-
-    bool UsesV2() const { return UseV2; }
-
+class TKqpCompileService : public TActorBootstrapped<TKqpCompileService> {
     enum class EWrite { Skip, Publish, DiscardRejected };
     enum class EWaitForUid { None, ClientPrepares, AllPrepares };
 
-    struct TPublication {
+    struct TCachePublication {
         EWrite Write = EWrite::Skip;
         ECacheMissPolicy OnMiss = ECacheMissPolicy::Skip;
         EWaitForUid WaitForUid = EWaitForUid::None;
@@ -336,17 +327,18 @@ public:
         }
     };
 
-    TPublication ForResponse(const TKqpCompileRequest& active, const TKqpRequestsQueue::TJoinable& waiting,
+    // The V1 compatibility rules can be removed once the V2 rollout is complete.
+    TCachePublication DecideCachePublication(const TKqpCompileRequest& active, const TKqpRequestsQueue::TJoinable& waiting,
         bool allowCache, bool stale, bool tableClash) const
     {
-        TPublication rule;
+        TCachePublication rule;
         rule.ExplicitPrepare = active.IsClientPrepare();
         bool insertOnMiss = active.CompileSettings.KeepInCache;
         if (allowCache && !tableClash) {
             rule.Write = EWrite::Publish;
         }
 
-        if (UseV2) {
+        if (CompileCacheV2) {
             const auto counts = [](const TKqpCompileRequest& r) {
                 return !r.Attempt.IsRecompile && !r.CompileSettings.IsWarmupCompilation && r.IsIntrestedInResult();
             };
@@ -378,11 +370,6 @@ public:
         return rule;
     }
 
-private:
-    const bool UseV2;
-};
-
-class TKqpCompileService : public TActorBootstrapped<TKqpCompileService> {
     enum class EDatabaseType {
         Unknown,
         Dedicated,
@@ -405,7 +392,7 @@ public:
         std::optional<TKqpFederatedQuerySetup> federatedQuerySetup
         )
         : QueryCache(std::move(queryCache))
-        , CachePolicy(compileCacheV2)
+        , CompileCacheV2(compileCacheV2)
         , TableServiceConfig(tableServiceConfig)
         , QueryServiceConfig(queryServiceConfig)
         , KqpSettings(kqpSettings)
@@ -786,7 +773,8 @@ private:
         compileRequest.Attempt.RecompileByUid = compileRequest.Attempt.RevalidatePgCompatibility;
 
         if (source) {
-            compileRequest.SetCompilationSource(record, ConfigGeneration);
+            compileRequest.SetSourceGraph(*source, ConfigGeneration);
+            compileRequest.ApplyExecutionSettings();
             compileRequest.Query.SetDisablePgCompatibility(disablePgCompatibility);
         }
 
@@ -855,7 +843,7 @@ private:
                         {"cache", compileResult->Query->SerializeToString()});
                 }
                 query = *compileResult->Query;
-            } else if (record && CachePolicy.UsesV2()) {
+            } else if (record && CompileCacheV2) {
                 query = record.GetQuery();
                 query.SetDisablePgCompatibility(disablePgCompatibility);
             } else if (modeChanged && !request.Query) {
@@ -873,8 +861,11 @@ private:
             compileRequest.Attempt.RevalidatePgCompatibility = modeChanged;
 
             compileRequest.Attempt.IsRecompile = true;
-            if (record && CachePolicy.UsesV2()) {
-                compileRequest.SetCompilationSource(record, ConfigGeneration);
+            if (record && CompileCacheV2) {
+                if (const auto* source = record.GetPreCboEntry()) {
+                    compileRequest.SetSourceGraph(*source, ConfigGeneration);
+                }
+                compileRequest.ApplyExecutionSettings();
                 if (!modeChanged && compileRequest.CanShareCompilation() && record.GetQuery().UserSid() == request.UserToken->GetUserSID()) {
                     compileRequest.Attempt.StaleEntry = request.StaleEntry;
                 }
@@ -933,9 +924,9 @@ private:
                 }
             };
             if (compileResult->Status == Ydb::StatusIds::SUCCESS) {
-                auto waiting = CachePolicy.GetJoinable(RequestsQueue, compileRequest);
-                const auto rule = CachePolicy.ForResponse(compileRequest, waiting, compileResult->AllowCache, isStale, hasTempTablesNameClashes);
-                if (rule.Write == TCompileCachePolicy::EWrite::DiscardRejected) {
+                auto waiting = RequestsQueue.GetJoinable(compileRequest, /*isolateContexts=*/CompileCacheV2);
+                const auto rule = DecideCachePublication(compileRequest, waiting, compileResult->AllowCache, isStale, hasTempTablesNameClashes);
+                if (rule.Write == EWrite::DiscardRejected) {
                     const auto discardRejectedPlan = [&](const TKqpCompileRequest& request) {
                         if (!request.Attempt.StaleEntry.expired()) {
                             QueryCache->EraseIfCurrent(request.Uid, request.Attempt.StaleEntry);
@@ -953,7 +944,7 @@ private:
                         QueryCache->CountSourceAccesses(compileRequest.Uid, compileRequest.Attempt.SourceEntry->Info,
                             {.Count = rule.ClientDeliveries, .RefreshTtl = compileRequest.CompileSettings.KeepInCache});
                     }
-                } else if (rule.Write == TCompileCachePolicy::EWrite::Publish) {
+                } else if (rule.Write == EWrite::Publish) {
                     if (isStale) {
                         YDB_LOG_DEBUG_CTX(ctx, "Skipped caching compile result from stale config generation",
                             {"queryUid", compileResult->Uid},
@@ -1061,8 +1052,8 @@ private:
         StartCheckQueriesTtlTimer();
     }
 
-    static void DeferUnpublishedPrepares(TKqpRequestsQueue::TJoinable& waiting, const TCompileCachePolicy::TPublication& rule) {
-        if (rule.WaitForUid == TCompileCachePolicy::EWaitForUid::None) {
+    static void DeferUnpublishedPrepares(TKqpRequestsQueue::TJoinable& waiting, const TCachePublication& rule) {
+        if (rule.WaitForUid == EWaitForUid::None) {
             return;
         }
         EraseIf(waiting, [&](auto it) {
@@ -1077,7 +1068,7 @@ private:
     }
 
     TQueryCacheRecord UpdateQueryCache(const TActorContext& ctx, const TKqpCompileRequest& request,
-        const TKqpCompileResult::TConstPtr& result, const TPreCboGraphPtr& graph, const TCompileCachePolicy::TPublication& rule)
+        const TKqpCompileResult::TConstPtr& result, const TPreCboGraphPtr& graph, const TCachePublication& rule)
     {
         TQueryCacheWrite write{
             .PreCboGraph = graph,
@@ -1303,7 +1294,7 @@ private:
 
 private:
     TKqpQueryCachePtr QueryCache;
-    const TCompileCachePolicy CachePolicy;
+    const bool CompileCacheV2;
     EDatabaseType DatabaseType = EDatabaseType::Unknown;
     bool DatabaseTypeCheckScheduled = false;
     TDuration DatabaseTypeRetryDelay = TDuration::Seconds(1);

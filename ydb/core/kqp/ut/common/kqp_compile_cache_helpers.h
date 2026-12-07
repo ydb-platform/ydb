@@ -1,7 +1,6 @@
 #pragma once
 
 #include <ydb/core/kqp/common/compile_cache/types.h>
-#include <ydb/core/kqp/common/kqp.h>
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/common/simple/temp_tables.h>
@@ -10,44 +9,6 @@
 #include <library/cpp/testing/unittest/registar.h>
 
 namespace NKikimr::NKqp::NTest {
-
-class TTestQueryReplayBackend : public IQueryReplayBackend {
-public:
-    explicit TTestQueryReplayBackend(std::shared_ptr<TVector<TString>> collected)
-        : Collected(std::move(collected))
-    {}
-
-    void Collect(const TString& queryData) override {
-        Collected->push_back(queryData);
-    }
-
-    void UpdateConfig(const NKikimrConfig::TTableServiceConfig&) override {
-    }
-
-    bool IsNull() override {
-        return false;
-    }
-
-private:
-    std::shared_ptr<TVector<TString>> Collected;
-};
-
-class TTestQueryReplayBackendFactory : public IQueryReplayBackendFactory {
-public:
-    explicit TTestQueryReplayBackendFactory(std::shared_ptr<TVector<TString>> collected)
-        : Collected(std::move(collected))
-    {}
-
-    IQueryReplayBackend* Create(
-        const NKikimrConfig::TTableServiceConfig&,
-        TIntrusivePtr<TKqpCounters>) override
-    {
-        return new TTestQueryReplayBackend(Collected);
-    }
-
-private:
-    std::shared_ptr<TVector<TString>> Collected;
-};
 
 struct TFakePreCboGraph final : TPreCboGraph {
     explicit TFakePreCboGraph(ui64 bytes = 1024) : Bytes(bytes) {}

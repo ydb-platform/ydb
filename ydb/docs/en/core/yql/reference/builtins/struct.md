@@ -81,7 +81,7 @@ If the entered field does not exist, an error is returned.
 Arguments:
 
 1. struct - the original structure;
-2. key - the name of the field;
+2. key - the field name, known during compilation. Table Service requires a string literal; Query Service also accepts an expression evaluable during compilation;
 3. new_value - a new value of the field.
 
 ### Examples

@@ -114,7 +114,7 @@ ReplaceMember(struct:Struct<...key:T..>, key:String, new_value:U) -> Struct<...k
 Аргументы:
 
 1. struct - исходная структура;
-2. key - имя поля;
+2. key - имя поля, известное во время компиляции. В Table Service нужен строковый литерал; в Query Service допустимо также выражение, вычисляемое при компиляции;
 3. new_value - новое значение поля.
 
 ### Примеры

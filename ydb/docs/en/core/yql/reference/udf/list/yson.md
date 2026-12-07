@@ -183,11 +183,11 @@ Yson::ConvertToStringDict(Resource<'Yson2.Node'>?) -> Dict<String,String>
 
 With `AutoConvert` disabled, conversions generally require a matching node type. Exceptions include integer nodes converted to `Double` and the strings `"true"` and `"false"` converted to `Bool`.
 
-Since version 2025.05, it is recommended to use the [As*/TryAs*](#ysonas) functions to cast a Yson node to a specific primitive type, list or dictionary, and `Yson::ConvertTo` in other cases.
+Since version 2025.05, it is recommended to use the [As*/TryAs*](#ysonas) functions to check the exact type of a Yson node and extract its value. They do not convert between types or use `AutoConvert`: for example, `TryAsInt64` returns `NULL` for a `Double` node containing `5.5`, whereas `AsInt64` fails the query. If you need type conversion, use the corresponding `ConvertTo*` function with the required [options](#ysonoptions). Use `Yson::ConvertTo` to convert nested containers.
 
 {% endnote %}
 
-`Yson::ConvertTo` is a polymorphic function that converts the data type that is specified in the second argument and supports containers (lists, dictionaries, tuples, structures, and so on) into a Yson resource.
+`Yson::ConvertTo` is a polymorphic function that converts a Yson node to the data type specified in the second argument and supports nested containers (lists, dictionaries, tuples, structures, and so on).
 
 ### Example
 
@@ -237,7 +237,7 @@ The above functions are short notations for a typical use case: `Yson::YPath`: g
 
 {% note warning %}
 
-Since version 2025.05, it is recommended to use `Yson::Lookup` to retrieve a node by key and the [As*/TryAs*](#ysonas) function when further type refinement is needed.
+Since version 2025.05, it is recommended to use `Yson::Lookup` to retrieve a node by key and the [As*/TryAs*](#ysonas) functions to check its exact type. If you need automatic type conversion with `AutoConvert`, use the typed `Lookup*` functions with the required [options](#ysonoptions): `As*/TryAs*` do not replace this conversion.
 
 In most cases, instead of multiple `Yson::Lookup` functions, consider converting data using the `Yson::ConvertTo` function to a set of dictionaries, lists, and primitive types.
 
@@ -260,7 +260,7 @@ Lets you get a part of the resource based on the source resource and the part's 
 
 {% note warning %}
 
-Since version 2025.05, it is recommended to use `Yson::YPath` to retrieve a node by key and the [As*/TryAs*](#ysonas) function when further type refinement is required.
+Since version 2025.05, it is recommended to use `Yson::YPath` to retrieve a node by path and the [As*/TryAs*](#ysonas) functions to check its exact type. If you need automatic type conversion with `AutoConvert`, use the typed `YPath*` functions with the required [options](#ysonoptions): `As*/TryAs*` do not replace this conversion.
 
 In most cases, instead of multiple `Yson::YPath` functions, consider converting data using the `Yson::ConvertTo` function to a set of dictionaries, lists, and primitive types.
 
@@ -431,7 +431,7 @@ SELECT ListFlatMap(Yson::Iterate($yson), ($x)->(IF($x.Value IS NOT NULL, $x.Valu
 ```
 
 ```yql
--- Search for a key with a given name at any level
+-- Search for a key with a given name at any level (including attribute names)
 $yson = '{a={b={c=1}};e={f=2}}'y;
 SELECT ListHasItems(ListFilter(Yson::Iterate($yson), ($x)->($x.Key == 'b'))); -- true
 ```
@@ -454,7 +454,8 @@ $yson = @@{
 }@@y;
 
 SELECT ListFlatMap(Yson::Iterate($yson), ($x)->(
-IF(Yson::IsDict($x.PreValue) and not Yson::Contains($x.PreValue,'children'), Yson::LookupString($x.PreValue, 'name')))); -- [bar]
+    -- In this example, name values must be strings.
+    IF(Yson::IsDict($x.PreValue) and not DictHasItems(Yson::Attributes($x.PreValue)) and not Yson::Contains($x.PreValue,'children'), Yson::LookupString($x.PreValue, 'name')))); -- [bar]
 ```
 
 ## Yson::As... and Yson::TryAs... {#ysonas}
@@ -587,7 +588,7 @@ Yson::MutUpsert(Linear<Resource<Yson2.MutNode>>, Resource<Yson2.Node>) -> Linear
 Available since version [YQL 2025.05](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2025.05.md#yson-module).
 Replaces the current node in the Yson tree being modified with the specified Yson subtree.
 
-In this version, container attributes saved when descending to a child remain after value replacement. For example, descending to `b` in `<a=1>{b=2}`, rewinding, and replacing the root with `3` produces `<a=1>3`. Replacing the root before descending produces `3`. This also applies to value replacement by [`MutInsert`](#mutinsert) and [`MutUpdate`](#mutupdate). Do not rely on these functions to remove attributes.
+In this version, container attributes saved when a descent attempt materializes the container remain after value replacement. For example, descending to `b` in `<a=1>{b=2}`, rewinding, and replacing the root with `3` produces `<a=1>3`. Replacing the root before descending produces `3`. This also applies to value replacement by [`MutInsert`](#mutinsert) and [`MutUpdate`](#mutupdate). Do not rely on these functions to remove attributes. This can happen even after `MutTryDown` returns `false`: looking up a missing key in `<a=1>{b=2}` leaves the cursor at the root, but a subsequent replacement with `3` retains the saved attribute and produces `<a=1>3`.
 
 ### Examples
 
@@ -725,7 +726,11 @@ The `MutDown` function is not allowed to create new keys in dictionaries. It can
 If the current node has the `Invalid` or `Deleted` state, the `MutDownOrCreate` function first creates it as an empty list or dictionary, depending on the location type.
 For `MutDownOrCreate`, use a location that matches the current node type: a key for a dictionary, or an index with a modifier for a list. `MutDown` raises an error when the node type does not match the location type.
 
-In this version, `MutDownOrCreate` does not report a list index outside the allowed range and leaves the current node unchanged. The `=` modifier selects an existing element only. For example, `=2` does not move within `[1;2]`, so a subsequent `MutUpsert` replaces the current list. Use `>last` to append an element.
+For `MutTryDown`, a `true` result reports a successful cursor move; it does not guarantee that the target node has a value. A deleted dictionary entry can still be found. Use [`MutExists`](#mutexists) to check whether the current node exists.
+
+Choose the location based on the known type of the current node. In this version, `MutDownOrCreate` can also silently remain at the parent when the node type does not match the location type. For example, for `[1;2]`, after `MutDown($m, '=0')` and `MutRewind($m)`, calling `MutDownOrCreate($m, 'a')` does not move the position, and a subsequent `MutUpsert($m, '3'y)` replaces the whole list with `3`. In other states, such a mismatch may raise an error, so the absence of an error does not confirm a successful descent.
+
+In this version, `MutDownOrCreate` does not report a list index outside the allowed range and does not move the current position. If the current node was `Invalid` or `Deleted`, it may still be initialized as an empty list. The `=` modifier selects existing elements only: `=2` in `[1;2]` does not move the position, so a subsequent `MutUpsert` replaces the whole current list. Use `>last` to append an element.
 
 ### Examples
 
@@ -802,7 +807,7 @@ SELECT Block(($arg)->{
 ```yql
 SELECT Block(($arg)->{
     $m = Udf(Yson::Mutate, $arg as Depends)('[1;2]'y);
-    $m = Yson::MutDownOrCreate($m, 'a'); -- error, current node is not a dictionary
+    $m = Yson::MutDown($m, 'a'); -- error, current node is not a dictionary
     return Yson::MutFreeze($m);
 });
 ```

@@ -1077,6 +1077,8 @@ A side effect is not:
 
 The optimizer should not remove the evaluation of such an expression, and generally should not change the number of its evaluations, if it depends, for example, on each row of a table.
 
+This annotation does not force an unused named expression to be evaluated: SQL translation may discard it. If the call must run, consume its result in an evaluated part of the query, for example with `SELECT WithSideEffects($write())`, where `$write` is your function with a side effect.
+
 In Table Service, the `mode` argument must be a string literal. Query Service also accepts an expression evaluable during query compilation. A non-literal argument uses `EvaluateAtom`, which Table Service does not support even when the expression is constant.
 
 Possible values ​​of mode:
@@ -1165,7 +1167,7 @@ SELECT Block(($arg)->{
 
 The only argument must be evaluable during compilation: it cannot depend on column values of the current row or parameters declared with `DECLARE`. Supplying the parameter at execution time does not make its value available during compilation. This restriction applies to both APIs.
 
-`EvaluateAtom` evaluates names, such as a table name in a [named expression](../syntax/expressions.md#named-nodes). Dynamic name support depends on the API: use Query Service; Table Service does not support `EvaluateAtom`.
+`EvaluateAtom` evaluates names, such as a table name in a [named expression](../syntax/expressions.md#named-nodes). The name must be computed during query compilation. Use Query Service for computed names; Table Service does not support `EvaluateAtom`.
 
 ### Examples
 
@@ -1326,14 +1328,14 @@ Arguments:
 `TestBit` works the following way for the string argument:
 
 1. For the second argument (the number of the bit) the corresponding byte **from the beginning of the string** is chosen.
-2. Next, for the given byte the corresponding LSB is chosen.
+2. Next, the bit within that byte is selected. Bytes and bits are numbered from 0; bits are counted from the least significant bit.
 
 ### Examples
 
 ```yql
 SELECT
     TestBit(1u, 0), -- true
-    TestBit('ax', 12), -- true (second byte, fourth bit)
+    TestBit('a\x10', 12), -- true (second byte, bit index 4, counting from 0)
     SetBit(8u, 0); -- 9
 ```
 

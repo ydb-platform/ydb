@@ -72,6 +72,8 @@ Result type: a structure with the fields of the type `String?`.
 
 For more information about working with structures in YQL, see the [section on containers](../../types/containers.md).
 
+During query compilation, `Re2::Capture` parses the pattern with default options to determine the result fields. The supplied `options` apply at runtime and do not override this preliminary check. For example, `Re2::IsValidRegexp("[", Re2::Options(true AS Literal))` returns `true`, but `Re2::Capture("[", Re2::Options(true AS Literal))("[")` fails during query compilation.
+
 ## Re2::FindAndConsume {#findandconsume}
 
 Searches for all occurrences of the regular expression in the passed text and returns a list of values corresponding to the parenthesized part of the regular expression for each occurrence.
@@ -89,7 +91,7 @@ Returns the number of non-overlapping substrings of the input string that have m
 
 ## Re2::IsValidRegexp {#isvalidregexp}
 
-Checks if the passed string is a valid regular expression pattern according to Re2 syntax. The optional `options` parameter allows you to validate the pattern using the same parsing settings that would be used by other Re2 functions, ensuring consistency in validation.
+Checks if the passed string is a valid regular expression pattern according to Re2 syntax. The optional `options` parameter specifies parsing settings for validation. Successful validation with these settings does not guarantee that the pattern will pass the preliminary check with default options in [`Re2::Capture`](#capture).
 
 ## Re2::Options {#options}
 

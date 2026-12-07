@@ -329,7 +329,11 @@ public:
 
 class TShardingFilter: public IFetchingStep {
     NColumnShard::TStepDetails BuildStatisticsDetails(const NCommon::TSpecialReadContext* context) const override {
-        return NCommon::BuildShardingFilterStatistics(context);
+        NColumnShard::TShardingFilterStepDetails details;
+        if (context) {
+            details.Columns = NCommon::ResolveStatisticsColumns(context->GetShardingColumns()->GetColumnIds(), context);
+        }
+        return details;
     }
 
 private:

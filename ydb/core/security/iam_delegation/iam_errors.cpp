@@ -209,7 +209,7 @@ EIamServiceHealth IamServiceHealth(const NYdbGrpc::TGrpcStatus& status) {
     return EIamServiceHealth::Healthy;
 }
 
-bool IsDefiniteMutationRefusal(const NYdbGrpc::TGrpcStatus& status) {
+bool IsDefiniteMutationRefusal(const NYdbGrpc::TGrpcStatus& status, EIamMutation mutation) {
     if (status.InternalError) {
         return false;
     }
@@ -220,7 +220,30 @@ bool IsDefiniteMutationRefusal(const NYdbGrpc::TGrpcStatus& status) {
                     || details.code() != status.GRpcStatusCode) {
                 return false;
             }
-            return std::any_of(details.details().begin(), details.details().end(), IsServiceNotEnabled);
+            // The provider emits one business detail, optionally alongside
+            // request/debug metadata. Mixed or unfamiliar reasons are inconclusive.
+            const google::protobuf::Any* reason = nullptr;
+            for (const auto& detail : details.details()) {
+                if (detail.Is<google::rpc::DebugInfo>() || detail.Is<google::rpc::RequestInfo>()) {
+                    continue;
+                }
+                if (reason) {
+                    return false;
+                }
+                reason = &detail;
+            }
+            if (!reason) {
+                return false;
+            }
+            if (IsServiceNotEnabled(*reason)) {
+                return true;
+            }
+            google::rpc::PreconditionFailure failure;
+            if (!reason->UnpackTo(&failure) || failure.violations_size() != 1) {
+                return false;
+            }
+            const auto& type = failure.violations(0).type();
+            return type == "BAD_RESOURCE_TYPE" || (mutation == EIamMutation::Setup && type == "BAD_SERVICE_ACCOUNT_CLOUD");
         }
         case grpc::StatusCode::UNAUTHENTICATED:
         case grpc::StatusCode::PERMISSION_DENIED:

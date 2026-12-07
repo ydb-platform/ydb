@@ -96,6 +96,36 @@ Y_UNIT_TEST_SUITE(IamAuthenticationFailures) {
         UNIT_ASSERT(!ExplainIamFailure(status).Contains("subject"));
     }
 
+    Y_UNIT_TEST(OnlyUnambiguousDirectValidationRefusalsProveFailure) {
+        google::rpc::Status error;
+        error.set_code(grpc::StatusCode::FAILED_PRECONDITION);
+        error.add_details()->PackFrom(google::rpc::DebugInfo{});
+        auto* detail = error.add_details();
+        const auto definite = [&](EIamMutation mutation) {
+            NYdbGrpc::TGrpcStatus status;
+            status.GRpcStatusCode = grpc::StatusCode::FAILED_PRECONDITION;
+            status.Details = error.SerializeAsString();
+            return IsDefiniteMutationRefusal(status, mutation);
+        };
+        google::rpc::PreconditionFailure failure;
+        auto* reason = failure.add_violations();
+        reason->set_type("BAD_SERVICE_ACCOUNT_CLOUD");
+        detail->PackFrom(failure);
+        UNIT_ASSERT(definite(EIamMutation::Setup));
+        UNIT_ASSERT(!definite(EIamMutation::Revoke));
+        reason->set_type("BAD_RESOURCE_TYPE");
+        detail->PackFrom(failure);
+        UNIT_ASSERT(definite(EIamMutation::Setup));
+        UNIT_ASSERT(definite(EIamMutation::Revoke));
+        failure.add_violations()->set_type("UNRECOGNIZED_REASON");
+        detail->PackFrom(failure);
+        UNIT_ASSERT(!definite(EIamMutation::Setup));
+        failure.mutable_violations()->RemoveLast();
+        detail->PackFrom(failure);
+        error.add_details()->set_type_url("type.googleapis.com/other.Failure");
+        UNIT_ASSERT(!definite(EIamMutation::Setup));
+    }
+
     Y_UNIT_TEST(OnlyTheDisabledServiceReasonIsAllowlisted) {
         google::rpc::Status error;
         error.set_code(grpc::StatusCode::FAILED_PRECONDITION);
@@ -103,7 +133,7 @@ Y_UNIT_TEST_SUITE(IamAuthenticationFailures) {
             NYdbGrpc::TGrpcStatus status;
             status.GRpcStatusCode = grpc::StatusCode::FAILED_PRECONDITION;
             status.Details = error.SerializeAsString();
-            return IsDefiniteMutationRefusal(status);
+            return IsDefiniteMutationRefusal(status, EIamMutation::Setup);
         };
         UNIT_ASSERT(!definite());
         auto* detail = error.add_details();

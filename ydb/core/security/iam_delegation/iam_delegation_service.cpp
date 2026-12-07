@@ -19,8 +19,6 @@ using TControlEvents = NCloud::TEvServiceControlService;
 using TOperationEvents = NCloud::TEvOperationService;
 
 class TIamDelegationService : public TIamActorBase<TIamDelegationService> {
-    enum class ECall { Setup, Revoke };
-
     using TBase = TIamActorBase<TIamDelegationService>;
 
 public:
@@ -122,7 +120,7 @@ private:
         ev.Reset();
 
         YDB_LOG_INFO("SetupDelegation", {"spec", spec.ToString()}, {"subjectId", subject});
-        TDelegationResult result = co_await Run(spec, std::move(subject), ECall::Setup);
+        TDelegationResult result = co_await Run(spec, std::move(subject), EIamMutation::Setup);
         if (result.IsSuccess()) {
             YDB_LOG_INFO("SetupDelegation done", {"spec", spec.ToString()});
         } else {
@@ -139,7 +137,7 @@ private:
         ev.Reset();
 
         YDB_LOG_INFO("RevokeDelegation", {"spec", spec.ToString()});
-        TDelegationResult result = co_await Run(spec, TString(), ECall::Revoke);
+        TDelegationResult result = co_await Run(spec, TString(), EIamMutation::Revoke);
         if (result.IsSuccess()) {
             YDB_LOG_INFO("RevokeDelegation done", {"spec", spec.ToString()});
         } else {
@@ -163,7 +161,7 @@ private:
     // metadata; IAM does not guarantee idempotency for it.
     template<class TRequest, class TResponse>
     async<std::optional<TOperation>> CallOnce(TActorId client, THolder<TRequest> request,
-            TStringBuf method, ECall call, TDelegationResult& result,
+            TStringBuf method, EIamMutation call, TDelegationResult& result,
             TString operationId = {}, TMonotonic deadline = TMonotonic::Max()) {
         deadline = Min(deadline, Now() + Settings.RequestRetryTimeout);
         co_await GetIamCallToken(Credentials, *Clock, deadline);
@@ -216,9 +214,9 @@ private:
                 if (reply->Status.Ok() && !reply->Response.id().empty()) {
                     result.OperationId = reply->Response.id();
                     result.Outcome = EDelegationOperationOutcome::Accepted;
-                } else if (call == ECall::Revoke && IsDelegationReferenceNotFound(reply->Status)) {
+                } else if (call == EIamMutation::Revoke && IsDelegationReferenceNotFound(reply->Status)) {
                     result.Outcome = EDelegationOperationOutcome::Succeeded;
-                } else if (IsDefiniteMutationRefusal(reply->Status)) {
+                } else if (IsDefiniteMutationRefusal(reply->Status, call)) {
                     result.Outcome = EDelegationOperationOutcome::Failed;
                 }
             }
@@ -275,17 +273,17 @@ private:
         proto.set_with_references(false);
     }
 
-    async<TDelegationResult> Run(const TDelegationSpec& spec, TString subject, ECall call) {
+    async<TDelegationResult> Run(const TDelegationSpec& spec, TString subject, EIamMutation call) {
         TDelegationResult result;
         result.Outcome = EDelegationOperationOutcome::Failed;
         try {
             if (spec.ServiceAccountId.empty() || spec.CloudId.empty() || spec.ReferrerId.empty()
-                    || (call == ECall::Setup && subject.empty())) {
+                    || (call == EIamMutation::Setup && subject.empty())) {
                 co_return TDelegationResult::Error(Ydb::StatusIds::BAD_REQUEST, "Complete IAM binding and setup subject are required", result.Outcome);
             }
             std::optional<TOperation> operation;
-            const TStringBuf mutationMethod = call == ECall::Setup ? "ServiceControl.SetupDelegation" : "ServiceControl.RevokeDelegation";
-            if (call == ECall::Setup) {
+            const TStringBuf mutationMethod = call == EIamMutation::Setup ? "ServiceControl.SetupDelegation" : "ServiceControl.RevokeDelegation";
+            if (call == EIamMutation::Setup) {
                 auto request = MakeHolder<TControlEvents::TEvSetupDelegationRequest>();
                 FillBinding(request->Request, spec);
                 request->Request.set_on_behalf_of_subject_id(subject);
@@ -321,7 +319,7 @@ private:
                 }
             }
             if (operation->has_error()) {
-                if (call == ECall::Revoke && IsDelegationReferenceNotFound(operation->error())) {
+                if (call == EIamMutation::Revoke && IsDelegationReferenceNotFound(operation->error())) {
                     co_return TDelegationResult::Success(std::move(result.OperationId));
                 }
                 if (operation->error().code() == grpc::StatusCode::OK) {

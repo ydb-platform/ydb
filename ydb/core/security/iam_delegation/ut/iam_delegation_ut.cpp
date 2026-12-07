@@ -229,7 +229,15 @@ Y_UNIT_TEST_SUITE(IamDelegationService) {
         f.ServiceControlMock.FailCount = 1;
         f.ServiceControlMock.FailStatus = grpc::StatusCode::FAILED_PRECONDITION;
         f.ServiceControlMock.FailureType = "BAD_RESOURCE_TYPE";
-        ExpectError(f.Setup(), Ydb::StatusIds::BAD_REQUEST, "BAD_RESOURCE_TYPE");
+        const auto invalidSetup = f.Setup();
+        ExpectError(invalidSetup, Ydb::StatusIds::BAD_REQUEST, "BAD_RESOURCE_TYPE");
+        UNIT_ASSERT(invalidSetup.Outcome == EDelegationOperationOutcome::Failed);
+        UNIT_ASSERT(invalidSetup.OperationId.empty());
+        f.ServiceControlMock.FailCount = 1;
+        const auto invalidRevoke = f.Revoke();
+        ExpectError(invalidRevoke, Ydb::StatusIds::BAD_REQUEST, "BAD_RESOURCE_TYPE");
+        UNIT_ASSERT(invalidRevoke.Outcome == EDelegationOperationOutcome::Failed);
+        UNIT_ASSERT(invalidRevoke.OperationId.empty());
     }
 
     // An operation that is not done at once is polled until it is, for Setup and Revoke alike.
@@ -264,6 +272,8 @@ Y_UNIT_TEST_SUITE(IamDelegationService) {
         f.ServiceControlMock.FailureType = "BAD_SERVICE_ACCOUNT_CLOUD";
         auto result = f.Setup();
         ExpectError(result, Ydb::StatusIds::BAD_REQUEST, "BAD_SERVICE_ACCOUNT_CLOUD");
+        UNIT_ASSERT(result.Outcome == EDelegationOperationOutcome::Failed);
+        UNIT_ASSERT(result.OperationId.empty());
         UNIT_ASSERT_STRING_CONTAINS(result.Issues.ToOneLineString(), "set RESOURCE to the cloud of the service account");
         UNIT_ASSERT_VALUES_EQUAL(f.ServiceControlMock.SetupCalls(), 1u);
 

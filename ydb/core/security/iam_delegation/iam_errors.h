@@ -41,8 +41,9 @@ TVector<EDelegationFailureReason> ExtractIamFailureReasons(const NYdbGrpc::TGrpc
 enum class EIamServiceHealth { Healthy, Unavailable, CredentialsRejected };
 EIamServiceHealth IamServiceHealth(const NYdbGrpc::TGrpcStatus& status);
 
-// Other direct errors can leave the mutation outcome unknown (including a pre-existing binding).
-bool IsDefiniteMutationRefusal(const NYdbGrpc::TGrpcStatus& status);
+enum class EIamMutation { Setup, Revoke };
+// A direct validation refusal proves this invocation did not create an operation.
+bool IsDefiniteMutationRefusal(const NYdbGrpc::TGrpcStatus& status, EIamMutation mutation);
 Ydb::StatusIds::StatusCode MapGrpcStatus(int code);
 
 } // namespace NKikimr::NIamDelegation

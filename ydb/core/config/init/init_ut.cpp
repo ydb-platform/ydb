@@ -136,14 +136,34 @@ void PreFillArgs(std::vector<TString>& args, const TString& configPath) {
     args.push_back(configPath);
 }
 
+struct TRegistrationResult : INodeRegistrationResult {
+    NKikimrConfig::TStaticNameserviceConfig Nameservice;
+
+    void Apply(NKikimrConfig::TAppConfig& appConfig, ui32& nodeId, TKikimrScopeId&, TString&) const override {
+        nodeId = 50005;
+        appConfig.MutableDynamicNodeConfig()->MutableNodeInfo()->SetNodeId(nodeId);
+        appConfig.MutableNameserviceConfig()->MutableNode()->CopyFrom(Nameservice.GetNode());
+    }
+};
+
+struct TConsoleResult : IConfigurationResult {
+    NKikimrConfig::TAppConfig Config;
+    std::optional<TString> MainYaml;
+
+    const NKikimrConfig::TAppConfig& GetConfig() const override { return Config; }
+    const std::optional<TString>& GetMainYamlConfig() const override { return MainYaml; }
+    TMap<ui64, TString> GetVolatileYamlConfigs() const override { return {}; }
+    bool HasDatabaseYamlConfig() const override { return false; }
+    const TString& GetDatabaseYamlConfig() const override { return Default<TString>(); }
+};
+
 NKikimrConfig::TAppConfig RunConfigurator(const std::vector<TString>& args, NConfig::IEnv& env,
         NConfig::INodeBrokerClient& nodeBrokerClient, NConfig::IDynConfigClient& dynConfigClient,
-        NConfig::TConfigsDispatcherInitInfo& configsDispatcherInitInfo) {
+        NConfig::TConfigsDispatcherInitInfo& configsDispatcherInitInfo, TConfigClientMock seedNodes = {}) {
     auto errorCollector = NConfig::MakeDefaultErrorCollector();
     auto protoConfigFileProvider = NConfig::MakeDefaultProtoConfigFileProvider();
     auto configUpdateTracer = NConfig::MakeDefaultConfigUpdateTracer();
     auto memLogInit = NConfig::MakeNoopMemLogInitializer();
-    auto configClient = NConfig::MakeNoopConfigClient();
     auto logger = NConfig::MakeNoopInitLogger();
 
     NConfig::TInitialConfiguratorDependencies deps{
@@ -153,7 +173,7 @@ NKikimrConfig::TAppConfig RunConfigurator(const std::vector<TString>& args, NCon
         *memLogInit,
         nodeBrokerClient,
         dynConfigClient,
-        *configClient,
+        seedNodes,
         env,
         *logger,
     };
@@ -333,6 +353,84 @@ selector_config:
         UNIT_ASSERT_VALUES_EQUAL(info->Updates.size(), 1);
         UNIT_ASSERT(info->Updates.front().Kind == TConfigItemInfo::EUpdateKind::LoadYamlConfigFromFile);
     }
+
+    Y_UNIT_TEST(TracesDynamicIamReplacementsAndLocalFallback) {
+        struct TSeedResult : IStorageConfigResult {
+            std::optional<TString> MainYaml;
+
+            bool IsSuccess() const override { return true; }
+            bool IsTransportError() const override { return false; }
+            const TString& GetEndpoint() const override { return Default<TString>(); }
+            const TString& GetPrimaryIssueMessage() const override { return Default<TString>(); }
+            const TString& GetIssuesText() const override { return Default<TString>(); }
+            const std::optional<TString>& GetMainYamlConfig() const override { return MainYaml; }
+            const std::optional<TString>& GetStorageYamlConfig() const override { return Default<std::optional<TString>>(); }
+            const TString& GetSourceAddress() const override { return Default<TString>(); }
+            bool IsTransient() const override { return true; }
+        };
+        const auto yamlWithId = [](TStringBuf id) {
+            TString yaml = R"(
+metadata: {kind: MainConfig, cluster: test, version: 1}
+config:
+  domains_config:
+    domain: [{domain_id: 1, name: Root}]
+  channel_profile_config: {}
+)";
+            if (id) {
+                yaml += TStringBuilder() << "  iam_config: {service_id: " << id << "}\n";
+            }
+            return yaml;
+        };
+        using EKind = TConfigItemInfo::EUpdateKind;
+        const auto local = EKind::LoadYamlConfigFromFile;
+        auto seedsFile = CreateConfigFile("[seed:2135]");
+        TNodeBrokerClientMock broker;
+        broker.SavedResult = std::make_shared<TRegistrationResult>();
+        for (auto source : {EKind::ReplaceConfigWithConsoleYaml, EKind::ReplaceConfigWithConsoleProto, EKind::ReplaceConfigWithSeedNodes}) {
+            struct TCase {
+                TStringBuf LocalId;
+                TStringBuf RemoteId;
+                TVector<EKind> History;
+            };
+            for (const TCase& c : {TCase{"", "remote", {source}}, TCase{"local", "remote", {local, source}},
+                    TCase{"local", "", {local, source, local}}, TCase{"", "", {}}}) {
+                auto yaml = CreateConfigFile(yamlWithId(c.LocalId));
+                auto response = std::make_shared<TConsoleResult>();
+                TDynConfigClientMock console;
+                console.SavedResult = response;
+                TConfigClientMock seeds;
+                TVector<TString> args = {"server", "--yaml-config", yaml.Name(), "--node-broker", "seed:2135",
+                    "--ic-port", "19002", "--tenant", "/Root/db"};
+                if (source == EKind::ReplaceConfigWithSeedNodes) {
+                    auto seed = std::make_shared<TSeedResult>();
+                    seed->MainYaml = yamlWithId(c.RemoteId);
+                    seeds.SavedResult = seed;
+                    args.push_back("--seed-nodes");
+                    args.push_back(seedsFile.Name());
+                } else if (source == EKind::ReplaceConfigWithConsoleYaml) {
+                    response->MainYaml = yamlWithId(c.RemoteId);
+                    response->Config.MutableIamConfig()->SetServiceId("ignored-protobuf");
+                } else if (c.RemoteId) {
+                    response->Config.MutableIamConfig()->SetServiceId(TString(c.RemoteId));
+                }
+                TConfigsDispatcherInitInfo dispatcher;
+                const auto config = RunConfigurator(args, *GetEnvMock(), broker, console, dispatcher, seeds);
+                UNIT_ASSERT_VALUES_EQUAL(config.HasIamConfig(), c.LocalId || c.RemoteId);
+                UNIT_ASSERT_VALUES_EQUAL(config.GetIamConfig().GetServiceId(), c.RemoteId ? c.RemoteId : c.LocalId);
+                UNIT_ASSERT(dispatcher.DebugInfo);
+                const auto* info = dispatcher.DebugInfo->InitInfo.FindPtr(NKikimrConfig::TAppConfig::kIamConfigFieldNumber);
+                TVector<EKind> actual;
+                if (info) {
+                    for (const auto& update : info->Updates) {
+                        actual.push_back(update.Kind);
+                    }
+                }
+                UNIT_ASSERT_C(actual == c.History, "Unexpected IAM startup history for source " << static_cast<int>(source)
+                    << ", local '" << c.LocalId << "', remote '" << c.RemoteId << "'");
+            }
+        }
+    }
+
 }
 
 Y_UNIT_TEST_SUITE(InitStructuredErrors) {
@@ -356,27 +454,6 @@ Y_UNIT_TEST_SUITE(InitStructuredErrors) {
 }
 
 Y_UNIT_TEST_SUITE(DynamicNodeNameservice) {
-    struct TRegistrationResult : INodeRegistrationResult {
-        NKikimrConfig::TStaticNameserviceConfig Nameservice;
-
-        void Apply(NKikimrConfig::TAppConfig& appConfig, ui32& nodeId, TKikimrScopeId&, TString&) const override {
-            nodeId = 50005;
-            appConfig.MutableDynamicNodeConfig()->MutableNodeInfo()->SetNodeId(nodeId);
-            appConfig.MutableNameserviceConfig()->MutableNode()->CopyFrom(Nameservice.GetNode());
-        }
-    };
-
-    struct TConsoleResult : IConfigurationResult {
-        NKikimrConfig::TAppConfig Config;
-        std::optional<TString> MainYaml;
-
-        const NKikimrConfig::TAppConfig& GetConfig() const override { return Config; }
-        const std::optional<TString>& GetMainYamlConfig() const override { return MainYaml; }
-        TMap<ui64, TString> GetVolatileYamlConfigs() const override { return {}; }
-        bool HasDatabaseYamlConfig() const override { return false; }
-        const TString& GetDatabaseYamlConfig() const override { return Default<TString>(); }
-    };
-
     Y_UNIT_TEST(StorageYamlBridgeUsesRegisteredNodesAtStartup) {
         auto registration = std::make_shared<TRegistrationResult>();
         UNIT_ASSERT(ParsePBFromString(R"(

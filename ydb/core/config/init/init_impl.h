@@ -1532,7 +1532,14 @@ public:
         result->Apply(AppConfig, NodeId, ScopeId, NodeName);
     }
 
-    void ApplyConfigForNode(NKikimrConfig::TAppConfig &appConfig) {
+    void ApplyConfigForNode(NKikimrConfig::TAppConfig& appConfig, TConfigItemInfo::EUpdateKind source) {
+        // Dynamic startup replaces the bootstrap section, including when the remote config clears it.
+        // Static resolution uses the same YAML source that was already traced for top-level fields.
+        if (appConfig.HasIamConfig() != AppConfig.HasIamConfig() ||
+            (appConfig.HasIamConfig() && !CommonAppOptions.IsStaticNode()))
+        {
+            ConfigUpdateTracer.AddUpdate(NKikimrConfig::TAppConfig::kIamConfigFieldNumber, source);
+        }
         AppConfig.Swap(&appConfig);
         // Dynamic node config is defined by options and Node Broker response.
         AppConfig.MutableDynamicNodeConfig()->Swap(appConfig.MutableDynamicNodeConfig());
@@ -1592,10 +1599,7 @@ public:
 
         NKikimrConfig::TAppConfig appConfig;
         NYamlConfig::ResolveAndParseYamlConfig(AppConfig.GetStartupConfigYaml(), {}, Labels, appConfig);
-        if (appConfig.HasIamConfig() && !AppConfig.HasIamConfig()) {
-            ConfigUpdateTracer.AddUpdate(NKikimrConfig::TAppConfig::kIamConfigFieldNumber, yamlSource);
-        }
-        ApplyConfigForNode(appConfig);
+        ApplyConfigForNode(appConfig, yamlSource);
     }
 
     void InitDynamicNode() {
@@ -1813,7 +1817,9 @@ public:
         auto appConfig = GetActualDynConfig(yamlConfig, regularConfig, ConfigUpdateTracer);
         Logger.Out() << "Successfully applied dynamic config from "
             << (yamlConfig.GetYamlConfigEnabled() ? "YAML" : "Console protobuf") << Endl;
-        ApplyConfigForNode(appConfig);
+        ApplyConfigForNode(appConfig, yamlConfig.GetYamlConfigEnabled()
+            ? TConfigItemInfo::EUpdateKind::ReplaceConfigWithConsoleYaml
+            : TConfigItemInfo::EUpdateKind::ReplaceConfigWithConsoleProto);
     }
 
     void InitConfigFromSeedNodesDynamic() {
@@ -1852,7 +1858,7 @@ public:
         UpdateConfigUpdateTracer(ConfigUpdateTracer);
 
         Logger.Out() << "Successfully applied dynamic config from seed nodes" << Endl;
-        ApplyConfigForNode(yamlConfig);
+        ApplyConfigForNode(yamlConfig, TConfigItemInfo::EUpdateKind::ReplaceConfigWithSeedNodes);
     }
 
     void ValidateCertPaths() const {

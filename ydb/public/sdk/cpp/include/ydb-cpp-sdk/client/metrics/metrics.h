@@ -13,13 +13,11 @@ using TLabels = std::map<std::string, std::string>;
 class ICounter {
 public:
     virtual ~ICounter() = default;
-    virtual void Inc() = 0;
-
-    virtual void Add(std::uint64_t delta) {
-        for (std::uint64_t i = 0; i < delta; ++i) {
-            Inc();
-        }
+    virtual void Inc() {
+        Add(1);
     }
+
+    virtual void Add(std::uint64_t delta) = 0;
 };
 
 class IGauge {

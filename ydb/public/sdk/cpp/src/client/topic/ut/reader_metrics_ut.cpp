@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace NYdb::inline Dev::NTopic::NTests {
 
@@ -78,6 +79,16 @@ public:
 private:
     std::shared_ptr<NMetrics::ICounter> Counter;
     std::function<void()> OnAdd;
+};
+
+// Overrides only Add, the primitive counter operation.
+class TAddOnlyCounter : public NMetrics::ICounter {
+public:
+    void Add(std::uint64_t delta) override {
+        Deltas.push_back(delta);
+    }
+
+    std::vector<std::uint64_t> Deltas;
 };
 
 // Gives registry callbacks running on SDK threads the reader that the test thread creates.
@@ -239,6 +250,23 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         UNIT_ASSERT(counter);
         UNIT_ASSERT_VALUES_EQUAL(counter->Get(), 200);
         UNIT_ASSERT_VALUES_EQUAL(counter->AddCalls(), 1u);
+    }
+
+    Y_UNIT_TEST(AddOnlyCounterGetsOneAddPerPass) {
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        auto counter = std::make_shared<TAddOnlyCounter>();
+        registry->OnCounter = [counter](const std::string&, std::shared_ptr<NMetrics::ICounter>)
+            -> std::shared_ptr<NMetrics::ICounter>
+        {
+            return counter;
+        };
+        TReaderMetrics metrics(registry, {});
+
+        metrics.AddReceivedBytes(8 << 20);
+        metrics.Export();
+
+        UNIT_ASSERT_VALUES_EQUAL(counter->Deltas.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(counter->Deltas.front(), 8u << 20);
     }
 
     Y_UNIT_TEST(SessionErrorsAreCanonicalAndRecordsDuringRegistrationAreKept) {

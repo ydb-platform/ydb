@@ -155,8 +155,9 @@ TConclusion<TExecutionResult> TAllocateMemoryStep::DoExecuteInplace(IDataSource&
         size += sizeLocal;
     }
     ReportTracing(source, step, TMonotonic::Now() - start, size);
-    if (const auto& handle = GetStepStatsHandle()) {
-        source.GetContext()->GetCommonContext()->GetCounters().AddStepRequestedBytes(*handle, size);
+    const auto& context = *source.GetContext();
+    if (context.ShouldCollectCsScanStatistics(GetMetastepKind())) {
+        context.GetCommonContext()->GetCounters().AddStepRequestedBytes(GetMetastepKind(), GetName(), size);
     }
     FOR_DEBUG_LOG(NKikimrServices::COLUMNSHARD_SCAN_EVLOG, source.AddEvent("smalloc"));
     return TExecutionResult::Pending(std::make_shared<TFetchingStepAllocation::TStartJob>(size, step, StageIndex, true));

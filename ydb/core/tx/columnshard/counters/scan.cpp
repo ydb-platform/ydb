@@ -122,10 +122,18 @@ TString TConcreteScanCounters::StepsCountersDebugString() const {
 
 namespace {
 
+TStep& AddStep(TMetastep& metastep, const char* name) {
+    auto& step = *metastep.AddSteps();
+    step.SetName(name);
+    return step;
+}
+
 template <class T, class TEqual = std::equal_to<>>
 void AppendUnique(google::protobuf::RepeatedPtrField<T>& target, const google::protobuf::RepeatedPtrField<T>& source, TEqual equal = {}) {
     for (const auto& item : source) {
-        if (std::none_of(target.begin(), target.end(), [&](const T& current) { return equal(current, item); })) {
+        if (std::none_of(target.begin(), target.end(), [&](const T& current) {
+                return equal(current, item);
+            })) {
             *target.Add() = item;
         }
     }
@@ -207,52 +215,65 @@ void MergeStepDetails(TStep& target, const TStep& source) {
 
 }   // namespace
 
-std::vector<TConcreteScanCounters::TStepHandle> TConcreteScanCounters::RegisterSteps(const std::vector<TStep>& descriptions) const {
-    auto lock = FetchingStepCounters->WriteGuard();
-    auto& steps = lock.Value;
-    std::vector<TStepList::iterator> existing;
-    existing.reserve(steps.size());
-    for (auto it = steps.begin(); it != steps.end(); ++it) {
-        existing.push_back(it);
-    }
+TConcreteScanCounters::TMetastepCounters::TMetastepCounters() {
+    const auto addMetastep = [this](EMetastepKind kind) -> TMetastep& {
+        auto& metastep = Metasteps[kind];
+        metastep.SetKind(kind);
+        return metastep;
+    };
 
-    // Compute the longest common subsequence of each pair of suffixes.
-    std::vector<std::vector<size_t>> matches(descriptions.size() + 1, std::vector<size_t>(existing.size() + 1));
-    for (size_t i = descriptions.size(); i != 0; --i) {
-        for (size_t j = existing.size(); j != 0; --j) {
-            if (descriptions[i - 1].GetName() == existing[j - 1]->GetName()) {
-                matches[i - 1][j - 1] = 1 + matches[i][j];
-            } else {
-                matches[i - 1][j - 1] = std::max(matches[i][j - 1], matches[i - 1][j]);
-            }
-        }
-    }
+    // Depend from TSpecialReadContext::BuildColumnsFetchingPlan
 
-    std::vector<TStepHandle> handles;
-    handles.reserve(descriptions.size());
-    size_t i = 0;
-    size_t j = 0;
-    while (i < descriptions.size()) {
-        if (j < existing.size() && descriptions[i].GetName() == existing[j]->GetName()) {
-            Y_ABORT_UNLESS(descriptions[i].GetDetailsCase() == existing[j]->GetDetailsCase(), "Inconsistent details type for step %s",
-                descriptions[i].GetName().c_str());
-            MergeStepDetails(*existing[j], descriptions[i]);
-            handles.push_back(TStepHandle(existing[j]));
-            ++i;
-            ++j;
-        } else if (j < existing.size() && matches[i][j + 1] > matches[i + 1][j]) {
-            ++j;
-        } else {
-            // On a tie, keep the earlier existing position available for a later match.
-            const auto next = j < existing.size() ? existing[j] : steps.end();
-            TStep step;
-            step.SetName(descriptions[i].GetName());
-            MergeStepDetails(step, descriptions[i]);
-            handles.push_back(TStepHandle(steps.insert(next, std::move(step))));
-            ++i;
-        }
-    }
-    return handles;
+    auto& prepareSource = addMetastep(PREPARE_SOURCE);
+    AddStep(prepareSource, "INITIALIZE_SOURCE");
+    AddStep(prepareSource, "DETECT_IN_MEM_FLAG");
+
+    auto& shardingFilter = addMetastep(SHARDING_FILTER);
+    AddStep(shardingFilter, "ALLOCATE_MEMORY::FILTER").MutableReserveMemory();
+    AddStep(shardingFilter, "FETCHING_COLUMNS").MutableFetchColumns();
+    AddStep(shardingFilter, "ASSEMBLER::SPEC_SHARDING").MutableAssemble();
+    AddStep(shardingFilter, "SHARDING").MutableShardingFilter();
+
+    auto& filterInputs = addMetastep(FETCH_FILTER_INPUTS);
+    AddStep(filterInputs, "ALLOCATE_MEMORY::FILTER").MutableReserveMemory();
+    AddStep(filterInputs, "FETCHING_COLUMNS").MutableFetchColumns();
+
+    auto& deletionFilter = addMetastep(DELETION_FILTER);
+    AddStep(deletionFilter, "ALLOCATE_MEMORY::FILTER").MutableReserveMemory();
+    AddStep(deletionFilter, "ASSEMBLER::SPEC_DELETION").MutableAssemble();
+    AddStep(deletionFilter, "DELETION").MutableDeletionFilter();
+
+    auto& pkFilter = addMetastep(PK_FILTER);
+    AddStep(pkFilter, "ALLOCATE_MEMORY::FILTER").MutableReserveMemory();
+    AddStep(pkFilter, "ASSEMBLER::PREDICATE").MutableAssemble();
+    AddStep(pkFilter, "PREDICATE").MutablePKFilter();
+
+    AddStep(addMetastep(CONFLICT_CHECK), "CONFLICT_DETECTOR");
+    AddStep(addMetastep(DUPLICATE_FILTER), "DUPLICATE");
+    AddStep(addMetastep(PROGRAM), "PROGRAM_EXECUTION");
+
+    auto& fetchColumns = addMetastep(FETCH_COLUMNS);
+    AddStep(fetchColumns, "ALLOCATE_MEMORY::FETCHING").MutableReserveMemory();
+    AddStep(fetchColumns, "FETCHING_COLUMNS").MutableFetchColumns();
+    AddStep(fetchColumns, "ASSEMBLER::LAST").MutableAssemble();
+
+    auto& buildResult = addMetastep(BUILD_RESULT);
+    AddStep(buildResult, "BUILD_STAGE_RESULT");
+    AddStep(buildResult, "PREPARE_RESULT").MutablePrepareResult();
+    AddStep(buildResult, "BUILD_RESULT").MutableBuildResult();
+}
+
+TStep& TConcreteScanCounters::TMetastepCounters::GetStep(EMetastepKind kind, TStringBuf name) {
+    Y_ABORT_UNLESS(kind > UNSPECIFIED && kind < EMetastepKind_ARRAYSIZE);
+    Y_ABORT_UNLESS(!name.empty());
+    auto& metastep = Metasteps[kind];
+    const auto& steps = metastep.GetSteps();
+    const auto position = std::find_if(steps.begin(), steps.end(), [name](const TStep& step) {
+        return TStringBuf(step.GetName()) == name;
+    });
+    Y_ABORT_UNLESS(position != steps.end(), "Unexpected step %.*s for metastep %d", static_cast<int>(name.size()), name.data(), kind);
+    const size_t index = position - steps.begin();
+    return *metastep.MutableSteps(index);
 }
 
 namespace {
@@ -264,10 +285,13 @@ void RecordStepMeasurement(TMeasurement& counter, ui64 value) {
 
 }   // namespace
 
-void TConcreteScanCounters::RecordStepExecution(TStepHandle handle, TDuration activeTime, std::optional<ui64> inputRows,
+void TConcreteScanCounters::AddStepExecution(EMetastepKind kind, const TStep& description, TDuration activeTime, std::optional<ui64> inputRows,
     std::optional<ui64> outputRows, std::optional<ui64> inputBytes, std::optional<ui64> outputBytes) const {
-    auto lock = FetchingStepCounters->WriteGuard();
-    auto& step = *handle.Position;
+    auto lock = FetchingStepCounters.WriteGuard();
+    auto& step = lock.Value.GetStep(kind, description.GetName());
+    Y_ABORT_UNLESS(description.GetDetailsCase() == TStep::DETAILS_NOT_SET || step.GetDetailsCase() == description.GetDetailsCase(),
+        "Inconsistent details type for step %s", step.GetName().c_str());
+    MergeStepDetails(step, description);
     step.SetCalls(step.GetCalls() + 1);
     step.SetActiveTimeUs((TDuration::MicroSeconds(step.GetActiveTimeUs()) + activeTime).MicroSeconds());
     if (inputRows) {
@@ -284,27 +308,34 @@ void TConcreteScanCounters::RecordStepExecution(TStepHandle handle, TDuration ac
     }
 }
 
-void TConcreteScanCounters::AddStepWait(TStepHandle handle, TDuration waitTime) const {
-    auto lock = FetchingStepCounters->WriteGuard();
-    auto& step = *handle.Position;
+void TConcreteScanCounters::AddStepWait(EMetastepKind kind, TStringBuf name, TDuration waitTime) const {
+    auto lock = FetchingStepCounters.WriteGuard();
+    auto& step = lock.Value.GetStep(kind, name);
     step.SetWaitTimeUs((TDuration::MicroSeconds(step.GetWaitTimeUs()) + waitTime).MicroSeconds());
 }
 
-void TConcreteScanCounters::AddStepReadBytes(TStepHandle handle, ui64 readBytes) const {
-    auto lock = FetchingStepCounters->WriteGuard();
-    RecordStepMeasurement(*handle.Position->MutableReadBytes(), readBytes);
+void TConcreteScanCounters::AddStepReadBytes(EMetastepKind kind, TStringBuf name, ui64 readBytes) const {
+    auto lock = FetchingStepCounters.WriteGuard();
+    RecordStepMeasurement(*lock.Value.GetStep(kind, name).MutableReadBytes(), readBytes);
 }
 
-void TConcreteScanCounters::AddStepRequestedBytes(TStepHandle handle, ui64 requestedBytes) const {
-    auto lock = FetchingStepCounters->WriteGuard();
-    Y_ABORT_UNLESS(handle.Position->HasReserveMemory());
-    auto& reserve = *handle.Position->MutableReserveMemory();
+void TConcreteScanCounters::AddStepRequestedBytes(EMetastepKind kind, TStringBuf name, ui64 requestedBytes) const {
+    auto lock = FetchingStepCounters.WriteGuard();
+    auto& step = lock.Value.GetStep(kind, name);
+    Y_ABORT_UNLESS(step.HasReserveMemory());
+    auto& reserve = *step.MutableReserveMemory();
     reserve.SetRequestedBytes(reserve.GetRequestedBytes() + requestedBytes);
 }
 
-std::vector<TStep> TConcreteScanCounters::GetStepStats() const {
-    auto lock = FetchingStepCounters->ReadGuard();
-    return std::vector<TStep>(lock.Value.begin(), lock.Value.end());
+TScanStats TConcreteScanCounters::GetStepStats() const {
+    auto lock = FetchingStepCounters.ReadGuard();
+    TScanStats stats;
+    for (const auto& metastep : lock.Value.Metasteps) {
+        if (metastep.GetKind() != UNSPECIFIED) {
+            *stats.AddMetasteps() = metastep;
+        }
+    }
+    return stats;
 }
 
 TConcreteScanCounters::TPerStepAtomicCounters TConcreteScanCounters::CountersForStep(TStringBuf stepName) const {

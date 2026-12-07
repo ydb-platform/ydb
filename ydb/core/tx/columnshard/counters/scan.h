@@ -16,7 +16,7 @@
 
 #include <library/cpp/monlib/dynamic_counters/counters.h>
 
-#include <list>
+#include <array>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -302,28 +302,22 @@ public:
 };
 
 class TConcreteScanCounters: public TScanCounters {
-    using TStepList = std::list<TStep>;
-    std::shared_ptr<TThreadSafeValue<TStepList>> FetchingStepCounters = std::make_shared<TThreadSafeValue<TStepList>>();
+    struct TMetastepCounters {
+        std::array<TMetastep, EMetastepKind_ARRAYSIZE> Metasteps;
 
-public:
-    class TStepHandle {
-        friend class TConcreteScanCounters;
-
-        TStepList::iterator Position;
-
-        explicit TStepHandle(TStepList::iterator position)
-            : Position(position)
-        {
-        }
+        TMetastepCounters();
+        TStep& GetStep(EMetastepKind kind, TStringBuf name);
     };
 
-    std::vector<TStepHandle> RegisterSteps(const std::vector<TStep>& descriptions) const;
-    void RecordStepExecution(TStepHandle handle, TDuration activeTime, std::optional<ui64> inputRows = {}, std::optional<ui64> outputRows = {},
-        std::optional<ui64> inputBytes = {}, std::optional<ui64> outputBytes = {}) const;
-    void AddStepWait(TStepHandle handle, TDuration waitTime) const;
-    void AddStepReadBytes(TStepHandle handle, ui64 readBytes) const;
-    void AddStepRequestedBytes(TStepHandle handle, ui64 requestedBytes) const;
-    std::vector<TStep> GetStepStats() const;
+    TThreadSafeValue<TMetastepCounters> FetchingStepCounters;
+
+public:
+    void AddStepExecution(EMetastepKind kind, const TStep& description, TDuration activeTime, std::optional<ui64> inputRows = {},
+        std::optional<ui64> outputRows = {}, std::optional<ui64> inputBytes = {}, std::optional<ui64> outputBytes = {}) const;
+    void AddStepWait(EMetastepKind kind, TStringBuf name, TDuration waitTime) const;
+    void AddStepReadBytes(EMetastepKind kind, TStringBuf name, ui64 readBytes) const;
+    void AddStepRequestedBytes(EMetastepKind kind, TStringBuf name, ui64 requestedBytes) const;
+    TScanStats GetStepStats() const;
 
 public:
     struct TPerStepAtomicCounters {

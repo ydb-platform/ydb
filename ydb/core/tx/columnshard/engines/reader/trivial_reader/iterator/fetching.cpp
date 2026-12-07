@@ -383,7 +383,7 @@ TConclusion<TExecutionResult> TPrepareResultStep::DoExecuteInplace(NCommon::IDat
         YDB_LOG_DEBUG("",
             {"event", "TPrepareResultStep_ResultStep"},
             {"sourceIdx", source.GetSourceIdx()});
-        acc.AddStep(std::make_shared<TBuildResultStep>(page.GetIndexStart(), page.GetRecordsCount()));
+        acc.AddStep(std::make_shared<TBuildResultStep>(page.GetIndexStart(), page.GetRecordsCount(), NColumnShard::BUILD_RESULT));
     }
     auto plan = std::move(acc).Build();
     ReportTracing(source, step, TMonotonic::Now() - startExecution);

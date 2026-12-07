@@ -37,10 +37,10 @@ struct TEvPrivate {
     };
 
     struct TEvNodeRequestTimeout : public NActors::TEventLocal<TEvNodeRequestTimeout, EvNodeRequestTimeout> {
-        ui32 NodeId = 0;
+        const ui64 RequestId;
 
-        explicit TEvNodeRequestTimeout(ui32 nodeId)
-            : NodeId(nodeId)
+        explicit TEvNodeRequestTimeout(ui64 requestId)
+            : RequestId(requestId)
         {}
     };
 };
@@ -152,16 +152,16 @@ public:
         }
 
         const auto& cellsTo = TableRange.To.GetCells();
-        if (cellsTo.size() > 0 && !cellsTo[0].IsNull()) {
+        // A NULL upper NodeId precedes every Uint32, equivalent to an exclusive upper bound of zero.
+        HasNodeIdTo = !cellsTo.empty();
+        if (HasNodeIdTo && !cellsTo[0].IsNull()) {
             NodeIdTo = cellsTo[0].AsValue<ui32>();
-            HasNodeIdTo = true;
             if (cellsTo.size() > 1) {
-                if (!cellsTo[1].IsNull()) {
+                // Cache UIDs are nonempty. Resolve NULL and empty upper bounds here:
+                // older compile services use the empty string to mean "unbounded".
+                if (!cellsTo[1].IsNull() && !cellsTo[1].AsBuf().empty()) {
                     NodeIdToBoundaryIncluded = true;
                     QueryIdTo = TQueryIdBound{TString(cellsTo[1].AsBuf()), TableRange.ToInclusive};
-                } else {
-                    // (NodeId, NULL): only NULL QueryIds could match and there are none.
-                    NodeIdToBoundaryIncluded = false;
                 }
             } else {
                 // (NodeId) prefix: an exclusive border means "before the whole node".
@@ -256,10 +256,10 @@ private:
         NodeRequestTimeoutCookieHolder.Detach();
     }
 
-    void ScheduleNodeRequestTimeout(ui32 nodeId) {
+    void ScheduleNodeRequestTimeout() {
         CancelNodeRequestTimeout();
         NodeRequestTimeoutCookieHolder.Reset(NActors::ISchedulerCookie::Make2Way());
-        Schedule(NodeRequestTimeout, new TEvPrivate::TEvNodeRequestTimeout(nodeId), NodeRequestTimeoutCookieHolder.Get());
+        Schedule(NodeRequestTimeout, new TEvPrivate::TEvNodeRequestTimeout(++NodeRequestId), NodeRequestTimeoutCookieHolder.Get());
     }
 
     void SkipCurrentNode(const char* reason, ui32 nodeId, const NYql::TIssues* peerIssues = nullptr) {
@@ -394,9 +394,8 @@ private:
             return;
         }
 
-        if (!PendingNodes.empty() && !PendingRequest)  {
+        if (!PendingNodes.empty() && !PendingRequest && FreeSpace > 0) {
             const auto& nodeId = PendingNodes.front();
-            CurrentNodeHadSuccessfulResponse = false;
             auto kqpProxyId = NKqp::MakeKqpCompileServiceID(nodeId);
             auto req = std::make_unique<NKikimr::NKqp::TEvKqp::TEvListQueryCacheQueriesRequest>();
             req->Record.SetTenantName(TenantName);
@@ -417,10 +416,6 @@ private:
                 req->Record.SetQueryIdEndInclusive(to->Inclusive);
             }
             req->Record.MutableColumns()->Add(ColumnsToRead.begin(), ColumnsToRead.end());
-            if (FreeSpace == 0) {
-                FreeSpace = 1_KB;
-            }
-
             req->Record.SetFreeSpace(FreeSpace);
 
             YDB_LOG_DEBUG("TCompileCacheQueriesScan::StartScan: sending list query cache request",
@@ -429,7 +424,7 @@ private:
 
             Send(kqpProxyId, req.release(), IEventHandle::FlagTrackDelivery, nodeId);
             PendingRequest = true;
-            ScheduleNodeRequestTimeout(nodeId);
+            ScheduleNodeRequestTimeout();
         }
     }
 
@@ -482,8 +477,7 @@ private:
         }
 
         CancelNodeRequestTimeout();
-        if (!CurrentNodeHadSuccessfulResponse) {
-            CurrentNodeHadSuccessfulResponse = true;
+        if (ContinuationToken.empty()) {
             ++NodesSucceeded;
         }
 
@@ -492,9 +486,8 @@ private:
     }
 
     void HandleNodeRequestTimeout(TEvPrivate::TEvNodeRequestTimeout::TPtr& ev) {
-        const ui32 nodeId = ev->Get()->NodeId;
-        if (PendingRequest && !PendingNodes.empty() && PendingNodes.front() == nodeId) {
-            SkipCurrentNode("node request timeout", nodeId);
+        if (PendingRequest && !PendingNodes.empty() && ev->Get()->RequestId == NodeRequestId) {
+            SkipCurrentNode("node request timeout", PendingNodes.front());
         }
     }
 
@@ -570,27 +563,20 @@ private:
             cells.clear();
         }
 
-        bool shouldContinue = true;
         if (LastResponse.GetFinished()) {
             PendingNodes.pop_front();
             ContinuationToken = TString();
-            if (PendingNodes.empty()) {
-                batch->Finished = true;
-                shouldContinue = false;
-            }
-
+            batch->Finished = PendingNodes.empty();
         } else {
             ContinuationToken = LastResponse.GetContinuationToken();
         }
 
         PendingRequest = false;
+        FreeSpace = 0;
         if (batch->Finished) {
             MaybeSendPartialScanWarning();
         }
         SendBatch(std::move(batch));
-        if (AppData()->FeatureFlags.GetEnableCompileCacheView() && shouldContinue) {
-            StartScan();
-        }
     }
 
     void PassAway() override {
@@ -613,7 +599,6 @@ private:
     bool PendingRequest = false;
     std::vector<ui32> MissingSchemaColumns;
     std::deque<ui32> PendingNodes;
-    i64 FreeSpace = 0;
     bool PendingNodesInitialized = false;
     std::vector<TExtractor> ColumnsExtractors;
     std::vector<ui32> ColumnsToRead;
@@ -629,7 +614,7 @@ private:
     ui32 NodesTotal = 0;
     ui32 NodesSucceeded = 0;
     ui32 NodesFailed = 0;
-    bool CurrentNodeHadSuccessfulResponse = false;
+    ui64 NodeRequestId = 0;
     bool PartialWarningSent = false;
     NYql::TIssues PartialIssues;
     NActors::TSchedulerCookieHolder NodeRequestTimeoutCookieHolder;

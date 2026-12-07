@@ -378,6 +378,14 @@ void TKqpComputeActor::HandleExecute(TEvKqpCompute::TEvScanWarning::TPtr& ev) {
     YDB_LOG_WARN_COMP(NKikimrServices::KQP_COMPUTE, "Got system view scan warning",
         {"logPrefix", this->LogPrefix},
         {"issues", ev->Get()->Issues.ToOneLineString()});
+
+    // Report the warning before the terminal state without finishing the scan.
+    auto state = MakeHolder<TEvDqCompute::TEvState>();
+    state->Record.SetState(NDqProto::COMPUTE_STATE_EXECUTING);
+    state->Record.SetStatusCode(NDqProto::StatusIds::SUCCESS);
+    state->Record.SetTaskId(GetTask().GetId());
+    IssuesToMessage(ev->Get()->Issues, state->Record.MutableIssues());
+    Send(ExecuterId, state.Release(), IEventHandle::FlagTrackDelivery);
 }
 
 ui64 TKqpComputeActor::CalculateFreeSpace() const {

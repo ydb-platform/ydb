@@ -232,6 +232,27 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         UNIT_ASSERT(FindDataShardColumn(GetDataShardTableDescription(runtime, "/MyRoot/Table"), "b"));
     }
 
+    Y_UNIT_TEST(CreateTableWithStoredSerialDependencyRejected) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        EnableGeneratedColumns(runtime);
+
+        TestCreateIndexedTable(runtime, 100, "/MyRoot", R"pb(
+            TableDescription {
+                Name: "Table"
+                Columns { Name: "k" Type: "Int64" }
+                Columns {
+                    Name: "g"
+                    Type: "Int64"
+                    DefaultFromExpression { ExprText: "d * 10" Stored: true DependencyColumnNames: "d" }
+                }
+                Columns { Name: "d" Type: "Int64" DefaultFromSequence: "_serial_column_d" }
+                KeyColumnNames: ["k"]
+            }
+            SequenceDescription { Name: "_serial_column_d" MinValue: 1 }
+        )pb", {{NKikimrScheme::StatusPreconditionFailed, "STORED generated column 'g' cannot depend on Serial column 'd'"}});
+    }
+
     Y_UNIT_TEST(GeneratedColumnSurvivesSchemeShardRestart) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);

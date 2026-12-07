@@ -932,10 +932,8 @@ namespace {
     {
         THashSet<TString> generatedColumns;
         THashSet<TString> expressionColumns;
-        THashSet<TString> allColumns;
 
         for (const auto& [name, col] : meta.Columns) {
-            allColumns.insert(name);
             if (!col.IsDefaultFromExpression()) {
                 continue;
             }
@@ -1059,7 +1057,8 @@ namespace {
                     return IGraphTransformer::TStatus::Error;
                 }
 
-                if (!allColumns.contains(ref)) {
+                const auto* dependency = meta.Columns.FindPtr(ref);
+                if (!dependency) {
                     ctx.AddError(TIssue(ctx.GetPosition(create.Pos()), TStringBuilder()
                         << "Generated column " << columnName << " references an unknown column: " << ref));
                     return IGraphTransformer::TStatus::Error;
@@ -1068,6 +1067,12 @@ namespace {
                 if (generatedColumns.contains(ref)) {
                     ctx.AddError(TIssue(ctx.GetPosition(create.Pos()), TStringBuilder()
                         << "Generated column " << columnName << " references another generated column: " << ref));
+                    return IGraphTransformer::TStatus::Error;
+                }
+
+                if (stored && dependency->IsDefaultFromSequence()) {
+                    ctx.AddError(TIssue(ctx.GetPosition(create.Pos()), TStringBuilder()
+                        << "STORED generated column '" << columnName << "' cannot depend on Serial column '" << ref << "'"));
                     return IGraphTransformer::TStatus::Error;
                 }
             }

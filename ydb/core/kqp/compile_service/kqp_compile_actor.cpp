@@ -699,7 +699,8 @@ private:
             Counters->ReportCompileError(DbCounters);
         }
 
-        Reply(status == Ydb::StatusIds::SUCCESS && EnableNewRBO ? KqpHost->TakeOptimizerCacheOutput() : TOptimizerCacheOutput{}, std::move(kqpResult.PreCboSnapshot));
+        auto cacheOutput = status == Ydb::StatusIds::SUCCESS && EnableNewRBO ? KqpHost->TakeOptimizerCacheOutput() : TOptimizerCacheOutput{};
+        Reply(std::move(cacheOutput), std::move(kqpResult.PreCboSnapshot));
     }
 
     void HandleTimeout() {

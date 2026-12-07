@@ -34,7 +34,7 @@ class TCompileTrace;
 class TRBOContext {
 public:
     TRBOContext(NOpt::TKqpOptimizeContext& kqpCtx, NYql::TExprContext& ctx, NYql::TTypeAnnotationContext& typeCtx,
-        NYql::IGraphTransformer& typeAnnTransformer, const NMiniKQL::IFunctionRegistry& funcRegistry, TOptimizerCacheOutput& cacheOutput);
+        NYql::IGraphTransformer& typeAnnTransformer, const NMiniKQL::IFunctionRegistry& funcRegistry);
 
     bool NeedToLog() const {
         return TraceLog.NeedToLog();
@@ -61,7 +61,6 @@ public:
     NYql::TTypeAnnotationContext& TypeCtx;
     NYql::IGraphTransformer& TypeAnnTransformer;
     const NMiniKQL::IFunctionRegistry& FuncRegistry;
-    TOptimizerCacheOutput& CacheOutput;
     NOpt::TKqpProviderContext CBOCtx;
     std::optional<NJson::TJsonValue> ExecutionJson;
     std::optional<NJson::TJsonValue> ExplainJson;
@@ -71,8 +70,8 @@ public:
 
 namespace NTesting {
 
-// Single-threaded runtime tests supply the optimizer side of the pre-CBO graph contract.
-using TRboCacheHook = std::function<void(TRBOContext&)>;
+// Cache service tests inject optimizer outcomes and races in a single-threaded runtime.
+using TRboCacheHook = std::function<void(const TOptimizerInput&, TOptimizerCacheOutput&)>;
 inline thread_local const TRboCacheHook* RboCacheHook = nullptr;
 
 } // namespace NTesting

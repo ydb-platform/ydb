@@ -1,11 +1,10 @@
 #pragma once
 
-#include <ydb/core/scheme/scheme_pathid.h>
-
 #include <util/generic/string.h>
 
 #include <memory>
 #include <unordered_map>
+#include <utility>
 
 namespace NKikimr::NKqp {
 
@@ -13,12 +12,15 @@ namespace NKikimr::NKqp {
 using TQueryCacheEntryToken = std::weak_ptr<const void>;
 
 struct TPreCboGraph {
-    virtual ~TPreCboGraph() = default;
-    virtual ui64 ByteSize() const = 0;
+    explicit TPreCboGraph(TString serialized = {})
+        : Serialized(std::move(serialized))
+    {}
 
-    // Versions of the tables, indexes and views bound to the graph. The optimizer checks them
-    // on restore and compiles from scratch on a mismatch.
-    std::unordered_map<TPathId, ui64> SchemaVersions;
+    virtual ~TPreCboGraph() = default;
+    virtual ui64 ByteSize() const { return Serialized.size(); }
+
+    // RBO validates the table bindings and schema versions encoded in these bytes on restore.
+    const TString Serialized;
 };
 
 struct TPeepholeResult {

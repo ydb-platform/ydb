@@ -6,13 +6,12 @@
 namespace NKikimr::NKqp {
 
 TRBOContext::TRBOContext(NOpt::TKqpOptimizeContext& kqpCtx, NYql::TExprContext& ctx, NYql::TTypeAnnotationContext& typeCtx,
-    NYql::IGraphTransformer& typeAnnTransformer, const NMiniKQL::IFunctionRegistry& funcRegistry, TOptimizerCacheOutput& cacheOutput)
+    NYql::IGraphTransformer& typeAnnTransformer, const NMiniKQL::IFunctionRegistry& funcRegistry)
     : KqpCtx(kqpCtx)
     , ExprCtx(ctx)
     , TypeCtx(typeCtx)
     , TypeAnnTransformer(typeAnnTransformer)
     , FuncRegistry(funcRegistry)
-    , CacheOutput(cacheOutput)
     , CBOCtx(kqpCtx, 
         kqpCtx.Config->CostBasedOptimizationLevel.Get().GetOrElse(kqpCtx.Config->GetDefaultCostBasedOptimizationLevel()), 
         kqpCtx.Config->UseBlockHashJoin.Get().GetOrElse(false))

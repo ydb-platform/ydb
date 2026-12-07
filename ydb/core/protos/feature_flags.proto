@@ -376,4 +376,7 @@ message TFeatureFlags {
     optional bool EnableTopicReplication = 396 [default = false];
     optional bool ShareShardedMkqlProgram = 399 [default = false];
     optional bool EnableChecksumTable = 402 [default = false];
+    // Enables TTL for compact fulltext and JSON indexes (postings are deleted
+    // with negative delta segments written by the distributed erase transaction).
+    optional bool EnableFulltextIndexTtl = 418 [default = true];
 }

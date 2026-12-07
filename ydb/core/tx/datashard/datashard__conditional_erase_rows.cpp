@@ -46,10 +46,8 @@ class TCondEraseScan: public IActorCallback, public IActorExceptionHandler, publ
     public:
         explicit TSerializedKeys(
                 ui32 bytesLimit = 500 * 1024,
-                ui32 minCount = 1000,
                 ui32 maxCount = 50000)
             : BytesLimit(bytesLimit)
-            , MinCount(minCount)
             , MaxCount(maxCount)
             , Size(0)
         {
@@ -78,17 +76,18 @@ class TCondEraseScan: public IActorCallback, public IActorExceptionHandler, publ
         }
 
         bool CheckLimits() const {
-            if (Size < BytesLimit) {
-                if (Count() < MaxCount) {
-                    return true;
-                }
-            } else {
-                if (Count() < MinCount) {
-                    return true;
-                }
-            }
+            // The byte limit is strict: once it is reached we stop accumulating
+            // keys, even if BatchMinKeys has not been reached yet. Otherwise a
+            // batch of large keys (e.g. the indexed text column) could grow far
+            // beyond the limit.
+            return Size < BytesLimit && Count() < MaxCount;
+        }
 
-            return false;
+        // A single row is always accepted: it cannot be split any further.
+        // Every next row must fit into the batch without exceeding the limits,
+        // otherwise it starts the next batch.
+        bool WouldExceed(ui32 extraBytes) const {
+            return Count() > 0 && (Size + extraBytes > BytesLimit || Count() + 1 > MaxCount);
         }
 
         explicit operator bool() const {
@@ -97,7 +96,6 @@ class TCondEraseScan: public IActorCallback, public IActorExceptionHandler, publ
 
     private:
         const ui32 BytesLimit;
-        const ui32 MinCount;
         const ui32 MaxCount;
 
         TVector<TString> Keys;
@@ -232,7 +230,7 @@ public:
         , TxId(txId)
         , Condition(std::move(condition))
         , Driver(nullptr)
-        , SerializedKeys(limits.GetBatchMaxBytes(), limits.GetBatchMinKeys(), limits.GetBatchMaxKeys())
+        , SerializedKeys(limits.GetBatchMaxBytes(), limits.GetBatchMaxKeys())
         , NoMoreData(false)
         , Success(true)
     {
@@ -293,7 +291,15 @@ public:
         }
 
         Stats.IncErased();
-        SerializedKeys.Add(TSerializedCellVec::Serialize(MakeKeyCells(KeyOrder, row)));
+        TString serializedKey = TSerializedCellVec::Serialize(MakeKeyCells(KeyOrder, row));
+        if (SerializedKeys.WouldExceed(serializedKey.size())) {
+            // Send the current batch and keep this row for the next one.
+            SendEraseRowsRequest();
+            SerializedKeys.Add(std::move(serializedKey));
+            return EScan::Sleep;
+        }
+
+        SerializedKeys.Add(std::move(serializedKey));
         if (SerializedKeys.CheckLimits()) {
             return EScan::Feed;
         }
@@ -395,9 +401,11 @@ public:
     explicit TIndexedCondEraseScan(
             TDataShard* ds, const TActorId& replyTo,
             const TString& databaseName, const TTableId& tableId, ui64 txId,
-            THolder<IEraseRowsCondition> condition, const TLimits& limits, TIndexes indexes)
+            THolder<IEraseRowsCondition> condition, const TLimits& limits, TIndexes indexes,
+            TFulltextIndexes fulltextIndexes)
         : TCondEraseScan(ds, replyTo, databaseName, tableId, txId, std::move(condition), limits)
         , Indexes(std::move(indexes))
+        , FulltextIndexes(std::move(fulltextIndexes))
     {
     }
 
@@ -431,12 +439,21 @@ protected:
             }
         }
 
+        for (const auto& index : FulltextIndexes) {
+            addColumn(index.TextColumnId);
+            for (const ui32 columnId : index.PrefixColumnIds) {
+                addColumn(columnId);
+            }
+            addColumn(index.DocIdColumnId);
+        }
+
         return keyOrder;
     }
 
     TActorId CreateEraser() override {
         Y_ENSURE(!Eraser);
-        Eraser = this->Register(CreateDistributedEraser(this->SelfId(), DatabaseName, TableId, Indexes));
+        Eraser = this->Register(CreateDistributedEraser(
+            this->SelfId(), DatabaseName, TableId, Indexes, FulltextIndexes));
         return Eraser;
     }
 
@@ -450,6 +467,7 @@ protected:
 
 private:
     const TIndexes Indexes;
+    const TFulltextIndexes FulltextIndexes;
 
     TActorId Eraser;
 
@@ -457,15 +475,17 @@ private:
 
 IScan* CreateCondEraseScan(
         TDataShard* ds, const TActorId& replyTo, const TString& databaseName, const TTableId& tableId, ui64 txId,
-        THolder<IEraseRowsCondition> condition, const TLimits& limits, TIndexes indexes)
+        THolder<IEraseRowsCondition> condition, const TLimits& limits, TIndexes indexes,
+        TFulltextIndexes fulltextIndexes)
 {
     Y_ENSURE(ds);
     Y_ENSURE(condition.Get());
 
-    if (!indexes) {
+    if (!indexes && fulltextIndexes.empty()) {
         return new TCondEraseScan(ds, replyTo, databaseName, tableId, txId, std::move(condition), limits);
     } else {
-        return new TIndexedCondEraseScan(ds, replyTo, databaseName, tableId, txId, std::move(condition), limits, std::move(indexes));
+        return new TIndexedCondEraseScan(ds, replyTo, databaseName, tableId, txId, std::move(condition),
+            limits, std::move(indexes), std::move(fulltextIndexes));
     }
 }
 
@@ -482,6 +502,46 @@ static TIndexes GetIndexes(const NKikimrTxDataShard::TEvConditionalEraseRowsRequ
         }
 
         result.emplace(TTableId(index.GetOwnerId(), index.GetPathId(), index.GetSchemaVersion()), std::move(keyMap));
+    }
+
+    return result;
+}
+
+static void FillFulltextAuxTable(const NKikimrTxDataShard::TEvConditionalEraseRowsRequest::TFulltextAuxTable& src,
+        std::optional<TFulltextAuxTable>& dst) {
+    TFulltextAuxTable table;
+    table.TableId = TTableId(src.GetOwnerId(), src.GetPathId(), src.GetSchemaVersion());
+    table.KeyColumnIds.assign(src.GetKeyColumnIds().begin(), src.GetKeyColumnIds().end());
+    table.ValueColumnIds.assign(src.GetValueColumnIds().begin(), src.GetValueColumnIds().end());
+    dst = std::move(table);
+}
+
+static TFulltextIndexes GetFulltextIndexes(const NKikimrTxDataShard::TEvConditionalEraseRowsRequest& record) {
+    TFulltextIndexes result;
+    result.reserve(record.FulltextIndexesSize());
+
+    for (const auto& index : record.GetFulltextIndexes()) {
+        TFulltextIndexDescription description;
+        description.TableId = TTableId(index.GetOwnerId(), index.GetPathId(), index.GetSchemaVersion());
+        description.KeyColumnIds.assign(index.GetKeyColumnIds().begin(), index.GetKeyColumnIds().end());
+        description.AddedColumnId = index.GetAddedColumnId();
+        description.SegmentColumnId = index.GetSegmentColumnId();
+        description.TextColumnId = index.GetTextColumnId();
+        description.PrefixColumnIds.assign(index.GetPrefixColumnIds().begin(), index.GetPrefixColumnIds().end());
+        description.DocIdColumnId = index.GetDocIdColumnId();
+        description.DocIdTypeId = index.GetDocIdTypeId();
+        description.TextTypeId = index.GetTextTypeId();
+        description.Settings = index.GetSettings();
+        description.WithFreq = index.GetWithFreq();
+        if (index.HasDocsTable()) {
+            FillFulltextAuxTable(index.GetDocsTable(), description.DocsTable);
+        }
+        if (index.HasStatsTable()) {
+            FillFulltextAuxTable(index.GetStatsTable(), description.StatsTable);
+        }
+        description.GenSequencePath = index.GetGenSequencePath();
+
+        result.push_back(std::move(description));
     }
 
     return result;
@@ -601,13 +661,16 @@ void TDataShard::Handle(TEvDataShard::TEvConditionalEraseRowsRequest::TPtr& ev, 
 
                 if (column != userTable->Columns.end()) {
                     TString error;
-                    if (CheckUnit(column->second.Type, record.GetExpiration().GetColumnUnit(), error)) {
+                    if (!CheckUnit(column->second.Type, record.GetExpiration().GetColumnUnit(), error)) {
+                        badRequest(error);
+                    } else if (record.FulltextIndexesSize() && !AppData()->FeatureFlags.GetEnableFulltextIndexTtl()) {
+                        badRequest("EnableFulltextIndexTtl is disabled");
+                    } else {
                         localTxId = NextTieBreakerIndex++;
                         const auto tableId = TTableId(PathOwnerId, localPathId, record.GetSchemaVersion());
                         scan.Reset(CreateCondEraseScan(this, ev->Sender, record.GetDatabaseName(), tableId, localTxId,
-                            THolder(CreateEraseRowsCondition(record)), record.GetLimits(), GetIndexes(record)));
-                    } else {
-                        badRequest(error);
+                            THolder(CreateEraseRowsCondition(record)), record.GetLimits(), GetIndexes(record),
+                            GetFulltextIndexes(record)));
                     }
                 } else {
                     badRequest(TStringBuilder() << "Unknown column id: " << columnId);

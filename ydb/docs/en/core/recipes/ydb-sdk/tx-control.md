@@ -732,9 +732,9 @@ Below are code examples that use the built‑in {{ ydb-short-name }} SDK facilit
 
 ## Strict Serializable Read-Write {#strict-serializable-read-write}
 
-Use [Strict Serializable Read-Write](../../concepts/transactions.md#strict-serializable-read-write) to preserve the order of non-overlapping transactions, including writes to different keys. The Query API exposes a commit timestamp only after a successful transaction with write effects in this mode. If a query commits the transaction, consume its result stream through the final response before reading the timestamp.
+*Strict Serializable Read-Write* (`StrictSerializableRW`) preserves the real-time order of non-overlapping transactions, even if they access different keys. The Query API returns a commit timestamp only for successful commits with write effects in this mode. To order commits within one database, compare the two unsigned 64-bit fields in order, first `plan_step`, then `tx_id`. If the query commits the transaction, read the timestamp after consuming the final response.
 
-[Enable strict serializable isolation on the server](../../reference/configuration/table_service_config.md#enable-strict-serializable-isolation) and create the table used in the examples:
+Set `table_service_config.enable_strict_serializable_isolation` to `true` in the [server configuration](../../devops/configuration-management/index.md). The default is `false`. To run the examples, create the following table:
 
 ```yql
 CREATE TABLE commit_order (id Int64 NOT NULL, value Int64, PRIMARY KEY (id));

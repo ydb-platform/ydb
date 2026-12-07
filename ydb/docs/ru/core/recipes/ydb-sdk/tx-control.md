@@ -733,9 +733,9 @@
 
 ## Strict Serializable Read-Write {#strict-serializable-read-write}
 
-[Strict Serializable Read-Write](../../concepts/transactions.md#strict-serializable-read-write) сохраняет порядок транзакций, которые не пересекаются по времени, в том числе при записи разных ключей. Query API возвращает метку коммита только для успешно завершённой транзакции с эффектами записи в этом режиме. Если транзакция фиксируется в запросе, прочитайте поток результатов до конца, прежде чем получать метку.
+*Strict Serializable Read-Write* (`StrictSerializableRW`) сохраняет реальный порядок транзакций, которые не пересекаются по времени, даже если они обращаются к разным ключам. Query API возвращает метку коммита только при успешной фиксации транзакции с эффектами записи в этом режиме. Чтобы определить порядок коммитов в одной базе, сравните два беззнаковых 64-битных поля метки, сначала `plan_step`, затем `tx_id`. Если транзакция фиксируется в запросе, прочитайте поток ответов до конца, прежде чем получать метку.
 
-[Включите строгую сериализуемость на сервере](../../reference/configuration/table_service_config.md#enable-strict-serializable-isolation) и создайте таблицу для примеров:
+Задайте для `table_service_config.enable_strict_serializable_isolation` значение `true` в [конфигурации сервера](../../devops/configuration-management/index.md). Значение по умолчанию — `false`. Для запуска примеров создайте таблицу:
 
 ```yql
 CREATE TABLE commit_order (id Int64 NOT NULL, value Int64, PRIMARY KEY (id));

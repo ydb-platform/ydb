@@ -2,15 +2,6 @@
 
 The `table_service_config` section contains configuration parameters for the table service, including spilling settings.
 
-## enable_strict_serializable_isolation {#enable-strict-serializable-isolation}
-
-This Boolean setting enables the [Strict Serializable Read-Write](../../concepts/transactions.md#strict-serializable-read-write) transaction mode. The default is `false`. A request for this mode on a server with the setting disabled returns `BAD_REQUEST` with the message `Strict Serializable mode is disabled`.
-
-```yaml
-table_service_config:
-  enable_strict_serializable_isolation: true
-```
-
 ## resource_manager {#resource-manager}
 
 The `resource_manager` subsection specifies resource management parameters for the table service.

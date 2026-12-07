@@ -8,9 +8,9 @@ The main tool for creating, modifying, and managing data in {{ ydb-short-name }}
 
 ## Transaction modes {#modes}
 
-{{ ydb-short-name }} supports several transaction execution modes. By default, transactions use *Serializable* mode. The transaction execution mode is set in the settings when it is created. Examples for {{ ydb-short-name }} SDK see in [{#T}](../../recipes/ydb-sdk/tx-control.md). In [{{ ydb-ui-name }}](../../reference/ydb-ui/index.md) the transaction mode can also be selected in the settings.
+{{ ydb-short-name }} supports several transaction execution modes. By default, transactions are executed in *Serializable* mode, which provides the strictest [isolation level](https://en.wikipedia.org/wiki/Isolation_(database_systems)#Serializable) for user transactions. The transaction execution mode is set in the settings when it is created. Examples for {{ ydb-short-name }} SDK see in [{#T}](../../recipes/ydb-sdk/tx-control.md). In [{{ ydb-ui-name }}](../../reference/ydb-ui/index.md) the transaction mode can also be selected in the settings.
 
-Supported **read-write modes** are *Serializable* (default), *Strict Serializable Read-Write*, and *Snapshot Read-Write*. The **read-only modes** are *Snapshot Read-Only* and *Stale Read-Only*. The *Online Read-Only* mode is left for compatibility with old code (**legacy**); in new scenarios, use *Snapshot Read-Only* instead.
+Supported **read-write modes**: *Serializable* (default) and *Snapshot Read-Write*; **read-only modes**: *Snapshot Read-Only* and *Stale Read-Only*. The *Online Read-Only* mode is left for compatibility with old code (**legacy**); in new scenarios, use *Snapshot Read-Only* instead.
 
 ### Serializable {#serializable}
 
@@ -24,14 +24,6 @@ Supported **read-write modes** are *Serializable* (default), *Strict Serializabl
 * For successful transactions, there are no [read anomalies](https://en.wikipedia.org/wiki/Isolation_(database_systems)#Read_phenomena);
 * A transaction sees all changes that were committed before its first read (the time the snapshot was taken), plus its own changes made earlier in the same transaction (read-your-own-writes);
 * Linearizability **by key** is guaranteed: if transaction T1, affecting a certain key, completed before transaction T2, affecting **the same key**, began, then in the execution order T1 will be before T2. For transactions working with different keys, such an order is not guaranteed — the observed order of their commit may differ from the real order of their completion in time.
-
-### Strict Serializable Read-Write {#strict-serializable-read-write}
-
-*Strict Serializable Read-Write* (`StrictSerializableRW`) is a transaction mode whose serial order respects real-time ordering. If a transaction completes successfully before another transaction in this mode begins, it precedes the second transaction in the serial order, even if they access different keys.
-
-For successful transactions in this mode with write effects, the Query API returns a *commit timestamp*. It is a logical position in the database's transaction order. It consists of two unsigned 64-bit integers, the plan step (`plan_step`) and the transaction ID (`tx_id`). To order commits within one database, compare the plan steps first and use the transaction IDs to break ties.
-
-To use this mode, [enable strict serializable isolation on the server](../../reference/configuration/table_service_config.md#enable-strict-serializable-isolation) and [select it in the SDK](../../recipes/ydb-sdk/tx-control.md#strict-serializable-read-write).
 
 ### Snapshot Read-Write {#snapshot-read-write}
 

@@ -2,15 +2,6 @@
 
 Секция `table_service_config` содержит параметры конфигурации для сервиса таблиц, включая настройки спиллинга.
 
-## enable_strict_serializable_isolation {#enable-strict-serializable-isolation}
-
-Булев параметр включает режим транзакций [Strict Serializable Read-Write](../../concepts/transactions.md#strict-serializable-read-write). Значение по умолчанию — `false`. При запросе этого режима на сервере с выключенным параметром возвращается ошибка `BAD_REQUEST` с сообщением `Strict Serializable mode is disabled`.
-
-```yaml
-table_service_config:
-  enable_strict_serializable_isolation: true
-```
-
 ## resource_manager {#resource-manager}
 
 В подсекции `resource_manager` задаются параметры управления ресурсами сервиса таблиц.

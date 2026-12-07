@@ -106,11 +106,7 @@ bool TWriteSession::Close(TDuration closeTimeout) {
 }
 
 TWriteSession::~TWriteSession() {
-    auto impl = TryGetImpl();
-    if (impl->EventsQueue) {
-        impl->Close(TDuration::Zero());
-        impl->EventsQueue->StopHandlers();
-    }
+    TryGetImpl()->Close(TDuration::Zero());
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////

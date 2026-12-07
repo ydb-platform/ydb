@@ -39,25 +39,13 @@ struct TProducerRetryPolicyTestHelper {
 namespace {
 
 constexpr auto Timeout = TDuration::Seconds(15);
-constexpr char StreamFinishError[] = "test StreamWrite finish error";
-
-enum class EStreamFailure {
-    Overload,
-    BeforeInitResponse,
-    AfterWrite,
-};
+enum class ETeardownFailure { DescribeError, MissingLocation, StreamFinish };
 
 class TOverloadedWriteService : public Ydb::Topic::V1::TopicService::Service {
     using TClientMessage = Ydb::Topic::StreamWriteMessage::FromClient;
     using TServerMessage = Ydb::Topic::StreamWriteMessage::FromServer;
 
-    const EStreamFailure StreamFailure;
-
 public:
-    explicit TOverloadedWriteService(EStreamFailure streamFailure = EStreamFailure::Overload)
-        : StreamFailure(streamFailure)
-    {}
-
     grpc::Status DescribeTopic(grpc::ServerContext*, const Ydb::Topic::DescribeTopicRequest*,
                                Ydb::Topic::DescribeTopicResponse* response) override {
         Ydb::Topic::DescribeTopicResult result;
@@ -74,21 +62,18 @@ public:
         if (!stream->Read(&request) || !request.has_init_request()) {
             return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Expected InitRequest");
         }
-        if (StreamFailure == EStreamFailure::BeforeInitResponse) {
-            return grpc::Status(grpc::StatusCode::UNAUTHENTICATED, StreamFinishError);
-        }
 
         TServerMessage response;
         response.set_status(Ydb::StatusIds::SUCCESS);
         response.mutable_init_response()->set_session_id("overloaded-writes");
         if (stream->Write(response) && stream->Read(&request) && request.has_write_request()) {
-            const auto attempt = ++WriteAttempts;
-            if (StreamFailure == EStreamFailure::AfterWrite) {
-                return grpc::Status(grpc::StatusCode::UNAUTHENTICATED, StreamFinishError);
+            ++WriteAttempts;
+            if (Failure == ETeardownFailure::StreamFinish) {
+                return grpc::Status(grpc::StatusCode::UNAUTHENTICATED, "stream finished after write");
             }
             response.Clear();
             // A third write fails immediately so a regression fails the assertion instead of timing out.
-            response.set_status(attempt <= 2 ? Ydb::StatusIds::OVERLOADED : Ydb::StatusIds::BAD_REQUEST);
+            response.set_status(WriteAttempts <= 2 ? Ydb::StatusIds::OVERLOADED : Ydb::StatusIds::BAD_REQUEST);
             auto* issue = response.add_issues();
             issue->set_issue_code(Ydb::PersQueue::ErrorCode::OVERLOAD);
             issue->set_message("write quota exceeded");
@@ -98,30 +83,18 @@ public:
     }
 
     std::atomic<size_t> WriteAttempts{0};
+    ETeardownFailure Failure = ETeardownFailure::DescribeError;
 };
 
-enum class ETeardownFailure {
-    DescribePartition,
-    MissingLocation,
-    StreamInit,
-    StreamFinish,
-};
-
-class TProducerTeardownService final : public TOverloadedWriteService {
+class TFailingDescribePartitionService final : public TOverloadedWriteService {
 public:
-    explicit TProducerTeardownService(ETeardownFailure failure)
-        : TOverloadedWriteService(failure == ETeardownFailure::StreamInit
-            ? EStreamFailure::BeforeInitResponse : EStreamFailure::AfterWrite)
-        , Failure(failure)
-    {}
-
     grpc::Status DescribePartition(grpc::ServerContext*, const Ydb::Topic::DescribePartitionRequest* request,
                                    Ydb::Topic::DescribePartitionResponse* response) override {
         if (!AllowFailure.GetFuture().Wait(Timeout)) {
             return grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED, "Test did not release DescribePartition");
         }
-        if (Failure == ETeardownFailure::StreamFinish || Failure == ETeardownFailure::StreamInit) {
-            return grpc::Status(grpc::StatusCode::UNIMPLEMENTED, "Direct write is not supported");
+        if (Failure == ETeardownFailure::StreamFinish) {
+            return grpc::Status(grpc::StatusCode::UNIMPLEMENTED, "Use indirect write");
         }
         auto* operation = response->mutable_operation();
         operation->set_ready(true);
@@ -137,7 +110,6 @@ public:
     }
 
     NThreading::TPromise<void> AllowFailure = NThreading::NewPromise<void>();
-    const ETeardownFailure Failure;
 };
 
 void WriteAndFlush(IProducer& producer) {
@@ -159,7 +131,8 @@ std::shared_ptr<IProducer> StartProducer(const NTests::TTopicSdkTestSetup& setup
 
 Y_UNIT_TEST_SUITE(ProducerRetryPolicy) {
     static void CheckProducerTeardown(ETeardownFailure failure, EStatus expectedStatus) {
-        TProducerTeardownService service(failure);
+        TFailingDescribePartitionService service;
+        service.Failure = failure;
         const auto port = NTesting::GetFreePort();
         const std::string endpoint = "localhost:" + std::to_string(static_cast<ui16>(port));
         auto server = grpc::ServerBuilder()
@@ -182,12 +155,10 @@ Y_UNIT_TEST_SUITE(ProducerRetryPolicy) {
             TProducerSettings settings;
             settings.Path("topic").Codec(ECodec::RAW);
             settings.ProducerIdPrefix("describe-error");
-            if (failure == ETeardownFailure::StreamFinish || failure == ETeardownFailure::StreamInit) {
-                // Allow the DescribePartition fallback to reach StreamWrite.
-                settings.RetryPolicy(IRetryPolicy::GetFixedIntervalPolicy(TDuration::MilliSeconds(10), TDuration::MilliSeconds(10), 1));
-            } else {
-                settings.RetryPolicy(IRetryPolicy::GetNoRetryPolicy());
-            }
+            // Allow direct-write fallback to establish the stream in the finish case.
+            settings.RetryPolicy(failure == ETeardownFailure::StreamFinish
+                ? IRetryPolicy::GetFixedIntervalPolicy(TDuration::MilliSeconds(10), TDuration::MilliSeconds(10), 1)
+                : IRetryPolicy::GetNoRetryPolicy());
             settings.EventHandlers_.HandlersExecutor(CreateSyncExecutor());
             settings.EventHandlers_.SessionClosedHandler(
                 [owner = std::weak_ptr(owner), closed, lifetime](const TSessionClosedEvent& event) mutable {
@@ -201,20 +172,19 @@ Y_UNIT_TEST_SUITE(ProducerRetryPolicy) {
         }
 
         UNIT_ASSERT((*owner)->Write(TWriteMessage("message")).IsQueued());
-        // Let the callback reset the sole external owner only after Write returns.
         service.AllowFailure.SetValue();
-        auto event = closed.GetFuture();
-        UNIT_ASSERT_C(event.Wait(Timeout), "Producer did not report the session error");
-        UNIT_ASSERT_VALUES_EQUAL(event.GetValue().GetStatus(), expectedStatus);
-        if (failure == ETeardownFailure::StreamFinish || failure == ETeardownFailure::StreamInit) {
-            UNIT_ASSERT_VALUES_EQUAL(service.WriteAttempts.load(), failure == ETeardownFailure::StreamInit ? 0u : 1u);
-            UNIT_ASSERT_STRING_CONTAINS(event.GetValue().GetIssues().ToString(), StreamFinishError);
+        auto status = closed.GetFuture();
+        UNIT_ASSERT_C(status.Wait(Timeout), "Producer did not report the session error");
+        UNIT_ASSERT_VALUES_EQUAL(status.GetValue().GetStatus(), expectedStatus);
+        if (failure == ETeardownFailure::StreamFinish) {
+            UNIT_ASSERT_VALUES_EQUAL(service.WriteAttempts.load(), 1u);
+            UNIT_ASSERT_STRING_CONTAINS(status.GetValue().GetIssues().ToString(), "stream finished after write");
         }
         UNIT_ASSERT_C(destroyed.GetFuture().Wait(Timeout), "Producer did not release its handlers");
     }
 
     Y_UNIT_TEST(ReleasesLastProducerOwnerOnDescribePartitionError) {
-        CheckProducerTeardown(ETeardownFailure::DescribePartition, EStatus::BAD_REQUEST);
+        CheckProducerTeardown(ETeardownFailure::DescribeError, EStatus::BAD_REQUEST);
     }
 
     Y_UNIT_TEST(ReleasesLastProducerOwnerOnMissingPartitionLocation) {
@@ -223,46 +193,6 @@ Y_UNIT_TEST_SUITE(ProducerRetryPolicy) {
 
     Y_UNIT_TEST(ReleasesLastProducerOwnerOnStreamWriteFinishError) {
         CheckProducerTeardown(ETeardownFailure::StreamFinish, EStatus::CLIENT_UNAUTHENTICATED);
-    }
-
-    Y_UNIT_TEST(ReleasesLastProducerOwnerBeforeStreamInitResponse) {
-        CheckProducerTeardown(ETeardownFailure::StreamInit, EStatus::CLIENT_UNAUTHENTICATED);
-    }
-
-    Y_UNIT_TEST(CanReadWriteStatsWhileAckHandlerIsRunning) {
-        NTests::TTopicSdkTestSetup setup(TEST_CASE_NAME);
-        auto entered = NThreading::NewPromise<void>();
-        auto statsRead = NThreading::NewPromise<void>();
-        auto finished = NThreading::NewPromise<bool>();
-        TProducerSettings settings;
-        settings.Path(setup.GetTopicPath()).Codec(ECodec::RAW);
-        settings.ProducerIdPrefix("ack-stats").AsyncExecutionMode(true);
-        settings.EventHandlers_.HandlersExecutor(CreateSyncExecutor());
-        settings.EventHandlers_.AcksHandler([entered, statsRead, finished](TWriteSessionEvent::TAcksEvent&) mutable {
-            entered.TrySetValue();
-            finished.TrySetValue(statsRead.GetFuture().Wait(Timeout));
-        });
-        auto producer = setup.MakeClient().CreateProducer(settings);
-        UNIT_ASSERT(producer->Write(TWriteMessage("message")).IsQueued());
-        UNIT_ASSERT_C(entered.GetFuture().Wait(Timeout), "Producer did not report the ack");
-        const auto stats = producer->GetWriteStats();
-        statsRead.SetValue();
-        UNIT_ASSERT_VALUES_EQUAL(stats.MessagesWritten, 1u);
-        UNIT_ASSERT(finished.GetFuture().Wait(Timeout));
-        UNIT_ASSERT_C(finished.GetFuture().GetValue(), "GetWriteStats blocked on the ack handler");
-    }
-
-    Y_UNIT_TEST(SynchronousCloseHandlerRunsOnce) {
-        NTests::TTopicSdkTestSetup setup(TEST_CASE_NAME);
-        std::atomic<size_t> calls{0};
-        TProducerSettings settings;
-        settings.Path(setup.GetTopicPath());
-        settings.ProducerIdPrefix("close-once").AsyncExecutionMode(false);
-        settings.EventHandlers_.HandlersExecutor(CreateSyncExecutor());
-        settings.EventHandlers_.SessionClosedHandler([&](const TSessionClosedEvent&) { ++calls; });
-        auto producer = setup.MakeClient().CreateProducer(settings);
-        UNIT_ASSERT(producer->Close(Timeout).IsSuccess());
-        UNIT_ASSERT_VALUES_EQUAL(calls.load(), 1u);
     }
 
     Y_UNIT_TEST(RetriesTemporaryOverload) {

@@ -7,7 +7,6 @@
 
 #include <library/cpp/threading/future/future.h>
 #include <library/cpp/yt/threading/event_count.h>
-#include <util/system/thread.h>
 #include <util/thread/lfqueue.h>
 #include <util/thread/factory.h>
 
@@ -183,7 +182,7 @@ private:
         bool IsQueueEmpty() const;
         bool HasInFlightMessages() const;
         const TMessageInfo& GetFrontInFlightMessage() const;
-        void CollectClosedFlushPromises(std::optional<TCloseDescription> closedDescription);
+        void SetClosedStatusToFlushPromises(std::optional<TCloseDescription> closedDescription);
 
     private:
         enum class EState : std::uint8_t {
@@ -266,22 +265,26 @@ private:
     };
 
     struct TEventsWorker : public std::enable_shared_from_this<TEventsWorker> {
-        struct THandlerBatch {
-            std::list<TWriteSessionEvent::TEvent> Events;
-            bool Ready = false;
+        enum class EEventType {
+            SessionClosed = 0,
+            ReadyToAccept = 1,
+            Ack = 2,
         };
+
         TEventsWorker(TProducer* producer);
         
         std::optional<NThreading::TPromise<void>> DoWork();
         NThreading::TFuture<void> WaitEvent();
-        std::optional<NThreading::TPromise<void>> PublishClose();
-        THandlerBatch* SealHandlerBatch(bool hasPrerequisites);
-        void PostUserEvents(THandlerBatch& batch, const IExecutor::TPtr& executor);
+        // Atomically takes ownership of the current EventsPromise and installs a fresh one.
+        // The returned promise must be fulfilled (TrySetValue) by the caller — outside Lock.
+        // This is the only sanctioned way to wake WaitEvent waiters; never set EventsPromise
+        // from outside or recreate EventsPromise/EventsFuture in WaitEvent.
+        NThreading::TPromise<void> WakeAndRotate();
         void UnsubscribeFromPartition(std::uint32_t partition);
         void SubscribeToPartition(std::uint32_t partition);
         void HandleAcksEvent(std::uint64_t partition, TWriteSessionEvent::TAcksEvent&& event);
-        std::optional<TWriteSessionEvent::TEvent> GetEvent(bool block);
-        std::vector<TWriteSessionEvent::TEvent> GetEvents(bool block, std::optional<size_t> maxEventsCount);
+        std::optional<TWriteSessionEvent::TEvent> GetEvent(bool block, const std::vector<EEventType>& eventTypes = {});
+        std::vector<TWriteSessionEvent::TEvent> GetEvents(bool block, std::optional<size_t> maxEventsCount = std::nullopt, const std::vector<EEventType>& eventTypes = {});
         std::list<TWriteSessionEvent::TEvent>::iterator AckQueueBegin(std::uint32_t partition);
         std::list<TWriteSessionEvent::TEvent>::iterator AckQueueEnd(std::uint32_t partition);
         std::optional<TSessionClosedEvent> GetSessionClosedEvent();
@@ -291,7 +294,9 @@ private:
         void HandleSessionClosedEvent(TSessionClosedEvent&& event, std::uint32_t partition);
         void HandleReadyToAcceptEvent(std::uint32_t partition, TWriteSessionEvent::TReadyToAcceptEvent&& event);
         bool TransferEventsToOutputQueue();
-        NThreading::TPromise<void> RotatePromiseLocked();
+        bool AddSessionClosedIfNeeded();
+        std::optional<TWriteSessionEvent::TEvent> GetEventImpl(bool block, const std::vector<EEventType>& eventTypes = {});
+        EEventType GetEventType(const TWriteSessionEvent::TEvent& event);
 
         TProducer* Producer;
 
@@ -302,11 +307,6 @@ private:
         std::unordered_set<std::uint32_t> SubscribedPartitions;
         std::unordered_map<std::uint32_t, std::list<TWriteSessionEvent::TEvent>> PartitionsEventQueues;
         std::list<TWriteSessionEvent::TEvent> EventsOutputQueue;
-        std::list<TWriteSessionEvent::TEvent> HandlerEvents;
-        std::list<THandlerBatch> HandlerBatches;
-        std::shared_ptr<const TWriteSessionSettings::TEventHandlers> Handlers;
-        bool PostingHandlers = false;
-        bool ClosePublished = false;
 
         using EventsIter = std::list<TWriteSessionEvent::TEvent>::iterator;
 
@@ -388,21 +388,19 @@ private:
     void RunMainWorkerLoop();
     void RunMainWorkerAcquired(std::int64_t owner);
 
-    using TFlushCompletions = std::list<std::pair<NThreading::TPromise<TFlushResult>, TFlushResult>>;
-    struct TNotifications {
-        std::optional<NThreading::TPromise<void>> EventWakeup, CloseWakeup, Shutdown;
-        TFlushCompletions Flushes;
-        TEventsWorker::THandlerBatch* HandlerBatch = nullptr;
-
-        void PrepareLocked(TProducer& producer);
-        void Dispatch(TEventsWorker& eventsWorker, const IExecutor::TPtr& executor);
-    };
-    void PrepareCloseLocked(TNotifications& notifications);
     void NonBlockingClose();
+
+    void SetCloseDeadline(const TDuration& closeTimeout);
+
+    TDuration GetCloseTimeout();
 
     void HandleAutoPartitioning(std::uint32_t partition);
 
     bool RunSplittedPartitionWorkers();
+
+    void RunUserEventLoop();
+
+    TInstant GetCloseDeadline();
 
     void GetSessionClosedEventAndDie(WrappedWriteSessionPtr wrappedSession, std::optional<TSessionClosedEvent> sessionClosedEvent = std::nullopt);
 
@@ -414,7 +412,6 @@ private:
     void ReserveMemory(std::uint64_t size);
     void ReleaseReservedMemory(std::uint64_t size);
     std::optional<TWriteResult> ReserveMemoryForWrite(std::uint64_t size, bool checkMemory);
-    TWriteResult ClosedWriteResult();
     void ValidateSeqNoStrategy(bool hasSeqNo);
     void DrainClientRequests();
     void HandleClientMessage(TMessageInfo&& message);
@@ -466,17 +463,6 @@ public:
     ~TProducer();
 
 private:
-    // Destroy last: both Settings and Client can own the same handlers executor.
-    struct THandlerExecutorOwner {
-        explicit THandlerExecutorOwner(IExecutor::TPtr executor)
-            : Executor(std::move(executor))
-        {}
-
-        IExecutor::TPtr Executor;
-        ~THandlerExecutorOwner();
-    };
-    std::shared_ptr<THandlerExecutorOwner> HandlerExecutorOwner;
-
     // for logging
     std::string Id;
 
@@ -492,14 +478,12 @@ private:
     TProducerSettings Settings;
     std::atomic<ESeqNoStrategy> SeqNoStrategy = ESeqNoStrategy::NotInitialized;
     std::atomic<std::uint64_t> ReservedMemory = 0;
-    // Close takes GlobalLock then AdmissionLock. Enqueuers release AdmissionLock
-    // before requesting a worker; they need not wait for sub-session I/O.
-    std::mutex AdmissionLock;
     TLockFreeQueue<TClientRequest> ClientRequests;
     THolder<IThreadFactory::IThread> MainWorkerThread;
-    std::atomic<TThread::TId> MainWorkerThreadId = TThread::ImpossibleThreadId();
     NYT::NThreading::TEventCount MainWorkerEvent;
 
+    NThreading::TPromise<void> ClosePromise;
+    NThreading::TFuture<void> CloseFuture;
     NThreading::TPromise<void> ShutdownPromise;
     NThreading::TFuture<void> ShutdownFuture;
 
@@ -537,8 +521,9 @@ private:
 
     std::atomic<size_t> Epoch = 0;
     
-    TFlushCompletions FlushPromises;
+    std::list<std::pair<NThreading::TPromise<TFlushResult>, TFlushResult>> FlushPromises;
 
+    std::vector<TEventsWorker::EEventType> EventTypesWithHandlers;
 };
 
 } // namespace NYdb::inline Dev::NTopic

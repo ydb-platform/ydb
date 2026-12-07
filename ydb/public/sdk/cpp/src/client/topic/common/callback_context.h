@@ -105,13 +105,6 @@ public:
         , SharedLockCounter(std::make_shared<TSharedLockCounter>())
         {}
 
-    // Admit the callback under the context lock, but do not hold a borrow while
-    // invoking code that can synchronously destroy the context owner.
-    std::shared_ptr<TGuardedObject> Pin() {
-        auto borrow = LockShared();
-        return borrow ? GuardedObjectPtr : nullptr;
-    }
-
     TBorrowed LockShared() {
         return TBorrowed(*this);
     }

@@ -20,7 +20,6 @@ public:
 
     // Returns WriteCount and AckCount after applying this ack.
     std::pair<ui64, ui64> OnAck();
-    std::pair<ui64, ui64> PrepareAck(NThreading::TPromise<TStatus>& completion);
 
     // Drop unacked writes from an aborted write session; fails WaitAllAcks if already waiting.
     // Clears seal on wait failure so the client may write and finalize again.

@@ -1048,6 +1048,70 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT_VALUES_EQUAL(test.Syncs, 1);
     }
 
+    Y_UNIT_TEST(TestExcludeSharedCacheFromNodeMemoryUsage) {
+        constexpr ui64 allocated = 10ull << 30;
+        constexpr ui64 sharedCache = 4ull << 30;
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        TTestBasicRuntime runtime(1, false);
+        THashSet<TActorId> localActors;
+        NHive::TTestHive* liveHive = nullptr;
+        ui64 reportedMemory = 0;
+        double reportedNodeUsage = 0;
+        auto systemUsage = runtime.AddObserver<NNodeWhiteboard::TEvWhiteboard::TEvSystemStateResponse>([&](auto& ev) {
+            for (auto& info : *ev->Get()->Record.MutableSystemStateInfo()) {
+                info.SetMemoryUsedInAlloc(allocated);
+                info.SetMemoryLimit(64ull << 30);
+                info.MutableSharedCacheStats()->SetUsedBytes(sharedCache);
+                for (auto& pool : *info.MutablePoolStats()) {
+                    pool.set_usage(0);
+                }
+            }
+        });
+        auto capture = runtime.AddObserver<TEvHive::TEvTabletMetrics>([&](auto& ev) {
+            reportedMemory = ev->Get()->Record.GetTotalResourceUsage().GetMemory();
+            reportedNodeUsage = ev->Get()->Record.GetTotalNodeUsage();
+        });
+        // Local polls the whiteboard and sends metrics on schedule, but schedules are enabled for Local only after
+        // it has registered its child actors: enable them for all actors registered by Local and its descendants
+        runtime.SetRegistrationObserverFunc([&](TTestActorRuntimeBase& rt, const TActorId& parentId, const TActorId& actorId) {
+            TTestActorRuntimeBase::DefaultRegistrationObserver(rt, parentId, actorId);
+            if (parentId == rt.GetLocalServiceId(MakeLocalID(rt.GetNodeId(0)), 0) || localActors.contains(parentId)) {
+                localActors.insert(actorId);
+                rt.EnableScheduleForActor(actorId, true);
+            }
+        });
+        Setup(runtime, true, 1);
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive),
+            [&](const TActorId& tablet, TTabletStorageInfo* info) -> IActor* {
+                liveHive = new NHive::TTestHive(info, tablet);
+                return liveHive;
+            });
+        {
+            TDispatchOptions options;
+            options.FinalEvents.emplace_back(TEvLocal::EvStatus, 1);
+            runtime.DispatchEvents(options);
+        }
+        auto setExclude = [&](bool exclude) {
+            runtime.RunCall([&] {
+                liveHive->UpdateConfig([&](auto& config) { config.SetExcludeSharedCacheFromNodeMemoryUsage(exclude); });
+                return 0;
+            });
+        };
+        auto waitFor = [&](ui64 memory) {
+            for (int i = 0; i < 30 && reportedMemory != memory; ++i) {
+                runtime.SimulateSleep(TDuration::Seconds(1));
+            }
+            UNIT_ASSERT_VALUES_EQUAL(reportedMemory, memory);
+            UNIT_ASSERT_DOUBLES_EQUAL(reportedNodeUsage, static_cast<double>(memory) / (64ull << 30), 1e-9);
+        };
+
+        waitFor(allocated);
+        setExclude(true);
+        waitFor(allocated - sharedCache);
+        setExclude(false);
+        waitFor(allocated);
+    }
+
     Y_UNIT_TEST(TestCreateTablet) {
         TTestBasicRuntime runtime(1, false);
         Setup(runtime, true);

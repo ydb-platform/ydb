@@ -23,6 +23,7 @@ message THiveCapabilities {
 
 message THiveSettings {
     optional int32 CountersExportMode = 1; // THiveConfig.ECountersExportMode
+    optional bool ExcludeSharedCacheFromNodeMemoryUsage = 3; // THiveConfig.ExcludeSharedCacheFromNodeMemoryUsage
 }
 
 message TEvRegisterNode {

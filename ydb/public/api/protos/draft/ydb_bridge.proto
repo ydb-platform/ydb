@@ -185,6 +185,7 @@ message PileSynchronization {
     // Unset: unknown placement; empty: the real pile named "".
     optional string pile_name = 1;
     DatabaseSyncCounts databases = 2;
+    // Number of backup group members in this pile awaiting configuration.
     uint64 pending_backup_configs = 5;
 }
 

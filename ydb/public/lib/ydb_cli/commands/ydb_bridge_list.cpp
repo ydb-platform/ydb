@@ -272,9 +272,7 @@ namespace NYdb::NConsoleClient {
                     item.InsertValue("pile_name", *pile.PileName);
                 }
                 item.InsertValue("databases", DatabaseCountsToJson(pile.Databases));
-                if (pile.PendingBackupConfigs) {
-                    item.InsertValue("pending_backup_configs", pile.PendingBackupConfigs);
-                }
+                item.InsertValue("pending_backup_configs", pile.PendingBackupConfigs);
                 piles.AppendValue(item);
             }
             json.InsertValue("piles", piles);
@@ -345,7 +343,7 @@ namespace NYdb::NConsoleClient {
                     item.InsertValue("virtual_group_id", *group.VirtualGroupId);
                 }
                 if (group.BlobDepotId) {
-                    item.InsertValue("blob_depot_id", *group.BlobDepotId);
+                    item.InsertValue("blob_depot_id", ToString(*group.BlobDepotId));
                 }
                 if (group.VirtualGroupState) {
                     item.InsertValue("virtual_group_state", *group.VirtualGroupState);

@@ -2,7 +2,7 @@
 
 * Fixed the C++ SDK dropping literal defaults when copying table schemas.
 
-* Draft bridge diagnostics now expose backup pile types, virtual group identities and configuration revisions.
+* Added pile types, counts of backup members awaiting configuration, and virtual group provisioning details to the draft `TBridgeClient` results.
 
 * Added `TOperationRequestSettings::Labels`/`AddLabel()`, sent as `operation_params.labels`; the server treats the `uid` label as an idempotency key for long-running operations.
 

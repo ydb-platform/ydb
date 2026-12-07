@@ -91,6 +91,7 @@ struct TGetOptions {
     bool Connectivity = true;
     bool UnbridgedStatus = false;
     bool Bridged = true;
+    NKikimrBridge::EPileType SecondaryType = NKikimrBridge::REGULAR;
 };
 
 struct TSetup {
@@ -141,7 +142,8 @@ struct TSetup {
         auto ctx = std::make_unique<NRpcService::TLocalRpcCtx<TGetRpc, TCb>>(
             std::move(request), TCb(promise), "/Root", Nothing(), Nothing(), false);
         Runtime.Register(new TStartRequest(std::move(ctx), DoGetClusterState));
-        const auto rpc = ReplyWithConfig(options.Bridged ? std::optional<ui64>(1) : std::nullopt);
+        const auto rpc = ReplyWithConfig(options.Bridged ? std::optional<ui64>(1) : std::nullopt,
+            NKikimrBridge::TClusterState::SYNCHRONIZED, options.SecondaryType);
         return std::pair{rpc, promise.GetFuture()};
     }
 
@@ -190,8 +192,9 @@ struct TSetup {
         Runtime.WaitFor("configuration publication", [&] { return ConfigUpdates == 1; }, TDuration::Seconds(1));
     }
 
-    TActorId ReplyWithConfig(std::optional<ui64> generation = 1,
-            NKikimrBridge::TClusterState::EPileState secondaryState = NKikimrBridge::TClusterState::SYNCHRONIZED)
+    TActorId ReplyWithConfig(std::optional<ui64> generation,
+            NKikimrBridge::TClusterState::EPileState secondaryState,
+            NKikimrBridge::EPileType secondaryType = NKikimrBridge::REGULAR)
     {
         const auto query = Runtime.GrabEdgeEventIf<TEvNodeWardenQueryStorageConfig>(NodeWarden,
             [](const auto& ev) { return !ev->Get()->Subscribe; }, TDuration::Seconds(5));
@@ -221,6 +224,7 @@ struct TSetup {
             bridge->Piles[i].State = i ? secondaryState : NKikimrBridge::TClusterState::SYNCHRONIZED;
             bridge->Piles[i].IsPrimary = i == 0;
         }
+        bridge->Piles[1].Type = secondaryType;
         bridge->PrimaryPile = &bridge->Piles[0];
         bridge->SelfNodePile = &bridge->Piles[1];
         Runtime.Send(new IEventHandle(rpc, NodeWarden, new TEvNodeWardenStorageConfig(config, true, bridge)), 0, true);
@@ -1083,10 +1087,12 @@ Y_UNIT_TEST_SUITE(BridgeStorageDiagnostics) {
 
     Y_UNIT_TEST(DefaultClusterStateDoesNotContactController) {
         TStorageSetup setup;
-        auto [rpc, future] = setup.StartGet({.Connectivity = false});
+        auto [rpc, future] = setup.StartGet({.Connectivity = false, .SecondaryType = NKikimrBridge::BACKUP});
         const auto result = OperationResult<Ydb::Bridge::GetClusterStateResult>(setup.Runtime.WaitFuture(future));
         UNIT_ASSERT_VALUES_EQUAL(result.generation(), 1);
         UNIT_ASSERT_VALUES_EQUAL(result.pile_states_size(), 2);
+        UNIT_ASSERT(result.pile_states(0).type() == Ydb::Bridge::PileState::REGULAR);
+        UNIT_ASSERT(result.pile_states(1).type() == Ydb::Bridge::PileState::BACKUP);
         UNIT_ASSERT_VALUES_EQUAL(setup.BscRequests, 0);
     }
 
@@ -1235,7 +1241,7 @@ Y_UNIT_TEST_SUITE(BridgeStorageDiagnostics) {
         backup->set_virtual_group_id(2);
         backup->set_blob_depot_id(42);
         backup->set_virtual_group_state("WORKING");
-        backup->set_desired_config_revision(2);
+        backup->set_desired_config_revision(3);
         backup->set_applied_config_revision(1);
         backup->set_provisioning_error("configuration pending");
         setup.ReplyWithStorage(request->Sender, state);
@@ -1246,7 +1252,7 @@ Y_UNIT_TEST_SUITE(BridgeStorageDiagnostics) {
         UNIT_ASSERT_VALUES_EQUAL(member.virtual_group_id(), 2);
         UNIT_ASSERT_VALUES_EQUAL(member.blob_depot_id(), 42);
         UNIT_ASSERT_VALUES_EQUAL(member.virtual_group_state(), "WORKING");
-        UNIT_ASSERT_VALUES_EQUAL(member.desired_config_revision(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(member.desired_config_revision(), 3);
         UNIT_ASSERT_VALUES_EQUAL(member.applied_config_revision(), 1);
         UNIT_ASSERT_VALUES_EQUAL(member.provisioning_error(), "configuration pending");
     }

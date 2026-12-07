@@ -153,6 +153,7 @@ struct TSynchronizationError {
 struct TPileSynchronization {
     std::optional<std::string> PileName;
     TDatabaseSyncCounts Databases;
+    // Number of backup group members in this pile awaiting configuration.
     uint64_t PendingBackupConfigs = 0;
 };
 

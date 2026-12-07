@@ -8,6 +8,7 @@
 #include "mailbox.h"
 #include "debug.h"
 #include "thread_context.h"
+#include <util/generic/scope.h>
 #include <atomic>
 #include <memory>
 #include <ydb/library/actors/util/affinity.h>
@@ -347,8 +348,43 @@ namespace NActors {
         ui32 searchIterations = 0;
         bool announcedSpin = false;
 
+        // A worker in the Spin state has found no work and keeps searching until the waker parks it: that is
+        // active wait, as in TSharedExecutorThreadCtx::Spin. The search may switch pools, so the wait is reported
+        // in parts, each to the pool which gets its elapsed time.
+        static ui32 spinActivity = TEnumProcessKey<TActorActivityTag, EInternalActorSystemActivity>::GetIndex(
+            EInternalActorSystemActivity::ACTOR_SYSTEM_SPIN);
+        NHPTimer::STime spinStart = 0;
+        ui32 activityBeforeSpin = 0;
+        const auto reportSpin = [&](ui32& nextActivity) {
+            const NHPTimer::STime hpnow = GetCycleCountFast();
+            ui32 prevActivity = 0;
+            ChangeActivity(hpnow, prevActivity, nextActivity);
+            if (Y_LIKELY(hpnow > spinStart)) {
+                Pools[thread.CurrentPoolId]->SpinningTimeTs.fetch_add(hpnow - spinStart, std::memory_order_relaxed);
+            }
+            spinStart = hpnow;
+        };
+        const auto startSpin = [&] {
+            if (!spinStart) {
+                spinStart = GetCycleCountFast();
+                ChangeActivity(spinStart, activityBeforeSpin, spinActivity);
+            }
+        };
+        const auto finishSpin = [&] {
+            if (spinStart) {
+                reportSpin(activityBeforeSpin);
+                spinStart = 0;
+            }
+        };
+        Y_DEFER { finishSpin(); };
+
         while (!StopFlag.load(std::memory_order_acquire)) {
             EThreadState state = thread.GetState<EThreadState>();
+            if (state == EThreadState::Spin) {
+                startSpin();
+            } else {
+                finishSpin();
+            }
             if (IsNeedToBeWaker(state)) {
                 RunWaker(workerId);
                 continue;
@@ -394,6 +430,9 @@ namespace NActors {
                         }
                     }
                     TlsThreadContext->ProcessedActivationsByCurrentPool = 0;
+                    if (spinStart) {
+                        reportSpin(spinActivity);
+                    }
                     SwitchToPool(poolId, GetCycleCountFast());
                 }
                 if (thread.SoftDeadlineForPool == Max<NHPTimer::STime>()) {
@@ -429,6 +468,7 @@ namespace NActors {
                 state = EThreadState::None;
                 if (thread.ReplaceState(state, EThreadState::Spin)) {
                     announcedSpin = true;
+                    startSpin();
                     RequestWaker(workerId);
                 }
             }

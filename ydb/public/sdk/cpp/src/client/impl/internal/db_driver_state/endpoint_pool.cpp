@@ -165,15 +165,14 @@ std::pair<NThreading::TFuture<TEndpointUpdateResult>, bool> TEndpointPool::Updat
             }
             const auto now = TDeadline::Clock::now();
             if (LongPollInFlight_) {
-                const bool rediscover = result.DiscoveryStatus.Status == EStatus::ABORTED;
                 if (result.Unchanged || result.DiscoveryStatus.Ok()) {
                     if (result.DiscoveryStatus.Status != EStatus::CLIENT_CANCELLED) {
                         LongPollFailed_ = false;
                     }
-                } else if (LongPollFailed_ && !rediscover) {
+                } else if (LongPollFailed_) {
                     NextProbeAt_ = now + TDeadline::SafeDurationCast(ENDPOINT_UPDATE_PERIOD);
                 } else {
-                    LongPollFailed_ = !rediscover;
+                    LongPollFailed_ = true;
                     FullRefreshRequested_ = true;
                     LastUpdateTime_ = 0;
                 }

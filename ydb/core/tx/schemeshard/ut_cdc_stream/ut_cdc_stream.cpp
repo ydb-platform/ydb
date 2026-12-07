@@ -3526,6 +3526,76 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         });
     }
 
+    Y_UNIT_TEST_FLAG(ShouldRejectImplTableStreamWhenSiblingImplTableStreamAltersIndex, VectorIndex) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableChangefeedsOnIndexTables(true));
+        ui64 txId = 100;
+
+        const TString indexDescription = VectorIndex ? R"(
+            Type: EIndexTypeGlobalVectorKmeansTree
+            VectorIndexKmeansTreeDescription {
+                Settings {
+                    settings { metric: DISTANCE_COSINE vector_type: VECTOR_TYPE_FLOAT vector_dimension: 2 }
+                    clusters: 2
+                    levels: 1
+                }
+            }
+        )" : R"(
+            Type: EIndexTypeGlobalFulltextRelevance
+            FulltextIndexDescription {
+                Settings { columns { column: "indexed" analyzers { tokenizer: STANDARD use_filter_lowercase: true } } }
+            }
+        )";
+        const TString siblingImplTable = VectorIndex ? "indexImplLevelTable" : "indexImplDocsTable";
+        const TString implTable = VectorIndex ? "indexImplPostingTable" : "indexImplTable";
+        const auto makeStreamScheme = [](const TString& table) {
+            return Sprintf(R"(
+                TableName: "%s"
+                StreamDescription {
+                  Name: "Stream"
+                  Mode: ECdcStreamModeKeysOnly
+                  Format: ECdcStreamFormatProto
+                }
+            )", table.c_str());
+        };
+
+        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", Sprintf(R"(
+            TableDescription {
+              Name: "Table"
+              Columns { Name: "key" Type: "Uint64" }
+              Columns { Name: "indexed" Type: "String" }
+              KeyColumnNames: ["key"]
+            }
+            IndexDescription {
+              Name: "Index"
+              KeyColumnNames: ["indexed"]
+              %s
+            }
+        )", indexDescription.c_str()));
+        env.TestWaitNotification(runtime, txId);
+
+        const auto siblingStreamTxId = ++txId;
+        TBlockEvents<TEvDataShard::TEvSchemaChanged> siblingSchemaChanged(runtime, [&](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == siblingStreamTxId;
+        });
+        AsyncCreateCdcStream(runtime, siblingStreamTxId, "/MyRoot/Table/Index", makeStreamScheme(siblingImplTable));
+        runtime.WaitFor("sibling stream planned", [&] { return !siblingSchemaChanged.empty(); });
+
+        // when
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot/Table/Index", makeStreamScheme(implTable),
+            {NKikimrScheme::StatusMultipleModifications});
+
+        // then
+        siblingSchemaChanged.Stop().Unblock();
+        env.TestWaitNotification(runtime, siblingStreamTxId);
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot/Table/Index", makeStreamScheme(implTable));
+        env.TestWaitNotification(runtime, txId);
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Index/" + implTable + "/Stream"), {
+            NLs::PathExist,
+        });
+    }
+
     Y_UNIT_TEST(CreateCdcStreamOnIndexedMigratedTable) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);

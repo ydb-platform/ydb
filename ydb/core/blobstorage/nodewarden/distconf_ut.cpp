@@ -5354,11 +5354,14 @@ selector_config: []
         UNIT_ASSERT_VALUES_EQUAL(recommended->Get()->Record.GetStateStorageConfig().GetSchemeBoardConfig().SerializeAsString(),
             fixture.Config.GetSchemeBoardConfig().SerializeAsString());
         // A deliberate in-place routing change must still pass migration validation.
+        const auto before = QueryKeeper(fixture.Runtime, fixture.Root()).GetQueryConfig().GetConfig();
         const auto response = ReplaceStateStorageYaml(fixture, 3, "  domains_config:\n"
             "    explicit_scheme_board_config:\n"
             "      ring_groups: [{nto_select: 1, ring: [{node: [2, 1]}]}]\n", false);
         UNIT_ASSERT_C(response.GetStatus() == TResult::ERROR, response.DebugString());
-        UNIT_ASSERT_STRING_CONTAINS(response.GetErrorReason(), "SchemeBoard");
+        UNIT_ASSERT_STRING_CONTAINS(response.GetErrorReason(), "Error while deriving StorageConfig");
+        const auto after = QueryKeeper(fixture.Runtime, fixture.Root()).GetQueryConfig().GetConfig();
+        UNIT_ASSERT_VALUES_EQUAL(after.GetFingerprint(), before.GetFingerprint());
     }
 
     Y_UNIT_TEST(UnrelatedYamlReplacementPreservesSelfHealedSchemeBoard) {

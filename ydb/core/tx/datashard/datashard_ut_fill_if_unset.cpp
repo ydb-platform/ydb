@@ -1,7 +1,11 @@
+#include "datashard_ut_common_kqp.h"
+
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
 #include <ydb/core/tx/tx_processing.h>
+#include <ydb/core/tx/tx_proxy/proxy.h>
+#include <ydb/core/tx/tx_proxy/upload_rows.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -69,11 +73,64 @@ public:
             {TCell::Make(key), value ? TCell::Make(*value) : TCell()});
     }
 
-    void StartVolatileWrite(ui64 txId, ui32 key, ui32 value) {
+    void BulkUpsert(const TRows& values) {
+        Ydb::Table::BulkUpsertRequest request;
+        request.set_table("/Root/Table");
+        auto& rows = *request.mutable_rows();
+        auto& rowType = *rows.mutable_type()->mutable_list_type()->mutable_item()->mutable_struct_type();
+
+        auto& keyType = *rowType.add_members();
+        keyType.set_name("key");
+        keyType.mutable_type()->set_type_id(Ydb::Type::UINT32);
+
+        auto& valueType = *rowType.add_members();
+        valueType.set_name("value");
+        valueType.mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::UINT32);
+
+        for (const auto& [key, value] : values) {
+            auto& row = *rows.mutable_value()->add_items();
+            row.add_items()->set_uint32_value(key);
+            auto& cell = *row.add_items();
+            if (value) {
+                cell.set_uint32_value(*value);
+            } else {
+                cell.set_null_flag_value(google::protobuf::NULL_VALUE);
+            }
+        }
+
+        using TEvBulkUpsert = NGRpcService::TGrpcRequestOperationCall<Ydb::Table::BulkUpsertRequest, Ydb::Table::BulkUpsertResponse>;
+        auto future = NRpcService::DoLocalRpc<TEvBulkUpsert>(std::move(request), "/Root", "", Runtime.GetActorSystem(0));
+        const auto response = NDataShard::NKqpHelpers::AwaitResponse(Runtime, std::move(future));
+        UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), Ydb::StatusIds::SUCCESS, response.DebugString());
+    }
+
+    void BulkUpsertIfExists(const TRows& values) {
+        Ydb::Type type;
+        type.set_type_id(Ydb::Type::UINT32);
+        auto types = std::make_shared<NTxProxy::TUploadTypes>(NTxProxy::TUploadTypes{{"key", type}, {"value", type}});
+
+        auto rows = std::make_shared<NTxProxy::TUploadRows>();
+        for (const auto& [key, value] : values) {
+            const auto cell = value ? TCell::Make(*value) : TCell();
+            rows->emplace_back(TSerializedCellVec({TCell::Make(key)}), TSerializedCellVec::Serialize({cell}));
+        }
+
+        Runtime.Register(NTxProxy::CreateUploadRowsInternal(Writer, "/Root", "/Root/Table", std::move(types), std::move(rows),
+            NTxProxy::EUploadRowsMode::UpsertIfExists));
+        const auto result = Runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvUploadRowsResponse>(Writer);
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, Ydb::StatusIds::SUCCESS, result->Get()->Issues.ToString());
+    }
+
+    void StartVolatileWrite(ui64 txId, const TRows& values) {
         UNIT_ASSERT_VALUES_EQUAL(Shards.size(), 2u);
-        auto prepare = [&](size_t partition, ui32 writeKey) {
+        auto prepare = [&](size_t partition, const TRows& rows) {
+            std::vector<TCell> cells;
+            for (const auto& [key, value] : rows) {
+                cells.push_back(TCell::Make(key));
+                cells.push_back(value ? TCell::Make(*value) : TCell());
+            }
             auto request = MakeWriteRequest(txId, TWrite::MODE_VOLATILE_PREPARE, TWrite::TOperation::OPERATION_UPSERT, TableId,
-                std::vector<ui32>{KeyColumn, ValueColumn}, std::vector<TCell>{TCell::Make(writeKey), TCell::Make(value)});
+                std::vector<ui32>{KeyColumn, ValueColumn}, cells);
             auto& locks = *request->Record.MutableLocks();
             locks.SetOp(NKikimrDataEvents::TKqpLocks::Commit);
             for (ui64 shard : Shards) {
@@ -84,8 +141,8 @@ public:
             return WaitForWriteCompleted(Runtime, Writer, NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED);
         };
 
-        const auto first = prepare(0, key);
-        const auto second = prepare(1, 1u << 31);
+        const auto first = prepare(0, values);
+        const auto second = prepare(1, {{1u << 31, 11}});
         SendProposeToCoordinator(Runtime, Writer, {Shards.begin(), Shards.end()}, {
             .TxId = txId,
             .Coordinator = first.GetDomainCoordinators(0),
@@ -201,16 +258,40 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
         test.CheckRows(expected);
     }
 
+    Y_UNIT_TEST_TWIN(PreservesBulkUpsertValues, UpsertIfExists) {
+        TFillIfUnsetTest test;
+        test.WriteKeys({1, 2, 3});
+
+        TBlockEvents<TUpload> fills(test.Runtime, [](const auto& event) {
+            return event->Get()->Record.GetFillIfUnset();
+        });
+        test.SendFill({1, 2, 3, 4}, 100);
+        test.Runtime.WaitFor("queued conditional upload", [&] { return !fills.empty(); }, TDuration::Seconds(10));
+
+        const TFillIfUnsetTest::TRows values{{1, 11}, {2, std::nullopt}, {4, 44}};
+        TFillIfUnsetTest::TRows expected{{1, 11}, {2, std::nullopt}, {3, 100}};
+        if (UpsertIfExists) {
+            test.BulkUpsertIfExists(values);
+        } else {
+            test.BulkUpsert(values);
+            expected.emplace(4, 44);
+        }
+
+        fills.Stop().Unblock();
+        test.WaitFill();
+        test.CheckRows(expected);
+    }
+
     Y_UNIT_TEST(PreservesPendingVolatileWrite) {
         TFillIfUnsetTest test(2);
-        test.WriteKeys({1, 2});
+        test.WriteKeys({1, 2, 3});
         const auto shardActor = test.ResolveFirstShard();
 
         constexpr ui64 txId = 1001;
         TBlockEvents<TEvTxProcessing::TEvReadSet> readSets(test.Runtime, [](const auto& event) {
             return event->Get()->Record.GetTxId() == txId;
         });
-        test.StartVolatileWrite(txId, 1, 11);
+        test.StartVolatileWrite(txId, {{1, 11}, {2, std::nullopt}});
         test.Runtime.WaitFor("pending write exchanged readsets", [&] { return readSets.size() >= 2; }, TDuration::Seconds(10));
 
         // Deliver the upload to the tablet while the conflicting write is still pending.
@@ -218,13 +299,13 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
         auto observeUpload = test.Runtime.AddObserver<TUpload>([&](const auto& event) {
             delivered |= event->GetRecipientRewrite() == shardActor;
         });
-        test.SendFill({1, 2}, 100);
+        test.SendFill({1, 2, 3}, 100);
         test.Runtime.WaitFor("conditional upload delivered", [&] { return delivered; }, TDuration::Seconds(10));
 
         readSets.Stop().Unblock();
         test.WaitVolatileWrite();
         test.WaitFill();
-        test.CheckRows({{1, 11}, {2, 100}});
+        test.CheckRows({{1, 11}, {2, std::nullopt}, {3, 100}});
     }
 
     Y_UNIT_TEST(RejectsStaleBuild) {

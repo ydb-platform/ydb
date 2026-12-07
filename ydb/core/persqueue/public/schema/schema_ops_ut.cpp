@@ -1298,6 +1298,138 @@ Y_UNIT_TEST(SchemaRestrictionsPreserveLegacyConsumerTimestamp) {
     checkTimestamp(0);
 }
 
+Y_UNIT_TEST_TWIN(SchemaRestrictionsPreserveConsumerMonitoring, zeroMetricsLevel) {
+    auto setup = CreateRestrictedSetup("CoreRestrictedConsumerMonitoring");
+    auto& runtime = setup->GetRuntime();
+    runtime.GetAppData().PQConfig.SetTopicsAreFirstClassCitizen(false);
+    const TString path = "/Root/rt3.dc1--test_account--consumer_monitoring";
+    auto create = MakeCreateTopicRequest(path);
+    (*create.mutable_attributes())["_advanced_monitoring"] = zeroMetricsLevel
+        ? R"({"user":{"metrics_level":0,"monitoring_project_id":"custom-project"}})"
+        : R"({"user":{"metrics_level":3,"monitoring_project_id":"custom-project"}})";
+    AssertStatus(DoCreate(runtime, create), Ydb::StatusIds::SUCCESS);
+
+    const auto checkMonitoring = [&](ui32 metricsLevel, bool hasMonitoring) {
+        const auto config = DescribeTabletConfig(runtime, path);
+        const auto* consumer = NPQ::GetConsumer(config, "user");
+        UNIT_ASSERT(consumer);
+        UNIT_ASSERT_VALUES_EQUAL(consumer->HasMetricsLevel(), hasMonitoring);
+        UNIT_ASSERT_VALUES_EQUAL(consumer->HasMonitoringProjectId(), hasMonitoring);
+        if (hasMonitoring) {
+            UNIT_ASSERT_VALUES_EQUAL(consumer->GetMetricsLevel(), metricsLevel);
+            UNIT_ASSERT_VALUES_EQUAL(consumer->GetMonitoringProjectId(), "custom-project");
+        }
+    };
+    const ui32 metricsLevel = zeroMetricsLevel ? 0 : 3;
+    checkMonitoring(metricsLevel, true);
+
+    Ydb::Topic::AlterTopicRequest add;
+    add.set_path(path);
+    add.add_add_consumers()->set_name("replication");
+    (*add.mutable_alter_attributes())["_ydb_replication_consumer"] = "replication";
+    AssertStatus(DoRestrictedAlter(runtime, add), Ydb::StatusIds::SUCCESS);
+    checkMonitoring(metricsLevel, true);
+
+    Ydb::Topic::AlterTopicRequest monitoring;
+    monitoring.set_path(path);
+    (*monitoring.mutable_alter_attributes())["_advanced_monitoring"] =
+        R"({"user":{"metrics_level":5,"monitoring_project_id":"custom-project"}})";
+    monitoring.add_alter_consumers()->set_name("replication");
+    AssertStatus(DoRestrictedAlter(runtime, monitoring), Ydb::StatusIds::PRECONDITION_FAILED,
+        "Client schema modifications are disabled for non-administrators");
+    checkMonitoring(metricsLevel, true);
+
+    Ydb::Topic::AlterTopicRequest reset;
+    reset.set_path(path);
+    (*reset.mutable_alter_attributes())["_advanced_monitoring"] = "{}";
+    reset.add_alter_consumers()->set_name("replication");
+    AssertStatus(DoRestrictedAlter(runtime, reset), Ydb::StatusIds::PRECONDITION_FAILED,
+        "Client schema modifications are disabled for non-administrators");
+    checkMonitoring(metricsLevel, true);
+
+    AssertStatus(DoAlter(runtime, monitoring), Ydb::StatusIds::SUCCESS);
+    checkMonitoring(5, true);
+
+    Ydb::Topic::AlterTopicRequest drop;
+    drop.set_path(path);
+    drop.add_drop_consumers("replication");
+    AssertStatus(DoRestrictedAlter(runtime, drop), Ydb::StatusIds::SUCCESS);
+    checkMonitoring(5, true);
+
+    AssertStatus(DoAlter(runtime, reset), Ydb::StatusIds::NOT_FOUND);
+    reset.clear_alter_consumers();
+    AssertStatus(DoAlter(runtime, reset), Ydb::StatusIds::SUCCESS);
+    checkMonitoring(0, false);
+}
+
+Y_UNIT_TEST_TWIN(SchemaRestrictionsAllowResetConsumerQuota, messages) {
+    auto setup = CreateRestrictedSetup("CoreRestrictedResetConsumerQuota");
+    auto& runtime = setup->GetRuntime();
+    const TString path = "/Root/topic_reset_consumer_quota";
+    auto create = MakeCreateTopicRequest(path);
+    create.mutable_consumers(0)->set_read_speed_bytes_per_second(1000);
+    create.mutable_consumers(0)->set_read_speed_messages_per_second(10);
+    AssertStatus(DoCreate(runtime, create), Ydb::StatusIds::SUCCESS);
+
+    Ydb::Topic::AlterTopicRequest reset;
+    reset.set_path(path);
+    auto* alter = reset.add_alter_consumers();
+    alter->set_name("user");
+    alter->set_set_read_speed_bytes_per_second(0);
+    alter->set_set_read_speed_messages_per_second(0);
+    AssertStatus(DoAlter(runtime, reset), Ydb::StatusIds::SUCCESS);
+    const auto config = DescribeTabletConfig(runtime, path);
+    const auto* quota = NPQ::GetReadQuota(config, "user");
+    UNIT_ASSERT(quota);
+    UNIT_ASSERT(!quota->HasSpeedInBytesPerSecond());
+    UNIT_ASSERT(!quota->HasBurstSize());
+    UNIT_ASSERT(!quota->HasSpeedInMessagesPerSecond());
+    UNIT_ASSERT(!quota->HasBurstSizeInMessages());
+
+    const auto checkDefaultQuota = [&] {
+        const auto current = DescribeTabletConfig(runtime, path);
+        UNIT_ASSERT(NPQ::GetConsumer(current, "user"));
+        if (const auto* currentQuota = NPQ::GetReadQuota(current, "user")) {
+            UNIT_ASSERT_VALUES_EQUAL(currentQuota->GetSpeedInBytesPerSecond(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(currentQuota->GetBurstSize(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(currentQuota->GetSpeedInMessagesPerSecond(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(currentQuota->GetBurstSizeInMessages(), 0);
+        }
+    };
+
+    Ydb::Topic::AlterTopicRequest add;
+    add.set_path(path);
+    add.add_add_consumers()->set_name("replication");
+    (*add.mutable_alter_attributes())["_ydb_replication_consumer"] = "replication";
+    AssertStatus(DoRestrictedAlter(runtime, add), Ydb::StatusIds::SUCCESS);
+    checkDefaultQuota();
+
+    Ydb::Topic::AlterTopicRequest mixed;
+    mixed.set_path(path);
+    alter = mixed.add_alter_consumers();
+    alter->set_name("user");
+    if (messages) {
+        alter->set_set_read_speed_messages_per_second(20);
+    } else {
+        alter->set_set_read_speed_bytes_per_second(2000);
+    }
+    mixed.add_alter_consumers()->set_name("replication");
+    AssertStatus(DoRestrictedAlter(runtime, mixed), Ydb::StatusIds::PRECONDITION_FAILED,
+        "Client schema modifications are disabled for non-administrators");
+    checkDefaultQuota();
+
+    // Setting an already reset quota to zero leaves the effective limits unchanged.
+    AssertStatus(DoRestrictedAlter(runtime, reset), Ydb::StatusIds::SUCCESS);
+    checkDefaultQuota();
+
+    Ydb::Topic::AlterTopicRequest drop;
+    drop.set_path(path);
+    drop.add_drop_consumers("replication");
+    AssertStatus(DoRestrictedAlter(runtime, drop), Ydb::StatusIds::SUCCESS);
+    checkDefaultQuota();
+    UNIT_ASSERT(!NPQ::GetConsumer(DescribeTabletConfig(runtime, path), "replication"));
+}
+
 } // Y_UNIT_TEST_SUITE(SchemaOps)
 
 namespace {

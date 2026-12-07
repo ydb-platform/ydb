@@ -185,8 +185,6 @@ namespace NKikimr {
             const TVDiskID& vDiskId,
             const NSyncer::TPeerSyncState& peerSyncState,
             TDuration syncTimeInterval);
-
-        void RecoverLocally(const TVDiskIdShort &vdisk, const TSyncState &syncState);
     };
 
     using TSyncNeighborsPtr = TIntrusivePtr<TSyncNeighbors>;
@@ -231,9 +229,7 @@ namespace NKikimr {
                     TContiguousSpan entryPoint);
 
 
-        // we call this func during local recovery to apply last changes from recovery log
-        // FIXME: looks like we MUST NOT call this function!!!!!!!!!!!!!!!!!!!!!!!!
-        void PutFromRecoveryLog(const TVDiskIdShort &vdisk, const TSyncState &syncState);
+        void PutFromRecoveryLog(const TVDiskIdShort& vdisk, const TSyncState& syncState, bool afterEntryPoint);
         TString Serialize(const TBlobStorageGroupInfo *info) const;
         void Serialize(TSyncerDataSerializer &s, const TBlobStorageGroupInfo *info) const;
         bool CheckCompatibility(TString& errorReason);

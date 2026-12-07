@@ -84,7 +84,7 @@ NUdf::TUnboxedValue CellToValue(const NScheme::TTypeInfo &type,
 struct TAccumulator::TImpl {
   NMiniKQL::TScopedAlloc Alloc;
   NMiniKQL::TTypeEnvironment Env;
-  NMiniKQL::TMemoryUsageInfo MemInfo;
+  NMiniKQL::TMemoryUsageHolder MemInfo;
   NMiniKQL::THolderFactory HolderFactory;
   std::unique_ptr<NMiniKQL::TValuePacker> Packer;
   TVector<size_t> ColumnOrder;

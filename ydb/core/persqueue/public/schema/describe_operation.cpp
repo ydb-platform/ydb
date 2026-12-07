@@ -342,7 +342,9 @@ private:
             SetProtoTime(consStats->mutable_last_read_time(), lagInfo.GetLastReadTimestampMs());
             SetProtoTime(consStats->mutable_max_read_time_lag(), lagInfo.GetReadLagMs());
             SetProtoTime(consStats->mutable_max_write_time_lag(), lagInfo.GetWriteLagMs());
-            SetProtoTime(consStats->mutable_max_committed_time_lag(), lagInfo.GetCommitedLagMs());
+            if (partResult.HasLagsInfo()) {
+                SetProtoTime(consStats->mutable_max_committed_time_lag(), lagInfo.GetCommitedLagMs());
+            }
 
             AddWindowsStat(
                 consStats->mutable_bytes_read(),

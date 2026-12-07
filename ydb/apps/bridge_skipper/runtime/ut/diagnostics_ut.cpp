@@ -1,6 +1,7 @@
 #include <ydb/apps/bridge_skipper/runtime/diagnostics.h>
 #include <ydb/apps/bridge_skipper/runtime/ydb_clients.h>
 #include <library/cpp/logger/record.h>
+#include <library/cpp/json/json_writer.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/string/cast.h>
@@ -231,6 +232,56 @@ Y_UNIT_TEST_SUITE(TDiagnostics) {
         UNIT_ASSERT_VALUES_EQUAL(logs["rows"][3]["summary"].GetString(), "123");
         UNIT_ASSERT_VALUES_EQUAL(logs["rows"][4]["summary"].GetString(), "[]");
         UNIT_ASSERT_VALUES_EQUAL(store.ReadLogs({}, {}, "SKIPPER · ready")["rows"].GetArray().size(), 2);
+    }
+
+    Y_UNIT_TEST(DatabaseImpactSurvivesCompletionAndEvictionOfAnotherAttempt) {
+        TDiagnosticStore store("boot");
+        NJson::TJsonValue details(NJson::JSON_MAP);
+        NJson::TJsonValue impact(NJson::JSON_MAP);
+        impact["warnings"].AppendValue("/Root/shared");
+        impact["coverage_issue"] = "first diagnostic";
+        store.Operation("first", details, true, &impact);
+        store.Operation("first", details, false);
+        store.Operation("first", details, false);
+        store.Operation("retry", details, true, &impact);
+        impact["coverage_issue"] = "second diagnostic";
+        store.Operation("different", details, true, &impact);
+        for (ui64 n = 0; n < 1000; ++n) {
+            store.Operation(::ToString(n), details, false);
+        }
+        UNIT_ASSERT(!store.ReadOperation("first"));
+        store.Operation("retry", details, false);
+        UNIT_ASSERT(!store.ReadOperation("retry", false)->Has("database_impact"));
+        UNIT_ASSERT_VALUES_EQUAL((*store.ReadOperation("retry"))["database_impact"]["coverage_issue"].GetString(), "first diagnostic");
+        UNIT_ASSERT_VALUES_EQUAL((*store.ReadOperation("different"))["database_impact"]["coverage_issue"].GetString(), "second diagnostic");
+    }
+
+    Y_UNIT_TEST(RetainedDatabaseReportsShareAByteBudget) {
+        NJson::TJsonValue impact(NJson::JSON_MAP);
+        impact["warnings"].AppendValue("/Root/a");
+        const auto limit = NJson::WriteJson(impact, false, true).size();
+        TDiagnosticStore store("boot", "info", limit);
+        NJson::TJsonValue summary(NJson::JSON_MAP);
+        summary["affected_databases"] = 1;
+        store.Operation("first", summary, false, &impact);
+        store.Operation("same", summary, false, &impact);
+        UNIT_ASSERT(store.ReadOperation("same")->Has("database_impact"));
+        impact["warnings"][0] = "/Root/b";
+        store.Operation("other", summary, true, &impact);
+        store.Operation("other", summary, false);
+        const auto other = store.ReadOperation("other");
+        UNIT_ASSERT_VALUES_EQUAL((*other)["affected_databases"].GetUInteger(), 1);
+        UNIT_ASSERT((*other)["database_impact_omitted"].GetBoolean());
+        UNIT_ASSERT(!other->Has("database_impact"));
+        for (ui64 n = 0; n < 1000; ++n) {
+            store.Operation(::ToString(n), summary, false);
+        }
+        auto oversized = impact;
+        oversized["warnings"].AppendValue("/Root/c");
+        store.Operation("oversized", summary, true, &oversized);
+        UNIT_ASSERT((*store.ReadOperation("oversized"))["database_impact_omitted"].GetBoolean());
+        store.Operation("fits-again", summary, true, &impact);
+        UNIT_ASSERT(store.ReadOperation("fits-again")->Has("database_impact"));
     }
 
     Y_UNIT_TEST(CompletedCapacityNeverEvictsAnInFlightOperation) {

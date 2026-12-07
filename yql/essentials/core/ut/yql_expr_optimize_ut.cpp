@@ -1,6 +1,7 @@
 #include "yql_expr_optimize.h"
 #include "yql_opt_rewrite_io.h"
 #include "yql_opt_proposed_by_data.h"
+#include <yql/essentials/core/common_opt/yql_co_blocks.h>
 
 #include <yql/essentials/providers/common/provider/yql_provider_names.h>
 #include <yql/essentials/ast/yql_ast_annotation.h>
@@ -15,6 +16,85 @@
 namespace NYql {
 
 Y_UNIT_TEST_SUITE(TOptimizeYqlExpr) {
+Y_UNIT_TEST(BlockSharedDescendantOutsideScope) {
+    for (const bool outsideFirst : {false, true}) {
+        TExprContext ctx;
+        TTypeAnnotationContext types;
+        const TPositionHandle pos;
+        // clang-format off
+        auto shared = ctx.Builder(pos)
+            .List()
+                .Callable(0, "Block")
+                    .Lambda(0)
+                        .Param("inner")
+                        .Arg("inner")
+                    .Seal()
+                .Seal()
+            .Seal()
+            .Build();
+        auto outer = ctx.Builder(pos)
+            .Callable("Block")
+                .Lambda(0)
+                    .Param("outer")
+                    .Add(0, shared)
+                .Seal()
+            .Seal()
+            .Build();
+        auto root = ctx.Builder(pos)
+            .List()
+                .Add(0, outsideFirst ? shared : outer)
+                .Add(1, outsideFirst ? outer : shared)
+            .Seal()
+            .Build();
+        // clang-format on
+        UNIT_ASSERT_C(InstantAnnotateTypes(root, ctx, false, types), ctx.IssueManager.GetIssues().ToString());
+
+        TExprNode::TPtr output;
+        const auto status = OptimizeBlocks(root, output, ctx, types);
+        UNIT_ASSERT_VALUES_EQUAL(status.Level, IGraphTransformer::TStatus::Ok);
+        UNIT_ASSERT(output == root);
+        const auto& preservedInner = output->Child(outsideFirst ? 0 : 1)->Head();
+        UNIT_ASSERT(preservedInner.IsCallable("Block"));
+        UNIT_ASSERT(preservedInner.Head().TailPtr() == preservedInner.Head().Head().HeadPtr());
+    }
+}
+
+Y_UNIT_TEST(BlockSharedDescendantWithinScope) {
+    TExprContext ctx;
+    TTypeAnnotationContext types;
+    const TPositionHandle pos;
+    // clang-format off
+    auto shared = ctx.Builder(pos)
+        .List()
+            .Callable(0, "Block")
+                .Lambda(0)
+                    .Param("inner")
+                    .Arg("inner")
+                .Seal()
+            .Seal()
+        .Seal()
+        .Build();
+    auto root = ctx.Builder(pos)
+        .Callable("Block")
+            .Lambda(0)
+                .Param("outer")
+                .List()
+                    .Add(0, shared)
+                    .Add(1, shared)
+                .Seal()
+            .Seal()
+        .Seal()
+        .Build();
+    // clang-format on
+    UNIT_ASSERT_C(InstantAnnotateTypes(root, ctx, false, types), ctx.IssueManager.GetIssues().ToString());
+
+    TExprNode::TPtr output;
+    UNIT_ASSERT(OptimizeBlocks(root, output, ctx, types).Level != IGraphTransformer::TStatus::Error);
+    const auto& lambda = output->Head();
+    UNIT_ASSERT(lambda.Tail().Head().HeadPtr() == lambda.Head().HeadPtr());
+    UNIT_ASSERT(lambda.Tail().Child(1)->HeadPtr() == lambda.Head().HeadPtr());
+}
+
 Y_UNIT_TEST(CombineAtoms) {
     const auto s = "(\n"
                    "(let x (Combine '11 '333 '7))\n"

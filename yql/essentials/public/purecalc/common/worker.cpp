@@ -20,6 +20,7 @@
 #include <yql/essentials/minikql/computation/mkql_external_node_invalidator.h>
 #include <yql/essentials/providers/common/mkql/yql_provider_mkql.h>
 #include <yql/essentials/providers/common/mkql/yql_type_mkql.h>
+#include <yql/essentials/providers/common/schema/mkql/yql_mkql_schema.h>
 
 #include <library/cpp/random_provider/random_provider.h>
 #include <library/cpp/time_provider/time_provider.h>
@@ -315,9 +316,7 @@ NYT::TNode TWorker<TBase>::MakeOutputSchema(TStringBuf) const {
 
 template <typename TBase>
 NYT::TNode TWorker<TBase>::MakeFullOutputSchema() const {
-    auto p = WorkerFactory_.lock();
-    YQL_ENSURE(p, "Access to destroyed worker factory");
-    return p->MakeFullOutputSchema();
+    return NCommon::TypeToYsonNode(GetOutputType());
 }
 
 template <typename TBase>

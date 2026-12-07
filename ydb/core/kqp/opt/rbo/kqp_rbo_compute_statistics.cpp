@@ -737,7 +737,7 @@ void TOpJoin::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     TVector<TJoinColumn> leftJoinKeys;
     TVector<TJoinColumn> rightJoinKeys;
 
-    for (const auto& [leftKey, rightKey, equalNulls] : JoinKeys.Items()) {
+    for (const auto& [leftKey, rightKey, equalNulls] : GetAllKeys()) {
         leftJoinKeys.push_back(StatisticsColumn(planProps.ColumnLineage, leftKey));
         rightJoinKeys.push_back(StatisticsColumn(planProps.ColumnLineage, rightKey));
         leftJoinKeys.back().EqualNulls = rightJoinKeys.back().EqualNulls = equalNulls;
@@ -756,13 +756,15 @@ void TOpJoin::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
         leftJoinKeys, 
         rightJoinKeys,
         joinAlgo,
-        ConvertToJoinKind(JoinKind),
+        IsMarkJoin() ? EJoinKind::LeftSemi : ConvertToJoinKind(JoinKind),
         FindCardHint(unionOfAliases, *hints.CardinalityHints),
         false,
         false,
         FindCardHint(unionOfAliases, *hints.BytesHints));
 
-    Props.Metadata->ColumnsCount = GetLeftInput()->Props.Metadata->ColumnsCount + GetRightInput()->Props.Metadata->ColumnsCount;
+    // A mark join adds only the mark to the left columns.
+    Props.Metadata->ColumnsCount = GetLeftInput()->Props.Metadata->ColumnsCount
+        + (IsMarkJoin() ? 1 : GetRightInput()->Props.Metadata->ColumnsCount);
     Props.Metadata->StorageType = CBOStats.StorageType;
     Props.Metadata->Type = CBOStats.Type;
 
@@ -822,24 +824,12 @@ void TOpJoin::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
 }
 
 void TOpJoin::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
-    Y_UNUSED(ctx);
     if (!GetLeftInput()->Props.Statistics.has_value() || !GetRightInput()->Props.Statistics.has_value()) {
         return;
     }
 
-    Props.Statistics = TRBOStatistics();
-    
     auto leftStats = std::make_shared<TOptimizerStatistics>(BuildOptimizerStatistics((*GetLeftInput()), planProps.ColumnLineage, true, ctx.TypeCtx));
     auto rightStats = std::make_shared<TOptimizerStatistics>(BuildOptimizerStatistics((*GetRightInput()), planProps.ColumnLineage, true, ctx.TypeCtx));
-
-    TVector<TJoinColumn> leftJoinKeys;
-    TVector<TJoinColumn> rightJoinKeys;
-
-    for (const auto& [leftKey, rightKey, equalNulls] : JoinKeys.Items()) {
-        leftJoinKeys.push_back(StatisticsColumn(planProps.ColumnLineage, leftKey));
-        rightJoinKeys.push_back(StatisticsColumn(planProps.ColumnLineage, rightKey));
-        leftJoinKeys.back().EqualNulls = rightJoinKeys.back().EqualNulls = equalNulls;
-    }
 
     TVector<TString> leftAliases;
     TVector<TString> rightAliases;
@@ -854,6 +844,26 @@ void TOpJoin::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
     leftStats = ApplyBytesHints(leftStats, leftAliases, *hints.BytesHints);
     rightStats = ApplyBytesHints(rightStats, rightAliases, *hints.BytesHints);
 
+    Props.Cost.reset();
+    if (IsMarkJoin()) {
+        // Every left row comes out once, with one more byte for the mark.
+        Props.Statistics = GetLeftInput()->Props.Statistics;
+        Props.Statistics->EBytes += Props.Statistics->ERows;
+        if (Props.JoinAlgo) {
+            Props.Cost = ctx.CBOCtx.ComputeTotalJoinCost(*leftStats, *rightStats,
+                Props.Statistics->ERows, Props.Statistics->EBytes, *Props.JoinAlgo);
+        }
+        return;
+    }
+
+    TVector<TJoinColumn> leftJoinKeys;
+    TVector<TJoinColumn> rightJoinKeys;
+    for (const auto& [leftKey, rightKey, equalNulls] : GetAllKeys()) {
+        leftJoinKeys.push_back(StatisticsColumn(planProps.ColumnLineage, leftKey));
+        rightJoinKeys.push_back(StatisticsColumn(planProps.ColumnLineage, rightKey));
+        leftJoinKeys.back().EqualNulls = rightJoinKeys.back().EqualNulls = equalNulls;
+    }
+
     auto CBOStats = ctx.CBOCtx.ComputeJoinStatsV2(*leftStats, 
         *rightStats, 
         leftJoinKeys, 
@@ -865,14 +875,13 @@ void TOpJoin::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
         false,
         FindCardHint(unionOfAliases, *hints.BytesHints));
 
+    Props.Statistics.emplace();
     Props.Statistics->EBytes = CBOStats.ByteSize;
     Props.Statistics->ERows = CBOStats.Nrows;
     Props.Statistics->Selectivity = CBOStats.Selectivity;
 
     if (Props.JoinAlgo.has_value()) {
         Props.Cost = CBOStats.Cost;
-    } else {
-        Props.Cost = std::nullopt;
     }
 }
 

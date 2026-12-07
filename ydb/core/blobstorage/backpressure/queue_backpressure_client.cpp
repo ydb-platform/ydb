@@ -589,7 +589,7 @@ private:
             {"func", __func__},
             {"windowChange", ev->Get()->ToString()},
             {"marker", "BSQ09"});
-        auto record = ev->Get()->Record;
+        const auto& record = ev->Get()->Record;
         if (record.GetDropConnection()) {
             ResetConnection(ctx, NKikimrProto::VDISK_ERROR_STATE, "VDisk disconnected due to error", TDuration::Seconds(10));
         } else if (record.HasWindow()) {

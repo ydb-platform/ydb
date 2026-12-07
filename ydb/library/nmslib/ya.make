@@ -65,9 +65,14 @@ SRCS(
     src/method/vptree.cc
 )
 
+PEERDIR(
+    ydb/library/nmslib/snapshot_io
+)
+
 END()
 
 RECURSE(
     apps
+    snapshot_io
     test
 )

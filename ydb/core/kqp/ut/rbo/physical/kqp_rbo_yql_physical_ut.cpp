@@ -708,9 +708,9 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             for (const auto& tx : prepared->GetPhysicalQuery().GetTransactions()) {
                 for (const auto& stage : tx.GetStages()) {
                     for (const auto& sink : stage.GetSinks()) {
-                        NKikimrKqp::TKqpTableSinkSettings settings;
-                        UNIT_ASSERT_C(sink.GetInternalSink().GetSettings().UnpackTo(&settings), query);
-                        UNIT_ASSERT_VALUES_EQUAL_C(settings.GetEnableStreamWrite(), expected, query);
+                        const auto& internalSink = sink.GetInternalSink();
+                        UNIT_ASSERT_C(internalSink.HasTableSinkSettings(), query);
+                        UNIT_ASSERT_VALUES_EQUAL_C(internalSink.GetTableSinkSettings().GetEnableStreamWrite(), expected, query);
                         ++sinkCount;
                     }
                 }

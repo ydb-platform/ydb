@@ -1,12 +1,17 @@
 #include "grpc_request_proxy.h"
 
 #include "rpc_calls.h"
+#include "rpc_deferrable.h"
 #include "rpc_kqp_base.h"
+#include "service_cms.h"
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/auth.h>
+#include <ydb/core/base/database_kind.h>
 #include <ydb/core/base/location.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/discovery/discovery.h>
+#include <ydb/public/api/protos/draft/ydb_database_management.pb.h>
 
 #include <yql/essentials/public/issue/yql_issue_message.h>
 #include <yql/essentials/public/issue/yql_issue.h>
@@ -195,6 +200,102 @@ void TGRpcRequestProxy::Handle(TEvListEndpointsRequest::TPtr& ev, const TActorCo
     }
 
     ctx.Register(new TListEndpointsRPC(ev, DiscoveryCacheActorID));
+}
+
+using TTriggerRediscoveryRequest = TGrpcRequestOperationCall<DatabaseManagement::TriggerRediscoveryRequest,
+    DatabaseManagement::TriggerRediscoveryResponse>;
+
+class TTriggerRediscoveryRPC : public TRpcOperationRequestActor<TTriggerRediscoveryRPC, TTriggerRediscoveryRequest> {
+    using TBase = TRpcOperationRequestActor<TTriggerRediscoveryRPC, TTriggerRediscoveryRequest>;
+
+public:
+    using TBase::TBase;
+
+    void Bootstrap(const TActorContext& ctx) {
+        TBase::Bootstrap(ctx);
+        const auto& token = Request_->GetInternalToken();
+        // DefaultUserSIDs may have supplied a token for an anonymous request.
+        if (!token || token->GetOriginalUserToken().empty() || token->GetUserSID().empty()) {
+            return Reply(StatusIds::UNAUTHORIZED);
+        }
+        const auto name = Request_->GetDatabaseName();
+        const auto database = name ? CanonizePath(*name) : TString{};
+        if (!name || !name->StartsWith('/') || database.empty()) {
+            return Reply(StatusIds::BAD_REQUEST);
+        }
+        Request_->AddAuditLogPart("target_database", database);
+        auto describe = MakeHolder<TEvTxUserProxy::TEvNavigate>();
+        describe->Record.SetDatabaseName(database);
+        describe->Record.MutableDescribePath()->SetPath(database);
+        describe->Record.MutableDescribePath()->MutableOptions()->SetReturnChildren(false);
+        Send(MakeTxProxyID(), describe.Release(), IEventHandle::FlagTrackDelivery);
+        Become(&TThis::StateWork);
+    }
+
+    void OnOperationTimeout(const TActorContext&) {
+        Reply(TriggerSent ? StatusIds::UNDETERMINED : StatusIds::TIMEOUT);
+    }
+
+private:
+    STATEFN(StateWork) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult, Handle);
+            sFunc(TEvDiscovery::TEvRediscoveryComplete, Complete);
+            sFunc(TEvents::TEvUndelivered, Undelivered);
+            default: StateFuncBase(ev);
+        }
+    }
+
+    void Handle(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {
+        const auto& record = ev->Get()->GetRecord();
+        switch (record.GetStatus()) {
+            case NKikimrScheme::StatusSuccess:
+                break;
+            case NKikimrScheme::StatusPathDoesNotExist:
+                return Reply(StatusIds::NOT_FOUND);
+            case NKikimrScheme::StatusAccessDenied:
+                return Reply(StatusIds::UNAUTHORIZED);
+            default:
+                return Reply(StatusIds::UNAVAILABLE);
+        }
+        const auto& desc = record.GetPathDescription();
+        if (!IsDatabase(desc)) {
+            return Reply(StatusIds::BAD_REQUEST);
+        }
+        const auto* token = Request_->GetInternalToken().Get();
+        const bool clusterAdmin = !AppData()->AdministrationAllowedSIDs.empty() && IsAdministrator(AppData(), token);
+        if (!clusterAdmin && !IsDatabaseAdministrator(token, desc.GetSelf().GetOwner())) {
+            return Reply(StatusIds::UNAUTHORIZED);
+        }
+        if (Request_->IsClientLost() || Request_->GetDeadline() <= TActivationContext::Now()) {
+            return Reply(StatusIds::TIMEOUT);
+        }
+
+        const auto& key = desc.GetDomainDescription().GetDomainKey();
+        if (!key.HasSchemeShard() || !key.HasPathId()) {
+            return Reply(StatusIds::UNAVAILABLE);
+        }
+        // ListEndpoints on every gRPC listener uses the first local request proxy.
+        TriggerSent = true;
+        Send(CreateGRpcRequestProxyId(), new TEvDiscovery::TEvTriggerRediscovery(TPathId::FromDomainKey(key)),
+            IEventHandle::FlagTrackDelivery);
+    }
+
+    void Complete() {
+        DatabaseManagement::TriggerRediscoveryResult result;
+        result.set_node_id(SelfId().NodeId());
+        ReplyWithResult(StatusIds::SUCCESS, result, ActorContext());
+    }
+
+    void Undelivered() {
+        Reply(TriggerSent ? StatusIds::UNDETERMINED : StatusIds::UNAVAILABLE);
+    }
+
+    bool TriggerSent = false;
+};
+
+void DoTriggerRediscovery(std::unique_ptr<IRequestOpCtx> request, const IFacilityProvider& facility) {
+    facility.RegisterActor(new TTriggerRediscoveryRPC(request.release()));
 }
 
 }

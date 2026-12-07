@@ -46,6 +46,12 @@ struct TFixture {
                 NKikimrServices::EServiceKikimr_Name<NLog::EComponent>);
             SetScheduledEventFilter([](auto&, auto&, auto, auto&) { return false; });
         }
+
+        void AdvanceWithoutPublishing(TDuration delta) {
+            const auto published = GetActorSystem(0)->Monotonic();
+            AdvanceCurrentTime(delta);
+            AtomicStore(GetRawNode(0)->ActorSystemMonotonic, published.MicroSeconds());
+        }
     } Runtime;
 
     struct TResult {
@@ -54,6 +60,7 @@ struct TFixture {
         TMonotonic Time;
     };
 
+    const TMonotonic ProcessStart = TMonotonic::Now();
     TIamDelegationSettings Settings;
     TActorId Sender = Runtime.Register(new TRecipient());
     TActorId Manager = Runtime.AllocateEdgeActor();
@@ -132,6 +139,12 @@ struct TFixture {
 
     TMonotonic Now() const {
         return Runtime.GetCurrentMonotonicTime();
+    }
+
+    void AssertTransportBudget(TMonotonic deadline, TDuration budget) const {
+        // Dispatch occurred between fixture construction and receipt of the RPC.
+        UNIT_ASSERT_GE(deadline, ProcessStart + budget);
+        UNIT_ASSERT_LE(deadline, TMonotonic::Now() + budget);
     }
 
     template<class TCondition>
@@ -249,6 +262,8 @@ struct TFixture {
 Y_UNIT_TEST_SUITE(IamDelegationActor) {
     Y_UNIT_TEST(SubscribesOnceAndUsesConfiguredSystemIdentity) {
         TFixture f;
+        // The real gRPC adapter uses process time even in a virtual-time actor test.
+        f.Runtime.AdvanceCurrentTime(TDuration::Days(1));
         UNIT_ASSERT_VALUES_EQUAL(f.Subscriber, f.Service);
         UNIT_ASSERT_VALUES_EQUAL(f.SubscribedId, "delegation-system-account");
         f.Setup();
@@ -263,7 +278,7 @@ Y_UNIT_TEST_SUITE(IamDelegationActor) {
         f.Update();
         auto setup = f.Take(f.Setups);
         const auto& request = *setup->Get<TControl::TEvSetupDelegationRequest>();
-        UNIT_ASSERT_VALUES_EQUAL(request.Deadline, f.Now() + TIamDelegationSettings::RequestTimeout + TDuration::Seconds(1));
+        f.AssertTransportBudget(request.Deadline, TIamDelegationSettings::RequestTimeout + TDuration::Seconds(1));
         UNIT_ASSERT_VALUES_EQUAL(request.Token, "first-token");
         UNIT_ASSERT_VALUES_EQUAL(request.Request.target_service_account_id(), "target-account");
         UNIT_ASSERT_VALUES_EQUAL(request.Request.on_behalf_of_subject_id(), "user-subject");
@@ -272,11 +287,16 @@ Y_UNIT_TEST_SUITE(IamDelegationActor) {
         f.Revoke();
         auto revoke = f.Take(f.Revokes);
         UNIT_ASSERT_VALUES_EQUAL(revoke->Get<TControl::TEvRevokeDelegationRequest>()->Token, "first-token");
-        UNIT_ASSERT_VALUES_EQUAL(revoke->Get<TControl::TEvRevokeDelegationRequest>()->Deadline,
-            f.Now() + TIamDelegationSettings::RequestTimeout + TDuration::Seconds(1));
+        f.AssertTransportBudget(revoke->Get<TControl::TEvRevokeDelegationRequest>()->Deadline,
+            TIamDelegationSettings::RequestTimeout + TDuration::Seconds(1));
         f.Reply<TControl::TEvRevokeDelegationResponse>(*revoke);
         f.Result(Ydb::StatusIds::SUCCESS, 43);
         UNIT_ASSERT_VALUES_EQUAL(f.Subscriptions, 1u);
+    }
+
+    Y_UNIT_TEST(ServiceOptsIntoActorExceptionHandling) {
+        TFixture f;
+        UNIT_ASSERT(f.Runtime.FindActor(f.Service)->HasExceptionHandler());
     }
 
     Y_UNIT_TEST(CachedTokenNeedsNoCredentialTimeout) {
@@ -438,7 +458,7 @@ Y_UNIT_TEST_SUITE(IamDelegationActor) {
         const auto deadline = f.BeginPolling();
         f.Runtime.AdvanceCurrentTime(TIamDelegationSettings::OperationPollTimeout - TDuration::Seconds(2));
         auto poll = f.Take(f.Polls); // only two seconds remain, less than RequestTimeout
-        UNIT_ASSERT_VALUES_EQUAL(poll->Get<TOperation::TEvGetOperationRequest>()->Deadline, deadline);
+        f.AssertTransportBudget(poll->Get<TOperation::TEvGetOperationRequest>()->Deadline, deadline - f.Now());
         f.BeforeDeadline(deadline);
         f.ExpectDeadline(deadline);
         f.Reply<TOperation::TEvGetOperationResponse>(*poll); // late success must not create a second reply
@@ -550,8 +570,8 @@ Y_UNIT_TEST_SUITE(IamSharedRetries) {
         f.Until([&] { return !f.Setups.empty() || !f.Revokes.empty(); });
         UNIT_ASSERT_C(f.Setups.empty(), "The older setup dispatched a mutation with only 100ms left");
         auto revoke = f.Take(f.Revokes);
-        UNIT_ASSERT_VALUES_EQUAL(revoke->Get<TControl::TEvRevokeDelegationRequest>()->Deadline,
-            f.Now() + TIamDelegationSettings::RequestTimeout + TDuration::Seconds(1));
+        f.AssertTransportBudget(revoke->Get<TControl::TEvRevokeDelegationRequest>()->Deadline,
+            TIamDelegationSettings::RequestTimeout + TDuration::Seconds(1));
 
         const auto expired = f.Result(Ydb::StatusIds::TIMEOUT, 44);
         UNIT_ASSERT_VALUES_EQUAL(expired.Time, setupDeadline);
@@ -1092,7 +1112,7 @@ Y_UNIT_TEST_SUITE(IamEventArbitration) {
         f.Reply<TOperation::TEvGetOperationResponse>(*first, false, grpc::StatusCode::UNAVAILABLE);
         auto probe = f.Take(f.Polls);
         UNIT_ASSERT_VALUES_EQUAL(probe->Get<TOperation::TEvGetOperationRequest>()->Request.operation_id(), "first-operation");
-        UNIT_ASSERT_VALUES_EQUAL(probe->Get<TOperation::TEvGetOperationRequest>()->Deadline, firstDeadline);
+        f.AssertTransportBudget(probe->Get<TOperation::TEvGetOperationRequest>()->Deadline, firstDeadline - f.Now());
 
         for (const auto& item : secondTimers) {
             Publish(f, item);
@@ -1110,7 +1130,7 @@ Y_UNIT_TEST_SUITE(IamEventArbitration) {
         UNIT_ASSERT(f.Now() >= firstDeadline + TDuration::Seconds(1));
         UNIT_ASSERT(f.Now() < firstDeadline + TDuration::MilliSeconds(1250));
         UNIT_ASSERT_VALUES_EQUAL(next->Get<TOperation::TEvGetOperationRequest>()->Request.operation_id(), "operation");
-        UNIT_ASSERT_VALUES_EQUAL(next->Get<TOperation::TEvGetOperationRequest>()->Deadline, secondDeadline);
+        f.AssertTransportBudget(next->Get<TOperation::TEvGetOperationRequest>()->Deadline, secondDeadline - f.Now());
         f.Reply<TOperation::TEvGetOperationResponse>(*probe); // late reply for the first operation
         f.Reply<TOperation::TEvGetOperationResponse>(*next);
         f.Result(Ydb::StatusIds::SUCCESS, 43);
@@ -1362,6 +1382,33 @@ Y_UNIT_TEST_SUITE(IamEventArbitration) {
         UNIT_ASSERT_VALUES_EQUAL(next->Get<TControl::TEvSetupDelegationRequest>()->Request.referrer().id(), "successor");
         QueueReply<TControl::TEvSetupDelegationResponse>(f, *next);
         f.Result(Ydb::StatusIds::SUCCESS, 45);
+    }
+
+    Y_UNIT_TEST(QueuedRepliesAtUnpublishedCallerDeadlineTimeOut) {
+        enum class EReply { Setup, Poll };
+        for (const auto reply : {EReply::Setup, EReply::Poll}) {
+            TFixture f;
+            TMonotonic deadline;
+            if (reply == EReply::Poll) {
+                deadline = f.BeginPolling();
+                auto request = f.Take(f.Polls);
+                QueueReply<TOperation::TEvGetOperationResponse>(f, *request);
+            } else {
+                QueueToken(f);
+                deadline = f.Now() + TIamDelegationSettings::RequestRetryTimeout;
+                f.Setup();
+                auto request = f.Take(f.Setups);
+                QueueReply<TControl::TEvSetupDelegationResponse>(f, *request);
+            }
+            auto timers = f.Runtime.CaptureScheduledEvents();
+            UNIT_ASSERT(!timers.empty());
+            // Deliver the queued reply with the worker's published clock one tick behind the deadline.
+            f.Runtime.AdvanceCurrentTime(deadline - f.Now() - TDuration::MicroSeconds(1));
+            f.Runtime.AdvanceWithoutPublishing(TDuration::MicroSeconds(1));
+            const auto result = f.Result(Ydb::StatusIds::TIMEOUT);
+            UNIT_ASSERT_STRING_CONTAINS(result.Result.Issues.ToOneLineString(),
+                reply == EReply::Poll ? "polling deadline" : "mutation outcome is unknown");
+        }
     }
 
     Y_UNIT_TEST(UnknownReplyAfterAbsoluteDeadlineReportsTimeout) {

@@ -67,7 +67,7 @@ public:
     }
 
 private:
-    static TMonotonic Now() { return TActivationContext::Monotonic(); }
+    TMonotonic Now() const { return Clock->Now(); }
 
     void HandleToken(TEvTokenManager::TEvUpdateToken::TPtr& ev) {
         const auto& update = *ev->Get();
@@ -147,7 +147,7 @@ private:
     async<std::optional<TOperation>> CallOnce(TActorId client, THolder<TRequest> request,
             TStringBuf method, ECall call, TString operationId = {}, TMonotonic deadline = TMonotonic::Max()) {
         deadline = Min(deadline, Now() + Settings.RequestRetryTimeout);
-        co_await GetIamCallToken(Credentials, deadline);
+        co_await GetIamCallToken(Credentials, *Clock, deadline);
         auto admission = co_await WaitForAdmission(deadline);
         auto stage = EIamCallStage::BeforeDispatch;
         Y_DEFER {
@@ -162,19 +162,23 @@ private:
         };
         // Re-read after cooldown to observe token rotation. Local credential
         // failures do not assert an IAM service outage.
-        const TString token = co_await GetIamCallToken(Credentials, admission.GetDeadline());
+        const TString token = co_await GetIamCallToken(Credentials, *Clock, admission.GetDeadline());
         request->Token = token;
         request->RequestId = CreateGuidAsString();
         const auto responseDeadline = Min(admission.GetDeadline(), Now() + Settings.RequestTimeout + TDuration::Seconds(1));
-        request->Deadline = responseDeadline;
         auto response = co_await WithDeadline(responseDeadline, [&]() -> async<IEventHandle::TPtr> {
-            CheckIamCallDeadline(responseDeadline, stage);
+            // gRPC measures its deadline on the process clock. Sampling it first keeps the
+            // transport within the remaining actor budget even if this task is preempted.
+            const auto grpcNow = TMonotonic::Now();
+            const auto actorNow = Now();
+            CheckIamCallDeadline(actorNow, responseDeadline, stage);
+            request->Deadline = grpcNow + (responseDeadline - actorNow);
             const auto cookie = AllocateWaitCookie();
             Send(client, request.Release(), IEventHandle::FlagTrackDelivery, cookie);
             stage = operationId.empty() ? EIamCallStage::MutationDispatched : EIamCallStage::Polling;
             co_return co_await ActorWaitForEvent<IEventHandle>(cookie);
         });
-        CheckIamCallDeadline(deadline, stage);
+        CheckIamCallDeadline(Now(), deadline, stage);
         if (!response) {
             throw TIamCallError(Ydb::StatusIds::TIMEOUT, EIamFailureKind::Transient) << "IAM response was not received; outcome is unknown";
         }
@@ -250,9 +254,9 @@ private:
             }
             const auto pollDeadline = Now() + Settings.OperationPollTimeout;
             while (!operation->done()) {
-                CheckIamCallDeadline(pollDeadline, EIamCallStage::Polling);
+                CheckIamCallDeadline(Now(), pollDeadline, EIamCallStage::Polling);
                 co_await AsyncSleepUntil(Min(pollDeadline, Now() + Settings.OperationPollInterval));
-                CheckIamCallDeadline(pollDeadline, EIamCallStage::Polling);
+                CheckIamCallDeadline(Now(), pollDeadline, EIamCallStage::Polling);
                 auto request = MakeHolder<TOperationEvents::TEvGetOperationRequest>();
                 request->Request.set_operation_id(operation->id());
                 try {
@@ -265,7 +269,7 @@ private:
                     if (error.Kind != EIamFailureKind::Transient) {
                         throw;
                     }
-                    CheckIamCallDeadline(pollDeadline, EIamCallStage::Polling);
+                    CheckIamCallDeadline(Now(), pollDeadline, EIamCallStage::Polling);
                 }
             }
             if (operation->has_error()) {

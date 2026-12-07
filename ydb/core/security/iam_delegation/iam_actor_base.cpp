@@ -12,8 +12,8 @@ NActors::async<void> WaitSystemToken(TIamCallCredentials& credentials) {
 
 } // namespace
 
-void CheckIamCallDeadline(TMonotonic deadline, EIamCallStage stage) {
-    if (NActors::TActivationContext::Monotonic() < deadline) {
+void CheckIamCallDeadline(TMonotonic now, TMonotonic deadline, EIamCallStage stage) {
+    if (now < deadline) {
         return;
     }
     switch (stage) {
@@ -26,12 +26,12 @@ void CheckIamCallDeadline(TMonotonic deadline, EIamCallStage stage) {
     }
 }
 
-NActors::async<TString> GetIamCallToken(TIamCallCredentials& credentials, TMonotonic deadline) {
-    CheckIamCallDeadline(deadline, EIamCallStage::BeforeDispatch);
+NActors::async<TString> GetIamCallToken(TIamCallCredentials& credentials, IMonotonicTimeProvider& clock, TMonotonic deadline) {
+    CheckIamCallDeadline(clock.Now(), deadline, EIamCallStage::BeforeDispatch);
     if (credentials.Status.Code == TEvTokenManager::TStatus::ECode::NOT_READY) {
-        const auto tokenDeadline = Min(deadline, NActors::TActivationContext::Monotonic() + TIamDelegationSettings::RequestTimeout);
+        const auto tokenDeadline = Min(deadline, clock.Now() + TIamDelegationSettings::RequestTimeout);
         const bool ready = co_await NActors::WithDeadline(tokenDeadline, &WaitSystemToken, std::ref(credentials));
-        CheckIamCallDeadline(deadline, EIamCallStage::BeforeDispatch);
+        CheckIamCallDeadline(clock.Now(), deadline, EIamCallStage::BeforeDispatch);
         if (!ready) {
             throw TIamCallError(Ydb::StatusIds::UNAVAILABLE, EIamFailureKind::Transient) << "timeout while obtaining the system service account token";
         }

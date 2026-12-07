@@ -50,30 +50,31 @@ struct TIamCallCredentials {
 };
 
 // The coroutines below are nested ones and must be awaited from a coroutine of the owning actor.
-NActors::async<TString> GetIamCallToken(TIamCallCredentials& credentials, TMonotonic deadline);
+NActors::async<TString> GetIamCallToken(TIamCallCredentials& credentials, IMonotonicTimeProvider& clock, TMonotonic deadline);
 
 enum class EIamCallStage { BeforeDispatch, MutationDispatched, Polling };
 
 // Reject work at or beyond its absolute deadline.
-void CheckIamCallDeadline(TMonotonic deadline, EIamCallStage stage);
+void CheckIamCallDeadline(TMonotonic now, TMonotonic deadline, EIamCallStage stage);
 
 // Common part of the IAM delegation service actors: their calls are authorized with the system service
 // account token cached from token-manager updates, and an exception that escapes a handler or a
 // top-level coroutine is logged and the actor lives on (the request it was serving is lost, its sender
 // times out; the others are not).
 template <class TDerived>
-class TIamActorBase : public NActors::TActorBootstrapped<TDerived>, public NActors::IActorExceptionHandler {
+class TIamActorBase : public NActors::TActorWithExceptionHandler<NActors::TActorBootstrapped<TDerived>> {
 protected:
-    using TBase = NActors::TActorBootstrapped<TDerived>;
+    using TBase = NActors::TActorWithExceptionHandler<NActors::TActorBootstrapped<TDerived>>;
 
     TIamActorBase(TIamDelegationSettings settings, TIntrusivePtr<NActors::IMonotonicTimeProvider> timeProvider)
         : Settings(std::move(settings))
-        , RetryBackoff(TDuration::Seconds(1), TDuration::Minutes(1), std::move(timeProvider))
+        , Clock(timeProvider ? std::move(timeProvider) : NActors::CreateDefaultMonotonicTimeProvider())
+        , RetryBackoff(TDuration::Seconds(1), TDuration::Minutes(1), Clock)
     {
         static_assert(std::derived_from<TDerived, TIamActorBase>, "TDerived must derive from TIamActorBase<TDerived>");
     }
 
-    using NActors::IActorExceptionHandler::OnUnhandledException;
+    using TBase::OnUnhandledException;
     bool OnUnhandledException(const std::exception&) override {
         YDB_LOG_ERROR_COMP(NKikimrServices::IAM_DELEGATION, "Unhandled exception in an IAM delegation actor",
             {"actor", TBase::SelfId()});
@@ -83,6 +84,7 @@ protected:
 
 protected:
     const TIamDelegationSettings Settings;
+    const TIntrusivePtr<NActors::IMonotonicTimeProvider> Clock;
     TIamCallCredentials Credentials;
     TAsyncBackoff RetryBackoff;
 };

@@ -1355,8 +1355,9 @@ public:
         Option(nullptr, TCfg::TIamConfigFieldTag{});
         // In positional files only IAM delegation consumes these replication defaults.
         // A replication section already loaded from YAML or CMS supplies its own defaults at startup.
-        if (AppConfig.HasIamConfig() && !AppConfig.HasReplicationConfig() && BaseConfig.GetReplicationConfig().HasIamServiceControl()) {
-            NIamDelegation::ApplyIamServiceControlDefaults(*AppConfig.MutableIamConfig(), BaseConfig.GetReplicationConfig().GetIamServiceControl());
+        if (AppConfig.HasIamConfig() && !AppConfig.HasReplicationConfig() &&
+            NIamDelegation::ApplyIamServiceControlDefaults(*AppConfig.MutableIamConfig(), BaseConfig.GetReplicationConfig().GetIamServiceControl()))
+        {
             ConfigUpdateTracer.AddUpdate(TCfg::kIamConfigFieldNumber, TConfigItemInfo::EUpdateKind::MutableConfigPartFromBaseConfig);
         }
         Option(nullptr, TCfg::TTracingConfigFieldTag{});

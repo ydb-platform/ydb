@@ -276,6 +276,35 @@ config:
         UNIT_ASSERT_VALUES_EQUAL(config.GetReplicationConfig().GetIamServiceControl().GetServiceId(), "yaml-service");
         UNIT_ASSERT(!config.GetReplicationConfig().GetIamServiceControl().HasMicroserviceId());
     }
+
+    Y_UNIT_TEST(TracesPositionalIamDefaultsOnlyWhenInherited) {
+        auto proto = CreateConfigFile(PositionalConfig);
+        for (const bool yamlProvidesServiceId : {true, false}) {
+            auto yaml = CreateConfigFile(TStringBuilder() << R"(
+metadata: {kind: MainConfig, cluster: test, version: 1}
+config:
+  domains_config:
+    domain: [{domain_id: 1, name: Root}]
+  iam_config:
+    token_service_endpoint: yaml-token
+    microservice_id: yaml-microservice
+    resource_type: yaml-resource
+)" << (yamlProvidesServiceId ? "    service_id: yaml-service\n" : ""));
+            TNodeBrokerClientMock nodeBroker;
+            TDynConfigClientMock console;
+            TConfigsDispatcherInitInfo dispatcher;
+            const auto config = RunConfigurator({"server", "--node", "1", "--yaml-config", yaml.Name(), proto.Name()},
+                *GetEnvMock(), nodeBroker, console, dispatcher);
+            UNIT_ASSERT_VALUES_EQUAL(config.GetIamConfig().GetServiceId(), yamlProvidesServiceId ? "yaml-service" : "ydb");
+            UNIT_ASSERT(!config.GetIamConfig().HasEnableSsl());
+            UNIT_ASSERT(dispatcher.DebugInfo);
+            const auto* info = dispatcher.DebugInfo->InitInfo.FindPtr(NKikimrConfig::TAppConfig::kIamConfigFieldNumber);
+            const bool inherited = info && AnyOf(info->Updates, [](const auto& update) {
+                return update.Kind == TConfigItemInfo::EUpdateKind::MutableConfigPartFromBaseConfig;
+            });
+            UNIT_ASSERT_VALUES_EQUAL(inherited, !yamlProvidesServiceId);
+        }
+    }
 }
 
 Y_UNIT_TEST_SUITE(InitStructuredErrors) {

@@ -1687,7 +1687,8 @@ void TDataShard::PersistSchemeTxResult(NIceDb::TNiceDb &db, const TSchemaOperati
         NIceDb::TUpdate<Schema::SchemaOperations::Success>(op.Success),
         NIceDb::TUpdate<Schema::SchemaOperations::Error>(op.Error),
         NIceDb::TUpdate<Schema::SchemaOperations::DataSize>(op.BytesProcessed),
-        NIceDb::TUpdate<Schema::SchemaOperations::Rows>(op.RowsProcessed)
+        NIceDb::TUpdate<Schema::SchemaOperations::Rows>(op.RowsProcessed),
+        NIceDb::TUpdate<Schema::SchemaOperations::DataDigest>(op.DataDigest.SerializeAsString())
     );
 }
 
@@ -1738,6 +1739,9 @@ void TDataShard::NotifySchemeshard(const TActorContext& ctx, ui64 txId) {
             result->SetExplain(op->Error);
             result->SetBytesProcessed(op->BytesProcessed);
             result->SetRowsProcessed(op->RowsProcessed);
+            if (op->Success && !op->DataDigest.GetConfirmed().empty()) {
+                result->SetDataDigest(op->DataDigest.GetConfirmed());
+            }
             break;
         }
         default:

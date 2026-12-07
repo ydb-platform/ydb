@@ -2516,7 +2516,6 @@ Y_UNIT_TEST_F(SetOffset, TPartitionFixture)
     WaitProxyResponse({.Cookie=5, .Status=NMsgBusProxy::MSTATUS_OK});
 }
 
-<<<<<<< HEAD
 // ResetOffset used to key its reply by SetClientInfo.Cookie, which shares the
 // tablet/compaction cookie space. A SetOffset with cookie=1 in flight while
 // ResetOffset registered dst=1 made ScheduleReplyOk steal the commit reply.
@@ -3494,77 +3493,6 @@ Y_UNIT_TEST_F(ExternalCookieZeroReadErrorRestartsTimestampRead, TPartitionFixtur
     UNIT_ASSERT_C(
         restartedBlobRequest != nullptr,
         "non-internal cookie==0 TEvError must clear ReadingTimestamp and restart timestamp read");
-=======
-TActorId TPartitionFixture::StartMirrorer(bool mirrorConsumerOffsets) {
-    TActorId mirrorer;
-    auto observer = Ctx->Runtime->AddObserver<TEvPQ::TEvInitCredentials>([&](auto& ev) {
-        mirrorer = ev->Sender;
-        ev.Reset();
-    });
-    Config.SetVersion(Config.GetVersion() + 1);
-    Config.MutablePartitionConfig()->MutableMirrorFrom()->SetMirrorConsumerOffsets(mirrorConsumerOffsets);
-    SendEvent(new TEvPQ::TEvChangePartitionConfig(TopicConverter, Config));
-    WaitCmdWrite();
-    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
-    WaitPartitionConfigChanged();
-    UNIT_ASSERT(mirrorer);
-    return mirrorer;
-}
-
-Y_UNIT_TEST_F(StoppedMirrorerRejectsQueuedMultipartWrite, TPartitionFixture) {
-    Ctx->Runtime->GetAppData().PQConfig.MutableQuotingConfig()->SetEnableQuoting(true);
-    const TConfigParams config{.Version = 1, .Consumers = {{.Consumer = "reader"}}};
-    auto* partition = CreatePartition({
-        .Partition = TPartitionId{0}, .Begin = 0, .End = 10, .Config = config, .FillHead = true,
-    }, config);
-    const auto oldMirrorer = StartMirrorer();
-
-    constexpr ui32 partSize = 300_KB;
-    TVector<TEvPQ::TEvWrite::TMsg> parts;
-    for (ui16 partNo = 0; partNo < 2; ++partNo) {
-        auto& part = parts.emplace_back();
-        part.SourceId = "source";
-        part.SeqNo = 1;
-        part.PartNo = partNo;
-        part.TotalParts = 2;
-        part.TotalSize = 2 * partSize;
-        part.DisableDeduplication = true;
-        part.Data = TString(partSize, 'a' + partNo);
-    }
-    auto write = MakeHolder<TEvPQ::TEvWrite>(2, 0, "", 10, std::move(parts), false, std::nullopt,
-        TEvPQ::TEvWrite::EWriteExternalDeduplicationStatus::Unchecked);
-    write->MirrorerActor = oldMirrorer;
-    SendEvent(write.Release());
-    auto quota = WaitForRequestQuotaAndHoldApproveWriteQuota();
-    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetWriteInflightSize(*partition), 2 * partSize);
-
-    Config.SetVersion(Config.GetVersion() + 1);
-    Config.MutablePartitionConfig()->ClearMirrorFrom();
-    SendEvent(new TEvPQ::TEvChangePartitionConfig(TopicConverter, Config));
-    WaitCmdWrite();
-    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
-    WaitPartitionConfigChanged();
-    const auto newMirrorer = StartMirrorer();
-    UNIT_ASSERT_UNEQUAL(oldMirrorer, newMirrorer);
-
-    auto late = MakeHolder<TEvPQ::TEvReplicationData>();
-    late->OffsetsByConsumers = {{"reader", 5}};
-    Ctx->Runtime->Send(ActorId, oldMirrorer, late.Release());
-    UNIT_ASSERT(!TPartitionTestWrapper::HasPendingReplicationData(*partition));
-
-    SendApproveWriteQuota(std::move(quota));
-    for (ui16 partNo = 0; partNo < 2; ++partNo) {
-        WaitErrorResponse({.Cookie = 2, .ErrorCode = NPersQueue::NErrorCode::ERROR, .Error = "Mirroring has stopped"});
-    }
-    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetWriteInflightSize(*partition), 0);
-    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetEndOffset(*partition), 10);
-
-    SendWrite(3, 0, "", 10, "new mirrorer", false, 1, false, newMirrorer);
-    WaitCmdWrite();
-    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
-    WaitProxyResponse({.Cookie = 3, .Status = NMsgBusProxy::MSTATUS_OK, .SeqNo = 1});
-    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetEndOffset(*partition), 11);
->>>>>>> 92f62ea7319 ([KIKIMR-27673] [3/7] Reject writes and consumer offsets from a stopped mirrorer (#61428))
 }
 
 Y_UNIT_TEST_F(TooManyImmediateTxs, TPartitionTxTestHelper)

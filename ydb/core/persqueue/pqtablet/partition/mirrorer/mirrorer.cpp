@@ -213,18 +213,6 @@ bool AppendToWriteRequest(
     return true;
 }
 
-<<<<<<< HEAD
-=======
-bool TMirrorer::AddToWriteRequest(
-    NKikimrClient::TPersQueuePartitionRequest& request,
-    TPersQueueReadEvent::TDataReceivedEvent::TCompressedMessage& message,
-    bool& incorrectRequest,
-    ui64& nextOffset
-) {
-    return AppendToWriteRequest(request, message, incorrectRequest, nextOffset, Config.GetMirrorProducerId());
-}
-
->>>>>>> a458ed833cd ([KIKIMR-27673] [2/6] Attach a disabled CDC feed to topic replication (#60226))
 void TMirrorer::ProcessError(const TActorContext& ctx, const TString& msg) {
     if (MirrorerErrors) {
         MirrorerErrors.Inc(1);

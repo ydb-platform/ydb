@@ -1,15 +1,7 @@
 #include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/persqueue/events/internal.h>
-<<<<<<< HEAD
-<<<<<<< HEAD
 #include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/persqueue/public/write_meta/write_meta.h>
-=======
->>>>>>> 1b37033c601 ([KIKIMR-27673] [2/6] Attach a disabled CDC feed to topic replication (#60226))
-=======
-#include <ydb/core/persqueue/public/constants.h>
-#include <ydb/core/persqueue/public/write_meta/write_meta.h>
->>>>>>> 4a7e6c83ff3 ([KIKIMR-27673] [4/6] Activate CDC feeds when detaching a replica table (#60228))
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
@@ -784,15 +776,7 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
 
     struct TCdcAttachmentFixture {
         TTestBasicRuntime Runtime;
-<<<<<<< HEAD
-<<<<<<< HEAD
         TTestEnv Env{Runtime, TTestEnvOptions().InitYdbDriver(true).EnableProtoSourceIdInfo(true)};
-=======
-        TTestEnv Env{Runtime, TTestEnvOptions().InitYdbDriver(true).EnableProtoSourceIdInfo(true).EnableCdcKeyRangeHeartbeats(true)};
->>>>>>> 1b37033c601 ([KIKIMR-27673] [2/6] Attach a disabled CDC feed to topic replication (#60226))
-=======
-        TTestEnv Env{Runtime, TTestEnvOptions().InitYdbDriver(true).EnableProtoSourceIdInfo(true)};
->>>>>>> 1ff5e2104be (Use the release changefeed heartbeat settings)
         const ui64 SchemeShard = TTestTxConfig::SchemeShard;
         ui64 TxId = 100;
         NKikimr::TPathId Owner;
@@ -827,15 +811,7 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
             TestModificationResult(Runtime, TxId);
             Env.TestWaitNotification(Runtime, TxId);
 
-<<<<<<< HEAD
-<<<<<<< HEAD
             Topic = DescribePrivatePath(Runtime, "/MyRoot/Table/Feed/streamImpl", true).GetPathDescription();
-=======
-            Topic = DescribePrivatePath(Runtime, "/MyRoot/Table/Feed/streamImpl").GetPathDescription();
->>>>>>> 1b37033c601 ([KIKIMR-27673] [2/6] Attach a disabled CDC feed to topic replication (#60226))
-=======
-            Topic = DescribePrivatePath(Runtime, "/MyRoot/Table/Feed/streamImpl", true).GetPathDescription();
->>>>>>> 4a7e6c83ff3 ([KIKIMR-27673] [4/6] Activate CDC feeds when detaching a replica table (#60228))
         }
 
         void AlterTopic(const auto& edit, const NKikimr::TPathId* owner, NKikimrScheme::EStatus expected) {
@@ -876,10 +852,6 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
             Env.TestWaitNotification(Runtime, TxId);
         }
 
-<<<<<<< HEAD
-<<<<<<< HEAD
-=======
->>>>>>> 4a7e6c83ff3 ([KIKIMR-27673] [4/6] Activate CDC feeds when detaching a replica table (#60228))
         void PrepareHandoff() {
             Attach(NKikimrScheme::StatusAccepted);
             Env.TestWaitNotification(Runtime, TxId);
@@ -939,11 +911,6 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
             UNIT_ASSERT_VALUES_EQUAL(record["key"].GetArraySafe().at(0).GetUIntegerSafe(), key);
         }
 
-<<<<<<< HEAD
-=======
->>>>>>> 1b37033c601 ([KIKIMR-27673] [2/6] Attach a disabled CDC feed to topic replication (#60226))
-=======
->>>>>>> 4a7e6c83ff3 ([KIKIMR-27673] [4/6] Activate CDC feeds when detaching a replica table (#60228))
         void Split(ui64 boundary) {
             const auto shard = GetTableShards(Runtime, SchemeShard, "/MyRoot/Table").front();
             TestSplitTable(Runtime, ++TxId, "/MyRoot/Table", Sprintf(R"(
@@ -953,10 +920,6 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
 
     };
 
-<<<<<<< HEAD
-<<<<<<< HEAD
-=======
->>>>>>> 4a7e6c83ff3 ([KIKIMR-27673] [4/6] Activate CDC feeds when detaching a replica table (#60228))
     Y_UNIT_TEST(CdcHandoffRequiresExplicitStreamCommand) {
         using TConfig = NKikimrSchemeOp::TTableReplicationConfig;
         TCdcAttachmentFixture test;
@@ -1011,11 +974,6 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
         }
     }
 
-<<<<<<< HEAD
-=======
->>>>>>> 1b37033c601 ([KIKIMR-27673] [2/6] Attach a disabled CDC feed to topic replication (#60226))
-=======
->>>>>>> 4a7e6c83ff3 ([KIKIMR-27673] [4/6] Activate CDC feeds when detaching a replica table (#60228))
     Y_UNIT_TEST(CdcTopicAttachmentDuringTableSplit) {
         TCdcAttachmentFixture test;
         NActors::TBlockEvents<NKikimr::TEvDataShard::TEvSplit> splitting(test.Runtime);
@@ -1034,26 +992,6 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
         test.Attach(NKikimrScheme::StatusPreconditionFailed);
     }
 
-<<<<<<< HEAD
-<<<<<<< HEAD
-=======
-    Y_UNIT_TEST(CdcTopicAttachmentRejectsKeyRangeHeartbeats) {
-        TCdcAttachmentFixture test(R"(
-            ResolvedTimestampsIntervalMs: 1000
-            UserAttributes {
-                Key: "__async_replication"
-                Value: '{"id":"1","path":"/MyRoot/Owner","supports_key_range_autopartitioning":true}'
-            }
-        )");
-        TestDescribeResult(DescribePrivatePath(test.Runtime, "/MyRoot/Table/Feed"), {
-            NLs::StreamHeartbeatMode(NKikimrSchemeOp::ECdcStreamHeartbeatModeKeyRange),
-        });
-        test.Attach(NKikimrScheme::StatusPreconditionFailed);
-    }
-
->>>>>>> 1b37033c601 ([KIKIMR-27673] [2/6] Attach a disabled CDC feed to topic replication (#60226))
-=======
->>>>>>> 1ff5e2104be (Use the release changefeed heartbeat settings)
     Y_UNIT_TEST(ConsumerAlterOnRunningCdcMirror) {
         TCdcAttachmentFixture test;
         // Exercise SchemeShard while the topic is configured to mirror, without connecting to a source.

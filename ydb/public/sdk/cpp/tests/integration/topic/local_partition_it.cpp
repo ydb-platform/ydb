@@ -280,20 +280,20 @@ TEST_F(LocalPartition, TEST_NAME(QueuedDescribeDoesNotRetainDriver)) {
     auto responses = CreateSyncManagedExecutor();
     TDriver driver(MakeDriverConfig().SetDiscoveryMode(EDiscoveryMode::Off).SetExecutor(responses));
     TTopicClient client(driver);
+    auto write = [&] { return client.CreateWriteSession(CreateWriteSessionSettings(*this)); };
     std::weak_ptr connections = CreateInternalInterface(driver);
-    const auto ownersBeforeSession = connections.use_count();
-    const auto queuedBeforeSession = responses->GetPlannedCount();
-
-    {
-        auto session = client.CreateWriteSession(CreateWriteSessionSettings(*this));
-        EXPECT_GT(responses->GetPlannedCount(), queuedBeforeSession);
-        EXPECT_TRUE(session->Close());
+    auto sent = write();
+    responses->RunAllTasks();
+    const auto deadline = TInstant::Now() + TDuration::Seconds(10);
+    while (!responses->GetPlannedCount() && TInstant::Now() < deadline) {
+        Sleep(TDuration::MilliSeconds(1));
     }
-
-    // The lookup is still queued. Destroying the writer must release all its driver references.
+    EXPECT_GT(responses->GetPlannedCount(), 0u);
+    EXPECT_TRUE(sent->Close()); // Its queued response arrives after close.
+    const auto ownersBeforeSession = connections.use_count();
+    EXPECT_TRUE(write()->Close()); // This lookup has not been dispatched.
     EXPECT_EQ(connections.use_count(), ownersBeforeSession);
-
-    // Discard the pending RPC before releasing the driver, including on assertion failure.
+    auto cancelled = write();
     driver.Stop(false);
     responses->RunAllTasks();
 }

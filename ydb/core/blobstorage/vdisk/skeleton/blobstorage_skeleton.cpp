@@ -33,6 +33,7 @@
 #include <ydb/core/blobstorage/vdisk/huge/blobstorage_hullhuge.h>
 #include <ydb/core/blobstorage/vdisk/anubis_osiris/blobstorage_osiris.h>
 #include <ydb/core/blobstorage/vdisk/query/query_public.h>
+#include <ydb/core/blobstorage/vdisk/query/query_statdb.h>
 #include <ydb/core/blobstorage/vdisk/query/query_statalgo.h>
 #include <ydb/core/blobstorage/vdisk/query/assimilation.h>
 #include <ydb/core/blobstorage/vdisk/chunk_keeper/chunk_keeper_actor.h>
@@ -1393,17 +1394,15 @@ namespace NKikimr {
                     }
                 }
 
-                std::optional<THullDsSnap> fullSnap;
+                const THullQuerySnap* namedSnapshot = nullptr;
                 if (record.HasSnapshotId()) {
                     const auto it = Snapshots.find(record.GetSnapshotId());
                     if (it == Snapshots.end()) {
                         return ReplyError(NKikimrProto::ERROR, "snapshot not found", ev, ctx, now);
-                    } else {
-                        fullSnap.emplace(*it->second.Snap);
                     }
-                } else {
-                    fullSnap.emplace(Hull->GetSnapshot());
+                    namedSnapshot = &*it->second.Snap;
                 }
+                auto querySnap = namedSnapshot ? *namedSnapshot : Hull->GetQuerySnapshot();
 
                 TMaybe<ui64> cookie;
                 if (record.HasCookie())
@@ -1437,7 +1436,7 @@ namespace NKikimr {
                 };
                 // create a query actor and pass read-only snapshot to it
                 IActor *actor = CreateLevelIndexQueryActor(QueryCtx, std::move(keepChecker), ctx,
-                    std::move(*fullSnap), ctx.SelfID, ev, std::move(result), Db->ReplID);
+                    std::move(querySnap), ctx.SelfID, ev, std::move(result), Db->ReplID);
 
                 if (actor) {
                     auto aid = ctx.Register(actor);
@@ -1746,11 +1745,8 @@ namespace NKikimr {
                 result = std::make_unique<TEvBlobStorage::TEvVGetBarrierResult>(NKikimrProto::OK, SelfVDiskId,
                     now, ev->Get()->GetCachedByteSize(), &record, SkeletonFrontIDPtr,
                     IFaceMonGroup->GetBarrierResMsgsPtr(), nullptr);
-                THullDsSnap fullSnap = Hull->GetIndexSnapshot();
-                fullSnap.LogoBlobsSnap.Destroy();
-                fullSnap.BlocksSnap.Destroy();
-                IActor *actor = CreateLevelIndexBarrierQueryActor(HullCtx, ctx.SelfID, std::move(fullSnap.BarriersSnap),
-                    ev, std::move(result));
+                IActor *actor = CreateLevelIndexBarrierQueryActor(HullCtx, ctx.SelfID,
+                    Hull->GetHullDs()->Barriers->GetIndexSnapshot(), ev, std::move(result));
                 auto aid = ctx.Register(actor);
                 ActiveActors.Insert(aid, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
                 // ReadBarrier is responsible for sending result to the recipient
@@ -1808,8 +1804,7 @@ namespace NKikimr {
             } else {
                 auto result = std::make_unique<TEvBlobStorage::TEvVDbStatResult>(NKikimrProto::OK, SelfVDiskId, now,
                     IFaceMonGroup->DbStatResMsgsPtr(), nullptr);
-                THullDsSnap fullSnap = Hull->GetIndexSnapshot();
-                IActor *actor = CreateDbStatActor(HullCtx, HugeBlobCtx, ctx, std::move(fullSnap),
+                IActor *actor = CreateDbStatActor(*Hull->GetHullDs(), HugeBlobCtx, ctx,
                         ctx.SelfID, ev, std::move(result));
                 if (actor) {
                     auto aid = RunInBatchPool(ctx, actor);
@@ -1834,14 +1829,10 @@ namespace NKikimr {
 
             auto result = std::make_unique<TEvGetLogoBlobIndexStatResponse>(NKikimrProto::OK, SelfVDiskId, ctx.Now(),
                 nullptr, nullptr);
-            THullDsSnap fullSnap = Hull->GetIndexSnapshot();
-            IActor *actor = CreateDbStatActor(HullCtx, HugeBlobCtx, ctx, std::move(fullSnap),
-                    ctx.SelfID, ev, std::move(result));
-            if (actor) {
-                auto aid = RunInBatchPool(ctx, actor);
-                LogoBlobIndexStatActorId = aid;
-                ActiveActors.Insert(aid, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
-            }
+            IActor *actor = CreateLevelIndexStatActor(HullCtx, ctx.SelfID,
+                Hull->GetHullDs()->LogoBlobs->GetIndexSnapshot(), ev, std::move(result));
+            LogoBlobIndexStatActorId = RunInBatchPool(ctx, actor);
+            ActiveActors.Insert(LogoBlobIndexStatActorId, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
         }
 
         void Handle(TEvGetVDiskSpaceReportRequest::TPtr& ev, const TActorContext& ctx) {
@@ -2228,9 +2219,10 @@ namespace NKikimr {
             // Alternatively we can make a barrier and wait until all data is written
             // and confirmed.
             const ui64 confirmedLsn = Db->LsnMngr->GetConfirmedLsnForHull();
-            THullDsSnap fullSnap = Hull->GetIndexSnapshot();
-            IActor *actor = CreateHullOsiris(notifyId, ctx.SelfID, ctx.SelfID, GInfo, std::move(fullSnap), confirmedLsn,
-                    Config->AnubisOsirisMaxInFly);
+            const auto& hullDs = Hull->GetHullDs();
+            IActor *actor = CreateHullOsiris(notifyId, ctx.SelfID, ctx.SelfID, GInfo, hullDs->HullCtx,
+                hullDs->LogoBlobs->GetIndexSnapshot(), hullDs->Barriers->GetMemViewSnapshot(),
+                confirmedLsn, Config->AnubisOsirisMaxInFly);
             const TActorId aid = ctx.Register(actor);
             ActiveActors.Insert(aid, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
             return aid;
@@ -3468,7 +3460,7 @@ namespace NKikimr {
                 NKikimrProto::EReplyStatus status = NKikimrProto::OK;
                 if (inserted) {
                     snapshot.SnapshotId = it->first;
-                    snapshot.Snap.emplace(Hull->GetSnapshot());
+                    snapshot.Snap.emplace(Hull->GetQuerySnapshot());
                     snapshot.ExpirationIt = SnapshotExpirationMap.emplace(expirationTimestamp, &snapshot);
                 } else {
                     status = NKikimrProto::ALREADY;
@@ -4080,7 +4072,7 @@ namespace NKikimr {
 
         struct TSnapshotInfo {
             std::string_view SnapshotId;
-            std::optional<THullDsSnap> Snap;
+            std::optional<THullQuerySnap> Snap;
             TSnapshotExpirationMap::iterator ExpirationIt;
         };
 

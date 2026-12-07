@@ -467,7 +467,7 @@ def resolve_http_proxy_config(arguments):
     return config
 
 
-def deploy(arguments, actor_system_config=None, *, table_service_config=None):
+def deploy(arguments, actor_system_config=None, table_service_config=None):
     """Deploy a cluster, optionally overriding actor-system and table-service defaults in a new config."""
     initialize_working_dir(arguments)
     recipe = Recipe(arguments)

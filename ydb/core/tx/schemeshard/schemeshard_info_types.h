@@ -937,6 +937,17 @@ struct TTableInfo : public TSimpleRefCount<TTableInfo> {
         bool IsKey() const { return KeyOrder != Max<ui32>(); }
         bool IsDropped() const { return DeleteVersion != Max<ui64>(); }
 
+        void SetDefaultExpression(const NKikimrSchemeOp::TDefaultExpressionColumnDescription& desc) {
+            DefaultKind = ETableColumnDefaultKind::FromExpression;
+            if (desc.HasExprTextVersion()) {
+                DefaultValue = desc.SerializeAsString();
+            } else {
+                auto versioned = desc;
+                versioned.SetExprTextVersion(desc.GetExprTextVersion());
+                DefaultValue = versioned.SerializeAsString();
+            }
+        }
+
         bool TryGetDefaultExpression(NKikimrSchemeOp::TDefaultExpressionColumnDescription& desc) const {
             return DefaultKind == ETableColumnDefaultKind::FromExpression && desc.ParseFromString(DefaultValue);
         }

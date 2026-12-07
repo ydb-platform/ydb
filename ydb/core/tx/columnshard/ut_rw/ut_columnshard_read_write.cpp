@@ -6,6 +6,7 @@
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/core/protos/long_tx_service_config.pb.h>
 #include <ydb/core/sys_view/common/registry.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/columnshard/columnshard.h>
 #include <ydb/core/tx/columnshard/columnshard_impl.h>
 #include <ydb/core/tx/columnshard/engines/changes/cleanup_portions.h>
@@ -576,17 +577,10 @@ void TestWriteRead(bool reboots, const TestTableDescription& table = {}, TString
     options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTablet::EvBoot));
     runtime.DispatchEvents(options);
 
-    auto proposeCommit = [&](TTestBasicRuntime& runtime, TActorId& sender, ui64 txId, const std::vector<ui64>& writeIds) {
-        const auto result = ProposeCommit(runtime, sender, txId, writeIds);
-        if (reboots) {
-            RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
-        }
-        return result;
-    };
-
     auto planCommit = [&](TTestBasicRuntime& runtime, TActorId& sender, TPlanStep planStep, ui64 txId) {
         PlanCommit(runtime, sender, planStep, txId);
         if (reboots) {
+            // Pending locks break on restart; these read/compaction checks need committed data.
             RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
         }
     };
@@ -629,7 +623,7 @@ void TestWriteRead(bool reboots, const TestTableDescription& table = {}, TString
     // commit 1: ins:0, cmt:1, idx:0
 
     ui64 txId = 100;
-    planStep = proposeCommit(runtime, sender, txId, intWriteIds);
+    planStep = ProposeCommit(runtime, sender, txId, intWriteIds);
     planCommit(runtime, sender, planStep, txId);
     const auto firstWritePlanStep = planStep;
 
@@ -706,7 +700,7 @@ void TestWriteRead(bool reboots, const TestTableDescription& table = {}, TString
     // commit 2 (init indexation): ins:0, cmt:0, idx:1
 
     ++txId;
-    planStep = proposeCommit(runtime, sender, txId, intWriteIds);
+    planStep = ProposeCommit(runtime, sender, txId, intWriteIds);
     planCommit(runtime, sender, planStep, txId);
 
     // write 3: ins:1, cmt:0, idx:1
@@ -765,7 +759,7 @@ void TestWriteRead(bool reboots, const TestTableDescription& table = {}, TString
     // commit 3: ins:0, cmt:1, idx:1
 
     ++txId;
-    planStep = proposeCommit(runtime, sender, txId, intWriteIds);
+    planStep = ProposeCommit(runtime, sender, txId, intWriteIds);
     planCommit(runtime, sender, planStep, txId);
 
     // write 4: ins:1, cmt:1, idx:1
@@ -796,7 +790,7 @@ void TestWriteRead(bool reboots, const TestTableDescription& table = {}, TString
     // commit 4: ins:0, cmt:2, idx:1 (with duplicates in PK)
 
     ++txId;
-    planStep = proposeCommit(runtime, sender, txId, intWriteIds);
+    planStep = ProposeCommit(runtime, sender, txId, intWriteIds);
     planCommit(runtime, sender, planStep, txId);
 
     // read 10
@@ -896,17 +890,10 @@ void TestCompactionInGranuleImpl(bool reboots, const TestTableDescription& table
     options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTablet::EvBoot));
     runtime.DispatchEvents(options);
 
-    auto proposeCommit = [&](TTestBasicRuntime& runtime, TActorId& sender, ui64 txId, const std::vector<ui64>& writeIds) {
-        auto result = ProposeCommit(runtime, sender, txId, writeIds);
-        if (reboots) {
-            RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
-        }
-        return result;
-    };
-
     auto planCommit = [&](TTestBasicRuntime& runtime, TActorId& sender, TPlanStep planStep, ui64 txId) {
         PlanCommit(runtime, sender, planStep, txId);
         if (reboots) {
+            // Pending locks break on restart; these read/compaction checks need committed data.
             RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
         }
     };
@@ -946,7 +933,7 @@ void TestCompactionInGranuleImpl(bool reboots, const TestTableDescription& table
             UNIT_ASSERT(WriteData(runtime, sender, writeId, tableId, data, ydbSchema, true, &ids));
         }
 
-        planStep = proposeCommit(runtime, sender, txId, ids);
+        planStep = ProposeCommit(runtime, sender, txId, ids);
         planCommit(runtime, sender, planStep, txId);
     }
     std::pair<ui64, ui64> smallWrites = { triggerPortionSize, pos };
@@ -959,7 +946,7 @@ void TestCompactionInGranuleImpl(bool reboots, const TestTableDescription& table
         std::vector<ui64> writeIds;
         UNIT_ASSERT(WriteData(runtime, sender, writeId, tableId, triggerData, ydbSchema, true, &writeIds));
 
-        planStep = proposeCommit(runtime, sender, txId, writeIds);
+        planStep = ProposeCommit(runtime, sender, txId, writeIds);
         planCommit(runtime, sender, planStep, txId);
     }
 
@@ -2920,6 +2907,49 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
             return TString(sb);
         }
     };
+
+    Y_UNIT_TEST(ForcedCompactionWaitsForMediatorTime) {
+        TForcedCompactionTest t("tiling++");
+        t.DisableBackground(TForcedCompactionTest::EBackground::Compaction);
+        t.WriteOverlappingBatches(2);
+        t.AlterSchema();
+        TBlockEvents<TEvMediatorTimecast::TEvSubscribeReadStepResult> coordinatorReplies(t.Runtime);
+        t.Reboot();
+        t.Runtime.WaitFor("blocked coordinator reply", [&] {
+            return !coordinatorReplies.empty();
+        }, TDuration::Seconds(10));
+
+        t.EnableBackground(TForcedCompactionTest::EBackground::Compaction);
+        t.SendCompact(1, true);
+        t.AssertNoReply("forced compaction waits for mediator time");
+        UNIT_ASSERT_VALUES_EQUAL(t.Controller->GetCompactionStartedCounter().Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(t.Controller->GetTTLStartedCounter().Val(), 0);
+
+        TBlockEvents<NColumnShard::TEvPrivate::TEvPeriodicWakeup> periodicWakeups(t.Runtime);
+        coordinatorReplies.Unblock();
+        t.Runtime.WaitFor("mediator readiness starts maintenance", [&] {
+            return t.Controller->GetCompactionStartedCounter().Val() || t.Controller->GetTTLStartedCounter().Val();
+        }, TDuration::Seconds(10));
+        periodicWakeups.Stop().Unblock();
+        UNIT_ASSERT_VALUES_EQUAL(t.WaitResult(), TForcedCompactionTest::TResult::OK);
+        t.AssertVersionsOnReply({ 2 });
+    }
+
+    Y_UNIT_TEST(ForcedCompactionWaitsForPortionsToLoad) {
+        TForcedCompactionTest t("tiling++");
+        t.DisableBackground(TForcedCompactionTest::EBackground::Compaction);
+        t.WriteOverlappingBatches(2);
+        t.Runtime.GetAppData().ColumnShardConfig.MutableDeferredPortionLoadingSettings()->SetEnabled(true);
+        t.Controller->SetPortionBatchesLimit(0);
+        t.Reboot();
+
+        t.SendCompact(1, false);
+        t.AssertNoReply("unloaded portions can still need compaction");
+
+        t.EnableBackground(TForcedCompactionTest::EBackground::Compaction);
+        t.Controller->SetPortionBatchesLimit(std::nullopt);
+        UNIT_ASSERT_VALUES_EQUAL(t.WaitResult(), TForcedCompactionTest::TResult::OK);
+    }
 
     Y_UNIT_TEST(ForcedCompactionColumnStoreRejected) {
         // Forced compaction (ALTER TABLE ... COMPACT) is not supported for tables that belong to a column

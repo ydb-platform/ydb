@@ -723,6 +723,12 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
             return nullptr;
         }
 
+        if (col.HasDefaultFromExpression() && col.GetDefaultFromExpression().GetExprTextVersion() != 1) {
+            errStr = TStringBuilder() << "Unsupported expression text version "
+                << col.GetDefaultFromExpression().GetExprTextVersion() << " for column '" << colName << "'";
+            return nullptr;
+        }
+
         if (col.HasDefaultFromExpression() && col.GetDefaultFromExpression().GetWritable()) {
             const auto& expression = col.GetDefaultFromExpression();
             if (!expression.GetStored()) {
@@ -804,7 +810,8 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
             }
 
             ui32 colId = colName2Id[colName];
-            const TTableInfo::TColumn& sourceColumn = source->Columns[colId];
+            const auto* originalColumn = source->Columns.FindPtr(colId);
+            const TTableInfo::TColumn& sourceColumn = originalColumn ? *originalColumn : alterData->Columns.at(colId);
 
             if (featureFlags.DisablePgCompatibility && sourceColumn.PType.GetTypeId() == NScheme::NTypeIds::Pg
                     && (col.HasDefaultFromSequence() || col.HasDefaultFromLiteral() || col.HasDefaultFromExpression())) {
@@ -885,8 +892,7 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                 }
             }
 
-            TTableInfo::TColumn& column = alterData->Columns[colId];
-            column = sourceColumn;
+            TTableInfo::TColumn& column = alterData->Columns.try_emplace(colId, sourceColumn).first->second;
 
             if (isChangeNotNullConstraint) {
                 column.NotNull = col.GetNotNull();
@@ -916,8 +922,7 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                     break;
                 }
                 case NKikimrSchemeOp::TColumnDescription::kDefaultFromExpression: {
-                    column.DefaultKind = ETableColumnDefaultKind::FromExpression;
-                    column.DefaultValue = col.GetDefaultFromExpression().SerializeAsString();
+                    column.SetDefaultExpression(col.GetDefaultFromExpression());
                     break;
                 }
                 default: break;
@@ -1005,8 +1010,7 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                 column.DefaultKind = ETableColumnDefaultKind::FromLiteral;
                 column.DefaultValue = col.GetDefaultFromLiteral().SerializeAsString();
             } else if (col.HasDefaultFromExpression()) {
-                column.DefaultKind = ETableColumnDefaultKind::FromExpression;
-                column.DefaultValue = col.GetDefaultFromExpression().SerializeAsString();
+                column.SetDefaultExpression(col.GetDefaultFromExpression());
             }
         }
     }
@@ -1066,6 +1070,32 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
 
             alterData->Columns[colId] = colIt->second;
             alterData->Columns[colId].DeleteVersion = alterData->AlterVersion;
+        }
+
+        THashSet<TStringBuf> sequenceDefaultColumns;
+        for (const auto& column : op.GetColumns()) {
+            if (column.HasDefaultFromSequence()) {
+                sequenceDefaultColumns.insert(column.GetName());
+            }
+        }
+
+        if (!sequenceDefaultColumns.empty()) {
+            for (const auto& [id, column] : source->Columns) {
+                NKikimrSchemeOp::TDefaultExpressionColumnDescription expression;
+                if (column.IsDropped() || !column.TryGetDefaultExpression(expression) || expression.GetWritable()) {
+                    continue;
+                }
+                if (const auto it = alterData->Columns.find(id); it != alterData->Columns.end() && it->second.IsDropped()) {
+                    continue;
+                }
+                for (const auto& dependency : expression.GetDependencyColumnNames()) {
+                    if (sequenceDefaultColumns.contains(dependency)) {
+                        errStr = TStringBuilder() << "Cannot set sequence default for column '" << dependency
+                            << "': it is used by generated column '" << column.Name << "'";
+                        return nullptr;
+                    }
+                }
+            }
         }
     }
 

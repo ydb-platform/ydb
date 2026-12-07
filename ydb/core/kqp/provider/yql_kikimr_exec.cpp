@@ -1,4 +1,4 @@
-#include "generated_column.h"
+#include "generated_columns/generated_column_constraint.h"
 #include "yql_kikimr_provider_impl.h"
 
 #include <ydb/core/base/fulltext.h>
@@ -2128,6 +2128,7 @@ public:
                                     add_column->SetDefaultKind(NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_EXPRESSION);
                                     auto& generated = *add_column->MutableDefaultFromExpression();
                                     generated.SetExprText(TString(value.Expression()));
+                                    generated.SetExprTextVersion(TDefaultExpressionColumnInfo::CurrentExprTextVersion);
                                     generated.SetStored(false);
                                     generated.SetWritable(false);
                                     for (const auto& dependency : value.Dependencies()) {
@@ -2441,6 +2442,7 @@ public:
                                     alter_columns->SetDefaultKind(NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_EXPRESSION);
                                     auto* expression = alter_columns->MutableDefaultFromExpression();
                                     expression->SetExprText(TString(setDefault.SqlText().Cast().Value()));
+                                    expression->SetExprTextVersion(TDefaultExpressionColumnInfo::CurrentExprTextVersion);
                                     expression->SetStored(true);
                                     expression->SetWritable(true);
                                 } else {

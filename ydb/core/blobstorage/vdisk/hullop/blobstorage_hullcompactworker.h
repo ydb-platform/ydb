@@ -239,8 +239,7 @@ namespace NKikimr {
         TKey Key; // current key
         std::optional<TKey> PreviousKey; // previous key (nullopt for the first iteration)
 
-        TLevelIndexSnapshot *LevelSnap = nullptr;
-        std::optional<typename TLevelIndexSnapshot::TForwardIterator> LevelSnapIt;
+        typename TLevelIndexSnapshot::TForwardIterator* LevelSnapIt = nullptr;
 
     public:
         struct TStatistics {
@@ -358,10 +357,10 @@ namespace NKikimr {
         }
 
         void Prepare(THandoffMapPtr hmp, TIntrusivePtr<TBarriersSnapshot::TBarriersEssence> barriers,
-                TLevelIndexSnapshot *levelSnap) {
+                typename TLevelIndexSnapshot::TForwardIterator* levelSnapIt) {
             Hmp = std::move(hmp);
             Barriers = std::move(barriers);
-            LevelSnap = levelSnap;
+            LevelSnapIt = levelSnapIt;
             State = EState::GetNextItem;
         }
 
@@ -686,8 +685,7 @@ namespace NKikimr {
             NGc::TKeepStatus keep(true);
 
             if constexpr (LogoBlobs) {
-                if (!LevelSnapIt) {
-                    LevelSnapIt.emplace(HullCtx, LevelSnap);
+                if (!PreviousKey) {
                     LevelSnapIt->Seek(Key);
                 } else {
                     for (ui32 i = 0; i < 6 && LevelSnapIt->Valid() && LevelSnapIt->GetCurKey() < Key; ++i) {

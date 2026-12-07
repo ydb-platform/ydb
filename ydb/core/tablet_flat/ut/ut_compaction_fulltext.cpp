@@ -688,6 +688,30 @@ Y_UNIT_TEST_SUITE(TFulltextCompaction) {
         UNIT_ASSERT_VALUES_EQUAL(DocumentBalance(ReadFulltextRows(removeResult), 10), -2);
     }
 
+    Y_UNIT_TEST(NonFinalAbortPreservesResetPostings) {
+        auto lay = MakeFulltextLayout();
+        for (bool added : {true, false}) {
+            auto part = NTest::TPartCook(lay, { false, 4096 })
+                .Ver({100, 1}).AddOpN(ERowOp::Reset, TString("hello"), 10_u64, 10_u64, added, MakeSegment({7, 10}))
+                .Ver({100, 1}).AddN(TString("hello"), 20_u64, 10_u64, added, MakeSegment({10}))
+                .Finish();
+
+            // Doc 7 fills an output segment before the two copies of doc 10 force replay.
+            auto result = TFulltextCompaction(false /* non-final */, 1 /* maxSegment */).Do(part, {100, 1});
+            auto rows = ReadFulltextRows(result);
+
+            UNIT_ASSERT_VALUES_EQUAL(rows.size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(rows[0].Gen, 10);
+            UNIT_ASSERT_VALUES_EQUAL(rows[0].RowOp, ERowOp::Reset);
+            UNIT_ASSERT_VALUES_EQUAL(rows[0].Added, added);
+            UNIT_ASSERT(rows[0].DocIds == (TVector<ui64>{7, 10}));
+            UNIT_ASSERT_VALUES_EQUAL(rows[1].Gen, 20);
+            UNIT_ASSERT_VALUES_EQUAL(rows[1].RowOp, ERowOp::Upsert);
+            UNIT_ASSERT_VALUES_EQUAL(rows[1].Added, added);
+            UNIT_ASSERT(rows[1].DocIds == (TVector<ui64>{10}));
+        }
+    }
+
     Y_UNIT_TEST(NonFinalAbortDoesNotLeakPrefetchedPosting) {
         auto lay = MakeFulltextLayout();
 

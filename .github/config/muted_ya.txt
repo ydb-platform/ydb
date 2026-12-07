@@ -130,6 +130,7 @@ ydb/tests/functional/bridge test_state_storage_selfheal_piles.py.TestBridgeState
 ydb/tests/functional/bridge test_three_piles.py.TestBridgeThreePiles.test_takedown_and_rejoin[r2]
 ydb/tests/functional/bridge test_three_piles.py.TestBridgeThreePiles.test_takedown_and_rejoin[r3]
 ydb/tests/functional/dstool test_canonical_requests.py.Test.test_group_take_snapshot
+ydb/tests/functional/hive py3test.[*/*] chunk
 ydb/tests/functional/hive test_create_tablets.py.TestHive.test_when_create_tablets_then_can_lookup_them
 ydb/tests/functional/hive test_create_tablets.py.TestHiveBlock82.test_when_create_tablets_then_can_lookup_them
 ydb/tests/functional/hive test_drain.py.TestHiveBlock82.test_drain_on_stop

@@ -2675,6 +2675,57 @@ Y_UNIT_TEST_SUITE_F(BackupPathTest, TBackupPathTestFixture) {
         ExplicitDuplicatedItemsImpl<NExport::TExportToS3Settings, TS3BackupTestFixture>(*this, IsOlap);
     }
 
+    Y_UNIT_TEST(EquivalentSourcePathsWithSameDestinationExportOneItem) {
+        Server().GetRuntime()->GetAppData().FeatureFlags.SetEnableRelativePaths(true);
+        auto settings = MakeExportSettings("RecursiveFolderProcessing", "Prefix");
+        settings
+            .AppendItem({.Src = "Table0", .Dst = "Selected"})
+            .AppendItem({.Src = "./Table0", .Dst = "Selected"})
+            .AppendItem({.Src = "/Root/RecursiveFolderProcessing/Table0", .Dst = "Selected"});
+
+        NExport::TExportClient client(YdbDriver(), TCommonClientSettings().Database("Root"));
+        const auto result = client.ExportToS3(settings).GetValueSync();
+        WaitOpSuccess(result);
+
+        const auto operation = YdbOperationClient().Get<NExport::TExportToS3Response>(result.Id()).GetValueSync();
+        UNIT_ASSERT_C(operation.Status().IsSuccess(), operation.Status().GetIssues().ToString());
+        const auto& items = operation.Metadata().Settings.Item_;
+        UNIT_ASSERT_VALUES_EQUAL(items.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(items[0].Src, "/Root/RecursiveFolderProcessing/Table0");
+        UNIT_ASSERT_VALUES_EQUAL(items[0].Dst, "Prefix/Selected");
+    }
+
+    Y_UNIT_TEST(EquivalentSourcePathsWithDifferentDestinationsAreRejected) {
+        Server().GetRuntime()->GetAppData().FeatureFlags.SetEnableRelativePaths(true);
+        auto settings = MakeExportSettings("RecursiveFolderProcessing", "Prefix");
+        settings
+            .AppendItem({.Src = "Table0", .Dst = "Selected"})
+            .AppendItem({.Src = "/Root/RecursiveFolderProcessing/Table0", .Dst = "Other"});
+
+        const auto result = YdbExportClient().ExportToS3(settings).GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.Status().GetStatus(), EStatus::BAD_REQUEST, result.Status().GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.Status().GetIssues().ToString(), "Duplicate export item source path");
+    }
+
+    Y_UNIT_TEST(ExcludedEquivalentSourcePathsStayExcluded) {
+        Server().GetRuntime()->GetAppData().FeatureFlags.SetEnableRelativePaths(true);
+        auto settings = MakeExportSettings("RecursiveFolderProcessing", "Prefix");
+        settings
+            .AppendExcludeRegexp("^Table0$")
+            .AppendItem({.Src = "Table0", .Dst = "Excluded"})
+            .AppendItem({.Src = "/Root/RecursiveFolderProcessing/Table0", .Dst = "OtherExcluded"})
+            .AppendItem({.Src = "dir1/Table1", .Dst = "Selected"});
+
+        const auto result = YdbExportClient().ExportToS3(settings).GetValueSync();
+        WaitOpSuccess(result);
+
+        const auto operation = YdbOperationClient().Get<NExport::TExportToS3Response>(result.Id()).GetValueSync();
+        UNIT_ASSERT_C(operation.Status().IsSuccess(), operation.Status().GetIssues().ToString());
+        const auto& items = operation.Metadata().Settings.Item_;
+        UNIT_ASSERT_VALUES_EQUAL(items.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(items[0].Src, "/Root/RecursiveFolderProcessing/dir1/Table1");
+    }
+
     Y_UNIT_TEST_TWIN(ExportUnexistingExplicitPath, IsOlap) {
         ExportUnexistingExplicitPathImpl<NExport::TExportToS3Settings, TS3BackupTestFixture>(*this, IsOlap);
     }

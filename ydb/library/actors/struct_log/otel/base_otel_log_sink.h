@@ -85,7 +85,6 @@ protected:
         *kv->mutable_value() = CreateAnyValue(std::forward<TValue>(val));
     }
     static otel_logs_v1::SeverityNumber GetOtelSeverity(NActors::NLog::EPrio priority);
-    static const char* GetOtelSeverityText(NActors::NLog::EPrio priority);
     TString GetComponentName(NActors::NLog::EComponent component) const;
 
     void FillLogRecord(otel_logs_v1::LogRecord& record, const TLogMessage& message);
@@ -103,8 +102,6 @@ protected:
 
 private:
     static ui64 GetLogRecordsCount(const otel_collector_logs_v1::ExportLogsServiceRequest& request);
-    static std::vector<otel_collector_logs_v1::ExportLogsServiceRequest> SplitExportLogsServiceRequest(
-        const otel_collector_logs_v1::ExportLogsServiceRequest& request);
 
     void FillLogRequest(
         const std::vector<TLogMessage>& messages,
@@ -144,14 +141,9 @@ private:
     // Active requests
     struct TRequest {
         ui64 Id{0};
-        enum class TState {
-            Sent,
-            Pending,
-        };
-        TState State{TState::Sent};
         grpc::ClientContext Context;
         unsigned RequestNum{0};
-        std::vector<otel_collector_logs_v1::ExportLogsServiceRequest> Requests;
+        otel_collector_logs_v1::ExportLogsServiceRequest Request;
         otel_collector_logs_v1::ExportLogsServiceResponse Response;
         TLockedSharedPtr<grpc::Alarm> RetryAlarm;
         std::optional<TDuration> LastRetryBackoff;
@@ -171,19 +163,10 @@ private:
 
     bool IsAlive() const;
     void SendLogRequest(TRequestSPtr request);
-    enum class TRetryReason {
-        PartialSuccess,
-        DeadlineExceeded,
-        Unavailable,
-        Error
-    };
-    void ScheduleRetryRequest(TRequestSPtr request, TRetryReason reason);
+    void ScheduleRetryRequest(TRequestSPtr request);
     void RetryRequest(TRequestSPtr request, bool alarmExpired);
     void RemoveActiveRequest(ui64 requestId);
-    void AdvanceToNextExportRequest(TRequestSPtr request);
-    void SplitCurrentExportRequest(TRequestSPtr request, ui64 partSize);
-    void ResetExportAttempt(TRequestSPtr request);
-    bool CheckRetryCount(TRequestSPtr request, bool advanceToNextOnLimit = true);
+    bool CheckRetryCount(TRequestSPtr request);
     void ScheduleFlush();
     void ProcessLogResponse(TRequestSPtr request, const grpc::Status& status);
 

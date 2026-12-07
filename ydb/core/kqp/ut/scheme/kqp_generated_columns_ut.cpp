@@ -7739,6 +7739,42 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             )", "VIRTUAL GENERATED columns are disabled");
         }
 
+        Y_UNIT_TEST_QUAD(VirtualGeneratedColumnFeatureFlags, EnableVirtual, EnableAddVirtual) {
+            for (const bool enableStored : {false, true}) {
+                for (const bool enableAddStored : {false, true}) {
+                    auto appConfig = GeneratedColumnsAppConfig();
+                    auto& flags = *appConfig.MutableFeatureFlags();
+                    flags.SetEnableGeneratedVirtual(EnableVirtual);
+                    flags.SetEnableAddColumnGeneratedVirtual(EnableAddVirtual);
+                    flags.SetEnableGeneratedStored(enableStored);
+                    flags.SetEnableAddColumnGeneratedStored(enableAddStored);
+
+                    TTestFixture fixture(
+                        "CREATE TABLE TestTable (k Int32 NOT NULL, PRIMARY KEY (k));",
+                        "INSERT INTO TestTable (k) VALUES (10);", appConfig);
+
+                    const std::string create = "CREATE TABLE WithVirtual (k Int32 NOT NULL, v Int32 AS (k + 1), PRIMARY KEY (k));";
+                    if constexpr (EnableVirtual) {
+                        fixture.Exec(create);
+                        fixture.Exec("INSERT INTO WithVirtual (k) VALUES (20);");
+                        fixture.Check("SELECT v FROM WithVirtual;", "[[[21]]]");
+                    } else {
+                        fixture.Rejects(create, "VIRTUAL GENERATED columns are disabled");
+                    }
+
+                    const std::string alter = "ALTER TABLE TestTable ADD COLUMN v Int32 AS (k + 1);";
+                    if constexpr (EnableVirtual && EnableAddVirtual) {
+                        fixture.Exec(alter);
+                        fixture.Check("SELECT v FROM TestTable;", "[[[11]]]");
+                    } else {
+                        fixture.Rejects(alter, EnableAddVirtual
+                            ? "VIRTUAL GENERATED columns are disabled"
+                            : "EnableAddColumnGeneratedVirtual");
+                    }
+                }
+            }
+        }
+
         Y_UNIT_TEST(AlterAddVirtualColumnRequiresExistingDependencies) {
             TTestFixture fixture(
                 "CREATE TABLE TestTable (k Int32 NOT NULL, PRIMARY KEY (k));",

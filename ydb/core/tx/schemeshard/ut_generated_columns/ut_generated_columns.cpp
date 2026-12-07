@@ -1,6 +1,7 @@
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
+#include <ydb/core/tx/schemeshard/ut_helpers/helpers_flags_n.h>
 
 #include <util/string/printf.h>
 
@@ -936,31 +937,56 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), { NLs::PathNotExist });
     }
 
-    Y_UNIT_TEST(VirtualGeneratedColumnFeatureFlagDisabled) {
+    Y_UNIT_TEST_FLAGS_N(VirtualGeneratedColumnFeatureFlags, bool enableVirtual, bool enableAddVirtual, bool enableStored, bool enableAddStored) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
-        runtime.GetAppData().FeatureFlags.SetEnableGeneratedStored(true);
+        auto& flags = runtime.GetAppData().FeatureFlags;
+        flags.SetEnableGeneratedVirtual(enableVirtual);
+        flags.SetEnableAddColumnGeneratedVirtual(enableAddVirtual);
+        flags.SetEnableGeneratedStored(enableStored);
+        flags.SetEnableAddColumnGeneratedStored(enableAddStored);
+
+        const TString schema = R"(
+            Columns { Name: "key" Type: "Uint32" }
+            KeyColumnNames: ["key"]
+        )";
+        const TString virtualColumn = R"(
+            Columns {
+                Name: "v"
+                Type: "Uint32"
+                DefaultFromExpression {
+                    ExprText: "key + 1u"
+                    Stored: false
+                    DependencyColumnNames: ["key"]
+                }
+            }
+        )";
+        const TString create = R"(Name: "WithVirtual")" + schema + virtualColumn;
+        const TString tableName = R"(Name: "Table")";
+        const TString disabled = "VIRTUAL GENERATED columns are disabled";
 
         ui64 txId = 100;
+        if (enableVirtual) {
+            TestCreateTable(runtime, ++txId, "/MyRoot", create);
+            env.TestWaitNotification(runtime, txId);
+            CheckGeneratedColumn(DescribePath(runtime, "/MyRoot/WithVirtual"), "v", "key + 1u", false, {"key"});
+        } else {
+            TestCreateTable(runtime, ++txId, "/MyRoot", create, {{NKikimrScheme::StatusSchemeError, disabled}});
+            TestDescribeResult(DescribePath(runtime, "/MyRoot/WithVirtual"), {NLs::PathNotExist});
+        }
 
-        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
-              Name: "Table"
-              Columns { Name: "key" Type: "Uint32" }
-              Columns { Name: "a"   Type: "Int32"  }
-              Columns {
-                  Name: "sum"
-                  Type: "Int32"
-                  DefaultFromExpression {
-                      ExprText: "a + 1"
-                      Stored: false
-                      DependencyColumnNames: ["a"]
-                  }
-              }
-              KeyColumnNames: ["key"]
-        )",
-            { { NKikimrScheme::StatusSchemeError, "VIRTUAL GENERATED columns are disabled" } });
-
-        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), { NLs::PathNotExist });
+        TestCreateTable(runtime, ++txId, "/MyRoot", tableName + schema);
+        env.TestWaitNotification(runtime, txId);
+        const TString alter = tableName + virtualColumn;
+        if (enableVirtual && enableAddVirtual) {
+            TestAlterTable(runtime, ++txId, "/MyRoot", alter);
+            env.TestWaitNotification(runtime, txId);
+            CheckGeneratedColumn(DescribePath(runtime, "/MyRoot/Table"), "v", "key + 1u", false, {"key"});
+        } else {
+            const TString error = enableVirtual ? "EnableAddColumnGeneratedVirtual" : disabled;
+            TestAlterTable(runtime, ++txId, "/MyRoot", alter, {{NKikimrScheme::StatusInvalidParameter, error}});
+            UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "v"));
+        }
     }
 
     Y_UNIT_TEST(AlterAddVirtualColumnRequiresExistingDependencies) {

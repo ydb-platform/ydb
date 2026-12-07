@@ -2259,6 +2259,7 @@ public:
 
     void SnapshotComplete(TIntrusivePtr<NTabletFlatExecutor::TTableSnapshotContext> snapContext, const TActorContext &ctx) override;
     void CompactionComplete(ui32 tableId, const TActorContext &ctx) override;
+    std::shared_ptr<NTable::TTierKeyMovement> GetTierKeyMovementCounters(ui32 tableId) override;
     void CompletedLoansChanged(const TActorContext &ctx) override;
     void VacuumComplete(ui64 vacuumGeneration, const TActorContext &ctx) override;
 

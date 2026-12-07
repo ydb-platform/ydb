@@ -890,6 +890,10 @@ TDuration TDataShard::GetStatsReportInterval(const TAppData& appData) const {
 }
 
 void TDataShard::FillTierStats(const TUserTable& table, NKikimrTableStats::TTableStats& report) const {
+    if (const auto& movement = table.Stats.TierKeyMovement) {
+        report.SetTierCompactionKeysMoved(movement->Moved);
+        report.SetTierCompactionKeysStayed(movement->Stayed);
+    }
     if (!AnyOf(table.Families, [](const auto& family) { return family.second.IsNamedTier; })) {
         return;
     }

@@ -50,6 +50,8 @@ void TSchemeShard::UpdateTableTierCounters(TPathId pathId, const TTableInfo& tab
         auto group = TierCountersActor->GetSubgroup("path_id", id)
             ->GetSubgroup("tier_database", PathToString(PathsById.at(ResolvePathIdForDomain(path))))
             ->GetSubgroup("table", PathToString(path));
+        counters.KeysMoved = group->GetCounter("TierCompactionKeysMoved", true);
+        counters.KeysStayed = group->GetCounter("TierCompactionKeysStayed", true);
         auto addTier = [&](ui32 tierId, const TString& name) {
             auto tier = group->GetSubgroup("tier", name);
             counters.Tiers[tierId] = {tier->GetCounter("TierDataSizeBytes"), tier->GetCounter("TierRowCount")};
@@ -62,6 +64,8 @@ void TSchemeShard::UpdateTableTierCounters(TPathId pathId, const TTableInfo& tab
         counters.AlterVersion = table.AlterVersion;
     }
 
+    counters.KeysMoved->Set(stats.Aggregated.TierKeyMovement.Moved);
+    counters.KeysStayed->Set(stats.Aggregated.TierKeyMovement.Stayed);
     for (const auto& [id, gauges] : counters.Tiers) {
         const auto* tier = stats.Aggregated.TierStats.FindPtr(id);
         gauges.DataSize->Set(tier ? tier->DataSize : 0);
@@ -263,6 +267,7 @@ TPartitionStats TTxStoreTableStats::PrepareStats(const T& rec,
     newStats.ByKeyFilterSize = tableStats.GetByKeyFilterSize();
     newStats.SmallBlobsVolumeBytes = tableStats.GetSmallBlobsVolumeBytes();
     newStats.SmallBlobsCount = tableStats.GetSmallBlobsCount();
+    newStats.TierKeyMovement = {tableStats.GetTierCompactionKeysMoved(), tableStats.GetTierCompactionKeysStayed()};
     newStats.LastAccessTime = TInstant::MilliSeconds(tableStats.GetLastAccessTime());
     newStats.LastUpdateTime = TInstant::MilliSeconds(tableStats.GetLastUpdateTime());
 

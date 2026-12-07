@@ -421,6 +421,41 @@ Y_UNIT_TEST_SUITE(TTxDataShardTestInit) {
         UNIT_ASSERT(combinedHot->GetDataSize() > hot->GetDataSize());
     }
 
+    Y_UNIT_TEST(ReportsKeysMovedAndStayedAfterTierCompaction) {
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        settings.AppConfig->MutableDataShardConfig()->SetStatsReportIntervalSeconds(1);
+        auto server = MakeIntrusive<Tests::TServer>(settings);
+        auto& runtime = *server->GetRuntime();
+        runtime.UpdateCurrentTime(TInstant::Days(3));
+        const auto sender = runtime.AllocateEdgeActor();
+        const TTieringTestTable table(server, sender);
+
+        auto& flags = runtime.GetAppData().FeatureFlags;
+        flags.SetEnableDataTiering(false);
+        const auto now = runtime.GetCurrentTime();
+        ExecSQL(server, sender, TStringBuilder() << "UPSERT INTO `/Root/tiered` (key, value) VALUES (1, "
+            << (now - TDuration::Days(2)).Seconds() << "), (2, " << now.Seconds() << ")");
+        flags.SetEnableDataTiering(true);
+        auto compact = MakeHolder<TEvDataShard::TEvCompactTable>(table.Id.PathId);
+        compact->Record.SetCompactSinglePartedShards(true);
+        runtime.SendToPipe(table.Shard, sender, compact.Release(), 0, GetPipeConfigWithRetries());
+        const auto done = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvCompactTableResult>(sender);
+        UNIT_ASSERT_VALUES_EQUAL(done->Get()->Record.GetStatus(), NKikimrTxDataShard::TEvCompactTableResult::OK);
+        flags.SetEnableDataTiering(false);
+
+        const auto report = WaitTableStats(runtime, table.Shard, [](const auto& stats) {
+            return stats.GetTierCompactionKeysMoved() || stats.GetTierCompactionKeysStayed();
+        });
+        UNIT_ASSERT_VALUES_EQUAL(report.GetTableStats().GetTierCompactionKeysMoved(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(report.GetTableStats().GetTierCompactionKeysStayed(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(report.GetTableStats().TierStatsSize(), 2);
+        for (const auto& tier : report.GetTableStats().GetTierStats()) {
+            UNIT_ASSERT_VALUES_EQUAL(tier.GetRowCount(), 1);
+        }
+    }
+
     Y_UNIT_TEST(RejectsInvalidTieringAltersBeforePrepare) {
         TPortManager pm;
         TServerSettings settings(pm.GetPort(2134));

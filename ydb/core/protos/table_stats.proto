@@ -96,4 +96,7 @@ message TTableStats {
     optional uint64 CPUWithoutKeys = 44;
 
     repeated TTierStats TierStats = 45;
+    // Cumulative physical key counts from published tier-aware compactions in this DataShard generation.
+    optional uint64 TierCompactionKeysMoved = 46;
+    optional uint64 TierCompactionKeysStayed = 47;
 }

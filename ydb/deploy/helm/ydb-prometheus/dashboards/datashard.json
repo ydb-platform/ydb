@@ -2880,6 +2880,45 @@
           "description": "Physical primary-key entries in loaded on-disk parts. A key counts once per part, including a stored erase marker.",
           "title": "Row count by tier",
           "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$ds"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic-by-name"
+              },
+              "min": 0,
+              "decimals": 0,
+              "unit": "suffix: keys"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 5,
+            "w": 24,
+            "x": 0,
+            "y": 25
+          },
+          "id": 67,
+          "targets": [
+            {
+              "expr": "sum by (table) (max by (table, path_id, schemeshard_actor) (increase(tablets_TierCompactionKeysMoved{tier_database=\"$database\"}[24h])))",
+              "legendFormat": "{{table}} / moved to another tier",
+              "refId": "A"
+            },
+            {
+              "expr": "sum by (table) (max by (table, path_id, schemeshard_actor) (increase(tablets_TierCompactionKeysStayed{tier_database=\"$database\"}[24h])))",
+              "legendFormat": "{{table}} / stayed in the same tier",
+              "refId": "B"
+            }
+          ],
+          "description": "Estimated number of primary keys written by published tier-aware compactions during the preceding 24 hours, grouped by table and whether the key changed tiers.",
+          "title": "Key movement by tier-aware compaction over 24 hours",
+          "type": "timeseries"
         }
       ],
       "title": "Compactions",

@@ -309,6 +309,8 @@ public:
             ::NMonitoring::TDynamicCounters::TCounterPtr RowCount;
         };
         THashMap<ui32, TGauges> Tiers;
+        ::NMonitoring::TDynamicCounters::TCounterPtr KeysMoved;
+        ::NMonitoring::TDynamicCounters::TCounterPtr KeysStayed;
         ui64 AlterVersion = 0;
     };
     THashMap<TPathId, TTableTierCounters> TableTierCounters;

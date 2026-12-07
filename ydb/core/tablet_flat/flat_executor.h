@@ -508,6 +508,11 @@ class TExecutor
     mutable bool HadRejectProbabilityByOverload = false;
 
     THashMap<ui32, TIntrusivePtr<TBarrier>> InFlyCompactionGcBarriers;
+    struct TPendingTierKeyMovement {
+        std::shared_ptr<NTable::TTierKeyMovement> Counters;
+        NTable::TTierKeyMovement Keys;
+    };
+    THashMap<ui32, TPendingTierKeyMovement> TierKeyMovementByCommitStep;
     THashMap<ui32, TIntrusivePtr<TBarrier>> DirectWriteBarriers;
     TDeque<THolder<TEvTablet::TFUpdateBody>> PostponedFollowerUpdates;
     THashMap<ui32, TVector<TIntrusivePtr<TBarrier>>> InFlySnapCollectionBarriers;

@@ -3753,9 +3753,11 @@ void TExecutor::Handle(TEvTablet::TEvCommitResult::TPtr &ev, const TActorContext
             auto it = InFlyCompactionGcBarriers.find(step);
             Y_ENSURE(it != InFlyCompactionGcBarriers.end());
             // just check, real barrier release on follower gc ack
+            if (auto movement = TierKeyMovementByCommitStep.find(step); movement != TierKeyMovementByCommitStep.end()) {
+                *movement->second.Counters += movement->second.Keys;
+                TierKeyMovementByCommitStep.erase(movement);
+            }
         }
-
-        // any action on snapshot commit?
         break;
     case ECommit::Misc:
         break;
@@ -4365,6 +4367,11 @@ void TExecutor::Handle(NOps::TEvResult *ops, TProdCompact *msg, bool cancelled) 
     commit->FollowerAux = NPageCollection::TSlicer::Lz4()->Encode(aux.SerializeAsString());
 
     Y_ENSURE(InFlyCompactionGcBarriers.emplace(commit->Step, ops->Barrier).second);
+    if (msg->TierKeyMovement.Moved || msg->TierKeyMovement.Stayed) {
+        if (auto counters = Owner->GetTierKeyMovementCounters(tableId)) {
+            TierKeyMovementByCommitStep.emplace(commit->Step, TPendingTierKeyMovement{std::move(counters), msg->TierKeyMovement});
+        }
+    }
 
     VacuumLogic->OnCompleteCompaction(tableId, CompactionLogic->GetFinishedCompactionInfo(tableId));
 

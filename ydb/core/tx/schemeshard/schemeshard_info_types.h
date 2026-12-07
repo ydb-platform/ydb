@@ -463,6 +463,7 @@ struct TPartitionStats {
     };
     THashMap<TString, TStoragePoolStats> StoragePoolsStats;
     NTable::TTierStats TierStats;
+    NTable::TTierKeyMovement TierKeyMovement;
 
     TInstant LastAccessTime;
     TInstant LastUpdateTime;

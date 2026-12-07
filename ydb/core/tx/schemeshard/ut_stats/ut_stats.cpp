@@ -250,6 +250,8 @@ Y_UNIT_TEST_SUITE(TSchemeshardStatsBatchingTest) {
             auto* stats = event->Record.MutableTableStats();
             stats->SetDataSize(bytes);
             stats->SetRowCount(rows);
+            stats->SetTierCompactionKeysMoved(3 * round);
+            stats->SetTierCompactionKeysStayed(5 * round);
             auto* tier = stats->AddTierStats();
             tier->SetTierId(7);
             tier->SetDataSize(bytes);
@@ -286,6 +288,12 @@ Y_UNIT_TEST_SUITE(TSchemeshardStatsBatchingTest) {
         waitGauges(900, 14);
         report(shards[0], 2, 50, 1);
         waitGauges(750, 12);
+        auto tableCounters = findTable();
+        auto moved = tableCounters->FindCounter("TierCompactionKeysMoved");
+        auto stayed = tableCounters->FindCounter("TierCompactionKeysStayed");
+        UNIT_ASSERT(moved && moved->ForDerivative() && stayed && stayed->ForDerivative());
+        UNIT_ASSERT_VALUES_EQUAL(moved->Val(), 9);
+        UNIT_ASSERT_VALUES_EQUAL(stayed->Val(), 15);
 
         GracefulRestartTablet(runtime, owner, sender);
         report(shards[0], 3, 60, 2);
@@ -295,6 +303,9 @@ Y_UNIT_TEST_SUITE(TSchemeshardStatsBatchingTest) {
         UNIT_ASSERT(!findTable());
         report(shards[1], 2, 710, 12);
         waitGauges(770, 14);
+        tableCounters = findTable();
+        UNIT_ASSERT_VALUES_EQUAL(tableCounters->FindCounter("TierCompactionKeysMoved")->Val(), 15);
+        UNIT_ASSERT_VALUES_EQUAL(tableCounters->FindCounter("TierCompactionKeysStayed")->Val(), 25);
 
         TestDropTable(runtime, ++txId, "/MyRoot", "Tiered");
         env.TestWaitNotification(runtime, txId);

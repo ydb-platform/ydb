@@ -2653,6 +2653,7 @@ void TTableInfo::CopyPartitioning(TVector<TTableShardInfo>&& newPartitioning) {
     Stats.PartitionStats.clear();
     Stats.ShardsWithTierStats = 0;
     Stats.Aggregated.TierStats.clear();
+    Stats.Aggregated.TierKeyMovement = {};
     Stats.UpdatedStats.clear();
     // New physical shard IDs: any history copied from the source table is keyed by stale
     // shard idxs and must be dropped to keep PartitionSplitMergeStates keys subset of PartitionStats keys.
@@ -3136,6 +3137,7 @@ bool TTableAggregatedStats::UpdateShardStats(TDiskSpaceUsageDelta* diskSpaceUsag
         oldStats.RowReads = 0;
         oldStats.RangeReads = 0;
         oldStats.RangeReadRows = 0;
+        oldStats.TierKeyMovement = {};
     }
 
     // disk space related stuff
@@ -3210,6 +3212,8 @@ bool TTableAggregatedStats::UpdateShardStats(TDiskSpaceUsageDelta* diskSpaceUsag
     Aggregated.RowReads += (newStats.RowReads - oldStats.RowReads);
     Aggregated.RangeReads += (newStats.RangeReads - oldStats.RangeReads);
     Aggregated.RangeReadRows += (newStats.RangeReadRows - oldStats.RangeReadRows);
+    Aggregated.TierKeyMovement.Moved += newStats.TierKeyMovement.Moved - oldStats.TierKeyMovement.Moved;
+    Aggregated.TierKeyMovement.Stayed += newStats.TierKeyMovement.Stayed - oldStats.TierKeyMovement.Stayed;
 
     i64 cpuUsageDelta = newStats.GetCurrentRawCpuUsage() - oldStats.GetCurrentRawCpuUsage();
     i64 prevCpuUsage = Aggregated.GetCurrentRawCpuUsage();

@@ -70,6 +70,17 @@ namespace NTable {
 
     using TTierStats = THashMap<ui32, TTierStorageStats>;
 
+    struct TTierKeyMovement {
+        ui64 Moved = 0;
+        ui64 Stayed = 0;
+
+        TTierKeyMovement& operator+=(const TTierKeyMovement& other) noexcept {
+            Moved += other.Moved;
+            Stayed += other.Stayed;
+            return *this;
+        }
+    };
+
     struct TTableRuntimeStats {
         ui64 OpenTxCount = 0;
         ui64 TxsWithDataCount = 0;

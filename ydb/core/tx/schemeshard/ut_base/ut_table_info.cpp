@@ -568,11 +568,13 @@ Y_UNIT_TEST(UpdateShardStats_TierStats) {
 
     TPartitionStats first;
     first.SeqNo = {1, 1};
+    first.TierKeyMovement = {.Moved = 4, .Stayed = 2};
     first.TierStats[0] = {.DataSize = 100, .RowCount = 3};
     first.TierStats[42] = {.DataSize = 200, .RowCount = 5};
     UNIT_ASSERT(report(shardA, first));
     TPartitionStats second;
     second.SeqNo = {1, 1};
+    second.TierKeyMovement = {.Moved = 1, .Stayed = 6};
     second.TierStats[42] = {.DataSize = 80, .RowCount = 2};
     UNIT_ASSERT(report(shardB, second));
     checkTier(0, 100, 3);
@@ -580,6 +582,7 @@ Y_UNIT_TEST(UpdateShardStats_TierStats) {
 
     TPartitionStats replacement;
     replacement.SeqNo = {1, 2};
+    replacement.TierKeyMovement = {.Moved = 7, .Stayed = 2};
     replacement.TierStats[0] = {.DataSize = 230, .RowCount = 6};
     UNIT_ASSERT(report(shardA, replacement));
     UNIT_ASSERT(!report(shardA, first));
@@ -590,6 +593,14 @@ Y_UNIT_TEST(UpdateShardStats_TierStats) {
     UNIT_ASSERT(!report(shardB, replacement));
     checkTier(0, 230, 6);
     checkTier(42, 0, 0);
+    UNIT_ASSERT_VALUES_EQUAL(stats.Aggregated.TierKeyMovement.Moved, 8);
+    UNIT_ASSERT_VALUES_EQUAL(stats.Aggregated.TierKeyMovement.Stayed, 8);
+
+    replacement.SeqNo = {2, 1};
+    replacement.TierKeyMovement = {.Moved = 1, .Stayed = 3};
+    UNIT_ASSERT(report(shardA, replacement));
+    UNIT_ASSERT_VALUES_EQUAL(stats.Aggregated.TierKeyMovement.Moved, 9);
+    UNIT_ASSERT_VALUES_EQUAL(stats.Aggregated.TierKeyMovement.Stayed, 11);
 }
 
 Y_UNIT_TEST(UpdateShardStats_GenerationRollover) {

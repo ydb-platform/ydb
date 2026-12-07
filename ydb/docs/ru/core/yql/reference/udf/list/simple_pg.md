@@ -205,7 +205,7 @@ SimplePg::round(Double?,[Int32?]) -> Double?
 
 Округляет значение до заданного количества десятичных знаков. При равном расстоянии до двух ближайших значений выбирается значение дальше от нуля.
 Оригинальная [документация](https://www.postgresql.org/docs/16/functions-math.html).
-См. также [Math::Round](math.md), у которой другие правила округления: например, `SimplePg::round(-2.5)` возвращает `-3`, а `Math::Round(-2.5)` возвращает `-2`.
+См. также [Math::Round](math.md), у которой другие правила округления: при выключенной прагме `SimplePg` вызов `SimplePg::round(-2.5)` возвращает `-3`, а `Math::Round(-2.5)` возвращает `-2`. При включённой прагме оба вызова разрешаются в `SimplePg::round` и возвращают `-3`.
 
 ### Примеры
 
@@ -213,4 +213,11 @@ SimplePg::round(Double?,[Int32?]) -> Double?
 PRAGMA SimplePg;
 SELECT round(42.4382, 2); -- 42.44
 SELECT round(1234.56, -1); -- 1230
+```
+
+Сравнение с `Math::Round` при выключенной прагме:
+
+```yql
+PRAGMA SimplePg = "false";
+SELECT SimplePg::round(-2.5) AS pg_round, Math::Round(-2.5) AS math_round; -- -3, -2
 ```

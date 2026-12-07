@@ -183,11 +183,11 @@ Yson::ConvertToStringDict(Resource<'Yson2.Node'>{Flags:AutoMap}) -> Dict<String,
 
 These functions do not do implicit type casting by default, that is, the value in the argument must exactly match the function called.
 
-Since version 2025.05, it is recommended to use the [As*/TryAs*](#ysonas) functions to cast a Yson node to a specific primitive type, list or dictionary, and `Yson::ConvertTo` in other cases.
+Since version 2025.05, it is recommended to use the [As*/TryAs*](#ysonas) functions to check the exact type of a Yson node and extract its value. They do not convert between types or use `AutoConvert`: for example, `TryAsInt64` returns `NULL` for a `Double` node containing `5.5`, whereas `AsInt64` fails the query. If you need type conversion, use the corresponding `ConvertTo*` function with the required [options](#ysonoptions). Use `Yson::ConvertTo` to convert nested containers.
 
 {% endnote %}
 
-`Yson::ConvertTo` is a polymorphic function that converts the data type that is specified in the second argument and supports containers (lists, dictionaries, tuples, structures, and so on) into a Yson resource.
+`Yson::ConvertTo` is a polymorphic function that converts a Yson node to the data type specified in the second argument and supports nested containers (lists, dictionaries, tuples, structures, and so on).
 
 ### Example
 
@@ -237,7 +237,7 @@ The above functions are short notations for a typical use case: `Yson::YPath`: g
 
 {% note warning %}
 
-Since version 2025.05, it is recommended to use `Yson::Lookup` to retrieve a node by key and the [As*/TryAs*](#ysonas) function when further type refinement is needed.
+Since version 2025.05, it is recommended to use `Yson::Lookup` to retrieve a node by key and the [As*/TryAs*](#ysonas) functions to check its exact type. If you need automatic type conversion with `AutoConvert`, use the typed `Lookup*` functions with the required [options](#ysonoptions): `As*/TryAs*` do not replace this conversion.
 
 In most cases, instead of multiple `Yson::Lookup` functions, consider converting data using the `Yson::ConvertTo` function to a set of dictionaries, lists, and primitive types.
 
@@ -260,7 +260,7 @@ Lets you get a part of the resource based on the source resource and the part's 
 
 {% note warning %}
 
-Since version 2025.05, it is recommended to use `Yson::YPath` to retrieve a node by key and the [As*/TryAs*](#ysonas) function when further type refinement is required.
+Since version 2025.05, it is recommended to use `Yson::YPath` to retrieve a node by path and the [As*/TryAs*](#ysonas) functions to check its exact type. If you need automatic type conversion with `AutoConvert`, use the typed `YPath*` functions with the required [options](#ysonoptions): `As*/TryAs*` do not replace this conversion.
 
 In most cases, instead of multiple `Yson::YPath` functions, consider converting data using the `Yson::ConvertTo` function to a set of dictionaries, lists, and primitive types.
 

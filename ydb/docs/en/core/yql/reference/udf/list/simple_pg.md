@@ -205,7 +205,7 @@ Arguments:
 
 Rounds a value to the specified number of decimal places. Ties are rounded away from zero.
 Original [documentation](https://www.postgresql.org/docs/16/functions-math.html).
-See also [Math::Round](math.md), which uses different rounding semantics: for example, `SimplePg::round(-2.5)` returns `-3`, whereas `Math::Round(-2.5)` returns `-2`.
+See also [Math::Round](math.md), which uses different rounding semantics: with the `SimplePg` pragma disabled, `SimplePg::round(-2.5)` returns `-3`, whereas `Math::Round(-2.5)` returns `-2`. With the pragma enabled, both calls resolve to `SimplePg::round` and return `-3`.
 
 ### Examples
 
@@ -213,4 +213,11 @@ See also [Math::Round](math.md), which uses different rounding semantics: for ex
 PRAGMA SimplePg;
 SELECT round(42.4382, 2); -- 42.44
 SELECT round(1234.56, -1); -- 1230
+```
+
+Comparison with `Math::Round` with the pragma disabled:
+
+```yql
+PRAGMA SimplePg = "false";
+SELECT SimplePg::round(-2.5) AS pg_round, Math::Round(-2.5) AS math_round; -- -3, -2
 ```

@@ -12,6 +12,14 @@ The recommended way to install {{ ydb-short-name }} CLI is by using the [install
 
 #|
 || Version | Release date | Download | Changelog ||
+<<<<<<< HEAD
+=======
+|| v.2.36.0 | 26.11.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.36.0/linux/amd64/ydb) | [See list](../changelog-cli.md#2-36-0) ||
+|| v.2.35.0 | 30.10.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.35.0/linux/amd64/ydb) | [See list](../changelog-cli.md#2-35-0) ||
+|| v.2.34.0 | 18.10.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.34.0/linux/amd64/ydb) | [See list](../changelog-cli.md#2-34-0) ||
+|| v.2.33.0 | 23.06.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.33.0/linux/amd64/ydb) | [See list](../changelog-cli.md#2-33-0) ||
+|| v.2.32.0 | 22.06.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.32.0/linux/amd64/ydb) | [See list](../changelog-cli.md#2-32-0) ||
+>>>>>>> a406622c4dd (Add release notes for YDB CLI 2.36.0 (#61011))
 || v.2.31.0 | 20.04.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.31.0/linux/amd64/ydb) | [See list](../changelog-cli.md#2-31-0) ||
 || v.2.30.0 | 07.04.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.30.0/linux/amd64/ydb) | [See list](../changelog-cli.md#2-30-0) ||
 || v.2.29.0 | 11.02.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.29.0/linux/amd64/ydb) | [See list](../changelog-cli.md#2-29-0) ||
@@ -42,6 +50,14 @@ The recommended way to install {{ ydb-short-name }} CLI is by using the [install
 
 #|
 || Version | Release date | Download | Changelog ||
+<<<<<<< HEAD
+=======
+|| v.2.36.0 | 26.11.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.36.0/linux/arm64/ydb) | [See list](../changelog-cli.md#2-36-0) ||
+|| v.2.35.0 | 30.10.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.35.0/linux/arm64/ydb) | [See list](../changelog-cli.md#2-35-0) ||
+|| v.2.34.0 | 18.10.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.34.0/linux/arm64/ydb) | [See list](../changelog-cli.md#2-34-0) ||
+|| v.2.33.0 | 23.06.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.33.0/linux/arm64/ydb) | [See list](../changelog-cli.md#2-33-0) ||
+|| v.2.32.0 | 22.06.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.32.0/linux/arm64/ydb) | [See list](../changelog-cli.md#2-32-0) ||
+>>>>>>> a406622c4dd (Add release notes for YDB CLI 2.36.0 (#61011))
 || v.2.31.0 | 20.04.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.31.0/linux/arm64/ydb) | [See list](../changelog-cli.md#2-31-0) ||
 || v.2.30.0 | 07.04.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.30.0/linux/arm64/ydb) | [See list](../changelog-cli.md#2-30-0) ||
 || v.2.29.0 | 11.02.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.29.0/linux/arm64/ydb) | [See list](../changelog-cli.md#2-29-0) ||
@@ -70,6 +86,14 @@ Use the amd64 binary file if your Mac is based on an Intel processor.
 
 #|
 || Version | Release date | Download | Changelog ||
+<<<<<<< HEAD
+=======
+|| v.2.36.0 | 26.11.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.36.0/darwin/amd64/ydb) | [See list](../changelog-cli.md#2-36-0) ||
+|| v.2.35.0 | 30.10.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.35.0/darwin/amd64/ydb) | [See list](../changelog-cli.md#2-35-0) ||
+|| v.2.34.0 | 18.10.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.34.0/darwin/amd64/ydb) | [See list](../changelog-cli.md#2-34-0) ||
+|| v.2.33.0 | 23.06.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.33.0/darwin/amd64/ydb) | [See list](../changelog-cli.md#2-33-0) ||
+|| v.2.32.0 | 22.06.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.32.0/darwin/amd64/ydb) | [See list](../changelog-cli.md#2-32-0) ||
+>>>>>>> a406622c4dd (Add release notes for YDB CLI 2.36.0 (#61011))
 || v.2.31.0 | 20.04.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.31.0/darwin/amd64/ydb) | [See list](../changelog-cli.md#2-31-0) ||
 || v.2.30.0 | 07.04.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.30.0/darwin/amd64/ydb) | [See list](../changelog-cli.md#2-30-0) ||
 || v.2.29.0 | 11.02.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.29.0/darwin/amd64/ydb) | [See list](../changelog-cli.md#2-29-0) ||
@@ -102,6 +126,14 @@ Use the arm64 binary file if your Mac is based on an Apple Silicon processor (M1
 
 #|
 || Version | Release date | Download | Changelog ||
+<<<<<<< HEAD
+=======
+|| v.2.36.0 | 26.11.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.36.0/darwin/arm64/ydb) | [See list](../changelog-cli.md#2-36-0) ||
+|| v.2.35.0 | 30.10.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.35.0/darwin/arm64/ydb) | [See list](../changelog-cli.md#2-35-0) ||
+|| v.2.34.0 | 18.10.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.34.0/darwin/arm64/ydb) | [See list](../changelog-cli.md#2-34-0) ||
+|| v.2.33.0 | 23.06.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.33.0/darwin/arm64/ydb) | [See list](../changelog-cli.md#2-33-0) ||
+|| v.2.32.0 | 22.06.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.32.0/darwin/arm64/ydb) | [See list](../changelog-cli.md#2-32-0) ||
+>>>>>>> a406622c4dd (Add release notes for YDB CLI 2.36.0 (#61011))
 || v.2.31.0 | 20.04.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.31.0/darwin/arm64/ydb) | [See list](../changelog-cli.md#2-31-0) ||
 || v.2.30.0 | 07.04.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.30.0/darwin/arm64/ydb) | [See list](../changelog-cli.md#2-30-0) ||
 || v.2.29.0 | 11.02.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.29.0/darwin/arm64/ydb) | [See list](../changelog-cli.md#2-29-0) ||
@@ -132,6 +164,14 @@ Use the arm64 binary file if your Mac is based on an Apple Silicon processor (M1
 
 #|
 || Version | Release date | Download | Changelog ||
+<<<<<<< HEAD
+=======
+|| v.2.36.0 | 26.11.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.36.0/windows/amd64/ydb.exe) | [See list](../changelog-cli.md#2-36-0) ||
+|| v.2.35.0 | 30.10.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.35.0/windows/amd64/ydb.exe) | [See list](../changelog-cli.md#2-35-0) ||
+|| v.2.34.0 | 18.10.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.34.0/windows/amd64/ydb.exe) | [See list](../changelog-cli.md#2-34-0) ||
+|| v.2.33.0 | 23.06.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.33.0/windows/amd64/ydb.exe) | [See list](../changelog-cli.md#2-33-0) ||
+|| v.2.32.0 | 22.06.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.32.0/windows/amd64/ydb.exe) | [See list](../changelog-cli.md#2-32-0) ||
+>>>>>>> a406622c4dd (Add release notes for YDB CLI 2.36.0 (#61011))
 || v.2.31.0 | 20.04.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.31.0/windows/amd64/ydb.exe) | [See list](../changelog-cli.md#2-31-0) ||
 || v.2.30.0 | 07.04.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.30.0/windows/amd64/ydb.exe) | [See list](../changelog-cli.md#2-30-0) ||
 || v.2.29.0 | 11.02.2026 | [Binary file](https://storage.yandexcloud.net/yandexcloud-ydb/release/2.29.0/windows/amd64/ydb.exe) | [See list](../changelog-cli.md#2-29-0) ||

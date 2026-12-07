@@ -1,8 +1,8 @@
 # Metrics with OpenTelemetry
 
-{{ ydb-short-name }} SDK instruments Query Service operations with [OpenTelemetry](https://opentelemetry.io/) metrics, allowing you to observe the client state — operation duration and count, session pool state — from application code to gRPC calls to YDB. Metrics are exported via the standard OTLP protocol and are compatible with Prometheus, Grafana, VictoriaMetrics, and any other backend that supports OpenTelemetry.
+{{ ydb-short-name }} SDK instruments Query Service operations and [topic](../../../../concepts/datamodel/topic.md) clients with [OpenTelemetry](https://opentelemetry.io/) metrics, allowing you to observe the client state — operation duration and count, session pool state, message reads and writes to topics — from application code to gRPC calls to YDB. Metrics are exported via the standard OTLP protocol and are compatible with Prometheus, Grafana, VictoriaMetrics, and any other backend that supports OpenTelemetry.
 
-## List of metrics {#metrics-list}
+## List of table metrics {#metrics-list}
 
 ### Operation metrics {#operation-metrics}
 
@@ -29,7 +29,53 @@
 | `ydb.client.retry.duration` | Histogram | `s` | Total client-visible duration of a logical operation performed through a retry policy, including all attempts and backoff delays. |
 | `ydb.client.retry.attempts` | Histogram | `{attempt}` | Distribution of the number of attempts per logical operation. The value `1` means success on the first attempt. |
 
-## Attributes {#attributes}
+## List of topic metrics {#topic-metrics}
+
+Topic metrics describe the operation of topic clients inside the application: the reader (Reader) and the writer (Writer). They complement the [server-side topic metrics](../../../observability/metrics/index.md#topics): server metrics show the state of the topic and consumer lag, while client metrics show what is happening in the SDK of a specific application instance.
+
+### Reader metrics {#topic-reader-metrics}
+
+Metrics with the `topic` attribute are published separately for each topic being read. The remaining metrics describe the Reader as a whole and are published without the `topic` attribute.
+
+| Name | Type | Unit | `topic` | Description |
+| --- | --- | --- | --- | --- |
+| `ydb.topic.reader.received.messages` | Counter | `{message}` | Yes | Number of messages received by the SDK from the server. |
+| `ydb.topic.reader.received.bytes` | Counter | `By` | No | Volume of received `ReadResponse` responses in bytes. |
+| `ydb.topic.reader.delivered.messages` | Counter | `{message}` | Yes | Number of messages delivered by the SDK to the application code. |
+| `ydb.topic.reader.local_buffer.messages` | Gauge | `{message}` | No | Number of messages in the SDK buffer that have not yet been delivered to the application. |
+| `ydb.topic.reader.local_buffer.message_age.max` | Gauge | `s` | No | Age of the oldest message in the SDK buffer that has not yet been delivered to the application. Counted from the moment the message was received, before decompression. Equals `0` when the buffer is empty. |
+| `ydb.topic.reader.message.processing.duration` | Histogram | `s` | Yes | Time to prepare a message from receipt by the SDK until it is ready to be delivered to the application, including queues and decompression. |
+| `ydb.topic.reader.compression.duration` | Histogram | `s` | Yes | Decompression duration without waiting in queues. |
+| `ydb.topic.reader.credit_balance_bytes` | Gauge | `By` | No | Remaining volume of data that the server can send to the Reader without a new request from the SDK. |
+| `ydb.topic.reader.session.errors` | Counter | `{error}` | No | Number of read streaming session errors — with subsequent reconnection or with the Reader stopping permanently. |
+| `ydb.topic.reader.commit.queued` | Counter | `{message}` | Yes | Number of messages in commit requests accepted by the SDK. |
+| `ydb.topic.reader.commit.acknowledged` | Counter | `{message}` | Yes | Number of messages whose commit was confirmed by the server. |
+| `ydb.topic.reader.commit_offset.lag.max` | Gauge | `{message}` | Yes | Maximum across partitions gap between the requested and server-confirmed offset commit. |
+| `ydb.topic.reader.partition_session.count` | Gauge | `{session}` | Yes | Current number of partition sessions opened by the Reader. |
+
+The `message.processing.duration` and `compression.duration` metrics are published only for messages compressed with a codec (`codec` is not `RAW`). The C# SDK does not publish these metrics.
+
+### Writer metrics {#topic-writer-metrics}
+
+A Writer writes to a single topic, so all of its metrics are published with the `topic` attribute.
+
+| Name | Type | Unit | Description |
+| --- | --- | --- | --- |
+| `ydb.topic.writer.sending.messages` | Counter | `{message}` | Number of messages accepted by the SDK from the application for sending. Retries and reconnections do not increase the counter. |
+| `ydb.topic.writer.sending.bytes` | Counter | `By` | Volume of uncompressed bodies of accepted messages, without metadata. |
+| `ydb.topic.writer.written.messages` | Counter | `{message}` | Number of messages whose write was confirmed by the server, including those skipped as duplicates and those written in transactions. |
+| `ydb.topic.writer.session.errors` | Counter | `{error}` | Number of write streaming session errors — with subsequent reconnection or with the Writer stopping permanently. |
+| `ydb.topic.writer.buffer.used.bytes` | Gauge | `By` | Used volume of the Writer buffer. |
+| `ydb.topic.writer.buffer.limit.bytes` | Gauge | `By` | Configured Writer buffer limit. |
+| `ydb.topic.writer.buffer.wait.duration` | Histogram | `s` | Time spent waiting for free space in the buffer before a message is accepted. |
+| `ydb.topic.writer.message.processing.duration` | Histogram | `s` | Time to prepare a message from acceptance until it is ready to be sent, including queues and compression. |
+| `ydb.topic.writer.compression.duration` | Histogram | `s` | Compression duration without waiting in queues. |
+| `ydb.topic.writer.message.ack.duration` | Histogram | `s` | Time from the first send of a message until the server confirms it. Retries and reconnections do not reset the count. |
+| `ydb.topic.writer.sending.oldest_age` | Gauge | `s` | Age of the oldest accepted but not yet server-confirmed message. If there are no such messages, it equals `0`. |
+
+The `message.processing.duration` and `compression.duration` metrics are published only when compression is enabled (`codec` is not `RAW`). The C# SDK supports writing only without compression and does not publish these metrics. In the C# SDK, the `message.ack.duration` count starts from the moment the message is accepted into the send buffer.
+
+## Table attributes {#attributes}
 
 | Name | Applies to | Value |
 | --- | --- | --- |
@@ -40,7 +86,26 @@
 | `ydb.query.session.pool.name` | All `ydb.query.session.*` metrics | Session pool name. By default, it is formed as `<endpoint>/<database>` and configured through the API of a specific SDK. |
 | `ydb.query.session.state` | `ydb.query.session.count` | Session state: `idle` or `used`. |
 
+## Topic attributes {#topic-attributes}
+
+| Name | Applies to | Value |
+| --- | --- | --- |
+| `topic` | Reader metrics marked in the [table](#topic-reader-metrics), and all Writer metrics | Path of the topic the measurement relates to. |
+| `consumer` | All `ydb.topic.reader.*` metrics | Consumer name. When reading without a consumer, the attribute is absent. |
+| `reader.name` | All `ydb.topic.reader.*` metrics | Reader name set by the application. |
+| `writer.name` | All `ydb.topic.writer.*` metrics | Writer name set by the application. |
+| `codec` | `ydb.topic.*.message.processing.duration`, `ydb.topic.*.compression.duration` | Message compression codec, for example `gzip` or `zstd`. |
+| `outcome` | `ydb.topic.*.message.processing.duration`, `ydb.topic.*.compression.duration` | Operation result: `ok` or `error`. |
+| `error.type` | `ydb.topic.*.message.processing.duration`, `ydb.topic.*.compression.duration`, `ydb.topic.*.session.errors` | Error type. For histograms, it is published only when `outcome=error`. For `session.errors` — the error category: `transport_error`, `ydb_error`, `session_closed`, and others. |
+| `retry_decision` | `ydb.topic.*.session.errors` | SDK decision after an error: `retry` — the session will be reconnected, `stop` — the Reader or Writer has stopped permanently. |
+| `status_code` | `ydb.topic.*.session.errors` | {{ ydb-short-name }} status code with which the session ended. |
+| `endpoint`, `database` | All topic metrics in the C# SDK | Connection address and database path. The Java SDK does not publish these attributes for topic metrics. |
+
+Reader and Writer names are set by the application. The name does not change on reconnection, and simultaneously running Writers must be given different names, otherwise their metrics will be indistinguishable. Partition numbers and session IDs are not included in the attributes to avoid increasing the number of time series.
+
 ## Connecting to the SDK {#integration}
+
+### Table metrics {#integration-tables}
 
 {% list tabs %}
 
@@ -318,3 +383,120 @@
   {% include [feature-not-supported](../../../../_includes/feature-not-supported.md) %}
 
 {% endlist %}
+
+### Topic metrics {#integration-topics}
+
+{% list tabs %}
+
+- C++
+
+  {% include [feature-not-supported](../../../../_includes/feature-not-supported.md) %}
+
+- Go
+
+  {% include [feature-not-supported](../../../../_includes/feature-not-supported.md) %}
+
+- Java
+
+  Topic metrics are available starting from version 2.5.0 and are enabled separately for each Reader and Writer: pass a `Meter` and a name to the `withMeter(meter, name)` method of the `ReaderSettings` or `WriterSettings` builder. The name is required; it is published in the `reader.name` and `writer.name` attributes. The following example is a fragment: add the imports at the beginning of the source file, and place the creation of the `Meter` and the `try (TopicClient ...)` block inside the `try` block of the Java example from the [Table metrics](#integration-tables) section, where `transport` is available. The `meterProvider.close()` call must remain after working with all clients.
+
+  ```java
+  import tech.ydb.core.metrics.Meter;
+  import tech.ydb.core.metrics.OpenTelemetryMeter;
+  import tech.ydb.topic.TopicClient;
+  import tech.ydb.topic.read.SyncReader;
+  import tech.ydb.topic.settings.ReaderSettings;
+  import tech.ydb.topic.settings.TopicReadSettings;
+  import tech.ydb.topic.settings.WriterSettings;
+  import tech.ydb.topic.write.SyncWriter;
+
+  Meter meter = OpenTelemetryMeter.fromOpenTelemetry(openTelemetry);
+
+  try (TopicClient topicClient = TopicClient.newClient(transport).build()) {
+      SyncWriter writer = topicClient.createSyncWriter(WriterSettings.newBuilder()
+          .setTopicPath("orders")
+          .setProducerId("orders-producer")
+          .withMeter(meter, "orders-writer")
+          .build());
+
+      SyncReader reader = topicClient.createSyncReader(ReaderSettings.newBuilder()
+          .setConsumerName("orders-consumer")
+          .addTopic(TopicReadSettings.newBuilder().setPath("orders").build())
+          .withMeter(meter, "orders-reader")
+          .build());
+
+      // Используйте writer и reader
+  }
+  ```
+
+  Readers and Writers without `withMeter(...)` do not publish metrics. The `withMeter(...)` method is also available on async client builders: the settings are passed to `createAsyncReader` and `createAsyncWriter` in the same way.
+
+- Python
+
+  {% include [feature-not-supported](../../../../_includes/feature-not-supported.md) %}
+
+- C#
+
+  Topic metrics are available in `Ydb.Sdk` starting from version 0.36.0 and are published to a separate `Meter` named `Ydb.Sdk.Topic`. Add it to the metrics pipeline:
+
+  ```csharp
+  services.AddOpenTelemetry()
+      .WithMetrics(builder => builder
+          .AddYdb()
+          .AddMeter("Ydb.Sdk.Topic")
+          .AddOtlpExporter());
+  ```
+
+  Set the Reader and Writer names with the `ReaderName` and `WriterName` properties of the builders:
+
+  ```csharp
+  using Ydb.Sdk.Topic.Reader;
+  using Ydb.Sdk.Topic.Writer;
+
+  await using var writer = new WriterBuilder<string>(connectionString, "orders")
+  {
+      ProducerId = "orders-producer",
+      WriterName = "orders-writer"
+  }.Build();
+
+  await using var reader = new ReaderBuilder<string>(connectionString)
+  {
+      ConsumerName = "orders-consumer",
+      ReaderName = "orders-reader",
+      SubscribeSettings = { new SubscribeSettings("orders") }
+  }.Build();
+  ```
+
+  If a name is not set, the SDK generates one in the format `reader-N` or `writer-N`; such a name changes when the application restarts, so set the name explicitly for dashboards. `WriterName` must be unique among the process's active Writers: creating a second Writer with the same name results in an `ArgumentException`.
+
+- JavaScript
+
+  {% include [feature-not-supported](../../../../_includes/feature-not-supported.md) %}
+
+- Rust
+
+  {% include [feature-not-supported](../../../../_includes/feature-not-supported.md) %}
+
+- PHP
+
+  {% include [feature-not-supported](../../../../_includes/feature-not-supported.md) %}
+
+{% endlist %}
+
+## Diagnosing topics by metrics {#topic-diagnostics}
+
+Scenarios for finding the causes of delays in reading, writing, and acknowledging messages are given in the section ["Diagnosing topic clients by SDK metrics"](../../../../troubleshooting/topic-sdk-metrics.md).
+
+### Aggregation rules {#topic-aggregation}
+
+| Metrics | Over time | Across application instances |
+| --- | --- | --- |
+| Counters (`received.*`, `delivered.messages`, `commit.*`, `sending.*`, `written.messages`, `session.errors`) | `rate` | `sum` — for the total flow; by individual instances and names — to find the lagging one |
+| `local_buffer.message_age.max`, `commit_offset.lag.max`, `sending.oldest_age` | Current value and `max_over_time` | `max`, not `sum` |
+| `local_buffer.messages`, `partition_session.count` | Current value | By individual instances; `sum` gives the total value |
+| `buffer.used.bytes`, `buffer.limit.bytes` | Current value | Check fill level by individual Writers |
+| Duration histograms | Quantiles and number of measurements per interval | Merge buckets; do not average ready-made percentiles |
+
+Histograms contain only completed measurements: for stuck messages, look at the age (`local_buffer.message_age.max`, `sending.oldest_age`). Do not subtract percentiles of different histograms from each other.
+
+The `received.messages` metric is published by topic, while `received.bytes` is published for the Reader as a whole. To compare them, first sum `received.messages` across all topics of one Reader with the same `reader.name` and `consumer`.

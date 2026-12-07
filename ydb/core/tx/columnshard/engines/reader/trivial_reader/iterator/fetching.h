@@ -65,10 +65,6 @@ public:
 };
 
 class TDetectInMemStep: public IFetchingStep {
-    NColumnShard::TStepDetails BuildStatisticsDetails(const NCommon::TSpecialReadContext* context) const override {
-        return NColumnShard::TFetchColumnsStepDetails{ .Columns = NCommon::ResolveStatisticsColumns(Columns.GetColumnIds(), context) };
-    }
-
 private:
     using TBase = IFetchingStep;
     const TColumnsSetIds Columns;
@@ -156,10 +152,6 @@ public:
 };
 
 class TColumnBlobsFetchingStep: public IFetchingStep {
-    NColumnShard::TStepDetails BuildStatisticsDetails(const NCommon::TSpecialReadContext* context) const override {
-        return NColumnShard::TFetchColumnsStepDetails{ .Columns = NCommon::ResolveStatisticsColumns(Columns.GetColumnIds(), context) };
-    }
-
 private:
     using TBase = IFetchingStep;
     TColumnsSetIds Columns;
@@ -203,12 +195,6 @@ public:
 };
 
 class TFilterCutLimit: public IFetchingStep {
-public:
-    NColumnShard::TStepDetails BuildStatisticsDetails(const NCommon::TSpecialReadContext*) const override {
-        return NColumnShard::TLimitStepDetails{ .Limits = { { Limit, Reverse } } };
-    }
-
-private:
 private:
     using TBase = IFetchingStep;
     const ui32 Limit;

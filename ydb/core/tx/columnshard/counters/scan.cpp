@@ -167,10 +167,6 @@ void TDeletionFilterStepDetails::Merge(const TDeletionFilterStepDetails& other) 
     AppendUnique(Columns, other.Columns);
 }
 
-void TLimitStepDetails::Merge(const TLimitStepDetails& other) {
-    AppendUnique(Limits, other.Limits);
-}
-
 void TPrepareResultStepDetails::Merge(const TPrepareResultStepDetails& other) {
     AppendUnique(StartResultBuildingInplace, other.StartResultBuildingInplace);
 }

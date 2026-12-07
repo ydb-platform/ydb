@@ -267,10 +267,10 @@ void TSolomonExporter::DoReconfigure(TSolomonExporterDynamicConfigPtr dynamicCon
     OffloadThreadPool_->SetThreadCount(config->ThreadPoolSize);
     OffloadThreadPool_->SetPollingPeriod(config->ThreadPoolPollingPeriod);
 
+    bool clearResponseCache = false;
     if (MetricsAllowDenyRules_ != dynamicConfig->MetricsAllowDenyRules) {
         MetricsAllowDenyRules_ = dynamicConfig->MetricsAllowDenyRules;
-        auto cacheGuard = Guard(CacheLock_);
-        ResponseCache_.clear();
+        clearResponseCache = true;
     }
 
     int newWindowSize = dynamicConfig->WindowSize.value_or(config->WindowSize);
@@ -280,6 +280,12 @@ void TSolomonExporter::DoReconfigure(TSolomonExporterDynamicConfigPtr dynamicCon
             Window_.shrink_to_fit();
         }
         Registry_->ReconfigureWindowSize(newWindowSize);
+        clearResponseCache = true;
+    }
+
+    if (clearResponseCache) {
+        auto cacheGuard = Guard(CacheLock_);
+        ResponseCache_.clear();
     }
 }
 

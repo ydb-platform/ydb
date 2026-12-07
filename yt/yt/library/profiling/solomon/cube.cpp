@@ -992,11 +992,11 @@ void TCube<T>::ReconfigureWindowSize(int newWindowSize)
 }
 
 template <class T>
-void TCube<T>::RebindProjectionCookie(TProjectionCookie& cookie) const
+void TCube<T>::RebindProjectionCookie(TProjectionCookie* cookie) const
 {
-    YT_VERIFY(cookie.OwnerCubeId_ == CubeId_);
+    YT_VERIFY(cookie->OwnerCubeId_ == CubeId_);
 
-    for (auto& projection : cookie.Projections_) {
+    for (auto& projection : cookie->Projections_) {
         projection = *GetIteratorOrCrash(Projections_, projection->TagIds);
     }
 }

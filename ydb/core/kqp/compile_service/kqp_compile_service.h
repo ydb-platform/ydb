@@ -27,6 +27,10 @@ enum class ECompileActorAction {
     SPLIT,
 };
 
+inline bool IsCompileInterrupted(Ydb::StatusIds::StatusCode status) {
+    return status == Ydb::StatusIds::TIMEOUT || status == Ydb::StatusIds::CANCELLED;
+}
+
 // How a cache lookup participates in warmup observation-window accounting.
 // Default `None` is fail-safe: new call sites don't pollute counters.
 enum class EWarmupAttributionMode {

@@ -162,10 +162,6 @@ struct TKqpCompileRequest {
             && cache.LookupByUid(Uid, false).MatchesSource(Attempt.SourceEntry->Info);
     }
 
-    bool ShouldKeepSourceEntry(bool allowCache, bool tableClash) const {
-        return Attempt.SourceEntry && (!CanShareCompilation() || (!allowCache && !Attempt.RevalidatePgCompatibility && !tableClash));
-    }
-
     TInstant CompileQueueEnqueuedAt = TInstant::Now();
 
     bool IsIntrestedInResult() const {
@@ -316,6 +312,7 @@ class TKqpCompileService : public TActorBootstrapped<TKqpCompileService> {
         EWrite Write = EWrite::Skip;
         ECacheMissPolicy OnMiss = ECacheMissPolicy::Skip;
         EWaitForUid WaitForUid = EWaitForUid::None;
+        bool KeepSourceIfCurrent = false;
         bool ExplicitPrepare = false;
         bool RetryUnpublishedPrepare = false;
         bool AttachReplayWithoutPublication = false;
@@ -348,9 +345,12 @@ class TKqpCompileService : public TActorBootstrapped<TKqpCompileService> {
             rule.WaitForUid = EWaitForUid::ClientPrepares;
             rule.RetryUnpublishedPrepare = active.IsClientPrepare() && (active.Attempt.SourceEntry
                 || (stale && allowCache && !tableClash && !active.Attempt.RecompileByUid));
+            const bool canShare = active.CanShareCompilation();
+            const bool uncacheable = !allowCache && !tableClash && !active.Attempt.RevalidatePgCompatibility;
+            rule.KeepSourceIfCurrent = !stale && active.Attempt.SourceEntry && (!canShare || uncacheable);
             if (active.Attempt.HasExecutionSettingsOverride) {
                 rule.Write = EWrite::Skip;
-            } else if (!allowCache && !stale && !tableClash && active.CanShareCompilation() && !active.Attempt.RevalidatePgCompatibility) {
+            } else if (!stale && canShare && uncacheable) {
                 rule.Write = EWrite::DiscardRejected;
             }
         } else {
@@ -919,8 +919,15 @@ private:
 
         try {
             const auto eraseRejectedGraph = [&] {
-                if (compileRequest.Attempt.SourceEntry && ev->Get()->CacheOutput.ShouldInvalidateInputGraph) {
-                    QueryCache->EraseIfCurrent(compileRequest.Uid, compileRequest.Attempt.SourceEntry->Info);
+                const auto& attempt = compileRequest.Attempt;
+                if (!attempt.SourceEntry) {
+                    return;
+                }
+                // A recompile from text skips the graph that the session already rejected.
+                const bool failedFromText = compileResult->Status != Ydb::StatusIds::SUCCESS
+                    && !IsCompileInterrupted(compileResult->Status) && attempt.StaleEntry.lock() == attempt.SourceEntry->Info;
+                if (ev->Get()->CacheOutput.ShouldInvalidateInputGraph || failedFromText) {
+                    QueryCache->EraseIfCurrent(compileRequest.Uid, attempt.SourceEntry->Info);
                 }
             };
             if (compileResult->Status == Ydb::StatusIds::SUCCESS) {
@@ -938,12 +945,9 @@ private:
                     }
                     eraseRejectedGraph();
                 }
-                const bool keepSourceEntry = compileRequest.ShouldKeepSourceEntry(compileResult->AllowCache, hasTempTablesNameClashes);
-                if (keepSourceEntry) {
-                    if (!isStale) {
-                        QueryCache->CountSourceAccesses(compileRequest.Uid, compileRequest.Attempt.SourceEntry->Info,
-                            {.Count = rule.ClientDeliveries, .RefreshTtl = compileRequest.CompileSettings.KeepInCache});
-                    }
+                if (rule.KeepSourceIfCurrent) {
+                    QueryCache->CountSourceAccesses(compileRequest.Uid, compileRequest.Attempt.SourceEntry->Info,
+                        {.Count = rule.ClientDeliveries, .RefreshTtl = compileRequest.CompileSettings.KeepInCache});
                 } else if (rule.Write == EWrite::Publish) {
                     if (isStale) {
                         YDB_LOG_DEBUG_CTX(ctx, "Skipped caching compile result from stale config generation",
@@ -967,7 +971,7 @@ private:
                 }
 
                 bool hasPreparedUid = bool(published);
-                if (!hasPreparedUid && rule.ExplicitPrepare && keepSourceEntry && !isStale) {
+                if (!hasPreparedUid && rule.ExplicitPrepare && rule.KeepSourceIfCurrent) {
                     // The result was private, but the original prepared handle may still be live.
                     const auto current = QueryCache->LookupByUid(compileRequest.Uid, false);
                     hasPreparedUid = current.MatchesSource(compileRequest.Attempt.SourceEntry->Info);

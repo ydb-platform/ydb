@@ -317,12 +317,14 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
                 ythrow yexception() << "test compilation failure with a cached graph";
             }
         };
-        f.SendByUid(uid);
-        f.Hold();
         if (LegacyFallback) {
+            f.SendByUid(uid);
+            f.Hold();
             f.ReleaseUncacheable();
             f.Receive(false);
         } else {
+            f.Send();
+            f.Hold();
             f.Send(); // This text request has already found the graph when the held failure invalidates it.
             f.Release();
             UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::INTERNAL_ERROR);
@@ -332,6 +334,28 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
         f.Send();
         UNIT_ASSERT_UNEQUAL(f.Receive(false)->Uid, uid);
+    }
+
+    Y_UNIT_TEST(FailedRecompileFromTextEvictsRejectedGraph) {
+        TPreCboFixture f(true);
+        f.Output = std::make_shared<NTest::TFakePreCboGraph>();
+        f.Send();
+        auto response = f.Runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(f.Edge);
+        const TString uid = response->Get()->CompileResult->Uid;
+        const auto token = response->Get()->PublishedEntry;
+        UNIT_ASSERT(!token.expired());
+
+        for (auto status : {Ydb::StatusIds::TIMEOUT, Ydb::StatusIds::CANCELLED, Ydb::StatusIds::SCHEME_ERROR}) {
+            f.RboHook = [status](const TOptimizerInput& input, TOptimizerCacheOutput&) {
+                if (!input.PreCboGraph) {
+                    ythrow NYql::TErrorException(NYql::YqlStatusFromYdbStatus(status)) << "test recompile from text";
+                }
+            };
+            f.SendRecompile(uid, "root@builtin", token);
+            UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), status);
+        }
+        f.SendByUid(uid);
+        UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
     }
 
     Y_UNIT_TEST(RecompileWithDifferentSettingsPreservesPhysicalPlan) {

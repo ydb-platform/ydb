@@ -286,7 +286,7 @@ namespace NKikimr::NStorage {
         }
         if (ConfigAwaitingCommit) {
             if (TActivationContext::Monotonic() >= CommitConfirmationDeadline) {
-                throw TExNoQuorum() << "Committed configuration quorum was not confirmed; replace may already be applied";
+                throw TExNoQuorum() << "Committed configuration quorum was not confirmed; update may already be applied";
             }
             if (ScatterTasks.empty()) {
                 CollectCommittedConfig();
@@ -658,7 +658,7 @@ namespace NKikimr::NStorage {
                 throw TExError() << "Incorrect CollectConfigs response";
             }
             if (TStorageConfigMeta(*Self->StorageConfig) != TStorageConfigMeta(*ConfigAwaitingCommit)) {
-                throw TExRace() << "Configuration changed while confirming committed quorum; replace may already be applied";
+                throw TExRace() << "Configuration changed while confirming committed quorum; update may already be applied";
             }
             if (recoveryGeneration != Self->ConfigRecoveryGeneration) {
                 return;
@@ -687,7 +687,7 @@ namespace NKikimr::NStorage {
             for (const auto& item : res->GetCollectConfigs().GetCommittedConfigs()) {
                 const auto& config = item.GetConfig();
                 if (config.GetGeneration() > ConfigAwaitingCommit->GetGeneration()) {
-                    throw TExRace() << "Newer committed configuration found; replace may already be applied";
+                    throw TExRace() << "Newer committed configuration found; update may already be applied";
                 }
                 if (config.GetGeneration() != ConfigAwaitingCommit->GetGeneration()) {
                     continue;
@@ -714,7 +714,7 @@ namespace NKikimr::NStorage {
                 Self->ConfigRecoveryRequired = false;
                 InvokeOtherActor(*Self, &TDistributedConfigKeeper::ApplyCommittedStorageConfig, *result.RecoveredConfig);
                 if (TStorageConfigMeta(*result.RecoveredConfig) != TStorageConfigMeta(*ConfigAwaitingCommit)) {
-                    throw TExRace() << "Configuration changed while confirming committed quorum; replace may already be applied";
+                    throw TExRace() << "Configuration changed while confirming committed quorum; update may already be applied";
                 }
                 FullCommitConfirmationNeeded = false;
             }
@@ -749,8 +749,15 @@ namespace NKikimr::NStorage {
         });
     }
 
+    void TInvokeRequestHandlerActor::YieldIfValidatingReplace() const {
+        if (WaitingForConfigValidation && ControllerOp == EControllerOp::OTHER && Self->ShouldYieldToFailover(SelfId())) {
+            throw TExRace() << "Config validation interrupted by bridge failover";
+        }
+    }
+
     void TInvokeRequestHandlerActor::ConnectToController() {
         WaitingForConfigValidation = true;
+        YieldIfValidatingReplace();
         TActivationContext::Schedule(TDuration::Minutes(10), new IEventHandle(TEvents::TSystem::Wakeup, 0,
             SelfId(), {}, nullptr, ConfigValidationTimeoutCookie));
         ControllerPipeId = Register(NTabletPipe::CreateClient(SelfId(), MakeBSControllerID(),

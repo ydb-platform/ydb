@@ -74,7 +74,7 @@ struct TFixture {
     }
 };
 
-void TestLostConcurrentReply(bool expectedGeneration) {
+void TestLostConcurrentReply(bool expectedGeneration, TClusterState::EPileState pile2, TInvokeResult::EStatus expectedStatus) {
     TFixture f;
     auto& env = f.Env;
     auto& runtime = env.Runtime;
@@ -87,7 +87,7 @@ void TestLostConcurrentReply(bool expectedGeneration) {
     const auto state = initial.GetQueryConfig().GetConfig().GetClusterState();
     auto next = state;
     next.SetGeneration(state.GetGeneration() + 1);
-    next.SetPerPileState(2, TClusterState::DISCONNECTED);
+    next.SetPerPileState(2, pile2);
 
     const auto edge = runtime->AllocateEdgeActor(nodeId, __FILE__, __LINE__);
     auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
@@ -146,7 +146,7 @@ void TestLostConcurrentReply(bool expectedGeneration) {
     expected.SetGuid(committed.GetGuid()); // distconf assigns a new GUID when proposing the state
     UNIT_ASSERT_VALUES_EQUAL(committed.SerializeAsString(), expected.SerializeAsString());
 
-    // Wait until the forwarding node has received the winner's configuration, which enables the fallback.
+    // The forwarding node must see the winner's configuration before it loses the other request's reply.
     const auto localEdge = runtime->AllocateEdgeActor(nodeId, __FILE__, __LINE__);
     runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(nodeId), localEdge,
         new TEvNodeWardenQueryStorageConfig(true)), nodeId);
@@ -171,9 +171,8 @@ void TestLostConcurrentReply(bool expectedGeneration) {
         runtime->GetClock() + TDuration::Seconds(30));
     UNIT_ASSERT_C(result, "Timed out waiting for forwarding failure");
     const auto& record = result->Get()->Record;
-    UNIT_ASSERT_C(record.GetStatus() == (expectedGeneration ? TInvokeResult::RACE : TInvokeResult::OK),
-        record.DebugString());
-    if (expectedGeneration) {
+    UNIT_ASSERT_C(record.GetStatus() == expectedStatus, record.DebugString());
+    if (expectedStatus == TInvokeResult::RACE) {
         UNIT_ASSERT_STRING_CONTAINS(record.GetErrorReason(), "Hop node disconnected");
     }
     UNIT_ASSERT_VALUES_EQUAL(f.Query().SerializeAsString(), committed.SerializeAsString());
@@ -183,11 +182,15 @@ void TestLostConcurrentReply(bool expectedGeneration) {
 
 Y_UNIT_TEST_SUITE(BridgeExpectedGeneration) {
     Y_UNIT_TEST(LostConcurrentCasReplyIsUnknown) {
-        TestLostConcurrentReply(true);
+        TestLostConcurrentReply(true, TClusterState::DISCONNECTED, TInvokeResult::RACE);
     }
 
     Y_UNIT_TEST(LostConcurrentLegacyReplyKeepsSuccess) {
-        TestLostConcurrentReply(false);
+        TestLostConcurrentReply(false, TClusterState::SUSPENDED, TInvokeResult::OK);
+    }
+
+    Y_UNIT_TEST(LostConcurrentLegacyFailoverReplyIsUnknown) {
+        TestLostConcurrentReply(false, TClusterState::DISCONNECTED, TInvokeResult::RACE);
     }
 
     Y_UNIT_TEST(StaleRebasedRequestIsNotApplied) {

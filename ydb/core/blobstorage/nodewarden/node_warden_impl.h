@@ -35,6 +35,7 @@ namespace NKikimr::NStorage {
     struct TEvNodeWardenWriteMetadata;
     struct TEvNodeWardenQueryCacheResult;
     struct TEvNodeWardenNotifySyncerFinished;
+    struct TEvNodeWardenRegisterBridgeProxy;
     struct TEvNodeWardenAcquireBlobDepotS3Router;
     struct TEvNodeWardenReleaseBlobDepotS3Router;
 
@@ -748,6 +749,9 @@ namespace NKikimr::NStorage {
         TGroupPendingQueue GroupPendingQueue;
         std::set<std::tuple<TMonotonic, TGroupPendingQueue::value_type*>> TimeoutToQueue;
         THashMap<ui32, TNodeLocation> NodeLocationMap;
+        THashMap<TGroupId, THashSet<TActorId>> BridgeReadLayoutSubscribers;
+        void Handle(TAutoPtr<TEventHandle<TEvNodeWardenRegisterBridgeProxy>> ev);
+        void SendBridgeReadLayouts(TGroupId groupId, bool resolveMissing = false);
 
         // this function returns group info if possible, or otherwise starts requesting group info and/or proposing key
         // if needed

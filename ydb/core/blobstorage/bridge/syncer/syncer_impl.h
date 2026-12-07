@@ -24,6 +24,7 @@ namespace NKikimr::NBridge {
         bool Finished = false;
         ui32 Step = 0;
         std::deque<TLogoBlobID> RestoreQueue;
+        size_t UnverifiedTargetBlobs = 0;
         struct TSourceBlobFlags {
             bool Keep = false;
             bool DoNotKeep = false;

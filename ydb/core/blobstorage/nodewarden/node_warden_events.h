@@ -184,6 +184,18 @@ namespace NKikimr::NStorage {
         {}
     };
 
+    struct TEvNodeWardenRegisterBridgeProxy
+        : TEventLocal<TEvNodeWardenRegisterBridgeProxy, TEvBlobStorage::EvNodeWardenRegisterBridgeProxy>
+    {
+        const TGroupId GroupId;
+        const bool Registered;
+
+        TEvNodeWardenRegisterBridgeProxy(TGroupId groupId, bool registered)
+            : GroupId(groupId)
+            , Registered(registered)
+        {}
+    };
+
     struct TEvNodeWardenNotifySyncerFinished
         : TEventLocal<TEvNodeWardenNotifySyncerFinished, TEvBlobStorage::EvNodeWardenNotifySyncerFinished>
     {

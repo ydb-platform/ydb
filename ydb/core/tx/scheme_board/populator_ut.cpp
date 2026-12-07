@@ -1,4 +1,6 @@
+#include "events_internal.h"
 #include "events_schemeshard.h"
+#include "opaque_path_description.h"
 #include "populator.h"
 #include "mon_events.h"
 #include "two_part_description.h"
@@ -21,6 +23,51 @@ namespace NKikimr {
 namespace NSchemeBoard {
 
 using namespace NSchemeShardUT_Private;
+
+Y_UNIT_TEST_SUITE(TSchemeBoardUpdateCompressionTest) {
+    Y_UNIT_TEST(CompressedPayloadSurvivesWireRoundTrip) {
+        const TPathId pathId(1, 2);
+        const TOpaquePathDescription description{
+            .PathId = pathId,
+            .Path = "/Root/Table",
+            .PathVersion = 3,
+            .SubdomainPathId = TPathId(1, 1),
+        };
+        NInternalEvents::TEvUpdateBuilder update(1, 1, description);
+        NKikimrScheme::TEvDescribeSchemeResult result;
+        result.SetPath(TString(16384, 'a'));
+        const TString raw = result.SerializeAsString();
+        update.SetDescribeSchemeResultSerialized(raw);
+        update.Record.SetNeedAck(true);
+        const size_t rawSize = update.Record.ByteSizeLong();
+
+        UNIT_ASSERT(update.TryCompressPathDescription());
+        UNIT_ASSERT_VALUES_EQUAL(update.Record.DescribeSchemeResultSerializedSize(), 0);
+        UNIT_ASSERT(update.Record.HasDescribeSchemeResultLz4());
+        UNIT_ASSERT(update.Record.ByteSizeLong() < rawSize);
+
+        NInternalEvents::TEvUpdateBuilder received;
+        UNIT_ASSERT(received.Record.ParseFromString(update.Record.SerializeAsString()));
+        UNIT_ASSERT(received.Record.GetNeedAck());
+        UNIT_ASSERT_VALUES_EQUAL(received.GetPathId(), pathId);
+        const auto decoded = received.ExtractPathDescription();
+        UNIT_ASSERT_VALUES_EQUAL(decoded.DescribeSchemeResultSerialized, raw);
+        UNIT_ASSERT_VALUES_EQUAL(decoded.PathVersion, description.PathVersion);
+    }
+
+    Y_UNIT_TEST(PreservesSmallAndFragmentedPayloads) {
+        NInternalEvents::TEvUpdateBuilder update(1, 1);
+        UNIT_ASSERT(!update.TryCompressPathDescription());
+        update.SetDescribeSchemeResultSerialized(TString("small"));
+        UNIT_ASSERT(!update.TryCompressPathDescription());
+        UNIT_ASSERT_VALUES_EQUAL(update.Record.GetDescribeSchemeResultSerialized(0), "small");
+
+        update.SetDescribeSchemeResultSerialized(TString(16384, 'a'));
+        UNIT_ASSERT(!update.TryCompressPathDescription());
+        UNIT_ASSERT_VALUES_EQUAL(update.Record.DescribeSchemeResultSerializedSize(), 2);
+        UNIT_ASSERT(!update.Record.HasDescribeSchemeResultLz4());
+    }
+}
 
 class TPopulatorTest: public TTestWithSchemeshard {
 public:

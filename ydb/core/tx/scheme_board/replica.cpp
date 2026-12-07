@@ -790,7 +790,9 @@ private:
         info.PendingGeneration = generation;
         info.PopulatorActor = ev->Sender;
 
-        Send(ev->Sender, new NInternalEvents::TEvHandshakeResponse(owner, info.Generation), 0, ev->Cookie);
+        auto response = MakeHolder<NInternalEvents::TEvHandshakeResponse>(owner, info.Generation);
+        response->Record.SetSupportsLz4Update(true);
+        Send(ev->Sender, std::move(response), 0, ev->Cookie);
     }
 
     void Handle(NInternalEvents::TEvUpdate::TPtr& ev) {

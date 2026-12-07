@@ -1,3 +1,5 @@
+#include <library/cpp/blockcodecs/core/codecs.h>
+
 #include <util/string/join.h>
 
 #include "helpers.h"
@@ -9,6 +11,13 @@
 namespace NKikimr::NSchemeBoard {
 
 namespace {
+
+constexpr size_t MinCompressedDescriptionSize = 4 * 1024;
+
+const NBlockCodecs::ICodec& PathDescriptionCodec() {
+    static const auto* codec = NBlockCodecs::Codec("lz4-fast14-safe");
+    return *codec;
+}
 
 //NOTE: MakeOpaquePathDescription moves out DescribeSchemeResultSerialized from TEvUpdate message.
 // It cannot be used twice on the same message.
@@ -23,7 +32,14 @@ TOpaquePathDescription MakeOpaquePathDescription(::NKikimrSchemeBoard::TEvUpdate
     // Mark field as empty to prevent subsequent extraction attempts
     TString data;
     auto* field = update.MutableDescribeSchemeResultSerialized();
-    if (field->size() == 1) {
+    if (update.HasDescribeSchemeResultLz4()) {
+        const auto& compressed = update.GetDescribeSchemeResultLz4();
+        const auto& codec = PathDescriptionCodec();
+        Y_ENSURE(codec.DecompressedLength(compressed) <= NActors::EventMaxByteSize,
+            "SchemeBoard description exceeds the LZ4 block size limit");
+        data = codec.Decode(compressed);
+        update.ClearDescribeSchemeResultLz4();
+    } else if (field->size() == 1) {
         data = std::move(*field->begin());
     } else {
         data = JoinRange("", field->begin(), field->end());
@@ -66,6 +82,29 @@ TOpaquePathDescription MakeOpaquePathDescription(::NKikimrSchemeBoard::TEvUpdate
 
 // NInternalEvents::TEvUpdate
 //
+
+bool NInternalEvents::TEvUpdate::TryCompressPathDescription() {
+    // Older producers may supply multiple protobuf fragments in the raw field.
+    if (Record.DescribeSchemeResultSerializedSize() != 1) {
+        return false;
+    }
+
+    const auto& raw = Record.GetDescribeSchemeResultSerialized(0);
+    const auto size = raw.size();
+    if (size < MinCompressedDescriptionSize || size > NActors::EventMaxByteSize) {
+        return false;
+    }
+
+    TString compressed = PathDescriptionCodec().Encode(raw);
+    if (compressed.size() >= size) {
+        return false;
+    }
+
+    Record.ClearDescribeSchemeResultSerialized();
+    Record.SetDescribeSchemeResultLz4(std::move(compressed));
+    InvalidateCachedByteSize();
+    return true;
+}
 
 TOpaquePathDescription NInternalEvents::TEvUpdate::ExtractPathDescription() {
     return MakeOpaquePathDescription(Record);

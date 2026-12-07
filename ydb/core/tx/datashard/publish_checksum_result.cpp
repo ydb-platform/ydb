@@ -85,14 +85,8 @@ public:
         for (const auto& id : meta.GetStreamPathIds()) {
             const auto pathId = TPathId::FromProto(id);
             const auto* feed = (*table)->CdcStreams.FindPtr(pathId);
-            if (keyRangeFeedsOnly) {
-                if (!feed) {
-                    Status = Ydb::StatusIds::PRECONDITION_FAILED;
-                    return true;
-                }
-                if (feed->PartitioningMode != NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange) {
-                    continue;
-                }
+            if (keyRangeFeedsOnly && feed && feed->PartitioningMode != NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange) {
+                continue;
             }
             if (feed && feed->State == NKikimrSchemeOp::ECdcStreamStateReady && feed->Format == NKikimrSchemeOp::ECdcStreamFormatJson) {
                 feeds.push_back(pathId);

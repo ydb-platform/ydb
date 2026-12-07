@@ -343,17 +343,17 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         UNIT_ASSERT_VALUES_EQUAL(attempts, attemptsAtTimeout);
     }
 
-    void CreateKeyRangeChecksumFeed(TTestEnv & env, NYdb::NTable::TSession & session) {
+    void CreateKeyRangeChecksumFeed(TTestEnv & env, NYdb::NTable::TSession & session, const TString& name = "feed") {
         auto& runtime = env.GetRuntime();
         const auto feed =
-            NYdb::NTable::TChangefeedDescription("feed", NYdb::NTable::EChangefeedMode::Updates, NYdb::NTable::EChangefeedFormat::Json)
+            NYdb::NTable::TChangefeedDescription(name, NYdb::NTable::EChangefeedMode::Updates, NYdb::NTable::EChangefeedFormat::Json)
                 .WithVirtualTimestamps()
                 .WithResolvedTimestamps(TDuration::Seconds(1))
                 .AddAttribute("__async_replication", R"({"supports_key_range_autopartitioning":true})");
         const auto created =
             runtime.WaitFuture(session.AlterTable("/Root/source", NYdb::NTable::TAlterTableSettings().AppendAddChangefeeds(feed)));
         UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
-        const auto stream = env.GetDescription("/Root/source/feed");
+        const auto stream = env.GetDescription("/Root/source/" + name);
         UNIT_ASSERT_VALUES_EQUAL(
             stream.GetPathDescription().GetCdcStreamDescription().GetPartitioningMode(), NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange);
     }
@@ -539,6 +539,49 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         const auto published = runtime.WaitFuture(query);
         UNIT_ASSERT_VALUES_EQUAL_C(
             published.GetStatus(), DropKeyRange ? NYdb::EStatus::UNAVAILABLE : NYdb::EStatus::SUCCESS, published.GetIssues().ToString());
+    }
+
+    Y_UNIT_TEST(DroppedFeedPublishesFailureToEverySurvivingKeyRange) {
+        TEnv env(ChecksumFlags(), true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        runtime.GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(true);
+        auto [client, session] = CreateChecksumSource(env, 2);
+        CreateKeyRangeChecksumFeed(env, session);
+        CreateKeyRangeChecksumFeed(env, session, "audit");
+        auto ddl = CreateTableSession(env, client);
+
+        TBlockEvents<NChecksum::TEvResult> scan(runtime);
+        auto query = session.ExecuteDataQuery(
+            "CHECKSUM TABLE source WITH (PUBLISH_TO_CHANGEFEEDS = ('feed', 'audit'))", NYdb::NTable::TTxControl::BeginTx().CommitTx());
+        runtime.WaitFor("checksum scan before feed revalidation", [&] {
+            return !scan.empty();
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(scan.front()->Get()->Status, Ydb::StatusIds::SUCCESS);
+        const auto dropped =
+            runtime.WaitFuture(ddl.AlterTable("/Root/source", NYdb::NTable::TAlterTableSettings().AppendDropChangefeeds("audit")));
+        UNIT_ASSERT_C(dropped.IsSuccess(), dropped.GetIssues().ToString());
+        scan.Stop().Unblock();
+
+        const auto published = runtime.WaitFuture(query);
+        UNIT_ASSERT_VALUES_EQUAL_C(published.GetStatus(), NYdb::EStatus::PRECONDITION_FAILED, published.GetIssues().ToString());
+        const TString path = "/Root/source/feed";
+        const auto topic = env.GetDescription(path + "/streamImpl").GetPathDescription().GetPersQueueGroup();
+        UNIT_ASSERT_VALUES_EQUAL(topic.PartitionsSize(), 2);
+        for (const auto& partition : topic.GetPartitions()) {
+            runtime.WaitFor("terminal failure in surviving partition", [&] {
+                const auto records = ReadChecksumRecords(env, path, partition.GetPartitionId(), partition.GetTabletId());
+                if (records.size() < 2) {
+                    return false;
+                }
+                UNIT_ASSERT(records.front().HasChecksumCheckpoint());
+                const auto& terminal = records.back();
+                UNIT_ASSERT(terminal.HasChecksumResult());
+                UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(terminal.GetVersion()), TRowVersion::FromProto(records.front().GetVersion()));
+                UNIT_ASSERT_VALUES_EQUAL(terminal.GetChecksumResult().GetStatus(), Ydb::StatusIds::PRECONDITION_FAILED);
+                UNIT_ASSERT(!terminal.GetChecksumResult().HasChecksum());
+                return true;
+            }, TDuration::Seconds(30));
+        }
     }
 
     void RepartitionSource(TTestEnv & env, NKikimrSchemeOp::TSplitMergeTablePartitions partitions) {

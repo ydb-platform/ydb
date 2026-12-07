@@ -89,8 +89,8 @@ public:
 };
 
 class TPrepareResultStep: public IFetchingStep {
-    NColumnShard::TStepDetails BuildStatisticsDetails(const NCommon::TSpecialReadContext*) const override {
-        return NColumnShard::TPrepareResultStepDetails{ .StartResultBuildingInplace = { StartResultBuildingInplace } };
+    void BuildStatisticsDetails(NColumnShard::TStep& step, const NCommon::TSpecialReadContext*) const override {
+        step.MutablePrepareResult()->AddStartResultBuildingInplace(StartResultBuildingInplace);
     }
 
 private:
@@ -118,9 +118,12 @@ public:
 };
 
 class TBuildResultStep: public IFetchingStep {
-    NColumnShard::TStepDetails BuildStatisticsDetails(const NCommon::TSpecialReadContext*) const override {
-        using TDetails = NColumnShard::TBuildResultStepDetails;
-        return TDetails{ .PageBounds = TDetails::TPageBounds{ StartIndex, StartIndex, RecordsCount, RecordsCount } };
+    void BuildStatisticsDetails(NColumnShard::TStep& step, const NCommon::TSpecialReadContext*) const override {
+        auto* bounds = step.MutableBuildResult()->MutablePageBounds();
+        bounds->SetMinStartIndex(StartIndex);
+        bounds->SetMaxStartIndex(StartIndex);
+        bounds->SetMinRecordsCount(RecordsCount);
+        bounds->SetMaxRecordsCount(RecordsCount);
     }
 
 private:
@@ -214,8 +217,8 @@ public:
 };
 
 class TPredicateFilter: public IFetchingStep {
-    NColumnShard::TStepDetails BuildStatisticsDetails(const NCommon::TSpecialReadContext*) const override {
-        return NColumnShard::TPKFilterDetails{};
+    void BuildStatisticsDetails(NColumnShard::TStep& step, const NCommon::TSpecialReadContext*) const override {
+        step.MutablePKFilter();
     }
 
 private:
@@ -277,9 +280,9 @@ public:
 };
 
 class TDeletionFilter: public IFetchingStep {
-    NColumnShard::TStepDetails BuildStatisticsDetails(const NCommon::TSpecialReadContext* context) const override {
-        return NColumnShard::TDeletionFilterStepDetails{ .Columns = NCommon::ResolveStatisticsColumns(
-                                                             { static_cast<ui32>(IIndexInfo::ESpecialColumn::DELETE_FLAG) }, context) };
+    void BuildStatisticsDetails(NColumnShard::TStep& step, const NCommon::TSpecialReadContext* context) const override {
+        NCommon::FillStatisticsColumns(
+            *step.MutableDeletionFilter()->MutableColumns(), { static_cast<ui32>(IIndexInfo::ESpecialColumn::DELETE_FLAG) }, context);
     }
 
 private:
@@ -314,12 +317,11 @@ public:
 };
 
 class TShardingFilter: public IFetchingStep {
-    NColumnShard::TStepDetails BuildStatisticsDetails(const NCommon::TSpecialReadContext* context) const override {
-        NColumnShard::TShardingFilterStepDetails details;
+    void BuildStatisticsDetails(NColumnShard::TStep& step, const NCommon::TSpecialReadContext* context) const override {
+        auto* details = step.MutableShardingFilter();
         if (context) {
-            details.Columns = NCommon::ResolveStatisticsColumns(context->GetShardingColumns()->GetColumnIds(), context);
+            NCommon::FillStatisticsColumns(*details->MutableColumns(), context->GetShardingColumns()->GetColumnIds(), context);
         }
-        return details;
     }
 
 private:

@@ -5,7 +5,7 @@
 #include <ydb/core/formats/arrow/program/graph_execute.h>
 
 #include <algorithm>
-#include <type_traits>
+#include <functional>
 
 namespace NKikimr::NColumnShard {
 
@@ -122,78 +122,94 @@ TString TConcreteScanCounters::StepsCountersDebugString() const {
 
 namespace {
 
-template <class T>
-void AppendUnique(std::vector<T>& target, const std::vector<T>& source) {
+template <class T, class TEqual = std::equal_to<>>
+void AppendUnique(google::protobuf::RepeatedPtrField<T>& target, const google::protobuf::RepeatedPtrField<T>& source, TEqual equal = {}) {
     for (const auto& item : source) {
-        if (std::find(target.begin(), target.end(), item) == target.end()) {
-            target.push_back(item);
+        if (std::none_of(target.begin(), target.end(), [&](const T& current) { return equal(current, item); })) {
+            *target.Add() = item;
         }
+    }
+}
+
+void MergeColumns(google::protobuf::RepeatedPtrField<TColumn>& target, const google::protobuf::RepeatedPtrField<TColumn>& source) {
+    AppendUnique(target, source, [](const TColumn& lhs, const TColumn& rhs) {
+        return lhs.GetId() == rhs.GetId() && lhs.GetName() == rhs.GetName();
+    });
+}
+
+void MergeReserveMemory(TReserveMemoryDetails& target, const TReserveMemoryDetails& source) {
+    auto& stages = *target.MutableStages();
+    for (const auto& stage : source.GetStages()) {
+        const auto it = std::find_if(stages.begin(), stages.end(), [&stage](const auto& current) {
+            return stage.GetStage() == current.GetStage();
+        });
+        auto& current = it == stages.end() ? *stages.Add() : *it;
+        current.SetStage(stage.GetStage());
+        AppendUnique(*current.MutableMemoryTypes(), stage.GetMemoryTypes());
+    }
+    if (source.HasRequestedBytes()) {
+        target.SetRequestedBytes(target.GetRequestedBytes() + source.GetRequestedBytes());
+    }
+}
+
+void MergeBuildResult(TBuildResultDetails& target, const TBuildResultDetails& source) {
+    if (source.HasPageBounds()) {
+        const auto& bounds = source.GetPageBounds();
+        if (target.HasPageBounds()) {
+            auto& current = *target.MutablePageBounds();
+            current.SetMinStartIndex(std::min(current.GetMinStartIndex(), bounds.GetMinStartIndex()));
+            current.SetMaxStartIndex(std::max(current.GetMaxStartIndex(), bounds.GetMaxStartIndex()));
+            current.SetMinRecordsCount(std::min(current.GetMinRecordsCount(), bounds.GetMinRecordsCount()));
+            current.SetMaxRecordsCount(std::max(current.GetMaxRecordsCount(), bounds.GetMaxRecordsCount()));
+        } else {
+            *target.MutablePageBounds() = bounds;
+        }
+    }
+}
+
+void MergeStepDetails(TStep& target, const TStep& source) {
+    switch (source.GetDetailsCase()) {
+        case TStep::kReserveMemory:
+            MergeReserveMemory(*target.MutableReserveMemory(), source.GetReserveMemory());
+            break;
+        case TStep::kFetchColumns:
+            MergeColumns(*target.MutableFetchColumns()->MutableColumns(), source.GetFetchColumns().GetColumns());
+            break;
+        case TStep::kAssemble:
+            MergeColumns(*target.MutableAssemble()->MutableColumns(), source.GetAssemble().GetColumns());
+            break;
+        case TStep::kPKFilter:
+            MergeColumns(*target.MutablePKFilter()->MutableColumns(), source.GetPKFilter().GetColumns());
+            AppendUnique(*target.MutablePKFilter()->MutablePredicates(), source.GetPKFilter().GetPredicates());
+            break;
+        case TStep::kShardingFilter:
+            MergeColumns(*target.MutableShardingFilter()->MutableColumns(), source.GetShardingFilter().GetColumns());
+            break;
+        case TStep::kDeletionFilter:
+            MergeColumns(*target.MutableDeletionFilter()->MutableColumns(), source.GetDeletionFilter().GetColumns());
+            break;
+        case TStep::kPrepareResult: {
+            auto& flags = *target.MutablePrepareResult()->MutableStartResultBuildingInplace();
+            for (const bool flag : source.GetPrepareResult().GetStartResultBuildingInplace()) {
+                if (std::find(flags.begin(), flags.end(), flag) == flags.end()) {
+                    flags.Add(flag);
+                }
+            }
+            break;
+        }
+        case TStep::kBuildResult:
+            MergeBuildResult(*target.MutableBuildResult(), source.GetBuildResult());
+            break;
+        case TStep::DETAILS_NOT_SET:
+            break;
     }
 }
 
 }   // namespace
 
-void TReserveMemoryStepDetails::Merge(const TReserveMemoryStepDetails& other) {
-    for (const auto& source : other.Stages) {
-        const auto stage = std::find_if(Stages.begin(), Stages.end(), [&source](const TStage& current) {
-            return source.Stage == current.Stage;
-        });
-        auto& target = stage == Stages.end() ? Stages.emplace_back(TStage{ source.Stage, {} }) : *stage;
-        AppendUnique(target.MemoryTypes, source.MemoryTypes);
-    }
-    if (other.RequestedBytes) {
-        RequestedBytes = RequestedBytes.value_or(0) + *other.RequestedBytes;
-    }
-}
-
-void TFetchColumnsStepDetails::Merge(const TFetchColumnsStepDetails& other) {
-    AppendUnique(Columns, other.Columns);
-}
-
-void TAssembleStepDetails::Merge(const TAssembleStepDetails& other) {
-    AppendUnique(Columns, other.Columns);
-}
-
-void TPKFilterDetails::Merge(const TPKFilterDetails& other) {
-    AppendUnique(Columns, other.Columns);
-    AppendUnique(Predicates, other.Predicates);
-}
-
-void TShardingFilterStepDetails::Merge(const TShardingFilterStepDetails& other) {
-    AppendUnique(Columns, other.Columns);
-}
-
-void TDeletionFilterStepDetails::Merge(const TDeletionFilterStepDetails& other) {
-    AppendUnique(Columns, other.Columns);
-}
-
-void TPrepareResultStepDetails::Merge(const TPrepareResultStepDetails& other) {
-    AppendUnique(StartResultBuildingInplace, other.StartResultBuildingInplace);
-}
-
-void TBuildResultStepDetails::Merge(const TBuildResultStepDetails& other) {
-    if (const auto& source = other.PageBounds) {
-        auto& bounds = PageBounds ? *PageBounds : PageBounds.emplace(*source);
-        bounds.MinStartIndex = std::min(bounds.MinStartIndex, source->MinStartIndex);
-        bounds.MaxStartIndex = std::max(bounds.MaxStartIndex, source->MaxStartIndex);
-        bounds.MinRecordsCount = std::min(bounds.MinRecordsCount, source->MinRecordsCount);
-        bounds.MaxRecordsCount = std::max(bounds.MaxRecordsCount, source->MaxRecordsCount);
-    }
-}
-
-std::vector<TConcreteScanCounters::TStepHandle> TConcreteScanCounters::RegisterSteps(const std::vector<TStepDescription>& descriptions) const {
+std::vector<TConcreteScanCounters::TStepHandle> TConcreteScanCounters::RegisterSteps(const std::vector<TStep>& descriptions) const {
     auto lock = FetchingStepCounters->WriteGuard();
     auto& steps = lock.Value;
-    const auto mergeDetails = [](TStepDetails& target, const TStepDetails& source) {
-        std::visit([&target](const auto& details) {
-            using TDetails = std::decay_t<decltype(details)>;
-            if constexpr (!std::is_same_v<TDetails, std::monostate>) {
-                auto* current = std::get_if<TDetails>(&target);
-                auto& targetDetails = current ? *current : target.emplace<TDetails>();
-                targetDetails.Merge(details);
-            }
-        }, source);
-    };
     std::vector<TStepList::iterator> existing;
     existing.reserve(steps.size());
     for (auto it = steps.begin(); it != steps.end(); ++it) {
@@ -204,7 +220,7 @@ std::vector<TConcreteScanCounters::TStepHandle> TConcreteScanCounters::RegisterS
     std::vector<std::vector<size_t>> matches(descriptions.size() + 1, std::vector<size_t>(existing.size() + 1));
     for (size_t i = descriptions.size(); i != 0; --i) {
         for (size_t j = existing.size(); j != 0; --j) {
-            if (descriptions[i - 1].Name == existing[j - 1]->Name) {
+            if (descriptions[i - 1].GetName() == existing[j - 1]->GetName()) {
                 matches[i - 1][j - 1] = 1 + matches[i][j];
             } else {
                 matches[i - 1][j - 1] = std::max(matches[i][j - 1], matches[i - 1][j]);
@@ -217,10 +233,10 @@ std::vector<TConcreteScanCounters::TStepHandle> TConcreteScanCounters::RegisterS
     size_t i = 0;
     size_t j = 0;
     while (i < descriptions.size()) {
-        if (j < existing.size() && descriptions[i].Name == existing[j]->Name) {
-            Y_ABORT_UNLESS(descriptions[i].Details.index() == existing[j]->Details.index(), "Inconsistent details type for step %s",
-                descriptions[i].Name.c_str());
-            mergeDetails(existing[j]->Details, descriptions[i].Details);
+        if (j < existing.size() && descriptions[i].GetName() == existing[j]->GetName()) {
+            Y_ABORT_UNLESS(descriptions[i].GetDetailsCase() == existing[j]->GetDetailsCase(), "Inconsistent details type for step %s",
+                descriptions[i].GetName().c_str());
+            MergeStepDetails(*existing[j], descriptions[i]);
             handles.push_back(TStepHandle(existing[j]));
             ++i;
             ++j;
@@ -229,8 +245,9 @@ std::vector<TConcreteScanCounters::TStepHandle> TConcreteScanCounters::RegisterS
         } else {
             // On a tie, keep the earlier existing position available for a later match.
             const auto next = j < existing.size() ? existing[j] : steps.end();
-            TStepCounters step{ descriptions[i].Name, {}, {} };
-            mergeDetails(step.Details, descriptions[i].Details);
+            TStep step;
+            step.SetName(descriptions[i].GetName());
+            MergeStepDetails(step, descriptions[i]);
             handles.push_back(TStepHandle(steps.insert(next, std::move(step))));
             ++i;
         }
@@ -240,11 +257,9 @@ std::vector<TConcreteScanCounters::TStepHandle> TConcreteScanCounters::RegisterS
 
 namespace {
 
-void RecordStepMeasurement(TStepMeasurementCounters& counter, std::optional<ui64> value) {
-    if (value) {
-        counter.Sum += *value;
-        ++counter.Count;
-    }
+void RecordStepMeasurement(TMeasurement& counter, ui64 value) {
+    counter.SetSum(counter.GetSum() + value);
+    counter.SetCount(counter.GetCount() + 1);
 }
 
 }   // namespace
@@ -252,28 +267,44 @@ void RecordStepMeasurement(TStepMeasurementCounters& counter, std::optional<ui64
 void TConcreteScanCounters::RecordStepExecution(TStepHandle handle, TDuration activeTime, std::optional<ui64> inputRows,
     std::optional<ui64> outputRows, std::optional<ui64> inputBytes, std::optional<ui64> outputBytes) const {
     auto lock = FetchingStepCounters->WriteGuard();
-    auto& statistics = handle.Position->Statistics;
-    ++statistics.Calls;
-    statistics.ActiveTime += activeTime;
-    RecordStepMeasurement(statistics.InputRows, inputRows);
-    RecordStepMeasurement(statistics.OutputRows, outputRows);
-    RecordStepMeasurement(statistics.InputBytes, inputBytes);
-    RecordStepMeasurement(statistics.OutputBytes, outputBytes);
+    auto& step = *handle.Position;
+    step.SetCalls(step.GetCalls() + 1);
+    step.SetActiveTimeUs((TDuration::MicroSeconds(step.GetActiveTimeUs()) + activeTime).MicroSeconds());
+    if (inputRows) {
+        RecordStepMeasurement(*step.MutableInputRows(), *inputRows);
+    }
+    if (outputRows) {
+        RecordStepMeasurement(*step.MutableOutputRows(), *outputRows);
+    }
+    if (inputBytes) {
+        RecordStepMeasurement(*step.MutableInputBytes(), *inputBytes);
+    }
+    if (outputBytes) {
+        RecordStepMeasurement(*step.MutableOutputBytes(), *outputBytes);
+    }
 }
 
 void TConcreteScanCounters::AddStepWait(TStepHandle handle, TDuration waitTime) const {
     auto lock = FetchingStepCounters->WriteGuard();
-    handle.Position->Statistics.WaitTime += waitTime;
+    auto& step = *handle.Position;
+    step.SetWaitTimeUs((TDuration::MicroSeconds(step.GetWaitTimeUs()) + waitTime).MicroSeconds());
 }
 
 void TConcreteScanCounters::AddStepReadBytes(TStepHandle handle, ui64 readBytes) const {
     auto lock = FetchingStepCounters->WriteGuard();
-    RecordStepMeasurement(handle.Position->Statistics.ReadBytes, readBytes);
+    RecordStepMeasurement(*handle.Position->MutableReadBytes(), readBytes);
 }
 
-std::vector<TStepCounters> TConcreteScanCounters::GetStepStats() const {
+void TConcreteScanCounters::AddStepRequestedBytes(TStepHandle handle, ui64 requestedBytes) const {
+    auto lock = FetchingStepCounters->WriteGuard();
+    Y_ABORT_UNLESS(handle.Position->HasReserveMemory());
+    auto& reserve = *handle.Position->MutableReserveMemory();
+    reserve.SetRequestedBytes(reserve.GetRequestedBytes() + requestedBytes);
+}
+
+std::vector<TStep> TConcreteScanCounters::GetStepStats() const {
     auto lock = FetchingStepCounters->ReadGuard();
-    return std::vector<TStepCounters>(lock.Value.begin(), lock.Value.end());
+    return std::vector<TStep>(lock.Value.begin(), lock.Value.end());
 }
 
 TConcreteScanCounters::TPerStepAtomicCounters TConcreteScanCounters::CountersForStep(TStringBuf stepName) const {

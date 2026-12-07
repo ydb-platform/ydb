@@ -8,11 +8,50 @@
 #include <scheme/versions/snapshot_scheme.h>
 
 #include <barrier>
+#include <initializer_list>
 #include <thread>
 
 using namespace NKikimr;
 using namespace NKikimr::NOlap;
 using namespace NKikimr::NOlap::NReader;
+
+namespace {
+NColumnShard::TStep MakeStep(const char* name) {
+    NColumnShard::TStep step;
+    step.SetName(name);
+    return step;
+}
+
+NColumnShard::TStep MakeReserveStep() {
+    auto step = MakeStep("reserve");
+    step.MutableReserveMemory();
+    return step;
+}
+
+NColumnShard::TStep MakeAssembleStep(std::initializer_list<std::pair<ui32, const char*>> columns) {
+    auto step = MakeStep("step");
+    auto* details = step.MutableAssemble();
+    for (const auto& [id, name] : columns) {
+        auto* column = details->AddColumns();
+        column->SetId(id);
+        column->SetName(name);
+    }
+    return step;
+}
+
+NColumnShard::TStep MakeBuildResultStep(std::optional<ui64> startIndex = {}, ui64 recordsCount = 0) {
+    auto step = MakeStep("result");
+    auto* details = step.MutableBuildResult();
+    if (startIndex) {
+        auto* bounds = details->MutablePageBounds();
+        bounds->SetMinStartIndex(*startIndex);
+        bounds->SetMaxStartIndex(*startIndex);
+        bounds->SetMinRecordsCount(recordsCount);
+        bounds->SetMaxRecordsCount(recordsCount);
+    }
+    return step;
+}
+}   // namespace
 
 Y_UNIT_TEST_SUITE(TestScriptStats) {
     std::shared_ptr<ISnapshotSchema> MakeTestSchema(THashMap<ui32, NTable::TColumn> columns, const std::vector<ui32> pkIds = { 0 }) {
@@ -43,58 +82,68 @@ Y_UNIT_TEST_SUITE(TestScriptStats) {
         UNIT_ASSERT_VALUES_EQUAL(stats.size(), 5);
         for (ui32 i = 0; i < stats.size(); ++i) {
             const auto step = script->GetStep(i);
-            UNIT_ASSERT_VALUES_EQUAL(stats[i].Name, step->GetName());
+            UNIT_ASSERT_VALUES_EQUAL(stats[i].GetName(), step->GetName());
             UNIT_ASSERT(step->GetStepStatsHandle());
         }
-        const auto& fetchedColumns = std::get<NKikimr::NColumnShard::TFetchColumnsStepDetails>(stats[1].Details).Columns;
-        UNIT_ASSERT_VALUES_EQUAL(fetchedColumns.size(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(fetchedColumns[0].Id, 1);
-        UNIT_ASSERT_VALUES_EQUAL(fetchedColumns[1].Id, 2);
+        const auto& fetched = stats[1].GetFetchColumns();
+        UNIT_ASSERT_VALUES_EQUAL(fetched.ColumnsSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(fetched.GetColumns(0).GetId(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(fetched.GetColumns(1).GetId(), 2);
 
-        const auto& assembledColumns = std::get<NKikimr::NColumnShard::TAssembleStepDetails>(stats[2].Details).Columns;
-        const std::vector<NKikimr::NColumnShard::TStepColumn> expectedColumns = { { 1, {} }, { 2, {} } };
-        UNIT_ASSERT(assembledColumns == expectedColumns);
+        const auto& assembled = stats[2].GetAssemble();
+        UNIT_ASSERT_VALUES_EQUAL(assembled.ColumnsSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(assembled.GetColumns(0).GetId(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(assembled.GetColumns(1).GetId(), 2);
+        UNIT_ASSERT(assembled.GetColumns(0).GetName().empty());
+        UNIT_ASSERT(assembled.GetColumns(1).GetName().empty());
 
         const auto handle = script->GetStep(4)->GetStepStatsHandle();
         counters.RecordStepExecution(*handle, TDuration::MicroSeconds(1), 10, 5, std::nullopt, std::nullopt);
         const auto updated = counters.GetStepStats();
-        UNIT_ASSERT_VALUES_EQUAL(updated[3].Statistics.Calls, 0);
-        UNIT_ASSERT_VALUES_EQUAL(updated[4].Statistics.Calls, 1);
-        UNIT_ASSERT_VALUES_EQUAL(updated[4].Statistics.OutputRows.Sum, 5);
+        UNIT_ASSERT_VALUES_EQUAL(updated[3].GetCalls(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(updated[4].GetCalls(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(updated[4].GetOutputRows().GetSum(), 5);
     }
 
     Y_UNIT_TEST(StepDetailsMergeAcrossScripts) {
         using namespace NKikimr::NColumnShard;
         const TConcreteScanCounters counters(TScanCounters("TestScript"), nullptr);
-        counters.RegisterSteps({ { "step", TAssembleStepDetails{ .Columns = { { 1, "c1" }, { 2, "c2" } } } } });
+        counters.RegisterSteps({ MakeAssembleStep({ { 1, "c1" }, { 2, "c2" } }) });
         const auto before = counters.GetStepStats();
-        counters.RegisterSteps({ { "step", TAssembleStepDetails{ .Columns = { { 2, "c2" }, { 3, "c3" } } } } });
+        counters.RegisterSteps({ MakeAssembleStep({ { 2, "c2" }, { 3, "c3" } }) });
 
         const auto stats = counters.GetStepStats();
         UNIT_ASSERT_VALUES_EQUAL(before.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(std::get<TAssembleStepDetails>(before.front().Details).Columns.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(before.front().GetAssemble().ColumnsSize(), 2);
         UNIT_ASSERT_VALUES_EQUAL(stats.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(stats.front().Name, "step");
-        const std::vector<TStepColumn> assembledColumns = { { 1, "c1" }, { 2, "c2" }, { 3, "c3" } };
-        UNIT_ASSERT(std::get<TAssembleStepDetails>(stats.front().Details).Columns == assembledColumns);
+        UNIT_ASSERT_VALUES_EQUAL(stats.front().GetName(), "step");
+        const auto& assembled = stats.front().GetAssemble();
+        UNIT_ASSERT_VALUES_EQUAL(assembled.ColumnsSize(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(assembled.GetColumns(0).GetId(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(assembled.GetColumns(0).GetName(), "c1");
+        UNIT_ASSERT_VALUES_EQUAL(assembled.GetColumns(1).GetId(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(assembled.GetColumns(1).GetName(), "c2");
+        UNIT_ASSERT_VALUES_EQUAL(assembled.GetColumns(2).GetId(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(assembled.GetColumns(2).GetName(), "c3");
     }
 
     Y_UNIT_TEST(StepDetailsMergeResultBounds) {
         using namespace NKikimr::NColumnShard;
         const TConcreteScanCounters counters(TScanCounters("TestScript"), nullptr);
-        counters.RegisterSteps({ { "result", TBuildResultStepDetails{} } });
-        counters.RegisterSteps({ { "result", TBuildResultStepDetails{ .PageBounds = TBuildResultStepDetails::TPageBounds{ 1, 1, 5, 5 } } } });
-        counters.RegisterSteps({ { "result", TBuildResultStepDetails{ .PageBounds = TBuildResultStepDetails::TPageBounds{ 3, 3, 2, 2 } } } });
-        counters.RegisterSteps({ { "result", TBuildResultStepDetails{} } });
+        counters.RegisterSteps({ MakeBuildResultStep() });
+        counters.RegisterSteps({ MakeBuildResultStep(1, 5) });
+        counters.RegisterSteps({ MakeBuildResultStep(3, 2) });
+        counters.RegisterSteps({ MakeBuildResultStep() });
 
         const auto stats = counters.GetStepStats();
         UNIT_ASSERT_VALUES_EQUAL(stats.size(), 1);
-        const auto& bounds = std::get<TBuildResultStepDetails>(stats.front().Details).PageBounds;
-        UNIT_ASSERT(bounds);
-        UNIT_ASSERT_VALUES_EQUAL(bounds->MinStartIndex, 1);
-        UNIT_ASSERT_VALUES_EQUAL(bounds->MaxStartIndex, 3);
-        UNIT_ASSERT_VALUES_EQUAL(bounds->MinRecordsCount, 2);
-        UNIT_ASSERT_VALUES_EQUAL(bounds->MaxRecordsCount, 5);
+        const auto& details = stats.front().GetBuildResult();
+        UNIT_ASSERT(details.HasPageBounds());
+        const auto& bounds = details.GetPageBounds();
+        UNIT_ASSERT_VALUES_EQUAL(bounds.GetMinStartIndex(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(bounds.GetMaxStartIndex(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(bounds.GetMinRecordsCount(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(bounds.GetMaxRecordsCount(), 5);
     }
 
     Y_UNIT_TEST(StepDetailsReserveMemory) {
@@ -112,35 +161,39 @@ Y_UNIT_TEST_SUITE(TestScriptStats) {
         const auto script = std::move(builder).Build(&counters);
         const auto stats = counters.GetStepStats();
         UNIT_ASSERT_VALUES_EQUAL(stats.size(), 1);
-        auto details = std::get<TReserveMemoryStepDetails>(stats.front().Details);
-        UNIT_ASSERT_VALUES_EQUAL(details.Stages.size(), 1);
         const std::vector<TString> expectedTypes = { "Blob", "Raw", "RawSequential" };
-        UNIT_ASSERT(details.Stages.front().MemoryTypes == expectedTypes);
-        UNIT_ASSERT(!details.RequestedBytes);
+        const auto checkTypes = [&](const TReserveMemoryDetails& details) {
+            UNIT_ASSERT_VALUES_EQUAL(details.StagesSize(), 1);
+            const auto& types = details.GetStages(0).GetMemoryTypes();
+            UNIT_ASSERT_VALUES_EQUAL((std::vector<TString>{ types.begin(), types.end() }), expectedTypes);
+        };
+        checkTypes(stats.front().GetReserveMemory());
+        UNIT_ASSERT(!stats.front().GetReserveMemory().HasRequestedBytes());
 
-        TReserveMemoryStepDetails measured;
-        measured.RequestedBytes = 0;
-        details.Merge(measured);
-        UNIT_ASSERT(details.RequestedBytes);
-        UNIT_ASSERT_VALUES_EQUAL(*details.RequestedBytes, 0);
-        measured.RequestedBytes = 7;
-        details.Merge(measured);
-        measured.RequestedBytes = 3;
-        details.Merge(measured);
-        details.Merge(TReserveMemoryStepDetails{});
-        UNIT_ASSERT_VALUES_EQUAL(*details.RequestedBytes, 10);
-        UNIT_ASSERT(details.Stages.front().MemoryTypes == expectedTypes);
+        auto measured = MakeStep(stats.front().GetName().c_str());
+        measured.MutableReserveMemory()->SetRequestedBytes(0);
+        counters.RegisterSteps({ measured });
+        const auto measuredZero = counters.GetStepStats();
+        UNIT_ASSERT(measuredZero.front().GetReserveMemory().HasRequestedBytes());
+        UNIT_ASSERT_VALUES_EQUAL(measuredZero.front().GetReserveMemory().GetRequestedBytes(), 0);
+        measured.MutableReserveMemory()->SetRequestedBytes(7);
+        counters.RegisterSteps({ measured });
+        measured.MutableReserveMemory()->SetRequestedBytes(3);
+        counters.RegisterSteps({ measured });
+        measured.MutableReserveMemory()->ClearRequestedBytes();
+        counters.RegisterSteps({ measured });
+        const auto updated = counters.GetStepStats();
+        UNIT_ASSERT_VALUES_EQUAL(updated.front().GetReserveMemory().GetRequestedBytes(), 10);
+        checkTypes(updated.front().GetReserveMemory());
     }
 
     Y_UNIT_TEST(StepDetailsConcurrentUpdates) {
         using namespace NKikimr::NColumnShard;
         const TConcreteScanCounters counters(TScanCounters("TestScript"), nullptr);
-        const auto handles = counters.RegisterSteps({ { "reserve", TReserveMemoryStepDetails{} } });
+        const auto handles = counters.RegisterSteps({ MakeReserveStep() });
         const auto unmeasured = counters.GetStepStats();
         const auto recordBytes = [&](ui64 bytes) {
-            counters.UpdateStepDetails<TReserveMemoryStepDetails>(handles.front(), [bytes](TReserveMemoryStepDetails& details) {
-                details.RequestedBytes = details.RequestedBytes.value_or(0) + bytes;
-            });
+            counters.AddStepRequestedBytes(handles.front(), bytes);
         };
         recordBytes(0);
         const auto measuredZero = counters.GetStepStats();
@@ -156,20 +209,18 @@ Y_UNIT_TEST_SUITE(TestScriptStats) {
         worker.join();
 
         const auto stats = counters.GetStepStats();
-        UNIT_ASSERT(!std::get<TReserveMemoryStepDetails>(unmeasured.front().Details).RequestedBytes);
-        const auto zero = std::get<TReserveMemoryStepDetails>(measuredZero.front().Details).RequestedBytes;
-        UNIT_ASSERT(zero);
-        UNIT_ASSERT_VALUES_EQUAL(*zero, 0);
-        const auto total = std::get<TReserveMemoryStepDetails>(stats.front().Details).RequestedBytes;
-        UNIT_ASSERT(total);
-        UNIT_ASSERT_VALUES_EQUAL(*total, 5 * Iterations);
+        UNIT_ASSERT(!unmeasured.front().GetReserveMemory().HasRequestedBytes());
+        UNIT_ASSERT(measuredZero.front().GetReserveMemory().HasRequestedBytes());
+        UNIT_ASSERT_VALUES_EQUAL(measuredZero.front().GetReserveMemory().GetRequestedBytes(), 0);
+        UNIT_ASSERT(stats.front().GetReserveMemory().HasRequestedBytes());
+        UNIT_ASSERT_VALUES_EQUAL(stats.front().GetReserveMemory().GetRequestedBytes(), 5 * Iterations);
     }
 
     Y_UNIT_TEST(StepStatisticsAggregateAcrossCopies) {
         const NKikimr::NColumnShard::TConcreteScanCounters counters(NKikimr::NColumnShard::TScanCounters("TestScript"), nullptr);
         const auto copy = counters;
-        const auto first = counters.RegisterSteps({ { "DELETION" }, { "DELETION" } });
-        const auto second = copy.RegisterSteps({ { "DELETION" }, { "DELETION" } });
+        const auto first = counters.RegisterSteps({ MakeStep("DELETION"), MakeStep("DELETION") });
+        const auto second = copy.RegisterSteps({ MakeStep("DELETION"), MakeStep("DELETION") });
         UNIT_ASSERT_VALUES_EQUAL(first.size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(second.size(), 2);
 
@@ -185,39 +236,39 @@ Y_UNIT_TEST_SUITE(TestScriptStats) {
 
         const auto stats = counters.GetStepStats();
         UNIT_ASSERT_VALUES_EQUAL(stats.size(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(stats[0].Name, "DELETION");
-        UNIT_ASSERT_VALUES_EQUAL(stats[1].Name, "DELETION");
-        const auto& firstStats = stats[0].Statistics;
-        UNIT_ASSERT_VALUES_EQUAL(firstStats.Calls, 2);
-        UNIT_ASSERT_VALUES_EQUAL(firstStats.ActiveTime.MicroSeconds(), 6);
-        UNIT_ASSERT_VALUES_EQUAL(firstStats.WaitTime.MicroSeconds(), 11);
-        UNIT_ASSERT_VALUES_EQUAL(firstStats.InputRows.Count, 1);
-        UNIT_ASSERT_VALUES_EQUAL(firstStats.InputRows.Sum, 0);
-        UNIT_ASSERT_VALUES_EQUAL(firstStats.OutputRows.Count, 0);
-        UNIT_ASSERT_VALUES_EQUAL(firstStats.InputBytes.Count, 2);
-        UNIT_ASSERT_VALUES_EQUAL(firstStats.InputBytes.Sum, 35);
-        UNIT_ASSERT_VALUES_EQUAL(firstStats.OutputBytes.Count, 2);
-        UNIT_ASSERT_VALUES_EQUAL(firstStats.OutputBytes.Sum, 10);
-        UNIT_ASSERT_VALUES_EQUAL(firstStats.ReadBytes.Count, 0);
-        const auto& secondStats = stats[1].Statistics;
-        UNIT_ASSERT_VALUES_EQUAL(secondStats.Calls, 1);
-        UNIT_ASSERT_VALUES_EQUAL(secondStats.OutputRows.Count, 1);
-        UNIT_ASSERT_VALUES_EQUAL(secondStats.OutputRows.Sum, 0);
-        UNIT_ASSERT_VALUES_EQUAL(secondStats.ReadBytes.Count, 1);
-        UNIT_ASSERT_VALUES_EQUAL(secondStats.ReadBytes.Sum, 13);
+        const auto& firstStats = stats[0];
+        UNIT_ASSERT_VALUES_EQUAL(firstStats.GetName(), "DELETION");
+        UNIT_ASSERT_VALUES_EQUAL(firstStats.GetCalls(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(firstStats.GetActiveTimeUs(), 6);
+        UNIT_ASSERT_VALUES_EQUAL(firstStats.GetWaitTimeUs(), 11);
+        UNIT_ASSERT_VALUES_EQUAL(firstStats.GetInputRows().GetCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(firstStats.GetInputRows().GetSum(), 0);
+        UNIT_ASSERT(!firstStats.HasOutputRows());
+        UNIT_ASSERT_VALUES_EQUAL(firstStats.GetInputBytes().GetCount(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(firstStats.GetInputBytes().GetSum(), 35);
+        UNIT_ASSERT_VALUES_EQUAL(firstStats.GetOutputBytes().GetCount(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(firstStats.GetOutputBytes().GetSum(), 10);
+        UNIT_ASSERT(!firstStats.HasReadBytes());
+        const auto& secondStats = stats[1];
+        UNIT_ASSERT_VALUES_EQUAL(secondStats.GetName(), "DELETION");
+        UNIT_ASSERT_VALUES_EQUAL(secondStats.GetCalls(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(secondStats.GetOutputRows().GetCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(secondStats.GetOutputRows().GetSum(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(secondStats.GetReadBytes().GetCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(secondStats.GetReadBytes().GetSum(), 13);
 
         UNIT_ASSERT_VALUES_EQUAL(before.size(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(before[0].Statistics.Calls, 1);
-        UNIT_ASSERT_VALUES_EQUAL(before[0].Statistics.WaitTime.MicroSeconds(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(before[1].Statistics.ReadBytes.Count, 0);
+        UNIT_ASSERT_VALUES_EQUAL(before[0].GetCalls(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(before[0].GetWaitTimeUs(), 0);
+        UNIT_ASSERT(!before[1].HasReadBytes());
     }
 
     Y_UNIT_TEST(StepStatisticsPreserveOrderAndOldHandles) {
         const NKikimr::NColumnShard::TConcreteScanCounters counters(NKikimr::NColumnShard::TScanCounters("TestScript"), nullptr);
         UNIT_ASSERT(counters.RegisterSteps({}).empty());
-        const auto first = counters.RegisterSteps({ { "DELETION" }, { "SNAPSHOT" } });
+        const auto first = counters.RegisterSteps({ MakeStep("DELETION"), MakeStep("SNAPSHOT") });
         UNIT_ASSERT_VALUES_EQUAL(first.size(), 2);
-        const auto reverse = counters.RegisterSteps({ { "SNAPSHOT" }, { "DELETION" } });
+        const auto reverse = counters.RegisterSteps({ MakeStep("SNAPSHOT"), MakeStep("DELETION") });
         UNIT_ASSERT_VALUES_EQUAL(reverse.size(), 2);
         counters.AddStepReadBytes(first[0], 1);
         counters.AddStepReadBytes(first[1], 2);
@@ -229,25 +280,25 @@ Y_UNIT_TEST_SUITE(TestScriptStats) {
         std::vector<TString> firstOrder;
         std::vector<TString> reverseOrder;
         for (const auto& step : stats) {
-            const ui64 bytes = step.Statistics.ReadBytes.Sum;
+            const ui64 bytes = step.GetReadBytes().GetSum();
             if (bytes & 3) {
-                firstOrder.push_back(step.Name);
+                firstOrder.push_back(step.GetName());
             }
             if (bytes & 12) {
-                reverseOrder.push_back(step.Name);
+                reverseOrder.push_back(step.GetName());
             }
         }
         UNIT_ASSERT_VALUES_EQUAL(firstOrder, (std::vector<TString>{ "DELETION", "SNAPSHOT" }));
         UNIT_ASSERT_VALUES_EQUAL(reverseOrder, (std::vector<TString>{ "SNAPSHOT", "DELETION" }));
 
-        const auto subsequence = counters.RegisterSteps({ { "SNAPSHOT" }, { "DELETION" } });
+        const auto subsequence = counters.RegisterSteps({ MakeStep("SNAPSHOT"), MakeStep("DELETION") });
         UNIT_ASSERT_VALUES_EQUAL(subsequence.size(), 2);
         counters.AddStepReadBytes(subsequence[1], 16);
         const auto after = counters.GetStepStats();
         UNIT_ASSERT_VALUES_EQUAL(after.size(), 3);
         for (size_t i = 0; i < stats.size(); ++i) {
-            const ui64 bytes = stats[i].Statistics.ReadBytes.Sum;
-            UNIT_ASSERT_VALUES_EQUAL(after[i].Statistics.ReadBytes.Sum, bytes + ((bytes & 8) ? 16 : 0));
+            const ui64 bytes = stats[i].GetReadBytes().GetSum();
+            UNIT_ASSERT_VALUES_EQUAL(after[i].GetReadBytes().GetSum(), bytes + ((bytes & 8) ? 16 : 0));
         }
     }
 
@@ -259,14 +310,14 @@ Y_UNIT_TEST_SUITE(TestScriptStats) {
         const auto record = [&](const auto& scanCounters, bool& consistent) {
             start.arrive_and_wait();
             for (size_t i = 0; i < iterations; ++i) {
-                const auto handles = scanCounters.RegisterSteps({ { "DELETION" } });
+                const auto handles = scanCounters.RegisterSteps({ MakeStep("DELETION") });
                 if (handles.size() != 1) {
                     consistent = false;
                     return;
                 }
                 scanCounters.RecordStepExecution(handles.front(), TDuration::MicroSeconds(1), 1, std::nullopt, std::nullopt, std::nullopt);
                 const auto stats = scanCounters.GetStepStats();
-                if (stats.size() != 1 || stats.front().Statistics.Calls != stats.front().Statistics.InputRows.Count) {
+                if (stats.size() != 1 || stats.front().GetCalls() != stats.front().GetInputRows().GetCount()) {
                     consistent = false;
                     return;
                 }
@@ -283,9 +334,9 @@ Y_UNIT_TEST_SUITE(TestScriptStats) {
         UNIT_ASSERT(secondConsistent);
         const auto stats = counters.GetStepStats();
         UNIT_ASSERT_VALUES_EQUAL(stats.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(stats.front().Statistics.Calls, 2 * iterations);
-        UNIT_ASSERT_VALUES_EQUAL(stats.front().Statistics.ActiveTime.MicroSeconds(), 2 * iterations);
-        UNIT_ASSERT_VALUES_EQUAL(stats.front().Statistics.InputRows.Sum, 2 * iterations);
+        UNIT_ASSERT_VALUES_EQUAL(stats.front().GetCalls(), 2 * iterations);
+        UNIT_ASSERT_VALUES_EQUAL(stats.front().GetActiveTimeUs(), 2 * iterations);
+        UNIT_ASSERT_VALUES_EQUAL(stats.front().GetInputRows().GetSum(), 2 * iterations);
     }
 }
 
@@ -296,45 +347,41 @@ Y_UNIT_TEST_SUITE(TestScanStatsSnapshot) {
         const auto copy = counters;
         UNIT_ASSERT(counters.GetStepStats().empty());
 
-        const auto handles = copy.RegisterSteps({ { "reserve", TReserveMemoryStepDetails{} }, { "PREDICATE" } });
+        const auto handles = copy.RegisterSteps({ MakeReserveStep(), MakeStep("PREDICATE") });
         const auto registered = counters.GetStepStats();
         UNIT_ASSERT_VALUES_EQUAL(registered.size(), 2);
-        UNIT_ASSERT(!std::get<TReserveMemoryStepDetails>(registered[0].Details).RequestedBytes);
+        UNIT_ASSERT(!registered[0].GetReserveMemory().HasRequestedBytes());
 
-        copy.UpdateStepDetails<TReserveMemoryStepDetails>(handles[0], [](auto& details) {
-            details.RequestedBytes = 0;
-        });
+        copy.AddStepRequestedBytes(handles[0], 0);
         copy.RecordStepExecution(handles[0], TDuration::MicroSeconds(7), 0, std::nullopt, 13, 17);
         copy.AddStepWait(handles[0], TDuration::MicroSeconds(11));
         copy.AddStepReadBytes(handles[0], 19);
         copy.RecordStepExecution(handles[1], TDuration::MicroSeconds(1), 2, 1, std::nullopt, std::nullopt);
         const auto snapshot = counters.GetStepStats();
         const auto& step = snapshot[0];
-        UNIT_ASSERT_VALUES_EQUAL(step.Name, "reserve");
-        const auto& requestedBytes = std::get<TReserveMemoryStepDetails>(step.Details).RequestedBytes;
-        UNIT_ASSERT(requestedBytes);
-        UNIT_ASSERT_VALUES_EQUAL(*requestedBytes, 0);
-        const auto& stats = step.Statistics;
-        UNIT_ASSERT_VALUES_EQUAL(stats.Calls, 1);
-        UNIT_ASSERT_VALUES_EQUAL(stats.ActiveTime.MicroSeconds(), 7);
-        UNIT_ASSERT_VALUES_EQUAL(stats.WaitTime.MicroSeconds(), 11);
-        UNIT_ASSERT_VALUES_EQUAL(stats.InputRows.Count, 1);
-        UNIT_ASSERT_VALUES_EQUAL(stats.InputRows.Sum, 0);
-        UNIT_ASSERT_VALUES_EQUAL(stats.OutputRows.Count, 0);
-        UNIT_ASSERT_VALUES_EQUAL(stats.InputBytes.Sum, 13);
-        UNIT_ASSERT_VALUES_EQUAL(stats.OutputBytes.Sum, 17);
-        UNIT_ASSERT_VALUES_EQUAL(stats.ReadBytes.Sum, 19);
-        UNIT_ASSERT_VALUES_EQUAL(snapshot[1].Name, "PREDICATE");
-        UNIT_ASSERT(std::holds_alternative<std::monostate>(snapshot[1].Details));
-        UNIT_ASSERT_VALUES_EQUAL(snapshot[1].Statistics.Calls, 1);
-        UNIT_ASSERT_VALUES_EQUAL(registered[0].Statistics.Calls, 0);
+        UNIT_ASSERT_VALUES_EQUAL(step.GetName(), "reserve");
+        UNIT_ASSERT(step.GetReserveMemory().HasRequestedBytes());
+        UNIT_ASSERT_VALUES_EQUAL(step.GetReserveMemory().GetRequestedBytes(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(step.GetCalls(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(step.GetActiveTimeUs(), 7);
+        UNIT_ASSERT_VALUES_EQUAL(step.GetWaitTimeUs(), 11);
+        UNIT_ASSERT_VALUES_EQUAL(step.GetInputRows().GetCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(step.GetInputRows().GetSum(), 0);
+        UNIT_ASSERT(!step.HasOutputRows());
+        UNIT_ASSERT_VALUES_EQUAL(step.GetInputBytes().GetSum(), 13);
+        UNIT_ASSERT_VALUES_EQUAL(step.GetOutputBytes().GetSum(), 17);
+        UNIT_ASSERT_VALUES_EQUAL(step.GetReadBytes().GetSum(), 19);
+        UNIT_ASSERT_VALUES_EQUAL(snapshot[1].GetName(), "PREDICATE");
+        UNIT_ASSERT_VALUES_EQUAL(snapshot[1].GetDetailsCase(), TStep::DETAILS_NOT_SET);
+        UNIT_ASSERT_VALUES_EQUAL(snapshot[1].GetCalls(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(registered[0].GetCalls(), 0);
     }
 
     Y_UNIT_TEST(ConcurrentWritesAppearInCumulativeSnapshots) {
         using namespace NKikimr::NColumnShard;
         const TConcreteScanCounters counters(TScanCounters("TestScript"), nullptr);
         const auto copy = counters;
-        const auto handle = counters.RegisterSteps({ { "step" } }).front();
+        const auto handle = counters.RegisterSteps({ MakeStep("step") }).front();
 
         constexpr ui64 Iterations = 100;
         std::barrier start(2);
@@ -350,9 +397,9 @@ Y_UNIT_TEST_SUITE(TestScanStatsSnapshot) {
         bool consistent = true;
         const auto take = [&] {
             const auto snapshot = counters.GetStepStats();
-            const auto& stats = snapshot[0].Statistics;
-            const auto calls = stats.Calls;
-            consistent &= calls >= observedCalls && calls == stats.InputRows.Count;
+            const auto& stats = snapshot[0];
+            const auto calls = stats.GetCalls();
+            consistent &= calls >= observedCalls && calls == stats.GetInputRows().GetCount();
             observedCalls = calls;
         };
         for (ui64 i = 0; i < Iterations; ++i) {

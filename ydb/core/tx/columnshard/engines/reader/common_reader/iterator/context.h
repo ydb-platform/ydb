@@ -42,6 +42,10 @@ protected:
     std::shared_ptr<TColumnsSet> EmptyColumns = std::make_shared<TColumnsSet>();
 
 public:
+    virtual bool SupportsCsScanStatistics() const {
+        return false;
+    }
+
     std::shared_ptr<TFetchingScript> GetColumnsFetchingPlan(const IDataSource& source, const bool isFinalSyncPoint) {
         return DoGetColumnsFetchingPlan(source, isFinalSyncPoint);
     }

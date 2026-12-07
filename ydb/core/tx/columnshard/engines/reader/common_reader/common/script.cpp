@@ -47,14 +47,6 @@ std::vector<NColumnShard::TStepColumn> ResolveStatisticsColumns(const std::set<u
     return columns;
 }
 
-NColumnShard::TStepDetails BuildShardingFilterStatistics(const TSpecialReadContext* context) {
-    NColumnShard::TShardingFilterStepDetails details;
-    if (context) {
-        details.Columns = ResolveStatisticsColumns(context->GetShardingColumns()->GetColumnIds(), context);
-    }
-    return details;
-}
-
 TString TFetchingScript::ProfileDebugString() const {
     TStringBuilder sb;
     TStringBuilder sbBranch;
@@ -121,7 +113,7 @@ TFetchingScriptBuilder::TFetchingScriptBuilder(const TSpecialReadContext& contex
     : TFetchingScriptBuilder(context.GetReadMetadata()->GetResultSchema(), context.GetMergeColumns())
 {
     if (HasAppData() && AppData()->FeatureFlags.GetEnableColumnShardStats() &&
-        context.GetReadMetadata()->GetStatsMode() >= NYql::NDqProto::DQ_STATS_MODE_PROFILE) {
+        context.GetReadMetadata()->GetStatsMode() >= NYql::NDqProto::DQ_STATS_MODE_PROFILE && context.SupportsCsScanStatistics()) {
         Counters = &context.GetCommonContext()->GetCounters();
         StatisticsContext = &context;
     }

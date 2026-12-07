@@ -59,19 +59,6 @@ struct TDeletionFilterStepDetails {
     void Merge(const TDeletionFilterStepDetails& other);
 };
 
-struct TSnapshotFilterStepDetails {
-    struct TSnapshot {
-        ui64 PlanStep;
-        ui64 TxId;
-
-        bool operator==(const TSnapshot&) const = default;
-    };
-
-    std::vector<TSnapshot> Snapshots;
-
-    void Merge(const TSnapshotFilterStepDetails& other);
-};
-
 struct TLimitStepDetails {
     struct TLimit {
         ui64 Limit;
@@ -105,8 +92,7 @@ struct TBuildResultStepDetails {
 };
 
 using TStepDetails = std::variant<std::monostate, TReserveMemoryStepDetails, TFetchColumnsStepDetails, TAssembleStepDetails, TPKFilterDetails,
-    TShardingFilterStepDetails, TDeletionFilterStepDetails, TSnapshotFilterStepDetails, TLimitStepDetails, TPrepareResultStepDetails,
-    TBuildResultStepDetails>;
+    TShardingFilterStepDetails, TDeletionFilterStepDetails, TLimitStepDetails, TPrepareResultStepDetails, TBuildResultStepDetails>;
 
 struct TStepDescription {
     TString Name;

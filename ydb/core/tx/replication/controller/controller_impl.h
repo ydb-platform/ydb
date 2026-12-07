@@ -71,8 +71,6 @@ private:
         Verifying = 6,
     };
 
-    static constexpr ui8 LegacyFlushingTargetPhase = 5;
-
     struct TSchemaBarrier {
         ESchemaBarrierPhase Phase = ESchemaBarrierPhase::Collecting;
         NKikimrReplication::TSchemaChange Schema;

@@ -1011,7 +1011,8 @@ class TController::TTxSchemaChangeDstAlterResult : public TTxBase {
 
     bool ResetsHeartbeats() const {
         const auto replication = Self->Find(Event->Get()->ReplicationId);
-        return Event->Get()->IsSuccess() && replication && IsGlobalConsistency(*replication);
+        return Event->Get()->IsSuccess() && !Event->Get()->RequiresTxIdCapture
+            && replication && IsGlobalConsistency(*replication);
     }
 
 public:

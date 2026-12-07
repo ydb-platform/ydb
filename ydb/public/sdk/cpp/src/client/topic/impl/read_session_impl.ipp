@@ -2208,7 +2208,7 @@ void TSingleClusterReadSessionImpl<UseMigrationProtocol>::AbortImpl(TDeferredAct
         Aborting = true;
         if constexpr (!UseMigrationProtocol) {
             if (ReaderMetrics) {
-                ReaderMetrics->MarkPartitionAssignmentsTerminal();
+                ReaderMetrics->ResetPartitionAssignments();
             }
         }
         CallCloseCallbackImpl(deferred);

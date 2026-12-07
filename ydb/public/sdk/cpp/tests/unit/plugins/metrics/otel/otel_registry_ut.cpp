@@ -323,7 +323,7 @@ Y_UNIT_TEST_SUITE(OtelTopicReaderMetricsIntegration) {
         ExpectAssignmentGauges(f, {}, {});
         neverAssigned->GetTopic("orders");
         neverAssigned->Export();
-        neverAssigned->MarkPartitionAssignmentsTerminal();
+        neverAssigned->ResetPartitionAssignments();
         neverAssigned.reset();
         ExpectAssignmentGauges(f, {}, {});
 
@@ -365,7 +365,7 @@ Y_UNIT_TEST_SUITE(OtelTopicReaderMetricsIntegration) {
         orders->UpdateCommitOffsetLagMaxRequestedEnd(4, 999);
         ExpectAssignmentGauges(f, {{"orders", 1}}, {{"orders", 0}});
 
-        reader->MarkPartitionAssignmentsTerminal();
+        reader->ResetPartitionAssignments();
         ExpectAssignmentGauges(f, {}, {});
         orders.reset();
         returns.reset();
@@ -389,12 +389,12 @@ Y_UNIT_TEST_SUITE(OtelTopicReaderMetricsIntegration) {
         ExpectAssignmentGauges(f, {{"first/orders", 1}, {"second/orders", 1}},
             {{"first/orders", 7}, {"second/orders", 3}}, true, true);
 
-        first->MarkPartitionAssignmentsTerminal();
+        first->ResetPartitionAssignments();
         ExpectAssignmentGauges(f, {{"second/orders", 1}}, {{"second/orders", 3}}, true, true);
         first->Export();
         firstTopic.reset();
         first.reset();
-        second->MarkPartitionAssignmentsTerminal();
+        second->ResetPartitionAssignments();
         secondTopic.reset();
         second.reset();
         ExpectAssignmentGauges(f, {}, {});

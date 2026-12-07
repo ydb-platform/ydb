@@ -564,6 +564,28 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         UNIT_ASSERT_VALUES_EQUAL(registrations.at(CommitOffsetLagMaxName), 2);
     }
 
+    Y_UNIT_TEST(AssignmentGaugesFollowHooksWithoutExport) {
+        auto registry = std::make_shared<TRecordingMetricRegistry>();
+        TReaderMetrics metrics(registry, {});
+        auto topic = metrics.GetTopic(UnitTopic);
+        topic->StartPartitionAssignment(1, 10);
+        metrics.Export();
+
+        topic->UpdateCommitOffsetLagMaxRequestedEnd(1, 15);
+        UNIT_ASSERT(registry->Observe(CommitOffsetLagMaxName, UnitTopicLabels) == 5.0);
+        topic->StartPartitionAssignment(2, 20);
+        topic->UpdateCommitOffsetLagMaxRequestedEnd(2, 30);
+        UNIT_ASSERT(registry->Observe(PartitionSessionCountName, UnitTopicLabels) == 2.0);
+        UNIT_ASSERT(registry->Observe(CommitOffsetLagMaxName, UnitTopicLabels) == 10.0);
+        topic->RemovePartitionAssignment(2);
+        UNIT_ASSERT(registry->Observe(CommitOffsetLagMaxName, UnitTopicLabels) == 5.0);
+        topic->UpdateCommitOffsetLagMaxAcknowledged(1, 15);
+        UNIT_ASSERT(registry->Observe(CommitOffsetLagMaxName, UnitTopicLabels) == 0.0);
+        metrics.ResetPartitionAssignments();
+        UNIT_ASSERT(!registry->Observe(PartitionSessionCountName, UnitTopicLabels));
+        UNIT_ASSERT(!registry->Observe(CommitOffsetLagMaxName, UnitTopicLabels));
+    }
+
     Y_UNIT_TEST(PartitionGaugesRetireAndReappear) {
         auto registry = std::make_shared<TRecordingMetricRegistry>();
         TReaderMetrics reader(registry, {{"reader.name", "reader"}});

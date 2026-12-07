@@ -69,26 +69,25 @@ public:
             std::uint64_t Lag() const noexcept;
         };
 
+        // Written under AssignmentLock by the hooks, read by the gauge callbacks during collection.
         struct TAssignmentSnapshot {
-            std::atomic<std::uint64_t> Epoch = 0;
             std::atomic<std::uint64_t> Count = 0;
             std::atomic<std::uint64_t> Lag = 0;
         };
 
-        TTopic(NMetrics::TLabels labels, std::shared_ptr<const std::atomic<std::uint64_t>> assignmentsEpoch);
-        bool PublishPartitionAssignments() noexcept;
+        explicit TTopic(NMetrics::TLabels labels);
+        void ClearPartitionAssignments() noexcept;
+        void PublishLocked() noexcept;
         void RemovePartitionAssignmentLocked(std::uint64_t incarnationId) noexcept;
         void UpdatePartitionOffsets(std::uint64_t incarnationId, std::optional<std::uint64_t> requested,
             std::optional<std::uint64_t> acknowledged) noexcept;
 
         const NMetrics::TLabels Labels;
 
-        std::mutex AssignmentLock;
-        const std::shared_ptr<const std::atomic<std::uint64_t>> AssignmentsEpoch;
-        const std::shared_ptr<TAssignmentSnapshot> AssignmentSnapshot = std::make_shared<TAssignmentSnapshot>();
-        std::uint64_t AssignmentEpoch = 0;
+        std::mutex AssignmentLock; // never held across a registry call
         std::unordered_map<std::uint64_t, TPartitionOffsets> PartitionOffsets;
         std::multiset<std::uint64_t> PartitionLags;
+        const std::shared_ptr<TAssignmentSnapshot> Snapshot = std::make_shared<TAssignmentSnapshot>();
 
         std::shared_ptr<NMetrics::IObservableGauge> CountGauge; // export pass only
         std::shared_ptr<NMetrics::IObservableGauge> LagGauge; // export pass only
@@ -107,7 +106,6 @@ public:
     // Reader threads, under the session lock.
     std::shared_ptr<TTopic> GetTopic(const std::string& path);
     void ResetPartitionAssignments() noexcept;
-    void MarkPartitionAssignmentsTerminal() noexcept;
 
     // Requests the final export. Called when the read session is destroyed; any thread.
     void Stop();
@@ -132,8 +130,6 @@ private:
     const NMetrics::TLabels Labels;
     std::shared_ptr<TGRpcConnectionsImpl> Connections; // empty when constructed without Create()
 
-    const std::shared_ptr<std::atomic<std::uint64_t>> AssignmentsEpoch =
-        std::make_shared<std::atomic<std::uint64_t>>(0);
     std::mutex Lock; // never held across a registry call
     std::unordered_map<std::string, std::shared_ptr<TTopic>> Topics;
     NYdbGrpc::IQueueClientContextPtr TimerContext; // current timer; cleared by Stop() or a failed Arm()

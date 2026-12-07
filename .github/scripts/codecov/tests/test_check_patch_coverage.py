@@ -150,7 +150,17 @@ class PatchTotalsTest(unittest.TestCase):
         self.assertFalse(totals.passes(Decimal(80)))
         result = totals.check_result(gate.PatchPolicy(Decimal(80), Decimal(0)))
         self.assertEqual(result["conclusion"], "failure")
-        self.assertEqual(result["output"]["title"], "79.99999% of changed lines covered (target 80.00%)")
+        self.assertEqual(result["description"], "patch 79% (target 80%)")
+
+    def test_patch_does_not_display_full_coverage_when_a_line_is_missed(self):
+        result = gate.Totals(999, 1, 0).check_result(gate.PatchPolicy(Decimal(80), Decimal(0)))
+        self.assertEqual(result, {"conclusion": "success", "description": "patch 99% (target 80%)"})
+
+    def test_pass_at_fractional_target_explains_the_display_rounding(self):
+        result = gate.Totals(805, 195, 0).check_result(gate.PatchPolicy(Decimal("80.5"), Decimal(0)))
+        self.assertEqual(
+            result, {"conclusion": "success", "description": "patch 80% (target 80.5%; patch rounded down)"},
+        )
 
     def test_only_changed_lines_are_counted(self):
         totals = gate.Totals()
@@ -460,15 +470,17 @@ class CliTest(unittest.TestCase):
 
     def test_check_result_separates_valid_measurement_from_threshold_failure(self):
         output = self.root / "check.json"
-        for kinds, expected, percent in (("HHHP", "failure", "75.00"),
-                                         ("HHHHM", "success", "80.00"),
-                                         ("H", "success", "100.00")):
+        for kinds, expected, percent in (("HHHP", "failure", "75"),
+                                         ("HHHHM", "success", "80"),
+                                         ("H", "success", "100"),
+                                         ("HHM", "failure", "66")):
             with self.subTest(kinds=kinds):
                 self.assertEqual(self.invoke(self.args(kinds) + ["--check-result", str(output)]), 0)
                 result = json.loads(output.read_text())
                 self.assertEqual(result["conclusion"], expected)
-                self.assertEqual(result["output"]["title"], f"{percent}% of changed lines covered (target 80.00%)")
-                self.assertIn(f"{kinds.count('H')}/{len(kinds)}", result["output"]["summary"])
+                self.assertEqual(result["description"], f"patch {percent}% (target 80%)")
+                self.assertEqual(result["upload_name"], UPLOAD)
+                self.assertIn(f"{kinds.count('H')}/{len(kinds)} covered", self.summary.read_text())
 
     def test_check_result_reports_effective_minimum_when_tolerance_is_nonzero(self):
         self.policy.write_text(json.dumps(policy_config("85.001%", "5.001%")))
@@ -476,7 +488,7 @@ class CliTest(unittest.TestCase):
         self.assertEqual(self.invoke(self.args("HHHHM") + ["--check-result", str(output)]), 0)
         result = json.loads(output.read_text())
         self.assertEqual(result["conclusion"], "success")
-        self.assertEqual(result["output"]["title"], "80.00% of changed lines covered (target 85.001%, minimum 80.00%)")
+        self.assertEqual(result["description"], "patch 80% (target 85.001%, min 80%)")
 
     def test_empty_patch_check_is_neutral_without_fictitious_percentage(self):
         output = self.root / "check.json"
@@ -484,7 +496,7 @@ class CliTest(unittest.TestCase):
         self.assertEqual(self.invoke(args + ["--check-result", str(output)]), 0)
         result = json.loads(output.read_text())
         self.assertEqual(result["conclusion"], "neutral")
-        self.assertEqual(result["output"]["title"], "No changed lines measured")
+        self.assertEqual(result["description"], "patch n/a (no measured lines)")
 
     def test_invalid_receipt_does_not_produce_a_check_result(self):
         output = self.root / "check.json"

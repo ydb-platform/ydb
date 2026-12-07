@@ -376,19 +376,21 @@ jobs:
         run: rm -f -- /tmp/ydb_service_account.json
 
   patch:
-    name: Publish patch coverage checks
+    name: Publish coverage statuses
     needs: [detect, coverage]
+    # A failed matrix entry must not hide another suite's valid report.
     if: >-
+      !cancelled() &&
       github.event_name == 'pull_request_target' &&
       needs.detect.result == 'success' &&
       needs.detect.outputs.should_run == 'true' &&
-      needs.coverage.result == 'success'
-    # Only the trusted publisher can write checks; the job that builds PR code cannot.
+      (needs.coverage.result == 'success' || needs.coverage.result == 'failure')
+    # Only the trusted publisher can write statuses; the job that builds PR code cannot.
     permissions:
       actions: read
       contents: read
       pull-requests: read
-      checks: write
+      statuses: write
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -463,13 +465,14 @@ jobs:
         uses: actions/github-script@v8
         env:
           MATRIX: ${{ needs.detect.outputs.matrix }}
+          PR_BASE_SHA: ${{ needs.detect.outputs.base_sha }}
           PR_HEAD_SHA: ${{ needs.detect.outputs.report_sha }}
           RESULT_DIR: ${{ steps.measure.outputs.result_dir }}
         with:
           script: |
             const publish = require('./.github/scripts/codecov/publish_patch_checks.js');
             await publish({github, context, core, suites: JSON.parse(process.env.MATRIX),
-              head: process.env.PR_HEAD_SHA, resultDir: process.env.RESULT_DIR});
+              base: process.env.PR_BASE_SHA, head: process.env.PR_HEAD_SHA, resultDir: process.env.RESULT_DIR});
 
       - name: Explain main baseline availability
         # Project comparisons are informational context, not a prerequisite for

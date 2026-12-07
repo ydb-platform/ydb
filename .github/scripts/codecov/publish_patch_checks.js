@@ -3,18 +3,97 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 
-const components = new Map([['cli', 'CLI'], ['cpp_sdk', 'SDK'], ['cli_workload', 'workload']]);
+const components = new Map([['cli', 'cli'], ['cpp_sdk', 'sdk'], ['cli_workload', 'workload']]);
+const sha = /^[a-f0-9]{40}$/;
+const codecovRepo = 'https://api.codecov.io/api/v2/github/ydb-platform/repos/ydb';
 
-async function readResult(resultDir, suite) {
-  const { conclusion, output } = JSON.parse(await fs.readFile(path.join(resultDir, suite + '.json'), 'utf8'));
+async function readResult(resultDir, suite, run) {
+  const { conclusion, description, upload_name: upload } = JSON.parse(
+    await fs.readFile(path.join(resultDir, suite + '.json'), 'utf8'));
   if (!['success', 'failure', 'neutral'].includes(conclusion) ||
-      typeof output?.title !== 'string' || !output.title || typeof output.summary !== 'string' || !output.summary) {
+      typeof description !== 'string' || !description.trim() || description.length > 140 ||
+      /[\x00-\x1f\x7f]/.test(description)) {
     throw new Error('Invalid patch coverage result');
   }
-  return { conclusion, output: { title: output.title, summary: output.summary } };
+  // Commit statuses have no neutral state. A patch with no measured executable
+  // lines is not below target; the description distinguishes it from a pass.
+  if (conclusion === 'neutral') return { state: 'success', description: 'patch n/a (no measured lines)' };
+  const prefix = `${suite}-${run}-`;
+  const uploadName = typeof upload === 'string' && upload.startsWith(prefix) &&
+    /^[1-9]\d*$/.test(upload.slice(prefix.length)) ? upload : null;
+  return { state: conclusion, description, uploadName };
 }
 
-module.exports = async function publishPatchChecks({ github, context, core, suites, head, resultDir }) {
+function coverageHundredths(totals) {
+  if (!Number.isSafeInteger(totals?.lines) || totals.lines < 1 ||
+      !Number.isFinite(totals.coverage) || totals.coverage < 0 || totals.coverage > 100) return null;
+  return Math.round(totals.coverage * 100);
+}
+
+async function projectSuffixes(fetchImpl, base, head, candidates) {
+  const suffixes = new Map();
+  if (!candidates.length) return suffixes;
+
+  try {
+    // Codecov may not have processed this upload or the exact base yet. Make a
+    // bounded best-effort lookup; no polling, substitute baseline or credentials.
+    const signal = AbortSignal.timeout(4000);
+    async function get(url) {
+      const response = await fetchImpl(url, { signal, redirect: 'error' });
+      if (!response.ok) throw new Error('Codecov comparison unavailable');
+      return response.json();
+    }
+
+    const uploads = await get(`${codecovRepo}/commits/${head}/uploads/`);
+    if (!Array.isArray(uploads?.results) || uploads.next) return suffixes;
+    const eligible = candidates.filter(({ suite, result }) => {
+      const merged = uploads.results.filter(upload => upload?.state === 'merged' &&
+        Array.isArray(upload.flags) && upload.flags.includes(suite));
+      // The totals in Codecov are per flag and can include earlier uploads at
+      // this SHA. Don't show numbers that could mix more than our exact report.
+      return merged.length === 1 && merged[0].flags.length === 1 && merged[0].name === result.uploadName;
+    });
+    if (!eligible.length) return suffixes;
+
+    const flags = await get(`${codecovRepo}/compare/flags?base=${base}&head=${head}`);
+    if (!Array.isArray(flags)) return suffixes;
+    for (const { suite } of eligible) {
+      const matches = flags.filter(row => row?.name === suite);
+      if (matches.length !== 1) continue;
+      const before = coverageHundredths(matches[0].base_report_totals);
+      const after = coverageHundredths(matches[0].head_report_totals);
+      if (before === null || after === null) continue;
+      const delta = after - before;
+      const percent = n => (n / 100).toFixed(2) + '%';
+      suffixes.set(suite, ` · total ${percent(after)} (${delta < 0 ? '−' : '+'}${percent(Math.abs(delta))})`);
+    }
+  } catch {
+    // Project totals are display context only. A timeout or API error cannot
+    // change the local verdict or prevent publishing it.
+  }
+  return suffixes;
+}
+
+async function latestOwnRuns(github, owner, repo, head, names, runPrefix) {
+  const runs = new Map();
+  // The endpoint returns statuses newest first. Only the latest one from this
+  // publisher for each context is relevant, not every prior attempt.
+  for await (const { data } of github.paginate.iterator(github.rest.repos.listCommitStatusesForRef, {
+    owner, repo, ref: head, per_page: 100,
+  })) {
+    for (const status of data) {
+      const { context: name, creator, target_url: url } = status;
+      if (!names.has(name) || runs.has(name) || creator?.login !== 'github-actions[bot]' ||
+          typeof url !== 'string' || !url.startsWith(runPrefix)) continue;
+      const id = url.slice(runPrefix.length);
+      if (/^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id))) runs.set(name, Number(id));
+    }
+    if (runs.size === names.size) break;
+  }
+  return runs;
+}
+
+module.exports = async function publishPatchChecks({ github, context, core, suites, base, head, resultDir, fetchImpl = fetch }) {
   if (!Array.isArray(suites) || !suites.length || !suites.every(s => components.has(s)) ||
       new Set(suites).size !== suites.length) {
     throw new Error('Invalid patch coverage components');
@@ -22,54 +101,69 @@ module.exports = async function publishPatchChecks({ github, context, core, suit
   const { owner, repo } = context.repo;
   const pr = context.payload.pull_request;
   const run = context.runId;
-  if (!/^[a-f0-9]{40}$/.test(head) || head !== pr?.head.sha || !Number.isSafeInteger(run) || run <= 0) {
-    throw new Error('Invalid pinned PR head or workflow run');
+  if (!sha.test(base) || base !== pr?.base?.sha || !sha.test(head) || head !== pr?.head?.sha ||
+      !Number.isSafeInteger(pr?.number) || pr.number <= 0 || !Number.isSafeInteger(run) || run <= 0) {
+    throw new Error('Invalid pinned PR base, head or workflow run');
   }
+
+  const pending = await Promise.all(suites.map(async suite => {
+    try {
+      return { suite, result: await readResult(resultDir, suite, run) };
+    } catch (error) {
+      return { suite, error };
+    }
+  }));
+  const suffixes = owner === 'ydb-platform' && repo === 'ydb'
+    ? await projectSuffixes(fetchImpl, base, head, pending.filter(item => item.result?.uploadName))
+    : new Map();
+
+  // Verify PR state and re-run ordering after the optional external request,
+  // immediately before publishing statuses on the pinned head.
   const { data: current } = await github.rest.pulls.get({ owner, repo, pull_number: pr.number });
   if (current.state !== 'open' || current.head.sha !== head ||
       current.base.ref !== 'main' || current.base.repo.full_name !== `${owner}/${repo}`) {
-    core.info('Skipping patch checks: the PR closed, changed base, or moved to another commit.');
+    core.info('Skipping patch statuses: the PR closed, changed target, or moved to another commit.');
     return;
   }
 
-  const errors = [];
-  for (const suite of suites) {
-    const name = `Patch coverage / ${components.get(suite)}`;
-    const prefix = `cpp-codecov:pr-${pr.number}:${suite}:`;
-    const checks = await github.paginate(github.rest.checks.listForRef, {
-      owner, repo, ref: head, check_name: name, filter: 'all', per_page: 100,
-    });
-    const ours = checks.find(c => c.app?.slug === 'github-actions' && c.name === name &&
-      c.external_id?.startsWith(prefix));
-    if (ours && Number(ours.external_id.slice(prefix.length)) > run) {
+  const names = new Map(suites.map(suite => [suite, `coverage/${components.get(suite)} [non-blocking]`]));
+  const runPrefix = `${context.serverUrl}/${owner}/${repo}/actions/runs/`;
+  // Do not publish without checking for newer runs; this read is shared by all suites.
+  const latestRuns = await latestOwnRuns(github, owner, repo, head, new Set(names.values()), runPrefix);
+  const measurementErrors = [];
+  const publicationErrors = [];
+  for (const { suite, result, error } of pending) {
+    const name = names.get(suite);
+    if (latestRuns.get(name) > run) {
       core.info(`Skipping ${name}: a newer workflow run already published its result.`);
       continue;
     }
 
-    let result;
-    try {
-      result = await readResult(resultDir, suite);
-    } catch (error) {
-      errors.push(suite);
+    let state, description;
+    if (error) {
+      measurementErrors.push(suite);
       core.warning(`Could not read the patch coverage result for ${suite}: ${error.message}`);
-      result = {
-        conclusion: 'failure',
-        output: {
-          title: 'Patch coverage could not be measured',
-          summary: 'No valid coverage measurement is available. See the workflow run for diagnostics.',
-        },
-      };
-    }
-    const data = {
-      owner, repo, name, external_id: prefix + run, status: 'completed',
-      details_url: `${context.serverUrl}/${owner}/${repo}/actions/runs/${run}`,
-      ...result,
-    };
-    if (ours) {
-      await github.rest.checks.update({ ...data, check_run_id: ours.id });
+      state = 'error';
+      description = 'Patch coverage could not be measured';
     } else {
-      await github.rest.checks.create({ ...data, head_sha: head });
+      ({ state, description } = result);
+      const suffix = suffixes.get(suite);
+      if (suffix && description.length + suffix.length <= 140) description += suffix;
+    }
+    try {
+      await github.rest.repos.createCommitStatus({
+        owner, repo, sha: head, context: name, target_url: runPrefix + run,
+        state, description,
+      });
+    } catch (error) {
+      const message = `Could not publish ${name}: ${error.message}`;
+      publicationErrors.push(message);
+      core.warning(message);
     }
   }
-  if (errors.length) throw new Error('Missing or invalid patch coverage results: ' + errors.join(', '));
+
+  const problems = [];
+  if (measurementErrors.length) problems.push('Missing or invalid patch coverage results: ' + measurementErrors.join(', '));
+  problems.push(...publicationErrors);
+  if (problems.length) throw new Error(problems.join('\n'));
 };

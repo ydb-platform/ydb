@@ -50,7 +50,7 @@ jobs:
       - name: Check shell syntax
         run: bash -n .github/scripts/codecov/overlay_trusted_codecov_ci.sh
 
-      - name: Test patch check publication
+      - name: Test coverage status publication
         run: node --test .github/scripts/codecov/tests/test_publish_patch_checks.js
 
       - name: Parse YAML

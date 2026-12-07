@@ -9781,20 +9781,20 @@ selector_config: []
             }
             return true;
         };
+        auto request = MakeThreeNodeStateStorageSelfHealRequest();
         runtime.Start();
         for (ui32 nodeId : {1, 2, 3}) {
             fixture.Keepers.push_back(RegisterKeeper(runtime, fixture.Config, nodeId, fixture.State, {}, &bridge, &policy));
-        }
-        UNIT_ASSERT(SimUntil(runtime, [&] { return FindConvergedRoot(runtime, fixture.Keepers) == 1; }));
-        auto request = MakeThreeNodeStateStorageSelfHealRequest();
-        if (loseAdvanceReplies) {
-            CheckStaysConverged(runtime, fixture.Keepers);
         }
         if (migrateSelection) {
             request->Record.MutableSelfHealNodesStateUpdate()->SetPileupReplicas(false);
             UNIT_ASSERT(runtime.WrapInActorContext(fixture.Keepers.front(), [](IActor*) {
                 AppData()->FeatureFlags.SetEnableStateStorageSelfHealRingIndexSelection(true);
             }));
+        }
+        UNIT_ASSERT(SimUntil(runtime, [&] { return FindConvergedRoot(runtime, fixture.Keepers) == 1; }));
+        if (loseAdvanceReplies) {
+            CheckStaysConverged(runtime, fixture.Keepers);
         }
         edge = runtime.AllocateEdgeActor(1);
         runtime.Send(new IEventHandle(fixture.Keepers.front(), edge, request.release()), 1);

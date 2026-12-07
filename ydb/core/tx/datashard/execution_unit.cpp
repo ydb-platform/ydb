@@ -2,6 +2,11 @@
 #include "execution_unit_ctors.h"
 #include "datashard_impl.h"
 
+#include <ydb/core/base/table_index.h>
+#include <ydb/core/tx/replication/common/replica_local.h>
+
+#include <util/generic/algorithm.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
 
 namespace NKikimr {
@@ -171,6 +176,45 @@ THolder<TExecutionUnit> CreateExecutionUnit(EExecutionUnitKind kind,
     return nullptr;
 }
 
+namespace {
+
+bool AllowsKqpWrite(const TDataShard& shard, const TOperation::TPtr& op) {
+    const auto* write = TWriteOperation::TryCastWriteOperation(op);
+    if (!write || !write->GetWriteTx() || !write->GetWriteTx()->GetReplicaLocalIndexWrite()) {
+        return !shard.IsReplicated();
+    }
+
+    const auto& target = write->GetWriteTx()->GetReplicaLocalIndexTarget();
+    if (!target) {
+        return false;
+    }
+    const auto isAllowedTable = [&](TLocalPathId localId, const TUserTable& table) {
+        if (table.IsReplicated()) {
+            return TPathId(shard.GetPathOwnerId(), localId) == target
+                && table.ReplicationConfig.HasRowConsistency()
+                && table.ReplicationConfig.ReplicaLocalFulltext;
+        }
+        return (table.ReplicationConfig.ReplicaLocalFulltext && NTableIndex::IsImplTable(table.Name))
+            || table.Path.EndsWith(NReplication::ReplicaLocalCheckpointSuffix);
+    };
+    const auto& tables = shard.GetUserTables();
+    const auto& operations = write->GetWriteTx()->GetOperations();
+    if (operations.empty()) {
+        // KQP can send the commit of previously buffered writes as a lock-only message.
+        return write->GetWriteTx()->GetKqpLocks()
+            && !tables.empty() && AllOf(tables, [&](const auto& entry) {
+                return isAllowedTable(entry.first, *entry.second);
+            });
+    }
+    return AllOf(operations, [&](const auto& operation) {
+        const auto localId = operation.GetTableId().PathId.LocalPathId;
+        const auto table = tables.find(localId);
+        return table != tables.end() && isAllowedTable(localId, *table->second);
+    });
+}
+
+} // namespace
+
 bool TExecutionUnit::CheckRejectDataTx(TOperation::TPtr op, const TActorContext& ctx) {
     TWriteOperation* writeOp = TWriteOperation::TryCastWriteOperation(op);
     const bool readOnlyAdmission = op->IsReadOnly() || op->HasFlag(TTxFlags::ReadOnlyPrepare);
@@ -280,7 +324,7 @@ bool TExecutionUnit::CheckRejectDataTx(TOperation::TPtr op, const TActorContext&
         return true;
     }
 
-    if (DataShard.IsReplicated() && !(readOnlyAdmission || op->IsCommitWritesTx())) {
+    if (!(readOnlyAdmission || op->IsCommitWritesTx()) && !AllowsKqpWrite(DataShard, op)) {
         TString err = TStringBuilder()
             << "Can't execute write tx at replicated table:"
             << " tablet id: " << DataShard.TabletID();
@@ -328,7 +372,7 @@ bool TExecutionUnit::WillRejectDataTx(TOperation::TPtr op) const {
         return true;
     }
 
-    if (DataShard.IsReplicated() && !(readOnlyAdmission || op->IsCommitWritesTx())) {
+    if (!(readOnlyAdmission || op->IsCommitWritesTx()) && !AllowsKqpWrite(DataShard, op)) {
         return true;
     }
 

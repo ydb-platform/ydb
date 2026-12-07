@@ -3,6 +3,7 @@
 #include "public_events.h"
 #include "private_events.h"
 
+#include <ydb/core/base/statestorage.h>
 #include <ydb/core/tx/replication/service/service.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
 #include <ydb/core/testlib/tablet_helpers.h>
@@ -719,6 +720,83 @@ void RunUnsupportedOnlineIndex(bool sourceCompact, bool destinationCompact, bool
 } // namespace
 
 Y_UNIT_TEST_SUITE(FulltextReplication) {
+    Y_UNIT_TEST(ReplicaLocalRelevanceRow) {
+        NTestHelpers::TFeatureFlags flags;
+        flags.FeatureFlags.SetEnableCompactFulltextIndex(true);
+        flags.FeatureFlags.SetEnableReplicaLocalFulltextReplication(true);
+        NTestHelpers::TEnv env(flags, true, NTestHelpers::ERuntimeMode::RealThreads);
+        auto& runtime = env.GetRuntime();
+        runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)),
+            runtime.Register(CreateReplicationService()));
+        NYdb::NQuery::TQueryClient client(env.GetDriver());
+        const auto query = [&](const TString& text) {
+            return client.ExecuteQuery(text, NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+        };
+        const auto execute = [&](const TString& text) {
+            const auto response = query(text);
+            UNIT_ASSERT_C(response.IsSuccess(), text << ": " << response.GetIssues().ToString());
+        };
+        const auto waitSearch = [&](TStringBuf term, size_t count) {
+            const TString text = TStringBuilder() << "SELECT key FROM `/Root/replica` VIEW idx "
+                << "WHERE FulltextMatch(value, '" << term << "');";
+            const auto deadline = TInstant::Now() + TDuration::Seconds(60);
+            while (true) {
+                const auto response = query(text);
+                if (response.IsSuccess() && response.GetResultSet(0).RowsCount() == count) {
+                    return;
+                }
+                UNIT_ASSERT_C(TInstant::Now() < deadline, text << ": " << response.GetIssues().ToString());
+                Sleep(TDuration::MilliSeconds(100));
+            }
+        };
+
+        execute("CREATE TABLE `/Root/source` (key Uint64 NOT NULL, value Utf8, PRIMARY KEY (key), "
+            "INDEX idx GLOBAL USING fulltext_relevance ON (value) WITH (tokenizer=standard));");
+        execute("UPSERT INTO `/Root/source` (key, value) VALUES (1, 'cats'u);");
+        execute(TStringBuilder() << "CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/source` AS `/Root/replica`"
+            << " WITH (CONNECTION_STRING='grpc://" << env.GetEndpoint() << "/?database=/Root',"
+            << " TOKEN='root@builtin', INITIAL_SCAN=TRUE, CONSISTENCY_LEVEL='ROW');");
+        waitSearch("cats", 1);
+        UNIT_ASSERT(!query("UPSERT INTO `/Root/replica` (key, value) VALUES (2, 'forbidden'u);").IsSuccess());
+
+        NYdb::NTable::TTableClient tableClient(env.GetDriver());
+        auto session = tableClient.CreateSession().GetValueSync().GetSession();
+        const auto describe = [&](const TString& path) {
+            const auto response = session.DescribeTable(path).GetValueSync();
+            UNIT_ASSERT_C(response.IsSuccess(), response.GetIssues().ToString());
+            return response.GetTableDescription().GetChangefeedDescriptions().size();
+        };
+        UNIT_ASSERT_VALUES_EQUAL(describe("/Root/source"), 1);
+        UNIT_ASSERT_VALUES_EQUAL(describe("/Root/source/idx/indexImplTable"), 0);
+        UNIT_ASSERT_VALUES_EQUAL(describe("/Root/source/idx/indexImplDocsTable"), 0);
+        UNIT_ASSERT_VALUES_EQUAL(describe("/Root/source/idx/indexImplStatsTable"), 0);
+
+        const auto controller = env.GetDescription("/Root/replication").GetPathDescription()
+            .GetReplicationDescription().GetControllerId();
+        const auto lookupEdge = runtime.AllocateEdgeActor();
+        const auto generation = [&]() {
+            runtime.Send(new IEventHandle(MakeStateStorageProxyID(), lookupEdge,
+                new TEvStateStorage::TEvLookup(controller, 0)));
+            const auto response = runtime.GrabEdgeEvent<TEvStateStorage::TEvInfo>(lookupEdge);
+            return response && response->Get()->Status == NKikimrProto::OK ? response->Get()->CurrentGeneration : 0;
+        };
+        const auto beforeRestart = generation();
+        UNIT_ASSERT_GT(beforeRestart, 0);
+        ForwardToTablet(runtime, controller, env.GetSender(), new TEvents::TEvPoisonPill());
+        const auto restartDeadline = TInstant::Now() + TDuration::Seconds(30);
+        while (generation() <= beforeRestart) {
+            UNIT_ASSERT_C(TInstant::Now() < restartDeadline, "Replication controller did not restart");
+            Sleep(TDuration::MilliSeconds(100));
+        }
+        InvalidateTabletResolverCache(runtime, controller);
+        execute("UPSERT INTO `/Root/source` (key, value) VALUES (1, 'dogs'u);");
+        waitSearch("dogs", 1);
+        waitSearch("cats", 0);
+        execute("DELETE FROM `/Root/source` WHERE key = 1;");
+        waitSearch("dogs", 0);
+        execute("DROP ASYNC REPLICATION `/Root/replication`;");
+    }
+
     Y_UNIT_TEST(SourceIndexWaitIsVisibleDuringDiscovery) {
         NTestHelpers::TFeatureFlags flags;
         flags.FeatureFlags.SetEnableChangeFeedDrivenIndexBuilds(true);

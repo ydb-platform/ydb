@@ -438,9 +438,11 @@ TVector<ISubOperation::TPtr> CreateIndexedTable(TOperationId nextId, const TTxTr
             }
 
             // A replicated base table keeps its impl tables read-only as well: they are replicated as
-            // separate targets, so the destination must not write them on its own. Async indexes are
-            // the exception: the destination maintains them from the base table changes.
-            if (baseTableDescription.HasReplicationConfig()
+            // separate targets. Async indexes and replica-local full-text indexes are maintained
+            // from the base table changes on the destination.
+            if (baseTableDescription.GetReplicationConfig().GetReplicaLocalFulltext()) {
+                implTableDesc.MutableReplicationConfig()->SetReplicaLocalFulltext(true);
+            } else if (baseTableDescription.HasReplicationConfig()
                     && baseTableDescription.GetReplicationConfig().GetMode()
                         == NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY
                     && GetIndexType(indexDescription) != NKikimrSchemeOp::EIndexTypeGlobalAsync)

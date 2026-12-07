@@ -5,6 +5,7 @@
 #include <ydb/core/protos/replication.pb.h>
 
 #include <google/protobuf/util/message_differencer.h>
+#include <util/generic/algorithm.h>
 
 namespace NKikimr::NReplication::NController {
 
@@ -34,6 +35,22 @@ inline bool IsFulltextIndex(const Ydb::Table::TableIndexDescription& index) {
     return index.has_global_fulltext_plain_index()
         || index.has_global_fulltext_relevance_index()
         || index.has_global_json_index();
+}
+
+inline bool IsReplicaLocalFulltextSource(const Ydb::Table::DescribeTableResult& table) {
+    if (table.columns_size() != 2 || table.primary_key_size() != 1 || table.primary_key(0) != "key"
+            || table.indexes_size() != 1 || !table.indexes(0).has_global_fulltext_relevance_index()
+            || table.indexes(0).status() != Ydb::Table::TableIndexDescription::STATUS_READY
+            || table.indexes(0).index_columns_size() != 1 || table.indexes(0).index_columns(0) != "value"
+            || table.indexes(0).data_columns_size() != 0)
+    {
+        return false;
+    }
+    const auto key = FindIf(table.columns(), [](const auto& column) { return column.name() == "key"; });
+    const auto value = FindIf(table.columns(), [](const auto& column) { return column.name() == "value"; });
+    return key != table.columns().end() && value != table.columns().end()
+        && key->type().type_id() == Ydb::Type::UINT64
+        && value->type().has_optional_type() && value->type().optional_type().item().type_id() == Ydb::Type::UTF8;
 }
 
 inline TVector<TString> GetBuildingFulltextIndexes(const Ydb::Table::DescribeTableResult& table) {

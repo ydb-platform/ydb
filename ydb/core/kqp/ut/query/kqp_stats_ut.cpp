@@ -498,10 +498,10 @@ Y_UNIT_TEST_TWIN(InFlightCompileResultDroppedFromCacheOnConfigChange, CompileCac
         return TKqpQueryId(TString(DefaultKikimrPublicClusterName), "/Root", "", "root@builtin",
             text, TKqpQuerySettings(NKikimrKqp::QUERY_TYPE_SQL_DML), nullptr, *gucSettings);
     };
-    auto send = [&](const TString& text) {
+    auto send = [&](const TString& text, bool prepare = false) {
         TMaybe<TKqpQueryId> query = makeQuery(text);
         runtime.Send(new IEventHandle(service, edge, new TEvKqp::TEvCompileRequest(
-            token, "", Nothing(), std::move(query), true, false, TInstant::Max(), nullptr, gucSettings,
+            token, "", Nothing(), std::move(query), true, prepare, TInstant::Max(), nullptr, gucSettings,
             Nothing(), std::make_shared<std::atomic<bool>>(true), context)));
     };
     auto recompile = [&](const TString& uid) {
@@ -589,6 +589,19 @@ Y_UNIT_TEST_TWIN(InFlightCompileResultDroppedFromCacheOnConfigChange, CompileCac
     receive(false);
     send(q3);
     receive(true);
+
+    // The active cold PREPARE crosses a generation change before its UID is published.
+    send("SELECT 44 AS stale_prepare;", true);
+    holdCompile();
+    invalidateCache();
+    runtime.Send(blockedCompile.Release());
+    const TString preparedUid = receive(false)->Get()->CompileResult->Uid;
+    runtime.Send(new IEventHandle(service, edge, new TEvKqp::TEvCompileRequest(
+        token, "", preparedUid, Nothing(), true, false, TInstant::Max(), nullptr, gucSettings,
+        Nothing(), std::make_shared<std::atomic<bool>>(true), context)));
+    auto execute = runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(edge, TDuration::Seconds(30));
+    UNIT_ASSERT(execute && execute->Get()->CompileResult);
+    UNIT_ASSERT_VALUES_EQUAL(execute->Get()->CompileResult->Status, CompileCacheV2 ? Ydb::StatusIds::SUCCESS : Ydb::StatusIds::NOT_FOUND);
 }
 
 auto GetYqlStreamIterator(

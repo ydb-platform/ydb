@@ -99,9 +99,10 @@ struct TPreCboFixture {
         Runtime.Send(new IEventHandle(ServiceActor, Edge, request.Release()));
     }
 
-    void SendRecompile(const TString& uid, const TString& user = "root@builtin", TQueryCacheEntryToken stale = {}, bool prepare = false) {
+    void SendRecompile(const TString& uid, const TString& user = "root@builtin", TQueryCacheEntryToken stale = {}, bool prepare = false,
+        TGUCSettings::TPtr guc = std::make_shared<TGUCSettings>()) {
         auto request = MakeHolder<TEvKqp::TEvRecompileRequest>(Token(user), "", uid,
-            Nothing(), prepare, TInstant::Max(), nullptr, std::make_shared<TGUCSettings>(), Nothing(),
+            Nothing(), prepare, TInstant::Max(), nullptr, std::move(guc), Nothing(),
             std::make_shared<std::atomic<bool>>(true), Context());
         request->StaleEntry = std::move(stale);
         Runtime.Send(new IEventHandle(ServiceActor, Edge, request.Release()));
@@ -321,17 +322,35 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
             }
         };
         f.SendByUid(uid);
+        f.Hold();
         if (LegacyFallback) {
-            f.Hold();
             f.ReleaseUncacheable();
             f.Receive(false);
         } else {
+            f.Send(); // This text request has already found the graph when the held failure invalidates it.
+            f.Release();
             UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::INTERNAL_ERROR);
+            f.Receive(false);
         }
         f.SendByUid(uid);
         UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
         f.Send();
         UNIT_ASSERT_UNEQUAL(f.Receive(false)->Uid, uid);
+    }
+
+    Y_UNIT_TEST(RecompileWithDifferentSettingsPreservesPhysicalPlan) {
+        TPreCboFixture f(true);
+        f.Send();
+        const auto prepared = f.Receive(false);
+
+        f.Output = std::make_shared<NTest::TFakePreCboGraph>();
+        auto guc = std::make_shared<TGUCSettings>();
+        guc->Set("search_path", "custom");
+        f.SendRecompile(prepared->Uid, "root@builtin", prepared, false, guc);
+        const auto result = f.Receive(false);
+        UNIT_ASSERT(result->Query->DecodeGUCSettings() == *guc);
+        f.Send();
+        UNIT_ASSERT_EQUAL(f.Receive(true), prepared);
     }
 
     Y_UNIT_TEST(DifferentExecutionSettingsPreservePreparedSnapshot) {

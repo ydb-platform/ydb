@@ -2479,7 +2479,7 @@ private:
     TDqAsyncStats IngressStats;
 
     // MVCC snapshot for consistent reads across all tables.
-    IKqpGateway::TKqpSnapshot Snapshot;
+    const IKqpGateway::TKqpSnapshot Snapshot;
 
     TActorId SchemeCacheRequestTimeoutTimer;
     TDuration SchemeCacheRequestTimeout;
@@ -3002,6 +3002,7 @@ public:
         , IndexDescription(Settings->GetIndexDescription())
         , Database(Settings->GetDatabase())
         , LogPrefix(TStringBuilder() << "TxId: " << txId << ", task: " << taskId << ", CA Id " << computeActorId << ". ")
+        , Snapshot(Settings->GetSnapshot().GetStep(), Settings->GetSnapshot().GetTxId())
         , SchemeCacheRequestTimeout(SCHEME_CACHE_REQUEST_TIMEOUT)
         , PipeCacheId(NKikimr::MakePipePerNodeCacheID(false))
         , PrefixCells(TIndexTableImplReader::ParsePrefixCells(Settings))
@@ -3027,12 +3028,6 @@ public:
         // Plain search with LIMIT likely needs only a few documents, so read in small batches.
         if (Limit > 0 && !MainTableReader->GetWithRelevance() && IndexTableReader->GetIsCompact()) {
             IndexTableReader->SetReadMaxBytes(gFulltextPostingReadMaxBytesWithLimit);
-        }
-
-        if (Settings->HasSnapshot()) {
-            Snapshot = IKqpGateway::TKqpSnapshot(
-                Settings->GetSnapshot().GetStep(),
-                Settings->GetSnapshot().GetTxId());
         }
 
         if (Settings->HasLockTxId()) {

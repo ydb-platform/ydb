@@ -59,19 +59,6 @@ struct TDeletionFilterStepDetails {
     void Merge(const TDeletionFilterStepDetails& other);
 };
 
-struct TLimitStepDetails {
-    struct TLimit {
-        ui64 Limit;
-        bool Reverse;
-
-        bool operator==(const TLimit&) const = default;
-    };
-
-    std::vector<TLimit> Limits;
-
-    void Merge(const TLimitStepDetails& other);
-};
-
 struct TPrepareResultStepDetails {
     std::vector<bool> StartResultBuildingInplace;
 
@@ -92,7 +79,7 @@ struct TBuildResultStepDetails {
 };
 
 using TStepDetails = std::variant<std::monostate, TReserveMemoryStepDetails, TFetchColumnsStepDetails, TAssembleStepDetails, TPKFilterDetails,
-    TShardingFilterStepDetails, TDeletionFilterStepDetails, TLimitStepDetails, TPrepareResultStepDetails, TBuildResultStepDetails>;
+    TShardingFilterStepDetails, TDeletionFilterStepDetails, TPrepareResultStepDetails, TBuildResultStepDetails>;
 
 struct TStepDescription {
     TString Name;

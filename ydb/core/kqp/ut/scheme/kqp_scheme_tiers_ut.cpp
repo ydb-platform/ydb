@@ -278,6 +278,66 @@ Y_UNIT_TEST_SUITE(KqpSchemeTiers) {
         }
     }
 
+    Y_UNIT_TEST_TWIN(CreateReplaceAndResetCoolingPolicy, UseQueryService) {
+        TKikimrRunner kikimr(TierTestSettings());
+        EnableTiers(kikimr);
+        TSchemeTestEnv<UseQueryService> env(kikimr);
+
+        AssertSuccess(env.Execute(R"sql(
+            CREATE TABLE T (
+                Key Uint64 NOT NULL, CreatedAt Timestamp, PRIMARY KEY (Key),
+                TIER cold (), TIER archive ()
+            ) WITH (TTL = Interval("P1D") TO cold ON CreatedAt);
+        )sql"));
+        const auto initial = env.Describe();
+        const auto& relative = initial.GetTieringPolicy();
+        UNIT_ASSERT_VALUES_EQUAL(relative.RulesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(relative.GetRules(0).GetTierId(), FindTier(initial, "cold").GetId());
+        UNIT_ASSERT_VALUES_EQUAL(relative.GetRules(0).RangesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(relative.GetRules(0).GetRanges(0).GetTo().GetRelativeOffsetUs(),
+            TDuration::Days(1).MicroSeconds());
+
+        AssertFailure(env.Execute(R"sql(
+            ALTER TABLE T SET (TTL = Interval("PT1.5S") TO cold ON CreatedAt);
+        )sql"), "whole number of seconds");
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().GetTieringPolicy().DebugString(), relative.DebugString());
+
+        AssertSuccess(env.Execute(R"sql(
+            ALTER TABLE T SET (TTL =
+                RANGE(Date("1970-01-02"), Date("1970-01-05")) TO archive ON CreatedAt,
+                RANGE(Date("1970-01-04"), Date("1970-01-06")) TO archive ON CreatedAt,
+                Interval("P30D") DELETE ON CreatedAt);
+        )sql"));
+        const auto beforeReset = kikimr.GetTestClient().Ls("/Root/T");
+        const auto& table = beforeReset->Record.GetPathDescription().GetTable();
+        const auto& absolute = table.GetPartitionConfig().GetTieringPolicy();
+        UNIT_ASSERT_VALUES_EQUAL(absolute.GetColumnTag(), relative.GetColumnTag());
+        UNIT_ASSERT_VALUES_EQUAL(absolute.RulesSize(), 1);
+        const auto& rule = absolute.GetRules(0);
+        UNIT_ASSERT_VALUES_EQUAL(rule.GetTierId(), FindTier(initial, "archive").GetId());
+        UNIT_ASSERT_VALUES_EQUAL(rule.RangesSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(rule.GetRanges(0).GetFrom().GetAbsoluteMicros(), TDuration::Days(1).MicroSeconds());
+        UNIT_ASSERT_VALUES_EQUAL(rule.GetRanges(0).GetTo().GetAbsoluteMicros(), TDuration::Days(4).MicroSeconds());
+        UNIT_ASSERT_VALUES_EQUAL(rule.GetRanges(1).GetFrom().GetAbsoluteMicros(), TDuration::Days(3).MicroSeconds());
+        UNIT_ASSERT_VALUES_EQUAL(rule.GetRanges(1).GetTo().GetAbsoluteMicros(), TDuration::Days(5).MicroSeconds());
+        const auto& ttl = table.GetTTLSettings().GetEnabled();
+        UNIT_ASSERT_VALUES_EQUAL(ttl.GetColumnName(), "CreatedAt");
+        UNIT_ASSERT_VALUES_EQUAL(ttl.TiersSize(), 1);
+        UNIT_ASSERT(ttl.GetTiers(0).HasDelete());
+        UNIT_ASSERT_VALUES_EQUAL(ttl.GetTiers(0).GetApplyAfterSeconds(), TDuration::Days(30).Seconds());
+
+        AssertFailure(env.Execute(R"sql(
+            ALTER TABLE T SET (TTL =
+                RANGE(Date("1970-01-02"), Date("1970-01-05")) TO cold ON CreatedAt,
+                RANGE(Date("1970-01-04"), Date("1970-01-06")) TO archive ON CreatedAt);
+        )sql"), "overlap");
+        AssertFailure(env.Execute("ALTER TABLE T RESET (TTL);"), "Cannot reset an active tiering policy");
+        const auto afterReset = kikimr.GetTestClient().Ls("/Root/T");
+        const auto& stored = afterReset->Record.GetPathDescription().GetTable();
+        UNIT_ASSERT_VALUES_EQUAL(stored.GetPartitionConfig().GetTieringPolicy().DebugString(), absolute.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(stored.GetTTLSettings().DebugString(), table.GetTTLSettings().DebugString());
+    }
+
     Y_UNIT_TEST_TWIN(CreateAddAndAlterPreserveSettings, UseQueryService) {
         TKikimrRunner kikimr(TierTestSettings());
         EnableTiers(kikimr);

@@ -1057,7 +1057,7 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
     }
 
     if (!PrepareTieringPolicy(alterData->PartitionConfigFull(), op.HasTTLSettings() ? &op.GetTTLSettings() : nullptr,
-            tieringPolicySpecified || changesTieringPolicy, limits, sourceColumns,
+            tieringPolicySpecified || changesTieringPolicy, featureFlags.DisablePgCompatibility, limits, sourceColumns,
             alterData->Columns, colName2Id, errStr)) {
         return nullptr;
     }

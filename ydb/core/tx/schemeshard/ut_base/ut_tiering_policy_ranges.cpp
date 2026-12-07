@@ -102,6 +102,43 @@ void CheckAbsoluteConfig(const NKikimrSchemeOp::TPartitionConfig& config,
 } // namespace
 
 Y_UNIT_TEST_SUITE(TSchemeShardTieringPolicyRanges) {
+    Y_UNIT_TEST(AbsoluteCoolingOnPgColumnRespectsCompatibilityFlag) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableTablePgTypes(true).DisablePgCompatibility(false));
+        auto& flags = runtime.GetAppData().FeatureFlags;
+        flags.SetEnableDataTiering(true);
+        auto table = AbsoluteTieringTable();
+        table.MutableColumns(1)->SetType("pgtimestamp");
+        table.MutablePartitionConfig()->MutableTieringPolicy()->SetFromTTL(true);
+        table.MutableTTLSettings()->MutableDisabled();
+
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", table.DebugString());
+        env.TestWaitNotification(runtime, txId);
+        const auto initial = DescribePath(runtime, "/MyRoot/Table", true);
+        const auto& policy = initial.GetPathDescription().GetTable().GetPartitionConfig().GetTieringPolicy();
+
+        flags.SetDisablePgCompatibility(true);
+        NKikimrSchemeOp::TTableDescription alter;
+        alter.SetName("Table");
+        alter.MutableTTLSettings()->MutableDisabled();
+        auto* replacement = alter.MutablePartitionConfig()->MutableTieringPolicy();
+        replacement->CopyFrom(policy);
+        replacement->MutableRules(0)->MutableRanges(0)->MutableTo()->SetAbsoluteMicros(4000000);
+        AsyncAlterTable(runtime, ++txId, "/MyRoot", alter.DebugString());
+        TestModificationResults(runtime, txId, {
+            {NKikimrScheme::StatusInvalidParameter, "PostgreSQL compatibility is disabled for column 'created'"}});
+        env.TestWaitNotification(runtime, txId);
+
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table" Columns { Name: "extra" Type: "Utf8" }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const auto after = DescribePath(runtime, "/MyRoot/Table", true);
+        UNIT_ASSERT_VALUES_EQUAL(after.GetPathDescription().GetTable().GetPartitionConfig().GetTieringPolicy().DebugString(),
+            policy.DebugString());
+    }
+
     Y_UNIT_TEST(AbsolutePolicyAndMultipleGenerationsReachEveryShardAndSurviveRestart) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);

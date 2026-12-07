@@ -9,6 +9,7 @@
 
 #include <ydb/library/conclusion/status.h>
 
+#include <util/generic/hash.h>
 #include <util/generic/list.h>
 #include <util/string/builder.h>
 
@@ -960,6 +961,7 @@ bool FillTtlSettings(NKikimrSchemeOp::TTableDescription& out, const Ydb::Table::
     }
 
     NKikimrSchemeOp::TTieringPolicySettings policy;
+    THashMap<TString, int> ruleIndexByTier;
     Ydb::Table::TtlSettings relativeTtl;
     relativeTtl.set_run_interval_seconds(in.run_interval_seconds());
     std::optional<TString> columnName;
@@ -1015,7 +1017,8 @@ bool FillTtlSettings(NKikimrSchemeOp::TTableDescription& out, const Ydb::Table::
         if (!tier.has_move_to_tier()) {
             return badRequest("Absolute time ranges can only move rows to a named tier");
         }
-        if (tier.move_to_tier().tier_name().empty()) {
+        const auto& tierName = tier.move_to_tier().tier_name();
+        if (tierName.empty()) {
             return badRequest("Missing target tier name");
         }
         const auto& expression = tier.absolute_time_ranges();
@@ -1025,8 +1028,11 @@ bool FillTtlSettings(NKikimrSchemeOp::TTableDescription& out, const Ydb::Table::
         if (expression.ranges().empty()) {
             return badRequest("Absolute tiering rule has no ranges");
         }
-        auto* rule = policy.AddRules();
-        rule->SetTierName(tier.move_to_tier().tier_name());
+        const auto [it, inserted] = ruleIndexByTier.try_emplace(tierName, policy.RulesSize());
+        if (inserted) {
+            policy.AddRules()->SetTierName(tierName);
+        }
+        auto* rule = policy.MutableRules(it->second);
         for (const auto& range : expression.ranges()) {
             if (!range.has_from_micros() && !range.has_to_micros()) {
                 return badRequest("An absolute range must have at least one boundary");

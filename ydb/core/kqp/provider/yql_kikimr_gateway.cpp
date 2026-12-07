@@ -533,6 +533,9 @@ bool ParseTtlTier(const NNodes::TCoNameValueTupleList& node, TTtlSettings::TTier
     } else if (!hasDelay) {
         error = "Missing TTL interval or RANGE";
         return false;
+    } else if (tier.TierName && tier.ApplyAfter.MicroSecondsOfSecond() != 0) {
+        error = "The cooling interval for a named tier must be a whole number of seconds";
+        return false;
     }
     if (tier.TierName && tier.TierName->empty()) {
         error = "Missing tier name";

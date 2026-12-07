@@ -13,10 +13,6 @@ static inline bool IsDropped(const TTableInfo::TColumn& col) {
     return col.IsDropped();
 }
 
-static inline NScheme::TTypeInfo GetType(const TTableInfo::TColumn& col) {
-    return col.PType;
-}
-
 }
 
 bool IsDeleteTtlEnabled(const NKikimrSchemeOp::TTTLSettings& ttl) {
@@ -27,6 +23,15 @@ bool IsDeleteTtlEnabled(const NKikimrSchemeOp::TTTLSettings& ttl) {
     return !enabled.TiersSize() || AnyOf(enabled.GetTiers(), [](const auto& tier) {
         return tier.HasDelete();
     });
+}
+
+bool ValidateTtlColumnType(const TTableInfo::TColumn& column, NKikimrSchemeOp::TTTLSettings::EUnit unit,
+        bool disablePgCompatibility, TString& errStr) {
+    if (disablePgCompatibility && column.PType.GetTypeId() == NScheme::NTypeIds::Pg) {
+        errStr = Sprintf("PostgreSQL compatibility is disabled for column '%s'", column.Name.c_str());
+        return false;
+    }
+    return NValidation::TTTLValidator::ValidateUnit(column.PType, unit, errStr);
 }
 
 bool ValidateTtlSettings(const NKikimrSchemeOp::TTTLSettings& ttl,
@@ -60,11 +65,6 @@ bool ValidateTtlSettings(const NKikimrSchemeOp::TTTLSettings& ttl,
 
         if (IsDropped(*column)) {
             errStr = Sprintf("Cannot enable TTL on dropped column: '%s'", colName.data());
-            return false;
-        }
-
-        if (disablePgCompatibility && GetType(*column).GetTypeId() == NScheme::NTypeIds::Pg) {
-            errStr = Sprintf("PostgreSQL compatibility is disabled for column '%s'", colName.data());
             return false;
         }
 
@@ -102,7 +102,7 @@ bool ValidateTtlSettings(const NKikimrSchemeOp::TTTLSettings& ttl,
         }
 
         const auto unit = enabled.GetColumnUnit();
-        if (!NValidation::TTTLValidator::ValidateUnit(GetType(*column), unit, errStr)) {
+        if (!ValidateTtlColumnType(*column, unit, disablePgCompatibility, errStr)) {
             return false;
         }
 

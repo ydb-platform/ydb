@@ -10,6 +10,40 @@
 
 namespace NKikimr {
 
+Y_UNIT_TEST_SUITE(ConvertTableTtlSettings) {
+    Y_UNIT_TEST(GroupsAbsoluteRangesByTier) {
+        Ydb::Table::TtlSettings input;
+        const auto addRange = [&](const char* tierName, i64 from, i64 to) {
+            auto* tier = input.mutable_tiered_ttl()->add_tiers();
+            tier->mutable_move_to_tier()->set_tier_name(tierName);
+            auto* expression = tier->mutable_absolute_time_ranges();
+            expression->set_column_name("ts");
+            auto* range = expression->add_ranges();
+            range->set_from_micros(from);
+            range->set_to_micros(to);
+        };
+        addRange("archive", 10, 30);
+        addRange("cold", 40, 50);
+        addRange("archive", 20, 35);
+
+        NKikimrSchemeOp::TTableDescription table;
+        auto code = Ydb::StatusIds::SUCCESS;
+        TString error;
+        UNIT_ASSERT_C(FillTtlSettings(table, input, code, error), error);
+        const auto& policy = table.GetPartitionConfig().GetTieringPolicy();
+        UNIT_ASSERT_VALUES_EQUAL(policy.RulesSize(), 2);
+        const auto& archive = policy.GetRules(0);
+        UNIT_ASSERT_VALUES_EQUAL(archive.GetTierName(), "archive");
+        UNIT_ASSERT_VALUES_EQUAL(archive.RangesSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(archive.GetRanges(0).GetFrom().GetAbsoluteMicros(), 10);
+        UNIT_ASSERT_VALUES_EQUAL(archive.GetRanges(0).GetTo().GetAbsoluteMicros(), 30);
+        UNIT_ASSERT_VALUES_EQUAL(archive.GetRanges(1).GetFrom().GetAbsoluteMicros(), 20);
+        UNIT_ASSERT_VALUES_EQUAL(archive.GetRanges(1).GetTo().GetAbsoluteMicros(), 35);
+        UNIT_ASSERT_VALUES_EQUAL(policy.GetRules(1).GetTierName(), "cold");
+        UNIT_ASSERT_VALUES_EQUAL(policy.GetRules(1).RangesSize(), 1);
+    }
+}
+
 Y_UNIT_TEST_SUITE(ConvertTableMetricsSettings) {
     using TApi = Ydb::Table::MetricsSettings;
     using TInternal = NKikimrSchemeOp::TTableDetailedMetricsSettings;

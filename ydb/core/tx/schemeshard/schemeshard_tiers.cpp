@@ -1,5 +1,4 @@
 #include "schemeshard_info_types.h"
-#include "common/validation.h"
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/localdb.h>
@@ -28,7 +27,7 @@ bool ValidateColumnCodecLevel(EColumnCodec codec, i32 level, TString& errDescr) 
 namespace {
 
 bool ResolveTieringPolicy(TTieringPolicySettings& proto, const TPartitionConfig& config,
-        const TSchemeLimits& limits,
+        const TSchemeLimits& limits, bool disablePgCompatibility,
         const TMap<ui32, TTableInfo::TColumn>& sourceColumns,
         const TMap<ui32, TTableInfo::TColumn>& alterColumns,
         const THashMap<TString, ui32>& colName2Id, TString& errDescr) {
@@ -70,7 +69,7 @@ bool ResolveTieringPolicy(TTieringPolicySettings& proto, const TPartitionConfig&
         errDescr = "Generated columns cannot be used by a tiering policy";
         return false;
     }
-    if (!NValidation::TTTLValidator::ValidateUnit(column->PType, proto.GetUnit(), errDescr)) {
+    if (!ValidateTtlColumnType(*column, proto.GetUnit(), disablePgCompatibility, errDescr)) {
         return false;
     }
 
@@ -184,7 +183,7 @@ bool ApplyDefaultTier(TPartitionConfig& result, const TPartitionConfig& changes,
 } // namespace
 
 bool PrepareTieringPolicy(TPartitionConfig& config, const TTTLSettings* ttl,
-        bool tieringPolicySpecified, const TSchemeLimits& limits,
+        bool tieringPolicySpecified, bool disablePgCompatibility, const TSchemeLimits& limits,
         const TMap<ui32, TTableInfo::TColumn>& sourceColumns,
         const TMap<ui32, TTableInfo::TColumn>& alterColumns,
         const THashMap<TString, ui32>& colName2Id, TString& errDescr) {
@@ -211,11 +210,13 @@ bool PrepareTieringPolicy(TPartitionConfig& config, const TTTLSettings* ttl,
             range->SetToInclusive(true);
         }
         if (fromTtl.RulesSize()) {
-            if (!ResolveTieringPolicy(fromTtl, config, limits, sourceColumns, alterColumns, colName2Id, errDescr)) {
+            if (!ResolveTieringPolicy(fromTtl, config, limits, disablePgCompatibility,
+                    sourceColumns, alterColumns, colName2Id, errDescr)) {
                 return false;
             }
             if (config.HasTieringPolicy() && tieringPolicySpecified) {
-                if (!ResolveTieringPolicy(policy, config, limits, sourceColumns, alterColumns, colName2Id, errDescr)) {
+                if (!ResolveTieringPolicy(policy, config, limits, disablePgCompatibility,
+                        sourceColumns, alterColumns, colName2Id, errDescr)) {
                     return false;
                 }
                 if (NTable::TieringPolicyFromProto(policy) != NTable::TieringPolicyFromProto(fromTtl)) {
@@ -228,7 +229,8 @@ bool PrepareTieringPolicy(TPartitionConfig& config, const TTTLSettings* ttl,
         }
     }
     if (config.HasTieringPolicy() || policy.RulesSize()) {
-        if (!resolved && !ResolveTieringPolicy(policy, config, limits, sourceColumns, alterColumns, colName2Id, errDescr)) {
+        if (!resolved && !ResolveTieringPolicy(policy, config, limits, tieringPolicySpecified && disablePgCompatibility,
+                sourceColumns, alterColumns, colName2Id, errDescr)) {
             return false;
         }
         config.MutableTieringPolicy()->CopyFrom(policy);

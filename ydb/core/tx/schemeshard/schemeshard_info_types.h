@@ -4959,12 +4959,15 @@ struct TTestShardSetInfo : public TSimpleRefCount<TTestShardSetInfo> {
 // tieringPolicySpecified distinguishes an explicit replacement from inheritance.
 bool PrepareTieringPolicy(NKikimrSchemeOp::TPartitionConfig& config,
     const NKikimrSchemeOp::TTTLSettings* ttl,
-    bool tieringPolicySpecified,
+    bool tieringPolicySpecified, bool disablePgCompatibility,
     const TSchemeLimits& limits,
     const TMap<ui32, TTableInfo::TColumn>& sourceColumns,
     const TMap<ui32, TTableInfo::TColumn>& alterColumns,
     const THashMap<TString, ui32>& colName2Id,
     TString& errStr);
+
+bool ValidateTtlColumnType(const TTableInfo::TColumn& column, NKikimrSchemeOp::TTTLSettings::EUnit unit,
+    bool disablePgCompatibility, TString& errStr);
 
 bool ValidateTtlSettings(const NKikimrSchemeOp::TTTLSettings& ttl,
     const TMap<ui32, TTableInfo::TColumn>& sourceColumns,

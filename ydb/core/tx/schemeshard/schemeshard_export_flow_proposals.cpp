@@ -88,7 +88,28 @@ static NKikimrSchemeOp::TPathDescription GetDescription(TSchemeShard* ss, const 
     return record.GetPathDescription();
 }
 
-static TConclusion<TVector<NBackup::TIndexMetadata>> GetTableIndexesExportMetadata(const NKikimrSchemeOp::TTableDescription& table, bool encrypted) {
+static bool ValidateMaterializedIndexDescriptions(const NKikimrSchemeOp::TTableDescription& table, TString& error) {
+    for (const auto& index : table.GetTableIndexes()) {
+        if (!NBackup::RequiresIndexRebuild(index.GetType()) && !HasCompleteIndexImplTableDescriptions(index, &error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+TConclusion<TVector<NBackup::TIndexMetadata>> PrepareIndexExportMetadata(TSchemeShard* ss, const TPathId& tablePathId, bool encrypted) {
+    const auto description = GetDescription(ss, tablePathId);
+    const auto& table = description.GetTable();
+    TString error;
+    if (!ValidateMaterializedIndexDescriptions(table, error)) {
+        return TConclusionStatus::Fail(error);
+    }
+
+    if (!encrypted) {
+        // Plaintext exports use the impl table paths directly.
+        return TVector<NBackup::TIndexMetadata>{};
+    }
+
     Ydb::Table::CreateTableRequest scheme;
     NKikimrMiniKQL::TType mkqlKeyType;
     try {
@@ -102,11 +123,6 @@ static TConclusion<TVector<NBackup::TIndexMetadata>> GetTableIndexesExportMetada
     const auto& featureFlags = AppData()->FeatureFlags;
     const ui32 changefeedsCount = featureFlags.GetEnableChangefeedsExport() ? table.CdcStreamsSize() : 0;
     return NBackup::MakeIndexesMetadata(NBackup::GetBackupIndexes(scheme), changefeedsCount + 1, encrypted);
-}
-
-TConclusion<TVector<NBackup::TIndexMetadata>> GetTableIndexesExportMetadata(TSchemeShard* ss, const TPathId& tablePathId, bool encrypted) {
-    // The same description that FillTableDescription passes to DataShard
-    return GetTableIndexesExportMetadata(GetDescription(ss, tablePathId).GetTable(), encrypted);
 }
 
 static TConclusion<TString> ComputeIndexItemSuffix(
@@ -141,7 +157,7 @@ static TConclusion<TString> ComputeIndexItemSuffix(
     const auto& parentItem = exportInfo.Items[item.ParentIdx];
     auto parentPath = TPath::Init(parentItem.SourcePathId, ss);
     if (parentPath.IsResolved()) {
-        const auto indexes = GetTableIndexesExportMetadata(ss, parentPath.Base()->PathId, encrypted);
+        const auto indexes = PrepareIndexExportMetadata(ss, parentPath.Base()->PathId, encrypted);
         if (!indexes) {
             return indexes.GetError();
         }
@@ -343,11 +359,9 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
         FillTableDescription(ss, task, TPath::Init(item.SourcePathId, ss), parentPath.Child(childName));
     }
 
-    // Only encrypted exports with materialized index data require this check.
     if (exportInfo.Kind != TExportInfo::EKind::YT
         && exportInfo.IncludeIndexData
-        && exportInfo.ExportMetadata.HasIV()
-        && !ValidateIndexImplTableDescriptions(task.GetTable().GetTable(), error)) {
+        && !ValidateMaterializedIndexDescriptions(task.GetTable().GetTable(), error)) {
         return nullptr;
     }
 

@@ -54,8 +54,8 @@ TConclusion<TString> ExportItemDestinationPrefix(TSchemeShard* ss, const TExport
 // IV of a separate index impl-table export item
 NBackup::TEncryptionIV MakeExportIndexItemIV(const NBackup::TEncryptionIV& exportIV, ui32 itemIdx);
 
-// Index impl tables that DataShard lists in the table metadata.json on export
-TConclusion<TVector<NBackup::TIndexMetadata>> GetTableIndexesExportMetadata(TSchemeShard* ss, const TPathId& tablePathId, bool encrypted);
+// Validate the materialized indexes and assign prefixes for encrypted export.
+TConclusion<TVector<NBackup::TIndexMetadata>> PrepareIndexExportMetadata(TSchemeShard* ss, const TPathId& tablePathId, bool encrypted);
 
 void PrepareDropping(TSchemeShard* ss, TExportInfo& exportInfo, NIceDb::TNiceDb& db,
     TExportInfo::EState droppingState, std::function<void(ui64)> func);

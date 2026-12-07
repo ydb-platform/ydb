@@ -13776,6 +13776,19 @@ auto ObserveTableCopy(TTestActorRuntime& runtime, ui64& copyTxId) {
     });
 }
 
+// Reproduce the interval between dropping and replacing an impl table during an in-place rebuild.
+void DropIndexImplTable(TTestActorRuntime& runtime, TTestEnv& env, ui64 txId, const TString& indexPath, const TString& implTable) {
+    auto request = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(txId, TTestTxConfig::SchemeShard);
+    auto& tx = *request->Record.AddTransaction();
+    tx.SetOperationType(NKikimrSchemeOp::ESchemeOpDropTable);
+    tx.SetInternal(true);
+    tx.SetWorkingDir(indexPath);
+    tx.MutableDrop()->SetName(implTable);
+    AsyncSend(runtime, TTestTxConfig::SchemeShard, request.Release());
+    TestModificationResult(runtime, txId);
+    env.TestWaitNotification(runtime, txId);
+}
+
 void CheckIncompleteVectorIndexExport(bool isFs, bool prefixed, EIncompleteIndexStage stage,
         bool isYt = false, bool encrypted = true, bool includeIndexData = true) {
     TBackupStorage storage(isFs, encrypted ? "AES-128-GCM" : "");
@@ -13787,17 +13800,8 @@ void CheckIncompleteVectorIndexExport(bool isFs, bool prefixed, EIncompleteIndex
     CreateVectorIndexTable(runtime, env, txId, "vector_idx", prefixed);
 
     const auto removeImplTable = [&] {
-        // Reproduce the interval between dropping and recreating regular impl
-        // tables during an in-place rebuild, without depending on its scheduling.
-        auto request = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(++txId, TTestTxConfig::SchemeShard);
-        auto& tx = *request->Record.AddTransaction();
-        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpDropTable);
-        tx.SetInternal(true);
-        tx.SetWorkingDir("/MyRoot/Table/vector_idx");
-        tx.MutableDrop()->SetName(prefixed ? "indexImplPrefixTable" : "indexImplPostingTable");
-        AsyncSend(runtime, TTestTxConfig::SchemeShard, request.Release());
-        TestModificationResult(runtime, txId);
-        env.TestWaitNotification(runtime, txId);
+        DropIndexImplTable(runtime, env, ++txId, "/MyRoot/Table/vector_idx",
+            prefixed ? "indexImplPrefixTable" : "indexImplPostingTable");
 
         const auto description = DescribePath(runtime, "/MyRoot/Table");
         UNIT_ASSERT_VALUES_EQUAL(description.GetPathDescription().GetTable().TableIndexesSize(), 1);
@@ -13816,12 +13820,10 @@ void CheckIncompleteVectorIndexExport(bool isFs, bool prefixed, EIncompleteIndex
         return stage == EIncompleteIndexStage::BeforeBackup && copyTxId
             && ev->Get()->Record.GetTxId() == copyTxId;
     });
-    // Other export modes must still propose the table backup. Stop at that
-    // boundary: this test checks SchemeShard validation, not the uploader.
-    const bool expectBackupProposal = isYt || !encrypted || !includeIndexData;
+    // The YT test stops at the proposal because there is no YT server in this fixture.
     TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> backupProposals(runtime, [&](const auto& ev) {
         const auto& record = ev->Get()->Record;
-        if (!expectBackupProposal || !record.TransactionSize()
+        if (!isYt || !record.TransactionSize()
             || record.GetTransaction(0).GetOperationType() != NKikimrSchemeOp::ESchemeOpBackup) {
             return false;
         }
@@ -13829,10 +13831,7 @@ void CheckIncompleteVectorIndexExport(bool isFs, bool prefixed, EIncompleteIndex
         if (backup.GetTableName() != "0") {
             return false;
         }
-        UNIT_ASSERT_VALUES_EQUAL(backup.HasYTSettings(), isYt);
-        UNIT_ASSERT_VALUES_EQUAL(backup.HasS3Settings(), !isYt && !isFs);
-        UNIT_ASSERT_VALUES_EQUAL(backup.HasFSSettings(), !isYt && isFs);
-        UNIT_ASSERT_VALUES_EQUAL(backup.HasEncryptionSettings(), !isYt && encrypted);
+        UNIT_ASSERT(backup.HasYTSettings());
         UNIT_ASSERT_VALUES_EQUAL(backup.GetTable().GetTable().GetTableIndexes(0)
             .IndexImplTableDescriptionsSize(), 1);
         runtime.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(),
@@ -13866,10 +13865,23 @@ void CheckIncompleteVectorIndexExport(bool isFs, bool prefixed, EIncompleteIndex
         mkdir.Stop().Unblock();
         copyComplete.Stop().Unblock();
         env.TestWaitNotification(runtime, exportTxId);
+        if (!isYt && !includeIndexData) {
+            TestGetExport(runtime, exportTxId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+            Ydb::Table::CreateTableRequest scheme;
+            UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(storage.ReadBackupFile("backup/scheme.pb"), &scheme));
+            UNIT_ASSERT_VALUES_EQUAL(scheme.indexes_size(), 1);
+            const auto& index = scheme.indexes(0);
+            UNIT_ASSERT_VALUES_EQUAL(index.name(), "vector_idx");
+            const auto& vector = index.global_vector_kmeans_tree_index();
+            UNIT_ASSERT_VALUES_EQUAL(vector.vector_settings().settings().vector_dimension(), 2);
+            UNIT_ASSERT(!vector.has_level_table_settings());
+            UNIT_ASSERT(!vector.has_posting_table_settings());
+            return;
+        }
         const auto result = TestGetExport(runtime, exportTxId, "/MyRoot", Ydb::StatusIds::CANCELLED);
         issues = NYql::IssuesFromMessageAsString(result.GetResponse().GetEntry().GetIssues());
     }
-    if (expectBackupProposal) {
+    if (isYt) {
         UNIT_ASSERT_VALUES_EQUAL(backupProposals.size(), 1);
         UNIT_ASSERT_STRING_CONTAINS(issues, "Backup proposal received");
     } else {
@@ -14681,11 +14693,11 @@ Y_UNIT_TEST_SUITE(TEncryptedMaterializedIndexTests) {
         }
     }
 
-    Y_UNIT_TEST_QUAD(ExportHnswDefinitionAndGlobalIndexData, IsFs, Encrypted) {
-        TBackupStorage storage(IsFs, Encrypted ? "AES-128-GCM" : "");
+    void CheckHnswDefinitionAndGlobalIndexData(bool isFs, bool encrypted, bool missingPostingTable) {
+        TBackupStorage storage(isFs, encrypted ? "AES-128-GCM" : "");
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableIndexMaterialization(true));
-        ConfigureIndexBackup(runtime, IsFs);
+        ConfigureIndexBackup(runtime, isFs);
         auto& flags = runtime.GetAppData().FeatureFlags;
         flags.SetEnableHnswIndex(true);
         RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
@@ -14717,6 +14729,10 @@ Y_UNIT_TEST_SUITE(TEncryptedMaterializedIndexTests) {
         TestBuildIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", "/MyRoot/Table", global);
         env.TestWaitNotification(runtime, txId);
 
+        if (missingPostingTable) {
+            DropIndexImplTable(runtime, env, ++txId, "/MyRoot/Table/hnsw_idx", "indexImplPostingTable");
+        }
+
         // An existing ready index can still be copied after HNSW creation is disabled.
         flags.SetEnableHnswIndex(false);
         RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
@@ -14744,17 +14760,17 @@ Y_UNIT_TEST_SUITE(TEncryptedMaterializedIndexTests) {
         UNIT_ASSERT_VALUES_EQUAL(hnsw->index_columns_size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(hnsw->global_hnsw_index().vector_settings().settings().vector_dimension(), 2);
         UNIT_ASSERT_VALUES_EQUAL(hnsw->global_hnsw_index().vector_settings().settings().m(), 24);
-        UNIT_ASSERT(hnsw->global_hnsw_index().has_prefix_table_settings());
+        UNIT_ASSERT_VALUES_EQUAL(hnsw->global_hnsw_index().has_prefix_table_settings(), !missingPostingTable);
 
         const auto metadata = NBackup::TMetadata::Deserialize(storage.ReadBackupFile("backup/metadata.json"));
         UNIT_ASSERT(metadata.GetIndexes());
         UNIT_ASSERT_VALUES_EQUAL(metadata.GetIndexes()->size(), 1);
         const auto& index = metadata.GetIndexes()->front();
         UNIT_ASSERT_VALUES_EQUAL(index.ImplTablePrefix, "z_global/indexImplTable");
-        UNIT_ASSERT_VALUES_EQUAL(index.ExportPrefix, Encrypted ? "001" : "z_global/indexImplTable");
+        UNIT_ASSERT_VALUES_EQUAL(index.ExportPrefix, encrypted ? "001" : "z_global/indexImplTable");
         UNIT_ASSERT_STRING_CONTAINS(storage.ReadBackupFile("backup/" + index.ExportPrefix + "/data_00.csv"), "42");
 
-        if (!Encrypted && IsFs) {
+        if (!encrypted && isFs) {
             // Older plaintext backups have no list of impl tables.
             storage.RemoveIndexListFromPlaintextMetadata();
         }
@@ -14767,6 +14783,14 @@ Y_UNIT_TEST_SUITE(TEncryptedMaterializedIndexTests) {
         UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(result.GetResponse().GetEntry().GetIssues()),
             "HNSW index support is disabled (EnableHnswIndex)");
         UNIT_ASSERT_VALUES_EQUAL(builds, (TVector<TString>{"hnsw_idx"}));
+    }
+
+    Y_UNIT_TEST_QUAD(ExportHnswDefinitionAndGlobalIndexData, IsFs, Encrypted) {
+        CheckHnswDefinitionAndGlobalIndexData(IsFs, Encrypted, false);
+    }
+
+    Y_UNIT_TEST(ExportGlobalIndexDataDuringHnswRebuild) {
+        CheckHnswDefinitionAndGlobalIndexData(false, true, true);
     }
 
     Y_UNIT_TEST_QUAD(VectorIndex, IsFs, Prefixed) {

@@ -421,19 +421,16 @@ private:
                     encrypted = settings.has_encryption_settings();
                 }
 
-                // With encryption, index items are uploaded under anonymized prefixes
-                // that DataShard assigns only to the impl tables it lists in the
-                // table metadata. Other impl tables could never be found on import.
+                const auto indexes = PrepareIndexExportMetadata(Self, path.Base()->PathId, encrypted);
+                if (!indexes) {
+                    explain = indexes.GetErrorMessage();
+                    return false;
+                }
+
+                // Encrypted index items must have a matching anonymized prefix in the table metadata.
                 THashSet<TString> listedImplTables;
-                if (encrypted) {
-                    const auto indexes = GetTableIndexesExportMetadata(Self, path.Base()->PathId, encrypted);
-                    if (!indexes) {
-                        explain = indexes.GetErrorMessage();
-                        return false;
-                    }
-                    for (const auto& index : indexes.GetResult()) {
-                        listedImplTables.insert(index.ImplTablePrefix);
-                    }
+                for (const auto& index : indexes.GetResult()) {
+                    listedImplTables.insert(index.ImplTablePrefix);
                 }
 
                 for (const auto& [childName, childPathId] : path.Base()->GetChildren()) {
@@ -770,7 +767,7 @@ private:
                 hasIndexItems = true;
                 const auto& parentItem = exportInfo.Items.at(parentIdx);
                 auto& prefixes = *mapping.MutableIndexExportPrefixes();
-                const auto indexes = GetTableIndexesExportMetadata(Self, parentItem.SourcePathId, true);
+                const auto indexes = PrepareIndexExportMetadata(Self, parentItem.SourcePathId, true);
                 if (!indexes) {
                     issues = indexes.GetErrorMessage();
                     return false;

@@ -1,7 +1,10 @@
 #include "ydb_common_ut.h"
 
 #include <ydb/core/protos/flat_scheme_op.pb.h>
+#include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/columnshard/test_helper/controllers.h>
+#include <ydb/core/tx/schemeshard/schemeshard.h>
+#include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/wrappers/ut_helpers/s3_mock.h>
 #include <ydb/library/aws_init/aws.h>
 
@@ -4980,6 +4983,101 @@ Y_UNIT_TEST_SUITE(BackupRestoreS3) {
             recursiveExported |= key.Contains("recursive/kept_view/");
         }
         UNIT_ASSERT(recursiveExported);
+    }
+
+    void CreateTableWithVectorIndexMissingPostingTable(TS3TestEnv& env) {
+        // An in-place rebuild moves the vector index to NotReady before dropping its impl tables.
+        Tests::TClient client(*env.GetServer().ServerSettings);
+        NKikimrSchemeOp::TIndexedTableCreationConfig schema;
+        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(R"(
+            TableDescription {
+                Name: "articles"
+                Columns { Name: "id" Type: "Uint64" }
+                Columns { Name: "embedding" Type: "String" }
+                KeyColumnNames: "id"
+            }
+            IndexDescription {
+                Name: "by_embedding"
+                Type: EIndexTypeGlobalVectorKmeansTree
+                State: EIndexStateNotReady
+                KeyColumnNames: "embedding"
+                VectorIndexKmeansTreeDescription {
+                    Settings {
+                        settings { metric: DISTANCE_COSINE vector_type: VECTOR_TYPE_FLOAT vector_dimension: 2 }
+                        levels: 1
+                        clusters: 2
+                    }
+                }
+            }
+        )", &schema));
+        UNIT_ASSERT_VALUES_EQUAL(client.CreateIndexedTable("/Root", schema), NMsgBusProxy::MSTATUS_OK);
+
+        auto& runtime = *env.GetServer().GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        auto request = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
+        auto& tx = *request->Record.MutableTransaction()->MutableModifyScheme();
+        tx.SetInternal(true);
+        tx.SetWorkingDir("/Root/articles/by_embedding");
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpDropTable);
+        tx.MutableDrop()->SetName("indexImplPostingTable");
+        runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()), 0, true);
+        using TStatus = TEvTxUserProxy::TEvProposeTransactionStatus;
+        const auto proposed = runtime.GrabEdgeEventRethrow<TStatus>(sender);
+        const auto& result = proposed->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), TStatus::EStatus::ExecInProgress, result.ShortDebugString());
+        runtime.SendToPipe(result.GetSchemeShardTabletId(), sender, new NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion(result.GetTxId()));
+        runtime.GrabEdgeEventRethrow<NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletionResult>(sender);
+
+        const auto description = client.Ls("/Root/articles");
+        const auto& table = description->Record.GetPathDescription().GetTable();
+        UNIT_ASSERT_VALUES_EQUAL(table.TableIndexesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(table.GetTableIndexes(0).GetState(), NKikimrSchemeOp::EIndexStateNotReady);
+        UNIT_ASSERT_VALUES_EQUAL(table.GetTableIndexes(0).IndexImplTableDescriptionsSize(), 1);
+    }
+
+    Y_UNIT_TEST(DescribeTableDuringVectorIndexRebuild) {
+        TS3TestEnv env;
+        CreateTableWithVectorIndexMissingPostingTable(env);
+        const auto table = GetTableDescription(env.GetTableSession(), "/Root/articles");
+        const auto& indexes = TProtoAccessor::GetProto(table).indexes();
+        UNIT_ASSERT_VALUES_EQUAL(indexes.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(indexes[0].name(), "by_embedding");
+        UNIT_ASSERT_VALUES_EQUAL(indexes[0].status(), Ydb::Table::TableIndexDescription::STATUS_BUILDING);
+        const auto& vector = indexes[0].global_vector_kmeans_tree_index();
+        UNIT_ASSERT_VALUES_EQUAL(vector.vector_settings().settings().vector_dimension(), 2);
+        UNIT_ASSERT(!vector.has_level_table_settings());
+        UNIT_ASSERT(!vector.has_posting_table_settings());
+    }
+
+    Y_UNIT_TEST(ShowCreateTableDuringVectorIndexRebuild) {
+        TS3TestEnv env;
+        CreateTableWithVectorIndexMissingPostingTable(env);
+        const auto ddl = FetchShowCreateTableDdl(env.GetQuerySession(), "/Root/articles");
+        UNIT_ASSERT_STRING_CONTAINS(ddl, "by_embedding");
+        UNIT_ASSERT_STRING_CONTAINS(ddl, "vector_kmeans_tree");
+    }
+
+    Y_UNIT_TEST(PlainTableBackupDuringVectorIndexRebuild) {
+        TS3TestEnv env;
+        CreateTableWithVectorIndexMissingPostingTable(env);
+        const auto settings = NExport::TExportToS3Settings()
+            .Endpoint(Sprintf("localhost:%u", env.GetS3Port()))
+            .Scheme(ES3Scheme::HTTP).Bucket("test_bucket").AccessKey("test_key").SecretKey("test_secret")
+            .IncludeIndexData(false)
+            .AppendItem({.Src = "/Root/articles", .Dst = "articles"});
+        NExport::TExportClient exporter(env.GetDriver());
+        const auto response = exporter.ExportToS3(settings).ExtractValueSync();
+        UNIT_ASSERT_C(response.Status().IsSuccess(), response.Status().GetIssues().ToString());
+        NOperation::TOperationClient operations(env.GetDriver());
+        UNIT_ASSERT(WaitForOperation<NExport::TExportToS3Response>(operations, response.Id()));
+
+        const auto* file = env.GetS3Mock().GetData().FindPtr("/test_bucket/articles/scheme.pb");
+        UNIT_ASSERT(file);
+        Ydb::Table::CreateTableRequest scheme;
+        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(*file, &scheme));
+        UNIT_ASSERT_VALUES_EQUAL(scheme.indexes_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(scheme.indexes(0).name(), "by_embedding");
+        UNIT_ASSERT_VALUES_EQUAL(scheme.indexes(0).global_vector_kmeans_tree_index().vector_settings().settings().vector_dimension(), 2);
     }
 
     Y_UNIT_TEST(RestoreIndexTablePartitioningSettings) {

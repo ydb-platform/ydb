@@ -22,6 +22,7 @@ namespace NKikimrSchemeOp {
     class TCdcStreamDescription;
     class TColumnDescription;
     class TColumnTableDescription;
+    class TIndexDescription;
     class TIndexedTableCreationConfig;
     class TModifyScheme;
     class TMultiColumnStatisticsDescription;
@@ -161,7 +162,7 @@ void FillTableBoundary(Ydb::Table::CreateTableRequest& out,
 
 // out
 // DescribeTableIndex may omit impl tables while an index is being rebuilt.
-bool ValidateIndexImplTableDescriptions(const NKikimrSchemeOp::TTableDescription& table, TString& error);
+bool HasCompleteIndexImplTableDescriptions(const NKikimrSchemeOp::TIndexDescription& index, TString* error = nullptr);
 
 void FillIndexDescription(Ydb::Table::DescribeTableResult& out,
     const NKikimrSchemeOp::TTableDescription& in);

@@ -1139,7 +1139,7 @@ column_families {
 
     using TFillIndexDescFn = void(*)(Ydb::Table::DescribeTableResult&, const NKikimrSchemeOp::TTableDescription&);
 
-    Y_UNIT_TEST(IndexDescriptionRejectsMissingImplTables) {
+    Y_UNIT_TEST(IndexDescriptionPreservesLogicalSchemaWithMissingImplTables) {
         using namespace NKikimrSchemeOp;
         const std::pair<EIndexType, int> cases[] = {
             {EIndexTypeGlobal, 1},
@@ -1166,22 +1166,31 @@ column_families {
             }
             index.AddKeyColumnNames("value");
 
-            for (int count = 0; count < implTables; ++count) {
+            for (int count = 0; ; ++count) {
                 Ydb::Table::CreateTableRequest create;
                 Ydb::Table::DescribeTableResult describe;
-                UNIT_ASSERT_EXCEPTION_CONTAINS(FillIndexDescription(create, table), yexception,
-                    "Incomplete description of index 'index_under_rebuild'");
-                UNIT_ASSERT_EXCEPTION_CONTAINS(FillIndexDescription(describe, table), yexception,
-                    "Incomplete description of index 'index_under_rebuild'");
-                UNIT_ASSERT_VALUES_EQUAL(create.indexes_size(), 0);
-                UNIT_ASSERT_VALUES_EQUAL(describe.indexes_size(), 0);
-                index.AddIndexImplTableDescriptions();
-            }
+                FillIndexDescription(create, table);
+                FillIndexDescription(describe, table);
 
-            Ydb::Table::CreateTableRequest create;
-            FillIndexDescription(create, table);
-            UNIT_ASSERT_VALUES_EQUAL(create.indexes_size(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(create.indexes(0).name(), "index_under_rebuild");
+                const auto checkIndex = [&](const auto& result) {
+                    UNIT_ASSERT_VALUES_EQUAL(result.indexes_size(), 1);
+                    const auto& converted = result.indexes(0);
+                    UNIT_ASSERT_VALUES_EQUAL(converted.name(), "index_under_rebuild");
+                    UNIT_ASSERT_VALUES_EQUAL(converted.index_columns_size(), index.KeyColumnNamesSize());
+                    UNIT_ASSERT_VALUES_EQUAL(converted.index_columns(converted.index_columns_size() - 1), "value");
+                    UNIT_ASSERT(converted.type_case() != converted.TYPE_NOT_SET);
+                    // Every supplied impl table has this setting. Partial layouts must expose none of them.
+                    UNIT_ASSERT_VALUES_EQUAL_C(converted.DebugString().Contains("min_partitions_count: 7"),
+                        count == implTables, converted.DebugString());
+                };
+                checkIndex(create);
+                checkIndex(describe);
+                if (count == implTables) {
+                    break;
+                }
+                index.AddIndexImplTableDescriptions()->MutablePartitionConfig()
+                    ->MutablePartitioningPolicy()->SetMinPartitionsCount(7);
+            }
         }
     }
 

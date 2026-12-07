@@ -442,7 +442,7 @@ Y_UNIT_TEST(AlterCompressionFieldIsNotString) {
 #if ANTLR_VER == 3
     UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "Unexpected token 'lz4' : cannot match to any predicted input");
 #else
-    UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "mismatched input 'lz4' expecting {STRING_VALUE, DIGITS, INTEGER_VALUE}");
+    UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "mismatched input 'lz4' expecting {FALSE, TRUE, STRING_VALUE, DIGITS, INTEGER_VALUE}");
 #endif
 }
 

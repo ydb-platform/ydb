@@ -552,7 +552,7 @@ private:
 
         responseEv->CacheOutput = std::move(cacheOutput);
         const auto status = KqpCompileResult->Status;
-        const bool compileError = status != Ydb::StatusIds::SUCCESS && !IsInterrupted(status);
+        const bool compileError = status != Ydb::StatusIds::SUCCESS && !IsCompileInterrupted(status);
         // A legacy retry means the attempt with the graph already failed.
         if (StartedWithInputGraph && (compileError || FallbackToYqlOptimizerIssue)) {
             responseEv->CacheOutput.ShouldInvalidateInputGraph = true;
@@ -779,13 +779,9 @@ private:
         Continue(ctx);
     }
 
-    static bool IsInterrupted(Ydb::StatusIds::StatusCode status) {
-        return status == Ydb::StatusIds::TIMEOUT || status == Ydb::StatusIds::CANCELLED;
-    }
-
     bool IsSuitableToFallbackToYqlOptimizer(Ydb::StatusIds::StatusCode status) {
         return EnableNewRBO && EnableFallbackToYqlOptimizer && status != Ydb::StatusIds::SUCCESS
-            && !(StartedWithInputGraph && IsInterrupted(status));
+            && !(StartedWithInputGraph && IsCompileInterrupted(status));
     }
 
     bool IsSuitableToReportSuccessOnNewRBO(Ydb::StatusIds::StatusCode status) {

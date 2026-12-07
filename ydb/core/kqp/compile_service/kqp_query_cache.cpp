@@ -53,6 +53,11 @@ public:
     TQueryCachePublication Publish(const TKqpCompileResult::TConstPtr& result, const TQueryCacheWrite& write) override {
         Y_ENSURE(result->Query);
         YQL_ENSURE(result->PreparedQuery);
+        const bool canInsert = write.OnMiss != ECacheMissPolicy::Skip && (Enabled || write.OnMiss == ECacheMissPolicy::InsertPrepared);
+        // A replace-only miss needs neither graph metadata nor a traversal of the physical plan.
+        if (!canInsert && !LookupByUid(result->Uid, false)) {
+            return {};
+        }
         auto fresh = MakeEntry(result, write.PreCboGraph, write.ClientDeliveries);
         const TInstant now = Now();
 
@@ -73,7 +78,7 @@ public:
             return {};
         }
         const bool inserted = !entry;
-        if (inserted && (write.OnMiss == ECacheMissPolicy::Skip || (!Enabled && write.OnMiss != ECacheMissPolicy::InsertPrepared))) {
+        if (inserted && !canInsert) {
             return {};
         }
         if (entry && sameGraph(*entry)) {

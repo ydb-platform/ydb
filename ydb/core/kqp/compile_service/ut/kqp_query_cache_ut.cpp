@@ -267,6 +267,24 @@ Y_UNIT_TEST_SUITE(KqpQueryCache) {
         }
     }
 
+    Y_UNIT_TEST(SkippedPublicationDoesNotMeasurePlan) {
+        TClockFixture clock;
+        auto result = TKqpCompileResult::Make("u", Ydb::StatusIds::SUCCESS, NYql::TIssues(), ETableReadType::Other,
+            TDuration::Zero(), MakeQueryId("SELECT 1"));
+        auto* proto = new NKikimrKqp::TPreparedQuery();
+        proto->SetText("SELECT 1");
+        result->PreparedQuery = std::make_shared<TPreparedQueryHolder>(proto, nullptr, /*noFillTables=*/true);
+
+        auto disabled = CreateKqpQueryCache(true, 0, TDuration::Zero());
+        auto enabled = CreateKqpQueryCache(true, 1, TDuration::Zero());
+        disabled->Publish(result, {.OnMiss = ECacheMissPolicy::Insert});
+        enabled->Publish(result, {.OnMiss = ECacheMissPolicy::Skip});
+        // Protobuf records the serialized size when ByteSize() visits the message.
+        UNIT_ASSERT_VALUES_EQUAL(proto->GetCachedSize(), 0);
+        disabled->Publish(result, {.OnMiss = ECacheMissPolicy::InsertPrepared});
+        UNIT_ASSERT_GT(proto->GetCachedSize(), 0);
+    }
+
     // V2 only: V1 serves expired entries until the sweep and reads the wall clock for replay.
     Y_UNIT_TEST(TtlSweepDropsExpiredAndPromoteExtends) {
         constexpr bool V2 = true;

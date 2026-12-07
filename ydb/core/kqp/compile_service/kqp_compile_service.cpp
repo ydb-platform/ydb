@@ -131,9 +131,11 @@ struct TKqpCompileRequest {
 
     bool HasTempTables() const { return TempTablesState && !TempTablesState->TempTables.empty(); }
 
-    void SetCompilationSource(const TPreCboCacheEntry& source, ui64 generation) {
-        Attempt.SourceEntry = source;
-        Attempt.SourceConfigGeneration = generation;
+    void SetCompilationSource(const TQueryCacheRecord& record, ui64 generation) {
+        if (const auto* source = record.GetPreCboEntry()) {
+            Attempt.SourceEntry = *source;
+            Attempt.SourceConfigGeneration = generation;
+        }
         if (!GUCSettings) {
             GUCSettings = std::make_shared<TGUCSettings>();
         }
@@ -153,9 +155,10 @@ struct TKqpCompileRequest {
 
     bool CanShareCompilation() const { return !Attempt.HasExecutionSettingsOverride && !HasTempTables(); }
 
-    bool CanUseSourceGraph(ui64 configGeneration) const {
+    bool CanUseSourceGraph(ui64 configGeneration, TKqpQueryCache& cache) const {
         return Attempt.EnablePreCboCache && Attempt.SourceEntry && !Attempt.RevalidatePgCompatibility
-            && Attempt.SourceConfigGeneration == configGeneration && Attempt.SourceEntry->Info != Attempt.StaleEntry.lock();
+            && Attempt.SourceConfigGeneration == configGeneration && Attempt.SourceEntry->Info != Attempt.StaleEntry.lock()
+            && cache.LookupByUid(Uid, false).MatchesSource(Attempt.SourceEntry->Info);
     }
 
     bool ShouldKeepSourceEntry(bool allowCache, bool tableClash) const {
@@ -313,7 +316,7 @@ public:
         return queue.GetJoinable(active, /*isolateContexts=*/UseV2);
     }
 
-    bool TracksSchemaRejections() const { return UseV2; }
+    bool UsesV2() const { return UseV2; }
 
     enum class EWrite { Skip, Publish, DiscardRejected };
     enum class EWaitForUid { None, ClientPrepares, AllPrepares };
@@ -323,6 +326,7 @@ public:
         ECacheMissPolicy OnMiss = ECacheMissPolicy::Skip;
         EWaitForUid WaitForUid = EWaitForUid::None;
         bool ExplicitPrepare = false;
+        bool RetryUnpublishedPrepare = false;
         bool AttachReplayWithoutPublication = false;
         ui64 ClientDeliveries = 0;
 
@@ -350,7 +354,11 @@ public:
             rule.ExplicitPrepare = rule.ExplicitPrepare || AnyOf(waiting, [](auto it) { return it->IsClientPrepare(); });
             insertOnMiss = insertOnMiss || rule.ExplicitPrepare;
             rule.WaitForUid = EWaitForUid::ClientPrepares;
-            if (!allowCache && !stale && !tableClash && active.CanShareCompilation() && !active.Attempt.RevalidatePgCompatibility) {
+            rule.RetryUnpublishedPrepare = active.IsClientPrepare() && (active.Attempt.SourceEntry
+                || (stale && allowCache && !tableClash && !active.Attempt.RecompileByUid));
+            if (active.Attempt.HasExecutionSettingsOverride) {
+                rule.Write = EWrite::Skip;
+            } else if (!allowCache && !stale && !tableClash && active.CanShareCompilation() && !active.Attempt.RevalidatePgCompatibility) {
                 rule.Write = EWrite::DiscardRejected;
             }
         } else {
@@ -778,7 +786,7 @@ private:
         compileRequest.Attempt.RecompileByUid = compileRequest.Attempt.RevalidatePgCompatibility;
 
         if (source) {
-            compileRequest.SetCompilationSource(*source, ConfigGeneration);
+            compileRequest.SetCompilationSource(record, ConfigGeneration);
             compileRequest.Query.SetDisablePgCompatibility(disablePgCompatibility);
         }
 
@@ -837,7 +845,7 @@ private:
                 ev->Get()->Split
                     ? ECompileActorAction::SPLIT
                     : ECompileActorAction::COMPILE);
-            auto query = record.GetPreCboEntry() || !request.Query ? record.GetQuery() : *request.Query;
+            auto query = request.Query ? *request.Query : record.GetQuery();
             query.SetDisablePgCompatibility(disablePgCompatibility);
             if (compileResult && !modeChanged) {
                 query.SetUserSid(compileResult->Query->UserSid());
@@ -847,7 +855,10 @@ private:
                         {"cache", compileResult->Query->SerializeToString()});
                 }
                 query = *compileResult->Query;
-            } else if (modeChanged && !request.Query && !record.GetPreCboEntry()) {
+            } else if (record && CachePolicy.UsesV2()) {
+                query = record.GetQuery();
+                query.SetDisablePgCompatibility(disablePgCompatibility);
+            } else if (modeChanged && !request.Query) {
                 request.GUCSettings = std::make_shared<TGUCSettings>(query.DecodeGUCSettings());
                 request.UsePessimisticLocks = query.Settings().UsePessimisticLocks;
             }
@@ -862,14 +873,11 @@ private:
             compileRequest.Attempt.RevalidatePgCompatibility = modeChanged;
 
             compileRequest.Attempt.IsRecompile = true;
-            if (auto* source = record.GetPreCboEntry()) {
-                compileRequest.SetCompilationSource(*source, ConfigGeneration);
-            }
-            if (CachePolicy.TracksSchemaRejections() && !request.StaleEntry.expired() && record && !modeChanged && compileRequest.CanShareCompilation()
-                && record.GetQuery().UserSid() == request.UserToken->GetUserSID()
-                && record.GetQuery().Settings().UsePessimisticLocks == request.UsePessimisticLocks
-                && record.GetQuery().DecodeGUCSettings() == (request.GUCSettings ? *request.GUCSettings : TGUCSettings{})) {
-                compileRequest.Attempt.StaleEntry = request.StaleEntry;
+            if (record && CachePolicy.UsesV2()) {
+                compileRequest.SetCompilationSource(record, ConfigGeneration);
+                if (!modeChanged && compileRequest.CanShareCompilation() && record.GetQuery().UserSid() == request.UserToken->GetUserSID()) {
+                    compileRequest.Attempt.StaleEntry = request.StaleEntry;
+                }
             }
             EnqueueCompileRequest(std::move(compileRequest), ctx);
             return;
@@ -985,8 +993,8 @@ private:
                     Reply(request.Sender, compileResult, compileStats, ctx,
                         request.Cookie, std::move(request.Orbit), std::move(request.CompileServiceSpan), published.GetPreCboEntry());
                 }
-                if (!hasPreparedUid && compileRequest.IsClientPrepare() && compileRequest.Attempt.SourceEntry) {
-                    // Recompile the text after the source disappeared. Preserve the original deadline.
+                if (!hasPreparedUid && rule.RetryUnpublishedPrepare) {
+                    // Compile under the current configuration with the original client deadline.
                     compileRequest.RestartPrepareFromText();
                     EnqueueCompileRequest(std::move(compileRequest), ctx);
                     return;
@@ -997,7 +1005,8 @@ private:
                 // A stale failure must not erase a fresh entry with the same UID: after the
                 // config change a new compile may have already succeeded under this UID
                 // (e.g. a recompile reuses the UID of the cached query).
-                if (!isStale && !hasTempTablesNameClashes && !compileRequest.Attempt.RevalidatePgCompatibility) {
+                if (!isStale && !hasTempTablesNameClashes && !compileRequest.Attempt.RevalidatePgCompatibility
+                    && !compileRequest.Attempt.HasExecutionSettingsOverride) {
                     const auto current = QueryCache->FindByUid(compileResult->Uid, false);
                     if (current && current->Query->DisablePgCompatibility() == compileRequest.Query.DisablePgCompatibility()) {
                         QueryCache->EraseByUid(compileResult->Uid);
@@ -1196,7 +1205,7 @@ private:
             && (request.CompileSettings.KeepInCache || request.Attempt.SourceEntry)
             && request.CompileSettings.Action == ECompileActorAction::COMPILE;
         optimizerInput.EnablePreCboCache = request.Attempt.EnablePreCboCache;
-        if (request.CanUseSourceGraph(ConfigGeneration)) {
+        if (request.CanUseSourceGraph(ConfigGeneration, *QueryCache)) {
             optimizerInput.PreCboGraph = request.Attempt.SourceEntry->PreCboGraph;
         }
         auto compileActor = CreateKqpCompileActor(ctx.SelfID, KqpSettings, TableServiceConfig, PathNormalizer, QueryServiceConfig, ModuleResolverState, Counters,

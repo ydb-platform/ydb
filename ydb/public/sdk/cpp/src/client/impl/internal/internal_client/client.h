@@ -27,6 +27,7 @@ struct TListEndpointsResult;
 
 class IInternalClient {
 public:
+    virtual NYdbGrpc::IQueueClientContextPtr CreateContext() = 0;
     virtual NThreading::TFuture<TListEndpointsResult> GetEndpoints(std::shared_ptr<TDbDriverState> dbState) = 0;
     virtual void AddPeriodicTask(TPeriodicCb&& cb, TDeadline::Duration period) = 0;
     virtual void PostToResponseQueue(std::function<void()>&& f) = 0;

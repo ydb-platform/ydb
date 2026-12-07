@@ -15,7 +15,6 @@ PEERDIR(
     ydb/public/sdk/cpp/src/client/impl/internal/grpc_connections
     ydb/public/sdk/cpp/src/client/impl/internal/sdk_runtime
     ydb/public/sdk/cpp/src/client/table
-    ydb/public/sdk/cpp/src/client/topic/common
     ydb/public/sdk/cpp/src/client/types/credentials/oidc
     ydb/public/sdk/cpp/src/library/grpc/client
 )

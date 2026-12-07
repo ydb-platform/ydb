@@ -11,7 +11,6 @@ SRCS(
 )
 
 PEERDIR(
-    library/cpp/threading/future/subscription
     ydb/public/api/grpc
     ydb/public/api/protos
     ydb/public/sdk/cpp/src/client/impl/internal/db_driver_state

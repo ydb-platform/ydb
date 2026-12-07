@@ -554,13 +554,37 @@ void TGRpcConnectionsImpl::SetGrpcCompressionAlgorithm(NYdbGrpc::TGRpcClientConf
 }
 
 TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr dbState) {
+    auto context = CreateContext();
+    if (!context) {
+        return NThreading::MakeFuture(TListEndpointsResult{{}, MakeClientStoppedStatus()});
+    }
+    if (DiscoveryLongPollTimeout_ != TDuration::Zero()) {
+        try {
+            std::call_once(DiscoveryDispatcherStartOnce_, [this] {
+                DiscoveryDispatcher_.Start(1);
+            });
+            if (dbState->DiscoveryMode == EDiscoveryMode::Async) {
+                std::call_once(WaiterDispatcherStartOnce_, [this] {
+                    RejectionDispatcher_.Start(1);
+                    WaiterDispatcher_.Start(1);
+                    WaiterDispatcherReady_ = true;
+                });
+            }
+        } catch (const std::exception& e) {
+            return NThreading::MakeFuture(TListEndpointsResult{{}, TPlainStatus(EStatus::CLIENT_LIMITS_REACHED, e.what())});
+        }
+    }
     Ydb::Discovery::ListEndpointsRequest request;
     request.set_database(TStringType{dbState->Database});
     const auto hash = dbState->EndpointPool.GetInFlightSnapshotHash();
     request.set_snapshot_hash(hash.data(), hash.size());
+    if (hash.empty()) {
+        std::lock_guard lock(InlineWorkersMutex_);
+        std::erase_if(InlineWorkers_, [](const auto& worker) { return worker.use_count() == 1; });
+    }
     IQueueClientContextPtr poll;
     if (!hash.empty()) {
-        poll = CreateContext();
+        poll = context;
         dbState->EndpointPool.SetLongPollContext(poll);
     }
 
@@ -589,7 +613,7 @@ TAsyncListEndpointsResult TGRpcConnectionsImpl::GetEndpoints(TDbDriverStatePtr d
         &Ydb::Discovery::V1::DiscoveryService::Stub::AsyncListEndpoints,
         dbState->shared_from_this(),
         INITIAL_DEFERRED_CALL_DELAY,
-        rpcSettings, poll);
+        rpcSettings, context);
 
     std::weak_ptr<TDbDriverState> weakState = dbState;
 
@@ -699,82 +723,188 @@ const TLog& TGRpcConnectionsImpl::GetLog() const {
     return Log;
 }
 
-void TGRpcConnectionsImpl::WaitForDiscovery(const TEndpointPool::TUpdate& update, TDeadline deadline,
-    const IQueueClientContextPtr& context, std::function<void(const TEndpointUpdateResult&)> callback)
-{
-    auto deliver = [this, context = context, callback = std::move(callback), future = update.Future, deadline,
-                    watch = update.WatchRequestContext](bool expired) mutable {
-        if (!watch && future.Initialized() && (future.GetValue().RetryOnEmpty || !future.GetValue().DiscoveryStatus.Ok())) {
-            callback(future.GetValue());
-            return;
+std::shared_ptr<TGRpcConnectionsImpl::TInlineWorker> TGRpcConnectionsImpl::AcquireInlineWorker() {
+    std::lock_guard lock(InlineWorkersMutex_);
+    for (const auto& worker : InlineWorkers_) {
+        if (worker.use_count() == 1) {
+            return worker;
         }
-        const bool immediate = !future.Initialized();
-        EnqueueResponse(new TSimpleCbResult([context = std::move(context), callback = std::move(callback), future = std::move(future), deadline, expired]() mutable {
+    }
+    // Reserve room for a nested call even when the discovery queue holds one request.
+    if (InlineWorkers_.size() >= static_cast<size_t>(std::max<int64_t>(2, MaxQueuedRequests_))) {
+        return {};
+    }
+    try {
+        auto worker = std::make_shared<TInlineWorker>();
+        InlineWorkers_.push_back(worker);
+        return worker;
+    } catch (const std::exception&) {
+        return {};
+    }
+}
+
+void TGRpcConnectionsImpl::WaitForDiscovery(const TEndpointPool::TUpdate& update, TDeadline deadline,
+    const IQueueClientContextPtr& context, std::shared_ptr<TInlineWorker> worker, NSdkStats::TStatCollector& stats,
+    std::function<void(const TEndpointUpdateResult&, std::shared_ptr<TInlineWorker>)> callback)
+{
+    const bool immediate = !update.Future.Initialized() && !NYdbGrpc::IsGRpcCompletionThread();
+    const bool reserve = InlineResponseExecutor_ && !immediate && DiscoveryLongPollTimeout_ != TDuration::Zero();
+    if (reserve && !worker) {
+        worker = AcquireInlineWorker();
+    }
+    if (reserve && !worker) {
+        stats.IncReqFailQueueOverflow();
+        RejectDiscoveryWait([done = std::move(callback)]() mutable {
+            done({{}, TPlainStatus(EStatus::CLIENT_LIMITS_REACHED, "Requests queue limit reached")}, {});
+        });
+        return;
+    }
+    auto complete = [cb = std::make_shared<decltype(callback)>(std::move(callback)), worker](const TEndpointUpdateResult& result) mutable {
+        auto done = std::move(*cb);
+        done(result, std::move(worker));
+    };
+    auto deliver = [this, context = context, complete = std::move(complete), future = update.Future, deadline,
+                    watch = update.WatchRequestContext, worker, immediate](bool expired) mutable {
+        const bool legacy = !watch && future.Initialized() && (future.GetValue().RetryOnEmpty || !future.GetValue().DiscoveryStatus.Ok());
+        auto finish = [context, complete = std::move(complete), future = std::move(future), deadline, expired, legacy]() mutable {
+            if (legacy) {
+                complete(future.GetValue());
+                return;
+            }
             const bool ready = future.HasValue();
             const bool cancelled = context->IsCancelled() || (future.Initialized() && !expired && !ready);
             context.reset();
             if (cancelled) {
-                callback({{}, TPlainStatus(EStatus::CLIENT_CANCELLED, "Request was cancelled")});
+                complete({{}, TPlainStatus(EStatus::CLIENT_CANCELLED, "Request was cancelled")});
             } else if (expired || deadline <= TDeadline::Now()) {
-                callback({{}, TPlainStatus(EStatus::CLIENT_DEADLINE_EXCEEDED, "Request deadline exceeded while waiting for discovery")});
+                complete({{}, TPlainStatus(EStatus::CLIENT_DEADLINE_EXCEEDED, "Request deadline exceeded while waiting for discovery")});
             } else if (ready) {
-                callback(future.GetValue());
+                complete(future.GetValue());
             } else {
-                callback({{}, TPlainStatus(EStatus::UNAVAILABLE, "Endpoint list is empty")});
+                complete({{}, TPlainStatus(EStatus::UNAVAILABLE, "Endpoint list is empty")});
             }
-        }), true, immediate);
-    };
-    if (!update.Future.Initialized()) {
-        deliver(false);
-        return;
-    }
-
-    if (!update.WatchRequestContext) {
-        update.Future.Subscribe([deliver = std::move(deliver)](const auto&) mutable { deliver(false); });
-        return;
-    }
-    auto alarmContext = context->CreateContext();
-    auto subscription = DiscoverySubscriptions_->Subscribe(update.Future, [alarmContext](const auto&) { alarmContext->Cancel(); });
-    auto onAlarm = [subscriptions = DiscoverySubscriptions_, subscription, deliver = std::move(deliver)](bool expired) mutable {
-        if (subscription) {
-            subscriptions->Unsubscribe(*subscription);
+        };
+        if (!WaiterDispatcherReady_) {
+            finish();
+        } else {
+            PostDiscoveryWait(std::move(finish), worker, immediate);
         }
-        deliver(expired);
     };
-    MakeIntrusive<TDelayedAction>(std::move(onAlarm), this, std::move(alarmContext), deadline)->Start();
+    if (!update.Future.Initialized() || (update.WatchRequestContext && !update.RefreshDone)) {
+        deliver(false);
+    } else if (!update.WatchRequestContext) {
+        update.Future.Subscribe([deliver = std::move(deliver)](const auto&) mutable { deliver(false); });
+    } else {
+        auto alarm = context->CreateContext();
+        auto registration = update.RefreshDone->CreateContext();
+        registration->SubscribeCancel([alarm] { alarm->Cancel(); });
+        MakeIntrusive<TDelayedAction>([registration = std::move(registration), deliver = std::move(deliver)](bool expired) mutable {
+            registration.reset();
+            deliver(expired);
+        }, this, std::move(alarm), deadline)->Start();
+    }
 }
 
-void TGRpcConnectionsImpl::EnqueueResponse(IObjectInQueue* action, bool discovery, bool immediate) {
-    auto deliver = [action, scope = DriverScope_, discovery] {
+void TGRpcConnectionsImpl::RejectDiscoveryWait(std::function<void()> reject) {
+    if (WaiterDispatcherReady_ && NYdbGrpc::IsGRpcCompletionThread()) {
+        RejectionDispatcher_.SafeAddFunc(std::move(reject));
+    } else {
+        reject();
+    }
+}
+
+// Called only by the waiter dispatcher. A pending discovery reserves capacity without starting a thread.
+bool TGRpcConnectionsImpl::TryPostWorker(const std::shared_ptr<TInlineWorker>& worker, const std::function<void()>& callback) {
+    if (worker) {
+        try {
+            if (!worker->Thread) {
+                std::lock_guard lock(InlineWorkersMutex_);
+                for (auto& idle : InlineWorkers_) {
+                    if (idle.use_count() == 1 && idle->Thread) {
+                        worker->Thread = std::move(idle->Thread);
+                        break;
+                    }
+                }
+            }
+            if (!worker->Thread) {
+                auto thread = std::make_unique<TThreadPool>();
+                thread->Start(1);
+                worker->Thread = std::move(thread);
+            }
+            worker->Thread->SafeAddFunc([worker, callback] { callback(); });
+            return true;
+        } catch (const std::exception&) {
+        }
+    }
+    return false;
+}
+
+void TGRpcConnectionsImpl::PostDiscoveryCallback(std::function<void()> callback, bool waiter) {
+    auto signal = NThreading::NewPromise<void>();
+    signal.GetFuture().Subscribe([scope = DriverScope_, callback = std::move(callback)](const auto&) mutable {
+        auto run = [&] { auto done = std::move(callback); done(); };
+        scope->RunGuarded(run, run);
+    });
+    auto deliver = [signal]() mutable { signal.TrySetValue(); };
+    DriverScope_->RunGuarded([&] {
+        try {
+            ResponseQueue_->Post(deliver);
+        } catch (const std::exception&) {
+            if (!signal.HasValue()) {
+                if (!waiter || InlineResponseExecutor_) {
+                    deliver();
+                } else if (!TryPostWorker(AcquireInlineWorker(), deliver)) {
+                    RejectionDispatcher_.SafeAddFunc(std::move(deliver));
+                }
+            }
+        }
+    }, deliver);
+}
+
+void TGRpcConnectionsImpl::PostDiscoveryWait(std::function<void()> finish, const std::shared_ptr<TInlineWorker>& worker, bool immediate) {
+    auto post = [this, finish = std::move(finish)]() mutable { PostDiscoveryCallback(std::move(finish), true); };
+    if (!worker && immediate && InlineResponseExecutor_) {
+        post();
+    } else {
+        WaiterDispatcher_.SafeAddFunc([this, worker, post = std::move(post)]() mutable {
+            if (!worker) {
+                post();
+            } else if (!TryPostWorker(worker, post)) {
+                RejectionDispatcher_.SafeAddFunc(std::move(post));
+            }
+        });
+    }
+}
+
+void TGRpcConnectionsImpl::EnqueueResponse(IObjectInQueue* action, bool discovery) {
+    auto deliver = [action, scope = DriverScope_] {
         scope->RunGuarded(
             [&] { action->Process(nullptr); },
             [&] {
                 if (auto* response = dynamic_cast<TQueueResponse*>(action)) {
                     response->Cancel();
-                } else if (discovery) {
-                    // A queued discovery waiter reports cancellation through its own callback guard.
-                    action->Process(nullptr);
                 } else {
                     delete action;
                 }
             });
     };
-    if (!discovery || (immediate && InlineResponseExecutor_ && !NYdbGrpc::IsGRpcCompletionThread())) {
+    if (discovery) {
+        DiscoveryDispatcher_.SafeAddFunc([this, deliver = std::move(deliver)]() mutable { PostDiscoveryCallback(std::move(deliver), false); });
+    } else {
         ResponseQueue_->Post(std::move(deliver));
-        return;
     }
-    std::call_once(DiscoveryDispatcherStartOnce_, [this] {
-        // An inline callback can wait for another discovery completion.
-        DiscoveryDispatcher_.Start(InlineResponseExecutor_ ? 0 : 1);
-    });
-    DiscoveryDispatcher_.SafeAddFunc([queue = ResponseQueue_, scope = DriverScope_, deliver = std::move(deliver)]() mutable {
-        scope->RunGuarded([&] { queue->Post(std::move(deliver)); }, deliver);
-    });
 }
 
 void TGRpcConnectionsImpl::StopResponseQueue() {
     std::call_once(ResponseQueueStopOnce_, [this] {
         DiscoveryDispatcher_.Stop();
+        WaiterDispatcher_.Stop();
+        RejectionDispatcher_.Stop();
+        for (auto& worker : InlineWorkers_) {
+            if (worker->Thread) {
+                worker->Thread->Stop();
+            }
+        }
         ResponseQueue_->Stop();
     });
 }

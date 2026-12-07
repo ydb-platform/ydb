@@ -16,7 +16,6 @@
 
 #include <ydb/public/sdk/cpp/src/library/issue/yql_issue_message.h>
 
-#include <library/cpp/threading/future/subscription/subscription.h>
 #include <util/thread/pool.h>
 
 #include <atomic>
@@ -231,8 +230,8 @@ public:
         const TDriverScope::TPtr& driverScope)
     {
         driverScope->RunGuarded(
-            [&] { callback(std::move(status), std::move(serviceConnection), std::move(endpoint)); },
-            [&] { callback(MakeClientStoppedStatus(), std::unique_ptr<TServiceConnection<TService>>{nullptr}, TEndpointKey{}); });
+            [&] { auto done = std::move(callback); done(std::move(status), std::move(serviceConnection), std::move(endpoint)); },
+            [&] { auto done = std::move(callback); done(MakeClientStoppedStatus(), {}, TEndpointKey{}); });
     }
 
     template<typename TRequest>
@@ -404,15 +403,17 @@ public:
 
                                 EnqueueResponse(resp, bool(discovery));
                             } else {
-                                const bool pollEnded = discovery && !discovery->Hash.empty() && !grpcStatus.InternalError &&
-                                    ((grpcStatus.GRpcStatusCode == grpc::StatusCode::DEADLINE_EXCEEDED && deadline <= TDeadline::Now()) ||
-                                     (grpcStatus.GRpcStatusCode == grpc::StatusCode::CANCELLED && context->IsCancelled()));
-                                if (pollEnded) {
+                                const bool pollError = discovery && !discovery->Hash.empty() && !grpcStatus.InternalError;
+                                const bool pollTimeout = pollError && grpcStatus.GRpcStatusCode == grpc::StatusCode::DEADLINE_EXCEEDED;
+                                if ((pollTimeout && deadline <= TDeadline::Now()) ||
+                                    (pollError && grpcStatus.GRpcStatusCode == grpc::StatusCode::CANCELLED && context->IsCancelled())) {
                                     discovery->EndedLocally = true;
                                 } else {
                                     dbState->StatCollector.IncReqFailDueTransportError();
                                     dbState->StatCollector.IncTransportErrorsByHost(endpoint.GetEndpoint());
-                                    dbState->EndpointPool.BanEndpoint(endpoint.GetEndpoint());
+                                    if (!pollTimeout) {
+                                        dbState->EndpointPool.BanEndpoint(endpoint.GetEndpoint());
+                                    }
                                 }
 
                                 auto resp = new TGRpcErrorResponse<TResponse>(
@@ -807,12 +808,17 @@ private:
         return TPlainStatus(EStatus::TRANSPORT_UNAVAILABLE, msg);
     }
 
+    struct TInlineWorker {
+        std::unique_ptr<TThreadPool> Thread;
+    };
+
     template <typename TService, typename TCallback>
     YDB_ASAN_SIZE_ATTRIBUTES
     void WithServiceConnection(TCallback callback, TDbDriverStatePtr dbState,
         const TEndpointKey& preferredEndpoint, TRpcRequestSettings::TEndpointPolicy endpointPolicy,
         const IQueueClientContextPtr& context, TDeadline deadline,
-        std::optional<TEndpointPool::EUpdate> discovery = TEndpointPool::EUpdate::UserRequest)
+        std::optional<TEndpointPool::EUpdate> discovery = TEndpointPool::EUpdate::UserRequest,
+        std::shared_ptr<TInlineWorker> inlineWorker = {})
     {
         using TConnection = std::unique_ptr<TServiceConnection<TService>>;
         TConnection serviceConnection;
@@ -881,9 +887,9 @@ private:
                     dbState->StatCollector.IncReqFailNoEndpoint();
                 }
                 const auto retry = update.WatchRequestContext ? TEndpointPool::EUpdate::RecoveryRequest : TEndpointPool::EUpdate::UserRequest;
-                WaitForDiscovery(update, deadline, context, [this, callback = std::move(callback), dbState, preferredEndpoint,
+                WaitForDiscovery(update, deadline, context, std::move(inlineWorker), dbState->StatCollector, [this, callback = std::move(callback), dbState, preferredEndpoint,
                     endpointPolicy, context = context, deadline, retry,
-                    driverScope = DriverScope_](const TEndpointUpdateResult& updateResult) mutable {
+                    driverScope = DriverScope_](const TEndpointUpdateResult& updateResult, std::shared_ptr<TInlineWorker> worker) mutable {
                     --QueuedRequests_;
                     driverScope->RunGuarded(
                         [&] {
@@ -891,7 +897,7 @@ private:
                             auto discoveryStatus = updateResult.DiscoveryStatus;
                             if (discoveryStatus.Status == EStatus::SUCCESS) {
                                 WithServiceConnection<TService>(std::move(done), dbState, preferredEndpoint, endpointPolicy,
-                                    context, deadline, updateResult.RetryOnEmpty ? std::optional{retry} : std::nullopt);
+                                    context, deadline, updateResult.RetryOnEmpty ? std::optional{retry} : std::nullopt, std::move(worker));
                             } else {
                                 context.reset();
                                 done(
@@ -914,9 +920,15 @@ private:
             DriverScope_);
     }
 
+    std::shared_ptr<TInlineWorker> AcquireInlineWorker();
     void WaitForDiscovery(const TEndpointPool::TUpdate& update, TDeadline deadline, const IQueueClientContextPtr& context,
-        std::function<void(const TEndpointUpdateResult&)> callback);
-    void EnqueueResponse(IObjectInQueue* action, bool discovery = false, bool immediate = false);
+        std::shared_ptr<TInlineWorker> worker, NSdkStats::TStatCollector& stats,
+        std::function<void(const TEndpointUpdateResult&, std::shared_ptr<TInlineWorker>)> callback);
+    void EnqueueResponse(IObjectInQueue* action, bool discovery = false);
+    void RejectDiscoveryWait(std::function<void()> reject);
+    void PostDiscoveryWait(std::function<void()> finish, const std::shared_ptr<TInlineWorker>& worker, bool immediate);
+    void PostDiscoveryCallback(std::function<void()> callback, bool waiter);
+    bool TryPostWorker(const std::shared_ptr<TInlineWorker>& worker, const std::function<void()>& callback);
     void StopResponseQueue();
 
 private:
@@ -929,9 +941,11 @@ private:
     const std::size_t ClientThreadsNum_;
     std::shared_ptr<IExecutor> ResponseQueue_;
     bool InlineResponseExecutor_ = false;
-    TSimpleThreadPool DiscoveryDispatcher_{TSimpleThreadPool::TParams().SetBlocking(true).SetCatching(false)};
-    std::once_flag DiscoveryDispatcherStartOnce_;
-    const NThreading::TSubscriptionManagerPtr DiscoverySubscriptions_ = NThreading::TSubscriptionManager::NewInstance();
+    TThreadPool DiscoveryDispatcher_, WaiterDispatcher_, RejectionDispatcher_;
+    std::once_flag DiscoveryDispatcherStartOnce_, WaiterDispatcherStartOnce_;
+    std::atomic_bool WaiterDispatcherReady_ = false;
+    std::mutex InlineWorkersMutex_;
+    std::vector<std::shared_ptr<TInlineWorker>> InlineWorkers_;
     std::once_flag ResponseQueueStopOnce_;
 
     const std::string DefaultDiscoveryEndpoint_;

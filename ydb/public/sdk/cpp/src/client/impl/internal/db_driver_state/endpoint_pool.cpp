@@ -7,8 +7,9 @@ namespace {
 constexpr auto LONG_POLL_MIN_INTERVAL = std::chrono::milliseconds(250);
 }
 
-TEndpointPool::TEndpointPool(TListEndpointsResultProvider&& provider, const IInternalClient* client)
+TEndpointPool::TEndpointPool(TListEndpointsResultProvider&& provider, IInternalClient* client)
     : Provider_(provider)
+    , Client_(client)
     , LastUpdateTime_(TInstant::Zero().MicroSeconds())
     , BalancingPolicy_(client->GetBalancingSettings())
 {}
@@ -57,7 +58,7 @@ TEndpointPool::TUpdate TEndpointPool::UpdateAsync(
                 }
                 return {}; // Requests only wait for a bounded, hashless refresh.
             }
-            return {DiscoveryPromise_.GetFuture(), WatchRequestContext_ || recovery};
+            return {DiscoveryPromise_.GetFuture(), WatchRequestContext_ || recovery, RefreshDone_.lock()};
         }
         const bool inPollBackoff = now < NextProbeAt_;
         const bool needsFullRefresh = FullRefreshRequested_ || NeedsFullRefresh();
@@ -80,10 +81,19 @@ TEndpointPool::TUpdate TEndpointPool::UpdateAsync(
         }
         DiscoveryPromise_ = NThreading::NewPromise<TEndpointUpdateResult>();
         WatchRequestContext_ = !SnapshotHash_.empty() || inPollBackoff || recovery;
-        started = {DiscoveryPromise_.GetFuture(), WatchRequestContext_};
+        started = {DiscoveryPromise_.GetFuture(), WatchRequestContext_, longPoll ? nullptr : Client_->CreateContext()};
+        RefreshDone_ = started.RefreshDone;
+        if (started.RefreshDone) {
+            started.Future.Subscribe([done = started.RefreshDone](const auto&) { done->Cancel(); });
+        }
     }
     auto handler = [this, userRequest, onUpdate = std::move(onUpdate)](const TAsyncListEndpointsResult& future) {
-        TListEndpointsResult result = future.GetValue();
+        TListEndpointsResult result;
+        try {
+            result = future.GetValue();
+        } catch (...) {
+            result.DiscoveryStatus = TPlainStatus(EStatus::CLIENT_INTERNAL_ERROR, CurrentExceptionMessage());
+        }
         std::vector<std::string> removed;
         if (result.DiscoveryStatus.Ok() && !result.Unchanged) {
             std::vector<TEndpointRecord> records;
@@ -169,10 +179,10 @@ TEndpointPool::TUpdate TEndpointPool::UpdateAsync(
         {
             std::lock_guard guard(Mutex_);
             const bool hadHash = !SnapshotHash_.empty();
-            update.RetryOnEmpty = !hadHash && result.Result.snapshot_hash().empty();
             if (result.DiscoveryStatus.Ok()) {
                 SnapshotHash_ = result.Result.snapshot_hash();
                 if (SnapshotHash_.empty()) {
+                    update.RetryOnEmpty = true;
                     RenewalAt_.reset();
                 } else if (!hadHash) {
                     LongPollFailed_ = false;

@@ -37,12 +37,13 @@ struct TEndpointUpdateResult {
 
 class TEndpointPool {
 public:
-    TEndpointPool(TListEndpointsResultProvider&& provider, const IInternalClient* client);
+    TEndpointPool(TListEndpointsResultProvider&& provider, IInternalClient* client);
     ~TEndpointPool();
     enum class EUpdate { FullRefresh, UserRequest, RenewLongPoll, RecoveryRequest };
     struct TUpdate {
         NThreading::TFuture<TEndpointUpdateResult> Future;
         bool WatchRequestContext = false;
+        NYdbGrpc::IQueueClientContextPtr RefreshDone;
     };
     TUpdate UpdateAsync(
         EUpdate reason = EUpdate::FullRefresh, std::function<void(const TEndpointUpdateResult&)> onUpdate = {});
@@ -75,6 +76,7 @@ private:
 
 private:
     TListEndpointsResultProvider Provider_;
+    IInternalClient* const Client_;
     std::mutex Mutex_;
     std::string SnapshotHash_;
     TLongPollCallback LongPollCallback_;
@@ -85,6 +87,7 @@ private:
     TDeadline::TimePoint NextDemandRefreshAt_ = TDeadline::TimePoint::min();
     bool LongPollFailed_ = false;
     bool LongPollInFlight_ = false;
+    std::weak_ptr<NYdbGrpc::IQueueClientContext> RefreshDone_;
     bool WatchRequestContext_ = false; // Late joiners inherit the in-flight refresh policy.
     bool FullRefreshRequested_ = false;
     std::weak_ptr<NYdbGrpc::IQueueClientContext> LongPollContext_;

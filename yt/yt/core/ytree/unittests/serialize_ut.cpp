@@ -1,6 +1,7 @@
 #include "serialize_ut.h"
 
 #include <yt/yt/core/test_framework/framework.h>
+#include <yt/yt/core/test_framework/yson_consumer_mock.h>
 
 #include <yt/yt/core/misc/serialize.h>
 
@@ -20,6 +21,35 @@
 #include <array>
 
 namespace NYT::NYTree {
+
+////////////////////////////////////////////////////////////////////////////////
+
+struct TCustomOrderedMapKey
+{
+    int Value = 0;
+};
+
+template <>
+struct TAssociativeContainerKeyTraits<TCustomOrderedMapKey>
+    : public TDefaultAssociativeContainerKeyTraits<TCustomOrderedMapKey>
+{
+    static std::string Serialize(const TCustomOrderedMapKey& key);
+    static bool Compare(const TCustomOrderedMapKey& lhs, const TCustomOrderedMapKey& rhs);
+};
+
+std::string TAssociativeContainerKeyTraits<TCustomOrderedMapKey>::Serialize(const TCustomOrderedMapKey& key)
+{
+    return ToString(key.Value);
+}
+
+bool TAssociativeContainerKeyTraits<TCustomOrderedMapKey>::Compare(
+    const TCustomOrderedMapKey& lhs,
+    const TCustomOrderedMapKey& rhs)
+{
+    return lhs.Value > rhs.Value;
+}
+
+////////////////////////////////////////////////////////////////////////////////
 
 namespace NProto {
 
@@ -293,6 +323,43 @@ TEST(TSerializationTest, Map)
     std::map<std::string, size_t> original{{"First", 12U}, {"Second", 7883U}, {"Third", 7U}};
     TestSerializationDeserialization(original);
     TestSerializationDeserialization(original, EYsonType::MapFragment);
+}
+
+TEST(TSerializationTest, MapWithCustomKeyOrdering)
+{
+    auto compare = [] (const TCustomOrderedMapKey& lhs, const TCustomOrderedMapKey& rhs) {
+        return lhs.Value < rhs.Value;
+    };
+    std::map<TCustomOrderedMapKey, int, decltype(compare)> items(compare);
+    items.emplace(TCustomOrderedMapKey{1}, 10);
+    items.emplace(TCustomOrderedMapKey{2}, 20);
+
+    testing::StrictMock<TMockYsonConsumer> consumer;
+    testing::InSequence sequence;
+    EXPECT_CALL(consumer, OnBeginMap());
+    EXPECT_CALL(consumer, OnKeyedItem("2"));
+    EXPECT_CALL(consumer, OnInt64Scalar(20));
+    EXPECT_CALL(consumer, OnKeyedItem("1"));
+    EXPECT_CALL(consumer, OnInt64Scalar(10));
+    EXPECT_CALL(consumer, OnEndMap());
+
+    Serialize(items, &consumer);
+}
+
+TEST(TSerializationTest, MapWithDefaultKeyOrdering)
+{
+    std::map<int, int, std::greater<int>> items{{10, 100}, {2, 20}};
+
+    testing::StrictMock<TMockYsonConsumer> consumer;
+    testing::InSequence sequence;
+    EXPECT_CALL(consumer, OnBeginMap());
+    EXPECT_CALL(consumer, OnKeyedItem("2"));
+    EXPECT_CALL(consumer, OnInt64Scalar(20));
+    EXPECT_CALL(consumer, OnKeyedItem("10"));
+    EXPECT_CALL(consumer, OnInt64Scalar(100));
+    EXPECT_CALL(consumer, OnEndMap());
+
+    Serialize(items, &consumer);
 }
 
 TEST(TSerializationTest, CompactMap)

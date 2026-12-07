@@ -19,32 +19,26 @@
                           "args":
                             [
                               {
-                                "op_name":"LeftJoin (BlockHash)",
+                                "op_name":"InnerJoin (BlockHash)",
                                 "args":
                                   [
                                     {
-                                      "op_name":"HashShuffle",
+                                      "op_name":"TableFullScan",
+                                      "table":"web_returns"
+                                    },
+                                    {
+                                      "op_name":"InnerJoin (BlockHash)",
                                       "args":
                                         [
                                           {
-                                            "op_name":"InnerJoin (BlockHash)",
-                                            "args":
-                                              [
-                                                {
-                                                  "op_name":"TableFullScan",
-                                                  "table":"web_sales"
-                                                },
-                                                {
-                                                  "op_name":"TableFullScan",
-                                                  "table":"date_dim"
-                                                }
-                                              ]
+                                            "op_name":"TableFullScan",
+                                            "table":"web_sales"
+                                          },
+                                          {
+                                            "op_name":"TableFullScan",
+                                            "table":"date_dim"
                                           }
                                         ]
-                                    },
-                                    {
-                                      "op_name":"TableFullScan",
-                                      "table":"web_returns"
                                     }
                                   ]
                               }
@@ -55,32 +49,26 @@
                           "args":
                             [
                               {
-                                "op_name":"LeftJoin (BlockHash)",
+                                "op_name":"InnerJoin (BlockHash)",
                                 "args":
                                   [
                                     {
-                                      "op_name":"HashShuffle",
+                                      "op_name":"TableFullScan",
+                                      "table":"catalog_returns"
+                                    },
+                                    {
+                                      "op_name":"InnerJoin (BlockHash)",
                                       "args":
                                         [
                                           {
-                                            "op_name":"InnerJoin (BlockHash)",
-                                            "args":
-                                              [
-                                                {
-                                                  "op_name":"TableFullScan",
-                                                  "table":"catalog_sales"
-                                                },
-                                                {
-                                                  "op_name":"TableFullScan",
-                                                  "table":"date_dim"
-                                                }
-                                              ]
+                                            "op_name":"TableFullScan",
+                                            "table":"catalog_sales"
+                                          },
+                                          {
+                                            "op_name":"TableFullScan",
+                                            "table":"date_dim"
                                           }
                                         ]
-                                    },
-                                    {
-                                      "op_name":"TableFullScan",
-                                      "table":"catalog_returns"
                                     }
                                   ]
                               }
@@ -95,9 +83,13 @@
               "args":
                 [
                   {
-                    "op_name":"LeftJoin (BlockHash)",
+                    "op_name":"InnerJoin (BlockHash)",
                     "args":
                       [
+                        {
+                          "op_name":"TableFullScan",
+                          "table":"store_returns"
+                        },
                         {
                           "op_name":"HashShuffle",
                           "args":
@@ -117,10 +109,6 @@
                                   ]
                               }
                             ]
-                        },
-                        {
-                          "op_name":"TableFullScan",
-                          "table":"store_returns"
                         }
                       ]
                   }

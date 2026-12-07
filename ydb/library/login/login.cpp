@@ -321,7 +321,7 @@ TLoginProvider::TBasicResponse TLoginProvider::RemoveGroupMembership(const TRemo
 TLoginProvider::TRenameGroupResponse TLoginProvider::RenameGroup(const TRenameGroupRequest& request) {
     TRenameGroupResponse response;
 
-    if (!CheckGroupNameAllowed(request.Options.StrongCheckName, request.Group)) {
+    if (!CheckGroupNameAllowed(request.Options.StrongCheckName, request.NewName)) {
         response.Error = "Name is not allowed";
         return response;
     }

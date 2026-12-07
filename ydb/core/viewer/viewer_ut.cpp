@@ -31,6 +31,7 @@
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/testing/unittest/tests_data.h>
 #include <ydb/core/kqp/common/kqp.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/test_client.h>
 #include <ydb/core/testlib/tenant_runtime.h>
 
@@ -917,6 +918,8 @@ Y_UNIT_TEST_SUITE(Viewer) {
         TString TransactionMode;
         TString Schema;
         TString Base64;
+        TString OperationId;
+        TString ExecutionId;
     };
 
     NJson::TJsonValue PostQuery(TKeepAliveHttpClient& httpClient, TPostQueryArguments args) {
@@ -938,6 +941,12 @@ Y_UNIT_TEST_SUITE(Viewer) {
         }
         if (args.Base64) {
             jsonRequest["base64"] = args.Base64;
+        }
+        if (args.OperationId) {
+            jsonRequest["operation_id"] = args.OperationId;
+        }
+        if (args.ExecutionId) {
+            jsonRequest["execution_id"] = args.ExecutionId;
         }
         TStringStream responseStream;
         TKeepAliveHttpClient::THeaders headers;
@@ -1052,6 +1061,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         settings.FeatureFlags.SetEnableExtraSidsControlForHttpViewer(true);
         auto* security = settings.AppConfig->MutableDomainsConfig()->MutableSecurityConfig();
         security->SetEnforceUserTokenCheckRequirement(true);
+        security->ClearDefaultUserSIDs();
         security->AddAdministrationAllowedSIDs(ROOT_TOKEN);
         security->AddMonitoringAllowedSIDs(ROOT_TOKEN);
         security->AddViewerAllowedSIDs(ROOT_TOKEN);
@@ -1073,6 +1083,15 @@ Y_UNIT_TEST_SUITE(Viewer) {
         UNIT_ASSERT_VALUES_EQUAL(status, HTTP_OK);
         const auto json = NJson::ReadJsonTree(&response, true);
         UNIT_ASSERT_VALUES_EQUAL(json["TenantInfo"][0]["Name"].GetString(), "/alias");
+
+        for (bool authenticated : {false, true}) {
+            TStringStream caps;
+            UNIT_ASSERT_VALUES_EQUAL(httpClient.DoGet("/viewer/capabilities?database=/alias&direct=true", &caps,
+                authenticated ? headers : TKeepAliveHttpClient::THeaders{}), HTTP_OK);
+            const auto result = NJson::ReadJsonTree(&caps, true);
+            UNIT_ASSERT(result["Capabilities"].Has("/viewer/tenantinfo"));
+            UNIT_ASSERT_VALUES_EQUAL(result["Settings"]["Database"].Has("BridgeModeEnabled"), authenticated);
+        }
 
         NJson::TJsonReaderConfig describeJsonConfig;
         describeJsonConfig.DontValidateUtf8 = true; // Describe includes binary ACL fields.
@@ -1498,7 +1517,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         }
     }
 
-    void AddBridgePoolSnapshotRow(NKikimrBridge::TStorageState& state, ui64 poolId, const TString& name,
+    NKikimrBridge::TDatabaseSynchronization& AddBridgePoolSnapshotRow(NKikimrBridge::TStorageState& state, ui64 poolId, const TString& name,
             NKikimrBridge::EStorageMode mode, const TString& pile, NKikimrBridge::ESynchronizationStatus status) {
         auto* row = state.MutableDatabases()->add_databases();
         auto* pool = row->add_storage_pools();
@@ -1515,6 +1534,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
             counts->set_pending(status == NKikimrBridge::PENDING);
             counts->set_unknown(status == NKikimrBridge::UNKNOWN);
         }
+        return *row;
     }
 
     Y_UNIT_TEST(BridgeDatabaseStoragePoolUnion) {
@@ -1584,6 +1604,10 @@ Y_UNIT_TEST_SUITE(Viewer) {
         const auto sender = runtime.AllocateEdgeActor();
 
         auto mode = NKikimrBridge::BRIDGED;
+        bool hasMetrics = true;
+        bool firstPileSynced = false;
+        bool pendingEstimated = true;
+        ui64 rate = 100;
         runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
             if (ev->GetTypeRewrite() == TEvTxProxySchemeCache::EvNavigateKeySetResult &&
                     dynamic_cast<TViewerPipeClient*>(runtime.FindActor(ev->GetRecipientRewrite()))) {
@@ -1602,15 +1626,27 @@ Y_UNIT_TEST_SUITE(Viewer) {
             UNIT_ASSERT(ev->Get<TEvBlobStorage::TEvControllerQueryBridgeStorage>()->Record.GetView() ==
                 NKikimrBridge::TStorageQuery::DATABASES);
             UNIT_ASSERT(ev->Get<TEvBlobStorage::TEvControllerQueryBridgeStorage>()->Record.GetGroupByStoragePool());
+            UNIT_ASSERT(ev->Get<TEvBlobStorage::TEvControllerQueryBridgeStorage>()->Record.GetIncludeSyncMetrics());
             auto result = std::make_unique<TEvBlobStorage::TEvControllerQueryBridgeStorageResult>();
             auto& record = result->Record;
             if (mode == NKikimrBridge::STORAGE_MODE_UNSPECIFIED) {
                 record.SetStatus(Ydb::StatusIds::UNAVAILABLE);
             } else {
                 record.SetStatus(Ydb::StatusIds::SUCCESS);
-                for (ui32 pile = 0; pile < 2; ++pile) {
-                    AddBridgePoolSnapshotRow(record, 10, "database-pool", mode, TStringBuilder() << "pile" << pile,
-                        pile ? NKikimrBridge::PENDING : NKikimrBridge::SYNCED);
+                auto& first = AddBridgePoolSnapshotRow(record, 10, "database-pool", mode, "pile1",
+                    firstPileSynced ? NKikimrBridge::SYNCED : NKikimrBridge::SYNCING);
+                if (hasMetrics && mode == NKikimrBridge::BRIDGED) {
+                    first.set_remaining_bytes(firstPileSynced ? 0 : 1200);
+                    first.set_remaining_bytes_complete(true);
+                    first.set_copy_bytes_per_second(firstPileSynced ? 0 : rate);
+                }
+                auto& pending = AddBridgePoolSnapshotRow(record, 10, "database-pool", mode, "pile2", NKikimrBridge::PENDING);
+                if (hasMetrics && mode == NKikimrBridge::BRIDGED) {
+                    if (pendingEstimated) {
+                        pending.set_remaining_bytes(300);
+                        pending.set_remaining_bytes_complete(true);
+                    }
+                    pending.set_copy_bytes_per_second(0);
                 }
             }
             runtime.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(), result.release(), 0, ev->Cookie));
@@ -1633,22 +1669,61 @@ Y_UNIT_TEST_SUITE(Viewer) {
         };
         auto tenant = getTenant();
         UNIT_ASSERT(tenant["BridgeMode"].GetBoolean());
+        UNIT_ASSERT_VALUES_EQUAL(tenant["BridgeSyncStatus"].GetString(), "SYNCING");
+        const auto& sync = tenant["BridgeSync"];
+        const auto& counts = sync["GroupCountsBySyncStatus"];
+        UNIT_ASSERT_VALUES_EQUAL(counts["SYNCED"].GetStringRobust(), "0");
+        UNIT_ASSERT_VALUES_EQUAL(counts["SYNCING"].GetStringRobust(), "1");
+        UNIT_ASSERT_VALUES_EQUAL(counts["PENDING"].GetStringRobust(), "1");
+        UNIT_ASSERT_VALUES_EQUAL(counts["UNKNOWN"].GetStringRobust(), "0");
+        UNIT_ASSERT_VALUES_EQUAL(sync["BytesRemaining"].GetStringRobust(), "1500");
+        UNIT_ASSERT(sync["BytesRemainingComplete"].GetBoolean());
+        UNIT_ASSERT_VALUES_EQUAL(sync["BytesPerSecond"].GetStringRobust(), "100");
+        UNIT_ASSERT_VALUES_EQUAL(sync["SecondsLeft"].GetStringRobust(), "15");
+
+        rate = 0;
+        tenant = getTenant();
+        UNIT_ASSERT_VALUES_EQUAL(tenant["BridgeSync"]["BytesPerSecond"].GetStringRobust(), "0");
+        UNIT_ASSERT(!tenant["BridgeSync"].Has("SecondsLeft"));
+        rate = 100;
+        pendingEstimated = false;
+        tenant = getTenant();
+        UNIT_ASSERT_VALUES_EQUAL(tenant["BridgeSync"]["BytesRemaining"].GetStringRobust(), "1200");
+        UNIT_ASSERT(tenant["BridgeSync"].Has("BytesRemainingComplete"));
+        UNIT_ASSERT(!tenant["BridgeSync"]["BytesRemainingComplete"].GetBoolean());
+        UNIT_ASSERT(!tenant["BridgeSync"].Has("SecondsLeft"));
+
+        firstPileSynced = true;
+        tenant = getTenant();
         UNIT_ASSERT_VALUES_EQUAL(tenant["BridgeSyncStatus"].GetString(), "PENDING");
+        UNIT_ASSERT(!tenant["BridgeSync"].Has("BytesRemaining"));
+        UNIT_ASSERT(!tenant["BridgeSync"].Has("SecondsLeft"));
+
+        hasMetrics = false; // a controller that only provides group counts
+        tenant = getTenant();
+        UNIT_ASSERT(tenant["BridgeSync"].Has("GroupCountsBySyncStatus"));
+        UNIT_ASSERT(!tenant["BridgeSync"].Has("BytesRemaining"));
+        UNIT_ASSERT(!tenant["BridgeSync"].Has("BytesPerSecond"));
+        UNIT_ASSERT(!tenant["BridgeSync"].Has("SecondsLeft"));
 
         mode = NKikimrBridge::ORDINARY;
         tenant = getTenant();
         UNIT_ASSERT(tenant.Has("BridgeMode"));
         UNIT_ASSERT(!tenant["BridgeMode"].GetBoolean());
         UNIT_ASSERT_VALUES_EQUAL(tenant["BridgeSyncStatus"].GetString(), "NOT_REQUIRED");
+        UNIT_ASSERT(!tenant.Has("BridgeSync"));
 
         mode = NKikimrBridge::STORAGE_MODE_UNSPECIFIED;
         tenant = getTenant();
         UNIT_ASSERT(!tenant.Has("BridgeMode"));
         UNIT_ASSERT(!tenant.Has("BridgeSyncStatus"));
+        UNIT_ASSERT(!tenant.Has("BridgeSync"));
     }
 
     enum class EBridgeStorageScopeCase {
         Dedicated,
+        CachedCapabilities,
+        PoolCapabilities,
         Shared,
         SharedOnly,
         SharedMixed,
@@ -1682,8 +1757,15 @@ Y_UNIT_TEST_SUITE(Viewer) {
         const bool unavailable = testCase == EBridgeStorageScopeCase::MissingPool ||
             testCase == EBridgeStorageScopeCase::AmbiguousPool || testCase == EBridgeStorageScopeCase::MissingMetadata ||
             testCase == EBridgeStorageScopeCase::MissingResourceMetadata;
+        const TActorId viewerId = runtime.GetLocalServiceId(MakeViewerID(0), 0);
+        runtime.RegisterService(MakeViewerID(runtime.GetNodeId(0)), viewerId, 0);
+        const auto* viewerActor = runtime.FindActor(viewerId);
+        const auto isViewerReply = [&](const auto& ev) { return runtime.FindActor(ev->GetRecipientRewrite()) == viewerActor; };
         THashSet<TActorId> actors;
         ui32 bridgeRequests = 0;
+        ui32 groupResponses = 0;
+        ui32 poolResponses = 0;
+        bool sharedPoolBridged = true;
         auto mode = testCase == EBridgeStorageScopeCase::SharedMixed ? NKikimrBridge::MIXED : NKikimrBridge::BRIDGED;
         runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
             if (ev->GetTypeRewrite() == TEvTxProxySchemeCache::EvNavigateKeySet &&
@@ -1693,11 +1775,14 @@ Y_UNIT_TEST_SUITE(Viewer) {
                 request->ResultSet.resize(1);
                 auto& entry = request->ResultSet.front();
                 const auto& incoming = ev->Get<TEvTxProxySchemeCache::TEvNavigateKeySet>()->Request->ResultSet.front();
+                request->UserToken = ev->Get<TEvTxProxySchemeCache::TEvNavigateKeySet>()->Request->UserToken;
                 const TString path = CanonizePath(incoming.Path);
                 const bool resource = incoming.TableId.PathId == resourceKey || path == "/Root/shared";
                 const bool domainRoot = path == "/Root";
                 entry.Status = NSchemeCache::TSchemeCacheNavigate::EStatus::Ok;
                 entry.Path = SplitPath(domainRoot ? "/Root" : resource ? "/Root/shared" : "/Root/db");
+                entry.SecurityObject = new TSecurityObject("database-owner", {}, true);
+                entry.SecurityObject->AddAccess(NACLib::EAccessType::Allow, NACLib::DescribeSchema, "database-reader");
                 entry.TableId.PathId = domainRoot ? rootKey : resource ? resourceKey : databaseKey;
                 auto* domain = new NSchemeCache::TDomainInfo(entry.TableId.PathId,
                     domainRoot ? rootKey : shared ? resourceKey : databaseKey);
@@ -1737,8 +1822,13 @@ Y_UNIT_TEST_SUITE(Viewer) {
                         ev->Get<TEvStateStorage::TEvBoardInfo>()->Path), 0, ev->Cookie));
                 return TTestActorRuntime::EEventAction::DROP;
             }
+            if (ev->GetTypeRewrite() == NSysView::TEvSysView::EvGetGroupsResponse &&
+                    (actors.contains(ev->GetRecipientRewrite()) || isViewerReply(ev))) {
+                ++groupResponses;
+            }
             if (ev->GetTypeRewrite() == NSysView::TEvSysView::EvGetStoragePoolsResponse &&
-                    actors.contains(ev->GetRecipientRewrite())) {
+                    (actors.contains(ev->GetRecipientRewrite()) || isViewerReply(ev))) {
+                ++poolResponses;
                 auto& record = ev->Get<NSysView::TEvSysView::TEvGetStoragePoolsResponse>()->Record;
                 record.ClearEntries();
                 auto addPool = [&](ui64 id, const TString& name) {
@@ -1746,6 +1836,9 @@ Y_UNIT_TEST_SUITE(Viewer) {
                     pool->MutableKey()->SetBoxId(1);
                     pool->MutableKey()->SetStoragePoolId(id);
                     pool->MutableInfo()->SetName(name);
+                    if (mode != NKikimrBridge::STORAGE_MODE_UNSPECIFIED) {
+                        pool->MutableInfo()->SetBridgeMode(mode != NKikimrBridge::ORDINARY && id != 14 && (id != 11 || sharedPoolBridged));
+                    }
                 };
                 if (testCase != EBridgeStorageScopeCase::MissingPool) {
                     addPool(10, "database-pool");
@@ -1766,6 +1859,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
             const auto& query = ev->Get<TEvBlobStorage::TEvControllerQueryBridgeStorage>()->Record;
             UNIT_ASSERT(query.GetView() == NKikimrBridge::TStorageQuery::DATABASES);
             UNIT_ASSERT(query.GetGroupByStoragePool());
+            UNIT_ASSERT(query.GetIncludeSyncMetrics());
             UNIT_ASSERT(!query.HasStoragePool());
             UNIT_ASSERT_VALUES_EQUAL(query.PoolNamesSize(), 0);
             std::set<std::pair<ui64, ui64>> actual;
@@ -1806,9 +1900,14 @@ Y_UNIT_TEST_SUITE(Viewer) {
                         const auto poolMode = poolId == 90 ? NKikimrBridge::ORDINARY : mode == NKikimrBridge::MIXED
                             ? poolId == 14 ? NKikimrBridge::ORDINARY : NKikimrBridge::BRIDGED : mode;
                         for (ui32 pile = 0; pile < 2; ++pile) {
-                            AddBridgePoolSnapshotRow(record, poolId, name, poolMode,
+                            auto& row = AddBridgePoolSnapshotRow(record, poolId, name, poolMode,
                                 TStringBuilder() << "pile" << pile,
                                 poolId == 12 ? NKikimrBridge::UNKNOWN : pile ? NKikimrBridge::PENDING : NKikimrBridge::SYNCED);
+                            if (poolMode == NKikimrBridge::BRIDGED && poolId != 12) {
+                                row.set_remaining_bytes(pile ? poolId : 0);
+                                row.set_remaining_bytes_complete(true);
+                                row.set_copy_bytes_per_second(0);
+                            }
                         }
                     }
                 }
@@ -1817,20 +1916,33 @@ Y_UNIT_TEST_SUITE(Viewer) {
             return TTestActorRuntime::EEventAction::DROP;
         });
         const auto sender = runtime.AllocateEdgeActor();
-        auto getTenant = [&](bool general = false) {
-            const auto before = bridgeRequests;
+        const TString readerToken = NACLib::TUserToken({.UserSID = "database-reader"}).SerializeAsString();
+        auto sendRequest = [&](const TActorId& client, const TString& path, const TString& token = {}) {
             auto endpoint = std::make_shared<NHttp::THttpEndpointInfo>();
             NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
-                general ? "GET /viewer/tenantinfo?storage=false&direct=true HTTP/1.1\r\n\r\n"
-                        : "GET /viewer/tenantinfo?database=/Root/db&storage=false&direct=true HTTP/1.1\r\n\r\n", endpoint, {});
-            runtime.Send(new IEventHandle(MakeViewerID(0), sender,
-                new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request)));
-            TAutoPtr<IEventHandle> handle;
-            const auto* response = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
+                TStringBuilder() << "GET " << path << " HTTP/1.1\r\n\r\n", endpoint, {});
+            auto event = std::make_unique<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request);
+            event->UserToken = token;
+            runtime.Send(new IEventHandle(MakeViewerID(0), client, event.release()));
+        };
+        auto receiveJson = [&](const TActorId& client) {
+            auto ev = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(client, TDuration::Seconds(30));
+            UNIT_ASSERT(ev);
+            const auto* response = ev->Get();
             UNIT_ASSERT_VALUES_EQUAL_C(response->Response->Status, "200", response->Response->Body);
-            UNIT_ASSERT_VALUES_EQUAL(bridgeRequests - before, unavailable ? 0 : 1);
             NJson::TJsonValue json;
             NJson::ReadJsonTree(response->Response->Body, &json, true);
+            return json;
+        };
+        auto getJson = [&](const TString& path, const TString& token = {}) {
+            sendRequest(sender, path, token);
+            return receiveJson(sender);
+        };
+        auto getTenant = [&](bool general = false) {
+            const auto before = bridgeRequests;
+            const auto json = getJson(general ? "/viewer/tenantinfo?storage=false&direct=true"
+                : "/viewer/tenantinfo?database=/Root/db&storage=false&direct=true");
+            UNIT_ASSERT_VALUES_EQUAL(bridgeRequests - before, unavailable ? 0 : 1);
             const auto& tenants = json["TenantInfo"].GetArray();
             if (!general) {
                 UNIT_ASSERT_VALUES_EQUAL(tenants.size(), 1);
@@ -1843,7 +1955,120 @@ Y_UNIT_TEST_SUITE(Viewer) {
             UNIT_FAIL("Requested database missing from tenantinfo");
             return NJson::TJsonValue{};
         };
+        if (testCase == EBridgeStorageScopeCase::CachedCapabilities) {
+            using TPoolsResponse = NSysView::TEvSysView::TEvGetStoragePoolsResponse;
+            auto getDatabaseSettings = [&] {
+                const auto json = getJson("/viewer/capabilities?database=/Root/db&direct=true", readerToken);
+                return json["Settings"]["Database"];
+            };
+            TBlockEvents<TPoolsResponse> pendingPools(runtime, isViewerReply);
+            UNIT_ASSERT(!getDatabaseSettings().Has("BridgeModeEnabled"));
+            UNIT_ASSERT(!getDatabaseSettings().Has("BridgeModeEnabled"));
+            UNIT_ASSERT_VALUES_EQUAL(pendingPools.size(), 1);
+            auto& record = pendingPools.front()->Get()->Record;
+            record.ClearEntries();
+            auto* pool = record.AddEntries();
+            pool->MutableKey()->SetBoxId(1);
+            pool->MutableKey()->SetStoragePoolId(10);
+            pool->MutableInfo()->SetName("database-pool");
+            pool->MutableInfo()->SetBridgeMode(true);
+            auto ordinary = std::make_shared<TPoolsResponse>();
+            ordinary->Record.CopyFrom(record);
+            ordinary->Record.MutableEntries(0)->MutableInfo()->SetBridgeMode(false);
+            auto ambiguous = std::make_shared<TPoolsResponse>();
+            ambiguous->Record.CopyFrom(record);
+            auto* other = ambiguous->Record.AddEntries();
+            other->CopyFrom(*pool);
+            other->MutableKey()->SetBoxId(2);
+            pendingPools.Stop().Unblock();
+
+            ui32 warmRequests = 0;
+            auto requests = runtime.AddObserver<NSysView::TEvSysView::TEvGetStoragePoolsRequest>([&](auto&) { ++warmRequests; });
+            UNIT_ASSERT(getDatabaseSettings()["BridgeModeEnabled"].GetBoolean());
+            runtime.Send(new IEventHandle(MakeViewerID(0), sender, new TEvViewer::TEvUpdateSharedCacheTabletResponse(ordinary)));
+            const auto ordinarySettings = getDatabaseSettings();
+            UNIT_ASSERT(ordinarySettings.Has("BridgeModeEnabled"));
+            UNIT_ASSERT(!ordinarySettings["BridgeModeEnabled"].GetBoolean());
+            runtime.Send(new IEventHandle(MakeViewerID(0), sender, new TEvViewer::TEvUpdateSharedCacheTabletResponse(ambiguous)));
+            UNIT_ASSERT(!getDatabaseSettings().Has("BridgeModeEnabled"));
+            UNIT_ASSERT_VALUES_EQUAL(warmRequests, 0);
+            return;
+        }
+        if (testCase == EBridgeStorageScopeCase::PoolCapabilities) {
+            using TPoolsResponse = NSysView::TEvSysView::TEvGetStoragePoolsResponse;
+            const TString path = "/viewer/capabilities?database=/Root/db&direct=true";
+            const TString bypass = path + "&use_cache=false";
+            auto getMode = [](const NJson::TJsonValue& json) {
+                const auto& database = json["Settings"]["Database"];
+                UNIT_ASSERT(database.Has("BridgeModeEnabled"));
+                return database["BridgeModeEnabled"].GetBoolean();
+            };
+            ui32 modeRequests = 0;
+            auto observer = runtime.AddObserver<TEvViewer::TEvGetDatabaseBridgeMode>([&](auto&) { ++modeRequests; });
+            for (const auto& token : {TString(), NACLib::TUserToken({.UserSID = "other-user"}).SerializeAsString()}) {
+                const auto json = getJson(bypass, token);
+                UNIT_ASSERT(json["Capabilities"].Has("/storage/groups"));
+                UNIT_ASSERT(json["Settings"]["Cluster"]["BridgeModeEnabled"].GetBoolean());
+                UNIT_ASSERT(!json["Settings"]["Database"].Has("BridgeModeEnabled"));
+            }
+            UNIT_ASSERT_VALUES_EQUAL(modeRequests, 0);
+            UNIT_ASSERT_VALUES_EQUAL(poolResponses, 0);
+
+            TBlockEvents<TPoolsResponse> pendingPools(runtime, isViewerReply);
+            const auto second = runtime.AllocateEdgeActor();
+            sendRequest(sender, path, readerToken);
+            sendRequest(second, bypass, readerToken);
+            runtime.WaitFor("both mode requests and the controller response", [&] {
+                return modeRequests == 2 && !pendingPools.empty();
+            }, TDuration::Seconds(1));
+            UNIT_ASSERT_VALUES_EQUAL(pendingPools.size(), 1);
+            pendingPools.Stop().Unblock();
+            UNIT_ASSERT(getMode(receiveJson(sender)));
+            UNIT_ASSERT(getMode(receiveJson(second)));
+            mode = NKikimrBridge::ORDINARY;
+            UNIT_ASSERT(getMode(getJson(bypass, readerToken)));
+            UNIT_ASSERT_VALUES_EQUAL(poolResponses, 1);
+
+            runtime.AdvanceCurrentTime(TDuration::Minutes(1));
+            TBlockEvents<TPoolsResponse> delayed(runtime, isViewerReply);
+            UNIT_ASSERT(!getJson(path, readerToken)["Settings"]["Database"].Has("BridgeModeEnabled"));
+            runtime.SimulateSleep(TDuration::Seconds(11));
+            sendRequest(second, path, readerToken);
+            runtime.WaitFor("retried pool response", [&] { return delayed.size() == 2; }, TDuration::Seconds(1));
+            delayed.Unblock(1);
+            UNIT_ASSERT(!receiveJson(second)["Settings"]["Database"].Has("BridgeModeEnabled"));
+            delayed.Stop().Unblock();
+            UNIT_ASSERT(!getMode(getJson(path, readerToken)));
+            return;
+        }
+        auto checkCapabilities = [&](std::optional<bool> expected) {
+            const auto beforeBridge = bridgeRequests;
+            const auto beforeGroups = groupResponses;
+            const auto beforePools = poolResponses;
+            runtime.AdvanceCurrentTime(TDuration::Minutes(1));
+            const auto json = getJson("/viewer/capabilities?database=/Root/db&direct=true", readerToken);
+            const auto& database = json["Settings"]["Database"];
+            UNIT_ASSERT_VALUES_EQUAL(database.Has("BridgeModeEnabled"), expected.has_value());
+            if (expected) {
+                UNIT_ASSERT_VALUES_EQUAL(database["BridgeModeEnabled"].GetBoolean(), *expected);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(bridgeRequests, beforeBridge);
+            UNIT_ASSERT_VALUES_EQUAL(groupResponses, beforeGroups);
+            if (!appData.BridgeModeEnabled) {
+                UNIT_ASSERT_VALUES_EQUAL(poolResponses, beforePools);
+            }
+        };
         auto tenant = getTenant();
+        if (unavailable || testCase == EBridgeStorageScopeCase::EmptyPools || testCase == EBridgeStorageScopeCase::SharedMixed) {
+            checkCapabilities(std::nullopt);
+        } else {
+            checkCapabilities(true);
+        }
+        if (testCase == EBridgeStorageScopeCase::Shared) {
+            sharedPoolBridged = false;
+            checkCapabilities(std::nullopt);
+            sharedPoolBridged = true;
+        }
         if (unavailable || testCase == EBridgeStorageScopeCase::EmptyPools || testCase == EBridgeStorageScopeCase::EmptyResult) {
             UNIT_ASSERT(!tenant.Has("BridgeMode"));
             UNIT_ASSERT(!tenant.Has("BridgeSyncStatus"));
@@ -1861,26 +2086,42 @@ Y_UNIT_TEST_SUITE(Viewer) {
                 UNIT_ASSERT_VALUES_EQUAL(general["BridgeMode"].GetBoolean(), tenant["BridgeMode"].GetBoolean());
             }
             UNIT_ASSERT_VALUES_EQUAL(general["BridgeSyncStatus"].GetString(), tenant["BridgeSyncStatus"].GetString());
+            const auto expectedRemaining = testCase == EBridgeStorageScopeCase::SharedOnly ? "11" : "21";
+            UNIT_ASSERT_VALUES_EQUAL(tenant["BridgeSync"]["BytesRemaining"].GetStringRobust(), expectedRemaining);
+            UNIT_ASSERT_VALUES_EQUAL(general["BridgeSync"]["BytesRemaining"].GetStringRobust(), expectedRemaining);
         }
         if (testCase == EBridgeStorageScopeCase::Dedicated) {
             mode = NKikimrBridge::ORDINARY;
+            checkCapabilities(false);
             tenant = getTenant();
             UNIT_ASSERT(tenant.Has("BridgeMode"));
             UNIT_ASSERT(!tenant["BridgeMode"].GetBoolean());
             UNIT_ASSERT_VALUES_EQUAL(tenant["BridgeSyncStatus"].GetString(), "NOT_REQUIRED");
             mode = NKikimrBridge::MIXED;
+            checkCapabilities(std::nullopt);
             tenant = getTenant();
             UNIT_ASSERT(!tenant.Has("BridgeMode"));
             UNIT_ASSERT_VALUES_EQUAL(tenant["BridgeSyncStatus"].GetString(), "PENDING");
             mode = NKikimrBridge::STORAGE_MODE_UNSPECIFIED;
+            checkCapabilities(std::nullopt);
             tenant = getTenant();
             UNIT_ASSERT(!tenant.Has("BridgeMode"));
             UNIT_ASSERT(!tenant.Has("BridgeSyncStatus"));
+            appData.BridgeModeEnabled = false;
+            checkCapabilities(false);
         }
     }
 
     Y_UNIT_TEST(TenantInfoBridgeStorageScoped) {
         CheckTenantInfoBridgeStorageScoped(EBridgeStorageScopeCase::Dedicated);
+    }
+
+    Y_UNIT_TEST(CapabilitiesCachesLatePoolResponse) {
+        CheckTenantInfoBridgeStorageScoped(EBridgeStorageScopeCase::CachedCapabilities);
+    }
+
+    Y_UNIT_TEST(CapabilitiesChecksDatabaseAclAndCachesPoolMode) {
+        CheckTenantInfoBridgeStorageScoped(EBridgeStorageScopeCase::PoolCapabilities);
     }
 
     Y_UNIT_TEST(TenantInfoBridgeStorageShared) {
@@ -4147,6 +4388,11 @@ Y_UNIT_TEST_SUITE(Viewer) {
             {TErasureType::Erasure4Plus2Block, {{0, TStatus::ERROR}}, "degraded:1", "degraded", 1, {}},
             {TErasureType::Erasure4Plus2Block, {{0, TStatus::ERROR}, {0, TStatus::ERROR}}, "degraded:2", "degraded", 2, {}},
             {TErasureType::Erasure4Plus2Block, {{0, TStatus::ERROR}, {0, TStatus::ERROR}, {0, TStatus::ERROR}}, "dead:3", "dead", 3, {}},
+            {TErasureType::Erasure8Plus2Block, {{0, TStatus::INIT_PENDING}}, "starting:1", "starting", 1, {}},
+            {TErasureType::Erasure8Plus2Block, {{0, TStatus::REPLICATING}}, "replicating:1", "replicating", 1, {}},
+            {TErasureType::Erasure8Plus2Block, {{0, TStatus::ERROR}}, "degraded:1", "degraded", 1, {}},
+            {TErasureType::Erasure8Plus2Block, {{0, TStatus::ERROR}, {0, TStatus::ERROR}}, "degraded:2", "degraded", 2, {}},
+            {TErasureType::Erasure8Plus2Block, {{0, TStatus::ERROR}, {0, TStatus::ERROR}, {0, TStatus::ERROR}}, "dead:3", "dead", 3, {}},
             {TErasureType::ErasureMirror3dc, {{0, TStatus::REPLICATING}, {0, TStatus::REPLICATING}}, "replicating:1(2)", "replicating", 1, {2}},
             {TErasureType::ErasureMirror3dc, {{0, TStatus::INIT_PENDING}, {0, TStatus::REPLICATING}}, "starting:1(2)", "starting", 1, {2}},
             {TErasureType::ErasureMirror3dc, {{2, TStatus::ERROR}}, "degraded:1(1)", "degraded", 1, {1}},
@@ -4183,6 +4429,58 @@ Y_UNIT_TEST_SUITE(Viewer) {
             }
             const auto& domains = group.StateInfo.GetFailedDomainsPerRealm();
             UNIT_ASSERT_VALUES_EQUAL(std::vector<ui32>(domains.begin(), domains.end()), test.FailedDomains);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(BlockParityGroupStates, block82) {
+        const auto erasure = block82 ? TErasureType::Erasure8Plus2Block : TErasureType::Erasure4Plus2Block;
+        const ui32 disks = TBlobStorageGroupType(erasure).BlobSubgroupSize();
+        const NKikimrViewer::EFlag flags[] = {NKikimrViewer::Green, NKikimrViewer::Yellow,
+            NKikimrViewer::Orange, NKikimrViewer::Red};
+        for (bool missing : {false, true}) {
+            for (ui32 failed = 0; failed <= 3; ++failed) {
+                TStorageGroups::TGroup group;
+                group.ErasureSpecies = erasure;
+                NKikimrWhiteboard::TBSGroupStateInfo info;
+                info.SetErasureSpecies(TErasureType::ErasureSpeciesName(erasure));
+                std::vector<NKikimrWhiteboard::TVDiskStateInfo> states(disks);
+                NKikimrWhiteboard::TPDiskStateInfo pdisk;
+                pdisk.SetState(NKikimrBlobStorage::TPDiskState::Normal);
+                TMap<NKikimrBlobStorage::TVDiskID, const NKikimrWhiteboard::TVDiskStateInfo&> vdisks;
+                TMap<std::pair<ui32, ui32>, const NKikimrWhiteboard::TPDiskStateInfo&> pdisks;
+                for (ui32 i = 0; i < disks; ++i) {
+                    const bool bad = i >= disks - failed;
+                    auto& disk = group.VDisks.emplace_back();
+                    disk.VDiskId = TVDiskID(0, 1, 0, i, 0);
+                    disk.Present = !(bad && missing);
+                    if (disk.Present) {
+                        disk.VDiskStatus = bad ? NKikimrBlobStorage::ERROR : NKikimrBlobStorage::READY;
+                    }
+                    auto* id = info.AddVDiskIds();
+                    VDiskIDFromVDiskID(disk.VDiskId, id);
+                    if (disk.Present) {
+                        auto& state = states[i];
+                        state.SetNodeId(i + 1);
+                        state.SetPDiskId(1);
+                        state.SetVDiskState(bad ? NKikimrWhiteboard::LocalRecoveryError : NKikimrWhiteboard::OK);
+                        state.SetReplicated(true);
+                        vdisks.emplace(*id, state);
+                        pdisks.emplace(std::make_pair(i + 1, 1), pdisk);
+                    }
+                }
+                group.CalcState();
+                const auto legacy = GetBSGroupOverallStateWithoutLatency(info, vdisks, pdisks);
+                UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(legacy.Overall), static_cast<int>(flags[failed]));
+                UNIT_ASSERT_VALUES_EQUAL(legacy.MissingDisks, failed);
+                UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(group.Overall), static_cast<int>(flags[failed]));
+                UNIT_ASSERT_VALUES_EQUAL(group.State, failed ? TStringBuilder() << (failed == 3 ? "dead:" : "degraded:") << failed : TString("ok"));
+                UNIT_ASSERT_VALUES_EQUAL(group.StateSortKey, failed == 3 ? 100 : failed ? 50 + failed : 0);
+                UNIT_ASSERT_VALUES_EQUAL(group.StateInfo.GetStatus(), failed == 3 ? "dead" : failed ? "degraded" : "ok");
+                UNIT_ASSERT_VALUES_EQUAL(group.StateInfo.HasCount(), failed != 0);
+                if (failed) {
+                    UNIT_ASSERT_VALUES_EQUAL(group.StateInfo.GetCount().GetDisks().GetValue(), failed);
+                }
+            }
         }
     }
 
@@ -4247,7 +4545,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         auto observer = runtime.AddObserver<NSysView::TEvSysView::TEvGetGroupsResponse>([](auto& ev) {
             auto& record = ev->Get()->Record;
             record.ClearEntries();
-            for (ui32 id : {1, 2, 3}) {
+            for (ui32 id : {1, 2, 3, 4, 5}) {
                 auto* entry = record.AddEntries();
                 entry->MutableKey()->SetGroupId(id);
                 entry->MutableInfo()->SetErasureSpeciesV2("none");
@@ -4259,7 +4557,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
             syncing->SetBridgeSyncLastProgressTimestamp(2'000'000);
             syncing->SetBridgeSyncCopyBytesPerSecond(80'000'000);
             syncing->SetBridgeSyncRemainingBytes(120'000'000'000);
-            syncing->SetBridgeSyncRemainingBytesComplete(false);
+            syncing->SetBridgeSyncRemainingBytesComplete(true);
             syncing->SetBridgeSyncRunning(true);
             syncing->SetBridgeSyncLastErrorTimestamp(1'000'000);
             syncing->SetBridgeSyncErrorCount(2);
@@ -4267,7 +4565,19 @@ Y_UNIT_TEST_SUITE(Viewer) {
             record.MutableEntries(1)->MutableInfo()->SetBridgeSyncStatus(NKikimrBridge::SYNCED);
             record.MutableEntries(1)->MutableInfo()->SetBridgeSyncLastProgressTimestamp(3'000'000);
             record.MutableEntries(1)->MutableInfo()->SetBridgeSyncCopyBytesPerSecond(0);
+            record.MutableEntries(1)->MutableInfo()->SetBridgeSyncRemainingBytes(0);
+            record.MutableEntries(1)->MutableInfo()->SetBridgeSyncRemainingBytesComplete(true);
             record.MutableEntries(1)->MutableInfo()->SetBridgeSyncRunning(false);
+            auto* partial = record.MutableEntries(3)->MutableInfo();
+            partial->SetBridgeSyncStatus(NKikimrBridge::PENDING);
+            partial->SetBridgeSyncRemainingBytes(120'000'000'000);
+            partial->SetBridgeSyncRemainingBytesComplete(false);
+            partial->SetBridgeSyncCopyBytesPerSecond(80'000'000);
+            auto* unavailable = record.MutableEntries(4)->MutableInfo();
+            unavailable->SetBridgeSyncStatus(NKikimrBridge::UNKNOWN);
+            unavailable->SetBridgeSyncRemainingBytes(100);
+            unavailable->SetBridgeSyncRemainingBytesComplete(true);
+            unavailable->SetBridgeSyncCopyBytesPerSecond(10);
         });
 
         auto get = [&](TStringBuf params) {
@@ -4284,9 +4594,9 @@ Y_UNIT_TEST_SUITE(Viewer) {
             return json;
         };
         const auto json = get("");
-        UNIT_ASSERT_VALUES_EQUAL(json["Version"].GetUInteger(), 18);
+        UNIT_ASSERT_VALUES_EQUAL(json["Version"].GetUInteger(), 20);
         const auto& groups = json["StorageGroups"].GetArray();
-        UNIT_ASSERT_VALUES_EQUAL(groups.size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(groups.size(), 5);
         UNIT_ASSERT_VALUES_EQUAL(groups[0]["BridgeSyncStatus"].GetString(), "SYNCING");
         UNIT_ASSERT_VALUES_EQUAL(groups[0]["BridgeSyncStage"].GetString(), "BLOCKS");
         UNIT_ASSERT_VALUES_EQUAL(groups[0]["BridgeSyncLastError"].GetString(), "Synchronization failed");
@@ -4294,7 +4604,8 @@ Y_UNIT_TEST_SUITE(Viewer) {
         UNIT_ASSERT_VALUES_EQUAL(groups[0]["BridgeSyncCopyBytesPerSecond"].GetString(), "80000000");
         UNIT_ASSERT_VALUES_EQUAL(groups[0]["BridgeSyncRemainingBytes"].GetString(), "120000000000");
         UNIT_ASSERT(groups[0].Has("BridgeSyncRemainingBytesComplete"));
-        UNIT_ASSERT(!groups[0]["BridgeSyncRemainingBytesComplete"].GetBoolean());
+        UNIT_ASSERT(groups[0]["BridgeSyncRemainingBytesComplete"].GetBoolean());
+        UNIT_ASSERT_VALUES_EQUAL(groups[0]["BridgeSyncSecondsLeft"].GetString(), "1500");
         UNIT_ASSERT(groups[0]["BridgeSyncRunning"].GetBoolean());
         UNIT_ASSERT_VALUES_EQUAL(groups[0]["BridgeSyncLastErrorTimestamp"].GetString(), "1000000");
         UNIT_ASSERT_VALUES_EQUAL(groups[0]["BridgeSyncErrorCount"].GetUInteger(), 2);
@@ -4302,6 +4613,9 @@ Y_UNIT_TEST_SUITE(Viewer) {
         UNIT_ASSERT_VALUES_EQUAL(groups[1]["BridgeSyncStatus"].GetString(), "SYNCED");
         UNIT_ASSERT_VALUES_EQUAL(groups[1]["BridgeSyncLastProgressTimestamp"].GetString(), "3000000");
         UNIT_ASSERT_VALUES_EQUAL(groups[1]["BridgeSyncCopyBytesPerSecond"].GetString(), "0");
+        UNIT_ASSERT(!groups[1].Has("BridgeSyncSecondsLeft"));
+        UNIT_ASSERT(!groups[3].Has("BridgeSyncSecondsLeft"));
+        UNIT_ASSERT(!groups[4].Has("BridgeSyncSecondsLeft"));
         UNIT_ASSERT(groups[1].Has("BridgeSyncRunning"));
         UNIT_ASSERT(!groups[1]["BridgeSyncRunning"].GetBoolean());
         UNIT_ASSERT(!groups[1].Has("BridgeSyncLastError"));
@@ -4309,7 +4623,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         UNIT_ASSERT(!groups[2].Has("BridgeSyncStatus"));
         UNIT_ASSERT(!groups[2].Has("BridgeSyncLastError"));
         for (const char* field : {"BridgeSyncLastProgressTimestamp", "BridgeSyncCopyBytesPerSecond", "BridgeSyncRemainingBytes",
-                "BridgeSyncRemainingBytesComplete", "BridgeSyncRunning", "BridgeSyncLastErrorTimestamp", "BridgeSyncErrorCount"}) {
+                "BridgeSyncRemainingBytesComplete", "BridgeSyncRunning", "BridgeSyncLastErrorTimestamp", "BridgeSyncErrorCount", "BridgeSyncSecondsLeft"}) {
             UNIT_ASSERT_C(!groups[2].Has(field), field);
         }
 
@@ -4321,6 +4635,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
             {"BridgeSyncCopyBytesPerSecond", EGroupFields::BridgeSyncCopyBytesPerSecond},
             {"BridgeSyncRemainingBytes", EGroupFields::BridgeSyncRemainingBytes},
             {"BridgeSyncRemainingBytesComplete", EGroupFields::BridgeSyncRemainingBytesComplete},
+            {"BridgeSyncSecondsLeft", EGroupFields::BridgeSyncSecondsLeft},
             {"BridgeSyncRunning", EGroupFields::BridgeSyncRunning},
             {"BridgeSyncLastErrorTimestamp", EGroupFields::BridgeSyncLastErrorTimestamp},
             {"BridgeSyncErrorCount", EGroupFields::BridgeSyncErrorCount},
@@ -4340,7 +4655,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
             UNIT_ASSERT(required.test(+requestedField));
             UNIT_ASSERT(available.test(+requestedField));
             const auto& selectedGroups = selected["StorageGroups"].GetArray();
-            UNIT_ASSERT_VALUES_EQUAL(selectedGroups.size(), 3);
+            UNIT_ASSERT_VALUES_EQUAL(selectedGroups.size(), 5);
             for (const auto& [name, field] : bridgeFields) {
                 UNIT_ASSERT_VALUES_EQUAL_C(selectedGroups[0].Has(name), field == requestedField, name);
                 UNIT_ASSERT_C(!selectedGroups[2].Has(name), name);
@@ -4358,8 +4673,8 @@ Y_UNIT_TEST_SUITE(Viewer) {
             UNIT_ASSERT_VALUES_EQUAL(allGroups[1]["BridgeSyncCopyBytesPerSecond"].GetString(), "0");
             UNIT_ASSERT(allGroups[1].Has("BridgeSyncRunning"));
             UNIT_ASSERT(!allGroups[1]["BridgeSyncRunning"].GetBoolean());
-            UNIT_ASSERT(allGroups[0].Has("BridgeSyncRemainingBytesComplete"));
-            UNIT_ASSERT(!allGroups[0]["BridgeSyncRemainingBytesComplete"].GetBoolean());
+            UNIT_ASSERT(allGroups[3].Has("BridgeSyncRemainingBytesComplete"));
+            UNIT_ASSERT(!allGroups[3]["BridgeSyncRemainingBytesComplete"].GetBoolean());
         }
         bool fieldsDocumented = false;
         const auto swagger = TStorageGroups::GetSwagger()["get"];
@@ -4411,6 +4726,11 @@ Y_UNIT_TEST_SUITE(Viewer) {
                     if (id != 1) {
                         info->SetProxyGroupId(1);
                     }
+                    if (id == 1) {
+                        info->SetBridgeSyncStatus(NKikimrBridge::SYNCED);
+                    } else if (id == 2) {
+                        info->SetBridgeSyncStatus(NKikimrBridge::SYNCING);
+                    }
                 } else if (id >= 5 && id <= 7) {
                     info->SetBridgePileId(id - 4);
                     info->SetProxyGroupId(4);
@@ -4438,6 +4758,19 @@ Y_UNIT_TEST_SUITE(Viewer) {
             UNIT_ASSERT(!row.Has("BridgeGroups"));
         }
         runtime.GetAppData().BridgeModeEnabled = true;
+        for (bool reverse : {false, true}) {
+            const auto sorted = get(reverse ? "?sort=-BridgeMode" : "?sort=BridgeMode");
+            UNIT_ASSERT(!sorted.Has("NeedSort"));
+            const auto& rows = sorted["StorageGroups"].GetArray();
+            UNIT_ASSERT_VALUES_EQUAL(rows.size(), 8);
+            const size_t ordinaryIndex = reverse ? rows.size() - 1 : 0;
+            for (size_t i = 0; i < rows.size(); ++i) {
+                const bool bridged = i != ordinaryIndex;
+                UNIT_ASSERT(rows[i].Has("BridgeMode"));
+                UNIT_ASSERT_VALUES_EQUAL(rows[i]["BridgeMode"].GetBoolean(), bridged);
+                UNIT_ASSERT_VALUES_EQUAL(rows[i]["GroupId"].GetString() != "8", bridged);
+            }
+        }
         for (ui32 id = 1; id <= 8; ++id) {
             const auto json = get(TStringBuilder() << "?group_id=" << id << "&fields_required=BridgeMode,BridgeGroups,PileName");
             const auto& rows = json["StorageGroups"].GetArray();
@@ -4449,6 +4782,11 @@ Y_UNIT_TEST_SUITE(Viewer) {
                 peers.insert(peer["GroupId"].GetString());
                 const ui32 peerId = FromString<ui32>(peer["GroupId"].GetString());
                 UNIT_ASSERT_VALUES_EQUAL(peer["PileName"].GetString(), TStringBuilder() << "pile" << (peerId <= 3 ? peerId - 1 : peerId - 5));
+                if (peerId == 1 || peerId == 2) {
+                    UNIT_ASSERT_VALUES_EQUAL(peer["BridgeSyncStatus"].GetString(), peerId == 1 ? "SYNCED" : "SYNCING");
+                } else {
+                    UNIT_ASSERT(!peer.Has("BridgeSyncStatus"));
+                }
             }
             THashSet<TString> expected;
             for (ui32 peerId : id <= 3 ? TVector<ui32>{1, 2, 3} : id <= 7 ? TVector<ui32>{5, 6, 7} : TVector<ui32>{}) {
@@ -4503,7 +4841,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         };
 
         const auto flat = get("?fields_required=BridgeSyncStatus");
-        UNIT_ASSERT_VALUES_EQUAL(flat["Version"].GetUInteger(), 18);
+        UNIT_ASSERT_VALUES_EQUAL(flat["Version"].GetUInteger(), 20);
         const TStorageGroups::TFieldsType required(flat["FieldsRequired"].GetString().c_str());
         UNIT_ASSERT(required.test(+EGroupFields::BridgeSyncStatus));
         const auto& groups = flat["StorageGroups"].GetArray();
@@ -4600,6 +4938,12 @@ Y_UNIT_TEST_SUITE(Viewer) {
             }
         });
         const NACLib::TUserToken token({.UserSID = "database-user"});
+        const auto scopedSort = get("?database=/Root&direct=true&sort=BridgeMode", token.SerializeAsString());
+        UNIT_ASSERT(scopedSort["NeedSort"].GetBoolean());
+        for (const auto& row : scopedSort["StorageGroups"].GetArray()) {
+            UNIT_ASSERT(!row.Has("BridgeMode"));
+            UNIT_ASSERT(!row.Has("BridgeGroups"));
+        }
         for (const char* status : {"SYNCING", "PENDING"}) {
             const auto scoped = get(TStringBuilder()
                 << "?database=/Root&direct=true&filter_group_by=BridgeSyncStatus&filter_group=" << status,
@@ -4707,7 +5051,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
             NJson::TJsonValue json;
             NJson::ReadJsonTree(response->Response->Body, &json, true);
             const auto& groups = json.GetMap().at("StorageGroups").GetArray();
-            UNIT_ASSERT_VALUES_EQUAL(json.GetMap().at("Version").GetUInteger(), 18);
+            UNIT_ASSERT_VALUES_EQUAL(json.GetMap().at("Version").GetUInteger(), 20);
             UNIT_ASSERT_VALUES_EQUAL(groups.size(), 1);
             const auto& group = groups[0].GetMap();
             UNIT_ASSERT_VALUES_EQUAL(group.at("GroupId").GetString(), "2");
@@ -4740,6 +5084,333 @@ Y_UNIT_TEST_SUITE(Viewer) {
 
     Y_UNIT_TEST(StorageGroupsStateInfoWhiteboardMissingStatus) {
         CheckStorageGroupsStateInfoFieldsRequired(true, true);
+    }
+
+    bool HasProblem(const NJson::TJsonValue& json, TStringBuf problem) {
+        for (const auto& item : json["Problems"].GetArray()) {
+            if (item.GetString() == problem) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void SetWhiteboardGroupsForTest(TEvWhiteboard::TEvBSGroupStateResponse::TPtr* ev, TNodeId nodeId) {
+        auto& record = (*ev)->Get()->Record;
+        record.ClearBSGroupStateInfo();
+        for (ui32 id : {1, 2}) {
+            auto* group = record.AddBSGroupStateInfo();
+            group->SetGroupID(id);
+            group->SetGroupGeneration(1);
+            group->SetErasureSpecies("mirror-3-dc");
+            group->SetStoragePoolName("whiteboard-pool");
+            group->AddVDiskNodeIds(nodeId);
+            for (ui32 slot = 0; slot < 5; ++slot) {
+                auto* disk = group->AddVDiskIds();
+                disk->SetGroupID(id);
+                disk->SetGroupGeneration(1);
+                disk->SetRing(slot < 3 ? 0 : (slot == 3 ? 2 : 1));
+                disk->SetDomain(slot < 3 ? slot : 0);
+                disk->SetVDisk(0);
+            }
+        }
+    }
+
+    void SetWhiteboardVDisksForTest(TEvWhiteboard::TEvVDiskStateResponse::TPtr* ev) {
+        auto& record = (*ev)->Get()->Record;
+        record.ClearVDiskStateInfo();
+        for (ui32 id : {1, 2}) {
+            for (ui32 slot = 0; slot < 5; ++slot) {
+                auto* disk = record.AddVDiskStateInfo();
+                disk->MutableVDiskId()->SetGroupID(id);
+                disk->MutableVDiskId()->SetGroupGeneration(1);
+                disk->MutableVDiskId()->SetRing(slot < 3 ? 0 : (slot == 3 ? 2 : 1));
+                disk->MutableVDiskId()->SetDomain(slot < 3 ? slot : 0);
+                disk->MutableVDiskId()->SetVDisk(0);
+                disk->SetPDiskId(id);
+                disk->SetVDiskSlotId(slot + 1);
+                disk->SetVDiskState(EVDiskState::OK);
+                disk->SetReplicated(true);
+            }
+        }
+    }
+
+    enum class EStorageGroupsDisconnect {
+        FallbackGroupsRequest, // BSC is not used, the node is lost before it reports its groups
+        FallbackDisksRequest, // BSC is not used, the node is lost before it reports its disks
+        ControllerDisksRequest, // BSC data is available, the node is lost before it reports its disks
+    };
+
+    void CheckStorageGroupsNodeDisconnect(EStorageGroupsDisconnect disconnectCase) {
+        TPortManager tp;
+        auto settings = TServerSettings(tp.GetPort(2134))
+                .SetNodeCount(1)
+                .SetUseRealThreads(false)
+                .SetDomainName("Root")
+                .SetUseSectorMap(true)
+                .InitKikimrRunConfig();
+        TServer server(settings);
+        TTestActorRuntime& runtime = *server.GetRuntime();
+        const TNodeId nodeId = runtime.GetNodeId(0);
+        const bool fallback = disconnectCase != EStorageGroupsDisconnect::ControllerDisksRequest;
+        const bool disconnectOnGroups = disconnectCase == EStorageGroupsDisconnect::FallbackGroupsRequest;
+        ui32 disconnects = 0;
+
+        auto disconnectNode = [&](TAutoPtr<IEventHandle>& ev) {
+            ++disconnects;
+            runtime.Send(new IEventHandle(
+                ev->Sender,
+                ev->Recipient,
+                new TEvInterconnect::TEvNodeDisconnected(nodeId),
+                0,
+                0));
+            return TTestActorRuntime::EEventAction::DROP;
+        };
+
+        runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            switch (ev->GetTypeRewrite()) {
+                case NSysView::TEvSysView::EvGetGroupsResponse: {
+                    auto* x = reinterpret_cast<NSysView::TEvSysView::TEvGetGroupsResponse::TPtr*>(&ev);
+                    auto& record = (*x)->Get()->Record;
+                    record.ClearEntries();
+                    auto* group = record.AddEntries();
+                    group->MutableKey()->SetGroupId(0);
+                    group->MutableInfo()->SetGeneration(1);
+                    group->MutableInfo()->SetErasureSpeciesV2("none");
+                    break;
+                }
+                case NSysView::TEvSysView::EvGetVSlotsResponse: {
+                    auto* x = reinterpret_cast<NSysView::TEvSysView::TEvGetVSlotsResponse::TPtr*>(&ev);
+                    auto& record = (*x)->Get()->Record;
+                    record.ClearEntries();
+                    for (ui32 i = 0; i < 5; ++i) {
+                        AddSysViewVDisk(x, nodeId, 1, i + 1, "READY");
+                        record.MutableEntries(i)->MutableInfo()->SetVDisk(i);
+                    }
+                    break;
+                }
+                case TEvWhiteboard::EvBSGroupStateRequest: {
+                    if (disconnectOnGroups) {
+                        return disconnectNode(ev);
+                    }
+                    break;
+                }
+                case TEvWhiteboard::EvBSGroupStateResponse: {
+                    SetWhiteboardGroupsForTest(reinterpret_cast<TEvWhiteboard::TEvBSGroupStateResponse::TPtr*>(&ev), nodeId);
+                    break;
+                }
+                case TEvWhiteboard::EvVDiskStateRequest:
+                case TEvWhiteboard::EvPDiskStateRequest: {
+                    if (!disconnectOnGroups) {
+                        return disconnectNode(ev);
+                    }
+                    break;
+                }
+            }
+            return TTestActorRuntime::EEventAction::PROCESS;
+        });
+
+        const TActorId sender = runtime.AllocateEdgeActor();
+        auto endpoint = std::make_shared<NHttp::THttpEndpointInfo>();
+        NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
+            TStringBuilder() << "GET /storage/groups?" << (fallback ? "whiteboard_only=true" : "fields_required=VDisk,Read")
+                << " HTTP/1.1\r\n\r\n", endpoint, {});
+        runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+        TAutoPtr<IEventHandle> handle;
+        auto* response = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
+        NJson::TJsonValue json;
+        NJson::ReadJsonTree(response->Response->Body, &json, true);
+        const TString context = NJson::WriteJson(json, false);
+
+        UNIT_ASSERT_C(disconnects > 0, context);
+        UNIT_ASSERT_VALUES_EQUAL_C(HasProblem(json, "wb-incomplete-groups"), disconnectOnGroups, context);
+        UNIT_ASSERT_VALUES_EQUAL_C(HasProblem(json, "wb-incomplete-disks"),
+            disconnectCase == EStorageGroupsDisconnect::FallbackDisksRequest, context);
+        if (!disconnectOnGroups) {
+            UNIT_ASSERT_VALUES_EQUAL_C(json["StorageGroups"].GetArray().size(), fallback ? 2 : 1, context);
+        }
+    }
+
+    Y_UNIT_TEST(StorageGroupsReportsNodeLostBeforeGroupsInWhiteboardFallback) {
+        CheckStorageGroupsNodeDisconnect(EStorageGroupsDisconnect::FallbackGroupsRequest);
+    }
+
+    Y_UNIT_TEST(StorageGroupsReportsNodeLostBeforeDisksInWhiteboardFallback) {
+        CheckStorageGroupsNodeDisconnect(EStorageGroupsDisconnect::FallbackDisksRequest);
+    }
+
+    Y_UNIT_TEST(StorageGroupsKeepsQuietAboutNodeLostWithControllerData) {
+        CheckStorageGroupsNodeDisconnect(EStorageGroupsDisconnect::ControllerDisksRequest);
+    }
+
+    void CheckStorageGroupsNotAppliedCase(TTestActorRuntime& runtime, const TString& query,
+                                          bool needFilter, bool needGroup, bool needSort) {
+        const TActorId sender = runtime.AllocateEdgeActor();
+        auto endpoint = std::make_shared<NHttp::THttpEndpointInfo>();
+        NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
+            TStringBuilder() << "GET /storage/groups?whiteboard_only=true" << query << " HTTP/1.1\r\n\r\n", endpoint, {});
+        runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+        TAutoPtr<IEventHandle> handle;
+        auto* response = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
+        NJson::TJsonValue json;
+        NJson::ReadJsonTree(response->Response->Body, &json, true);
+        const TString context = TStringBuilder() << query << ": " << NJson::WriteJson(json, false);
+        UNIT_ASSERT_VALUES_EQUAL_C(json["NeedFilter"].GetBoolean(), needFilter, context);
+        UNIT_ASSERT_VALUES_EQUAL_C(json["NeedGroup"].GetBoolean(), needGroup, context);
+        UNIT_ASSERT_VALUES_EQUAL_C(json["NeedSort"].GetBoolean(), needSort, context);
+        UNIT_ASSERT_VALUES_EQUAL_C(HasProblem(json, "filter-not-applied"), needFilter, context);
+        UNIT_ASSERT_VALUES_EQUAL_C(HasProblem(json, "group-not-applied"), needGroup, context);
+        UNIT_ASSERT_VALUES_EQUAL_C(HasProblem(json, "sort-not-applied"), needSort, context);
+    }
+
+    Y_UNIT_TEST(StorageGroupsReportsNotAppliedOperations) {
+        TPortManager tp;
+        auto settings = TServerSettings(tp.GetPort(2134))
+                .SetNodeCount(1)
+                .SetUseRealThreads(false)
+                .SetDomainName("Root")
+                .SetUseSectorMap(true)
+                .InitKikimrRunConfig();
+        TServer server(settings);
+        TTestActorRuntime& runtime = *server.GetRuntime();
+        const TNodeId nodeId = runtime.GetNodeId(0);
+        runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvWhiteboard::EvBSGroupStateResponse) {
+                SetWhiteboardGroupsForTest(reinterpret_cast<TEvWhiteboard::TEvBSGroupStateResponse::TPtr*>(&ev), nodeId);
+            } else if (ev->GetTypeRewrite() == TEvWhiteboard::EvVDiskStateResponse) {
+                SetWhiteboardVDisksForTest(reinterpret_cast<TEvWhiteboard::TEvVDiskStateResponse::TPtr*>(&ev));
+            }
+            return TTestActorRuntime::EEventAction::PROCESS;
+        });
+
+        CheckStorageGroupsNotAppliedCase(runtime, "&filter_group_by=Kind&filter_group=ssd", true, false, false);
+        CheckStorageGroupsNotAppliedCase(runtime, "&group=Kind", false, true, false);
+        CheckStorageGroupsNotAppliedCase(runtime, "&sort=Kind", false, false, true);
+        CheckStorageGroupsNotAppliedCase(runtime, "&filter_group_by=PoolName&filter_group=whiteboard-pool", false, false, false);
+        CheckStorageGroupsNotAppliedCase(runtime, "&group=PoolName", false, false, false);
+        CheckStorageGroupsNotAppliedCase(runtime, "&sort=GroupId", false, false, false);
+    }
+
+    Y_UNIT_TEST(StorageGroupsReportsNoNotAppliedOperationsForEmptyList) {
+        TPortManager tp;
+        auto settings = TServerSettings(tp.GetPort(2134))
+                .SetNodeCount(1)
+                .SetUseRealThreads(false)
+                .SetDomainName("Root")
+                .SetUseSectorMap(true)
+                .InitKikimrRunConfig();
+        TServer server(settings);
+        TTestActorRuntime& runtime = *server.GetRuntime();
+        runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvWhiteboard::EvBSGroupStateResponse) {
+                auto* event = reinterpret_cast<TEvWhiteboard::TEvBSGroupStateResponse::TPtr*>(&ev);
+                (*event)->Get()->Record.ClearBSGroupStateInfo();
+            } else if (ev->GetTypeRewrite() == TEvWhiteboard::EvVDiskStateResponse) {
+                auto* event = reinterpret_cast<TEvWhiteboard::TEvVDiskStateResponse::TPtr*>(&ev);
+                (*event)->Get()->Record.ClearVDiskStateInfo();
+            }
+            return TTestActorRuntime::EEventAction::PROCESS;
+        });
+
+        for (const TString& query : {TString("&filter_group_by=Kind&filter_group=ssd"), TString("&group=Kind"), TString("&sort=Kind")}) {
+            const TActorId sender = runtime.AllocateEdgeActor();
+            auto endpoint = std::make_shared<NHttp::THttpEndpointInfo>();
+            NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
+                TStringBuilder() << "GET /storage/groups?whiteboard_only=true" << query << " HTTP/1.1\r\n\r\n", endpoint, {});
+            runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+            TAutoPtr<IEventHandle> handle;
+            auto* response = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
+            const TString context = TStringBuilder() << query << ": " << response->Response->Body;
+            NJson::TJsonValue json;
+            UNIT_ASSERT_C(NJson::ReadJsonTree(response->Response->Body, &json), context);
+            UNIT_ASSERT_VALUES_EQUAL_C(json["TotalGroups"].GetUIntegerRobust(), 0, context);
+            UNIT_ASSERT_C(json["NeedFilter"].GetBoolean() || json["NeedGroup"].GetBoolean() || json["NeedSort"].GetBoolean(), context);
+            UNIT_ASSERT_C(!HasProblem(json, "filter-not-applied"), context);
+            UNIT_ASSERT_C(!HasProblem(json, "group-not-applied"), context);
+            UNIT_ASSERT_C(!HasProblem(json, "sort-not-applied"), context);
+        }
+    }
+
+    Y_UNIT_TEST(StorageGroupsReportsDatabaseWithoutDescription) {
+        TPortManager tp;
+        auto settings = TServerSettings(tp.GetPort(2134))
+                .SetNodeCount(1)
+                .SetUseRealThreads(false)
+                .SetDomainName("Root")
+                .SetUseSectorMap(true)
+                .InitKikimrRunConfig();
+        TServer server(settings);
+        TTestActorRuntime& runtime = *server.GetRuntime();
+        const TNodeId nodeId = runtime.GetNodeId(0);
+        bool descriptionAvailable = true;
+        runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvWhiteboard::EvBSGroupStateResponse) {
+                auto* event = reinterpret_cast<TEvWhiteboard::TEvBSGroupStateResponse::TPtr*>(&ev);
+                SetWhiteboardGroupsForTest(event, nodeId);
+                (*event)->Get()->Record.MutableBSGroupStateInfo(1)->SetStoragePoolName("other-pool");
+            } else if (ev->GetTypeRewrite() == TEvWhiteboard::EvVDiskStateResponse) {
+                SetWhiteboardVDisksForTest(reinterpret_cast<TEvWhiteboard::TEvVDiskStateResponse::TPtr*>(&ev));
+            } else if (ev->GetTypeRewrite() == TEvStateStorage::EvBoardInfo) {
+                // a request with a database is rejected while the endpoints board of the database is not available
+                using EStatus = TEvStateStorage::TEvBoardInfo::EStatus;
+                const auto* info = ev->Get<TEvStateStorage::TEvBoardInfo>();
+                if (info->Path == "gpc+/Root" && info->Status != EStatus::Ok) {
+                    auto available = std::make_unique<TEvStateStorage::TEvBoardInfo>(EStatus::Ok, info->Path);
+                    available->InfoEntries = info->InfoEntries;
+                    ev.Reset(new IEventHandle(ev->GetRecipientRewrite(), ev->Sender, available.release(),
+                        ev->Flags, ev->Cookie));
+                }
+            } else if (ev->GetTypeRewrite() == TEvTxProxySchemeCache::EvNavigateKeySetResult) {
+                auto* event = reinterpret_cast<TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr*>(&ev);
+                auto& resultSet = (*event)->Get()->Request->ResultSet;
+                if (!resultSet.empty() && CanonizePath(resultSet.front().Path) == "/Root") {
+                    TSchemeCacheNavigate::TEntry& entry(resultSet.front());
+                    if (descriptionAvailable) {
+                        auto description = MakeIntrusive<TSchemeCacheNavigate::TDomainDescription>();
+                        if (entry.DomainDescription) {
+                            description->Kind = entry.DomainDescription->Kind;
+                            description->Description = entry.DomainDescription->Description;
+                        }
+                        description->Description.ClearStoragePools();
+                        description->Description.AddStoragePools()->SetName("whiteboard-pool");
+                        entry.DomainDescription = description;
+                    } else {
+                        entry.DomainDescription = TIntrusiveConstPtr<TSchemeCacheNavigate::TDomainDescription>();
+                    }
+                }
+            }
+            return TTestActorRuntime::EEventAction::PROCESS;
+        });
+
+        auto checkRequest = [&](bool expectDatabaseInfo) {
+            const TActorId sender = runtime.AllocateEdgeActor();
+            auto endpoint = std::make_shared<NHttp::THttpEndpointInfo>();
+            NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
+                "GET /storage/groups?whiteboard_only=true&database=/Root&direct=1 HTTP/1.1\r\n\r\n", endpoint, {});
+            runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+            TAutoPtr<IEventHandle> handle;
+            auto* response = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
+            const TString context = TStringBuilder() << (expectDatabaseInfo ? "with" : "without")
+                << " the description: " << response->Response->Body;
+            NJson::TJsonValue json;
+            UNIT_ASSERT_C(NJson::ReadJsonTree(response->Response->Body, &json), context);
+            std::set<TString> groupIds;
+            for (const auto& group : json["StorageGroups"].GetArray()) {
+                groupIds.insert(group["GroupId"].GetStringRobust());
+            }
+            if (expectDatabaseInfo) {
+                UNIT_ASSERT_C(groupIds == std::set<TString>{"1"}, context);
+                UNIT_ASSERT_VALUES_EQUAL_C(json["TotalGroups"].GetUIntegerRobust(), 1, context);
+            }
+            UNIT_ASSERT_VALUES_EQUAL_C(HasProblem(json, "no-database-info"), !expectDatabaseInfo, context);
+            // the group of another database may be returned only together with filter-not-applied
+            const bool hasForeignGroup = groupIds.count("2") > 0;
+            UNIT_ASSERT_VALUES_EQUAL_C(HasProblem(json, "filter-not-applied"), hasForeignGroup, context);
+        };
+
+        checkRequest(true);
+        descriptionAvailable = false;
+        checkRequest(false);
     }
 
     void CheckPDiskControllerStatuses(bool groups, bool whiteboardAvailable = true, TStringBuf pdisksSort = {}) {
@@ -5386,7 +6057,8 @@ Y_UNIT_TEST_SUITE(Viewer) {
     }
 
     void CheckNodesStorageFilterCase(TTestActorRuntime& runtime, size_t& vslotsResponses, bool vslotsAvailable,
-                                    const TString& query, const std::vector<TNodeId>& expectedNodeIds, bool expectVSlots) {
+                                    const TString& query, const std::vector<TNodeId>& expectedNodeIds, bool expectVSlots,
+                                    bool storageFilter = false) {
         vslotsResponses = 0;
         auto endpoint = std::make_shared<NHttp::THttpEndpointInfo>();
         NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
@@ -5396,23 +6068,134 @@ Y_UNIT_TEST_SUITE(Viewer) {
         runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request)));
         TAutoPtr<IEventHandle> handle;
         auto* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
-        NJson::TJsonValue json;
-        NJson::ReadJsonTree(result->Response->Body, &json, true);
         const TString context = TStringBuilder() << query << ": " << result->Response->Body;
+        NJson::TJsonValue json;
+        // a rejected request is answered with plain text: show it instead of a bare parse error
+        UNIT_ASSERT_C(NJson::ReadJsonTree(result->Response->Body, &json), context);
         UNIT_ASSERT_VALUES_EQUAL_C(vslotsResponses > 0, expectVSlots, context);
         bool hasVSlotsError = false;
+        bool hasBscTimeout = false;
+        bool hasFilterNotApplied = false;
+        bool hasGroupOrSortNotApplied = false;
         for (const auto& problem : json["Problems"].GetArray()) {
             hasVSlotsError |= problem.GetString() == "bsc-storage-slots-no-data";
+            hasBscTimeout |= problem.GetString() == "bsc-timeout";
+            hasFilterNotApplied |= problem.GetString() == "filter-not-applied";
+            hasGroupOrSortNotApplied |= problem.GetString() == "group-not-applied" || problem.GetString() == "sort-not-applied";
         }
         UNIT_ASSERT_VALUES_EQUAL_C(hasVSlotsError, expectVSlots && !vslotsAvailable, context);
+        UNIT_ASSERT_VALUES_EQUAL_C(hasBscTimeout, expectVSlots && !vslotsAvailable, context);
+        UNIT_ASSERT_VALUES_EQUAL_C(hasFilterNotApplied, storageFilter && !vslotsAvailable, context);
         UNIT_ASSERT_VALUES_EQUAL_C(json["TotalNodes"].GetString(), ToString(expectedNodeIds.size()), context);
         UNIT_ASSERT_VALUES_EQUAL_C(json["FoundNodes"].GetString(), ToString(expectedNodeIds.size()), context);
         UNIT_ASSERT_C(!json["NeedFilter"].GetBoolean(), context);
+        UNIT_ASSERT_C(!json["NeedSort"].GetBoolean(), context);
+        UNIT_ASSERT_C(!hasGroupOrSortNotApplied, context);
         const auto& nodes = json["Nodes"].GetArray();
         UNIT_ASSERT_VALUES_EQUAL_C(nodes.size(), expectedNodeIds.size(), context);
         for (size_t i = 0; i < nodes.size(); ++i) {
             UNIT_ASSERT_VALUES_EQUAL_C(nodes[i]["NodeId"].GetUInteger(), expectedNodeIds[i], context);
         }
+    }
+
+    // What the database of the request tells about its storage pools
+    enum class ENodesDatabasePools {
+        TestPool, // the description lists the only mocked pool
+        Empty, // the description is received, but the database has no storage pools of its own
+        NoDescription, // the database has no domain description
+    };
+
+    // A database that gives no storage pools to filter by: the handler must go on without the pool filter
+    // instead of waiting for the pools forever, so the reply is still filtered by type, sorted and limited.
+    void CheckNodesDatabaseWithoutPoolsCase(TTestActorRuntime& runtime, const TString& fields,
+                                            const std::vector<TNodeId>& nodeIdsDescending, bool page) {
+        // a nonzero offset with a limit shorter than the rest: the page is one node from the middle of the sorted list,
+        // which checks the order, the offset and the cut by the limit at once
+        const std::vector<TNodeId> expectedNodeIds = page
+            ? std::vector<TNodeId>(nodeIdsDescending.begin() + 1, nodeIdsDescending.begin() + 2)
+            : nodeIdsDescending;
+        auto endpoint = std::make_shared<NHttp::THttpEndpointInfo>();
+        NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
+            TStringBuilder() << "GET /viewer/json/nodes?type=static&sort=-NodeId&offload_merge=false"
+                << "&use_cache=false&timeout=1000&with=all&database=/Root&direct=1" << fields
+                << (page ? "&offset=1&limit=1" : "&offset=0&limit=20") << " HTTP/1.1\r\n\r\n", endpoint, {});
+        const TActorId sender = runtime.AllocateEdgeActor();
+        runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request)));
+        TAutoPtr<IEventHandle> handle;
+        auto* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
+        const TString context = TStringBuilder() << fields << (page ? " (page)" : "") << ": " << result->Response->Body;
+        NJson::TJsonValue json;
+        UNIT_ASSERT_C(NJson::ReadJsonTree(result->Response->Body, &json), context);
+        UNIT_ASSERT_VALUES_EQUAL_C(json["TotalNodes"].GetString(), ToString(nodeIdsDescending.size()), context);
+        UNIT_ASSERT_VALUES_EQUAL_C(json["FoundNodes"].GetString(), ToString(nodeIdsDescending.size()), context);
+        // a handler that is still waiting for the pools leaves these flags set and returns the nodes as they are
+        UNIT_ASSERT_C(!json["NeedFilter"].GetBoolean(), context);
+        UNIT_ASSERT_C(!json["NeedSort"].GetBoolean(), context);
+        // the nodes are not limited to the database, and this is the only sign of it
+        bool hasFilterNotApplied = false;
+        for (const auto& problem : json["Problems"].GetArray()) {
+            hasFilterNotApplied |= problem.GetString() == "filter-not-applied";
+        }
+        UNIT_ASSERT_C(hasFilterNotApplied, context);
+        const auto& nodes = json["Nodes"].GetArray();
+        UNIT_ASSERT_VALUES_EQUAL_C(nodes.size(), expectedNodeIds.size(), context);
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            UNIT_ASSERT_VALUES_EQUAL_C(nodes[i]["NodeId"].GetUInteger(), expectedNodeIds[i], context);
+        }
+    }
+
+    // What BSC does not answer about while the pools of a database are resolved to nodes
+    enum class ENodesLostPoolData {
+        None,
+        Pools,
+        PoolsLate, // the answer comes after the timeout of BSC
+        Groups,
+    };
+
+    // The pools of the database could not be resolved to groups, but the VSlots were received: the pool filter
+    // is dropped, and the VSlots still give the disks of a node that does not answer itself.
+    void CheckNodesKeepBscVDisksWithoutPoolFilterCase(TTestActorRuntime& runtime, const TString& problem,
+                                                      const std::vector<TNodeId>& allNodeIds, TNodeId silentNodeId,
+                                                      const std::function<void()>& beforeReply = {}) {
+        auto endpoint = std::make_shared<NHttp::THttpEndpointInfo>();
+        NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
+            TStringBuilder() << "GET /viewer/json/nodes?type=static&sort=NodeId&offload_merge=false"
+                // SystemState: a node is known as disconnected by its missing system state
+                << "&use_cache=false&timeout=1000&limit=20&offset=0&with=all&fields_required=NodeId,VDisks,SystemState"
+                << "&database=/Root&direct=1 HTTP/1.1\r\n\r\n", endpoint, {});
+        const TActorId sender = runtime.AllocateEdgeActor();
+        runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request)));
+        if (beforeReply) {
+            beforeReply();
+        }
+        TAutoPtr<IEventHandle> handle;
+        auto* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
+        const TString context = TStringBuilder() << problem << ": " << result->Response->Body;
+        NJson::TJsonValue json;
+        UNIT_ASSERT_C(NJson::ReadJsonTree(result->Response->Body, &json), context);
+        bool hasProblem = false;
+        bool hasVSlotsError = false;
+        for (const auto& item : json["Problems"].GetArray()) {
+            hasProblem |= item.GetString() == problem;
+            hasVSlotsError |= item.GetString() == "bsc-storage-slots-no-data";
+        }
+        UNIT_ASSERT_C(hasProblem, context);
+        UNIT_ASSERT_C(!hasVSlotsError, context);
+        // without the pools there is nothing to filter by
+        const auto& nodes = json["Nodes"].GetArray();
+        UNIT_ASSERT_VALUES_EQUAL_C(nodes.size(), allNodeIds.size(), context);
+        const NJson::TJsonValue* silentNode = nullptr;
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            UNIT_ASSERT_VALUES_EQUAL_C(nodes[i]["NodeId"].GetUInteger(), allNodeIds[i], context);
+            if (nodes[i]["NodeId"].GetUInteger() == silentNodeId) {
+                silentNode = &nodes[i];
+            }
+        }
+        UNIT_ASSERT_C(silentNode, context);
+        // the only source of the disks of this node is the VSlots response
+        const auto& vdisks = (*silentNode)["VDisks"].GetArray();
+        UNIT_ASSERT_VALUES_EQUAL_C(vdisks.size(), 1, context);
+        UNIT_ASSERT_VALUES_EQUAL_C(vdisks[0]["VDiskSlotId"].GetUIntegerRobust(), 1000, context);
     }
 
     void CheckNodesStorageFilter(bool vslotsAvailable) {
@@ -5429,8 +6212,29 @@ Y_UNIT_TEST_SUITE(Viewer) {
         const TNodeId secondNodeId = runtime.GetNodeId(1);
         const TNodeId nodeWithoutVSlotsId = runtime.GetNodeId(2);
         size_t vslotsResponses = 0;
+        ENodesDatabasePools databasePools = ENodesDatabasePools::TestPool;
+        ENodesLostPoolData lostPoolData = ENodesLostPoolData::None;
+        TNodeId silentNodeId = 0; // the whiteboard of this node does not answer
+        TActorId poolsRequester; // the handler of the request with the late answer about the pools
+        bool poolsRequesterTimeout = false;
+        TAutoPtr<IEventHandle> latePoolsReply;
 
         runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (lostPoolData == ENodesLostPoolData::PoolsLate) {
+                if (!poolsRequester && ev->Type == NSysView::TEvSysView::EvGetStoragePoolsRequest) {
+                    poolsRequester = ev->Sender;
+                } else if (poolsRequester && ev->GetTypeRewrite() == TEvents::TSystem::Wakeup
+                        && ev->GetRecipientRewrite() == poolsRequester) {
+                    // the first timeout of the handler fails its BSC requests
+                    poolsRequesterTimeout = true;
+                }
+            }
+            if (silentNodeId && ev->Cookie == silentNodeId
+                    && (ev->GetTypeRewrite() == TEvWhiteboard::EvSystemStateResponse
+                        || ev->GetTypeRewrite() == TEvWhiteboard::EvVDiskStateResponse
+                        || ev->GetTypeRewrite() == TEvWhiteboard::EvPDiskStateResponse)) {
+                return TTestActorRuntime::EEventAction::DROP;
+            }
             if (ev->GetTypeRewrite() == NSysView::TEvSysView::EvGetVSlotsResponse) {
                 ++vslotsResponses;
                 if (!vslotsAvailable) {
@@ -5444,6 +6248,17 @@ Y_UNIT_TEST_SUITE(Viewer) {
                     record.MutableEntries(i)->MutableInfo()->SetGroupId(10 + i);
                 }
             } else if (ev->GetTypeRewrite() == NSysView::TEvSysView::EvGetStoragePoolsResponse) {
+                if (lostPoolData == ENodesLostPoolData::Pools) {
+                    return TTestActorRuntime::EEventAction::DROP;
+                }
+                if (lostPoolData == ENodesLostPoolData::PoolsLate) {
+                    if (!latePoolsReply) {
+                        auto reply = std::make_unique<NSysView::TEvSysView::TEvGetStoragePoolsResponse>();
+                        reply->Record.CopyFrom(ev->Get<NSysView::TEvSysView::TEvGetStoragePoolsResponse>()->Record);
+                        latePoolsReply.Reset(new IEventHandle(poolsRequester, ev->Sender, reply.release()));
+                    }
+                    return TTestActorRuntime::EEventAction::DROP;
+                }
                 auto& record = ev->Get<NSysView::TEvSysView::TEvGetStoragePoolsResponse>()->Record;
                 record.ClearEntries();
                 auto* entry = record.AddEntries();
@@ -5451,6 +6266,9 @@ Y_UNIT_TEST_SUITE(Viewer) {
                 entry->MutableKey()->SetStoragePoolId(7);
                 entry->MutableInfo()->SetName("test-pool");
             } else if (ev->GetTypeRewrite() == NSysView::TEvSysView::EvGetGroupsResponse) {
+                if (lostPoolData == ENodesLostPoolData::Groups) {
+                    return TTestActorRuntime::EEventAction::DROP;
+                }
                 auto& record = ev->Get<NSysView::TEvSysView::TEvGetGroupsResponse>()->Record;
                 record.ClearEntries();
                 for (ui32 i = 0; i < 2; ++i) {
@@ -5459,6 +6277,39 @@ Y_UNIT_TEST_SUITE(Viewer) {
                     entry->MutableInfo()->SetBoxId(1);
                     entry->MutableInfo()->SetStoragePoolId(7 + i);
                 }
+            } else if (ev->GetTypeRewrite() == TEvStateStorage::EvBoardInfo) {
+                // A request with a database first resolves the endpoints board of the database and is
+                // rejected when the board is not available, which it is not for the root in this test.
+                using EStatus = TEvStateStorage::TEvBoardInfo::EStatus;
+                const auto* info = ev->Get<TEvStateStorage::TEvBoardInfo>();
+                if (info->Path == "gpc+/Root" && info->Status != EStatus::Ok) {
+                    // the status is a const member: the event is replaced, not changed
+                    auto available = std::make_unique<TEvStateStorage::TEvBoardInfo>(EStatus::Ok, info->Path);
+                    available->InfoEntries = info->InfoEntries;
+                    ev.Reset(new IEventHandle(ev->GetRecipientRewrite(), ev->Sender, available.release(),
+                        ev->Flags, ev->Cookie));
+                }
+            } else if (ev->GetTypeRewrite() == TEvTxProxySchemeCache::EvNavigateKeySetResult) {
+                auto* event = reinterpret_cast<TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr*>(&ev);
+                auto& resultSet = (*event)->Get()->Request->ResultSet;
+                if (!resultSet.empty() && CanonizePath(resultSet.front().Path) == "/Root") {
+                    TSchemeCacheNavigate::TEntry& entry(resultSet.front());
+                    if (databasePools == ENodesDatabasePools::NoDescription) {
+                        entry.DomainDescription = TIntrusiveConstPtr<TSchemeCacheNavigate::TDomainDescription>();
+                    } else {
+                        auto description = MakeIntrusive<TSchemeCacheNavigate::TDomainDescription>();
+                        if (entry.DomainDescription) {
+                            description->Kind = entry.DomainDescription->Kind;
+                            description->Description = entry.DomainDescription->Description;
+                        }
+                        description->Description.ClearStoragePools();
+                        if (databasePools == ENodesDatabasePools::TestPool) {
+                            // the database owns the only mocked storage pool
+                            description->Description.AddStoragePools()->SetName("test-pool");
+                        }
+                        entry.DomainDescription = description;
+                    }
+                }
             }
             return TTestActorRuntime::EEventAction::PROCESS;
         });
@@ -5466,6 +6317,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         const std::vector<TNodeId> allNodeIds = {firstNodeId, secondNodeId, nodeWithoutVSlotsId};
         const std::vector<TNodeId> selectedNodeIds = {firstNodeId, secondNodeId};
         const std::vector<TNodeId> groupNodeIds = {firstNodeId};
+        const std::vector<TNodeId> noNodeIds;
         const std::pair<TString, bool> fieldCases[] = {
             {"&fields_required=NodeId,PDisks", false},
             {"&fields_required=NodeId,VDisks", true},
@@ -5483,11 +6335,63 @@ Y_UNIT_TEST_SUITE(Viewer) {
             for (const TString& filter : {TString("&group_id=10"), TString("&pool=test-pool")}) {
                 // Without VSlots, keep the explicit node filter even when group membership is unavailable.
                 CheckNodesStorageFilterCase(runtime, vslotsResponses, vslotsAvailable,
-                    fields + filter, vslotsAvailable ? groupNodeIds : allNodeIds, true);
+                    fields + filter, vslotsAvailable ? groupNodeIds : allNodeIds, true, true);
                 CheckNodesStorageFilterCase(runtime, vslotsResponses, vslotsAvailable,
                     TStringBuilder() << fields << filter << "&node_id=" << firstNodeId << ',' << secondNodeId,
-                    vslotsAvailable ? groupNodeIds : selectedNodeIds, true);
+                    vslotsAvailable ? groupNodeIds : selectedNodeIds, true, true);
+                // A requested node outside the groups leaves no nodes, which is not the same as no filter.
+                CheckNodesStorageFilterCase(runtime, vslotsResponses, vslotsAvailable,
+                    TStringBuilder() << fields << filter << "&node_id=" << secondNodeId,
+                    vslotsAvailable ? noNodeIds : std::vector<TNodeId>{secondNodeId}, true, true);
+                // A node that does not exist leaves no nodes: nothing is reported as not applied for an empty list.
+                CheckNodesStorageFilterCase(runtime, vslotsResponses, vslotsAvailable,
+                    TStringBuilder() << fields << filter << "&node_id=" << (nodeWithoutVSlotsId + 1000),
+                    noNodeIds, true, false);
             }
+            // The storage nodes of a database are the nodes of its storage pools, whether disks are requested or not:
+            // requesting VSlots for the disks must not replace the pool filter of the database.
+            // direct=1: the request is not redirected to a node of the database.
+            CheckNodesStorageFilterCase(runtime, vslotsResponses, vslotsAvailable,
+                fields + "&database=/Root&direct=1", vslotsAvailable ? groupNodeIds : allNodeIds, true, true);
+            // The same for a requested node that is not a node of the pools of the database.
+            CheckNodesStorageFilterCase(runtime, vslotsResponses, vslotsAvailable,
+                TStringBuilder() << fields << "&database=/Root&direct=1&node_id=" << secondNodeId,
+                vslotsAvailable ? noNodeIds : std::vector<TNodeId>{secondNodeId}, true, true);
+        }
+
+        // A database without a description or without storage pools has nothing to filter the nodes by:
+        // all static nodes are returned, sorted and paged as requested, with and without disks requested.
+        const std::vector<TNodeId> allNodeIdsDescending(allNodeIds.rbegin(), allNodeIds.rend());
+        for (const ENodesDatabasePools pools : {ENodesDatabasePools::Empty, ENodesDatabasePools::NoDescription}) {
+            databasePools = pools;
+            for (const auto& fieldCase : fieldCases) {
+                for (const bool page : {false, true}) {
+                    CheckNodesDatabaseWithoutPoolsCase(runtime, fieldCase.first, allNodeIdsDescending, page);
+                }
+            }
+        }
+
+        if (vslotsAvailable) {
+            // BSC answers about the VSlots, but not about the pools or the groups of the database
+            databasePools = ENodesDatabasePools::TestPool;
+            silentNodeId = secondNodeId;
+            lostPoolData = ENodesLostPoolData::Pools;
+            CheckNodesKeepBscVDisksWithoutPoolFilterCase(runtime, "bsc-storage-pools-no-data", allNodeIds, silentNodeId);
+            lostPoolData = ENodesLostPoolData::Groups;
+            CheckNodesKeepBscVDisksWithoutPoolFilterCase(runtime, "bsc-storage-groups-no-data", allNodeIds, silentNodeId);
+            // the answer about the pools comes after the timeout of BSC, while the handler still waits for the silent node
+            lostPoolData = ENodesLostPoolData::PoolsLate;
+            CheckNodesKeepBscVDisksWithoutPoolFilterCase(runtime, "bsc-storage-pools-no-data", allNodeIds, silentNodeId, [&] {
+                TDispatchOptions options;
+                options.CustomFinalCondition = [&] {
+                    return poolsRequesterTimeout && bool(latePoolsReply);
+                };
+                runtime.DispatchEvents(options, TDuration::Seconds(10));
+                UNIT_ASSERT(poolsRequesterTimeout);
+                UNIT_ASSERT(latePoolsReply);
+                lostPoolData = ENodesLostPoolData::None;
+                runtime.Send(latePoolsReply.Release(), 0, true);
+            });
         }
     }
 
@@ -5497,6 +6401,75 @@ Y_UNIT_TEST_SUITE(Viewer) {
 
     Y_UNIT_TEST(NodesPageKeepsNodeIdFilterWhenVSlotsUnavailable) {
         CheckNodesStorageFilter(false);
+    }
+
+    void CheckNodesNotAppliedOperations(bool pdisksAvailable) {
+        TPortManager tp;
+        auto settings = TServerSettings(tp.GetPort())
+                .SetNodeCount(3)
+                .SetUseRealThreads(false)
+                .SetDomainName("Root")
+                .SetUseSectorMap(true)
+                .InitKikimrRunConfig();
+        TServer server(settings);
+        TTestActorRuntime& runtime = *server.GetRuntime();
+        size_t pdisksResponses = 0;
+
+        runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == NSysView::TEvSysView::EvGetPDisksResponse) {
+                ++pdisksResponses;
+                if (!pdisksAvailable) {
+                    return TTestActorRuntime::EEventAction::DROP;
+                }
+                auto* x = reinterpret_cast<NSysView::TEvSysView::TEvGetPDisksResponse::TPtr*>(&ev);
+                (*x)->Get()->Record.ClearEntries();
+                AddSysViewPDisk(x, runtime.GetNodeId(0), 1);
+                AddSysViewPDisk(x, runtime.GetNodeId(1), 1);
+            }
+            return TTestActorRuntime::EEventAction::PROCESS;
+        });
+
+        for (const bool group : {false, true}) {
+            pdisksResponses = 0;
+            auto endpoint = std::make_shared<NHttp::THttpEndpointInfo>();
+            NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
+                TStringBuilder() << "GET /viewer/json/nodes?type=storage&fields_required=NodeId&offload_merge=false"
+                    << "&use_cache=false&timeout=1000&limit=20&offset=0" << (group ? "&group=NodeId" : "&sort=NodeId")
+                    << " HTTP/1.1\r\n\r\n", endpoint, {});
+            const TActorId sender = runtime.AllocateEdgeActor();
+            runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request)));
+            TAutoPtr<IEventHandle> handle;
+            auto* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
+            NJson::TJsonValue json;
+            NJson::ReadJsonTree(result->Response->Body, &json, true);
+            const TString context = TStringBuilder() << (group ? "group: " : "sort: ") << NJson::WriteJson(json, false);
+
+            UNIT_ASSERT_C(pdisksResponses > 0, context);
+            UNIT_ASSERT_VALUES_EQUAL_C(json["NeedFilter"].GetBoolean(), !pdisksAvailable, context);
+            if (pdisksAvailable) {
+                UNIT_ASSERT_C(!json["NeedGroup"].GetBoolean(), context);
+                UNIT_ASSERT_C(!json["NeedSort"].GetBoolean(), context);
+            }
+            UNIT_ASSERT_VALUES_EQUAL_C(HasProblem(json, "filter-not-applied"), !pdisksAvailable, context);
+            UNIT_ASSERT_VALUES_EQUAL_C(HasProblem(json, "group-not-applied"), json["NeedGroup"].GetBoolean(), context);
+            UNIT_ASSERT_VALUES_EQUAL_C(HasProblem(json, "sort-not-applied"), json["NeedSort"].GetBoolean(), context);
+            if (!group) {
+                const size_t nodes = json["Nodes"].GetArray().size();
+                if (pdisksAvailable) {
+                    UNIT_ASSERT_VALUES_EQUAL_C(nodes, 2, context);
+                } else {
+                    UNIT_ASSERT_C(nodes > 2, context);
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST(NodesPageReportsNotAppliedOperations) {
+        CheckNodesNotAppliedOperations(false);
+    }
+
+    Y_UNIT_TEST(NodesPageAppliesOperationsWithStorageData) {
+        CheckNodesNotAppliedOperations(true);
     }
 
     void TestNodesCpuSortWithMissingStats(bool offloadMerge) {
@@ -5676,6 +6649,9 @@ Y_UNIT_TEST_SUITE(Viewer) {
             UNIT_ASSERT_VALUES_EQUAL(json["Nodes"].GetArray().size(), 3);
             UNIT_ASSERT_VALUES_EQUAL(json["Nodes"][1]["NodeId"].GetUInteger(), disconnectedNodeId);
             UNIT_ASSERT(json["Nodes"][1]["Disconnected"].GetBoolean());
+            UNIT_ASSERT_C(json["Nodes"][1]["ResponseTimeout"].GetBoolean(), NJson::WriteJson(json, false));
+            UNIT_ASSERT_C(!json["Nodes"][0].Has("ResponseTimeout"), NJson::WriteJson(json, false));
+            UNIT_ASSERT_C(!json["Nodes"][2].Has("ResponseTimeout"), NJson::WriteJson(json, false));
         }
 
         const auto minimal = makeRequest("&alive=true&sort=NodeId");
@@ -5734,6 +6710,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         UNIT_ASSERT_VALUES_EQUAL(recovered["Nodes"].GetArray().size(), 3);
         UNIT_ASSERT_VALUES_EQUAL(recovered["Nodes"][1]["NodeId"].GetUInteger(), disconnectedNodeId);
         UNIT_ASSERT(!recovered["Nodes"][1]["Disconnected"].GetBoolean());
+        UNIT_ASSERT(!recovered["Nodes"][1].Has("ResponseTimeout"));
 
         disconnectAll = true;
         const auto empty = makeRequest("&alive=true&group=SystemState");
@@ -5748,6 +6725,306 @@ Y_UNIT_TEST_SUITE(Viewer) {
 
     Y_UNIT_TEST(NodesPageAliveFilterOffloaded) {
         TestNodesAliveFilter(true);
+    }
+
+    Y_UNIT_TEST(NodesPageReportsTimeoutOfOffloadedBatch) {
+        TPortManager tp;
+        auto settings = TServerSettings(tp.GetPort())
+                .SetNodeCount(3)
+                .SetUseRealThreads(false)
+                .SetDomainName("Root")
+                .SetUseSectorMap(true)
+                .InitKikimrRunConfig();
+        TServer server(settings);
+        TTestActorRuntime& runtime = *server.GetRuntime();
+        // TServer registers viewers by node index; offload requests address them by node ID.
+        for (ui32 nodeIndex = 0; nodeIndex < runtime.GetNodeCount(); ++nodeIndex) {
+            const TActorId viewerId = runtime.GetLocalServiceId(MakeViewerID(nodeIndex), nodeIndex);
+            runtime.RegisterService(MakeViewerID(runtime.GetNodeId(nodeIndex)), viewerId, nodeIndex);
+        }
+        bool dropOffloadedResponses = true;
+        size_t droppedResponses = 0;
+
+        runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvInterconnect::EvNodesInfo) {
+                // one data center, so all the nodes get into one batch with one proxy
+                SetNodesLocation(reinterpret_cast<TEvInterconnect::TEvNodesInfo::TPtr*>(&ev), "dc-1");
+            } else if (ev->GetTypeRewrite() == TEvViewer::EvViewerResponse
+                    && ev->Get<TEvViewer::TEvViewerResponse>()->Record.Response_case() == NKikimrViewer::TEvViewerResponse::ResponseCase::kSystemResponse) {
+                if (dropOffloadedResponses) {
+                    ++droppedResponses;
+                    return TTestActorRuntime::EEventAction::DROP;
+                }
+            }
+            return TTestActorRuntime::EEventAction::PROCESS;
+        });
+
+        auto makeRequest = [&]() {
+            auto endpoint = std::make_shared<NHttp::THttpEndpointInfo>();
+            NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
+                "GET /viewer/json/nodes?type=static&fields_required=NodeId,SystemState&sort=NodeId"
+                "&offload_merge=true&offload_merge_attempts=1&timeout=1000&enums=true HTTP/1.1\r\n\r\n", endpoint, {});
+            TActorId sender = runtime.AllocateEdgeActor();
+            runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+            TAutoPtr<IEventHandle> handle;
+            auto* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
+            NJson::TJsonValue json;
+            NJson::ReadJsonTree(result->Response->Body, &json, true);
+            return json;
+        };
+
+        {
+            const auto json = makeRequest();
+            const TString context = NJson::WriteJson(json, false);
+            UNIT_ASSERT_C(droppedResponses > 0, context);
+            UNIT_ASSERT_C(HasProblem(json, "wb-incomplete"), context);
+            UNIT_ASSERT_VALUES_EQUAL_C(json["Nodes"].GetArray().size(), 3, context);
+            size_t disconnectedNodes = 0;
+            for (const auto& node : json["Nodes"].GetArray()) {
+                UNIT_ASSERT_C(node["ResponseTimeout"].GetBoolean(), context);
+                disconnectedNodes += node["Disconnected"].GetBoolean() ? 1 : 0;
+            }
+            UNIT_ASSERT_VALUES_EQUAL_C(disconnectedNodes, 1, context);
+        }
+
+        dropOffloadedResponses = false;
+        {
+            const auto json = makeRequest();
+            const TString context = NJson::WriteJson(json, false);
+            UNIT_ASSERT_VALUES_EQUAL_C(json["Nodes"].GetArray().size(), 3, context);
+            for (const auto& node : json["Nodes"].GetArray()) {
+                UNIT_ASSERT_C(!node.Has("ResponseTimeout"), context);
+                UNIT_ASSERT_C(!node["Disconnected"].GetBoolean(), context);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(NodesPageReportsTimeoutFromEmptyProxyReply) {
+        TPortManager tp;
+        auto settings = TServerSettings(tp.GetPort())
+                .SetNodeCount(3)
+                .SetUseRealThreads(false)
+                .SetDomainName("Root")
+                .SetUseSectorMap(true)
+                .InitKikimrRunConfig();
+        TServer server(settings);
+        TTestActorRuntime& runtime = *server.GetRuntime();
+        // TServer registers viewers by node index; offload requests address them by node ID.
+        for (ui32 nodeIndex = 0; nodeIndex < runtime.GetNodeCount(); ++nodeIndex) {
+            const TActorId viewerId = runtime.GetLocalServiceId(MakeViewerID(nodeIndex), nodeIndex);
+            runtime.RegisterService(MakeViewerID(runtime.GetNodeId(nodeIndex)), viewerId, nodeIndex);
+        }
+        size_t droppedSystemStates = 0;
+        size_t tabletProxyReplies = 0;
+        size_t emptyProxyReplies = 0;
+
+        runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvInterconnect::EvNodesInfo) {
+                // one data center, so all the nodes get into one batch with one proxy
+                SetNodesLocation(reinterpret_cast<TEvInterconnect::TEvNodesInfo::TPtr*>(&ev), "dc-1");
+            } else if (ev->GetTypeRewrite() == TEvWhiteboard::EvSystemStateResponse) {
+                ++droppedSystemStates;
+                return TTestActorRuntime::EEventAction::DROP;
+            } else if (ev->GetTypeRewrite() == TEvViewer::EvViewerResponse) {
+                switch (ev->Get<TEvViewer::TEvViewerResponse>()->Record.Response_case()) {
+                    case NKikimrViewer::TEvViewerResponse::ResponseCase::kTabletResponse:
+                        ++tabletProxyReplies;
+                        break;
+                    case NKikimrViewer::TEvViewerResponse::ResponseCase::RESPONSE_NOT_SET:
+                        ++emptyProxyReplies;
+                        break;
+                    default:
+                        break;
+                }
+            }
+            return TTestActorRuntime::EEventAction::PROCESS;
+        });
+
+        auto endpoint = std::make_shared<NHttp::THttpEndpointInfo>();
+        NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
+            "GET /viewer/json/nodes?type=static&fields_required=NodeId,SystemState,Tablets&sort=NodeId"
+            "&offload_merge=true&offload_merge_attempts=1&timeout=1000&enums=true HTTP/1.1\r\n\r\n", endpoint, {});
+        TActorId sender = runtime.AllocateEdgeActor();
+        runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+        TAutoPtr<IEventHandle> handle;
+        auto* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
+        NJson::TJsonValue json;
+        NJson::ReadJsonTree(result->Response->Body, &json, true);
+        const TString context = NJson::WriteJson(json, false);
+
+        UNIT_ASSERT_C(droppedSystemStates > 0, context);
+        UNIT_ASSERT_C(tabletProxyReplies > 0, context);
+        UNIT_ASSERT_C(emptyProxyReplies > 0, context);
+        UNIT_ASSERT_VALUES_EQUAL_C(json["Nodes"].GetArray().size(), 3, context);
+        size_t disconnectedNodes = 0;
+        for (const auto& node : json["Nodes"].GetArray()) {
+            UNIT_ASSERT_C(node["ResponseTimeout"].GetBoolean(), context);
+            disconnectedNodes += node["Disconnected"].GetBoolean() ? 1 : 0;
+        }
+        UNIT_ASSERT_VALUES_EQUAL_C(disconnectedNodes, 1, context);
+    }
+
+    Y_UNIT_TEST(NodesPageIgnoresTimeoutOfOtherProxyRequests) {
+        TPortManager tp;
+        auto settings = TServerSettings(tp.GetPort())
+                .SetNodeCount(3)
+                .SetUseRealThreads(false)
+                .SetDomainName("Root")
+                .SetUseSectorMap(true)
+                .InitKikimrRunConfig();
+        TServer server(settings);
+        TTestActorRuntime& runtime = *server.GetRuntime();
+        // TServer registers viewers by node index; offload requests address them by node ID.
+        for (ui32 nodeIndex = 0; nodeIndex < runtime.GetNodeCount(); ++nodeIndex) {
+            const TActorId viewerId = runtime.GetLocalServiceId(MakeViewerID(nodeIndex), nodeIndex);
+            runtime.RegisterService(MakeViewerID(runtime.GetNodeId(nodeIndex)), viewerId, nodeIndex);
+        }
+        size_t droppedTabletStates = 0;
+        size_t strippedSystemProxyReplies = 0;
+        size_t emptyProxyReplies = 0;
+
+        runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvInterconnect::EvNodesInfo) {
+                // one data center, so all the nodes get into one batch with one proxy
+                SetNodesLocation(reinterpret_cast<TEvInterconnect::TEvNodesInfo::TPtr*>(&ev), "dc-1");
+            } else if (ev->GetTypeRewrite() == TEvWhiteboard::EvTabletStateResponse) {
+                ++droppedTabletStates;
+                return TTestActorRuntime::EEventAction::DROP;
+            } else if (ev->GetTypeRewrite() == TEvViewer::EvViewerResponse) {
+                auto& record = ev->Get<TEvViewer::TEvViewerResponse>()->Record;
+                switch (record.Response_case()) {
+                    case NKikimrViewer::TEvViewerResponse::ResponseCase::kSystemResponse:
+                        record.MutableSystemResponse()->ClearSystemStateInfo();
+                        record.ClearLocationResponded();
+                        record.ClearLocationTimedOut();
+                        ++strippedSystemProxyReplies;
+                        break;
+                    case NKikimrViewer::TEvViewerResponse::ResponseCase::RESPONSE_NOT_SET:
+                        ++emptyProxyReplies;
+                        break;
+                    default:
+                        break;
+                }
+            }
+            return TTestActorRuntime::EEventAction::PROCESS;
+        });
+
+        auto endpoint = std::make_shared<NHttp::THttpEndpointInfo>();
+        NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
+            "GET /viewer/json/nodes?type=static&fields_required=NodeId,SystemState,Tablets&sort=NodeId"
+            "&offload_merge=true&offload_merge_attempts=1&timeout=1000&enums=true HTTP/1.1\r\n\r\n", endpoint, {});
+        TActorId sender = runtime.AllocateEdgeActor();
+        runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+        TAutoPtr<IEventHandle> handle;
+        auto* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
+        NJson::TJsonValue json;
+        NJson::ReadJsonTree(result->Response->Body, &json, true);
+        const TString context = NJson::WriteJson(json, false);
+
+        UNIT_ASSERT_C(droppedTabletStates > 0, context);
+        UNIT_ASSERT_C(strippedSystemProxyReplies > 0, context);
+        UNIT_ASSERT_C(emptyProxyReplies > 0, context);
+        UNIT_ASSERT_VALUES_EQUAL_C(json["Nodes"].GetArray().size(), 3, context);
+        for (const auto& node : json["Nodes"].GetArray()) {
+            UNIT_ASSERT_C(!node.Has("ResponseTimeout"), context);
+        }
+    }
+
+    void CheckNodesTimeoutFromEmptyProxyReplies(bool tabletReplyFirst) {
+        TPortManager tp;
+        auto settings = TServerSettings(tp.GetPort())
+                .SetNodeCount(3)
+                .SetUseRealThreads(false)
+                .SetDomainName("Root")
+                .SetUseSectorMap(true)
+                .InitKikimrRunConfig();
+        TServer server(settings);
+        TTestActorRuntime& runtime = *server.GetRuntime();
+        // TServer registers viewers by node index; offload requests address them by node ID.
+        for (ui32 nodeIndex = 0; nodeIndex < runtime.GetNodeCount(); ++nodeIndex) {
+            const TActorId viewerId = runtime.GetLocalServiceId(MakeViewerID(nodeIndex), nodeIndex);
+            runtime.RegisterService(MakeViewerID(runtime.GetNodeId(nodeIndex)), viewerId, nodeIndex);
+        }
+        bool holdEmptyReplies = true;
+        size_t diskProxyReplies = 0;
+        bool emptyReplyBeforeDiskReply = false;
+        TAutoPtr<IEventHandle> emptySystemReply;
+        TAutoPtr<IEventHandle> emptyTabletReply;
+
+        runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvInterconnect::EvNodesInfo) {
+                // one data center, so all the nodes get into one batch with one proxy
+                SetNodesLocation(reinterpret_cast<TEvInterconnect::TEvNodesInfo::TPtr*>(&ev), "dc-1");
+            } else if (ev->GetTypeRewrite() == TEvWhiteboard::EvSystemStateResponse
+                    || ev->GetTypeRewrite() == TEvWhiteboard::EvTabletStateResponse) {
+                return TTestActorRuntime::EEventAction::DROP;
+            } else if (ev->GetTypeRewrite() == TEvViewer::EvViewerResponse) {
+                const auto& record = ev->Get<TEvViewer::TEvViewerResponse>()->Record;
+                if (record.Response_case() == NKikimrViewer::TEvViewerResponse::ResponseCase::kPDiskResponse) {
+                    ++diskProxyReplies;
+                } else if (holdEmptyReplies
+                        && record.Response_case() == NKikimrViewer::TEvViewerResponse::ResponseCase::RESPONSE_NOT_SET) {
+                    TAutoPtr<IEventHandle>* held = nullptr;
+                    if (record.GetAnsweredRequest() == static_cast<ui32>(NKikimrViewer::TEvViewerRequest::kSystemRequest)) {
+                        held = &emptySystemReply;
+                    } else if (record.GetAnsweredRequest() == static_cast<ui32>(NKikimrViewer::TEvViewerRequest::kTabletRequest)) {
+                        held = &emptyTabletReply;
+                    }
+                    if (held && !*held) {
+                        emptyReplyBeforeDiskReply |= diskProxyReplies == 0;
+                        held->Reset(ev.Release());
+                        return TTestActorRuntime::EEventAction::DROP;
+                    }
+                }
+            }
+            return TTestActorRuntime::EEventAction::PROCESS;
+        });
+
+        auto endpoint = std::make_shared<NHttp::THttpEndpointInfo>();
+        NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
+            "GET /viewer/json/nodes?type=static&fields_required=NodeId,SystemState,Tablets,PDisks&sort=NodeId"
+            "&offload_merge=true&offload_merge_attempts=1&timeout=1000&enums=true HTTP/1.1\r\n\r\n", endpoint, {});
+        TActorId sender = runtime.AllocateEdgeActor();
+        runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+
+        // the proxy gives up at half of the timeout of the request, long before the handler does
+        TDispatchOptions options;
+        options.CustomFinalCondition = [&]() {
+            return bool(emptySystemReply) && bool(emptyTabletReply);
+        };
+        runtime.DispatchEvents(options, TDuration::Seconds(10));
+        UNIT_ASSERT_C(emptySystemReply && emptyTabletReply, "the proxy must answer both requests without a payload");
+        UNIT_ASSERT(diskProxyReplies > 0);
+        UNIT_ASSERT(!emptyReplyBeforeDiskReply);
+
+        holdEmptyReplies = false;
+        const ui32 handlerNodeIndex = 0;
+        if (tabletReplyFirst) {
+            runtime.Send(emptyTabletReply.Release(), handlerNodeIndex, true);
+            runtime.Send(emptySystemReply.Release(), handlerNodeIndex, true);
+        } else {
+            runtime.Send(emptySystemReply.Release(), handlerNodeIndex, true);
+            runtime.Send(emptyTabletReply.Release(), handlerNodeIndex, true);
+        }
+
+        TAutoPtr<IEventHandle> handle;
+        auto* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
+        NJson::TJsonValue json;
+        NJson::ReadJsonTree(result->Response->Body, &json, true);
+        const TString context = NJson::WriteJson(json, false);
+
+        UNIT_ASSERT_VALUES_EQUAL_C(json["Nodes"].GetArray().size(), 3, context);
+        for (const auto& node : json["Nodes"].GetArray()) {
+            UNIT_ASSERT_C(node["ResponseTimeout"].GetBoolean(), context);
+        }
+    }
+
+    Y_UNIT_TEST(NodesPageReportsTimeoutWhenEmptySystemProxyReplyIsFirst) {
+        CheckNodesTimeoutFromEmptyProxyReplies(false);
+    }
+
+    Y_UNIT_TEST(NodesPageReportsTimeoutWhenEmptyTabletProxyReplyIsFirst) {
+        CheckNodesTimeoutFromEmptyProxyReplies(true);
     }
 
     Y_UNIT_TEST(NodesPageKeepsPDisksForDisconnectedNode)
@@ -6943,6 +8220,61 @@ Y_UNIT_TEST_SUITE(Viewer) {
         return response;
     }
 
+    Y_UNIT_TEST(LongQueryFetchesPagesThroughProxy) {
+        TPortManager tp;
+        auto settings = TServerSettings(tp.GetPort(2134));
+        const ui16 grpcPort = tp.GetPort(2135);
+        const ui16 monPort = tp.GetPort(8765);
+        settings.InitKikimrRunConfig()
+                .SetNodeCount(1)
+                .SetUseRealThreads(true)
+                .SetDomainName("Root")
+                .SetUseSectorMap(true)
+                .SetMonitoringPortOffset(monPort, true);
+        settings.CreateTicketParser = CreateFakeTicketParser;
+
+        TServer server(settings);
+        server.EnableGRpc(grpcPort);
+        TClient client(settings);
+        client.InitRootScheme();
+        GrantRead(client);
+
+        TKeepAliveHttpClient httpClient("localhost", monPort);
+        WaitForHttpReady(httpClient);
+        const auto response = PostQuery(httpClient, {
+            .Query = R"(
+                $rows = ListMap(ListFromRange(0, 1001), ($value) -> { RETURN <|Value: $value|>; });
+                SELECT * FROM AS_TABLE($rows) ORDER BY Value;
+                SELECT 42 AS OtherValue;
+            )",
+            .Action = "execute-long-query",
+        });
+        const auto operationId = response["operation_id"].GetString();
+        const auto executionId = response["execution_id"].GetString();
+        UNIT_ASSERT_C(!operationId.empty(), NJson::WriteJson(response));
+        UNIT_ASSERT_C(!executionId.empty(), NJson::WriteJson(response));
+        UNIT_ASSERT_VALUES_EQUAL_C(response["result"].GetArray().size(), 1002,
+            NJson::WriteJson(response) << " operation: " << GetOperation(httpClient, operationId));
+
+        for (size_t i = 0; i < 1001; ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(response["result"][i]["Value"].GetIntegerSafe(), i);
+        }
+
+        UNIT_ASSERT_VALUES_EQUAL(response["result"][1001]["OtherValue"].GetIntegerSafe(), 42);
+
+        const auto byOperation = PostQuery(httpClient, {
+            .Action = "fetch-long-query",
+            .OperationId = operationId,
+        });
+        UNIT_ASSERT_VALUES_EQUAL(byOperation["result"], response["result"]);
+
+        const auto byExecution = PostQuery(httpClient, {
+            .Action = "fetch-long-query",
+            .ExecutionId = executionId,
+        });
+        UNIT_ASSERT_VALUES_EQUAL(byExecution["result"], response["result"]);
+    }
+
     Y_UNIT_TEST(QueryExecuteScript) {
         TPortManager tp;
         ui16 port = tp.GetPort(2134);
@@ -6995,7 +8327,13 @@ Y_UNIT_TEST_SUITE(Viewer) {
 
         response = GetOperation(httpClient, id);
         NJson::ReadJsonTree(response, &jsonCfg, &json, /* throwOnError = */ true);
-        UNIT_ASSERT_EQUAL_C(json["issues"].GetArray().size(), 0, response);
+        // Successful execution may report automatic optimizer fallback, but no
+        // other issue (including unrelated informational diagnostics) is expected.
+        for (const auto& issue : json["issues"].GetArray()) {
+            UNIT_ASSERT_VALUES_EQUAL_C(issue["severity"].GetIntegerSafe(), 3, response);
+            UNIT_ASSERT_VALUES_EQUAL_C(issue["issue_code"].GetIntegerSafe(0), 0, response);
+            UNIT_ASSERT_C(issue["message"].GetStringSafe().StartsWith("Compilation with the new RBO failed: "), response);
+        }
         UNIT_ASSERT_C(json.GetMap().contains("metadata"), response);
         UNIT_ASSERT_C(json["metadata"].GetMap().contains("exec_stats"), response);
         UNIT_ASSERT_C(json["metadata"].GetMap().at("exec_stats").GetMap().contains("process_cpu_time_us"), response);

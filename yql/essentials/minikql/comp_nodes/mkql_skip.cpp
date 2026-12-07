@@ -259,7 +259,8 @@ public:
                     return Input_.Fetch(result);
                 }
 
-                auto status = Input_.Fetch(result);
+                NUdf::TUnboxedValue skipped;
+                const auto status = Input_.Fetch(skipped);
                 if (status != NUdf::EFetchStatus::Ok) {
                     return status;
                 }

@@ -2,6 +2,7 @@
 
 #include <yql/essentials/core/project_settings/convert/convert.h>
 
+#include <yql/essentials/core/layers/impl/layers.h>
 #include <yql/essentials/core/yql_execution.h>
 #include <yql/essentials/core/yql_expr_csee.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
@@ -75,6 +76,7 @@ const TString DynamicUserFilesLabel = "DynamicUserFiles";
 const TString StaticCredentialsLabel = "Credentials";
 const TString DynamicCredentialsLabel = "DynamicCredentials";
 const TString FullCaptureLabel = "FullCapture";
+const TString FlexibleStatsLabel = "FlexibleStats";
 
 const TString GeneralInfoComponent = "GeneralInfo";
 const TString StartTimeLabel = "StartTime";
@@ -1953,6 +1955,22 @@ TMaybe<TString> TProgram::GetTasksInfo() {
     }
 }
 
+void TProgram::SaveFlexibleStats() const {
+    if (!QContext_.CanWrite() && !FlexibleStatsOutput_) {
+        return;
+    }
+
+    static const auto EmptyStats = NYT::TNode::CreateMap();
+    const auto& stats = TypeCtx_ ? TypeCtx_->FlexibleStats : EmptyStats;
+    if (QContext_.CanWrite()) {
+        const auto binary = NYT::NodeToYsonString(stats, NYson::EYsonFormat::Binary);
+        QContext_.GetWriter()->Put({.Component = FacadeComponent, .Label = FlexibleStatsLabel}, binary).GetValueSync();
+    }
+    if (FlexibleStatsOutput_) {
+        NYT::NodeToYsonStream(stats, FlexibleStatsOutput_, FlexibleStatsOutputFormat_);
+    }
+}
+
 TMaybe<TString> TProgram::GetStatistics(bool totalOnly, THashMap<TString, TStringBuf> extraYsons) {
     if (!TypeCtx_) {
         return Nothing();
@@ -2258,6 +2276,7 @@ TString TProgram::ResultsAsString() const {
 
 TTypeAnnotationContextPtr TProgram::BuildTypeAnnotationContext(const TString& username) {
     auto typeAnnotationContext = MakeIntrusive<TTypeAnnotationContext>();
+    typeAnnotationContext->LayersRegistryFactory = NLayers::MakeLayersRegistry;
 
     const auto activatedGroups = GatewaysConfig_
                                      ? NCommon::ApplyActivationGroupsInplace(*GatewaysConfig_, username, Credentials_, QContext_)

@@ -3,6 +3,7 @@
 #include <ydb/core/formats/arrow/container/container.h>
 #include <ydb/core/formats/arrow/filter/filter.h>
 #include <ydb/core/formats/arrow/program/collection.h>
+#include <ydb/core/formats/arrow/program/execution.h>
 #include <ydb/core/formats/arrow/size_calcer.h>
 #include <ydb/core/tx/columnshard/blob.h>
 #include <ydb/core/tx/columnshard/blobs_reader/task.h>
@@ -127,8 +128,6 @@ public:
     ui32 GetFilteredCount(const ui32 recordsCount, const ui32 defLimit) const {
         return GetTable().GetFilteredCount(recordsCount, defLimit);
     }
-
-    void SyncTableColumns(const std::vector<std::shared_ptr<arrow::Field>>& fields, const ISnapshotSchema& schema, const ui32 recordsCount);
 
     const std::shared_ptr<NArrow::TColumnFilter>& GetAppliedFilter() const {
         return GetTable().GetAppliedFilter();

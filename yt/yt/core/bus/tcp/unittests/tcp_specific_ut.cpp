@@ -6,6 +6,7 @@
 
 #include <yt/yt/core/bus/tcp/config.h>
 #include <yt/yt/core/bus/tcp/client.h>
+#include <yt/yt/core/bus/tcp/dispatcher_impl.h>
 #include <yt/yt/core/bus/tcp/server.h>
 
 #include <yt/yt/core/bus/unittests/lib/handlers.h>
@@ -66,6 +67,30 @@ TEST_F(TBusTest, CreateUdsBusClientConfig)
 {
     auto config = TBusClientConfig::CreateUds("unix-socket");
     EXPECT_EQ("unix-socket", *config->UnixDomainSocketPath);
+}
+
+TEST_F(TBusTest, FilesystemUnixSocket)
+{
+    if (!IsLocalBusTransportEnabled()) {
+        GTEST_SKIP() << "Filesystem Unix sockets are not supported on this platform";
+    }
+
+    auto path = Format("yt-bus-%v.sock", Port_);
+    auto server = CreateBusServer(TBusServerConfig::CreateUds(path));
+    auto handler = New<TDirectPlacementBusHandler>();
+    server->Start(handler);
+    auto client = CreateBusClient(TBusClientConfig::CreateUds(path));
+    auto bus = client->CreateBus(New<TEmptyBusHandler>());
+    auto options = TSendOptions{.TrackingLevel = EDeliveryTrackingLevel::Full};
+    auto message = CreateMessage(1);
+    WaitFor(bus->Send(message, options).WithTimeout(TDuration::Seconds(5)))
+        .ThrowOnError();
+
+    auto receivedParts = handler->WaitForReceivedParts();
+    WaitFor(server->Stop())
+        .ThrowOnError();
+    ASSERT_EQ(message.Size(), receivedParts.size());
+    EXPECT_EQ(message[0].ToStringBuf(), receivedParts[0].ToStringBuf());
 }
 
 TEST_F(TBusTest, TerminateBeforeAccept)

@@ -150,7 +150,7 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
     ui64 MemUsage = 0;
     ui64 MemLimit = 0;
     double NodeUsage = 0;
-    double CpuUsage = 0; // Sum of CPU usage in all pools / Number of CPUs
+    double CpuUsage = 0; // Cores used by all pools of the actor system / cores available to the node
 
     // Resource broker queue usage, reported to Hive as named resources
     struct TQueueUsageValue {
@@ -204,7 +204,7 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
         // - Node* - means that this metric is about the whole node, not only about tablets.
         // - Tablets* - means that this metric includes only the resource usage reported by tablets.
         TCounterPtr NodeUsagePercent; // TotalNodeUsage reported to Hive: max{pool usage among monitored pools (System,User,IC by default), node memory usage over memory limit (if the limit is known)}.
-        TCounterPtr NodeCpuUsagePercent; // TotalNodeCpuUsage reported to Hive: overall CPU usage by all pools of the actor system divided by the number of CPUs on the machine.
+        TCounterPtr NodeCpuUsagePercent; // TotalNodeCpuUsage reported to Hive: overall CPU usage by all pools of the actor system divided by the number of cores available to the node.
         TCounterPtr NodeUserPoolUsageUs; // TotalResourceUsage.CPU in μs per second reported to Hive.
         TCounterPtr NodeUserPoolLimitUs; // User pool limit in μs per second.
         TCounterPtr NodeUsageUserPoolPercent; // Usage of user pool over ResourceMaximum.CPU, consistent with Hive's NodeUsageAvgCpuPercent.
@@ -1047,6 +1047,8 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
         static constexpr auto REQUIRED_FIELDS = std::to_array<i32>({
             NKikimrWhiteboard::TSystemStateInfo::kNumberOfCpusFieldNumber,
             NKikimrWhiteboard::TSystemStateInfo::kPoolStatsFieldNumber,
+            NKikimrWhiteboard::TSystemStateInfo::kCoresUsedFieldNumber,
+            NKikimrWhiteboard::TSystemStateInfo::kCoresTotalFieldNumber,
             NKikimrWhiteboard::TSystemStateInfo::kMemoryUsedInAllocFieldNumber,
             NKikimrWhiteboard::TSystemStateInfo::kMemoryLimitFieldNumber,
         });
@@ -1180,12 +1182,22 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
         if (!record.GetSystemStateInfo().empty()) {
             const NKikimrWhiteboard::TSystemStateInfo& info = record.GetSystemStateInfo(0);
 
-            if (info.HasNumberOfCpus()) {
-                double cpuUsageSum = 0;
-                for (const auto& poolInfo : info.poolstats()) {
-                    cpuUsageSum += poolInfo.usage() * poolInfo.limit();
+            // NumberOfCpus is the whole machine when no cgroup CPU quota is visible, while the actor system may be
+            // configured for fewer cores (CoresTotal). The threads may also outnumber the CPUs, so take the lesser.
+            ui32 availableCores = info.GetNumberOfCpus();
+            if (info.GetCoresTotal() != 0 && (availableCores == 0 || info.GetCoresTotal() < availableCores)) {
+                availableCores = info.GetCoresTotal();
+            }
+            if (availableCores != 0) {
+                double coresUsed = 0;
+                if (info.HasCoresUsed()) {
+                    coresUsed = info.GetCoresUsed();
+                } else {
+                    for (const auto& poolInfo : info.poolstats()) {
+                        coresUsed += poolInfo.usage() * poolInfo.limit();
+                    }
                 }
-                CpuUsage = cpuUsageSum / info.GetNumberOfCpus();
+                CpuUsage = coresUsed / availableCores;
             }
 
             if (static_cast<ui32>(info.PoolStatsSize()) > AppData()->UserPoolId) {

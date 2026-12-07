@@ -31,7 +31,7 @@ WITH (
 
 {% if backend_name == "YDB" and oss == true %}
 
-Колоночная таблица создаётся путём указанием параметра `STORE = COLUMN` в блоке `WITH`:
+Колоночная таблица создаётся с помощью параметра `STORE = COLUMN` в блоке `WITH`:
 
 ```yql
  CREATE TABLE table_name (
@@ -50,7 +50,9 @@ WITH (
 
 ## Time to Live (TTL) и вытеснение данных во внешнее хранилище {#time-to-live}
 
-В блоке `WITH` можно задать TTL (Time to Live) — время жизни строки для строковых и колоночных таблиц. [TTL](../../../../concepts/ttl.md) автоматически удаляет или вытесняет во внешнее хранилище строки, когда проходит указанное количество секунд от времени, записанного в TTL-колонку. TTL можно задать при создании строковой и колоночной таблицы или добавить позже командой `ALTER TABLE` только в строковую таблицу.
+В блоке `WITH` можно задать TTL (Time to Live) — время жизни строки для строковых и колоночных таблиц. [TTL](../../../../concepts/ttl.md) автоматически удаляет или вытесняет во внешнее хранилище строки, когда проходит указанное количество секунд от времени, записанного в TTL-колонку. TTL можно задать при создании строковой и колоночной таблицы или добавить позже командой [`ALTER TABLE`](../alter_table/set.md).
+
+Для колоночной таблицы TTL-колонка должна быть первой колонкой первичного ключа или иметь [min_max-индекс](min_max_index.md).
 
 Краткая форма значения TTL для задания времени удаления строк:
 
@@ -61,7 +63,7 @@ Interval("<literal>") ON column [AS <unit>]
 Общий вид значения TTL:
 
 ```yql
-Interval("<literal1>") action1, Interval("<literal1>") action2, ..., Interval("<literal1>") actionN ON column [AS <unit>]
+Interval("<literal1>") action1, Interval("<literal2>") action2, ..., Interval("<literalN>") actionN ON column [AS <unit>]
 ```
 
 * `action` — действие, которое выполняется при срабатывании TTL-выражения. Допустимые значения:
@@ -98,6 +100,7 @@ Interval("<literal1>") action1, Interval("<literal1>") action2, ..., Interval("<
         a Uint64 NOT NULL,
         b Timestamp NOT NULL,
         c Float,
+        INDEX idx_b_min_max LOCAL USING min_max ON (b),
         PRIMARY KEY (a, b)
     )
     PARTITION BY HASH(b)
@@ -118,13 +121,14 @@ CREATE TABLE table_name (
     a Uint64 NOT NULL,
     b Timestamp NOT NULL,
     c Float,
+    INDEX idx_b_min_max LOCAL USING min_max ON (b),
     PRIMARY KEY (a, b)
 )
 PARTITION BY HASH(b)
 WITH (
     STORE = COLUMN,
     TTL =
-        Interval("PT1D") TO EXTERNAL DATA SOURCE `/Root/s3`,
+        Interval("P1D") TO EXTERNAL DATA SOURCE `/Root/s3`,
         Interval("P2D") DELETE
     ON b
 );

@@ -39,20 +39,20 @@ bool TTxBlobsWritingFinished::DoExecute(TTransactionContext& txc, const TActorCo
         }
     }
     auto& granule = index.MutableGranuleVerified(Pack.GetPathId());
-    const ui64 firstPKColumnId = Self->TablesManager.GetIndexInfo(*CommitSnapshot).GetPKFirstColumnId();
     NOlap::TDbWrapper dbWrapper(txc.DB, nullptr);
     for (auto&& portion : Pack.MutablePortions()) {
         YDB_LOG_VERIFY(portion.GetPortionInfoConstructor()->GetPortionConstructor().GetType() == NOlap::EPortionType::Written);
         auto* constructor =
             static_cast<NOlap::TWrittenPortionInfoConstructor*>(&portion.GetPortionInfoConstructor()->MutablePortionConstructor());
-        constructor->SetInsertWriteId(index.BuildNextInsertWriteId(dbWrapper));
-        InsertWriteIds.emplace_back(constructor->GetInsertWriteIdVerified());
+        const TInsertWriteId insertWriteId = index.BuildNextInsertWriteId(dbWrapper);
+        constructor->SetInsertWriteId(insertWriteId);
         portion.Finalize(Self, txc);
         if (PackBehaviour == EOperationBehaviour::NoTxWrite) {
-            granule.CommitImmediateOnExecute(txc, *CommitSnapshot, portion.GetPortionInfo(), firstPKColumnId);
+            granule.CommitImmediateOnExecute(txc, *CommitSnapshot, portion.GetPortionInfo());
         } else {
+            InsertWriteIds.emplace_back(insertWriteId);
             PortionIds.emplace_back(portion.GetPortionInfo().GetPortionInfo().GetPortionId());
-            granule.InsertPortionOnExecute(txc, portion.GetPortionInfoPtr(), firstPKColumnId);
+            granule.InsertPortionOnExecute(txc, portion.GetPortionInfoPtr());
         }
     }
 
@@ -104,6 +104,7 @@ bool TTxBlobsWritingFinished::DoExecute(TTransactionContext& txc, const TActorCo
             Results.emplace_back(std::move(ev), writeMeta.GetSource(), op->GetCookie());
         }
     }
+    index.GetDataStats()->PersistEssentials(dbWrapper);
     TransactionTime = TInstant::Now() - startTransactionTime;
     return true;
 }
@@ -142,13 +143,10 @@ void TTxBlobsWritingFinished::DoComplete(const TActorContext& ctx) {
     auto& index = Self->MutableIndexAs<NOlap::TColumnEngineForLogs>();
     auto& granule = index.MutableGranuleVerified(Pack.GetPathId());
     for (auto&& portion : Pack.GetPortions()) {
-        // make the portions visible as uncommitted for reads
-        granule.InsertPortionOnComplete(portion.GetPortionInfoPtr(), index);
-    }
-    if (PackBehaviour == EOperationBehaviour::NoTxWrite) {
-        // make the portions visible as committed for reads
-        for (auto&& i : InsertWriteIds) {
-            granule.CommitPortionOnComplete(i, index);
+        if (PackBehaviour == EOperationBehaviour::NoTxWrite) {
+            index.AppendPortion(portion.GetPortionInfoPtr());
+        } else {
+            granule.InsertPortionOnComplete(portion.GetPortionInfoPtr(), index);
         }
     }
     for (auto&& writeResult : Pack.GetWriteResults()) {

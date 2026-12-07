@@ -447,6 +447,20 @@
             "uri": "https://{canondata_backend}/1773845/ff684d59b8c20c72c3fed742f8eb497a87138202/resource.tar.gz#test.test_expr-cast_struct-default.txt-Results_/results.txt"
         }
     ],
+    "test.test[expr-core_func_test_bit-pragma_new_2026_02-Debug]": [
+        {
+            "checksum": "16bb21f5621d690a0f3e0bc0a8824fd7",
+            "size": 1667,
+            "uri": "https://{canondata_backend}/1942525/b35bec2c75f1071d63a09b55ccc3a10ab5dada1d/resource.tar.gz#test.test_expr-core_func_test_bit-pragma_new_2026_02-Debug_/opt.yql"
+        }
+    ],
+    "test.test[expr-core_func_test_bit-pragma_new_2026_02-Results]": [
+        {
+            "checksum": "4b39c7622ecb396ddf6f8b3bda9a21cb",
+            "size": 4096,
+            "uri": "https://{canondata_backend}/1942525/b35bec2c75f1071d63a09b55ccc3a10ab5dada1d/resource.tar.gz#test.test_expr-core_func_test_bit-pragma_new_2026_02-Results_/results.txt"
+        }
+    ],
     "test.test[expr-empty_list_ops2-default.txt-Debug]": [
         {
             "checksum": "ab99994b498f7d0009f2ca6b1ac87d56",
@@ -1173,6 +1187,20 @@
             "checksum": "a84bb3cb35e3428157ee20a70ce8dd4a",
             "size": 980,
             "uri": "https://{canondata_backend}/1773845/ff684d59b8c20c72c3fed742f8eb497a87138202/resource.tar.gz#test.test_pg_catalog-pg_timezone_names-default.txt-Results_/results.txt"
+        }
+    ],
+    "test.test[select_yql-aggregate_if_window--Debug]": [
+        {
+            "checksum": "87882d07cb063f3e2bf96d6ff5e4cb23",
+            "size": 4487,
+            "uri": "https://{canondata_backend}/1942415/4f2ab94ed98a3cec1adc78c0f8dc84168435bbf6/resource.tar.gz#test.test_select_yql-aggregate_if_window--Debug_/opt.yql"
+        }
+    ],
+    "test.test[select_yql-aggregate_if_window--Results]": [
+        {
+            "checksum": "cac64319922fd61d4036d0a647d4ec90",
+            "size": 5460,
+            "uri": "https://{canondata_backend}/1942415/4f2ab94ed98a3cec1adc78c0f8dc84168435bbf6/resource.tar.gz#test.test_select_yql-aggregate_if_window--Results_/results.txt"
         }
     ],
     "test.test[select_yql-column_ref_or_type_peek_erased-default.txt-Debug]": [

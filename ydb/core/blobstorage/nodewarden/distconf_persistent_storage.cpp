@@ -147,6 +147,41 @@ namespace NKikimr::NStorage {
         Register(new TWriterActor(std::move(path), std::move(record), cookie));
     }
 
+    void SetStorageConfigParent(NKikimrBlobStorage::TStorageConfig& config, const NKikimrBlobStorage::TStorageConfig& parent) {
+        NKikimrBlobStorage::TStorageConfig prev;
+        prev.SetGeneration(parent.GetGeneration());
+        prev.SetFingerprint(parent.GetFingerprint());
+        if (parent.GetSelfManagementConfig().GetEnableDistconfCommitBarrier()) {
+            prev.MutableSelfManagementConfig()->SetEnableDistconfCommitBarrier(true);
+        }
+
+        // Older roots use this list for new-node admission. Once all supported roots use their proposal base,
+        // move this copy into the bootstrap block below.
+        prev.MutableAllNodes()->CopyFrom(parent.GetAllNodes());
+
+        // Bootstrap recovery checks that every drive in the original generation-zero base was read.
+        const auto& bs = parent.GetBlobStorageConfig();
+        if (config.GetGeneration() == 1 && !parent.GetGeneration() && bs.HasDefineBox()) {
+            auto *drives = prev.MutableBlobStorageConfig();
+            drives->MutableDefineBox()->CopyFrom(bs.GetDefineBox());
+            drives->MutableDefineHostConfig()->CopyFrom(bs.GetDefineHostConfig());
+        }
+
+        // A repeated disable or conversion-finished request must recognize the transition it is confirming.
+        if (!config.GetSelfManagementConfig().GetEnabled() && parent.GetSelfManagementConfig().GetEnabled()) {
+            prev.MutableSelfManagementConfig()->SetEnabled(true);
+        }
+        const auto& details = parent.GetClusterStateDetails();
+        if (!config.GetClusterStateDetails().GetBscConversionPending() && details.GetBscConversionPending()) {
+            // Roots that validate the embedded parent on replay require exactly one pile while conversion is pending.
+            prev.MutableClusterState()->CopyFrom(parent.GetClusterState());
+            auto *previous = prev.MutableClusterStateDetails();
+            previous->SetBscConversionPending(true);
+            previous->SetBscConversionId(details.GetBscConversionId());
+        }
+        config.MutablePrevConfig()->Swap(&prev);
+    }
+
     TString TDistributedConfigKeeper::CalculateFingerprint(const NKikimrBlobStorage::TStorageConfig& config) {
         NKikimrBlobStorage::TStorageConfig temp;
         temp.CopyFrom(config);
@@ -192,13 +227,20 @@ namespace NKikimr::NStorage {
         const THashSet<TString> paths(drives.begin(), drives.end());
         for (const TString& path : paths) {
             if (const auto it = MetadataByPath.find(path); it != MetadataByPath.end()) {
+                auto& metadata = it->second;
+                const auto& proposed = metadata.GetProposedStorageConfig();
+                if (!metadata.GetCommitPendingFingerprint().empty()
+                    && (metadata.GetCommitPendingFingerprint() != proposed.GetFingerprint()
+                        || metadata.GetCommittedStorageConfig().GetGeneration() >= proposed.GetGeneration())) {
+                    metadata.ClearCommitPendingFingerprint();
+                }
                 auto& queue = PersistQ[path];
                 if (!cookie && queue.size() > 1 && !queue.back().Cookie) {
                     // Keep the latest not-started committed save on this side of a proposal barrier.
-                    queue.back().Metadata = it->second;
+                    queue.back().Metadata = metadata;
                 } else {
                     auto& item = queue.emplace_back();
-                    item.Metadata = it->second;
+                    item.Metadata = metadata;
                     item.Cookie = cookie;
                 }
                 if (operation) {
@@ -348,13 +390,18 @@ namespace NKikimr::NStorage {
                         if (guid) {
                             disk->SetGuid(*guid);
                         }
+                        return ptr;
                     };
 
                     if (m.HasCommittedStorageConfig()) {
                         addConfig(m.GetCommittedStorageConfig(), &TEvGather::TCollectConfigs::AddCommittedConfigs, committed);
                     }
                     if (m.HasProposedStorageConfig()) {
-                        addConfig(m.GetProposedStorageConfig(), &TEvGather::TCollectConfigs::AddProposedConfigs, proposed);
+                        const auto& config = m.GetProposedStorageConfig();
+                        auto *item = addConfig(config, &TEvGather::TCollectConfigs::AddProposedConfigs, proposed);
+                        if (!m.GetCommitPendingFingerprint().empty() && m.GetCommitPendingFingerprint() == config.GetFingerprint()) {
+                            item->SetCommitPending(true);
+                        }
                     }
                 }
 

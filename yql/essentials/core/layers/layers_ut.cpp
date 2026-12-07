@@ -1,6 +1,6 @@
 #include <library/cpp/testing/unittest/registar.h>
 
-#include "layers.h"
+#include <yql/essentials/core/layers/impl/layers.h>
 
 using namespace NYql::NLayers;
 

@@ -3,10 +3,26 @@
 
 #include <library/cpp/testing/gtest/gtest.h>
 
-#include <barrier>
-#include <thread>
-
 namespace NKikimr::NColumnShard {
+
+class TValueAggregationAgentTestPeer {
+public:
+    static void FinishIdleCleanup(TValueAggregationAgent& agent) {
+        TGuard<TMutex> guard(agent.Mutex);
+        agent.DropReleasedClients();
+    }
+};
+
+namespace {
+
+void ExpectGaugeValue(const NMonitoring::TDynamicCounterPtr& group, const char* name, i64 expected) {
+    ASSERT_TRUE(group);
+    auto counter = group->FindCounter(name);
+    ASSERT_TRUE(counter) << name;
+    EXPECT_EQ(counter->Val(), expected) << name;
+}
+
+} // namespace
 
 TEST(TValueAggregationAgentTest, MinMaxSum) {
     auto root = MakeIntrusive<NMonitoring::TDynamicCounters>();
@@ -20,10 +36,9 @@ TEST(TValueAggregationAgentTest, MinMaxSum) {
     high->SetValue(7);
     agent.ResendStatus();
     auto group = root->FindSubgroup("module_id", "test");
-    ASSERT_TRUE(group);
-    EXPECT_EQ(group->FindCounter("Aggregation/MIN/Value")->Val(), 3);
-    EXPECT_EQ(group->FindCounter("Aggregation/MAX/Value")->Val(), 7);
-    EXPECT_EQ(group->FindCounter("Aggregation/SUM/Value")->Val(), 10);
+    ExpectGaugeValue(group, "Aggregation/MIN/Value", 3);
+    ExpectGaugeValue(group, "Aggregation/MAX/Value", 7);
+    ExpectGaugeValue(group, "Aggregation/SUM/Value", 10);
 }
 
 TEST(TValueAggregationAgentTest, RegistersAfterClientWrite) {
@@ -33,16 +48,17 @@ TEST(TValueAggregationAgentTest, RegistersAfterClientWrite) {
     auto client = agent.GetClient();
     agent.ResendStatus();
     auto group = root->FindSubgroup("module_id", "test");
+    ASSERT_TRUE(group);
     EXPECT_FALSE(group->FindCounter("Aggregation/SUM/Value"));
 
     client->SetValue(5);
     agent.ResendStatus();
-    EXPECT_EQ(group->FindCounter("Aggregation/SUM/Value")->Val(), 5);
-    EXPECT_EQ(group->FindCounter("Aggregation/MAX/Value")->Val(), 5);
+    ExpectGaugeValue(group, "Aggregation/SUM/Value", 5);
+    ExpectGaugeValue(group, "Aggregation/MAX/Value", 5);
 
     client.reset();
     agent.ResendStatus();
-    EXPECT_EQ(group->FindCounter("Aggregation/SUM/Value")->Val(), 0);
+    ExpectGaugeValue(group, "Aggregation/SUM/Value", 0);
 }
 
 TEST(TValueAggregationAgentTest, RegistersAfterClientReleasedBeforeStatus) {
@@ -51,7 +67,8 @@ TEST(TValueAggregationAgentTest, RegistersAfterClientReleasedBeforeStatus) {
     TValueAggregationAgent agent("Value", owner);
     agent.GetClient()->SetValue(5);
     agent.ResendStatus();
-    EXPECT_EQ(root->FindSubgroup("module_id", "test")->FindCounter("Aggregation/SUM/Value")->Val(), 0);
+    auto group = root->FindSubgroup("module_id", "test");
+    ExpectGaugeValue(group, "Aggregation/SUM/Value", 0);
 }
 
 TEST(TValueAggregationAgentTest, DropsReleasedClientsBeforeExport) {
@@ -62,33 +79,28 @@ TEST(TValueAggregationAgentTest, DropsReleasedClientsBeforeExport) {
     agent.ResendStatus();
     EXPECT_TRUE(released.expired());
     auto group = root->FindSubgroup("module_id", "test");
+    ASSERT_TRUE(group);
     EXPECT_FALSE(group->FindCounter("Aggregation/SUM/Value"));
     EXPECT_FALSE(group->FindCounter("Aggregation/MIN/Value"));
     EXPECT_FALSE(group->FindCounter("Aggregation/MAX/Value"));
 }
 
-TEST(TValueAggregationAgentTest, RegistersAfterWriteOverlappingStatus) {
-    for (unsigned attempt = 0; attempt < 32; ++attempt) {
-        auto root = MakeIntrusive<NMonitoring::TDynamicCounters>();
-        TCommonCountersOwner owner("test", root);
-        TValueAggregationAgent agent("Value", owner);
-        std::barrier start(2);
-        std::thread writer([client = agent.GetClient(), &start]() mutable {
-            start.arrive_and_wait();
-            client->Add(0);
-            client.reset();
-        });
+TEST(TValueAggregationAgentTest, WrittenClientRemovedByIdleCleanup) {
+    auto root = MakeIntrusive<NMonitoring::TDynamicCounters>();
+    TCommonCountersOwner owner("test", root);
+    TValueAggregationAgent agent("Value", owner);
 
-        start.arrive_and_wait();
-        agent.ResendStatus();
-        writer.join();
-        agent.ResendStatus();
+    // A status tick has already chosen the idle path when the client writes and releases.
+    auto client = agent.GetClient();
+    std::weak_ptr<TValueAggregationClient> released = client;
+    client->Add(0);
+    client.reset();
+    TValueAggregationAgentTestPeer::FinishIdleCleanup(agent);
+    ASSERT_TRUE(released.expired());
 
-        auto group = root->FindSubgroup("module_id", "test");
-        auto sum = group->FindCounter("Aggregation/SUM/Value");
-        ASSERT_TRUE(sum);
-        EXPECT_EQ(sum->Val(), 0);
-    }
+    agent.ResendStatus();
+    auto group = root->FindSubgroup("module_id", "test");
+    ExpectGaugeValue(group, "Aggregation/SUM/Value", 0);
 }
 
 TEST(TLazyValueTest, RegistersOnFirstSet) {
@@ -96,9 +108,10 @@ TEST(TLazyValueTest, RegistersOnFirstSet) {
     TCommonCountersOwner owner("test", root);
     auto value = owner.GetLazyValue("Max");
     auto group = root->FindSubgroup("module_id", "test");
+    ASSERT_TRUE(group);
     EXPECT_FALSE(group->FindCounter("Value/Max"));
     value->Set(3);
-    EXPECT_EQ(group->FindCounter("Value/Max")->Val(), 3);
+    ExpectGaugeValue(group, "Value/Max", 3);
 }
 
 } // namespace NKikimr::NColumnShard

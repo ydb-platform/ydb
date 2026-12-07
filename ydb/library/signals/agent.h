@@ -24,6 +24,8 @@ public:
 // The SUM/MIN/MAX signals are registered on the first status after a client was written,
 // so an aggregation nobody writes is not exported.
 class TValueAggregationAgent: TNonCopyable {
+    friend class TValueAggregationAgentTestPeer;
+
 private:
     const std::shared_ptr<TLazyValue> ValueSignalSum;
     const std::shared_ptr<TLazyValue> ValueSignalMin;
@@ -32,6 +34,7 @@ private:
     mutable std::list<std::shared_ptr<TValueAggregationClient>> Values;
     TMutex Mutex;
 
+    void DropReleasedClients() const;
     bool CalcAggregationsAndClean(i64& sum, i64& minValue, i64& maxValue) const;
     std::optional<TSignalAggregations> GetAggregations() const;
 

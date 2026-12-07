@@ -56,10 +56,14 @@ std::optional<NKikimr::NColumnShard::TSignalAggregations> TValueAggregationAgent
     return TSignalAggregations(sum, min, max);
 }
 
+void TValueAggregationAgent::DropReleasedClients() const {
+    Values.remove_if([](const auto& client) { return client.use_count() == 1; });
+}
+
 void TValueAggregationAgent::ResendStatus() const {
     TGuard<TMutex> g(Mutex);
     if (!Written->load(std::memory_order_acquire)) {
-        Values.remove_if([](const auto& client) { return client.use_count() == 1; });
+        DropReleasedClients();
         return;
     }
     std::optional<TSignalAggregations> aggr = GetAggregations();

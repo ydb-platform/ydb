@@ -466,6 +466,12 @@ private:
             }
         }
 
+        // Exclusive borders or an inverted interval leave the start after the end;
+        // iterating from there would run past the snapshot.
+        if (startIt > endIt) {
+            startIt = endIt;
+        }
+
         const ui64 batchLimit = std::min(16_MB, static_cast<ui64>(ev->Get()->Record.GetFreeSpace()));
 
         bool firstRecordSent = false;

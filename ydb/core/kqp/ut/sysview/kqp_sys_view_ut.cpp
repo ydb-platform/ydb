@@ -5,6 +5,9 @@
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/json/writer/json.h>
 
+#include <map>
+#include <optional>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 #include <util/system/getpid.h>
@@ -1588,6 +1591,251 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
         UNIT_ASSERT_VALUES_EQUAL_C(result.Status, Ydb::StatusIds::UNAVAILABLE, result.Issues.ToString());
         UNIT_ASSERT_STRING_CONTAINS(result.Issues.ToString(), "Failed to read compile cache from all nodes");
         UNIT_ASSERT_VALUES_EQUAL(deliveredWarnings, warningsBefore);
+    }
+
+    Y_UNIT_TEST(CompileCacheQueriesCompositeKeyRanges) {
+        // The key is (NodeId, QueryId). A border that carries QueryId must keep
+        // the boundary node and bound QueryId on that node only; inner nodes
+        // are listed completely.
+        NKikimrConfig::TFeatureFlags featureFlags;
+        featureFlags.SetEnableCompileCacheView(true);
+        TKikimrRunner kikimr(TKikimrSettings()
+            .SetNodeCount(3)
+            .SetWithSampleTables(false)
+            .SetUseRealThreads(false)
+            .SetFeatureFlags(featureFlags));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        const TString probe = "composite_range_probe";
+
+        // Fill every node's cache deterministically, bypassing SDK session balancing.
+        for (ui32 nodeIndex = 0; nodeIndex < 3; ++nodeIndex) {
+            for (ui32 i = 0; i < 4; ++i) {
+                auto edge = runtime.AllocateEdgeActor(nodeIndex);
+                auto event = std::make_unique<TEvKqp::TEvQueryRequest>();
+                auto& request = *event->Record.MutableRequest();
+                request.SetDatabase("/Root");
+                request.SetQuery(TStringBuilder() << "SELECT " << i << " AS " << probe);
+                request.SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
+                request.SetType(NKikimrKqp::QUERY_TYPE_SQL_DML);
+                request.SetSyntax(Ydb::Query::SYNTAX_YQL_V1);
+                request.MutableQueryCachePolicy()->set_keep_in_cache(true);
+                request.MutableTxControl()->mutable_begin_tx()->mutable_serializable_read_write();
+                request.MutableTxControl()->set_commit_tx(true);
+                runtime.Send(new IEventHandle(MakeKqpProxyID(runtime.GetNodeId(nodeIndex)), edge,
+                    event.release()), nodeIndex);
+                auto response = runtime.GrabEdgeEvent<TEvKqp::TEvQueryResponse>(edge, TDuration::Seconds(10));
+                UNIT_ASSERT(response);
+                UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->Record.GetYdbStatus(), Ydb::StatusIds::SUCCESS,
+                    response->Get()->Record.GetResponse().DebugString());
+            }
+        }
+
+        struct TRequestedRange {
+            ui32 NodeId = 0;
+            std::optional<std::pair<TString, bool>> Start;
+            std::optional<std::pair<TString, bool>> End;
+        };
+        TVector<TRequestedRange> requested;
+        const auto requestObserver = runtime.AddObserver<IEventHandle>(
+            [&](IEventHandle::TPtr& ev) {
+                if (ev->Type != TEvKqp::TEvListQueryCacheQueriesRequest::EventType || !ev->HasEvent()) {
+                    return;
+                }
+                const auto& record = ev->Get<TEvKqp::TEvListQueryCacheQueriesRequest>()->Record;
+                TRequestedRange range;
+                range.NodeId = ev->Cookie;
+                if (record.HasQueryIdStart()) {
+                    range.Start = std::make_pair(record.GetQueryIdStart(), record.GetQueryIdStartInclusive());
+                }
+                if (record.HasQueryIdEnd()) {
+                    range.End = std::make_pair(record.GetQueryIdEnd(), record.GetQueryIdEndInclusive());
+                }
+                requested.push_back(std::move(range));
+            });
+
+        auto client = kikimr.GetTableClient();
+        auto session = kikimr.RunCall([&] {
+            return client.CreateSession().GetValueSync();
+        });
+        UNIT_ASSERT_C(session.IsSuccess(), session.GetIssues().ToString());
+
+        using TKey = std::pair<ui32, TString>;
+        auto select = [&](const TString& predicate) {
+            requested.clear();
+            auto result = kikimr.RunCall([&] {
+                return session.GetSession().ExecuteDataQuery(
+                    TStringBuilder() << "SELECT NodeId, QueryId, Query FROM `/Root/.sys/compile_cache_queries`"
+                        << (predicate.empty() ? TString() : TString(" WHERE ") + predicate),
+                    TTxControl::BeginTx().CommitTx()).GetValueSync();
+            });
+            UNIT_ASSERT_C(result.IsSuccess(), predicate << ": " << result.GetIssues().ToString());
+            std::set<TKey> keys;
+            TResultSetParser parser(result.GetResultSet(0));
+            while (parser.TryNextRow()) {
+                if (parser.ColumnParser("Query").GetOptionalUtf8().value_or("").find(probe) == std::string::npos) {
+                    continue;
+                }
+                keys.emplace(parser.ColumnParser("NodeId").GetOptionalUint32().value(),
+                    TString(parser.ColumnParser("QueryId").GetOptionalUtf8().value()));
+            }
+            return keys;
+        };
+
+        const auto all = select("");
+        UNIT_ASSERT_VALUES_EQUAL(all.size(), 12u);
+        std::map<ui32, TVector<TString>> byNode;
+        for (const auto& [nodeId, queryId] : all) {
+            byNode[nodeId].push_back(queryId);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(byNode.size(), 3u);
+        TVector<ui32> nodes;
+        for (const auto& [nodeId, queryIds] : byNode) {
+            UNIT_ASSERT_VALUES_EQUAL(queryIds.size(), 4u);
+            nodes.push_back(nodeId);
+        }
+        const ui32 lo = nodes[0], mid = nodes[1], hi = nodes[2];
+        const TString& midQ = byNode[mid][1];
+        const TString& loQ = byNode[lo][2];
+        const TString& hiQ = byNode[hi][1];
+
+        auto expect = [&](const TString& predicate, std::function<bool(const TKey&)> matches) {
+            std::set<TKey> expected;
+            for (const auto& key : all) {
+                if (matches(key)) {
+                    expected.insert(key);
+                }
+            }
+            const auto actual = select(predicate);
+            TStringBuilder log;
+            for (const auto& range : requested) {
+                log << " node=" << range.NodeId
+                    << " start=" << (range.Start ? range.Start->first + (range.Start->second ? "[" : "(") : TString("-"))
+                    << " end=" << (range.End ? range.End->first + (range.End->second ? "]" : ")") : TString("-"));
+            }
+            UNIT_ASSERT_C(actual == expected, predicate << ": expected " << expected.size()
+                << " rows, got " << actual.size() << "; requests:" << log);
+            Cerr << "composite range " << predicate << ":" << log << Endl;
+        };
+
+        auto requestedNodes = [&] {
+            std::set<ui32> result;
+            for (const auto& range : requested) {
+                result.insert(range.NodeId);
+            }
+            return result;
+        };
+
+        // Exclusive QueryId border on the boundary node: the node must be queried
+        // with the QueryId bound instead of being dropped.
+        expect(TStringBuilder() << "NodeId = " << mid << " AND QueryId > '" << midQ << "'",
+            [&](const TKey& key) { return key.first == mid && key.second > midQ; });
+        UNIT_ASSERT_C(requestedNodes() == std::set<ui32>{mid}, "unexpected nodes requested");
+        UNIT_ASSERT(requested[0].Start);
+        UNIT_ASSERT_VALUES_EQUAL(requested[0].Start->first, midQ);
+        UNIT_ASSERT(!requested[0].Start->second);
+        UNIT_ASSERT(!requested[0].End);
+
+        expect(TStringBuilder() << "NodeId = " << mid << " AND QueryId < '" << midQ << "'",
+            [&](const TKey& key) { return key.first == mid && key.second < midQ; });
+        UNIT_ASSERT_C(requestedNodes() == std::set<ui32>{mid}, "unexpected nodes requested");
+        UNIT_ASSERT(!requested[0].Start);
+        UNIT_ASSERT(requested[0].End);
+        UNIT_ASSERT_VALUES_EQUAL(requested[0].End->first, midQ);
+        UNIT_ASSERT(!requested[0].End->second);
+
+        expect(TStringBuilder() << "NodeId = " << mid << " AND QueryId >= '" << midQ << "'",
+            [&](const TKey& key) { return key.first == mid && key.second >= midQ; });
+        expect(TStringBuilder() << "NodeId = " << mid << " AND QueryId <= '" << midQ << "'",
+            [&](const TKey& key) { return key.first == mid && key.second <= midQ; });
+        expect(TStringBuilder() << "NodeId = " << mid << " AND QueryId = '" << midQ << "'",
+            [&](const TKey& key) { return key.first == mid && key.second == midQ; });
+
+        // NodeId-only borders keep the old whole-node semantics.
+        expect(TStringBuilder() << "NodeId > " << mid,
+            [&](const TKey& key) { return key.first > mid; });
+        UNIT_ASSERT_C(requestedNodes() == std::set<ui32>{hi}, "unexpected nodes requested");
+        expect(TStringBuilder() << "NodeId >= " << mid,
+            [&](const TKey& key) { return key.first >= mid; });
+        expect(TStringBuilder() << "NodeId < " << mid,
+            [&](const TKey& key) { return key.first < mid; });
+        UNIT_ASSERT_C(requestedNodes() == std::set<ui32>{lo}, "unexpected nodes requested");
+        expect(TStringBuilder() << "NodeId <= " << mid,
+            [&](const TKey& key) { return key.first <= mid; });
+
+        // Borders on different nodes: the inner node gets no QueryId bounds.
+        expect(TStringBuilder() << "(NodeId, QueryId) > (" << lo << "u, '" << loQ << "')"
+                << " AND (NodeId, QueryId) < (" << hi << "u, '" << hiQ << "')",
+            [&](const TKey& key) {
+                return std::make_pair(key.first, key.second) > std::make_pair(lo, loQ)
+                    && std::make_pair(key.first, key.second) < std::make_pair(hi, hiQ);
+            });
+        expect(TStringBuilder() << "(NodeId, QueryId) >= (" << lo << "u, '" << loQ << "')"
+                << " AND (NodeId, QueryId) <= (" << hi << "u, '" << hiQ << "')",
+            [&](const TKey& key) {
+                return std::make_pair(key.first, key.second) >= std::make_pair(lo, loQ)
+                    && std::make_pair(key.first, key.second) <= std::make_pair(hi, hiQ);
+            });
+
+        // Empty QueryId interval on one node must not crash the compile service.
+        expect(TStringBuilder() << "NodeId = " << mid << " AND QueryId > '" << midQ << "' AND QueryId < '" << midQ << "'",
+            [&](const TKey&) { return false; });
+        expect(TStringBuilder() << "NodeId = " << mid << " AND QueryId > 'z' AND QueryId < 'a'",
+            [&](const TKey&) { return false; });
+    }
+
+    Y_UNIT_TEST(CompileCacheListQueriesEmptyRange) {
+        // An inverted or exclusive-on-both-sides QueryId interval must produce an
+        // empty, finished response instead of iterating past the snapshot.
+        auto serverSettings = TKikimrSettings().SetKqpSettings({ NKikimrKqp::TKqpSetting() });
+        TKikimrRunner kikimr(serverSettings);
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        runtime.GetAppData().FeatureFlags.SetEnableCompileCacheView(true);
+
+        auto tableClient = kikimr.GetTableClient();
+        auto session = tableClient.CreateSession().GetValueSync().GetSession();
+        for (ui32 i = 0; i < 3; ++i) {
+            auto result = session.ExecuteDataQuery(TStringBuilder() << "SELECT " << i << " AS empty_range_probe",
+                TTxControl::BeginTx().CommitTx(), TExecDataQuerySettings().KeepInQueryCache(true)).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        }
+
+        auto edge = runtime.AllocateEdgeActor(0);
+        auto compileServiceId = MakeKqpCompileServiceID(runtime.GetNodeId(0));
+        auto list = [&](const TString& start, bool startInclusive, const TString& end, bool endInclusive) {
+            auto req = std::make_unique<TEvKqp::TEvListQueryCacheQueriesRequest>();
+            req->Record.SetTenantName("/Root");
+            req->Record.SetFreeSpace(1024 * 1024);
+            if (!start.empty()) {
+                req->Record.SetQueryIdStart(start);
+                req->Record.SetQueryIdStartInclusive(startInclusive);
+            }
+            if (!end.empty()) {
+                req->Record.SetQueryIdEnd(end);
+                req->Record.SetQueryIdEndInclusive(endInclusive);
+            }
+            runtime.Send(new IEventHandle(compileServiceId, edge, req.release()), 0);
+            auto response = runtime.GrabEdgeEvent<TEvKqp::TEvListQueryCacheQueriesResponse>(edge, TDuration::Seconds(5));
+            UNIT_ASSERT(response);
+            UNIT_ASSERT(!response->Get()->Record.HasStatus() || response->Get()->Record.GetStatus() == Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT(response->Get()->Record.GetFinished());
+            TVector<TString> uids;
+            for (const auto& entry : response->Get()->Record.GetCacheCacheQueries()) {
+                uids.push_back(entry.GetQueryId());
+            }
+            std::sort(uids.begin(), uids.end());
+            return uids;
+        };
+
+        const auto uids = list("", false, "", false);
+        UNIT_ASSERT_C(uids.size() >= 3, uids.size());
+        const TString& first = uids.front();
+        const TString& last = uids.back();
+
+        UNIT_ASSERT(list(first, true, last, true) == uids);
+        UNIT_ASSERT_VALUES_EQUAL(list(first, false, first, false).size(), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(list(last, false, first, false).size(), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(list(last, true, first, true).size(), 0u);
+        UNIT_ASSERT(list(first, true, first, true) == TVector<TString>{first});
     }
 
     Y_UNIT_TEST_TWIN(CompileCacheBasic, EnableCompileCacheView) {

@@ -59,7 +59,8 @@ size_t GetReadMessageCount(const Ydb::Topic::StreamReadMessage_ReadResponse_Mess
 inline void CountDeliveredMessages(const TReadSessionEvent::TDataReceivedEvent& event) {
     const auto& partitionStream = static_cast<const TPartitionStreamImpl<false>&>(*event.GetPartitionSession());
     const auto& metricsTopic = partitionStream.GetMetricsTopic();
-    if (!metricsTopic) {
+    // A handler can receive an event whose data decompressed to nothing; its accessors abort.
+    if (!metricsTopic || !event.GetMessagesCount()) {
         return;
     }
 

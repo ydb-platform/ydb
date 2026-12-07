@@ -2,6 +2,7 @@
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/executor.h>
+#include <ydb/public/sdk/cpp/src/client/topic/impl/read_session_impl.ipp>
 #include <ydb/public/sdk/cpp/src/client/topic/impl/reader_metrics.h>
 #include <ydb/public/sdk/cpp/src/library/grpc/client/grpc_client_low.h>
 
@@ -336,6 +337,26 @@ Y_UNIT_TEST_SUITE(ReaderMetrics) {
         UNIT_ASSERT(counter);
         UNIT_ASSERT_VALUES_EQUAL(counter->Get(), 5);
         UNIT_ASSERT_VALUES_EQUAL(counter->AddCalls(), 1u);
+    }
+
+    Y_UNIT_TEST(CountDeliveredMessagesSkipsEmptyEvent) {
+        TReadSessionSettings settings;
+        auto events = std::make_shared<TReadSessionEventsQueue<false>>(settings);
+        auto context = MakeWithCallbackContext<TSingleClusterReadSessionImpl<false>>(
+            settings, "", "read-session", "", TLog{}, nullptr, events, nullptr, 1, 1);
+        auto partition = MakeIntrusive<TPartitionStreamImpl<false>>(
+            ui64{1}, UnitTopic, "read-session", 0, 1, 0, std::nullopt, context);
+
+        auto registry = std::make_shared<TFakeMetricRegistry>();
+        TReaderMetrics metrics(registry, {});
+        partition->SetMetricsTopic(metrics.GetTopic(UnitTopic));
+
+        // Empty messages and compressed-messages vectors: the data decompressed to nothing.
+        TReadSessionEvent::TDataReceivedEvent event({}, {}, partition);
+        CountDeliveredMessages(event);
+        metrics.Export();
+
+        UNIT_ASSERT(!registry->GetCounter(DeliveredMessagesMetric, UnitTopicLabels));
     }
 
     Y_UNIT_TEST(CountsReadAndCommittedMessages) {

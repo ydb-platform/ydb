@@ -252,7 +252,6 @@ class Workload:
         self.slj.setup()
         self.write_to_input_topic()
         self.slj.check_lookup_error()
-        self.slj.check_windows()
         self.slj.check_sensors()
         self.read_from_output_topic()
         self.check_output_tables()

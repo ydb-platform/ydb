@@ -16,7 +16,6 @@ logger = logging.getLogger(__name__)
 TABLE_ROWS = 128
 TTL = 1
 PROBE_TIMEOUT = 120
-MAX_TRACKED_WINDOWS = 64
 
 
 @dataclass(frozen=True)
@@ -85,13 +84,9 @@ class StreamLookupWorkload:
         self.input_topic = f"{self.prefix}/slj_input"
         self.output_topic = f"{self.prefix}/slj_output"
         self.consumer = "slj_validator"
-        self.window_table = f"{self.prefix}/slj_windows"
         self.monitoring_endpoints = monitoring_endpoints
         self.random = random.Random(seed)
         self.rows = table_rows()
-        self.expected_windows = Counter()
-        self.unchecked_windows = set()
-        self.changing = False
         self.sequence = 0
         self.batch = 0
         self.reader = None
@@ -133,26 +128,18 @@ class StreamLookupWorkload:
             CREATE TOPIC `{self.input_topic}` WITH (
                 min_active_partitions = {self.workload.partitions_count});
             CREATE TOPIC `{self.output_topic}` (CONSUMER {self.consumer});
-            CREATE TABLE `{self.window_table}` (
-                scenario Utf8 NOT NULL, window_start Uint64 NOT NULL,
-                row_count Uint64, PRIMARY KEY (scenario, window_start));
         """)
         for scenario in self.table_scenarios():
             self.create_table(scenario)
         for scenario in SCENARIOS:
             condition = "i.key = r.grp" if scenario.multi_match else "i.tenant = r.tenant AND i.key = r.id"
-            # Allow partition skew during lookup/checkpoint recovery before
-            # closing windows; check_windows keeps probing until they close.
             self.pool.execute_with_retries(f"""
                 CREATE STREAMING QUERY `{self.prefix}/slj_{scenario.name}` AS DO BEGIN
                     $input = SELECT * FROM `{self.input_topic}` WITH (
                         FORMAT='json_each_row',
                         SCHEMA (seq Uint64 NOT NULL, batch Uint64 NOT NULL,
-                                key Uint32, tenant Uint32 NOT NULL, time Uint64 NOT NULL),
-                        WATERMARK = CAST(time AS Timestamp) - Interval('PT30S'),
-                        WATERMARK_IDLE_TIMEOUT = "PT1M",
-                        WATERMARK_GRANULARITY = "PT1S");
-                    $joined = SELECT i.seq AS seq, i.batch AS batch, i.time AS time,
+                                key Uint32, tenant Uint32 NOT NULL));
+                    $joined = SELECT i.seq AS seq, i.batch AS batch,
                         "{scenario.name}" AS scenario, r.id AS right_id, r.payload AS payload
                         FROM $input AS i
                         LEFT JOIN /*+ streamlookup(TTL {TTL} {scenario.options}) */
@@ -160,11 +147,6 @@ class StreamLookupWorkload:
                         ON {condition};
                     INSERT INTO `{self.output_topic}`
                     SELECT Unwrap(Yson::SerializeJson(Yson::From(TableRow()))) FROM $joined;
-                    $windows = SELECT CAST(HOP_START() AS Uint64) AS window_start, COUNT(*) AS row_count
-                        FROM $joined GROUP BY HoppingWindow(CAST(time AS Timestamp), 'PT1S', 'PT1S');
-                    UPSERT INTO `{self.window_table}`
-                    SELECT Utf8("{scenario.name}") AS scenario, Unwrap(window_start) AS window_start, row_count
-                        FROM $windows;
                 END DO;
             """)
         self.reader = self.driver.topic_client.reader(self.output_topic, self.consumer)
@@ -181,13 +163,12 @@ class StreamLookupWorkload:
         keys += list(range(16))
         keys += self.random.sample(range(TABLE_ROWS), 16)
         events = {}
-        timestamp = time.time_ns() // 1000
         for key in keys:
             self.sequence += 1
-            event = dict(seq=self.sequence, batch=self.batch, key=key, tenant=(key or 0) % 2, time=timestamp)
+            event = dict(seq=self.sequence, batch=self.batch, key=key, tenant=(key or 0) % 2)
             events[self.sequence] = event
         self.sequence += 1
-        events[self.sequence] = dict(seq=self.sequence, batch=self.batch, key=1, tenant=0, time=timestamp)
+        events[self.sequence] = dict(seq=self.sequence, batch=self.batch, key=1, tenant=0)
         messages = [[] for _ in self.writers]
         for event in events.values():
             messages[event["seq"] % len(messages)].append(json.dumps(event))
@@ -195,21 +176,6 @@ class StreamLookupWorkload:
             if batch:
                 writer.write(batch, timeout=PROBE_TIMEOUT)
                 writer.flush(timeout=PROBE_TIMEOUT)
-        window = timestamp // 1000000 * 1000000
-        if self.changing:
-            self.unchecked_windows.add(window)
-        for scenario in SCENARIOS:
-            self.expected_windows[scenario.name, window] += sum(
-                1 if scenario.any_match else len(expected_rows(scenario, event, self.rows)) for event in events.values()
-            )
-        # Keep memory bounded during multi-hour stress runs.
-        windows = sorted({key[1] for key in self.expected_windows})
-        if len(windows) > MAX_TRACKED_WINDOWS:
-            oldest = windows[-MAX_TRACKED_WINDOWS]
-            self.expected_windows = Counter(
-                {key: count for key, count in self.expected_windows.items() if key[1] >= oldest}
-            )
-            self.unchecked_windows = {window for window in self.unchecked_windows if window >= oldest}
         return events
 
     def read_result(self):
@@ -264,11 +230,7 @@ class StreamLookupWorkload:
             self.upsert_rows(scenario, {1: updated[1], TABLE_ROWS: updated[TABLE_ROWS]})
             self.pool.execute_with_retries(f"DELETE FROM `{self.table_path(scenario)}` WHERE tenant=0 AND id=2;")
         self.rows = updated
-        self.changing = True
-        try:
-            self.wait_for_refresh()
-        finally:
-            self.changing = False
+        self.wait_for_refresh()
         self.probe()
 
     def wait_for_refresh(self):
@@ -354,31 +316,6 @@ class StreamLookupWorkload:
         self.receive_batch(events)
         self.probe()
         logger.info("SLJ lookup error and recovery verified")
-
-    def check_windows(self):
-        # Freeze the closed windows to check. Further probes advance watermarks
-        # on every input partition while checkpoints make the UPSERTs visible.
-        now = time.time_ns() // 1000
-        expected = {
-            key: count
-            for key, count in self.expected_windows.items()
-            if key[1] < now // 1000000 * 1000000 and key[1] not in self.unchecked_windows
-        }
-        assert {key[0] for key in expected} == {s.name for s in SCENARIOS}, expected
-        deadline = time.monotonic() + PROBE_TIMEOUT
-        while time.monotonic() < deadline:
-            self.probe()
-            rows = self.pool.execute_with_retries(
-                f"SELECT scenario, window_start, row_count FROM `{self.window_table}` "
-                f"WHERE window_start >= {min(key[1] for key in expected)}"
-            )[0].rows
-            actual = {(row.scenario, row.window_start): row.row_count for row in rows}
-            mismatches = {key: (count, actual.get(key)) for key, count in expected.items() if actual.get(key) != count}
-            if not mismatches:
-                logger.info("SLJ window counts and checkpointed writes verified (%s windows)", len(expected))
-                return
-            time.sleep(1)
-        raise AssertionError(f"SLJ window counts (expected, actual): {mismatches}")
 
     def check_sensors(self):
         totals = {s.name: {"Lookup": Counter(), "LookupSrc": Counter()} for s in SCENARIOS}

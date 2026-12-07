@@ -27,6 +27,7 @@ public:
     };
 
     using TCheckerFactory = std::function<IActor*(ui32)>;
+    using TLocationProvider = TNode::TLocationProvider;
 
 private:
     const ui32 NumNodes;
@@ -48,7 +49,8 @@ public:
                    TCheckerFactory checkerFactory = {}, TDuration deadPeerTimeout = TDuration::Seconds(2), ui32 inflight = TNode::DefaultInflight(),
                    std::function<void(ui32, NActors::TInterconnectSettings&)> settingsCustomizer = {},
                    TNode::TLogBackendFactory logBackendFactory = {}, ui32 numThreads = 1,
-                   TVector<ui32> interconnectSessionPoolIds = {0})
+                   TVector<ui32> interconnectSessionPoolIds = {0},
+                   TLocationProvider locationProvider = {})
         : NumNodes(numNodes)
         , DeadPeerTimeout(deadPeerTimeout)
         , Counters(new NMonitoring::TDynamicCounters)
@@ -92,7 +94,8 @@ public:
                 !(flags & DISABLE_RDMA),
                 settingsCustomizer,
                 LogBackendFactory,
-                interconnectSessionPoolIds));
+                interconnectSessionPoolIds,
+                locationProvider));
         }
     }
 

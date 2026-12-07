@@ -1,20 +1,31 @@
 // Interconnect end-to-end benchmark: drives sustained request/response traffic between two in-process
 // nodes over a real loopback TCP connection and reports throughput, round-trip latency, CPU cost and --
-// for session v2 -- the io_uring engine's internal breakdown.
+// for session v2 -- the io_uring engine's internal breakdown and, with compression, wire savings.
 //
 // Both endpoints live in this process and the traffic goes through the local kernel TCP stack, so the
 // absolute MB/s figure can be limited by something entirely unrelated to the interconnect code. The CPU
 // cost per byte/message and the v2 engine phase breakdown are the numbers that actually move when the
 // data plane changes.
+//
+// The run has two phases. First a small request/reply probe runs alone (the latency an idle session gives
+// a small request), then bulk load actors start and the probe keeps running next to them (the latency a
+// small request gets behind a bulk transfer). Payloads are slices of a pre-generated pool, either
+// repetitive text-like records or random bytes, so compression can be compared on both.
 
-#include <ydb/library/actors/interconnect/load.h>
 #include <ydb/library/actors/interconnect/uring_context.h>
 #include <ydb/library/actors/interconnect/ut/lib/ic_test_cluster.h>
 
+#include <ydb/library/actors/core/actor_bootstrapped.h>
+#include <ydb/library/actors/core/event_pb.h>
+#include <ydb/library/actors/core/events.h>
+#include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/core/log.h>
+#include <ydb/library/actors/interconnect/ut/lib/test_events.h>
 #include <ydb/library/actors/util/affinity.h>
 #include <ydb/library/actors/util/cpu_topology.h>
 #include <ydb/library/actors/util/cpumask.h>
+#include <ydb/library/actors/util/rc_buf.h>
+#include <ydb/library/actors/util/rope.h>
 
 #include <library/cpp/getopt/small/last_getopt.h>
 #include <library/cpp/monlib/dynamic_counters/counters.h>
@@ -24,11 +35,16 @@
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 #include <util/generic/vector.h>
+#include <util/random/random.h>
 #include <util/stream/output.h>
+#include <util/string/builder.h>
+#include <util/string/cast.h>
 #include <util/string/printf.h>
 #include <util/system/rusage.h>
 
-#include <condition_variable>
+#include <atomic>
+#include <chrono>
+#include <cstring>
 #include <inttypes.h>
 #include <mutex>
 #include <optional>
@@ -40,6 +56,45 @@ namespace {
     constexpr ui32 ClientNode = 1;
     constexpr ui32 ServerNode = 2;
     constexpr ui32 NumNodes = 2;
+
+    // The probe has a channel of its own; bulk load uses channels 1..N.
+    constexpr ui16 ProbeChannel = 0;
+
+    // Round trips of a small request are tens of microseconds; the monotonic clock of the actor system is
+    // far too coarse for them.
+    using TClock = std::chrono::steady_clock;
+
+    ui64 NanoSecondsBetween(TClock::time_point from, TClock::time_point to) {
+        return static_cast<ui64>(std::chrono::duration_cast<std::chrono::nanoseconds>(to - from).count());
+    }
+
+    enum class ECompression {
+        Off,
+        Main,
+        MainXdc,
+    };
+
+    enum class EPayloadKind {
+        Repetitive,
+        Incompressible,
+    };
+
+    const char *CompressionName(ECompression compression) {
+        switch (compression) {
+            case ECompression::Off: return "off";
+            case ECompression::Main: return "main";
+            case ECompression::MainXdc: return "main+xdc";
+        }
+        Y_ABORT("unexpected compression mode");
+    }
+
+    const char *PayloadKindName(EPayloadKind kind) {
+        switch (kind) {
+            case EPayloadKind::Repetitive: return "repetitive";
+            case EPayloadKind::Incompressible: return "incompressible";
+        }
+        Y_ABORT("unexpected payload kind");
+    }
 
     struct TConfig {
         bool UseV2 = true;
@@ -56,6 +111,12 @@ namespace {
         bool ProtobufPayload = true;
         bool EnableRdma = false;
         bool Verbose = false;
+        EPayloadKind PayloadKind = EPayloadKind::Repetitive;
+
+        // Small request/reply probe: one request in flight, the next one ProbeInterval after the reply.
+        ui32 ProbeSize = 64;
+        TDuration ProbeInterval = TDuration::MilliSeconds(1);
+        TDuration IdleDuration = TDuration::Seconds(5); // probe-only phase before the bulk load; zero skips it
 
         // CPU pinning. Applied to the whole process before any actor/uring threads are started so they
         // inherit the mask and first-touch allocations stay on the chosen NUMA node. Empty = no pinning.
@@ -76,6 +137,9 @@ namespace {
         bool SqPoll = true;
         bool Checksum = false;
         bool Preserialize = false;
+        ECompression Compression = ECompression::Off;
+        i32 CompressionLevel = 1;
+        ui32 CompressionMinSavingsPerMille = 125;
     };
 
     TConfig ParseOptions(int argc, char** argv) {
@@ -88,10 +152,10 @@ namespace {
 
         opts.AddLongOption("v1", "use interconnect session v1 instead of v2")
             .NoArgument().SetFlag(&useV1);
-        opts.AddLongOption("duration", "total run time, including warm-up")
+        opts.AddLongOption("duration", "bulk phase run time, including warm-up")
             .RequiredArgument("TIME").DefaultValue("30s")
             .Handler1T<TString>([&](const TString& s) { cfg.Duration = TDuration::Parse(s); });
-        opts.AddLongOption("warmup", "initial period excluded from the reported statistics")
+        opts.AddLongOption("warmup", "initial period of the bulk phase excluded from the reported statistics")
             .RequiredArgument("TIME").DefaultValue("5s")
             .Handler1T<TString>([&](const TString& s) { cfg.Warmup = TDuration::Parse(s); });
         opts.AddLongOption("payload-min", "minimum message payload size, bytes")
@@ -101,11 +165,23 @@ namespace {
         opts.AddLongOption("payload", "shorthand setting both payload-min and payload-max")
             .RequiredArgument("NUM")
             .Handler1T<ui32>([&](ui32 v) { cfg.PayloadMin = cfg.PayloadMax = v; });
+        opts.AddLongOption("payload-kind", "payload content: repetitive (text-like records) or incompressible "
+                "(random bytes)")
+            .RequiredArgument("KIND").DefaultValue("repetitive")
+            .Handler1T<TString>([&](const TString& s) {
+                if (s == "repetitive") {
+                    cfg.PayloadKind = EPayloadKind::Repetitive;
+                } else if (s == "incompressible") {
+                    cfg.PayloadKind = EPayloadKind::Incompressible;
+                } else {
+                    ythrow yexception() << "--payload-kind must be repetitive or incompressible";
+                }
+            });
         opts.AddLongOption("in-fly", "in-flight messages per load actor")
             .RequiredArgument("NUM").StoreResult(&cfg.InFly).DefaultValue(cfg.InFly);
         opts.AddLongOption("channels", "number of distinct interconnect channels to spread load over")
             .RequiredArgument("NUM").StoreResult(&cfg.NumChannels).DefaultValue(cfg.NumChannels);
-        opts.AddLongOption("load-actors", "number of concurrent load actors on the client node")
+        opts.AddLongOption("load-actors", "number of concurrent load actors on the client node (0: probe only)")
             .RequiredArgument("NUM").StoreResult(&cfg.NumLoadActors).DefaultValue(cfg.NumLoadActors);
         opts.AddLongOption("ic-threads", "executor pool threads per node")
             .RequiredArgument("NUM").StoreResult(&cfg.NumThreads).DefaultValue(cfg.NumThreads);
@@ -121,6 +197,15 @@ namespace {
         opts.AddLongOption("verbose", "let the actor system log to stderr")
             .NoArgument().SetFlag(&cfg.Verbose);
 
+        opts.AddLongOption("probe-size", "small request/reply probe: inline payload size, bytes")
+            .RequiredArgument("NUM").StoreResult(&cfg.ProbeSize).DefaultValue(cfg.ProbeSize);
+        opts.AddLongOption("probe-interval", "small request/reply probe: pause between a reply and the next request")
+            .RequiredArgument("TIME").DefaultValue("1ms")
+            .Handler1T<TString>([&](const TString& s) { cfg.ProbeInterval = TDuration::Parse(s); });
+        opts.AddLongOption("idle-duration", "probe-only phase before the bulk load (0 skips it)")
+            .RequiredArgument("TIME").DefaultValue("5s")
+            .Handler1T<TString>([&](const TString& s) { cfg.IdleDuration = TDuration::Parse(s); });
+
         opts.AddLongOption("uring-shards", "v2: io_uring engine worker threads")
             .RequiredArgument("NUM").StoreResult(&cfg.UringShards).DefaultValue(cfg.UringShards);
         opts.AddLongOption("rings-per-shard", "v2: io_uring rings per worker thread")
@@ -131,6 +216,24 @@ namespace {
             .NoArgument().SetFlag(&cfg.Checksum);
         opts.AddLongOption("preserialize", "v2: serialize events on the session mailbox before the engine sees them")
             .NoArgument().SetFlag(&cfg.Preserialize);
+        opts.AddLongOption("compression", "v2: stream compression, off, main (main stream only) or main+xdc")
+            .RequiredArgument("MODE").DefaultValue("off")
+            .Handler1T<TString>([&](const TString& s) {
+                if (s == "off") {
+                    cfg.Compression = ECompression::Off;
+                } else if (s == "main") {
+                    cfg.Compression = ECompression::Main;
+                } else if (s == "main+xdc") {
+                    cfg.Compression = ECompression::MainXdc;
+                } else {
+                    ythrow yexception() << "--compression must be off, main or main+xdc";
+                }
+            });
+        opts.AddLongOption("compression-level", "v2: ZSTD level of both senders (negative levels are faster)")
+            .RequiredArgument("NUM").StoreResult(&cfg.CompressionLevel).DefaultValue(cfg.CompressionLevel);
+        opts.AddLongOption("min-savings", "v2: minimum wire savings per mille for a block to go compressed")
+            .RequiredArgument("NUM").StoreResult(&cfg.CompressionMinSavingsPerMille)
+            .DefaultValue(cfg.CompressionMinSavingsPerMille);
 
         opts.AddLongOption("pin", "pin the process to NUMA node 0 (or the only node), preferring physical cores. "
                 "Do this before comparing runs on a multi-socket machine.")
@@ -153,12 +256,14 @@ namespace {
         cfg.UseV2 = !useV1;
         cfg.PayloadMax = Max(cfg.PayloadMax, cfg.PayloadMin);
         cfg.NumChannels = Max<ui32>(1, cfg.NumChannels);
-        cfg.NumLoadActors = Max<ui32>(1, cfg.NumLoadActors);
         if (cfg.Warmup >= cfg.Duration) {
             ythrow yexception() << "--warmup must be less than --duration";
         }
         if (!cfg.CpuMask.empty() && cfg.NumaNode) {
             ythrow yexception() << "--cpu-mask and --numa-node are mutually exclusive";
+        }
+        if (!cfg.UseV2 && cfg.Compression != ECompression::Off) {
+            ythrow yexception() << "--compression needs session v2";
         }
         return cfg;
     }
@@ -302,31 +407,234 @@ namespace {
         }
     }
 
-    // Collects one TLoadActorStats per load actor; the callbacks fire on actor-system threads as each
-    // load actor dies at the end of its run.
-    class TStatsSink {
+
+    ////////////////////////////////////////////////////////////////////////////////////////////////////
+    // traffic
+    ////////////////////////////////////////////////////////////////////////////////////////////////////
+
+    // Payloads are slices at random offsets of one pre-generated buffer: generating content per message
+    // would cost more than sending it, and slices far apart in a large pool share nothing a compressor could
+    // exploit across messages.
+    TRcBuf MakePayloadPool(EPayloadKind kind, size_t size) {
+        TString data = TString::Uninitialized(size);
+        char *p = data.Detach();
+        if (kind == EPayloadKind::Repetitive) {
+            // Log-like records: a fixed vocabulary with varying numbers, which compresses well but not
+            // trivially.
+            size_t pos = 0;
+            for (ui64 i = 0; pos < size; ++i) {
+                const TString line = Sprintf("%010" PRIu64 " INFO request id=%" PRIu64 " user=user%03" PRIu64
+                    " status=OK bytes=%" PRIu64 " path=/data/table%" PRIu64 "/shard\n",
+                    i, i * 7919, i % 997, (i * 131) % 65536, i % 64);
+                const size_t n = Min(line.size(), size - pos);
+                memcpy(p + pos, line.data(), n);
+                pos += n;
+            }
+        } else {
+            ui64 state = 0x632BE59BD9B4E019ull;
+            for (size_t i = 0; i < size; i += sizeof(ui64)) {
+                ui64 z = (state += 0x9E3779B97F4A7C15ull);
+                z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+                z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+                z ^= z >> 31;
+                memcpy(p + i, &z, Min(sizeof(z), size - i));
+            }
+        }
+        return TRcBuf(std::move(data));
+    }
+
+    // Round-trip samples tagged with their completion time, so each phase takes only its own window.
+    class TLatencyLog {
     public:
-        void Add(const NInterconnect::TLoadActorStats& stats) {
+        void Add(TClock::time_point sent, TClock::time_point completed) {
             std::lock_guard<std::mutex> guard(Mutex);
-            Stats.push_back(stats);
-            Cond.notify_all();
+            Samples.emplace_back(completed, NanoSecondsBetween(sent, completed));
         }
 
-        bool WaitFor(size_t count, TDuration timeout) {
-            std::unique_lock<std::mutex> guard(Mutex);
-            return Cond.wait_for(guard, std::chrono::microseconds(timeout.MicroSeconds()),
-                [&] { return Stats.size() >= count; });
-        }
-
-        std::vector<NInterconnect::TLoadActorStats> Get() {
+        TVector<ui64> Collect(TClock::time_point begin, TClock::time_point end) {
+            TVector<ui64> result;
             std::lock_guard<std::mutex> guard(Mutex);
-            return Stats;
+            for (const auto& [completed, rttNs] : Samples) {
+                if (begin <= completed && completed < end) {
+                    result.push_back(rttNs);
+                }
+            }
+            Sort(result);
+            return result;
         }
 
     private:
         std::mutex Mutex;
-        std::condition_variable Cond;
-        std::vector<NInterconnect::TLoadActorStats> Stats;
+        TVector<std::pair<TClock::time_point, ui64>> Samples;
+    };
+
+    struct TBulkCounters {
+        std::atomic<ui64> Bytes = 0; // payload bytes of answered requests
+        std::atomic<ui64> Messages = 0;
+        std::atomic<ui64> Dropped = 0;
+    };
+
+    // Lives on the server node: answers every request with a small reply on the same channel.
+    class TSinkActor : public TActor<TSinkActor> {
+    public:
+        TSinkActor()
+            : TActor(&TThis::StateFunc)
+        {}
+
+    private:
+        STRICT_STFUNC(StateFunc,
+            hFunc(TEvTest, Handle)
+            cFunc(TEvents::TSystem::PoisonPill, PassAway)
+        )
+
+        void Handle(TEvTest::TPtr& ev) {
+            // materialize the event like a real consumer would
+            const ui64 seq = ev->Get()->Record.GetSequenceNumber();
+            Send(ev->Sender, new TEvTestResponse(seq), IEventHandle::MakeFlags(ev->GetChannel(), 0), ev->Cookie);
+        }
+    };
+
+    // Keeps InFly requests with pool-slice payloads in flight towards its sink.
+    class TBulkActor : public TActorBootstrapped<TBulkActor> {
+    public:
+        TBulkActor(const TActorId& sink, const TConfig& cfg, ui16 channel, TRcBuf pool, TBulkCounters *counters,
+                TLatencyLog *latency)
+            : Sink(sink)
+            , PayloadMin(cfg.PayloadMin)
+            , PayloadMax(cfg.PayloadMax)
+            , InFlyMax(Max<ui32>(1, cfg.InFly))
+            , RopePayload(cfg.ProtobufPayload)
+            , Channel(channel)
+            , Pool(std::move(pool))
+            , Counters(counters)
+            , Latency(latency)
+        {}
+
+        void Bootstrap() {
+            Become(&TThis::StateFunc);
+            Generate();
+        }
+
+    private:
+        STRICT_STFUNC(StateFunc,
+            hFunc(TEvTestResponse, Handle)
+            hFunc(TEvents::TEvUndelivered, Handle)
+            cFunc(TEvents::TSystem::PoisonPill, PassAway)
+        )
+
+        void Generate() {
+            while (InFly.size() < InFlyMax) {
+                const ui32 size = PayloadMin + RandomNumber<ui32>(PayloadMax - PayloadMin + 1);
+                const ui64 seq = NextSeq++;
+                auto ev = MakeHolder<TEvTest>(seq);
+                if (size) {
+                    const size_t offset = RandomNumber<size_t>(Pool.size() - size + 1);
+                    TRcBuf payload(TRcBuf::Piece, Pool.data() + offset, size, Pool);
+                    if (RopePayload) {
+                        ev->AddPayload(TRope(std::move(payload)));
+                    } else {
+                        ev->Record.SetPayload(TString(payload.data(), payload.size()));
+                    }
+                }
+                InFly.emplace(seq, std::make_pair(TClock::now(), size));
+                Send(Sink, ev.Release(), IEventHandle::MakeFlags(Channel, 0) | IEventHandle::FlagTrackDelivery, seq);
+            }
+        }
+
+        void Handle(TEvTestResponse::TPtr& ev) {
+            const auto it = InFly.find(ev->Cookie);
+            if (it == InFly.end()) {
+                return;
+            }
+            Latency->Add(it->second.first, TClock::now());
+            Counters->Bytes.fetch_add(it->second.second, std::memory_order_relaxed);
+            Counters->Messages.fetch_add(1, std::memory_order_relaxed);
+            InFly.erase(it);
+            Generate();
+        }
+
+        void Handle(TEvents::TEvUndelivered::TPtr& ev) {
+            if (InFly.erase(ev->Cookie)) {
+                Counters->Dropped.fetch_add(1, std::memory_order_relaxed);
+            }
+            Generate();
+        }
+
+        const TActorId Sink;
+        const ui32 PayloadMin;
+        const ui32 PayloadMax;
+        const ui32 InFlyMax;
+        const bool RopePayload;
+        const ui16 Channel;
+        const TRcBuf Pool;
+        TBulkCounters *const Counters;
+        TLatencyLog *const Latency;
+        THashMap<ui64, std::pair<TClock::time_point, ui32>> InFly; // seq -> (sent at, payload size)
+        ui64 NextSeq = 0;
+    };
+
+    // One small request in flight at a time, the next one Interval after the reply.
+    class TProbeActor : public TActorBootstrapped<TProbeActor> {
+    public:
+        TProbeActor(const TActorId& sink, ui32 size, TDuration interval, TRcBuf pool, TLatencyLog *latency,
+                std::atomic<ui64> *replies)
+            : Sink(sink)
+            , Size(size)
+            , Interval(interval)
+            , Pool(std::move(pool))
+            , Latency(latency)
+            , Replies(replies)
+        {}
+
+        void Bootstrap() {
+            Become(&TThis::StateFunc);
+            SendNext();
+        }
+
+    private:
+        STRICT_STFUNC(StateFunc,
+            hFunc(TEvTestResponse, Handle)
+            cFunc(TEvents::TEvUndelivered::EventType, Retry)
+            cFunc(TEvents::TEvWakeup::EventType, SendNext)
+            cFunc(TEvents::TSystem::PoisonPill, PassAway)
+        )
+
+        void SendNext() {
+            auto ev = MakeHolder<TEvTest>(++Seq);
+            if (Size) {
+                const size_t offset = RandomNumber<size_t>(Pool.size() - Size + 1);
+                ev->Record.SetPayload(TString(Pool.data() + offset, Size));
+            }
+            SentAt = TClock::now();
+            Send(Sink, ev.Release(), IEventHandle::MakeFlags(ProbeChannel, 0) | IEventHandle::FlagTrackDelivery,
+                Seq);
+        }
+
+        void Retry() {
+            Schedule(Max(Interval, TDuration::MilliSeconds(10)), new TEvents::TEvWakeup);
+        }
+
+        void Handle(TEvTestResponse::TPtr& ev) {
+            if (ev->Cookie != Seq) {
+                return; // reported undelivered, but delivered after all
+            }
+            Latency->Add(SentAt, TClock::now());
+            Replies->fetch_add(1, std::memory_order_release);
+            if (Interval) {
+                Schedule(Interval, new TEvents::TEvWakeup);
+            } else {
+                SendNext();
+            }
+        }
+
+        const TActorId Sink;
+        const ui32 Size;
+        const TDuration Interval;
+        const TRcBuf Pool;
+        TLatencyLog *const Latency;
+        std::atomic<ui64> *const Replies;
+        ui64 Seq = 0;
+        TClock::time_point SentAt;
     };
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -350,6 +658,13 @@ namespace {
         "ReadUnavail",
         "WriteUnavail",
         "OutOfOrderCameIn",
+        "CompressedBatches",
+        "CompressionMisses",
+        "CompressedXdcBlocks",
+        "XdcCompressionMisses",
+        "CompressedLogicalBytes",
+        "CompressedWireBytes",
+        "RawStages",
     };
 
     // Per-phase worker-thread time, in nanoseconds. Together these account for all of a shard worker's
@@ -361,6 +676,7 @@ namespace {
         "ReceiveCallbackTotalTime",
         "SubmitWaitTotalTime",
         "CompleteWaitTotalTime",
+        "CompressTotalTime",
         "OtherTotalTime",
     };
 
@@ -445,6 +761,79 @@ namespace {
     }
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////
+    // session diagnostics
+    ////////////////////////////////////////////////////////////////////////////////////////////////////
+
+    TString GetSessionPage(TTestICCluster& cluster, ui32 me, ui32 peer) {
+        auto response = cluster.GetSessionDbg(me, peer);
+        if (!response.Wait(TDuration::Seconds(5))) {
+            ythrow yexception() << "timed out reading the session debug page of node " << me << " -> " << peer;
+        }
+        return response.GetValueSync();
+    }
+
+    // Value of the first "<tr><td>name</td><td>value</td>" row of the session page.
+    std::optional<ui64> GetSessionRow(const TString& page, TStringBuf name) {
+        const TString start = TStringBuilder() << "<tr><td>" << name << "</td><td>";
+        const size_t pos = page.find(start);
+        if (pos == TString::npos) {
+            return std::nullopt;
+        }
+        const size_t begin = pos + start.size();
+        const size_t end = page.find('<', begin);
+        ui64 value = 0;
+        if (end == TString::npos || !TryFromString<ui64>(page.substr(begin, end - begin), value)) {
+            return std::nullopt;
+        }
+        return value;
+    }
+
+    // Logical (serializer output) versus wire bytes per socket of one direction of the session, as shown by
+    // the engine; the two are equal for an uncompressed session.
+    struct TWireSnapshot {
+        ui64 MainLogical = 0;
+        ui64 MainWire = 0;
+        ui64 XdcLogical = 0;
+        ui64 XdcWire = 0;
+    };
+
+    std::optional<TWireSnapshot> TakeWireSnapshot(TTestICCluster& cluster, ui32 me, ui32 peer) {
+        const TString page = GetSessionPage(cluster, me, peer);
+        const auto mainLogical = GetSessionRow(page, "MainLogicalSent");
+        const auto mainWire = GetSessionRow(page, "MainWireSent");
+        const auto xdcLogical = GetSessionRow(page, "XdcLogicalSent");
+        const auto xdcWire = GetSessionRow(page, "XdcWireSent");
+        if (!mainLogical || !mainWire || !xdcLogical || !xdcWire) {
+            return std::nullopt;
+        }
+        return TWireSnapshot{*mainLogical, *mainWire, *xdcLogical, *xdcWire};
+    }
+
+    std::optional<TWireSnapshot> Subtract(const std::optional<TWireSnapshot>& end,
+            const std::optional<TWireSnapshot>& begin) {
+        if (!end || !begin) {
+            return std::nullopt;
+        }
+        return TWireSnapshot{
+            end->MainLogical - begin->MainLogical,
+            end->MainWire - begin->MainWire,
+            end->XdcLogical - begin->XdcLogical,
+            end->XdcWire - begin->XdcWire,
+        };
+    }
+
+    // The mode the client's session actually negotiated, from its Params rows.
+    std::optional<ECompression> GetNegotiatedCompression(TTestICCluster& cluster) {
+        const TString page = GetSessionPage(cluster, ClientNode, ServerNode);
+        const auto main = GetSessionRow(page, "Params.UseCompressionZstd");
+        const auto xdc = GetSessionRow(page, "Params.UseXdcCompression");
+        if (!main || !xdc) {
+            return std::nullopt;
+        }
+        return !*main ? ECompression::Off : *xdc ? ECompression::MainXdc : ECompression::Main;
+    }
+
+    ////////////////////////////////////////////////////////////////////////////////////////////////////
     // reporting
     ////////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -460,18 +849,22 @@ namespace {
         return duration.MicroSeconds() / 1e6;
     }
 
-    void ReportConfig(const TConfig& cfg, bool v2Negotiated) {
+    void ReportConfig(const TConfig& cfg, bool v2Negotiated, std::optional<ECompression> compression) {
         Cout << "=== configuration ===" << Endl;
         Line("session:", Sprintf("%s requested, %s negotiated",
             cfg.UseV2 ? "v2" : "v1", v2Negotiated ? "v2" : "v1"));
-        Line("duration:", Sprintf("%.3f s (first %.3f s excluded as warm-up)",
-            Seconds(cfg.Duration), Seconds(cfg.Warmup)));
-        Line("payload:", cfg.PayloadMin == cfg.PayloadMax
-            ? Sprintf("%u bytes, %s", cfg.PayloadMin, cfg.ProtobufPayload ? "separate rope" : "inline in protobuf")
-            : Sprintf("%u..%u bytes, %s", cfg.PayloadMin, cfg.PayloadMax,
-                cfg.ProtobufPayload ? "separate rope" : "inline in protobuf"));
+        Line("duration:", Sprintf("%.3f s probe only, then %.3f s bulk (first %.3f s excluded as warm-up)",
+            Seconds(cfg.IdleDuration), Seconds(cfg.Duration), Seconds(cfg.Warmup)));
+        Line("payload:", Sprintf("%s, %s, %s",
+            cfg.PayloadMin == cfg.PayloadMax
+                ? Sprintf("%u bytes", cfg.PayloadMin).c_str()
+                : Sprintf("%u..%u bytes", cfg.PayloadMin, cfg.PayloadMax).c_str(),
+            PayloadKindName(cfg.PayloadKind),
+            cfg.ProtobufPayload ? "separate rope" : "inline in protobuf"));
         Line("load actors:", Sprintf("%u over %u channel(s), %u in flight each",
             cfg.NumLoadActors, cfg.NumChannels, cfg.InFly));
+        Line("probe:", Sprintf("%u bytes inline, one in flight, %.3f ms between a reply and the next request",
+            cfg.ProbeSize, cfg.ProbeInterval.MicroSeconds() / 1e3));
         Line("executor threads:", Sprintf("%u per node", cfg.NumThreads));
         Line("ic inflight limit:", Sprintf("%u bytes", cfg.Inflight));
         Line("rdma:", cfg.EnableRdma ? "enabled" : "disabled");
@@ -485,61 +878,81 @@ namespace {
             Line("v2 engine:", Sprintf("%u shard(s) x %u ring(s), sqpoll %s, checksum %s, preserialize %s",
                 cfg.UringShards, cfg.RingsPerShard, cfg.SqPoll ? "on" : "off",
                 cfg.Checksum ? "on" : "off", cfg.Preserialize ? "on" : "off"));
+            Line("compression:", Sprintf("%s requested, %s negotiated, level %d, min savings %u per mille",
+                CompressionName(cfg.Compression), compression ? CompressionName(*compression) : "unknown",
+                cfg.CompressionLevel, cfg.CompressionMinSavingsPerMille));
         }
     }
 
-    void ReportTraffic(const std::vector<NInterconnect::TLoadActorStats>& stats, TDuration window) {
-        ui64 bytes = 0;
-        ui64 messages = 0;
-        ui64 dropped = 0;
-        for (const auto& item : stats) {
-            bytes += item.ThroughputBytes;
-            messages += item.ThroughputSamples;
-            dropped += item.NumDropped;
-        }
+    void ReportTraffic(ui64 bytes, ui64 messages, ui64 dropped, TDuration window) {
         const double seconds = Seconds(window);
 
-        Cout << Endl << "=== traffic ===" << Endl;
+        Cout << Endl << "=== bulk traffic ===" << Endl;
         Line("measurement window:", Sprintf("%.3f s", seconds));
-        Line("application bytes:", Sprintf("%" PRIu64 " (request + response, as accounted by the load actors)", bytes));
+        Line("payload bytes:", Sprintf("%" PRIu64 " (requests answered within the window)", bytes));
         Line("throughput:", Sprintf("%.2f MB/s", bytes / seconds / 1e6));
         Line("messages:", Sprintf("%" PRIu64, messages));
         Line("message rate:", Sprintf("%.0f msg/s", messages / seconds));
         Line("dropped:", Sprintf("%" PRIu64, dropped));
     }
 
-    void ReportLatency(const std::vector<NInterconnect::TLoadActorStats>& stats) {
-        Cout << Endl << "=== round-trip latency ===" << Endl;
-
-        // Every load actor reports the same fixed quantile ladder over its own trailing window; report
-        // the worst load actor per quantile, which is the number a user would actually feel.
-        THashMap<int, ui64> worst;
-        TVector<double> quantiles;
-        ui64 samples = 0;
-        for (const auto& item : stats) {
-            samples += item.RttSamples;
-            for (const auto& [quantile, value] : item.LatencyPercentilesUs) {
-                const int key = quantile * 10000;
-                if (!worst.contains(key)) {
-                    quantiles.push_back(quantile);
-                }
-                worst[key] = Max(worst[key], value);
-            }
-        }
-        if (quantiles.empty()) {
-            Line("(no samples)", "");
+    // Exact quantiles over sorted samples (nanoseconds).
+    void ReportRoundTrips(TStringBuf title, const TVector<ui64>& samples) {
+        Line(title, samples.empty() ? TString("(no samples)") : Sprintf("%zu samples", samples.size()));
+        if (samples.empty()) {
             return;
         }
-        Sort(quantiles);
-        Line("samples:", Sprintf("%" PRIu64 " (trailing window per load actor)", samples));
-        for (const double quantile : quantiles) {
-            Line(Sprintf("p%g:", quantile * 100), Sprintf("%" PRIu64 " us", worst[int(quantile * 10000)]));
+        auto quantile = [&](double q) {
+            const size_t index = Min(samples.size() - 1, static_cast<size_t>(q * samples.size()));
+            return samples[index] / 1e3;
+        };
+        Line("  p50:", Sprintf("%.1f us", quantile(0.5)));
+        Line("  p90:", Sprintf("%.1f us", quantile(0.9)));
+        Line("  p99:", Sprintf("%.1f us", quantile(0.99)));
+        Line("  p99.9:", Sprintf("%.1f us", quantile(0.999)));
+        Line("  max:", Sprintf("%.1f us", samples.back() / 1e3));
+    }
+
+    void ReportEventToWire(const TUringSnapshot& delta) {
+        if (delta.EventToWire.empty()) {
+            return;
         }
-        // The load actor timestamps with TActorContext::Monotonic(), which reads a periodically refreshed
-        // cached value rather than the clock, so these samples are quantized to the actor system's update
-        // interval -- hence a p50 of zero next to a p90 of about a millisecond. Treat the shape as
-        // indicative and use the v2 event-to-wire histogram below for fine-grained latency.
-        Line("note:", "quantized to the actor system monotonic clock tick");
+        Line("  event-to-wire:", "(bucket upper bounds, both nodes)");
+        for (const double quantile : {0.5, 0.99}) {
+            const double ns = HistogramQuantile(delta.EventToWire, quantile);
+            Line(Sprintf("    p%g:", quantile * 100),
+                ns == Max<double>() ? TString("+inf") : Sprintf("%.1f us", ns / 1e3));
+        }
+    }
+
+    void ReportLatency(const TConfig& cfg, const TVector<ui64>& probeIdle,
+            const std::optional<TUringSnapshot>& idleUring, const TVector<ui64>& probeBulk, const TVector<ui64>& bulk) {
+        Cout << Endl << "=== small request/reply round trip ===" << Endl;
+        if (cfg.IdleDuration) {
+            ReportRoundTrips("alone:", probeIdle);
+            if (idleUring) {
+                ReportEventToWire(*idleUring);
+            }
+        }
+        ReportRoundTrips("during bulk:", probeBulk);
+
+        Cout << Endl << "=== bulk request round trip ===" << Endl;
+        ReportRoundTrips("bulk:", bulk);
+    }
+
+    void ReportWire(TStringBuf direction, const std::optional<TWireSnapshot>& delta) {
+        Cout << Endl << "=== wire, " << direction << " (bulk window) ===" << Endl;
+        if (!delta) {
+            Line("(not available)", "");
+            return;
+        }
+        auto stream = [](TStringBuf name, ui64 logical, ui64 wire) {
+            Line(name, Sprintf("%" PRIu64 " logical, %" PRIu64 " wire, %s saved", logical, wire,
+                logical >= wire ? Percent(logical - wire, logical).c_str() : "none"));
+        };
+        stream("main:", delta->MainLogical, delta->MainWire);
+        stream("xdc:", delta->XdcLogical, delta->XdcWire);
+        stream("total:", delta->MainLogical + delta->XdcLogical, delta->MainWire + delta->XdcWire);
     }
 
     void ReportCpu(const TConfig& cfg, TDuration user, TDuration sys, TDuration window, ui64 bytes, ui64 messages) {
@@ -570,8 +983,8 @@ namespace {
         const ui64 aliased = delta.Get("BytesAliased");
         const ui64 serialized = copied + aliased;
 
-        Line("bytes sent:", Sprintf("%" PRIu64, bytesSent));
-        Line("bytes received:", Sprintf("%" PRIu64, delta.Get("BytesReceived")));
+        Line("bytes sent:", Sprintf("%" PRIu64 " (wire)", bytesSent));
+        Line("bytes received:", Sprintf("%" PRIu64 " (wire)", delta.Get("BytesReceived")));
         Line("bytes copied:", Sprintf("%" PRIu64 " (%s of serialized)", copied, Percent(copied, serialized).c_str()));
         Line("bytes aliased:", Sprintf("%" PRIu64 " (%s of serialized)", aliased, Percent(aliased, serialized).c_str()));
         Line("events sent:", Sprintf("%" PRIu64, delta.Get("EventsSent")));
@@ -582,6 +995,22 @@ namespace {
         Line("worker wakeups:", Sprintf("%" PRIu64 " via eventfd", delta.Get("EventWakeups")));
         Line("io unavailable:", Sprintf("%" PRIu64 " read, %" PRIu64 " write (out of sqe/buffer resources)",
             delta.Get("ReadUnavail"), delta.Get("WriteUnavail")));
+
+        const ui64 compressedLogical = delta.Get("CompressedLogicalBytes");
+        const ui64 compressedWire = delta.Get("CompressedWireBytes");
+        if (compressedLogical || delta.Get("CompressionMisses") || delta.Get("RawStages")) {
+            Line("compressed main batches:", Sprintf("%" PRIu64 " (%" PRIu64 " missed the savings threshold)",
+                delta.Get("CompressedBatches"), delta.Get("CompressionMisses")));
+            Line("compressed xdc blocks:", Sprintf("%" PRIu64 " (%" PRIu64 " missed the savings threshold)",
+                delta.Get("CompressedXdcBlocks"), delta.Get("XdcCompressionMisses")));
+            Line("compressed bytes:", Sprintf("%" PRIu64 " logical -> %" PRIu64 " wire (%s saved)",
+                compressedLogical, compressedWire,
+                compressedLogical >= compressedWire
+                    ? Percent(compressedLogical - compressedWire, compressedLogical).c_str()
+                    : "none"));
+            Line("raw stages:", Sprintf("%" PRIu64 " (idle-socket writes that skipped compression)",
+                delta.Get("RawStages")));
+        }
 
         ui64 totalPhase = 0;
         for (const char* name : UringPhaseNames) {
@@ -608,11 +1037,7 @@ namespace {
     ////////////////////////////////////////////////////////////////////////////////////////////////////
 
     bool IsSessionV2(TTestICCluster& cluster, ui32 me, ui32 peer) {
-        auto response = cluster.GetSessionDbg(me, peer);
-        if (!response.Wait(TDuration::Seconds(5))) {
-            ythrow yexception() << "timed out reading the session debug page of node " << me << " -> " << peer;
-        }
-        return response.GetValueSync().Contains("Session (v2)");
+        return GetSessionPage(cluster, me, peer).Contains("Session (v2)");
     }
 
     int Run(const TConfig& cfg) {
@@ -629,6 +1054,12 @@ namespace {
             settings.V2.EnablePreserializeEvents = cfg.Preserialize;
             settings.V2.Threads = cfg.UseV2 ? cfg.UringShards : 0; // zero Threads keeps the v2 engine off
             settings.V2.RingsPerShard = cfg.RingsPerShard;
+            settings.V2.CompressionCodec = cfg.Compression != ECompression::Off
+                ? TInterconnectSettings::TV2::ECompressionCodec::ZSTD
+                : TInterconnectSettings::TV2::ECompressionCodec::NONE;
+            settings.V2.CompressExternalDataChannel = cfg.Compression == ECompression::MainXdc;
+            settings.V2.CompressionLevel = cfg.CompressionLevel;
+            settings.V2.CompressionMinSavingsPerMille = Min<ui32>(cfg.CompressionMinSavingsPerMille, 1000);
             if (cfg.TcpSocketBufferSize) {
                 settings.TCPSocketBufferSize = cfg.TcpSocketBufferSize;
             }
@@ -638,82 +1069,113 @@ namespace {
             logBackendFactory = [] { return CreateNullBackend(); };
         }
 
-        // Declared before the cluster: load actors may still report while the actor systems are torn down.
-        TStatsSink sink;
+        // Declared before the cluster: the actors keep reporting until the actor systems are torn down.
+        TLatencyLog probeLatency;
+        TLatencyLog bulkLatency;
+        TBulkCounters bulkCounters;
+        std::atomic<ui64> probeReplies = 0;
+
+        const size_t poolSize = Max<size_t>(32 << 20, 4 * size_t(Max(cfg.PayloadMax, cfg.ProbeSize)));
+        const TRcBuf pool = MakePayloadPool(cfg.PayloadKind, poolSize);
 
         TTestICCluster cluster(NumNodes, TChannelsConfig(), /*tiSettings=*/nullptr, /*loggerSettings=*/nullptr,
             cfg.EnableRdma ? TTestICCluster::EMPTY : TTestICCluster::DISABLE_RDMA,
             TTestICCluster::TCheckerFactory{}, /*deadPeerTimeout=*/TDuration::Seconds(5),
             cfg.Inflight, settingsCustomizer, logBackendFactory, cfg.NumThreads);
 
-        // The load actor queries its own node's responder for the shared traffic counter before it starts
-        // sending, so a responder is needed on the client node too, not just on the peer.
-        for (ui32 nodeId = 1; nodeId <= NumNodes; ++nodeId) {
-            cluster.GetNode(nodeId)->RegisterServiceActor(NInterconnect::MakeLoadResponderActorId(nodeId),
-                NInterconnect::CreateLoadResponderActor());
+        // The probe brings the session up and keeps running through both phases.
+        const TActorId probeSink = cluster.RegisterActor(new TSinkActor, ServerNode);
+        const TActorId probe = cluster.RegisterActor(new TProbeActor(probeSink, cfg.ProbeSize, cfg.ProbeInterval,
+            pool, &probeLatency, &probeReplies), ClientNode);
+        for (TInstant deadline = TInstant::Now() + TDuration::Seconds(30); !probeReplies.load(); ) {
+            if (TInstant::Now() >= deadline) {
+                Cerr << "timed out waiting for the session to come up" << Endl;
+                return 1;
+            }
+            Sleep(TDuration::MilliSeconds(10));
         }
-
-        for (ui32 i = 0; i < cfg.NumLoadActors; ++i) {
-            NInterconnect::TLoadParams params;
-            params.Name = Sprintf("bench-%u", i);
-            params.Channel = 1 + i % cfg.NumChannels;
-            params.NodeHops = {ServerNode};
-            params.SizeMin = cfg.PayloadMin;
-            params.SizeMax = cfg.PayloadMax;
-            params.InFlyMax = cfg.InFly;
-            params.IntervalMin = TDuration::Zero();
-            params.IntervalMax = TDuration::Zero();
-            params.SoftLoad = false;
-            params.Duration = cfg.Duration;
-            params.UseProtobufWithPayload = cfg.ProtobufPayload;
-            params.RdmaMode = 0;
-            params.DelayBeforeMeasurements = cfg.Warmup;
-
-            cluster.RegisterActor(NInterconnect::CreateLoadActor(params,
-                [&sink](const TActorContext&, TString&&, const NInterconnect::TLoadActorStats& stats) {
-                    sink.Add(stats);
-                }), ClientNode);
-        }
-
-        // Let the connection come up and the traffic settle; the load actors independently exclude the
-        // same warm-up period from their own statistics.
-        Sleep(cfg.Warmup);
 
         const bool v2Negotiated = IsSessionV2(cluster, ClientNode, ServerNode);
         if (cfg.UseV2 && !v2Negotiated) {
             Cerr << "session v2 was requested but v1 was negotiated; refusing to report misleading numbers" << Endl;
             return 1;
         }
+        std::optional<ECompression> compression;
+        if (v2Negotiated) {
+            compression = GetNegotiatedCompression(cluster);
+            if (compression != cfg.Compression) {
+                Cerr << "compression " << CompressionName(cfg.Compression) << " was requested but "
+                    << (compression ? CompressionName(*compression) : "unknown") << " was negotiated; "
+                    "refusing to report misleading numbers" << Endl;
+                return 1;
+            }
+        }
+
+        // phase 1: the probe alone
+        TClock::time_point idleBegin;
+        TClock::time_point idleEnd;
+        std::optional<TUringSnapshot> idleUring;
+        if (cfg.IdleDuration) {
+            Sleep(TDuration::MilliSeconds(200)); // let the session settle after the handshake
+            const TUringSnapshot begin = TakeUringSnapshot(cluster.GetCounters());
+            idleBegin = TClock::now();
+            Sleep(cfg.IdleDuration);
+            idleEnd = TClock::now();
+            if (v2Negotiated) {
+                idleUring = Subtract(TakeUringSnapshot(cluster.GetCounters()), begin);
+            }
+        }
+
+        // phase 2: bulk load next to the probe
+        TVector<TActorId> loadActors;
+        for (ui32 i = 0; i < cfg.NumLoadActors; ++i) {
+            const TActorId sink = cluster.RegisterActor(new TSinkActor, ServerNode);
+            loadActors.push_back(sink);
+            loadActors.push_back(cluster.RegisterActor(new TBulkActor(sink, cfg, 1 + i % cfg.NumChannels, pool,
+                &bulkCounters, &bulkLatency), ClientNode));
+        }
+        Sleep(cfg.Warmup);
 
         const TUringSnapshot uringBegin = TakeUringSnapshot(cluster.GetCounters());
+        const std::optional<TWireSnapshot> wireBeginC2S = v2Negotiated
+            ? TakeWireSnapshot(cluster, ClientNode, ServerNode) : std::nullopt;
+        const std::optional<TWireSnapshot> wireBeginS2C = v2Negotiated
+            ? TakeWireSnapshot(cluster, ServerNode, ClientNode) : std::nullopt;
+        const ui64 bytesBegin = bulkCounters.Bytes.load();
+        const ui64 messagesBegin = bulkCounters.Messages.load();
+        const ui64 droppedBegin = bulkCounters.Dropped.load();
         const TRusage rusageBegin = TRusage::Get();
         const TInstant begin = TInstant::Now();
+        const TClock::time_point bulkBegin = TClock::now();
 
-        // Each load actor poisons itself Duration after its own bootstrap; allow generous slack so a
-        // slow start never truncates the run.
-        if (!sink.WaitFor(cfg.NumLoadActors, cfg.Duration + TDuration::Seconds(60))) {
-            Cerr << "timed out waiting for the load actors to finish" << Endl;
-            return 1;
-        }
+        Sleep(cfg.Duration - cfg.Warmup);
 
+        const TClock::time_point bulkEnd = TClock::now();
         const TDuration window = TInstant::Now() - begin;
         const TRusage rusageEnd = TRusage::Get();
+        const ui64 bytes = bulkCounters.Bytes.load() - bytesBegin;
+        const ui64 messages = bulkCounters.Messages.load() - messagesBegin;
+        const ui64 dropped = bulkCounters.Dropped.load() - droppedBegin;
         const TUringSnapshot uringDelta = Subtract(TakeUringSnapshot(cluster.GetCounters()), uringBegin);
+        const std::optional<TWireSnapshot> wireC2S = v2Negotiated
+            ? Subtract(TakeWireSnapshot(cluster, ClientNode, ServerNode), wireBeginC2S) : std::nullopt;
+        const std::optional<TWireSnapshot> wireS2C = v2Negotiated
+            ? Subtract(TakeWireSnapshot(cluster, ServerNode, ClientNode), wireBeginS2C) : std::nullopt;
 
-        const std::vector<NInterconnect::TLoadActorStats> stats = sink.Get();
-        ui64 bytes = 0;
-        ui64 messages = 0;
-        for (const auto& item : stats) {
-            bytes += item.ThroughputBytes;
-            messages += item.ThroughputSamples;
+        for (const TActorId& actorId : loadActors) {
+            cluster.GetNode(actorId.NodeId())->Send(actorId, new TEvents::TEvPoisonPill);
         }
+        cluster.GetNode(ClientNode)->Send(probe, new TEvents::TEvPoisonPill);
 
-        ReportConfig(cfg, v2Negotiated);
-        ReportTraffic(stats, window);
-        ReportLatency(stats);
+        ReportConfig(cfg, v2Negotiated, compression);
+        ReportLatency(cfg, probeLatency.Collect(idleBegin, idleEnd), idleUring,
+            probeLatency.Collect(bulkBegin, bulkEnd), bulkLatency.Collect(bulkBegin, bulkEnd));
+        ReportTraffic(bytes, messages, dropped, window);
         ReportCpu(cfg, rusageEnd.Utime - rusageBegin.Utime, rusageEnd.Stime - rusageBegin.Stime, window, bytes,
             messages);
         if (v2Negotiated) {
+            ReportWire("client -> server", wireC2S);
+            ReportWire("server -> client", wireS2C);
             ReportUringEngine(uringDelta);
         }
 

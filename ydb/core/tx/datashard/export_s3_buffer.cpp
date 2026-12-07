@@ -3,6 +3,7 @@
 #include "export_data_format.h"
 #include "export_s3_buffer.h"
 #include "backup_restore_traits.h"
+#include "backup_table_digest.h"
 #include "export_s3.h"
 #include "type_serialization.h"
 
@@ -112,6 +113,8 @@ private:
     const ui64 RowsLimit;
     const ui64 MinBytes;
     const ui64 MaxBytes;
+    const bool ComputeDataDigest;
+    std::unique_ptr<NTableDigest::TAccumulator> DataDigest;
     std::unique_ptr<IExportDataFormat> DataFormat;
 
 protected:
@@ -134,6 +137,7 @@ TS3Buffer::TS3Buffer(TS3ExportBufferSettings&& settings, std::unique_ptr<IExport
     , RowsLimit(settings.MaxRows)
     , MinBytes(settings.MinBytes)
     , MaxBytes(settings.MaxBytes)
+    , ComputeDataDigest(settings.ComputeDataDigest)
     , DataFormat(std::move(dataFormat))
     , ChecksumCreator(GenChecksumCreator(settings.ChecksumSettings))
     , Checksum(ChecksumCreator())
@@ -176,10 +180,19 @@ TZStdCompressionProcessor* TS3Buffer::CreateCompression(const TMaybe<TS3ExportBu
 
 void TS3Buffer::ColumnsOrder(const TVector<ui32>& tags) {
     Y_ENSURE(DataFormat->ColumnsOrder(tags), DataFormat->GetError());
+    if (ComputeDataDigest) {
+        DataDigest = MakeBackupDataDigest(tags, [this](ui32 tag) -> const auto& {
+            return Columns.at(tag);
+        });
+    }
 }
 
 bool TS3Buffer::Collect(const NTable::IScan::TRow& row) {
     ErrorString.clear();
+
+    if (DataDigest) {
+        DataDigest->AddRow(*row);
+    }
 
     const size_t beforeSize = Buffer.Size();
     TBufferOutput out(Buffer);
@@ -258,11 +271,14 @@ IEventBase* TS3Buffer::PrepareEvent(bool last, NExportScan::IBuffer::TStats& sta
 
     stats.BytesSent = buffer->Size();
 
-    if (Checksum && last) {
-        return new TEvExportScan::TEvBuffer<TBuffer>(std::move(*buffer), last, Checksum->Finalize());
-    } else {
-        return new TEvExportScan::TEvBuffer<TBuffer>(std::move(*buffer), last);
+    auto event = MakeHolder<TEvExportScan::TEvBuffer<TBuffer>>(std::move(*buffer), last);
+    if (last && Checksum) {
+        event->Checksum = Checksum->Finalize();
     }
+    if (last && DataDigest) {
+        event->DataDigest = DataDigest->GetState().Serialize();
+    }
+    return event.Release();
 }
 
 void TS3Buffer::Clear() {
@@ -436,6 +452,7 @@ IExport::IBuffer* TS3Export::CreateBuffer() const {
         : Task.GetFSSettings().GetLimits().GetMinWriteBatchSize();
 
     TS3ExportBufferSettings bufferSettings;
+    bufferSettings.ComputeDataDigest = Task.GetComputeTableChecksum();
     bufferSettings
         .WithColumns(Columns)
         .WithMaxRows(maxRows)

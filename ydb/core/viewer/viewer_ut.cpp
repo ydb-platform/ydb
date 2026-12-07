@@ -3257,17 +3257,10 @@ Y_UNIT_TEST_SUITE(Viewer) {
         TClient client(settings);
         client.InitRootScheme();
 
+        // only declared: its coordinators and mediators would need nodes of their own to start,
+        // and the quotas don't need them
         NKikimrSubDomains::TSubDomainSettings subdomain;
         subdomain.SetName("sub");
-        subdomain.SetPlanResolution(50);
-        subdomain.SetCoordinators(1);
-        subdomain.SetMediators(1);
-        subdomain.SetTimeCastBucketsPerMediator(2);
-        for (const auto& [kind, pool] : settings.StoragePoolTypes) {
-            auto* storagePool = subdomain.AddStoragePools();
-            storagePool->SetKind(kind);
-            storagePool->SetName(pool.GetName());
-        }
         subdomain.MutableDatabaseQuotas()->set_data_size_hard_quota(1000);
         UNIT_ASSERT_VALUES_EQUAL(client.CreateSubdomain("/Root", subdomain), NMsgBusProxy::MSTATUS_OK);
 

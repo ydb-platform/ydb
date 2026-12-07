@@ -27,9 +27,9 @@ namespace NTopic {
 
 // Topic reader metrics of the SDK metrics contract.
 //
-// Reader threads only add to atomics. A per-reader timer exports the accumulated deltas
-// to the external registry on the client response pool, so registry code never runs under
-// a reader lock, inside a LockShared borrow or in the user's call path.
+// Reader threads only record into metrics-owned state. A per-reader timer exports the
+// accumulated deltas to the external registry on the client response pool, so registry code
+// never runs under a reader lock, inside a LockShared borrow or in the user's call path.
 class TReaderMetrics : public std::enable_shared_from_this<TReaderMetrics> {
 public:
     static constexpr TDuration ExportPeriod = TDuration::Seconds(1);

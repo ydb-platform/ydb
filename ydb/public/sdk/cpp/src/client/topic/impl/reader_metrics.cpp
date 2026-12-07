@@ -259,11 +259,34 @@ bool TReaderMetrics::Arm() {
     return true;
 }
 
+// The response pool does not catch exceptions, so none may leave Tick().
 void TReaderMetrics::Tick() {
-    Export();
-    if (!Arm()) {
+    try {
+        Export();
+    } catch (...) {
+        // Preparing the pass failed: the deltas stay pending for the next pass.
+    }
+    bool armed = false;
+    try {
+        armed = Arm();
+    } catch (...) {
+        // No timer is scheduled: release its context, which would block TDriver::Stop(true).
+        NYdbGrpc::IQueueClientContextPtr context;
+        std::lock_guard guard(Lock);
+        context = std::move(TimerContext);
+    }
+    if (armed) {
+        return;
+    }
+    try {
         Export(); // values recorded while the pass above was running
+    } catch (...) {
+        // The final pass failed: the deltas still pending are dropped with the reader.
+    }
+    try {
         Release();
+    } catch (...) {
+        // The instruments are dropped with the topics instead.
     }
 }
 

@@ -74,7 +74,7 @@ public:
         if (config.HasIteratorReadQuotaSettings()) {
             SetIteratorReadsQuotaSettings(config.GetIteratorReadQuotaSettings());
         }
-        SetWriteActorSettings(config.GetWriteActorSettings());
+        ApplyWriteActorSettings(config);
     }
 
     void Bootstrap() {
@@ -313,7 +313,7 @@ private:
             SetIteratorReadsQuotaSettings(event.GetConfig().GetTableServiceConfig().GetIteratorReadQuotaSettings());
         }
 
-        SetWriteActorSettings(event.GetConfig().GetTableServiceConfig().GetWriteActorSettings());
+        ApplyWriteActorSettings(event.GetConfig().GetTableServiceConfig());
 
         auto responseEv = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationResponse>(event);
         Send(ev->Sender, responseEv.Release(), IEventHandle::FlagTrackDelivery, ev->Cookie);
@@ -345,8 +345,16 @@ private:
         SetReadIteratorBackoffSettings(ptr);
     }
 
+    void ApplyWriteActorSettings(const NKikimrConfig::TTableServiceConfig& config) {
+        if (config.HasWriteActorSettings()) {
+            SetWriteActorSettings(config.GetWriteActorSettings());
+        } else {
+            // Removing the section restores the native retry delays and disables the payload limit.
+            NKqp::SetWriteActorSettings(MakeIntrusive<TWriteActorSettings>());
+        }
+    }
+
     void SetWriteActorSettings(const NKikimrConfig::TTableServiceConfig::TWriteActorSettings& settings) {
-        // A missing section supplies the protobuf defaults, including the retry delays.
         auto ptr = MakeIntrusive<NKikimr::NKqp::TWriteActorSettings>();
 
         ptr->InFlightMemoryLimitPerActorBytes = settings.GetInFlightMemoryLimitPerActorBytes();

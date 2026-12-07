@@ -38,14 +38,22 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
         const auto previous = MakeIntrusive<TWriteActorSettings>(GetWriteActorSettings());
         Y_DEFER { SetWriteActorSettings(previous); };
         auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false);
-        settings.AppConfig.MutableTableServiceConfig()->MutableWriteActorSettings()->SetDataShardMaxWritePayloadBytes(64_MB);
         TKikimrRunner kikimr(settings);
-        UNIT_ASSERT_VALUES_EQUAL(GetWriteActorSettings().DataShardMaxWritePayloadBytes, 64_MB);
-        UNIT_ASSERT(!GetWriteActorSettings().EnableDataShardWritePayloadLimit);
+        auto checkNativeDefaults = [] {
+            const TWriteActorSettings defaults;
+            const auto current = GetWriteActorSettings();
+            UNIT_ASSERT(!current.EnableDataShardWritePayloadLimit);
+            UNIT_ASSERT_VALUES_EQUAL(current.DataShardMaxWritePayloadBytes, 0);
+            UNIT_ASSERT_VALUES_EQUAL(current.StartRetryDelay, defaults.StartRetryDelay);
+            UNIT_ASSERT_VALUES_EQUAL(current.MaxRetryDelay, defaults.MaxRetryDelay);
+            UNIT_ASSERT_VALUES_EQUAL(current.MaxWriteAttempts, defaults.MaxWriteAttempts);
+            UNIT_ASSERT_VALUES_EQUAL(current.MaxResolveAttempts, defaults.MaxResolveAttempts);
+        };
+        checkNativeDefaults();
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
         const auto edge = runtime.AllocateEdgeActor();
-        const auto& defaults = NKikimrConfig::TTableServiceConfig::TWriteActorSettings::default_instance();
-        const ui64 maxWriteAttempts = defaults.GetMaxWriteAttempts() + 1;
+        const auto& protoDefaults = NKikimrConfig::TTableServiceConfig::TWriteActorSettings::default_instance();
+        const ui64 maxWriteAttempts = protoDefaults.GetMaxWriteAttempts() + 1;
         auto update = [&](std::optional<ui64> limit, bool enabled) {
             auto request = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
             auto* config = request->Record.MutableConfig()->MutableTableServiceConfig();
@@ -57,11 +65,15 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
             }
             runtime.Send(MakeKqpNodeServiceID(runtime.GetNodeId()), edge, request.Release());
             UNIT_ASSERT(runtime.GrabEdgeEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(edge, TDuration::Seconds(10)));
+            if (!limit) {
+                checkNativeDefaults();
+                return;
+            }
             const auto current = GetWriteActorSettings();
             UNIT_ASSERT_VALUES_EQUAL(current.EnableDataShardWritePayloadLimit, enabled);
-            UNIT_ASSERT_VALUES_EQUAL(current.DataShardMaxWritePayloadBytes, limit.value_or(0));
-            UNIT_ASSERT_VALUES_EQUAL(current.MaxWriteAttempts, limit ? maxWriteAttempts : defaults.GetMaxWriteAttempts());
-            UNIT_ASSERT_VALUES_EQUAL(current.StartRetryDelay.MilliSeconds(), defaults.GetStartRetryDelayMs());
+            UNIT_ASSERT_VALUES_EQUAL(current.DataShardMaxWritePayloadBytes, *limit);
+            UNIT_ASSERT_VALUES_EQUAL(current.MaxWriteAttempts, maxWriteAttempts);
+            UNIT_ASSERT_VALUES_EQUAL(current.StartRetryDelay.MilliSeconds(), protoDefaults.GetStartRetryDelayMs());
         };
         update(64_MB - 1, true);
         update(0, true);

@@ -176,15 +176,7 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
 
     CompleteWorkerSets.erase(key);
     if (auto it = ChecksumStates.find(key); it != ChecksumStates.end()) {
-        const auto& checksums = it->second;
-        for (const auto& [version, _] : checksums.Attempts) {
-            db.Table<Schema::ChecksumResults>().Key(rid, targetId, version.Step, version.TxId).Delete();
-        }
-        for (const auto& [version, _] : checksums.Results) {
-            if (!checksums.Attempts.contains(version)) {
-                db.Table<Schema::ChecksumResults>().Key(rid, targetId, version.Step, version.TxId).Delete();
-            }
-        }
+        it->second.Remove(key, db);
         ChecksumStates.erase(it);
     }
 

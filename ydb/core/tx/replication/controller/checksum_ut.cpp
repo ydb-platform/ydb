@@ -15,6 +15,7 @@
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/replication/checksum/checksum.h>
 #include <ydb/core/tx/replication/controller/private_events.h>
+#include <ydb/core/tx/replication/controller/protos/checksum.pb.h>
 #include <ydb/core/tx/replication/service/json_change_record.h>
 #include <ydb/core/tx/replication/ut_helpers/test_replication.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
@@ -1230,6 +1231,36 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         UNIT_ASSERT_VALUES_EQUAL(replayed->Get()->Record.GetTargets(0).GetChecksumStatus().SerializeAsString(), saved);
     }
 
+    Y_UNIT_TEST(ConflictingSourceResultAfterRestart) {
+        TEnv env(ChecksumFlags(), true, ERuntimeMode::Simulated);
+        const auto info = StartReplication(env);
+        auto& runtime = env.GetRuntime();
+        const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        AttachWorkers(env, info.ControllerId, { worker });
+        env.SendAsync(info.ControllerId, new TEvPrivate::TEvCompleteWorkerSet(worker.ReplicationId(), worker.TargetId()));
+        TBlockEvents<NChecksum::TEvResult> holdLocalResult(runtime);
+        auto control = Checkpoint();
+        ReportAndCompleteChecksum(env, info.ControllerId, worker, control);
+        auto& source = SetResult(control, Ydb::StatusIds::SUCCESS);
+        source.MutableMeta()->SetTableSchemaVersion(1);
+        source.MutableChecksum()->SetHash("0000000000000000");
+        ReportAndCompleteChecksum(env, info.ControllerId, worker, control);
+        const auto pending = DescribeReplication(env, info);
+        UNIT_ASSERT(!pending->Get()->Record.GetTargets(0).GetChecksumStatus().has_finished_at());
+
+        RestartController(env, info.ControllerId);
+        AttachWorkers(env, info.ControllerId, { worker });
+        source.MutableMeta()->SetTableSchemaVersion(2);
+        ReportAndCompleteChecksum(env, info.ControllerId, worker, control);
+        const auto failed = DescribeReplication(env, info);
+        const auto& status = failed->Get()->Record.GetTargets(0).GetChecksumStatus();
+        UNIT_ASSERT_VALUES_EQUAL(status.status(), Ydb::StatusIds::PRECONDITION_FAILED);
+        UNIT_ASSERT_VALUES_EQUAL(status.issues_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(status.issues(0).message(), "Conflicting duplicate checksum result");
+        UNIT_ASSERT_VALUES_EQUAL(status.last_results_size(), 0);
+    }
+
     Y_UNIT_TEST(DisabledControlsAdvanceWithoutAlteringSchema) {
         TEnv env;
         const auto info = StartReplication(env);
@@ -1346,7 +1377,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         };
 
         struct TStoredCheckpoint {
-            NKikimrReplication::TCdcChecksumAttempt Attempt;
+            NKikimrReplicationController::TCdcChecksumAttempt Attempt;
             bool HasResult = false;
         };
 
@@ -1379,8 +1410,8 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
             control.MutableChecksumCheckpoint()->MutableMeta()->SetAlgorithm(algorithm);
             report(control);
             auto* digest = SetResult(control, Ydb::StatusIds::SUCCESS).MutableChecksum();
-            digest->SetHash(TString(digits, '0'));
-            digest->SetRowCount(txId == count ? 0 : 1);
+            digest->SetHash(TString(digits, txId == count - 1 ? 'F' : '0'));
+            digest->SetRowCount(txId < count - 1 ? 1 : 0);
             results.push_back(control);
         }
 
@@ -1406,6 +1437,13 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
                 UNIT_ASSERT_VALUES_EQUAL(result.source_snapshot().tx_id(), id);
                 UNIT_ASSERT_VALUES_EQUAL(result.algorithm(), algorithms[(id - 1) % algorithms.size()].first);
                 UNIT_ASSERT_VALUES_EQUAL(result.matches(), id == count);
+                const auto& source = results.at(id - 1).GetChecksumResult().GetChecksum();
+                UNIT_ASSERT_VALUES_EQUAL(result.source().row_count(), source.GetRowCount());
+                UNIT_ASSERT_VALUES_EQUAL(result.source().hash(), source.GetHash());
+                const auto& destination = local.at(id - 1).Attempt.GetDestinationChecksum();
+                UNIT_ASSERT_VALUES_EQUAL(result.destination().row_count(), destination.GetRowCount());
+                UNIT_ASSERT_VALUES_EQUAL(result.destination().hash(), destination.GetHash());
+                UNIT_ASSERT(result.has_finished_at());
                 const auto& snapshot = local.at(id - 1).Attempt.GetDestinationSnapshot();
                 UNIT_ASSERT(result.has_destination_snapshot());
                 UNIT_ASSERT_VALUES_EQUAL(result.destination_snapshot().plan_step(), snapshot.GetStep());

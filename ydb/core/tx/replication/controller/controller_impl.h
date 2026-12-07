@@ -37,9 +37,10 @@
 #include <memory>
 #include <optional>
 
-namespace Ydb::Replication {
-    class DescribeReplicationResult_Item_ChecksumStatus_Result;
-}
+namespace NKikimrReplicationController {
+    class TCdcChecksumAttempt;
+    class TChecksumComparison;
+}   // namespace NKikimrReplicationController
 
 namespace NKikimr::NReplication::NController {
 
@@ -327,7 +328,7 @@ private:
     bool ObserveChecksum(const std::pair<ui64, ui64>& key, const NKikimrReplication::TSchemaChange& schema, NIceDb::TNiceDb& db, TInstant now);
     void SaveChecksumSnapshot(const std::pair<ui64, ui64>& key, TRowVersion snapshot,
         Ydb::StatusIds_StatusCode status, NIceDb::TNiceDb& db, TInstant now);
-    void UpdateChecksumAttempt(const std::pair<ui64, ui64>& key, TRowVersion version, NKikimrReplication::TCdcChecksumAttempt& attempt,
+    void UpdateChecksumAttempt(const std::pair<ui64, ui64>& key, TRowVersion version, NKikimrReplicationController::TCdcChecksumAttempt& attempt,
         NIceDb::TNiceDb& db, TInstant now);
     bool HasChecksumReads(const std::pair<ui64, ui64>& key) const;
     void ProgressChecksumsAndAlters(const TActorContext& ctx);
@@ -405,13 +406,21 @@ private:
     THashMap<std::pair<ui64, ui64>, TActorId> SchemaChangeDstAlterers;
 
     struct TTargetChecksums {
-        using TResult = Ydb::Replication::DescribeReplicationResult_Item_ChecksumStatus_Result;
-        // Keep the newest attempt for replay detection and DescribeReplication.
-        TMap<TRowVersion, NKikimrReplication::TCdcChecksumAttempt> Attempts;
-        TMap<TRowVersion, std::unique_ptr<TResult>> Results;
+        using TAttempts = TMap<TRowVersion, NKikimrReplicationController::TCdcChecksumAttempt>;
+        using TResults = TMap<TRowVersion, NKikimrReplicationController::TChecksumComparison>;
 
+        struct TRecords;
+        std::unique_ptr<TRecords> Records;
+
+        TTargetChecksums();
         ~TTargetChecksums();
-        TResult& MutableResult(TRowVersion version);
+
+        const TAttempts& GetAttempts() const;
+        const TResults& GetResults() const;
+        static bool Matches(const NKikimrReplicationController::TChecksumComparison& result);
+        void RestoreAttempt(TRowVersion version, const TString& data);
+        void RestoreResult(TRowVersion version, const TString& data);
+        void Remove(const std::pair<ui64, ui64>& key, NIceDb::TNiceDb& db) const;
         void PruneResults(const std::pair<ui64, ui64>& key, NIceDb::TNiceDb& db);
         bool ShouldReleaseBarrier(const TSchemaBarrier& barrier) const;
     };

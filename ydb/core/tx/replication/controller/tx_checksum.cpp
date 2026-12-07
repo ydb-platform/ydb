@@ -1,17 +1,18 @@
 #include "controller_impl.h"
 
 #include <ydb/core/protos/change_exchange.pb.h>
-#include <ydb/public/api/protos/draft/ydb_replication.pb.h>
-#include <ydb/public/api/protos/ydb_issue_message.pb.h>
+#include <ydb/core/tx/replication/controller/protos/checksum.pb.h>
 
-#include <library/cpp/protobuf/interop/cast.h>
+#include <ydb/public/api/protos/ydb_issue_message.pb.h>
+#include <ydb/public/api/protos/ydb_status_codes.pb.h>
+
 #include <util/generic/algorithm.h>
 #include <yql/essentials/public/issue/yql_issue_message.h>
 
 namespace NKikimr::NReplication::NController {
 namespace {
 
-using TAttempt = NKikimrReplication::TCdcChecksumAttempt;
+using TAttempt = NKikimrReplicationController::TCdcChecksumAttempt;
 using TKey = std::pair<ui64, ui64>;
 
 bool SameAlgorithm(const NKikimrChangeExchange::TCdcChecksumMetadata& lhs, const NKikimrChangeExchange::TCdcChecksumMetadata& rhs) {
@@ -37,27 +38,61 @@ void WriteAttempt(NIceDb::TNiceDb& db, const TKey& key, TRowVersion version, con
 
 }
 
+struct TController::TTargetChecksums::TRecords {
+    // Keep the newest attempt for replay detection and DescribeReplication.
+    TAttempts Attempts;
+    TResults Results;
+};
+
+TController::TTargetChecksums::TTargetChecksums()
+    : Records(std::make_unique<TRecords>())
+{
+}
+
 TController::TTargetChecksums::~TTargetChecksums() = default;
 
-TController::TTargetChecksums::TResult& TController::TTargetChecksums::MutableResult(TRowVersion version) {
-    auto& result = Results[version];
-    if (!result) {
-        result = std::make_unique<TResult>();
+const TController::TTargetChecksums::TAttempts& TController::TTargetChecksums::GetAttempts() const {
+    return Records->Attempts;
+}
+
+const TController::TTargetChecksums::TResults& TController::TTargetChecksums::GetResults() const {
+    return Records->Results;
+}
+
+bool TController::TTargetChecksums::Matches(const NKikimrReplicationController::TChecksumComparison& result) {
+    return result.GetSourceRowCount() == result.GetDestinationRowCount() && result.GetSourceHash() == result.GetDestinationHash();
+}
+
+void TController::TTargetChecksums::RestoreAttempt(TRowVersion version, const TString& data) {
+    Y_ENSURE(Records->Attempts[version].ParseFromString(data));
+}
+
+void TController::TTargetChecksums::RestoreResult(TRowVersion version, const TString& data) {
+    Y_ENSURE(Records->Results[version].ParseFromString(data));
+}
+
+void TController::TTargetChecksums::Remove(const TKey& key, NIceDb::TNiceDb& db) const {
+    for (const auto& [version, _] : Records->Attempts) {
+        db.Table<Schema::ChecksumResults>().Key(key.first, key.second, version.Step, version.TxId).Delete();
     }
-    return *result;
+    for (const auto& [version, _] : Records->Results) {
+        if (!Records->Attempts.contains(version)) {
+            db.Table<Schema::ChecksumResults>().Key(key.first, key.second, version.Step, version.TxId).Delete();
+        }
+    }
 }
 
 void TController::TTargetChecksums::PruneResults(const TKey& key, NIceDb::TNiceDb& db) {
     const auto limit = AppData()->ReplicationConfig.GetChecksumHistoryLimit();
-    while (limit && Results.size() > limit) {
-        const auto oldest = Results.begin();
+    while (limit && Records->Results.size() > limit) {
+        const auto oldest = Records->Results.begin();
         auto row = db.Table<Schema::ChecksumResults>().Key(key.first, key.second, oldest->first.Step, oldest->first.TxId);
-        if (Attempts.contains(oldest->first)) {
+        if (Records->Attempts.contains(oldest->first)) {
             row.UpdateToNull<Schema::ChecksumResults::Result>();
         } else {
             row.Delete();
         }
-        Results.erase(oldest);
+        Records->Results.erase(oldest);
     }
 }
 
@@ -85,21 +120,18 @@ void TController::UpdateChecksumAttempt(const TKey& key, TRowVersion version, TA
     }
 
     if (completed) {
-        auto& result = checksums.MutableResult(version);
-        auto& sourceChecksum = *result.mutable_source();
-        sourceChecksum.set_row_count(source.GetChecksum().GetRowCount());
-        sourceChecksum.set_hash(source.GetChecksum().GetHash());
-        *result.mutable_destination() = attempt.GetDestinationChecksum();
-        result.set_matches(sourceChecksum.row_count() == result.destination().row_count() && sourceChecksum.hash() == result.destination().hash());
-
-        *result.mutable_finished_at() = NProtoInterop::CastToProto(now);
-        result.mutable_source_snapshot()->set_plan_step(version.Step);
-        result.mutable_source_snapshot()->set_tx_id(version.TxId);
+        const auto& sourceChecksum = source.GetChecksum();
+        const auto& destinationChecksum = attempt.GetDestinationChecksum();
         const auto& snapshot = attempt.GetDestinationSnapshot();
-        result.mutable_destination_snapshot()->set_plan_step(snapshot.GetStep());
-        result.mutable_destination_snapshot()->set_tx_id(snapshot.GetTxId());
-        result.set_algorithm(attempt.GetCheckpoint().GetMeta().GetAlgorithm());
-
+        auto& result = checksums.Records->Results[version];
+        result.SetSourceRowCount(sourceChecksum.GetRowCount());
+        result.SetSourceHash(sourceChecksum.GetHash());
+        result.SetDestinationRowCount(destinationChecksum.GetRowCount());
+        result.SetDestinationHash(destinationChecksum.GetHash());
+        result.SetDestinationStep(snapshot.GetStep());
+        result.SetDestinationTxId(snapshot.GetTxId());
+        result.SetFinishedAtUs(now.MicroSeconds());
+        result.SetAlgorithm(attempt.GetCheckpoint().GetMeta().GetAlgorithm());
         db.Table<Schema::ChecksumResults>()
             .Key(key.first, key.second, version.Step, version.TxId)
             .Update<Schema::ChecksumResults::Result>(result.SerializeAsString());
@@ -110,7 +142,7 @@ void TController::UpdateChecksumAttempt(const TKey& key, TRowVersion version, TA
 }
 
 bool TController::ObserveChecksum(const TKey& key, const NKikimrReplication::TSchemaChange& schema, NIceDb::TNiceDb& db, TInstant now) {
-    auto& attempts = ChecksumStates[key].Attempts;
+    auto& attempts = ChecksumStates[key].Records->Attempts;
     const auto version = TRowVersion::FromProto(schema.GetVersion());
     auto* attempt = attempts.FindPtr(version);
     if (!attempt && !attempts.empty() && version < attempts.rbegin()->first) {
@@ -167,7 +199,7 @@ bool TController::ObserveChecksum(const TKey& key, const NKikimrReplication::TSc
 void TController::SaveChecksumSnapshot(const TKey& key, TRowVersion snapshot,
         Ydb::StatusIds::StatusCode status, NIceDb::TNiceDb& db, TInstant now) {
     const auto version = TRowVersion::FromProto(SchemaBarriers.at(key).Schema.GetVersion());
-    auto& attempt = ChecksumStates.at(key).Attempts.at(version);
+    auto& attempt = ChecksumStates.at(key).Records->Attempts.at(version);
     if (!attempt.HasDestinationSnapshot() && !attempt.HasFinishedAtUs()) {
         if (status == Ydb::StatusIds::SUCCESS) {
             snapshot.ToProto(attempt.MutableDestinationSnapshot());
@@ -184,7 +216,7 @@ bool TController::HasChecksumReads(const TKey& key) const {
         return false;
     }
 
-    for (const auto& [_, attempt] : it->second.Attempts) {
+    for (const auto& [_, attempt] : it->second.Records->Attempts) {
         if (!attempt.HasFinishedAtUs() && attempt.HasDestinationSnapshot() && !attempt.GetDestinationSnapshotReleased() &&
             attempt.GetLocalStatus() == Ydb::StatusIds::STATUS_CODE_UNSPECIFIED)
         {
@@ -199,7 +231,7 @@ bool TController::TTargetChecksums::ShouldReleaseBarrier(const TSchemaBarrier& b
         return false;
     }
 
-    const auto* attempt = Attempts.FindPtr(TRowVersion::FromProto(barrier.Schema.GetVersion()));
+    const auto* attempt = Records->Attempts.FindPtr(TRowVersion::FromProto(barrier.Schema.GetVersion()));
     return attempt && attempt->HasFinishedAtUs() &&
            (barrier.Phase == ESchemaBarrierPhase::Collecting ||
                (barrier.Phase == ESchemaBarrierPhase::Applied && attempt->GetLocalStatus() != Ydb::StatusIds::SUCCESS));
@@ -213,7 +245,7 @@ void TController::ProgressChecksumsAndAlters(const TActorContext& ctx) {
 
     for (auto it = ChecksumQueries.begin(); it != ChecksumQueries.end();) {
         auto state = ChecksumStates.find(it->second.Target);
-        auto* attempt = state == ChecksumStates.end() ? nullptr : state->second.Attempts.FindPtr(it->second.SourceSnapshot);
+        auto* attempt = state == ChecksumStates.end() ? nullptr : state->second.Records->Attempts.FindPtr(it->second.SourceSnapshot);
         const auto replication = Find(it->second.Target.first);
         if (!attempt || attempt->HasFinishedAtUs() || !replication || replication->GetState() == TReplication::EState::Removing) {
             ctx.Send(it->first, new TEvents::TEvPoison());
@@ -230,15 +262,15 @@ void TController::ProgressChecksumsAndAlters(const TActorContext& ctx) {
             continue;
         }
 
-        if (!checksums.Results.empty()) {
-            const bool matched = checksums.Results.rbegin()->second->matches();
+        if (!checksums.Records->Results.empty()) {
+            const bool matched = TTargetChecksums::Matches(checksums.Records->Results.rbegin()->second);
             matches += matched;
             mismatches += !matched;
         }
 
         const auto* barrier = SchemaBarriers.FindPtr(key);
-        needsTimer |= checksums.Attempts.size() > 1 || (barrier && checksums.ShouldReleaseBarrier(*barrier));
-        for (const auto& [version, attempt] : checksums.Attempts) {
+        needsTimer |= checksums.Records->Attempts.size() > 1 || (barrier && checksums.ShouldReleaseBarrier(*barrier));
+        for (const auto& [version, attempt] : checksums.Records->Attempts) {
             if (!attempt.HasFinishedAtUs()) {
                 ++inProgress;
                 needsTimer = true;
@@ -327,12 +359,12 @@ public:
 
             auto state = Self->ChecksumStates.find(query->second.Target);
             if (state != Self->ChecksumStates.end()) {
-                auto* attempt = state->second.Attempts.FindPtr(query->second.SourceSnapshot);
+                auto* attempt = state->second.Records->Attempts.FindPtr(query->second.SourceSnapshot);
                 if (attempt && !attempt->HasFinishedAtUs()) {
                     attempt->SetLocalStatus(Result->Get()->Status);
                     auto& destination = *attempt->MutableDestinationChecksum();
-                    destination.set_row_count(Result->Get()->Checksum.RowCount);
-                    destination.set_hash(Result->Get()->Checksum.Hash);
+                    destination.SetRowCount(Result->Get()->Checksum.RowCount);
+                    destination.SetHash(Result->Get()->Checksum.Hash);
                     NYql::IssuesToMessage(Result->Get()->Issues, attempt->MutableIssues());
                     Self->UpdateChecksumAttempt(query->second.Target, query->second.SourceSnapshot, *attempt, db, ctx.Now());
                 }
@@ -346,7 +378,7 @@ public:
 
             const auto replication = Self->Find(key.first);
             const bool global = replication->GetConfig().GetConsistencySettings().HasGlobal();
-            for (auto& [version, attempt] : checksums.Attempts) {
+            for (auto& [version, attempt] : checksums.Records->Attempts) {
                 if (!attempt.HasFinishedAtUs() && (global || ctx.Now().MicroSeconds() >= attempt.GetDeadlineUs())) {
                     Self->UpdateChecksumAttempt(key, version, attempt, db, ctx.Now());
                 }
@@ -368,7 +400,7 @@ public:
                 Self->SchemaBarriers.erase(barrier);
             }
 
-            for (auto it = checksums.Attempts.begin(); it != checksums.Attempts.end();) {
+            for (auto it = checksums.Records->Attempts.begin(); it != checksums.Records->Attempts.end();) {
                 auto& [version, attempt] = *it;
                 if (attempt.HasDestinationSnapshot() && !attempt.GetDestinationSnapshotReleased() && (attempt.HasFinishedAtUs() ||
                     attempt.GetLocalStatus() != Ydb::StatusIds::STATUS_CODE_UNSPECIFIED))
@@ -384,17 +416,17 @@ public:
                 }
 
                 const auto activeBarrier = Self->SchemaBarriers.find(key);
-                if (version != checksums.Attempts.rbegin()->first && attempt.HasFinishedAtUs() &&
+                if (version != checksums.Records->Attempts.rbegin()->first && attempt.HasFinishedAtUs() &&
                     (activeBarrier == Self->SchemaBarriers.end() || !activeBarrier->second.Schema.HasChecksumCheckpoint() ||
                         TRowVersion::FromProto(activeBarrier->second.Schema.GetVersion()) != version))
                 {
                     auto row = db.Table<Schema::ChecksumResults>().Key(key.first, key.second, version.Step, version.TxId);
-                    if (checksums.Results.contains(version)) {
+                    if (checksums.Records->Results.contains(version)) {
                         row.UpdateToNull<Schema::ChecksumResults::Attempt>();
                     } else {
                         row.Delete();
                     }
-                    it = checksums.Attempts.erase(it);
+                    it = checksums.Records->Attempts.erase(it);
                 } else {
                     ++it;
                 }

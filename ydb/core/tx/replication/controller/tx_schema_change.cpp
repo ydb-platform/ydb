@@ -6,6 +6,7 @@
 #include <ydb/core/protos/change_exchange.pb.h>
 #include <ydb/core/tx/replication/common/family_settings.h>
 #include <ydb/core/tx/replication/common/schema_change.h>
+#include <ydb/core/tx/replication/controller/protos/checksum.pb.h>
 #include <ydb/core/tx/replication/controller/protos/schema_barrier.pb.h>
 
 #include <contrib/libs/zstd/include/zstd.h>
@@ -882,7 +883,7 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
     if (it->second.Schema.HasChecksumCheckpoint()) {
         const auto& control = it->second.Schema.GetChecksumCheckpoint().GetMeta();
         const TRowVersion version(control.GetSnapshotStep(), control.GetSnapshotTxId());
-        if (const auto* attempt = ChecksumStates.at(key).Attempts.FindPtr(version)) {
+        if (const auto* attempt = ChecksumStates.at(key).GetAttempts().FindPtr(version)) {
             if (attempt->HasFinishedAtUs() || attempt->HasDestinationSnapshot()) {
                 // The snapshot or terminal status is already durable. Just wake the target's pending barrier.
                 it->second.ChecksumReplayPending = true;

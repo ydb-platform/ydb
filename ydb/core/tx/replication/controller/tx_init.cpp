@@ -5,7 +5,6 @@
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/tx/replication/controller/protos/schema_barrier.pb.h>
-#include <ydb/public/api/protos/draft/ydb_replication.pb.h>
 
 #include <util/string/split.h>
 
@@ -462,10 +461,10 @@ class TController::TTxInit: public TTxBase {
             const TRowVersion version(rows.GetValue<T::SourceStep>(), rows.GetValue<T::SourceTxId>());
             auto& checksums = Self->ChecksumStates[key];
             if (rows.HaveValue<T::Attempt>()) {
-                Y_ENSURE(checksums.Attempts[version].ParseFromString(rows.GetValue<T::Attempt>()));
+                checksums.RestoreAttempt(version, rows.GetValue<T::Attempt>());
             }
             if (rows.HaveValue<T::Result>()) {
-                Y_ENSURE(checksums.MutableResult(version).ParseFromString(rows.GetValue<T::Result>()));
+                checksums.RestoreResult(version, rows.GetValue<T::Result>());
             }
             if (!rows.Next()) {
                 return false;

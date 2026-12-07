@@ -4,7 +4,6 @@ import "ydb/core/protos/base.proto";
 import "ydb/core/protos/metrics_config.proto";
 import "ydb/public/api/protos/annotations/sensitive.proto";
 import "ydb/public/api/protos/ydb_issue_message.proto";
-import "ydb/public/api/protos/ydb_status_codes.proto";
 import "ydb/public/api/protos/draft/ydb_replication.proto";
 
 import "google/protobuf/duration.proto";
@@ -669,19 +668,4 @@ message TEvSchemaChangeResult {
     optional bool Applied = 4 [default = false];
     optional bool Completed = 5 [default = false];
     optional uint64 Offset = 6;
-}
-
-// Durable destination join state. A stored snapshot must never be replaced after
-// releasing workers, including after controller recovery.
-message TCdcChecksumAttempt {
-    optional NKikimrChangeExchange.TCdcChecksumCheckpoint Checkpoint = 1;
-    optional NKikimrChangeExchange.TCdcChecksumResult SourceResult = 2;
-    optional NKikimrProto.TRowVersion DestinationSnapshot = 3;
-    optional Ydb.Replication.TableChecksum DestinationChecksum = 4;
-    optional Ydb.StatusIds.StatusCode LocalStatus = 5;
-    repeated Ydb.Issue.IssueMessage Issues = 6;
-    optional uint64 DeadlineUs = 7;
-    optional uint64 FinishedAtUs = 9;
-    // Keep DestinationSnapshot as comparison metadata after releasing its retention.
-    optional bool DestinationSnapshotReleased = 10 [default = false];
 }

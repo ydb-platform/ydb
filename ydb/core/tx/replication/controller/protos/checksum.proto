@@ -1,0 +1,40 @@
+syntax = "proto2";
+
+import "ydb/core/protos/base.proto";
+import "ydb/core/protos/change_exchange.proto";
+import "ydb/public/api/protos/ydb_issue_message.proto";
+import "ydb/public/api/protos/ydb_status_codes.proto";
+
+package NKikimrReplicationController;
+
+// Stored in ChecksumResults.Result. The row key contains the source snapshot.
+message TChecksumComparison {
+    optional uint64 SourceRowCount = 1;
+    optional string SourceHash = 2;
+    optional uint64 DestinationRowCount = 3;
+    optional string DestinationHash = 4;
+    optional uint64 DestinationStep = 5;
+    optional uint64 DestinationTxId = 6;
+    optional uint64 FinishedAtUs = 7;
+    optional string Algorithm = 8;
+}
+
+// Durable destination join state. A stored snapshot must never be replaced after
+// releasing workers, including after controller recovery.
+message TCdcChecksumAttempt {
+    message TTableChecksum {
+        optional uint64 RowCount = 1;
+        optional string Hash = 2;
+    }
+
+    optional NKikimrChangeExchange.TCdcChecksumCheckpoint Checkpoint = 1;
+    optional NKikimrChangeExchange.TCdcChecksumResult SourceResult = 2;
+    optional NKikimrProto.TRowVersion DestinationSnapshot = 3;
+    optional TTableChecksum DestinationChecksum = 4;
+    optional Ydb.StatusIds.StatusCode LocalStatus = 5;
+    repeated Ydb.Issue.IssueMessage Issues = 6;
+    optional uint64 DeadlineUs = 7;
+    optional uint64 FinishedAtUs = 9;
+    // Keep DestinationSnapshot as comparison metadata after releasing its retention.
+    optional bool DestinationSnapshotReleased = 10 [default = false];
+}

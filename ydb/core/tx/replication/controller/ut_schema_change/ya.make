@@ -7,6 +7,7 @@ SIZE(MEDIUM)
 TIMEOUT(600)
 
 PEERDIR(
+    ydb/core/tx/replication/controller/protos
     ydb/core/tx/replication/service
     ydb/core/tx/replication/ut_helpers
     ydb/core/wrappers/ut_helpers
